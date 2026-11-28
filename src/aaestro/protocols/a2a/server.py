@@ -24,7 +24,7 @@ from a2a.utils.errors import A2AError, UnsupportedOperationError
 from aaestro.core.agent import TaskConfig, TaskRequest, TaskResult, TaskStatus, TraceContext
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import MAX_IDENTIFIER_CHARS, identifier_problem
-from aaestro.protocols.a2a.errors import depth_exceeded, not_allowed
+from aaestro.protocols.a2a.errors import depth_exceeded, not_allowed, undecidable
 from aaestro.protocols.a2a.sdk import CALLER_HEADER, TOKEN_HEADER
 from aaestro.protocols.telemetry import A2aRefusal
 
@@ -234,12 +234,13 @@ class InboundGuard:
             The verified caller name.
 
         Raises:
-            AaestroError: A2A/``A2A_004`` if the call is not allowed or cannot be decided.
+            AaestroError: A2A/``A2A_004`` if the call is not allowed, ``ACC_002`` (retryable) if the
+            registry could not be reached to decide.
         """
         if self.verifier is None:
             return self._token_caller(headers)
         from aaestro.access.client import DecisionSource
-        from aaestro.protocols.a2a.tickets import TICKET_HEADER
+        from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS, TICKET_HEADER
 
         claimed = headers.get(CALLER_HEADER, "") or "unknown"
         ticket = headers.get(TICKET_HEADER, "")
@@ -248,13 +249,28 @@ class InboundGuard:
             raise not_allowed(
                 claimed, self.server.agent, owner=self.server.agent, reason="no ticket"
             )
+        if len(ticket) > MAX_TICKET_CHARS:
+            # 레지스트리가 400 으로 거절할 표 — 묻지 않는다 (호출자가 고른 값이 장애로 읽히지 않게)
+            self.refused(A2aRefusal.MALFORMED)
+            raise not_allowed(
+                claimed, self.server.agent, owner=self.server.agent, reason="malformed ticket"
+            )
         verdict = await self.verifier.verify_ticket(ticket)
         if not verdict.allowed or verdict.agent is None:
-            self.refused(
-                A2aRefusal.UNREACHABLE
-                if verdict.source is DecisionSource.UNREACHABLE
-                else A2aRefusal.DENIED
-            )
+            if verdict.rejected:
+                self.refused(A2aRefusal.MISCONFIGURED)
+                # 레지스트리가 우리 자격을 거절했다 — 장애가 아니라 운영자가 고칠 설정이다
+                log.error(
+                    "a2a inbound undecidable, registry rejected the callee credential",
+                    a2a_callee=self.server.agent,
+                    decision_source=verdict.source.value,
+                    error_code=ErrorCode.A2A_004.value,
+                )
+                raise not_allowed(
+                    claimed, self.server.agent, owner=self.server.agent, reason=verdict.decided_by
+                )
+            undecided = verdict.source is DecisionSource.UNREACHABLE
+            self.refused(A2aRefusal.UNREACHABLE if undecided else A2aRefusal.DENIED)
             # 헤더의 이름 주장은 싣지 않는다 — 확인되지 않은 이름이다 (형제 거절 로그와 같은 결)
             log.info(
                 "a2a inbound denied by registry",
@@ -263,6 +279,9 @@ class InboundGuard:
                 decided_by=verdict.decided_by,
                 decision_source=verdict.source.value,
             )
+            if undecided:
+                # 판정 불가는 호출자가 다시 시도할 수 있는 장애다 — 거부 (A2A_004) 와 코드를 가른다
+                raise undecidable(claimed, self.server.agent)
             raise not_allowed(
                 claimed, self.server.agent, owner=self.server.agent, reason=verdict.decided_by
             )

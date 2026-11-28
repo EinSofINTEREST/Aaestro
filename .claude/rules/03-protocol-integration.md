@@ -85,7 +85,10 @@ spec:
    - **거절은 피호출자가 센다**: `aaestro_a2a_refusals_total{callee, reason}` — guard 가 거절한
      요청만이다 (SDK 가 먼저 거절한 깨진 JSON · 없는 메서드 · 잘못된 params · 틀린 `A2A-Version` 은
      세지 않는다). 호출자 이름은 라벨이 아니고 거절 로그의 `a2a_caller` 도 아니다 (확인되지 않은
-     주장이다). 카드 둘 (Control `/v1/card` ·
+     주장이다). 레지스트리에 닿지 못해 판정하지 못한 호출 (`unreachable`) 은 거부
+     (`A2A_004`) 가 아니라 `ACC_002` (network, retryable) 로 돌려보내고 호출자가 그 코드를 그대로 살린다 —
+     레지스트리가 피호출자 자신의 자격을 거절한 경우 (`misconfigured`) 는 도달 불가와 따로 세고 ERROR 로 남긴다.
+     카드 둘 (Control `/v1/card` ·
      A2A well-known) 은 push 를 광고하지 않는다 — push 설정 요청을 전부 거절하므로
 2. **Discovery**: 에이전트는 peer 의 주소를 직접 알지 못한다 —
    `AgentContext.peers` 로 주입된 (allowlist 기반) 목록만 조회 가능

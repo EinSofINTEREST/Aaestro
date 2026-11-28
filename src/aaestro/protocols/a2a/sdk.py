@@ -27,6 +27,7 @@ from aaestro.protocols.a2a.errors import (
     peer_failure,
     submit_failed,
     task_rejected,
+    undecidable,
     unreachable,
 )
 
@@ -202,6 +203,9 @@ class SdkPeerTransport:
         for code in (ErrorCode.A2A_004, ErrorCode.A2A_005):
             if f"a2a:{code}" in text:
                 return a2a_error(code, text, caller=self.agent, callee=callee, retryable=False)
+        if f"network:{ErrorCode.ACC_002}" in text:
+            # 피호출자가 레지스트리 판정을 받지 못했다 — 재시도 가능한 장애이지 거부가 아니다
+            return undecidable(self.agent, callee)
         return task_rejected(self.agent, callee, reason=text)
 
     def _result(self, task: TaskRequest, callee: str, final: pb.Task | None) -> TaskResult:
