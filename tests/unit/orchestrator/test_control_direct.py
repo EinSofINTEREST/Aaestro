@@ -603,3 +603,16 @@ async def test_a_failure_while_closing_the_agent_stream_keeps_the_terminal_event
     assert warning["log_level"] == "warning"
     assert warning.get("error_code") == logged
     assert "close broke" not in str(logs) and "reset while closing" not in str(logs)
+
+
+def test_the_invoke_answer_model_refuses_keys_it_does_not_declare():
+    """control plane 이 조립하는 응답 — 모르는 키는 조용히 버려지지 않고 거절된다."""
+    from pydantic import ValidationError
+
+    from aaestro.orchestrator.control import DirectInvokeResult
+
+    fields = {"task_id": "t", "status": "completed", "run_id": "direct-x", "agent": "planner"}
+
+    assert DirectInvokeResult.model_validate(fields).agent == "planner"
+    with pytest.raises(ValidationError):
+        DirectInvokeResult.model_validate({**fields, "unexpected": 1})

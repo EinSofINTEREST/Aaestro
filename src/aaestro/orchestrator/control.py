@@ -869,6 +869,10 @@ class DirectInvokeResult(TaskResult):
     direct 태스크 결과. ``task_id`` · ``run_id`` 는 에이전트가 돌려준 값이 아니라 발급한 값이다.
     """
 
+    # TaskResult 는 버전이 다른 agentd 와의 전송이라 모르는 키를 받지만, 이 응답은 control plane 이
+    # 검증된 TaskResult 로 직접 조립한다 — 조립 자리의 실수가 조용히 사라지지 않게 거절한다
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
     run_id: str
     agent: str
 
