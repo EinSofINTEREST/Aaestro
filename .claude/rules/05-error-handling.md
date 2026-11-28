@@ -553,7 +553,9 @@ aaestro_access_grants_total{resource, op, decided_by}       # op: grant|revoke|r
                                                             #   거절. 고정값이다 (09 의 memory `undeclared` 와 같은 결 — 호출자가 고른
                                                             #   값을 라벨로 쓰지 않는다). AccessGrantRefusalsSpike 는 `sum without (op)`
                                                             #   라 이 시계열도 그대로 잡는다
-aaestro_access_registry_reachable{component}                # Gauge: 1 / 0 — 강제 지점별
+aaestro_access_registry_reachable{component}                # Gauge: 1 / 0 — 강제 지점별. 레지스트리가 답하지 못했거나 답의 형태가 틀리면 0
+aaestro_access_registry_rejections_total{component}         # Counter — 레지스트리가 강제 지점의 자격을 거절 (401 · 403). 설정 오류라
+                                                            #   reachable 을 0 으로 만들지 않는다 (답은 왔다)
 aaestro_access_cache_invalidations_total{component}
 ```
 
@@ -669,6 +671,13 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "{{ $labels.component }} cannot reach the access registry — new decisions are denied, revocations are not applied"
+
+      - alert: AccessRegistryRejected
+        expr: increase(aaestro_access_registry_rejections_total[5m]) > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.component }} credential is refused by the access registry — every decision is denied until the token is fixed"
 
       - alert: AccessGrantRefusalsSpike
         expr: sum without (op) (increase(aaestro_access_grants_total{op="refuse"}[10m])) > 20
