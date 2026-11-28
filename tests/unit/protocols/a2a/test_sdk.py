@@ -489,6 +489,8 @@ def test_a_callee_that_could_not_decide_reaches_the_caller_as_retryable_acc_002(
 
     assert (error.code, error.retryable) == (ErrorCode.ACC_002, True)
     assert NETWORK_RETRY.should_retry(error)
+
+
 class _CutOffTransport(SdkPeerTransport):
     """피호출자가 시작했다고 알리고 종결 상태 없이 스트림이 끊기는 SDK 클라이언트 대역."""
 
