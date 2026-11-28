@@ -113,28 +113,6 @@ async def test_failed_node_is_not_tracked_as_invoked():
 # --- 취소 (#314) ----------------------------------------------------------------
 
 
-async def test_cancel_reaches_the_nodes_agent():
-    client = FakeControlClient()
-    runtime = ControlNodeRuntime(clients={"planner": client})
-
-    await runtime.cancel(node(), "t-1")
-
-    assert client.calls == ["cancel:t-1"]
-
-
-@pytest.mark.parametrize("target", [subgraph_node(), node(agent="agents/gone@0.1.0")])
-async def test_cancel_without_a_container_is_a_no_op(target):
-    """취소할 컨테이너가 없으면 취소할 태스크도 없다."""
-    client = FakeControlClient()
-
-    await ControlNodeRuntime(clients={"planner": client}).cancel(target, "t-1")
-
-    assert client.calls == []
-
-
-# --- steer (#364) --------------------------------------------------------------
-
-
 class RunningClient:
     """태스크를 붙잡고 있는 클라이언트 대역 — 진행 중인 동안 steer 를 받는다."""
 
@@ -155,6 +133,151 @@ class RunningClient:
     async def steer(self, task_id, text, *, by):
         self.steers.append((task_id, text, by))
         return self._supported
+
+
+class RoundRobinClients:
+    """launcher 의 route 처럼 읽을 때마다 커서가 밀리고, 준비 안 된 레플리카는 KeyError.
+
+    ``in`` 도 ``RoutedClients`` 처럼 route 를 부른다 — cancel 이 ``in`` 을 쓰면 커서가 밀린다.
+    """
+
+    def __init__(self, replicas):
+        self._replicas = replicas
+        self.turn = 0
+        self.unready: set[int] = set()
+
+    def __getitem__(self, agent):
+        index = self.turn % len(self._replicas)
+        self.turn += 1
+        if index in self.unready:
+            raise KeyError(agent)
+        return self._replicas[index]
+
+    def __contains__(self, agent):
+        try:
+            self[agent]
+        except KeyError:
+            return False
+        return True
+
+    def get(self, agent):
+        try:
+            return self[agent]
+        except KeyError:
+            return None
+
+
+class CancellableClient(RunningClient):
+    def __init__(self) -> None:
+        super().__init__()
+        self.cancels: list[str] = []
+
+    async def cancel(self, task_id):
+        self.cancels.append(task_id)
+
+
+async def test_cancel_without_a_record_is_nf_001_and_guesses_no_replica():
+    client = FakeControlClient()
+    runtime = ControlNodeRuntime(clients={"planner": client})
+
+    await runtime.invoke(node(), make_task(task_id="t-1"))
+    # 끝난 태스크는 기록이 없다 — 받은 레플리카를 모르면 추측하지 않는다 (steer 와 같다)
+    with pytest.raises(AaestroError) as exc_info:
+        await runtime.cancel(node(), "t-1")
+
+    assert exc_info.value.code == "NF_001"
+    assert client.calls == ["t-1"]
+
+
+async def test_cancel_after_node_timeout_goes_to_the_replica_that_received_the_task():
+    """timeout 이 invoke 를 끊은 뒤에도 취소는 그 태스크를 받은 레플리카로 간다 (#747)."""
+    first, second = CancellableClient(), CancellableClient()
+    runtime = ControlNodeRuntime(clients=RoundRobinClients([first, second]))
+    call = asyncio.create_task(
+        runtime.invoke(node(), make_task(task_id="t-1", run_id="run-1", node_id="planner"))
+    )
+    await reached(first.started, call)
+
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(call, timeout=0)
+    await runtime.cancel(node(), "t-1")
+
+    assert (first.cancels, second.cancels) == (["t-1"], [])
+    assert runtime.inflight == {}
+
+
+async def test_cancel_does_not_route_again_or_depend_on_the_replica_staying_ready():
+    """cancel 이 clients 를 다시 읽으면 커서가 밀리고, 준비를 잃은 레플리카의 취소를 건너뛴다."""
+    first, second = CancellableClient(), CancellableClient()
+    clients = RoundRobinClients([first, second])
+    runtime = ControlNodeRuntime(clients=clients)
+    call = asyncio.create_task(
+        runtime.invoke(node(), make_task(task_id="t-1", run_id="run-1", node_id="planner"))
+    )
+    await reached(first.started, call)
+    with pytest.raises(TimeoutError):
+        await asyncio.wait_for(call, timeout=0)
+    clients.unready.add(0)
+    turn = clients.turn
+
+    await runtime.cancel(node(), "t-1")
+
+    assert first.cancels == ["t-1"]
+    assert clients.turn == turn
+
+
+async def test_abandoned_records_are_capped_in_the_order_they_were_abandoned():
+    """상한은 끊긴 순서를 따르고 (시작 순서 아님), run 을 넘으며, 진행 중 기록은 건드리지 않는다."""
+    client = CancellableClient()
+    runtime = ControlNodeRuntime(clients={"planner": client}, max_abandoned=1)
+
+    def start(run_id, task_id):
+        return asyncio.create_task(
+            runtime.invoke(node(), make_task(task_id=task_id, run_id=run_id, node_id="planner"))
+        )
+
+    live = start("A", "live")
+    leaked, fresh = start("B", "leak"), start("A", "fresh")
+    await asyncio.sleep(0)
+    # 시작은 A 가 먼저지만 끊긴 순서는 leak → fresh 다
+    leaked.cancel()
+    await asyncio.gather(leaked, return_exceptions=True)
+    fresh.cancel()
+    await asyncio.gather(fresh, return_exceptions=True)
+
+    assert sorted(runtime.inflight["A"]) == ["fresh", "live"]
+    assert "B" not in runtime.inflight
+    with pytest.raises(AaestroError) as exc_info:
+        await runtime.cancel(node(), "leak")
+    assert exc_info.value.code == "NF_001"
+    await runtime.cancel(node(), "fresh")
+    assert client.cancels == ["fresh"]
+    live.cancel()
+    await asyncio.gather(live, return_exceptions=True)
+
+
+async def test_cancel_of_a_subgraph_node_is_a_no_op():
+    """subgraph 노드는 취소할 태스크가 없다."""
+    client = FakeControlClient()
+
+    await ControlNodeRuntime(clients={"planner": client}).cancel(subgraph_node(), "t-1")
+
+    assert client.calls == []
+
+
+async def test_cancel_without_a_record_is_nf_001_even_if_the_container_is_gone():
+    client = FakeControlClient()
+
+    with pytest.raises(AaestroError) as exc_info:
+        await ControlNodeRuntime(clients={"planner": client}).cancel(
+            node(agent="agents/gone@0.1.0"), "t-1"
+        )
+
+    assert exc_info.value.code == "NF_001"
+    assert client.calls == []
+
+
+# --- steer (#364) --------------------------------------------------------------
 
 
 class Running:
