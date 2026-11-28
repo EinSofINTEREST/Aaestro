@@ -630,7 +630,8 @@ async def test_stop_holder_cancel_swallowed_by_the_holder_still_propagates():
 
     holder = asyncio.create_task(swallowing())
     await asyncio.sleep(0)
-    task = asyncio.create_task(stop_holder(holder))
+    handle = RunHandle(run_id="m-1", graph=MISSION.metadata.name, mode=MISSION.mode)
+    task = asyncio.create_task(stop_holder(holder, handle))
     await stopping.wait()
     task.cancel()
 

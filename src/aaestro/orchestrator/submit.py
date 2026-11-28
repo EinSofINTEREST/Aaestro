@@ -310,7 +310,7 @@ class RunSubmitter:
         try:
             yield
         finally:
-            await stop_holder(holder)
+            await stop_holder(holder, handle)
 
     def _let_go(self, topology: GraphTopology, handle: RunHandle) -> None:
         """가져온 임대를 놓는다 — 놓지 못해도 실패의 원인을 가리지 않는다 (만료로 풀린다)."""

@@ -140,6 +140,14 @@ groups:
           summary: "{{ $labels.component }} credential is refused by the access registry — every decision is denied until the token is fixed"
           runbook: "docs/en/runbooks/incident-response.md#accessregistryrejected"
 
+      - alert: A2aInboundMisconfigured
+        expr: increase(aaestro_a2a_refusals_total{reason="misconfigured"}[5m]) > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.callee }} A2A server is refused by the access registry with its own credential — every inbound call fails until the agent identity is fixed"
+          runbook: "docs/en/runbooks/incident-response.md#a2ainboundmisconfigured"
+
       - alert: AccessGrantRefusalsSpike
         expr: |
           sum without (op) (increase(aaestro_access_grants_total{op="refuse"}[10m])) > 20

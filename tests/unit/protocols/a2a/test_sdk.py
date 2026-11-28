@@ -778,4 +778,56 @@ async def test_a_permanent_card_failure_does_not_echo_the_card_url():
         await client.call(CALLEE, make_task())
 
     assert BASE_URL not in str(exc_info.value.__cause__)
+    assert "HTTPStatusError" in str(exc_info.value.__cause__) or "404" in str(
+        exc_info.value.__cause__
+    )
     assert exc_info.value.details["status"] == 404
+
+
+def _card_via(handler) -> SdkPeerTransport:
+    class _T(SdkPeerTransport):
+        def _new_http(self):
+            http = super()._new_http()
+            http._transport = httpx.MockTransport(handler)  # noqa: SLF001
+            return http
+
+    return _T(agent=CALLER, addresses={CALLEE: BASE_URL})
+
+
+def _refuse_card(request):
+    raise httpx.ConnectError("refused", request=request)
+
+
+@pytest.mark.parametrize(
+    ("transport", "marker"),
+    [
+        (lambda: _mock_http_transport(lambda r: httpx.Response(404)), "404"),
+        (lambda: _mock_http_transport(lambda r: httpx.Response(500)), "500"),
+        (
+            lambda: _mock_http_transport(_raises(lambda r: httpx.ReadTimeout("t", request=r))),
+            "Read",
+        ),
+        (lambda: _card_via(lambda r: httpx.Response(404)), "404"),
+        (lambda: _card_via(lambda r: httpx.Response(503)), None),
+        (lambda: _card_via(_refuse_card), None),
+    ],
+)
+async def test_what_the_model_reads_never_carries_the_peer_url(transport, marker):
+    """모델 본문 (`tool_failure`) 에 peer URL 이 없고 구분되는 사유는 남는다 (#792)."""
+    from aaestro.agentd.executor import tool_failure
+    from aaestro.protocols.a2a.client import A2AClient
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(agent=CALLER, allowlist=allowlist, transport=transport())
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    class Call:
+        id = "c"
+        name = "ask_peer"
+
+    body = tool_failure(Call(), exc_info.value).content
+    assert "planner.test" not in body
+    if marker is not None:
+        assert marker in body

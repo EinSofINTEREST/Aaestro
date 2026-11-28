@@ -10,7 +10,8 @@
    - 에러를 삼키지 않는다 — 처리하거나 전파하거나, 둘 중 하나
 
 2. **Error Context**
-   - 예외는 `raise ... from err` 로 원인 체인 보존
+   - 예외는 `raise ... from err` 로 원인 체인 보존 — 예외: 원인이 모델로 가는 경계 (A2A 호출자 쪽,
+     03 Protocol Error Mapping) 는 URL 이 든 SDK 클라이언트 예외를 두지 않고 정리된 사유만 남긴다 (#792)
    - 관련 정보 포함 (agent, task_id, run_id, tool, mcp_server 등)
 
 3. **Typed Errors**
@@ -180,7 +181,7 @@ DEC_004: 응답이 선언한 값 집합 밖이거나 파싱 불가 — 영구 (p
 
 RT_001:  컨테이너 기동 실패 / 기동 직후 · 재부착 시 격리 · 경화 불일치 (details.kind: network | hardening) /
          교체 전 옛 컨테이너 제거 실패 — 교체를 시작하지 않고 다음 backoff 에 다시 지운다 (retryable)
-RT_002:  컨테이너 unhealthy
+RT_002:  컨테이너 unhealthy / agentd Control API 의 형식 없는 4xx · 5xx (agentd 의 typed 4xx — VAL_001 · VAL_002 × 400 · 405 · 413 — 는 닫힌 집합으로 그 코드 그대로 복원, 문구는 runtime 고정, 02 API Rules 8)
 RT_003:  OOM killed
 RT_004:  이미지 빌드/풀 실패
 RT_005:  Drain timeout
@@ -684,6 +685,13 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "{{ $labels.component }} credential is refused by the access registry — every decision is denied until the token is fixed"
+
+      - alert: A2aInboundMisconfigured
+        expr: increase(aaestro_a2a_refusals_total{reason="misconfigured"}[5m]) > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.callee }} A2A server is refused by the access registry with its own credential — every inbound call fails until the agent identity is fixed"
 
       - alert: AccessGrantRefusalsSpike
         expr: sum without (op) (increase(aaestro_access_grants_total{op="refuse"}[10m])) > 20

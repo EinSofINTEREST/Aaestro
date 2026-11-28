@@ -168,13 +168,25 @@ registry in the control plane.
 
 ### AccessRegistryRejected
 
-The access registry answered an enforcement point (Memory Service, egress proxy, or an A2A
-server) with 401 or 403: its credential is refused. This is a configuration error, not an
-outage, so `aaestro_access_registry_reachable` stays 1.
+The access registry answered an enforcement point (Memory Service or egress proxy) with 401 or
+403: its credential is refused. This is a configuration error, not an outage, so
+`aaestro_access_registry_reachable` stays 1. An A2A server's refused credential is not counted
+here — [A2aInboundMisconfigured](#a2ainboundmisconfigured) covers it.
 
 1. The enforcement point drops its cache and denies every decision until the credential works.
 2. Check the `component` label and the `access registry rejected the request` log line. Fix the
-   enforcer token (or, for an A2A server, the agent identity) and redeploy that component.
+   enforcer token and redeploy that component.
+3. The alert clears once no refusal has been counted for the alert window.
+
+### A2aInboundMisconfigured
+
+An A2A server's own credential was refused by the access registry while it was verifying a
+caller (`aaestro_a2a_refusals_total{reason="misconfigured"}`). This is a configuration error on
+the callee, not an outage of the registry: every inbound call to that `callee` fails.
+
+1. Look for the `a2a inbound undecidable, registry rejected the callee credential` ERROR in the callee's logs — it is written once per
+   state change, so the counter, not the log volume, shows how long it lasts.
+2. Fix the agent identity the callee presents to the registry and redeploy that agent.
 3. The alert clears once no refusal has been counted for the alert window.
 
 ### AccessGrantRefusalsSpike
