@@ -19,6 +19,7 @@ from aaestro.agentd import server as server_module
 from aaestro.agentd.echo import EchoExecutor
 from aaestro.agentd.executor import MAX_STEER_CHARS, Executor, ExecutorServices, UserTurn
 from aaestro.agentd.server import AgentRuntime, _sse_frame, create_app
+from aaestro.agentd.slots import lend_slot
 from aaestro.core.agent import (
     ComponentHealth,
     HealthState,
@@ -874,6 +875,68 @@ async def test_a_joined_call_waits_only_until_its_own_deadline():
     executor.gate.set()
     assert (await first).status == TaskStatus.COMPLETED
     assert executor.calls == ["t-dup"]
+
+
+class LendsWhileWaiting(FakeTools):
+    """peer 를 기다리듯 칸을 빌려주고 문이 열릴 때까지 기다리는 도구."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def call(self, name, arguments, ctx):
+        self.started.append(name)
+        async with lend_slot():
+            await self.gate.wait()
+        return "ok"
+
+
+def last_frame(body: str) -> dict:
+    """SSE 본문의 마지막 이벤트."""
+    frames = [
+        line.removeprefix("data: ") for line in body.splitlines() if line.startswith("data: ")
+    ]
+    return json.loads(frames[-1])
+
+
+@pytest.mark.parametrize("owner", ["/v1/invoke", "/v1/stream"])
+@pytest.mark.parametrize("joiner", ["/v1/invoke", "/v1/stream"])
+async def test_a_call_joining_a_running_task_holds_no_slot(owner, joiner):
+    """합류한 호출이 칸을 쥐고 기다리면 칸 1 에서 다른 태스크가 TO_001 로 끝난다 (#754).
+
+    소유 실행은 peer 를 기다리며 칸을 빌려주고, 다른 태스크가 끝나야 이어 간다 — 합류한 쪽이
+    그 칸을 쥐면 셋 다 막힌다.
+    """
+    tools = LendsWhileWaiting()
+    executor = Executor(
+        agent="researcher",
+        model=FakeModel([calls("ask_peer"), text("other"), text("done")]),
+        tools=tools,
+        render=async_render(lambda task: "prompt"),
+    )
+    runtime = AgentRuntime(agent="researcher", executor=executor, max_concurrent_tasks=1)
+    app = create_app(runtime, token=TOKEN)
+    dup = task_payload(task_id="t-dup", config={"timeout_s": 5})
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://agent", headers=AUTH
+    ) as http:
+        first = asyncio.create_task(http.post(owner, json=dup))
+        await until(lambda: tools.started == ["ask_peer"])
+        second = asyncio.create_task(http.post(joiner, json=dup))
+        await spin(20)  # 합류해 기다리는 자리에 닿게 한다
+        other = await asyncio.wait_for(
+            http.post("/v1/invoke", json=task_payload(task_id="other", config={"timeout_s": 1})),
+            timeout=5,
+        )
+        tools.gate.set()
+        answers = await asyncio.gather(first, second)
+
+    assert other.json()["status"] == "completed", other.json()
+    for route, answer in zip((owner, joiner), answers, strict=True):
+        end = answer.json() if route == "/v1/invoke" else last_frame(answer.text)
+        assert end["status"] == "completed", end
+    assert tools.started == ["ask_peer"]  # 합류한 쪽은 다시 돌지 않는다
 
 
 async def test_drain_waits_for_a_queued_call_and_does_not_run_it():

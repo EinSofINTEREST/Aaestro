@@ -101,6 +101,8 @@ class FakeDockerClient:
         self.named_volumes: set[str] = set()
         self.built: list[tuple[str, str]] = []
         self.contexts: list[dict[str, str]] = []
+        # 개행 변환 없는 원본 바이트 — 바이트 단위 동일성을 단언하는 테스트용
+        self.context_bytes: list[dict[str, bytes]] = []
         self.connected: list[tuple[str, str, tuple[str, ...]]] = []
         self.disconnected: list[tuple[str, str]] = []
         self.removed_networks: list[str] = []
@@ -241,6 +243,13 @@ class FakeDockerClient:
         self.contexts.append(
             {
                 str(f.relative_to(root)): f.read_text(encoding="utf-8")
+                for f in sorted(root.rglob("*"))
+                if f.is_file()
+            }
+        )
+        self.context_bytes.append(
+            {
+                str(f.relative_to(root)): f.read_bytes()
                 for f in sorted(root.rglob("*"))
                 if f.is_file()
             }

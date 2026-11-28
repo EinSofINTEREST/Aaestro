@@ -514,3 +514,31 @@ async def test_the_rendered_prompt_leads_the_user_turn_and_recall_follows(
     _, prompt, recalled = messages[0].parts
     assert BOUNDARY_NOTICE_HEAD.match(prompt)
     assert recalled == FORGED_MEMORY
+
+
+async def test_reload_rereads_the_decisionset(root):
+    """decisionset 은 모듈이다 — 리로드가 질문 · 구간을 다시 읽는다 (02 Hot Reload, #596)."""
+    doc = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text("utf-8"))
+    doc["spec"].pop("memory", None)
+    doc["spec"]["a2a"] = {"enabled": False}
+    doc["spec"]["decision"] = {
+        "provider": "jev",
+        "model": "jev-1.13",
+        "sets": [{"ref": "decisionsets/research-triage@0.1.0", "as": "triage"}],
+        "input_screen": {"question": "triage.contains_instructions"},
+    }
+    manifest = AgentManifest.model_validate(doc)
+    executor = await agentd.build_executor(manifest)
+    reload = agentd.build_reload(manifest, executor)
+    assert executor.binding.decision_uses.input_screen.question.bands.act_at == 0.7
+
+    path = root / "modules" / "decisionsets" / "research-triage" / "0.1.0" / "decisionset.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["spec"]["questions"]["contains_instructions"]["bands"] = {
+        "act_at": 0.9,
+        "reject_at": 0.3,
+    }
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    await reload()
+
+    assert executor.binding.decision_uses.input_screen.question.bands.act_at == 0.9

@@ -104,7 +104,8 @@ class DecisionClient:
             LogField.AGENT: self.agent,
             LogField.TASK_ID: task_id,
             LogField.DECISION_USE: use,
-            LogField.QUESTION: ",".join(q.name for q in questions),
+            # 회상 필터는 한 질문을 기억마다 복제한다 — 같은 이름을 k 번 잇지 않는다
+            LogField.QUESTION: ",".join(dict.fromkeys(q.name for q in questions)),
             LogField.PROVIDER: self.provider_kind,
         }
         if not self.breaker.can_attempt():
@@ -142,7 +143,7 @@ class DecisionClient:
     ) -> list[Decision]:
         try:
             async with asyncio.timeout(self.timeout_s):
-                return await retrying(
+                decisions = await retrying(
                     DECISION_RETRY,
                     lambda: self.provider.decide(state, questions),
                     rng=self.rng,
@@ -159,6 +160,18 @@ class DecisionClient:
                 retryable=False,
                 details={"timeout_s": self.timeout_s},
             ) from err
+        if len(decisions) != len(questions):
+            # 계약 위반 (질문 수만큼 답) — 쓰임이 자리를 맞추다 깨지지 않게 unavailable 로
+            raise AaestroError(
+                ErrorCategory.DECISION,
+                ErrorCode.DEC_004,
+                "decision answer count does not match the questions",
+                agent=self.agent,
+                task_id=task_id,
+                retryable=False,
+                details={"questions": len(questions), "answers": len(decisions)},
+            )
+        return decisions
 
     def _finish(self, use: str, started: float, err: AaestroError | None) -> None:
         if self.metrics is None:
