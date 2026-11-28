@@ -9,8 +9,8 @@ from typing import Any
 
 from fastapi import Request
 from pydantic import BaseModel, ValidationError
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from aaestro.body_limit import read_capped
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -39,10 +39,6 @@ def _body_limit(request: Request) -> int:
     return MATERIALS_BODY_LIMIT if is_materials else DEFAULT_BODY_LIMIT
 
 
-def _too_large() -> StarletteHTTPException:
-    return StarletteHTTPException(status_code=413, detail="request body too large")
-
-
 class _DuplicateKey(Exception):  # noqa: N818 — 파싱을 끊는 내부 신호
     """hook 이 첫 중복을 만나면 키 이름만 들고 빠져나온다 — 값은 들지 않는다."""
 
@@ -68,22 +64,7 @@ async def guard_body(request: Request) -> None:
     FastAPI 가 같은 ``request.body()`` 로 다시 쓰도록 되돌려 둔다 — 깨진 JSON · UTF-8 은 여기서
     건드리지 않고 기존 거절 경로에 맡긴다.
     """
-    limit = _body_limit(request)
-    declared = request.headers.get("content-length", "")
-    # 자리 수를 먼저 본다 — 아주 긴 숫자를 int() 로 바꾸다 예외가 나지 않게
-    digits = declared.lstrip("0")  # 앞의 0 은 자리 수에 세지 않는다
-    if declared.isdigit() and (len(digits) > len(str(limit)) or int(digits or "0") > limit):
-        raise _too_large()
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in request.stream():
-        size += len(chunk)
-        if size > limit:
-            raise _too_large()
-        chunks.append(chunk)
-    data = b"".join(chunks)
-    # starlette 가 body() 의 캐시로 쓰는 속성 — 공개된 되돌림 수단이 없다
-    request._body = data  # noqa: SLF001
+    data = await read_capped(request, _body_limit(request))
     if not data:
         return
     try:

@@ -446,6 +446,13 @@ POST /v1/drain           # graceful drain 개시
    drain 이 기다린다. 응답이 떠난 뒤의 정리 실패는 WARN 으로 남는다. A2A 로 받은 태스크는 대상이
    아니다 — 키 공간이 다르다 (03 A2A Client Rules 8). 그것은 호출자의 마감으로 멈춘다 (03 A2A Client Rules 4).
    runtime 의 cancel 요청은 태스크 timeout 이 아니라 전용 짧은 상한 (`DEFAULT_CANCEL_TIMEOUT_S`, 10초) 을 쓴다
+7. 본문에는 상한이 있다 (#774, `agentd.server.MAX_BODY_BYTES`, 4 MiB) — Control API 의 모든 인증 경로에
+   적용되고, 토큰 확인 **뒤에** 다 읽기 전에 본다: 선언한 `Content-Length` 가 넘으면 읽지 않고, 길이
+   선언이 없으면 누적이 넘는 청크에서 멈춰 `413` + `VAL_002` (`connection: close`) 이다. 읽다가 끊긴
+   요청은 본문 해독 실패와 같은 `400` 이다. 값은 JSON 본문 크기 기준이고 렌더의 태스크 입력 전송 상한
+   (`RENDER_INPUT_MAX_BYTES`, 약 4 MB, 직렬화 크기) 과 단위가 다르다 (JSON 이스케이프로 최대 6배) —
+   노드 입력은 크기 상한이 없는 graph state 에서 오므로 control plane 의 1 MiB (`DEFAULT_BODY_LIMIT`) 보다
+   클 수 있다. `body_limit.read_capped` 가 control plane 의 `guard_body` 와 같은 구현이다
 
 ## Execution Loop (agentd internals)
 

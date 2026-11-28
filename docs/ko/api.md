@@ -796,6 +796,14 @@ Control API 를 부른다. run 저장소 · checkpointer 에는 아무것도 쓰
 run 의 state 도 읽거나 쓰지 않고, `orchestrator.max_concurrent_runs` 에 세지 않는다. 에이전트 자신의
 태스크 칸 (`max_concurrent_tasks`) 은 그래프 태스크와 함께 쓴다.
 
+에이전트의 Control API 는 인증이 필요한 모든 라우트의 요청 본문을 4 MiB
+(`agentd.server.MAX_BODY_BYTES`, #774) 로 제한한다. JSON 본문 크기 기준이다. 태스크 입력의 렌더 전송
+상한 (`RENDER_INPUT_MAX_BYTES`, 직렬화 데이터 약 4 MB) 과는 단위가 다르다: JSON 이스케이프로 본문이
+담은 데이터보다 최대 6배 커질 수 있다. 그래프 노드의 입력은 크기 상한이 없는 그래프 state 에서 오므로
+control plane 자신의 본문 상한 1 MiB 보다 클 수 있다. 선언한 `Content-Length` 가 넘으면 본문을 읽지 않고
+거절하고, 길이 선언이 없으면 읽은 양이 상한을 넘는 순간 거절한다 — 토큰 확인 뒤의 `413` + `VAL_002`
+(`connection: close`) 이다 (토큰이 없으면 `401`). 본문을 읽다가 끊긴 요청은 `400` (`VAL_002`) 이다.
+
 ### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
 
 ```bash

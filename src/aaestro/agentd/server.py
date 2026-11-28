@@ -22,6 +22,7 @@ from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aaestro.agentd.slots import HELD_SLOT, Slot
+from aaestro.body_limit import read_capped
 from aaestro.core.agent import (
     HealthState,
     HealthStatus,
@@ -402,6 +403,13 @@ def _sse_frame(event: TaskEvent, agent: str) -> bytes:
         return _FALLBACK_ERROR_FRAME if isinstance(event, DoneEvent | ErrorEvent) else b""
 
 
+MAX_BODY_BYTES = 4 * 1024 * 1024
+"""Control API 본문 상한 (바이트, #774) — JSON 본문 크기 기준이다. 렌더의 태스크 입력 전송 상한
+(``RENDER_INPUT_MAX_BYTES``, 약 4 MB) 은 직렬화 (pickle) 크기라 단위가 다르다 — JSON 은 이스케이프로
+최대 6배까지 커진다. 노드 입력은 크기 상한이 없는 그래프 state 에서 오므로 control plane 의
+1 MiB 보다 클 수 있다. 넘으면 다 읽기 전에 413 + ``VAL_002``."""
+
+
 def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
     """Build the Control API application.
 
@@ -428,7 +436,13 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
     app.state.runtime = runtime
     # 토큰은 본문을 읽기 전에 본다 — `Depends` 는 본문 파싱보다 늦다 (#462)
     check = require_token(token, realm="agent token")
-    guarded = admit_first(check)
+
+    async def admit_and_cap(request: Request) -> None:
+        # 자격 검사 뒤에 본문 상한 — 토큰 없는 큰 본문은 읽지 않고 401 이다
+        check(request)
+        await read_capped(request, MAX_BODY_BYTES)
+
+    guarded = admit_first(admit_and_cap)
     if token is not None:
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.
         # 라우트별 검사(guarded)와 같은 검사다: 라우터에서 빠진 라우트도 이 층이 막는다
