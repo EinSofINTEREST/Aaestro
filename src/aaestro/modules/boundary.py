@@ -20,7 +20,13 @@ from jinja2 import Environment, nodes
 from jinja2.runtime import Context
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
-from aaestro.core.markers import CLOSE_MARK, NOTICE_PREFIX, OPEN_MARK, STEER_HEADER
+from aaestro.core.markers import (
+    CLOSE_MARK,
+    NOTICE_PREFIX,
+    OMITTED_VALUE,
+    OPEN_MARK,
+    STEER_HEADER,
+)
 
 DEFAULT_RENDER_LIMIT = 256_000
 """렌더 결과 전체의 문자 수 상한 — 최후 방어다.
@@ -160,10 +166,25 @@ user 턴의 ``BOUNDARY_NOTICE`` 가 알린다.
 TRUNCATION_NOTICE = (
     f"{NOTICE_PREFIX} Input '{{name}}' was truncated: original size {{total}}, limit {{limit}}."
 )
+MAX_OMISSION_MARKS = 16
+"""생략된 값 자리에 ``OMITTED_VALUE`` 를 남기는 최대 횟수 — 그 뒤의 생략은 빈 글이다.
+
+반복문은 생략이 시작된 뒤에도 값을 몇 번이든 출력할 수 있다. 자리 표시가 개수 상한 없이 쌓이면
+그것이 다시 프롬프트를 부풀린다."""
+
+OMISSION_RESERVE = MAX_OMISSION_MARKS * len(OMITTED_VALUE)
+"""자리 표시가 출력 예산 위에 더할 수 있는 최대 문자 수.
+
+값 출력은 예산 안에 머물고 (입력 예산과 같은 값이라 한 번씩 출력하는 값은 생략되지 않는다), 자리
+표시는 그 위에 많아야 이만큼이다. 렌더 상한 검사는 생략 횟수만큼 (``Boundary.mark_chars``, 많아야
+이만큼) 여유를 둬 자리 표시 때문에 렌더가 실패하지 않는다. 출력에 남지 않은 자리 표시 (쓰이지 않는
+캡처 안의 것) 도 세므로, 템플릿 글이 상한을 이만큼까지 넘을 수 있다."""
+
 OMISSION_NOTICE = (
-    f"{NOTICE_PREFIX} Some input values were omitted: the prompt reached its input budget "
-    "({count} omitted)."
+    f"{NOTICE_PREFIX} Some input values were omitted because the prompt reached its input "
+    f"budget: {{count}} in all, {{marked}} marked in place as {OMITTED_VALUE}."
 )
+"""``marked`` 는 ``min(count, MAX_OMISSION_MARKS)`` — 실제로 자리 표시를 남긴 수."""
 
 NEUTRALIZED_ID = "invalid-id"
 """값 안에 나타난 경계 id 를 대신하는 문자열 — 값은 진짜 표기를 만들 수 없다."""
@@ -290,7 +311,9 @@ class Boundary:
     출력되는 모든 표현식 값이 지나는 자리. 반복문 · 필터 · 속성 접근 · 결합 어느 경로로
     꺼낸 값이든 여기를 지나므로 전부 경계 안에 놓는다. 값 출력의 누적 길이가 출력 예산에 닿으면
     그 뒤의 값은 **생략** 한다 — 원소마다 붙는 표기나 여러 번의 출력이 프롬프트를 부풀려도 렌더는
-    실패하지 않고, 이미 나간 것은 전부 온전한 여닫는 쌍이다.
+    실패하지 않고, 이미 나간 것은 전부 온전한 여닫는 쌍이다. 생략된 자리에는 처음
+    ``MAX_OMISSION_MARKS`` 번까지 ``OMITTED_VALUE`` 를 남긴다 — 예산 위로 많아야
+    ``OMISSION_RESERVE`` 자다.
     """
 
     def __init__(self, scope: str, values: Mapping[str, Any], *, output_budget: int) -> None:
@@ -332,15 +355,26 @@ class Boundary:
         cost = len(text) - sum(len(piece) * count for piece, count in absorbed.items())
         if self.omitted or self._written + cost > self._budget:
             # 한 번 닿으면 그 뒤는 전부 생략한다 — 큰 값 사이로 작은 값만 새어 들어가 문맥 없는
-            # 조각이 남지 않게. 표기도 내지 않는다: 반쯤 잘린 경계를 만들지 않는다
+            # 조각이 남지 않게. 경계 표기도 내지 않는다: 반쯤 잘린 경계를 만들지 않는다.
+            # 자리 표시는 값이 아니라 경계 밖에 둔다. 개수 상한이 예산 위로 넘는 양을 묶는다
             self.omitted += 1
-            return ""
+            if self.omitted > MAX_OMISSION_MARKS:
+                return ""
+            return OMITTED_VALUE
         self._written += cost
         if fenced:
             self.marked += 1
             self._standing -= absorbed
             self._standing[text] += 1
         return text
+
+    @property
+    def mark_chars(self) -> int:
+        """생략 횟수로 센 자리 표시의 길이 합 — 렌더 상한 검사의 여유 (많아야 ``OMISSION_RESERVE``).
+
+        출력에 남았는지는 보지 않는다 — 쓰이지 않는 캡처 안에서 낸 자리 표시도 센다.
+        """
+        return min(self.omitted, MAX_OMISSION_MARKS) * len(OMITTED_VALUE)
 
     def _neutralized(self, raw: str) -> str:
         """값 안의 이 렌더의 id 를 더 나타나지 않을 때까지 무효로 바꾼다.
@@ -444,7 +478,9 @@ __all__ = [
     "GuardedEnvironment",
     "OperationRefusedError",
     "NEUTRALIZED_ID",
+    "MAX_OMISSION_MARKS",
     "OMISSION_NOTICE",
+    "OMISSION_RESERVE",
     "TRUNCATION_NOTICE",
     "Boundary",
     "RenderLimitError",

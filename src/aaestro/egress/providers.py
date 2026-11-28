@@ -25,7 +25,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
 from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.decision import DECISION_PROXY_PREFIX
 from aaestro.decision.providers import jev
@@ -341,10 +341,11 @@ def _key_value(upstream: Upstream) -> str:
 
 def _credential(request: Request, *, bearer_only: bool = False) -> str:
     key = "" if bearer_only else request.headers.get("x-api-key", "").strip()
-    if key:
-        return key
-    scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    return token.strip() if scheme.lower() == "bearer" else ""
+    if not key:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        key = token.strip() if scheme.lower() == "bearer" else ""
+    # 레지스트리가 400 으로 거절할 길이 — 자격 없음과 같이 묻지 않는다 (라우팅 전 검사도 이것, #775)
+    return key if len(key) <= MAX_CREDENTIAL_CHARS else ""
 
 
 def _require_credential(request: Request) -> None:
