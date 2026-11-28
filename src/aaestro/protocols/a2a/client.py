@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import errno
+import socket
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
@@ -89,6 +91,17 @@ class PeerTransport(Protocol):
     ) -> TaskResult:
         """peer 에게 태스크를 보내고 결과를 받는다."""
         ...
+
+
+# 연결 수립 실패로 보는 errno. EHOSTUNREACH · ENETUNREACH 는 연결 뒤에도 드물게 날 수 있으나
+# 감수한다 (#776). ECONNRESET · EPIPE · ETIMEDOUT · ENETDOWN 은 전송 뒤에도 나므로 끊김으로 센다
+PRE_CONNECT_ERRNOS = frozenset({errno.ECONNREFUSED, errno.EHOSTUNREACH, errno.ENETUNREACH})
+
+
+def _failed_before_connect(err: OSError) -> bool:
+    return isinstance(err, (ConnectionRefusedError, socket.gaierror)) or (
+        err.errno in PRE_CONNECT_ERRNOS
+    )
 
 
 @dataclass
@@ -305,7 +318,13 @@ class A2AClient:
             raise task_rejected(
                 self.agent, callee, reason="call timeout", timeout_s=self.timeout_s, cutoff=True
             ) from err
-        except (ConnectionError, OSError) as err:
+        except OSError as err:
+            if not _failed_before_connect(err):
+                # 연결 뒤에도 날 수 있는 오류 (reset · broken pipe) — 전송 뒤일 수 있다 (#776)
+                raise task_rejected(
+                    self.agent, callee, reason=type(err).__name__, cutoff=True
+                ) from err
+            # 연결을 맺기 전의 실패 — 요청이 나가지 않았다
             raise unreachable(self.agent, callee, reason=type(err).__name__) from err
         except AaestroError:
             # transport 가 이미 분류했다 — 피호출자의 A2A_004 를 A2A_001 로 뭉개면 회수(설정)와

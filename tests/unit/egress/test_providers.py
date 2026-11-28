@@ -8,7 +8,7 @@ import json
 import httpx
 import pytest
 
-from aaestro.access.model import ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
 from aaestro.egress.connect import EgressMode
 from aaestro.egress.providers import (
     ANTHROPIC_ENDPOINTS,
@@ -133,6 +133,28 @@ async def test_no_identity_unknown_identity_and_no_decision_never_reach_the_prov
         response = await call(client, key=key)
 
     assert response.status_code == status and provider.seen == []
+
+
+@pytest.mark.parametrize("header", ["x-api-key", "authorization"])
+async def test_an_overlong_credential_is_refused_without_asking_the_registry(header):
+    """레지스트리가 400 으로 거절할 길이는 묻지 않는다 — 상한 그대로는 묻는다 (#775)."""
+
+    def identity(credential: str) -> dict[str, str]:
+        value = credential if header == "x-api-key" else f"Bearer {credential}"
+        return {header: value}
+
+    registry, provider = Registry(), Provider()
+    async with app_for(registry, provider) as client:
+        at_limit = "x" * MAX_CREDENTIAL_CHARS
+        response = await call(client, key=None, **identity(at_limit))
+        assert response.status_code == 401 and registry.asked == [(at_limit, "anthropic")]
+
+        registry.asked.clear()
+        response = await call(client, key=None, **identity("x" * (MAX_CREDENTIAL_CHARS + 1)))
+
+    assert response.status_code == 401
+    assert response.json()["error"]["message"] == "agent identity required"
+    assert registry.asked == [] and provider.seen == []
 
 
 async def test_an_unknown_provider_is_not_found():

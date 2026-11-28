@@ -268,7 +268,7 @@ Answer it.
 - **Syntax that bypasses the fence is refused**, when the promptset is loaded (`MOD_003` — the
   module was published broken, like a missing template file) and again on every render
   (`MOD_004`). Before compiling, both apply three complexity limits, cheapest first: 128 KiB of
-  UTF-8 (`MAX_TEMPLATE_BYTES`, before lexing), 4096 lexer tokens with whitespace included
+  UTF-8 (`MAX_TEMPLATE_BYTES`, before lexing — the file is read only up to near the limit), 4096 lexer tokens with whitespace included
   (`MAX_TEMPLATE_TOKENS`, before parsing; `{{x}}` is 3 tokens, `{{ x }}` is 5), and an expression
   nested 16 deep (`MAX_EXPRESSION_DEPTH`, after parsing; every nested expression counts as one
   level, names and constants included, and a statement starts again at zero). A body over any of
@@ -307,23 +307,34 @@ Answer it.
 - **Values written past the budget are omitted, not failed.** Writing elements one by one puts
   a pair of markers (92 characters) around each, and a template may write a value many times.
   The renderer counts what the expressions have written; once that would pass the same 192,000
-  budget, every later value is written as nothing — no half marker is ever produced, and what
-  was already written stays whole. The prompt then carries
-  `[aaestro] Some input values were omitted: the prompt reached its input budget (N omitted).`
-  and a `template output omitted` warning is logged with the count and the budget. A template
+  budget, every later value is omitted — no half marker is ever produced, and what was already
+  written stays whole. An omitted value leaves the plain text `(omitted)` in its place, outside
+  any fence, for the first 16 omissions (`MAX_OMISSION_MARKS`); later ones are written as
+  nothing, so the placeholders add at most 144 characters over the budget. The render-limit check
+  allows 9 characters per omission (at most 144), so placeholders never cause `VAL_002`; it counts
+  placeholders that never reach the output too (inside an unused capture), so the template's text
+  may pass the limit by that much. The placeholder does not name the variable — the renderer
+  only sees values. A capture holding an omitted value (`{% set blk %}{{ big }}{% endset %}`) is
+  `(omitted)`, not empty, so `{% if blk %}` is true (false again once the 16 placeholders are used
+  up). The prompt then carries
+  `[aaestro] Some input values were omitted because the prompt reached its input budget: N in all, M marked in place as (omitted).`
+  (M is at most 16) and a `template output omitted` warning is logged with the count and the budget. A template
   that writes each variable once as a whole (`{{ items }}`) never reaches this. A single output
   larger than the budget (50,000 Korean characters through `| tojson`, six characters each) is
   omitted whole.
 - **What is refused as bad input (`VAL_002`).** A value nested more than 64 containers deep, a
   number Python cannot print (over 4,300 digits), and `*` or `**` whose result would exceed
-  the render limit or 4,300 digits — refused before it is computed (a constant expression with
-  no input in it is refused the same way: the interception point is the same). An expression
+  the render limit or 4,300 digits — refused before it is computed. A constant expression with
+  no input in it is refused at the same point, but agentd then blames the template body
+  (`MOD_004`, see below). An expression
   that fails in a render whose input was cut is `VAL_002` too, naming the cut variables: the
   index or key the template read may be gone.
 - **The render limit is the last line of defence.** Values cannot reach it, because they are
   omitted first. What can is the template's own text repeated by loops
   (`{% for a in items %}{% for b in items %}x{% endfor %}{% endfor %}`): a render longer than
-  256,000 characters stops and fails with `VAL_002`. The limits are framework constants
+  256,000 characters stops and fails with `VAL_002`. A body that reaches such a limit with no
+  input at all (a constant `*` / `**`, a loop that does not depend on input) is blamed on the
+  template instead: agentd reports `MOD_004` (see "Input or body?" below). The limits are framework constants
   (`DEFAULT_VARIABLE_LIMIT`, `DEFAULT_RENDER_LIMIT`); they are not exposed in configuration yet.
 - **Failures are typed.** Any other error while evaluating a template whose input was not cut
   (division by zero, a type mismatch) is `MOD_004`
@@ -336,20 +347,35 @@ Answer it.
 
 - A template that reads inside a value by index or fixed key (`{{ items[10].title }}`,
   `{{ meta.author }}`) fails with `VAL_002` when the cut removed that place.
-- Static text inside a loop grows with the input; past the render limit that is `VAL_002`.
+- Static text inside a loop grows with the input; past the render limit that is `VAL_002`
+  (intended: cutting the template's own text would cut its instructions).
 - A template that writes the same captured block (`{% set %}`, macro) several times, mixed with
   top-level output, is counted loosely by the output budget and can be caught by the render
-  limit (`VAL_002`) instead of being omitted.
-- Omission empties values only; the template text around them stays.
+  limit (`VAL_002`) instead of being omitted (intended, same reason).
+- Omission replaces values only; the template text around them stays.
 - Only `*` and `**` are refused before computing. Other operations — widths (`center`, `ljust`,
   `format`), `join`, `replace('', …)`, accumulating concatenation, nested loops with no body —
   are not bounded by the renderer itself. Templates do not use a value as a width,
   a separator or a repeat count (Promptset rule "No Logic in Templates"). agentd therefore renders
   each template in a child process of its own (`agentd/render.py`): the child may use 64 MiB of
   address space beyond what it started with (`RENDER_MEMORY_HEADROOM`) and the parent stops it
-  after 2 seconds of wall time (`RENDER_TIMEOUT_S`). Either limit fails the task with `VAL_002`
-  (`details.kind: memory | time`) while the daemon keeps answering health checks, cancellations
-  and other tasks. A child that dies without replying, or replies beyond the size limit, is
+  after 2 seconds of wall time (`RENDER_TIMEOUT_S`); the child also stops itself once it has
+  used half of that as CPU time (`CPU_SHARE`). Each limit fails the task with `VAL_002`
+  (`details.kind: memory | cpu | time`) while the daemon keeps answering health checks,
+  cancellations and other tasks. Only `time` — the wall clock ran out before the child got its
+  CPU share, as under CPU starvation — is retryable; `cpu` and `memory` are deterministic. A long
+  C operation holding the GIL delays the CPU signal, so the wall clock can still win (`time`).
+  **Input or body?** When a render fails on a limit (`cpu`, `memory`, the render limit
+  `output`, or a refused `*` / `**` `operation`), agentd renders the same template once more,
+  under its own deadline, without the task input: required variables get the zero value of their
+  type (`""`, `0`, `false`, `[]`, `{}`), optional ones are left out so their declared default
+  (or null) applies. If that render reaches a limit too, the template body is to blame:
+  `MOD_004`, not retryable, with the first failure's `details.kind`. Otherwise — success, any
+  other error, or the wall clock — the first `VAL_002` stands. Warnings and notices of the second
+  render are dropped. A template with no declared variables (including `system`) already had
+  no input, so it is not rendered again and is blamed directly; for `system` the code is
+  `MOD_003`, the startup check. Only agentd's sandbox does this; an in-process
+  `LoadedPromptset.render` still raises `VAL_002`. A child that dies without replying, or replies beyond the size limit, is
   `INTERNAL_001`; a task deadline or cancellation stops the child and stays `TO_001` /
   canceled. The child receives the task input over a pipe only after its limits are set, and
   serialising, starting, sending and rendering share one deadline. A serialised input larger than

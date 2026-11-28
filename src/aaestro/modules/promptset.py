@@ -33,6 +33,8 @@ from aaestro.core.manifest import SemVer
 from aaestro.modules.boundary import (
     DEFAULT_RENDER_LIMIT,
     FENCE_COST,
+    MAX_OMISSION_MARKS,
+    MAX_TEMPLATE_BYTES,
     OMISSION_NOTICE,
     TRUNCATION_NOTICE,
     Boundary,
@@ -67,6 +69,16 @@ _TYPE_CHECKS: dict[str, type | tuple[type, ...]] = {
     "array": (list, tuple),
     "object": dict,
 }
+
+ZERO_VALUES: dict[str, type] = {
+    "string": str,
+    "integer": int,
+    "number": int,
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
+"""필수 변수의 타입별 0값 생성자 — 입력 없이도 상한에 닿는 본문을 가르는 다시 렌더에 쓴다 (#756)."""
 
 
 class VariableSpec(BaseModel):
@@ -305,7 +317,7 @@ class LoadedPromptset(BaseModel):
             compiled = environment.from_string(source)
             compiling = False
             boundary.arm()
-            body = self._collect(compiled.generate(**guarded))
+            body = self._collect(compiled.generate(**guarded), boundary)
         except MemoryError:
             # 삼키지 않는다 — 프로세스의 상태에 대한 신호이지 이 템플릿의 실패가 아니다
             raise
@@ -324,7 +336,11 @@ class LoadedPromptset(BaseModel):
             raise failure
 
         if boundary.omitted:
-            notices.append(OMISSION_NOTICE.format(count=boundary.omitted))
+            notices.append(
+                OMISSION_NOTICE.format(
+                    count=boundary.omitted, marked=min(boundary.omitted, MAX_OMISSION_MARKS)
+                )
+            )
             log.warning(
                 "template output omitted",
                 module_ref=self.ref,
@@ -337,17 +353,19 @@ class LoadedPromptset(BaseModel):
         # 안내문은 경계 밖 맨 앞에 선다 — 이 렌더 결과 안에서는 값이 안내문 앞에 끼어들 수 없다
         return "\n".join([*notices, "", body]) if notices else body
 
-    def _collect(self, pieces: Iterator[str]) -> str:
+    def _collect(self, pieces: Iterator[str], boundary: Boundary) -> str:
         """렌더 조각을 모은다 — 상한을 넘는 순간 멈춘다.
 
         값 출력은 훅이 예산에서 생략하므로, 여기서 넘치는 것은 반복문이 부풀린 템플릿의 정적인
-        글이다. 수억 자를 다 만든 뒤에 재지 않는다.
+        글이다. 수억 자를 다 만든 뒤에 재지 않는다. 생략 횟수만큼 (``boundary.mark_chars``, 많아야
+        ``OMISSION_RESERVE``) 여유를 둔다 — 출력에 남지 않은 자리 표시도 세므로 템플릿 글이 상한을
+        그만큼 넘을 수 있다.
         """
         kept: list[str] = []
         length = 0
         for piece in pieces:
             length += len(piece)
-            if length > self.render_limit:
+            if length - boundary.mark_chars > self.render_limit:
                 raise RenderLimitError(length, self.render_limit)
             kept.append(piece)
         return "".join(kept)
@@ -360,14 +378,14 @@ class LoadedPromptset(BaseModel):
                 category=ErrorCategory.VALIDATION,
                 code=ErrorCode.VAL_002,
                 message=f"rendered prompt exceeds the limit: {template}",
-                details={**details, "length": err.length, "limit": err.limit},
+                details={**details, "kind": "output", "length": err.length, "limit": err.limit},
             )
         if isinstance(err, OperationRefusedError):
             return AaestroError(
                 category=ErrorCategory.VALIDATION,
                 code=ErrorCode.VAL_002,
                 message=f"template operation would exceed the limit: {template}",
-                details={**details, "operator": err.operator},
+                details={**details, "kind": "operation", "operator": err.operator},
             )
         if truncated:
             # 잘린 값에서 템플릿이 읽던 자리 (첨자 · 고정 키) 가 사라졌을 수 있다 — 템플릿의 결함이
@@ -500,7 +518,7 @@ class LoadedPromptset(BaseModel):
                     details={"promptset": self.ref, "template": template},
                 )
             try:
-                return str(resolved.read_text(encoding="utf-8"))
+                return _read_capped(resolved)
             except OSError as err:
                 raise AaestroError(
                     category=ErrorCategory.MODULE,
@@ -591,7 +609,7 @@ def _check_template_files(
                     details={"promptset": ref, "template": printable_label(name)},
                 )
             try:
-                source = resolved.read_text(encoding="utf-8")
+                source = _read_capped(resolved)
             except OSError as err:
                 raise AaestroError(
                     category=ErrorCategory.MODULE,
@@ -628,6 +646,17 @@ def _inside_root(root: Path, candidate: Path) -> Path | None:
         return inside(root, candidate)
     except ValueError:  # NUL 이 든 경로 — resolve 가 던진다
         return None
+
+
+def _read_capped(path: Path) -> str:
+    """템플릿을 상한 근처까지만 읽는다 (#769) — ``read_text`` 와 같은 디코딩 · 개행 변환.
+
+    글자 수 기준으로 ``MAX_TEMPLATE_BYTES + 1`` 까지만 읽으면 상한을 넘는 파일은
+    ``_check_source`` 의 바이트 검사가 그대로 거절한다.
+    상한 뒤에 있는 디코딩 오류는 bytes 거절로 나간다.
+    """
+    with path.open(encoding="utf-8") as handle:
+        return handle.read(MAX_TEMPLATE_BYTES + 1)
 
 
 def _is_file(candidate: Path) -> bool:

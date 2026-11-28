@@ -13,6 +13,7 @@ import json
 import multiprocessing
 import os
 import resource
+import signal
 import struct
 import threading
 import time
@@ -59,15 +60,47 @@ TEMPLATES = {
         "{{ q | center(width) | length }}\n",
         {"q": {"type": "string"}, "width": {"type": "integer"}},
     ),
-    # 출력 없는 중첩 반복 — 렌더 상한에 닿지 않고 CPU 만 쓴다. 같은 프로세스에서는 1초 남짓
+    # 출력 없는 중첩 반복 — 렌더 상한에 닿지 않고 CPU 만 쓴다. 같은 프로세스에서는 1초 남짓.
+    # n 은 필수라 입력 없는 다시 렌더가 0값 (n=0) 으로 성공한다 — 처음의 VAL_002 가 남는 경로 (#756)
     "loop": (
         "{% for i in range(n) %}{% for j in range(n) %}{% endfor %}{% endfor %}done\n",
-        {"n": {"type": "integer"}},
+        {"n": {"type": "integer", "required": True}},
     ),
     # 반복문의 정적 글이 렌더 상한을 넘긴다 — 값은 그 전에 잘린다
     "spill": (
         "{{ q }}{% for i in range(n) %}xxxxxxxxxx{% endfor %}\n",
         {"q": {"type": "string"}, "n": {"type": "integer"}},
+    ),
+    # 입력과 무관하게 상한에 닿는 본문 — 0값으로 다시 렌더해도 같다 (#756)
+    "body-cpu": (
+        "{{ q }}{% for i in range(100000) %}{% for j in range(100000) %}{% endfor %}{% endfor %}",
+        {"q": {"type": "string"}},
+    ),
+    "body-memory": ("{{ q }}{{ 'a' | center(300000000) | length }}", {"q": {"type": "string"}}),
+    "body-output": (
+        "{{ q }}{% for i in range(100000) %}xxxxxxxxxx{% endfor %}",
+        {"q": {"type": "string"}},
+    ),
+    "body-operation": ("{{ q }}{{ 'a' * 1000000000 }}", {"q": {"type": "string"}}),
+    # 선언 default 나 빠진 선택 변수 (None) 가 고르는 폭탄 — 입력이 없어도 닿는다
+    "default-bomb": (
+        "{% for i in range(n) %}{% for j in range(n) %}{% endfor %}{% endfor %}",
+        {"n": {"type": "integer", "default": 100_000}},
+    ),
+    "none-bomb": (
+        "{% if q is none %}{% for i in range(100000) %}{% for j in range(100000) %}"
+        "{% endfor %}{% endfor %}{% endif %}",
+        {"q": {"type": "string"}},
+    ),
+    # 입력 없는 렌더에서만 잘림 WARN 이 난다 (default 가 변수 상한을 넘는다) — 버려져야 한다
+    "warn-bomb": (
+        "{{ pad }}{% for i in range(100000) %}xxxxxxxxxx{% endfor %}",
+        {"pad": {"type": "string", "default": "x" * 70_000}},
+    ),
+    # 입력 탓 메모리 폭탄이지만 0값 렌더는 0 나누기로 끝난다 — 판정 불가라 VAL_002 그대로
+    "zero-divides": (
+        "{{ (q | center(width) | length) // width }}",
+        {"q": {"type": "string"}, "width": {"type": "integer"}},
     ),
 }
 
@@ -90,8 +123,10 @@ DENSE = {
 }
 TEMPLATES.update({name: (body, {"x": {"type": "string"}}) for name, body in DENSE.items()})
 MEMORY_BOMB = {"q": "a", "width": 300_000_000}
-TIME_BOMB = {"n": 5000}
+TIME_BOMB = {"n": 100_000}
 FAST_TIMEOUT_S = 0.2
+# CPU 소진이 부하에서도 벽시계보다 먼저 닿게 — 0.3초 CPU 를 10초 안에 받으면 된다 (#756, #758)
+CPU_BOUND = {"timeout_s": 10.0, "cpu_s": 0.3}
 HEADER_TIMEOUT_S = 1.0  # 자식이 머리를 쓸 시간은 넉넉히, 멈춘 3초보다는 짧게
 
 
@@ -191,7 +226,7 @@ async def test_render_dense_body_at_the_token_limit_fits_half_the_headroom(regis
 
 async def test_a_time_bomb_fails_the_task_while_the_daemon_keeps_answering(registry):
     """렌더 동안 이벤트 루프가 돌아야 health 가 답한다 — 같은 프로세스 렌더는 루프를 멈춘다."""
-    executor = await standard_executor(registry, RenderSandbox(timeout_s=FAST_TIMEOUT_S))
+    executor = await standard_executor(registry, RenderSandbox(**CPU_BOUND))
     app = agentd.build_app(make_manifest(), executor, token="agent-token")
     ticks = 0
 
@@ -216,12 +251,83 @@ async def test_a_time_bomb_fails_the_task_while_the_daemon_keeps_answering(regis
         beat.cancel()
 
     assert result.error is not None
+    # 입력 탓이다 — 입력 없는 다시 렌더 (n=0) 는 성공하므로 처음의 VAL_002 가 남는다
     assert result.error.code == "VAL_002"
-    assert result.error.details["kind"] == "time"
-    assert result.error.details["limit_s"] == FAST_TIMEOUT_S
-    # CPU 기아 같은 일시 장애일 수 있다 — 멱등 캐시에 영구 실패로 남지 않게
-    assert result.error.retryable is True
+    assert result.error.details["kind"] == "cpu"
+    assert result.error.details["limit_s"] == CPU_BOUND["cpu_s"]
+    # CPU 를 다 쓴 렌더는 결정적이다 — 다시 보내도 같다 (#756)
+    assert result.error.retryable is False
     assert ticks >= 10
+
+
+async def test_a_starved_render_is_a_retryable_wall_clock_time_out(registry):
+    """CPU 를 받지 못해 벽시계를 넘은 렌더는 일시 장애다 — 본문 판정 근거도 아니다 (#756)."""
+    sandbox = RenderSandbox(timeout_s=FAST_TIMEOUT_S, child_hook=starve)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await sandbox.render(promptset(registry), "default", {"q": "x"}, agent="a")
+
+    error = exc_info.value
+    assert (error.code, error.details["kind"], error.retryable) == ("VAL_002", "time", True)
+    assert error.details["limit_s"] == FAST_TIMEOUT_S
+
+
+@pytest.mark.parametrize(
+    ("template", "kind", "variables"),
+    [
+        ("body-cpu", "cpu", {"q": "x"}),
+        ("body-memory", "memory", {"q": "x"}),
+        ("body-output", "output", {"q": "x"}),
+        ("body-operation", "operation", {"q": "x"}),
+        ("default-bomb", "cpu", {}),
+        ("none-bomb", "cpu", {}),
+    ],
+)
+async def test_a_body_that_reaches_a_limit_without_input_is_mod_004(
+    registry, template, kind, variables
+):
+    """0값 입력으로도 상한에 닿으면 본문 탓이다 — 입력을 바꿔 다시 보내도 같다 (#756)."""
+    executor = await standard_executor(registry, RenderSandbox(**CPU_BOUND))
+
+    result = await executor.execute(make_task(node_id=template, input=variables))
+
+    assert result.error is not None
+    assert (result.error.code, result.error.details["kind"]) == ("MOD_004", kind)
+    assert result.error.retryable is False
+
+
+async def test_the_input_free_render_drops_its_warnings(registry):
+    """다시 렌더는 실제 입력의 렌더가 아니다 — 그 WARN 이 태스크의 로그에 섞이지 않는다."""
+    with capture_logs() as logs, pytest.raises(AaestroError) as exc_info:
+        await RenderSandbox(**CPU_BOUND).render(
+            promptset(registry), "warn-bomb", {"pad": "y"}, agent="a"
+        )
+
+    assert (exc_info.value.code, exc_info.value.details["kind"]) == ("MOD_004", "output")
+    assert [log for log in logs if log["event"] == "template variable truncated"] == []
+
+
+async def test_a_zero_value_render_that_fails_otherwise_keeps_val_002(registry):
+    with pytest.raises(AaestroError) as exc_info:
+        await RenderSandbox(**CPU_BOUND).render(
+            promptset(registry), "zero-divides", MEMORY_BOMB, agent="a"
+        )
+
+    assert (exc_info.value.code, exc_info.value.details["kind"]) == ("VAL_002", "memory")
+
+
+async def test_a_system_template_that_reaches_a_limit_is_mod_003(registry, tmp_path):
+    """system 은 입력이 없다 — 다시 렌더하지 않고 기동 검사의 MOD_003 (#756)."""
+    root = tmp_path / "modules" / "promptsets" / "test" / "0.1.0" / "templates"
+    (root / "system.j2").write_text("{{ 'a' | center(300000000) | length }}", encoding="utf-8")
+
+    with pytest.raises(AaestroError) as exc_info:
+        await agentd.load_modules(
+            make_manifest(), registry, memory=None, peers=None, sandbox=RenderSandbox(**CPU_BOUND)
+        )
+
+    error = exc_info.value
+    assert (error.code, error.details["kind"], error.retryable) == ("MOD_003", "memory", False)
 
 
 async def test_the_system_template_is_rendered_in_the_child_process(registry):
@@ -251,6 +357,11 @@ def oversized_reply(conn: Connection) -> None:
 
 def stall(conn: Connection) -> None:
     time.sleep(60)
+
+
+def starve(conn: Connection) -> None:
+    """CPU 를 받지 못하는 자식 — 멈춘 채 벽시계만 흐른다."""
+    os.kill(os.getpid(), signal.SIGSTOP)
 
 
 SECRET = "secret-value-from-task-input"

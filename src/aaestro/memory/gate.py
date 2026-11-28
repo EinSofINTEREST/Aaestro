@@ -22,7 +22,7 @@ import structlog
 from pydantic import ValidationError
 
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import Mode, ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, Mode, ResourceKind
 from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import (
@@ -96,6 +96,9 @@ class RegistryGate:
     async def admit(self, presented: str | None, run_id: str | None = None) -> AccessToken:
         if not presented:
             raise unauthorized("memory token is required")
+        if len(presented) > MAX_CREDENTIAL_CHARS:
+            # 레지스트리가 400 으로 거절할 길이 — 묻지 않고 모르는 신원과 같은 MEM_001 (#775)
+            raise unauthorized("memory token is not recognised")
         agent, source = await self.client.identify(presented)
         if agent is None:
             # 모르는 신원, 폐기된 신원, 판정 불가 모두 — 무엇이 없는지 알려주지 않는다

@@ -38,7 +38,7 @@ from starlette.background import BackgroundTask
 
 from aaestro.access.baselines import url_target
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import McpTransport, sidecar_url
 from aaestro.egress.connect import UNKNOWN_IDENTITY, EgressMode, is_public, resolve
@@ -422,7 +422,10 @@ class McpTermination:
 
 def _bearer(request: Request) -> str:
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
-    return token.strip() if scheme.lower() == "bearer" else ""
+    token = token.strip() if scheme.lower() == "bearer" else ""
+    # 미들웨어 없이 라우터를 쓰는 경우의 다층 방어 — 운영에서는 라우팅 전 검사가 같은 기준으로
+    # 먼저 거른다. 레지스트리가 400 으로 거절할 길이는 자격 없음과 같이 묻지 않는다 (#775)
+    return token if len(token) <= MAX_CREDENTIAL_CHARS else ""
 
 
 def _http_error(status: int, message: str, code: str | None = None) -> JSONResponse:

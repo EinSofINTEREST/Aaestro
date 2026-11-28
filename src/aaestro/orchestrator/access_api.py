@@ -20,7 +20,7 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from aaestro.access.model import Mode, ResourceKind, Rule, mode_problem
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, Mode, ResourceKind, Rule, mode_problem
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.http_auth import admit_first, presented_token, require_token
@@ -85,13 +85,13 @@ class VerifyRequest(BaseModel):
 class IdentityRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    credential: str = Field(min_length=1, max_length=512)
+    credential: str = Field(min_length=1, max_length=MAX_CREDENTIAL_CHARS)
 
 
 class RunRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    credential: str = Field(min_length=1, max_length=512)
+    credential: str = Field(min_length=1, max_length=MAX_CREDENTIAL_CHARS)
     run_id: str
 
     @field_validator("run_id")
@@ -104,7 +104,7 @@ class RunRequest(BaseModel):
 
 
 class DecisionRequest(_Request):
-    credential: str = Field(min_length=1, max_length=512)
+    credential: str = Field(min_length=1, max_length=MAX_CREDENTIAL_CHARS)
     target: str = _TARGET
 
 
