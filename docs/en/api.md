@@ -1615,6 +1615,16 @@ With or without a registry, an agent's A2A port answers two things only: the age
 - **Only new tasks are taken.** `SendMessage` and `SendStreamingMessage` are the only requests
   served, and the caller is checked before a task is created — a request without a valid token or
   ticket costs the callee no task and never reaches the agent.
+  A refused send is answered with `-32004` and a fixed message that carries only the code and the
+  callee — `[a2a:A2A_004] a2a call not admitted by planner`, or `[network:ACC_002] …` when the
+  registry could not be reached. The caller name in the request headers is an unverified claim, so
+  it appears in neither the answer nor the logs, and the refusal is not logged at ERROR — except `misconfigured`, where the registry rejected the
+  callee's own credential, which needs an operator and stays at ERROR (#744).
+- **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`). The cap is checked before the caller
+  is: a larger declared `Content-Length` is refused without reading the body, and a body without one
+  is refused as soon as what was read passes the cap. The answer is `-32600` ("request body too
+  large"), counted as `malformed`, and it closes the connection (`connection: close`) since the body
+  was not read to the end (#744).
 - **Tasks cannot be read back or cancelled.** `GetTask`, `ListTasks`, `SubscribeToTask`,
   `CancelTask`, the push-notification config requests and `GetExtendedAgentCard` are refused with
   "This operation is not supported" (`-32004`). The answer is the same for every caller and for
