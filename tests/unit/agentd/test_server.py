@@ -731,6 +731,32 @@ def test_a_caller_claimed_through_the_control_api_is_dropped(path):
     assert seen == [None]
 
 
+@pytest.mark.parametrize("path", ["/v1/invoke", "/v1/stream"])
+@pytest.mark.parametrize("caller", [None, "researcher"])
+def test_a_run_participation_claimed_through_the_control_api_is_dropped(path, caller):
+    """run 참여 확인은 A2A 수신 입구만 채운다 — 본문의 ``caller_in_run`` 은 버린다 (#765)."""
+    seen = []
+
+    class Recording(FakeExecutor):
+        async def execute(self, task):
+            seen.append((task.caller, task.caller_in_run))
+            return await super().execute(task)
+
+        async def stream(self, task):
+            seen.append((task.caller, task.caller_in_run))
+            async for event in super().stream(task):
+                yield event
+
+    client, _ = make_client(Recording())
+    body = {**task_payload(), "caller_in_run": True}
+    if caller is not None:
+        body["caller"] = caller
+
+    client.post(path, json=body, headers=AUTH)
+
+    assert seen == [(None, False)]
+
+
 # --- 진행 중 태스크의 키 (#400) -----------------------------------------------------------
 
 

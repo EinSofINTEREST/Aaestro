@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol, get_type_hints, runtime_checkable
 
 import structlog
@@ -61,8 +61,15 @@ class SkillContext:
     caller: str | None = None
     """The confirmed A2A caller of this task — None for graph and direct tasks.
 
-    A2A 로 받은 태스크의 확인된 호출자 (``TaskRequest.caller``) — 그 태스크의 ``memory`` 는 읽기 ·
-    쓰기 모두 run 을 싣지 않는다 (#695).
+    A2A 로 받은 태스크의 확인된 호출자 (``TaskRequest.caller``). 그 태스크의 기억이 run 을 싣는지는
+    ``memory_run_id`` 가 정한다.
+    """
+    memory_run_id: str | None = field(kw_only=True)
+    """The run memory access carries — ``TaskRequest.memory_run_id``; None means no run.
+
+    기억 접근 (``memory`` · ``memory_search``) 에 싣는 run (#765). A2A 로 받은 태스크는 레지스트리가
+    호출자의 run 참여를 확인했을 때만 ``run_id`` 와 같다. 기본값이 없다 — 만드는 쪽이 빠뜨려 그래프
+    태스크의 기억이 조용히 run 없이 가지 않게, 생성에서 ``TypeError`` 로 드러난다.
     """
     memory: MemoryAccess | None = None
     """Memory access bound to this task's run (``TaskMemory``) — None without memory access.

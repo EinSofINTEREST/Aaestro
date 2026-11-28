@@ -130,6 +130,13 @@ spec:
      agentd 가 거절한다 (fail closed, WARN 에 graph · agent). `AAESTRO_*` 키는 매니페스트
      `env_allowlist` 에 적을 수 없다. 레지스트리 모드에는 opt-in 이 필요 없다. SDK 의 task 조회 · 취소 메서드(`GetTask` / `ListTasks` / `CancelTask`)는 이 분리의
      밖이다 (#414)
+   - **`run_id` 도 보낸 쪽이 고른다**: 레지스트리 모드의 피호출자는 태스크를 실행하기 전에 표와 run id 로
+     호출자가 그 run 의 노드인지 묻고 (`POST /v1/access/a2a/runs`, 피호출자 자신의 신원), 참일 때만 기억
+     접근 (skill 의 `TaskMemory` · `memory_search`) 에 그 run 을 싣는다 (`TaskRequest.caller_in_run`, #765).
+     아니거나 판정할 수 없으면 거절하지 않고 run 없이 진행하고 INFO (`a2a_caller` · `run_id` ·
+     `decision_source`) 를 남긴다. `direct-` run 은 묻지 않는다. 토큰 모드는 묻지 않으므로 늘 run 없이 간다.
+     Control API 본문의 `caller_in_run` 은 `caller` 와 같이 버린다. auto-recall 은 아직 태스크의 `run_id`
+     를 싣는다 — 노드인 다른 run 의 id 를 대는 위임의 한계가 회상에 남는다 (01 Access Control 권한 모델 7)
    - 로그 · 메트릭 · 응답의 `task_id` / `a2a_task_id` 는 보낸 쪽이 준 그대로다 — 갈리는 것은 내부
      키뿐이다
 

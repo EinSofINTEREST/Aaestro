@@ -204,6 +204,10 @@ class AccessClient:
     )
     _runs: dict[tuple[str, str], _Cached] = field(default_factory=dict, init=False)
     _runs_denied: dict[tuple[str, str], _Cached] = field(default_factory=dict, init=False)
+    _caller_runs: dict[tuple[str, str, str], _Cached] = field(default_factory=dict, init=False)
+    _caller_runs_denied: dict[tuple[str, str, str], _Cached] = field(
+        default_factory=dict, init=False
+    )
 
     # --- 판정 ---------------------------------------------------------------
 
@@ -291,6 +295,30 @@ class AccessClient:
         if answer is None:
             return False, {}, source
         return answer[0], dict(answer[1]), source
+
+    async def caller_run_participation(
+        self, ticket: str, caller: str, run_id: str
+    ) -> tuple[bool, DecisionSource]:
+        """Whether the caller behind an inbound ticket is a node of ``run_id`` (#765).
+
+        피호출자가 위임 태스크의 run 으로 run space 를 써도 되는지 — bearer 는 피호출자 자신의
+        신원이다. 캐시 · 무효화 · 장애 시 동작은 판정과 같다: 레지스트리에 닿지 않고 캐시도 없으면
+        참여자가 아니다 (run 없이 진행한다).
+        """
+
+        async def fetch() -> tuple[Any, int, float | None]:
+            body = await self._post("/v1/access/a2a/runs", {"ticket": ticket, "run_id": run_id})
+            return _need(body, "node") is True, _version(body), None
+
+        # 표도 키에 든다 — 같은 이름이 다른 그래프의 신원으로 받은 표에 답을 빌려주지 않게
+        node, source = await self._cached(
+            (self._caller_runs, self._caller_runs_denied),
+            (caller, run_id, _hash(ticket)),
+            fetch,
+            limit=MAX_CACHED_RUNS,
+            allowed=lambda value: value is True,
+        )
+        return node is True, source
 
     async def verify_ticket(self, ticket: str) -> Verdict:
         """Decide an inbound A2A call — the bearer is the callee's own identity (#281)."""
@@ -443,6 +471,8 @@ class AccessClient:
             self._decisions_denied,
             self._runs,
             self._runs_denied,
+            self._caller_runs,
+            self._caller_runs_denied,
         )
         if not any(caches):
             return

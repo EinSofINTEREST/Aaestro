@@ -177,7 +177,9 @@ async def test_skills_see_no_memory_without_memory_access():
 
     registry = AgentToolRegistry(agent="planner", skillsets=[Skillset(LoadedSkill(REMEMBER, peek))])
     await registry.call(
-        "remember", {"space": "x"}, SkillContext(agent="a", task_id="t", run_id="r")
+        "remember",
+        {"space": "x"},
+        SkillContext(agent="a", task_id="t", run_id="r", memory_run_id="r"),
     )
 
     assert seen == [None]
@@ -188,7 +190,9 @@ async def test_memory_append_is_not_a_model_tool():
     registry = AgentToolRegistry(agent="planner", memory=object())
 
     with pytest.raises(AaestroError) as exc_info:
-        await registry.call("memory_append", {}, SkillContext(agent="a", task_id="t", run_id="r"))
+        await registry.call(
+            "memory_append", {}, SkillContext(agent="a", task_id="t", run_id="r", memory_run_id="r")
+        )
 
     assert exc_info.value.code == ErrorCode.MOD_001
 
@@ -214,7 +218,9 @@ async def test_concurrent_tasks_sharing_one_registry_each_append_with_their_own_
     await asyncio.gather(
         *(
             registry.call(
-                "remember", {"space": "scratch"}, SkillContext(agent="planner", task_id=t, run_id=r)
+                "remember",
+                {"space": "scratch"},
+                SkillContext(agent="planner", task_id=t, run_id=r, memory_run_id=r),
             )
             for t, r in (("task-a", "run-a"), ("task-b", "run-b"))
         )
@@ -299,6 +305,49 @@ async def test_an_a2a_tasks_skill_writes_without_the_run_the_peer_chose():
         refused = outcomes["scratch"]
         assert isinstance(refused, AaestroError), refused
         assert refused.code == ErrorCode.MEM_001
+
+
+@pytest.mark.parametrize(
+    ("caller", "caller_in_run", "carried"),
+    [
+        (None, False, "run-1"),  # 그래프 · direct 태스크
+        ("researcher", True, "run-1"),  # 레지스트리가 호출자의 run 참여를 확인한 위임 (#765)
+        ("researcher", False, None),  # 확인되지 않은 위임 — peer 가 고른 run 이다
+    ],
+)
+async def test_a_skill_and_memory_search_carry_the_run_only_when_it_is_trusted(
+    caller, caller_in_run, carried
+):
+    access = Recording()
+
+    async def remember(ctx: SkillContext, space: str) -> str:
+        await ctx.memory.append(space, kind="fact", content="x")
+        return "ok"
+
+    model = FakeModel(
+        [
+            remember_call("scratch", "c0"),
+            ModelResponse(
+                tool_calls=(ToolCall(id="c1", name="memory_search", arguments={"query": "x"}),)
+            ),
+            text("done"),
+        ]
+    )
+    executor = Executor(
+        agent="planner",
+        model=model,
+        tools=AgentToolRegistry(
+            agent="planner", skillsets=[Skillset(LoadedSkill(REMEMBER, remember))], memory=access
+        ),
+        render=async_render(lambda task: f"prompt:{task.template_name}"),
+    )
+
+    result = await executor.execute(
+        make_task(run_id="run-1", caller=caller, caller_in_run=caller_in_run)
+    )
+
+    assert result.status.value == "completed"
+    assert [call["run_id"] for call in access.calls] == [carried, carried]
 
 
 def test_task_memory_exposes_neither_its_client_nor_its_run_flag():

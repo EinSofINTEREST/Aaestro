@@ -323,6 +323,33 @@ async def test_an_agent_gets_a_ticket_and_the_callee_verifies_it_with_its_own_id
     assert body["decision"] == "deny", "이 작업공간에는 연결 선언이 없다 — 표는 허가가 아니다"
 
 
+async def test_the_callee_asks_whether_the_ticket_holder_is_in_a_run(api, registry):
+    """레지스트리에 run 기록이 없으면 노드도 없다 — 거절이 아니라 ``node: false`` (#765)."""
+    caller = registry.issue_identity("worker", "dep-1")
+    callee = registry.issue_identity("peer", "dep-2")
+    issued = await api.post(
+        "/v1/access/a2a/tickets", json={"callee": "peer"}, headers=bearer(caller)
+    )
+    ticket = issued.json()["ticket"]
+
+    answered = await api.post(
+        "/v1/access/a2a/runs", json={"ticket": ticket, "run_id": "run-1"}, headers=bearer(callee)
+    )
+    forged = await api.post(
+        "/v1/access/a2a/runs", json={"ticket": "forged", "run_id": "run-1"}, headers=bearer(callee)
+    )
+    malformed = await api.post(
+        "/v1/access/a2a/runs", json={"ticket": ticket, "run_id": " bad"}, headers=bearer(callee)
+    )
+
+    assert answered.status_code == 200, answered.text
+    assert answered.json()["agent"] == "worker"
+    assert answered.json()["node"] is False
+    assert forged.json() == {"agent": None, "node": False, "version": forged.json()["version"]}
+    assert malformed.status_code == 400
+    assert malformed.json()["error"]["code"] == "VAL_002"
+
+
 async def test_the_registry_accepts_exactly_the_ticket_length_the_callee_guard_lets_through(
     api, registry
 ):
@@ -346,6 +373,7 @@ async def test_the_registry_accepts_exactly_the_ticket_length_the_callee_guard_l
     [
         ("/v1/access/a2a/tickets", {"callee": "peer"}),
         ("/v1/access/a2a/verify", {"ticket": "anything"}),
+        ("/v1/access/a2a/runs", {"ticket": "anything", "run_id": "run-1"}),
     ],
 )
 @pytest.mark.parametrize("token", [CONTROL, ENFORCER, "made-up"])

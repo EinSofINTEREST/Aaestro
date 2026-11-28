@@ -14,7 +14,7 @@ from pathlib import Path
 import httpx
 import pytest
 
-from aaestro.access.baselines import A2ABaseline
+from aaestro.access.baselines import A2ABaseline, MemoryBaseline
 from aaestro.access.client import AccessClient
 from aaestro.access.model import ResourceKind
 from aaestro.access.registry import AccessRegistry
@@ -23,7 +23,7 @@ from aaestro.catalog import Catalog
 from aaestro.core.agent import TaskKey, TaskResult
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator.control import create_app as control_app
-from aaestro.orchestrator.runstore import InMemoryRunStore
+from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
 from aaestro.protocols.a2a.allowlist import Allowlist, Edge, issue_token
 from aaestro.protocols.a2a.client import A2AClient, A2AServer
 from aaestro.protocols.a2a.server import InboundGuard
@@ -35,14 +35,30 @@ from tests.unit.protocols.a2a.test_sdk import serve, transport_to
 REPO_ROOT = Path(__file__).resolve().parents[4]
 GRAPH = "research-pipeline"
 ENFORCER = "enforcer-token"
+IN_RUN = "run-0001"
+OTHER_RUN = "run-other"
 
 
 class Stack:
     def __init__(self) -> None:
         catalog = Catalog.under(REPO_ROOT)
         store = InMemoryAccessStore()
+        # run 참여 판정 (#765) — planner · researcher 가 노드인 run 과 planner 만의 run
+        self.runs = InMemoryRunStore()
+        for run_id, agents in ((IN_RUN, ("planner", "researcher")), (OTHER_RUN, ("planner",))):
+            self.runs.upsert(
+                RunRecord(
+                    run_id=run_id, graph=GRAPH, mode="mission", status="running", agents=agents
+                )
+            )
         self.registry = AccessRegistry(
-            store=store, catalog=catalog, baselines={ResourceKind.A2A: A2ABaseline(catalog, store)}
+            store=store,
+            catalog=catalog,
+            baselines={
+                ResourceKind.A2A: A2ABaseline(catalog, store),
+                ResourceKind.MEMORY: MemoryBaseline(catalog, runs=self.runs),
+            },
+            runs=self.runs,
         )
         self.credentials = {
             name: self.registry.issue_identity(name, "dep-1", graph=GRAPH)
@@ -71,9 +87,11 @@ class Stack:
 
         self.callers: list[str | None] = []
         self.keys: list[TaskKey] = []
+        self.in_run: list[bool] = []
 
         async def handle(task):
             self.callers.append(task.caller)
+            self.in_run.append(task.caller_in_run)
             self.keys.append(task.key)
             return TaskResult.completed(task, output={"plan": "ok"})
 
@@ -406,3 +424,75 @@ async def test_an_undecidable_ticket_is_counted_apart_from_a_denial(
         )
         == 1.0
     )
+
+
+# --- 위임 태스크의 run 참여 (#765) --------------------------------------------------
+
+
+async def test_a_caller_that_is_a_node_of_the_run_delegates_with_the_run(stack):
+    """호출자 · 피호출자가 모두 그 run 의 노드면 태스크가 run 참여 확인을 싣는다."""
+    result = await stack.caller().call("planner", make_task(run_id=IN_RUN))
+
+    assert result.status.value == "completed"
+    assert stack.callers == ["researcher"]
+    assert stack.in_run == [True]
+
+
+@pytest.mark.parametrize("run_id", [OTHER_RUN, "never-ran", "direct-1"])
+async def test_a_run_the_caller_is_not_a_node_of_is_not_trusted(stack, run_id):
+    """호출자가 노드가 아닌 run · 모르는 run · direct run — 거절이 아니라 run 없이 진행한다."""
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        result = await stack.caller().call("planner", make_task(run_id=run_id))
+
+    assert result.status.value == "completed"
+    assert stack.in_run == [False]
+    if run_id.startswith("direct-"):
+        return  # direct run 은 묻지 않는다
+    (line,) = [entry for entry in logs if entry.get("run_id") == run_id]
+    assert line["log_level"] == "info"
+    assert (line["a2a_caller"], line["a2a_callee"]) == ("researcher", "planner")
+    assert line["decision_source"] == "fresh"
+
+
+async def test_the_direct_run_is_never_asked_about(stack, monkeypatch):
+    asked: list[str] = []
+    real = stack.verifier._post  # noqa: SLF001
+
+    async def post(path, body):
+        asked.append(path)
+        return await real(path, body)
+
+    monkeypatch.setattr(stack.verifier, "_post", post)
+
+    await stack.caller().call("planner", make_task(run_id="direct-1"))
+
+    assert "/v1/access/a2a/verify" in asked, "표 확인은 그대로 간다"
+    assert "/v1/access/a2a/runs" not in asked
+
+
+async def test_an_unreachable_registry_runs_the_delegation_without_its_run(stack, monkeypatch):
+    """판정할 수 없으면 run 없이 진행한다 — 태스크는 거절되지 않는다 (#695 동작)."""
+    from aaestro.access.client import _UnreachableError
+
+    real = stack.verifier._post  # noqa: SLF001
+
+    async def post(path, body):
+        if path == "/v1/access/a2a/runs":
+            raise _UnreachableError
+        return await real(path, body)
+
+    monkeypatch.setattr(stack.verifier, "_post", post)
+
+    result = await stack.caller().call("planner", make_task(run_id=IN_RUN))
+
+    assert result.status.value == "completed"
+    assert stack.in_run == [False]
+
+
+async def test_token_mode_never_trusts_the_run():
+    """토큰 모드 (verifier 없음) 는 호출자를 레지스트리로 확인하지 않았다 — 늘 거짓이다."""
+    guard = InboundGuard(server=A2AServer(agent="planner", allowlist=_allowlist()))
+
+    assert not await guard.caller_in_run({}, make_task(run_id=IN_RUN), "researcher")

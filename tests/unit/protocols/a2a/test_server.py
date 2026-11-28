@@ -140,7 +140,9 @@ def rejected(text_: str) -> AaestroError:
 
 def framework_ids() -> list[str]:
     """프레임워크가 실제로 만드는 식별자 — 생성 코드를 그대로 부르거나 그 형식을 따른다."""
-    ctx = SkillContext(agent=CALLER, task_id=str(uuid.uuid4()), run_id="run-0001")
+    ctx = SkillContext(
+        agent=CALLER, task_id=str(uuid.uuid4()), run_id="run-0001", memory_run_id="run-0001"
+    )
     return [
         str(uuid.uuid4()),  # orchestrator/builder.py: 노드 태스크 id
         delegation_id(ctx, CALLEE, "무엇부터?"),  # protocols/a2a/tool.py: 위임 id (uuid5)

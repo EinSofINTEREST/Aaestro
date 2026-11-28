@@ -259,7 +259,7 @@ async def test_reload_executes_changed_skill_code(root, monkeypatch):
     manifest = AgentManifest.model_validate(doc)
     executor = await agentd.build_executor(manifest)
     reload = agentd.build_reload(manifest, executor)
-    ctx = SkillContext(agent="planner", task_id="t", run_id="r")
+    ctx = SkillContext(agent="planner", task_id="t", run_id="r", memory_run_id="r")
     name = next(iter(executor.binding.tools._skills))
     assert await executor.binding.tools.call(name, {}, ctx) == "before"
 

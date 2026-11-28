@@ -166,7 +166,7 @@ def test_get_spec_returns_none_for_plain_function():
 
 
 async def test_decorated_skill_remains_callable():
-    ctx = SkillContext(agent="a", task_id="t", run_id="r")
+    ctx = SkillContext(agent="a", task_id="t", run_id="r", memory_run_id="r")
 
     assert await search(ctx, "query") == []
 
@@ -470,3 +470,9 @@ def test_no_defs_key_without_nested_models():
 
 def test_the_description_stops_before_any_section():
     assert build_spec(_rich).description == "풍부한 타입."
+
+
+def test_a_skill_context_without_its_memory_run_is_refused():
+    """기억의 run 을 빠뜨리면 조용히 run 없이 가지 않고 생성에서 실패한다 (#765)."""
+    with pytest.raises(TypeError, match="memory_run_id"):
+        SkillContext(agent="a", task_id="t", run_id="r")  # type: ignore[call-arg]

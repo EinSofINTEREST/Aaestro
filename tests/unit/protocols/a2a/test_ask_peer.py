@@ -38,6 +38,7 @@ def context(*, depth: int = 0) -> SkillContext:
         agent="researcher",
         task_id="task-1",
         run_id="run-1",
+        memory_run_id="run-1",
         trace=TraceContext(trace_id="trace-1", graph="research-pipeline", depth=depth),
     )
 

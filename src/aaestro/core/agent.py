@@ -225,6 +225,21 @@ class TaskRequest(BaseModel):
     그래프·direct 태스크는 ``None``. Control API 본문이나 A2A 본문에 실려 온 값은 버린다: 확인하지
     않은 이름으로 권한 에이전트가 부여 대상을 정하면 다른 에이전트 행세가 된다.
     """
+    caller_in_run: bool = False
+    """Whether the registry confirmed the A2A caller is a node of ``run_id`` (#765).
+
+    레지스트리가 호출자의 run 참여를 확인했는가 — A2A 수신 입구만 채운다 (레지스트리 모드).
+    Control API 본문의 값은 ``caller`` 와 같이 버린다.
+    """
+
+    @property
+    def memory_run_id(self) -> str | None:
+        """The run this task's memory access carries — None when the run is not trusted.
+
+        기억 접근에 싣는 run. A2A 로 받은 태스크의 ``run_id`` 는 호출자가 고른 값이라, 레지스트리가
+        호출자의 그 run 참여를 확인했을 때만 싣는다 (#695 · #765).
+        """
+        return self.run_id if self.caller is None or self.caller_in_run else None
 
     @property
     def key(self) -> TaskKey:
@@ -393,12 +408,13 @@ class TaskMemory:
 
     한 태스크의 run 을 매 호출에 싣는 얇은 뷰 (#695). 공유 클라이언트에 run 을 상태로 두면
     동시 태스크가 섞이고 (#610), 호출자에게 run 을 넘기게 하면 잊었을 때 조용히 run 없이 간다.
-    커스텀 실행기는 ``TaskMemory(ctx.memory, task.run_id)`` 로 같은 뷰를 만든다.
+    커스텀 실행기는 ``TaskMemory(ctx.memory, task.memory_run_id)`` 로 같은 뷰를 만든다.
 
-    ``binds_run=False`` 면 읽기 · 쓰기 모두 run 을 싣지 않는다 — A2A 로 받은 태스크 (``caller``
-    있음) 의 run id 는 peer 가 고른 값이라, 실으면 peer 가 이 에이전트가 노드인 다른 run 의 run
-    space 를 검색하게 하거나 (응답으로 샐 수 있다) 거기에 쓰게 만들 수 있다. 호출자의 run 참여를
-    확인해 같은 run 의 정상 위임에 run 을 다시 여는 것은 후속이다 (#765).
+    run 이 None 이거나 ``binds_run=False`` 면 읽기 · 쓰기 모두 run 을 싣지 않는다 — A2A 로 받은
+    태스크 (``caller`` 있음) 의 run id 는 peer 가 고른 값이라, 실으면 peer 가 이 에이전트가 노드인
+    다른 run 의 run space 를 검색하게 하거나 (응답으로 샐 수 있다) 거기에 쓰게 만들 수 있다.
+    ``TaskRequest.memory_run_id`` 가 그 판단을 담는다 — 레지스트리가 호출자의 run 참여를 확인한
+    위임만 run 을 싣는다 (#765).
 
     공유 클라이언트와 run 플래그는 공개 속성 · dataclass 필드로 내놓지 않는다 — skill 이
     ``ctx.memory.access`` 나 ``dataclasses.replace`` 로 플래그를 되돌리지 못하게. 이것은 컨테이너
@@ -408,7 +424,7 @@ class TaskMemory:
 
     __slots__ = ("_access", "_run_id")
 
-    def __init__(self, access: MemoryAccess, run_id: str, *, binds_run: bool = True) -> None:
+    def __init__(self, access: MemoryAccess, run_id: str | None, *, binds_run: bool = True) -> None:
         self._access = access
         # 묶지 않는 뷰는 run 을 아예 쥐지 않는다 — 읽기 · 쓰기가 같은 값을 싣는다
         self._run_id = run_id if binds_run else None
@@ -463,9 +479,8 @@ class AgentContext:
     """Shared memory client — it does not know any run; bind it per task with ``TaskMemory``.
 
     run 을 모르는 공유 클라이언트다 — 그대로 ``append`` 하면 run 없는 쓰기이고 run space 에는
-    닿지 않는다. 태스크마다 ``TaskMemory(ctx.memory, task.run_id)`` 로 묶어 쓰고, A2A 로 받은
-    태스크 (``task.caller`` 있음) 는 ``binds_run=False`` 로 묶어 읽기 · 쓰기 모두 run 없이
-    간다 (#695).
+    닿지 않는다. 태스크마다 ``TaskMemory(ctx.memory, task.memory_run_id)`` 로 묶어 쓴다 — A2A 로
+    받은 태스크는 레지스트리가 호출자의 run 참여를 확인했을 때만 run 이 실린다 (#695 · #765).
     """
     logger: Any | None = None
 

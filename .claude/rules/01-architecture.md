@@ -360,11 +360,15 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
    프로세스 안에서만 원자적이다. 같은 이름을 여러 배포로 띄우게 되면 선언을 배포에 묶는다
 7. **run 은 신원이 아니라 선택자다**: run space 를 고르는 run id 는 agentd 가 태스크의 `run_id` 를
    요청마다 싣는다 (`X-Aaestro-Run`, #609 · #610). A2A 위임 태스크의 run id 는 호출자가 보낸 값이라
-   인증된 것이 아니다 — 판정이 "이 신원이 그 run 의 노드인가" 이므로 닿는 것은 자기가 노드인 run 의
-   space 뿐이고, 노드인 다른 run 의 id 를 대는 위임은 감수한 한계다 (#468, 09 Access Enforcement 7).
-   이 한계는 auto-recall 과 모델 도구 `memory_search` 에 남는다 — skill · 커스텀 실행기의 `TaskMemory`
-   경로는 A2A 로 받은 태스크에서 읽기 · 쓰기 모두 run 을 싣지 않는다 (#695). 호출자의 run 참여를 확인해
-   같은 run 의 정상 위임에 run 을 다시 여는 것은 후속이다 (#765)
+   인증된 것이 아니다. 그래서 레지스트리 모드의 피호출자는 A2A 수신 입구에서 **호출자 참여를 확인한
+   run 만** 기억 접근에 싣는다 (#765): 표와 run id 로 레지스트리에 묻고 (`POST /v1/access/a2a/runs`, 자격은
+   피호출자 자신의 신원 — 표의 주인이 그 run 의 노드인가), 참이면 `TaskRequest.caller_in_run` 이 켜지고
+   `memory_run_id` 가 run 을 낸다. 아니거나 (모르는 run · 다른 그래프의 신원 · 남의 표) 판정할 수 없으면
+   거절하지 않고 run 없이 진행한다 (INFO). `direct-` run 은 묻지 않는다. 토큰 모드는 묻지 않으므로 늘 run
+   없이 간다. skill ·
+   커스텀 실행기의 `TaskMemory` 와 모델 도구 `memory_search` 가 이 값을 쓴다. **auto-recall 은 아직
+   태스크의 `run_id` 를 그대로 싣는다** — 노드인 다른 run 의 id 를 대는 위임이 회상에 닿는 한계가 거기에
+   남는다 (#468, 09 Access Enforcement 7). 판정 캐시는 (호출자, run, 표) 를 키로 판정과 같이 버려진다
 
 ### 판정 캐시와 장애 시 동작
 

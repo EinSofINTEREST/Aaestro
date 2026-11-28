@@ -1261,15 +1261,16 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
   한 에이전트가 태스크를 동시에 처리하므로 클라이언트가 아니라 호출마다다. 커스텀 실행기는 공유
   클라이언트를 `initialize(ctx)` 의 `AgentContext.memory` 로 받는다. 이 클라이언트는 run 을 모른다 —
   그대로 `append` 하면 run 없는 쓰기이고 run space 에는 닿지 않는다 — 그래서 태스크마다
-  `TaskMemory(ctx.memory, task.run_id)` 로 묶어 쓴다 — `TaskMemory` 는 `search` 와 `append` 만 감싼다.
-  A2A 로 받은 태스크 (`task.caller` 있음) 의 run id 는 peer 가 고른 값이라 `TaskMemory` 의 읽기 · 쓰기
-  모두 run 을 싣지 않는다 (run space 는 검색되지 않고, run space 별칭을 지정하면 `MEM_001`): skill 은
-  자동이고, 커스텀 실행기는 `TaskMemory(ctx.memory, task.run_id, binds_run=task.caller is None)` 로
-  묶는다. auto-recall 과 `memory_search` 도구는 여전히 태스크의 run 을 싣는다 (#468). 호출자의 run
-  참여를 확인해 같은 run 의 정상 위임에 run 을 다시 여는 것은 후속이다 (#765).
+  `TaskMemory(ctx.memory, task.memory_run_id)` 로 묶어 쓴다 — `TaskMemory` 는 `search` 와 `append` 만
+  감싼다. A2A 로 받은 태스크 (`task.caller` 있음) 의 run id 는 peer 가 고른 값이다: 레지스트리 모드의
+  피호출자는 실행 전에 호출자가 그 run 의 노드인지 레지스트리에 묻고 (`POST /v1/access/a2a/runs`), 참일
+  때만 `task.caller_in_run` 을 켜 `memory_run_id` 가 그 run 이 된다 (#765). 아니면 `TaskMemory` 의 읽기 ·
+  쓰기와 `memory_search` 도구 모두 run 을 싣지 않는다 (run space 는 검색되지 않고, run space 별칭을
+  지정하면 `MEM_001`). 토큰 모드는 묻지 않으므로 늘 run 없이 간다. skill 은 자동이다. auto-recall 은
+  여전히 태스크의 run 을 싣는다 (#468).
   커스텀 실행기가 `initialize(ctx)` 를 정의하면 agentd 가 기동 때 한 번 부르고, 실패하면 기동이
   막힌다 (`CFG_001`). `direct-` run 은 싣지 않고 (direct 태스크에는 run 이 없다), 서비스도 `direct-` 헤더는 레지스트리에 묻지 않고 run 없음으로 본다. A2A 로 위임받은
-  태스크는 auto-recall 과 `memory_search` 호출에 호출한 peer 가 고른 run id 를 싣는다 — 인증된 값이
+  태스크는 auto-recall 호출에 호출한 peer 가 고른 run id 를 싣는다 — 인증된 값이
   아니지만, 이 에이전트가 노드인 run 의 run space 만 열린다 (#468).
 
 서비스는 도는 동안 변경 알림을 따라간다. 알림이 끊겼지만 레지스트리가 답하는 동안에는 2초가 지난
@@ -1676,6 +1677,23 @@ bearer (모르거나 폐기된 신원, enforcer 토큰) 는 라우팅 전에 [�
 이 피호출자의 것이 아니거나, 만료됐거나, 위조됐거나, 호출자 신원이 폐기된 표는 `200` 에
 `"agent": null, "decision": "deny", "decided_by": "invalid-ticket"` 이다. bearer 는 살아 있는 에이전트
 신원이어야 한다 — 아니면 라우팅 전에 [인증](#인증) 의 `401`, control plane 토큰이면 `403` (`ACC_001`).
+
+### `POST /v1/access/a2a/runs` — 피호출자
+
+```json
+{"ticket": "<호출자가 보낸 표>", "run_id": "<위임 태스크의 run_id>"}
+```
+
+```json
+{"agent": "researcher", "node": true, "version": 42}
+```
+
+표의 호출자가 그 run 의 노드인가 (#765). 위임 태스크의 `run_id` 는 호출자가 고른 값이라, 피호출자는
+이 답이 `"node": true` 일 때만 기억 접근 (skill · `memory_search`) 에 그 run 을 싣는다 — 아니면 태스크는
+run 없이 그대로 돈다. 표 검사는 `verify` 와 같다. 이 피호출자의 것이 아니거나, 만료됐거나, 위조됐거나,
+호출자 신원이 폐기된 표, 호출자가 노드가 아닌 run (모르는 run · `direct-`), 표의 호출자 신원이 다른 그래프의
+배포인 경우는 모두 `200` 에 `"node": false` 다 — 판정처럼 캐시된다. 형식이 틀린 `run_id` 는 `400` (`VAL_002`).
+bearer 는 `verify` 와 같이 피호출자 자신의 신원이다.
 
 ## 운영 시 알아 둘 것
 

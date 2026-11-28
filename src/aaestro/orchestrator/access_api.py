@@ -105,10 +105,26 @@ class RunRequest(BaseModel):
     @field_validator("run_id")
     @classmethod
     def _identifier(cls, value: str) -> str:
-        problem = identifier_problem(value)
-        if problem is not None:
-            raise ValueError(str(problem))
-        return value
+        return _run_identifier(value)
+
+
+class CallerRunRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ticket: str = Field(min_length=1, max_length=MAX_TICKET_CHARS)
+    run_id: str
+
+    @field_validator("run_id")
+    @classmethod
+    def _identifier(cls, value: str) -> str:
+        return _run_identifier(value)
+
+
+def _run_identifier(value: str) -> str:
+    problem = identifier_problem(value)
+    if problem is not None:
+        raise ValueError(str(problem))
+    return value
 
 
 class DecisionRequest(_Request):
@@ -181,6 +197,16 @@ def mount_access(
             "version": decision.version,
             "valid_until": decision.valid_until,
         }
+
+    @agents.post("/v1/access/a2a/runs")
+    async def caller_in_run(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """받은 표의 호출자가 그 run 의 노드인가 (#765) — 자격은 **피호출자 자신의** 신원이다.
+
+        남의 표 · 만료된 표 · 노드가 아닌 run 도 에러가 아니라 ``node: false`` 다 — 캐시할 수 있게.
+        """
+        asked = parsed(body, CallerRunRequest)
+        view = registry.caller_in_run(presented_token(request) or "", asked.ticket, asked.run_id)
+        return {"agent": view.agent or None, "node": view.node, "version": view.version}
 
     @stewards_only.post("/v1/access/grants", status_code=status.HTTP_201_CREATED)
     async def grant(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
