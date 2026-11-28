@@ -14,6 +14,9 @@ from enum import StrEnum
 
 ACCESS_CREDENTIAL_ENV = "AAESTRO_ACCESS_CREDENTIAL"  # noqa: S105 — 키 이름이지 값이 아니다
 """에이전트 컨테이너에 주입되는 신원 자격의 env 이름 — 클라이언트도 읽으므로 모델에 둔다."""
+MAX_CREDENTIAL_CHARS = 512
+"""레지스트리가 받는 자격의 최대 길이 (글자 수) — 강제 지점은 넘는 자격을 묻기 전에 거른다 (#775).
+호출자가 고른 값이 레지스트리 왕복 · 400 · WARN 을 만들지 못하게."""
 
 
 class ResourceKind(StrEnum):

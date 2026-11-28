@@ -15,7 +15,7 @@ import pytest
 
 from aaestro.access.baselines import MemoryBaseline
 from aaestro.access.client import AccessClient
-from aaestro.access.model import Mode, ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, Mode, ResourceKind
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
@@ -43,6 +43,7 @@ class Stack:
             baselines={ResourceKind.MEMORY: MemoryBaseline(catalog)},
         )
         self.registry_down = False
+        self.registry_paths: list[str] = []
         control = control_app(
             InMemoryRunStore(),
             catalog=catalog,
@@ -55,6 +56,8 @@ class Stack:
         async def to_registry(request: httpx.Request) -> httpx.Response:
             if self.registry_down:
                 raise httpx.ConnectError("control plane is down")
+            if request.method == "POST":  # 판정 조회만 — 변경 알림 (GET) 은 따로 돈다
+                self.registry_paths.append(request.url.path)
             return await asgi.handle_async_request(request)
 
         self.client = AccessClient(
@@ -128,6 +131,20 @@ async def test_an_unknown_or_revoked_identity_is_refused(stack):
     await settled(stack)
 
     assert (await refused(stack.agent(credential).spaces())).code == ErrorCode.MEM_001
+
+
+async def test_an_overlong_credential_is_refused_without_asking_the_registry(stack, capsys):
+    """레지스트리가 400 으로 거절할 길이는 묻지 않는다 — 상한 그대로는 묻는다 (#775)."""
+    at_limit = await refused(stack.agent("x" * MAX_CREDENTIAL_CHARS).spaces())
+    assert at_limit.code == ErrorCode.MEM_001
+    assert stack.registry_paths == ["/v1/access/identities"], "상한 길이는 레지스트리가 받는다"
+
+    stack.registry_paths.clear()
+    over = await refused(stack.agent("y" * (MAX_CREDENTIAL_CHARS + 1)).spaces())
+
+    assert (over.code, over.message) == (at_limit.code, at_limit.message)
+    assert stack.registry_paths == [], "상한을 넘는 자격으로 레지스트리를 불렀다"
+    assert "y" * 16 not in str(capsys.readouterr()), "자격 값이 로그에 실렸다"
 
 
 # --- 실시간 회수와 강등 ----------------------------------------------------------
