@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import structlog
 
-from aaestro.core.errors import AaestroError
+from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import ResourceSpec, sidecar_host
 from aaestro.runtime.docker.engine import (
     AGENT_LABEL,
@@ -36,10 +36,12 @@ from aaestro.runtime.docker.errors import (
     NetworkIsolationError,
     image_unavailable,
     network_mismatch,
+    runtime_error,
     start_failed,
 )
 from aaestro.runtime.spec import (
     DEFAULT_PID_LIMIT,
+    DEPLOYMENT_LABEL,
     HARDENED_CAP_DROP,
     HARDENED_CGROUPNS,
     HARDENED_INIT,
@@ -97,11 +99,12 @@ def sidecar_env(server: McpServerSpec, agent_env: Mapping[str, str]) -> dict[str
 
 
 def sidecar_kwargs(
-    agent: str, server: McpServerSpec, env: Mapping[str, str], network: str
+    agent: str, server: McpServerSpec, env: Mapping[str, str], network: str, *, deployment: str
 ) -> dict[str, Any]:
     """Docker create arguments for one sidecar — 에이전트 컨테이너와 같은 보안 기본값.
 
     포트는 게시하지 않는다: 닿는 쪽은 같은 사이드카 네트워크 안의 프록시(또는 에이전트)뿐이다.
+    배포 라벨 (`DEPLOYMENT_LABEL`) 을 단다 — 교체 · 정리가 다른 배포의 사이드카를 가른다 (#794).
     """
     if server.sidecar is None:
         raise ValueError(f"mcp server is not a sidecar: {server.name}")
@@ -124,7 +127,12 @@ def sidecar_kwargs(
         "init": HARDENED_INIT,
         "tmpfs": {SIDECAR_HOME: TMPFS_OPTIONS},
         "volumes": {},
-        "labels": {AGENT_LABEL: agent, ROLE_LABEL: SIDECAR_ROLE, SIDECAR_LABEL: server.name},
+        "labels": {
+            AGENT_LABEL: agent,
+            ROLE_LABEL: SIDECAR_ROLE,
+            SIDECAR_LABEL: server.name,
+            DEPLOYMENT_LABEL: deployment,
+        },
         "restart_policy": dict(SIDECAR_RESTART),
         "network_mode": None,
         "publish_all_ports": False,
@@ -151,10 +159,15 @@ class McpSidecars:
         client: Docker 호출 계층.
         proxy: 이그레스 프록시 — 있으면 사이드카 네트워크에 붙는 것은 프록시뿐이다. None 이면
             에이전트 레플리카가 직접 붙는다 (`agent_networks`).
+        holds: 배포 id 가 지금 이름을 쥐는가 (기록이 starting · ready · lost) — 배포 저장소를 아는
+            쪽 (`DeploymentManager`) 이 넘긴다. 다른 배포 라벨의 사이드카는 그 배포가 살아 있을 때만
+            지킨다 — 죽은 배포의 잔재는 교체 · 정리 대상이다 (#794). None 이면 다른 배포 라벨을 전부
+            살아 있는 것으로 본다 (fail-closed). 예외를 던지면 확인하지 못한 것으로 본다.
     """
 
     client: DockerClient
     proxy: ProxyAttachment | None = None
+    holds: Callable[[str], bool] | None = None
 
     def agent_networks(self, manifest: AgentManifest) -> tuple[str, ...]:
         """에이전트 컨테이너가 더 붙을 네트워크 — 프록시가 부르는 배포면 없다."""
@@ -163,7 +176,12 @@ class McpSidecars:
         return (sidecar_network(manifest.name),)
 
     async def start(
-        self, manifest: AgentManifest, agent_env: Mapping[str, str], *, reuse: bool = False
+        self,
+        manifest: AgentManifest,
+        agent_env: Mapping[str, str],
+        *,
+        deployment: str,
+        reuse: bool = False,
     ) -> None:
         """Bring up every sidecar the agent declares, before the agent.
 
@@ -172,11 +190,15 @@ class McpSidecars:
         Args:
             manifest: The agent's declaration.
             agent_env: The env the agent container gets — 사이드카는 여기서 제 몫만 받는다.
+            deployment: 이 사이드카를 쥐는 배포 — 라벨로 싣고, 같은 이름의 다른 배포 사이드카는
+                지우지 않고 거절한다 (#794).
             reuse: 떠 있는 사이드카를 그대로 쓴다 (재부착). 배포는 새로 세운다 — 이전 기동이 남긴
                 컨테이너가 다른 이미지·env 로 돌고 있을 수 있다.
 
         Raises:
-            AaestroError: RUNTIME/``RT_004`` 이미지 확보 실패, ``RT_001`` 네트워크·기동 실패.
+            AaestroError: RUNTIME/``RT_004`` 이미지 확보 실패, ``RT_001`` 네트워크·기동 실패 ·
+                같은 이름 컨테이너의 라벨 · 주인을 확인하지 못함, ``RT_010`` 같은 이름의 사이드카를
+                살아 있는 다른 배포가 쥐고 있음 (HTTP 409 — 그 배포를 먼저 해체한다).
         """
         servers = sidecars_of(manifest)
         if not servers:
@@ -185,12 +207,16 @@ class McpSidecars:
         network = sidecar_network(agent)
         await self._network(agent, servers[0], network)
         for server in servers:
-            await self._ensure(agent, server, sidecar_env(server, agent_env), network, reuse=reuse)
+            env = sidecar_env(server, agent_env)
+            await self._ensure(agent, server, env, network, deployment=deployment, reuse=reuse)
 
-    async def stop(self, agent: str) -> None:
+    async def stop(self, agent: str, *, deployment: str) -> None:
         """Remove the agent's sidecars and their network — 정리는 실패해도 끝까지 간다.
 
         라벨로 찾는다: 선언이 바뀌었거나 읽을 수 없어도 이 에이전트의 사이드카를 남기지 않는다.
+        ``deployment`` 의 것만 지운다 — 살아 있는 다른 배포의 사이드카와 주인을 확인하지 못한 것은
+        남기고, 그 네트워크도 건드리지 않는다 (그 배포가 아직 쓴다, #794). 배포 라벨이 없는
+        사이드카 (라벨 도입 전에 뜬 것) 와 이름을 놓은 배포의 잔재는 지운다 (`holds`, #676).
         """
         network = sidecar_network(agent)
         try:
@@ -200,8 +226,14 @@ class McpSidecars:
         except Exception as err:  # noqa: BLE001 — 찾지 못해도 네트워크 정리는 한다; 로그로 드러낸다
             log.warning("mcp sidecars could not be listed", agent=agent, error=type(err).__name__)
             labeled = ()
+        spared = False
         for container_id in labeled:
-            await self._discard(agent, container_id)
+            if await self._foreign(agent, container_id, deployment) is None:
+                await self._discard(agent, container_id)
+            else:
+                spared = True
+        if spared:
+            return
         if self.proxy is not None:
             # 프록시를 먼저 떼야 네트워크가 지워진다 — 붙은 컨테이너가 있으면 Docker 가 거절한다
             await self._quietly(agent, self.client.disconnect, network, self.proxy.container)
@@ -237,9 +269,10 @@ class McpSidecars:
         env: Mapping[str, str],
         network: str,
         *,
+        deployment: str,
         reuse: bool,
     ) -> None:
-        kwargs = sidecar_kwargs(agent, server, env, network)
+        kwargs = sidecar_kwargs(agent, server, env, network, deployment=deployment)
         # 에이전트와 같은 규칙 — 기록한 daemon 기본 runtime 을 명시하고 재사용 대조에 쓴다 (#527)
         if runtime := await asyncio.to_thread(self.client.default_runtime):
             kwargs["runtime"] = runtime
@@ -252,6 +285,10 @@ class McpSidecars:
                 agent, image, mcp_server=server.name, reason=type(err).__name__
             ) from err
         if existing is not None:
+            owner = await self._foreign(agent, existing, deployment)
+            if owner is not None:
+                # 지우면 떠 있는 다른 배포의 도구가 사라진다 — 그 배포를 해체해야 풀린다
+                raise _held_elsewhere(agent, image, server.name, owner)
             if reuse and await self._sound(agent, existing, network, kwargs):
                 return
             await self._discard(agent, existing)
@@ -300,6 +337,24 @@ class McpSidecars:
         log.info("mcp sidecar started", agent=agent, mcp_server=server.name,
                  container_id=container_id[:12], image=image)  # fmt: skip
 
+    async def _foreign(self, agent: str, container_id: str, deployment: str) -> str | None:
+        """지켜야 할 다른 배포의 사이드카면 그 배포 id, 확인하지 못하면 `_UNREAD`, 아니면 None.
+
+        None 은 지워도 된다는 뜻이다 — 이 배포의 것, 라벨 없는 옛 것 (#676), 이름을 놓은 (끝났거나
+        기록이 없는) 배포의 잔재.
+        """
+        try:
+            owner = (await asyncio.to_thread(self.client.labels_of, container_id)).get(
+                DEPLOYMENT_LABEL
+            )
+            if owner is None or owner == deployment:
+                return None
+            return owner if self.holds is None or self.holds(owner) else None
+        except Exception as err:  # noqa: BLE001 — 가르지 못하면 지우지 않는다; 로그로 드러낸다
+            log.warning("mcp sidecar owner could not be checked", agent=agent,
+                        container_id=container_id[:12], error=type(err).__name__)  # fmt: skip
+            return _UNREAD
+
     async def _sound(
         self, agent: str, container_id: str, network: str, expected: Mapping[str, Any]
     ) -> bool:
@@ -326,6 +381,23 @@ class McpSidecars:
                         container_id=container_id[:12], error=type(err).__name__)  # fmt: skip
             return
         log.info("mcp sidecar removed", agent=agent, container_id=container_id[:12])
+
+
+_UNREAD: Final = "\x00unread"
+"""라벨이나 주인 배포를 확인하지 못한 컨테이너의 소유자 자리 — 어떤 배포 id 와도 같지 않다."""
+
+
+def _held_elsewhere(agent: str, image: str, server: str, owner: str) -> AaestroError:
+    if owner == _UNREAD:
+        return start_failed(agent, image, mcp_server=server, reason="sidecar owner unknown")
+    return runtime_error(
+        ErrorCode.RT_010,
+        "mcp sidecar is held by another deployment — tear that one down first",
+        agent=agent,
+        image=image,
+        mcp_server=server,
+        deployments=[owner],
+    )
 
 
 __all__ = [

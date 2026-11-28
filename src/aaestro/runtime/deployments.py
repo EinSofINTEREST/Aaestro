@@ -18,7 +18,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -200,6 +200,16 @@ class DeploymentStore(Protocol):
     def get(self, deployment_id: str) -> DeploymentRecord | None: ...
     def list(self) -> Sequence[DeploymentRecord]: ...
 
+    def create(self, record: DeploymentRecord) -> Mapping[str, frozenset[str]]:
+        """Record a new deployment unless another live one already declares its agents.
+
+        확인과 쓰기가 한 연산이라 프로세스 사이에도 원자적이다 (#794): 같은 에이전트를 선언한 두
+        배포를 동시에 만들면 하나만 기록된다. 돌려주는 것은 겹친 에이전트 → 그것을 쥔 배포 id 다 —
+        비어 있으면 기록했고, 비어 있지 않으면 아무것도 쓰지 않았다. 이름을 쥐는 기록은
+        `_HOLDS_DECLARATIONS` 상태의 기록이다 (`DeploymentManager._claim` 과 같은 규칙).
+        """
+        ...
+
 
 def _storage_error(message: str, **details: str) -> AaestroError:
     return AaestroError(
@@ -225,6 +235,13 @@ class InMemoryDeploymentStore:
 
     def list(self) -> Sequence[DeploymentRecord]:
         return sorted(self._records.values(), key=lambda r: r.updated_at)
+
+    def create(self, record: DeploymentRecord) -> Mapping[str, frozenset[str]]:
+        """한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
+        holders = _holders(self._records.values(), record.declared)
+        if not holders:
+            self.upsert(record)
+        return holders
 
 
 _SCHEMA = """
@@ -280,30 +297,34 @@ class SqliteDeploymentStore:
     def upsert(self, record: DeploymentRecord) -> None:
         try:
             with self._lock:
-                self._connect().execute(
-                    "INSERT INTO deployments VALUES (?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(deployment_id) DO UPDATE SET "
-                    "graph=excluded.graph, version=excluded.version, status=excluded.status, "
-                    "agents=excluded.agents, error=excluded.error, updated_at=excluded.updated_at, "
-                    "a2a_secret=excluded.a2a_secret, declared=excluded.declared, "
-                    "model_overrides=excluded.model_overrides",
-                    (
-                        record.deployment_id,
-                        record.graph,
-                        record.version,
-                        record.status,
-                        json.dumps([a.__dict__ for a in record.agents]),
-                        record.error,
-                        record.updated_at,
-                        record.a2a_secret,
-                        json.dumps(list(record.declared)),
-                        json.dumps(record.model_overrides),
-                    ),
-                )
+                _write(self._connect(), record)
         except sqlite3.Error as err:
             raise _storage_error(
                 "deployment could not be stored", deployment_id=record.deployment_id
             ) from err
+
+    def create(self, record: DeploymentRecord) -> Mapping[str, frozenset[str]]:
+        """``BEGIN IMMEDIATE`` 로 쓰기 잠금부터 잡는다 — 다른 프로세스의 확인은 이 뒤에 온다."""
+        try:
+            with self._lock:
+                conn = self._connect()
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    rows = conn.execute("SELECT * FROM deployments").fetchall()
+                    holders = _holders((_row(r) for r in rows), record.declared)
+                    if not holders:
+                        _write(conn, record)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    # COMMIT 이 실패 (BUSY) 해도 트랜잭션은 열려 있다 — 닫지 않으면 연결이 갇힌다
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+        except sqlite3.Error as err:
+            raise _storage_error(
+                "deployment could not be stored", deployment_id=record.deployment_id
+            ) from err
+        return holders
 
     def get(self, deployment_id: str) -> DeploymentRecord | None:
         with self._lock:
@@ -320,6 +341,42 @@ class SqliteDeploymentStore:
                 self._connect().execute("SELECT * FROM deployments ORDER BY updated_at").fetchall()
             )
         return [_row(r) for r in rows]
+
+
+def _write(conn: sqlite3.Connection, record: DeploymentRecord) -> None:
+    conn.execute(
+        "INSERT INTO deployments VALUES (?,?,?,?,?,?,?,?,?,?) "
+        "ON CONFLICT(deployment_id) DO UPDATE SET "
+        "graph=excluded.graph, version=excluded.version, status=excluded.status, "
+        "agents=excluded.agents, error=excluded.error, updated_at=excluded.updated_at, "
+        "a2a_secret=excluded.a2a_secret, declared=excluded.declared, "
+        "model_overrides=excluded.model_overrides",
+        (
+            record.deployment_id,
+            record.graph,
+            record.version,
+            record.status,
+            json.dumps([a.__dict__ for a in record.agents]),
+            record.error,
+            record.updated_at,
+            record.a2a_secret,
+            json.dumps(list(record.declared)),
+            json.dumps(record.model_overrides),
+        ),
+    )
+
+
+def _holders(
+    records: Iterable[DeploymentRecord], names: Iterable[str]
+) -> dict[str, frozenset[str]]:
+    """``names`` 중 이름을 쥔 기록이 선언한 것 → 그 배포 id."""
+    wanted = frozenset(names)
+    found: dict[str, set[str]] = {}
+    for record in records:
+        if record.status in _HOLDS_DECLARATIONS:
+            for name in _agents_declared(record) & wanted:
+                found.setdefault(name, set()).add(record.deployment_id)
+    return {name: frozenset(ids) for name, ids in found.items()}
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
@@ -603,24 +660,8 @@ class DeploymentManager:
         # 사이드카 · 포트 · 신원 · 기록 어느 것보다 먼저 — 겹치는 배포의 되감기는 떠 있는 배포의
         # 사이드카와 포트 기록을 치운다 (#473). 첫 await 전에 잡아야 동시에 온 배포도 막힌다
         # 배포 id 를 점유 전에 정한다 — 기동 중에 막힌 배포가 무엇을 기다리는지 알 수 있게
-        deployment_id = f"dep-{uuid.uuid4().hex[:12]}"
-        claimed = self._claim(manifests, deployment_id)
-        try:
-            return await self._start(deployment_id, graph_name, topology, manifests, overrides)
-        finally:
-            self._release(claimed, deployment_id)
-
-    async def _start(
-        self,
-        deployment_id: str,
-        graph_name: str,
-        topology: GraphTopology,
-        manifests: Sequence[AgentManifest],
-        overrides: Mapping[str, ModelOverride],
-    ) -> DeploymentRecord:
-        """기록 → 신원 → 배선 → 기동 → health. 실패하면 이 배포가 만든 것만 되감는다."""
         record = DeploymentRecord(
-            deployment_id=deployment_id,
+            deployment_id=f"dep-{uuid.uuid4().hex[:12]}",
             graph=graph_name,
             version=topology.metadata.version,
             status=DeploymentStatus.STARTING,
@@ -633,7 +674,24 @@ class DeploymentManager:
                 for node_id, o in overrides.items()
             },
         )
-        self.store.upsert(record)
+        # 점유가 곧 기록이다 — 저장소의 원자적 생성이라 다른 control plane 과도 겹치지 않는다 (#794)
+        claimed = self._claim(record)
+        try:
+            return await self._start(record, topology, manifests)
+        finally:
+            self._release(claimed, record.deployment_id)
+
+    async def _start(
+        self,
+        record: DeploymentRecord,
+        topology: GraphTopology,
+        manifests: Sequence[AgentManifest],
+    ) -> DeploymentRecord:
+        """신원 → 배선 → 기동 → health. 실패하면 이 배포가 만든 것만 되감는다.
+
+        기록은 이미 있다 — `_claim` 이 ``starting`` 으로 만들었다.
+        """
+        deployment_id, graph_name = record.deployment_id, record.graph
         bound = self._bind_log(record)
 
         provisions: dict[str, Provision] = {}
@@ -654,7 +712,7 @@ class DeploymentManager:
         except BaseException as err:
             await self._rollback(launched)
             for name in attempted:
-                await self.sidecars.stop(name)
+                await self.sidecars.stop(name, deployment=deployment_id)
             self._release_ports(provisions)
             # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
             self._revoke_identities(deployment_id)
@@ -759,7 +817,7 @@ class DeploymentManager:
         finally:
             # 에이전트 정지가 실패해도 사이드카는 치운다 — 03 Placement 1, lifecycle 을 함께한다
             for name in names:
-                await self.sidecars.stop(name)
+                await self.sidecars.stop(name, deployment=record.deployment_id)
             # launcher 가 모르는 컨테이너 (control plane 재시작 전에 뜬 것) 도 치운다. 사이드카도
             # 같은 라벨을 달아 sidecars.stop 이 놓친 것이 있으면 여기서 한 번 더 지워진다 (멱등).
             # 정지가 넘어진 이름은 launcher 가 아직 감시하므로 라벨로 지우지 않는다
@@ -1153,7 +1211,9 @@ class DeploymentManager:
         unready = []
         for name, args in restart_args.items():
             try:
-                await self.sidecars.start(args["manifest"], args["secrets"], reuse=True)
+                await self.sidecars.start(
+                    args["manifest"], args["secrets"], deployment=args["deployment"], reuse=True
+                )
             except AaestroError as err:
                 log.error("mcp sidecars could not be restored", agent=name, error_code=err.code)
                 unready.append(name)
@@ -1381,7 +1441,14 @@ class DeploymentManager:
     @property
     def sidecars(self) -> McpSidecars:
         """이 배포들의 MCP 사이드카 — 상태가 없으므로 부를 때마다 만든다."""
-        return McpSidecars(client=self.launcher.engine.client, proxy=self.sidecar_proxy)
+        return McpSidecars(
+            client=self.launcher.engine.client, proxy=self.sidecar_proxy, holds=self._holds
+        )
+
+    def _holds(self, deployment_id: str) -> bool:
+        """이 배포가 지금 이름을 쥐는가 — `_claim` 과 같은 기준 (기록의 상태)."""
+        record = self.store.get(deployment_id)
+        return record is not None and record.status in _HOLDS_DECLARATIONS
 
     def _check_sidecars(self, manifests: Sequence[AgentManifest]) -> None:
         """프록시를 켠 배포는 프록시를 사이드카 네트워크에 붙일 수 있어야 사이드카를 띄운다 (#304).
@@ -1418,8 +1485,8 @@ class DeploymentManager:
                 found[steward] = f"{container_name(steward, 0)}:{launched.a2a_port}"
         return found
 
-    def _claim(self, manifests: Sequence[AgentManifest], deployment_id: str) -> list[str]:
-        """이 배포의 에이전트를 쥔다 — 다른 배포가 쥐고 있으면 거부한다.
+    def _claim(self, record: DeploymentRecord) -> list[str]:
+        """이 배포의 에이전트를 쥐고 ``starting`` 기록을 남긴다 — 다른 배포가 쥐고 있으면 거부한다.
 
         소유권의 원천은 **배포 기록**이다: STARTING · READY · LOST 인 기록이 선언한 에이전트는
         그 배포의 것이다. launcher 메모리는 재시작 대기 중이거나 재시작이 실패하면 비고, LOST 배포의
@@ -1427,6 +1494,9 @@ class DeploymentManager:
         기동 도중 프로세스가 죽어 STARTING 으로 남은 기록도 막는다 (fail-closed) — 운영자가 그
         배포를 해체하면 풀린다. ``_claimed`` 는 같은 프로세스에서 기동 · 해체 중인 배포를 기록과
         따로 쥔다 — 기록이 소유를 말하지 못하는 순간이 생겨도 그 배포의 id 로 막는다.
+        마지막 확인과 기록은 `DeploymentStore.create` 한 연산이다 — 같은 저장소를 쓰는 다른
+        control plane 의 배포와도 하나만 이긴다 (#794). ``_claimed`` · launcher 는 이 프로세스만
+        안다.
 
         레플리카가 아니라 **에이전트** 단위다: 사이드카 · 사이드카 네트워크 · 신원 토큰은
         에이전트 이름에 묶여 있어, 어느 레플리카든 떠 있으면 새 배포가 그것을 건드린다.
@@ -1436,12 +1506,10 @@ class DeploymentManager:
                 (HTTP 409). ``details.deployments`` 가 막고 있는 배포다. 아무것도 바꾸지 않았고
                 배포 기록도 남지 않는다.
         """
-        names = [m.name for m in manifests]
-        holders: dict[str, set[str]] = {}
-        for record in self.store.list():
-            if record.status in _HOLDS_DECLARATIONS:
-                for name in _agents_declared(record) & set(names):
-                    holders.setdefault(name, set()).add(record.deployment_id)
+        names = list(record.declared)
+        holders: dict[str, set[str]] = {
+            name: set(ids) for name, ids in _holders(self.store.list(), names).items()
+        }
         for name in names:
             if name in self._claimed:
                 holders.setdefault(name, set()).add(self._claimed[name])
@@ -1452,6 +1520,11 @@ class DeploymentManager:
         taken = [
             n for n in names if n in holders or self.launcher.replicas_of(n) or self._settling(n)
         ]
+        if not taken:
+            # 위의 읽기와 이 사이에 다른 프로세스가 기록했을 수 있다 — 저장소가 다시 보고 쓴다
+            for name, ids in self.store.create(record).items():
+                holders.setdefault(name, set()).update(ids)
+            taken = [n for n in names if n in holders]
         if taken:
             deployments = sorted({d for n in taken for d in holders.get(n, ())})
             settling = [n for n in taken if self._settling(n)]
@@ -1470,7 +1543,7 @@ class DeploymentManager:
                 message=message,
                 details=details,
             )
-        self._claimed.update(dict.fromkeys(names, deployment_id))
+        self._claimed.update(dict.fromkeys(names, record.deployment_id))
         return names
 
     def _release(self, names: Sequence[str], deployment_id: str) -> None:
@@ -1679,7 +1752,7 @@ class DeploymentManager:
         # quota 에 걸리는 기동은 사이드카도 세우지 않는다 — launcher.start 가 직전에 다시 본다
         self.launcher.admit(manifest)
         # 에이전트보다 먼저 — agentd 가 기동하며 사이드카 세션을 연다 (03 Startup Sequence 3)
-        await sidecars.start(manifest, env)
+        await sidecars.start(manifest, env, deployment=deployment_id)
         return await self.launcher.start(
             manifest,
             secrets=env,

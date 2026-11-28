@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -19,6 +21,7 @@ from aaestro.runtime.deployments import (
     DeploymentRecord,
     DeploymentStatus,
     InMemoryDeploymentStore,
+    SqliteDeploymentStore,
 )
 from aaestro.runtime.docker.engine import AGENT_LABEL, DockerEngine
 from aaestro.runtime.lifecycle import AgentState
@@ -576,3 +579,225 @@ async def test_a_cancelled_teardown_caller_does_not_stop_the_teardown(overlap, m
     await until(lambda: manager.get(pair.deployment_id).status == DeploymentStatus.STOPPED)
     assert running(fake) == []
     assert fake.find(SIDECAR) is None
+
+
+# --- control plane 사이의 점유 (#794) --------------------------------------------
+
+
+async def test_two_control_planes_sharing_a_store_let_only_one_deploy_through(planes, tmp_path):
+    """점유가 프로세스 메모리 (`_claimed`) 가 아니라 저장소의 원자적 생성이다 — 두 control plane
+    (`_claimed` · launcher 를 공유하지 않는다) 이 같은 SQLite 를 열고, A 가 점유 직후 멈춘 사이 B 가
+    같은 이름을 배포하면 B 는 기동 전에 `RT_010` 이다."""
+    make, fake = planes
+    path = tmp_path / "deployments.db"
+    a, b = make(SqliteDeploymentStore(path)), make(SqliteDeploymentStore(path))
+    claimed, go = asyncio.Event(), asyncio.Event()
+    original = a._start
+
+    async def paused_start(*args, **kwargs):
+        claimed.set()  # A 는 점유를 지났고 아직 아무것도 띄우지 않았다
+        await go.wait()
+        return await original(*args, **kwargs)
+
+    a._start = paused_start  # type: ignore[method-assign]
+    first = asyncio.create_task(a.deploy("solo"))
+    await claimed.wait()
+
+    error = await refused(b)
+    go.set()
+    record = await first
+
+    assert error.details["deployments"] == [record.deployment_id]
+    assert record.status == DeploymentStatus.READY
+    rows = SqliteDeploymentStore(path).list()
+    assert [(r.deployment_id, r.status) for r in rows] == [(record.deployment_id, "ready")]
+    assert [c["name"] for c in fake.created].count(container_name("alpha", 0)) == 1
+    assert [c["name"] for c in fake.created].count(SIDECAR) == 1
+    await a.launcher.stop_all()
+
+
+class LateWriter(SqliteDeploymentStore):
+    """읽은 직후 다른 control plane 이 같은 파일에 기록한다 — 읽기와 쓰기 사이의 틈을 고정한다."""
+
+    def __init__(self, path: Path, other: DeploymentRecord) -> None:
+        super().__init__(path)
+        self.other: DeploymentRecord | None = other
+
+    def list(self):
+        seen = super().list()
+        if self.other is not None:
+            assert SqliteDeploymentStore(self.path).create(self.other) == {}
+            self.other = None
+        return seen
+
+
+async def test_a_claim_made_between_the_read_and_the_write_still_wins(planes, tmp_path):
+    """점유 확인과 기록이 한 연산이 아니면, 확인 뒤 다른 프로세스가 쓴 기록을 덮고 지나간다."""
+    make, fake = planes
+    other = interrupted_record("dep-other-plane")
+    manager = make(LateWriter(tmp_path / "deployments.db", other))
+
+    error = await refused(manager)
+
+    assert error.details["deployments"] == ["dep-other-plane"]
+    assert fake.created == []
+    rows = SqliteDeploymentStore(tmp_path / "deployments.db").list()
+    assert [r.deployment_id for r in rows] == ["dep-other-plane"]
+
+
+@pytest.mark.parametrize("store", [InMemoryDeploymentStore, "sqlite"])
+def test_the_store_creates_a_deployment_only_while_no_live_one_declares_its_agents(store, tmp_path):
+    """끝난 (stopped · failed) 배포는 이름을 놓고, starting · ready · lost 는 쥔다."""
+    opened = SqliteDeploymentStore(tmp_path / "d.db") if store == "sqlite" else store()
+    for deployment_id, status in [
+        ("dep-stopped", DeploymentStatus.STOPPED),
+        ("dep-failed", DeploymentStatus.FAILED),
+    ]:
+        opened.upsert(replace(interrupted_record(deployment_id), status=status))
+    assert opened.create(interrupted_record("dep-new")) == {}
+
+    for status in (DeploymentStatus.STARTING, DeploymentStatus.READY, DeploymentStatus.LOST):
+        assert opened.create(replace(interrupted_record("dep-late"), status=status)) == {
+            "alpha": frozenset({"dep-new"})
+        }
+    assert opened.get("dep-late") is None
+    opened.upsert(replace(interrupted_record("dep-new"), status=DeploymentStatus.STOPPED))
+    assert opened.create(interrupted_record("dep-late")) == {}
+
+
+async def test_a_deploy_does_not_replace_a_sidecar_another_deployment_holds(planes):
+    """점유가 비켜 갔어도 (여기서는 점유 확인이 그 배포를 보지 못한다) 사이드카 교체는 살아 있는
+    다른 배포의 사이드카를 지우지 않는다 — 라벨과 그 배포의 기록을 보고 `RT_010` 으로 거절하고,
+    되감기도 남의 것을 남긴다."""
+    make, fake = planes
+    theirs = InMemoryDeploymentStore()
+    record = await make(theirs).deploy("solo")
+    sidecar = fake.find(SIDECAR)
+
+    class BlindClaim(InMemoryDeploymentStore):
+        def get(self, deployment_id):
+            return super().get(deployment_id) or theirs.get(deployment_id)
+
+    error = await refused(make(BlindClaim()))
+
+    assert error.details["deployments"] == [record.deployment_id]
+    assert error.details["mcp_server"] == "search"
+    assert fake.find(SIDECAR) == sidecar
+    assert SIDECAR_NET not in fake.removed_networks
+
+
+async def test_a_sidecar_left_by_a_finished_deployment_does_not_block_the_next_deploy(
+    overlap, monkeypatch
+):
+    """해체가 사이드카를 지우지 못해도 (WARN 으로 삼킨다) 배포는 STOPPED 다 — 그 잔재가 이름을
+    영구히 막으면 운영자가 `docker rm` 하기 전에는 풀리지 않는다. 이름을 놓은 배포의 것은
+    교체한다."""
+    manager, fake = overlap
+    first = await manager.deploy("solo")
+    leftover = fake.find(SIDECAR)
+    real_remove = fake.remove
+
+    def sticky(container_id):
+        if container_id == leftover:
+            raise RuntimeError("removal of container is already in progress")
+        real_remove(container_id)
+
+    monkeypatch.setattr(fake, "remove", sticky)
+    assert (await manager.teardown(first.deployment_id)).status == DeploymentStatus.STOPPED
+    assert fake.find(SIDECAR) == leftover
+    monkeypatch.setattr(fake, "remove", real_remove)
+
+    second = await manager.deploy("solo")
+
+    assert second.status == DeploymentStatus.READY
+    assert leftover in fake.removed
+    assert fake.find(SIDECAR) not in (None, leftover)
+    await manager.launcher.stop_all()
+
+
+async def test_a_sidecar_whose_owner_cannot_be_looked_up_is_refused_as_retryable(planes):
+    """주인 배포의 기록을 읽지 못하면 살아 있는지 모른다 — 지우지 않고 retryable `RT_001`."""
+    make, fake = planes
+    await make(InMemoryDeploymentStore()).deploy("solo")
+    sidecar = fake.find(SIDECAR)
+
+    class Broken(InMemoryDeploymentStore):
+        def get(self, deployment_id):
+            raise RuntimeError("store down")
+
+    with pytest.raises(AaestroError) as caught:
+        await make(Broken()).deploy(OVERLAP)
+
+    assert caught.value.code == ErrorCode.RT_001 and caught.value.retryable
+    assert fake.find(SIDECAR) == sidecar
+
+
+def test_sqlite_create_holds_the_write_lock_across_its_check_and_write(tmp_path, monkeypatch):
+    """두 연결 (두 프로세스) 이 동시에 create — A 가 확인 안에서 멈춘 사이 B 가 확인하면 B 는 A 의
+    기록을 보지 못한다. 쓰기 잠금을 확인 **전에** 잡아야 B 가 A 의 커밋 뒤에 확인한다."""
+    import threading
+
+    import aaestro.runtime.deployments as deployments
+
+    path = tmp_path / "d.db"
+    a, b = SqliteDeploymentStore(path), SqliteDeploymentStore(path)
+    a.list(), b.list()  # 스키마 생성은 경쟁 밖에서
+    a_inside, b_inside = threading.Event(), threading.Event()
+    real = deployments._holders
+
+    def paused(records, names):
+        found = real(records, names)
+        if threading.current_thread().name == "A":
+            a_inside.set()
+            # 올바른 구현에서 B 는 잠금에 막혀 확인에 닿지 못한다 — 이 상한까지 기다리고 간다.
+            # 잠금이 없으면 B 가 곧바로 확인에 닿아 깨운다 (결과는 어느 쪽이든 결정적이다)
+            b_inside.wait(1.0)
+        else:
+            b_inside.set()
+        return found
+
+    monkeypatch.setattr(deployments, "_holders", paused)
+    results: dict[str, object] = {}
+
+    def run(name, store, record):
+        try:
+            results[name] = store.create(record)
+        except Exception as err:  # noqa: BLE001 — 결과로 단언한다
+            results[name] = err
+
+    first = threading.Thread(name="A", target=run, args=("a", a, interrupted_record("dep-a")))
+    first.start()
+    assert a_inside.wait(5)
+    second = threading.Thread(name="B", target=run, args=("b", b, interrupted_record("dep-b")))
+    second.start()
+    first.join(10)
+    second.join(10)
+
+    assert results == {"a": {}, "b": {"alpha": frozenset({"dep-a"})}}
+    assert [r.deployment_id for r in SqliteDeploymentStore(path).list()] == ["dep-a"]
+
+
+def test_a_failed_commit_leaves_the_connection_usable(tmp_path):
+    """COMMIT 이 BUSY 로 실패해도 트랜잭션을 닫는다 — 아니면 다음 BEGIN 이 영원히 거절된다."""
+    store = SqliteDeploymentStore(tmp_path / "d.db")
+    store.list()
+    real = store._conn
+    assert real is not None
+
+    class BusyCommit:
+        def __getattr__(self, name):
+            return getattr(real, name)
+
+        def execute(self, sql, *args):
+            if sql == "COMMIT":
+                raise sqlite3.OperationalError("database is locked")
+            return real.execute(sql, *args)
+
+    store._conn = BusyCommit()  # type: ignore[assignment]
+    with pytest.raises(AaestroError) as caught:
+        store.create(interrupted_record("dep-a"))
+    assert caught.value.code == ErrorCode.STOR_003
+    store._conn = real
+
+    assert store.create(interrupted_record("dep-b")) == {}
+    assert [r.deployment_id for r in store.list()] == ["dep-b"]

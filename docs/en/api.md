@@ -560,7 +560,15 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
   deployment down first; a graph and its agents deploy as a unit, so two live deployments cannot
   share an agent. A deployment left `starting` by a crashed control plane keeps holding its
   agents until it is torn down. The check runs before anything is touched: the other deployment
-  keeps its MCP sidecars and A2A ports, nothing was started and no deployment was recorded.
+  keeps its MCP sidecars and A2A ports, nothing was started and no deployment was recorded. The
+  final check and the `starting` record are one atomic write to the deployment store, so two control
+  planes sharing that store cannot both deploy the same agent — one of them gets this `409`. A
+  sidecar container of the same name whose `aaestro.deployment` label names another deployment that
+  still holds its agents (`starting`, `ready` or `lost`) is never replaced or removed: the deploy
+  fails with `RT_010` (`details.deployments` names its owner, `details.mcp_server` the server) and
+  is rolled back without touching it. A sidecar whose labels or owner record cannot be read fails
+  the deploy with a retryable `RT_001` instead. A sidecar left behind by a finished deployment (no
+  record, or `stopped` / `failed`) and one without the label are replaced.
 - `503` (`RT_002`) — an agent never became healthy before the deadline. Marked retryable:
   the containers were rolled back, so a second attempt is safe.
 
