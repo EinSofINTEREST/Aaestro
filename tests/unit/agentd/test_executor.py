@@ -879,6 +879,155 @@ async def test_canceling_a_joined_call_leaves_the_first_running():
     assert (await first).status == TaskStatus.COMPLETED
 
 
+async def collect(stream) -> list:
+    return [event async for event in stream]
+
+
+def bare(*events) -> list[dict]:
+    """발행 시각을 뺀 이벤트 — 같은 결과의 종료 이벤트끼리 비교한다."""
+    return [event.model_dump(exclude={"emitted_at"}) for event in events]
+
+
+async def test_stream_joining_a_running_execute_runs_once_and_yields_only_the_end():
+    """진행 중인 execute 에 붙은 stream 은 다시 돌지 않고 종료 이벤트 하나만 낸다 (#704)."""
+    tools = GatedTools()
+    executor, model, _ = make_executor([calls("post"), text("done"), text("again")], tools)
+    task = make_task(task_id="t-dup")
+
+    first = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == ["post"])
+    joined = asyncio.create_task(collect(executor.stream(task)))
+    await asyncio.sleep(0)
+    tools.gate.set()
+
+    result = await first
+    events = await joined
+
+    assert tools.calls == ["post"]
+    assert model.turns == 2
+    assert bare(*events) == bare(
+        DoneEvent(task_id="t-dup", output=result.output, usage=result.usage)
+    )
+
+
+async def test_execute_joining_a_running_stream_runs_once():
+    """stream 이 소유자로 도는 동안 온 execute 는 그 실행의 결과를 받는다 (#704)."""
+    tools = GatedTools()
+    executor, model, _ = make_executor([calls("post"), text("done"), text("again")], tools)
+    task = make_task(task_id="t-dup")
+
+    owner = asyncio.create_task(collect(executor.stream(task)))
+    await until(lambda: tools.started == ["post"])
+    joined = asyncio.create_task(executor.execute(task))
+    await asyncio.sleep(0)
+    tools.gate.set()
+
+    events = await owner
+    result = await joined
+
+    assert tools.calls == ["post"]
+    assert model.turns == 2
+    assert isinstance(events[0], ToolCallEvent)
+    assert bare(events[-1]) == bare(
+        DoneEvent(task_id="t-dup", output=result.output, usage=result.usage)
+    )
+    assert result.status == TaskStatus.COMPLETED
+
+
+async def test_stream_of_a_completed_key_yields_the_cached_end_without_running():
+    """완료된 키로 stream 을 다시 부르면 재실행 없이 기억한 결과의 종료 이벤트 하나 (#704)."""
+    executor, model, _ = make_executor([text("done"), text("again")])
+    task = make_task(task_id="t1")
+
+    result = await executor.execute(task)
+    events = await collect(executor.stream(task))
+
+    assert model.turns == 1
+    assert bare(*events) == bare(DoneEvent(task_id="t1", output=result.output, usage=result.usage))
+
+
+async def test_stream_after_a_stream_of_the_same_key_does_not_run_again():
+    """소유자 stream 이 끝나면 그 결과를 기억한다 — 같은 키의 재호출은 돌지 않는다 (#704)."""
+    executor, model, _ = make_executor([text("done"), text("again")])
+    task = make_task(task_id="t1")
+
+    first = await collect(executor.stream(task))
+    second = await collect(executor.stream(task))
+    result = await executor.execute(task)
+
+    assert model.turns == 1
+    assert bare(*second) == bare(first[-1])
+    assert result.output == first[-1].output
+
+
+async def test_stream_of_a_permanently_failed_key_yields_the_cached_error():
+    """기억한 영구 실패는 ErrorEvent 하나로 — 다시 돌지 않는다 (#704)."""
+    executor, model, _ = make_executor([calls("x"), calls("x"), text("late")], max_turns=1)
+    task = make_task(task_id="t1")
+
+    result = await executor.execute(task)
+    events = await collect(executor.stream(task))
+
+    assert result.error.code == "LLM_005"
+    assert model.turns == 1
+    assert bare(*events) == bare(ErrorEvent(task_id="t1", error=result.error, usage=result.usage))
+
+
+async def test_stream_owner_ending_in_a_retryable_failure_is_not_remembered():
+    """소유자 stream 이 TO_001 로 끝난 키는 기억하지 않는다 — 재시도가 다시 돈다 (05)."""
+    tools = GatedTools()
+    executor, model, _ = make_executor([calls("post"), text("done")], tools)
+    task = make_task(task_id="t1")
+
+    late = task.model_copy(update={"config": TaskConfig(timeout_s=0.05)})
+    timed_out = await asyncio.wait_for(collect(executor.stream(late)), timeout=5)
+    tools.gate.set()
+    retried = await collect(executor.stream(task))
+
+    assert timed_out[-1].error.code == "TO_001"
+    assert model.turns == 2
+    assert isinstance(retried[-1], DoneEvent)
+
+
+async def test_execute_runs_itself_when_the_owning_stream_is_canceled():
+    """소유자 stream 이 끊기면 합류한 execute 는 매달리지 않고 스스로 돈다 (#416 · #704)."""
+    tools = GatedTools()
+    executor, model, _ = make_executor([calls("post"), text("again")], tools)
+    task = make_task(task_id="t-dup")
+
+    owner = asyncio.create_task(collect(executor.stream(task)))
+    await until(lambda: tools.started == ["post"])
+    joined = asyncio.create_task(executor.execute(task))
+    await asyncio.sleep(0)
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+
+    result = await asyncio.wait_for(joined, timeout=5)
+
+    assert result.status == TaskStatus.COMPLETED
+    assert model.turns == 2
+    assert executor._running == {}
+
+
+async def test_joined_stream_waits_within_its_deadline():
+    """stream 의 합류 대기도 마감 안이다 — 넘으면 TO_001 종료 이벤트 (#704)."""
+    tools = GatedTools()
+    executor, model, _ = make_executor([calls("post"), text("done")], tools)
+    task = make_task(task_id="t-dup")
+    first = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == ["post"])
+
+    late = task.model_copy(update={"config": TaskConfig(timeout_s=0.05)})
+    events = await asyncio.wait_for(collect(executor.stream(late)), timeout=5)
+
+    assert [type(event) for event in events] == [ErrorEvent]
+    assert events[0].error.code == "TO_001"
+    tools.gate.set()
+    assert (await first).status == TaskStatus.COMPLETED
+    assert model.turns == 2
+
+
 async def test_distinct_tasks_execute_separately():
     executor, model, _ = make_executor([text("a"), text("b")])
 
