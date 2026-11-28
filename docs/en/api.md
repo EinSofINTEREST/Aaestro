@@ -28,6 +28,18 @@ Without `orchestrator.deployment_store` the process refuses to start containers 
 `POST /v1/runs/{id}/resume` and `POST /v1/runs/{id}/steer` with `501` — it reads the run store
 but does not drive runs.
 
+**One Docker daemon, one set of stores.** Several control planes can drive the same Docker daemon
+only if they share `orchestrator.deployment_store` (and the run, access, material and build
+stores) — a control plane sees which agent names are held only through the deployment store. Control
+planes with **different** stores on one daemon are not supported, and nothing detects that setup:
+container, sidecar and volume names are fixed by the agent name (`aaestro-<agent>-<replica>`,
+`aaestro-<agent>--mcp-<server>`, `aaestro-<agent>.<volume>`), and neither control plane sees the
+other's deployments. Deploying an agent the other one already runs replaces or removes that
+agent's MCP sidecars and then fails on the container name (`RT_001`), and a restart can reattach
+the other control plane's container, which it finds by name. Sharing the stores still leaves one
+gap: the image build claim (`RT_011`) lives in process memory, so two control planes can build the
+same agent version at once.
+
 ## Authentication
 
 **Authentication is on only when `orchestrator.control_token` is set.** With a token, every

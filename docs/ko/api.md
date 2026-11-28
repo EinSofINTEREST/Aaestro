@@ -27,6 +27,16 @@ python -m aaestro.orchestrator
 `POST /v1/runs/{id}/resume` 과 `POST /v1/runs/{id}/steer` 에 `501` 로 답한다 — run 기록을 읽기만 하고 구동하지는 않기
 때문이다.
 
+**Docker daemon 하나에 저장소 한 벌.** 여러 control plane 이 같은 Docker daemon 을 쓰려면
+`orchestrator.deployment_store` (와 run · 권한 · 재료 · 빌드 저장소) 를 함께 써야 한다 — 어느 에이전트
+이름이 점유됐는지 control plane 이 아는 길은 배포 저장소뿐이다. 저장소가 **다른** control plane 둘이 한 daemon 을 쓰는 구성은
+지원하지 않고, 그 구성을 알아채는 장치도 없다: 컨테이너 · 사이드카 · 볼륨 이름이 에이전트 이름으로 정해지고
+(`aaestro-<agent>-<replica>`, `aaestro-<agent>--mcp-<server>`, `aaestro-<agent>.<volume>`), 어느 쪽도 다른 쪽의
+배포를 보지 못한다. 다른 쪽이 이미 띄운 에이전트를 배포하면 그 에이전트의 MCP 사이드카를 갈아 끼우거나 지운 뒤
+컨테이너 이름에서 실패하고 (`RT_001`), 재시작은 이름으로 찾은 다른 control plane 의 컨테이너를 재부착할 수 있다. 저장소를 함께 써도 남은 틈이
+하나 있다: 이미지 빌드 점유 (`RT_011`) 가 프로세스 메모리에만 있어 두 control plane 이 같은 에이전트 · 버전을
+동시에 구울 수 있다.
+
 ## 인증
 
 **인증은 `orchestrator.control_token` 을 설정했을 때만 켜진다.** 토큰이 있으면 모든
