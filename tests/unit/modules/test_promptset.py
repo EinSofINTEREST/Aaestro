@@ -2,11 +2,19 @@
 
 from __future__ import annotations
 
+import tracemalloc
+
 import pytest
 from pydantic import ValidationError
 
 from aaestro.core.errors import AaestroError
-from aaestro.modules.promptset import PromptsetLoader, TemplateSpec, VariableSpec
+from aaestro.modules.boundary import MAX_TEMPLATE_BYTES
+from aaestro.modules.promptset import (
+    PromptsetLoader,
+    TemplateSpec,
+    VariableSpec,
+    _read_capped,
+)
 from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.registry import fixture_registry
 
@@ -408,3 +416,72 @@ def test_render_non_utf8_template_raises_mod_004_without_the_bytes(tmp_path):
     assert exc_info.value.details["cause"] == "UnicodeDecodeError"
     assert exc_info.value.__cause__ is None
     assert "secret_marker_xyz" not in repr(exc_info.value.details)
+
+
+# --- 템플릿 읽기 상한 (#769) ---
+
+_BIG = 10 * 1024 * 1024
+
+
+def _template_path(tmp_path):
+    return tmp_path / "modules/promptsets/custom/0.1.0/templates/a.j2"
+
+
+def _peak_bytes(action) -> int:
+    tracemalloc.start()
+    try:
+        action()
+    finally:
+        _, peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+    return peak
+
+
+def test_render_template_far_over_the_limit_is_rejected_without_reading_it_all(tmp_path):
+    loader = _write_promptset(
+        tmp_path,
+        yaml_body=HEADER + "    a:\n      file: templates/a.j2\n",
+        files={"a.j2": "ok"},
+    )
+    loaded = loader.load("promptsets/custom@0.1.0")
+    _template_path(tmp_path).write_text("a" * _BIG, encoding="utf-8")
+
+    def render() -> None:
+        with pytest.raises(AaestroError) as exc_info:
+            loaded.render("a")
+        assert exc_info.value.code == "MOD_004"
+        assert exc_info.value.details["kind"] == "bytes"
+
+    assert _peak_bytes(render) < _BIG // 4
+
+
+def test_load_template_far_over_the_limit_is_rejected_without_reading_it_all(tmp_path):
+    loader = _write_promptset(
+        tmp_path,
+        yaml_body=HEADER + "    a:\n      file: templates/a.j2\n",
+        files={"a.j2": "a" * _BIG},
+    )
+
+    def load() -> None:
+        with pytest.raises(AaestroError) as exc_info:
+            loader.load("promptsets/custom@0.1.0")
+        assert exc_info.value.code == "MOD_003"
+        assert exc_info.value.details["kind"] == "bytes"
+
+    assert _peak_bytes(load) < _BIG // 4
+
+
+def test_read_capped_crlf_file_under_the_limit_after_translation_passes(tmp_path):
+
+    path = tmp_path / "t.j2"
+    path.write_bytes(b"\r\n" * (MAX_TEMPLATE_BYTES // 2))  # 원본 2배 바이트, 변환 뒤 상한 이하
+
+    assert len(_read_capped(path)) == MAX_TEMPLATE_BYTES // 2
+
+
+def test_read_capped_stops_one_character_past_the_limit(tmp_path):
+
+    path = tmp_path / "t.j2"
+    path.write_text("a" * (MAX_TEMPLATE_BYTES * 2), encoding="utf-8")
+
+    assert len(_read_capped(path)) == MAX_TEMPLATE_BYTES + 1
