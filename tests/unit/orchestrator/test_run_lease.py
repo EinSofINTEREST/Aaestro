@@ -753,3 +753,156 @@ async def test_an_orphan_taken_over_and_killed_again_still_resumes(path):
 
     for dying in dead:
         await bury(dying)
+
+
+class Broken(InMemoryRunStore):
+    """갱신이 취소가 아닌 예외로 터진다 — 임대 갱신 태스크가 그 예외로 끝난다 (#755)."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.exploded = asyncio.Event()
+
+    def renew(self, run_id: str, owner: str, lease_until: float) -> bool:
+        # 예외가 나가는 같은 단계에서 holder 가 끝난다 — 이 신호를 받은 쪽은 끝난 holder 를 본다
+        self.exploded.set()
+        raise RuntimeError("store exploded")
+
+
+def _broken_holder() -> tuple[Broken, RunLease, run_module.RunHandle]:
+    store = Broken()
+    store.upsert(owned(owner="a", lease_until=T0 + DEFAULT_RUN_LEASE_S))
+    handle = run_module.RunHandle(
+        run_id="svc",
+        graph="feed-monitor",
+        mode=topology().mode,
+        lease_until=T0 + DEFAULT_RUN_LEASE_S,
+    )
+    return store, RunLease(owner="a", clock=Clock()), handle
+
+
+def _holder_warnings(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [e for e in logs if e["event"] == "run lease holder failed"]
+
+
+async def test_leased_returns_the_work_result_when_the_holder_fails():
+    store, lease, handle = _broken_holder()
+
+    async def work() -> str:
+        await store.exploded.wait()
+        return "done"
+
+    with structlog.testing.capture_logs() as logs:
+        result = await run_module.leased(store, lease, handle, work)
+
+    assert result == "done"
+    [warning] = _holder_warnings(logs)
+    assert warning["log_level"] == "warning"
+    assert warning["graph"] == "feed-monitor"
+    assert warning["run_id"] == "svc"
+    assert warning["error_code"] == ErrorCode.INTERNAL_001
+
+
+async def test_leased_raises_the_work_error_when_the_holder_fails():
+    store, lease, handle = _broken_holder()
+
+    async def work() -> str:
+        await store.exploded.wait()
+        raise ValueError("work failed")
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(ValueError, match="work failed"),
+    ):
+        await run_module.leased(store, lease, handle, work)
+
+    assert len(_holder_warnings(logs)) == 1
+
+
+async def test_lease_held_lets_the_result_through_when_the_holder_fails():
+    store, lease, handle = _broken_holder()
+    submitter = RunSubmitter(
+        runtime=Watcher(),
+        manager=RunManager(store=store, lease=lease),
+        checkpointer=build_checkpointer("memory"),
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        async with submitter._lease_held(handle):
+            await store.exploded.wait()
+            result = "done"
+
+    assert result == "done"
+    assert len(_holder_warnings(logs)) == 1
+
+
+async def test_lease_held_raises_the_body_error_when_the_holder_fails():
+    store, lease, handle = _broken_holder()
+    submitter = RunSubmitter(
+        runtime=Watcher(),
+        manager=RunManager(store=store, lease=lease),
+        checkpointer=build_checkpointer("memory"),
+    )
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(ValueError, match="preparation failed"),
+    ):
+        async with submitter._lease_held(handle):
+            await store.exploded.wait()
+            raise ValueError("preparation failed")
+
+    assert len(_holder_warnings(logs)) == 1
+
+
+class HolderAborted(BaseException):
+    """Exception 이 아닌 종료 — KeyboardInterrupt 와 달리 태스크에 담겨 루프를 깨지 않는다."""
+
+
+class ExplodingClock:
+    """첫 시각 조회에서 던진다 — ``hold_lease`` 가 잡지 않는 자리라 holder 가 그 예외로 끝난다."""
+
+    def __init__(self, error: BaseException) -> None:
+        self.error = error
+        self.exploded = asyncio.Event()
+
+    def __call__(self) -> float:
+        self.exploded.set()
+        raise self.error
+
+
+def _exploding(error: BaseException) -> tuple[ExplodingClock, RunLease, run_module.RunHandle]:
+    clock = ExplodingClock(error)
+    *_, handle = _broken_holder()
+    handle.iteration = 3
+    return clock, RunLease(owner="a", clock=clock), handle
+
+
+async def test_leased_logs_the_holder_aaestro_error_with_its_code():
+    clock, lease, handle = _exploding(
+        AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked")
+    )
+
+    async def work() -> str:
+        await clock.exploded.wait()
+        return "done"
+
+    with structlog.testing.capture_logs() as logs:
+        result = await run_module.leased(InMemoryRunStore(), lease, handle, work)
+
+    assert result == "done"
+    [warning] = _holder_warnings(logs)
+    assert warning["error_code"] == ErrorCode.STOR_003
+    assert warning["iteration"] == 3
+
+
+async def test_leased_does_not_swallow_a_holder_base_exception():
+    clock, lease, handle = _exploding(HolderAborted())
+
+    async def work() -> str:
+        await clock.exploded.wait()
+        return "done"
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(HolderAborted):
+        await run_module.leased(InMemoryRunStore(), lease, handle, work)
+
+    assert _holder_warnings(logs) == []

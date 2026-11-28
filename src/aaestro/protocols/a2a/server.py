@@ -130,6 +130,14 @@ def _input(found: object) -> dict[str, Any]:
         return {}
     if not isinstance(found, dict):
         raise _malformed("input", "not_object")
+    try:
+        # 짝 없는 surrogate (JSON 의 "\\ud800" escape) 는 UTF-8 로 쓸 수 없다 — 통과시키면 결과를
+        # 싣는 자리에서 UnicodeEncodeError 가 나 -32603 · ERROR 가 된다 (#792). 키도 같이 걸린다
+        json.dumps(found, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        raise _malformed("input", "invalid_text") from None
+    except RecursionError:
+        raise _malformed("body", "not_json") from None
     return dict(found)
 
 
@@ -793,9 +801,18 @@ def encode_result(result: TaskResult) -> str:
     실패면 구조화 에러를 싣는다 — 상태만 보내면 호출자는 "실패했다" 만 알고 **왜**(예: 권한
     에이전트의 ``ACC_003`` 거절)를 모른다. 에러 payload 는 호출자에게 보여도 되는 계약 표현이다.
     """
-    if result.error is not None:
-        return json.dumps({"error": result.error.model_dump(mode="json")}, ensure_ascii=False)
-    return json.dumps(result.output, ensure_ascii=False)
+    body = (
+        {"error": result.error.model_dump(mode="json")}
+        if result.error is not None
+        else result.output
+    )
+    text = json.dumps(body, ensure_ascii=False)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        # 출력의 짝 없는 surrogate — 되살려 보내면 호출자의 다음 모델 호출이 터진다. 치환한다 (#792)
+        return text.encode("utf-8", "replace").decode()
+    return text
 
 
 __all__ = [

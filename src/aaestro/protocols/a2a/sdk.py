@@ -131,6 +131,26 @@ def _status_of(err: Exception) -> int | None:
     return getattr(err, "status_code", None)
 
 
+def _client_rejection(caller: str, callee: str, err: Exception, **details: Any) -> AaestroError:
+    """SDK 클라이언트 쪽 실패를 영구 거부로 — 사유는 종류 이름과 상태만 싣는다.
+
+    ``str(err)`` 는 peer 의 내부 URL 을 들고 ``reason`` 은 모델에 실린다 (#776 · #792).
+    """
+    cause = err.__cause__
+    status = details.pop("status", None) or _status_of(err)
+    if status is None and isinstance(cause, httpx.HTTPStatusError):
+        status = _status_of(cause)
+    if status is not None:
+        details["status"] = status
+    # 상태 · 원인 종류는 모델 본문에서 실패를 가르는 단서다 — URL 이 든 문자열은 싣지 않는다
+    reason = type(err).__name__
+    if cause is not None:
+        reason += f" caused by {type(cause).__name__}"
+    if status is not None:
+        reason += f" (HTTP {status})"
+    return task_rejected(caller, callee, reason=reason, **details)
+
+
 def _card_failure_is_transient(err: Exception) -> bool:
     """AgentCard 를 얻지 못한 실패가 다시 시도하면 달라질 수 있는가."""
     status = _status_of(err)
@@ -191,16 +211,9 @@ class SdkPeerTransport:
             # AgentCard 를 얻지 못했다 — 태스크를 보내기 전이라 일시 장애는 재시도해도 안전하다.
             # 영구 오류 (404 등 · 해석할 수 없는 카드) 는 다시 받아도 같다 — 비재시도 (#776)
             if _card_failure_is_transient(err):
-                raise unreachable(self.agent, callee, cause=type(err).__name__) from err
-            # 카드 URL · peer 가 보낸 값이 든 문자열은 싣지 않는다 — 종류 이름과 상태만
-            status = _status_of(err)
-            rejected = task_rejected(
-                self.agent,
-                callee,
-                reason=type(err).__name__,
-                **({"status": status} if status is not None else {}),
-            )
-            # __cause__ 는 모델에 실린다 — 카드 URL 이 든 원 예외 대신 정리된 사유를 유지한다
+                # 원인에 SDK 예외를 두지 않는다 — 카드 URL 이 들고 원인은 모델에 실린다 (#792)
+                raise unreachable(self.agent, callee, cause=type(err).__name__) from None
+            rejected = _client_rejection(self.agent, callee, err)
             raise rejected from rejected.__cause__
         # 표는 만료되어 새로 받는다 — 헤더는 이 호출의 것으로, 이 태스크 안에서만 싣는다
         scoped = _CALL_HEADERS.set(self.call_headers(token, headers))
@@ -223,7 +236,10 @@ class SdkPeerTransport:
         except A2AError as err:
             # callee 가 거부한 사유를 그대로 살린다 — 전부 A2A_003 으로 뭉개면
             # allowlist 위반(설정 문제)과 peer 실패(운영 문제)가 구분되지 않는다
-            raise self._refusal(callee, err) from err
+            refusal = self._refusal(callee, err)
+            # SDK 클라이언트 쪽 실패의 원 예외는 peer 내부 URL 을 든다 — 원인에 두지 않고 정리된
+            # 사유 (``refusal.__cause__``) 만 남긴다 (#792)
+            raise refusal from (refusal.__cause__ if isinstance(err, A2AClientError) else err)
 
         return self._result(task, callee, final)
 
@@ -252,13 +268,13 @@ class SdkPeerTransport:
                 return unreachable(self.agent, callee, cause="HTTPStatusError", status=status)
             if status < 500:
                 # 주소 · 인증 · 요청 문제 — 다시 보내도 같은 답이다. 답이 왔으므로 끊김이 아니다
-                return task_rejected(self.agent, callee, reason=text, status=status)
+                return _client_rejection(self.agent, callee, err, status=status)
             # 그 밖의 5xx (500 · 502 · 504) 는 앞단이 실행 중에 낸 것일 수 있다 — 아래 끊김 경로
         # SDK 클라이언트 쪽 실패 (스트림 도중 네트워크 · 타임아웃 · 프레임 해석) 는
         # 시작 여부를 알 수 없는 끊김이다 (#745) — callee 가 답한 거절 (그 밖의 A2AError) 과 구분
-        return task_rejected(
-            self.agent, callee, reason=text, cutoff=isinstance(err, A2AClientError)
-        )
+        if isinstance(err, A2AClientError):
+            return _client_rejection(self.agent, callee, err, cutoff=True)
+        return task_rejected(self.agent, callee, reason=text, cutoff=False)
 
     def _result(self, task: TaskRequest, callee: str, final: pb.Task | None) -> TaskResult:
         """스트림 결과를 프레임워크 표현으로 옮긴다."""

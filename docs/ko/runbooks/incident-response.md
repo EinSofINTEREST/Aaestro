@@ -161,12 +161,24 @@ Service run 이 활성인데 30분간 진행이 없다.
 
 ### AccessRegistryRejected
 
-권한 레지스트리가 강제 지점(Memory Service, 이그레스 프록시, A2A 서버)에 401 또는 403 으로 답했다 —
+권한 레지스트리가 강제 지점(Memory Service, 이그레스 프록시)에 401 또는 403 으로 답했다 —
 강제 지점의 자격이 거절된다. 장애가 아니라 설정 오류이므로 `aaestro_access_registry_reachable` 은 1 이다.
+A2A 서버의 자격 거절은 여기서 세지 않는다 — [A2aInboundMisconfigured](#a2ainboundmisconfigured) 가 맡는다.
 
 1. 강제 지점은 캐시를 버리고 자격이 통할 때까지 모든 판정을 거부한다.
-2. 알림의 `component` 와 `access registry rejected the request` 로그를 확인한다. 강제 지점 토큰
-   (A2A 서버는 에이전트 신원)을 고치고 해당 컴포넌트를 재배포한다.
+2. 알림의 `component` 와 `access registry rejected the request` 로그를 확인한다. 강제 지점 토큰을
+   고치고 해당 컴포넌트를 재배포한다.
+3. 알림 구간 동안 거절이 더 세어지지 않으면 해소된다.
+
+### A2aInboundMisconfigured
+
+A2A 서버가 호출자를 확인하는 중에 권한 레지스트리가 서버 자신의 자격을 거절했다
+(`aaestro_a2a_refusals_total{reason="misconfigured"}`). 레지스트리 장애가 아니라 피호출자의 설정
+오류이며, 그 `callee` 로 오는 모든 호출이 실패한다.
+
+1. 피호출자 로그의 `a2a inbound undecidable, registry rejected the callee credential` ERROR 를 찾는다 — 상태가 바뀔 때 한 번만 남으므로
+   지속 시간은 로그 양이 아니라 카운터로 본다.
+2. 피호출자가 레지스트리에 내미는 에이전트 신원을 고치고 해당 에이전트를 재배포한다.
 3. 알림 구간 동안 거절이 더 세어지지 않으면 해소된다.
 
 ### AccessGrantRefusalsSpike

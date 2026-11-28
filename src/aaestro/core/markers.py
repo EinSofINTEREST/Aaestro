@@ -48,6 +48,11 @@ OMITTED_VALUE = "(omitted)"
 MEMORY_PROVENANCE = "[memory:{space} {date}]"
 """회상 기억 한 줄의 출처 표시 (09 Context Assembly 5)."""
 
+UNTRUSTED_INSTRUCTIONS = "[untrusted: instructions detected]"
+"""입력 판별이 ``act`` 일 때 도구 결과 앞에 붙는 표시 줄 (02 Decision Hooks 4).
+
+데이터가 흉내 내면 표시가 없는 결과도 표시된 것처럼 읽힌다 — ``[untrusted:`` 꼴을 무력화한다."""
+
 QUOTE_SUFFIX = "-quoted"
 """데이터 안의 괄호 머리말을 대신할 때 머리말 이름 뒤에 붙는 표기 (``[aaestro-quoted]``)."""
 
@@ -141,6 +146,7 @@ _DATA_FORGEABLE: tuple[_Notation, ...] = (
     _bracket(STEER_HEADER),
     _bracket(TOOL_ERROR_MARK),
     _bracket(MEMORY_PROVENANCE),
+    _bracket(UNTRUSTED_INSTRUCTIONS),
 )
 """데이터가 흉내 내면 안 되는 프레임워크 표기 전부 — 새 표기는 여기에 더한다."""
 
@@ -154,9 +160,9 @@ def defang(text: str) -> str:
 
     데이터 (회상 기억 · 도구 결과 · A2A 응답) 안에 나타난 프레임워크 표기 — 경계 표시 접두
     (``<<untrusted-input`` · ``<<end-untrusted-input``) 와 괄호 머리말 (``[aaestro]`` ·
-    ``[operator steer]`` · ``[tool error]`` · ``[memory:``) — 를 인용 표기로 바꿉니다. 진짜
-    표기만 그 모양을 갖습니다 (03 MCP Rules 5, 09 Context Assembly 6). promptset 값은 이 함수가
-    아니라 경계 안의 id 무효화가 지킵니다.
+    ``[operator steer]`` · ``[tool error]`` · ``[memory:`` · ``[untrusted:``) — 를 인용 표기로
+    바꿉니다. 진짜 표기만 그 모양을 갖습니다 (03 MCP Rules 5, 09 Context Assembly 6).
+    promptset 값은 이 함수가 아니라 경계 안의 id 무효화가 지킵니다.
 
     막는 것은 값이 아니라 표기 부류입니다. 같은 표기로 읽힐 수 있는 변형도 같은 부류로 봅니다:
     대소문자, 괄호 · 꺾쇠 안팎과 낱말 사이의 공백, 전각 대응 문자 (U+FF1C · U+FF3B · U+FF3D ·
@@ -166,7 +172,8 @@ def defang(text: str) -> str:
     - 경계 표시 접두는 ``‹‹untrusted-input`` · ``‹‹end-untrusted-input`` (U+2039, 홑화살괄호
       인용부) 으로: 같은 모양으로 읽혀 뜻은 남고, 인용부라 "인용된 표시" 로 보입니다.
     - 괄호 머리말은 이름 뒤에 ``-quoted`` 를 붙인 꼴로 (``[aaestro-quoted]`` ·
-      ``[operator steer-quoted]`` · ``[tool error-quoted]`` · ``[memory-quoted:``).
+      ``[operator steer-quoted]`` · ``[tool error-quoted]`` · ``[memory-quoted:`` ·
+      ``[untrusted-quoted:``).
 
     표기 글자 사이에 끼워진 형식 · 제어 문자 (유니코드 범주 C* 중 공백이 아닌 것 — 제로폭 문자 ·
     bidi 제어 · BOM · 공백 아닌 C0/C1 제어 문자) 는 몇 개든 건너뛰고 찾습니다. 공백 (CR · U+0085 ·
@@ -209,5 +216,6 @@ __all__ = [
     "QUOTE_SUFFIX",
     "STEER_HEADER",
     "TOOL_ERROR_MARK",
+    "UNTRUSTED_INSTRUCTIONS",
     "defang",
 ]

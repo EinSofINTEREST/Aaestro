@@ -787,7 +787,9 @@ Continues a run from where it stopped. What that means differs by mode:
   dead owner sent, to the same replica (replicas are picked by a hash of the task id, not
   round-robin), so the agent runs it once — a second caller with the same id waits for the running
   task or gets its result if it succeeded or failed permanently (a retryable failure is not kept,
-  so it runs again) (#743). The epoch goes up only when an **ended** mission is
+  so it runs again) (#743). While it waits it lends its task slot (`max_concurrent_tasks`) and returns it
+  with the result; it takes a slot again only to rerun after the earlier run was canceled. A joining call
+  also queues for a slot once before it notices the join (#754). The epoch goes up only when an **ended** mission is
   resumed, so that resume runs the failed node again rather than getting its cached failure back;
   a service retry after a failed iteration likewise gets new ids. No remote cancel is sent when a
   lease is lost. What this does not cover: a change in the set of ready replicas between the two
@@ -942,7 +944,8 @@ Refusals:
 | `400` | `VAL_002` | The body is malformed or has an unknown key, a `config` value is out of range, or `name` is not a valid agent name. |
 | `404` | `NF_001` | The agent is not deployed here (unknown to the catalog, or not part of any deployment). |
 | `503` | `RT_009` | The agent is deployed but no replica is ready (retryable). |
-| per [Errors](#errors) | `RT_002` · `NET_*` | `invoke` only: the agent's Control API refused or could not be reached. On `stream` this is the closing `error` event. |
+| `400` | `VAL_001` · `VAL_002` | `invoke` only: the agent's Control API rejected the body (restored from a closed set; the wording is the runtime's, not the agent's). |
+| per [Errors](#errors) | `RT_002` · `NET_*` | `invoke` only: the agent's Control API refused in any other way or could not be reached. On `stream` this is the closing `error` event. |
 
 Only the operator token reaches these routes — not an agent identity, not the enforcement point
 token. There is no cancel route for direct tasks yet, and no CLI equivalent. The control plane logs
@@ -1185,6 +1188,11 @@ unreachable. Memory decisions require `mode`.
 `POST /v1/access/runs`. The enforcement points (the egress proxy, the Memory Service) do not ask
 the registry about a longer credential — they refuse it like a request with no credential
 (407 / 401, #775).
+
+`target` is 1–512 characters with no whitespace (Unicode) or C0 control character (an unpaired
+surrogate is refused too) — one rule, `access.model.target_is_valid`, shared by the registry request
+models and the enforcement points. A CONNECT destination or a remote MCP `tools/call` tool name that
+breaks it is refused `400` (`VAL_002`) without asking the registry (#790).
 
 A run-scope target (`run:<run_id>:<alias>`, #608) is decided from the run record, not from a
 declaration file: it is allowed when the agent was a node of the run's graph at run start and that
@@ -1571,7 +1579,7 @@ The proxy process takes:
 | `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | comma-separated targets allowed to resolve to private addresses. The private-destination rule applies only to plain `http` upstreams — an `https` upstream the operator configured gets no address check |
 
 Responses: a denied destination is `403` (`ACC_001`); no decision while the registry is unreachable
-and nothing is cached is `503` (`ACC_002`); a missing or unknown identity is `407` on CONNECT and
+and nothing is cached is `503` (`ACC_002`); a malformed CONNECT authority or destination (`400`, `VAL_002`, without asking the registry) is refused before the identity is checked; a missing or unknown identity is `407` on CONNECT and
 `401` on the provider listener. A malformed setting refuses to start (`CFG_001`), and so does the proxy
 when its registry feed or either listener ends — run it under a restart policy.
 
@@ -1600,7 +1608,7 @@ URL and presents its identity where the server credential was. For every request
 1. learns the agent from the identity and looks up **that agent's declaration** for the server's URL and
    `auth.token_env` — the request names only the server, so an agent cannot point the proxy's
    credential at another address;
-2. decides `egress` on the server's host, then `mcp_tool` on `server/tool` for every `tools/call`;
+2. refuses a `tools/call` whose `server/tool` breaks the target rule (`400`, `VAL_002`, before any decision is asked — one such call refuses the whole batch), then decides `egress` on the server's host and `mcp_tool` on `server/tool` for every `tools/call`;
 3. drops the identity, adds the credential, and connects to the address it checked.
 
 Revoking one tool refuses the next call to it and leaves the server's other tools working:

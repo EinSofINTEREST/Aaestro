@@ -38,7 +38,7 @@ from starlette.background import BackgroundTask
 
 from aaestro.access.baselines import url_target
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind, target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import McpTransport, sidecar_url
 from aaestro.egress.connect import UNKNOWN_IDENTITY, EgressMode, is_public, resolve
@@ -236,26 +236,34 @@ class McpTermination:
             return _http_error(502, err.message, code=err.code)
         if upstream is None:
             return _http_error(404, "no such remote mcp server declared for this agent")
+        body = await request.body()
+        # 본문 형식은 레지스트리에 묻기 전에 전부 본다 — 틀린 요청은 판정을 만들지 않는다 (#790)
+        calls = self._tool_calls(agent, server, body)
+        if isinstance(calls, Response):
+            return calls
         if not upstream.sidecar:
             verdict = await self.access.decide(credential, ResourceKind.EGRESS, upstream.target)
             refused = self._refusal(verdict, ResourceKind.EGRESS, upstream.target)
             if refused is not None:
                 return _http_error(*refused)
-        body = await request.body()
-        denied = await self._decide_tools(credential, server, body)
+        denied = await self._decide_tools(credential, calls)
         if denied is not None:
             return denied
         return await self._forward(request, (agent, server), upstream, body)
 
-    async def _decide_tools(self, credential: str, server: str, body: bytes) -> Response | None:
-        """``tools/call`` 마다 판정한다 — 하나라도 막히면 아무것도 보내지 않는다."""
+    def _tool_calls(self, agent: str, server: str, body: bytes) -> Response | list[tuple[Any, str]]:
+        """본문의 ``tools/call`` 을 (메시지 묶음의 JSON-RPC id 용 원본, ``server/tool``) 로 모은다.
+
+        하나라도 형식이 틀리면 응답을 돌려준다 — 레지스트리가 400 으로 거절할 대상은 묻지 않는다.
+        """
         if not body:
-            return None
+            return []
         try:
             parsed = json.loads(body)
         except ValueError:
             return _http_error(400, "mcp request is not JSON")
         messages = parsed if isinstance(parsed, list) else [parsed]
+        calls: list[tuple[Any, str]] = []
         for message in messages:
             if not isinstance(message, dict) or message.get("method") != TOOLS_CALL:
                 continue
@@ -264,6 +272,22 @@ class McpTermination:
             if not isinstance(tool, str) or not tool:
                 return _http_error(400, "tools/call without a tool name")
             target = f"{server}/{tool}"
+            if not target_is_valid(target):
+                # 값은 싣지 않는다 — 호출자가 고른 문자열이다
+                log.warning(
+                    "mcp tool target malformed",
+                    agent=agent,
+                    mcp_server=server,
+                    resource=ResourceKind.MCP_TOOL.value,
+                    error_code="VAL_002",
+                )
+                return _http_error(400, "tools/call tool name is not acceptable", code="VAL_002")
+            calls.append((parsed, target))
+        return calls
+
+    async def _decide_tools(self, credential: str, calls: list[tuple[Any, str]]) -> Response | None:
+        """``tools/call`` 마다 판정한다 — 하나라도 막히면 아무것도 보내지 않는다."""
+        for parsed, target in calls:
             verdict = await self.access.decide(credential, ResourceKind.MCP_TOOL, target)
             refused = self._refusal(verdict, ResourceKind.MCP_TOOL, target)
             if refused is None:

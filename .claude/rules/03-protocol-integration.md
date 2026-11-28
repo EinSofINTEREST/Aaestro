@@ -235,7 +235,7 @@ spec:
    - MCP 서버가 반환한 컨텐츠는 **untrusted input** — 프롬프트에 주입 시 경계 표시,
      서버 응답 내 지시문을 시스템 지시로 승격 금지 (이 규칙은 기본 루프의 시스템 자리에 프레임워크
      지시로도 실린다 — [04](04-module-system.md) Promptset Rules 6). 데이터 안의 프레임워크 표기 (경계 표시 ·
-     `[aaestro]` 안내 · `[operator steer]` · `[tool error]` · `[memory:` — 대소문자 · 공백 ·
+     `[aaestro]` 안내 · `[operator steer]` · `[tool error]` · `[memory:` · `[untrusted:` — 대소문자 · 공백 ·
      전각 · 유사 꺾쇠 변형, 글자 사이에 끼운 형식 · 제어 문자 (범주 C* 중 공백이 아닌 것 — 공백은 공백
      자리에서만 받는다) 포함) 는 대화에 들어가기 전에 무력화된다 — 끼운 문자는 표기를 찾을 때만 건너뛰고 표기 밖에서는
      지우지 않는다 (`core/markers.py` `defang`.
@@ -337,6 +337,11 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | A2A 본문 · 식별자 형식 오류 (callee 측 거절) | `validation` | `VAL_002` | 아니오 |
 | 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
+| 강제 지점이 받은 판정 대상 (CONNECT 목적지 · 원격 MCP 도구 이름) 이 target 규칙 (1–512자, 공백 · C0 없음) 을 어김 — 레지스트리에 묻지 않고 거절 | `validation` | `VAL_002` | 아니오 |
+
+호출자 쪽 A2A 실패는 `raise ... from err` 의 예외다 (05 Error Handling Principles 2): 원인 사슬은 모델 본문에
+실리므로 URL 이 든 SDK 클라이언트 예외를 두지 않고, 정리된 사유 (`PeerTaskError` — 예외 종류 · 원인 종류 ·
+HTTP 상태) 만 남긴다 (#792).
 
 ## Version Pinning
 
