@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import pytest
 import yaml
+from jinja2 import Environment
 from structlog.testing import capture_logs
 
 from aaestro.agentd import __main__ as agentd
@@ -31,11 +32,13 @@ from aaestro.agentd import render as render_module
 from aaestro.agentd.executor import Executor
 from aaestro.agentd.render import (
     RENDER_INPUT_MAX_BYTES,
+    RENDER_MEMORY_HEADROOM,
     RenderSandbox,
     warn_if_headroom_exceeds_memory,
 )
 from aaestro.core.agent import TaskStatus
 from aaestro.core.errors import AaestroError
+from aaestro.modules.boundary import MAX_EXPRESSION_DEPTH, MAX_TEMPLATE_TOKENS
 from aaestro.modules.promptset import PromptsetLoader
 from aaestro.modules.registry import ModuleRegistry
 from aaestro.modules.render_child import ready
@@ -67,6 +70,25 @@ TEMPLATES = {
         {"q": {"type": "string"}, "n": {"type": "integer"}},
     ),
 }
+
+
+def _fill(unit: str, prefix: str = "") -> str:
+    """``unit`` 을 토큰 상한까지 채운 본문 — 상한이 어떤 촘촘한 구문도 자식 안에 가두는지 본다."""
+    count = sum(1 for _ in Environment().lex(unit))  # noqa: S701
+    used = sum(1 for _ in Environment().lex(prefix))  # noqa: S701
+    return prefix + unit * ((MAX_TEMPLATE_TOKENS - used) // count)
+
+
+DENSE = {
+    "dense-output": _fill("{{x}}"),
+    "dense-macro": _fill("{%macro m(a)%}{%endmacro%}"),
+    "dense-set": _fill("{%set a=x%}"),
+    "dense-filter": _fill("{{x|e}}"),
+    "dense-call": _fill("{{m(x)}}", prefix="{%macro m(a)%}{%endmacro%}"),
+    # 깊이 상한까지의 필터 체인 — 이름 한 단 + 필터 15단. codegen 이 가장 비싼 체인이다 (#737)
+    "dense-depth": _fill("{{x" + "|e" * (MAX_EXPRESSION_DEPTH - 1) + "}}"),
+}
+TEMPLATES.update({name: (body, {"x": {"type": "string"}}) for name, body in DENSE.items()})
 MEMORY_BOMB = {"q": "a", "width": 300_000_000}
 TIME_BOMB = {"n": 5000}
 FAST_TIMEOUT_S = 0.2
@@ -130,10 +152,17 @@ async def test_a_memory_bomb_template_fails_the_task_with_val_002_memory(registr
 LATE_BODIES = {
     # 로드 (`vet_names=False`) 는 파싱까지 — 렌더 시점 `_check_source` 가 RecursionError 를 만난다
     "nesting": "{{ " + "(" * 80 + "1" + ")" * 80 + " }}",
-    # 파싱은 통과하고 컴파일에서 RecursionError 가 난다
-    "long-sum": "{{ " + "+".join(["1"] * 3000) + " }}",
     # 파이썬 컴파일러 한도 (정적 중첩 블록 20)
     "static-blocks": "{% for i in range(1) %}" * 21 + "{% endfor %}" * 21,
+    # 자식의 마감 · 메모리 상한에 걸리던 본문 — 복잡도 상한이 컴파일 전에 막는다 (#737).
+    # 산술 체인 (옛 long-sum) 은 이제 깊이에서 막힌다. 컴파일 RecursionError 분기는
+    # tests/unit/modules/test_promptset_boundary.py 가 compile 을 대신해 시험한다
+    "long-sum": "{{ " + "+".join(["1"] * 2040) + " }}",
+    "too-many-tokens": "{{ x }}" * 1000,
+    "attr-chain": ("{{x" + ".a" * 100 + "}}") * 20,
+    "filter-chain": ("{{x" + "|e" * 200 + "}}") * 10,
+    "newlines": "\n" * 10_000_000,
+    "comment-newlines": "{#" + "\n" * 3_000_000 + "#}",
 }
 
 
@@ -149,6 +178,15 @@ async def test_a_template_rewritten_after_load_is_mod_004_not_internal(registry,
     assert result.status == TaskStatus.FAILED
     assert result.error is not None
     assert result.error.code == "MOD_004"
+    assert result.error.retryable is False  # 본문 탓이다 — 다시 보내도 같다
+
+
+@pytest.mark.parametrize("name", DENSE)
+async def test_render_dense_body_at_the_token_limit_fits_half_the_headroom(registry, name):
+    """토큰 상한의 보정 — 상한까지 채운 본문이 여유분의 절반으로 컴파일 · 렌더된다 (#737)."""
+    sandbox = RenderSandbox(memory_headroom=RENDER_MEMORY_HEADROOM // 2)
+
+    await sandbox.render(promptset(registry), name, {"x": ""}, agent="test-agent")
 
 
 async def test_a_time_bomb_fails_the_task_while_the_daemon_keeps_answering(registry):

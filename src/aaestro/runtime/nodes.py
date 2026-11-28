@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import asyncio
+from collections import OrderedDict
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import structlog
@@ -24,19 +26,26 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
+MAX_ABANDONED_TASKS = 256
+"""cancel 을 기다리는 끊긴 태스크 기록의 상한 — 넘으면 오래된 것부터 버린다."""
+
 
 @dataclass(frozen=True)
 class InflightTask:
     """A node task this runtime is waiting on — 어느 레플리카가 받았는지까지 쥔다.
 
     steer 는 태스크를 **받은** 컨테이너로 가야 한다. 이름으로 다시 라우팅하면 round-robin 이
-    다른 레플리카를 고른다.
+    다른 레플리카를 고른다. cancel 도 같다.
+
+    ``abandoned`` 는 기다리던 호출이 취소돼 (노드 timeout) 더 이상 기다리지 않지만 원격 취소가
+    아직 오지 않은 태스크다 — cancel 이 가져갈 때까지 기록만 남고 steer 대상은 아니다.
     """
 
     node_id: str
     task_id: str
     agent: str
     client: ControlClient
+    abandoned: bool = False
 
 
 @dataclass(frozen=True)
@@ -68,8 +77,13 @@ class ControlNodeRuntime:
     """호출된 노드 순서 — 라우팅 추적과 trace 출력에 쓴다."""
     inflight: dict[str, dict[str, InflightTask]] = field(default_factory=dict)
     """run_id → task_id → 지금 응답을 기다리는 노드 태스크. steer 가 "현재 실행 중인 노드" 를
-    여기서 찾는다. 항목은 ``invoke`` 가 도는 동안만 있고 ``finally`` 가 지운다 — run 이 끝나면
-    그 run 의 키도 없다. 넣고 빼는 사이에 await 가 없어 락이 필요 없다."""
+    여기서 찾고, cancel 이 "받은 레플리카" 를 여기서 찾는다. 항목은 ``invoke`` 가 도는 동안
+    있고 ``finally`` 가 지운다 — 다만 호출이 취소로 끝나면 (노드 timeout) ``abandoned`` 로
+    남아 뒤따르는 ``cancel`` 이 지운다. cancel 이 오지 않는 항목은 ``max_abandoned`` 건까지만
+    쥔다. 넣고 빼는 사이에 await 가 없어 락이 필요 없다."""
+    max_abandoned: int = MAX_ABANDONED_TASKS
+    abandoned_order: OrderedDict[tuple[str, str], None] = field(default_factory=OrderedDict)
+    """끊긴 순서의 (run_id, task_id) — 상한을 넘으면 맨 앞 (가장 먼저 끊긴 것) 부터 버린다."""
 
     async def invoke(self, node: NodeSpec, task: TaskRequest) -> TaskResult:
         """Execute one graph node.
@@ -119,14 +133,46 @@ class ControlNodeRuntime:
             task_id=task.task_id,
         )
         running = InflightTask(node_id=node.id, task_id=task.task_id, agent=name, client=client)
+        self.abandoned_order.pop(
+            (task.run_id, task.task_id), None
+        )  # 같은 id 재시도는 끊긴 기록을 덮는다
         self.inflight.setdefault(task.run_id, {})[task.task_id] = running
+        abandoned = False
         try:
             return await client.invoke(task)
+        except asyncio.CancelledError:
+            abandoned = True
+            raise
         finally:
-            tasks = self.inflight.get(task.run_id, {})
-            tasks.pop(task.task_id, None)
-            if not tasks:
-                self.inflight.pop(task.run_id, None)
+            if abandoned:
+                # 노드 timeout 이 끊은 호출 — 뒤따르는 cancel 이 받은 레플리카를 찾도록 남긴다.
+                # shortcut: cancel 이 오지 않으면 max_abandoned 건까지 남고 그 뒤는 오래된 것부터
+                # 버린다 (WARN) — 그 cancel 은 NF_001. 정확한 정리는 run 종료 훅이 필요
+                self.inflight[task.run_id][task.task_id] = replace(running, abandoned=True)
+                self.abandoned_order[(task.run_id, task.task_id)] = None
+                self._drop_oldest_abandoned()
+            else:
+                self._pop_inflight(task.run_id, task.task_id)
+
+    def _drop_oldest_abandoned(self) -> None:
+        while len(self.abandoned_order) > self.max_abandoned:
+            (run_id, task_id), _ = self.abandoned_order.popitem(last=False)
+            dropped = self._pop_inflight(run_id, task_id)
+            log.warning(
+                "abandoned node task record dropped",
+                run_id=run_id,
+                task_id=task_id,
+                node_id=dropped.node_id if dropped else None,
+                max_abandoned=self.max_abandoned,
+            )
+
+    def _pop_inflight(self, run_id: str, task_id: str) -> InflightTask | None:
+        tasks = self.inflight.get(run_id, {})
+        task = tasks.pop(task_id, None)
+        if not tasks:
+            self.inflight.pop(run_id, None)
+        self.abandoned_order.pop((run_id, task_id), None)
+        return task
 
     async def steer(
         self, run_id: str, text: str, *, by: str, node: str | None = None
@@ -156,7 +202,7 @@ class ControlNodeRuntime:
         running = [
             task
             for task in self.inflight.get(run_id, {}).values()
-            if node is None or task.node_id == node
+            if not task.abandoned and (node is None or task.node_id == node)
         ]
         if not running:
             raise AaestroError(
@@ -190,18 +236,36 @@ class ControlNodeRuntime:
     async def cancel(self, node: NodeSpec, task_id: str) -> None:
         """Ask the node's agent to cancel a task the orchestrator stopped waiting for.
 
-        orchestrator 가 먼저 끊은 태스크의 취소를 담당 에이전트에게 알립니다. 떠 있는
-        컨테이너가 없으면 취소할 대상도 없습니다.
+        orchestrator 가 먼저 끊은 태스크의 취소를, 그 태스크를 **받은** 레플리카에 알립니다.
+        ``invoke`` 가 쥔 기록의 client 로 보내며 ``clients`` 를 다시 조회하지 않습니다 (조회는
+        round-robin 을 밀고, 받은 레플리카가 준비 상태를 잃었으면 실패합니다). subgraph
+        노드는 취소할 태스크가 없어 아무 일도 하지 않습니다.
 
         Raises:
-            AaestroError: On transport or non-2xx responses from the Control API.
+            AaestroError: NOT_FOUND/``NF_001`` if no replica is known to have received the
+                task (기록 없음); on transport or non-2xx responses from the Control API.
         """
         if node.agent is None:
             return
-        client = self.clients.get(agent_name(node.agent))
-        if client is None:
-            return
-        await client.cancel(task_id)
+        found = next(
+            (
+                (run_id, task)
+                for run_id, tasks in self.inflight.items()
+                if (task := tasks.get(task_id)) is not None and task.node_id == node.id
+            ),
+            None,
+        )
+        if found is None:
+            # steer 와 같다 — 받은 레플리카를 모르면 다른 레플리카로 추측해 보내지 않는다
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND,
+                code=ErrorCode.NF_001,
+                message="node has no in-flight task to cancel",
+                details={"node_id": node.id, "task_id": task_id},
+            )
+        run_id, target = found
+        self._pop_inflight(run_id, task_id)
+        await target.client.cancel(task_id)
 
 
 def _ambiguous(run_id: str, running: list[InflightTask], *, node: str | None) -> AaestroError:
