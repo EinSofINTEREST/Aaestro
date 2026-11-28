@@ -715,8 +715,9 @@ Continues a run from where it stopped. What that means differs by mode:
   so a run orphaned by an upgrade can be resumed — stop every old process first. The checkpointer
   decides what continuing means, so resuming one that already finished re-drives it from that
   checkpoint. An owner that loses its lease stops the run and leaves the record `running` for the
-  next owner; the same timing caveat as service runs applies. Without a durable checkpointer there
-  is nothing to continue from (`STOR_002`).
+  next owner; the same timing caveat as service runs applies. Without an accessible checkpoint there
+  is nothing to continue from (`STOR_002`); recovering after a process restart needs a durable
+  checkpointer.
 
 `501` means this control plane has no deployment surface: it can read runs but does not drive
 them, and answering `200` would leave an operator believing a resume happened.

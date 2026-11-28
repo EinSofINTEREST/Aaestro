@@ -674,7 +674,8 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
   고아가 된 run 을 재개할 수 있다 — 옛 프로세스를 먼저 모두 멈춘다. 무엇을 이어갈지는 checkpointer 가
   정하므로 이미 완주한 run 을 재개하면 그 checkpoint 부터 다시 구동된다. 임대를 잃은 소유자는 run 을
   멈추고 기록을 다음 소유자를 위해 `running` 으로 남긴다 — service run 과 같은 시간 여유의 전제가
-  붙는다. 영속 checkpointer 가 없으면 이어갈 지점 자체가 없다 (`STOR_002`).
+  붙는다. 접근할 수 있는 checkpoint 가 없으면 이어갈 지점 자체가 없다 (`STOR_002`). 프로세스 재시작 뒤
+  복구에는 영속 checkpointer 가 필요하다.
 
 `501` 은 이 control plane 에 배포 표면이 없다는 뜻이다 — run 을 읽기만 하고 구동하지 않는데
 `200` 을 주면 운영자가 재개됐다고 믿는다.
