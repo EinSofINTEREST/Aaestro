@@ -5,6 +5,10 @@
 
 선언은 **요청마다 파일에서** 읽는다: 그룹 이동이나 mode 강등이 재시작 없이 다음 판정에 반영되어야
 한다. 강제 지점의 캐시는 레지스트리가 선언 변경을 감지해 올리는 버전으로 무효화된다.
+
+요청 신원 (``identity``) 은 배포마다 달라지는 선언 — 그래프의 A2A ``connections`` 와 run space —
+에만 쓴다. egress · model · decision · mcp_tool · 영구 memory 선언은 이름당 하나인 매니페스트
+(· 그룹 선언) 에서 나오므로 신원을 보지 않는다 (#757, ``AccessRegistry.decide`` 참고).
 """
 
 from __future__ import annotations
@@ -76,7 +80,8 @@ class MemoryBaseline:
     run scope space (``run:<run_id>:<alias>``) 는 선언 파일이 아니라 run 기록으로 판정한다 (#608):
     그 run 의 시작 시점 그래프에서 이 에이전트가 노드이고 그 별칭을 선언했으면, 진행 중에는 rw,
     끝난 뒤에는 ro (09 Scope Rule 1). 모르는 run · ``direct-`` run · 다른 그래프에 배포된 신원은
-    거부한다.
+    거부한다. 영구 space (local · group · global) 는 ``identity`` 를 보지 않는다 — 선언이 이름당
+    하나인 매니페스트와 그룹 선언에 있다 (모듈 docstring).
 
     Attributes:
         catalog: 선언을 읽는 곳 — 매 판정마다 읽는다.
@@ -329,6 +334,7 @@ class EgressBaseline:
     (``ModelBaseline`` #399, ``DecisionBaseline`` #740).
 
     선언을 요청마다 읽는다 — 목적지 추가·삭제가 재시작 없이 다음 판정에 반영된다.
+    ``identity`` 는 보지 않는다 — 선언이 이름당 하나인 매니페스트에 있다 (모듈 docstring).
     """
 
     catalog: Catalog
@@ -364,6 +370,8 @@ class ModelBaseline:
 
     노드 · 배포 override 는 manifest 가 선언한 provider 집합 안에서만 provider 를 바꾸므로
     (02 Manifest Rules 9) 이 집합이 곧 override 까지 덮는다. ``runtime.egress`` 는 보지 않는다.
+    ``identity`` 도 보지 않는다 — 배포의 override 가 집합을 넓히지 못하고 선언은 이름당 하나인
+    매니페스트에 있다 (모듈 docstring). ``DecisionBaseline`` 도 같다.
     """
 
     catalog: Catalog
@@ -423,7 +431,8 @@ class McpToolBaseline:
 
     프록시가 종단하는 서버(external, sidecar)만 대상이다 — stdio 서버의 도구는 컨테이너 안에서 돌아
     프록시가 보지 못한다. ``allowed_tools`` 를 선언했으면 그 목록만, 아니면 그 서버의 모든 도구가
-    기본 권한이다.
+    기본 권한이다. ``identity`` 는 보지 않는다 — 선언이 이름당 하나인 매니페스트에 있다
+    (모듈 docstring).
     """
 
     catalog: Catalog

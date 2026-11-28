@@ -353,7 +353,11 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
    (`operator` / 권한 에이전트 이름)를 남긴다. 권한 에이전트는 자기 자신에게 부여하거나
    자기 상한을 바꾸지 못한다
 6. **에이전트 신원은 control plane 이 발급한다**: 강제 지점은 요청의 에이전트 신원으로
-   판정한다. 신원은 control plane·Memory Service 재시작을 넘어 유지된다
+   판정한다. 신원은 control plane·Memory Service 재시작을 넘어 유지된다.
+   신원의 배포가 고르는 선언은 그래프 쪽 (A2A `connections`, run space) 뿐이고, egress · model ·
+   decision · mcp_tool · 영구 memory 선언은 이름당 하나인 매니페스트 (· 그룹 선언) 에서 나온다 (#757).
+   한 이름에 살아 있는 배포가 하나라는 전제 (`RT_010`) 위에서다 — 그 점유 검사는 한 control plane
+   프로세스 안에서만 원자적이다. 같은 이름을 여러 배포로 띄우게 되면 선언을 배포에 묶는다
 7. **run 은 신원이 아니라 선택자다**: run space 를 고르는 run id 는 agentd 가 태스크의 `run_id` 를
    요청마다 싣는다 (`X-Aaestro-Run`, #609 · #610). A2A 위임 태스크의 run id 는 호출자가 보낸 값이라
    인증된 것이 아니다 — 판정이 "이 신원이 그 run 의 노드인가" 이므로 닿는 것은 자기가 노드인 run 의
