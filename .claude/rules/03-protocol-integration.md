@@ -338,6 +338,10 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
 
+호출자 쪽 A2A 실패는 `raise ... from err` 의 예외다 (05 Error Handling Principles 2): 원인 사슬은 모델 본문에
+실리므로 URL 이 든 SDK 클라이언트 예외를 두지 않고, 정리된 사유 (`PeerTaskError` — 예외 종류 · 원인 종류 ·
+HTTP 상태) 만 남긴다 (#792).
+
 ## Version Pinning
 
 1. **SDK Versions**: `a2a-sdk`, `mcp` 패키지는 lockfile 로 고정 — 프로토콜 SDK 의
