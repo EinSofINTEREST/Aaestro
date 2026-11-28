@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
 
-from aaestro.access.baselines import LEGACY_PROVIDER_HOSTS, MemoryBaseline
+from aaestro.access.baselines import MemoryBaseline, legacy_egress_target
 from aaestro.access.model import (
     DECLARATION,
     OPERATOR,
@@ -740,8 +740,10 @@ class AccessRegistry:
 
 
 def _legacy_revocation(rule: Rule, kind: ResourceKind, target: str) -> bool:
-    """#399 전의 ``egress`` 모델 호스트 회수가 ``model`` 판정에도 닿는가 — 회수만, 부여는 아니다."""
-    host = LEGACY_PROVIDER_HOSTS.get(target) if kind is ResourceKind.MODEL else None
+    """옛 ``egress`` 회수가 ``model`` (#399) · ``decision`` (#740) 판정에도 닿는가.
+
+    회수만 잇고 부여는 잇지 않는다."""
+    host = legacy_egress_target(kind, target)
     return (
         host is not None
         and rule.effect is Effect.DENY
@@ -762,7 +764,8 @@ def _ceiling_covers(
         ResourceKind.MCP_TOOL: ceiling.mcp_tool,
         ResourceKind.A2A: ceiling.a2a,
     }.get(kind, ())
-    # model 은 상한에 없다 — 운영자 키를 쓰는 provider 는 manifest 선언으로만 열린다 (#399)
+    # model · decision 은 상한에 없다 — 운영자 키를 쓰는 provider 는 manifest 선언으로만 열린다
+    # (#399, #740)
     return target in listed
 
 

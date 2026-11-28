@@ -26,6 +26,9 @@ class ResourceKind(StrEnum):
     MODEL = "model"
     """모델 API 종단 — 대상은 provider 이름 (#399). 호스트가 아니라 CONNECT 목적지와 섞이지
     않는다."""
+    DECISION = "decision"
+    """결정 provider 종단 — 대상은 결정 provider 이름 (#740). 모델 provider 와 이름 공간이 겹칠 수
+    있어 ``model`` 과도 갈린다."""
 
 
 class Mode(StrEnum):

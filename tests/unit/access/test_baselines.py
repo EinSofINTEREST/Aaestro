@@ -387,9 +387,9 @@ def test_an_unknown_fallback_provider_is_silently_left_out_of_the_declaration(tm
     assert declared == frozenset({"anthropic"})
 
 
-def test_a_declared_decision_providers_logical_name_is_declared(tmp_path):
-    """결정 provider 도 프록시가 종단한다 — 선언한 에이전트만 그 이름으로 허용된다 (#595)."""
-    from aaestro.access.baselines import EgressBaseline, decision_target
+def test_only_spec_decision_declares_a_decision_provider(tmp_path):
+    """결정 provider 종단은 ``decision`` 판정이다 — 선언한 에이전트만, egress 로는 아니다 (#740)."""
+    from aaestro.access.baselines import DecisionBaseline, EgressBaseline
 
     deciding = agent("triager")
     deciding["spec"]["decision"] = {
@@ -398,10 +398,17 @@ def test_a_declared_decision_providers_logical_name_is_declared(tmp_path):
         "sets": [{"ref": "decisionsets/triage@0.1.0", "as": "triage"}],
     }
     write(tmp_path / "agents" / "triager" / "manifest.yaml", deciding)
-    write(tmp_path / "agents" / "plain" / "manifest.yaml", agent("plain"))
-    baseline = EgressBaseline(Catalog.under(tmp_path))
+    sneaky = agent("sneaky")
+    sneaky["spec"]["runtime"] = {"egress": ["jev.decision.invalid"]}
+    write(tmp_path / "agents" / "sneaky" / "manifest.yaml", sneaky)
+    catalog = Catalog.under(tmp_path)
+    baseline = DecisionBaseline(catalog)
 
-    assert decision_target("jev") == "jev.decision.invalid"
-    assert baseline.allows("triager", "jev.decision.invalid", None) is True
-    assert baseline.allows("triager", "posek.decision.invalid", None) is False
-    assert baseline.allows("plain", "jev.decision.invalid", None) is False
+    assert baseline.allows("triager", "jev", None) is True
+    assert baseline.allows("triager", "posek", None) is False
+    assert baseline.declared_for("triager") == [("jev", None)]
+    assert baseline.allows("sneaky", "jev", None) is False
+    assert baseline.declared_for("sneaky") == []
+    assert baseline.allows("ghost", "jev", None) is False
+    # 결정 provider 는 egress 판정 공간에 들어가지 않는다
+    assert EgressBaseline.declared(catalog.agent("triager")) == frozenset()

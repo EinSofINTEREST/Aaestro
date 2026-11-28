@@ -857,12 +857,14 @@ In order, first match wins:
 A revocation therefore beats both the declaration and any grant. For memory, revoking with
 `mode: "rw"` removes writing only — reading stays.
 
-Step 2 counts only for a resource kind whose enforcement point is in place — today, all five:
-`memory`, `a2a`, `egress`, `mcp_tool` and `model`. For `a2a` the declaration is the `connections` of the graph
+Step 2 counts only for a resource kind whose enforcement point is in place — today, all six:
+`memory`, `a2a`, `egress`, `mcp_tool`, `model` and `decision`. For `a2a` the declaration is the `connections` of the graph
 the caller is **currently deployed in**; a graph on disk that is not deployed grants nothing. For
-`egress` it is the manifest's `runtime.egress`, the decision provider's name and any external MCP
-server's host. For `model` (the provider name — `anthropic`, `openai-compat`) it is the providers in
-the manifest's `spec.model`, fallbacks included; `runtime.egress` never declares one (#399). For `mcp_tool` (`server/tool`) it is every tool of a remote server the manifest
+`egress` it is the manifest's `runtime.egress` and any external MCP server's host. For `model` (the
+provider name — `anthropic`, `openai-compat`) it is the providers in the manifest's `spec.model`,
+fallbacks included; `runtime.egress` never declares one (#399). For `decision` (the decision provider
+name from the configuration's `decision.providers` — `jev`) it is the manifest's
+`spec.decision.provider` only; `runtime.egress` never declares one (#740). For `mcp_tool` (`server/tool`) it is every tool of a remote server the manifest
 declares, or only its `allowed_tools` when those are listed.
 Each kind's declaration check is wired together with the enforcement point that uses it, so the
 declaration and its enforcement cannot drift apart. Until then, a declaration contributes
@@ -908,8 +910,9 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
   http://127.0.0.1:8700/v1/access/grants
 ```
 
-`kind` is `memory`, `egress`, `mcp_tool`, `a2a` or `model` (operators may revoke `model`; no
-ceiling lists it, so a permission agent's `model` grant is always `403 ACC_003`); `mode` (`ro`/`rw`) is required for memory
+`kind` is `memory`, `egress`, `mcp_tool`, `a2a`, `model` or `decision` (operators may revoke `model`
+and `decision`; no ceiling lists them, so a permission agent's grant of either is always
+`403 ACC_003`); `mode` (`ro`/`rw`) is required for memory
 and must be absent otherwise. A mode that does not fit the kind is `400` (`VAL_002`) on every
 access route, including revocations and decisions. `201` returns the record:
 
@@ -1193,6 +1196,7 @@ to anything outside. It hosts no tools; it decides and forwards.
 |---|---|---|
 | CONNECT (`8080`) | HTTPS through `HTTPS_PROXY`, identity as proxy credentials | `egress` on `host[:port]` — `:443` is left out |
 | Provider (`8081`) | model API calls to `ANTHROPIC_BASE_URL` / `OPENAI_COMPAT_BASE_URL`, identity in place of the key | `model` on the provider name (`anthropic`, `openai-compat`) |
+| Provider (`8081`) `/decision/{name}/…` | decision provider calls, identity as `Authorization: Bearer` | `decision` on the decision provider name (`jev`, #740) |
 
 The proxy never looks inside TLS. For model calls it removes the agent's identity, adds the key it
 holds, and streams the provider's answer back, so **the agent's environment never has the model key**
@@ -1238,6 +1242,12 @@ operator's key is attached), and declaring a provider does not open a CONNECT tu
 Only `spec.model` declares a provider, and no expansion ceiling lists one, so a permission agent
 cannot hand out model access either. Upgrading from before #399: see
 [Model provider records from before #399](runbooks/access-control.md#model-provider-records-from-before-399).
+
+Decision provider calls follow the same rule as `decision` on the provider name (#740) — before, they
+were `egress` on `<provider>.decision.invalid`, so `runtime.egress` or a ceiling's `egress` could open
+them for an agent with no `spec.decision`. Only `spec.decision.provider` declares one, and no ceiling
+lists it. Upgrading: see
+[Decision provider records from before #740](runbooks/access-control.md#decision-provider-records-from-before-740).
 
 Turn it on in the control plane:
 

@@ -209,6 +209,36 @@ def test_grants_beyond_the_ceiling_are_refused(registry, steward, kwargs, why):
 
 
 @pytest.mark.parametrize(
+    ("kind", "target"),
+    [(ResourceKind.MODEL, "anthropic"), (ResourceKind.DECISION, "jev")],
+)
+def test_provider_kinds_are_not_granted_even_when_the_ceiling_egress_names_them(
+    workspace, clock, kind, target
+):
+    """상한 ``egress`` 에 맨 provider 이름이 있어도 model · decision 은 못 준다 (#399, #740)."""
+    ceiling = {"max_ttl_s": 600, "egress": [target]}
+    write(
+        workspace / "groups" / "research.yaml", group("research", {"access": {"ceiling": ceiling}})
+    )
+    registry = AccessRegistry(
+        store=InMemoryAccessStore(),
+        catalog=Catalog.under(workspace),
+        stewards=frozenset({STEWARD}),
+        clock=clock,
+    )
+    steward = registry.issue_identity(STEWARD, "dep-1")
+
+    err = refused(
+        lambda: registry.grant(
+            steward, "worker", kind, target, ttl_s=60, reason="r", requested_by="worker"
+        )
+    )
+
+    assert err.code == ErrorCode.ACC_003
+    assert not registry.rules("worker"), "거절된 부여가 기록으로 남았다"
+
+
+@pytest.mark.parametrize(
     ("kind", "target", "mode"),
     [
         (ResourceKind.MEMORY, KNOWLEDGE, None),

@@ -140,6 +140,28 @@ is the `egress` record on the provider's old host.
 
 To find the records: `GET /v1/access/agents/{name}` → `rules`, kind `egress`, target one of the two hosts.
 
+## Decision Provider Records from Before #740
+
+Before #740 the decision provider termination was decided as `egress` on
+`<provider>.decision.invalid`. It is now `decision` on the provider name (`jev`), declared only by the
+manifest's `spec.decision.provider`. Records already in the access store are not rewritten:
+
+- **Revocations** (`effect: deny`) of `egress` on `<provider>.decision.invalid` still cut that
+  decision provider — the registry counts them as a `decision` revocation, so an upgrade does not
+  silently lift them. This holds whenever the revocation was made. To move to the new form, revoke
+  `decision` / `<provider>` for the same agent, then lift the old record.
+- **Grants** (`effect: allow`) of `egress` on `<provider>.decision.invalid` no longer open the decision
+  termination. They open nothing else either — the CONNECT listener refuses every `.invalid`
+  destination. They expire on their own; lift them if you want the list clean.
+- An agent that reached a decision provider only through `runtime.egress: [<provider>.decision.invalid]`
+  or such a grant, without `spec.decision`, now gets `403 ACC_001`; its uses fall back to the original
+  path (unavailable). Declare `spec.decision` and redeploy if it should decide.
+- Remove `<provider>.decision.invalid` from `runtime.egress` and from a ceiling's `egress` — it means
+  nothing there now.
+
+When a decision call is refused and `rules` has no `decision` record, the revocation is the `egress`
+record on `<provider>.decision.invalid`.
+
 ## Widening a Permission
 
 Operators do not grant. A worker agent asks the permission agent over A2A, and the registry limits
