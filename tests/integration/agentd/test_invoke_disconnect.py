@@ -12,6 +12,7 @@ agentd 와 같은 설정의 **실제 uvicorn** 으로 띄우고, 실제 TCP 연�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from collections.abc import AsyncIterator
 from typing import Any
@@ -130,9 +131,21 @@ async def open_invoke(port: int, task: TaskRequest) -> asyncio.StreamWriter:
         "\r\n"
     ).encode()
     _reader, writer = await asyncio.open_connection("127.0.0.1", port)
-    writer.write(head + payload)
-    await writer.drain()
+    try:
+        writer.write(head + payload)
+        await writer.drain()
+    except BaseException:
+        # 쓰기 · drain 이 실패하거나 취소되면 호출자가 writer 를 받지 못한다 — 여기서 닫는다
+        await close_writer(writer)
+        raise
     return writer
+
+
+async def close_writer(writer: asyncio.StreamWriter) -> None:
+    """이미 닫힌 writer 에도 안전하다 — 끊긴 소켓의 wait_closed 오류는 정리에서 무시한다."""
+    writer.close()
+    with contextlib.suppress(OSError):
+        await writer.wait_closed()
 
 
 async def invoke(port: int, task: TaskRequest) -> dict[str, Any]:
@@ -150,11 +163,14 @@ async def invoke(port: int, task: TaskRequest) -> dict[str, Any]:
 async def test_invoke_client_disconnect_keeps_running_and_caches_the_result(agentd):
     task = make_task(task_id="node-task-783")
     writer = await open_invoke(agentd.port, task)
-    await asyncio.wait_for(agentd.model.started.wait(), timeout=WAIT_S)
+    try:
+        await asyncio.wait_for(agentd.model.started.wait(), timeout=WAIT_S)
 
-    # runtime 이 떠난다 — 실제 소켓을 닫고, uvicorn 이 그 끊김을 본 것을 확인한다
-    writer.close()
-    await writer.wait_closed()
+        # runtime 이 떠난다 — 실제 소켓을 닫고, uvicorn 이 그 끊김을 본 것을 확인한다
+        writer.close()
+        await writer.wait_closed()
+    finally:
+        await close_writer(writer)
     await until(lambda: agentd.connections == 0, timeout_s=WAIT_S)
     await spin(SETTLE_ROUNDS)
     assert agentd.model.cancelled == 0, "the dropped connection cancelled the run"
@@ -181,17 +197,18 @@ async def test_invoke_cancelled_run_is_not_cached_so_the_same_task_id_runs_again
     """대조군 — 실행이 끊겼다면 같은 task_id 는 다시 돈다 (위 테스트가 그 차이를 본다)."""
     task = make_task(task_id="node-task-783-cancelled")
     writer = await open_invoke(agentd.port, task)
-    await asyncio.wait_for(agentd.model.started.wait(), timeout=WAIT_S)
+    try:
+        await asyncio.wait_for(agentd.model.started.wait(), timeout=WAIT_S)
 
-    async with httpx.AsyncClient(timeout=WAIT_S) as client:
-        cancelled = await client.post(
-            f"http://127.0.0.1:{agentd.port}/v1/cancel/{task.task_id}",
-            headers={"Authorization": f"Bearer {TOKEN}"},
-        )
-    assert cancelled.status_code == 200, cancelled.text
-    await until(lambda: agentd.model.cancelled == 1, timeout_s=WAIT_S)
-    writer.close()
-    await writer.wait_closed()
+        async with httpx.AsyncClient(timeout=WAIT_S) as client:
+            cancelled = await client.post(
+                f"http://127.0.0.1:{agentd.port}/v1/cancel/{task.task_id}",
+                headers={"Authorization": f"Bearer {TOKEN}"},
+            )
+        assert cancelled.status_code == 200, cancelled.text
+        await until(lambda: agentd.model.cancelled == 1, timeout_s=WAIT_S)
+    finally:
+        await close_writer(writer)
 
     agentd.model.release.set()
     again = await invoke(agentd.port, task)

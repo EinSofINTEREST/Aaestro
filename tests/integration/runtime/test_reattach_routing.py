@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import shutil
 import subprocess
@@ -59,6 +60,11 @@ def docker(*args: str) -> str:
         check=False,
         timeout=120,
     )
+    if result.returncode != 0:
+        # 실패한 `docker ps` 를 빈 목록으로 읽으면 정리가 조용히 건너뛰어진다
+        raise RuntimeError(
+            f"docker {args[0]} failed ({result.returncode}): {result.stderr.strip()}"
+        )
     return result.stdout.strip()
 
 
@@ -93,10 +99,14 @@ def workspace(tmp_path: Path, echo_image: str) -> Iterator[Path]:
     try:
         yield root
     finally:
-        found = docker("ps", "-aq", "--filter", f"label=aaestro.agent={AGENT}").split()
-        if found:
-            docker("rm", "-f", "-v", *found)
-        docker("network", "rm", NETWORK)
+        try:
+            found = docker("ps", "-aq", "--filter", f"label=aaestro.agent={AGENT}").split()
+            if found:
+                docker("rm", "-f", "-v", *found)
+        finally:
+            # 네트워크는 첫 기동 전에 실패했다면 없을 수 있다 — 없는 것의 제거 실패는 무시한다
+            with contextlib.suppress(RuntimeError):
+                docker("network", "rm", NETWORK)
 
 
 def control_plane(workspace: Path, store_path: Path) -> DeploymentManager:
@@ -134,33 +144,42 @@ async def test_reattach_after_restart_routes_each_node_task_to_the_same_containe
 ):
     store_path = tmp_path / "deployments.db"
     first = control_plane(workspace, store_path)
-    record = await first.deploy(GRAPH)
-    assert record.status == DeploymentStatus.READY, record.error
-    (deployed,) = record.agents
-    assert deployed.replica == 0
+    try:
+        record = await first.deploy(GRAPH)
+        assert record.status == DeploymentStatus.READY, record.error
+        (deployed,) = record.agents
+        assert deployed.replica == 0
 
-    # 다중 레플리카 배포가 남길 기록을 만든다 — 같은 선언 · 같은 배포 라벨로
-    launch_args = first.launcher.launched[AGENT, 0].restart_args
-    extra = []
-    for replica in range(1, REPLICAS):
-        launched = await first.launcher.start(**launch_args, replica=replica)
-        extra.append(
-            DeployedAgent(
-                name=AGENT,
-                replica=replica,
-                container_id=launched.handle.container_id,
-                image=launched.handle.image,
-                control_port=launched.handle.control_port,
-                token=deployed.token,
+        # 다중 레플리카 배포가 남길 기록을 만든다 — 같은 선언 · 같은 배포 라벨로
+        launch_args = first.launcher.launched[AGENT, 0].restart_args
+        extra = []
+        for replica in range(1, REPLICAS):
+            launched = await first.launcher.start(**launch_args, replica=replica)
+            extra.append(
+                DeployedAgent(
+                    name=AGENT,
+                    replica=replica,
+                    container_id=launched.handle.container_id,
+                    image=launched.handle.image,
+                    control_port=launched.handle.control_port,
+                    token=deployed.token,
+                )
             )
-        )
-    record = dataclasses.replace(record, agents=(*record.agents, *extra))
-    first.store.upsert(record)
-    await all_ready(first)
-    before = routing(first)
-    numbers_before = {r.handle.container_id: r.replica for r in first.launcher.replicas_of(AGENT)}
-    # 해시가 실제로 고른다 — 한 레플리카만 받으면 번호가 바뀌어도 이 테스트가 못 본다
-    assert len(set(before.values())) == REPLICAS
+        record = dataclasses.replace(record, agents=(*record.agents, *extra))
+        first.store.upsert(record)
+        await all_ready(first)
+        before = routing(first)
+        numbers_before = {
+            r.handle.container_id: r.replica for r in first.launcher.replicas_of(AGENT)
+        }
+        # 해시가 실제로 고른다 — 한 레플리카만 받으면 번호가 바뀌어도 이 테스트가 못 본다
+        assert len(set(before.values())) == REPLICAS
+    except BaseException:
+        # 첫 단계가 실패하면 넘길 것이 없다 — 감시와 클라이언트를 놓는다 (컨테이너는 fixture)
+        for launched in first.launcher.replicas_of(AGENT):
+            await first.launcher.release(AGENT, replica=launched.replica)
+            await launched.aclose()
+        raise
 
     # control plane 이 죽는다: 감시 · 클라이언트만 멈추고 컨테이너는 Docker 가 그대로 든다
     for replica in range(REPLICAS):
