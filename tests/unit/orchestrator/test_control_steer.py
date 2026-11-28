@@ -16,7 +16,7 @@ import structlog
 from aaestro.agentd.executor import Executor, UserTurn
 from aaestro.agentd.server import AgentRuntime
 from aaestro.agentd.server import create_app as create_agent_app
-from aaestro.core.agent import TaskStatus
+from aaestro.core.agent import SteerProblem, TaskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.markers import STEER_HEADER
 from aaestro.core.topology import NodeSpec
@@ -408,3 +408,78 @@ async def test_a_custom_executor_without_steer_is_501_end_to_end(store):
 
     assert response.status_code == 501
     assert "planner" in response.json()["error"]["message"]
+
+
+def carries(payload: object, needle: str) -> bool:
+    """값을 직접 훑는다 — ``str(logs)`` 는 repr 이라 제어 문자가 이스케이프돼 늘 거짓이 된다."""
+    if isinstance(payload, str):
+        return needle in payload
+    if isinstance(payload, dict):
+        return any(carries(v, needle) for v in payload.values())
+    if isinstance(payload, list | tuple):
+        return any(carries(v, needle) for v in payload)
+    return False
+
+
+FORGED_ISSUERS = [
+    "alice\nevent=forged",
+    "alice\revent=forged",
+    "alice\x1b[2J",
+    "alice\x00",
+    "",
+    "   ",
+    "a" * 201,
+]
+FORGED_NODE = "n1\nevent=FORGED"
+
+
+def refusals(logs: list[dict]) -> list[dict]:
+    return [entry for entry in logs if entry["event"] == "run steer refused"]
+
+
+@pytest.mark.parametrize("by", FORGED_ISSUERS)
+async def test_an_invalid_issuer_is_refused_before_the_audit_log_and_the_runtime(store, by):
+    """`by` 는 감사 로그에 실린다 — control plane 이 agentd 와 같은 규칙으로 먼저 거절 (#763)."""
+    steerer = FakeSteerer()
+
+    with structlog.testing.capture_logs() as logs:
+        async with api_for(create_app(store, runs=driving(steerer, store))) as api:
+            response = await api.post("/v1/runs/run-1/steer", json={"text": "go", "by": by})
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "VAL_002"
+    assert error["message"] in {str(p) for p in SteerProblem}
+    assert steerer.steers == []
+    refused = refusals(logs)
+    assert len(refused) == 1
+    assert "steered_by" not in refused[0]
+    assert (refused[0]["graph"], refused[0]["run_id"]) == ("g", "run-1")
+    assert refused[0]["reason"] == error["message"]
+    if by.strip():
+        assert not carries(logs, by) and not carries(response.json(), by)
+
+
+@pytest.mark.parametrize("by", ["a\nb", "alice"], ids=["bad-issuer", "good-issuer"])
+async def test_a_malformed_node_is_refused_and_never_logged(store, by):
+    """`node` 도 감사 줄에 실린다 — 식별자 규칙으로 먼저 거른다 (예전엔 맞는 `by` 면 202 였다)."""
+    steerer = FakeSteerer()
+
+    with structlog.testing.capture_logs() as logs:
+        async with api_for(create_app(store, runs=driving(steerer, store))) as api:
+            response = await api.post(
+                "/v1/runs/run-1/steer", json={"text": "go", "by": by, "node": FORGED_NODE}
+            )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VAL_002"
+    assert steerer.steers == []
+    refused = refusals(logs)
+    assert len(refused) == 1 and "node_id" not in refused[0]
+    assert not carries(logs, FORGED_NODE) and not carries(response.json(), FORGED_NODE)
+    if by == "alice":
+        assert response.json()["error"]["details"] == {
+            "field": "node",
+            "reason": "unprintable_characters",
+        }
+        assert refused[0]["steered_by"] == "alice"

@@ -33,6 +33,7 @@ from aaestro.config import (
     load_config,
     resolve_environment,
 )
+from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -772,6 +773,14 @@ def provider_names(raw: str) -> frozenset[str]:
     return names
 
 
+def graph_run_id(raw: str) -> str:
+    """Parse a caller-chosen graph run id — the ``direct-`` prefix is not one (#763)."""
+    if raw.startswith(DIRECT_RUN_PREFIX):
+        # runtime 이 direct 태스크에 발급하는 접두사다 — control plane 제출과 같은 거절
+        raise argparse.ArgumentTypeError("run id prefix is reserved for direct tasks")
+    return raw
+
+
 def _control_client(args: argparse.Namespace) -> Any:
     """이 명령이 말할 Control Plane — 주소는 플래그 또는 기본값."""
     from aaestro.cli.control import ControlClient
@@ -1064,7 +1073,7 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--wait-timeout", type=float, default=600.0, dest="wait_timeout_s")
     run.add_argument("--poll", type=float, default=1.0, dest="poll_s")
     run.add_argument("--input", default=None, help="initial state as json")
-    run.add_argument("--run-id", default=None, dest="run_id")
+    run.add_argument("--run-id", default=None, dest="run_id", type=graph_run_id)
     _add_providers(run)
     _add_state_artifacts(run)
     run.add_argument(
