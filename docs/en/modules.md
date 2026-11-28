@@ -316,14 +316,17 @@ Answer it.
   omitted whole.
 - **What is refused as bad input (`VAL_002`).** A value nested more than 64 containers deep, a
   number Python cannot print (over 4,300 digits), and `*` or `**` whose result would exceed
-  the render limit or 4,300 digits — refused before it is computed (a constant expression with
-  no input in it is refused the same way: the interception point is the same). An expression
+  the render limit or 4,300 digits — refused before it is computed. A constant expression with
+  no input in it is refused at the same point, but agentd then blames the template body
+  (`MOD_004`, see below). An expression
   that fails in a render whose input was cut is `VAL_002` too, naming the cut variables: the
   index or key the template read may be gone.
 - **The render limit is the last line of defence.** Values cannot reach it, because they are
   omitted first. What can is the template's own text repeated by loops
   (`{% for a in items %}{% for b in items %}x{% endfor %}{% endfor %}`): a render longer than
-  256,000 characters stops and fails with `VAL_002`. The limits are framework constants
+  256,000 characters stops and fails with `VAL_002`. A body that reaches such a limit with no
+  input at all (a constant `*` / `**`, a loop that does not depend on input) is blamed on the
+  template instead: agentd reports `MOD_004` (see "Input or body?" below). The limits are framework constants
   (`DEFAULT_VARIABLE_LIMIT`, `DEFAULT_RENDER_LIMIT`); they are not exposed in configuration yet.
 - **Failures are typed.** Any other error while evaluating a template whose input was not cut
   (division by zero, a type mismatch) is `MOD_004`
@@ -347,9 +350,23 @@ Answer it.
   a separator or a repeat count (Promptset rule "No Logic in Templates"). agentd therefore renders
   each template in a child process of its own (`agentd/render.py`): the child may use 64 MiB of
   address space beyond what it started with (`RENDER_MEMORY_HEADROOM`) and the parent stops it
-  after 2 seconds of wall time (`RENDER_TIMEOUT_S`). Either limit fails the task with `VAL_002`
-  (`details.kind: memory | time`) while the daemon keeps answering health checks, cancellations
-  and other tasks. A child that dies without replying, or replies beyond the size limit, is
+  after 2 seconds of wall time (`RENDER_TIMEOUT_S`); the child also stops itself once it has
+  used half of that as CPU time (`CPU_SHARE`). Each limit fails the task with `VAL_002`
+  (`details.kind: memory | cpu | time`) while the daemon keeps answering health checks,
+  cancellations and other tasks. Only `time` — the wall clock ran out before the child got its
+  CPU share, as under CPU starvation — is retryable; `cpu` and `memory` are deterministic. A long
+  C operation holding the GIL delays the CPU signal, so the wall clock can still win (`time`).
+  **Input or body?** When a render fails on a limit (`cpu`, `memory`, the render limit
+  `output`, or a refused `*` / `**` `operation`), agentd renders the same template once more,
+  under its own deadline, without the task input: required variables get the zero value of their
+  type (`""`, `0`, `false`, `[]`, `{}`), optional ones are left out so their declared default
+  (or null) applies. If that render reaches a limit too, the template body is to blame:
+  `MOD_004`, not retryable, with the first failure's `details.kind`. Otherwise — success, any
+  other error, or the wall clock — the first `VAL_002` stands. Warnings and notices of the second
+  render are dropped. A template with no declared variables (including `system`) already had
+  no input, so it is not rendered again and is blamed directly; for `system` the code is
+  `MOD_003`, the startup check. Only agentd's sandbox does this; an in-process
+  `LoadedPromptset.render` still raises `VAL_002`. A child that dies without replying, or replies beyond the size limit, is
   `INTERNAL_001`; a task deadline or cancellation stops the child and stays `TO_001` /
   canceled. The child receives the task input over a pipe only after its limits are set, and
   serialising, starting, sending and rendering share one deadline. A serialised input larger than

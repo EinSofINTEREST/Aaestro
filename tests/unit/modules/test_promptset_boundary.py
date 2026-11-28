@@ -1177,6 +1177,7 @@ def test_render_limit_is_enforced_exactly_on_the_result(tmp_path):
     assert error.details == {
         "promptset": "promptsets/custom@0.1.0",
         "template": "t",
+        "kind": "output",
         "length": 100,
         "limit": 99,
     }
@@ -1227,6 +1228,7 @@ def test_oversized_repetition_and_power_are_refused_before_computing(
     assert error.details == {
         "promptset": "promptsets/custom@0.1.0",
         "template": "t",
+        "kind": "operation",
         "operator": operator,
     }
 
