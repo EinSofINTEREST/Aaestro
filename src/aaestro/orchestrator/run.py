@@ -9,7 +9,6 @@ Service 루프의 시간 의존 동작(idle backoff)은 주입된 sleep/clock �
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import secrets
 import time
 import uuid
@@ -251,14 +250,29 @@ async def leased[T](
         task.uncancel()
         return None
     finally:
-        await stop_holder(holder)
+        await stop_holder(holder, handle)
 
 
-async def stop_holder(holder: asyncio.Task[None]) -> None:
-    """임대 갱신 태스크를 끝낸다 — 그것의 취소만 삼키고, 기다리는 사이 들어온 상위 취소는 올린다."""
+async def stop_holder(holder: asyncio.Task[None], handle: RunHandle) -> None:
+    """임대 갱신 태스크를 끝낸다 — 그것의 취소만 삼키고, 기다리는 사이 들어온 상위 취소는 올린다.
+
+    holder 가 취소가 아닌 예외로 끝났으면 WARN 으로 남기고 넘어간다 — 정리 경로의 예외가
+    구동의 결과나 구동 자신의 예외를 가리지 않게 (#755).
+    """
     holder.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
+    try:
         await holder
+    except asyncio.CancelledError:
+        pass
+    except Exception as err:
+        log.warning(
+            "run lease holder failed",
+            graph=handle.graph,
+            run_id=handle.run_id,
+            iteration=handle.iteration,
+            error_code=err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001,
+            exc_info=err,
+        )
     # 상위 취소는 기다리던 holder 를 취소하는 것으로 전달이 끝난다 — holder 가 그것을 삼키고
     # 정상 반환해도 사라지지 않게, 예외 여부와 무관하게 이 태스크의 취소 요청을 본다
     current = asyncio.current_task()
