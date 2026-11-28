@@ -15,6 +15,7 @@ import math
 import os
 import pickle
 import resource
+import signal
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -36,11 +37,21 @@ _MEMORY_REPLY = b'{"limit": "memory", "logs": []}'
 """응답을 만들다 메모리가 모자랄 때의 응답 — 미리 만든 바이트라 할당 없이 보낸다."""
 
 
+class CpuExhaustedError(BaseException):
+    """CPU 타이머가 울렸다 — ``promptset.render`` 의 ``except Exception`` 을 지난다."""
+
+
+def _exhausted(_signum: int, _frame: object) -> None:
+    raise CpuExhaustedError
+
+
 @dataclass(frozen=True)
 class RenderLimits:
     """자식이 스스로 거는 상한 — 부모의 벽시계 상한과 같은 값에서 CPU 안전망을 유도한다."""
 
     timeout_s: float
+    cpu_s: float
+    """자식이 쓸 수 있는 CPU 시간 — 넘으면 스스로 멈춘다 (``kind: cpu``, #756)."""
     memory_headroom: int
     input_max_bytes: int
     """부모가 보내는 직렬화한 입력의 상한 — 부모가 먼저 거르고, 자식은 넘으면 읽기를 멈춘다."""
@@ -59,18 +70,24 @@ def run(
     태스크 입력은 Process 인자가 아니라 ``inputs`` 로 온다: 인자는 진입 전에 풀리므로 상한 밖에서
     입력 크기만큼 메모리를 쓴다 (#726 리뷰).
 
-    응답: ``{"text"}`` / ``{"error": payload}`` / ``{"limit": "memory"}`` /
+    응답: ``{"text"}`` / ``{"error": payload}`` / ``{"limit": "memory" | "cpu"}`` /
     ``{"crash": 예외 종류 이름}`` — 모두 ``logs`` 를 싣는다.
     """
     logs: list[dict[str, Any]] = []
     reply: dict[str, Any]
     try:
-        confine(limits)
-        structlog.configure(processors=[_collector(logs)], cache_logger_on_first_use=False)
-        if hook is not None:
-            hook(conn)
-        variables = _receive_input(inputs, limits.input_max_bytes)
-        reply = {"text": promptset.render(template, **variables)}
+        try:
+            confine(limits)
+            structlog.configure(processors=[_collector(logs)], cache_logger_on_first_use=False)
+            if hook is not None:
+                hook(conn)
+            variables = _receive_input(inputs, limits.input_max_bytes)
+            reply = {"text": promptset.render(template, **variables)}
+        finally:
+            # 타이머는 한 번만 울린다 — 여기서 울려도 바깥 except 가 받는다
+            signal.setitimer(signal.ITIMER_PROF, 0)
+    except CpuExhaustedError:
+        reply = {"limit": "cpu"}
     except MemoryError:
         reply = {"limit": "memory"}
     except AaestroError as err:
@@ -104,7 +121,7 @@ def ready() -> None:
 
 
 def confine(limits: RenderLimits) -> None:
-    """주소 공간 · CPU · core 상한을 건다 — 지금의 주소 공간 위로 여유분만큼만."""
+    """주소 공간 · CPU · core 상한과 CPU 타이머를 건다 — 지금의 주소 공간 위로 여유분만큼만."""
     page = os.sysconf("SC_PAGE_SIZE")
     size = int(Path("/proc/self/statm").read_text(encoding="utf-8").split()[0]) * page
     address_space = size + limits.memory_headroom
@@ -113,6 +130,10 @@ def confine(limits: RenderLimits) -> None:
     cpu = math.ceil(limits.timeout_s) + 1
     resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 2))
     resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    # 결정적인 CPU 소진은 벽시계 기아와 가른다 — 다시 보내도 같다 (#756). 긴 C 연산 중에는
+    # 신호가 늦게 처리되고, 그 사이 벽시계가 먼저 닿으면 그대로 kind: time 이다
+    signal.signal(signal.SIGPROF, _exhausted)
+    signal.setitimer(signal.ITIMER_PROF, limits.cpu_s)
 
 
 def _collector(logs: list[dict[str, Any]]) -> Callable[..., Any]:

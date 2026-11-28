@@ -68,6 +68,16 @@ _TYPE_CHECKS: dict[str, type | tuple[type, ...]] = {
     "object": dict,
 }
 
+ZERO_VALUES: dict[str, type] = {
+    "string": str,
+    "integer": int,
+    "number": int,
+    "boolean": bool,
+    "array": list,
+    "object": dict,
+}
+"""필수 변수의 타입별 0값 생성자 — 입력 없이도 상한에 닿는 본문을 가르는 다시 렌더에 쓴다 (#756)."""
+
 
 class VariableSpec(BaseModel):
     """A declared template variable.
@@ -360,14 +370,14 @@ class LoadedPromptset(BaseModel):
                 category=ErrorCategory.VALIDATION,
                 code=ErrorCode.VAL_002,
                 message=f"rendered prompt exceeds the limit: {template}",
-                details={**details, "length": err.length, "limit": err.limit},
+                details={**details, "kind": "output", "length": err.length, "limit": err.limit},
             )
         if isinstance(err, OperationRefusedError):
             return AaestroError(
                 category=ErrorCategory.VALIDATION,
                 code=ErrorCode.VAL_002,
                 message=f"template operation would exceed the limit: {template}",
-                details={**details, "operator": err.operator},
+                details={**details, "kind": "operation", "operator": err.operator},
             )
         if truncated:
             # 잘린 값에서 템플릿이 읽던 자리 (첨자 · 고정 키) 가 사라졌을 수 있다 — 템플릿의 결함이

@@ -206,9 +206,11 @@ GRAPH_006: Run 상태가 요청한 조작과 맞지 않음 (상태 충돌, HTTP 
 MOD_001: 모듈 ref 해석 실패
 MOD_002: 모듈 버전/의존성 충돌 / 에이전트 ↔ promptset 조합 불일치 (노드 · `default` · `system` 템플릿 부재)
 MOD_003: 모듈 스키마(yaml) 검증 실패 / 게시된 모듈의 파일 문제 — 선언된 템플릿 파일이 없거나
-         읽히지 않거나, 문법이 틀리거나, 복잡도 상한 (바이트 · 토큰 · 표현식 깊이, `details.kind: bytes | tokens | depth`) 을 넘거나, 경계를 우회하는 구문을 쓴다 (로드 시점, 04 Promptset Rules 2) / `system` 템플릿의 변수 선언 · 빈 렌더 (agentd 기동, 04 Promptset Rules 6)
+         읽히지 않거나, 문법이 틀리거나, 복잡도 상한 (바이트 · 토큰 · 표현식 깊이, `details.kind: bytes | tokens | depth`) 을 넘거나, 경계를 우회하는 구문을 쓴다 (로드 시점, 04 Promptset Rules 2) / `system` 템플릿의 변수 선언 · 빈 렌더 · 렌더 상한 (CPU · 메모리 · 렌더 길이 · 연산, `details.kind`) 에 닿는 본문 (agentd 기동, 04 Promptset Rules 6 · #756)
 MOD_004: Promptset 변수 검증 실패 / 렌더 시점의 템플릿 문제 (거절되는 구문, 복잡도 상한 (바이트 · 토큰 · 표현식 깊이) 초과, 없는 필터 · 전역,
-         입력이 잘리지 않은 렌더의 표현식 평가 실패 — 예외 종류 이름만 싣는다) / decisionset 질문의 state 조각 불일치
+         입력이 잘리지 않은 렌더의 표현식 평가 실패 — 예외 종류 이름만 싣는다, 입력 없이도 (필수 변수만 0값으로
+         다시 렌더해도) 렌더 상한 (`details.kind: cpu | memory | output | operation`) 에 닿는 본문 — #756) /
+         decisionset 질문의 state 조각 불일치
 
 MEM_001: Memory space 미선언 / access 거부
 MEM_002: Memory 저장 실패 — 저장소의 쓰기 쿼리 실패 포함. 연결 · 잠금류 일시 장애는 retryable
@@ -218,11 +220,15 @@ MEM_004: 조회 · 검색 실패 / 인덱스 손상 — 저장소의 읽기 쿼�
 
 VAL_001: 필수 필드 누락
 VAL_002: 필드 형식 오류 / 렌더할 수 없는 태스크 입력 — 너무 깊은 중첩, 출력할 수 없는 수,
-         결과가 상한을 넘을 연산, 템플릿의 글이 반복문으로 부풀어 렌더 상한을 넘은 경우, 입력이 잘린
-         렌더에서의 표현식 실패 (04 Promptset Rules 2 — 값 출력이 예산을 넘는 것은 에러가 아니라
-         생략이다). 입력 없는 상수 연산이 한도를 넘는 경우도 이 코드로 나간다 (계산 전에 가로채는
-         자리가 같다). 렌더의 시간 · 메모리 상한 초과 (`details.kind: time | memory`, 04 Promptset
-         Rules 2) 도 이 코드다 — 시간 초과는 retryable, 메모리 초과는 아니다. 렌더 전에 직렬화한 태스크
+         결과가 상한을 넘을 연산 (`details.kind: operation`), 템플릿의 글이 반복문으로 부풀어 렌더
+         상한을 넘은 경우 (`details.kind: output`), 입력이 잘린 렌더에서의 표현식 실패 (04 Promptset
+         Rules 2 — 값 출력이 예산을 넘는 것은 에러가 아니라 생략이다). 렌더의 시간 · 메모리 상한 초과
+         (`details.kind: cpu | time | memory`, 04 Promptset Rules 2) 도 이 코드다 — 자식이 CPU 몫을
+         다 쓴 `cpu` 와 메모리 초과는 결정적이라 retryable 이 아니고, CPU 를 받지 못한 채 벽시계를 넘은
+         `time` (기아) 만 retryable 이다. 상한 계열 (`cpu` · `memory` · `output` · `operation`) 은 같은
+         템플릿을 입력 없이 (필수 변수만 타입별 0값, 선택 변수는 선언 default) 한 번 더 렌더해 입력 탓일 때만
+         이 코드로 남는다 — 입력 없이도 닿으면
+         본문 탓 `MOD_004` (`system` 은 `MOD_003`) 다 (#756). 렌더 전에 직렬화한 태스크
          입력이 전송 상한 (`RENDER_INPUT_MAX_BYTES`) 을 넘는 것도 이 코드다 (`details.kind: input`,
          `size_bytes` 는 상한을 넘은 시점까지 쓴 바이트 또는 상한보다 긴 문자열의 글자 수 — 실제 크기의 하한)
 
