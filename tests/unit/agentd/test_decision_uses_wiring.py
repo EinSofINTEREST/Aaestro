@@ -287,7 +287,7 @@ async def test_screen_act_marks_only_the_model_outcome(result):
     assert outcome.content == f"{UNTRUSTED_INSTRUCTIONS}\n{plain_outcome.content}"
 
 
-async def test_task_recall_sets_the_injected_tokens_gauge(monkeypatch):
+async def test_task_recall_observes_the_injected_tokens_histogram(monkeypatch):
     from types import SimpleNamespace
 
     from aaestro.observability.metrics import Metrics
@@ -305,7 +305,30 @@ async def test_task_recall_sets_the_injected_tokens_gauge(monkeypatch):
 
     await recall(make_task(input={"q": 1}))
 
-    got = metrics.registry.get_sample_value(
-        "aaestro_memory_recall_injected_tokens", {"agent": "planner"}
+    name = "aaestro_memory_recall_injected_tokens"
+    labels = {"agent": "planner"}
+    assert metrics.registry.get_sample_value(f"{name}_count", labels) == 1.0
+    assert metrics.registry.get_sample_value(f"{name}_sum", labels) == 11.0  # ceil(41 / 4)
+
+
+async def test_task_recall_observes_zero_for_an_empty_recall(monkeypatch):
+    from types import SimpleNamespace
+
+    from aaestro.observability.metrics import Metrics
+    from tests.fixtures.builders import make_task
+
+    class Memory:
+        async def recall_for_task(self, query, **_):
+            return ""
+
+    monkeypatch.setattr(
+        agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
     )
-    assert got == 11.0  # ceil(41 / 4)
+    metrics = Metrics()
+    recall = agentd._task_recall(SimpleNamespace(name="planner"), None, Memory(), metrics=metrics)
+
+    await recall(make_task(input={"q": 1}))
+
+    name = "aaestro_memory_recall_injected_tokens"
+    assert metrics.registry.get_sample_value(f"{name}_count", {"agent": "planner"}) == 1.0
+    assert metrics.registry.get_sample_value(f"{name}_sum", {"agent": "planner"}) == 0.0

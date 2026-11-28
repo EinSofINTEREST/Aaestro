@@ -620,10 +620,10 @@ def _task_recall(
                 await recall_for_task(query, policy=policy, run_id=task.run_id, refine=refine)
             )
         if metrics is not None:
-            # 빈 회상은 0 — 주입량 추적 (09 Metrics)
-            metrics.gauge("aaestro_memory_recall_injected_tokens").labels(agent=manifest.name).set(
-                math.ceil(len(context) / CHARS_PER_TOKEN)
-            )
+            # 태스크마다 한 번, 빈 회상은 0 — 주입량 추적 (09 Metrics)
+            metrics.histogram("aaestro_memory_recall_injected_tokens").labels(
+                agent=manifest.name
+            ).observe(math.ceil(len(context) / CHARS_PER_TOKEN))
         return context
 
     return recall
