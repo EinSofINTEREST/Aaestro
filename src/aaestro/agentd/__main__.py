@@ -446,14 +446,22 @@ def _artifact_store(manifest: AgentManifest) -> Any:
     from aaestro.artifacts import FilesystemArtifactStore
     from aaestro.artifacts.scope import ArtifactScope, ScopedArtifacts
 
+    # 스코프마다 볼륨이 `ROOT/<local|group|global>` 에 따로 걸린다 (runtime/spec.py) — 참조에 실리는
+    # 이름 (`artifact://<에이전트|그룹|global>/…`) 은 그 아래 디렉토리다
     base = Path(root)
     stores = {
-        ArtifactScope.LOCAL: FilesystemArtifactStore(root=base, scope=manifest.name),
-        ArtifactScope.GLOBAL: FilesystemArtifactStore(root=base, scope=GLOBAL_SCOPE),
+        ArtifactScope.LOCAL: FilesystemArtifactStore(
+            root=base / ArtifactScope.LOCAL.value, scope=manifest.name
+        ),
+        ArtifactScope.GLOBAL: FilesystemArtifactStore(
+            root=base / ArtifactScope.GLOBAL.value, scope=GLOBAL_SCOPE
+        ),
     }
     group = manifest.metadata.group
     if group:
-        stores[ArtifactScope.GROUP] = FilesystemArtifactStore(root=base, scope=group)
+        stores[ArtifactScope.GROUP] = FilesystemArtifactStore(
+            root=base / ArtifactScope.GROUP.value, scope=group
+        )
 
     return ScopedArtifacts(stores=stores, quotas=_artifact_quotas())
 

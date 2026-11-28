@@ -597,8 +597,38 @@ declaration whose combined name exceeds Docker's 255 characters fails validation
 the message names the position, not the name).
 
 A `mount_path` equal to, above, or inside a path the runtime owns (`/app` with its declaration and
-module mounts, the `/tmp` and `/workspace` tmpfs) fails deployment with `VAL_002` (`details` names
-the field and the kind of runtime path). Paths inside the tmpfs are allowed (`/tmp/.claude`).
+module mounts, the `/artifacts` scope mounts, the `/tmp` and `/workspace` tmpfs) fails deployment
+with `VAL_002` (`details` names the field and the kind of runtime path). Paths inside the tmpfs are
+allowed (`/tmp/.claude`).
+
+### Artifact scope volumes
+
+Besides the declared volumes, the runtime mounts the artifact scopes an agent can reach
+(01 Scoped Resources) at fixed directories and sets `AAESTRO_ARTIFACT_ROOT=/artifacts`:
+
+| Scope | Volume | Mount | Mode |
+|---|---|---|---|
+| local | `aaestro-<agent>.artifacts` | `/artifacts/local` | `rw` |
+| group (members only) | `aaestro.group.<group>.artifacts` | `/artifacts/group` | `rw` — shared by the group's members |
+| global | `aaestro.global.artifacts` | `/artifacts/global` | `ro` — enforced outside the container |
+
+The mount points are the scope *kinds*, not names: the base image creates `/artifacts/local`,
+`/artifacts/group` and `/artifacts/global` owned by uid 1000, and a new named volume inherits that
+ownership — without it a fresh volume is root-owned and the agent cannot write. agentd keeps the
+`artifact://<agent|group|global>/<key>` reference form; the files sit one directory deeper
+(`/artifacts/local/<agent>/<key>`). Rebuild the base image (`make build`) after pulling this change —
+an older base image has no such directories.
+
+Group and global are the exception to "no volume sharing between agents": membership is the access
+boundary, and a non-member never gets the group volume. The names cannot collide with a declared
+volume (`aaestro-<agent>.<name>`): group and global start with `aaestro.`, and a manifest cannot
+declare a volume named `artifacts` (`VAL_002`, it would be the local volume). The quotas the
+container cannot read from `groups/*.yaml` are passed as
+`AAESTRO_ARTIFACT_QUOTAS=group=<bytes>,global=<bytes>` — only for the scopes that declare
+`spec.artifacts.quota` (no declaration, no key). The quota lock (`.quota.lock`) is a `flock` in the
+group directory, and it holds between containers sharing the volume. Start, restart and reattach
+all go through the same spec builder; a container started before these mounts existed fails the
+reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.
 
 - **Fill a pre-populated volume under the mounted name.** Docker creates a missing named volume
   empty at start, and a `read_only` mount of an empty volume fails quietly inside the agent. For

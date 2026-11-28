@@ -301,13 +301,19 @@ spec:
    - 볼륨 출처(`name`)는 Docker 이름 있는 볼륨(`[a-zA-Z0-9][a-zA-Z0-9_.-]+`, 두 글자 이상 255자 이하)만 — 호스트 경로 bind 는 스키마가 거절한다
    - 한 manifest 안에서 `name` · `mount_path` 중복 선언은 스키마가 거절한다 (`VAL_002`)
    - 선언한 `name` 은 실제 볼륨 이름이 아니다 — runtime 이 `aaestro-<agent>.<name>` 으로 마운트해 에이전트마다 가른다 (레플리카는 공유, 합친 이름이 255자를 넘으면 배포 검증 `VAL_002`). 접두사 없던 옛 볼륨은 옮기지 않는다. 미리 채우는 볼륨은 이 이름으로 만든다 (`docs/en/api.md` Declared volumes)
-   - 에이전트 간 볼륨 공유 금지 (사이드채널 차단). 예외는 runtime 이 거는 **읽기 전용 선언
-     마운트**(자기 매니페스트 디렉토리, 모듈 루트) 하나다 — 쓸 수 없으므로 사이드채널이 아니다
+   - 에이전트 간 볼륨 공유 금지 (사이드채널 차단). 예외는 runtime 이 거는 것 둘이다: **읽기 전용 선언
+     마운트**(자기 매니페스트 디렉토리, 모듈 루트) — 쓸 수 없으므로 사이드채널이 아니다 — 와
+     **artifact 스코프 마운트** (`/artifacts/local|group|global` — 종류별 고정 지점이고 base 이미지가
+     uid 1000 소유로 만들어 둔다, 01 Scoped Resources) — local (`aaestro-<agent>.artifacts`) 은 자기 것,
+     group (`aaestro.group.<group>.artifacts`) 은 **소속 멤버만 rw**, global (`aaestro.global.artifacts`) 은
+     **ro** 라 컨테이너 밖에서 강제된다. 소속이 접근 경계이고 비멤버는 group 볼륨을 받지 않는다. 이름은
+     선언 볼륨과 겹치지 않는다 (`aaestro.` 접두사 · 매니페스트 볼륨 이름 `artifacts` 예약, `VAL_002`).
+     quota 는 `AAESTRO_ARTIFACT_QUOTAS` 로 넘긴다 (선언한 스코프만)
    - 선언은 **디렉토리 단위**로 마운트한다 — 단일 파일 바인드는 원자적 교체를 반영하지 못해
      떠 있는 컨테이너가 옛 선언을 읽는다
    - 호스트 민감 경로 (`/var/run/docker.sock` 등) 마운트 절대 금지
    - `mount_path` 는 절대 경로여야 하고, 정규화(`//`·`.`·`..` 정리)한 값으로 금지 목록을 대조해 그 값을 저장한다. 루트 위로 올라가는 `..` 은 거절
-   - 정규화한 `mount_path` 가 런타임 소유 경로 (`/app` 과 그 아래 선언 · 모듈 마운트, tmpfs `/tmp` · `/workspace`) 와 같거나 · 상위이거나 · 하위이면 배포가 `VAL_002` 로 거절한다 — tmpfs 의 하위만 허용 (`/tmp/.claude`). 목록은 `runtime/deployments.py` `RUNTIME_OWNED_PATHS` 한 곳 (#524)
+   - 정규화한 `mount_path` 가 런타임 소유 경로 (`/app` 과 그 아래 선언 · 모듈 마운트, `/artifacts` 스코프 마운트, tmpfs `/tmp` · `/workspace`) 와 같거나 · 상위이거나 · 하위이면 배포가 `VAL_002` 로 거절한다 — tmpfs 의 하위만 허용 (`/tmp/.claude`). 목록은 `runtime/deployments.py` `RUNTIME_OWNED_PATHS` 한 곳 (#524)
 
 ### Secrets Injection — Scoped
 

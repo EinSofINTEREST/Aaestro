@@ -196,3 +196,21 @@ async def test_an_injected_quota_is_enforced_on_the_real_path(tmp_path, monkeypa
         await built.put("too-big", b"x" * 200)
 
     assert exc_info.value.code == ErrorCode.ART_002
+
+
+async def test_each_scope_lives_under_its_own_mount_directory(tmp_path, monkeypatch):
+    """스코프 종류마다 볼륨이 `ROOT/<종류>` 에 걸린다 — 저장이 그 아래로 간다 (#719)."""
+
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
+
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+    built = _artifact_store(load_manifest("researcher"))
+
+    local = await built.put("a", b"1")
+    group = await built.put("b", b"2", scope=ArtifactScope.GROUP)
+
+    # 참조는 이름을 유지한다
+    assert (local, group) == ("artifact://researcher/a", "artifact://research/b")
+    assert (tmp_path / "local" / "researcher" / "a").read_bytes() == b"1"
+    assert (tmp_path / "group" / "research" / "b").read_bytes() == b"2"
+    assert built.stores[ArtifactScope.GLOBAL].root == tmp_path / "global"

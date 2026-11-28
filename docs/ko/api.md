@@ -563,9 +563,35 @@ control plane 을 멈출 때도 진행 중인 해체가 끝나기를 기다린 �
 에이전트 `a-b` 의 `work` 가 겹치지 않는다. 한 에이전트의 레플리카는 그 볼륨을 함께 쓴다. 합친 이름이
 Docker 상한 255자를 넘는 선언은 검증에서 거절된다 (`VAL_002` — 메시지는 이름이 아니라 위치를 말한다).
 
-`mount_path` 가 runtime 이 소유한 경로 (`/app` 과 그 아래 선언 · 모듈 마운트, tmpfs `/tmp` · `/workspace`) 와
-같거나 · 그 상위이거나 · 그 하위이면 배포가 `VAL_002` 로 거절한다 (`details` 는 필드와 runtime 경로의 종류를
-말한다). tmpfs 의 하위는 허용한다 (`/tmp/.claude`).
+`mount_path` 가 runtime 이 소유한 경로 (`/app` 과 그 아래 선언 · 모듈 마운트, `/artifacts` 스코프 마운트,
+tmpfs `/tmp` · `/workspace`) 와 같거나 · 그 상위이거나 · 그 하위이면 배포가 `VAL_002` 로 거절한다
+(`details` 는 필드와 runtime 경로의 종류를 말한다). tmpfs 의 하위는 허용한다 (`/tmp/.claude`).
+
+### Artifact 스코프 볼륨
+
+선언한 볼륨과 별개로, runtime 은 에이전트가 닿을 수 있는 artifact 스코프 (01 Scoped Resources) 를
+고정 디렉토리에 마운트하고 `AAESTRO_ARTIFACT_ROOT=/artifacts` 를 넣는다:
+
+| 스코프 | 볼륨 | 마운트 | 모드 |
+|---|---|---|---|
+| local | `aaestro-<agent>.artifacts` | `/artifacts/local` | `rw` |
+| group (멤버만) | `aaestro.group.<group>.artifacts` | `/artifacts/group` | `rw` — 그룹 멤버가 함께 쓴다 |
+| global | `aaestro.global.artifacts` | `/artifacts/global` | `ro` — 컨테이너 밖에서 강제된다 |
+
+마운트 지점은 스코프 이름이 아니라 **종류**다: base 이미지가 `/artifacts/local` · `/artifacts/group` ·
+`/artifacts/global` 을 uid 1000 소유로 만들어 두고, 새 named volume 이 그 소유권을 물려받는다 — 없으면
+새 볼륨은 root 소유라 에이전트가 쓰지 못한다. agentd 의 참조 형식 `artifact://<에이전트|그룹|global>/<key>`
+은 그대로이고 파일은 한 디렉토리 아래에 놓인다 (`/artifacts/local/<agent>/<key>`). 이 변경을 받은 뒤에는
+base 이미지를 다시 굽는다 (`make build`) — 옛 이미지에는 그 디렉토리가 없다.
+
+group · global 은 "에이전트 간 볼륨 공유 금지" 의 예외다: 소속이 접근 경계이고 비멤버는 group 볼륨을
+받지 않는다. 이름은 선언 볼륨 (`aaestro-<agent>.<name>`) 과 겹칠 수 없다: group · global 은 `aaestro.` 로
+시작하고, 매니페스트는 `artifacts` 라는 볼륨을 선언할 수 없다 (`VAL_002` — local 볼륨 이름이다).
+컨테이너가 `groups/*.yaml` 에서 읽을 수 없는 quota 는
+`AAESTRO_ARTIFACT_QUOTAS=group=<바이트>,global=<바이트>` 로 넘긴다 — `spec.artifacts.quota` 를 선언한
+스코프만 싣는다 (선언이 없으면 키도 없다). quota 잠금 (`.quota.lock`) 은 group 디렉토리의 `flock` 이고
+볼륨을 함께 쓰는 컨테이너 사이에서도 유효하다. 기동 · 재시작 · 재부착이 같은 스펙 빌더를 지난다. 이 마운트가
+생기기 전에 뜬 컨테이너는 재부착 대조 (`Mounts`) 에서 걸려 배포가 `lost` 가 된다 — 다시 배포한다.
 
 - **미리 채우는 볼륨은 마운트되는 이름으로 채운다.** 없는 이름 있는 볼륨은 Docker 가 기동 때 빈 채로
   만들고, 빈 볼륨을 `read_only` 로 붙이면 에이전트 안에서 에러 없이 실패한다. 참조 에이전트

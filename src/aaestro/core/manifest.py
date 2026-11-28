@@ -748,6 +748,8 @@ _VOLUME_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")
 # 실 daemon 에서 255자 이름은 만들어지고 256자는 "file name too long" 으로 실패한다
 # (local 드라이버가 이름을 디렉토리 이름으로 쓴다).
 MAX_VOLUME_NAME_LENGTH = 255
+ARTIFACT_VOLUME_NAME = "artifacts"
+"""runtime 이 artifact 볼륨에 쓰는 이름 — 매니페스트가 선언할 수 없다 (local 볼륨과 겹친다)."""
 
 
 def agent_volume_name(agent: str, volume: str) -> str:
@@ -778,6 +780,8 @@ class VolumeSpec(BaseModel):
         """볼륨 출처는 Docker 이름 있는 볼륨만 — 호스트 경로 bind 는 부류째 금지."""
         if len(value) > MAX_VOLUME_NAME_LENGTH or not _VOLUME_NAME_PATTERN.fullmatch(value):
             raise ValueError("volume name must be a docker named volume, not a host path")
+        if value == ARTIFACT_VOLUME_NAME:
+            raise ValueError("volume name is reserved for the runtime's artifact volumes")
         return value
 
     @field_validator("mount_path")

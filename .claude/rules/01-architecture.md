@@ -235,7 +235,9 @@ local   ─ 개별 에이전트                (agents/<name>/manifest.yaml)
 | Resource quota | 호스트 총량 | 그룹 합계 상한 | manifest limit |
 
 상세 규칙: secrets 는 [02-agent-implementation.md](02-agent-implementation.md),
-memory 는 [09-memory-context.md](09-memory-context.md).
+memory 는 [09-memory-context.md](09-memory-context.md). Artifact 저장은 runtime 이 스코프별 볼륨
+(local · 소속 group rw, global ro) 과 group · global 의 `spec.artifacts.quota` 를 컨테이너에 넣는다
+(02 Volumes).
 
 ### Group Specification
 
