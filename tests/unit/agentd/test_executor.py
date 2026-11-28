@@ -25,6 +25,7 @@ from aaestro.agentd.executor import (
     tool_outcome,
 )
 from aaestro.agentd.models import ModelChain, ModelLink
+from aaestro.agentd.slots import HELD_SLOT, Slot
 from aaestro.agentd.tools import AgentToolRegistry
 from aaestro.core.agent import TaskConfig, TaskStatus
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory
@@ -34,7 +35,7 @@ from aaestro.protocols.mcp.errors import tool_failed
 from aaestro.protocols.mcp.session import ToolResult as McpToolResult
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
-from tests.fixtures.waiting import until
+from tests.fixtures.waiting import spin, until
 
 
 def make_executor(
@@ -932,6 +933,76 @@ async def test_execute_joining_a_running_stream_runs_once():
         DoneEvent(task_id="t-dup", output=result.output, usage=result.usage)
     )
     assert result.status == TaskStatus.COMPLETED
+
+
+@pytest.mark.parametrize("kind", ["execute", "stream"])
+async def test_a_joined_call_gives_up_its_slot_and_does_not_take_it_back(kind):
+    """합류는 칸을 놓고 기다리고, 결과를 받으면 다시 잡지 않는다 — 칸이 차도 바로 답한다 (#754)."""
+    tools = GatedTools()
+    executor, _, _ = make_executor([calls("post"), text("done")], tools)
+    task = make_task(task_id="t-dup")
+    semaphore = asyncio.Semaphore(1)
+    loop = asyncio.get_running_loop()
+    holding = asyncio.Event()
+
+    async def joined():
+        await semaphore.acquire()
+        holding.set()
+        HELD_SLOT.set(Slot(semaphore, loop.time() + 30))
+        if kind == "execute":
+            return await executor.execute(task)
+        return [event async for event in executor.stream(task)]
+
+    owner = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == ["post"])
+    joining = asyncio.create_task(joined())
+    await until(lambda: holding.is_set() and not semaphore.locked())  # 합류하며 칸을 놓았다
+    await semaphore.acquire()  # 다른 태스크가 그 칸을 쥔다
+    tools.gate.set()
+
+    await owner
+    await asyncio.wait_for(joining, timeout=5)  # 칸을 되잡으려 하면 여기서 멈춘다
+    assert tools.started == ["post"]
+
+
+async def test_a_joined_call_rerunning_after_a_cancel_waits_for_its_slot_back():
+    """앞선 실행이 취소돼 합류한 쪽이 다시 돌 때는 칸을 되잡은 뒤에 시작한다 (#754)."""
+    tools = GatedTools()
+    executor, _, _ = make_executor([calls("post"), calls("post"), text("done")], tools)
+    task = make_task(task_id="t-dup")
+    semaphore = asyncio.Semaphore(1)
+    loop = asyncio.get_running_loop()
+    holding = asyncio.Event()
+
+    async def joined():
+        await semaphore.acquire()
+        holding.set()
+        slot = Slot(semaphore, loop.time() + 30)
+        HELD_SLOT.set(slot)
+        try:
+            return await executor.execute(task)
+        finally:
+            slot.release()  # runtime 이 실행 뒤에 하듯
+
+    owner = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == ["post"])
+    joining = asyncio.create_task(joined())
+    await until(lambda: holding.is_set() and not semaphore.locked())
+    await semaphore.acquire()  # 다른 태스크가 그 칸을 쥔다
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+
+    await spin(20)
+    assert tools.started == ["post"]  # 칸이 찬 동안 다시 돌지 않는다
+    semaphore.release()  # 다른 태스크가 끝난다
+    await until(lambda: tools.started == ["post", "post"])
+    assert semaphore.locked()  # 다시 도는 실행이 칸을 쥐었다
+    tools.gate.set()
+
+    result = await asyncio.wait_for(joining, timeout=5)
+    assert result.status == TaskStatus.COMPLETED
+    assert semaphore._value == 1  # 칸이 원래대로 돌아왔다
 
 
 async def test_stream_of_a_completed_key_yields_the_cached_end_without_running():

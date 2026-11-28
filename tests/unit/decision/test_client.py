@@ -219,3 +219,54 @@ async def test_decide_transport_error_bytes_never_reach_logs_or_error():
         if isinstance(entry.get("exc_info"), BaseException):
             text += _rendered(entry["exc_info"])
         assert marker not in text
+
+
+# --- 답의 수가 질문 수와 다르면 DEC_004 (#596) -------------------------------------
+
+
+class _Short:
+    """질문보다 적은 답을 돌려주는 provider — 계약 위반."""
+
+    max_questions = 200
+    max_state_chars = 16_000
+
+    async def decide(self, state, questions):
+        return []
+
+
+def _short_client():
+    metrics = Metrics()
+    client = DecisionClient(
+        provider=_Short(), agent="planner", provider_kind="jev", model="jev-1", metrics=metrics
+    )
+    return client, metrics
+
+
+async def test_decide_answer_count_mismatch_is_dec_004_unavailable():
+    client, metrics = _short_client()
+
+    with pytest.raises(AaestroError) as caught:
+        await client.decide("s", [PRED], task_id="t", use="recall_filter")
+
+    assert caught.value.code == "DEC_004"
+    assert caught.value.retryable is False
+    assert caught.value.details == {"questions": 1, "answers": 0}
+    assert _unavailable(metrics, "error") == 1.0
+    assert _calls(metrics, "failed") == 1.0
+
+
+async def test_answer_count_mismatch_takes_the_unavailable_path_in_a_use():
+    from aaestro.decision.uses import BoundQuestion, filter_relevant
+
+    client, _ = _short_client()
+
+    kept = await filter_relevant(
+        client,
+        BoundQuestion(question=PRED, slots=("task", "memory")),
+        task_text="t",
+        memories=["a", "b"],
+        task_id="t",
+        keep_uncertain=True,
+    )
+
+    assert kept == [True, True]
