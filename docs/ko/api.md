@@ -1080,6 +1080,10 @@ Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는
 레지스트리 버전을 올리지 않으므로, 강제 지점은 `valid_until` 이 지난 캐시 판정을 쓰면 안 된다 —
 레지스트리에 닿지 않는 동안에도 자기 시계로 알 수 있다. 메모리 판정에는 `mode` 가 필요하다.
 
+`credential` 은 여기와 `POST /v1/access/identities` · `POST /v1/access/runs` 에서 1–512자다. 강제
+지점 (이그레스 프록시 · Memory Service) 은 그보다 긴 자격을 레지스트리에 묻지 않고 자격이 없는 요청과
+같이 거절한다 (407 / 401, #775).
+
 run scope 대상 (`run:<run_id>:<alias>`, #608) 은 선언 파일이 아니라 run 기록으로 판정한다: run 이
 시작할 때의 그래프에서 에이전트가 노드였고 그 그래프가 `alias` 를 선언했으면 허용한다 — run 이 진행
 중이거나 drain 중이면 `rw`, 끝났으면 `ro`. 모르는 run · `direct-` run · 노드가 아닌 에이전트 · 다른

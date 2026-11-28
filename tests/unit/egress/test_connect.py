@@ -10,6 +10,7 @@ import json
 import pytest
 
 from aaestro.access.client import DecisionSource, Verdict
+from aaestro.access.model import MAX_CREDENTIAL_CHARS
 from aaestro.egress.connect import ConnectProxy, EgressMode, is_public
 
 PUBLIC = "93.184.216.34"
@@ -192,6 +193,32 @@ async def test_requests_the_proxy_does_not_serve(auth, method, authority, expect
             writer.close()
 
     assert status == expected
+
+
+@pytest.mark.parametrize("scheme", ["bearer", "basic"])
+async def test_an_overlong_credential_is_refused_without_asking_the_registry(scheme):
+    """레지스트리가 400 으로 거절할 길이는 묻지 않는다 — 상한 그대로는 묻는다 (#775)."""
+
+    def auth(credential: str) -> str:
+        return f"Bearer {credential}" if scheme == "bearer" else basic("researcher", credential)
+
+    registry = Registry()
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            at_limit = "x" * MAX_CREDENTIAL_CHARS
+            status, _, _, writer = await connect(port, "api.search.example.com:443", auth(at_limit))
+            writer.close()
+            assert status == 407 and registry.asked == [(at_limit, "api.search.example.com")]
+
+            registry.asked.clear()
+            over = "x" * (MAX_CREDENTIAL_CHARS + 1)
+            status, head, _, writer = await connect(port, "api.search.example.com:443", auth(over))
+            writer.close()
+
+    assert status == 407 and "proxy-authenticate" in head.lower()
+    assert registry.asked == [], "상한을 넘는 자격으로 레지스트리를 불렀다"
+    assert opened == []
 
 
 # --- 사설 주소 --------------------------------------------------------------------------

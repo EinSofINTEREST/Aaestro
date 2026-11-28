@@ -1159,6 +1159,11 @@ Expiry does not move the registry version, so an enforcement point must not use 
 decision past `valid_until` — its own clock tells it when, even while the registry is
 unreachable. Memory decisions require `mode`.
 
+`credential` is 1–512 characters here and in `POST /v1/access/identities` and
+`POST /v1/access/runs`. The enforcement points (the egress proxy, the Memory Service) do not ask
+the registry about a longer credential — they refuse it like a request with no credential
+(407 / 401, #775).
+
 A run-scope target (`run:<run_id>:<alias>`, #608) is decided from the run record, not from a
 declaration file: it is allowed when the agent was a node of the run's graph at run start and that
 graph declared `alias` — `rw` while the run is running or draining, `ro` once it has ended. An
