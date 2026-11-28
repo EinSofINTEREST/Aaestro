@@ -1547,7 +1547,7 @@ With or without a registry, an agent's A2A port answers two things only: the age
   `max_concurrent_tasks` like a Control API task, and a draining agent does not start it. A task
   refused before it started — its deadline passed while waiting for a slot (`TO_001`), or the agent
   is draining (`RT_005`) — carries `details.started: false`, and the caller gets it as `A2A_001`
-  (retryable). A failure after the task started stays `A2A_003`, even when the callee marked it
+  (retryable). A response that ends without a terminal task state is also `A2A_003` — whether the task started is unknown. A failure after the task started stays `A2A_003`, even when the callee marked it
   retryable: it may have had side effects. While a task waits on a peer it gives its slot back, so a
   delegation that calls back into the same agent does not deadlock.
 - **A message cannot be addressed to an existing task.** A send that names a `taskId` is refused
