@@ -33,6 +33,7 @@ from aaestro.core.manifest import SemVer
 from aaestro.modules.boundary import (
     DEFAULT_RENDER_LIMIT,
     FENCE_COST,
+    MAX_TEMPLATE_BYTES,
     OMISSION_NOTICE,
     TRUNCATION_NOTICE,
     Boundary,
@@ -500,7 +501,7 @@ class LoadedPromptset(BaseModel):
                     details={"promptset": self.ref, "template": template},
                 )
             try:
-                return str(resolved.read_text(encoding="utf-8"))
+                return _read_capped(resolved)
             except OSError as err:
                 raise AaestroError(
                     category=ErrorCategory.MODULE,
@@ -591,7 +592,7 @@ def _check_template_files(
                     details={"promptset": ref, "template": printable_label(name)},
                 )
             try:
-                source = resolved.read_text(encoding="utf-8")
+                source = _read_capped(resolved)
             except OSError as err:
                 raise AaestroError(
                     category=ErrorCategory.MODULE,
@@ -628,6 +629,17 @@ def _inside_root(root: Path, candidate: Path) -> Path | None:
         return inside(root, candidate)
     except ValueError:  # NUL 이 든 경로 — resolve 가 던진다
         return None
+
+
+def _read_capped(path: Path) -> str:
+    """템플릿을 상한 근처까지만 읽는다 (#769) — ``read_text`` 와 같은 디코딩 · 개행 변환.
+
+    글자 수 기준으로 ``MAX_TEMPLATE_BYTES + 1`` 까지만 읽으면 상한을 넘는 파일은
+    ``_check_source`` 의 바이트 검사가 그대로 거절한다.
+    상한 뒤에 있는 디코딩 오류는 bytes 거절로 나간다.
+    """
+    with path.open(encoding="utf-8") as handle:
+        return handle.read(MAX_TEMPLATE_BYTES + 1)
 
 
 def _is_file(candidate: Path) -> bool:
