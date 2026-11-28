@@ -497,6 +497,8 @@ skill 디렉토리 안의 것을 **실행하거나 import 하지 않습니다**.
 그래프는 배선 모듈입니다: 에이전트 추가/분리는 YAML 변경만으로 완료됩니다.
 
 - `mode: mission` — END 에서 종료; cycle 은 `max_iterations` 필수
+- `max_iterations` 는 그래프 실행 한 번 (mission run · service iteration 하나) 안의 통과
+  상한입니다 — service 는 iteration 마다 0 에서 다시 셉니다
 - `mode: service` — 상주형; idle backoff 정책 필수, iteration 마다 checkpoint
 - `connections` — A2A peer 호출 allowlist (방향 유의, peer 는 동등)
 - 배포 시 검증이 dangling ref / 미도달 노드 / mode 위반을 차단
