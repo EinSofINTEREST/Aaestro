@@ -696,7 +696,9 @@ nobody:
 ```
 
 `mode` comes from the graph, not from the caller. Optional fields: `run_id` to choose the id,
-`mode` to assert the graph's mode (a mismatch is `400`).
+`mode` to assert the graph's mode (a mismatch is `400`). A `run_id` starting with `direct-` is
+`400` (`VAL_002`) — that prefix is what the runtime issues to [direct tasks](#direct-requests), and
+`aaestro run --run-id` refuses it too. Run records stored before this check are left as they are.
 
 A `degraded` deployment accepts runs — it is `ready` underneath, and requests are routed to the
 replicas that are ready. A node whose agent has no ready replica fails with `RT_009`.
@@ -805,7 +807,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 |---|---|
 | `text` | The instruction. Required, at most 4000 characters. |
 | `by` | Who issued it, for the audit trail. Defaults to `operator`; at most 200 printable characters. It is the **caller's claim**, not an authenticated identity — the control plane token does not tell people apart. |
-| `node` | The node to steer. Omit it to steer the node running right now. |
+| `node` | The node to steer. Omit it to steer the node running right now. A node name must be a well-formed identifier (printable, at most 128 characters, no surrounding spaces) or the steer is `400` (`VAL_002`). |
 
 `202` — the instruction is **queued, not applied**:
 
@@ -843,8 +845,8 @@ Refusals:
 
 **Direct tasks.** A `direct-` run id (from the `x-aaestro-run` header of a [direct
 stream](#direct-requests)) is steered the same way. The run store is checked first: a graph run
-recorded there (graph run submissions accept caller-chosen ids, including `direct-…` ones) is
-steered as a graph run. Only an id with no run record is looked up among the direct tasks this
+recorded there (new submissions refuse `direct-…` ids, but a record stored before that check may
+still have one) is steered as a graph run. Only an id with no run record is looked up among the direct tasks this
 control plane process has in flight, and the instruction goes to the replica that took the task.
 `node` is always `null` in the answer; naming a `node` is `404` (`NF_001`) because a direct task has
 no node. A finished or unknown `direct-` id is `404` (`NF_001`) as well, and so is a direct task
@@ -855,7 +857,12 @@ graph run (fail closed).
 
 What cannot be steered: only the LLM tool loop has turn boundaries, and a task an agent
 delegated to a peer over A2A is not addressable from here — steer the node that delegated.
-Refused instructions are logged by the control plane too (`run steer refused`), with who tried. The instruction text is not written to logs (only its length); the `steer` event
+Refused instructions are logged by the control plane too (`run steer refused`), with who tried.
+The control plane checks `by` (with the agent's rule), `node`, and the run id of a direct task (with
+the identifier rule) before it logs or forwards anything. A malformed value is refused with `400`
+(`VAL_002`) there — before the `404` for an unknown or finished `direct-` id and before a `501` —
+never reaches the agent, and its log line carries the reason but not the value (`details` names the
+field for `node` and `run_id`). The instruction text is not written to logs (only its length); the `steer` event
 on the task stream carries it.
 
 ### Tool results on the task stream
