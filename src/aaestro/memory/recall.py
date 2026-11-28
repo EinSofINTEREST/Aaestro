@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING
 import structlog
 
 from aaestro.core.errors import AaestroError
-from aaestro.core.markers import MEMORY_PROVENANCE, defang
+from aaestro.core.markers import MEMORY_PROVENANCE, UNTRUSTED_INSTRUCTIONS, defang
 from aaestro.memory.telemetry import (
     OP_RECALL,
     OP_SEARCH,
@@ -55,6 +55,8 @@ class ScoredEntry:
     entry: MemoryEntry
     score: float
     space: str
+    flagged: bool = False
+    """입력 판별이 ``act`` 로 본 기억 — 출처 줄에 표시가 붙는다 (09 Context Assembly 6)."""
 
     def provenance(self) -> str:
         """주입 시 붙이는 출처 표시."""
@@ -70,7 +72,11 @@ class ScoredEntry:
         만들지 못하게. 줄은 ``str.splitlines`` 의 줄 구분 (``\r`` · U+2028 등 포함) 으로 나눈다.
         """
         lines = defang(self.entry.content).splitlines() or [""]
-        return f"{self.provenance()} " + CONTINUATION.join(lines)
+        # 표시는 defang 된 본문 밖, 출처 줄 안에 둔다 — 본문 쪽에 두면 무력화된다
+        head = (
+            f"{self.provenance()} {UNTRUSTED_INSTRUCTIONS}" if self.flagged else self.provenance()
+        )
+        return f"{head} " + CONTINUATION.join(lines)
 
     def estimated_tokens(self) -> int:
         """주입 시 소비할 토큰 추정치 — 출처 표시를 포함한다.

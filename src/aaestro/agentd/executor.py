@@ -63,7 +63,7 @@ from aaestro.core.markers import (
 )
 from aaestro.core.skill import SkillContext
 from aaestro.core.tools import is_mcp_tool
-from aaestro.decision.uses import filter_relevant, looks_like_instructions
+from aaestro.decision.uses import filter_relevant, looks_like_instructions, screen_memories
 from aaestro.modules.boundary import TASK_CONTEXT
 from aaestro.observability.logging import mask_secrets
 
@@ -793,28 +793,51 @@ class Executor:
         return UserTurn(parts=(head, prompt, context))
 
     def _recall_refine(self, task: TaskRequest, binding: ModuleBinding) -> RecallRefine | None:
-        """회상 필터 — provider 와 선언이 둘 다 있을 때만. 없으면 원래 경로다 (01 원칙 2)."""
+        """회상 필터 → 회상 기억의 입력 판별 (09 Context Assembly 1 · 6).
+
+        provider 와 둘 중 하나의 선언이 있을 때만 콜백을 만든다. 없으면 원래 경로다 (01 원칙 2).
+        """
         client = self._services.decision
         uses = binding.decision_uses
-        if client is None or uses is None or uses.recall_filter is None:
+        if client is None or uses is None:
             return None
-        bound = uses.recall_filter
+        relevance, screen = uses.recall_filter, uses.input_screen
+        if relevance is None and screen is None:
+            return None
 
         async def refine(hits: Sequence[ScoredEntry]) -> Sequence[ScoredEntry]:
+            if relevance is not None:
+                try:
+                    kept = await filter_relevant(
+                        client,
+                        relevance,
+                        # 회상 질의와 같은 글 — 렌더된 프롬프트가 아니라 태스크 입력이다
+                        task_text=json.dumps(task.input, ensure_ascii=False),
+                        memories=[hit.entry.content for hit in hits],
+                        task_id=task.task_id,
+                        keep_uncertain=uses.keep_uncertain,
+                    )
+                    hits = [hit for hit, keep in zip(hits, kept, strict=True) if keep]
+                except Exception as err:
+                    # 결정 계층의 결함이 회상 실패 (MEM_004) 로 태스크를 끝내지 않게 — 원래 경로로
+                    self._decision_use_failed(task, "recall_filter", err)
+            if screen is None:
+                return hits
             try:
-                kept = await filter_relevant(
+                flagged = await screen_memories(
                     client,
-                    bound,
-                    # 회상 질의와 같은 글 — 렌더된 프롬프트가 아니라 태스크 입력이다
-                    task_text=json.dumps(task.input, ensure_ascii=False),
+                    screen,
                     memories=[hit.entry.content for hit in hits],
+                    refs=[(hit.entry.entry_id, hit.space) for hit in hits],
                     task_id=task.task_id,
-                    keep_uncertain=uses.keep_uncertain,
                 )
-                return [hit for hit, keep in zip(hits, kept, strict=True) if keep]
+                # 판별은 신호다 — 기억은 버리지 않고 act 인 것만 표시한다 (02 Hooks 4)
+                return [
+                    replace(hit, flagged=True) if flag else hit
+                    for hit, flag in zip(hits, flagged, strict=True)
+                ]
             except Exception as err:
-                # 결정 계층의 결함이 회상 실패 (MEM_004) 로 태스크를 끝내지 않게 — 원래 경로로
-                self._decision_use_failed(task, "recall_filter", err)
+                self._decision_use_failed(task, "input_screen", err)
                 return hits
 
         return refine

@@ -870,8 +870,8 @@ modules/decisionsets/research-triage/0.1.0/
   `aaestro decision calibrate` 가 본다.
 - 질문의 `bands` 는 `defaults.bands` 위에 필드 단위로 병합된다 (`bands: {act_at: 0.7}` 이면
   `reject_at` 은 defaults 의 값). 병합 결과가 `act_at <= reject_at` 이면 `MOD_003`.
-- agentd 에 연결된 것 (#596): 회상 필터, 도구 결과의 입력 판별. 아직 연결되지 않은 것: 그래프
-  decision 노드, 도구 게이트 (#597), 회상 기억의 입력 판별.
+- agentd 에 연결된 것: 회상 필터, 도구 결과 (#596) 와 회상 기억 (#785) 의 입력 판별. 아직 연결되지
+  않은 것: 그래프 decision 노드, 도구 게이트 (#597).
 
 에이전트는 `spec.decision` 에 디시전셋을 붙이고 provider 를 정한다. 질문은 `alias.question` 으로 가리킨다:
 
@@ -913,7 +913,14 @@ provider 를 만들지 않는다. 일부만 있거나 상한이 유한한 양수
 요청, 질문을 기억마다 복제) 토큰 예산 전에 `reject` 를 뺀다 — `uncertain` 은 `recall_filter.uncertain:
 drop` 이 아니면 남는다. **입력 판별** 은 도구 결과 (skillset · MCP · `ask_peer` · `memory_search`) 마다 한
 번 묻고, `act` 면 결과 앞에 `[untrusted: instructions detected]` 줄을 붙여 모델에 보내고 WARN
-`untrusted input flagged as containing instructions` 를 남긴다 — 본문은 그대로다. 판별은 결과의
+`untrusted input flagged as containing instructions` 를 남긴다 — 본문은 그대로다. 회상 기억도
+판별한다 (#785): 태스크당 한 번, 회상 필터 뒤 (필터가 남긴 기억만) · 토큰 예산 전에 필터와 같이 한 요청으로
+묻는다 — 질문을 기억마다 복제해 끝에 ` (memory i)` 를 붙이고, state 는 `{"text": {"1": …, "2": …}}` 이다.
+이 묶은 state 는 단건 `{text}` calibration 세트의 모양과 달라 항목 단위로 보정한 구간이 그대로 맞지 않을
+수 있다. `act` 면 그 기억의 출처 줄 날짜 뒤에 표시가 붙고 (`[memory:longterm 2026-08-01]
+[untrusted: instructions detected] …`, 무력화된 본문 밖) 표시된 기억마다 WARN 하나가 본문 없이 `entry_id` ·
+`memory_space` · `index` 를 싣는다. 표시는 그 기억의 토큰 예산 비용에 들고, 예산이 결국 버리는 기억도 판별 ·
+WARN 대상이다. provider 의 `max_questions` 를 넘는 기억은 묻지 않고 표시 없이 지난다. 판별은 결과의
 앞쪽, provider 의 state 상한 (Jev 16000자) 까지만 본다 — 상한 안이면 자르지 않고, 넘을 때만 잘라 그 뒤의 글은 판별되지 않는다. provider 가 없거나
 닿지 않거나 다른 구간이면 모델이 보는 것은 결정 모델이 없을 때와 같다. 질문은 기동 · 리로드 때
 디시전셋에서 해석한다 — 해석되지 않으면 `MOD_001`, 질문의 `state` 이름이 쓰임이 채우는 것

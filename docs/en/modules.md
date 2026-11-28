@@ -951,8 +951,8 @@ modules/decisionsets/research-triage/0.1.0/
   not at load.
 - The question-level `bands` merge field by field over `defaults.bands` (`bands: {act_at: 0.7}` keeps the
   default `reject_at`); a merged result with `act_at <= reject_at` is `MOD_003`.
-- Wired in agentd (#596): the recall filter and the input screen of tool results. Not yet wired:
-  graph decision nodes, tool gates (#597), and the input screen of recalled memory.
+- Wired in agentd: the recall filter and the input screen of tool results (#596) and of recalled
+  memory (#785). Not yet wired: graph decision nodes and tool gates (#597).
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced
 as `alias.question`:
@@ -999,7 +999,16 @@ about every recalled memory above `min_score` (one request, the question repeate
 drops `reject` — `uncertain` stays unless `recall_filter.uncertain: drop` — before the token budget.
 The **input screen** asks once per tool result (skillset, MCP, `ask_peer`, `memory_search`); on
 `act` the result reaches the model prefixed with the line `[untrusted: instructions detected]` and a
-WARN `untrusted input flagged as containing instructions` is logged — the body is kept. The screen
+WARN `untrusted input flagged as containing instructions` is logged — the body is kept. Recalled
+memory is screened too (#785): once per task, after the recall filter (only the memories it kept) and
+before the token budget, in one request like the filter — the question repeated per memory with
+` (memory i)` appended, the state `{"text": {"1": …, "2": …}}`. That batched state is not the shape of a
+single-`{text}` calibration set, so bands calibrated per item may not carry over. On `act` the
+memory's provenance line carries the marker after the date (`[memory:longterm 2026-08-01]
+[untrusted: instructions detected] …`, outside the defanged body), with one WARN per flagged memory
+carrying its `entry_id`, `memory_space` and `index` and not its text. The marker counts toward that
+memory's token budget, and memories the budget later drops are still screened and warned about; memories past the provider's `max_questions` are not asked and
+pass unmarked. The screen
 reads only the front of a result, up to the provider's state limit (16000 characters for Jev) — nothing is cut
 while the state fits, and text cut past the limit is not screened. With no
 provider, an unavailable provider or any other band, the model sees exactly what it sees without a
