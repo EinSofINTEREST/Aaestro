@@ -107,8 +107,8 @@ class AgentToolRegistry:
             raise unknown_tool(name, self.agent)
         if self.memory is not None:
             # 기억은 이 태스크의 run 으로 — 레지스트리를 동시 태스크가 함께 쓰므로 호출마다 묶는다
-            # A2A 로 받은 태스크의 run 은 peer 가 고른 값이다 — 쓰기에는 싣지 않는다
-            bound = TaskMemory(self.memory, ctx.run_id, writes_run=ctx.caller is None)
+            # A2A 로 받은 태스크의 run 은 peer 가 고른 값이다 — 읽기 · 쓰기 모두 싣지 않는다
+            bound = TaskMemory(self.memory, ctx.run_id, binds_run=ctx.caller is None)
             ctx = replace(ctx, memory=bound)
         return await skill.fn(ctx, **arguments)
 

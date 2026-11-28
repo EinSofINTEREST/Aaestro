@@ -61,8 +61,8 @@ class SkillContext:
     caller: str | None = None
     """The confirmed A2A caller of this task — None for graph and direct tasks.
 
-    A2A 로 받은 태스크의 확인된 호출자 (``TaskRequest.caller``) — 그 태스크의 기억 쓰기는 run 을
-    싣지 않는다 (#695).
+    A2A 로 받은 태스크의 확인된 호출자 (``TaskRequest.caller``) — 그 태스크의 ``memory`` 는 읽기 ·
+    쓰기 모두 run 을 싣지 않는다 (#695).
     """
     memory: MemoryAccess | None = None
     """Memory access bound to this task's run (``TaskMemory``) — None without memory access.

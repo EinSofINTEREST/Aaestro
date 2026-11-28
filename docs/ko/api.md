@@ -1100,18 +1100,21 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
   막힌다) — 헤더의 run 이고, 아니면 비어 있다. 레지스트리 답에서 모양이 틀린 run space 는 후보에서
   빠진다 (`MEM_001` 로 거부, 값 없이 경고 로그). 토큰 모드 Memory Service 는 헤더를
   무시한다 — run scope 를 싣지 않는다 (아래). agentd 는 태스크마다 그 태스크의 `run_id` 를 그 태스크의
-  auto-recall 과 `memory_search` 호출, skill 이 `SkillContext.memory` 로 하는 append (#695) 에 싣는다 (#610) —
+  auto-recall 과 `memory_search` 호출, skill 이 `SkillContext.memory` 로 하는 검색 · append (#695 — A2A 로
+  받은 태스크는 예외, 아래) 에 싣는다 (#610) —
   한 에이전트가 태스크를 동시에 처리하므로 클라이언트가 아니라 호출마다다. 커스텀 실행기는 공유
   클라이언트를 `initialize(ctx)` 의 `AgentContext.memory` 로 받는다. 이 클라이언트는 run 을 모른다 —
   그대로 `append` 하면 run 없는 쓰기이고 run space 에는 닿지 않는다 — 그래서 태스크마다
   `TaskMemory(ctx.memory, task.run_id)` 로 묶어 쓴다 — `TaskMemory` 는 `search` 와 `append` 만 감싼다.
-  A2A 로 받은 태스크 (`task.caller` 있음) 의 run id 는 peer 가 고른 값이라 쓰기에는 run 을 싣지 않는다:
-  skill 은 자동이고, 커스텀 실행기는 `TaskMemory(ctx.memory, task.run_id, writes_run=task.caller is None)`
-  로 묶는다. 읽기는 run 을 그대로 싣는다 (#468).
+  A2A 로 받은 태스크 (`task.caller` 있음) 의 run id 는 peer 가 고른 값이라 `TaskMemory` 의 읽기 · 쓰기
+  모두 run 을 싣지 않는다 (run space 는 검색되지 않고, run space 별칭을 지정하면 `MEM_001`): skill 은
+  자동이고, 커스텀 실행기는 `TaskMemory(ctx.memory, task.run_id, binds_run=task.caller is None)` 로
+  묶는다. auto-recall 과 `memory_search` 도구는 여전히 태스크의 run 을 싣는다 (#468). 호출자의 run
+  참여를 확인해 같은 run 의 정상 위임에 run 을 다시 여는 것은 후속이다 (#765).
   커스텀 실행기가 `initialize(ctx)` 를 정의하면 agentd 가 기동 때 한 번 부르고, 실패하면 기동이
   막힌다 (`CFG_001`). `direct-` run 은 싣지 않고 (direct 태스크에는 run 이 없다), 서비스도 `direct-` 헤더는 레지스트리에 묻지 않고 run 없음으로 본다. A2A 로 위임받은
-  태스크는 호출한 peer 가 고른 run id 를 싣는다 — 인증된 값이 아니지만, 이 에이전트가 노드인 run 의
-  run space 만 열린다 (#468).
+  태스크는 auto-recall 과 `memory_search` 호출에 호출한 peer 가 고른 run id 를 싣는다 — 인증된 값이
+  아니지만, 이 에이전트가 노드인 run 의 run space 만 열린다 (#468).
 
 서비스는 도는 동안 변경 알림을 따라간다. 알림이 끊겼지만 레지스트리가 답하는 동안에는 2초가 지난
 캐시 판정을 다시 묻는다.

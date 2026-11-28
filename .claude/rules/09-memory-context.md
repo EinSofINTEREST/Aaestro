@@ -38,12 +38,13 @@
    > 요청 헤더 `X-Aaestro-Run` 의 run 에 대해 레지스트리의 run 스냅샷 (`POST /v1/access/runs`) 으로 run
    > space 를 조립해 space 마다 판정을 묻는다 (#609). agentd 는 태스크마다 그 태스크의 `run_id` 를
    > 회상 · `memory_search` 요청에 싣는다 (#610) — 클라이언트는 동시 태스크가 함께 쓰므로 run 은 호출
-   > 인자다. 쓰기 (append) 는 skill (`SkillContext.memory`) 과 커스텀 실행기 (`initialize(ctx)` 의
+   > 인자다. 쓰기 (append) 와 skill 의 검색은 skill (`SkillContext.memory`) 과 커스텀 실행기 (`initialize(ctx)` 의
    > `AgentContext.memory`) 가 태스크의 run 에 묶인 `TaskMemory` 로 한다 (#695) — 모델 도구는 없다.
-   > A2A 로 받은 태스크 (`caller` 있음) 의 쓰기는 run 을 싣지 않는다 (peer 가 고른 run id 라서 —
-   > run space 쓰기는 `MEM_001`). 읽기는 그대로 싣는다 (Access Enforcement 7). 쓰기에서 run 을 빼는
-   > 것은 컨테이너 안의 `TaskMemory` 검사라 편의이지 강제가 아니다 (01 Access Control — 강제 지점은
-   > Memory Service).
+   > A2A 로 받은 태스크 (`caller` 있음) 의 `TaskMemory` 는 읽기 · 쓰기 모두 run 을 싣지 않는다 (peer 가
+   > 고른 run id 라서 — run space 를 보지 못하고, 그 별칭을 지정한 검색 · 쓰기는 `MEM_001`). auto-recall
+   > 과 `memory_search` 는 여전히 태스크의 run 을 싣는다 (Access Enforcement 7). run 을 빼는 것은
+   > 컨테이너 안의 `TaskMemory` 검사라 편의이지 강제가 아니다 (01 Access Control — 강제 지점은
+   > Memory Service). 같은 run 의 정상 위임에 run 을 다시 여는 것은 후속이다 (#765).
    Cross-group 배선 그래프에서도 run 참여 노드 전원이 접근 (run 이 곧 경계)
 2. **local scope**: 컨테이너 재시작/재배포/그룹 이동과 무관하게 유지 — 에이전트 이름 기준.
    에이전트 버전 교체 시에도 승계 (기억은 이름에, 계약은 버전에)
@@ -324,8 +325,9 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    agentd 는 태스크의 `run_id` 를 호출마다 싣는다 (#610) — `direct-` run 은 싣지 않고, 서비스도 `direct-`
    헤더는 레지스트리에 묻지 않고 run 없음으로 본다 (run 참여 캐시는 `MAX_CACHED_RUNS` 로 묶인다). A2A 위임 태스크의 run id 는 호출자 (peer) 가 고른 값이라 인증된 것이 아니다 — 판정이 "이
    신원이 그 run 의 노드인가" 라 자기가 노드가 아닌 run 의 space 에는 닿지 않고, 노드인 다른 run 의
-   id 를 대는 위임은 감수한 한계다 (#468, 01 Access Control 권한 모델 7). 이 한계는 읽기에만 해당한다 —
-   A2A 로 받은 태스크의 쓰기는 run 을 싣지 않는다 (#695)
+   id 를 대는 위임은 감수한 한계다 (#468, 01 Access Control 권한 모델 7). 이 한계는 auto-recall 과
+   `memory_search` 에 남는다 — skill · 커스텀 실행기의 `TaskMemory` 경로는 A2A 로 받은 태스크에서 읽기 ·
+   쓰기 모두 run 을 싣지 않는다 (#695, 같은 run 의 위임에 다시 여는 것은 #765)
 8. **run scope 는 레지스트리 모드 전용이다**: 토큰 모드 (레지스트리 없는 고정 토큰) 의 토큰은 run
    없이 발급돼 run space 가 실리지 않는다. 요청의 `X-Aaestro-Run` 헤더는 무시한다 (형식만 거른다) — 기동 검사가
    run space 선언을 막았으므로 열 것이 없고, 거절하면 run space 없는 그래프의 태스크까지 실패한다. 토큰 모드 Memory Service 는 카탈로그의 그래프가

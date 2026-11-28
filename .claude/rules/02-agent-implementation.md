@@ -80,7 +80,7 @@ class TaskResult(BaseModel):
    - 지속 기억이 필요하면 `AgentContext.memory` 로 선언된 space 에 저장
      ([09-memory-context.md](09-memory-context.md)) — 프로세스 메모리/로컬 파일 금지.
      이 객체는 run 을 모르므로 태스크마다 `TaskMemory(ctx.memory, task.run_id)` 로 묶어 쓰고,
-     A2A 로 받은 태스크 (`task.caller` 있음) 는 `writes_run=False` 로 묶는다 — peer 가 고른 run 에 쓰지 않는다 (#695)
+     A2A 로 받은 태스크 (`task.caller` 있음) 는 `binds_run=False` 로 묶는다 — peer 가 고른 run 을 읽기 · 쓰기에 싣지 않는다 (#695)
    - 캐시는 허용하되 correctness 에 영향을 주지 않아야 함 (컨테이너 재시작 시 소실 전제)
 
 3. **Idempotency**

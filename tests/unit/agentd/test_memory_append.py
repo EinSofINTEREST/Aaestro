@@ -301,15 +301,25 @@ async def test_an_a2a_tasks_skill_writes_without_the_run_the_peer_chose():
         assert refused.code == ErrorCode.MEM_001
 
 
-def test_task_memory_exposes_neither_its_client_nor_its_write_flag():
-    """skill 이 ``ctx.memory.access`` 나 ``dataclasses.replace`` 로 쓰기 run 을 되돌리지 못한다."""
-    memory = TaskMemory(Recording(), "run-1", writes_run=False)
+def test_task_memory_exposes_neither_its_client_nor_its_run_flag():
+    """skill 이 ``ctx.memory.access`` 나 ``dataclasses.replace`` 로 run 을 되돌리지 못한다."""
+    memory = TaskMemory(Recording(), "run-1", binds_run=False)
 
     assert not hasattr(memory, "access")
-    assert not hasattr(memory, "writes_run")
+    assert not hasattr(memory, "binds_run")
     assert not dataclasses.is_dataclass(memory)
     with pytest.raises(TypeError):
-        dataclasses.replace(memory, writes_run=True)
+        dataclasses.replace(memory, binds_run=True)
+
+
+async def test_an_unbound_task_memory_reads_and_writes_without_the_run():
+    access = Recording()
+    memory = TaskMemory(access, "run-1", binds_run=False)
+
+    await memory.search("x")
+    await memory.append("scratch", kind="fact", content="x")
+
+    assert [call["run_id"] for call in access.calls] == [None, None]
 
 
 async def test_a_custom_executor_writes_an_a2a_task_without_the_peers_run():
@@ -330,3 +340,61 @@ async def test_a_custom_executor_writes_an_a2a_task_without_the_peers_run():
         assert local.space == "local:planner:longterm"
         assert local.source.run_id is None
         assert exc_info.value.code == ErrorCode.MEM_001
+
+
+async def test_an_a2a_tasks_skill_search_does_not_see_the_peers_run_space():
+    """peer 가 고른 run 은 진행 중이고 이 에이전트가 노드인 run 이어도 검색에 실리지 않는다.
+
+    같은 색인 상태에서 caller 없는 태스크는 그 run space 를 보므로, 못 보는 것은 색인 지연이 아니다.
+    """
+    async with watched() as stack:
+        run = stack.start()
+        await stack.settled()
+        writer = stack.agent("planner", run_id=run)
+        await writer.append("scratch", **fact("run 안의 관찰 하나"))
+        await writer.append("longterm", **fact("local 의 관찰 하나"))
+        indexed(stack)
+        seen: dict = {}
+
+        async def recall(ctx: SkillContext, space: str) -> str:
+            hits = await ctx.memory.search("관찰")
+            try:
+                scoped = await ctx.memory.search("관찰", spaces=[space])
+            except AaestroError as err:
+                scoped = err
+            seen[ctx.task_id] = ({(hit.space, hit.entry.content) for hit in hits}, scoped)
+            return "ok"
+
+        shared = stack.agent("planner", run_id=None).access
+        executor = Executor(
+            agent="planner",
+            model=FakeModel(
+                [
+                    remember_call("scratch", "c0"),
+                    text("done"),
+                    remember_call("scratch", "c1"),
+                    text("done"),
+                ]
+            ),
+            tools=AgentToolRegistry(
+                agent="planner",
+                skillsets=[Skillset(LoadedSkill(REMEMBER, recall))],
+                memory=shared,
+            ),
+            render=async_render(lambda task: f"prompt:{task.template_name}"),
+        )
+
+        await executor.execute(make_task(task_id="graph-task", run_id=run))
+        await executor.execute(make_task(task_id="peer-task", run_id=run, caller="researcher"))
+
+        run_hit = (f"run:{run}:scratch", "run 안의 관찰 하나")
+        local_hit = ("local:planner:longterm", "local 의 관찰 하나")
+        graph_hits, graph_scoped = seen["graph-task"]
+        peer_hits, peer_scoped = seen["peer-task"]
+        assert {run_hit, local_hit} <= graph_hits, graph_hits
+        assert [hit.space for hit in graph_scoped] == [f"run:{run}:scratch"]
+        assert local_hit in peer_hits, peer_hits
+        assert all(space != f"run:{run}:scratch" for space, _ in peer_hits), peer_hits
+        # run 없는 요청에서 run space 별칭은 선언되지 않은 별칭이다 — 서비스가 거부한다
+        assert isinstance(peer_scoped, AaestroError), peer_scoped
+        assert peer_scoped.code == ErrorCode.MEM_001
