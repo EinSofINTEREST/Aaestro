@@ -868,8 +868,8 @@ decision:
 `AAESTRO_DECISION_URL` (`<providers_url>/decision/<provider>`), `AAESTRO_DECISION_KIND`,
 `AAESTRO_DECISION_TIMEOUT_S` 를 주고, 에이전트는 자기 신원을 싣는다 — 프록시가 그것을 운영자 키
 (`AAESTRO_EGRESS_DECISION_KEY_<NAME>`, [이그레스 프록시](api.md)) 로 바꾼다. 레지스트리는 이 호출을
-`egress` 대상 `<provider>.decision.invalid` 로 판정하고, 그 provider 를 선언한 에이전트는 모두 이 권한을
-갖는다. 회수하면 다음 호출부터 `403` (`ACC_001`) 이다. agentd 는 프록시의 거절을 응답 헤더
+provider 이름에 대한 `decision` 으로 판정하고 (#740), `spec.decision` 에 그 provider 를 선언한 에이전트만 이
+권한을 갖는다 — `runtime.egress` 와 확장 상한으로는 열리지 않는다. 회수하면 다음 호출부터 `403` (`ACC_001`) 이다. agentd 는 프록시의 거절을 응답 헤더
 `x-aaestro-egress-error-code` 로 provider 고장과 가른다 — `ACC_001` (재시도 없음) / `ACC_002` (한 번 재시도) 로 올리고,
 쓰임은 원래 경로로 가며, 결정 circuit 에는 세지 않는다 (다시 부여하면 다음 호출부터 된다). 세 설정이
 모두 없으면 (프록시 없음) agentd 는 `decision provider not wired, uses take the original path` 를 남기고

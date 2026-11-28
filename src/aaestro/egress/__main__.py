@@ -395,20 +395,20 @@ def provider_upstreams(config: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def decision_upstreams(config: Mapping[str, Any]) -> dict[str, Any]:
-    """The decision providers this proxy terminates — 판정 대상은 논리 이름이다.
+    """The decision providers this proxy terminates — 판정 대상은 ``decision`` 자원의 provider
+    이름이다 (#740).
 
     여는 경로는 그 kind 의 어댑터가 부르는
     것뿐이다 — 같은 키로 닿는 provider 의 다른 API 를 열지 않는다.
     """
-    from aaestro.access.baselines import decision_target
     from aaestro.access.model import ResourceKind
     from aaestro.egress.providers import DECISION_ENDPOINTS, Upstream
 
     return {
         name: Upstream(
             base_url=provider.base_url.rstrip("/"),
-            target=decision_target(name),
-            resource=ResourceKind.EGRESS,
+            target=name,
+            resource=ResourceKind.DECISION,
             api_key=key,
             # shortcut: 자격 자리는 Jev 와이어 (Authorization: Bearer) 하나다, 다른 kind 가 오면
             # DECISION_ENDPOINTS 처럼 kind 별 표로 옮긴다
