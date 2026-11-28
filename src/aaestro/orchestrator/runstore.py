@@ -42,7 +42,11 @@ CREATE TABLE IF NOT EXISTS runs (
     agents         TEXT NOT NULL DEFAULT '[]',
     transitions    INTEGER NOT NULL DEFAULT 0,
     owner          TEXT NOT NULL DEFAULT '',
-    lease_until    REAL NOT NULL DEFAULT 0
+    lease_until    REAL NOT NULL DEFAULT 0,
+    epoch          INTEGER NOT NULL DEFAULT 0,
+    origin_iteration INTEGER NOT NULL DEFAULT -1,
+    origin_attempt INTEGER NOT NULL DEFAULT 0,
+    nonce          TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -55,6 +59,12 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     # 임대가 없던 시절의 run 은 소유자 없음 · 만료된 임대 — running 이면 재개할 수 있다 (#662)
     "owner": ("TEXT NOT NULL DEFAULT ''", ""),
     "lease_until": ("REAL NOT NULL DEFAULT 0", 0.0),
+    # task_id 범위가 없던 시절의 run — 옛 소유자는 무작위 id 를 썼으니 어느 값이든 겹치지 않는다
+    "epoch": ("INTEGER NOT NULL DEFAULT 0", 0),
+    "origin_iteration": ("INTEGER NOT NULL DEFAULT -1", -1),
+    "origin_attempt": ("INTEGER NOT NULL DEFAULT 0", 0),
+    # nonce 없는 옛 기록은 그 run 을 처음 다시 쓰는 소유자가 채운다 (upsert)
+    "nonce": ("TEXT NOT NULL DEFAULT ''", ""),
 }
 """첫 스키마 이후 더해진 컬럼 — 이름 → (선언, 그 기본값). `_migrate` 가 옛 DB 에 선언을 채우고,
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
@@ -113,6 +123,25 @@ class RunRecord:
     lease_until: float = 0.0
     """소유자의 임대 만료 시각 (epoch 초) — 소유자가 ``renew`` 로 미룬다. 이 시각이 지난 ``running``
     run 은 소유자가 죽은 것으로 보고 다른 프로세스가 ``claim`` 으로 가져갈 수 있다."""
+    epoch: int = 0
+    """끝난 run 을 다시 연 횟수 — 저장소가 센다 (``reopen`` 이 끝난 run 을 가져갈 때만 오른다, 쓰는
+    쪽이 준 값은 처음 기록 뒤 무시한다). 노드 task_id 의 범위에 든다 (#743): 오르지 않으면 재개가
+    agentd 완료 캐시의 영구 실패를 그 자리에서 돌려받는다. 임대 만료로 가져간 재개는 올리지 않는다 —
+    죽은 소유자가 보낸 실행에 합류해야 한다."""
+    origin_iteration: int = -1
+    """service: 지금 (또는 마지막으로) 시작한 iteration 의 입력이 나온 iteration — 첫 입력은 시작
+    회차 − 1. 소유자가 iteration 을 시작하기 **전에** 쓴다 (#743)."""
+    origin_attempt: int = 0
+    """service: 같은 입력으로 다시 돈 횟수 (실패 뒤 재시도마다 +1). ``origin_iteration`` 과
+    함께 노드 task_id 의 범위다 — 임대 만료로 가져간 재개는 이 둘을 그대로 써서 죽은 소유자와
+    같은 id 가 된다."""
+    nonce: str = ""
+    """run 기록을 처음 만들 때 정한 무작위 값 — 노드 task_id 의 범위다 (#743).
+
+    저장소가 초기화돼 같은 run id 를 다시 쓰는 run 이 앞선 run 의 agentd 완료 결과에 합류하지
+    않게 한다. 한 번 정해지면 바뀌지 않는다: 갱신은 빈 값 (옛 기록) 만 채운다 — 소유자만 갱신할
+    수 있으므로 claim · reopen 을 이긴 쪽 하나가 채운다. 재개는 기록의 값을 읽어 죽은 소유자와 같은
+    id 를 낸다."""
 
     def __post_init__(self) -> None:
         # 스냅샷은 권한 판정의 근거다 — 넘겨준 dict 나 읽어 간 값을 바꿔 run space 가 늘면 안 된다
@@ -263,6 +292,8 @@ class InMemoryRunStore:
                 # 소유자 없는 기록만 처음 온 소유자가 넘겨받는다 — 그 뒤는 claim · reopen 만
                 "owner": owner,
                 "lease_until": lease_until,
+                "epoch": existing.epoch if existing is not None else record.epoch,
+                "nonce": (existing.nonce if existing is not None else "") or record.nonce,
                 "updated_at": _now(),
             }
         )
@@ -298,6 +329,8 @@ class InMemoryRunStore:
                 # 앞선 drain 요청은 끝난 (또는 죽은) 구동의 것이다 — 이어받으면 재개가 곧바로 멈춘다
                 "drain": False,
                 "transitions": existing.transitions + (existing.status != "running"),
+                # 끝난 run 을 다시 열 때만 — 죽은 소유자의 run 은 같은 task_id 로 잇는다 (#743)
+                "epoch": existing.epoch + (not existing.live),
                 "owner": owner,
                 "lease_until": lease_until,
                 "updated_at": _now(),
@@ -388,14 +421,20 @@ class SqliteRunStore:
                     """
                 INSERT INTO runs (run_id, graph, mode, status, iteration,
                                   failure_streak, drain, updated_at, model_overrides,
-                                  memory_spaces, agents, transitions, owner, lease_until)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                                  memory_spaces, agents, transitions, owner, lease_until,
+                                  epoch, origin_iteration, origin_attempt, nonce)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     -- 오른쪽은 갱신 전 행을 읽는다 — status 가 바뀐 갱신만 센다
                     transitions = runs.transitions + (runs.status <> excluded.status),
                     status = excluded.status,
                     iteration = excluded.iteration,
                     failure_streak = excluded.failure_streak,
+                    -- epoch 는 갱신하지 않는다 — reopen 만 올린다 (#743)
+                    origin_iteration = excluded.origin_iteration,
+                    origin_attempt = excluded.origin_attempt,
+                    -- nonce 는 처음 정해진 뒤 바뀌지 않는다 — 옛 기록 (빈 값) 만 채운다
+                    nonce = CASE WHEN runs.nonce = '' THEN excluded.nonce ELSE runs.nonce END,
                     -- 구동 프로세스의 갱신이 다른 프로세스의 drain 요청을
                     -- 덮어쓰면 그 요청은 영원히 전달되지 않는다
                     drain = MAX(runs.drain, excluded.drain),
@@ -429,8 +468,9 @@ class SqliteRunStore:
                     """
                 INSERT INTO runs (run_id, graph, mode, status, iteration,
                                   failure_streak, drain, updated_at, model_overrides,
-                                  memory_spaces, agents, transitions, owner, lease_until)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
+                                  memory_spaces, agents, transitions, owner, lease_until,
+                                  epoch, origin_iteration, origin_attempt, nonce)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO NOTHING
                 """,
                     _row(record),
@@ -457,17 +497,20 @@ class SqliteRunStore:
     def reopen(self, run_id: str, owner: str, lease_until: float, *, now: float) -> bool:
         """mission 을 가져온다 — 조건과 쓰기가 한 UPDATE 라 프로세스 사이에도 원자적."""
         live = sorted(LIVE_STATUSES)
+        marks = ", ".join("?" for _ in live)
         try:
             with self._lock:
                 cursor = self._conn.execute(
                     f"""
                 UPDATE runs SET transitions = transitions + (status <> 'running'),
+                                -- 오른쪽은 갱신 전 행 — 끝난 run 을 다시 열 때만 오른다 (#743)
+                                epoch = epoch + (status NOT IN ({marks})),
                                 status = 'running', drain = 0,
                                 owner = ?, lease_until = ?, updated_at = ?
                 WHERE run_id = ? AND mode = 'mission'
-                    AND (status NOT IN ({", ".join("?" for _ in live)}) OR lease_until <= ?)
+                    AND (status NOT IN ({marks}) OR lease_until <= ?)
                 """,  # noqa: S608 — 자리표시자 개수만 만든다, 값은 바인딩
-                    (owner, lease_until, _now(), run_id, *live, now),
+                    (*live, owner, lease_until, _now(), run_id, *live, now),
                 )
         except sqlite3.Error as err:
             raise _storage_error("run could not be reopened", run_id=run_id) from err
@@ -576,6 +619,10 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
         json.dumps(list(record.agents)),
         record.owner,
         record.lease_until,
+        record.epoch,
+        record.origin_iteration,
+        record.origin_attempt,
+        record.nonce,
     )
 
 
@@ -601,6 +648,10 @@ def _record(row: sqlite3.Row) -> RunRecord:
         transitions=column("transitions"),
         owner=column("owner"),
         lease_until=column("lease_until"),
+        epoch=column("epoch"),
+        origin_iteration=column("origin_iteration"),
+        origin_attempt=column("origin_attempt"),
+        nonce=column("nonce"),
     )
 
 
