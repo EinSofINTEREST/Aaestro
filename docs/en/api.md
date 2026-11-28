@@ -1724,7 +1724,12 @@ With or without a registry, an agent's A2A port answers two things only: the age
   callee — `[a2a:A2A_004] a2a call not admitted by planner`, or `[network:ACC_002] …` when the
   registry could not be reached. The caller name in the request headers is an unverified claim, so
   it appears in neither the answer nor the logs, and the refusal is not logged at ERROR — except `misconfigured`, where the registry rejected the
-  callee's own credential, which needs an operator and stays at ERROR (#744).
+  callee's own credential, which needs an operator: it is logged at ERROR once when the state turns
+  bad (again after the registry freshly admits a later call — a cached
+  decision does not count) and only counted after that (#744, #773). A caller that
+  passed the credential check is still refused before a task is created when its body is malformed
+  (`[validation:VAL_001]` / `[validation:VAL_002]`) or its delegation chain is too deep
+  (`[a2a:A2A_005]`) — the same `-32004` answer, counted as `malformed` / `too_deep` (#773).
 - **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`). The cap is checked before the caller
   is: a larger declared `Content-Length` is refused without reading the body, and a body without one
   is refused as soon as what was read passes the cap. The answer is `-32600` ("request body too
@@ -1754,7 +1759,7 @@ With or without a registry, an agent's A2A port answers two things only: the age
 - **Refusals are counted on the callee.** `aaestro_a2a_refusals_total{callee, reason}` counts the
   requests the callee turned away — `no_credential`, `denied`, `unreachable`
   (the registry could not be reached — the caller gets a retryable `ACC_002`, not `A2A_004`), `misconfigured`
-  (the registry rejected the callee's own credential — an operator fix, logged at ERROR), `malformed` (an over-long ticket counts here too), `too_deep`, `unsupported`. Requests the SDK
+  (the registry rejected the callee's own credential — an operator fix, logged at ERROR once per state change), `malformed` (an over-long ticket counts here too), `too_deep`, `unsupported`. Requests the SDK
   rejects with a JSON-RPC error code are counted too (#724): unparseable JSON, a request that is
   not JSON-RPC, invalid params and a wrong `A2A-Version` as `malformed`, an unknown method as
   `unsupported`. They are counted by the response code, so the same codes raised by the SDK after
