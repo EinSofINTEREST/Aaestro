@@ -11,10 +11,17 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import AgentManifest, agent_volume_name
+from aaestro.core.manifest import (
+    ARTIFACT_VOLUME_NAME,
+    AgentManifest,
+    agent_volume_name,
+    group_artifact_volume_name,
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
+
+    from aaestro.core.manifest import GroupManifest
 
 DEFAULT_NETWORK: Final = "aaestro-net"
 DEFAULT_CONTROL_PORT: Final = 8080
@@ -43,6 +50,13 @@ DEPLOYMENT_LABEL: Final = "aaestro.deployment"
 """컨테이너를 세운 배포의 id — 재부착이 기록 없이 남은 컨테이너의 주인을 가른다 (#676)."""
 A2A_PORT_LABEL: Final = "aaestro.a2a_port"
 """컨테이너가 쥔 A2A 포트 — 기록에 포트가 없어도 재부착이 할당기에 예약한다 (#676)."""
+
+ARTIFACT_ROOT_PATH: Final = "/artifacts"
+"""artifact 저장 루트 — 스코프 종류마다 볼륨이 `ROOT/<local|group|global>` 에 따로 걸린다."""
+# 아래 둘은 agentd.__main__ 의 계약과 같은 값이어야 한다 — runtime 이 agentd 를
+# import 하지 않도록 다시 적고, 단위 테스트가 두 쪽의 드리프트를 막는다
+ARTIFACT_ROOT_ENV: Final = "AAESTRO_ARTIFACT_ROOT"
+ARTIFACT_QUOTA_ENV: Final = "AAESTRO_ARTIFACT_QUOTAS"
 
 A2A_HOST_ENV: Final = "AAESTRO_A2A_ADVERTISED_HOST"
 # 아래 셋은 agentd.a2a_server 의 계약과 같은 값이어야 한다 — runtime 이 agentd 를
@@ -254,7 +268,8 @@ def build_container_spec(
             "read_only": volume.read_only,
         }
         for volume in runtime.volumes
-    ) + tuple(dict(mount) for mount in mounts)
+    ) + (*(dict(mount) for mount in mounts), *artifact_mounts(manifest))
+    resolved_env[ARTIFACT_ROOT_ENV] = ARTIFACT_ROOT_PATH
 
     return ContainerSpec(
         name=container_name(manifest.name, replica),
@@ -276,6 +291,46 @@ def build_container_spec(
         labels=labels,
         extra_networks=tuple(extra_networks),
     )
+
+
+def artifact_mounts(manifest: AgentManifest) -> tuple[dict[str, Any], ...]:
+    """artifact 스코프 볼륨 — local 과 소속 group 은 rw, global 은 ro (01 Scoped Resources).
+
+    마운트 지점은 스코프 이름이 아니라 종류 (`/artifacts/local|group|global`) 다 — base 이미지가 그
+    디렉토리를 uid 1000 소유로 만들어 두어야 새 볼륨이 그 소유권을 물려받아 에이전트가 쓸 수 있다.
+    agentd 의 `ScopedArtifacts` 가 쓰기를 local · group 으로만 허용하지만 그것은 컨테이너 안의
+    검사다 — global 은 마운트가 읽기 전용이라 컨테이너 밖에서 강제된다. group 볼륨은 같은 그룹의
+    멤버만 건다 (소속이 곧 접근 경계, 02 Volumes 의 공유 금지 예외).
+
+    볼륨 이름은 선언 볼륨 (`aaestro-<agent>.<name>`) 과 겹칠 수 없다: group · global 은 `aaestro.`
+    로 시작해 (선언 볼륨은 `aaestro-`) 어떤 선언과도 다르고, local 은 매니페스트가 `artifacts` 라는
+    볼륨 이름을 쓸 수 없다 (`VolumeSpec`).
+    """
+    mounts = [
+        (agent_volume_name(manifest.name, ARTIFACT_VOLUME_NAME), "local", False),
+        (f"aaestro.global.{ARTIFACT_VOLUME_NAME}", "global", True),
+    ]
+    group = manifest.metadata.group
+    if group:
+        mounts.insert(1, (group_artifact_volume_name(group), "group", False))
+    return tuple(
+        {"name": volume, "mount_path": f"{ARTIFACT_ROOT_PATH}/{scope}", "read_only": read_only}
+        for volume, scope, read_only in mounts
+    )
+
+
+def artifact_quota_env(
+    manifest: AgentManifest, groups: Callable[[str], GroupManifest | None]
+) -> str | None:
+    """`AAESTRO_ARTIFACT_QUOTAS` 값 — 그룹 quota 를 선언했을 때만 싣는다 (없으면 상한 없음).
+
+    컨테이너는 `groups/*.yaml` 을 볼 수 없다 — 읽는 쪽이 바이트 값만 넘긴다. local 은 manifest 에
+    quota 선언이 없고 global 은 읽기 전용이라 (쓰는 곳이 없다) 싣지 않는다.
+    """
+    group = manifest.metadata.group
+    declared = groups(group) if group else None
+    limit = None if declared is None else declared.spec.artifacts.quota_bytes
+    return None if limit is None else f"group={limit}"
 
 
 def container_name(agent: str, replica: int = 0) -> str:

@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
 
-from aaestro.access.model import Mode
+from aaestro.access.model import Mode, ResourceKind
 from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import (
@@ -292,15 +292,19 @@ LEGACY_PROVIDER_HOSTS = {
 ``egress`` 부여로 모델 키를 쓰게 되는 것이 #399 의 결함이다."""
 
 
-def decision_target(provider: str) -> str:
-    """결정 provider 호출의 판정 대상 — ``{provider}.decision.invalid`` (#595).
+def legacy_egress_target(kind: ResourceKind, target: str) -> str | None:
+    """The ``egress`` target that decided ``kind``/``target`` before it got its own kind.
 
-    모델 API 와 같이 upstream 주소가 아니라 논리 이름으로 판정한다 — 운영자가 회수하는 것은
-    "그 결정 provider" 다. provider 는 설정 ``decision.providers`` 의 이름이고, 레지스트리는 설정을
-    읽지 않으므로 매니페스트의 ``spec.decision.provider`` 만으로 정해지는 이름이어야 한다.
-    ``.invalid`` 라 CONNECT 목적지로는 풀리지 않는다.
+    옛 운영자 회수를 잇는 데만 쓴다 (``registry._legacy_revocation``) — 부여는 잇지 않는다.
+
+    - ``model`` (#399): ``LEGACY_PROVIDER_HOSTS``
+    - ``decision`` (#740): ``{provider}.decision.invalid`` — #595 가 결정 종단을 판정하던 이름
     """
-    return f"{provider}.decision.invalid"
+    if kind is ResourceKind.MODEL:
+        return LEGACY_PROVIDER_HOSTS.get(target)
+    if kind is ResourceKind.DECISION:
+        return f"{target}.decision.invalid"
+    return None
 
 
 def egress_target(host: str, port: int = HTTPS_PORT) -> str:
@@ -319,10 +323,10 @@ class EgressBaseline:
     """Declared egress destinations.
 
     - 매니페스트 ``runtime.egress``
-    - 결정 provider 의 논리 이름 (``spec.decision.provider`` — ``decision_target``)
     - external MCP 서버 ``url`` 의 호스트
 
-    모델 provider 는 여기 없다 — 모델 API 종단은 ``model`` 판정이다 (``ModelBaseline``, #399).
+    모델 · 결정 provider 는 여기 없다 — 그 종단은 ``model`` · ``decision`` 판정이다
+    (``ModelBaseline`` #399, ``DecisionBaseline`` #740).
 
     선언을 요청마다 읽는다 — 목적지 추가·삭제가 재시작 없이 다음 판정에 반영된다.
     """
@@ -347,8 +351,6 @@ class EgressBaseline:
     @staticmethod
     def declared(manifest: AgentManifest) -> frozenset[str]:
         targets = {_declared_target(entry) for entry in manifest.spec.runtime.egress}
-        if manifest.spec.decision is not None:
-            targets.add(decision_target(manifest.spec.decision.provider))
         for server in manifest.spec.mcp.servers:
             target = url_target(server.url) if server.url is not None else None
             if target is not None:
@@ -380,6 +382,22 @@ class ModelBaseline:
     def declared(manifest: AgentManifest) -> frozenset[str]:
         # fallback provider 도 선언이다 — 빠지면 전환한 호출을 프록시가 거부한다
         return manifest.spec.model.providers() & MODEL_PROVIDERS
+
+
+@dataclass(frozen=True)
+class DecisionBaseline(ModelBaseline):
+    """Declared decision provider — ``spec.decision.provider`` only (#740).
+
+    ``ModelBaseline`` 과 판정 규칙이 같고 선언을 읽는 자리만 다르다. 대상은 설정
+    ``decision.providers`` 의 이름이다 — 레지스트리는 설정을 읽지 않으므로 매니페스트만으로
+    정해진다.
+    ``runtime.egress`` 는 보지 않는다 — ``<provider>.decision.invalid`` 를 적어도 열리지 않는다.
+    """
+
+    @staticmethod
+    def declared(manifest: AgentManifest) -> frozenset[str]:
+        decision = manifest.spec.decision
+        return frozenset() if decision is None else frozenset({decision.provider})
 
 
 def url_target(url: str) -> str | None:
@@ -453,13 +471,14 @@ __all__ = [
     "RUN_SPACE_ID",
     "SPACE_ID",
     "A2ABaseline",
+    "DecisionBaseline",
     "EgressBaseline",
     "McpToolBaseline",
     "ModelBaseline",
     "MemoryBaseline",
     "RunParticipation",
     "RunRecords",
-    "decision_target",
     "egress_target",
+    "legacy_egress_target",
     "url_target",
 ]

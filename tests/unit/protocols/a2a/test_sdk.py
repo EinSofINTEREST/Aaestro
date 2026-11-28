@@ -475,6 +475,22 @@ def test_a_peer_refusal_text_becomes_the_cause():
     assert str(error.__cause__) == "request must name a goal"
 
 
+def test_a_callee_that_could_not_decide_reaches_the_caller_as_retryable_acc_002():
+    """피호출자의 판정 불가 (ACC_002) 는 거부로 뭉개지 않고 재시도 가능한 코드로 산다 (#728)."""
+    from a2a.utils.errors import A2AError
+
+    from aaestro.core.errors import NETWORK_RETRY
+    from aaestro.protocols.a2a.errors import undecidable
+
+    transport = SdkPeerTransport(agent=CALLER, addresses={CALLEE: BASE_URL})
+    sent = undecidable(CALLER, CALLEE)
+
+    error = transport._refusal(CALLEE, A2AError(message=str(sent)))
+
+    assert (error.code, error.retryable) == (ErrorCode.ACC_002, True)
+    assert NETWORK_RETRY.should_retry(error)
+
+
 class _CutOffTransport(SdkPeerTransport):
     """피호출자가 시작했다고 알리고 종결 상태 없이 스트림이 끊기는 SDK 클라이언트 대역."""
 

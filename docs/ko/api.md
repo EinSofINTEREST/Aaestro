@@ -564,9 +564,49 @@ control plane 을 멈출 때도 진행 중인 해체가 끝나기를 기다린 �
 에이전트 `a-b` 의 `work` 가 겹치지 않는다. 한 에이전트의 레플리카는 그 볼륨을 함께 쓴다. 합친 이름이
 Docker 상한 255자를 넘는 선언은 검증에서 거절된다 (`VAL_002` — 메시지는 이름이 아니라 위치를 말한다).
 
-`mount_path` 가 runtime 이 소유한 경로 (`/app` 과 그 아래 선언 · 모듈 마운트, tmpfs `/tmp` · `/workspace`) 와
-같거나 · 그 상위이거나 · 그 하위이면 배포가 `VAL_002` 로 거절한다 (`details` 는 필드와 runtime 경로의 종류를
-말한다). tmpfs 의 하위는 허용한다 (`/tmp/.claude`).
+`mount_path` 가 runtime 이 소유한 경로 (`/app` 과 그 아래 선언 · 모듈 마운트, `/artifacts` 스코프 마운트,
+tmpfs `/tmp` · `/workspace`) 와 같거나 · 그 상위이거나 · 그 하위이면 배포가 `VAL_002` 로 거절한다
+(`details` 는 필드와 runtime 경로의 종류를 말한다). tmpfs 의 하위는 허용한다 (`/tmp/.claude`).
+
+### Artifact 스코프 볼륨
+
+선언한 볼륨과 별개로, runtime 은 에이전트가 닿을 수 있는 artifact 스코프 (01 Scoped Resources) 를
+고정 디렉토리에 마운트하고 `AAESTRO_ARTIFACT_ROOT=/artifacts` 를 넣는다:
+
+| 스코프 | 볼륨 | 마운트 | 모드 |
+|---|---|---|---|
+| local | `aaestro-<agent>.artifacts` | `/artifacts/local` | `rw` |
+| group (멤버만) | `aaestro.group.<group>.artifacts` | `/artifacts/group` | `rw` — 그룹 멤버가 함께 쓴다 |
+| global | `aaestro.global.artifacts` | `/artifacts/global` | `ro` — 컨테이너 밖에서 강제된다 |
+
+마운트 지점은 스코프 이름이 아니라 **종류**다: base 이미지가 `/artifacts/local` · `/artifacts/group` ·
+`/artifacts/global` 을 uid 1000 소유로 만들어 두고, 새 named volume 이 그 소유권을 물려받는다 — 없으면
+새 볼륨은 root 소유라 에이전트가 쓰지 못한다. agentd 의 참조 형식 `artifact://<에이전트|그룹|global>/<key>`
+은 그대로이고 파일은 한 디렉토리 아래에 놓인다 (`/artifacts/local/<agent>/<key>`). 이 변경을 받은 뒤에는
+base 이미지를 다시 굽는다 (`make build`) — 옛 이미지에는 그 디렉토리가 없다. **재료 스토어로 구운 커스텀 에이전트 이미지도 다시 굽는다**
+(`aaestro agent-build`): 옛 base 위에 구운 이미지는 빌드 기록 검사 (`RT_012`) 를 통과하지만 새 볼륨이 root
+소유라 첫 `put` 이 `STOR_003` 로 실패한다. agentd 는 기동 때 쓰기 가능 스코프를 한 번 확인하고, 실패하면
+WARN `artifact scope not writable` (`agent`, `scope`) 을 남기고 health 를 `degraded` 로 보고한다 (기동은
+막지 않는다 — artifact 를 안 쓰는 에이전트까지 죽이지 않는다).
+
+에이전트 이름은 자기 그룹 이름 및 `global` 과 달라야 한다 (`VAL_002` — 필드 위치만 말하고 값은 싣지 않는다):
+참조 `artifact://<이름>/<key>` 는 스코프의 **이름**만 싣고 local → group → global 순으로 맞추므로, 이름이
+같으면 group · global 산출물의 참조가 local 로 읽힌다. 참조 형식은 노드 간 전달 계약이라 바꾸지 않는다.
+
+group · global 은 "에이전트 간 볼륨 공유 금지" 의 예외다: 소속이 접근 경계이고 비멤버는 group 볼륨을
+받지 않는다. 이름은 선언 볼륨 (`aaestro-<agent>.<name>`) 과 겹칠 수 없다: group · global 은 `aaestro.` 로
+시작하고, 매니페스트는 `artifacts` 라는 볼륨을 선언할 수 없다 (`VAL_002` — local 볼륨 이름이다).
+컨테이너가 `groups/*.yaml` 에서 읽을 수 없는 quota 는
+`AAESTRO_ARTIFACT_QUOTAS=group=<바이트>` 로 넘긴다 — 그룹이 `spec.artifacts.quota` 를 선언했을 때만 싣는다
+(선언이 없으면 키도 없다. local 은 선언 필드가 없고 global 은 읽기 전용이라 싣지 않는다).
+**quota 는 agentd 안의 쓰기 검사이지 볼륨의 디스크 상한이 아니다** — 컨테이너 안 코드가 볼륨에 직접 쓰면
+넘을 수 있다 (01 Access Control: 통제받는 컨테이너 안의 검사는 강제가 아니다). global 스코프를 미리
+채우려면 볼륨 `aaestro.global.artifacts` 를 만들어 그 안의 `global/` 디렉토리 아래에 파일을 복사한다 —
+선언 볼륨의 미리 채우기와 같은 방식이다 (위 참고).
+artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는다: 에이전트 · 그룹 이름이 길어
+`aaestro-<agent>.artifacts` · `aaestro.group.<group>.artifacts` 가 넘으면 배포 검증이 거절한다 (`VAL_002`). quota 잠금 (`.quota.lock`) 은 group 디렉토리의 `flock` 이고
+볼륨을 함께 쓰는 컨테이너 사이에서도 유효하다. 기동 · 재시작 · 재부착이 같은 스펙 빌더를 지난다. 이 마운트가
+생기기 전에 뜬 컨테이너는 재부착 대조 (`Mounts`) 에서 걸려 배포가 `lost` 가 된다 — 다시 배포한다.
 
 - **미리 채우는 볼륨은 마운트되는 이름으로 채운다.** 없는 이름 있는 볼륨은 Docker 가 기동 때 빈 채로
   만들고, 빈 볼륨을 `read_only` 로 붙이면 에이전트 안에서 에러 없이 실패한다. 참조 에이전트
@@ -654,8 +694,8 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
   제출하는 것이 맞다. 가져온 뒤 재개가 실패하면 임대를 놓는다 — 다음 시도가 30초를 기다리지 않는다.
   임대가 생기기 전에 기록된 run 은 임대가 없어 만료로 본다 — **업그레이드 중에는 옛 프로세스를 모두
   멈춘 뒤 resume 한다**. 아니면 옛 프로세스가 아직 구동하는 run 을 그 밑에서 가져간다. 이미 기록이
-  있는 run id 로 service run 을 시작하면 — 다른 프로세스가 소유했든, 소유자가 없든 (mission, 임대 이전의
-  run) — 곧바로 멈추거나 기록을 넘겨받는 run 이 아니라 `409` (`GRAPH_006`) 다. run 을 넘겨받는 것은
+  있는 run id 로 service run 을 시작하면 — 다른 프로세스가 소유했든 (mission · service run), 소유자가 없든 (임대
+  이전의 run) — 곧바로 멈추거나 기록을 넘겨받는 run 이 아니라 `409` (`GRAPH_006`) 다. run 을 넘겨받는 것은
   재개뿐이다.
   한 회차가 두 번 돌지 않는다는 보장은 **fencing 이 아니라 시간 여유** 다 — checkpoint 쓰기에는
   소유자 확인이 없다. 갱신하지 못하는 소유자는 자기가 쓴 만료 시각보다 갱신 주기 (10초) **먼저**
@@ -665,9 +705,17 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
   막는다 — 잠긴 SQLite 파일은 최대 5초 기다린다) + 그 밖의 루프 정지가 그 10초보다 작은 동안
   성립한다 — 그 밖에서는 한 회차가 두 번 돌 수 있다. 이렇게 스스로 멈춘 run 은 누군가 재개하기 전까지
   `running` 으로 보인다 (API · UI · run space 접근 · 메트릭).
-- **mission run** 은 마지막 checkpoint 에서 이어가며 **상태 가드가 없다** — 무엇을 이어갈지는
-  checkpointer 가 정한다. 이미 완주한 run 을 재개하면 그 checkpoint 부터 다시 구동된다.
-  영속 checkpointer 가 없으면 이어갈 지점 자체가 없다 (`STOR_002`).
+- **mission run** 은 마지막 checkpoint 부터 이어가며 service run 과 **같은 임대** 를 쓴다: mission 을 제출하거나
+  재개한 프로세스가 소유자로 기록되고, 구동하는 동안 임대를 미루며, run 이 끝나면 놓는다. 재개는 run 이
+  끝났거나, `running` · `draining` 이어도 소유자의 임대가 만료됐으면 (소유자가 죽었다) 가져온다 — 조건부
+  갱신 한 번이라 같은 run 을 두 재개 (control plane 둘, 또는 control plane 과 CLI) 가 동시에 시도해도 하나만
+  이기고 이긴 쪽만 구동한다. run id 는 그대로다. 임대가 살아 있는 run 은 (이 프로세스의 것이라도) `409`
+  (`GRAPH_006`) 다. mission 에 임대가 생기기 전에 기록된 run 은 소유자가 없어 만료로 보므로, 업그레이드로
+  고아가 된 run 을 재개할 수 있다 — 옛 프로세스를 먼저 모두 멈춘다. 무엇을 이어갈지는 checkpointer 가
+  정하므로 이미 완주한 run 을 재개하면 그 checkpoint 부터 다시 구동된다. 임대를 잃은 소유자는 run 을
+  멈추고 기록을 다음 소유자를 위해 `running` 으로 남긴다 — service run 과 같은 시간 여유의 전제가
+  붙는다. 접근할 수 있는 checkpoint 가 없으면 이어갈 지점 자체가 없다 (`STOR_002`). 프로세스 재시작 뒤
+  복구에는 영속 checkpointer 가 필요하다.
 
 `501` 은 이 control plane 에 배포 표면이 없다는 뜻이다 — run 을 읽기만 하고 구동하지 않는데
 `200` 을 주면 운영자가 재개됐다고 믿는다.
@@ -808,11 +856,13 @@ SHA-256 해시만 저장하며, 값은 어떤 API 응답에도 실리지 않는�
 따라서 회수는 선언과 부여를 모두 이긴다. 메모리에 `mode: "rw"` 로 회수하면 쓰기만 막고 읽기는
 남는다.
 
-2단계는 강제 지점이 갖춰진 자원 종류에만 적용된다 — 지금은 다섯 모두: `memory`, `a2a`, `egress`,
-`mcp_tool`, `model`. `a2a` 의 선언은 호출자가 **지금 배포된** 그래프의 `connections` 다. 저장소에 있어도 배포되지
-않은 그래프는 아무것도 허용하지 않는다. `egress` 의 선언은 매니페스트의 `runtime.egress`, 결정 provider
-이름, external MCP 서버 호스트다. `model`(provider 이름 — `anthropic`, `openai-compat`) 의 선언은
-매니페스트 `spec.model` 의 provider (fallback 포함) 뿐이고, `runtime.egress` 는 그것을 선언하지 않는다 (#399). `mcp_tool`(`server/tool`) 의 선언은 매니페스트가 선언한 원격 서버의
+2단계는 강제 지점이 갖춰진 자원 종류에만 적용된다 — 지금은 여섯 모두: `memory`, `a2a`, `egress`,
+`mcp_tool`, `model`, `decision`. `a2a` 의 선언은 호출자가 **지금 배포된** 그래프의 `connections` 다. 저장소에 있어도 배포되지
+않은 그래프는 아무것도 허용하지 않는다. `egress` 의 선언은 매니페스트의 `runtime.egress` 와
+external MCP 서버 호스트다. `model`(provider 이름 — `anthropic`, `openai-compat`) 의 선언은
+매니페스트 `spec.model` 의 provider (fallback 포함) 뿐이고, `runtime.egress` 는 그것을 선언하지 않는다 (#399).
+`decision`(설정 `decision.providers` 의 결정 provider 이름 — `jev`) 의 선언은 매니페스트
+`spec.decision.provider` 뿐이고, `runtime.egress` 는 그것을 선언하지 않는다 (#740). `mcp_tool`(`server/tool`) 의 선언은 매니페스트가 선언한 원격 서버의
 모든 도구, `allowed_tools` 를 적었으면 그 목록이다. 종류별 선언 판정은 그것을
 쓰는 강제 지점과 함께 연결되므로, 선언과 강제가 따로 놀 수 없다. 그 전까지는 해당 종류에서 선언이
 아무것도 허용하지 않고, 부여가 없는 요청은 `decided_by: "default"` 로 `deny` 된다.
@@ -855,8 +905,8 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
   http://127.0.0.1:8700/v1/access/grants
 ```
 
-`kind` 는 `memory`, `egress`, `mcp_tool`, `a2a`, `model` 중 하나다 (`model` 은 운영자가 회수할 수
-있고, 어떤 상한에도 없으므로 권한 에이전트의 `model` 부여는 언제나 `403 ACC_003` 이다). `mode`(`ro`/`rw`)는 메모리에는 필수,
+`kind` 는 `memory`, `egress`, `mcp_tool`, `a2a`, `model`, `decision` 중 하나다 (`model` · `decision` 은 운영자가
+회수할 수 있고, 어떤 상한에도 없으므로 권한 에이전트의 두 종류 부여는 언제나 `403 ACC_003` 이다). `mode`(`ro`/`rw`)는 메모리에는 필수,
 나머지에는 없어야 한다. 종류에 맞지 않는 mode 는 회수·판정을 포함한 모든 권한 라우트에서 `400`
 (`VAL_002`) 이다. `201` 로 기록을 돌려준다:
 
@@ -1121,6 +1171,7 @@ Memory Service 는 그 space 를 조용히 뺀 채 뜨지 않고 기동에서 �
 |---|---|---|
 | CONNECT (`8080`) | `HTTPS_PROXY` 를 통한 HTTPS, 프록시 자격으로 신원 | `host[:port]` 에 대한 `egress` — `:443` 은 생략 |
 | Provider (`8081`) | `ANTHROPIC_BASE_URL` / `OPENAI_COMPAT_BASE_URL` 로 가는 모델 API 호출, 키 자리에 신원 | provider 이름(`anthropic`, `openai-compat`) 에 대한 `model` |
+| Provider (`8081`) `/decision/{name}/…` | 결정 provider 호출, `Authorization: Bearer` 에 신원 | 결정 provider 이름(`jev`) 에 대한 `decision` (#740) |
 
 프록시는 TLS 안을 보지 않는다. 모델 호출에서는 에이전트 신원을 떼고 자기가 쥔 키를 붙인 뒤 provider 의
 응답을 그대로 흘려보내므로, **에이전트 환경에는 모델 키가 없고** 모델 접근 회수에 재배포가 필요 없다.
@@ -1161,6 +1212,11 @@ Provider 리스너에서 프록시 **자신이** 판정으로 거절한 응답�
 CONNECT 터널을 열지 않는다. provider 를 선언하는 것은 `spec.model` 뿐이고 어떤 확장 상한에도 없으므로
 권한 에이전트도 모델 접근을 내주지 못한다. #399 이전에서 올리는 경우는
 [#399 이전의 모델 provider 기록](runbooks/access-control.md#399-이전의-모델-provider-기록) 참조.
+
+결정 provider 호출도 같은 규칙으로 provider 이름에 대한 `decision` 이다 (#740) — 전에는
+`<provider>.decision.invalid` 에 대한 `egress` 라 `spec.decision` 이 없는 에이전트도 `runtime.egress` 나 상한의
+`egress` 로 열 수 있었다. 선언은 `spec.decision.provider` 뿐이고 어떤 상한에도 없다. 올리는 경우는
+[#740 이전의 결정 provider 기록](runbooks/access-control.md#740-이전의-결정-provider-기록) 참조.
 
 control plane 에서 켠다:
 
@@ -1448,8 +1504,9 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
   store 에서 버린다 — 결과는 응답으로만 간다. 에이전트 안에서 취소로 끝난 실행은 `canceled` 태스크로
   답하므로 SDK 내부의 활성 태스크 레지스트리에도 남지 않는다 (#420).
 - **거절은 피호출자가 센다.** `aaestro_a2a_refusals_total{callee, reason}` 이 피호출자가
-  돌려보낸 요청을 사유별로 센다 — `no_credential`, `denied`, `unreachable` (레지스트리에 닿지 못함),
-  `malformed`, `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
+  돌려보낸 요청을 사유별로 센다 — `no_credential`, `denied`, `unreachable` (레지스트리에 닿지 못함 — 호출자는 `A2A_004` 가 아니라 재시도 가능한
+  `ACC_002` 를 받는다), `misconfigured` (레지스트리가 피호출자 자신의 자격을 거절 — 운영자가 고칠
+  설정이고 ERROR 로그), `malformed` (지나치게 긴 표도 여기서 센다), `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
   수 없는 JSON, JSON-RPC 모양이 아닌 요청, 잘못된 params, 틀린 `A2A-Version` 은 `malformed`, 없는
   메서드는 `unsupported`. 응답 코드로 세므로 검사를 지난 뒤 SDK 가 낸 같은 코드도 든다. 해석할 수 없는 본문은 SDK 에 닿기 전에 `-32700` 으로 답하고, SDK 가 이런
   거절에 요청마다 남기는 로그 (일부는 traceback 이 붙은 ERROR) 는 버린다 — 집계는 메트릭이 한다.

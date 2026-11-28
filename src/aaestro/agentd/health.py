@@ -75,6 +75,12 @@ def agent_health(executor: Any) -> HealthStatus:
     decision = getattr(executor, "decision", None)
     if decision is not None:
         components["decision"] = _decision_component(decision)
+    unwritable = tuple(getattr(getattr(executor, "artifacts", None), "unwritable", ()))
+    if unwritable:
+        names = ", ".join(scope.value for scope in unwritable)
+        components["artifacts"] = ComponentHealth(
+            state=HealthState.DEGRADED, detail=f"artifact scope not writable: {names}"
+        )
     return HealthStatus.aggregate(components)
 
 

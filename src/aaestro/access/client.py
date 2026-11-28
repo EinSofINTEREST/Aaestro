@@ -63,6 +63,11 @@ class Verdict:
     allowed: bool
     decided_by: str
     source: DecisionSource
+    rejected: bool = False
+    """레지스트리가 요청 자체를 거절했다 (401 등 — 설정 · 인증 문제).
+    ``source`` 는 도달 불가와 같은 ``UNREACHABLE`` 이지만 운영자 조치가 다르다.
+    A2A 표 확인 (``verify_ticket``) 만 채운다. 401 · 403 (자격 거절) 에만 켜진다 — 그 밖의 4xx 는
+    호출자가 고른 입력이 낳을 수 있어 판정 불가로 둔다."""
 
 
 @dataclass(frozen=True)
@@ -79,6 +84,9 @@ class _UnreachableError(Exception):
 
 class _RejectedError(Exception):
     """레지스트리가 답했지만 판정을 주지 않았다 — 설정·인증 문제다. 캐시로 버티지 않는다."""
+
+
+_CREDENTIAL_REFUSED = frozenset({401, 403})
 
 
 def _classify(err: Exception) -> type[Exception]:
@@ -211,8 +219,19 @@ class AccessClient:
     async def verify_ticket(self, ticket: str) -> Verdict:
         """Decide an inbound A2A call — the bearer is the callee's own identity (#281)."""
 
+        rejected = False
+
         async def fetch() -> tuple[Any, int, float | None]:
-            body = await self._post("/v1/access/a2a/verify", {"ticket": ticket})
+            nonlocal rejected
+            try:
+                body = await self._post("/v1/access/a2a/verify", {"ticket": ticket})
+            except _RejectedError as err:
+                cause = err.__cause__
+                rejected = (
+                    isinstance(cause, httpx.HTTPStatusError)
+                    and cause.response.status_code in _CREDENTIAL_REFUSED
+                )
+                raise
             answer = (body["agent"], body["decision"] == "allow", body["decided_by"])
             return answer, int(body["version"]), body.get("valid_until")
 
@@ -225,7 +244,7 @@ class AccessClient:
             allowed=lambda value: value[1],
         )
         if answer is None:
-            verdict = Verdict(None, False, "unreachable", source)
+            verdict = Verdict(None, False, "unreachable", source, rejected)
         else:
             verdict = Verdict(answer[0], answer[1], answer[2], source)
         self._count(ResourceKind.A2A, verdict)

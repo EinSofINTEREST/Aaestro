@@ -6,7 +6,7 @@
 
 판정은 ``model`` 자원의 **provider 이름**(``anthropic``)이다 (#399): 운영자가 회수하는 것은
 "그 provider 의 모델 API" 이지 그 배치의 upstream 주소가 아니고, ``egress`` (CONNECT 목적지) 와
-판정 공간이 갈려 있다. 결정 provider 는 ``egress`` 의 논리 이름으로 판정한다 (#595).
+판정 공간이 갈려 있다. 결정 provider 는 ``decision`` 자원의 provider 이름으로 판정한다 (#740).
 """
 
 from __future__ import annotations
@@ -97,7 +97,7 @@ class Upstream:
 
     Attributes:
         base_url: provider 주소 (예: ``https://api.anthropic.com``).
-        target: 판정 대상 이름 — 모델은 provider 이름, 결정 provider 는 ``decision_target``.
+        target: 판정 대상 이름 — 모델은 provider 이름, 결정 provider 는 설정의 provider 이름.
         api_key: 프록시만 쥐는 키.
         key_header: 키를 싣는 헤더.
         key_scheme: 키 앞에 붙는 인증 스킴 (``Bearer``) — 비우면 키만 싣는다.
@@ -111,7 +111,7 @@ class Upstream:
     key_scheme: str = ""
     request_headers: frozenset[str] = COMMON_REQUEST_HEADERS
     resource: ResourceKind = ResourceKind.MODEL
-    """판정 자원 종류 — 모델 API 는 ``model``, 결정 provider 는 ``egress`` (#595)."""
+    """판정 자원 종류 — 모델 API 는 ``model``, 결정 provider 는 ``decision`` (#740)."""
     endpoints: frozenset[tuple[str, str]] = frozenset()
     """키를 붙여 보내도 되는 ``(METHOD, path)`` — 모델 API 만. 여기 없는 경로는 보내지 않는다.
 

@@ -88,7 +88,10 @@ spec:
      세므로 guard 를 지난 뒤 SDK 가 낸 같은 코드도 든다) 을 함께 센다 (#724). 해석할 수 없는 본문은 SDK 에 넘기지 않고 앱이 `-32700` 으로 답하며, SDK 가 이런 거절에
      요청마다 남기는 로그 (ERROR · traceback 포함) 는 버린다 — 집계는 메트릭이 한다. SDK 의 내부
      오류 ERROR 는 그대로다. 호출자 이름은 라벨이 아니고 거절 로그의 `a2a_caller` 도 아니다 (확인되지 않은
-     주장이다). 카드 둘 (Control `/v1/card` ·
+     주장이다). 레지스트리에 닿지 못해 판정하지 못한 호출 (`unreachable`) 은 거부
+     (`A2A_004`) 가 아니라 `ACC_002` (network, retryable) 로 돌려보내고 호출자가 그 코드를 그대로 살린다 —
+     레지스트리가 피호출자 자신의 자격을 거절한 경우 (`misconfigured`) 는 도달 불가와 따로 세고 ERROR 로 남긴다.
+     카드 둘 (Control `/v1/card` ·
      A2A well-known) 은 push 를 광고하지 않는다 — push 설정 요청을 전부 거절하므로
 2. **Discovery**: 에이전트는 peer 의 주소를 직접 알지 못한다 —
    `AgentContext.peers` 로 주입된 (allowlist 기반) 목록만 조회 가능
@@ -273,7 +276,7 @@ Network). 외부로 나가는 호출은 전부 **egress proxy** 를 거치고, �
 | 대상 | 프록시 동작 | 판정 단위 |
 |---|---|---|
 | 모델 API | base URL 로 **종단** — 에이전트는 프록시를 provider 로 부른다 | 요청 — provider 이름 (`model`, #399 — `egress` 와 다른 판정 공간이라 `runtime.egress` 의 호스트가 종단을 열지 않고, provider 선언이 같은 호스트의 CONNECT 를 열지 않는다), 자격증명 주입 |
-| 결정 모델 API | **HTTPS** base URL 로 종단 — 모델 API 와 같은 규칙 ([01](01-architecture.md) Decision Models). HTTP 는 명시된 private 목적지와 명시적 plaintext opt-in(테스트 대역·내부망)에서만 — 둘 다 있어야 하고 루프백도 예외가 아니다 (#595) | 요청 — 논리 이름 `<provider>.decision.invalid` (`egress`), 자격증명 주입 |
+| 결정 모델 API | **HTTPS** base URL 로 종단 — 모델 API 와 같은 규칙 ([01](01-architecture.md) Decision Models). HTTP 는 명시된 private 목적지와 명시적 plaintext opt-in(테스트 대역·내부망)에서만 — 둘 다 있어야 하고 루프백도 예외가 아니다 (#595) | 요청 — 결정 provider 이름 (`decision`, #740 — `model` 과 같은 규칙: 선언은 `spec.decision.provider` 뿐, `runtime.egress` · 확장 상한으로 열리지 않는다), 자격증명 주입 |
 | 원격 MCP (sidecar / external) | base URL 로 **종단** | **도구 이름** (`mcp_tool`), 자격증명 주입 |
 | 그 밖의 외부 HTTPS | CONNECT 터널 | 목적지 호스트 (`egress`) |
 
@@ -332,7 +335,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | A2A 호출 깊이 초과 | `a2a` | `A2A_005` | 아니오 |
 | A2A 본문 필수 필드 누락 (callee 측 거절) | `validation` | `VAL_001` | 아니오 |
 | A2A 본문 · 식별자 형식 오류 (callee 측 거절) | `validation` | `VAL_002` | 아니오 |
-| 이그레스 목적지·원격 MCP 도구·모델 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
+| 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
 
 ## Version Pinning

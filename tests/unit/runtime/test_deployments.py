@@ -950,7 +950,9 @@ async def test_declarations_are_mounted_read_only_into_the_base_image(workspace,
     assert volumes[promptsets] == {"bind": "/app/modules/promptsets", "mode": "ro"}
     # 없는 모듈 루트는 걸지 않는다 — Docker 가 root 소유 디렉토리를 만들어 버린다
     assert not any(v["bind"].endswith("/memorysets") for v in volumes.values())
-    assert all(v["mode"] == "ro" for v in volumes.values())
+    # artifact 스코프 볼륨은 선언 마운트가 아니다 — 아래는 선언 마운트만 본다
+    declared = {s: v for s, v in volumes.items() if not v["bind"].startswith("/artifacts/")}
+    assert all(v["mode"] == "ro" for v in declared.values())
     # 파일 하나를 바인드하지 않는다 — 원자적 교체가 떠 있는 컨테이너에 반영되지 않는다 (#275)
     assert not any(v["bind"].endswith(".yaml") for v in volumes.values())
     created = next(c for c in docker.created if c["name"] == "aaestro-alpha-0")
@@ -3894,3 +3896,140 @@ def test_a_decision_declaring_agent_reaches_its_provider_through_the_proxy(manag
     assert env[DECISION_URL_ENV] == "http://aaestro-egress:8081/decision/posek"
     assert (env[DECISION_KIND_ENV], env[DECISION_TIMEOUT_ENV]) == ("jev", "3.0")
     assert DECISION_URL_ENV not in provisions["beta"].env, "선언하지 않은 에이전트에는 싣지 않는다"
+
+
+# --- artifact 스코프 배선 (#719) -----------------------------------------------------
+
+
+def artifact_workspace(
+    workspace: Path, *, group_quota: str | None, global_quota: str | None
+) -> None:
+    """alpha 가 그룹 `research` 의 멤버인 단일 노드 그래프 — quota 는 선언한 것만 둔다."""
+    doc = agent_doc("alpha")
+    doc["metadata"]["group"] = "research"
+    write(workspace / "agents" / "alpha" / "manifest.yaml", doc)
+    group = {
+        "apiVersion": "aaestro/v1",
+        "kind": "Group",
+        "metadata": {"name": "research", "version": "0.1.0"},
+        "spec": {"artifacts": {"quota": group_quota} if group_quota else {}},
+    }
+    write(workspace / "groups" / "research.yaml", group)
+    if global_quota:
+        reserved = yaml.safe_load((workspace / "groups" / "global.yaml").read_text("utf-8"))
+        reserved["spec"]["artifacts"] = {"quota": global_quota}
+        write(workspace / "groups" / "global.yaml", reserved)
+    write(workspace / "graphs" / "solo.yaml", graph_doc("solo", ["alpha"]))
+
+
+def created_alpha(docker: FakeDockerClient) -> dict:
+    return next(c for c in docker.created if c["name"] == "aaestro-alpha-0")
+
+
+async def test_a_deployed_member_gets_the_artifact_volumes_and_quotas(manager, docker, workspace):
+    """#719 — 배포 경로를 지난 컨테이너가 스코프별 볼륨과 그룹 · 전역 quota 를 받는다."""
+    artifact_workspace(workspace, group_quota="5Mi", global_quota="1Gi")
+
+    await manager.deploy("solo")
+
+    created = created_alpha(docker)
+    assert created["environment"]["AAESTRO_ARTIFACT_ROOT"] == "/artifacts"
+    assert (
+        # global 은 읽기 전용이라 쓰는 곳이 없다 — 선언해도 싣지 않는다
+        created["environment"]["AAESTRO_ARTIFACT_QUOTAS"] == f"group={5 * 1024**2}"
+    )
+    artifacts = {v["bind"]: (n, v["mode"]) for n, v in created["volumes"].items()
+                 if v["bind"].startswith("/artifacts/")}  # fmt: skip
+    assert artifacts == {
+        "/artifacts/local": ("aaestro-alpha.artifacts", "rw"),
+        "/artifacts/group": ("aaestro.group.research.artifacts", "rw"),
+        "/artifacts/global": ("aaestro.global.artifacts", "ro"),
+    }
+    await manager.launcher.stop_all()
+
+
+async def test_a_scope_without_a_quota_declaration_is_left_out_of_the_env(
+    manager, docker, workspace
+):
+    artifact_workspace(workspace, group_quota=None, global_quota=None)
+
+    await manager.deploy("solo")
+
+    assert "AAESTRO_ARTIFACT_QUOTAS" not in created_alpha(docker)["environment"]
+    await manager.launcher.stop_all()
+
+
+async def test_a_restart_carries_the_artifact_wiring_again(manager, docker, workspace):
+    """재시작은 기동과 같은 빌더를 지난다 — 바뀐 그룹 선언의 quota 가 새 컨테이너에 실린다."""
+    artifact_workspace(workspace, group_quota="5Mi", global_quota=None)
+    await manager.deploy("solo")
+    artifact_workspace(workspace, group_quota="7Mi", global_quota=None)
+
+    async def no_wait(_delay: float) -> None:
+        return None
+
+    manager.launcher.restart_sleep = no_wait
+    launched = manager.launcher.launched["alpha", 0]
+    launched.lifecycle.record_health(healthy=False, threshold=1)
+    await manager.launcher._restart(launched)
+
+    restarted = [c for c in docker.created if c["name"] == "aaestro-alpha-0"][-1]
+    assert restarted["environment"]["AAESTRO_ARTIFACT_QUOTAS"] == f"group={7 * 1024**2}"
+    assert "/artifacts/group" in {v["bind"] for v in restarted["volumes"].values()}
+    await manager.launcher.stop_all()
+
+
+async def test_a_manifest_volume_over_the_artifact_root_is_refused(manager, workspace):
+    """`/artifacts` 는 런타임 소유 경로다 — 같은 경로를 사용자 볼륨이 쓰면 배포가 거절한다."""
+    doc = agent_doc("alpha")
+    doc["spec"]["runtime"]["volumes"] = [{"name": "mine", "mount_path": "/artifacts/local"}]
+    write(workspace / "agents" / "alpha" / "manifest.yaml", doc)
+    write(workspace / "graphs" / "solo.yaml", graph_doc("solo", ["alpha"]))
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("solo")
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert caught.value.details["runtime_path"] == "artifacts"
+
+
+async def test_a_container_without_the_artifact_mounts_is_not_reattached(workspace, healthy):
+    """artifact 마운트 없이 뜬 옛 컨테이너는 재부착 대조에서 lost 가 된다 — 재배포한다 (#719)."""
+    catalog = Catalog.under(workspace)
+    store = InMemoryDeploymentStore()
+    first_docker = TrackingDocker()
+
+    def manager_with(client) -> DeploymentManager:
+        return DeploymentManager(
+            catalog=catalog,
+            author=Author(catalog=catalog),
+            store=store,
+            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            launcher=AgentLauncher(
+                engine=DockerEngine(client=client, network="agents", internal=True),
+                health_interval_s=10.0,
+                health_sleep=Tick(),
+            ),
+            ready_poll_s=0.0,
+            sleep=NoSleep(),
+        )
+
+    first = manager_with(first_docker)
+    record = await first.deploy("two")
+    await first.launcher.stop_all()
+
+    class Old(TrackingDocker):
+        def hardening_of(self, container_id: str) -> dict:
+            found = super().hardening_of(container_id)
+            found["Mounts"] = [
+                m for m in found["Mounts"] if not m["Destination"].startswith("/artifacts/")
+            ]
+            return found
+
+    later = Old(attached=("agents",))
+    later.created = list(first_docker.created)
+
+    touched = {r.deployment_id: r for r in await manager_with(later).reattach()}
+
+    assert touched[record.deployment_id].status == DeploymentStatus.LOST
+    assert touched[record.deployment_id].error.endswith("(Mounts)")

@@ -102,6 +102,7 @@ controlled container, on every request**:
 | outside calls | egress proxy | `egress` on `host[:port]` |
 | remote MCP tools | egress proxy (terminates the server) | `mcp_tool` on `server/tool` |
 | model API calls (the operator's key) | egress proxy (terminates the provider) | `model` on the provider name |
+| decision provider calls (the operator's key) | egress proxy (terminates the provider) | `decision` on the decision provider name |
 | a caller's A2A calls | the callee's A2A server | `a2a` on the callee |
 
 - **Declarations are the baseline.** Manifests, groups and deployed graphs give the default
