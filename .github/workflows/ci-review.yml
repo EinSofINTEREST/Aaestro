@@ -70,7 +70,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # 판정 스크립트는 기본 브랜치의 것을 쓴다 — PR 이 자기 게이트를 고쳐 통과시키지 못하게
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: scripts/ci

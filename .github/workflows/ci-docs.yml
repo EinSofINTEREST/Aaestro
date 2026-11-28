@@ -15,7 +15,7 @@ jobs:
     name: Docs Sync Check
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: en/ko structure mirror
         run: |
           if [ ! -d docs/en ] || [ ! -d docs/ko ]; then
