@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -65,6 +66,11 @@ def _excess(held: tuple[float, int], manifest: AgentManifest) -> ResourceTotals:
         cpu_cores=max(0.0, held[0] - declared.cpu_cores),
         memory_bytes=max(0, held[1] - declared.memory_bytes),
     )
+
+
+def _rendezvous(key: str, replica: int) -> bytes:
+    """키 · 레플리카 쌍의 점수 — 가장 큰 레플리카가 키를 받는다 (프로세스를 넘어 같다)."""
+    return hashlib.blake2b(f"{key}|{replica}".encode(), digest_size=8).digest()
 
 
 @dataclass
@@ -1113,10 +1119,14 @@ class AgentLauncher:
         """이 에이전트의 기동된 레플리카 — replica 순서로."""
         return [launched for (name, _), launched in sorted(self.launched.items()) if name == agent]
 
-    def route(self, agent: str) -> ControlClient:
-        """Pick the next replica's client, round-robin.
+    def route(self, agent: str, *, key: str | None = None) -> ControlClient:
+        """Pick a replica's client — by ``key`` when given, otherwise round-robin.
 
-        레플리카 간 round-robin 으로 클라이언트를 고릅니다 (01 Scalability).
+        레플리카 간 round-robin 으로 클라이언트를 고릅니다 (01 Scalability). ``key`` (노드 task_id)
+        를 주면 rendezvous 해시로 고정합니다 (#743): 같은 키는 후보 집합이 같으면 같은 레플리카로
+        가서 agentd 의 (호출자, task_id) 합류 · 완료 캐시가 겹친 실행을 합칩니다. 해시는 프로세스를
+        넘어 같아야 합니다 (재개하는 쪽은 다른 프로세스다) — ``hash()`` 가 아니라 hashlib 입니다.
+        후보가 바뀌면 그 레플리카를 고르던 키만 옮겨 갑니다.
 
         **준비된 레플리카만 고른다**: 재시작 중이거나 Unhealthy 인 쪽으로
         보내면 그 태스크가 전부 실패한다. lifecycle 이 실제로 도는 배선에서만
@@ -1141,6 +1151,10 @@ class AgentLauncher:
                 agent=agent,
                 retryable=True,
             )
+        if key is not None:
+            # shortcut: 고른 레플리카가 준비 상태를 잃으면 다른 레플리카로 간다 — 그 사이 겹친
+            # 실행은 합쳐지지 않는다. 실패시키는 쪽이 필요해지면 후보를 거르기 전에 고른다
+            return max(replicas, key=lambda r: _rendezvous(key, r.replica)).client
         cursor = self._cursors.get(agent, 0)
         self._cursors[agent] = cursor + 1
         return replicas[cursor % len(replicas)].client
