@@ -23,7 +23,7 @@ from a2a.server.request_handlers import DefaultRequestHandler
 from a2a.server.request_handlers.response_helpers import build_error_response
 from a2a.server.tasks import TaskStore
 from a2a.types import a2a_pb2 as pb
-from a2a.utils.errors import A2AError, UnsupportedOperationError
+from a2a.utils.errors import A2AError, InvalidRequestError, UnsupportedOperationError
 
 from aaestro.core.agent import TaskConfig, TaskRequest, TaskResult, TaskStatus, TraceContext
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -526,6 +526,9 @@ class GuardedRequestHandler(DefaultRequestHandler):
         """거부를 SDK 오류로 옮긴다 — 실행 전 오류는 SDK 가 오류 응답으로만 실어 보낸다.
 
         사유(``a2a:A2A_004`` 표기)를 메시지에 남겨야 호출자가 설정 문제와 peer 실패를 가른다.
+        메시지는 코드와 피호출자 이름만 싣는다 — guard 의 에러는 헤더가 주장한 호출자 이름을 싣고,
+        그 값은 확인되지 않았다 (#744). 내부 오류 (-32603) 가 아닌 코드로 답한다 — SDK 는 -32603 을
+        스트리밍 요청마다 ERROR 로 남긴다. 처리된 거절이고 집계는 메트릭이 한다.
         """
         if params.message.task_id:
             # 기존 태스크에 잇는 메시지는 SDK 가 호출자 확인 전에 그 태스크를 찾아 "없음" 과
@@ -534,7 +537,10 @@ class GuardedRequestHandler(DefaultRequestHandler):
         try:
             caller = await self._guard.admit(headers_of(context))
         except AaestroError as err:
-            raise A2AError(message=str(err)) from err
+            refusal = (
+                f"[{err.category}:{err.code}] a2a call not admitted by {self._guard.server.agent}"
+            )
+            raise UnsupportedOperationError(message=refusal) from err
         state = getattr(context, "state", None)
         if state is not None:
             state[VERIFIED_CALLER_STATE] = caller
@@ -552,9 +558,13 @@ SDK_REFUSALS: Final[Mapping[int, A2aRefusal]] = MappingProxyType(
 """SDK 가 JSON-RPC 오류로 답한 거절 코드 → 사유 (#724) — 응답 코드로 세므로 guard 를 지난 뒤
 SDK 가 낸 같은 코드 (예: -32602) 도 든다.
 
-guard 의 거절은 이 코드를 내지 않는다 (``_refused`` 는 -32004, ``_admit`` 은 -32603) —
-두 번 세지 않는다.
+guard 의 거절은 이 코드를 내지 않는다 (``_refused`` · ``_admit`` 은 -32004) — 두 번 세지 않는다.
 """
+
+MAX_BODY_BYTES: Final = 1024 * 1024
+"""A2A 요청 본문 상한 (바이트, #744) — 호출자 확인 **전에** 읽는 본문이라 자격 없는 peer 가
+요청마다 쥘 수 있는 메모리의 상한이기도 하다. 넘으면 다 읽기 전에 -32600 으로 거절한다
+(``malformed``)."""
 
 
 class SdkRefusalCounter:
@@ -575,7 +585,15 @@ class SdkRefusalCounter:
         if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != self._path:
             await self._app(scope, receive, send)
             return
-        body = await _read_body(receive)
+        if _declared_over(scope, MAX_BODY_BYTES):
+            # 다 읽기 전에 거절한다 — 선언된 길이만으로 충분하다
+            await self._too_large(send)
+            return
+        try:
+            body = await _read_body(receive, MAX_BODY_BYTES)
+        except _BodyTooLarge:
+            await self._too_large(send)
+            return
         if body is None:
             # 클라이언트가 본문을 다 보내기 전에 끊었다 — 거절이 아니고 답할 상대도 없다
             return
@@ -612,6 +630,11 @@ class SdkRefusalCounter:
 
         await self._app(scope, replay, observe)
 
+    async def _too_large(self, send: Any) -> None:
+        error = InvalidRequestError(message="request body too large")
+        await self._answer(send, build_error_response(None, error), close=True)
+        self._counted(-32600)
+
     def _counted(self, code: int | None) -> None:
         reason = SDK_REFUSALS.get(code) if code is not None else None
         if reason is None:
@@ -623,30 +646,49 @@ class SdkRefusalCounter:
         )
 
     @staticmethod
-    async def _answer(send: Any, payload: dict[str, Any]) -> None:
+    async def _answer(send: Any, payload: dict[str, Any], *, close: bool = False) -> None:
         # SDK 의 JSON-RPC 오류 응답과 같은 모양 — HTTP 200 + JSON 본문
         content = json.dumps(payload).encode("utf-8")
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [
-                    (b"content-type", b"application/json"),
-                    (b"content-length", str(len(content)).encode("ascii")),
-                ],
-            }
-        )
+        headers = [
+            (b"content-type", b"application/json"),
+            (b"content-length", str(len(content)).encode("ascii")),
+        ]
+        if close:
+            # 본문을 다 읽지 않은 응답 — 연결을 남기면 서버가 남은 본문을 끝까지 받는다
+            headers.append((b"connection", b"close"))
+        await send({"type": "http.response.start", "status": 200, "headers": headers})
         await send({"type": "http.response.body", "body": content})
 
 
-async def _read_body(receive: Any) -> bytes | None:
-    """요청 본문 전체 — 다 받기 전에 끊기면 (``http.disconnect``) None."""
+class _BodyTooLarge(Exception):  # noqa: N818 — 읽기를 끊는 내부 신호
+    """누적한 본문이 상한을 넘었다."""
+
+
+def _declared_over(scope: Any, limit: int) -> bool:
+    """``Content-Length`` 가 상한을 넘는가 — 없거나 숫자가 아니면 읽으며 센다."""
+    declared = dict(scope.get("headers") or []).get(b"content-length", b"")
+    # 자리 수를 먼저 본다 — 아주 긴 숫자를 int() 로 바꾸다 예외가 나지 않게
+    digits = declared.lstrip(b"0")
+    return declared.isdigit() and (len(digits) > len(str(limit)) or int(digits or b"0") > limit)
+
+
+async def _read_body(receive: Any, limit: int) -> bytes | None:
+    """요청 본문 전체 — 다 받기 전에 끊기면 (``http.disconnect``) None.
+
+    Raises:
+        _BodyTooLarge: 누적이 ``limit`` 를 넘는 순간 — 나머지는 읽지 않는다.
+    """
     chunks: list[bytes] = []
+    size = 0
     while True:
         message = await receive()
         if message["type"] != "http.request":
             return None
-        chunks.append(message.get("body", b""))
+        chunk = message.get("body", b"")
+        size += len(chunk)
+        if size > limit:
+            raise _BodyTooLarge
+        chunks.append(chunk)
         if not message.get("more_body", False):
             return b"".join(chunks)
 
@@ -710,6 +752,7 @@ def encode_result(result: TaskResult) -> str:
 
 __all__ = [
     "DEFAULT_MAX_DEPTH",
+    "MAX_BODY_BYTES",
     "MAX_IDENTIFIER_CHARS",
     "GuardedExecutor",
     "GuardedRequestHandler",

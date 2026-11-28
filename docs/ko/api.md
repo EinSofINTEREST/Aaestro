@@ -1486,6 +1486,15 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
 - **새 태스크만 받는다.** 처리하는 요청은 `SendMessage` 와 `SendStreamingMessage` 뿐이고, 태스크를
   만들기 전에 호출자를 확인한다 — 유효한 토큰이나 표가 없는 요청은 피호출자에 태스크를 만들지 못하고
   에이전트에 닿지 않는다.
+  거절한 send 는 `-32004` 와 코드 · 피호출자만 실은 고정 메시지로 답한다 —
+  `[a2a:A2A_004] a2a call not admitted by planner`, 레지스트리에 닿지 못했으면 `[network:ACC_002] …`.
+  요청 헤더의 호출자 이름은 확인되지 않은 주장이라 응답에도 로그에도 싣지 않고, 이 거절은 ERROR 로
+  남지 않는다 — 레지스트리가 피호출자 자신의 자격을 거절한 `misconfigured` (운영자가 고칠 설정) 만
+  ERROR 다 (#744).
+- **요청 본문은 1 MiB 까지다** (`MAX_BODY_BYTES`). 상한은 호출자 확인보다 먼저 본다: 선언한
+  `Content-Length` 가 넘으면 본문을 읽지 않고 거절하고, 길이 선언이 없으면 읽은 양이 상한을 넘는
+  순간 거절한다. 응답은 `-32600` ("request body too large") 이고 `malformed` 로 센다. 본문을 다 읽지 않았으므로
+  연결을 닫는다 (`connection: close`) (#744).
 - **태스크를 다시 읽거나 취소할 수 없다.** `GetTask`, `ListTasks`, `SubscribeToTask`, `CancelTask`,
   push 알림 설정 요청, `GetExtendedAgentCard` 는 "This operation is not supported" (`-32004`) 로
   거절한다. 응답은 누가 묻든, 어떤 task id 든 같으므로 태스크가 있는지 알려 주지 않는다.
