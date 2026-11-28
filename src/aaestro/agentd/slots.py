@@ -67,6 +67,16 @@ HELD_SLOT: ContextVar[Slot | None] = ContextVar("aaestro_held_slot", default=Non
 """지금 태스크가 쥔 칸 — runtime 이 실행 직전에 싣는다. 없으면 빌려줄 칸도 없다."""
 
 
+def release_slot() -> None:
+    """이 태스크의 칸을 일찍 놓는다 — 결과를 받아 더 실행할 것이 없을 때 (합류, #754).
+
+    빌려준 중이면 마지막 빌려주기가 다시 잡지 않는다. 쥔 칸이 없으면 아무 일도 하지 않는다.
+    """
+    slot = HELD_SLOT.get()
+    if slot is not None:
+        slot.release()
+
+
 @asynccontextmanager
 async def lend_slot() -> AsyncIterator[None]:
     """Give up this task's slot while waiting on a peer, and take it back afterwards.

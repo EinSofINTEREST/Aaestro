@@ -781,7 +781,9 @@ Continues a run from where it stopped. What that means differs by mode:
   dead owner sent, to the same replica (replicas are picked by a hash of the task id, not
   round-robin), so the agent runs it once — a second caller with the same id waits for the running
   task or gets its result if it succeeded or failed permanently (a retryable failure is not kept,
-  so it runs again) (#743). The epoch goes up only when an **ended** mission is
+  so it runs again) (#743). While it waits it lends its task slot (`max_concurrent_tasks`) and returns it
+  with the result; it takes a slot again only to rerun after the earlier run was canceled. A joining call
+  also queues for a slot once before it notices the join (#754). The epoch goes up only when an **ended** mission is
   resumed, so that resume runs the failed node again rather than getting its cached failure back;
   a service retry after a failed iteration likewise gets new ids. No remote cancel is sent when a
   lease is lost. What this does not cover: a change in the set of ready replicas between the two

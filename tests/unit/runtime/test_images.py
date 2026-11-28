@@ -295,6 +295,44 @@ async def test_a_build_assembles_the_declared_layout(builder, docker):
     assert "modules/promptsets/solo/0.1.0/promptset.yaml" in context
 
 
+async def test_the_baked_manifest_is_the_declared_file_byte_for_byte(builder, workspace, docker):
+    """재직렬화는 flow 스타일과 주석을 잃고 크기가 부푼다 (#795)."""
+    raw = (
+        "# 보존할 주석\r\n".encode() + b"# keep this comment\r\n"
+        b"apiVersion: aaestro/v1\nkind: Agent\n"
+        b"metadata: {name: custom, version: 0.1.0}\n"
+        b"spec:\n  model: {provider: anthropic, name: claude-sonnet-5}\n"
+        b"  promptset: {ref: 'promptsets/solo@0.1.0'}\n"
+        b"  skillsets: []\n"
+    )
+    (workspace / "agents" / "custom" / "manifest.yaml").write_bytes(raw)
+
+    await builder.build("custom")
+
+    assert docker.context_bytes[0]["manifest.yaml"] == raw
+
+
+async def test_a_declaration_that_vanishes_before_assembly_fails_as_a_record(
+    builder, workspace, monkeypatch
+):
+    real = Catalog.agent_path
+    calls: list[str] = []
+
+    def vanishing(self, name):
+        # 첫 호출은 검증 (`catalog.agent`), 두 번째는 조립 — 그 사이에 파일이 사라진 것이다
+        calls.append(name)
+        return real(self, name) if len(calls) == 1 else workspace / "gone.yaml"
+
+    monkeypatch.setattr(Catalog, "agent_path", vanishing)
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert "could not be read" in record.error
+    assert "claude-sonnet-5" not in record.error
+    assert list((workspace / "work").iterdir()) == []
+
+
 async def test_the_temp_directory_does_not_survive_the_build(builder, workspace):
     """작업 트리에 재료를 남기지 않는 것이 이 단계의 존재 이유다."""
     await builder.build("custom")

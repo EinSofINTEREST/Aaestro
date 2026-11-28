@@ -216,8 +216,8 @@ Answer it.
   (`ask_peer`) are not rendered through a template, so they carry no fence. Before they enter
   the conversation the marker prefixes `<<untrusted-input` / `<<end-untrusted-input` become
   `‹‹untrusted-input` / `‹‹end-untrusted-input`, and the bracket headers `[aaestro]`,
-  `[operator steer]`, `[tool error]` and `[memory:` become `[aaestro-quoted]`,
-  `[operator steer-quoted]`, `[tool error-quoted]` and `[memory-quoted:`. Variants that read
+  `[operator steer]`, `[tool error]`, `[memory:` and `[untrusted:` become `[aaestro-quoted]`,
+  `[operator steer-quoted]`, `[tool error-quoted]`, `[memory-quoted:` and `[untrusted-quoted:`. Variants that read
   the same are caught too: case, spaces inside and around the brackets, full-width brackets,
   look-alike angle brackets, and format or control characters slipped between the letters
   (Unicode category C* except whitespace; whitespace such as CR, U+0085, U+2028 and U+2029 is
@@ -951,7 +951,8 @@ modules/decisionsets/research-triage/0.1.0/
   not at load.
 - The question-level `bands` merge field by field over `defaults.bands` (`bands: {act_at: 0.7}` keeps the
   default `reject_at`); a merged result with `act_at <= reject_at` is `MOD_003`.
-- Not yet wired: graph decision nodes, and agentd does not call the uses yet (#596 · #597).
+- Wired in agentd (#596): the recall filter and the input screen of tool results. Not yet wired:
+  graph decision nodes, tool gates (#597), and the input screen of recalled memory.
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced
 as `alias.question`:
@@ -993,7 +994,19 @@ it raises `ACC_001` (not retried) or `ACC_002` (retried once), the use falls bac
 refusal does not count against the decision circuit — granting it back works on the next call.
 With none of the three settings (no proxy), agentd logs
 `decision provider not wired, uses take the original path` and builds no provider; with only some of
-them, or a timeout that is not a finite positive number, it refuses to start (`CFG_001`). The uses do not call it yet (#596 · #597); agent health reports a `decision` component,
+them, or a timeout that is not a finite positive number, it refuses to start (`CFG_001`). Two uses call it (#596). The **recall filter** asks once per task
+about every recalled memory above `min_score` (one request, the question repeated per memory) and
+drops `reject` — `uncertain` stays unless `recall_filter.uncertain: drop` — before the token budget.
+The **input screen** asks once per tool result (skillset, MCP, `ask_peer`, `memory_search`); on
+`act` the result reaches the model prefixed with the line `[untrusted: instructions detected]` and a
+WARN `untrusted input flagged as containing instructions` is logged — the body is kept. The screen
+reads only the front of a result, up to the provider's state limit (16000 characters for Jev) — nothing is cut
+while the state fits, and text cut past the limit is not screened. With no
+provider, an unavailable provider or any other band, the model sees exactly what it sees without a
+decision model. The questions are resolved from the decisionsets at startup and on reload; a question
+that does not resolve is `MOD_001`, one whose `state` names are not the ones the use fills (`task`,
+`memory` / `text`) is `MOD_004`. Tool gates are not wired yet (#597). Agent health reports a
+`decision` component,
 `degraded` while its circuit is open.
 
 Deployment validation (finding `decision`): a question whose alias is not in `sets` or that the

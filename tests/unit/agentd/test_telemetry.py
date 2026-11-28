@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from prometheus_client import CollectorRegistry
 
@@ -13,9 +15,11 @@ from aaestro.agentd.executor import Executor, ExecutorConfig, ExecutorServices
 from aaestro.agentd.telemetry import ExecutorTelemetry, tool_source
 from aaestro.core.agent import TaskStatus, TraceContext
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.events import DoneEvent, ErrorEvent
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
+from tests.fixtures.waiting import until
 
 
 def rate_limited() -> AaestroError:
@@ -140,6 +144,113 @@ async def test_task_duration_is_observed_once_per_task():
         )
         == 1.0
     )
+
+
+class GatedTools(FakeTools):
+    """문이 열릴 때까지 도는 도구 — 같은 키의 둘째 호출이 진행 중 실행에 합류할 창을 만든다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def call(self, name, arguments, ctx):
+        self.started.append(name)
+        await self.gate.wait()
+        return "ok"
+
+
+def tasks_counted(metrics: Metrics) -> tuple[float, float]:
+    """완료 카운터와 duration 관측 수 — 둘 다 태스크 하나에 한 번이어야 한다."""
+    labels = {"agent": "researcher", "group": "research", "graph": "research-pipeline"}
+    return (
+        value(metrics, "aaestro_agent_tasks_total", status="completed", **labels),
+        value(metrics, "aaestro_agent_task_duration_seconds_count", **labels),
+    )
+
+
+async def drain_stream(executor: Executor, task) -> list:
+    return [event async for event in executor.stream(task)]
+
+
+async def test_a_stream_owned_task_is_counted_once():
+    """stream 경로도 태스크 메트릭에 남는다 — 빠지면 스트리밍 태스크가 실패율에서 빠진다 (#754)."""
+    metrics = make_metrics()
+    executor, _ = make_executor([text("done")], metrics=metrics)
+
+    await drain_stream(executor, make_task(trace=GRAPH_TRACE))
+
+    assert tasks_counted(metrics) == (1.0, 1.0)
+
+
+async def test_a_failed_stream_is_counted_under_the_failed_status():
+    metrics = make_metrics()
+    executor, _ = make_executor([calls(SKILL_TOOL)], metrics=metrics, max_turns=1)  # LLM_005
+
+    await drain_stream(executor, make_task(trace=GRAPH_TRACE))
+
+    assert (
+        value(
+            metrics,
+            "aaestro_agent_tasks_total",
+            agent="researcher",
+            group="research",
+            graph="research-pipeline",
+            status="failed",
+        )
+        == 1.0
+    )
+
+
+async def test_a_stream_ends_once_even_when_its_consumer_outlives_the_deadline():
+    """느린 소비자가 마감을 넘겨도 종료 이벤트와 메트릭은 하나다 (#754, 02 API Rules 6)."""
+    metrics = make_metrics()
+    executor, _ = make_executor([text("done")], metrics=metrics)
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    events = []
+    try:
+        async for event in executor.stream(make_task(trace=GRAPH_TRACE)):
+            events.append(event)
+            if isinstance(event, DoneEvent):
+                # 종료 이벤트를 받고 마감 너머까지 머문다 — 시계를 밀어 실제로 기다리지 않는다
+                loop.time = lambda: real_time() + 3600
+    finally:
+        # 덮어쓰기 전에 실패했으면 지울 것이 없다 — 원래 실패를 가리지 않게
+        if "time" in vars(loop):
+            del loop.time
+
+    assert [type(event) for event in events if isinstance(event, DoneEvent | ErrorEvent)] == [
+        DoneEvent
+    ]
+    assert tasks_counted(metrics) == (1.0, 1.0)
+
+
+@pytest.mark.parametrize(
+    ("owner", "joiner"),
+    [("execute", "stream"), ("stream", "execute"), ("stream", "stream"), ("execute", "execute")],
+)
+async def test_a_call_joining_a_running_task_is_not_counted_again(owner, joiner):
+    """합류는 실행이 아니다 — 소유 실행만 한 번 센다 (#754)."""
+    metrics = make_metrics()
+    tools = GatedTools()
+    executor, _ = make_executor([calls(SKILL_TOOL), text("done")], metrics=metrics, tools=tools)
+    task = make_task(task_id="t-dup", trace=GRAPH_TRACE)
+
+    def start(kind: str) -> asyncio.Task:
+        return asyncio.create_task(
+            executor.execute(task) if kind == "execute" else drain_stream(executor, task)
+        )
+
+    first = start(owner)
+    await until(lambda: tools.started == [SKILL_TOOL])
+    second = start(joiner)
+    # 둘째 호출이 소유 실행의 future 를 기다리기 시작할 때까지 (shield 가 콜백을 건다)
+    await until(lambda: bool(executor._running[task.key]._callbacks))
+    tools.gate.set()
+    await asyncio.gather(first, second)
+
+    assert tools.started == [SKILL_TOOL]
+    assert tasks_counted(metrics) == (1.0, 1.0)
 
 
 # --- 모델 호출과 토큰 --------------------------------------------------------

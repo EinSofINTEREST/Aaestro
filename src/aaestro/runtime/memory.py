@@ -85,7 +85,9 @@ class ServiceMemoryAccess:
         Args:
             query: The task input to recall against.
             policy: The memoryset recall policy (k / min_score / budget_tokens).
-            run_id: Ignored — 이 어댑터의 run 은 토큰이 정한다 (HTTP 클라이언트와 같은 시그니처).
+            run_id: Ignored — 이 어댑터의 run 은 토큰이 정한다. HTTP 클라이언트의 ``run_id`` 와
+                같은 자리지만 회상 필터 ``refine`` 은 받지 않는다 — 문턱과 예산을 ``AutoRecall`` 이
+                한 번에 적용해 그 사이에 설 자리가 없다 (agentd 는 HTTP 클라이언트만 쓴다).
 
         Returns:
             The rendered context, or an empty string when nothing survives the

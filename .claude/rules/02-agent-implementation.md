@@ -589,7 +589,7 @@ if pending_steers:                                   # 턴 경계 — tool 결�
 
 ### Decision Hooks — 루프 안의 결정 모델
 
-> **구현 상태**: 아래 결정 모델 훅 (회상 필터 · 입력 판별 `[untrusted: instructions detected]` · 도구 게이트) 은 아직 구현되지 않았다 — `spec.decision` 은 스키마와 배포 검증까지다 (#593). agentd 는 provider 클라이언트를 만들어 두고 (프록시 창구 · 신원, #595) 아직 쓰임을 부르지 않는다 (#596 · #597).
+> **구현 상태**: 회상 필터와 도구 결과의 입력 판별 (`[untrusted: instructions detected]`) 은 구현됐다 (#596) — 질문은 기동 · 리로드 때 decisionset 에서 해석하고 (`agentd/bootstrap.py` `decision_uses`, 해석 실패 `MOD_001` · 조각 불일치 `MOD_004`), 판정은 `decision/uses.py` 가 한다. 회상 필터는 `min_score` 를 넘은 기억을 한 요청에 묻고 (질문을 기억마다 복제) 예산 전에 거른다. 묶어 묻는 모양 — state 하나에 `task` 와 번호 붙인 기억 k 개, `ask` 끝에 ` (memory i)` — 은 decisionset calibration 세트의 단건 `{task, memory}` 모양과 다르다: `memory_is_relevant` 류 질문의 구간은 `aaestro decision calibrate` (#601) 가 이 묶은 모양으로 보정해야 한다. 아직 아닌 것: 도구 게이트 (#597), 회상 기억에 대한 입력 판별 (09 Context Assembly 6).
 
 `spec.decision` 이 있으면 루프의 세 자리에서 결정 모델을 부른다. 셋 다 **원래 경로를 바꾸지
 않는 층**이다 — provider 가 없거나 `uncertain` 이면 결정 모델이 없을 때와 같이 동작한다
@@ -693,7 +693,9 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
    Direct 요청 중에도 allowlist 내 peer A2A 호출 가능
 5. **동시성**: direct 태스크와 그래프 태스크는 같은 큐에서 처리 — 에이전트별 동시 실행
    상한(`max_concurrent_tasks`, 기본 4) 공유. 상주 그래프에 붙은 에이전트도
-   직접 요청에 응답 가능해야 한다
+   직접 요청에 응답 가능해야 한다. 같은 키 (호출자, `task_id`) 의 진행 중 실행에 합류해 기다리는
+   동안은 칸을 빌려주고, 결과를 받으면 놓으며, 앞선 실행이 취소돼 재실행할 때만 되잡는다 — 합류
+   호출도 합류를 알아채기 전에는 칸 대기열에 한 번 선다 (#754)
 6. **인터랙티브 세션**: 멀티턴 대화는 클라이언트가 대화 이력을 재전송하는 stateless 방식
    기본 — 에이전트가 세션 상태를 메모리에 쥐지 않는다
 
