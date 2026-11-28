@@ -83,8 +83,11 @@ spec:
      취소를 삼키면 종결 상태 없이 끝나 활성 태스크 레지스트리에 본문을 든 채 남는다 (#420). SDK 가
      실행을 끊는 취소 (레지스트리 종료) 는 그대로 전파한다
    - **거절은 피호출자가 센다**: `aaestro_a2a_refusals_total{callee, reason}` — guard 가 거절한
-     요청만이다 (SDK 가 먼저 거절한 깨진 JSON · 없는 메서드 · 잘못된 params · 틀린 `A2A-Version` 은
-     세지 않는다). 호출자 이름은 라벨이 아니고 거절 로그의 `a2a_caller` 도 아니다 (확인되지 않은
+     요청과, SDK 가 JSON-RPC 오류 코드로 거절한 요청 (깨진 JSON · JSON-RPC 모양이 아닌 요청 ·
+     잘못된 params · 틀린 `A2A-Version` 은 `malformed`, 없는 메서드는 `unsupported` — 응답 코드로
+     세므로 guard 를 지난 뒤 SDK 가 낸 같은 코드도 든다) 을 함께 센다 (#724). 해석할 수 없는 본문은 SDK 에 넘기지 않고 앱이 `-32700` 으로 답하며, SDK 가 이런 거절에
+     요청마다 남기는 로그 (ERROR · traceback 포함) 는 버린다 — 집계는 메트릭이 한다. SDK 의 내부
+     오류 ERROR 는 그대로다. 호출자 이름은 라벨이 아니고 거절 로그의 `a2a_caller` 도 아니다 (확인되지 않은
      주장이다). 카드 둘 (Control `/v1/card` ·
      A2A well-known) 은 push 를 광고하지 않는다 — push 설정 요청을 전부 거절하므로
 2. **Discovery**: 에이전트는 peer 의 주소를 직접 알지 못한다 —

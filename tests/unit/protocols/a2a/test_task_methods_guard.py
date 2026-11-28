@@ -439,7 +439,11 @@ def json_logging():
 
 async def test_the_sdks_own_error_log_cannot_split_a_line(json_logging, capsys):
     """SDK 는 스트리밍 메서드 거절에서 요청의 JSON-RPC id 를 원문으로 적는다 — 개행이 든 id 가
-    줄을 위조하지 못한다."""
+    줄을 위조하지 못한다. 그 줄은 이제 남지 않는다 — 처리된 거절이라 메트릭이 센다 (#724).
+    남는 SDK 줄의 개행 이스케이프는 브리지 테스트 (``test_logging``) 가 본다."""
+    from aaestro.protocols.a2a.server import quiet_sdk_client_errors
+
+    quiet_sdk_client_errors()  # build_a2a_app 이 다는 필터 — 이 앱은 그 경로를 거치지 않는다
     http, task_id = await token_mode_task()
     capsys.readouterr()
     forged = 'x\n{"event": "forged", "level": "critical"}'
@@ -449,9 +453,7 @@ async def test_the_sdks_own_error_log_cannot_split_a_line(json_logging, capsys):
     lines = capsys.readouterr().out.splitlines()
     records = [json.loads(line) for line in lines]
     assert all(record.get("event") != "forged" for record in records)
-    (sdk,) = [record for record in records if record.get("logger", "").startswith("a2a.")]
-    assert sdk["level"] == "warning"
-    assert "Request Error" in sdk["event"]
+    assert [record for record in records if record.get("logger", "").startswith("a2a.")] == []
 
 
 # 끝난 태스크를 남기지 않는다 ---------------------------------------------------------
