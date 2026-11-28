@@ -155,7 +155,7 @@ LLM_003: Provider server error
 LLM_004: Invalid/unparseable model response / 출력 토큰 상한에서 잘린 응답 (retryable=False)
 LLM_005: Max turns exceeded
 
-A2A_001: Task 제출 실패
+A2A_001: Task 제출 실패 — 시작 전임이 확인된 거절만 (retryable). 시작 여부를 알 수 없는 끊김 (종결 상태 없이 끝난 응답) 은 A2A_003
 A2A_002: Peer 도달 불가
 A2A_003: Task 거부/실패 (callee 측)
 A2A_004: Connection allowlist 위반
@@ -512,7 +512,7 @@ aaestro_decision_unavailable_total{agent, provider, reason}         # reason: ti
 aaestro_tool_calls_total{agent, source, tool, status}    # source: skillset|mcp
 aaestro_mcp_tool_calls_total{agent, server, tool, status}
 aaestro_a2a_calls_total{caller, callee, status}
-aaestro_a2a_refusals_total{callee, reason}                # 피호출자의 guard 가 거절한 수신 요청 — reason: no_credential|denied|unreachable|malformed|too_deep|unsupported.
+aaestro_a2a_refusals_total{callee, reason}                # 피호출자가 거절한 수신 요청 (guard + SDK 의 JSON-RPC 오류 코드, #724) — reason: no_credential|denied|unreachable|malformed|too_deep|unsupported.
                                                          #   호출자 이름은 라벨이 아니다 — 확인되지 않은 값이다 (#420)
 
 # Runtime metrics

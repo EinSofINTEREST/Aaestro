@@ -1479,7 +1479,7 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
 - **위임 태스크는 피호출자의 동시 실행 상한을 함께 쓴다.** Control API 태스크처럼 `max_concurrent_tasks`
   칸을 기다리고, drain 중인 에이전트는 시작하지 않는다. 시작 전에 거절된 태스크 — 칸을 기다리다 마감이
   지남 (`TO_001`), drain 중 (`RT_005`) — 는 `details.started: false` 를 싣고, 호출자는 이를 `A2A_001`
-  (재시도 가능) 로 받는다. 시작한 뒤의 실패는 피호출자가 retryable 로 표시해도 `A2A_003` 그대로다 —
+  (재시도 가능) 로 받는다. 종결 상태 없이 끝난 응답도 시작 여부를 알 수 없어 `A2A_003` 이다. 시작한 뒤의 실패는 피호출자가 retryable 로 표시해도 `A2A_003` 그대로다 —
   부수효과가 났을 수 있다. peer 를 기다리는 동안에는 칸을 놓으므로, 같은 에이전트로 되돌아오는 위임이
   교착하지 않는다.
 - **기존 태스크에 메시지를 이을 수 없다.** `taskId` 를 지정한 send 도 같은 응답으로 거절한다. 위임은
@@ -1487,10 +1487,13 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
 - **태스크 store 는 끝난 태스크를 쥐지 않는다.** 태스크를 실행 중에만 들고, 완료·실패·거부되면
   store 에서 버린다 — 결과는 응답으로만 간다. 에이전트 안에서 취소로 끝난 실행은 `canceled` 태스크로
   답하므로 SDK 내부의 활성 태스크 레지스트리에도 남지 않는다 (#420).
-- **거절은 피호출자가 센다.** `aaestro_a2a_refusals_total{callee, reason}` 이 프레임워크의 검사가
+- **거절은 피호출자가 센다.** `aaestro_a2a_refusals_total{callee, reason}` 이 피호출자가
   돌려보낸 요청을 사유별로 센다 — `no_credential`, `denied`, `unreachable` (레지스트리에 닿지 못함),
-  `malformed`, `too_deep`, `unsupported`. 검사에 닿기 전에 SDK 가 거절한 요청 (해석할 수 없는 JSON,
-  없는 메서드, 잘못된 params, 틀린 `A2A-Version`) 은 세지 않는다. 호출자 이름은 라벨이 아니다 —
+  `malformed`, `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
+  수 없는 JSON, JSON-RPC 모양이 아닌 요청, 잘못된 params, 틀린 `A2A-Version` 은 `malformed`, 없는
+  메서드는 `unsupported`. 응답 코드로 세므로 검사를 지난 뒤 SDK 가 낸 같은 코드도 든다. 해석할 수 없는 본문은 SDK 에 닿기 전에 `-32700` 으로 답하고, SDK 가 이런
+  거절에 요청마다 남기는 로그 (일부는 traceback 이 붙은 ERROR) 는 버린다 — 집계는 메트릭이 한다.
+  SDK 의 내부 오류는 그대로 ERROR 로 남는다. 호출자 이름은 라벨이 아니다 —
   확인되지 않은 주장이다. Control API 와 A2A 포트의 에이전트 카드는 둘 다 push 알림을
   광고하지 않는다 — 서버가 push 설정 요청을 전부 거절한다.
 
