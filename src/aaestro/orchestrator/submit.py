@@ -19,7 +19,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode
-from aaestro.orchestrator.builder import build_graph
+from aaestro.orchestrator.builder import TASK_SCOPE_KEY, build_graph, task_scope
 from aaestro.orchestrator.compactor import build_state_compactor
 from aaestro.orchestrator.run import (
     RESUMED_SUFFIX,
@@ -337,6 +337,7 @@ class RunSubmitter:
         pending_boundary: int | None = None,
         resuming: bool = False,
         lease_until: float = 0.0,
+        origin: tuple[int, int] | None = None,
     ) -> RunHandle:
         """Start a service graph's perpetual loop.
 
@@ -359,6 +360,8 @@ class RunSubmitter:
             resuming: Reuse ``run_id`` of a run that already ended here — resume 경로 전용
                 (``RunManager.acquire``).
             lease_until: The lease expiry ``RunManager.claim`` already wrote — resume 경로 전용.
+            origin: The (input iteration, attempt) the first iteration continues — 임대 만료로
+                가져간 재개 전용 (``RunManager.acquire``, #743).
 
         Returns:
             The run handle — drain 요청과 상태 조회 창구입니다.
@@ -387,6 +390,7 @@ class RunSubmitter:
             # 태스크가 돌기 전, 첫 기록부터 세워야 한다 — checkpoint thread_id 와
             # max_iterations 판정, 다음 재개의 탐색 시작점이 모두 이 값을 본다
             iteration=start_iteration,
+            origin=origin,
         )
         runner = ServiceRunner(
             topology,
@@ -569,6 +573,13 @@ class RunSubmitter:
             pending_boundary=pending_boundary,
             resuming=orphaned,
             lease_until=previous.lease_until if orphaned else 0.0,
+            # 죽은 소유자가 진행 중이던 iteration 을 잇는다면 그 (출처, 시도) 로 — 같은 task_id 라
+            # 그 실행에 합류한다 (#743). 끝난 iteration 의 출력에서 잇는 것은 새 입력이다
+            origin=(
+                (previous.origin_iteration, previous.origin_attempt)
+                if orphaned and pending_boundary is None
+                else None
+            ),
         )
 
     async def _iteration_state(
@@ -684,7 +695,13 @@ class RunSubmitter:
             payload = (
                 None if initial_state is None else seed_state(initial_state, run_id=handle.run_id)
             )
-            config = _thread_config(handle.run_id)
+            # 노드 task_id 범위 — 재개도 같은 nonce · epoch 라 죽은 소유자의 실행에 합류한다 (#743)
+            config: RunnableConfig = {
+                "configurable": {
+                    "thread_id": handle.run_id,
+                    TASK_SCOPE_KEY: task_scope(handle.nonce, handle.epoch),
+                }
+            }
             store = self.manager.store
             if store is None:
                 final = await graph.ainvoke(payload, config=config)

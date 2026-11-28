@@ -847,7 +847,8 @@ observability:
 
 1. **Agent Layer**
    - 동일 manifest 의 에이전트를 N개 replica 로 기동 가능 (stateless 계약 전제)
-   - Runtime 이 replica 간 round-robin 라우팅
+   - Runtime 이 replica 간 round-robin 라우팅 — 그래프 노드 태스크만 task_id 의 rendezvous 해시로
+     레플리카를 고정한다 (같은 id 가 같은 레플리카로 가야 agentd 합류가 재개의 겹친 실행을 합친다, #743)
    - 에이전트 내부 상태 저장 금지 — 상태는 graph state 또는 외부 저장소로
 
 2. **Orchestrator**

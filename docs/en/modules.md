@@ -268,7 +268,7 @@ Answer it.
 - **Syntax that bypasses the fence is refused**, when the promptset is loaded (`MOD_003` — the
   module was published broken, like a missing template file) and again on every render
   (`MOD_004`). Before compiling, both apply three complexity limits, cheapest first: 128 KiB of
-  UTF-8 (`MAX_TEMPLATE_BYTES`, before lexing), 4096 lexer tokens with whitespace included
+  UTF-8 (`MAX_TEMPLATE_BYTES`, before lexing — the file is read only up to near the limit), 4096 lexer tokens with whitespace included
   (`MAX_TEMPLATE_TOKENS`, before parsing; `{{x}}` is 3 tokens, `{{ x }}` is 5), and an expression
   nested 16 deep (`MAX_EXPRESSION_DEPTH`, after parsing; every nested expression counts as one
   level, names and constants included, and a statement starts again at zero). A body over any of
