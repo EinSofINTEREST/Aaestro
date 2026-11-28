@@ -802,6 +802,9 @@ graphs/{name}.yaml
    - **이름 정제**: 형식을 통과하지 못한 ref 와 디렉토리 이름에서 온 경로는 에러 message · details ·
      카탈로그 `Problem` 에 실릴 때 출력할 수 없는 문자를 `?` 로 바꾼다 (`printable_label`). ref 는
      패턴에 **전체가** 맞아야 한다 — 끝의 개행 (`1.0.0\n`) 은 다른 버전으로 해석되지 않고 `MOD_001` 이다
+   - **크기 상한** (#784): 선언 YAML (모듈 · 에이전트 · 그래프 · 그룹 · 설정) 은 `core/yamlio.py` 가
+     `MAX_YAML_BYTES` (1 MiB) + 1 바이트까지만 읽고, 넘으면 파싱 전에 거절한다 — 모듈은 `MOD_003`,
+     설정 · 매니페스트는 `CFG_001` 이고 파일 내용은 싣지 않는다
 4. **Scope Neutrality**: 모듈 아티팩트는 전역 레지스트리 소속 — 리소스 스코프
    (global/group/local, [01-architecture.md](01-architecture.md)) 는 런타임 리소스
    (secrets/memory/artifact/quota) 에 적용되며, 모듈 가시성은 제한하지 않는다 (v0.1)

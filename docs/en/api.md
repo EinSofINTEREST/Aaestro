@@ -130,8 +130,9 @@ file to fix.
 Each problem is `{path, code, message, errors, reason}`: `path` is the file (or module version
 directory), `errors` lists the offending keys as `{field, problem}` for a schema violation, and
 `reason` says where a file could not be read — a repeated key (`duplicate key 'k' at line N`),
-a parse failure (`ScannerError at line N, column M`), or a file that is not text
-(`not valid UTF-8`). Neither carries the rejected value or a piece of the input; key names are
+a parse failure (`ScannerError at line N, column M`), a file that is not text
+(`not valid UTF-8`), or a file over the 1 MiB limit for one declaration or settings YAML
+(`file is larger than 1048576 bytes` — at most the limit plus one byte is read, and it is rejected before parsing). Neither carries the rejected value or a piece of the input; key names are
 reported (cut to 64 characters, non-printable characters replaced). A name mismatch carries the
 expected name (`located`), not the declared one.
 

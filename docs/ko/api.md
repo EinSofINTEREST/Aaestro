@@ -123,7 +123,8 @@ JSON 요청 본문에 같은 객체 키가 (어느 깊이에서든) 반복되면
 problem 하나는 `{path, code, message, errors, reason}` 이다. `path` 는 파일(또는 모듈 버전
 디렉토리), `errors` 는 스키마 위반이면 문제의 키를 `{field, problem}` 으로, `reason` 은 파일을
 읽지 못한 위치를 말한다 — 중복 키(`duplicate key 'k' at line N`), 파싱 실패
-(`ScannerError at line N, column M`), 텍스트가 아닌 파일(`not valid UTF-8`). 어느 쪽도 거절된
+(`ScannerError at line N, column M`), 텍스트가 아닌 파일(`not valid UTF-8`), 선언 · 설정 YAML 하나의 상한 1 MiB 를 넘는 파일
+(`file is larger than 1048576 bytes` — 상한 + 1 바이트까지만 읽고 파싱 전에 거절한다). 어느 쪽도 거절된
 값이나 입력 조각을 싣지 않는다. 키 이름은 나간다 (64자로 자르고 인쇄할 수 없는 문자는 바꾼다).
 이름 불일치는 기대 이름(`located`)만 싣고 선언에 적힌 이름은 싣지 않는다.
 
