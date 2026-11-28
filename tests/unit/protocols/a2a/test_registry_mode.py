@@ -323,12 +323,55 @@ async def test_the_callee_still_checks_the_delegation_depth_in_registry_mode(sta
     assert (await refused(caller.call("planner", deep))).code == ErrorCode.A2A_005
 
 
+async def test_an_oversized_ticket_is_malformed_and_never_reaches_the_registry():
+    """호출자가 고른 표가 misconfigured 를 만들지 못한다 — 레지스트리에 묻기 전에 거른다 (#728)."""
+    from aaestro.observability.metrics import Metrics
+    from aaestro.protocols.a2a.sdk import CALLER_HEADER
+    from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS, TICKET_HEADER
+    from aaestro.protocols.telemetry import A2aInboundTelemetry
+
+    class Asked:
+        called = False
+
+        async def verify_ticket(self, ticket):
+            self.called = True
+            raise AssertionError("must not ask")
+
+    verifier, metrics = Asked(), Metrics()
+    guard = InboundGuard(
+        server=A2AServer(agent="planner", allowlist=_allowlist()),
+        verifier=verifier,  # type: ignore[arg-type]
+        telemetry=A2aInboundTelemetry(metrics, callee="planner"),
+    )
+
+    err = await refused(
+        guard.admit({CALLER_HEADER: "researcher", TICKET_HEADER: "x" * (MAX_TICKET_CHARS + 1)})
+    )
+
+    assert err.code == ErrorCode.A2A_004 and not verifier.called
+    assert (
+        metrics.registry.get_sample_value(
+            "aaestro_a2a_refusals_total", {"callee": "planner", "reason": "malformed"}
+        )
+        == 1.0
+    )
+
+
 @pytest.mark.parametrize(
-    ("source", "reason"),
-    [("unreachable", "unreachable"), ("fresh", "denied"), ("cache", "denied")],
+    ("source", "rejected", "reason", "code", "retryable"),
+    [
+        ("unreachable", False, "unreachable", ErrorCode.ACC_002, True),
+        ("unreachable", True, "misconfigured", ErrorCode.A2A_004, False),
+        ("fresh", False, "denied", ErrorCode.A2A_004, False),
+        ("cache", False, "denied", ErrorCode.A2A_004, False),
+    ],
 )
-async def test_an_undecidable_ticket_is_counted_apart_from_a_denial(source, reason):
-    """레지스트리 장애로 판정하지 못한 거절은 거부와 대응이 다르다 — 따로 센다 (#420)."""
+async def test_an_undecidable_ticket_is_counted_apart_from_a_denial(
+    source, rejected, reason, code, retryable
+):
+    """판정 불가는 호출자가 재시도할 수 있는 ACC_002, 거부는 A2A_004 — 따로 센다 (#420 · #728)."""
+    from structlog.testing import capture_logs
+
     from aaestro.access.client import DecisionSource, Verdict
     from aaestro.observability.metrics import Metrics
     from aaestro.protocols.a2a.sdk import CALLER_HEADER
@@ -337,7 +380,7 @@ async def test_an_undecidable_ticket_is_counted_apart_from_a_denial(source, reas
 
     class Answering:
         async def verify_ticket(self, ticket):
-            return Verdict(None, False, source, DecisionSource(source))
+            return Verdict(None, False, source, DecisionSource(source), rejected)
 
     metrics = Metrics()
     guard = InboundGuard(
@@ -346,9 +389,17 @@ async def test_an_undecidable_ticket_is_counted_apart_from_a_denial(source, reas
         telemetry=A2aInboundTelemetry(metrics, callee="planner"),
     )
 
-    assert (
-        await refused(guard.admit({CALLER_HEADER: "researcher", TICKET_HEADER: "t"}))
-    ).code == ErrorCode.A2A_004
+    with capture_logs() as logs:
+        err = await refused(guard.admit({CALLER_HEADER: "researcher", TICKET_HEADER: "t"}))
+
+    assert (err.code, err.retryable) == (code, retryable)
+    errors = [entry for entry in logs if entry["log_level"] == "error"]
+    assert [entry["error_code"] for entry in errors] == (
+        ["A2A_004"] if reason == "misconfigured" else []
+    )
+    assert any(entry["event"] == "a2a inbound denied by registry" for entry in logs) is (
+        reason != "misconfigured"
+    )
     assert (
         metrics.registry.get_sample_value(
             "aaestro_a2a_refusals_total", {"callee": "planner", "reason": reason}

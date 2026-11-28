@@ -323,6 +323,24 @@ async def test_an_agent_gets_a_ticket_and_the_callee_verifies_it_with_its_own_id
     assert body["decision"] == "deny", "이 작업공간에는 연결 선언이 없다 — 표는 허가가 아니다"
 
 
+async def test_the_registry_accepts_exactly_the_ticket_length_the_callee_guard_lets_through(
+    api, registry
+):
+    """피호출자 guard 의 상한 (MAX_TICKET_CHARS) 과 레지스트리의 상한이 같다 (#728)."""
+    from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS
+
+    callee = registry.issue_identity("peer", "dep-1")
+
+    async def verify(size: int) -> int:
+        response = await api.post(
+            "/v1/access/a2a/verify", json={"ticket": "x" * size}, headers=bearer(callee)
+        )
+        return response.status_code
+
+    assert await verify(MAX_TICKET_CHARS) != 400
+    assert await verify(MAX_TICKET_CHARS + 1) == 400
+
+
 @pytest.mark.parametrize(
     ("path", "body"),
     [

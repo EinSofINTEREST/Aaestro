@@ -88,7 +88,10 @@ spec:
      세므로 guard 를 지난 뒤 SDK 가 낸 같은 코드도 든다) 을 함께 센다 (#724). 해석할 수 없는 본문은 SDK 에 넘기지 않고 앱이 `-32700` 으로 답하며, SDK 가 이런 거절에
      요청마다 남기는 로그 (ERROR · traceback 포함) 는 버린다 — 집계는 메트릭이 한다. SDK 의 내부
      오류 ERROR 는 그대로다. 호출자 이름은 라벨이 아니고 거절 로그의 `a2a_caller` 도 아니다 (확인되지 않은
-     주장이다). 카드 둘 (Control `/v1/card` ·
+     주장이다). 레지스트리에 닿지 못해 판정하지 못한 호출 (`unreachable`) 은 거부
+     (`A2A_004`) 가 아니라 `ACC_002` (network, retryable) 로 돌려보내고 호출자가 그 코드를 그대로 살린다 —
+     레지스트리가 피호출자 자신의 자격을 거절한 경우 (`misconfigured`) 는 도달 불가와 따로 세고 ERROR 로 남긴다.
+     카드 둘 (Control `/v1/card` ·
      A2A well-known) 은 push 를 광고하지 않는다 — push 설정 요청을 전부 거절하므로
 2. **Discovery**: 에이전트는 peer 의 주소를 직접 알지 못한다 —
    `AgentContext.peers` 로 주입된 (allowlist 기반) 목록만 조회 가능

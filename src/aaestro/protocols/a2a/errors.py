@@ -171,6 +171,22 @@ def not_allowed(
     )
 
 
+def undecidable(caller: str, callee: str) -> AaestroError:
+    """피호출자가 레지스트리 판정을 받지 못했다 — 인프라 장애라 재시도 가능 (``ACC_002``).
+
+    거부 (``A2A_004``) 가 아니다 — 레지스트리가 돌아오면 같은 호출이 통한다. 피호출자의 판정이므로
+    에러는 피호출자에 귀속한다.
+    """
+    return AaestroError(
+        category=ErrorCategory.NETWORK,
+        code=ErrorCode.ACC_002,
+        message=f"a2a call could not be decided: {caller} -> {callee}",
+        agent=callee,
+        retryable=True,
+        details={"a2a_caller": caller, "a2a_callee": callee},
+    )
+
+
 def depth_exceeded(caller: str, callee: str, *, depth: int, limit: int) -> AaestroError:
     """위임 체인이 상한을 넘음 — 순환 위임 방지."""
     return a2a_error(
@@ -190,5 +206,6 @@ __all__ = [
     "not_allowed",
     "submit_failed",
     "task_rejected",
+    "undecidable",
     "unreachable",
 ]

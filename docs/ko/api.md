@@ -1504,8 +1504,9 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
   store 에서 버린다 — 결과는 응답으로만 간다. 에이전트 안에서 취소로 끝난 실행은 `canceled` 태스크로
   답하므로 SDK 내부의 활성 태스크 레지스트리에도 남지 않는다 (#420).
 - **거절은 피호출자가 센다.** `aaestro_a2a_refusals_total{callee, reason}` 이 피호출자가
-  돌려보낸 요청을 사유별로 센다 — `no_credential`, `denied`, `unreachable` (레지스트리에 닿지 못함),
-  `malformed`, `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
+  돌려보낸 요청을 사유별로 센다 — `no_credential`, `denied`, `unreachable` (레지스트리에 닿지 못함 — 호출자는 `A2A_004` 가 아니라 재시도 가능한
+  `ACC_002` 를 받는다), `misconfigured` (레지스트리가 피호출자 자신의 자격을 거절 — 운영자가 고칠
+  설정이고 ERROR 로그), `malformed` (지나치게 긴 표도 여기서 센다), `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
   수 없는 JSON, JSON-RPC 모양이 아닌 요청, 잘못된 params, 틀린 `A2A-Version` 은 `malformed`, 없는
   메서드는 `unsupported`. 응답 코드로 세므로 검사를 지난 뒤 SDK 가 낸 같은 코드도 든다. 해석할 수 없는 본문은 SDK 에 닿기 전에 `-32700` 으로 답하고, SDK 가 이런
   거절에 요청마다 남기는 로그 (일부는 traceback 이 붙은 ERROR) 는 버린다 — 집계는 메트릭이 한다.

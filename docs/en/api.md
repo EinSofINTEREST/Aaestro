@@ -1626,7 +1626,8 @@ With or without a registry, an agent's A2A port answers two things only: the age
   `canceled` task, so the SDK's internal registry of active tasks lets it go too (#420).
 - **Refusals are counted on the callee.** `aaestro_a2a_refusals_total{callee, reason}` counts the
   requests the callee turned away — `no_credential`, `denied`, `unreachable`
-  (the registry could not be reached), `malformed`, `too_deep`, `unsupported`. Requests the SDK
+  (the registry could not be reached — the caller gets a retryable `ACC_002`, not `A2A_004`), `misconfigured`
+  (the registry rejected the callee's own credential — an operator fix, logged at ERROR), `malformed` (an over-long ticket counts here too), `too_deep`, `unsupported`. Requests the SDK
   rejects with a JSON-RPC error code are counted too (#724): unparseable JSON, a request that is
   not JSON-RPC, invalid params and a wrong `A2A-Version` as `malformed`, an unknown method as
   `unsupported`. They are counted by the response code, so the same codes raised by the SDK after

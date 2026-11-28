@@ -25,6 +25,7 @@ from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.http_auth import admit_first, presented_token, require_token
 from aaestro.orchestrator.bodies import parsed, then_guard
+from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -78,7 +79,7 @@ class TicketRequest(BaseModel):
 class VerifyRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    ticket: str = Field(min_length=1, max_length=512)
+    ticket: str = Field(min_length=1, max_length=MAX_TICKET_CHARS)
 
 
 class IdentityRequest(BaseModel):
