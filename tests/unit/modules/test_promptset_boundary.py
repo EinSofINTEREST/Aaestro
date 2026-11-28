@@ -576,8 +576,12 @@ def test_check_syntax_at_the_depth_limit_passes():
         "{{" + "+".join(["x"] * 17) + "}}",  # 산술 체인 — 왼쪽으로 쌓인다
         "{{x" + "|e" * 16 + "}}",  # 필터 체인
         "{{" + "f(" * 16 + "x" + ")" * 16 + "}}",  # 호출 인자
+        # Helper (Keyword · Pair · Operand) 는 깊이를 그대로 넘긴다 — 0 으로 돌리면 우회된다
+        "{{" + "f(a=" * 16 + "x" + ")" * 16 + "}}",  # 키워드 인자
+        "{{" + "{'a': " * 16 + "x" + "}" * 16 + "}}",  # 딕트 값
+        "{{" + "x == (" * 16 + "x" + ")" * 16 + "}}",  # 비교 피연산자
     ],
-    ids=["attr", "unary", "sum", "filter", "call"],
+    ids=["attr", "unary", "sum", "filter", "call", "keyword", "dict-value", "compare"],
 )
 def test_check_syntax_one_level_over_the_depth_limit_raises_depth(body):
     from aaestro.modules.boundary import TemplateTooComplexError, check_syntax

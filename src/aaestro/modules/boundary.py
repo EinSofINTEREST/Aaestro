@@ -260,8 +260,6 @@ def check_syntax(source: str) -> None:
             depth += 1
             if depth > MAX_EXPRESSION_DEPTH:
                 raise TemplateTooComplexError("depth", MAX_EXPRESSION_DEPTH)
-        elif not isinstance(node, nodes.Helper):
-            depth = 0  # 구문을 지나면 새 표현식이다
         pending.extend((child, depth) for child in node.iter_child_nodes())
 
 

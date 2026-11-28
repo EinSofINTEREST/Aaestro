@@ -271,7 +271,10 @@ Answer it.
   level, names and constants included, and a statement starts again at zero). A body over any of
   them is refused the same way — `MOD_003` at load, `MOD_004` at render, never retried, since the
   body and not the input is at fault. `details.kind` says which (`bytes` · `tokens` · `depth`) and
-  `details.limit` the limit; the body and its size are not included. The agentd load-time check
+  `details.limit` the limit; the body and its size are not included. Nesting deep enough to hit
+  the parser's recursion limit (about 80 levels of brackets or calls, measured) fails while
+  parsing, before the depth check: it is the same `MOD_003` / `MOD_004` with the message
+  "template nesting is too deep" and no `details.kind`. The agentd load-time check
   goes as far as parsing (syntax and refused statements); what
   only shows when a template is compiled or run — an unknown filter, a removed global — is
   `MOD_004` at render time. The publish check (the catalog listing deployment validation resolves
