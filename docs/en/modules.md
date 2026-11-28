@@ -264,7 +264,15 @@ Answer it.
   description.
 - **Syntax that bypasses the fence is refused**, when the promptset is loaded (`MOD_003` — the
   module was published broken, like a missing template file) and again on every render
-  (`MOD_004`). The agentd load-time check goes as far as parsing (syntax and refused statements); what
+  (`MOD_004`). Before compiling, both apply three complexity limits, cheapest first: 128 KiB of
+  UTF-8 (`MAX_TEMPLATE_BYTES`, before lexing), 4096 lexer tokens with whitespace included
+  (`MAX_TEMPLATE_TOKENS`, before parsing; `{{x}}` is 3 tokens, `{{ x }}` is 5), and an expression
+  nested 16 deep (`MAX_EXPRESSION_DEPTH`, after parsing; every nested expression counts as one
+  level, names and constants included, and a statement starts again at zero). A body over any of
+  them is refused the same way — `MOD_003` at load, `MOD_004` at render, never retried, since the
+  body and not the input is at fault. `details.kind` says which (`bytes` · `tokens` · `depth`) and
+  `details.limit` the limit; the body and its size are not included. The agentd load-time check
+  goes as far as parsing (syntax and refused statements); what
   only shows when a template is compiled or run — an unknown filter, a removed global — is
   `MOD_004` at render time. The publish check (the catalog listing deployment validation resolves
   refs from) goes further without rendering: it compiles every template and locale override in the

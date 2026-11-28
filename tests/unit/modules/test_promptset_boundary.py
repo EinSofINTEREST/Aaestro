@@ -491,6 +491,167 @@ def limited(promptset: LoadedPromptset, limit: int) -> LoadedPromptset:
     return promptset.model_copy(update={"variable_limit": limit})
 
 
+def _token_count(source: str) -> int:
+    from jinja2 import Environment
+
+    return sum(1 for _ in Environment().lex(source))  # noqa: S701
+
+
+# ``{{x}}`` 는 토큰 3개, 끝의 글 한 덩어리는 1개 — 상한 4096 에 정확히 맞춘다.
+# ``{{ x}}`` 는 공백 토큰이 하나 더 있어 4개다 — 한 토큰만 넘긴다
+AT_TOKEN_LIMIT = "{{x}}" * 1365 + "a"
+OVER_TOKEN_LIMIT = "{{ x}}" + "{{x}}" * 1364 + "a"
+
+
+def test_check_syntax_at_the_token_limit_passes():
+    from aaestro.modules.boundary import MAX_TEMPLATE_TOKENS, check_syntax
+
+    assert _token_count(AT_TOKEN_LIMIT) == MAX_TEMPLATE_TOKENS
+    check_syntax(AT_TOKEN_LIMIT)
+
+
+def test_check_syntax_one_token_over_the_limit_raises_too_complex():
+    from aaestro.modules.boundary import (
+        MAX_TEMPLATE_TOKENS,
+        TemplateTooComplexError,
+        check_syntax,
+    )
+
+    assert _token_count(OVER_TOKEN_LIMIT) == MAX_TEMPLATE_TOKENS + 1
+    with pytest.raises(TemplateTooComplexError):
+        check_syntax(OVER_TOKEN_LIMIT)
+
+
+def test_check_syntax_large_plain_text_is_one_token_and_passes():
+    from aaestro.modules.boundary import check_syntax
+
+    body = "plain words " * 10_000  # 바이트 상한 (128 KiB) 안
+    assert _token_count(body) == 1
+    check_syntax(body)
+
+
+MAX_BYTES = 128 * 1024
+
+
+def test_check_syntax_at_the_byte_limit_passes():
+    from aaestro.modules.boundary import MAX_TEMPLATE_BYTES, check_syntax
+
+    assert MAX_TEMPLATE_BYTES == MAX_BYTES
+    check_syntax("a" * MAX_BYTES)
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["a" * (MAX_BYTES + 1), "가" * (MAX_BYTES // 3 + 1)],
+    ids=["one-byte-over", "multibyte-fewer-chars-than-the-limit"],
+)
+def test_check_syntax_over_the_byte_limit_raises_bytes(body):
+    from aaestro.modules.boundary import TemplateTooComplexError, check_syntax
+
+    assert len(body.encode()) > MAX_BYTES
+    with pytest.raises(TemplateTooComplexError) as exc_info:
+        check_syntax(body)
+    assert exc_info.value.kind == "bytes"
+
+
+def _chain(depth: int) -> str:
+    """깊이 ``depth`` 의 속성 체인 — 이름이 한 단, 속성 접근마다 한 단."""
+    return "{{x" + ".a" * (depth - 1) + "}}"
+
+
+def test_check_syntax_at_the_depth_limit_passes():
+    from aaestro.modules.boundary import MAX_EXPRESSION_DEPTH, check_syntax
+
+    assert MAX_EXPRESSION_DEPTH == 16
+    check_syntax(_chain(16))
+    # 구문을 지나면 깊이는 0 으로 돌아간다 — 반복문 안의 같은 체인도 통과한다
+    check_syntax("{% for i in y %}" + _chain(16) + "{% endfor %}")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        _chain(17),
+        "{{" + "not " * 16 + "x}}",  # 단항 연산
+        "{{" + "+".join(["x"] * 17) + "}}",  # 산술 체인 — 왼쪽으로 쌓인다
+        "{{x" + "|e" * 16 + "}}",  # 필터 체인
+        "{{" + "f(" * 16 + "x" + ")" * 16 + "}}",  # 호출 인자
+    ],
+    ids=["attr", "unary", "sum", "filter", "call"],
+)
+def test_check_syntax_one_level_over_the_depth_limit_raises_depth(body):
+    from aaestro.modules.boundary import TemplateTooComplexError, check_syntax
+
+    with pytest.raises(TemplateTooComplexError) as exc_info:
+        check_syntax(body)
+    assert exc_info.value.kind == "depth"
+
+
+# kind → 본문. depth 둘과 bytes 둘은 qa 가 렌더 자식의 마감 · 메모리 상한으로 재현한 본문이다
+TOO_COMPLEX = {
+    # 바이트 상한 안에서 토큰 상한을 넘는다 — 7 KB · 5000 토큰, 6 KB · 약 6000 토큰
+    "tokens-outputs": ("tokens", 4096, "{{ x }}" * 1000),
+    "tokens-long-sum": ("tokens", 4096, "{{ " + "1+" * 3000 + "1 }}"),
+    "depth-attr": ("depth", 16, ("{{x" + ".a" * 100 + "}}") * 20),
+    "depth-filter": ("depth", 16, ("{{x" + "|e" * 200 + "}}") * 10),
+    "bytes-newlines": ("bytes", MAX_BYTES, "\n" * 10_000_000),
+    "bytes-comment": ("bytes", MAX_BYTES, "{#" + "\n" * 3_000_000 + "#}"),
+}
+
+
+@pytest.mark.parametrize(("kind", "limit", "body"), TOO_COMPLEX.values(), ids=TOO_COMPLEX)
+def test_load_template_over_a_complexity_limit_is_mod_003_without_values(
+    tmp_path, kind, limit, body
+):
+    with pytest.raises(AaestroError) as exc_info:
+        promptset_of(tmp_path, body, {"x": STRING})
+
+    error = exc_info.value
+    assert error.code == "MOD_003"
+    assert error.retryable is False
+    assert error.message == "template is too complex to compile: t"
+    assert error.details == {
+        "promptset": "promptsets/custom@0.1.0",
+        "template": "t",
+        "kind": kind,
+        "limit": limit,
+    }
+
+
+@pytest.mark.parametrize(("kind", "limit", "body"), TOO_COMPLEX.values(), ids=TOO_COMPLEX)
+def test_render_template_rewritten_over_a_complexity_limit_is_mod_004(tmp_path, kind, limit, body):
+    promptset = promptset_of(tmp_path, "{{ x }}", {"x": STRING})
+    template = tmp_path / "modules" / "promptsets" / "custom" / "0.1.0" / "templates" / "t.j2"
+    template.write_text(body, encoding="utf-8")
+
+    with pytest.raises(AaestroError) as exc_info:
+        promptset.render("t", x="PAYLOAD")
+
+    assert exc_info.value.code == "MOD_004"
+    assert exc_info.value.retryable is False
+    assert (exc_info.value.details["kind"], exc_info.value.details["limit"]) == (kind, limit)
+    assert "PAYLOAD" not in str(exc_info.value)
+
+
+def test_render_compile_recursion_error_is_mod_004_nesting(tmp_path, monkeypatch):
+    """상한 안의 본문도 컴파일에서 재귀 한도에 닿을 수 있다 — 그 분기는 MOD_004 로 남는다."""
+    from aaestro.modules.boundary import GuardedEnvironment
+
+    promptset = promptset_of(tmp_path, "{{ x }}", {"x": STRING})
+
+    def overflow(self, source, *args, **kwargs):  # type: ignore[no-untyped-def]
+        raise RecursionError
+
+    monkeypatch.setattr(GuardedEnvironment, "from_string", overflow)
+    with pytest.raises(AaestroError) as exc_info:
+        promptset.render("t", x="PAYLOAD")
+
+    assert exc_info.value.code == "MOD_004"
+    assert exc_info.value.retryable is False
+    assert exc_info.value.message == "template nesting is too deep: t"
+    assert exc_info.value.__cause__ is None
+
+
 def test_limit_constants_are_pinned():
     """문서가 말하는 값이다 — 조용히 바뀌지 않게 고정한다."""
     from aaestro.modules import boundary, budget
@@ -502,6 +663,9 @@ def test_limit_constants_are_pinned():
     assert budget.ELEMENT_COST == 2
     assert boundary.MAX_NUMBER_DIGITS == 4300
     assert boundary.FENCE_COST == 92
+    assert boundary.MAX_TEMPLATE_TOKENS == 4096
+    assert boundary.MAX_TEMPLATE_BYTES == 128 * 1024
+    assert boundary.MAX_EXPRESSION_DEPTH == 16
 
 
 def test_oversized_value_is_cut_and_the_prompt_says_so(tmp_path):
