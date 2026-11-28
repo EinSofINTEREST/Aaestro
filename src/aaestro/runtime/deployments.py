@@ -1442,13 +1442,20 @@ class DeploymentManager:
     def sidecars(self) -> McpSidecars:
         """이 배포들의 MCP 사이드카 — 상태가 없으므로 부를 때마다 만든다."""
         return McpSidecars(
-            client=self.launcher.engine.client, proxy=self.sidecar_proxy, holds=self._holds
+            client=self.launcher.engine.client,
+            proxy=self.sidecar_proxy,
+            holds=self._holds,
+            name_held_by_other=self._name_held_by_other,
         )
 
     def _holds(self, deployment_id: str) -> bool:
         """이 배포가 지금 이름을 쥐는가 — `_claim` 과 같은 기준 (기록의 상태)."""
         record = self.store.get(deployment_id)
         return record is not None and record.status in _HOLDS_DECLARATIONS
+
+    def _name_held_by_other(self, agent: str, deployment_id: str) -> bool:
+        """``deployment_id`` 말고 이 에이전트 이름을 쥔 배포가 있는가 — `_claim` 과 같은 기준."""
+        return bool(_holders(self.store.list(), [agent]).get(agent, frozenset()) - {deployment_id})
 
     def _check_sidecars(self, manifests: Sequence[AgentManifest]) -> None:
         """프록시를 켠 배포는 프록시를 사이드카 네트워크에 붙일 수 있어야 사이드카를 띄운다 (#304).

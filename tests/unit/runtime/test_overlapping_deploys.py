@@ -801,3 +801,22 @@ def test_a_failed_commit_leaves_the_connection_usable(tmp_path):
 
     assert store.create(interrupted_record("dep-b")) == {}
     assert [r.deployment_id for r in store.list()] == ["dep-b"]
+
+
+async def test_a_late_teardown_in_another_control_plane_spares_the_new_deployments_network(
+    planes, tmp_path
+):
+    """다른 control plane 의 늦은 정리가 사이드카 목록을 비어서 본 순간 (대체 배포가 네트워크만
+    세우고 사이드카는 아직) 에도 그 네트워크를 지우지 않는다 — 공유 저장소에서 이름을 쥔 배포를 본다
+    (#794). 쥔 배포가 없으면 지금처럼 지운다."""
+    make, fake = planes
+    path = tmp_path / "deployments.db"
+    a, b = make(SqliteDeploymentStore(path)), make(SqliteDeploymentStore(path))
+    record = await a.deploy("solo")
+    fake.remove(fake.find(SIDECAR))  # 대체 배포의 사이드카가 아직 서지 않은 순간
+
+    await b.sidecars.stop("alpha", deployment="dep-gone")
+
+    assert SIDECAR_NET not in fake.removed_networks
+    await a.teardown(record.deployment_id)
+    assert SIDECAR_NET in fake.removed_networks

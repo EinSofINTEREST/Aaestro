@@ -163,11 +163,16 @@ class McpSidecars:
             쪽 (`DeploymentManager`) 이 넘긴다. 다른 배포 라벨의 사이드카는 그 배포가 살아 있을 때만
             지킨다 — 죽은 배포의 잔재는 교체 · 정리 대상이다 (#794). None 이면 다른 배포 라벨을 전부
             살아 있는 것으로 본다 (fail-closed). 예외를 던지면 확인하지 못한 것으로 본다.
+        name_held_by_other: (에이전트, 배포 id) — 그 배포 말고 이 에이전트 이름을 쥔 배포가 있는가.
+            배포 저장소는 control plane 프로세스 사이에 공유되므로 다른 프로세스가 세운 대체 배포도
+            보인다 — 해체가 그 배포의 사이드카 네트워크를 지우지 않게 (#794). None 이면 묻지 않는다.
+            예외를 던지면 쥔 것으로 본다 (지우지 않는 쪽이 안전).
     """
 
     client: DockerClient
     proxy: ProxyAttachment | None = None
     holds: Callable[[str], bool] | None = None
+    name_held_by_other: Callable[[str, str], bool] | None = None
 
     def agent_networks(self, manifest: AgentManifest) -> tuple[str, ...]:
         """에이전트 컨테이너가 더 붙을 네트워크 — 프록시가 부르는 배포면 없다."""
@@ -217,35 +222,68 @@ class McpSidecars:
         ``deployment`` 의 것만 지운다 — 살아 있는 다른 배포의 사이드카와 주인을 확인하지 못한 것은
         남기고, 그 네트워크도 건드리지 않는다 (그 배포가 아직 쓴다, #794). 배포 라벨이 없는
         사이드카 (라벨 도입 전에 뜬 것) 와 이름을 놓은 배포의 잔재는 지운다 (`holds`, #676).
+
+        네트워크와 프록시 연결은 둘 중 하나면 남긴다 — 사이드카 목록을 읽지 못했을 때 (남은
+        사이드카가 다른 배포의 것일 수 있다), 그리고 이 에이전트 이름을 다른 배포가 쥘 때
+        (`name_held_by_other` — 다른 control plane 이 세운 대체 배포가 같은 이름의 네트워크를
+        쓴다, #794). 대가로 빈 네트워크가 다음 기동 · 정지까지 남을 수 있다. 프록시를 뗀 뒤
+        네트워크 삭제가 실패하면 (그 사이 대체 배포의 사이드카가 붙었을 수 있다) 프록시를 같은
+        별칭으로 다시 붙인다. 남는 한계: 확인과 삭제 사이에 대체 배포가 서면 그 기동은 retryable
+        ``RT_001`` 로 실패할 수 있다.
         """
         network = sidecar_network(agent)
         try:
             labeled = await asyncio.to_thread(
                 self.client.labeled, {AGENT_LABEL: agent, ROLE_LABEL: SIDECAR_ROLE}
             )
-        except Exception as err:  # noqa: BLE001 — 찾지 못해도 네트워크 정리는 한다; 로그로 드러낸다
+        except Exception as err:  # noqa: BLE001 — 남은 사이드카를 모르면 네트워크도 남긴다; 로그로 드러낸다
             log.warning("mcp sidecars could not be listed", agent=agent, error=type(err).__name__)
-            labeled = ()
+            return
         spared = False
         for container_id in labeled:
             if await self._foreign(agent, container_id, deployment) is None:
                 await self._discard(agent, container_id)
             else:
                 spared = True
-        if spared:
+        if spared or await self._taken_over(agent, deployment):
             return
-        if self.proxy is not None:
-            # 프록시를 먼저 떼야 네트워크가 지워진다 — 붙은 컨테이너가 있으면 Docker 가 거절한다
-            await self._quietly(agent, self.client.disconnect, network, self.proxy.container)
-        await self._quietly(agent, self.client.remove_network, network)
+        if self.proxy is None:
+            await self._quietly(agent, self.client.remove_network, network)
+            return
+        # 프록시를 먼저 떼야 네트워크가 지워진다 — 붙은 컨테이너가 있으면 Docker 가 거절한다
+        detached = await self._quietly(agent, self.client.disconnect, network, self.proxy.container)
+        if await self._quietly(agent, self.client.remove_network, network) or not detached:
+            return
+        # 지우지 못했다면 그 사이 대체 배포의 사이드카가 붙었을 수 있다 — 프록시를 떼 둔 채 두면
+        # 그 배포는 READY 인데 도구 호출이 닿지 않는다
+        try:
+            await asyncio.to_thread(
+                self.client.connect, network, self.proxy.container, aliases=(self.proxy.alias,)
+            )
+        except Exception as err:  # noqa: BLE001 — 정리는 끝까지 간다; 로그로 드러낸다
+            log.warning("egress proxy could not be reattached to the mcp sidecar network",
+                        agent=agent, network=network, error=type(err).__name__)  # fmt: skip
 
-    async def _quietly(self, agent: str, call: Callable[..., None], *args: str) -> None:
-        """네트워크 정리 한 단계 — 실패는 남은 정리를 막지 않고 로그로 드러낸다."""
+    async def _taken_over(self, agent: str, deployment: str) -> bool:
+        """이 에이전트 이름을 다른 배포가 쥐는가 — 네트워크를 지우기 직전에 묻는다."""
+        if self.name_held_by_other is None:
+            return False
+        try:
+            return await asyncio.to_thread(self.name_held_by_other, agent, deployment)
+        except Exception as err:  # noqa: BLE001 — 확인하지 못하면 지우지 않는다; 로그로 드러낸다
+            log.warning("mcp sidecar network owner could not be checked", agent=agent,
+                        network=sidecar_network(agent), error=type(err).__name__)  # fmt: skip
+            return True
+
+    async def _quietly(self, agent: str, call: Callable[..., None], *args: str) -> bool:
+        """네트워크 정리 한 단계 — 실패는 남은 정리를 막지 않고 로그로 드러낸다. 성공하면 True."""
         try:
             await asyncio.to_thread(call, *args)
         except Exception as err:  # noqa: BLE001
             log.warning("mcp sidecar network cleanup failed", agent=agent, network=args[0],
                         step=call.__name__, error=type(err).__name__)  # fmt: skip
+            return False
+        return True
 
     async def _network(self, agent: str, server: McpServerSpec, network: str) -> None:
         image = server.sidecar.image if server.sidecar else ""
@@ -349,7 +387,9 @@ class McpSidecars:
             )
             if owner is None or owner == deployment:
                 return None
-            return owner if self.holds is None or self.holds(owner) else None
+            if self.holds is None or await asyncio.to_thread(self.holds, owner):
+                return owner
+            return None
         except Exception as err:  # noqa: BLE001 — 가르지 못하면 지우지 않는다; 로그로 드러낸다
             log.warning("mcp sidecar owner could not be checked", agent=agent,
                         container_id=container_id[:12], error=type(err).__name__)  # fmt: skip

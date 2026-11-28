@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+
 import pytest
 
 from aaestro.core.errors import AaestroError, ErrorCode
@@ -536,3 +538,105 @@ async def test_a_sidecar_whose_owner_lookup_fails_is_kept():
     assert info.value.code == ErrorCode.RT_001 and info.value.retryable
     assert theirs not in docker.removed
     assert docker.removed_networks == []
+
+
+async def test_stop_leaves_the_network_when_the_sidecars_cannot_be_listed():
+    """남은 사이드카를 모르면 그것이 다른 배포의 것일 수 있다 — 네트워크 · 프록시 연결을 남긴다."""
+
+    class Unlisted(FakeDockerClient):
+        def labeled(self, labels):
+            raise RuntimeError("daemon hiccup")
+
+    docker = Unlisted()
+    sidecars = McpSidecars(docker, proxy=PROXY)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
+
+    await sidecars.stop("researcher", deployment=DEPLOYMENT)
+
+    assert docker.disconnected == []
+    assert docker.removed_networks == []
+
+
+@pytest.mark.parametrize(
+    ("held", "cleaned"), [(True, False), (False, True), (RuntimeError("store down"), False)]
+)
+async def test_stop_leaves_the_network_while_another_deployment_holds_the_name(held, cleaned):
+    """대체 배포가 같은 이름의 네트워크를 이미 세웠을 수 있다 — 다른 배포가 이름을 쥐거나 확인하지
+    못하면 지우지 않는다 (#794)."""
+    asked = []
+
+    def name_held_by_other(agent, deployment):
+        asked.append((agent, deployment))
+        if isinstance(held, Exception):
+            raise held
+        return held
+
+    docker = FakeDockerClient()
+    sidecars = McpSidecars(docker, proxy=PROXY, name_held_by_other=name_held_by_other)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
+
+    await sidecars.stop("researcher", deployment=DEPLOYMENT)
+
+    assert asked == [("researcher", DEPLOYMENT)]
+    assert docker.removed  # 자기 사이드카는 어느 쪽이든 지운다
+    assert docker.removed_networks == (["aaestro-researcher--mcp"] if cleaned else [])
+    assert bool(docker.disconnected) == cleaned
+
+
+async def test_the_owner_lookup_runs_off_the_event_loop():
+    """`holds` 는 동기 저장소 호출이다 — 이벤트 루프 스레드에서 부르지 않는다."""
+    loop_thread = threading.current_thread()
+    seen = []
+
+    def holds(deployment):
+        seen.append(threading.current_thread())
+        return True
+
+    docker = FakeDockerClient()
+    foreign_sidecar(docker)
+
+    await McpSidecars(docker, holds=holds).stop("researcher", deployment=DEPLOYMENT)
+
+    assert seen and all(thread is not loop_thread for thread in seen)
+
+
+@pytest.mark.parametrize("removable", [True, False])
+async def test_stop_reattaches_the_proxy_when_the_network_cannot_be_removed(removable):
+    """뗀 뒤 네트워크를 지우지 못하면 그 사이 대체 배포의 사이드카가 붙었을 수 있다 — 프록시를 같은
+    별칭으로 다시 붙여 그 배포의 도구 호출이 닿게 둔다 (#794). 지웠으면 다시 붙이지 않는다."""
+
+    class Busy(FakeDockerClient):
+        def remove_network(self, name):
+            if not removable:
+                raise RuntimeError("network has active endpoints")
+            super().remove_network(name)
+
+    docker = Busy()
+    sidecars = McpSidecars(docker, proxy=PROXY)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
+    attached = list(docker.connected)
+
+    await sidecars.stop("researcher", deployment=DEPLOYMENT)
+
+    reattached = docker.connected[len(attached) :]
+    assert docker.disconnected == [("aaestro-researcher--mcp", PROXY.container)]
+    expected = [] if removable else [("aaestro-researcher--mcp", PROXY.container, (PROXY.alias,))]
+    assert reattached == expected
+
+
+async def test_the_name_holder_lookup_runs_off_the_event_loop():
+    """`name_held_by_other` 도 동기 저장소 호출이다 — 이벤트 루프 스레드에서 부르지 않는다."""
+    loop_thread = threading.current_thread()
+    seen = []
+
+    def name_held_by_other(agent, deployment):
+        seen.append(threading.current_thread())
+        return False
+
+    docker = FakeDockerClient()
+    sidecars = McpSidecars(docker, name_held_by_other=name_held_by_other)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
+
+    await sidecars.stop("researcher", deployment=DEPLOYMENT)
+
+    assert seen and all(thread is not loop_thread for thread in seen)
