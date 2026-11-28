@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import secrets
 import time
 import uuid
 from collections.abc import Awaitable, Callable
@@ -21,6 +22,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode, GraphTopology
+from aaestro.orchestrator.builder import TASK_SCOPE_KEY, task_scope
 from aaestro.orchestrator.runstore import RunRecord, participation
 from aaestro.orchestrator.telemetry import (
     STATUS_COMPLETED,
@@ -79,6 +81,15 @@ class RunHandle:
     lease_until: float = 0.0
     """이 프로세스가 저장소에 **실제로 쓴** 임대 만료 시각 — 갱신이 실패하는 동안의 정지 시각을
     여기서 잰다 (`hold_lease`). mission · service 가 같이 쓴다 (#723)."""
+    epoch: int = 0
+    """기록의 ``epoch`` — 노드 task_id 의 범위 (#743). 재개가 기록에서 읽는다."""
+    nonce: str = field(default_factory=lambda: secrets.token_hex(16))
+    """run 의 무작위 값 — 노드 task_id 의 범위 (#743). 새 run 은 여기서 정해 기록에 남기고, 재개는
+    기록 (저장소가 없으면 이 프로세스의 앞선 핸들) 의 값을 쓴다."""
+    origin_iteration: int = -1
+    """service: 이번 (또는 다음) iteration 입력의 출처 iteration — ``RunRecord`` 와 같다 (#743)."""
+    origin_attempt: int = 0
+    """service: 같은 입력으로 다시 돈 횟수 (#743)."""
 
     _drain: bool = field(default=False, init=False)
 
@@ -314,6 +325,10 @@ class RunManager:
             drain=handle.drain_requested,
             owner=self.lease.owner,
             lease_until=handle.lease_until,
+            epoch=handle.epoch,
+            origin_iteration=handle.origin_iteration,
+            origin_attempt=handle.origin_attempt,
+            nonce=handle.nonce,
             **(participation(topology) if topology is not None else {}),
         )
 
@@ -389,6 +404,7 @@ class RunManager:
         announced: bool = False,
         lease_until: float = 0.0,
         iteration: int = 0,
+        origin: tuple[int, int] | None = None,
     ) -> RunHandle:
         """Reserve a run slot for a graph.
 
@@ -407,6 +423,8 @@ class RunManager:
             iteration: 이어갈 회차 — 첫 기록부터 이 값이어야 한다. 0 으로 먼저 쓰면 첫 회차가
                 끝나기 전에 죽은 재개의 기록이 회차 0 을 가리켜, 다음 재개가 이어갈 thread 를
                 찾지 못한다 (#662).
+            origin: service 첫 iteration 의 (입력 출처, 시도) — 임대 만료로 가져간 재개가 기록의
+                값을 넘긴다 (#743). 없으면 새 입력 ``(iteration - 1, 0)`` 이다.
 
         Returns:
             The run handle.
@@ -441,6 +459,11 @@ class RunManager:
             lease_until=lease_until,
             iteration=iteration,
         )
+        handle.origin_iteration, handle.origin_attempt = origin or (iteration - 1, 0)
+        if resuming and existing is not None and self._store is None:
+            # 저장소가 없으면 이 프로세스의 앞선 핸들이 run 의 기록이다 — 같은 nonce 로 잇고,
+            # 끝난 run 을 다시 여는 것이므로 reopen 처럼 epoch 를 올린다 (#743)
+            handle.nonce, handle.epoch = existing.nonce, existing.epoch + 1
         if resuming or announced or self._store is None:
             written = self.publish(handle, topology=topology)
         else:
@@ -451,6 +474,12 @@ class RunManager:
         if not written:
             # 202 를 내고 첫 갱신에서야 임대를 잃은 것으로 드러나지 않게 지금 거절한다
             raise run_refused(resolved_id, topology.name)
+        if (resuming or announced) and self._store is not None:
+            # 이어받는 기록의 nonce · epoch 로 task_id 를 잇는다 — 죽은 소유자가 보낸 id 와 같아야
+            # 합류한다. 옛 기록 (빈 nonce) 은 방금 갱신이 이 핸들의 값으로 채웠다 (#743)
+            record = self._store.get(resolved_id)
+            if record is not None:
+                handle.nonce, handle.epoch = record.nonce or handle.nonce, record.epoch
         self._runs[handle.run_id] = handle
         telemetry = self._telemetry(handle)
         if telemetry is not None:
@@ -505,6 +534,10 @@ class RunManager:
             status=RunStatus(record.status),
             iteration=record.iteration,
             failure_streak=record.failure_streak,
+            epoch=record.epoch,
+            origin_iteration=record.origin_iteration,
+            origin_attempt=record.origin_attempt,
+            nonce=record.nonce or secrets.token_hex(16),
         )
         if record.drain:
             handle.request_drain()
@@ -636,12 +669,14 @@ class ServiceRunner:
             and record.owner not in ("", self._lease.owner)
         )
 
-    def _publish(self, handle: RunHandle) -> None:
-        """iteration 진행을 프로세스 밖에서 볼 수 있게 남긴다."""
-        if self._store is None or handle.lease_lost:
+    def _publish(self, handle: RunHandle) -> bool:
+        """iteration 진행을 프로세스 밖에서 볼 수 있게 남긴다 — 임대를 잃었으면 False."""
+        if self._store is None:
+            return True
+        if handle.lease_lost:
             # 임대를 잃은 뒤의 기록 (정지 · 진행) 은 쓰지 않는다 — 기록은 running 으로 남아
             # 다음 소유자가 가져가고, 이미 가져갔다면 그쪽의 것이다
-            return
+            return False
         written = self._store.upsert(
             RunRecord(
                 run_id=handle.run_id,
@@ -652,11 +687,36 @@ class ServiceRunner:
                 failure_streak=handle.failure_streak,
                 drain=handle.drain_requested,
                 owner=self._lease.owner if self._lease is not None else "",
+                origin_iteration=handle.origin_iteration,
+                origin_attempt=handle.origin_attempt,
+                nonce=handle.nonce,
             )
         )
         if not written:
             # 저장소가 거절했다 — 기록의 소유자가 바뀌었다. 다음 경계에서 루프를 멈춘다
             _mark_lost(handle)
+        return written
+
+    def _next_attempt(self, handle: RunHandle, origin: tuple[int, int]) -> tuple[int, int]:
+        """실패 뒤 같은 입력의 다음 시도 — 실패를 겪은 그 자리에서 기록까지 한다 (#743).
+
+        시도를 올리지 않으면 재시도가 옛 실패 결과 (완료 캐시) 에 합류한다. 다음 iteration 직전까지
+        기록을 미루면 그 사이 임대를 잃은 경우 기록에 실패한 시도가 남아, 재개가 같은 id 로 캐시된
+        실패를 받는다. 여기서 기록하지 못해도 (저장소 장애) 다음 iteration 직전의 기록이 다시
+        시도하고, 그것도 실패하면 iteration 을 시작하지 않는다.
+        """
+        handle.origin_iteration, handle.origin_attempt = origin[0], origin[1] + 1
+        try:
+            self._publish(handle)
+        except AaestroError as err:
+            log.warning(
+                "service retry origin not recorded",
+                graph=handle.graph,
+                run_id=handle.run_id,
+                iteration=handle.iteration,
+                error_code=err.code,
+            )
+        return handle.origin_iteration, handle.origin_attempt
 
     def _record_iteration(self, status: str) -> None:
         """iteration 결과를 메트릭에 남긴다 — 메트릭 미주입 시 무동작."""
@@ -714,6 +774,9 @@ class ServiceRunner:
         # 방금 끝난 iteration 의 인덱스 — 그 state 로 다음 입력을 만들 때가 압축의 경계다.
         # 실패한 iteration 뒤에는 None 이다: state 가 그대로라 다시 지날 경계가 없다
         boundary = pending_boundary
+        # 다음 iteration 입력의 (출처, 시도) — 노드 task_id 의 범위다 (#743). 첫 값은 핸들의 것:
+        # 임대 만료로 가져간 재개면 죽은 소유자가 쓰던 값이라 같은 task_id 로 그 실행에 합류한다
+        origin = (handle.origin_iteration, handle.origin_attempt)
 
         while not self._drain_wanted(handle):
             if max_iterations is not None and handle.iteration >= max_iterations:
@@ -728,6 +791,11 @@ class ServiceRunner:
                         break
                     state = compacted
                 boundary = None
+                handle.origin_iteration, handle.origin_attempt = origin
+                # 시작 **전에** 남긴다 — 도중에 죽으면 다음 소유자가 이 값으로 같은 task_id 를 낸다
+                # 남기지 못하면 (임대를 잃었다 · 저장소 장애) 시작하지 않는다
+                if not self._publish(handle):
+                    break
                 state = await self._iterate(handle, state)
             except asyncio.CancelledError:
                 # 협조적 취소는 그대로 전파한다 (drain/shutdown 경로)
@@ -737,14 +805,17 @@ class ServiceRunner:
             except AaestroError as err:
                 if self._record_failure(handle, err):
                     return handle
+                origin = self._next_attempt(handle, origin)
                 continue
             except Exception as err:
                 # 예상 못한 예외가 전파되면 handle 이 running 인 채 남아 슬롯이 샌다
                 if self._record_failure(handle, self._wrap_unexpected(err, handle)):
                     return handle
+                origin = self._next_attempt(handle, origin)
                 continue
 
             boundary = handle.iteration - 1  # _iterate 가 이미 카운터를 올렸다
+            origin = (boundary, 0)
             handle.failure_streak = 0
             self._record_iteration(STATUS_COMPLETED)
             self._publish(handle)
@@ -763,7 +834,14 @@ class ServiceRunner:
         실패하든 성공하든 iteration 은 진행한 것으로 센다 — 그래야 실패가 반복돼도
         ``max_iterations`` 경계가 유효하고, checkpoint thread 도 매번 새로 열린다.
         """
-        config = {"configurable": {"thread_id": iteration_thread(handle.run_id, handle.iteration)}}
+        origin = f"{handle.origin_iteration}:{handle.origin_attempt}"
+        scope = task_scope(handle.nonce, handle.epoch, origin)
+        config = {
+            "configurable": {
+                "thread_id": iteration_thread(handle.run_id, handle.iteration),
+                TASK_SCOPE_KEY: scope,
+            }
+        }
         try:
             result = await self._graph.ainvoke(state, config)
         finally:

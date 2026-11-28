@@ -201,3 +201,54 @@ async def test_routing_skips_a_stopped_replica():
     await agents.stop("echo", replica=1)
 
     assert [agents.route("echo") for _ in range(3)] == [survivor] * 3
+
+
+# --- task_id 로 고정하는 라우팅 (#743) ---------------------------------------------
+
+
+async def test_routing_by_key_sends_the_same_task_to_the_same_replica():
+    """재개가 보낸 같은 task_id 가 옛 실행을 받은 레플리카로 가야 agentd 가 둘을 합친다."""
+    agents = launcher(FakeDockerClient())
+    await launch_replicas(agents, 2)
+
+    picked = {agents.route("echo", key="task-1") for _ in range(4)}
+
+    assert len(picked) == 1
+
+
+async def test_routing_by_key_spreads_different_tasks():
+    agents = launcher(FakeDockerClient())
+    await launch_replicas(agents, 2)
+
+    picked = {id(agents.route("echo", key=f"task-{i}")) for i in range(32)}
+
+    assert len(picked) == 2
+
+
+async def test_routing_by_key_is_the_same_in_another_process():
+    """재개하는 쪽은 다른 프로세스다 — 같은 레플리카 집합이면 같은 번호를 고른다."""
+    first, second = launcher(FakeDockerClient()), launcher(FakeDockerClient())
+    await launch_replicas(first, 3)
+    await launch_replicas(second, 3)
+
+    def replica(agents: AgentLauncher, key: str) -> int:
+        client = agents.route("echo", key=key)
+        return next(r.replica for r in agents.replicas_of("echo") if r.client is client)
+
+    assert [replica(first, f"t-{i}") for i in range(16)] == [
+        replica(second, f"t-{i}") for i in range(16)
+    ]
+
+
+async def test_routing_by_key_moves_only_the_keys_of_a_gone_replica():
+    """rendezvous — 레플리카 하나가 빠지면 다른 레플리카에 있던 키는 그대로다."""
+    agents = launcher(FakeDockerClient())
+    await launch_replicas(agents, 3)
+    before = {f"t-{i}": agents.route("echo", key=f"t-{i}") for i in range(32)}
+    gone = agents.replicas_of("echo")[2].client
+    await agents.stop("echo", replica=2)
+
+    after = {key: agents.route("echo", key=key) for key in before}
+
+    assert all(after[key] is client for key, client in before.items() if client is not gone)
+    assert gone not in after.values()

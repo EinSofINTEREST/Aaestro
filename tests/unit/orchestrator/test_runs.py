@@ -302,6 +302,23 @@ def test_routed_clients_follow_the_launcher_and_miss_cleanly():
     assert len(clients) == 0 and list(clients) == []
 
 
+async def test_routed_clients_pin_a_node_task_to_one_replica_by_its_id():
+    """노드 태스크는 task_id 로 고정된다 (#743) — 재개가 보낸 같은 id 가 옛 실행에 합류하게."""
+    from aaestro.runtime.docker.engine import DockerEngine
+    from aaestro.runtime.launcher import AgentLauncher
+    from tests.fixtures.fake_docker import FakeDockerClient
+    from tests.unit.runtime.test_replicas import launch_replicas
+
+    launcher = AgentLauncher(engine=DockerEngine(client=FakeDockerClient()))
+    await launch_replicas(launcher, 2)
+    clients = RoutedClients(launcher)
+
+    assert {id(clients.for_task("echo", "t-1")) for _ in range(4)} == {
+        id(launcher.route("echo", key="t-1"))
+    }
+    assert clients.for_task("planner", "t-1") is None
+
+
 async def test_the_record_is_readable_right_after_submit_without_yielding(parts):
     """202 직후의 GET 이 404 면 안 된다 — 드라이버가 아니라 제출이 기록을 쓴다."""
     store, _, _, mission, _ = parts
