@@ -378,6 +378,31 @@ def create_app(
             "status": "queued",
         }
 
+    @api.post("/v1/runs/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
+    async def cancel_run(run_id: str) -> dict[str, Any]:
+        """Ask the replica running a direct task to cancel it.
+
+        **접수만 하고 돌아옵니다** — 결과는 원래 invoke · stream 이 ``canceled`` (또는 먼저
+        끝났으면 ``completed``) 로 답합니다. steer 와 같은 순서로 저장소를 먼저 봅니다: 기록 없는
+        ``direct-`` id 만 진행 중 direct 태스크로 가고, 그래프 run 은 501 입니다 (drain 으로
+        멈춘다).
+        """
+        record = store.get(run_id)
+        if record is None:
+            if run_id.startswith(DIRECT_RUN_PREFIX):
+                return await _cancel_direct(direct, run_id)
+            raise unknown_run(run_id)
+        log.warning(
+            "run cancel refused",
+            graph=record.graph,
+            run_id=run_id,
+            error_code=str(ErrorCode.GRAPH_001),
+            reason="graph run cancel is not supported",
+        )
+        return not_driven_here(  # type: ignore[return-value]
+            run_id, "cancelling a graph run is not supported; drain it"
+        )
+
     if catalog is not None:
         _mount_catalog(api, catalog)
     if author is not None:
@@ -961,14 +986,8 @@ def _steer_request(
     (``caller_run_id`` — 기록 없는 direct 분기) ``run_id`` 는 식별자 규칙이다. 기록이 있는 그래프
     run 의 id 는 저장소에서 찾은 값이라 거르지 않는다. 거절 줄에는 통과한 필드만 싣는다.
     """
-    if caller_run_id and (problem := identifier_problem(run_id)) is not None:
-        log.warning(
-            "run steer refused",
-            graph=graph,
-            error_code=str(ErrorCode.VAL_002),
-            reason=problem.value,
-        )
-        raise _malformed_steer("run_id", problem)
+    if caller_run_id:
+        _refuse_malformed_run_id(run_id, operation="steer", event="run steer refused")
     request = _parsed(body, SteerRequest)
     issuer = steer_issuer_problem(request.by)
     node = identifier_problem(request.node) if request.node is not None else None
@@ -983,7 +1002,7 @@ def _steer_request(
             ),
         )
     elif node is not None:
-        reason, error = node.value, _malformed_steer("node", node)
+        reason, error = node.value, _malformed_identifier("node", node, operation="steer")
     else:
         return request
     log.warning(
@@ -999,13 +1018,42 @@ def _steer_request(
     raise error
 
 
-def _malformed_steer(field: str, problem: IdentifierProblem) -> AaestroError:
+def _malformed_identifier(
+    field: str, problem: IdentifierProblem, *, operation: str
+) -> AaestroError:
     """식별자 거절 — agentd 의 식별자 거절과 같은 모양, 받은 값은 싣지 않는다 (02 API Rules 3)."""
     return AaestroError(
         category=ErrorCategory.VALIDATION,
         code=ErrorCode.VAL_002,
-        message="steer identifier is malformed",
+        message=f"{operation} identifier is malformed",
         details={"field": field, "reason": problem.value},
+    )
+
+
+def _refuse_malformed_run_id(run_id: str, *, operation: str, event: str) -> None:
+    """기록 없는 direct 분기의 경로 ``run_id`` 는 호출자 문자열이다 — 식별자 규칙을 먼저 본다.
+
+    틀린 값은 거절 줄 · 응답 어디에도 싣지 않는다 (#763).
+    """
+    problem = identifier_problem(run_id)
+    if problem is None:
+        return
+    log.warning(
+        event,
+        graph=DIRECT_GRAPH,
+        error_code=str(ErrorCode.VAL_002),
+        reason=problem.value,
+    )
+    raise _malformed_identifier("run_id", problem, operation=operation)
+
+
+def _direct_not_in_flight(**details: str) -> AaestroError:
+    """끝났거나 · 모르거나 · 다른 control plane 인스턴스의 direct 태스크."""
+    return AaestroError(
+        category=ErrorCategory.NOT_FOUND,
+        code=ErrorCode.NF_001,
+        message="direct task is not in flight",
+        details=details,
     )
 
 
@@ -1024,11 +1072,8 @@ async def _steer_direct(
     if direct is None or request.node is not None:
         # direct 태스크에는 노드가 없다 — 지정한 노드는 진행 중일 수 없다
         log.warning("run steer refused", error_code=str(ErrorCode.NF_001), **audit)
-        raise AaestroError(
-            category=ErrorCategory.NOT_FOUND,
-            code=ErrorCode.NF_001,
-            message="direct task is not in flight",
-            details={"run_id": run_id, **({"node_id": request.node} if request.node else {})},
+        raise _direct_not_in_flight(
+            run_id=run_id, **({"node_id": request.node} if request.node else {})
         )
     try:
         receipt = await direct.steer(run_id, request.text, by=request.by)
@@ -1049,6 +1094,36 @@ async def _steer_direct(
         "task_id": receipt.task_id,
         "agent": receipt.agent,
         "status": "queued",
+    }
+
+
+async def _cancel_direct(direct: DirectDispatcher | None, run_id: str) -> dict[str, Any]:
+    """진행 중 direct 태스크를 **받은** 레플리카에 취소를 보낸다 — 다시 라우팅하지 않는다.
+
+    접수이지 반영이 아니다: 결과 (``canceled`` / 먼저 끝났으면 ``completed``) 는 원래 invoke ·
+    stream 이 정한다. 진행 중 표에서는 빼지 않는다 — invoke · stream 의 ``finally`` 가 뺀다.
+    """
+    _refuse_malformed_run_id(run_id, operation="cancel", event="run cancel refused")
+    audit: dict[str, Any] = {"graph": DIRECT_GRAPH, "run_id": run_id}
+    # 받은 레플리카로의 전달은 디스패처의 일 — steer 와 나란히 `DirectDispatcher` 로 옮긴다
+    task = direct.inflight.get(run_id) if direct is not None else None
+    if task is None:
+        log.warning("run cancel refused", error_code=str(ErrorCode.NF_001), **audit)
+        raise _direct_not_in_flight(run_id=run_id)
+    try:
+        await task.client.cancel(task.task_id)
+    except AaestroError as err:
+        log.warning("run cancel refused", error_code=str(err.code), agent=task.agent, **audit)
+        if err.code == ErrorCode.NF_001:
+            # 에이전트가 방금 끝낸 태스크 — 에이전트 경로를 싣는 클라이언트 문구는 올리지 않는다
+            raise _direct_not_in_flight(run_id=run_id) from err
+        raise
+    log.info("cancel forwarded to agent", agent=task.agent, task_id=task.task_id, **audit)
+    return {
+        "run_id": run_id,
+        "task_id": task.task_id,
+        "agent": task.agent,
+        "status": "cancel_requested",
     }
 
 

@@ -806,6 +806,39 @@ steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전�
 닿지 않으며, 그 로그 줄에는 사유만 있고 값은 없다 (`node` · `run_id` 는 `details` 에 필드 이름). 지시 본문은 로그에 남기지 않는다
 (길이만). 태스크 스트림의 `steer` 이벤트에는 실린다.
 
+### `POST /v1/runs/{run_id}/cancel`
+
+지금 진행 중인 [direct 태스크](#direct-요청) 를 취소한다. 본문은 없다 — 보내도 무시된다.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8700/v1/runs/direct-5f0c…/cancel
+```
+
+응답은 `202` 다 — **취소를 보냈다는 것이지 반영됐다는 것이 아니다**:
+
+```json
+{"run_id": "direct-5f0c…", "task_id": "…", "agent": "researcher", "status": "cancel_requested"}
+```
+
+결과는 원래 호출이 정한다: 취소된 `invoke` 는 `200` 과 `"status": "canceled"` 로 답하고, 취소된
+`stream` 은 `status` 가 `canceled` 인 `done` 이벤트 하나로 끝난다. 취소가 닿기 전에 끝난 태스크는
+자기 결과 (`completed`) 를 그대로 둔다. steer 와 같이 run 저장소를 먼저 본다 — run 기록이 없고
+`direct-` 접두사인 id 만 이 control plane 프로세스가 진행 중으로 쥔 direct 태스크에서 찾고, 취소는
+그 태스크를 받은 레플리카로 간다 (다시 라우팅하지 않는다). 태스크는 그 `invoke` · `stream` 이 끝날
+때까지 표에 남는다. run 저장소를 읽지 못하면 `direct-` id 도 direct 표로 넘어가지 않고 저장소의 에러
+(`STOR_003`) 로 실패한다 — 그래프 run 인지 가를 수 없어서다 (fail closed).
+
+| 상태 | 코드 | 언제 |
+|---|---|---|
+| `404` | `NF_001` | `direct-` id 를 모르거나 태스크가 이미 끝났다 (에이전트가 방금 끝났다고 답한 경우 포함). direct 라우트가 열려 있지 않거나, 다른 control plane 인스턴스에서 · 재시작 전에 시작한 태스크도 그렇다. 메시지는 `direct task is not in flight` 다. 기록이 없고 `direct-` 접두사도 아닌 run id 는 `unknown run` 이다. |
+| `400` | `VAL_002` | `direct-` run id 의 형식이 틀렸다 (식별자 규칙) — run 저장소 조회 뒤, direct 표를 찾기 전에 본다. 거절 줄과 `details` 에는 필드 이름과 사유만 있고 값은 없다. |
+| `501` | 옛 모양 ([에러](#에러)) | 그래프 run 이다. 그래프 run 의 취소는 지원하지 않는다 — drain 한다 ([`POST /v1/runs/{id}/drain`](#post-v1runsrun_iddrain)). |
+| [에러](#에러) 규칙 | `NET_001` · `NET_002` · `RT_002` | 레플리카에 닿지 못했거나, 취소 요청이 시간을 넘겼거나 (retryable), 에이전트가 그 밖의 방식으로 거절했다. |
+
+control plane 은 `cancel forwarded to agent` (`agent`, `graph="direct"`, `run_id`, `task_id`) 를,
+거절은 `run cancel refused` (`graph`, `error_code`, 식별자 규칙을 지난 `run_id` 만) 로 남긴다.
+
 ### 태스크 스트림의 도구 결과
 
 `tool_result` 이벤트는 모델이 읽는 것과 같은 방식으로 JSON 변환한 도구 결과를 싣는다 (문자열은 그대로이고, 그 밖의 값은 JSON 직렬화를 한 번 거치며 JSON 타입이 아닌 것은 `str()` 로 쓴다). MCP 결과는 `{"content", "is_error"}` 모양을 유지해 소비자가 도구가 보고한 오류를 볼 수 있다. JSON 이 담지 못하는 수 (`NaN`, `±inf`) 는 이벤트에서 `null` 이고 모델 본문에는 그대로 남는다. `MAX_TOOL_RESULT_CHARS` (20000자) 를 넘는 결과는 잘리며, 이때 이벤트 값은 원래 객체가 아니라 무력화된 잘린 문자열 (`(truncated: …)` 꼬리 포함) 이다. MCP 결과는 `{"content": <그 문자열>, "is_error"}` 를 유지한다. 상한 이하 결과는 원값 그대로다. 그래도 직렬화할 수 없는 이벤트는 스트림을 끊지 않고 종류별로 대체한다. `tool_result` 는 `result` 없이 `error` (MCP 도구는 `MCP_003`, 그 밖은 `SKILL_001`, `tool result not serializable: <tool>`) 를 실어 보내고, `tool_call` 은 `arguments` 를 비워 보내고, `done` · `error` 는 스트림을 끝내는 `error` 이벤트 하나 (`INTERNAL_001`) 로 바꾸고, 그 밖의 이벤트 (`token` · `steer` 등) 는 `WARN` 만 남기고 건너뛴다. 실패를 알리는 것은 종료 이벤트의 대체뿐이라, 스트림이 태스크 실패를 알린 뒤 계속 이어지지 않는다.
@@ -879,8 +912,10 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `400` | `VAL_001` · `VAL_002` | `invoke` 만: 에이전트의 Control API 가 본문을 거절했다 (닫힌 집합에서 복원 — 문구는 에이전트가 아니라 runtime 의 것이다). |
 | [에러](#에러) 규칙 | `RT_002` · `NET_*` | `invoke` 만: 에이전트의 Control API 가 그 밖의 방식으로 거절했거나 닿지 않았다. `stream` 에서는 마지막 `error` 이벤트다. |
 
-이 라우트에는 운영자 토큰만 닿는다 — 에이전트 신원도, 강제 지점 토큰도 아니다. direct 태스크의 취소
-라우트와 CLI 대응은 아직 없다. control plane 은 `direct task completed` 를 `graph="direct"`, `run_id`,
+이 라우트에는 운영자 토큰만 닿는다 — 에이전트 신원도, 강제 지점 토큰도 아니다. 진행 중 direct 태스크는
+[`POST /v1/runs/{run_id}/cancel`](#post-v1runsrun_idcancel) 로 취소한다. 실행 도중 취소할 수 있는 것은
+`stream` 호출자뿐이다 — `invoke` 호출자는 run id 를 응답에서야 안다. `invoke` 의 CLI 대응은
+`aaestro agent-invoke` 다. control plane 은 `direct task completed` 를 `graph="direct"`, `run_id`,
 `task_id`, `agent`, `status`, 토큰 수, `duration_ms` 와 함께 남긴다 — 입력 · 출력은 싣지 않는다.
 
 ## 권한 레지스트리
@@ -1714,11 +1749,16 @@ bearer (모르거나 폐기된 신원, enforcer 토큰) 는 라우팅 전에 [�
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
+| `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L]` |
 
 이 명령들은 `--control-url` 과 `--control-token` (또는 `AAESTRO_CONTROL_TOKEN`) 을 받는다.
 `agent-push` 는 디렉토리를 읽되 `__pycache__` 같은 캐시 디렉토리는 건너뛰고 심볼릭 링크는
 거절한다. `agent-build --wait` 은 빌드가 실패하면 로그 꼬리를 출력하고 0 이 아닌 코드로
-끝난다.
+끝난다. `agent-invoke` 는 동기 direct 태스크를 보내 태스크 timeout 에 여유를 더한 만큼 기다리고,
+`run_id` · `task_id` · `agent` · `status` · `output` · `usage` · `error` 를 출력하며, 상태가
+`completed` 가 아니면 0 이 아닌 코드로 끝난다. 실행 도중 취소는 못 한다 (run id 가 응답과 함께 온다) —
+취소하려면 `stream` 으로 보낸다. `stream` 은 응답 헤더 `x-aaestro-run` 으로 id 를 먼저 주고, 그 id 로
+`POST /v1/runs/{run_id}/cancel` 을 부른다.
 
 `aaestro validate` 를 표에서 뺀 것은 의도적이다 — 저장소를 직접 읽는 **로컬** 명령이고
 control plane 플래그를 받지 않는다. 저장하지 않은 초안을 검증하는 원격 대응이

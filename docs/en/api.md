@@ -867,6 +867,43 @@ never reaches the agent, and its log line carries the reason but not the value (
 field for `node` and `run_id`). The instruction text is not written to logs (only its length); the `steer` event
 on the task stream carries it.
 
+### `POST /v1/runs/{run_id}/cancel`
+
+Cancels a [direct task](#direct-requests) that is running right now. There is no body — a body
+that is sent is ignored.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8700/v1/runs/direct-5f0c…/cancel
+```
+
+The answer is `202` — **the cancel was sent, not applied**:
+
+```json
+{"run_id": "direct-5f0c…", "task_id": "…", "agent": "researcher", "status": "cancel_requested"}
+```
+
+The result comes from the original call: a cancelled `invoke` answers `200` with
+`"status": "canceled"`, and a cancelled `stream` ends with one `done` event whose `status` is
+`canceled`. A task that ends before the cancel lands keeps its own result (`completed`). The run
+store is checked first, as for steer: only an id with no run record and the `direct-` prefix is
+looked up among the direct tasks this control plane process has in flight, and the cancel goes to
+the replica that took the task (it is not routed again). The task stays in that table until its
+`invoke` or `stream` ends. If the run store cannot be read, a `direct-` id is not handed to the
+direct table either — it fails with the store's error (`STOR_003`), because the control plane
+cannot tell whether it is a graph run (fail closed).
+
+| Status | Code | When |
+|---|---|---|
+| `404` | `NF_001` | The `direct-` id is unknown or the task already ended (also when the agent answers that it just finished); the direct routes are not mounted; or the task was started through another control plane instance or before a restart. The message is `direct task is not in flight`. A run id with no record and no `direct-` prefix is `unknown run`. |
+| `400` | `VAL_002` | The `direct-` run id is malformed (identifier rule) — checked after the run store lookup and before the direct table is searched; the log line and `details` name the field and the reason, never the value. |
+| `501` | legacy shape ([Errors](#errors)) | The id is a graph run. Cancelling a graph run is not supported — drain it ([`POST /v1/runs/{id}/drain`](#post-v1runsrun_iddrain)). |
+| per [Errors](#errors) | `NET_001` · `NET_002` · `RT_002` | The replica could not be reached, the cancel request timed out (retryable), or the agent refused it in another way. |
+
+The control plane logs `cancel forwarded to agent` (`agent`, `graph="direct"`, `run_id`,
+`task_id`) and refusals as `run cancel refused` (`graph`, `error_code`, and `run_id` only once it
+passed the identifier rule).
+
 ### Tool results on the task stream
 
 A `tool_result` event carries the tool's result converted to JSON the same way the model reads it (a string stays a string; other values go through one JSON serialization, with anything that is not a JSON type written as its `str()`). An MCP result keeps its `{"content", "is_error"}` shape so a consumer can see a tool-reported error. Numbers JSON cannot carry (`NaN`, `±inf`) are `null` in the event while the model's text keeps them. A result over `MAX_TOOL_RESULT_CHARS` (20000 characters) is cut: its event value is then the neutralized, cut string (with the `(truncated: …)` suffix), not the original object; an MCP result keeps `{"content": <that string>, "is_error"}`. Results under the limit keep their original value. If an event still cannot be serialized, the stream does not break: the event is replaced by kind: a `tool_result` is sent with no `result` and an `error` (`MCP_003` for an MCP tool, otherwise `SKILL_001`; `tool result not serializable: <tool>`); a `tool_call` is sent with empty `arguments`; a `done` or `error` is replaced by one `error` event (`INTERNAL_001`) that ends the stream; any other event (such as `token` or `steer`) is skipped with a `WARN`. Only the terminal replacement reports a failure, so a stream never says the task failed and then keeps going.
@@ -947,7 +984,10 @@ Refusals:
 | per [Errors](#errors) | `RT_002` · `NET_*` | `invoke` only: the agent's Control API refused in any other way or could not be reached. On `stream` this is the closing `error` event. |
 
 Only the operator token reaches these routes — not an agent identity, not the enforcement point
-token. There is no cancel route for direct tasks yet, and no CLI equivalent. The control plane logs
+token. A direct task in flight is cancelled with
+[`POST /v1/runs/{run_id}/cancel`](#post-v1runsrun_idcancel); only a `stream` caller can do that
+mid-flight, because an `invoke` caller learns the run id only from the answer. The CLI equivalent
+of `invoke` is `aaestro agent-invoke`. The control plane logs
 `direct task completed` with `graph="direct"`, `run_id`, `task_id`, `agent`, `status`, the token
 counts and `duration_ms` — never the input or output.
 
@@ -1863,11 +1903,16 @@ agent identity — otherwise the `401` of [Authentication](#authentication) befo
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
+| `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L]` |
 
 These commands take `--control-url` and `--control-token` (or `AAESTRO_CONTROL_TOKEN`).
 `agent-push` reads a directory, skips cache directories such as `__pycache__`, and refuses
 symbolic links. `agent-build --wait` exits non-zero when the build fails and prints the log
-tail.
+tail. `agent-invoke` sends a synchronous direct task, waits for the task timeout plus a margin,
+prints `run_id`, `task_id`, `agent`, `status`, `output`, `usage` and `error`, and exits non-zero
+unless the status is `completed`. It cannot cancel the task mid-flight (the run id arrives with
+the answer) — to cancel, send the task with `stream`, which gives the id first in the
+`x-aaestro-run` response header, and use `POST /v1/runs/{run_id}/cancel`.
 
 `aaestro validate` is deliberately absent from that table: it is a **local** command that
 reads the repository directly and takes no control-plane flags. `POST /v1/validate` is the

@@ -27,7 +27,7 @@ from aaestro.orchestrator.submit import RunSubmitter
 from aaestro.runtime.control import ControlClient
 from aaestro.runtime.direct import DirectDispatcher
 from tests.fixtures.access import STEWARD, access_workspace
-from tests.fixtures.waiting import until
+from tests.fixtures.waiting import reached, until
 
 CONTROL = "control-token"
 ENFORCER = "enforcer-token"
@@ -48,7 +48,17 @@ class Agent:
         frames: list[bytes | Exception] | None = None,
         invoke_raw: bytes | None = None,
         close_error: Exception | None = None,
+        cancel_status: int = 200,
+        hold_invoke: bool = False,
+        cancel_error: Exception | None = None,
     ) -> None:
+        self.cancel_error = cancel_error
+        """있으면 취소 요청의 전송이 이것을 던진다 — 레플리카 소실 · timeout 을 흉내 낸다."""
+        self.cancel_status = cancel_status
+        self.hold_invoke = hold_invoke
+        """참이면 invoke 가 gate 를 기다린다 — 진행 중 invoke 를 흉내 낸다."""
+        self.canceled = asyncio.Event()
+        self.invoking = asyncio.Event()
         self.close_error = close_error
         """있으면 스트림 본문을 닫을 때 이것을 던진다 — 연결 닫기 실패를 흉내 낸다."""
         self.frames = frames
@@ -70,8 +80,11 @@ class Agent:
         if path == "/v1/invoke" and self.invoke_raw is not None:
             return httpx.Response(200, content=self.invoke_raw)
         if path == "/v1/invoke":
+            if self.hold_invoke:
+                self.invoking.set()
+                await self.gate.wait()
             result = TaskResult(
-                task_id="agent-chose-this", status=TaskStatus.COMPLETED, output={"echo": True}
+                task_id="agent-chose-this", status=self._ended(), output={"echo": True}
             )
             return httpx.Response(200, json=result.model_dump(mode="json"))
         if path == "/v1/stream":
@@ -82,6 +95,14 @@ class Agent:
             if self.frames is not None:
                 return httpx.Response(200, content=self._scripted())
             return httpx.Response(200, content=self._sse(body["task_id"]))
+        if path.startswith("/v1/cancel/"):
+            if self.cancel_error is not None:
+                raise self.cancel_error
+            if self.cancel_status == 200:
+                # agentd 처럼 실행을 끊는다 — 진행 중 invoke · stream 이 canceled 로 끝난다
+                self.canceled.set()
+                self.gate.set()
+            return httpx.Response(self.cancel_status, json={"status": "canceled"})
         if path.startswith("/v1/steer/"):
             return httpx.Response(self.steer_status, json={"status": "queued"})
         return httpx.Response(404)
@@ -90,7 +111,10 @@ class Agent:
         yield frame(TokenEvent(task_id=task_id, text="hi"))
         self.streaming.set()
         await self.gate.wait()
-        yield frame(DoneEvent(task_id=task_id))
+        yield frame(DoneEvent(task_id=task_id, status=self._ended()))
+
+    def _ended(self) -> TaskStatus:
+        return TaskStatus.CANCELED if self.canceled.is_set() else TaskStatus.COMPLETED
 
     async def _scripted(self):
         for chunk in self.frames or []:
@@ -708,3 +732,254 @@ async def test_a_malformed_direct_run_id_is_val_002_not_nf_001(agent, dispatcher
     refused = refusals(logs)
     assert len(refused) == 1 and "run_id" not in refused[0]
     assert not carries(logs, forged) and not carries(response.json(), forged)
+
+
+# --- 취소: `POST /v1/runs/{run_id}/cancel` (#750) ------------------------------------------
+
+
+def cancel_refusals(logs: list[dict]) -> list[dict]:
+    return [entry for entry in logs if entry["event"] == "run cancel refused"]
+
+
+async def test_a_direct_stream_is_cancelled_on_the_replica_that_took_it():
+    first, second = Agent(), Agent()
+    launcher = Launcher(planner=[first.client(), second.client()])
+    dispatcher = DirectDispatcher(launcher)
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(lambda: first.streaming.is_set() or second.streaming.is_set())
+        took, other = (first, second) if first.streaming.is_set() else (second, first)
+        run_id = took.bodies("/v1/stream")[0]["run_id"]
+        with capture_logs() as logs:
+            response = await api.post(f"/v1/runs/{run_id}/cancel")
+        streamed = await asyncio.wait_for(streaming, 5)  # 취소가 닿지 않으면 멈추지 않고 실패
+
+    assert response.status_code == 202
+    task_id = streamed.headers[TASK_HEADER]
+    assert streamed.headers[RUN_HEADER] == run_id
+    assert response.json() == {
+        "run_id": run_id,
+        "task_id": task_id,
+        "agent": "planner",
+        "status": "cancel_requested",
+    }
+    last = parsed_frames(streamed.text)[-1]
+    assert (last["type"], last["status"]) == ("done", "canceled")
+    assert [path for path, _ in took.requests if path.startswith("/v1/cancel/")] == [
+        f"/v1/cancel/{task_id}"
+    ]
+    assert other.bodies("/v1/cancel/") == []
+    assert launcher.routed == ["planner"]  # 취소는 다시 라우팅하지 않는다
+    [forwarded] = [entry for entry in logs if entry["event"] == "cancel forwarded to agent"]
+    assert forwarded["task_id"] == task_id and forwarded["graph"] == "direct"
+    assert dispatcher.inflight == {}  # 표는 stream 의 finally 가 비운다
+
+
+async def test_a_direct_invoke_cancelled_mid_flight_answers_canceled():
+    agent = Agent(hold_invoke=True)
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        invoking = asyncio.create_task(api.post("/v1/agents/planner/invoke", json={"input": {}}))
+        await until(agent.invoking.is_set)
+        [run_id] = dispatcher.inflight
+        cancelled = await api.post(f"/v1/runs/{run_id}/cancel")
+        assert run_id in dispatcher.inflight  # 접수가 표를 비우지 않는다 — invoke 가 비운다
+        invoked = await asyncio.wait_for(invoking, 5)
+
+    assert cancelled.status_code == 202
+    assert (invoked.status_code, invoked.json()["status"]) == (200, "canceled")
+    assert invoked.json()["run_id"] == run_id
+    assert dispatcher.inflight == {}
+
+
+async def test_cancelling_a_finished_or_unknown_direct_run_is_nf_001(agent, dispatcher):
+    agent.gate.set()
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streamed = await api.post("/v1/agents/planner/stream", json={"input": {}})
+        finished = await api.post(f"/v1/runs/{streamed.headers[RUN_HEADER]}/cancel")
+        unknown = await api.post(f"/v1/runs/{DIRECT_RUN_PREFIX}never/cancel")
+
+    for response in (finished, unknown):
+        assert response.status_code == 404
+        error = response.json()["error"]
+        assert (error["code"], error["message"]) == ("NF_001", "direct task is not in flight")
+    assert agent.bodies("/v1/cancel/") == []
+
+
+async def test_cancel_without_a_direct_dispatcher_is_nf_001():
+    async with api_for(create_app(InMemoryRunStore())) as api:
+        response = await api.post(f"/v1/runs/{DIRECT_RUN_PREFIX}x/cancel")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NF_001"
+
+
+async def test_cancelling_a_graph_run_is_501_and_logged(agent, dispatcher):
+    store = InMemoryRunStore()
+    # 접두사가 direct- 여도 기록이 있으면 그래프 run 이다 (#763 과 같은 순서)
+    store.upsert(RunRecord(run_id="direct-analysis", graph="g", mode="mission", status="running"))
+    store.upsert(RunRecord(run_id="run-1", graph="g", mode="mission", status="running"))
+
+    async with api_for(create_app(store, direct=dispatcher)) as api:
+        with capture_logs() as logs:
+            responses = [
+                await api.post(f"/v1/runs/{rid}/cancel") for rid in ("run-1", "direct-analysis")
+            ]
+
+    for response in responses:
+        assert response.status_code == 501
+        assert "drain" in response.json()["error"]["message"]
+    refused = cancel_refusals(logs)
+    assert [entry["run_id"] for entry in refused] == ["run-1", "direct-analysis"]
+    assert all(entry["graph"] == "g" for entry in refused)
+    assert agent.bodies("/v1/cancel/") == []
+
+
+async def test_cancelling_an_unknown_graph_run_is_404(agent, dispatcher):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post("/v1/runs/never-existed/cancel")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NF_001"
+    assert agent.bodies("/v1/cancel/") == []
+
+
+async def test_a_malformed_direct_run_id_on_cancel_is_val_002_and_not_logged(agent, dispatcher):
+    forged = f"{DIRECT_RUN_PREFIX}\nevent=FORGED"
+    with capture_logs() as logs:
+        async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+            response = await api.post(f"/v1/runs/{DIRECT_RUN_PREFIX}%0Aevent%3DFORGED/cancel")
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert (error["code"], error["details"]) == (
+        "VAL_002",
+        {"field": "run_id", "reason": "unprintable_characters"},
+    )
+    assert agent.bodies("/v1/cancel/") == []
+    refused = cancel_refusals(logs)
+    assert len(refused) == 1 and "run_id" not in refused[0]
+    assert not carries(logs, forged) and not carries(response.json(), forged)
+
+
+async def test_an_agent_404_on_cancel_is_nf_001_without_the_client_wording():
+    """태스크가 방금 끝났다 — 에이전트 경로를 싣는 클라이언트 문구는 운영자에게 가지 않는다."""
+    agent = Agent(cancel_status=404)
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(agent.streaming.is_set)
+        [run_id] = dispatcher.inflight
+        with capture_logs() as logs:
+            response = await api.post(f"/v1/runs/{run_id}/cancel")
+        agent.gate.set()
+        await streaming
+
+    assert response.status_code == 404
+    error = response.json()["error"]
+    assert (error["code"], error["message"]) == ("NF_001", "direct task is not in flight")
+    assert not carries(response.json(), "control endpoint not found")
+    assert [entry["error_code"] for entry in cancel_refusals(logs)] == ["NF_001"]
+
+
+async def test_the_cancel_route_takes_only_the_operator_token(agent, dispatcher):
+    app = create_app(InMemoryRunStore(), token=CONTROL, direct=dispatcher)
+    path = f"/v1/runs/{DIRECT_RUN_PREFIX}never/cancel"
+
+    async with api_for(app) as api:
+        refused = await api.post(path)
+    async with api_for(app, CONTROL) as api:
+        allowed = await api.post(path)
+
+    assert refused.status_code == 401
+    assert allowed.status_code == 404  # 인증을 지나 direct 표까지 닿았다
+
+
+class Hanging:
+    """끝나지 않는 실행기 — 취소로만 끝나고, 끊겼는지를 남긴다."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+        self.cancelled = asyncio.Event()
+
+    async def _hang(self) -> None:
+        self.started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.cancelled.set()
+            raise
+
+    async def execute(self, task):  # pragma: no cover — 취소로만 끝난다
+        await self._hang()
+
+    async def stream(self, task):
+        yield TokenEvent(task_id=task.task_id, text="hi")
+        await self._hang()
+
+
+@pytest.mark.parametrize("route", ["invoke", "stream"])
+async def test_a_cancel_through_the_control_plane_stops_the_real_agent(route):
+    """대역의 ack 가 아니라 실제 agentd 가 실행을 끊고 원래 호출이 canceled 로 끝난다."""
+    from aaestro.agentd.server import AgentRuntime
+    from aaestro.agentd.server import create_app as create_agent_app
+
+    executor = Hanging()
+    agent_app = create_agent_app(AgentRuntime(agent="planner", executor=executor), token="agent")
+    agent_http = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=agent_app), base_url="http://planner"
+    )
+    client = ControlClient("http://planner", agent="planner", token="agent", client=agent_http)
+    dispatcher = DirectDispatcher(Launcher(planner=[client]))
+
+    try:
+        async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+            call = asyncio.create_task(api.post(f"/v1/agents/planner/{route}", json={"input": {}}))
+            await reached(executor.started, call)
+            [run_id] = dispatcher.inflight
+            cancelled = await api.post(f"/v1/runs/{run_id}/cancel")
+            answered = await asyncio.wait_for(call, 5)
+    finally:
+        await agent_http.aclose()
+
+    assert cancelled.status_code == 202
+    assert executor.cancelled.is_set()
+    assert answered.status_code == 200
+    if route == "invoke":
+        assert answered.json()["status"] == "canceled"
+    else:
+        last = parsed_frames(answered.text)[-1]
+        assert (last["type"], last["status"]) == ("done", "canceled")
+    assert dispatcher.inflight == {}
+
+
+@pytest.mark.parametrize(
+    ("agent_kwargs", "expected"),
+    [
+        ({"cancel_error": httpx.ReadTimeout("slow")}, (503, "NET_002")),
+        ({"cancel_error": httpx.ConnectError("gone")}, (503, "NET_001")),
+        ({"cancel_status": 500}, (503, "RT_002")),
+        ({"cancel_status": 403}, (403, "RT_002")),
+    ],
+)
+async def test_a_cancel_the_replica_cannot_take_passes_its_error_through(agent_kwargs, expected):
+    agent = Agent(**agent_kwargs)
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(agent.streaming.is_set)
+        [run_id] = dispatcher.inflight
+        with capture_logs() as logs:
+            response = await api.post(f"/v1/runs/{run_id}/cancel")
+        still_tracked = run_id in dispatcher.inflight
+        agent.gate.set()
+        await asyncio.wait_for(streaming, 5)
+
+    assert (response.status_code, response.json()["error"]["code"]) == expected
+    assert [entry["error_code"] for entry in cancel_refusals(logs)] == [expected[1]]
+    assert still_tracked  # 실패한 취소는 표를 건드리지 않는다
