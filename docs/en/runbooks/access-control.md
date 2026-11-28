@@ -83,7 +83,8 @@ allowed. The cost is that revoking does not work during the outage.
    `docker stop aaestro-<agent>-<replica>`. When the control plane is back, tear the deployment
    down so its record matches.
 3. A registry that answers but **rejects** an enforcement point (a wrong enforcer token) is not an
-   outage: that enforcement point drops its cache and denies everything. Fix the token.
+   outage: that enforcement point drops its cache and denies everything. Fix the token; the
+   alert is [AccessRegistryRejected](incident-response.md#accessregistryrejected).
 
 ## Closing the Host Gateway
 

@@ -155,8 +155,8 @@ LLM_003: Provider server error
 LLM_004: Invalid/unparseable model response / 출력 토큰 상한에서 잘린 응답 (retryable=False)
 LLM_005: Max turns exceeded
 
-A2A_001: Task 제출 실패 — 시작 전임이 확인된 거절만 (retryable). 시작 여부를 알 수 없는 끊김 (종결 상태 없이 끝난 응답) 은 A2A_003
-A2A_002: Peer 도달 불가
+A2A_001: Task 제출 실패 — 시작 전임이 확인된 거절만 (retryable). 시작 여부를 알 수 없는 끊김 (종결 상태 없이 끝난 응답 · 스트림 도중 네트워크 · 호출 timeout · 프레임 해석 실패) 은 A2A_003 (`details.cutoff`, circuit breaker 가 센다)
+A2A_002: Peer 도달 불가 — 전송 전 (연결 · AgentCard) 만 (retryable)
 A2A_003: Task 거부/실패 (callee 측)
 A2A_004: Connection allowlist 위반
 A2A_005: 호출 깊이 초과
@@ -553,7 +553,9 @@ aaestro_access_grants_total{resource, op, decided_by}       # op: grant|revoke|r
                                                             #   거절. 고정값이다 (09 의 memory `undeclared` 와 같은 결 — 호출자가 고른
                                                             #   값을 라벨로 쓰지 않는다). AccessGrantRefusalsSpike 는 `sum without (op)`
                                                             #   라 이 시계열도 그대로 잡는다
-aaestro_access_registry_reachable{component}                # Gauge: 1 / 0 — 강제 지점별
+aaestro_access_registry_reachable{component}                # Gauge: 1 / 0 — 강제 지점별. 레지스트리가 답하지 못했거나 답의 형태가 틀리면 0
+aaestro_access_registry_rejections_total{component}         # Counter — 레지스트리가 강제 지점의 자격을 거절 (401 · 403). 설정 오류라
+                                                            #   reachable 을 0 으로 만들지 않는다 (답은 왔다)
 aaestro_access_cache_invalidations_total{component}
 ```
 
@@ -669,6 +671,13 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "{{ $labels.component }} cannot reach the access registry — new decisions are denied, revocations are not applied"
+
+      - alert: AccessRegistryRejected
+        expr: increase(aaestro_access_registry_rejections_total[5m]) > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.component }} credential is refused by the access registry — every decision is denied until the token is fixed"
 
       - alert: AccessGrantRefusalsSpike
         expr: sum without (op) (increase(aaestro_access_grants_total{op="refuse"}[10m])) > 20

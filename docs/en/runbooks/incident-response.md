@@ -157,11 +157,25 @@ registry in the control plane.
    (a grant behind it), with no deadline otherwise (a declaration). A
    revocation made now is **not applied** until the registry is reachable again. A registry that
    answers but **rejects** the enforcement point (a wrong enforcer token) is not an outage: the
-   enforcement point drops its cache and denies everything — fix the token.
+   enforcement point drops its cache and denies everything — see
+   [AccessRegistryRejected](#accessregistryrejected). An answer whose shape is wrong (not JSON,
+   missing fields) counts as unreachable: look at the control plane's version and the
+   `access registry answer malformed` log line.
 2. Check the control plane process and the network between it and the `component` in the
    alert.
 3. If a revocation is urgent, stop the affected agent's containers — that does not depend on
    the registry. See [access-control.md](access-control.md#when-the-registry-is-unreachable).
+
+### AccessRegistryRejected
+
+The access registry answered an enforcement point (Memory Service, egress proxy, or an A2A
+server) with 401 or 403: its credential is refused. This is a configuration error, not an
+outage, so `aaestro_access_registry_reachable` stays 1.
+
+1. The enforcement point drops its cache and denies every decision until the credential works.
+2. Check the `component` label and the `access registry rejected the request` log line. Fix the
+   enforcer token (or, for an A2A server, the agent identity) and redeploy that component.
+3. The alert clears once no refusal has been counted for the alert window.
 
 ### AccessGrantRefusalsSpike
 

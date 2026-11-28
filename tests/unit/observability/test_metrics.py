@@ -181,6 +181,7 @@ def test_metric_contract_snapshot():
             "labels": ["resource", "op", "decided_by"],
         },
         "aaestro_access_registry_reachable": {"kind": "gauge", "labels": ["component"]},
+        "aaestro_access_registry_rejections_total": {"kind": "counter", "labels": ["component"]},
         "aaestro_access_cache_invalidations_total": {"kind": "counter", "labels": ["component"]},
     }
 

@@ -1572,6 +1572,15 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
 - **새 태스크만 받는다.** 처리하는 요청은 `SendMessage` 와 `SendStreamingMessage` 뿐이고, 태스크를
   만들기 전에 호출자를 확인한다 — 유효한 토큰이나 표가 없는 요청은 피호출자에 태스크를 만들지 못하고
   에이전트에 닿지 않는다.
+  거절한 send 는 `-32004` 와 코드 · 피호출자만 실은 고정 메시지로 답한다 —
+  `[a2a:A2A_004] a2a call not admitted by planner`, 레지스트리에 닿지 못했으면 `[network:ACC_002] …`.
+  요청 헤더의 호출자 이름은 확인되지 않은 주장이라 응답에도 로그에도 싣지 않고, 이 거절은 ERROR 로
+  남지 않는다 — 레지스트리가 피호출자 자신의 자격을 거절한 `misconfigured` (운영자가 고칠 설정) 만
+  ERROR 다 (#744).
+- **요청 본문은 1 MiB 까지다** (`MAX_BODY_BYTES`). 상한은 호출자 확인보다 먼저 본다: 선언한
+  `Content-Length` 가 넘으면 본문을 읽지 않고 거절하고, 길이 선언이 없으면 읽은 양이 상한을 넘는
+  순간 거절한다. 응답은 `-32600` ("request body too large") 이고 `malformed` 로 센다. 본문을 다 읽지 않았으므로
+  연결을 닫는다 (`connection: close`) (#744).
 - **태스크를 다시 읽거나 취소할 수 없다.** `GetTask`, `ListTasks`, `SubscribeToTask`, `CancelTask`,
   push 알림 설정 요청, `GetExtendedAgentCard` 는 "This operation is not supported" (`-32004`) 로
   거절한다. 응답은 누가 묻든, 어떤 task id 든 같으므로 태스크가 있는지 알려 주지 않는다.
@@ -1581,7 +1590,7 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
 - **위임 태스크는 피호출자의 동시 실행 상한을 함께 쓴다.** Control API 태스크처럼 `max_concurrent_tasks`
   칸을 기다리고, drain 중인 에이전트는 시작하지 않는다. 시작 전에 거절된 태스크 — 칸을 기다리다 마감이
   지남 (`TO_001`), drain 중 (`RT_005`) — 는 `details.started: false` 를 싣고, 호출자는 이를 `A2A_001`
-  (재시도 가능) 로 받는다. 종결 상태 없이 끝난 응답도 시작 여부를 알 수 없어 `A2A_003` 이다. 시작한 뒤의 실패는 피호출자가 retryable 로 표시해도 `A2A_003` 그대로다 —
+  (재시도 가능) 로 받는다. 태스크를 보낸 뒤의 실패는 시작 여부를 알 수 없어 `A2A_003` (재시도 없음, circuit breaker 가 센다) 이다 — 종결 상태 없이 끝난 응답, 호출 timeout, 스트림 도중 연결 끊김, 해석할 수 없는 스트림 프레임. 태스크를 보내기 전의 실패 (연결 · AgentCard 를 얻지 못함) 만 `A2A_002` (재시도 가능) 다. 시작한 뒤의 실패는 피호출자가 retryable 로 표시해도 `A2A_003` 그대로다 —
   부수효과가 났을 수 있다. peer 를 기다리는 동안에는 칸을 놓으므로, 같은 에이전트로 되돌아오는 위임이
   교착하지 않는다.
 - **기존 태스크에 메시지를 이을 수 없다.** `taskId` 를 지정한 send 도 같은 응답으로 거절한다. 위임은

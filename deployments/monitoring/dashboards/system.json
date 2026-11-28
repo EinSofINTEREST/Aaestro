@@ -85,6 +85,15 @@
       ]
     },
     {
+      "title": "Registry credential refusals",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (component) (increase(aaestro_access_registry_rejections_total[5m]))"
+        }
+      ]
+    },
+    {
       "title": "Decision cache invalidations",
       "type": "timeseries",
       "targets": [

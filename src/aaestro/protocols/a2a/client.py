@@ -23,7 +23,7 @@ from aaestro.core.errors import (
     RetryPolicy,
 )
 from aaestro.observability.circuit import CircuitTelemetry
-from aaestro.protocols.a2a.errors import peer_failure, submit_failed, task_rejected, unreachable
+from aaestro.protocols.a2a.errors import peer_failure, task_rejected, unreachable
 from aaestro.protocols.telemetry import STATUS_COMPLETED, STATUS_FAILED, A2aTelemetry
 from aaestro.resilience import retrying
 
@@ -300,8 +300,10 @@ class A2AClient:
                 timeout=self.timeout_s,
             )
         except TimeoutError as err:
-            raise unreachable(
-                self.agent, callee, reason="call timeout", timeout_s=self.timeout_s
+            # 전송 전 (연결) 인지 뒤인지 가를 수 없는 마감 — 이미 시작됐을 수 있어 재시도하지 않고
+            # 끊김 (cutoff) 으로 센다 (#745)
+            raise task_rejected(
+                self.agent, callee, reason="call timeout", timeout_s=self.timeout_s, cutoff=True
             ) from err
         except (ConnectionError, OSError) as err:
             raise unreachable(self.agent, callee, reason=type(err).__name__) from err
@@ -310,7 +312,8 @@ class A2AClient:
             # 제출 실패(운영)가 구분되지 않는다
             raise
         except Exception as err:
-            raise submit_failed(self.agent, callee, reason=type(err).__name__) from err
+            # transport 가 분류하지 못한 실패 (SSE 프레임 해석 등) 는 전송 뒤일 수 있다 (#745)
+            raise task_rejected(self.agent, callee, reason=type(err).__name__, cutoff=True) from err
 
         if result.status is TaskStatus.FAILED:
             raise peer_failure(self.agent, callee, result.error, a2a_task_id=task.task_id)

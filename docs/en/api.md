@@ -1696,6 +1696,16 @@ With or without a registry, an agent's A2A port answers two things only: the age
 - **Only new tasks are taken.** `SendMessage` and `SendStreamingMessage` are the only requests
   served, and the caller is checked before a task is created — a request without a valid token or
   ticket costs the callee no task and never reaches the agent.
+  A refused send is answered with `-32004` and a fixed message that carries only the code and the
+  callee — `[a2a:A2A_004] a2a call not admitted by planner`, or `[network:ACC_002] …` when the
+  registry could not be reached. The caller name in the request headers is an unverified claim, so
+  it appears in neither the answer nor the logs, and the refusal is not logged at ERROR — except `misconfigured`, where the registry rejected the
+  callee's own credential, which needs an operator and stays at ERROR (#744).
+- **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`). The cap is checked before the caller
+  is: a larger declared `Content-Length` is refused without reading the body, and a body without one
+  is refused as soon as what was read passes the cap. The answer is `-32600` ("request body too
+  large"), counted as `malformed`, and it closes the connection (`connection: close`) since the body
+  was not read to the end (#744).
 - **Tasks cannot be read back or cancelled.** `GetTask`, `ListTasks`, `SubscribeToTask`,
   `CancelTask`, the push-notification config requests and `GetExtendedAgentCard` are refused with
   "This operation is not supported" (`-32004`). The answer is the same for every caller and for
@@ -1708,7 +1718,7 @@ With or without a registry, an agent's A2A port answers two things only: the age
   `max_concurrent_tasks` like a Control API task, and a draining agent does not start it. A task
   refused before it started — its deadline passed while waiting for a slot (`TO_001`), or the agent
   is draining (`RT_005`) — carries `details.started: false`, and the caller gets it as `A2A_001`
-  (retryable). A response that ends without a terminal task state is also `A2A_003` — whether the task started is unknown. A failure after the task started stays `A2A_003`, even when the callee marked it
+  (retryable). A failure after the task was sent is `A2A_003` (not retryable, counted by the circuit breaker) — whether the task started is unknown: a response that ends without a terminal task state, a call timeout, a connection cut mid-stream, an unparseable stream frame. Only a failure before the task was sent (the connection or the AgentCard could not be made) is `A2A_002` (retryable). A failure after the task started stays `A2A_003`, even when the callee marked it
   retryable: it may have had side effects. While a task waits on a peer it gives its slot back, so a
   delegation that calls back into the same agent does not deadlock.
 - **A message cannot be addressed to an existing task.** A send that names a `taskId` is refused

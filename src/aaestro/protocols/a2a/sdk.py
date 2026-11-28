@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 from a2a.client import ClientConfig, ClientFactory
+from a2a.client.errors import A2AClientError
 from a2a.types import a2a_pb2 as pb
 from a2a.utils.errors import A2AError
 
@@ -164,7 +165,11 @@ class SdkPeerTransport:
                 ``A2A_003`` if the peer reports failure or the stream ends with no
                 terminal state (``details.cutoff`` — whether it started is unknown).
         """
-        client = await self._client(callee, token=token, headers=headers)
+        try:
+            client = await self._client(callee, token=token, headers=headers)
+        except (A2AClientError, httpx.HTTPError) as err:
+            # AgentCard 를 얻지 못했다 — 태스크를 보내기 전이라 재시도해도 안전하다
+            raise unreachable(self.agent, callee, cause=type(err).__name__) from err
         # 표는 만료되어 새로 받는다 — 헤더는 이 호출의 것으로, 이 태스크 안에서만 싣는다
         scoped = _CALL_HEADERS.set(self.call_headers(token, headers))
         try:
@@ -187,8 +192,6 @@ class SdkPeerTransport:
             # callee 가 거부한 사유를 그대로 살린다 — 전부 A2A_003 으로 뭉개면
             # allowlist 위반(설정 문제)과 peer 실패(운영 문제)가 구분되지 않는다
             raise self._refusal(callee, err) from err
-        except httpx.HTTPError as err:
-            raise unreachable(self.agent, callee, cause=type(err).__name__) from err
 
         return self._result(task, callee, final)
 
@@ -198,6 +201,10 @@ class SdkPeerTransport:
         SDK 는 원격 에러를 문자열로만 실어 오므로 코드 표기를 되읽는다 —
         구조화된 채널이 없다.
         """
+        if isinstance(err.__cause__, (httpx.ConnectError, httpx.ConnectTimeout)):
+            # SDK 가 httpx 오류를 A2AClientError 로 감싸 원인에 둔다 — 연결을 맺지 못했다면 요청이
+            # 나가기 전이라 다시 보내도 안전하다 (#745)
+            return unreachable(self.agent, callee, cause=type(err.__cause__).__name__)
         text = str(err)
         for code in (ErrorCode.A2A_004, ErrorCode.A2A_005):
             if f"a2a:{code}" in text:
@@ -205,7 +212,11 @@ class SdkPeerTransport:
         if f"network:{ErrorCode.ACC_002}" in text:
             # 피호출자가 레지스트리 판정을 받지 못했다 — 재시도 가능한 장애이지 거부가 아니다
             return undecidable(self.agent, callee)
-        return task_rejected(self.agent, callee, reason=text)
+        # SDK 클라이언트 쪽 실패 (스트림 도중 네트워크 · 타임아웃 · 프레임 해석) 는
+        # 시작 여부를 알 수 없는 끊김이다 (#745) — callee 가 답한 거절 (그 밖의 A2AError) 과 구분
+        return task_rejected(
+            self.agent, callee, reason=text, cutoff=isinstance(err, A2AClientError)
+        )
 
     def _result(self, task: TaskRequest, callee: str, final: pb.Task | None) -> TaskResult:
         """스트림 결과를 프레임워크 표현으로 옮긴다."""
