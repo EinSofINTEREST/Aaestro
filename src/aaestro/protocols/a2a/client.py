@@ -312,27 +312,29 @@ class A2AClient:
                 self.transport.send(callee=callee, task=task, token=token, headers=headers),
                 timeout=self.timeout_s,
             )
-        except TimeoutError as err:
+        except TimeoutError:
             # 전송 전 (연결) 인지 뒤인지 가를 수 없는 마감 — 이미 시작됐을 수 있어 재시도하지 않고
             # 끊김 (cutoff) 으로 센다 (#745)
-            raise task_rejected(
+            rejected = task_rejected(
                 self.agent, callee, reason="call timeout", timeout_s=self.timeout_s, cutoff=True
-            ) from err
+            )
+            raise rejected from rejected.__cause__
         except OSError as err:
             if not _failed_before_connect(err):
                 # 연결 뒤에도 날 수 있는 오류 (reset · broken pipe) — 전송 뒤일 수 있다 (#776)
-                raise task_rejected(
-                    self.agent, callee, reason=type(err).__name__, cutoff=True
-                ) from err
+                rejected = task_rejected(self.agent, callee, reason=type(err).__name__, cutoff=True)
+                raise rejected from rejected.__cause__
             # 연결을 맺기 전의 실패 — 요청이 나가지 않았다
-            raise unreachable(self.agent, callee, reason=type(err).__name__) from err
+            raise unreachable(self.agent, callee, reason=type(err).__name__) from None
         except AaestroError:
             # transport 가 이미 분류했다 — 피호출자의 A2A_004 를 A2A_001 로 뭉개면 회수(설정)와
             # 제출 실패(운영)가 구분되지 않는다
             raise
         except Exception as err:
             # transport 가 분류하지 못한 실패 (SSE 프레임 해석 등) 는 전송 뒤일 수 있다 (#745)
-            raise task_rejected(self.agent, callee, reason=type(err).__name__, cutoff=True) from err
+            # 원 예외는 peer URL 을 들 수 있고 원인은 모델에 실린다 — 정리된 사유만 남긴다 (#792)
+            rejected = task_rejected(self.agent, callee, reason=type(err).__name__, cutoff=True)
+            raise rejected from rejected.__cause__
 
         if result.status is TaskStatus.FAILED:
             raise peer_failure(self.agent, callee, result.error, a2a_task_id=task.task_id)

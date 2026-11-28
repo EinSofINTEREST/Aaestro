@@ -10,7 +10,8 @@
    - 에러를 삼키지 않는다 — 처리하거나 전파하거나, 둘 중 하나
 
 2. **Error Context**
-   - 예외는 `raise ... from err` 로 원인 체인 보존
+   - 예외는 `raise ... from err` 로 원인 체인 보존 — 예외: 원인이 모델로 가는 경계 (A2A 호출자 쪽,
+     03 Protocol Error Mapping) 는 URL 이 든 SDK 클라이언트 예외를 두지 않고 정리된 사유만 남긴다 (#792)
    - 관련 정보 포함 (agent, task_id, run_id, tool, mcp_server 등)
 
 3. **Typed Errors**
@@ -684,6 +685,13 @@ groups:
         labels: {severity: critical}
         annotations:
           summary: "{{ $labels.component }} credential is refused by the access registry — every decision is denied until the token is fixed"
+
+      - alert: A2aInboundMisconfigured
+        expr: increase(aaestro_a2a_refusals_total{reason="misconfigured"}[5m]) > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.callee }} A2A server is refused by the access registry with its own credential — every inbound call fails until the agent identity is fixed"
 
       - alert: AccessGrantRefusalsSpike
         expr: sum without (op) (increase(aaestro_access_grants_total{op="refuse"}[10m])) > 20

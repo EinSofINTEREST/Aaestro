@@ -855,7 +855,18 @@ def _too_nested_body() -> dict:
     return MessageToDict(pb.SendMessageRequest(message=message))
 
 
+def _surrogate_body() -> dict:
+    """JSON 의 ``\\ud800`` escape 로 들어오는 짝 없는 surrogate — 파싱은 통과한다 (#792)."""
+    from a2a.types import a2a_pb2 as pb
+    from google.protobuf.json_format import MessageToDict
+
+    text = '{"task_id": "t", "run_id": "r", "input": {"q": "\\ud800"}}'
+    message = pb.Message(message_id="m", role=pb.Role.ROLE_USER, parts=[pb.Part(text=text)])
+    return MessageToDict(pb.SendMessageRequest(message=message))
+
+
 ADMITTED_REFUSALS = {
+    "surrogate": (_surrogate_body, "validation:VAL_002", "malformed", ErrorCode.A2A_003),
     "deep": (_deep_body, "a2a:A2A_005", "too_deep", ErrorCode.A2A_005),
     "not_json": (_malformed_body, "validation:VAL_002", "malformed", ErrorCode.A2A_003),
     "missing": (_body_without_task_id, "validation:VAL_001", "malformed", ErrorCode.A2A_003),
@@ -1055,3 +1066,19 @@ async def test_a_caller_mismatch_names_the_ticket_owner_not_the_claim(caplog):
     assert raised.value.details["ticket_agent"] == "researcher"
     [entry] = [e for e in logs if e.get("ticket_agent") == "researcher"]
     assert FORGED not in str(entry)
+
+
+def test_a_result_with_a_lone_surrogate_is_replaced_not_revived():
+    from a2a.types import a2a_pb2 as pb
+
+    from aaestro.core.agent import TaskResult
+    from aaestro.protocols.a2a.sdk import read_output
+    from aaestro.protocols.a2a.server import encode_result
+    from tests.fixtures.builders import make_task
+
+    result = TaskResult.completed(make_task(), output={"a": "\ud800 한"})
+
+    part = pb.Part(text=encode_result(result))  # 인코딩이 터지지 않는다
+    revived = read_output(pb.Task(artifacts=[pb.Artifact(parts=[part])]))
+    revived["a"].encode()  # 호출자 쪽에도 surrogate 가 없다
+    assert "한" in revived["a"]
