@@ -49,8 +49,8 @@ class RoutedClients(Mapping[str, "ControlClient"]):
     """`ControlNodeRuntime.clients` 자리에 들어가는, launcher 의 라우팅을 따르는 매핑.
 
     고정 dict 는 같은 레플리카만 계속 부른다 — `route` 는 준비된 레플리카 사이를
-    round-robin 한다 (01 Scalability). 없는 에이전트는 KeyError — 노드 런타임이
-    GRAPH_002 로 바꾼다.
+    round-robin 한다 (01 Scalability). 노드 태스크는 `for_task` 로 task_id 에 고정한다 (#743).
+    없는 에이전트는 KeyError — 노드 런타임이 GRAPH_002 로 바꾼다.
     """
 
     def __init__(self, launcher: AgentLauncher) -> None:
@@ -62,6 +62,15 @@ class RoutedClients(Mapping[str, "ControlClient"]):
         except AaestroError as err:
             if err.code == ErrorCode.RT_009:
                 raise KeyError(agent) from err
+            raise
+
+    def for_task(self, agent: str, task_id: str) -> ControlClient | None:
+        """이 태스크를 받을 레플리카 — task_id 해시로 고정한다. 없는 에이전트는 None."""
+        try:
+            return self._launcher.route(agent, key=task_id)
+        except AaestroError as err:
+            if err.code == ErrorCode.RT_009:
+                return None
             raise
 
     def __iter__(self) -> Iterator[str]:

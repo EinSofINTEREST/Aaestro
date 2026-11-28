@@ -17,6 +17,7 @@ from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol, TypedDict, runtime_checkable
 
 import structlog
+from langgraph.config import get_config
 from langgraph.graph import END as LG_END
 from langgraph.graph import START as LG_START
 from langgraph.graph import StateGraph
@@ -68,6 +69,10 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 _ITERATION_KEY = "_iterations"
+TASK_SCOPE_KEY = "aaestro_task_scope"
+"""그래프 config (``configurable``) 에서 노드 task_id 의 범위를 싣는 키 — 구동하는 쪽이 넣는다."""
+TASK_ID_NAMESPACE = uuid.UUID("6f1f2b6e-4f0a-5d3c-9a57-2a7e0d8c4b11")
+"""노드 task_id 를 유도하는 uuid5 네임스페이스 — 바꾸면 진행 중 run 의 재개가 합류를 잃는다."""
 CANCEL_TIMEOUT_S = 5.0
 """먼저 끊은 태스크의 취소 요청을 기다리는 상한 — 취소는 best-effort 다."""
 
@@ -153,6 +158,26 @@ def _graph_error(
         retryable=retryable,
         details=details,
     )
+
+
+def task_scope(nonce: str, epoch: int, origin: str = "") -> str:
+    """노드 task_id 의 범위 — run 기록의 ``nonce`` · ``epoch`` 와 service 입력의 출처.
+
+    mission 의 출처는 빈 값이다. nonce 는 run 기록을 처음 만들 때 정한 무작위 값이다 — 저장소가
+    없거나 초기화돼 같은 run id 를 다시 쓰는 run 이 앞선 run 의 완료 결과에 합류하지 않게
+    한다 (#743).
+    """
+    return f"{nonce}|{epoch}|{origin}"
+
+
+def node_task_id(run_id: str, scope: str, node_id: str, passes: int) -> str:
+    """Derive a node task's id — the same node pass of the same run gets the same id.
+
+    노드 태스크의 task_id 를 결정적으로 유도합니다 (#743). 임대를 잃은 소유자가 보낸 실행과 새
+    소유자의 재실행이 같은 id 를 써서 agentd 의 (호출자, task_id) 합류 · 완료 캐시가 합칩니다.
+    입력은 키에 넣지 않습니다 — 같은 범위 · 같은 통과의 입력은 같은 checkpoint 에서 옵니다.
+    """
+    return str(uuid.uuid5(TASK_ID_NAMESPACE, f"{run_id}|{scope}|{node_id}|{passes}"))
 
 
 def _lg_endpoint(node_id: str) -> str:
@@ -308,8 +333,8 @@ class GraphBuilder:
         """노드 실행 래퍼 — 입력 추출 → 호출 → 출력 투영."""
 
         async def run(state: dict[str, Any]) -> dict[str, Any]:
-            # 태스크는 **재시도 밖에서** 만든다 — 회차마다 새 task_id 를 발급하면
-            # agentd 의 멱등 캐시가 걸리지 않아 부수효과가 겹친다 (02 Rule 3)
+            # 태스크는 **재시도 밖에서** 만든다 — task_id 는 재시도 · 재개를 넘어 같다 (02 Rule 3,
+            # #743): agentd 의 멱등 캐시 · 합류가 겹친 실행을 하나로 합친다
             task = self._make_task(node, state)
             # 강제는 agentd 가 timeout_s 에 한다 — 같은 값으로 끊으면 왕복만큼 먼저 끊어
             # agentd 가 보낸 TO_001 결과를 버린다 (#314). 여기는 그 결과가 올 틈까지 기다린다
@@ -452,8 +477,17 @@ class GraphBuilder:
         """state 로부터 노드 태스크를 구성한다."""
         run_id = str(state.get("_run_id") or "run-unknown")
         trace_id = str(state.get("_trace_id") or run_id)
+        scope = get_config().get("configurable", {}).get(TASK_SCOPE_KEY)
+        passes = (state.get(_ITERATION_KEY) or {}).get(node.id, 0)
+        # 범위를 받지 못한 실행 (run 구동기 밖의 직접 ainvoke) 은 합류시키지 않는다 — 결정적
+        # 기본값이면 서로 다른 실행이 같은 id 로 앞선 결과를 받는다
+        task_id = (
+            str(uuid.uuid4())
+            if scope is None
+            else node_task_id(run_id, str(scope), node.id, passes)
+        )
         return TaskRequest(
-            task_id=str(uuid.uuid4()),
+            task_id=task_id,
             run_id=run_id,
             node_id=node.id,
             input=extract_input(node, state, schema=self._schema),
