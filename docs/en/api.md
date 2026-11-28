@@ -770,6 +770,21 @@ Continues a run from where it stopped. What that means differs by mode:
   next owner; the same timing caveat as service runs applies. Without an accessible checkpoint there
   is nothing to continue from (`STOR_002`); recovering after a process restart needs a durable
   checkpointer.
+- **A resumed node joins the task its dead owner left running.** A node task's `task_id` is not
+  random: it is derived from the run id, the run's *nonce* (a random value fixed when the run's record
+  is first created, so a run that reuses an id after the run store was reset or without a store never
+  joins an earlier run's result), the run's *epoch*, the input it runs on (service runs: the
+  iteration the input came from and how many times that input was retried) and the node's pass
+  count. A resume that takes over a run whose owner's lease expired sends the node the same id the
+  dead owner sent, to the same replica (replicas are picked by a hash of the task id, not
+  round-robin), so the agent runs it once — a second caller with the same id waits for the running
+  task or gets its result if it succeeded or failed permanently (a retryable failure is not kept,
+  so it runs again) (#743). The epoch goes up only when an **ended** mission is
+  resumed, so that resume runs the failed node again rather than getting its cached failure back;
+  a service retry after a failed iteration likewise gets new ids. No remote cancel is sent when a
+  lease is lost. What this does not cover: a change in the set of ready replicas between the two
+  sends, an agent restarted in between (its result cache is memory), and a join does not compare
+  inputs.
 
 `501` means this control plane has no deployment surface: it can read runs but does not drive
 them, and answering `200` would leave an operator believing a resume happened.

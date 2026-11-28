@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 from collections import OrderedDict
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import structlog
 
@@ -28,6 +28,15 @@ log = structlog.get_logger(__name__)
 
 MAX_ABANDONED_TASKS = 256
 """cancel 을 기다리는 끊긴 태스크 기록의 상한 — 넘으면 오래된 것부터 버린다."""
+
+
+@runtime_checkable
+class TaskRoutedClients(Protocol):
+    """노드 태스크를 받을 레플리카를 task_id 로 고르는 클라이언트 표 (#743)."""
+
+    def for_task(self, agent: str, task_id: str) -> ControlClient | None:
+        """이 태스크를 받을 클라이언트 — 없는 에이전트는 None."""
+        ...
 
 
 @dataclass(frozen=True)
@@ -114,7 +123,12 @@ class ControlNodeRuntime:
             )
 
         name = agent_name(node.agent)
-        client = self.clients.get(name)
+        # 같은 task_id 는 같은 레플리카로 — 재개가 보낸 재실행이 옛 실행에 합류한다 (#743)
+        client = (
+            self.clients.for_task(name, task.task_id)
+            if isinstance(self.clients, TaskRoutedClients)
+            else self.clients.get(name)
+        )
         if client is None:
             raise AaestroError(
                 category=ErrorCategory.GRAPH,
@@ -288,4 +302,4 @@ def _ambiguous(run_id: str, running: list[InflightTask], *, node: str | None) ->
     )
 
 
-__all__ = ["ControlNodeRuntime", "InflightTask", "SteerReceipt"]
+__all__ = ["ControlNodeRuntime", "InflightTask", "SteerReceipt", "TaskRoutedClients"]
