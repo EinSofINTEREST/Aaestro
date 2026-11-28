@@ -3935,7 +3935,8 @@ async def test_a_deployed_member_gets_the_artifact_volumes_and_quotas(manager, d
     created = created_alpha(docker)
     assert created["environment"]["AAESTRO_ARTIFACT_ROOT"] == "/artifacts"
     assert (
-        created["environment"]["AAESTRO_ARTIFACT_QUOTAS"] == f"group={5 * 1024**2},global={1024**3}"
+        # global 은 읽기 전용이라 쓰는 곳이 없다 — 선언해도 싣지 않는다
+        created["environment"]["AAESTRO_ARTIFACT_QUOTAS"] == f"group={5 * 1024**2}"
     )
     artifacts = {v["bind"]: (n, v["mode"]) for n, v in created["volumes"].items()
                  if v["bind"].startswith("/artifacts/")}  # fmt: skip

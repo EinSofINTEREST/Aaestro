@@ -26,6 +26,7 @@ from aaestro.core.manifest import (
     ResourceSpec,
     VolumeSpec,
     agent_volume_name,
+    group_artifact_volume_name,
     sidecar_host,
     sidecar_url,
 )
@@ -1081,3 +1082,41 @@ def test_push_notifications_false_is_still_accepted():
     )
 
     assert manifest.spec.a2a.capabilities.push_notifications is False
+
+
+# --- runtime 이 거는 artifact 볼륨 이름의 상한 (#719) ---------------------------------
+
+
+def test_artifact_volume_names_fitting_the_limit_are_accepted():
+    agent = "a" * (MAX_VOLUME_NAME_LENGTH - len(agent_volume_name("", "artifacts")))
+    group = "g" * (MAX_VOLUME_NAME_LENGTH - len(group_artifact_volume_name("")))
+
+    manifest = make_manifest(metadata={"name": agent, "group": group})
+
+    assert len(agent_volume_name(manifest.name, "artifacts")) == MAX_VOLUME_NAME_LENGTH
+    assert len(group_artifact_volume_name(group)) == MAX_VOLUME_NAME_LENGTH
+
+
+@pytest.mark.parametrize(
+    ("agent", "group", "field"),
+    [
+        ("a" * (MAX_VOLUME_NAME_LENGTH - len(agent_volume_name("", "artifacts")) + 1), None,
+         "metadata.name"),
+        ("a", "g" * (MAX_VOLUME_NAME_LENGTH - len(group_artifact_volume_name("")) + 1),
+         "metadata.group"),
+    ],
+)  # fmt: skip
+def test_artifact_volume_name_too_long_is_val_002_at_deploy_validation(
+    tmp_path, agent, group, field
+):
+    """Docker 가 거절하기 전에 배포 검증이 거절한다 — 이름은 싣지 않는다."""
+    metadata = {"name": agent, **({"group": group} if group else {})}
+    path = tmp_path / "manifest.yaml"
+    path.write_text(yaml.safe_dump(manifest_dict(metadata=metadata)))
+
+    with pytest.raises(AaestroError) as exc:
+        parse_declaration(path, AgentManifest)
+
+    assert exc.value.code == "VAL_002"
+    assert field in repr(exc.value.payload()) or field in str(exc.value)
+    assert (group or agent) not in repr(exc.value.payload())

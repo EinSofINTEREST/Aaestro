@@ -752,6 +752,16 @@ ARTIFACT_VOLUME_NAME = "artifacts"
 """runtime 이 artifact 볼륨에 쓰는 이름 — 매니페스트가 선언할 수 없다 (local 볼륨과 겹친다)."""
 
 
+def group_artifact_volume_name(group: str) -> str:
+    """Docker volume name of a group's artifact scope — 선언 볼륨과 겹치지 않는다.
+
+    `aaestro.` 로 시작한다.
+
+    그룹 멤버가 함께 쓰는 볼륨이다 (02 Volumes). 선언 볼륨은 `aaestro-<agent>.<name>` 이다.
+    """
+    return f"aaestro.group.{group}.{ARTIFACT_VOLUME_NAME}"
+
+
 def agent_volume_name(agent: str, volume: str) -> str:
     """Docker volume name for a volume an agent declares.
 
@@ -1066,6 +1076,20 @@ class AgentManifest(BaseModel):
                 raise ValueError(
                     f"spec.runtime.volumes[{index}].name exceeds {MAX_VOLUME_NAME_LENGTH} "
                     "characters once prefixed with the agent name"
+                )
+        # runtime 이 거는 artifact 볼륨 (local · 소속 group) 도 같은 상한이다 — 검증을 통과하고
+        # Docker 에서 실패하지 않게 여기서 거절한다 (#719)
+        local = agent_volume_name(self.name, ARTIFACT_VOLUME_NAME)
+        artifact_volumes = [("metadata.name", local)]
+        if self.metadata.group:
+            artifact_volumes.append(
+                ("metadata.group", group_artifact_volume_name(self.metadata.group))
+            )
+        for field, artifact_volume in artifact_volumes:
+            if len(artifact_volume) > MAX_VOLUME_NAME_LENGTH:
+                raise ValueError(
+                    f"{field} makes the artifact volume name exceed {MAX_VOLUME_NAME_LENGTH} "
+                    "characters"
                 )
         return self
 

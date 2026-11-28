@@ -12,6 +12,7 @@ import contextvars
 import fcntl
 import functools
 import os
+import tempfile
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -137,6 +138,8 @@ class ScopedArtifacts:
     stores: Mapping[ArtifactScope, FilesystemArtifactStore]
     quotas: Mapping[ArtifactScope, int] = field(default_factory=dict)
     writable: frozenset[ArtifactScope] = frozenset({ArtifactScope.LOCAL, ArtifactScope.GROUP})
+    unwritable: tuple[ArtifactScope, ...] = ()
+    """기동 때 쓸 수 없던 쓰기 가능 스코프 (`probe_writable`) — health 가 degraded 로 보고한다."""
     _write_lock: asyncio.Lock = field(default_factory=asyncio.Lock, init=False, repr=False)
     """quota 검사부터 쓰기 완료까지를 묶는 락 — 이 객체가 소유한다.
 
@@ -154,6 +157,26 @@ class ScopedArtifacts:
     """
     _writes: set[asyncio.Future[str]] = field(default_factory=set, init=False, repr=False)
     """이 객체가 소유한 진행 중 쓰기 태스크 — 호출자가 취소된 뒤에도 락 해제를 위해 쥔다."""
+
+    def probe_writable(self) -> tuple[ArtifactScope, ...]:
+        """쓰기 가능 스코프 중 실제로 파일을 만들 수 없는 것 — 임시 파일을 만들었다 바로 지운다.
+
+        `os.access` 는 읽기 전용 마운트 · 소유자가 다른 볼륨에서 거짓 양성이 날 수 있어 실제로 쓴다.
+        옛 base 위에 구운 이미지는 새 볼륨이 root 소유라 첫 `put` 에서야 실패한다 (#719).
+        """
+        failed: list[ArtifactScope] = []
+        for scope in RESOLUTION_ORDER:
+            store = self.stores.get(scope)
+            if store is None or scope not in self.writable:
+                continue
+            try:
+                base = store.root / store.scope
+                base.mkdir(parents=True, exist_ok=True)
+                with tempfile.TemporaryFile(dir=base):
+                    pass
+            except OSError:
+                failed.append(scope)
+        return tuple(failed)
 
     async def put(
         self, key: str, data: bytes, *, scope: ArtifactScope = ArtifactScope.LOCAL

@@ -414,6 +414,11 @@ class Executor:
         return self._services.decision
 
     @property
+    def artifacts(self) -> Any:
+        """artifact 스코프 묶음 — health 가 쓸 수 없는 스코프를 본다."""
+        return self._services.artifacts
+
+    @property
     def binding(self) -> ModuleBinding:
         """지금 새 태스크가 잡을 모듈 묶음."""
         return self._binding

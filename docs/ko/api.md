@@ -582,14 +582,24 @@ tmpfs `/tmp` · `/workspace`) 와 같거나 · 그 상위이거나 · 그 하위
 `/artifacts/global` 을 uid 1000 소유로 만들어 두고, 새 named volume 이 그 소유권을 물려받는다 — 없으면
 새 볼륨은 root 소유라 에이전트가 쓰지 못한다. agentd 의 참조 형식 `artifact://<에이전트|그룹|global>/<key>`
 은 그대로이고 파일은 한 디렉토리 아래에 놓인다 (`/artifacts/local/<agent>/<key>`). 이 변경을 받은 뒤에는
-base 이미지를 다시 굽는다 (`make build`) — 옛 이미지에는 그 디렉토리가 없다.
+base 이미지를 다시 굽는다 (`make build`) — 옛 이미지에는 그 디렉토리가 없다. **재료 스토어로 구운 커스텀 에이전트 이미지도 다시 굽는다**
+(`aaestro agent-build`): 옛 base 위에 구운 이미지는 빌드 기록 검사 (`RT_012`) 를 통과하지만 새 볼륨이 root
+소유라 첫 `put` 이 `STOR_003` 로 실패한다. agentd 는 기동 때 쓰기 가능 스코프를 한 번 확인하고, 실패하면
+WARN `artifact scope not writable` (`agent`, `scope`) 을 남기고 health 를 `degraded` 로 보고한다 (기동은
+막지 않는다 — artifact 를 안 쓰는 에이전트까지 죽이지 않는다).
 
 group · global 은 "에이전트 간 볼륨 공유 금지" 의 예외다: 소속이 접근 경계이고 비멤버는 group 볼륨을
 받지 않는다. 이름은 선언 볼륨 (`aaestro-<agent>.<name>`) 과 겹칠 수 없다: group · global 은 `aaestro.` 로
 시작하고, 매니페스트는 `artifacts` 라는 볼륨을 선언할 수 없다 (`VAL_002` — local 볼륨 이름이다).
 컨테이너가 `groups/*.yaml` 에서 읽을 수 없는 quota 는
-`AAESTRO_ARTIFACT_QUOTAS=group=<바이트>,global=<바이트>` 로 넘긴다 — `spec.artifacts.quota` 를 선언한
-스코프만 싣는다 (선언이 없으면 키도 없다). quota 잠금 (`.quota.lock`) 은 group 디렉토리의 `flock` 이고
+`AAESTRO_ARTIFACT_QUOTAS=group=<바이트>` 로 넘긴다 — 그룹이 `spec.artifacts.quota` 를 선언했을 때만 싣는다
+(선언이 없으면 키도 없다. local 은 선언 필드가 없고 global 은 읽기 전용이라 싣지 않는다).
+**quota 는 agentd 안의 쓰기 검사이지 볼륨의 디스크 상한이 아니다** — 컨테이너 안 코드가 볼륨에 직접 쓰면
+넘을 수 있다 (01 Access Control: 통제받는 컨테이너 안의 검사는 강제가 아니다). global 스코프를 미리
+채우려면 볼륨 `aaestro.global.artifacts` 를 만들어 그 안의 `global/` 디렉토리 아래에 파일을 복사한다 —
+선언 볼륨의 미리 채우기와 같은 방식이다 (위 참고).
+artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는다: 에이전트 · 그룹 이름이 길어
+`aaestro-<agent>.artifacts` · `aaestro.group.<group>.artifacts` 가 넘으면 배포 검증이 거절한다 (`VAL_002`). quota 잠금 (`.quota.lock`) 은 group 디렉토리의 `flock` 이고
 볼륨을 함께 쓰는 컨테이너 사이에서도 유효하다. 기동 · 재시작 · 재부착이 같은 스펙 빌더를 지난다. 이 마운트가
 생기기 전에 뜬 컨테이너는 재부착 대조 (`Mounts`) 에서 걸려 배포가 `lost` 가 된다 — 다시 배포한다.
 

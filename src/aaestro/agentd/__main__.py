@@ -463,7 +463,12 @@ def _artifact_store(manifest: AgentManifest) -> Any:
             root=base / ArtifactScope.GROUP.value, scope=group
         )
 
-    return ScopedArtifacts(stores=stores, quotas=_artifact_quotas())
+    artifacts = ScopedArtifacts(stores=stores, quotas=_artifact_quotas())
+    # 기동은 막지 않는다 — artifact 를 안 쓰는 에이전트까지 죽이지 않는다. health 는 degraded
+    artifacts.unwritable = artifacts.probe_writable()
+    for scope in artifacts.unwritable:
+        log.warning("artifact scope not writable", agent=manifest.name, scope=scope.value)
+    return artifacts
 
 
 def _artifact_quotas() -> dict[Any, int]:

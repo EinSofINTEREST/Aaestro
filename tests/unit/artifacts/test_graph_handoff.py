@@ -214,3 +214,68 @@ async def test_each_scope_lives_under_its_own_mount_directory(tmp_path, monkeypa
     assert (tmp_path / "local" / "researcher" / "a").read_bytes() == b"1"
     assert (tmp_path / "group" / "research" / "b").read_bytes() == b"2"
     assert built.stores[ArtifactScope.GLOBAL].root == tmp_path / "global"
+
+
+# --- 쓸 수 없는 스코프 디렉토리 (#719) ----------------------------------------------------
+
+
+@pytest.fixture
+def locked_root(tmp_path, monkeypatch):
+    """local 마운트가 쓸 수 없는 루트 — 옛 base 위의 새 볼륨 (root 소유) 과 같은 모양."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root 는 권한 비트를 무시한다")
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV
+
+    (tmp_path / "local").mkdir(mode=0o500)
+    (tmp_path / "group").mkdir()
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+    yield tmp_path
+    (tmp_path / "local").chmod(0o700)
+
+
+def test_an_unwritable_scope_warns_and_does_not_stop_the_agent(locked_root, monkeypatch):
+    import structlog
+    import structlog.testing
+
+    from aaestro.agentd import __main__ as agentd_main
+
+    monkeypatch.setattr(agentd_main, "log", structlog.get_logger("test"))
+    with structlog.testing.capture_logs() as logs:
+        built = agentd_main._artifact_store(load_manifest("researcher"))
+
+    assert built.unwritable == (ArtifactScope.LOCAL,)
+    [warning] = [e for e in logs if e["event"] == "artifact scope not writable"]
+    assert warning["agent"] == "researcher"
+    assert warning["scope"] == "local"
+    assert warning["log_level"] == "warning"
+    # 확인이 흔적을 남기지 않는다
+    assert list((locked_root / "group" / "research").iterdir()) == []
+
+
+def test_an_unwritable_scope_makes_health_degraded(locked_root):
+    from types import SimpleNamespace
+
+    from aaestro.agentd.__main__ import _artifact_store
+    from aaestro.agentd.health import agent_health
+
+    executor = SimpleNamespace(artifacts=_artifact_store(load_manifest("researcher")))
+
+    health = agent_health(executor)
+
+    assert health.status == "degraded"
+    assert health.components["artifacts"].detail == "artifact scope not writable: local"
+
+
+def test_writable_scopes_leave_health_alone(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
+    from aaestro.agentd.health import agent_health
+
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+    built = _artifact_store(load_manifest("researcher"))
+
+    assert built.unwritable == ()
+    assert "artifacts" not in agent_health(SimpleNamespace(artifacts=built)).components

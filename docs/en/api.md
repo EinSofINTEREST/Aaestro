@@ -617,15 +617,28 @@ The mount points are the scope *kinds*, not names: the base image creates `/arti
 ownership — without it a fresh volume is root-owned and the agent cannot write. agentd keeps the
 `artifact://<agent|group|global>/<key>` reference form; the files sit one directory deeper
 (`/artifacts/local/<agent>/<key>`). Rebuild the base image (`make build`) after pulling this change —
-an older base image has no such directories.
+an older base image has no such directories. **Custom agent images baked from the material store
+are rebuilt too** (`aaestro agent-build`): an image built on an older base keeps passing the build
+record check (`RT_012`), but its fresh volumes are root-owned, so the first `put` fails with
+`STOR_003`. agentd checks the writable scopes once at startup — on failure it logs the WARN
+`artifact scope not writable` (`agent`, `scope`) and reports `degraded` health (the agent still
+starts, so agents that never use artifacts are not killed).
 
 Group and global are the exception to "no volume sharing between agents": membership is the access
 boundary, and a non-member never gets the group volume. The names cannot collide with a declared
 volume (`aaestro-<agent>.<name>`): group and global start with `aaestro.`, and a manifest cannot
 declare a volume named `artifacts` (`VAL_002`, it would be the local volume). The quotas the
 container cannot read from `groups/*.yaml` are passed as
-`AAESTRO_ARTIFACT_QUOTAS=group=<bytes>,global=<bytes>` — only for the scopes that declare
-`spec.artifacts.quota` (no declaration, no key). The quota lock (`.quota.lock`) is a `flock` in the
+`AAESTRO_ARTIFACT_QUOTAS=group=<bytes>` — only when the group declares `spec.artifacts.quota`
+(no declaration, no key; local has no declaration and global is read-only, so neither is passed).
+**The quota is a write check inside agentd, not a disk limit on the volume** — code inside the
+container that writes to the volume directly can exceed it (01 Access Control: a check inside the
+controlled container is not enforcement). To pre-fill the global scope, create the volume
+`aaestro.global.artifacts` and copy the files under its `global/` directory, the same way as a
+declared volume (see above).
+The artifact volume names count against Docker's 255-character limit like declared ones: an agent or
+group name that makes `aaestro-<agent>.artifacts` or `aaestro.group.<group>.artifacts` too long fails
+deployment validation (`VAL_002`). The quota lock (`.quota.lock`) is a `flock` in the
 group directory, and it holds between containers sharing the volume. Start, restart and reattach
 all go through the same spec builder; a container started before these mounts existed fails the
 reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.

@@ -308,7 +308,10 @@ spec:
      group (`aaestro.group.<group>.artifacts`) 은 **소속 멤버만 rw**, global (`aaestro.global.artifacts`) 은
      **ro** 라 컨테이너 밖에서 강제된다. 소속이 접근 경계이고 비멤버는 group 볼륨을 받지 않는다. 이름은
      선언 볼륨과 겹치지 않는다 (`aaestro.` 접두사 · 매니페스트 볼륨 이름 `artifacts` 예약, `VAL_002`).
-     quota 는 `AAESTRO_ARTIFACT_QUOTAS` 로 넘긴다 (선언한 스코프만)
+     quota (그룹 선언만) 는 `AAESTRO_ARTIFACT_QUOTAS` 로 넘긴다 — **agentd 안의 쓰기 검사이지 볼륨의 디스크
+     상한이 아니다** (컨테이너 안 코드가 직접 쓰면 넘을 수 있다). 이름이 길어 255자를 넘으면 배포 검증이
+     거절한다 (`VAL_002`). 옛 base 위의 이미지는 볼륨이 root 소유라 agentd 가 기동 때 확인해 WARN +
+     health degraded 로 알린다 — 재료로 구운 이미지도 다시 굽는다
    - 선언은 **디렉토리 단위**로 마운트한다 — 단일 파일 바인드는 원자적 교체를 반영하지 못해
      떠 있는 컨테이너가 옛 선언을 읽는다
    - 호스트 민감 경로 (`/var/run/docker.sock` 등) 마운트 절대 금지
