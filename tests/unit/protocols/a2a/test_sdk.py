@@ -475,6 +475,97 @@ def test_a_peer_refusal_text_becomes_the_cause():
     assert str(error.__cause__) == "request must name a goal"
 
 
+def test_a_callee_that_could_not_decide_reaches_the_caller_as_retryable_acc_002():
+    """피호출자의 판정 불가 (ACC_002) 는 거부로 뭉개지 않고 재시도 가능한 코드로 산다 (#728)."""
+    from a2a.utils.errors import A2AError
+
+    from aaestro.core.errors import NETWORK_RETRY
+    from aaestro.protocols.a2a.errors import undecidable
+
+    transport = SdkPeerTransport(agent=CALLER, addresses={CALLEE: BASE_URL})
+    sent = undecidable(CALLER, CALLEE)
+
+    error = transport._refusal(CALLEE, A2AError(message=str(sent)))
+
+    assert (error.code, error.retryable) == (ErrorCode.ACC_002, True)
+    assert NETWORK_RETRY.should_retry(error)
+
+
+class _CutOffTransport(SdkPeerTransport):
+    """피호출자가 시작했다고 알리고 종결 상태 없이 스트림이 끊기는 SDK 클라이언트 대역."""
+
+    async def _client(self, callee, *, token, headers):
+        class _Cut:
+            async def send_message(self, request):
+                response = pb.StreamResponse()
+                response.task.id = "t"
+                response.task.status.state = pb.TASK_STATE_WORKING
+                yield response
+
+        return _Cut()
+
+
+class _EmptyStreamTransport(SdkPeerTransport):
+    """task 페이로드를 하나도 내지 않고 끝나는 스트림 — `final` 이 None 인 경로."""
+
+    async def _client(self, callee, *, token, headers):
+        class _Empty:
+            async def send_message(self, request):
+                yield pb.StreamResponse()  # task 가 아닌 페이로드뿐
+
+        return _Empty()
+
+
+async def test_a_stream_with_no_task_payload_is_a2a_003_cutoff_through_the_client():
+    """task 없이 끝난 스트림이 `None.status` 로 새어 A2A_001 이 되지 않는다 (#729)."""
+    from aaestro.protocols.a2a.client import A2AClient
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(
+        agent=CALLER,
+        allowlist=allowlist,
+        transport=_EmptyStreamTransport(agent=CALLER, addresses={CALLEE: BASE_URL}),
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert exc_info.value.code == ErrorCode.A2A_003
+    assert exc_info.value.retryable is False
+    assert exc_info.value.details["cutoff"] is True
+
+
+async def test_a_stream_cut_off_without_a_terminal_state_is_a2a_003_not_retryable():
+    """시작 여부를 알 수 없는 끊김은 다시 보내면 부수효과가 두 번 난다 (#729)."""
+    transport = _CutOffTransport(agent=CALLER, addresses={CALLEE: BASE_URL})
+
+    with pytest.raises(AaestroError) as exc_info:
+        await transport.send(callee=CALLEE, task=make_task(), token="t", headers={})
+
+    assert exc_info.value.code == ErrorCode.A2A_003
+    assert exc_info.value.retryable is False
+    assert "no terminal task state" in str(exc_info.value.__cause__)
+
+
+async def test_a_cut_off_stream_counts_against_the_circuit_breaker():
+    """끊김은 peer 가 답한 거절이 아니다 — 계속 끊기는 peer 는 breaker 가 연다 (#729)."""
+    from aaestro.protocols.a2a.client import A2AClient
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(
+        agent=CALLER,
+        allowlist=allowlist,
+        transport=_CutOffTransport(agent=CALLER, addresses={CALLEE: BASE_URL}),
+    )
+
+    for _ in range(5):
+        with pytest.raises(AaestroError) as exc_info:
+            await client.call(CALLEE, make_task())
+        assert exc_info.value.code == ErrorCode.A2A_003
+
+    assert client._breaker(CALLEE).can_attempt() is False
+
+
 async def test_a_peer_run_that_ended_canceled_reaches_the_caller_as_a2a_003():
     """SDK 경로도 transport 경로와 같이 분류한다.
 

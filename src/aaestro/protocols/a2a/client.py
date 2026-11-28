@@ -203,7 +203,8 @@ class A2AClient:
         except AaestroError as err:
             # A2A_003 은 peer 가 살아서 "그 태스크는 못 한다" 고 답한 것이다.
             # 이를 실패로 세면 멀쩡한 peer 가 도달 불가(A2A_002)로 차단된다
-            if err.code != ErrorCode.A2A_003:
+            # 단, 종결 상태 없이 끊긴 응답 (details.cutoff) 은 답이 아니라 끊김이라 센다 (#729)
+            if err.code != ErrorCode.A2A_003 or err.details.get("cutoff"):
                 breaker.record_failure()
             log.error(
                 "a2a call failed",

@@ -462,6 +462,151 @@ async def test_the_assembled_server_counts_every_refusal_by_reason(injected):
     assert labels and "forged-name" not in str(labels)
 
 
+async def _raw(app, body: bytes, headers: dict | None = None):
+    import httpx
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
+    ) as http:
+        return await http.post(
+            "/",
+            content=body,
+            headers={"A2A-Version": "1.0", "content-type": "application/json", **(headers or {})},
+        )
+
+
+def _rpc(method: str, params: object) -> bytes:
+    import json
+
+    return json.dumps(
+        {"jsonrpc": "2.0", "id": "probe", "method": method, "params": params}
+    ).encode()
+
+
+@pytest.mark.parametrize(
+    ("body", "headers", "code", "reason"),
+    [
+        (b"{not json", {}, -32700, "malformed"),
+        (b"\xff\xfe garbage", {}, -32700, "malformed"),
+        (b"[" * 100_000, {}, -32700, "malformed"),
+        (b'{"jsonrpc": "1.0", "id": 1, "method": "SendMessage"}', {}, -32600, "malformed"),
+        (_rpc("NoSuchMethod", {}), {}, -32601, "unsupported"),
+        (_rpc("SendMessage", {"message": "not an object"}), {}, -32602, "malformed"),
+        (_rpc("SendMessage", {}), {"A2A-Version": "0.3"}, -32009, "malformed"),
+        (_rpc("SendStreamingMessage", {}), {"A2A-Version": "0.3"}, -32009, "malformed"),
+    ],
+    ids=[
+        "not-json",
+        "not-utf8",
+        "too-deep-json",
+        "invalid-request",
+        "unknown-method",
+        "invalid-params",
+        "wrong-version",
+        "wrong-version-stream",
+    ],
+)
+async def test_sdk_refusal_counted_without_error_logs(
+    injected, caplog, capsys, body, headers, code, reason
+):
+    """SDK 가 guard 앞에서 거절한 요청도 세고, 요청마다 ERROR · traceback 을 남기지 않는다 (#724).
+
+    가장 싼 공격 형태 (깨진 JSON · 없는 메서드) 가 메트릭 없이 로그만 불리면 안 된다.
+    """
+    import logging
+
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics()
+    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+
+    with caplog.at_level(logging.DEBUG):
+        answer = await _raw(app, body, headers)
+
+    assert answer.json()["error"]["code"] == code
+    assert (
+        metrics.registry.get_sample_value(
+            "aaestro_a2a_refusals_total", {"callee": "planner", "reason": reason}
+        )
+        == 1.0
+    )
+    stdlib = [r for r in caplog.records if r.name.startswith("a2a.")]
+    assert [r for r in stdlib if r.levelno >= logging.WARNING or r.exc_info] == []
+    assert "Traceback" not in capsys.readouterr().err
+
+
+async def test_sdk_internal_error_logs_still_reach_error(injected, caplog):
+    """걸러 내는 것은 클라이언트 오류뿐이다 — SDK 의 진짜 내부 오류 ERROR 는 남는다."""
+    import logging
+
+    build_a2a_app(manifest("planner"), invoke)
+    sdk = logging.getLogger("a2a.server.routes.jsonrpc_dispatcher")
+
+    with caplog.at_level(logging.DEBUG):
+        try:
+            raise RuntimeError("boom")
+        except RuntimeError:
+            sdk.exception("Unhandled exception")
+        sdk.error("Request Error (ID: %s): Code=%s, Message='%s'%s", 1, -32603, "boom", "")
+
+    assert [r.levelno for r in caplog.records if r.name == sdk.name] == [logging.ERROR] * 2
+
+
+async def test_sdk_refusal_counter_client_disconnect_answers_and_counts_nothing(injected):
+    """본문을 다 보내기 전에 끊은 요청은 거절이 아니다 — 부분 본문을 -32700 으로 세지 않는다."""
+    from aaestro.observability.metrics import Metrics
+    from aaestro.protocols.a2a.server import SdkRefusalCounter
+
+    metrics = Metrics()
+    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    incoming = iter(
+        [
+            {"type": "http.request", "body": b'{"jsonrpc"', "more_body": True},
+            {"type": "http.disconnect"},
+        ]
+    )
+    sent: list[dict] = []
+
+    async def receive():
+        return next(incoming)
+
+    async def send(message):
+        sent.append(message)
+
+    async def downstream(scope, receive, send):  # pragma: no cover - 닿으면 실패
+        raise AssertionError("a disconnected request must not reach the SDK")
+
+    counter = SdkRefusalCounter(downstream, guard=app.state.guard)
+    await counter({"type": "http", "method": "POST", "path": "/"}, receive, send)
+
+    assert sent == []
+    assert (
+        metrics.registry.get_sample_value(
+            "aaestro_a2a_refusals_total", {"callee": "planner", "reason": "malformed"}
+        )
+        is None
+    )
+
+
+async def test_guard_refusal_is_not_counted_twice(injected):
+    """guard 가 이미 센 거절은 SDK 거절로 다시 세지 않는다."""
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics()
+    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+
+    await _post(app, "GetTask", {"id": "any-task"})
+
+    samples = [
+        (sample.labels["reason"], sample.value)
+        for family in metrics.registry.collect()
+        if family.name == "aaestro_a2a_refusals"
+        for sample in family.samples
+        if sample.name.endswith("_total")
+    ]
+    assert samples == [("unsupported", 1.0)]
+
+
 # --- 두 카드의 광고 (#420) --------------------------------------------------------
 
 

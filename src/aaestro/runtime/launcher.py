@@ -31,7 +31,13 @@ from aaestro.runtime.quota import (
     check_host_totals,
     sidecar_demand,
 )
-from aaestro.runtime.spec import LOOPBACK, build_container_spec, container_name
+from aaestro.runtime.spec import (
+    ARTIFACT_QUOTA_ENV,
+    LOOPBACK,
+    artifact_quota_env,
+    build_container_spec,
+    container_name,
+)
 from aaestro.runtime.tokens import TokenIssuer, authenticated_env
 
 if TYPE_CHECKING:
@@ -302,9 +308,15 @@ class AgentLauncher:
             if a2a_port is None and self.ports is not None and manifest.spec.a2a.enabled:
                 a2a_port = self.ports.allocate(agent, replica=replica)
 
+            # 그룹 선언은 컨테이너가 못 본다 — 읽는 쪽이 바이트 값만 넘긴다. 재시작이 이 start 를
+            # 다시 지나므로 지금의 선언을 따른다
+            quotas = None if self.groups is None else artifact_quota_env(manifest, self.groups)
             spec = build_container_spec(
                 manifest,
-                env=_with_memory(authenticated_env(self.issuer, agent, secrets), memory),
+                env={
+                    **_with_memory(authenticated_env(self.issuer, agent, secrets), memory),
+                    **({ARTIFACT_QUOTA_ENV: quotas} if quotas else {}),
+                },
                 replica=replica,
                 a2a_port=a2a_port,
                 network=self.engine.network,
