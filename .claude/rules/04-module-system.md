@@ -115,7 +115,8 @@ async def search(ctx: SkillContext, query: str, max_results: int = 10) -> list[d
 1. **Signature = Schema**: tool 의 입력 스키마는 함수 시그니처 + type hint 에서 자동 생성 —
    수기 JSON schema 작성 금지. docstring 이 tool description 이 된다
 2. **Async First**: 모든 skill 은 `async def` — blocking I/O 는 `asyncio.to_thread`
-3. **SkillContext**: 로거, secrets, artifact 저장소 접근은 ctx 를 통해서만 —
+3. **SkillContext**: 로거, secrets, artifact 저장소, 기억 (`ctx.memory` — 태스크의 run 에 묶인
+   `TaskMemory`, `run_id` 를 넘기면 `VAL_002`, #695) 접근은 ctx 를 통해서만 —
    전역 상태 / 모듈 레벨 클라이언트 초기화 금지
 4. **Timeout**: skillset.yaml 의 `timeout_s` 를 초과하면 agentd 가 강제 취소
 5. **Errors**: 실패는 예외로 — agentd boundary 에서 `AaestroError` 로 변환됨.
@@ -199,7 +200,14 @@ spec:
    - 경계의 뜻을 알리는 고정 안내문은 경계 밖 맨 앞에, 경계를 친 렌더에만 붙는다 — 이번 렌더의 id 를
      알린다. 경계의 **뜻** 은 그와 별개로 시스템 자리의 프레임워크 지시 (Rules 6) 가 매 호출 싣는다
    - 경계 훅을 거치지 않고 출력하거나 쳐진 경계를 고쳐 쓰는 구문은 로드 (`MOD_003`) 와 렌더
-     (`MOD_004`) 에서 거절한다. agentd 로드의 검사는 파싱까지다 — 없는 필터 · 제거된 전역처럼 컴파일 ·
+     (`MOD_004`) 에서 거절한다. 그보다 먼저 복잡도 상한 셋을 싼 것부터 본다 (#737): 바이트
+     (`MAX_TEMPLATE_BYTES`, UTF-8 128 KiB — lex 전), 토큰 (`MAX_TEMPLATE_TOKENS`, 4096 — 공백을 포함한
+     lexer 토큰 수, 파싱 전), 표현식 깊이 (`MAX_EXPRESSION_DEPTH`, 16 — 파싱 뒤 컴파일 전. 안에 놓인
+     표현식마다 한 단이고 이름 · 상수도 세며 구문을 지나면 0 으로 돌아간다). 넘는 본문은 같은 자리에서
+     `MOD_003` / `MOD_004` 다 (본문 탓이라 재시도 대상이 아니다). `details.kind` 는 `bytes` · `tokens` ·
+     `depth`, `details.limit` 은 상한값 — 본문 · 실제 크기는 싣지 않는다. 파서의 재귀 한도에 닿는
+     중첩 (측정상 괄호 · 호출 약 80단) 은 깊이 검사 전에 파싱에서 실패한다 — 같은 `MOD_003` / `MOD_004`
+     이고 메시지는 "template nesting is too deep", `details.kind` 는 없다. agentd 로드의 검사는 파싱까지다 — 없는 필터 · 제거된 전역처럼 컴파일 ·
      실행에서 드러나는 것은 렌더 시점 `MOD_004` 다. **게시 검증** (카탈로그 목록 — 배포 검증의 ref 해석) 은
      같은 구문 검사에 더해 템플릿 (locale 오버라이드 포함) 을 렌더 환경으로 컴파일하고 선언 밖의 이름
      (제거된 전역 · 선언하지 않은 변수) 을 거절한다 — 렌더하지 않고, 위반은 `MOD_003`, 그 promptset 은

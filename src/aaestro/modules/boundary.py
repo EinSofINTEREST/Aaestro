@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import hashlib
+import itertools
 import math
 import re
 from collections import Counter
@@ -33,6 +34,31 @@ MAX_NUMBER_DIGITS = 4300
 
 BOUNDARY_ID_LENGTH = 24
 """경계 id 의 16진 자릿수 (96비트)."""
+
+MAX_TEMPLATE_TOKENS = 4096
+"""템플릿 본문의 lexer 토큰 상한 — 파싱 · 컴파일보다 먼저 센다 (#737).
+
+공백 토큰도 센다 — 같은 템플릿도 서식에 따라 수가 다르다 (``{{x}}`` 3개, ``{{ x }}`` 5개).
+
+파싱 · 컴파일 비용은 본문의 토큰 수를 따라간다. 상한 없이 두면 본문 탓의 비용이 렌더 자식의
+마감 · 메모리 상한에 걸려 입력 탓 (``VAL_002``, retryable) 으로 나간다. 공백 없는 ``{{x}}``
+토큰 8000개가 메모리 48 MB 를 써서 그 절반 근처로 정했다. 저장소 템플릿의 최대는 33 토큰이다.
+"""
+
+MAX_TEMPLATE_BYTES = 128 * 1024
+"""템플릿 본문의 UTF-8 바이트 상한 — 토큰을 세기 전에 잰다 (#737).
+
+lexer 는 토큰을 내기 전에 원문 전체를 줄로 나눈다 — 토큰 상한은 그 비용을 묶지 못한다 (개행 10M 이
+6 s · 239 MB). 저장소 템플릿의 최대는 488 바이트다.
+"""
+
+MAX_EXPRESSION_DEPTH = 16
+"""표현식 하나의 중첩 깊이 상한 — 파싱 뒤, 컴파일 전에 센다 (#737).
+
+속성 · 첨자 · 필터 체인, 산술 · 단항 연산, 호출 인자처럼 표현식이 안으로 쌓이면 Jinja codegen 비용이
+깊이에 비례 이상으로 커진다 — 토큰 상한 안에서도 깊이 128 의 체인은 컴파일에 수 초다. 이름 · 상수
+같은 잎도 한 단으로 센다. 구문 (출력 · 반복 · 조건) 을 지나면 0 으로 돌아간다.
+"""
 
 TASK_CONTEXT = (
     f"{NOTICE_PREFIX} Task context: agent {{agent}}; date {{date}} (UTC); turn limit {{turns}}."
@@ -176,6 +202,15 @@ class UnsupportedSyntaxError(ValueError):
         self.line = line
 
 
+class TemplateTooComplexError(ValueError):
+    """템플릿 본문이 복잡도 상한 (``kind``: bytes · tokens · depth) 을 넘는다 — 컴파일 전에 거절."""
+
+    def __init__(self, kind: str, limit: int) -> None:
+        super().__init__(f"template exceeds the {kind} limit: {limit}")
+        self.kind = kind
+        self.limit = limit
+
+
 class RenderLimitError(Exception):
     """렌더 결과가 상한을 넘는다."""
 
@@ -201,16 +236,31 @@ def check_syntax(source: str) -> None:
     ``{% include %}`` 등). 로드와 렌더가 같은 검사를 씁니다.
 
     Raises:
+        TemplateTooComplexError: If the source exceeds ``MAX_TEMPLATE_BYTES``,
+            ``MAX_TEMPLATE_TOKENS`` or ``MAX_EXPRESSION_DEPTH``.
         UnsupportedSyntaxError: If a statement outside the verified set is used.
         jinja2.TemplateSyntaxError: If the template does not parse.
     """
-    pending: list[nodes.Node] = list(Environment().parse(source).iter_child_nodes())  # noqa: S701
+    # 상한은 비싼 일보다 먼저 (04 Skillpack Rules 5 와 같은 결). 글자 수가 상한을 넘으면 바이트도
+    # 넘으므로 인코딩은 상한 이하 글자 수의 원문에서만 한다
+    if len(source) > MAX_TEMPLATE_BYTES or len(source.encode()) > MAX_TEMPLATE_BYTES:
+        raise TemplateTooComplexError("bytes", MAX_TEMPLATE_BYTES)
+    environment = Environment()  # noqa: S701
+    tokens = environment.lex(source)  # 상한 + 1 개까지만 센다
+    if sum(1 for _ in itertools.islice(tokens, MAX_TEMPLATE_TOKENS + 1)) > MAX_TEMPLATE_TOKENS:
+        raise TemplateTooComplexError("tokens", MAX_TEMPLATE_TOKENS)
+    # (노드, 그 노드가 놓인 표현식 깊이) — 재귀 대신 스택으로 걷는다
+    pending = [(child, 0) for child in environment.parse(source).iter_child_nodes()]
     while pending:
-        node = pending.pop()
+        node, depth = pending.pop()
         # 표현식은 스스로 출력하지 않는다 — 결과는 Output 의 훅을 지나야만 프롬프트에 닿는다
         if not isinstance(node, (nodes.Expr, nodes.Helper, *_FENCED_STATEMENTS)):
             raise UnsupportedSyntaxError(type(node).__name__, _line_of(node))
-        pending.extend(node.iter_child_nodes())
+        if isinstance(node, nodes.Expr):
+            depth += 1
+            if depth > MAX_EXPRESSION_DEPTH:
+                raise TemplateTooComplexError("depth", MAX_EXPRESSION_DEPTH)
+        pending.extend((child, depth) for child in node.iter_child_nodes())
 
 
 def _line_of(node: nodes.Node) -> int | None:
@@ -387,7 +437,10 @@ __all__ = [
     "DEFAULT_RENDER_LIMIT",
     "FENCE_COST",
     "FRAMEWORK_INSTRUCTIONS",
+    "MAX_EXPRESSION_DEPTH",
     "MAX_NUMBER_DIGITS",
+    "MAX_TEMPLATE_BYTES",
+    "MAX_TEMPLATE_TOKENS",
     "GuardedEnvironment",
     "OperationRefusedError",
     "NEUTRALIZED_ID",
@@ -395,6 +448,7 @@ __all__ = [
     "TRUNCATION_NOTICE",
     "Boundary",
     "RenderLimitError",
+    "TemplateTooComplexError",
     "UnsupportedSyntaxError",
     "boundary_id",
     "check_syntax",

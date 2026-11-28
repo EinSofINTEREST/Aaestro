@@ -27,7 +27,7 @@ from aaestro.agentd.mcp import build_mcp_client
 from aaestro.agentd.server import AgentRuntime, create_app
 from aaestro.agentd.telemetry import ExecutorTelemetry
 from aaestro.agentd.tools import AgentToolRegistry
-from aaestro.core.agent import AGENT_TOKEN_ENV
+from aaestro.core.agent import AGENT_TOKEN_ENV, AgentContext, MemoryAccess
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -206,6 +206,47 @@ def load_entrypoint(manifest: AgentManifest) -> Any:
     return instance
 
 
+async def initialize_entrypoint(
+    manifest: AgentManifest, instance: Any, *, memory: MemoryAccess | None = None
+) -> Any:
+    """Hand a custom executor its ``AgentContext`` through ``initialize`` (BaseAgent contract).
+
+    커스텀 실행기가 ``initialize(ctx)`` 를 가지면 실행 컨텍스트를 넘깁니다 (02 Base Agent
+    Contract) — 없으면 받는 창구가 없어 ``AgentContext.memory`` 가 닿지 않습니다 (#695).
+    ``ctx.memory`` 는 태스크가 공유하는 클라이언트이므로, 태스크마다
+    ``TaskMemory(ctx.memory, task.run_id)`` 로 묶어 씁니다. ``memory`` 는 호출자가 만들어 종료 때
+    닫지만, ``initialize`` 가 실패하면 여기서도 먼저 닫습니다 (멱등 — 호출자가 다시 닫아도 된다).
+
+    Raises:
+        AaestroError: CONFIG/``CFG_001`` if ``initialize`` fails — 기동을 막습니다.
+    """
+    initialize = getattr(instance, "initialize", None)
+    if not callable(initialize):
+        return instance
+    ctx = AgentContext(
+        agent=manifest.name,
+        agent_version=manifest.metadata.version,
+        group=manifest.metadata.group,
+        memory=memory,
+    )
+    try:
+        await initialize(ctx)
+    except Exception as err:
+        # 기동이 막히는 길에서도 열린 커넥션을 두고 끝내지 않는다 (#321)
+        try:
+            await _close_memory(memory)
+        except Exception as close_err:
+            # 닫기 실패가 기동을 막은 원래 원인을 가리지 않게 — 남기고 원래 예외를 올린다
+            log.warning("memory client close failed", agent=manifest.name, exc_info=close_err)
+        if isinstance(err, AaestroError):
+            raise
+        # 구조화되지 않은 예외로 데몬이 죽으면 설정 문제인지 코드 버그인지 가를 단서를 잃는다
+        raise _entrypoint_error(
+            manifest, manifest.spec.entrypoint or "", reason=type(err).__name__
+        ) from err
+    return instance
+
+
 def _wants_manifest(loaded: Any) -> bool:
     """생성자가 manifest 를 받는지 — 받지 않는 실행기도 허용한다."""
     try:
@@ -226,7 +267,12 @@ def _entrypoint_error(manifest: AgentManifest, reference: str, *, reason: str) -
     )
 
 
-async def build_executor(manifest: AgentManifest, *, metrics: Metrics | None = None) -> Any:
+async def build_executor(
+    manifest: AgentManifest,
+    *,
+    metrics: Metrics | None = None,
+    memory: MemoryAccess | None = None,
+) -> Any:
     """Select the executor this image should serve.
 
     이 이미지가 서빙할 실행기를 고릅니다. 기본은 manifest 기반 표준 실행기이고,
@@ -235,6 +281,8 @@ async def build_executor(manifest: AgentManifest, *, metrics: Metrics | None = N
 
     Args:
         manifest: The validated agent manifest.
+        metrics: Metrics the standard executor records into.
+        memory: The custom executor's ``AgentContext.memory`` — 호출자 소유, 호출자가 닫는다.
 
     Returns:
         The executor serving invoke/stream.
@@ -255,7 +303,7 @@ async def build_executor(manifest: AgentManifest, *, metrics: Metrics | None = N
     # truthiness 로 보면 `entrypoint: ""` 가 **미선언과 같아져** 조용히 표준
     # 실행기로 떨어진다 — 선언한 이상 해석 실패로 거부해야 한다
     if manifest.spec.entrypoint is not None:
-        return load_entrypoint(manifest)
+        return await initialize_entrypoint(manifest, load_entrypoint(manifest), memory=memory)
 
     declared = os.environ.get(EXECUTOR_ENV, "").strip().lower()
 
@@ -767,7 +815,14 @@ async def _run(manifest: AgentManifest, metrics: Metrics, serving: Serving) -> N
 
     조립을 따로 ``asyncio.run`` 하면 그 루프가 닫히며 세션이 죽은 채 서빙이 시작된다.
     """
-    executor = await build_executor(manifest, metrics=metrics)
+    # 커스텀 실행기의 AgentContext.memory 는 여기 소유다 — 종료 때 닫는다 (#321). 표준 실행기는
+    # 자기 조립에서 만들고 binding 으로 닫힌다
+    memory = _memory_access(manifest.name) if manifest.spec.entrypoint is not None else None
+    try:
+        executor = await build_executor(manifest, metrics=metrics, memory=memory)
+    except BaseException:
+        await _close_memory(memory)
+        raise
     # 실행기를 받은 순간부터 세션 정리는 여기 몫이다 — 앱 조립이 실패해도 세션을 남기지 않는다
     try:
         from aaestro.agentd.executor import Executor
@@ -795,10 +850,10 @@ async def _run(manifest: AgentManifest, metrics: Metrics, serving: Serving) -> N
         # A2A 로 받은 태스크도 Control 태스크와 같은 상한 · 추적 · drain 을 지난다 (#416)
         await _serve(app, manifest, app.state.runtime.run, serving.bind_host, metrics=metrics)
     finally:
-        await _close_wiring(executor)
+        await _close_wiring(executor, memory=memory)
 
 
-async def _close_wiring(executor: Any) -> None:
+async def _close_wiring(executor: Any, *, memory: MemoryAccess | None = None) -> None:
     """종료 시 배선이 쥔 연결을 정리한다.
 
     MCP 세션과 자식 프로세스 — 좀비 금지 (03 Session Management 2). Memory Service 클라이언트 —
@@ -808,9 +863,15 @@ async def _close_wiring(executor: Any) -> None:
     mcp = getattr(tools, "mcp", None)
     if mcp is not None:
         await mcp.shutdown()
-    close_memory = getattr(getattr(tools, "memory", None), "aclose", None)
-    if close_memory is not None:
-        await close_memory()
+    await _close_memory(getattr(tools, "memory", None))
+    await _close_memory(memory)
+
+
+async def _close_memory(memory: Any) -> None:
+    """memory 클라이언트를 닫는다 — 없거나 닫을 것이 없는 대역이면 넘어간다."""
+    close = getattr(memory, "aclose", None)
+    if close is not None:
+        await close()
 
 
 async def _serve(
