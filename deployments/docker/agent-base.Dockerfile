@@ -32,6 +32,11 @@ WORKDIR /app
 # tmpfs 로 마운트한다 (02 Security 3)
 VOLUME ["/tmp", "/workspace"]
 
+# artifact 스코프 볼륨의 고정 마운트 지점 (01 Scoped Resources). 새 named volume 은 이미지의 같은 경로
+# 디렉토리 내용과 소유권을 물려받는다 — 여기서 1000 소유로 만들어 두어야 uid 1000 이 쓸 수 있다 (#719)
+RUN mkdir -p /artifacts/local /artifacts/group /artifacts/global \
+    && chown -R 1000:1000 /artifacts
+
 USER 1000:1000
 
 EXPOSE 8080

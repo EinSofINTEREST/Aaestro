@@ -9,9 +9,12 @@ from __future__ import annotations
 import pytest
 
 from aaestro.core.errors import AaestroError
+from aaestro.core.manifest import VolumeSpec, agent_volume_name
 from aaestro.runtime.spec import (
     A2A_HOST_ENV,
     A2A_PORT_ENV,
+    ARTIFACT_QUOTA_ENV,
+    ARTIFACT_ROOT_ENV,
     DEFAULT_CONTROL_PORT,
     DEFAULT_NETWORK,
     DEFAULT_PID_LIMIT,
@@ -215,19 +218,23 @@ def test_only_provided_env_is_injected():
     """스코프 해석은 앞 단계에서 끝나고, 여기서는 결과만 싣는다."""
     spec = build_container_spec(agent_manifest(), env={"ANTHROPIC_API_KEY": "v"})
 
-    assert spec.env == {"ANTHROPIC_API_KEY": "v"}
+    assert spec.env == {"ANTHROPIC_API_KEY": "v", ARTIFACT_ROOT_ENV: "/artifacts"}
 
 
-def test_env_defaults_to_empty():
-    assert build_container_spec(agent_manifest()).env == {}
+def test_env_defaults_to_the_artifact_root_only():
+    assert build_container_spec(agent_manifest()).env == {ARTIFACT_ROOT_ENV: "/artifacts"}
 
 
 # --- 볼륨과 라벨 ------------------------------------------------------------
 
 
-def test_no_volumes_by_default():
-    """기본은 볼륨 없음 — 필요한 경우에만 명시 선언 (02 Volumes 규칙)."""
-    assert build_container_spec(agent_manifest()).volumes == ()
+def test_only_the_artifact_scopes_are_mounted_by_default():
+    """선언한 볼륨은 없다 — runtime 이 거는 artifact 스코프 둘 (local rw · global ro) 뿐이다."""
+    assert build_container_spec(agent_manifest()).volumes == (
+        {"name": "aaestro-test-agent.artifacts", "mount_path": "/artifacts/local",
+         "read_only": False},
+        {"name": "aaestro.global.artifacts", "mount_path": "/artifacts/global", "read_only": True},
+    )  # fmt: skip
 
 
 def test_declared_volumes_are_carried():
@@ -301,7 +308,7 @@ def test_declared_volumes_reach_docker_kwargs():
         agent_manifest(runtime={"volumes": [{"name": "work", "mount_path": "/workspace"}]})
     ).to_docker_kwargs()
 
-    assert kwargs["volumes"] == {"aaestro-test-agent.work": {"bind": "/workspace", "mode": "rw"}}
+    assert kwargs["volumes"]["aaestro-test-agent.work"] == {"bind": "/workspace", "mode": "rw"}
 
 
 def test_read_only_volume_mode_is_carried():
@@ -324,8 +331,9 @@ def _volume_sources(agent: str, volume: str, replica: int = 0) -> set[str]:
 
 def test_same_volume_name_in_two_agents_is_two_docker_volumes():
     """두 에이전트가 같은 이름을 선언해도 볼륨을 공유하지 않는다 — 02 Volumes (#513)."""
-    assert _volume_sources("a", "work") == {"aaestro-a.work"}
-    assert _volume_sources("b", "work") == {"aaestro-b.work"}
+    assert "aaestro-a.work" in _volume_sources("a", "work")
+    assert "aaestro-b.work" not in _volume_sources("a", "work")
+    assert "aaestro-b.work" in _volume_sources("b", "work")
 
 
 def test_replicas_of_one_agent_share_its_volume():
@@ -334,7 +342,8 @@ def test_replicas_of_one_agent_share_its_volume():
 
 def test_agent_and_volume_boundary_cannot_collide():
     """`-` 로 이으면 a + b-work 와 a-b + work 가 겹친다 — 구분자는 에이전트 이름에 없는 `.`."""
-    assert _volume_sources("a", "b-work") != _volume_sources("a-b", "work")
+    assert "aaestro-a.b-work" in _volume_sources("a", "b-work")
+    assert "aaestro-a.b-work" not in _volume_sources("a-b", "work")
 
 
 def test_reattach_expects_the_same_volume_name_it_creates_with():
@@ -345,8 +354,11 @@ def test_reattach_expects_the_same_volume_name_it_creates_with():
     assert spec.hardening_kwargs()["volumes"] == spec.to_docker_kwargs()["volumes"]
 
 
-def test_no_volumes_renders_an_empty_mapping():
-    assert build_container_spec(agent_manifest()).to_docker_kwargs()["volumes"] == {}
+def test_the_default_volumes_render_only_the_artifact_scopes():
+    assert build_container_spec(agent_manifest()).to_docker_kwargs()["volumes"] == {
+        "aaestro-test-agent.artifacts": {"bind": "/artifacts/local", "mode": "rw"},
+        "aaestro.global.artifacts": {"bind": "/artifacts/global", "mode": "ro"},
+    }
 
 
 @pytest.mark.parametrize(
@@ -389,3 +401,60 @@ def test_to_docker_kwargs_runs_an_init_as_pid_1():
 
     assert built.to_docker_kwargs()["init"] is True
     assert built.hardening_kwargs()["init"] is True
+
+
+# --- artifact 스코프 (#719) -------------------------------------------------------
+
+
+def grouped_manifest(name: str = "worker", group: str = "research"):
+    return make_manifest(metadata={"name": name, "version": "0.1.0", "group": group})
+
+
+def test_a_group_member_also_mounts_the_group_scope_read_write():
+    """그룹 산출물은 같은 그룹 멤버가 쓴다 — agentd 의 writable 스코프가 local + group 이다."""
+    volumes = {v["mount_path"]: v for v in build_container_spec(grouped_manifest()).volumes}
+
+    assert volumes["/artifacts/group"] == {
+        "name": "aaestro.group.research.artifacts", "mount_path": "/artifacts/group",
+        "read_only": False,
+    }  # fmt: skip
+    assert volumes["/artifacts/local"]["read_only"] is False
+    assert volumes["/artifacts/global"]["read_only"] is True
+
+
+def test_two_members_of_a_group_share_the_group_volume_but_not_the_local_one():
+    def names(agent: str) -> set[str]:
+        return {v["name"] for v in build_container_spec(grouped_manifest(agent)).volumes}
+
+    shared = {"aaestro.group.research.artifacts", "aaestro.global.artifacts"}
+    assert names("a") & names("b") == shared
+
+
+def test_a_non_member_never_mounts_a_group_volume():
+    names = {v["name"] for v in build_container_spec(agent_manifest()).volumes}
+
+    assert not any(name.startswith("aaestro.group.") for name in names)
+
+
+def test_the_runtime_volume_names_cannot_collide_with_a_declared_volume():
+    """선언 볼륨은 `aaestro-<agent>.<name>` 이다 — group · global 은 `aaestro.` 라 다르고 local 은
+    매니페스트가 `artifacts` 를 선언할 수 없다."""
+    runtime_names = {v["name"] for v in build_container_spec(grouped_manifest("worker")).volumes}
+    declared = {
+        agent_volume_name(agent, name)
+        for agent in ("global", "group", "research")
+        for name in ("artifacts", "global")
+    }
+
+    assert {n for n in runtime_names if n.startswith("aaestro.")}.isdisjoint(declared)
+    with pytest.raises(ValueError, match="reserved"):
+        VolumeSpec(name="artifacts", mount_path="/data")
+
+
+def test_the_artifact_names_match_the_agentd_contract():
+    """runtime 은 agentd 를 import 하지 않는다 — 두 쪽의 이름이 갈라지면 env 가 헛돈다."""
+    from aaestro.agentd import __main__ as agentd
+
+    assert ARTIFACT_ROOT_ENV == agentd.ARTIFACT_ROOT_ENV
+    assert ARTIFACT_QUOTA_ENV == agentd.ARTIFACT_QUOTA_ENV
+    assert agentd.GLOBAL_SCOPE == "global"
