@@ -15,7 +15,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict, PydanticUserError, TypeAdapter
 
 if TYPE_CHECKING:
-    from aaestro.core.agent import SecretsProvider
+    from aaestro.core.agent import MemoryAccess, SecretsProvider
 
 SKILL_ATTR = "__aaestro_skill__"
 
@@ -57,6 +57,19 @@ class SkillContext:
 
     03 Rule 5 의 깊이 상한은 위임 체인이 부모의 trace 를 물려받아야 성립한다.
     tool 이 그것 없이 위임하면 순환이 상한에 걸리지 않는다.
+    """
+    caller: str | None = None
+    """The confirmed A2A caller of this task — None for graph and direct tasks.
+
+    A2A 로 받은 태스크의 확인된 호출자 (``TaskRequest.caller``) — 그 태스크의 ``memory`` 는 읽기 ·
+    쓰기 모두 run 을 싣지 않는다 (#695).
+    """
+    memory: MemoryAccess | None = None
+    """Memory access bound to this task's run (``TaskMemory``) — None without memory access.
+
+    이 태스크의 run 에 묶인 기억 창구 (#695) — memory 주입이 없으면 None.
+
+    run 은 태스크가 정하므로 skill 은 ``run_id`` 를 넘기지 않는다.
     """
 
 

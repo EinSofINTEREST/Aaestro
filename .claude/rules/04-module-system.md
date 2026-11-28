@@ -115,7 +115,8 @@ async def search(ctx: SkillContext, query: str, max_results: int = 10) -> list[d
 1. **Signature = Schema**: tool 의 입력 스키마는 함수 시그니처 + type hint 에서 자동 생성 —
    수기 JSON schema 작성 금지. docstring 이 tool description 이 된다
 2. **Async First**: 모든 skill 은 `async def` — blocking I/O 는 `asyncio.to_thread`
-3. **SkillContext**: 로거, secrets, artifact 저장소 접근은 ctx 를 통해서만 —
+3. **SkillContext**: 로거, secrets, artifact 저장소, 기억 (`ctx.memory` — 태스크의 run 에 묶인
+   `TaskMemory`, `run_id` 를 넘기면 `VAL_002`, #695) 접근은 ctx 를 통해서만 —
    전역 상태 / 모듈 레벨 클라이언트 초기화 금지
 4. **Timeout**: skillset.yaml 의 `timeout_s` 를 초과하면 agentd 가 강제 취소
 5. **Errors**: 실패는 예외로 — agentd boundary 에서 `AaestroError` 로 변환됨.
