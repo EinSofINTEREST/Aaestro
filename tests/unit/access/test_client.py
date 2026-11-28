@@ -28,6 +28,8 @@ class FakeRegistry:
         self.down = False
         self.feed_down = False
         self.status: int | None = None  # 설정하면 모든 요청에 이 상태로 답한다
+        self.override: str | None = None  # 설정하면 판정 · 신원 · run 요청에 이 원문으로 200 답한다
+        self.feed_override: str | None = None  # 설정하면 변경 알림에 이 원문으로 200 답한다
         self.calls: list[str] = []
         self.changed = asyncio.Event()
 
@@ -44,6 +46,10 @@ class FakeRegistry:
         if self.status is not None:
             return httpx.Response(self.status, json={"detail": "nope"})
         assert request.headers["authorization"] == "Bearer enforcer"
+        if self.override is not None and path != "/v1/access/changes":
+            return httpx.Response(200, content=self.override)
+        if path == "/v1/access/changes" and self.feed_override is not None:
+            return httpx.Response(200, content=self.feed_override)
         if path == "/v1/access/changes":
             after = int(request.url.params["after"])
             if self.version <= after:
@@ -487,3 +493,147 @@ async def test_entry_removed_while_refetching_is_not_revived_by_an_outage(monkey
     verdict = await task
     assert not verdict.allowed and verdict.source is DecisionSource.UNREACHABLE
     assert not any(key[2] == "h0" for key in client._decisions)  # noqa: SLF001
+
+
+# --- 형태가 틀린 응답 · 자격 거절 (#746) --------------------------------------------
+
+
+def _counter(client: AccessClient, name: str) -> float:
+    return client.metrics.counter(name).labels(component="memory")._value.get()  # noqa: SLF001
+
+
+def _gauge(client: AccessClient) -> float:
+    return (
+        client.metrics.gauge("aaestro_access_registry_reachable")
+        .labels(component="memory")
+        ._value.get()
+    )  # noqa: SLF001
+
+
+_OK = {"agent": "w", "decision": "allow", "decided_by": "declaration", "version": 1}
+BAD_BODIES = [
+    "[1, 2]",
+    '"text"',
+    "not json",
+    json.dumps({k: v for k, v in _OK.items() if k != "agent"}),
+    json.dumps({**_OK, "version": "x"}),
+    json.dumps({**_OK, "agent": 7}),
+    json.dumps({**_OK, "version": True}),
+    '{"agent": "w", "decision": "allow", "decided_by": "d", "version": 1e400}',
+    '{"agent": "w", "decision": "allow", "decided_by": "d", "version": Infinity}',
+    '{"agent": "w", "decision": "allow", "decided_by": "d", "version": 1, "valid_until": NaN}',
+    json.dumps({**_OK, "valid_until": "soon"}),
+    '{"agent": "w", "decision": "allow", "decided_by": "d", "version": 1' + "0" * 400 + "}",
+    '{"agent": "w", "decision": "allow", "decided_by": "d", "version": 1, "valid_until": 1'
+    + "0" * 400
+    + "}",
+]
+# identify · run_participation 은 valid_until 을 보지 않는다
+NO_VALID_UNTIL = [b for b in BAD_BODIES if "valid_until" not in b]
+
+
+@pytest.mark.parametrize("body", BAD_BODIES)
+async def test_a_malformed_answer_keeps_the_cached_allow(client, registry, clock, body):
+    await decide(client)
+    clock.now += 3  # 캐시가 재확인 주기를 넘겼다
+    registry.override = body
+
+    verdict = await decide(client)
+
+    assert verdict.source is DecisionSource.CACHE, "이미 허용된 판정은 도달 불가처럼 유지된다"
+    assert _gauge(client) == 0
+
+
+@pytest.mark.parametrize("body", NO_VALID_UNTIL)
+async def test_a_malformed_answer_is_undecidable_not_an_exception(client, registry, clock, body):
+    """형태가 틀린 200 은 KeyError · TypeError 로 새지 않고 도달 불가와 같이 거부된다."""
+    registry.override = body
+    fresh = AccessClient(
+        base_url="http://cp",
+        enforcer_token="enforcer",
+        component="memory",
+        http=httpx.AsyncClient(
+            transport=httpx.MockTransport(registry.handle), base_url="http://cp"
+        ),
+    )
+    verdict = await fresh.decide("cred", ResourceKind.MEMORY, SPACE, Mode.RO)
+    assert (verdict.allowed, verdict.source) == (False, DecisionSource.UNREACHABLE)
+    assert (await fresh.identify("cred"))[1] is DecisionSource.UNREACHABLE
+    assert (await fresh.verify_ticket("t")).source is DecisionSource.UNREACHABLE
+    assert (await fresh.run_participation("cred", "r"))[2] is DecisionSource.UNREACHABLE
+    await fresh.aclose()
+
+
+async def test_a_credential_refusal_is_counted_and_leaves_the_gauge_alone(client, registry):
+    registry.status = 401
+
+    await decide(client)
+
+    assert _counter(client, "aaestro_access_registry_rejections_total") == 1
+    assert _gauge(client) == 1, "답은 왔다 — 도달 불가 알림이 아니다"
+
+
+async def test_an_outage_still_zeroes_the_gauge_and_counts_no_refusal(client, registry):
+    registry.down = True
+
+    await decide(client)
+
+    assert _gauge(client) == 0
+    assert _counter(client, "aaestro_access_registry_rejections_total") == 0
+
+
+async def test_a_rejected_change_feed_counts_a_refusal_not_an_outage(client, registry):
+    async with watching(client, registry):
+        registry.status = 401
+        await until(lambda: _counter(client, "aaestro_access_registry_rejections_total") >= 1)
+        assert _gauge(client) == 1
+
+
+@pytest.mark.parametrize("status", [400, 404, 422, 429])
+async def test_a_non_credential_refusal_touches_neither_counter_nor_gauge(client, registry, status):
+    """호출자 입력이 낳는 4xx (긴 헤더 등) 로 critical 알림이 울리면 안 된다."""
+    client._reachable(True)  # noqa: SLF001
+    registry.status = status
+
+    verdict = await decide(client)
+
+    assert (verdict.allowed, verdict.source) == (False, DecisionSource.UNREACHABLE)
+    assert _counter(client, "aaestro_access_registry_rejections_total") == 0
+    assert _gauge(client) == 1, "게이지는 그대로다"
+
+
+async def test_an_undecodable_response_is_not_a_credential_refusal(client, registry, monkeypatch):
+    async def boom(*_a, **_k):
+        raise httpx.DecodingError("bad gzip")
+
+    monkeypatch.setattr(client._client(), "post", boom)  # noqa: SLF001
+
+    verdict = await decide(client)
+
+    assert verdict.source is DecisionSource.UNREACHABLE
+    assert _counter(client, "aaestro_access_registry_rejections_total") == 0
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "[1]",
+        "not json",
+        '{"version": 1' + "0" * 400 + "}",
+        '{"version": Infinity}',
+        '{"version": 1e400}',
+        "{}",
+    ],
+)
+async def test_a_malformed_change_feed_answer_keeps_the_watch_alive(client, registry, raw):
+    registry.feed_override = raw
+    task = asyncio.create_task(client.watch())
+    try:
+        await until(lambda: registry.calls.count("/v1/access/changes") >= 3)
+        assert not task.done(), "watch 태스크가 죽었다"
+        assert _gauge(client) == 0
+        assert _counter(client, "aaestro_access_registry_rejections_total") == 0
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task

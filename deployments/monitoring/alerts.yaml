@@ -132,6 +132,14 @@ groups:
           summary: "{{ $labels.component }} cannot reach the access registry — new decisions are denied, revocations are not applied"
           runbook: "docs/en/runbooks/incident-response.md#accessregistryunreachable"
 
+      - alert: AccessRegistryRejected
+        expr: increase(aaestro_access_registry_rejections_total[5m]) > 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "{{ $labels.component }} credential is refused by the access registry — every decision is denied until the token is fixed"
+          runbook: "docs/en/runbooks/incident-response.md#accessregistryrejected"
+
       - alert: AccessGrantRefusalsSpike
         expr: |
           sum without (op) (increase(aaestro_access_grants_total{op="refuse"}[10m])) > 20

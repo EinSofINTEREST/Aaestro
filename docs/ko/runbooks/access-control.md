@@ -77,7 +77,7 @@
 2. 회수를 기다릴 수 없으면 control plane 없이 해당 에이전트를 멈춘다:
    `docker stop aaestro-<agent>-<replica>`. control plane 이 돌아오면 배포를 해체해 기록을 맞춘다.
 3. 레지스트리가 답하면서 강제 지점을 **거절**하는 경우(강제 지점 토큰이 틀림)는 장애가 아니다: 그
-   강제 지점은 캐시를 버리고 모두 거부한다. 토큰을 고친다.
+   강제 지점은 캐시를 버리고 모두 거부한다. 토큰을 고친다 — 알림은 [AccessRegistryRejected](incident-response.md#accessregistryrejected).
 
 ## 호스트 게이트웨이 닫기
 
