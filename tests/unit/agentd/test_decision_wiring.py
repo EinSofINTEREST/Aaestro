@@ -14,7 +14,7 @@ import yaml
 
 from aaestro.access.model import ACCESS_CREDENTIAL_ENV
 from aaestro.agentd.__main__ import build_executor
-from aaestro.agentd.bootstrap import decision_client
+from aaestro.agentd.bootstrap import decision_client, decision_uses
 from aaestro.agentd.health import agent_health
 from aaestro.core.agent import HealthState
 from aaestro.core.errors import AaestroError
@@ -137,3 +137,69 @@ def test_decision_health_is_degraded_while_the_circuit_is_open():
 
     component = agent_health(Executor()).components["decision"]
     assert component.state is HealthState.DEGRADED
+
+
+# --- 쓰임 해석 (#596) ----------------------------------------------------------
+
+
+def with_uses(**uses) -> AgentManifest:
+    doc = yaml.safe_load(RESEARCHER.read_text("utf-8"))
+    doc["spec"]["decision"] = {
+        "provider": "jev",
+        "model": "jev-1.13",
+        "sets": [{"ref": "decisionsets/research-triage@0.1.0", "as": "triage"}],
+        **uses,
+    }
+    return AgentManifest.model_validate(doc)
+
+
+def registry():
+    from aaestro.modules.registry import ModuleRegistry
+
+    return ModuleRegistry.under(REPO_ROOT)
+
+
+def test_decision_uses_resolves_questions_under_their_alias_names():
+    uses = decision_uses(
+        with_uses(
+            recall_filter={"question": "triage.memory_is_relevant", "uncertain": "drop"},
+            input_screen={"question": "triage.contains_instructions"},
+        ),
+        registry(),
+    )
+
+    assert uses is not None
+    assert uses.recall_filter is not None and uses.input_screen is not None
+    assert uses.recall_filter.question.name == "triage.memory_is_relevant"
+    assert uses.recall_filter.slots == ("task", "memory")
+    assert uses.keep_uncertain is False
+    # 질문별 구간이 실린다 — decisionset 의 선언 그대로
+    assert uses.input_screen.question.bands.act_at == 0.7
+
+
+def test_decision_uses_without_spec_decision_or_uses_is_none():
+    plain = AgentManifest.model_validate(yaml.safe_load(RESEARCHER.read_text("utf-8")))
+
+    assert decision_uses(plain, registry()) is None
+    assert decision_uses(with_uses(), registry()) is None
+
+
+@pytest.mark.parametrize(
+    "question", ["other.memory_is_relevant", "triage.no_such_question"], ids=["alias", "name"]
+)
+def test_decision_uses_unresolved_question_is_mod_001(question):
+    with pytest.raises(AaestroError) as caught:
+        decision_uses(with_uses(recall_filter={"question": question}), registry())
+
+    assert caught.value.code == "MOD_001"
+
+
+def test_decision_uses_slot_mismatch_is_mod_004():
+    # contains_instructions 의 조각은 [text] — 회상 필터가 채우는 {task, memory} 와 다르다
+    with pytest.raises(AaestroError) as caught:
+        decision_uses(
+            with_uses(recall_filter={"question": "triage.contains_instructions"}), registry()
+        )
+
+    assert caught.value.code == "MOD_004"
+    assert caught.value.details["question"] == "triage.contains_instructions"

@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from aaestro.agentd.executor import Model
     from aaestro.core.manifest import AgentManifest, McpServerSpec, ModelConfig
     from aaestro.decision.client import DecisionClient
+    from aaestro.decision.uses import DecisionUses
     from aaestro.modules.promptset import LoadedPromptset
     from aaestro.modules.skillset import LoadedSkillset
     from aaestro.observability.metrics import Metrics
@@ -512,6 +513,78 @@ def decision_client(
         model=declared.model,
         timeout_s=timeout_s,
         metrics=metrics,
+    )
+
+
+def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None:
+    """Resolve the decision uses ``spec.decision`` declares against their decisionsets (#596).
+
+    결정 모델 쓰임 (회상 필터 · 입력 판별) 의 질문을 decisionset 에서 찾아 묶는다. 쓰임이 없으면
+    None. 질문 이름은 로그 · 메트릭의 ``question`` 라벨이 되도록 ``alias.question`` 으로 바꾼다.
+    decisionset 은 모듈이라 리로드가 다시 읽는다.
+
+    Raises:
+        AaestroError: MODULE/``MOD_001`` if a question does not resolve, ``MOD_004`` if the
+            question's state slots are not the ones the use fills (04 Decisionset Rules 5).
+    """
+    from aaestro.decision.uses import (
+        INPUT_SCREEN,
+        INPUT_SCREEN_SLOTS,
+        RECALL_FILTER,
+        RECALL_FILTER_SLOTS,
+        BoundQuestion,
+        DecisionUses,
+    )
+    from aaestro.modules.decisionset import DecisionsetLoader
+
+    declared = manifest.spec.decision
+    if declared is None or (declared.recall_filter is None and declared.input_screen is None):
+        return None
+    sets = {s.alias: s.ref for s in declared.sets}
+    loader = DecisionsetLoader(registry)
+
+    def bind(use: str, reference: str, slots: frozenset[str]) -> BoundQuestion:
+        alias, _, name = reference.partition(".")
+        ref = sets.get(alias)
+        if ref is None:
+            raise _module_error(
+                ErrorCode.MOD_001,
+                "question alias is not a declared set",
+                manifest.name,
+                use=use,
+                question=reference,
+            )
+        loaded = loader.load(ref)
+        question = loaded.questions.get(name)
+        if question is None:
+            raise _module_error(
+                ErrorCode.MOD_001,
+                "question is not declared in the decisionset",
+                manifest.name,
+                use=use,
+                question=reference,
+                module_ref=ref,
+            )
+        state = loaded.manifest.spec.questions[name].state
+        if set(state) != slots:
+            raise _module_error(
+                ErrorCode.MOD_004,
+                "question state slots do not match the use",
+                manifest.name,
+                use=use,
+                question=reference,
+                slots=sorted(state),
+                expected=sorted(slots),
+            )
+        return BoundQuestion(question=question.model_copy(update={"name": reference}), slots=state)
+
+    recall, screen = declared.recall_filter, declared.input_screen
+    return DecisionUses(
+        recall_filter=(
+            bind(RECALL_FILTER, recall.question, RECALL_FILTER_SLOTS) if recall else None
+        ),
+        keep_uncertain=recall is None or recall.uncertain == "keep",
+        input_screen=(bind(INPUT_SCREEN, screen.question, INPUT_SCREEN_SLOTS) if screen else None),
     )
 
 
