@@ -1576,7 +1576,10 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
   `[a2a:A2A_004] a2a call not admitted by planner`, 레지스트리에 닿지 못했으면 `[network:ACC_002] …`.
   요청 헤더의 호출자 이름은 확인되지 않은 주장이라 응답에도 로그에도 싣지 않고, 이 거절은 ERROR 로
   남지 않는다 — 레지스트리가 피호출자 자신의 자격을 거절한 `misconfigured` (운영자가 고칠 설정) 만
-  ERROR 다 (#744).
+  ERROR 다. 그것도 상태가 나빠질 때 한 번 (그 뒤 레지스트리가 새로 확인한 통과가 있으면 다시 — 캐시 적중은 세지 않는다) 이고 그다음은 세기만 한다
+  (#744, #773). 자격을 통과한 호출자도 본문이 깨졌거나 (`[validation:VAL_001]` · `[validation:VAL_002]`)
+  위임 체인이 너무 깊으면 (`[a2a:A2A_005]`) 태스크를 만들기 전에 같은 `-32004` 로 거절하고
+  `malformed` · `too_deep` 으로 센다 (#773).
 - **요청 본문은 1 MiB 까지다** (`MAX_BODY_BYTES`). 상한은 호출자 확인보다 먼저 본다: 선언한
   `Content-Length` 가 넘으면 본문을 읽지 않고 거절하고, 길이 선언이 없으면 읽은 양이 상한을 넘는
   순간 거절한다. 응답은 `-32600` ("request body too large") 이고 `malformed` 로 센다. 본문을 다 읽지 않았으므로
@@ -1601,7 +1604,7 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
 - **거절은 피호출자가 센다.** `aaestro_a2a_refusals_total{callee, reason}` 이 피호출자가
   돌려보낸 요청을 사유별로 센다 — `no_credential`, `denied`, `unreachable` (레지스트리에 닿지 못함 — 호출자는 `A2A_004` 가 아니라 재시도 가능한
   `ACC_002` 를 받는다), `misconfigured` (레지스트리가 피호출자 자신의 자격을 거절 — 운영자가 고칠
-  설정이고 ERROR 로그), `malformed` (지나치게 긴 표도 여기서 센다), `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
+  설정이고 상태가 바뀔 때 한 번 ERROR 로그), `malformed` (지나치게 긴 표도 여기서 센다), `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
   수 없는 JSON, JSON-RPC 모양이 아닌 요청, 잘못된 params, 틀린 `A2A-Version` 은 `malformed`, 없는
   메서드는 `unsupported`. 응답 코드로 세므로 검사를 지난 뒤 SDK 가 낸 같은 코드도 든다. 해석할 수 없는 본문은 SDK 에 닿기 전에 `-32700` 으로 답하고, SDK 가 이런
   거절에 요청마다 남기는 로그 (일부는 traceback 이 붙은 ERROR) 는 버린다 — 집계는 메트릭이 한다.
