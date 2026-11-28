@@ -1557,7 +1557,7 @@ With or without a registry, an agent's A2A port answers two things only: the age
   `max_concurrent_tasks` like a Control API task, and a draining agent does not start it. A task
   refused before it started — its deadline passed while waiting for a slot (`TO_001`), or the agent
   is draining (`RT_005`) — carries `details.started: false`, and the caller gets it as `A2A_001`
-  (retryable). A failure after the task started stays `A2A_003`, even when the callee marked it
+  (retryable). A response that ends without a terminal task state is also `A2A_003` — whether the task started is unknown. A failure after the task started stays `A2A_003`, even when the callee marked it
   retryable: it may have had side effects. While a task waits on a peer it gives its slot back, so a
   delegation that calls back into the same agent does not deadlock.
 - **A message cannot be addressed to an existing task.** A send that names a `taskId` is refused
@@ -1567,10 +1567,14 @@ With or without a registry, an agent's A2A port answers two things only: the age
   nowhere else. An agent run that ends by cancellation from inside the agent is answered as a
   `canceled` task, so the SDK's internal registry of active tasks lets it go too (#420).
 - **Refusals are counted on the callee.** `aaestro_a2a_refusals_total{callee, reason}` counts the
-  requests the framework's guard turned away — `no_credential`, `denied`, `unreachable`
+  requests the callee turned away — `no_credential`, `denied`, `unreachable`
   (the registry could not be reached), `malformed`, `too_deep`, `unsupported`. Requests the SDK
-  rejects before the guard sees them (unparseable JSON, an unknown method, invalid params, a wrong
-  `A2A-Version`) are not counted. The caller's name is not a label: it is an unverified claim. The agent card on
+  rejects with a JSON-RPC error code are counted too (#724): unparseable JSON, a request that is
+  not JSON-RPC, invalid params and a wrong `A2A-Version` as `malformed`, an unknown method as
+  `unsupported`. They are counted by the response code, so the same codes raised by the SDK after
+  the guard admitted a request count as well. An unparseable body is answered with `-32700` before it reaches the SDK, and the
+  SDK's per-request logs for these refusals (ERROR with a traceback for some) are dropped — the
+  metric does the counting. The SDK's internal errors are still logged at ERROR. The caller's name is not a label: it is an unverified claim. The agent card on
   both the Control API and the A2A port advertises no push notifications, since the server refuses
   every push configuration request.
 
