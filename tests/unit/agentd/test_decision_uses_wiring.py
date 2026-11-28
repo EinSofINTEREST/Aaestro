@@ -30,6 +30,7 @@ from aaestro.protocols.mcp.session import ToolResult
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_decision import FakeDecisionModel
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
+from tests.fixtures.log_render import rendered
 
 RELEVANT = "triage.memory_is_relevant"
 SCREEN = "triage.contains_instructions"
@@ -203,7 +204,6 @@ class Broken(FakeDecisionModel):
 
 
 def _assert_no_text(line: dict, *texts: str) -> None:
-    assert line["cause"] == "RuntimeError"
     assert "exc_info" not in line
     rendered = json.dumps(line, default=str)
     assert not any(text in rendered for text in texts)
@@ -213,7 +213,11 @@ def _failed_lines(logs):
     return [e for e in logs if e["event"] == "decision use failed, taking the original path"]
 
 
-async def test_screen_bug_keeps_the_tool_result_and_logs_one_error():
+def _unavailable_lines(logs):
+    return [e for e in logs if e["event"].startswith("decision unavailable")]
+
+
+async def test_screen_bug_keeps_the_tool_result_and_goes_unavailable():
     baseline = await tool_result(None)
 
     with capture_logs() as logs:
@@ -225,14 +229,16 @@ async def test_screen_bug_keeps_the_tool_result_and_logs_one_error():
     assert turn.outcomes[0].content == baseline
     assert turn.outcomes[0].is_error is False
     assert result.status.value == "completed"
-    [line] = _failed_lines(logs)
-    assert line["log_level"] == "error"
-    assert (line["decision_use"], line["tool"], line["task_id"]) == (
+    # provider 경계가 날 예외를 DEC_001 로 바꾸므로 쓰임은 unavailable 로 읽는다
+    assert not _failed_lines(logs)
+    line = _unavailable_lines(logs)[-1]
+    assert (line["decision_use"], line["error_code"], line["task_id"]) == (
         "input_screen",
-        TOOL,
+        "DEC_001",
         "task-0001",
     )
     _assert_no_text(line, TOOL_BODY)
+    assert TOOL_BODY not in rendered(logs)
 
 
 async def test_recall_filter_bug_keeps_the_hits_and_completes(monkeypatch):
@@ -246,9 +252,11 @@ async def test_recall_filter_bug_keeps_the_hits_and_completes(monkeypatch):
 
     assert result.status.value == "completed"
     assert model.requests[0] == baseline
-    [line] = _failed_lines(logs)
+    assert not _failed_lines(logs)
+    line = _unavailable_lines(logs)[-1]
     assert line["decision_use"] == "recall_filter"
     _assert_no_text(line, KEPT, DROPPED)
+    assert not any(t in rendered(logs) for t in (KEPT, DROPPED))
 
 
 # --- 표시는 모델에 가는 결과에만 (#596 검수 F5) ---------------------------------------
@@ -277,3 +285,27 @@ async def test_screen_act_marks_only_the_model_outcome(result):
     assert (event.result, event.error) == (plain_event.result, plain_event.error)
     assert outcome.is_error == plain_outcome.is_error
     assert outcome.content == f"{UNTRUSTED_INSTRUCTIONS}\n{plain_outcome.content}"
+
+
+async def test_task_recall_sets_the_injected_tokens_gauge(monkeypatch):
+    from types import SimpleNamespace
+
+    from aaestro.observability.metrics import Metrics
+    from tests.fixtures.builders import make_task
+
+    class Memory:
+        async def recall_for_task(self, query, **_):
+            return "x" * 41
+
+    monkeypatch.setattr(
+        agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
+    )
+    metrics = Metrics()
+    recall = agentd._task_recall(SimpleNamespace(name="planner"), None, Memory(), metrics=metrics)
+
+    await recall(make_task(input={"q": 1}))
+
+    got = metrics.registry.get_sample_value(
+        "aaestro_memory_recall_injected_tokens", {"agent": "planner"}
+    )
+    assert got == 11.0  # ceil(41 / 4)

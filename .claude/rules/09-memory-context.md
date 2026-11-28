@@ -158,7 +158,7 @@ spec:
 
   recall:                        # 자동 주입 기본값 (에이전트 manifest 로 override 가능)
     auto: true
-    k: 6
+    k: 6                         # 상한 200 (Memory Service 검색 상한) — 넘으면 로드에서 MOD_003
     min_score: 0.35
     budget_tokens: 2000
 ```

@@ -122,13 +122,18 @@ class DecisionClient:
         started = time.monotonic()
         try:
             decisions = await self._attempt(state, questions, task_id=task_id, context=context)
-        except AaestroError as err:
+        except Exception as raw:
+            # 어댑터가 못 바꾼 날 예외도 DEC_001 로 — 메트릭 · breaker · unavailable 을 지난다.
+            # 재시도 밖에서 바꾼다 — 재시도 WARN 의 exc_info 가 원인 문자열 (state 섞임) 을 싣는다
+            err = raw if isinstance(raw, AaestroError) else self._unexpected(raw, task_id)
             if err.code not in _NOT_PROVIDER_FAULT:
                 self.breaker.record_failure()
             self._finish(use, started, err)
             reason = REASON_TIMEOUT if err.code == ErrorCode.TO_004 else REASON_ERROR
             self._unavailable(context, reason, err.code)
-            raise
+            if err is raw:
+                raise
+            raise err from raw
         self.breaker.record_success()
         self._finish(use, started, None)
         return decisions
@@ -172,6 +177,17 @@ class DecisionClient:
                 details={"questions": len(questions), "answers": len(decisions)},
             )
         return decisions
+
+    def _unexpected(self, raw: Exception, task_id: str) -> AaestroError:
+        return AaestroError(
+            ErrorCategory.DECISION,
+            ErrorCode.DEC_001,
+            "decision provider raised an unexpected error",
+            agent=self.agent,
+            task_id=task_id,
+            retryable=True,
+            details={"error_type": type(raw).__name__},
+        )
 
     def _finish(self, use: str, started: float, err: AaestroError | None) -> None:
         if self.metrics is None:

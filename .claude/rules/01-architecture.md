@@ -829,7 +829,7 @@ observability:
 9. 결정 모델 선언이 닫혀 있는가 — manifest·memoryset·그래프가 참조하는 decisionset ref 와
    질문이 해석되고, 그 질문을 쓰는 에이전트가 `spec.decision.provider` 를 선언했으며, provider 가
    decisionset 의 `locale` 을 지원하는가. 그래프 decision 노드의 `output_map` 이 `decision.` 키만
-   읽는가 — manifest 쓰임은 alias · 질문 해석 `MOD_001`, 질문 종류 · locale `MOD_003`, 설정에 없는
+   읽는가 — manifest 쓰임은 alias · 질문 해석 `MOD_001`, 질문 종류 · locale `MOD_003`, 질문 state 조각이 쓰임의 슬롯과 다름 `MOD_004`, 설정에 없는
    provider `VAL_002` (02 Manifest Rules 8)
 10. 모든 모델 provider (primary · fallback · 노드/배포 override) 가 프록시가 종단하는 provider 이고 (`MODEL_PROVIDERS`),
     프록시를 쓰면 `runtime.egress_proxy.providers` 에 있으며, override 의 provider 는 manifest 가

@@ -170,7 +170,7 @@ MCP_004: Transport 단절
 SKILL_001: Skillset tool 실행 실패 (category: module — skill 도메인 예외 wrapping.
            timeout 은 TO_002 사용)
 
-DEC_001: 결정 provider 호출 실패 (네트워크/서버 오류) — retryable
+DEC_001: 결정 provider 호출 실패 (네트워크/서버 오류 · 어댑터가 바꾸지 못한 예외 포함) — retryable
 DEC_002: 결정 provider rate limited (category: rate_limit) — retryable
 DEC_003: 질문/state 가 provider 한도 초과 (입력 길이, 보기·등급 수) — 영구
 DEC_004: 응답이 선언한 값 집합 밖이거나 파싱 불가 — 영구 (provider 어댑터 boundary 가 변환)
