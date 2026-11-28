@@ -871,6 +871,16 @@ checkpointer: a direct task reads and writes no graph run's state, and does not 
 `orchestrator.max_concurrent_runs`. It shares the agent's own task slots
 (`max_concurrent_tasks`) with graph tasks.
 
+The agent's Control API caps the request body of every authenticated route at 4 MiB
+(`agentd.server.MAX_BODY_BYTES`, #774), measured on the JSON body. That is not the unit of the
+promptset render's transfer cap for a task input (`RENDER_INPUT_MAX_BYTES`, about 4 MB of
+serialized data): JSON escaping can make a body up to 6 times larger than the data it carries. A
+graph node's input comes from graph state, which has no size cap, so it can be larger than the
+control plane's own 1 MiB body cap. A larger declared `Content-Length` is refused without reading
+the body, and a body without one is refused as soon as what was read passes the cap — `413` with
+`VAL_002` and `connection: close`, after the token check (no token, `401`). A request cut off while
+its body is read gets `400` (`VAL_002`).
+
 ### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
 
 ```bash
