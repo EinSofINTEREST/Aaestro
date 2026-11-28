@@ -25,6 +25,9 @@ VALUE_TAG = "tag:yaml.org,2002:value"
 NOT_UTF8 = "not valid UTF-8"
 TOO_DEEP = "nesting too deep"
 UNCONSTRUCTIBLE = "YAML value could not be constructed"
+MAX_YAML_BYTES = 1024 * 1024
+"""선언 · 설정 YAML 하나의 상한 — 실제 가장 큰 파일 (9 KB) 의 100배 이상, skill 파일 상한과 같다."""
+TOO_LARGE = f"file is larger than {MAX_YAML_BYTES} bytes"
 
 
 class DuplicateKeyError(ConstructorError):
@@ -205,7 +208,12 @@ def _document_or_failure(path: Path) -> YamlReadError | Any:
     """
     loader: _PositionLoader | None = None
     try:
-        loader = _PositionLoader(path.read_bytes().decode("utf-8"))
+        # 상한 + 1 바이트까지만 읽는다 — 파싱 전에 재고, 큰 파일을 통째로 올리지 않는다
+        with path.open("rb") as handle:
+            data = handle.read(MAX_YAML_BYTES + 1)
+        if len(data) > MAX_YAML_BYTES:
+            return YamlReadError(TOO_LARGE)
+        loader = _PositionLoader(data.decode("utf-8"))
         return _load(loader)
     except FileNotFoundError:
         return YamlReadError("file not found", missing=True)
@@ -235,8 +243,8 @@ def load_yaml_file(path: Path) -> Any:
     선언 · 설정 파일을 읽는 **한 가지 길**: 읽기 → UTF-8 디코딩 → 중복 키를 거절하는 파싱.
 
     Raises:
-        YamlReadError: Missing, unreadable, non-UTF-8, unparseable, or duplicate-key input.
-            The reason carries no piece of the file and the cause chain is cut.
+        YamlReadError: Missing, unreadable, oversized, non-UTF-8, unparseable, or
+            duplicate-key input. The reason carries no piece of the file and the cause chain is cut.
     """
     result = _document_or_failure(path)
     if isinstance(result, YamlReadError):
@@ -245,6 +253,7 @@ def load_yaml_file(path: Path) -> Any:
 
 
 __all__ = [
+    "MAX_YAML_BYTES",
     "DuplicateKeyError",
     "YamlReadError",
     "load_yaml_file",

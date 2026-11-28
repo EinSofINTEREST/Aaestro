@@ -11,11 +11,12 @@ import asyncio
 import json
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 import structlog
+from a2a.helpers.proto_helpers import get_message_text
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.agent_execution.active_task import TERMINAL_TASK_STATES
 from a2a.server.jsonrpc_models import JSONParseError
@@ -88,8 +89,9 @@ def read_task(text: str) -> TaskRequest:
     """
     try:
         payload = json.loads(text)
-    except ValueError:
-        # 원인 체인을 끊는다 — JSONDecodeError 는 본문 원문을 ``doc`` 으로 쥐고 있다
+    except (ValueError, RecursionError):
+        # 원인 체인을 끊는다 — JSONDecodeError 는 본문 원문을 ``doc`` 으로 쥐고 있다.
+        # 너무 깊은 중첩은 RecursionError 라 ValueError 로 잡히지 않는다 (#773)
         raise _malformed("body", "not_json") from None
     if not isinstance(payload, dict):
         raise _malformed("body", "not_object")
@@ -179,6 +181,15 @@ def _trace(found: object) -> TraceContext:
     )
 
 
+UNVERIFIED_CALLER: Final = "unknown"
+"""수신 거절의 에러에 싣는 호출자 — 헤더가 주장한 이름은 확인되지 않은 값이라 싣지 않는다 (#773)."""
+
+
+def _unverified_refusal(callee: str, reason: str, **details: Any) -> AaestroError:
+    """수신 측 거부 (``A2A_004``) — 피호출자에 귀속하고 확인되지 않은 이름을 싣지 않는다."""
+    return not_allowed(UNVERIFIED_CALLER, callee, owner=callee, reason=reason, **details)
+
+
 def _malformed(field: str, reason: str, *, code: ErrorCode = ErrorCode.VAL_002) -> AaestroError:
     return AaestroError(
         category=ErrorCategory.VALIDATION,
@@ -203,6 +214,8 @@ class InboundGuard:
     per-edge token 은 그래프의 모든 에이전트가 같은 서명 키로 만들 수 있어 경계가 아니다."""
     telemetry: A2aInboundTelemetry | None = None
     """거절을 센다 — 없으면 세지 않는다 (프로토콜 계층은 메트릭 없이도 온전히 동작한다)."""
+    _misconfigured_logged: bool = field(default=False, init=False, repr=False)
+    """``misconfigured`` ERROR 를 이미 남겼는가 — 판정이 다시 통하면 내린다 (#773)."""
 
     def refused(self, reason: A2aRefusal) -> None:
         """거절 하나를 기록한다 — 사유는 닫힌 집합이고 요청이 보낸 값은 싣지 않는다."""
@@ -221,9 +234,7 @@ class InboundGuard:
             return self.check(headers, task)
         if verified is None:
             self.refused(A2aRefusal.NO_CREDENTIAL)
-            raise not_allowed(
-                "unknown", self.server.agent, owner=self.server.agent, reason="no ticket"
-            )
+            raise _unverified_refusal(self.server.agent, "no ticket")
         self._check_depth(verified, task)
         return verified
 
@@ -246,33 +257,22 @@ class InboundGuard:
         from aaestro.access.client import DecisionSource
         from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS, TICKET_HEADER
 
-        claimed = headers.get(CALLER_HEADER, "") or "unknown"
+        # 헤더의 이름 주장은 표와 대조하는 데만 쓴다 — 에러에는 싣지 않는다 (확인되지 않은 값, #773)
+        claimed = headers.get(CALLER_HEADER, "")
         ticket = headers.get(TICKET_HEADER, "")
         if not ticket:
             self.refused(A2aRefusal.NO_CREDENTIAL)
-            raise not_allowed(
-                claimed, self.server.agent, owner=self.server.agent, reason="no ticket"
-            )
+            raise _unverified_refusal(self.server.agent, "no ticket")
         if len(ticket) > MAX_TICKET_CHARS:
             # 레지스트리가 400 으로 거절할 표 — 묻지 않는다 (호출자가 고른 값이 장애로 읽히지 않게)
             self.refused(A2aRefusal.MALFORMED)
-            raise not_allowed(
-                claimed, self.server.agent, owner=self.server.agent, reason="malformed ticket"
-            )
+            raise _unverified_refusal(self.server.agent, "malformed ticket")
         verdict = await self.verifier.verify_ticket(ticket)
         if not verdict.allowed or verdict.agent is None:
             if verdict.rejected:
                 self.refused(A2aRefusal.MISCONFIGURED)
-                # 레지스트리가 우리 자격을 거절했다 — 장애가 아니라 운영자가 고칠 설정이다
-                log.error(
-                    "a2a inbound undecidable, registry rejected the callee credential",
-                    a2a_callee=self.server.agent,
-                    decision_source=verdict.source.value,
-                    error_code=ErrorCode.A2A_004.value,
-                )
-                raise not_allowed(
-                    claimed, self.server.agent, owner=self.server.agent, reason=verdict.decided_by
-                )
+                self._report_misconfigured(verdict.source.value)
+                raise _unverified_refusal(self.server.agent, verdict.decided_by)
             undecided = verdict.source is DecisionSource.UNREACHABLE
             self.refused(A2aRefusal.UNREACHABLE if undecided else A2aRefusal.DENIED)
             # 헤더의 이름 주장은 싣지 않는다 — 확인되지 않은 이름이다 (형제 거절 로그와 같은 결)
@@ -285,17 +285,77 @@ class InboundGuard:
             )
             if undecided:
                 # 판정 불가는 호출자가 다시 시도할 수 있는 장애다 — 거부 (A2A_004) 와 코드를 가른다
-                raise undecidable(claimed, self.server.agent)
-            raise not_allowed(
-                claimed, self.server.agent, owner=self.server.agent, reason=verdict.decided_by
-            )
-        if claimed not in ("unknown", verdict.agent):
-            # 표는 다른 호출자의 것이다 — 이름 주장이 표와 어긋나면 누구의 호출인지 믿을 수 없다
+                raise undecidable(UNVERIFIED_CALLER, self.server.agent)
+            raise _unverified_refusal(self.server.agent, verdict.decided_by)
+        if claimed not in ("", "unknown", verdict.agent):
+            # 표는 다른 호출자의 것이다 — 이름 주장이 표와 어긋나면 누구의 호출인지 믿을 수 없다.
+            # 진단에는 레지스트리가 확인한 표의 주인만 남긴다 — 헤더의 이름은 확인되지 않았다
             self.refused(A2aRefusal.DENIED)
-            raise not_allowed(
-                claimed, self.server.agent, owner=self.server.agent, reason="caller mismatch"
+            log.info(
+                "a2a inbound denied, caller claim does not match the ticket",
+                a2a_callee=self.server.agent,
+                ticket_agent=verdict.agent,
+                decision="deny",
+                decision_source=verdict.source.value,
             )
+            raise _unverified_refusal(
+                self.server.agent, "caller mismatch", ticket_agent=verdict.agent
+            )
+        if verdict.source is DecisionSource.FRESH:
+            # 레지스트리가 방금 우리 자격으로 확인해 줬다 — 다음 misconfigured 는 다시 ERROR 다.
+            # 캐시 적중은 우리 자격을 다시 쓴 것이 아니라 증거가 아니다
+            self._misconfigured_logged = False
         return verdict.agent
+
+    def _report_misconfigured(self, source: str) -> None:
+        """레지스트리가 우리 자격을 거절했다 — 운영자가 고칠 설정이라 ERROR, 상태가 바뀔 때 한 번만.
+
+        아무 표나 실은 요청마다 ERROR 를 남기면 호출자가 로그를 부풀린다 (#773) — 반복은 메트릭
+        (``misconfigured``) 이 센다. 레지스트리가 새로 확인한 (``FRESH``) 통과가 있으면 다음
+        거절을 다시 알린다 (``admit``).
+        """
+        fields = {
+            "a2a_callee": self.server.agent,
+            "decision_source": source,
+            "error_code": ErrorCode.A2A_004.value,
+        }
+        message = "a2a inbound undecidable, registry rejected the callee credential"
+        if self._misconfigured_logged:
+            log.debug(message, **fields)
+            return
+        self._misconfigured_logged = True
+        log.error(message, **fields)
+
+    def screen(self, headers: Mapping[str, str], text: str, caller: str) -> TaskRequest:
+        """What the request entrance checks after the credential — the body and the depth.
+
+        입구가 자격 다음에 보는 것 — 본문과 깊이. 실행기 (``read`` · ``check_task``) 와 같은 검사다.
+        """
+        task = self.read(text, caller)
+        self.check_task(headers, task, caller)
+        return task
+
+    def read(self, text: str, verified: str | None) -> TaskRequest:
+        """Decode the body — a malformed one is counted, logged and re-raised.
+
+        본문을 태스크로 되돌린다 — 계약에 맞지 않으면 세고 남기고 거절한다.
+        """
+        try:
+            return read_task(text)
+        except AaestroError as err:
+            self.refused(A2aRefusal.MALFORMED)
+            fields: dict[str, Any] = {
+                "a2a_callee": self.server.agent,
+                "error_code": err.code,
+                "field": err.details.get("field"),
+                "reason": err.details.get("reason"),
+            }
+            if verified is not None:
+                # 확인된 호출자만 남긴다 — 헤더의 주장은 길이도 내용도 확인되지 않았고, 그것을
+                # 적으면 남의 이름으로 우리 로그가 오염된다
+                fields["a2a_caller"] = verified
+            log.warning("a2a inbound task rejected", **fields)
+            raise
 
     def _check_depth(self, caller: str, task: TaskRequest) -> None:
         # 깊이 검사는 **수신 측에서도** 한다: caller 가 자기 depth 를 정직하게
@@ -340,7 +400,7 @@ class InboundGuard:
         if not caller or not token:
             # 헤더가 없으면 방향을 확인할 방법이 없다 — 이름만 주장하는 호출과 같다
             self.refused(A2aRefusal.NO_CREDENTIAL)
-            raise not_allowed(caller or "unknown", self.server.agent)
+            raise _unverified_refusal(self.server.agent, "no token")
         try:
             self.server.authorize(caller, token)
         except AaestroError:
@@ -393,24 +453,8 @@ class GuardedExecutor(AgentExecutor):
         )
 
     def _read(self, context: Any, call: Any) -> TaskRequest:
-        """본문을 태스크로 되돌린다 — 계약에 맞지 않으면 남기고 거절한다."""
-        try:
-            return read_task(context.get_user_input())
-        except AaestroError as err:
-            self._guard.refused(A2aRefusal.MALFORMED)
-            fields: dict[str, Any] = {
-                "a2a_callee": self._guard.server.agent,
-                "error_code": err.code,
-                "field": err.details.get("field"),
-                "reason": err.details.get("reason"),
-            }
-            verified = _verified_caller(call)
-            if verified is not None:
-                # 확인된 호출자만 남긴다 — 헤더의 주장은 길이도 내용도 확인되지 않았고, 그것을
-                # 적으면 남의 이름으로 우리 로그가 오염된다 (토큰 모드는 이 시점에 확인 전이다)
-                fields["a2a_caller"] = verified
-            log.warning("a2a inbound task rejected", **fields)
-            raise
+        """본문을 태스크로 되돌린다 — 입구 (``_admit``) 가 이미 같은 검사로 걸렀다."""
+        return self._guard.read(context.get_user_input(), _verified_caller(call))
 
     async def cancel(self, context: Any, event_queue: Any) -> None:
         """취소는 상위 계층이 관리한다 — 여기서는 no-op."""
@@ -534,8 +578,12 @@ class GuardedRequestHandler(DefaultRequestHandler):
             # 기존 태스크에 잇는 메시지는 SDK 가 호출자 확인 전에 그 태스크를 찾아 "없음" 과
             # "이미 끝남" 을 다르게 답한다 — 조회와 같은 창구다. 새 위임은 늘 새 태스크다
             raise self._refused("message_send_to_existing_task")
+        headers = headers_of(context)
         try:
-            caller = await self._guard.admit(headers_of(context))
+            caller = await self._guard.admit(headers)
+            # 본문 · 깊이도 실행 전에 본다 — 실행기에서 거절하면 SDK 가 내부 오류 (-32603) 로 답하고
+            # 요청마다 ERROR · traceback 을 남긴다 (#773). 실행기는 같은 검사를 다시 한다 (통과한다)
+            self._guard.screen(headers, get_message_text(params.message), caller)
         except AaestroError as err:
             refusal = (
                 f"[{err.category}:{err.code}] a2a call not admitted by {self._guard.server.agent}"

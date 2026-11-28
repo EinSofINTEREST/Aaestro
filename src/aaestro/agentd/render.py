@@ -22,6 +22,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
 from aaestro.modules.boundary import DEFAULT_RENDER_LIMIT
+from aaestro.modules.promptset import SYSTEM_TEMPLATE, ZERO_VALUES
 from aaestro.modules.render_child import RenderLimits, ready, run
 
 if TYPE_CHECKING:
@@ -32,7 +33,16 @@ if TYPE_CHECKING:
     from aaestro.modules.promptset import LoadedPromptset
 
 RENDER_TIMEOUT_S = 2.0
-"""렌더 한 번의 벽시계 상한 — 넘으면 자식을 죽이고 ``VAL_002`` (``kind: time``)."""
+"""렌더 한 번의 벽시계 상한 — 넘으면 자식을 죽이고 ``VAL_002`` (``kind: time``, retryable).
+자식은 그 ``CPU_SHARE`` 만큼의 CPU 를 쓰면 스스로 멈춘다 (``kind: cpu``, retryable 아님)."""
+
+CPU_SHARE = 0.5
+"""벽시계 상한 중 자식이 CPU 로 쓸 수 있는 몫 — 넘으면 ``kind: cpu`` (#756).
+
+벽시계 마감은 직렬화 · 자식 시작 (부하에서 수백 ms) 을 함께 센다. 몫이 1 에 가까우면 CPU 타이머가
+먼저 닿으려면 자식이 그 사이 CPU 를 거의 다 받아야 해, 부하에서는 늘 벽시계가 이긴다. 절반이면
+CPU 를 절반 남짓 받은 렌더는 CPU 소진으로 끝난다. 그보다 덜 받은 채 벽시계를 넘으면 기아로 보고
+``kind: time`` (retryable) 이다."""
 
 RENDER_MEMORY_HEADROOM = 64 << 20
 """자식이 시작할 때의 주소 공간 위로 렌더가 더 쓸 수 있는 바이트 — 넘으면 ``kind: memory``."""
@@ -50,6 +60,11 @@ RENDER_INPUT_MAX_BYTES = 16 * DEFAULT_RENDER_LIMIT
 뒤에 넘기므로, 순간 메모리는 문자열 하나당 4 × 상한 + 상한이다 (``_encode_input``).
 직렬화는 스레드에서 돌지만 C pickler 는 내장 타입을 쓰는 동안 GIL 을 놓지 않아 그동안 이벤트
 루프도 선다. 그 정지는 이 상한만큼 만드는 시간에 묶인다 (실측은 PR #726)."""
+
+BODY_LIMITS = frozenset({"cpu", "memory", "output", "operation"})
+"""입력 탓인지 본문 탓인지 다시 렌더로 가르는 ``VAL_002`` 의 ``details.kind`` (#756) — CPU 소진 ·
+메모리 · 렌더 상한 (``RenderLimitError``) · ``*`` · ``**`` 거절. 벽시계 (``time``) 와 전송 상한
+(``input``) 은 아니다."""
 
 REPLY_OVERHEAD = 64 << 10
 """응답 상한에서 본문 밖의 몫 (JSON 틀 · 로그)."""
@@ -86,6 +101,7 @@ class RenderSandbox:
         self,
         *,
         timeout_s: float = RENDER_TIMEOUT_S,
+        cpu_s: float | None = None,
         memory_headroom: int = RENDER_MEMORY_HEADROOM,
         child_hook: Callable[[Connection], None] | None = None,
     ) -> None:
@@ -94,6 +110,8 @@ class RenderSandbox:
         self._context.set_forkserver_preload(_PRELOAD)
         self._limits = RenderLimits(
             timeout_s=timeout_s,
+            # 테스트는 CPU 몫을 벽시계와 따로 준다 — 부하에서도 CPU 소진이 먼저 닿게
+            cpu_s=timeout_s * CPU_SHARE if cpu_s is None else cpu_s,
             memory_headroom=memory_headroom,
             input_max_bytes=RENDER_INPUT_MAX_BYTES,
         )
@@ -130,10 +148,56 @@ class RenderSandbox:
         자식 프로세스에서 템플릿 하나를 렌더한다. 렌더 안의 ``AaestroError`` 는 그대로 복원된다.
 
         Raises:
-            AaestroError: VALIDATION/``VAL_002`` if the render exceeds the time or memory limit
-                (``details.kind``), INTERNAL/``INTERNAL_001`` if the child died without a reply
-                or replied beyond the size limit, or the error the render raised.
+            AaestroError: VALIDATION/``VAL_002`` if the render exceeds a limit (``details.kind``:
+                ``time`` for the wall clock, ``cpu``, ``memory``, ``output``, ``operation``),
+                MODULE/``MOD_004`` (``MOD_003`` for ``system``) if the template body reaches a
+                limit even without task input, INTERNAL/``INTERNAL_001`` if the child died
+                without a reply or replied beyond the size limit, or the error the render raised.
         """
+        try:
+            return await self._render_once(
+                promptset, template, variables, agent, task_id, replay=True
+            )
+        except AaestroError as err:
+            if not _hit_body_limit(err):
+                raise
+            failure = err
+        # except 밖에서 올린다 — 다시 렌더의 실패가 원인 체인에 섞이지 않게
+        if await self._body_exceeds(promptset, template, agent, task_id):
+            raise self._body_error(failure, promptset, template, agent, task_id)
+        raise failure
+
+    async def _body_exceeds(
+        self, promptset: LoadedPromptset, template: str, agent: str, task_id: str | None
+    ) -> bool:
+        """입력 없이 한 번 더 렌더한다 — 또 상한에 닿으면 본문 탓이다 (#756).
+
+        필수 변수만 타입별 0값으로 채우고 선택 변수는 빼서, 선언 default (없으면 None) 가 고르는
+        본문의 길도 그대로 탄다. 실패 경로에서만, 최대 한 번, 자기 마감으로 돈다 — 태스크 마감 ·
+        취소는 바깥 그대로다. 변수가 없는 템플릿 (``system``) 은 입력이 이미 없으므로 다시 렌더하지
+        않는다. 다시 렌더의 WARN · 안내는 버린다 — 실제 입력의 렌더가 아니다. 성공 · 다른 실패 ·
+        벽시계 초과는 판정 불가라 본문 탓이 아니다.
+        """
+        declared = promptset.manifest.spec.templates[template].variables
+        if not declared:
+            return True
+        zeros = {name: ZERO_VALUES[spec.type]() for name, spec in declared.items() if spec.required}
+        try:
+            await self._render_once(promptset, template, zeros, agent, task_id, replay=False)
+        except AaestroError as err:
+            return _hit_body_limit(err)
+        return False
+
+    async def _render_once(
+        self,
+        promptset: LoadedPromptset,
+        template: str,
+        variables: Mapping[str, Any],
+        agent: str,
+        task_id: str | None,
+        *,
+        replay: bool,
+    ) -> str:
         # 직렬화 · 시작 · 입력 전송 · 렌더가 한 마감이다. 직렬화가 루프를 세우는 시간은 입력 크기가
         # 아니라 전송 상한까지 만드는 시간에 묶인다 (RENDER_INPUT_MAX_BYTES)
         try:
@@ -144,7 +208,7 @@ class RenderSandbox:
                 raw = await self._run_child(payload, promptset, template, agent, task_id)
         except TimeoutError:
             raise self._limit_error("time", promptset, template, agent, task_id) from None
-        return self._reply(raw, promptset, template, agent, task_id)
+        return self._reply(raw, promptset, template, agent, task_id, replay=replay)
 
     async def _run_child(
         self,
@@ -203,10 +267,12 @@ class RenderSandbox:
         template: str,
         agent: str,
         task_id: str | None,
+        *,
+        replay: bool,
     ) -> str:
         reply = json.loads(raw.decode("utf-8", "surrogatepass"))
         # 실패 응답에도 실린다 — 잘림 WARN 뒤의 실패에서 왜 잘렸는지가 사라지지 않게
-        for entry in reply["logs"]:
+        for entry in reply["logs"] if replay else ():
             event = entry.pop("event", "render warning")
             log.warning(event, **{**entry, "agent": agent, "task_id": task_id})
         if "error" in reply:
@@ -262,16 +328,49 @@ class RenderSandbox:
         details: dict[str, Any] = {"kind": kind, "promptset": promptset.ref, "template": template}
         if kind == "time":
             details["limit_s"] = self._limits.timeout_s
+        elif kind == "cpu":
+            details["limit_s"] = self._limits.cpu_s
         return AaestroError(
             category=ErrorCategory.VALIDATION,
             code=ErrorCode.VAL_002,
             message=f"template render exceeded the {kind} limit",
             agent=agent,
             task_id=task_id,
-            # 시간 초과는 CPU 기아 같은 일시 장애일 수 있다 — 멱등 캐시에 영구 실패로 남기지 않는다
+            # 벽시계 초과는 CPU 기아 같은 일시 장애일 수 있다 — 멱등 캐시에 영구 실패로 남기지
+            # 않는다.
+            # CPU 소진 (cpu) 은 결정적이라 다시 보내도 같다 (#756)
             retryable=kind == "time",
             details=details,
         )
+
+    def _body_error(
+        self,
+        failure: AaestroError,
+        promptset: LoadedPromptset,
+        template: str,
+        agent: str,
+        task_id: str | None,
+    ) -> AaestroError:
+        # system 은 기동 검사다 — 빈 렌더와 같은 결의 MOD_003 (04 Promptset Rules 6)
+        code = ErrorCode.MOD_003 if template == SYSTEM_TEMPLATE else ErrorCode.MOD_004
+        return AaestroError(
+            category=ErrorCategory.MODULE,
+            code=code,
+            message="template body reaches the render limits without task input",
+            agent=agent,
+            task_id=task_id,
+            retryable=False,
+            details={
+                "kind": failure.details["kind"],
+                "promptset": promptset.ref,
+                "template": template,
+            },
+        )
+
+
+def _hit_body_limit(err: AaestroError) -> bool:
+    """본문 탓을 다시 렌더로 가를 상한인가 — 벽시계 (``time``) 는 기아일 수 있어 근거가 아니다."""
+    return err.code == ErrorCode.VAL_002 and err.details.get("kind") in BODY_LIMITS
 
 
 def warn_if_headroom_exceeds_memory(

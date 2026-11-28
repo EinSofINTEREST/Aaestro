@@ -121,6 +121,9 @@ class StubGuard:
             raise not_allowed("unknown", CALLEE, owner=CALLEE, reason="no ticket")
         return CALLER
 
+    def screen(self, headers: Any, text: str, caller: str) -> None:
+        """본문 · 깊이 검사 — 이 대역에서는 늘 통과한다 (실제 검사는 조립 테스트가 본다)."""
+
     def refused(self, reason: Any) -> None:
         pass
 

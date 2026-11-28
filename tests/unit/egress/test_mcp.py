@@ -10,6 +10,7 @@ import httpx
 import httpx2
 import pytest
 import yaml
+from fastapi import FastAPI
 from mcp.client.client import Client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.server import MCPServer
@@ -20,6 +21,7 @@ from mcp_types.version import LATEST_MODERN_VERSION
 from pydantic import Field
 
 from aaestro.access.client import DecisionSource
+from aaestro.access.model import MAX_CREDENTIAL_CHARS
 from aaestro.catalog import Catalog
 from aaestro.egress.connect import EgressMode
 from aaestro.egress.mcp import McpTermination, McpUpstreams
@@ -36,6 +38,7 @@ class Identities(Registry):
 
     def __init__(self) -> None:
         super().__init__()
+        self.identified: list[str] = []
         self.allowed = {
             "mcp.corp.example",
             "mcp.corp.example:80",
@@ -45,6 +48,7 @@ class Identities(Registry):
         }
 
     async def identify(self, credential):
+        self.identified.append(credential)
         if self.down:
             return None, DecisionSource.UNREACHABLE
         return self.identities.get(credential), DecisionSource.FRESH
@@ -298,6 +302,41 @@ async def test_without_an_identity_nothing_is_asked(tmp_path):
         response = await post(client, credential=None)
 
     assert response.status_code == 401 and registry.asked == [] and server.seen == []
+
+
+async def test_an_overlong_credential_is_refused_without_asking_the_registry(tmp_path):
+    """레지스트리가 400 으로 거절할 길이는 묻지 않는다 — 상한 그대로는 묻는다 (#775)."""
+    registry, server = Identities(), Server()
+    async with client_for(termination(tmp_path, registry, server)) as client:
+        at_limit = "x" * MAX_CREDENTIAL_CHARS
+        response = await post(client, credential=at_limit)
+        assert response.status_code == 401 and registry.identified == [at_limit]
+
+        registry.identified.clear()
+        response = await post(client, credential="x" * (MAX_CREDENTIAL_CHARS + 1))
+
+    assert response.status_code == 401
+    assert registry.identified == [] and registry.asked == [] and server.seen == []
+
+
+async def test_the_router_alone_refuses_an_overlong_credential_without_asking(tmp_path):
+    """미들웨어 없이 라우터만 붙여도 `_bearer` 가 같은 기준으로 거른다 — 다층 방어 (#775)."""
+    registry, server = Identities(), Server()
+    app = FastAPI()
+    app.include_router(termination(tmp_path, registry, server).router())
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://egress") as client:
+        at_limit = "x" * MAX_CREDENTIAL_CHARS
+        response = await post(client, credential=at_limit)
+        assert response.status_code == 401 and registry.identified == [at_limit]
+
+        registry.identified.clear()
+        response = await post(client, credential="x" * (MAX_CREDENTIAL_CHARS + 1))
+
+    assert response.status_code == 401 and response.json()["error"]["message"] == (
+        "agent identity required"
+    )
+    assert registry.identified == [] and server.seen == []
 
 
 async def test_a_session_is_usable_only_by_the_agent_it_was_issued_to(tmp_path):

@@ -803,3 +803,255 @@ def test_both_cards_advertise_what_the_a2a_server_answers(push, streaming):
 
     assert control == {"streaming": streaming, "push_notifications": False}
     assert (peer.streaming, peer.push_notifications) == (streaming, False)
+
+
+# --- admit 뒤의 거절 · misconfigured 반복 · 내부 에러의 확인되지 않은 이름 (#773) -----------
+
+
+class _Admits:
+    """레지스트리 대역 — 표를 ``researcher`` 의 것으로 확인한다."""
+
+    async def verify_ticket(self, ticket):
+        from aaestro.access.client import DecisionSource, Verdict
+
+        return Verdict("researcher", True, "declaration", DecisionSource.FRESH)
+
+
+def _admitted_headers(mode: str, app) -> dict:
+    from aaestro.protocols.a2a.allowlist import issue_token
+    from aaestro.protocols.a2a.sdk import CALLER_HEADER, TOKEN_HEADER
+    from aaestro.protocols.a2a.tickets import TICKET_HEADER
+
+    if mode == "registry_mode":
+        app.state.guard.verifier = _Admits()
+        return {TICKET_HEADER: "ticket"}
+    token = issue_token(b"runtime-signing-secret", Edge(caller="researcher", callee="planner"))
+    return {CALLER_HEADER: "researcher", TOKEN_HEADER: token}
+
+
+def _deep_body() -> dict:
+    from aaestro.core.agent import TraceContext
+    from tests.fixtures.builders import make_task
+
+    return _sent(make_task().model_copy(update={"trace": TraceContext(trace_id="t", depth=99)}))
+
+
+def _body_without_task_id() -> dict:
+    from a2a.types import a2a_pb2 as pb
+    from google.protobuf.json_format import MessageToDict
+
+    text = json.dumps({"run_id": "r"})
+    message = pb.Message(message_id="m", role=pb.Role.ROLE_USER, parts=[pb.Part(text=text)])
+    return MessageToDict(pb.SendMessageRequest(message=message))
+
+
+def _too_nested_body() -> dict:
+    """1 MiB 안이지만 ``json.loads`` 가 ``ValueError`` 가 아니라 ``RecursionError`` 를 내는 본문."""
+    from a2a.types import a2a_pb2 as pb
+    from google.protobuf.json_format import MessageToDict
+
+    text = "[" * 200_000 + "]" * 200_000
+    message = pb.Message(message_id="m", role=pb.Role.ROLE_USER, parts=[pb.Part(text=text)])
+    return MessageToDict(pb.SendMessageRequest(message=message))
+
+
+ADMITTED_REFUSALS = {
+    "deep": (_deep_body, "a2a:A2A_005", "too_deep", ErrorCode.A2A_005),
+    "not_json": (_malformed_body, "validation:VAL_002", "malformed", ErrorCode.A2A_003),
+    "missing": (_body_without_task_id, "validation:VAL_001", "malformed", ErrorCode.A2A_003),
+    "too_nested": (_too_nested_body, "validation:VAL_002", "malformed", ErrorCode.A2A_003),
+}
+
+
+@pytest.mark.parametrize("mode", ["injected", "registry_mode"])
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+@pytest.mark.parametrize("kind", sorted(ADMITTED_REFUSALS))
+async def test_a_refusal_after_admission_is_typed_quiet_and_counted_once(
+    mode, method, kind, request, caplog
+):
+    """자격을 통과한 peer 의 깊이 초과 · 깨진 본문도 guard 거절과 같은 규칙이다 (#773).
+
+    실행기에서 거절하면 SDK 가 내부 오류 (-32603) 로 답하고 요청마다 ERROR · traceback 을 남긴다.
+    """
+    import logging
+
+    from a2a.utils.errors import A2AError
+    from structlog.testing import capture_logs
+
+    from aaestro.observability.metrics import Metrics
+    from aaestro.protocols.a2a.sdk import SdkPeerTransport
+
+    request.getfixturevalue(mode)
+    body, marker, reason, restored = ADMITTED_REFUSALS[kind]
+    metrics = Metrics()
+    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    headers = _admitted_headers(mode, app)
+    saved = _saves(app)
+
+    with caplog.at_level(logging.DEBUG), capture_logs() as logs:
+        answer = (await _post(app, method, body(), headers)).json()
+
+    assert answer["error"]["code"] == UNSUPPORTED
+    assert marker in answer["error"]["message"]
+    assert [
+        r for r in caplog.records if r.name.startswith("a2a.") and r.levelno >= logging.WARNING
+    ] == []
+    assert [entry for entry in logs if entry["log_level"] == "error"] == []
+    assert saved == [], "거절은 태스크를 만들기 전이어야 한다"
+    counted = {
+        sample.labels["reason"]: sample.value
+        for family in metrics.registry.collect()
+        if family.name == "aaestro_a2a_refusals"
+        for sample in family.samples
+        if sample.name.endswith("_total")
+    }
+    assert counted == {reason: 1.0}, "한 번만, 그 사유로 센다"
+    caller = SdkPeerTransport(agent="researcher", addresses={"planner": "http://planner.test"})
+    error = caller._refusal("planner", A2AError(message=answer["error"]["message"]))
+    assert error.code == restored
+    assert marker in error.message + str(error.details)
+
+
+async def test_a_misconfigured_callee_logs_error_once_per_state_change(registry_mode):
+    """레지스트리가 우리 자격을 거절하면 ERROR 는 상태가 바뀔 때 한 번 — 반복은 메트릭이 센다."""
+    from structlog.testing import capture_logs
+
+    from aaestro.access.client import DecisionSource, Verdict
+    from aaestro.observability.metrics import Metrics
+    from aaestro.protocols.a2a.tickets import TICKET_HEADER
+
+    class Flipping:
+        allowed: DecisionSource | None = None
+
+        async def verify_ticket(self, ticket):
+            if self.allowed is not None:
+                return Verdict("researcher", True, "declaration", self.allowed)
+            return Verdict(None, False, "rejected", DecisionSource.UNREACHABLE, rejected=True)
+
+    metrics = Metrics()
+    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    registry = Flipping()
+    app.state.guard.verifier = registry
+
+    async def send() -> None:
+        await _post(app, "SendStreamingMessage", _new_task(), {TICKET_HEADER: "t"})
+
+    def errors(logs) -> int:
+        return sum(entry["log_level"] == "error" for entry in logs)
+
+    with capture_logs() as logs:
+        for _ in range(3):
+            await send()
+    assert errors(logs) == 1
+    assert _refusals(metrics, "misconfigured") == 3.0
+
+    async def admitted_then_refused(source: DecisionSource) -> int:
+        registry.allowed = source
+        with capture_logs():
+            await send()
+        registry.allowed = None
+        with capture_logs() as logs:
+            await send()
+            await send()
+        return errors(logs)
+
+    assert await admitted_then_refused(DecisionSource.CACHE) == 0, (
+        "캐시 적중은 자격의 증거가 아니다"
+    )
+    assert await admitted_then_refused(DecisionSource.FRESH) == 1, (
+        "새로 확인된 뒤의 거절은 다시 알린다"
+    )
+
+
+def _guard(mode: str, verdict=None):
+    from aaestro.protocols.a2a.allowlist import Allowlist
+    from aaestro.protocols.a2a.client import A2AServer
+    from aaestro.protocols.a2a.server import InboundGuard
+
+    class Registry:
+        async def verify_ticket(self, ticket):
+            return verdict
+
+    allowlist = Allowlist(
+        edges=frozenset({Edge(caller="researcher", callee="planner")}), secret=b"secret"
+    )
+    return InboundGuard(
+        server=A2AServer(agent="planner", allowlist=allowlist),
+        verifier=Registry() if mode == "registry" else None,
+    )
+
+
+def _verdicts():
+    from aaestro.access.client import DecisionSource, Verdict
+
+    return {
+        "denied": Verdict(None, False, "declaration", DecisionSource.FRESH),
+        "undecidable": Verdict(None, False, "unreachable", DecisionSource.UNREACHABLE),
+        "misconfigured": Verdict(None, False, "rejected", DecisionSource.UNREACHABLE, True),
+        "mismatch": Verdict("researcher", True, "declaration", DecisionSource.FRESH),
+    }
+
+
+@pytest.mark.parametrize(
+    ("mode", "case", "headers"),
+    [
+        ("registry", "denied", {"t": "ticket"}),
+        ("registry", "denied", {}),  # 표 없음
+        ("registry", "denied", {"t": "x" * 100_000}),  # 상한을 넘는 표
+        ("registry", "undecidable", {"t": "ticket"}),
+        ("registry", "misconfigured", {"t": "ticket"}),
+        ("registry", "mismatch", {"t": "ticket"}),
+        ("token", "denied", {}),  # token 없음
+        ("token", "denied", {"token": "forged"}),  # 선언되지 않은 호출자
+    ],
+)
+async def test_an_inbound_refusal_error_carries_no_claimed_caller(mode, case, headers):
+    """수신 거절의 에러 객체 자체에 확인되지 않은 이름이 없다 — 출구가 늘어도 새지 않는다 (#773)."""
+    from aaestro.core.errors import AaestroError
+    from aaestro.protocols.a2a.sdk import CALLER_HEADER, TOKEN_HEADER
+    from aaestro.protocols.a2a.tickets import TICKET_HEADER
+
+    guard = _guard(mode, _verdicts()[case])
+    sent = {CALLER_HEADER: FORGED}
+    if "t" in headers:
+        sent[TICKET_HEADER] = headers["t"]
+    if "token" in headers:
+        sent[TOKEN_HEADER] = headers["token"]
+
+    with pytest.raises(AaestroError) as raised:
+        await guard.admit(sent)
+
+    error = raised.value
+    assert FORGED not in f"{error} {error.message} {error.details} {error.agent}"
+
+
+def test_a_token_mismatch_from_a_declared_name_carries_no_claimed_caller():
+    """선언된 이름이라도 token 이 틀리면 그 이름은 확인되지 않은 주장이다."""
+    from aaestro.core.errors import AaestroError
+    from aaestro.protocols.a2a.sdk import CALLER_HEADER, TOKEN_HEADER
+
+    guard = _guard("token")
+
+    with pytest.raises(AaestroError) as raised:
+        guard.check_task({CALLER_HEADER: "researcher", TOKEN_HEADER: "forged"}, None)  # type: ignore[arg-type]
+
+    error = raised.value
+    assert "researcher" not in f"{error} {error.message} {error.details} {error.agent}"
+
+
+async def test_a_caller_mismatch_names_the_ticket_owner_not_the_claim(caplog):
+    """이름 불일치 거절의 진단은 레지스트리가 확인한 표의 주인이다 — 헤더의 이름이 아니다."""
+    from structlog.testing import capture_logs
+
+    from aaestro.core.errors import AaestroError
+    from aaestro.protocols.a2a.sdk import CALLER_HEADER
+    from aaestro.protocols.a2a.tickets import TICKET_HEADER
+
+    guard = _guard("registry", _verdicts()["mismatch"])
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as raised:
+        await guard.admit({CALLER_HEADER: FORGED, TICKET_HEADER: "ticket"})
+
+    assert raised.value.details["ticket_agent"] == "researcher"
+    [entry] = [e for e in logs if e.get("ticket_agent") == "researcher"]
+    assert FORGED not in str(entry)
