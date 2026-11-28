@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import jinja2
 import pytest
 import yaml
 
@@ -251,6 +252,52 @@ def test_a_control_character_in_a_template_name_never_reaches_the_message(tmp_pa
     assert excinfo.value.code == ErrorCode.MOD_003
     assert "\x1b" not in excinfo.value.message
     assert "\x1b" not in repr(excinfo.value.details)
+
+
+@pytest.mark.parametrize(
+    ("kind", "body", "parses"),
+    [
+        ("tokens", "{{ query }}" * 1000, False),
+        ("tokens", "{{ " + "1+" * 3000 + "1 }}", False),
+        ("depth", ("{{query" + ".a" * 100 + "}}") * 20, True),
+        ("depth", ("{{query" + "|e" * 200 + "}}") * 10, True),
+        ("bytes", "\n" * 10_000_000, False),
+        ("bytes", "{#" + "\n" * 3_000_000 + "#}", False),
+    ],
+    ids=["outputs", "long-sum", "attr-chain", "filter-chain", "newlines", "comment"],
+)
+def test_a_template_over_a_complexity_limit_is_refused_before_codegen(
+    tmp_path, monkeypatch, kind, body, parses
+):
+    """상한은 비싼 일보다 먼저 — bytes · tokens 는 파싱 전, depth 는 codegen 전에 막는다 (#737)."""
+    parsed: list[str] = []
+    generated: list[object] = []
+    original_parse = jinja2.Environment._parse
+    original_generate = jinja2.Environment._generate
+
+    def parse_spy(self, source, name, filename):  # type: ignore[no-untyped-def]
+        parsed.append(source)
+        return original_parse(self, source, name, filename)
+
+    def generate_spy(self, source, *args, **kwargs):  # type: ignore[no-untyped-def]
+        generated.append(source)
+        return original_generate(self, source, *args, **kwargs)
+
+    monkeypatch.setattr(jinja2.Environment, "_parse", parse_spy)
+    monkeypatch.setattr(jinja2.Environment, "_generate", generate_spy)
+    catalog = publish(tmp_path, body)
+
+    assert REF not in catalog.module_refs()
+    with pytest.raises(AaestroError) as excinfo:
+        catalog.module("promptsets", "solo", "0.1.0")
+    assert excinfo.value.code == ErrorCode.MOD_003
+    assert excinfo.value.details["kind"] == kind
+    assert (body in parsed) is parses
+    assert generated == []
+    # 감시가 파싱 · codegen 경로에 걸려 있다 — 상한 아래의 본문은 기록된다
+    jinja2.Environment().from_string("{{ query }}")  # noqa: S701
+    assert parsed[-1] == "{{ query }}"
+    assert len(generated) == 1
 
 
 def test_every_promptset_in_the_repository_is_published():

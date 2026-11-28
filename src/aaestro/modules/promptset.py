@@ -39,6 +39,7 @@ from aaestro.modules.boundary import (
     GuardedEnvironment,
     OperationRefusedError,
     RenderLimitError,
+    TemplateTooComplexError,
     UnsupportedSyntaxError,
     check_syntax,
 )
@@ -649,6 +650,13 @@ def _check_source(source: str, ref: str, template: str, code: ErrorCode) -> None
     label = printable_label(template)
     try:
         check_syntax(source)
+    except TemplateTooComplexError as err:
+        raise AaestroError(
+            category=ErrorCategory.MODULE,
+            code=code,
+            message=f"template is too complex to compile: {label}",
+            details={"promptset": ref, "template": label, "kind": err.kind, "limit": err.limit},
+        ) from err
     except UnsupportedSyntaxError as err:
         raise AaestroError(
             category=ErrorCategory.MODULE,
