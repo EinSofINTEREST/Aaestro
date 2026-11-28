@@ -65,6 +65,32 @@ async def test_node_is_routed_to_its_agent():
     assert client.calls == ["t-1"]
 
 
+class PinnedClients(dict):
+    """task_id 로 레플리카를 고르는 클라이언트 표 대역 (`RoutedClients.for_task` 의 계약)."""
+
+    def __init__(self, replicas: list[FakeControlClient]) -> None:
+        super().__init__()
+        self.replicas = replicas
+        self.asked: list[tuple[str, str]] = []
+
+    def for_task(self, agent: str, task_id: str) -> FakeControlClient:
+        self.asked.append((agent, task_id))
+        return self.replicas[int(task_id[-1]) % len(self.replicas)]
+
+
+async def test_a_node_task_goes_to_the_replica_its_task_id_picks():
+    """#743 — 이름으로 round-robin 하면 재개가 보낸 같은 id 가 다른 레플리카로 간다."""
+    replicas = [FakeControlClient(), FakeControlClient()]
+    clients = PinnedClients(replicas)
+    runtime = ControlNodeRuntime(clients=clients)
+
+    for _ in range(2):
+        await runtime.invoke(node(), make_task(task_id="t-1"))
+
+    assert clients.asked == [("planner", "t-1")] * 2
+    assert (replicas[0].calls, replicas[1].calls) == ([], ["t-1", "t-1"])
+
+
 async def test_invocations_are_tracked_in_order():
     """trace 출력과 라우팅 확인에 쓰인다."""
     runtime = ControlNodeRuntime(

@@ -1,0 +1,638 @@
+"""Direct tasks through the control plane (#396).
+
+`POST /v1/agents/{name}/invoke` · `/stream` 과 `direct-` run 의 steer — control plane → runtime →
+실제 `ControlClient` → (전송 대역) 에이전트까지. 에이전트가 무엇을 받았는지는 전송에서 본다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+from structlog.testing import capture_logs
+
+from aaestro.access.registry import AccessRegistry
+from aaestro.access.store import InMemoryAccessStore
+from aaestro.catalog import Catalog
+from aaestro.core.agent import DIRECT_RUN_PREFIX, TaskResult, TaskStatus
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.events import DoneEvent, TokenEvent
+from aaestro.orchestrator.control import RUN_HEADER, TASK_HEADER, create_app
+from aaestro.orchestrator.runs import RunService
+from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
+from aaestro.orchestrator.submit import RunSubmitter
+from aaestro.runtime.control import ControlClient
+from aaestro.runtime.direct import DirectDispatcher
+from tests.fixtures.access import STEWARD, access_workspace
+from tests.fixtures.waiting import until
+
+CONTROL = "control-token"
+ENFORCER = "enforcer-token"
+
+
+def frame(event) -> bytes:
+    return f"data: {event.model_dump_json()}\n\n".encode()
+
+
+class Agent:
+    """에이전트 Control API 의 전송 대역 — 받은 요청을 남기고, 스트림은 놓아 줄 때까지 붙잡는다."""
+
+    def __init__(
+        self,
+        *,
+        steer_status: int = 202,
+        stream_status: int = 200,
+        frames: list[bytes | Exception] | None = None,
+        invoke_raw: bytes | None = None,
+        close_error: Exception | None = None,
+    ) -> None:
+        self.close_error = close_error
+        """있으면 스트림 본문을 닫을 때 이것을 던진다 — 연결 닫기 실패를 흉내 낸다."""
+        self.frames = frames
+        """있으면 스트림이 이 바이트를 그대로 보낸다 — 계약 밖 응답을 흉내 낸다."""
+        self.invoke_raw = invoke_raw
+        self.requests: list[tuple[str, object]] = []
+        self.gate = asyncio.Event()
+        self.streaming = asyncio.Event()
+        self.steer_status = steer_status
+        self.stream_status = stream_status
+
+    def bodies(self, path: str) -> list:
+        return [body for seen, body in self.requests if seen.startswith(path)]
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content) if request.content else None
+        path = request.url.path
+        self.requests.append((path, body))
+        if path == "/v1/invoke" and self.invoke_raw is not None:
+            return httpx.Response(200, content=self.invoke_raw)
+        if path == "/v1/invoke":
+            result = TaskResult(
+                task_id="agent-chose-this", status=TaskStatus.COMPLETED, output={"echo": True}
+            )
+            return httpx.Response(200, json=result.model_dump(mode="json"))
+        if path == "/v1/stream":
+            if self.stream_status != 200:
+                return httpx.Response(self.stream_status)
+            if self.close_error is not None:
+                return httpx.Response(200, stream=FailingClose(self._scripted(), self.close_error))
+            if self.frames is not None:
+                return httpx.Response(200, content=self._scripted())
+            return httpx.Response(200, content=self._sse(body["task_id"]))
+        if path.startswith("/v1/steer/"):
+            return httpx.Response(self.steer_status, json={"status": "queued"})
+        return httpx.Response(404)
+
+    async def _sse(self, task_id: str):
+        yield frame(TokenEvent(task_id=task_id, text="hi"))
+        self.streaming.set()
+        await self.gate.wait()
+        yield frame(DoneEvent(task_id=task_id))
+
+    async def _scripted(self):
+        for chunk in self.frames or []:
+            if isinstance(chunk, Exception):
+                raise chunk
+            yield chunk
+
+    def client(self, name: str = "planner") -> ControlClient:
+        transport = httpx.MockTransport(self.handle)
+        return ControlClient(
+            "http://agent", agent=name, client=httpx.AsyncClient(transport=transport)
+        )
+
+
+class FailingClose(httpx.AsyncByteStream):
+    """응답 본문 — 닫을 때 던진다 (httpx 가 응답을 닫으며 부르는 자리)."""
+
+    def __init__(self, chunks, error: Exception) -> None:
+        self._chunks = chunks
+        self._error = error
+
+    async def __aiter__(self):
+        async for chunk in self._chunks:
+            yield chunk
+
+    async def aclose(self) -> None:
+        raise self._error
+
+
+class Launcher:
+    """launcher 대역 — 이름별 레플리카를 round-robin 으로 고른다 (`AgentLauncher.route` 처럼)."""
+
+    def __init__(self, **replicas: list[ControlClient]) -> None:
+        self._replicas = replicas
+        self.routed: list[str] = []
+
+    def replicas_of(self, agent):
+        return list(self._replicas.get(agent, []))
+
+    def route(self, agent):
+        self.routed.append(agent)
+        replicas = self._replicas[agent]
+        replicas.append(replicas.pop(0))
+        return replicas[-1]
+
+
+def _spy(name: str):
+    def method(self, *args, **kwargs):
+        self.calls.append(name)
+        return getattr(InMemoryRunStore, name)(self, *args, **kwargs)
+
+    return method
+
+
+class SpyStore(InMemoryRunStore):
+    """run 저장소 대역 — 쓰기와 조회를 센다. direct 태스크는 여기에 닿지 않아야 한다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.calls: list[str] = []
+
+    upsert = _spy("upsert")
+    create = _spy("create")
+    claim = _spy("claim")
+    renew = _spy("renew")
+    release = _spy("release")
+    request_drain = _spy("request_drain")
+    get = _spy("get")
+
+
+def api_for(app, token: str | None = None) -> httpx.AsyncClient:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp", headers=headers
+    )
+
+
+def parsed_frames(text: str) -> list[dict]:
+    return [json.loads(line[len("data: ") :]) for line in text.splitlines() if line]
+
+
+@pytest.fixture
+def agent() -> Agent:
+    return Agent()
+
+
+@pytest.fixture
+def dispatcher(agent) -> DirectDispatcher:
+    return DirectDispatcher(Launcher(planner=[agent.client()]))
+
+
+async def test_invoke_sends_a_direct_task_and_returns_the_issued_ids(agent, dispatcher):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post("/v1/agents/planner/invoke", json={"input": {"q": "hi"}})
+
+    assert response.status_code == 200
+    body = response.json()
+    [sent] = agent.bodies("/v1/invoke")
+    assert sent["run_id"].startswith(DIRECT_RUN_PREFIX)
+    assert sent["node_id"] is None
+    assert sent["trace"]["graph"] is None
+    assert sent["input"] == {"q": "hi"}
+    # 에이전트가 돌려준 id 가 아니라 control plane 이 발급한 id
+    assert (body["run_id"], body["task_id"], body["agent"]) == (
+        sent["run_id"],
+        sent["task_id"],
+        "planner",
+    )
+    assert body["status"] == "completed"
+    assert body["output"] == {"echo": True}
+
+
+async def test_the_config_subset_reaches_the_agent(agent, dispatcher):
+    config = {"timeout_s": 30, "max_turns": 4, "locale": "ko"}
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post("/v1/agents/planner/invoke", json={"input": {}, "config": config})
+
+    assert response.status_code == 200
+    [sent] = agent.bodies("/v1/invoke")
+    assert sent["config"]["timeout_s"] == 30
+    assert sent["config"]["max_turns"] == 4
+    assert sent["config"]["locale"] == "ko"
+    assert sent["config"]["model"] is None
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        ["hi"],
+        {"input": "hi"},
+        {"input": {}, "task_id": "mine"},
+        {"input": {}, "run_id": "direct-mine"},
+        {"input": {}, "node_id": "planner"},
+        {"input": {}, "trace": {"trace_id": "t"}},
+        {"input": {}, "caller": "peer"},
+        {"input": {}, "config": {"model": {"provider": "anthropic", "name": "x"}}},
+        {"input": {}, "config": {"tool_timeout_s": 5}},
+        {"input": {}, "config": {"timeout_s": 0}},
+        {"input": {}, "config": {"timeout_s": "30"}},
+        {"input": {}, "config": {"max_turns": -1}},
+        {"input": {}, "config": {"max_turns": True}},
+    ],
+)
+@pytest.mark.parametrize("route", ["invoke", "stream"])
+async def test_a_body_outside_the_contract_is_val_002_and_nothing_is_sent(
+    agent, dispatcher, body, route
+):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post(f"/v1/agents/planner/{route}", json=body)
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VAL_002"
+    assert agent.requests == []
+
+
+@pytest.mark.parametrize("route", ["invoke", "stream"])
+async def test_a_malformed_agent_name_is_val_002(agent, dispatcher, route):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post(f"/v1/agents/Bad_Name/{route}", json={"input": {}})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VAL_002"
+    assert "Bad_Name" not in response.text
+
+
+@pytest.mark.parametrize("route", ["invoke", "stream"])
+async def test_an_agent_that_is_not_deployed_is_nf_001(dispatcher, route):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post(f"/v1/agents/writer/{route}", json={"input": {}})
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NF_001"
+    assert response.json()["error"]["message"] == "agent is not deployed"
+
+
+async def test_no_ready_replica_keeps_rt_009():
+    launcher = Launcher(planner=[Agent().client()])
+
+    def unroutable(_agent):
+        raise AaestroError(
+            category=ErrorCategory.RUNTIME, code=ErrorCode.RT_009, message="x", retryable=True
+        )
+
+    launcher.route = unroutable  # type: ignore[method-assign]
+    app = create_app(InMemoryRunStore(), direct=DirectDispatcher(launcher))
+
+    async with api_for(app) as api:
+        response = await api.post("/v1/agents/planner/invoke", json={"input": {}})
+
+    assert response.status_code == 503
+    assert response.json()["error"]["code"] == "RT_009"
+    assert response.json()["error"]["retryable"] is True
+
+
+async def test_without_a_dispatcher_the_routes_do_not_exist():
+    async with api_for(create_app(InMemoryRunStore())) as api:
+        response = await api.post("/v1/agents/planner/invoke", json={"input": {}})
+
+    assert response.status_code == 404
+    assert "error" not in response.json()  # 라우트 부재의 404 는 코드가 없다
+
+
+async def test_stream_relays_events_and_announces_ids_in_headers(agent, dispatcher):
+    agent.gate.set()
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post("/v1/agents/planner/stream", json={"input": {}})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/event-stream")
+    [sent] = agent.bodies("/v1/stream")
+    assert response.headers[RUN_HEADER] == sent["run_id"]
+    assert response.headers[TASK_HEADER] == sent["task_id"]
+    assert sent["node_id"] is None and sent["trace"]["graph"] is None
+    events = parsed_frames(response.text)
+    assert [event["type"] for event in events] == ["token", "done"]
+    assert {event["task_id"] for event in events} == {sent["task_id"]}
+    assert dispatcher.inflight == {}
+
+
+async def test_an_agent_refusal_at_stream_start_ends_with_one_error_frame():
+    agent = Agent(stream_status=503)
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post("/v1/agents/planner/stream", json={"input": {}})
+
+    # 헤더가 이미 나갔다 — 실패는 상태 코드가 아니라 종료 이벤트다
+    assert response.status_code == 200
+    [event] = parsed_frames(response.text)
+    assert event["type"] == "error"
+    assert event["error"]["code"] == "RT_002"
+    assert event["task_id"] == response.headers[TASK_HEADER]
+
+
+async def test_direct_tasks_never_touch_the_run_store(agent):
+    store = SpyStore()
+    store.upsert(RunRecord(run_id="run-1", graph="g", mode="mission", status="running"))
+    store.calls.clear()
+    before = store.list()
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+    runs = RunService(
+        catalog=None,  # type: ignore[arg-type]
+        deployments=None,  # type: ignore[arg-type]
+        submitter=RunSubmitter(runtime=None),  # type: ignore[arg-type]
+        store=store,
+    )
+    app = create_app(store, runs=runs, direct=dispatcher)
+
+    async with api_for(app) as api:
+        await api.post("/v1/agents/planner/invoke", json={"input": {}})
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(lambda: bool(dispatcher.inflight))
+        [run_id] = dispatcher.inflight
+        steered = await api.post(f"/v1/runs/{run_id}/steer", json={"text": "go"})
+        agent.gate.set()
+        await streaming
+
+    assert steered.status_code == 202
+    # invoke · stream 은 저장소를 보지 않는다 — steer 가 그래프 run 인지 보려는 조회 1회뿐이다
+    assert store.calls == ["get"]
+    assert store.list() == before
+
+
+async def test_steering_a_graph_run_named_direct_goes_to_the_graph_path(agent, dispatcher):
+    store = InMemoryRunStore()
+    store.upsert(RunRecord(run_id="direct-analysis", graph="g", mode="mission", status="running"))
+    steered_ids: list[str] = []
+
+    class Runs:
+        async def steer(self, run_id, text, *, by, node):
+            steered_ids.append(run_id)  # 반환 없음 = 런타임이 전달하지 못함 (501) — 경로 표식
+
+    app = create_app(store, runs=Runs(), direct=dispatcher)  # type: ignore[arg-type]
+
+    async with api_for(app) as api:
+        response = await api.post("/v1/runs/direct-analysis/steer", json={"text": "go"})
+
+    assert steered_ids == ["direct-analysis"]
+    assert response.status_code == 501
+    assert agent.bodies("/v1/steer/") == []
+
+
+async def test_a_direct_stream_is_steered_on_the_replica_that_took_it():
+    first, second = Agent(), Agent()
+    launcher = Launcher(planner=[first.client(), second.client()])
+    dispatcher = DirectDispatcher(launcher)
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(lambda: first.streaming.is_set() or second.streaming.is_set())
+        took, other = (first, second) if first.streaming.is_set() else (second, first)
+        run_id = took.bodies("/v1/stream")[0]["run_id"]
+        response = await api.post(
+            f"/v1/runs/{run_id}/steer", json={"text": "look at 2024", "by": "alice"}
+        )
+        took.gate.set()
+        streamed = await streaming
+
+    assert response.status_code == 202
+    task_id = streamed.headers[TASK_HEADER]
+    assert response.json() == {
+        "run_id": run_id,
+        "node": None,
+        "task_id": task_id,
+        "agent": "planner",
+        "status": "queued",
+    }
+    assert took.bodies("/v1/steer/") == [{"text": "look at 2024", "by": "alice"}]
+    assert [path for path, _ in took.requests if path.startswith("/v1/steer/")] == [
+        f"/v1/steer/{task_id}"
+    ]
+    assert other.bodies("/v1/steer/") == []
+    assert launcher.routed == ["planner"]  # steer 는 다시 라우팅하지 않는다
+
+
+async def test_steering_a_finished_or_unknown_direct_run_is_nf_001(agent, dispatcher):
+    agent.gate.set()
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streamed = await api.post("/v1/agents/planner/stream", json={"input": {}})
+        finished = await api.post(
+            f"/v1/runs/{streamed.headers[RUN_HEADER]}/steer", json={"text": "go"}
+        )
+        unknown = await api.post(f"/v1/runs/{DIRECT_RUN_PREFIX}never/steer", json={"text": "go"})
+
+    for response in (finished, unknown):
+        assert response.status_code == 404
+        assert response.json()["error"]["code"] == "NF_001"
+    assert agent.bodies("/v1/steer/") == []
+
+
+async def test_naming_a_node_for_a_direct_run_is_nf_001(agent, dispatcher):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(lambda: bool(dispatcher.inflight))
+        [run_id] = dispatcher.inflight
+        response = await api.post(
+            f"/v1/runs/{run_id}/steer", json={"text": "go", "node": "planner"}
+        )
+        agent.gate.set()
+        await streaming
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NF_001"
+    assert agent.bodies("/v1/steer/") == []
+
+
+async def test_a_direct_steer_on_an_executor_without_steer_is_501():
+    agent = Agent(steer_status=501)
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(lambda: bool(dispatcher.inflight))
+        [run_id] = dispatcher.inflight
+        response = await api.post(f"/v1/runs/{run_id}/steer", json={"text": "go"})
+        agent.gate.set()
+        await streaming
+
+    assert response.status_code == 501
+    assert "planner" in response.json()["error"]["message"]
+
+
+async def test_a_malformed_direct_steer_body_is_val_002(agent, dispatcher):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post(f"/v1/runs/{DIRECT_RUN_PREFIX}x/steer", json={"txt": "go"})
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VAL_002"
+
+
+@pytest.mark.parametrize("route", ["invoke", "stream"])
+async def test_direct_routes_take_only_the_operator_token(tmp_path: Path, agent, route):
+    registry = AccessRegistry(
+        store=InMemoryAccessStore(),
+        catalog=Catalog.under(access_workspace(tmp_path)),
+        stewards=frozenset({STEWARD}),
+    )
+    agent.gate.set()
+    app = create_app(
+        InMemoryRunStore(),
+        catalog=registry.catalog,
+        token=CONTROL,
+        access=registry,
+        enforcer_token=ENFORCER,
+        direct=DirectDispatcher(Launcher(planner=[agent.client()])),
+    )
+    identity = registry.issue_identity(STEWARD, "dep-1")
+    path = f"/v1/agents/planner/{route}"
+
+    refused = []
+    for token in (identity, ENFORCER, None):
+        async with api_for(app, token) as api:
+            refused.append((await api.post(path, json={"input": {}})).status_code)
+    async with api_for(app, CONTROL) as api:
+        allowed = await api.post(path, json={"input": {}})
+
+    assert refused == [401, 401, 401]
+    assert allowed.status_code == 200
+    assert len(agent.requests) == 1
+
+
+async def test_a_client_that_leaves_mid_stream_clears_the_table_and_the_upstream(agent, dispatcher):
+    """starlette 는 끊긴 응답의 본문 생성기를 닫지 않는다 — 응답이 닫아야 표가 비워진다."""
+    from starlette.requests import ClientDisconnect
+
+    from aaestro.core.agent import TaskConfig
+    from aaestro.orchestrator.control import _RelayResponse
+
+    task = dispatcher.prepare("planner", {}, TaskConfig())
+    response = _RelayResponse(dispatcher.stream(task), headers={})
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("client went away")
+
+    async def receive():  # pragma: no cover - 2.4 경로는 읽지 않는다
+        return {"type": "http.disconnect"}
+
+    with pytest.raises(ClientDisconnect):
+        await response({"type": "http", "asgi": {"spec_version": "2.4"}}, receive, send)
+
+    assert dispatcher.inflight == {}
+    assert len(agent.bodies("/v1/stream")) == 1  # 업스트림에 닿은 뒤 끊겼다
+
+
+# --- 계약 밖 에이전트 응답 — 에이전트는 신뢰 경계 밖이다 -----------------------------------
+
+LEAK = "leak-me-7f3"
+TOKEN = frame(TokenEvent(task_id="t", text="hi"))
+DONE = frame(DoneEvent(task_id="t"))
+
+
+async def direct_stream(agent: Agent) -> tuple[httpx.Response, list[dict], list[dict]]:
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+    with capture_logs() as logs:
+        async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+            response = await api.post("/v1/agents/planner/stream", json={"input": {}})
+    assert dispatcher.inflight == {}
+    return response, parsed_frames(response.text), logs
+
+
+def ended(logs: list[dict]) -> str:
+    [line] = [line for line in logs if line["event"] == "direct task completed"]
+    return line["status"]
+
+
+@pytest.mark.parametrize(
+    ("broken", "cause"),
+    [
+        (f"data: {{not json {LEAK}\n\n".encode(), "JSONDecodeError"),
+        (
+            f'data: {{"type": "mystery", "task_id": "t", "x": "{LEAK}"}}\n\n'.encode(),
+            "ValidationError",
+        ),
+    ],
+)
+async def test_an_event_outside_the_contract_ends_with_one_error_frame(broken, cause):
+    response, events, logs = await direct_stream(Agent(frames=[TOKEN, broken, DONE]))
+
+    assert [event["type"] for event in events] == ["token", "error"]
+    error = events[-1]["error"]
+    assert (error["code"], error["category"]) == ("RT_002", "runtime")
+    assert error["details"] == {"cause": cause}
+    assert events[-1]["task_id"] == response.headers[TASK_HEADER]
+    assert LEAK not in response.text
+    assert LEAK not in str(logs)
+    assert ended(logs) == "failed"
+
+
+async def test_nothing_is_relayed_after_the_terminal_event():
+    response, events, logs = await direct_stream(Agent(frames=[TOKEN, DONE, TOKEN, DONE]))
+
+    assert [event["type"] for event in events] == ["token", "done"]
+    assert ended(logs) == "completed"
+
+
+async def test_a_failure_after_the_terminal_event_does_not_flip_the_result():
+    gone = httpx.ReadError("connection reset")
+    response, events, logs = await direct_stream(Agent(frames=[DONE, gone]))
+
+    assert [event["type"] for event in events] == ["done"]
+    assert ended(logs) == "completed"
+
+
+async def test_a_stream_that_ends_without_a_terminal_event_gets_one_error_frame():
+    response, events, logs = await direct_stream(Agent(frames=[TOKEN]))
+
+    assert [event["type"] for event in events] == ["token", "error"]
+    assert events[-1]["error"]["code"] == "RT_002"
+    assert events[-1]["error"]["message"] == "agent stream ended without a terminal event"
+    assert ended(logs) == "failed"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [f"not json {LEAK}".encode(), json.dumps({"status": "weird", "x": LEAK}).encode()],
+)
+async def test_an_invoke_result_outside_the_contract_is_a_typed_rt_002(raw):
+    dispatcher = DirectDispatcher(Launcher(planner=[Agent(invoke_raw=raw).client()]))
+
+    with capture_logs() as logs:
+        async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+            response = await api.post("/v1/agents/planner/invoke", json={"input": {}})
+
+    assert response.json()["error"]["code"] == "RT_002"
+    assert LEAK not in response.text
+    assert LEAK not in str(logs)
+    assert ended(logs) == "failed"
+    assert dispatcher.inflight == {}
+
+
+@pytest.mark.parametrize(
+    ("close_error", "logged"),
+    [(httpx.ReadError("reset while closing"), "NET_001"), (RuntimeError("close broke"), None)],
+)
+async def test_a_failure_while_closing_the_agent_stream_keeps_the_terminal_event(
+    close_error, logged
+):
+    response, events, logs = await direct_stream(
+        Agent(frames=[TOKEN, DONE, TOKEN], close_error=close_error)
+    )
+
+    assert [event["type"] for event in events] == ["token", "done"]
+    assert ended(logs) == "completed"
+    [warning] = [line for line in logs if line["event"] == "direct task upstream close failed"]
+    assert warning["log_level"] == "warning"
+    assert warning.get("error_code") == logged
+    assert "close broke" not in str(logs) and "reset while closing" not in str(logs)
+
+
+def test_the_invoke_answer_model_refuses_keys_it_does_not_declare():
+    """control plane 이 조립하는 응답 — 모르는 키는 조용히 버려지지 않고 거절된다."""
+    from pydantic import ValidationError
+
+    from aaestro.orchestrator.control import DirectInvokeResult
+
+    fields = {"task_id": "t", "status": "completed", "run_id": "direct-x", "agent": "planner"}
+
+    assert DirectInvokeResult.model_validate(fields).agent == "planner"
+    with pytest.raises(ValidationError):
+        DirectInvokeResult.model_validate({**fields, "unexpected": 1})

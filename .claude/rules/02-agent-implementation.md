@@ -87,6 +87,15 @@ class TaskResult(BaseModel):
    - **같은 호출자의** 동일 `task_id` 재호출은 안전해야 함 (재시도/재개 시나리오). `task_id` 는
      보낸 쪽이 고르므로 멱등 키는 (호출자, `task_id`) 다 — 다른 호출자의 같은 id 는 다른 태스크다
      ([03-protocol-integration.md](03-protocol-integration.md) A2A Client Rules 8)
+   - 그래프 노드 태스크의 `task_id` 는 재개를 넘어 결정적이다 (#743): `uuid5(run_id | nonce | epoch | 입력 출처 |
+     node_id | 통과 수)` (`orchestrator/builder.py` `node_task_id`). 임대 만료로 가져간 재개는 죽은 소유자와
+     같은 id 를 같은 레플리카 (task_id 해시) 로 보내 이 합류로 한 번만 돈다. `nonce` 는 run 기록을 처음 만들
+     때 정한 무작위 값이고 재개 (claim · reopen) 는 기록의 값을 읽는다 — 저장소가 없거나 초기화돼 같은 run id 를
+     다시 쓰는 run 이 앞선 run 의 완료 결과에 합류하지 않게 (저장소가 없으면 프로세스의 앞선 핸들이 쥔다, 옛
+     기록의 빈 nonce 는 처음 이어받는 소유자가 채운다). `epoch` 는 끝난 run 을 다시 열 때만, service 의 시도
+     수는 실패 뒤 같은 입력을 다시 돌 때만 오른다 — 영구 실패의 완료 캐시를 재개가 그대로 돌려받지 않게.
+     입력은 키에 넣지 않는다 (같은 범위 · 통과의 입력은 같은 checkpoint 에서 온다). 구동기가 범위를 싣지 않은
+     실행 (직접 ainvoke) 은 무작위 id 다
    - 외부 부수효과가 있는 tool 은 task_id 기반 중복 방지 적용
 
 4. **Error Handling**
@@ -560,7 +569,8 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    감사 단서로만 쓰고, 로그 줄을 위조하지 못하게 제어문자·개행은 `VAL_002` 로 거절한다.
    거절된 steer 도 control plane 이 남긴다
 8. **경로**: 운영자 → control plane `POST /v1/runs/{run_id}/steer` → runtime 이 그 태스크를
-   **받은** 레플리카의 Control API 로 전달한다. Control API 는 runtime 만 닿는다 (Network) —
+   **받은** 레플리카의 Control API 로 전달한다. direct 스트림 태스크도 같다 — `direct-` run id 는 run
+   저장소를 보기 전에 진행 중 direct 태스크 표로 가고, 노드가 없으므로 `node` 를 지정하면 `NF_001` 이다. Control API 는 runtime 만 닿는다 (Network) —
    A2A 포트에는 steer 가 없다. peer 가 진행 중인 `task_id` 로 태스크를 보내도 접수 창구는
    먼저 시작한 실행의 것이라(6) 운영자 지시를 가로채지 못한다. runtime 은 에이전트가 쓴 거절
    본문을 그대로 올리지 않는다 — `NF_001` · `VAL_002` 만 구분하고 나머지 필드는 runtime 이
@@ -655,6 +665,16 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
 
 1. **동일 계약**: direct 태스크도 TaskRequest — `node_id=None`,
    `run_id` 는 runtime 이 발급한 `direct-` prefix 의 ad-hoc id
+   - 경로는 control plane `POST /v1/agents/{name}/invoke` · `/stream` 이다 (#396, `runtime/direct.py`
+     `DirectDispatcher`). 본문은 `input` 과 `config` 의 `timeout_s` · `max_turns` · `locale` 뿐 — 그 밖의
+     키 (`task_id` · `run_id` · `trace` · 모델 등) 는 `VAL_002`. 운영자 토큰만 닿는다
+   - `run_id` (`direct-<hex>`) 와 `task_id` (UUID) 는 runtime 이 발급하고, `trace.graph` 는 `None` 이다 —
+     에이전트 메트릭은 `"direct"` 로 센다. 배포되지 않은 에이전트는 `NF_001`, 준비된 레플리카가 없으면 `RT_009`
+   - run 저장소 · checkpointer 에 기록하지 않는다 (Rule 3). control plane 의 `max_concurrent_runs` 에도 세지 않는다
+   - 실행 중 steer 는 `/stream` 이 본문보다 먼저 응답 헤더 `x-aaestro-run` · `x-aaestro-task` 로 알린 run id 로
+     한다 — 동기 `/invoke` 의 호출자는 응답 전에 id 를 모른다
+   - 진행 중 direct 태스크의 추적 (run id → 받은 레플리카) 은 control plane 프로세스 메모리다 — 끝나면
+     지우고, control plane 재시작 뒤나 다른 인스턴스에서는 그 id 의 steer 가 `NF_001` 이다
 2. **템플릿 선택**: `node_id` 가 없으므로 promptset 의 `default` 템플릿 사용
    ([04-module-system.md](04-module-system.md) 호환성 규칙)
 3. **Graph State 불간섭**: direct 태스크는 어떤 graph run 의 state 도 읽거나 쓰지 않는다
