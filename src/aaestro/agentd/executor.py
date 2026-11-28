@@ -22,6 +22,7 @@ import structlog
 
 from aaestro.agentd.health import ModelHealth
 from aaestro.agentd.models import MODEL_RETRY_POLICIES, ModelChain, ModelLink
+from aaestro.agentd.slots import lend_slot, release_slot
 from aaestro.agentd.telemetry import (
     DIRECT_GRAPH,
     STATUS_COMPLETED,
@@ -535,17 +536,26 @@ class Executor:
         while (running := self._running.get(key)) is not None:
             waited = True
             try:
-                # 기다리는 쪽의 취소가 앞선 실행을 끊지 않게 — 그 실행은 자기 호출자의 것이다
-                async with asyncio.timeout_at(deadline):
-                    return await asyncio.shield(running)
-            except TimeoutError:
+                # 합류 대기는 칸을 쥐지 않는다 — 다시 실행할 때만 되잡는다 (#754)
+                async with lend_slot():
+                    try:
+                        # 기다리는 쪽의 취소가 앞선 실행을 끊지 않게 — 그 실행은 그 호출자의 것
+                        async with asyncio.timeout_at(deadline):
+                            result = await asyncio.shield(running)
+                    except TimeoutError:
+                        result = TaskResult.failed(task, self._timeout_error(task))
+                    except asyncio.CancelledError:
+                        current = asyncio.current_task()
+                        if current is not None and current.cancelling():
+                            raise
+                        # 앞선 실행이 취소됐다 — 취소를 물려받지 않고 다시 본다. 이유가 /cancel
+                        # 이 아니어도 (앞선 호출자가 떠남) 같다: 처음부터 다시 실행한다 (#416)
+                        continue
+                    release_slot()  # 결과를 받았다 — 되잡지 않는다
+                    return result
+            except AaestroError:
+                # 다시 실행하려 칸을 되잡다 마감이 지났다
                 return TaskResult.failed(task, self._timeout_error(task))
-            except asyncio.CancelledError:
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    raise
-                # 앞선 실행이 취소됐다 — 취소를 물려받지 않고 다시 본다. 이유가 /cancel 이 아니어도
-                # (앞선 호출자가 떠남) 같다: 이쪽은 처음부터 다시 실행한다 (#416 의도된 동작)
         remembered = self._completed.get(task.caller)
         cached = remembered.get(key) if remembered is not None else None
         if cached is not None:
@@ -975,6 +985,11 @@ class Executor:
         events = self._stream(task, tally)
 
         def finished(event: TaskEvent) -> TaskEvent:
+            if isinstance(event, DoneEvent | ErrorEvent):
+                # 소유자 스트림만 센다 — 합류 · 기억 응답은 실행이 아니다 (#754)
+                self._record_task(
+                    _event_result(task, event), task=task, duration_s=time.perf_counter() - started
+                )
             if isinstance(event, ErrorEvent):
                 self._log_outcome(
                     task,
@@ -1004,6 +1019,8 @@ class Executor:
                     yield finished(self._timeout_event(task, tally))
                     return
                 yield finished(event)
+                if isinstance(event, DoneEvent | ErrorEvent):
+                    return  # 종료 이벤트는 하나다 — 느린 소비자 뒤의 마감이 하나 더 내지 않게
         finally:
             # 마감으로 끊거나 소비자가 떠나도 루프를 바로 닫는다 — steer 대기열이 남지 않게
             await events.aclose()
