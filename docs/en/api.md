@@ -936,7 +936,8 @@ Refusals:
 | `400` | `VAL_002` | The body is malformed or has an unknown key, a `config` value is out of range, or `name` is not a valid agent name. |
 | `404` | `NF_001` | The agent is not deployed here (unknown to the catalog, or not part of any deployment). |
 | `503` | `RT_009` | The agent is deployed but no replica is ready (retryable). |
-| per [Errors](#errors) | `RT_002` · `NET_*` | `invoke` only: the agent's Control API refused or could not be reached. On `stream` this is the closing `error` event. |
+| `400` | `VAL_001` · `VAL_002` | `invoke` only: the agent's Control API rejected the body (restored from a closed set; the wording is the runtime's, not the agent's). |
+| per [Errors](#errors) | `RT_002` · `NET_*` | `invoke` only: the agent's Control API refused in any other way or could not be reached. On `stream` this is the closing `error` event. |
 
 Only the operator token reaches these routes — not an agent identity, not the enforcement point
 token. There is no cancel route for direct tasks yet, and no CLI equivalent. The control plane logs
