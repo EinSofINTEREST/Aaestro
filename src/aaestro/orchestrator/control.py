@@ -22,11 +22,18 @@ from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
-from aaestro.core.agent import DIRECT_RUN_PREFIX, TaskConfig, TaskResult
+from aaestro.core.agent import (
+    DIRECT_RUN_PREFIX,
+    MAX_STEER_BY_CHARS,
+    TaskConfig,
+    TaskResult,
+    steer_issuer_problem,
+)
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import IdentifierProblem, identifier_problem
 from aaestro.core.manifest import AgentManifest, ModelOverride
 from aaestro.core.topology import GraphTopology
 from aaestro.http_auth import (
@@ -320,15 +327,16 @@ def create_app(
         진행 중 태스크는 **구동 프로세스만** 압니다. 이 표면이 run 을 구동하지 않거나 대상
         에이전트의 실행기가 steer 를 지원하지 않으면 501 입니다.
 
-        저장소에 기록이 있으면 접두사와 무관하게 그래프 run 이다 (그래프 run 제출은 ``direct-``
-        로 시작하는 호출자 지정 id 도 받는다). 기록 없는 ``direct-`` id 만 direct 태스크 표로 간다.
+        저장소에 기록이 있으면 접두사와 무관하게 그래프 run 이다 (새 제출은 ``direct-`` id 를
+        거절하지만 그 전에 저장된 기록이 있을 수 있다, #763). 기록 없는 ``direct-`` id 만 direct
+        태스크 표로 간다.
         """
         record = store.get(run_id)
         if record is None:
             if run_id.startswith(DIRECT_RUN_PREFIX):
                 return await _steer_direct(direct, run_id, body)  # type: ignore[return-value]
             raise unknown_run(run_id)
-        request = _parsed(body, SteerRequest)
+        request = _steer_request(body, graph=record.graph, run_id=run_id)
         # 거절도 남긴다 — 누가 어느 run 에 넣으려다 왜 막혔는지가 감사의 절반이다. 본문은 길이만
         audit: dict[str, Any] = {
             "graph": record.graph,
@@ -775,6 +783,15 @@ class RunSubmission(BaseModel):
     mode: str | None = None
     run_id: str | None = None
 
+    @field_validator("run_id")
+    @classmethod
+    def _not_direct(cls, value: str | None) -> str | None:
+        # ``direct-`` 는 runtime 이 direct 태스크에 발급하는 접두사다 (02 Direct Request Rules 1) —
+        # 그 id 의 steer 는 direct 표로 가고 run space 도 없다 (#763). 사유에 값은 싣지 않는다
+        if value is not None and value.startswith(DIRECT_RUN_PREFIX):
+            raise ValueError("run id prefix is reserved for direct tasks")
+        return value
+
 
 def _mount_runs(api: APIRouter, runs: RunService) -> None:
     """run 제출 — 주소는 배포가 안다 (#244). 제출은 즉시 돌아온다."""
@@ -934,11 +951,69 @@ def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
         )
 
 
+def _steer_request(
+    body: Any, *, graph: str, run_id: str, caller_run_id: bool = False
+) -> SteerRequest:
+    """steer 본문을 읽고 감사 줄에 실릴 호출자 문자열을 먼저 거른다 — 로그 · 전달보다 먼저.
+
+    ``by`` · ``node`` 는 감사 로그에 그대로 실린다. agentd 만 거르면 개행 · 제어 문자가 든 값이
+    control plane 로그 줄을 먼저 위조한다 (#763). ``by`` 는 agentd 와 같은 규칙, ``node`` 와
+    (``caller_run_id`` — 기록 없는 direct 분기) ``run_id`` 는 식별자 규칙이다. 기록이 있는 그래프
+    run 의 id 는 저장소에서 찾은 값이라 거르지 않는다. 거절 줄에는 통과한 필드만 싣는다.
+    """
+    if caller_run_id and (problem := identifier_problem(run_id)) is not None:
+        log.warning(
+            "run steer refused",
+            graph=graph,
+            error_code=str(ErrorCode.VAL_002),
+            reason=problem.value,
+        )
+        raise _malformed_steer("run_id", problem)
+    request = _parsed(body, SteerRequest)
+    issuer = steer_issuer_problem(request.by)
+    node = identifier_problem(request.node) if request.node is not None else None
+    if issuer is not None:
+        reason, error = (
+            str(issuer),
+            AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message=str(issuer),
+                details={"max_by_chars": MAX_STEER_BY_CHARS},
+            ),
+        )
+    elif node is not None:
+        reason, error = node.value, _malformed_steer("node", node)
+    else:
+        return request
+    log.warning(
+        "run steer refused",
+        graph=graph,
+        run_id=run_id,
+        error_code=str(ErrorCode.VAL_002),
+        reason=reason,
+        text_chars=len(request.text),
+        **({"steered_by": request.by} if issuer is None else {}),
+        **({"node_id": request.node} if request.node and node is None else {}),
+    )
+    raise error
+
+
+def _malformed_steer(field: str, problem: IdentifierProblem) -> AaestroError:
+    """식별자 거절 — agentd 의 식별자 거절과 같은 모양, 받은 값은 싣지 않는다 (02 API Rules 3)."""
+    return AaestroError(
+        category=ErrorCategory.VALIDATION,
+        code=ErrorCode.VAL_002,
+        message="steer identifier is malformed",
+        details={"field": field, "reason": problem.value},
+    )
+
+
 async def _steer_direct(
     direct: DirectDispatcher | None, run_id: str, body: Any
 ) -> dict[str, Any] | JSONResponse:
     """진행 중 direct 태스크의 steer — 감사 로그는 그래프 run 의 steer 와 같은 필드다."""
-    request = _parsed(body, SteerRequest)
+    request = _steer_request(body, graph=DIRECT_GRAPH, run_id=run_id, caller_run_id=True)
     audit: dict[str, Any] = {
         "graph": DIRECT_GRAPH,
         "run_id": run_id,
