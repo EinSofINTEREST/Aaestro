@@ -200,8 +200,8 @@ Answer it.
   · MCP) · `memory_search` 결과 · peer 응답 (`ask_peer`) 은 템플릿으로 렌더되지 않아 경계가 없습니다.
   대화에 들어가기 전에 표시 접두 `<<untrusted-input` / `<<end-untrusted-input` 은
   `‹‹untrusted-input` / `‹‹end-untrusted-input` 으로, 괄호 머리말 `[aaestro]` · `[operator steer]` ·
-  `[tool error]` · `[memory:` 는 `[aaestro-quoted]` · `[operator steer-quoted]` ·
-  `[tool error-quoted]` · `[memory-quoted:` 로 바뀝니다. 같은 표기로 읽히는 변형 — 대소문자, 괄호
+  `[tool error]` · `[memory:` · `[untrusted:` 는 `[aaestro-quoted]` · `[operator steer-quoted]` ·
+  `[tool error-quoted]` · `[memory-quoted:` · `[untrusted-quoted:` 로 바뀝니다. 같은 표기로 읽히는 변형 — 대소문자, 괄호
   안팎의 공백, 전각 괄호, 유사 꺾쇠, 글자 사이에 끼운 형식 · 제어 문자 (유니코드 범주 C* 중 공백이 아닌
   것. CR · U+0085 · U+2028 · U+2029 같은 공백은 공백 자리에서만 받습니다) — 도 잡습니다. 끼운 문자는 표기를 찾을 때만 건너뛰고, 표기 밖에서는 그대로
   둡니다. 회상 기억의 둘째 줄부터는 그 기억의 `[memory:…]`
@@ -870,7 +870,8 @@ modules/decisionsets/research-triage/0.1.0/
   `aaestro decision calibrate` 가 본다.
 - 질문의 `bands` 는 `defaults.bands` 위에 필드 단위로 병합된다 (`bands: {act_at: 0.7}` 이면
   `reject_at` 은 defaults 의 값). 병합 결과가 `act_at <= reject_at` 이면 `MOD_003`.
-- 아직 연결되지 않은 것: 그래프 decision 노드. agentd 는 아직 쓰임을 부르지 않는다 (#596 · #597).
+- agentd 에 연결된 것 (#596): 회상 필터, 도구 결과의 입력 판별. 아직 연결되지 않은 것: 그래프
+  decision 노드, 도구 게이트 (#597), 회상 기억의 입력 판별.
 
 에이전트는 `spec.decision` 에 디시전셋을 붙이고 provider 를 정한다. 질문은 `alias.question` 으로 가리킨다:
 
@@ -907,8 +908,16 @@ provider 이름에 대한 `decision` 으로 판정하고 (#740), `spec.decision`
 `x-aaestro-egress-error-code` 로 provider 고장과 가른다 — `ACC_001` (재시도 없음) / `ACC_002` (한 번 재시도) 로 올리고,
 쓰임은 원래 경로로 가며, 결정 circuit 에는 세지 않는다 (다시 부여하면 다음 호출부터 된다). 세 설정이
 모두 없으면 (프록시 없음) agentd 는 `decision provider not wired, uses take the original path` 를 남기고
-provider 를 만들지 않는다. 일부만 있거나 상한이 유한한 양수가 아니면 기동을 거부한다 (`CFG_001`). 쓰임은
-아직 부르지 않는다 (#596 · #597). 에이전트 health 에 `decision` 컴포넌트가 생기고, circuit 이 열려 있으면
+provider 를 만들지 않는다. 일부만 있거나 상한이 유한한 양수가 아니면 기동을 거부한다 (`CFG_001`). 쓰임
+둘이 부른다 (#596). **회상 필터** 는 태스크당 한 번, `min_score` 를 넘은 회상 기억 전부를 묻고 (한
+요청, 질문을 기억마다 복제) 토큰 예산 전에 `reject` 를 뺀다 — `uncertain` 은 `recall_filter.uncertain:
+drop` 이 아니면 남는다. **입력 판별** 은 도구 결과 (skillset · MCP · `ask_peer` · `memory_search`) 마다 한
+번 묻고, `act` 면 결과 앞에 `[untrusted: instructions detected]` 줄을 붙여 모델에 보내고 WARN
+`untrusted input flagged as containing instructions` 를 남긴다 — 본문은 그대로다. 판별은 결과의
+앞쪽, provider 의 state 상한 (Jev 16000자) 까지만 본다 — 상한 안이면 자르지 않고, 넘을 때만 잘라 그 뒤의 글은 판별되지 않는다. provider 가 없거나
+닿지 않거나 다른 구간이면 모델이 보는 것은 결정 모델이 없을 때와 같다. 질문은 기동 · 리로드 때
+디시전셋에서 해석한다 — 해석되지 않으면 `MOD_001`, 질문의 `state` 이름이 쓰임이 채우는 것
+(`task`, `memory` / `text`) 과 다르면 `MOD_004`. 도구 게이트는 아직이다 (#597). 에이전트 health 에 `decision` 컴포넌트가 생기고, circuit 이 열려 있으면
 `degraded` 다.
 
 배포 검증 (finding `decision`): alias 가 `sets` 에 없거나 디시전셋이 선언하지 않은 질문은 `MOD_001`, 쓰임의

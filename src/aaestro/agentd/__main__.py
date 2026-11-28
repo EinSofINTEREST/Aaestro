@@ -383,7 +383,7 @@ async def _standard_executor(
             output_keys=binding.output_keys,
             # 그래프가 해석한 태스크의 모델 선언(#358) — 없으면 노드·배포 override 가 무시된다
             chains=chains.for_config,
-            # 결정 provider — 프록시가 종단한다 (#595). 쓰임은 아직 부르지 않는다 (#596 · #597)
+            # 결정 provider — 프록시가 종단한다 (#595). 회상 필터 · 입력 판별이 부른다 (#596)
             decision=decision_client(manifest, os.environ, metrics=metrics),
         ),
     )
@@ -412,7 +412,7 @@ async def load_modules(
     Raises:
         AaestroError: MODULE 계열 — 모듈을 해석하거나 로드하지 못함.
     """
-    from aaestro.agentd.bootstrap import Bootstrap
+    from aaestro.agentd.bootstrap import Bootstrap, decision_uses
     from aaestro.agentd.executor import ModuleBinding
     from aaestro.agentd.render import RenderSandbox
     from aaestro.modules.promptset import PromptsetLoader
@@ -440,6 +440,8 @@ async def load_modules(
         output_keys=lambda task: _template_output_keys(result, task),
         system=system,
         degraded=result.degraded,
+        # decisionset 도 모듈이다 — 리로드가 질문 · 구간을 다시 읽는다 (02 Hot Reload)
+        decision_uses=decision_uses(manifest, registry),
     )
 
 
@@ -601,12 +603,15 @@ def _task_recall(manifest: AgentManifest, registry: Any, memory: Any) -> Any:
     if recall_for_task is None:
         return None
 
-    async def recall(task: TaskRequest) -> str:
+    async def recall(task: TaskRequest, *, refine: Any = None) -> str:
         # 회상 질의는 태스크 입력이다 — 프롬프트 전체를 쓰면 템플릿 문구가
         # 검색을 지배한다
         # run 은 태스크마다 다르다 — 클라이언트에 두면 동시 태스크끼리 섞인다 (#610)
         query = json.dumps(task.input, ensure_ascii=False)
-        return str(await recall_for_task(query, policy=policy, run_id=task.run_id))
+        if refine is None:
+            return str(await recall_for_task(query, policy=policy, run_id=task.run_id))
+        # 회상 필터 (#596) — 결정 모델이 문턱을 넘은 기억을 예산 전에 거른다
+        return str(await recall_for_task(query, policy=policy, run_id=task.run_id, refine=refine))
 
     return recall
 
