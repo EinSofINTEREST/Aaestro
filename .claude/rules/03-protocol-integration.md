@@ -329,7 +329,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | MCP tool 실행 실패 | `mcp` | `MCP_003` | tool 에 따라 |
 | MCP transport 단절 | `mcp` | `MCP_004` | 예 (재연결 후) |
 | A2A task 제출 실패 (시작 전임이 확인된 거절만) | `a2a` | `A2A_001` | 예 |
-| A2A peer 도달 불가 (전송 전 — 연결 · AgentCard 실패) | `a2a` | `A2A_002` | 예 |
+| A2A peer 도달 불가 (전송 전의 일시 장애 — 연결 · AgentCard 5xx · 408 · 429 · 스트림 열기 전 408 · 429 · 503, raw 소켓 오류 중 연결 수립 실패로 보는 errno — ECONNREFUSED · EHOSTUNREACH · ENETUNREACH · DNS 실패 (EHOSTUNREACH · ENETUNREACH 는 연결 뒤에도 드물게 날 수 있으나 감수한다). 영구 오류 4xx 는 `A2A_003` 비재시도 · cutoff 없음, 그 밖의 5xx 와 연결 뒤에도 나는 ECONNRESET · EPIPE · ETIMEDOUT · ENETDOWN 은 cutoff) | `a2a` | `A2A_002` | 예 |
 | A2A task 거부/실패 (전송 뒤 끊김 — 종결 상태 없는 응답 · 스트림 도중 네트워크 · 호출 timeout · 프레임 해석 실패, 시작 여부를 알 수 없음, `details.cutoff` — 포함) | `a2a` | `A2A_003` | 아니오 |
 | A2A allowlist 위반 | `a2a` | `A2A_004` | 아니오 |
 | A2A 호출 깊이 초과 | `a2a` | `A2A_005` | 아니오 |
