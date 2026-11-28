@@ -34,7 +34,7 @@ class FlakyTransport:
 
     def __init__(self, failures: int, *, error: BaseException | None = None) -> None:
         self._left = failures
-        self._error = error or ConnectionError("peer unreachable")
+        self._error = error or ConnectionRefusedError("peer unreachable")
         self.sent: list[str] = []
 
     async def send(self, *, callee: str, task: Any, token: str, headers: Any) -> TaskResult:

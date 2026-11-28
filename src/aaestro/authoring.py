@@ -27,6 +27,7 @@ from aaestro.catalog import MODULE_TYPES, Catalog, Problem, not_found
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import AgentManifest, GroupManifest, agent_name
 from aaestro.core.topology import GraphTopology
+from aaestro.core.yamlio import MAX_YAML_BYTES
 from aaestro.deploy import Finding, ValidationReport, validate_deployment
 from aaestro.materials import Materials, MaterialStore, check_files
 from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
@@ -61,7 +62,15 @@ def _version_tuple(version: str) -> tuple[int, ...]:
 def _serialize(model: BaseModel) -> str:
     """사람이 읽는 YAML — 키 순서 ``apiVersion → kind → metadata → spec`` (07 Manifest YAML)."""
     document = model.model_dump(mode="json", by_alias=True, exclude_none=True)
-    return yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
+    text = yaml.safe_dump(document, sort_keys=False, allow_unicode=True)
+    # 읽는 쪽 (yamlio) 이 재는 것과 같은 바이트 수 — 블록 스타일 들여쓰기로 JSON 보다 부풀 수 있다.
+    # 저장은 됐는데 다시 읽을 수 없는 선언이 남지 않게 쓰기 전에 거절한다 (#784)
+    size = len(text.encode("utf-8"))
+    if size > MAX_YAML_BYTES:
+        raise _rejected(
+            "serialized declaration is too large", size_bytes=size, max_bytes=MAX_YAML_BYTES
+        )
+    return text
 
 
 def _round_trips[T: BaseModel](model: T, kind: type[T]) -> None:
@@ -651,6 +660,7 @@ class Author:
         컨테이너가 읽기 전용 마운트로 보던 선언을 더는 읽지 못한다. 교체되는 파일의 권한을
         잇고, 새 파일은 ``DECLARATION_MODE`` 로 둔다. 선언에는 secret 이 없다 (env 로 주입).
         """
+        text = _serialize(model)  # 디렉토리 · 임시 파일을 만들기 전에 상한을 본다
         path.parent.mkdir(parents=True, exist_ok=True)
         try:
             mode = stat.S_IMODE(path.stat().st_mode)
@@ -660,7 +670,7 @@ class Author:
         try:
             os.fchmod(fd, mode)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(_serialize(model))
+                handle.write(text)
             Path(tmp).replace(path)
         except BaseException:
             with contextlib.suppress(FileNotFoundError):

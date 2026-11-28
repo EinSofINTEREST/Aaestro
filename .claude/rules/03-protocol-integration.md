@@ -85,12 +85,12 @@ spec:
    - **거절은 피호출자가 센다**: `aaestro_a2a_refusals_total{callee, reason}` — guard 가 거절한
      요청과, SDK 가 JSON-RPC 오류 코드로 거절한 요청 (깨진 JSON · JSON-RPC 모양이 아닌 요청 ·
      잘못된 params · 틀린 `A2A-Version` 은 `malformed`, 없는 메서드는 `unsupported` — 응답 코드로
-     세므로 guard 를 지난 뒤 SDK 가 낸 같은 코드도 든다) 을 함께 센다 (#724). 본문은 1 MiB (`MAX_BODY_BYTES`) 까지 — 호출자 확인보다 먼저 보고, 선언 길이가 넘으면 읽지 않고, 길이 선언이 없으면 누적이 넘는 순간 `-32600` 으로 답한다 (`malformed`, #744). guard 가 거절한 send 는 `-32004` 와 코드 · 피호출자만 실은 고정 메시지로 답한다 — 헤더의 호출자 이름은 응답에도 로그에도 싣지 않고, 내부 오류 (-32603) 가 아니라 요청마다 ERROR 로 남지 않는다 — 레지스트리가 피호출자 자신의 자격을 거절한 `misconfigured` (운영자가 고칠 설정) 만 ERROR 다 (#744). 상한 거절은 본문을 다 읽지 않으므로 `connection: close` 로 연결을 닫는다. 해석할 수 없는 본문은 SDK 에 넘기지 않고 앱이 `-32700` 으로 답하며, SDK 가 이런 거절에
+     세므로 guard 를 지난 뒤 SDK 가 낸 같은 코드도 든다) 을 함께 센다 (#724). 본문은 1 MiB (`MAX_BODY_BYTES`) 까지 — 호출자 확인보다 먼저 보고, 선언 길이가 넘으면 읽지 않고, 길이 선언이 없으면 누적이 넘는 순간 `-32600` 으로 답한다 (`malformed`, #744). guard 가 거절한 send 는 `-32004` 와 코드 · 피호출자만 실은 고정 메시지로 답한다 — 헤더의 호출자 이름은 응답에도 로그에도 싣지 않고, 내부 오류 (-32603) 가 아니라 요청마다 ERROR 로 남지 않는다 — 레지스트리가 피호출자 자신의 자격을 거절한 `misconfigured` (운영자가 고칠 설정) 만 ERROR 다 (#744) — 그것도 상태가 나빠질 때 한 번 (그 뒤 레지스트리가 새로 확인한 (`fresh`) 통과가 있으면 다시 — 캐시 적중은 세지 않는다) 이고 반복은 메트릭만 센다 (#773). 자격을 통과한 send 의 깨진 본문 (`VAL_001` · `VAL_002`) · 깊이 초과 (`A2A_005`) 도 태스크를 만들기 전에 같은 `-32004` 로 답하고 `malformed` · `too_deep` 으로 센다 — 실행기에서 거절하면 SDK 가 -32603 과 요청마다 ERROR 를 낸다 (#773). 수신 거절이 만드는 에러 객체에도 확인되지 않은 호출자 이름을 싣지 않는다 (`unknown`, #773). 상한 거절은 본문을 다 읽지 않으므로 `connection: close` 로 연결을 닫는다. 해석할 수 없는 본문은 SDK 에 넘기지 않고 앱이 `-32700` 으로 답하며, SDK 가 이런 거절에
      요청마다 남기는 로그 (ERROR · traceback 포함) 는 버린다 — 집계는 메트릭이 한다. SDK 의 내부
      오류 ERROR 는 그대로다. 호출자 이름은 라벨이 아니고 거절 로그의 `a2a_caller` 도 아니다 (확인되지 않은
      주장이다). 레지스트리에 닿지 못해 판정하지 못한 호출 (`unreachable`) 은 거부
      (`A2A_004`) 가 아니라 `ACC_002` (network, retryable) 로 돌려보내고 호출자가 그 코드를 그대로 살린다 —
-     레지스트리가 피호출자 자신의 자격을 거절한 경우 (`misconfigured`) 는 도달 불가와 따로 세고 ERROR 로 남긴다.
+     레지스트리가 피호출자 자신의 자격을 거절한 경우 (`misconfigured`) 는 도달 불가와 따로 세고 상태가 바뀔 때 한 번 ERROR 로 남긴다.
      카드 둘 (Control `/v1/card` ·
      A2A well-known) 은 push 를 광고하지 않는다 — push 설정 요청을 전부 거절하므로
 2. **Discovery**: 에이전트는 peer 의 주소를 직접 알지 못한다 —
@@ -329,7 +329,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | MCP tool 실행 실패 | `mcp` | `MCP_003` | tool 에 따라 |
 | MCP transport 단절 | `mcp` | `MCP_004` | 예 (재연결 후) |
 | A2A task 제출 실패 (시작 전임이 확인된 거절만) | `a2a` | `A2A_001` | 예 |
-| A2A peer 도달 불가 (전송 전 — 연결 · AgentCard 실패) | `a2a` | `A2A_002` | 예 |
+| A2A peer 도달 불가 (전송 전의 일시 장애 — 연결 · AgentCard 5xx · 408 · 429 · 스트림 열기 전 408 · 429 · 503, raw 소켓 오류 중 연결 수립 실패로 보는 errno — ECONNREFUSED · EHOSTUNREACH · ENETUNREACH · DNS 실패 (EHOSTUNREACH · ENETUNREACH 는 연결 뒤에도 드물게 날 수 있으나 감수한다). 영구 오류 4xx 는 `A2A_003` 비재시도 · cutoff 없음, 그 밖의 5xx 와 연결 뒤에도 나는 ECONNRESET · EPIPE · ETIMEDOUT · ENETDOWN 은 cutoff) | `a2a` | `A2A_002` | 예 |
 | A2A task 거부/실패 (전송 뒤 끊김 — 종결 상태 없는 응답 · 스트림 도중 네트워크 · 호출 timeout · 프레임 해석 실패, 시작 여부를 알 수 없음, `details.cutoff` — 포함) | `a2a` | `A2A_003` | 아니오 |
 | A2A allowlist 위반 | `a2a` | `A2A_004` | 아니오 |
 | A2A 호출 깊이 초과 | `a2a` | `A2A_005` | 아니오 |

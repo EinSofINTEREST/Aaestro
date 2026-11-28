@@ -681,3 +681,101 @@ async def test_an_agent_card_connect_failure_is_retryable_before_the_task_is_sen
         await client.call(CALLEE, make_task())
 
     assert (exc_info.value.code, exc_info.value.retryable) == ("A2A_002", True)
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "retryable", "cutoff"),
+    [
+        # 스트림이 열리기 전의 과부하 · 일시 중단 — 태스크는 받아지지 않았다
+        (408, "A2A_002", True, False),
+        (503, "A2A_002", True, False),
+        (429, "A2A_002", True, False),
+        # 앞단이 실행 중에 낸 것일 수 있다 — 끊김
+        (502, "A2A_003", False, True),
+        (504, "A2A_003", False, True),
+        (500, "A2A_003", False, True),
+        # 주소 · 인증 · 요청 문제 — 답이 왔고 다시 보내도 같다
+        (404, "A2A_003", False, False),
+        (401, "A2A_003", False, False),
+    ],
+)
+async def test_a_stream_http_status_error_is_classified_by_status(status, code, retryable, cutoff):
+    from aaestro.protocols.a2a.client import A2AClient
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(
+        agent=CALLER,
+        allowlist=allowlist,
+        transport=_mock_http_transport(lambda request: httpx.Response(status)),
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert (exc_info.value.code, exc_info.value.retryable) == (code, retryable)
+    assert bool(exc_info.value.details.get("cutoff")) is cutoff
+
+
+@pytest.mark.parametrize(
+    ("card_response", "code", "retryable"),
+    [
+        (lambda r: httpx.Response(404), "A2A_003", False),
+        (lambda r: httpx.Response(403), "A2A_003", False),
+        (lambda r: httpx.Response(200, content=b"{not json"), "A2A_003", False),
+        (lambda r: httpx.Response(503), "A2A_002", True),
+        (lambda r: httpx.Response(429), "A2A_002", True),
+        (lambda r: httpx.Response(408), "A2A_002", True),
+    ],
+)
+async def test_an_agent_card_failure_is_split_by_permanence(card_response, code, retryable):
+    from aaestro.protocols.a2a.client import A2AClient
+
+    class _T(SdkPeerTransport):
+        def _new_http(self):
+            http = super()._new_http()
+            http._transport = httpx.MockTransport(card_response)  # noqa: SLF001
+            return http
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(
+        agent=CALLER,
+        allowlist=allowlist,
+        transport=_T(agent=CALLER, addresses={CALLEE: BASE_URL}),
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert (exc_info.value.code, exc_info.value.retryable) == (code, retryable)
+
+
+def test_a_raw_httpx_status_error_is_read_from_its_response():
+    from aaestro.protocols.a2a.sdk import _card_failure_is_transient
+
+    def err(status):
+        request = httpx.Request("GET", BASE_URL)
+        return httpx.HTTPStatusError("x", request=request, response=httpx.Response(status))
+
+    assert _card_failure_is_transient(err(503)) is True
+    assert _card_failure_is_transient(err(404)) is False
+
+
+async def test_a_permanent_card_failure_does_not_echo_the_card_url():
+    from aaestro.protocols.a2a.client import A2AClient
+
+    class _T(SdkPeerTransport):
+        def _new_http(self):
+            http = super()._new_http()
+            http._transport = httpx.MockTransport(lambda r: httpx.Response(404))  # noqa: SLF001
+            return http
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(
+        agent=CALLER, allowlist=allowlist, transport=_T(agent=CALLER, addresses={CALLEE: BASE_URL})
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert BASE_URL not in str(exc_info.value.__cause__)
+    assert exc_info.value.details["status"] == 404

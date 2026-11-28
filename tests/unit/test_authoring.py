@@ -7,11 +7,12 @@ from pathlib import Path
 import pytest
 import yaml
 
-from aaestro.authoring import Author
+from aaestro.authoring import Author, _serialize
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import AgentManifest
 from aaestro.core.topology import GraphTopology
+from aaestro.core.yamlio import MAX_YAML_BYTES, load_yaml_file
 from aaestro.materials import InMemoryMaterialStore
 from tests.fixtures.declarations import publish_global_memorysets
 from tests.fixtures.topologies import mission_dict
@@ -790,3 +791,70 @@ def test_a_serialization_that_drops_override_keys_is_caught_before_writing(
 
     assert exc_info.value.code == ErrorCode.INTERNAL_001
     assert not (workspace / "graphs" / "pipeline.yaml").exists()
+
+
+# --- 직렬화한 선언의 크기 상한 (#784) — 읽는 쪽 (yamlio) 과 같은 값 ----------------------
+
+
+def graph_with_default(name: str, default: object, field_type: str) -> GraphTopology:
+    raw = graph(name).model_dump(mode="json", by_alias=True, exclude_none=True)
+    raw["spec"]["state"] = {"fields": {"big": {"type": field_type, "default": default}}}
+    return GraphTopology.model_validate(raw)
+
+
+def nested(depth: int) -> dict:
+    node: dict = {}
+    for _ in range(depth):
+        node = {"k": node}
+    return node
+
+
+def test_a_graph_that_is_small_as_json_but_over_the_cap_as_yaml_is_refused(author, workspace):
+    # 블록 스타일은 중첩마다 들여쓰기를 붙여 JSON 보다 수 배 부푼다
+    topology = graph_with_default("fat", [nested(40) for _ in range(700)], "array")
+    assert len(topology.model_dump_json().encode()) < MAX_YAML_BYTES
+
+    with pytest.raises(AaestroError) as excinfo:
+        author.save_graph("fat", topology)
+
+    assert excinfo.value.code == ErrorCode.VAL_002
+    assert excinfo.value.retryable is False
+    assert excinfo.value.details["max_bytes"] == MAX_YAML_BYTES
+    assert excinfo.value.details["size_bytes"] > MAX_YAML_BYTES
+    assert list((workspace / "graphs").iterdir()) == []
+
+
+def test_a_declaration_of_exactly_the_cap_is_saved_and_one_byte_more_is_refused(author, workspace):
+    # 빈 문자열은 ''(2바이트) 로 직렬화된다 — 그만큼 더한 길이가 정확히 상한이다
+    base = len(_serialize(graph_with_default("edge", "", "string")).encode()) - 2
+    exact = graph_with_default("edge", "x" * (MAX_YAML_BYTES - base), "string")
+    over = graph_with_default("over", "x" * (MAX_YAML_BYTES - base + 1), "string")
+    assert len(_serialize(exact).encode()) == MAX_YAML_BYTES
+
+    assert load_yaml_file(author.save_graph("edge", exact))
+    with pytest.raises(AaestroError) as excinfo:
+        author.save_graph("over", over)
+    assert excinfo.value.code == ErrorCode.VAL_002
+
+
+def test_an_oversized_agent_manifest_is_refused_with_nothing_on_disk(author, workspace):
+    manifest = agent("beta")
+    raw = manifest.model_dump(mode="json", by_alias=True, exclude_none=True)
+    raw["metadata"]["description"] = "x" * (MAX_YAML_BYTES + 1)
+    big = AgentManifest.model_validate(raw)
+
+    with pytest.raises(AaestroError) as excinfo:
+        author.save_agent("beta", big)
+
+    assert excinfo.value.code == ErrorCode.VAL_002
+    assert not (workspace / "agents" / "beta").exists()
+
+
+def test_save_all_refuses_an_oversized_declaration_before_writing_any(author, workspace):
+    fat = graph_with_default("fat", [nested(40) for _ in range(700)], "array")
+
+    with pytest.raises(AaestroError) as excinfo:
+        author.save_all(graphs={"ok": graph("ok"), "fat": fat})
+
+    assert excinfo.value.code == ErrorCode.VAL_002
+    assert list((workspace / "graphs").iterdir()) == []

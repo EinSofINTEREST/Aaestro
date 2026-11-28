@@ -155,3 +155,46 @@ async def test_a_duplicate_key_with_an_odd_name_still_answers_valid_json(api, ke
     shown = response.json()["error"]["details"]["key"]  # 응답 본문이 UTF-8 JSON 으로 읽힌다
     assert len(shown) <= 65
     assert shown.isprintable()
+
+
+async def test_413_closes_the_connection(api):
+    response = await api.post(
+        STEER, content=padded(DEFAULT_BODY_LIMIT + 1), headers={**JSON, **AUTH}
+    )
+
+    assert response.headers["connection"] == "close"
+
+
+async def test_a_client_that_disconnects_mid_body_is_400_not_500():
+    app = create_app(InMemoryRunStore(), token=TOKEN)
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "path": STEER,
+        "raw_path": STEER.encode(),
+        "query_string": b"",
+        "client": ("x", 1),
+        "server": ("x", 80),
+        "scheme": "http",
+        "root_path": "",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"authorization", f"Bearer {TOKEN}".encode()),
+        ],
+    }
+    messages = iter(
+        [{"type": "http.request", "body": b"{", "more_body": True}, {"type": "http.disconnect"}]
+    )
+    sent = []
+
+    async def receive():
+        return next(messages)
+
+    async def send(message):
+        sent.append(message)
+
+    await app(scope, receive, send)
+
+    assert next(m["status"] for m in sent if m["type"] == "http.response.start") == 400

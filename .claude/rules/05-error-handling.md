@@ -156,8 +156,8 @@ LLM_004: Invalid/unparseable model response / 출력 토큰 상한에서 잘린 
 LLM_005: Max turns exceeded
 
 A2A_001: Task 제출 실패 — 시작 전임이 확인된 거절만 (retryable). 시작 여부를 알 수 없는 끊김 (종결 상태 없이 끝난 응답 · 스트림 도중 네트워크 · 호출 timeout · 프레임 해석 실패) 은 A2A_003 (`details.cutoff`, circuit breaker 가 센다)
-A2A_002: Peer 도달 불가 — 전송 전 (연결 · AgentCard) 만 (retryable)
-A2A_003: Task 거부/실패 (callee 측)
+A2A_002: Peer 도달 불가 — 전송 전의 일시 장애 (연결 · AgentCard 의 5xx · 408 · 429 · 스트림 열기 전 408 · 429 · 503 · 연결 전 errno — ECONNREFUSED · EHOSTUNREACH · ENETUNREACH · DNS 실패 — 앞의 둘은 연결 뒤에도 드물게 날 수 있으나 감수한다) 만 (retryable). 영구 오류 (404 등 4xx · 해석할 수 없는 카드) 는 A2A_003 (cutoff 없음)
+A2A_003: Task 거부/실패 (callee 측) — 전송 전 caller 측 영구 오류 (AgentCard 4xx · 해석할 수 없는 카드, `details.cutoff` 없음) 도 이 코드
 A2A_004: Connection allowlist 위반
 A2A_005: 호출 깊이 초과
 
@@ -180,7 +180,7 @@ DEC_004: 응답이 선언한 값 집합 밖이거나 파싱 불가 — 영구 (p
 
 RT_001:  컨테이너 기동 실패 / 기동 직후 · 재부착 시 격리 · 경화 불일치 (details.kind: network | hardening) /
          교체 전 옛 컨테이너 제거 실패 — 교체를 시작하지 않고 다음 backoff 에 다시 지운다 (retryable)
-RT_002:  컨테이너 unhealthy / agentd Control API 의 형식 없는 4xx · 5xx (agentd 의 typed 4xx — VAL_001 · VAL_002 × 400 · 405 · 413 — 는 닫힌 집합으로 그 코드 그대로 복원, 문구는 runtime 고정, 02 API Rules 7)
+RT_002:  컨테이너 unhealthy / agentd Control API 의 형식 없는 4xx · 5xx (agentd 의 typed 4xx — VAL_001 · VAL_002 × 400 · 405 · 413 — 는 닫힌 집합으로 그 코드 그대로 복원, 문구는 runtime 고정, 02 API Rules 8)
 RT_003:  OOM killed
 RT_004:  이미지 빌드/풀 실패
 RT_005:  Drain timeout
@@ -206,9 +206,11 @@ GRAPH_006: Run 상태가 요청한 조작과 맞지 않음 (상태 충돌, HTTP 
 MOD_001: 모듈 ref 해석 실패
 MOD_002: 모듈 버전/의존성 충돌 / 에이전트 ↔ promptset 조합 불일치 (노드 · `default` · `system` 템플릿 부재)
 MOD_003: 모듈 스키마(yaml) 검증 실패 / 게시된 모듈의 파일 문제 — 선언된 템플릿 파일이 없거나
-         읽히지 않거나, 문법이 틀리거나, 복잡도 상한 (바이트 · 토큰 · 표현식 깊이, `details.kind: bytes | tokens | depth`) 을 넘거나, 경계를 우회하는 구문을 쓴다 (로드 시점, 04 Promptset Rules 2) / `system` 템플릿의 변수 선언 · 빈 렌더 (agentd 기동, 04 Promptset Rules 6)
+         읽히지 않거나, 문법이 틀리거나, 복잡도 상한 (바이트 · 토큰 · 표현식 깊이, `details.kind: bytes | tokens | depth`) 을 넘거나, 경계를 우회하는 구문을 쓴다 (로드 시점, 04 Promptset Rules 2) / `system` 템플릿의 변수 선언 · 빈 렌더 · 렌더 상한 (CPU · 메모리 · 렌더 길이 · 연산, `details.kind`) 에 닿는 본문 (agentd 기동, 04 Promptset Rules 6 · #756)
 MOD_004: Promptset 변수 검증 실패 / 렌더 시점의 템플릿 문제 (거절되는 구문, 복잡도 상한 (바이트 · 토큰 · 표현식 깊이) 초과, 없는 필터 · 전역,
-         입력이 잘리지 않은 렌더의 표현식 평가 실패 — 예외 종류 이름만 싣는다) / decisionset 질문의 state 조각 불일치
+         입력이 잘리지 않은 렌더의 표현식 평가 실패 — 예외 종류 이름만 싣는다, 입력 없이도 (필수 변수만 0값으로
+         다시 렌더해도) 렌더 상한 (`details.kind: cpu | memory | output | operation`) 에 닿는 본문 — #756) /
+         decisionset 질문의 state 조각 불일치
 
 MEM_001: Memory space 미선언 / access 거부
 MEM_002: Memory 저장 실패 — 저장소의 쓰기 쿼리 실패 포함. 연결 · 잠금류 일시 장애는 retryable
@@ -218,11 +220,15 @@ MEM_004: 조회 · 검색 실패 / 인덱스 손상 — 저장소의 읽기 쿼�
 
 VAL_001: 필수 필드 누락
 VAL_002: 필드 형식 오류 / 렌더할 수 없는 태스크 입력 — 너무 깊은 중첩, 출력할 수 없는 수,
-         결과가 상한을 넘을 연산, 템플릿의 글이 반복문으로 부풀어 렌더 상한을 넘은 경우, 입력이 잘린
-         렌더에서의 표현식 실패 (04 Promptset Rules 2 — 값 출력이 예산을 넘는 것은 에러가 아니라
-         생략이다). 입력 없는 상수 연산이 한도를 넘는 경우도 이 코드로 나간다 (계산 전에 가로채는
-         자리가 같다). 렌더의 시간 · 메모리 상한 초과 (`details.kind: time | memory`, 04 Promptset
-         Rules 2) 도 이 코드다 — 시간 초과는 retryable, 메모리 초과는 아니다. 렌더 전에 직렬화한 태스크
+         결과가 상한을 넘을 연산 (`details.kind: operation`), 템플릿의 글이 반복문으로 부풀어 렌더
+         상한을 넘은 경우 (`details.kind: output`), 입력이 잘린 렌더에서의 표현식 실패 (04 Promptset
+         Rules 2 — 값 출력이 예산을 넘는 것은 에러가 아니라 생략이다). 렌더의 시간 · 메모리 상한 초과
+         (`details.kind: cpu | time | memory`, 04 Promptset Rules 2) 도 이 코드다 — 자식이 CPU 몫을
+         다 쓴 `cpu` 와 메모리 초과는 결정적이라 retryable 이 아니고, CPU 를 받지 못한 채 벽시계를 넘은
+         `time` (기아) 만 retryable 이다. 상한 계열 (`cpu` · `memory` · `output` · `operation`) 은 같은
+         템플릿을 입력 없이 (필수 변수만 타입별 0값, 선택 변수는 선언 default) 한 번 더 렌더해 입력 탓일 때만
+         이 코드로 남는다 — 입력 없이도 닿으면
+         본문 탓 `MOD_004` (`system` 은 `MOD_003`) 다 (#756). 렌더 전에 직렬화한 태스크
          입력이 전송 상한 (`RENDER_INPUT_MAX_BYTES`) 을 넘는 것도 이 코드다 (`details.kind: input`,
          `size_bytes` 는 상한을 넘은 시점까지 쓴 바이트 또는 상한보다 긴 문자열의 글자 수 — 실제 크기의 하한)
 

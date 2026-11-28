@@ -5,6 +5,9 @@ fake peer 로 호출 성공/거부/타임아웃을 검증한다 — 실제 peer 
 
 from __future__ import annotations
 
+import errno
+import socket
+
 import pytest
 
 from aaestro.core.agent import TaskResult, TaskStatus
@@ -135,7 +138,7 @@ async def test_depth_limit_blocks_the_call():
 
 
 async def test_unreachable_peer_is_retryable_a2a_002():
-    client = make_client(FakePeer(error=ConnectionError("refused")))
+    client = make_client(FakePeer(error=ConnectionRefusedError("refused")))
 
     with pytest.raises(AaestroError) as exc_info:
         await client.call("planner", make_task())
@@ -227,9 +230,64 @@ async def test_call_timeout_is_a2a_003_cutoff_not_retryable():
     assert exc_info.value.details["cutoff"] is True
 
 
+async def test_a_dns_failure_is_before_the_send_so_it_is_retryable_a2a_002():
+    client = make_client(FakePeer(error=socket.gaierror("no such host")))
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call("planner", make_task())
+
+    assert (exc_info.value.code, exc_info.value.retryable) == ("A2A_002", True)
+
+
+@pytest.mark.parametrize("number", [errno.EHOSTUNREACH, errno.ENETUNREACH, errno.ECONNREFUSED])
+async def test_errnos_that_only_occur_before_the_connection_are_retryable_a2a_002(number):
+    class _PlainError(OSError):  # OSError(errno) 는 하위 클래스로 바뀐다 — errno 경로만 지나게 한다
+        pass
+
+    error = _PlainError()
+    error.errno = number
+    client = make_client(FakePeer(error=error))
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call("planner", make_task())
+
+    assert (exc_info.value.code, exc_info.value.retryable) == ("A2A_002", True)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        OSError(errno.ECONNRESET, "x"),
+        OSError(errno.EPIPE, "x"),
+        OSError(errno.ENETDOWN, "x"),
+        OSError("x"),
+    ],
+)
+async def test_errnos_that_can_occur_after_the_send_are_a2a_003_cutoff(error):
+    client = make_client(FakePeer(error=error))
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call("planner", make_task())
+
+    assert (exc_info.value.code, exc_info.value.retryable) == ("A2A_003", False)
+    assert exc_info.value.details["cutoff"] is True
+
+
+async def test_a_connection_reset_may_be_after_the_send_so_it_is_a2a_003_cutoff():
+    """raw 전송 예외도 전송 시점으로 가른다 — 연결 전 (refused) 만 재시도 (#776)."""
+    client = make_client(FakePeer(error=ConnectionResetError("reset")))
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call("planner", make_task())
+
+    assert exc_info.value.code == "A2A_003"
+    assert exc_info.value.retryable is False
+    assert exc_info.value.details["cutoff"] is True
+
+
 async def test_circuit_opens_after_repeated_peer_failures():
     """죽은 peer 를 계속 두드리지 않는다."""
-    client = make_client(FakePeer(error=ConnectionError("gone")))
+    client = make_client(FakePeer(error=ConnectionRefusedError("gone")))
 
     for _ in range(5):
         with pytest.raises(AaestroError):
