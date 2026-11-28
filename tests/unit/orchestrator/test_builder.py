@@ -409,6 +409,45 @@ async def test_the_orchestrator_cancels_a_task_it_stopped_waiting_for():
     assert runtime.cancelled == [("planner", runtime.task_ids[0])]
 
 
+async def test_node_timeout_cancels_the_replica_that_received_the_task():
+    """builder 의 timeout 경로와 ControlNodeRuntime 을 레플리카 둘로 이어 본다 (#747)."""
+    from aaestro.runtime.nodes import ControlNodeRuntime
+
+    class Replica:
+        def __init__(self) -> None:
+            self.invoked: list[str] = []
+            self.cancels: list[str] = []
+
+        async def invoke(self, task):
+            self.invoked.append(task.task_id)
+            await asyncio.sleep(10)
+
+        async def cancel(self, task_id):
+            self.cancels.append(task_id)
+
+    class RoundRobin:
+        def __init__(self, replicas) -> None:
+            self._replicas = replicas
+            self._turn = 0
+
+        def get(self, _name):
+            self._turn += 1
+            return self._replicas[(self._turn - 1) % len(self._replicas)]
+
+    first, second = Replica(), Replica()
+    runtime = ControlNodeRuntime(clients=RoundRobin([first, second]))
+
+    with pytest.raises(AaestroError) as exc_info:
+        await build_graph(_timed_topology(0.01), runtime, control_overhead_s=0).ainvoke(
+            {"query": "q", "_run_id": "r"}
+        )
+
+    assert exc_info.value.code == "TO_003"
+    assert first.cancels == first.invoked
+    assert len(first.cancels) == 1
+    assert second.cancels == []
+
+
 async def test_a_failed_cancel_does_not_hide_the_timeout():
     class CancelFails:
         async def invoke(self, node, task):
