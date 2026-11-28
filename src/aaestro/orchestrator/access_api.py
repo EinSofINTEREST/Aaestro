@@ -20,7 +20,15 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, Mode, ResourceKind, Rule, mode_problem
+from aaestro.access.model import (
+    MAX_CREDENTIAL_CHARS,
+    MAX_TARGET_CHARS,
+    TARGET_PATTERN,
+    Mode,
+    ResourceKind,
+    Rule,
+    mode_problem,
+)
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.http_auth import admit_first, presented_token, require_token
@@ -35,7 +43,7 @@ if TYPE_CHECKING:
 MAX_WAIT_S = 30.0
 """변경 알림 긴 폴링의 상한 — 프록시·로드밸런서의 유휴 끊김보다 짧게."""
 
-_TARGET = Field(min_length=1, max_length=512, pattern=r"^[^\s\x00-\x1f]+$")
+_TARGET = Field(min_length=1, max_length=MAX_TARGET_CHARS, pattern=TARGET_PATTERN)
 
 
 class _Request(BaseModel):

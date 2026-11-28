@@ -1178,6 +1178,11 @@ unreachable. Memory decisions require `mode`.
 the registry about a longer credential — they refuse it like a request with no credential
 (407 / 401, #775).
 
+`target` is 1–512 characters with no whitespace (Unicode) or C0 control character (an unpaired
+surrogate is refused too) — one rule, `access.model.target_is_valid`, shared by the registry request
+models and the enforcement points. A CONNECT destination or a remote MCP `tools/call` tool name that
+breaks it is refused `400` (`VAL_002`) without asking the registry (#790).
+
 A run-scope target (`run:<run_id>:<alias>`, #608) is decided from the run record, not from a
 declaration file: it is allowed when the agent was a node of the run's graph at run start and that
 graph declared `alias` — `rw` while the run is running or draining, `ro` once it has ended. An
@@ -1563,7 +1568,7 @@ The proxy process takes:
 | `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | comma-separated targets allowed to resolve to private addresses. The private-destination rule applies only to plain `http` upstreams — an `https` upstream the operator configured gets no address check |
 
 Responses: a denied destination is `403` (`ACC_001`); no decision while the registry is unreachable
-and nothing is cached is `503` (`ACC_002`); a missing or unknown identity is `407` on CONNECT and
+and nothing is cached is `503` (`ACC_002`); a malformed CONNECT authority or destination (`400`, `VAL_002`, without asking the registry) is refused before the identity is checked; a missing or unknown identity is `407` on CONNECT and
 `401` on the provider listener. A malformed setting refuses to start (`CFG_001`), and so does the proxy
 when its registry feed or either listener ends — run it under a restart policy.
 
@@ -1592,7 +1597,7 @@ URL and presents its identity where the server credential was. For every request
 1. learns the agent from the identity and looks up **that agent's declaration** for the server's URL and
    `auth.token_env` — the request names only the server, so an agent cannot point the proxy's
    credential at another address;
-2. decides `egress` on the server's host, then `mcp_tool` on `server/tool` for every `tools/call`;
+2. refuses a `tools/call` whose `server/tool` breaks the target rule (`400`, `VAL_002`, before any decision is asked — one such call refuses the whole batch), then decides `egress` on the server's host and `mcp_tool` on `server/tool` for every `tools/call`;
 3. drops the identity, adds the credential, and connects to the address it checked.
 
 Revoking one tool refuses the next call to it and leaves the server's other tools working:
