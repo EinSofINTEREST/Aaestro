@@ -12,7 +12,7 @@ import httpx
 import pytest
 import structlog
 
-from aaestro.access.baselines import decision_target
+from aaestro.access.model import ResourceKind
 from aaestro.core.decision import Question, QuestionKind
 from aaestro.core.errors import AaestroError
 from aaestro.decision.client import DecisionClient
@@ -30,7 +30,7 @@ from tests.unit.egress.test_connect import Registry
 REGISTRY = {"AAESTRO_ACCESS_URL": "http://control-plane:8700", "AAESTRO_ACCESS_ENFORCER_TOKEN": "e"}
 KEY = "jev-operator-key"
 IDENTITY = "cred-researcher"
-TARGET = decision_target("jev")
+TARGET = "jev"  # decision 자원의 대상은 provider 이름이다 (#740)
 QUESTION = Question(name="triage.ok", kind=QuestionKind.PREDICATE, ask="It holds")
 
 
@@ -96,6 +96,7 @@ async def test_decide_through_the_proxy_swaps_the_identity_for_the_operator_key(
     assert sent.headers["authorization"] == f"Bearer {KEY}"
     assert IDENTITY not in str(sent.headers), "신원이 provider 로 새어 나갔다"
     assert registry.asked == [(IDENTITY, TARGET)]
+    assert registry.kinds == [ResourceKind.DECISION]
 
 
 async def test_an_identity_in_any_identity_header_never_reaches_the_provider():
@@ -263,7 +264,7 @@ def test_plaintext_decision_upstream_with_opt_in_and_private_listing_is_accepted
     environ = env({"jev": declared}, AAESTRO_EGRESS_PRIVATE_DESTINATIONS=private)
     [(name, upstream)] = decision_upstreams(settings(environ)).items()
     assert name == "jev" and upstream.base_url == declared["base_url"]
-    assert upstream.logical_host == TARGET
+    assert (upstream.resource, upstream.target) == (ResourceKind.DECISION, TARGET)
 
 
 def test_every_adapter_kind_has_proxy_endpoints():

@@ -494,14 +494,15 @@ async def test_a_stream_that_announced_its_timeout_no_longer_takes_steers():
     assert refused == [ErrorCode.NF_001]
 
 
-# --- 같은 task_id 가 겹쳐 돌 때 ------------------------------------------------
+# --- 같은 task_id 가 겹쳐 올 때 ------------------------------------------------
 
 
 class Overlap:
-    """같은 ``task_id`` 로 겹쳐 도는 두 실행 — 먼저 것은 tool 에서 붙잡혀 있다.
+    """같은 ``task_id`` 로 겹쳐 온 두 호출 — 먼저 것은 tool 에서 붙잡혀 있다.
 
     A2A 로 받은 태스크의 ``task_id`` 는 peer 가 정한다: 진행 중인 id 를 골라 보낼 수 있다.
-    같은 키의 ``execute`` 는 앞선 실행을 기다리므로 (#416) 겹침은 같은 키의 ``stream`` 으로 만든다.
+    같은 키의 ``execute`` · ``stream`` 은 앞선 실행에 합류하므로 (#416 · #704) 나중 호출은 돌지
+    않는다 — 접수 창구를 만들지도, 덮어쓰지도, 지우지도 않아야 한다.
     """
 
     def __init__(self) -> None:
@@ -532,34 +533,43 @@ class Overlap:
         await reached(self.entered, running)
         return running
 
-    async def second(self) -> None:
-        async for _ in self.executor.stream(make_task(input={"who": "second"})):
-            pass
+    async def second(self) -> asyncio.Task:
+        async def consume() -> list:
+            return [
+                event async for event in self.executor.stream(make_task(input={"who": "second"}))
+            ]
+
+        joined = asyncio.create_task(consume())
+        await asyncio.sleep(0)  # 합류 대기에 들어갈 기회를 준다
+        return joined
 
 
-async def test_a_later_run_with_the_same_task_id_cannot_take_over_the_steers():
-    """나중 실행이 창구를 덮어쓰면 peer 가 운영자 지시를 자기 태스크의 대화로 가로챈다."""
+async def test_a_later_stream_with_the_same_task_id_joins_without_taking_the_steers():
+    """나중 호출이 창구를 덮어쓰면 peer 가 운영자 지시를 자기 태스크의 대화로 가로챈다."""
     overlap = Overlap()
     first = await overlap.start_first()
-    overlap.tools.during["fetch"] = steering(overlap.executor, "for the first run only")
+    second = await overlap.second()
 
-    await overlap.second()
+    await overlap.executor.steer(TASK_ID, "for the first run only", by="alice")
     overlap.release.set()
     await first
+    events = await second
 
     assert overlap.first_model.requests[1][1][-1] == steer_turn("for the first run only")
-    assert all(
-        not isinstance(m, UserTurn) or m.parts[1:] == ("second",)
-        for m in overlap.second_model.requests[1][1]
-    )
+    assert overlap.second_model.requests == []
+    assert [type(event) for event in events] == [DoneEvent]
+    assert overlap.executor._steers == {}
 
 
-async def test_a_later_run_finishing_first_does_not_close_the_running_ones_queue():
-    """악의 없는 재시도도 겹친다 — 먼저 끝난 쪽이 아직 도는 실행의 창구를 지우면 안 된다."""
+async def test_a_joined_stream_leaving_does_not_close_the_running_ones_queue():
+    """합류한 쪽이 먼저 떠나도 아직 도는 실행의 창구를 지우면 안 된다."""
     overlap = Overlap()
     first = await overlap.start_first()
+    second = await overlap.second()
+    second.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await second
 
-    await overlap.second()
     await overlap.executor.steer(TASK_ID, "still running", by="alice")
     overlap.release.set()
     await first

@@ -17,7 +17,7 @@ from aaestro.catalog import Catalog
 from aaestro.core.errors import ErrorCode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from tests.fixtures.access import KNOWLEDGE, STEWARD, access_workspace
+from tests.fixtures.access import KNOWLEDGE, STEWARD, access_workspace, agent, write
 
 CONTROL = "control-token"
 ENFORCER = "enforcer-token"
@@ -323,6 +323,24 @@ async def test_an_agent_gets_a_ticket_and_the_callee_verifies_it_with_its_own_id
     assert body["decision"] == "deny", "이 작업공간에는 연결 선언이 없다 — 표는 허가가 아니다"
 
 
+async def test_the_registry_accepts_exactly_the_ticket_length_the_callee_guard_lets_through(
+    api, registry
+):
+    """피호출자 guard 의 상한 (MAX_TICKET_CHARS) 과 레지스트리의 상한이 같다 (#728)."""
+    from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS
+
+    callee = registry.issue_identity("peer", "dep-1")
+
+    async def verify(size: int) -> int:
+        response = await api.post(
+            "/v1/access/a2a/verify", json={"ticket": "x" * size}, headers=bearer(callee)
+        )
+        return response.status_code
+
+    assert await verify(MAX_TICKET_CHARS) != 400
+    assert await verify(MAX_TICKET_CHARS + 1) == 400
+
+
 @pytest.mark.parametrize(
     ("path", "body"),
     [
@@ -354,18 +372,32 @@ async def test_the_change_feed_takes_an_enforcer_token_or_a_live_agent_identity(
     assert (await api.get(url, headers=bearer(agent))).status_code == 401
 
 
-async def test_the_operator_view_shows_declarations_ceilings_and_recent_denials(registry, api):
+async def test_the_operator_view_shows_declarations_ceilings_and_recent_denials(
+    registry, api, tmp_path
+):
     """권한 화면이 한 번에 보는 것 — 기본 권한, 확장 상한, 최근 거부 (#283)."""
-    from aaestro.access.baselines import EgressBaseline
+    from aaestro.access.baselines import DecisionBaseline, EgressBaseline, ModelBaseline
     from aaestro.access.model import ResourceKind
 
-    registry.baselines = {ResourceKind.EGRESS: EgressBaseline(registry.catalog)}
+    worker = agent("worker", "research")
+    worker["spec"]["decision"] = {
+        "provider": "jev",
+        "model": "jev-1.13",
+        "sets": [{"ref": "decisionsets/triage@0.1.0", "as": "triage"}],
+    }
+    write(tmp_path / "agents" / "worker" / "manifest.yaml", worker)
+    registry.baselines = {
+        ResourceKind.EGRESS: EgressBaseline(registry.catalog),
+        ResourceKind.MODEL: ModelBaseline(registry.catalog),
+        ResourceKind.DECISION: DecisionBaseline(registry.catalog),
+    }
     registry.decide("worker", ResourceKind.EGRESS, "evil.example.com")
-    registry.decide("worker", ResourceKind.EGRESS, "api.anthropic.com")
+    registry.decide("worker", ResourceKind.MODEL, "anthropic")
 
     view = (await api.get("/v1/access/agents/worker", headers=bearer(CONTROL))).json()
 
-    assert {"kind": "egress", "target": "api.anthropic.com", "mode": None} in view["declared"]
+    assert {"kind": "model", "target": "anthropic", "mode": None} in view["declared"]
+    assert {"kind": "decision", "target": "jev", "mode": None} in view["declared"]
     assert {c["group"] for c in view["ceilings"]} == {"global", "research"}
     research = next(c for c in view["ceilings"] if c["group"] == "research")
     assert research["max_ttl_s"] == 600 and research["egress"] == ["api.search.example.com"]

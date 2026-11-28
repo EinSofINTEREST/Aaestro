@@ -264,6 +264,21 @@ async def test_a_registry_that_rejects_the_enforcement_point_gets_no_cached_allo
     assert (await decide(client)).source is DecisionSource.FRESH, "거절당한 판정이 캐시에 남았다"
 
 
+@pytest.mark.parametrize(
+    ("status", "rejected"), [(401, True), (403, True), (400, False), (422, False), (503, False)]
+)
+async def test_a_ticket_verdict_tells_a_rejected_callee_from_an_outage(
+    client, registry, status, rejected
+):
+    """자격 거절 (설정) 과 도달 불가 (장애) 는 같은 source 라도 가른다."""
+    registry.status = status
+
+    verdict = await client.verify_ticket("t")
+
+    assert verdict.source is DecisionSource.UNREACHABLE
+    assert verdict.rejected is rejected
+
+
 async def test_a_server_error_is_an_outage_and_keeps_the_cached_allow(client, registry, clock):
     await decide(client)
     registry.status = 503

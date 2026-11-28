@@ -22,6 +22,8 @@ TICKET_HEADER = "x-aaestro-a2a-ticket"
 RENEW_BEFORE_S = 30.0
 """만료 직전의 표로 부르면 피호출자에 닿을 때 만료될 수 있다 — 이만큼 남으면 새로 받는다."""
 REQUEST_TIMEOUT_S = 5.0
+MAX_TICKET_CHARS = 512
+"""레지스트리 확인 요청이 받는 표의 최대 길이 — 넘는 표는 묻기 전에 피호출자가 거른다 (#728)."""
 
 
 @dataclass

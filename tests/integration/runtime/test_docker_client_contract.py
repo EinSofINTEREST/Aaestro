@@ -417,7 +417,11 @@ async def test_reattach_accepts_an_image_volume(client, echo_image, tmp_path):
         container_id = client.create(**kwargs)
         try:
             mounts = client.hardening_of(container_id)["Mounts"]
-            assert [m["Destination"] for m in mounts if m["Type"] == "volume"] == ["/data"]
+            assert [
+                m["Destination"]
+                for m in mounts
+                if m["Type"] == "volume" and not m["Destination"].startswith("/artifacts/")
+            ] == ["/data"]
         finally:
             docker("rm", "-f", "-v", container_id, check=False)
         assert await verdict(client, tag, kwargs, spec.hardening_kwargs()) == []

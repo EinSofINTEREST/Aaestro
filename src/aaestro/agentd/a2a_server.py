@@ -233,6 +233,8 @@ def build_a2a_app(
         GuardedExecutor,
         GuardedRequestHandler,
         InboundGuard,
+        SdkRefusalCounter,
+        quiet_sdk_client_errors,
     )
     from aaestro.protocols.telemetry import A2aInboundTelemetry
 
@@ -277,6 +279,9 @@ def build_a2a_app(
         agent_card_routes=create_agent_card_routes(card),
         jsonrpc_routes=create_jsonrpc_routes(handler, rpc_url="/"),
     )
+    # SDK 가 guard 앞에서 거절한 요청도 세고, 요청마다 ERROR · traceback 을 남기지 않는다 (#724)
+    app.add_middleware(SdkRefusalCounter, guard=guard, path="/")
+    quiet_sdk_client_errors()
     log.info("a2a server ready", agent=manifest.name, port=a2a_port())
     return app
 
