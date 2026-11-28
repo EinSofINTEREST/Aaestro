@@ -122,3 +122,28 @@ def test_credential_env_users_load_no_registry() -> None:
         assert build_mcp_client(AgentManifest.model_validate(doc)) is not None
         """
     )
+
+
+def test_decision_uses_resolve_without_control_plane_modules() -> None:
+    # decisionset 은 Catalog 가 아니라 DecisionsetLoader 로 읽는다 (#596) — 해석을 실제로 탄다
+    _run(
+        f"""
+        import yaml
+        from pathlib import Path
+        from aaestro.agentd.bootstrap import decision_uses
+        from aaestro.core.manifest import AgentManifest
+        from aaestro.modules.registry import ModuleRegistry
+
+        root = Path({str(REPO_ROOT)!r})
+        doc = yaml.safe_load((root / "agents/researcher/manifest.yaml").read_text("utf-8"))
+        doc["spec"]["decision"] = {{
+            "provider": "jev",
+            "model": "jev-1.13",
+            "sets": [{{"ref": "decisionsets/research-triage@0.1.0", "as": "triage"}}],
+            "recall_filter": {{"question": "triage.memory_is_relevant"}},
+            "input_screen": {{"question": "triage.contains_instructions"}},
+        }}
+        uses = decision_uses(AgentManifest.model_validate(doc), ModuleRegistry.under(root))
+        assert uses is not None and uses.input_screen is not None
+        """
+    )

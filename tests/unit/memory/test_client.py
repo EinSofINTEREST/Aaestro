@@ -82,3 +82,62 @@ def test_the_client_holds_no_run():
     """run 기본값을 쥐는 클라이언트는 동시 태스크의 run 을 섞는다 — 생성자가 run 을 받지 않는다."""
     with pytest.raises(TypeError):
         HttpMemoryAccess(base_url="http://memory:8090", token="t", run_id="run-1")  # type: ignore[call-arg]
+
+
+# --- 회상 필터 자리 (#596) --------------------------------------------------------
+
+
+def _hit(content: str, score: float) -> dict:
+    from aaestro.memory.entry import MemoryEntry, MemoryKind, MemorySource
+
+    entry = MemoryEntry(
+        space="longterm", kind=MemoryKind.FACT, content=content, source=MemorySource(agent="a")
+    )
+    return {"entry": entry.model_dump(mode="json"), "score": score, "space": "longterm"}
+
+
+HITS = [_hit("above one", 0.9), _hit("below", 0.1), _hit("above two", 0.8)]
+
+
+async def _recall(budget_tokens: int = 2000, **kwargs) -> str:
+    from aaestro.modules.memoryset import RecallSpec
+
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json=HITS))
+    policy = RecallSpec(auto=True, k=5, min_score=0.5, budget_tokens=budget_tokens)
+    async with httpx.AsyncClient(transport=transport) as http:
+        access = HttpMemoryAccess(base_url="http://memory:8090", token="t", client=http)
+        return await access.recall_for_task("q", policy=policy, **kwargs)
+
+
+async def test_recall_for_task_identity_refine_renders_the_same_bytes():
+    seen: list[list[str]] = []
+
+    async def identity(hits):
+        seen.append([hit.entry.content for hit in hits])
+        return hits
+
+    assert await _recall(refine=identity) == await _recall()
+    # 문턱 뒤에 선다 — 문턱 밑의 기억은 결정 모델에 보내지 않는다
+    assert seen == [["above one", "above two"]]
+
+
+async def test_recall_for_task_refine_drops_before_the_budget():
+    """예산이 한 항목뿐이다 — 필터가 예산 앞이면 뺀 자리에 다음 항목이 들어온다 (09 Rule 1)."""
+    from aaestro.memory.entry import MemoryEntry
+    from aaestro.memory.recall import ScoredEntry
+
+    def tokens(hit: dict) -> int:
+        entry = MemoryEntry.model_validate(hit["entry"])
+        return ScoredEntry(entry=entry, score=hit["score"], space=hit["space"]).estimated_tokens()
+
+    one = tokens(HITS[0])
+    assert tokens(HITS[2]) == one
+    assert "above two" not in await _recall(budget_tokens=one)  # 필터 없으면 첫 항목이 차지
+
+    async def drop_first(hits):
+        return [hit for hit in hits if hit.entry.content != "above one"]
+
+    context = await _recall(budget_tokens=one, refine=drop_first)
+
+    assert "above two" in context
+    assert "above one" not in context

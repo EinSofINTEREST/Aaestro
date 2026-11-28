@@ -53,9 +53,15 @@ from aaestro.core.events import (
     ToolResultEvent,
 )
 from aaestro.core.identifiers import IdentifierProblem, identifier_problem
-from aaestro.core.markers import STEER_HEADER, TOOL_RESULT_TRUNCATED, defang
+from aaestro.core.markers import (
+    STEER_HEADER,
+    TOOL_RESULT_TRUNCATED,
+    UNTRUSTED_INSTRUCTIONS,
+    defang,
+)
 from aaestro.core.skill import SkillContext
 from aaestro.core.tools import is_mcp_tool
+from aaestro.decision.uses import filter_relevant, looks_like_instructions
 from aaestro.modules.boundary import TASK_CONTEXT
 from aaestro.observability.logging import mask_secrets
 
@@ -74,9 +80,19 @@ if TYPE_CHECKING:
     from aaestro.core.manifest import ModelConfig
     from aaestro.core.skill import ArtifactStore
     from aaestro.decision.client import DecisionClient
+    from aaestro.decision.uses import DecisionUses
+    from aaestro.memory.recall import ScoredEntry
 
-    TaskRecall = Callable[[TaskRequest], Awaitable[str]]
-    """태스크 진입 시 1회 회상해 프롬프트에 붙일 텍스트를 만드는 콜러블."""
+    RecallRefine = Callable[[Sequence[ScoredEntry]], Awaitable[Sequence[ScoredEntry]]]
+
+    class TaskRecall(Protocol):
+        """태스크 진입 시 1회 회상해 프롬프트에 붙일 텍스트를 만드는 콜러블.
+
+        ``refine`` 은 회상 필터가 있을 때만 넘긴다 — 없으면 예전과 같은 호출이다.
+        """
+
+        async def __call__(self, task: TaskRequest, *, refine: RecallRefine = ...) -> str: ...
+
 
 log = structlog.get_logger(__name__)
 
@@ -289,7 +305,8 @@ class ExecutorServices:
     없으면 그 선언을 쓸 수 없다 — 기본 체인으로 돌고 WARN 을 남긴다."""
     decision: DecisionClient | None = None
     """결정 provider 클라이언트 (#595) — 배선이라 리로드가 바꾸지 않는다 (02 Hot Reload).
-    쓰임 (회상 필터 · 입력 판별 · 도구 게이트) 은 아직 부르지 않는다 (#596 · #597)."""
+    쓰임 (회상 필터 · 입력 판별, #596) 은 ``ModuleBinding.decision_uses`` 와 둘 다 있을 때만 돈다.
+    도구 게이트는 아직이다 (#597)."""
 
 
 def _tool_error(
@@ -352,6 +369,8 @@ class ModuleBinding:
     """운영자 지시 — promptset 의 ``system`` 템플릿. 태스크 입력과 섞지 않고 따로 보낸다 (#308)."""
     degraded: tuple[str, ...] = ()
     """기동(또는 리로드) 때 뜨지 못한 optional MCP 서버 — health 가 degraded 로 보고한다."""
+    decision_uses: DecisionUses | None = None
+    """decisionset 으로 해석한 결정 모델 쓰임 — 모듈이라 리로드가 다시 만든다 (#596)."""
 
 
 class Executor:
@@ -746,8 +765,12 @@ class Executor:
         if self._services.recall is None:
             return UserTurn(parts=(head, prompt))
 
+        refine = self._recall_refine(task, binding)
         try:
-            context = await self._services.recall(task)
+            if refine is None:
+                context = await self._services.recall(task)
+            else:
+                context = await self._services.recall(task, refine=refine)
         except asyncio.CancelledError:
             raise
         except AaestroError:
@@ -760,6 +783,74 @@ class Executor:
         # 진짜 경계 안내보다 회상 기억이 앞서지 않는다 — 기억이 앞이면 기억 속 위조 안내가
         # 시스템 지시가 가리키는 경계 안내 자리를 차지한다
         return UserTurn(parts=(head, prompt, context))
+
+    def _recall_refine(self, task: TaskRequest, binding: ModuleBinding) -> RecallRefine | None:
+        """회상 필터 — provider 와 선언이 둘 다 있을 때만. 없으면 원래 경로다 (01 원칙 2)."""
+        client = self._services.decision
+        uses = binding.decision_uses
+        if client is None or uses is None or uses.recall_filter is None:
+            return None
+        bound = uses.recall_filter
+
+        async def refine(hits: Sequence[ScoredEntry]) -> Sequence[ScoredEntry]:
+            try:
+                kept = await filter_relevant(
+                    client,
+                    bound,
+                    # 회상 질의와 같은 글 — 렌더된 프롬프트가 아니라 태스크 입력이다
+                    task_text=json.dumps(task.input, ensure_ascii=False),
+                    memories=[hit.entry.content for hit in hits],
+                    task_id=task.task_id,
+                    keep_uncertain=uses.keep_uncertain,
+                )
+                return [hit for hit, keep in zip(hits, kept, strict=True) if keep]
+            except Exception as err:
+                # 결정 계층의 결함이 회상 실패 (MEM_004) 로 태스크를 끝내지 않게 — 원래 경로로
+                self._decision_use_failed(task, "recall_filter", err)
+                return hits
+
+        return refine
+
+    async def _screened(
+        self, outcome: ToolOutcome, call: ToolCall, task: TaskRequest, binding: ModuleBinding
+    ) -> ToolOutcome:
+        """입력 판별 — act 면 결과 앞에 표시 줄을 붙인다. 본문은 그대로 간다 (02 Hooks 4)."""
+        client = self._services.decision
+        uses = binding.decision_uses
+        if client is None or uses is None or uses.input_screen is None:
+            return outcome
+        try:
+            flagged = await looks_like_instructions(
+                client,
+                uses.input_screen,
+                text=outcome.content,
+                task_id=task.task_id,
+                tool=call.name,
+            )
+        except Exception as err:
+            # 도구는 이미 실행됐다 — 호출 실패로 읽히면 부수효과 도구가 다시 불린다 (Loop Rule 8)
+            self._decision_use_failed(task, "input_screen", err, tool=call.name)
+            return outcome
+        if not flagged:
+            return outcome
+        # defang 뒤에 붙인다 — 진짜 표시가 무력화되지 않게
+        return replace(outcome, content=f"{UNTRUSTED_INSTRUCTIONS}\n{outcome.content}")
+
+    def _decision_use_failed(
+        self, task: TaskRequest, use: str, err: Exception, **fields: str
+    ) -> None:
+        """결정 쓰임의 예상 못 한 예외 — 원래 경로로 간다 (01 원칙 2).
+
+        예외 문자열 · 트레이스백은 싣지 않는다 — state · 도구 결과가 섞일 수 있다. 타입 이름만.
+        """
+        log.error(
+            "decision use failed, taking the original path",
+            agent=self._agent,
+            task_id=task.task_id,
+            decision_use=use,
+            cause=type(err).__name__,
+            **fields,
+        )
 
     async def _run(self, task: TaskRequest, tally: _UsageTally) -> TaskResult:
         """공용 루프를 끝까지 돌려 결과만 취한다.
@@ -907,7 +998,7 @@ class Executor:
                 limit=MAX_TOOL_RESULT_CHARS,
             )
         self._record_tool(call.name, status=STATUS_COMPLETED)
-        return event_value, outcome
+        return event_value, await self._screened(outcome, call, task, binding)
 
     def _record_tool(self, tool: str, *, status: str) -> None:
         """tool 호출을 메트릭에 남긴다 — telemetry 미주입 시 무동작."""
