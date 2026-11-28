@@ -153,10 +153,21 @@ Service run 이 활성인데 30분간 진행이 없다.
    판정에 `valid_until` 이 있으면(근거가 부여) 그 시각까지, 없으면(근거가 선언) 기한 없이.
    지금 한 회수는 레지스트리에 다시 닿기 전까지 **반영되지 않는다**. 레지스트리가 답하면서 강제 지점을
    **거절**하는 경우(강제 지점 토큰이 틀림)는 장애가 아니다: 강제 지점은 캐시를 버리고 모두 거부한다 —
-   토큰을 고친다.
+   [AccessRegistryRejected](#accessregistryrejected) 를 본다. 답의 형태가 틀린 경우(JSON 이 아님, 필드 누락)는
+   도달 불가로 센다 — control plane 버전과 `access registry answer malformed` 로그를 확인한다.
 2. control plane 프로세스와, 알림의 `component` 와 그 사이의 네트워크를 확인한다.
 3. 회수가 급하면 해당 에이전트의 컨테이너를 멈춘다 — 레지스트리와 무관하게 동작한다.
    [access-control.md](access-control.md#레지스트리에-닿지-않을-때) 참조.
+
+### AccessRegistryRejected
+
+권한 레지스트리가 강제 지점(Memory Service, 이그레스 프록시, A2A 서버)에 401 또는 403 으로 답했다 —
+강제 지점의 자격이 거절된다. 장애가 아니라 설정 오류이므로 `aaestro_access_registry_reachable` 은 1 이다.
+
+1. 강제 지점은 캐시를 버리고 자격이 통할 때까지 모든 판정을 거부한다.
+2. 알림의 `component` 와 `access registry rejected the request` 로그를 확인한다. 강제 지점 토큰
+   (A2A 서버는 에이전트 신원)을 고치고 해당 컴포넌트를 재배포한다.
+3. 알림 구간 동안 거절이 더 세어지지 않으면 해소된다.
 
 ### AccessGrantRefusalsSpike
 

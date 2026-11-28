@@ -225,6 +225,12 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         "Whether an enforcement point can reach the access registry: 1 or 0",
     ),
     MetricSpec(
+        "aaestro_access_registry_rejections_total",
+        "counter",
+        ("component",),
+        "Registry requests refused for the enforcement point's own credential (401 or 403)",
+    ),
+    MetricSpec(
         "aaestro_access_cache_invalidations_total",
         "counter",
         ("component",),

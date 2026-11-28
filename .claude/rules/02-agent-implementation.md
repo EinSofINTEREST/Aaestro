@@ -569,7 +569,8 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    감사 단서로만 쓰고, 로그 줄을 위조하지 못하게 제어문자·개행은 `VAL_002` 로 거절한다.
    거절된 steer 도 control plane 이 남긴다
 8. **경로**: 운영자 → control plane `POST /v1/runs/{run_id}/steer` → runtime 이 그 태스크를
-   **받은** 레플리카의 Control API 로 전달한다. Control API 는 runtime 만 닿는다 (Network) —
+   **받은** 레플리카의 Control API 로 전달한다. direct 스트림 태스크도 같다 — `direct-` run id 는 run
+   저장소를 보기 전에 진행 중 direct 태스크 표로 가고, 노드가 없으므로 `node` 를 지정하면 `NF_001` 이다. Control API 는 runtime 만 닿는다 (Network) —
    A2A 포트에는 steer 가 없다. peer 가 진행 중인 `task_id` 로 태스크를 보내도 접수 창구는
    먼저 시작한 실행의 것이라(6) 운영자 지시를 가로채지 못한다. runtime 은 에이전트가 쓴 거절
    본문을 그대로 올리지 않는다 — `NF_001` · `VAL_002` 만 구분하고 나머지 필드는 runtime 이
@@ -664,6 +665,16 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
 
 1. **동일 계약**: direct 태스크도 TaskRequest — `node_id=None`,
    `run_id` 는 runtime 이 발급한 `direct-` prefix 의 ad-hoc id
+   - 경로는 control plane `POST /v1/agents/{name}/invoke` · `/stream` 이다 (#396, `runtime/direct.py`
+     `DirectDispatcher`). 본문은 `input` 과 `config` 의 `timeout_s` · `max_turns` · `locale` 뿐 — 그 밖의
+     키 (`task_id` · `run_id` · `trace` · 모델 등) 는 `VAL_002`. 운영자 토큰만 닿는다
+   - `run_id` (`direct-<hex>`) 와 `task_id` (UUID) 는 runtime 이 발급하고, `trace.graph` 는 `None` 이다 —
+     에이전트 메트릭은 `"direct"` 로 센다. 배포되지 않은 에이전트는 `NF_001`, 준비된 레플리카가 없으면 `RT_009`
+   - run 저장소 · checkpointer 에 기록하지 않는다 (Rule 3). control plane 의 `max_concurrent_runs` 에도 세지 않는다
+   - 실행 중 steer 는 `/stream` 이 본문보다 먼저 응답 헤더 `x-aaestro-run` · `x-aaestro-task` 로 알린 run id 로
+     한다 — 동기 `/invoke` 의 호출자는 응답 전에 id 를 모른다
+   - 진행 중 direct 태스크의 추적 (run id → 받은 레플리카) 은 control plane 프로세스 메모리다 — 끝나면
+     지우고, control plane 재시작 뒤나 다른 인스턴스에서는 그 id 의 steer 가 `NF_001` 이다
 2. **템플릿 선택**: `node_id` 가 없으므로 promptset 의 `default` 템플릿 사용
    ([04-module-system.md](04-module-system.md) 호환성 규칙)
 3. **Graph State 불간섭**: direct 태스크는 어떤 graph run 의 state 도 읽거나 쓰지 않는다

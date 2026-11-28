@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,7 @@ from aaestro.agentd.a2a_server import (
     build_a2a_app,
     parse_edges,
 )
+from aaestro.core.errors import ErrorCode
 from aaestro.core.manifest import AgentManifest
 from aaestro.protocols.a2a.allowlist import Edge
 
@@ -476,8 +478,6 @@ async def _raw(app, body: bytes, headers: dict | None = None):
 
 
 def _rpc(method: str, params: object) -> bytes:
-    import json
-
     return json.dumps(
         {"jsonrpc": "2.0", "id": "probe", "method": method, "params": params}
     ).encode()
@@ -605,6 +605,179 @@ async def test_guard_refusal_is_not_counted_twice(injected):
         if sample.name.endswith("_total")
     ]
     assert samples == [("unsupported", 1.0)]
+
+
+# --- 거절 응답 · 로그에 확인되지 않은 호출자 이름 · 본문 상한 (#744) ---------------------
+
+FORGED = "FORGED-caller-name"
+"""헤더가 주장하는 호출자 이름 — 확인되지 않은 값이라 응답 · 로그 어디에도 실리면 안 된다."""
+
+
+@pytest.mark.parametrize("mode", ["injected", "registry_mode"])
+@pytest.mark.parametrize("method", ["SendMessage", "SendStreamingMessage"])
+async def test_a_refused_send_carries_no_claimed_caller_and_logs_no_error(
+    mode, method, request, caplog
+):
+    """자격 없는 send 는 요청마다 ERROR 를 남기지 않고, 헤더의 이름을 응답 · 로그에 싣지 않는다."""
+    import logging
+
+    from structlog.testing import capture_logs
+
+    request.getfixturevalue(mode)
+    app = build_a2a_app(manifest("planner"), invoke)
+
+    with caplog.at_level(logging.DEBUG), capture_logs() as logs:
+        answer = await _post(app, method, _new_task(), {"x-aaestro-a2a-caller": FORGED})
+
+    assert f"a2a:{ErrorCode.A2A_004}" in answer.json()["error"]["message"]
+    assert FORGED not in answer.text
+    assert [
+        r for r in caplog.records if r.name.startswith("a2a.") and r.levelno >= logging.WARNING
+    ] == []
+    assert FORGED not in "".join(r.getMessage() for r in caplog.records)
+    assert FORGED not in str(logs)
+
+
+async def test_a_refused_send_still_tells_the_caller_why(registry_mode):
+    """메시지에서 이름을 뺐어도 호출자는 코드로 거부 (A2A_004) 와 판정 불가 (ACC_002) 를 가른다."""
+    from a2a.utils.errors import A2AError
+
+    from aaestro.access.client import DecisionSource, Verdict
+    from aaestro.protocols.a2a.sdk import SdkPeerTransport
+    from aaestro.protocols.a2a.tickets import TICKET_HEADER
+
+    class Unreachable:
+        async def verify_ticket(self, ticket):
+            return Verdict(None, False, "unreachable", DecisionSource.UNREACHABLE, False)
+
+    app = build_a2a_app(manifest("planner"), invoke)
+    caller = SdkPeerTransport(agent="researcher", addresses={"planner": "http://planner.test"})
+
+    denied = await _ask(app, "SendStreamingMessage", _new_task())
+    app.state.guard.verifier = Unreachable()
+    undecided = await _ask(app, "SendStreamingMessage", _new_task(), {TICKET_HEADER: "t"})
+
+    codes = [
+        caller._refusal("planner", A2AError(message=answer["error"]["message"])).code
+        for answer in (denied, undecided)
+    ]
+    assert codes == [ErrorCode.A2A_004, ErrorCode.ACC_002]
+
+
+def _refusals(metrics, reason: str) -> float | None:
+    return metrics.registry.get_sample_value(
+        "aaestro_a2a_refusals_total", {"callee": "planner", "reason": reason}
+    )
+
+
+async def test_an_oversized_body_is_refused_as_malformed(injected):
+    """상한을 넘는 본문은 SDK 에 닿지 않고 -32600 으로 거절된다 — ``malformed`` 로 센다."""
+    from aaestro.observability.metrics import Metrics
+    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
+
+    metrics = Metrics()
+    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+
+    answer = await _raw(app, b" " * (MAX_BODY_BYTES + 1))
+
+    assert answer.json()["error"]["code"] == -32600
+    assert answer.headers["connection"] == "close"
+    assert _refusals(metrics, "malformed") == 1.0
+
+
+def _counter(metrics, downstream):
+    from aaestro.protocols.a2a.server import SdkRefusalCounter
+
+    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    return SdkRefusalCounter(downstream, guard=app.state.guard)
+
+
+async def _unreached(scope, receive, send):  # pragma: no cover - 닿으면 실패
+    raise AssertionError("an oversized body must not reach the SDK")
+
+
+async def test_a_declared_oversized_body_is_refused_before_reading(injected):
+    """``Content-Length`` 가 상한을 넘으면 본문을 한 바이트도 읽지 않는다."""
+    from aaestro.observability.metrics import Metrics
+    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
+
+    metrics, sent = Metrics(), []
+
+    async def receive():  # pragma: no cover - 닿으면 실패
+        raise AssertionError("the body must not be read")
+
+    async def send(message):
+        sent.append(message)
+
+    declared = str(MAX_BODY_BYTES + 1).encode()
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/",
+        "headers": [(b"content-length", declared)],
+    }
+    await _counter(metrics, _unreached)(scope, receive, send)
+
+    assert json.loads(sent[-1]["body"])["error"]["code"] == -32600
+    assert (b"connection", b"close") in sent[0]["headers"]
+    assert _refusals(metrics, "malformed") == 1.0
+
+
+async def test_a_chunked_oversized_body_is_refused_once_it_passes_the_limit(injected):
+    """길이를 선언하지 않은 본문은 누적이 상한을 넘는 순간 멈춘다 — 남은 청크는 읽지 않는다."""
+    from aaestro.observability.metrics import Metrics
+    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
+
+    metrics, sent = Metrics(), []
+    half = b" " * (MAX_BODY_BYTES // 2 + 1)
+    chunks = iter([half, half, b"never read"])
+    read = 0
+
+    async def receive():
+        nonlocal read
+        read += 1
+        return {"type": "http.request", "body": next(chunks), "more_body": True}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "method": "POST", "path": "/", "headers": []}
+    await _counter(metrics, _unreached)(scope, receive, send)
+
+    assert read == 2
+    assert json.loads(sent[-1]["body"])["error"]["code"] == -32600
+    assert (b"connection", b"close") in sent[0]["headers"]
+    assert _refusals(metrics, "malformed") == 1.0
+
+
+async def test_a_body_at_the_limit_reaches_the_sdk(injected):
+    """상한과 같은 본문은 거절하지 않는다 — 경계는 '넘으면' 이다."""
+    from aaestro.observability.metrics import Metrics
+    from aaestro.protocols.a2a.server import MAX_BODY_BYTES
+
+    metrics, reached = Metrics(), []
+    body = b"{}" + b" " * (MAX_BODY_BYTES - 2)
+
+    async def downstream(scope, receive, send):
+        reached.append((await receive())["body"])
+
+    async def receive():
+        return {"type": "http.request", "body": body, "more_body": False}
+
+    async def send(message):  # pragma: no cover - downstream 이 답하지 않는다
+        raise AssertionError("nothing is answered before the SDK")
+
+    declared = str(len(body)).encode()
+    scope = {
+        "type": "http",
+        "method": "POST",
+        "path": "/",
+        "headers": [(b"content-length", declared)],
+    }
+    await _counter(metrics, downstream)(scope, receive, send)
+
+    assert reached == [body]
+    assert _refusals(metrics, "malformed") is None
 
 
 # --- 두 카드의 광고 (#420) --------------------------------------------------------

@@ -18,7 +18,7 @@ It reads `configs/{AAESTRO_ENV}.yaml`. Which surfaces open depends on that file:
 |---|---|
 | Runs (read, drain) | always |
 | Catalog, authoring | always — `registry.roots` resolves against `AAESTRO_REPO_ROOT` |
-| Deployments, run submission, resume, steer | `orchestrator.deployment_store` is set |
+| Deployments, run submission, resume, steer, direct requests | `orchestrator.deployment_store` is set — otherwise the direct request routes are absent (`404`) |
 | Build materials | `orchestrator.material_store` is set — otherwise the routes answer `400` (`CFG_001`) |
 | Image builds, and the deploy gate on custom agents | `orchestrator.material_store` **and** `orchestrator.build_store` are set — otherwise the image routes are absent (`404`) |
 | Access registry | `orchestrator.access_store` is set — otherwise the routes are absent (`404`) |
@@ -837,6 +837,18 @@ Refusals:
 | `400` | `VAL_002` | The body is malformed or has an unknown key; `text` is empty or longer than 4000 characters; `by` is an empty string, longer than 200 characters, or contains control characters or a line break; 8 instructions are already waiting on that task; several nodes are running and `node` was omitted (`running` in the details lists them); or the node has more than one task in flight, which a node name cannot tell apart (`task_ids` lists them). |
 | `501` | legacy shape ([Errors](#errors)) | This control plane does not drive the run (see resume above), or the agent's executor does not support steering — a custom `spec.entrypoint` that does not implement it. Never answered as `200`. |
 
+**Direct tasks.** A `direct-` run id (from the `x-aaestro-run` header of a [direct
+stream](#direct-requests)) is steered the same way. The run store is checked first: a graph run
+recorded there (graph run submissions accept caller-chosen ids, including `direct-…` ones) is
+steered as a graph run. Only an id with no run record is looked up among the direct tasks this
+control plane process has in flight, and the instruction goes to the replica that took the task.
+`node` is always `null` in the answer; naming a `node` is `404` (`NF_001`) because a direct task has
+no node. A finished or unknown `direct-` id is `404` (`NF_001`) as well, and so is a direct task
+started through another control plane instance or before a restart (the table lives in process
+memory). If the run store cannot be read, a `direct-` id is not handed to the direct table either —
+it fails with the store's error (`STOR_003`), because the control plane cannot tell whether it is a
+graph run (fail closed).
+
 What cannot be steered: only the LLM tool loop has turn boundaries, and a task an agent
 delegated to a peer over A2A is not addressable from here — steer the node that delegated.
 Refused instructions are logged by the control plane too (`run steer refused`), with who tried. The instruction text is not written to logs (only its length); the `steer` event
@@ -845,6 +857,75 @@ on the task stream carries it.
 ### Tool results on the task stream
 
 A `tool_result` event carries the tool's result converted to JSON the same way the model reads it (a string stays a string; other values go through one JSON serialization, with anything that is not a JSON type written as its `str()`). An MCP result keeps its `{"content", "is_error"}` shape so a consumer can see a tool-reported error. Numbers JSON cannot carry (`NaN`, `±inf`) are `null` in the event while the model's text keeps them. A result over `MAX_TOOL_RESULT_CHARS` (20000 characters) is cut: its event value is then the neutralized, cut string (with the `(truncated: …)` suffix), not the original object; an MCP result keeps `{"content": <that string>, "is_error"}`. Results under the limit keep their original value. If an event still cannot be serialized, the stream does not break: the event is replaced by kind: a `tool_result` is sent with no `result` and an `error` (`MCP_003` for an MCP tool, otherwise `SKILL_001`; `tool result not serializable: <tool>`); a `tool_call` is sent with empty `arguments`; a `done` or `error` is replaced by one `error` event (`INTERNAL_001`) that ends the stream; any other event (such as `token` or `steer`) is skipped with a `WARN`. Only the terminal replacement reports a failure, so a stream never says the task failed and then keeps going.
+
+## Direct requests
+
+Any deployed agent also takes a single task outside every graph run — one question, or one
+streamed conversation turn (02 Direct Requests). The control plane issues the ids, picks a ready
+replica and calls that agent's Control API. Nothing is written to the run store or a
+checkpointer: a direct task reads and writes no graph run's state, and does not count against
+`orchestrator.max_concurrent_runs`. It shares the agent's own task slots
+(`max_concurrent_tasks`) with graph tasks.
+
+### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"input": {"query": "What changed in 2024?"}, "config": {"max_turns": 5}}' \
+  http://127.0.0.1:8700/v1/agents/researcher/invoke
+```
+
+| Field | |
+|---|---|
+| `input` | The task input — the variables of the agent's `default` template. Required. |
+| `config.timeout_s` | Task timeout in seconds, a positive number. Defaults to 300. |
+| `config.max_turns` | Turn limit, a positive integer. Defaults to 20. |
+| `config.locale` | Promptset locale. |
+
+Any other key — `task_id`, `run_id`, `node_id`, `trace`, `caller`, a model or tool timeout — is
+`400` (`VAL_002`). The agent receives a task whose `run_id` is `direct-<hex>`, whose `task_id` is
+a fresh UUID, with `node_id` `null` (so the promptset's `default` template renders) and no graph in
+its trace (agent metrics label it `graph="direct"`). The agent's own failures — a missing
+`default` template, a model error — come back as a `failed` result, not as an HTTP error.
+
+`invoke` answers `200` when the task ends, with the task result plus the issued ids:
+
+```json
+{"run_id": "direct-5f0c…", "agent": "researcher", "task_id": "…", "status": "completed",
+ "output": {"…": "…"}, "usage": {"input_tokens": 812, "output_tokens": 140}, "error": null,
+ "completed_at": "…"}
+```
+
+`stream` answers `200` with `text/event-stream` — the agent's task events relayed one per
+`data: <json>` frame, with `task_id` set to the issued one. The ids arrive **before** the body, in
+the response headers `x-aaestro-run` and `x-aaestro-task`; use the run id to
+[steer](#post-v1runsrun_idsteer) the task while it runs. A synchronous `invoke` cannot be steered
+mid-flight — its caller learns the ids only from the answer. A failure after the headers went out
+(the agent refused or became unreachable) ends the stream with one `error` event carrying the
+error payload; it is not a status code. The stream always ends with exactly one terminal event
+(`done` or `error`): nothing the agent sends after its first terminal event is relayed, and an agent
+event outside the contract (an unparseable frame, an unknown event type) or an agent stream that
+stops without a terminal event ends it with one `error` event (`RT_002`). For an event outside the
+contract, `details.cause` names only the exception kind — never the agent's text; for a stream that
+stopped without a terminal event, `details` is empty. An `invoke` answer outside the `TaskResult`
+contract is the same `RT_002` with `details.cause`, as an HTTP error. A failure while closing the
+connection to the agent does not change a result already received — it is logged as a `WARN`
+(`direct task upstream close failed`). A client that disconnects ends the relay and closes the
+connection to the agent.
+
+Refusals:
+
+| Status | Code | When |
+|---|---|---|
+| `400` | `VAL_002` | The body is malformed or has an unknown key, a `config` value is out of range, or `name` is not a valid agent name. |
+| `404` | `NF_001` | The agent is not deployed here (unknown to the catalog, or not part of any deployment). |
+| `503` | `RT_009` | The agent is deployed but no replica is ready (retryable). |
+| per [Errors](#errors) | `RT_002` · `NET_*` | `invoke` only: the agent's Control API refused or could not be reached. On `stream` this is the closing `error` event. |
+
+Only the operator token reaches these routes — not an agent identity, not the enforcement point
+token. There is no cancel route for direct tasks yet, and no CLI equivalent. The control plane logs
+`direct task completed` with `graph="direct"`, `run_id`, `task_id`, `agent`, `status`, the token
+counts and `duration_ms` — never the input or output.
 
 ## Access registry
 
@@ -1630,6 +1711,16 @@ With or without a registry, an agent's A2A port answers two things only: the age
 - **Only new tasks are taken.** `SendMessage` and `SendStreamingMessage` are the only requests
   served, and the caller is checked before a task is created — a request without a valid token or
   ticket costs the callee no task and never reaches the agent.
+  A refused send is answered with `-32004` and a fixed message that carries only the code and the
+  callee — `[a2a:A2A_004] a2a call not admitted by planner`, or `[network:ACC_002] …` when the
+  registry could not be reached. The caller name in the request headers is an unverified claim, so
+  it appears in neither the answer nor the logs, and the refusal is not logged at ERROR — except `misconfigured`, where the registry rejected the
+  callee's own credential, which needs an operator and stays at ERROR (#744).
+- **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`). The cap is checked before the caller
+  is: a larger declared `Content-Length` is refused without reading the body, and a body without one
+  is refused as soon as what was read passes the cap. The answer is `-32600` ("request body too
+  large"), counted as `malformed`, and it closes the connection (`connection: close`) since the body
+  was not read to the end (#744).
 - **Tasks cannot be read back or cancelled.** `GetTask`, `ListTasks`, `SubscribeToTask`,
   `CancelTask`, the push-notification config requests and `GetExtendedAgentCard` are refused with
   "This operation is not supported" (`-32004`). The answer is the same for every caller and for
@@ -1642,7 +1733,7 @@ With or without a registry, an agent's A2A port answers two things only: the age
   `max_concurrent_tasks` like a Control API task, and a draining agent does not start it. A task
   refused before it started — its deadline passed while waiting for a slot (`TO_001`), or the agent
   is draining (`RT_005`) — carries `details.started: false`, and the caller gets it as `A2A_001`
-  (retryable). A response that ends without a terminal task state is also `A2A_003` — whether the task started is unknown. A failure after the task started stays `A2A_003`, even when the callee marked it
+  (retryable). A failure after the task was sent is `A2A_003` (not retryable, counted by the circuit breaker) — whether the task started is unknown: a response that ends without a terminal task state, a call timeout, a connection cut mid-stream, an unparseable stream frame. Only a failure before the task was sent (the connection or the AgentCard could not be made) is `A2A_002` (retryable). A failure after the task started stays `A2A_003`, even when the callee marked it
   retryable: it may have had side effects. While a task waits on a peer it gives its slot back, so a
   delegation that calls back into the same agent does not deadlock.
 - **A message cannot be addressed to an existing task.** A send that names a `taskId` is refused

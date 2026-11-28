@@ -282,7 +282,7 @@ async def test_a_delegated_task_stops_when_the_caller_gives_up():
     assert peer.running is not None
     result = await asyncio.wait_for(asyncio.shield(peer.running), timeout=2)
 
-    assert caught.value.code == ErrorCode.A2A_002
+    assert caught.value.code == ErrorCode.A2A_003
     assert result.error is not None and result.error.code == ErrorCode.TO_001
     assert model.turns == 1
 

@@ -6,8 +6,9 @@
 1. **캐시 + 변경 알림**: 판정은 캐시하고, 변경 알림(긴 폴링)이 새 버전을 알리면 전부 버린다.
    알림이 끊겼지만 레지스트리에 닿는 동안에는 ``recheck_s`` 가 지난 판정을 다시 묻는다
 2. **레지스트리에 닿지 않으면**: 캐시에 없는 판정은 거부. 캐시된 판정은 알림이 끊겨도 그대로 쓴다.
-   "닿지 않음" 은 전송 실패·시간 초과·5xx 뿐이다 — 레지스트리가 **거절**하면(4xx, 잘못된 응답)
-   캐시도 버리고 거부한다. 강제 지점 토큰이 틀린 설정을 장애로 보고 옛 허용을 계속 쓰면 안 된다
+   "닿지 않음" 은 전송 실패·시간 초과·5xx 와 형태가 틀린 200 이다 — 레지스트리가 **거절**하면(4xx)
+   캐시도 버리고 거부한다. 강제 지점 토큰이 틀린 설정을 장애로 보고 옛 허용을 계속 쓰면 안 된다.
+   그중 401 · 403 (자격 거절) 만 ``aaestro_access_registry_rejections_total`` 로 센다
 3. **만료는 자기 시계로**: 판정의 ``valid_until`` 이 지나면 캐시를 쓰지 않는다 — 부여의 만료는
    레지스트리 없이도 알 수 있으므로 장애 중에도 지킨다
 """
@@ -16,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import math
 import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -83,18 +85,90 @@ class _UnreachableError(Exception):
 
 
 class _RejectedError(Exception):
-    """레지스트리가 답했지만 판정을 주지 않았다 — 설정·인증 문제다. 캐시로 버티지 않는다."""
+    """레지스트리가 강제 지점의 자격을 거절했다 (401 · 403) — 설정 문제다. 캐시로 버티지 않는다."""
+
+
+class _RefusedError(Exception):
+    """레지스트리가 요청을 거절했다 (그 밖의 4xx) — 판정은 거부, 자격 거절로 세지 않는다."""
+
+
+class _MalformedAnswerError(Exception):
+    """200 이지만 형태가 틀렸다 (JSON 아님 · 객체 아님 · 필드 누락 · 타입 · 비유한 수)."""
 
 
 _CREDENTIAL_REFUSED = frozenset({401, 403})
 
 
 def _classify(err: Exception) -> type[Exception]:
+    if isinstance(err, _MalformedAnswerError):
+        return _MalformedAnswerError
     if isinstance(err, httpx.TransportError):
         return _UnreachableError
-    if isinstance(err, httpx.HTTPStatusError) and err.response.status_code >= 500:
-        return _UnreachableError
-    return _RejectedError
+    if isinstance(err, httpx.HTTPStatusError):
+        code = err.response.status_code
+        if code >= 500:
+            return _UnreachableError
+        return _RejectedError if code in _CREDENTIAL_REFUSED else _RefusedError
+    return _RefusedError
+
+
+def _need(body: dict[str, Any], key: str) -> Any:
+    if key not in body:
+        raise _MalformedAnswerError(key)
+    return body[key]
+
+
+def _json(response: httpx.Response) -> dict[str, Any]:
+    try:
+        found = response.json()
+    except ValueError as err:
+        raise _MalformedAnswerError("not json") from err
+    if not isinstance(found, dict):
+        raise _MalformedAnswerError("not an object")
+    return found
+
+
+def _finite(value: Any) -> float:
+    # json.loads 는 NaN · Infinity · 1e400 · 아주 큰 정수를 받는다 — 만료가 안 오거나 변환이 터진다
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise _MalformedAnswerError("number")
+    try:
+        number = float(value)
+    except OverflowError as err:
+        raise _MalformedAnswerError("number") from err
+    if not math.isfinite(number):
+        raise _MalformedAnswerError("number")
+    return number
+
+
+def _version(body: dict[str, Any]) -> int:
+    version = _need(body, "version")
+    if isinstance(version, int) and not isinstance(version, bool):
+        if abs(version) >= 2**63:  # 정수는 float 로 바꾸지 않는다 — 상한만 본다
+            raise _MalformedAnswerError("version")
+        return version
+    number = _finite(version)
+    if number != int(number):
+        raise _MalformedAnswerError("version")
+    return int(number)
+
+
+def _agent(body: dict[str, Any]) -> str | None:
+    agent = _need(body, "agent")
+    if not (agent is None or isinstance(agent, str)):
+        raise _MalformedAnswerError("agent")
+    return agent
+
+
+def _answer(body: dict[str, Any]) -> tuple[tuple[Any, bool, str], int, float | None]:
+    """결정 응답의 형태를 확인한다 — 어긋나면 ``_MalformedAnswerError``."""
+    decided_by = _need(body, "decided_by")
+    if not isinstance(decided_by, str):
+        raise _MalformedAnswerError("decided_by")
+    until = body.get("valid_until")
+    valid_until = None if until is None else _finite(until)
+    answer = (_agent(body), _need(body, "decision") == "allow", decided_by)
+    return answer, _version(body), valid_until
 
 
 @dataclass
@@ -139,7 +213,7 @@ class AccessClient:
 
         async def fetch() -> tuple[Any, int, float | None]:
             body = await self._post("/v1/access/identities", {"credential": credential})
-            return body["agent"], int(body["version"]), None
+            return _agent(body), _version(body), None
 
         agent, source = await self._cached(
             (self._identities, self._identities_denied),
@@ -165,8 +239,7 @@ class AccessClient:
                     **({"mode": mode.value} if mode else {}),
                 },
             )
-            answer = (body["agent"], body["decision"] == "allow", body["decided_by"])
-            return answer, int(body["version"]), body.get("valid_until")
+            return _answer(body)
 
         answer, source = await self._cached(
             (self._decisions, self._decisions_denied),
@@ -202,8 +275,11 @@ class AccessClient:
 
         async def fetch() -> tuple[Any, int, float | None]:
             body = await self._post("/v1/access/runs", {"credential": credential, "run_id": run_id})
-            spaces = {str(alias): str(ref) for alias, ref in dict(body["spaces"]).items()}
-            return (body["node"] is True, spaces), int(body["version"]), None
+            raw = _need(body, "spaces")
+            if not isinstance(raw, dict):
+                raise _MalformedAnswerError("spaces")
+            spaces = {str(alias): str(ref) for alias, ref in raw.items()}
+            return (_need(body, "node") is True, spaces), _version(body), None
 
         answer, source = await self._cached(
             (self._runs, self._runs_denied),
@@ -232,8 +308,7 @@ class AccessClient:
                     and cause.response.status_code in _CREDENTIAL_REFUSED
                 )
                 raise
-            answer = (body["agent"], body["decision"] == "allow", body["decided_by"])
-            return answer, int(body["version"]), body.get("valid_until")
+            return _answer(body)
 
         # 호출자가 표를 만료 직전까지 재사용하므로 적중이 많다 — 판정 캐시를 공유한다
         answer, source = await self._cached(
@@ -263,16 +338,28 @@ class AccessClient:
                     timeout=self.feed_wait_s + REQUEST_TIMEOUT_S,
                 )
                 response.raise_for_status()
-                version = int(response.json()["version"])
-            except (httpx.HTTPError, ValueError, KeyError) as err:
-                if _classify(err) is _RejectedError:
+                version = _version(_json(response))
+            except (httpx.HTTPError, _MalformedAnswerError) as err:
+                kind = _classify(err)
+                if kind in (_RejectedError, _RefusedError):
                     # 거절당한 강제 지점이 쥔 캐시는 믿을 근거가 없다
                     log.error("access change feed rejected", component=self.component, exc_info=err)
                     self._drop_cache()
-                elif self._feed_alive:
-                    log.warning("access change feed lost", component=self.component, exc_info=err)
+                    if kind is _RejectedError:
+                        self._rejected()
+                else:
+                    if kind is _MalformedAnswerError:
+                        log.error(
+                            "access registry answer malformed",
+                            component=self.component,
+                            exc_info=err,
+                        )
+                    if self._feed_alive:
+                        log.warning(
+                            "access change feed lost", component=self.component, exc_info=err
+                        )
+                    self._reachable(False)
                 self._feed_alive = False
-                self._reachable(False)
                 await self.sleep(self.recheck_s)
                 continue
             if not self._feed_alive:
@@ -309,7 +396,11 @@ class AccessClient:
             return entry.value, DecisionSource.CACHE
         try:
             value, version, valid_until = await fetch()
-        except _UnreachableError:
+        except (_UnreachableError, _MalformedAnswerError) as err:
+            if isinstance(err, _MalformedAnswerError):
+                log.error(
+                    "access registry answer malformed", component=self.component, exc_info=err
+                )
             self._reachable(False)
             # fetch 를 기다리는 동안 축출 · 무효화가 그 항목을 지웠으면 캐시에 없는 판정이다 —
             # 되살리지도 쓰지도 않는다 (무효화된 낡은 허용을 장애 중에 쓰면 회수가 뒤집힌다)
@@ -318,8 +409,9 @@ class AccessClient:
                 home[key] = home.pop(key)
                 return entry.value, DecisionSource.CACHE
             return None, DecisionSource.UNREACHABLE
-        except _RejectedError:
-            self._reachable(False)
+        except (_RejectedError, _RefusedError) as err:
+            if isinstance(err, _RejectedError):
+                self._rejected()
             for cache in caches:
                 cache.pop(key, None)
             return None, DecisionSource.UNREACHABLE
@@ -365,17 +457,22 @@ class AccessClient:
         try:
             response = await self._client().post(path, json=body, headers=self._headers())
             response.raise_for_status()
-            found: dict[str, Any] = response.json()
-        except (httpx.HTTPError, ValueError) as err:
+            return _json(response)
+        except (httpx.HTTPError, _MalformedAnswerError) as err:
             kind = _classify(err)
             if kind is _RejectedError:
                 log.error(
                     "access registry rejected the request", component=self.component, exc_info=err
                 )
-            else:
+            elif kind is _RefusedError:
+                log.warning(
+                    "access registry refused the request",
+                    component=self.component,
+                    status_code=getattr(getattr(err, "response", None), "status_code", None),
+                )
+            elif kind is _UnreachableError:
                 log.warning("access registry unreachable", component=self.component, exc_info=err)
             raise kind from err
-        return found
 
     def _client(self) -> httpx.AsyncClient:
         if self.http is None:
@@ -390,6 +487,14 @@ class AccessClient:
             self.metrics.gauge("aaestro_access_registry_reachable").labels(
                 component=self.component
             ).set(1 if reachable else 0)
+
+    def _rejected(self) -> None:
+        # 레지스트리는 답했다 — 자격이 거절된 설정 오류라 도달 불가 알림이 아니라 별도 신호다
+        self._reachable(True)
+        if self.metrics is not None:
+            self.metrics.counter("aaestro_access_registry_rejections_total").labels(
+                component=self.component
+            ).inc()
 
     def _count(self, kind: ResourceKind, verdict: Verdict) -> None:
         # fresh 는 레지스트리가 센다 — 여기서도 세면 두 번이다

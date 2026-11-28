@@ -144,14 +144,16 @@ async def test_unreachable_peer_is_retryable_a2a_002():
     assert exc_info.value.retryable is True
 
 
-async def test_submission_failure_is_a2a_001():
+async def test_unclassified_transport_failure_is_a2a_003_cutoff_not_retryable():
+    """전송 뒤일 수 있는 실패 (SSE 프레임 해석 등) 는 재시도하지 않고 breaker 가 센다 (#745)."""
     client = make_client(FakePeer(error=ValueError("bad payload")))
 
     with pytest.raises(AaestroError) as exc_info:
         await client.call("planner", make_task())
 
-    assert exc_info.value.code == "A2A_001"
-    assert exc_info.value.retryable is True
+    assert exc_info.value.code == "A2A_003"
+    assert exc_info.value.retryable is False
+    assert exc_info.value.details["cutoff"] is True
 
 
 async def test_peer_failure_is_a2a_003():
@@ -207,7 +209,7 @@ async def test_peer_failure_carries_the_peer_reason_as_its_cause():
     assert str(exc_info.value.__cause__) == "VAL_002: request must name a goal"
 
 
-async def test_call_timeout_reports_unreachable():
+async def test_call_timeout_is_a2a_003_cutoff_not_retryable():
     import asyncio
 
     class Slow:
@@ -220,7 +222,9 @@ async def test_call_timeout_reports_unreachable():
     with pytest.raises(AaestroError) as exc_info:
         await client.call("planner", make_task())
 
-    assert exc_info.value.code == "A2A_002"
+    assert exc_info.value.code == "A2A_003"
+    assert exc_info.value.retryable is False
+    assert exc_info.value.details["cutoff"] is True
 
 
 async def test_circuit_opens_after_repeated_peer_failures():
