@@ -17,7 +17,7 @@ python -m aaestro.orchestrator
 |---|---|
 | Run 조회·drain | 항상 |
 | 카탈로그·저작 | 항상 — `registry.roots` 는 `AAESTRO_REPO_ROOT` 기준으로 해석된다 |
-| 배포·run 제출·재개·steer | `orchestrator.deployment_store` 가 설정된 경우 |
+| 배포·run 제출·재개·steer·direct 요청 | `orchestrator.deployment_store` 가 설정된 경우 — 아니면 direct 요청 라우트가 없다 (`404`) |
 | 빌드 재료 | `orchestrator.material_store` 가 설정된 경우 — 아니면 라우트가 `400` (`CFG_001`) 로 답한다 |
 | 이미지 빌드, 커스텀 에이전트의 배포 게이트 | `orchestrator.material_store` **와** `orchestrator.build_store` 가 모두 설정된 경우 — 아니면 이미지 라우트가 없다 (`404`) |
 | 권한 레지스트리 | `orchestrator.access_store` 가 설정된 경우 — 아니면 라우트가 없다 (`404`) |
@@ -768,6 +768,17 @@ run 의 결과를 확인하고, 방향이 중요했다면 다시 제출한다. �
 | `400` | `VAL_002` | 본문이 형식에 맞지 않거나 모르는 키가 있다. `text` 가 비었거나 4000자를 넘는다. `by` 가 빈 문자열이거나 200자를 넘거나 제어문자·개행을 담았다. 그 태스크에 이미 8건이 대기 중이다. 여러 노드가 실행 중인데 `node` 를 생략했다 (details 의 `running` 에 목록). 그 노드에 진행 중인 태스크가 둘 이상이라 노드 이름으로 가를 수 없다 (`task_ids` 에 목록). |
 | `501` | 레거시 모양 ([에러](#에러)) | 이 control plane 이 그 run 을 구동하지 않거나 (위 resume 참고), 에이전트의 실행기가 steer 를 지원하지 않는다 — 구현하지 않은 커스텀 `spec.entrypoint`. `200` 으로 답하는 일은 없다. |
 
+**Direct 태스크.** `direct-` run id ([direct 스트림](#direct-요청) 의 `x-aaestro-run` 헤더) 도
+같은 방법으로 steer 한다. run 저장소를 먼저 본다 — 거기에 기록이 있으면 (그래프 run 제출은 `direct-…`
+같은 호출자 지정 id 도 받는다) 그래프 run 으로 steer 한다. run 기록이 없는 id 만 이 control plane
+프로세스가 진행 중으로 쥔 direct 태스크에서 찾고, 지시는 그 태스크를 받은 레플리카로 간다.
+응답의 `node` 는 항상 `null` 이다 —
+direct 태스크에는 노드가 없으므로 `node` 를 지정하면 `404` (`NF_001`) 다. 끝났거나 모르는 `direct-`
+id 도 `404` (`NF_001`) 이고, 다른 control plane 인스턴스에서 시작했거나 재시작 전에 시작한 direct
+태스크도 그렇다 (표가 프로세스 메모리에 있다).
+run 저장소를 읽지 못하면 `direct-` id 도 direct 표로 넘어가지 않고 저장소의 에러 (`STOR_003`) 로
+실패한다 — 그래프 run 인지 가를 수 없어서다 (fail closed).
+
 steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전트가 A2A 로 peer 에게 위임한
 태스크는 여기서 지목할 수 없다 — 위임한 노드를 steer 한다. 거절된 지시도 control plane 이
 누가 시도했는지와 함께 로그에 남긴다 (`run steer refused`). 지시 본문은 로그에 남기지 않는다
@@ -776,6 +787,70 @@ steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전�
 ### 태스크 스트림의 도구 결과
 
 `tool_result` 이벤트는 모델이 읽는 것과 같은 방식으로 JSON 변환한 도구 결과를 싣는다 (문자열은 그대로이고, 그 밖의 값은 JSON 직렬화를 한 번 거치며 JSON 타입이 아닌 것은 `str()` 로 쓴다). MCP 결과는 `{"content", "is_error"}` 모양을 유지해 소비자가 도구가 보고한 오류를 볼 수 있다. JSON 이 담지 못하는 수 (`NaN`, `±inf`) 는 이벤트에서 `null` 이고 모델 본문에는 그대로 남는다. `MAX_TOOL_RESULT_CHARS` (20000자) 를 넘는 결과는 잘리며, 이때 이벤트 값은 원래 객체가 아니라 무력화된 잘린 문자열 (`(truncated: …)` 꼬리 포함) 이다. MCP 결과는 `{"content": <그 문자열>, "is_error"}` 를 유지한다. 상한 이하 결과는 원값 그대로다. 그래도 직렬화할 수 없는 이벤트는 스트림을 끊지 않고 종류별로 대체한다. `tool_result` 는 `result` 없이 `error` (MCP 도구는 `MCP_003`, 그 밖은 `SKILL_001`, `tool result not serializable: <tool>`) 를 실어 보내고, `tool_call` 은 `arguments` 를 비워 보내고, `done` · `error` 는 스트림을 끝내는 `error` 이벤트 하나 (`INTERNAL_001`) 로 바꾸고, 그 밖의 이벤트 (`token` · `steer` 등) 는 `WARN` 만 남기고 건너뛴다. 실패를 알리는 것은 종료 이벤트의 대체뿐이라, 스트림이 태스크 실패를 알린 뒤 계속 이어지지 않는다.
+
+## Direct 요청
+
+배포된 에이전트는 어느 graph run 에도 속하지 않는 단독 태스크도 받는다 — 질문 하나, 또는 스트리밍
+대화 한 턴 (02 Direct Requests). control plane 이 id 를 발급하고, 준비된 레플리카를 골라 그 에이전트의
+Control API 를 부른다. run 저장소 · checkpointer 에는 아무것도 쓰지 않는다: direct 태스크는 어떤 graph
+run 의 state 도 읽거나 쓰지 않고, `orchestrator.max_concurrent_runs` 에 세지 않는다. 에이전트 자신의
+태스크 칸 (`max_concurrent_tasks`) 은 그래프 태스크와 함께 쓴다.
+
+### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"input": {"query": "What changed in 2024?"}, "config": {"max_turns": 5}}' \
+  http://127.0.0.1:8700/v1/agents/researcher/invoke
+```
+
+| 필드 | |
+|---|---|
+| `input` | 태스크 입력 — 에이전트 `default` 템플릿의 변수. 필수. |
+| `config.timeout_s` | 태스크 timeout (초), 양수. 기본 300. |
+| `config.max_turns` | turn 상한, 양의 정수. 기본 20. |
+| `config.locale` | promptset locale. |
+
+그 밖의 키 — `task_id` · `run_id` · `node_id` · `trace` · `caller` · 모델 · 도구 timeout — 는 `400`
+(`VAL_002`) 이다. 에이전트가 받는 태스크는 `run_id` 가 `direct-<hex>`, `task_id` 가 새 UUID 이고,
+`node_id` 가 `null` (그래서 promptset 의 `default` 템플릿이 렌더된다), trace 에 그래프가 없다 (에이전트
+메트릭은 `graph="direct"` 로 센다). 에이전트 자신의 실패 — `default` 템플릿 부재, 모델 오류 — 는 HTTP
+에러가 아니라 `failed` 결과로 돌아온다.
+
+`invoke` 는 태스크가 끝나면 `200` 으로, 태스크 결과에 발급한 id 를 더해 답한다:
+
+```json
+{"run_id": "direct-5f0c…", "agent": "researcher", "task_id": "…", "status": "completed",
+ "output": {"…": "…"}, "usage": {"input_tokens": 812, "output_tokens": 140}, "error": null,
+ "completed_at": "…"}
+```
+
+`stream` 은 `200` 과 `text/event-stream` 으로 답한다 — 에이전트의 태스크 이벤트를 `data: <json>` 프레임
+하나씩 중계하고, `task_id` 는 발급한 값으로 맞춘다. id 는 본문보다 **먼저** 응답 헤더 `x-aaestro-run` ·
+`x-aaestro-task` 로 온다. 실행 중에 [steer](#post-v1runsrun_idsteer) 하려면 그 run id 를 쓴다. 동기 `invoke`
+는 실행 중에 steer 할 수 없다 — 호출자는 응답을 받고서야 id 를 안다. 헤더가 나간 뒤의 실패 (에이전트가
+거절했거나 닿지 않음) 는 에러 payload 를 실은 `error` 이벤트 하나로 스트림을 끝낸다 — 상태 코드가 아니다.
+스트림은 언제나 종료 이벤트 (`done` 또는 `error`) **하나** 로 끝난다: 에이전트가 첫 종료 이벤트 뒤에
+보낸 것은 중계하지 않고, 계약 밖의 에이전트 이벤트 (파싱되지 않는 프레임, 모르는 이벤트 종류) 나 종료
+이벤트 없이 멈춘 에이전트 스트림은 `error` 이벤트 하나 (`RT_002`) 로 끝난다. 계약 밖 이벤트는
+`details.cause` 에 예외 종류 이름만 싣고 에이전트가 쓴 글은 싣지 않는다. 종료 이벤트 없이 멈춘 스트림은
+`details` 가 비어 있다. `TaskResult` 계약 밖의 `invoke` 응답도 같은 `RT_002` (`details.cause`) 이고, HTTP
+에러로 나간다. 에이전트로의 연결을 닫다가 난 실패는 이미 받은 결과를 바꾸지 않는다 — `WARN`
+(`direct task upstream close failed`) 으로 남는다.
+클라이언트가 연결을 끊으면 중계가 끝나고 에이전트로의 연결도 닫는다.
+
+거절:
+
+| 상태 | 코드 | 언제 |
+|---|---|---|
+| `400` | `VAL_002` | 본문이 형식에 맞지 않거나 모르는 키가 있거나, `config` 값이 범위 밖이거나, `name` 이 에이전트 이름 규칙에 맞지 않는다. |
+| `404` | `NF_001` | 그 에이전트가 여기 배포돼 있지 않다 (카탈로그에 없거나, 어떤 배포에도 없다). |
+| `503` | `RT_009` | 배포돼 있지만 준비된 레플리카가 없다 (retryable). |
+| [에러](#에러) 규칙 | `RT_002` · `NET_*` | `invoke` 만: 에이전트의 Control API 가 거절했거나 닿지 않았다. `stream` 에서는 마지막 `error` 이벤트다. |
+
+이 라우트에는 운영자 토큰만 닿는다 — 에이전트 신원도, 강제 지점 토큰도 아니다. direct 태스크의 취소
+라우트와 CLI 대응은 아직 없다. control plane 은 `direct task completed` 를 `graph="direct"`, `run_id`,
+`task_id`, `agent`, `status`, 토큰 수, `duration_ms` 와 함께 남긴다 — 입력 · 출력은 싣지 않는다.
 
 ## 권한 레지스트리
 
