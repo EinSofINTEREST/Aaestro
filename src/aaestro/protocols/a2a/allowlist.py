@@ -225,15 +225,15 @@ class Allowlist:
             AaestroError: A2A/``A2A_004`` if the direction is undeclared or the
                 token does not match.
         """
-        # 수신 측 판정이므로 에러는 이 에이전트(callee)에 귀속시킨다 —
-        # caller 에 귀속하면 남의 이름으로 우리 로그가 오염된다
+        # 수신 측 판정이므로 에러는 이 에이전트(callee)에 귀속시킨다. 거절된 caller 는 확인되지
+        # 않은 주장이라 에러에 싣지 않는다 — 실으면 남의 이름이 우리 로그 · 응답으로 샌다 (#773)
         edge = Edge(caller=caller, callee=callee)
         if edge not in self.edges:
-            raise not_allowed(caller, callee, owner=callee)
+            raise not_allowed("unknown", callee, owner=callee, reason="undeclared caller")
         expected = issue_token(self.secret, edge)
         # 타이밍 공격을 피해 상수 시간 비교
         if not hmac.compare_digest(expected, token):
-            raise not_allowed(caller, callee, owner=callee, reason="invalid edge token")
+            raise not_allowed("unknown", callee, owner=callee, reason="invalid edge token")
 
 
 __all__ = [

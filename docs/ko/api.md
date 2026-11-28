@@ -123,7 +123,8 @@ JSON 요청 본문에 같은 객체 키가 (어느 깊이에서든) 반복되면
 problem 하나는 `{path, code, message, errors, reason}` 이다. `path` 는 파일(또는 모듈 버전
 디렉토리), `errors` 는 스키마 위반이면 문제의 키를 `{field, problem}` 으로, `reason` 은 파일을
 읽지 못한 위치를 말한다 — 중복 키(`duplicate key 'k' at line N`), 파싱 실패
-(`ScannerError at line N, column M`), 텍스트가 아닌 파일(`not valid UTF-8`). 어느 쪽도 거절된
+(`ScannerError at line N, column M`), 텍스트가 아닌 파일(`not valid UTF-8`), 선언 · 설정 YAML 하나의 상한 1 MiB 를 넘는 파일
+(`file is larger than 1048576 bytes` — 상한 + 1 바이트까지만 읽고 파싱 전에 거절한다). 어느 쪽도 거절된
 값이나 입력 조각을 싣지 않는다. 키 이름은 나간다 (64자로 자르고 인쇄할 수 없는 문자는 바꾼다).
 이름 불일치는 기대 이름(`located`)만 싣고 선언에 적힌 이름은 싣지 않는다.
 
@@ -233,6 +234,9 @@ finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" �
 - **사용 중인 선언은 덮어쓰지 못한다.** 실행 중 run 이나 살아 있는 배포가 참조하면 거절된다
   (`VAL_002`, "agent is currently deployed — tear the deployment down first"). 배포를 먼저
   해체한다.
+- **직렬화한 선언이 1 MiB 를 넘으면 거절된다** (`400`, `VAL_002`, `details` 는 `size_bytes` 와
+  `max_bytes` 뿐) — 아무것도 쓰기 전에 거절하며, 읽는 쪽 상한과 같은 값이라 저장된 선언은
+  항상 다시 읽힌다.
 
 쓰기는 원자적이다 — 같은 디렉토리의 임시 파일에 쓴 뒤 rename 하므로, 쓰는 도중 죽어도
 잘린 선언이 남지 않는다.
@@ -809,6 +813,14 @@ Control API 를 부른다. run 저장소 · checkpointer 에는 아무것도 쓰
 run 의 state 도 읽거나 쓰지 않고, `orchestrator.max_concurrent_runs` 에 세지 않는다. 에이전트 자신의
 태스크 칸 (`max_concurrent_tasks`) 은 그래프 태스크와 함께 쓴다.
 
+에이전트의 Control API 는 인증이 필요한 모든 라우트의 요청 본문을 4 MiB
+(`agentd.server.MAX_BODY_BYTES`, #774) 로 제한한다. JSON 본문 크기 기준이다. 태스크 입력의 렌더 전송
+상한 (`RENDER_INPUT_MAX_BYTES`, 직렬화 데이터 약 4 MB) 과는 단위가 다르다: JSON 이스케이프로 본문이
+담은 데이터보다 최대 6배 커질 수 있다. 그래프 노드의 입력은 크기 상한이 없는 그래프 state 에서 오므로
+control plane 자신의 본문 상한 1 MiB 보다 클 수 있다. 선언한 `Content-Length` 가 넘으면 본문을 읽지 않고
+거절하고, 길이 선언이 없으면 읽은 양이 상한을 넘는 순간 거절한다 — 토큰 확인 뒤의 `413` + `VAL_002`
+(`connection: close`) 이다 (토큰이 없으면 `401`). 본문을 읽다가 끊긴 요청은 `400` (`VAL_002`) 이다.
+
 ### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
 
 ```bash
@@ -1081,6 +1093,10 @@ Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는
 `valid_until` 은 이 판정의 근거가 된 기록 중 가장 이른 만료 시각이며, 없으면 `null` 이다. 만료는
 레지스트리 버전을 올리지 않으므로, 강제 지점은 `valid_until` 이 지난 캐시 판정을 쓰면 안 된다 —
 레지스트리에 닿지 않는 동안에도 자기 시계로 알 수 있다. 메모리 판정에는 `mode` 가 필요하다.
+
+`credential` 은 여기와 `POST /v1/access/identities` · `POST /v1/access/runs` 에서 1–512자다. 강제
+지점 (이그레스 프록시 · Memory Service) 은 그보다 긴 자격을 레지스트리에 묻지 않고 자격이 없는 요청과
+같이 거절한다 (407 / 401, #775).
 
 run scope 대상 (`run:<run_id>:<alias>`, #608) 은 선언 파일이 아니라 run 기록으로 판정한다: run 이
 시작할 때의 그래프에서 에이전트가 노드였고 그 그래프가 `alias` 를 선언했으면 허용한다 — run 이 진행
@@ -1589,7 +1605,10 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
   `[a2a:A2A_004] a2a call not admitted by planner`, 레지스트리에 닿지 못했으면 `[network:ACC_002] …`.
   요청 헤더의 호출자 이름은 확인되지 않은 주장이라 응답에도 로그에도 싣지 않고, 이 거절은 ERROR 로
   남지 않는다 — 레지스트리가 피호출자 자신의 자격을 거절한 `misconfigured` (운영자가 고칠 설정) 만
-  ERROR 다 (#744).
+  ERROR 다. 그것도 상태가 나빠질 때 한 번 (그 뒤 레지스트리가 새로 확인한 통과가 있으면 다시 — 캐시 적중은 세지 않는다) 이고 그다음은 세기만 한다
+  (#744, #773). 자격을 통과한 호출자도 본문이 깨졌거나 (`[validation:VAL_001]` · `[validation:VAL_002]`)
+  위임 체인이 너무 깊으면 (`[a2a:A2A_005]`) 태스크를 만들기 전에 같은 `-32004` 로 거절하고
+  `malformed` · `too_deep` 으로 센다 (#773).
 - **요청 본문은 1 MiB 까지다** (`MAX_BODY_BYTES`). 상한은 호출자 확인보다 먼저 본다: 선언한
   `Content-Length` 가 넘으면 본문을 읽지 않고 거절하고, 길이 선언이 없으면 읽은 양이 상한을 넘는
   순간 거절한다. 응답은 `-32600` ("request body too large") 이고 `malformed` 로 센다. 본문을 다 읽지 않았으므로
@@ -1603,7 +1622,7 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
 - **위임 태스크는 피호출자의 동시 실행 상한을 함께 쓴다.** Control API 태스크처럼 `max_concurrent_tasks`
   칸을 기다리고, drain 중인 에이전트는 시작하지 않는다. 시작 전에 거절된 태스크 — 칸을 기다리다 마감이
   지남 (`TO_001`), drain 중 (`RT_005`) — 는 `details.started: false` 를 싣고, 호출자는 이를 `A2A_001`
-  (재시도 가능) 로 받는다. 태스크를 보낸 뒤의 실패는 시작 여부를 알 수 없어 `A2A_003` (재시도 없음, circuit breaker 가 센다) 이다 — 종결 상태 없이 끝난 응답, 호출 timeout, 스트림 도중 연결 끊김, 해석할 수 없는 스트림 프레임. 태스크를 보내기 전의 실패 (연결 · AgentCard 를 얻지 못함) 만 `A2A_002` (재시도 가능) 다. 시작한 뒤의 실패는 피호출자가 retryable 로 표시해도 `A2A_003` 그대로다 —
+  (재시도 가능) 로 받는다. 태스크를 보낸 뒤의 실패는 시작 여부를 알 수 없어 `A2A_003` (재시도 없음, circuit breaker 가 센다) 이다 — 종결 상태 없이 끝난 응답, 호출 timeout, 스트림 도중 연결 끊김, 해석할 수 없는 스트림 프레임. 태스크를 보내기 전의 일시 장애 (연결 실패, AgentCard 의 5xx · 408 · 429, 스트림 요청의 408 · 429 · 503 거절, 연결 수립 실패로 보는 raw 소켓 errno — `ECONNREFUSED` · `EHOSTUNREACH` · `ENETUNREACH` · DNS 실패. 뒤의 errno 둘은 연결 뒤에도 드물게 날 수 있으나 감수한다) 만 `A2A_002` (재시도 가능) 다. 영구 오류 (4xx, 해석할 수 없는 AgentCard) 는 `details.cutoff` 없는 `A2A_003` 이다 — 다시 보내도 같은 답이다. 스트림의 그 밖의 5xx 는 끊김이다. 시작한 뒤의 실패는 피호출자가 retryable 로 표시해도 `A2A_003` 그대로다 —
   부수효과가 났을 수 있다. peer 를 기다리는 동안에는 칸을 놓으므로, 같은 에이전트로 되돌아오는 위임이
   교착하지 않는다.
 - **기존 태스크에 메시지를 이을 수 없다.** `taskId` 를 지정한 send 도 같은 응답으로 거절한다. 위임은
@@ -1614,7 +1633,7 @@ runtime 이 에이전트보다 먼저 `aaestro-<agent>--mcp-<server>` 라는 이
 - **거절은 피호출자가 센다.** `aaestro_a2a_refusals_total{callee, reason}` 이 피호출자가
   돌려보낸 요청을 사유별로 센다 — `no_credential`, `denied`, `unreachable` (레지스트리에 닿지 못함 — 호출자는 `A2A_004` 가 아니라 재시도 가능한
   `ACC_002` 를 받는다), `misconfigured` (레지스트리가 피호출자 자신의 자격을 거절 — 운영자가 고칠
-  설정이고 ERROR 로그), `malformed` (지나치게 긴 표도 여기서 센다), `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
+  설정이고 상태가 바뀔 때 한 번 ERROR 로그), `malformed` (지나치게 긴 표도 여기서 센다), `too_deep`, `unsupported`. SDK 가 JSON-RPC 오류 코드로 거절한 요청도 센다 (#724) — 해석할
   수 없는 JSON, JSON-RPC 모양이 아닌 요청, 잘못된 params, 틀린 `A2A-Version` 은 `malformed`, 없는
   메서드는 `unsupported`. 응답 코드로 세므로 검사를 지난 뒤 SDK 가 낸 같은 코드도 든다. 해석할 수 없는 본문은 SDK 에 닿기 전에 `-32700` 으로 답하고, SDK 가 이런
   거절에 요청마다 남기는 로그 (일부는 traceback 이 붙은 ERROR) 는 버린다 — 집계는 메트릭이 한다.

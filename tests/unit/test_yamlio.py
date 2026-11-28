@@ -16,8 +16,10 @@ import yaml
 from aaestro.agentd.__main__ import load_manifest
 from aaestro.core.errors import AaestroError
 from aaestro.core.yamlio import (
+    MAX_YAML_BYTES,
     NOT_UTF8,
     TOO_DEEP,
+    TOO_LARGE,
     UNCONSTRUCTIBLE,
     DuplicateKeyError,
     YamlReadError,
@@ -288,6 +290,75 @@ def test_load_yaml_file_reports_non_utf8_without_the_bytes(tmp_path: Path):
     # UnicodeDecodeError.object 는 파일 바이트 전체다 — 체인에 남으면 값이 나간다
     assert err.__context__ is None
     assert err.__cause__ is None
+
+
+def _padded(size: int) -> bytes:
+    # 주석으로 채운 유효한 문서 — 정확히 size 바이트
+    head = b"a: 1\n# "
+    return head + b"x" * (size - len(head))
+
+
+def test_load_yaml_file_reads_a_file_of_exactly_the_cap(tmp_path: Path):
+    path = tmp_path / "a.yaml"
+    path.write_bytes(_padded(MAX_YAML_BYTES))
+
+    assert load_yaml_file(path) == {"a": 1}
+
+
+def test_load_yaml_file_rejects_a_file_one_byte_over_the_cap(tmp_path: Path):
+    path = tmp_path / "a.yaml"
+    path.write_bytes(_padded(MAX_YAML_BYTES + 1))
+
+    err = _failure(path)
+
+    assert err.reason == TOO_LARGE
+    assert err.__context__ is None
+
+
+def test_load_yaml_file_reads_at_most_the_cap_plus_one_byte(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    path = tmp_path / "a.yaml"
+    path.write_bytes(_padded(MAX_YAML_BYTES * 4))
+    real_open = Path.open
+    read_sizes: list[int] = []
+
+    class Spy:
+        def __init__(self, handle: Any) -> None:
+            self._handle = handle
+
+        def __enter__(self) -> Spy:
+            return self
+
+        def __exit__(self, *exc: object) -> None:
+            self._handle.close()
+
+        def read(self, size: int = -1) -> bytes:
+            data: bytes = self._handle.read(size)
+            read_sizes.append(len(data))
+            return data
+
+    monkeypatch.setattr(Path, "open", lambda self, *a, **k: Spy(real_open(self, *a, **k)))
+
+    assert _failure(path).reason == TOO_LARGE
+    assert sum(read_sizes) == MAX_YAML_BYTES + 1
+
+
+def test_oversized_declaration_is_mod_003_and_oversized_manifest_is_cfg_001(tmp_path: Path):
+    big = tmp_path / "manifest.yaml"
+    big.write_bytes(_padded(MAX_YAML_BYTES + 1))
+
+    with pytest.raises(AaestroError) as manifest_err:
+        load_manifest(big)
+    assert manifest_err.value.code == "CFG_001"
+    assert manifest_err.value.details["reason"] == TOO_LARGE
+
+    from aaestro.modules.registry import _read_yaml
+
+    with pytest.raises(AaestroError) as module_err:
+        _read_yaml(big, "skillsets/x@1.0.0")
+    assert module_err.value.code == "MOD_003"
+    assert module_err.value.details["reason"] == TOO_LARGE
 
 
 def test_load_yaml_file_reports_a_directory_by_the_os_reason(tmp_path: Path):

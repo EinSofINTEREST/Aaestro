@@ -130,8 +130,9 @@ file to fix.
 Each problem is `{path, code, message, errors, reason}`: `path` is the file (or module version
 directory), `errors` lists the offending keys as `{field, problem}` for a schema violation, and
 `reason` says where a file could not be read — a repeated key (`duplicate key 'k' at line N`),
-a parse failure (`ScannerError at line N, column M`), or a file that is not text
-(`not valid UTF-8`). Neither carries the rejected value or a piece of the input; key names are
+a parse failure (`ScannerError at line N, column M`), a file that is not text
+(`not valid UTF-8`), or a file over the 1 MiB limit for one declaration or settings YAML
+(`file is larger than 1048576 bytes` — at most the limit plus one byte is read, and it is rejected before parsing). Neither carries the rejected value or a piece of the input; key names are
 reported (cut to 64 characters, non-printable characters replaced). A name mismatch carries the
 expected name (`located`), not the declared one.
 
@@ -245,6 +246,9 @@ Two rules the editor depends on:
 - **A declaration in use cannot be replaced.** If a running run or a live deployment
   references it, the save is refused (`VAL_002`, "agent is currently deployed — tear the
   deployment down first"). Tear the deployment down first.
+- **A serialized declaration over 1 MiB is refused** (`400`, `VAL_002`, `details` carry only
+  `size_bytes` and `max_bytes`) before anything is written — the same limit the reader applies,
+  so a saved declaration can always be read back.
 
 Writes are atomic: the file is written beside its target and renamed, so a crash mid-write
 cannot leave a truncated declaration.
@@ -869,6 +873,16 @@ checkpointer: a direct task reads and writes no graph run's state, and does not 
 `orchestrator.max_concurrent_runs`. It shares the agent's own task slots
 (`max_concurrent_tasks`) with graph tasks.
 
+The agent's Control API caps the request body of every authenticated route at 4 MiB
+(`agentd.server.MAX_BODY_BYTES`, #774), measured on the JSON body. That is not the unit of the
+promptset render's transfer cap for a task input (`RENDER_INPUT_MAX_BYTES`, about 4 MB of
+serialized data): JSON escaping can make a body up to 6 times larger than the data it carries. A
+graph node's input comes from graph state, which has no size cap, so it can be larger than the
+control plane's own 1 MiB body cap. A larger declared `Content-Length` is refused without reading
+the body, and a body without one is refused as soon as what was read passes the cap — `413` with
+`VAL_002` and `connection: close`, after the token check (no token, `401`). A request cut off while
+its body is read gets `400` (`VAL_002`).
+
 ### `POST /v1/agents/{name}/invoke`, `POST /v1/agents/{name}/stream`
 
 ```bash
@@ -1160,6 +1174,11 @@ Memory Service decides it like any other space.
 Expiry does not move the registry version, so an enforcement point must not use a cached
 decision past `valid_until` — its own clock tells it when, even while the registry is
 unreachable. Memory decisions require `mode`.
+
+`credential` is 1–512 characters here and in `POST /v1/access/identities` and
+`POST /v1/access/runs`. The enforcement points (the egress proxy, the Memory Service) do not ask
+the registry about a longer credential — they refuse it like a request with no credential
+(407 / 401, #775).
 
 A run-scope target (`run:<run_id>:<alias>`, #608) is decided from the run record, not from a
 declaration file: it is allowed when the agent was a node of the run's graph at run start and that
@@ -1717,7 +1736,12 @@ With or without a registry, an agent's A2A port answers two things only: the age
   callee — `[a2a:A2A_004] a2a call not admitted by planner`, or `[network:ACC_002] …` when the
   registry could not be reached. The caller name in the request headers is an unverified claim, so
   it appears in neither the answer nor the logs, and the refusal is not logged at ERROR — except `misconfigured`, where the registry rejected the
-  callee's own credential, which needs an operator and stays at ERROR (#744).
+  callee's own credential, which needs an operator: it is logged at ERROR once when the state turns
+  bad (again after the registry freshly admits a later call — a cached
+  decision does not count) and only counted after that (#744, #773). A caller that
+  passed the credential check is still refused before a task is created when its body is malformed
+  (`[validation:VAL_001]` / `[validation:VAL_002]`) or its delegation chain is too deep
+  (`[a2a:A2A_005]`) — the same `-32004` answer, counted as `malformed` / `too_deep` (#773).
 - **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`). The cap is checked before the caller
   is: a larger declared `Content-Length` is refused without reading the body, and a body without one
   is refused as soon as what was read passes the cap. The answer is `-32600` ("request body too
@@ -1735,7 +1759,7 @@ With or without a registry, an agent's A2A port answers two things only: the age
   `max_concurrent_tasks` like a Control API task, and a draining agent does not start it. A task
   refused before it started — its deadline passed while waiting for a slot (`TO_001`), or the agent
   is draining (`RT_005`) — carries `details.started: false`, and the caller gets it as `A2A_001`
-  (retryable). A failure after the task was sent is `A2A_003` (not retryable, counted by the circuit breaker) — whether the task started is unknown: a response that ends without a terminal task state, a call timeout, a connection cut mid-stream, an unparseable stream frame. Only a failure before the task was sent (the connection or the AgentCard could not be made) is `A2A_002` (retryable). A failure after the task started stays `A2A_003`, even when the callee marked it
+  (retryable). A failure after the task was sent is `A2A_003` (not retryable, counted by the circuit breaker) — whether the task started is unknown: a response that ends without a terminal task state, a call timeout, a connection cut mid-stream, an unparseable stream frame. Only a transient failure before the task was sent (the connection could not be made, the AgentCard answered 5xx / 408 / 429, the stream request was refused with 408 / 429 / 503, a raw socket error treated as a failed connect — `ECONNREFUSED` / `EHOSTUNREACH` / `ENETUNREACH` / a DNS failure; the latter two can rarely occur after connecting, which is accepted) is `A2A_002` (retryable). A permanent error (a 4xx, an unparseable AgentCard) is `A2A_003` without `details.cutoff` — resending gets the same answer; any other 5xx on the stream is a cutoff. A failure after the task started stays `A2A_003`, even when the callee marked it
   retryable: it may have had side effects. While a task waits on a peer it gives its slot back, so a
   delegation that calls back into the same agent does not deadlock.
 - **A message cannot be addressed to an existing task.** A send that names a `taskId` is refused
@@ -1747,7 +1771,7 @@ With or without a registry, an agent's A2A port answers two things only: the age
 - **Refusals are counted on the callee.** `aaestro_a2a_refusals_total{callee, reason}` counts the
   requests the callee turned away — `no_credential`, `denied`, `unreachable`
   (the registry could not be reached — the caller gets a retryable `ACC_002`, not `A2A_004`), `misconfigured`
-  (the registry rejected the callee's own credential — an operator fix, logged at ERROR), `malformed` (an over-long ticket counts here too), `too_deep`, `unsupported`. Requests the SDK
+  (the registry rejected the callee's own credential — an operator fix, logged at ERROR once per state change), `malformed` (an over-long ticket counts here too), `too_deep`, `unsupported`. Requests the SDK
   rejects with a JSON-RPC error code are counted too (#724): unparseable JSON, a request that is
   not JSON-RPC, invalid params and a wrong `A2A-Version` as `malformed`, an unknown method as
   `unsupported`. They are counted by the response code, so the same codes raised by the SDK after

@@ -26,7 +26,7 @@ import structlog
 
 from aaestro.access.baselines import egress_target
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
 
 if TYPE_CHECKING:
     from aaestro.access.client import Verdict
@@ -255,6 +255,12 @@ def _split_authority(authority: str) -> tuple[str, int]:
 
 
 def _credential(headers: dict[str, str]) -> str:
+    credential = _presented(headers)
+    # 레지스트리가 400 으로 거절할 길이 — 자격 없음과 같이 묻지 않고 407 (#775)
+    return credential if len(credential) <= MAX_CREDENTIAL_CHARS else ""
+
+
+def _presented(headers: dict[str, str]) -> str:
     value = headers.get("proxy-authorization", "")
     scheme, _, token = value.partition(" ")
     if scheme.lower() == "bearer":

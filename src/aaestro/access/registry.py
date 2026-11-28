@@ -72,7 +72,12 @@ class Baseline(Protocol):
     def allows(
         self, agent: str, target: str, mode: Mode | None, identity: Identity | None = None
     ) -> bool:
-        """``identity`` 는 요청을 보낸 **그 신원** — 배포마다 다른 선언(A2A 의 그래프)을 고른다."""
+        """``identity`` 는 요청을 보낸 **그 신원** — 배포마다 다른 선언을 고를 때만 쓴다.
+
+        배포마다 달라지는 선언은 그래프 쪽뿐이다 (A2A ``connections``, run space). egress ·
+        model · decision · mcp_tool · 영구 memory 선언은 이름당 하나인 매니페스트 (· 그룹 선언)
+        에서 나오므로 그 baseline 은 ``identity`` 를 보지 않는다 (#757).
+        """
         ...
 
 
@@ -268,8 +273,14 @@ class AccessRegistry:
     ) -> Decision:
         """Decide one request — revocation, then declaration, then grant.
 
-        ``identity`` 가 있으면 선언 판정이 그 신원의 배포를 본다 — 같은 이름의 다른 배포가 선언한
-        권한을 이 요청이 빌려 쓰지 않는다.
+        ``identity`` 가 있으면 그래프 쪽 선언 (A2A ``connections``, run space) 이 그 신원의 배포
+        그래프를 본다 — 같은 이름이 다른 그래프로 배포된 신원의 연결 · run 을 빌려 쓰지 않는다.
+        egress · model · decision · mcp_tool · 영구 memory 선언은 이름당 하나인 매니페스트
+        (· 그룹 선언) 에서 나와 배포와 무관하다 (#757). 이것은 한 이름에 살아 있는 배포가 하나이고
+        배포 중인 매니페스트를 고치지 못한다는 것 (``RT_010``, authoring ``in_use``) 에 기댄다 —
+        다만 ``RT_010`` 의 점유 검사는 한 control plane 프로세스 안에서만 원자적이다: 같은 배포
+        저장소를 쓰는 프로세스 둘이 동시에 배포하면 둘 다 통과한다. 같은 이름을 여러 배포로 띄우게
+        되면 선언을 배포에 묶어야 한다.
 
         Raises:
             AaestroError: VALIDATION/``VAL_002`` if the mode does not fit the kind.
