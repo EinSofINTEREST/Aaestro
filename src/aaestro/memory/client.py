@@ -25,7 +25,7 @@ from aaestro.memory.recall import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Awaitable, Callable, Sequence
 
     from aaestro.modules.memoryset import RecallSpec
 
@@ -292,7 +292,12 @@ class HttpMemoryAccess:
         ]
 
     async def recall_for_task(
-        self, query: str, *, policy: RecallSpec, run_id: str | None = None
+        self,
+        query: str,
+        *,
+        policy: RecallSpec,
+        run_id: str | None = None,
+        refine: Callable[[Sequence[ScoredEntry]], Awaitable[Sequence[ScoredEntry]]] | None = None,
     ) -> str:
         """Recall once for a task entry, ready for prompt injection.
 
@@ -306,6 +311,8 @@ class HttpMemoryAccess:
             query: The task text to recall against.
             policy: The memoryset recall policy (k / min_score / budget_tokens).
             run_id: The run of the task recalling — 그 run 의 space 도 회상 대상이 된다.
+            refine: Optional filter over the hits above ``min_score`` — 회상 필터 (결정 모델)
+                가 여기 선다. ``min_score`` 뒤, 예산 앞이다 (09 Context Assembly 1).
 
         Returns:
             The rendered context, or an empty string when auto-recall is off or
@@ -314,7 +321,10 @@ class HttpMemoryAccess:
         if not policy.auto:
             return ""
 
-        found = await self.search(query, k=policy.k, run_id=run_id)
+        found: Sequence[ScoredEntry] = await self.search(query, k=policy.k, run_id=run_id)
+        if refine is not None:
+            # 문턱을 넘은 것만 거른다 — 예산을 관련 있는 기억에 쓰게
+            found = await refine([hit for hit in found if hit.score >= policy.min_score])
         # 정정으로 대체된 항목은 서비스의 검색이 이미 걸러 보낸다 (09 Rule 4)
         selected = apply_budget(
             found, min_score=policy.min_score, budget_tokens=policy.budget_tokens

@@ -235,7 +235,7 @@ spec:
    - MCP 서버가 반환한 컨텐츠는 **untrusted input** — 프롬프트에 주입 시 경계 표시,
      서버 응답 내 지시문을 시스템 지시로 승격 금지 (이 규칙은 기본 루프의 시스템 자리에 프레임워크
      지시로도 실린다 — [04](04-module-system.md) Promptset Rules 6). 데이터 안의 프레임워크 표기 (경계 표시 ·
-     `[aaestro]` 안내 · `[operator steer]` · `[tool error]` · `[memory:` — 대소문자 · 공백 ·
+     `[aaestro]` 안내 · `[operator steer]` · `[tool error]` · `[memory:` · `[untrusted:` — 대소문자 · 공백 ·
      전각 · 유사 꺾쇠 변형, 글자 사이에 끼운 형식 · 제어 문자 (범주 C* 중 공백이 아닌 것 — 공백은 공백
      자리에서만 받는다) 포함) 는 대화에 들어가기 전에 무력화된다 — 끼운 문자는 표기를 찾을 때만 건너뛰고 표기 밖에서는
      지우지 않는다 (`core/markers.py` `defang`.
