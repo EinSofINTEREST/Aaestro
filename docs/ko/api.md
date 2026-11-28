@@ -769,11 +769,15 @@ run 의 결과를 확인하고, 방향이 중요했다면 다시 제출한다. �
 | `501` | 레거시 모양 ([에러](#에러)) | 이 control plane 이 그 run 을 구동하지 않거나 (위 resume 참고), 에이전트의 실행기가 steer 를 지원하지 않는다 — 구현하지 않은 커스텀 `spec.entrypoint`. `200` 으로 답하는 일은 없다. |
 
 **Direct 태스크.** `direct-` run id ([direct 스트림](#direct-요청) 의 `x-aaestro-run` 헤더) 도
-같은 방법으로 steer 한다. run 저장소가 아니라 이 control plane 프로세스가 진행 중으로 쥔 direct
-태스크에서 찾고, 지시는 그 태스크를 받은 레플리카로 간다. 응답의 `node` 는 항상 `null` 이다 —
+같은 방법으로 steer 한다. run 저장소를 먼저 본다 — 거기에 기록이 있으면 (그래프 run 제출은 `direct-…`
+같은 호출자 지정 id 도 받는다) 그래프 run 으로 steer 한다. run 기록이 없는 id 만 이 control plane
+프로세스가 진행 중으로 쥔 direct 태스크에서 찾고, 지시는 그 태스크를 받은 레플리카로 간다.
+응답의 `node` 는 항상 `null` 이다 —
 direct 태스크에는 노드가 없으므로 `node` 를 지정하면 `404` (`NF_001`) 다. 끝났거나 모르는 `direct-`
 id 도 `404` (`NF_001`) 이고, 다른 control plane 인스턴스에서 시작했거나 재시작 전에 시작한 direct
 태스크도 그렇다 (표가 프로세스 메모리에 있다).
+run 저장소를 읽지 못하면 `direct-` id 도 direct 표로 넘어가지 않고 저장소의 에러 (`STOR_003`) 로
+실패한다 — 그래프 run 인지 가를 수 없어서다 (fail closed).
 
 steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전트가 A2A 로 peer 에게 위임한
 태스크는 여기서 지목할 수 없다 — 위임한 노드를 steer 한다. 거절된 지시도 control plane 이

@@ -320,12 +320,13 @@ def create_app(
         진행 중 태스크는 **구동 프로세스만** 압니다. 이 표면이 run 을 구동하지 않거나 대상
         에이전트의 실행기가 steer 를 지원하지 않으면 501 입니다.
 
-        ``direct-`` run 은 run 저장소에 없다 — 저장소를 보기 전에 direct 태스크 표로 보낸다.
+        저장소에 기록이 있으면 접두사와 무관하게 그래프 run 이다 (그래프 run 제출은 ``direct-``
+        로 시작하는 호출자 지정 id 도 받는다). 기록 없는 ``direct-`` id 만 direct 태스크 표로 간다.
         """
-        if run_id.startswith(DIRECT_RUN_PREFIX):
-            return await _steer_direct(direct, run_id, body)  # type: ignore[return-value]
         record = store.get(run_id)
         if record is None:
+            if run_id.startswith(DIRECT_RUN_PREFIX):
+                return await _steer_direct(direct, run_id, body)  # type: ignore[return-value]
             raise unknown_run(run_id)
         request = _parsed(body, SteerRequest)
         # 거절도 남긴다 — 누가 어느 run 에 넣으려다 왜 막혔는지가 감사의 절반이다. 본문은 길이만

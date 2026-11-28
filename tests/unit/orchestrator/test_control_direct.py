@@ -352,8 +352,28 @@ async def test_direct_tasks_never_touch_the_run_store(agent):
         await streaming
 
     assert steered.status_code == 202
-    assert store.calls == []  # 쓰기도 조회도 없다 — steer 도 저장소를 보기 전에 갈린다
+    # invoke · stream 은 저장소를 보지 않는다 — steer 가 그래프 run 인지 보려는 조회 1회뿐이다
+    assert store.calls == ["get"]
     assert store.list() == before
+
+
+async def test_steering_a_graph_run_named_direct_goes_to_the_graph_path(agent, dispatcher):
+    store = InMemoryRunStore()
+    store.upsert(RunRecord(run_id="direct-analysis", graph="g", mode="mission", status="running"))
+    steered_ids: list[str] = []
+
+    class Runs:
+        async def steer(self, run_id, text, *, by, node):
+            steered_ids.append(run_id)  # 반환 없음 = 런타임이 전달하지 못함 (501) — 경로 표식
+
+    app = create_app(store, runs=Runs(), direct=dispatcher)  # type: ignore[arg-type]
+
+    async with api_for(app) as api:
+        response = await api.post("/v1/runs/direct-analysis/steer", json={"text": "go"})
+
+    assert steered_ids == ["direct-analysis"]
+    assert response.status_code == 501
+    assert agent.bodies("/v1/steer/") == []
 
 
 async def test_a_direct_stream_is_steered_on_the_replica_that_took_it():

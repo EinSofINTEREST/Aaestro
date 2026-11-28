@@ -822,13 +822,17 @@ Refusals:
 | `400` | `VAL_002` | The body is malformed or has an unknown key; `text` is empty or longer than 4000 characters; `by` is an empty string, longer than 200 characters, or contains control characters or a line break; 8 instructions are already waiting on that task; several nodes are running and `node` was omitted (`running` in the details lists them); or the node has more than one task in flight, which a node name cannot tell apart (`task_ids` lists them). |
 | `501` | legacy shape ([Errors](#errors)) | This control plane does not drive the run (see resume above), or the agent's executor does not support steering — a custom `spec.entrypoint` that does not implement it. Never answered as `200`. |
 
-**Direct tasks.** A `direct-` run id (from the `x-aaestro-run` header of a
-[direct stream](#direct-requests)) is steered the same way. It is looked up among the direct
-tasks this control plane process has in flight — not in the run store — and the instruction goes
-to the replica that took the task. `node` is always `null` in the answer; naming a `node` is
-`404` (`NF_001`) because a direct task has no node. A finished or unknown `direct-` id is `404`
-(`NF_001`) as well, and so is a direct task started through another control plane instance or
-before a restart (the table lives in process memory).
+**Direct tasks.** A `direct-` run id (from the `x-aaestro-run` header of a [direct
+stream](#direct-requests)) is steered the same way. The run store is checked first: a graph run
+recorded there (graph run submissions accept caller-chosen ids, including `direct-…` ones) is
+steered as a graph run. Only an id with no run record is looked up among the direct tasks this
+control plane process has in flight, and the instruction goes to the replica that took the task.
+`node` is always `null` in the answer; naming a `node` is `404` (`NF_001`) because a direct task has
+no node. A finished or unknown `direct-` id is `404` (`NF_001`) as well, and so is a direct task
+started through another control plane instance or before a restart (the table lives in process
+memory). If the run store cannot be read, a `direct-` id is not handed to the direct table either —
+it fails with the store's error (`STOR_003`), because the control plane cannot tell whether it is a
+graph run (fail closed).
 
 What cannot be steered: only the LLM tool loop has turn boundaries, and a task an agent
 delegated to a peer over A2A is not addressable from here — steer the node that delegated.
