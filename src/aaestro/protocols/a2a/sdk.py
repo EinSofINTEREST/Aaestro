@@ -25,7 +25,6 @@ from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.protocols.a2a.errors import (
     a2a_error,
     peer_failure,
-    submit_failed,
     task_rejected,
     undecidable,
     unreachable,
@@ -162,8 +161,8 @@ class SdkPeerTransport:
 
         Raises:
             AaestroError: A2A/``A2A_002`` if the peer is unreachable,
-                ``A2A_001`` if the stream ends with no terminal state,
-                ``A2A_003`` if the peer reports failure.
+                ``A2A_003`` if the peer reports failure or the stream ends with no
+                terminal state (``details.cutoff`` — whether it started is unknown).
         """
         client = await self._client(callee, token=token, headers=headers)
         # 표는 만료되어 새로 받는다 — 헤더는 이 호출의 것으로, 이 태스크 안에서만 싣는다
@@ -210,9 +209,11 @@ class SdkPeerTransport:
 
     def _result(self, task: TaskRequest, callee: str, final: pb.Task | None) -> TaskResult:
         """스트림 결과를 프레임워크 표현으로 옮긴다."""
-        if final is None:
-            # 종료 상태 없이 끝난 스트림을 성공으로 접으면 빈 결과가 state 로 흘러간다
-            raise submit_failed(self.agent, callee, reason="no terminal task state")
+        if final is None or state_name(final.status.state) in ("submitted", "working"):
+            # 종료 상태 없이 끝난 스트림을 성공으로 접으면 빈 결과가 state 로 흘러간다. 시작 여부를
+            # 알 수 없는 끊김이라 retryable 이면 부수효과가 두 번 날 수 있다 — A2A_003 (#729)
+            # cutoff 는 circuit breaker 가 본다 — peer 가 답한 거절이 아니라 끊김이다
+            raise task_rejected(self.agent, callee, reason="no terminal task state", cutoff=True)
 
         name = state_name(final.status.state)
         if name == "completed":

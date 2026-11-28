@@ -9,14 +9,18 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NoReturn
+from types import MappingProxyType
+from typing import TYPE_CHECKING, Any, Final, NoReturn
 
 import structlog
 from a2a.server.agent_execution import AgentExecutor
 from a2a.server.agent_execution.active_task import TERMINAL_TASK_STATES
+from a2a.server.jsonrpc_models import JSONParseError
 from a2a.server.request_handlers import DefaultRequestHandler
+from a2a.server.request_handlers.response_helpers import build_error_response
 from a2a.server.tasks import TaskStore
 from a2a.types import a2a_pb2 as pb
 from a2a.utils.errors import A2AError, UnsupportedOperationError
@@ -536,6 +540,163 @@ class GuardedRequestHandler(DefaultRequestHandler):
             state[VERIFIED_CALLER_STATE] = caller
 
 
+SDK_REFUSALS: Final[Mapping[int, A2aRefusal]] = MappingProxyType(
+    {
+        -32700: A2aRefusal.MALFORMED,  # 해석할 수 없는 JSON
+        -32600: A2aRefusal.MALFORMED,  # JSON-RPC 요청 모양이 아니다
+        -32602: A2aRefusal.MALFORMED,  # params 가 메서드의 메시지로 해석되지 않는다
+        -32009: A2aRefusal.MALFORMED,  # 틀린 ``A2A-Version``
+        -32601: A2aRefusal.UNSUPPORTED,  # 없는 메서드
+    }
+)
+"""SDK 가 JSON-RPC 오류로 답한 거절 코드 → 사유 (#724) — 응답 코드로 세므로 guard 를 지난 뒤
+SDK 가 낸 같은 코드 (예: -32602) 도 든다.
+
+guard 의 거절은 이 코드를 내지 않는다 (``_refused`` 는 -32004, ``_admit`` 은 -32603) —
+두 번 세지 않는다.
+"""
+
+
+class SdkRefusalCounter:
+    """Counts the JSON-RPC errors the SDK answers before the guard sees the request.
+
+    SDK 디스패처가 guard 앞에서 거절한 요청을 셉니다 (#724). SDK 를 고치지 않으려 응답의
+    JSON-RPC 오류 코드를 읽습니다. 해석할 수 없는 본문은 SDK 에 넘기지 않고 여기서 답합니다 —
+    SDK 는 그 경우 요청마다 traceback 을 stderr 에 직접 쓰고 (``traceback.print_exc``), 깨진
+    UTF-8 · 너무 깊은 중첩은 내부 오류 (ERROR + traceback) 로 답합니다.
+    """
+
+    def __init__(self, app: Any, *, guard: InboundGuard, path: str = "/") -> None:
+        self._app = app
+        self._guard = guard
+        self._path = path
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != self._path:
+            await self._app(scope, receive, send)
+            return
+        body = await _read_body(receive)
+        if body is None:
+            # 클라이언트가 본문을 다 보내기 전에 끊었다 — 거절이 아니고 답할 상대도 없다
+            return
+        try:
+            json.loads(body)
+        except (ValueError, RecursionError):
+            # 원인 문자열을 싣지 않는다 — 깨진 UTF-8 의 메시지는 받은 바이트를 되비춘다
+            await self._answer(send, build_error_response(None, JSONParseError()))
+            self._counted(-32700)
+            return
+        replayed = False
+
+        async def replay() -> Any:
+            nonlocal replayed
+            if replayed:
+                return await receive()
+            replayed = True
+            return {"type": "http.request", "body": body, "more_body": False}
+
+        is_json = False
+        chunks: list[bytes] = []
+
+        async def observe(message: Any) -> None:
+            nonlocal is_json
+            if message["type"] == "http.response.start":
+                headers = dict(message.get("headers") or [])
+                is_json = headers.get(b"content-type", b"").startswith(b"application/json")
+            elif message["type"] == "http.response.body" and is_json:
+                # 스트림 (SSE) 은 담지 않는다 — 실행 전 거절은 늘 한 덩어리 JSON 응답이다
+                chunks.append(message.get("body", b""))
+                if not message.get("more_body", False):
+                    self._counted(_error_code(b"".join(chunks)))
+            await send(message)
+
+        await self._app(scope, replay, observe)
+
+    def _counted(self, code: int | None) -> None:
+        reason = SDK_REFUSALS.get(code) if code is not None else None
+        if reason is None:
+            return
+        self._guard.refused(reason)
+        # 요청마다 한 줄이라 DEBUG 다 — 집계는 메트릭이 한다 (형제 ``_refused`` 와 같은 결)
+        log.debug(
+            "a2a request refused by sdk", a2a_callee=self._guard.server.agent, jsonrpc_code=code
+        )
+
+    @staticmethod
+    async def _answer(send: Any, payload: dict[str, Any]) -> None:
+        # SDK 의 JSON-RPC 오류 응답과 같은 모양 — HTTP 200 + JSON 본문
+        content = json.dumps(payload).encode("utf-8")
+        await send(
+            {
+                "type": "http.response.start",
+                "status": 200,
+                "headers": [
+                    (b"content-type", b"application/json"),
+                    (b"content-length", str(len(content)).encode("ascii")),
+                ],
+            }
+        )
+        await send({"type": "http.response.body", "body": content})
+
+
+async def _read_body(receive: Any) -> bytes | None:
+    """요청 본문 전체 — 다 받기 전에 끊기면 (``http.disconnect``) None."""
+    chunks: list[bytes] = []
+    while True:
+        message = await receive()
+        if message["type"] != "http.request":
+            return None
+        chunks.append(message.get("body", b""))
+        if not message.get("more_body", False):
+            return b"".join(chunks)
+
+
+def _error_code(body: bytes) -> int | None:
+    """JSON-RPC 응답의 오류 코드 — 성공 응답이거나 해석되지 않으면 None."""
+    if b'"error"' not in body:
+        return None
+    try:
+        found = json.loads(body)
+    except (ValueError, RecursionError):
+        return None
+    error = found.get("error") if isinstance(found, dict) else None
+    code = error.get("code") if isinstance(error, dict) else None
+    return code if isinstance(code, int) else None
+
+
+_SDK_CLIENT_ERROR_MESSAGES: Final = frozenset(
+    {"Failed to validate base JSON-RPC request", "Failed to parse request params"}
+)
+"""SDK 가 요청의 잘못 (-32600 · -32602) 에 ``logger.exception`` 으로 남기는 메시지."""
+
+SDK_REFUSAL_LOGGERS: Final = ("a2a.server.routes.jsonrpc_dispatcher", "a2a.utils.version_validator")
+
+
+class SdkClientErrorFilter(logging.Filter):
+    """Drops the SDK's per-request logs for requests it refused — real internal errors stay.
+
+    SDK 가 요청의 잘못으로 거절할 때 요청마다 남기는 로그를 버립니다 (#724). 처리된 거절이라
+    ERROR 가 아니고, 집계는 ``aaestro_a2a_refusals_total`` 이 합니다. -32602 의 로그는 params
+    해석 오류 문자열 — 요청이 보낸 값 — 을 싣습니다. 내부 오류 (``Unhandled exception``, -32603
+    응답) 의 ERROR 는 그대로 둡니다.
+    """
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if record.levelno < logging.ERROR:
+            # 이 두 로거의 WARNING 은 클라이언트 오류 응답 한 줄 (-32603 은 ERROR 로 남는다)
+            return False
+        return record.msg not in _SDK_CLIENT_ERROR_MESSAGES
+
+
+_SDK_CLIENT_ERRORS = SdkClientErrorFilter()
+
+
+def quiet_sdk_client_errors() -> None:
+    """SDK 거절 로그 필터를 단다 — 같은 인스턴스라 여러 번 불러도 하나다."""
+    for name in SDK_REFUSAL_LOGGERS:
+        logging.getLogger(name).addFilter(_SDK_CLIENT_ERRORS)
+
+
 def encode_result(result: TaskResult) -> str:
     """결과를 peer 가 읽을 본문으로 — ``read_output`` 의 짝.
 
@@ -554,7 +715,10 @@ __all__ = [
     "GuardedRequestHandler",
     "InboundGuard",
     "RunningTaskStore",
+    "SdkClientErrorFilter",
+    "SdkRefusalCounter",
     "encode_result",
     "headers_of",
+    "quiet_sdk_client_errors",
     "read_task",
 ]

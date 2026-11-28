@@ -20,6 +20,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
 @pytest.fixture(autouse=True)
+def _remove_sdk_log_filter() -> Iterator[None]:
+    """A2A 앱 조립이 SDK 로거에 다는 필터 (#724) 가 다음 테스트로 새지 않게 뗀다.
+
+    남으면 SDK 로그를 단언하는 테스트가 앞에서 앱을 만든 테스트가 있을 때만 통과한다.
+    """
+    yield
+    server = sys.modules.get("aaestro.protocols.a2a.server")
+    if server is None:
+        return
+    import logging
+
+    for name in server.SDK_REFUSAL_LOGGERS:
+        sdk = logging.getLogger(name)
+        for found in [f for f in sdk.filters if isinstance(f, server.SdkClientErrorFilter)]:
+            sdk.removeFilter(found)
+
+
+@pytest.fixture(autouse=True)
 def _reset_structlog() -> Iterator[None]:
     """전역 로깅 설정이 다음 테스트로 새지 않게 되돌린다.
 
