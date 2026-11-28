@@ -45,6 +45,7 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.inuse import any_of, run_backed
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.protocols.a2a.allowlist import token_mode_allowed
+from aaestro.runtime.direct import DirectDispatcher
 
 if TYPE_CHECKING:
     from aaestro.authoring import InUse
@@ -196,6 +197,7 @@ def _start(metrics: Metrics) -> None:
             runs=runs,
             access=access,
             enforcer_token=orchestrator.access_enforcer_token,
+            direct=None if deployments is None else DirectDispatcher(deployments.launcher),
         ),
         **server_options(orchestrator.control_host, orchestrator.control_port),
     )

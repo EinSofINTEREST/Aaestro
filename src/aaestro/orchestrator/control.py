@@ -20,11 +20,12 @@ import structlog
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Request, status
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse, RedirectResponse, Response
+from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from aaestro.core.agent import DIRECT_RUN_PREFIX, TaskConfig, TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import AgentManifest, ModelOverride
 from aaestro.core.topology import GraphTopology
@@ -39,20 +40,25 @@ from aaestro.http_errors import request_validation_error, status_for, unroutable
 from aaestro.materials import Materials
 from aaestro.orchestrator.bodies import parsed as _parsed
 from aaestro.orchestrator.bodies import then_guard
+from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Callable
+
+    from starlette.types import Receive, Scope, Send
 
     from aaestro.access.registry import AccessRegistry
     from aaestro.authoring import Author
     from aaestro.catalog import Catalog, Listing
+    from aaestro.core.events import TaskEvent
     from aaestro.deploy import ValidationReport
     from aaestro.orchestrator.access_api import AccessAudiences
     from aaestro.orchestrator.runs import RunService
     from aaestro.orchestrator.runstore import RunRecord, RunStore
     from aaestro.runtime.deployments import DeploymentManager, DeploymentRecord
+    from aaestro.runtime.direct import DirectDispatcher, DirectTask
     from aaestro.runtime.images import ImageBuilder
 
 HEALTH_PATH = "/v1/health"
@@ -60,6 +66,11 @@ OPEN_ROUTES: frozenset[OpenRoute] = frozenset({("GET", HEALTH_PATH), ("GET", "/"
 """자격 없이 닿는 (메서드, 경로) — health 와 운영자 화면 (화면 자체는 데이터를 갖지 않는다)."""
 OPEN_PREFIXES: tuple[OpenRoute, ...] = (("GET", "/ui/"),)
 """화면의 정적 파일 — 인증은 화면이 부르는 `/v1/*` 에 있다."""
+
+SSE_MEDIA_TYPE = "text/event-stream"
+RUN_HEADER = "x-aaestro-run"
+"""direct 스트림이 본문보다 먼저 알리는 run id — steer 는 이 id 로 간다."""
+TASK_HEADER = "x-aaestro-task"
 
 DEFAULT_STEERED_BY = "operator"
 """steer 본문이 ``by`` 를 생략했을 때의 감사 이름 — control plane 토큰은 사람을 가르지 않는다."""
@@ -143,6 +154,7 @@ def create_app(
     runs: RunService | None = None,
     access: AccessRegistry | None = None,
     enforcer_token: str | None = None,
+    direct: DirectDispatcher | None = None,
 ) -> FastAPI:
     """Build the Control Plane app.
 
@@ -162,6 +174,7 @@ def create_app(
         author: Validates and writes graphs and manifests (#242). 없으면 쓰기
             라우트를 열지 않는다 — 읽기 전용 배포가 있을 수 있다.
         access: The access registry (#277). 없으면 권한 라우트를 열지 않는다.
+        direct: Sends direct tasks to deployed agents (#396). 없으면 direct 라우트를 열지 않는다.
         enforcer_token: 강제 지점이 판정·변경 알림 라우트에 내미는 토큰 — control plane 토큰과
             따로 둔다. 강제 지점이 운영자 권한을 덤으로 갖지 않게.
         token: Bearer token every request must present (#241). None 이면 검사하지
@@ -306,9 +319,14 @@ def create_app(
 
         진행 중 태스크는 **구동 프로세스만** 압니다. 이 표면이 run 을 구동하지 않거나 대상
         에이전트의 실행기가 steer 를 지원하지 않으면 501 입니다.
+
+        저장소에 기록이 있으면 접두사와 무관하게 그래프 run 이다 (그래프 run 제출은 ``direct-``
+        로 시작하는 호출자 지정 id 도 받는다). 기록 없는 ``direct-`` id 만 direct 태스크 표로 간다.
         """
         record = store.get(run_id)
         if record is None:
+            if run_id.startswith(DIRECT_RUN_PREFIX):
+                return await _steer_direct(direct, run_id, body)  # type: ignore[return-value]
             raise unknown_run(run_id)
         request = _parsed(body, SteerRequest)
         # 거절도 남긴다 — 누가 어느 run 에 넣으려다 왜 막혔는지가 감사의 절반이다. 본문은 길이만
@@ -362,6 +380,8 @@ def create_app(
         _mount_deployments(api, deployments)
     if runs is not None:
         _mount_runs(api, runs)
+    if direct is not None:
+        _mount_direct(api, direct)
     audiences = None
     if access is not None:
         from aaestro.orchestrator.access_api import mount_access
@@ -818,4 +838,151 @@ def _mount_images(api: APIRouter, builder: ImageBuilder) -> None:
         return {**_build_view(record), "needs_build": builder.needs_build(name, version)}
 
 
-__all__ = ["RunView", "SteerRequest", "create_app", "unknown_run", "view_of"]
+class DirectConfig(BaseModel):
+    """Execution limits a direct task may set.
+
+    direct 태스크가 고를 수 있는 실행 상한 — 모델 · 도구 timeout 은 열지 않는다.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    timeout_s: float | None = Field(default=None, gt=0, strict=True, allow_inf_nan=False)
+    max_turns: int | None = Field(default=None, gt=0, strict=True)
+    locale: str | None = None
+
+
+class DirectRequest(BaseModel):
+    """The body of `/v1/agents/{name}/invoke` and `/stream`.
+
+    `/v1/agents/{name}/invoke` · `/stream` 본문. id · trace · 노드는 control plane 이 정한다 —
+    본문에 실으면 모르는 키로 거절한다.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    input: dict[str, Any]
+    config: DirectConfig = Field(default_factory=DirectConfig)
+
+
+class DirectInvokeResult(TaskResult):
+    """A direct task's result — ids are the ones the control plane issued.
+
+    direct 태스크 결과. ``task_id`` · ``run_id`` 는 에이전트가 돌려준 값이 아니라 발급한 값이다.
+    """
+
+    # TaskResult 는 버전이 다른 agentd 와의 전송이라 모르는 키를 받지만, 이 응답은 control plane 이
+    # 검증된 TaskResult 로 직접 조립한다 — 조립 자리의 실수가 조용히 사라지지 않게 거절한다
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run_id: str
+    agent: str
+
+
+class _RelayResponse(StreamingResponse):
+    """SSE relay that closes the event source even when the client leaves mid-stream.
+
+    starlette 는 끊긴 응답의 본문 생성기를 닫지 않는다 — 닫지 않으면 진행 중 표와 업스트림
+    연결이 GC 를 기다린다.
+    """
+
+    def __init__(self, events: AsyncGenerator[TaskEvent, None], headers: dict[str, str]) -> None:
+        super().__init__(_frames(events), media_type=SSE_MEDIA_TYPE, headers=headers)
+        self._events = events
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._events.aclose()
+
+
+async def _frames(events: AsyncGenerator[TaskEvent, None]) -> AsyncIterator[bytes]:
+    # agentd 와 같은 프레임 — control plane 은 aaestro.agentd 를 import 하지 않는다
+    async for event in events:
+        yield f"data: {event.model_dump_json()}\n\n".encode()
+
+
+def _prepared(direct: DirectDispatcher, name: str, body: Any) -> DirectTask:
+    request = _parsed(body, DirectRequest)
+    config = TaskConfig(**request.config.model_dump(exclude_none=True))
+    return direct.prepare(name, request.input, config)
+
+
+def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
+    """그래프 밖 단독 태스크 (02 Direct Requests, #396) — run 저장소에 남지 않는다."""
+
+    @api.post("/v1/agents/{name}/invoke")
+    async def invoke_direct(name: str, body: Annotated[Any, Body()]) -> DirectInvokeResult:
+        """동기 실행 — 응답 전에는 id 를 모르므로 실행 중 steer 는 `/stream` 으로."""
+        task = _prepared(direct, name, body)
+        result = await direct.invoke(task)
+        return DirectInvokeResult.model_validate(
+            {
+                **result.model_dump(),
+                "task_id": task.task_id,
+                "run_id": task.run_id,
+                "agent": task.agent,
+            }
+        )
+
+    @api.post("/v1/agents/{name}/stream")
+    async def stream_direct(name: str, body: Annotated[Any, Body()]) -> StreamingResponse:
+        """SSE 중계 — id 는 본문보다 먼저 응답 헤더로 알린다."""
+        task = _prepared(direct, name, body)
+        return _RelayResponse(
+            direct.stream(task), headers={RUN_HEADER: task.run_id, TASK_HEADER: task.task_id}
+        )
+
+
+async def _steer_direct(
+    direct: DirectDispatcher | None, run_id: str, body: Any
+) -> dict[str, Any] | JSONResponse:
+    """진행 중 direct 태스크의 steer — 감사 로그는 그래프 run 의 steer 와 같은 필드다."""
+    request = _parsed(body, SteerRequest)
+    audit: dict[str, Any] = {
+        "graph": DIRECT_GRAPH,
+        "run_id": run_id,
+        "steered_by": request.by,
+        "text_chars": len(request.text),
+        **({"node_id": request.node} if request.node else {}),
+    }
+    if direct is None or request.node is not None:
+        # direct 태스크에는 노드가 없다 — 지정한 노드는 진행 중일 수 없다
+        log.warning("run steer refused", error_code=str(ErrorCode.NF_001), **audit)
+        raise AaestroError(
+            category=ErrorCategory.NOT_FOUND,
+            code=ErrorCode.NF_001,
+            message="direct task is not in flight",
+            details={"run_id": run_id, **({"node_id": request.node} if request.node else {})},
+        )
+    try:
+        receipt = await direct.steer(run_id, request.text, by=request.by)
+    except AaestroError as err:
+        log.warning("run steer refused", error_code=str(err.code), **audit)
+        raise
+    if not receipt.supported:
+        log.warning(
+            "run steer refused",
+            reason="executor does not support steer",
+            agent=receipt.agent,
+            **audit,
+        )
+        return not_driven_here(run_id, f"agent executor does not support steer: {receipt.agent}")
+    return {
+        "run_id": run_id,
+        "node": None,
+        "task_id": receipt.task_id,
+        "agent": receipt.agent,
+        "status": "queued",
+    }
+
+
+__all__ = [
+    "DirectInvokeResult",
+    "DirectRequest",
+    "RunView",
+    "SteerRequest",
+    "create_app",
+    "unknown_run",
+    "view_of",
+]
