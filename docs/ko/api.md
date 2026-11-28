@@ -123,7 +123,8 @@ JSON 요청 본문에 같은 객체 키가 (어느 깊이에서든) 반복되면
 problem 하나는 `{path, code, message, errors, reason}` 이다. `path` 는 파일(또는 모듈 버전
 디렉토리), `errors` 는 스키마 위반이면 문제의 키를 `{field, problem}` 으로, `reason` 은 파일을
 읽지 못한 위치를 말한다 — 중복 키(`duplicate key 'k' at line N`), 파싱 실패
-(`ScannerError at line N, column M`), 텍스트가 아닌 파일(`not valid UTF-8`). 어느 쪽도 거절된
+(`ScannerError at line N, column M`), 텍스트가 아닌 파일(`not valid UTF-8`), 선언 · 설정 YAML 하나의 상한 1 MiB 를 넘는 파일
+(`file is larger than 1048576 bytes` — 상한 + 1 바이트까지만 읽고 파싱 전에 거절한다). 어느 쪽도 거절된
 값이나 입력 조각을 싣지 않는다. 키 이름은 나간다 (64자로 자르고 인쇄할 수 없는 문자는 바꾼다).
 이름 불일치는 기대 이름(`located`)만 싣고 선언에 적힌 이름은 싣지 않는다.
 
@@ -233,6 +234,9 @@ finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" �
 - **사용 중인 선언은 덮어쓰지 못한다.** 실행 중 run 이나 살아 있는 배포가 참조하면 거절된다
   (`VAL_002`, "agent is currently deployed — tear the deployment down first"). 배포를 먼저
   해체한다.
+- **직렬화한 선언이 1 MiB 를 넘으면 거절된다** (`400`, `VAL_002`, `details` 는 `size_bytes` 와
+  `max_bytes` 뿐) — 아무것도 쓰기 전에 거절하며, 읽는 쪽 상한과 같은 값이라 저장된 선언은
+  항상 다시 읽힌다.
 
 쓰기는 원자적이다 — 같은 디렉토리의 임시 파일에 쓴 뒤 rename 하므로, 쓰는 도중 죽어도
 잘린 선언이 남지 않는다.
