@@ -748,6 +748,18 @@ _VOLUME_NAME_PATTERN = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]+$")
 # 실 daemon 에서 255자 이름은 만들어지고 256자는 "file name too long" 으로 실패한다
 # (local 드라이버가 이름을 디렉토리 이름으로 쓴다).
 MAX_VOLUME_NAME_LENGTH = 255
+ARTIFACT_VOLUME_NAME = "artifacts"
+"""runtime 이 artifact 볼륨에 쓰는 이름 — 매니페스트가 선언할 수 없다 (local 볼륨과 겹친다)."""
+
+
+def group_artifact_volume_name(group: str) -> str:
+    """Docker volume name of a group's artifact scope — 선언 볼륨과 겹치지 않는다.
+
+    `aaestro.` 로 시작한다.
+
+    그룹 멤버가 함께 쓰는 볼륨이다 (02 Volumes). 선언 볼륨은 `aaestro-<agent>.<name>` 이다.
+    """
+    return f"aaestro.group.{group}.{ARTIFACT_VOLUME_NAME}"
 
 
 def agent_volume_name(agent: str, volume: str) -> str:
@@ -778,6 +790,8 @@ class VolumeSpec(BaseModel):
         """볼륨 출처는 Docker 이름 있는 볼륨만 — 호스트 경로 bind 는 부류째 금지."""
         if len(value) > MAX_VOLUME_NAME_LENGTH or not _VOLUME_NAME_PATTERN.fullmatch(value):
             raise ValueError("volume name must be a docker named volume, not a host path")
+        if value == ARTIFACT_VOLUME_NAME:
+            raise ValueError("volume name is reserved for the runtime's artifact volumes")
         return value
 
     @field_validator("mount_path")
@@ -1054,6 +1068,21 @@ class AgentManifest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_artifact_scope_names_differ(self) -> AgentManifest:
+        """에이전트 이름이 자기 그룹 · `global` 과 같으면 artifact 참조가 스코프를 가리지 못한다.
+
+        참조 `artifact://<이름>/key` 는 스코프의 **이름**만 싣고, agentd 는 그것을 local → group →
+        global 순으로 맞춘다 — 이름이 같으면 group · global 산출물의 참조가 local 로 읽힌다 (#719).
+        마운트 경로가 겹친다는 이유가 아니다 (그것은 종류별 고정 지점으로 풀렸다): 참조 형식은 노드
+        간 전달 계약이라 바꾸지 않고, 겹치는 선언을 거절한다. 값은 싣지 않는다 — 위치만.
+        """
+        if self.metadata.group and self.name == self.metadata.group:
+            raise ValueError("metadata.name must differ from metadata.group (artifact scope names)")
+        if self.name == RESERVED_GLOBAL_GROUP:
+            raise ValueError("metadata.name must not be the reserved artifact scope name 'global'")
+        return self
+
+    @model_validator(mode="after")
     def _check_volume_names_fit(self) -> AgentManifest:
         """에이전트 이름을 붙인 볼륨 이름이 Docker 상한 안인지 — 기동 전 배포 검증에서 거절."""
         for index, volume in enumerate(self.spec.runtime.volumes):
@@ -1062,6 +1091,20 @@ class AgentManifest(BaseModel):
                 raise ValueError(
                     f"spec.runtime.volumes[{index}].name exceeds {MAX_VOLUME_NAME_LENGTH} "
                     "characters once prefixed with the agent name"
+                )
+        # runtime 이 거는 artifact 볼륨 (local · 소속 group) 도 같은 상한이다 — 검증을 통과하고
+        # Docker 에서 실패하지 않게 여기서 거절한다 (#719)
+        local = agent_volume_name(self.name, ARTIFACT_VOLUME_NAME)
+        artifact_volumes = [("metadata.name", local)]
+        if self.metadata.group:
+            artifact_volumes.append(
+                ("metadata.group", group_artifact_volume_name(self.metadata.group))
+            )
+        for field, artifact_volume in artifact_volumes:
+            if len(artifact_volume) > MAX_VOLUME_NAME_LENGTH:
+                raise ValueError(
+                    f"{field} makes the artifact volume name exceed {MAX_VOLUME_NAME_LENGTH} "
+                    "characters"
                 )
         return self
 

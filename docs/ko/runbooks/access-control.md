@@ -132,6 +132,26 @@ reachable from isolated agents through the network gateway`). 루프백에 바�
 
 기록 찾기: `GET /v1/access/agents/{name}` 의 `rules` 에서 kind 가 `egress` 이고 target 이 두 호스트 중 하나인 것.
 
+## #740 이전의 결정 provider 기록
+
+#740 전에는 결정 provider 종단을 `<provider>.decision.invalid` 에 대한 `egress` 로 판정했다. 지금은
+provider 이름 (`jev`) 에 대한 `decision` 이고, 선언은 매니페스트의 `spec.decision.provider` 뿐이다. 권한
+저장소에 이미 있는 기록은 고쳐 쓰지 않는다:
+
+- `<provider>.decision.invalid` 에 대한 `egress` **회수** (`effect: deny`) 는 여전히 그 결정 provider 를
+  끊는다 — 레지스트리가 그것을 `decision` 회수로 세므로 업그레이드가 회수를 조용히 풀지 않는다. 만든 시점과
+  무관하다. 새 형식으로 옮기려면 같은 에이전트에 `decision` / `<provider>` 를 회수한 뒤 옛 기록을 되돌린다.
+- `<provider>.decision.invalid` 에 대한 `egress` **부여** (`effect: allow`) 는 더 이상 결정 종단을 열지 않는다.
+  다른 것도 열지 않는다 — CONNECT 창구는 `.invalid` 목적지를 모두 거절한다. 스스로 만료되며, 목록을 정리하고
+  싶으면 되돌린다.
+- `spec.decision` 없이 `runtime.egress: [<provider>.decision.invalid]` 나 그런 부여로만 결정 provider 에 닿던
+  에이전트는 이제 `403 ACC_001` 이고 쓰임은 원래 경로로 간다 (unavailable). 판정이 필요하면 `spec.decision` 을
+  선언하고 재배포한다.
+- `runtime.egress` 와 상한의 `egress` 에 있는 `<provider>.decision.invalid` 는 지운다 — 이제 아무 뜻이 없다.
+
+결정 호출이 거부됐는데 `rules` 에 `decision` 기록이 없으면 회수는 `<provider>.decision.invalid` 에 대한
+`egress` 기록이다.
+
 ## 권한을 넓힐 때
 
 운영자는 부여하지 않는다. 작업 에이전트가 A2A 로 권한 에이전트에게 요청하고, 레지스트리가 줄 수 있는

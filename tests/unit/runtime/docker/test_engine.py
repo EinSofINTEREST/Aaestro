@@ -537,11 +537,15 @@ GOOD_HARDENING = {
     "PidsLimit": 256,
     "NanoCpus": 1_000_000_000,
     "Memory": 1024**3,
-    # 에이전트 기본 스펙의 tmpfs 두 경로 — `--tmpfs` 는 `Mounts` 에 보이지 않는다
-    "Mounts": [],
+    # 에이전트 기본 스펙의 tmpfs 두 경로 — `--tmpfs` 는 `Mounts` 에 보이지 않는다.
+    # 기본 스펙은 artifact 스코프 볼륨 (local rw · global ro) 도 건다 (#719)
+    "Mounts": inspect_mounts(build_container_spec(make_manifest()).to_docker_kwargs())["Mounts"],
     "Tmpfs": {"/tmp": "mode=1777", "/workspace": "mode=1777"},  # noqa: S108 — 컨테이너 안 경로다
 }
 
+
+ARTIFACT_MOUNTS = GOOD_HARDENING["Mounts"]
+"""기본 스펙이 거는 artifact 스코프 볼륨 — `Mounts` 를 덮어쓰는 테스트가 함께 싣는다."""
 
 QA_DEVICE = {"PathOnHost": "/dev/null", "PathInContainer": "/dev/qa", "CgroupPermissions": "rwm"}
 # SDK `DeviceRequest(count=1, capabilities=[["gpu"]])` 가 남기는 inspect 모양 (daemon 29.1 실측)
@@ -879,7 +883,7 @@ async def test_verify_isolation_refuses_a_container_on_the_old_unprefixed_volume
 )  # fmt: skip
 async def test_verify_isolation_refuses_tmpfs_its_spec_did_not_declare(label, tmpfs, extra):
     with pytest.raises(AaestroError) as caught:
-        await verify({**GOOD_HARDENING, "Tmpfs": tmpfs, "Mounts": extra})
+        await verify({**GOOD_HARDENING, "Tmpfs": tmpfs, "Mounts": [*ARTIFACT_MOUNTS, *extra]})
 
     assert caught.value.details["fields"] == ["Tmpfs"], label
 
@@ -889,7 +893,10 @@ async def test_verify_isolation_accepts_a_tmpfs_reported_through_mounts():
     found = {
         **GOOD_HARDENING,
         "Tmpfs": {"/tmp": "mode=1777"},  # noqa: S108 — 컨테이너 안 경로다
-        "Mounts": [{"Type": "tmpfs", "Source": "", "Destination": "/workspace", "RW": True}],
+        "Mounts": [
+            *ARTIFACT_MOUNTS,
+            {"Type": "tmpfs", "Source": "", "Destination": "/workspace", "RW": True},
+        ],
     }
     await verify(found)
 
@@ -907,7 +914,8 @@ DATA_IMAGE = {IMAGE_ID: {"/data"}}
 
 
 def from_image(**found):
-    return {**GOOD_HARDENING, "Image": IMAGE_ID, **found}
+    mounts = [*ARTIFACT_MOUNTS, *found.pop("Mounts", ())]
+    return {**GOOD_HARDENING, "Image": IMAGE_ID, **found, "Mounts": mounts}
 
 
 async def test_verify_isolation_accepts_an_anonymous_volume_the_image_declared():
@@ -920,7 +928,7 @@ async def test_verify_isolation_accepts_an_anonymous_volume_the_image_declared()
     [
         ("outside the image volumes", from_image(Mounts=[anonymous("/other")]), None, DATA_IMAGE),
         ("image declares no volumes", from_image(Mounts=[anonymous("/data")]), None, None),
-        ("no image reported", {**GOOD_HARDENING, "Mounts": [anonymous("/data")]}, None,
+        ("no image reported", {**from_image(Mounts=[anonymous("/data")]), "Image": ""}, None,
          DATA_IMAGE),
         ("named volume at an image volume path",
          from_image(Mounts=[anonymous("/data", "beta-cache")]), None, DATA_IMAGE),
@@ -1035,6 +1043,12 @@ async def test_verify_isolation_compares_normalized_paths():
 
 def inspect_shape(kwargs):
     """생성 인자를 `docker inspect` 가 보고하는 모양으로 — 정상 컨테이너가 이렇게 보인다."""
+    found = inspect_mounts(kwargs)
+    # 이름 있는 볼륨은 `inspect_hardening` 이 붙인 볼륨 inspect 값을 통과해야 한다 (`_plain_volume`)
+    found["Mounts"] = [
+        {**m, "Volume": {"Driver": "local", "Options": {}}} if m["Type"] == "volume" else m
+        for m in found["Mounts"]
+    ]
     return {
         "CapDrop": kwargs["cap_drop"],
         "ReadonlyRootfs": kwargs["read_only"],
@@ -1046,7 +1060,7 @@ def inspect_shape(kwargs):
         "Memory": kwargs.get("mem_limit", 1024**3),
         "MaskedPaths": DEFAULT_MASKED_PATHS,
         "ReadonlyPaths": DEFAULT_READONLY_PATHS,
-        **inspect_mounts(kwargs),
+        **found,
     }
 
 
@@ -1142,8 +1156,8 @@ async def test_stop_removes_the_anonymous_volumes_but_not_a_tmpfs_covered_path()
     assert client.anonymous_volumes[handle.container_id] == {"/data"}
     # 익명 볼륨이 Mounts 에 실제로 보이고, 기동 경화 대조가 `_image_volume` 예외로 통과시킨다
     mounts = client.hardening_of(handle.container_id)["Mounts"]
-    assert [m["Destination"] for m in mounts] == ["/data"]
-    assert len(mounts[0]["Name"]) == 64
+    anonymous_mounts = [m for m in mounts if len(m["Name"]) == 64]
+    assert [m["Destination"] for m in anonymous_mounts] == ["/data"]
 
     await docker.stop(handle)
 

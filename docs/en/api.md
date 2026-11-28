@@ -598,8 +598,56 @@ declaration whose combined name exceeds Docker's 255 characters fails validation
 the message names the position, not the name).
 
 A `mount_path` equal to, above, or inside a path the runtime owns (`/app` with its declaration and
-module mounts, the `/tmp` and `/workspace` tmpfs) fails deployment with `VAL_002` (`details` names
-the field and the kind of runtime path). Paths inside the tmpfs are allowed (`/tmp/.claude`).
+module mounts, the `/artifacts` scope mounts, the `/tmp` and `/workspace` tmpfs) fails deployment
+with `VAL_002` (`details` names the field and the kind of runtime path). Paths inside the tmpfs are
+allowed (`/tmp/.claude`).
+
+### Artifact scope volumes
+
+Besides the declared volumes, the runtime mounts the artifact scopes an agent can reach
+(01 Scoped Resources) at fixed directories and sets `AAESTRO_ARTIFACT_ROOT=/artifacts`:
+
+| Scope | Volume | Mount | Mode |
+|---|---|---|---|
+| local | `aaestro-<agent>.artifacts` | `/artifacts/local` | `rw` |
+| group (members only) | `aaestro.group.<group>.artifacts` | `/artifacts/group` | `rw` — shared by the group's members |
+| global | `aaestro.global.artifacts` | `/artifacts/global` | `ro` — enforced outside the container |
+
+The mount points are the scope *kinds*, not names: the base image creates `/artifacts/local`,
+`/artifacts/group` and `/artifacts/global` owned by uid 1000, and a new named volume inherits that
+ownership — without it a fresh volume is root-owned and the agent cannot write. agentd keeps the
+`artifact://<agent|group|global>/<key>` reference form; the files sit one directory deeper
+(`/artifacts/local/<agent>/<key>`). Rebuild the base image (`make build`) after pulling this change —
+an older base image has no such directories. **Custom agent images baked from the material store
+are rebuilt too** (`aaestro agent-build`): an image built on an older base keeps passing the build
+record check (`RT_012`), but its fresh volumes are root-owned, so the first `put` fails with
+`STOR_003`. agentd checks the writable scopes once at startup — on failure it logs the WARN
+`artifact scope not writable` (`agent`, `scope`) and reports `degraded` health (the agent still
+starts, so agents that never use artifacts are not killed).
+
+An agent name must differ from its own group's name and from `global` (`VAL_002`, the field is named,
+the value is not echoed): the reference `artifact://<name>/<key>` carries only the scope *name* and is
+resolved local → group → global, so equal names would read a group or global artifact from the local
+scope. The reference format is the contract between nodes and is not changed.
+
+Group and global are the exception to "no volume sharing between agents": membership is the access
+boundary, and a non-member never gets the group volume. The names cannot collide with a declared
+volume (`aaestro-<agent>.<name>`): group and global start with `aaestro.`, and a manifest cannot
+declare a volume named `artifacts` (`VAL_002`, it would be the local volume). The quotas the
+container cannot read from `groups/*.yaml` are passed as
+`AAESTRO_ARTIFACT_QUOTAS=group=<bytes>` — only when the group declares `spec.artifacts.quota`
+(no declaration, no key; local has no declaration and global is read-only, so neither is passed).
+**The quota is a write check inside agentd, not a disk limit on the volume** — code inside the
+container that writes to the volume directly can exceed it (01 Access Control: a check inside the
+controlled container is not enforcement). To pre-fill the global scope, create the volume
+`aaestro.global.artifacts` and copy the files under its `global/` directory, the same way as a
+declared volume (see above).
+The artifact volume names count against Docker's 255-character limit like declared ones: an agent or
+group name that makes `aaestro-<agent>.artifacts` or `aaestro.group.<group>.artifacts` too long fails
+deployment validation (`VAL_002`). The quota lock (`.quota.lock`) is a `flock` in the
+group directory, and it holds between containers sharing the volume. Start, restart and reattach
+all go through the same spec builder; a container started before these mounts existed fails the
+reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.
 
 - **Fill a pre-populated volume under the mounted name.** Docker creates a missing named volume
   empty at start, and a `read_only` mount of an empty volume fails quietly inside the agent. For
@@ -867,12 +915,14 @@ In order, first match wins:
 A revocation therefore beats both the declaration and any grant. For memory, revoking with
 `mode: "rw"` removes writing only — reading stays.
 
-Step 2 counts only for a resource kind whose enforcement point is in place — today, all five:
-`memory`, `a2a`, `egress`, `mcp_tool` and `model`. For `a2a` the declaration is the `connections` of the graph
+Step 2 counts only for a resource kind whose enforcement point is in place — today, all six:
+`memory`, `a2a`, `egress`, `mcp_tool`, `model` and `decision`. For `a2a` the declaration is the `connections` of the graph
 the caller is **currently deployed in**; a graph on disk that is not deployed grants nothing. For
-`egress` it is the manifest's `runtime.egress`, the decision provider's name and any external MCP
-server's host. For `model` (the provider name — `anthropic`, `openai-compat`) it is the providers in
-the manifest's `spec.model`, fallbacks included; `runtime.egress` never declares one (#399). For `mcp_tool` (`server/tool`) it is every tool of a remote server the manifest
+`egress` it is the manifest's `runtime.egress` and any external MCP server's host. For `model` (the
+provider name — `anthropic`, `openai-compat`) it is the providers in the manifest's `spec.model`,
+fallbacks included; `runtime.egress` never declares one (#399). For `decision` (the decision provider
+name from the configuration's `decision.providers` — `jev`) it is the manifest's
+`spec.decision.provider` only; `runtime.egress` never declares one (#740). For `mcp_tool` (`server/tool`) it is every tool of a remote server the manifest
 declares, or only its `allowed_tools` when those are listed.
 Each kind's declaration check is wired together with the enforcement point that uses it, so the
 declaration and its enforcement cannot drift apart. Until then, a declaration contributes
@@ -918,8 +968,9 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
   http://127.0.0.1:8700/v1/access/grants
 ```
 
-`kind` is `memory`, `egress`, `mcp_tool`, `a2a` or `model` (operators may revoke `model`; no
-ceiling lists it, so a permission agent's `model` grant is always `403 ACC_003`); `mode` (`ro`/`rw`) is required for memory
+`kind` is `memory`, `egress`, `mcp_tool`, `a2a`, `model` or `decision` (operators may revoke `model`
+and `decision`; no ceiling lists them, so a permission agent's grant of either is always
+`403 ACC_003`); `mode` (`ro`/`rw`) is required for memory
 and must be absent otherwise. A mode that does not fit the kind is `400` (`VAL_002`) on every
 access route, including revocations and decisions. `201` returns the record:
 
@@ -1215,6 +1266,7 @@ to anything outside. It hosts no tools; it decides and forwards.
 |---|---|---|
 | CONNECT (`8080`) | HTTPS through `HTTPS_PROXY`, identity as proxy credentials | `egress` on `host[:port]` — `:443` is left out |
 | Provider (`8081`) | model API calls to `ANTHROPIC_BASE_URL` / `OPENAI_COMPAT_BASE_URL`, identity in place of the key | `model` on the provider name (`anthropic`, `openai-compat`) |
+| Provider (`8081`) `/decision/{name}/…` | decision provider calls, identity as `Authorization: Bearer` | `decision` on the decision provider name (`jev`, #740) |
 
 The proxy never looks inside TLS. For model calls it removes the agent's identity, adds the key it
 holds, and streams the provider's answer back, so **the agent's environment never has the model key**
@@ -1260,6 +1312,12 @@ operator's key is attached), and declaring a provider does not open a CONNECT tu
 Only `spec.model` declares a provider, and no expansion ceiling lists one, so a permission agent
 cannot hand out model access either. Upgrading from before #399: see
 [Model provider records from before #399](runbooks/access-control.md#model-provider-records-from-before-399).
+
+Decision provider calls follow the same rule as `decision` on the provider name (#740) — before, they
+were `egress` on `<provider>.decision.invalid`, so `runtime.egress` or a ceiling's `egress` could open
+them for an agent with no `spec.decision`. Only `spec.decision.provider` declares one, and no ceiling
+lists it. Upgrading: see
+[Decision provider records from before #740](runbooks/access-control.md#decision-provider-records-from-before-740).
 
 Turn it on in the control plane:
 
@@ -1580,7 +1638,8 @@ With or without a registry, an agent's A2A port answers two things only: the age
   `canceled` task, so the SDK's internal registry of active tasks lets it go too (#420).
 - **Refusals are counted on the callee.** `aaestro_a2a_refusals_total{callee, reason}` counts the
   requests the callee turned away — `no_credential`, `denied`, `unreachable`
-  (the registry could not be reached), `malformed`, `too_deep`, `unsupported`. Requests the SDK
+  (the registry could not be reached — the caller gets a retryable `ACC_002`, not `A2A_004`), `misconfigured`
+  (the registry rejected the callee's own credential — an operator fix, logged at ERROR), `malformed` (an over-long ticket counts here too), `too_deep`, `unsupported`. Requests the SDK
   rejects with a JSON-RPC error code are counted too (#724): unparseable JSON, a request that is
   not JSON-RPC, invalid params and a wrong `A2A-Version` as `malformed`, an unknown method as
   `unsupported`. They are counted by the response code, so the same codes raised by the SDK after

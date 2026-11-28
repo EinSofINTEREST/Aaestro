@@ -52,6 +52,7 @@ from aaestro.runtime.spec import (
     A2A_PEERS_ENV,
     A2A_PORT_LABEL,
     A2A_SECRET_ENV,
+    ARTIFACT_ROOT_PATH,
     DEFAULT_CONTROL_PORT,
     DEPLOYMENT_LABEL,
     WRITABLE_TMPFS,
@@ -369,6 +370,7 @@ RUNTIME_OWNED_PATHS: Final[tuple[tuple[str, str], ...]] = (
     (DECLARATION_MOUNT_PATH, "declaration"),
     *((f"{MODULES_MOUNT_PATH}/{t}", "modules") for t in MODULE_TYPES),
     (IMAGE_CODE_PATH, "image"),
+    (ARTIFACT_ROOT_PATH, "artifacts"),
     *((path, "tmpfs") for path in WRITABLE_TMPFS),
 )
 """런타임이 컨테이너 안에서 소유하는 경로와 그 종류.

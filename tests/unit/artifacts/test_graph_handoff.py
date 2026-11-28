@@ -196,3 +196,104 @@ async def test_an_injected_quota_is_enforced_on_the_real_path(tmp_path, monkeypa
         await built.put("too-big", b"x" * 200)
 
     assert exc_info.value.code == ErrorCode.ART_002
+
+
+async def test_each_scope_lives_under_its_own_mount_directory(tmp_path, monkeypatch):
+    """스코프 종류마다 볼륨이 `ROOT/<종류>` 에 걸린다 — 저장이 그 아래로 간다 (#719)."""
+
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
+
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+    built = _artifact_store(load_manifest("researcher"))
+
+    local = await built.put("a", b"1")
+    group = await built.put("b", b"2", scope=ArtifactScope.GROUP)
+
+    # 참조는 이름을 유지한다
+    assert (local, group) == ("artifact://researcher/a", "artifact://research/b")
+    assert (tmp_path / "local" / "researcher" / "a").read_bytes() == b"1"
+    assert (tmp_path / "group" / "research" / "b").read_bytes() == b"2"
+    assert built.stores[ArtifactScope.GLOBAL].root == tmp_path / "global"
+
+
+# --- 쓸 수 없는 스코프 디렉토리 (#719) ----------------------------------------------------
+
+
+@pytest.fixture
+def locked_root(tmp_path, monkeypatch):
+    """local 마운트가 쓸 수 없는 루트 — 옛 base 위의 새 볼륨 (root 소유) 과 같은 모양."""
+    import os
+
+    if os.geteuid() == 0:
+        pytest.skip("root 는 권한 비트를 무시한다")
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV
+
+    (tmp_path / "local").mkdir(mode=0o500)
+    (tmp_path / "group").mkdir()
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+    yield tmp_path
+    (tmp_path / "local").chmod(0o700)
+
+
+def test_an_unwritable_scope_warns_and_does_not_stop_the_agent(locked_root, monkeypatch):
+    import structlog
+    import structlog.testing
+
+    from aaestro.agentd import __main__ as agentd_main
+
+    monkeypatch.setattr(agentd_main, "log", structlog.get_logger("test"))
+    with structlog.testing.capture_logs() as logs:
+        built = agentd_main._artifact_store(load_manifest("researcher"))
+
+    assert built.unwritable == (ArtifactScope.LOCAL,)
+    [warning] = [e for e in logs if e["event"] == "artifact scope not writable"]
+    assert warning["agent"] == "researcher"
+    assert warning["scope"] == "local"
+    assert warning["log_level"] == "warning"
+    # 확인이 흔적을 남기지 않는다
+    assert list((locked_root / "group" / "research").iterdir()) == []
+
+
+def test_an_unwritable_scope_makes_health_degraded(locked_root):
+    from types import SimpleNamespace
+
+    from aaestro.agentd.__main__ import _artifact_store
+    from aaestro.agentd.health import agent_health
+
+    executor = SimpleNamespace(artifacts=_artifact_store(load_manifest("researcher")))
+
+    health = agent_health(executor)
+
+    assert health.status == "degraded"
+    assert health.components["artifacts"].detail == "artifact scope not writable: local"
+
+
+def test_writable_scopes_leave_health_alone(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
+    from aaestro.agentd.health import agent_health
+
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+    built = _artifact_store(load_manifest("researcher"))
+
+    assert built.unwritable == ()
+    assert "artifacts" not in agent_health(SimpleNamespace(artifacts=built)).components
+
+
+async def test_a_group_reference_never_reads_the_local_scope(tmp_path, monkeypatch):
+    """재현 (#719): 이름이 같으면 group 참조가 local 로 읽혔다 — 매니페스트가 그런 선언을 거절한다.
+
+    참조는 스코프의 **이름**만 싣는다. 이름이 겹치지 않는 선언에서는 같은 키의 local · group
+    산출물이 각자의 참조로 각자를 읽는다.
+    """
+
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
+
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+    built = _artifact_store(load_manifest("researcher"))
+
+    local = await built.put("k", b"LOCAL")
+    group = await built.put("k", b"GROUP", scope=ArtifactScope.GROUP)
+
+    assert (await built.get(local), await built.get(group)) == (b"LOCAL", b"GROUP")

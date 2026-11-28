@@ -239,7 +239,9 @@ local   ─ 개별 에이전트                (agents/<name>/manifest.yaml)
 | Resource quota | 호스트 총량 | 그룹 합계 상한 | manifest limit |
 
 상세 규칙: secrets 는 [02-agent-implementation.md](02-agent-implementation.md),
-memory 는 [09-memory-context.md](09-memory-context.md).
+memory 는 [09-memory-context.md](09-memory-context.md). Artifact 저장은 runtime 이 스코프별 볼륨
+(local · 소속 group rw, global ro) 과 group · global 의 `spec.artifacts.quota` 를 컨테이너에 넣는다
+(02 Volumes).
 
 ### Group Specification
 
@@ -335,6 +337,7 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
 | `egress` | 목적지 `host[:port]` | — | Egress Proxy |
 | `mcp_tool` | `server/tool` (원격 MCP 만) | — | Egress Proxy (base URL 종단) |
 | `model` | 모델 provider 이름 (`anthropic`, `openai-compat`) — 선언은 manifest `spec.model` (primary · fallback) 뿐, `runtime.egress` 와 확장 상한은 열지 못한다 (#399) | — | Egress Proxy (base URL 종단, 운영자 키 주입) |
+| `decision` | 결정 provider 이름 (설정 `decision.providers` 의 키 — `jev`) — 선언은 manifest `spec.decision.provider` 뿐, `runtime.egress` 와 확장 상한은 열지 못한다. 모델 provider 와 이름 공간이 겹칠 수 있어 `model` 과도 갈린다 (#740) | — | Egress Proxy (base URL 종단, 운영자 키 주입) |
 | `a2a` | 피호출자 에이전트 | — | 피호출자 A2A 서버 |
 
 1. **선언이 기본 권한이다**: 매니페스트·그룹·그래프(`connections`)가 선언한 권한이 배포 시점의

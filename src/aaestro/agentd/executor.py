@@ -414,6 +414,11 @@ class Executor:
         return self._services.decision
 
     @property
+    def artifacts(self) -> Any:
+        """artifact 스코프 묶음 — health 가 쓸 수 없는 스코프를 본다."""
+        return self._services.artifacts
+
+    @property
     def binding(self) -> ModuleBinding:
         """지금 새 태스크가 잡을 모듈 묶음."""
         return self._binding
@@ -500,6 +505,29 @@ class Executor:
         Returns:
             The task result, successful or failed.
         """
+        joined = await self._join(task)
+        if isinstance(joined, TaskResult):
+            return joined
+        task, key = joined, task.key
+
+        owned: asyncio.Future[TaskResult] = asyncio.get_running_loop().create_future()
+        self._running[key] = owned
+        try:
+            result = await self._execute(task)
+        except BaseException:
+            owned.cancel()
+            raise
+        finally:
+            del self._running[key]
+        owned.set_result(result)
+        return result
+
+    async def _join(self, task: TaskRequest) -> TaskResult | TaskRequest:
+        """같은 키의 앞선 실행에 합류하거나 기억한 결과를 찾는다 — execute 와 stream 공용.
+
+        결과가 있으면 (합류 · 기억 · 대기 중 마감) 그것을, 없으면 이쪽이 실행할 태스크를 돌려준다
+        — 기다렸다면 남은 마감만 실은 사본이다.
+        """
         key = task.key
         # 합류 대기도 태스크 마감 안이다 — 옛 실행의 정리 시간이 마감 밖에서 흐르지 않게 (#416)
         deadline = asyncio.get_running_loop().time() + task.config.timeout_s
@@ -522,26 +550,14 @@ class Executor:
         cached = remembered.get(key) if remembered is not None else None
         if cached is not None:
             return cached
-
-        if waited:
-            # 대기 뒤 실행은 남은 마감만 쓴다 — 합쳐서 config.timeout_s 다
-            remaining = deadline - asyncio.get_running_loop().time()
-            if remaining <= 0:
-                return TaskResult.failed(task, self._timeout_error(task))
-            config = task.config.model_copy(update={"timeout_s": remaining})
-            task = task.model_copy(update={"config": config})
-
-        owned: asyncio.Future[TaskResult] = asyncio.get_running_loop().create_future()
-        self._running[key] = owned
-        try:
-            result = await self._execute(task)
-        except BaseException:
-            owned.cancel()
-            raise
-        finally:
-            del self._running[key]
-        owned.set_result(result)
-        return result
+        if not waited:
+            return task
+        # 대기 뒤 실행은 남은 마감만 쓴다 — 합쳐서 config.timeout_s 다
+        remaining = deadline - asyncio.get_running_loop().time()
+        if remaining <= 0:
+            return TaskResult.failed(task, self._timeout_error(task))
+        config = task.config.model_copy(update={"timeout_s": remaining})
+        return task.model_copy(update={"config": config})
 
     async def _execute(self, task: TaskRequest) -> TaskResult:
         started = time.perf_counter()
@@ -912,12 +928,47 @@ class Executor:
         ``TO_001`` 이벤트로 끝냅니다. 스트리밍은 장시간 태스크의 경로라
         멈춘 provider 를 만날 가능성이 가장 높습니다.
 
+        멱등성은 ``execute`` 와 같은 키 · 같은 기억을 쓴다 (#704): 같은 키로 진행 중인 실행
+        (``execute`` 든 ``stream`` 이든) 이 있으면 그 결과를 기다려 종료 이벤트 하나만 내고,
+        완료된 키면 다시 돌지 않고 기억한 결과의 종료 이벤트 하나로 끝난다. 합류 · 기억 응답은
+        실행이 아니므로 부분 이벤트도 태스크 완료 로그도 없다.
+        소유자 스트림은 끝까지 소비하거나 ``aclose`` 해야 한다 — 합류한 쪽이 그 결과를 기다린다.
+
         Args:
             task: The task to run.
 
         Yields:
             Token, tool call/result, and terminal done/error events.
         """
+        joined = await self._join(task)
+        if isinstance(joined, TaskResult):
+            yield _terminal_event(joined)
+            return
+        task, key = joined, task.key
+
+        # 이 스트림이 소유자다 — 같은 키의 execute · stream 이 이 실행에 합류한다
+        owned: asyncio.Future[TaskResult] = asyncio.get_running_loop().create_future()
+        self._running[key] = owned
+        try:
+            async with aclosing(self._owned_stream(task)) as events:
+                async for event in events:
+                    if isinstance(event, DoneEvent | ErrorEvent) and not owned.done():
+                        result = _event_result(task, event)
+                        # execute 와 같은 규칙 — 성공과 영구 실패만 기억한다
+                        if result.error is None or not result.error.retryable:
+                            self._remember(key, result)
+                        owned.set_result(result)
+                        del self._running[key]
+                    yield event
+        finally:
+            # 종료 이벤트 없이 끝났다 (취소 · 소비자 이탈) — 기다리던 쪽이 매달리지 않게 끊는다
+            if not owned.done():
+                owned.cancel()
+            if self._running.get(key) is owned:
+                del self._running[key]
+
+    async def _owned_stream(self, task: TaskRequest) -> AsyncGenerator[TaskEvent]:
+        """소유자 스트림의 실행 — 마감과 태스크 완료 로그를 붙인다."""
         deadline = asyncio.get_running_loop().time() + task.config.timeout_s
         started = time.perf_counter()
         tally = _UsageTally()
@@ -1278,6 +1329,24 @@ _ISSUER_PROBLEMS: Final = {
     IdentifierProblem.SURROUNDING_WHITESPACE: SteerProblem.ISSUER_NOT_PRINTABLE,
 }
 """식별자 사유 → steer 의 닫힌 거절 문구. ``trimmed=False`` 라 앞뒤 공백 사유는 나오지 않는다."""
+
+
+def _terminal_event(result: TaskResult) -> TaskEvent:
+    """기억 · 합류한 결과를 스트림의 종료 이벤트 하나로 바꾼다."""
+    if result.error is not None:
+        return ErrorEvent(task_id=result.task_id, error=result.error, usage=result.usage)
+    return DoneEvent(
+        task_id=result.task_id, status=result.status, output=result.output, usage=result.usage
+    )
+
+
+def _event_result(task: TaskRequest, event: DoneEvent | ErrorEvent) -> TaskResult:
+    """소유자 스트림의 종료 이벤트를 합류한 쪽이 받을 결과로 바꾼다."""
+    if isinstance(event, ErrorEvent):
+        return TaskResult.failed(task, event.error, usage=event.usage)
+    return TaskResult(
+        task_id=task.task_id, status=event.status, output=event.output, usage=event.usage
+    )
 
 
 def _steer_problem(text: str, by: str, *, waiting: int) -> SteerProblem | None:
