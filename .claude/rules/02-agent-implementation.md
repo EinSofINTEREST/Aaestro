@@ -87,6 +87,15 @@ class TaskResult(BaseModel):
    - **같은 호출자의** 동일 `task_id` 재호출은 안전해야 함 (재시도/재개 시나리오). `task_id` 는
      보낸 쪽이 고르므로 멱등 키는 (호출자, `task_id`) 다 — 다른 호출자의 같은 id 는 다른 태스크다
      ([03-protocol-integration.md](03-protocol-integration.md) A2A Client Rules 8)
+   - 그래프 노드 태스크의 `task_id` 는 재개를 넘어 결정적이다 (#743): `uuid5(run_id | nonce | epoch | 입력 출처 |
+     node_id | 통과 수)` (`orchestrator/builder.py` `node_task_id`). 임대 만료로 가져간 재개는 죽은 소유자와
+     같은 id 를 같은 레플리카 (task_id 해시) 로 보내 이 합류로 한 번만 돈다. `nonce` 는 run 기록을 처음 만들
+     때 정한 무작위 값이고 재개 (claim · reopen) 는 기록의 값을 읽는다 — 저장소가 없거나 초기화돼 같은 run id 를
+     다시 쓰는 run 이 앞선 run 의 완료 결과에 합류하지 않게 (저장소가 없으면 프로세스의 앞선 핸들이 쥔다, 옛
+     기록의 빈 nonce 는 처음 이어받는 소유자가 채운다). `epoch` 는 끝난 run 을 다시 열 때만, service 의 시도
+     수는 실패 뒤 같은 입력을 다시 돌 때만 오른다 — 영구 실패의 완료 캐시를 재개가 그대로 돌려받지 않게.
+     입력은 키에 넣지 않는다 (같은 범위 · 통과의 입력은 같은 checkpoint 에서 온다). 구동기가 범위를 싣지 않은
+     실행 (직접 ainvoke) 은 무작위 id 다
    - 외부 부수효과가 있는 tool 은 task_id 기반 중복 방지 적용
 
 4. **Error Handling**

@@ -201,7 +201,7 @@ spec:
      알린다. 경계의 **뜻** 은 그와 별개로 시스템 자리의 프레임워크 지시 (Rules 6) 가 매 호출 싣는다
    - 경계 훅을 거치지 않고 출력하거나 쳐진 경계를 고쳐 쓰는 구문은 로드 (`MOD_003`) 와 렌더
      (`MOD_004`) 에서 거절한다. 그보다 먼저 복잡도 상한 셋을 싼 것부터 본다 (#737): 바이트
-     (`MAX_TEMPLATE_BYTES`, UTF-8 128 KiB — lex 전), 토큰 (`MAX_TEMPLATE_TOKENS`, 4096 — 공백을 포함한
+     (`MAX_TEMPLATE_BYTES`, UTF-8 128 KiB — lex 전, 파일은 상한 근처까지만 읽는다 #769), 토큰 (`MAX_TEMPLATE_TOKENS`, 4096 — 공백을 포함한
      lexer 토큰 수, 파싱 전), 표현식 깊이 (`MAX_EXPRESSION_DEPTH`, 16 — 파싱 뒤 컴파일 전. 안에 놓인
      표현식마다 한 단이고 이름 · 상수도 세며 구문을 지나면 0 으로 돌아간다). 넘는 본문은 같은 자리에서
      `MOD_003` / `MOD_004` 다 (본문 탓이라 재시도 대상이 아니다). `details.kind` 는 `bytes` · `tokens` ·
