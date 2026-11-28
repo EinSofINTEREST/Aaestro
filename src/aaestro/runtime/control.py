@@ -54,6 +54,25 @@ STEER_REFUSALS: dict[str, tuple[int, ErrorCategory, str]] = {
 agent·task_id 와 **운영자에게 보이는 문구**는 runtime 이 정한다 — 에이전트가 쓴 문자열은
 길이를 줄여도 올리지 않는다 (코드만 맞추면 피싱 문구가 운영자 화면에 그대로 나온다)."""
 
+CONTROL_REFUSALS: dict[str, tuple[frozenset[int], str]] = {
+    ErrorCode.VAL_001: (frozenset({400}), "agent rejected the request: required field missing"),
+    ErrorCode.VAL_002: (
+        frozenset({400, 405, 413}),
+        "agent rejected the request: field format or size",
+    ),
+}
+"""agentd Control API 가 내는 typed 4xx 중 코드를 복원하는 닫힌 집합 — 코드별 (HTTP 상태들, 문구).
+
+``NF_001`` (404) 은 상태만으로 이미 복원한다. 본문은 신뢰하지 않는 컨테이너가 쓰므로 코드와
+상태가 이 표와 맞을 때만 코드를 믿고, 카테고리 (``VALIDATION``) · 비재시도 · 문구 · details 는
+runtime 이 정한다. 이 밖의 코드 · 형식은 ``RT_002`` 로 간다 (02 Steering 8 과 같은 원칙).
+"""
+
+CONTROL_REFUSAL_BODY_MAX_BYTES = 16 * 1024
+"""거절 본문을 읽는 상한 — 신뢰하지 않는 컨테이너가 끝없는 본문으로 붙들지 못하게 한다."""
+
+_REFUSAL_STATUSES = frozenset().union(*(statuses for statuses, _ in CONTROL_REFUSALS.values()))
+
 STEER_REFUSAL_DETAILS = ("max_chars", "max_by_chars", "max_pending")
 """거절 details 에서 남기는 키 — 상한 숫자뿐이다. 그 밖의 키는 버린다."""
 
@@ -181,7 +200,11 @@ class ControlClient:
                 headers=self._headers(),
                 timeout=timeout_s or _task_wait_s(task),
             ) as response:
-                self._raise_for_status(response, task_id=task.task_id)
+                body = None
+                if response.status_code in _REFUSAL_STATUSES:
+                    # 스트림 응답은 아직 읽히지 않았다 — 복원 후보 상태일 때만 상한까지 읽는다
+                    body = await _read_capped(response)
+                self._raise_for_status(response, task_id=task.task_id, body=body)
                 async for line in response.aiter_lines():
                     event = self._parse_sse_line(line, adapter)
                     if event is not None:
@@ -276,7 +299,7 @@ class ControlClient:
         refusal = _steer_refusal(response, agent=self._agent, task_id=task_id)
         if refusal is not None:
             raise refusal
-        self._raise_for_status(response, task_id=task_id)
+        self._raise_for_status(response, task_id=task_id, restore_typed=False)
         return True
 
     async def reload(self) -> None:
@@ -377,12 +400,33 @@ class ControlClient:
         except httpx.TransportError as err:
             raise self._transport_error(err, task_id=task_id) from err
 
-    def _raise_for_status(self, response: httpx.Response, *, task_id: str | None) -> None:
-        """비 2xx 응답을 구조화 에러로 변환한다."""
+    def _raise_for_status(
+        self,
+        response: httpx.Response,
+        *,
+        task_id: str | None,
+        restore_typed: bool = True,
+        body: bytes | None = None,
+    ) -> None:
+        """비 2xx 응답을 구조화 에러로 변환한다.
+
+        ``restore_typed`` 가 꺼지면 agentd 의 typed 4xx 코드를 복원하지 않는다 — steer 는 알려진
+        거절을 먼저 가려내므로 (#448) 나머지 ``VAL_00x`` 가 운영자 입력 오류로 읽히면 안 된다.
+        ``body`` 는 아직 읽히지 않은 스트림 응답이 미리 읽어 넘긴 본문이다.
+        """
         if response.is_success:
             return
 
         status = response.status_code
+        refused = _control_refusal(response, body) if restore_typed else None
+        if refused is not None:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=refused[0],
+                message=refused[1],
+                agent=self._agent,
+                task_id=task_id,
+            )
         if status == 404:
             raise AaestroError(
                 category=ErrorCategory.NOT_FOUND,
@@ -469,6 +513,44 @@ def _steer_refusal(response: httpx.Response, *, agent: str, task_id: str) -> Aae
         # bool 은 int 의 하위 타입이다 — 숫자만 남긴다
         details={k: known[k] for k in STEER_REFUSAL_DETAILS if type(known.get(k)) is int},
     )
+
+
+async def _read_capped(response: httpx.Response) -> bytes:
+    """응답 본문을 상한까지만 읽는다 — 넘으면 빈 바이트 (복원하지 않는다)."""
+    chunks: list[bytes] = []
+    size = 0
+    try:
+        async for chunk in response.aiter_bytes():
+            size += len(chunk)
+            if size > CONTROL_REFUSAL_BODY_MAX_BYTES:
+                return b""
+            chunks.append(chunk)
+    except httpx.DecodingError:
+        return b""  # 깨진 content-encoding — 복원하지 않고 RT_002 로 간다
+    return b"".join(chunks)
+
+
+def _control_refusal(response: httpx.Response, body: bytes | None = None) -> tuple[str, str] | None:
+    """본문의 코드가 닫힌 집합 (``CONTROL_REFUSALS``) 이고 상태와 맞으면 (코드, 고정 문구).
+
+    상태가 복원 후보가 아니면 본문을 건드리지 않는다 — 읽히지 않은 스트림 응답도 안전하다.
+    """
+    if response.status_code not in _REFUSAL_STATUSES:
+        return None
+    raw = response.content if body is None else body
+    if len(raw) > CONTROL_REFUSAL_BODY_MAX_BYTES:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):  # 깊은 중첩은 RecursionError 다
+        return None
+    code = parsed.get("code") if isinstance(parsed, dict) else None
+    if not isinstance(code, str):
+        return None
+    refusal = CONTROL_REFUSALS.get(code)
+    if refusal is None or response.status_code not in refusal[0]:
+        return None
+    return code, refusal[1]
 
 
 def _is_steer_problem(claimed: object) -> bool:
