@@ -24,7 +24,7 @@ from aaestro.orchestrator.control import RUN_HEADER, TASK_HEADER, create_app
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunSubmitter
-from aaestro.runtime.control import ControlClient
+from aaestro.runtime.control import BROKEN_EVENT, BROKEN_RESULT, ControlClient
 from aaestro.runtime.direct import DirectDispatcher
 from tests.fixtures.access import STEWARD, access_workspace
 from tests.fixtures.waiting import until
@@ -558,6 +558,7 @@ async def test_an_event_outside_the_contract_ends_with_one_error_frame(broken, c
     error = events[-1]["error"]
     assert (error["code"], error["category"]) == ("RT_002", "runtime")
     assert error["details"] == {"cause": cause}
+    assert error["message"] == BROKEN_EVENT
     assert events[-1]["task_id"] == response.headers[TASK_HEADER]
     assert LEAK not in response.text
     assert LEAK not in str(logs)
@@ -589,17 +590,22 @@ async def test_a_stream_that_ends_without_a_terminal_event_gets_one_error_frame(
 
 
 @pytest.mark.parametrize(
-    "raw",
-    [f"not json {LEAK}".encode(), json.dumps({"status": "weird", "x": LEAK}).encode()],
+    ("raw", "cause"),
+    [
+        (f"not json {LEAK}".encode(), "JSONDecodeError"),
+        (json.dumps({"status": "weird", "x": LEAK}).encode(), "ValidationError"),
+    ],
 )
-async def test_an_invoke_result_outside_the_contract_is_a_typed_rt_002(raw):
+async def test_an_invoke_result_outside_the_contract_is_a_typed_rt_002(raw, cause):
     dispatcher = DirectDispatcher(Launcher(planner=[Agent(invoke_raw=raw).client()]))
 
     with capture_logs() as logs:
         async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
             response = await api.post("/v1/agents/planner/invoke", json={"input": {}})
 
-    assert response.json()["error"]["code"] == "RT_002"
+    error = response.json()["error"]
+    assert (error["code"], error["details"]) == ("RT_002", {"cause": cause})
+    assert error["message"] == BROKEN_RESULT
     assert LEAK not in response.text
     assert LEAK not in str(logs)
     assert ended(logs) == "failed"

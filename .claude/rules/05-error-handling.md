@@ -181,7 +181,9 @@ DEC_004: 응답이 선언한 값 집합 밖이거나 파싱 불가 — 영구 (p
 
 RT_001:  컨테이너 기동 실패 / 기동 직후 · 재부착 시 격리 · 경화 불일치 (details.kind: network | hardening) /
          교체 전 옛 컨테이너 제거 실패 — 교체를 시작하지 않고 다음 backoff 에 다시 지운다 (retryable)
-RT_002:  컨테이너 unhealthy / agentd Control API 의 형식 없는 4xx · 5xx (agentd 의 typed 4xx — VAL_001 · VAL_002 × 400 · 405 · 413 — 는 닫힌 집합으로 그 코드 그대로 복원, 문구는 runtime 고정, 02 API Rules 8)
+RT_002:  컨테이너 unhealthy / agentd Control API 의 형식 없는 4xx · 5xx (agentd 의 typed 4xx — VAL_001 · VAL_002 × 400 · 405 · 413 — 는 닫힌 집합으로 그 코드 그대로 복원, 문구는 runtime 고정, 02 API Rules 8) /
+         거절 본문 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`, 16 KiB) 을 넘는 비2xx — 복원하지 않는다 /
+         해석할 수 없는 2xx 본문 · 스트림 프레임 (JSON · UTF-8 · 검증 · 깊은 중첩, retryable=False — 받은 값은 싣지 않는다, #762)
 RT_003:  OOM killed
 RT_004:  이미지 빌드/풀 실패
 RT_005:  Drain timeout

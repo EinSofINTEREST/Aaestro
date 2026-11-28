@@ -8,14 +8,12 @@ run 저장소 · checkpointer 를 거치지 않는다 — direct 태스크는 �
 
 from __future__ import annotations
 
-import json
 import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 from uuid import uuid4
 
 import structlog
-from pydantic import ValidationError
 
 from aaestro.core.agent import (
     DIRECT_RUN_PREFIX,
@@ -40,14 +38,7 @@ if TYPE_CHECKING:
 DIRECT_GRAPH = "direct"
 """로그의 ``graph`` — 그래프 밖 태스크 (05 의 ``graph`` 라벨 규칙과 같은 값)."""
 
-BROKEN_RESULT = "agent returned a result outside the control api contract"
-BROKEN_EVENT = "agent stream sent an event outside the control api contract"
 NO_TERMINAL_EVENT = "agent stream ended without a terminal event"
-
-BROKEN_REPLY = (json.JSONDecodeError, UnicodeDecodeError, RecursionError, ValidationError)
-"""에이전트의 계약 밖 응답이 ``ControlClient`` 의 파싱 · 검증에서 내는 것 — 깨진 JSON,
-UTF-8 이 아닌 ``/invoke`` 본문 (``Response.json`` 은 바이트를 디코드한다), 너무 깊은 중첩
-(``json.loads`` · pydantic), 스키마 위반. 그 밖의 예외는 dispatcher 의 결함이라 덮지 않는다."""
 
 log = structlog.get_logger(__name__)
 
@@ -152,10 +143,6 @@ class DirectDispatcher:
         except AaestroError:
             _log_end(task, TaskStatus.FAILED, ModelUsage(), started)
             raise
-        except BROKEN_REPLY as err:
-            # 계약 밖 응답 (깨진 JSON · TaskResult 검증 실패) — 에이전트는 신뢰 경계 밖이다
-            _log_end(task, TaskStatus.FAILED, ModelUsage(), started)
-            raise _broken_contract(task, err, BROKEN_RESULT) from None
         finally:
             self.inflight.pop(task.run_id, None)
         _log_end(task, result.status, result.usage, started)
@@ -184,13 +171,10 @@ class DirectDispatcher:
                         break
                     yield event.model_copy(update={"task_id": task.task_id})
             except AaestroError as err:
+                # 깨진 프레임 · 모르는 이벤트도 여기다 — ControlClient 가 RT_002 로 바꿔 온다
                 terminal = ErrorEvent(task_id=task.task_id, error=err.payload())
-            except BROKEN_REPLY as err:
-                # 깨진 프레임 · 모르는 이벤트 — 값과 예외 문자열은 싣지 않는다
-                error = _broken_contract(task, err, BROKEN_EVENT)
-                terminal = ErrorEvent(task_id=task.task_id, error=error.payload())
             if terminal is None:
-                error = _broken_contract(task, None, NO_TERMINAL_EVENT)
+                error = _no_terminal_event(task)
                 terminal = ErrorEvent(task_id=task.task_id, error=error.payload())
             # 결과는 닫기 전에 정한다 — 연결을 닫다 난 실패가 받은 결과를 바꾸지 않게
             if isinstance(terminal, DoneEvent):
@@ -258,15 +242,14 @@ async def _close(task: DirectTask, upstream: AsyncGenerator[TaskEvent, None]) ->
         )
 
 
-def _broken_contract(task: DirectTask, err: Exception | None, message: str) -> AaestroError:
-    """에이전트가 Control API 계약 밖으로 답했다 — 종류 이름만 싣는다 (값은 에이전트가 썼다)."""
+def _no_terminal_event(task: DirectTask) -> AaestroError:
+    """에이전트 스트림이 종료 이벤트 없이 끝났다 — 깨진 본문 · 프레임은 ControlClient 가 바꾼다."""
     return AaestroError(
         category=ErrorCategory.RUNTIME,
         code=ErrorCode.RT_002,
-        message=message,
+        message=NO_TERMINAL_EVENT,
         agent=task.agent,
         task_id=task.task_id,
-        details={} if err is None else {"cause": type(err).__name__},
     )
 
 

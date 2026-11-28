@@ -26,6 +26,7 @@ from aaestro.core.errors import (
     ErrorCategory,
     ErrorCode,
     RetryPolicy,
+    raise_detached,
 )
 from aaestro.core.events import TaskEvent
 from aaestro.resilience import retrying
@@ -77,6 +78,12 @@ STEER_REFUSAL_DETAILS = ("max_chars", "max_by_chars", "max_pending")
 """거절 details 에서 남기는 키 — 상한 숫자뿐이다. 그 밖의 키는 버린다."""
 
 _SSE_DATA_PREFIX = "data:"
+
+BROKEN_RESULT = "agent returned a result outside the control api contract"
+BROKEN_EVENT = "agent stream sent an event outside the control api contract"
+
+_MALFORMED = (ValueError, RecursionError)
+"""깨진 본문이 내는 예외 — JSON · UTF-8 · pydantic 검증은 ValueError, 깊은 중첩은 RecursionError."""
 
 
 def _event_adapter() -> TypeAdapter[TaskEvent]:
@@ -171,7 +178,11 @@ class ControlClient:
             timeout_s=timeout_s or _task_wait_s(task),
             task_id=task.task_id,
         )
-        return TaskResult.model_validate(payload)
+        try:
+            return TaskResult.model_validate(payload)
+        except _MALFORMED as err:
+            # 검증 에러 문자열은 받은 값을 싣는다 — 문맥까지 끊는다
+            raise_detached(self._malformed(err, task_id=task.task_id))
 
     async def stream(
         self, task: TaskRequest, *, timeout_s: float | None = None
@@ -208,7 +219,12 @@ class ControlClient:
                     body = await _read_capped(response)
                 self._raise_for_status(response, task_id=task.task_id, body=body)
                 async for line in response.aiter_lines():
-                    event = self._parse_sse_line(line, adapter)
+                    try:
+                        event = self._parse_sse_line(line, adapter)
+                    except _MALFORMED as err:
+                        raise_detached(
+                            self._malformed(err, task_id=task.task_id, message=BROKEN_EVENT)
+                        )
                     if event is not None:
                         yield event
         except httpx.TimeoutException as err:
@@ -247,14 +263,19 @@ class ControlClient:
             timeout_s=DEFAULT_HEALTH_TIMEOUT_S,
             authenticated=False,
         )
-        return HealthStatus.model_validate(payload)
+        try:
+            return HealthStatus.model_validate(payload)
+        except _MALFORMED as err:
+            raise_detached(self._malformed(err, task_id=None))
 
     async def card(self) -> dict[str, Any]:
         """Read the agent's A2A card.
 
         A2A AgentCard 를 조회합니다.
         """
-        payload: dict[str, Any] = await self._retrying_read("GET", "/v1/card")
+        payload = await self._retrying_read("GET", "/v1/card")
+        if not isinstance(payload, dict):
+            raise self._malformed(None, task_id=None)
         return payload
 
     async def cancel(self, task_id: str) -> None:
@@ -262,7 +283,7 @@ class ControlClient:
 
         진행 중 태스크를 취소합니다.
         """
-        await self._request_json(
+        await self._request(
             "POST", f"/v1/cancel/{task_id}", task_id=task_id, timeout_s=DEFAULT_CANCEL_TIMEOUT_S
         )
 
@@ -309,7 +330,7 @@ class ControlClient:
 
         promptset/skillset 을 무중단 리로드합니다 (신규 태스크부터 적용).
         """
-        await self._request_json("POST", "/v1/reload")
+        await self._request("POST", "/v1/reload")
 
     async def drain(self, *, timeout_s: float | None = None) -> None:
         """Drain and wait for in-flight tasks.
@@ -318,7 +339,7 @@ class ControlClient:
         진행 중 태스크가 끝난 뒤에야 응답하므로, 이 호출이 돌아오면 drain 이
         끝난 것이다 — timeout 이 곧 drain 대기 상한이다 (02 Lifecycle 4).
         """
-        await self._request_json("POST", "/v1/drain", timeout_s=timeout_s)
+        await self._request("POST", "/v1/drain", timeout_s=timeout_s)
 
     async def _post_json(
         self,
@@ -360,7 +381,33 @@ class ControlClient:
         task_id: str | None = None,
         authenticated: bool = True,
     ) -> Any:
-        """Control API 를 호출하고 실패를 구조화 에러로 변환한다."""
+        """Control API 를 호출하고 2xx 본문을 JSON 으로 읽는다 — 깨진 본문은 RT_002."""
+        response = await self._request(
+            method,
+            path,
+            body=body,
+            timeout_s=timeout_s,
+            task_id=task_id,
+            authenticated=authenticated,
+        )
+        if not response.content:
+            return {}
+        try:
+            return response.json()
+        except _MALFORMED as err:
+            raise_detached(self._malformed(err, task_id=task_id))
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+        task_id: str | None = None,
+        authenticated: bool = True,
+    ) -> httpx.Response:
+        """Control API 를 호출하고 비 2xx 만 구조화 에러로 바꾼다 — 본문은 해석하지 않는다."""
         response = await self._send(
             method,
             path,
@@ -370,10 +417,7 @@ class ControlClient:
             authenticated=authenticated,
         )
         self._raise_for_status(response, task_id=task_id)
-
-        if not response.content:
-            return {}
-        return response.json()
+        return response
 
     async def _send(
         self,
@@ -391,7 +435,7 @@ class ControlClient:
         """
         try:
             # 스트림으로 받아 헤더를 먼저 본다 — 압축 응답을 풀면 작은 본문이 부풀어 오른다.
-            # shortcut: identity 본문 크기 상한은 없다 (#793), 압축 해제만 막는다
+            # shortcut: 2xx identity 본문 크기 상한은 없다 (#793), 압축 해제와 거절 본문만 막는다
             async with self._client.stream(
                 method,
                 f"{self._base_url}{path}",
@@ -400,8 +444,12 @@ class ControlClient:
                 timeout=timeout_s or self._timeout_s,
             ) as response:
                 self._require_identity(response, task_id=task_id)
-                await response.aread()
-            return response
+                if response.is_success:
+                    await response.aread()
+                    return response
+                # 거절 본문은 복원 · steer 판정에만 쓴다 — 상한까지만 읽은 본문으로 바꿔 넘긴다
+                capped = await _read_capped(response)
+            return httpx.Response(response.status_code, content=capped, request=response.request)
         except httpx.TimeoutException as err:
             raise self._timeout_error(err, task_id=task_id) from err
         except httpx.TransportError as err:
@@ -474,6 +522,23 @@ class ControlClient:
             details={"status": status},
         )
 
+    def _malformed(
+        self,
+        err: Exception | None,
+        *,
+        task_id: str | None,
+        message: str = BROKEN_RESULT,
+    ) -> AaestroError:
+        """해석할 수 없는 응답 본문 · 스트림 프레임 — 예외 종류 이름만 싣고 값은 싣지 않는다."""
+        return AaestroError(
+            category=ErrorCategory.RUNTIME,
+            code=ErrorCode.RT_002,
+            message=message,
+            agent=self._agent,
+            task_id=task_id,
+            details={} if err is None else {"cause": type(err).__name__},
+        )
+
     def _timeout_error(self, err: Exception, *, task_id: str | None) -> AaestroError:
         """Timeout 을 구조화 에러로 변환한다."""
         return AaestroError(
@@ -509,7 +574,8 @@ def _steer_refusal(response: httpx.Response, *, agent: str, task_id: str) -> Aae
     """
     try:
         body = response.json()
-    except ValueError:
+    # RecursionError 는 거절 본문 상한 (16 KiB) 안에서는 닿지 않는다 — 방어로 둔다
+    except _MALFORMED:
         return None
     code = body.get("code") if isinstance(body, dict) else None
     if not isinstance(code, str):
@@ -539,6 +605,10 @@ async def _read_capped(response: httpx.Response) -> bytes:
 
     호출 전에 ``_require_identity`` 를 지난 응답이라 원시 바이트가 곧 본문이다.
     """
+    if response.is_stream_consumed:
+        # 메모리에 담긴 응답 (ByteStream) 은 이미 읽혀 다시 흘릴 수 없다 — 같은 상한으로 본다
+        raw = response.content
+        return raw if len(raw) <= CONTROL_REFUSAL_BODY_MAX_BYTES else b""
     chunks: list[bytes] = []
     size = 0
     async for chunk in response.aiter_raw():
