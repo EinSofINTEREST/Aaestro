@@ -144,7 +144,8 @@ class ControlClient:
 
     def _headers(self, *, authenticated: bool = True) -> dict[str, str]:
         """요청 헤더 — 토큰은 인증이 필요한 경로에만 싣는다."""
-        headers = {"content-type": "application/json"}
+        # agentd 는 압축하지 않는다 — 압축 응답은 풀지 않고 거절한다 (_require_identity)
+        headers = {"content-type": "application/json", "accept-encoding": "identity"}
         if authenticated and self._token is not None:
             headers["authorization"] = f"Bearer {self._token}"
         return headers
@@ -200,6 +201,7 @@ class ControlClient:
                 headers=self._headers(),
                 timeout=timeout_s or _task_wait_s(task),
             ) as response:
+                self._require_identity(response, task_id=task.task_id)
                 body = None
                 if response.status_code in _REFUSAL_STATUSES:
                     # 스트림 응답은 아직 읽히지 않았다 — 복원 후보 상태일 때만 상한까지 읽는다
@@ -388,17 +390,34 @@ class ControlClient:
         상태 코드 해석은 호출자 몫이다: steer 는 501 을 실패가 아니라 "지원하지 않음" 으로 읽는다.
         """
         try:
-            return await self._client.request(
+            # 스트림으로 받아 헤더를 먼저 본다 — 압축 응답을 풀면 작은 본문이 부풀어 오른다.
+            # shortcut: identity 본문 크기 상한은 없다 (#793), 압축 해제만 막는다
+            async with self._client.stream(
                 method,
                 f"{self._base_url}{path}",
                 json=body,
                 headers=self._headers(authenticated=authenticated),
                 timeout=timeout_s or self._timeout_s,
-            )
+            ) as response:
+                self._require_identity(response, task_id=task_id)
+                await response.aread()
+            return response
         except httpx.TimeoutException as err:
             raise self._timeout_error(err, task_id=task_id) from err
         except httpx.TransportError as err:
             raise self._transport_error(err, task_id=task_id) from err
+
+    def _require_identity(self, response: httpx.Response, *, task_id: str | None) -> None:
+        """identity 가 아닌 content-encoding 은 상태와 무관하게 (2xx 포함) 읽지 않고 RT_002."""
+        encoding = (response.headers.get("content-encoding") or "identity").strip().lower()
+        if encoding != "identity":
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_002,
+                message="control api answered with a compressed body",
+                agent=self._agent,
+                task_id=task_id,
+            )
 
     def _raise_for_status(
         self,
@@ -516,17 +535,17 @@ def _steer_refusal(response: httpx.Response, *, agent: str, task_id: str) -> Aae
 
 
 async def _read_capped(response: httpx.Response) -> bytes:
-    """응답 본문을 상한까지만 읽는다 — 넘으면 빈 바이트 (복원하지 않는다)."""
+    """응답 본문을 상한까지만 읽는다 — 넘으면 빈 바이트 (복원하지 않는다).
+
+    호출 전에 ``_require_identity`` 를 지난 응답이라 원시 바이트가 곧 본문이다.
+    """
     chunks: list[bytes] = []
     size = 0
-    try:
-        async for chunk in response.aiter_bytes():
-            size += len(chunk)
-            if size > CONTROL_REFUSAL_BODY_MAX_BYTES:
-                return b""
-            chunks.append(chunk)
-    except httpx.DecodingError:
-        return b""  # 깨진 content-encoding — 복원하지 않고 RT_002 로 간다
+    async for chunk in response.aiter_raw():
+        size += len(chunk)
+        if size > CONTROL_REFUSAL_BODY_MAX_BYTES:
+            return b""
+        chunks.append(chunk)
     return b"".join(chunks)
 
 

@@ -899,15 +899,91 @@ async def test_a_deeply_nested_error_body_stays_rt_002(status):
     assert exc_info.value.code == "RT_002"
 
 
-async def test_stream_broken_content_encoding_on_a_refusal_stays_rt_002():
-    """``aiter_bytes`` 의 ``DecodingError`` 가 새면 direct stream 이 종료 이벤트 없이 끊긴다."""
+async def test_stream_compressed_refusal_is_not_decoded_and_stays_rt_002():
+    """압축 본문은 풀지 않는다 — 풀었다면 VAL_002 로 복원됐을 본문이다."""
+    import gzip
+
+    payload = json.dumps({"code": "VAL_002", "message": "x"}).encode()
+    # 압축된 본문과, 헤더만 압축이라 한 JSON 본문 — 뒤의 것이 헤더 검사를 증명한다
+    for encoding, body in (
+        ("gzip", gzip.compress(payload)),
+        (" GZIP ", gzip.compress(payload)),
+        ("gzip", payload),
+    ):
+        response = httpx.Response(
+            413, headers={"content-encoding": encoding}, stream=_LazyBody(body)
+        )
+
+        err = await _stream_error(response)
+
+        assert err.code == "RT_002"
+
+
+async def test_stream_identity_refusal_is_restored():
     response = httpx.Response(
-        400, headers={"content-encoding": "gzip"}, stream=_LazyBody(b"not gzip at all")
+        413,
+        headers={"content-encoding": "Identity"},
+        stream=_LazyBody(json.dumps({"code": "VAL_002", "message": "x"}).encode()),
     )
 
-    err = await _stream_error(response)
+    assert (await _stream_error(response)).code == "VAL_002"
 
-    assert err.code == "RT_002"
+
+@pytest.mark.parametrize("status", [200, 400, 413, 500])
+@pytest.mark.parametrize("encoding", ["gzip", " GZIP "])
+async def test_invoke_compressed_response_is_never_decoded_and_stays_rt_002(status, encoding):
+    """헤더만 gzip 이고 본문은 평문 JSON — 헤더 검사가 없으면 읽혀서 복원 · 성공한다."""
+    result = {"task_id": "t", "status": "completed", "output": {}, "usage": {}}
+    body = result if status == 200 else {"code": "VAL_002", "message": "x"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status,
+            headers={"content-encoding": encoding},
+            stream=_LazyBody(json.dumps(body).encode()),
+        )
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    assert exc_info.value.code == "RT_002"
+    # 결정적 실패 — 재시도가 압축 응답을 다시 두드리지 않게
+    assert exc_info.value.retryable is False
+
+
+async def test_invoke_identity_encoding_is_read_as_before():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            413, headers={"content-encoding": "identity"}, json={"code": "VAL_002", "message": "x"}
+        )
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    assert exc_info.value.code == "VAL_002"
+
+
+@pytest.mark.parametrize("call", ["invoke", "stream", "health"])
+async def test_every_control_request_asks_for_an_identity_encoding(call):
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(400, stream=_LazyBody(b"{}"))
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError):
+            if call == "stream":
+                async for _ in client.stream(make_task()):
+                    pass
+            elif call == "invoke":
+                await client.invoke(make_task())
+            else:
+                await client.health()
+
+    assert seen == ["identity"]
 
 
 async def test_stream_stops_reading_a_refusal_body_at_the_cap():
