@@ -443,16 +443,27 @@ async def test_the_baked_manifest_is_the_bytes_that_were_revalidated(
     assert docker.context_bytes[0]["manifest.yaml"] == validated
 
 
-async def test_cancelling_during_assembly_leaves_nothing_behind(builder, workspace, monkeypatch):
+async def test_cancelling_during_assembly_leaves_nothing_behind(workspace, docker, monkeypatch):
     """취소돼도 조립 스레드는 계속 쓴다 — 그 스레드가 끝난 뒤에 지워야 재료가 남지 않는다."""
-    read, assemble = images._read_declaration, ImageBuilder._assemble
+    materials = InMemoryMaterialStore()
+    materials.put(Materials(agent="custom", version="0.1.0", files={"src/pkg/x.py": "MARK = 1"}))
+    builder = ImageBuilder(
+        catalog=Catalog.under(workspace),
+        materials=materials,
+        builds=InMemoryBuildStore(),
+        client=docker,
+        workspace=workspace / "work",
+    )
+    real_mkdir, real_rmtree, assemble = Path.mkdir, images.shutil.rmtree, ImageBuilder._assemble
     entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    removed_while_running: list[bool] = []
 
-    def held(path, agent):
-        # 선언을 읽은 직후, 재료를 쓰기 (parents=True 로 디렉토리를 다시 만든다) 전에 멈춘다
-        entered.set()
-        release.wait(timeout=5)
-        return read(path, agent)
+    def held_mkdir(self, *args, **kwargs):
+        # 재료 디렉토리는 parents=True 로 만든다 — 지워진 컨텍스트를 다시 만드는 지점에서 멈춘다
+        if self.name == "pkg":
+            entered.set()
+            release.wait(timeout=5)
+        return real_mkdir(self, *args, **kwargs)
 
     def tracked(self, *args):
         try:
@@ -460,19 +471,26 @@ async def test_cancelling_during_assembly_leaves_nothing_behind(builder, workspa
         finally:
             finished.set()
 
-    monkeypatch.setattr(images, "_read_declaration", held)
+    def recorded_rmtree(path, *args, **kwargs):
+        removed_while_running.append(not finished.is_set())
+        return real_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", held_mkdir)
     monkeypatch.setattr(ImageBuilder, "_assemble", tracked)
+    monkeypatch.setattr(images.shutil, "rmtree", recorded_rmtree)
     started = await builder.start("custom")
     task = builder.running[(started.agent, started.version)]
     await asyncio.to_thread(entered.wait, 5)
 
     task.cancel()
-    await asyncio.sleep(0)  # 취소가 전달되어 정리 대기로 들어간다
+    # 한 번 양보하면 태스크가 취소를 받아 except 를 지난다 — 기다리지 않는 코드는 여기서 이미 지웠다
+    await asyncio.sleep(0)
     release.set()
 
     with pytest.raises(asyncio.CancelledError):
         await task
     await asyncio.to_thread(finished.wait, 5)
+    assert removed_while_running == [False]
     assert list((workspace / "work").iterdir()) == []
 
 

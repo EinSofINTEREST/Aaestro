@@ -531,7 +531,7 @@ class ImageBuilder:
                 await asyncio.shield(assembly)
             except asyncio.CancelledError:
                 # 취소돼도 스레드는 계속 쓴다 — 끝난 뒤에 지워야 재료가 남지 않는다
-                await asyncio.wait([assembly])
+                await asyncio.gather(assembly, return_exceptions=True)  # 예외도 거둔다
                 raise
             built = await asyncio.to_thread(self.client.build, str(context), tag)
         except Exception as err:  # noqa: BLE001 — 실패도 기록으로 남는다 (05 Fail Gracefully)
