@@ -667,7 +667,18 @@ class ServiceRunner:
         전달되지 않는다 (#102).
         """
         if self._store is not None and not handle.drain_requested:
-            record = self._store.get(handle.run_id)
+            try:
+                record = self._store.get(handle.run_id)
+            except AaestroError as err:
+                # 다음 경계에서 다시 읽는다 — 장애가 이어지면 시작 전 기록이 실패로 센다
+                log.warning(
+                    "service run drain check failed",
+                    graph=handle.graph,
+                    run_id=handle.run_id,
+                    iteration=handle.iteration,
+                    error_code=err.code,
+                )
+                return handle.lease_lost
             if record is not None and record.drain:
                 handle.request_drain()
             if self._lost_to(record):
@@ -691,6 +702,11 @@ class ServiceRunner:
             # 임대를 잃은 뒤의 기록 (정지 · 진행) 은 쓰지 않는다 — 기록은 running 으로 남아
             # 다음 소유자가 가져가고, 이미 가져갔다면 그쪽의 것이다
             return False
+        return self._write(handle)
+
+    def _write(self, handle: RunHandle) -> bool:
+        """기록을 쓴다 — 저장소가 소유자를 대조하므로 남의 기록이면 거절되고 False."""
+        assert self._store is not None  # noqa: S101 — 호출자가 확인했다
         written = self._store.upsert(
             RunRecord(
                 run_id=handle.run_id,
@@ -711,17 +727,43 @@ class ServiceRunner:
             _mark_lost(handle)
         return written
 
+    def _publish_or_log(self, handle: RunHandle) -> None:
+        """루프가 진행 · 끝을 남기는 자리 — 저장소 오류로 루프를 끝내지 않는다 (#781).
+
+        진행 기록이 실패하면 다음 iteration 직전의 기록이 다시 쓰고, 그것도 실패하면 iteration
+        실패로 센다. 끝 (halted · stopped) 을 남기지 못하면 기록은 running 으로 남아 임대가
+        만료된 뒤 재개된다 — 정지 사유는 핸들 (``handle.error``) 과 ERROR 로그에 남는다.
+        """
+        try:
+            self._publish(handle)
+        except AaestroError as err:
+            live = handle.status in (RunStatus.RUNNING, RunStatus.DRAINING)
+            (log.warning if live else log.error)(
+                "service run record not written",
+                graph=handle.graph,
+                run_id=handle.run_id,
+                iteration=handle.iteration,
+                status=str(handle.status),
+                error_code=err.code,
+            )
+
     def _next_attempt(self, handle: RunHandle, origin: tuple[int, int]) -> tuple[int, int]:
         """실패 뒤 같은 입력의 다음 시도 — 실패를 겪은 그 자리에서 기록까지 한다 (#743).
 
         시도를 올리지 않으면 재시도가 옛 실패 결과 (완료 캐시) 에 합류한다. 다음 iteration 직전까지
         기록을 미루면 그 사이 임대를 잃은 경우 기록에 실패한 시도가 남아, 재개가 같은 id 로 캐시된
-        실패를 받는다. 여기서 기록하지 못해도 (저장소 장애) 다음 iteration 직전의 기록이 다시
-        시도하고, 그것도 실패하면 iteration 을 시작하지 않는다.
+        실패를 받는다. 실패와 임대 상실이 겹쳐도 (갱신 태스크가 정지 시각에 닿았다) 기록이 아직
+        이 소유자의 것이면 쓴다 (#781). 여기서 기록하지 못해도 (저장소 장애) 다음 iteration 직전의
+        기록이 다시 시도하고, 그것도 실패하면 iteration 을 시작하지 않는다.
         """
         handle.origin_iteration, handle.origin_attempt = origin[0], origin[1] + 1
         try:
-            self._publish(handle)
+            lost = handle.lease_lost
+            if self._store is not None and (not lost or handle.status is RunStatus.RUNNING):
+                # 임대를 잃었어도 쓴다 — 저장소가 소유자를 대조하므로 새 소유자가 가져간 뒤면
+                # 거절되고, 그 전이면 새 소유자가 이 시도를 건너뛴다 (#781). 잃은 뒤의 draining 은
+                # 쓰지 않는다: claim 은 running 만 가져간다
+                self._write(handle)
         except AaestroError as err:
             log.warning(
                 "service retry origin not recorded",
@@ -814,7 +856,7 @@ class ServiceRunner:
             except asyncio.CancelledError:
                 # 협조적 취소는 그대로 전파한다 (drain/shutdown 경로)
                 handle.status = RunStatus.STOPPED
-                self._publish(handle)
+                self._publish_or_log(handle)
                 raise
             except AaestroError as err:
                 if self._record_failure(handle, err):
@@ -832,14 +874,14 @@ class ServiceRunner:
             origin = (boundary, 0)
             handle.failure_streak = 0
             self._record_iteration(STATUS_COMPLETED)
-            self._publish(handle)
+            self._publish_or_log(handle)
             idle_streak = await self._apply_idle_policy(state, idle_streak, is_idle)
 
         handle.status = RunStatus.STOPPED
         handle.state = state
         # 최종 상태를 남기지 않으면 저장소에 running 인 채로 남아, 재개가
         # "살아있는 run" 으로 오인해 거부한다
-        self._publish(handle)
+        self._publish_or_log(handle)
         return handle
 
     async def _iterate(self, handle: RunHandle, state: dict[str, Any]) -> dict[str, Any]:
@@ -913,7 +955,7 @@ class ServiceRunner:
         )
         handle.error.__cause__ = err
         # halted 를 남겨야 재개가 가능하다 — resume_service 는 halted 만 허용한다
-        self._publish(handle)
+        self._publish_or_log(handle)
         return True
 
     async def _apply_idle_policy(
