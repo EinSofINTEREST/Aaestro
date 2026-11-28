@@ -307,10 +307,18 @@ Answer it.
 - **Values written past the budget are omitted, not failed.** Writing elements one by one puts
   a pair of markers (92 characters) around each, and a template may write a value many times.
   The renderer counts what the expressions have written; once that would pass the same 192,000
-  budget, every later value is written as nothing — no half marker is ever produced, and what
-  was already written stays whole. The prompt then carries
-  `[aaestro] Some input values were omitted: the prompt reached its input budget (N omitted).`
-  and a `template output omitted` warning is logged with the count and the budget. A template
+  budget, every later value is omitted — no half marker is ever produced, and what was already
+  written stays whole. An omitted value leaves the plain text `(omitted)` in its place, outside
+  any fence, for the first 16 omissions (`MAX_OMISSION_MARKS`); later ones are written as
+  nothing, so the placeholders add at most 144 characters over the budget. The render-limit check
+  allows 9 characters per omission (at most 144), so placeholders never cause `VAL_002`; it counts
+  placeholders that never reach the output too (inside an unused capture), so the template's text
+  may pass the limit by that much. The placeholder does not name the variable — the renderer
+  only sees values. A capture holding an omitted value (`{% set blk %}{{ big }}{% endset %}`) is
+  `(omitted)`, not empty, so `{% if blk %}` is true (false again once the 16 placeholders are used
+  up). The prompt then carries
+  `[aaestro] Some input values were omitted because the prompt reached its input budget: N in all, M marked in place as (omitted).`
+  (M is at most 16) and a `template output omitted` warning is logged with the count and the budget. A template
   that writes each variable once as a whole (`{{ items }}`) never reaches this. A single output
   larger than the budget (50,000 Korean characters through `| tojson`, six characters each) is
   omitted whole.
@@ -339,11 +347,12 @@ Answer it.
 
 - A template that reads inside a value by index or fixed key (`{{ items[10].title }}`,
   `{{ meta.author }}`) fails with `VAL_002` when the cut removed that place.
-- Static text inside a loop grows with the input; past the render limit that is `VAL_002`.
+- Static text inside a loop grows with the input; past the render limit that is `VAL_002`
+  (intended: cutting the template's own text would cut its instructions).
 - A template that writes the same captured block (`{% set %}`, macro) several times, mixed with
   top-level output, is counted loosely by the output budget and can be caught by the render
-  limit (`VAL_002`) instead of being omitted.
-- Omission empties values only; the template text around them stays.
+  limit (`VAL_002`) instead of being omitted (intended, same reason).
+- Omission replaces values only; the template text around them stays.
 - Only `*` and `**` are refused before computing. Other operations — widths (`center`, `ljust`,
   `format`), `join`, `replace('', …)`, accumulating concatenation, nested loops with no body —
   are not bounded by the renderer itself. Templates do not use a value as a width,

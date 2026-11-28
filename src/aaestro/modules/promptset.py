@@ -33,6 +33,7 @@ from aaestro.core.manifest import SemVer
 from aaestro.modules.boundary import (
     DEFAULT_RENDER_LIMIT,
     FENCE_COST,
+    MAX_OMISSION_MARKS,
     MAX_TEMPLATE_BYTES,
     OMISSION_NOTICE,
     TRUNCATION_NOTICE,
@@ -316,7 +317,7 @@ class LoadedPromptset(BaseModel):
             compiled = environment.from_string(source)
             compiling = False
             boundary.arm()
-            body = self._collect(compiled.generate(**guarded))
+            body = self._collect(compiled.generate(**guarded), boundary)
         except MemoryError:
             # 삼키지 않는다 — 프로세스의 상태에 대한 신호이지 이 템플릿의 실패가 아니다
             raise
@@ -335,7 +336,11 @@ class LoadedPromptset(BaseModel):
             raise failure
 
         if boundary.omitted:
-            notices.append(OMISSION_NOTICE.format(count=boundary.omitted))
+            notices.append(
+                OMISSION_NOTICE.format(
+                    count=boundary.omitted, marked=min(boundary.omitted, MAX_OMISSION_MARKS)
+                )
+            )
             log.warning(
                 "template output omitted",
                 module_ref=self.ref,
@@ -348,17 +353,19 @@ class LoadedPromptset(BaseModel):
         # 안내문은 경계 밖 맨 앞에 선다 — 이 렌더 결과 안에서는 값이 안내문 앞에 끼어들 수 없다
         return "\n".join([*notices, "", body]) if notices else body
 
-    def _collect(self, pieces: Iterator[str]) -> str:
+    def _collect(self, pieces: Iterator[str], boundary: Boundary) -> str:
         """렌더 조각을 모은다 — 상한을 넘는 순간 멈춘다.
 
         값 출력은 훅이 예산에서 생략하므로, 여기서 넘치는 것은 반복문이 부풀린 템플릿의 정적인
-        글이다. 수억 자를 다 만든 뒤에 재지 않는다.
+        글이다. 수억 자를 다 만든 뒤에 재지 않는다. 생략 횟수만큼 (``boundary.mark_chars``, 많아야
+        ``OMISSION_RESERVE``) 여유를 둔다 — 출력에 남지 않은 자리 표시도 세므로 템플릿 글이 상한을
+        그만큼 넘을 수 있다.
         """
         kept: list[str] = []
         length = 0
         for piece in pieces:
             length += len(piece)
-            if length > self.render_limit:
+            if length - boundary.mark_chars > self.render_limit:
                 raise RenderLimitError(length, self.render_limit)
             kept.append(piece)
         return "".join(kept)
