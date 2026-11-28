@@ -92,6 +92,9 @@ async def search(
 
 Key rules: async-first, access secrets/logging via `SkillContext` only, timeouts declared
 in `skillset.yaml`, failures raised as exceptions (converted at the agentd boundary).
+Memory goes through `ctx.memory` (`search` · `append`) — bound to the task's run, so a skill never
+passes `run_id` (doing so is `VAL_002`); it is `None` when the agent has no memory access (#695).
+Writes from a task received over A2A go without the run.
 
 **Import `SkillContext` at runtime, not under `TYPE_CHECKING`.** The tool schema is
 derived from your signature via `get_type_hints()`. If a name in the annotations cannot

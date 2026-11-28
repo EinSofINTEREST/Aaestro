@@ -69,3 +69,33 @@ class ExplodingConstructor:
 
     async def stream(self, task: Any) -> Any:  # pragma: no cover
         yield {}
+
+
+class MemoryWriter:
+    """``initialize(ctx)`` 로 ``AgentContext`` 를 받아 태스크의 run 으로 기억을 쓰는 실행기."""
+
+    def __init__(self) -> None:
+        self.ctx: Any = None
+
+    async def initialize(self, ctx: Any) -> None:
+        self.ctx = ctx
+
+    async def execute(self, task: Any) -> Any:
+        from aaestro.core.agent import TaskMemory
+
+        # A2A 로 받은 태스크 (caller 있음) 의 run 은 peer 가 고른 값이라 쓰기에 싣지 않는다
+        memory = TaskMemory(self.ctx.memory, task.run_id, writes_run=task.caller is None)
+        return [
+            await memory.append(space, kind="fact", content=f"custom {space}")
+            for space in task.input["spaces"]
+        ]
+
+    async def stream(self, task: Any) -> Any:  # pragma: no cover
+        yield {}
+
+
+class FailingInitialize(WithoutManifest):
+    """``initialize`` 가 터지는 실행기 — 기동이 CFG_001 로 막혀야 한다."""
+
+    async def initialize(self, ctx: Any) -> None:
+        raise RuntimeError("boom")

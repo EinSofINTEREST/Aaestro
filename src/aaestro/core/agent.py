@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from aaestro.core.errors import AaestroError, AaestroErrorPayload
+from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
 from aaestro.core.manifest import ModelConfig
 
 if TYPE_CHECKING:
@@ -362,6 +362,59 @@ class MemoryAccess(Protocol):
         ...
 
 
+class TaskMemory:
+    """Memory access bound to one task's run — what skills see as ``SkillContext.memory``.
+
+    한 태스크의 run 을 매 호출에 싣는 얇은 뷰 (#695). 공유 클라이언트에 run 을 상태로 두면
+    동시 태스크가 섞이고 (#610), 호출자에게 run 을 넘기게 하면 잊었을 때 조용히 run 없이 간다.
+    커스텀 실행기는 ``TaskMemory(ctx.memory, task.run_id)`` 로 같은 뷰를 만든다.
+
+    ``writes_run=False`` 면 쓰기에 run 을 싣지 않는다 — A2A 로 받은 태스크 (``caller`` 있음) 의
+    run id 는 peer 가 고른 값이라, 실으면 peer 가 이 에이전트가 노드인 다른 run 의 run space 에 쓰게
+    만들 수 있다. 읽기는 그대로 run 을 싣는다 (#468).
+
+    공유 클라이언트와 쓰기 플래그는 공개 속성 · dataclass 필드로 내놓지 않는다 — skill 이
+    ``ctx.memory.access`` 나 ``dataclasses.replace`` 로 플래그를 되돌리지 못하게. 이것은 컨테이너
+    안의 검사라 **편의이지 강제가 아니다** (01 Access Control — skill 코드는 컨테이너 안에서
+    무엇이든 할 수 있다). 강제 지점은 Memory Service 다.
+    """
+
+    __slots__ = ("_access", "_run_id", "_writes_run")
+
+    def __init__(self, access: MemoryAccess, run_id: str, *, writes_run: bool = True) -> None:
+        self._access = access
+        self._run_id = run_id
+        self._writes_run = writes_run
+
+    async def search(self, query: str, **kwargs: Any) -> list[Any]:
+        """Search as this task — the run comes from the task, never from the caller.
+
+        이 태스크로서 검색합니다. ``run_id`` 를 넘기면 ``VAL_002`` 입니다.
+        """
+        self._refuse_run(kwargs)
+        return await self._access.search(query, run_id=self._run_id, **kwargs)
+
+    async def append(self, space: str, **kwargs: Any) -> Any:
+        """Append as this task — the service fills ``source.run_id`` from the run sent here.
+
+        이 태스크로서 추가합니다. ``run_id`` 를 넘기면 ``VAL_002`` 입니다. ``writes_run`` 이
+        거짓이면 run 없는 쓰기라 run space 에는 닿지 않습니다 (``MEM_001``).
+        """
+        self._refuse_run(kwargs)
+        run_id = self._run_id if self._writes_run else None
+        return await self._access.append(space, run_id=run_id, **kwargs)
+
+    def _refuse_run(self, kwargs: dict[str, Any]) -> None:
+        # run 은 태스크가 정한다 — 호출자가 덮어쓰면 다른 run 의 space 를 고르려는 것이다
+        if "run_id" in kwargs:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="run_id is bound to the task",
+                details={"field": "run_id"},
+            )
+
+
 @dataclass(frozen=True)
 class AgentContext:
     """Runtime context injected into an agent at initialization.
@@ -380,6 +433,12 @@ class AgentContext:
     peers: tuple[str, ...] = ()
     secrets: SecretsProvider | None = None
     memory: MemoryAccess | None = None
+    """Shared memory client — it does not know any run; bind it per task with ``TaskMemory``.
+
+    run 을 모르는 공유 클라이언트다 — 그대로 ``append`` 하면 run 없는 쓰기이고 run space 에는
+    닿지 않는다. 태스크마다 ``TaskMemory(ctx.memory, task.run_id)`` 로 묶어 쓰고, A2A 로 받은
+    태스크 (``task.caller`` 있음) 는 ``writes_run=False`` 로 묶는다 (#695).
+    """
     logger: Any | None = None
 
 

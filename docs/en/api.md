@@ -1162,8 +1162,16 @@ In registry mode:
   entry in the registry's answer is malformed is left out (refused with `MEM_001`, logged as a
   warning without the value). A token-mode Memory Service
   ignores the header — it carries no run scope (below). agentd sends each task's own `run_id` on
-  that task's auto-recall and `memory_search` calls (#610) — per call, not per client, because one
-  agent serves concurrent tasks. A `direct-` run is not sent (a direct task has no run), and the service also treats a `direct-` header as no run without asking the registry. A task
+  that task's auto-recall and `memory_search` calls (#610), and on the appends a skill makes through
+  `SkillContext.memory` (#695) — per call, not per client, because one agent serves concurrent tasks.
+  A custom executor gets the shared client as `AgentContext.memory` through `initialize(ctx)`. That
+  client knows no run — appending through it directly is a write without a run and never reaches a run
+  space — so bind it per task with `TaskMemory(ctx.memory, task.run_id)`, which wraps only `search` and
+  `append`. A task received over A2A (`task.caller` set) carries a run id the peer chose, so its writes
+  go without the run: skills get this automatically, and a custom executor binds with
+  `TaskMemory(ctx.memory, task.run_id, writes_run=task.caller is None)`. Reads keep the run (#468). If a
+  custom executor defines `initialize(ctx)`, agentd calls it once at startup; a failure there refuses
+  to start (`CFG_001`). A `direct-` run is not sent (a direct task has no run), and the service also treats a `direct-` header as no run without asking the registry. A task
   delegated over A2A carries the run id the calling peer chose; it is not authenticated, but it only
   opens the run spaces of runs this agent is a node of (#468).
 

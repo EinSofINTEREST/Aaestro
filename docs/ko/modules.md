@@ -87,6 +87,9 @@ async def search(
 
 핵심 규칙: async-first, secrets/로깅은 `SkillContext` 로만 접근, timeout 은
 `skillset.yaml` 에 선언, 실패는 예외로 (agentd boundary 에서 변환).
+기억은 `ctx.memory` (`search` · `append`) 로 — 태스크의 run 에 묶여 있어 skill 은 `run_id` 를 넘기지
+않는다 (넘기면 `VAL_002`). 에이전트에 memory 접근이 없으면 `None` 이다 (#695).
+A2A 로 받은 태스크의 쓰기는 run 없이 간다.
 
 **`SkillContext` 는 런타임에 import 하세요 — `TYPE_CHECKING` 뒤에 두지 마세요.**
 tool 스키마는 `get_type_hints()` 로 시그니처에서 도출됩니다. 어노테이션의 이름이

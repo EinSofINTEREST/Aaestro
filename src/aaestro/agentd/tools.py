@@ -12,9 +12,10 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from aaestro.core.agent import TaskMemory
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.tools import is_mcp_tool
 from aaestro.memory.tool import MEMORY_SEARCH_TOOL, run_memory_search
@@ -104,6 +105,11 @@ class AgentToolRegistry:
         skill = self._skills.get(name)
         if skill is None:
             raise unknown_tool(name, self.agent)
+        if self.memory is not None:
+            # 기억은 이 태스크의 run 으로 — 레지스트리를 동시 태스크가 함께 쓰므로 호출마다 묶는다
+            # A2A 로 받은 태스크의 run 은 peer 가 고른 값이다 — 쓰기에는 싣지 않는다
+            bound = TaskMemory(self.memory, ctx.run_id, writes_run=ctx.caller is None)
+            ctx = replace(ctx, memory=bound)
         return await skill.fn(ctx, **arguments)
 
 
