@@ -155,8 +155,8 @@ LLM_003: Provider server error
 LLM_004: Invalid/unparseable model response / 출력 토큰 상한에서 잘린 응답 (retryable=False)
 LLM_005: Max turns exceeded
 
-A2A_001: Task 제출 실패 — 시작 전임이 확인된 거절만 (retryable). 시작 여부를 알 수 없는 끊김 (종결 상태 없이 끝난 응답) 은 A2A_003
-A2A_002: Peer 도달 불가
+A2A_001: Task 제출 실패 — 시작 전임이 확인된 거절만 (retryable). 시작 여부를 알 수 없는 끊김 (종결 상태 없이 끝난 응답 · 스트림 도중 네트워크 · 호출 timeout · 프레임 해석 실패) 은 A2A_003 (`details.cutoff`, circuit breaker 가 센다)
+A2A_002: Peer 도달 불가 — 전송 전 (연결 · AgentCard) 만 (retryable)
 A2A_003: Task 거부/실패 (callee 측)
 A2A_004: Connection allowlist 위반
 A2A_005: 호출 깊이 초과

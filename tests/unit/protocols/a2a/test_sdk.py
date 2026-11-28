@@ -589,3 +589,95 @@ async def test_a_peer_run_that_ended_canceled_reaches_the_caller_as_a2a_003():
     assert exc_info.value.code == ErrorCode.A2A_003
     assert exc_info.value.retryable is False
     assert exc_info.value.details["state"] == "canceled"
+
+
+def _mock_http_transport(post) -> SdkPeerTransport:
+    """실제 SDK 클라이언트 경로 — httpx 전송만 `MockTransport` 로 바꾼다 (AgentCard GET 은 성공)."""
+    from google.protobuf import json_format
+
+    card = json_format.MessageToJson(peer_card())
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            return httpx.Response(200, content=card, headers={"content-type": "application/json"})
+        return post(request)
+
+    class _T(SdkPeerTransport):
+        def _new_http(self):
+            http = super()._new_http()
+            http._transport = httpx.MockTransport(handler)  # noqa: SLF001
+            return http
+
+    return _T(agent=CALLER, addresses={CALLEE: BASE_URL})
+
+
+def _raises(make):
+    def post(request):
+        raise make(request)
+
+    return post
+
+
+def _broken_sse(request):
+    return httpx.Response(
+        200, content=b"data: {not json\n\n", headers={"content-type": "text/event-stream"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("post", "code", "retryable", "cutoff"),
+    [
+        # 연결을 맺지 못했다 — 요청이 나가기 전이라 다시 보내도 안전하다
+        (_raises(lambda r: httpx.ConnectError("refused", request=r)), "A2A_002", True, False),
+        (_raises(lambda r: httpx.ConnectTimeout("t", request=r)), "A2A_002", True, False),
+        # 연결 뒤의 끊김 · 깨진 프레임 — 시작 여부를 알 수 없다: 재시도 없이 breaker 가 센다 (#745)
+        (_raises(lambda r: httpx.ReadError("cut", request=r)), "A2A_003", False, True),
+        (_broken_sse, "A2A_003", False, True),
+    ],
+)
+async def test_failures_split_at_the_send_boundary_through_the_real_sdk_client(
+    post, code, retryable, cutoff
+):
+    """전송 전 실패만 retryable 이고, 전송 뒤 끊김은 breaker 가 끊김으로 센다 (#745)."""
+    from aaestro.protocols.a2a.client import A2AClient
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(agent=CALLER, allowlist=allowlist, transport=_mock_http_transport(post))
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert exc_info.value.code == code
+    assert exc_info.value.retryable is retryable
+    assert bool(exc_info.value.details.get("cutoff")) is cutoff
+    # 끊김과 도달 불가는 둘 다 breaker 에 센다 — 반복하면 열린다
+    for _ in range(4):
+        with pytest.raises(AaestroError):
+            await client.call(CALLEE, make_task())
+    assert client._breaker(CALLEE).can_attempt() is False  # noqa: SLF001
+
+
+async def test_an_agent_card_connect_failure_is_retryable_before_the_task_is_sent():
+    """AgentCard 를 얻지 못하면 태스크는 나가지 않았다 (#745)."""
+    from aaestro.protocols.a2a.client import A2AClient
+
+    def handler(request):
+        raise httpx.ConnectError("refused", request=request)
+
+    class _T(SdkPeerTransport):
+        def _new_http(self):
+            http = super()._new_http()
+            http._transport = httpx.MockTransport(handler)  # noqa: SLF001
+            return http
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(
+        agent=CALLER,
+        allowlist=allowlist,
+        transport=_T(agent=CALLER, addresses={CALLEE: BASE_URL}),
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert (exc_info.value.code, exc_info.value.retryable) == ("A2A_002", True)
