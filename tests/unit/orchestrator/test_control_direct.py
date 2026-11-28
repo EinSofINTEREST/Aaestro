@@ -636,3 +636,75 @@ def test_the_invoke_answer_model_refuses_keys_it_does_not_declare():
     assert DirectInvokeResult.model_validate(fields).agent == "planner"
     with pytest.raises(ValidationError):
         DirectInvokeResult.model_validate({**fields, "unexpected": 1})
+
+
+def carries(payload: object, needle: str) -> bool:
+    """값을 직접 훑는다 — ``str(logs)`` 는 repr 이라 제어 문자가 이스케이프돼 늘 거짓이 된다."""
+    if isinstance(payload, str):
+        return needle in payload
+    if isinstance(payload, dict):
+        return any(carries(v, needle) for v in payload.values())
+    if isinstance(payload, list | tuple):
+        return any(carries(v, needle) for v in payload)
+    return False
+
+
+def refusals(logs: list[dict]) -> list[dict]:
+    return [entry for entry in logs if entry["event"] == "run steer refused"]
+
+
+@pytest.mark.parametrize(
+    ("body", "forged"),
+    [
+        ({"text": "go", "by": "alice\nevent=forged"}, "alice\nevent=forged"),
+        ({"text": "go", "by": "alice\x1b[2J"}, "alice\x1b[2J"),
+        ({"text": "go", "by": "alice\x00"}, "alice\x00"),
+        ({"text": "go", "by": ""}, None),
+        ({"text": "go", "by": "a\nb", "node": "n1\nevent=FORGED"}, "n1\nevent=FORGED"),
+        ({"text": "go", "by": "alice", "node": "n2\nevent=FORGED"}, "n2\nevent=FORGED"),
+    ],
+)
+async def test_an_invalid_issuer_or_node_on_a_direct_run_is_refused_before_the_agent(
+    agent, dispatcher, body, forged
+):
+    """direct steer 도 그래프 steer 와 같다 — 에이전트에 닿지 않고 값은 남지 않는다 (#763)."""
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(agent.streaming.is_set)
+        run_id = agent.bodies("/v1/stream")[0]["run_id"]
+        with capture_logs() as logs:
+            response = await api.post(f"/v1/runs/{run_id}/steer", json=body)
+        agent.gate.set()
+        await streaming
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VAL_002"
+    assert agent.bodies("/v1/steer/") == []
+    refused = refusals(logs)
+    assert len(refused) == 1 and "node_id" not in refused[0]
+    assert ("steered_by" in refused[0]) == (body["by"] == "alice")
+    assert refused[0]["run_id"] == run_id
+    if forged is not None:
+        assert not carries(logs, forged) and not carries(response.json(), forged)
+
+
+async def test_a_malformed_direct_run_id_is_val_002_not_nf_001(agent, dispatcher):
+    """형식이 맞고 진행 중이 아닌 id 만 NF_001 이다 (02 API Rules 3) — 틀린 id 는 로그에도 없다."""
+    forged = f"{DIRECT_RUN_PREFIX}\nevent=FORGED"
+    with capture_logs() as logs:
+        async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+            response = await api.post(
+                f"/v1/runs/{DIRECT_RUN_PREFIX}%0Aevent%3DFORGED/steer",
+                json={"text": "go", "by": "alice"},
+            )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert (error["code"], error["details"]) == (
+        "VAL_002",
+        {"field": "run_id", "reason": "unprintable_characters"},
+    )
+    assert agent.bodies("/v1/steer/") == []
+    refused = refusals(logs)
+    assert len(refused) == 1 and "run_id" not in refused[0]
+    assert not carries(logs, forged) and not carries(response.json(), forged)
