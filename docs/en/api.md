@@ -246,6 +246,9 @@ Two rules the editor depends on:
 - **A declaration in use cannot be replaced.** If a running run or a live deployment
   references it, the save is refused (`VAL_002`, "agent is currently deployed — tear the
   deployment down first"). Tear the deployment down first.
+- **A serialized declaration over 1 MiB is refused** (`400`, `VAL_002`, `details` carry only
+  `size_bytes` and `max_bytes`) before anything is written — the same limit the reader applies,
+  so a saved declaration can always be read back.
 
 Writes are atomic: the file is written beside its target and renamed, so a crash mid-write
 cannot leave a truncated declaration.
