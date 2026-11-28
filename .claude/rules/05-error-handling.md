@@ -155,7 +155,7 @@ LLM_003: Provider server error
 LLM_004: Invalid/unparseable model response / 출력 토큰 상한에서 잘린 응답 (retryable=False)
 LLM_005: Max turns exceeded
 
-A2A_001: Task 제출 실패
+A2A_001: Task 제출 실패 — 시작 전임이 확인된 거절만 (retryable). 시작 여부를 알 수 없는 끊김 (종결 상태 없이 끝난 응답) 은 A2A_003
 A2A_002: Peer 도달 불가
 A2A_003: Task 거부/실패 (callee 측)
 A2A_004: Connection allowlist 위반
