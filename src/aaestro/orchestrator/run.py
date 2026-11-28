@@ -92,6 +92,9 @@ class RunHandle:
     """service: 같은 입력으로 다시 돈 횟수 (#743)."""
 
     _drain: bool = field(default=False, init=False)
+    _released: bool = field(default=False, init=False)
+    """`RunManager.release` 가 한 번 정리했는가 — 상태로 가르면 루프가 스스로 끝낸 service run
+    (halted · stopped) 의 게이지 · 임대가 남는다 (#764)."""
 
     def request_drain(self) -> None:
         """Ask the run to stop after the current iteration.
@@ -480,6 +483,10 @@ class RunManager:
             record = self._store.get(resolved_id)
             if record is not None:
                 handle.nonce, handle.epoch = record.nonce or handle.nonce, record.epoch
+        if existing is not None:
+            # 반납되지 않은 채 덮이는 끝난 핸들 — 그 done callback 은 이제 새 핸들을 보고 물러나므로
+            # 여기서 게이지를 내린다. 임대 · 기록은 이미 새 핸들의 것이라 건드리지 않는다 (#764)
+            self._settle(existing)
         self._runs[handle.run_id] = handle
         telemetry = self._telemetry(handle)
         if telemetry is not None:
@@ -546,32 +553,65 @@ class RunManager:
     def release(self, run_id: str, status: RunStatus) -> None:
         """Mark a run finished, freeing its slot.
 
-        run 을 종료 상태로 표시해 슬롯을 반납합니다.
+        run 을 종료 상태로 표시해 슬롯을 반납합니다. 한 핸들에 한 번만 정리합니다 — 게이지 감소와
+        ``aaestro_runs_total`` 집계는 기록 · 임대 정리가 실패해도 정확히 한 번 일어납니다.
         """
         run = self._runs.get(run_id)
-        if run is None:
+        # 이미 반납한 run 을 다시 반납하면 active 게이지가 음수로 흘러간다
+        if run is None or run._released:
             return
-        # 이미 끝난 run 을 다시 반납하면 active 게이지가 음수로 흘러간다
-        if run.status not in (RunStatus.RUNNING, RunStatus.DRAINING):
-            return
+        # 루프가 스스로 끝낸 service run (halted · stopped) 은 그 상태를 그대로 둔다 (#764)
+        if self._is_live(run):
+            run.status = status
+        if self._is_live(run):
+            # 호출자가 종료가 아닌 상태를 넘겼다 — 그대로 두면 슬롯이 새고 `status` 라벨에
+            # 05 가 허용하지 않는 값이 찍힌다. 끝을 알 수 없으므로 실패로 센다
+            run.status = RunStatus.FAILED
+        try:
+            self._close_record(run)
+        finally:
+            self._settle(run)
 
-        run.status = status
-        # 거절은 임대를 잃은 뒤의 반납뿐이다 — 기록은 새 소유자의 것이라 쓰지 않는 것이 맞다
-        if self.publish(run):
-            # 끝난 run 의 임대를 놓는다 — 소유자일 때만이라 새 소유자의 임대는 건드리지 않는다.
-            # 놓지 못해도 끝난 run 이다: 재개는 끝난 run 의 임대를 보지 않고, 임대는 만료로 풀린다
-            try:
-                self.let_go(run_id, run.lease_until)
-            except AaestroError as err:
-                log.warning(
-                    "finished run lease not released",
-                    graph=run.graph,
-                    run_id=run_id,
-                    error_code=err.code,
-                )
+    def _close_record(self, run: RunHandle) -> None:
+        """끝난 run 의 기록을 남기고 임대를 놓는다 — 실패는 ERROR · WARN 으로 남기고 삼키지 않는다.
+
+        반납은 run 이 이미 끝난 뒤의 정리라 결과를 바꾸지 않는다: 기록을 남기지 못하면 기록은
+        ``running`` 으로 남고 임대가 만료되면 재개가 가져간다 (01 Mode Rules 2).
+        """
+        try:
+            # 거절은 임대를 잃은 뒤의 반납뿐이다 — 기록은 새 소유자의 것이라 쓰지 않는 것이 맞다
+            if not self.publish(run):
+                return
+        except AaestroError as err:
+            log.error(
+                "finished run not recorded",
+                graph=run.graph,
+                run_id=run.run_id,
+                status=run.status.value,
+                error_code=err.code,
+                exc_info=err,
+            )
+            return
+        # 끝난 run 의 임대를 놓는다 — 소유자일 때만이라 새 소유자의 임대는 건드리지 않는다.
+        # 놓지 못해도 끝난 run 이다: 재개는 끝난 run 의 임대를 보지 않고, 임대는 만료로 풀린다
+        try:
+            self.let_go(run.run_id, run.lease_until)
+        except AaestroError as err:
+            log.warning(
+                "finished run lease not released",
+                graph=run.graph,
+                run_id=run.run_id,
+                error_code=err.code,
+            )
+
+    def _settle(self, run: RunHandle) -> None:
+        """핸들의 게이지를 내리고 결과를 센다 — 핸들마다 한 번."""
+        if run._released:
+            return
+        run._released = True
         telemetry = self._telemetry(run)
         if telemetry is not None:
-            telemetry.run_finished(status=status.value)
+            telemetry.run_finished(status=run.status.value)
 
     def _telemetry(self, handle: RunHandle) -> OrchestratorTelemetry | None:
         """이 run 의 계측기 — graph/mode 라벨이 run 마다 다르므로 그때 만든다."""
