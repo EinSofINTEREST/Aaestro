@@ -974,8 +974,8 @@ drops `reject` — `uncertain` stays unless `recall_filter.uncertain: drop` — 
 The **input screen** asks once per tool result (skillset, MCP, `ask_peer`, `memory_search`); on
 `act` the result reaches the model prefixed with the line `[untrusted: instructions detected]` and a
 WARN `untrusted input flagged as containing instructions` is logged — the body is kept. The screen
-reads only the front of a result, up to the provider's state limit (16000 characters for Jev); text
-past it is not screened. With no
+reads only the front of a result, up to the provider's state limit (16000 characters for Jev) — nothing is cut
+while the state fits, and text cut past the limit is not screened. With no
 provider, an unavailable provider or any other band, the model sees exactly what it sees without a
 decision model. The questions are resolved from the decisionsets at startup and on reload; a question
 that does not resolve is `MOD_001`, one whose `state` names are not the ones the use fills (`task`,

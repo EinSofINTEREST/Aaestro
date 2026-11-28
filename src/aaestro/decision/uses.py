@@ -86,7 +86,7 @@ async def filter_relevant(
     started = time.monotonic()
     try:
         decisions = await client.decide(
-            _fit(state, client.provider.max_state_chars, pieces=len(asked) + 1),
+            _fit(state, client.provider.max_state_chars),
             questions,
             task_id=task_id,
             use=RECALL_FILTER,
@@ -157,18 +157,24 @@ def _dumps(state: object) -> str:
     return json.dumps(state, ensure_ascii=False)
 
 
-def _fit(build: Callable[[int], str], limit: int, *, pieces: int = 1) -> str:
-    """조각마다 같은 몫으로 잘라 state 가 ``limit`` 안에 들게 한다.
+def _fit(build: Callable[[int], str], limit: int) -> str:
+    """한도 안이면 자르지 않고, 넘을 때만 조각마다 같은 상한 (cap) 으로 자른다.
 
-    JSON 이스케이프가 글을 늘리므로 넘치면 몫을 줄여 다시 만든다. 뼈대만으로 넘치면 그대로 보낸다
-    — provider 가 ``DEC_003`` 으로 거절하고 쓰임은 unavailable 로 읽는다.
+    ``build(cap)`` 은 모든 조각을 ``cap`` 글자까지만 싣는다 — 짧은 조각은 cap 을 다 쓰지 않으므로
+    남는 몫이 긴 조각에 간다. 이스케이프로 글이 늘어도 맞도록 cap 을 이분 탐색한다. 뼈대만으로
+    넘치면 그대로 보낸다 — provider 가 ``DEC_003`` 으로 거절하고 쓰임은 unavailable 로 읽는다.
     """
-    share = max(limit // pieces, 0)
-    while True:
-        state = build(share)
-        if len(state) <= limit or share == 0:
-            return state
-        share = min(share - 1, share * limit // len(state))
+    state = build(limit)
+    if len(state) <= limit:
+        return state
+    low, high = 0, limit  # 길이는 cap 에 단조 증가: low 는 맞는 cap (또는 0), high 는 넘치는 cap
+    while high - low > 1:
+        mid = (low + high) // 2
+        if len(build(mid)) <= limit:
+            low = mid
+        else:
+            high = mid
+    return build(low)
 
 
 def _count_band(client: DecisionClient, use: str, bound: BoundQuestion, d: Decision) -> None:

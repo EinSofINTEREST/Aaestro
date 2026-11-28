@@ -892,7 +892,7 @@ provider 를 만들지 않는다. 일부만 있거나 상한이 유한한 양수
 drop` 이 아니면 남는다. **입력 판별** 은 도구 결과 (skillset · MCP · `ask_peer` · `memory_search`) 마다 한
 번 묻고, `act` 면 결과 앞에 `[untrusted: instructions detected]` 줄을 붙여 모델에 보내고 WARN
 `untrusted input flagged as containing instructions` 를 남긴다 — 본문은 그대로다. 판별은 결과의
-앞쪽, provider 의 state 상한 (Jev 16000자) 까지만 본다 — 그 뒤의 글은 판별되지 않는다. provider 가 없거나
+앞쪽, provider 의 state 상한 (Jev 16000자) 까지만 본다 — 상한 안이면 자르지 않고, 넘을 때만 잘라 그 뒤의 글은 판별되지 않는다. provider 가 없거나
 닿지 않거나 다른 구간이면 모델이 보는 것은 결정 모델이 없을 때와 같다. 질문은 기동 · 리로드 때
 디시전셋에서 해석한다 — 해석되지 않으면 `MOD_001`, 질문의 `state` 이름이 쓰임이 채우는 것
 (`task`, `memory` / `text`) 과 다르면 `MOD_004`. 도구 게이트는 아직이다 (#597). 에이전트 health 에 `decision` 컴포넌트가 생기고, circuit 이 열려 있으면

@@ -45,12 +45,18 @@ def sample(client: DecisionClient, name: str, **labels: str) -> float:
     return client.metrics.registry.get_sample_value(name, labels) or 0.0
 
 
-async def recall(fake: FakeDecisionModel, memories=MEMORIES, *, keep_uncertain=True):
+async def recall(
+    fake: FakeDecisionModel,
+    memories=MEMORIES,
+    *,
+    keep_uncertain=True,
+    task_text='{"query": "q"}',
+):
     client = client_of(fake)
     kept = await filter_relevant(
         client,
         RECALL_Q,
-        task_text='{"query": "q"}',
+        task_text=task_text,
         memories=memories,
         task_id="t-1",
         keep_uncertain=keep_uncertain,
@@ -144,6 +150,27 @@ async def test_filter_relevant_cuts_state_to_the_provider_limit():
     state = fake.asked[0][1]
     assert len(state) <= 200
     assert set(json.loads(state)["memory"]) == {"1", "2"}
+
+
+async def test_filter_relevant_keeps_unbalanced_state_whole_when_it_fits_the_limit():
+    task = "t" * 9012
+    fake = FakeDecisionModel({RELEVANT: ACT}, max_state_chars=16000)
+
+    await recall(fake, memories=["short memory"], task_text=task)
+
+    assert json.loads(fake.asked[0][1])["task"] == task
+
+
+async def test_filter_relevant_over_limit_gives_the_short_pieces_spare_share_to_the_long_one():
+    fake = FakeDecisionModel({RELEVANT: ACT}, max_state_chars=1000)
+
+    await recall(fake, memories=["m" * 10], task_text="t" * 5000)
+
+    state = fake.asked[0][1]
+    parsed = json.loads(state)
+    assert len(state) <= 1000
+    assert parsed["memory"]["1"] == "m" * 10
+    assert len(parsed["task"]) > 1000 // 2  # 같은 몫 (500) 보다 많이 남는다
 
 
 async def test_filter_relevant_log_carries_counts_not_memories():
