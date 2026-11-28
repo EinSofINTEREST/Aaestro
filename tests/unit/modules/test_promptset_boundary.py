@@ -17,6 +17,8 @@ import yaml
 from structlog.testing import capture_logs
 
 from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.markers import OMITTED_VALUE
+from aaestro.modules.boundary import MAX_OMISSION_MARKS, OMISSION_RESERVE
 from aaestro.modules.promptset import LoadedPromptset, PromptsetLoader, _check_source
 from aaestro.modules.registry import ModuleRegistry
 
@@ -1013,11 +1015,11 @@ def test_fences_around_each_element_are_absorbed_by_omission(tmp_path):
 
     # 입력은 12,799개로 잘리고 (2 + 원소당 5), 그중 2,064개가 실린다 (원소당 93자, 192,000 까지)
     assert inside == ["Z"] * 2_064
-    assert outside == ""
+    assert outside == "(omitted)" * 16  # 자리 표시는 처음 16번까지만 — 나머지는 빈 글
     assert notices[1:] == [
         "[aaestro] Input 'items' was truncated: original size 160002, limit 64000.",
-        "[aaestro] Some input values were omitted: the prompt reached its input budget "
-        "(10735 omitted).",
+        "[aaestro] Some input values were omitted because the prompt reached its input "
+        "budget: 10735 in all, 16 marked in place as (omitted).",
     ]
     assert logs[1] == {
         "event": "template output omitted",
@@ -1038,8 +1040,8 @@ def test_everything_after_the_budget_is_omitted_and_markers_stay_whole(tmp_path)
     outside, inside, notices = read(promptset.render("t", q="Q" * 60_000, small="s"))
 
     assert inside == ["Q" * 60_000] * 3
-    assert outside == "||"
-    assert notices[-1].endswith("(3 omitted).")
+    assert outside == "(omitted)(omitted)|(omitted)|"
+    assert notices[-1].endswith("budget: 3 in all, 3 marked in place as (omitted).")
 
 
 def test_numbers_are_omitted_past_the_budget_too(tmp_path):
@@ -1049,8 +1051,10 @@ def test_numbers_are_omitted_past_the_budget_too(tmp_path):
     rendered = promptset.render("t", n=10**19)
 
     assert rendered == (
-        "[aaestro] Some input values were omitted: the prompt reached its input budget "
-        "(90400 omitted).\n\n" + str(10**19) * 9_600
+        "[aaestro] Some input values were omitted because the prompt reached its input "
+        "budget: 90400 in all, 16 marked in place as (omitted).\n\n"
+        + str(10**19) * 9_600
+        + "(omitted)" * 16
     )
 
 
@@ -1061,8 +1065,8 @@ def test_value_that_alone_exceeds_the_budget_is_omitted_whole(tmp_path):
     rendered = promptset.render("t", v="한" * 50_000)
 
     assert rendered == (
-        "[aaestro] Some input values were omitted: the prompt reached its input budget "
-        "(1 omitted).\n\nJ[]"
+        "[aaestro] Some input values were omitted because the prompt reached its input "
+        "budget: 1 in all, 1 marked in place as (omitted).\n\nJ[(omitted)]"
     )
 
 
@@ -1086,7 +1090,8 @@ def test_capture_written_several_times_is_counted_each_time(tmp_path):
     rendered = promptset.render("t", a="A" * 60_000)
 
     assert rendered.count("A") == 3 * 60_000
-    assert "(1 omitted)." in rendered
+    assert "budget: 1 in all," in rendered
+    assert rendered.endswith(OMITTED_VALUE)
 
 
 def test_writing_each_value_once_as_a_whole_is_never_omitted(tmp_path):
@@ -1154,7 +1159,10 @@ def test_writing_values_any_number_of_times_never_fails(tmp_path, source):
     for _ in range(6):
         rendered = promptset.render("t", **big_values(rng))
 
-        assert len(rendered.partition("\n\n")[2]) <= 192_000
+        # 값 출력은 예산 안, 자리 표시는 그 위에 많아야 OMISSION_RESERVE 자
+        body = rendered.partition("\n\n")[2]
+        assert len(body) <= 192_000 + OMISSION_RESERVE
+        assert body.count(OMITTED_VALUE) <= MAX_OMISSION_MARKS
 
 
 # --- 렌더 상한은 최후 방어다 -----------------------------------------------------------------
@@ -1192,6 +1200,54 @@ def test_static_text_repeated_by_loops_is_what_fails(tmp_path):
 
     assert exc_info.value.code == "VAL_002"
     assert exc_info.value.details["length"] == 256_001  # 2,500만 자를 다 만들지 않는다
+    assert exc_info.value.details["limit"] == 256_000
+
+
+def test_placeholders_do_not_push_a_render_over_the_limit(tmp_path):
+    """정적 글 + 예산을 채운 값 + 자리 표시 16개 — 자리 표시 몫은 렌더 상한 검사에서 빠진다."""
+    source = "x" * 63_900 + "{{ a }}" * 3 + "{{ b }}" * 16
+    promptset = promptset_of(tmp_path, source, {"a": STRING, "b": STRING})
+
+    rendered = promptset.render("t", a="A" * 63_900, b="b")
+
+    body = rendered.partition("\n\n")[2]
+    assert len(body) == 255_876 + OMISSION_RESERVE  # 256,020 — 상한보다 자리 표시만큼 길다
+    assert body.endswith(OMITTED_VALUE * 16)
+
+
+def test_unused_capture_placeholders_let_template_text_pass_the_limit_by_at_most_the_reserve(
+    tmp_path,
+):
+    """여유는 생략 횟수로 센다 — 출력에 없는 자리 표시도 세어 템플릿 글이 그만큼 넘을 수 있다."""
+    # 정적 글 256,100자 — 템플릿 본문 상한 (128 KiB) 안에 두려고 반복문으로 만든다
+    source = (
+        "{% for i in range(16) %}{% set blk %}{{ a }}{% endset %}{% endfor %}"
+        "{% for i in range(2561) %}" + "x" * 100 + "{% endfor %}"
+    )
+    promptset = promptset_of(tmp_path, source, {"a": STRING})
+    over = promptset_of(tmp_path, source + "x" * 45, {"a": STRING}, name="over")
+
+    rendered = promptset.render("t", a="A" * 200_000)
+
+    body = rendered.partition("\n\n")[2]
+    assert body == "x" * 256_100  # 자리 표시 0개, 상한 위 100자 — 여유 144 안
+    with pytest.raises(AaestroError) as exc_info:
+        over.render("over", a="A" * 200_000)
+    assert exc_info.value.code == "VAL_002"  # 여유 144 를 넘는 1자는 그대로 막는다
+
+
+def test_capture_mixed_with_top_level_writes_fails_at_the_render_limit(tmp_path):
+    """같은 캡처를 최상위 출력과 섞어 여러 번 출력하면 생략 대신 VAL_002 다 — 의도 (#717).
+
+    최상위 ``{{ a }}`` 가 남긴 조각을 뒤의 ``{{ blk }}`` 들이 "이미 센 것" 으로 가져가 덜 센다.
+    """
+    source = "{{ a }}{{ a }}{% set blk %}{{ a }}{% endset %}" + "{{ blk }}" * 3
+    promptset = promptset_of(tmp_path, source, {"a": STRING})
+
+    with pytest.raises(AaestroError) as exc_info:
+        promptset.render("t", a="A" * 60_000)
+
+    assert exc_info.value.code == "VAL_002"
     assert exc_info.value.details["limit"] == 256_000
 
 

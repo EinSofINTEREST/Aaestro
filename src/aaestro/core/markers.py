@@ -38,6 +38,13 @@ TOOL_RESULT_TRUNCATED = "(truncated: original size {total} characters, limit {li
 "데이터" 라고 부르는 자리에 진짜 안내가 생기지 않고, 데이터가 같은 문구를 흉내 내도 잘렸다고
 주장할 뿐이다."""
 
+OMITTED_VALUE = "(omitted)"
+"""출력 예산을 넘어 생략된 값의 자리에 남는 문구 (04 Promptset Rules 2).
+
+``TOOL_RESULT_TRUNCATED`` 와 같은 결 — 프레임워크 표기가 아니라 데이터 자리의 평문이다. 경계 밖에
+놓이지만 값이 같은 문구를 흉내 내도 "생략됐다" 고 주장할 뿐이다. 렌더 훅은 값이 어느 변수에서
+왔는지 모르므로 변수 이름을 싣지 않는다."""
+
 MEMORY_PROVENANCE = "[memory:{space} {date}]"
 """회상 기억 한 줄의 출처 표시 (09 Context Assembly 5)."""
 
