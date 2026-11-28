@@ -589,6 +589,10 @@ base 이미지를 다시 굽는다 (`make build`) — 옛 이미지에는 그 �
 WARN `artifact scope not writable` (`agent`, `scope`) 을 남기고 health 를 `degraded` 로 보고한다 (기동은
 막지 않는다 — artifact 를 안 쓰는 에이전트까지 죽이지 않는다).
 
+에이전트 이름은 자기 그룹 이름 및 `global` 과 달라야 한다 (`VAL_002` — 필드 위치만 말하고 값은 싣지 않는다):
+참조 `artifact://<이름>/<key>` 는 스코프의 **이름**만 싣고 local → group → global 순으로 맞추므로, 이름이
+같으면 group · global 산출물의 참조가 local 로 읽힌다. 참조 형식은 노드 간 전달 계약이라 바꾸지 않는다.
+
 group · global 은 "에이전트 간 볼륨 공유 금지" 의 예외다: 소속이 접근 경계이고 비멤버는 group 볼륨을
 받지 않는다. 이름은 선언 볼륨 (`aaestro-<agent>.<name>`) 과 겹칠 수 없다: group · global 은 `aaestro.` 로
 시작하고, 매니페스트는 `artifacts` 라는 볼륨을 선언할 수 없다 (`VAL_002` — local 볼륨 이름이다).

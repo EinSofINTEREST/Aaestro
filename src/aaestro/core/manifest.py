@@ -1068,6 +1068,21 @@ class AgentManifest(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_artifact_scope_names_differ(self) -> AgentManifest:
+        """에이전트 이름이 자기 그룹 · `global` 과 같으면 artifact 참조가 스코프를 가리지 못한다.
+
+        참조 `artifact://<이름>/key` 는 스코프의 **이름**만 싣고, agentd 는 그것을 local → group →
+        global 순으로 맞춘다 — 이름이 같으면 group · global 산출물의 참조가 local 로 읽힌다 (#719).
+        마운트 경로가 겹친다는 이유가 아니다 (그것은 종류별 고정 지점으로 풀렸다): 참조 형식은 노드
+        간 전달 계약이라 바꾸지 않고, 겹치는 선언을 거절한다. 값은 싣지 않는다 — 위치만.
+        """
+        if self.metadata.group and self.name == self.metadata.group:
+            raise ValueError("metadata.name must differ from metadata.group (artifact scope names)")
+        if self.name == RESERVED_GLOBAL_GROUP:
+            raise ValueError("metadata.name must not be the reserved artifact scope name 'global'")
+        return self
+
+    @model_validator(mode="after")
     def _check_volume_names_fit(self) -> AgentManifest:
         """에이전트 이름을 붙인 볼륨 이름이 Docker 상한 안인지 — 기동 전 배포 검증에서 거절."""
         for index, volume in enumerate(self.spec.runtime.volumes):

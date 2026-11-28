@@ -1120,3 +1120,28 @@ def test_artifact_volume_name_too_long_is_val_002_at_deploy_validation(
     assert exc.value.code == "VAL_002"
     assert field in repr(exc.value.payload()) or field in str(exc.value)
     assert (group or agent) not in repr(exc.value.payload())
+
+
+# --- artifact 스코프 이름이 겹치는 선언 (#719) ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("name", "group"), [("research", "research"), ("global", None), ("global", "research")]
+)
+def test_an_agent_named_like_its_group_or_global_is_val_002(tmp_path, name, group):
+    """참조 `artifact://<이름>/…` 가 스코프를 가리지 못한다 — 위치만 말하고 값은 싣지 않는다."""
+    metadata = {"name": name, **({"group": group} if group else {})}
+    path = tmp_path / "manifest.yaml"
+    path.write_text(yaml.safe_dump(manifest_dict(metadata=metadata)))
+
+    with pytest.raises(AaestroError) as exc:
+        parse_declaration(path, AgentManifest)
+
+    assert exc.value.code == "VAL_002"
+    assert "metadata.name" in str(exc.value.payload())
+
+
+def test_distinct_agent_group_and_scope_names_are_accepted():
+    manifest = make_manifest(metadata={"name": "worker", "group": "research"})
+
+    assert (manifest.name, manifest.metadata.group) == ("worker", "research")

@@ -625,6 +625,11 @@ record check (`RT_012`), but its fresh volumes are root-owned, so the first `put
 `artifact scope not writable` (`agent`, `scope`) and reports `degraded` health (the agent still
 starts, so agents that never use artifacts are not killed).
 
+An agent name must differ from its own group's name and from `global` (`VAL_002`, the field is named,
+the value is not echoed): the reference `artifact://<name>/<key>` carries only the scope *name* and is
+resolved local → group → global, so equal names would read a group or global artifact from the local
+scope. The reference format is the contract between nodes and is not changed.
+
 Group and global are the exception to "no volume sharing between agents": membership is the access
 boundary, and a non-member never gets the group volume. The names cannot collide with a declared
 volume (`aaestro-<agent>.<name>`): group and global start with `aaestro.`, and a manifest cannot

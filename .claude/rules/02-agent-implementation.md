@@ -196,6 +196,9 @@ spec:
    연결 구조는 그래프 배선 소관 ([04-module-system.md](04-module-system.md)).
    Peer 호출을 받으려면 `a2a.enabled: true` 필요
 6. **Group Membership**: `metadata.group` 은 최대 하나, 존재하는 그룹만 참조.
+   에이전트 이름은 자기 `metadata.group` 및 `global` 과 달라야 한다 (`VAL_002`) — artifact 참조
+   `artifact://<이름>/…` 가 스코프의 이름만 싣고 local → group → global 순으로 맞추므로, 이름이 같으면
+   group · global 산출물의 참조가 local 로 읽힌다 (참조 형식은 노드 간 전달 계약이라 바꾸지 않는다).
    미선언 시 global 에만 소속. `group: global` 직접 선언 금지 (배포 검증 차단).
    그룹은 리소스 스코프일 뿐 — 소속이 달라도 배선/호출 규칙은 동일
    ([01-architecture.md](01-architecture.md) Resource Scoping)

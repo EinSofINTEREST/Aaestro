@@ -279,3 +279,21 @@ def test_writable_scopes_leave_health_alone(tmp_path, monkeypatch):
 
     assert built.unwritable == ()
     assert "artifacts" not in agent_health(SimpleNamespace(artifacts=built)).components
+
+
+async def test_a_group_reference_never_reads_the_local_scope(tmp_path, monkeypatch):
+    """재현 (#719): 이름이 같으면 group 참조가 local 로 읽혔다 — 매니페스트가 그런 선언을 거절한다.
+
+    참조는 스코프의 **이름**만 싣는다. 이름이 겹치지 않는 선언에서는 같은 키의 local · group
+    산출물이 각자의 참조로 각자를 읽는다.
+    """
+
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
+
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+    built = _artifact_store(load_manifest("researcher"))
+
+    local = await built.put("k", b"LOCAL")
+    group = await built.put("k", b"GROUP", scope=ArtifactScope.GROUP)
+
+    assert (await built.get(local), await built.get(group)) == (b"LOCAL", b"GROUP")

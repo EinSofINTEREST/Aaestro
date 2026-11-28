@@ -436,18 +436,10 @@ def test_a_non_member_never_mounts_a_group_volume():
     assert not any(name.startswith("aaestro.group.") for name in names)
 
 
-@pytest.mark.parametrize(("agent", "group"), [("research", "research"), ("global", "research")])
-def test_an_agent_named_like_its_group_or_global_does_not_share_a_mount(agent, group):
-    """마운트 지점이 이름이 아니라 종류라 이름이 같아도 겹치지 않는다 (#719)."""
-    paths = [v["mount_path"] for v in build_container_spec(grouped_manifest(agent, group)).volumes]
-
-    assert sorted(paths) == ["/artifacts/global", "/artifacts/group", "/artifacts/local"]
-
-
 def test_the_runtime_volume_names_cannot_collide_with_a_declared_volume():
     """선언 볼륨은 `aaestro-<agent>.<name>` 이다 — group · global 은 `aaestro.` 라 다르고 local 은
     매니페스트가 `artifacts` 를 선언할 수 없다."""
-    runtime_names = {v["name"] for v in build_container_spec(grouped_manifest("global")).volumes}
+    runtime_names = {v["name"] for v in build_container_spec(grouped_manifest("worker")).volumes}
     declared = {
         agent_volume_name(agent, name)
         for agent in ("global", "group", "research")
