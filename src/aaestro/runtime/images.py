@@ -26,7 +26,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
-import yaml
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
@@ -492,7 +491,7 @@ class ImageBuilder:
 
         async def run() -> BuildRecord:
             try:
-                return await self._bake(agent, manifest, version, found, dockerfile)
+                return await self._bake(agent, version, found, dockerfile)
             finally:
                 self.running.pop(key, None)
 
@@ -509,7 +508,7 @@ class ImageBuilder:
         return await task if task is not None else started
 
     async def _bake(
-        self, agent: str, manifest: Any, version: str, found: Materials, dockerfile: str
+        self, agent: str, version: str, found: Materials, dockerfile: str
     ) -> BuildRecord:
         """조립 → 굽기 → 임시 디렉토리 삭제. 실패도 기록으로 남는다."""
         tag = image_tag(agent, version)
@@ -519,7 +518,7 @@ class ImageBuilder:
             self.workspace.mkdir(parents=True, exist_ok=True)
         context = Path(tempfile.mkdtemp(prefix=f"aaestro-build-{agent}-", dir=self.workspace))
         try:
-            self._assemble(context, manifest, found, dockerfile)
+            self._assemble(context, agent, found, dockerfile)
             built = await asyncio.to_thread(self.client.build, str(context), tag)
         except Exception as err:  # noqa: BLE001 — 실패도 기록으로 남는다 (05 Fail Gracefully)
             record = BuildRecord(
@@ -561,19 +560,20 @@ class ImageBuilder:
             )
         return found, found.dockerfile or SKELETON_DOCKERFILE
 
-    def _assemble(
-        self, context: Path, manifest: Any, materials: Materials, dockerfile: str
-    ) -> None:
+    def _assemble(self, context: Path, agent: str, materials: Materials, dockerfile: str) -> None:
         """스토어의 재료와 카탈로그의 선언을 컨텍스트에 모은다 (#263 레이아웃)."""
         (context / DOCKERFILE).write_text(dockerfile, encoding="utf-8")
-        (context / MANIFEST_NAME).write_text(
-            yaml.safe_dump(
-                manifest.model_dump(mode="json", by_alias=True, exclude_none=True),
-                sort_keys=False,
-                allow_unicode=True,
-            ),
-            encoding="utf-8",
-        )
+        # 원본 바이트 그대로 — 다시 직렬화하면 flow 스타일 선언이 몇 배로 부푼다 (#795).
+        # 대가: 검증과 이 읽기 사이에 파일이 바뀌면 검증 안 된 내용이 구워질 수 있다.
+        # 런타임이 띄운 컨테이너는 마운트된 원본을 읽으므로 영향은 이미지를 직접 띄울 때뿐이다.
+        # 선언 파일의 주석까지 그대로 구워진다 — 비밀값은 선언에 적지 않는다 (02 Security).
+        # 경로는 카탈로그가 루트 안으로 해석한 정규 경로다.
+        path = self.catalog.agent_path(agent)
+        try:
+            raw = path.read_bytes()
+        except OSError as err:
+            raise _invalid("agent declaration could not be read", agent=agent) from err
+        (context / MANIFEST_NAME).write_bytes(raw)
         source = context / SOURCE_ROOT
         source.mkdir(exist_ok=True)
         for relative, content in materials.files.items():
