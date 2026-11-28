@@ -32,6 +32,7 @@ from aaestro.orchestrator.run import (
     leased,
     run_generations,
     run_refused,
+    stop_holder,
 )
 from aaestro.orchestrator.state import resolve_graph_state, validate_state
 
@@ -287,9 +288,14 @@ class RunSubmitter:
             handle = self.manager.acquire(
                 topology, run_id=run_id, resuming=True, lease_until=held.lease_until
             )
-        except BaseException:
+        except BaseException as err:
             # 가져온 임대를 쥔 채 실패하면 다음 재개가 임대 기간 내내 409 다
-            self._let_go(topology, run_id)
+            self._let_go(topology, held)
+            refused = isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006
+            if held.lease_lost and isinstance(err, Exception) and not refused:
+                # 임대를 잃은 뒤의 실패는 이 시도의 것이 아니다 — 상태 충돌로 올려야 드라이버가
+                # 다시 가져간 나중 시도의 기록을 failed 로 덮지 않는다 (`resume_service` 와 같다)
+                raise run_refused(run_id, topology.metadata.name) from err
             raise
         return await self._drive(topology, handle, None, compactor)
 
@@ -304,19 +310,17 @@ class RunSubmitter:
         try:
             yield
         finally:
-            holder.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await holder
+            await stop_holder(holder)
 
-    def _let_go(self, topology: GraphTopology, run_id: str) -> None:
+    def _let_go(self, topology: GraphTopology, handle: RunHandle) -> None:
         """가져온 임대를 놓는다 — 놓지 못해도 실패의 원인을 가리지 않는다 (만료로 풀린다)."""
         try:
-            self.manager.let_go(run_id)
+            self.manager.let_go(handle.run_id, handle.lease_until)
         except AaestroError as err:
             log.warning(
                 "claimed run lease not released",
                 graph=topology.metadata.name,
-                run_id=run_id,
+                run_id=handle.run_id,
                 error_code=err.code,
             )
 
@@ -415,14 +419,21 @@ class RunSubmitter:
         )
         self.services[handle.run_id] = task
         # 루프가 어떻게 끝나든 슬롯이 반납되어야 한다 — 예외로 끝나도 마찬가지다
-        task.add_done_callback(lambda _t: self._release_service(handle))
+        task.add_done_callback(lambda done: self._release_service(handle, done))
 
         log.info("service run started", graph=topology.metadata.name, run_id=handle.run_id)
         return handle
 
-    def _release_service(self, handle: RunHandle) -> None:
-        """구동이 끝난 service run 의 슬롯과 태스크 참조를 정리한다."""
-        self.services.pop(handle.run_id, None)
+    def _release_service(self, handle: RunHandle, task: asyncio.Task[RunHandle]) -> None:
+        """구동이 끝난 service run 의 슬롯과 태스크 참조를 정리한다.
+
+        같은 id 로 이미 다시 뜬 run (끝나는 중에 재개됐다) 의 태스크 · 핸들은 건드리지 않는다 —
+        id 로만 고르면 나중 run 의 항목을 지우고, 그것을 끝난 것으로 기록하고 임대를 놓는다.
+        """
+        if self.services.get(handle.run_id) is task:
+            del self.services[handle.run_id]
+        if self.manager.runs.get(handle.run_id) is not handle:
+            return
         # 루프가 스스로 halted/stopped 를 기록했으면 그 상태를 존중한다
         outcome = handle.status if handle.status is not RunStatus.RUNNING else RunStatus.STOPPED
         self.manager.release(handle.run_id, outcome)
@@ -508,7 +519,7 @@ class RunSubmitter:
                 )
             except BaseException:
                 # 가져온 임대를 쥔 채 실패하면 다음 재개가 임대 기간 내내 409 다
-                self._let_go(topology, run_id)
+                self._let_go(topology, previous)
                 raise
         else:
             resumed = await self._continue(

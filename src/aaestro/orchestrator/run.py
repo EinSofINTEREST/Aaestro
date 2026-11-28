@@ -240,9 +240,19 @@ async def leased[T](
         task.uncancel()
         return None
     finally:
-        holder.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await holder
+        await stop_holder(holder)
+
+
+async def stop_holder(holder: asyncio.Task[None]) -> None:
+    """임대 갱신 태스크를 끝낸다 — 그것의 취소만 삼키고, 기다리는 사이 들어온 상위 취소는 올린다."""
+    holder.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await holder
+    # 상위 취소는 기다리던 holder 를 취소하는 것으로 전달이 끝난다 — holder 가 그것을 삼키고
+    # 정상 반환해도 사라지지 않게, 예외 여부와 무관하게 이 태스크의 취소 요청을 본다
+    current = asyncio.current_task()
+    if current is not None and current.cancelling():
+        raise asyncio.CancelledError
 
 
 class RunManager:
@@ -323,10 +333,13 @@ class RunManager:
         taken = self._store.claim(run_id, self.lease.owner, until, now=self.lease.clock())
         return until if taken else None
 
-    def let_go(self, run_id: str) -> None:
-        """가져온 run 의 임대를 놓는다 — 재개가 실패하면 다음 재개가 임대 기간을 기다리지 않게."""
+    def let_go(self, run_id: str, lease_until: float) -> None:
+        """가져온 run 의 임대를 놓는다 — 재개가 실패하면 다음 재개가 임대 기간을 기다리지 않게.
+
+        ``lease_until`` 은 이 시도가 마지막으로 쓴 만료다 — 같은 프로세스의 나중 시도가 다시 가져간
+        임대는 놓지 않는다 (`RunStore.release`)."""
         if self._store is not None:
-            self._store.release(run_id, self.lease.owner)
+            self._store.release(run_id, self.lease.owner, lease_until)
 
     def sync_drain(self, handle: RunHandle) -> bool:
         """Pick up a drain requested by another process.
@@ -515,7 +528,7 @@ class RunManager:
             # 끝난 run 의 임대를 놓는다 — 소유자일 때만이라 새 소유자의 임대는 건드리지 않는다.
             # 놓지 못해도 끝난 run 이다: 재개는 끝난 run 의 임대를 보지 않고, 임대는 만료로 풀린다
             try:
-                self.let_go(run_id)
+                self.let_go(run_id, run.lease_until)
             except AaestroError as err:
                 log.warning(
                     "finished run lease not released",

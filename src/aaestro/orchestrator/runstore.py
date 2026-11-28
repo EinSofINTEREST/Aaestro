@@ -194,8 +194,12 @@ class RunStore(Protocol):
         """임대를 미룬다 — ``owner`` 가 아직 소유자일 때만. False 면 임대를 잃었다."""
         ...
 
-    def release(self, run_id: str, owner: str) -> None:
-        """임대를 놓는다 (만료 0) — ``owner`` 가 아직 소유자일 때만. 곧바로 다시 가져갈 수 있다."""
+    def release(self, run_id: str, owner: str, lease_until: float) -> None:
+        """임대를 놓는다 (만료 0) — ``owner`` 가 아직 소유자이고 만료가 ``lease_until`` 일 때만.
+
+        만료까지 맞춰 보는 것은 같은 프로세스 안의 겹친 시도를 가르기 위해서다 — 소유자가
+        같아도 임대를 다시 가져간 나중 시도는 더 늦은 만료를 썼으므로, 앞선 시도의 정리가
+        그것을 놓지 못한다. 곧바로 다시 가져갈 수 있다."""
         ...
 
     def get(self, run_id: str) -> RunRecord | None:
@@ -309,9 +313,11 @@ class InMemoryRunStore:
         self._records[run_id] = RunRecord(**{**existing.__dict__, "lease_until": lease_until})
         return True
 
-    def release(self, run_id: str, owner: str) -> None:
-        """임대를 놓는다 — 소유자일 때만."""
-        self.renew(run_id, owner, 0.0)
+    def release(self, run_id: str, owner: str, lease_until: float) -> None:
+        """임대를 놓는다 — 소유자이고 만료가 같을 때만."""
+        existing = self._records.get(run_id)
+        if existing is not None and existing.lease_until == lease_until:
+            self.renew(run_id, owner, 0.0)
 
     def get(self, run_id: str) -> RunRecord | None:
         """기록 조회."""
@@ -479,13 +485,14 @@ class SqliteRunStore:
             raise _storage_error("run lease could not be renewed", run_id=run_id) from err
         return cursor.rowcount > 0
 
-    def release(self, run_id: str, owner: str) -> None:
-        """임대를 놓는다 — 소유자일 때만."""
+    def release(self, run_id: str, owner: str, lease_until: float) -> None:
+        """임대를 놓는다 — 소유자이고 만료가 같을 때만."""
         try:
             with self._lock:
                 self._conn.execute(
-                    "UPDATE runs SET lease_until = 0 WHERE run_id = ? AND owner = ?",
-                    (run_id, owner),
+                    "UPDATE runs SET lease_until = 0"
+                    " WHERE run_id = ? AND owner = ? AND lease_until = ?",
+                    (run_id, owner, lease_until),
                 )
         except sqlite3.Error as err:
             raise _storage_error("run lease could not be released", run_id=run_id) from err

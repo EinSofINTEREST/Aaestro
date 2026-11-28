@@ -15,12 +15,21 @@ import pytest
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.checkpoint import build_checkpointer
-from aaestro.orchestrator.run import DEFAULT_RUN_LEASE_S, RunLease, RunManager
+from aaestro.orchestrator.run import (
+    DEFAULT_RUN_LEASE_S,
+    RunHandle,
+    RunLease,
+    RunManager,
+    RunStatus,
+    leased,
+    stop_holder,
+)
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord, RunStore, SqliteRunStore
-from aaestro.orchestrator.submit import RunSubmitter
-from tests.fixtures.topologies import make_mission
+from aaestro.orchestrator.submit import RunResult, RunSubmitter
+from tests.fixtures.topologies import make_mission, make_service
 from tests.unit.orchestrator.test_runs import FakeCatalog, FakeDeployments, FakeSubmitter, deployed
 
 MISSION = make_mission()
@@ -434,3 +443,463 @@ def test_pinning_overrides_does_not_write_another_owners_record(make_store):
     runs._pin_models("s-1", MISSION, {"planner": {"name": "x"}})
 
     assert store.get("s-1").model_overrides == {}
+
+
+# --- 같은 프로세스의 겹친 재개 · 정리 중 상위 취소 (PR #741 리뷰) ----------------------------
+
+
+def _renewals_fail(store: RunStore) -> None:
+    def renew(run_id: str, owner: str, lease_until: float) -> bool:
+        raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x")
+
+    store.renew = renew  # type: ignore[method-assign]
+
+
+class ExpiresOnce:
+    """첫 갱신 대기에서 시계를 임대 만료 뒤로 옮긴다 — 그 뒤 대기는 오지 않는다."""
+
+    def __init__(self, clock: Clock) -> None:
+        self.clock, self.calls, self.expired = clock, 0, asyncio.Event()
+
+    async def __call__(self, _delay: float) -> None:
+        self.calls += 1
+        if self.calls > 1:
+            await asyncio.Event().wait()
+        self.clock.now = T0 + DEFAULT_RUN_LEASE_S + 1
+        self.expired.set()
+
+
+class HeldReads:
+    """이어갈 지점 읽기마다 테스트가 풀어 줄 때까지 멈춘다."""
+
+    def __init__(self) -> None:
+        self.inner = build_checkpointer("memory")
+        self.gates: list[asyncio.Event] = []
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def aget_tuple(self, config: Any) -> Any:
+        gate = asyncio.Event()
+        self.gates.append(gate)
+        await gate.wait()
+        return object()
+
+    async def arrived(self, count: int) -> None:
+        for _ in range(50):
+            if len(self.gates) >= count:
+                return
+            await asyncio.sleep(0)
+        raise AssertionError("read did not start")
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_resume_overlapping_in_one_process_first_cleanup_keeps_the_newer_lease(make_store):
+    """A 의 읽기가 막힌 사이 갱신 실패로 임대가 만료되고 같은 프로세스의 B 가 다시 가져간다 —
+    A 의 정리가 소유자가 같다는 이유로 B 의 임대를 놓으면 다른 프로세스가 같은 thread 를
+    가져간다."""
+    store, clock, reads = make_store(), Clock(), HeldReads()
+    store.upsert(_mission("failed"))
+    sleep = ExpiresOnce(clock)
+    runs = RunService(
+        catalog=FakeCatalog({MISSION.metadata.name: MISSION}),  # type: ignore[arg-type]
+        deployments=FakeDeployments({"dep-1": deployed(MISSION.metadata.name)}),  # type: ignore[arg-type]
+        submitter=RunSubmitter(
+            runtime=Echo(),
+            manager=RunManager(store=store, lease=RunLease(owner="A", clock=clock, sleep=sleep)),
+            checkpointer=reads,  # type: ignore[arg-type]
+        ),
+        store=store,
+    )
+    _renewals_fail(store)
+
+    await runs.resume("m-1")
+    first = runs.drivers["m-1"]
+    await reads.arrived(1)
+    await sleep.expired.wait()
+    await runs.resume("m-1")  # 만료된 임대를 같은 프로세스가 다시 가져간다
+    second = runs.drivers["m-1"]
+    newer = store.get("m-1").lease_until
+    await reads.arrived(2)
+    del store.renew  # 저장소가 회복한다 — 메모리 저장소의 release 도 renew 를 거친다
+
+    reads.gates[0].set()
+    (outcome,) = await asyncio.gather(first, return_exceptions=True)
+
+    assert isinstance(outcome, AaestroError) and outcome.code == ErrorCode.GRAPH_006
+    found = store.get("m-1")
+    assert (found.owner, found.lease_until) == ("A", newer)
+    assert newer == T0 + 2 * DEFAULT_RUN_LEASE_S + 1
+    second.cancel()
+    await asyncio.gather(second, return_exceptions=True)
+
+
+class SlowToStop:
+    """갱신 태스크가 취소된 뒤 멈추기까지 시간이 걸린다 — 그 사이 상위 취소가 들어온다."""
+
+    def __init__(self) -> None:
+        self.sleeping, self.stopping = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, _delay: float) -> None:
+        self.sleeping.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.stopping.set()
+            await asyncio.Event().wait()  # 상위 취소가 이 대기도 취소한다
+            raise
+
+
+def _held_record(store: RunStore) -> None:
+    store.upsert(_mission("running", owner="me", lease_until=T0 + DEFAULT_RUN_LEASE_S))
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_leased_cancel_while_stopping_holder_propagates(make_store):
+    store, stopper = make_store(), SlowToStop()
+    _held_record(store)
+    handle = RunHandle(
+        run_id="m-1",
+        graph=MISSION.metadata.name,
+        mode=MISSION.mode,
+        lease_until=T0 + DEFAULT_RUN_LEASE_S,
+    )
+
+    async def work() -> str:
+        await stopper.sleeping.wait()
+        return "done"
+
+    lease = RunLease(owner="me", clock=Clock(), sleep=stopper)
+    task = asyncio.create_task(leased(store, lease, handle, work))
+    await stopper.stopping.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+
+class ReadsAfter:
+    """갱신 태스크가 대기에 들어간 뒤에 이어갈 지점을 돌려준다."""
+
+    def __init__(self, ready: asyncio.Event) -> None:
+        self.ready, self.inner = ready, build_checkpointer("memory")
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.inner, name)
+
+    async def aget_tuple(self, config: Any) -> Any:
+        await self.ready.wait()
+        return object()
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_resume_cancel_while_stopping_holder_propagates_without_driving(make_store):
+    store, stopper = make_store(), SlowToStop()
+    _held_record(store)
+    submitter = RunSubmitter(
+        runtime=Echo(),
+        manager=RunManager(store=store, lease=RunLease(owner="me", clock=Clock(), sleep=stopper)),
+        checkpointer=ReadsAfter(stopper.sleeping),  # type: ignore[arg-type]
+    )
+
+    task = asyncio.create_task(
+        submitter.resume(MISSION, "m-1", lease_until=T0 + DEFAULT_RUN_LEASE_S)
+    )
+    await stopper.stopping.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert "m-1" not in submitter.manager.runs  # 슬롯을 잡지 않았다
+    assert store.get("m-1").lease_until == 0.0  # 가져온 임대는 놓았다
+
+
+async def test_stop_holder_cancel_swallowed_by_the_holder_still_propagates():
+    # 주입된 sleep 처럼 holder 가 취소를 삼키고 정상 반환해도 상위 취소는 사라지지 않는다
+    stopping = asyncio.Event()
+
+    async def swallowing() -> None:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            stopping.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                return
+
+    holder = asyncio.create_task(swallowing())
+    await asyncio.sleep(0)
+    task = asyncio.create_task(stop_holder(holder))
+    await stopping.wait()
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert holder.done() and not holder.cancelled()
+
+
+# --- 정리는 갱신 태스크가 미룬 뒤의 만료로 놓는다 (피드백 1) --------------------------------
+
+
+class Ticking(Clock):
+    """읽을 때마다 1초 흐르는 시계 — 갱신이 가져올 때와 다른 만료를 쓴다 (실제 시계처럼)."""
+
+    def __call__(self) -> float:
+        self.now += 1
+        return self.now
+
+
+class Renewed:
+    """갱신 태스크가 첫 갱신을 마치고 대기에 들어가면 선다 — 그 뒤 주기는 오지 않는다."""
+
+    def __init__(self) -> None:
+        self.done = asyncio.Event()
+
+    async def __call__(self, _delay: float) -> None:
+        self.done.set()
+        await asyncio.Event().wait()
+
+
+def _saver_after(renewed: Renewed) -> Any:
+    """첫 갱신이 끝난 뒤에 읽는 빈 checkpointer — 이어갈 지점이 없어 준비가 실패한다."""
+
+    class AfterRenewal(type(build_checkpointer("memory"))):  # type: ignore[misc]
+        async def aget_tuple(self, config: Any) -> Any:
+            await renewed.done.wait()
+            return await super().aget_tuple(config)
+
+    return AfterRenewal()
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_resume_failing_after_a_renewal_lets_go_of_the_renewed_lease(make_store):
+    store, renewed = make_store(), Renewed()
+    store.upsert(_mission("failed"))
+    runs = RunService(
+        catalog=FakeCatalog({MISSION.metadata.name: MISSION}),  # type: ignore[arg-type]
+        deployments=FakeDeployments({"dep-1": deployed(MISSION.metadata.name)}),  # type: ignore[arg-type]
+        submitter=RunSubmitter(
+            runtime=Echo(),
+            manager=RunManager(
+                store=store, lease=RunLease(owner="A", clock=Ticking(), sleep=renewed)
+            ),
+            checkpointer=_saver_after(renewed),
+        ),
+        store=store,
+    )
+
+    await runs.resume("m-1")
+    reopened = store.get("m-1").lease_until
+    (outcome,) = await asyncio.gather(*runs.drivers.values(), return_exceptions=True)
+
+    assert isinstance(outcome, AaestroError) and outcome.code == ErrorCode.STOR_002
+    assert renewed.done.is_set()
+    found = store.get("m-1")
+    assert (found.owner, found.lease_until) == ("A", 0.0)
+    assert reopened != 0.0
+
+
+SERVICE = make_service(state={"schema": "aaestro.graphs.schemas:ResearchState"})
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_service_claim_failing_after_a_renewal_lets_go_of_the_renewed_lease(make_store):
+    store, renewed = make_store(), Renewed()
+    store.upsert(
+        RunRecord(
+            run_id="svc",
+            graph=SERVICE.metadata.name,
+            mode="service",
+            status="running",
+            owner="dead",
+            lease_until=T0,
+        )
+    )
+    submitter = RunSubmitter(
+        runtime=Echo(),
+        manager=RunManager(store=store, lease=RunLease(owner="A", clock=Ticking(), sleep=renewed)),
+        checkpointer=_saver_after(renewed),
+    )
+
+    with pytest.raises(AaestroError) as excinfo:
+        await submitter.resume_service(SERVICE, "svc", max_iterations=1)
+
+    assert excinfo.value.code == ErrorCode.STOR_002
+    assert renewed.done.is_set()
+    found = store.get("svc")
+    assert (found.owner, found.lease_until) == ("A", 0.0)
+
+
+# --- 같은 id 로 겹친 드라이버 · service 태스크의 정리 (피드백 범위 추가) ----------------------
+
+
+async def test_overlapping_drivers_first_ending_keeps_the_second_cancellable():
+    """같은 프로세스의 겹친 재개 — 먼저 끝난 드라이버가 나중 드라이버의 항목을 지우면 그것이
+    종료 (`close`) 에서 취소되지 않고 남는다."""
+    runs, _ = _service(InMemoryRunStore())
+    first_ends = asyncio.Event()
+
+    async def first_driver() -> RunResult:
+        await first_ends.wait()
+        return RunResult(
+            run_id="m-1",
+            graph=MISSION.metadata.name,
+            mode=GraphMode.MISSION,
+            status=RunStatus.COMPLETED,
+        )
+
+    async def second_driver() -> RunResult:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    runs._drive("m-1", first_driver)
+    first = runs.drivers["m-1"]
+    await asyncio.sleep(0)  # 첫 드라이버가 시작한다
+    runs._drive("m-1", second_driver)
+    second = runs.drivers["m-1"]
+    await asyncio.sleep(0)
+
+    first_ends.set()
+    await first
+
+    assert runs.drivers.get("m-1") is second
+    await runs.close()
+    assert second.cancelled()
+
+
+class StopsOnRelease:
+    """첫 갱신 태스크 (A) 는 취소된 뒤 테스트가 풀어 줄 때까지 멈춘다 — A 의 태스크가 끝나기 전에
+    같은 id 의 B 가 뜬다. 그 뒤의 갱신 대기는 그냥 멈춘다."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+        self.stopping, self.release = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, _delay: float) -> None:
+        self.calls += 1
+        if self.calls > 1:
+            await asyncio.Event().wait()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            self.stopping.set()
+            await self.release.wait()
+            raise
+
+
+class BlocksWhenAsked:
+    """``block`` 이 서면 노드가 멈춘다 — 구동 중인 B."""
+
+    def __init__(self) -> None:
+        self.block = False
+
+    async def invoke(self, node: Any, task: Any) -> TaskResult:
+        if self.block:
+            await asyncio.Event().wait()
+        return TaskResult.completed(task, output={})
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_service_task_ending_after_a_same_id_restart_leaves_the_new_run_alone(make_store):
+    store, sleep, runtime = make_store(), StopsOnRelease(), BlocksWhenAsked()
+    submitter = RunSubmitter(
+        runtime=runtime,
+        manager=RunManager(store=store, lease=RunLease(owner="me", clock=Clock(), sleep=sleep)),
+    )
+    state = {"query": "q"}
+    await submitter.start_service(SERVICE, state, run_id="svc", max_iterations=1)
+    a_task = submitter.services["svc"]
+    await sleep.stopping.wait()  # A 의 루프는 끝났고 (STOPPED) 태스크는 정리 중이다
+
+    runtime.block = True
+    b = await submitter.start_service(
+        SERVICE, state, run_id="svc", resuming=True, lease_until=T0 + DEFAULT_RUN_LEASE_S
+    )
+    b_task = submitter.services["svc"]
+    sleep.release.set()
+    await asyncio.gather(a_task, return_exceptions=True)
+    for _ in range(5):  # A 의 done-callback 이 돌 때까지 양보한다
+        await asyncio.sleep(0)
+
+    assert submitter.services.get("svc") is b_task
+    assert submitter.manager.runs["svc"] is b
+    assert b.status is RunStatus.RUNNING
+    assert store.get("svc").lease_until != 0.0  # B 의 임대를 놓지 않았다
+    b_task.cancel()
+    await asyncio.gather(b_task, return_exceptions=True)
+
+
+class FailingFirstRead(HeldReads):
+    """첫 읽기만 저장소 오류로 끝난다 — 임대를 잃은 앞선 시도 A 의 읽기."""
+
+    async def aget_tuple(self, config: Any) -> Any:
+        gate = asyncio.Event()
+        self.gates.append(gate)
+        await gate.wait()
+        if gate is self.gates[0]:
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_002, message="read failed"
+            )
+        return object()
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_resume_lost_lease_then_failing_read_leaves_the_newer_record_running(make_store):
+    """임대를 잃은 A 의 읽기가 GRAPH_006 이 아닌 오류로 끝나도 드라이버가 B 의 running 기록을
+    failed 로 덮지 않는다 — 덮으면 세 번째 재개가 끝난 기록을 가져가 B 와 함께 구동한다."""
+    store, clock, reads = make_store(), Clock(), FailingFirstRead()
+    store.upsert(_mission("failed"))
+    sleep = ExpiresOnce(clock)
+    runs = RunService(
+        catalog=FakeCatalog({MISSION.metadata.name: MISSION}),  # type: ignore[arg-type]
+        deployments=FakeDeployments({"dep-1": deployed(MISSION.metadata.name)}),  # type: ignore[arg-type]
+        submitter=RunSubmitter(
+            runtime=Echo(),
+            manager=RunManager(store=store, lease=RunLease(owner="A", clock=clock, sleep=sleep)),
+            checkpointer=reads,  # type: ignore[arg-type]
+        ),
+        store=store,
+    )
+    _renewals_fail(store)
+
+    await runs.resume("m-1")
+    first = runs.drivers["m-1"]
+    await reads.arrived(1)
+    await sleep.expired.wait()
+    await runs.resume("m-1")
+    second = runs.drivers["m-1"]
+    await reads.arrived(2)
+    del store.renew
+    reads.gates[0].set()
+    (outcome,) = await asyncio.gather(first, return_exceptions=True)
+
+    assert isinstance(outcome, AaestroError) and outcome.code == ErrorCode.GRAPH_006
+    assert isinstance(outcome.__cause__, AaestroError)
+    assert outcome.__cause__.code == ErrorCode.STOR_002
+    found = store.get("m-1")
+    assert (found.status, found.owner) == ("running", "A")
+    assert store.reopen("m-1", "C", clock.now + DEFAULT_RUN_LEASE_S, now=clock.now) is False
+    second.cancel()
+    await asyncio.gather(second, return_exceptions=True)
+
+
+async def test_close_cancels_a_superseded_driver_still_running():
+    """같은 id 로 덮어써진 앞선 드라이버도 종료 대상이다 — 빠지면 종료 뒤에 깨어나 정리를 돈다."""
+    runs, _ = _service(InMemoryRunStore())
+
+    async def blocked() -> RunResult:
+        await asyncio.Event().wait()
+        raise AssertionError("unreachable")
+
+    runs._drive("m-1", blocked)
+    first = runs.drivers["m-1"]
+    await asyncio.sleep(0)
+    runs._drive("m-1", blocked)
+    second = runs.drivers["m-1"]
+    await asyncio.sleep(0)
+
+    await runs.close()
+
+    assert first.cancelled() and second.cancelled()
+    assert runs.superseded == set()

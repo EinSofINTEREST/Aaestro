@@ -104,6 +104,9 @@ class RunService:
     submitter: RunSubmitter
     store: RunStore
     drivers: dict[str, asyncio.Task[RunResult]] = field(default_factory=dict)
+    superseded: set[asyncio.Task[RunResult]] = field(default_factory=set)
+    """같은 id 로 나중 드라이버가 뜨며 `drivers` 에서 밀려난, 아직 도는 드라이버 — `close()` 가 함께
+    끊는다. 빠뜨리면 종료 뒤에 깨어나 임대를 놓거나 기록을 failed 로 쓴다."""
     results: OrderedDict[str, RunResult] = field(default_factory=OrderedDict)
     """완주한 mission 의 결과 — 최근 `max_results` 건만 쥔다. state 는 클 수 있고
     control plane 은 오래 산다; 전부 쥐면 메모리가 run 수만큼 자란다."""
@@ -214,7 +217,7 @@ class RunService:
         더 걸릴 수 있다.
         """
         try:
-            failures = await cancel_all_and_wait(list(self.drivers.values()))
+            failures = await cancel_all_and_wait([*self.drivers.values(), *self.superseded])
             for task, err in failures.items():
                 run_id = task.get_name()
                 record = self._lookup_for_log(run_id)
@@ -231,6 +234,7 @@ class RunService:
         finally:
             # 아직 시작도 못 한 드라이버는 finally 를 타지 않아 스스로 빠지지 않는다
             self.drivers.clear()
+            self.superseded.clear()
             await self.submitter.stop_services()
 
     def _lookup_for_log(self, run_id: str) -> RunRecord | None:
@@ -394,10 +398,18 @@ class RunService:
                 log.error("run driver failed", run_id=run_id, exc_info=err)
                 raise
             finally:
-                self.drivers.pop(run_id, None)
+                # 같은 id 로 나중에 뜬 드라이버 (같은 프로세스의 겹친 재개) 의 항목은 지우지
+                # 않는다 — 지우면 그것이 종료 · 취소 대상에서 빠진다
+                if self.drivers.get(run_id) is asyncio.current_task():
+                    del self.drivers[run_id]
             self._remember(run_id, result)
             return result
 
+        previous = self.drivers.get(run_id)
+        if previous is not None and not previous.done():
+            # 같은 프로세스의 겹친 재개 — 덮어써도 앞선 드라이버의 소유는 놓지 않는다 (07 Async 5)
+            self.superseded.add(previous)
+            previous.add_done_callback(self.superseded.discard)
         self.drivers[run_id] = asyncio.create_task(run(), name=run_id)
 
 

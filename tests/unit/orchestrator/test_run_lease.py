@@ -649,7 +649,7 @@ async def test_a_failing_let_go_does_not_hide_why_the_resume_failed(path):
     """임대를 놓지 못한 것은 WARN 이고, 재개가 실패한 원래 이유가 올라간다."""
 
     class CannotRelease(SqliteRunStore):
-        def release(self, run_id: str, owner: str) -> None:
+        def release(self, run_id: str, owner: str, lease_until: float) -> None:
             raise AaestroError(
                 category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked"
             )
