@@ -12,6 +12,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import functools
 import json
@@ -34,11 +35,12 @@ from pydantic import ValidationError
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import AgentManifest
+from aaestro.core.sqlite import sqlite_transient
 from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
     from structlog.typing import FilteringBoundLogger
 
@@ -356,6 +358,16 @@ CREATE TABLE IF NOT EXISTS builds (
 """
 
 
+def _build_store_error(message: str, err: sqlite3.Error, path: str | Path) -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.STORAGE,
+        code=ErrorCode.STOR_003,
+        message=message,
+        retryable=sqlite_transient(err),
+        details={"path": str(path)},
+    )
+
+
 @dataclass
 class SqliteBuildStore:
     """material_store 와 같은 배치 — 파일 하나, 프로세스 재시작을 넘긴다."""
@@ -366,23 +378,32 @@ class SqliteBuildStore:
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
+            conn: sqlite3.Connection | None = None
             try:
-                self._conn = sqlite3.connect(
+                conn = sqlite3.connect(
                     str(self.path), isolation_level=None, check_same_thread=False
                 )
-                self._conn.row_factory = sqlite3.Row
-                self._conn.execute(_SCHEMA)
+                conn.row_factory = sqlite3.Row
+                conn.execute(_SCHEMA)
+                self._conn = conn
             except sqlite3.Error as err:
-                raise AaestroError(
-                    category=ErrorCategory.STORAGE,
-                    code=ErrorCode.STOR_003,
-                    message="build store could not be opened",
-                    details={"path": str(self.path)},
-                ) from err
+                # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
+                raise _build_store_error("build store could not be opened", err, self.path) from err
         return self._conn
 
+    @contextlib.contextmanager
+    def _guard(self, message: str) -> Iterator[None]:
+        """sqlite 실패를 STOR_003 으로 바꾼다 — 잠금류만 retryable."""
+        try:
+            yield
+        except sqlite3.Error as err:
+            raise _build_store_error(message, err, self.path) from err
+
     def upsert(self, record: BuildRecord) -> None:
-        with self._lock:
+        with self._guard("build record could not be stored"), self._lock:
             self._connect().execute(
                 "INSERT INTO builds VALUES (?,?,?,?,?,?,?) "
                 "ON CONFLICT(agent, version) DO UPDATE SET "
@@ -400,7 +421,7 @@ class SqliteBuildStore:
             )
 
     def get(self, agent: str, version: str) -> BuildRecord | None:
-        with self._lock:
+        with self._guard("build record could not be read"), self._lock:
             row = (
                 self._connect()
                 .execute("SELECT * FROM builds WHERE agent = ? AND version = ?", (agent, version))
@@ -409,7 +430,7 @@ class SqliteBuildStore:
         return _row(row) if row else None
 
     def list(self) -> Sequence[BuildRecord]:
-        with self._lock:
+        with self._guard("build records could not be listed"), self._lock:
             rows = (
                 self._connect().execute("SELECT * FROM builds ORDER BY agent, version").fetchall()
             )

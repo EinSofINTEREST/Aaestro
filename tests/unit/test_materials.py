@@ -227,3 +227,85 @@ def test_path_at_the_length_limit_passes_and_one_more_is_refused():
 
     assert err.value.code == ErrorCode.VAL_002
     assert len(err.value.details["path"]) <= 65  # 63자 + 줄임표
+
+
+# --- sqlite 실패는 모든 공개 메서드에서 STOR_003 이고 잠금류만 재시도 가능 (#850) ----------------
+
+_SAMPLE = Materials(agent="custom", version="0.1.0", files={"Dockerfile": "FROM base"})
+_SQLITE_CALLS = {
+    "put": lambda s: s.put(_SAMPLE),
+    "create": lambda s: s.create(_SAMPLE),
+    "get": lambda s: s.get("custom", "0.1.0"),
+    "versions": lambda s: s.versions("custom"),
+    "delete": lambda s: s.delete("custom", "0.1.0"),
+}
+
+
+def _opened_material_store(tmp_path):
+    path = tmp_path / "materials.db"
+    opened = SqliteMaterialStore(path=path)
+    opened.versions("custom")  # 스키마를 만들고 연결을 연다
+    return opened, path
+
+
+def test_sqlite_methods_on_a_locked_database_raise_retryable_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_locked_is_retryable
+
+    opened, path = _opened_material_store(tmp_path)
+
+    check_locked_is_retryable(opened, opened._conn, path, _SQLITE_CALLS)
+
+
+def test_sqlite_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_broken_is_permanent, drop_tables
+
+    opened, path = _opened_material_store(tmp_path)
+    drop_tables(path, ("materials",))
+
+    check_broken_is_permanent(opened, _SQLITE_CALLS)
+
+
+def test_a_lock_while_opening_is_retryable_and_leaves_no_half_opened_connection(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    path = tmp_path / "materials.db"
+    holder = sqlite3.connect(path)
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0})
+    )
+    opened = SqliteMaterialStore(path=path)
+    try:
+        with pytest.raises(AaestroError) as caught:
+            opened.versions("custom")
+    finally:
+        holder.rollback()
+        holder.close()
+
+    assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, True)
+    assert opened._conn is None
+    assert opened.versions("custom") == []
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["{not json", "[1]", "5", '"x"', "null", '{"a": 1}'],
+    ids=["json", "list", "int", "str", "null", "value"],
+)
+def test_a_corrupted_row_reads_as_permanent_stor_003(tmp_path, bad):
+    import sqlite3
+
+    opened, path = _opened_material_store(tmp_path)
+    opened.put(_SAMPLE)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE materials SET files = ?", (bad,))
+
+    with pytest.raises(AaestroError) as caught:
+        opened.get("custom", "0.1.0")
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError)

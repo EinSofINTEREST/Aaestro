@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import functools
 import json
 import secrets
@@ -33,6 +34,7 @@ from aaestro.access.client import ACCESS_URL_ENV
 from aaestro.access.model import ACCESS_CREDENTIAL_ENV
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import MANIFEST_ENV, agent_name
+from aaestro.core.sqlite import sqlite_transient
 from aaestro.decision import (
     DECISION_KIND_ENV,
     DECISION_PROXY_PREFIX,
@@ -211,9 +213,14 @@ class DeploymentStore(Protocol):
         ...
 
 
-def _storage_error(message: str, **details: str) -> AaestroError:
+def _storage_error(message: str, err: sqlite3.Error | None = None, **details: str) -> AaestroError:
+    # 잠금류만 일시 장애 — 없는 테이블 · 손상은 다시 걸어도 같다
     return AaestroError(
-        category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message=message, details=details
+        category=ErrorCategory.STORAGE,
+        code=ErrorCode.STOR_003,
+        message=message,
+        retryable=err is not None and sqlite_transient(err),
+        details=details,
     )
 
 
@@ -281,16 +288,22 @@ class SqliteDeploymentStore:
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
+            conn: sqlite3.Connection | None = None
             try:
-                self._conn = sqlite3.connect(
+                conn = sqlite3.connect(
                     str(self.path), isolation_level=None, check_same_thread=False
                 )
-                self._conn.row_factory = sqlite3.Row
-                self._conn.execute(_SCHEMA)
-                _migrate(self._conn)
+                conn.row_factory = sqlite3.Row
+                conn.execute(_SCHEMA)
+                _migrate(conn)
+                self._conn = conn
             except sqlite3.Error as err:
+                # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
                 raise _storage_error(
-                    "deployment store could not be opened", path=str(self.path)
+                    "deployment store could not be opened", err, path=str(self.path)
                 ) from err
         return self._conn
 
@@ -300,7 +313,7 @@ class SqliteDeploymentStore:
                 _write(self._connect(), record)
         except sqlite3.Error as err:
             raise _storage_error(
-                "deployment could not be stored", deployment_id=record.deployment_id
+                "deployment could not be stored", err, deployment_id=record.deployment_id
             ) from err
 
     def create(self, record: DeploymentRecord) -> Mapping[str, frozenset[str]]:
@@ -311,36 +324,85 @@ class SqliteDeploymentStore:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     rows = conn.execute("SELECT * FROM deployments").fetchall()
-                    holders = _holders((_row(r) for r in rows), record.declared)
+                    try:
+                        existing = [_row(r) for r in rows]
+                    except (ValueError, TypeError) as err:
+                        # 손상된 행 — 트랜잭션은 아래 except 가 닫고, 다시 걸어도 같다
+                        raise _storage_error(
+                            "deployments could not be decoded",
+                            deployment_id=record.deployment_id,
+                        ) from err
+                    holders = _holders(existing, record.declared)
                     if not holders:
                         _write(conn, record)
                     conn.execute("COMMIT")
                 except BaseException:
                     # COMMIT 이 실패 (BUSY) 해도 트랜잭션은 열려 있다 — 닫지 않으면 연결이 갇힌다
-                    if conn.in_transaction:
-                        conn.execute("ROLLBACK")
+                    self._abandon(conn)
                     raise
         except sqlite3.Error as err:
             raise _storage_error(
-                "deployment could not be stored", deployment_id=record.deployment_id
+                "deployment could not be stored", err, deployment_id=record.deployment_id
             ) from err
         return holders
 
-    def get(self, deployment_id: str) -> DeploymentRecord | None:
-        with self._lock:
-            row = (
-                self._connect()
-                .execute("SELECT * FROM deployments WHERE deployment_id = ?", (deployment_id,))
-                .fetchone()
+    def _abandon(self, conn: sqlite3.Connection) -> None:
+        """열린 트랜잭션을 닫는다 — ROLLBACK 이 실패해도 원래 오류를 가리지 않는다.
+
+        ROLLBACK 도 실패하면 연결을 버린다 (닫으면 sqlite 가 되돌리고 다음 사용이 다시 연다).
+        """
+        if not conn.in_transaction:
+            return
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error as err:
+            log.warning(
+                "deployment store rollback failed; connection reopened on next use",
+                error_code=ErrorCode.STOR_003,
+                path=str(self.path),
+                error=type(err).__name__,
             )
-        return _row(row) if row else None
+            self._conn = None
+            # 이미 버린 연결이다 — 닫기 실패는 위 WARN 이상으로 알릴 것이 없다
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
+
+    def get(self, deployment_id: str) -> DeploymentRecord | None:
+        try:
+            with self._lock:
+                row = (
+                    self._connect()
+                    .execute("SELECT * FROM deployments WHERE deployment_id = ?", (deployment_id,))
+                    .fetchone()
+                )
+        except sqlite3.Error as err:
+            raise _storage_error(
+                "deployment could not be read", err, deployment_id=deployment_id
+            ) from err
+        if row is None:
+            return None
+        try:
+            return _row(row)
+        except (ValueError, TypeError) as err:
+            # 손상된 행 (깨진 JSON · 모양이 틀린 에이전트 기록) 도 저장소 읽기 실패다
+            raise _storage_error(
+                "deployment could not be decoded", deployment_id=deployment_id
+            ) from err
 
     def list(self) -> Sequence[DeploymentRecord]:
-        with self._lock:
-            rows = (
-                self._connect().execute("SELECT * FROM deployments ORDER BY updated_at").fetchall()
-            )
-        return [_row(r) for r in rows]
+        try:
+            with self._lock:
+                rows = (
+                    self._connect()
+                    .execute("SELECT * FROM deployments ORDER BY updated_at")
+                    .fetchall()
+                )
+        except sqlite3.Error as err:
+            raise _storage_error("deployments could not be listed", err) from err
+        try:
+            return [_row(r) for r in rows]
+        except (ValueError, TypeError) as err:
+            raise _storage_error("deployments could not be decoded") from err
 
 
 def _write(conn: sqlite3.Connection, record: DeploymentRecord) -> None:
@@ -393,6 +455,10 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 def _row(row: sqlite3.Row) -> DeploymentRecord:
     """컬럼 **이름**으로 읽는다 — 순서에 기대면 컬럼이 늘 때마다 깨진다 (#254)."""
+    declared = json.loads(row["declared"])
+    # 문자열 하나 (`"ab"`) 가 글자 단위 이름으로 풀리거나 중첩 리스트가 뒤에서 터지지 않게 거른다
+    if not isinstance(declared, list) or not all(isinstance(n, str) for n in declared):
+        raise ValueError("deployment row has malformed declared names")
     return DeploymentRecord(
         deployment_id=row["deployment_id"],
         graph=row["graph"],
@@ -402,7 +468,7 @@ def _row(row: sqlite3.Row) -> DeploymentRecord:
         error=row["error"],
         updated_at=row["updated_at"],
         a2a_secret=row["a2a_secret"],
-        declared=tuple(json.loads(row["declared"])),
+        declared=tuple(declared),
         model_overrides=json.loads(row["model_overrides"]),
     )
 

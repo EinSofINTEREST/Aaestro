@@ -1341,3 +1341,63 @@ def test_refusals_carry_the_exact_line_not_the_offending_fragment(text, line):
     err = exc_info.value
     assert "marker" not in (err.message + str(err.details)).lower()
     assert err.details["line"] == line
+
+
+# --- sqlite 실패는 모든 공개 메서드에서 STOR_003 이고 잠금류만 재시도 가능 (#850) ----------------
+
+_BUILD = BuildRecord(agent="custom", version="0.1.0", status="built", image="img:0.1.0")
+_BUILD_STORE_CALLS = {
+    "upsert": lambda s: s.upsert(_BUILD),
+    "get": lambda s: s.get("custom", "0.1.0"),
+    "list": lambda s: s.list(),
+}
+
+
+def _opened_build_store(tmp_path):
+    path = tmp_path / "builds.db"
+    opened = SqliteBuildStore(path=path)
+    opened.list()  # 스키마를 만들고 연결을 연다
+    return opened, path
+
+
+def test_build_store_methods_on_a_locked_database_raise_retryable_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_locked_is_retryable
+
+    opened, path = _opened_build_store(tmp_path)
+
+    check_locked_is_retryable(opened, opened._conn, path, _BUILD_STORE_CALLS)
+
+
+def test_build_store_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_broken_is_permanent, drop_tables
+
+    opened, path = _opened_build_store(tmp_path)
+    drop_tables(path, ("builds",))
+
+    check_broken_is_permanent(opened, _BUILD_STORE_CALLS)
+
+
+def test_a_lock_while_opening_the_build_store_is_retryable_and_leaves_no_connection(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    path = tmp_path / "builds.db"
+    holder = sqlite3.connect(path)
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0})
+    )
+    opened = SqliteBuildStore(path=path)
+    try:
+        with pytest.raises(AaestroError) as caught:
+            opened.list()
+    finally:
+        holder.rollback()
+        holder.close()
+
+    assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, True)
+    assert opened._conn is None
+    assert opened.list() == []

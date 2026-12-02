@@ -559,3 +559,43 @@ def test_read_only_store_does_not_create_a_missing_file(tmp_path):
         SqliteRunStore(path=missing, read_only=True)
 
     assert not missing.exists()
+
+
+# --- 잠금류만 재시도 가능, 나머지 sqlite 실패는 영구 (#850) -------------------------------------
+
+_RUN_STORE_CALLS = {
+    "upsert": lambda s: s.upsert(record()),
+    "create": lambda s: s.create(record("run-2")),
+    "claim": lambda s: s.claim("run-1", "owner", 10.0, now=1.0),
+    "reopen": lambda s: s.reopen("run-1", "owner", 10.0, now=1.0),
+    "renew": lambda s: s.renew("run-1", "owner", 10.0),
+    "release": lambda s: s.release("run-1", "owner", 10.0),
+    "get": lambda s: s.get("run-1"),
+    "list": lambda s: s.list(),
+    "list-by-mode": lambda s: s.list(mode="mission"),
+    "request_drain": lambda s: s.request_drain("run-1"),
+    "liveness": lambda s: s.liveness(),
+}
+
+
+def test_sqlite_methods_on_a_locked_database_raise_retryable_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_locked_is_retryable
+
+    path = tmp_path / "runs.db"
+    store = SqliteRunStore(path=path)
+    try:
+        check_locked_is_retryable(store, store._conn, path, _RUN_STORE_CALLS)  # noqa: SLF001
+    finally:
+        store.close()
+
+
+def test_sqlite_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_broken_is_permanent, drop_tables
+
+    path = tmp_path / "runs.db"
+    store = SqliteRunStore(path=path)
+    drop_tables(path, ("runs",))
+    try:
+        check_broken_is_permanent(store, _RUN_STORE_CALLS)
+    finally:
+        store.close()
