@@ -4251,3 +4251,186 @@ def test_a_failed_rollback_after_a_decode_error_keeps_it_and_the_next_create_suc
         conn.execute("DELETE FROM deployments")
     assert opened.create(replace(_DEPLOYMENT, deployment_id="d2")) == {}
     assert opened.get("d2") is not None
+
+
+# --- 손상 행의 모양은 열마다 거른다 — 부류 전체가 STOR_003 · 영구 (#850) -----------------------
+
+_AGENT = {
+    "name": "w",
+    "replica": 0,
+    "container_id": "c",
+    "image": "i",
+    "control_port": 1,
+    "token": "t",
+    "a2a_port": None,
+    "access_credential": "",
+}
+
+
+def _agents_json(**changes):
+    import json
+
+    return json.dumps([{**_AGENT, **changes}])
+
+
+def _stored_deployment(tmp_path, column, value):
+    """DB 행의 한 열을 바꿔 둔 저장소 — 문자열 열의 비문자열은 BLOB 으로 넣는다 (친화도 회피)."""
+    import sqlite3
+
+    opened, path = _opened_deployment_store(tmp_path)
+    opened.upsert(_DEPLOYMENT)
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"UPDATE deployments SET {column} = ?", (value,))  # noqa: S608
+    return opened
+
+
+_MALFORMED_DEPLOYMENT_COLUMNS = [
+    *[(c, b"x") for c in ("graph", "version", "status", "updated_at", "a2a_secret")],
+    ("error", b"x"),
+    ("declared", "[[1]]"),
+    ("declared", '"ab"'),
+    ("declared", "5"),
+    ("declared", b"[]"),
+    ("model_overrides", "[]"),
+    ("model_overrides", '{"n": 1}'),
+    ("model_overrides", '{"n": []}'),
+    ("model_overrides", b"{}"),
+    ("agents", "{}"),
+    ("agents", "[5]"),
+    ("agents", b"[]"),
+    ("agents", _agents_json(name=["w"])),
+    ("agents", _agents_json(name=5)),
+    ("agents", _agents_json(replica="0")),
+    ("agents", _agents_json(replica=True)),
+    ("agents", _agents_json(control_port=None)),
+    ("agents", _agents_json(a2a_port="9")),
+    ("agents", _agents_json(token=None)),
+    ("agents", _agents_json(extra=1)),
+]
+
+
+@pytest.mark.parametrize(("column", "bad"), _MALFORMED_DEPLOYMENT_COLUMNS)
+@pytest.mark.parametrize(
+    "call",
+    [lambda s: s.get("d1"), lambda s: s.list(), lambda s: s.create(_replaced("d2"))],
+    ids=["get", "list", "create"],
+)
+def test_a_malformed_deployment_column_raises_permanent_stor_003(tmp_path, call, column, bad):
+    opened = _stored_deployment(tmp_path, column, bad)
+
+    with pytest.raises(AaestroError) as caught:
+        call(opened)
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError | TypeError)
+    assert not opened._conn.in_transaction
+
+
+def _replaced(deployment_id):
+    from dataclasses import replace
+
+    return replace(_DEPLOYMENT, deployment_id=deployment_id, declared=("a",))
+
+
+@pytest.mark.parametrize(
+    ("column", "good"),
+    [
+        ("declared", "[]"),
+        ("model_overrides", "{}"),
+        ("model_overrides", '{"n0": {"name": "m"}}'),
+        ("a2a_secret", ""),
+        ("error", None),
+        ("agents", "[]"),
+        ("agents", _agents_json()),
+        ("agents", _agents_json(a2a_port=9100, access_credential="c")),
+    ],
+)
+def test_boundary_deployment_rows_still_read_and_create(tmp_path, column, good):
+    opened = _stored_deployment(tmp_path, column, good)
+
+    assert opened.get("d1") is not None
+    assert len(opened.list()) == 1
+    assert opened.create(_replaced("d2")) == {}
+
+
+@pytest.mark.parametrize("call", [lambda s: s.list(), lambda s: s.create(_replaced("d2"))])
+def test_a_malformed_deployment_id_raises_permanent_stor_003(tmp_path, call):
+    opened = _stored_deployment(tmp_path, "deployment_id", b"x")
+
+    with pytest.raises(AaestroError) as caught:
+        call(opened)
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+
+
+@pytest.mark.parametrize("column", ["agents", "declared", "model_overrides"])
+@pytest.mark.parametrize(
+    "call",
+    [lambda s: s.get("d1"), lambda s: s.list(), lambda s: s.create(_replaced("d2"))],
+    ids=["get", "list", "create"],
+)
+def test_deeply_nested_json_in_a_deployment_row_is_permanent_stor_003(tmp_path, call, column):
+    """깊은 중첩은 RecursionError 로 오는데 RuntimeError 라 ValueError 만 받으면 새어 나간다."""
+    opened = _stored_deployment(tmp_path, column, "[" * 100_000)
+
+    with pytest.raises(AaestroError) as caught:
+        call(opened)
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert not opened._conn.in_transaction
+
+
+def test_a_caller_error_in_create_stays_a_raw_type_error(tmp_path):
+    """저장소 행이 멀쩡할 때 호출자가 준 잘못된 이름은 저장소 실패가 아니다 (#850)."""
+    opened, _ = _opened_deployment_store(tmp_path)
+    opened.upsert(_DEPLOYMENT)
+
+    with pytest.raises(TypeError):
+        opened.create(_replaced_declared((["x"],)))
+    assert not opened._conn.in_transaction
+
+
+def _replaced_declared(declared):
+    from dataclasses import replace
+
+    return replace(_DEPLOYMENT, deployment_id="d2", declared=declared)
+
+
+@pytest.mark.parametrize(
+    "agent",
+    [
+        {**_AGENT, "zzsecret_key": 1},
+        {k: v for k, v in _AGENT.items() if k != "token"},
+    ],
+    ids=["unknown-key", "missing-key"],
+)
+def test_an_agent_with_the_wrong_keys_is_rejected_without_naming_the_keys(tmp_path, agent):
+    import json
+
+    opened = _stored_deployment(tmp_path, "agents", json.dumps([agent]))
+
+    with pytest.raises(AaestroError) as caught:
+        opened.get("d1")
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    cause = caught.value.__cause__
+    assert isinstance(cause, ValueError)
+    for text in (str(caught.value), str(cause)):
+        assert "zzsecret_key" not in text
+        assert "token" not in text
+
+
+def test_an_agent_entry_without_the_optional_keys_still_reads_and_creates(tmp_path):
+    """옛 기록은 a2a_port · access_credential 이 없다 — 선택 키는 필수가 아니다 (#850)."""
+    import json
+
+    old = {k: v for k, v in _AGENT.items() if k not in ("a2a_port", "access_credential")}
+    opened = _stored_deployment(tmp_path, "agents", json.dumps([old]))
+
+    found = opened.get("d1")
+    assert found is not None
+    assert found.agents[0].a2a_port is None
+    assert found.agents[0].access_credential == ""
+    assert len(opened.list()) == 1
+    assert opened.create(_replaced("d2")) == {}

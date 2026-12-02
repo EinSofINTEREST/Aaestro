@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import functools
 import json
 import secrets
@@ -326,12 +327,13 @@ class SqliteDeploymentStore:
                     rows = conn.execute("SELECT * FROM deployments").fetchall()
                     try:
                         existing = [_row(r) for r in rows]
-                    except (ValueError, TypeError) as err:
+                    except (ValueError, TypeError, RecursionError) as err:
                         # 손상된 행 — 트랜잭션은 아래 except 가 닫고, 다시 걸어도 같다
                         raise _storage_error(
                             "deployments could not be decoded",
                             deployment_id=record.deployment_id,
                         ) from err
+                    # 호출자의 잘못된 이름은 저장소 실패가 아니다 — 날 TypeError 로 그대로 올린다
                     holders = _holders(existing, record.declared)
                     if not holders:
                         _write(conn, record)
@@ -383,7 +385,7 @@ class SqliteDeploymentStore:
             return None
         try:
             return _row(row)
-        except (ValueError, TypeError) as err:
+        except (ValueError, TypeError, RecursionError) as err:
             # 손상된 행 (깨진 JSON · 모양이 틀린 에이전트 기록) 도 저장소 읽기 실패다
             raise _storage_error(
                 "deployment could not be decoded", deployment_id=deployment_id
@@ -401,7 +403,7 @@ class SqliteDeploymentStore:
             raise _storage_error("deployments could not be listed", err) from err
         try:
             return [_row(r) for r in rows]
-        except (ValueError, TypeError) as err:
+        except (ValueError, TypeError, RecursionError) as err:
             raise _storage_error("deployments could not be decoded") from err
 
 
@@ -453,23 +455,69 @@ def _migrate(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE deployments ADD COLUMN {name} {declaration}")  # noqa: S608 — 상수
 
 
+def _expect(value: Any, kind: type | tuple[type, ...], *, nullable: bool = False) -> Any:
+    """저장된 값의 타입을 확인한다 — 틀리면 값을 싣지 않고 ValueError (STOR_003 으로 바뀐다)."""
+    if value is None and nullable:
+        return value
+    kinds = kind if isinstance(kind, tuple) else (kind,)
+    # bool 은 int 의 하위 타입이다 — 명시하지 않았으면 숫자 자리에 받지 않는다
+    if not isinstance(value, kinds) or (isinstance(value, bool) and bool not in kinds):
+        raise ValueError("deployment row has a malformed column")
+    return value
+
+
+def _decoded_agent(raw: Any) -> DeployedAgent:
+    entry = _expect(raw, dict)
+    # 키 이름이 원인 사슬에 실리지 않게 생성 전에 직접 본다
+    names = {f.name for f in dataclasses.fields(DeployedAgent)}
+    required = {
+        f.name
+        for f in dataclasses.fields(DeployedAgent)
+        if f.default is dataclasses.MISSING and f.default_factory is dataclasses.MISSING
+    }
+    if not required <= entry.keys() <= names:
+        raise ValueError("deployment row has a malformed column")
+    agent = DeployedAgent(**entry)
+    for field_name, kind in (
+        ("name", str),
+        ("replica", int),
+        ("container_id", str),
+        ("image", str),
+        ("control_port", int),
+        ("token", str),
+        ("access_credential", str),
+    ):
+        _expect(getattr(agent, field_name), kind)
+    _expect(agent.a2a_port, int, nullable=True)
+    return agent
+
+
 def _row(row: sqlite3.Row) -> DeploymentRecord:
-    """컬럼 **이름**으로 읽는다 — 순서에 기대면 컬럼이 늘 때마다 깨진다 (#254)."""
-    declared = json.loads(row["declared"])
-    # 문자열 하나 (`"ab"`) 가 글자 단위 이름으로 풀리거나 중첩 리스트가 뒤에서 터지지 않게 거른다
-    if not isinstance(declared, list) or not all(isinstance(n, str) for n in declared):
-        raise ValueError("deployment row has malformed declared names")
+    """컬럼 **이름**으로 읽는다 — 순서에 기대면 컬럼이 늘 때마다 깨진다 (#254).
+
+    저장소 파일은 손으로 고쳐지거나 깨질 수 있다 — 모든 열의 모양을 여기서 확인해, 틀린 값이
+    `_holders` 같은 먼 곳의 TypeError 로 터지지 않게 한다 (ValueError · TypeError → STOR_003).
+    """
+    declared = _expect(json.loads(_expect(row["declared"], str)), list)
+    for name in declared:
+        _expect(name, str)
+    overrides = _expect(json.loads(_expect(row["model_overrides"], str)), dict)
+    for node, override in overrides.items():
+        _expect(node, str)
+        _expect(override, dict)
     return DeploymentRecord(
-        deployment_id=row["deployment_id"],
-        graph=row["graph"],
-        version=row["version"],
-        status=row["status"],
-        agents=tuple(DeployedAgent(**a) for a in json.loads(row["agents"])),
-        error=row["error"],
-        updated_at=row["updated_at"],
-        a2a_secret=row["a2a_secret"],
+        deployment_id=_expect(row["deployment_id"], str),
+        graph=_expect(row["graph"], str),
+        version=_expect(row["version"], str),
+        status=_expect(row["status"], str),
+        agents=tuple(
+            _decoded_agent(a) for a in _expect(json.loads(_expect(row["agents"], str)), list)
+        ),
+        error=_expect(row["error"], str, nullable=True),
+        updated_at=_expect(row["updated_at"], str),
+        a2a_secret=_expect(row["a2a_secret"], str),
         declared=tuple(declared),
-        model_overrides=json.loads(row["model_overrides"]),
+        model_overrides=overrides,
     )
 
 

@@ -562,8 +562,8 @@ class SqliteRunStore:
             return _record(row) if row is not None else None
         except sqlite3.Error as err:
             raise _storage_error("run record could not be read", err, run_id=run_id) from err
-        except ValueError as err:
-            # 손상된 행(깨진 JSON)도 저장소 읽기 실패다
+        except (ValueError, TypeError, RecursionError) as err:
+            # 손상된 행(깨진 JSON · 틀린 모양)도 저장소 읽기 실패다
             raise _storage_error("run record could not be decoded", run_id=run_id) from err
 
     def list(self, *, mode: str | None = None) -> Sequence[RunRecord]:
@@ -581,7 +581,7 @@ class SqliteRunStore:
             return [_record(row) for row in rows]
         except sqlite3.Error as err:
             raise _storage_error("run records could not be listed", err) from err
-        except ValueError as err:
+        except (ValueError, TypeError, RecursionError) as err:
             raise _storage_error("run records could not be decoded") from err
 
     def request_drain(self, run_id: str) -> bool:
@@ -638,32 +638,56 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
     )
 
 
+def _expect(value: Any, kind: type | tuple[type, ...]) -> Any:
+    """저장된 값의 타입을 확인한다 — 틀리면 값을 싣지 않고 ValueError (STOR_003 으로 바뀐다)."""
+    kinds = kind if isinstance(kind, tuple) else (kind,)
+    # bool 은 int 의 하위 타입이다 — 숫자 자리에 받지 않는다
+    if not isinstance(value, kinds) or isinstance(value, bool):
+        raise ValueError("run row has a malformed column")
+    return value
+
+
 def _record(row: sqlite3.Row) -> RunRecord:
-    """저장 행을 기록으로 — 마이그레이션 전 DB (읽기 전용) 의 없는 컬럼은 기본값으로 읽는다."""
+    """저장 행을 기록으로 — 마이그레이션 전 DB (읽기 전용) 의 없는 컬럼은 기본값으로 읽는다.
+
+    저장소 파일은 손으로 고쳐지거나 깨질 수 있다 — 모든 열의 모양을 확인해 틀린 값이 먼 곳에서
+    터지지 않게 한다 (ValueError · TypeError → STOR_003).
+    """
     present = set(row.keys())
 
     def column(name: str) -> Any:
         return row[name] if name in present else _ADDED_COLUMNS[name][1]
 
+    overrides = _expect(json.loads(_expect(column("model_overrides"), str)), dict)
+    for node, override in overrides.items():
+        _expect(node, str)
+        _expect(override, dict)
+    spaces = _expect(json.loads(_expect(column("memory_spaces"), str)), dict)
+    for alias, ref in spaces.items():
+        _expect(alias, str)
+        _expect(ref, str)
+    agents = _expect(json.loads(_expect(column("agents"), str)), list)
+    for name in agents:
+        _expect(name, str)
     return RunRecord(
-        run_id=row["run_id"],
-        graph=row["graph"],
-        mode=row["mode"],
-        status=row["status"],
-        iteration=row["iteration"],
-        failure_streak=row["failure_streak"],
-        drain=bool(row["drain"]),
-        updated_at=row["updated_at"],
-        model_overrides=json.loads(column("model_overrides")),
-        memory_spaces=json.loads(column("memory_spaces")),
-        agents=tuple(json.loads(column("agents"))),
-        transitions=column("transitions"),
-        owner=column("owner"),
-        lease_until=column("lease_until"),
-        epoch=column("epoch"),
-        origin_iteration=column("origin_iteration"),
-        origin_attempt=column("origin_attempt"),
-        nonce=column("nonce"),
+        run_id=_expect(row["run_id"], str),
+        graph=_expect(row["graph"], str),
+        mode=_expect(row["mode"], str),
+        status=_expect(row["status"], str),
+        iteration=_expect(row["iteration"], int),
+        failure_streak=_expect(row["failure_streak"], int),
+        drain=bool(_expect(row["drain"], int)),
+        updated_at=_expect(row["updated_at"], str),
+        model_overrides=overrides,
+        memory_spaces=spaces,
+        agents=tuple(agents),
+        transitions=_expect(column("transitions"), int),
+        owner=_expect(column("owner"), str),
+        lease_until=_expect(column("lease_until"), (int, float)),
+        epoch=_expect(column("epoch"), int),
+        origin_iteration=_expect(column("origin_iteration"), int),
+        origin_attempt=_expect(column("origin_attempt"), int),
+        nonce=_expect(column("nonce"), str),
     )
 
 

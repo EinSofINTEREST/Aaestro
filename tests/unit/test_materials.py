@@ -309,3 +309,18 @@ def test_a_corrupted_row_reads_as_permanent_stor_003(tmp_path, bad):
 
     assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
     assert isinstance(caught.value.__cause__, ValueError)
+
+
+def test_deeply_nested_json_in_a_materials_row_is_permanent_stor_003(tmp_path):
+    import sqlite3
+
+    opened, path = _opened_material_store(tmp_path)
+    opened.put(_SAMPLE)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE materials SET files = ?", ("[" * 100_000,))
+
+    with pytest.raises(AaestroError) as caught:
+        opened.get("custom", "0.1.0")
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, RecursionError)

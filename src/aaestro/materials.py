@@ -304,7 +304,7 @@ class SqliteMaterialStore:
             return None
         try:
             return _row(row)
-        except ValueError as err:
+        except (ValueError, TypeError, RecursionError) as err:
             # 손상된 행 (깨진 JSON) 도 저장소 읽기 실패다 — 다시 걸어도 같다
             raise _storage_error(
                 "materials could not be decoded", agent=agent, version=version
