@@ -12,6 +12,7 @@ import importlib
 import inspect
 import itertools
 import json
+import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +43,7 @@ from aaestro.core.tools import is_mcp_tool
 from aaestro.core.yamlio import YamlReadError, load_yaml_file
 from aaestro.http_auth import resolve_required_token
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
+from aaestro.memory.recall import CHARS_PER_TOKEN
 from aaestro.memory.tool import MEMORY_SEARCH_TOOL
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import METRICS_PORT_ENV, Metrics
@@ -379,7 +381,7 @@ async def _standard_executor(
             artifacts=_artifact_store(manifest),
             # 09 Context Assembly — 태스크 진입 시 1회 회상해 프롬프트에 붙인다.
             # 이것이 없으면 memoryset 의 recall 선언이 아무 일도 하지 않는다
-            recall=_task_recall(manifest, registry, binding.tools.memory),
+            recall=_task_recall(manifest, registry, binding.tools.memory, metrics=metrics),
             output_keys=binding.output_keys,
             # 그래프가 해석한 태스크의 모델 선언(#358) — 없으면 노드·배포 override 가 무시된다
             chains=chains.for_config,
@@ -589,7 +591,9 @@ def _recall_policy(manifest: AgentManifest, registry: Any) -> Any:
     return MemorysetLoader(registry).load(spaces[0].ref).manifest.spec.recall
 
 
-def _task_recall(manifest: AgentManifest, registry: Any, memory: Any) -> Any:
+def _task_recall(
+    manifest: AgentManifest, registry: Any, memory: Any, *, metrics: Metrics | None = None
+) -> Any:
     """Build the once-per-task recall the executor calls.
 
     태스크마다 1회 회상하는 콜러블을 만듭니다 — 미선언이거나 메모리가 없으면
@@ -609,9 +613,18 @@ def _task_recall(manifest: AgentManifest, registry: Any, memory: Any) -> Any:
         # run 은 태스크마다 다르다 — 클라이언트에 두면 동시 태스크끼리 섞인다 (#610)
         query = json.dumps(task.input, ensure_ascii=False)
         if refine is None:
-            return str(await recall_for_task(query, policy=policy, run_id=task.run_id))
-        # 회상 필터 (#596) — 결정 모델이 문턱을 넘은 기억을 예산 전에 거른다
-        return str(await recall_for_task(query, policy=policy, run_id=task.run_id, refine=refine))
+            context = str(await recall_for_task(query, policy=policy, run_id=task.run_id))
+        else:
+            # 회상 필터 (#596) — 결정 모델이 문턱을 넘은 기억을 예산 전에 거른다
+            context = str(
+                await recall_for_task(query, policy=policy, run_id=task.run_id, refine=refine)
+            )
+        if metrics is not None:
+            # 태스크마다 한 번, 빈 회상은 0 — 주입량 추적 (09 Metrics)
+            metrics.histogram("aaestro_memory_recall_injected_tokens").labels(
+                agent=manifest.name
+            ).observe(math.ceil(len(context) / CHARS_PER_TOKEN))
+        return context
 
     return recall
 

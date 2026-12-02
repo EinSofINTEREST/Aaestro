@@ -6,6 +6,9 @@
 
 from __future__ import annotations
 
+import multiprocessing
+from typing import Any
+
 import pytest
 
 from aaestro.core.errors import AaestroError, ErrorCode
@@ -20,6 +23,7 @@ from aaestro.materials import (
 )
 
 STORES = ("memory", "sqlite")
+PROCESSES = 4
 
 
 @pytest.fixture(params=STORES)
@@ -123,6 +127,64 @@ def test_delete_reports_whether_anything_was_there(store):
     assert store.delete("custom", "0.1.0") is True
     assert store.delete("custom", "0.1.0") is False
     assert store.get("custom", "0.1.0") is None
+
+
+def test_create_only_writes_when_the_version_is_absent(store):
+    """불변성의 근거 — 이미 있는 버전은 덮지 않고 False (#798)."""
+    first = Materials(agent="custom", version="0.1.0", files={"src/a.py": "ONE"})
+
+    assert store.create(first) is True
+    assert (
+        store.create(Materials(agent="custom", version="0.1.0", files={"src/a.py": "TWO"})) is False
+    )
+    assert dict(store.get("custom", "0.1.0").files) == {"src/a.py": "ONE"}
+    assert store.get("custom", "0.1.0").updated_at
+
+
+def test_create_on_a_broken_connection_raises_stor_003(tmp_path):
+    store = SqliteMaterialStore(path=tmp_path / "materials.db")
+    store.get("custom", "0.1.0")  # 연결을 연다
+    store._conn.close()  # 닫힌 연결의 execute 는 sqlite3.ProgrammingError (sqlite3.Error)
+
+    with pytest.raises(AaestroError) as exc_info:
+        store.create(Materials(agent="custom", version="0.1.0", files={}))
+
+    assert exc_info.value.code == ErrorCode.STOR_003
+    assert exc_info.value.details == {"agent": "custom", "version": "0.1.0"}
+
+
+def _create(path: str, start: Any, results: Any, content: str) -> None:
+    store = SqliteMaterialStore(path=path)
+    start.wait()
+    results.put(
+        store.create(Materials(agent="custom", version="0.1.0", files={"src/a.py": content}))
+    )
+
+
+def test_separate_processes_creating_the_same_version_only_one_wins(tmp_path):
+    """같은 파일을 여는 프로세스 사이에도 원자적이다 — 확인과 쓰기가 INSERT 하나다 (#798)."""
+    path = str(tmp_path / "materials.db")
+    # 스키마를 먼저 — 프로세스마다의 CREATE 가 겹치지 않게
+    SqliteMaterialStore(path=path).get("x", "0")
+    ctx = multiprocessing.get_context("spawn")
+    start, results = ctx.Barrier(PROCESSES), ctx.Queue()
+    procs = [
+        ctx.Process(target=_create, args=(path, start, results, f"V{i}")) for i in range(PROCESSES)
+    ]
+    try:
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(timeout=60)
+    finally:
+        # 걸린 자식이 테스트 뒤에 남지 않게
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5)
+
+    assert all(proc.exitcode == 0 for proc in procs)
+    assert sorted(results.get(timeout=5) for _ in procs) == [False] * (PROCESSES - 1) + [True]
 
 
 def test_the_sqlite_store_survives_a_reopen(tmp_path):
