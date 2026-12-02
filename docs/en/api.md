@@ -28,6 +28,18 @@ Without `orchestrator.deployment_store` the process refuses to start containers 
 `POST /v1/runs/{id}/resume` and `POST /v1/runs/{id}/steer` with `501` — it reads the run store
 but does not drive runs.
 
+**One Docker daemon, one set of stores.** Several control planes can drive the same Docker daemon
+only if they share `orchestrator.deployment_store` (and the run, access, material and build
+stores) — a control plane sees which agent names are held only through the deployment store. Control
+planes with **different** stores on one daemon are not supported, and nothing detects that setup:
+container, sidecar and volume names are fixed by the agent name (`aaestro-<agent>-<replica>`,
+`aaestro-<agent>--mcp-<server>`, `aaestro-<agent>.<volume>`), and neither control plane sees the
+other's deployments. Deploying an agent the other one already runs replaces or removes that
+agent's MCP sidecars and then fails on the container name (`RT_001`), and a restart can reattach
+the other control plane's container, which it finds by name. Sharing the stores still leaves one
+gap: the image build claim (`RT_011`) lives in process memory, so two control planes can build the
+same agent version at once.
+
 ## Authentication
 
 **Authentication is on only when `orchestrator.control_token` is set.** With a token, every
@@ -564,7 +576,15 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
   deployment down first; a graph and its agents deploy as a unit, so two live deployments cannot
   share an agent. A deployment left `starting` by a crashed control plane keeps holding its
   agents until it is torn down. The check runs before anything is touched: the other deployment
-  keeps its MCP sidecars and A2A ports, nothing was started and no deployment was recorded.
+  keeps its MCP sidecars and A2A ports, nothing was started and no deployment was recorded. The
+  final check and the `starting` record are one atomic write to the deployment store, so two control
+  planes sharing that store cannot both deploy the same agent — one of them gets this `409`. A
+  sidecar container of the same name whose `aaestro.deployment` label names another deployment that
+  still holds its agents (`starting`, `ready` or `lost`) is never replaced or removed: the deploy
+  fails with `RT_010` (`details.deployments` names its owner, `details.mcp_server` the server) and
+  is rolled back without touching it. A sidecar whose labels or owner record cannot be read fails
+  the deploy with a retryable `RT_001` instead. A sidecar left behind by a finished deployment (no
+  record, or `stopped` / `failed`) and one without the label are replaced.
 - `503` (`RT_002`) — an agent never became healthy before the deadline. Marked retryable:
   the containers were rolled back, so a second attempt is safe.
 

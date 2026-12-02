@@ -63,6 +63,14 @@ class MaterialStore(Protocol):
     """Where build materials live between authoring and building."""
 
     def put(self, materials: Materials) -> None: ...
+    def create(self, materials: Materials) -> bool:
+        """그 버전의 기록이 없을 때만 적재한다 (insert-if-absent) — 이겼으면 True.
+
+        확인과 쓰기가 한 연산이라 프로세스 사이에도 원자적이다: 같은 (에이전트, 버전) 에 동시에
+        넣으면 하나만 True (#798, run 저장소의 ``create`` 와 같은 결 — #711).
+        """
+        ...
+
     def get(self, agent: str, version: str) -> Materials | None: ...
     def versions(self, agent: str) -> Sequence[str]: ...
     def delete(self, agent: str, version: str) -> bool: ...
@@ -181,6 +189,13 @@ class InMemoryMaterialStore:
         )
         self._records[materials.agent, materials.version] = stamped
 
+    def create(self, materials: Materials) -> bool:
+        # 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다
+        if (materials.agent, materials.version) in self._records:
+            return False
+        self.put(materials)
+        return True
+
     def get(self, agent: str, version: str) -> Materials | None:
         return self._records.get((agent, version))
 
@@ -218,12 +233,27 @@ class SqliteMaterialStore:
         return self._conn
 
     def put(self, materials: Materials) -> None:
+        self._insert(
+            materials,
+            "INSERT INTO materials VALUES (?,?,?,?) ON CONFLICT(agent, version) "
+            "DO UPDATE SET files=excluded.files, updated_at=excluded.updated_at",
+        )
+
+    def create(self, materials: Materials) -> bool:
+        """없을 때만 적재한다 — 한 INSERT 라 같은 파일을 여는 프로세스 사이에도 원자적."""
+        return (
+            self._insert(
+                materials,
+                "INSERT INTO materials VALUES (?,?,?,?) ON CONFLICT(agent, version) DO NOTHING",
+            )
+            > 0
+        )
+
+    def _insert(self, materials: Materials, statement: str) -> int:
         try:
             with self._lock:
-                self._connect().execute(
-                    "INSERT INTO materials VALUES (?,?,?,?) "
-                    "ON CONFLICT(agent, version) DO UPDATE SET "
-                    "files=excluded.files, updated_at=excluded.updated_at",
+                cursor = self._connect().execute(
+                    statement,
                     (
                         materials.agent,
                         materials.version,
@@ -235,6 +265,7 @@ class SqliteMaterialStore:
             raise _storage_error(
                 "materials could not be stored", agent=materials.agent, version=materials.version
             ) from err
+        return cursor.rowcount
 
     def get(self, agent: str, version: str) -> Materials | None:
         with self._lock:

@@ -858,6 +858,11 @@ observability:
 2. **Orchestrator**
    - Run 단위 병렬 실행 (`max_concurrent_runs`)
    - Checkpointer 를 외부화(Redis/Postgres)하면 orchestrator 다중 인스턴스 가능
+   - 한 Docker daemon 을 쓰는 control plane 들은 저장소 (배포 · run · 권한 · 재료 · 빌드) 를 함께 쓴다 —
+     에이전트 이름의 점유를 서로 아는 길이 배포 저장소뿐이다. 저장소가 다른 control plane 이 한 daemon 을
+     쓰는 구성은 지원하지 않는다 (컨테이너 · 사이드카 · 볼륨 이름이 에이전트 이름에서 정해져 서로의 것을 갈아
+     끼우거나 재부착한다, 감지 장치 없음, #798 — `docs/en/api.md`). 저장소를 함께 써도 이미지 빌드 점유
+     (`RT_011`) 는 프로세스 메모리에만 있어 같은 에이전트 · 버전을 동시에 구울 수 있다 (#798 항목 1)
 
 3. **Runtime Backend**
    - v0.1: 단일 호스트 Docker
