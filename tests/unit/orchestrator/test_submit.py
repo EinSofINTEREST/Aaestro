@@ -257,6 +257,84 @@ async def test_a_new_submission_cannot_reuse_a_finished_run_id():
     assert exc_info.value.code == "GRAPH_006"
 
 
+# --- #830: 라우터 예외로 실패한 mission run 의 재개 ---------------------------------
+
+ROUTER_STATE = {"fields": {"query": {"type": "string"}, "mode": {"type": "string"}}}
+ROUTER_NODES = [
+    {"id": "watcher", "agent": "agents/feed-watcher@0.1.0", "output_map": {"mode": "output.mode"}},
+    {"id": "notifier", "agent": "agents/notifier@0.1.0"},
+]
+CONDITION_EDGE = {
+    "from": "watcher",
+    "to": "notifier",
+    "condition": "aaestro.graphs.conditions:has_new_items",
+}
+
+
+def router_topology(*, declared: bool):
+    """watcher 의 조건 edge 가 선언식 (일치 없음 → GRAPH_001) 또는 함수 ref 인 mission."""
+    edges = [
+        {"from": "START", "to": "watcher"},
+        {"from": "watcher", "to": "notifier", "condition": 'state.mode == "a"'}
+        if declared
+        else CONDITION_EDGE,
+        {"from": "notifier", "to": "END"},
+    ]
+    return make_mission(state=ROUTER_STATE, nodes=ROUTER_NODES, edges=edges)
+
+
+def raise_runtime_error(state):
+    raise RuntimeError("router boom")
+
+
+def raise_graph_004(state):
+    raise AaestroError(category=ErrorCategory.GRAPH, code=ErrorCode.GRAPH_004, message="loop")
+
+
+@pytest.mark.parametrize(
+    ("declared", "router"),
+    [(True, None), (False, raise_graph_004), (False, raise_runtime_error)],
+    ids=["no-edge-matched", "condition-raises-graph-004", "condition-raises-runtime-error"],
+)
+async def test_resume_after_router_failure_fails_without_rerunning_nodes(
+    monkeypatch, declared, router
+):
+    if router is not None:
+        monkeypatch.setattr("aaestro.graphs.conditions.has_new_items", router)
+    topology = router_topology(declared=declared)
+    runtime = ScriptedRuntime({"watcher": {"mode": "c"}})
+    submit = submitter(runtime)
+    run_id = f"run-router-{declared}-{router and router.__name__}"
+    failed = await submit.submit(topology, {"query": "q"}, run_id=run_id)
+    assert failed.status is RunStatus.FAILED
+    calls = len(runtime.invoked)
+
+    result = await submit.resume(topology, run_id)
+
+    assert result.status is RunStatus.FAILED
+    # checkpoint 의 task.error 는 문자열이라 원래 코드는 복원되지 않는다 — GRAPH_002 로 통일
+    assert result.error.code == ErrorCode.GRAPH_002
+    assert result.error.details["node_id"] == "watcher"
+    assert len(runtime.invoked) == calls  # 노드를 다시 돌리지 않았다
+    assert submit.manager.runs[run_id].status is RunStatus.FAILED
+
+
+async def test_submit_wraps_unexpected_graph_exception_as_internal_failure(monkeypatch):
+    class ExplodingGraph:
+        async def ainvoke(self, *args, **kwargs):
+            raise RuntimeError("router boom")
+
+    monkeypatch.setattr("aaestro.orchestrator.submit.build_graph", lambda *a, **k: ExplodingGraph())
+
+    result = await submitter(ScriptedRuntime()).submit(
+        make_mission(), {"query": "q"}, run_id="run-router-boom"
+    )
+
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == ErrorCode.INTERNAL_001
+    assert isinstance(result.error.__cause__, RuntimeError)
+
+
 # --- run 추적 정보 전파 ---------------------------------------------------------
 
 

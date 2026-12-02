@@ -645,7 +645,7 @@ class RunSubmitter:
                     continue  # 이 세대가 이 회차를 돌지 않았다
                 # 살아 있는 루프와 같은 입력 — 노드별 통과 수는 다음 iteration 에 넘기지 않는다
                 # (#782). 실패한 회차의 입력도 거른다: 이월하던 옛 checkpoint 는 누적값을 싣는다
-                if not snapshot.next and not any(task.error for task in snapshot.tasks):
+                if not snapshot.next and not _failed_at_routing(snapshot):
                     return without_iteration_counts(snapshot.values), iteration, last
                 return without_iteration_counts(await _iteration_input(graph, config)), None, last
         raise AaestroError(
@@ -724,6 +724,11 @@ class RunSubmitter:
                     TASK_SCOPE_KEY: task_scope(handle.nonce, handle.epoch),
                 }
             }
+            if initial_state is None:
+                # 라우터 예외로 실패한 run 은 next 가 비어 ainvoke(None) 이 노드 없이 끝난다 (#830)
+                failed = _failed_at_routing(await graph.aget_state(config))
+                if failed is not None:
+                    raise _routing_failure(failed, handle, topology.metadata.name)
             store = self.manager.store
             if store is None:
                 final = await graph.ainvoke(payload, config=config)
@@ -756,6 +761,27 @@ class RunSubmitter:
                 status=RunStatus.FAILED,
                 error=err,
             )
+        except Exception as err:
+            wrapped = AaestroError(
+                category=ErrorCategory.INTERNAL,
+                code=ErrorCode.INTERNAL_001,
+                message="unexpected error during mission run",
+                details={"graph": topology.metadata.name, "run_id": handle.run_id},
+            )
+            wrapped.__cause__ = err
+            bound.error(
+                "graph run failed",
+                error_code=wrapped.code,
+                mode=str(topology.spec.mode),
+                exc_info=err,
+            )
+            return RunResult(
+                run_id=handle.run_id,
+                graph=topology.metadata.name,
+                mode=topology.spec.mode,
+                status=RunStatus.FAILED,
+                error=wrapped,
+            )
         else:
             outcome = RunStatus.COMPLETED
             bound.info("graph run completed", mode=str(topology.spec.mode))
@@ -771,6 +797,23 @@ class RunSubmitter:
             # 영원히 점유된 채 남는다. handle.status 는 RUNNING 그대로이므로
             # 실제 결과(outcome)로 반납해야 상태가 거짓말하지 않는다
             self.manager.release(handle.run_id, outcome)
+
+
+def _failed_at_routing(snapshot: Any) -> Any | None:
+    """라우터 예외로 끝난 snapshot 의 실패 task — next 가 비고 error 가 남는다. 아니면 None."""
+    if snapshot.next:
+        return None
+    return next((task for task in snapshot.tasks if task.error), None)
+
+
+def _routing_failure(task: Any, handle: RunHandle, graph: str) -> AaestroError:
+    """항상 GRAPH_002 — checkpoint 의 task.error 는 문자열이라 원래 코드를 복원할 수 없다."""
+    return AaestroError(
+        category=ErrorCategory.GRAPH,
+        code=ErrorCode.GRAPH_002,
+        message="run failed while routing and cannot be resumed",
+        details={"run_id": handle.run_id, "graph": graph, "node_id": task.name},
+    )
 
 
 async def _iteration_input(graph: Any, config: RunnableConfig) -> dict[str, Any]:
