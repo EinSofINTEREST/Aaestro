@@ -83,8 +83,8 @@ class MemoryWriter:
     async def execute(self, task: Any) -> Any:
         from aaestro.core.agent import TaskMemory
 
-        # A2A 로 받은 태스크 (caller 있음) 의 run 은 peer 가 고른 값이라 싣지 않는다
-        memory = TaskMemory(self.ctx.memory, task.run_id, binds_run=task.caller is None)
+        # A2A 로 받은 태스크의 run 은 호출자의 run 참여가 확인됐을 때만 싣는다 (#765)
+        memory = TaskMemory(self.ctx.memory, task.memory_run_id)
         return [
             await memory.append(space, kind="fact", content=f"custom {space}")
             for space in task.input["spaces"]

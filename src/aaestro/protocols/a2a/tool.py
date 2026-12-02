@@ -10,6 +10,7 @@ skillset 이 아니라 프레임워크가 제공한다: 호출 가능 범위는 
 
 from __future__ import annotations
 
+import json
 import uuid
 from typing import TYPE_CHECKING, Any, Final
 
@@ -132,6 +133,9 @@ def _delegated(ctx: SkillContext, peer: str, request: str) -> TaskRequest:
         input={"request": request},
         config=TaskConfig(),
         trace=trace,
+        # 이 태스크에서 확인되지 않은 run 은 다음 단계에서도 열리지 않는다 (#765) — run_id 는
+        # 로그 · trace 연결에 그대로 싣고, 기억 범위만 부정 표식으로 좁힌다
+        run_unconfirmed=ctx.memory_run_id is None,
     )
 
 
@@ -141,8 +145,16 @@ def delegation_id(ctx: SkillContext, peer: str, request: str) -> str:
     같은 위임에는 같은 id 를 준다 — caller 재시도가 peer 쪽에서 중복 실행으로
     보이지 않게 한다. 한 태스크가 같은 peer 에게 **다른** 요청을 보내면 다른
     id 가 나온다.
+
+    호출자와 기억 범위 (``memory_run_id``) 도 seed 에 든다 (#765): 피호출자의 완료 캐시 키는
+    (위임하는 에이전트, task_id) 라, 이것이 없으면 범위가 다른 두 위임 (run 이 확인된 태스크와
+    확인되지 않은 태스크) 이 같은 id 를 받아 앞의 범위로 만든 결과가 뒤에 되돌아간다. task_id 는
+    추측 불가능하다고 가정하지 않는다 (03 A2A Client Rules 8). JSON 배열로 묶어 None 과 문자열,
+    구분자를 품은 값이 겹치지 않게 한다.
     """
-    seed = f"{ctx.task_id}|{peer}|{request}"
+    seed = json.dumps(
+        [ctx.task_id, ctx.caller, ctx.memory_run_id, peer, request], ensure_ascii=False
+    )
     return str(uuid.uuid5(DELEGATION_NAMESPACE, seed))
 
 

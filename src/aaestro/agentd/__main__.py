@@ -216,8 +216,9 @@ async def initialize_entrypoint(
     커스텀 실행기가 ``initialize(ctx)`` 를 가지면 실행 컨텍스트를 넘깁니다 (02 Base Agent
     Contract) — 없으면 받는 창구가 없어 ``AgentContext.memory`` 가 닿지 않습니다 (#695).
     ``ctx.memory`` 는 태스크가 공유하는 클라이언트이므로, 태스크마다
-    ``TaskMemory(ctx.memory, task.run_id)`` 로 묶어 씁니다. ``memory`` 는 호출자가 만들어 종료 때
-    닫지만, ``initialize`` 가 실패하면 여기서도 먼저 닫습니다 (멱등 — 호출자가 다시 닫아도 된다).
+    ``TaskMemory(ctx.memory, task.memory_run_id)`` 로 묶어 씁니다. ``memory`` 는 호출자가
+    만들어 종료 때 닫지만, ``initialize`` 가 실패하면 여기서도 먼저 닫습니다
+    (멱등 — 호출자가 다시 닫아도 된다).
 
     Raises:
         AaestroError: CONFIG/``CFG_001`` if ``initialize`` fails — 기동을 막습니다.
@@ -610,15 +611,15 @@ def _task_recall(
     async def recall(task: TaskRequest, *, refine: Any = None) -> str:
         # 회상 질의는 태스크 입력이다 — 프롬프트 전체를 쓰면 템플릿 문구가
         # 검색을 지배한다
-        # run 은 태스크마다 다르다 — 클라이언트에 두면 동시 태스크끼리 섞인다 (#610)
+        # run 은 태스크마다 다르다 — 클라이언트에 두면 동시 태스크끼리 섞인다 (#610).
+        # A2A 태스크는 레지스트리가 호출자의 run 참여를 확인했을 때만 run 을 싣는다 (#765)
         query = json.dumps(task.input, ensure_ascii=False)
+        run_id = task.memory_run_id
         if refine is None:
-            context = str(await recall_for_task(query, policy=policy, run_id=task.run_id))
+            context = str(await recall_for_task(query, policy=policy, run_id=run_id))
         else:
             # 회상 필터 (#596) — 결정 모델이 문턱을 넘은 기억을 예산 전에 거른다
-            context = str(
-                await recall_for_task(query, policy=policy, run_id=task.run_id, refine=refine)
-            )
+            context = str(await recall_for_task(query, policy=policy, run_id=run_id, refine=refine))
         if metrics is not None:
             # 태스크마다 한 번, 빈 회상은 0 — 주입량 추적 (09 Metrics)
             metrics.histogram("aaestro_memory_recall_injected_tokens").labels(

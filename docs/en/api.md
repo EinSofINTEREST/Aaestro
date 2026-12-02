@@ -1374,21 +1374,30 @@ In registry mode:
   warning without the value). A token-mode Memory Service
   ignores the header — it carries no run scope (below). agentd sends each task's own `run_id` on
   that task's auto-recall and `memory_search` calls (#610), and on the searches and appends a skill
-  makes through `SkillContext.memory` (#695 — except for a task received over A2A, below) — per call,
-  not per client, because one agent serves concurrent tasks.
+  makes through `SkillContext.memory` (#695) — except for a task received over A2A, below — per
+  call, not per client, because one agent serves concurrent tasks.
   A custom executor gets the shared client as `AgentContext.memory` through `initialize(ctx)`. That
   client knows no run — appending through it directly is a write without a run and never reaches a run
-  space — so bind it per task with `TaskMemory(ctx.memory, task.run_id)`, which wraps only `search` and
-  `append`. A task received over A2A (`task.caller` set) carries a run id the peer chose, so its
-  `TaskMemory` reads and writes both go without the run (run spaces are not searched; naming a run
-  space alias is `MEM_001`): skills get this automatically, and a custom executor binds with
-  `TaskMemory(ctx.memory, task.run_id, binds_run=task.caller is None)`. Auto-recall and the
-  `memory_search` tool still carry the task's run (#468). Reopening the run for a legitimate delegation
-  within the same run, after checking the caller's participation, is follow-up work (#765). If a
+  space — so bind it per task with `TaskMemory(ctx.memory, task.memory_run_id)`, which wraps only
+  `search` and `append`. A task received over A2A (`task.caller` set) carries a run id the peer chose:
+  in registry mode the callee asks the registry whether the caller is a node of that run
+  (`POST /v1/access/a2a/runs`) before running it, and only then sets `task.caller_in_run`, so
+  `memory_run_id` is the run (#765). Otherwise the `TaskMemory` reads and writes, the
+  `memory_search` tool and auto-recall all go without the run (run spaces are not searched; naming a
+  run space alias is `MEM_001`); token mode never asks, so its delegations always go without it.
+  A run left unconfirmed stays closed down the chain: when such a task delegates again (`ask_peer`),
+  the body carries `"run_unconfirmed": true`, and the next callee then neither asks nor carries the
+  run, even if it would confirm the delegating agent (A→B→C, where only B and C are nodes). The
+  marker only narrows, so the callee reads it from the body; it never reads a positive claim. The
+  `run_id` itself still travels for logs and traces. A custom executor that delegates through its
+  own `TaskRequest` should set `run_unconfirmed=task.memory_run_id is None`. Known limit: the chain
+  is closed only when every agent image on it is at this version or later — an older agentd in the
+  middle sends no marker, so the next callee confirms that agent and opens the run. Deployment
+  validation does not enforce this. The delegation id also covers the caller and this memory scope,
+  so two delegations with different scopes never share the callee's completion cache.
+  Skills and auto-recall get this automatically. If a
   custom executor defines `initialize(ctx)`, agentd calls it once at startup; a failure there refuses
-  to start (`CFG_001`). A `direct-` run is not sent (a direct task has no run), and the service also treats a `direct-` header as no run without asking the registry. A task
-  delegated over A2A carries the run id the calling peer chose on its auto-recall and `memory_search`
-  calls; it is not authenticated, but it only opens the run spaces of runs this agent is a node of (#468).
+  to start (`CFG_001`). A `direct-` run is not sent (a direct task has no run), and the service also treats a `direct-` header as no run without asking the registry.
 
 The service follows the change feed while it runs. When the feed is lost but the registry still
 answers, cached decisions older than two seconds are asked again.
@@ -1841,6 +1850,31 @@ A ticket that is not for this callee, expired, forged, or from a revoked caller 
 `"agent": null, "decision": "deny", "decided_by": "invalid-ticket"`. The bearer must be a live
 agent identity — otherwise the `401` of [Authentication](#authentication) before routing, or
 `403` (`ACC_001`) for the control plane token.
+
+### `POST /v1/access/a2a/runs` — the callee
+
+```json
+{"ticket": "<the ticket the caller sent>", "run_id": "<the delegated task's run_id>"}
+```
+
+```json
+{"agent": "researcher", "node": true, "version": 42, "valid_until": 1767225600.0}
+```
+
+Whether the caller behind the ticket is a node of that run (#765). A delegated task's `run_id`
+is chosen by the caller, so the callee carries it on its memory access (skills and
+`memory_search`) only when this answers `"node": true`; otherwise the task still runs, without
+the run. The ticket is checked as in `verify`. A ticket that is not for this callee, expired,
+forged, or from a revoked caller, a run the caller is not a node of (unknown or `direct-`), and a
+caller whose ticket identity belongs to another graph's deployment are all `200` with `"node": false` — the answer is cached
+like a decision. `valid_until` is the ticket's expiry (epoch seconds, `null` when the ticket is not
+usable): the answer rests on the ticket, so the callee never uses a cached participation past it,
+even while the change feed is healthy. A `"node": true` without `valid_until` is treated as a
+malformed answer (not a node). Upgrade the control plane (the registry) first: an older registry
+answers `"node": true` without `valid_until`, and a newer enforcement point then logs
+`access registry answer malformed` (ERROR) on every such call and drops
+`aaestro_access_registry_reachable` to 0 until the registry is upgraded. A malformed `run_id` is `400` (`VAL_002`). The bearer is the callee's own
+identity, as in `verify`.
 
 ## Operational notes
 

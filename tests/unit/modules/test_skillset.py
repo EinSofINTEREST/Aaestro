@@ -81,7 +81,7 @@ def test_get_unknown_skill_raises_mod_001(loader):
 
 async def test_loaded_skill_is_callable(loader):
     skillset = loader.load(REF)
-    ctx = SkillContext(agent="researcher", task_id="t", run_id="r")
+    ctx = SkillContext(agent="researcher", task_id="t", run_id="r", memory_run_id="r")
 
     results = await skillset.get("search").fn(ctx, "query", 2)
 
@@ -369,7 +369,7 @@ async def test_a_new_generation_executes_changed_skill_code(tmp_path):
         yaml_body=body,
         modules={"answer": _versioned_skill("v1"), "helper": "SUFFIX = '-a'\n"},
     )
-    ctx = SkillContext(agent="a", task_id="t", run_id="r")
+    ctx = SkillContext(agent="a", task_id="t", run_id="r", memory_run_id="r")
     first = loader.load("skillsets/custom@0.1.0").get("answer").fn
 
     skills = tmp_path / "modules" / "skillsets" / "custom" / "0.1.0" / "skills"

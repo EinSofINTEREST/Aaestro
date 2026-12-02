@@ -69,7 +69,7 @@ async def test_declared_tools_are_advertised_and_run_from_startup(root, monkeypa
 
     assert executor.binding.tools.mcp is launchers.built[0]
     assert "mcp__fs__read_file" in {spec.name for spec in executor.tool_schemas}
-    ctx = SkillContext(agent="planner", task_id="t", run_id="r")
+    ctx = SkillContext(agent="planner", task_id="t", run_id="r", memory_run_id="r")
     result = await executor.binding.tools.call("mcp__fs__read_file", {}, ctx)
     assert result.content == "read_file"
     await launchers.built[0].shutdown()

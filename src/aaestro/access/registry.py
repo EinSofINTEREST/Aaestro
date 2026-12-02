@@ -99,6 +99,8 @@ class RunView:
     spaces: dict[str, str]
     """run 스냅샷의 run scope 별칭 → memoryset ref — 노드가 아니면 비어 있다."""
     version: int
+    valid_until: float | None = None
+    """이 답을 쓸 수 있는 마지막 시각 (epoch 초) — 표에 기댄 답 (``caller_in_run``) 만 채운다."""
 
 
 DECLARATIONS_POLL_S = 2.0
@@ -376,17 +378,8 @@ class AccessRegistry:
         Raises:
             AaestroError: FORBIDDEN/``ACC_001`` if the callee credential is unknown.
         """
-        callee = self.identify(callee_credential)
-        found = self.store.ticket(credential_hash(ticket)) if ticket else None
-        now = self.clock()
-        caller_identity = self.store.identity(found.caller_hash) if found else None
-        if (
-            found is None
-            or found.callee != callee
-            or now >= found.expires_at
-            or caller_identity is None
-            or caller_identity.revoked_at is not None
-        ):
+        callee, held = self._valid_ticket(callee_credential, ticket)
+        if held is None:
             self._count_decision(ResourceKind.A2A, Outcome.DENY)
             return Decision(
                 agent="",
@@ -397,12 +390,66 @@ class AccessRegistry:
                 decided_by=INVALID_TICKET,
                 version=self.store.version(),
             )
+        found, caller_identity = held
         # 판정은 표를 발급받은 **그 신원**의 배포 선언으로 한다
         decision = self.decide(found.caller, ResourceKind.A2A, callee, identity=caller_identity)
         until = found.expires_at
         if decision.valid_until is not None:
             until = min(until, decision.valid_until)
         return replace(decision, valid_until=until)
+
+    def caller_in_run(self, callee_credential: str, ticket: str, run_id: str) -> RunView:
+        """Whether the caller behind a ticket is a node of ``run_id`` (#765).
+
+        피호출자가 위임 태스크의 run 으로 run space 를 써도 되는지 — run id 는 호출자가 보낸 값이라
+        **표를 발급받은 그 신원** 이 그 run 의 노드일 때만 참이다. 표 검사는 ``verify_ticket`` 과
+        같다 (이 피호출자의 표 · 만료 전 · 회수되지 않은 신원). 실패도 거절이 아니라
+        ``node=False`` 다 — 강제 지점이 캐시할 수 있어야 한다. ``spaces`` 는 싣지 않는다
+        (피호출자 쪽 Memory Service 가 피호출자 신원으로 다시 조립한다).
+
+        Raises:
+            AaestroError: FORBIDDEN/``ACC_001`` if the callee credential is unknown.
+        """
+        _, held = self._valid_ticket(callee_credential, ticket)
+        self._sync_declarations()
+        version = self.store.version()
+        if held is None:
+            return RunView("", node=False, spaces={}, version=version)
+        found, caller_identity = held
+        baseline = self.baselines.get(ResourceKind.MEMORY)
+        record = (
+            baseline.participation(found.caller, run_id, caller_identity)
+            if isinstance(baseline, MemoryBaseline)
+            else None
+        )
+        # 답은 표에 기댄다 — 캐시가 표보다 오래 살지 못하게 표의 만료를 싣는다
+        return RunView(
+            found.caller,
+            node=record is not None,
+            spaces={},
+            version=version,
+            valid_until=found.expires_at,
+        )
+
+    def _valid_ticket(
+        self, callee_credential: str, ticket: str
+    ) -> tuple[str, tuple[Ticket, Identity] | None]:
+        """피호출자 이름과, 쓸 수 있는 표면 (표, 호출자 신원) — 아니면 None.
+
+        남의 표 · 만료된 표 · 회수되거나 사라진 호출자 신원은 None 이다.
+        """
+        callee = self.identify(callee_credential)
+        found = self.store.ticket(credential_hash(ticket)) if ticket else None
+        caller_identity = self.store.identity(found.caller_hash) if found else None
+        if (
+            found is None
+            or found.callee != callee
+            or self.clock() >= found.expires_at
+            or caller_identity is None
+            or caller_identity.revoked_at is not None
+        ):
+            return callee, None
+        return callee, (found, caller_identity)
 
     # --- 운영자: 좁히기 --------------------------------------------------------
 
