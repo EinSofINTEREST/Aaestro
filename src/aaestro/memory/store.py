@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.sqlite import sqlite_transient
 from aaestro.memory.entry import MAX_CONTENT_BYTES, MemoryEntry
 
 if TYPE_CHECKING:
@@ -292,23 +293,6 @@ def _recover(store: Any, driver: DriverErrors, op: str) -> None:
         log.warning("memory store recovery failed", op=op, exc_info=err)
 
 
-SQLITE_PRIMARY_CODE_MASK = 0xFF
-"""확장 결과 코드의 아래 8비트가 기본 결과 코드다 (``SQLITE_BUSY_SNAPSHOT`` → ``SQLITE_BUSY``)."""
-
-SQLITE_TRANSIENT_CODES = frozenset({sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED})
-"""다시 걸면 풀릴 수 있는 SQLite 실패 — 다른 연결이 쥔 잠금뿐이다."""
-
-
-def _sqlite_transient(err: Exception) -> bool:
-    """잠금 (``SQLITE_BUSY`` · ``SQLITE_LOCKED``) 만 일시 장애다.
-
-    없는 테이블 · 문법 오류도 ``OperationalError`` 로 오므로 타입으로 가르면 영구 실패가
-    재시도 가능으로 나간다.
-    """
-    code = getattr(err, "sqlite_errorcode", None)
-    return isinstance(code, int) and code & SQLITE_PRIMARY_CODE_MASK in SQLITE_TRANSIENT_CODES
-
-
 def _rollback(store: SqliteMemoryStore) -> None:
     """실패한 문장이 연 트랜잭션을 버린다.
 
@@ -347,7 +331,7 @@ def successor_sql() -> str:
 
 
 @converts_driver_errors(
-    DriverErrors(base=sqlite3.Error, transient=_sqlite_transient, recover=_rollback)
+    DriverErrors(base=sqlite3.Error, transient=sqlite_transient, recover=_rollback)
 )
 @dataclass
 class SqliteMemoryStore:

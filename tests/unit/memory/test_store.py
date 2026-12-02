@@ -161,13 +161,13 @@ def test_permanent_operational_errors_are_not_retryable(statement):
     """SQLite 는 문법 오류 · 없는 테이블도 OperationalError 로 낸다.
 
     타입이 아니라 결과 코드로 가른다."""
-    from aaestro.memory.store import _sqlite_transient
+    from aaestro.core.sqlite import sqlite_transient
 
     conn = sqlite3.connect(":memory:")
     with pytest.raises(sqlite3.OperationalError) as exc_info:
         conn.execute(statement)
 
-    assert _sqlite_transient(exc_info.value) is False
+    assert sqlite_transient(exc_info.value) is False
 
 
 @pytest.fixture
