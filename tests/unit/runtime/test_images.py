@@ -1701,3 +1701,109 @@ async def test_a_release_failure_is_logged_and_the_lease_left_to_expire(gated, m
         ("warning", ErrorCode.STOR_003)
     ]
     assert store._leases[_KEY][1] > 0, "놓지 못한 임대는 만료를 기다린다"  # noqa: SLF001
+
+
+# --- 같은 빌더 안의 빌드도 소유자가 다르다 (#850) -------------------------------------
+
+
+def _holder_of(store) -> tuple[str, float]:
+    """기록 행의 (소유자, 임대 만료)."""
+    if isinstance(store, InMemoryBuildStore):
+        return store._leases[_KEY]  # noqa: SLF001
+    import sqlite3
+
+    with contextlib.closing(sqlite3.connect(store.path)) as conn:
+        return conn.execute(
+            "SELECT owner, lease_until FROM builds WHERE agent = ? AND version = ?", _KEY
+        ).fetchone()
+
+
+async def test_an_earlier_build_of_the_same_builder_cannot_touch_the_next_one(gated, build_store):
+    """빌더가 같아도 빌드마다 소유자가 달라 옛 빌드의 쓰기 · 갱신 · 놓기가 새 빌드에 닿지 않는다."""
+    gated.builds = build_store
+    gated.client.release.set()
+    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    await _settled(gated)
+    old_owner, _ = _holder_of(build_store)
+
+    gated.client.release.clear()
+    await gated.start("custom")
+    new_owner, lease_until = _holder_of(build_store)
+    assert old_owner != new_owner
+    assert old_owner.startswith(gated.lease.owner) and new_owner.startswith(gated.lease.owner)
+
+    assert not build_store.finish(_failed_record(), old_owner)
+    assert not build_store.renew("custom", "0.1.0", old_owner, lease_until + 100.0)
+    build_store.release("custom", "0.1.0", old_owner)
+    assert _holder_of(build_store) == (new_owner, lease_until)
+    assert build_store.get(*_KEY).status == BuildStatus.BUILDING
+
+    gated.client.release.set()
+    assert (await gated.running[_KEY]).status == BuildStatus.BUILT
+    await _settled(gated)
+
+
+def _failed_record() -> BuildRecord:
+    return BuildRecord("custom", "0.1.0", BuildStatus.FAILED, "img", error="x", updated_at="t")
+
+
+class _HeldFailedStore(InMemoryBuildStore):
+    """FAILED 결과 쓰기를 붙잡는다 — 취소 콜백의 늦은 쓰기를 고정된 순서로 만든다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.unblock = threading.Event(), threading.Event()
+
+    def finish(self, record: BuildRecord, owner: str) -> bool:
+        if record.status == BuildStatus.FAILED:
+            self.entered.set()
+            self.unblock.wait(timeout=5)
+        return super().finish(record, owner)
+
+
+async def test_a_start_waits_for_the_previous_builds_late_write_before_claiming(gated):
+    """앞선 빌드의 점유 태스크가 놓은 뒤 늦게 오는 취소 기록이 끝나야 새 빌드가 점유한다."""
+    gated.builds = store = _HeldFailedStore()
+    await gated.start("custom")
+    first = gated.running[_KEY]
+    second = asyncio.ensure_future(gated.start("custom"))
+    first.cancel()  # 첫 태스크의 취소 콜백은 `second` 가 앞선 점유 태스크를 기다리는 동안 돈다
+    try:
+        assert await asyncio.to_thread(store.entered.wait, 5), "취소 기록이 시작되지 않았다"
+        done, _ = await asyncio.wait({second}, timeout=1.0)
+        assert not done, "앞선 빌드의 기록 쓰기가 끝나기 전에 점유했다"
+    finally:
+        store.unblock.set()
+
+    record = await asyncio.wait_for(second, timeout=5)
+    assert record.status == BuildStatus.BUILDING
+    assert gated.record_of(*_KEY).status == BuildStatus.BUILDING
+    gated.client.release.set()
+    assert (await gated.running[_KEY]).status == BuildStatus.BUILT
+    await _settled(gated)
+
+
+async def test_two_starts_waiting_on_the_previous_build_claim_once(gated):
+    """앞선 빌드의 늦은 쓰기를 함께 기다린 두 `start` 중 하나만 잡고 다른 하나는 RT_011 이다."""
+    gated.builds = store = _HeldFailedStore()
+    await gated.start("custom")
+    first = gated.running[_KEY]
+    waiters = [asyncio.ensure_future(gated.start("custom")) for _ in range(2)]
+    first.cancel()
+    try:
+        assert await asyncio.to_thread(store.entered.wait, 5), "취소 기록이 시작되지 않았다"
+    finally:
+        store.unblock.set()
+
+    done, pending = await asyncio.wait(waiters, timeout=5)
+    for left in pending:
+        left.cancel()
+    assert not pending, "새 빌드를 기다리며 붙잡혔다 — 겹친 start 는 곧바로 RT_011 이어야 한다"
+    claimed = [w.result() for w in done if w.exception() is None]
+    refused = [w.exception() for w in done if w.exception() is not None]
+    assert [r.status for r in claimed] == [BuildStatus.BUILDING]
+    assert [(type(e), e.code) for e in refused] == [(AaestroError, ErrorCode.RT_011)]
+
+    gated.client.release.set()
+    assert (await asyncio.wait_for(gated.running[_KEY], timeout=5)).status == BuildStatus.BUILT
+    await _settled(gated)

@@ -153,7 +153,10 @@ class BuildStore(Protocol):
 
 @dataclass
 class BuildLease:
-    """Who holds image builds from this builder, and for how long a silence means death (#850).
+    """How long a build's claim lasts and how it is renewed (#850).
+
+    ``owner`` 는 이 빌더의 접두사다 — 빌드마다 그 뒤에 무작위 꼬리를 붙인 소유자를 쓴다. 한 빌더의
+    옛 빌드 (취소 뒤 늦게 끝나는 기록 쓰기) 가 새 빌드의 기록 · 임대를 소유자 일치로 덮지 못하게.
 
     빌드 점유의 임대 — ``orchestrator.run.RunLease`` 와 같은 결 (runtime 은 orchestrator 를
     import 하지 못한다). 굽는 동안 ``margin_s`` 마다 미루고, 굽기가 끝나면 놓는다. 프로세스가
@@ -652,19 +655,10 @@ class ImageBuilder:
         version = manifest.metadata.version
         key = (agent, version)
         if (key in self.running and not self.running[key].done()) or self.settling.get(key):
-            raise AaestroError(
-                category=ErrorCategory.RUNTIME,
-                code=ErrorCode.RT_011,
-                message="an image build for this version is already running",
-                agent=agent,
-                details={"version": version, "image": image_tag(agent, version)},
-            )
+            raise _already_running(agent, version)
         found, dockerfile = self._materials_for(agent, version)
         check_dockerfile(dockerfile)
-        # 앞선 빌드가 막 끝났으면 그 점유를 놓을 때까지 — 같은 소유자라도 임대가 남아 있으면
-        # 거절된다. 기다리기만 한다 (`wait` 는 취소를 그 태스크로 넘기지 않는다)
-        if (previous := self.holders.get(key)) is not None:
-            await asyncio.wait({previous})
+        await self._await_previous(key)
 
         record = BuildRecord(
             agent=agent,
@@ -673,20 +667,16 @@ class ImageBuilder:
             image=image_tag(agent, version),
             updated_at=_now(),
         )
+        # 빌드마다 소유자가 다르다 — 같은 빌더의 앞선 빌드가 이 빌드의 기록을 덮지 못한다
+        owner = f"{self.lease.owner}-{uuid.uuid4().hex}"
         now = self.lease.clock()
         lease_until = now + self.lease.duration_s
-        if not self.builds.claim(record, self.lease.owner, lease_until, now=now):
-            raise AaestroError(
-                category=ErrorCategory.RUNTIME,
-                code=ErrorCode.RT_011,
-                message="an image build for this version is already running",
-                agent=agent,
-                details={"version": version, "image": image_tag(agent, version)},
-            )
+        if not self.builds.claim(record, owner, lease_until, now=now):
+            raise _already_running(agent, version)
 
         async def run() -> BuildRecord:
             try:
-                return await self._bake(agent, version, found, dockerfile)
+                return await self._bake(agent, version, found, dockerfile, owner)
             finally:
                 self.running.pop(key, None)
                 if not self.settling.get(key):
@@ -706,7 +696,7 @@ class ImageBuilder:
                 self.settling.setdefault(key, set()),
                 self.builds.finish,
                 _failed(agent, version, record.image, "build canceled"),
-                self.lease.owner,
+                owner,
             )
             write.add_done_callback(
                 functools.partial(_report_failure, bound, _RECORD_WRITE_FAILED, ErrorCode.STOR_003)
@@ -717,7 +707,7 @@ class ImageBuilder:
         task.add_done_callback(canceled_before_start)
         self.running[key] = task
         self.holders[key] = asyncio.create_task(
-            self._hold(key, lease_until), name=f"build-lease-{agent}-{version}"
+            self._hold(key, owner, lease_until), name=f"build-lease-{agent}-{version}"
         )
         return record
 
@@ -728,7 +718,26 @@ class ImageBuilder:
             busy.add(task)
         return busy
 
-    async def _hold(self, key: tuple[str, str], lease_until: float) -> None:
+    async def _await_previous(self, key: tuple[str, str]) -> None:
+        """Wait for the previous build of ``key`` to let go before claiming (#850).
+
+        앞선 빌드의 점유 태스크와 남은 기록 쓰기 (취소 콜백이 늦게 내는 FAILED 쓰기 포함) 가 끝날
+        때까지 기다린다 — 그것들은 곧 끝나고, 먼저 잡으면 늦은 쓰기가 새 기록 옆에서 돈다. 새 빌드가
+        이미 돌고 있으면 (같은 프로세스의 겹친 `start`) 기다리지 않고 `RT_011` 이다 — 굽기는 분
+        단위라 요청을 붙잡지 않는다. 기다리기만 한다 (`wait` 는 취소를 그 태스크로 넘기지 않는다).
+        """
+        while True:
+            if (task := self.running.get(key)) is not None and not task.done():
+                agent, version = key
+                raise _already_running(agent, version)
+            waiting = self._occupying(key)
+            if (previous := self.holders.get(key)) is not None:
+                waiting.add(previous)
+            if not waiting:
+                return
+            await asyncio.wait(waiting)
+
+    async def _hold(self, key: tuple[str, str], owner: str, lease_until: float) -> None:
         """Keep the build lease while the version is occupied, then release it (#850).
 
         ``margin_s`` 마다 미룬다. 저장소가 소유자가 아니라고 답하거나 갱신하지 못한 채 만료
@@ -757,7 +766,7 @@ class ImageBuilder:
                     # sqlite 잠금 대기가 루프를 막지 않게 스레드에서 (07 Async 2) — 취소돼도 그
                     # 호출은 끝까지 돌아 임대를 미룬다. 미룬 임대는 만료로 풀린다
                     renewed = await asyncio.to_thread(
-                        self.builds.renew, agent, version, lease.owner, started + lease.duration_s
+                        self.builds.renew, agent, version, owner, started + lease.duration_s
                     )
                 except AaestroError as err:
                     # 일시 장애일 수 있다 — 정지 시각 전까지는 다음 주기에 다시 미룬다
@@ -768,7 +777,7 @@ class ImageBuilder:
                     return
                 lease_until = started + lease.duration_s
             try:
-                await asyncio.to_thread(self.builds.release, agent, version, lease.owner)
+                await asyncio.to_thread(self.builds.release, agent, version, owner)
             except AaestroError as err:
                 # 놓지 못해도 임대가 끝나면 다른 쪽이 가져간다 — 그때까지 같은 버전은 RT_011 이다
                 bound.warning("agent image build lease release failed", error_code=err.code)
@@ -786,7 +795,7 @@ class ImageBuilder:
         return await task if task is not None else started
 
     async def _bake(
-        self, agent: str, version: str, found: Materials, dockerfile: str
+        self, agent: str, version: str, found: Materials, dockerfile: str, owner: str
     ) -> BuildRecord:
         """조립 → 굽기 → 임시 디렉토리 삭제. 실패도 기록으로 남는다."""
         tag = image_tag(agent, version)
@@ -820,12 +829,14 @@ class ImageBuilder:
                 # building 으로 남으면 폴링이 끝나지 않고 배포 게이트는 사유 없이 거절한다 (#832).
                 # 아직 도는 굽기 · 늦게 끝날 기록 쓰기는 `settling` 이 같은 버전의 새 빌드를 막고,
                 # 그동안 저장소의 임대가 다른 프로세스의 빌드를 막는다 (#850)
-                await self._finish(pending, bound, _failed(agent, version, tag, "build canceled"))
+                await self._finish(
+                    pending, bound, _failed(agent, version, tag, "build canceled"), owner
+                )
                 bound.warning("agent image build canceled")
                 raise
             except Exception as err:  # noqa: BLE001 — 실패도 기록으로 남는다 (05 Fail Gracefully)
                 record = _failed(agent, version, tag, str(err), log=getattr(err, "log", ""))
-                await self._finish(pending, bound, record)
+                await self._finish(pending, bound, record, owner)
                 bound.error(_BUILD_FAILED, error_code=ErrorCode.RT_004, exc_info=err)
                 return record
 
@@ -837,7 +848,7 @@ class ImageBuilder:
                 log=built,
                 updated_at=_now(),
             )
-            await self._finish(pending, bound, record)
+            await self._finish(pending, bound, record, owner)
             bound.info("agent image built")
             return record
         finally:
@@ -856,7 +867,11 @@ class ImageBuilder:
                 )
 
     async def _finish(
-        self, pending: set[asyncio.Future[Any]], bound: FilteringBoundLogger, record: BuildRecord
+        self,
+        pending: set[asyncio.Future[Any]],
+        bound: FilteringBoundLogger,
+        record: BuildRecord,
+        owner: str,
     ) -> None:
         """결과 기록 — 점유를 잃었으면 남의 기록을 덮지 않고 WARN 만 남긴다 (#850)."""
         written = await _settle(
@@ -866,7 +881,7 @@ class ImageBuilder:
             ErrorCode.STOR_003,
             self.builds.finish,
             record,
-            self.lease.owner,
+            owner,
         )
         if not written:
             bound.warning("agent image build record skipped, lease lost", status=record.status)
@@ -1025,6 +1040,16 @@ def _report_failure(
     """Log the failure of executor work nobody is waiting for any more."""
     if not done.cancelled() and (err := done.exception()) is not None:
         bound.error(failure, error_code=code, exc_info=err)
+
+
+def _already_running(agent: str, version: str) -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.RUNTIME,
+        code=ErrorCode.RT_011,
+        message="an image build for this version is already running",
+        agent=agent,
+        details={"version": version, "image": image_tag(agent, version)},
+    )
 
 
 def _failed(agent: str, version: str, tag: str, error: str, *, log: str = "") -> BuildRecord:
