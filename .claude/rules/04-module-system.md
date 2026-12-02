@@ -766,7 +766,11 @@ spec:
      **경고** 한다 — 배포를 막지 않는다
 3. **Mode & Cycle Policy**
    - **두 모드 공통**: END 도달 필수. 순환 edge (self-loop 포함, 재시도/refinement
-     패턴) 는 허용하되 `max_iterations` 명시 필수 — 미명시 시 검증 실패
+     패턴) 는 허용하되 `max_iterations` 명시 필수 — 미명시 시 검증 실패.
+     `max_iterations` 는 그래프 실행 한 번 (mission run · service iteration 하나) 안의 통과
+     상한이다 — service 는 iteration 마다 0 에서 다시 센다 (노드별 통과 수는 다음 iteration 의
+     입력으로 넘어가지 않는다 — 살아 있는 루프와 재개가 같은 함수로 뺀다, #782). mission 은
+     run 당 thread 하나라 재개해도 카운트를 잇는다. 넘으면 `GRAPH_004`
    - `mission` (기본): END 도달 시 run 완료, 최종 state 반환
    - `service`: **한 iteration = START → END 한 바퀴**. 반복은 그래프가 아니라
      `ServiceRunner` 가 소유한다 — 그래프가 스스로 순환하면 한 번의 실행이 끝나지

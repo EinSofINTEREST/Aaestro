@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -466,3 +467,14 @@ def test_auto_recall_logs_the_standard_fields(monkeypatch):
 
     assert recorded[-1]["memory_space"] == SPACE
     assert recorded[-1]["op"] == "recall"
+
+
+def test_flagged_entry_marker_counts_toward_the_budget():
+    """입력 판별의 표시는 출처 줄에 실리므로 그 기억의 예산 비용에 든다 (#785)."""
+    plain = scored("x" * 40, 0.9)
+    flagged = replace(plain, flagged=True)
+
+    assert flagged.estimated_tokens() > plain.estimated_tokens()
+    budget = plain.estimated_tokens()
+    assert apply_budget([plain], min_score=0.0, budget_tokens=budget) == (plain,)
+    assert apply_budget([flagged], min_score=0.0, budget_tokens=budget) == ()

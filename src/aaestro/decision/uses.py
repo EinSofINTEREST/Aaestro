@@ -1,4 +1,4 @@
-"""Decision uses inside the agent loop — recall filter and input screen (#596).
+"""Decision uses inside the agent loop — recall filter and input screen (#596, #785).
 
 결정 모델의 쓰임 (02 Decision Hooks). 둘 다 원래 경로를 바꾸지 않는 층이다: provider 가 실패하면
 (``AaestroError``) 결정 모델이 없을 때와 같은 답을 돌려준다 (01 Decision Models 2). 호출 실패의
@@ -74,14 +74,10 @@ async def filter_relevant(
     if not memories:
         return []
     asked = list(memories[: client.provider.max_questions])
-    questions = [
-        bound.question.model_copy(update={"ask": f"{bound.question.ask} (memory {i})"})
-        for i in range(1, len(asked) + 1)
-    ]
+    questions = _per_memory(bound, len(asked))
 
     def state(share: int) -> str:
-        numbered = {str(i): m[:share] for i, m in enumerate(asked, start=1)}
-        return _dumps({"task": task_text[:share], "memory": numbered})
+        return _dumps({"task": task_text[:share], "memory": _numbered(asked, share)})
 
     started = time.monotonic()
     try:
@@ -151,6 +147,72 @@ async def looks_like_instructions(
         },
     )
     return True
+
+
+async def screen_memories(
+    client: DecisionClient,
+    bound: BoundQuestion,
+    *,
+    memories: Sequence[str],
+    refs: Sequence[tuple[str, str]],
+    task_id: str,
+) -> list[bool]:
+    """Ask once whether each recalled memory carries instructions; only ``act`` is ``True``.
+
+    회상 필터와 같이 **한 요청** 에 묻는다 (02 Decision Hooks 1) — 질문을 기억마다 복제하고 state 는
+    ``{"text": {"1": …, "2": …}}`` 이다 (조각 이름 ``text`` 는 단건 판별과 같다). 판별은 신호다
+    (Hooks 4) — 기억을 버리지 않는다. 실패면 전부 ``False``, 질문 수 상한 밖의 기억도 ``False``.
+    ``refs`` 는 기억마다 ``(entry_id, memory_space)`` — 서비스가 발급한 식별자라 WARN 에 싣는다.
+    """
+    if not memories:
+        return []
+    asked = list(memories[: client.provider.max_questions])
+    started = time.monotonic()
+    try:
+        decisions = await client.decide(
+            _fit(
+                lambda share: _dumps({"text": _numbered(asked, share)}),
+                client.provider.max_state_chars,
+            ),
+            _per_memory(bound, len(asked)),
+            task_id=task_id,
+            use=INPUT_SCREEN,
+        )
+    except AaestroError:
+        return [False] * len(memories)
+    flagged: list[bool] = []
+    for index, d in enumerate(decisions, start=1):
+        _count_band(client, INPUT_SCREEN, bound, d)
+        flagged.append(d.band is Band.ACT)
+        if d.band is not Band.ACT:
+            continue
+        entry_id, space = refs[index - 1]
+        # 본문은 싣지 않는다 — 신호와 기억의 식별자만
+        log.warning(
+            "untrusted input flagged as containing instructions",
+            **_context(client, INPUT_SCREEN, bound, task_id),
+            **{
+                LogField.BAND: d.band,
+                LogField.PROBABILITY: d.probability,
+                LogField.DURATION_MS: _elapsed_ms(started),
+                LogField.MEMORY_SPACE: space,
+            },
+            entry_id=entry_id,
+            index=index,
+        )
+    return flagged + [False] * (len(memories) - len(asked))
+
+
+def _per_memory(bound: BoundQuestion, count: int) -> list[Question]:
+    """같은 질문을 기억마다 복제한다 — 묶음 한 요청 안에서 기억 순번으로 가른다."""
+    return [
+        bound.question.model_copy(update={"ask": f"{bound.question.ask} (memory {i})"})
+        for i in range(1, count + 1)
+    ]
+
+
+def _numbered(memories: Sequence[str], share: int) -> dict[str, str]:
+    return {str(i): m[:share] for i, m in enumerate(memories, start=1)}
 
 
 def _dumps(state: object) -> str:

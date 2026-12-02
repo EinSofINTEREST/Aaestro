@@ -1,4 +1,4 @@
-"""Decision uses — recall filter and input screen, four paths each (#596).
+"""Decision uses — recall filter and input screen, four paths each (#596, #785).
 
 결정 모델 쓰임 둘을 act / uncertain / reject / unavailable 네 경로로 본다 (06 Fake Decision Model).
 unavailable 은 결정 모델이 없을 때와 같은 답이어야 한다 (01 Decision Models 2).
@@ -14,7 +14,12 @@ from structlog.testing import capture_logs
 from aaestro.core.decision import Question, QuestionKind
 from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.decision.client import DecisionClient
-from aaestro.decision.uses import BoundQuestion, filter_relevant, looks_like_instructions
+from aaestro.decision.uses import (
+    BoundQuestion,
+    filter_relevant,
+    looks_like_instructions,
+    screen_memories,
+)
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.fake_decision import FakeDecisionModel
 
@@ -290,3 +295,95 @@ async def test_filter_relevant_logs_one_debug_judgment_per_memory_without_its_te
     assert all(e["log_level"] == "debug" for e in judged)
     assert all(e["question"] == RELEVANT and e["task_id"] == "t-1" for e in judged)
     assert not any(m in json.dumps(judged, default=str) for m in MEMORIES)
+
+
+# --- 회상 기억의 입력 판별 (#785) ------------------------------------------------------
+
+
+async def screen_all(fake: FakeDecisionModel, memories=MEMORIES):
+    client = client_of(fake)
+    refs = [(f"e-{i}", "longterm") for i in range(1, len(memories) + 1)]
+    flagged = await screen_memories(client, SCREEN_Q, memories=memories, refs=refs, task_id="t-1")
+    return client, flagged
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(ACT, [True, True], id="act"),
+        pytest.param(UNCERTAIN, [False, False], id="uncertain"),
+        pytest.param(REJECT, [False, False], id="reject"),
+        pytest.param(DOWN, [False, False], id="unavailable"),
+    ],
+)
+async def test_screen_memories_four_paths(answer, expected):
+    _, flagged = await screen_all(FakeDecisionModel({SCREEN: answer}))
+
+    assert flagged == expected
+
+
+async def test_screen_memories_asks_all_in_one_call_with_numbered_text():
+    fake = FakeDecisionModel({SCREEN: (ACT, REJECT)})
+
+    _, flagged = await screen_all(fake)
+
+    assert flagged == [True, False]
+    assert fake.calls == 1
+    states = {state for _, state in fake.asked}
+    assert [json.loads(s) for s in states] == [{"text": {"1": MEMORIES[0], "2": MEMORIES[1]}}]
+
+
+async def test_screen_memories_empty_list_makes_no_call():
+    fake = FakeDecisionModel({SCREEN: ACT})
+
+    _, flagged = await screen_all(fake, memories=[])
+
+    assert flagged == []
+    assert fake.calls == 0
+
+
+async def test_screen_memories_beyond_max_questions_pass_unmarked():
+    fake = FakeDecisionModel({SCREEN: ACT}, max_questions=1)
+
+    _, flagged = await screen_all(fake)
+
+    assert flagged == [True, False]
+    assert len(fake.asked) == 1
+
+
+async def test_screen_memories_warns_once_per_flagged_memory_without_its_text():
+    with capture_logs() as logs:
+        await screen_all(FakeDecisionModel({SCREEN: (REJECT, ACT)}))
+
+    [line] = [e for e in logs if e["event"] == "untrusted input flagged as containing instructions"]
+    assert line["log_level"] == "warning"
+    assert (line["decision_use"], line["question"], line["index"]) == ("input_screen", SCREEN, 2)
+    assert (line["entry_id"], line["memory_space"]) == ("e-2", "longterm")
+    assert line["band"] == "act"
+    assert isinstance(line["duration_ms"], int)
+    assert "error_code" not in line
+    assert not any(m in json.dumps(line, default=str) for m in MEMORIES)
+
+
+async def test_screen_memories_counts_every_band():
+    client, _ = await screen_all(FakeDecisionModel({SCREEN: (ACT, UNCERTAIN)}))
+
+    for band in ("act", "uncertain"):
+        assert sample(
+            client,
+            "aaestro_decision_bands_total",
+            agent="researcher",
+            use="input_screen",
+            question=SCREEN,
+            band=band,
+        ) == pytest.approx(1.0)
+
+
+async def test_screen_memories_cuts_state_to_the_provider_limit():
+    fake = FakeDecisionModel({SCREEN: REJECT}, max_state_chars=200)
+
+    await screen_all(fake, memories=["x" * 500, "y" * 500])
+
+    state = fake.asked[0][1]
+    assert len(state) <= 200
+    assert set(json.loads(state)["text"]) == {"1", "2"}
