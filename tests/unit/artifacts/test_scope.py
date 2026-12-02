@@ -560,3 +560,60 @@ def test_two_processes_cannot_both_pass_the_group_quota(tmp_path):
 
     for r in range(rounds):
         assert sorted(out[r] for out in outputs) == ["ART_002", "ok"], f"round {r}"
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["written", "write-failed"])
+@pytest.mark.parametrize("quota", [None, 1000], ids=["no-quota", "quota"])
+def test_a_write_failing_after_loop_shutdown_is_still_reported(tmp_path, monkeypatch, fail, quota):
+    """#843 — 루프 종료가 쓰기 태스크를 취소하면 그 뒤 스레드의 쓰기 실패가 삼켜졌다.
+
+    루프 종료는 pytest-asyncio 루프 안에서 만들 수 없어 asyncio.run 을 따로 돌린다. 문은 실행기
+    종료가 시작된 뒤 (태스크 일괄 취소 이후) 연다.
+    """
+    import structlog
+    import structlog.testing
+
+    from aaestro.artifacts import scope as scope_module
+
+    monkeypatch.setattr(scope_module, "log", structlog.get_logger("test"))
+    arts = scoped(tmp_path, group=False, global_=False, quotas={ArtifactScope.LOCAL: quota})
+    store = arts.stores[ArtifactScope.LOCAL]
+    gate, entered, finished = threading.Event(), threading.Event(), threading.Event()
+    real_put = store.put_blocking
+
+    def held_put(key: str, data: bytes) -> str:
+        entered.set()
+        try:
+            assert gate.wait(5), "gate never opened"
+            if fail:
+                raise OSError("disk gone")
+            return real_put(key, data)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(store, "put_blocking", held_put)
+
+    async def main() -> None:
+        loop = asyncio.get_running_loop()
+        asyncio.create_task(arts.put("a", b"x"))
+        assert await asyncio.to_thread(entered.wait, 5)
+
+        def watch() -> None:
+            for _ in range(5000):
+                if loop._executor_shutdown_called:  # type: ignore[attr-defined]
+                    gate.set()
+                    return
+                time.sleep(0.001)
+
+        threading.Thread(target=watch, daemon=True).start()
+
+    with structlog.testing.capture_logs() as logs:
+        asyncio.run(main())
+
+    assert gate.is_set() and finished.is_set(), "문이 열리지 않았다 — 재현이 성립하지 않는다"
+    failed = [e for e in logs if e["event"] == "artifact write failed"]
+    if fail:
+        assert len(failed) == 1, "루프 종료 뒤의 쓰기 실패가 보고되지 않았다"
+    else:
+        assert failed == []
+        assert (tmp_path / "researcher" / "a").read_bytes() == b"x"
