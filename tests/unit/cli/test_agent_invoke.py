@@ -101,6 +101,33 @@ def test_a_broken_input_is_a_usage_error_without_a_traceback(raw, capsys):
     assert "usage:" in err and "Traceback" not in err
 
 
+NON_FINITE = [
+    '{"a": NaN}',
+    '{"a": Infinity}',
+    '{"a": -Infinity}',
+    '{"a": 1e400}',
+    '{"a": {"b": [1, NaN]}}',
+]
+
+
+@pytest.mark.parametrize("command", [["agent-invoke", "planner"], ["run", "--deployment", "d"]])
+@pytest.mark.parametrize("raw", NON_FINITE)
+def test_a_non_finite_number_is_a_usage_error_and_nothing_is_sent(
+    command, raw, capsys, monkeypatch
+):
+    """엄격 JSON 이 거절할 수 (NaN · inf) 는 요청 직렬화에서 traceback 이 되기 전에 막는다."""
+    sent: list[object] = []
+    monkeypatch.setattr("aaestro.cli.control.httpx.request", lambda *a, **k: sent.append(a))
+
+    with pytest.raises(SystemExit) as exited:
+        main([*command, "--input", raw, "--control-url", "http://127.0.0.1:9"])
+
+    assert exited.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage:" in err and "non-finite" in err and "Traceback" not in err
+    assert sent == []
+
+
 def test_omitted_options_are_not_sent_and_given_ones_are(url, replica, monkeypatch):
     bodies: list[dict] = []
     real = httpx.request

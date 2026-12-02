@@ -535,7 +535,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     from aaestro.orchestrator.submit import RunSubmitter
     from aaestro.runtime.nodes import ControlNodeRuntime
 
-    payload = json.loads(args.input) if args.input else {}
+    payload = args.input or {}
     if getattr(args, "deployment", None):
         return _run_on_deployment(args, payload)
     if args.graph is None:
@@ -993,6 +993,11 @@ def json_object(raw: str) -> dict[str, Any]:
         raise argparse.ArgumentTypeError("input must be valid json") from err
     if not isinstance(value, dict):
         raise argparse.ArgumentTypeError("input must be a json object")
+    try:
+        # NaN · Infinity · 1e400 (→ inf) 는 파싱되지만 엄격 JSON 직렬화에서 traceback 이 된다
+        json.dumps(value, allow_nan=False)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError("input must not contain non-finite numbers") from err
     return value
 
 
@@ -1142,7 +1147,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--wait-timeout", type=float, default=600.0, dest="wait_timeout_s")
     run.add_argument("--poll", type=float, default=1.0, dest="poll_s")
-    run.add_argument("--input", default=None, help="initial state as json")
+    run.add_argument("--input", type=json_object, default=None, help="initial state as json")
     run.add_argument("--run-id", default=None, dest="run_id", type=graph_run_id)
     _add_providers(run)
     _add_state_artifacts(run)

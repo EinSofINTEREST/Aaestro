@@ -825,7 +825,9 @@ steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전�
 
 ### `POST /v1/runs/{run_id}/cancel`
 
-지금 진행 중인 [direct 태스크](#direct-요청) 를 취소한다. 본문은 없다 — 보내도 무시된다.
+지금 진행 중인 [direct 태스크](#direct-요청) 를 취소한다. 본문은 없다 — 보내도 무시된다: 내용은
+보지 않고 (중복 키 · 깊은 중첩 · 깨진 JSON 이 취소를 막지 않는다) 1 MiB 본문 상한만 적용된다
+(`413` `VAL_002`).
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
@@ -1773,7 +1775,9 @@ bearer (모르거나 폐기된 신원, enforcer 토큰) 는 라우팅 전에 [�
 거절한다. `agent-build --wait` 은 빌드가 실패하면 로그 꼬리를 출력하고 0 이 아닌 코드로
 끝난다. `agent-invoke` 는 동기 direct 태스크를 보내 태스크 timeout 에 여유를 더한 만큼 기다리고,
 `run_id` · `task_id` · `agent` · `status` · `output` · `usage` · `error` 를 출력하며, 상태가
-`completed` 가 아니면 0 이 아닌 코드로 끝난다. 실행 도중 취소는 못 한다 (run id 가 응답과 함께 온다) —
+`completed` 가 아니면 0 이 아닌 코드로 끝난다. `--input` (여기와 `run`) 은 수가 유한한 JSON 객체여야
+한다 — `NaN` · `Infinity` · 무한으로 넘치는 수 (`1e400`) 는 사용법 오류 (종료 코드 `2`) 이고 아무것도
+보내지 않는다. 실행 도중 취소는 못 한다 (run id 가 응답과 함께 온다) —
 취소하려면 `stream` 으로 보낸다. `stream` 은 응답 헤더 `x-aaestro-run` 으로 id 를 먼저 주고, 그 id 로
 `POST /v1/runs/{run_id}/cancel` 을 부른다.
 

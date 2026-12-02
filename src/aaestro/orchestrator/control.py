@@ -12,6 +12,7 @@ Resume 은 다르다: 이어갈 state 가 구동 프로세스의 핸들에 있�
 from __future__ import annotations
 
 import hmac
+import inspect
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
@@ -25,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from aaestro.body_limit import read_capped
 from aaestro.core.agent import (
     DIRECT_RUN_PREFIX,
     MAX_STEER_BY_CHARS,
@@ -45,14 +47,14 @@ from aaestro.http_auth import (
 )
 from aaestro.http_errors import request_validation_error, status_for, unroutable_problem
 from aaestro.materials import Materials
+from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, then_guard
 from aaestro.orchestrator.bodies import parsed as _parsed
-from aaestro.orchestrator.bodies import then_guard
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 
     from starlette.types import Receive, Scope, Send
 
@@ -79,11 +81,33 @@ RUN_HEADER = "x-aaestro-run"
 """direct 스트림이 본문보다 먼저 알리는 run id — steer 는 이 id 로 간다."""
 TASK_HEADER = "x-aaestro-task"
 
+CANCEL_ROUTE = "/v1/runs/{run_id}/cancel"
+"""본문을 읽지 않는 라우트 — 본문 가드의 JSON 검사 (중복 키 · 중첩) 를 건너뛴다 (#750)."""
+
 DEFAULT_STEERED_BY = "operator"
 """steer 본문이 ``by`` 를 생략했을 때의 감사 이름 — control plane 토큰은 사람을 가르지 않는다."""
 
 
 log = structlog.get_logger(__name__)
+
+
+def _guard_except_cancel(admit: Callable[[Request], Any]) -> Callable[[Request], Awaitable[None]]:
+    """자격 → 본문 가드. cancel 은 본문을 읽지 않으므로 상한만 보고 내용은 보지 않는다.
+
+    본문이 무시된다고 문서가 말하는 라우트가 중복 키 · 깊은 중첩으로 400 이 되면 취소가 가지 않는다.
+    """
+    guarded = then_guard(admit)
+
+    async def check(request: Request) -> None:
+        if getattr(request.scope.get("route"), "path", None) != CANCEL_ROUTE:
+            await guarded(request)
+            return
+        outcome = admit(request)
+        if inspect.isawaitable(outcome):
+            await outcome
+        await read_capped(request, DEFAULT_BODY_LIMIT)
+
+    return check
 
 
 def unknown_run(run_id: str) -> AaestroError:
@@ -218,7 +242,9 @@ def create_app(
     # 읽기도 보호한다 — 카탈로그에는 env_allowlist 같은 운영 정보가 있다. 토큰은 본문을 읽기
     # 전에 본다 — `Depends` 는 본문 파싱보다 늦어 깨진 본문이 인증보다 먼저 거절된다 (#462)
     api = APIRouter(
-        route_class=admit_first(then_guard(require_token(token, realm="control plane token")))
+        route_class=admit_first(
+            _guard_except_cancel(require_token(token, realm="control plane token"))
+        )
     )
 
     @app.get(HEALTH_PATH)
@@ -378,7 +404,7 @@ def create_app(
             "status": "queued",
         }
 
-    @api.post("/v1/runs/{run_id}/cancel", status_code=status.HTTP_202_ACCEPTED)
+    @api.post(CANCEL_ROUTE, status_code=status.HTTP_202_ACCEPTED)
     async def cancel_run(run_id: str) -> dict[str, Any]:
         """Ask the replica running a direct task to cancel it.
 

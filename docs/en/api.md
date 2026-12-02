@@ -890,7 +890,8 @@ on the task stream carries it.
 ### `POST /v1/runs/{run_id}/cancel`
 
 Cancels a [direct task](#direct-requests) that is running right now. There is no body — a body
-that is sent is ignored.
+that is sent is ignored: its content is not checked (a repeated key, deep nesting or broken JSON
+does not stop the cancel), only the 1 MiB body limit applies (`413` `VAL_002`).
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \
@@ -1930,7 +1931,9 @@ These commands take `--control-url` and `--control-token` (or `AAESTRO_CONTROL_T
 symbolic links. `agent-build --wait` exits non-zero when the build fails and prints the log
 tail. `agent-invoke` sends a synchronous direct task, waits for the task timeout plus a margin,
 prints `run_id`, `task_id`, `agent`, `status`, `output`, `usage` and `error`, and exits non-zero
-unless the status is `completed`. It cannot cancel the task mid-flight (the run id arrives with
+unless the status is `completed`. `--input` (here and on `run`) must be a JSON object whose
+numbers are finite — `NaN`, `Infinity` and numbers that overflow to infinity (`1e400`) are a usage
+error (exit `2`) and nothing is sent. It cannot cancel the task mid-flight (the run id arrives with
 the answer) — to cancel, send the task with `stream`, which gives the id first in the
 `x-aaestro-run` response header, and use `POST /v1/runs/{run_id}/cancel`.
 

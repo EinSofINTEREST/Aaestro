@@ -989,3 +989,39 @@ async def test_a_cancel_the_replica_cannot_take_passes_its_error_through(agent_k
     assert (response.status_code, response.json()["error"]["code"]) == expected
     assert [entry["error_code"] for entry in cancel_refusals(logs)] == [expected[1]]
     assert still_tracked  # 실패한 취소는 표를 건드리지 않는다
+
+
+@pytest.mark.parametrize(
+    "body",
+    [b'{"a": 1, "a": 2}', b"[" * 100_000 + b"]" * 100_000, b"{broken", b"\xff\xfe"],
+    ids=["duplicate-key", "deep-nesting", "broken-json", "broken-utf8"],
+)
+async def test_the_cancel_route_ignores_its_body_content(body):
+    """본문은 무시된다 — JSON 내용 검사가 취소를 막지 않는다."""
+    agent = Agent(hold_invoke=True)
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        invoking = asyncio.create_task(api.post("/v1/agents/planner/invoke", json={"input": {}}))
+        await until(agent.invoking.is_set)
+        [run_id] = dispatcher.inflight
+        cancelled = await api.post(f"/v1/runs/{run_id}/cancel", content=body)
+        invoked = await asyncio.wait_for(invoking, 5)
+
+    assert cancelled.status_code == 202
+    assert invoked.json()["status"] == "canceled"
+
+
+async def test_the_cancel_route_keeps_the_body_limit_and_the_token(agent, dispatcher):
+    from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT
+
+    app = create_app(InMemoryRunStore(), token=CONTROL, direct=dispatcher)
+    path = f"/v1/runs/{DIRECT_RUN_PREFIX}never/cancel"
+    async with api_for(app) as api:
+        unauthenticated = await api.post(path, content=b'{"a": 1, "a": 2}')
+    async with api_for(app, CONTROL) as api:
+        oversized = await api.post(path, content=b" " * (DEFAULT_BODY_LIMIT + 1))
+
+    assert unauthenticated.status_code == 401
+    assert (oversized.status_code, oversized.json()["error"]["code"]) == (413, "VAL_002")
+    assert agent.bodies("/v1/cancel/") == []
