@@ -219,7 +219,7 @@ spec:
    `env_allowlist` 전부 manifest 스키마의 정식 필드다 (03 의 예시가 곧 스키마 계약)
 8. **Decision Declaration**: `spec.decision` 은 선택이다. 있으면 `provider` 와 `sets` 가 필수이고,
    `recall_filter` / `input_screen` / `tool_gates` 의 질문은 `sets` 의 alias 로 해석돼야 한다
-   (배포 검증 `MOD_001`). 질문 종류도 맞아야 한다 — 세 쓰임 모두 `predicate` (`MOD_003`).
+   (배포 검증 `MOD_001`). 질문 종류도 맞아야 한다 — 세 쓰임 모두 `predicate` (`MOD_003`). 질문의 state 조각은 쓰임이 채우는 슬롯과 같아야 한다 — 회상 필터 `task` · `memory`, 입력 판별 `text` (`MOD_004`, 04 Decisionset Rules 5).
    `provider` 는 설정 `decision.providers` 의 이름이어야 하고 (없으면 `VAL_002` — 모델 provider 와 같은 결),
    프록시를 쓰면 그 provider 에 프록시의 실제 결정 upstream 이 있어야 하고 (`VAL_002`, 조회 실패는 `NET_001` / `NET_002`),
    프록시가 없으면 거절 대신 경고하며 원래 경로로 돈다 (#713),
@@ -388,7 +388,7 @@ Runtime layer →  env_allowlist 각 키를 local > group > global 순으로 해
 3. **Ready**: health check 주기 실행 (기본 10s 간격, 3회 연속 실패 시 Unhealthy)
 4. **Drain**: 새 태스크 수락 중지 → 진행 중 태스크 완료 대기 (기본 30s) → 종료
 5. **Stop**: SIGTERM → 30s grace → SIGKILL. `shutdown()` 에서 MCP/A2A 세션 정리
-   제거에 실패한 레플리카는 Stopped 로 목록에 남아 A2A 포트 · 토큰을 쥐고 라우팅에서 빠진다 — 다음 정지가 같은 handle 로 다시 지운다 (#623). 취소된 기동의 정리가 제거에 실패한 컨테이너도 같다 — 엔진이 launcher 에 넘기고, launcher 가 quota 에 센 채 그 에이전트의 다음 정지 · 그 레플리카의 다음 기동이 다시 지운다 (#654). 엔진이 아직 정리 중인 기동은 그 레플리카의 A2A 포트를 쥔 것으로 센다 — 되감기 · 정지가 그 포트를 놓지 않고 정리가 끝날 때 다시 판정한다. 그런 기동이 남은 되감기는 배포를 `failed` 가 아니라 `lost` 로 두어 이름을 쥐게 한다 — 같은 이름의 새 배포는 `RT_010` 이고, 정리가 끝난 뒤 그 배포를 해체해 `stopped` 로 만든 다음 다시 배포한다 (#686). 레플리카 기록 없이 남은 배포 (종료로 끊긴 기동의 `starting`, 기동 · 정리 실패가 겹친 `agents` 없는 `lost`) 의 컨테이너는 재부착이 라벨 `aaestro.deployment` 로 그 배포의 것인지 가려 넘겨받고, 라벨 `aaestro.a2a_port` 의 포트를 예약한다 — 가르지 못하면 넘겨받지 않고 WARN. 해체는 launcher 가 쥔 컨테이너의 재제거 실패도 남은 것으로 보아 배포를 `lost` 로 두고, 라벨 정리가 지운 컨테이너는 launcher 기록에서도 뺀다. 라벨 정리는 다른 배포의 `aaestro.deployment` 를 단 컨테이너를 건드리지 않고 (라벨 없는 옛 컨테이너는 이름으로), 넘겨받은 컨테이너는 실제 한도와 선언 중 큰 쪽으로 세며 그 포트는 컨테이너가 지워질 때 놓는다 (#676)
+   제거에 실패한 레플리카는 Stopped 로 목록에 남아 A2A 포트 · 토큰을 쥐고 라우팅에서 빠진다 — 다음 정지가 같은 handle 로 다시 지운다 (#623). 취소된 기동의 정리가 제거에 실패한 컨테이너도 같다 — 엔진이 launcher 에 넘기고, launcher 가 quota 에 센 채 그 에이전트의 다음 정지 · 그 레플리카의 다음 기동이 다시 지운다 (#654). 엔진이 아직 정리 중인 기동은 그 레플리카의 A2A 포트를 쥔 것으로 센다 — 되감기 · 정지가 그 포트를 놓지 않고 정리가 끝날 때 다시 판정한다. 그런 기동이 남은 되감기는 배포를 `failed` 가 아니라 `lost` 로 두어 이름을 쥐게 한다 — 같은 이름의 새 배포는 `RT_010` 이고, 정리가 끝난 뒤 그 배포를 해체해 `stopped` 로 만든 다음 다시 배포한다 (#686). 레플리카 기록 없이 남은 배포 (종료로 끊긴 기동의 `starting`, 기동 · 정리 실패가 겹친 `agents` 없는 `lost`) 의 컨테이너는 재부착이 라벨 `aaestro.deployment` 로 그 배포의 것인지 가려 넘겨받고, 라벨 `aaestro.a2a_port` 의 포트를 예약한다 — 가르지 못하면 넘겨받지 않고 WARN. 해체는 launcher 가 쥔 컨테이너의 재제거 실패도 남은 것으로 보아 배포를 `lost` 로 두고, 라벨 정리가 지운 컨테이너는 launcher 기록에서도 뺀다. 라벨 정리는 다른 배포의 `aaestro.deployment` 를 단 컨테이너를 건드리지 않고 (라벨 없는 옛 컨테이너는 이름으로), 넘겨받은 컨테이너는 실제 한도와 선언 중 큰 쪽으로 세며 그 포트는 컨테이너가 지워질 때 놓는다 (#676). 사이드카도 `aaestro.deployment` 라벨을 단다 — 기동 · 교체는 이름을 쥔 (기록이 starting · ready · lost 인) 다른 배포의 사이드카를 교체하지 않고 `RT_010` 으로 거절하며, 라벨이나 주인 배포의 기록을 확인하지 못하면 지우지 않고 retryable `RT_001` 이다. 되감기 · 해체의 정리는 거절하지 않는다 — 그런 사이드카 (확인하지 못한 것 포함) 를 남기고, 남긴 것이 있거나 사이드카 목록을 읽지 못했거나 그 에이전트 이름을 다른 배포가 쥐면 (배포 저장소로 지우기 직전에 확인, 확인 실패 포함) 사이드카 네트워크와 프록시 연결도 남긴다 — 빈 네트워크가 다음 기동 · 정지까지 남을 수 있다. 프록시를 뗀 뒤 네트워크 삭제가 실패하면 프록시를 같은 별칭으로 다시 붙인다 (재연결 실패는 WARN). 확인과 삭제 사이에 대체 배포가 서면 그 기동이 retryable `RT_001` 로 실패할 수 있다 (감수한 한계). 끝난 배포 (기록이 없거나 stopped · failed) 의 잔재와 라벨 없는 옛 사이드카는 교체한다. 이름 점유의 마지막 확인과 `starting` 기록은 배포 저장소의 원자적 생성 하나다 — 같은 저장소를 쓰는 control plane 사이에서도 하나만 이긴다 (#794)
 6. **Restart Policy**: Unhealthy 시 exponential backoff 재시작 (1s → 2s → 4s... max 60s),
    10분 내 5회 초과 시 Failed 로 전환하고 알림. 재기동(컨테이너 기동) 자체가 일시 장애
    (`retryable`) 로 실패하면 한 번의 재시작으로 세고 다음 backoff 로 다시 시도한다 — 그 동안
@@ -462,7 +462,7 @@ POST /v1/drain           # graceful drain 개시
    (`RENDER_INPUT_MAX_BYTES`, 약 4 MB, 직렬화 크기) 과 단위가 다르다 (JSON 이스케이프로 최대 6배) —
    노드 입력은 크기 상한이 없는 graph state 에서 오므로 control plane 의 1 MiB (`DEFAULT_BODY_LIMIT`) 보다
    클 수 있다. `body_limit.read_capped` 가 control plane 의 `guard_body` 와 같은 구현이다
-8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽는다. Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
+8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽고, 그 밖의 경로는 비2xx 본문을 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`, 16 KiB) 까지만 읽는다 — 넘으면 복원 없이 `RT_002` 다. 해석할 수 없는 2xx 본문 · 스트림 프레임 (JSON · UTF-8 · 검증 · 깊은 중첩) 도 받은 값을 싣지 않는 비재시도 `RT_002` 이고, 결과를 쓰지 않는 `cancel` · `reload` · `drain` 은 2xx 본문을 해석하지 않는다 (#762). Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
 
 ## Execution Loop (agentd internals)
 

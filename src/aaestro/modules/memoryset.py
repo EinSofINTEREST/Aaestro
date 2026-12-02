@@ -117,13 +117,18 @@ class RetentionSpec(BaseModel):
         return self.ttl_days is not None or self.compaction is not None
 
 
+# Memory Service 검색 요청의 k 상한 — 융합은 space 당 vector k + lexical k 개 후보를 만든다.
+# 정책이 이보다 큰 k 를 선언하면 회상이 서비스에서 거절되므로 로드에서 막는다
+MAX_SEARCH_K = 200
+
+
 class RecallSpec(BaseModel):
     """Auto-recall defaults injected into prompts."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     auto: bool = True
-    k: int = Field(default=6, gt=0)
+    k: int = Field(default=6, gt=0, le=MAX_SEARCH_K)
     min_score: float = Field(default=0.35, ge=0.0, le=1.0)
     budget_tokens: int = Field(default=2000, gt=0)
 

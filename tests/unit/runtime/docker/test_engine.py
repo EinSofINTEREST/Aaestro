@@ -1108,7 +1108,9 @@ def test_a_container_built_from_the_sidecar_kwargs_has_no_hardening_gaps(monkeyp
 
     monkeypatch.setattr(spec_module, "HARDENED_SECURITY_OPT", filled)
     manifest = with_servers(SEARCH)
-    kwargs = sidecar_kwargs("researcher", manifest.spec.mcp.servers[0], {}, "net")
+    kwargs = sidecar_kwargs(
+        "researcher", manifest.spec.mcp.servers[0], {}, "net", deployment="dep-1"
+    )
 
     assert hardening_gaps(inspect_shape(kwargs), kwargs) == []
 
@@ -1128,22 +1130,22 @@ def test_a_container_built_from_the_sidecar_kwargs_has_no_hardening_gaps(monkeyp
 async def test_sidecar_reattach_replaces_a_weakened_sidecar(field, value):
     """사이드카 재부착(`McpSidecars._sound`)도 같은 대조를 거친다 — 배선까지 본다."""
     from aaestro.runtime.sidecars import McpSidecars
-    from tests.unit.runtime.test_sidecars import SEARCH, with_servers
+    from tests.unit.runtime.test_sidecars import DEPLOYMENT, SEARCH, with_servers
 
     docker = FakeDockerClient()
     sidecars = McpSidecars(docker)
     manifest = with_servers(SEARCH)
-    await sidecars.start(manifest, {})
+    await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
     first = docker.find("aaestro-researcher--mcp-search")
     sound = {**inspect_shape(docker.created[-1]), "NetworkMode": None}
 
     docker.hardening_by_id[first] = sound
-    await sidecars.start(manifest, {}, reuse=True)
+    await sidecars.start(manifest, {}, deployment=DEPLOYMENT, reuse=True)
     assert docker.find("aaestro-researcher--mcp-search") == first  # 정상이면 그대로 붙는다
 
     # 약해진 것은 기존 사이드카뿐이다 — 새로 세운 것은 스펙대로 걸린다 (기동 대조, #501)
     docker.hardening_by_id[first] = {**sound, field: value}
-    await sidecars.start(manifest, {}, reuse=True)
+    await sidecars.start(manifest, {}, deployment=DEPLOYMENT, reuse=True)
     assert first in docker.removed
 
 

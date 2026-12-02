@@ -67,7 +67,7 @@ def test_counter_names_end_with_total():
 def test_histogram_names_carry_a_unit():
     histograms = [s.name for s in METRIC_SPECS if s.kind == "histogram"]
 
-    assert all(name.endswith("_seconds") for name in histograms)
+    assert all(name.endswith(("_seconds", "_tokens")) for name in histograms)
 
 
 @pytest.mark.parametrize("spec", METRIC_SPECS, ids=lambda s: s.name)
@@ -153,7 +153,7 @@ def test_metric_contract_snapshot():
         "aaestro_memory_search_duration_seconds": {"kind": "histogram", "labels": ["space"]},
         "aaestro_memory_entries": {"kind": "gauge", "labels": ["space"]},
         "aaestro_memory_index_lag_seconds": {"kind": "gauge", "labels": ["space"]},
-        "aaestro_memory_recall_injected_tokens": {"kind": "gauge", "labels": ["agent"]},
+        "aaestro_memory_recall_injected_tokens": {"kind": "histogram", "labels": ["agent"]},
         "aaestro_memory_recall_filtered_total": {"kind": "counter", "labels": ["agent", "band"]},
         "aaestro_decision_calls_total": {
             "kind": "counter",
@@ -247,6 +247,16 @@ def test_histogram_buckets_cover_task_latency_range():
 
     exposed = generate_latest(metrics.registry).decode()
     assert 'le="300.0"' in exposed
+
+
+def test_recall_tokens_histogram_uses_token_buckets():
+    """토큰 수에 초 단위 버킷을 쓰면 모든 값이 +Inf 로 몰린다."""
+    metrics = Metrics(CollectorRegistry())
+    metrics.histogram("aaestro_memory_recall_injected_tokens").labels(agent="a").observe(0)
+
+    exposed = generate_latest(metrics.registry).decode()
+    assert 'aaestro_memory_recall_injected_tokens_bucket{agent="a",le="0.0"} 1.0' in exposed
+    assert 'le="2500.0"' in exposed
 
 
 def test_wrong_label_set_is_rejected():

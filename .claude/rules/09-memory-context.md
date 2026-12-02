@@ -158,7 +158,7 @@ spec:
 
   recall:                        # 자동 주입 기본값 (에이전트 manifest 로 override 가능)
     auto: true
-    k: 6
+    k: 6                         # 상한 200 (Memory Service 검색 상한) — 넘으면 로드에서 MOD_003
     min_score: 0.35
     budget_tokens: 2000
 ```
@@ -450,7 +450,7 @@ aaestro_memory_operations_total{space, op, status}     # op: append|read|latest|
 aaestro_memory_search_duration_seconds{space}
 aaestro_memory_entries{space}                          # Gauge
 aaestro_memory_index_lag_seconds{space}                # 인덱싱 큐 지연
-aaestro_memory_recall_injected_tokens{agent}           # 프롬프트 주입량 추적
+aaestro_memory_recall_injected_tokens{agent}           # Histogram — 회상을 실행해 성공한 태스크마다 1회 observe (빈 회상은 0), 프롬프트 주입량 추적. auto: false · memory 미선언 · 회상 실패는 관측하지 않아 _count 는 태스크 수가 아니다
 aaestro_memory_recall_filtered_total{agent, band}      # 회상 필터가 본 항목 — act|uncertain|reject
 ```
 

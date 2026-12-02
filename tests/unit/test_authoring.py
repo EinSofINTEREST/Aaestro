@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -13,7 +14,7 @@ from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import AgentManifest
 from aaestro.core.topology import GraphTopology
 from aaestro.core.yamlio import MAX_YAML_BYTES, load_yaml_file
-from aaestro.materials import InMemoryMaterialStore
+from aaestro.materials import InMemoryMaterialStore, Materials, SqliteMaterialStore
 from tests.fixtures.declarations import publish_global_memorysets
 from tests.fixtures.topologies import mission_dict
 
@@ -532,6 +533,53 @@ def test_a_version_bump_carries_its_own_materials(author_with_materials, workspa
 
     assert saved.version == "0.2.0"
     assert author_with_materials.materials.get("alpha", "0.1.0").files == {"src/agent.py": "old"}
+
+
+class _Interleaved(SqliteMaterialStore):
+    """재료 유무를 확인한 직후 다른 프로세스의 저장을 끼워 넣는다 (#798).
+
+    확인과 쓰기가 갈라져 있으면 확인은 "없음" 을 보고 쓰기는 다른 쪽의 재료를 덮는다 —
+    스레드 경합을 기다리지 않고 그 틈을 결정적으로 만든다.
+    """
+
+    rival: Callable[[], object] | None = None
+
+    def get(self, agent: str, version: str) -> Materials | None:
+        found = super().get(agent, version)
+        rival, self.rival = self.rival, None
+        if rival is not None:
+            rival()
+        return found
+
+
+def _racing_authors(workspace: Path, tmp_path: Path) -> tuple[Author, _Interleaved, Author]:
+    path = tmp_path / "materials.db"
+    rival = Author(catalog=Catalog.under(workspace), materials=SqliteMaterialStore(path=path))
+    store = _Interleaved(path=path)
+    return Author(catalog=Catalog.under(workspace), materials=store), store, rival
+
+
+def test_a_racing_save_of_different_materials_loses_with_mod_002(workspace, tmp_path):
+    """같은 파일의 다른 연결이 사이에 넣으면 진 쪽은 덮지 않고 불변성 위반으로 거절된다."""
+    author, store, rival = _racing_authors(workspace, tmp_path)
+    store.rival = lambda: rival.save_materials("alpha", {"src/agent.py": "RIVAL"})
+
+    with pytest.raises(AaestroError) as exc_info:
+        author.save_materials("alpha", {"src/agent.py": "MINE"})
+
+    assert exc_info.value.code == ErrorCode.MOD_002
+    assert store.get("alpha", "0.1.0").files == {"src/agent.py": "RIVAL"}
+
+
+def test_a_racing_save_of_the_same_materials_succeeds_for_both(workspace, tmp_path):
+    """같은 PUT 이 겹친 것은 재시도와 같다 — 둘 다 성공하고 저장된 기록을 받는다."""
+    author, store, rival = _racing_authors(workspace, tmp_path)
+    store.rival = lambda: rival.save_materials("alpha", {"src/agent.py": "SAME"})
+
+    saved = author.save_materials("alpha", {"src/agent.py": "SAME"})
+
+    assert saved.files == {"src/agent.py": "SAME"}
+    assert saved.updated_at == store.get("alpha", "0.1.0").updated_at
 
 
 def test_materials_of_a_deployed_agent_cannot_change(workspace):

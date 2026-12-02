@@ -400,7 +400,8 @@ render rules is tracked by the framework version.
 
 A memoryset pins the policy of a memory space: scope (`run | local | group | global`),
 embedding model (fixed per version), chunking, hybrid search weights, retention/compaction,
-and recall defaults (k, min score, token budget). Attachment location must match the
+and recall defaults (k, min score, token budget). `recall.k` is capped at 200, the Memory
+Service search limit (`MOD_003` above it). Attachment location must match the
 scope: manifest (local), graph (run), `groups/<name>.yaml` (group),
 `groups/global.yaml` (global).
 Deploy validation enforces it (`MOD_003` on a mismatch, `MOD_001` for a group or graph space that
@@ -1019,7 +1020,8 @@ that does not resolve is `MOD_001`, one whose `state` names are not the ones the
 `degraded` while its circuit is open.
 
 Deployment validation (finding `decision`): a question whose alias is not in `sets` or that the
-decisionset does not declare is `MOD_001`; a use whose question is not a `predicate` is `MOD_003`;
+decisionset does not declare is `MOD_001`; a use whose question is not a `predicate` is `MOD_003`; a question whose `state` pieces differ from
+the ones the use fills (`recall_filter`: `task`, `memory`; `input_screen`: `text`) is `MOD_004`;
 a decisionset `locale` missing from the provider's `locales` is `MOD_003`; a provider not in
 `decision.providers` is `VAL_002`. An unresolved set ref is the usual `module_refs` `MOD_001`.
 
