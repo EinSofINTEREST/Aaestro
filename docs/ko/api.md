@@ -661,7 +661,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 ```
 
 `mode` 는 호출자가 아니라 그래프가 정한다. 선택 필드: 아이디를 지정하는 `run_id`, 그래프의
-모드를 단언하는 `mode` (불일치는 `400`).
+모드를 단언하는 `mode` (불일치는 `400`). `direct-` 로 시작하는 `run_id` 는 `400` (`VAL_002`) 이다 —
+runtime 이 [direct 태스크](#direct-요청) 에 발급하는 접두사이고, `aaestro run --run-id` 도 거절한다.
+이 검사 전에 저장된 run 기록은 그대로 둔다.
 
 `degraded` 배포도 run 을 받는다 — 바탕은 `ready` 이고, 요청은 준비된 레플리카로 간다. 준비된
 레플리카가 없는 에이전트의 노드는 `RT_009` 로 실패한다.
@@ -759,7 +761,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 |---|---|
 | `text` | 지시. 필수, 최대 4000자. |
 | `by` | 누가 냈는지 — 감사용. 기본값 `operator`, 출력 가능한 문자 최대 200자. **호출자의 주장**이지 인증된 신원이 아니다 — control plane 토큰은 사람을 가르지 않는다. |
-| `node` | steer 할 노드. 생략하면 지금 실행 중인 노드. |
+| `node` | steer 할 노드. 생략하면 지금 실행 중인 노드. 노드 이름은 식별자 형식 (출력 가능한 문자, 128자 이하, 앞뒤 공백 없음) 이어야 하고 아니면 `400` (`VAL_002`) 이다. |
 
 `202` — 지시는 **접수된 것이지 반영된 것이 아니다**:
 
@@ -793,8 +795,8 @@ run 의 결과를 확인하고, 방향이 중요했다면 다시 제출한다. �
 | `501` | 레거시 모양 ([에러](#에러)) | 이 control plane 이 그 run 을 구동하지 않거나 (위 resume 참고), 에이전트의 실행기가 steer 를 지원하지 않는다 — 구현하지 않은 커스텀 `spec.entrypoint`. `200` 으로 답하는 일은 없다. |
 
 **Direct 태스크.** `direct-` run id ([direct 스트림](#direct-요청) 의 `x-aaestro-run` 헤더) 도
-같은 방법으로 steer 한다. run 저장소를 먼저 본다 — 거기에 기록이 있으면 (그래프 run 제출은 `direct-…`
-같은 호출자 지정 id 도 받는다) 그래프 run 으로 steer 한다. run 기록이 없는 id 만 이 control plane
+같은 방법으로 steer 한다. run 저장소를 먼저 본다 — 거기에 기록이 있으면 (새 제출은 `direct-…` id 를
+거절하지만 그 전에 저장된 기록에는 있을 수 있다) 그래프 run 으로 steer 한다. run 기록이 없는 id 만 이 control plane
 프로세스가 진행 중으로 쥔 direct 태스크에서 찾고, 지시는 그 태스크를 받은 레플리카로 간다.
 응답의 `node` 는 항상 `null` 이다 —
 direct 태스크에는 노드가 없으므로 `node` 를 지정하면 `404` (`NF_001`) 다. 끝났거나 모르는 `direct-`
@@ -805,7 +807,10 @@ run 저장소를 읽지 못하면 `direct-` id 도 direct 표로 넘어가지 �
 
 steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전트가 A2A 로 peer 에게 위임한
 태스크는 여기서 지목할 수 없다 — 위임한 노드를 steer 한다. 거절된 지시도 control plane 이
-누가 시도했는지와 함께 로그에 남긴다 (`run steer refused`). 지시 본문은 로그에 남기지 않는다
+누가 시도했는지와 함께 로그에 남긴다 (`run steer refused`). control plane 은 로그를 남기거나 전달하기 전에
+`by` (에이전트와 같은 규칙) 와 `node` · direct 태스크의 run id (식별자 규칙) 를 본다 — 형식이 틀린 값은
+거기서 `400` (`VAL_002`) 으로 거절되고 (모르는 · 끝난 `direct-` id 의 `404` 와 `501` 보다 먼저), 에이전트에
+닿지 않으며, 그 로그 줄에는 사유만 있고 값은 없다 (`node` · `run_id` 는 `details` 에 필드 이름). 지시 본문은 로그에 남기지 않는다
 (길이만). 태스크 스트림의 `steer` 이벤트에는 실린다.
 
 ### 태스크 스트림의 도구 결과

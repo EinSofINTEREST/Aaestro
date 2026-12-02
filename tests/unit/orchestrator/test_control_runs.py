@@ -150,3 +150,23 @@ async def test_resuming_a_run_that_is_not_halted_is_409(api, store):
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == ErrorCode.GRAPH_006
+
+
+async def test_post_with_a_direct_run_id_is_400_and_nothing_is_submitted(api, runs):
+    """`direct-` 는 runtime 이 direct 태스크에 발급하는 접두사다 — 그래프 run 에 주면 steer 가
+    direct 표로 가고 run space 도 없다 (#763)."""
+    response = await api.post("/v1/runs", json={"deployment_id": "dep-1", "run_id": "direct-abc"})
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.VAL_002
+    assert [e["field"] for e in error["details"]["errors"]] == ["run_id"]
+    assert "direct-abc" not in response.text
+    assert runs.submitted == []
+
+
+async def test_post_with_a_chosen_run_id_still_submits(api, runs):
+    response = await api.post("/v1/runs", json={"deployment_id": "dep-1", "run_id": "run-direct"})
+
+    assert response.status_code == 202
+    assert response.json()["run_id"] == "run-direct"

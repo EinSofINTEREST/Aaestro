@@ -32,11 +32,13 @@ from aaestro.agentd.telemetry import (
 from aaestro.core.agent import (
     DEFAULT_MAX_TURNS,
     DEFAULT_TOOL_TIMEOUT_S,
+    MAX_STEER_BY_CHARS,
     ModelUsage,
     SteerProblem,
     TaskKey,
     TaskRequest,
     TaskResult,
+    steer_issuer_problem,
 )
 from aaestro.core.errors import (
     AaestroError,
@@ -53,7 +55,6 @@ from aaestro.core.events import (
     ToolCallEvent,
     ToolResultEvent,
 )
-from aaestro.core.identifiers import IdentifierProblem, identifier_problem
 from aaestro.core.markers import (
     STEER_HEADER,
     TOOL_RESULT_TRUNCATED,
@@ -114,9 +115,6 @@ MAX_PENDING_STEERS: Final = 8
 
 MAX_STEER_CHARS: Final = 4000
 """steer 한 건의 길이 상한 — 방향을 바꾸는 한마디이지 새 태스크 입력이 아니다."""
-
-MAX_STEER_BY_CHARS: Final = 200
-"""``by`` (감사용 신원) 의 길이 상한 — 로그와 이벤트에 그대로 실린다."""
 
 
 def _model_status(err: BaseException) -> str:
@@ -1429,16 +1427,6 @@ class Executor:
         return paired
 
 
-_ISSUER_PROBLEMS: Final = {
-    IdentifierProblem.NOT_STRING: SteerProblem.ISSUER_MISSING,
-    IdentifierProblem.EMPTY: SteerProblem.ISSUER_MISSING,
-    IdentifierProblem.TOO_LONG: SteerProblem.ISSUER_TOO_LONG,
-    IdentifierProblem.UNPRINTABLE: SteerProblem.ISSUER_NOT_PRINTABLE,
-    IdentifierProblem.SURROUNDING_WHITESPACE: SteerProblem.ISSUER_NOT_PRINTABLE,
-}
-"""식별자 사유 → steer 의 닫힌 거절 문구. ``trimmed=False`` 라 앞뒤 공백 사유는 나오지 않는다."""
-
-
 def _terminal_event(result: TaskResult) -> TaskEvent:
     """기억 · 합류한 결과를 스트림의 종료 이벤트 하나로 바꾼다."""
     if result.error is not None:
@@ -1467,11 +1455,9 @@ def _steer_problem(text: str, by: str, *, waiting: int) -> SteerProblem | None:
         return SteerProblem.TEXT_EMPTY
     if len(text) > MAX_STEER_CHARS:
         return SteerProblem.TEXT_TOO_LONG
-    # 발행자는 로그와 이벤트에 그대로 실린다 — 규칙은 식별자와 하나 (core.identifiers).
-    # 표시용 이름이라 앞뒤 공백은 받는다 ("김 운영자 <ops@example.com>")
-    issuer = identifier_problem(by, max_chars=MAX_STEER_BY_CHARS, trimmed=False)
+    issuer = steer_issuer_problem(by)
     if issuer is not None:
-        return _ISSUER_PROBLEMS[issuer]
+        return issuer
     if waiting >= MAX_PENDING_STEERS:
         return SteerProblem.TOO_MANY_PENDING
     return None
