@@ -875,7 +875,8 @@ no node. A finished or unknown `direct-` id is `404` (`NF_001`) as well, and so 
 started through another control plane instance or before a restart (the table lives in process
 memory). A steer sent before the agent has answered the control plane's stream request (it tracks
 the task before answering) gets the agent's `NF_001` — unlike a cancel it is not held; send it
-again. If the run store cannot be read, a `direct-` id is not handed to the direct table either —
+again only if it got that `NF_001` (a steer that was merely slow may already have been accepted, and
+sending it again would put the instruction in twice). If the run store cannot be read, a `direct-` id is not handed to the direct table either —
 it fails with the store's error (`STOR_003`), because the control plane cannot tell whether it is a
 graph run (fail closed).
 
@@ -930,8 +931,9 @@ while the agent still answers `404`; in that last case the cancel lands only wit
 hold lives as long as the task. A cancel that reaches a task the agent has already finished while
 the control plane is still relaying its last event is held the same way and answered `202`; the task
 keeps its own result (`completed`). If sending a held cancel again fails in another way (timeout,
-connection), the hold is dropped with one `held cancel not delivered` warning and the cancel is not
-applied — send it again. A synchronous `invoke` does not hold: the agent's `404` there is `NF_001`.
+connection), the hold is dropped with one `held cancel not delivered` warning — whether the cancel
+took effect is unknown (the agent may have accepted it before the failure), so judge by the stream's
+final result. A synchronous `invoke` does not hold: the agent's `404` there is `NF_001`.
 
 | Status | Code | When |
 |---|---|---|

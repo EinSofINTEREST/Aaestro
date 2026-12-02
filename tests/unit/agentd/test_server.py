@@ -2005,6 +2005,33 @@ async def test_a_client_gone_at_the_stream_headers_does_not_leak_the_task():
     await until(lambda: not runtime._inflight)
 
 
+class FailsFirstExecutor(FakeExecutor):
+    """첫 단계에서 던지는 스트림 — producer 가 예외로 끝난다."""
+
+    async def stream(self, task):
+        raise RuntimeError("broke at once")
+        yield  # pragma: no cover - async generator 로 만든다
+
+
+async def test_a_stream_that_failed_before_the_headers_finished_is_logged_not_leaked():
+    """본문이 시작되지 않았는데 producer 가 이미 예외로 끝났다 — 거두지 않으면 'never retrieved'."""
+    from starlette.requests import ClientDisconnect
+
+    runtime = AgentRuntime(agent="researcher", executor=FailsFirstExecutor())
+
+    async def gone():
+        await spin(10)  # producer 가 먼저 예외로 끝난다
+        raise OSError("client went away")
+
+    with capture_logs() as logs:
+        with pytest.raises(ClientDisconnect):
+            await stream_with_header_hook(create_app(runtime, token=TOKEN), task_payload(), gone)
+        await spin(5)  # 끝난 태스크의 done 콜백은 다음 루프 턴에 돈다
+
+    failures = [entry for entry in logs if entry["event"] == "executor stream failed while closing"]
+    assert [(f["agent"], f["task_id"]) for f in failures] == [("researcher", "task-0001")]
+
+
 class WaitingCleanupExecutor(FakeExecutor):
     """끊기면 정리에서 한 번 더 기다리는 실행기 — 정리가 끝까지 돌았는지 남긴다."""
 

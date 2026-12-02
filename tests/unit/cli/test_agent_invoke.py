@@ -145,6 +145,22 @@ def test_a_non_finite_number_is_a_usage_error_and_nothing_is_sent(
     assert sent == []
 
 
+@pytest.mark.parametrize("command", [["agent-invoke", "planner"], ["run", "--deployment", "d"]])
+@pytest.mark.parametrize("raw", ['{"q": "\\ud800"}', '{"\\udc00": 1}'])
+def test_a_lone_surrogate_is_a_usage_error_and_nothing_is_sent(command, raw, capsys, monkeypatch):
+    """짝 없는 surrogate 는 UTF-8 로 인코딩되지 않는다 — 요청 직렬화 traceback 전에 막는다."""
+    sent: list[object] = []
+    monkeypatch.setattr("aaestro.cli.control.httpx.request", lambda *a, **k: sent.append(a))
+
+    with pytest.raises(SystemExit) as exited:
+        main([*command, "--input", raw, "--control-url", "http://127.0.0.1:9"])
+
+    assert exited.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage:" in err and "unicode" in err and "Traceback" not in err
+    assert sent == []
+
+
 def test_omitted_options_are_not_sent_and_given_ones_are(url, replica, monkeypatch):
     bodies: list[dict] = []
     real = httpx.request

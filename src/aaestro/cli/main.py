@@ -1000,6 +1000,11 @@ def json_object(raw: str) -> dict[str, Any]:
         json.dumps(value, allow_nan=False)
     except ValueError as err:
         raise argparse.ArgumentTypeError("input must not contain non-finite numbers") from err
+    try:
+        # 짝 없는 surrogate (\ud800) 는 파싱되지만 요청 본문 UTF-8 인코딩에서 traceback 이 된다
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as err:
+        raise argparse.ArgumentTypeError("input must be valid unicode text") from err
     return value
 
 

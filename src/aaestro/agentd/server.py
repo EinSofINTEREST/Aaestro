@@ -698,11 +698,13 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
 
         def unstarted() -> None:
             # 헤더를 보내다 끊겨 본문이 한 번도 돌지 않았다 — 실행을 끊고 결과는 콜백이 거둔다
-            if not started and not producer.done():
-                # 끊기는 중 (/cancel) 이면 다시 걸지 않는다 — 실행기 finally 의 await 가 잘린다
-                if not producer.cancelling():
-                    producer.cancel()
-                producer.add_done_callback(reap)
+            if started:
+                return
+            # 끊기는 중 (/cancel) 이면 다시 걸지 않는다 — 실행기 finally 의 await 가 잘린다
+            if not producer.done() and not producer.cancelling():
+                producer.cancel()
+            # 이미 예외로 끝났어도 거둔다 — 안 읽으면 "never retrieved" 로 샌다
+            producer.add_done_callback(reap)
 
         return _OwnedStream(events(), on_close=unstarted)
 

@@ -690,7 +690,7 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
    - 진행 중 direct 태스크의 추적 (run id → 받은 레플리카) 은 control plane 프로세스 메모리다 — 스트림은
      id 를 헤더로 알리기 **전에** 올리고 응답이 끝날 때 (본문이 시작되지 않은 끊김 포함) 지운다. control plane
      재시작 뒤나 다른 인스턴스에서는 그 id 의 steer · 취소가 `NF_001` 이다. 에이전트가 스트림 요청에 답하기
-     전 (agentd 는 응답 헤더 전에 추적한다 — API Rules 6) 의 steer 는 에이전트의 `NF_001` 그대로다 — 보관하지 않는다 (남은 한계)
+     전 (agentd 는 응답 헤더 전에 추적한다 — API Rules 6) 의 steer 는 에이전트의 `NF_001` 그대로다 — 보관하지 않는다 (남은 한계). 그 `NF_001` 을 받았을 때만 다시 보낸다 (느렸을 뿐인 steer 는 이미 접수됐을 수 있다)
    - 실행 중 취소는 control plane `POST /v1/runs/{run_id}/cancel` (본문 없음, #750) — steer 와 같은 순서로
      run 저장소를 먼저 보고, 기록 없는 `direct-` id 만 그 태스크를 **받은** 레플리카의 `/v1/cancel/{task_id}`
      로 보낸다 (다시 라우팅하지 않는다). 응답은 접수 (`202` `cancel_requested`) 이고 결과는 원래 invoke
@@ -700,7 +700,7 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
      그 자리에서) 다시 보내고 또 404 면 이후 이벤트마다 다시 보낸다 — 그때는 다음 이벤트까지 늦다 (수명은
      태스크와 같다). 이미 끝났지만 마지막 이벤트를 중계 중인 태스크도 보관되고 `202` 다
      (결과는 `completed`). 다시 보내기가 404 가 아닌 이유 (timeout · 연결) 로 실패하면 보관을 버리고 WARN 한 번 —
-     그 취소는 반영되지 않는다. 끝났거나 모르는 id · invoke 에 대한 에이전트의 404 는 `NF_001`, 형식이 틀린 id 는 `VAL_002` (값 없음),
+     취소가 반영됐는지는 알 수 없다 (에이전트가 실패 전에 받아들였을 수 있다 — 스트림의 종료 결과로 판단한다). 끝났거나 모르는 id · invoke 에 대한 에이전트의 404 는 `NF_001`, 형식이 틀린 id 는 `VAL_002` (값 없음),
      그래프 run 은 `501` (drain 으로 멈춘다).
      CLI `aaestro agent-invoke` 는 동기 invoke 만이라 실행 중 취소가 없다 — 취소하려면 stream 으로 보낸다
 2. **템플릿 선택**: `node_id` 가 없으므로 promptset 의 `default` 템플릿 사용
