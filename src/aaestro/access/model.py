@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from enum import StrEnum
 
@@ -17,6 +18,25 @@ ACCESS_CREDENTIAL_ENV = "AAESTRO_ACCESS_CREDENTIAL"  # noqa: S105 — 키 이름
 MAX_CREDENTIAL_CHARS = 512
 """레지스트리가 받는 자격의 최대 길이 (글자 수) — 강제 지점은 넘는 자격을 묻기 전에 거른다 (#775).
 호출자가 고른 값이 레지스트리 왕복 · 400 · WARN 을 만들지 못하게."""
+MAX_TARGET_CHARS = 512
+TARGET_PATTERN = r"^[^\s\x00-\x1f]+$"
+"""판정 대상 (target) 의 형식 — 1..``MAX_TARGET_CHARS`` 자, 유니코드 공백과 C0 제어 문자
+(U+0000–U+001F) 없음. DEL · C1 은 허용한다. 짝 없는 surrogate 는 거절한다 (레지스트리의
+pydantic 이 거절하고, JSON 으로 인코딩되지 않는다).
+레지스트리 요청 모델과 강제 지점이 같은 정의를 쓴다 — 호출자가 고른 host · 도구 이름이
+레지스트리 400 을 만들지 못하게 (#790)."""
+_TARGET_RE = re.compile(TARGET_PATTERN)
+
+
+def target_is_valid(target: str) -> bool:
+    """레지스트리 요청 모델의 ``target`` 과 같은 판정 — 강제 지점이 묻기 전에 거른다 (#790)."""
+    if len(target) > MAX_TARGET_CHARS or _TARGET_RE.fullmatch(target) is None:
+        return False
+    try:
+        target.encode("utf-8")
+    except UnicodeEncodeError:
+        return False
+    return True
 
 
 class ResourceKind(StrEnum):

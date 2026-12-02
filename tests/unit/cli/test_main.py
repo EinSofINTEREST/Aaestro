@@ -497,6 +497,15 @@ def test_run_closes_the_checkpointer_it_opened(workspace, monkeypatch):
     assert closed, "checkpointer 를 만든 곳이 닫지 않으면 커넥션이 샌다"
 
 
+def test_run_refuses_a_direct_run_id_as_a_usage_error():
+    """`direct-` 는 runtime 이 direct 태스크에 발급하는 접두사다 — 제출과 같다 (#763)."""
+    with pytest.raises(SystemExit) as exc_info:
+        build_parser().parse_args(["run", "g.yaml", "--run-id", "direct-abc"])
+
+    assert exc_info.value.code == EXIT_USAGE
+    assert build_parser().parse_args(["run", "g.yaml", "--run-id", "run-1"]).run_id == "run-1"
+
+
 def test_run_parses_agent_addresses():
     args = build_parser().parse_args(
         ["run", "g.yaml", "--agent", "planner=http://a:8080", "--agent", "writer=http://b:8080"]

@@ -10,7 +10,7 @@ import json
 import pytest
 
 from aaestro.access.client import DecisionSource, Verdict
-from aaestro.access.model import MAX_CREDENTIAL_CHARS
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS
 from aaestro.egress.connect import ConnectProxy, EgressMode, is_public
 
 PUBLIC = "93.184.216.34"
@@ -219,6 +219,43 @@ async def test_an_overlong_credential_is_refused_without_asking_the_registry(sch
     assert status == 407 and "proxy-authenticate" in head.lower()
     assert registry.asked == [], "상한을 넘는 자격으로 레지스트리를 불렀다"
     assert opened == []
+
+
+@pytest.mark.parametrize(
+    "host", ["a" * (MAX_TARGET_CHARS + 1), "a" * 600 + ".example.com"], ids=["over", "long"]
+)
+async def test_a_malformed_target_is_refused_without_asking_the_registry(host):
+    """레지스트리가 400 으로 거절할 대상은 묻지 않고 400 — 모르는 자격으로도 같다 (#790)."""
+    registry = Registry()
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            status, body, _, writer = await connect(port, f"{host}:443", "Bearer cred-researcher")
+            writer.close()
+            unknown, _, _, writer = await connect(port, f"{host}:443", "Bearer nobody")
+            writer.close()
+
+    assert status == 400 and unknown == 400
+    assert "VAL_002" in body
+    assert registry.asked == [] and opened == []
+
+
+@pytest.mark.parametrize(
+    ("authority", "why"),
+    [("a" * 508 + ":8443", "host 는 짧아도 포트를 붙인 대상이 넘친다"), (".:443", "빈 대상")],
+    ids=["port-overflow", "empty"],
+)
+async def test_the_target_not_the_host_is_checked_before_the_credential(authority, why):
+    """검사 대상은 판정에 쓰는 ``egress_target`` 이고, 자격 확인 (407) 보다 앞이다 (#790)."""
+    registry = Registry()
+    async with echo_upstream() as upstream:
+        proxy, _ = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            status, body, _, writer = await connect(port, authority)  # 자격 없음
+            writer.close()
+
+    assert status == 400 and "VAL_002" in body, why
+    assert registry.asked == []
 
 
 # --- 사설 주소 --------------------------------------------------------------------------

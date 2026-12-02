@@ -11,11 +11,12 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import IdentifierProblem, identifier_problem
 from aaestro.core.manifest import ModelConfig
 
 if TYPE_CHECKING:
@@ -53,6 +54,31 @@ class SteerProblem(StrEnum):
     ISSUER_TOO_LONG = "steer issuer is too long"
     ISSUER_NOT_PRINTABLE = "steer issuer has control characters"
     TOO_MANY_PENDING = "too many steers are waiting for the next turn boundary"
+
+
+MAX_STEER_BY_CHARS: Final = 200
+"""``by`` (감사용 신원) 의 길이 상한 — 로그와 이벤트에 그대로 실린다."""
+
+_ISSUER_PROBLEMS: Final = {
+    IdentifierProblem.NOT_STRING: SteerProblem.ISSUER_MISSING,
+    IdentifierProblem.EMPTY: SteerProblem.ISSUER_MISSING,
+    IdentifierProblem.TOO_LONG: SteerProblem.ISSUER_TOO_LONG,
+    IdentifierProblem.UNPRINTABLE: SteerProblem.ISSUER_NOT_PRINTABLE,
+    IdentifierProblem.SURROUNDING_WHITESPACE: SteerProblem.ISSUER_NOT_PRINTABLE,
+}
+"""식별자 사유 → steer 의 닫힌 거절 문구. ``trimmed=False`` 라 앞뒤 공백 사유는 나오지 않는다."""
+
+
+def steer_issuer_problem(by: object) -> SteerProblem | None:
+    """Why ``by`` cannot name a steer's issuer, or None when it can.
+
+    steer 발행자 (``by``) 를 받을 수 없는 이유 — 받을 수 있으면 None. 발행자는 로그와 이벤트에
+    그대로 실리므로 규칙은 식별자와 하나다 (core.identifiers). agentd 와 control plane 이 같은
+    함수로 거른다 — control plane 은 감사 로그를 남기기 **전에** 본다 (#763).
+    표시용 이름이라 앞뒤 공백은 받는다 ("김 운영자 <ops@example.com>").
+    """
+    problem = identifier_problem(by, max_chars=MAX_STEER_BY_CHARS, trimmed=False)
+    return None if problem is None else _ISSUER_PROBLEMS[problem]
 
 
 class TaskStatus(StrEnum):
