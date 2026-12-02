@@ -580,12 +580,7 @@ async def test_sdk_refusal_counter_client_disconnect_answers_and_counts_nothing(
     await counter({"type": "http", "method": "POST", "path": "/"}, receive, send)
 
     assert sent == []
-    assert (
-        metrics.registry.get_sample_value(
-            "aaestro_a2a_refusals_total", {"callee": "planner", "reason": "malformed"}
-        )
-        is None
-    )
+    assert _refusals(metrics, "malformed") in (None, 0.0)  # 0 은 미리 노출된 시계열
 
 
 async def test_guard_refusal_is_not_counted_twice(injected):
@@ -602,7 +597,7 @@ async def test_guard_refusal_is_not_counted_twice(injected):
         for family in metrics.registry.collect()
         if family.name == "aaestro_a2a_refusals"
         for sample in family.samples
-        if sample.name.endswith("_total")
+        if sample.name.endswith("_total") and sample.value  # 0 시계열은 센 것이 아니다
     ]
     assert samples == [("unsupported", 1.0)]
 
@@ -777,7 +772,7 @@ async def test_a_body_at_the_limit_reaches_the_sdk(injected):
     await _counter(metrics, downstream)(scope, receive, send)
 
     assert reached == [body]
-    assert _refusals(metrics, "malformed") is None
+    assert _refusals(metrics, "malformed") in (None, 0.0)  # 0 은 미리 노출된 시계열
 
 
 # --- 두 카드의 광고 (#420) --------------------------------------------------------
@@ -914,7 +909,7 @@ async def test_a_refusal_after_admission_is_typed_quiet_and_counted_once(
         for family in metrics.registry.collect()
         if family.name == "aaestro_a2a_refusals"
         for sample in family.samples
-        if sample.name.endswith("_total")
+        if sample.name.endswith("_total") and sample.value  # 0 시계열은 센 것이 아니다
     }
     assert counted == {reason: 1.0}, "한 번만, 그 사유로 센다"
     caller = SdkPeerTransport(agent="researcher", addresses={"planner": "http://planner.test"})
