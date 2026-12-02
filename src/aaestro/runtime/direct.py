@@ -109,6 +109,8 @@ class DirectDispatcher:
         self._streams: set[str] = set()
         # 에이전트가 아직 추적 전이라 보관한 취소 — 태스크 수명 동안만 (release 가 지운다)
         self._held: set[str] = set()
+        # 에이전트가 스트림 요청에 답한 태스크 — 그 뒤 보관한 취소는 바로 다시 보낸다
+        self._opened: set[str] = set()
 
     def track(self, task: DirectTask) -> None:
         """Mark a stream task in flight before its ids are announced.
@@ -119,12 +121,24 @@ class DirectDispatcher:
         self.inflight[task.run_id] = task
         self._streams.add(task.run_id)
 
+    def close_unstarted(self, task: DirectTask) -> None:
+        """Release a stream whose relay never ran, logging its end once.
+
+        응답이 끝날 때 부른다. 중계 생성기가 돌았으면 그쪽이 이미 빼고 종료를 남겼으므로 아무 일도
+        없다 — 남아 있으면 생성기가 시작되지 않은 것이다 (헤더를 보내다 끊김).
+        """
+        if self.inflight.get(task.run_id) is task:
+            self.release(task)
+            # 시작 시각을 들고 있지 않다 — 시작하지 않은 태스크라 경과는 0 으로 남긴다
+            _log_end(task, TaskStatus.CANCELED, ModelUsage(), time.monotonic())
+
     def release(self, task: DirectTask) -> None:
         """Forget a task and its held cancel — idempotent."""
         if self.inflight.get(task.run_id) is task:
             del self.inflight[task.run_id]
             self._streams.discard(task.run_id)
             self._held.discard(task.run_id)
+            self._opened.discard(task.run_id)
 
     def prepare(self, agent: str, task_input: dict[str, Any], config: TaskConfig) -> DirectTask:
         """Issue ids and pick the replica — no I/O.
@@ -193,7 +207,10 @@ class DirectDispatcher:
         status: str = TaskStatus.CANCELED  # 종료 이벤트를 내기 전에 끝나면 소비자가 떠난 것이다
         usage = ModelUsage()
         # ControlClient.stream 은 async generator 다 — 선언 타입이 AsyncIterator 일 뿐이다
-        upstream = cast("AsyncGenerator[TaskEvent, None]", task.client.stream(task.request))
+        upstream = cast(
+            "AsyncGenerator[TaskEvent, None]",
+            task.client.stream(task.request, opened=lambda: self._on_opened(task)),
+        )
         self.track(task)
         try:
             terminal: DoneEvent | ErrorEvent | None = None
@@ -207,9 +224,8 @@ class DirectDispatcher:
                             # 종료 이벤트는 하나다 — 그 뒤의 것은 중계하지 않는다 (02 API Rules 6)
                             terminal = event
                             break
-                        if task.run_id in self._held:
-                            # 이벤트가 왔으니 에이전트가 추적한다 — 보관한 취소를 다시 보낸다
-                            await self._resend_cancel(task)
+                        # 응답을 연 뒤에 보관된 취소 (그 사이 에이전트가 404 로 답했다) — 다시
+                        await self._resend_held(task)
                         yield event.model_copy(update={"task_id": task.task_id})
             except AaestroError as err:
                 # 깨진 프레임 · 모르는 이벤트도 여기다 — ControlClient 가 RT_002 로 바꿔 온다
@@ -249,11 +265,10 @@ class DirectDispatcher:
         try:
             await task.client.cancel(task.task_id)
         except AaestroError as err:
+            # invoke 는 보관하지 않는다. 기다리는 사이 스트림이 끝났으면 release 가 _streams 에서
+            # 뺐다 — 보관할 태스크가 없으므로 NF_001 그대로
             if err.code != ErrorCode.NF_001 or run_id not in self._streams:
                 raise
-            if self.inflight.get(run_id) is not task:
-                # 기다리는 사이 끝났다 — 보관할 태스크가 없다
-                raise _not_in_flight(run_id) from err
             self._held.add(run_id)
             log.info(
                 "cancel held until the agent tracks the task",
@@ -262,17 +277,34 @@ class DirectDispatcher:
                 run_id=run_id,
                 task_id=task.task_id,
             )
-            return DirectCancelReceipt(task_id=task.task_id, agent=task.agent, held=True)
+            if run_id in self._opened:
+                # 404 를 기다리는 사이 에이전트가 스트림에 답했다 (응답 직후 재전송은 이미 지났다) —
+                # 다음 이벤트를 기다리지 않고 지금 다시 보낸다
+                await self._resend_held(task)
+            held = run_id in self._held
+            return DirectCancelReceipt(task_id=task.task_id, agent=task.agent, held=held)
+        _log_forwarded(task)
         return DirectCancelReceipt(task_id=task.task_id, agent=task.agent, held=False)
 
-    async def _resend_cancel(self, task: DirectTask) -> None:
-        """보관한 취소를 다시 보낸다 — 닿으면 표식을 지우고, 또 ``NF_001`` 이면 남긴다.
+    async def _on_opened(self, task: DirectTask) -> None:
+        """에이전트가 스트림 요청에 답했다 — 표시하고, 보관한 취소가 있으면 다시 보낸다."""
+        self._opened.add(task.run_id)
+        await self._resend_held(task)
 
-        그 밖의 실패도 표식을 남긴다 (다음 이벤트에 다시) — 중계는 멈추지 않는다.
+    async def _resend_held(self, task: DirectTask) -> None:
+        """보관한 취소가 있으면 다시 보낸다 — 업스트림 응답을 연 직후와 이벤트마다.
+
+        닿으면 표식을 지운다. 또 ``NF_001`` 이면 남긴다 (다음 이벤트에 다시). 그 밖의 실패
+        (timeout · 연결) 는 표식을 버리고 WARN 한 번 — 이벤트마다 취소 상한만큼 중계를 막지 않게.
         """
+        if task.run_id not in self._held:
+            return
         try:
             await task.client.cancel(task.task_id)
         except AaestroError as err:
+            if err.code == ErrorCode.NF_001:
+                return
+            self._held.discard(task.run_id)
             log.warning(
                 "held cancel not delivered",
                 agent=task.agent,
@@ -283,13 +315,7 @@ class DirectDispatcher:
             )
             return
         self._held.discard(task.run_id)
-        log.info(
-            "cancel forwarded to agent",
-            agent=task.agent,
-            graph=DIRECT_GRAPH,
-            run_id=task.run_id,
-            task_id=task.task_id,
-        )
+        _log_forwarded(task)
 
     async def steer(self, run_id: str, text: str, *, by: str) -> DirectSteerReceipt:
         """Forward an operator instruction to a direct task in flight.
@@ -317,6 +343,16 @@ class DirectDispatcher:
             supported=supported,
         )
         return DirectSteerReceipt(task_id=task.task_id, agent=task.agent, supported=supported)
+
+
+def _log_forwarded(task: DirectTask) -> None:
+    log.info(
+        "cancel forwarded to agent",
+        agent=task.agent,
+        graph=DIRECT_GRAPH,
+        run_id=task.run_id,
+        task_id=task.task_id,
+    )
 
 
 def _not_in_flight(run_id: str) -> AaestroError:

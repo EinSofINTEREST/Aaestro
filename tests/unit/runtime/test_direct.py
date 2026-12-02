@@ -43,8 +43,10 @@ class Replica:
             usage=ModelUsage(input_tokens=3, output_tokens=5),
         )
 
-    async def stream(self, task):
+    async def stream(self, task, *, opened=None):
         self.tasks.append(task)
+        if opened is not None:
+            await opened()
         try:
             yield TokenEvent(task_id="agent-chose-this", text="hi")
             self.started.set()
@@ -270,3 +272,140 @@ async def test_a_value_error_of_our_own_is_not_blamed_on_the_agent():
         await dispatcher.invoke(task)
 
     assert dispatcher.inflight == {}
+
+
+# --- 보관한 취소 (#750) -----------------------------------------------------------------
+
+
+def not_tracked() -> AaestroError:
+    return AaestroError(category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="nf")
+
+
+class LateReplica(Replica):
+    """취소에 스크립트된 답을 차례로 낸다 (``None`` 은 성공) — 정해진 수의 이벤트 뒤 끝난다."""
+
+    def __init__(self, answers: list[AaestroError | None], events: int = 3) -> None:
+        super().__init__()
+        self.answers = answers
+        self.cancels = 0
+        self.events = events
+        self.answering = asyncio.Event()  # 있으면 취소 답을 이것이 열릴 때까지 늦춘다
+        self.answering.set()
+        self.asked = asyncio.Event()
+
+    async def cancel(self, task_id):
+        self.cancels += 1
+        self.asked.set()
+        await self.answering.wait()
+        answer = self.answers.pop(0) if self.answers else None
+        if answer is not None:
+            raise answer
+
+    async def stream(self, task, *, opened=None):
+        self.tasks.append(task)
+        if opened is not None:
+            await opened()
+        for _ in range(self.events):
+            yield TokenEvent(task_id="x", text="t")
+        yield DoneEvent(task_id="x")
+
+
+async def test_a_held_cancel_and_the_stream_mark_are_gone_once_the_task_ends():
+    replica = LateReplica([not_tracked()])
+    dispatcher = DirectDispatcher(RoundRobin(planner=[replica]))
+    task = dispatcher.prepare("planner", {}, TaskConfig())
+    dispatcher.track(task)
+
+    assert (await dispatcher.cancel(task.run_id)).held
+    [event async for event in dispatcher.stream(task)]
+
+    assert dispatcher.inflight == {}
+    assert dispatcher._held == set() and dispatcher._streams == set()
+
+
+async def test_a_stream_that_ends_while_the_agent_answers_404_is_nf_001_and_holds_nothing():
+    replica = LateReplica([not_tracked()])
+    replica.answering.clear()
+    dispatcher = DirectDispatcher(RoundRobin(planner=[replica]))
+    task = dispatcher.prepare("planner", {}, TaskConfig())
+    dispatcher.track(task)
+
+    cancelling = asyncio.create_task(dispatcher.cancel(task.run_id))
+    await reached(replica.asked, cancelling)
+    dispatcher.release(task)  # 기다리는 사이 스트림이 끝났다
+    replica.answering.set()
+
+    with pytest.raises(AaestroError) as exc_info:
+        await cancelling
+    assert exc_info.value.code == ErrorCode.NF_001
+    assert dispatcher._held == set()
+
+
+async def test_a_delivered_held_cancel_is_not_sent_again_on_later_events():
+    # 처음 404 (보관) → 응답을 연 직후 404 → 첫 이벤트에 성공 → 그 뒤 이벤트 둘에는 보내지 않는다
+    replica = LateReplica([not_tracked(), not_tracked(), None], events=4)
+    dispatcher = DirectDispatcher(RoundRobin(planner=[replica]))
+    task = dispatcher.prepare("planner", {}, TaskConfig())
+    dispatcher.track(task)
+
+    await dispatcher.cancel(task.run_id)
+    dispatcher._held.discard(task.run_id)  # 열기 전 보관은 업스트림을 열지 않는다 — 연 뒤를 보려고
+    stream = dispatcher.stream(task)
+    first = await anext(stream)  # 업스트림을 열었다 (표식 없음)
+    dispatcher._held.add(task.run_id)  # 연 뒤 보관된 취소 — 다음 이벤트부터 다시 보낸다
+    rest = [event async for event in stream]
+
+    assert isinstance(first, TokenEvent) and isinstance(rest[-1], DoneEvent)
+    assert replica.cancels == 3  # 첫 cancel + 404 하나 + 성공 하나 — 남은 이벤트에는 없다
+
+
+async def test_a_held_cancel_that_fails_otherwise_is_dropped_with_one_warning():
+    timeout = AaestroError(
+        category=ErrorCategory.TIMEOUT, code=ErrorCode.NET_002, message="slow", retryable=True
+    )
+    replica = LateReplica([not_tracked(), timeout], events=3)
+    dispatcher = DirectDispatcher(RoundRobin(planner=[replica]))
+    task = dispatcher.prepare("planner", {}, TaskConfig())
+    dispatcher.track(task)
+
+    await dispatcher.cancel(task.run_id)
+    dispatcher._held.discard(task.run_id)
+    stream = dispatcher.stream(task)
+    await anext(stream)
+    dispatcher._held.add(task.run_id)
+    with capture_logs() as logs:
+        [event async for event in stream]
+
+    assert replica.cancels == 2  # timeout 뒤에는 다시 보내지 않는다
+    assert [e["error_code"] for e in logs if e["event"] == "held cancel not delivered"] == [
+        "NET_002"
+    ]
+
+
+async def test_release_does_not_drop_another_task_with_the_same_run_id():
+    from dataclasses import replace
+
+    dispatcher = DirectDispatcher(RoundRobin(planner=[Replica()]))
+    task = dispatcher.prepare("planner", {}, TaskConfig())
+    dispatcher.track(task)
+
+    dispatcher.release(replace(task))  # 같은 run id 의 다른 태스크 객체
+
+    assert dispatcher.inflight == {task.run_id: task}
+
+
+async def test_a_cancel_held_after_the_agent_answered_the_stream_is_resent_at_once():
+    """에이전트가 취소를 스트림 요청보다 먼저 처리해 404 — 그 사이 스트림 응답이 와서 응답 직후
+    재전송은 이미 지났다. 다음 이벤트를 기다리지 않고 그 자리에서 다시 보낸다."""
+    replica = LateReplica([not_tracked(), None], events=3)
+    dispatcher = DirectDispatcher(RoundRobin(planner=[replica]))
+    task = dispatcher.prepare("planner", {}, TaskConfig())
+    dispatcher.track(task)
+    stream = dispatcher.stream(task)
+    await anext(stream)  # 응답이 왔다 — 보관한 취소가 없어 다시 보낼 것도 없었다
+
+    receipt = await dispatcher.cancel(task.run_id)
+
+    assert replica.cancels == 2 and not receipt.held
+    assert dispatcher._held == set()
+    await stream.aclose()

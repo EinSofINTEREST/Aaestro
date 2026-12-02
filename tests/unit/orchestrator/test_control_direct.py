@@ -1153,3 +1153,67 @@ async def test_a_client_gone_before_the_stream_starts_does_not_leak_the_table(ag
 
     assert dispatcher.inflight == {}
     assert agent.bodies("/v1/stream") == []
+
+
+class NotYetTracking(Agent):
+    """스트림 요청을 받고 응답 헤더를 보내기 전에는 태스크를 모르는 (취소에 404) 에이전트.
+
+    단일 턴 태스크다 — 첫 이벤트 바로 뒤에 끝나고, 결과는 본문을 시작할 때 정해진다 (이벤트에
+    다시 보내면 이미 늦다).
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.requested = asyncio.Event()
+        self.respond = asyncio.Event()
+        self.tracking = False
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/stream":
+            self.requests.append((request.url.path, json.loads(request.content)))
+            self.requested.set()
+            await self.respond.wait()
+            self.tracking = True  # agentd 는 응답 헤더 전에 추적한다
+            return httpx.Response(200, content=self._single_turn())
+        if request.url.path.startswith("/v1/cancel/"):
+            self.cancel_status = 200 if self.tracking else 404
+        return await super().handle(request)
+
+    async def _single_turn(self):
+        status = self._ended()
+        yield frame(TokenEvent(task_id="t", text="hi"))
+        yield frame(DoneEvent(task_id="t", status=status))
+
+
+async def test_a_held_cancel_is_resent_as_soon_as_the_agent_answers_the_stream():
+    agent = NotYetTracking()
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await reached(agent.requested, streaming)
+        [run_id] = dispatcher.inflight
+        held = await api.post(f"/v1/runs/{run_id}/cancel")
+        agent.respond.set()
+        streamed = await asyncio.wait_for(streaming, 5)
+
+    assert held.status_code == 202
+    last = parsed_frames(streamed.text)[-1]
+    assert (last["type"], last["status"]) == ("done", "canceled")
+    assert len(agent.bodies("/v1/cancel/")) == 2  # 404 로 보관 → 응답을 연 직후 다시
+    assert dispatcher.inflight == {}
+
+
+async def test_a_stream_whose_body_never_started_logs_its_end_once(agent, dispatcher):
+    app = create_app(InMemoryRunStore(), direct=dispatcher)
+
+    async def gone(_headers):
+        raise OSError("client went away")
+
+    from starlette.requests import ClientDisconnect
+
+    with capture_logs() as logs, pytest.raises(ClientDisconnect):
+        await stream_by_hand(app, gone)
+
+    ends = [entry for entry in logs if entry["event"] == "direct task completed"]
+    assert [entry["status"] for entry in ends] == ["canceled"]

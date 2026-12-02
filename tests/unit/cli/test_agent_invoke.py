@@ -101,6 +101,23 @@ def test_a_broken_input_is_a_usage_error_without_a_traceback(raw, capsys):
     assert "usage:" in err and "Traceback" not in err
 
 
+DEEP = '{"a":' + "[" * 20000 + "]" * 20000 + "}"
+
+
+@pytest.mark.parametrize("command", [["agent-invoke", "planner"], ["run", "--deployment", "d"]])
+def test_a_deeply_nested_input_is_a_usage_error_and_nothing_is_sent(command, capsys, monkeypatch):
+    sent: list[object] = []
+    monkeypatch.setattr("aaestro.cli.control.httpx.request", lambda *a, **k: sent.append(a))
+
+    with pytest.raises(SystemExit) as exited:
+        main([*command, "--input", DEEP, "--control-url", "http://127.0.0.1:9"])
+
+    assert exited.value.code == 2
+    err = capsys.readouterr().err
+    assert "usage:" in err and "nested too deeply" in err and "Traceback" not in err
+    assert sent == []
+
+
 NON_FINITE = [
     '{"a": NaN}',
     '{"a": Infinity}',

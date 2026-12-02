@@ -1012,7 +1012,7 @@ def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
         return _RelayResponse(
             direct.stream(task),
             headers={RUN_HEADER: task.run_id, TASK_HEADER: task.task_id},
-            release=lambda: direct.release(task),
+            release=lambda: direct.close_unstarted(task),
         )
 
 
@@ -1162,8 +1162,7 @@ async def _cancel_direct(direct: DirectDispatcher | None, run_id: str) -> dict[s
             # 끝났거나 모르는 태스크 — 에이전트 경로를 싣는 클라이언트 문구는 올리지 않는다
             raise _direct_not_in_flight(run_id=run_id) from err
         raise
-    if not receipt.held:
-        log.info("cancel forwarded to agent", agent=receipt.agent, task_id=receipt.task_id, **audit)
+    # 전달 로그 (`cancel forwarded to agent`) 는 디스패처가 실제로 닿았을 때 한 번 남긴다
     return {
         "run_id": run_id,
         "task_id": receipt.task_id,

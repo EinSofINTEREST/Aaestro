@@ -989,6 +989,8 @@ def json_object(raw: str) -> dict[str, Any]:
     """Parse a JSON object argument — a broken one is a usage error, not a traceback."""
     try:
         value = json.loads(raw)
+    except RecursionError as err:
+        raise argparse.ArgumentTypeError("input is nested too deeply") from err
     except ValueError as err:
         raise argparse.ArgumentTypeError("input must be valid json") from err
     if not isinstance(value, dict):

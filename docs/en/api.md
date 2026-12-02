@@ -873,8 +873,8 @@ control plane process has in flight, and the instruction goes to the replica tha
 `node` is always `null` in the answer; naming a `node` is `404` (`NF_001`) because a direct task has
 no node. A finished or unknown `direct-` id is `404` (`NF_001`) as well, and so is a direct task
 started through another control plane instance or before a restart (the table lives in process
-memory). A steer in the short window before the agent tracks a stream task (right after the
-headers, before the first event) gets the agent's `NF_001` — unlike a cancel it is not held; send it
+memory). A steer sent before the agent has answered the control plane's stream request (it tracks
+the task before answering) gets the agent's `NF_001` — unlike a cancel it is not held; send it
 again. If the run store cannot be read, a `direct-` id is not handed to the direct table either —
 it fails with the store's error (`STOR_003`), because the control plane cannot tell whether it is a
 graph run (fail closed).
@@ -915,15 +915,23 @@ the replica that took the task (it is not routed again). The task stays in that 
 `invoke` or `stream` ends; a stream is in the table **before** its id goes out in the headers, and
 leaves it when the response ends, even if the client leaves before the body starts.
 
-A cancel that comes before the agent tracks a stream task (right after the headers, before the
-first event) gets the agent's `404`; the control plane then **holds** the cancel and still answers
-`202`. If the stream has not reached the agent yet, it is not started — the stream ends with one
-`done` event, `status: canceled`. If it has, the cancel is sent again on the next event from the
-agent (and held again on another `404`) until it lands or the task ends. The hold lives as long as
-the task. Limit: if the agent's first event comes late (a long model call with no events), the
-cancel lands that late. A synchronous `invoke` does not hold: the agent's `404` there is `NF_001`. If the run store cannot be read, a `direct-` id is not handed to the
-direct table either — it fails with the store's error (`STOR_003`), because the control plane
-cannot tell whether it is a graph run (fail closed).
+If the run store cannot be read, a `direct-` id is not handed to the direct table either — it fails
+with the store's error (`STOR_003`), because the control plane cannot tell whether it is a graph run
+(fail closed).
+
+The agent tracks a stream task before it answers the stream request (before its response headers),
+so a cancel only misses it while the control plane's stream request has not been answered yet. A
+cancel in that window gets the agent's `404`; the control plane then **holds** the cancel and still
+answers `202`. If the stream request has not been sent yet, it is not sent — the stream ends with one
+`done` event, `status: canceled`. Otherwise the held cancel is sent again as soon as the agent
+answers the stream request — or right away, if that answer came while the cancel was waiting for
+its `404` (the agent handled the cancel before the stream request) — and again on each later event
+while the agent still answers `404`; in that last case the cancel lands only with the next event. The
+hold lives as long as the task. A cancel that reaches a task the agent has already finished while
+the control plane is still relaying its last event is held the same way and answered `202`; the task
+keeps its own result (`completed`). If sending a held cancel again fails in another way (timeout,
+connection), the hold is dropped with one `held cancel not delivered` warning and the cancel is not
+applied — send it again. A synchronous `invoke` does not hold: the agent's `404` there is `NF_001`.
 
 | Status | Code | When |
 |---|---|---|
