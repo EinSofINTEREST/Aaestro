@@ -197,15 +197,23 @@ async def test_a_service_loop_that_dies_counts_as_failed_and_frees_its_slot(drai
     running 인 채 예외로 끝난 run 은 정상 정지 (stopped) 로 세어졌다."""
     runtime = BlockingRuntime()
     owner, metrics, store = submitter(runtime)
-    handle = await owner.start_service(make_service(), {"query": "q"}, run_id="svc", sleep=no_sleep)
+
+    async def crash(_delay: float) -> None:
+        raise RuntimeError("idle wait broke")
+
+    handle = await owner.start_service(
+        make_service(), {"query": "q"}, run_id="svc", is_idle=lambda _state: True, sleep=crash
+    )
     await runtime.entered.wait()
     if draining:
         handle.request_drain()
-    store.broken = True  # 회차를 마친 뒤의 진행 기록이 실패해 루프가 예외로 끝난다
+    # 회차를 마친 뒤의 idle 대기는 iteration 의 try 밖이라 그 예외가 루프를 끝낸다. 진행 기록
+    # 실패는 루프를 끝내지 않고 (#781) — 반납 기록도 실패해 로그로 남는다
+    store.broken = True
 
     with capture_logs() as logs:
         runtime.go.set()
-        with pytest.raises(AaestroError):
+        with pytest.raises(RuntimeError, match="idle wait broke"):
             await owner.services["svc"]
         await asyncio.sleep(0)
 
