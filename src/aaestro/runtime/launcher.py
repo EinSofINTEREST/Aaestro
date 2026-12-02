@@ -205,7 +205,7 @@ class AgentLauncher:
     그래서 레플리카 수명과 떼어 두고, 그 에이전트의 레플리카가 모두 정지로 사라질 때 지운다."""
     _admitted: dict[tuple[str, int], AgentManifest] = field(default_factory=dict, init=False)
     """quota 를 통과했지만 아직 `launched` 에 오르지 않은 기동 — 동시 기동이 서로를 세게 한다."""
-    _settling: dict[asyncio.Task[None], list[AgentManifest]] = field(
+    _settling: dict[asyncio.Future[Any], list[AgentManifest]] = field(
         default_factory=dict, init=False
     )
     """취소된 기동 중 엔진이 정리를 넘겨받은 것 (정리 태스크 → 선언) — 그 컨테이너가 아직 생기거나
@@ -409,7 +409,7 @@ class AgentLauncher:
 
         name = container_name(manifest.name, replica)
 
-        def settled(done: asyncio.Task[None]) -> None:
+        def settled(done: asyncio.Future[Any]) -> None:
             helds = self._settling.pop(done, [])
             # 정리가 제거에 실패했으면 그 컨테이너를 이 자리의 선언으로 넘겨받는다 (#654)
             self._own_orphans(name, replica=replica, manifests=helds)

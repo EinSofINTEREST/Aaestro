@@ -15,6 +15,7 @@ import structlog
 import structlog.testing
 
 from aaestro.core.errors import AaestroError, ErrorCategory
+from aaestro.runtime.docker import engine as engine_module
 from aaestro.runtime.docker.engine import (
     ContainerHandle,
     DockerClient,
@@ -287,8 +288,11 @@ async def test_a_cancelled_start_hands_a_hung_cleanup_to_the_engine():
     assert not docker._cleanups
 
 
-async def test_settling_abandons_a_cleanup_that_never_finishes():
-    """종료는 끝없이 기다리지 않는다 — 상한을 넘긴 정리는 끊고 넘어간다."""
+async def test_settling_stops_waiting_but_the_thread_still_removes_its_container():
+    """종료는 끝없이 기다리지 않는다 — 상한을 넘긴 정리는 추적에 남기고 넘어간다.
+
+    #843 — 스레드는 끊을 수 없다: 끊긴 기동은 스레드가 끝에서 스스로 지운다 (예전에는 남았다).
+    """
     client = GatedClient("create")
     docker = DockerEngine(client=client, cancel_wait_s=0.01)
     starting = asyncio.create_task(docker.start(spec()))
@@ -298,10 +302,13 @@ async def test_settling_abandons_a_cleanup_that_never_finishes():
         starting.cancel()
         await until(starting.done, timeout_s=1.0)
         await docker.settle_cleanups(timeout_s=0.01)
-        assert not docker._cleanups
+        assert docker._cleanups, "아직 도는 기동 스레드를 추적에서 뺐다"
         assert client.removed == []
     finally:
         client.gate.set()
+
+    await until(lambda: not docker._cleanups)
+    assert client.removed == ["container-0001" + "0" * 20]
 
 
 # --- OOM 감지 -----------------------------------------------------------------
@@ -1540,15 +1547,11 @@ async def test_an_abandoned_cleanup_still_retrieves_the_start_failure():
     client = FailingGatedClient("create")
     docker = DockerEngine(client=client, cancel_wait_s=0.01)
     try:
-        before = asyncio.all_tasks()
         starting = asyncio.create_task(docker.start(spec()))
         await until(client.entered.is_set)
-        creating = next(
-            t for t in asyncio.all_tasks() - before - {starting}
-            if t.get_coro().__qualname__.endswith("_create_and_start")
-        )  # fmt: skip
         starting.cancel()
         await until(starting.done, timeout_s=1.0)
+        (creating,) = docker._cleanups  # 넘겨받은 기동 스레드의 실행기 future (#843)
         await docker.settle_cleanups(timeout_s=0.01)
         client.gate.set()
         await until(creating.done, timeout_s=5.0)
@@ -1560,3 +1563,309 @@ async def test_an_abandoned_cleanup_still_retrieves_the_start_failure():
         loop.set_exception_handler(previous)
 
     assert not [c for c in reported if "never retrieved" in str(c.get("message"))]
+
+
+# --- asyncio.run 종료 (#843) ------------------------------------------------------
+# 루프 종료는 남은 Task 를 일괄 취소한다 — pytest-asyncio 루프 안에서는 만들 수 없어 동기 테스트에서
+# asyncio.run 을 따로 돌린다. 문은 스레드 안에서 붙잡고, 모든 대기에 상한을 둔다.
+
+CREATED_ID = "container-0001" + "0" * 20
+
+
+def open_after_executor_shutdown(gate: threading.Event) -> threading.Thread:
+    """루프의 실행기 종료가 시작된 뒤 (태스크 일괄 취소 이후) 문을 연다 — 상한 안에서만."""
+    import time
+
+    loop = asyncio.get_running_loop()
+
+    def watch() -> None:
+        for _ in range(5000):
+            if loop._executor_shutdown_called:  # type: ignore[attr-defined]
+                gate.set()
+                return
+            time.sleep(0.001)
+
+    watcher = threading.Thread(target=watch, daemon=True)
+    watcher.start()
+    return watcher
+
+
+class FailingStartClient(GatedClient):
+    """문이 열리면 기동이 실패하고, 반쯤 만든 컨테이너의 제거도 실패한다."""
+
+    def start(self, container_id: str) -> None:
+        self._hold("start")
+        raise RuntimeError("start failed")
+
+    def remove(self, container_id: str) -> None:
+        raise RuntimeError("daemon said no")
+
+
+@pytest.mark.parametrize("step", ["create", "start"])
+@pytest.mark.parametrize("late", [False, True], ids=["after-cancel", "after-executor-shutdown"])
+def test_loop_shutdown_during_a_start_still_removes_the_container(
+    step: str, late: bool, monkeypatch
+):
+    """#843 — 루프 종료가 기동 태스크를 취소하면 스레드가 만든 컨테이너를 아무도 지우지 않았다."""
+    monkeypatch.setattr(engine_module, "log", structlog.get_logger("test"))
+    client = GatedClient(step)
+    docker = DockerEngine(client=client, cancel_wait_s=0.01)
+    watchers: list[threading.Thread] = []
+
+    async def main() -> None:
+        starting = asyncio.create_task(docker.start(spec()))
+        await until(client.entered.is_set)
+        if late:
+            watchers.append(open_after_executor_shutdown(client.gate))
+        else:
+            starting.add_done_callback(lambda _: client.gate.set())
+        # main 이 끝나면 asyncio.run 이 starting 을 취소한다
+
+    asyncio.run(main())
+
+    assert client.gate.is_set(), "문이 열리지 않았다 — 재현이 성립하지 않는다"
+    assert len(client.created) == 1
+    assert client.removed == [CREATED_ID], "루프 종료가 만든 컨테이너를 남겼다"
+
+
+def test_loop_shutdown_reports_a_half_built_container_it_could_not_remove(monkeypatch):
+    """#843 — 루프 종료 중 기동 실패 + 반쯤 만든 것의 제거 실패면 WARN 과 orphan 이 남는다."""
+    monkeypatch.setattr(engine_module, "log", structlog.get_logger("test"))
+    client = FailingStartClient("start")
+    docker = DockerEngine(client=client, cancel_wait_s=0.01)
+
+    async def main() -> None:
+        starting = asyncio.create_task(docker.start(spec()))
+        await until(client.entered.is_set)
+        open_after_executor_shutdown(client.gate)
+        del starting
+
+    with structlog.testing.capture_logs() as logs:
+        asyncio.run(main())
+
+    assert client.gate.is_set()
+    failed = [e for e in logs if e["event"] == "container removal failed"]
+    assert len(failed) == 1, "끊긴 기동의 제거 실패가 보고되지 않았다"
+    assert failed[0]["container_id"] == CREATED_ID[:12]
+    assert [h.container_id for h in docker.take_orphans(spec().name)] == [CREATED_ID]
+
+
+class GatedRemoveClient(FakeDockerClient):
+    """제거를 스레드 안에서 붙잡는다 — 실패 여부를 고른다."""
+
+    def __init__(self, *, fail: bool) -> None:
+        super().__init__()
+        self.fail = fail
+        self.gate = threading.Event()
+        self.entered = threading.Event()
+        self.finished = threading.Event()
+
+    def remove(self, container_id: str) -> None:
+        self.entered.set()
+        try:
+            assert self.gate.wait(5.0), "gate never opened"
+            if self.fail:
+                raise RuntimeError("daemon said no")
+            super().remove(container_id)
+        finally:
+            self.finished.set()
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["removed", "removal-failed"])
+@pytest.mark.parametrize("mode", ["shutdown", "cancel-then-shutdown"])
+def test_loop_shutdown_during_a_removal_still_reports_its_end(fail: bool, mode: str, monkeypatch):
+    """#843 — 루프 종료가 제거 태스크를 취소하면 on_removed 와 실패 WARN 이 빠졌다."""
+    monkeypatch.setattr(engine_module, "log", structlog.get_logger("test"))
+    client = GatedRemoveClient(fail=fail)
+    docker = DockerEngine(client=client)
+    handle = ContainerHandle(agent="a", container_id="c" * 64, image="img:1", control_port=8080)
+    removed: list[bool] = []
+
+    async def main() -> None:
+        stopping = asyncio.create_task(docker.stop(handle, on_removed=lambda: removed.append(True)))
+        await until(client.entered.is_set)
+        if mode == "cancel-then-shutdown":
+            stopping.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+            assert docker._cleanups, "끊긴 제거를 엔진이 쥐지 않았다"
+        open_after_executor_shutdown(client.gate)
+
+    with structlog.testing.capture_logs() as logs:
+        asyncio.run(main())
+
+    assert client.finished.is_set()
+    failed = [e for e in logs if e["event"] == "container removal failed"]
+    if fail:
+        assert removed == []
+        assert len(failed) == 1, "루프 종료 뒤 끝난 제거의 실패가 보고되지 않았다"
+    else:
+        assert removed == [True], "루프 종료 뒤 끝난 제거가 on_removed 를 부르지 않았다"
+        assert failed == []
+
+
+async def test_a_removal_the_closing_executor_refuses_counts_as_a_failed_removal(monkeypatch):
+    """#843 — 실행기 종료가 시작된 뒤의 제출 거절이 예외로 새지 않고 제거 실패로 남는다."""
+    monkeypatch.setattr(engine_module, "log", structlog.get_logger("test"))
+
+    def refused(*_args, **_kwargs):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(engine_module, "_in_executor", refused)
+    failed: list[bool] = []
+
+    with structlog.testing.capture_logs() as logs:
+        removed = await engine()._discard(
+            "c" * 64, agent="a", image="img:1", on_failed=lambda: failed.append(True)
+        )
+
+    assert removed is False
+    assert failed == [True]
+    assert [e["event"] for e in logs] == ["container removal failed"]
+
+
+async def test_a_start_whose_thread_finished_before_the_hand_off_is_still_removed(monkeypatch):
+    """#843 — 스레드가 finish 를 마쳤는데 결과가 아직 루프에 닿지 않은 창에서 기다리던 쪽이
+    떠나면 스레드는 지우지 않는다 — 루프 쪽이 결과로 지워야 한다 (#654 의 소유자 없는 컨테이너)."""
+    finished, hold = threading.Event(), threading.Event()
+    real_finish = engine_module._StartHandoff.finish
+
+    def finish_then_hold(self) -> bool:
+        abandoned = real_finish(self)
+        finished.set()
+        assert hold.wait(5), "hold never released"
+        return abandoned
+
+    monkeypatch.setattr(engine_module._StartHandoff, "finish", finish_then_hold)
+    client = FakeDockerClient()
+    docker = DockerEngine(client=client, cancel_wait_s=0.01)
+    starting = asyncio.create_task(docker.start(spec()))
+    try:
+        await until(finished.is_set)
+        starting.cancel()
+        await until(starting.done, timeout_s=1.0)
+        assert starting.cancelled()
+        assert client.removed == [], "창 안에서 이미 지웠다 — 재현이 성립하지 않는다"
+    finally:
+        hold.set()
+
+    await until(lambda: not docker._cleanups)
+    assert client.removed == ["container-0001" + "0" * 20], (
+        "끝난 기동의 컨테이너를 아무도 지우지 않았다"
+    )
+
+
+async def test_a_background_removal_the_closing_executor_refuses_counts_as_failed(monkeypatch):
+    """#843 — 기다리지 않는 제거 (`_remove_later`) 의 제출 거절도 WARN 과 on_failed 로 남는다."""
+    monkeypatch.setattr(engine_module, "log", structlog.get_logger("test"))
+
+    def refused(*_args, **_kwargs):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(engine_module, "_in_executor", refused)
+    docker = engine()
+    failed: list[bool] = []
+
+    with structlog.testing.capture_logs() as logs:
+        docker._remove_later(
+            "c" * 64, agent="a", image="img:1", name="n", on_failed=lambda: failed.append(True)
+        )
+
+    assert failed == [True]
+    assert [e["event"] for e in logs] == ["container removal failed"]
+    assert not docker._cleanups
+
+
+class GatedStopClient(FakeDockerClient):
+    """정지를 스레드 안에서 붙잡는다 — 이어지는 제거의 실패 여부를 고른다."""
+
+    def __init__(self, *, fail: bool) -> None:
+        super().__init__()
+        self.fail = fail
+        self.gate = threading.Event()
+        self.entered = threading.Event()
+        self.remove_tried = threading.Event()
+
+    def stop(self, container_id: str, *, timeout_s: float) -> None:
+        self.entered.set()
+        assert self.gate.wait(5.0), "gate never opened"
+        super().stop(container_id, timeout_s=timeout_s)
+
+    def remove(self, container_id: str) -> None:
+        self.remove_tried.set()
+        if self.fail:
+            raise RuntimeError("daemon said no")
+        super().remove(container_id)
+
+
+@pytest.mark.parametrize("fail", [False, True], ids=["removed", "removal-failed"])
+@pytest.mark.parametrize("mode", ["shutdown", "cancel-then-shutdown"])
+def test_loop_shutdown_during_a_stop_still_removes_the_container(
+    fail: bool, mode: str, monkeypatch
+):
+    """#843 — 정지 대기 중 루프 종료가 태스크를 취소하면 제거에 닿지 못해 컨테이너가 남았다."""
+    monkeypatch.setattr(engine_module, "log", structlog.get_logger("test"))
+    client = GatedStopClient(fail=fail)
+    docker = DockerEngine(client=client)
+    handle = ContainerHandle(agent="a", container_id="c" * 64, image="img:1", control_port=8080)
+    removed: list[bool] = []
+
+    async def main() -> None:
+        stopping = asyncio.create_task(docker.stop(handle, on_removed=lambda: removed.append(True)))
+        await until(client.entered.is_set)
+        if mode == "cancel-then-shutdown":
+            stopping.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await stopping
+            assert docker._cleanups, "끊긴 정지 · 제거를 엔진이 쥐지 않았다"
+        open_after_executor_shutdown(client.gate)
+
+    with structlog.testing.capture_logs() as logs:
+        asyncio.run(main())
+
+    assert client.gate.is_set(), "문이 열리지 않았다 — 재현이 성립하지 않는다"
+    assert client.remove_tried.is_set(), "정지가 끝난 뒤 제거에 닿지 않았다"
+    failed = [e for e in logs if e["event"] == "container removal failed"]
+    if fail:
+        assert removed == []
+        assert len(failed) == 1, "정지 뒤 제거의 실패가 보고되지 않았다"
+    else:
+        assert removed == [True], "정지 뒤 끝난 제거가 on_removed 를 부르지 않았다"
+        assert client.removed == ["c" * 64]
+        assert failed == []
+
+
+DISCARDING = "agent container start cancelled; discarding the container"
+
+
+@pytest.mark.parametrize(
+    ("cancel_wait_s", "cleanup"),
+    [(5.0, "loop"), (0.01, "thread")],
+    ids=["waited-loop-removes", "handed-off-thread-removes"],
+)
+async def test_a_cancelled_start_says_once_who_discards_its_container(
+    cancel_wait_s: float, cleanup: str, monkeypatch
+):
+    """#843 — 버린 기동의 WARN 은 지우는 쪽 (루프 · 스레드) 에서 정확히 한 번 남는다."""
+    monkeypatch.setattr(engine_module, "log", structlog.get_logger("test"))
+    client = GatedClient("create")
+    docker = DockerEngine(client=client, cancel_wait_s=cancel_wait_s)
+
+    with structlog.testing.capture_logs() as logs:
+        starting = asyncio.create_task(docker.start(spec()))
+        try:
+            await until(client.entered.is_set)
+            starting.cancel()
+            if cleanup == "thread":
+                await until(starting.done, timeout_s=1.0)  # 넘긴 뒤에 스레드를 푼다
+            else:
+                await asyncio.sleep(0)  # 취소가 엔진의 기다림에 닿게 한다
+        finally:
+            client.gate.set()
+        await until(starting.done)
+        await until(lambda: not docker._cleanups)
+
+    assert client.removed == [CREATED_ID]
+    discarding = [e for e in logs if e["event"] == DISCARDING]
+    assert [e["cleanup"] for e in discarding] == [cleanup]
+    assert discarding[0]["container_id"] == CREATED_ID[:12]
