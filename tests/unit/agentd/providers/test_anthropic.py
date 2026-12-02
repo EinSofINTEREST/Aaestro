@@ -677,3 +677,32 @@ async def test_provider_blocks_are_sent_back_untouched_and_unshared():
     assert not hasattr(sdk_block, "cache_control")
     for request in provider.client.messages.requests:
         assert breakpoints(request) == [("system", 0), ("messages", 4)]
+
+
+async def test_a_lone_surrogate_in_the_conversation_is_val_002_not_a_provider_failure():
+    """실제 SDK 직렬화에서 터지는 UnicodeEncodeError 가 새지 않는다 (#858) — VAL_002, 값 없음."""
+    import httpx2
+
+    def unreachable(request):
+        raise AssertionError("must not be sent")
+
+    client = anthropic.AsyncAnthropic(
+        api_key="k",
+        base_url="http://egress",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(unreachable)),
+    )
+    provider = AnthropicModel(
+        config=ModelConfig(provider="anthropic", name=MODEL), agent="researcher", client=client
+    )
+
+    with pytest.raises(AaestroError) as caught:
+        await provider.run("", [UserTurn(parts=("zzmark\ud800",))], [])
+
+    err = caught.value
+    assert (err.category, err.code, err.retryable) == (
+        ErrorCategory.VALIDATION,
+        ErrorCode.VAL_002,
+        False,
+    )
+    assert "zzmark" not in repr(err.payload()) and err.__cause__ is None

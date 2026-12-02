@@ -868,3 +868,57 @@ async def test_the_longest_allowed_alias_passes_the_entrance(served):
 
     # 입구는 통과 — 선언되지 않은 별칭이라 MEM_001 (400 VAL_002 가 아니다)
     assert response.json()["code"] == "MEM_001", response.text
+
+
+# --- 짝 없는 surrogate 는 문자열 필드마다 입구에서 받은 값 없이 VAL_002 (#858) -----------
+
+_SURROGATE_BODIES = {
+    "search_query": ("search", '{"query": "zzmark\\ud800", "spaces": ["longterm"]}'),
+    "append_content": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "zzmark\\ud800"}}',
+    ),
+    "append_tags": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "tags": ["zzmark\\ud800"]}}',
+    ),
+    "append_supersedes": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "supersedes": "zzmark\\ud800"}}',
+    ),
+    "append_task_id": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "source": {"task_id": "zzmark\\ud800"}}}',
+    ),
+    "latest_entry_id": ("latest", '{"space": "longterm", "entry_id": "zzmark\\ud800"}'),
+}
+
+
+@pytest.mark.parametrize("name", list(_SURROGATE_BODIES))
+async def test_a_lone_surrogate_in_a_text_field_is_refused_as_val_002_without_the_value(
+    served, name
+):
+    from structlog.testing import capture_logs
+
+    access, service, *_ = served
+    op, body = _SURROGATE_BODIES[name]
+    before = len(service.audit_log)
+    with capture_logs() as logs:
+        response = await access.client.post(
+            f"{BASE_URL}/v1/{op}",
+            headers={
+                "authorization": f"Bearer {access.token}",
+                "content-type": "application/json",
+            },
+            content=body,
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "VAL_002"
+    for seen in (response.text, repr(logs), repr(service.audit_log[before:])):
+        assert "zzmark" not in seen
+        assert "ud800" not in seen.lower()
+    assert [e["status"] for e in service.audit_log[before:]] == ["failed"]

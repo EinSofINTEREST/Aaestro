@@ -235,8 +235,11 @@ VAL_002: 필드 형식 오류 / 렌더할 수 없는 태스크 입력 — 너무
          입력이 전송 상한 (`RENDER_INPUT_MAX_BYTES`) 을 넘는 것도 이 코드다 (`details.kind: input`,
          `size_bytes` 는 상한을 넘은 시점까지 쓴 바이트 또는 상한보다 긴 문자열의 글자 수 — 실제 크기의 하한).
          보낼 본문을 JSON 으로 인코딩할 수 없는 것 (짝 없는 surrogate · NaN · JSON 이 아닌 값) 도 이 코드다 —
-         A2A 호출자의 위임 입력 (#812), MCP tool 인자, 결정 provider 요청, runtime 의 Control API 본문
-         (#858, `core.errors.require_encodable`). `details.kind: not_encodable` (+ `field` 등 위치만 — 값은
+         A2A 호출자의 위임 입력 (#812), MCP tool 인자, 결정 provider 요청, runtime 의 Control API 본문,
+         모델 요청 (openai-compat 은 `require_encodable`, anthropic 은 SDK 직렬화의 `UnicodeEncodeError`
+         를 변환 — 모델 fallback · circuit · 재시도를 움직이지 않는다), 임베딩 요청 (`MEM_003` 이 아니다),
+         Memory Service 입구의 문자열 필드 (검색 `query` · 항목 `content` · `latest` 의 `entry_id` — 받은
+         값 없이 400) (#858, `core.errors.require_encodable`). `details.kind: not_encodable` (+ `field` 등 위치만 — 값은
          싣지 않고 원인 체인을 끊는다). 전송 전 거절이라 대상의 circuit breaker (peer · MCP 서버 · 결정
          provider) 가 세지 않고 재시도하지 않는다. MCP 는 tool 실패로 모델에 돌아가고 (02 Loop Rules 8),
          결정 쓰임은 unavailable (`reason="error"`) 로 원래 경로로 간다

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 import structlog
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -85,6 +85,10 @@ class OpenAICompatibleEmbedder:
             return ()
 
         payload = {"model": self.model, "input": list(texts)}
+        # 호출자 입력 탓 (짝 없는 surrogate) 은 endpoint 장애 (MEM_003) 가 아니라 VAL_002 다
+        require_encodable(
+            payload, message="embedding request is not encodable", details={"model": self.model}
+        )
         try:
             response = self._http().post(
                 f"{self.base_url.rstrip('/')}/v1/embeddings",

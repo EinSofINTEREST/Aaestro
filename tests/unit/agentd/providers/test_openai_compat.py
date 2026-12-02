@@ -807,3 +807,24 @@ def test_default_client_bounds_every_request_with_a_timeout():
     timeout = adapter.client.timeout
     assert (timeout.connect, timeout.read) == (5.0, 600.0)
     assert adapter.client.follow_redirects is False
+
+
+# --- 인코딩 불가 입력 (#858) ---------------------------------------------------
+
+
+async def test_a_lone_surrogate_in_the_conversation_is_refused_before_the_transport():
+    """전송 계층의 UnicodeEncodeError 가 새거나 provider 장애로 읽히지 않는다 — VAL_002, 값 없음."""
+    adapter, upstream = model(completion())
+
+    with pytest.raises(AaestroError) as caught:
+        await adapter.run("", [UserTurn(parts=("zzmark\ud800",))], [])
+
+    err = caught.value
+    assert (err.category, err.code, err.retryable) == (
+        ErrorCategory.VALIDATION,
+        ErrorCode.VAL_002,
+        False,
+    )
+    assert err.details["kind"] == "not_encodable"
+    assert "zzmark" not in repr(err.payload()) and err.__cause__ is None
+    assert upstream.seen == []

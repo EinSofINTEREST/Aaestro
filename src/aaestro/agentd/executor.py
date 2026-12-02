@@ -1520,6 +1520,14 @@ def _answered_by(response: ModelResponse, link: ModelLink) -> ModelResponse:
     return replace(response, usage=usage.model_copy(update={"model": model, "provider": provider}))
 
 
+def _encodable(text: str) -> str:
+    """짝 없는 surrogate 를 치환한다 — 도구 출력 하나로 다음 모델 호출의 인코딩이 터지지 않게.
+
+    A2A 응답 (``encode_result``, #792) 과 같은 치환이다.
+    """
+    return text.encode("utf-8", "replace").decode()
+
+
 def _serialize_result(call: ToolCall, result: Any) -> tuple[ToolOutcome, Any, int | None]:
     """도구 결과를 **한 번** 직렬화해 (모델이 읽을 결과, 이벤트에 실을 값) 을 만든다.
 
@@ -1540,9 +1548,10 @@ def _serialize_result(call: ToolCall, result: Any) -> tuple[ToolOutcome, Any, in
     payload = getattr(result, "content", result) if is_wrapper else result
     value: Any
     if isinstance(payload, str):
-        content, value = payload, payload
+        content = _encodable(payload)
+        value = content
     else:
-        content = json.dumps(payload, ensure_ascii=False, default=str)
+        content = _encodable(json.dumps(payload, ensure_ascii=False, default=str))
         value = json.loads(content)
     original_chars: int | None = None
     if len(content) > MAX_TOOL_RESULT_CHARS:
@@ -1631,7 +1640,7 @@ def tool_failure(call: ToolCall, error: AaestroError) -> ToolOutcome:
     if reason:
         body["cause"] = {"type": type(error.__cause__).__name__, "message": _untrusted_text(reason)}
     content = json.dumps({"error": body}, ensure_ascii=False)
-    return ToolOutcome(call_id=call.id, content=defang(content), is_error=True)
+    return ToolOutcome(call_id=call.id, content=defang(_encodable(content)), is_error=True)
 
 
 __all__ = [

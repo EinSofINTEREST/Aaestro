@@ -25,7 +25,7 @@ from aaestro.agentd.executor import (
 )
 from aaestro.agentd.providers.egress_refusal import egress_refusal
 from aaestro.core.agent import ModelUsage
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -146,6 +146,19 @@ class AnthropicModel:
                 if refusal is not None:
                     raise refusal from err
                 raise
+        except UnicodeEncodeError:
+            # SDK 직렬화에서 터진다 — 대화에 돌려보내는 provider 원본 블록이 JSON 이 아닌 객체라
+            # 전송 전 검사 (require_encodable) 를 쓸 수 없다. 입력 탓이라 provider 장애가 아니다
+            raise_detached(
+                AaestroError(
+                    ErrorCategory.VALIDATION,
+                    ErrorCode.VAL_002,
+                    "model request is not encodable",
+                    agent=self.agent,
+                    retryable=False,
+                    details={"kind": "not_encodable"},
+                )
+            )
         except anthropic.RateLimitError as err:
             raise _model_error(
                 ErrorCode.LLM_001,

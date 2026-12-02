@@ -1842,3 +1842,31 @@ async def test_inner_timeout_error_is_internal_001_in_both_paths():
     assert invoked.error.code == "INTERNAL_001"
     assert isinstance(events[-1], ErrorEvent)
     assert events[-1].error.code == "INTERNAL_001"
+
+
+# --- 도구 출력의 짝 없는 surrogate (#858) ----------------------------------------
+
+
+@pytest.mark.parametrize(
+    "result",
+    ["x\ud800y", {"k\ud800": ["x\ud800y"]}, ValueError("x\ud800y")],
+    ids=["text", "json", "failure"],
+)
+async def test_a_lone_surrogate_in_a_tool_output_is_replaced_and_the_task_goes_on(result):
+    """신뢰하지 않는 도구 출력 하나가 다음 모델 호출의 인코딩을 깨 태스크를 끝내지 않는다."""
+    import json
+
+    tools = FakeTools()
+    if isinstance(result, Exception):
+        tools.fail("search", result)
+    else:
+        tools.script("search", result=result)
+    executor, model, _ = make_executor([calls("search"), text("done")], tools)
+
+    outcome = await executor.execute(make_task())
+
+    assert outcome.status is TaskStatus.COMPLETED
+    *_, results = model.requests[1][1]
+    body = results.outcomes[0].content
+    json.dumps(body, ensure_ascii=False).encode()  # 인코딩 가능해야 모델 어댑터가 보낼 수 있다
+    assert "\ud800" not in body

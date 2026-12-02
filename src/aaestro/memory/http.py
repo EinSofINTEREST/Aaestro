@@ -98,12 +98,35 @@ def _alias_shape(value: str) -> str:
 SpaceAlias = Annotated[str, AfterValidator(_alias_shape)]
 
 
+def _encodable(value: str) -> str:
+    """짝 없는 surrogate 가 든 문자열 거절 — 임베더 · 저장소에서 500 이 되지 않게 입구에서 거른다.
+
+    사유에 받은 값을 싣지 않는다 (codec 의 예외 문자열은 문자를 싣는다).
+    """
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        raise ValueError("text is not encodable") from None
+    return value
+
+
+EncodableText = Annotated[str, AfterValidator(_encodable)]
+
+
+def _entry_id_shape(value: str) -> str:
+    """항목 id 가 식별자 규칙 안인지 — 받은 값은 싣지 않는다 (``supersedes`` 와 같은 규칙)."""
+    problem = identifier_problem(value)
+    if problem is not None:
+        raise ValueError(f"identifier is invalid: {problem.value}")
+    return value
+
+
 class SearchRequest(BaseModel):
     """검색 요청."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    query: str
+    query: EncodableText
     spaces: tuple[SpaceAlias, ...] | None = None
     k: int = Field(default=6, ge=1, le=MAX_SEARCH_K)
 
@@ -137,7 +160,7 @@ class LatestRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     space: SpaceAlias
-    entry_id: str
+    entry_id: Annotated[str, AfterValidator(_entry_id_shape)]
 
 
 RECORDED_OPS = frozenset({"append", "read", "latest", "search"})
