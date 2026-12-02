@@ -104,6 +104,9 @@ class Agent:
                 self.gate.set()
             return httpx.Response(self.cancel_status, json={"status": "canceled"})
         if path.startswith("/v1/steer/"):
+            if self.steer_status == 404:
+                # agentd 의 steer 거절 본문 — 코드만 믿는다 (STEER_REFUSALS)
+                return httpx.Response(404, json={"code": "NF_001", "message": "x"})
             return httpx.Response(self.steer_status, json={"status": "queued"})
         return httpx.Response(404)
 
@@ -481,6 +484,25 @@ async def test_a_direct_steer_on_an_executor_without_steer_is_501():
     assert "planner" in response.json()["error"]["message"]
 
 
+async def test_the_agents_own_nf_001_on_a_direct_steer_keeps_its_message_and_ids():
+    """호출자는 에이전트의 NF_001 (느렸을 뿐인 steer) 만 다시 보낸다 — 디스패처의 것과 구분된다."""
+    agent = Agent(steer_status=404)
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(lambda: bool(dispatcher.inflight))
+        [run_id] = dispatcher.inflight
+        response = await api.post(f"/v1/runs/{run_id}/steer", json={"text": "go"})
+        agent.gate.set()
+        await streaming
+
+    assert response.status_code == 404
+    error = response.json()["error"]
+    assert (error["code"], error["message"]) == ("NF_001", "task is not running on the agent")
+    assert error["agent"] == "planner" and error["task_id"]
+
+
 async def test_a_malformed_direct_steer_body_is_val_002(agent, dispatcher):
     async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
         response = await api.post(f"/v1/runs/{DIRECT_RUN_PREFIX}x/steer", json={"txt": "go"})
@@ -815,6 +837,28 @@ async def test_cancelling_a_finished_or_unknown_direct_run_is_nf_001(agent, disp
         error = response.json()["error"]
         assert (error["code"], error["message"]) == ("NF_001", "direct task is not in flight")
     assert agent.bodies("/v1/cancel/") == []
+    assert f"{DIRECT_RUN_PREFIX}never" not in unknown.text
+
+
+async def test_steer_of_an_unknown_direct_run_does_not_echo_run_id_or_node(agent, dispatcher):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post(
+            f"/v1/runs/{DIRECT_RUN_PREFIX}never/steer", json={"text": "go", "node": "nodeZ"}
+        )
+
+    assert response.status_code == 404
+    assert f"{DIRECT_RUN_PREFIX}never" not in response.text and "nodeZ" not in response.text
+
+
+async def test_steer_through_the_dispatcher_of_an_unknown_run_does_not_echo_run_id(
+    agent, dispatcher
+):
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        response = await api.post(f"/v1/runs/{DIRECT_RUN_PREFIX}never/steer", json={"text": "go"})
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NF_001"
+    assert f"{DIRECT_RUN_PREFIX}never" not in response.text
 
 
 async def test_cancel_without_a_direct_dispatcher_is_nf_001():
@@ -1148,11 +1192,12 @@ async def test_a_client_gone_before_the_stream_starts_does_not_leak_the_table(ag
 
     from starlette.requests import ClientDisconnect
 
-    with pytest.raises(ClientDisconnect):
+    with capture_logs() as logs, pytest.raises(ClientDisconnect):
         await stream_by_hand(app, gone)
 
     assert dispatcher.inflight == {}
     assert agent.bodies("/v1/stream") == []
+    assert [e for e in logs if e["log_level"] == "error"] == []  # 끊김은 INTERNAL_001 이 아니다
 
 
 class NotYetTracking(Agent):

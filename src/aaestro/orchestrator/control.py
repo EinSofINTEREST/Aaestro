@@ -25,6 +25,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
 from aaestro.body_limit import read_capped
 from aaestro.core.agent import (
@@ -83,6 +84,7 @@ TASK_HEADER = "x-aaestro-task"
 
 CANCEL_ROUTE = "/v1/runs/{run_id}/cancel"
 """본문을 읽지 않는 라우트 — 본문 가드의 JSON 검사 (중복 키 · 중첩) 를 건너뛴다 (#750)."""
+STEER_ROUTE = "/v1/runs/{run_id}/steer"
 
 DEFAULT_STEERED_BY = "operator"
 """steer 본문이 ``by`` 를 생략했을 때의 감사 이름 — control plane 토큰은 사람을 가르지 않는다."""
@@ -115,8 +117,8 @@ def unknown_run(run_id: str) -> AaestroError:
     return AaestroError(
         category=ErrorCategory.NOT_FOUND,
         code=ErrorCode.NF_001,
-        message=f"unknown run: {run_id}",
-        details={"run_id": run_id},
+        # 경로 run_id 는 호출자 문자열이다 — 값을 싣지 않는다 (02 API Rules 3)
+        message="unknown run",
     )
 
 
@@ -253,12 +255,20 @@ def create_app(
         return {"status": "ok"}
 
     @app.exception_handler(RequestValidationError)
-    async def _on_bad_body(_request: Request, err: RequestValidationError) -> JSONResponse:
+    async def _on_bad_body(request: Request, err: RequestValidationError) -> JSONResponse:
         """본문이 JSON 도 아니거나 라우트 시그니처에 못 미치면 FastAPI 가 여기 오기 전에
         422 를 낸다 — 카탈로그·authoring 이 내는 `VAL_002` 와 같은 모양으로 맞춘다.
         UI 가 한 가지 모양만 다루게 (#242 리뷰)."""
         # bodies.parsed() 도 필수 누락을 VAL_002 로 답한다 — 한 앱 안에서 코드가 갈리지 않게
         problem = request_validation_error(err, distinguish_missing=False)
+        if getattr(request.scope.get("route"), "path", None) == STEER_ROUTE:
+            # JSON 이 아닌 steer 본문은 라우트에 닿기 전에 여기로 온다 — 감사 줄은 남긴다.
+            # 그래프 · run_id 는 기록 없이 호출자 문자열이라 싣지 않는다
+            log.warning(
+                "run steer refused",
+                error_code=str(ErrorCode.VAL_002),
+                reason="request body is not valid json",
+            )
         return JSONResponse(
             status_code=status_for(problem), content={"error": problem.payload().model_dump()}
         )
@@ -287,6 +297,29 @@ def create_app(
         나갔다 — 서버 장애를 클라이언트 잘못으로 보고한 셈이다.
         """
         return _error_response(err)
+
+    @app.exception_handler(Exception)
+    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
+        """예상 못한 예외를 INTERNAL_001 로 — 예외 문자열은 싣지 않는다."""
+        # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만 싣는다. traceback 은 uvicorn
+        route = request.scope.get("route")
+        # 호출자가 먼저 끊은 것은 정상 동작이다 — ERROR · INTERNAL_001 로 세지 않는다
+        if isinstance(err, ClientDisconnect):
+            return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={})
+        log.error(
+            "unhandled exception in control plane",
+            error_code=str(ErrorCode.INTERNAL_001),
+            cause=type(err).__name__,
+            path=getattr(route, "path", None),
+        )
+        return _error_response(
+            AaestroError(
+                category=ErrorCategory.INTERNAL,
+                code=ErrorCode.INTERNAL_001,
+                message="unhandled error in control plane",
+                details={"cause": type(err).__name__},
+            )
+        )
 
     @api.get("/v1/runs")
     async def list_runs(mode: str | None = None) -> list[dict[str, Any]]:
@@ -343,7 +376,7 @@ def create_app(
         handle = await resume(run_id)
         return {"run_id": getattr(handle, "run_id", run_id), "status": "resumed"}
 
-    @api.post("/v1/runs/{run_id}/steer", status_code=status.HTTP_202_ACCEPTED)
+    @api.post(STEER_ROUTE, status_code=status.HTTP_202_ACCEPTED)
     async def steer_run(run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """Queue an operator instruction for the task a run is executing right now.
 
@@ -361,6 +394,8 @@ def create_app(
         if record is None:
             if run_id.startswith(DIRECT_RUN_PREFIX):
                 return await _steer_direct(direct, run_id, body)  # type: ignore[return-value]
+            # 경로 run_id 는 기록 없는 호출자 문자열이다 — 사유만 남기고 값은 싣지 않는다
+            log.warning("run steer refused", error_code=str(ErrorCode.NF_001), reason="unknown run")
             raise unknown_run(run_id)
         request = _steer_request(body, graph=record.graph, run_id=run_id)
         # 거절도 남긴다 — 누가 어느 run 에 넣으려다 왜 막혔는지가 감사의 절반이다. 본문은 길이만
@@ -839,8 +874,14 @@ class RunSubmission(BaseModel):
     def _not_direct(cls, value: str | None) -> str | None:
         # ``direct-`` 는 runtime 이 direct 태스크에 발급하는 접두사다 (02 Direct Request Rules 1) —
         # 그 id 의 steer 는 direct 표로 가고 run space 도 없다 (#763). 사유에 값은 싣지 않는다
-        if value is not None and value.startswith(DIRECT_RUN_PREFIX):
+        if value is None:
+            return value
+        if value.startswith(DIRECT_RUN_PREFIX):
             raise ValueError("run id prefix is reserved for direct tasks")
+        # 호출자가 고른 id 는 로그 · 키로 쓰인다 — 식별자 규칙 (core.identifiers) 을 지킨다
+        problem = identifier_problem(value)
+        if problem is not None:
+            raise ValueError(f"run id is malformed: {problem.value}")
         return value
 
 
@@ -1028,7 +1069,18 @@ def _steer_request(
     """
     if caller_run_id:
         _refuse_malformed_run_id(run_id, operation="steer", event="run steer refused")
-    request = _parsed(body, SteerRequest)
+    try:
+        request = _parsed(body, SteerRequest)
+    except AaestroError as err:
+        # 스키마 위반도 감사 줄을 남긴다 — 받은 본문 값은 싣지 않고 사유만
+        log.warning(
+            "run steer refused",
+            graph=graph,
+            run_id=run_id,
+            error_code=str(err.code),
+            reason="request body failed schema validation",
+        )
+        raise
     issuer = steer_issuer_problem(request.by)
     node = identifier_problem(request.node) if request.node is not None else None
     if issuer is not None:
@@ -1087,13 +1139,13 @@ def _refuse_malformed_run_id(run_id: str, *, operation: str, event: str) -> None
     raise _malformed_identifier("run_id", problem, operation=operation)
 
 
-def _direct_not_in_flight(**details: str) -> AaestroError:
+def _direct_not_in_flight() -> AaestroError:
     """끝났거나 · 모르거나 · 다른 control plane 인스턴스의 direct 태스크."""
     return AaestroError(
         category=ErrorCategory.NOT_FOUND,
         code=ErrorCode.NF_001,
+        # 받은 run id · node 는 반사하지 않는다 — 진행 중 표에 없는 호출자 문자열이다
         message="direct task is not in flight",
-        details=details,
     )
 
 
@@ -1112,9 +1164,7 @@ async def _steer_direct(
     if direct is None or request.node is not None:
         # direct 태스크에는 노드가 없다 — 지정한 노드는 진행 중일 수 없다
         log.warning("run steer refused", error_code=str(ErrorCode.NF_001), **audit)
-        raise _direct_not_in_flight(
-            run_id=run_id, **({"node_id": request.node} if request.node else {})
-        )
+        raise _direct_not_in_flight()
     try:
         receipt = await direct.steer(run_id, request.text, by=request.by)
     except AaestroError as err:
@@ -1148,7 +1198,7 @@ async def _cancel_direct(direct: DirectDispatcher | None, run_id: str) -> dict[s
     audit: dict[str, Any] = {"graph": DIRECT_GRAPH, "run_id": run_id}
     if direct is None:
         log.warning("run cancel refused", error_code=str(ErrorCode.NF_001), **audit)
-        raise _direct_not_in_flight(run_id=run_id)
+        raise _direct_not_in_flight()
     try:
         receipt = await direct.cancel(run_id)
     except AaestroError as err:
@@ -1160,7 +1210,7 @@ async def _cancel_direct(direct: DirectDispatcher | None, run_id: str) -> dict[s
         )
         if err.code == ErrorCode.NF_001:
             # 끝났거나 모르는 태스크 — 에이전트 경로를 싣는 클라이언트 문구는 올리지 않는다
-            raise _direct_not_in_flight(run_id=run_id) from err
+            raise _direct_not_in_flight() from err
         raise
     # 전달 로그 (`cancel forwarded to agent`) 는 디스패처가 실제로 닿았을 때 한 번 남긴다
     return {

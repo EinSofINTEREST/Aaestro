@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.memory.client import HttpMemoryAccess
@@ -794,3 +795,75 @@ async def test_malformed_body_leaves_one_failed_audit_line(served, op, body):
         "aaestro_memory_operations_total", {"space": "undeclared", "op": op, "status": "failed"}
     )
     assert counted == 1.0
+
+
+async def test_an_uncaught_exception_becomes_internal_001_without_its_text(served, monkeypatch):
+    """#831 — 라우트가 던진 날 예외가 예외 문자열과 함께 새지 않는다."""
+    _access, service, _token, _space, indexer, tokens = served
+
+    def boom(*_args, **_kwargs):
+        raise RuntimeError("secret value")
+
+    monkeypatch.setattr(service, "append", boom)
+    secret = next(iter(tokens._tokens))  # noqa: SLF001
+    store = service.store
+    app = create_app(service, Recall(indexes=indexer.indexes, store=store), tokens, indexer=indexer)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+            response = await client.post(
+                "/v1/append",
+                json={"space": "longterm", "entry": {"kind": "fact", "content": "x"}},
+                headers={"Authorization": f"Bearer {secret}"},
+            )
+
+    assert response.status_code == 500
+    error = response.json()
+    assert error["code"] == ErrorCode.INTERNAL_001
+    assert error["category"] == "internal"
+    assert error["details"] == {"cause": "RuntimeError"}
+    assert "secret value" not in response.text
+    (logged,) = [e for e in logs if e["log_level"] == "error"]
+    assert logged["error_code"] == "INTERNAL_001"
+    assert logged["cause"] == "RuntimeError"
+    assert logged["path"] == "/v1/append"
+    assert "secret value" not in str(logs)
+
+
+async def _call_raising(served, error: BaseException, path: str, route: str):
+    """`route` 라는 파라미터 라우트를 앱에 더해 `error` 를 던지게 하고 `path` 로 부른다."""
+    _access, service, _token, _space, indexer, tokens = served
+    secret = next(iter(tokens._tokens))  # noqa: SLF001
+    app = create_app(
+        service, Recall(indexes=indexer.indexes, store=service.store), tokens, indexer=indexer
+    )
+
+    async def boom(item: str):
+        raise error
+
+    app.add_api_route(route, boom, methods=["GET"])
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
+            await client.get(path, headers={"Authorization": f"Bearer {secret}"})
+    return [e for e in logs if e["log_level"] == "error"]
+
+
+async def test_an_uncaught_exception_logs_the_route_template_not_the_actual_path(served):
+    """#831 — 경로에는 호출자 값이 들어가므로 로그에는 라우트 템플릿만 싣는다."""
+    errors = await _call_raising(
+        served, RuntimeError("boom"), "/v1/boom/caller-chosen-value", "/v1/boom/{item}"
+    )
+
+    (logged,) = errors
+    assert logged["path"] == "/v1/boom/{item}"
+    assert "caller-chosen-value" not in str(errors)
+
+
+async def test_a_client_disconnect_is_not_logged_as_an_internal_error(served):
+    """#831 — 호출자가 먼저 끊은 것은 정상 동작이라 ERROR · INTERNAL_001 로 세지 않는다."""
+    from starlette.requests import ClientDisconnect
+
+    errors = await _call_raising(served, ClientDisconnect(), "/v1/boom/x", "/v1/boom/{item}")
+
+    assert errors == []

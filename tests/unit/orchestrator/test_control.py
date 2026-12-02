@@ -10,6 +10,7 @@ from pathlib import Path
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.control import create_app
@@ -389,3 +390,47 @@ async def test_module_listing_reports_broken_versions(store, tmp_path):
 
     assert body["items"] == []
     assert body["problems"] and "ghost" in body["problems"][0]["path"]
+
+
+# --- 예상 못한 예외 (#831) ---------------------------------------------------
+
+
+class ExplodingStore(BrokenStore):
+    @staticmethod
+    def _boom() -> RuntimeError:  # type: ignore[override]
+        return RuntimeError("secret value")
+
+
+async def test_an_uncaught_exception_becomes_internal_001_without_its_text():
+    """#831 — 라우트가 던진 날 예외가 기본 500 본문이나 예외 문자열로 새지 않는다."""
+    app = create_app(ExplodingStore())
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as api:
+            response = await api.get("/v1/runs")
+
+    assert response.status_code == 500
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.INTERNAL_001
+    assert error["category"] == "internal"
+    assert error["details"] == {"cause": "RuntimeError"}
+    assert "secret value" not in response.text
+    (entry,) = [e for e in logs if e["log_level"] == "error"]
+    assert entry["error_code"] == "INTERNAL_001"
+    assert entry["cause"] == "RuntimeError"
+    assert entry["path"] == "/v1/runs"
+    assert "secret value" not in str(logs)
+
+
+async def test_the_uncaught_log_names_the_route_template_not_the_caller_value():
+    """#831 — 경로에는 호출자 값이 들어가므로 로그에는 라우트 템플릿만 남는다."""
+    app = create_app(ExplodingStore())
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as api:
+            response = await api.post("/v1/runs/caller-chosen-id/drain")
+
+    assert response.status_code == 500
+    (entry,) = [e for e in logs if e["log_level"] == "error"]
+    assert entry["path"] == "/v1/runs/{run_id}/drain"
+    assert "caller-chosen-id" not in str(logs)

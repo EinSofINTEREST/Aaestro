@@ -165,6 +165,20 @@ async def test_post_with_a_direct_run_id_is_400_and_nothing_is_submitted(api, ru
     assert runs.submitted == []
 
 
+@pytest.mark.parametrize("run_id", ["run\nx", "", "a" * 129, " run-1"])
+async def test_post_with_a_malformed_run_id_is_400_and_nothing_is_submitted(api, runs, run_id):
+    """호출자가 고른 id 는 로그 · 키로 쓰인다 — 식별자 규칙으로 거절하고 값은 싣지 않는다."""
+    response = await api.post("/v1/runs", json={"deployment_id": "dep-1", "run_id": run_id})
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.VAL_002
+    assert [e["field"] for e in error["details"]["errors"]] == ["run_id"]
+    if run_id.strip():
+        assert run_id not in response.text
+    assert runs.submitted == []
+
+
 async def test_post_with_a_chosen_run_id_still_submits(api, runs):
     response = await api.post("/v1/runs", json={"deployment_id": "dep-1", "run_id": "run-direct"})
 

@@ -222,8 +222,8 @@ class ControlNodeRuntime:
             raise AaestroError(
                 category=ErrorCategory.NOT_FOUND,
                 code=ErrorCode.NF_001,
+                # 지목한 노드 · run id 는 호출자 문자열이다 — 반사하지 않는다
                 message="run has no in-flight task to steer",
-                details={"run_id": run_id, **({"node_id": node} if node else {})},
             )
         if len(running) > 1:
             raise _ambiguous(run_id, running, node=node)

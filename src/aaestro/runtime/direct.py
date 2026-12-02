@@ -261,7 +261,7 @@ class DirectDispatcher:
         """
         task = self.inflight.get(run_id)
         if task is None:
-            raise _not_in_flight(run_id)
+            raise _not_in_flight()
         try:
             await task.client.cancel(task.task_id)
         except AaestroError as err:
@@ -330,7 +330,7 @@ class DirectDispatcher:
         """
         task = self.inflight.get(run_id)
         if task is None:
-            raise _not_in_flight(run_id)
+            raise _not_in_flight()
         supported = await task.client.steer(task.task_id, text, by=by)
         log.info(
             "steer forwarded to agent",
@@ -355,13 +355,13 @@ def _log_forwarded(task: DirectTask) -> None:
     )
 
 
-def _not_in_flight(run_id: str) -> AaestroError:
+def _not_in_flight() -> AaestroError:
     """끝났거나 · 모르거나 · 다른 control plane 인스턴스의 direct 태스크."""
     return AaestroError(
         category=ErrorCategory.NOT_FOUND,
         code=ErrorCode.NF_001,
+        # 호출자가 준 run id 는 반사하지 않는다 (02 API Rules 3)
         message="direct task is not in flight",
-        details={"run_id": run_id},
     )
 
 
