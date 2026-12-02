@@ -26,6 +26,11 @@ METRICS_PORT_ENV: Final = "AAESTRO_METRICS_PORT"
 
 # 태스크 latency 는 p50/p95 관찰이 목적 — 초 단위 지수 버킷
 _DURATION_BUCKETS: Final = (0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 300.0)
+# 회상 주입 토큰 — budget_tokens 기본 2000 근처를 가른다. 출처 표시가 붙어 예산을 조금
+# 넘을 수 있어 2500 · 4000 을 둔다
+# shortcut: 맨 위 버킷이 8000 이라 budget_tokens 에 상한이 없는 만큼 8000 을 넘게 선언한
+# memoryset 이 생기면 버킷을 넓힌다
+_TOKEN_BUCKETS: Final = (0, 100, 250, 500, 1000, 1500, 2000, 2500, 4000, 8000)
 
 
 @dataclass(frozen=True)
@@ -39,6 +44,7 @@ class MetricSpec:
     kind: str
     labels: tuple[str, ...]
     documentation: str
+    buckets: tuple[float, ...] = _DURATION_BUCKETS
 
 
 METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
@@ -188,9 +194,10 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
     ),
     MetricSpec(
         "aaestro_memory_recall_injected_tokens",
-        "gauge",
+        "histogram",
         ("agent",),
-        "Tokens injected into prompts by auto-recall",
+        "Tokens injected into prompts by auto-recall, per task",
+        _TOKEN_BUCKETS,
     ),
     MetricSpec(
         "aaestro_memory_recall_filtered_total",
@@ -264,7 +271,7 @@ class Metrics:
             spec.documentation,
             spec.labels,
             registry=self._registry,
-            buckets=_DURATION_BUCKETS,
+            buckets=spec.buckets,
         )
 
     @property
