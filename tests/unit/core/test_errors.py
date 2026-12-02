@@ -17,6 +17,7 @@ from aaestro.core.errors import (
     ErrorCategory,
     ErrorCode,
     RetryPolicy,
+    require_encodable,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -282,3 +283,36 @@ async def test_breaker_open_error_uses_injected_category_and_code():
     assert exc_info.value.category is ErrorCategory.MCP
     assert exc_info.value.code == "MCP_004"
     assert exc_info.value.details["target"] == "mcp:filesystem"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [{"s": "a\ud800"}, {"n": float("nan")}, {"x": object()}],
+    ids=["lone-surrogate", "nan", "not-json"],
+)
+def test_require_encodable_refuses_what_httpx_cannot_send(value):
+    with pytest.raises(AaestroError) as exc_info:
+        require_encodable(value, message="body is not encodable", details={"field": "body"})
+
+    err = exc_info.value
+    assert (err.code, err.retryable) == (ErrorCode.VAL_002, False)
+    assert err.details == {"field": "body", "kind": "not_encodable"}
+    assert err.__cause__ is None
+    assert err.__context__ is None
+
+
+def test_require_encodable_refuses_nesting_too_deep_for_the_encoder():
+    deep: list[object] = []
+    for _ in range(100_000):
+        deep = [deep]
+
+    with pytest.raises(AaestroError) as exc_info:
+        require_encodable({"d": deep}, message="body is not encodable")
+
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.details == {"kind": "not_encodable"}
+    assert exc_info.value.__context__ is None
+
+
+def test_require_encodable_passes_plain_json():
+    require_encodable({"s": "한글 😀", "n": 1.5, "l": [None, True]}, message="unused")

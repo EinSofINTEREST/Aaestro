@@ -518,6 +518,21 @@ async def test_call_unpaired_surrogate_input_raises_val_002_without_sending():
     assert result.status is TaskStatus.COMPLETED
 
 
+async def test_call_nan_input_raises_val_002_without_sending():
+    """NaN 은 JSON 이 아니다 — 결정 · MCP · Control API 와 같이 보내기 전에 거절한다."""
+    peer = FakePeer()
+    client = make_client(peer)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call("planner", make_task(input={"score": float("nan")}))
+
+    err = exc_info.value
+    assert (err.code, err.retryable) == (ErrorCode.VAL_002, False)
+    assert err.details["kind"] == "not_encodable"
+    assert err.__context__ is None
+    assert peer.sent == []
+
+
 async def test_call_unreachable_failure_logs_the_cause_kind():
     """A2A_002 의 사유 (예외 종류 이름) 가 실패 로그에 남아야 원인을 가른다."""
     from structlog.testing import capture_logs

@@ -27,6 +27,7 @@ from aaestro.core.errors import (
     ErrorCode,
     RetryPolicy,
     raise_detached,
+    require_encodable,
 )
 from aaestro.core.events import TaskEvent
 from aaestro.resilience import retrying
@@ -209,12 +210,14 @@ class ControlClient:
         """
         adapter = _event_adapter()
         url = f"{self._base_url}/v1/stream"
+        payload = task.model_dump(mode="json")
+        self._require_encodable(payload, task_id=task.task_id)
 
         try:
             async with self._client.stream(
                 "POST",
                 url,
-                json=task.model_dump(mode="json"),
+                json=payload,
                 headers=self._headers(),
                 timeout=timeout_s or _task_wait_s(task),
             ) as response:
@@ -441,6 +444,8 @@ class ControlClient:
 
         상태 코드 해석은 호출자 몫이다: steer 는 501 을 실패가 아니라 "지원하지 않음" 으로 읽는다.
         """
+        if body is not None:
+            self._require_encodable(body, task_id=task_id)
         try:
             # 스트림으로 받아 헤더를 먼저 본다 — 압축 응답을 풀면 작은 본문이 부풀어 오른다.
             # shortcut: 2xx identity 본문 크기 상한은 없다 (#793), 압축 해제와 거절 본문만 막는다
@@ -462,6 +467,16 @@ class ControlClient:
             raise self._timeout_error(err, task_id=task_id) from err
         except httpx.TransportError as err:
             raise self._transport_error(err, task_id=task_id) from err
+
+    def _require_encodable(self, body: dict[str, Any], *, task_id: str | None) -> None:
+        """보낼 수 없는 본문 (짝 없는 surrogate 등) 은 httpx 의 날 예외 대신 전송 전 VAL_002."""
+        require_encodable(
+            body,
+            message="control api request body is not encodable",
+            agent=self._agent,
+            task_id=task_id,
+            details={"field": "body"},
+        )
 
     def _require_identity(self, response: httpx.Response, *, task_id: str | None) -> None:
         """identity 가 아닌 content-encoding 은 상태와 무관하게 (2xx 포함) 읽지 않고 RT_002."""

@@ -234,9 +234,12 @@ VAL_002: 필드 형식 오류 / 렌더할 수 없는 태스크 입력 — 너무
          본문 탓 `MOD_004` (`system` 은 `MOD_003`) 다 (#756). 렌더 전에 직렬화한 태스크
          입력이 전송 상한 (`RENDER_INPUT_MAX_BYTES`) 을 넘는 것도 이 코드다 (`details.kind: input`,
          `size_bytes` 는 상한을 넘은 시점까지 쓴 바이트 또는 상한보다 긴 문자열의 글자 수 — 실제 크기의 하한).
-         A2A 호출자 쪽에서 위임할 태스크 입력을 본문으로 인코딩할 수 없는 것 (짝 없는 surrogate · JSON 이
-         아닌 값) 도 이 코드다 (`details.kind: not_encodable`, `field` — 값은 싣지 않는다) — 전송 전 거절이라
-         peer 의 circuit breaker 가 세지 않고 재시도하지 않는다 (#812)
+         보낼 본문을 JSON 으로 인코딩할 수 없는 것 (짝 없는 surrogate · NaN · JSON 이 아닌 값) 도 이 코드다 —
+         A2A 호출자의 위임 입력 (#812), MCP tool 인자, 결정 provider 요청, runtime 의 Control API 본문
+         (#858, `core.errors.require_encodable`). `details.kind: not_encodable` (+ `field` 등 위치만 — 값은
+         싣지 않고 원인 체인을 끊는다). 전송 전 거절이라 대상의 circuit breaker (peer · MCP 서버 · 결정
+         provider) 가 세지 않고 재시도하지 않는다. MCP 는 tool 실패로 모델에 돌아가고 (02 Loop Rules 8),
+         결정 쓰임은 unavailable (`reason="error"`) 로 원래 경로로 간다
 
 NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에도 맞지 않는 경로의 404 는 NF_001 이
         아니다 — 코드 없는 기본 응답 그대로다 ("그 표면이 없다", UI · CLI · runtime 이 이것으로 가른다).

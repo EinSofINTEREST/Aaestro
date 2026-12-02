@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import asyncio
 import errno
-import json
 import socket
 import time
 from contextlib import nullcontext
@@ -24,6 +23,7 @@ from aaestro.core.errors import (
     ErrorCategory,
     ErrorCode,
     RetryPolicy,
+    require_encodable,
 )
 from aaestro.observability.circuit import CircuitTelemetry
 from aaestro.protocols.a2a.errors import peer_failure, task_rejected, unreachable
@@ -106,28 +106,18 @@ def _failed_before_connect(err: OSError) -> bool:
 
 
 def _check_encodable(caller: str, callee: str, task: TaskRequest) -> None:
-    """보낼 수 없는 입력 (짝 없는 surrogate · JSON 이 아닌 값) 을 전송 전에 거절한다.
+    """보낼 수 없는 입력 (짝 없는 surrogate · NaN · JSON 이 아닌 값) 을 전송 전에 거절한다.
 
     전송 중에 터지면 시작 여부를 알 수 없는 끊김 (A2A_003 cutoff) 으로 읽혀 멀쩡한 peer 의
-    breaker 가 센다. SDK 본문과 같은 인코딩 (``build_message``) 으로 잰다.
+    breaker 가 센다. 결정 · MCP · Control API 와 같은 규칙 (``require_encodable``) 이다.
     """
-    try:
-        json.dumps(task.input, ensure_ascii=False).encode()
-    except (TypeError, ValueError):
-        # 원인 문자열은 받은 값을 든다 — 필드 이름과 사유 종류만 남긴다 (03 A2A Client Rules 8)
-        raise AaestroError(
-            category=ErrorCategory.VALIDATION,
-            code=ErrorCode.VAL_002,
-            message=f"a2a task input is not encodable: {callee}",
-            agent=caller,
-            retryable=False,
-            details={
-                "field": "input",
-                "kind": "not_encodable",
-                "a2a_caller": caller,
-                "a2a_callee": callee,
-            },
-        ) from None
+    # 원인 문자열은 받은 값을 든다 — 필드 이름과 사유 종류만 남긴다 (03 A2A Client Rules 8)
+    require_encodable(
+        task.input,
+        message=f"a2a task input is not encodable: {callee}",
+        agent=caller,
+        details={"field": "input", "a2a_caller": caller, "a2a_callee": callee},
+    )
 
 
 def _unreachable_reason(err: AaestroError) -> str | None:

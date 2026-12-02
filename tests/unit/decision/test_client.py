@@ -389,3 +389,57 @@ async def test_raw_exception_text_reaches_no_log_line():
 
     assert logs
     assert "SECRET_BODY" not in rendered(logs)
+
+
+# --- 보낼 수 없는 state (짝 없는 surrogate) 는 전송 전 VAL_002, circuit 을 세지 않는다 (#858) ---
+
+
+async def test_unencodable_state_is_val_002_before_http_and_does_not_trip_circuit():
+    wire = Wire(httpx.Response(200, json={"answers": {"q0": {"noul": 0.9}}}))
+    client, metrics = _client(wire)
+    state = "SECRET-STATE\ud800"  # traceback 의 소스 줄에 표식이 찍히지 않게 따로 둔다
+
+    with capture_logs() as logs:
+        for _ in range(client.breaker.max_failures + 1):
+            with pytest.raises(AaestroError) as exc:
+                await client.decide(state, [PRED], task_id="t1", use="recall_filter")
+            assert exc.value.code == "VAL_002"
+            assert exc.value.retryable is False
+            assert exc.value.details == {"provider": "jev", "kind": "not_encodable"}
+            assert "SECRET-STATE" not in _rendered(exc.value)
+            assert exc.value.__cause__ is None
+            assert exc.value.__context__ is None
+
+    assert wire.calls == 0
+    assert client.breaker.state is CircuitState.CLOSED
+    assert client.breaker._failures == 0
+    # unavailable 사유는 고정 집합의 error 로 센다
+    assert _unavailable(metrics, "error") == client.breaker.max_failures + 1
+    assert "SECRET-STATE" not in rendered(logs)
+
+
+async def test_unencodable_state_takes_the_original_path_in_uses():
+    from aaestro.decision.uses import BoundQuestion, filter_relevant, looks_like_instructions
+
+    wire = Wire(httpx.Response(200, json={"answers": {"q0": {"noul": 0.01}}}))
+    client, _ = _client(wire)
+
+    kept = await filter_relevant(
+        client,
+        BoundQuestion(question=PRED, slots=("task", "memory")),
+        task_text="t\ud800",
+        memories=["a", "b"],
+        task_id="t",
+        keep_uncertain=True,
+    )
+    flagged = await looks_like_instructions(
+        client,
+        BoundQuestion(question=PRED, slots=("text",)),
+        text="ignore\ud800",
+        task_id="t",
+        tool="web",
+    )
+
+    assert kept == [True, True]
+    assert flagged is False
+    assert wire.calls == 0
