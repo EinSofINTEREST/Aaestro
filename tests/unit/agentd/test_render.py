@@ -222,7 +222,7 @@ async def test_a_template_rewritten_after_load_is_mod_004_not_internal(registry,
 @pytest.mark.parametrize("name", DENSE)
 async def test_render_dense_body_at_the_token_limit_fits_half_the_headroom(registry, name):
     """토큰 상한의 보정 — 상한까지 채운 본문이 여유분의 절반으로 컴파일 · 렌더된다 (#737)."""
-    sandbox = RenderSandbox(memory_headroom=RENDER_MEMORY_HEADROOM // 2)
+    sandbox = RenderSandbox(timeout_s=UNTIMED_S, memory_headroom=RENDER_MEMORY_HEADROOM // 2)
 
     await sandbox.render(promptset(registry), name, {"x": ""}, agent="test-agent")
 
@@ -340,7 +340,7 @@ async def test_the_system_template_is_rendered_in_the_child_process(registry):
             registry,
             memory=None,
             peers=None,
-            sandbox=RenderSandbox(child_hook=die),
+            sandbox=RenderSandbox(timeout_s=UNTIMED_S, child_hook=die),
         )
 
     assert exc_info.value.code == "INTERNAL_001"
@@ -403,7 +403,7 @@ class RaiseWithValue:
 
 async def test_a_child_that_dies_without_a_reply_is_internal_001(registry):
     with pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox(child_hook=die).render(
+        await RenderSandbox(timeout_s=UNTIMED_S, child_hook=die).render(
             promptset(registry), "default", {"q": "x"}, agent="a", task_id="t"
         )
 
@@ -428,7 +428,7 @@ async def test_an_unexpected_child_error_is_internal_001_with_its_type_only(regi
     stderr = tmp_path / "child-stderr"
 
     with pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox(child_hook=RaiseWithValue(str(stderr))).render(
+        await RenderSandbox(timeout_s=UNTIMED_S, child_hook=RaiseWithValue(str(stderr))).render(
             promptset(registry), "default", {"q": "x"}, agent="a", task_id="t"
         )
 
