@@ -23,12 +23,11 @@ from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import ClientDisconnect
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.core.manifest import MemoryMode
-from aaestro.http_errors import request_validation_error, status_for
+from aaestro.http_errors import QuietClientDisconnect, request_validation_error, status_for
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.memory.entry import MemoryDraft
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
@@ -181,6 +180,7 @@ def create_app(
         openapi_url=None,
         redirect_slashes=False,
     )
+    app.add_middleware(QuietClientDisconnect)
 
     # 무인증은 이 라우트 하나뿐이다 — route_class 를 바꾸기 **전에** 등록해 AdmitFirstRoute 를
     # 타지 않게 한다 (의도). 프로세스가 응답하는지만 말하고 저장소 · 레지스트리 상태는 싣지 않는다
@@ -293,9 +293,6 @@ def create_app(
         """예상 못한 예외를 INTERNAL_001 로 — 예외 문자열은 싣지 않는다."""
         # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만 싣는다. traceback 은 uvicorn
         route = request.scope.get("route")
-        # 호출자가 먼저 끊은 것은 정상 동작이다 — ERROR · INTERNAL_001 로 세지 않는다
-        if isinstance(err, ClientDisconnect):
-            return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={})
         log.error(
             "unhandled exception in memory service",
             error_code=str(ErrorCode.INTERNAL_001),

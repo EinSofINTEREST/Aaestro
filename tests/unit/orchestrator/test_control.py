@@ -422,6 +422,48 @@ async def test_an_uncaught_exception_becomes_internal_001_without_its_text():
     assert "secret value" not in str(logs)
 
 
+class DisconnectingStore(BrokenStore):
+    @staticmethod
+    def _boom() -> Exception:  # type: ignore[override]
+        from starlette.requests import ClientDisconnect
+
+        return ClientDisconnect()
+
+
+async def test_a_client_disconnect_ends_quietly_without_reaching_the_server():
+    """끊김은 정상 동작이다 — 서버로 올라가 traceback 이 남지도, ERROR 로 세지도 않는다.
+
+    ASGI 로 직접 부른다 — httpx 전송은 응답 없이 끝난 앱을 실패로 보지만, 끊긴 연결에는 서버
+    (uvicorn) 가 아무것도 남기지 않는다.
+    """
+    app = create_app(DisconnectingStore())
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/v1/runs",
+        "raw_path": b"/v1/runs",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"cp")],
+        "client": ("127.0.0.1", 1),
+        "server": ("cp", 80),
+    }
+
+    async def receive():  # 본문 가드가 빈 본문을 읽고 라우트까지 간다
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(_message):
+        return
+
+    with capture_logs() as logs:
+        await app(scope, receive, send)  # 앱 밖으로 올라가면 여기서 터진다
+
+    assert [e for e in logs if e["log_level"] == "error"] == []
+
+
 async def test_the_uncaught_log_names_the_route_template_not_the_caller_value():
     """#831 — 경로에는 호출자 값이 들어가므로 로그에는 라우트 템플릿만 남는다."""
     app = create_app(ExplodingStore())

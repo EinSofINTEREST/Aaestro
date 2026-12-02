@@ -1190,10 +1190,8 @@ async def test_a_client_gone_before_the_stream_starts_does_not_leak_the_table(ag
     async def gone(_headers):
         raise OSError("client went away")
 
-    from starlette.requests import ClientDisconnect
-
-    with capture_logs() as logs, pytest.raises(ClientDisconnect):
-        await stream_by_hand(app, gone)
+    with capture_logs() as logs:
+        await stream_by_hand(app, gone)  # 끊김은 앱 안에서 끝난다 — 서버로 올라가지 않는다
 
     assert dispatcher.inflight == {}
     assert agent.bodies("/v1/stream") == []
@@ -1255,10 +1253,8 @@ async def test_a_stream_whose_body_never_started_logs_its_end_once(agent, dispat
     async def gone(_headers):
         raise OSError("client went away")
 
-    from starlette.requests import ClientDisconnect
-
-    with capture_logs() as logs, pytest.raises(ClientDisconnect):
-        await stream_by_hand(app, gone)
+    with capture_logs() as logs:
+        await stream_by_hand(app, gone)  # 끊김은 앱 안에서 끝난다 — 서버로 올라가지 않는다
 
     ends = [entry for entry in logs if entry["event"] == "direct task completed"]
     assert [entry["status"] for entry in ends] == ["canceled"]

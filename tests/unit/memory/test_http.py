@@ -830,8 +830,8 @@ async def test_an_uncaught_exception_becomes_internal_001_without_its_text(serve
     assert "secret value" not in str(logs)
 
 
-async def _call_raising(served, error: BaseException, path: str, route: str):
-    """`route` 라는 파라미터 라우트를 앱에 더해 `error` 를 던지게 하고 `path` 로 부른다."""
+def _raising_app(served, error: BaseException, route: str):
+    """`route` 라는 파라미터 라우트가 `error` 를 던지는 앱과 통하는 토큰."""
     _access, service, _token, _space, indexer, tokens = served
     secret = next(iter(tokens._tokens))  # noqa: SLF001
     app = create_app(
@@ -842,6 +842,12 @@ async def _call_raising(served, error: BaseException, path: str, route: str):
         raise error
 
     app.add_api_route(route, boom, methods=["GET"])
+    return app, secret
+
+
+async def _call_raising(served, error: BaseException, path: str, route: str):
+    """`route` 라는 파라미터 라우트를 앱에 더해 `error` 를 던지게 하고 `path` 로 부른다."""
+    app, secret = _raising_app(served, error, route)
     transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
     with capture_logs() as logs:
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
@@ -861,9 +867,36 @@ async def test_an_uncaught_exception_logs_the_route_template_not_the_actual_path
 
 
 async def test_a_client_disconnect_is_not_logged_as_an_internal_error(served):
-    """#831 — 호출자가 먼저 끊은 것은 정상 동작이라 ERROR · INTERNAL_001 로 세지 않는다."""
+    """#831 — 호출자가 먼저 끊은 것은 정상 동작이라 ERROR 로 세지도, 서버로 올라가지도 않는다.
+
+    ASGI 로 직접 부른다 — httpx 전송은 응답 없이 끝난 앱을 실패로 보지만, 끊긴 연결에는 서버
+    (uvicorn) 가 아무것도 남기지 않는다.
+    """
     from starlette.requests import ClientDisconnect
 
-    errors = await _call_raising(served, ClientDisconnect(), "/v1/boom/x", "/v1/boom/{item}")
+    app, secret = _raising_app(served, ClientDisconnect(), "/v1/boom/{item}")
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/v1/boom/x",
+        "raw_path": b"/v1/boom/x",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"authorization", f"Bearer {secret}".encode()), (b"host", b"memory")],
+        "client": ("127.0.0.1", 1),
+        "server": ("memory", 80),
+    }
 
-    assert errors == []
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        return
+
+    with capture_logs() as logs:
+        await app(scope, receive, send)  # 앱 밖으로 올라가면 여기서 터진다
+
+    assert [e for e in logs if e["log_level"] == "error"] == []

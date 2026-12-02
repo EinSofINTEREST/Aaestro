@@ -25,7 +25,6 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import ClientDisconnect
 
 from aaestro.body_limit import read_capped
 from aaestro.core.agent import (
@@ -46,7 +45,12 @@ from aaestro.http_auth import (
     presented_token,
     require_token,
 )
-from aaestro.http_errors import request_validation_error, status_for, unroutable_problem
+from aaestro.http_errors import (
+    QuietClientDisconnect,
+    request_validation_error,
+    status_for,
+    unroutable_problem,
+)
 from aaestro.materials import Materials
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
@@ -259,6 +263,7 @@ def create_app(
         openapi_url=None,
         redirect_slashes=False,
     )
+    app.add_middleware(QuietClientDisconnect)
     # 읽기도 보호한다 — 카탈로그에는 env_allowlist 같은 운영 정보가 있다. 토큰은 본문을 읽기
     # 전에 본다 — `Depends` 는 본문 파싱보다 늦어 깨진 본문이 인증보다 먼저 거절된다 (#462)
     api = APIRouter(
@@ -325,9 +330,6 @@ def create_app(
         """예상 못한 예외를 INTERNAL_001 로 — 예외 문자열은 싣지 않는다."""
         # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만 싣는다. traceback 은 uvicorn
         route = request.scope.get("route")
-        # 호출자가 먼저 끊은 것은 정상 동작이다 — ERROR · INTERNAL_001 로 세지 않는다
-        if isinstance(err, ClientDisconnect):
-            return JSONResponse(status_code=status.HTTP_500_INTERNAL_SERVER_ERROR, content={})
         log.error(
             "unhandled exception in control plane",
             error_code=str(ErrorCode.INTERNAL_001),
