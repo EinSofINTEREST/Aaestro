@@ -771,6 +771,55 @@ async def test_a_build_canceled_before_it_starts_is_recorded_as_failed(gated):
     assert (await gated.build("custom")).status == BuildStatus.BUILT
 
 
+async def test_a_start_before_the_cancel_callback_keeps_the_new_build_record(gated):
+    """취소 콜백보다 새 `start()` 가 먼저 돌아도 새 빌드의 기록과 점유는 그대로다 (#832)."""
+    key = ("custom", "0.1.0")
+    await gated.start("custom")
+    first = gated.running[key]
+    second = asyncio.ensure_future(gated.start("custom"))
+    first.cancel()  # 첫 태스크의 취소 콜백은 같은 틱의 `second` 뒤에 돈다
+
+    record = await second
+    await asyncio.sleep(0)  # 콜백을 돌린다
+
+    assert record.status == BuildStatus.BUILDING
+    assert gated.record_of(*key).status == BuildStatus.BUILDING
+    assert gated.running[key] is not first
+    assert not gated.running[key].done()
+
+    gated.client.release.set()
+    assert (await gated.running[key]).status == BuildStatus.BUILT
+
+
+class _FailingBuildClient(GatedDockerClient):
+    def build(self, context: str, tag: str, *, buildargs: dict[str, str] | None = None) -> str:
+        self.entered.set()
+        self.release.wait(timeout=5)
+        raise ImageBuildError(tag, "step 1/1 failed", RuntimeError("boom"))
+
+
+async def test_a_build_failing_after_cancel_is_logged(gated, monkeypatch):
+    """취소된 뒤 스레드에서 늦게 실패한 굽기도 원인이 RT_004 로그로 남는다 (#832)."""
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    gated.client = _FailingBuildClient()
+    key = ("custom", "0.1.0")
+    with structlog.testing.capture_logs() as logs:
+        await gated.start("custom")
+        task = gated.running[key]
+        assert await asyncio.to_thread(gated.client.entered.wait, 5)
+        task.cancel()
+        gated.client.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*list(gated.settling.get(key, ())), return_exceptions=True)
+        await asyncio.sleep(0)  # 완료 콜백 (로그) 이 돌 틱
+
+    failures = [e for e in logs if e["event"] == "agent image build failed"]
+    assert len(failures) == 1
+    assert failures[0]["error_code"] == ErrorCode.RT_004
+    assert isinstance(failures[0]["exc_info"], ImageBuildError)
+
+
 # --- 취소 기록과 루프 밖 I/O (#832) ---------------------------------------------------
 
 

@@ -49,6 +49,7 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 _RECORD_WRITE_FAILED = "agent image build record write failed"
+_BUILD_FAILED = "agent image build failed"
 
 BASE_IMAGE_PREFIX = "aaestro/agent-base:"
 IMAGE_PREFIX = "aaestro/agent-"
@@ -504,11 +505,7 @@ class ImageBuilder:
         )
         self.builds.upsert(record)
 
-        entered = False
-
         async def run() -> BuildRecord:
-            nonlocal entered
-            entered = True
             try:
                 return await self._bake(agent, version, found, dockerfile)
             finally:
@@ -520,8 +517,9 @@ class ImageBuilder:
             # 첫 실행 전에 취소된 코루틴은 본문 (`_bake` 의 취소 기록 · `run` 의 정리) 을 돌지
             # 않는다 — building 으로 남지 않게 여기서 FAILED 를 쓰고, 쓰기가 끝날 때까지
             # 점유를 쥔다 (#832)
-            # 콜백 전에 새 `start()` 가 들어왔으면 기록은 그 빌드의 것이다 — 덮지 않는다
-            if entered or not done.cancelled() or self.running.get(key) is not done:
+            # 콜백 전에 새 `start()` 가 들어왔으면 기록은 그 빌드의 것이다 —
+            # 덮지 않는다 (`running` 이 다른 태스크). 본문이 돈 태스크는 finally 가 이미 비웠다
+            if not done.cancelled() or self.running.get(key) is not done:
                 return
             del self.running[key]
             bound = log.bind(agent=agent, agent_version=version, image=record.image)
@@ -563,17 +561,22 @@ class ImageBuilder:
             try:
                 # 조립 · 굽기는 루프를 막지 않게 스레드에서 — 둘 다 컨텍스트를 쓴다 (#797).
                 # 취소는 대기만 끊는다 — 스레드가 끝날 때까지 `pending` 이 그 버전의 점유를 쥔다
-                await asyncio.shield(
-                    _submit(
-                        pending,
-                        handoff.run,
-                        lambda context: self._assemble(context, agent, found, dockerfile),
-                    )
+                # 취소된 뒤 스레드에서 늦게 실패하면 `_settle` 이 원인을 로그로 남긴다
+                await _settle(
+                    pending,
+                    bound,
+                    _BUILD_FAILED,
+                    ErrorCode.RT_004,
+                    handoff.run,
+                    lambda context: self._assemble(context, agent, found, dockerfile),
                 )
-                built = await asyncio.shield(
-                    _submit(
-                        pending, handoff.run, lambda context: self.client.build(str(context), tag)
-                    )
+                built = await _settle(
+                    pending,
+                    bound,
+                    _BUILD_FAILED,
+                    ErrorCode.RT_004,
+                    handoff.run,
+                    lambda context: self.client.build(str(context), tag),
                 )
             except asyncio.CancelledError:
                 # building 으로 남으면 폴링이 끝나지 않고 배포 게이트는 사유 없이 거절한다 (#832).
@@ -600,7 +603,7 @@ class ImageBuilder:
                     self.builds.upsert,
                     record,
                 )
-                bound.error("agent image build failed", error_code=ErrorCode.RT_004, exc_info=err)
+                bound.error(_BUILD_FAILED, error_code=ErrorCode.RT_004, exc_info=err)
                 return record
 
             record = BuildRecord(
@@ -754,15 +757,15 @@ def _submit[**P, T](
     return future
 
 
-async def _settle[**P](
+async def _settle[**P, T](
     pending: set[asyncio.Future[Any]],
     bound: FilteringBoundLogger,
     failure: str,
     code: ErrorCode,
-    fn: Callable[P, object],
+    fn: Callable[P, T],
     *args: P.args,
     **kwargs: P.kwargs,
-) -> None:
+) -> T:
     """Run ``fn`` in the default executor and make sure it runs even if the caller is cancelled.
 
     취소가 실행기 큐에 있는 작업을 지우지 않게 — 기록 · 정리는 대기가 끊겨도 끝까지 돈다 (#832).
@@ -770,7 +773,7 @@ async def _settle[**P](
     """
     future = _submit(pending, fn, *args, **kwargs)
     try:
-        await asyncio.shield(future)
+        return await asyncio.shield(future)
     except asyncio.CancelledError:
         # 대기가 끊긴 뒤의 실패는 읽을 호출자가 없다 — 여기서 남긴다 (끊기지 않았으면 전파된다).
         # shortcut: 루프가 닫힌 뒤 (asyncio.run 의 실행기 종료 대기 300초 초과) 끝난 실패는 콜백이
