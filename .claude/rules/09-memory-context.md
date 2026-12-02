@@ -389,8 +389,16 @@ agentd 가 태스크 프롬프트를 구성할 때:
    manifest 의 `spec.decision.input_screen` 이 있으면 회상된 기억에도 지시문 판별을 적용해
    `act` 면 표시를 강화하고 WARN 을 남긴다 — 신호이지 경계의 대체가 아니다
    ([02-agent-implementation.md](02-agent-implementation.md) Decision Hooks 4)
-   > **구현 상태**: 회상 기억에 대한 입력 판별은 아직 구현되지 않았다 — 도구 결과만 판별한다
-   > ([02-agent-implementation.md](02-agent-implementation.md) Decision Hooks 의 구현 상태 주석)
+   > **구현 상태**: 회상 기억에 대한 입력 판별은 구현됐다 (#785, `decision/uses.py` `screen_memories`).
+   > 태스크당 **묶음 한 요청** 이다 — 회상 필터 뒤 (필터가 남긴 기억만) · 예산 전에, 질문을 기억마다
+   > 복제해 `ask` 끝에 ` (memory i)` 를 붙이고 state 는 `{"text": {"1": …, "2": …}}` 다. 이 묶은 모양은
+   > 단건 `{text}` 의 calibration 세트와 달라 그 구간이 그대로 맞지 않을 수 있다 (회상 필터와 같은 사정,
+   > #601). `act` 면 표시가 그 기억의 출처 줄 안 (출처 표시 뒤, 무력화된 본문 앞) 에 붙고 기억은 버리지
+   > 않으며, 표시된 기억마다 WARN 하나가 본문 없이 `entry_id` · `memory_space` · 순번 (`index`) 을 싣는다.
+   > 판별은 예산 앞이라 표시는 그 기억의 예산 비용에 들고 (경계에서는 표시된 기억 때문에 다른 기억이
+   > 잘릴 수 있다), 예산이 결국 버리는 기억도 판별 · WARN 대상이다. provider 의 `max_questions` 를 넘는
+   > 기억은 묻지 않고 표시 없이 지난다. uncertain · reject · unavailable · provider 없음 · 판별 결함이면
+   > 모델에 가는 요청이 결정 모델 없는 실행과 같다
 7. **추가 탐색은 tool 로**: auto-recall 이후의 검색은 모델이 `memory_search` tool 을
    명시 호출 — 루프마다 자동 재검색하지 않는다 (비용/노이즈 제어)
 

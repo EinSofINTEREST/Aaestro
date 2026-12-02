@@ -21,7 +21,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode, GraphTopology
-from aaestro.orchestrator.builder import TASK_SCOPE_KEY, task_scope
+from aaestro.orchestrator.builder import TASK_SCOPE_KEY, task_scope, without_iteration_counts
 from aaestro.orchestrator.runstore import RunRecord, participation
 from aaestro.orchestrator.telemetry import (
     STATUS_COMPLETED,
@@ -863,7 +863,9 @@ class ServiceRunner:
         pending_boundary: int | None,
     ) -> RunHandle:
         """`run` 의 iteration 루프 — 임대 갱신과 분리해 그 취소를 한 곳에서 가른다."""
-        state = dict(initial_state)
+        # 첫 입력도 회차 출력 · 재개와 같은 함수로 거른다 — 카운트가 실린 입력이 첫 회차와
+        # 그 재시도마다 들어가면 재개와 다른 입력이 된다 (#782)
+        state = without_iteration_counts(initial_state)
         state.setdefault(_RUN_ID_KEY, handle.run_id)
         state.setdefault(_TRACE_ID_KEY, handle.run_id)
         idle_streak = 0
@@ -892,7 +894,9 @@ class ServiceRunner:
                 # 남기지 못하면 (임대를 잃었다 · 저장소 장애) 시작하지 않는다
                 if not self._publish(handle):
                     break
-                state = await self._iterate(handle, state)
+                # 노드별 통과 수는 iteration 마다 0 에서 센다 — 이월하면 순환 edge 의
+                # max_iterations 가 run 전체의 상한이 된다 (#782)
+                state = without_iteration_counts(await self._iterate(handle, state))
             except asyncio.CancelledError:
                 # 협조적 취소는 그대로 전파한다 (drain/shutdown 경로)
                 handle.status = RunStatus.STOPPED

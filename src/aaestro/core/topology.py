@@ -605,8 +605,9 @@ def _check_fan_out(topology: GraphTopology) -> None:
     """조건 없는 out-edge 는 노드당 하나 — 노드는 한 번에 한 길로만 나간다.
 
     - 조건 edge 가 없는 노드: 조건 없는 edge 가 둘이면 LangGraph 는 두 노드를 같은 superstep
-      에서 병렬로 돌린다. 두 branch 가 같은 state 키(최소한 ``_iterations``)를 쓰는데 채널에
-      병합 규칙이 없어 run 이 ``InvalidUpdateError`` 로 죽는다 (#313)
+      에서 병렬로 돌린다. 병렬 branch 는 아직 지원하지 않는다 — 예약 채널 ``_iterations`` 는
+      동시 쓰기를 합치지만 (#782) 사용자 state 키 (``output_map``) 에는 병합 규칙이 없어 두
+      branch 가 같은 키를 쓰면 run 이 ``InvalidUpdateError`` 로 죽는다 (#313)
     - 조건 edge 가 있는 노드: 조건 없는 edge 는 기본 경로이고 라우터는 **첫 번째**만 쓴다 —
       두 번째는 조용히 버려진다
 

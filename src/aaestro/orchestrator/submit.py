@@ -19,7 +19,12 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode
-from aaestro.orchestrator.builder import TASK_SCOPE_KEY, build_graph, task_scope
+from aaestro.orchestrator.builder import (
+    TASK_SCOPE_KEY,
+    build_graph,
+    task_scope,
+    without_iteration_counts,
+)
 from aaestro.orchestrator.compactor import build_state_compactor
 from aaestro.orchestrator.run import (
     RESUMED_SUFFIX,
@@ -636,9 +641,11 @@ class RunSubmitter:
                 snapshot = await graph.aget_state(config)
                 if not snapshot.values:
                     continue  # 이 세대가 이 회차를 돌지 않았다
+                # 살아 있는 루프와 같은 입력 — 노드별 통과 수는 다음 iteration 에 넘기지 않는다
+                # (#782). 실패한 회차의 입력도 거른다: 이월하던 옛 checkpoint 는 누적값을 싣는다
                 if not snapshot.next:
-                    return dict(snapshot.values), iteration, last
-                return await _iteration_input(graph, config), None, last
+                    return without_iteration_counts(snapshot.values), iteration, last
+                return without_iteration_counts(await _iteration_input(graph, config)), None, last
         raise AaestroError(
             category=ErrorCategory.STORAGE,
             code=ErrorCode.STOR_002,
