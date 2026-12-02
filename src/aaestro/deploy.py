@@ -20,6 +20,12 @@ from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, field_problems
 from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, agent_name, agent_ref_parts
 from aaestro.core.topology import GraphMode, validate_topology
+from aaestro.decision.uses import (
+    INPUT_SCREEN,
+    INPUT_SCREEN_SLOTS,
+    RECALL_FILTER,
+    RECALL_FILTER_SLOTS,
+)
 from aaestro.modules.compatibility import check_promptset_templates, check_system_template
 from aaestro.modules.memoryset import LoadedMemoryset, MemoryScope, check_attachment_scope
 from aaestro.modules.promptset import LoadedPromptset
@@ -47,6 +53,9 @@ if TYPE_CHECKING:
     from aaestro.modules.promptset import PromptsetManifest
 
 log = structlog.get_logger(__name__)
+
+# 쓰임 → 쓰임이 채우는 state 조각 (tool_gates 는 구현 전 — #597)
+_USE_SLOTS = {RECALL_FILTER: RECALL_FILTER_SLOTS, INPUT_SCREEN: INPUT_SCREEN_SLOTS}
 
 
 def _nodes_by_agent(topology: GraphTopology) -> dict[str, list[NodeSpec]]:
@@ -683,8 +692,11 @@ class DeployValidator:
 
     def _decision_problems(
         self, decision: DecisionSpec
-    ) -> Iterator[tuple[ErrorCode, str, dict[str, str]]]:
-        """에이전트 하나의 결정 선언 문제 — (코드, 메시지, details). 선언 값은 싣지 않는다."""
+    ) -> Iterator[tuple[ErrorCode, str, dict[str, Any]]]:
+        """에이전트 하나의 결정 선언 문제 — (코드, 메시지, details).
+
+        선언 값은 싣지 않는다 (state 조각 이름은 계약이라 싣는다).
+        """
         locales = self.decision_providers.get(decision.provider)
         if locales is None:
             yield (
@@ -715,11 +727,22 @@ class DeployValidator:
             if loaded is None:
                 continue  # 해석 실패는 module_refs 가, 읽기 실패는 호출자가 보고한다
             declared = loaded.questions.get(question_name)
-            details = {"use": use, "module_ref": set_ref}
+            details: dict[str, Any] = {"use": use, "module_ref": set_ref}
             if declared is None:
                 yield ErrorCode.MOD_001, "question is not declared in the decisionset", details
-            elif declared.kind is not QuestionKind.PREDICATE:
+                continue
+            if declared.kind is not QuestionKind.PREDICATE:
                 yield ErrorCode.MOD_003, f"{use} needs a predicate question", details
+                continue
+            slots = _USE_SLOTS.get(use)
+            state = set(loaded.manifest.spec.questions[question_name].state)
+            if slots is not None and state != slots:
+                # agentd 기동이 같은 이유로 MOD_004 를 낸다 — 컨테이너를 띄우기 전에 앞당긴다
+                yield (
+                    ErrorCode.MOD_004,
+                    "question state slots do not match the use",
+                    {**details, "slots": sorted(state), "expected": sorted(slots)},
+                )
 
     def _check_system_templates(self) -> list[Finding]:
         """`spec.entrypoint` 없는 에이전트의 promptset 이 ``system`` 을 선언하는지 (#445).

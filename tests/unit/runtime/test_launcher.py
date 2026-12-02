@@ -845,7 +845,7 @@ async def test_adopt_counts_a_sidecar_as_the_larger_of_declared_and_held():
         }
         return AgentManifest.model_validate(doc)
 
-    await McpSidecars(client).start(declared("1.0"), {})
+    await McpSidecars(client).start(declared("1.0"), {}, deployment="dep-1")
 
     assert await adopt_first(client, agents, declared("0.25")) is True
     held = agents.sidecars_held["echo"]
@@ -886,7 +886,7 @@ async def stop_the_adopted_replica_while_another_starts(*, fail: bool) -> AgentL
 
     client = FakeDockerClient()
     agents = launcher(client)
-    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {})
+    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment="dep-1")
     assert await adopt_first(client, agents, with_sidecar_cpu("0.25")) is True
 
     entered, gate = asyncio.Event(), asyncio.Event()

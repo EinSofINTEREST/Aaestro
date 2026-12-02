@@ -27,6 +27,16 @@ python -m aaestro.orchestrator
 `POST /v1/runs/{id}/resume` 과 `POST /v1/runs/{id}/steer` 에 `501` 로 답한다 — run 기록을 읽기만 하고 구동하지는 않기
 때문이다.
 
+**Docker daemon 하나에 저장소 한 벌.** 여러 control plane 이 같은 Docker daemon 을 쓰려면
+`orchestrator.deployment_store` (와 run · 권한 · 재료 · 빌드 저장소) 를 함께 써야 한다 — 어느 에이전트
+이름이 점유됐는지 control plane 이 아는 길은 배포 저장소뿐이다. 저장소가 **다른** control plane 둘이 한 daemon 을 쓰는 구성은
+지원하지 않고, 그 구성을 알아채는 장치도 없다: 컨테이너 · 사이드카 · 볼륨 이름이 에이전트 이름으로 정해지고
+(`aaestro-<agent>-<replica>`, `aaestro-<agent>--mcp-<server>`, `aaestro-<agent>.<volume>`), 어느 쪽도 다른 쪽의
+배포를 보지 못한다. 다른 쪽이 이미 띄운 에이전트를 배포하면 그 에이전트의 MCP 사이드카를 갈아 끼우거나 지운 뒤
+컨테이너 이름에서 실패하고 (`RT_001`), 재시작은 이름으로 찾은 다른 control plane 의 컨테이너를 재부착할 수 있다. 저장소를 함께 써도 남은 틈이
+하나 있다: 이미지 빌드 점유 (`RT_011`) 가 프로세스 메모리에만 있어 두 control plane 이 같은 에이전트 · 버전을
+동시에 구울 수 있다.
+
 ## 인증
 
 **인증은 `orchestrator.control_token` 을 설정했을 때만 켜진다.** 토큰이 있으면 모든
@@ -535,6 +545,13 @@ primary 와 같은 fallback 은 거절됩니다.
   한 단위로 배포되므로 두 배포가 에이전트를 공유할 수 없다. control plane 이 죽어 `starting` 으로
   남은 배포도 해체할 때까지 에이전트를 쥔다. 이 검사는 무엇도 건드리기 전에 돈다: 다른 배포는
   MCP 사이드카와 A2A 포트를 그대로 지니고, 아무것도 기동하지 않았고 배포 기록도 남지 않는다.
+  마지막 확인과 `starting` 기록은 배포 저장소의 원자적 쓰기 하나라, 같은 저장소를 쓰는 두 control
+  plane 이 같은 에이전트를 함께 배포할 수 없다 — 한쪽이 이 `409` 를 받는다. `aaestro.deployment`
+  라벨이 아직 에이전트를 쥔 (`starting` · `ready` · `lost`) 다른 배포를 가리키는 같은 이름의 사이드카
+  컨테이너는 갈아 끼우거나 지우지 않는다: 배포가 `RT_010` 으로 실패하고 (`details.deployments` 가 그
+  주인을, `details.mcp_server` 가 서버를 적는다) 그것을 건드리지 않고 되감긴다. 라벨이나 주인 기록을
+  읽지 못한 사이드카는 대신 retryable `RT_001` 로 실패한다. 끝난 배포 (기록이 없거나 `stopped` ·
+  `failed`) 가 남긴 사이드카와 라벨 없는 것은 갈아 끼운다.
 - `503` (`RT_002`) — 기한 안에 healthy 가 되지 못했다. retryable 로 표시된다: 컨테이너는
   되감겼으므로 다시 시도해도 안전하다.
 
@@ -910,7 +927,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `404` | `NF_001` | 그 에이전트가 여기 배포돼 있지 않다 (카탈로그에 없거나, 어떤 배포에도 없다). |
 | `503` | `RT_009` | 배포돼 있지만 준비된 레플리카가 없다 (retryable). |
 | `400` | `VAL_001` · `VAL_002` | `invoke` 만: 에이전트의 Control API 가 본문을 거절했다 (닫힌 집합에서 복원 — 문구는 에이전트가 아니라 runtime 의 것이다). |
-| [에러](#에러) 규칙 | `RT_002` · `NET_*` | `invoke` 만: 에이전트의 Control API 가 그 밖의 방식으로 거절했거나 닿지 않았다. `stream` 에서는 마지막 `error` 이벤트다. |
+| [에러](#에러) 규칙 | `RT_002` · `NET_*` | `invoke` 만: 에이전트의 Control API 가 그 밖의 방식으로 거절했거나 닿지 않았다. 16 KiB 를 넘는 거절 본문은 복원하지 않고 `RT_002` 다. `stream` 에서는 마지막 `error` 이벤트다. |
 
 이 라우트에는 운영자 토큰만 닿는다 — 에이전트 신원도, 강제 지점 토큰도 아니다. 진행 중 direct 태스크는
 [`POST /v1/runs/{run_id}/cancel`](#post-v1runsrun_idcancel) 로 취소한다. 실행 도중 취소할 수 있는 것은

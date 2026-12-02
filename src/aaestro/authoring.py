@@ -583,6 +583,10 @@ class Author:
         Immutability), 배포 중인 에이전트의 재료는 바꾸지 못한다. 재료가 바뀌면 그 버전으로
         구운 이미지와 어긋나므로, 무엇이 도는지 알 수 없게 된다.
 
+        불변성은 재료 스토어의 원자적 생성이 지킨다 — 프로세스 사이의 동시 저장도 하나만 이긴다
+        (#798). 배포 중 확인은 다른 저장소 (배포 기록 · 진행 중 run) 를 보므로 그 원자성 밖이다:
+        재료가 아직 없는 버전의 첫 저장과 그 에이전트의 배포가 겹치면 둘 다 지날 수 있다.
+
         Raises:
             AaestroError: VALIDATION/``VAL_002`` 경로·크기 규칙 위반,
                 MODULE/``MOD_002`` 같은 버전에 다른 내용,
@@ -592,19 +596,19 @@ class Author:
         version = manifest.metadata.version
         checked = check_files(files)
         existing = self._store().get(name, version)
-        if existing is not None:
-            if dict(existing.files) == checked:
-                # 바뀌는 것이 없는 저장은 배포 중이어도 막을 이유가 없다 — 같은 PUT 을
-                # 다시 보내는 것이 거절되면 재시도가 실패로 보인다
-                return existing
+        if existing is None:
+            self._refuse_if_in_use("agent", name)
+            # 확인과 쓰기를 저장소의 원자적 생성 하나로 — 다른 프로세스가 사이에 같은 버전을
+            # 넣었으면 지고, 이긴 쪽의 기록으로 아래 불변성 판정을 한다 (#798)
+            self._store().create(Materials(agent=name, version=version, files=checked))
+            existing = self._store().get(name, version)
+            assert existing is not None  # noqa: S101 — 방금 적재했거나 다른 쪽이 적재했다
+        if dict(existing.files) != checked:
             raise _version_conflict("agent materials", name, existing=version, proposed=version)
-        self._refuse_if_in_use("agent", name)
-        self._store().put(Materials(agent=name, version=version, files=checked))
-        stored = self._store().get(name, version)
-        assert stored is not None  # noqa: S101 — 방금 적재했다
-        # 적재 시점이 찍힌 **저장된** 기록을 돌려준다. 넣은 것을 그대로 돌려주면 같은 쓰기가
-        # PUT 응답과 이후 GET 에서 다르게 보인다
-        return stored
+        # 바뀌는 것이 없는 저장은 배포 중이어도 막을 이유가 없다 — 같은 PUT 을 다시 보내는 것이
+        # 거절되면 재시도가 실패로 보인다. 적재 시점이 찍힌 **저장된** 기록을 돌려준다 — 넣은 것을
+        # 그대로 돌려주면 같은 쓰기가 PUT 응답과 이후 GET 에서 다르게 보인다
+        return existing
 
     def delete_materials(self, name: str) -> bool:
         """Clear the materials for an agent's current version — the declaration stays.

@@ -16,11 +16,15 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
+import structlog
+
 from aaestro.access.model import Effect, Mode, ResourceKind, Rule
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
+
+log = structlog.get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -269,11 +273,12 @@ class SqliteAccessStore:
         """한 번에 커밋하거나 아무것도 남기지 않는다 — 연결은 autocommit 이라 직접 연다."""
         with self._lock:
             conn = self._connect()
-            conn.execute("BEGIN IMMEDIATE")
             try:
+                conn.execute("BEGIN IMMEDIATE")
                 yield conn
+                conn.execute("COMMIT")
             except sqlite3.Error as err:
-                conn.execute("ROLLBACK")
+                self._abandon(conn)
                 raise AaestroError(
                     category=ErrorCategory.STORAGE,
                     code=ErrorCode.STOR_003,
@@ -281,9 +286,30 @@ class SqliteAccessStore:
                     details={"path": str(self.path)},
                 ) from err
             except BaseException:
-                conn.execute("ROLLBACK")
+                self._abandon(conn)
                 raise
-            conn.execute("COMMIT")
+
+    def _abandon(self, conn: sqlite3.Connection) -> None:
+        """열린 트랜잭션을 닫는다 — COMMIT 이 실패해도 트랜잭션은 열려 있어 다음 BEGIN 이 거절된다.
+
+        ROLLBACK 도 실패하면 연결을 버린다 (닫으면 sqlite 가 되돌리고 다음 사용이 다시 연다). 그
+        실패는 WARN 으로만 남긴다 — 호출자에게는 원래 예외가 그대로 간다.
+        """
+        if not conn.in_transaction:
+            return
+        try:
+            conn.execute("ROLLBACK")
+        except sqlite3.Error as err:
+            log.warning(
+                "access store rollback failed; connection reopened on next use",
+                error_code=ErrorCode.STOR_003,
+                path=str(self.path),
+                error=type(err).__name__,
+            )
+            self._conn = None
+            # 이미 버린 연결이다 — 닫기 실패는 위 WARN 이상으로 알릴 것이 없다
+            with contextlib.suppress(sqlite3.Error):
+                conn.close()
 
     def revoke_identities(self, deployment_id: str, at: float) -> int:
         with self._transaction() as conn:

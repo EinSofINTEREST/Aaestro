@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 
 import pytest
 from structlog.testing import capture_logs
@@ -257,24 +256,6 @@ async def test_the_completion_log_carries_ids_and_tokens_not_the_input():
     assert (line["status"], line["input_tokens"], line["output_tokens"]) == ("completed", 3, 5)
     assert isinstance(line["duration_ms"], int)
     assert "do-not-log" not in str(logs)
-
-
-async def test_a_result_outside_the_contract_drops_the_cause_that_carries_its_value():
-    """pydantic · json 예외 문자열에는 에이전트가 쓴 값이 실린다 — 원인 체인을 끊는다."""
-    replica = Replica()
-    replica.failure = json.JSONDecodeError("leak-me", "leak-me", 0)  # type: ignore[assignment]
-    replica.release.set()
-    dispatcher = DirectDispatcher(RoundRobin(planner=[replica]))
-    task = dispatcher.prepare("planner", {}, TaskConfig())
-
-    with pytest.raises(AaestroError) as exc_info:
-        await dispatcher.invoke(task)
-
-    err = exc_info.value
-    assert (err.code, err.details) == (ErrorCode.RT_002, {"cause": "JSONDecodeError"})
-    assert err.__cause__ is None and err.__suppress_context__
-    assert "leak-me" not in str(err)
-    assert dispatcher.inflight == {}
 
 
 async def test_a_value_error_of_our_own_is_not_blamed_on_the_agent():

@@ -278,3 +278,17 @@ def test_the_warning_covers_only_the_graph_being_validated():
     )
 
     assert not [w for w in report.warnings if w.check == "decision"]
+
+
+@pytest.mark.parametrize(
+    ("use", "question"),
+    [
+        ("recall_filter", "triage.contains_instructions"),
+        ("input_screen", "triage.memory_is_relevant"),
+    ],
+)
+def test_a_question_whose_state_slots_differ_from_the_use_is_mod_004(use, question):
+    report = validate(decision(**{use: {"question": question}}))
+
+    assert decision_codes(report) == [ErrorCode.MOD_004]
+    assert report.findings[0].details["use"] == use

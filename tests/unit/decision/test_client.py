@@ -11,6 +11,7 @@ from aaestro.core.errors import AaestroError, CircuitState
 from aaestro.decision.client import DecisionClient
 from aaestro.decision.providers.jev import JevDecisionModel
 from aaestro.observability.metrics import Metrics
+from tests.fixtures.log_render import rendered
 
 PRED = Question(name="triage.relevant", kind=QuestionKind.PREDICATE, ask="x")
 RATING = Question(
@@ -270,3 +271,121 @@ async def test_answer_count_mismatch_takes_the_unavailable_path_in_a_use():
     )
 
     assert kept == [True, True]
+
+
+class _Raw:
+    """어댑터가 변환하지 못한 날 예외를 던지는 provider."""
+
+    max_questions = 200
+    max_state_chars = 16_000
+
+    def __init__(self, exc: BaseException) -> None:
+        self.exc = exc
+        self.calls = 0
+
+    async def decide(self, state, questions):
+        self.calls += 1
+        raise self.exc
+
+
+async def test_raw_provider_exception_becomes_dec_001_and_is_counted():
+    metrics = Metrics()
+    provider = _Raw(ValueError("secret value"))
+    client = DecisionClient(
+        provider=provider,
+        agent="planner",
+        provider_kind="jev",
+        model="jev-1",
+        metrics=metrics,
+        sleep=_no_sleep,
+    )
+
+    with pytest.raises(AaestroError) as caught:
+        await client.decide("s", [PRED], task_id="t", use="recall_filter")
+
+    assert caught.value.code == "DEC_001"
+    assert caught.value.retryable is True
+    assert caught.value.details == {"error_type": "ValueError"}
+    assert "secret" not in str(caught.value)
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert provider.calls == 1  # 결함이라 재시도하지 않는다
+    assert _calls(metrics, "failed") == 1.0
+    assert _unavailable(metrics, "error") == 1.0
+    assert client.breaker._failures == 1
+
+
+async def test_raw_provider_exception_takes_the_original_path_in_a_use():
+    from aaestro.decision.uses import BoundQuestion, filter_relevant
+
+    client = DecisionClient(
+        provider=_Raw(RuntimeError("boom")),
+        agent="planner",
+        provider_kind="jev",
+        model="jev-1",
+        sleep=_no_sleep,
+    )
+
+    kept = await filter_relevant(
+        client,
+        BoundQuestion(question=PRED, slots=("task", "memory")),
+        task_text="t",
+        memories=["a"],
+        task_id="t",
+        keep_uncertain=True,
+    )
+
+    assert kept == [True]
+
+
+async def test_cancellation_is_not_swallowed_by_the_provider_boundary():
+    client = DecisionClient(
+        provider=_Raw(asyncio.CancelledError()),
+        agent="planner",
+        provider_kind="jev",
+        model="jev-1",
+        sleep=_no_sleep,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await client.decide("s", [PRED], task_id="t", use="recall_filter")
+
+
+class _Returns:
+    max_questions = 200
+    max_state_chars = 16_000
+
+    async def decide(self, state, questions):
+        return None
+
+
+async def test_provider_returning_a_non_list_is_dec_001_and_counted():
+    metrics = Metrics()
+    client = DecisionClient(
+        provider=_Returns(), agent="planner", provider_kind="jev", model="jev-1", metrics=metrics
+    )
+
+    with pytest.raises(AaestroError) as caught:
+        await client.decide("s", [PRED], task_id="t", use="recall_filter")
+
+    assert caught.value.code == "DEC_001"
+    assert caught.value.details == {"error_type": "TypeError"}
+    assert _calls(metrics, "failed") == 1.0
+    assert _unavailable(metrics, "error") == 1.0
+
+
+async def test_raw_exception_text_reaches_no_log_line():
+    from structlog.testing import capture_logs
+
+    client = DecisionClient(
+        provider=_Raw(RuntimeError("cannot parse state SECRET_BODY")),
+        agent="planner",
+        provider_kind="jev",
+        model="jev-1",
+        sleep=_no_sleep,
+    )
+
+    with capture_logs() as logs, pytest.raises(AaestroError):
+        await client.decide("SECRET_BODY", [PRED], task_id="t", use="input_screen")
+
+    assert logs
+    assert "SECRET_BODY" not in rendered(logs)
