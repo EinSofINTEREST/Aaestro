@@ -347,6 +347,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | A2A 호출 깊이 초과 | `a2a` | `A2A_005` | 아니오 |
 | A2A 본문 필수 필드 누락 (callee 측 거절) | `validation` | `VAL_001` | 아니오 |
 | A2A 본문 · 식별자 형식 오류 (callee 측 거절) | `validation` | `VAL_002` | 아니오 |
+| 위임할 태스크 입력을 본문으로 인코딩할 수 없음 (caller 측 전송 전 거절 — 짝 없는 surrogate · JSON 이 아닌 값, `details.kind: not_encodable`, circuit breaker 에 세지 않음) | `validation` | `VAL_002` | 아니오 |
 | 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
 | 강제 지점이 받은 판정 대상 (CONNECT 목적지 · 원격 MCP 도구 이름) 이 target 규칙 (1–512자, 공백 · C0 없음) 을 어김 — 레지스트리에 묻지 않고 거절 | `validation` | `VAL_002` | 아니오 |

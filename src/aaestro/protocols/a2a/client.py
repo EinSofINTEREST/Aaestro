@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import errno
+import json
 import socket
 import time
 from contextlib import nullcontext
@@ -104,6 +105,38 @@ def _failed_before_connect(err: OSError) -> bool:
     )
 
 
+def _check_encodable(caller: str, callee: str, task: TaskRequest) -> None:
+    """보낼 수 없는 입력 (짝 없는 surrogate · JSON 이 아닌 값) 을 전송 전에 거절한다.
+
+    전송 중에 터지면 시작 여부를 알 수 없는 끊김 (A2A_003 cutoff) 으로 읽혀 멀쩡한 peer 의
+    breaker 가 센다. SDK 본문과 같은 인코딩 (``build_message``) 으로 잰다.
+    """
+    try:
+        json.dumps(task.input, ensure_ascii=False).encode()
+    except (TypeError, ValueError):
+        # 원인 문자열은 받은 값을 든다 — 필드 이름과 사유 종류만 남긴다 (03 A2A Client Rules 8)
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message=f"a2a task input is not encodable: {callee}",
+            agent=caller,
+            retryable=False,
+            details={
+                "field": "input",
+                "kind": "not_encodable",
+                "a2a_caller": caller,
+                "a2a_callee": callee,
+            },
+        ) from None
+
+
+def _unreachable_reason(err: AaestroError) -> str | None:
+    if err.code != ErrorCode.A2A_002:
+        return None
+    reason = err.details.get("reason", err.details.get("cause"))
+    return reason if isinstance(reason, str) else None
+
+
 @dataclass
 class A2AClient:
     """One agent's outbound A2A calls.
@@ -193,6 +226,12 @@ class A2AClient:
             self._record(callee, status=STATUS_FAILED)
             raise
 
+        try:
+            _check_encodable(self.agent, callee, task)
+        except AaestroError:
+            self._record(callee, status=STATUS_FAILED)
+            raise
+
         breaker = self._breaker(callee)
         if not breaker.can_attempt():
             self._record(callee, status=STATUS_FAILED)
@@ -225,6 +264,8 @@ class A2AClient:
                 a2a_callee=callee,
                 a2a_task_id=task.task_id,
                 error_code=err.code,
+                # A2A_002 사유는 고정 문구 · 예외 종류 이름 — A2A_003 의 reason 은 peer 글일 수 있다
+                reason=_unreachable_reason(err),
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
             self._record(callee, status=STATUS_FAILED)
