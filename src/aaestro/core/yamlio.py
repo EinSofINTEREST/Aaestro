@@ -206,20 +206,26 @@ def _document_or_failure(path: Path) -> YamlReadError | Any:
     던지는 것은 호출자가 ``except`` 블록 밖에서 한다 — 블록 안에서 던지면 입력 조각을 실은
     원인 예외 (``UnicodeDecodeError.object`` 는 파일 바이트 전체다) 가 ``__context__`` 에 남는다.
     """
-    loader: _PositionLoader | None = None
     try:
         # 상한 + 1 바이트까지만 읽는다 — 파싱 전에 재고, 큰 파일을 통째로 올리지 않는다
         with path.open("rb") as handle:
             data = handle.read(MAX_YAML_BYTES + 1)
-        if len(data) > MAX_YAML_BYTES:
-            return YamlReadError(TOO_LARGE)
-        loader = _PositionLoader(data.decode("utf-8"))
-        return _load(loader)
     except FileNotFoundError:
         return YamlReadError("file not found", missing=True)
     except OSError as err:
         # strerror 는 OS 의 고정 문구다 ("Permission denied") — 파일 내용이 아니다
         return YamlReadError(err.strerror or type(err).__name__)
+    return _parsed_or_failure(data)
+
+
+def _parsed_or_failure(data: bytes) -> YamlReadError | Any:
+    """바이트를 문서로, 또는 실패를 :class:`YamlReadError` 로 돌려준다 (던지지 않는 이유는 위)."""
+    if len(data) > MAX_YAML_BYTES:
+        return YamlReadError(TOO_LARGE)
+    loader: _PositionLoader | None = None
+    try:
+        loader = _PositionLoader(data.decode("utf-8"))
+        return _load(loader)
     except UnicodeError:
         return YamlReadError(NOT_UTF8)
     except RecursionError:
@@ -235,6 +241,22 @@ def _document_or_failure(path: Path) -> YamlReadError | Any:
         # ``KeyboardInterrupt`` 등 ``BaseException`` 은 받지 않는다
         line = loader.failed_line if loader is not None else None
         return YamlReadError(UNCONSTRUCTIBLE + (f" at line {line}" if line else ""))
+
+
+def load_yaml_bytes(data: bytes) -> Any:
+    """Parse YAML bytes already read — the same checks as :func:`load_yaml_file` minus the read.
+
+    이미 읽은 바이트를 같은 규칙 (상한 · UTF-8 · 중복 키) 으로 읽는다. 읽은 바이트를 다른 곳에
+    그대로 쓰는 호출자 (이미지 빌드, #797) 가 **쓰는 그 바이트** 를 검증할 때 쓴다.
+
+    Raises:
+        YamlReadError: Oversized, non-UTF-8, unparseable, or duplicate-key input. The reason
+            carries no piece of the input and the cause chain is cut.
+    """
+    result = _parsed_or_failure(data)
+    if isinstance(result, YamlReadError):
+        raise result
+    return result
 
 
 def load_yaml_file(path: Path) -> Any:
@@ -256,6 +278,7 @@ __all__ = [
     "MAX_YAML_BYTES",
     "DuplicateKeyError",
     "YamlReadError",
+    "load_yaml_bytes",
     "load_yaml_file",
     "safe_load_unique",
     "yaml_problem",

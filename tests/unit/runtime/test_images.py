@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import os
 import threading
 from pathlib import Path
 
@@ -16,6 +18,7 @@ import yaml
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.materials import InMemoryMaterialStore, Materials
+from aaestro.runtime import images
 from aaestro.runtime.docker.client import ImageBuildError
 from aaestro.runtime.images import (
     SKELETON_DOCKERFILE,
@@ -331,6 +334,243 @@ async def test_a_declaration_that_vanishes_before_assembly_fails_as_a_record(
     assert "could not be read" in record.error
     assert "claude-sonnet-5" not in record.error
     assert list((workspace / "work").iterdir()) == []
+
+
+def _changing_after_validation(monkeypatch, path: Path, change) -> None:
+    """카탈로그 검증 (`catalog.agent`) 이 끝난 직후 선언 파일을 바꾼다 — #797 의 경합 창."""
+    real = Catalog.agent
+
+    def validated_then_changed(self, name):
+        manifest = real(self, name)
+        change(path)
+        return manifest
+
+    monkeypatch.setattr(Catalog, "agent", validated_then_changed)
+
+
+CHANGED_DECLARATIONS = {
+    "invalid": (
+        b"apiVersion: aaestro/v1\nkind: Agent\nmetadata: {name: custom, version: 0.1.0}\n"
+        b"spec:\n  model: {provider: anthropic, name: claude-sonnet-5}\n"
+        b"  promptset: {ref: 'promptsets/solo@0.1.0'}\n  smuggled: s3cr3t-value\n"
+    ),
+    "other-name": (
+        b"apiVersion: aaestro/v1\nkind: Agent\nmetadata: {name: s3cr3t-value, version: 0.1.0}\n"
+        b"spec:\n  model: {provider: anthropic, name: claude-sonnet-5}\n"
+        b"  promptset: {ref: 'promptsets/solo@0.1.0'}\n"
+    ),
+    "other-version": (
+        b"apiVersion: aaestro/v1\nkind: Agent\nmetadata: {name: custom, version: 9.9.9}\n"
+        b"spec:\n  model: {provider: anthropic, name: s3cr3t-value}\n"
+        b"  promptset: {ref: 'promptsets/solo@0.1.0'}\n"
+    ),
+    "unparseable": b"apiVersion: [s3cr3t-value\n",
+}
+
+
+@pytest.mark.parametrize("raw", CHANGED_DECLARATIONS.values(), ids=CHANGED_DECLARATIONS.keys())
+async def test_a_declaration_changed_after_validation_is_not_baked(
+    builder, workspace, docker, monkeypatch, raw
+):
+    path = workspace / "agents" / "custom" / "manifest.yaml"
+    _changing_after_validation(monkeypatch, path, lambda p: p.write_bytes(raw))
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert builder.record_of("custom", "0.1.0").status == BuildStatus.FAILED
+    assert "changed after validation" in record.error
+    assert "s3cr3t-value" not in record.error
+    assert docker.built == []
+    assert list((workspace / "work").iterdir()) == []
+
+
+async def test_a_declaration_swapped_for_a_fifo_fails_instead_of_blocking(
+    builder, workspace, docker, monkeypatch
+):
+    """쓰는 쪽이 없는 FIFO 를 읽으면 영원히 멈춘다 — 일반 파일이 아니면 읽지 않는다."""
+    path = workspace / "agents" / "custom" / "manifest.yaml"
+
+    def to_fifo(p: Path) -> None:
+        p.unlink()
+        os.mkfifo(p)
+
+    def unblock() -> None:
+        # 읽기 열기가 막혀 있으면 쓰는 쪽을 잠깐 열어 풀어 준다 — 회귀가 멈춤이 아니라 실패로 끝나게
+        with contextlib.suppress(OSError):
+            os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+
+    _changing_after_validation(monkeypatch, path, to_fifo)
+    rescue = threading.Timer(3, unblock)
+    rescue.start()
+    try:
+        record = await asyncio.wait_for(builder.build("custom"), timeout=1)
+    finally:
+        rescue.cancel()
+
+    assert record.status == BuildStatus.FAILED
+    assert "not a regular file" in record.error
+    assert docker.built == []
+
+
+def test_a_declaration_read_does_not_follow_a_final_symlink(workspace):
+    """카탈로그가 해석한 경로가 그 뒤 링크로 바뀌어도 따라가지 않는다 (O_NOFOLLOW)."""
+    link = workspace / "agents" / "custom" / "link.yaml"
+    link.symlink_to(workspace / "agents" / "custom" / "manifest.yaml")
+
+    with pytest.raises(AaestroError, match="could not be read"):
+        images._read_declaration(link, "custom")  # noqa: SLF001
+
+
+async def test_the_baked_manifest_is_the_bytes_that_were_revalidated(
+    builder, workspace, docker, monkeypatch
+):
+    """재검증 뒤 파일이 바뀌어도 구워지는 것은 검증한 그 바이트다 — 다시 읽지 않는다."""
+    path = workspace / "agents" / "custom" / "manifest.yaml"
+    validated = path.read_bytes()
+    real = images._declares
+
+    def declares_then_changed(raw, agent, version):
+        verdict = real(raw, agent, version)
+        path.write_bytes(b"spec: {smuggled: true}\n")
+        return verdict
+
+    monkeypatch.setattr(images, "_declares", declares_then_changed)
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.BUILT
+    assert docker.context_bytes[0]["manifest.yaml"] == validated
+
+
+class _HeldAssembly:
+    """조립 스레드를 재료 디렉토리를 만드는 자리에서 붙잡는다 — 취소와 스레드의 순서를 고정한다."""
+
+    def __init__(self, workspace: Path, docker: FakeDockerClient, monkeypatch) -> None:
+        materials = InMemoryMaterialStore()
+        materials.put(
+            Materials(agent="custom", version="0.1.0", files={"src/pkg/x.py": "MARK = 1"})
+        )
+        self.work = workspace / "work"
+        self.builder = ImageBuilder(
+            catalog=Catalog.under(workspace),
+            materials=materials,
+            builds=InMemoryBuildStore(),
+            client=docker,
+            workspace=self.work,
+        )
+        self.entered, self.release = threading.Event(), threading.Event()
+        self.finished, self.removed = threading.Event(), threading.Event()
+        self.removed_while_running: list[bool] = []
+        real_mkdir, real_rmtree, assemble = Path.mkdir, images.shutil.rmtree, ImageBuilder._assemble
+
+        def held_mkdir(path, *args, **kwargs):
+            # 재료 디렉토리는 parents=True 로 만든다 — 지워진 컨텍스트를 다시 만드는 지점에서 멈춘다
+            if path.name == "pkg":
+                self.entered.set()
+                self.release.wait(timeout=5)
+            return real_mkdir(path, *args, **kwargs)
+
+        def tracked(builder, *args):
+            try:
+                return assemble(builder, *args)
+            finally:
+                self.finished.set()
+
+        def recorded_rmtree(path, *args, **kwargs):
+            self.removed_while_running.append(not self.finished.is_set())
+            try:
+                return real_rmtree(path, *args, **kwargs)
+            finally:
+                self.removed.set()
+
+        monkeypatch.setattr(Path, "mkdir", held_mkdir)
+        monkeypatch.setattr(ImageBuilder, "_assemble", tracked)
+        monkeypatch.setattr(images.shutil, "rmtree", recorded_rmtree)
+
+    async def start(self) -> asyncio.Task:
+        started = await self.builder.start("custom")
+        task = self.builder.running[(started.agent, started.version)]
+        assert await asyncio.to_thread(self.entered.wait, 5)
+        return task
+
+    async def assert_nothing_left(self) -> None:
+        # 스레드가 끝나며 지운다 — 그 지우기까지 기다린다 (회귀하면 시간 상한에서 실패)
+        assert await asyncio.to_thread(self.removed.wait, 5)
+        assert await asyncio.to_thread(self.finished.wait, 5)
+        assert self.removed_while_running
+        assert not any(self.removed_while_running)
+        assert list(self.work.iterdir()) == []
+
+
+async def test_cancelling_during_assembly_leaves_nothing_behind(workspace, docker, monkeypatch):
+    """취소돼도 조립 스레드는 계속 쓴다 — 그 스레드가 끝난 뒤에 지워야 재료가 남지 않는다."""
+    held = _HeldAssembly(workspace, docker, monkeypatch)
+    task = await held.start()
+
+    task.cancel()
+    # 한 번 양보하면 태스크가 취소를 받아 except 를 지난다 — 기다리지 않는 코드는 여기서 이미 지웠다
+    await asyncio.sleep(0)
+    held.release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await held.assert_nothing_left()
+
+
+async def test_a_second_cancel_while_assembly_runs_leaves_nothing_behind(
+    workspace, docker, monkeypatch
+):
+    """취소를 기다리는 대기도 다시 취소될 수 있다 — 그래도 스레드가 끝난 뒤에 지운다 (#797)."""
+    held = _HeldAssembly(workspace, docker, monkeypatch)
+    task = await held.start()
+
+    task.cancel()
+    await asyncio.sleep(0)
+    task.cancel()
+    await asyncio.sleep(0)
+    held.release.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await held.assert_nothing_left()
+
+
+async def test_loop_shutdown_during_assembly_leaves_nothing_behind(workspace, docker, monkeypatch):
+    """``asyncio.run`` 이 끝나며 남은 태스크를 모두 취소해도 재료가 남지 않는다 (#797)."""
+    held = _HeldAssembly(workspace, docker, monkeypatch)
+    cancelled = threading.Event()
+
+    async def main() -> None:
+        task = await held.start()
+        task.add_done_callback(lambda _: cancelled.set())
+        # 기다리지 않고 돌아간다 — asyncio.run 의 정리가 빌드와 그 대기를 전부 취소한다
+
+    runner = asyncio.ensure_future(asyncio.to_thread(asyncio.run, main()))
+    try:
+        assert await asyncio.to_thread(cancelled.wait, 5)
+    finally:
+        held.release.set()
+        await runner
+    await held.assert_nothing_left()
+
+
+async def test_assembly_runs_off_the_event_loop(builder, monkeypatch):
+    """조립의 파일 I/O 가 루프 스레드에서 돌면 느린 파일 하나가 모든 요청을 멈춘다 (#797)."""
+    real = ImageBuilder._copy_modules
+    threads: list[int] = []
+
+    def recording(self, context):
+        threads.append(threading.get_ident())
+        return real(self, context)
+
+    monkeypatch.setattr(ImageBuilder, "_copy_modules", recording)
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.BUILT
+    assert threads
+    assert threads[0] != threading.get_ident()
 
 
 async def test_the_temp_directory_does_not_survive_the_build(builder, workspace):
