@@ -9,6 +9,7 @@ dict 만 봐서 재시작을 넘는 재개가 `NF_001` 로 실패했다 (#186).
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -353,6 +354,46 @@ async def test_resume_point_completed_iteration_keeps_output_and_boundary(store_
 
     assert state["plan"] == "P-new"
     assert boundary == 0
+
+
+class SiblingNeverFinishes(FixedOutput):
+    """classifier 가 끝나지 않는다 — watcher 의 라우터 예외가 그 형제를 취소한다."""
+
+    async def invoke(self, node: Any, task: Any) -> TaskResult:
+        if node.id == "classifier":
+            await asyncio.Event().wait()
+        return await super().invoke(node, task)
+
+
+async def test_resume_point_router_failure_with_unfinished_sibling_reuses_the_iteration_input(
+    store_path,
+):
+    # 라우터가 실패한 watcher 는 next 에서 빠지고, 취소된 classifier 만 next 에 남는다
+    topology = make_service(
+        state=ROUTER_FIELDS,
+        nodes=[*ROUTER_NODES, {"id": "classifier", "agent": "agents/classifier@0.1.0"}],
+        edges=[
+            {"from": "START", "to": "watcher"},
+            {"from": "START", "to": "classifier"},
+            ROUTE_TO_NOTIFIER,
+            ROUTE_TO_END,
+            {"from": "classifier", "to": "END"},
+            {"from": "notifier", "to": "END"},
+        ],
+    )
+    checkpointer = build_checkpointer("memory")
+    submitter = process(
+        store_path, SiblingNeverFinishes({"mode": "c", "plan": "P-new"}), checkpointer
+    )
+    handle = await submitter.start_service(
+        topology, ROUTER_OLD_INPUT, run_id="svc", max_iterations=1, sleep=no_sleep
+    )
+    await submitter.services[handle.run_id]
+
+    state, boundary, _ = await submitter._resume_point(topology, handle)
+
+    assert state["plan"] == "P-old"  # 끝난 회차로 보지 않고 같은 입력으로 다시 돈다
+    assert boundary is None
 
 
 class RecordsWatcherInput:

@@ -625,7 +625,7 @@ class RunSubmitter:
 
         끝까지 간 iteration 의 **출력** 은 압축 전이다 — 살아 있는 루프는 그것을 압축해 다음
         입력을 만들었을 것이므로, 재개도 그 경계 (iteration 인덱스) 를 다시 지나야 한다.
-        실패한 iteration (라우터 예외는 next 가 비지만 실패 task 가 남는다, #830) 의 **입력** 은
+        실패한 iteration (라우터 예외의 실패 task 는 next 에서 빠진다, #830) 의 **입력** 은
         이미 경계를 지난 값이라 다시 지날 것이 없다 (None).
         """
         # state 만 읽고 노드를 실행하지 않는다 — 모델 해석기를 넘겨도 쓰이지 않는다
@@ -725,7 +725,7 @@ class RunSubmitter:
                 }
             }
             if initial_state is None:
-                # 라우터 예외로 실패한 run 은 next 가 비어 ainvoke(None) 이 노드 없이 끝난다 (#830)
+                # 라우터가 실패한 task 는 next 에 없어 ainvoke(None) 이 그 갈래를 건너뛴다 (#830)
                 failed = _failed_at_routing(await graph.aget_state(config))
                 if failed is not None:
                     raise _routing_failure(failed, handle, topology.metadata.name)
@@ -800,10 +800,14 @@ class RunSubmitter:
 
 
 def _failed_at_routing(snapshot: Any) -> Any | None:
-    """라우터 예외로 끝난 snapshot 의 실패 task — next 가 비고 error 가 남는다. 아니면 None."""
-    if snapshot.next:
-        return None
-    return next((task for task in snapshot.tasks if task.error), None)
+    """라우터 예외로 끝난 snapshot 의 실패 task — error 가 남았는데 next 에 없다. 아니면 None.
+
+    노드 예외로 실패한 task 는 next 에 남아 재개가 다시 돌린다. 출력을 쓴 뒤 라우터가 실패한
+    task 는 next 에서 빠진다 — 병렬 형제가 끝나지 않아 next 가 비지 않아도 그렇다 (#830).
+    """
+    return next(
+        (task for task in snapshot.tasks if task.error and task.name not in snapshot.next), None
+    )
 
 
 def _routing_failure(task: Any, handle: RunHandle, graph: str) -> AaestroError:

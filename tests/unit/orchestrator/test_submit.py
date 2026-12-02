@@ -6,6 +6,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from aaestro.core.agent import TaskResult
@@ -317,6 +319,44 @@ async def test_resume_after_router_failure_fails_without_rerunning_nodes(
     assert result.error.details["node_id"] == "watcher"
     assert len(runtime.invoked) == calls  # 노드를 다시 돌리지 않았다
     assert submit.manager.runs[run_id].status is RunStatus.FAILED
+
+
+class SiblingCancelledRuntime(ScriptedRuntime):
+    """classifier 의 첫 호출이 끝나지 않는다 — watcher 의 라우터 예외가 그 형제를 취소한다."""
+
+    async def invoke(self, node, task):
+        if node.id == "classifier" and "classifier" not in self.invoked:
+            self.invoked.append(node.id)
+            await asyncio.Event().wait()
+        return await super().invoke(node, task)
+
+
+async def test_resume_after_router_failure_with_unfinished_sibling_fails():
+    # 라우터가 실패한 watcher 는 next 에서 빠지고, 취소된 형제 classifier 만 next 에 남는다
+    topology = make_mission(
+        state=ROUTER_STATE,
+        nodes=[*ROUTER_NODES, {"id": "classifier", "agent": "agents/classifier@0.1.0"}],
+        edges=[
+            {"from": "START", "to": "watcher"},
+            {"from": "START", "to": "classifier"},
+            {"from": "watcher", "to": "notifier", "condition": 'state.mode == "a"'},
+            {"from": "classifier", "to": "END"},
+            {"from": "notifier", "to": "END"},
+        ],
+    )
+    runtime = SiblingCancelledRuntime({"watcher": {"mode": "c"}})
+    submit = submitter(runtime)
+    failed = await submit.submit(topology, {"query": "q"}, run_id="run-router-fan-out")
+    assert failed.status is RunStatus.FAILED
+    assert failed.error.code == ErrorCode.GRAPH_001
+
+    result = await submit.resume(topology, "run-router-fan-out")
+
+    # 형제만 다시 돌고 라우팅되지 않은 watcher 갈래를 버린 채 완료하지 않는다
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == ErrorCode.GRAPH_002
+    assert result.error.details["node_id"] == "watcher"
+    assert runtime.invoked.count("classifier") == 1
 
 
 async def test_submit_wraps_unexpected_graph_exception_as_internal_failure(monkeypatch):
