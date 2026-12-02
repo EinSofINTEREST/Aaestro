@@ -67,6 +67,19 @@ class DirectTask:
 
 
 @dataclass(frozen=True)
+class DirectCancelReceipt:
+    """Where a direct cancel went and whether it is held for the stream to resend.
+
+    ``held`` 가 True 면 에이전트가 아직 그 태스크를 추적하지 않아 (``NF_001``) 취소를 보관했다 —
+    스트림이 업스트림을 열기 전이면 열지 않고, 열었으면 다음 업스트림 이벤트 때 다시 보낸다.
+    """
+
+    task_id: str
+    agent: str
+    held: bool
+
+
+@dataclass(frozen=True)
 class DirectSteerReceipt:
     """Where a direct steer went and whether the agent could take it.
 
@@ -85,12 +98,33 @@ class DirectDispatcher:
 
     Attributes:
         inflight: ``run_id`` → 진행 중 태스크. ``invoke`` · ``stream`` 이 도는 동안만 있다 —
-            넣고 빼는 사이에 await 가 없어 락이 필요 없다.
+            넣고 빼는 사이에 await 가 없어 락이 필요 없다. 스트림은 id 를 응답 헤더로 먼저
+            알리므로 라우트가 헤더 전에 ``track`` 하고, 응답이 끝날 때 ``release`` 한다.
     """
 
     def __init__(self, launcher: AgentLauncher) -> None:
         self._launcher = launcher
         self.inflight: dict[str, DirectTask] = {}
+        # 스트림 태스크의 run id — 보관한 취소를 다시 보낼 수 있는 것은 스트림뿐이다
+        self._streams: set[str] = set()
+        # 에이전트가 아직 추적 전이라 보관한 취소 — 태스크 수명 동안만 (release 가 지운다)
+        self._held: set[str] = set()
+
+    def track(self, task: DirectTask) -> None:
+        """Mark a stream task in flight before its ids are announced.
+
+        스트림 태스크를 진행 중으로 올린다 — id 를 알리기 전에. 헤더 뒤의 취소 · steer 가
+        ``NF_001`` 이 되지 않게. 짝은 ``release`` 다 (생성기가 시작되지 않아도 응답이 부른다).
+        """
+        self.inflight[task.run_id] = task
+        self._streams.add(task.run_id)
+
+    def release(self, task: DirectTask) -> None:
+        """Forget a task and its held cancel — idempotent."""
+        if self.inflight.get(task.run_id) is task:
+            del self.inflight[task.run_id]
+            self._streams.discard(task.run_id)
+            self._held.discard(task.run_id)
 
     def prepare(self, agent: str, task_input: dict[str, Any], config: TaskConfig) -> DirectTask:
         """Issue ids and pick the replica — no I/O.
@@ -144,7 +178,7 @@ class DirectDispatcher:
             _log_end(task, TaskStatus.FAILED, ModelUsage(), started)
             raise
         finally:
-            self.inflight.pop(task.run_id, None)
+            self.release(task)
         _log_end(task, result.status, result.usage, started)
         return result
 
@@ -160,16 +194,23 @@ class DirectDispatcher:
         usage = ModelUsage()
         # ControlClient.stream 은 async generator 다 — 선언 타입이 AsyncIterator 일 뿐이다
         upstream = cast("AsyncGenerator[TaskEvent, None]", task.client.stream(task.request))
-        self.inflight[task.run_id] = task
+        self.track(task)
         try:
             terminal: DoneEvent | ErrorEvent | None = None
+            if task.run_id in self._held:
+                # 업스트림을 열기 전에 온 취소 — 열지 않는다 (에이전트에서 시작하지 않는다)
+                terminal = DoneEvent(task_id=task.task_id, status=TaskStatus.CANCELED)
             try:
-                async for event in upstream:
-                    if isinstance(event, DoneEvent | ErrorEvent):
-                        # 종료 이벤트는 하나다 — 그 뒤의 것은 중계하지 않는다 (02 API Rules 6)
-                        terminal = event
-                        break
-                    yield event.model_copy(update={"task_id": task.task_id})
+                if terminal is None:
+                    async for event in upstream:
+                        if isinstance(event, DoneEvent | ErrorEvent):
+                            # 종료 이벤트는 하나다 — 그 뒤의 것은 중계하지 않는다 (02 API Rules 6)
+                            terminal = event
+                            break
+                        if task.run_id in self._held:
+                            # 이벤트가 왔으니 에이전트가 추적한다 — 보관한 취소를 다시 보낸다
+                            await self._resend_cancel(task)
+                        yield event.model_copy(update={"task_id": task.task_id})
             except AaestroError as err:
                 # 깨진 프레임 · 모르는 이벤트도 여기다 — ControlClient 가 RT_002 로 바꿔 온다
                 terminal = ErrorEvent(task_id=task.task_id, error=err.payload())
@@ -184,11 +225,71 @@ class DirectDispatcher:
             await _close(task, upstream)
             yield terminal.model_copy(update={"task_id": task.task_id})
         finally:
-            self.inflight.pop(task.run_id, None)
+            self.release(task)
             try:
                 await _close(task, upstream)  # 소비자가 떠난 경우 — 이미 닫혔으면 아무 일도 없다
             finally:
                 _log_end(task, status, usage, started)
+
+    async def cancel(self, run_id: str) -> DirectCancelReceipt:
+        """Forward a cancel to the replica that took a direct task in flight.
+
+        진행 중 direct 태스크를 받은 레플리카에 취소를 보냅니다 — 다시 라우팅하지 않습니다.
+        접수이지 반영이 아닙니다. 스트림인데 에이전트가 ``NF_001`` (아직 추적 전 — 또는 방금
+        끝냄) 로 답하면 취소를 보관하고 ``held`` 로 돌려줍니다.
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if no direct task with this run id is in flight
+                here, or the agent's ``NF_001`` for an ``invoke`` task; other agent refusals and
+                transport failures pass through ``ControlClient`` unchanged.
+        """
+        task = self.inflight.get(run_id)
+        if task is None:
+            raise _not_in_flight(run_id)
+        try:
+            await task.client.cancel(task.task_id)
+        except AaestroError as err:
+            if err.code != ErrorCode.NF_001 or run_id not in self._streams:
+                raise
+            if self.inflight.get(run_id) is not task:
+                # 기다리는 사이 끝났다 — 보관할 태스크가 없다
+                raise _not_in_flight(run_id) from err
+            self._held.add(run_id)
+            log.info(
+                "cancel held until the agent tracks the task",
+                agent=task.agent,
+                graph=DIRECT_GRAPH,
+                run_id=run_id,
+                task_id=task.task_id,
+            )
+            return DirectCancelReceipt(task_id=task.task_id, agent=task.agent, held=True)
+        return DirectCancelReceipt(task_id=task.task_id, agent=task.agent, held=False)
+
+    async def _resend_cancel(self, task: DirectTask) -> None:
+        """보관한 취소를 다시 보낸다 — 닿으면 표식을 지우고, 또 ``NF_001`` 이면 남긴다.
+
+        그 밖의 실패도 표식을 남긴다 (다음 이벤트에 다시) — 중계는 멈추지 않는다.
+        """
+        try:
+            await task.client.cancel(task.task_id)
+        except AaestroError as err:
+            log.warning(
+                "held cancel not delivered",
+                agent=task.agent,
+                graph=DIRECT_GRAPH,
+                run_id=task.run_id,
+                task_id=task.task_id,
+                error_code=str(err.code),
+            )
+            return
+        self._held.discard(task.run_id)
+        log.info(
+            "cancel forwarded to agent",
+            agent=task.agent,
+            graph=DIRECT_GRAPH,
+            run_id=task.run_id,
+            task_id=task.task_id,
+        )
 
     async def steer(self, run_id: str, text: str, *, by: str) -> DirectSteerReceipt:
         """Forward an operator instruction to a direct task in flight.
@@ -203,12 +304,7 @@ class DirectDispatcher:
         """
         task = self.inflight.get(run_id)
         if task is None:
-            raise AaestroError(
-                category=ErrorCategory.NOT_FOUND,
-                code=ErrorCode.NF_001,
-                message="direct task is not in flight",
-                details={"run_id": run_id},
-            )
+            raise _not_in_flight(run_id)
         supported = await task.client.steer(task.task_id, text, by=by)
         log.info(
             "steer forwarded to agent",
@@ -221,6 +317,16 @@ class DirectDispatcher:
             supported=supported,
         )
         return DirectSteerReceipt(task_id=task.task_id, agent=task.agent, supported=supported)
+
+
+def _not_in_flight(run_id: str) -> AaestroError:
+    """끝났거나 · 모르거나 · 다른 control plane 인스턴스의 direct 태스크."""
+    return AaestroError(
+        category=ErrorCategory.NOT_FOUND,
+        code=ErrorCode.NF_001,
+        message="direct task is not in flight",
+        details={"run_id": run_id},
+    )
 
 
 async def _close(task: DirectTask, upstream: AsyncGenerator[TaskEvent, None]) -> None:
@@ -268,4 +374,10 @@ def _log_end(task: DirectTask, status: str, usage: ModelUsage, started: float) -
     )
 
 
-__all__ = ["DIRECT_GRAPH", "DirectDispatcher", "DirectSteerReceipt", "DirectTask"]
+__all__ = [
+    "DIRECT_GRAPH",
+    "DirectCancelReceipt",
+    "DirectDispatcher",
+    "DirectSteerReceipt",
+    "DirectTask",
+]

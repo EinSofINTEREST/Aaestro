@@ -685,13 +685,18 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
    - run 저장소 · checkpointer 에 기록하지 않는다 (Rule 3). control plane 의 `max_concurrent_runs` 에도 세지 않는다
    - 실행 중 steer 는 `/stream` 이 본문보다 먼저 응답 헤더 `x-aaestro-run` · `x-aaestro-task` 로 알린 run id 로
      한다 — 동기 `/invoke` 의 호출자는 응답 전에 id 를 모른다
-   - 진행 중 direct 태스크의 추적 (run id → 받은 레플리카) 은 control plane 프로세스 메모리다 — 끝나면
-     지우고, control plane 재시작 뒤나 다른 인스턴스에서는 그 id 의 steer · 취소가 `NF_001` 이다
+   - 진행 중 direct 태스크의 추적 (run id → 받은 레플리카) 은 control plane 프로세스 메모리다 — 스트림은
+     id 를 헤더로 알리기 **전에** 올리고 응답이 끝날 때 (본문이 시작되지 않은 끊김 포함) 지운다. control plane
+     재시작 뒤나 다른 인스턴스에서는 그 id 의 steer · 취소가 `NF_001` 이다. 에이전트가 아직 추적하지 않는
+     짧은 창 (헤더 직후 · 첫 이벤트 전) 의 steer 는 에이전트의 `NF_001` 그대로다 — 보관하지 않는다 (남은 한계)
    - 실행 중 취소는 control plane `POST /v1/runs/{run_id}/cancel` (본문 없음, #750) — steer 와 같은 순서로
      run 저장소를 먼저 보고, 기록 없는 `direct-` id 만 그 태스크를 **받은** 레플리카의 `/v1/cancel/{task_id}`
      로 보낸다 (다시 라우팅하지 않는다). 응답은 접수 (`202` `cancel_requested`) 이고 결과는 원래 invoke
-     (`status: canceled`) · stream (`done` / `canceled`) 이 정한다. 끝났거나 모르는 id · 에이전트의 404 는
-     `NF_001`, 형식이 틀린 id 는 `VAL_002` (값 없음), 그래프 run 은 `501` (drain 으로 멈춘다).
+     (`status: canceled`) · stream (`done` / `canceled`) 이 정한다. 스트림을 에이전트가 아직 추적하지 않아
+     404 면 취소를 보관하고 같은 `202` 다 — 업스트림을 열기 전이면 열지 않고 `canceled` 로 끝내고, 열었으면
+     다음 업스트림 이벤트 때 다시 보낸다 (또 404 면 계속 보관, 수명은 태스크와 같다). 첫 이벤트가 늦으면 반영도
+     늦다. 끝났거나 모르는 id · invoke 에 대한 에이전트의 404 는 `NF_001`, 형식이 틀린 id 는 `VAL_002` (값 없음),
+     그래프 run 은 `501` (drain 으로 멈춘다).
      CLI `aaestro agent-invoke` 는 동기 invoke 만이라 실행 중 취소가 없다 — 취소하려면 stream 으로 보낸다
 2. **템플릿 선택**: `node_id` 가 없으므로 promptset 의 `default` 템플릿 사용
    ([04-module-system.md](04-module-system.md) 호환성 규칙)

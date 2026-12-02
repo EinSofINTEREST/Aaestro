@@ -528,7 +528,9 @@ async def test_a_client_that_leaves_mid_stream_clears_the_table_and_the_upstream
     from aaestro.orchestrator.control import _RelayResponse
 
     task = dispatcher.prepare("planner", {}, TaskConfig())
-    response = _RelayResponse(dispatcher.stream(task), headers={})
+    response = _RelayResponse(
+        dispatcher.stream(task), headers={}, release=lambda: dispatcher.release(task)
+    )
 
     async def send(message):
         if message["type"] == "http.response.body":
@@ -871,19 +873,20 @@ async def test_a_malformed_direct_run_id_on_cancel_is_val_002_and_not_logged(age
     assert not carries(logs, forged) and not carries(response.json(), forged)
 
 
-async def test_an_agent_404_on_cancel_is_nf_001_without_the_client_wording():
-    """태스크가 방금 끝났다 — 에이전트 경로를 싣는 클라이언트 문구는 운영자에게 가지 않는다."""
-    agent = Agent(cancel_status=404)
+async def test_an_agent_404_on_an_invoke_cancel_is_nf_001_without_the_client_wording():
+    """invoke 는 취소를 보관하지 않는다 (다시 보낼 이벤트가 없다) — 에이전트 경로를 싣는 클라이언트
+    문구는 운영자에게 가지 않는다."""
+    agent = Agent(cancel_status=404, hold_invoke=True)
     dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
 
     async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
-        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
-        await until(agent.streaming.is_set)
+        invoking = asyncio.create_task(api.post("/v1/agents/planner/invoke", json={"input": {}}))
+        await until(agent.invoking.is_set)
         [run_id] = dispatcher.inflight
         with capture_logs() as logs:
             response = await api.post(f"/v1/runs/{run_id}/cancel")
         agent.gate.set()
-        await streaming
+        await invoking
 
     assert response.status_code == 404
     error = response.json()["error"]
@@ -1025,3 +1028,128 @@ async def test_the_cancel_route_keeps_the_body_limit_and_the_token(agent, dispat
     assert unauthenticated.status_code == 401
     assert (oversized.status_code, oversized.json()["error"]["code"]) == (413, "VAL_002")
     assert agent.bodies("/v1/cancel/") == []
+
+
+# --- 이른 취소: id 를 알린 직후 · 에이전트가 추적하기 전 (#750 리뷰) -----------------------
+
+
+def stream_scope() -> dict:
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/agents/planner/stream",
+        "raw_path": b"/v1/agents/planner/stream",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"content-type", b"application/json"), (b"host", b"cp")],
+        "client": ("127.0.0.1", 1),
+        "server": ("cp", 80),
+    }
+
+
+async def stream_by_hand(app, on_headers):
+    """스트림 요청을 ASGI 로 직접 — 헤더를 받은 순간 (생성기가 돌기 전) ``on_headers`` 를 부른다."""
+    sent = False
+    body: list[bytes] = []
+
+    async def receive():
+        nonlocal sent
+        if sent:  # pragma: no cover - 2.4 경로는 끊김을 기다리지 않는다
+            return {"type": "http.disconnect"}
+        sent = True
+        return {"type": "http.request", "body": b'{"input": {}}', "more_body": False}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            await on_headers(dict(message["headers"]))
+        elif message["type"] == "http.response.body":
+            body.append(message.get("body", b""))
+
+    await app(stream_scope(), receive, send)
+    return b"".join(body).decode()
+
+
+async def test_a_cancel_right_after_the_headers_ends_the_stream_without_starting_it():
+    """헤더와 본문 생성기 사이의 취소 — 표에 이미 있고, 에이전트는 모르니 (404) 보관했다가
+    업스트림을 열지 않고 canceled 로 끝낸다."""
+    agent = Agent(cancel_status=404)
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+    app = create_app(InMemoryRunStore(), direct=dispatcher)
+    answers: list[httpx.Response] = []
+
+    async def cancel(headers):
+        async with api_for(app) as api:
+            answers.append(
+                await api.post(f"/v1/runs/{headers[RUN_HEADER.encode()].decode()}/cancel")
+            )
+
+    with capture_logs() as logs:
+        text = await asyncio.wait_for(stream_by_hand(app, cancel), 5)
+
+    [answer] = answers
+    assert answer.status_code == 202 and answer.json()["status"] == "cancel_requested"
+    frames = parsed_frames(text)
+    assert [(f["type"], f.get("status")) for f in frames] == [("done", "canceled")]
+    assert agent.bodies("/v1/stream") == []  # 에이전트에서 시작하지 않았다
+    assert dispatcher.inflight == {}
+    assert any(e["event"] == "cancel held until the agent tracks the task" for e in logs)
+
+
+class LateTracking(Agent):
+    """스트림 요청은 받았지만 첫 이벤트 전에는 태스크를 모르는 (취소에 404) 에이전트."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.opened = asyncio.Event()
+        self.first = asyncio.Event()
+        self.cancel_answers = [404, 200]
+
+    async def handle(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path.startswith("/v1/cancel/"):
+            self.cancel_status = self.cancel_answers.pop(0)
+        return await super().handle(request)
+
+    async def _sse(self, task_id: str):
+        self.opened.set()
+        await self.first.wait()
+        yield frame(TokenEvent(task_id=task_id, text="hi"))
+        await self.gate.wait()
+        yield frame(DoneEvent(task_id=task_id, status=self._ended()))
+
+
+async def test_a_cancel_the_agent_does_not_know_yet_is_resent_on_the_first_event():
+    agent = LateTracking()
+    dispatcher = DirectDispatcher(Launcher(planner=[agent.client()]))
+
+    async with api_for(create_app(InMemoryRunStore(), direct=dispatcher)) as api:
+        streaming = asyncio.create_task(api.post("/v1/agents/planner/stream", json={"input": {}}))
+        await until(agent.opened.is_set)
+        [run_id] = dispatcher.inflight
+        held = await api.post(f"/v1/runs/{run_id}/cancel")
+        agent.first.set()
+        streamed = await asyncio.wait_for(streaming, 5)  # 다시 보내지 않으면 gate 에 멈춘다
+
+    assert held.status_code == 202
+    last = parsed_frames(streamed.text)[-1]
+    assert (last["type"], last["status"]) == ("done", "canceled")
+    assert len(agent.bodies("/v1/cancel/")) == 2  # 404 로 보관 → 첫 이벤트에 다시
+    assert dispatcher.inflight == {}
+
+
+async def test_a_client_gone_before_the_stream_starts_does_not_leak_the_table(agent, dispatcher):
+    """헤더를 보내다 끊기면 본문 생성기는 시작되지 않는다 — 해제는 응답이 한다."""
+    app = create_app(InMemoryRunStore(), direct=dispatcher)
+
+    async def gone(_headers):
+        raise OSError("client went away")
+
+    from starlette.requests import ClientDisconnect
+
+    with pytest.raises(ClientDisconnect):
+        await stream_by_hand(app, gone)
+
+    assert dispatcher.inflight == {}
+    assert agent.bodies("/v1/stream") == []

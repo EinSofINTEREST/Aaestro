@@ -873,7 +873,9 @@ control plane process has in flight, and the instruction goes to the replica tha
 `node` is always `null` in the answer; naming a `node` is `404` (`NF_001`) because a direct task has
 no node. A finished or unknown `direct-` id is `404` (`NF_001`) as well, and so is a direct task
 started through another control plane instance or before a restart (the table lives in process
-memory). If the run store cannot be read, a `direct-` id is not handed to the direct table either —
+memory). A steer in the short window before the agent tracks a stream task (right after the
+headers, before the first event) gets the agent's `NF_001` — unlike a cancel it is not held; send it
+again. If the run store cannot be read, a `direct-` id is not handed to the direct table either —
 it fails with the store's error (`STOR_003`), because the control plane cannot tell whether it is a
 graph run (fail closed).
 
@@ -910,13 +912,22 @@ The result comes from the original call: a cancelled `invoke` answers `200` with
 store is checked first, as for steer: only an id with no run record and the `direct-` prefix is
 looked up among the direct tasks this control plane process has in flight, and the cancel goes to
 the replica that took the task (it is not routed again). The task stays in that table until its
-`invoke` or `stream` ends. If the run store cannot be read, a `direct-` id is not handed to the
+`invoke` or `stream` ends; a stream is in the table **before** its id goes out in the headers, and
+leaves it when the response ends, even if the client leaves before the body starts.
+
+A cancel that comes before the agent tracks a stream task (right after the headers, before the
+first event) gets the agent's `404`; the control plane then **holds** the cancel and still answers
+`202`. If the stream has not reached the agent yet, it is not started — the stream ends with one
+`done` event, `status: canceled`. If it has, the cancel is sent again on the next event from the
+agent (and held again on another `404`) until it lands or the task ends. The hold lives as long as
+the task. Limit: if the agent's first event comes late (a long model call with no events), the
+cancel lands that late. A synchronous `invoke` does not hold: the agent's `404` there is `NF_001`. If the run store cannot be read, a `direct-` id is not handed to the
 direct table either — it fails with the store's error (`STOR_003`), because the control plane
 cannot tell whether it is a graph run (fail closed).
 
 | Status | Code | When |
 |---|---|---|
-| `404` | `NF_001` | The `direct-` id is unknown or the task already ended (also when the agent answers that it just finished); the direct routes are not mounted; or the task was started through another control plane instance or before a restart. The message is `direct task is not in flight`. A run id with no record and no `direct-` prefix is `unknown run`. |
+| `404` | `NF_001` | The `direct-` id is unknown or the task already ended (also when the agent answers `404` for an `invoke` task — a `stream` task holds the cancel instead, see above); the direct routes are not mounted; or the task was started through another control plane instance or before a restart. The message is `direct task is not in flight`. A run id with no record and no `direct-` prefix is `unknown run`. |
 | `400` | `VAL_002` | The `direct-` run id is malformed (identifier rule) — checked after the run store lookup and before the direct table is searched; the log line and `details` name the field and the reason, never the value. |
 | `501` | legacy shape ([Errors](#errors)) | The id is a graph run. Cancelling a graph run is not supported — drain it ([`POST /v1/runs/{id}/drain`](#post-v1runsrun_iddrain)). |
 | per [Errors](#errors) | `NET_001` · `NET_002` · `RT_002` | The replica could not be reached, the cancel request timed out (retryable), or the agent refused it in another way. |

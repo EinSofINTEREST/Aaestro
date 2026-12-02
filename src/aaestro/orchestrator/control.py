@@ -950,18 +950,28 @@ class _RelayResponse(StreamingResponse):
     """SSE relay that closes the event source even when the client leaves mid-stream.
 
     starlette 는 끊긴 응답의 본문 생성기를 닫지 않는다 — 닫지 않으면 진행 중 표와 업스트림
-    연결이 GC 를 기다린다.
+    연결이 GC 를 기다린다. 표 등록은 헤더 전이라 해제도 응답이 한다 — 헤더 뒤 바로 끊겨 생성기가
+    한 번도 시작되지 않으면 생성기의 ``finally`` 가 돌지 않는다.
     """
 
-    def __init__(self, events: AsyncGenerator[TaskEvent, None], headers: dict[str, str]) -> None:
+    def __init__(
+        self,
+        events: AsyncGenerator[TaskEvent, None],
+        headers: dict[str, str],
+        release: Callable[[], None],
+    ) -> None:
         super().__init__(_frames(events), media_type=SSE_MEDIA_TYPE, headers=headers)
         self._events = events
+        self._release = release
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._events.aclose()
+            try:
+                await self._events.aclose()
+            finally:
+                self._release()
 
 
 async def _frames(events: AsyncGenerator[TaskEvent, None]) -> AsyncIterator[bytes]:
@@ -997,8 +1007,12 @@ def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
     async def stream_direct(name: str, body: Annotated[Any, Body()]) -> StreamingResponse:
         """SSE 중계 — id 는 본문보다 먼저 응답 헤더로 알린다."""
         task = _prepared(direct, name, body)
+        # 헤더로 id 를 알리기 전에 진행 중으로 — 헤더 직후의 취소 · steer 가 NF_001 이 되지 않게
+        direct.track(task)
         return _RelayResponse(
-            direct.stream(task), headers={RUN_HEADER: task.run_id, TASK_HEADER: task.task_id}
+            direct.stream(task),
+            headers={RUN_HEADER: task.run_id, TASK_HEADER: task.task_id},
+            release=lambda: direct.release(task),
         )
 
 
@@ -1127,28 +1141,33 @@ async def _cancel_direct(direct: DirectDispatcher | None, run_id: str) -> dict[s
     """진행 중 direct 태스크를 **받은** 레플리카에 취소를 보낸다 — 다시 라우팅하지 않는다.
 
     접수이지 반영이 아니다: 결과 (``canceled`` / 먼저 끝났으면 ``completed``) 는 원래 invoke ·
-    stream 이 정한다. 진행 중 표에서는 빼지 않는다 — invoke · stream 의 ``finally`` 가 뺀다.
+    stream 이 정한다. 진행 중 표에서는 빼지 않는다 — invoke · stream 이 끝날 때 뺀다. 스트림을
+    에이전트가 아직 추적하지 않으면 (``NF_001``) 디스패처가 취소를 보관한다 — 같은 202 다.
     """
     _refuse_malformed_run_id(run_id, operation="cancel", event="run cancel refused")
     audit: dict[str, Any] = {"graph": DIRECT_GRAPH, "run_id": run_id}
-    # 받은 레플리카로의 전달은 디스패처의 일 — steer 와 나란히 `DirectDispatcher` 로 옮긴다
-    task = direct.inflight.get(run_id) if direct is not None else None
-    if task is None:
+    if direct is None:
         log.warning("run cancel refused", error_code=str(ErrorCode.NF_001), **audit)
         raise _direct_not_in_flight(run_id=run_id)
     try:
-        await task.client.cancel(task.task_id)
+        receipt = await direct.cancel(run_id)
     except AaestroError as err:
-        log.warning("run cancel refused", error_code=str(err.code), agent=task.agent, **audit)
+        log.warning(
+            "run cancel refused",
+            error_code=str(err.code),
+            **({"agent": err.agent} if err.agent else {}),
+            **audit,
+        )
         if err.code == ErrorCode.NF_001:
-            # 에이전트가 방금 끝낸 태스크 — 에이전트 경로를 싣는 클라이언트 문구는 올리지 않는다
+            # 끝났거나 모르는 태스크 — 에이전트 경로를 싣는 클라이언트 문구는 올리지 않는다
             raise _direct_not_in_flight(run_id=run_id) from err
         raise
-    log.info("cancel forwarded to agent", agent=task.agent, task_id=task.task_id, **audit)
+    if not receipt.held:
+        log.info("cancel forwarded to agent", agent=receipt.agent, task_id=receipt.task_id, **audit)
     return {
         "run_id": run_id,
-        "task_id": task.task_id,
-        "agent": task.agent,
+        "task_id": receipt.task_id,
+        "agent": receipt.agent,
         "status": "cancel_requested",
     }
 
