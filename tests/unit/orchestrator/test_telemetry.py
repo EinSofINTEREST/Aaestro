@@ -13,7 +13,7 @@ from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.builder import build_graph
-from aaestro.orchestrator.checkpoint import guarded_restore, guarded_save
+from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import RunManager, RunStatus, ServiceRunner
 from tests.fixtures.builders import async_render
 from tests.fixtures.topologies import make_mission, make_service
@@ -210,51 +210,102 @@ async def test_service_loop_works_without_metrics():
 # --- checkpoint --------------------------------------------------------------
 
 
-async def test_successful_save_is_counted():
+def checkpoint_count(metrics: Metrics, operation: str, status: str) -> float:
+    return value(metrics, "aaestro_checkpoint_operations_total", operation=operation, status=status)
+
+
+async def test_a_real_run_counts_checkpoint_saves_and_loads():
+    """계측이 LangGraph 가 실제로 부르는 saver 에 닿아야 한다 — 헬퍼만 세면 알림이 조용하다."""
+    from aaestro.orchestrator.submit import RunSubmitter
+
     metrics = make_metrics()
-
-    await guarded_save(_ok, graph=GRAPH, run_id="run-1", metrics=metrics)
-
-    assert (
-        value(metrics, "aaestro_checkpoint_operations_total", operation="save", status="completed")
-        == 1.0
+    submitter = RunSubmitter(
+        runtime=EchoRuntime(), checkpointer=build_checkpointer("memory"), metrics=metrics
     )
 
+    result = await submitter.submit(make_mission(), {"query": "q"})
 
-async def test_failed_save_is_counted():
-    """실패 값은 모든 계층이 failed 로 통일한다 (#104) — 알림도 그 값을 본다."""
+    assert result.ok
+    assert checkpoint_count(metrics, "save", "completed") > 0
+    assert checkpoint_count(metrics, "load", "completed") > 0
+    assert checkpoint_count(metrics, "save", "failed") == 0.0
+
+
+async def test_a_failing_save_is_counted_and_fails_the_run_with_stor_001():
+    """실패 값은 모든 계층이 failed 로 통일한다 (#104) — CheckpointFailures 알림이 그 값을 본다."""
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from aaestro.orchestrator.submit import RunSubmitter
+
+    class FullDiskSaver(MemorySaver):
+        async def aput(self, config, checkpoint, metadata, new_versions):
+            raise OSError("disk full")
+
     metrics = make_metrics()
+    submitter = RunSubmitter(runtime=EchoRuntime(), checkpointer=FullDiskSaver(), metrics=metrics)
 
-    with pytest.raises(AaestroError):
-        await guarded_save(_boom, graph=GRAPH, run_id="run-1", metrics=metrics)
+    result = await submitter.submit(make_mission(), {"query": "q"})
 
-    assert (
-        value(metrics, "aaestro_checkpoint_operations_total", operation="save", status="failed")
-        == 1.0
+    assert not result.ok
+    assert result.error is not None
+    assert result.error.code == "STOR_001"
+    assert checkpoint_count(metrics, "save", "failed") >= 1.0
+
+
+async def test_a_failing_pending_write_is_counted_as_a_failed_save():
+    """aput_writes 도 저장이다 — 그 실패가 세지지 않으면 CheckpointFailures 가 조용하다."""
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from aaestro.orchestrator.submit import RunSubmitter
+
+    class BrokenWritesSaver(MemorySaver):
+        async def aput_writes(self, config, writes, task_id, task_path=""):
+            raise OSError("disk full")
+
+    metrics = make_metrics()
+    submitter = RunSubmitter(
+        runtime=EchoRuntime(), checkpointer=BrokenWritesSaver(), metrics=metrics
     )
 
+    result = await submitter.submit(make_mission(), {"query": "q"})
 
-async def test_restore_is_counted_under_its_own_operation():
-    metrics = make_metrics()
-
-    await guarded_restore(_ok, graph=GRAPH, run_id="run-1", metrics=metrics)
-
-    assert (
-        value(metrics, "aaestro_checkpoint_operations_total", operation="load", status="completed")
-        == 1.0
-    )
+    assert not result.ok
+    assert result.error is not None
+    assert result.error.code == "STOR_001"
+    assert checkpoint_count(metrics, "save", "failed") >= 1.0
 
 
-async def test_checkpoint_guards_work_without_metrics():
-    assert await guarded_save(_ok, graph=GRAPH, run_id="run-1") == "ok"
+async def test_a_failing_save_is_stor_001_even_without_metrics():
+    """변환은 05 boundary 규칙이다 — 계측 registry 유무에 묶이지 않는다."""
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from aaestro.orchestrator.submit import RunSubmitter
+
+    class FullDiskSaver(MemorySaver):
+        async def aput(self, config, checkpoint, metadata, new_versions):
+            raise OSError("disk full")
+
+    submitter = RunSubmitter(runtime=EchoRuntime(), checkpointer=FullDiskSaver())
+
+    result = await submitter.submit(make_mission(), {"query": "q"})
+
+    assert result.error is not None
+    assert result.error.code == "STOR_001"
 
 
-async def _ok() -> str:
-    return "ok"
+def test_one_checkpointer_is_instrumented_once():
+    """같은 saver 를 쓰는 submitter 가 둘이어도 한 연산은 한 번 센다."""
+    from langgraph.checkpoint.memory import MemorySaver
 
+    from aaestro.orchestrator.submit import RunSubmitter
 
-async def _boom() -> str:
-    raise RuntimeError("disk full")
+    saver = MemorySaver()
+    RunSubmitter(runtime=EchoRuntime(), checkpointer=saver, metrics=make_metrics())
+    wrapped = saver.aput
+
+    RunSubmitter(runtime=EchoRuntime(), checkpointer=saver, metrics=make_metrics())
+
+    assert saver.aput is wrapped
 
 
 # --- 조립 지점의 주입 ------------------------------------------------------------

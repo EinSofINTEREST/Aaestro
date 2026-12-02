@@ -15,6 +15,8 @@ cannot checkpoint cannot resume.
 3. Once the backend is healthy, resume from the last good checkpoint:
    `aaestro run resume <run_id>`.
 
+Saves (`aput`, `aput_writes`) and restores (`aget_tuple`) are counted on the checkpointer the orchestrator hands to LangGraph, and their failures surface as `STOR_001` / `STOR_002`. The `failed` series for each operation is exposed at 0 when that instrumentation is attached at startup, so the first failure still fires the alert.
+
 Do not delete checkpoints to "clear" the error — they are the only path back to a
 consistent state.
 
@@ -27,6 +29,8 @@ so a crash loop cannot burn model quota indefinitely.
    far more often than not.
 2. Fix that cause (provider quota, MCP server, topology).
 3. Resume from the last iteration checkpoint: `aaestro run resume <run_id>`.
+
+The alert also fires when a `halted` series first appears already above 0 — a fast crash loop can halt before the first scrape, and `increase()` never sees a series' first sample. The series is still exposed at 0 when the graph records its first iteration result, so a halt shortly after a control-plane restart is measured from that 0 rather than from the previous process's value; if the process restarts within 10 minutes of a halt that left the series at 1 and halts again before that 0 is scraped, the second halt is not seen. It is not exposed earlier because a zero series right after start makes `ServiceRunStalled` fire before the first iteration ends. After a Prometheus gap of more than about 15 minutes (the 10-minute offset plus the default 5-minute lookback), an earlier halt can fire the alert once more.
 
 The run continues from the **next** iteration; completed iterations are not repeated.
 Its state is read back from the checkpointer, even after the control plane restarted: the

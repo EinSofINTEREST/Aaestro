@@ -28,8 +28,7 @@ from aaestro.orchestrator.checkpoint import (
     DEFAULT_CHECKPOINTER,
     CheckpointerKind,
     build_checkpointer,
-    guarded_restore,
-    guarded_save,
+    instrument_checkpointer,
 )
 from aaestro.orchestrator.run import (
     DEFAULT_MAX_CONCURRENT_RUNS,
@@ -77,8 +76,7 @@ __all__ = [
     "build_graph",
     "extract_input",
     "schema_defaults",
-    "guarded_restore",
-    "guarded_save",
+    "instrument_checkpointer",
     "merge_output",
     "resolve_condition",
     "resolve_import_ref",

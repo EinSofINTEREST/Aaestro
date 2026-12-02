@@ -541,10 +541,10 @@ aaestro_agent_health{agent, replica}                    # Gauge: 1 healthy / 0 u
 aaestro_runs_active{graph, mode}                         # Gauge — mode: mission|service
 aaestro_runs_total{graph, mode, status}
 aaestro_node_duration_seconds{graph, node_id}
-aaestro_checkpoint_operations_total{operation, status}
+aaestro_checkpoint_operations_total{operation, status}   # save = aput · aput_writes, load = aget_tuple (orchestrator/checkpoint.py instrument_checkpointer). operation × failed 는 기동 때 0 으로 먼저 노출 — CheckpointFailures 의 rate() 가 첫 실패를 놓치지 않게 (#858)
 
 # Service run metrics
-aaestro_service_iterations_total{graph, status}          # Counter — iteration 단위
+aaestro_service_iterations_total{graph, status}          # Counter — iteration 단위. halted 는 그래프의 첫 iteration 결과를 기록할 때 0 으로 먼저 노출 (#858 — 재시작 뒤 정지를 increase() 가 보게. 시작 직후 노출은 ServiceRunStalled 오탐)
 aaestro_service_idle_delay_seconds{graph}                # Gauge — 현재 idle backoff
 
 # Graph state compaction ([04-module-system.md](04-module-system.md) State Compaction)
@@ -676,7 +676,12 @@ groups:
           summary: "Service graph {{ $labels.graph }} made no progress for 30m"
 
       - alert: ServiceRunHalted
-        expr: increase(aaestro_service_iterations_total{status="halted"}[10m]) > 0
+        # increase() 는 첫 샘플을 못 본다 — 첫 스크레이프 전에 정지한 crash loop 는 halted 가 1 로
+        # 처음 나타나므로, 10분 전에 없던 halted > 0 시계열도 정지로 본다 (#858)
+        expr: |
+          increase(aaestro_service_iterations_total{status="halted"}[10m]) > 0
+          or (aaestro_service_iterations_total{status="halted"} > 0
+              unless aaestro_service_iterations_total{status="halted"} offset 10m)
         labels: {severity: critical}
         annotations:
           summary: "Service graph {{ $labels.graph }} halted (GRAPH_005 failure streak)"
