@@ -804,6 +804,8 @@ def _failed_at_routing(snapshot: Any) -> Any | None:
 
     노드 예외로 실패한 task 는 next 에 남아 재개가 다시 돌린다. 출력을 쓴 뒤 라우터가 실패한
     task 는 next 에서 빠진다 — 병렬 형제가 끝나지 않아 next 가 비지 않아도 그렇다 (#830).
+    전제: 노드가 아무것도 쓰지 않은 채 라우터가 실패하면 langgraph 가 그 task 를 next 에 남겨
+    이 판정이 놓친다 — builder 의 `_with_iteration` 이 늘 iteration 키를 써서 지금은 닿지 않는다.
     """
     return next(
         (task for task in snapshot.tasks if task.error and task.name not in snapshot.next), None

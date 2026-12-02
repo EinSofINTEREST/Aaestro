@@ -368,7 +368,11 @@ class SiblingNeverFinishes(FixedOutput):
 async def test_resume_point_router_failure_with_unfinished_sibling_reuses_the_iteration_input(
     store_path,
 ):
-    # 라우터가 실패한 watcher 는 next 에서 빠지고, 취소된 classifier 만 next 에 남는다
+    """동작 고정 — #830 회귀 가드가 아니다 (옛 판정에서도 통과한다).
+
+    next 가 비지 않으면 service 재개는 원래부터 회차 입력 경로로 갔다. 라우터가 실패한 watcher 는
+    next 에서 빠지고, 취소된 classifier 만 next 에 남는 snapshot 에서 그 동작을 고정한다.
+    """
     topology = make_service(
         state=ROUTER_FIELDS,
         nodes=[*ROUTER_NODES, {"id": "classifier", "agent": "agents/classifier@0.1.0"}],

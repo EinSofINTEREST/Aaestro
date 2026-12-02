@@ -359,6 +359,34 @@ async def test_resume_after_router_failure_with_unfinished_sibling_fails():
     assert runtime.invoked.count("classifier") == 1
 
 
+async def test_resume_after_node_failure_with_finished_sibling_retries_the_node():
+    # 노드 예외의 watcher 는 next 에 남고, 끝난 형제 classifier 는 error="" 로 tasks 에 남는다
+    topology = make_mission(
+        state=ROUTER_STATE,
+        nodes=[
+            {"id": "watcher", "agent": "agents/feed-watcher@0.1.0"},
+            {"id": "classifier", "agent": "agents/classifier@0.1.0"},
+        ],
+        edges=[
+            {"from": "START", "to": "watcher"},
+            {"from": "START", "to": "classifier"},
+            {"from": "watcher", "to": "END"},
+            {"from": "classifier", "to": "END"},
+        ],
+    )
+    runtime = FailOnceRuntime("watcher")
+    submit = submitter(runtime)
+    failed = await submit.submit(topology, {"query": "q"}, run_id="run-node-fan-out")
+    assert failed.status is RunStatus.FAILED
+
+    result = await submit.resume(topology, "run-node-fan-out")
+
+    # 끝난 형제를 라우터 실패로 오인해 GRAPH_002 로 거절하지 않는다
+    assert result.status is RunStatus.COMPLETED
+    assert runtime.invoked.count("watcher") == 2
+    assert runtime.invoked.count("classifier") == 1
+
+
 async def test_submit_wraps_unexpected_graph_exception_as_internal_failure(monkeypatch):
     class ExplodingGraph:
         async def ainvoke(self, *args, **kwargs):
