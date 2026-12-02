@@ -546,6 +546,8 @@ not silently ignored. Exposure to the model and mounting into the container are 
 The graph is the wiring module: attaching or detaching an agent is a YAML change only.
 
 - `mode: mission` — terminates at END; cycles require `max_iterations`
+- `max_iterations` caps the passes within one graph execution (a mission run, or one service
+  iteration) — a service counts again from zero every iteration
 - `mode: service` — perpetual; requires an idle backoff policy, checkpoints per iteration
 - `connections` — the A2A peer-call allowlist (direction matters, peers stay equal)
 - Deploy-time validation rejects dangling refs, unreachable nodes, and mode violations

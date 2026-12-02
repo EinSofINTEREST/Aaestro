@@ -14,7 +14,7 @@ import time
 import uuid
 from collections.abc import Hashable
 from dataclasses import replace
-from typing import TYPE_CHECKING, Any, Protocol, TypedDict, runtime_checkable
+from typing import TYPE_CHECKING, Annotated, Any, Protocol, TypedDict, runtime_checkable
 
 import structlog
 from langgraph.config import get_config
@@ -54,7 +54,7 @@ from aaestro.orchestrator.telemetry import OrchestratorTelemetry
 from aaestro.resilience import retrying
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     from langgraph.checkpoint.base import BaseCheckpointSaver
     from pydantic import BaseModel
@@ -95,12 +95,39 @@ NODE_RETRY = RetryPolicy(
 """
 
 
+def _merge_iterations(
+    current: dict[str, int] | None, update: dict[str, int] | None
+) -> dict[str, int]:
+    """노드별 통과 수 채널의 reducer — 키별 최댓값.
+
+    노드는 입력의 카운트 전체에 자기 키 +1 을 통째로 쓴다. 같은 super-step 의 병렬 branch 가
+    함께 써도 각자 자기 키만 올리므로 최댓값이 맞는 값이다 (LastValue 채널은 동시 쓰기를
+    ``InvalidUpdateError`` 로 거절한다). 저장 모양은 LastValue 때와 같은 ``dict[str, int]`` 라
+    옛 checkpoint 를 그대로 읽는다.
+    """
+    merged = dict(current or {})
+    for node_id, passes in (update or {}).items():
+        merged[node_id] = max(merged.get(node_id, 0), passes)
+    return merged
+
+
 class _ReservedChannels(TypedDict, total=False):
     """프레임워크 예약 채널 — 그래프 state 계약과 별개로 항상 존재한다."""
 
-    _iterations: dict[str, int]
+    _iterations: Annotated[dict[str, int], _merge_iterations]
     _run_id: str
     _trace_id: str
+
+
+def without_iteration_counts(state: Mapping[str, Any]) -> dict[str, Any]:
+    """Drop the per-node pass counts so the next graph execution counts from zero.
+
+    다음 그래프 실행 (service iteration) 의 입력에서 노드별 통과 수를 뺍니다.
+    ``max_iterations`` 는 그래프 실행 한 번 안의 상한이라 iteration 을 넘어 이월되면
+    한 번만 순환하는 service 그래프도 몇 iteration 뒤 ``GRAPH_004`` 로 멈춥니다 (#782).
+    살아 있는 루프와 재개가 이 함수 하나를 써야 같은 입력을 만듭니다.
+    """
+    return {key: value for key, value in state.items() if key != _ITERATION_KEY}
 
 
 def build_channel_schema(schema: type[BaseModel]) -> type:
