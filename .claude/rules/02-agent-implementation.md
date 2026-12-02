@@ -462,6 +462,7 @@ POST /v1/drain           # graceful drain 개시
    (`RENDER_INPUT_MAX_BYTES`, 약 4 MB, 직렬화 크기) 과 단위가 다르다 (JSON 이스케이프로 최대 6배) —
    노드 입력은 크기 상한이 없는 graph state 에서 오므로 control plane 의 1 MiB (`DEFAULT_BODY_LIMIT`) 보다
    클 수 있다. `body_limit.read_capped` 가 control plane 의 `guard_body` 와 같은 구현이다
+8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽는다. Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
 
 ## Execution Loop (agentd internals)
 
@@ -574,7 +575,10 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    문자열. 여러 건을 묶은 줄은 `issuers` 목록)만. `SteerEvent` 에는 본문이 실린다 — 스트림
    소비자가 무엇이 대화에 들어갔는지 본다. `by` 는 **호출자의 주장이지 인증된 신원이 아니다** —
    감사 단서로만 쓰고, 로그 줄을 위조하지 못하게 제어문자·개행은 `VAL_002` 로 거절한다.
-   거절된 steer 도 control plane 이 남긴다
+   control plane 도 감사 로그를 남기기 **전에** 같은 규칙 (`core.agent.steer_issuer_problem`) 으로,
+   `node` 와 기록 없는 direct 분기의 run id 는 식별자 규칙 (`core.identifiers`) 으로 거절한다 —
+   거절된 값은 runtime · 에이전트로 가지 않는다 (#763).
+   거절된 steer 도 control plane 이 남긴다 — 그 줄에는 검증을 통과한 필드만 싣고 거절된 값 대신 사유를 싣는다
 8. **경로**: 운영자 → control plane `POST /v1/runs/{run_id}/steer` → runtime 이 그 태스크를
    **받은** 레플리카의 Control API 로 전달한다. direct 스트림 태스크도 같다 — `direct-` run id 는 run
    저장소를 보기 전에 진행 중 direct 태스크 표로 가고, 노드가 없으므로 `node` 를 지정하면 `NF_001` 이다. Control API 는 runtime 만 닿는다 (Network) —
@@ -671,7 +675,8 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
 ### Direct Request Rules
 
 1. **동일 계약**: direct 태스크도 TaskRequest — `node_id=None`,
-   `run_id` 는 runtime 이 발급한 `direct-` prefix 의 ad-hoc id
+   `run_id` 는 runtime 이 발급한 `direct-` prefix 의 ad-hoc id — 그래프 run 제출 (control plane ·
+   `aaestro run --run-id`) 은 이 접두사의 id 를 `VAL_002` 로 거절한다 (#763)
    - 경로는 control plane `POST /v1/agents/{name}/invoke` · `/stream` 이다 (#396, `runtime/direct.py`
      `DirectDispatcher`). 본문은 `input` 과 `config` 의 `timeout_s` · `max_turns` · `locale` 뿐 — 그 밖의
      키 (`task_id` · `run_id` · `trace` · 모델 등) 는 `VAL_002`. 운영자 토큰만 닿는다

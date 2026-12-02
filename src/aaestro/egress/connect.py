@@ -26,7 +26,7 @@ import structlog
 
 from aaestro.access.baselines import egress_target
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind, target_is_valid
 
 if TYPE_CHECKING:
     from aaestro.access.client import Verdict
@@ -132,7 +132,14 @@ class ConnectProxy:
         try:
             host, port = _split_authority(authority)
         except ValueError:
-            await _respond(writer, 400, "invalid CONNECT authority")
+            await _respond(writer, 400, "invalid CONNECT authority", code="VAL_002")
+            return
+        if not target_is_valid(egress_target(host, port)):
+            # 레지스트리가 400 으로 거절할 대상 — 묻지 않고 거절한다. 값은 싣지 않는다 (#790)
+            log.warning(
+                "egress target malformed", resource=ResourceKind.EGRESS.value, error_code="VAL_002"
+            )
+            await _respond(writer, 400, "invalid CONNECT authority", code="VAL_002")
             return
         if _is_reserved(host):
             log.warning(

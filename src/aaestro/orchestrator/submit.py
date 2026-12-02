@@ -310,7 +310,7 @@ class RunSubmitter:
         try:
             yield
         finally:
-            await stop_holder(holder)
+            await stop_holder(holder, handle)
 
     def _let_go(self, topology: GraphTopology, handle: RunHandle) -> None:
         """가져온 임대를 놓는다 — 놓지 못해도 실패의 원인을 가리지 않는다 (만료로 풀린다)."""
@@ -436,10 +436,23 @@ class RunSubmitter:
         """
         if self.services.get(handle.run_id) is task:
             del self.services[handle.run_id]
+        # 예외는 핸들이 덮였어도 먼저 거둔다 — 기다리는 쪽이 없으면 여기 말고는 드러날 곳이 없다
+        err = None if task.cancelled() else task.exception()
+        if err is not None:
+            log.error(
+                "service run loop failed",
+                graph=handle.graph,
+                run_id=handle.run_id,
+                iteration=handle.iteration,
+                error_code=err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001,
+                exc_info=err,
+            )
         if self.manager.runs.get(handle.run_id) is not handle:
             return
-        # 루프가 스스로 halted/stopped 를 기록했으면 그 상태를 존중한다
-        outcome = handle.status if handle.status is not RunStatus.RUNNING else RunStatus.STOPPED
+        # 루프가 스스로 halted/stopped 를 기록했으면 release 가 그 상태를 존중한다. 살아 있는 채
+        # (running · draining) 끝났으면 루프가 끝을 기록하지 못한 것이다 — 예외로 끝났으면 failed,
+        # 취소 · 정상 반환이면 stopped (#764)
+        outcome = RunStatus.STOPPED if err is None else RunStatus.FAILED
         self.manager.release(handle.run_id, outcome)
 
     async def resume_service(

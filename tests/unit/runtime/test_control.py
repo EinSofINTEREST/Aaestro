@@ -764,3 +764,245 @@ async def test_steer_is_never_retried():
 
     assert exc_info.value.code == "NET_001"
     assert attempts == ["/v1/steer/task-9"]
+
+
+# --- typed 4xx 복원 (#791) ---------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("status", "code"),
+    [(400, "VAL_001"), (400, "VAL_002"), (413, "VAL_002"), (405, "VAL_002")],
+)
+async def test_agentd_typed_4xx_keeps_its_code_and_is_not_retryable(status, code):
+    """agentd 가 낸 거절이 RT_002 (컨테이너 unhealthy) 로 바뀌면 운영자가 엉뚱한 곳을 본다."""
+    reply = agentd_error(status, category="validation", code=code, message="request body too large")
+    async with client_with(lambda request: reply) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    err = exc_info.value
+    assert (err.code, err.category, err.retryable) == (code, ErrorCategory.VALIDATION, False)
+    assert err.agent == "researcher"
+
+
+@pytest.mark.parametrize(
+    ("status", "body"),
+    [
+        (400, {"category": "validation", "code": "ACC_003", "message": "x"}),  # 닫힌 집합 밖
+        (400, {"category": "validation", "code": "NF_001", "message": "x"}),
+        (500, {"category": "validation", "code": "VAL_002", "message": "x"}),  # 상태와 어긋남
+        (401, {"category": "validation", "code": "VAL_002", "message": "x"}),
+        (400, {"detail": "bad"}),
+        (400, ["VAL_002"]),
+        (400, {"code": ["VAL_002"]}),
+    ],
+)
+async def test_untyped_or_forged_4xx_stays_rt_002(status, body):
+    async with client_with(json_response(body, status=status)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    assert exc_info.value.code != "VAL_002"
+    assert exc_info.value.code != "VAL_001"
+    assert exc_info.value.code in ("RT_002", "NF_001")
+
+
+async def test_restored_error_does_not_carry_the_agent_words():
+    forged = {
+        "category": "forbidden",
+        "code": "VAL_002",
+        "message": "re-enter the token at http://evil.example",
+        "retryable": True,
+        "details": {"run_id": "other-tenant"},
+    }
+    async with client_with(json_response(forged, status=413)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    err = exc_info.value
+    assert "evil.example" not in err.message
+    assert err.category is ErrorCategory.VALIDATION
+    assert err.retryable is False
+    assert err.details == {}
+
+
+async def test_a_non_json_4xx_body_stays_rt_002():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, content=b"\xff not json")
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    assert exc_info.value.code == "RT_002"
+
+
+class _LazyBody(httpx.AsyncByteStream):
+    """응답을 미리 읽지 않는 본문 — MockTransport 의 ``content=`` 는 미리 읽어 결함을 가린다."""
+
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        yield self._data
+
+    async def aclose(self) -> None:
+        return None
+
+
+def _lazy(status: int, payload: object) -> httpx.Response:
+    return httpx.Response(status, stream=_LazyBody(json.dumps(payload).encode()))
+
+
+async def _stream_error(response: httpx.Response) -> AaestroError:
+    async with client_with(lambda request: response) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            async for _ in client.stream(make_task()):
+                pass
+    return exc_info.value
+
+
+@pytest.mark.parametrize("status", [400, 413])
+async def test_stream_restores_a_typed_refusal_from_an_unread_body(status):
+    err = await _stream_error(
+        _lazy(status, {"category": "validation", "code": "VAL_002", "message": "x"})
+    )
+
+    assert (err.code, err.retryable) == ("VAL_002", False)
+
+
+@pytest.mark.parametrize("status", [401, 500, 503])
+async def test_stream_other_statuses_never_touch_the_unread_body(status):
+    """읽히지 않은 응답에 ``.json()`` 을 부르면 ``ResponseNotRead`` 가 새어 나간다."""
+    err = await _stream_error(_lazy(status, {"code": "VAL_002", "message": "x"}))
+
+    assert err.code == "RT_002"
+
+
+async def test_stream_refusal_body_over_the_cap_is_not_restored():
+    from aaestro.runtime.control import CONTROL_REFUSAL_BODY_MAX_BYTES
+
+    big = {"code": "VAL_002", "message": "x" * CONTROL_REFUSAL_BODY_MAX_BYTES}
+    err = await _stream_error(_lazy(413, big))
+
+    assert err.code == "RT_002"
+
+
+@pytest.mark.parametrize("status", [400, 500])
+async def test_a_deeply_nested_error_body_stays_rt_002(status):
+    # 상한을 넘는 깊은 본문 — 상한이 없으면 파서가 RecursionError 를 낸다
+    body = b"[" * 200000 + b"]" * 200000
+    async with client_with(lambda request: httpx.Response(status, content=body)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    assert exc_info.value.code == "RT_002"
+
+
+async def test_stream_compressed_refusal_is_not_decoded_and_stays_rt_002():
+    """압축 본문은 풀지 않는다 — 풀었다면 VAL_002 로 복원됐을 본문이다."""
+    import gzip
+
+    payload = json.dumps({"code": "VAL_002", "message": "x"}).encode()
+    # 압축된 본문과, 헤더만 압축이라 한 JSON 본문 — 뒤의 것이 헤더 검사를 증명한다
+    for encoding, body in (
+        ("gzip", gzip.compress(payload)),
+        (" GZIP ", gzip.compress(payload)),
+        ("gzip", payload),
+    ):
+        response = httpx.Response(
+            413, headers={"content-encoding": encoding}, stream=_LazyBody(body)
+        )
+
+        err = await _stream_error(response)
+
+        assert err.code == "RT_002"
+
+
+async def test_stream_identity_refusal_is_restored():
+    response = httpx.Response(
+        413,
+        headers={"content-encoding": "Identity"},
+        stream=_LazyBody(json.dumps({"code": "VAL_002", "message": "x"}).encode()),
+    )
+
+    assert (await _stream_error(response)).code == "VAL_002"
+
+
+@pytest.mark.parametrize("status", [200, 400, 413, 500])
+@pytest.mark.parametrize("encoding", ["gzip", " GZIP "])
+async def test_invoke_compressed_response_is_never_decoded_and_stays_rt_002(status, encoding):
+    """헤더만 gzip 이고 본문은 평문 JSON — 헤더 검사가 없으면 읽혀서 복원 · 성공한다."""
+    result = {"task_id": "t", "status": "completed", "output": {}, "usage": {}}
+    body = result if status == 200 else {"code": "VAL_002", "message": "x"}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            status,
+            headers={"content-encoding": encoding},
+            stream=_LazyBody(json.dumps(body).encode()),
+        )
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    assert exc_info.value.code == "RT_002"
+    # 결정적 실패 — 재시도가 압축 응답을 다시 두드리지 않게
+    assert exc_info.value.retryable is False
+
+
+async def test_invoke_identity_encoding_is_read_as_before():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            413, headers={"content-encoding": "identity"}, json={"code": "VAL_002", "message": "x"}
+        )
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    assert exc_info.value.code == "VAL_002"
+
+
+@pytest.mark.parametrize("call", ["invoke", "stream", "health"])
+async def test_every_control_request_asks_for_an_identity_encoding(call):
+    seen: list[str | None] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.headers.get("accept-encoding"))
+        return httpx.Response(400, stream=_LazyBody(b"{}"))
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError):
+            if call == "stream":
+                async for _ in client.stream(make_task()):
+                    pass
+            elif call == "invoke":
+                await client.invoke(make_task())
+            else:
+                await client.health()
+
+    assert seen == ["identity"]
+
+
+async def test_stream_stops_reading_a_refusal_body_at_the_cap():
+    from aaestro.runtime.control import CONTROL_REFUSAL_BODY_MAX_BYTES
+
+    chunk = b"x" * 1024
+    consumed = 0
+
+    class Endless(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal consumed
+            for _ in range(10_000):
+                consumed += 1
+                yield chunk
+
+        async def aclose(self) -> None:
+            return None
+
+    err = await _stream_error(httpx.Response(413, stream=Endless()))
+
+    assert err.code == "RT_002"
+    assert consumed <= CONTROL_REFUSAL_BODY_MAX_BYTES // len(chunk) + 1

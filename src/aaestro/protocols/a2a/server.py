@@ -25,7 +25,9 @@ from a2a.server.request_handlers.response_helpers import build_error_response
 from a2a.server.tasks import TaskStore
 from a2a.types import a2a_pb2 as pb
 from a2a.utils.errors import A2AError, InvalidRequestError, UnsupportedOperationError
+from starlette.requests import ClientDisconnect
 
+from aaestro.body_limit import BodyTooLarge, collect_capped, declared_over
 from aaestro.core.agent import TaskConfig, TaskRequest, TaskResult, TaskStatus, TraceContext
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import MAX_IDENTIFIER_CHARS, identifier_problem
@@ -34,7 +36,7 @@ from aaestro.protocols.a2a.sdk import CALLER_HEADER, TOKEN_HEADER
 from aaestro.protocols.telemetry import A2aRefusal
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 
     from aaestro.access.client import AccessClient
     from aaestro.protocols.a2a.client import A2AServer
@@ -130,6 +132,14 @@ def _input(found: object) -> dict[str, Any]:
         return {}
     if not isinstance(found, dict):
         raise _malformed("input", "not_object")
+    try:
+        # 짝 없는 surrogate (JSON 의 "\\ud800" escape) 는 UTF-8 로 쓸 수 없다 — 통과시키면 결과를
+        # 싣는 자리에서 UnicodeEncodeError 가 나 -32603 · ERROR 가 된다 (#792). 키도 같이 걸린다
+        json.dumps(found, ensure_ascii=False).encode()
+    except UnicodeEncodeError:
+        raise _malformed("input", "invalid_text") from None
+    except RecursionError:
+        raise _malformed("body", "not_json") from None
     return dict(found)
 
 
@@ -633,16 +643,17 @@ class SdkRefusalCounter:
         if scope["type"] != "http" or scope["method"] != "POST" or scope["path"] != self._path:
             await self._app(scope, receive, send)
             return
-        if _declared_over(scope, MAX_BODY_BYTES):
+        declared = dict(scope.get("headers") or []).get(b"content-length", b"").decode("latin-1")
+        if declared_over(declared, MAX_BODY_BYTES):
             # 다 읽기 전에 거절한다 — 선언된 길이만으로 충분하다
             await self._too_large(send)
             return
         try:
-            body = await _read_body(receive, MAX_BODY_BYTES)
-        except _BodyTooLarge:
+            body = await collect_capped(_chunks(receive), MAX_BODY_BYTES)
+        except BodyTooLarge:
             await self._too_large(send)
             return
-        if body is None:
+        except ClientDisconnect:
             # 클라이언트가 본문을 다 보내기 전에 끊었다 — 거절이 아니고 답할 상대도 없다
             return
         try:
@@ -708,37 +719,15 @@ class SdkRefusalCounter:
         await send({"type": "http.response.body", "body": content})
 
 
-class _BodyTooLarge(Exception):  # noqa: N818 — 읽기를 끊는 내부 신호
-    """누적한 본문이 상한을 넘었다."""
-
-
-def _declared_over(scope: Any, limit: int) -> bool:
-    """``Content-Length`` 가 상한을 넘는가 — 없거나 숫자가 아니면 읽으며 센다."""
-    declared = dict(scope.get("headers") or []).get(b"content-length", b"")
-    # 자리 수를 먼저 본다 — 아주 긴 숫자를 int() 로 바꾸다 예외가 나지 않게
-    digits = declared.lstrip(b"0")
-    return declared.isdigit() and (len(digits) > len(str(limit)) or int(digits or b"0") > limit)
-
-
-async def _read_body(receive: Any, limit: int) -> bytes | None:
-    """요청 본문 전체 — 다 받기 전에 끊기면 (``http.disconnect``) None.
-
-    Raises:
-        _BodyTooLarge: 누적이 ``limit`` 를 넘는 순간 — 나머지는 읽지 않는다.
-    """
-    chunks: list[bytes] = []
-    size = 0
+async def _chunks(receive: Any) -> AsyncIterator[bytes]:
+    """ASGI ``receive`` 의 본문 청크 — 다 받기 전에 끊기면 ``ClientDisconnect``."""
     while True:
         message = await receive()
         if message["type"] != "http.request":
-            return None
-        chunk = message.get("body", b"")
-        size += len(chunk)
-        if size > limit:
-            raise _BodyTooLarge
-        chunks.append(chunk)
+            raise ClientDisconnect
+        yield message.get("body", b"")
         if not message.get("more_body", False):
-            return b"".join(chunks)
+            return
 
 
 def _error_code(body: bytes) -> int | None:
@@ -793,9 +782,18 @@ def encode_result(result: TaskResult) -> str:
     실패면 구조화 에러를 싣는다 — 상태만 보내면 호출자는 "실패했다" 만 알고 **왜**(예: 권한
     에이전트의 ``ACC_003`` 거절)를 모른다. 에러 payload 는 호출자에게 보여도 되는 계약 표현이다.
     """
-    if result.error is not None:
-        return json.dumps({"error": result.error.model_dump(mode="json")}, ensure_ascii=False)
-    return json.dumps(result.output, ensure_ascii=False)
+    body = (
+        {"error": result.error.model_dump(mode="json")}
+        if result.error is not None
+        else result.output
+    )
+    text = json.dumps(body, ensure_ascii=False)
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        # 출력의 짝 없는 surrogate — 되살려 보내면 호출자의 다음 모델 호출이 터진다. 치환한다 (#792)
+        return text.encode("utf-8", "replace").decode()
+    return text
 
 
 __all__ = [

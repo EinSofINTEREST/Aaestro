@@ -21,7 +21,7 @@ from mcp_types.version import LATEST_MODERN_VERSION
 from pydantic import Field
 
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import MAX_CREDENTIAL_CHARS
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS
 from aaestro.catalog import Catalog
 from aaestro.egress.connect import EgressMode
 from aaestro.egress.mcp import McpTermination, McpUpstreams
@@ -294,6 +294,25 @@ async def test_a_batch_with_a_denied_tool_is_refused_whole(tmp_path):
         response = await post(client, body=[tool_call("fetch", 1), tool_call("search", 2)])
 
     assert response.status_code == 403 and server.seen == []
+
+
+@pytest.mark.parametrize("tool", ["x" * MAX_TARGET_CHARS, "has space", "new\nline"])
+async def test_a_malformed_tool_target_is_refused_without_asking_the_registry(tmp_path, tool):
+    """호출자가 고른 도구 이름이 레지스트리 400 을 만들지 못한다 — 400 VAL_002 (#790)."""
+    registry, server = Identities(), Server()
+    async with client_for(termination(tmp_path, registry, server)) as client:
+        response = await post(client, body=tool_call(tool))
+
+    assert response.status_code == 400 and response.json()["error"]["code"] == "VAL_002"
+    assert "mcp_tool" not in registry.kinds and server.seen == []
+
+
+async def test_a_batch_with_one_malformed_tool_asks_the_registry_nothing(tmp_path):
+    registry, server = Identities(), Server()
+    async with client_for(termination(tmp_path, registry, server)) as client:
+        response = await post(client, body=[tool_call("search", 1), tool_call("has space", 2)])
+
+    assert response.status_code == 400 and registry.asked == [] and server.seen == []
 
 
 async def test_without_an_identity_nothing_is_asked(tmp_path):

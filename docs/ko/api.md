@@ -654,7 +654,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 ```
 
 `mode` 는 호출자가 아니라 그래프가 정한다. 선택 필드: 아이디를 지정하는 `run_id`, 그래프의
-모드를 단언하는 `mode` (불일치는 `400`).
+모드를 단언하는 `mode` (불일치는 `400`). `direct-` 로 시작하는 `run_id` 는 `400` (`VAL_002`) 이다 —
+runtime 이 [direct 태스크](#direct-요청) 에 발급하는 접두사이고, `aaestro run --run-id` 도 거절한다.
+이 검사 전에 저장된 run 기록은 그대로 둔다.
 
 `degraded` 배포도 run 을 받는다 — 바탕은 `ready` 이고, 요청은 준비된 레플리카로 간다. 준비된
 레플리카가 없는 에이전트의 노드는 `RT_009` 로 실패한다.
@@ -752,7 +754,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 |---|---|
 | `text` | 지시. 필수, 최대 4000자. |
 | `by` | 누가 냈는지 — 감사용. 기본값 `operator`, 출력 가능한 문자 최대 200자. **호출자의 주장**이지 인증된 신원이 아니다 — control plane 토큰은 사람을 가르지 않는다. |
-| `node` | steer 할 노드. 생략하면 지금 실행 중인 노드. |
+| `node` | steer 할 노드. 생략하면 지금 실행 중인 노드. 노드 이름은 식별자 형식 (출력 가능한 문자, 128자 이하, 앞뒤 공백 없음) 이어야 하고 아니면 `400` (`VAL_002`) 이다. |
 
 `202` — 지시는 **접수된 것이지 반영된 것이 아니다**:
 
@@ -786,8 +788,8 @@ run 의 결과를 확인하고, 방향이 중요했다면 다시 제출한다. �
 | `501` | 레거시 모양 ([에러](#에러)) | 이 control plane 이 그 run 을 구동하지 않거나 (위 resume 참고), 에이전트의 실행기가 steer 를 지원하지 않는다 — 구현하지 않은 커스텀 `spec.entrypoint`. `200` 으로 답하는 일은 없다. |
 
 **Direct 태스크.** `direct-` run id ([direct 스트림](#direct-요청) 의 `x-aaestro-run` 헤더) 도
-같은 방법으로 steer 한다. run 저장소를 먼저 본다 — 거기에 기록이 있으면 (그래프 run 제출은 `direct-…`
-같은 호출자 지정 id 도 받는다) 그래프 run 으로 steer 한다. run 기록이 없는 id 만 이 control plane
+같은 방법으로 steer 한다. run 저장소를 먼저 본다 — 거기에 기록이 있으면 (새 제출은 `direct-…` id 를
+거절하지만 그 전에 저장된 기록에는 있을 수 있다) 그래프 run 으로 steer 한다. run 기록이 없는 id 만 이 control plane
 프로세스가 진행 중으로 쥔 direct 태스크에서 찾고, 지시는 그 태스크를 받은 레플리카로 간다.
 응답의 `node` 는 항상 `null` 이다 —
 direct 태스크에는 노드가 없으므로 `node` 를 지정하면 `404` (`NF_001`) 다. 끝났거나 모르는 `direct-`
@@ -798,7 +800,10 @@ run 저장소를 읽지 못하면 `direct-` id 도 direct 표로 넘어가지 �
 
 steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전트가 A2A 로 peer 에게 위임한
 태스크는 여기서 지목할 수 없다 — 위임한 노드를 steer 한다. 거절된 지시도 control plane 이
-누가 시도했는지와 함께 로그에 남긴다 (`run steer refused`). 지시 본문은 로그에 남기지 않는다
+누가 시도했는지와 함께 로그에 남긴다 (`run steer refused`). control plane 은 로그를 남기거나 전달하기 전에
+`by` (에이전트와 같은 규칙) 와 `node` · direct 태스크의 run id (식별자 규칙) 를 본다 — 형식이 틀린 값은
+거기서 `400` (`VAL_002`) 으로 거절되고 (모르는 · 끝난 `direct-` id 의 `404` 와 `501` 보다 먼저), 에이전트에
+닿지 않으며, 그 로그 줄에는 사유만 있고 값은 없다 (`node` · `run_id` 는 `details` 에 필드 이름). 지시 본문은 로그에 남기지 않는다
 (길이만). 태스크 스트림의 `steer` 이벤트에는 실린다.
 
 ### 태스크 스트림의 도구 결과
@@ -871,7 +876,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `400` | `VAL_002` | 본문이 형식에 맞지 않거나 모르는 키가 있거나, `config` 값이 범위 밖이거나, `name` 이 에이전트 이름 규칙에 맞지 않는다. |
 | `404` | `NF_001` | 그 에이전트가 여기 배포돼 있지 않다 (카탈로그에 없거나, 어떤 배포에도 없다). |
 | `503` | `RT_009` | 배포돼 있지만 준비된 레플리카가 없다 (retryable). |
-| [에러](#에러) 규칙 | `RT_002` · `NET_*` | `invoke` 만: 에이전트의 Control API 가 거절했거나 닿지 않았다. `stream` 에서는 마지막 `error` 이벤트다. |
+| `400` | `VAL_001` · `VAL_002` | `invoke` 만: 에이전트의 Control API 가 본문을 거절했다 (닫힌 집합에서 복원 — 문구는 에이전트가 아니라 runtime 의 것이다). |
+| [에러](#에러) 규칙 | `RT_002` · `NET_*` | `invoke` 만: 에이전트의 Control API 가 그 밖의 방식으로 거절했거나 닿지 않았다. `stream` 에서는 마지막 `error` 이벤트다. |
 
 이 라우트에는 운영자 토큰만 닿는다 — 에이전트 신원도, 강제 지점 토큰도 아니다. direct 태스크의 취소
 라우트와 CLI 대응은 아직 없다. control plane 은 `direct task completed` 를 `graph="direct"`, `run_id`,
@@ -1097,6 +1103,10 @@ Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는
 `credential` 은 여기와 `POST /v1/access/identities` · `POST /v1/access/runs` 에서 1–512자다. 강제
 지점 (이그레스 프록시 · Memory Service) 은 그보다 긴 자격을 레지스트리에 묻지 않고 자격이 없는 요청과
 같이 거절한다 (407 / 401, #775).
+
+`target` 은 1–512자이고 유니코드 공백 · C0 제어 문자가 없어야 한다 (짝 없는 surrogate 도 거절) — 규칙은
+`access.model.target_is_valid` 하나이고 레지스트리 요청 모델과 강제 지점이 같이 쓴다. 이 규칙을 어긴 CONNECT
+목적지나 원격 MCP `tools/call` 의 도구 이름은 레지스트리에 묻지 않고 `400` (`VAL_002`) 으로 거절한다 (#790).
 
 run scope 대상 (`run:<run_id>:<alias>`, #608) 은 선언 파일이 아니라 run 기록으로 판정한다: run 이
 시작할 때의 그래프에서 에이전트가 노드였고 그 그래프가 `alias` 를 선언했으면 허용한다 — run 이 진행
@@ -1449,7 +1459,7 @@ spec:
 | `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` | 사설 주소로 풀려도 되는 목적지, 쉼표로. 사설 목적지 규칙은 평문 `http` upstream 에만 적용된다 — 운영자가 설정한 `https` upstream 은 주소 검사를 하지 않는다 |
 
 응답: 거부된 목적지는 `403`(`ACC_001`), 레지스트리에 닿지 않고 캐시도 없어 판정하지 못하면
-`503`(`ACC_002`), 신원이 없거나 모르는 신원이면 CONNECT 는 `407`, provider 창구는 `401` 이다. 설정 형식이
+`503`(`ACC_002`), 형식이 틀린 CONNECT 권한부 · 목적지는 신원 확인보다 먼저 레지스트리에 묻지 않고 `400` (`VAL_002`) 이며, 신원이 없거나 모르는 신원이면 CONNECT 는 `407`, provider 창구는 `401` 이다. 설정 형식이
 틀리면 기동을 거부하고(`CFG_001`), 판정 피드나 두 창구 중 하나가 끝나도 프로세스가 멈춘다 — 재시작
 정책 아래에서 돌린다.
 
@@ -1476,7 +1486,7 @@ provider 창구는 라우팅 전에 호출자를 확인한다 — 신원이 없�
 
 1. 신원으로 에이전트를 알고 **그 에이전트의 선언**에서 서버 URL 과 `auth.token_env` 를 찾는다 — 요청은 서버
    이름만 담으므로 에이전트가 프록시의 자격을 다른 주소로 보내지 못한다
-2. 서버 호스트를 `egress` 로, `tools/call` 마다 `server/tool` 을 `mcp_tool` 로 판정한다
+2. `server/tool` 이 target 규칙을 어긴 `tools/call` 은 판정을 묻기 전에 `400` (`VAL_002`) 으로 거절하고 (하나라도 있으면 배치 전체), 서버 호스트를 `egress` 로, `tools/call` 마다 `server/tool` 을 `mcp_tool` 로 판정한다
 3. 신원을 떼고 자격을 붙여, 확인한 주소로 연결한다
 
 도구 하나를 회수하면 그 도구의 다음 호출이 거부되고 같은 서버의 다른 도구는 계속 동작한다:
