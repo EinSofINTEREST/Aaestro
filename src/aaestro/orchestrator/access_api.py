@@ -206,7 +206,12 @@ def mount_access(
         """
         asked = parsed(body, CallerRunRequest)
         view = registry.caller_in_run(presented_token(request) or "", asked.ticket, asked.run_id)
-        return {"agent": view.agent or None, "node": view.node, "version": view.version}
+        return {
+            "agent": view.agent or None,
+            "node": view.node,
+            "version": view.version,
+            "valid_until": view.valid_until,
+        }
 
     @stewards_only.post("/v1/access/grants", status_code=status.HTTP_201_CREATED)
     async def grant(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:

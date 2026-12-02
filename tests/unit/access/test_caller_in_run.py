@@ -91,6 +91,16 @@ def test_a_caller_that_is_a_node_of_the_run_is_in_it(registry, agents):
     assert view.spaces == {}
 
 
+def test_the_answer_carries_the_ticket_expiry(registry, agents):
+    """답은 표에 기댄다 — 강제 지점의 캐시가 표보다 오래 살지 못하게 표의 만료를 싣는다."""
+    ticket, expires_at = registry.issue_ticket(agents["worker"], "peer")
+
+    view = registry.caller_in_run(agents["peer"], ticket, RUN)
+
+    assert view.node
+    assert view.valid_until == expires_at
+
+
 def test_a_caller_that_is_not_a_node_is_not_in_the_run(registry, agents):
     assert not ask(registry, agents, caller="loner").node
 

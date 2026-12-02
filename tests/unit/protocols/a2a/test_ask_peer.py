@@ -287,6 +287,29 @@ async def test_a_different_caller_task_gets_a_different_id():
     assert first != second
 
 
+@pytest.mark.parametrize(
+    "change",
+    [{"caller": "writer"}, {"memory_run_id": None}],
+    ids=["another-caller", "another-memory-scope"],
+)
+async def test_a_delegation_with_another_scope_gets_a_different_id(change):
+    """같은 task_id · 같은 요청이라도 호출자 · 기억 범위가 다르면 다른 위임이다 (#765).
+
+    피호출자의 완료 캐시 키는 (위임하는 에이전트, task_id) 다 — id 가 같으면 run 이 확인된 범위로
+    만든 결과가 확인되지 않은 쪽에 되돌아간다.
+    """
+    from dataclasses import replace as replace_ctx
+
+    client = RecordingClient()
+    arguments = {"peer": "planner", "request": "같은 질문"}
+
+    await run_ask_peer(client, context(), arguments)  # type: ignore[arg-type]
+    await run_ask_peer(client, replace_ctx(context(), **change), arguments)  # type: ignore[arg-type]
+
+    first, second = (call[1].task_id for call in client.calls)
+    assert first != second
+
+
 def test_an_agent_without_outbound_edges_gets_no_client(monkeypatch):
     """A2A 를 켜도 **나가는** 방향이 없는 에이전트가 있다 (받기만 하는 노드).
 

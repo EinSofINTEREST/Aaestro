@@ -1385,6 +1385,16 @@ In registry mode:
   `memory_run_id` is the run (#765). Otherwise the `TaskMemory` reads and writes, the
   `memory_search` tool and auto-recall all go without the run (run spaces are not searched; naming a
   run space alias is `MEM_001`); token mode never asks, so its delegations always go without it.
+  A run left unconfirmed stays closed down the chain: when such a task delegates again (`ask_peer`),
+  the body carries `"run_unconfirmed": true`, and the next callee then neither asks nor carries the
+  run, even if it would confirm the delegating agent (A→B→C, where only B and C are nodes). The
+  marker only narrows, so the callee reads it from the body; it never reads a positive claim. The
+  `run_id` itself still travels for logs and traces. A custom executor that delegates through its
+  own `TaskRequest` should set `run_unconfirmed=task.memory_run_id is None`. Known limit: the chain
+  is closed only when every agent image on it is at this version or later — an older agentd in the
+  middle sends no marker, so the next callee confirms that agent and opens the run. Deployment
+  validation does not enforce this. The delegation id also covers the caller and this memory scope,
+  so two delegations with different scopes never share the callee's completion cache.
   Skills and auto-recall get this automatically. If a
   custom executor defines `initialize(ctx)`, agentd calls it once at startup; a failure there refuses
   to start (`CFG_001`). A `direct-` run is not sent (a direct task has no run), and the service also treats a `direct-` header as no run without asking the registry.
@@ -1848,7 +1858,7 @@ agent identity — otherwise the `401` of [Authentication](#authentication) befo
 ```
 
 ```json
-{"agent": "researcher", "node": true, "version": 42}
+{"agent": "researcher", "node": true, "version": 42, "valid_until": 1767225600.0}
 ```
 
 Whether the caller behind the ticket is a node of that run (#765). A delegated task's `run_id`
@@ -1857,7 +1867,13 @@ is chosen by the caller, so the callee carries it on its memory access (skills a
 the run. The ticket is checked as in `verify`. A ticket that is not for this callee, expired,
 forged, or from a revoked caller, a run the caller is not a node of (unknown or `direct-`), and a
 caller whose ticket identity belongs to another graph's deployment are all `200` with `"node": false` — the answer is cached
-like a decision. A malformed `run_id` is `400` (`VAL_002`). The bearer is the callee's own
+like a decision. `valid_until` is the ticket's expiry (epoch seconds, `null` when the ticket is not
+usable): the answer rests on the ticket, so the callee never uses a cached participation past it,
+even while the change feed is healthy. A `"node": true` without `valid_until` is treated as a
+malformed answer (not a node). Upgrade the control plane (the registry) first: an older registry
+answers `"node": true` without `valid_until`, and a newer enforcement point then logs
+`access registry answer malformed` (ERROR) on every such call and drops
+`aaestro_access_registry_reachable` to 0 until the registry is upgraded. A malformed `run_id` is `400` (`VAL_002`). The bearer is the callee's own
 identity, as in `verify`.
 
 ## Operational notes

@@ -231,14 +231,26 @@ class TaskRequest(BaseModel):
     레지스트리가 호출자의 run 참여를 확인했는가 — A2A 수신 입구만 채운다 (레지스트리 모드).
     Control API 본문의 값은 ``caller`` 와 같이 버린다.
     """
+    run_unconfirmed: bool = False
+    """Whether an earlier hop of the delegation chain could not confirm ``run_id`` (#765).
+
+    위임 체인의 앞 단계에서 run 이 확인되지 않았다는 **부정 표식** — 위임하는 쪽이 자기 태스크의
+    ``memory_run_id`` 가 없을 때 켜서 보낸다. 켜져 있으면 확인 결과와 무관하게 기억 접근에 run 을
+    싣지 않는다: A 가 R 의 노드가 아니어서 B 에서 막힌 run 을, B 가 C 에게 다시 위임해 (C 는 R 의
+    노드인 B 를 확인한다) 되살리지 못하게. 범위를 좁히기만 하므로 호출자가 위조해도 권한이 늘지
+    않는다 — 그래서 A2A 본문에서도 읽는다 (긍정 주장 ``caller_in_run`` 은 읽지 않는다).
+    """
 
     @property
     def memory_run_id(self) -> str | None:
         """The run this task's memory access carries — None when the run is not trusted.
 
         기억 접근에 싣는 run. A2A 로 받은 태스크의 ``run_id`` 는 호출자가 고른 값이라, 레지스트리가
-        호출자의 그 run 참여를 확인했을 때만 싣는다 (#695 · #765).
+        호출자의 그 run 참여를 확인했을 때만 싣는다 (#695 · #765). 체인의 앞에서 확인되지 않은 run
+        (``run_unconfirmed``) 은 싣지 않는다.
         """
+        if self.run_unconfirmed:
+            return None
         return self.run_id if self.caller is None or self.caller_in_run else None
 
     @property

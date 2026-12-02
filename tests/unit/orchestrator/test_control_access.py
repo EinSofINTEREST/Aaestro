@@ -345,7 +345,13 @@ async def test_the_callee_asks_whether_the_ticket_holder_is_in_a_run(api, regist
     assert answered.status_code == 200, answered.text
     assert answered.json()["agent"] == "worker"
     assert answered.json()["node"] is False
-    assert forged.json() == {"agent": None, "node": False, "version": forged.json()["version"]}
+    assert answered.json()["valid_until"] == issued.json()["expires_at"]
+    assert forged.json() == {
+        "agent": None,
+        "node": False,
+        "version": forged.json()["version"],
+        "valid_until": None,
+    }
     assert malformed.status_code == 400
     assert malformed.json()["error"]["code"] == "VAL_002"
 

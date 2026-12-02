@@ -1283,7 +1283,15 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
   피호출자는 실행 전에 호출자가 그 run 의 노드인지 레지스트리에 묻고 (`POST /v1/access/a2a/runs`), 참일
   때만 `task.caller_in_run` 을 켜 `memory_run_id` 가 그 run 이 된다 (#765). 아니면 `TaskMemory` 의 읽기 ·
   쓰기, `memory_search` 도구, auto-recall 모두 run 을 싣지 않는다 (run space 는 검색되지 않고, run space
-  별칭을 지정하면 `MEM_001`). 토큰 모드는 묻지 않으므로 늘 run 없이 간다. skill 과 auto-recall 은 자동이다.
+  별칭을 지정하면 `MEM_001`). 토큰 모드는 묻지 않으므로 늘 run 없이 간다. 확인되지 않은 run 은 체인을 따라
+  닫힌 채 간다: 그런 태스크가 다시 위임하면 (`ask_peer`) 본문에 `"run_unconfirmed": true` 가 실리고, 다음
+  피호출자는 위임한 에이전트를 확인할 수 있더라도 묻지도 싣지도 않는다 (A→B→C 에서 B · C 만 노드인 경우).
+  표식은 좁히기만 하므로 피호출자가 본문에서 읽는다 — 긍정 주장은 읽지 않는다. `run_id` 자체는 로그 · trace
+  를 위해 그대로 간다. 자체 `TaskRequest` 로 위임하는 커스텀 실행기는 `run_unconfirmed=task.memory_run_id is None`
+  을 실어야 한다. 알려진 한계: 체인의 모든 에이전트 이미지가 이 버전 이상일 때만 닫힌다 — 가운데의 옛
+  agentd 는 표식을 싣지 않아 다음 피호출자가 그 에이전트를 확인하고 run 을 연다. 배포 검증은 이것을 강제하지
+  않는다. 위임 id 에는 호출자와 이 기억 범위도 들어가 범위가 다른 두 위임이 피호출자의 완료 캐시를 같이 쓰지
+  않는다. skill 과 auto-recall 은 자동이다.
   커스텀 실행기가 `initialize(ctx)` 를 정의하면 agentd 가 기동 때 한 번 부르고, 실패하면 기동이
   막힌다 (`CFG_001`). `direct-` run 은 싣지 않고 (direct 태스크에는 run 이 없다), 서비스도 `direct-` 헤더는 레지스트리에 묻지 않고 run 없음으로 본다.
 
@@ -1699,14 +1707,19 @@ bearer (모르거나 폐기된 신원, enforcer 토큰) 는 라우팅 전에 [�
 ```
 
 ```json
-{"agent": "researcher", "node": true, "version": 42}
+{"agent": "researcher", "node": true, "version": 42, "valid_until": 1767225600.0}
 ```
 
 표의 호출자가 그 run 의 노드인가 (#765). 위임 태스크의 `run_id` 는 호출자가 고른 값이라, 피호출자는
 이 답이 `"node": true` 일 때만 기억 접근 (skill · `memory_search`) 에 그 run 을 싣는다 — 아니면 태스크는
 run 없이 그대로 돈다. 표 검사는 `verify` 와 같다. 이 피호출자의 것이 아니거나, 만료됐거나, 위조됐거나,
 호출자 신원이 폐기된 표, 호출자가 노드가 아닌 run (모르는 run · `direct-`), 표의 호출자 신원이 다른 그래프의
-배포인 경우는 모두 `200` 에 `"node": false` 다 — 판정처럼 캐시된다. 형식이 틀린 `run_id` 는 `400` (`VAL_002`).
+배포인 경우는 모두 `200` 에 `"node": false` 다 — 판정처럼 캐시된다. `valid_until` 은 표의 만료 (epoch 초,
+쓸 수 없는 표면 `null`) 다: 답이 표에 기대므로 피호출자는 변경 알림이 건강해도 캐시된 참여를 표의 만료 뒤에
+쓰지 않는다. `valid_until` 없는 `"node": true` 는 형태 오류로 보고 노드가 아니다. control plane (레지스트리) 을 먼저
+올린다: 옛 레지스트리는 `valid_until` 없이 `"node": true` 를 주므로, 새 강제 지점은 그런 호출마다
+`access registry answer malformed` (ERROR) 를 남기고 레지스트리를 올릴 때까지
+`aaestro_access_registry_reachable` 가 0 이 된다. 형식이 틀린 `run_id` 는 `400` (`VAL_002`).
 bearer 는 `verify` 와 같이 피호출자 자신의 신원이다.
 
 ## 운영 시 알아 둘 것

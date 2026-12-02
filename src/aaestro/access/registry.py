@@ -99,6 +99,8 @@ class RunView:
     spaces: dict[str, str]
     """run 스냅샷의 run scope 별칭 → memoryset ref — 노드가 아니면 비어 있다."""
     version: int
+    valid_until: float | None = None
+    """이 답을 쓸 수 있는 마지막 시각 (epoch 초) — 표에 기댄 답 (``caller_in_run``) 만 채운다."""
 
 
 DECLARATIONS_POLL_S = 2.0
@@ -420,7 +422,14 @@ class AccessRegistry:
             if isinstance(baseline, MemoryBaseline)
             else None
         )
-        return RunView(found.caller, node=record is not None, spaces={}, version=version)
+        # 답은 표에 기댄다 — 캐시가 표보다 오래 살지 못하게 표의 만료를 싣는다
+        return RunView(
+            found.caller,
+            node=record is not None,
+            spaces={},
+            version=version,
+            valid_until=found.expires_at,
+        )
 
     def _valid_ticket(
         self, callee_credential: str, ticket: str

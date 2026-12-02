@@ -88,10 +88,12 @@ class Stack:
         self.callers: list[str | None] = []
         self.keys: list[TaskKey] = []
         self.in_run: list[bool] = []
+        self.memory_runs: list[str | None] = []
 
         async def handle(task):
             self.callers.append(task.caller)
             self.in_run.append(task.caller_in_run)
+            self.memory_runs.append(task.memory_run_id)
             self.keys.append(task.key)
             return TaskResult.completed(task, output={"plan": "ok"})
 
@@ -454,6 +456,7 @@ async def test_a_run_the_caller_is_not_a_node_of_is_not_trusted(stack, run_id):
     assert line["log_level"] == "info"
     assert (line["a2a_caller"], line["a2a_callee"]) == ("researcher", "planner")
     assert line["decision_source"] == "fresh"
+    assert line["reason"] == "not_in_run"
 
 
 async def test_the_direct_run_is_never_asked_about(stack, monkeypatch):
@@ -489,6 +492,74 @@ async def test_an_unreachable_registry_runs_the_delegation_without_its_run(stack
 
     assert result.status.value == "completed"
     assert stack.in_run == [False]
+
+
+def _hop(*, memory_run_id: str | None):
+    """B (researcher) 의 태스크 문맥 — A 에게서 IN_RUN 으로 위임받았다."""
+    from aaestro.core.agent import TraceContext
+    from aaestro.core.skill import SkillContext
+
+    return SkillContext(
+        agent="researcher",
+        task_id="b-task",
+        run_id=IN_RUN,
+        caller="writer",
+        memory_run_id=memory_run_id,
+        trace=TraceContext(trace_id="t", graph=GRAPH, depth=1),
+    )
+
+
+async def test_a_run_refused_upstream_stays_refused_down_the_chain(stack):
+    """A→B→C: A 가 R 의 노드가 아니라 B 에서 막힌 R 을, B 가 C 에게 다시 위임해 되살리지 못한다.
+
+    C (planner) 는 B (researcher, R 의 노드) 를 확인하지만, B 가 실어 보낸 부정 표식이 이긴다.
+    """
+    from aaestro.protocols.a2a.tool import run_ask_peer
+
+    await run_ask_peer(
+        stack.caller(), _hop(memory_run_id=None), {"peer": "planner", "request": "q"}
+    )
+
+    assert stack.callers == ["researcher"]
+    assert stack.in_run == [False]
+    assert stack.memory_runs == [None]
+
+
+async def test_the_upstream_marker_is_logged_without_asking_the_registry(stack, monkeypatch):
+    """표식 경로도 레지스트리가 아니라고 한 경우처럼 INFO 를 남기고, 사유로 가른다."""
+    from structlog.testing import capture_logs
+
+    asked: list[str] = []
+    real = stack.verifier._post  # noqa: SLF001
+
+    async def post(path, body):
+        asked.append(path)
+        return await real(path, body)
+
+    monkeypatch.setattr(stack.verifier, "_post", post)
+    task = make_task(run_id=IN_RUN).model_copy(update={"run_unconfirmed": True})
+
+    with capture_logs() as logs:
+        await stack.caller().call("planner", task)
+
+    assert "/v1/access/a2a/runs" not in asked
+    (line,) = [entry for entry in logs if entry["event"] == "a2a inbound task runs without its run"]
+    assert line["log_level"] == "info"
+    assert line["reason"] == "unconfirmed_upstream"
+    assert (line["a2a_caller"], line["a2a_callee"]) == ("researcher", "planner")
+    assert "run_unconfirmed" not in line
+
+
+async def test_a_run_confirmed_at_every_hop_reaches_the_end_of_the_chain(stack):
+    """A·B·C 가 모두 R 의 노드면 C 까지 R 이 실린다."""
+    from aaestro.protocols.a2a.tool import run_ask_peer
+
+    await run_ask_peer(
+        stack.caller(), _hop(memory_run_id=IN_RUN), {"peer": "planner", "request": "q"}
+    )
+
+    assert stack.in_run == [True]
+    assert stack.memory_runs == [IN_RUN]
 
 
 async def test_token_mode_never_trusts_the_run():

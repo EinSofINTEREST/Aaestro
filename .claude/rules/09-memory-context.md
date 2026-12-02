@@ -328,7 +328,9 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    신원이 그 run 의 노드인가" 라 자기가 노드가 아닌 run 의 space 에는 닿지 않는다. 레지스트리 모드의
    피호출자는 호출자 참여를 확인한 run 만 싣는다 (#765, 01 Access Control 권한 모델 7) — skill · 커스텀
    실행기의 `TaskMemory`, `memory_search`, auto-recall 이 모두 그 판단 (`TaskRequest.memory_run_id`) 을
-   쓴다 — 노드인 다른 run 의 id 를 대는 위임 (#468) 은 이 확인으로 닫힌다
+   쓴다 — 노드인 다른 run 의 id 를 대는 위임 (#468) 은 이 확인으로 닫힌다. 앞 단계에서 확인되지 않은 run 은
+   부정 표식 (`run_unconfirmed`) 으로 이후 위임에도 닫힌다 — 체인의 모든 에이전트 이미지가 이 버전 이상일
+   때만이다 (알려진 한계, 배포 검증은 강제하지 않는다)
 8. **run scope 는 레지스트리 모드 전용이다**: 토큰 모드 (레지스트리 없는 고정 토큰) 의 토큰은 run
    없이 발급돼 run space 가 실리지 않는다. 요청의 `X-Aaestro-Run` 헤더는 무시한다 (형식만 거른다) — 기동 검사가
    run space 선언을 막았으므로 열 것이 없고, 거절하면 run space 없는 그래프의 태스크까지 실패한다. 토큰 모드 Memory Service 는 카탈로그의 그래프가

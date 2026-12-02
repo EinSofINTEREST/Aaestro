@@ -308,7 +308,12 @@ class AccessClient:
 
         async def fetch() -> tuple[Any, int, float | None]:
             body = await self._post("/v1/access/a2a/runs", {"ticket": ticket, "run_id": run_id})
-            return _need(body, "node") is True, _version(body), None
+            node = _need(body, "node") is True
+            until = body.get("valid_until")
+            # 참여는 표에 기댄다 — 표의 만료가 없는 긍정은 캐시할 수 없어 형태 오류로 본다
+            if node and until is None:
+                raise _MalformedAnswerError("valid_until")
+            return node, _version(body), None if until is None else _finite(until)
 
         # 표도 키에 든다 — 같은 이름이 다른 그래프의 신원으로 받은 표에 답을 빌려주지 않게
         node, source = await self._cached(

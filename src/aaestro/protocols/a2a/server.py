@@ -91,6 +91,8 @@ def read_task(text: str) -> TaskRequest:
 
     본문의 ``caller`` 는 읽지 않습니다 — 호출자는 수신 입구가 확인한 값만 씁니다. ``config`` 는
     ``timeout_s`` 하나만 읽고 그것도 피호출자의 기본 상한을 **줄이기만** 합니다 (``_config``).
+    run 참여도 같은 결입니다 — 긍정 주장 (``caller_in_run``) 은 읽지 않고 레지스트리에 묻지만,
+    부정 표식 ``run_unconfirmed`` 는 기억 범위를 좁히기만 하므로 읽습니다 (#765).
 
     Raises:
         AaestroError: VALIDATION/``VAL_001`` if a required field is missing,
@@ -111,7 +113,18 @@ def read_task(text: str) -> TaskRequest:
         input=_input(payload.get("input")),
         config=_config(payload.get("config")),
         trace=_trace(payload.get("trace")),
+        run_unconfirmed=_flag(payload, "run_unconfirmed"),
     )
+
+
+def _flag(payload: Mapping[str, Any], field: str) -> bool:
+    # 형제 필드처럼 null 은 없음이다
+    found = payload.get(field)
+    if found is None:
+        return False
+    if not isinstance(found, bool):
+        raise _malformed(field, "not_boolean")
+    return found
 
 
 def _identifier(found: object, field: str) -> str:
@@ -338,19 +351,26 @@ class InboundGuard:
 
         if self.verifier is None or task.run_id.startswith(DIRECT_RUN_PREFIX):
             return False
+        if task.run_unconfirmed:
+            # 체인의 앞에서 확인되지 않은 run (부정 표식) 은 묻지 않는다 — 답과 무관하게 싣지 않는다
+            self._without_run(task, caller, reason="unconfirmed_upstream")
+            return False
         node, source = await self.verifier.caller_run_participation(
             headers.get(TICKET_HEADER, ""), caller, task.run_id
         )
         if not node:
-            log.info(
-                "a2a inbound task runs without its run, caller not confirmed in the run",
-                a2a_caller=caller,
-                a2a_callee=self.server.agent,
-                a2a_task_id=task.task_id,
-                run_id=task.run_id,
-                decision_source=source.value,
-            )
+            self._without_run(task, caller, reason="not_in_run", decision_source=source.value)
         return node
+
+    def _without_run(self, task: TaskRequest, caller: str, **fields: str) -> None:
+        log.info(
+            "a2a inbound task runs without its run",
+            a2a_caller=caller,
+            a2a_callee=self.server.agent,
+            a2a_task_id=task.task_id,
+            run_id=task.run_id,
+            **fields,
+        )
 
     def _report_misconfigured(self, source: str) -> None:
         """레지스트리가 우리 자격을 거절했다 — 운영자가 고칠 설정이라 ERROR, 상태가 바뀔 때 한 번만.

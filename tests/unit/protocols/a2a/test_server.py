@@ -576,3 +576,44 @@ async def test_a_malformed_identifier_is_refused_on_the_real_sdk_path_before_the
     error = exc_info.value
     assert ErrorCode.VAL_002 in str(error.details["reason"])
     assert_not_reflected(forged, *carriers_of(error))
+
+
+# --- run 참여 표식 (#765) ----------------------------------------------------------
+
+
+def test_read_task_keeps_the_negative_run_marker_and_drops_a_positive_claim():
+    """부정 표식은 범위를 좁히기만 해 읽고, 긍정 주장 ``caller_in_run`` 은 버린다."""
+    marked = read_task(body(run_unconfirmed=True, caller_in_run=True))
+    plain = read_task(body(caller_in_run=True))
+
+    assert (marked.run_unconfirmed, marked.caller_in_run) == (True, False)
+    assert (plain.run_unconfirmed, plain.caller_in_run) == (False, False)
+
+
+def test_read_task_reads_a_null_run_marker_as_absent():
+    """형제 필드처럼 null 은 없음이다."""
+    assert read_task(body(run_unconfirmed=None)).run_unconfirmed is False
+
+
+@pytest.mark.parametrize("value", ["true", 1, 0, [True]])
+def test_read_task_rejects_a_non_boolean_run_marker(value):
+    error = rejected(body(run_unconfirmed=value))
+
+    assert error.code == ErrorCode.VAL_002
+    assert error.details == {"field": "run_unconfirmed", "reason": "not_boolean"}
+
+
+def test_the_marker_closes_the_run_whatever_the_confirmation():
+    task = make_task(run_id="run-1").model_copy(
+        update={"caller": CALLER, "caller_in_run": True, "run_unconfirmed": True}
+    )
+
+    assert task.memory_run_id is None
+
+
+def test_build_message_carries_the_marker_only_when_set():
+    def sent(task: TaskRequest) -> dict[str, Any]:
+        return json.loads(build_message(task).parts[0].text)
+
+    assert "run_unconfirmed" not in sent(make_task())
+    assert sent(make_task().model_copy(update={"run_unconfirmed": True}))["run_unconfirmed"]

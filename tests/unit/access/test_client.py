@@ -642,8 +642,13 @@ async def test_a_malformed_change_feed_answer_keeps_the_watch_alive(client, regi
 # --- 위임 태스크의 run 참여 (#765) ---------------------------------------------
 
 
-def _caller_runs(monkeypatch, client, answers: dict, *, down: list[bool]) -> list[dict]:
-    """``(ticket, run_id) → node`` 로 답하는 레지스트리 대역 — 받은 요청을 돌려준다."""
+def _caller_runs(
+    monkeypatch, client, answers: dict, *, down: list[bool], until: float = 1e12
+) -> list[dict]:
+    """``(ticket, run_id) → node`` 로 답하는 레지스트리 대역 — 받은 요청을 돌려준다.
+
+    ``until`` 은 표의 만료 — 레지스트리가 답에 싣는 ``valid_until``.
+    """
     from aaestro.access.client import _UnreachableError
 
     asked: list[dict] = []
@@ -653,7 +658,12 @@ def _caller_runs(monkeypatch, client, answers: dict, *, down: list[bool]) -> lis
         if down[0]:
             raise _UnreachableError
         asked.append(body)
-        return {"agent": "a", "node": answers[body["ticket"], body["run_id"]], "version": 1}
+        return {
+            "agent": "a",
+            "node": answers[body["ticket"], body["run_id"]],
+            "version": 1,
+            "valid_until": until,
+        }
 
     monkeypatch.setattr(client, "_post", post)
     client._feed_alive = True  # noqa: SLF001
@@ -715,3 +725,52 @@ async def test_caller_run_participation_cache_is_bounded(monkeypatch):
         await client.caller_run_participation("T", "a", f"run-{i}")
 
     assert len(client._caller_runs_denied) == 8  # noqa: SLF001
+
+
+async def test_caller_run_participation_cache_does_not_outlive_the_ticket(monkeypatch):
+    """알림이 건강해도 표가 만료되면 캐시된 참여를 쓰지 않고 다시 묻는다 (#765 리뷰)."""
+    now = [1000.0]
+    client = AccessClient(
+        base_url="http://cp", enforcer_token="t", component="a2a", clock=lambda: now[0]
+    )
+    asked = _caller_runs(monkeypatch, client, {("T", "run-1"): True}, down=[False], until=1060.0)
+
+    assert await client.caller_run_participation("T", "a", "run-1") == (True, DecisionSource.FRESH)
+    now[0] = 1059.0
+    assert await client.caller_run_participation("T", "a", "run-1") == (True, DecisionSource.CACHE)
+    now[0] = 1060.0
+    assert await client.caller_run_participation("T", "a", "run-1") == (True, DecisionSource.FRESH)
+    assert len(asked) == 2
+
+
+async def test_caller_run_participation_expired_ticket_is_not_kept_while_unreachable(monkeypatch):
+    """장애 중에도 만료된 표에 기댄 참여는 캐시로 버티지 않는다."""
+    now = [1000.0]
+    client = AccessClient(
+        base_url="http://cp", enforcer_token="t", component="a2a", clock=lambda: now[0]
+    )
+    down = [False]
+    _caller_runs(monkeypatch, client, {("T", "run-1"): True}, down=down, until=1060.0)
+    await client.caller_run_participation("T", "a", "run-1")
+    down[0] = True
+    now[0] = 1061.0
+
+    assert await client.caller_run_participation("T", "a", "run-1") == (
+        False,
+        DecisionSource.UNREACHABLE,
+    )
+
+
+async def test_caller_run_participation_positive_without_expiry_is_not_a_node(monkeypatch):
+    """만료 없는 긍정은 형태 오류다 — 만료 없이 캐시될 참여를 받지 않는다."""
+    client = AccessClient(base_url="http://cp", enforcer_token="t", component="a2a")
+
+    async def post(path: str, body: dict) -> dict:
+        return {"agent": "a", "node": True, "version": 1}
+
+    monkeypatch.setattr(client, "_post", post)
+
+    assert await client.caller_run_participation("T", "a", "run-1") == (
+        False,
+        DecisionSource.UNREACHABLE,
+    )
