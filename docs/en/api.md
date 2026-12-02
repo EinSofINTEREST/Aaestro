@@ -36,9 +36,14 @@ container, sidecar and volume names are fixed by the agent name (`aaestro-<agent
 `aaestro-<agent>--mcp-<server>`, `aaestro-<agent>.<volume>`), and neither control plane sees the
 other's deployments. Deploying an agent the other one already runs replaces or removes that
 agent's MCP sidecars and then fails on the container name (`RT_001`), and a restart can reattach
-the other control plane's container, which it finds by name. Sharing the stores still leaves one
-gap: the image build claim (`RT_011`) lives in process memory, so two control planes can build the
-same agent version at once.
+the other control plane's container, which it finds by name. With shared stores, the image build
+claim (`RT_011`) is a lease in the build store: only one control plane builds an agent version at a
+time, and if the one building dies, the claim frees up when its 30-second lease runs out. The
+builder renews the lease every 10 seconds. If it cannot renew before the 30-second lease from its
+last successful renewal runs out, as measured by the other control plane's clock, the other control
+plane can take the claim and bake the same tag a second time. That leaves a margin of about 20
+seconds, and clock skew between hosts, a slow store and a blocked event loop all count against it.
+The build that lost its claim cannot overwrite the new build's record.
 
 ## Authentication
 
@@ -437,8 +442,9 @@ What is refused before anything is built:
 - `404` (`NF_001`) — the agent is not declared.
 - `400` (`VAL_002`) — the agent has no materials, or the `Dockerfile` breaks one of the rules
   above.
-- `409` (`RT_011`) — a build of this version is already running. Two builds would write the
-  same tag, and the one that finished last would win.
+- `409` (`RT_011`) — a build of this version is already running, here or in another control plane
+  that shares the build store. Two builds would write the same tag, and the one that finished last
+  would win. A canceled build keeps the claim until Docker's build returns.
 
 A build that starts and then fails is **not** an HTTP error. It ends as `failed` in the
 record below. `error` only says which image failed; the cause is in `log`, the tail of

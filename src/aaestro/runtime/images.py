@@ -24,6 +24,8 @@ import sqlite3
 import stat
 import tempfile
 import threading
+import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -40,7 +42,7 @@ from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Awaitable, Callable, Iterator, Sequence
 
     from structlog.typing import FilteringBoundLogger
 
@@ -128,6 +130,51 @@ class BuildStore(Protocol):
     def upsert(self, record: BuildRecord) -> None: ...
     def get(self, agent: str, version: str) -> BuildRecord | None: ...
     def list(self) -> Sequence[BuildRecord]: ...
+
+    def claim(self, record: BuildRecord, owner: str, lease_until: float, *, now: float) -> bool:
+        """빌드 점유 (#850) — 행이 없거나 임대가 ``now`` 이전에 끝났을 때만 ``record`` 와 임대를
+        한 연산으로 쓴다. 판정은 상태가 아니라 임대다: 취소는 굽기 스레드가 아직 도는 중에
+        FAILED 를 쓴다. False 면 다른 소유자 (또는 같은 소유자의 앞선 빌드) 가 쥐고 있다."""
+        ...
+
+    def renew(self, agent: str, version: str, owner: str, lease_until: float) -> bool:
+        """임대를 미룬다 — ``owner`` 가 아직 소유자일 때만. False 면 점유를 잃었다."""
+        ...
+
+    def finish(self, record: BuildRecord, owner: str) -> bool:
+        """최종 결과를 쓴다 — ``owner`` 가 아직 소유자일 때만, 임대는 그대로. 점유를 잃은
+        빌드는 남의 기록을 덮지 못한다 (False)."""
+        ...
+
+    def release(self, agent: str, version: str, owner: str) -> None:
+        """임대를 놓는다 (만료 0) — ``owner`` 가 아직 소유자일 때만."""
+        ...
+
+
+@dataclass
+class BuildLease:
+    """Who holds image builds from this builder, and for how long a silence means death (#850).
+
+    빌드 점유의 임대 — ``orchestrator.run.RunLease`` 와 같은 결 (runtime 은 orchestrator 를
+    import 하지 못한다). 굽는 동안 ``margin_s`` 마다 미루고, 굽기가 끝나면 놓는다. 프로세스가
+    죽으면 ``duration_s`` 뒤에 다른 쪽이 가져간다.
+
+    shortcut: 겹치지 않는 것은 시간 여유로만 보장한다 — 마지막 갱신에서 ``duration_s`` 임대가
+    끝날 때까지 갱신하지 못하면 (갱신은 ``margin_s`` 마다라 여유는 약 ``duration_s - margin_s``
+    — 호스트 간 시계 차이 · 저장소 지연 · 루프 정지 포함) 다른 쪽이 가져가 같은 태그를 두 번
+    구울 수 있다.
+    docker build 는 취소할 수 없어 점유를 잃어도 굽기는 계속되고, 결과 기록만 막힌다 (`finish`).
+    """
+
+    owner: str = field(default_factory=lambda: f"owner-{uuid.uuid4().hex}")
+    duration_s: float = 30.0
+    clock: Callable[[], float] = time.time
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+
+    @property
+    def margin_s(self) -> float:
+        """갱신 주기이자 정지 여유 — 만료 이만큼 전에 갱신을 멈춘다."""
+        return self.duration_s / 3
 
 
 def image_tag(agent: str, version: str) -> str:
@@ -333,9 +380,33 @@ class InMemoryBuildStore:
     """테스트/단일 프로세스용."""
 
     _records: dict[tuple[str, str], BuildRecord] = field(default_factory=dict)
+    _leases: dict[tuple[str, str], tuple[str, float]] = field(default_factory=dict)
 
     def upsert(self, record: BuildRecord) -> None:
         self._records[record.agent, record.version] = record
+
+    def claim(self, record: BuildRecord, owner: str, lease_until: float, *, now: float) -> bool:
+        key = (record.agent, record.version)
+        if key in self._leases and self._leases[key][1] > now:
+            return False
+        self._records[key] = record
+        self._leases[key] = (owner, lease_until)
+        return True
+
+    def renew(self, agent: str, version: str, owner: str, lease_until: float) -> bool:
+        if self._leases.get((agent, version), ("", 0.0))[0] != owner:
+            return False
+        self._leases[agent, version] = (owner, lease_until)
+        return True
+
+    def finish(self, record: BuildRecord, owner: str) -> bool:
+        if self._leases.get((record.agent, record.version), ("", 0.0))[0] != owner:
+            return False
+        self.upsert(record)
+        return True
+
+    def release(self, agent: str, version: str, owner: str) -> None:
+        self.renew(agent, version, owner, 0.0)
 
     def get(self, agent: str, version: str) -> BuildRecord | None:
         return self._records.get((agent, version))
@@ -353,9 +424,37 @@ CREATE TABLE IF NOT EXISTS builds (
     log        TEXT NOT NULL DEFAULT '',
     error      TEXT,
     updated_at TEXT NOT NULL,
+    owner       TEXT NOT NULL DEFAULT '',
+    lease_until REAL NOT NULL DEFAULT 0,
     PRIMARY KEY (agent, version)
 );
 """
+
+_ADDED_COLUMNS = {
+    # 임대가 없던 시절의 행은 소유자 없음 · 만료된 임대 — 곧바로 점유할 수 있다 (#850)
+    "owner": "TEXT NOT NULL DEFAULT ''",
+    "lease_until": "REAL NOT NULL DEFAULT 0",
+}
+"""첫 스키마 이후 더해진 컬럼 — `_migrate_builds` 가 옛 DB 에 채운다 (runstore 와 같은 방식)."""
+
+_RECORD_COLUMNS = "agent, version, status, image, log, error, updated_at"
+
+
+def _migrate_builds(conn: sqlite3.Connection) -> None:
+    """있는 DB 에 빠진 컬럼을 더한다 — `CREATE TABLE IF NOT EXISTS` 는 그러지 않는다."""
+    for name, declaration in _ADDED_COLUMNS.items():
+        if name in _build_columns(conn):
+            continue
+        try:
+            conn.execute(f"ALTER TABLE builds ADD COLUMN {name} {declaration}")
+        except sqlite3.OperationalError:
+            # 같은 옛 DB 를 연 다른 프로세스가 먼저 더했으면 성공이다 — 아니면 진짜 실패
+            if name not in _build_columns(conn):
+                raise
+
+
+def _build_columns(conn: sqlite3.Connection) -> set[str]:
+    return {row["name"] for row in conn.execute("PRAGMA table_info(builds)")}
 
 
 def _build_store_error(message: str, err: sqlite3.Error, path: str | Path) -> AaestroError:
@@ -385,6 +484,7 @@ class SqliteBuildStore:
                 )
                 conn.row_factory = sqlite3.Row
                 conn.execute(_SCHEMA)
+                _migrate_builds(conn)
                 self._conn = conn
             except sqlite3.Error as err:
                 # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
@@ -405,20 +505,46 @@ class SqliteBuildStore:
     def upsert(self, record: BuildRecord) -> None:
         with self._guard("build record could not be stored"), self._lock:
             self._connect().execute(
-                "INSERT INTO builds VALUES (?,?,?,?,?,?,?) "
+                f"INSERT INTO builds ({_RECORD_COLUMNS}) VALUES (?,?,?,?,?,?,?) "  # noqa: S608 — 상수
                 "ON CONFLICT(agent, version) DO UPDATE SET "
                 "status=excluded.status, image=excluded.image, log=excluded.log, "
                 "error=excluded.error, updated_at=excluded.updated_at",
-                (
-                    record.agent,
-                    record.version,
-                    record.status,
-                    record.image,
-                    record.log,
-                    record.error,
-                    record.updated_at or _now(),
-                ),
+                _values(record),
             )
+
+    def claim(self, record: BuildRecord, owner: str, lease_until: float, *, now: float) -> bool:
+        """조건과 쓰기가 한 문장이라 프로세스 사이에도 원자적이다."""
+        with self._guard("build could not be claimed"), self._lock:
+            cursor = self._connect().execute(
+                f"INSERT INTO builds ({_RECORD_COLUMNS}, owner, lease_until) "  # noqa: S608 — 상수
+                "VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(agent, version) DO UPDATE SET "
+                "status=excluded.status, image=excluded.image, log=excluded.log, "
+                "error=excluded.error, updated_at=excluded.updated_at, "
+                "owner=excluded.owner, lease_until=excluded.lease_until "
+                "WHERE builds.lease_until <= ?",
+                (*_values(record), owner, lease_until, now),
+            )
+        return cursor.rowcount > 0
+
+    def renew(self, agent: str, version: str, owner: str, lease_until: float) -> bool:
+        with self._guard("build lease could not be renewed"), self._lock:
+            cursor = self._connect().execute(
+                "UPDATE builds SET lease_until = ? WHERE agent = ? AND version = ? AND owner = ?",
+                (lease_until, agent, version, owner),
+            )
+        return cursor.rowcount > 0
+
+    def finish(self, record: BuildRecord, owner: str) -> bool:
+        with self._guard("build record could not be stored"), self._lock:
+            cursor = self._connect().execute(
+                "UPDATE builds SET status = ?, image = ?, log = ?, error = ?, updated_at = ? "
+                "WHERE agent = ? AND version = ? AND owner = ?",
+                (*_values(record)[2:], record.agent, record.version, owner),
+            )
+        return cursor.rowcount > 0
+
+    def release(self, agent: str, version: str, owner: str) -> None:
+        self.renew(agent, version, owner, 0.0)
 
     def get(self, agent: str, version: str) -> BuildRecord | None:
         with self._guard("build record could not be read"), self._lock:
@@ -435,6 +561,19 @@ class SqliteBuildStore:
                 self._connect().execute("SELECT * FROM builds ORDER BY agent, version").fetchall()
             )
         return [_row(row) for row in rows]
+
+
+def _values(record: BuildRecord) -> tuple[str | None, ...]:
+    """``_RECORD_COLUMNS`` 순서의 값."""
+    return (
+        record.agent,
+        record.version,
+        record.status,
+        record.image,
+        record.log,
+        record.error,
+        record.updated_at or _now(),
+    )
 
 
 def _row(row: sqlite3.Row) -> BuildRecord:
@@ -476,6 +615,12 @@ class ImageBuilder:
     """빌드가 실행기에 낸 일 (조립 · 굽기 · 기록 쓰기 · 정리) 중 아직 끝나지 않은 것. 빌드 태스크가
     취소로 먼저 끝나도 이것이 빌 때까지 같은 버전의 점유가 남는다 — 아직 도는 docker build 옆에서
     같은 태그를 다시 굽거나 옛 결과 쓰기가 새 빌드의 BUILDING 을 덮지 않게 (#832)."""
+    lease: BuildLease = field(default_factory=BuildLease)
+    """빌드 기록 저장소의 점유 임대 — 저장소를 같이 쓰는 다른 프로세스의 같은 버전 빌드를 막는다
+    (#850). ``running`` · ``settling`` 은 같은 프로세스 안의 빠른 거절일 뿐이다."""
+    holders: dict[tuple[str, str], asyncio.Task[None]] = field(default_factory=dict)
+    """점유를 쥐고 미루는 태스크 — 소유자를 명시한다 (07 Async 5). ``running`` 과 ``settling`` 이
+    모두 끝나면 임대를 놓고 끝난다."""
 
     def needs_build(self, agent: str, version: str) -> bool:
         """재료가 있는 에이전트만 굽는다.
@@ -516,6 +661,10 @@ class ImageBuilder:
             )
         found, dockerfile = self._materials_for(agent, version)
         check_dockerfile(dockerfile)
+        # 앞선 빌드가 막 끝났으면 그 점유를 놓을 때까지 — 같은 소유자라도 임대가 남아 있으면
+        # 거절된다. 기다리기만 한다 (`wait` 는 취소를 그 태스크로 넘기지 않는다)
+        if (previous := self.holders.get(key)) is not None:
+            await asyncio.wait({previous})
 
         record = BuildRecord(
             agent=agent,
@@ -524,7 +673,16 @@ class ImageBuilder:
             image=image_tag(agent, version),
             updated_at=_now(),
         )
-        self.builds.upsert(record)
+        now = self.lease.clock()
+        lease_until = now + self.lease.duration_s
+        if not self.builds.claim(record, self.lease.owner, lease_until, now=now):
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_011,
+                message="an image build for this version is already running",
+                agent=agent,
+                details={"version": version, "image": image_tag(agent, version)},
+            )
 
         async def run() -> BuildRecord:
             try:
@@ -546,8 +704,9 @@ class ImageBuilder:
             bound = log.bind(agent=agent, agent_version=version, image=record.image)
             write = _submit(
                 self.settling.setdefault(key, set()),
-                self.builds.upsert,
+                self.builds.finish,
                 _failed(agent, version, record.image, "build canceled"),
+                self.lease.owner,
             )
             write.add_done_callback(
                 functools.partial(_report_failure, bound, _RECORD_WRITE_FAILED, ErrorCode.STOR_003)
@@ -557,7 +716,65 @@ class ImageBuilder:
         task = asyncio.create_task(run(), name=f"build-{agent}-{version}")
         task.add_done_callback(canceled_before_start)
         self.running[key] = task
+        self.holders[key] = asyncio.create_task(
+            self._hold(key, lease_until), name=f"build-lease-{agent}-{version}"
+        )
         return record
+
+    def _occupying(self, key: tuple[str, str]) -> set[asyncio.Future[Any]]:
+        """이 버전의 점유를 쥔 것 — 빌드 태스크와 실행기에 낸 일. 비면 점유를 놓는다."""
+        busy: set[asyncio.Future[Any]] = set(self.settling.get(key, ()))
+        if (task := self.running.get(key)) is not None and not task.done():
+            busy.add(task)
+        return busy
+
+    async def _hold(self, key: tuple[str, str], lease_until: float) -> None:
+        """Keep the build lease while the version is occupied, then release it (#850).
+
+        ``margin_s`` 마다 미룬다. 저장소가 소유자가 아니라고 답하거나 갱신하지 못한 채 만료
+        ``margin_s`` 전에 닿으면 ERROR 를 남기고 멈춘다 — docker build 는 취소할 수 없으니 굽기는
+        그대로 두고, 결과 기록은 `finish` 가 막는다. 점유가 끝나면 곧바로 놓는다.
+        """
+        agent, version = key
+        bound = log.bind(agent=agent, agent_version=version, image=image_tag(agent, version))
+        lease = self.lease
+        try:
+            while busy := self._occupying(key):
+                stop_at = lease_until - lease.margin_s
+                now = lease.clock()
+                if now >= stop_at:
+                    bound.error("agent image build lease lost")
+                    return
+                nap = asyncio.ensure_future(lease.sleep(min(lease.margin_s, stop_at - now)))
+                try:
+                    done, _ = await asyncio.wait({*busy, nap}, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    nap.cancel()
+                if nap not in done or not self._occupying(key):
+                    continue
+                started = lease.clock()
+                try:
+                    # sqlite 잠금 대기가 루프를 막지 않게 스레드에서 (07 Async 2) — 취소돼도 그
+                    # 호출은 끝까지 돌아 임대를 미룬다. 미룬 임대는 만료로 풀린다
+                    renewed = await asyncio.to_thread(
+                        self.builds.renew, agent, version, lease.owner, started + lease.duration_s
+                    )
+                except AaestroError as err:
+                    # 일시 장애일 수 있다 — 정지 시각 전까지는 다음 주기에 다시 미룬다
+                    bound.warning("agent image build lease renewal failed", error_code=err.code)
+                    continue
+                if not renewed:
+                    bound.error("agent image build lease lost")
+                    return
+                lease_until = started + lease.duration_s
+            try:
+                await asyncio.to_thread(self.builds.release, agent, version, lease.owner)
+            except AaestroError as err:
+                # 놓지 못해도 임대가 끝나면 다른 쪽이 가져간다 — 그때까지 같은 버전은 RT_011 이다
+                bound.warning("agent image build lease release failed", error_code=err.code)
+        finally:
+            if self.holders.get(key) is asyncio.current_task():
+                del self.holders[key]
 
     async def build(self, agent: str) -> BuildRecord:
         """Build and wait — the same path `start` drives, for callers that want the result.
@@ -601,29 +818,14 @@ class ImageBuilder:
                 )
             except asyncio.CancelledError:
                 # building 으로 남으면 폴링이 끝나지 않고 배포 게이트는 사유 없이 거절한다 (#832).
-                # 아직 도는 굽기 · 늦게 끝날 기록 쓰기는 `settling` 이 같은 버전의 새 빌드를 막는다.
-                # shortcut: 그 점유는 프로세스 메모리라 다른 프로세스의 빌드는 막지 못한다,
-                # 빌드 점유를 저장소로 옮길 때 (#798) 함께 고친다
-                await _settle(
-                    pending,
-                    bound,
-                    _RECORD_WRITE_FAILED,
-                    ErrorCode.STOR_003,
-                    self.builds.upsert,
-                    _failed(agent, version, tag, "build canceled"),
-                )
+                # 아직 도는 굽기 · 늦게 끝날 기록 쓰기는 `settling` 이 같은 버전의 새 빌드를 막고,
+                # 그동안 저장소의 임대가 다른 프로세스의 빌드를 막는다 (#850)
+                await self._finish(pending, bound, _failed(agent, version, tag, "build canceled"))
                 bound.warning("agent image build canceled")
                 raise
             except Exception as err:  # noqa: BLE001 — 실패도 기록으로 남는다 (05 Fail Gracefully)
                 record = _failed(agent, version, tag, str(err), log=getattr(err, "log", ""))
-                await _settle(
-                    pending,
-                    bound,
-                    _RECORD_WRITE_FAILED,
-                    ErrorCode.STOR_003,
-                    self.builds.upsert,
-                    record,
-                )
+                await self._finish(pending, bound, record)
                 bound.error(_BUILD_FAILED, error_code=ErrorCode.RT_004, exc_info=err)
                 return record
 
@@ -635,9 +837,7 @@ class ImageBuilder:
                 log=built,
                 updated_at=_now(),
             )
-            await _settle(
-                pending, bound, _RECORD_WRITE_FAILED, ErrorCode.STOR_003, self.builds.upsert, record
-            )
+            await self._finish(pending, bound, record)
             bound.info("agent image built")
             return record
         finally:
@@ -654,6 +854,22 @@ class ImageBuilder:
                     leftover,
                     ignore_errors=True,
                 )
+
+    async def _finish(
+        self, pending: set[asyncio.Future[Any]], bound: FilteringBoundLogger, record: BuildRecord
+    ) -> None:
+        """결과 기록 — 점유를 잃었으면 남의 기록을 덮지 않고 WARN 만 남긴다 (#850)."""
+        written = await _settle(
+            pending,
+            bound,
+            _RECORD_WRITE_FAILED,
+            ErrorCode.STOR_003,
+            self.builds.finish,
+            record,
+            self.lease.owner,
+        )
+        if not written:
+            bound.warning("agent image build record skipped, lease lost", status=record.status)
 
     def _new_context(self, agent: str) -> Path:
         """빈 빌드 컨텍스트 — 스레드에서 부른다."""
@@ -855,6 +1071,7 @@ def _declares(raw: bytes, agent: str, version: str) -> bool:
 
 __all__ = [
     "SKELETON_DOCKERFILE",
+    "BuildLease",
     "BuildRecord",
     "BuildStatus",
     "BuildStore",
