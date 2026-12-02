@@ -184,13 +184,25 @@ async def test_filter_relevant_log_carries_counts_not_memories():
     assert "first memory" not in json.dumps(line, default=str)
 
 
-async def test_filter_relevant_non_aaestro_error_propagates():
+async def test_filter_relevant_raw_provider_exception_is_unavailable_not_propagated():
     class Broken(FakeDecisionModel):
         async def decide(self, state, questions):
             raise RuntimeError("bug")
 
-    with pytest.raises(RuntimeError):
-        await recall(Broken({}))
+    # client 경계가 DEC_001 로 바꾸므로 쓰임은 전부 남기는 원래 경로를 낸다 (01 원칙 2)
+    client, kept = await recall(Broken({}))
+
+    assert kept == [True, True]
+    assert (
+        sample(
+            client,
+            "aaestro_decision_unavailable_total",
+            agent="researcher",
+            provider="jev",
+            reason="error",
+        )
+        == 1.0
+    )
 
 
 # --- 입력 판별 -----------------------------------------------------------------

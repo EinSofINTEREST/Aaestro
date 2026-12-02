@@ -360,7 +360,7 @@ Answer it.
 
 Memoryset 은 memory space 의 정책을 고정합니다: scope (`run | local | group | global`),
 임베딩 모델(버전 고정), 청킹, 하이브리드 검색 가중치, 보존/compaction, recall 기본값
-(k, 최소 점수, 토큰 예산). 부착 위치는 scope 와 일치해야 합니다: manifest(local),
+(k, 최소 점수, 토큰 예산). `recall.k` 는 Memory Service 검색 상한인 200 까지다 (넘으면 `MOD_003`). 부착 위치는 scope 와 일치해야 합니다: manifest(local),
 그래프(run), `groups/<name>.yaml`(group), `groups/global.yaml`(global).
 배포 검증이 이를 강제합니다 (불일치는 `MOD_003`, 해석되지 않는 그룹 · 그래프 space 는 `MOD_001`).
 또한 `service` 그래프가 `retention.compaction` 없는 run scope memoryset 을 부착하면 거절합니다 (`MOD_003`).
@@ -922,7 +922,8 @@ drop` 이 아니면 남는다. **입력 판별** 은 도구 결과 (skillset · 
 `degraded` 다.
 
 배포 검증 (finding `decision`): alias 가 `sets` 에 없거나 디시전셋이 선언하지 않은 질문은 `MOD_001`, 쓰임의
-질문이 `predicate` 가 아니면 `MOD_003`, 디시전셋 `locale` 이 provider `locales` 에 없으면 `MOD_003`,
+질문이 `predicate` 가 아니면 `MOD_003`, 질문의 `state` 조각이 쓰임이 채우는 조각 (`recall_filter`: `task` · `memory`,
+`input_screen`: `text`) 과 다르면 `MOD_004`, 디시전셋 `locale` 이 provider `locales` 에 없으면 `MOD_003`,
 `decision.providers` 에 없는 provider 는 `VAL_002`. 해석되지 않는 set ref 는 기존 `module_refs` 의 `MOD_001` 이다.
 
 ## 그룹

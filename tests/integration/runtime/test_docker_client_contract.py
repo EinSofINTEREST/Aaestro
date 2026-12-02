@@ -170,6 +170,7 @@ def test_networks_and_address_are_read_from_the_container(client, container):
 
 
 SIDE = f"aaestro-contract-side-{RUN}"
+DEPLOYMENT = f"dep-contract-{RUN}"
 
 
 def test_a_container_joins_and_leaves_a_second_network_idempotently(client, container):
@@ -314,12 +315,12 @@ async def test_sidecar_start_passes_its_own_hardening_check(client, echo_image):
     name = sidecar_host(agent, "search")
     docker("rm", "-f", "-v", name, check=False)
     try:
-        await sidecars.start(manifest, {})
+        await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
         container_id = client.find(name)
         assert container_id is not None
         assert client.inspect(container_id)["Running"] is True
     finally:
-        await sidecars.stop(agent)
+        await sidecars.stop(agent, deployment=DEPLOYMENT)
         docker("rm", "-f", "-v", name, check=False)
 
 

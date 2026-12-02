@@ -505,7 +505,7 @@ async def test_the_rendered_prompt_leads_the_user_turn_and_recall_follows(
     async def recall(task):
         return FORGED_MEMORY
 
-    monkeypatch.setattr(agentd, "_task_recall", lambda manifest, registry, memory: recall)
+    monkeypatch.setattr(agentd, "_task_recall", lambda manifest, registry, memory, **_: recall)
     executor = await agentd.build_executor(planner())
 
     await executor.execute(make_task(**DIRECT))
@@ -542,3 +542,18 @@ async def test_reload_rereads_the_decisionset(root):
     await reload()
 
     assert executor.binding.decision_uses.input_screen.question.bands.act_at == 0.9
+
+
+async def test_standard_executor_hands_metrics_to_the_task_recall(root, monkeypatch):
+    """`metrics` 를 넘기지 않으면 aaestro_memory_recall_injected_tokens 는 영영 안 나온다."""
+    seen: list[object] = []
+
+    def spy(manifest, registry, memory, *, metrics=None):
+        seen.append(metrics)
+
+    monkeypatch.setattr(agentd, "_task_recall", spy)
+    metrics = Metrics()
+
+    await agentd.build_executor(planner(), metrics=metrics)
+
+    assert seen == [metrics]

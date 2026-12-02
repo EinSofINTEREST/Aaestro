@@ -833,7 +833,7 @@ observability:
 9. 결정 모델 선언이 닫혀 있는가 — manifest·memoryset·그래프가 참조하는 decisionset ref 와
    질문이 해석되고, 그 질문을 쓰는 에이전트가 `spec.decision.provider` 를 선언했으며, provider 가
    decisionset 의 `locale` 을 지원하는가. 그래프 decision 노드의 `output_map` 이 `decision.` 키만
-   읽는가 — manifest 쓰임은 alias · 질문 해석 `MOD_001`, 질문 종류 · locale `MOD_003`, 설정에 없는
+   읽는가 — manifest 쓰임은 alias · 질문 해석 `MOD_001`, 질문 종류 · locale `MOD_003`, 질문 state 조각이 쓰임의 슬롯과 다름 `MOD_004`, 설정에 없는
    provider `VAL_002` (02 Manifest Rules 8)
 10. 모든 모델 provider (primary · fallback · 노드/배포 override) 가 프록시가 종단하는 provider 이고 (`MODEL_PROVIDERS`),
     프록시를 쓰면 `runtime.egress_proxy.providers` 에 있으며, override 의 provider 는 manifest 가
@@ -862,6 +862,11 @@ observability:
 2. **Orchestrator**
    - Run 단위 병렬 실행 (`max_concurrent_runs`)
    - Checkpointer 를 외부화(Redis/Postgres)하면 orchestrator 다중 인스턴스 가능
+   - 한 Docker daemon 을 쓰는 control plane 들은 저장소 (배포 · run · 권한 · 재료 · 빌드) 를 함께 쓴다 —
+     에이전트 이름의 점유를 서로 아는 길이 배포 저장소뿐이다. 저장소가 다른 control plane 이 한 daemon 을
+     쓰는 구성은 지원하지 않는다 (컨테이너 · 사이드카 · 볼륨 이름이 에이전트 이름에서 정해져 서로의 것을 갈아
+     끼우거나 재부착한다, 감지 장치 없음, #798 — `docs/en/api.md`). 저장소를 함께 써도 이미지 빌드 점유
+     (`RT_011`) 는 프로세스 메모리에만 있어 같은 에이전트 · 버전을 동시에 구울 수 있다 (#798 항목 1)
 
 3. **Runtime Backend**
    - v0.1: 단일 호스트 Docker

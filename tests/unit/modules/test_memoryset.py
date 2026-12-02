@@ -121,3 +121,22 @@ def test_invalid_scope_raises_mod_003(tmp_path):
         loader.load("memorysets/custom@0.1.0")
 
     assert exc_info.value.code == "MOD_003"
+
+
+def test_recall_k_above_the_search_limit_is_mod_003(tmp_path):
+    """Memory Service 가 거절할 k 는 로드에서 막는다 — 상한은 서비스와 같은 상수다."""
+    from aaestro.memory.http import MAX_SEARCH_K
+
+    too_big = _write_memoryset(
+        tmp_path, f"  scope: run\n{INDEX}  recall:\n    k: {MAX_SEARCH_K + 1}\n"
+    )
+    with pytest.raises(AaestroError) as exc_info:
+        too_big.load("memorysets/custom@0.1.0")
+    assert exc_info.value.code == "MOD_003"
+
+    # 같은 상수의 경계 — 상한 자체는 통과한다
+    (tmp_path / "ok").mkdir()
+    ok = _write_memoryset(
+        tmp_path / "ok", f"  scope: run\n{INDEX}  recall:\n    k: {MAX_SEARCH_K}\n"
+    )
+    assert ok.load("memorysets/custom@0.1.0").manifest.spec.recall.k == MAX_SEARCH_K
