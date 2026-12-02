@@ -48,7 +48,7 @@ from aaestro.http_auth import (
 )
 from aaestro.http_errors import request_validation_error, status_for, unroutable_problem
 from aaestro.materials import Materials
-from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, then_guard
+from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
@@ -98,11 +98,18 @@ def _guard_except_cancel(admit: Callable[[Request], Any]) -> Callable[[Request],
 
     본문이 무시된다고 문서가 말하는 라우트가 중복 키 · 깊은 중첩으로 400 이 되면 취소가 가지 않는다.
     """
-    guarded = then_guard(admit)
 
     async def check(request: Request) -> None:
         if getattr(request.scope.get("route"), "path", None) != CANCEL_ROUTE:
-            await guarded(request)
+            outcome = admit(request)
+            if inspect.isawaitable(outcome):
+                await outcome
+            try:
+                await guard_body(request)
+            except AaestroError as err:
+                # 중복 키 · 과한 중첩 — 라우트에 닿기 전의 steer 거절도 감사 줄을 남긴다
+                _audit_early_steer_refusal(request, err)
+                raise
             return
         outcome = admit(request)
         if inspect.isawaitable(outcome):
@@ -110,6 +117,17 @@ def _guard_except_cancel(admit: Callable[[Request], Any]) -> Callable[[Request],
         await read_capped(request, DEFAULT_BODY_LIMIT)
 
     return check
+
+
+def _audit_early_steer_refusal(request: Request, problem: AaestroError) -> None:
+    """라우트 본문에 닿기 전에 거절된 steer 의 감사 줄 — 사유 종류만 싣는다.
+
+    경로 ``run_id`` 는 기록으로 확인되지 않은 호출자 문자열이라 싣지 않는다 (`_on_bad_body` 와
+    같다). 받은 본문 · 키도 싣지 않는다 (02 Steering 7).
+    """
+    if getattr(request.scope.get("route"), "path", None) != STEER_ROUTE:
+        return
+    log.warning("run steer refused", error_code=str(problem.code), reason=problem.message)
 
 
 def unknown_run(run_id: str) -> AaestroError:
@@ -283,6 +301,10 @@ def create_app(
         problem = unroutable_problem(err)
         if problem is None:
             return await http_exception_handler(request, err)
+        # 상한 초과 · 깨진 UTF-8 본문만 — 405 는 steer 경로에도 scope 에 라우트가 채워지지만
+        # 본문 거절이 아니라서 감사하지 않는다
+        if err.status_code != status.HTTP_405_METHOD_NOT_ALLOWED:
+            _audit_early_steer_refusal(request, problem)
         return JSONResponse(
             status_code=err.status_code,
             content={"error": problem.payload().model_dump()},
