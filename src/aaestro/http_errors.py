@@ -176,7 +176,8 @@ class QuietClientDisconnect:
     ``Exception`` 핸들러로는 막지 못한다: ServerErrorMiddleware 가 응답 뒤에 다시 올려 uvicorn 이
     traceback 을 남긴다. ``ClientDisconnect`` 전용 핸들러도 안 된다: 응답을 시작한 뒤의 끊김
     (스트림) 을 ExceptionMiddleware 가 ``RuntimeError`` 로 바꾼다. 그래서 둘 사이의 층
-    (``app.add_middleware``) 에서 잡는다.
+    (``app.add_middleware``) 에서 잡는다. 스트림 도중 끊김이 예외가 되는 것은 ASGI spec ≥ 2.4
+    서버뿐이다 — uvicorn 은 2.3 이라 그 끊김은 예외 없이 조용히 끝난다.
     """
 
     def __init__(self, app: ASGIApp) -> None:
