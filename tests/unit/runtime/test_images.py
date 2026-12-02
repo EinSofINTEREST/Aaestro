@@ -726,6 +726,51 @@ async def test_a_build_can_be_repeated_once_the_previous_one_ends(gated):
     assert len(gated.client.built) == 2
 
 
+async def test_a_canceled_build_holds_the_version_until_docker_build_returns(gated):
+    """취소는 대기만 끊는다 — 아직 도는 docker build 옆에서 같은 태그를 다시 굽지 않는다 (#832)."""
+    key = ("custom", "0.1.0")
+    await gated.start("custom")
+    task = gated.running[key]
+    assert await asyncio.to_thread(gated.client.entered.wait, 5)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert gated.record_of(*key).status == BuildStatus.FAILED
+
+    # 굽기 스레드는 아직 release 를 기다린다 — 그동안 같은 버전은 거절한다
+    with pytest.raises(AaestroError) as exc_info:
+        await gated.start("custom")
+    assert exc_info.value.code == ErrorCode.RT_011
+    assert gated.settling[key], "굽기 스레드가 점유를 쥐고 있어야 한다"
+
+    gated.client.release.set()
+    await asyncio.gather(*list(gated.settling[key]))
+
+    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    assert len(gated.client.built) == 2
+
+
+async def test_a_build_canceled_before_it_starts_is_recorded_as_failed(gated):
+    """첫 실행 전의 취소도 building 으로 남지 않는다 — 본문이 돌지 않아도 FAILED 를 쓴다 (#832)."""
+    key = ("custom", "0.1.0")
+    await gated.start("custom")
+    task = gated.running[key]
+    task.cancel()  # 양보 없이 — 태스크는 `_bake` 에 들어가지 못한다
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.gather(*list(gated.settling.get(key, ())))
+
+    record = gated.record_of(*key)
+    assert record.status == BuildStatus.FAILED
+    assert record.error == "build canceled"
+    assert key not in gated.running
+    assert gated.client.built == []
+
+    gated.client.release.set()
+    assert (await gated.build("custom")).status == BuildStatus.BUILT
+
+
 # --- 취소 기록과 루프 밖 I/O (#832) ---------------------------------------------------
 
 
@@ -954,6 +999,69 @@ async def test_cancelling_a_queued_built_record_still_writes_it(builder, workspa
         # 정리도 같은 워커 뒤에 선다 — 끝날 때까지 기다린 뒤 본다
         await loop.run_in_executor(pool, lambda: None)
         assert list((workspace / "work").iterdir()) == []
+    finally:
+        unblock.set()
+        pool.shutdown(wait=True)
+        side.shutdown(wait=True)
+
+
+async def test_a_queued_result_write_holds_the_version_until_it_lands(
+    builder, workspace, monkeypatch
+):
+    """취소가 빌드를 끝내도 큐의 결과 쓰기가 끝날 때까지 같은 버전은 RT_011 이다 (#832).
+
+    놓으면 새 빌드의 BUILDING 을 옛 BUILT 가 덮어 배포 게이트가 대체 빌드 전에 열린다.
+    """
+    builder.builds = store = _ThreadRecordingStore()
+    loop = asyncio.get_running_loop()
+    pool, side = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    blocking, unblock = threading.Event(), threading.Event()
+
+    def blocker() -> None:
+        blocking.set()
+        unblock.wait(timeout=5)
+
+    real_build = builder.client.build
+
+    def build_then_occupy(*args, **kwargs):
+        pool.submit(blocker)
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(builder.client, "build", build_then_occupy)
+    try:
+        started = await builder.start("custom")
+        task = builder.running[(started.agent, started.version)]
+        assert await loop.run_in_executor(side, blocking.wait, 5)
+        for _ in range(100):  # 루프 양보만 — BUILT upsert 가 큐에 설 때까지
+            if pool._work_queue.qsize():  # noqa: SLF001
+                break
+            await asyncio.sleep(0)
+        assert pool._work_queue.qsize() == 1  # noqa: SLF001
+
+        # 첫 취소는 결과 대기를, 둘째는 정리 대기를 끊는다 — 빌드 태스크가 먼저 끝난다
+        task.cancel()
+        await asyncio.sleep(0)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pool._work_queue.qsize() == 2  # noqa: SLF001
+
+        with pytest.raises(AaestroError) as exc_info:
+            await builder.start("custom")
+        assert exc_info.value.code == ErrorCode.RT_011
+        assert store.writes == []
+
+        unblock.set()
+        await loop.run_in_executor(pool, lambda: None)
+        for _ in range(100):  # 완료 콜백이 루프에 닿을 때까지
+            if not builder.settling.get(("custom", "0.1.0")):
+                break
+            await asyncio.sleep(0)
+        assert [status for status, _ in store.writes] == [BuildStatus.BUILT]
+
+        assert (await builder.start("custom")).status == BuildStatus.BUILDING
+        assert (await builder.running[("custom", "0.1.0")]).status == BuildStatus.BUILT
     finally:
         unblock.set()
         pool.shutdown(wait=True)
