@@ -266,11 +266,11 @@ Writes are atomic: the file is written beside its target and renamed, so a crash
 cannot leave a truncated declaration.
 
 Saves and deletes (`PUT`/`DELETE` on graphs and agents, `PUT /v1/declarations`) are
-serialized across processes by an exclusive file lock, `.authoring.lock` in the graphs root —
-two control planes (or a control plane and a script) sharing the same declaration tree cannot
-both pass the version and in-use checks and overwrite each other. The loser gets the error the
-rules above give it (`MOD_002` for the same version with other content) (#824). The wait blocks
-the control plane's request handling while the other process's save runs.
+serialized across processes by an exclusive file lock, `.authoring.lock` in the graphs root
+(#824). When two control planes (or a control plane and a script) sharing the same declaration
+tree save different content under the same version at the same time, only one is written and the
+other gets the version conflict (`MOD_002`). The wait blocks the control plane's request handling
+while the other process's save runs.
 
 ### `PUT /v1/declarations`
 

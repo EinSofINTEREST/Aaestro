@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import multiprocessing
+import os
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -1006,3 +1008,82 @@ def test_a_second_save_waits_for_the_first_and_judges_its_result(author, workspa
 
     assert outcome == {"A": "written", "B": ErrorCode.MOD_002}
     assert Catalog.under(workspace).graph("pipeline").spec.goal == "from A"
+
+
+# 잠금 밖에서 돌면 안 되는 메서드 — 데코레이터 하나를 빼면 그 케이스가 실패한다
+CONTENDERS: dict[str, Callable[[Author], object]] = {
+    "save_graph": lambda a: a.save_graph("pipeline", _goal(graph("pipeline", "1.1.0"), "from B")),
+    "save_all": lambda a: a.save_all(
+        graphs={"pipeline": _goal(graph("pipeline", "1.1.0"), "from B")}
+    ),
+    "delete_graph": lambda a: a.delete_graph("pipeline"),
+    "save_agent": lambda a: a.save_agent("beta", agent("beta")),
+    "delete_agent": lambda a: a.delete_agent("alpha"),
+}
+
+
+@pytest.mark.parametrize("method", sorted(CONTENDERS))
+def test_every_writing_method_waits_while_another_save_holds_the_lock(
+    author, workspace, monkeypatch, method
+):
+    """A (save_graph) 가 잠금 안에서 멈춘 동안 각 쓰기 메서드는 잠금에서 기다린다."""
+    author.save_graph("pipeline", graph("pipeline"))
+    a_in_write, release_a, b_at_lock = threading.Event(), threading.Event(), threading.Event()
+    b_done = threading.Event()
+    real_write, real_flock = Author._write, fcntl.flock
+
+    def paused_write(path: Path, model: Any) -> Path:
+        if threading.current_thread().name == "A":
+            a_in_write.set()
+            release_a.wait(HANG_GUARD_S)
+        return real_write(path, model)
+
+    def observed_flock(fd: int, operation: int) -> None:
+        if threading.current_thread().name == "B":
+            b_at_lock.set()
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(Author, "_write", staticmethod(paused_write))
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
+
+    def contend() -> None:
+        # 결과 (성공 · 거절) 는 이 테스트의 관심이 아니다 — 언제 판정하는지만 본다
+        with contextlib.suppress(AaestroError):
+            CONTENDERS[method](author)
+        b_done.set()
+
+    a = threading.Thread(
+        target=lambda: author.save_graph("pipeline", graph("pipeline", "1.1.0")), name="A"
+    )
+    b = threading.Thread(target=contend, name="B")
+    a.start()
+    try:
+        assert a_in_write.wait(HANG_GUARD_S)
+        b.start()
+        assert b_at_lock.wait(HANG_GUARD_S), f"{method} never reached the lock"
+        assert not b_done.is_set()  # 잠금에서 기다린다 — A 가 끝나기 전에 끝나지 않는다
+    finally:
+        release_a.set()
+        a.join(HANG_GUARD_S)
+        if b.ident is not None:
+            b.join(HANG_GUARD_S)
+
+    assert b_done.is_set()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+def test_a_lock_that_cannot_be_created_is_a_typed_storage_error(author, workspace):
+    """잠금 파일을 못 만드는 루트 — 날 OSError (500) 가 아니라 STOR_003, 잠금 없이 쓰지 않는다."""
+    author.save_graph("pipeline", graph("pipeline"))
+    graphs = workspace / "graphs"
+    (graphs / DECLARATION_LOCK_NAME).unlink()
+    graphs.chmod(0o555)
+    try:
+        with pytest.raises(AaestroError) as excinfo:
+            author.save_graph("pipeline", graph("pipeline"))  # 전에는 멱등 성공이던 요청
+    finally:
+        graphs.chmod(0o755)
+
+    assert excinfo.value.code == ErrorCode.STOR_003
+    assert excinfo.value.details == {"cause": "PermissionError"}
+    assert isinstance(excinfo.value.__cause__, PermissionError)

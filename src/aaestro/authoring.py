@@ -132,6 +132,16 @@ def _serialized[**P, R](
     return locked
 
 
+def _lock_failed(err: OSError) -> AaestroError:
+    """잠금을 못 얻으면 잠금 없이 쓰지 않고 선언 저장소 오류로 — 종류 이름만 싣는다 (경로 없음)."""
+    return AaestroError(
+        category=ErrorCategory.STORAGE,
+        code=ErrorCode.STOR_003,
+        message="declaration store lock failed",
+        details={"cause": type(err).__name__},
+    )
+
+
 @dataclass(frozen=True)
 class Author:
     """Validates and writes graphs and agent manifests.
@@ -567,14 +577,20 @@ class Author:
         라우트를 ``to_thread`` 로 옮긴다.
         """
         root = self.catalog.roots.graphs
-        root.mkdir(parents=True, exist_ok=True)
-        fd = os.open(
-            root / DECLARATION_LOCK_NAME,
-            os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-            DECLARATION_MODE,
-        )
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            root.mkdir(parents=True, exist_ok=True)
+            fd = os.open(
+                root / DECLARATION_LOCK_NAME,
+                os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                DECLARATION_MODE,
+            )
+        except OSError as err:
+            raise _lock_failed(err) from err
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as err:
+                raise _lock_failed(err) from err
             yield
         finally:
             os.close(fd)  # 닫으면 잠금도 풀린다
