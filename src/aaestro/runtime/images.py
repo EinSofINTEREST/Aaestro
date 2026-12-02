@@ -12,6 +12,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
+import functools
 import json
 import os
 import posixpath
@@ -38,11 +40,15 @@ from aaestro.materials import DOCKERFILE, SOURCE_ROOT
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
+    from structlog.typing import FilteringBoundLogger
+
     from aaestro.catalog import Catalog
     from aaestro.materials import Materials
     from aaestro.runtime.docker.engine import DockerClient
 
 log = structlog.get_logger(__name__)
+
+_RECORD_WRITE_FAILED = "agent image build record write failed"
 
 BASE_IMAGE_PREFIX = "aaestro/agent-base:"
 IMAGE_PREFIX = "aaestro/agent-"
@@ -444,6 +450,10 @@ class ImageBuilder:
     running: dict[tuple[str, str], asyncio.Task[BuildRecord]] = field(default_factory=dict)
     """진행 중인 빌드 — 소유자를 명시한다 (07 Async 5). 같은 (에이전트, 버전) 을 두 번
     굽게 두면 두 빌드가 같은 태그를 쓰고 기록이 늦게 끝난 쪽으로 뒤집힌다."""
+    settling: dict[tuple[str, str], set[asyncio.Future[Any]]] = field(default_factory=dict)
+    """빌드가 실행기에 낸 일 (조립 · 굽기 · 기록 쓰기 · 정리) 중 아직 끝나지 않은 것. 빌드 태스크가
+    취소로 먼저 끝나도 이것이 빌 때까지 같은 버전의 점유가 남는다 — 아직 도는 docker build 옆에서
+    같은 태그를 다시 굽거나 옛 결과 쓰기가 새 빌드의 BUILDING 을 덮지 않게 (#832)."""
 
     def needs_build(self, agent: str, version: str) -> bool:
         """재료가 있는 에이전트만 굽는다.
@@ -474,7 +484,7 @@ class ImageBuilder:
         manifest = self.catalog.agent(agent)
         version = manifest.metadata.version
         key = (agent, version)
-        if key in self.running and not self.running[key].done():
+        if (key in self.running and not self.running[key].done()) or self.settling.get(key):
             raise AaestroError(
                 category=ErrorCategory.RUNTIME,
                 code=ErrorCode.RT_011,
@@ -494,13 +504,40 @@ class ImageBuilder:
         )
         self.builds.upsert(record)
 
+        entered = False
+
         async def run() -> BuildRecord:
+            nonlocal entered
+            entered = True
             try:
                 return await self._bake(agent, version, found, dockerfile)
             finally:
                 self.running.pop(key, None)
+                if not self.settling.get(key):
+                    self.settling.pop(key, None)
 
-        self.running[key] = asyncio.create_task(run(), name=f"build-{agent}-{version}")
+        def canceled_before_start(done: asyncio.Task[BuildRecord]) -> None:
+            # 첫 실행 전에 취소된 코루틴은 본문 (`_bake` 의 취소 기록 · `run` 의 정리) 을 돌지
+            # 않는다 — building 으로 남지 않게 여기서 FAILED 를 쓰고, 쓰기가 끝날 때까지
+            # 점유를 쥔다 (#832)
+            # 콜백 전에 새 `start()` 가 들어왔으면 기록은 그 빌드의 것이다 — 덮지 않는다
+            if entered or not done.cancelled() or self.running.get(key) is not done:
+                return
+            del self.running[key]
+            bound = log.bind(agent=agent, agent_version=version, image=record.image)
+            write = _submit(
+                self.settling.setdefault(key, set()),
+                self.builds.upsert,
+                _failed(agent, version, record.image, "build canceled"),
+            )
+            write.add_done_callback(
+                functools.partial(_report_failure, bound, _RECORD_WRITE_FAILED, ErrorCode.STOR_003)
+            )
+            bound.warning("agent image build canceled")
+
+        task = asyncio.create_task(run(), name=f"build-{agent}-{version}")
+        task.add_done_callback(canceled_before_start)
+        self.running[key] = task
         return record
 
     async def build(self, agent: str) -> BuildRecord:
@@ -518,48 +555,88 @@ class ImageBuilder:
         """조립 → 굽기 → 임시 디렉토리 삭제. 실패도 기록으로 남는다."""
         tag = image_tag(agent, version)
         bound = log.bind(agent=agent, agent_version=version, image=tag)
-        if self.workspace is not None:
-            # mkdtemp 는 부모를 만들지 않는다 — 자기 작업 공간은 빌더가 챙긴다
-            self.workspace.mkdir(parents=True, exist_ok=True)
-        context = Path(tempfile.mkdtemp(prefix=f"aaestro-build-{agent}-", dir=self.workspace))
-        handoff = _ContextHandoff(context)
+        pending = self.settling.setdefault((agent, version), set())
+        # 컨텍스트 생성도 첫 스레드 호출 안에서 — 생성 대기 중 취소돼도 정리는 핸드오프가 맡는다
+        handoff = _ContextHandoff(lambda: self._new_context(agent))
+        # 기록을 먼저 스레드에 제출하고 정리는 뒤에 — 정리 대기 중 취소가 기록을 건너뛰지 않게
         try:
-            # 조립 · 굽기는 루프를 막지 않게 스레드에서 (07 Async 2, #797) — 둘 다 컨텍스트를 쓴다
-            await asyncio.to_thread(
-                handoff.run, lambda: self._assemble(context, agent, found, dockerfile)
-            )
-            built = await asyncio.to_thread(
-                handoff.run, lambda: self.client.build(str(context), tag)
-            )
-        except Exception as err:  # noqa: BLE001 — 실패도 기록으로 남는다 (05 Fail Gracefully)
+            try:
+                # 조립 · 굽기는 루프를 막지 않게 스레드에서 — 둘 다 컨텍스트를 쓴다 (#797).
+                # 취소는 대기만 끊는다 — 스레드가 끝날 때까지 `pending` 이 그 버전의 점유를 쥔다
+                await asyncio.shield(
+                    _submit(
+                        pending,
+                        handoff.run,
+                        lambda context: self._assemble(context, agent, found, dockerfile),
+                    )
+                )
+                built = await asyncio.shield(
+                    _submit(
+                        pending, handoff.run, lambda context: self.client.build(str(context), tag)
+                    )
+                )
+            except asyncio.CancelledError:
+                # building 으로 남으면 폴링이 끝나지 않고 배포 게이트는 사유 없이 거절한다 (#832).
+                # 아직 도는 굽기 · 늦게 끝날 기록 쓰기는 `settling` 이 같은 버전의 새 빌드를 막는다.
+                # shortcut: 그 점유는 프로세스 메모리라 다른 프로세스의 빌드는 막지 못한다,
+                # 빌드 점유를 저장소로 옮길 때 (#798) 함께 고친다
+                await _settle(
+                    pending,
+                    bound,
+                    _RECORD_WRITE_FAILED,
+                    ErrorCode.STOR_003,
+                    self.builds.upsert,
+                    _failed(agent, version, tag, "build canceled"),
+                )
+                bound.warning("agent image build canceled")
+                raise
+            except Exception as err:  # noqa: BLE001 — 실패도 기록으로 남는다 (05 Fail Gracefully)
+                record = _failed(agent, version, tag, str(err), log=getattr(err, "log", ""))
+                await _settle(
+                    pending,
+                    bound,
+                    _RECORD_WRITE_FAILED,
+                    ErrorCode.STOR_003,
+                    self.builds.upsert,
+                    record,
+                )
+                bound.error("agent image build failed", error_code=ErrorCode.RT_004, exc_info=err)
+                return record
+
             record = BuildRecord(
                 agent=agent,
                 version=version,
-                status=BuildStatus.FAILED,
+                status=BuildStatus.BUILT,
                 image=tag,
-                log=getattr(err, "log", ""),
-                error=str(err),
+                log=built,
                 updated_at=_now(),
             )
-            self.builds.upsert(record)
-            bound.error("agent image build failed", error_code=ErrorCode.RT_004, exc_info=err)
+            await _settle(
+                pending, bound, _RECORD_WRITE_FAILED, ErrorCode.STOR_003, self.builds.upsert, record
+            )
+            bound.info("agent image built")
             return record
         finally:
             # 조립한 것은 남기지 않는다 — 작업 트리에 재료가 남지 않는 것이 이 설계의 요점이다.
             # 취소된 대기는 스레드를 멈추지 못한다 — 아직 돌고 있으면 지우기를 스레드에 넘긴다
-            handoff.release()
+            leftover = handoff.release()
+            if leftover is not None:
+                await _settle(
+                    pending,
+                    bound,
+                    "agent image build context removal failed",
+                    ErrorCode.RT_004,
+                    shutil.rmtree,
+                    leftover,
+                    ignore_errors=True,
+                )
 
-        record = BuildRecord(
-            agent=agent,
-            version=version,
-            status=BuildStatus.BUILT,
-            image=tag,
-            log=built,
-            updated_at=_now(),
-        )
-        self.builds.upsert(record)
-        bound.info("agent image built")
-        return record
+    def _new_context(self, agent: str) -> Path:
+        """빈 빌드 컨텍스트 — 스레드에서 부른다."""
+        if self.workspace is not None:
+            # mkdtemp 는 부모를 만들지 않는다 — 자기 작업 공간은 빌더가 챙긴다
+            self.workspace.mkdir(parents=True, exist_ok=True)
+        return Path(tempfile.mkdtemp(prefix=f"aaestro-build-{agent}-", dir=self.workspace))
 
     def _materials_for(self, agent: str, version: str) -> tuple[Materials, str]:
         """재료와 쓸 Dockerfile — 재료가 없으면 굽지 않는다."""
@@ -613,36 +690,113 @@ class _ContextHandoff:
     ``_lock`` 은 이 객체가 만들고 ``_running`` · ``_abandoned`` 를 보호한다.
     """
 
-    def __init__(self, context: Path) -> None:
-        self._context = context
+    def __init__(self, create: Callable[[], Path]) -> None:
+        self._create = create
+        self._context: Path | None = None
         self._lock = threading.Lock()
         self._running = False
         self._abandoned = False
 
-    def run[T](self, work: Callable[[], T]) -> T:
-        """Run ``work`` in the calling thread; remove the context afterwards if abandoned."""
+    def run[T](self, work: Callable[[Path], T]) -> T:
+        """Run ``work`` in the calling thread; remove the context afterwards if abandoned.
+
+        첫 호출이 컨텍스트를 만든다 — 만드는 도중에 버려져도 지우기는 이 스레드가 맡는다.
+        """
         with self._lock:
             if self._abandoned:
                 # 버려진 뒤에 시작된 작업 — 컨텍스트는 코루틴이 이미 지웠거나 지운다
                 raise RuntimeError("build context abandoned before work started")
             self._running = True
         try:
-            return work()
+            if self._context is None:
+                self._context = self._create()
+            return work(self._context)
         finally:
             with self._lock:
                 self._running = False
                 abandoned = self._abandoned
-            if abandoned:
+            if abandoned and self._context is not None:
                 shutil.rmtree(self._context, ignore_errors=True)
 
-    def release(self) -> None:
-        """Give up the context — remove it now, or let a running worker remove it when done."""
+    def release(self) -> Path | None:
+        """Give up the context — return it for removal now, or None if a worker will remove it.
+
+        스레드가 돌고 있거나 컨텍스트가 아직 없으면 None — 호출자는 받은 경로만 지운다.
+        """
         with self._lock:
             # 이 뒤에 끝나거나 시작하는 작업은 버려진 것으로 본다 — 지우기는 한쪽이 반드시 맡는다
             self._abandoned = True
-            if self._running:
-                return
-        shutil.rmtree(self._context, ignore_errors=True)
+            return None if self._running else self._context
+
+
+def _submit[**P, T](
+    pending: set[asyncio.Future[Any]],
+    fn: Callable[P, T],
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> asyncio.Future[T]:
+    """Run ``fn`` in the default executor and hold ``pending`` until the thread finishes.
+
+    실행기 future 는 스레드가 끝나야 끝난다 — 호출자가 shield 로 기다리면 취소돼도 점유가 남는다.
+    ``to_thread`` 처럼 contextvars 를 복사해 스레드에서도 같은 로그 문맥을 본다.
+    """
+    call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    future = asyncio.get_running_loop().run_in_executor(None, call)
+    pending.add(future)
+
+    def done(finished: asyncio.Future[Any]) -> None:
+        pending.discard(finished)
+        # 대기가 끊긴 뒤의 실패를 꺼내 둔다 — 남길 곳은 호출자가 정한다 (`_settle` 의 report)
+        if not finished.cancelled():
+            finished.exception()
+
+    future.add_done_callback(done)
+    return future
+
+
+async def _settle[**P](
+    pending: set[asyncio.Future[Any]],
+    bound: FilteringBoundLogger,
+    failure: str,
+    code: ErrorCode,
+    fn: Callable[P, object],
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> None:
+    """Run ``fn`` in the default executor and make sure it runs even if the caller is cancelled.
+
+    취소가 실행기 큐에 있는 작업을 지우지 않게 — 기록 · 정리는 대기가 끊겨도 끝까지 돈다 (#832).
+    루프 태스크가 아니라 실행기 future 라 ``asyncio.run`` 종료의 태스크 일괄 취소에도 들지 않는다.
+    """
+    future = _submit(pending, fn, *args, **kwargs)
+    try:
+        await asyncio.shield(future)
+    except asyncio.CancelledError:
+        # 대기가 끊긴 뒤의 실패는 읽을 호출자가 없다 — 여기서 남긴다 (끊기지 않았으면 전파된다).
+        # shortcut: 루프가 닫힌 뒤 (asyncio.run 의 실행기 종료 대기 300초 초과) 끝난 실패는 콜백이
+        # 돌지 않아 남지 않는다, 기록 쓰기가 그만큼 걸리는 저장소를 쓰게 되면 스레드 안에서 로그한다
+        future.add_done_callback(functools.partial(_report_failure, bound, failure, code))
+        raise
+
+
+def _report_failure(
+    bound: FilteringBoundLogger, failure: str, code: ErrorCode, done: asyncio.Future[Any]
+) -> None:
+    """Log the failure of executor work nobody is waiting for any more."""
+    if not done.cancelled() and (err := done.exception()) is not None:
+        bound.error(failure, error_code=code, exc_info=err)
+
+
+def _failed(agent: str, version: str, tag: str, error: str, *, log: str = "") -> BuildRecord:
+    return BuildRecord(
+        agent=agent,
+        version=version,
+        status=BuildStatus.FAILED,
+        image=tag,
+        log=log,
+        error=error,
+        updated_at=_now(),
+    )
 
 
 def _read_declaration(path: Path, agent: str) -> bytes:

@@ -21,3 +21,6 @@ htmlcov/
 # Editors
 .idea/
 .vscode/
+
+# 선언 저장 잠금 (#824) — 기본 레지스트리 루트에서 control plane 을 띄우면 생긴다
+graphs/.authoring.lock
