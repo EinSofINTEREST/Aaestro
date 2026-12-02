@@ -894,7 +894,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `404` | `NF_001` | 그 에이전트가 여기 배포돼 있지 않다 (카탈로그에 없거나, 어떤 배포에도 없다). |
 | `503` | `RT_009` | 배포돼 있지만 준비된 레플리카가 없다 (retryable). |
 | `400` | `VAL_001` · `VAL_002` | `invoke` 만: 에이전트의 Control API 가 본문을 거절했다 (닫힌 집합에서 복원 — 문구는 에이전트가 아니라 runtime 의 것이다). |
-| [에러](#에러) 규칙 | `RT_002` · `NET_*` | `invoke` 만: 에이전트의 Control API 가 그 밖의 방식으로 거절했거나 닿지 않았다. `stream` 에서는 마지막 `error` 이벤트다. |
+| [에러](#에러) 규칙 | `RT_002` · `NET_*` | `invoke` 만: 에이전트의 Control API 가 그 밖의 방식으로 거절했거나 닿지 않았다. 16 KiB 를 넘는 거절 본문은 복원하지 않고 `RT_002` 다. `stream` 에서는 마지막 `error` 이벤트다. |
 
 이 라우트에는 운영자 토큰만 닿는다 — 에이전트 신원도, 강제 지점 토큰도 아니다. direct 태스크의 취소
 라우트와 CLI 대응은 아직 없다. control plane 은 `direct task completed` 를 `graph="direct"`, `run_id`,
