@@ -20,6 +20,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
 from aaestro.agentd.slots import HELD_SLOT, Slot
 from aaestro.agentd.telemetry import JOINED_EXECUTION, UNIT_STARTED
@@ -531,8 +532,18 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
         return _error_response(err, status_for(err))
 
     @app.exception_handler(Exception)
-    async def _uncaught(_request: Request, err: Exception) -> JSONResponse:
+    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
         """예상 못한 예외를 INTERNAL 로 변환한다 — 데몬을 죽이지 않는다."""
+        # 호출자가 먼저 끊은 것은 정상 동작이다 — ERROR 로 세지 않는다
+        if not isinstance(err, ClientDisconnect):
+            # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만, 예외 문자열도 싣지 않는다
+            log.error(
+                "unhandled exception in agentd control api",
+                agent=runtime.agent,
+                error_code=str(ErrorCode.INTERNAL_001),
+                cause=type(err).__name__,
+                path=getattr(request.scope.get("route"), "path", None),
+            )
         return _error_response(
             AaestroError(
                 category=ErrorCategory.INTERNAL,

@@ -13,6 +13,7 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 from structlog.testing import capture_logs
 
 from aaestro.agentd import server as server_module
@@ -209,6 +210,43 @@ def test_uncaught_exception_becomes_a_structured_error():
     assert body["code"] == ErrorCode.INTERNAL_001
     assert body["category"] == ErrorCategory.INTERNAL
     assert body["agent"] == "researcher"
+
+
+async def _errors_from_raising_route(err: Exception, called: str, template: str) -> list[dict]:
+    """터지는 라우트를 붙여 실제 서버처럼 handler 를 거치게 하고 ERROR 로그를 돌려준다."""
+    app = create_app(AgentRuntime(agent="researcher", executor=FakeExecutor()), token=TOKEN)
+
+    async def boom() -> None:
+        raise err
+
+    app.add_api_route(template, boom)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://agent", headers=AUTH
+        ) as http:
+            await http.get(called)
+    return [line for line in logs if line["log_level"] == "error"]
+
+
+async def test_uncaught_exception_logs_internal_001_with_the_route_template():
+    errors = await _errors_from_raising_route(
+        RuntimeError("secret-value"), "/v1/boom/caller-value", "/v1/boom/{item}"
+    )
+
+    assert len(errors) == 1
+    assert errors[0]["error_code"] == "INTERNAL_001"
+    assert errors[0]["cause"] == "RuntimeError"
+    assert errors[0]["path"] == "/v1/boom/{item}"
+    assert errors[0]["agent"] == "researcher"
+    assert "exc_info" not in errors[0]
+    assert "secret-value" not in str(errors[0])
+
+
+async def test_uncaught_client_disconnect_is_not_logged_as_an_error():
+    errors = await _errors_from_raising_route(ClientDisconnect(), "/v1/boom/x", "/v1/boom/{item}")
+
+    assert errors == []
 
 
 def test_structured_error_keeps_its_payload():
