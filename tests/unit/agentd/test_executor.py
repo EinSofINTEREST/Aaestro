@@ -26,6 +26,7 @@ from aaestro.agentd.executor import (
 )
 from aaestro.agentd.models import ModelChain, ModelLink
 from aaestro.agentd.slots import HELD_SLOT, Slot
+from aaestro.agentd.telemetry import UNIT_STARTED
 from aaestro.agentd.tools import AgentToolRegistry
 from aaestro.core.agent import TaskConfig, TaskStatus
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory
@@ -1003,6 +1004,130 @@ async def test_a_joined_call_rerunning_after_a_cancel_waits_for_its_slot_back():
     result = await asyncio.wait_for(joining, timeout=5)
     assert result.status == TaskStatus.COMPLETED
     assert semaphore._value == 1  # 칸이 원래대로 돌아왔다
+
+
+async def test_a_joined_call_does_not_rerun_after_a_cancel_while_draining():
+    """drain 중 앞선 실행이 취소되면 합류한 쪽은 다시 실행하지 않고 canceled 로 끝난다 (#796)."""
+    tools = GatedTools()
+    executor, model, _ = make_executor([calls("post"), calls("post"), text("done")], tools)
+    task = make_task(task_id="t-dup")
+    owner = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == ["post"])
+    joining = asyncio.create_task(executor.execute(task))
+    await spin(5)
+
+    executor.begin_drain()
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    result = await asyncio.wait_for(joining, timeout=5)
+
+    assert result.status == TaskStatus.CANCELED
+    assert tools.started == ["post"]
+    assert model.turns == 1
+    assert executor._running == {}
+
+
+async def test_drain_that_begins_while_a_joined_call_retakes_its_slot_stops_the_rerun():
+    """칸을 되잡는 사이 drain 이 시작돼도 다시 실행하지 않고 칸을 놓는다 (#796)."""
+    tools = GatedTools()
+    executor, model, _ = make_executor([calls("post"), calls("post"), text("done")], tools)
+    task = make_task(task_id="t-dup")
+    semaphore = asyncio.Semaphore(1)
+    owner = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == ["post"])
+
+    holding = asyncio.Event()
+
+    async def joined():
+        await semaphore.acquire()
+        holding.set()
+        slot = Slot(semaphore, asyncio.get_running_loop().time() + 30)
+        HELD_SLOT.set(slot)
+        try:
+            return await executor.execute(task)
+        finally:
+            slot.release()
+
+    joining = asyncio.create_task(joined())
+    await until(lambda: holding.is_set() and not semaphore.locked())  # 합류가 칸을 빌려줬다
+    await semaphore.acquire()  # 다른 일이 그 칸을 쥔다
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    await spin(5)  # 합류한 쪽은 칸을 되잡으려 기다린다
+    executor.begin_drain()
+    semaphore.release()
+
+    result = await asyncio.wait_for(joining, timeout=5)
+
+    assert result.status == TaskStatus.CANCELED
+    assert tools.started == ["post"]
+    assert model.turns == 1
+    assert semaphore._value == 1  # 되잡은 칸을 놓았다
+
+
+async def test_a_joined_call_refused_by_drain_does_not_wait_to_take_its_slot_back():
+    """drain 중에는 칸을 되잡지 않고 끝난다 — 칸이 찬 동안 기다리면 drain 이 늦는다 (#796)."""
+    tools = GatedTools()
+    executor, _, _ = make_executor([calls("post"), calls("post"), text("done")], tools)
+    task = make_task(task_id="t-dup")
+    semaphore = asyncio.Semaphore(1)
+    holding = asyncio.Event()
+    owner = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == ["post"])
+
+    async def joined():
+        await semaphore.acquire()
+        holding.set()
+        slot = Slot(semaphore, asyncio.get_running_loop().time() + 30)
+        HELD_SLOT.set(slot)
+        try:
+            return await executor.execute(task)
+        finally:
+            slot.release()
+
+    joining = asyncio.create_task(joined())
+    await until(lambda: holding.is_set() and not semaphore.locked())
+    await semaphore.acquire()  # 다른 일이 칸을 쥔 채 놓지 않는다
+    executor.begin_drain()
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+
+    result = await asyncio.wait_for(joining, timeout=5)
+
+    assert result.status == TaskStatus.CANCELED
+    assert semaphore.locked()  # 칸은 다른 일의 것 그대로다
+    semaphore.release()
+    assert semaphore._value == 1
+
+
+async def test_a_rerun_refused_by_drain_measures_from_the_unit_start_set_by_the_server():
+    """canceled 의 duration 은 칸 대기를 포함한다 — 서버가 실은 단위 시작 시각부터 잰다 (#796)."""
+    tools = GatedTools()
+    executor, _, _ = make_executor([calls("post"), calls("post"), text("done")], tools)
+    durations: list[float] = []
+    executor.record_canceled = lambda task, *, duration_s: durations.append(duration_s)
+    task = make_task(task_id="t-dup")
+    owner = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == ["post"])
+
+    async def joined():
+        # 서버의 실행 단위가 칸을 7초 기다린 뒤 실행기에 닿은 것과 같다
+        UNIT_STARTED.set(asyncio.get_running_loop().time() - 7)
+        return await executor.execute(task)
+
+    joining = asyncio.create_task(joined())
+    await spin(5)
+    executor.begin_drain()
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+
+    assert (await asyncio.wait_for(joining, timeout=5)).status == TaskStatus.CANCELED
+    assert len(durations) == 1
+    assert durations[0] >= 7
 
 
 async def test_stream_of_a_completed_key_yields_the_cached_end_without_running():

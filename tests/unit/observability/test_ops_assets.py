@@ -319,6 +319,7 @@ def emitted_status_values() -> set[str]:
     return {
         agent_telemetry.STATUS_COMPLETED,
         agent_telemetry.STATUS_FAILED,
+        agent_telemetry.STATUS_CANCELED,
         orchestrator_telemetry.STATUS_COMPLETED,
         orchestrator_telemetry.STATUS_FAILED,
         # release 가 받는 종료 상태만 라벨이 된다 — running/draining 은 진행 상태다
