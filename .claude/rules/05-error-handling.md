@@ -247,7 +247,7 @@ ART_002: Artifact quota 초과 — 저장 거부
 
 STOR_001: Checkpoint 저장 실패
 STOR_002: Checkpoint 복원 실패
-STOR_003: Registry 저장소 오류
+STOR_003: Registry 저장소 오류 — 권한 저장소 (access) 는 잠금류 (busy · locked) 일시 장애를 retryable 로 가른다
 
 CFG_001: 설정 파싱/검증 실패
 CFG_002: 그룹 정의 오류 / 스코프 해석 실패 (secrets 미해석 포함)

@@ -8,7 +8,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from aaestro.access.model import Effect, ResourceKind, Rule
-from aaestro.access.store import Identity, InMemoryAccessStore, SqliteAccessStore
+from aaestro.access.store import Identity, InMemoryAccessStore, SqliteAccessStore, Ticket
 from aaestro.core.errors import AaestroError, ErrorCode
 
 
@@ -142,3 +142,107 @@ def test_a_failed_begin_is_a_typed_storage_error(tmp_path):
     assert exc_info.value.code == ErrorCode.STOR_003
     store._conn = real
     store.put_rule(rule())
+
+
+# --- sqlite 실패는 모든 공개 메서드에서 STOR_003 으로 바뀐다 (#823) ---------------------------
+
+IDENTITY = Identity(
+    credential_hash="h", agent="worker", deployment_id="d", issued_at=1.0, graph="g"
+)
+TICKET = Ticket(
+    ticket_hash="t", caller_hash="h", caller="a", callee="b", issued_at=1.0, expires_at=2.0
+)
+
+STORE_CALLS = {
+    "put_identity": lambda s: s.put_identity(IDENTITY),
+    "identity": lambda s: s.identity("h"),
+    "revoke_identities": lambda s: s.revoke_identities("d", 1.0),
+    "put_rule": lambda s: s.put_rule(rule()),
+    "rule": lambda s: s.rule("rule-1"),
+    "rules": lambda s: s.rules("worker"),
+    "live_graphs": lambda s: s.live_graphs("worker"),
+    "put_ticket": lambda s: s.put_ticket(TICKET),
+    "ticket": lambda s: s.ticket("t"),
+    "touch": lambda s: s.touch(),
+    "version": lambda s: s.version(),
+}
+
+
+@pytest.fixture
+def locked(tmp_path):
+    """다른 연결이 배타 잠금을 쥔 저장소 — 기다리지 않고 바로 `database is locked` 가 난다."""
+    path = tmp_path / "access.db"
+    opened = SqliteAccessStore(path=path)
+    opened.version()  # 스키마를 만들고 연결을 연다
+    opened._conn.execute("PRAGMA busy_timeout = 0")
+    holder = sqlite3.connect(path)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        yield opened
+    finally:
+        holder.rollback()
+        holder.close()
+
+
+@pytest.fixture
+def without_tables(tmp_path):
+    """스키마가 깨진 저장소 — 다시 걸어도 같은 영구 실패."""
+    path = tmp_path / "access.db"
+    opened = SqliteAccessStore(path=path)
+    opened.version()
+    with sqlite3.connect(path) as conn:
+        for table in ("identities", "rules", "tickets", "registry_version"):
+            conn.execute(f"DROP TABLE {table}")
+    return opened
+
+
+@pytest.mark.parametrize("method", STORE_CALLS)
+def test_a_locked_database_is_a_retryable_storage_error(locked, method):
+    with pytest.raises(AaestroError) as exc_info:
+        STORE_CALLS[method](locked)
+
+    assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
+    assert "locked" in str(exc_info.value.__cause__)
+    assert (exc_info.value.code, exc_info.value.retryable) == (ErrorCode.STOR_003, True)
+
+
+@pytest.mark.parametrize("method", STORE_CALLS)
+def test_a_broken_schema_is_a_permanent_storage_error(without_tables, method):
+    with pytest.raises(AaestroError) as exc_info:
+        STORE_CALLS[method](without_tables)
+
+    assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
+    assert (exc_info.value.code, exc_info.value.retryable) == (ErrorCode.STOR_003, False)
+
+
+def test_a_store_that_cannot_be_opened_is_a_permanent_storage_error(tmp_path):
+    store = SqliteAccessStore(path=tmp_path / "missing" / "access.db")
+
+    with pytest.raises(AaestroError) as exc_info:
+        store.version()
+
+    assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
+    assert (exc_info.value.code, exc_info.value.retryable) == (ErrorCode.STOR_003, False)
+
+
+def test_a_lock_while_opening_is_retryable_and_leaves_no_half_opened_connection(
+    tmp_path, monkeypatch
+):
+    """열 때의 잠금은 재시도 가능이고, 풀린 뒤 같은 인스턴스의 재호출이 성공한다 (#823)."""
+    path = tmp_path / "access.db"
+    holder = sqlite3.connect(path)  # 패치 전에 연다
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0})
+    )
+    store = SqliteAccessStore(path=path)
+
+    with pytest.raises(AaestroError) as exc_info:
+        store.version()
+
+    assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
+    assert (exc_info.value.code, exc_info.value.retryable) == (ErrorCode.STOR_003, True)
+    holder.rollback()
+    holder.close()
+    assert store.version() == 0

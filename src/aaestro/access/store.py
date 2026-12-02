@@ -20,6 +20,7 @@ import structlog
 
 from aaestro.access.model import Effect, Mode, ResourceKind, Rule
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.sqlite import sqlite_transient
 
 if TYPE_CHECKING:
     from collections.abc import Iterator, Sequence
@@ -227,25 +228,32 @@ class SqliteAccessStore:
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
+            conn: sqlite3.Connection | None = None
             try:
-                self._conn = sqlite3.connect(
+                conn = sqlite3.connect(
                     str(self.path), isolation_level=None, check_same_thread=False
                 )
-                self._conn.row_factory = sqlite3.Row
-                _migrate(self._conn)
-                self._conn.executescript(_SCHEMA)
+                conn.row_factory = sqlite3.Row
+                _migrate(conn)
+                conn.executescript(_SCHEMA)
             except sqlite3.Error as err:
+                # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
                 raise AaestroError(
                     category=ErrorCategory.STORAGE,
                     code=ErrorCode.STOR_003,
                     message="access store could not be opened",
+                    retryable=sqlite_transient(err),
                     details={"path": str(self.path)},
                 ) from err
+            self._conn = conn
         return self._conn
 
     def put_identity(self, identity: Identity) -> None:
-        with self._lock:
-            self._connect().execute(
+        with self._transaction() as conn:
+            conn.execute(
                 "INSERT OR REPLACE INTO identities "
                 "(credential_hash, agent, deployment_id, issued_at, revoked_at, graph) "
                 "VALUES (?,?,?,?,?,?)",
@@ -260,13 +268,27 @@ class SqliteAccessStore:
             )
 
     def identity(self, credential_hash: str) -> Identity | None:
-        with self._lock:
-            row = (
-                self._connect()
-                .execute("SELECT * FROM identities WHERE credential_hash = ?", (credential_hash,))
-                .fetchone()
-            )
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT * FROM identities WHERE credential_hash = ?", (credential_hash,)
+            ).fetchone()
         return Identity(**dict(row)) if row else None
+
+    @contextlib.contextmanager
+    def _reading(self) -> Iterator[sqlite3.Connection]:
+        """읽기 쿼리와 fetch 를 한 경계 안에 둔다 — sqlite 실패는 STOR_003 으로 바꾼다."""
+        with self._lock:
+            conn = self._connect()
+            try:
+                yield conn
+            except sqlite3.Error as err:
+                raise AaestroError(
+                    category=ErrorCategory.STORAGE,
+                    code=ErrorCode.STOR_003,
+                    message="access store read failed",
+                    retryable=sqlite_transient(err),
+                    details={"path": str(self.path)},
+                ) from err
 
     @contextlib.contextmanager
     def _transaction(self) -> Iterator[sqlite3.Connection]:
@@ -283,6 +305,7 @@ class SqliteAccessStore:
                     category=ErrorCategory.STORAGE,
                     code=ErrorCode.STOR_003,
                     message="access store write failed",
+                    retryable=sqlite_transient(err),
                     details={"path": str(self.path)},
                 ) from err
             except BaseException:
@@ -344,36 +367,24 @@ class SqliteAccessStore:
             return _bump(conn)
 
     def rule(self, rule_id: str) -> Rule | None:
-        with self._lock:
-            row = (
-                self._connect()
-                .execute("SELECT * FROM rules WHERE rule_id = ?", (rule_id,))
-                .fetchone()
-            )
+        with self._reading() as conn:
+            row = conn.execute("SELECT * FROM rules WHERE rule_id = ?", (rule_id,)).fetchone()
         return _rule(row) if row else None
 
     def rules(self, agent: str) -> Sequence[Rule]:
-        with self._lock:
-            rows = (
-                self._connect()
-                .execute(
-                    "SELECT * FROM rules WHERE agent = ? ORDER BY created_at, rule_id", (agent,)
-                )
-                .fetchall()
-            )
+        with self._reading() as conn:
+            rows = conn.execute(
+                "SELECT * FROM rules WHERE agent = ? ORDER BY created_at, rule_id", (agent,)
+            ).fetchall()
         return [_rule(row) for row in rows]
 
     def live_graphs(self, agent: str) -> frozenset[str]:
-        with self._lock:
-            rows = (
-                self._connect()
-                .execute(
-                    "SELECT DISTINCT graph FROM identities "
-                    "WHERE agent = ? AND revoked_at IS NULL AND graph != ''",
-                    (agent,),
-                )
-                .fetchall()
-            )
+        with self._reading() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT graph FROM identities "
+                "WHERE agent = ? AND revoked_at IS NULL AND graph != ''",
+                (agent,),
+            ).fetchall()
         return frozenset(row["graph"] for row in rows)
 
     def put_ticket(self, ticket: Ticket) -> None:
@@ -404,12 +415,10 @@ class SqliteAccessStore:
             )
 
     def ticket(self, ticket_hash: str) -> Ticket | None:
-        with self._lock:
-            row = (
-                self._connect()
-                .execute("SELECT * FROM tickets WHERE ticket_hash = ?", (ticket_hash,))
-                .fetchone()
-            )
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT * FROM tickets WHERE ticket_hash = ?", (ticket_hash,)
+            ).fetchone()
         return Ticket(**dict(row)) if row else None
 
     def touch(self) -> int:
@@ -417,12 +426,8 @@ class SqliteAccessStore:
             return _bump(conn)
 
     def version(self) -> int:
-        with self._lock:
-            row = (
-                self._connect()
-                .execute("SELECT version FROM registry_version WHERE id = 1")
-                .fetchone()
-            )
+        with self._reading() as conn:
+            row = conn.execute("SELECT version FROM registry_version WHERE id = 1").fetchone()
         return int(row["version"])
 
 
