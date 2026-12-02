@@ -609,7 +609,8 @@ class RunSubmitter:
         같아야 합니다. 가장 최근 iteration 이
 
         - 끝까지 갔으면 그 **출력**
-        - 실패했으면 그 **입력** — 루프는 실패한 회차의 부분 결과를 버리고 같은 state 로 잇는다
+        - 실패했으면 (노드 예외든 라우터 — 조건 edge 평가 — 예외든) 그 **입력** — 루프는
+          실패한 회차의 부분 결과를 버리고 같은 state 로 잇는다
 
         Raises:
             AaestroError: STORAGE/``STOR_002`` if no iteration left a checkpoint.
@@ -624,7 +625,8 @@ class RunSubmitter:
 
         끝까지 간 iteration 의 **출력** 은 압축 전이다 — 살아 있는 루프는 그것을 압축해 다음
         입력을 만들었을 것이므로, 재개도 그 경계 (iteration 인덱스) 를 다시 지나야 한다.
-        실패한 iteration 의 **입력** 은 이미 경계를 지난 값이라 다시 지날 것이 없다 (None).
+        실패한 iteration (라우터 예외는 next 가 비지만 실패 task 가 남는다, #830) 의 **입력** 은
+        이미 경계를 지난 값이라 다시 지날 것이 없다 (None).
         """
         # state 만 읽고 노드를 실행하지 않는다 — 모델 해석기를 넘겨도 쓰이지 않는다
         graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
@@ -643,7 +645,7 @@ class RunSubmitter:
                     continue  # 이 세대가 이 회차를 돌지 않았다
                 # 살아 있는 루프와 같은 입력 — 노드별 통과 수는 다음 iteration 에 넘기지 않는다
                 # (#782). 실패한 회차의 입력도 거른다: 이월하던 옛 checkpoint 는 누적값을 싣는다
-                if not snapshot.next:
+                if not snapshot.next and not any(task.error for task in snapshot.tasks):
                     return without_iteration_counts(snapshot.values), iteration, last
                 return without_iteration_counts(await _iteration_input(graph, config)), None, last
         raise AaestroError(
