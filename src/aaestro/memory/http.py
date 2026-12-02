@@ -30,7 +30,7 @@ from aaestro.http_errors import request_validation_error, status_for
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.memory.entry import MemoryDraft
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
-from aaestro.modules.memoryset import ChunkSpec, MemoryKind
+from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
 if TYPE_CHECKING:
     from aaestro.memory.index import IndexRegistry
@@ -81,11 +81,6 @@ class TokenRegistry:
     def forget(self, secret: str) -> None:
         """토큰을 폐기한다 — 그룹 이동이나 재배포 시 즉시 무효화한다."""
         self._tokens.pop(secret, None)
-
-
-# 융합은 space 당 vector k + lexical k 개 후보를 만든다 — 상한이 없으면 요청 하나가
-# 저장소 질의와 색인 작업량을 임의로 키운다
-MAX_SEARCH_K = 200
 
 
 class SearchRequest(BaseModel):

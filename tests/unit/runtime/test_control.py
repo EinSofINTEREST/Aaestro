@@ -636,7 +636,8 @@ async def test_a_known_refusal_is_sanitised_before_it_goes_up():
                     "max_pending": True,
                     "max_by_chars": "200",
                     "run_id": "run-of-another-tenant",
-                    "blob": "y" * 100_000,
+                    # 거절 본문 상한 (16 KiB) 안 — 넘는 본문은 아예 복원하지 않는다
+                    "blob": "y" * 10_000,
                 },
             },
         )
@@ -1005,4 +1006,136 @@ async def test_stream_stops_reading_a_refusal_body_at_the_cap():
     err = await _stream_error(httpx.Response(413, stream=Endless()))
 
     assert err.code == "RT_002"
+    assert consumed <= CONTROL_REFUSAL_BODY_MAX_BYTES // len(chunk) + 1
+
+
+# --- 깨진 응답 본문 (#762) --------------------------------------------------
+
+_SECRET = "SECRET-FROM-AGENT"
+_DEEP = b"[" * 200000 + b"]" * 200000
+
+_MALFORMED_2XX_BODIES = [
+    pytest.param(f"not json {_SECRET}".encode(), id="non-json"),
+    pytest.param(b'{"task_id": "\xff' + _SECRET.encode() + b'"}', id="broken-utf8"),
+    pytest.param(_DEEP, id="deep-nesting"),
+    pytest.param(json.dumps({"task_id": "t", "status": _SECRET}).encode(), id="validation-failure"),
+    pytest.param(json.dumps([_SECRET]).encode(), id="not-an-object"),
+]
+
+
+def _assert_scrubbed(err: AaestroError) -> None:
+    """받은 값이 message · details · 원인 체인 어디에도 실리지 않는다."""
+    assert err.code == "RT_002"
+    assert err.category is ErrorCategory.RUNTIME
+    assert err.retryable is False
+    assert _SECRET not in str(err)
+    assert _SECRET not in repr(err.details)
+    # 원인 예외 (검증 에러 문자열은 받은 값을 싣는다) 를 체인에도 문맥에도 남기지 않는다
+    assert err.__cause__ is None
+    assert err.__context__ is None
+    assert set(err.details) <= {"cause"}
+
+
+def _raw(status: int, body: bytes):
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, stream=_LazyBody(body))
+
+    return handler
+
+
+@pytest.mark.parametrize("body", _MALFORMED_2XX_BODIES)
+async def test_invoke_malformed_2xx_body_becomes_rt_002_without_the_value(body):
+    async with client_with(_raw(200, body)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    _assert_scrubbed(exc_info.value)
+
+
+@pytest.mark.parametrize("body", _MALFORMED_2XX_BODIES)
+async def test_health_malformed_body_becomes_rt_002_without_the_value(body):
+    async with client_with(_raw(200, body)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.health()
+
+    _assert_scrubbed(exc_info.value)
+
+
+@pytest.mark.parametrize("body", [p for p in _MALFORMED_2XX_BODIES if p.id != "validation-failure"])
+async def test_card_malformed_body_becomes_rt_002_without_the_value(body):
+    async with client_with(_raw(200, body)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.card()
+
+    _assert_scrubbed(exc_info.value)
+
+
+@pytest.mark.parametrize("call", ["cancel", "reload", "drain"])
+async def test_lifecycle_calls_do_not_read_the_success_body(call):
+    """결과를 쓰지 않는 호출은 2xx 본문을 해석하지 않는다 — 깨진 본문이 성공을 뒤집지 않는다."""
+    async with client_with(_raw(200, _DEEP)) as client:
+        if call == "cancel":
+            await client.cancel("task-1")
+        else:
+            await getattr(client, call)()
+
+
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pytest.param(f"not json {_SECRET}", id="non-json"),
+        pytest.param(json.dumps({"task_id": "t", "type": _SECRET}), id="unknown-type"),
+        pytest.param(json.dumps({"task_id": "t", "type": "token", "text": 1}), id="invalid"),
+        pytest.param("[" * 200000 + "]" * 200000, id="deep-nesting"),
+    ],
+)
+async def test_stream_malformed_frame_becomes_rt_002_without_the_value(frame):
+    lines = ['data: {"task_id": "t1", "type": "token", "text": "ok"}', f"data: {frame}"]
+    events = []
+    with pytest.raises(AaestroError) as exc_info:
+        async with client_with(sse_handler(lines)) as client:
+            async for event in client.stream(make_task()):
+                events.append(event)
+
+    assert len(events) == 1
+    _assert_scrubbed(exc_info.value)
+
+
+async def test_steer_refusal_over_the_cap_is_not_parsed_and_stays_rt_002():
+    # 깊은 중첩 본문은 16 KiB 상한에 먼저 걸린다 — 상한 안의 본문은 파서의 재귀 한도에 닿지 않으므로
+    # _steer_refusal 의 RecursionError 처리는 방어용이고 이 테스트가 증명하는 것은 상한이다
+    async with client_with(_raw(400, _DEEP)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.steer("task-1", "focus", by="op")
+
+    assert exc_info.value.code == "RT_002"
+
+
+@pytest.mark.parametrize("call", ["invoke", "steer", "health"])
+async def test_non_stream_refusal_body_is_read_only_up_to_the_cap(call):
+    from aaestro.runtime.control import CONTROL_REFUSAL_BODY_MAX_BYTES
+
+    chunk = b"x" * 1024
+    consumed = 0
+
+    class Endless(httpx.AsyncByteStream):
+        async def __aiter__(self) -> AsyncIterator[bytes]:
+            nonlocal consumed
+            for _ in range(10_000):
+                consumed += 1
+                yield chunk
+
+        async def aclose(self) -> None:
+            return None
+
+    async with client_with(lambda request: httpx.Response(413, stream=Endless())) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            if call == "invoke":
+                await client.invoke(make_task())
+            elif call == "steer":
+                await client.steer("task-1", "focus", by="op")
+            else:
+                await client.health()
+
+    assert exc_info.value.code == "RT_002"
     assert consumed <= CONTROL_REFUSAL_BODY_MAX_BYTES // len(chunk) + 1
