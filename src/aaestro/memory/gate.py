@@ -22,7 +22,7 @@ import structlog
 from pydantic import ValidationError
 
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, Mode, ResourceKind
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, Mode, ResourceKind, target_is_valid
 from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import (
@@ -127,6 +127,9 @@ class RegistryGate:
         refusals: list[tuple[str, str]] = []
         for alias in dict.fromkeys(aliases):
             space = token.resolve(alias) or _addressed_by_id(alias)
+            if space is not None and not target_is_valid(space.space_id):
+                # 레지스트리가 400 으로 거절할 대상 — 묻지 않고 미선언처럼 거른다 (#812)
+                space = None
             if space is None:
                 continue  # 미선언 — 서비스가 MEM_001 로 거부하고 감사 로그를 남긴다
             verdict = await self.client.decide(presented, ResourceKind.MEMORY, space.space_id, mode)
