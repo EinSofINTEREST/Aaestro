@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import gc
 import os
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
+import structlog
+import structlog.testing
 import yaml
 
 from aaestro.catalog import Catalog
@@ -516,6 +520,9 @@ async def test_cancelling_during_assembly_leaves_nothing_behind(workspace, docke
     with pytest.raises(asyncio.CancelledError):
         await task
     await held.assert_nothing_left()
+    record = held.builder.record_of("custom", "0.1.0")
+    assert record.status == BuildStatus.FAILED, "building 으로 남으면 폴링이 끝나지 않는다 (#832)"
+    assert record.error == "build canceled"
 
 
 async def test_a_second_cancel_while_assembly_runs_leaves_nothing_behind(
@@ -523,6 +530,7 @@ async def test_a_second_cancel_while_assembly_runs_leaves_nothing_behind(
 ):
     """취소를 기다리는 대기도 다시 취소될 수 있다 — 그래도 스레드가 끝난 뒤에 지운다 (#797)."""
     held = _HeldAssembly(workspace, docker, monkeypatch)
+    held.builder.builds = store = _ThreadRecordingStore()
     task = await held.start()
 
     task.cancel()
@@ -534,11 +542,15 @@ async def test_a_second_cancel_while_assembly_runs_leaves_nothing_behind(
     with pytest.raises(asyncio.CancelledError):
         await task
     await held.assert_nothing_left()
+    # 두 번째 취소가 큐의 기록 작업을 지우면 영구히 building 이다 (#832)
+    record = await _settled_record(held.builder, store)
+    assert (record.status, record.error) == (BuildStatus.FAILED, "build canceled")
 
 
 async def test_loop_shutdown_during_assembly_leaves_nothing_behind(workspace, docker, monkeypatch):
     """``asyncio.run`` 이 끝나며 남은 태스크를 모두 취소해도 재료가 남지 않는다 (#797)."""
     held = _HeldAssembly(workspace, docker, monkeypatch)
+    held.builder.builds = store = _ThreadRecordingStore()
     cancelled = threading.Event()
 
     async def main() -> None:
@@ -553,6 +565,8 @@ async def test_loop_shutdown_during_assembly_leaves_nothing_behind(workspace, do
         held.release.set()
         await runner
     await held.assert_nothing_left()
+    record = await _settled_record(held.builder, store)
+    assert (record.status, record.error) == (BuildStatus.FAILED, "build canceled")
 
 
 async def test_assembly_runs_off_the_event_loop(builder, monkeypatch):
@@ -710,6 +724,361 @@ async def test_a_build_can_be_repeated_once_the_previous_one_ends(gated):
 
     assert (await gated.build("custom")).status == BuildStatus.BUILT
     assert len(gated.client.built) == 2
+
+
+# --- 취소 기록과 루프 밖 I/O (#832) ---------------------------------------------------
+
+
+class _ThreadRecordingStore(InMemoryBuildStore):
+    """빌더가 쓰는 결과 기록 (BUILDING 제외) 의 상태와 스레드를 남긴다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.writes: list[tuple[BuildStatus, int]] = []
+        self.written = threading.Event()
+
+    def upsert(self, record: BuildRecord) -> None:
+        # BUILDING 은 start() 가 점유 원자성 때문에 루프에서 쓴다 — 여기서는 _bake 의 기록만 본다
+        if record.status != BuildStatus.BUILDING:
+            self.writes.append((record.status, threading.get_ident()))
+        super().upsert(record)
+        if record.status != BuildStatus.BUILDING:
+            self.written.set()
+
+
+async def _settled_record(builder: ImageBuilder, store: _ThreadRecordingStore) -> BuildRecord:
+    """기록 스레드가 결과를 쓸 때까지 (상한 5초) 기다린 뒤의 기록."""
+    assert await asyncio.to_thread(store.written.wait, 5), "result record never written"
+    record = builder.record_of("custom", "0.1.0")
+    assert record is not None
+    return record
+
+
+def _record_threads(monkeypatch) -> dict[str, list[int]]:
+    """``mkdir`` (작업 공간) · ``mkdtemp`` · ``rmtree`` 가 돈 스레드."""
+    seen: dict[str, list[int]] = {"mkdir": [], "mkdtemp": [], "rmtree": []}
+    real_mkdir, real_mkdtemp = Path.mkdir, images.tempfile.mkdtemp
+    real_rmtree = images.shutil.rmtree
+
+    def mkdir(path, *args, **kwargs):
+        if path.name == "work":
+            seen["mkdir"].append(threading.get_ident())
+        return real_mkdir(path, *args, **kwargs)
+
+    def mkdtemp(*args, **kwargs):
+        seen["mkdtemp"].append(threading.get_ident())
+        return real_mkdtemp(*args, **kwargs)
+
+    def rmtree(*args, **kwargs):
+        seen["rmtree"].append(threading.get_ident())
+        return real_rmtree(*args, **kwargs)
+
+    monkeypatch.setattr(Path, "mkdir", mkdir)
+    monkeypatch.setattr(images.tempfile, "mkdtemp", mkdtemp)
+    monkeypatch.setattr(images.shutil, "rmtree", rmtree)
+    return seen
+
+
+@pytest.mark.parametrize("fails", [False, True], ids=["built", "failed"])
+async def test_bake_io_and_records_run_off_the_event_loop(workspace, docker, monkeypatch, fails):
+    """작업 공간 · 임시 디렉토리 · 지우기 · 기록이 루프에서 돌면 모든 요청이 멈춘다 (#832)."""
+    if fails:
+        docker._build_error = ImageBuildError("t", "step 2/3 failed", RuntimeError("x"))  # noqa: SLF001
+    store = _ThreadRecordingStore()
+    materials = InMemoryMaterialStore()
+    materials.put(Materials(agent="custom", version="0.1.0", files={"src/agent.py": "MARK = 1"}))
+    builder = ImageBuilder(
+        catalog=Catalog.under(workspace),
+        materials=materials,
+        builds=store,
+        client=docker,
+        workspace=workspace / "work",
+    )
+    seen = _record_threads(monkeypatch)
+    loop_thread = threading.get_ident()
+
+    record = await builder.build("custom")
+
+    assert record.status == (BuildStatus.FAILED if fails else BuildStatus.BUILT)
+    assert [status for status, _ in store.writes] == [record.status]
+    for name, threads in {**seen, "upsert": [t for _, t in store.writes]}.items():
+        assert threads, name
+        assert loop_thread not in threads, name
+
+
+async def test_cancelling_while_baking_records_failed_and_leaves_nothing(gated, monkeypatch):
+    """굽는 도중 취소해도 기록은 끝나고 (#832), 컨텍스트는 굽기 스레드가 끝에서 지운다 (#797)."""
+    store = _ThreadRecordingStore()
+    gated.builds = store
+    seen = _record_threads(monkeypatch)
+    removed = threading.Event()
+    recording_rmtree = images.shutil.rmtree
+
+    def rmtree(*args, **kwargs):
+        try:
+            return recording_rmtree(*args, **kwargs)
+        finally:
+            removed.set()
+
+    monkeypatch.setattr(images.shutil, "rmtree", rmtree)
+    started = await gated.start("custom")
+    task = gated.running[(started.agent, started.version)]
+    assert await asyncio.to_thread(gated.client.entered.wait, 5)
+
+    task.cancel()
+    gated.client.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    record = gated.record_of("custom", "0.1.0")
+    assert record.status == BuildStatus.FAILED
+    assert record.error == "build canceled"
+    assert record.log == ""
+    assert threading.get_ident() not in [t for _, t in store.writes]
+    assert await asyncio.to_thread(removed.wait, 5)
+    assert threading.get_ident() not in seen["rmtree"]
+    assert list(gated.workspace.iterdir()) == []
+
+    # 취소가 같은 버전을 막지 않는다 — 다시 구워 끝낼 수 있다
+    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    assert list(gated.workspace.iterdir()) == []
+
+
+async def test_cancelling_while_the_context_is_created_records_failed_and_leaves_nothing(
+    builder, workspace, monkeypatch
+):
+    """컨텍스트를 만드는 스레드를 기다리는 중 취소돼도 만든 디렉토리는 그 스레드가 지운다."""
+    entered, release, removed = threading.Event(), threading.Event(), threading.Event()
+    real_mkdtemp, real_rmtree = images.tempfile.mkdtemp, images.shutil.rmtree
+
+    def held_mkdtemp(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        return real_mkdtemp(*args, **kwargs)
+
+    def rmtree(*args, **kwargs):
+        try:
+            return real_rmtree(*args, **kwargs)
+        finally:
+            removed.set()
+
+    monkeypatch.setattr(images.tempfile, "mkdtemp", held_mkdtemp)
+    monkeypatch.setattr(images.shutil, "rmtree", rmtree)
+    started = await builder.start("custom")
+    task = builder.running[(started.agent, started.version)]
+    assert await asyncio.to_thread(entered.wait, 5)
+
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    record = builder.record_of("custom", "0.1.0")
+    assert record.status == BuildStatus.FAILED
+    assert record.error == "build canceled"
+    assert await asyncio.to_thread(removed.wait, 5)
+    assert list((workspace / "work").iterdir()) == []
+
+
+async def test_cancelling_while_a_built_context_is_removed_keeps_the_built_record(
+    builder, workspace, monkeypatch
+):
+    """정리 대기 중 취소돼도 BUILT 기록은 이미 제출됐다 — building 으로 남지 않는다 (#832)."""
+    entered, release, removed = threading.Event(), threading.Event(), threading.Event()
+    real_rmtree = images.shutil.rmtree
+
+    def held_rmtree(*args, **kwargs):
+        entered.set()
+        release.wait(timeout=5)
+        try:
+            return real_rmtree(*args, **kwargs)
+        finally:
+            removed.set()
+
+    monkeypatch.setattr(images.shutil, "rmtree", held_rmtree)
+    started = await builder.start("custom")
+    task = builder.running[(started.agent, started.version)]
+    assert await asyncio.to_thread(entered.wait, 5)
+
+    task.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert builder.record_of("custom", "0.1.0").status == BuildStatus.BUILT
+    assert await asyncio.to_thread(removed.wait, 5)
+    assert list((workspace / "work").iterdir()) == []
+
+
+async def test_cancelling_a_queued_built_record_still_writes_it(builder, workspace, monkeypatch):
+    """실행기가 붐벼 기록이 큐에 있을 때 취소돼도 그 기록은 지워지지 않는다 (#832).
+
+    워커 하나짜리 기본 실행기를 붙잡아 BUILT upsert 를 큐에 세워 두고 취소한다.
+    """
+    builder.builds = store = _ThreadRecordingStore()
+    loop = asyncio.get_running_loop()
+    pool = ThreadPoolExecutor(max_workers=1)
+    side = ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    blocking, unblock = threading.Event(), threading.Event()
+
+    def blocker() -> None:
+        blocking.set()
+        unblock.wait(timeout=5)
+
+    real_build = builder.client.build
+
+    def build_then_occupy(*args, **kwargs):
+        # 굽기를 끝낸 워커가 다음에 집을 작업 — BUILT upsert 보다 먼저 큐에 선다
+        pool.submit(blocker)
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(builder.client, "build", build_then_occupy)
+    try:
+        started = await builder.start("custom")
+        task = builder.running[(started.agent, started.version)]
+        assert await loop.run_in_executor(side, blocking.wait, 5)
+        for _ in range(100):  # 루프 양보만 — BUILT upsert 가 큐에 설 때까지
+            if pool._work_queue.qsize():  # noqa: SLF001
+                break
+            await asyncio.sleep(0)
+        assert pool._work_queue.qsize() == 1  # noqa: SLF001
+
+        task.cancel()
+        unblock.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert await loop.run_in_executor(side, store.written.wait, 5)
+        assert builder.record_of("custom", "0.1.0").status == BuildStatus.BUILT
+        # 정리도 같은 워커 뒤에 선다 — 끝날 때까지 기다린 뒤 본다
+        await loop.run_in_executor(pool, lambda: None)
+        assert list((workspace / "work").iterdir()) == []
+    finally:
+        unblock.set()
+        pool.shutdown(wait=True)
+        side.shutdown(wait=True)
+
+
+class _FailingRecordStore(InMemoryBuildStore):
+    """결과 기록 (BUILDING 제외) 쓰기를 붙잡았다가 OSError 로 실패한다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def upsert(self, record: BuildRecord) -> None:
+        if record.status != BuildStatus.BUILDING:
+            self.entered.set()
+            self.release.wait(timeout=5)
+            raise OSError("disk full")
+        super().upsert(record)
+
+
+async def test_a_record_write_failing_after_cancel_is_logged_once(builder, monkeypatch):
+    """대기가 끊긴 뒤의 쓰기 실패는 읽을 호출자가 없다 — 구조화 ERROR 로 한 번 남는다 (#832)."""
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    builder.builds = store = _FailingRecordStore()
+    loop = asyncio.get_running_loop()
+    pool, side = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    unhandled: list[dict] = []
+    loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
+    try:
+        with structlog.testing.capture_logs() as logs:
+            started = await builder.start("custom")
+            task = builder.running[(started.agent, started.version)]
+            assert await loop.run_in_executor(side, store.entered.wait, 5)
+
+            task.cancel()
+            store.release.set()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            # 워커 하나 — 이 작업이 끝났으면 실패한 쓰기의 결과는 이미 루프에 닿았다
+            await loop.run_in_executor(pool, lambda: None)
+            gc.collect()
+    finally:
+        store.release.set()
+        loop.set_exception_handler(None)
+        pool.shutdown(wait=True)
+        side.shutdown(wait=True)
+
+    failures = [e for e in logs if e["event"] == "agent image build record write failed"]
+    assert len(failures) == 1
+    entry = failures[0]
+    assert entry["log_level"] == "error"
+    assert entry["error_code"] == ErrorCode.STOR_003
+    assert (entry["agent"], entry["agent_version"], entry["image"]) == (
+        "custom",
+        "0.1.0",
+        image_tag("custom", "0.1.0"),
+    )
+    assert isinstance(entry["exc_info"], OSError)
+    assert unhandled == [], "stdlib 의 'never retrieved' 로만 남으면 필드가 없다"
+
+
+async def test_a_record_write_failing_without_cancel_propagates_unlogged(builder, monkeypatch):
+    """대기가 끊기지 않았으면 실패는 호출자에게 간다 — 같은 실패를 따로 로그하지 않는다."""
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    builder.builds = store = _FailingRecordStore()
+    store.release.set()
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(OSError, match="disk full"):
+        await builder.build("custom")
+
+    assert not [e for e in logs if e["event"] == "agent image build record write failed"]
+
+
+async def test_loop_shutdown_still_runs_a_queued_built_record(builder, workspace, monkeypatch):
+    """``asyncio.run`` 종료가 큐에 있던 기록 · 정리를 취소하지 않는다 (#832).
+
+    루프 태스크 (``to_thread``) 면 종료의 태스크 일괄 취소가 큐의 작업을 지워 building 이 남는다.
+    """
+    builder.builds = store = _ThreadRecordingStore()
+    pool, side = ThreadPoolExecutor(max_workers=1), ThreadPoolExecutor(max_workers=1)
+    blocking, unblock = threading.Event(), threading.Event()
+    real_build = builder.client.build
+
+    def blocker() -> None:
+        blocking.set()
+        unblock.wait(timeout=5)
+
+    def build_then_occupy(*args, **kwargs):
+        # 굽기를 끝낸 워커가 다음에 집을 작업 — BUILT upsert 보다 먼저 큐에 선다
+        pool.submit(blocker)
+        return real_build(*args, **kwargs)
+
+    monkeypatch.setattr(builder.client, "build", build_then_occupy)
+
+    async def main() -> None:
+        asyncio.get_running_loop().set_default_executor(pool)
+        await builder.start("custom")
+        assert await asyncio.get_running_loop().run_in_executor(side, blocking.wait, 5)
+        for _ in range(1000):  # 루프 양보만 — BUILT upsert 가 큐에 설 때까지
+            if pool._work_queue.qsize():  # noqa: SLF001
+                break
+            await asyncio.sleep(0)
+        assert pool._work_queue.qsize() == 1  # noqa: SLF001
+
+        async def release_on_shutdown() -> None:
+            # 종료가 모든 태스크를 한 번에 취소한 뒤에 워커를 푼다 — 취소가 큐보다 먼저 온다
+            try:
+                await asyncio.Event().wait()
+            finally:
+                unblock.set()
+
+        asyncio.get_running_loop().create_task(release_on_shutdown())
+
+    try:
+        await asyncio.to_thread(asyncio.run, main())
+    finally:
+        unblock.set()
+        pool.shutdown(wait=True)
+        side.shutdown(wait=True)
+
+    assert store.written.is_set(), "building 으로 남으면 폴링이 끝나지 않는다"
+    assert builder.record_of("custom", "0.1.0").status == BuildStatus.BUILT
+    assert list((workspace / "work").iterdir()) == []
 
 
 # --- 재시작 지속성 (PR #269 리뷰) ----------------------------------------------------
