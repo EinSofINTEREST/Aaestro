@@ -590,7 +590,7 @@ if pending_steers:                                   # 턴 경계 — tool 결�
 
 ### Decision Hooks — 루프 안의 결정 모델
 
-> **구현 상태**: 회상 필터와 도구 결과의 입력 판별 (`[untrusted: instructions detected]`) 은 구현됐다 (#596) — 질문은 기동 · 리로드 때 decisionset 에서 해석하고 (`agentd/bootstrap.py` `decision_uses`, 해석 실패 `MOD_001` · 조각 불일치 `MOD_004`), 판정은 `decision/uses.py` 가 한다. 회상 필터는 `min_score` 를 넘은 기억을 한 요청에 묻고 (질문을 기억마다 복제) 예산 전에 거른다. 묶어 묻는 모양 — state 하나에 `task` 와 번호 붙인 기억 k 개, `ask` 끝에 ` (memory i)` — 은 decisionset calibration 세트의 단건 `{task, memory}` 모양과 다르다: `memory_is_relevant` 류 질문의 구간은 `aaestro decision calibrate` (#601) 가 이 묶은 모양으로 보정해야 한다. 아직 아닌 것: 도구 게이트 (#597), 회상 기억에 대한 입력 판별 (09 Context Assembly 6).
+> **구현 상태**: 회상 필터와 도구 결과의 입력 판별 (`[untrusted: instructions detected]`) 은 구현됐다 (#596) — 질문은 기동 · 리로드 때 decisionset 에서 해석하고 (`agentd/bootstrap.py` `decision_uses`, 해석 실패 `MOD_001` · 조각 불일치 `MOD_004`), 판정은 `decision/uses.py` 가 한다. 회상 필터는 `min_score` 를 넘은 기억을 한 요청에 묻고 (질문을 기억마다 복제) 예산 전에 거른다. 묶어 묻는 모양 — state 하나에 `task` 와 번호 붙인 기억 k 개, `ask` 끝에 ` (memory i)` — 은 decisionset calibration 세트의 단건 `{task, memory}` 모양과 다르다: `memory_is_relevant` 류 질문의 구간은 `aaestro decision calibrate` (#601) 가 이 묶은 모양으로 보정해야 한다. 회상 기억에 대한 입력 판별도 구현됐다 (#785, 09 Context Assembly 6) — 회상 필터 뒤에 필터가 남긴 기억을 같은 묶음 모양 (`{"text": {"1": …}}`, ` (memory i)`) 의 한 요청으로 묻고, `act` 인 기억의 출처 줄에 표시를 붙인다. 아직 아닌 것: 도구 게이트 (#597).
 
 `spec.decision` 이 있으면 루프의 세 자리에서 결정 모델을 부른다. 셋 다 **원래 경로를 바꾸지
 않는 층**이다 — provider 가 없거나 `uncertain` 이면 결정 모델이 없을 때와 같이 동작한다
