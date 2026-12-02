@@ -36,7 +36,7 @@ from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from aaestro.catalog import Catalog
     from aaestro.materials import Materials
@@ -522,18 +522,15 @@ class ImageBuilder:
             # mkdtemp 는 부모를 만들지 않는다 — 자기 작업 공간은 빌더가 챙긴다
             self.workspace.mkdir(parents=True, exist_ok=True)
         context = Path(tempfile.mkdtemp(prefix=f"aaestro-build-{agent}-", dir=self.workspace))
+        handoff = _ContextHandoff(context)
         try:
-            # 조립은 파일 I/O 뿐이다 — 루프를 막지 않게 스레드에서 (07 Async 2, #797)
-            assembly = asyncio.ensure_future(
-                asyncio.to_thread(self._assemble, context, agent, found, dockerfile)
+            # 조립 · 굽기는 루프를 막지 않게 스레드에서 (07 Async 2, #797) — 둘 다 컨텍스트를 쓴다
+            await asyncio.to_thread(
+                handoff.run, lambda: self._assemble(context, agent, found, dockerfile)
             )
-            try:
-                await asyncio.shield(assembly)
-            except asyncio.CancelledError:
-                # 취소돼도 스레드는 계속 쓴다 — 끝난 뒤에 지워야 재료가 남지 않는다
-                await asyncio.gather(assembly, return_exceptions=True)  # 예외도 거둔다
-                raise
-            built = await asyncio.to_thread(self.client.build, str(context), tag)
+            built = await asyncio.to_thread(
+                handoff.run, lambda: self.client.build(str(context), tag)
+            )
         except Exception as err:  # noqa: BLE001 — 실패도 기록으로 남는다 (05 Fail Gracefully)
             record = BuildRecord(
                 agent=agent,
@@ -548,8 +545,9 @@ class ImageBuilder:
             bound.error("agent image build failed", error_code=ErrorCode.RT_004, exc_info=err)
             return record
         finally:
-            # 조립한 것은 남기지 않는다 — 작업 트리에 재료가 남지 않는 것이 이 설계의 요점이다
-            shutil.rmtree(context, ignore_errors=True)
+            # 조립한 것은 남기지 않는다 — 작업 트리에 재료가 남지 않는 것이 이 설계의 요점이다.
+            # 취소된 대기는 스레드를 멈추지 못한다 — 아직 돌고 있으면 지우기를 스레드에 넘긴다
+            handoff.release()
 
         record = BuildRecord(
             agent=agent,
@@ -603,6 +601,48 @@ class ImageBuilder:
             root = self.catalog.roots.for_type(module_type)
             if root.is_dir():
                 shutil.copytree(root, modules / module_type, dirs_exist_ok=True)
+
+
+class _ContextHandoff:
+    """Decide who removes a build context — the coroutine or the thread still writing to it.
+
+    취소는 asyncio 대기만 끊고 스레드는 계속 쓴다 — 루프 종료가 대기 태스크를 직접 취소하거나
+    취소가 거듭 와도 같다 (#797). 그래서 정리 여부를 취소 가능한 태스크가 아니라 스레드 자신의
+    상태로 정한다: 스레드가 돌고 있으면 스레드가 자기 끝에서 지우고, 아니면 코루틴이 지운다.
+    기다리지 않으므로 반복 취소에도 남지 않는다.
+    ``_lock`` 은 이 객체가 만들고 ``_running`` · ``_abandoned`` 를 보호한다.
+    """
+
+    def __init__(self, context: Path) -> None:
+        self._context = context
+        self._lock = threading.Lock()
+        self._running = False
+        self._abandoned = False
+
+    def run[T](self, work: Callable[[], T]) -> T:
+        """Run ``work`` in the calling thread; remove the context afterwards if abandoned."""
+        with self._lock:
+            if self._abandoned:
+                # 버려진 뒤에 시작된 작업 — 컨텍스트는 코루틴이 이미 지웠거나 지운다
+                raise RuntimeError("build context abandoned before work started")
+            self._running = True
+        try:
+            return work()
+        finally:
+            with self._lock:
+                self._running = False
+                abandoned = self._abandoned
+            if abandoned:
+                shutil.rmtree(self._context, ignore_errors=True)
+
+    def release(self) -> None:
+        """Give up the context — remove it now, or let a running worker remove it when done."""
+        with self._lock:
+            # 이 뒤에 끝나거나 시작하는 작업은 버려진 것으로 본다 — 지우기는 한쪽이 반드시 맡는다
+            self._abandoned = True
+            if self._running:
+                return
+        shutil.rmtree(self._context, ignore_errors=True)
 
 
 def _read_declaration(path: Path, agent: str) -> bytes:
