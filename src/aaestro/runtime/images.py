@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -747,6 +748,9 @@ class ImageBuilder:
         agent, version = key
         bound = log.bind(agent=agent, agent_version=version, image=image_tag(agent, version))
         lease = self.lease
+        # 임대 호출 전용 스레드 — 이 태스크가 소유한다. 기본 실행기는 굽기가 다 차지할 수 있어
+        # 거기서 기다리면 갱신이 밀려 임대가 끝난다 (#850). 놓을 때 기다리지 않는다
+        lease_thread = ThreadPoolExecutor(max_workers=1, thread_name_prefix="build-lease")
         try:
             while busy := self._occupying(key):
                 stop_at = lease_until - lease.margin_s
@@ -765,8 +769,13 @@ class ImageBuilder:
                 try:
                     # sqlite 잠금 대기가 루프를 막지 않게 스레드에서 (07 Async 2) — 취소돼도 그
                     # 호출은 끝까지 돌아 임대를 미룬다. 미룬 임대는 만료로 풀린다
-                    renewed = await asyncio.to_thread(
-                        self.builds.renew, agent, version, owner, started + lease.duration_s
+                    renewed = await _in_thread(
+                        lease_thread,
+                        self.builds.renew,
+                        agent,
+                        version,
+                        owner,
+                        started + lease.duration_s,
                     )
                 except AaestroError as err:
                     # 일시 장애일 수 있다 — 정지 시각 전까지는 다음 주기에 다시 미룬다
@@ -777,11 +786,13 @@ class ImageBuilder:
                     return
                 lease_until = started + lease.duration_s
             try:
-                await asyncio.to_thread(self.builds.release, agent, version, owner)
+                await _in_thread(lease_thread, self.builds.release, agent, version, owner)
             except AaestroError as err:
                 # 놓지 못해도 임대가 끝나면 다른 쪽이 가져간다 — 그때까지 같은 버전은 RT_011 이다
                 bound.warning("agent image build lease release failed", error_code=err.code)
         finally:
+            # 취소로 끊겼어도 도는 호출은 끝까지 돌고 그 뒤 스레드가 정리된다
+            lease_thread.shutdown(wait=False)
             if self.holders.get(key) is asyncio.current_task():
                 del self.holders[key]
 
@@ -1007,6 +1018,14 @@ def _submit[**P, T](
 
     future.add_done_callback(done)
     return future
+
+
+async def _in_thread[**P, T](
+    executor: ThreadPoolExecutor, fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """``to_thread`` 와 같되 ``executor`` 에서 — contextvars 를 복사해 같은 로그 문맥을 본다."""
+    call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    return await asyncio.get_running_loop().run_in_executor(executor, call)
 
 
 async def _settle[**P, T](

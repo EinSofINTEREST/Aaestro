@@ -1703,6 +1703,31 @@ async def test_a_release_failure_is_logged_and_the_lease_left_to_expire(gated, m
     assert store._leases[_KEY][1] > 0, "놓지 못한 임대는 만료를 기다린다"  # noqa: SLF001
 
 
+async def test_the_holder_renews_while_baking_fills_the_default_executor(gated):
+    """굽기가 기본 실행기를 다 차지해도 임대는 미뤄진다 — 갱신이 그 뒤에 줄 서면 만료된다 (#850)."""
+    loop = asyncio.get_running_loop()
+    crowded = ThreadPoolExecutor(max_workers=1)  # 유일한 워커를 docker build 가 쥔다
+    loop.set_default_executor(crowded)
+    now = [0.0]
+
+    async def tick(seconds: float) -> None:
+        now[0] += seconds
+        await asyncio.sleep(0)
+
+    gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
+    gated.builds = store = _BrokenLeaseStore(renew_fails=False, release_fails=False)
+    try:
+        await gated.start("custom")
+        await _eventually(gated.client.entered.is_set)
+        # 굽기 대역은 5초 뒤 스스로 풀린다 — 그보다 짧게 기다려야 줄 선 갱신과 갈린다
+        await _eventually(lambda: store.renewals >= 3, timeout_s=2.0)
+        assert gated.running[_KEY].done() is False, "굽기가 끝나기 전에 갱신돼야 한다"
+    finally:
+        gated.client.release.set()
+        await _settled(gated)
+        crowded.shutdown(wait=True)
+
+
 # --- 같은 빌더 안의 빌드도 소유자가 다르다 (#850) -------------------------------------
 
 
