@@ -12,6 +12,7 @@ Resume 은 다르다: 이어갈 state 가 구동 프로세스의 핸들에 있�
 from __future__ import annotations
 
 import hmac
+import inspect
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
@@ -25,6 +26,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from aaestro.body_limit import read_capped
 from aaestro.core.agent import (
     DIRECT_RUN_PREFIX,
     MAX_STEER_BY_CHARS,
@@ -45,14 +47,14 @@ from aaestro.http_auth import (
 )
 from aaestro.http_errors import request_validation_error, status_for, unroutable_problem
 from aaestro.materials import Materials
+from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, then_guard
 from aaestro.orchestrator.bodies import parsed as _parsed
-from aaestro.orchestrator.bodies import then_guard
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 
     from starlette.types import Receive, Scope, Send
 
@@ -79,11 +81,33 @@ RUN_HEADER = "x-aaestro-run"
 """direct 스트림이 본문보다 먼저 알리는 run id — steer 는 이 id 로 간다."""
 TASK_HEADER = "x-aaestro-task"
 
+CANCEL_ROUTE = "/v1/runs/{run_id}/cancel"
+"""본문을 읽지 않는 라우트 — 본문 가드의 JSON 검사 (중복 키 · 중첩) 를 건너뛴다 (#750)."""
+
 DEFAULT_STEERED_BY = "operator"
 """steer 본문이 ``by`` 를 생략했을 때의 감사 이름 — control plane 토큰은 사람을 가르지 않는다."""
 
 
 log = structlog.get_logger(__name__)
+
+
+def _guard_except_cancel(admit: Callable[[Request], Any]) -> Callable[[Request], Awaitable[None]]:
+    """자격 → 본문 가드. cancel 은 본문을 읽지 않으므로 상한만 보고 내용은 보지 않는다.
+
+    본문이 무시된다고 문서가 말하는 라우트가 중복 키 · 깊은 중첩으로 400 이 되면 취소가 가지 않는다.
+    """
+    guarded = then_guard(admit)
+
+    async def check(request: Request) -> None:
+        if getattr(request.scope.get("route"), "path", None) != CANCEL_ROUTE:
+            await guarded(request)
+            return
+        outcome = admit(request)
+        if inspect.isawaitable(outcome):
+            await outcome
+        await read_capped(request, DEFAULT_BODY_LIMIT)
+
+    return check
 
 
 def unknown_run(run_id: str) -> AaestroError:
@@ -218,7 +242,9 @@ def create_app(
     # 읽기도 보호한다 — 카탈로그에는 env_allowlist 같은 운영 정보가 있다. 토큰은 본문을 읽기
     # 전에 본다 — `Depends` 는 본문 파싱보다 늦어 깨진 본문이 인증보다 먼저 거절된다 (#462)
     api = APIRouter(
-        route_class=admit_first(then_guard(require_token(token, realm="control plane token")))
+        route_class=admit_first(
+            _guard_except_cancel(require_token(token, realm="control plane token"))
+        )
     )
 
     @app.get(HEALTH_PATH)
@@ -377,6 +403,31 @@ def create_app(
             "agent": receipt.agent,
             "status": "queued",
         }
+
+    @api.post(CANCEL_ROUTE, status_code=status.HTTP_202_ACCEPTED)
+    async def cancel_run(run_id: str) -> dict[str, Any]:
+        """Ask the replica running a direct task to cancel it.
+
+        **접수만 하고 돌아옵니다** — 결과는 원래 invoke · stream 이 ``canceled`` (또는 먼저
+        끝났으면 ``completed``) 로 답합니다. steer 와 같은 순서로 저장소를 먼저 봅니다: 기록 없는
+        ``direct-`` id 만 진행 중 direct 태스크로 가고, 그래프 run 은 501 입니다 (drain 으로
+        멈춘다).
+        """
+        record = store.get(run_id)
+        if record is None:
+            if run_id.startswith(DIRECT_RUN_PREFIX):
+                return await _cancel_direct(direct, run_id)
+            raise unknown_run(run_id)
+        log.warning(
+            "run cancel refused",
+            graph=record.graph,
+            run_id=run_id,
+            error_code=str(ErrorCode.GRAPH_001),
+            reason="graph run cancel is not supported",
+        )
+        return not_driven_here(  # type: ignore[return-value]
+            run_id, "cancelling a graph run is not supported; drain it"
+        )
 
     if catalog is not None:
         _mount_catalog(api, catalog)
@@ -899,18 +950,28 @@ class _RelayResponse(StreamingResponse):
     """SSE relay that closes the event source even when the client leaves mid-stream.
 
     starlette 는 끊긴 응답의 본문 생성기를 닫지 않는다 — 닫지 않으면 진행 중 표와 업스트림
-    연결이 GC 를 기다린다.
+    연결이 GC 를 기다린다. 표 등록은 헤더 전이라 해제도 응답이 한다 — 헤더 뒤 바로 끊겨 생성기가
+    한 번도 시작되지 않으면 생성기의 ``finally`` 가 돌지 않는다.
     """
 
-    def __init__(self, events: AsyncGenerator[TaskEvent, None], headers: dict[str, str]) -> None:
+    def __init__(
+        self,
+        events: AsyncGenerator[TaskEvent, None],
+        headers: dict[str, str],
+        release: Callable[[], None],
+    ) -> None:
         super().__init__(_frames(events), media_type=SSE_MEDIA_TYPE, headers=headers)
         self._events = events
+        self._release = release
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         try:
             await super().__call__(scope, receive, send)
         finally:
-            await self._events.aclose()
+            try:
+                await self._events.aclose()
+            finally:
+                self._release()
 
 
 async def _frames(events: AsyncGenerator[TaskEvent, None]) -> AsyncIterator[bytes]:
@@ -946,8 +1007,12 @@ def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
     async def stream_direct(name: str, body: Annotated[Any, Body()]) -> StreamingResponse:
         """SSE 중계 — id 는 본문보다 먼저 응답 헤더로 알린다."""
         task = _prepared(direct, name, body)
+        # 헤더로 id 를 알리기 전에 진행 중으로 — 헤더 직후의 취소 · steer 가 NF_001 이 되지 않게
+        direct.track(task)
         return _RelayResponse(
-            direct.stream(task), headers={RUN_HEADER: task.run_id, TASK_HEADER: task.task_id}
+            direct.stream(task),
+            headers={RUN_HEADER: task.run_id, TASK_HEADER: task.task_id},
+            release=lambda: direct.close_unstarted(task),
         )
 
 
@@ -961,14 +1026,8 @@ def _steer_request(
     (``caller_run_id`` — 기록 없는 direct 분기) ``run_id`` 는 식별자 규칙이다. 기록이 있는 그래프
     run 의 id 는 저장소에서 찾은 값이라 거르지 않는다. 거절 줄에는 통과한 필드만 싣는다.
     """
-    if caller_run_id and (problem := identifier_problem(run_id)) is not None:
-        log.warning(
-            "run steer refused",
-            graph=graph,
-            error_code=str(ErrorCode.VAL_002),
-            reason=problem.value,
-        )
-        raise _malformed_steer("run_id", problem)
+    if caller_run_id:
+        _refuse_malformed_run_id(run_id, operation="steer", event="run steer refused")
     request = _parsed(body, SteerRequest)
     issuer = steer_issuer_problem(request.by)
     node = identifier_problem(request.node) if request.node is not None else None
@@ -983,7 +1042,7 @@ def _steer_request(
             ),
         )
     elif node is not None:
-        reason, error = node.value, _malformed_steer("node", node)
+        reason, error = node.value, _malformed_identifier("node", node, operation="steer")
     else:
         return request
     log.warning(
@@ -999,13 +1058,42 @@ def _steer_request(
     raise error
 
 
-def _malformed_steer(field: str, problem: IdentifierProblem) -> AaestroError:
+def _malformed_identifier(
+    field: str, problem: IdentifierProblem, *, operation: str
+) -> AaestroError:
     """식별자 거절 — agentd 의 식별자 거절과 같은 모양, 받은 값은 싣지 않는다 (02 API Rules 3)."""
     return AaestroError(
         category=ErrorCategory.VALIDATION,
         code=ErrorCode.VAL_002,
-        message="steer identifier is malformed",
+        message=f"{operation} identifier is malformed",
         details={"field": field, "reason": problem.value},
+    )
+
+
+def _refuse_malformed_run_id(run_id: str, *, operation: str, event: str) -> None:
+    """기록 없는 direct 분기의 경로 ``run_id`` 는 호출자 문자열이다 — 식별자 규칙을 먼저 본다.
+
+    틀린 값은 거절 줄 · 응답 어디에도 싣지 않는다 (#763).
+    """
+    problem = identifier_problem(run_id)
+    if problem is None:
+        return
+    log.warning(
+        event,
+        graph=DIRECT_GRAPH,
+        error_code=str(ErrorCode.VAL_002),
+        reason=problem.value,
+    )
+    raise _malformed_identifier("run_id", problem, operation=operation)
+
+
+def _direct_not_in_flight(**details: str) -> AaestroError:
+    """끝났거나 · 모르거나 · 다른 control plane 인스턴스의 direct 태스크."""
+    return AaestroError(
+        category=ErrorCategory.NOT_FOUND,
+        code=ErrorCode.NF_001,
+        message="direct task is not in flight",
+        details=details,
     )
 
 
@@ -1024,11 +1112,8 @@ async def _steer_direct(
     if direct is None or request.node is not None:
         # direct 태스크에는 노드가 없다 — 지정한 노드는 진행 중일 수 없다
         log.warning("run steer refused", error_code=str(ErrorCode.NF_001), **audit)
-        raise AaestroError(
-            category=ErrorCategory.NOT_FOUND,
-            code=ErrorCode.NF_001,
-            message="direct task is not in flight",
-            details={"run_id": run_id, **({"node_id": request.node} if request.node else {})},
+        raise _direct_not_in_flight(
+            run_id=run_id, **({"node_id": request.node} if request.node else {})
         )
     try:
         receipt = await direct.steer(run_id, request.text, by=request.by)
@@ -1049,6 +1134,40 @@ async def _steer_direct(
         "task_id": receipt.task_id,
         "agent": receipt.agent,
         "status": "queued",
+    }
+
+
+async def _cancel_direct(direct: DirectDispatcher | None, run_id: str) -> dict[str, Any]:
+    """진행 중 direct 태스크를 **받은** 레플리카에 취소를 보낸다 — 다시 라우팅하지 않는다.
+
+    접수이지 반영이 아니다: 결과 (``canceled`` / 먼저 끝났으면 ``completed``) 는 원래 invoke ·
+    stream 이 정한다. 진행 중 표에서는 빼지 않는다 — invoke · stream 이 끝날 때 뺀다. 스트림을
+    에이전트가 아직 추적하지 않으면 (``NF_001``) 디스패처가 취소를 보관한다 — 같은 202 다.
+    """
+    _refuse_malformed_run_id(run_id, operation="cancel", event="run cancel refused")
+    audit: dict[str, Any] = {"graph": DIRECT_GRAPH, "run_id": run_id}
+    if direct is None:
+        log.warning("run cancel refused", error_code=str(ErrorCode.NF_001), **audit)
+        raise _direct_not_in_flight(run_id=run_id)
+    try:
+        receipt = await direct.cancel(run_id)
+    except AaestroError as err:
+        log.warning(
+            "run cancel refused",
+            error_code=str(err.code),
+            **({"agent": err.agent} if err.agent else {}),
+            **audit,
+        )
+        if err.code == ErrorCode.NF_001:
+            # 끝났거나 모르는 태스크 — 에이전트 경로를 싣는 클라이언트 문구는 올리지 않는다
+            raise _direct_not_in_flight(run_id=run_id) from err
+        raise
+    # 전달 로그 (`cancel forwarded to agent`) 는 디스패처가 실제로 닿았을 때 한 번 남긴다
+    return {
+        "run_id": run_id,
+        "task_id": receipt.task_id,
+        "agent": receipt.agent,
+        "status": "cancel_requested",
     }
 
 

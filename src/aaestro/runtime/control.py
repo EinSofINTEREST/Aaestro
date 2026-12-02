@@ -185,7 +185,11 @@ class ControlClient:
             raise_detached(self._malformed(err, task_id=task.task_id))
 
     async def stream(
-        self, task: TaskRequest, *, timeout_s: float | None = None
+        self,
+        task: TaskRequest,
+        *,
+        timeout_s: float | None = None,
+        opened: Callable[[], Awaitable[None]] | None = None,
     ) -> AsyncIterator[TaskEvent]:
         """Stream task events over SSE.
 
@@ -194,6 +198,8 @@ class ControlClient:
         Args:
             task: The task to run.
             timeout_s: Per-call timeout; falls back to the task config.
+            opened: Awaited once the agent answered ``2xx`` — before the first event. agentd 는
+                응답 헤더 전에 태스크를 추적하므로 이 시점부터 ``/cancel`` 이 닿는다 (#750).
 
         Yields:
             Task events in emission order.
@@ -218,6 +224,8 @@ class ControlClient:
                     # 스트림 응답은 아직 읽히지 않았다 — 복원 후보 상태일 때만 상한까지 읽는다
                     body = await _read_capped(response)
                 self._raise_for_status(response, task_id=task.task_id, body=body)
+                if opened is not None:
+                    await opened()
                 async for line in response.aiter_lines():
                     try:
                         event = self._parse_sse_line(line, adapter)

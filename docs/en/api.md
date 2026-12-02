@@ -873,7 +873,10 @@ control plane process has in flight, and the instruction goes to the replica tha
 `node` is always `null` in the answer; naming a `node` is `404` (`NF_001`) because a direct task has
 no node. A finished or unknown `direct-` id is `404` (`NF_001`) as well, and so is a direct task
 started through another control plane instance or before a restart (the table lives in process
-memory). If the run store cannot be read, a `direct-` id is not handed to the direct table either —
+memory). A steer sent before the agent has answered the control plane's stream request (it tracks
+the task before answering) gets the agent's `NF_001` — unlike a cancel it is not held; send it
+again only if it got that `NF_001` (a steer that was merely slow may already have been accepted, and
+sending it again would put the instruction in twice). If the run store cannot be read, a `direct-` id is not handed to the direct table either —
 it fails with the store's error (`STOR_003`), because the control plane cannot tell whether it is a
 graph run (fail closed).
 
@@ -886,6 +889,62 @@ the identifier rule) before it logs or forwards anything. A malformed value is r
 never reaches the agent, and its log line carries the reason but not the value (`details` names the
 field for `node` and `run_id`). The instruction text is not written to logs (only its length); the `steer` event
 on the task stream carries it.
+
+### `POST /v1/runs/{run_id}/cancel`
+
+Cancels a [direct task](#direct-requests) that is running right now. There is no body — a body
+that is sent is ignored: its content is not checked (a repeated key, deep nesting or broken JSON
+does not stop the cancel), only the 1 MiB body limit applies (`413` `VAL_002`).
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8700/v1/runs/direct-5f0c…/cancel
+```
+
+The answer is `202` — **the cancel was sent, not applied**:
+
+```json
+{"run_id": "direct-5f0c…", "task_id": "…", "agent": "researcher", "status": "cancel_requested"}
+```
+
+The result comes from the original call: a cancelled `invoke` answers `200` with
+`"status": "canceled"`, and a cancelled `stream` ends with one `done` event whose `status` is
+`canceled`. A task that ends before the cancel lands keeps its own result (`completed`). The run
+store is checked first, as for steer: only an id with no run record and the `direct-` prefix is
+looked up among the direct tasks this control plane process has in flight, and the cancel goes to
+the replica that took the task (it is not routed again). The task stays in that table until its
+`invoke` or `stream` ends; a stream is in the table **before** its id goes out in the headers, and
+leaves it when the response ends, even if the client leaves before the body starts.
+
+If the run store cannot be read, a `direct-` id is not handed to the direct table either — it fails
+with the store's error (`STOR_003`), because the control plane cannot tell whether it is a graph run
+(fail closed).
+
+The agent tracks a stream task before it answers the stream request (before its response headers),
+so a cancel only misses it while the control plane's stream request has not been answered yet. A
+cancel in that window gets the agent's `404`; the control plane then **holds** the cancel and still
+answers `202`. If the stream request has not been sent yet, it is not sent — the stream ends with one
+`done` event, `status: canceled`. Otherwise the held cancel is sent again as soon as the agent
+answers the stream request — or right away, if that answer came while the cancel was waiting for
+its `404` (the agent handled the cancel before the stream request) — and again on each later event
+while the agent still answers `404`; in that last case the cancel lands only with the next event. The
+hold lives as long as the task. A cancel that reaches a task the agent has already finished while
+the control plane is still relaying its last event is held the same way and answered `202`; the task
+keeps its own result (`completed`). If sending a held cancel again fails in another way (timeout,
+connection), the hold is dropped with one `held cancel not delivered` warning — whether the cancel
+took effect is unknown (the agent may have accepted it before the failure), so judge by the stream's
+final result. A synchronous `invoke` does not hold: the agent's `404` there is `NF_001`.
+
+| Status | Code | When |
+|---|---|---|
+| `404` | `NF_001` | The `direct-` id is unknown or the task already ended (also when the agent answers `404` for an `invoke` task — a `stream` task holds the cancel instead, see above); the direct routes are not mounted; or the task was started through another control plane instance or before a restart. The message is `direct task is not in flight`. A run id with no record and no `direct-` prefix is `unknown run`. |
+| `400` | `VAL_002` | The `direct-` run id is malformed (identifier rule) — checked after the run store lookup and before the direct table is searched; the log line and `details` name the field and the reason, never the value. |
+| `501` | legacy shape ([Errors](#errors)) | The id is a graph run. Cancelling a graph run is not supported — drain it ([`POST /v1/runs/{id}/drain`](#post-v1runsrun_iddrain)). |
+| per [Errors](#errors) | `NET_001` · `NET_002` · `RT_002` | The replica could not be reached, the cancel request timed out (retryable), or the agent refused it in another way. |
+
+The control plane logs `cancel forwarded to agent` (`agent`, `graph="direct"`, `run_id`,
+`task_id`) and refusals as `run cancel refused` (`graph`, `error_code`, and `run_id` only once it
+passed the identifier rule).
 
 ### Tool results on the task stream
 
@@ -967,7 +1026,10 @@ Refusals:
 | per [Errors](#errors) | `RT_002` · `NET_*` | `invoke` only: the agent's Control API refused in any other way or could not be reached. A refusal body over 16 KiB is never restored and stays `RT_002`. On `stream` this is the closing `error` event. |
 
 Only the operator token reaches these routes — not an agent identity, not the enforcement point
-token. There is no cancel route for direct tasks yet, and no CLI equivalent. The control plane logs
+token. A direct task in flight is cancelled with
+[`POST /v1/runs/{run_id}/cancel`](#post-v1runsrun_idcancel); only a `stream` caller can do that
+mid-flight, because an `invoke` caller learns the run id only from the answer. The CLI equivalent
+of `invoke` is `aaestro agent-invoke`. The control plane logs
 `direct task completed` with `graph="direct"`, `run_id`, `task_id`, `agent`, `status`, the token
 counts and `duration_ms` — never the input or output.
 
@@ -1917,11 +1979,18 @@ identity, as in `verify`.
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
+| `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L]` |
 
 These commands take `--control-url` and `--control-token` (or `AAESTRO_CONTROL_TOKEN`).
 `agent-push` reads a directory, skips cache directories such as `__pycache__`, and refuses
 symbolic links. `agent-build --wait` exits non-zero when the build fails and prints the log
-tail.
+tail. `agent-invoke` sends a synchronous direct task, waits for the task timeout plus a margin,
+prints `run_id`, `task_id`, `agent`, `status`, `output`, `usage` and `error`, and exits non-zero
+unless the status is `completed`. `--input` (here and on `run`) must be a JSON object whose
+numbers are finite — `NaN`, `Infinity` and numbers that overflow to infinity (`1e400`) are a usage
+error (exit `2`) and nothing is sent. It cannot cancel the task mid-flight (the run id arrives with
+the answer) — to cancel, send the task with `stream`, which gives the id first in the
+`x-aaestro-run` response header, and use `POST /v1/runs/{run_id}/cancel`.
 
 `aaestro validate` is deliberately absent from that table: it is a **local** command that
 reads the repository directly and takes no control-plane flags. `POST /v1/validate` is the

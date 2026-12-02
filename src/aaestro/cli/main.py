@@ -59,6 +59,9 @@ BUILD_POLL_S = 2.0
 """`agent-build --wait` 의 조회 간격 — 빌드는 분 단위라 촘촘히 물을 이유가 없다."""
 
 DEFAULT_BUILD_TIMEOUT_S = 1800.0
+MAX_INVOKE_TIMEOUT_S = 7 * 24 * 3600.0
+"""`agent-invoke --timeout-s` 상한 — 서버 (`TaskConfig`) 에는 상한이 없지만 너무 큰 값은 요청 대기
+상한 계산 (소켓 timeout) 에서 터진다. 일주일을 넘는 동기 호출은 stream 으로 보낸다."""
 
 _SKIPPED_MATERIAL_PARTS = frozenset({"__pycache__", ".git", ".venv", "node_modules"})
 
@@ -532,7 +535,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     from aaestro.orchestrator.submit import RunSubmitter
     from aaestro.runtime.nodes import ControlNodeRuntime
 
-    payload = json.loads(args.input) if args.input else {}
+    payload = args.input or {}
     if getattr(args, "deployment", None):
         return _run_on_deployment(args, payload)
     if args.graph is None:
@@ -982,6 +985,85 @@ def cmd_agent_build(args: argparse.Namespace) -> int:
     return EXIT_FAILED if record["status"] == "failed" else EXIT_OK
 
 
+def json_object(raw: str) -> dict[str, Any]:
+    """Parse a JSON object argument — a broken one is a usage error, not a traceback."""
+    try:
+        value = json.loads(raw)
+    except RecursionError as err:
+        raise argparse.ArgumentTypeError("input is nested too deeply") from err
+    except ValueError as err:
+        raise argparse.ArgumentTypeError("input must be valid json") from err
+    if not isinstance(value, dict):
+        raise argparse.ArgumentTypeError("input must be a json object")
+    try:
+        # NaN · Infinity · 1e400 (→ inf) 는 파싱되지만 엄격 JSON 직렬화에서 traceback 이 된다
+        json.dumps(value, allow_nan=False)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError("input must not contain non-finite numbers") from err
+    try:
+        # 짝 없는 surrogate (\ud800) 는 파싱되지만 요청 본문 UTF-8 인코딩에서 traceback 이 된다
+        json.dumps(value, ensure_ascii=False).encode("utf-8")
+    except UnicodeEncodeError as err:
+        raise argparse.ArgumentTypeError("input must be valid unicode text") from err
+    return value
+
+
+def task_timeout_s(raw: str) -> float:
+    """Parse a positive, finite task timeout — anything else is a usage error, not a traceback."""
+    try:
+        value = float(raw)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError("timeout must be a number") from err
+    # nan 은 모든 비교가 거짓이라 아래 범위 검사에서 함께 걸린다
+    if not 0 < value <= MAX_INVOKE_TIMEOUT_S:
+        raise argparse.ArgumentTypeError(
+            f"timeout must be a positive number up to {MAX_INVOKE_TIMEOUT_S:g} seconds"
+        )
+    return value
+
+
+def positive_int(raw: str) -> int:
+    """Parse a positive integer — ``0``, negatives and ``1.5`` are usage errors."""
+    try:
+        value = int(raw)
+    except ValueError as err:
+        raise argparse.ArgumentTypeError("value must be an integer") from err
+    if value <= 0:
+        raise argparse.ArgumentTypeError("value must be positive")
+    return value
+
+
+def cmd_agent_invoke(args: argparse.Namespace) -> int:
+    """Send a direct task to a deployed agent through the control plane and wait for its result.
+
+    배포된 에이전트에 direct 태스크를 보내고 결과를 기다립니다 (#750). 동기 invoke 라 run id 는
+    응답에서야 알 수 있어 진행 중 취소는 못 합니다 — 취소가 필요하면 stream 으로 보냅니다.
+    """
+    # 생략한 옵션은 싣지 않는다 — control plane 기본값을 null 로 덮지 않게
+    config = {
+        key: value
+        for key, value in (
+            ("timeout_s", args.timeout_s),
+            ("max_turns", args.max_turns),
+            ("locale", args.locale),
+        )
+        if value is not None
+    }
+    try:
+        result = _control_client(args).invoke_agent(args.agent, args.input, config=config)
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    emit(
+        {
+            key: result.get(key)
+            for key in ("run_id", "task_id", "agent", "status", "output", "usage", "error")
+        },
+        as_json=args.json,
+    )
+    return EXIT_OK if result.get("status") == "completed" else EXIT_FAILED
+
+
 def _build_summary(record: dict[str, Any]) -> dict[str, Any]:
     summary = {key: record.get(key) for key in ("agent", "version", "status", "image")}
     if record.get("status") == "failed":
@@ -1072,7 +1154,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     run.add_argument("--wait-timeout", type=float, default=600.0, dest="wait_timeout_s")
     run.add_argument("--poll", type=float, default=1.0, dest="poll_s")
-    run.add_argument("--input", default=None, help="initial state as json")
+    run.add_argument("--input", type=json_object, default=None, help="initial state as json")
     run.add_argument("--run-id", default=None, dest="run_id", type=graph_run_id)
     _add_providers(run)
     _add_state_artifacts(run)
@@ -1163,7 +1245,17 @@ def build_parser() -> argparse.ArgumentParser:
     bake.add_argument("--timeout-s", type=float, default=DEFAULT_BUILD_TIMEOUT_S, dest="timeout_s")
     bake.set_defaults(handler=cmd_agent_build)
 
-    for command in (push, bake):
+    invoke = subcommands.add_parser(
+        "agent-invoke", help="send a direct task to a deployed agent and wait for its result"
+    )
+    invoke.add_argument("agent", help="the deployed agent to send the task to")
+    invoke.add_argument("--input", type=json_object, default={}, help="task input as a json object")
+    invoke.add_argument("--timeout-s", type=task_timeout_s, default=None, dest="timeout_s")
+    invoke.add_argument("--max-turns", type=positive_int, default=None, dest="max_turns")
+    invoke.add_argument("--locale", default=None)
+    invoke.set_defaults(handler=cmd_agent_invoke)
+
+    for command in (push, bake, invoke):
         command.add_argument(
             "--control-url",
             default=None,

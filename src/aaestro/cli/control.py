@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 if TYPE_CHECKING:
@@ -131,6 +132,7 @@ class ControlClient:
         run_scoped: bool = True,
         body: dict[str, Any] | None = None,
         server_details: bool = False,
+        timeout_s: float | None = None,
     ) -> Any:
         """요청 한 건 — 연결 실패와 서비스 실패를 나눠 옮긴다.
 
@@ -141,17 +143,17 @@ class ControlClient:
                 조회는 False 다 (그 404 는 엔드포인트 부재를 뜻한다).
             server_details: 서버가 실은 details 를 에러에 옮길지 — 사유가 details 에 있는
                 조작(steer 의 실행 중 노드 목록)만 켠다.
+            timeout_s: 이 요청의 대기 상한 — 없으면 클라이언트 기본값.
         """
         url = f"{self._base}{path}"
+        timeout = self._timeout_s if timeout_s is None else timeout_s
         try:
             # 본문이 없는 요청에 `json=None` 을 넘기면 httpx 가 리터럴 null 을 싣는다
             if body is None:
-                response = httpx.request(
-                    method, url, timeout=self._timeout_s, headers=self._headers
-                )
+                response = httpx.request(method, url, timeout=timeout, headers=self._headers)
             else:
                 response = httpx.request(
-                    method, url, timeout=self._timeout_s, headers=self._headers, json=body
+                    method, url, timeout=timeout, headers=self._headers, json=body
                 )
         except httpx.HTTPError as err:
             raise unreachable(self._base, err) from err
@@ -240,6 +242,26 @@ class ControlClient:
             run_scoped=False,
             body=body,
             server_details=True,
+        )
+        return result
+
+    def invoke_agent(
+        self, agent: str, task_input: dict[str, Any], *, config: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """direct 태스크를 동기 실행한다 (#750) — 결과가 돌아올 때까지 기다린다."""
+        body: dict[str, Any] = {"input": task_input}
+        if config:
+            body["config"] = config
+        # 기본 상한 (10초) 으로는 태스크를 못 기다린다. control plane 이 에이전트를 태스크 timeout +
+        # CONTROL_OVERHEAD_S 까지 기다리므로, 그보다 늦게 포기해야 그 typed 에러 (NET_002) 를 받는다
+        wait_s = (config or {}).get("timeout_s", DEFAULT_TASK_TIMEOUT_S) + 2 * CONTROL_OVERHEAD_S
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/agents/{agent}/invoke",
+            run_scoped=False,
+            body=body,
+            server_details=True,
+            timeout_s=wait_s,
         )
         return result
 

@@ -39,7 +39,9 @@ from aaestro.http_auth import AdmitBeforeRouting, admit_first, require_token
 from aaestro.http_errors import request_validation_error, status_for, unroutable_problem
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Coroutine
+    from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+
+    from starlette.types import Receive, Scope, Send
 
 DEFAULT_MAX_CONCURRENT_TASKS = 4
 HEALTH_PATH = "/v1/health"
@@ -376,6 +378,29 @@ def _replacement(event: TaskEvent, agent: str) -> TaskEvent | None:
     return None
 
 
+class _OwnedStream(StreamingResponse):
+    """SSE response whose task was started before the headers — it cleans up if the body never ran.
+
+    본문 생성기가 한 번도 시작되지 않으면 (헤더를 보내다 끊김) 생성기의 ``finally`` 가 돌지 않는다 —
+    헤더 전에 시작 · 추적한 실행은 응답이 끝날 때 ``on_close`` 가 끊는다. 시작된 생성기는 닫는다 —
+    starlette 는 send 도중 끊긴 응답의 생성기를 닫지 않아 yield 에 멈춘 채 GC 를 기다린다.
+    """
+
+    def __init__(self, body: AsyncGenerator[bytes, None], *, on_close: Callable[[], None]) -> None:
+        super().__init__(body, media_type=SSE_MEDIA_TYPE)
+        self._body = body
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            try:
+                await self._body.aclose()
+            finally:
+                self._on_close()
+
+
 def _sse_frame(event: TaskEvent, agent: str) -> bytes:
     """이벤트 하나를 SSE 프레임으로 — 직렬화 실패가 스트림을 끊지 않게 한다.
 
@@ -517,83 +542,87 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
         # 마감은 칸 대기를 포함한다 — /invoke 와 같다 (#416)
         deadline = asyncio.get_running_loop().time() + task.config.timeout_s
 
-        async def events() -> AsyncIterator[bytes]:
-            # 실행기 스트림은 태스크 하나가 끝까지 돈다 — 그것을 추적해야 cancel · drain 이
-            # 스트림 전체를 보고, 응답은 취소된 실행을 종료 이벤트로 닫을 수 있다 (#395).
-            # 한 태스크라 생성기 안의 ContextVar · asyncio.timeout 이 이벤트를 넘어 유지된다
-            relay: asyncio.Queue[TaskEvent] = asyncio.Queue(maxsize=1)
-            # 실행기가 만든 종료 이벤트 — 큐에 넣기 전에 남긴다: 그 뒤의 취소는 완료를 이기지
-            # 못한다 (정리 중 · 느린 소비자로 put 에 막힌 중 온 cancel 이 결과를 지우지 않게)
-            terminal: list[TaskEvent] = []
+        # 실행기 스트림은 태스크 하나가 끝까지 돈다 — 그것을 추적해야 cancel · drain 이
+        # 스트림 전체를 보고, 응답은 취소된 실행을 종료 이벤트로 닫을 수 있다 (#395).
+        # 추적은 응답 헤더 **전에** 한다 — 헤더 직후의 /cancel 이 404 가 되지 않게 (#750)
+        relay: asyncio.Queue[TaskEvent] = asyncio.Queue(maxsize=1)
+        # 실행기가 만든 종료 이벤트 — 큐에 넣기 전에 남긴다: 그 뒤의 취소는 완료를 이기지
+        # 못한다 (정리 중 · 느린 소비자로 put 에 막힌 중 온 cancel 이 결과를 지우지 않게)
+        terminal: list[TaskEvent] = []
 
-            async def produce() -> None:
-                admitted = await runtime.take_slot(task, deadline)
-                if isinstance(admitted, AaestroError):
-                    refused = ErrorEvent(task_id=task.task_id, error=admitted.payload())
-                    terminal.append(refused)
-                    await relay.put(refused)
-                    return
-                slot = Slot(runtime.semaphore, deadline)
-                HELD_SLOT.set(slot)  # producer 태스크의 문맥 — peer 를 기다리는 동안 빌려준다
-                try:
-                    await relay_stream(admitted)
-                finally:
-                    slot.release()
+        async def produce() -> None:
+            admitted = await runtime.take_slot(task, deadline)
+            if isinstance(admitted, AaestroError):
+                refused = ErrorEvent(task_id=task.task_id, error=admitted.payload())
+                terminal.append(refused)
+                await relay.put(refused)
+                return
+            slot = Slot(runtime.semaphore, deadline)
+            HELD_SLOT.set(slot)  # producer 태스크의 문맥 — peer 를 기다리는 동안 빌려준다
+            try:
+                await relay_stream(admitted)
+            finally:
+                slot.release()
 
-            async def relay_stream(admitted: TaskRequest) -> None:
-                source = runtime.executor.stream(admitted)
-                try:
-                    async for produced in source:
-                        # 응답은 첫 종료 이벤트만 쓴다 — 뒤의 것은 쌓지 않는다 (#639)
-                        if isinstance(produced, DoneEvent | ErrorEvent) and not terminal:
-                            terminal.append(produced)
-                        try:
-                            # 읽지 않는 소비자가 칸을 마감 너머까지 붙잡지 못하게 — 만료면 소스를
-                            # 닫고 (finally) 칸을 놓는다. 종료 이벤트는 응답이 마지막에 낸다
-                            async with asyncio.timeout_at(deadline):
-                                await relay.put(produced)
-                        except TimeoutError:
-                            if not terminal:
-                                terminal.append(
-                                    ErrorEvent(
-                                        task_id=task.task_id,
-                                        error=_stream_timeout_error(runtime, task).payload(),
-                                    )
+        async def relay_stream(admitted: TaskRequest) -> None:
+            source = runtime.executor.stream(admitted)
+            try:
+                async for produced in source:
+                    # 응답은 첫 종료 이벤트만 쓴다 — 뒤의 것은 쌓지 않는다 (#639)
+                    if isinstance(produced, DoneEvent | ErrorEvent) and not terminal:
+                        terminal.append(produced)
+                    try:
+                        # 읽지 않는 소비자가 칸을 마감 너머까지 붙잡지 못하게 — 만료면 소스를
+                        # 닫고 (finally) 칸을 놓는다. 종료 이벤트는 응답이 마지막에 낸다
+                        async with asyncio.timeout_at(deadline):
+                            await relay.put(produced)
+                    except TimeoutError:
+                        if not terminal:
+                            terminal.append(
+                                ErrorEvent(
+                                    task_id=task.task_id,
+                                    error=_stream_timeout_error(runtime, task).payload(),
                                 )
-                            return
-                finally:
-                    # put 에서 끊기면 생성기는 yield 에 멈춘 채 남는다 — 닫아야 실행기의 정리
-                    # (steer 창구 등) 가 GC 를 기다리지 않는다. aclose 없는 반복자도 받는다
-                    close = getattr(source, "aclose", None)
-                    if close is not None:
-                        try:
-                            await close()
-                        except RuntimeError:
-                            # GeneratorExit 을 무시한 생성기 (규약 위반) 만 프레임이 남은 채
-                            # 실행 중이 아니다 (yield 에 멈춤) — 그때만 기록하고 넘긴다. 끝난
-                            # 생성기의 정리 오류 · 'already running' 은 그대로 올린다 (#639)
-                            if getattr(source, "ag_frame", None) is None or getattr(
-                                source, "ag_running", True
-                            ):
-                                raise
-                            log.warning(
-                                "executor stream ignored close",
-                                agent=runtime.agent,
-                                task_id=task.task_id,
                             )
+                        return
+            finally:
+                # put 에서 끊기면 생성기는 yield 에 멈춘 채 남는다 — 닫아야 실행기의 정리
+                # (steer 창구 등) 가 GC 를 기다리지 않는다. aclose 없는 반복자도 받는다
+                close = getattr(source, "aclose", None)
+                if close is not None:
+                    try:
+                        await close()
+                    except RuntimeError:
+                        # GeneratorExit 을 무시한 생성기 (규약 위반) 만 프레임이 남은 채
+                        # 실행 중이 아니다 (yield 에 멈춤) — 그때만 기록하고 넘긴다. 끝난
+                        # 생성기의 정리 오류 · 'already running' 은 그대로 올린다 (#639)
+                        if getattr(source, "ag_frame", None) is None or getattr(
+                            source, "ag_running", True
+                        ):
+                            raise
+                        log.warning(
+                            "executor stream ignored close",
+                            agent=runtime.agent,
+                            task_id=task.task_id,
+                        )
 
-            def reap(finished: asyncio.Task[None]) -> None:
-                # 응답이 거두지 않은 실패를 기록한다 — 안 읽으면 "never retrieved" 로 샌다
-                if not finished.cancelled() and (err := finished.exception()) is not None:
-                    log.warning(
-                        "executor stream failed while closing",
-                        agent=runtime.agent,
-                        task_id=task.task_id,
-                        exc_info=err,
-                    )
+        def reap(finished: asyncio.Task[None]) -> None:
+            # 응답이 거두지 않은 실패를 기록한다 — 안 읽으면 "never retrieved" 로 샌다
+            if not finished.cancelled() and (err := finished.exception()) is not None:
+                log.warning(
+                    "executor stream failed while closing",
+                    agent=runtime.agent,
+                    task_id=task.task_id,
+                    exc_info=err,
+                )
 
-            producer = asyncio.create_task(produce())
-            runtime.track(task.key, producer)
+        producer = asyncio.create_task(produce())
+        runtime.track(task.key, producer)
+        started = False  # 본문 생성기가 돌기 시작했다 — 정리는 그쪽 finally 가 맡는다
+
+        async def events() -> AsyncGenerator[bytes, None]:
+            nonlocal started
+            started = True
             ended = False  # 종료 이벤트를 이미 냈다 — 응답은 종료 이벤트를 하나만 낸다
             collected = False  # producer 의 예외를 응답이 이미 거뒀다
             dropped = False  # 종료 뒤 이벤트를 버린 사실을 이미 남겼다
@@ -667,7 +696,17 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
                         raise
                     reap(producer)
 
-        return StreamingResponse(events(), media_type=SSE_MEDIA_TYPE)
+        def unstarted() -> None:
+            # 헤더를 보내다 끊겨 본문이 한 번도 돌지 않았다 — 실행을 끊고 결과는 콜백이 거둔다
+            if started:
+                return
+            # 끊기는 중 (/cancel) 이면 다시 걸지 않는다 — 실행기 finally 의 await 가 잘린다
+            if not producer.done() and not producer.cancelling():
+                producer.cancel()
+            # 이미 예외로 끝났어도 거둔다 — 안 읽으면 "never retrieved" 로 샌다
+            producer.add_done_callback(reap)
+
+        return _OwnedStream(events(), on_close=unstarted)
 
     @router.get("/card")
     async def card() -> dict[str, Any]:

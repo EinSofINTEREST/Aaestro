@@ -1950,3 +1950,189 @@ async def test_a_stream_nobody_reads_frees_its_slot_at_the_deadline_and_ends_wit
 
     assert call.frames[-1]["type"] == "error"
     assert call.frames[-1]["error"]["code"] == "TO_001"
+
+
+# --- 헤더 전 추적: 헤더 직후의 /cancel 이 404 가 아니다 (#750) ----------------------------
+
+
+async def stream_with_header_hook(app, payload: dict, on_headers) -> list[dict]:
+    """`/v1/stream` 을 ASGI 로 — 헤더를 받은 순간 (생성기가 돌기 전) ``on_headers`` 를 부른다."""
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if delivered:  # pragma: no cover - 2.4 경로는 끊김을 기다리지 않는다
+            return {"type": "http.disconnect"}
+        delivered = True
+        return {"type": "http.request", "body": json.dumps(payload).encode(), "more_body": False}
+
+    frames: list[dict] = []
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            await on_headers()
+        elif message.get("body"):
+            frames.append(json.loads(message["body"].decode().removeprefix("data: ")))
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/stream",
+        "raw_path": b"/v1/stream",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"authorization", f"Bearer {TOKEN}".encode()),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("test", 1),
+        "server": ("agent", 80),
+    }
+    await app(scope, receive, send)
+    return frames
+
+
+async def test_a_cancel_right_after_the_stream_headers_reaches_the_task():
+    executor = HangingExecutor()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+    app = create_app(runtime, token=TOKEN)
+    answers: list[int] = []
+
+    async def cancel():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://agent", headers=AUTH
+        ) as http:
+            answers.append((await http.post("/v1/cancel/task-0001")).status_code)
+
+    frames = await asyncio.wait_for(stream_with_header_hook(app, task_payload(), cancel), 5)
+
+    assert answers == [200]
+    assert (frames[-1]["type"], frames[-1]["status"]) == ("done", TaskStatus.CANCELED)
+    assert not executor.gate.is_set()  # 실행기는 문이 열리지 않은 채 끝났다 — 계속 돌지 않는다
+    await until(lambda: not runtime._inflight)
+
+
+async def test_a_client_gone_at_the_stream_headers_does_not_leak_the_task():
+    """헤더를 보내다 끊기면 생성기는 시작되지 않는다 — 헤더 전에 시작한 실행은 응답이 끊는다."""
+    from starlette.requests import ClientDisconnect
+
+    executor = HangingExecutor()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+
+    async def gone():
+        raise OSError("client went away")
+
+    with pytest.raises(ClientDisconnect):
+        await stream_with_header_hook(create_app(runtime, token=TOKEN), task_payload(), gone)
+
+    await until(lambda: not runtime._inflight)
+
+
+class FailsFirstExecutor(FakeExecutor):
+    """첫 단계에서 던지는 스트림 — producer 가 예외로 끝난다."""
+
+    async def stream(self, task):
+        raise RuntimeError("broke at once")
+        yield  # pragma: no cover - async generator 로 만든다
+
+
+async def test_a_stream_that_failed_before_the_headers_finished_is_logged_not_leaked():
+    """본문이 시작되지 않았는데 producer 가 이미 예외로 끝났다 — 거두지 않으면 'never retrieved'."""
+    from starlette.requests import ClientDisconnect
+
+    runtime = AgentRuntime(agent="researcher", executor=FailsFirstExecutor())
+
+    async def gone():
+        await spin(10)  # producer 가 먼저 예외로 끝난다
+        raise OSError("client went away")
+
+    with capture_logs() as logs:
+        with pytest.raises(ClientDisconnect):
+            await stream_with_header_hook(create_app(runtime, token=TOKEN), task_payload(), gone)
+        await spin(5)  # 끝난 태스크의 done 콜백은 다음 루프 턴에 돈다
+
+    failures = [entry for entry in logs if entry["event"] == "executor stream failed while closing"]
+    assert [(f["agent"], f["task_id"]) for f in failures] == [("researcher", "task-0001")]
+
+
+class WaitingCleanupExecutor(FakeExecutor):
+    """끊기면 정리에서 한 번 더 기다리는 실행기 — 정리가 끝까지 돌았는지 남긴다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.working = asyncio.Event()
+        self.cleaning = asyncio.Event()
+        self.finish_cleanup = asyncio.Event()
+        self.cleaned = False
+
+    async def stream(self, task):
+        try:
+            yield TokenEvent(task_id=task.task_id, text="a")
+            self.working.set()
+            await asyncio.Event().wait()
+        finally:
+            self.cleaning.set()
+            await self.finish_cleanup.wait()
+            self.cleaned = True
+
+
+async def test_a_cancelled_stream_left_at_the_headers_is_not_cancelled_twice():
+    """/cancel 로 끊기는 중인 실행에 응답 정리가 취소를 또 걸면 실행기 정리의 await 가 잘린다."""
+    from starlette.requests import ClientDisconnect
+
+    executor = WaitingCleanupExecutor()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+    app = create_app(runtime, token=TOKEN)
+
+    async def cancel_then_leave():
+        await executor.working.wait()
+        assert runtime.cancel("task-0001")
+        await executor.cleaning.wait()
+        raise OSError("client went away")
+
+    with pytest.raises(ClientDisconnect):
+        await stream_with_header_hook(app, task_payload(), cancel_then_leave)
+    executor.finish_cleanup.set()
+
+    await until(lambda: not runtime._inflight)
+    assert executor.cleaned
+
+
+async def test_a_stream_left_mid_body_closes_its_relay_at_once():
+    """본문 도중 끊기면 응답이 생성기를 닫는다 — GC 를 기다리지 않고 실행기까지 정리된다."""
+    from starlette.requests import ClientDisconnect
+
+    executor = HangingExecutor()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+
+    async def receive():
+        return {"type": "http.request", "body": json.dumps(task_payload()).encode()}
+
+    async def send(message):
+        if message["type"] == "http.response.body":
+            raise OSError("client went away")
+
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/stream",
+        "raw_path": b"/v1/stream",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"authorization", f"Bearer {TOKEN}".encode()),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("test", 1),
+        "server": ("agent", 80),
+    }
+    with pytest.raises(ClientDisconnect):
+        await create_app(runtime, token=TOKEN)(scope, receive, send)
+
+    assert executor.closed == ["task-0001"]  # 응답이 돌아온 그 자리에서 — 끊는 데 GC 가 필요 없다
