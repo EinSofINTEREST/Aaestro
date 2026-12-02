@@ -869,8 +869,13 @@ def _reject_bad_identifier(name: str, value: str, agent: str) -> None:
 
 
 def _unverified(task: TaskRequest) -> TaskRequest:
-    """Control API 로 온 태스크의 호출자 주장은 버린다 — 확인된 호출자는 A2A 수신 입구만 채운다."""
-    return task.model_copy(update={"caller": None}) if task.caller is not None else task
+    """Control API 로 온 태스크의 호출자 주장은 버린다 — 확인된 호출자는 A2A 수신 입구만 채운다.
+
+    run 참여 확인 (``caller_in_run``, #765) 도 같다.
+    """
+    if task.caller is None and not task.caller_in_run:
+        return task
+    return task.model_copy(update={"caller": None, "caller_in_run": False})
 
 
 __all__ = [

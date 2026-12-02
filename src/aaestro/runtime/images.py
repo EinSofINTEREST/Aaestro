@@ -13,10 +13,12 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import posixpath
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import threading
 from dataclasses import dataclass, field
@@ -26,12 +28,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
+from pydantic import ValidationError
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.manifest import AgentManifest
+from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from aaestro.catalog import Catalog
     from aaestro.materials import Materials
@@ -517,9 +522,15 @@ class ImageBuilder:
             # mkdtemp 는 부모를 만들지 않는다 — 자기 작업 공간은 빌더가 챙긴다
             self.workspace.mkdir(parents=True, exist_ok=True)
         context = Path(tempfile.mkdtemp(prefix=f"aaestro-build-{agent}-", dir=self.workspace))
+        handoff = _ContextHandoff(context)
         try:
-            self._assemble(context, agent, found, dockerfile)
-            built = await asyncio.to_thread(self.client.build, str(context), tag)
+            # 조립 · 굽기는 루프를 막지 않게 스레드에서 (07 Async 2, #797) — 둘 다 컨텍스트를 쓴다
+            await asyncio.to_thread(
+                handoff.run, lambda: self._assemble(context, agent, found, dockerfile)
+            )
+            built = await asyncio.to_thread(
+                handoff.run, lambda: self.client.build(str(context), tag)
+            )
         except Exception as err:  # noqa: BLE001 — 실패도 기록으로 남는다 (05 Fail Gracefully)
             record = BuildRecord(
                 agent=agent,
@@ -534,8 +545,9 @@ class ImageBuilder:
             bound.error("agent image build failed", error_code=ErrorCode.RT_004, exc_info=err)
             return record
         finally:
-            # 조립한 것은 남기지 않는다 — 작업 트리에 재료가 남지 않는 것이 이 설계의 요점이다
-            shutil.rmtree(context, ignore_errors=True)
+            # 조립한 것은 남기지 않는다 — 작업 트리에 재료가 남지 않는 것이 이 설계의 요점이다.
+            # 취소된 대기는 스레드를 멈추지 못한다 — 아직 돌고 있으면 지우기를 스레드에 넘긴다
+            handoff.release()
 
         record = BuildRecord(
             agent=agent,
@@ -564,15 +576,12 @@ class ImageBuilder:
         """스토어의 재료와 카탈로그의 선언을 컨텍스트에 모은다 (#263 레이아웃)."""
         (context / DOCKERFILE).write_text(dockerfile, encoding="utf-8")
         # 원본 바이트 그대로 — 다시 직렬화하면 flow 스타일 선언이 몇 배로 부푼다 (#795).
-        # 대가: 검증과 이 읽기 사이에 파일이 바뀌면 검증 안 된 내용이 구워질 수 있다.
-        # 런타임이 띄운 컨테이너는 마운트된 원본을 읽으므로 영향은 이미지를 직접 띄울 때뿐이다.
+        # 카탈로그 검증 뒤 파일이 바뀔 수 있으므로 **쓰는 바이트를 다시 검증한다** (#797).
         # 선언 파일의 주석까지 그대로 구워진다 — 비밀값은 선언에 적지 않는다 (02 Security).
         # 경로는 카탈로그가 루트 안으로 해석한 정규 경로다.
-        path = self.catalog.agent_path(agent)
-        try:
-            raw = path.read_bytes()
-        except OSError as err:
-            raise _invalid("agent declaration could not be read", agent=agent) from err
+        raw = _read_declaration(self.catalog.agent_path(agent), agent)
+        if not _declares(raw, agent, materials.version):
+            raise _invalid("agent declaration changed after validation", agent=agent)
         (context / MANIFEST_NAME).write_bytes(raw)
         source = context / SOURCE_ROOT
         source.mkdir(exist_ok=True)
@@ -592,6 +601,78 @@ class ImageBuilder:
             root = self.catalog.roots.for_type(module_type)
             if root.is_dir():
                 shutil.copytree(root, modules / module_type, dirs_exist_ok=True)
+
+
+class _ContextHandoff:
+    """Decide who removes a build context — the coroutine or the thread still writing to it.
+
+    취소는 asyncio 대기만 끊고 스레드는 계속 쓴다 — 루프 종료가 대기 태스크를 직접 취소하거나
+    취소가 거듭 와도 같다 (#797). 그래서 정리 여부를 취소 가능한 태스크가 아니라 스레드 자신의
+    상태로 정한다: 스레드가 돌고 있으면 스레드가 자기 끝에서 지우고, 아니면 코루틴이 지운다.
+    기다리지 않으므로 반복 취소에도 남지 않는다.
+    ``_lock`` 은 이 객체가 만들고 ``_running`` · ``_abandoned`` 를 보호한다.
+    """
+
+    def __init__(self, context: Path) -> None:
+        self._context = context
+        self._lock = threading.Lock()
+        self._running = False
+        self._abandoned = False
+
+    def run[T](self, work: Callable[[], T]) -> T:
+        """Run ``work`` in the calling thread; remove the context afterwards if abandoned."""
+        with self._lock:
+            if self._abandoned:
+                # 버려진 뒤에 시작된 작업 — 컨텍스트는 코루틴이 이미 지웠거나 지운다
+                raise RuntimeError("build context abandoned before work started")
+            self._running = True
+        try:
+            return work()
+        finally:
+            with self._lock:
+                self._running = False
+                abandoned = self._abandoned
+            if abandoned:
+                shutil.rmtree(self._context, ignore_errors=True)
+
+    def release(self) -> None:
+        """Give up the context — remove it now, or let a running worker remove it when done."""
+        with self._lock:
+            # 이 뒤에 끝나거나 시작하는 작업은 버려진 것으로 본다 — 지우기는 한쪽이 반드시 맡는다
+            self._abandoned = True
+            if self._running:
+                return
+        shutil.rmtree(self._context, ignore_errors=True)
+
+
+def _read_declaration(path: Path, agent: str) -> bytes:
+    """선언 파일의 바이트 — 일반 파일만, 상한 + 1 바이트까지.
+
+    ``O_NONBLOCK`` 으로 열어 FIFO 로 바뀐 경로가 쓰는 쪽을 기다리며 멈추지 않게 하고,
+    ``O_NOFOLLOW`` 로 마지막 요소가 링크면 거절한다. 일반 파일이 아니면 읽지 않는다. 상한을 넘는
+    바이트는 :func:`_declares` 가 거절한다.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            if stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                return handle.read(MAX_YAML_BYTES + 1)
+    except OSError as err:
+        raise _invalid("agent declaration could not be read", agent=agent) from err
+    raise _invalid("agent declaration is not a regular file", agent=agent)
+
+
+def _declares(raw: bytes, agent: str, version: str) -> bool:
+    """이 바이트가 빌드 중인 (에이전트, 버전) 의 유효한 선언인가.
+
+    실패 사유는 싣지 않는다 — ``ValidationError`` 는 거절된 값을 싣는다. 판정만 돌려주고
+    호출자가 ``except`` 밖에서 고정 문구로 던지므로 원인 체인도 남지 않는다.
+    """
+    try:
+        manifest = AgentManifest.model_validate(load_yaml_bytes(raw))
+    except (YamlReadError, ValidationError):
+        return False
+    return manifest.name == agent and manifest.metadata.version == version
 
 
 __all__ = [

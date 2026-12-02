@@ -28,7 +28,14 @@ from a2a.utils.errors import A2AError, InvalidRequestError, UnsupportedOperation
 from starlette.requests import ClientDisconnect
 
 from aaestro.body_limit import BodyTooLarge, collect_capped, declared_over
-from aaestro.core.agent import TaskConfig, TaskRequest, TaskResult, TaskStatus, TraceContext
+from aaestro.core.agent import (
+    DIRECT_RUN_PREFIX,
+    TaskConfig,
+    TaskRequest,
+    TaskResult,
+    TaskStatus,
+    TraceContext,
+)
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import MAX_IDENTIFIER_CHARS, identifier_problem
 from aaestro.protocols.a2a.errors import depth_exceeded, not_allowed, undecidable
@@ -84,6 +91,8 @@ def read_task(text: str) -> TaskRequest:
 
     본문의 ``caller`` 는 읽지 않습니다 — 호출자는 수신 입구가 확인한 값만 씁니다. ``config`` 는
     ``timeout_s`` 하나만 읽고 그것도 피호출자의 기본 상한을 **줄이기만** 합니다 (``_config``).
+    run 참여도 같은 결입니다 — 긍정 주장 (``caller_in_run``) 은 읽지 않고 레지스트리에 묻지만,
+    부정 표식 ``run_unconfirmed`` 는 기억 범위를 좁히기만 하므로 읽습니다 (#765).
 
     Raises:
         AaestroError: VALIDATION/``VAL_001`` if a required field is missing,
@@ -104,7 +113,18 @@ def read_task(text: str) -> TaskRequest:
         input=_input(payload.get("input")),
         config=_config(payload.get("config")),
         trace=_trace(payload.get("trace")),
+        run_unconfirmed=_flag(payload, "run_unconfirmed"),
     )
+
+
+def _flag(payload: Mapping[str, Any], field: str) -> bool:
+    # 형제 필드처럼 null 은 없음이다
+    found = payload.get(field)
+    if found is None:
+        return False
+    if not isinstance(found, bool):
+        raise _malformed(field, "not_boolean")
+    return found
 
 
 def _identifier(found: object, field: str) -> str:
@@ -317,6 +337,41 @@ class InboundGuard:
             self._misconfigured_logged = False
         return verdict.agent
 
+    async def caller_in_run(
+        self, headers: Mapping[str, str], task: TaskRequest, caller: str
+    ) -> bool:
+        """Whether the registry confirms the verified caller is a node of the task's run (#765).
+
+        위임 태스크의 run id 는 호출자가 고른 값이다 — 레지스트리가 표의 주인의 그 run 참여를
+        확인해야 기억 접근이 그 run 을 싣는다. 거절이 아니다: 아니거나 판정할 수 없으면 run 없이
+        진행한다. 토큰 모드 (verifier 없음) 는 호출자를 레지스트리로 확인하지 않았으므로 늘
+        거짓이다.
+        """
+        from aaestro.protocols.a2a.tickets import TICKET_HEADER
+
+        if self.verifier is None or task.run_id.startswith(DIRECT_RUN_PREFIX):
+            return False
+        if task.run_unconfirmed:
+            # 체인의 앞에서 확인되지 않은 run (부정 표식) 은 묻지 않는다 — 답과 무관하게 싣지 않는다
+            self._without_run(task, caller, reason="unconfirmed_upstream")
+            return False
+        node, source = await self.verifier.caller_run_participation(
+            headers.get(TICKET_HEADER, ""), caller, task.run_id
+        )
+        if not node:
+            self._without_run(task, caller, reason="not_in_run", decision_source=source.value)
+        return node
+
+    def _without_run(self, task: TaskRequest, caller: str, **fields: str) -> None:
+        log.info(
+            "a2a inbound task runs without its run",
+            a2a_caller=caller,
+            a2a_callee=self.server.agent,
+            a2a_task_id=task.task_id,
+            run_id=task.run_id,
+            **fields,
+        )
+
     def _report_misconfigured(self, source: str) -> None:
         """레지스트리가 우리 자격을 거절했다 — 운영자가 고칠 설정이라 ERROR, 상태가 바뀔 때 한 번만.
 
@@ -439,7 +494,8 @@ class GuardedExecutor(AgentExecutor):
         # 모드는 표의 주인, 토큰 모드는 공유 서명 키로 확인한 헤더 — ``TaskKey``).
         # 실행기의 태스크별 상태도 이 이름으로 갈린다 (``TaskRequest.key``): task_id 는 peer 가
         # 고른 그대로 두고, Control API 로 온 태스크의 결과 · 상태와 섞이지 않게 한다 (#400)
-        task = task.model_copy(update={"caller": caller})
+        in_run = await self._guard.caller_in_run(headers_of(call), task, caller)
+        task = task.model_copy(update={"caller": caller, "caller_in_run": in_run})
 
         try:
             result = await self._invoke(task)

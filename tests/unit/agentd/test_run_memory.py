@@ -11,13 +11,16 @@ import asyncio
 import json
 
 import httpx
+import pytest
 
+import aaestro.agentd.__main__ as agentd
 from aaestro.agentd.__main__ import _task_recall
 from aaestro.agentd.executor import Executor, ModelResponse, ToolCall
 from aaestro.agentd.tools import AgentToolRegistry
 from aaestro.catalog import Catalog
 from aaestro.memory.client import MEMORY_RUN_HEADER, HttpMemoryAccess
 from aaestro.memory.tool import MEMORY_SEARCH_TOOL
+from aaestro.modules.memoryset import RecallSpec
 from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, text
@@ -134,3 +137,42 @@ async def test_concurrent_tasks_of_different_runs_each_carry_their_own_run():
             spaces = {item["space"] for item in json.loads(tool_result(models[run]))}
             assert f"run:{run}:scratch" in spaces
             assert f"run:{other}:scratch" not in spaces
+
+
+async def recalled_run(monkeypatch, refine, **task) -> str | None:
+    """실제 ``_task_recall`` 이 ``recall_for_task`` 에 넘긴 run — 정책만 고정한다."""
+    seen: list[str | None] = []
+
+    class Memory:
+        async def recall_for_task(self, query, *, policy, run_id, refine=None):
+            seen.append(run_id)
+            return ""
+
+    monkeypatch.setattr(
+        agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
+    )
+    recall = agentd._task_recall(None, None, Memory())
+    await recall(make_task(run_id="run-a", **task), refine=refine)
+    assert len(seen) == 1
+    return seen[0]
+
+
+@pytest.mark.parametrize("refine", [None, object()])
+async def test_task_recall_of_a2a_task_without_confirmed_participation_carries_no_run(
+    monkeypatch, refine
+):
+    """peer 가 고른 run id 는 레지스트리가 호출자 참여를 확인하기 전엔 회상에 싣지 않는다 (#765)."""
+    run = await recalled_run(monkeypatch, refine, caller="researcher", caller_in_run=False)
+    assert run is None
+
+
+@pytest.mark.parametrize("refine", [None, object()])
+async def test_task_recall_of_a2a_task_with_confirmed_participation_carries_the_run(
+    monkeypatch, refine
+):
+    run = await recalled_run(monkeypatch, refine, caller="researcher", caller_in_run=True)
+    assert run == "run-a"
+
+
+async def test_task_recall_of_graph_task_carries_the_run(monkeypatch):
+    assert await recalled_run(monkeypatch, None) == "run-a"

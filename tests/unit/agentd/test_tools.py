@@ -58,7 +58,7 @@ class FakeMemory:
 
 
 def ctx() -> SkillContext:
-    return SkillContext(agent="researcher", task_id="t-1", run_id="r-1")
+    return SkillContext(agent="researcher", task_id="t-1", run_id="r-1", memory_run_id="r-1")
 
 
 async def echo_skill(_ctx, query: str) -> str:

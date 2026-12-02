@@ -23,6 +23,7 @@ from aaestro.core.yamlio import (
     UNCONSTRUCTIBLE,
     DuplicateKeyError,
     YamlReadError,
+    load_yaml_bytes,
     load_yaml_file,
     safe_load_unique,
     yaml_problem,
@@ -468,3 +469,28 @@ def test_yaml_problem_names_the_duplicate_key_and_line():
         safe_load_unique("a: 1\nb: 2\na: 3\n")
 
     assert yaml_problem(exc_info.value) == {"reason": "duplicate key 'a' at line 3"}
+
+
+def test_load_yaml_bytes_reads_like_the_file_entry_point():
+    assert load_yaml_bytes(b"a: 1\nb: [x]\n") == {"a": 1, "b": ["x"]}
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (b"a: !!int s3cr3t-value\n", UNCONSTRUCTIBLE + " at line 1"),
+        (b"a: \xffs3cr3t-value\n", NOT_UTF8),
+        (b"a: 1\na: s3cr3t-value\n", "duplicate key 'a' at line 2"),
+        (b"#" * (MAX_YAML_BYTES + 1), TOO_LARGE),
+    ],
+    ids=["unconstructible", "non-utf8", "duplicate", "too-large"],
+)
+def test_load_yaml_bytes_fails_without_the_input(data: bytes, reason: str):
+    with pytest.raises(YamlReadError) as exc_info:
+        load_yaml_bytes(data)
+
+    err = exc_info.value
+    assert err.reason == reason
+    assert "s3cr3t-value" not in str(err)
+    assert err.__context__ is None
+    assert err.__cause__ is None

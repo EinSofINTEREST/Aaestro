@@ -130,6 +130,18 @@ spec:
      agentd 가 거절한다 (fail closed, WARN 에 graph · agent). `AAESTRO_*` 키는 매니페스트
      `env_allowlist` 에 적을 수 없다. 레지스트리 모드에는 opt-in 이 필요 없다. SDK 의 task 조회 · 취소 메서드(`GetTask` / `ListTasks` / `CancelTask`)는 이 분리의
      밖이다 (#414)
+   - **`run_id` 도 보낸 쪽이 고른다**: 레지스트리 모드의 피호출자는 태스크를 실행하기 전에 표와 run id 로
+     호출자가 그 run 의 노드인지 묻고 (`POST /v1/access/a2a/runs`, 피호출자 자신의 신원), 참일 때만 기억
+     접근 (skill 의 `TaskMemory` · `memory_search` · auto-recall) 에 그 run 을 싣는다 (`TaskRequest.caller_in_run`, #765).
+     아니거나 판정할 수 없으면 거절하지 않고 run 없이 진행하고 INFO (`a2a_caller` · `run_id` · `reason` ·
+     `decision_source`) 를 남긴다. `direct-` run 은 묻지 않는다. 토큰 모드는 묻지 않으므로 늘 run 없이 간다.
+     Control API 본문의 `caller_in_run` 은 `caller` 와 같이 버린다 (01 Access Control 권한 모델 7).
+     레지스트리의 답은 표의 만료 (`valid_until`) 를 싣고 캐시는 그 뒤에 쓰지 않는다. run 이 확인되지 않은
+     태스크가 다시 위임하면 본문에 부정 표식 `run_unconfirmed: true` 가 실리고, 피호출자는 그것이 있으면 묻지
+     않고 run 을 싣지 않는다 — 좁히기만 하므로 본문에서 읽는다 (null 은 없음, 불리언이 아니면 `VAL_002`) — 이때도
+     INFO 를 남기고 `reason` (`unconfirmed_upstream` / 레지스트리가 아니라고 한 `not_in_run`) 으로 가른다. 긍정 주장은 읽지 않는다.
+     위임 id 는 호출자와 기억 범위를 seed 에 넣는다 — 범위가 다른 위임이 (B, id) 완료 캐시를 같이 쓰지 않게.
+     알려진 한계: 체인의 모든 에이전트 이미지가 이 버전 이상일 때만 닫힌다 (배포 검증은 강제하지 않는다)
    - 로그 · 메트릭 · 응답의 `task_id` / `a2a_task_id` 는 보낸 쪽이 준 그대로다 — 갈리는 것은 내부
      키뿐이다
 

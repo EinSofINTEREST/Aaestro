@@ -84,7 +84,7 @@ def build_message(task: TaskRequest) -> pb.Message:
     입력은 JSON 본문 한 덩이로 싣는다 — peer 가 같은 ``TaskRequest`` 계약을
     쓰므로 구조를 잃지 않는다.
     """
-    payload = {
+    payload: dict[str, Any] = {
         "task_id": task.task_id,
         "run_id": task.run_id,
         "node_id": task.node_id,
@@ -93,6 +93,9 @@ def build_message(task: TaskRequest) -> pb.Message:
         # 호출자가 기다리는 시간 — 피호출자는 이것으로 자기 마감을 줄이기만 한다 (#395)
         "config": {"timeout_s": task.config.timeout_s},
     }
+    if task.run_unconfirmed:
+        # 부정 표식 — 피호출자가 이 run 을 기억 접근에 싣지 않게 한다 (#765)
+        payload["run_unconfirmed"] = True
     # task_id 는 **비워 둔다**: 값을 채우면 SDK 가 기존 task 의 후속 메시지로
     # 읽어 아직 없는 task 를 찾다 실패한다. 새 위임은 새 task 다
     return pb.Message(
