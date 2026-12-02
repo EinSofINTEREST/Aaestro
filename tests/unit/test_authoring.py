@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import fcntl
+import multiprocessing
+import threading
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
 
-from aaestro.authoring import Author, _serialize
+from aaestro.authoring import DECLARATION_LOCK_NAME, Author, _serialize
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import AgentManifest
@@ -869,7 +873,7 @@ def test_a_graph_that_is_small_as_json_but_over_the_cap_as_yaml_is_refused(autho
     assert excinfo.value.retryable is False
     assert excinfo.value.details["max_bytes"] == MAX_YAML_BYTES
     assert excinfo.value.details["size_bytes"] > MAX_YAML_BYTES
-    assert list((workspace / "graphs").iterdir()) == []
+    assert [p.name for p in (workspace / "graphs").iterdir()] == [DECLARATION_LOCK_NAME]
 
 
 def test_a_declaration_of_exactly_the_cap_is_saved_and_one_byte_more_is_refused(author, workspace):
@@ -905,4 +909,100 @@ def test_save_all_refuses_an_oversized_declaration_before_writing_any(author, wo
         author.save_all(graphs={"ok": graph("ok"), "fat": fat})
 
     assert excinfo.value.code == ErrorCode.VAL_002
-    assert list((workspace / "graphs").iterdir()) == []
+    assert [p.name for p in (workspace / "graphs").iterdir()] == [DECLARATION_LOCK_NAME]
+
+
+# --- 동시 저장은 직렬화된다 (#824) -----------------------------------------------------
+
+RACERS = 4
+HANG_GUARD_S = 30  # 정상 경로는 기다리지 않는다 — 잠금이 없을 때 걸리지 않게 하는 상한일 뿐이다
+
+
+def _goal(topology: GraphTopology, goal: str) -> GraphTopology:
+    return topology.model_copy(update={"spec": topology.spec.model_copy(update={"goal": goal})})
+
+
+def _save_racing(workspace: str, start: Any, results: Any, goal: str) -> None:
+    author = Author(catalog=Catalog.under(Path(workspace)))
+    start.wait()
+    try:
+        author.save_graph("pipeline", _goal(graph("pipeline", "1.1.0"), goal))
+        results.put("written")
+    except AaestroError as err:
+        results.put(str(err.code))
+
+
+def test_processes_saving_the_same_version_with_different_content_only_one_wins(author, workspace):
+    """확인과 쓰기 사이에 다른 프로세스가 끼지 못한다 — 진 쪽은 버전 bump 에러를 받는다."""
+    author.save_graph("pipeline", graph("pipeline"))
+    ctx = multiprocessing.get_context("spawn")
+    start, results = ctx.Barrier(RACERS), ctx.Queue()
+    procs = [
+        ctx.Process(target=_save_racing, args=(str(workspace), start, results, f"V{i}"))
+        for i in range(RACERS)
+    ]
+    try:
+        for proc in procs:
+            proc.start()
+        for proc in procs:
+            proc.join(timeout=60)
+    finally:
+        for proc in procs:
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=5)
+
+    assert all(proc.exitcode == 0 for proc in procs)
+    outcomes = sorted(results.get(timeout=5) for _ in procs)
+    assert outcomes == ["MOD_002"] * (RACERS - 1) + ["written"]
+    saved = Catalog.under(workspace).graph("pipeline")
+    assert saved.metadata.version == "1.1.0" and saved.spec.goal.startswith("V")
+
+
+def test_a_second_save_waits_for_the_first_and_judges_its_result(author, workspace, monkeypatch):
+    """A 가 확인 뒤 · 쓰기 전에 멈춘 동안 B 는 잠금에서 기다리고, A 의 결과를 보고 진다.
+
+    같은 프로세스의 두 스레드다 — 호출마다 잠금 파일을 새로 열므로 스레드끼리도 배타다.
+    """
+    author.save_graph("pipeline", graph("pipeline"))
+    a_in_write, release_a, b_at_lock = threading.Event(), threading.Event(), threading.Event()
+    real_write, real_flock = Author._write, fcntl.flock
+
+    def paused_write(path: Path, model: Any) -> Path:
+        if threading.current_thread().name == "A":
+            a_in_write.set()
+            release_a.wait(HANG_GUARD_S)
+        return real_write(path, model)
+
+    def observed_flock(fd: int, operation: int) -> None:
+        if threading.current_thread().name == "B":
+            b_at_lock.set()
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(Author, "_write", staticmethod(paused_write))
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
+    outcome: dict[str, Any] = {}
+
+    def save(name: str, goal: str) -> None:
+        try:
+            author.save_graph("pipeline", _goal(graph("pipeline", "1.1.0"), goal))
+            outcome[name] = "written"
+        except AaestroError as err:
+            outcome[name] = err.code
+
+    a = threading.Thread(target=save, args=("A", "from A"), name="A")
+    b = threading.Thread(target=save, args=("B", "from B"), name="B")
+    a.start()
+    try:
+        assert a_in_write.wait(HANG_GUARD_S)
+        b.start()
+        assert b_at_lock.wait(HANG_GUARD_S), "B never reached the lock"
+        assert "B" not in outcome  # B 는 잠금에서 기다린다 — A 가 쓰기 전에 판정하지 않는다
+    finally:
+        release_a.set()
+        a.join(HANG_GUARD_S)
+        if b.is_alive() or b.ident is not None:
+            b.join(HANG_GUARD_S)
+
+    assert outcome == {"A": "written", "B": ErrorCode.MOD_002}
+    assert Catalog.under(workspace).graph("pipeline").spec.goal == "from A"

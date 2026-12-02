@@ -265,6 +265,13 @@ Two rules the editor depends on:
 Writes are atomic: the file is written beside its target and renamed, so a crash mid-write
 cannot leave a truncated declaration.
 
+Saves and deletes (`PUT`/`DELETE` on graphs and agents, `PUT /v1/declarations`) are
+serialized across processes by an exclusive file lock, `.authoring.lock` in the graphs root —
+two control planes (or a control plane and a script) sharing the same declaration tree cannot
+both pass the version and in-use checks and overwrite each other. The loser gets the error the
+rules above give it (`MOD_002` for the same version with other content) (#824). The wait blocks
+the control plane's request handling while the other process's save runs.
+
 ### `PUT /v1/declarations`
 
 Saves several declarations **as one unit** — validated together, and rolled back together if

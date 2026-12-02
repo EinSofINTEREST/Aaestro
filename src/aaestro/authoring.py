@@ -11,13 +11,15 @@ UI 가 조립한 결과를 **저장할 통로**와, 저장 전에 **검증할 �
 from __future__ import annotations
 
 import contextlib
+import fcntl
+import functools
 import os
 import stat
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Concatenate
 
 import structlog
 import yaml
@@ -42,6 +44,9 @@ InUse = Callable[[str, str], bool]
 
 DECLARATION_MODE = 0o644
 """새로 쓰는 선언 파일의 권한 — 다른 uid 로 도는 에이전트 컨테이너도 읽을 수 있어야 한다."""
+
+DECLARATION_LOCK_NAME = ".authoring.lock"
+"""그래프 루트의 잠금 파일 — 카탈로그 · 권한 레지스트리가 읽는 ``*.yaml`` 패턴 밖이다 (#824)."""
 
 
 def _problem_details(problem: Problem) -> dict[str, Any]:
@@ -112,6 +117,19 @@ def _version_conflict(kind: str, name: str, *, existing: str, proposed: str) -> 
         message=f"{kind} changed without a version bump",
         details={"kind": kind, "name": name, "existing": existing, "proposed": proposed},
     )
+
+
+def _serialized[**P, R](
+    method: Callable[Concatenate[Author, P], R],
+) -> Callable[Concatenate[Author, P], R]:
+    """조회부터 쓰기까지를 선언 저장소 잠금 안에서 — 잠금을 쥔 메서드끼리 서로 부르지 않는다."""
+
+    @functools.wraps(method)
+    def locked(self: Author, /, *args: P.args, **kwargs: P.kwargs) -> R:
+        with self._locked():
+            return method(self, *args, **kwargs)
+
+    return locked
 
 
 @dataclass(frozen=True)
@@ -345,6 +363,7 @@ class Author:
                     )
         return found, problems
 
+    @_serialized
     def save_graph(self, name: str, topology: GraphTopology) -> Path:
         """Validate and write one graph.
 
@@ -367,6 +386,7 @@ class Author:
         _round_trips(topology, GraphTopology)
         return self._write(self._graph_path(name), topology)
 
+    @_serialized
     def save_all(
         self,
         *,
@@ -447,6 +467,7 @@ class Author:
             raise
         return written
 
+    @_serialized
     def delete_graph(self, name: str) -> None:
         path = self._graph_path(name)
         if not path.is_file():
@@ -456,6 +477,7 @@ class Author:
 
     # --- 에이전트 -----------------------------------------------------------
 
+    @_serialized
     def save_agent(self, name: str, manifest: AgentManifest) -> Path:
         """Validate and write one agent manifest.
 
@@ -478,6 +500,7 @@ class Author:
         _round_trips(manifest, AgentManifest)
         return self._write(self._agent_path(name), manifest)
 
+    @_serialized
     def delete_agent(self, name: str) -> list[str]:
         path = self._agent_path(name)
         if not path.is_file():
@@ -529,6 +552,32 @@ class Author:
         return []
 
     # --- 내부 ---------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def _locked(self) -> Iterator[None]:
+        """선언 저장소 하나에 배타 ``flock`` — 다른 프로세스 · 스레드의 저장과 직렬화 (#824).
+
+        확인 (버전 bump · 배포 중) 과 쓰기 사이에 다른 저장이 끼면 둘 다 확인을 지나 나중 쓰기가
+        앞 쓰기를 덮는다. 잠금은 열린 파일 설명 단위라 호출마다 새로 열면 같은 프로세스의 스레드와도
+        배타다. ``save_all`` 이 여러 파일을 함께 쓰므로 이름별이 아니라 루트 하나다 — 교착이 없다.
+        그래프 루트에 두는 것은 에이전트 디렉토리가 삭제로 지워지기 때문이다.
+
+        shortcut: 블로킹 대기라 async 라우트가 동기로 부르면 다른 프로세스의 저장이 끝날 때까지
+        이벤트 루프가 선다 (검증 자체도 이미 루프에서 동기로 돈다) — 저장 경합이 잦아지면
+        라우트를 ``to_thread`` 로 옮긴다.
+        """
+        root = self.catalog.roots.graphs
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(
+            root / DECLARATION_LOCK_NAME,
+            os.O_RDONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+            DECLARATION_MODE,
+        )
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)  # 닫으면 잠금도 풀린다
 
     def _graph_path(self, name: str) -> Path:
         # 경로 규칙은 카탈로그 한 곳에 있다 — 읽기와 쓰기·삭제가 같은 검사를 지난다 (#273)
