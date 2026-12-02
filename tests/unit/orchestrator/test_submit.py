@@ -14,7 +14,8 @@ from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.checkpoint import build_checkpointer
-from aaestro.orchestrator.run import RunStatus
+from aaestro.orchestrator.run import RunLease, RunManager, RunStatus
+from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunSubmitter, seed_state
 from tests.fixtures.topologies import make_mission, make_service
 
@@ -298,14 +299,17 @@ def raise_graph_004(state):
     [(True, None), (False, raise_graph_004), (False, raise_runtime_error)],
     ids=["no-edge-matched", "condition-raises-graph-004", "condition-raises-runtime-error"],
 )
+@pytest.mark.parametrize("with_store", [False, True], ids=["no-store", "store-and-lease"])
 async def test_resume_after_router_failure_fails_without_rerunning_nodes(
-    monkeypatch, declared, router
+    monkeypatch, declared, router, with_store
 ):
     if router is not None:
         monkeypatch.setattr("aaestro.graphs.conditions.has_new_items", router)
     topology = router_topology(declared=declared)
     runtime = ScriptedRuntime({"watcher": {"mode": "c"}})
-    submit = submitter(runtime)
+    # 저장소가 있으면 운영 경로 (`leased`) 로 돈다
+    manager = RunManager(store=InMemoryRunStore()) if with_store else None
+    submit = submitter(runtime, **({"manager": manager} if manager else {}))
     run_id = f"run-router-{declared}-{router and router.__name__}"
     failed = await submit.submit(topology, {"query": "q"}, run_id=run_id)
     assert failed.status is RunStatus.FAILED
@@ -319,6 +323,47 @@ async def test_resume_after_router_failure_fails_without_rerunning_nodes(
     assert result.error.details["node_id"] == "watcher"
     assert len(runtime.invoked) == calls  # 노드를 다시 돌리지 않았다
     assert submit.manager.runs[run_id].status is RunStatus.FAILED
+
+
+async def test_resume_losing_the_lease_during_the_routing_check_is_refused_not_a_node_failure():
+    # 라우팅 실패 확인은 임대 안에서 한다 — 그 사이 남이 가져가면 GRAPH_006 이다 (GRAPH_002 아님)
+    topology = router_topology(declared=True)
+    checkpointer = build_checkpointer("memory")
+    store = InMemoryRunStore()
+    runtime = ScriptedRuntime({"watcher": {"mode": "c"}})
+    first = submitter(runtime, checkpointer=checkpointer, manager=RunManager(store=store))
+    failed = await first.submit(topology, {"query": "q"}, run_id="run-router-lease")
+    assert failed.status is RunStatus.FAILED
+
+    original = checkpointer.aget_tuple
+    reads = 0
+
+    async def stolen(config):
+        nonlocal reads
+        reads += 1
+        # upsert 는 소유자를 못 바꾼다 — 기록을 직접 바꾼다
+        if reads == 2:  # 첫 읽기는 resume 의 checkpoint 확인, 둘째가 구동 안의 라우팅 확인이다
+            record = store.get("run-router-lease")
+            store._records[record.run_id] = RunRecord(
+                **{**record.__dict__, "owner": "someone-else"}
+            )
+        # 양보하는 checkpointer (sqlite · postgres I/O) 를 흉내 낸다 — 코드가 보장하는 양보 아님.
+        # 임대 갱신 태스크는 work 가 처음 양보할 때 돌아 소유자가 바뀐 것을 본다
+        await asyncio.sleep(0)
+        return await original(config)
+
+    checkpointer.aget_tuple = stolen
+    lease = RunLease(owner="B")
+    until = lease.clock() + lease.duration_s
+    assert store.reopen("run-router-lease", "B", until, now=lease.clock())  # B 가 재개를 가져왔다
+    second = submitter(
+        runtime, checkpointer=checkpointer, manager=RunManager(store=store, lease=lease)
+    )
+
+    result = await second.resume(topology, "run-router-lease", lease_until=until)
+
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == ErrorCode.GRAPH_006
 
 
 class SiblingCancelledRuntime(ScriptedRuntime):

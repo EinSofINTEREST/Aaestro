@@ -724,22 +724,23 @@ class RunSubmitter:
                     TASK_SCOPE_KEY: task_scope(handle.nonce, handle.epoch),
                 }
             }
-            if initial_state is None:
-                # 라우터가 실패한 task 는 next 에 없어 ainvoke(None) 이 그 갈래를 건너뛴다 (#830)
-                failed = _failed_at_routing(await graph.aget_state(config))
-                if failed is not None:
-                    raise _routing_failure(failed, handle, topology.metadata.name)
+
+            async def run_graph() -> Any:
+                if initial_state is None:
+                    # 라우터가 실패한 task 는 next 에 없어 ainvoke(None) 이 건너뛴다 (#830).
+                    # 임대 안에서 확인한다 — 잃으면 노드 실패가 아니라 GRAPH_006 이다.
+                    # holder 는 work 가 처음 양보할 때 돌고, leased 는 work 예외를 그냥 올린다
+                    failed = _failed_at_routing(await graph.aget_state(config))
+                    if failed is not None:
+                        raise _routing_failure(failed, handle, topology.metadata.name)
+                return await graph.ainvoke(payload, config=config)
+
             store = self.manager.store
             if store is None:
-                final = await graph.ainvoke(payload, config=config)
+                final = await run_graph()
             else:
                 # 구동하는 동안 임대를 미룬다 — 소유자가 죽으면 다른 프로세스가 재개한다 (#723)
-                held = await leased(
-                    store,
-                    self.manager.lease,
-                    handle,
-                    lambda: graph.ainvoke(payload, config=config),
-                )
+                held = await leased(store, self.manager.lease, handle, run_graph)
                 if held is None:
                     # 임대를 잃었다 — 기록은 새 소유자의 것이라 쓰지 않는다 (release 가 거절한다)
                     raise run_refused(handle.run_id, topology.metadata.name)
