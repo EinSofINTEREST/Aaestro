@@ -228,14 +228,19 @@ class SqliteAccessStore:
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
+            conn: sqlite3.Connection | None = None
             try:
-                self._conn = sqlite3.connect(
+                conn = sqlite3.connect(
                     str(self.path), isolation_level=None, check_same_thread=False
                 )
-                self._conn.row_factory = sqlite3.Row
-                _migrate(self._conn)
-                self._conn.executescript(_SCHEMA)
+                conn.row_factory = sqlite3.Row
+                _migrate(conn)
+                conn.executescript(_SCHEMA)
             except sqlite3.Error as err:
+                # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
                 raise AaestroError(
                     category=ErrorCategory.STORAGE,
                     code=ErrorCode.STOR_003,
@@ -243,6 +248,7 @@ class SqliteAccessStore:
                     retryable=sqlite_transient(err),
                     details={"path": str(self.path)},
                 ) from err
+            self._conn = conn
         return self._conn
 
     def put_identity(self, identity: Identity) -> None:

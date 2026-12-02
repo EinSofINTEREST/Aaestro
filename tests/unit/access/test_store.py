@@ -223,3 +223,26 @@ def test_a_store_that_cannot_be_opened_is_a_permanent_storage_error(tmp_path):
 
     assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
     assert (exc_info.value.code, exc_info.value.retryable) == (ErrorCode.STOR_003, False)
+
+
+def test_a_lock_while_opening_is_retryable_and_leaves_no_half_opened_connection(
+    tmp_path, monkeypatch
+):
+    """열 때의 잠금은 재시도 가능이고, 풀린 뒤 같은 인스턴스의 재호출이 성공한다 (#823)."""
+    path = tmp_path / "access.db"
+    holder = sqlite3.connect(path)  # 패치 전에 연다
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0})
+    )
+    store = SqliteAccessStore(path=path)
+
+    with pytest.raises(AaestroError) as exc_info:
+        store.version()
+
+    assert isinstance(exc_info.value.__cause__, sqlite3.OperationalError)
+    assert (exc_info.value.code, exc_info.value.retryable) == (ErrorCode.STOR_003, True)
+    holder.rollback()
+    holder.close()
+    assert store.version() == 0
