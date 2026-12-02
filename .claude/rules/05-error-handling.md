@@ -524,7 +524,7 @@ aaestro_tool_calls_total{agent, source, tool, status}    # source: skillset|mcp
 aaestro_mcp_tool_calls_total{agent, server, tool, status}
 aaestro_a2a_calls_total{caller, callee, status}
 aaestro_a2a_refusals_total{callee, reason}                # 피호출자가 거절한 수신 요청 (guard + SDK 의 JSON-RPC 오류 코드, #724) — reason: no_credential|denied|unreachable|misconfigured|malformed|too_deep|unsupported.
-                                                         #   호출자 이름은 라벨이 아니다 — 확인되지 않은 값이다 (#420)
+                                                         #   호출자 이름은 라벨이 아니다 — 확인되지 않은 값이다 (#420). 사유 전 값을 기동 때 0 으로 먼저 노출한다 (#812 — A2aInboundMisconfigured 가 첫 거절을 놓치지 않게)
 
 # Runtime metrics
 aaestro_containers_running{agent}                        # Gauge
@@ -564,7 +564,8 @@ aaestro_access_grants_total{resource, op, decided_by}       # op: grant|revoke|r
                                                             #   라 이 시계열도 그대로 잡는다
 aaestro_access_registry_reachable{component}                # Gauge: 1 / 0 — 강제 지점별. 레지스트리가 답하지 못했거나 답의 형태가 틀리면 0
 aaestro_access_registry_rejections_total{component}         # Counter — 레지스트리가 강제 지점의 자격을 거절 (401 · 403). 설정 오류라
-                                                            #   reachable 을 0 으로 만들지 않는다 (답은 왔다)
+                                                            #   reachable 을 0 으로 만들지 않는다 (답은 왔다). 강제 지점이 뜰 때 0 으로 먼저 노출한다 — 첫 거절이 첫 샘플이면
+                                                            #   AccessRegistryRejected 의 increase() 가 놓친다 (#812)
 aaestro_access_cache_invalidations_total{component}
 ```
 

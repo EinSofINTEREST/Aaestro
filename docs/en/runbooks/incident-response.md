@@ -177,6 +177,7 @@ here — [A2aInboundMisconfigured](#a2ainboundmisconfigured) covers it.
 2. Check the `component` label and the `access registry rejected the request` log line. Fix the
    enforcer token and redeploy that component.
 3. The alert clears once no refusal has been counted for the alert window.
+4. The counter is exposed at 0 when the enforcement point starts, so the very first refusal after a start still fires the alert.
 
 ### A2aInboundMisconfigured
 
@@ -188,6 +189,7 @@ the callee, not an outage of the registry: every inbound call to that `callee` f
    state change, so the counter, not the log volume, shows how long it lasts.
 2. Fix the agent identity the callee presents to the registry and redeploy that agent.
 3. The alert clears once no refusal has been counted for the alert window.
+4. Every `reason` series is exposed at 0 when the callee starts, so the very first refusal after a start still fires the alert.
 
 ### AccessGrantRefusalsSpike
 
