@@ -366,9 +366,9 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
    `memory_run_id` 가 run 을 낸다. 아니거나 (모르는 run · 다른 그래프의 신원 · 남의 표) 판정할 수 없으면
    거절하지 않고 run 없이 진행한다 (INFO). `direct-` run 은 묻지 않는다. 토큰 모드는 묻지 않으므로 늘 run
    없이 간다. skill ·
-   커스텀 실행기의 `TaskMemory` 와 모델 도구 `memory_search` 가 이 값을 쓴다. **auto-recall 은 아직
-   태스크의 `run_id` 를 그대로 싣는다** — 노드인 다른 run 의 id 를 대는 위임이 회상에 닿는 한계가 거기에
-   남는다 (#468, 09 Access Enforcement 7). 판정 캐시는 (호출자, run, 표) 를 키로 판정과 같이 버려진다
+   커스텀 실행기의 `TaskMemory`, 모델 도구 `memory_search`, auto-recall 이 모두 이 값을 쓴다 — 노드인
+   다른 run 의 id 를 대는 위임 (#468) 은 호출자 참여 확인으로 닫힌다 (09 Access Enforcement 7).
+   판정 캐시는 (호출자, run, 표) 를 키로 판정과 같이 버려진다
 
 ### 판정 캐시와 장애 시 동작
 

@@ -1374,22 +1374,20 @@ In registry mode:
   warning without the value). A token-mode Memory Service
   ignores the header — it carries no run scope (below). agentd sends each task's own `run_id` on
   that task's auto-recall and `memory_search` calls (#610), and on the searches and appends a skill
-  makes through `SkillContext.memory` (#695 — except for a task received over A2A, below) — per call,
-  not per client, because one agent serves concurrent tasks.
+  makes through `SkillContext.memory` (#695) — except for a task received over A2A, below — per
+  call, not per client, because one agent serves concurrent tasks.
   A custom executor gets the shared client as `AgentContext.memory` through `initialize(ctx)`. That
   client knows no run — appending through it directly is a write without a run and never reaches a run
   space — so bind it per task with `TaskMemory(ctx.memory, task.memory_run_id)`, which wraps only
   `search` and `append`. A task received over A2A (`task.caller` set) carries a run id the peer chose:
   in registry mode the callee asks the registry whether the caller is a node of that run
   (`POST /v1/access/a2a/runs`) before running it, and only then sets `task.caller_in_run`, so
-  `memory_run_id` is the run (#765). Otherwise the `TaskMemory` reads and writes and the
-  `memory_search` tool go without the run (run spaces are not searched; naming a run space alias is
-  `MEM_001`); token mode never asks, so its delegations always go without it. Skills get this
-  automatically. Auto-recall still carries the task's run (#468). If a
+  `memory_run_id` is the run (#765). Otherwise the `TaskMemory` reads and writes, the
+  `memory_search` tool and auto-recall all go without the run (run spaces are not searched; naming a
+  run space alias is `MEM_001`); token mode never asks, so its delegations always go without it.
+  Skills and auto-recall get this automatically. If a
   custom executor defines `initialize(ctx)`, agentd calls it once at startup; a failure there refuses
-  to start (`CFG_001`). A `direct-` run is not sent (a direct task has no run), and the service also treats a `direct-` header as no run without asking the registry. A task
-  delegated over A2A carries the run id the calling peer chose on its auto-recall calls; it is not
-  authenticated, but it only opens the run spaces of runs this agent is a node of (#468).
+  to start (`CFG_001`). A `direct-` run is not sent (a direct task has no run), and the service also treats a `direct-` header as no run without asking the registry.
 
 The service follows the change feed while it runs. When the feed is lost but the registry still
 answers, cached decisions older than two seconds are asked again.
