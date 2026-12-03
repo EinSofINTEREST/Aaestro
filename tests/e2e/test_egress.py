@@ -35,13 +35,13 @@ from aaestro.core.manifest import sidecar_host
 from aaestro.runtime.sidecars import sidecar_network
 from tests.e2e.conftest import (
     CONTROL_PORT,
+    CREATED_DEPLOYMENTS,
     ENFORCER_TOKEN,
     NETWORK,
     REPO_ROOT,
     agent_container,
     api,
     deployed_containers,
-    known_deployments,
     plane_healthy,
     start_plane,
     stop,
@@ -207,8 +207,8 @@ def sidecar_names(deployment_id: str) -> tuple[str, str]:
 
 
 def remove_sidecars() -> None:
-    """이 세션의 배포가 띄운 researcher 의 사이드카와 네트워크만 지운다."""
-    known = known_deployments()
+    """이 세션이 만든 배포가 띄운 researcher 의 사이드카와 네트워크만 지운다."""
+    known = set(CREATED_DEPLOYMENTS)
     found = docker(
         "ps", "-a", "--format", '{{.ID}}\t{{.Label "aaestro.deployment"}}',
         "--filter", "label=aaestro.role=mcp-sidecar",

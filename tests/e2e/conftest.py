@@ -160,6 +160,7 @@ def api(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int
             payload = json.loads(raw) if raw else None  # 204 는 본문이 없다
             if method == "POST" and path == "/v1/deployments" and payload:
                 KNOWN_DEPLOYMENTS.add(payload["deployment_id"])
+                CREATED_DEPLOYMENTS.add(payload["deployment_id"])
             return response.status, payload
     except urllib.error.HTTPError as err:
         return err.code, json.loads(err.read() or b"null")
@@ -168,6 +169,9 @@ def api(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int
 # 이 테스트 프로세스의 control plane 이 아는 배포 — 같은 daemon 을 다른 세션도 쓰므로 컨테이너는
 # 이름이 아니라 이 배포들의 라벨로만 좁힌다 (#476). 응답으로 받은 id 와 목록 API 로 채운다
 KNOWN_DEPLOYMENTS: set[str] = set()
+# 이 세션이 `POST /v1/deployments` 로 만든 배포만 — 지우는 정리는 이것만 쓴다. 목록 API 의 id 는
+# 같은 포트에 답한 다른 세션의 plane 것일 수 있다
+CREATED_DEPLOYMENTS: set[str] = set()
 
 
 def known_deployments() -> set[str]:
