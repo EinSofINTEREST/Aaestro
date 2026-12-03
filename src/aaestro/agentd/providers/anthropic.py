@@ -25,7 +25,13 @@ from aaestro.agentd.executor import (
 )
 from aaestro.agentd.providers.egress_refusal import egress_refusal
 from aaestro.core.agent import ModelUsage
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    raise_detached,
+    require_encodable,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -136,6 +142,11 @@ class AnthropicModel:
             request["output_config"] = {"effort": self.config.effort}
         if tools:
             request["tools"] = [_to_tool_schema(tool) for tool in tools]
+            # NaN 기본값 같은 스키마는 SDK 직렬화에서 날 ValueError 로 새어 INTERNAL_001 이 된다 —
+            # 대화는 SDK 원본 블록이라 못 재지만 tools 는 순수 JSON 이라 전송 전에 잰다
+            require_encodable(
+                request["tools"], message="model request is not encodable", agent=self.agent
+            )
 
         try:
             try:

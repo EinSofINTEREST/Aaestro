@@ -681,11 +681,16 @@ groups:
 
       - alert: ServiceRunHalted
         # increase() 는 첫 샘플을 못 본다 — 첫 스크레이프 전에 정지한 crash loop 는 halted 가 1 로
-        # 처음 나타나므로, 10분 전에 없던 halted > 0 시계열도 정지로 본다 (#858)
+        # 처음 나타나므로, 10~20분 전 창에 샘플이 없던 halted > 0 시계열도 정지로 본다. 한 시점
+        # (offset 10m) 이 아니라 창을 봐야 짧은 스크레이프 공백이 거짓 발화가 되지 않는다 (#858)
         expr: |
-          increase(aaestro_service_iterations_total{status="halted"}[10m]) > 0
-          or (aaestro_service_iterations_total{status="halted"} > 0
-              unless aaestro_service_iterations_total{status="halted"} offset 10m)
+          sum without (status) (
+            increase(aaestro_service_iterations_total{status="halted"}[10m]) > 0
+            or (
+              aaestro_service_iterations_total{status="halted"} > 0
+              unless present_over_time(aaestro_service_iterations_total{status="halted"}[10m] offset 10m)
+            )
+          )
         labels: {severity: critical}
         annotations:
           summary: "Service graph {{ $labels.graph }} halted (GRAPH_005 failure streak)"

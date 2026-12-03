@@ -7,9 +7,11 @@ Checkpointer 설정과 에러 변환. 노드 완료마다 state 를 저장해 �
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
+import structlog
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -25,6 +27,8 @@ if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
 
     from aaestro.observability.metrics import Metrics
+
+log = structlog.get_logger(__name__)
 
 
 class CheckpointerKind(StrEnum):
@@ -292,22 +296,40 @@ def instrument_checkpointer(
     인스턴스에서 감싸 실패를 ``STOR_001`` / ``STOR_002`` 로 변환하고 (05 boundary — 항상),
     registry 가 있으면 ``aaestro_checkpoint_operations_total`` 을 셉니다. 감싸기는 인스턴스
     속성이라 saver 의 타입 — LangGraph 의 isinstance 검사 — 은 그대로입니다.
-    같은 saver 를 두 번 감싸지 않습니다.
+    같은 saver 를 두 번 감싸지 않습니다. 앞서 registry 없이 감싼 saver 에 registry 를 주면
+    그때부터 셉니다. 이미 다른 registry 로 세는 saver 는 처음 registry 로 계속 세고 새 것은 WARN 과
+    함께 무시합니다 — 연산을 두 registry 에 나눠 세면 어느 쪽 ``CheckpointFailures`` 도 전부를 보지
+    못하고, saver 를 함께 쓰는 submitter 들 (각자 registry) 을 기동 실패로 만들지 않습니다.
 
     Args:
         checkpointer: The saver the compiled graphs will use.
         metrics: Registry the counter lives in — ``None`` 이면 변환만 합니다.
     """
-    if getattr(checkpointer, _INSTRUMENTED_MARK, False):
+    state: _Instrumentation | None = getattr(checkpointer, _INSTRUMENTED_MARK, None)
+    if state is None:
+        state = _Instrumentation()
+        for name, code, message, operation in _INSTRUMENTED:
+            setattr(
+                checkpointer,
+                name,
+                _counted(getattr(checkpointer, name), code, message, operation, state),
+            )
+        setattr(checkpointer, _INSTRUMENTED_MARK, state)
+    if metrics is None or metrics is state.metrics:
         return
-    telemetry = None if metrics is None else CheckpointTelemetry(metrics)
-    for name, code, message, operation in _INSTRUMENTED:
-        setattr(
-            checkpointer,
-            name,
-            _counted(getattr(checkpointer, name), code, message, operation, telemetry),
-        )
-    setattr(checkpointer, _INSTRUMENTED_MARK, True)
+    if state.metrics is not None:
+        log.warning("checkpointer already counted into another metrics registry, keeping the first")
+        return
+    state.metrics = metrics
+    state.telemetry = CheckpointTelemetry(metrics)
+
+
+@dataclass
+class _Instrumentation:
+    """감싼 saver 가 세는 곳 — 감싼 뒤에 registry 를 붙일 수 있게 메서드가 이것을 읽는다."""
+
+    metrics: Metrics | None = None
+    telemetry: CheckpointTelemetry | None = None
 
 
 def _counted(
@@ -315,13 +337,13 @@ def _counted(
     code: ErrorCode,
     message: str,
     operation: str,
-    telemetry: CheckpointTelemetry | None,
+    state: _Instrumentation,
 ) -> Callable[..., Awaitable[Any]]:
     """saver 메서드 하나를 결과 계측 + 실패 변환으로 감싼다."""
 
     def record(status: str) -> None:
-        if telemetry is not None:
-            telemetry.operation(operation=operation, status=status)
+        if state.telemetry is not None:
+            state.telemetry.operation(operation=operation, status=status)
 
     async def counted(config: Any, *args: Any, **kwargs: Any) -> Any:
         try:

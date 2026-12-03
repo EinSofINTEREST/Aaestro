@@ -706,3 +706,37 @@ async def test_a_lone_surrogate_in_the_conversation_is_val_002_not_a_provider_fa
         False,
     )
     assert "zzmark" not in repr(err.payload()) and err.__cause__ is None
+
+
+async def test_a_nan_in_a_tool_schema_is_val_002_not_internal():
+    """실제 SDK 직렬화의 ValueError 가 새어 INTERNAL_001 이 되지 않는다 (#858) — 전송 전 VAL_002."""
+    import httpx2
+
+    def unreachable(request):
+        raise AssertionError("must not be sent")
+
+    client = anthropic.AsyncAnthropic(
+        api_key="k",
+        base_url="http://egress",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(unreachable)),
+    )
+    provider = AnthropicModel(
+        config=ModelConfig(provider="anthropic", name=MODEL), agent="researcher", client=client
+    )
+    tool = {
+        "name": "search",
+        "description": "d",
+        "parameters": {"type": "object", "properties": {"x": {"default": float("nan")}}},
+    }
+
+    with pytest.raises(AaestroError) as caught:
+        await provider.run("", [UserTurn(parts=("hi",))], [tool])
+
+    err = caught.value
+    assert (err.category, err.code, err.retryable) == (
+        ErrorCategory.VALIDATION,
+        ErrorCode.VAL_002,
+        False,
+    )
+    assert err.details["kind"] == "not_encodable" and err.__cause__ is None

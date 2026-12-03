@@ -828,3 +828,24 @@ async def test_a_lone_surrogate_in_the_conversation_is_refused_before_the_transp
     assert err.details["kind"] == "not_encodable"
     assert "zzmark" not in repr(err.payload()) and err.__cause__ is None
     assert upstream.seen == []
+
+
+async def test_a_nan_in_a_tool_schema_is_refused_before_the_transport():
+    """스키마의 NaN 기본값이 전송 계층에서 터져 provider 장애로 읽히지 않는다 — VAL_002 (#858)."""
+    adapter, upstream = model(completion())
+    tool = {
+        "name": "search",
+        "description": "d",
+        "parameters": {"type": "object", "properties": {"x": {"default": float("nan")}}},
+    }
+
+    with pytest.raises(AaestroError) as caught:
+        await adapter.run("", [UserTurn(parts=("hi",))], [tool])
+
+    err = caught.value
+    assert (err.code, err.retryable, err.details["kind"]) == (
+        ErrorCode.VAL_002,
+        False,
+        "not_encodable",
+    )
+    assert upstream.seen == []

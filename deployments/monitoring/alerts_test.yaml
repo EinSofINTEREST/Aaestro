@@ -1,0 +1,40 @@
+# promtool 규칙 테스트 — `promtool test rules deployments/monitoring/alerts_test.yaml`.
+# CI 에는 promtool 이 없다 — 알림 식을 고치면 손으로 돌린다 (식의 문서 동기화는 test_ops_assets).
+rule_files:
+  - alerts.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ServiceRunHalted (#858) — 1분 간격 스크레이프
+  - interval: 1m
+    input_series:
+      # 오래 있던 halted 시계열에 7분 스크레이프 공백 (21~27분). 한 시점 offset 10m 은 37분에
+      # 그 자리 (lookback 5분) 가 비어 새 시계열로 읽고 발화했다 — 창은 17~20분 샘플을 본다
+      - series: 'aaestro_service_iterations_total{graph="gap", status="halted"}'
+        values: '1x20 _x7 1x12'
+      # 첫 스크레이프 전에 정지 — 시계열이 1 로 처음 나타난다 (30분)
+      - series: 'aaestro_service_iterations_total{graph="fresh", status="halted"}'
+        values: '_x30 1x10'
+      # 0 이 스크레이프된 뒤 정지 — increase 가 잡는다
+      - series: 'aaestro_service_iterations_total{graph="rise", status="halted"}'
+        values: '0x30 1x10'
+      # 오래전 정지 — 다시 울리지 않는다
+      - series: 'aaestro_service_iterations_total{graph="steady", status="halted"}'
+        values: '1x40'
+    alert_rule_test:
+      - eval_time: 37m
+        alertname: ServiceRunHalted
+        exp_alerts:
+          - exp_labels: {severity: critical, graph: fresh}
+            exp_annotations:
+              summary: "Service graph fresh halted (GRAPH_005 failure streak)"
+              runbook: "docs/en/runbooks/recovery.md#service-run-halted"
+          - exp_labels: {severity: critical, graph: rise}
+            exp_annotations:
+              summary: "Service graph rise halted (GRAPH_005 failure streak)"
+              runbook: "docs/en/runbooks/recovery.md#service-run-halted"
+      # 새 시계열 분기는 처음 나타난 뒤 10분 동안만 — 그 뒤 창 (31~40분) 에 샘플이 있다
+      - eval_time: 41m
+        alertname: ServiceRunHalted
+        exp_alerts: []

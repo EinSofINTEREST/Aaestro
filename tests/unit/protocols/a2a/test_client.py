@@ -510,7 +510,9 @@ async def test_call_unpaired_surrogate_input_raises_val_002_without_sending():
     assert err.__cause__ is None
     assert err.details["field"] == "input"
     assert "\ud800" not in err.message
-    assert "\ud800" not in repr(err.details)
+    # repr 는 짝 없는 surrogate 를 \\ud800 로 이스케이프한다 — 날 값과 이스케이프 둘 다 본다
+    assert "\\ud800" not in repr(err.details)
+    assert not any("\ud800" in str(value) for value in err.details.values())
     assert peer.sent == []
     assert waits == []
     # 다섯 번 거절돼도 peer 의 circuit 은 닫혀 있다 — 정상 위임이 그대로 간다

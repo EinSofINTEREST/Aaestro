@@ -29,7 +29,7 @@ checkpoint 를 남기지 못하는 run 은 재개할 수 없다.
 2. 그 원인을 해소한다 (provider quota, MCP 서버, 토폴로지).
 3. 마지막 iteration checkpoint 에서 재개한다: `aaestro run resume <run_id>`.
 
-`halted` 시계열이 처음부터 0 보다 큰 값으로 나타나도 알림이 울린다 — 빠른 crash loop 는 첫 스크레이프 전에 정지할 수 있고 `increase()` 는 시계열의 첫 샘플을 보지 못한다. 그래프의 `halted` 시계열은 여전히 첫 iteration 결과를 기록할 때 0 으로 먼저 노출된다 — control plane 재시작 직후의 정지가 이전 프로세스의 값이 아니라 그 0 에서 재어진다. 시계열을 1 로 남긴 정지 뒤 10분 안에 프로세스가 재시작하고 그 0 이 스크레이프되기 전에 다시 정지하면 두 번째 정지는 보이지 않는다. 더 일찍 노출하지 않는 이유: 시작 직후 0 시계열이 있으면 첫 iteration 이 끝나기 전에 `ServiceRunStalled` 가 울린다. Prometheus 가 약 15분 (offset 10분 + 기본 lookback 5분) 넘게 끊겼다가 돌아오면 이전 정지로 알림이 한 번 더 울릴 수 있다.
+이 알림의 식은 두 갈래다. 그래프는 첫 iteration 결과를 기록할 때 `halted` 시계열을 0 으로 노출한다 — 그 0 이 한 번이라도 스크레이프됐으면 정지는 0 에서 1 로의 변화이고 `increase()` 가 그 뒤 10분 동안 알림을 울린다. 빠른 crash loop 는 그 첫 스크레이프 전에 정지할 수 있어 시계열이 처음부터 1 로 나타난다 — `increase()` 는 시계열의 첫 샘플을 보지 못한다. 둘째 갈래가 그것을 잡는다: 10~20분 전 창에 샘플이 하나도 없던 0 보다 큰 `halted` 시계열은 나타난 뒤 10분 동안 알림을 울린다. control plane 재시작 뒤의 새 0 은 카운터 리셋으로 재어지므로 그 뒤의 정지도 같은 방식으로 보인다. 보이지 않는 경우: 이전 프로세스가 시계열을 1 로 남겼고, 그 시계열의 마지막 스크레이프로부터 약 10분 안에 재시작했고, 새 프로세스가 그 0 이 스크레이프되기 전에 정지한 경우 — 앞뒤 샘플이 모두 1 이고 공백이 짧아 새 시계열로 세지 않는다. 더 일찍 노출하지 않는 이유: 시작 직후 0 시계열이 있으면 첫 iteration 이 끝나기 전에 `ServiceRunStalled` 가 울린다. 10분보다 짧은 스크레이프 공백은 이전 정지로 알림을 다시 울리지 않는다 — Prometheus 가 그보다 길게 끊겼다가 돌아오면 이전 정지로 알림이 한 번 더 울린다. 식은 `deployments/monitoring/alerts_test.yaml` 이 고정한다 (`promtool test rules deployments/monitoring/alerts_test.yaml`).
 
 run 은 **다음** iteration 부터 이어진다 — 완료된 iteration 은 반복되지 않는다.
 state 는 control plane 이 재시작한 뒤라도 checkpointer 에서 읽는다: 마지막 iteration 이 끝났으면
