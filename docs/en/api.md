@@ -197,6 +197,11 @@ that does not match its location. Module listings report what the registry raise
 The whole declaration as parsed — the same document the runtime will act on, not the file
 text. `404` (`NF_001`) when the name is unknown.
 
+Keys are the declaration's own input keys (`apiVersion`, memory `as`, edge `from` / `to`, state
+`schema` / `fields`), not the Python field names. A response can therefore be sent back as-is: `PUT`
+it to `/v1/agents/{name}` or `/v1/graphs/{name}` and the result reads back unchanged (groups have no
+`PUT`; the response is a valid group declaration).
+
 ### `GET /v1/modules/{module_type}`
 
 `module_type` is `skillsets`, `promptsets`, `memorysets`, `skillpacks`, or `decisionsets`. Lists every

@@ -270,7 +270,7 @@ def test_repository_declaration_passes_strict_validation(path: Path):
 
 @pytest.mark.parametrize("path", _declaration_files(), ids=lambda p: str(p.relative_to(REPO_ROOT)))
 def test_declaration_dump_round_trips_through_validation(path: Path):
-    """GET 응답 (필드명 키) 의 UI 가 일부를 그대로 PUT 해도 거절되지 않는다.
+    """필드명 키의 덤프 (옛 GET 응답 모양) 도 거절되지 않는다 — populate_by_name 계약.
 
     별칭이 실제로 갈리는 곳은 그래프 (``from``/``to``, ``schema``/``fields``) 와 memory space
     (``as``) 다 — populate_by_name 이 빠지면 필드명 입력이 모르는 키로 거절된다.

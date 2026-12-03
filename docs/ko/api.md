@@ -183,6 +183,10 @@ problem 하나는 `{path, code, message, errors, reason}` 이다. `path` 는 파
 파싱된 선언 전문 — 파일 텍스트가 아니라 런타임이 실제로 사용할 문서다. 이름이 없으면
 `404` (`NF_001`).
 
+키는 Python 필드명이 아니라 선언의 입력 키 (`apiVersion`, memory `as`, edge `from` / `to`, state
+`schema` / `fields`) 와 같다. 그래서 응답을 그대로 `PUT /v1/agents/{name}` · `PUT /v1/graphs/{name}` 에
+보내도 되고, 다시 조회하면 같은 문서가 나온다 (그룹은 `PUT` 이 없다 — 응답이 유효한 그룹 선언이다).
+
 ### `GET /v1/modules/{module_type}`
 
 `module_type` 은 `skillsets`, `promptsets`, `memorysets`, `skillpacks`, `decisionsets` 중 하나. 게시된 모든

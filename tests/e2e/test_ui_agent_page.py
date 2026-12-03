@@ -2,7 +2,7 @@
 
 실제 index.html + app.js + client.js 를 `page.route` 로 서빙하고 `/v1/**` 를 가짜 서버로
 답한다 — 스택 없이 페이지의 DOM 경로(불러오기 · 저장 · 삭제 · 카탈로그 재채움)를 실행한다.
-가짜 서버는 GET 에 `AgentManifest` 의 실제 직렬화(api_version · alias)를, PUT 에 같은 스키마
+가짜 서버는 GET 에 `AgentManifest` 의 실제 직렬화(별칭 키 — apiVersion · as)를, PUT 에 같은 스키마
 검증을 쓴다.
 """
 
@@ -218,7 +218,11 @@ class Fake:
                     return ok(self.raw[name])
                 if name not in self.agents:
                     return err(404, "NF_001", "no such agent")
-                return ok(AgentManifest.model_validate(self.agents[name]).model_dump(mode="json"))
+                return ok(
+                    AgentManifest.model_validate(self.agents[name]).model_dump(
+                        mode="json", by_alias=True
+                    )
+                )
             if method == "PUT":
                 self.puts.append((name, body))
                 if self.fail_put:
@@ -356,7 +360,7 @@ def ui(browser):  # noqa: F811
 
 
 def norm(doc):
-    return AgentManifest.model_validate(doc).model_dump(mode="json")
+    return AgentManifest.model_validate(doc).model_dump(mode="json", by_alias=True)
 
 
 def expect(original, **meta):

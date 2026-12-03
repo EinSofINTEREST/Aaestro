@@ -111,7 +111,7 @@ def wait_for_build(agent: str) -> dict[str, Any]:
 
 def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_starts(plane):
     """굽기가 실패했으면 409, 매니페스트가 다른 이미지를 가리키면 400 — 둘 다 컨테이너 0개."""
-    # 파일에서 읽는다 — GET 응답은 파이썬 필드명(api_version)이라 그대로 PUT 할 문서가 아니다
+    # 시드 매니페스트를 파일에서 읽어 이름 · 이미지만 바꿔 쓴다
     manifest = yaml.safe_load(
         (REPO_ROOT / "agents" / "claude-code" / "manifest.yaml").read_text(encoding="utf-8")
     )
