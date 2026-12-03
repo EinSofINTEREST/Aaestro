@@ -178,7 +178,9 @@ value fails startup). Behavior of each mode: [Egress enforcement](../api.md#egre
    - `provider call denied but recorded only` (model and decision providers)
 
    Group them by `agent`, `resource` and `target` (all three are log fields, with `decision=deny`,
-   `decision_source`, `decided_by`). Each distinct triple is one missing declaration. Calls with an
+   `decision_source`, `decided_by`). Each distinct triple with `decided_by=default` is one missing
+   declaration; any other `decided_by` (`operator`, or a permission agent's name) is a revocation that
+   `record` mode is letting through (see the warning below). Calls with an
    unknown identity (`... identity refused`) or an unreachable registry (`... undecidable`,
    `ACC_002`) are refused in both modes and are not part of this list.
 3. **Declare what is legitimate.** For an `egress` target add the host to the agent manifest's
@@ -199,8 +201,13 @@ Within the first hours after the switch, watch the `ACC_001` denial lines and
 logged — then repeat step 2 to find the missing declaration. Do not use `AccessGrantRefusalsSpike`
 as the trigger: it counts refused *grants* (`aaestro_access_grants_total{op="refuse"}`), not
 egress denials; see [incident-response.md](incident-response.md#accessgrantrefusalsspike).
-`record` mode does not weaken revocations made through the registry — it only stops the proxy from
-blocking, so use it as a short diagnostic window, not as the steady state.
+**`record` mode lets revoked traffic through.** The proxy forwards every denial from a known agent in
+`record` mode, whatever decided it — a destination, MCP tool or provider that an operator revoked
+(Emergency Revocation above) is reachable again for as long as the proxy stays in `record`. The
+revocation records stay in the registry and apply again as soon as the proxy is back in `enforce`.
+Before switching to `record`, check `GET /v1/access/agents/{name}` → `rules` for active revocations; if
+one must hold, stop the affected agent instead (`docker stop`, or tear its deployment down). Use
+`record` as a short diagnostic window, not as the steady state.
 
 ## Widening a Permission
 

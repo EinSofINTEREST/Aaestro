@@ -167,7 +167,8 @@ provider 이름 (`jev`) 에 대한 `decision` 이고, 선언은 매니페스트�
    - `provider call denied but recorded only` (모델 · 결정 provider)
 
    `agent` · `resource` · `target` (모두 로그 필드이고 `decision=deny`, `decision_source`, `decided_by` 가
-   함께 실린다) 로 묶는다. 서로 다른 세 값의 조합 하나가 빠진 선언 하나다. 신원을 모르는 호출
+   함께 실린다) 로 묶는다. `decided_by=default` 인 서로 다른 세 값의 조합 하나가 빠진 선언 하나다.
+   그 밖의 `decided_by` (`operator` 또는 권한 에이전트 이름) 는 `record` 모드가 통과시키고 있는 회수다 (아래 경고). 신원을 모르는 호출
    (`... identity refused`) 과 레지스트리에 닿지 못한 호출 (`... undecidable`, `ACC_002`) 은 두 모드 모두
    거부하므로 이 목록에 들지 않는다.
 3. **정당한 것을 선언한다.** `egress` 대상은 에이전트 매니페스트의 `runtime.egress` 에 호스트를 더하고 그
@@ -186,8 +187,14 @@ provider 이름 (`jev`) 에 대한 `decision` 이고, 선언은 매니페스트�
 트래픽이 거부되면 `AAESTRO_EGRESS_MODE=record` 로 다시 두고 프록시를 다시 띄운다 — 호출은 다시 통과하고
 거부는 계속 기록된다 — 그리고 2 단계로 돌아가 빠진 선언을 찾는다. `AccessGrantRefusalsSpike` 를 계기로
 삼지 않는다: 그 알림은 이그레스 거부가 아니라 거절된 *부여* (`aaestro_access_grants_total{op="refuse"}`) 를
-센다 ([incident-response.md](incident-response.md#accessgrantrefusalsspike)). `record` 는 레지스트리로 한
-회수를 약하게 하지는 않지만 프록시가 막지 않을 뿐이므로, 상시 상태가 아니라 짧은 진단 구간으로만 쓴다.
+센다 ([incident-response.md](incident-response.md#accessgrantrefusalsspike)).
+
+**`record` 모드는 회수한 트래픽도 통과시킨다.** `record` 모드의 프록시는 신원이 확인된 에이전트의 거부를
+무엇이 내렸든 모두 통과시킨다 — 운영자가 회수한 목적지 · MCP 도구 · provider (위의 긴급 회수) 도 프록시가
+`record` 인 동안 다시 닿는다. 회수 기록은 레지스트리에 그대로 남고, 프록시가 `enforce` 로 돌아가면 다시
+적용된다. `record` 로 바꾸기 전에 `GET /v1/access/agents/{name}` → `rules` 에서 살아 있는 회수를 확인하고,
+반드시 막혀 있어야 하는 회수가 있으면 해당 에이전트를 대신 멈춘다 (`docker stop` 또는 배포 해체). `record` 는
+상시 상태가 아니라 짧은 진단 구간으로만 쓴다.
 
 ## 권한을 넓힐 때
 
