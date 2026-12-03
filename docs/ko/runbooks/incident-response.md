@@ -107,7 +107,7 @@ runtime 이 에이전트를 재시작하며, 그 재시작은 센다 (끝은 `ga
 2. Docker 가 포기하면 그 에이전트의 서버는 사라진다. tool 호출은 `MCP_004` 로 실패하고, 재연결을
    다 쓰면 health 컴포넌트 `mcp:<server>` 가 `unhealthy` 다 (`optional: true` 서버는 대신
    `optional server unavailable` 의 `degraded` 로 보이고, 에이전트는 그것 때문에 재시작되지 않는다).
-3. 원인을 고치고 (`docker logs <container>`) 에이전트를 재배포한다 — 사이드카가 교체된다.
+3. 원인을 고치고 (`docker logs <container>`) 배포를 해체하고 다시 배포한다 — 사이드카는 배포마다 따로라 새 배포가 자기 것을 세운다 (컨테이너의 `aaestro.deployment` 라벨이 소유 배포를 알려 준다).
 
 ### AgentFailed
 

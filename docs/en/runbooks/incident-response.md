@@ -111,7 +111,7 @@ sidecar only degrades the agent and triggers neither.
    reconnect attempts are exhausted the health component `mcp:<server>` is `unhealthy` (an
    `optional: true` server is reported `degraded` with `optional server unavailable` instead, so the
    agent is not restarted for it).
-3. Fix the cause (`docker logs <container>`), then redeploy the agent — the sidecar is replaced.
+3. Fix the cause (`docker logs <container>`), then tear the deployment down and deploy it again — sidecars are per deployment, so the new deployment starts its own (the container's `aaestro.deployment` label tells which deployment owns it).
 
 ### AgentFailed
 

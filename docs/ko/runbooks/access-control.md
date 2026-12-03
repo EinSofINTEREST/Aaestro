@@ -75,7 +75,7 @@
    다시 붙는다. 끊긴 동안 레지스트리 버전이 움직였다면(장애 중에 한 회수) 캐시를 버리고, 그 회수가
    다음 요청부터 적용된다.
 2. 회수를 기다릴 수 없으면 control plane 없이 해당 에이전트를 멈춘다:
-   `docker stop aaestro-<agent>-<replica>`. control plane 이 돌아오면 배포를 해체해 기록을 맞춘다.
+   `docker stop aaestro-<deployment>-<agent>-<replica>` (`docker ps --filter label=aaestro.agent=<agent>` 가 모든 배포의 모든 레플리카를 보여 준다 — 영향받는 배포의 레플리카를 전부 멈춘다). control plane 이 돌아오면 배포를 해체해 기록을 맞춘다.
 3. 레지스트리가 답하면서 강제 지점을 **거절**하는 경우(강제 지점 토큰이 틀림)는 장애가 아니다: 그
    강제 지점은 캐시를 버리고 모두 거부한다. 토큰을 고친다 — 알림은 [AccessRegistryRejected](incident-response.md#accessregistryrejected).
 
