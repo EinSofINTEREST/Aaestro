@@ -638,11 +638,18 @@ another deployment is left alone; one without the label (started before it exist
 only if no other live deployment declares that agent. A container whose labels cannot be read is
 not removed either: the deployment stays `lost` and the next teardown looks again. The MCP sidecars
 and the sidecar network belong to the deployment too: a teardown (and a rolled-back start) that
-cannot remove a sidecar, cannot list the sidecars, or cannot read a sidecar's label leaves the
-deployment `lost` rather than `stopped`, and tearing it down again looks again. A sidecar from before
+cannot remove a sidecar or this deployment's sidecar network, cannot list the sidecars, or cannot
+read a sidecar's label (a label-less old sidecar whose owner cannot be checked is not removed) leaves the
+deployment `lost` rather than `stopped`, and tearing it down again looks again. A leftover sidecar
+keeps counting toward the host and group quota until it is removed, even after every replica has
+stopped and while the deployment is `lost`: the launcher reserves its share per (deployment, agent), the
+larger of the limit read at reattach and the declared share. The reservation lives in memory only, so
+after a control plane restart a sidecar left behind by a `lost` deployment is no longer counted (an
+accepted limit). A sidecar from before
 deployment ids (`aaestro-<agent>--mcp-<server>`) is removed, with its network, only if its label
 names this deployment, or it has no label and this deployment is the only live one that declares the
-agent.
+agent. Failing to remove that old shared network is not counted as a leftover: the next teardown would
+not come back for it.
 
 ### Declared volumes
 
@@ -1864,7 +1871,8 @@ answer (see [`POST /v1/access/identities`](#post-v1accessidentities--enforcement
 - **Plain http, private addresses only.** A sidecar carries no credential (`auth` is rejected for
   sidecars), so the proxy calls it over `http`, and only at an address that resolves privately.
 - **Teardown and upgrade.** A teardown removes the deployment's sidecars and network. One it cannot
-  remove, list or read the label of is left, and the deployment becomes `lost` (a rolled-back start
+  remove, list or read the label of (or the deployment's own network it cannot remove) is left, and the
+  deployment becomes `lost` (a rolled-back start
   does the same); tear it down again. Sidecars started before deployment ids carry the old names
   (`aaestro-<agent>--mcp-<server>`); see the [upgrade runbook](runbooks/recovery.md#upgrading-to-per-deployment-names).
 - **Restarts.** Docker restarts a sidecar that exits with an error, up to five times. After a control
