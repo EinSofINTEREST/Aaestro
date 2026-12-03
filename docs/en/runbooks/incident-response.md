@@ -96,9 +96,13 @@ More than five restarts in ten minutes.
 **Sidecars are not counted.** An MCP sidecar (`transport` with a `sidecar:` block) is restarted by
 Docker, not by the runtime: `on-failure` with at most five retries (`SIDECAR_RESTART`). Docker's
 count has no time window and is only reset when the container is recreated, unlike the agent's
-five-in-ten-minutes ceiling. The runtime does not count these restarts, so
-`aaestro_container_restarts_total` covers agent containers only and neither `ContainerRestartLoop`
-nor `AgentFailed` fires for a sidecar crash loop.
+five-in-ten-minutes ceiling. The runtime does not count these restarts:
+`aaestro_container_restarts_total` covers agent containers only, so Docker's sidecar retries never
+raise `ContainerRestartLoop` or `AgentFailed` by themselves. A **required** sidecar can still cause
+both indirectly — once the agent's reconnects are exhausted its health turns `unhealthy`, the
+runtime restarts the agent, and those agent restarts are counted (ending in `gave_up`). When an agent
+restart loop shows `mcp:<server>` unhealthy, check its sidecar before the agent. An `optional: true`
+sidecar only degrades the agent and triggers neither.
 
 1. Look for it directly: `docker ps -a --filter label=aaestro.role=mcp-sidecar --filter label=aaestro.agent=<agent>`,
    then `docker inspect -f '{{.RestartCount}} {{.State.Status}}' <container>`. `RestartCount` near 5
