@@ -11,9 +11,15 @@ import structlog
 from prometheus_client import generate_latest
 
 from aaestro.core.errors import AaestroError
-from aaestro.egress.__main__ import decision_upstreams, provider_upstreams, settings
+from aaestro.egress.__main__ import (
+    decision_upstreams,
+    provider_app,
+    provider_upstreams,
+    settings,
+)
 from aaestro.egress.providers import (
     ANTHROPIC_ENDPOINTS,
+    ANTHROPIC_REQUEST_HEADERS,
     DEFAULT_KEY_COOLDOWN_S,
     MAX_KEY_COOLDOWN_S,
     Upstream,
@@ -45,10 +51,12 @@ class Provider:
         self.statuses = statuses
         self.retry_after = retry_after
         self.seen: list[tuple[str, bytes]] = []
+        self.headers: list[dict[str, str]] = []
 
     def handle(self, request: httpx.Request) -> httpx.Response:
         key = request.headers["x-api-key"]
         self.seen.append((key, request.content))
+        self.headers.append(dict(request.headers))
         status = self.statuses.get(key, 200)
         if status == 200:
             return httpx.Response(200, stream=httpx.ByteStream(b'{"ok": true}'))
@@ -75,6 +83,7 @@ def proxy(provider: Provider, clock: Clock, *, keys=(FIRST, SECOND), metrics=Non
         target="anthropic",
         api_keys=keys,
         endpoints=ANTHROPIC_ENDPOINTS,
+        request_headers=ANTHROPIC_REQUEST_HEADERS,
     )
     app = create_provider_app(
         registry,
@@ -90,7 +99,7 @@ async def call(client: httpx.AsyncClient, text: str = "hello") -> httpx.Response
     return await client.post(
         "/anthropic/v1/messages",
         json={"messages": [text]},
-        headers={"x-api-key": "cred-researcher"},
+        headers={"x-api-key": "cred-researcher", "anthropic-version": "2023-06-01"},
     )
 
 
@@ -117,6 +126,19 @@ async def test_a_429_on_the_first_key_resends_the_same_body_with_the_second():
     [warning] = [e for e in logs if e["log_level"] == "warning"]
     assert (warning["key_id"], warning["next_key_id"]) == (key_id(FIRST), key_id(SECOND))
     assert_no_key(json.dumps(logs))
+
+
+async def test_the_resend_carries_the_same_passed_headers_and_only_the_key_changes():
+    provider = Provider({FIRST: 429})
+    async with proxy(provider, Clock()) as client:
+        await call(client)
+
+    before, after = provider.headers
+    assert (before["x-api-key"], after["x-api-key"]) == (FIRST, SECOND)
+    assert before["anthropic-version"] == "2023-06-01"
+    assert {k: v for k, v in before.items() if k != "x-api-key"} == {
+        k: v for k, v in after.items() if k != "x-api-key"
+    }
 
 
 async def test_a_cooling_key_is_skipped_until_its_retry_after_passes():
@@ -275,3 +297,62 @@ async def test_a_decision_provider_rotates_its_keys_too():
     assert response.status_code == 200 and seen == [FIRST, SECOND]
     exposed = generate_latest(metrics.registry).decode()
     assert 'aaestro_egress_key_cooldown{provider="decision:jev"} 1.0' in exposed
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"AAESTRO_EGRESS_DECISION_KEYS_JVE": SECOND},  # 선언되지 않은 provider 의 풀 (오타)
+        {"AAESTRO_EGRESS_DECISION_KEY_JVE": SECOND},
+    ],
+)
+def test_a_decision_key_for_an_undeclared_provider_refuses_to_start(extra):
+    environ = {
+        **REGISTRY_ENV,
+        "AAESTRO_EGRESS_DECISION_PROVIDERS": json.dumps(
+            {"jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", "locales": ["en"]}}
+        ),
+        "AAESTRO_EGRESS_DECISION_KEY_JEV": FIRST,
+        **extra,
+    }
+    with pytest.raises(AaestroError) as caught:
+        settings(environ)
+    assert caught.value.code == "CFG_001"
+    assert caught.value.details["settings"] == list(extra)
+    assert_no_key(str(caught.value), json.dumps(caught.value.details))
+
+
+def test_a_decision_key_without_any_declared_provider_refuses_to_start():
+    with pytest.raises(AaestroError) as caught:
+        settings({**REGISTRY_ENV, "AAESTRO_EGRESS_DECISION_KEYS_JEV": FIRST})
+    assert caught.value.details["settings"] == ["AAESTRO_EGRESS_DECISION_KEYS_JEV"]
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"ANTHROPIC_API_KEY": "", "ANTHROPIC_API_KEYS": f"{FIRST},{SECOND}"},
+        {
+            "AAESTRO_EGRESS_DECISION_PROVIDERS": json.dumps(
+                {"jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", "locales": ["en"]}}
+            ),
+            "AAESTRO_EGRESS_DECISION_KEY_JEV": "",
+            "AAESTRO_EGRESS_DECISION_KEYS_JEV": f"{FIRST},{SECOND}",
+        },
+    ],
+)
+def test_an_empty_single_key_beside_a_key_list_still_refuses_to_start(extra):
+    with pytest.raises(AaestroError) as caught:
+        settings({**REGISTRY_ENV, **extra})
+    assert caught.value.message == "set either the single provider key or the key list, not both"
+
+
+def test_the_served_provider_app_exposes_the_cooldown_gauge():
+    """기동 경로 (``run`` 이 쓰는 조립) 가 metrics 를 넘긴다 — 게이지가 provider 마다 보인다."""
+    metrics = Metrics()
+    config = settings({**REGISTRY_ENV, "ANTHROPIC_API_KEYS": f"{FIRST},{SECOND}"})
+
+    provider_app(config, Registry(), metrics=metrics)
+
+    exposed = generate_latest(metrics.registry).decode()
+    assert 'aaestro_egress_key_cooldown{provider="anthropic"} 0.0' in exposed

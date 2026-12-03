@@ -11,7 +11,7 @@ import asyncio
 import hashlib
 import json
 import os
-from collections.abc import Awaitable, Collection, Mapping
+from collections.abc import Awaitable, Collection, Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -210,6 +210,7 @@ def _decision_providers(
     """
     raw = environ.get(DECISION_PROVIDERS_ENV, "").strip()
     if not raw:
+        _refuse_stray_decision_keys(environ, ())
         return {}
     from pydantic import ValidationError
 
@@ -221,6 +222,7 @@ def _decision_providers(
         # 메시지가 받은 값 (URL) 을 되비출 수 있다 — 위치만 남기고 체인을 끊는다
         raise _config("decision providers setting is not a valid providers mapping",
                       [DECISION_PROVIDERS_ENV]) from None  # fmt: skip
+    _refuse_stray_decision_keys(environ, declared)
     resolved: dict[str, tuple[Any, tuple[str, ...]]] = {}
     for name, provider in declared.items():
         key_env = decision_key_env(name)
@@ -238,6 +240,19 @@ def _decision_providers(
             )
         resolved[name] = (provider, keys)
     return resolved
+
+
+def _refuse_stray_decision_keys(environ: Mapping[str, str], declared: Iterable[str]) -> None:
+    """선언되지 않은 provider 의 결정 키 env 는 기동하지 않는다 — 오타 (``…_KEYS_JVE``) 가 조용히
+    빠지면 풀이 줄어든 채 뜬다. 이름만 싣는다 (값은 비밀, 이름은 아니다)."""
+    known = {env for name in declared for env in (decision_key_env(name), decision_keys_env(name))}
+    stray = sorted(
+        env
+        for env in environ
+        if env.startswith((DECISION_KEY_ENV_PREFIX, DECISION_KEYS_ENV_PREFIX)) and env not in known
+    )
+    if stray:
+        raise _config("decision provider key set for an undeclared provider", stray)
 
 
 def decision_key_env(provider: str) -> str:
@@ -266,7 +281,7 @@ def _keys(environ: Mapping[str, str], single: str, plural: str) -> tuple[str, ..
     raw = environ.get(plural)
     if raw is None:
         return (key,) if key else ()
-    if key:
+    if single in environ:  # 빈 단수도 "함께 둔 것" 이다 — 값이 아니라 존재로 본다
         raise _config("set either the single provider key or the key list, not both",
                       [single, plural])  # fmt: skip
     keys = tuple(entry.strip() for entry in raw.split(","))
@@ -353,11 +368,24 @@ def main() -> None:
     asyncio.run(run(config, metrics=metrics))
 
 
+def provider_app(config: Mapping[str, Any], access: Any, *, metrics: Metrics | None) -> Any:
+    """The provider listener's app as ``run`` serves it — upstreams, MCP routers, metrics."""
+    from aaestro.egress.providers import create_provider_app
+
+    return create_provider_app(
+        access,
+        provider_upstreams(config),
+        mode=config["mode"],
+        routers=_mcp_routers(config, access),
+        decision_upstreams=decision_upstreams(config),
+        metrics=metrics,
+    )
+
+
 async def run(config: dict[str, Any], *, metrics: Metrics | None = None) -> None:
     """Serve both listeners and follow the registry's change feed until cancelled."""
     from aaestro.access.client import AccessClient
     from aaestro.egress.connect import ConnectProxy
-    from aaestro.egress.providers import create_provider_app
 
     access = AccessClient(
         base_url=config["access_url"],
@@ -372,14 +400,7 @@ async def run(config: dict[str, Any], *, metrics: Metrics | None = None) -> None
     connect = await asyncio.start_server(proxy.handle, "0.0.0.0", config["connect_port"])  # noqa: S104
     provider = uvicorn.Server(
         uvicorn.Config(
-            create_provider_app(
-                access,
-                upstreams,
-                mode=config["mode"],
-                routers=_mcp_routers(config, access),
-                decision_upstreams=decision_upstreams(config),
-                metrics=metrics,
-            ),
+            provider_app(config, access, metrics=metrics),
             host="0.0.0.0",  # noqa: S104
             port=config["provider_port"],
             log_config=None,
