@@ -181,3 +181,4 @@ Client → Control Plane → Orchestrator (StateGraph)
 | Memory & index | SQLite + sqlite-vec/FTS5 (dev) → PostgreSQL + pgvector (prod) |
 | Observability | structlog, prometheus-client |
 | Quality | ruff, mypy, pytest (+ testcontainers) |
+| Images | `aaestro/runtime-common` (common dependencies + the framework wheel); `agent-base`, `egress-proxy`, `memory-service` add only their pyproject extra (`[agent]`, `[egress]`, `[memory]`) from the same wheel. The control plane installs `[control]` |

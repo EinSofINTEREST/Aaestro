@@ -6,9 +6,10 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = {text = "MIT"}
 
+# 역할별 이미지가 자기 몫만 설치하도록 나눈다 (#433) — 공통은 모든 역할 이미지 (runtime-common) 에,
+# 나머지는 extras 로. 각 역할의 몫은 진입점 import 계약 테스트 (tests/unit/*/test_import_boundary.py) 의
+# 허용 목록과 같아야 한다 (테스트가 대조한다)
 dependencies = [
-    "langgraph>=0.2.0",
-    "langchain-core>=0.3.0",
     "pydantic>=2.9.0",
     "structlog>=24.4.0",
     "prometheus-client>=0.21.0",
@@ -18,21 +19,39 @@ dependencies = [
     "httpx>=0.27.0",
     "fastapi>=0.115.0",
     "uvicorn>=0.32.0",
-    "docker>=7.1.0",
+]
+
+[project.optional-dependencies]
+# 에이전트 컨테이너 (agentd) — aaestro/agent-base
+agent = [
     "a2a-sdk>=0.2.0",
     # 2.x 부터 streamable-http 전송이 공개 시그니처로 httpx2.AsyncClient 를 받는다 — 1.x 는
     # httpx 를 받아 protocols/mcp/sdk.py 의 인증 헤더 전달이 깨진다. 메이저 경계를 고정한다
     "mcp>=2.1.0,<3",
     # 직접 import 한다 (MCP 인증 헤더를 실을 클라이언트) — 전이 의존에만 기대지 않는다
     "httpx2>=2.5.0",
-    "psycopg[binary]>=3.2.0",
     "anthropic>=0.40.0",
+]
+# 이그레스 프록시 — 공통만으로 돈다. 이미지가 같은 방식으로 설치하도록 빈 몫도 선언해 둔다
+egress = []
+memory = [
+    "psycopg[binary]>=3.2.0",
+]
+# control plane (CLI · 오케스트레이터 · runtime) — 배포 검증 · 레지스트리가 에이전트 쪽 프로토콜
+# 모듈과 memory 저장소를 같은 프로세스에서 쓰므로 둘을 함께 받는다
+control = [
+    "aaestro[agent,memory]",
+    "langgraph>=0.2.0",
+    "langchain-core>=0.3.0",
+    "docker>=7.1.0",
     "langgraph-checkpoint-postgres>=3.1.2",
     "langgraph-checkpoint-redis>=0.5.2",
 ]
 
 [dependency-groups]
 dev = [
+    # 개발 · 테스트는 모든 역할의 코드를 한 환경에서 돌린다 — extras 를 전부 받는다
+    "aaestro[control,egress]",
     "ruff>=0.8.0",
     "mypy>=1.13.0",
     "pytest>=8.3.0",

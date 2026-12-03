@@ -651,7 +651,8 @@ aaestro/
 - Exposes agents to the orchestrator as async callables
 
 **`src/aaestro/agentd/`**: In-container daemon
-- Ships inside the agent base image
+- Ships inside the agent base image (`aaestro/runtime-common` + extra `[agent]` — no control plane
+  dependencies such as LangGraph or the Docker SDK)
 - Loads manifest → initializes promptset/skillset/MCP/A2A → serves Control API
 
 **`agents/`, `modules/`, `graphs/`**: Deployable artifacts
@@ -686,7 +687,9 @@ aaestro/
 ### Runtime
 - **Isolation**: Docker Engine 24+, `docker` Python SDK
 - **Agent Control API**: FastAPI + uvicorn (컨테이너 내부)
-- **Base Image**: `python:3.12-slim` 기반 `aaestro/agent-base`
+- **Base Image**: `python:3.12-slim` 기반 `aaestro/runtime-common` (공통 의존성 + 프레임워크 휠) —
+  역할 이미지 `aaestro/agent-base` · `egress-proxy` · `memory-service` 가 그 위에서 pyproject extras
+  (`[agent]` · `[egress]` · `[memory]`) 만 더한다. control plane 은 `[control]` (#433)
 
 ### Storage
 - **Checkpoints**: In-memory (dev) → Redis 7+ / PostgreSQL 15+ (prod)

@@ -63,16 +63,18 @@ export AAESTRO_TEST_REDIS_URL=redis://127.0.0.1:16379    # RediSearch 필요 (re
 ### 이미지와 스택
 
 ```bash
-make build              # aaestro/agent-base + agent-echo 이미지
+make build              # aaestro/runtime-common + agent-base + agent-echo 이미지
 make up                 # 개발 스택 — echo 에이전트 1대, control port 18080
 make down
 make e2e-up             # E2E 스택 — fake provider, memory service, 참조 에이전트 4대
 make e2e-down
 ```
 
-두 `up` 타깃은 `aaestro/agent-base` 와 그 위 서비스를 먼저 다시 굽습니다 — `src/` 를
-고친 변경이 컨테이너까지 도달합니다. 프레임워크 코드는 base 이미지에만 들어 있어서,
-그것을 다시 굽지 않고 스택을 올리면 **옛 코드를 검증**하게 됩니다.
+두 `up` 타깃은 `aaestro/runtime-common` · `aaestro/agent-base` 와 그 위 서비스를 먼저 다시
+굽습니다 — `src/` 를 고친 변경이 컨테이너까지 도달합니다. 프레임워크 코드는 `runtime-common`
+의 휠에만 들어 있어서, 그것을 다시 굽지 않고 스택을 올리면 **옛 코드를 검증**하게 됩니다.
+역할 이미지는 자기 pyproject extra (`[agent]` · `[egress]` · `[memory]`) 만 더하고, 개발 환경은
+`uv sync` 가 모든 extra 를 설치합니다.
 
 E2E 스택이 노출하는 포트: 에이전트 control **18081-18084**, Memory Service **18090**,
 checkpoint Postgres **15433**, 에이전트 metrics **19082-19084**, A2A **19102-19104**.

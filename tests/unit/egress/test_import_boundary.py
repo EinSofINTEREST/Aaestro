@@ -48,6 +48,8 @@ ALLOWED_DEPENDENCIES = {
     "fastapi": "프록시 서버",
     "uvicorn": "프록시 서버",
 }
+# 이 역할 이미지가 설치하는 pyproject extra (#433)
+EXTRA = "egress"
 FORBIDDEN = (*FORBIDDEN_INTERNAL, *modules_of(FORBIDDEN_DEPENDENCIES))
 
 MCP_PATH = """
@@ -67,7 +69,7 @@ assert _mcp_routers(config, object())
 
 
 def test_every_runtime_dependency_is_classified() -> None:
-    assert_dependencies_classified(FORBIDDEN_DEPENDENCIES, ALLOWED_DEPENDENCIES)
+    assert_dependencies_classified(FORBIDDEN_DEPENDENCIES, ALLOWED_DEPENDENCIES, extra=EXTRA)
 
 
 def _run(body: str) -> None:

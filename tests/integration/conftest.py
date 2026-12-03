@@ -13,7 +13,10 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = REPO_ROOT / "deployments" / "docker"
+COMMON_IMAGE = "aaestro/runtime-common:0.1.0"
 BASE_IMAGE = "aaestro/agent-base:0.1.0"
+EGRESS_IMAGE = "aaestro/egress-proxy:0.1.0"
+MEMORY_IMAGE = "aaestro/memory-service:0.1.0"
 ECHO_IMAGE = "aaestro/agent-echo:0.1.0"
 BUILD_TIMEOUT_S = 900
 
@@ -44,10 +47,31 @@ def build_image(tag: str, dockerfile: str, *extra: str) -> None:
 
 
 @pytest.fixture(scope="session")
-def base_image() -> str:
+def common_image() -> str:
+    """역할 이미지 셋의 공통 바탕 (#433) — 로컬에 없으면 Docker 가 pull 을 시도해 죽는다."""
+    build_image(COMMON_IMAGE, "runtime-common.Dockerfile")
+    return COMMON_IMAGE
+
+
+@pytest.fixture(scope="session")
+def base_image(common_image: str) -> str:
     """지금 소스로 base 를 굽는다 — 옛 이미지면 고치기 전 agentd 를 검증하게 된다."""
     build_image(BASE_IMAGE, "agent-base.Dockerfile")
     return BASE_IMAGE
+
+
+@pytest.fixture(scope="session")
+def egress_image(common_image: str) -> str:
+    """이그레스 프록시 이미지 — runtime-common 위에 굽는다."""
+    build_image(EGRESS_IMAGE, "egress-proxy.Dockerfile")
+    return EGRESS_IMAGE
+
+
+@pytest.fixture(scope="session")
+def memory_image(common_image: str) -> str:
+    """Memory Service 이미지 — runtime-common 위에 굽는다."""
+    build_image(MEMORY_IMAGE, "memory-service.Dockerfile")
+    return MEMORY_IMAGE
 
 
 @pytest.fixture(scope="session")

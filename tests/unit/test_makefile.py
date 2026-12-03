@@ -70,3 +70,12 @@ def test_a_stack_target_rebuilds_its_own_services(name: str):
     up_lines = [line for line in recipe if "docker compose" in line and " up" in line]
 
     assert all("--build" in line for line in up_lines), f"{name} 의 up 에 --build 가 없다"
+
+
+def test_the_base_target_builds_runtime_common_before_agent_base():
+    """#433 — agent-base 는 runtime-common 을 `FROM` 한다. 순서가 바뀌면 옛 바탕 위에 굽는다."""
+    _, recipe = targets()[BASE_TARGET]
+    built = " ".join(recipe)
+
+    assert "runtime-common.Dockerfile" in built, f"{BASE_TARGET} 가 runtime-common 을 굽지 않는다"
+    assert built.index("runtime-common.Dockerfile") < built.index("agent-base.Dockerfile")

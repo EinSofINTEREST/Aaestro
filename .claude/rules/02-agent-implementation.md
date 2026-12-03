@@ -246,6 +246,11 @@ spec:
 
 2. **Base Image**
    - 모든 에이전트는 `aaestro/agent-base` 에서 시작 (agentd 포함)
+   - `aaestro/agent-base` = `aaestro/runtime-common` + pyproject extra `[agent]` (a2a-sdk · mcp ·
+     httpx2 · anthropic) 다. runtime-common 은 공통 의존성과 프레임워크 휠만 담고, egress-proxy
+     (`[egress]`) · memory-service (`[memory]`) 도 그 위에서 **같은 휠** 로 자기 extra 만 더한다 —
+     control plane 의존 (langgraph · docker · checkpoint 백엔드, `[control]`) 은 어느 역할 이미지에도
+     없다 (#433). 역할별 몫은 진입점 import 계약 테스트 (06) 의 허용 목록과 같아야 한다
    - 커스텀 의존성은 에이전트별 **빌드 재료**의 `Dockerfile` 에서 base 를 확장
      (재료는 스토어에 둔다 — 아래 Registering Agents)
    - 이미지 태그는 semver — `latest` 태그로 배포 금지

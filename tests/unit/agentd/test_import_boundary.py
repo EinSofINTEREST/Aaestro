@@ -66,11 +66,13 @@ ALLOWED_DEPENDENCIES = {
     "mcp": "MCP 클라이언트",
     "anthropic": "모델 어댑터",
 }
+# 이 역할 이미지가 설치하는 pyproject extra (#433)
+EXTRA = "agent"
 FORBIDDEN = (*FORBIDDEN_INTERNAL, *modules_of(FORBIDDEN_DEPENDENCIES))
 
 
 def test_every_runtime_dependency_is_classified() -> None:
-    assert_dependencies_classified(FORBIDDEN_DEPENDENCIES, ALLOWED_DEPENDENCIES)
+    assert_dependencies_classified(FORBIDDEN_DEPENDENCIES, ALLOWED_DEPENDENCIES, extra=EXTRA)
 
 
 def _run(body: str) -> None:

@@ -3,11 +3,13 @@
 # **모델 API 키를 비롯한 외부 자격증명은 이 컨테이너만 갖는다.** 에이전트는 신원만 내밀고,
 # 프록시가 요청마다 레지스트리 판정을 받아 목적지로 보내거나 막는다. 도구를 실행하지 않는다.
 #
-# base 를 재사용한다 — 프레임워크 코드가 이미 들어 있고, 갈라두면 agentd 와 프록시가
-# 서로 다른 판정 클라이언트를 실행하게 된다
+# runtime-common 의 같은 휠을 쓴다 — 갈라두면 agentd 와 프록시가 서로 다른 판정 클라이언트를
+# 실행하게 된다. 에이전트 몫 (a2a · mcp · 모델 SDK) 은 싣지 않는다 (#433)
 ARG BASE_TAG=0.1.0
-FROM aaestro/agent-base:${BASE_TAG}
+FROM aaestro/runtime-common:${BASE_TAG}
 
+USER root
+RUN pip install "$(ls /wheels/aaestro-*.whl)[egress]"
 USER 1000:1000
 
 # 8080: CONNECT 터널 / 8081: provider 종단

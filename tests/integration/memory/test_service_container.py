@@ -22,7 +22,6 @@ from tests.e2e.test_stack import docker, requires_docker
 pytestmark = pytest.mark.integration
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-IMAGE = "aaestro/memory-service:0.1.0"
 CONTAINER = "aaestro-memory-itest"
 PORT = 18093
 
@@ -40,23 +39,12 @@ def status_of(path: str, *, token: str | None = None) -> int:
 
 
 @pytest.fixture(scope="module")
-def service(base_image: str):
-    """이미지를 빌드해 띄운다 — finalizer 가 반드시 정리한다.
+def service(memory_image: str):
+    """세션 fixture 가 구운 이미지를 띄운다 — finalizer 가 반드시 정리한다.
 
-    base 는 세션 fixture 가 **먼저** 굽는다: memory-service 는 `FROM aaestro/agent-base` 인데
-    그 이미지는 공개 레지스트리에 없다 — 로컬에 없으면 Docker 가 pull 을
-    시도해 `pull access denied` 로 죽는다. 개발 기계에는 이미 있어서 드러나지
-    않고, CI 에서만 실패한다.
+    이미지는 세션 fixture 가 runtime-common 을 **먼저** 구운 뒤에 굽는다: 그 바탕은 공개
+    레지스트리에 없어 로컬에 없으면 Docker 가 pull 을 시도해 `pull access denied` 로 죽는다.
     """
-    docker(
-        "build",
-        "-f",
-        str(REPO_ROOT / "deployments/docker/memory-service.Dockerfile"),
-        "-t",
-        IMAGE,
-        str(REPO_ROOT),
-        timeout=900,
-    )
     docker("rm", "-f", CONTAINER, check=False)
     docker(
         "run",
@@ -71,7 +59,7 @@ def service(base_image: str):
         # 그래프 선언을 빈 tmpfs 로 가려 run scope 없는 트리로 띄운다 (compose.e2e.yaml 과 같다)
         "--tmpfs",
         "/repo/graphs:size=1m",
-        IMAGE,
+        memory_image,
     )
     try:
         deadline = time.monotonic() + 90

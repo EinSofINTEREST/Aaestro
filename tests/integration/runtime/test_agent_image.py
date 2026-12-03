@@ -192,3 +192,56 @@ def test_stopped_container_stops_serving(echo_container: tuple[str, int]) -> Non
 
     with pytest.raises((urllib.error.URLError, OSError)):
         request_json(port, "/v1/health")
+
+
+def import_in(image: str, module: str) -> subprocess.CompletedProcess[str]:
+    """이미지 안의 깨끗한 인터프리터에서 ``module`` 을 import 한다."""
+    return subprocess.run(  # noqa: S603
+        ["docker", "run", "--rm", "--entrypoint", "python", image, "-c", f"import {module}"],  # noqa: S607
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+
+
+# 역할 이미지는 자기 extras 만 싣는다 (#433) — control plane 의존 · 에이전트 몫이 새면 실패한다
+ABSENT = [
+    ("base_image", "langgraph"),
+    ("base_image", "docker"),
+    *(
+        (image, module)
+        for image in ("egress_image", "memory_image")
+        for module in ("a2a", "mcp", "anthropic")
+    ),
+]
+# 대조군 — 인터프리터 자체가 깨져서 import 가 실패한 것을 "없음" 으로 읽지 않게
+PRESENT = [
+    ("base_image", "a2a"),
+    ("base_image", "mcp"),
+    ("base_image", "anthropic"),
+    ("egress_image", "aaestro.egress.__main__"),
+    ("memory_image", "aaestro.memory.__main__"),
+    ("memory_image", "psycopg"),
+]
+
+
+@requires_docker
+@pytest.mark.parametrize(("fixture", "module"), ABSENT)
+def test_role_image_does_not_carry_other_roles_dependencies(
+    request: pytest.FixtureRequest, fixture: str, module: str
+) -> None:
+    result = import_in(request.getfixturevalue(fixture), module)
+
+    assert result.returncode != 0
+    assert f"ModuleNotFoundError: No module named '{module}'" in result.stderr, result.stderr
+
+
+@requires_docker
+@pytest.mark.parametrize(("fixture", "module"), PRESENT)
+def test_role_image_carries_its_own_dependencies(
+    request: pytest.FixtureRequest, fixture: str, module: str
+) -> None:
+    result = import_in(request.getfixturevalue(fixture), module)
+
+    assert result.returncode == 0, result.stderr

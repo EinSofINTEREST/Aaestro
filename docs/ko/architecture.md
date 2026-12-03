@@ -173,3 +173,4 @@ Client → Control Plane → Orchestrator (StateGraph)
 | 메모리 & 인덱스 | SQLite + sqlite-vec/FTS5 (dev) → PostgreSQL + pgvector (prod) |
 | 관측 | structlog, prometheus-client |
 | 품질 | ruff, mypy, pytest (+ testcontainers) |
+| 이미지 | `aaestro/runtime-common` (공통 의존성 + 프레임워크 휠) 위에 `agent-base` · `egress-proxy` · `memory-service` 가 같은 휠로 자기 pyproject extra (`[agent]` · `[egress]` · `[memory]`) 만 더한다. control plane 은 `[control]` 을 설치한다 |
