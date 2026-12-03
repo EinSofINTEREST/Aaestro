@@ -3048,11 +3048,11 @@ def test_the_provider_key_pools_never_reach_the_container_through_the_allowlist(
     manager.secrets_env = dict(pools)
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
-    plain = manager._env_for(manifest, provision)  # noqa: SLF001
+    plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
     manager.egress = EgressEndpoints(
         connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
     )
-    proxied = manager._env_for(manifest, provision)  # noqa: SLF001
+    proxied = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
 
     assert plain["ANTHROPIC_API_KEYS"] == "sk-a1,sk-a2", "프록시가 없으면 allowlist 대로 붙는다"
     assert not set(pools) & set(proxied)
