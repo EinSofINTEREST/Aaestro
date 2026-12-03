@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import pytest
+import structlog.testing
 
 from aaestro.config import MemoryConfig
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -14,8 +15,8 @@ from aaestro.memory.backend import create_store
 from aaestro.memory.store import SqliteMemoryStore
 
 
-def test_sqlite_backend_builds_a_sqlite_store():
-    store = create_store(MemoryConfig())
+def test_sqlite_backend_builds_a_sqlite_store(tmp_path):
+    store = create_store(MemoryConfig(path=str(tmp_path / "memory.db")))
 
     try:
         assert isinstance(store, SqliteMemoryStore)
@@ -52,3 +53,34 @@ def test_unreachable_postgres_surfaces_as_a_config_error():
 
     assert exc_info.value.category is ErrorCategory.CONFIG
     assert exc_info.value.code == ErrorCode.CFG_001
+
+
+def test_default_path_is_a_file_not_in_memory():
+    """기본값이 :memory: 면 기본 설정으로 띄운 서비스가 재시작마다 기억을 잃는다 (#329)."""
+    assert MemoryConfig().path != ":memory:"
+
+
+def test_sqlite_backend_creates_the_missing_parent_directory(tmp_path):
+    db = tmp_path / "var" / "nested" / "memory.db"
+
+    store = create_store(MemoryConfig(path=str(db)))
+    try:
+        assert db.exists()
+    finally:
+        store.close()
+
+
+def test_explicit_in_memory_path_warns_on_startup():
+    with structlog.testing.capture_logs() as logs:
+        store = create_store(MemoryConfig(path=":memory:"))
+    store.close()
+
+    assert [e["log_level"] for e in logs if "in-memory" in e["event"]] == ["warning"]
+
+
+def test_file_path_does_not_warn(tmp_path):
+    with structlog.testing.capture_logs() as logs:
+        store = create_store(MemoryConfig(path=str(tmp_path / "m.db")))
+    store.close()
+
+    assert not [e for e in logs if e["log_level"] == "warning"]

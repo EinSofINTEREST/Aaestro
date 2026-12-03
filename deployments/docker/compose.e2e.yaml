@@ -61,6 +61,9 @@ services:
       # 토큰은 기동하며 발급된다 — 공유 볼륨으로 에이전트에 전달한다.
       # 정적 env 로는 순서가 맞지 않는다 (서비스가 뜨기 전에 값이 없다)
       AAESTRO_MEMORY_TOKENS_PATH: /tokens/memory.json
+      # e2e 는 기억 영속을 보지 않고 루트가 read_only 라 기본 파일 경로에 쓸 수 없다 (#329).
+      # 값은 YAML 로 읽혀 따옴표가 필요하다
+      AAESTRO_MEMORY__PATH: '":memory:"'
     ports:
       - "18090:8090"
     volumes:

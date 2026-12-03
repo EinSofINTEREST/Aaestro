@@ -521,7 +521,8 @@ class MemoryConfig(BaseModel):
     index_lag_target_s: float = Field(default=5.0, gt=0)
     # sqlite 는 파일 경로, postgres 는 DSN. DSN 은 자격증명을 담으므로 설정
     # 파일이 아니라 AAESTRO_MEMORY__DSN 으로 주입한다 (01 Configuration Strategy)
-    path: str = ":memory:"
+    # 기본은 파일 — in-memory 는 재시작에 기억이 사라지므로 명시했을 때만 (기동 WARN)
+    path: str = "./var/memory.db"
     dsn: str = ""
 
 

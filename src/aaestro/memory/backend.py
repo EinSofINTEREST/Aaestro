@@ -6,14 +6,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
+import structlog
+
+from aaestro.config import MEMORY_DB
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.memory.store import SqliteMemoryStore
 
 if TYPE_CHECKING:
     from aaestro.config import MemoryConfig
     from aaestro.memory.store import MemoryStore
+
+log = structlog.get_logger(__name__)
 
 
 def create_store(config: MemoryConfig) -> MemoryStore:
@@ -31,6 +37,11 @@ def create_store(config: MemoryConfig) -> MemoryStore:
         AaestroError: CONFIG/``CFG_001`` if the backend cannot be built.
     """
     if config.backend == "sqlite":
+        if config.path == MEMORY_DB:
+            log.warning("memory store is in-memory, entries are lost on restart")
+        else:
+            # sqlite 는 디렉토리를 만들지 않는다
+            Path(config.path).parent.mkdir(parents=True, exist_ok=True)
         return SqliteMemoryStore(path=config.path)
 
     # DSN 은 자격증명을 담으므로 설정 파일이 아니라 AAESTRO_MEMORY__DSN 으로
