@@ -215,8 +215,9 @@ async def test_a_replica_being_replaced_reads_absent_then_starting(api, manager)
 
 
 async def test_a_failed_replica_degrades_still_holds_its_agent_and_is_torn_down(
-    api, manager, docker
+    api, manager, docker, workspace
 ):
+    shared.add_sidecar(workspace)  # 이름 점유는 사이드카를 선언한 에이전트에만 남는다 (#476)
     record = await manager.deploy("two")
     lifecycle(manager, "alpha").transition(AgentState.UNHEALTHY)
     lifecycle(manager, "alpha").transition(AgentState.FAILED)  # plan_restart 가 포기한 자리

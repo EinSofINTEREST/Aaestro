@@ -334,6 +334,18 @@ def with_sized_sidecar(workspace: Path, cpu: str, *more: tuple[str, str, str]) -
     write(workspace / "agents" / "alpha" / "manifest.yaml", doc)
 
 
+def add_sidecar(workspace: Path, name: str = "alpha") -> None:
+    """사이드카를 선언한 에이전트만 이름을 쥔다 (#476) — 그 점유를 시험하는 테스트가 쓴다."""
+    path = workspace / "agents" / name / "manifest.yaml"
+    doc = yaml.safe_load(path.read_text("utf-8"))
+    doc["spec"]["mcp"] = {
+        "servers": [
+            {"name": "search", "transport": "streamable-http", "sidecar": {"image": "mcp/s:0.3.0"}}
+        ]
+    }
+    write(path, doc)
+
+
 def sized_memory(workspace: Path, name: str, memory: str) -> None:
     """메모리만 바꾼 에이전트 선언."""
     doc = agent_doc(name)
@@ -1791,52 +1803,6 @@ async def test_a_rolled_back_start_still_settling_keeps_its_port_until_the_clean
         assert port_of(ports, "alpha") is None, "정리가 끝났는데 포트를 놓지 않았다"
     await manager.launcher.stop_all()
     assert port_of(ports, "alpha") is None
-
-
-async def test_a_redeploy_while_a_rolled_back_start_settles_is_refused(workspace, healthy):
-    """정리 중인 기동을 남긴 배포는 LOST 로 남고 같은 에이전트의 새 배포는 RT_010 이다 — 새 배포가
-    같은 키의 포트를 다시 잡으면 정리가 끝나며 그 포트를 놓아 다른 에이전트가 받는다 (#686)."""
-    wired_workspace(workspace)
-    docker = HeldClient("create")
-    manager = wired_manager(workspace, docker)  # type: ignore[arg-type]
-    manager.launcher.engine.cancel_wait_s = 0.01
-    ports = manager.launcher.ports
-    assert ports is not None
-    deploying = asyncio.create_task(manager.deploy("wired"))
-    try:
-        await until(lambda: len(docker.held) >= 1)
-        deploying.cancel()
-        await until(deploying.done, timeout_s=1.0)
-        [record] = manager.deployments()
-        assert record.status == DeploymentStatus.LOST, "정리 중 기동을 남긴 배포를 FAILED 로 적었다"
-        held = port_of(ports, "alpha")
-        with pytest.raises(AaestroError) as excinfo:
-            await manager.deploy("wired")
-        assert excinfo.value.code == ErrorCode.RT_010
-        assert excinfo.value.details["deployments"] == [record.deployment_id]
-        assert "tear that one down" in excinfo.value.message
-        assert port_of(ports, "alpha") == held
-        # 기록 없이도 막는다 — 정리 중인 기동은 launcher · 기록 어디에도 레플리카가 없다
-        manager.store.upsert(
-            DeploymentRecord(
-                **{**record.__dict__, "status": DeploymentStatus.FAILED}  # type: ignore[arg-type]
-            )
-        )
-        with pytest.raises(AaestroError) as excinfo:
-            await manager.deploy("wired")
-        assert excinfo.value.code == ErrorCode.RT_010, "정리 중인 기동이 있는 이름을 점유했다"
-        # 해체할 배포가 없다 — 기다리라고 말하고 이유를 싣는다
-        assert excinfo.value.details["deployments"] == []
-        assert excinfo.value.details["settling"] == ["alpha"]
-        assert "cleaned up" in excinfo.value.message
-        manager.store.upsert(record)
-    finally:
-        docker.release()
-    await manager.launcher.engine.settle_cleanups()
-
-    assert port_of(ports, "alpha") is None, "정리가 끝났는데 포트를 놓지 않았다"
-    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
-    await manager.launcher.stop_all()
 
 
 async def test_provision_out_of_ports_releases_only_what_it_allocated(workspace, healthy, docker):
@@ -3329,12 +3295,13 @@ async def test_a_volume_beside_the_runtime_owned_paths_deploys(manager, workspac
     await manager.launcher.stop_all()
 
 
-async def test_a_teardown_that_leaves_a_replica_is_not_recorded_stopped(manager, docker):
+async def test_a_teardown_that_leaves_a_replica_is_not_recorded_stopped(manager, docker, workspace):
     """제거에 실패한 레플리카가 launcher 에 남으면 해체는 끝나지 않았다 (#623).
 
     STOPPED 로 적으면 teardown 이 바로 반환해 같은 handle 로 다시 지울 길이 없고, 남은 레플리카가
     재배포를 막는다. LOST + 사유로 남기고, 다시 해체하면 정리를 끝내고 STOPPED 가 된다.
     """
+    add_sidecar(workspace)
     record = await manager.deploy("two")
     alpha = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     docker._remove_failures = 1  # noqa: SLF001 — 첫 제거 (alpha 의 launcher 정지) 만 실패한다
@@ -4534,3 +4501,309 @@ def test_an_agent_entry_without_the_optional_keys_still_reads_and_creates(tmp_pa
     assert found.agents[0].access_credential == ""
     assert len(opened.list()) == 1
     assert opened.create(_replaced("d2")) == {}
+
+
+# --- #476 2단계: 이름 점유를 풀고 해체 · 재부착을 배포 단위로 --------------------------------
+
+
+def make_legacy(docker: TrackingDocker, agent: str, *, label: str | None) -> str:
+    """옛 이름 컨테이너를 흉내 낸다 — 배포 라벨은 ``label`` (None 이면 라벨 없음)."""
+    created = next(c for c in docker.created if is_container(c["name"], agent))
+    created["name"] = f"aaestro-{agent}-0"
+    labels = dict(created["labels"])
+    if label is None:
+        labels.pop("aaestro.deployment", None)
+    else:
+        labels["aaestro.deployment"] = label
+    created["labels"] = labels
+    return created["name"]
+
+
+async def test_two_deployments_of_the_same_agents_are_both_ready(workspace, docker, healthy):
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+
+    first = await manager.deploy("wired")
+    second = await manager.deploy("wired")
+
+    assert first.status == second.status == DeploymentStatus.READY
+    assert first.deployment_id != second.deployment_id
+    ports = {a.a2a_port for a in (*first.agents, *second.agents)}
+    assert len(ports) == 4, "배포마다 레플리카의 A2A 포트가 따로다"
+    assert len(manager.launcher.replicas_of("alpha")) == 2
+    await manager.launcher.stop_all()
+
+
+async def test_tearing_down_one_deployment_leaves_the_other_whole(workspace, docker, healthy):
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    first = await manager.deploy("wired")
+    second = await manager.deploy("wired")
+    keep = second.deployment_id
+    survivor_id = next(a.container_id for a in second.agents if a.name == "alpha")
+    port = next(a.a2a_port for a in second.agents if a.name == "alpha")
+    token = manager.launcher.issuer.known(keep, "alpha")
+
+    assert (await manager.teardown(first.deployment_id)).status == DeploymentStatus.STOPPED
+
+    assert [x.deployment for x in manager.launcher.replicas_of("alpha")] == [keep]
+    assert survivor_id not in docker.removed
+    assert port_of(manager.launcher.ports, "alpha") == port
+    assert manager.launcher.issuer.known(keep, "alpha") == token
+    assert manager.get(keep).status == DeploymentStatus.READY
+    await manager.launcher.stop_all()
+
+
+async def test_only_a_duplicate_inside_one_deployment_is_rt_010(workspace, docker, healthy):
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    record = await manager.deploy("wired")
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.launcher.start(
+            manager.catalog.agent("alpha"), deployment=record.deployment_id, replica=0
+        )
+
+    assert excinfo.value.code == ErrorCode.RT_010
+    await manager.launcher.stop_all()
+
+
+async def test_an_agent_with_a_sidecar_still_holds_its_name(workspace, docker, healthy):
+    """사이드카가 아직 이름 단위라 그것을 선언한 에이전트는 겹치지 못한다 (#476 3단계에서 제거)."""
+    wired_workspace(workspace)
+    add_sidecar(workspace)
+    manager = wired_manager(workspace, docker)
+    record = await manager.deploy("wired")
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.deploy("wired")
+
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert excinfo.value.details["deployments"] == [record.deployment_id]
+    await manager.launcher.stop_all()
+
+
+async def test_a_new_control_plane_reattaches_every_deployment_by_its_own_names(
+    workspace, docker, healthy
+):
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    a = await first.deploy("wired")
+    b = await first.deploy("wired")
+
+    second = wired_manager(workspace, docker, store)
+    touched = await second.reattach()
+
+    assert {r.deployment_id for r in touched} == {a.deployment_id, b.deployment_id}
+    assert all(r.status == DeploymentStatus.READY for r in touched)
+    assert {k[0] for k in second.launcher.launched} == {a.deployment_id, b.deployment_id}
+    assert len(second.launcher.launched) == 4
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+async def test_reattach_adopts_an_old_named_container_only_when_its_label_matches(
+    workspace, docker, healthy
+):
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    make_legacy(docker, "alpha", label=record.deployment_id)
+    make_legacy(docker, "beta", label="dep-someone-else")
+
+    second = wired_manager(workspace, docker, store)
+    [after] = await second.reattach()
+
+    # alpha 는 라벨이 맞아 옛 이름으로 붙고, beta 는 남의 것이라 붙지 않아 배포가 lost 다
+    assert has_launched(second.launcher, "alpha")
+    assert not has_launched(second.launcher, "beta")
+    assert after.status == DeploymentStatus.LOST
+    assert "beta" in (after.error or "")
+    await first.launcher.stop_all()
+
+
+async def test_reattach_adopts_an_unlabeled_old_container_only_for_the_sole_holder(
+    workspace, docker, healthy
+):
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    only = await first.deploy("wired")
+    make_legacy(docker, "alpha", label=None)
+    make_legacy(docker, "beta", label=None)
+
+    second = wired_manager(workspace, docker, store)
+    [after] = await second.reattach()
+
+    assert after.status == DeploymentStatus.READY, after.error
+    assert has_launched(second.launcher, "alpha") and has_launched(second.launcher, "beta")
+    assert only.deployment_id == after.deployment_id
+
+    # 같은 에이전트를 쥔 배포가 둘이면 라벨 없는 옛 컨테이너가 누구의 것인지 모른다 — 붙지 않는다
+    third = wired_manager(workspace, docker, store)
+    other = await third.deploy("wired")
+    fourth = wired_manager(workspace, docker, store)
+    touched = {r.deployment_id: r for r in await fourth.reattach()}
+    assert touched[only.deployment_id].status == DeploymentStatus.LOST
+    assert touched[other.deployment_id].status == DeploymentStatus.READY
+    for m in (first, second, third, fourth):
+        await m.launcher.stop_all()
+
+
+async def test_tearing_down_y_leaves_the_unlabeled_old_container_x_adopted(
+    workspace, docker, healthy
+):
+    """#476 — 이름 점유가 풀려 라벨 없는 옛 컨테이너가 누구의 것인지는 holder 가 가른다."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    x = await first.deploy("wired")
+    make_legacy(docker, "alpha", label=None)
+    second = wired_manager(workspace, docker, store)
+    await second.reattach()  # X 가 유일한 holder 라 옛 컨테이너를 넘겨받는다
+    legacy_id = docker.find("aaestro-alpha-0")
+    assert legacy_id is not None and has_launched(second.launcher, "alpha")
+    y = await second.deploy("wired")
+
+    assert (await second.teardown(y.deployment_id)).status == DeploymentStatus.STOPPED
+
+    assert legacy_id not in docker.removed, "Y 의 해체가 X 의 옛 컨테이너를 지웠다"
+    assert second.get(x.deployment_id).status == DeploymentStatus.READY
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+async def test_teardown_keeps_the_port_of_an_old_named_container_it_could_not_remove(
+    workspace, docker, healthy
+):
+    """#671 — 옛 이름으로 남은 컨테이너의 포트를 해체가 놓지 않는다."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    for agent in ("alpha", "beta"):
+        make_legacy(docker, agent, label=record.deployment_id)
+    second = wired_manager(workspace, docker, store)
+    second.secrets_env = {}  # 다시 세울 수 없다 — 붙지 않고 lost, 컨테이너는 남는다
+    await second.reattach()
+    ports = second.launcher.ports
+    assert ports is not None and len(ports.assigned) == 2
+
+    docker._remove_failures = 1  # noqa: SLF001 — 첫 제거만 실패한다
+    unfinished = await second.teardown(record.deployment_id)
+
+    assert unfinished.status == DeploymentStatus.LOST
+    assert len(ports.assigned) == 1, "제거에 실패한 옛 이름 컨테이너의 포트를 놓았다"
+    await first.launcher.stop_all()
+
+
+async def test_a_rollback_with_a_start_still_settling_is_lost_and_ports_stay_per_deployment(
+    workspace, healthy
+):
+    """#686 — 정리 중인 기동을 남긴 되감기는 LOST 이고, 다른 배포는 자기 포트를 받는다."""
+    wired_workspace(workspace)
+    docker = HeldClient("create")
+    manager = wired_manager(workspace, docker)  # type: ignore[arg-type]
+    manager.launcher.engine.cancel_wait_s = 0.01
+    ports = manager.launcher.ports
+    assert ports is not None
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    try:
+        await until(lambda: len(docker.held) >= 1)
+        deploying.cancel()
+        await until(deploying.done, timeout_s=1.0)
+        [cut] = manager.deployments()
+        assert cut.status == DeploymentStatus.LOST, "정리 중 기동을 남긴 배포를 FAILED 로 적었다"
+        held = ports.held(cut.deployment_id, "alpha")
+        assert held is not None
+
+        docker.steps.clear()  # 이후의 생성은 붙잡지 않는다
+        other = await manager.deploy("wired")
+        assert other.status == DeploymentStatus.READY
+        mine = ports.held(other.deployment_id, "alpha")
+        assert mine is not None and mine != held, "정리 중인 포트를 다른 배포가 받았다"
+    finally:
+        docker.release()
+    await manager.launcher.engine.settle_cleanups()
+
+    assert ports.held(other.deployment_id, "alpha") == mine, "정리가 새 배포의 포트를 놓았다"
+    await manager.launcher.stop_all()
+
+
+async def test_a_sidecar_agent_waits_for_a_start_still_settling(workspace, docker, healthy):
+    """사이드카를 선언한 에이전트는 정리 중인 기동이 있으면 기다리라는 RT_010 이다 (#686)."""
+    wired_workspace(workspace)
+    add_sidecar(workspace)
+    manager = wired_manager(workspace, docker)
+    cut = DeploymentRecord(
+        deployment_id="dep-cut",
+        graph="wired",
+        version="1.0.0",
+        status=DeploymentStatus.FAILED,  # 이름을 쥐지 않는다 — 정리 중인 기동만 남았다
+        declared=("alpha", "beta"),
+    )
+    manager.store.upsert(cut)
+    engine = manager.launcher.engine
+    engine.pending_cleanups = lambda name: ["pending"] if "dep-cut-alpha" in name else []  # type: ignore[method-assign]
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.deploy("wired")
+
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert "cleaned up" in excinfo.value.message
+    assert excinfo.value.details["settling"] == ["alpha"]
+    assert excinfo.value.details["deployments"] == []
+
+
+async def test_a_store_create_checks_only_the_exclusive_names(tmp_path):
+    from aaestro.runtime.deployments import SqliteDeploymentStore
+
+    for store in (InMemoryDeploymentStore(), SqliteDeploymentStore(path=tmp_path / "d.db")):
+        base = DeploymentRecord(
+            deployment_id="dep-1", graph="g", version="1", status="ready", declared=("a", "b")
+        )
+        later = DeploymentRecord(
+            deployment_id="dep-2", graph="g", version="1", status="ready", declared=("a", "b")
+        )
+        assert store.create(base) == {}
+        assert store.create(later, exclusive=[]) == {}, "exclusive 밖의 이름은 겹쳐도 기록된다"
+        assert store.get("dep-2") is not None
+        third = DeploymentRecord(
+            deployment_id="dep-3", graph="g", version="1", status="ready", declared=("a", "b")
+        )
+        assert set(store.create(third, exclusive=["a"])) == {"a"}, "exclusive 안의 이름은 거절된다"
+        assert store.get("dep-3") is None
+
+
+async def test_reattach_verifies_and_reserves_an_old_named_container(
+    workspace, docker, healthy, monkeypatch
+):
+    """옛 이름으로 넘겨받는 컨테이너도 격리를 대조하고 A2A 포트를 예약한다 (#476)."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    held = {a.a2a_port for a in record.agents}
+    for agent in ("alpha", "beta"):
+        make_legacy(docker, agent, label=record.deployment_id)
+    legacy_ids = {docker.find("aaestro-alpha-0"), docker.find("aaestro-beta-0")}
+    second = wired_manager(workspace, docker, store)
+    engine = second.launcher.engine
+    verified: list[str] = []
+    real = engine.verify_isolation
+
+    async def spy(agent, image, container_id, expected):
+        verified.append(container_id)
+        return await real(agent, image, container_id, expected)
+
+    monkeypatch.setattr(engine, "verify_isolation", spy)
+
+    [after] = await second.reattach()
+
+    assert after.status == DeploymentStatus.READY, after.error
+    assert set(verified) == legacy_ids, "옛 이름 컨테이너의 격리를 대조하지 않았다"
+    assert second.launcher.ports is not None
+    assert set(second.launcher.ports.assigned.values()) == held
+    await first.launcher.stop_all()
