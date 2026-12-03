@@ -21,12 +21,14 @@ from aaestro.memory.entry import MemoryDraft
 from aaestro.modules.memoryset import MemoryKind
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+# 기본 경로가 파일이라 (#329) 테스트끼리 저장소를 공유하지 않게 in-memory 로 명시한다
+IN_MEMORY = {"AAESTRO_MEMORY__PATH": '":memory:"'}  # 값은 YAML 로 읽혀 따옴표가 필요하다
 
 
 @pytest.fixture
 def deployment(token_root):
     """저장소 선언 그대로 조립한 서비스 (run scope 그래프 제외)."""
-    config = load_config("dev", config_dir=REPO_ROOT / "configs", environ={})
+    config = load_config("dev", config_dir=REPO_ROOT / "configs", environ=IN_MEMORY)
     return build_deployment(config, root=token_root)
 
 
@@ -117,7 +119,7 @@ def test_bootstrap_refuses_unreadable_declarations(tmp_path, monkeypatch):
         (root / d).mkdir(exist_ok=True)
 
     with pytest.raises(AaestroError) as excinfo:
-        build_deployment(load_config("dev", config_dir="configs"), root=root)
+        build_deployment(load_config("dev", config_dir="configs", environ=IN_MEMORY), root=root)
 
     assert excinfo.value.code == ErrorCode.CFG_001
     assert any(
@@ -211,7 +213,7 @@ def _graph_text(name: str, *, with_space: bool) -> str:
 
 
 def _config():
-    return load_config("dev", config_dir=REPO_ROOT / "configs", environ={})
+    return load_config("dev", config_dir=REPO_ROOT / "configs", environ=IN_MEMORY)
 
 
 def test_token_mode_refuses_a_graph_that_declares_run_scope_spaces(token_root):

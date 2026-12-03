@@ -71,6 +71,8 @@ def start_memory(network: str = NETWORK, *, also: tuple[str, ...] = ()) -> None:
         "--network", network, "--network-alias", MEMORY_ALIAS,
         "--add-host", "host.docker.internal:host-gateway",
         "--read-only", "--tmpfs", "/tmp:size=16m",  # noqa: S108 — 컨테이너 안 tmpfs
+        # 기본 저장소 경로의 쓰기 자리 — 매번 새로 만들어 영속은 보지 않는다
+        "--tmpfs", "/var/lib/aaestro:uid=1000,gid=1000,size=64m",
         "--user", "1000:1000", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
         "-v", f"{REPO_ROOT}:/repo:ro",
         "-e", "AAESTRO_EMBEDDING_BASE_URL=http://fake-provider:8000",

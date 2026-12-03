@@ -33,6 +33,8 @@ from tests.fixtures.topologies import make_mission
 from tests.fixtures.waiting import until
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+# 기본 경로가 파일이라 (#329) 테스트끼리 저장소를 공유하지 않게 in-memory 로 명시한다
+IN_MEMORY = {"AAESTRO_MEMORY__PATH": '":memory:"'}  # 값은 YAML 로 읽혀 따옴표가 필요하다
 ENFORCER = "enforcer-token"
 GRAPH = "research-pipeline"
 SCRATCH = {"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}
@@ -100,7 +102,7 @@ class Stack:
             feed_wait_s=0.2,
             recheck_s=0.05,
         )
-        config = load_config("dev", config_dir=REPO_ROOT / "configs", environ={})
+        config = load_config("dev", config_dir=REPO_ROOT / "configs", environ=IN_MEMORY)
         self.memory = build_deployment(config, root=root, access=self.client)
         self.http = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=self.memory.app), base_url="http://memory"

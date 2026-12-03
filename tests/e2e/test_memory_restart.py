@@ -3,7 +3,8 @@
 인덱스는 프로세스 메모리에만 있다 — 재시작한 서비스가 저장소에서 되읽지 않으면 재시작 전 기억이
 검색되지 않는다. 실제 컨테이너를 재시작해 저장소(파일)만 넘어간 상태에서 같은 질의로 찾는다.
 
-compose 의 Memory Service 는 in-memory 저장소라 재시작을 넘지 못한다 — 파일 저장소로 하나 더 세운다.
+compose 의 Memory Service 도 named volume 위 파일 저장소지만 스택을 재시작하면 다른 테스트가
+깨진다 — 재시작을 넘는 볼륨 하나로 별도 서비스를 세운다.
 """
 
 from __future__ import annotations

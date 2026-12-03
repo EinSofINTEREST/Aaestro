@@ -1962,8 +1962,11 @@ def _relaunched(agent: DeployedAgent, launched: LaunchedAgent) -> DeployedAgent:
     )
 
 
-PROXY_TERMINATED_SECRETS = frozenset({"ANTHROPIC_API_KEY", "OPENAI_COMPAT_API_KEY"})
-"""이그레스 프록시가 종단해 스스로 주입하는 자격 — 에이전트 env 로 나가지 않는다."""
+PROXY_TERMINATED_SECRETS = frozenset(
+    {"ANTHROPIC_API_KEY", "OPENAI_COMPAT_API_KEY", "ANTHROPIC_API_KEYS", "OPENAI_COMPAT_API_KEYS"}
+)
+"""이그레스 프록시가 종단해 스스로 주입하는 자격 — 에이전트 env 로 나가지 않는다.
+복수 이름은 프록시의 자격 풀 (#360) — allowlist 로 풀 전체가 에이전트에 들어가지 않게."""
 
 
 def remote_mcp_credentials(manifest: AgentManifest) -> frozenset[str]:

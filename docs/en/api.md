@@ -52,6 +52,15 @@ plane can take the claim and bake the same tag a second time. That leaves a marg
 seconds, and clock skew between hosts, a slow store and a blocked event loop all count against it.
 The build that lost its claim cannot overwrite the new build's record.
 
+**v0.1 is a single-host setup.** The five control plane stores (run, deployment, access, build and
+material) are SQLite files that the control planes on that host share, and some state lives in
+process memory: `RunService.results` (finished mission results), the access registry's recent-denials
+list, `TokenIssuer` and `A2APortAllocator`. Splitting control planes across several hosts is not
+supported. The run lease and the atomic create keep processes that share one store safe from each
+other; they do not make the stores network-shared. We will build this when there is a reason to
+spread across hosts: a Postgres implementation behind the store protocols, and for state that needs
+sharing (leases, decision caches) Memcached or Redis are also candidates.
+
 ## Authentication
 
 **Authentication is on only when `orchestrator.control_token` is set.** With a token, every
@@ -1717,6 +1726,7 @@ The proxy process takes:
 | `AAESTRO_EGRESS_OPENAI_COMPAT_UPSTREAM` | where `openai-compat` calls go — **up to, not including, `/v1`**: `https://api.openai.com`, `http://vllm:8000`, `https://gateway.example.com/llm`. No default. Set together with the key or not at all; one without the other, or a value ending in `/v1`, refuses to start (`CFG_001`). The plain-`http` rule below applies |
 | `AAESTRO_EGRESS_DECISION_PROVIDERS` | decision providers the proxy terminates — a JSON object with the same shape as the configuration's `decision.providers` (`{"jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", "locales": ["en"]}}`). The proxy does not read the config file, so the deployment passes the same block. Unset means no decision provider is terminated (`404`). A malformed value refuses to start (`CFG_001`, without echoing the value) |
 | `AAESTRO_EGRESS_DECISION_KEY_<NAME>` | the key the proxy adds to that provider's calls as `Authorization: Bearer` — `<NAME>` is the provider name upper-cased, `-` as `_` (`jev` → `AAESTRO_EGRESS_DECISION_KEY_JEV`). A configured provider without its key refuses to start (`CFG_001`). A plain-`http` `base_url` needs that provider's `allow_plaintext: true` **and** the destination listed in `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` — loopback included; the global switch below does not apply to decision providers |
+| `ANTHROPIC_API_KEYS`, `OPENAI_COMPAT_API_KEYS`, `AAESTRO_EGRESS_DECISION_KEYS_<NAME>` | a credential pool instead of the single key — comma-separated keys. The proxy uses them round-robin; when a key gets `429` it rests for the response's `retry-after-ms` / `retry-after` (seconds; a date or an unreadable value means 60 s, at most 3600 s) and the same request is sent once more with the next key that is not resting. If every key is resting, the request goes once with the key that frees up first and its answer (a `429` included) comes back unchanged — no resend, even if another key frees up meanwhile. A later `429` never shortens a rest already running. A streamed response counts once its headers arrive, and the access decision is still one per request. Every key in the pool is masked in returned headers and error bodies. Setting both the single and the list form of the same provider (even with the single one empty), or a list with a blank or repeated entry, refuses to start (`CFG_001`, without echoing keys). So does an `AAESTRO_EGRESS_DECISION_KEY_*` / `AAESTRO_EGRESS_DECISION_KEYS_*` name that matches no provider in `AAESTRO_EGRESS_DECISION_PROVIDERS` — the error names the setting, not its value. The resting count per provider is the gauge `aaestro_egress_key_cooldown{provider}` (decision providers as `decision:<name>`); each switch logs a WARN with `key_id` / `next_key_id` — the first 8 hex digits of the key's SHA-256, never the key |
 | `AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM` | `true` to accept plain `http` to a destination **also listed** in `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` — for a test double on a private network. Each request resolves the name and connects only to a private address; a listed name that resolves publicly is refused (`502`). A public address is never reached over plain `http`, whatever the settings |
 | `AAESTRO_EGRESS_PORT`, `AAESTRO_EGRESS_PROVIDER_PORT` | the CONNECT and provider listeners (default `8080`, `8081`) |
 | `AAESTRO_EGRESS_MODE` | `enforce` (default) or `record` |
@@ -1775,7 +1785,7 @@ The proxy needs two more settings for this:
 
 **Only listed credential names are sent.** A declaration that names another secret as
 `auth.token_env` gets `502` (`CFG_002`) instead of that value. The list itself may not name secrets the
-proxy holds for other purposes — `ANTHROPIC_API_KEY`, `OPENAI_COMPAT_API_KEY` or any `AAESTRO_*` name refuses to start
+proxy holds for other purposes — `ANTHROPIC_API_KEY`, `OPENAI_COMPAT_API_KEY`, their `…_KEYS` lists or any `AAESTRO_*` name refuses to start
 (`CFG_001`). A remote MCP server must use `https`: plain `http` is refused (`502`) unless
 `AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM=true` **and** the server is listed in
 `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` — the switch alone opens nothing, so a switch left on in a

@@ -243,6 +243,13 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         ("component",),
         "Decision cache invalidations triggered by registry change notifications",
     ),
+    # Egress credential pool (#360)
+    MetricSpec(
+        "aaestro_egress_key_cooldown",
+        "gauge",
+        ("provider",),
+        "Provider keys the egress proxy is holding out after a 429",
+    ),
 )
 """표준 메트릭 계약 — 05 의 Metrics Collection 과 1:1 대응."""
 

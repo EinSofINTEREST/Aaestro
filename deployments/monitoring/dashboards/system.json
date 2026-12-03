@@ -101,6 +101,15 @@
           "expr": "sum by (component) (rate(aaestro_access_cache_invalidations_total[5m]))"
         }
       ]
+    },
+    {
+      "title": "Egress provider keys cooling down after a 429",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "aaestro_egress_key_cooldown"
+        }
+      ]
     }
   ]
 }

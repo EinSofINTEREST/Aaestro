@@ -355,7 +355,9 @@ def test_merge_replaces_a_mapping_with_a_scalar():
 # --- 권한 레지스트리 설정 (#277) ----------------------------------------------------
 
 
-@pytest.mark.parametrize("target", [":memory:", "file::memory:?cache=shared"])
+@pytest.mark.parametrize(
+    "target", [":memory:", "file::memory:?cache=shared", "file:memdb1?mode=memory&cache=shared"]
+)
 def test_the_access_store_must_be_a_file(target):
     from aaestro.config import OrchestratorConfig
 

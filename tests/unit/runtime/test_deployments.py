@@ -3036,6 +3036,29 @@ def test_the_openai_compat_key_never_reaches_the_container_through_the_allowlist
     assert "sk-real-compat" not in proxied.values()
 
 
+def test_the_provider_key_pools_never_reach_the_container_through_the_allowlist(manager):
+    """자격 풀도 프록시만 쥔다 — 복수 키 이름을 allowlist 에 올려도 컨테이너로 안 간다 (#360)."""
+    from aaestro.core.manifest import AgentManifest
+    from aaestro.runtime.deployments import EgressEndpoints, Provision
+
+    pools = {"ANTHROPIC_API_KEYS": "sk-a1,sk-a2", "OPENAI_COMPAT_API_KEYS": "sk-c1,sk-c2"}
+    doc = agent_doc("alpha")
+    doc["spec"]["runtime"] = {"env_allowlist": list(pools)}
+    manifest = AgentManifest.model_validate(doc)
+    manager.secrets_env = dict(pools)
+    provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
+
+    plain = manager._env_for(manifest, provision)  # noqa: SLF001
+    manager.egress = EgressEndpoints(
+        connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
+    )
+    proxied = manager._env_for(manifest, provision)  # noqa: SLF001
+
+    assert plain["ANTHROPIC_API_KEYS"] == "sk-a1,sk-a2", "프록시가 없으면 allowlist 대로 붙는다"
+    assert not set(pools) & set(proxied)
+    assert not set(pools.values()) & set(proxied.values())
+
+
 def test_the_proxy_wiring_puts_the_identity_in_the_openai_compat_key_slot():
     """anthropic 과 같은 방식 — 주소는 프록시 종단 창구, 키 자리는 에이전트 신원."""
     from aaestro.runtime.deployments import EgressEndpoints

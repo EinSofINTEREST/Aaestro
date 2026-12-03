@@ -48,6 +48,13 @@ plane 의 것이든, 같은 볼륨을 마운트한다. 저장소가 **다른** c
 태그를 한 번 더 구울 수 있다. 여유는 약 20초이고, 호스트 간 시계 차이 · 느린 저장소 · 막힌 이벤트 루프가 모두 그
 여유를 먹는다. 점유를 잃은 빌드는 새 빌드의 기록을 덮지 못한다.
 
+**v0.1 은 단일 호스트 구성이다.** control plane 의 저장소 다섯 (run · 배포 · 권한 · 빌드 · 재료) 은 그 호스트의
+control plane 들이 함께 쓰는 SQLite 파일이고, 일부 상태는 프로세스 메모리에 있다: `RunService.results` (끝난 mission 의
+결과), 권한 레지스트리의 최근 거부 기록, `TokenIssuer`, `A2APortAllocator`. control plane 을 여러 호스트로 나누는 구성은
+지원하지 않는다. run 임대와 원자적 생성은 저장소 하나를 함께 쓰는 프로세스끼리의 안전을 지킬 뿐, 저장소를 네트워크로
+공유하게 해 주지는 않는다. 여러 호스트로 나눌 계기가 생기면 구현한다: 저장소 Protocol 뒤의 Postgres 구현, 그리고 공유가
+필요한 상태 (임대 · 판정 캐시) 에는 Memcached · Redis 도 후보다.
+
 ## 인증
 
 **인증은 `orchestrator.control_token` 을 설정했을 때만 켜진다.** 토큰이 있으면 모든
@@ -1574,6 +1581,7 @@ spec:
 | `AAESTRO_EGRESS_OPENAI_COMPAT_UPSTREAM` | `openai-compat` 호출이 가는 곳 — **`/v1` 앞까지**: `https://api.openai.com`, `http://vllm:8000`, `https://gateway.example.com/llm`. 기본값이 없다. 키와 함께 두거나 둘 다 두지 않는다. 하나만 있거나 `/v1` 로 끝나면 기동을 거부한다 (`CFG_001`). 아래 평문 `http` 규칙이 적용된다 |
 | `AAESTRO_EGRESS_DECISION_PROVIDERS` | 프록시가 종단하는 결정 provider — 설정 `decision.providers` 와 같은 모양의 JSON 객체 (`{"jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", "locales": ["en"]}}`). 프록시는 설정 파일을 읽지 않으므로 배포가 같은 블록을 넘긴다. 없으면 결정 provider 를 종단하지 않는다 (`404`). 형식이 틀리면 기동을 거부한다 (`CFG_001`, 값은 되비추지 않는다) |
 | `AAESTRO_EGRESS_DECISION_KEY_<NAME>` | 그 provider 호출에 `Authorization: Bearer` 로 붙이는 키 — `<NAME>` 은 provider 이름 대문자, `-` 는 `_` (`jev` → `AAESTRO_EGRESS_DECISION_KEY_JEV`). 키가 없는 provider 는 기동을 거부한다 (`CFG_001`). 평문 `http` `base_url` 은 그 provider 의 `allow_plaintext: true` **와** 목적지의 `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` 명시가 둘 다 필요하다 — 루프백도 같다. 아래 전역 스위치는 결정 provider 에 쓰이지 않는다 |
+| `ANTHROPIC_API_KEYS`, `OPENAI_COMPAT_API_KEYS`, `AAESTRO_EGRESS_DECISION_KEYS_<NAME>` | 단수 키 대신 쓰는 자격 풀 — 쉼표로 나눈 키들. 프록시가 차례로 돌려 쓰고, `429` 를 받은 키는 응답의 `retry-after-ms` / `retry-after` (초. 날짜이거나 읽을 수 없으면 60초, 최대 3600초) 만큼 쉬게 한 뒤 같은 요청을 쉬지 않는 다음 키로 한 번 더 보낸다. 모든 키가 쉬는 중이면 가장 먼저 풀리는 키로 요청을 한 번 보내고 그 응답 (`429` 포함) 을 그대로 돌려준다 — 그 사이 다른 키가 풀려도 재전송하지 않는다. 나중에 온 `429` 가 진행 중인 쉬는 시간을 줄이지는 않는다. 스트리밍 응답은 헤더가 오면 성공으로 보고, 권한 판정은 그대로 요청당 한 번이다. 돌려주는 헤더 · 오류 본문에서는 풀의 모든 키를 가린다. 같은 provider 의 단수 · 복수를 함께 두거나 (단수가 빈 값이어도) 목록에 빈 항목 · 같은 키가 반복되면 기동을 거부한다 (`CFG_001`, 키는 되비추지 않는다). `AAESTRO_EGRESS_DECISION_PROVIDERS` 의 어느 provider 와도 맞지 않는 `AAESTRO_EGRESS_DECISION_KEY_*` / `AAESTRO_EGRESS_DECISION_KEYS_*` 이름도 같다 — 에러에는 값이 아니라 설정 이름이 실린다. provider 별 쉬는 키 수는 게이지 `aaestro_egress_key_cooldown{provider}` (결정 provider 는 `decision:<name>`), 키를 넘길 때마다 WARN 이 `key_id` / `next_key_id` — 키 SHA-256 의 앞 8자리, 키 자체는 아님 — 를 남긴다 |
 | `AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM` | `true` 이고 목적지가 `AAESTRO_EGRESS_PRIVATE_DESTINATIONS` 에도 **있을 때만** 평문 `http` 를 받는다 — 사설망의 테스트 대역용. 요청마다 이름을 풀어 사설 주소로만 붙고, 목록의 이름이 공인 주소로 풀리면 거부한다(`502`). 공인 주소로는 설정을 어떻게 해도 평문이 나가지 않는다 |
 | `AAESTRO_EGRESS_PORT`, `AAESTRO_EGRESS_PROVIDER_PORT` | CONNECT 창구와 provider 창구 (기본 `8080`, `8081`) |
 | `AAESTRO_EGRESS_MODE` | `enforce`(기본) 또는 `record` |
@@ -1629,7 +1637,7 @@ provider 창구는 라우팅 전에 호출자를 확인한다 — 신원이 없�
 | `AAESTRO_REGISTRY_ROOT_<TYPE>` | 선언의 `registry.roots` 항목 (`AGENTS`, `GRAPHS`, `GROUPS` …), `AAESTRO_REPO_ROOT` 기준 상대 경로. 없으면 기본 배치. 프록시는 설정 파일을 읽지 않으므로 배포가 설정한 루트를 실어 준다. 모르는 종류 · 빈 값 · `AAESTRO_REPO_ROOT` 없는 루트는 기동을 거부한다 (`CFG_001`) |
 
 **목록에 있는 자격 이름만 보낸다.** 선언이 다른 비밀을 `auth.token_env` 로 적으면 그 값 대신
-`502`(`CFG_002`) 로 답한다. 목록에도 프록시가 다른 용도로 쥔 비밀은 올리지 못한다 — `ANTHROPIC_API_KEY`, `OPENAI_COMPAT_API_KEY` 나
+`502`(`CFG_002`) 로 답한다. 목록에도 프록시가 다른 용도로 쥔 비밀은 올리지 못한다 — `ANTHROPIC_API_KEY`, `OPENAI_COMPAT_API_KEY`, 그 `…_KEYS` 목록이나
 `AAESTRO_*` 이름이 있으면 기동을 거부한다(`CFG_001`). 원격 MCP 서버는 `https` 여야 한다: 평문 `http` 는
 `AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM=true` 이고 **동시에** 그 서버가 `AAESTRO_EGRESS_PRIVATE_DESTINATIONS`
 에 있을 때만 받고, 아니면 거부한다(`502`). 스위치 하나로는 아무것도 열리지 않으므로 운영 설정에 스위치가 남아
