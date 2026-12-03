@@ -9,6 +9,8 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
+from aaestro.core.tools import UNKNOWN_TOOL
+
 if TYPE_CHECKING:
     from aaestro.observability.metrics import Metrics
 
@@ -27,10 +29,13 @@ class McpTelemetry:
         self._metrics = metrics
         self._agent = agent
 
-    def tool_called(self, *, server: str, tool: str, status: str) -> None:
-        """tool 호출 결과를 집계한다."""
+    def tool_called(self, *, server: str, tool: str, status: str, registered: bool = True) -> None:
+        """tool 호출 결과를 집계한다 — 세션에 없는 이름은 모델이 고른 값이라 ``unknown`` 이다."""
         self._metrics.counter("aaestro_mcp_tool_calls_total").labels(
-            agent=self._agent, server=server, tool=tool, status=status
+            agent=self._agent,
+            server=server,
+            tool=tool if registered else UNKNOWN_TOOL,
+            status=status,
         ).inc()
 
 

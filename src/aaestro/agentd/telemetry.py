@@ -9,7 +9,7 @@ from __future__ import annotations
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final
 
-from aaestro.core.tools import is_mcp_tool
+from aaestro.core.tools import UNKNOWN_TOOL, is_mcp_tool
 
 if TYPE_CHECKING:
     from aaestro.core.agent import ModelUsage
@@ -122,8 +122,15 @@ class ExecutorTelemetry:
             if count:
                 tokens.labels(agent=self._agent, model=model, direction=direction).inc(count)
 
-    def tool_called(self, *, tool: str, status: str) -> None:
-        """tool 호출 — skillset/mcp 를 source 라벨로 구분한다."""
+    def tool_called(self, *, tool: str, status: str, registered: bool = True) -> None:
+        """tool 호출 — skillset/mcp 를 source 라벨로 구분한다.
+
+        미등록 이름은 모델이 고른 임의 문자열이라 라벨로 쓰면 시계열이 무한히 는다 (#336).
+        고정값 ``unknown`` 으로 세고, source 는 접두사 두 갈래뿐이라 원래 이름에서 읽는다.
+        """
         self._metrics.counter("aaestro_tool_calls_total").labels(
-            agent=self._agent, source=tool_source(tool), tool=tool, status=status
+            agent=self._agent,
+            source=tool_source(tool),
+            tool=tool if registered else UNKNOWN_TOOL,
+            status=status,
         ).inc()

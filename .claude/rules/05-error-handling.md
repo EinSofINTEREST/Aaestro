@@ -523,7 +523,11 @@ aaestro_decision_unavailable_total{agent, provider, reason}         # reason: ti
 
 # Tool / protocol metrics
 aaestro_tool_calls_total{agent, source, tool, status}    # source: skillset|mcp
+                                                         #   tool: 이름 | "unknown" — 미등록 tool 은 모델이 고른 값이라 라벨로 쓰지 않는다 (#336).
+                                                         #   에러 코드 (MOD_001 · MCP_002) 로 판별하므로 등록된 skill 이 직접 던진 MOD_001 도 unknown 으로 센다
 aaestro_mcp_tool_calls_total{agent, server, tool, status}
+                                                         # tool: 이름 | "unknown" — 세션에 없는 tool (MCP_002) 은 모델이 고른 값이라 라벨로 쓰지 않는다 (#336).
+                                                         #   재연결 뒤 목록에서 빠진 tool 의 MCP_002 도 unknown 으로 센다
 aaestro_a2a_calls_total{caller, callee, status}
 aaestro_a2a_refusals_total{callee, reason}                # 피호출자가 거절한 수신 요청 (guard + SDK 의 JSON-RPC 오류 코드, #724) — reason: no_credential|denied|unreachable|misconfigured|malformed|too_deep|unsupported.
                                                          #   호출자 이름은 라벨이 아니다 — 확인되지 않은 값이다 (#420)
