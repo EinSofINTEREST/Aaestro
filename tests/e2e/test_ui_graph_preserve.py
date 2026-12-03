@@ -73,9 +73,9 @@ DECLARATION = {
         "connections": [{"caller": "writer", "callee": "extra"}],
     },
 }
-# 서버가 `GET /v1/graphs/{name}` 으로 실제로 주는 모양 — `api_version` · `source`/`target` ·
-# `schema_ref`/`declared_fields` · null 기본값 (#385)
-ORIGINAL = GraphTopology.model_validate(DECLARATION).model_dump(mode="json")
+# 서버가 `GET /v1/graphs/{name}` 으로 실제로 주는 모양 — `apiVersion` · `from`/`to` ·
+# `schema`/`fields` · null 기본값 (#385)
+ORIGINAL = GraphTopology.model_validate(DECLARATION).model_dump(mode="json", by_alias=True)
 
 # 폼이 원본 그대로를 보여 주고 설명만 바꾼 상태 (서브그래프 노드의 에이전트 칸은 비어 있다)
 UNTOUCHED_FORM = {
@@ -150,13 +150,11 @@ def test_untouched_declarations_survive_a_description_edit(page):
     expected["metadata"]["version"] = "0.3.1"
     expected["metadata"]["description"] = "after"
     assert valid(patched) == valid(expected)
-    assert "api_version" not in patched
 
 
-def test_the_response_shape_alone_is_what_the_server_would_reject():
-    """조회 응답을 그대로 PUT 하면 거절된다 — 편집기가 별칭으로 되돌려야 하는 이유."""
-    with pytest.raises(ValueError, match="apiVersion"):
-        valid(ORIGINAL)
+def test_the_response_shape_is_accepted_by_the_server_as_is():
+    """조회 응답은 선언과 같은 키라 그대로 PUT 해도 받아들여진다 (#387)."""
+    assert valid(ORIGINAL) == valid(DECLARATION)
 
 
 def test_form_values_win_over_the_original(page):
@@ -303,7 +301,6 @@ def test_the_response_defaults_are_not_sent_back_as_nulls(page):
     sub = patched["spec"]["nodes"][1]
     assert "agent" not in sub and "timeout_s" not in sub and "model" not in sub
     assert writer["timeout_s"] == 90
-    assert "api_version" not in patched
 
 
 def test_values_cleared_in_the_form_stay_cleared(page):

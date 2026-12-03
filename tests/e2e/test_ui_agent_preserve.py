@@ -56,8 +56,8 @@ DECLARATION = {
         },
     },
 }
-# 서버가 `GET /v1/agents/{name}` 으로 실제로 주는 모양 — `api_version`·`alias`·null 기본값 (#377)
-ORIGINAL = AgentManifest.model_validate(DECLARATION).model_dump(mode="json")
+# 서버가 `GET /v1/agents/{name}` 으로 실제로 주는 모양 — `apiVersion`·`as`·null 기본값 (#377)
+ORIGINAL = AgentManifest.model_validate(DECLARATION).model_dump(mode="json", by_alias=True)
 
 # 폼이 원본 그대로를 보여 주고 설명만 바꾼 상태
 UNTOUCHED_FORM = {
@@ -128,7 +128,6 @@ def test_untouched_blocks_survive_a_description_edit(page):
     expected["metadata"]["version"] = "0.2.1"
     expected["metadata"]["description"] = "after"
     assert valid(patched) == valid(expected)
-    assert "api_version" not in patched
 
 
 def test_form_values_win_over_the_original(page):
@@ -159,7 +158,7 @@ def test_form_values_win_over_the_original(page):
 
 
 def test_a_new_memory_space_beside_a_loaded_one_is_valid(page):
-    """원본에서 온 `alias` 와 새로 만든 `as` 가 한 문서에 섞여도 유효하다."""
+    """원본의 `as` 와 새로 만든 `as` 가 한 문서에 섞여도 유효하다."""
     form = {**UNTOUCHED_FORM, "memorysets": [*UNTOUCHED_FORM["memorysets"], "memorysets/x@0.1.0"]}
 
     spaces = valid(patch(page, ORIGINAL, form)).spec.memory.spaces
@@ -220,7 +219,7 @@ def test_hidden_declarations_are_what_patch_agent_keeps_but_the_form_lacks(page)
     assert set(shown["spec"]) == {"model", "memory", "mcp", "a2a", "runtime"}
     # patchAgent 가 보존하는 space 의 별칭 · mode 도 숨은 선언이다 (ref 로 식별)
     space = shown["spec"]["memory"]["spaces"][0]
-    assert (space["ref"], space["alias"], space["mode"]) == (
+    assert (space["ref"], space["as"], space["mode"]) == (
         "memorysets/agent-longterm@0.1.0",
         "longterm",
         "ro",

@@ -1,7 +1,7 @@
 """The whole graph editor page against a fake control plane (#385).
 
 실제 index.html + app.js + client.js 를 `page.route` 로 서빙하고 `/v1/**` 를 가짜 서버로 답한다.
-가짜 서버는 GET 에 `GraphTopology` 의 실제 직렬화(api_version · source/target · schema_ref ·
+가짜 서버는 GET 에 `GraphTopology` 의 실제 직렬화(별칭 키 — apiVersion · from/to · schema ·
 null 기본값)를, PUT · validate 에 같은 스키마 검증을 쓴다. `patchGraph` 만 부르는
 `test_ui_graph_preserve.py` 가 못 보는 페이지 글루(불러오기 · 원본 해석 · select 채움 · 저장 뒤
 원본 갱신)를 실행한다.
@@ -129,7 +129,11 @@ class Fake:
                     return err(500, "INTERNAL_001", "boom")
                 if name not in self.graphs:
                     return err(404, "NF_001", "no such graph")
-                return ok(GraphTopology.model_validate(self.graphs[name]).model_dump(mode="json"))
+                return ok(
+                    GraphTopology.model_validate(self.graphs[name]).model_dump(
+                        mode="json", by_alias=True
+                    )
+                )
             if method == "PUT":
                 self.puts.append((name, body))
                 try:
@@ -284,7 +288,7 @@ def test_loading_fills_every_cell_from_the_aliased_response(ui):
     # 서브그래프 노드에는 에이전트가 없다 — 첫 옵션이 골라지면 저장 본문에 조용히 실린다
     assert nodes["sub"]["selectedIndex"] == -1
     assert nodes["sub"]["agent"] == ""
-    # 응답은 source/target · schema_ref/declared_fields 로 나온다 — 정규화해야 칸이 채워진다
+    # 응답은 선언과 같은 별칭 키 (from/to · schema/fields) 로 나온다
     edges = ui.cells("#graph-edges")
     assert edges[0][:2] == ["START", "writer"]
     assert edges[1][:3] == ["writer", "sub", "state.query"]
@@ -305,7 +309,7 @@ def test_saving_a_loaded_graph_keeps_what_the_form_does_not_show(ui):
     name, body = last_put(ui)
     assert name == "rich"
     assert body["metadata"]["description"] == "after"
-    assert "api_version" not in body and body["apiVersion"] == "aaestro/v1"
+    assert body["apiVersion"] == "aaestro/v1"
     sub = node_of(body, "sub")
     assert sub["graph"] == "graphs/sub-review@1.0.0" and "agent" not in sub and sub["retry"] == 1
     writer = node_of(body, "writer")
@@ -319,8 +323,8 @@ def test_saving_a_loaded_graph_keeps_what_the_form_does_not_show(ui):
         "retry": None,
         "circuit": None,
     }
-    # 숨은 선언은 조회 응답 모양(`alias` · 기본값 채움) 그대로 보존된다
-    served = GraphTopology.model_validate(DECLARATION).model_dump(mode="json")
+    # 숨은 선언은 조회 응답 모양(`as` · 기본값 채움) 그대로 보존된다
+    served = GraphTopology.model_validate(DECLARATION).model_dump(mode="json", by_alias=True)
     assert body["spec"]["memory"] == served["spec"]["memory"]
     assert GraphTopology.model_validate(body).spec.memory == (
         GraphTopology.model_validate(DECLARATION).spec.memory

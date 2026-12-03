@@ -635,7 +635,7 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
 
     @api.get("/v1/agents/{name}")
     async def get_agent(name: str) -> dict[str, Any]:
-        return catalog.agent(name).model_dump(mode="json")
+        return catalog.agent(name).model_dump(mode="json", by_alias=True)
 
     @api.get("/v1/graphs")
     async def list_graphs() -> dict[str, Any]:
@@ -653,7 +653,7 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
 
     @api.get("/v1/graphs/{name}")
     async def get_graph(name: str) -> dict[str, Any]:
-        return catalog.graph(name).model_dump(mode="json")
+        return catalog.graph(name).model_dump(mode="json", by_alias=True)
 
     @api.get("/v1/groups")
     async def list_groups() -> dict[str, Any]:
@@ -668,7 +668,7 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
 
     @api.get("/v1/groups/{name}")
     async def get_group(name: str) -> dict[str, Any]:
-        return catalog.group(name).model_dump(mode="json")
+        return catalog.group(name).model_dump(mode="json", by_alias=True)
 
     @api.get("/v1/modules/{module_type}")
     async def list_modules(module_type: str) -> dict[str, Any]:

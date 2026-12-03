@@ -148,11 +148,9 @@ function mergeByRef(originals, chosen, make) {
 export function patchAgent(original, form) {
   const base = original && original.metadata?.name === form.name ? original : null;
   const doc = structuredClone(base || emptyAgent());
-  // GET 응답은 필드명(`api_version`)으로 나오지만 manifest 는 별칭(`apiVersion`)만 받는다
   const { apiVersion, kind } = emptyAgent();
   doc.apiVersion = apiVersion;
   doc.kind = kind;
-  delete doc.api_version;
   doc.metadata ||= {};
   doc.spec ||= {};
   const { metadata, spec } = doc;
@@ -217,7 +215,7 @@ function dropDefaults(target, defaults) {
 export function hiddenDeclarations(original, form) {
   if (!original || original.metadata?.name !== form.name) return null;
   const doc = structuredClone(original);
-  delete doc.apiVersion; delete doc.api_version; delete doc.kind;
+  delete doc.apiVersion; delete doc.kind;
   for (const key of ["name", "version", "description", "group"]) delete doc.metadata?.[key];
   const { spec = {} } = doc;
   delete spec.model?.provider; delete spec.model?.name;
@@ -230,8 +228,7 @@ export function hiddenDeclarations(original, form) {
     spec.memory.spaces = spec.memory.spaces.filter((sp) => !kept || kept.has(sp.ref));
     for (const sp of spec.memory.spaces) {
       dropDefaults(sp, AGENT_DEFAULTS.memory_space);
-      const alias = sp.alias ?? sp.as;
-      if (alias === sp.ref.split("/")[1].split("@")[0]) { delete sp.alias; delete sp.as; }
+      if (sp.as === sp.ref.split("/")[1].split("@")[0]) delete sp.as;
     }
     spec.memory.spaces = spec.memory.spaces.filter((sp) => Object.keys(pruned(sp)).some((k) => k !== "ref"));
   }
@@ -269,26 +266,12 @@ function dropNullKeys(object) {
 
 export function normalizeGraph(document) {
   const doc = dropNullKeys(structuredClone(document));
-  if ("api_version" in doc) {
-    doc.apiVersion = doc.apiVersion || doc.api_version;
-    delete doc.api_version;
-  }
   if (doc.metadata) doc.metadata = dropNullKeys(doc.metadata);
   const spec = dropNullKeys(doc.spec || {});
   doc.spec = spec;
   spec.nodes = (spec.nodes || []).map(dropNullKeys);
-  spec.edges = (spec.edges || []).map(({ source, target, ...rest }) =>
-    dropNullKeys({
-      ...(source !== undefined ? { from: source } : {}),
-      ...(target !== undefined ? { to: target } : {}),
-      ...rest,
-    }));
-  if (spec.state) {
-    const state = dropNullKeys(spec.state);
-    if ("schema_ref" in state) { state.schema = state.schema ?? state.schema_ref; delete state.schema_ref; }
-    if ("declared_fields" in state) { state.fields = state.fields ?? state.declared_fields; delete state.declared_fields; }
-    spec.state = state;
-  }
+  spec.edges = (spec.edges || []).map(dropNullKeys);
+  if (spec.state) spec.state = dropNullKeys(spec.state);
   return doc;
 }
 

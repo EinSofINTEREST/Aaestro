@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import httpx
@@ -11,7 +12,7 @@ import yaml
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.core.errors import ErrorCode
-from aaestro.core.manifest import ModelOverride
+from aaestro.core.manifest import GroupManifest, ModelOverride
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.declarations import publish_global_memorysets
@@ -305,3 +306,47 @@ async def test_declarations_with_a_misspelled_key_is_400(api):
     response = await api.put("/v1/declarations", json={"graph": {"x": graph_doc("x")}})
 
     assert response.status_code == 400
+
+
+# --- 조회 응답 = 선언의 별칭 키 (#387) ------------------------------------------
+
+
+async def test_get_agent_is_a_round_trippable_declaration(api, workspace):
+    shutil.copytree(
+        REPO_ROOT / "modules" / "memorysets" / "agent-longterm",
+        workspace / "modules" / "memorysets" / "agent-longterm",
+    )
+    doc = agent_doc("rich")
+    doc["spec"]["memory"] = {
+        "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "notes", "mode": "ro"}]
+    }
+    assert (await api.put("/v1/agents/rich", json=doc)).status_code == 200
+
+    served = (await api.get("/v1/agents/rich")).json()
+
+    assert served["apiVersion"] == "aaestro/v1" and "api_version" not in served
+    assert served["spec"]["memory"]["spaces"][0]["as"] == "notes"
+    assert (await api.put("/v1/agents/rich", json=served)).status_code == 200
+    assert (await api.get("/v1/agents/rich")).json() == served
+
+
+async def test_get_graph_is_a_round_trippable_declaration(api, workspace):
+    assert (await api.put("/v1/graphs/pipeline", json=graph_doc("pipeline"))).status_code == 200
+
+    served = (await api.get("/v1/graphs/pipeline")).json()
+
+    assert served["apiVersion"] == "aaestro/v1" and "api_version" not in served
+    assert (
+        served["spec"]["edges"][0]["from"] == "START" and "source" not in served["spec"]["edges"][0]
+    )
+    assert served["spec"]["state"]["schema"] and "schema_ref" not in served["spec"]["state"]
+    assert (await api.put("/v1/graphs/pipeline", json=served)).status_code == 200
+    assert (await api.get("/v1/graphs/pipeline")).json() == served
+
+
+async def test_get_group_is_a_valid_declaration(api):
+    served = (await api.get("/v1/groups/global")).json()
+
+    assert served["apiVersion"] == "aaestro/v1" and "api_version" not in served
+    # 그룹은 PUT 이 없다 — 같은 스키마가 응답을 그대로 다시 받는지로 왕복을 본다
+    assert GroupManifest.model_validate(served).model_dump(mode="json", by_alias=True) == served
