@@ -195,6 +195,35 @@ class EgressProxyConfig(BaseModel):
         return self
 
 
+class SecretsConfig(BaseModel):
+    """Where agent secrets come from (#892, #323).
+
+    에이전트 secret 의 원천. ``env`` 는 레거시 — control plane 프로세스 env 를 group · global 로
+    본다. ``files`` 는 ``dir`` 아래 스코프별 디렉토리 (``global/`` · ``groups/<g>/`` ·
+    ``agents/<a>/``) 의 키별 파일이다. ``dir`` 이 저장소 밖인지는 저장소 루트를 아는 기동이 본다
+    (``runtime.secret_source.open_secret_source``).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    source: Literal["env", "files"] = "env"
+    dir: str | None = None
+    """``files`` 일 때 필수 — 절대 경로."""
+
+    @model_validator(mode="after")
+    def _dir_matches_source(self) -> SecretsConfig:
+        # 쓰지 않는 키가 조용히 무시되면 운영자는 files 원천을 쓴다고 믿는다
+        if self.source == "env":
+            if self.dir is not None:
+                raise ValueError("secrets dir is only used with source 'files'")
+            return self
+        if not self.dir:
+            raise ValueError("secrets source 'files' requires dir")
+        if not Path(self.dir).is_absolute():
+            raise ValueError("secrets dir must be an absolute path")
+        return self
+
+
 class RuntimeConfig(BaseModel):
     """Agent runtime settings."""
 
@@ -205,6 +234,8 @@ class RuntimeConfig(BaseModel):
     agent_base_image: str = "aaestro/agent-base:0.1.0"
     default_resources: ResourceDefaults = Field(default_factory=ResourceDefaults)
     health_check: HealthCheckConfig = Field(default_factory=HealthCheckConfig)
+    secrets: SecretsConfig = Field(default_factory=SecretsConfig)
+    """에이전트 secret 원천 (#892) — 기본은 레거시 ``env``."""
     host_limits: HostLimits | None = None
     """호스트 CPU · 메모리 총량 상한 (#646). 없으면 호스트 합계를 검사하지 않는다."""
     egress_proxy: EgressProxyConfig | None = None
@@ -744,6 +775,7 @@ __all__ = [
     "HostLimits",
     "ResourceDefaults",
     "RuntimeConfig",
+    "SecretsConfig",
     "ServiceDefaults",
     "config_error",
     "env_overrides",
