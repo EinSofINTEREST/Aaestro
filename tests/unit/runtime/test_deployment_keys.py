@@ -96,13 +96,13 @@ async def test_stopping_one_deployment_leaves_the_other_whole():
 async def test_route_without_a_deployment_is_rt_010_when_several_hold_the_agent():
     agents = launcher()
     await start(agents, DEP_A)
-    await start(agents, DEP_B)
+    b = await start(agents, DEP_B)
 
     with pytest.raises(AaestroError) as excinfo:
         agents.route("echo")
 
     assert excinfo.value.code == ErrorCode.RT_010
-    assert agents.route("echo", deployment=DEP_B) is not None
+    assert agents.route("echo", deployment=DEP_B) is b.client
 
 
 # --- 토큰 ---------------------------------------------------------------------

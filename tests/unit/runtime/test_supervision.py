@@ -344,7 +344,9 @@ async def test_health_series_of_another_deployment_survives_a_stop():
     agents = launcher(StepSleep(0), metrics=metrics)
     for dep in ("dep-aaaaaaaaaaaa", "dep-bbbbbbbbbbbb"):
         launched = await agents.start(manifest(), deployment=dep)
-        launched.client.health = ScriptedHealth([healthy()] * 5).health  # type: ignore[method-assign]
+        probe = ScriptedHealth([healthy()] * 5)
+        launched.client.health = probe.health  # type: ignore[method-assign]
+        launched.client.drain = probe.drain  # type: ignore[method-assign]
 
     def value(dep: str) -> float | None:
         return metrics.registry.get_sample_value(

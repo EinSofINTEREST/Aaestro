@@ -133,15 +133,18 @@ async def test_rewinding_a_failed_overlapping_deploy_spares_the_running_deployme
     first = await manager.deploy("solo")
     sc, p = fake.find(sidecar_name(first)), ports(manager)
     original = DockerEngine.start
+    injected = []
 
     async def alpha_fails(self, spec):
         if is_container(spec.name, "alpha") and first.deployment_id not in spec.name:
+            injected.append(spec.name)
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
     monkeypatch.setattr(DockerEngine, "start", alpha_fails)
     with pytest.raises(AaestroError):
         await manager.deploy("overlap")
+    assert injected, "주입한 RT_001 에 닿지 않았다"
     assert fake.find(sidecar_name(first)) == sc and sc not in fake.removed
     assert sidecar_net(first) not in fake.removed_networks
     assert ports(manager) == p
@@ -220,19 +223,25 @@ async def test_overlapping_teardowns_stop_once_and_both_end_stopped(overlap, mon
     monkeypatch.setattr(ControlClient, "drain", drain)
     monkeypatch.setattr(DockerEngine, "stop", stop)
     a = asyncio.create_task(manager.teardown(pair.deployment_id))
-    await asyncio.wait_for(in_drain.wait(), 3)
-    b = asyncio.create_task(manager.teardown(pair.deployment_id))
-    for _ in range(20):
-        await asyncio.sleep(0.01)
-    # 해체 도중 같은 그래프의 새 배포 — 해체의 정리가 새 배포의 사이드카를 지우지 않는다
-    new = await manager.deploy("solo")
-    gate.set()
-    done = await asyncio.wait_for(asyncio.gather(a, b), 3)
-    assert [r.status for r in done] == [DeploymentStatus.STOPPED] * 2
-    assert len(stops) == 1
-    assert fake.find(sidecar_name(new)) is not None
-    assert sidecar_net(new) not in fake.removed_networks
-    assert manager.get(new.deployment_id).status == DeploymentStatus.READY
+    b = None
+    try:
+        await asyncio.wait_for(in_drain.wait(), 3)
+        b = asyncio.create_task(manager.teardown(pair.deployment_id))
+        for _ in range(20):
+            await asyncio.sleep(0.01)
+        # 해체 도중 같은 그래프의 새 배포 — 해체의 정리가 새 배포의 사이드카를 지우지 않는다
+        new = await manager.deploy("solo")
+        gate.set()
+        done = await asyncio.wait_for(asyncio.gather(a, b), 3)
+        assert [r.status for r in done] == [DeploymentStatus.STOPPED] * 2
+        assert len(stops) == 1
+        assert fake.find(sidecar_name(new)) is not None
+        assert sidecar_net(new) not in fake.removed_networks
+        assert manager.get(new.deployment_id).status == DeploymentStatus.READY
+    finally:
+        gate.set()
+        pending = [t for t in (a, b) if t is not None]
+        await asyncio.gather(*pending, return_exceptions=True)
     await manager.launcher.stop_all()
 
 
@@ -277,6 +286,10 @@ async def test_a_cancelled_deploy_leaves_nothing_behind(overlap, monkeypatch):
         await t
     gate.set()
     assert running(fake) == []
+    assert fake.labeled({}) == (), "취소된 배포의 컨테이너가 남았다"
+    sidecar_nets = [n for n in fake.networks if "--mcp" in n]
+    assert sidecar_nets, "취소 전에 사이드카 네트워크가 만들어지지 않았다"
+    assert set(sidecar_nets) <= set(fake.removed_networks), "사이드카 네트워크가 남았다"
     assert (await manager.deploy("overlap")).status == DeploymentStatus.READY
     await manager.launcher.stop_all()
 

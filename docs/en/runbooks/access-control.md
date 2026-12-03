@@ -80,9 +80,13 @@ allowed. The cost is that revoking does not work during the outage.
    off — a revocation made during the outage — they drop their cached decisions, and the
    revocation applies from the next request.
 2. If a revocation cannot wait, stop the affected agents without the control plane:
-   `docker stop aaestro-<deployment>-<agent>-<replica>` (`docker ps --filter label=aaestro.agent=<agent>`
-   lists every replica of every deployment; stop all replicas of the affected deployment). When the control plane is back, tear the deployment
-   down so its record matches.
+   list the containers with
+   `docker ps --filter label=aaestro.agent=<agent> --format '{{.Names}}\t{{.Label "aaestro.deployment"}}'`
+   (every replica of every deployment, including re-attached containers that keep the older
+   `aaestro-<agent>-<replica>` name) and `docker stop` the names whose label is the affected
+   deployment. A container with an empty label predates the deployment label and the name does
+   not say whose it is (the runtime treats it as the deployment's only when no other live
+   deployment holds that agent); if the revocation is urgent, stop it too. When the control plane is back, tear the deployment down so its record matches.
 3. A registry that answers but **rejects** an enforcement point (a wrong enforcer token) is not an
    outage: that enforcement point drops its cache and denies everything. Fix the token; the
    alert is [AccessRegistryRejected](incident-response.md#accessregistryrejected).

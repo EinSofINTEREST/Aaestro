@@ -357,8 +357,8 @@ async def test_two_deployments_of_an_agent_run_their_own_sidecars(client, echo_i
         await sidecars.start(manifest, {}, deployment=dep_a)
         await sidecars.start(manifest, {}, deployment=dep_b)
         for host in cleanup:
-            found = client.find(host)
-            assert found is not None and client.inspect(found)["Running"] is True
+            # echo 이미지는 오래 살지 않으므로 running 이 아니라 존재만 본다
+            assert client.find(host) is not None
 
         net_a, net_b = sidecar_network(dep_a, agent), sidecar_network(dep_b, agent)
         assert net_a != net_b

@@ -41,6 +41,7 @@ from tests.e2e.conftest import (
     agent_container,
     api,
     deployed_containers,
+    known_deployments,
     plane_healthy,
     start_plane,
     stop,
@@ -206,16 +207,19 @@ def sidecar_names(deployment_id: str) -> tuple[str, str]:
 
 
 def remove_sidecars() -> None:
-    """어느 배포의 것이든 researcher 의 사이드카와 네트워크를 지운다 — 라벨 · 이름 꼬리로 찾는다."""
+    """이 세션의 배포가 띄운 researcher 의 사이드카와 네트워크만 지운다."""
+    known = known_deployments()
     found = docker(
-        "ps", "-aq", "--filter", "label=aaestro.role=mcp-sidecar",
+        "ps", "-a", "--format", '{{.ID}}\t{{.Label "aaestro.deployment"}}',
+        "--filter", "label=aaestro.role=mcp-sidecar",
         "--filter", "label=aaestro.agent=researcher", check=False,
     )  # fmt: skip
-    for container in found.split():
-        docker("rm", "-f", "-v", container, check=False)
-    nets = docker("network", "ls", "--format", "{{.Name}}", "--filter", "name=-researcher--mcp")
-    for network in nets.split():
-        docker("network", "rm", network, check=False)
+    for line in found.splitlines():
+        container, _, deployment = line.partition("\t")
+        if deployment in known:
+            docker("rm", "-f", "-v", container, check=False)
+    for deployment in known:
+        docker("network", "rm", sidecar_network(deployment, "researcher"), check=False)
 
 
 def build_proxy_image() -> None:
