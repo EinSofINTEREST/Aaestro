@@ -214,7 +214,17 @@ class AgentLauncher:
     """재부착 때 읽은 에이전트별 사이드카 몫 (서버마다 선언과 실제 한도 중 큰 쪽의 합, #649).
     사이드카는 레플리카가 아니라 (배포, 에이전트) 에 붙고 레플리카 교체 (`_replace`) 로 다시 서지
     않는다 — 그래서 레플리카 수명과 떼어 두고, 그 (배포, 에이전트) 의 레플리카가 모두 정지로
-    사라질 때 지운다."""
+    사라질 때 `sidecars_reserved` 로 옮긴다."""
+    sidecars_reserved: dict[tuple[str, str], tuple[ResourceTotals, str]] = field(
+        default_factory=dict
+    )
+    """레플리카가 없는데 사이드카가 남았을 수 있는 (배포, 에이전트) 의 (사이드카 몫, 그룹).
+
+    몫은 max(재부착 때 읽은 실제 한도, 선언 몫) 이다. 레플리카가 모두 정지하면 잡고 (`_forget`),
+    배포가 사이드카 제거를 확인하면 놓는다 (`release_sidecars`) — 해체가 사이드카를 치우는 동안과
+    제거에 실패해 LOST 로 남은 뒤에도 `admit` 이 센다 (#476 리뷰).
+    shortcut: 프로세스 메모리다 — control plane 재시작 뒤에는 LOST 배포에 남은 사이드카를 세지
+    않는다. 재부착이 레플리카 없는 배포의 사이드카를 읽게 되면 거기서 다시 잡는다."""
     _admitted: dict[tuple[str, str, int], AgentManifest] = field(default_factory=dict, init=False)
     """quota 를 통과했지만 아직 `launched` 에 오르지 않은 기동 — 동시 기동이 서로를 세게 한다."""
     _settling: dict[asyncio.Future[Any], tuple[str, list[AgentManifest]]] = field(
@@ -229,6 +239,14 @@ class AgentLauncher:
     _cursors: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
     _starting: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
     _forget_deferred: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _sidecars_gone: set[tuple[str, str]] = field(default_factory=set, init=False)
+    """미룬 정리를 기다리는 동안 해체가 사이드카 제거를 확인한 (배포, 에이전트) — 그 정리가 예약을
+    다시 잡지 않게 한다 (끝난 배포의 예약은 놓을 길이 없다).
+
+    기다리던 기동이 성공해도 지우지 않는다 — 그 레플리카는 사이드카 없이 돌 수 있고 (프록시 배포는
+    사이드카 네트워크에 직접 붙지 않는다), 교체 (`_replace`) 는 사이드카를 다시 세우지 않으니 그
+    레플리카의 정지도 예약할 몫이 없다. `_forget` 이 소비할 때만 지운다. 배포 id 는 배포마다 새로
+    만들고 다시 쓰지 않으므로 남은 표시가 다른 배포에 닿지 않는다."""
     _monitors: dict[tuple[str, str, int], asyncio.Task[None]] = field(
         default_factory=dict, init=False
     )
@@ -419,7 +437,7 @@ class AgentLauncher:
                 if slot in self._forget_deferred:
                     self._forget_deferred.discard(slot)
                     if not self.replicas_of(agent, deployment=deployment):
-                        self._forget(deployment, agent)
+                        self._forget(deployment, agent, manifest)
 
     def _settle(self, manifest: AgentManifest, *, deployment: str, replica: int) -> None:
         """실패 · 취소된 기동의 정리가 엔진에 넘어갔으면 끝날 때까지 quota 자리를 옮겨 쥔다.
@@ -635,6 +653,8 @@ class AgentLauncher:
             sidecars = [sidecar_demand(held) for held in helds]
             if owner in self.sidecars_held:
                 sidecars.append(self.sidecars_held[owner])
+            if owner in self.sidecars_reserved:
+                sidecars.append(self.sidecars_reserved[owner][0])
             demand = ResourceTotals(
                 cpu_cores=max(r.cpu_cores for r in each) * len(owned)
                 + max(s.cpu_cores for s in sidecars),
@@ -645,6 +665,12 @@ class AgentLauncher:
             host = host.plus(demand)
             if group is not None and any(held.group == group.name for held in helds):
                 members = members.plus(demand)
+        for owner, (reserved, member_of) in self.sidecars_reserved.items():
+            if owner in slots:
+                continue  # 위에서 그 자리의 사이드카 몫과 함께 셌다
+            host = host.plus(reserved)
+            if group is not None and member_of == group.name:
+                members = members.plus(reserved)
         try:
             if group is not None:
                 check_group_totals(group, members, agent=manifest.name)
@@ -1355,6 +1381,10 @@ class AgentLauncher:
             # 없는 레플리카는 멈출 것이 없다 — 전부로 떨어지면 되감기가 형제를 죽인다 (#493)
             found = self.launched.get((deployment, agent, replica))
             targets = [] if found is None else [found]
+        # 사이드카 몫을 잡을 선언 — 레플리카가 목록에서 빠지기 전에 읽는다
+        manifest = next(
+            (t.restart_args["manifest"] for t in targets if "manifest" in t.restart_args), None
+        )
         for launched in targets:
             key = (deployment, agent, launched.replica)
             launched = await self._quiesce(launched)
@@ -1408,7 +1438,7 @@ class AgentLauncher:
             if self._starting.get((deployment, agent)):
                 self._forget_deferred.add((deployment, agent))  # 끝나는 기동이 마저 판단한다
             else:
-                self._forget(deployment, agent)
+                self._forget(deployment, agent, manifest)
 
     async def release(self, agent: str, *, deployment: str, replica: int) -> None:
         """붙였던 레플리카를 Stopped 로 남긴다 — 감시 · 재시작 · 라우팅에서만 빼고 컨테이너는 둔다.
@@ -1444,15 +1474,48 @@ class AgentLauncher:
         await self._cancel_restart(key)
         return self.launched.get(key, launched)
 
-    def _forget(self, deployment: str, agent: str) -> None:
-        """레플리카가 없는 (배포, 에이전트) 의 토큰 · 라우팅 커서 · 재부착 사이드카 몫을 버린다.
+    def _forget(self, deployment: str, agent: str, manifest: AgentManifest | None) -> None:
+        """레플리카가 없는 (배포, 에이전트) 의 토큰 · 커서를 버리고 사이드카 몫을 예약으로 옮긴다.
 
-        몫도 토큰과 같은 때 버린다: 기동 중인 레플리카가 있으면 사이드카가 살아 있으니 그 기동이
-        끝날 때까지 남긴다 (#649).
+        사이드카는 레플리카보다 늦게 치워진다 — 해체가 `sidecars.stop` 으로 지우고 성공을 확인해야
+        예약이 풀린다 (`release_sidecars`). 기동 중인 레플리카가 있으면 그 기동이 끝날 때까지
+        부르지 않는다 (#649). 선언을 모르면 (restart_args 없이 붙인 레플리카) 있던 예약을 둔다.
         """
         self.issuer.forget(deployment, agent)
         self._cursors.pop((deployment, agent), None)
-        self.sidecars_held.pop((deployment, agent), None)
+        held = self.sidecars_held.pop((deployment, agent), None)
+        if (deployment, agent) in self._sidecars_gone:
+            self._sidecars_gone.discard((deployment, agent))  # 해체가 이미 지웠다
+        elif manifest is not None:
+            self.reserve_sidecars(manifest, deployment=deployment, held=held)
+
+    def reserve_sidecars(
+        self, manifest: AgentManifest, *, deployment: str, held: ResourceTotals | None = None
+    ) -> None:
+        """이 (배포, 에이전트) 의 사이드카가 남았을 수 있다 — 레플리카 없이도 quota 에 센다.
+
+        몫은 선언 · 실제 한도 (`held`) · 이미 잡은 예약의 성분별 최댓값이다. 사이드카가 없는
+        에이전트는 잡지 않는다.
+        """
+        key = (deployment, manifest.name)
+        parts = [sidecar_demand(manifest)]
+        if held is not None:
+            parts.append(held)
+        if key in self.sidecars_reserved:
+            parts.append(self.sidecars_reserved[key][0])
+        total = ResourceTotals(
+            cpu_cores=max(p.cpu_cores for p in parts),
+            memory_bytes=max(p.memory_bytes for p in parts),
+        )
+        if total.cpu_cores or total.memory_bytes:
+            self.sidecars_reserved[key] = (total, manifest.group)
+
+    def release_sidecars(self, agent: str, *, deployment: str) -> None:
+        """이 (배포, 에이전트) 의 사이드카가 모두 지워졌다 — 예약을 놓는다 (없으면 그대로)."""
+        self.sidecars_reserved.pop((deployment, agent), None)
+        if (deployment, agent) in self._forget_deferred:
+            # 기동이 끝나며 돌 미룬 정리가 이미 지운 사이드카를 다시 예약하지 않게
+            self._sidecars_gone.add((deployment, agent))
 
     async def _drain(self, launched: LaunchedAgent) -> None:
         """02 Lifecycle 4 — 진행 중 태스크가 끝나길 기다린 뒤에 정지한다.

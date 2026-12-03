@@ -980,9 +980,12 @@ def with_sidecar_cpu(cpu: str, *, name: str = "echo") -> AgentManifest:
     return AgentManifest.model_validate(doc)
 
 
-async def stop_the_adopted_replica_while_another_starts(*, fail: bool) -> AgentLauncher:
+async def stop_the_adopted_replica_while_another_starts(
+    *, fail: bool, released: bool = False
+) -> AgentLauncher:
     """실제 1.0 · 선언 0.25 인 사이드카로 레플리카 0 을 재부착하고, 레플리카 1 이 엔진 기동을
-    기다리는 동안 레플리카 0 을 멈춘 뒤 기동을 끝낸다 (``fail`` 이면 기동이 실패한다)."""
+    기다리는 동안 레플리카 0 을 멈춘 뒤 기동을 끝낸다 (``fail`` 이면 기동이 실패한다).
+    ``released`` 면 기동이 끝나기 전에 해체가 사이드카 제거를 확인한다 (`release_sidecars`)."""
     from aaestro.runtime.sidecars import McpSidecars
 
     client = FakeDockerClient()
@@ -1008,6 +1011,8 @@ async def stop_the_adopted_replica_while_another_starts(*, fail: bool) -> AgentL
     )
     await entered.wait()
     await agents.stop("echo", replica=0, deployment=TEST_DEPLOYMENT)
+    if released:
+        agents.release_sidecars("echo", deployment=TEST_DEPLOYMENT)
     gate.set()
     if fail:
         with pytest.raises(AaestroError):
@@ -1035,6 +1040,33 @@ async def test_a_sidecar_share_outlives_a_stop_while_another_replica_starts():
 
     assert caught.value.code == ErrorCode.RT_006
     await agents.stop_all()
+
+
+@pytest.mark.parametrize("released", [True, False])
+async def test_a_deferred_forget_reserves_the_sidecars_only_if_their_removal_was_not_confirmed(
+    released,
+):
+    """미룬 정리가 해체의 사이드카 제거 확인 뒤에 돌면 예약하지 않는다 — 다시 잡으면 STOPPED 배포의
+    예약이라 놓을 길이 없다. 확인이 없었으면 (제거 실패 · 아직 안 지움) 예약한다. 토큰은 둘 다
+    버린다."""
+    agents = await stop_the_adopted_replica_while_another_starts(fail=True, released=released)
+
+    assert agents.launched == {}
+    assert ((TEST_DEPLOYMENT, "echo") in agents.sidecars_reserved) is not released
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") is None
+
+
+async def test_a_replica_started_after_its_sidecars_were_removed_reserves_nothing_on_stop():
+    """해체가 사이드카 제거를 확인한 뒤 기다리던 기동이 성공해도, 그 레플리카의 정지는 이미 지운
+    사이드카를 예약하지 않는다 — 배포는 STOPPED 라 그 예약은 놓을 길이 없다. 표시는 그 정지의
+    정리가 소비한다."""
+    agents = await stop_the_adopted_replica_while_another_starts(fail=False, released=True)
+    assert (TEST_DEPLOYMENT, "echo", 1) in agents.launched
+
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
+
+    assert (TEST_DEPLOYMENT, "echo") not in agents.sidecars_reserved
+    assert (TEST_DEPLOYMENT, "echo") not in agents._sidecars_gone  # noqa: SLF001 — 소비됐다
 
 
 async def test_a_sidecar_share_is_dropped_when_the_pending_start_fails():

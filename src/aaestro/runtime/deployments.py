@@ -798,11 +798,16 @@ class DeploymentManager:
             await self._wait_ready(launched)
         except BaseException as err:
             await self._rollback(launched)
-            survivors = [
-                name
-                for name in attempted
-                if await self.sidecars.stop(name, deployment=deployment_id)
-            ]
+            survivors = []
+            for manifest in manifests:
+                if manifest.name not in attempted:
+                    continue
+                if await self.sidecars.stop(manifest.name, deployment=deployment_id):
+                    survivors.append(manifest.name)
+                    # 레플리카가 서지 못했어도 사이드카는 섰을 수 있다 — 남은 몫을 quota 에 센다
+                    self.launcher.reserve_sidecars(manifest, deployment=deployment_id)
+                else:
+                    self.launcher.release_sidecars(manifest.name, deployment=deployment_id)
             self._release_ports(deployment_id, provisions)
             # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
             self._revoke_identities(deployment_id)
@@ -902,7 +907,9 @@ class DeploymentManager:
             # 지우지 못한 사이드카는 다음 배포가 갈아 끼우지 않는다 (이름이 배포마다 다르다) — LOST
             for name in names:
                 if await self.sidecars.stop(name, deployment=record.deployment_id):
-                    survivors.append(name)
+                    survivors.append(name)  # 몫은 launcher 의 예약에 남는다 — 다음 해체가 놓는다
+                else:
+                    self.launcher.release_sidecars(name, deployment=record.deployment_id)
             # launcher 가 모르는 컨테이너 (control plane 재시작 전에 뜬 것) 도 치운다. 사이드카도
             # 같은 라벨을 달아 sidecars.stop 이 놓친 것이 있으면 여기서 한 번 더 지워진다 (멱등).
             # 정지가 넘어진 이름은 launcher 가 아직 감시하므로 라벨로 지우지 않는다

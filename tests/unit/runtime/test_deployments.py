@@ -4784,3 +4784,138 @@ async def test_reattach_verifies_and_reserves_an_old_named_container(
     assert second.launcher.ports is not None
     assert set(second.launcher.ports.assigned.values()) == held
     await first.launcher.stop_all()
+
+
+# --- 해체가 남긴 사이드카의 quota 몫 (#476 리뷰) ---------------------------------------
+
+
+def beta_fits(manager: DeploymentManager) -> bool:
+    """beta 하나를 더 띄울 자리가 있는가 — launcher 의 quota 판정만 본다."""
+    try:
+        manager.launcher.admit(manager.catalog.agent("beta"), deployment="dep-probe")
+    except AaestroError as err:
+        assert err.code == ErrorCode.RT_006
+        return False
+    return True
+
+
+def sidecars_not_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """사이드카 컨테이너 제거가 실패한다 — 해체는 그 배포를 LOST 로 남긴다."""
+    from aaestro.runtime.sidecars import McpSidecars
+
+    async def refuse(self, agent, container_id):
+        return False
+
+    monkeypatch.setattr(McpSidecars, "_discard", refuse)
+
+
+async def test_a_sidecar_left_by_a_teardown_keeps_its_share_until_one_removes_it(
+    workspace, docker, healthy, monkeypatch
+):
+    """재부착하지 않은 배포는 선언 몫으로 센다 — LOST 로 남은 동안 세고, 다음 해체가 지우면 놓는다.
+
+    global 한도 2.0: 남은 사이드카 1.0 + beta 1.5 = 2.5 는 거절, 사이드카가 없으면 1.5 로 통과.
+    """
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
+    manager = sidecar_manager(workspace, docker)
+    record = await manager.deploy("first")
+    sized(workspace, "beta", "1.5")
+    with monkeypatch.context() as patch:
+        sidecars_not_removed(patch)
+        lost = await manager.teardown(record.deployment_id)
+    assert lost.status == DeploymentStatus.LOST
+    assert manager.launcher.replicas_of("alpha", deployment=record.deployment_id) == []
+
+    assert not beta_fits(manager), "LOST 로 남은 사이드카의 몫이 빠졌다"
+
+    stopped = await manager.teardown(record.deployment_id)
+    assert stopped.status == DeploymentStatus.STOPPED
+    assert beta_fits(manager), "지운 사이드카의 몫이 남았다"
+
+
+@pytest.mark.parametrize(("beta", "fits"), [("1.5", False), ("1.0", True)])
+async def test_a_left_reattached_sidecar_keeps_the_limits_it_was_started_with(
+    workspace, docker, healthy, monkeypatch, beta, fits
+):
+    """재부착한 사이드카는 실제 한도로 남는다 — 실제 1.0 + beta 1.5 = 2.5 는 거절 (선언 0.25 로
+    세면 1.75 로 통과한다). 대조군 beta 1.0 은 딱 2.0."""
+    store = InMemoryDeploymentStore()
+    second = await reattached_with_a_shrunk_sidecar(workspace, docker, store)
+    sidecars_not_removed(monkeypatch)
+    lost = await second.teardown(second.first_deployment.deployment_id)
+    assert lost.status == DeploymentStatus.LOST
+    sized(workspace, "beta", beta)
+
+    assert beta_fits(second) is fits
+
+
+async def test_a_teardown_counts_the_sidecars_while_it_removes_them(
+    workspace, docker, healthy, monkeypatch
+):
+    """레플리카를 멈춘 뒤 사이드카를 치우기 전까지도 사이드카는 돈다 — 그 사이에도 몫을 센다."""
+    from aaestro.runtime.sidecars import McpSidecars
+
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
+    manager = sidecar_manager(workspace, docker)
+    record = await manager.deploy("first")
+    sized(workspace, "beta", "1.5")
+    seen: list[bool] = []
+    original = McpSidecars.stop
+
+    async def stop(self, agent, *, deployment):
+        if agent == "alpha":
+            seen.append(beta_fits(manager))
+        return await original(self, agent, deployment=deployment)
+
+    monkeypatch.setattr(McpSidecars, "stop", stop)
+
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+    assert seen == [False], "해체 도중 사이드카의 몫이 빠졌다"
+    assert beta_fits(manager)
+
+
+async def test_a_failed_deploy_counts_the_sidecars_it_could_not_remove(
+    workspace, docker, healthy, monkeypatch
+):
+    """레플리카가 서기 전에 넘어진 배포도 사이드카는 섰을 수 있다 — 되감기가 못 지우면 센다."""
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")
+    manager = sidecar_manager(workspace, docker)
+
+    async def broken_start(self, manifest, **kwargs):
+        raise RuntimeError("daemon hiccup")
+
+    monkeypatch.setattr(AgentLauncher, "start", broken_start)
+    sidecars_not_removed(monkeypatch)
+    with pytest.raises(RuntimeError):
+        await manager.deploy("first")
+    [record] = manager.deployments()
+    assert record.status == DeploymentStatus.LOST
+    assert docker.find(sidecar_name(record)) is not None, "사이드카가 서지 않았다 — 검사가 공허하다"
+    sized(workspace, "beta", "1.5")
+
+    assert not beta_fits(manager), "되감기가 남긴 사이드카의 몫이 빠졌다"
+
+
+async def test_a_sidecar_reservation_is_not_counted_twice_beside_its_replicas(
+    workspace, docker, healthy
+):
+    """레플리카가 있는 자리는 예약을 사이드카 몫의 후보로만 센다 — alpha 0.5 + 사이드카 1.0 + beta
+    0.5 = 2.0 은 통과한다. 두 번 세면 3.0 이다."""
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")
+    manager = sidecar_manager(workspace, docker)
+    record = await manager.deploy("first")
+    manager.launcher.reserve_sidecars(
+        manager.catalog.agent("alpha"), deployment=record.deployment_id
+    )
+    sized(workspace, "beta", "0.5")
+
+    assert beta_fits(manager)
+    await manager.launcher.stop_all()
