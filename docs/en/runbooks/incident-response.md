@@ -93,6 +93,22 @@ More than five restarts in ten minutes.
    `runtime.health_check.startup_grace_s` and `orchestrator.deployment_ready_timeout_s` together;
    raising only the grace lets the deployment give up first (`RT_002`).
 
+**Sidecars are not counted.** An MCP sidecar (`transport` with a `sidecar:` block) is restarted by
+Docker, not by the runtime: `on-failure` with at most five retries (`SIDECAR_RESTART`). Docker's
+count has no time window and is only reset when the container is recreated, unlike the agent's
+five-in-ten-minutes ceiling. The runtime does not count these restarts, so
+`aaestro_container_restarts_total` covers agent containers only and neither `ContainerRestartLoop`
+nor `AgentFailed` fires for a sidecar crash loop.
+
+1. Look for it directly: `docker ps -a --filter label=aaestro.role=mcp-sidecar --filter label=aaestro.agent=<agent>`,
+   then `docker inspect -f '{{.RestartCount}} {{.State.Status}}' <container>`. `RestartCount` near 5
+   with `exited` means Docker gave up.
+2. Once Docker gives up, the server is gone for that agent. Tool calls fail with `MCP_004`; after
+   reconnect attempts are exhausted the health component `mcp:<server>` is `unhealthy` (an
+   `optional: true` server is reported `degraded` with `optional server unavailable` instead, so the
+   agent is not restarted for it).
+3. Fix the cause (`docker logs <container>`), then redeploy the agent — the sidecar is replaced.
+
 ### AgentFailed
 
 A replica's restarts ended in **Failed** — the runtime will not restart it again.
