@@ -4,14 +4,14 @@
 운영자가 레지스트리에서 회수·강등하면 컨테이너를 건드리지 않고 다음 요청부터 바뀌어야 하고,
 Memory Service 를 재시작해도 신원은 통해야 하며, 레지스트리가 멈추면 캐시 규칙대로 동작해야 한다.
 
-Memory Service 는 compose 의 토큰 모드 서비스와 따로, **레지스트리 모드**로 하나 더 세운다.
+Memory Service 는 compose 의 서비스와 따로 하나 더 세운다 — 재시작 시나리오가 이 서비스를
+직접 내렸다 올리기 때문이다.
 control plane 은 호스트에서 돌므로 컨테이너가 `host-gateway` 로 닿도록 모든 주소에 바인드한다
 (그래서 control 토큰과 강제 지점 토큰이 둘 다 필요하다).
 """
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterator
 from typing import Any
 
@@ -19,11 +19,12 @@ import pytest
 
 from tests.e2e.conftest import (
     CONTROL_PORT,
+    ENFORCER_TOKEN,
     NETWORK,
     REPO_ROOT,
     api,
+    container_healthy,
     deployed_containers,
-    memory_tokens,
     plane_healthy,
     start_plane,
     stop,
@@ -34,7 +35,6 @@ from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
-ENFORCER_TOKEN = "e2e-enforcer-token"  # noqa: S105
 MEMORY = "aaestro-e2e-memory-registry"
 MEMORY_ALIAS = "memory-registry"
 AGENT = "aaestro-researcher-0"
@@ -83,7 +83,7 @@ def start_memory(network: str = NETWORK, *, also: tuple[str, ...] = ()) -> None:
 
 
 def memory_ready() -> bool:
-    return docker("inspect", "-f", "{{.State.Health.Status}}", MEMORY, check=False) == "healthy"
+    return container_healthy(MEMORY)
 
 
 @pytest.fixture
@@ -97,10 +97,8 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
             "access_agent_url": f"http://host.docker.internal:{CONTROL_PORT}",
         },
     )
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
     env = {"AAESTRO_MEMORY_URL": f"http://{MEMORY_ALIAS}:8090"}
-    state = {"start": lambda: start_plane(config_dir, tokens_path, env=env)}
+    state = {"start": lambda: start_plane(config_dir, env=env)}
     state["process"] = state["start"]()
     start_memory()
     try:
