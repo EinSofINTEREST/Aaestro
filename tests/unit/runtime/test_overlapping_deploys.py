@@ -142,9 +142,10 @@ async def test_rewinding_a_failed_overlapping_deploy_spares_the_running_deployme
         return await original(self, spec)
 
     monkeypatch.setattr(DockerEngine, "start", alpha_fails)
-    with pytest.raises(AaestroError):
+    with pytest.raises(AaestroError) as raised:
         await manager.deploy("overlap")
     assert injected, "주입한 RT_001 에 닿지 않았다"
+    assert raised.value.code == ErrorCode.RT_001
     assert fake.find(sidecar_name(first)) == sc and sc not in fake.removed
     assert sidecar_net(first) not in fake.removed_networks
     assert ports(manager) == p
