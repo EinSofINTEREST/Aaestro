@@ -13,6 +13,7 @@ from structlog.testing import capture_logs
 
 from aaestro.config import SecretsConfig
 from aaestro.core.errors import AaestroError
+from aaestro.runtime import secret_source
 from aaestro.runtime.scope import SecretScope
 from aaestro.runtime.secret_source import (
     MAX_SECRET_BYTES,
@@ -57,6 +58,10 @@ def rejected(source: FileSecretSource, scope: SecretScope, owner: str | None, ke
     assert err.code == "CFG_002"
     assert FAKE not in str(err)
     assert FAKE not in repr(err.details)
+    # 키 이름도 싣지 않는다 — 경로의 키 자리는 가린다 (#386)
+    assert key not in err.message
+    assert key not in repr(err.details).replace("<key>", "")
+    assert err.__cause__ is None or not isinstance(err.__cause__, OSError)
     return err.message
 
 
@@ -72,6 +77,14 @@ def test_env_source_excludes_framework_keys():
     with pytest.raises(AaestroError) as exc_info:
         source.value(GLOBAL, None, "AAESTRO_A2A_SIGNING_KEY")
     assert exc_info.value.code == "CFG_002"
+
+
+def test_env_source_failure_carries_the_index_not_the_key():
+    with pytest.raises(AaestroError) as exc_info:
+        EnvSecretSource({}).value(GROUP, "research", "sk_live_FAKE", index=2)
+
+    assert exc_info.value.details == {"scope": "group", "group": "research", "index": 2}
+    assert "sk_live_FAKE" not in str(exc_info.value)
 
 
 def test_env_source_local_scope_is_empty():
@@ -169,13 +182,20 @@ def test_writable_by_group_or_others_is_rejected(root, mode):
 def test_readable_by_others_warns_and_passes(root):
     put(root, "global/KEY", FAKE, mode=0o644)
 
-    with capture_logs() as logs:
-        value = FileSecretSource(root).value(GLOBAL, None, "KEY")
+    put(root, "agents/writer/WKEY", FAKE, mode=0o644)
+    source = FileSecretSource(root)
 
-    assert value == FAKE
+    with capture_logs() as logs:
+        values = [source.value(GLOBAL, None, "KEY") for _ in range(3)]
+        source.value(LOCAL, "writer", "WKEY", index=1)
+
+    assert values == [FAKE] * 3
     warnings = [e for e in logs if e["event"] == "secret file is readable by others"]
-    assert len(warnings) == 1
-    assert warnings[0]["key"] == "KEY"
+    # 경로마다 한 번 — 세 번 읽어도 하나
+    assert [w.get("path") for w in warnings] == ["global/<key>", "agents/writer/<key>"]
+    assert warnings[1]["agent"] == "writer"
+    assert warnings[1]["index"] == 1
+    assert "KEY" not in repr(logs).replace("<key>", "")
     assert FAKE not in repr(logs)
 
 
@@ -326,7 +346,7 @@ def test_key_that_is_not_an_env_name_is_rejected(root, key):
     with pytest.raises(AaestroError) as exc_info:
         FileSecretSource(root).value(GLOBAL, None, key)
     assert exc_info.value.code == "CFG_002"
-    assert exc_info.value.details["key"] == ""  # 받은 이름은 싣지 않는다
+    assert exc_info.value.details == {"scope": "global"}  # 받은 이름은 싣지 않는다
 
 
 @pytest.mark.parametrize("owner", ["..", "a/b", "../agents/x", "Writer", None])
@@ -336,7 +356,7 @@ def test_owner_that_is_not_a_name_is_rejected(root, owner):
     with pytest.raises(AaestroError) as exc_info:
         FileSecretSource(root).value(LOCAL, owner, "KEY")
     assert exc_info.value.code == "CFG_002"
-    assert "owner" not in exc_info.value.details
+    assert set(exc_info.value.details) == {"scope"}
 
 
 def test_global_with_an_owner_is_rejected(root):
@@ -402,3 +422,119 @@ def test_open_rejects_dir_writable_by_others(tmp_path, root):
     with pytest.raises(AaestroError) as exc_info:
         open_secret_source(files(root), repo_root=repo, environ={})
     assert exc_info.value.code == "CFG_001"
+
+
+# --- 파일시스템 오류 ------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+@pytest.mark.parametrize("blocked", ["groups", "groups/research"])
+def test_unreadable_directory_is_cfg_002_not_a_raw_os_error(root, blocked):
+    put(root, "groups/research/KEY", FAKE)
+    (root / blocked).chmod(0o000)
+    source = FileSecretSource(root)
+    try:
+        for call in (
+            lambda: source.value(GROUP, "research", "KEY"),
+            lambda: source.keys(GROUP, "research"),
+        ):
+            with pytest.raises(AaestroError) as exc_info:
+                call()
+            err = exc_info.value
+            assert err.code == "CFG_002"
+            assert err.details["cause"] == "PermissionError"
+            assert err.details["path"].startswith("groups")
+            # OSError 의 문자열은 키 이름이 든 경로를 싣는다 — 체인을 끊는다
+            assert err.__cause__ is None
+            assert err.__context__ is None
+            assert "KEY" not in repr(err.details).replace("<key>", "")
+    finally:
+        (root / blocked).chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+def test_unreadable_file_is_cfg_002(root):
+    put(root, "global/KEY", FAKE, mode=0o000)
+
+    message = rejected(FileSecretSource(root), GLOBAL, None, "KEY")
+
+    assert message == "secret source cannot be read"
+
+
+# --- 소유자 (2026-12-03 결정) -----------------------------------------------------
+
+
+def test_trusted_owner_is_root_or_this_user(monkeypatch):
+    monkeypatch.setattr(secret_source.os, "geteuid", lambda: 4242)
+
+    assert secret_source._trusted_owner(0)
+    assert secret_source._trusted_owner(4242)
+    assert not secret_source._trusted_owner(4243)
+
+
+def test_directory_owned_by_someone_else_is_rejected(root, monkeypatch):
+    put(root, "global/KEY", FAKE)
+    source = FileSecretSource(root)
+    # 이 사용자가 만든 트리를 "남의 것" 으로 보이게 — root 권한 없이 결정적으로
+    monkeypatch.setattr(secret_source.os, "geteuid", lambda: os.getuid() + 1)
+
+    assert "not owned" in rejected(source, GLOBAL, None, "KEY")
+    with pytest.raises(AaestroError):
+        source.keys(GLOBAL, None)
+
+
+def test_file_owned_by_someone_else_is_rejected(root, monkeypatch):
+    put(root, "global/KEY", FAKE)
+    real_fstat = os.fstat
+
+    def foreign_fstat(fd: int) -> os.stat_result:
+        fields = list(real_fstat(fd))
+        fields[4] = os.getuid() + 1  # st_uid
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(secret_source.os, "fstat", foreign_fstat)
+
+    assert "file is not owned" in rejected(FileSecretSource(root), GLOBAL, None, "KEY")
+
+
+def test_root_owned_by_someone_else_is_cfg_001(tmp_path, root, monkeypatch):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    monkeypatch.setattr(secret_source.os, "geteuid", lambda: os.getuid() + 1)
+
+    with pytest.raises(AaestroError) as exc_info:
+        open_secret_source(files(root), repo_root=repo, environ={})
+    assert exc_info.value.code == "CFG_001"
+    assert "not owned" in exc_info.value.message
+
+
+def test_kubernetes_sticky_world_writable_root_is_rejected(tmp_path, root):
+    # 2026-12-03 결정: k8s 의 1777 루트는 받지 않는다 (안내는 #894)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    put(root, "..2026_01_01/global/KEY", FAKE)
+    (root / "..data").symlink_to("..2026_01_01")
+    (root / "global").symlink_to("..data/global")
+    root.chmod(0o1777)
+
+    with pytest.raises(AaestroError) as exc_info:
+        open_secret_source(files(root), repo_root=repo, environ={})
+    assert exc_info.value.code == "CFG_001"
+    assert "directory is writable" in rejected(FileSecretSource(root), GLOBAL, None, "KEY")
+
+
+# --- keys() 가 나열하는 것 -------------------------------------------------------
+
+
+def test_keys_lists_regular_files_and_inside_links_only(root, tmp_path):
+    put(root, "global/FILE_KEY", FAKE)
+    put(root, "global/real", FAKE)
+    (root / "global" / "LINK_KEY").symlink_to("real")
+    (root / "global" / "DIR_KEY").mkdir()
+    os.mkfifo(root / "global" / "FIFO_KEY")
+    put(tmp_path, "outside", FAKE)
+    (root / "global" / "OUT_KEY").symlink_to("../../outside")
+    (root / "global" / "DANGLING_KEY").symlink_to("nowhere")
+    (root / "global" / "DIRLINK_KEY").symlink_to("DIR_KEY")
+
+    assert FileSecretSource(root).keys(GLOBAL, None) == {"FILE_KEY", "LINK_KEY", "real"}
