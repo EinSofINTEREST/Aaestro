@@ -17,6 +17,7 @@ from aaestro import catalog as catalog_module
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
 from tests.fixtures.access import access_workspace, age, agent, write
+from tests.fixtures.topologies import mission_dict
 
 
 @pytest.fixture
@@ -52,7 +53,8 @@ def test_an_unchanged_declaration_is_parsed_once(workspace, reads):
     catalog.group("research")
     catalog.group("research")
 
-    assert second is first
+    assert second == first
+    assert second is not first, "호출자마다 독립된 객체"
     assert len(reads) == 2, "에이전트 한 번, 그룹 한 번"
 
 
@@ -133,6 +135,32 @@ def test_a_linked_alias_fails_the_name_check_whatever_was_read_before(workspace,
         with pytest.raises(AaestroError) as exc_info:
             lookup("alias")
         assert exc_info.value.code == ErrorCode.VAL_002
+
+
+def test_mutating_a_returned_graph_does_not_reach_the_next_lookup(tmp_path, reads):
+    write(tmp_path / "graphs" / "research-pipeline.yaml", mission_dict())
+    age(tmp_path)
+    catalog = Catalog.under(tmp_path)
+
+    for _ in range(2):  # 담을 때 돌려준 객체, 꺼낼 때 돌려준 객체 둘 다
+        returned = catalog.graph("research-pipeline")
+        returned.spec.nodes[0].input_map["query"] = "state.tampered"
+        returned.spec.nodes[0].input_map["extra"] = "state.extra"
+
+    assert catalog.graph("research-pipeline").spec.nodes[0].input_map == {"query": "state.query"}
+    assert len(reads) == 1, "캐시는 그대로 쓰인다"
+
+
+@pytest.mark.parametrize(("lookup", "name"), [("agent", "worker"), ("group", "research")])
+def test_mutating_a_returned_declaration_does_not_reach_the_next_lookup(workspace, lookup, name):
+    """매니페스트 · 그룹은 지금 중첩 dict · list 가 없다 — frozen 을 우회한 쓰기로 본다."""
+    catalog = Catalog.under(workspace)
+    get = getattr(catalog, lookup)
+
+    for _ in range(2):
+        object.__setattr__(get(name).metadata, "version", "9.9.9")
+
+    assert get(name).metadata.version == "0.1.0"
 
 
 def test_a_deleted_declaration_is_not_found_and_leaves_no_entry(workspace):

@@ -365,7 +365,8 @@ class Catalog:
     """단건 조회 (``agent`` · ``group`` · ``graph``) 의 파싱 캐시 (#322) — 권한 판정마다 같은 선언을
     다시 파싱 · 검증하지 않는다. 키는 (정규 경로, 모델, 조회한 이름), 값은 (지문, 모델) 이다 —
     이름이 키에 있어야 링크로 같은 파일에 닿는 다른 이름이 이름-위치 검사를 건너뛰지 못한다.
-    반환 모델은 전부 frozen 이라 여러 호출이 같은 객체를 나눠 가져도 안전하다. 실패는 담지 않는다.
+    모델은 frozen 이어도 얕게만 언다 (``input_map`` 같은 dict · list 는 고칠 수 있다) — 그래서
+    호출자는 늘 캐시와 독립된 깊은 복사본을 받는다. 실패는 담지 않는다.
 
     authoring 라우트는 ``to_thread`` 로 이 카탈로그를 부른다 — 락 없이 dict 의 한 번의 get ·
     대입 · pop · clear 만 쓴다 (GIL 아래 원자적). 경쟁해도 값은 늘 그 지문 동안 읽은 내용이라
@@ -401,7 +402,7 @@ class Catalog:
         stamp = _stamp(path)
         hit = self._parsed.get(slot)
         if stamp is not None and hit is not None and hit[0] == stamp:
-            return cast(T, hit[1])
+            return cast(T, hit[1].model_copy(deep=True))
         parsed = _checked(path, model, key, located=located)
         # 읽는 사이 파일이 바뀌었으면 담지 않는다 — 옛 지문에 새 내용이 묶이지 않게
         window_ns = RECENT_WRITE_WINDOW_S * 1e9
@@ -409,7 +410,7 @@ class Catalog:
         if stamp is not None and not recent and _stamp(path) == stamp:
             if len(self._parsed) >= PARSED_CACHE_LIMIT:
                 self._parsed.clear()
-            self._parsed[slot] = (stamp, parsed)
+            self._parsed[slot] = (stamp, parsed.model_copy(deep=True))
         return parsed
 
     # --- agents ----------------------------------------------------------------
