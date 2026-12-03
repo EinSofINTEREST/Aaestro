@@ -24,7 +24,7 @@ from aaestro.artifacts.store import parse_ref, storage_error
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from aaestro.artifacts.store import FilesystemArtifactStore
 
@@ -219,23 +219,16 @@ class ScopedArtifacts:
     ) -> str:
         """quota 검사와 쓰기 — quota 가 있으면 스코프 디렉토리의 flock 안에서."""
         if self.quotas.get(scope) is None:
-            return await store.put(key, data)
+            return await _outlive_caller(_in_executor(store.put_blocking, key, data))
         fd = await _quota_flock(store)
         # 제출 전에는 await 가 없어 취소가 끼어들 창이 없고, 제출 뒤 (큐 대기 포함) 의 취소는
         # shield 가 막는다 — work item 이 취소되지 않아 fd 는 항상 스레드가 닫는다
-        loop = asyncio.get_running_loop()
         try:
-            job = loop.run_in_executor(
-                None,
-                contextvars.copy_context().run,
-                functools.partial(self._check_and_write, fd, scope, store, key, data),
-            )
+            job = _in_executor(self._check_and_write, fd, scope, store, key, data)
         except BaseException:
             os.close(fd)  # 제출 실패 — 스레드가 fd 를 받지 못했으니 여기서 닫는다
             raise
-        # 호출자가 떠나면 결과를 읽는 쪽이 없다 — 예외가 "never retrieved" 로 새지 않게 소비한다
-        job.add_done_callback(lambda done: done.cancelled() or done.exception())
-        return await asyncio.shield(job)
+        return await _outlive_caller(job)
 
     def _check_and_write(
         self, fd: int, scope: ArtifactScope, store: FilesystemArtifactStore, key: str, data: bytes
@@ -255,12 +248,7 @@ class ScopedArtifacts:
         """쓰기 태스크의 소유자 — 락을 놓고, 호출자가 떠난 뒤의 실패도 남긴다."""
         self._writes.discard(write)
         self._write_lock.release()
-        err = None if write.cancelled() else write.exception()
-        # quota 초과는 호출자가 받는 정상 거절이다 — 경고로 남기지 않는다
-        if err is not None and not (
-            isinstance(err, AaestroError) and err.code == ErrorCode.ART_002
-        ):
-            log.warning("artifact write failed", error_type=type(err).__name__)
+        _warn_write_failure(write)
 
     async def get(self, ref: str) -> bytes:
         """Read from whichever declared scope owns the reference.
@@ -285,6 +273,41 @@ class ScopedArtifacts:
                 return await store.get(ref)
 
         raise denied(parsed.scope, "scope was not declared for this agent", ref=ref)
+
+
+def _in_executor[**P, T](
+    fn: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> asyncio.Future[T]:
+    """``fn`` 을 기본 실행기에서 돌린다 — 루프 태스크가 아니라 루프 종료의 일괄 취소에 들지 않는다.
+
+    ``to_thread`` 처럼 contextvars 를 복사한다. 결과를 읽을 쪽이 떠나도 예외가
+    "never retrieved" 로 새지 않게 꺼내 둔다 (남기는 것은 `_outlive_caller`).
+    """
+    call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    job = asyncio.get_running_loop().run_in_executor(None, call)
+    job.add_done_callback(lambda done: done.cancelled() or done.exception())
+    return job
+
+
+async def _outlive_caller(job: asyncio.Future[str]) -> str:
+    """실행기 작업을 기다린다 — 대기가 끊기면 (루프 종료 포함) 그 뒤의 실패를 여기서 남긴다 (#843).
+
+    끊기지 않았으면 실패는 쓰기 태스크로 올라가 `_finish_write` 가 남긴다 — 두 번 남기지 않는다.
+    """
+    try:
+        return await asyncio.shield(job)
+    except asyncio.CancelledError:
+        # shortcut: 루프가 닫힌 뒤 (asyncio.run 의 실행기 종료 대기 300초 초과) 끝난 실패는 콜백이
+        # 돌지 않아 남지 않는다, 쓰기가 그만큼 걸리는 저장소를 쓰게 되면 스레드 안에서 로그한다
+        job.add_done_callback(_warn_write_failure)
+        raise
+
+
+def _warn_write_failure(done: asyncio.Future[str]) -> None:
+    """읽을 호출자가 없는 쓰기 실패를 남긴다 — quota 초과는 호출자가 받는 정상 거절이라 빼고."""
+    err = None if done.cancelled() else done.exception()
+    if err is not None and not (isinstance(err, AaestroError) and err.code == ErrorCode.ART_002):
+        log.warning("artifact write failed", error_type=type(err).__name__)
 
 
 __all__ = [
