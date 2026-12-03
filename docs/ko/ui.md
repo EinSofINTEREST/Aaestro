@@ -96,6 +96,15 @@ python -m aaestro.orchestrator      # API 와 UI 를 함께 서빙한다
 같은 방식의 매니페스트 폼: 메타와 그룹, 모델, 모듈 참조, 런타임 블록(이미지, entrypoint,
 `env_allowlist`, A2A 노출 여부).
 
+폼이 다루지 않는 선언(`model.fallbacks` · `retry` · `circuit` · `effort` · `max_tokens`, `mcp`,
+`runtime.resources` · `egress` · `volumes`, `a2a.capabilities` 등)은 저장해도 그대로 남으므로,
+편집기는 폼 아래 읽기 전용 **폼에 없는 선언** 영역(JSON)에 그것을 보여 준다. 새 에이전트이거나
+이름을 바꾼 경우는 원본을 쓰지 않으므로 영역이 숨는다. 선언이 남는다는 것은 모델을 바꿔도 숨은
+`fallbacks` 가 그대로라는 뜻이다. 모델을 바꾸면 곧바로 경고가 뜨고, 새 primary 가 숨은 fallback 과
+같으면 (서버가 `fallback repeats the primary` 로 거절한다) 경고가 하나 더 뜬다 — API/CLI 로
+`model.fallbacks` 에서 그 항목을 뺀다. 영역은 표시 전용이며 비밀값을 싣지 않는다 (매니페스트에는
+키 이름만 있다).
+
 설명도 세로 크기를 조절할 수 있는 여러 줄 입력 칸이며, 저장은 내부 줄바꿈을 보존하고
 앞뒤 공백을 제거한다.
 

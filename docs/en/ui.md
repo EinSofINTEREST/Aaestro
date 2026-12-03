@@ -101,6 +101,16 @@ must be re-bound there). After a successful save the saved document becomes the 
 The same shape for agent manifests: metadata and group, the model, module references, and the
 runtime block (image, entrypoint, `env_allowlist`, whether A2A is exposed).
 
+Declarations the form does not cover (`model.fallbacks` · `retry` · `circuit` · `effort` ·
+`max_tokens`, `mcp`, `runtime.resources` · `egress` · `volumes`, `a2a.capabilities`, …) are kept
+on save, so the editor lists them in a read-only **declarations not in the form** block (JSON) under
+the form. The block is hidden for a new agent and after a rename, since neither uses the original.
+Because they are kept, changing the model leaves the hidden `fallbacks` in place: a warning appears
+as soon as the model changes, and a second one when the new primary equals a hidden fallback (the
+server would refuse it as `fallback repeats the primary`) — remove that entry from
+`model.fallbacks` through the API or CLI. The block is display only and shows no secret values (a
+manifest holds key names only).
+
 The description also uses a vertically resizable multiline field; saving preserves internal
 line breaks and trims leading and trailing whitespace.
 

@@ -187,6 +187,48 @@ export function patchAgent(original, form) {
   return doc;
 }
 
+// null · 빈 값은 선언이 아니라 서버가 채운 기본값이다 — 화면에 싣지 않는다
+function pruned(value) {
+  if (Array.isArray(value)) return value.map(pruned);
+  if (value === null || typeof value !== "object") return value;
+  const entries = Object.entries(value).map(([k, v]) => [k, pruned(v)])
+    .filter(([, v]) => v !== null && !(typeof v === "object" && Object.keys(v).length === 0));
+  return Object.fromEntries(entries);
+}
+
+// patchAgent 가 덮어쓰는 키(폼이 다루는 것)를 뺀 나머지 — 저장해도 그대로 남는 숨은 선언이다 (#388).
+// patchAgent 와 같은 원본 규칙: 이름이 다르거나 원본이 없으면 아무것도 남지 않으므로 null.
+// 폼 키 목록을 patchAgent 와 함께 고친다. skillsets · memory.spaces 는 ref 단위로 폼이 다루므로 뺀다.
+export function hiddenDeclarations(original, form) {
+  if (!original || original.metadata?.name !== form.name) return null;
+  const doc = structuredClone(original);
+  delete doc.apiVersion; delete doc.api_version; delete doc.kind;
+  for (const key of ["name", "version", "description", "group"]) delete doc.metadata?.[key];
+  const { spec = {} } = doc;
+  delete spec.model?.provider; delete spec.model?.name;
+  delete spec.promptset?.ref;
+  delete spec.skillsets;
+  delete spec.memory?.spaces;
+  delete spec.runtime?.image; delete spec.runtime?.env_allowlist;
+  delete spec.entrypoint;
+  delete spec.a2a?.enabled;
+  const rest = pruned(doc);
+  return Object.keys(rest).length ? rest : null;
+}
+
+// 모델을 바꿀 때 숨은 fallback 이 만드는 일을 저장 전에 알린다 — 서버 거절(`fallback repeats the primary`)의 원인이 폼에 없다
+export function modelChangeNotices(original, form) {
+  if (!original || original.metadata?.name !== form.name) return [];
+  const model = original.spec?.model || {};
+  const fallbacks = model.fallbacks || [];
+  if (!fallbacks.length || (model.provider === form.provider && model.name === form.model)) return [];
+  const notices = [`모델을 바꿔도 숨은 선언의 fallback ${fallbacks.length}개는 그대로 남습니다.`];
+  if (fallbacks.some((f) => f.provider === form.provider && f.name === form.model)) {
+    notices.push(`새 모델 ${form.provider}/${form.model} 이 숨은 fallback 과 같아 저장이 거절됩니다 — 숨은 선언의 model.fallbacks 에서 그 항목을 빼야 합니다 (매니페스트를 API/CLI 로 고칩니다).`);
+  }
+  return notices;
+}
+
 // 조회 응답(`model_dump(mode="json")`)은 별칭이 아니라 필드명으로 나온다. 저장 입력은 별칭을 받으므로
 // 응답을 그대로 PUT 하면 `apiVersion` 이 없어 거절된다. 편집기가 읽고 쓰는 모양(별칭)으로 되돌린다.
 // 기본값으로 채워진 null 은 응답이 만든 최상위 선택 필드(문서·metadata·spec·노드·edge 한 단계)에서만

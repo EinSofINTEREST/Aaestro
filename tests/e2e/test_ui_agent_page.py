@@ -578,3 +578,31 @@ def test_a_document_without_a_promptset_does_not_get_one_from_the_form(ui):
 
     assert ui.selects("select[name=promptset]")["select[name=promptset]"]["selectedIndex"] == -1
     assert "ref" not in ui.fake.validates[-1]["agents"][0]["spec"]["promptset"]
+
+
+def test_hidden_declarations_and_model_notices_are_shown_before_saving(ui):
+    page = ui.page
+    region = "#agent-hidden"
+    # 아직 아무것도 불러오지 않았다 — 새 에이전트에는 숨은 선언이 없다
+    assert page.is_hidden(region)
+
+    ui.load("rich")
+    assert page.is_visible(region)
+    shown = json.loads(page.text_content("#agent-hidden-json"))
+    assert shown["spec"]["model"]["fallbacks"][0]["name"] == "claude-haiku-4-5"
+    assert shown["spec"]["mcp"]["servers"][0]["name"] == "fs"
+    assert shown["spec"]["runtime"]["resources"]["cpu"] == "2.0"
+    assert page.locator("#agent-notices li").count() == 0
+
+    page.fill("#agent-form [name=model]", "other-model")
+    assert "fallback 1개" in page.text_content("#agent-notices li")
+
+    # 새 primary 가 숨은 fallback 과 같으면 어디서 고치는지까지 보인다
+    page.fill("#agent-form [name=model]", "claude-haiku-4-5")
+    notices = page.locator("#agent-notices li").all_text_contents()
+    assert len(notices) == 2 and "model.fallbacks" in notices[1]
+
+    # 이름을 바꾸면 새 에이전트다 — 원본이 쓰이지 않으니 영역도 경고도 사라진다
+    page.fill("#agent-form [name=name]", "renamed")
+    assert page.is_hidden(region)
+    assert page.locator("#agent-notices li").count() == 0

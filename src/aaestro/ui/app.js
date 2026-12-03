@@ -1,6 +1,6 @@
 // 페이지 글루 — DOM 만 다룬다. REST 는 client.js 가, 선언 문서의 모양도 client.js 가 안다.
 import { agentsOfGraph, ApiError, bumpPatch, createClient, formatPairs,
-  materialPathProblem, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
+  hiddenDeclarations, materialPathProblem, modelChangeNotices, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
   unbuiltAgents, UNLISTED_SUFFIX, withSelected } from "./client.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -414,7 +414,20 @@ function showAgent(doc) {
   f.entrypoint.value = doc.spec.entrypoint || "";
   f.env_allowlist.value = (doc.spec.runtime?.env_allowlist || []).join(", ");
   f.a2a.checked = Boolean(doc.spec.a2a?.enabled);
+  refreshAgentHidden();
 }
+
+// 폼에 없는 선언과 모델 변경 경고 — 원본(loadedAgent)과 지금 폼 값으로 매번 다시 그린다 (#388)
+function refreshAgentHidden() {
+  const f = agentForm;
+  const form = { name: f.name.value.trim(), provider: f.provider.value.trim(), model: f.model.value.trim() };
+  const hidden = hiddenDeclarations(loadedAgent, form);
+  $("#agent-hidden").hidden = !hidden;
+  $("#agent-hidden-json").textContent = hidden ? JSON.stringify(hidden, null, 2) : "";
+  $("#agent-notices").replaceChildren(...modelChangeNotices(loadedAgent, form)
+    .map((text) => el("li", { className: "warning", textContent: `경고: ${text}` })));
+}
+for (const name of ["name", "provider", "model"]) agentForm[name].addEventListener("input", refreshAgentHidden);
 
 async function validateAgent(doc) {
   try { return showFindings("#agent-findings", await api.validate({ agents: [doc || await currentAgentDocument()] })); }
@@ -437,6 +450,7 @@ agentForm.addEventListener("submit", async (event) => {
     const saved = await api.saveAgent(doc.metadata.name, doc);
     // 저장한 선언이 다음 저장의 원본이다 — 연속 저장이 같은 숨은 블록 위에서 이어진다
     loadedAgent = structuredClone(doc);
+    refreshAgentHidden();
     status(`저장됨: ${saved.path}`);
     await loadCatalog();
   } catch (err) { showApiFindings("#agent-findings", err); report(err); }
@@ -450,7 +464,7 @@ $("#agent-delete").addEventListener("click", async () => {
     const kept = answer && answer.retained ? ` — 남은 파일: ${answer.retained.join(", ")}` : "";
     status(`삭제됨: ${name}${kept}`);
     // 지운 에이전트의 선언만 버린다 — 다른 이름을 지웠다면 쥐고 있는 원본은 그대로다
-    if (loadedAgent?.metadata?.name === name) loadedAgent = null;
+    if (loadedAgent?.metadata?.name === name) { loadedAgent = null; refreshAgentHidden(); }
     await loadCatalog();
   } catch (err) { report(err); }
 });

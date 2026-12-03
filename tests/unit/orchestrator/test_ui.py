@@ -203,3 +203,13 @@ def test_name_pattern_agrees_with_the_server_rule(pattern, value):
     browser = re.fullmatch(pattern, value) is not None
     server = NAME_PATTERN.match(value) is not None and not value.endswith("\n")
     assert browser == server, value
+
+
+def test_the_agent_editor_shows_what_its_form_does_not_cover():
+    """숨은 선언 영역과 모델 변경 경고는 client.js 의 판단을 app.js 가 그리기만 한다 (#388)."""
+    app = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+    html = (UI_ROOT / "index.html").read_text(encoding="utf-8")
+
+    assert "hiddenDeclarations(loadedAgent" in app and "modelChangeNotices(loadedAgent" in app
+    assert 'id="agent-hidden" hidden' in html and 'id="agent-notices"' in html
+    assert "innerHTML" not in app.split("function refreshAgentHidden")[1].split("\n}")[0]
