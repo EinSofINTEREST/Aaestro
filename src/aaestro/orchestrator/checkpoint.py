@@ -318,7 +318,11 @@ def instrument_checkpointer(
     if metrics is None or metrics is state.metrics:
         return
     if state.metrics is not None:
-        log.warning("checkpointer already counted into another metrics registry, keeping the first")
+        # 조립 시점 (submitter 생성) 이라 graph · run_id 가 아직 없다 — saver 종류로 가린다
+        log.warning(
+            "checkpointer already counted into another metrics registry, keeping the first",
+            checkpointer=type(checkpointer).__name__,
+        )
         return
     state.metrics = metrics
     state.telemetry = CheckpointTelemetry(metrics)

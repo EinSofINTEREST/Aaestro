@@ -38,3 +38,39 @@ tests:
       - eval_time: 41m
         alertname: ServiceRunHalted
         exp_alerts: []
+
+  # 10~20분 공백 안의 정지는 늦게 · 짧게 울린다 — 둘째 갈래가 공백 전 마지막 샘플 (20분) + 20분까지
+  # 막혀 있다가 (공백 − 10)분만 울린다. 창 경계는 2.x 기준 (3.x 는 범위 왼쪽이 열려 있다)
+  - interval: 1m
+    input_series:
+      # g11 — 21~31분 공백 뒤 1 로 돌아온다 (공백 중 정지): 41분에 한 번
+      - series: 'aaestro_service_iterations_total{graph="g11", status="halted"}'
+        values: '1x20 _x11 1x10'
+      # r12 — 재시작으로 1 이 남은 채 12분 뒤 다시 정지 (0 이 스크레이프되기 전): 41~42분
+      - series: 'aaestro_service_iterations_total{graph="r12", status="halted"}'
+        values: '1x20 _x12 1x10'
+    alert_rule_test:
+      - eval_time: 40m
+        alertname: ServiceRunHalted
+        exp_alerts: []
+      - eval_time: 41m
+        alertname: ServiceRunHalted
+        exp_alerts:
+          - exp_labels: {severity: critical, graph: g11}
+            exp_annotations:
+              summary: "Service graph g11 halted (GRAPH_005 failure streak)"
+              runbook: "docs/en/runbooks/recovery.md#service-run-halted"
+          - exp_labels: {severity: critical, graph: r12}
+            exp_annotations:
+              summary: "Service graph r12 halted (GRAPH_005 failure streak)"
+              runbook: "docs/en/runbooks/recovery.md#service-run-halted"
+      - eval_time: 42m
+        alertname: ServiceRunHalted
+        exp_alerts:
+          - exp_labels: {severity: critical, graph: r12}
+            exp_annotations:
+              summary: "Service graph r12 halted (GRAPH_005 failure streak)"
+              runbook: "docs/en/runbooks/recovery.md#service-run-halted"
+      - eval_time: 43m
+        alertname: ServiceRunHalted
+        exp_alerts: []

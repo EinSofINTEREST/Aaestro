@@ -40,6 +40,9 @@ if TYPE_CHECKING:
 
 # SDK 가 max_tokens 를 필수로 요구한다 — manifest 가 비워두면 이 값을 쓴다
 DEFAULT_MAX_TOKENS = 4096
+
+# SDK (anthropic._base_client) 가 요청 본문을 JSON 으로 만드는 메서드 — 직렬화 실패의 출처 판별
+SDK_REQUEST_BUILDER = "_build_request"
 STOP_MAX_TOKENS = "max_tokens"
 
 
@@ -67,6 +70,16 @@ def _model_error(
         retryable=retryable,
         details={"cause": cause},
     )
+
+
+def _raised_building_request(err: BaseException) -> bool:
+    """SDK 가 요청 본문을 직렬화하는 단계 (``_build_request``) 에서 난 예외인가."""
+    frame = err.__traceback__
+    while frame is not None:
+        if frame.tb_frame.f_code.co_name == SDK_REQUEST_BUILDER:
+            return True
+        frame = frame.tb_next
+    return False
 
 
 def _is_context_overflow(err: anthropic.BadRequestError) -> bool:
@@ -157,9 +170,13 @@ class AnthropicModel:
                 if refusal is not None:
                     raise refusal from err
                 raise
-        except UnicodeEncodeError:
+        except ValueError as err:
             # SDK 직렬화에서 터진다 — 대화에 돌려보내는 provider 원본 블록이 JSON 이 아닌 객체라
-            # 전송 전 검사 (require_encodable) 를 쓸 수 없다. 입력 탓이라 provider 장애가 아니다
+            # 전송 전 검사 (require_encodable) 를 쓸 수 없다. 입력 탓이라 provider 장애가 아니다.
+            # surrogate 는 UnicodeEncodeError, NaN · inf 는 요청 본문을 만드는 단계의 ValueError —
+            # 그 단계 밖의 ValueError 는 provider 쪽 결함일 수 있어 그대로 둔다
+            if not isinstance(err, UnicodeEncodeError) and not _raised_building_request(err):
+                raise
             raise_detached(
                 AaestroError(
                     ErrorCategory.VALIDATION,

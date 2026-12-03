@@ -213,4 +213,6 @@ async def test_a_second_registry_keeps_counting_into_the_first():
     await saver.aput(config, empty_checkpoint(), {}, {})
 
     assert (_saved(first), _saved(second)) == (1, 0)
-    assert [entry["log_level"] for entry in logs] == ["warning"]
+    assert [(entry["log_level"], entry["checkpointer"]) for entry in logs] == [
+        ("warning", type(saver).__name__)
+    ]
