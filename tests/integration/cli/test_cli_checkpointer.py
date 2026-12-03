@@ -19,7 +19,6 @@ import yaml
 
 from aaestro.cli.main import checkpointer_for
 from aaestro.core.agent import TaskResult
-from aaestro.orchestrator.checkpoint import close_checkpointer
 from aaestro.orchestrator.submit import RunSubmitter
 from tests.fixtures.topologies import make_mission
 
@@ -58,20 +57,14 @@ async def test_a_cli_resolved_run_is_visible_to_another_process(config_dir):
     run_id = f"run-cli-{os.getpid()}"
     topology = make_mission()
 
-    first = cli_checkpointer(config_dir)
-    try:
+    async with cli_checkpointer(config_dir) as first:
         await RunSubmitter(runtime=EchoRuntime(), checkpointer=first).submit(
             topology, {"query": "q"}, run_id=run_id
         )
-    finally:
-        await close_checkpointer(first)
 
-    # 재시작된 프로세스를 흉내낸다 — 설정만 보고 새로 만든다
-    second = cli_checkpointer(config_dir)
-    try:
+    # 재시작된 프로세스를 흉내낸다 — 설정만 보고 새로 연다
+    async with cli_checkpointer(config_dir) as second:
         state = await second.aget({"configurable": {"thread_id": run_id}})
-    finally:
-        await close_checkpointer(second)
 
     assert state is not None, "CLI 해석 경로로 만든 checkpointer 에 run 이 남지 않았다"
 
@@ -81,10 +74,10 @@ async def test_memory_would_not_survive(config_dir, tmp_path):
     run_id = f"run-mem-{os.getpid()}"
     args = argparse.Namespace(checkpointer="memory", environment="local", config_dir=str(tmp_path))
 
-    first = checkpointer_for(args)
-    await RunSubmitter(runtime=EchoRuntime(), checkpointer=first).submit(
-        make_mission(), {"query": "q"}, run_id=run_id
-    )
+    async with checkpointer_for(args) as first:
+        await RunSubmitter(runtime=EchoRuntime(), checkpointer=first).submit(
+            make_mission(), {"query": "q"}, run_id=run_id
+        )
 
-    second = checkpointer_for(args)
-    assert await second.aget({"configurable": {"thread_id": run_id}}) is None
+    async with checkpointer_for(args) as second:
+        assert await second.aget({"configurable": {"thread_id": run_id}}) is None

@@ -14,10 +14,10 @@ import time
 from typing import Any
 
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCode
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import GraphMode, RunManager, RunStatus
 from aaestro.orchestrator.runstore import RunRecord, SqliteRunStore
 from aaestro.orchestrator.submit import RunSubmitter
@@ -60,7 +60,7 @@ def restarted(store_path: str) -> RunSubmitter:
     return RunSubmitter(
         runtime=EchoRuntime(),
         manager=RunManager(store=SqliteRunStore(path=store_path)),
-        checkpointer=build_checkpointer("memory"),
+        checkpointer=MemorySaver(),
     )
 
 
@@ -164,7 +164,7 @@ async def halted_elsewhere(store_path: str, checkpointer: Any) -> Any:
 
 async def test_service_resume_continues_past_the_restart(store_path):
     """01 — 재시작 뒤 마지막 iteration **다음**부터, 그 iteration 의 state 로 이어간다 (#310)."""
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     topology, halted = await halted_elsewhere(store_path, checkpointer)
     restarted_process = process(store_path, EchoRuntime(), checkpointer)
 
@@ -181,7 +181,7 @@ async def test_service_resume_continues_past_the_restart(store_path):
 
 
 async def test_a_completed_last_iteration_hands_over_its_output(store_path):
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     topology = accumulating_service()
     first = process(store_path, PlansThenFails(succeed=3), checkpointer)
     handle = await first.start_service(
@@ -270,7 +270,7 @@ def boom(_state: Any) -> bool:
 async def failed_iteration(
     store_path: str, topology: Any, output: dict[str, Any] | None
 ) -> tuple[RunSubmitter, Any]:
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     submitter = process(store_path, FixedOutput(output), checkpointer)
     handle = await submitter.start_service(
         topology, ROUTER_OLD_INPUT, run_id="svc", max_iterations=1, sleep=no_sleep
@@ -385,7 +385,7 @@ async def test_resume_point_router_failure_with_unfinished_sibling_reuses_the_it
             {"from": "notifier", "to": "END"},
         ],
     )
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     submitter = process(
         store_path, SiblingNeverFinishes({"mode": "c", "plan": "P-new"}), checkpointer
     )
@@ -429,7 +429,7 @@ async def test_resume_service_after_router_failure_feeds_the_iteration_input(sto
             "max_failure_streak": 1,
         },
     )
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     first = process(store_path, FixedOutput({"mode": "c", "plan": "P-new"}), checkpointer)
     handle = await first.start_service(topology, ROUTER_OLD_INPUT, run_id="svc", sleep=no_sleep)
     await first.services[handle.run_id]

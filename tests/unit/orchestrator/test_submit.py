@@ -9,11 +9,11 @@ from __future__ import annotations
 import asyncio
 
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import RunLease, RunManager, RunStatus
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunSubmitter, seed_state
@@ -70,7 +70,7 @@ class FailingRuntime:
 def submitter(runtime=None, **overrides) -> RunSubmitter:
     return RunSubmitter(
         runtime=runtime or ScriptedRuntime(),
-        checkpointer=overrides.pop("checkpointer", build_checkpointer("memory")),
+        checkpointer=overrides.pop("checkpointer", MemorySaver()),
         **overrides,
     )
 
@@ -328,7 +328,7 @@ async def test_resume_after_router_failure_fails_without_rerunning_nodes(
 async def test_resume_losing_the_lease_during_the_routing_check_is_refused_not_a_node_failure():
     # 라우팅 실패 확인은 임대 안에서 한다 — 그 사이 남이 가져가면 GRAPH_006 이다 (GRAPH_002 아님)
     topology = router_topology(declared=True)
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     store = InMemoryRunStore()
     runtime = ScriptedRuntime({"watcher": {"mode": "c"}})
     first = submitter(runtime, checkpointer=checkpointer, manager=RunManager(store=store))

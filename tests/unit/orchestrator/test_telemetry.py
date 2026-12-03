@@ -13,7 +13,6 @@ from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.builder import build_graph
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import RunManager, RunStatus, ServiceRunner
 from tests.fixtures.builders import async_render
 from tests.fixtures.topologies import make_mission, make_service
@@ -216,12 +215,12 @@ def checkpoint_count(metrics: Metrics, operation: str, status: str) -> float:
 
 async def test_a_real_run_counts_checkpoint_saves_and_loads():
     """계측이 LangGraph 가 실제로 부르는 saver 에 닿아야 한다 — 헬퍼만 세면 알림이 조용하다."""
+    from langgraph.checkpoint.memory import MemorySaver
+
     from aaestro.orchestrator.submit import RunSubmitter
 
     metrics = make_metrics()
-    submitter = RunSubmitter(
-        runtime=EchoRuntime(), checkpointer=build_checkpointer("memory"), metrics=metrics
-    )
+    submitter = RunSubmitter(runtime=EchoRuntime(), checkpointer=MemorySaver(), metrics=metrics)
 
     result = await submitter.submit(make_mission(), {"query": "q"})
 
