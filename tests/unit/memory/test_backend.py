@@ -112,3 +112,35 @@ def test_file_uri_with_other_mode_is_still_a_file(tmp_path):
     from aaestro.config import is_in_memory_sqlite
 
     assert not is_in_memory_sqlite(f"file:{tmp_path}/foo.db?mode=ro")
+
+
+def test_file_uri_path_opens_without_creating_directories(tmp_path, monkeypatch):
+    (tmp_path / "a" / "b").mkdir(parents=True)
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    db = tmp_path / "a" / "b" / "m.db"
+
+    store = create_store(MemoryConfig(path=f"file:{db}?mode=rwc"))
+    store.close()
+
+    assert db.exists()
+    assert list(cwd.iterdir()) == []
+
+
+def test_store_opens_with_uri_interpretation_on(monkeypatch):
+    """URI 해석이 꺼진 빌드에서도 판정과 연결이 같도록 uri=True 를 넘긴다."""
+    import sqlite3
+
+    seen: dict[str, object] = {}
+    real = sqlite3.connect
+
+    def spy(*args, **kwargs):
+        seen.update(kwargs)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", spy)
+
+    SqliteMemoryStore(path=":memory:").close()
+
+    assert seen.get("uri") is True

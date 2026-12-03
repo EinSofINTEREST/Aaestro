@@ -41,7 +41,8 @@ def create_store(config: MemoryConfig) -> MemoryStore:
         path = config.path.strip()
         if is_in_memory_sqlite(path):
             log.warning("memory store is in-memory, entries are lost on restart")
-        else:
+        elif not path.startswith("file:"):
+            # file: URI 는 위치를 운영자가 책임진다 — Path 로 읽으면 엉뚱한 디렉토리가 생긴다
             # sqlite 는 디렉토리를 만들지 않는다
             Path(path).parent.mkdir(parents=True, exist_ok=True)
         return SqliteMemoryStore(path=path)

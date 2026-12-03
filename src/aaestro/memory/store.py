@@ -344,7 +344,7 @@ class SqliteMemoryStore:
     _conn: sqlite3.Connection = field(init=False)
 
     def __post_init__(self) -> None:
-        self._conn = sqlite3.connect(self.path)
+        self._conn = sqlite3.connect(self.path, uri=True)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()
