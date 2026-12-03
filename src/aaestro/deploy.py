@@ -25,6 +25,7 @@ from aaestro.decision.uses import (
     INPUT_SCREEN_SLOTS,
     RECALL_FILTER,
     RECALL_FILTER_SLOTS,
+    TOOL_GATE_SLOTS,
 )
 from aaestro.modules.compatibility import check_promptset_templates, check_system_template
 from aaestro.modules.memoryset import LoadedMemoryset, MemoryScope, check_attachment_scope
@@ -54,8 +55,12 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-# 쓰임 → 쓰임이 채우는 state 조각 (tool_gates 는 구현 전 — #597)
-_USE_SLOTS = {RECALL_FILTER: RECALL_FILTER_SLOTS, INPUT_SCREEN: INPUT_SCREEN_SLOTS}
+# 쓰임 (manifest 키 — ``DecisionSpec.questions``) → 쓰임이 채우는 state 조각
+_USE_SLOTS = {
+    RECALL_FILTER: RECALL_FILTER_SLOTS,
+    INPUT_SCREEN: INPUT_SCREEN_SLOTS,
+    "tool_gates": TOOL_GATE_SLOTS,
+}
 
 
 def _nodes_by_agent(topology: GraphTopology) -> dict[str, list[NodeSpec]]:

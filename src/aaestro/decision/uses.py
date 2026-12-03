@@ -1,8 +1,9 @@
-"""Decision uses inside the agent loop — recall filter and input screen (#596, #785).
+"""Decision uses inside the agent loop — recall filter, input screen, tool gate.
 
-결정 모델의 쓰임 (02 Decision Hooks). 둘 다 원래 경로를 바꾸지 않는 층이다: provider 가 실패하면
-(``AaestroError``) 결정 모델이 없을 때와 같은 답을 돌려준다 (01 Decision Models 2). 호출 실패의
-메트릭 · WARN 은 ``DecisionClient`` 가 이미 남기므로 여기서는 다시 세지 않는다.
+결정 모델의 쓰임 (02 Decision Hooks, #596 · #785 · #597). 모두 원래 경로를 바꾸지 않는 층이다:
+provider 가 실패하면 (``AaestroError``) 결정 모델이 없을 때와 같은 답을 돌려준다 (01 Decision
+Models 2). 호출 실패의 메트릭 · WARN 은 ``DecisionClient`` 가 이미 남기므로 여기서는 다시 세지
+않는다.
 
 이 모듈은 egress 프록시도 import 하는 ``aaestro.decision`` 패키지에 있다 — agentd · memory ·
 modules 를 import 하지 않는다.
@@ -13,9 +14,10 @@ from __future__ import annotations
 import json
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final
+from fnmatch import fnmatchcase
+from typing import TYPE_CHECKING, Any, Final
 
 import structlog
 
@@ -31,8 +33,11 @@ log = structlog.get_logger(__name__)
 
 RECALL_FILTER: Final = "recall_filter"
 INPUT_SCREEN: Final = "input_screen"
+TOOL_GATE: Final = "tool_gate"
+"""05 의 ``decision_use`` 값 — manifest 키 ``tool_gates`` 와 다르다."""
 RECALL_FILTER_SLOTS: Final = frozenset({"task", "memory"})
 INPUT_SCREEN_SLOTS: Final = frozenset({"text"})
+TOOL_GATE_SLOTS: Final = frozenset({"task", "tool_call"})
 """쓰임이 채우는 state 조각 — decisionset 의 선언과 같아야 한다 (04 Decisionset Rules 5)."""
 
 
@@ -45,6 +50,20 @@ class BoundQuestion:
 
 
 @dataclass(frozen=True)
+class ToolGate:
+    """One ``spec.decision.tool_gates`` entry bound to its question."""
+
+    tools: tuple[str, ...]
+    """도구 이름 glob — 네임스페이스 이름 기준 (``mcp__mail__*``)."""
+    bound: BoundQuestion
+    block_uncertain: bool
+    block_unavailable: bool
+
+    def matches(self, tool: str) -> bool:
+        return any(fnmatchcase(tool, pattern) for pattern in self.tools)
+
+
+@dataclass(frozen=True)
 class DecisionUses:
     """The uses ``spec.decision`` declares, resolved against their decisionsets.
 
@@ -54,6 +73,11 @@ class DecisionUses:
     recall_filter: BoundQuestion | None = None
     keep_uncertain: bool = True
     input_screen: BoundQuestion | None = None
+    tool_gates: tuple[ToolGate, ...] = ()
+
+    def gate_for(self, tool: str) -> ToolGate | None:
+        """선언 순서상 처음 맞는 게이트 — 한 호출은 한 번만 판정한다 (02 Decision Hooks 1)."""
+        return next((gate for gate in self.tool_gates if gate.matches(tool)), None)
 
 
 async def filter_relevant(
@@ -201,6 +225,53 @@ async def screen_memories(
             index=index,
         )
     return flagged + [False] * (len(memories) - len(asked))
+
+
+async def judge_tool_call(
+    client: DecisionClient,
+    gate: ToolGate,
+    *,
+    task_input: Mapping[str, Any],
+    tool: str,
+    arguments: Mapping[str, Any],
+    task_id: str,
+) -> Band | None:
+    """Ask once whether a gated tool call fits the task input; ``None`` is unavailable.
+
+    state 는 태스크 입력과 호출 (이름 · 인자) 뿐이다 — 렌더된 프롬프트 · 대화를 보내지 않는다
+    (02 Decision Hooks 5). 구간을 어떻게 읽을지 (차단 · 실행) 는 호출자가 게이트 선언으로 정한다.
+    """
+    task_text = _dumps(task_input)
+    args_text = _dumps(arguments)
+    bound = gate.bound
+
+    def state(share: int) -> str:
+        call = {"name": tool, "arguments": args_text[:share]}
+        return _dumps({"task": task_text[:share], "tool_call": call})
+
+    started = time.monotonic()
+    try:
+        [decision] = await client.decide(
+            _fit(state, client.provider.max_state_chars),
+            [bound.question],
+            task_id=task_id,
+            use=TOOL_GATE,
+        )
+    except AaestroError:
+        return None
+    _count_band(client, TOOL_GATE, bound, decision)
+    # 인자 · 입력 값은 싣지 않는다
+    log.info(
+        "tool gate judged",
+        **_context(client, TOOL_GATE, bound, task_id),
+        **{
+            LogField.BAND: decision.band,
+            LogField.PROBABILITY: decision.probability,
+            LogField.DURATION_MS: _elapsed_ms(started),
+            LogField.TOOL: tool,
+        },
+    )
+    return decision.band
 
 
 def _per_memory(bound: BoundQuestion, count: int) -> list[Question]:

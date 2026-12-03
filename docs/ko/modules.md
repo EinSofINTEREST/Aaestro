@@ -873,8 +873,8 @@ modules/decisionsets/research-triage/0.1.0/
   `aaestro decision calibrate` 가 본다.
 - 질문의 `bands` 는 `defaults.bands` 위에 필드 단위로 병합된다 (`bands: {act_at: 0.7}` 이면
   `reject_at` 은 defaults 의 값). 병합 결과가 `act_at <= reject_at` 이면 `MOD_003`.
-- agentd 에 연결된 것: 회상 필터, 도구 결과 (#596) 와 회상 기억 (#785) 의 입력 판별. 아직 연결되지
-  않은 것: 그래프 decision 노드, 도구 게이트 (#597).
+- agentd 에 연결된 것: 회상 필터, 도구 결과 (#596) 와 회상 기억 (#785) 의 입력 판별, 도구 게이트
+  (#597). 아직 연결되지 않은 것: 그래프 decision 노드.
 
 에이전트는 `spec.decision` 에 디시전셋을 붙이고 provider 를 정한다. 질문은 `alias.question` 으로 가리킨다:
 
@@ -927,7 +927,14 @@ WARN 대상이다. provider 의 `max_questions` 를 넘는 기억은 묻지 않�
 앞쪽, provider 의 state 상한 (Jev 16000자) 까지만 본다 — 상한 안이면 자르지 않고, 넘을 때만 잘라 그 뒤의 글은 판별되지 않는다. provider 가 없거나
 닿지 않거나 다른 구간이면 모델이 보는 것은 결정 모델이 없을 때와 같다. 질문은 기동 · 리로드 때
 디시전셋에서 해석한다 — 해석되지 않으면 `MOD_001`, 질문의 `state` 이름이 쓰임이 채우는 것
-(`task`, `memory` / `text`) 과 다르면 `MOD_004`. 도구 게이트는 아직이다 (#597). 에이전트 health 에 `decision` 컴포넌트가 생기고, circuit 이 열려 있으면
+(`task`, `memory` / `text` / `task`, `tool_call`) 과 다르면 `MOD_004`. 도구 게이트 (#597) 는 네임스페이스
+이름이 `tools` glob 중 하나에 맞는 호출마다 (대소문자를 가린다, 처음 맞는 게이트) 실행 전에 한 번 묻는다.
+state 는 태스크 입력과 호출의 이름 · 인자뿐이고 provider 의 state 상한으로 자른다. `act` 면 실행하고,
+`reject` 면 실행하지 않는다 — 모델은 `gated: <사유>` 의 `is_error` 결과를 받고 태스크는 계속된다.
+`uncertain` 은 게이트의 `uncertain` (기본 `block`) 을 따른다. provider 가 없거나 닿지 않거나 결함이면
+게이트의 `unavailable` (기본 `allow`, WARN 을 남긴다) 이 정한다. 한 태스크에서 같은 도구가 두 번 차단되면
+그 뒤의 호출은 묻지 않고 차단한다. 차단된 호출은 `aaestro_tool_calls_total` 에 세지 않고, 사유와 WARN 에는
+인자 · 입력 값을 싣지 않는다. 에이전트 health 에 `decision` 컴포넌트가 생기고, circuit 이 열려 있으면
 `degraded` 다.
 
 배포 검증 (finding `decision`): alias 가 `sets` 에 없거나 디시전셋이 선언하지 않은 질문은 `MOD_001`, 쓰임의

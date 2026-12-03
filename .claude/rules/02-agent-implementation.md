@@ -219,7 +219,7 @@ spec:
    `env_allowlist` 전부 manifest 스키마의 정식 필드다 (03 의 예시가 곧 스키마 계약)
 8. **Decision Declaration**: `spec.decision` 은 선택이다. 있으면 `provider` 와 `sets` 가 필수이고,
    `recall_filter` / `input_screen` / `tool_gates` 의 질문은 `sets` 의 alias 로 해석돼야 한다
-   (배포 검증 `MOD_001`). 질문 종류도 맞아야 한다 — 세 쓰임 모두 `predicate` (`MOD_003`). 질문의 state 조각은 쓰임이 채우는 슬롯과 같아야 한다 — 회상 필터 `task` · `memory`, 입력 판별 `text` (`MOD_004`, 04 Decisionset Rules 5).
+   (배포 검증 `MOD_001`). 질문 종류도 맞아야 한다 — 세 쓰임 모두 `predicate` (`MOD_003`). 질문의 state 조각은 쓰임이 채우는 슬롯과 같아야 한다 — 회상 필터 `task` · `memory`, 입력 판별 `text`, 도구 게이트 `task` · `tool_call` (`MOD_004`, 04 Decisionset Rules 5).
    `provider` 는 설정 `decision.providers` 의 이름이어야 하고 (없으면 `VAL_002` — 모델 provider 와 같은 결),
    프록시를 쓰면 그 provider 에 프록시의 실제 결정 upstream 이 있어야 하고 (`VAL_002`, 조회 실패는 `NET_001` / `NET_002`),
    프록시가 없으면 거절 대신 경고하며 원래 경로로 돈다 (#713),
@@ -593,10 +593,10 @@ if pending_steers:                                   # 턴 경계 — tool 결�
 
 ### Decision Hooks — 루프 안의 결정 모델
 
-> **구현 상태**: 회상 필터와 도구 결과의 입력 판별 (`[untrusted: instructions detected]`) 은 구현됐다 (#596) — 질문은 기동 · 리로드 때 decisionset 에서 해석하고 (`agentd/bootstrap.py` `decision_uses`, 해석 실패 `MOD_001` · 조각 불일치 `MOD_004`), 판정은 `decision/uses.py` 가 한다. 회상 필터는 `min_score` 를 넘은 기억을 한 요청에 묻고 (질문을 기억마다 복제) 예산 전에 거른다. 묶어 묻는 모양 — state 하나에 `task` 와 번호 붙인 기억 k 개, `ask` 끝에 ` (memory i)` — 은 decisionset calibration 세트의 단건 `{task, memory}` 모양과 다르다: `memory_is_relevant` 류 질문의 구간은 `aaestro decision calibrate` (#601) 가 이 묶은 모양으로 보정해야 한다. 회상 기억에 대한 입력 판별도 구현됐다 (#785, 09 Context Assembly 6) — 회상 필터 뒤에 필터가 남긴 기억을 같은 묶음 모양 (`{"text": {"1": …}}`, ` (memory i)`) 의 한 요청으로 묻고, `act` 인 기억의 출처 줄에 표시를 붙인다. 아직 아닌 것: 도구 게이트 (#597).
+> **구현 상태**: 회상 필터와 도구 결과의 입력 판별 (`[untrusted: instructions detected]`) 은 구현됐다 (#596) — 질문은 기동 · 리로드 때 decisionset 에서 해석하고 (`agentd/bootstrap.py` `decision_uses`, 해석 실패 `MOD_001` · 조각 불일치 `MOD_004`), 판정은 `decision/uses.py` 가 한다. 회상 필터는 `min_score` 를 넘은 기억을 한 요청에 묻고 (질문을 기억마다 복제) 예산 전에 거른다. 묶어 묻는 모양 — state 하나에 `task` 와 번호 붙인 기억 k 개, `ask` 끝에 ` (memory i)` — 은 decisionset calibration 세트의 단건 `{task, memory}` 모양과 다르다: `memory_is_relevant` 류 질문의 구간은 `aaestro decision calibrate` (#601) 가 이 묶은 모양으로 보정해야 한다. 회상 기억에 대한 입력 판별도 구현됐다 (#785, 09 Context Assembly 6) — 회상 필터 뒤에 필터가 남긴 기억을 같은 묶음 모양 (`{"text": {"1": …}}`, ` (memory i)`) 의 한 요청으로 묻고, `act` 인 기억의 출처 줄에 표시를 붙인다. 도구 게이트도 구현됐다 (#597) — 처음 맞는 게이트 하나가 호출마다 실행 전에 한 번 묻고 (state 는 태스크 입력 · 호출 이름 · 인자, `_fit` 로 자른다), 차단은 `gated: <사유>` 의 `is_error` 결과로 모델에 돌아가며 그 호출은 tool 메트릭에 세지 않는다. 차단 횟수는 태스크 수명의 카운터라 병렬 호출이 같은 차단 수를 볼 수 있다 (같은 턴의 호출은 각자 묻는다).
 
 `spec.decision` 이 있으면 루프의 세 자리에서 결정 모델을 부른다. 셋 다 **원래 경로를 바꾸지
-않는 층**이다 — provider 가 없거나 `uncertain` 이면 결정 모델이 없을 때와 같이 동작한다
+않는 층**이다 — provider 가 없거나 `uncertain` 이면 결정 모델이 없을 때와 같이 동작한다 (예외는 도구 게이트다 — 그 게이트의 `uncertain` (기본 `block`) · `unavailable` (기본 `allow`) 선언을 따른다)
 ([01-architecture.md](01-architecture.md) Decision Models).
 
 ```python
