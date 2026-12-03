@@ -483,3 +483,61 @@ async def test_a_malformed_node_is_refused_and_never_logged(store, by):
             "reason": "unprintable_characters",
         }
         assert refused[0]["steered_by"] == "alice"
+
+
+@pytest.mark.parametrize("body", [{}, {"text": "go", "by": 7}, {"text": 7, "by": "alice"}])
+async def test_a_schema_invalid_steer_is_logged_without_the_received_values(store, body):
+    """스키마 위반도 감사 줄을 남긴다 — 저장소 값과 사유만, 받은 본문 값은 없다 (02 Steering 7)."""
+    steerer = FakeSteerer()
+
+    with structlog.testing.capture_logs() as logs:
+        async with api_for(create_app(store, runs=driving(steerer, store))) as api:
+            response = await api.post("/v1/runs/run-1/steer", json=body)
+
+    assert response.status_code == 400
+    refused = refusals(logs)
+    assert len(refused) == 1
+    assert (refused[0]["graph"], refused[0]["run_id"]) == ("g", "run-1")
+    assert refused[0]["error_code"] == "VAL_002" and refused[0]["reason"]
+    assert not {"steered_by", "text_chars", "node_id"} & refused[0].keys()
+    assert steerer.steers == []
+
+
+async def test_get_of_an_unknown_run_does_not_echo_the_run_id(store):
+    async with api_for(create_app(store, runs=driving(FakeSteerer(), store))) as api:
+        response = await api.get("/v1/runs/never-existed-xyz")
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == "NF_001"
+    assert "never-existed-xyz" not in response.text
+
+
+async def test_a_steer_for_an_unknown_run_is_logged_without_the_run_id(store):
+    steerer = FakeSteerer()
+
+    with structlog.testing.capture_logs() as logs:
+        async with api_for(create_app(store, runs=driving(steerer, store))) as api:
+            response = await api.post("/v1/runs/never-existed-xyz/steer", json={"text": "go"})
+
+    assert response.status_code == 404
+    refused = refusals(logs)
+    assert len(refused) == 1 and refused[0]["error_code"] == "NF_001"
+    assert not carries(logs, "never-existed-xyz")
+
+
+async def test_a_steer_body_that_is_not_json_is_logged_without_the_body(store):
+    steerer = FakeSteerer()
+
+    with structlog.testing.capture_logs() as logs:
+        async with api_for(create_app(store, runs=driving(steerer, store))) as api:
+            response = await api.post(
+                "/v1/runs/run-1/steer",
+                content=b"{not json SECRETBODY",
+                headers={"content-type": "application/json"},
+            )
+
+    assert response.status_code == 400
+    refused = refusals(logs)
+    assert len(refused) == 1 and refused[0]["error_code"] == "VAL_002"
+    assert not carries(logs, "SECRETBODY")
+    assert steerer.steers == []

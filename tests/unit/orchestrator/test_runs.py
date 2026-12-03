@@ -276,6 +276,7 @@ async def test_resume_of_an_unknown_run_is_not_found(parts):
         await runs.resume("nope")
 
     assert exc_info.value.code == ErrorCode.NF_001
+    assert "nope" not in f"{exc_info.value} {exc_info.value.details}"
 
 
 async def test_close_cancels_drivers_and_stops_services(parts):

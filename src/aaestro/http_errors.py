@@ -13,12 +13,17 @@
 
 앱마다 다른 것이 **의도된** 경우는 `overrides` 로 남긴다 — 없애는 것이 목적이
 아니라 한 곳에서 보이게 하는 것이 목적이다.
+
+호출자가 먼저 끊은 요청 (``ClientDisconnect``) 을 조용히 끝내는 층도 여기 하나만 둔다
+(:class:`QuietClientDisconnect`).
 """
 
 from __future__ import annotations
 
 from http import HTTPStatus
 from typing import TYPE_CHECKING
+
+from starlette.requests import ClientDisconnect
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, field_problems
 
@@ -27,6 +32,7 @@ if TYPE_CHECKING:
 
     from fastapi.exceptions import RequestValidationError
     from starlette.exceptions import HTTPException as StarletteHTTPException
+    from starlette.types import ASGIApp, Receive, Scope, Send
 
 CODE_STATUS: Mapping[str, int] = {
     # 없는 리소스를 400 으로 답하면 호출자가 "요청이 틀렸나" 를 먼저 의심한다
@@ -161,3 +167,24 @@ __all__ = [
     "status_for",
     "unroutable_problem",
 ]
+
+
+class QuietClientDisconnect:
+    """ASGI middleware that ends a request quietly once the caller has disconnected.
+
+    호출자가 먼저 끊은 것은 정상 동작이다 — ERROR · INTERNAL_001 로 세지 않는다. 앱의
+    ``Exception`` 핸들러로는 막지 못한다: ServerErrorMiddleware 가 응답 뒤에 다시 올려 uvicorn 이
+    traceback 을 남긴다. ``ClientDisconnect`` 전용 핸들러도 안 된다: 응답을 시작한 뒤의 끊김
+    (스트림) 을 ExceptionMiddleware 가 ``RuntimeError`` 로 바꾼다. 그래서 둘 사이의 층
+    (``app.add_middleware``) 에서 잡는다. 스트림 도중 끊김이 예외가 되는 것은 ASGI spec ≥ 2.4
+    서버뿐이다 — uvicorn 은 2.3 이라 그 끊김은 예외 없이 조용히 끝난다.
+    """
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await self.app(scope, receive, send)
+        except ClientDisconnect:
+            return

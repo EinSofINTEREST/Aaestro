@@ -111,7 +111,7 @@ Status codes follow one rule — **who can fix it**:
 | `401` | missing or wrong token | — |
 | `404` | no such resource | `NF_001` |
 | `409` | the request conflicts with current state, and you can resolve it | `GRAPH_006`, `RT_010`, `RT_011`, `RT_012` |
-| `500` | the server has to fix it | `RT_001`, `GRAPH_002`, `STOR_003` |
+| `500` | the server has to fix it | `RT_001`, `GRAPH_002`, `STOR_003`, `INTERNAL_001` (an uncaught exception — `details.cause` is the exception type only) |
 | `503` | not now, but worth retrying | anything with `retryable: true` |
 
 A JSON request body that repeats an object key (at any depth) is `400` `VAL_002`, with the
@@ -725,7 +725,9 @@ nobody:
 `mode` comes from the graph, not from the caller. Optional fields: `run_id` to choose the id,
 `mode` to assert the graph's mode (a mismatch is `400`). A `run_id` starting with `direct-` is
 `400` (`VAL_002`) — that prefix is what the runtime issues to [direct tasks](#direct-requests), and
-`aaestro run --run-id` refuses it too. Run records stored before this check are left as they are.
+`aaestro run --run-id` refuses it too. A `run_id` that is not a valid identifier (empty — also `--run-id ""` —, longer than
+128 characters, containing control characters, or with leading or trailing whitespace) is `400`
+(`VAL_002`) as well, and `aaestro run --run-id` refuses it as a usage error; the value is never echoed. Run records stored before this check are left as they are.
 
 A `degraded` deployment accepts runs — it is `ready` underneath, and requests are routed to the
 replicas that are ready. A node whose agent has no ready replica fails with `RT_009`.
@@ -869,7 +871,7 @@ Refusals:
 | Status | Code | When |
 |---|---|---|
 | `404` | `NF_001` | The run is unknown; or it has no task in flight (finished, or between two nodes); or the named `node` is not running; or the agent has not entered its loop yet (the node was dispatched a moment ago — try again); or the task ended just before the instruction arrived. The `message` says which. |
-| `400` | `VAL_002` | The body is malformed or has an unknown key; `text` is empty or longer than 4000 characters; `by` is an empty string, longer than 200 characters, or contains control characters or a line break; 8 instructions are already waiting on that task; several nodes are running and `node` was omitted (`running` in the details lists them); or the node has more than one task in flight, which a node name cannot tell apart (`task_ids` lists them). |
+| `400` | `VAL_002` | The body is malformed or has an unknown key; `text` is empty or longer than 4000 characters; `by` is empty or only whitespace, longer than 200 characters, or contains control characters or a line break; 8 instructions are already waiting on that task; several nodes are running and `node` was omitted (`running` in the details lists them); or the node has more than one task in flight, which a node name cannot tell apart (`task_ids` lists them). |
 | `501` | legacy shape ([Errors](#errors)) | This control plane does not drive the run (see resume above), or the agent's executor does not support steering — a custom `spec.entrypoint` that does not implement it. Never answered as `200`. |
 
 **Direct tasks.** A `direct-` run id (from the `x-aaestro-run` header of a [direct

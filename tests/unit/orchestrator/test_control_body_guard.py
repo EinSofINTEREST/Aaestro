@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import httpx
 import pytest
+import structlog
 
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
@@ -198,3 +199,49 @@ async def test_a_client_that_disconnects_mid_body_is_400_not_500():
     await app(scope, receive, send)
 
     assert next(m["status"] for m in sent if m["type"] == "http.response.start") == 400
+
+
+def _nested(depth: int) -> bytes:
+    return b'{"a":' * depth + b"1" + b"}" * depth
+
+
+@pytest.mark.parametrize(
+    ("body", "status", "secret"),
+    [
+        pytest.param(
+            b'{"SECRETKEY": "SECRET1", "SECRETKEY": "SECRET2"}', 400, "SECRET", id="duplicate"
+        ),
+        pytest.param(_nested(100_000), 400, "SECRET", id="nested"),
+        pytest.param(b"x" * (DEFAULT_BODY_LIMIT + 1), 413, "xxxx", id="too-large"),
+        pytest.param(
+            b'{"text": "SECRET\\xff"}'.replace(b"\\xff", b"\xff"), 400, "SECRET", id="utf8"
+        ),
+    ],
+)
+async def test_an_early_refused_steer_leaves_exactly_one_audit_line(api, body, status, secret):
+    """라우트에 닿기 전 거절도 감사 줄이 하나 — 받은 값 없이 사유만 (02 Steering 7)."""
+    with structlog.testing.capture_logs() as logs:
+        response = await api.post(STEER, content=body, headers={**JSON, **AUTH})
+
+    assert response.status_code == status
+    refused = [e for e in logs if e["event"] == "run steer refused"]
+    assert len(refused) == 1
+    assert refused[0]["error_code"] == "VAL_002" and refused[0]["reason"]
+    assert not {"run_id", "steered_by", "details"} & refused[0].keys()
+    assert secret not in str(logs) and "SECRETKEY" not in str(logs)
+
+
+async def test_an_early_refusal_of_another_route_logs_no_steer_audit(api):
+    with structlog.testing.capture_logs() as logs:
+        await api.post("/v1/runs/x/resume", content=b'{"a": 1, "a": 2}', headers={**JSON, **AUTH})
+
+    assert [e for e in logs if e["event"] == "run steer refused"] == []
+
+
+@pytest.mark.parametrize("method", ["GET", "PUT"])
+async def test_a_wrong_method_on_the_steer_path_logs_no_audit(api, method):
+    with structlog.testing.capture_logs() as logs:
+        response = await api.request(method, STEER, headers=AUTH)
+
+    assert response.status_code == 405
+    assert [e for e in logs if e["event"] == "run steer refused"] == []

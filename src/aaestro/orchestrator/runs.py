@@ -167,7 +167,6 @@ class RunService:
                 category=ErrorCategory.NOT_FOUND,
                 code=ErrorCode.NF_001,
                 message="unknown run",
-                details={"run_id": run_id},
             )
         # 제출 때 복사해 둔 override 로 잇는다 — 배포가 사라졌어도 시작할 때의 모델이다
         topology = with_recorded_overrides(self.catalog.graph(record.graph), record.model_overrides)

@@ -41,6 +41,7 @@ from aaestro.core.errors import (
     field_problems,
     raise_detached,
 )
+from aaestro.core.identifiers import identifier_problem
 from aaestro.core.topology import GraphTopology
 from aaestro.deploy import ValidationReport
 from aaestro.observability.logging import configure
@@ -781,6 +782,10 @@ def graph_run_id(raw: str) -> str:
     if raw.startswith(DIRECT_RUN_PREFIX):
         # runtime 이 direct 태스크에 발급하는 접두사다 — control plane 제출과 같은 거절
         raise argparse.ArgumentTypeError("run id prefix is reserved for direct tasks")
+    problem = identifier_problem(raw)
+    if problem is not None:
+        # 값은 싣지 않는다 — 제어 문자가 든 값이 터미널로 되돌아가지 않게
+        raise argparse.ArgumentTypeError(f"run id is malformed: {problem.value}")
     return raw
 
 

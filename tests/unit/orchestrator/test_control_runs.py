@@ -165,6 +165,32 @@ async def test_post_with_a_direct_run_id_is_400_and_nothing_is_submitted(api, ru
     assert runs.submitted == []
 
 
+@pytest.mark.parametrize("run_id", ["run\nx", "", "a" * 129, " run-1"])
+async def test_post_with_a_malformed_run_id_is_400_and_nothing_is_submitted(api, runs, run_id):
+    """호출자가 고른 id 는 로그 · 키로 쓰인다 — 식별자 규칙으로 거절하고 값은 싣지 않는다."""
+    response = await api.post("/v1/runs", json={"deployment_id": "dep-1", "run_id": run_id})
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.VAL_002
+    assert [e["field"] for e in error["details"]["errors"]] == ["run_id"]
+    if run_id.strip():
+        # 본문 원문이 아니라 해석한 값으로 본다 — JSON 은 개행을 `\\n` 으로 이스케이프한다
+        assert not [text for text in _strings(response.json()) if run_id in text]
+    assert runs.submitted == []
+
+
+def _strings(value: object) -> list[str]:
+    """JSON 값 안의 모든 문자열 (키 포함)."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, dict):
+        return [s for k, v in value.items() for s in (k, *_strings(v))]
+    if isinstance(value, list):
+        return [s for item in value for s in _strings(item)]
+    return []
+
+
 async def test_post_with_a_chosen_run_id_still_submits(api, runs):
     response = await api.post("/v1/runs", json={"deployment_id": "dep-1", "run_id": "run-direct"})
 
