@@ -16,7 +16,6 @@ import pytest
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.core.agent import HealthState, HealthStatus
-from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore
@@ -33,6 +32,7 @@ from aaestro.runtime.deployments import (
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
+from tests.fixtures.builders import launched_key
 from tests.fixtures.waiting import until
 from tests.unit.orchestrator.test_runs import FakeSubmitter
 from tests.unit.runtime import test_deployments as shared
@@ -144,7 +144,7 @@ async def api(manager):
 
 
 def lifecycle(manager: DeploymentManager, agent: str):
-    return manager.launcher.launched[agent, 0].lifecycle
+    return manager.launcher.launched[launched_key(manager.launcher, agent, 0)].lifecycle
 
 
 def states(body: dict) -> dict[str, str | None]:
@@ -193,13 +193,14 @@ async def test_recovery_turns_the_view_back_to_ready_without_writing(api, manage
 
 async def test_a_replica_being_replaced_reads_absent_then_starting(api, manager):
     record = await manager.deploy("two")
-    launched = manager.launcher.launched.pop(("alpha", 0))  # `_replace` 가 자리를 비운 틈
+    key = launched_key(manager.launcher, "alpha", 0)
+    launched = manager.launcher.launched.pop(key)  # `_replace` 가 자리를 비운 틈
     try:
         body = await view(api, record.deployment_id)
         assert body["status"] == DEGRADED
         assert states(body)["alpha"] == ReplicaState.ABSENT
     finally:
-        manager.launcher.launched["alpha", 0] = launched
+        manager.launcher.launched[key] = launched
 
     launched.lifecycle.transition(AgentState.UNHEALTHY)
     launched.lifecycle.transition(AgentState.STARTING)  # 교체 컨테이너가 뜨는 중
@@ -212,9 +213,7 @@ async def test_a_replica_being_replaced_reads_absent_then_starting(api, manager)
 # --- 4 재시작 상한 -----------------------------------------------------------------------
 
 
-async def test_a_failed_replica_degrades_still_holds_its_agent_and_is_torn_down(
-    api, manager, docker
-):
+async def test_a_failed_replica_degrades_and_is_torn_down(api, manager, docker, workspace):
     record = await manager.deploy("two")
     lifecycle(manager, "alpha").transition(AgentState.UNHEALTHY)
     lifecycle(manager, "alpha").transition(AgentState.FAILED)  # plan_restart 가 포기한 자리
@@ -222,10 +221,6 @@ async def test_a_failed_replica_degrades_still_holds_its_agent_and_is_torn_down(
     body = await view(api, record.deployment_id)
     assert body["status"] == DEGRADED
     assert states(body)["alpha"] == ReplicaState.FAILED
-
-    with pytest.raises(AaestroError) as exc_info:
-        await manager.deploy("twice")
-    assert exc_info.value.code == ErrorCode.RT_010
 
     alpha = next(a.container_id for a in record.agents if a.name == "alpha")
     response = await api.delete(f"/v1/deployments/{record.deployment_id}")
@@ -332,10 +327,10 @@ async def test_a_half_finished_teardown_shows_the_stopped_replica_absent(api, ma
     stop = manager.launcher.stop
     broken = {"beta": True}
 
-    async def flaky(agent: str, *, replica: int | None = None) -> None:
+    async def flaky(agent: str, *, deployment: str, replica: int | None = None) -> None:
         if broken.get(agent):
             raise RuntimeError("stop failed")
-        await stop(agent, replica=replica)
+        await stop(agent, deployment=deployment, replica=replica)
 
     monkeypatch.setattr(manager.launcher, "stop", flaky)
     try:

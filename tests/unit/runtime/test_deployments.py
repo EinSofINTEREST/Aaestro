@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -44,6 +45,15 @@ from aaestro.runtime.spec import (
     A2A_SECRET_ENV,
     DEFAULT_BASE_IMAGE,
     container_name,
+)
+from tests.fixtures.builders import (
+    TEST_DEPLOYMENT,
+    created_name,
+    has_launched,
+    is_container,
+    launched_key,
+    launched_names,
+    port_of,
 )
 from tests.fixtures.fake_docker import FakeDockerClient
 from tests.fixtures.waiting import until
@@ -298,7 +308,7 @@ async def test_a_reattached_container_counts_the_limits_it_was_started_with(
 
     second = wired_manager(workspace, docker, store)
     await second.reattach()
-    assert ("alpha", 0) in second.launcher.launched, "재부착되지 않았다"
+    assert has_launched(second.launcher, "alpha", 0), "재부착되지 않았다"
 
     with pytest.raises(AaestroError) as excinfo:
         await second.deploy("second")
@@ -325,6 +335,18 @@ def with_sized_sidecar(workspace: Path, cpu: str, *more: tuple[str, str, str]) -
     write(workspace / "agents" / "alpha" / "manifest.yaml", doc)
 
 
+def add_sidecar(workspace: Path, name: str = "alpha") -> None:
+    """에이전트에 MCP 사이드카를 선언한다 (#476)."""
+    path = workspace / "agents" / name / "manifest.yaml"
+    doc = yaml.safe_load(path.read_text("utf-8"))
+    doc["spec"]["mcp"] = {
+        "servers": [
+            {"name": "search", "transport": "streamable-http", "sidecar": {"image": "mcp/s:0.3.0"}}
+        ]
+    }
+    write(path, doc)
+
+
 def sized_memory(workspace: Path, name: str, memory: str) -> None:
     """메모리만 바꾼 에이전트 선언."""
     doc = agent_doc(name)
@@ -345,15 +367,16 @@ async def test_a_reused_sidecar_counts_the_limits_it_was_started_with(
     with_sized_sidecar(workspace, "1.0")
     sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
     store = InMemoryDeploymentStore()
-    await sidecar_manager(workspace, docker, store).deploy("first")
-    reused = docker.find(SIDECAR)
+    first = await sidecar_manager(workspace, docker, store).deploy("first")
+    reused = docker.find(sidecar_name(first))
+    assert reused is not None, "사이드카가 서지 않았다 — 재사용 검사가 공허하다"
     with_sized_sidecar(workspace, shrunk)
     sized(workspace, "beta", "1.0" if refused else "0.5")
 
     second = sidecar_manager(workspace, docker, store)
     await second.reattach()
-    assert ("alpha", 0) in second.launcher.launched, "재부착되지 않았다"
-    assert docker.find(SIDECAR) == reused, "사이드카를 재사용하지 않았다"
+    assert has_launched(second.launcher, "alpha", 0), "재부착되지 않았다"
+    assert docker.find(sidecar_name(first)) == reused, "사이드카를 재사용하지 않았다"
 
     if refused:
         with pytest.raises(AaestroError) as excinfo:
@@ -383,7 +406,7 @@ async def test_reused_sidecars_count_each_server_the_limits_it_was_started_with(
 
     second = sidecar_manager(workspace, docker, store)
     await second.reattach()
-    assert ("alpha", 0) in second.launcher.launched, "재부착되지 않았다"
+    assert has_launched(second.launcher, "alpha", 0), "재부착되지 않았다"
 
     if refused:
         with pytest.raises(AaestroError) as excinfo:
@@ -426,7 +449,7 @@ async def test_a_reused_sidecar_counts_the_memory_it_was_started_with(
 
     second = sidecar_manager(workspace, docker, store)
     await second.reattach()
-    assert ("alpha", 0) in second.launcher.launched, "재부착되지 않았다"
+    assert has_launched(second.launcher, "alpha", 0), "재부착되지 않았다"
 
     if refused:
         with pytest.raises(AaestroError) as excinfo:
@@ -448,7 +471,7 @@ async def test_a_sidecar_lookup_failure_loses_only_its_deployment(workspace, doc
 
     class Flaky(TrackingDocker):
         def find(self, name: str) -> str | None:
-            if name == SIDECAR:
+            if name == sidecar_name(broken):
                 raise RuntimeError("daemon hiccup")
             return super().find(name)
 
@@ -461,7 +484,7 @@ async def test_a_sidecar_lookup_failure_loses_only_its_deployment(workspace, doc
     assert touched[broken.deployment_id].status == DeploymentStatus.LOST
     assert "mcp sidecars not restored: alpha" in (touched[broken.deployment_id].error or "")
     assert touched[fine.deployment_id].status == DeploymentStatus.READY
-    assert sorted(second.launcher.launched) == [("gamma", 0)]
+    assert launched_names(second.launcher) == [("gamma", 0)]
     await second.launcher.stop_all()
 
 
@@ -470,11 +493,12 @@ async def reattached_with_a_shrunk_sidecar(workspace, docker, store) -> Deployme
     quota_workspace(workspace)
     with_sized_sidecar(workspace, "1.0")
     sized(workspace, "beta", "0.25")
-    await sidecar_manager(workspace, docker, store).deploy("first")
+    first = await sidecar_manager(workspace, docker, store).deploy("first")
     with_sized_sidecar(workspace, "0.25")
     second = sidecar_manager(workspace, docker, store)
     await second.reattach()
-    assert ("alpha", 0) in second.launcher.launched, "재부착되지 않았다"
+    assert has_launched(second.launcher, "alpha", 0), "재부착되지 않았다"
+    second.first_deployment = first  # type: ignore[attr-defined] — 사이드카 이름을 찾는 테스트용
     return second
 
 
@@ -489,12 +513,17 @@ async def test_a_reused_sidecar_is_still_counted_after_its_agent_is_replaced(
     """
     store = InMemoryDeploymentStore()
     second = await reattached_with_a_shrunk_sidecar(workspace, docker, store)
-    sidecar = docker.find(SIDECAR)
-    launched = second.launcher.launched[("alpha", 0)]
+    sidecar = docker.find(sidecar_name(second.first_deployment))
+    assert sidecar is not None
+    launched = second.launcher.launched[launched_key(second.launcher, "alpha", 0)]
     launched.lifecycle.transition(AgentState.UNHEALTHY)  # 재시작은 Unhealthy 에서 온다
     await second.launcher._replace(launched)  # noqa: SLF001 — 재시작 경로를 직접 태운다
-    assert second.launcher.launched[("alpha", 0)] is not launched, "교체되지 않았다"
-    assert docker.find(SIDECAR) == sidecar, "교체가 사이드카를 다시 세웠다"
+    assert second.launcher.launched[launched_key(second.launcher, "alpha", 0)] is not launched, (
+        "교체되지 않았다"
+    )
+    assert docker.find(sidecar_name(second.first_deployment)) == sidecar, (
+        "교체가 사이드카를 다시 세웠다"
+    )
     sized(workspace, "beta", beta)
 
     if refused:
@@ -519,7 +548,7 @@ async def test_the_replacement_launch_counts_the_reused_sidecar(
     global_group = yaml.safe_load((workspace / "groups" / "global.yaml").read_text("utf-8"))
     global_group["spec"]["quotas"] = {"cpu": quota}
     write(workspace / "groups" / "global.yaml", global_group)
-    launched = second.launcher.launched[("alpha", 0)]
+    launched = second.launcher.launched[launched_key(second.launcher, "alpha", 0)]
     launched.lifecycle.transition(AgentState.UNHEALTHY)
 
     if refused:
@@ -527,13 +556,15 @@ async def test_the_replacement_launch_counts_the_reused_sidecar(
             await second.launcher._replace(launched)  # noqa: SLF001
         assert excinfo.value.code == ErrorCode.RT_006
         # 거절된 교체는 원래 레플리카를 되돌린다 — 사이드카 몫도 계속 센다
-        assert second.launcher.launched[("alpha", 0)] is launched
-        assert "alpha" in second.launcher.sidecars_held
+        assert second.launcher.launched[launched_key(second.launcher, "alpha", 0)] is launched
+        assert any(k[1] == "alpha" for k in second.launcher.sidecars_held)
     else:
         await second.launcher._replace(launched)  # noqa: SLF001
-        assert second.launcher.launched[("alpha", 0)] is not launched
+        assert second.launcher.launched[launched_key(second.launcher, "alpha", 0)] is not launched
     await second.launcher.stop_all()
-    assert "alpha" not in second.launcher.sidecars_held, "마지막 레플리카를 멈췄는데 몫이 남았다"
+    assert not any(k[1] == "alpha" for k in second.launcher.sidecars_held), (
+        "마지막 레플리카를 멈췄는데 몫이 남았다"
+    )
 
 
 async def test_a_redeploy_that_rebuilds_the_sidecar_drops_the_old_limits(
@@ -559,7 +590,7 @@ async def test_reattach_refuses_an_agent_whose_limits_cannot_be_read(workspace, 
     quota_workspace(workspace)
     store = InMemoryDeploymentStore()
     await wired_manager(workspace, docker, store).deploy("first")
-    alpha = docker.find("aaestro-alpha-0")
+    alpha = docker.find(created_name(docker, "alpha"))
 
     class Unreadable(TrackingDocker):
         def hardening_of(self, container_id: str) -> dict:
@@ -659,10 +690,10 @@ async def test_shutdown_lets_a_teardown_in_flight_finish_before_the_lifespan_end
     at_lifespan_end: list[str] = []
     original_stop, original_lifespan = manager.launcher.stop, app.router.lifespan_context
 
-    async def gated_stop(name: str) -> None:
+    async def gated_stop(name: str, *, deployment: str) -> None:
         entered.set()
         await gate.wait()
-        await original_stop(name)
+        await original_stop(name, deployment=deployment)
 
     @asynccontextmanager
     async def observed(app_: object) -> AsyncIterator[None]:
@@ -767,8 +798,8 @@ async def test_a_restarted_control_plane_reattaches_running_containers(workspace
     touched = await second.reattach()
 
     assert [r.status for r in touched] == [DeploymentStatus.READY]
-    assert sorted(second.launcher.launched) == [("alpha", 0), ("beta", 0)]
-    adopted = second.launcher.launched[("alpha", 0)]
+    assert launched_names(second.launcher) == [("alpha", 0), ("beta", 0)]
+    adopted = second.launcher.launched[launched_key(second.launcher, "alpha", 0)]
     # 살아 있다고 Ready 는 아니다 — 첫 health 성공이 올린다 (02 Rule 2)
     await until(lambda: adopted.lifecycle.accepts_tasks)
     assert second.launcher.route("alpha").agent == "alpha"
@@ -810,8 +841,11 @@ async def test_missing_containers_mark_the_deployment_lost(workspace, docker, he
     assert "alpha" in (touched[0].error or "")
     # 붙었던 쪽(beta)은 Stopped 로 남는다 — 신원 없는 레플리카를 감시 · 라우팅하지 않지만 컨테이너는
     # 남으니 quota 가 센다 (#659). 선언도 계속 보호한다 (LOST 를 in_use 에서 빼면 덮어쓸 수 있다)
-    assert list(second.launcher.launched) == [("beta", 0)]
-    assert second.launcher.launched["beta", 0].lifecycle.state is AgentState.STOPPED
+    assert launched_names(second.launcher) == [("beta", 0)]
+    assert (
+        second.launcher.launched[launched_key(second.launcher, "beta", 0)].lifecycle.state
+        is AgentState.STOPPED
+    )
     assert second.in_use("agent", "beta") and second.in_use("agent", "alpha")
     assert second.in_use("graph", "two")
 
@@ -913,7 +947,7 @@ def wired_manager(
 
 def env_of(docker: TrackingDocker, agent: str) -> dict[str, str]:
     for created in docker.created:
-        if created["name"] == f"aaestro-{agent}-0":
+        if is_container(created["name"], agent):
             return created["environment"]
     raise AssertionError(f"{agent} was not created")
 
@@ -931,7 +965,10 @@ async def test_the_graph_connections_become_a2a_env_in_the_containers(workspace,
     assert len(record.a2a_secret) >= 32
     # caller 만 peer 주소를 받는다 — 상대의 컨테이너 이름과 **상대의** A2A 포트
     alpha_port = next(a.a2a_port for a in record.agents if a.name == "alpha")
-    assert beta[A2A_PEERS_ENV] == f"alpha=aaestro-alpha-0:{alpha_port}"
+    assert (
+        beta[A2A_PEERS_ENV]
+        == f"alpha={container_name(record.deployment_id, 'alpha', 0)}:{alpha_port}"
+    )
     assert A2A_PEERS_ENV not in alpha
     await manager.launcher.stop_all()
 
@@ -943,7 +980,7 @@ async def test_declarations_are_mounted_read_only_into_the_base_image(workspace,
 
     await manager.deploy("wired")
 
-    volumes = next(c for c in docker.created if c["name"] == "aaestro-alpha-0")["volumes"]
+    volumes = next(c for c in docker.created if is_container(c["name"], "alpha"))["volumes"]
     declaration = str((workspace / "agents" / "alpha").resolve())
     promptsets = str((workspace / "modules" / "promptsets").resolve())
     assert volumes[declaration] == {"bind": "/app/declaration", "mode": "ro"}
@@ -955,7 +992,7 @@ async def test_declarations_are_mounted_read_only_into_the_base_image(workspace,
     assert all(v["mode"] == "ro" for v in declared.values())
     # 파일 하나를 바인드하지 않는다 — 원자적 교체가 떠 있는 컨테이너에 반영되지 않는다 (#275)
     assert not any(v["bind"].endswith(".yaml") for v in volumes.values())
-    created = next(c for c in docker.created if c["name"] == "aaestro-alpha-0")
+    created = next(c for c in docker.created if is_container(c["name"], "alpha"))
     assert created["environment"]["AAESTRO_MANIFEST"] == "/app/declaration/manifest.yaml"
     await manager.launcher.stop_all()
 
@@ -973,6 +1010,24 @@ async def test_token_mode_without_the_opt_in_is_refused_before_any_container(
     assert caught.value.code == ErrorCode.CFG_001
     assert caught.value.details["setting"] == ALLOW_TOKEN_MODE_ENV
     assert caught.value.details["graph"] == "wired"
+    assert docker.created == []
+    assert manager.store.list() == []
+
+
+async def test_a_container_name_past_63_characters_is_refused_before_any_container(
+    workspace, docker, healthy
+):
+    """#476 — 이름은 A2A 광고 주소라 DNS 레이블 상한을 넘으면 기동 전에 거절한다."""
+    long_name = "a" * 37  # aaestro- + dep id + - + 이름 + -0 = 64
+    write(workspace / "agents" / long_name / "manifest.yaml", agent_doc(long_name))
+    write(workspace / "graphs" / "long.yaml", graph_doc("long", [long_name]))
+    manager = wired_manager(workspace, docker)
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("long")
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert caught.value.details == {"kind": "name_length", "limit": 63}
     assert docker.created == []
     assert manager.store.list() == []
 
@@ -1013,7 +1068,7 @@ async def test_a_failed_deploy_returns_the_preallocated_ports(
     original = DockerEngine.start
 
     async def second_fails(self, spec):
-        if spec.name == "aaestro-beta-0":
+        if is_container(spec.name, "beta"):
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
@@ -1182,7 +1237,7 @@ async def test_reattach_marks_a_deployment_with_lost_hardening_lost_and_moves_on
     class Loosened(TrackingDocker):
         def hardening_of(self, container_id: str) -> dict:
             found = super().hardening_of(container_id)
-            if container_id == self.find("aaestro-alpha-0"):
+            if container_id == self.find(created_name(self, "alpha")):
                 found[field] = [*found[field], *value] if field == "Mounts" else value
             return found
 
@@ -1198,7 +1253,7 @@ async def test_reattach_marks_a_deployment_with_lost_hardening_lost_and_moves_on
     with pytest.raises(AaestroError):
         registry.identify(broken.agents[0].access_credential)
     assert touched[healthy_record.deployment_id].status == DeploymentStatus.READY
-    assert sorted(second.launcher.launched) == [("gamma", 0)]
+    assert launched_names(second.launcher) == [("gamma", 0)]
     for agent in healthy_record.agents:
         # 정상으로 재부착된 배포의 신원은 유지된다 — 회수는 lost 배포에만
         assert registry.identify(agent.access_credential) == agent.name
@@ -1345,7 +1400,7 @@ async def test_a_docker_failure_during_the_isolation_check_fails_closed_and_move
     write(workspace / "graphs" / "other.yaml", graph_doc("other", ["gamma"]))
     healthy_record = await manager_with(first_docker, internal=True).deploy("other")
 
-    later = VanishingDocker("aaestro-alpha-0", attached=("agents",))
+    later = VanishingDocker(created_name(first_docker, "alpha"), attached=("agents",))
     later.created = list(first_docker.created)
     second = manager_with(later, internal=True)
     second.access = registry
@@ -1357,7 +1412,7 @@ async def test_a_docker_failure_during_the_isolation_check_fails_closed_and_move
     with pytest.raises(AaestroError):
         registry.identify(broken.agents[0].access_credential)
     assert touched[healthy_record.deployment_id].status == DeploymentStatus.READY
-    assert sorted(second.launcher.launched) == [("gamma", 0)]
+    assert launched_names(second.launcher) == [("gamma", 0)]
     await second.launcher.stop_all()
 
 
@@ -1370,7 +1425,7 @@ async def test_reattach_hands_the_launcher_what_a_restart_needs(workspace, docke
     second = wired_manager(workspace, docker, store)
     await second.reattach()
 
-    adopted = second.launcher.launched[("beta", 0)]
+    adopted = second.launcher.launched[launched_key(second.launcher, "beta", 0)]
     args = adopted.restart_args
     assert args["manifest"].name == "beta"
     assert args["secrets"][A2A_SECRET_ENV] == record.a2a_secret
@@ -1390,7 +1445,11 @@ def test_token_mode_env_without_the_opt_in_carries_no_opt_in(workspace, docker):
 
     with structlog.testing.capture_logs() as logs:
         provisions = manager._provision(  # noqa: SLF001 — 게이트를 거치지 않는 조립 경로
-            topology, manager._agents_of(topology), a2a_secret="s", ports={"alpha": 9100}
+            topology,
+            manager._agents_of(topology),
+            deployment_id="dep-probe",
+            a2a_secret="s",
+            ports={"alpha": 9100},
         )
 
     for agent in ("alpha", "beta"):
@@ -1422,7 +1481,9 @@ async def test_registry_deployment_reattached_without_registry_restarts_without_
     await second.reattach()
 
     for agent in ("alpha", "beta"):
-        restart_env = second.launcher.launched[(agent, 0)].restart_args["secrets"]
+        restart_env = second.launcher.launched[
+            launched_key(second.launcher, agent, 0)
+        ].restart_args["secrets"]
         assert ALLOW_TOKEN_MODE_ENV not in restart_env
     await second.launcher.stop_all()
     await first.launcher.stop_all()
@@ -1472,8 +1533,11 @@ async def test_reattach_reserves_the_a2a_ports_the_containers_hold(workspace, do
 
     ports = second.launcher.ports
     assert ports is not None
-    assert ports.assigned == {"alpha/0": recorded["alpha"], "beta/0": recorded["beta"]}
-    assert ports.allocate("alpha") == recorded["alpha"], "같은 레플리카는 같은 포트다"
+    assert ports.assigned == {
+        f"{record.deployment_id}/alpha/0": recorded["alpha"],
+        f"{record.deployment_id}/beta/0": recorded["beta"],
+    }
+    assert port_of(ports, "alpha") == recorded["alpha"], "같은 레플리카는 같은 포트다"
     # 실제 배포 경로 — 재부착한 컨테이너의 포트를 새 배포가 받지 않는다
     doc = agent_doc("gamma")
     doc["spec"]["a2a"] = {"enabled": True}
@@ -1504,7 +1568,7 @@ async def test_a_lost_deployment_keeps_its_ports_until_the_containers_are_gone(
     ports = second.launcher.ports
     assert ports is not None
     assert set(ports.assigned.values()) == held
-    assert ports.allocate("gamma") not in held
+    assert ports.allocate("dep-probe", "gamma") not in held
 
     docker._remove_failures = 1  # noqa: SLF001 — 첫 제거만 실패한다
     unfinished = await second.teardown(record.deployment_id)
@@ -1514,18 +1578,33 @@ async def test_a_lost_deployment_keeps_its_ports_until_the_containers_are_gone(
 
     done = await second.teardown(record.deployment_id)
     assert done.status == DeploymentStatus.STOPPED
-    assert set(ports.assigned) == {"gamma/0"}
+    assert set(ports.assigned) == {"dep-probe/gamma/0"}
     await first.launcher.stop_all()
 
 
 def plant(docker: TrackingDocker, workspace: Path, name: str, **spec_args) -> str:
-    """앞 프로세스가 남긴 컨테이너 — 기록 없이 Docker 에만 있다."""
+    """앞 프로세스가 남긴 컨테이너 — 기록 없이 Docker 에만 있다.
+
+    `deployment` 를 주지 않으면 배포 라벨이 없는 (라벨 도입 전) 컨테이너다.
+    """
     from aaestro.core.manifest import AgentManifest
-    from aaestro.runtime.spec import build_container_spec
+    from aaestro.runtime.spec import (
+        DEPLOYMENT_LABEL,
+        build_container_spec,
+        legacy_container_name,
+    )
 
     doc = yaml.safe_load((workspace / "agents" / name / "manifest.yaml").read_text("utf-8"))
     manifest = AgentManifest.model_validate(doc)
-    return docker.create(**build_container_spec(manifest, **spec_args).to_docker_kwargs())
+    labelled = "deployment" in spec_args
+    kwargs = build_container_spec(
+        manifest, **{"deployment": TEST_DEPLOYMENT, **spec_args}
+    ).to_docker_kwargs()
+    if not labelled:
+        # 라벨 도입 전 (#476 이전) 의 컨테이너는 이름에도 배포가 없다
+        kwargs["labels"].pop(DEPLOYMENT_LABEL)
+        kwargs["name"] = legacy_container_name(name, spec_args.get("replica", 0))
+    return docker.create(**kwargs)
 
 
 def interrupted(store, status: str, deployment_id: str = "dep-cut") -> DeploymentRecord:
@@ -1559,24 +1638,26 @@ async def test_reattach_keeps_the_leftovers_of_a_deployment_without_replicas(
 
     await manager.reattach()
 
-    assert [h.container_id for h in launcher.orphans_of("alpha")] == [mine]
-    assert launcher.orphans_of("beta") == [], "다른 배포의 같은 이름 컨테이너를 넘겨받았다"
+    assert [h.container_id for h in launcher.orphans_of("alpha", deployment="dep-cut")] == [mine]
+    assert launcher.orphans_of("beta", deployment="dep-cut") == [], (
+        "다른 배포의 같은 이름 컨테이너를 넘겨받았다"
+    )
     assert launcher.ports is not None
-    assert launcher.ports.assigned == {"alpha/0": 9105}
+    assert launcher.ports.assigned == {"dep-cut/alpha/0": 9105}
     # quota 에 센다 — alpha 의 1 코어가 남아 있어 beta 를 더하면 호스트 한도를 넘는다
     launcher.host_cpu_cores = 1.5
     beta = manager.catalog.agent("beta")
     with pytest.raises(AaestroError) as excinfo:
-        launcher.admit(beta)
+        launcher.admit(beta, deployment="dep-cut")
     assert excinfo.value.code == ErrorCode.RT_006
 
-    await launcher.stop("alpha")
+    await launcher.stop("alpha", deployment="dep-cut")
 
     assert mine in docker.removed
     assert theirs not in docker.removed
-    assert launcher.orphans_of("alpha") == []
+    assert launcher.orphans_of("alpha", deployment="dep-cut") == []
     assert launcher.ports.assigned == {}, "지운 컨테이너의 포트를 놓지 않았다"
-    launcher.admit(beta)
+    launcher.admit(beta, deployment="dep-cut")
 
 
 async def test_the_next_start_of_the_replica_removes_a_kept_leftover(workspace, docker, healthy):
@@ -1590,11 +1671,11 @@ async def test_the_next_start_of_the_replica_removes_a_kept_leftover(workspace, 
     launcher = manager.launcher
     assert launcher.ports is not None
 
-    await launcher.start(manager.catalog.agent("alpha"), a2a_port=9105, deployment="dep-next")
+    await launcher.start(manager.catalog.agent("alpha"), a2a_port=9105, deployment="dep-cut")
 
     assert mine in docker.removed
-    assert launcher.orphans_of("alpha") == []
-    assert launcher.ports.assigned == {"alpha/0": 9105}, "다시 세운 자리의 포트를 놓았다"
+    assert launcher.orphans_of("alpha", deployment="dep-cut") == []
+    assert launcher.ports.assigned == {"dep-cut/alpha/0": 9105}, "다시 세운 자리의 포트를 놓았다"
     await launcher.stop_all()
 
 
@@ -1609,7 +1690,7 @@ async def test_reattach_does_not_keep_a_leftover_it_cannot_attribute(workspace, 
     with structlog.testing.capture_logs() as logs:
         await manager.reattach()
 
-    assert manager.launcher.orphans_of("alpha") == []
+    assert manager.launcher.orphans_of("alpha", deployment=TEST_DEPLOYMENT) == []
     assert manager.launcher.ports is not None
     assert manager.launcher.ports.assigned == {}
     assert any(e["event"].startswith("leftover container not kept") for e in logs)
@@ -1635,14 +1716,18 @@ async def test_teardown_sees_the_leftovers_the_launcher_keeps(workspace, docker,
 
     if failures == 1:  # 라벨 정리가 지웠다
         assert done.status == DeploymentStatus.STOPPED
-        assert launcher.orphans_of("alpha") == [], "라벨 정리가 지운 컨테이너를 계속 센다"
+        assert launcher.orphans_of("alpha", deployment="dep-cut") == [], (
+            "라벨 정리가 지운 컨테이너를 계속 센다"
+        )
         assert launcher.ports.assigned == {}
     else:  # 둘 다 실패했다 — STOPPED 로 적으면 다시 지울 길이 없다
         assert done.status == DeploymentStatus.LOST
-        assert [h.container_id for h in launcher.orphans_of("alpha")] == [mine]
+        assert [h.container_id for h in launcher.orphans_of("alpha", deployment="dep-cut")] == [
+            mine
+        ]
         again = await manager.teardown(record.deployment_id)
         assert again.status == DeploymentStatus.STOPPED
-        assert launcher.orphans_of("alpha") == []
+        assert launcher.orphans_of("alpha", deployment="dep-cut") == []
     assert mine in docker.removed
 
 
@@ -1655,6 +1740,7 @@ async def test_teardown_leaves_another_deployments_container_of_the_same_name(
     record = await manager.deploy("wired")
     theirs = plant(docker, workspace, "alpha", deployment="dep-other", a2a_port=9107)
     legacy = plant(docker, workspace, "beta", a2a_port=9108)
+    assert docker.find("aaestro-beta-0") == legacy, "옛 컨테이너는 옛 이름으로 선다"
 
     stopped = await manager.teardown(record.deployment_id)
 
@@ -1677,8 +1763,8 @@ async def test_a_rolled_back_start_keeps_the_port_of_the_container_it_left(works
 
     [record] = manager.deployments()
     assert record.status == DeploymentStatus.LOST
-    assert manager.launcher.orphans_of("alpha")
-    held = ports.held("alpha")
+    assert manager.launcher.orphans_of("alpha", deployment=record.deployment_id)
+    held = port_of(ports, "alpha")
     assert held is not None, "남은 컨테이너의 포트를 놓았다"
     docker._start_error = None  # noqa: SLF001
     doc = agent_doc("gamma")
@@ -1689,7 +1775,7 @@ async def test_a_rolled_back_start_keeps_the_port_of_the_container_it_left(works
     assert fresh.agents[0].a2a_port != held
 
     assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
-    assert ports.held("alpha") is None, "지운 컨테이너의 포트를 놓지 않았다"
+    assert port_of(ports, "alpha") is None, "지운 컨테이너의 포트를 놓지 않았다"
     await manager.launcher.stop_all()
 
 
@@ -1710,8 +1796,10 @@ async def test_a_rolled_back_start_still_settling_keeps_its_port_until_the_clean
         await until(lambda: len(docker.held) >= 1)  # alpha 의 생성이 붙잡혔다
         deploying.cancel()
         await until(deploying.done, timeout_s=1.0)
-        assert manager.launcher.engine.pending_cleanups(container_name("alpha", 0))
-        held = ports.held("alpha")
+        assert manager.launcher.engine.pending_cleanups(
+            container_name(manager.deployments()[0].deployment_id, "alpha", 0)
+        )
+        held = port_of(ports, "alpha")
         assert held is not None, "정리 중인 기동의 포트를 되감기가 놓았다"
         docker._remove_failures = int(removal_fails)  # noqa: SLF001
     finally:
@@ -1719,59 +1807,15 @@ async def test_a_rolled_back_start_still_settling_keeps_its_port_until_the_clean
     await manager.launcher.engine.settle_cleanups()
 
     if removal_fails:
-        assert manager.launcher.orphans_of("alpha")
-        assert ports.held("alpha") == held, "지우지 못한 컨테이너의 포트를 놓았다"
+        assert manager.launcher.orphans_of(
+            "alpha", deployment=manager.deployments()[0].deployment_id
+        )
+        assert port_of(ports, "alpha") == held, "지우지 못한 컨테이너의 포트를 놓았다"
     else:
         assert docker.removed
-        assert ports.held("alpha") is None, "정리가 끝났는데 포트를 놓지 않았다"
+        assert port_of(ports, "alpha") is None, "정리가 끝났는데 포트를 놓지 않았다"
     await manager.launcher.stop_all()
-    assert ports.held("alpha") is None
-
-
-async def test_a_redeploy_while_a_rolled_back_start_settles_is_refused(workspace, healthy):
-    """정리 중인 기동을 남긴 배포는 LOST 로 남고 같은 에이전트의 새 배포는 RT_010 이다 — 새 배포가
-    같은 키의 포트를 다시 잡으면 정리가 끝나며 그 포트를 놓아 다른 에이전트가 받는다 (#686)."""
-    wired_workspace(workspace)
-    docker = HeldClient("create")
-    manager = wired_manager(workspace, docker)  # type: ignore[arg-type]
-    manager.launcher.engine.cancel_wait_s = 0.01
-    ports = manager.launcher.ports
-    assert ports is not None
-    deploying = asyncio.create_task(manager.deploy("wired"))
-    try:
-        await until(lambda: len(docker.held) >= 1)
-        deploying.cancel()
-        await until(deploying.done, timeout_s=1.0)
-        [record] = manager.deployments()
-        assert record.status == DeploymentStatus.LOST, "정리 중 기동을 남긴 배포를 FAILED 로 적었다"
-        held = ports.held("alpha")
-        with pytest.raises(AaestroError) as excinfo:
-            await manager.deploy("wired")
-        assert excinfo.value.code == ErrorCode.RT_010
-        assert excinfo.value.details["deployments"] == [record.deployment_id]
-        assert "tear that one down" in excinfo.value.message
-        assert ports.held("alpha") == held
-        # 기록 없이도 막는다 — 정리 중인 기동은 launcher · 기록 어디에도 레플리카가 없다
-        manager.store.upsert(
-            DeploymentRecord(
-                **{**record.__dict__, "status": DeploymentStatus.FAILED}  # type: ignore[arg-type]
-            )
-        )
-        with pytest.raises(AaestroError) as excinfo:
-            await manager.deploy("wired")
-        assert excinfo.value.code == ErrorCode.RT_010, "정리 중인 기동이 있는 이름을 점유했다"
-        # 해체할 배포가 없다 — 기다리라고 말하고 이유를 싣는다
-        assert excinfo.value.details["deployments"] == []
-        assert excinfo.value.details["settling"] == ["alpha"]
-        assert "cleaned up" in excinfo.value.message
-        manager.store.upsert(record)
-    finally:
-        docker.release()
-    await manager.launcher.engine.settle_cleanups()
-
-    assert ports.held("alpha") is None, "정리가 끝났는데 포트를 놓지 않았다"
-    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
-    await manager.launcher.stop_all()
+    assert port_of(ports, "alpha") is None
 
 
 async def test_provision_out_of_ports_releases_only_what_it_allocated(workspace, healthy, docker):
@@ -1783,21 +1827,22 @@ async def test_provision_out_of_ports_releases_only_what_it_allocated(workspace,
     manager = wired_manager(workspace, docker)
     ports = manager.launcher.ports
     assert ports is not None
-    owned = ports.allocate("alpha")  # 정리 중인 기동 · 넘겨받은 컨테이너가 쥔 자리
+    owned = ports.allocate("dep-probe", "alpha")  # 정리 중인 기동 · 넘겨받은 컨테이너가 쥔 자리
     low, high = ports.port_range
     for i in range(high - low):  # beta 몫이 남지 않게 채운다
-        ports.allocate(f"filler{i}")
+        ports.allocate("dep-probe", f"filler{i}")
     topology = manager.catalog.graph("wired")
 
     with pytest.raises(AaestroError) as excinfo:
         manager._provision(  # noqa: SLF001
             topology,
             manager._agents_of(topology),
+            deployment_id="dep-probe",
             a2a_secret="s",  # noqa: SLF001
         )
 
     assert excinfo.value.code == ErrorCode.RT_001
-    assert ports.held("alpha") == owned, "되돌림이 이미 쥐던 포트를 놓았다"
+    assert port_of(ports, "alpha") == owned, "되돌림이 이미 쥐던 포트를 놓았다"
 
 
 async def test_a_kept_leftover_counts_the_limits_it_was_started_with(workspace, docker, healthy):
@@ -1813,11 +1858,11 @@ async def test_a_kept_leftover_counts_the_limits_it_was_started_with(workspace, 
     manager = wired_manager(workspace, docker, store)
     await manager.reattach()
     launcher = manager.launcher
-    assert launcher.orphans_of("alpha")
+    assert launcher.orphans_of("alpha", deployment="dep-cut")
 
     launcher.host_cpu_cores = 1.6  # 선언 0.5 + beta 1.0 이면 들어가고, 실제 1.0 + 1.0 이면 넘는다
     with pytest.raises(AaestroError) as excinfo:
-        launcher.admit(manager.catalog.agent("beta"))
+        launcher.admit(manager.catalog.agent("beta"), deployment="dep-cut")
     assert excinfo.value.code == ErrorCode.RT_006
 
 
@@ -1834,7 +1879,7 @@ async def test_a_refused_start_after_clearing_a_leftover_frees_its_port(workspac
     launcher.host_cpu_cores = 0.5  # quota 가 기동을 거절한다
 
     with pytest.raises(AaestroError) as excinfo:
-        await launcher.start(manager.catalog.agent("alpha"), a2a_port=9105)
+        await launcher.start(manager.catalog.agent("alpha"), a2a_port=9105, deployment="dep-cut")
     assert excinfo.value.code == ErrorCode.RT_006
 
     assert mine in docker.removed
@@ -1922,7 +1967,7 @@ async def test_a_leftover_port_stays_while_another_holder_of_the_replica_remains
     assert launcher.ports is not None
 
     launcher.orphan_removed(one)
-    assert launcher.ports.assigned == {"alpha/0": 9105}, "남은 컨테이너가 쥔 포트를 놓았다"
+    assert launcher.ports.assigned == {"dep-cut/alpha/0": 9105}, "남은 컨테이너가 쥔 포트를 놓았다"
     launcher.orphan_removed(two)
     assert launcher.ports.assigned == {}
 
@@ -1936,12 +1981,13 @@ async def test_a_failed_replacement_keeps_the_port_the_restored_replica_holds(
     record = await manager.deploy("wired")
     launcher = manager.launcher
     assert launcher.ports is not None
-    launched = launcher.launched["alpha", 0]
+    launched = launcher.launched[launched_key(launcher, "alpha", 0)]
     port = launched.a2a_port
     assert port is not None
     leftover = plant(docker, workspace, "alpha", deployment=record.deployment_id, a2a_port=port)
     await launcher.keep_orphan(
         ContainerHandle(agent="alpha", container_id=leftover, image="x", control_port=0),
+        deployment=record.deployment_id,
         replica=0,
         manifest=manager.catalog.agent("alpha"),
         a2a_port=port,
@@ -1954,8 +2000,8 @@ async def test_a_failed_replacement_keeps_the_port_the_restored_replica_holds(
     assert excinfo.value.code == ErrorCode.RT_006
 
     assert leftover in docker.removed
-    assert launcher.launched["alpha", 0].a2a_port == port
-    assert launcher.ports.held("alpha") == port, "되돌린 레플리카의 포트를 놓았다"
+    assert launcher.launched[launched_key(launcher, "alpha", 0)].a2a_port == port
+    assert port_of(launcher.ports, "alpha") == port, "되돌린 레플리카의 포트를 놓았다"
     launcher.host_cpu_cores = None
     await launcher.stop_all()
 
@@ -1975,11 +2021,11 @@ async def test_a_restarted_replica_carries_its_deployment_label(
         await manager.reattach()
     launcher = manager.launcher
 
-    launched = launcher.launched["alpha", 0]
+    launched = launcher.launched[launched_key(launcher, "alpha", 0)]
     launched.lifecycle.transition(AgentState.UNHEALTHY)  # 교체는 Unhealthy 에서 다시 올라온다
     await launcher._replace(launched)  # noqa: SLF001
 
-    fresh = launcher.launched["alpha", 0].handle.container_id
+    fresh = launcher.launched[launched_key(launcher, "alpha", 0)].handle.container_id
     assert docker.labels_of(fresh)["aaestro.deployment"] == record.deployment_id
     await launcher.stop_all()
     await first.launcher.stop_all()
@@ -2001,7 +2047,7 @@ async def test_reattach_does_not_take_a_sidecar_for_a_leftover(workspace, docker
     with structlog.testing.capture_logs() as logs:
         await manager.reattach()
 
-    assert manager.launcher.orphans_of("alpha") == []
+    assert manager.launcher.orphans_of("alpha", deployment="dep-cut") == []
     assert not [e for e in logs if e["event"].startswith("leftover container not kept")]
 
 
@@ -2020,7 +2066,7 @@ async def test_reattach_survives_a_label_that_only_looks_numeric(workspace, dock
 
     assert manager.launcher.ports is not None
     assert manager.launcher.ports.assigned == {}
-    kept = [h.container_id for h in manager.launcher.orphans_of("alpha")]
+    kept = [h.container_id for h in manager.launcher.orphans_of("alpha", deployment="dep-cut")]
     assert kept == ([] if label == "aaestro.replica" else [leftover])
     assert any(e["log_level"] == "warning" and "leftover" in e["event"] for e in logs)
 
@@ -2052,16 +2098,20 @@ async def test_reattach_marks_a_deployment_lost_when_its_port_is_held_by_another
     second = wired_manager(workspace, docker, store)
     assert second.launcher.ports is not None
     if squatter == "other-agent":
-        second.launcher.ports.reserve("intruder", alpha_port)
+        second.launcher.ports.reserve("dep-probe", "intruder", alpha_port)
     else:  # 같은 레플리카가 다른 포트를 이미 쥐고 있다
-        second.launcher.ports.reserve("alpha", alpha_port + 5)
+        second.launcher.ports.reserve(record.deployment_id, "alpha", alpha_port + 5)
 
     [lost] = await second.reattach()
 
     assert lost.status == DeploymentStatus.LOST
     assert "alpha" in (lost.error or "")
     assert second.launcher.launched == {}
-    squat = {"intruder/0": alpha_port} if squatter == "other-agent" else {"alpha/0": alpha_port + 5}
+    squat = (
+        {"dep-probe/intruder/0": alpha_port}
+        if squatter == "other-agent"
+        else {f"{record.deployment_id}/alpha/0": alpha_port + 5}
+    )
     assert squat.items() <= second.launcher.ports.assigned.items(), "기존 예약이 덮였다"
     # 해체가 이 배포가 잡지 않은 예약을 놓지 않는다
     await second.teardown(record.deployment_id)
@@ -2074,7 +2124,9 @@ async def test_a_portless_replica_that_survives_removal_keeps_the_teardown_open(
 ):
     """포트 없는 레플리카도 제거에 실패하면 STOPPED 로 닫지 않는다 — 다시 해체하면 다시 지운다."""
     record = await manager.deploy("two")
-    alpha_id = manager.launcher.launched[("alpha", 0)].handle.container_id
+    alpha_id = manager.launcher.launched[
+        launched_key(manager.launcher, "alpha", 0)
+    ].handle.container_id
     second = DeploymentManager(
         catalog=manager.catalog,
         author=manager.author,
@@ -2109,6 +2161,71 @@ async def test_the_sqlite_store_keeps_the_a2a_secret(tmp_path, workspace, docker
     assert reopened.get(record.deployment_id).a2a_secret == record.a2a_secret
 
 
+# --- 배포 id 단위의 원자적 생성 (#794 · #476) ------------------------------------------
+
+
+def _record(deployment_id: str, graph: str) -> DeploymentRecord:
+    return DeploymentRecord(
+        deployment_id=deployment_id, graph=graph, version="0.1.0", status="starting"
+    )
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_create_does_not_overwrite_a_recorded_deployment_id(tmp_path, kind):
+    store = (
+        InMemoryDeploymentStore() if kind == "memory" else SqliteDeploymentStore(tmp_path / "d.db")
+    )
+
+    assert store.create(_record("dep-000000000001", "first")) is True
+    assert store.create(_record("dep-000000000001", "second")) is False
+
+    assert store.get("dep-000000000001").graph == "first"
+
+
+def test_create_across_two_sqlite_stores_lets_only_one_win(tmp_path):
+    """두 프로세스 (같은 파일의 두 연결) 가 같은 id 를 동시에 만들어도 하나만 기록된다."""
+    import threading
+
+    stores = [SqliteDeploymentStore(tmp_path / "d.db") for _ in range(2)]
+    for store in stores:
+        store.list()  # 스키마 생성을 경주 밖으로 뺀다
+    barrier = threading.Barrier(len(stores))
+    won: list[bool] = []
+
+    def create(store: SqliteDeploymentStore, graph: str) -> None:
+        barrier.wait()
+        won.append(store.create(_record("dep-000000000001", graph)))
+
+    threads = [
+        threading.Thread(target=create, args=(store, f"g{i}")) for i, store in enumerate(stores)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(won) == [False, True]
+    assert stores[1].get("dep-000000000001").graph in {"g0", "g1"}
+    assert len(stores[0].list()) == 1
+
+
+async def test_deploy_refuses_a_colliding_deployment_id(manager, monkeypatch):
+    """발급한 id 가 이미 기록돼 있으면 덮지 않고 retryable 로 거절한다 — 다시 보내면 새 id 다."""
+    import uuid
+
+    fixed = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    monkeypatch.setattr("aaestro.runtime.deployments.uuid.uuid4", lambda: fixed)
+    first = await manager.deploy("two")
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("two")
+
+    assert caught.value.code == ErrorCode.STOR_003
+    assert caught.value.retryable is True
+    assert manager.store.get(first.deployment_id) == first
+    await manager.launcher.stop_all()
+
+
 # --- 재시작이 바꾼 컨테이너를 기록이 따라간다 (#243) ----------------------------------
 
 
@@ -2117,14 +2234,17 @@ async def test_get_reflects_a_container_the_launcher_replaced(manager, docker):
     안 된다."""
     record = await manager.deploy("two")
     before = next(a for a in record.agents if a.name == "alpha")
-    launched = manager.launcher.launched[("alpha", 0)]
+    launched = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     launched.lifecycle.transition(AgentState.UNHEALTHY)  # 재시작은 Unhealthy 에서 온다
 
     await manager.launcher._replace(launched)  # noqa: SLF001 — 재시작 경로를 직접 태운다
 
     after = next(a for a in manager.get(record.deployment_id).agents if a.name == "alpha")
     assert after.container_id != before.container_id
-    assert after.container_id == manager.launcher.launched[("alpha", 0)].handle.container_id
+    assert (
+        after.container_id
+        == manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)].handle.container_id
+    )
     assert before.container_id in docker.removed
     await manager.launcher.stop_all()
 
@@ -2149,10 +2269,10 @@ async def test_reattach_finds_the_replaced_container_by_name(workspace, docker, 
 
     first = fresh()
     record = await first.deploy("two")
-    replaced = first.launcher.launched[("alpha", 0)]
+    replaced = first.launcher.launched[launched_key(first.launcher, "alpha", 0)]
     replaced.lifecycle.transition(AgentState.UNHEALTHY)
     await first.launcher._replace(replaced)  # noqa: SLF001
-    live_id = first.launcher.launched[("alpha", 0)].handle.container_id
+    live_id = first.launcher.launched[launched_key(first.launcher, "alpha", 0)].handle.container_id
     stale = store.get(record.deployment_id)
     assert next(a for a in stale.agents if a.name == "alpha").container_id != live_id
 
@@ -2161,7 +2281,10 @@ async def test_reattach_finds_the_replaced_container_by_name(workspace, docker, 
 
     assert [r.status for r in touched] == [DeploymentStatus.READY]
     assert next(a for a in touched[0].agents if a.name == "alpha").container_id == live_id
-    assert second.launcher.launched[("alpha", 0)].handle.container_id == live_id
+    assert (
+        second.launcher.launched[launched_key(second.launcher, "alpha", 0)].handle.container_id
+        == live_id
+    )
     await first.launcher.stop_all()
     await second.launcher.stop_all()
 
@@ -2211,6 +2334,30 @@ async def test_port_exhaustion_fails_the_deployment_and_frees_what_it_took(
     assert exc_info.value.code == ErrorCode.RT_001
     assert manager.launcher.ports.assigned == {}
     assert manager.deployments()[0].status == DeploymentStatus.FAILED
+    assert docker.created == []
+
+
+@pytest.mark.parametrize(
+    "error", [AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "store down"), OSError()]
+)
+async def test_a_wiring_failure_after_the_ports_were_taken_frees_them(
+    workspace, docker, healthy, monkeypatch, error
+):
+    """포트를 잡은 뒤 배선 (권한 에이전트 조회) 이 넘어져도 잡은 것을 돌려준다 — 되감기는
+    provision 을 받지 못해 놓을 포트를 모른다. AaestroError 가 아닌 예외도 같다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    assert manager.launcher.ports is not None
+
+    def broken() -> dict[str, str]:
+        raise error
+
+    monkeypatch.setattr(manager, "_running_stewards", broken)
+
+    with pytest.raises(type(error)):
+        await manager.deploy("wired")
+
+    assert manager.launcher.ports.assigned == {}
     assert docker.created == []
 
 
@@ -2348,7 +2495,7 @@ def built(agent: str, status: BuildStatus = BuildStatus.BUILT) -> BuildRecord:
 
 def image_of(docker: TrackingDocker, agent: str) -> str:
     for created in docker.created:
-        if created["name"] == f"aaestro-{agent}-0":
+        if is_container(created["name"], agent):
             return created["image"]
     raise AssertionError(f"{agent} was not created")
 
@@ -2466,10 +2613,13 @@ async def test_a_restart_after_reattach_keeps_the_baked_image(workspace, docker,
     second.images = images
     await second.reattach()
 
-    assert second.launcher.launched[("alpha", 0)].restart_args["image"] == (
-        "aaestro/agent-alpha:0.1.0"
+    assert second.launcher.launched[launched_key(second.launcher, "alpha", 0)].restart_args[
+        "image"
+    ] == ("aaestro/agent-alpha:0.1.0")
+    assert (
+        second.launcher.launched[launched_key(second.launcher, "beta", 0)].restart_args["image"]
+        == DEFAULT_BASE_IMAGE
     )
-    assert second.launcher.launched[("beta", 0)].restart_args["image"] == DEFAULT_BASE_IMAGE
     await second.launcher.stop_all()
 
 
@@ -2488,13 +2638,16 @@ async def test_a_restart_judges_the_group_quota_the_catalog_declares_now(
     write(workspace / "groups" / "global.yaml", global_group)
     sized(workspace, "beta", "1.0")
     await manager.deploy("second")
-    alpha = manager.launcher.launched["alpha", 0]
+    alpha = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     alpha.lifecycle.record_health(healthy=False, threshold=1)
     manager.launcher.restart_sleep = NoSleep()
 
     await manager.launcher._restart(alpha)
 
-    assert manager.launcher.launched["alpha", 0].lifecycle.state is not AgentState.FAILED
+    assert (
+        manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)].lifecycle.state
+        is not AgentState.FAILED
+    )
     assert len(docker.created) == 3
     await manager.launcher.stop_all()
 
@@ -2515,9 +2668,9 @@ async def test_reattach_restarts_with_the_image_that_was_deployed(workspace, doc
     second.images = None  # 재료·빌드 스토어가 설정되지 않은 채 재시작했다
     await second.reattach()
 
-    assert second.launcher.launched[("alpha", 0)].restart_args["image"] == (
-        "aaestro/agent-alpha:0.1.0"
-    )
+    assert second.launcher.launched[launched_key(second.launcher, "alpha", 0)].restart_args[
+        "image"
+    ] == ("aaestro/agent-alpha:0.1.0")
     await second.launcher.stop_all()
 
 
@@ -2539,7 +2692,7 @@ async def test_each_deployed_agent_carries_its_own_identity(manager, docker):
 
     credentials = {a.name: a.access_credential for a in record.agents}
     for name, credential in credentials.items():
-        created = next(c for c in docker.created if c["name"] == f"aaestro-{name}-0")
+        created = next(c for c in docker.created if is_container(c["name"], name))
         assert created["environment"][ACCESS_CREDENTIAL_ENV] == credential
         assert registry.identify(credential) == name
     assert len(set(credentials.values())) == 2, "에이전트끼리 신원을 공유하면 서로를 사칭한다"
@@ -2593,9 +2746,9 @@ async def test_reattach_reinjects_the_recorded_identity(workspace, docker, healt
     await second.reattach()
 
     beta = next(a for a in record.agents if a.name == "beta")
-    assert second.launcher.launched[("beta", 0)].restart_args["secrets"][ACCESS_CREDENTIAL_ENV] == (
-        beta.access_credential
-    )
+    assert second.launcher.launched[launched_key(second.launcher, "beta", 0)].restart_args[
+        "secrets"
+    ][ACCESS_CREDENTIAL_ENV] == (beta.access_credential)
     await second.launcher.stop_all()
 
 
@@ -2615,7 +2768,7 @@ async def test_a_replaced_container_keeps_its_identity_in_the_record(manager):
     with_access(manager)
     record = await manager.deploy("two")
     before = next(a for a in record.agents if a.name == "alpha")
-    launched = manager.launcher.launched[("alpha", 0)]
+    launched = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     launched.lifecycle.transition(AgentState.UNHEALTHY)
     await manager.launcher._replace(launched)  # noqa: SLF001 — 재시작 경로를 직접 태운다
 
@@ -2631,7 +2784,7 @@ async def test_a_failing_stop_still_revokes_the_identities(manager, monkeypatch)
     registry = with_access(manager)
     record = await manager.deploy("two")
 
-    async def refuse(name: str) -> None:
+    async def refuse(name: str, *, deployment: str) -> None:
         raise RuntimeError("docker went away")
 
     monkeypatch.setattr(manager.launcher, "stop", refuse)
@@ -2705,7 +2858,10 @@ async def test_with_a_registry_the_memory_token_is_the_agent_identity(workspace,
     await again.reattach()
     beta = next(a for a in record.agents if a.name == "beta")
     assert (
-        again.launcher.launched[("beta", 0)].restart_args["memory"].token == beta.access_credential
+        again.launcher.launched[launched_key(again.launcher, "beta", 0)]
+        .restart_args["memory"]
+        .token
+        == beta.access_credential
     )
     await manager.launcher.stop_all()
     await again.launcher.stop_all()
@@ -2765,21 +2921,53 @@ async def test_a_running_permission_agent_becomes_a_peer_of_every_later_deployme
     registry.stewards = frozenset({"permission-agent"})
     manager.access_url = "http://control-plane:8700"
 
-    await manager.deploy("permissions")
-    port = manager.launcher.launched[("permission-agent", 0)].a2a_port
+    permissions = await manager.deploy("permissions")
+    port = manager.launcher.launched[launched_key(manager.launcher, "permission-agent", 0)].a2a_port
     await manager.deploy("wired")
 
     for agent in ("alpha", "beta"):
         env = env_of(docker, agent)
         assert f"{agent}>permission-agent" in env[A2A_EDGES_ENV].split(",")
-        assert f"permission-agent=aaestro-permission-agent-0:{port}" in env[A2A_PEERS_ENV].split(
-            ","
-        )
+        steward = container_name(permissions.deployment_id, "permission-agent", 0)
+        assert f"permission-agent={steward}:{port}" in env[A2A_PEERS_ENV].split(",")
         assert ACCESS_URL_ENV in env
     steward_env = env_of(docker, "permission-agent")
     assert "permission-agent>permission-agent" not in steward_env.get(A2A_EDGES_ENV, ""), (
         "자기 자신을 peer 로"
     )
+    await manager.launcher.stop_all()
+
+
+@pytest.mark.parametrize("how", ["stopped_replica", "unready_deployment"])
+async def test_a_stopped_or_unready_permission_agent_is_not_wired(workspace, docker, healthy, how):
+    """제거에 실패해 Stopped 로 남은 레플리카 · READY 가 아닌 배포의 권한 에이전트 포트는 닿지
+    않는다 — READY 배포의 정지되지 않은 레플리카만 peer 가 된다 (#476)."""
+    wired_workspace(workspace)
+    steward_doc = agent_doc("permission-agent")
+    steward_doc["spec"]["a2a"] = {"enabled": True}
+    write(workspace / "agents" / "permission-agent" / "manifest.yaml", steward_doc)
+    write(workspace / "graphs" / "permissions.yaml", graph_doc("permissions", ["permission-agent"]))
+    manager = wired_manager(workspace, docker)
+    registry = with_access(manager)
+    registry.stewards = frozenset({"permission-agent"})
+    manager.access_url = "http://control-plane:8700"
+
+    first = await manager.deploy("permissions")
+    second = await manager.deploy("permissions")
+    # 배포 id 순으로 앞선 쪽을 막아야 "첫 것을 고른다" 와 갈린다
+    blocked, live = sorted([first, second], key=lambda r: r.deployment_id)
+    if how == "stopped_replica":
+        await manager.launcher.release(
+            "permission-agent", deployment=blocked.deployment_id, replica=0
+        )
+    else:
+        manager.store.upsert(dataclasses.replace(blocked, status=DeploymentStatus.LOST))
+
+    peers = manager._running_stewards()
+
+    port = manager.launcher.launched[live.deployment_id, "permission-agent", 0].a2a_port
+    steward = container_name(live.deployment_id, "permission-agent", 0)
+    assert peers == {"permission-agent": f"{steward}:{port}"}
     await manager.launcher.stop_all()
 
 
@@ -2852,7 +3040,7 @@ def test_a_proxy_terminated_key_never_leaves_even_without_an_identity_override(m
     )
     manifest = manager.catalog.agent("alpha")
 
-    env = manager._env_for(manifest, Provision(env={}, mounts=(), a2a_port=None, image=None))  # noqa: SLF001
+    env = manager._env_for(manifest, Provision(env={}, mounts=(), a2a_port=None, image=None), "dep")  # noqa: SLF001
 
     assert "ANTHROPIC_API_KEY" not in env
 
@@ -2868,11 +3056,11 @@ def test_the_openai_compat_key_never_reaches_the_container_through_the_allowlist
     manager.secrets_env = {"ANTHROPIC_API_KEY": "k", "OPENAI_COMPAT_API_KEY": "sk-real-compat"}
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
-    plain = manager._env_for(manifest, provision)  # noqa: SLF001
+    plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
     manager.egress = EgressEndpoints(
         connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
     )
-    proxied = manager._env_for(manifest, provision)  # noqa: SLF001
+    proxied = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
 
     assert plain["OPENAI_COMPAT_API_KEY"] == "sk-real-compat", "프록시가 없으면 직접 붙는다"
     assert "OPENAI_COMPAT_API_KEY" not in proxied
@@ -2891,11 +3079,11 @@ def test_the_provider_key_pools_never_reach_the_container_through_the_allowlist(
     manager.secrets_env = dict(pools)
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
-    plain = manager._env_for(manifest, provision)  # noqa: SLF001
+    plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
     manager.egress = EgressEndpoints(
         connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
     )
-    proxied = manager._env_for(manifest, provision)  # noqa: SLF001
+    proxied = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
 
     assert plain["ANTHROPIC_API_KEYS"] == "sk-a1,sk-a2", "프록시가 없으면 allowlist 대로 붙는다"
     assert not set(pools) & set(proxied)
@@ -2941,11 +3129,11 @@ def test_a_remote_mcp_credential_stays_with_the_proxy(manager):
     manager.secrets_env = {"ANTHROPIC_API_KEY": "k", "CORP_TOKEN": "corp", "LOCAL_TOKEN": "local"}
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
-    plain = manager._env_for(manifest, provision)  # noqa: SLF001
+    plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
     manager.egress = EgressEndpoints(
         connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
     )
-    proxied = manager._env_for(manifest, provision)  # noqa: SLF001
+    proxied = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
 
     assert plain["CORP_TOKEN"] == "corp", "프록시가 없으면 에이전트가 직접 붙는다"
     assert "CORP_TOKEN" not in proxied
@@ -2984,7 +3172,7 @@ def test_agent_env_cannot_smuggle_a_proxy_held_credential(manager):
     )
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
-    env = manager._env_for(manifest, provision)  # noqa: SLF001
+    env = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
 
     assert "CORP_SEARCH_BEARER" not in env
     assert env["OTHER_URL"] == "http://x"
@@ -3018,8 +3206,14 @@ def test_an_ipv6_proxy_address_keeps_its_brackets():
 
 # --- MCP 사이드카 (#304) -------------------------------------------------------------
 
-SIDECAR = "aaestro-alpha--mcp-search"
-SIDECAR_NET = "aaestro-alpha--mcp"
+
+def sidecar_name(record: DeploymentRecord, agent: str = "alpha") -> str:
+    """배포마다 따로 서는 사이드카의 이름 (#476)."""
+    return f"aaestro-{record.deployment_id}-{agent}--mcp-search"
+
+
+def sidecar_net(record: DeploymentRecord, agent: str = "alpha") -> str:
+    return f"aaestro-{record.deployment_id}-{agent}--mcp"
 
 
 def with_sidecar(workspace: Path, agent: str = "alpha", image: str = "mcp/search:0.3.0") -> None:
@@ -3072,15 +3266,17 @@ async def test_a_sidecar_starts_before_its_agent_which_joins_its_network(
     record = await manager.deploy("two")
 
     names = [c["name"] for c in docker.created]
-    assert names.index(SIDECAR) < names.index("aaestro-alpha-0")
+    assert names.index(sidecar_name(record)) < next(
+        i for i, n in enumerate(names) if is_container(n, "alpha")
+    )
     alpha = next(a for a in record.agents if a.name == "alpha")
     # 프록시가 없는 배포 — 에이전트만 자기 사이드카 네트워크에 붙는다. beta 는 붙지 않는다
-    assert docker.connected == [(SIDECAR_NET, alpha.container_id, ())]
+    assert docker.connected == [(sidecar_net(record), alpha.container_id, ())]
 
     await manager.teardown(record.deployment_id)
 
-    assert docker.find(SIDECAR) is None, "해체가 사이드카를 남겼다"
-    assert docker.removed_networks == [SIDECAR_NET, "aaestro-beta--mcp"]
+    assert docker.find(sidecar_name(record)) is None, "해체가 사이드카를 남겼다"
+    assert docker.removed_networks == [sidecar_net(record), sidecar_net(record, "beta")]
     assert running(docker) == []
 
 
@@ -3090,15 +3286,16 @@ async def test_behind_the_proxy_only_the_proxy_reaches_the_sidecar(manager, dock
 
     record = await manager.deploy("two")
 
-    assert docker.connected == [(SIDECAR_NET, "aaestro-egress-1", ("aaestro-egress",))]
-    agent_env, sidecar_env = env_of(docker, "alpha"), created(docker, SIDECAR)["environment"]
+    assert docker.connected == [(sidecar_net(record), "aaestro-egress-1", ("aaestro-egress",))]
+    agent_env = env_of(docker, "alpha")
+    sidecar_env = created(docker, sidecar_name(record))["environment"]
     # 바깥 호출은 소유 에이전트의 신원으로 같은 판정을 받는다 — 그 밖의 에이전트 env 는 없다
     assert sidecar_env["HTTPS_PROXY"] == agent_env["HTTPS_PROXY"]
     assert ACCESS_CREDENTIAL_ENV not in sidecar_env and "ANTHROPIC_API_KEY" not in sidecar_env
     alpha = next(a for a in record.agents if a.name == "alpha")
     await manager.launcher.stop_all()
     await manager.teardown(record.deployment_id)
-    assert (SIDECAR_NET, "aaestro-egress-1") in docker.disconnected
+    assert (sidecar_net(record), "aaestro-egress-1") in docker.disconnected
     assert alpha.container_id not in {c for _, c, _ in docker.connected}
 
 
@@ -3148,24 +3345,25 @@ async def test_a_failed_deploy_removes_the_sidecars_it_started(workspace, health
         await manager.deploy("two")
 
     assert caught.value.code == ErrorCode.RT_004
-    assert docker.find(SIDECAR) is None
+    [failed] = manager.deployments()
+    assert docker.find(sidecar_name(failed)) is None
     assert running(docker) == []
-    assert set(docker.removed_networks) >= {SIDECAR_NET, "aaestro-beta--mcp"}
-    assert [r.status for r in manager.deployments()] == [DeploymentStatus.FAILED]
+    assert set(docker.removed_networks) >= {sidecar_net(failed), sidecar_net(failed, "beta")}
+    assert failed.status == DeploymentStatus.FAILED
 
 
 async def test_reattach_brings_back_a_sidecar_that_disappeared(workspace, docker, healthy):
     with_sidecar(workspace)
     store = InMemoryDeploymentStore()
     record = await sidecar_manager(workspace, docker, store).deploy("two")
-    lost = docker.find(SIDECAR)
+    lost = docker.find(sidecar_name(record))
     docker.remove(lost)
 
     second = sidecar_manager(workspace, docker, store)
     touched = await second.reattach()
 
     assert [r.status for r in touched] == [DeploymentStatus.READY]
-    assert docker.find(SIDECAR) not in (None, lost)
+    assert docker.find(sidecar_name(record)) not in (None, lost)
     await second.launcher.stop_all()
     await second.teardown(record.deployment_id)
 
@@ -3173,21 +3371,22 @@ async def test_reattach_brings_back_a_sidecar_that_disappeared(workspace, docker
 async def test_reattach_keeps_a_running_sidecar(workspace, docker, healthy):
     with_sidecar(workspace)
     store = InMemoryDeploymentStore()
-    await sidecar_manager(workspace, docker, store).deploy("two")
-    alive = docker.find(SIDECAR)
+    record = await sidecar_manager(workspace, docker, store).deploy("two")
+    alive = docker.find(sidecar_name(record))
+    assert alive is not None
 
     second = sidecar_manager(workspace, docker, store)
     await second.reattach()
 
-    assert docker.find(SIDECAR) == alive and alive not in docker.removed
+    assert docker.find(sidecar_name(record)) == alive and alive not in docker.removed
     await second.launcher.stop_all()
 
 
 async def test_reattach_marks_lost_when_a_sidecar_cannot_be_restored(workspace, docker, healthy):
     with_sidecar(workspace)
     store = InMemoryDeploymentStore()
-    await sidecar_manager(workspace, docker, store).deploy("two")
-    docker.remove(docker.find(SIDECAR))
+    record = await sidecar_manager(workspace, docker, store).deploy("two")
+    docker.remove(docker.find(sidecar_name(record)))
 
     class NoPull(TrackingDocker):
         def ensure_image(self, image: str) -> None:
@@ -3265,14 +3464,15 @@ async def test_a_volume_beside_the_runtime_owned_paths_deploys(manager, workspac
     await manager.launcher.stop_all()
 
 
-async def test_a_teardown_that_leaves_a_replica_is_not_recorded_stopped(manager, docker):
+async def test_a_teardown_that_leaves_a_replica_is_not_recorded_stopped(manager, docker, workspace):
     """제거에 실패한 레플리카가 launcher 에 남으면 해체는 끝나지 않았다 (#623).
 
     STOPPED 로 적으면 teardown 이 바로 반환해 같은 handle 로 다시 지울 길이 없고, 남은 레플리카가
-    재배포를 막는다. LOST + 사유로 남기고, 다시 해체하면 정리를 끝내고 STOPPED 가 된다.
+    재시도를 기다린다. LOST + 사유로 남기고, 다시 해체하면 정리를 끝내고 STOPPED 가 된다.
     """
+    add_sidecar(workspace)
     record = await manager.deploy("two")
-    alpha = manager.launcher.launched[("alpha", 0)]
+    alpha = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     docker._remove_failures = 1  # noqa: SLF001 — 첫 제거 (alpha 의 launcher 정지) 만 실패한다
 
     lost = await manager.teardown(record.deployment_id)
@@ -3280,10 +3480,6 @@ async def test_a_teardown_that_leaves_a_replica_is_not_recorded_stopped(manager,
     assert lost.status == DeploymentStatus.LOST
     assert "alpha" in (lost.error or "")
     assert manager.launcher.replicas_of("alpha") == [alpha]
-    with pytest.raises(AaestroError) as exc_info:
-        await manager.deploy("two")
-    assert exc_info.value.code == ErrorCode.RT_010
-    assert exc_info.value.details["deployments"] == [record.deployment_id]
 
     stopped = await manager.teardown(record.deployment_id)
 
@@ -3299,13 +3495,13 @@ async def test_a_failing_stop_still_stops_the_other_agents(manager, docker, monk
     자리에 컨테이너를 다시 세운다. 넘어진 쪽은 아직 launcher 가 쥐고 있으니 라벨로 지우지 않는다.
     """
     record = await manager.deploy("two")
-    alpha = manager.launcher.launched[("alpha", 0)]
+    alpha = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     stop = manager.launcher.stop
 
-    async def alpha_breaks(agent: str, *, replica: int | None = None) -> None:
+    async def alpha_breaks(agent: str, *, deployment: str, replica: int | None = None) -> None:
         if agent == "alpha":
             raise RuntimeError("docker went away")
-        await stop(agent, replica=replica)
+        await stop(agent, deployment=deployment, replica=replica)
 
     monkeypatch.setattr(manager.launcher, "stop", alpha_breaks)
     with pytest.raises(RuntimeError):
@@ -3334,7 +3530,7 @@ async def test_a_rollback_that_leaves_a_replica_keeps_its_port_and_can_be_torn_d
     original = DockerEngine.start
 
     async def beta_fails(self, spec):
-        if spec.name == "aaestro-beta-0":
+        if is_container(spec.name, "beta"):
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
@@ -3347,7 +3543,7 @@ async def test_a_rollback_that_leaves_a_replica_keeps_its_port_and_can_be_torn_d
     [alpha] = manager.launcher.replicas_of("alpha")
     assert record.status == DeploymentStatus.LOST
     assert "alpha" in (record.error or "")
-    assert manager.launcher.ports.allocate("other") != alpha.a2a_port, (
+    assert manager.launcher.ports.allocate("dep-probe", "other") != alpha.a2a_port, (
         "남은 레플리카의 포트를 놓았다"
     )
 
@@ -3817,7 +4013,7 @@ async def test_a_container_lookup_failure_loses_only_its_deployment(workspace, h
         calls = 0
 
         def find(self, name: str) -> str | None:
-            if name == "aaestro-alpha-0":
+            if is_container(name, "alpha"):
                 Flaky.calls += 1
                 if Flaky.calls == 2:  # 첫 호출은 격리 대조, 둘째가 `_live`
                     raise RuntimeError("daemon hiccup")
@@ -3834,8 +4030,11 @@ async def test_a_container_lookup_failure_loses_only_its_deployment(workspace, h
         registry.identify(broken.agents[0].access_credential)
     assert touched[fine.deployment_id].status == DeploymentStatus.READY
     # 이미 붙은 beta 는 Stopped 로 놓인다 — 감시 · 라우팅에서 빠지고 컨테이너는 남는다
-    assert sorted(second.launcher.launched) == [("beta", 0), ("gamma", 0)]
-    assert second.launcher.launched["beta", 0].lifecycle.state is AgentState.STOPPED
+    assert launched_names(second.launcher) == [("beta", 0), ("gamma", 0)]
+    assert (
+        second.launcher.launched[launched_key(second.launcher, "beta", 0)].lifecycle.state
+        is AgentState.STOPPED
+    )
     warned = [e for e in logs if e["event"] == "container lookup failed during reattach"]
     assert [(e["agent"], e["error"], e["log_level"]) for e in warned] == [
         ("alpha", "RuntimeError", "warning")
@@ -3864,9 +4063,15 @@ async def test_a_deployment_that_could_not_be_adopted_is_lost_and_revoked(worksp
         registry.identify(broken.agents[0].access_credential)
     assert touched[fine.deployment_id].status == DeploymentStatus.READY
     # 붙었던 alpha 는 Stopped 로 남고 컨테이너는 지워지지 않는다 — 운영자가 보고 해체한다
-    assert sorted(second.launcher.launched) == [("alpha", 0), ("gamma", 0)]
-    assert second.launcher.launched["alpha", 0].lifecycle.state is AgentState.STOPPED
-    assert second.launcher.engine.client.find("aaestro-alpha-0") is not None
+    assert launched_names(second.launcher) == [("alpha", 0), ("gamma", 0)]
+    assert (
+        second.launcher.launched[launched_key(second.launcher, "alpha", 0)].lifecycle.state
+        is AgentState.STOPPED
+    )
+    assert (
+        second.launcher.engine.client.find(created_name(second.launcher.engine.client, "alpha"))
+        is not None
+    )
     await second.launcher.stop_all()
 
 
@@ -3875,7 +4080,7 @@ async def test_a_control_address_failure_loses_only_its_deployment(workspace, he
 
     class NoPort(TrackingDocker):
         def port_of(self, container_id: str, container_port: int) -> int:
-            if container_id == self.find("aaestro-alpha-0"):
+            if container_id == self.find(created_name(self, "alpha")):
                 raise RuntimeError("inspect failed")
             return super().port_of(container_id, container_port)
 
@@ -3912,7 +4117,11 @@ def test_a_decision_declaring_agent_reaches_its_provider_through_the_proxy(manag
     topology = manager.catalog.graph("two")
 
     provisions = manager._provision(  # noqa: SLF001 — 배선 조립만 본다
-        topology, [deciding, plain], a2a_secret="s", credentials={"alpha": "c-a", "beta": "c-b"}
+        topology,
+        [deciding, plain],
+        deployment_id="dep-probe",
+        a2a_secret="s",
+        credentials={"alpha": "c-a", "beta": "c-b"},
     )
 
     env = provisions["alpha"].env
@@ -3946,7 +4155,7 @@ def artifact_workspace(
 
 
 def created_alpha(docker: FakeDockerClient) -> dict:
-    return next(c for c in docker.created if c["name"] == "aaestro-alpha-0")
+    return next(c for c in docker.created if is_container(c["name"], "alpha"))
 
 
 async def test_a_deployed_member_gets_the_artifact_volumes_and_quotas(manager, docker, workspace):
@@ -3992,11 +4201,11 @@ async def test_a_restart_carries_the_artifact_wiring_again(manager, docker, work
         return None
 
     manager.launcher.restart_sleep = no_wait
-    launched = manager.launcher.launched["alpha", 0]
+    launched = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     launched.lifecycle.record_health(healthy=False, threshold=1)
     await manager.launcher._restart(launched)
 
-    restarted = [c for c in docker.created if c["name"] == "aaestro-alpha-0"][-1]
+    restarted = [c for c in docker.created if is_container(c["name"], "alpha")][-1]
     assert restarted["environment"]["AAESTRO_ARTIFACT_QUOTAS"] == f"group={7 * 1024**2}"
     assert "/artifacts/group" in {v["bind"] for v in restarted["volumes"].values()}
     await manager.launcher.stop_all()
@@ -4063,7 +4272,6 @@ async def test_a_container_without_the_artifact_mounts_is_not_reattached(workspa
 _DEPLOYMENT = DeploymentRecord(deployment_id="d1", graph="g", version="1.0.0", status="ready")
 _DEPLOYMENT_STORE_CALLS = {
     "upsert": lambda s: s.upsert(_DEPLOYMENT),
-    "create": lambda s: s.create(_DEPLOYMENT),
     "get": lambda s: s.get("d1"),
     "list": lambda s: s.list(),
 }
@@ -4168,114 +4376,6 @@ def test_a_corrupted_deployment_row_reads_as_permanent_stor_003(tmp_path, read, 
     assert isinstance(caught.value.__cause__, ValueError | TypeError)
 
 
-class _FailingRollback:
-    """ROLLBACK 만 실패하는 연결 대역 — 나머지는 실제 연결로 간다."""
-
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
-
-    def execute(self, sql, *args):
-        if sql == "ROLLBACK":
-            import sqlite3
-
-            raise sqlite3.OperationalError("database is locked")
-        return self._conn.execute(sql, *args)
-
-
-def test_a_failed_rollback_in_create_does_not_mask_the_original_error(tmp_path):
-    """원래 오류 (실제 sqlite 오류) 가 그대로 올라오고 ROLLBACK 실패는 WARN 으로만 남는다 (#850)."""
-    import sqlite3
-
-    from structlog.testing import capture_logs
-
-    opened, path = _opened_deployment_store(tmp_path)
-    real = opened._conn
-    with sqlite3.connect(path) as conn:
-        conn.execute("DROP TABLE deployments")  # BEGIN 은 통과하고 SELECT 가 실제로 실패한다
-    opened._conn = _FailingRollback(real)
-
-    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
-        opened.create(_DEPLOYMENT)
-
-    assert "no such table" in str(caught.value.__cause__)
-    assert caught.value.__cause__.__context__ is None
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert [e["error_code"] for e in logs if e["log_level"] == "warning"] == [ErrorCode.STOR_003]
-    assert opened._conn is None  # 버린 연결 — 다음 사용이 다시 연다
-
-
-def test_create_with_a_corrupted_existing_row_raises_permanent_stor_003_and_leaves_no_transaction(
-    tmp_path,
-):
-    import sqlite3
-    from dataclasses import replace
-
-    opened, path = _opened_deployment_store(tmp_path)
-    opened.upsert(_DEPLOYMENT)
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE deployments SET agents = '{not json'")
-
-    with pytest.raises(AaestroError) as caught:
-        opened.create(replace(_DEPLOYMENT, deployment_id="d2"))
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert isinstance(caught.value.__cause__, ValueError)
-    assert not opened._conn.in_transaction
-    with sqlite3.connect(path) as conn:  # 손상 행을 치우면 같은 저장소의 다음 create 가 성공한다
-        conn.execute("DELETE FROM deployments")
-    assert opened.create(replace(_DEPLOYMENT, deployment_id="d2")) == {}
-    assert opened.get("d2") is not None
-
-
-@pytest.mark.parametrize(
-    "bad", ["[[1]]", '"ab"', "5", "{not json"], ids=["nested", "str", "int", "json"]
-)
-def test_create_with_malformed_declared_names_raises_permanent_stor_003(tmp_path, bad):
-    import sqlite3
-    from dataclasses import replace
-
-    opened, path = _opened_deployment_store(tmp_path)
-    opened.upsert(_DEPLOYMENT)
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE deployments SET declared = ?", (bad,))
-
-    with pytest.raises(AaestroError) as caught:
-        opened.create(replace(_DEPLOYMENT, deployment_id="d2", declared=("a",)))
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert isinstance(caught.value.__cause__, ValueError)
-    assert not opened._conn.in_transaction
-
-
-def test_a_failed_rollback_after_a_decode_error_keeps_it_and_the_next_create_succeeds(tmp_path):
-    """원래 오류가 가려지지 않고, 버린 연결 대신 다음 호출이 새 연결로 성공한다 (#850)."""
-    import sqlite3
-    from dataclasses import replace
-
-    from structlog.testing import capture_logs
-
-    opened, path = _opened_deployment_store(tmp_path)
-    opened.upsert(_DEPLOYMENT)
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE deployments SET agents = '{not json'")
-    opened._conn = _FailingRollback(opened._conn)
-
-    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
-        opened.create(replace(_DEPLOYMENT, deployment_id="d2"))
-
-    assert isinstance(caught.value.__cause__, ValueError)
-    assert "locked" not in str(caught.value)
-    assert [e["error_code"] for e in logs if e["log_level"] == "warning"] == [ErrorCode.STOR_003]
-    assert opened._conn is None
-    with sqlite3.connect(path) as conn:
-        conn.execute("DELETE FROM deployments")
-    assert opened.create(replace(_DEPLOYMENT, deployment_id="d2")) == {}
-    assert opened.get("d2") is not None
-
-
 # --- 손상 행의 모양은 열마다 거른다 — 부류 전체가 STOR_003 · 영구 (#850) -----------------------
 
 _AGENT = {
@@ -4335,8 +4435,8 @@ _MALFORMED_DEPLOYMENT_COLUMNS = [
 @pytest.mark.parametrize(("column", "bad"), _MALFORMED_DEPLOYMENT_COLUMNS)
 @pytest.mark.parametrize(
     "call",
-    [lambda s: s.get("d1"), lambda s: s.list(), lambda s: s.create(_replaced("d2"))],
-    ids=["get", "list", "create"],
+    [lambda s: s.get("d1"), lambda s: s.list()],
+    ids=["get", "list"],
 )
 def test_a_malformed_deployment_column_raises_permanent_stor_003(tmp_path, call, column, bad):
     opened = _stored_deployment(tmp_path, column, bad)
@@ -4347,12 +4447,6 @@ def test_a_malformed_deployment_column_raises_permanent_stor_003(tmp_path, call,
     assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
     assert isinstance(caught.value.__cause__, ValueError | TypeError)
     assert not opened._conn.in_transaction
-
-
-def _replaced(deployment_id):
-    from dataclasses import replace
-
-    return replace(_DEPLOYMENT, deployment_id=deployment_id, declared=("a",))
 
 
 @pytest.mark.parametrize(
@@ -4368,29 +4462,18 @@ def _replaced(deployment_id):
         ("agents", _agents_json(a2a_port=9100, access_credential="c")),
     ],
 )
-def test_boundary_deployment_rows_still_read_and_create(tmp_path, column, good):
+def test_boundary_deployment_rows_still_read(tmp_path, column, good):
     opened = _stored_deployment(tmp_path, column, good)
 
     assert opened.get("d1") is not None
     assert len(opened.list()) == 1
-    assert opened.create(_replaced("d2")) == {}
-
-
-@pytest.mark.parametrize("call", [lambda s: s.list(), lambda s: s.create(_replaced("d2"))])
-def test_a_malformed_deployment_id_raises_permanent_stor_003(tmp_path, call):
-    opened = _stored_deployment(tmp_path, "deployment_id", b"x")
-
-    with pytest.raises(AaestroError) as caught:
-        call(opened)
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
 
 
 @pytest.mark.parametrize("column", ["agents", "declared", "model_overrides"])
 @pytest.mark.parametrize(
     "call",
-    [lambda s: s.get("d1"), lambda s: s.list(), lambda s: s.create(_replaced("d2"))],
-    ids=["get", "list", "create"],
+    [lambda s: s.get("d1"), lambda s: s.list()],
+    ids=["get", "list"],
 )
 def test_deeply_nested_json_in_a_deployment_row_is_permanent_stor_003(tmp_path, call, column):
     """깊은 중첩은 RecursionError 로 오는데 RuntimeError 라 ValueError 만 받으면 새어 나간다."""
@@ -4402,22 +4485,6 @@ def test_deeply_nested_json_in_a_deployment_row_is_permanent_stor_003(tmp_path, 
     assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
     assert isinstance(caught.value.__cause__, RecursionError)
     assert not opened._conn.in_transaction
-
-
-def test_a_caller_error_in_create_stays_a_raw_type_error(tmp_path):
-    """저장소 행이 멀쩡할 때 호출자가 준 잘못된 이름은 저장소 실패가 아니다 (#850)."""
-    opened, _ = _opened_deployment_store(tmp_path)
-    opened.upsert(_DEPLOYMENT)
-
-    with pytest.raises(TypeError):
-        opened.create(_replaced_declared((["x"],)))
-    assert not opened._conn.in_transaction
-
-
-def _replaced_declared(declared):
-    from dataclasses import replace
-
-    return replace(_DEPLOYMENT, deployment_id="d2", declared=declared)
 
 
 @pytest.mark.parametrize(
@@ -4444,7 +4511,7 @@ def test_an_agent_with_the_wrong_keys_is_rejected_without_naming_the_keys(tmp_pa
         assert "token" not in text
 
 
-def test_an_agent_entry_without_the_optional_keys_still_reads_and_creates(tmp_path):
+def test_an_agent_entry_without_the_optional_keys_still_reads(tmp_path):
     """옛 기록은 a2a_port · access_credential 이 없다 — 선택 키는 필수가 아니다 (#850)."""
     import json
 
@@ -4456,4 +4523,399 @@ def test_an_agent_entry_without_the_optional_keys_still_reads_and_creates(tmp_pa
     assert found.agents[0].a2a_port is None
     assert found.agents[0].access_credential == ""
     assert len(opened.list()) == 1
-    assert opened.create(_replaced("d2")) == {}
+
+
+def test_a_malformed_deployment_id_raises_permanent_stor_003(tmp_path):
+    opened = _stored_deployment(tmp_path, "deployment_id", b"x")
+
+    with pytest.raises(AaestroError) as caught:
+        opened.list()
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+
+
+# --- #476 2단계: 이름 점유를 풀고 해체 · 재부착을 배포 단위로 --------------------------------
+
+
+def make_legacy(docker: TrackingDocker, agent: str, *, label: str | None) -> str:
+    """옛 이름 컨테이너를 흉내 낸다 — 배포 라벨은 ``label`` (None 이면 라벨 없음)."""
+    created = next(c for c in docker.created if is_container(c["name"], agent))
+    created["name"] = f"aaestro-{agent}-0"
+    labels = dict(created["labels"])
+    if label is None:
+        labels.pop("aaestro.deployment", None)
+    else:
+        labels["aaestro.deployment"] = label
+    created["labels"] = labels
+    return created["name"]
+
+
+async def test_two_deployments_of_the_same_agents_are_both_ready(workspace, docker, healthy):
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+
+    first = await manager.deploy("wired")
+    second = await manager.deploy("wired")
+
+    assert first.status == second.status == DeploymentStatus.READY
+    assert first.deployment_id != second.deployment_id
+    ports = {a.a2a_port for a in (*first.agents, *second.agents)}
+    assert len(ports) == 4, "배포마다 레플리카의 A2A 포트가 따로다"
+    assert len(manager.launcher.replicas_of("alpha")) == 2
+    await manager.launcher.stop_all()
+
+
+async def test_tearing_down_one_deployment_leaves_the_other_whole(workspace, docker, healthy):
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    first = await manager.deploy("wired")
+    second = await manager.deploy("wired")
+    keep = second.deployment_id
+    survivor_id = next(a.container_id for a in second.agents if a.name == "alpha")
+    port = next(a.a2a_port for a in second.agents if a.name == "alpha")
+    token = manager.launcher.issuer.known(keep, "alpha")
+
+    assert (await manager.teardown(first.deployment_id)).status == DeploymentStatus.STOPPED
+
+    assert [x.deployment for x in manager.launcher.replicas_of("alpha")] == [keep]
+    assert survivor_id not in docker.removed
+    assert port_of(manager.launcher.ports, "alpha") == port
+    assert manager.launcher.issuer.known(keep, "alpha") == token
+    assert manager.get(keep).status == DeploymentStatus.READY
+    await manager.launcher.stop_all()
+
+
+async def test_only_a_duplicate_inside_one_deployment_is_rt_010(workspace, docker, healthy):
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    record = await manager.deploy("wired")
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.launcher.start(
+            manager.catalog.agent("alpha"), deployment=record.deployment_id, replica=0
+        )
+
+    assert excinfo.value.code == ErrorCode.RT_010
+    await manager.launcher.stop_all()
+
+
+async def test_a_new_control_plane_reattaches_every_deployment_by_its_own_names(
+    workspace, docker, healthy
+):
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    a = await first.deploy("wired")
+    b = await first.deploy("wired")
+
+    second = wired_manager(workspace, docker, store)
+    touched = await second.reattach()
+
+    assert {r.deployment_id for r in touched} == {a.deployment_id, b.deployment_id}
+    assert all(r.status == DeploymentStatus.READY for r in touched)
+    assert {k[0] for k in second.launcher.launched} == {a.deployment_id, b.deployment_id}
+    assert len(second.launcher.launched) == 4
+    # 키마다 그 배포 · 레플리카가 기동 때 기록한 컨테이너를 쥔다 — 두 배포의 것이 엇갈리지 않는다
+    recorded = {
+        (r.deployment_id, x.name, x.replica): x.container_id for r in (a, b) for x in r.agents
+    }
+    held = {k: v.handle.container_id for k, v in second.launcher.launched.items()}
+    assert held == recorded
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+async def test_reattach_adopts_an_old_named_container_only_when_its_label_matches(
+    workspace, docker, healthy
+):
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    make_legacy(docker, "alpha", label=record.deployment_id)
+    make_legacy(docker, "beta", label="dep-someone-else")
+
+    second = wired_manager(workspace, docker, store)
+    [after] = await second.reattach()
+
+    # alpha 는 라벨이 맞아 옛 이름으로 붙고, beta 는 남의 것이라 붙지 않아 배포가 lost 다
+    assert has_launched(second.launcher, "alpha")
+    assert not has_launched(second.launcher, "beta")
+    assert after.status == DeploymentStatus.LOST
+    assert "beta" in (after.error or "")
+    await first.launcher.stop_all()
+
+
+async def test_reattach_adopts_an_unlabeled_old_container_only_for_the_sole_holder(
+    workspace, docker, healthy
+):
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    only = await first.deploy("wired")
+    make_legacy(docker, "alpha", label=None)
+    make_legacy(docker, "beta", label=None)
+
+    second = wired_manager(workspace, docker, store)
+    [after] = await second.reattach()
+
+    assert after.status == DeploymentStatus.READY, after.error
+    assert has_launched(second.launcher, "alpha") and has_launched(second.launcher, "beta")
+    assert only.deployment_id == after.deployment_id
+
+    # 같은 에이전트를 쥔 배포가 둘이면 라벨 없는 옛 컨테이너가 누구의 것인지 모른다 — 붙지 않는다
+    third = wired_manager(workspace, docker, store)
+    other = await third.deploy("wired")
+    fourth = wired_manager(workspace, docker, store)
+    touched = {r.deployment_id: r for r in await fourth.reattach()}
+    assert touched[only.deployment_id].status == DeploymentStatus.LOST
+    assert touched[other.deployment_id].status == DeploymentStatus.READY
+    for m in (first, second, third, fourth):
+        await m.launcher.stop_all()
+
+
+async def test_tearing_down_y_leaves_the_unlabeled_old_container_x_adopted(
+    workspace, docker, healthy
+):
+    """#476 — 이름 점유가 풀려 라벨 없는 옛 컨테이너가 누구의 것인지는 holder 가 가른다."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    x = await first.deploy("wired")
+    make_legacy(docker, "alpha", label=None)
+    second = wired_manager(workspace, docker, store)
+    await second.reattach()  # X 가 유일한 holder 라 옛 컨테이너를 넘겨받는다
+    legacy_id = docker.find("aaestro-alpha-0")
+    assert legacy_id is not None and has_launched(second.launcher, "alpha")
+    y = await second.deploy("wired")
+
+    assert (await second.teardown(y.deployment_id)).status == DeploymentStatus.STOPPED
+
+    assert legacy_id not in docker.removed, "Y 의 해체가 X 의 옛 컨테이너를 지웠다"
+    assert second.get(x.deployment_id).status == DeploymentStatus.READY
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+async def test_teardown_keeps_the_port_of_an_old_named_container_it_could_not_remove(
+    workspace, docker, healthy
+):
+    """#671 — 옛 이름으로 남은 컨테이너의 포트를 해체가 놓지 않는다."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    for agent in ("alpha", "beta"):
+        make_legacy(docker, agent, label=record.deployment_id)
+    second = wired_manager(workspace, docker, store)
+    second.secrets_env = {}  # 다시 세울 수 없다 — 붙지 않고 lost, 컨테이너는 남는다
+    await second.reattach()
+    ports = second.launcher.ports
+    assert ports is not None and len(ports.assigned) == 2
+
+    docker._remove_failures = 1  # noqa: SLF001 — 첫 제거만 실패한다
+    unfinished = await second.teardown(record.deployment_id)
+
+    assert unfinished.status == DeploymentStatus.LOST
+    assert len(ports.assigned) == 1, "제거에 실패한 옛 이름 컨테이너의 포트를 놓았다"
+    await first.launcher.stop_all()
+
+
+async def test_a_rollback_with_a_start_still_settling_is_lost_and_ports_stay_per_deployment(
+    workspace, healthy
+):
+    """#686 — 정리 중인 기동을 남긴 되감기는 LOST 이고, 다른 배포는 자기 포트를 받는다."""
+    wired_workspace(workspace)
+    docker = HeldClient("create")
+    manager = wired_manager(workspace, docker)  # type: ignore[arg-type]
+    manager.launcher.engine.cancel_wait_s = 0.01
+    ports = manager.launcher.ports
+    assert ports is not None
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    try:
+        await until(lambda: len(docker.held) >= 1)
+        deploying.cancel()
+        await until(deploying.done, timeout_s=1.0)
+        [cut] = manager.deployments()
+        assert cut.status == DeploymentStatus.LOST, "정리 중 기동을 남긴 배포를 FAILED 로 적었다"
+        held = ports.held(cut.deployment_id, "alpha")
+        assert held is not None
+
+        docker.steps.clear()  # 이후의 생성은 붙잡지 않는다
+        other = await manager.deploy("wired")
+        assert other.status == DeploymentStatus.READY
+        mine = ports.held(other.deployment_id, "alpha")
+        assert mine is not None and mine != held, "정리 중인 포트를 다른 배포가 받았다"
+    finally:
+        docker.release()
+    await manager.launcher.engine.settle_cleanups()
+
+    assert ports.held(other.deployment_id, "alpha") == mine, "정리가 새 배포의 포트를 놓았다"
+    await manager.launcher.stop_all()
+
+
+async def test_reattach_verifies_and_reserves_an_old_named_container(
+    workspace, docker, healthy, monkeypatch
+):
+    """옛 이름으로 넘겨받는 컨테이너도 격리를 대조하고 A2A 포트를 예약한다 (#476)."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    held = {a.a2a_port for a in record.agents}
+    for agent in ("alpha", "beta"):
+        make_legacy(docker, agent, label=record.deployment_id)
+    legacy_ids = {docker.find("aaestro-alpha-0"), docker.find("aaestro-beta-0")}
+    second = wired_manager(workspace, docker, store)
+    engine = second.launcher.engine
+    verified: list[str] = []
+    real = engine.verify_isolation
+
+    async def spy(agent, image, container_id, expected):
+        verified.append(container_id)
+        return await real(agent, image, container_id, expected)
+
+    monkeypatch.setattr(engine, "verify_isolation", spy)
+
+    [after] = await second.reattach()
+
+    assert after.status == DeploymentStatus.READY, after.error
+    assert set(verified) == legacy_ids, "옛 이름 컨테이너의 격리를 대조하지 않았다"
+    assert second.launcher.ports is not None
+    assert set(second.launcher.ports.assigned.values()) == held
+    await first.launcher.stop_all()
+
+
+# --- 해체가 남긴 사이드카의 quota 몫 (#476 리뷰) ---------------------------------------
+
+
+def beta_fits(manager: DeploymentManager) -> bool:
+    """beta 하나를 더 띄울 자리가 있는가 — launcher 의 quota 판정만 본다."""
+    try:
+        manager.launcher.admit(manager.catalog.agent("beta"), deployment="dep-probe")
+    except AaestroError as err:
+        assert err.code == ErrorCode.RT_006
+        return False
+    return True
+
+
+def sidecars_not_removed(monkeypatch: pytest.MonkeyPatch) -> None:
+    """사이드카 컨테이너 제거가 실패한다 — 해체는 그 배포를 LOST 로 남긴다."""
+    from aaestro.runtime.sidecars import McpSidecars
+
+    async def refuse(self, agent, container_id):
+        return False
+
+    monkeypatch.setattr(McpSidecars, "_discard", refuse)
+
+
+async def test_a_sidecar_left_by_a_teardown_keeps_its_share_until_one_removes_it(
+    workspace, docker, healthy, monkeypatch
+):
+    """재부착하지 않은 배포는 선언 몫으로 센다 — LOST 로 남은 동안 세고, 다음 해체가 지우면 놓는다.
+
+    global 한도 2.0: 남은 사이드카 1.0 + beta 1.5 = 2.5 는 거절, 사이드카가 없으면 1.5 로 통과.
+    """
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
+    manager = sidecar_manager(workspace, docker)
+    record = await manager.deploy("first")
+    sized(workspace, "beta", "1.5")
+    with monkeypatch.context() as patch:
+        sidecars_not_removed(patch)
+        lost = await manager.teardown(record.deployment_id)
+    assert lost.status == DeploymentStatus.LOST
+    assert manager.launcher.replicas_of("alpha", deployment=record.deployment_id) == []
+
+    assert not beta_fits(manager), "LOST 로 남은 사이드카의 몫이 빠졌다"
+
+    stopped = await manager.teardown(record.deployment_id)
+    assert stopped.status == DeploymentStatus.STOPPED
+    assert beta_fits(manager), "지운 사이드카의 몫이 남았다"
+
+
+@pytest.mark.parametrize(("beta", "fits"), [("1.5", False), ("1.0", True)])
+async def test_a_left_reattached_sidecar_keeps_the_limits_it_was_started_with(
+    workspace, docker, healthy, monkeypatch, beta, fits
+):
+    """재부착한 사이드카는 실제 한도로 남는다 — 실제 1.0 + beta 1.5 = 2.5 는 거절 (선언 0.25 로
+    세면 1.75 로 통과한다). 대조군 beta 1.0 은 딱 2.0."""
+    store = InMemoryDeploymentStore()
+    second = await reattached_with_a_shrunk_sidecar(workspace, docker, store)
+    sidecars_not_removed(monkeypatch)
+    lost = await second.teardown(second.first_deployment.deployment_id)
+    assert lost.status == DeploymentStatus.LOST
+    sized(workspace, "beta", beta)
+
+    assert beta_fits(second) is fits
+
+
+async def test_a_teardown_counts_the_sidecars_while_it_removes_them(
+    workspace, docker, healthy, monkeypatch
+):
+    """레플리카를 멈춘 뒤 사이드카를 치우기 전까지도 사이드카는 돈다 — 그 사이에도 몫을 센다."""
+    from aaestro.runtime.sidecars import McpSidecars
+
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
+    manager = sidecar_manager(workspace, docker)
+    record = await manager.deploy("first")
+    sized(workspace, "beta", "1.5")
+    seen: list[bool] = []
+    original = McpSidecars.stop
+
+    async def stop(self, agent, *, deployment):
+        if agent == "alpha":
+            seen.append(beta_fits(manager))
+        return await original(self, agent, deployment=deployment)
+
+    monkeypatch.setattr(McpSidecars, "stop", stop)
+
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+    assert seen == [False], "해체 도중 사이드카의 몫이 빠졌다"
+    assert beta_fits(manager)
+
+
+async def test_a_failed_deploy_counts_the_sidecars_it_could_not_remove(
+    workspace, docker, healthy, monkeypatch
+):
+    """레플리카가 서기 전에 넘어진 배포도 사이드카는 섰을 수 있다 — 되감기가 못 지우면 센다."""
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")
+    manager = sidecar_manager(workspace, docker)
+
+    async def broken_start(self, manifest, **kwargs):
+        raise RuntimeError("daemon hiccup")
+
+    monkeypatch.setattr(AgentLauncher, "start", broken_start)
+    sidecars_not_removed(monkeypatch)
+    with pytest.raises(RuntimeError):
+        await manager.deploy("first")
+    [record] = manager.deployments()
+    assert record.status == DeploymentStatus.LOST
+    assert docker.find(sidecar_name(record)) is not None, "사이드카가 서지 않았다 — 검사가 공허하다"
+    sized(workspace, "beta", "1.5")
+
+    assert not beta_fits(manager), "되감기가 남긴 사이드카의 몫이 빠졌다"
+
+
+async def test_a_sidecar_reservation_is_not_counted_twice_beside_its_replicas(
+    workspace, docker, healthy
+):
+    """레플리카가 있는 자리는 예약을 사이드카 몫의 후보로만 센다 — alpha 0.5 + 사이드카 1.0 + beta
+    0.5 = 2.0 은 통과한다. 두 번 세면 3.0 이다."""
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")
+    manager = sidecar_manager(workspace, docker)
+    record = await manager.deploy("first")
+    manager.launcher.reserve_sidecars(
+        manager.catalog.agent("alpha"), deployment=record.deployment_id
+    )
+    sized(workspace, "beta", "0.5")
+
+    assert beta_fits(manager)
+    await manager.launcher.stop_all()

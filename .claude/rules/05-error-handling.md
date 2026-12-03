@@ -191,7 +191,7 @@ RT_006:  그룹 리소스 quota 초과 — 기동 거부
 RT_007:  불법 lifecycle 상태 전이 (프로그래밍 오류)
 RT_008:  재시작 상한 초과 — Failed 전환
 RT_009:  라우팅 가능한 레플리카 없음
-RT_010:  이미 기동된 레플리카 — 중복 기동 거부 (상태 충돌, HTTP 409)
+RT_010:  이미 기동된 레플리카 — 같은 배포 안의 중복 기동 거부 / 같은 에이전트를 둘 이상의 배포가 띄우는데 direct 요청 · 옛 run 재개가 배포를 지목하지 않음 (상태 충돌, HTTP 409)
 RT_011:  이미 진행 중인 이미지 빌드 — 중복 요청 거부 (상태 충돌, HTTP 409). 빌드 저장소의 임대가 가르므로
          저장소를 같이 쓰는 다른 프로세스의 빌드도 막고, 굽던 프로세스가 죽으면 임대 만료 뒤 풀린다 (#850)
 RT_012:  굽지 않았거나 빌드가 실패했거나 기록의 태그가 띄울 태그와 다른 커스텀 이미지 — 배포 거부 (상태 충돌, HTTP 409)
@@ -429,7 +429,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `duration_ms`   | int    | 경과 시간 (밀리초) |
 | `delay_ms`      | int    | 재시도 backoff 대기 (밀리초) |
 | `attempt`       | int    | 현재 시도 횟수 (1-based) |
-| `replica`       | int    | 레플리카 번호 (`aaestro_agent_health` 의 라벨) |
+| `replica`       | int    | 레플리카 번호 (`aaestro_agent_health` 의 라벨 — 레플리카 번호는 배포마다 0 부터라 그 게이지는 배포 id 라벨 `deployment` 도 싣는다) |
 | `max_attempts`  | int    | 최대 시도 횟수 |
 | `input_tokens`  | int    | 입력 토큰 수 |
 | `output_tokens` | int    | 출력 토큰 수 |
@@ -449,7 +449,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `probability`   | float  | 판정 확률 (0.0~1.0) |
 
 **규칙:**
-- 표에 없는 컴포넌트 특화 키는 snake_case 로 추가 가능 (예: `checkpoint_id`, `edge`)
+- 표에 없는 컴포넌트 특화 키는 snake_case 로 추가 가능 (예: `checkpoint_id`, `edge`, runtime 의 `deployment_id` — 같은 에이전트를 여러 배포가 띄우므로 어느 배포의 로그인지 가른다)
 - 의미 중복 키 생성 금지 (예: `"agent_name"` 대신 `"agent"`)
 - 시간 값은 밀리초 int, 키는 `duration_ms` / `delay_ms`
 - 불리언 플래그는 긍정형 (예: `retryable`, `is_replica`)
@@ -544,7 +544,7 @@ aaestro_a2a_refusals_total{callee, reason}                # 피호출자가 거�
 # Runtime metrics
 aaestro_containers_running{agent}                        # Gauge
 aaestro_container_restarts_total{agent, reason}         # reason: unhealthy|failed|gave_up|permanent — permanent 는 재시도 불가 기동 실패 (바로 Failed)
-aaestro_agent_health{agent, replica}                    # Gauge: 1 healthy / 0 unhealthy — 레플리카별 시계열, 정지하면 지운다
+aaestro_agent_health{agent, replica, deployment}        # Gauge: 1 healthy / 0 unhealthy — 레플리카별 시계열, 정지하면 지운다. deployment 는 배포 id — 한 에이전트를 여러 배포가 띄워도 배포마다 따로다 (#476)
 
 # Orchestrator metrics
 aaestro_runs_active{graph, mode}                         # Gauge — mode: mission|service
@@ -632,7 +632,7 @@ groups:
         for: 3m
         labels: {severity: critical}
         annotations:
-          summary: "Agent {{ $labels.agent }} replica {{ $labels.replica }} unhealthy for 3m"
+          summary: "Agent {{ $labels.agent }} replica {{ $labels.replica }} of deployment {{ $labels.deployment }} unhealthy for 3m"
 
       - alert: ContainerRestartLoop
         expr: increase(aaestro_container_restarts_total[10m]) > 5

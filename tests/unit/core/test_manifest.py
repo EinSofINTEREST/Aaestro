@@ -645,7 +645,9 @@ def test_sidecar_url_is_derived_from_the_agent_and_server():
         sidecar={"image": "mcp/playwright:1.2.0", "port": 3000, "path": "/rpc"},
     )
 
-    assert sidecar_url("researcher", server) == "http://aaestro-researcher--mcp-browser:3000/rpc"
+    assert sidecar_url("dep-1", "researcher", server) == (
+        "http://aaestro-dep-1-researcher--mcp-browser:3000/rpc"
+    )
 
 
 def test_sidecar_url_defaults_to_port_8000_and_mcp_path():
@@ -653,20 +655,35 @@ def test_sidecar_url_defaults_to_port_8000_and_mcp_path():
         name="browser", transport="streamable-http", sidecar={"image": "mcp/playwright:1.2.0"}
     )
 
-    assert sidecar_url("researcher", server) == "http://aaestro-researcher--mcp-browser:8000/mcp"
+    assert sidecar_url("dep-1", "researcher", server) == (
+        "http://aaestro-dep-1-researcher--mcp-browser:8000/mcp"
+    )
 
 
 def test_sidecar_names_never_collide_with_replicas_or_other_agents():
     # 에이전트 이름에 하이픈 연속이 없으므로 `--` 가 두 이름을 가른다
-    assert sidecar_host("foo", "bar-0") != "aaestro-foo-mcp-bar-0"
-    assert sidecar_host("foo", "mcp-bar") != sidecar_host("foo-mcp", "bar")
+    assert sidecar_host("dep-1", "foo", "bar-0") != "aaestro-dep-1-foo-mcp-bar-0"
+    assert sidecar_host("dep-1", "foo", "mcp-bar") != sidecar_host("dep-1", "foo-mcp", "bar")
+    # 배포가 다르면 같은 에이전트의 사이드카도 다른 이름이다 (#476)
+    assert sidecar_host("dep-1", "foo", "bar") != sidecar_host("dep-2", "foo", "bar")
+
+
+def test_sidecar_host_without_a_deployment_is_the_pre_476_name():
+    server = McpServerSpec(
+        name="browser", transport="streamable-http", sidecar={"image": "mcp/playwright:1.2.0"}
+    )
+
+    assert sidecar_host(None, "researcher", "browser") == "aaestro-researcher--mcp-browser"
+    assert sidecar_url(None, "researcher", server) == (
+        "http://aaestro-researcher--mcp-browser:8000/mcp"
+    )
 
 
 def test_sidecar_url_refuses_a_non_sidecar_server():
     server = McpServerSpec(name="fs", transport="stdio", command=("mcp-server-filesystem",))
 
     with pytest.raises(ValueError, match="not a sidecar"):
-        sidecar_url("researcher", server)
+        sidecar_url("dep-1", "researcher", server)
 
 
 @pytest.mark.parametrize(

@@ -262,7 +262,7 @@ def test_runtime_issued_token_authorizes_the_agent():
 
     issuer = TokenIssuer()
     manifest = load_manifest(ECHO_MANIFEST)
-    env = authenticated_env(issuer, manifest.name)
+    env = authenticated_env(issuer, "dep-test", manifest.name)
     client = TestClient(build_app(manifest, EchoExecutor(), token=env[AGENT_TOKEN_ENV]))
 
     body = make_task().model_dump(mode="json")
@@ -271,7 +271,7 @@ def test_runtime_issued_token_authorizes_the_agent():
     authorized = client.post(
         "/v1/invoke",
         json=body,
-        headers={"authorization": f"Bearer {issuer.issue(manifest.name)}"},
+        headers={"authorization": f"Bearer {issuer.issue('dep-test', manifest.name)}"},
     )
     assert authorized.status_code == 200
 
@@ -282,9 +282,11 @@ def test_another_agents_token_is_rejected():
 
     issuer = TokenIssuer()
     manifest = load_manifest(ECHO_MANIFEST)
-    client = TestClient(build_app(manifest, EchoExecutor(), token=issuer.issue(manifest.name)))
+    client = TestClient(
+        build_app(manifest, EchoExecutor(), token=issuer.issue("dep-test", manifest.name))
+    )
 
-    other = issuer.issue("someone-else")
+    other = issuer.issue("dep-test", "someone-else")
     response = client.post(
         "/v1/invoke",
         json=make_task().model_dump(mode="json"),

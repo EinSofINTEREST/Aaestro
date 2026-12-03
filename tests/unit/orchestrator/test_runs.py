@@ -46,6 +46,9 @@ class FakeDeployments:
                 category="not_found", code=ErrorCode.NF_001, message="unknown deployment"
             ) from None
 
+    def deployments(self) -> list[DeploymentRecord]:
+        return list(self.records.values())
+
 
 @dataclass
 class FakeSubmitter:
@@ -215,10 +218,22 @@ async def test_resume_drives_the_recorded_graph(parts):
     store, _, submitter, mission, service = parts
     runs = service_for(parts, deployed(mission.metadata.name))
     store.upsert(
-        RunRecord(run_id="m-1", graph=mission.metadata.name, mode="mission", status="failed")
+        RunRecord(
+            run_id="m-1",
+            graph=mission.metadata.name,
+            mode="mission",
+            status="failed",
+            deployment_id="dep-1",
+        )
     )
     store.upsert(
-        RunRecord(run_id="s-1", graph=service.metadata.name, mode="service", status="halted")
+        RunRecord(
+            run_id="s-1",
+            graph=service.metadata.name,
+            mode="service",
+            status="halted",
+            deployment_id="dep-1",
+        )
     )
 
     await runs.resume("m-1")
@@ -675,3 +690,193 @@ async def test_submit_with_a_recorded_run_id_is_refused_before_it_overwrites_the
 
     assert exc_info.value.code == ErrorCode.GRAPH_006
     assert store.get("m-1") == before
+
+
+# --- run 은 자기 배포의 레플리카로만 간다 (#476) --------------------------------------------
+
+
+async def _two_deployments_of_echo():
+    from aaestro.runtime.docker.engine import DockerEngine
+    from aaestro.runtime.launcher import AgentLauncher
+    from tests.fixtures.fake_docker import FakeDockerClient
+    from tests.unit.runtime.test_replicas import manifest
+
+    launcher = AgentLauncher(engine=DockerEngine(client=FakeDockerClient()))
+    for deployment in ("dep-a", "dep-b"):
+        for replica in range(2):
+            await launcher.start(manifest(), replica=replica, deployment=deployment)
+    return launcher
+
+
+async def test_node_tasks_of_each_run_go_only_to_their_deployments_replicas():
+    launcher = await _two_deployments_of_echo()
+    store = InMemoryRunStore()
+    for run_id, deployment in (("r-a", "dep-a"), ("r-b", "dep-b")):
+        store.upsert(
+            RunRecord(
+                run_id=run_id, graph="g", mode="mission", status="running", deployment_id=deployment
+            )
+        )
+    clients = RoutedClients(launcher, store=store)
+
+    for run_id, deployment in (("r-a", "dep-a"), ("r-b", "dep-b")):
+        own = {id(r.client) for r in launcher.replicas_of("echo", deployment=deployment)}
+        picked = {id(clients.for_task("echo", f"t-{n}", run_id=run_id)) for n in range(16)}
+        assert picked <= own
+    # 배포 안 레플리카 사이의 rendezvous 고정은 그대로다 (#743)
+    assert clients.for_task("echo", "t-1", run_id="r-a") is launcher.route(
+        "echo", key="t-1", deployment="dep-a"
+    )
+
+
+async def test_a_run_whose_deployment_was_torn_down_fails_its_node_with_graph_002():
+    from aaestro.runtime.nodes import ControlNodeRuntime
+    from tests.fixtures.builders import make_task
+    from tests.unit.runtime.test_nodes import node
+
+    launcher = await _two_deployments_of_echo()
+    store = InMemoryRunStore()
+    store.upsert(
+        RunRecord(run_id="r-x", graph="g", mode="mission", status="running", deployment_id="dep-x")
+    )
+    runtime = ControlNodeRuntime(clients=RoutedClients(launcher, store=store))
+
+    with pytest.raises(AaestroError) as caught:
+        await runtime.invoke(node(agent="agents/echo@0.1.0"), make_task(run_id="r-x"))
+
+    assert caught.value.code == ErrorCode.GRAPH_002
+
+
+async def test_submit_records_the_deployment_on_the_run(parts):
+    store, _, submitter, mission, service = parts
+    runs = RunService(
+        catalog=parts[1],
+        deployments=FakeDeployments(
+            {"dep-m": _ready("dep-m", mission), "dep-s": _ready("dep-s", service)}
+        ),
+        submitter=submitter,
+        store=store,
+    )
+
+    await runs.submit("dep-m", {}, run_id="m-1")
+    await runs.submit("dep-s", {}, run_id="s-1")
+
+    assert store.get("m-1").deployment_id == "dep-m"
+    assert store.get("s-1").deployment_id == "dep-s"
+    submitter.gate.set()
+    await asyncio.gather(*runs.drivers.values())
+
+
+def _ready(deployment_id: str, topology) -> DeploymentRecord:
+    return DeploymentRecord(
+        deployment_id=deployment_id,
+        graph=topology.metadata.name,
+        version=topology.metadata.version,
+        status=DeploymentStatus.READY,
+    )
+
+
+def _old_record(run_id: str, topology, mode: str, status: str) -> RunRecord:
+    # deployment_id 컬럼이 없던 시절의 기록
+    return RunRecord(run_id=run_id, graph=topology.metadata.name, mode=mode, status=status)
+
+
+@pytest.mark.parametrize("which", ["mission", "service"])
+async def test_an_old_record_resumes_on_its_graphs_only_ready_deployment(parts, which):
+    store, catalog, submitter, mission, service = parts
+    topology, status = (mission, "failed") if which == "mission" else (service, "halted")
+    other = _ready("dep-other", service if which == "mission" else mission)
+    runs = RunService(
+        catalog=catalog,
+        deployments=FakeDeployments({"dep-1": _ready("dep-1", topology), "dep-other": other}),
+        submitter=submitter,
+        store=store,
+    )
+    store.upsert(_old_record("old", topology, which, status))
+
+    await runs.resume("old")
+    await asyncio.gather(*runs.drivers.values())
+
+    # halted service run 은 새 id 로 잇는다 — 그 기록이 배포를 쥐어야 노드가 그 배포로 간다
+    resumed = "old" if which == "mission" else f"old{RESUMED_SUFFIX}"
+    assert store.get(resumed).deployment_id == "dep-1"
+
+
+@pytest.mark.parametrize(
+    ("ready", "code"),
+    [(("dep-1", "dep-2"), ErrorCode.RT_010), ((), ErrorCode.GRAPH_006)],
+)
+async def test_an_old_record_without_a_sole_ready_deployment_is_not_resumed(parts, ready, code):
+    store, catalog, submitter, mission, _ = parts
+    records = {dep: _ready(dep, mission) for dep in ready}
+    records["dep-down"] = DeploymentRecord(
+        deployment_id="dep-down",
+        graph=mission.metadata.name,
+        version=mission.metadata.version,
+        status=DeploymentStatus.STOPPED,
+    )
+    runs = RunService(
+        catalog=catalog,
+        deployments=FakeDeployments(records),
+        submitter=submitter,
+        store=store,
+    )
+    store.upsert(_old_record("old", mission, "mission", "failed"))
+
+    with pytest.raises(AaestroError) as caught:
+        await runs.resume("old")
+
+    assert caught.value.code == code
+    if code == ErrorCode.RT_010:
+        assert caught.value.details["deployments"] == ["dep-1", "dep-2"]
+    # 거절은 임대를 가져가기 전이다 — 기록은 그대로다
+    assert submitter.calls == [] and store.get("old").owner == ""
+
+
+@pytest.mark.parametrize("recorded", [None, ""])
+async def test_a_run_not_pinned_to_a_deployment_fails_its_node_even_with_one_deployment(recorded):
+    """배포 고정 실패 — launcher 에 배포가 하나뿐이어도 그쪽으로 조용히 보내지 않는다."""
+    from structlog.testing import capture_logs
+
+    from aaestro.runtime.nodes import ControlNodeRuntime
+    from tests.fixtures.builders import make_task
+    from tests.unit.runtime.test_nodes import node
+
+    launcher = await _launched_in("dep-a")
+    store = InMemoryRunStore()
+    if recorded is not None:
+        store.upsert(
+            RunRecord(run_id="r-1", graph="g", mode="mission", status="running", deployment_id="")
+        )
+    runtime = ControlNodeRuntime(clients=RoutedClients(launcher, store=store))
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        await runtime.invoke(node(agent="agents/echo@0.1.0"), make_task(run_id="r-1"))
+
+    assert caught.value.code == ErrorCode.GRAPH_002
+    assert any(
+        e["event"] == "run has no recorded deployment, node task not routed"
+        and e["run_id"] == "r-1"
+        for e in logs
+    )
+
+
+async def test_without_a_run_store_routing_keeps_the_launchers_name_rule():
+    """테스트 · 단독 실행 배선 (store 없음) — 배포가 하나면 그 배포로 간다."""
+    launcher = await _launched_in("dep-a")
+
+    client = RoutedClients(launcher).for_task("echo", "t-1", run_id="r-1")
+
+    assert client is launcher.route("echo", key="t-1", deployment="dep-a")
+
+
+async def _launched_in(*deployments: str):
+    from aaestro.runtime.docker.engine import DockerEngine
+    from aaestro.runtime.launcher import AgentLauncher
+    from tests.fixtures.fake_docker import FakeDockerClient
+    from tests.unit.runtime.test_replicas import manifest
+
+    launcher = AgentLauncher(engine=DockerEngine(client=FakeDockerClient()))
+    for deployment in deployments:
+        await launcher.start(manifest(), replica=0, deployment=deployment)
+    return launcher

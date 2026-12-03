@@ -476,3 +476,12 @@ async def test_the_uncaught_log_names_the_route_template_not_the_caller_value():
     (entry,) = [e for e in logs if e["log_level"] == "error"]
     assert entry["path"] == "/v1/runs/{run_id}/drain"
     assert "caller-chosen-id" not in str(logs)
+
+
+async def test_a_run_view_reports_its_deployment(api, store):
+    """#476 — 어느 배포가 이 run 을 구동하는지 운영자가 본다. 옛 기록은 null."""
+    store.upsert(record("run-new", deployment_id="dep-1"))
+    store.upsert(record("run-old"))
+
+    assert (await api.get("/v1/runs/run-new")).json()["deployment_id"] == "dep-1"
+    assert (await api.get("/v1/runs/run-old")).json()["deployment_id"] is None

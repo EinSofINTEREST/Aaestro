@@ -69,6 +69,31 @@ is logged, older memories may be missing from search results. Progress shows in
 was stored. Every restart embeds every entry again — with a paid embedding provider, that cost
 grows with the store.
 
+## Upgrading to per-deployment names
+
+Container, sidecar and network names now carry the deployment id
+(`aaestro-<deployment>-<agent>-<replica>`, `aaestro-<deployment>-<agent>--mcp-<server>`,
+`aaestro-<deployment>-<agent>--mcp`). Containers started before the upgrade keep the old names
+(`aaestro-<agent>-<replica>`, `aaestro-<agent>--mcp-<server>`).
+
+1. **Upgrade the control plane first, then the egress proxy and agent images.** The registry now
+   answers `deployment_id` on `POST /v1/access/identities`; a proxy that does not get the key still
+   addresses sidecars by their old names, which is the right address for a sidecar started before the
+   upgrade.
+2. After the restart the control plane reattaches old containers: it looks for the new name, and
+   if there is none, takes over the old-named container whose `aaestro.deployment` label is this
+   deployment (a container with no label only if no other live deployment declares that agent). The
+   next restart of that replica gives it the new name.
+3. **A2A links of a deployment that was started before the upgrade can break.** Peers and the A2A host
+   always use the new name, but a taken-over container still has the old one. Tear such a deployment
+   down after the upgrade and deploy it again; until you do, its A2A calls may fail.
+4. For a while two sidecars can run for one agent — the new one and the old-named one. Both count toward
+   the group quota. Teardown removes the old one, and its network, too.
+5. If a teardown leaves a deployment `lost` (a sidecar or container it could not remove or read), tear
+   it down again until it is `stopped`.
+6. **Before rolling back to an older version, tear down every deployment.** The older code finds
+   containers by the old names and would not see, or would remove, the ones named with deployment ids.
+
 ## Backup and Restore
 
 | Asset | Cadence | Notes |

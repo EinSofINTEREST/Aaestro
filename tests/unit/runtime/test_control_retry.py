@@ -134,6 +134,8 @@ async def test_the_production_assembly_turns_retry_on():
         yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
 
-    launched = await AgentLauncher(engine=DockerEngine(client=FakeDockerClient())).start(manifest)
+    launched = await AgentLauncher(engine=DockerEngine(client=FakeDockerClient())).start(
+        manifest, deployment="dep-test"
+    )
 
     assert launched.client._retry is NETWORK_RETRY

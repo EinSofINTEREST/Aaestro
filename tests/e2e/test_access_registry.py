@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 
+from aaestro.runtime.spec import container_name
 from tests.e2e.conftest import (
     AGENTS,
     CONTROL_PORT,
@@ -85,7 +86,7 @@ def test_identities_are_injected_survive_a_restart_and_die_with_the_deployment(p
     deployment_id = record["deployment_id"]
 
     # --- 발급·주입: 에이전트마다 다른 신원이 실제 컨테이너 env 에 들어간다
-    credentials = {agent: credential_in(f"aaestro-{agent}-0") for agent in AGENTS}
+    credentials = {agent: credential_in(container_name(deployment_id, agent)) for agent in AGENTS}
     assert len(set(credentials.values())) == len(AGENTS), "에이전트끼리 신원을 공유했다"
     for agent, credential in credentials.items():
         assert identify(credential) == agent

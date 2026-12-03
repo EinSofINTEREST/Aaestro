@@ -31,11 +31,15 @@ from typing import Any
 import pytest
 import yaml
 
+from aaestro.core.manifest import sidecar_host
+from aaestro.runtime.sidecars import sidecar_network
 from tests.e2e.conftest import (
     CONTROL_PORT,
+    CREATED_DEPLOYMENTS,
     ENFORCER_TOKEN,
     NETWORK,
     REPO_ROOT,
+    agent_container,
     api,
     deployed_containers,
     plane_healthy,
@@ -60,7 +64,6 @@ PROXY_PROVIDER_PORT = 18095
 PROXY_KEY = "e2e-proxy-held-key"
 TARGET = "fake-provider:8000"
 UNDECLARED = f"{MEMORY_ALIAS}:8090"
-RESEARCHER, PLANNER = "aaestro-researcher-0", "aaestro-planner-0"
 MCP_SERVER = "aaestro-e2e-fake-mcp"
 MCP_TARGET = "fake-mcp:8000"
 MCP_TOKEN = "e2e-remote-mcp-token"  # noqa: S105 — 프록시만 쥐는 테스트 값
@@ -134,8 +137,6 @@ async def main():
 asyncio.run(main())
 """
 SIDECAR_IMAGE = "aaestro/e2e-mcp-sidecar:0.1.0"
-SIDECAR = "aaestro-researcher--mcp-tools"
-SIDECAR_NET = "aaestro-researcher--mcp"
 
 # 사이드카 이미지의 서버 — 자격 없이 듣는다. 닿는 길은 사이드카 네트워크의 프록시뿐이어야 한다
 SIDECAR_MCP = """
@@ -197,9 +198,28 @@ def build_sidecar_image(tmp_path: Path) -> None:
     docker("build", "-t", SIDECAR_IMAGE, str(context), timeout=900)
 
 
+def sidecar_names(deployment_id: str) -> tuple[str, str]:
+    """(사이드카 컨테이너, 사이드카 네트워크) — 이름에 배포 id 가 든다 (#476)."""
+    return (
+        sidecar_host(deployment_id, "researcher", "tools"),
+        sidecar_network(deployment_id, "researcher"),
+    )
+
+
 def remove_sidecars() -> None:
-    docker("rm", "-f", SIDECAR, check=False)
-    docker("network", "rm", SIDECAR_NET, check=False)
+    """이 세션이 만든 배포가 띄운 researcher 의 사이드카와 네트워크만 지운다."""
+    known = set(CREATED_DEPLOYMENTS)
+    found = docker(
+        "ps", "-a", "--format", '{{.ID}}\t{{.Label "aaestro.deployment"}}',
+        "--filter", "label=aaestro.role=mcp-sidecar",
+        "--filter", "label=aaestro.agent=researcher", check=False,
+    )  # fmt: skip
+    for line in found.splitlines():
+        container, _, deployment = line.partition("\t")
+        if deployment in known:
+            docker("rm", "-f", "-v", container, check=False)
+    for deployment in known:
+        docker("network", "rm", sidecar_network(deployment, "researcher"), check=False)
 
 
 def build_proxy_image() -> None:
@@ -407,10 +427,11 @@ def started_at(container: str) -> str:
 def test_egress_is_decided_per_destination_through_the_proxy(plane):
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
-    started = {name: started_at(name) for name in (RESEARCHER, PLANNER)}
+    researcher, planner = agent_container("researcher"), agent_container("planner")
+    started = {name: started_at(name) for name in (researcher, planner)}
 
     # --- 모델 API: 키는 프록시에만, 호출은 성공
-    env = container_env(RESEARCHER)
+    env = container_env(researcher)
     assert PROXY_KEY not in env.values() and "e2e-fake-key" not in env.values(), (
         "모델 키가 들어갔다"
     )
@@ -431,8 +452,8 @@ def test_egress_is_decided_per_destination_through_the_proxy(plane):
     assert env["AAESTRO_ACCESS_CREDENTIAL"] not in keys, "에이전트 신원이 provider 로 새어 나갔다"
 
     # --- CONNECT: 선언한 목적지는 통과, 선언하지 않은 에이전트는 거부
-    assert tunnel(RESEARCHER, TARGET) == "200"
-    assert tunnel(PLANNER, TARGET) == "403"
+    assert tunnel(researcher, TARGET) == "200"
+    assert tunnel(planner, TARGET) == "403"
 
     # --- 회수: 떠 있는 에이전트의 다음 CONNECT 부터 거부, 되돌리면 재배포 없이 통과
     status, revoked = api(
@@ -441,15 +462,15 @@ def test_egress_is_decided_per_destination_through_the_proxy(plane):
         {"agent": "researcher", "kind": "egress", "target": TARGET, "reason": "e2e"},
     )
     assert status == 201, revoked
-    until(lambda: tunnel(RESEARCHER, TARGET) == "403", what="CONNECT refused after revocation")
+    until(lambda: tunnel(researcher, TARGET) == "403", what="CONNECT refused after revocation")
     api("DELETE", f"/v1/access/rules/{revoked['rule_id']}")
-    until(lambda: tunnel(RESEARCHER, TARGET) == "200", what="CONNECT allowed after lifting")
+    until(lambda: tunnel(researcher, TARGET) == "200", what="CONNECT allowed after lifting")
 
     # --- record 모드: 선언 밖 목적지를 기록하되 통과시킨다
     start_proxy(plane["root"], mode="record")
     until(proxy_ready, what="egress proxy health in record mode")
     until(
-        lambda: tunnel(PLANNER, TARGET) == "200",
+        lambda: tunnel(planner, TARGET) == "200",
         what="record mode lets an undeclared CONNECT through",
     )
     logs = subprocess.run(  # noqa: S603
@@ -461,13 +482,13 @@ def test_egress_is_decided_per_destination_through_the_proxy(plane):
     assert "egress denied but recorded only" in logs.stdout + logs.stderr
     start_proxy(plane["root"], mode="enforce")
     until(proxy_ready, what="egress proxy health back in enforce mode")
-    until(lambda: tunnel(RESEARCHER, TARGET) == "200", what="declared CONNECT after proxy restart")
+    until(lambda: tunnel(researcher, TARGET) == "200", what="declared CONNECT after proxy restart")
 
     # --- 레지스트리 중단: 캐시에 있던 허용은 유지, 처음 묻는 목적지는 거부
     stop(plane["process"])
     until(lambda: not plane_healthy(), what="control plane stopped")
-    assert tunnel(RESEARCHER, TARGET) == "200", "레지스트리 중단이 캐시된 허용을 끊었다"
-    assert tunnel(RESEARCHER, UNDECLARED) == "503", "레지스트리 없이 처음 묻는 목적지가 허용됐다"
+    assert tunnel(researcher, TARGET) == "200", "레지스트리 중단이 캐시된 허용을 끊었다"
+    assert tunnel(researcher, UNDECLARED) == "503", "레지스트리 없이 처음 묻는 목적지가 허용됐다"
 
     assert {name: started_at(name) for name in started} == started, (
         "권한 변경이 컨테이너를 재시작했다"
@@ -513,28 +534,29 @@ def run_completes(deployment_id: str) -> dict:
 def test_isolated_agents_have_no_way_out_but_the_proxy(plane):
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
+    researcher, planner = agent_container("researcher"), agent_container("planner")
     assert record["status"] == "ready", record
-    assert docker("port", RESEARCHER, check=False) == "", "내부 네트워크 에이전트가 포트를 게시했다"
+    assert docker("port", researcher, check=False) == "", "내부 네트워크 에이전트가 포트를 게시했다"
     assert docker("network", "inspect", "-f", "{{.Internal}}", AGENTS) == "true"
 
     # --- 프록시를 거치지 않은 외부 호출은 실패한다: 이름 해석, 직접 IP 둘 다
     provider_ip = address_on("aaestro-e2e-fake-provider-1", NETWORK)
-    assert direct(RESEARCHER, "fake-provider", 8000) == "gaierror", "스택 네트워크의 이름이 풀렸다"
-    assert direct(RESEARCHER, provider_ip, 8000) != "OPEN", "외부 망의 IP 로 직접 나갔다"
-    assert direct(RESEARCHER, "1.1.1.1", 443) != "OPEN", "공인 IP 로 직접 나갔다"
+    assert direct(researcher, "fake-provider", 8000) == "gaierror", "스택 네트워크의 이름이 풀렸다"
+    assert direct(researcher, provider_ip, 8000) != "OPEN", "외부 망의 IP 로 직접 나갔다"
+    assert direct(researcher, "1.1.1.1", 443) != "OPEN", "공인 IP 로 직접 나갔다"
     # --- 프록시 경유만 성공한다 — 같은 목적지를 선언대로
-    assert tunnel(RESEARCHER, TARGET) == "200"
+    assert tunnel(researcher, TARGET) == "200"
 
     # --- control plane 은 격리된 에이전트를 부른다 (health 는 배포가 ready 로 이미 증명)
     assert run_completes(record["deployment_id"])["status"] == "completed"
 
     # --- Memory Service 와 A2A peer 호출은 격리 뒤에도 동작한다
     longterm = "local:researcher:longterm"
-    assert run_in(RESEARCHER, MEMORY_CALL, "append", "longterm", longterm) == "200"
-    until(lambda: run_in(RESEARCHER, PEER_CALL, "iso") == "OK", what="A2A peer call", timeout_s=60)
+    assert run_in(researcher, MEMORY_CALL, "append", "longterm", longterm) == "200"
+    until(lambda: run_in(researcher, PEER_CALL, "iso") == "OK", what="A2A peer call", timeout_s=60)
 
     # --- 재부착: control plane 을 다시 띄워도 격리된 에이전트에 다시 붙어 부른다
-    started = {name: started_at(name) for name in (RESEARCHER, PLANNER)}
+    started = {name: started_at(name) for name in (researcher, planner)}
     stop(plane["process"])
     plane["process"] = plane["start"]()
     until(plane_healthy, what="control plane back")
@@ -626,19 +648,20 @@ def succeeded(answer: str, expected: str) -> bool:
 def test_remote_mcp_tools_are_decided_one_by_one_through_the_proxy(plane):
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
-    started = started_at(RESEARCHER)
+    researcher = agent_container("researcher")
+    started = started_at(researcher)
 
     # --- 자격은 프록시에만, 원격 서버는 프록시 종단으로
-    env = container_env(RESEARCHER)
+    env = container_env(researcher)
     assert MCP_TOKEN_ENV not in env and MCP_TOKEN not in env.values(), (
         "MCP 자격이 컨테이너에 들어갔다"
     )
     assert env["AAESTRO_MCP_PROXY_URL"] == "http://aaestro-egress:8081/mcp"
     # --- agentd 가 기동 때 세션을 열어 도구를 광고한다
-    advertised = json.loads(run_in(RESEARCHER, CARD))
+    advertised = json.loads(run_in(researcher, CARD))
     assert {"mcp__corp__echo", "mcp__corp__add"} <= set(advertised), advertised
 
-    session = McpSession(RESEARCHER)
+    session = McpSession(researcher)
     first = session.call("echo", {"text": "e2e"})
     assert succeeded(first, "e2e"), first
     added = session.call("add", {"a": 2, "b": 3})
@@ -665,14 +688,15 @@ def test_remote_mcp_tools_are_decided_one_by_one_through_the_proxy(plane):
         lambda: succeeded(session.call("echo", {"text": "e2e"}), "e2e"), what="lifted", timeout_s=30
     )
     session.close()
-    assert started_at(RESEARCHER) == started, "권한 변경이 컨테이너를 재시작했다"
+    assert started_at(researcher) == started, "권한 변경이 컨테이너를 재시작했다"
 
 
 # 에이전트 컨테이너 안에서 사이드카에 **직접** 닿아 본다 — 프록시를 건너뛰는 길이 없어야 한다
-DIRECT_SIDECAR = f"""
+def direct_sidecar(host: str) -> str:
+    return f"""
 import socket
 try:
-    socket.create_connection(("{SIDECAR}", 8000), timeout=5).close()
+    socket.create_connection(("{host}", 8000), timeout=5).close()
     print("REACHED")
 except OSError as err:
     print("BLOCKED:" + type(err).__name__)
@@ -687,31 +711,35 @@ def test_an_agents_sidecar_is_reached_only_through_the_proxy_decided_per_tool(pl
     """#304 — 사이드카를 배포·광고·실행, 도구 하나를 회수해도 나머지는 계속, 해체하면 사라진다."""
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
-    started = started_at(RESEARCHER)
+    researcher = agent_container("researcher")
+    started = started_at(researcher)
+    sidecar, sidecar_net = sidecar_names(record["deployment_id"])
 
     # --- 사이드카는 자기 네트워크에만, 그 네트워크에 붙는 것은 프록시뿐
-    assert docker("inspect", "-f", "{{.State.Running}}", SIDECAR) == "true"
-    assert networks_of(SIDECAR) == {SIDECAR_NET}
-    assert docker("network", "inspect", "-f", "{{.Internal}}", SIDECAR_NET) == "true"
-    assert SIDECAR_NET in networks_of(PROXY)
-    assert networks_of(RESEARCHER) == {AGENTS}, "에이전트가 사이드카 네트워크에 붙었다"
+    assert docker("inspect", "-f", "{{.State.Running}}", sidecar) == "true"
+    assert networks_of(sidecar) == {sidecar_net}
+    assert docker("network", "inspect", "-f", "{{.Internal}}", sidecar_net) == "true"
+    assert sidecar_net in networks_of(PROXY)
+    assert networks_of(researcher) == {AGENTS}, "에이전트가 사이드카 네트워크에 붙었다"
     hardening = docker(
         "inspect", "-f",
         "{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{json .HostConfig.CapDrop}} "
         "{{json .HostConfig.SecurityOpt}} {{json .HostConfig.PortBindings}} "
         "{{json .HostConfig.Init}}",
-        SIDECAR,
+        sidecar,
     )  # fmt: skip
     assert hardening.split() == [
         "1000:1000", "true", '["ALL"]', '["no-new-privileges:true"]', "{}", "true",
     ], hardening  # fmt: skip
-    assert run_in(RESEARCHER, DIRECT_SIDECAR).startswith("BLOCKED"), "프록시를 건너뛰는 길이 있다"
+    assert run_in(researcher, direct_sidecar(sidecar)).startswith("BLOCKED"), (
+        "프록시를 건너뛰는 길이 있다"
+    )
 
     # --- agentd 가 기동 때 세션을 열어 도구를 광고한다
-    advertised = json.loads(run_in(RESEARCHER, CARD))
+    advertised = json.loads(run_in(researcher, CARD))
     assert {"mcp__tools__echo", "mcp__tools__add"} <= set(advertised), advertised
 
-    session = McpSession(RESEARCHER, "tools")
+    session = McpSession(researcher, "tools")
     assert succeeded(session.call("echo", {"text": "side"}), "side")
     assert succeeded(session.call("add", {"a": 4, "b": 5}), "9")
 
@@ -736,11 +764,11 @@ def test_an_agents_sidecar_is_reached_only_through_the_proxy_decided_per_tool(pl
         timeout_s=30,
     )
     session.close()
-    assert started_at(RESEARCHER) == started, "권한 변경이 컨테이너를 재시작했다"
+    assert started_at(researcher) == started, "권한 변경이 컨테이너를 재시작했다"
 
     # --- 해체하면 사이드카와 그 네트워크도 사라진다
     status, stopped = api("DELETE", f"/v1/deployments/{record['deployment_id']}")
     assert status == 200, stopped
-    assert docker("ps", "-aq", "--filter", f"name=^{SIDECAR}$") == ""
-    assert docker("network", "ls", "-q", "--filter", f"name=^{SIDECAR_NET}$") == ""
-    assert SIDECAR_NET not in networks_of(PROXY)
+    assert docker("ps", "-aq", "--filter", f"name=^{sidecar}$") == ""
+    assert docker("network", "ls", "-q", "--filter", f"name=^{sidecar_net}$") == ""
+    assert sidecar_net not in networks_of(PROXY)

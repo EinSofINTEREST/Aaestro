@@ -25,14 +25,14 @@ from aaestro.runtime.docker.engine import (
 )
 from aaestro.runtime.docker.errors import ImageMissingError
 from aaestro.runtime.spec import build_container_spec
-from tests.fixtures.builders import make_manifest
+from tests.fixtures.builders import TEST_DEPLOYMENT, make_manifest
 from tests.fixtures.fake_docker import FakeDockerClient, inspect_mounts
 from tests.fixtures.waiting import until
 
 
 def spec(**overrides):
     """manifest 에서 파생한 컨테이너 스펙."""
-    return build_container_spec(make_manifest(**overrides))
+    return build_container_spec(make_manifest(**overrides), deployment=TEST_DEPLOYMENT)
 
 
 def engine(client: FakeDockerClient | None = None) -> DockerEngine:
@@ -120,7 +120,9 @@ async def test_extra_networks_are_joined_before_the_container_starts():
     client = Ordered()
     manifest = make_manifest()
     handle = await engine(client).start(
-        build_container_spec(manifest, extra_networks=("aaestro-test-agent--mcp",))
+        build_container_spec(
+            manifest, extra_networks=("aaestro-test-agent--mcp",), deployment=TEST_DEPLOYMENT
+        )
     )
 
     assert client.connected == [("aaestro-test-agent--mcp", handle.container_id, ())]
@@ -133,7 +135,11 @@ async def test_an_isolated_agent_never_joins_another_network():
     isolated = DockerEngine(client=client, network="agents", internal=True)
 
     with pytest.raises(AaestroError) as caught:
-        await isolated.start(build_container_spec(make_manifest(), extra_networks=("side",)))
+        await isolated.start(
+            build_container_spec(
+                make_manifest(), extra_networks=("side",), deployment=TEST_DEPLOYMENT
+            )
+        )
 
     assert caught.value.code == "RT_001"
     assert client.created == [] and client.connected == []
@@ -141,7 +147,7 @@ async def test_an_isolated_agent_never_joins_another_network():
 
 def test_extra_networks_cannot_be_shared_or_host_networks():
     with pytest.raises(AaestroError) as caught:
-        build_container_spec(make_manifest(), extra_networks=("host",))
+        build_container_spec(make_manifest(), extra_networks=("host",), deployment=TEST_DEPLOYMENT)
 
     assert caught.value.code == "RT_001"
 
@@ -546,7 +552,9 @@ GOOD_HARDENING = {
     "Memory": 1024**3,
     # 에이전트 기본 스펙의 tmpfs 두 경로 — `--tmpfs` 는 `Mounts` 에 보이지 않는다.
     # 기본 스펙은 artifact 스코프 볼륨 (local rw · global ro) 도 건다 (#719)
-    "Mounts": inspect_mounts(build_container_spec(make_manifest()).to_docker_kwargs())["Mounts"],
+    "Mounts": inspect_mounts(
+        build_container_spec(make_manifest(), deployment=TEST_DEPLOYMENT).to_docker_kwargs()
+    )["Mounts"],
     "Tmpfs": {"/tmp": "mode=1777", "/workspace": "mode=1777"},  # noqa: S108 — 컨테이너 안 경로다
 }
 
@@ -798,6 +806,7 @@ def mounted_spec():
             {"name": MODULES_DIR, "mount_path": "/opt/modules/skillsets", "read_only": True},
             {"name": "alpha-cache", "mount_path": "/cache", "read_only": False},
         ],
+        deployment=TEST_DEPLOYMENT,
     )
 
 
@@ -857,7 +866,7 @@ def volume_spec():
         metadata={"name": "alpha"},
         spec={"runtime": {"volumes": [{"name": "work", "mount_path": "/data"}]}},
     )
-    return build_container_spec(manifest)
+    return build_container_spec(manifest, deployment=TEST_DEPLOYMENT)
 
 
 async def test_verify_isolation_accepts_the_agent_namespaced_volume():
@@ -1034,6 +1043,7 @@ async def test_verify_isolation_compares_normalized_paths():
             {"name": f"{DECLARATION_DIR}/", "mount_path": "/etc//aaestro/", "read_only": True},
             {"name": "alpha-cache", "mount_path": "//cache/", "read_only": False},
         ],
+        deployment=TEST_DEPLOYMENT,
     )
     reported = build_container_spec(
         make_manifest(),
@@ -1041,6 +1051,7 @@ async def test_verify_isolation_compares_normalized_paths():
             {"name": DECLARATION_DIR, "mount_path": "/etc/aaestro", "read_only": True},
             {"name": "alpha-cache", "mount_path": "/cache", "read_only": False},
         ],
+        deployment=TEST_DEPLOYMENT,
     )
     expected = {**declared.hardening_kwargs(), "tmpfs": {"/tmp/": "", "//workspace": ""}}  # noqa: S108
     found = {**GOOD_HARDENING, **inspect_mounts(reported.to_docker_kwargs())}
@@ -1115,9 +1126,7 @@ def test_a_container_built_from_the_sidecar_kwargs_has_no_hardening_gaps(monkeyp
 
     monkeypatch.setattr(spec_module, "HARDENED_SECURITY_OPT", filled)
     manifest = with_servers(SEARCH)
-    kwargs = sidecar_kwargs(
-        "researcher", manifest.spec.mcp.servers[0], {}, "net", deployment="dep-1"
-    )
+    kwargs = sidecar_kwargs("dep-1", "researcher", manifest.spec.mcp.servers[0], {}, "net")
 
     assert hardening_gaps(inspect_shape(kwargs), kwargs) == []
 
@@ -1143,12 +1152,14 @@ async def test_sidecar_reattach_replaces_a_weakened_sidecar(field, value):
     sidecars = McpSidecars(docker)
     manifest = with_servers(SEARCH)
     await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
-    first = docker.find("aaestro-researcher--mcp-search")
+    first = docker.find(f"aaestro-{DEPLOYMENT}-researcher--mcp-search")
     sound = {**inspect_shape(docker.created[-1]), "NetworkMode": None}
 
     docker.hardening_by_id[first] = sound
     await sidecars.start(manifest, {}, deployment=DEPLOYMENT, reuse=True)
-    assert docker.find("aaestro-researcher--mcp-search") == first  # 정상이면 그대로 붙는다
+    assert (
+        docker.find(f"aaestro-{DEPLOYMENT}-researcher--mcp-search") == first
+    )  # 정상이면 그대로 붙는다
 
     # 약해진 것은 기존 사이드카뿐이다 — 새로 세운 것은 스펙대로 걸린다 (기동 대조, #501)
     docker.hardening_by_id[first] = {**sound, field: value}

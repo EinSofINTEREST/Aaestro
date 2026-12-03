@@ -54,10 +54,16 @@ class RoutedClients(Mapping[str, "ControlClient"]):
     고정 dict 는 같은 레플리카만 계속 부른다 — `route` 는 준비된 레플리카 사이를
     round-robin 한다 (01 Scalability). 노드 태스크는 `for_task` 로 task_id 에 고정한다 (#743).
     없는 에이전트는 KeyError — 노드 런타임이 GRAPH_002 로 바꾼다.
+
+    ``store`` 를 주면 노드 태스크는 그 run 기록의 배포 (``deployment_id``) 의 레플리카로만 간다
+    (#476) — 같은 그래프를 여러 배포가 띄워도 run 이 남의 배포로 새지 않는다. 기록의 배포가
+    해체됐거나, 기록이 없거나 배포가 비어 있으면 None (→ GRAPH_002) 이다. ``store`` 가 없는
+    배선 (테스트 · 단독 실행) 은 launcher 의 이름 규칙을 따른다.
     """
 
-    def __init__(self, launcher: AgentLauncher) -> None:
+    def __init__(self, launcher: AgentLauncher, *, store: RunStore | None = None) -> None:
         self._launcher = launcher
+        self._store = store
 
     def __getitem__(self, agent: str) -> ControlClient:
         try:
@@ -67,20 +73,42 @@ class RoutedClients(Mapping[str, "ControlClient"]):
                 raise KeyError(agent) from err
             raise
 
-    def for_task(self, agent: str, task_id: str) -> ControlClient | None:
-        """이 태스크를 받을 레플리카 — task_id 해시로 고정한다. 없는 에이전트는 None."""
+    def for_task(
+        self, agent: str, task_id: str, *, run_id: str | None = None
+    ) -> ControlClient | None:
+        """이 태스크를 받을 레플리카 — run 의 배포 안에서 task_id 해시로 고정한다. 없으면 None."""
+        deployment = None
+        if self._store is not None:
+            deployment = self._deployment_of(run_id)
+            if deployment is None:
+                # 배포에 묶이지 않은 run — 배포가 하나뿐이라고 아무 쪽으로나 보내지 않는다
+                log.error(
+                    "run has no recorded deployment, node task not routed",
+                    agent=agent,
+                    run_id=run_id,
+                    task_id=task_id,
+                    error_code=ErrorCode.GRAPH_002,
+                )
+                return None
         try:
-            return self._launcher.route(agent, key=task_id)
+            return self._launcher.route(agent, key=task_id, deployment=deployment)
         except AaestroError as err:
             if err.code == ErrorCode.RT_009:
                 return None
             raise
 
+    def _deployment_of(self, run_id: str | None) -> str | None:
+        """run 기록의 배포 — 기록이 없거나 배포가 비어 있으면 None."""
+        if self._store is None or run_id is None:
+            return None
+        record = self._store.get(run_id)
+        return (record.deployment_id or None) if record is not None else None
+
     def __iter__(self) -> Iterator[str]:
-        return iter(dict.fromkeys(name for name, _ in self._launcher.launched))
+        return iter(dict.fromkeys(name for _, name, _ in self._launcher.launched))
 
     def __len__(self) -> int:
-        return len({name for name, _ in self._launcher.launched})
+        return len({name for _, name, _ in self._launcher.launched})
 
 
 @runtime_checkable
@@ -157,13 +185,19 @@ class RunService:
         bound = log.bind(graph=topology.metadata.name, run_id=run_id, mode=str(topology.spec.mode))
         if topology.spec.mode is GraphMode.SERVICE:
             await self.submitter.start_service(topology, initial_state, run_id=run_id)
-            self._pin_models(run_id, topology, overrides)
+            self._pin(run_id, topology, overrides, deployment.deployment_id)
         else:
             # 제출 응답이 돌아간 직후의 GET 이 404 면 안 된다 — 드라이버가 기록을
             # 남기기 전이라도 **여기서** 먼저 쓴다 (read-your-writes). 기록이 이미 있으면
             # (끝난 run 포함) checkpoint thread 가 겹친다 — 없을 때만 만드는 한 연산이라
             # 다른 프로세스의 같은 id 제출과 경합해도 하나만 이긴다 (#711)
-            until = self._announce(run_id, topology, model_overrides=overrides, create=True)
+            until = self._announce(
+                run_id,
+                topology,
+                model_overrides=overrides,
+                deployment_id=deployment.deployment_id,
+                create=True,
+            )
             self._drive(
                 run_id,
                 lambda: self.submitter.submit(
@@ -183,10 +217,15 @@ class RunService:
             )
         # 제출 때 복사해 둔 override 로 잇는다 — 배포가 사라졌어도 시작할 때의 모델이다
         topology = with_recorded_overrides(self.catalog.graph(record.graph), record.model_overrides)
+        # 기록의 배포로 잇는다 — 기록의 배포가 해체됐어도 여기서 거절하지 않는다 (노드가 GRAPH_002)
+        # shortcut: 옛 기록의 유일한 READY 배포 판정과 임대 획득 사이에 배포가 바뀔 수 있다 —
+        # 옛 기록에만 있는 좁은 창이라 감수한다
+        deployment_id = record.deployment_id or self._sole_ready_deployment(record)
         if topology.spec.mode is GraphMode.SERVICE:
             resumed = await self.submitter.resume_service(topology, run_id)
-            # 재개된 run 은 새 id 다 — 그것을 다시 재개할 때도 같은 모델이어야 한다
-            self._pin_models(resumed.run_id, topology, record.model_overrides)
+            # 재개된 run 은 새 id 일 수 있다 — 그것을 다시 재개할 때도 같은 모델 · 배포여야 한다.
+            # 루프 태스크는 아직 돌지 않았다 (await 없이 여기 온다) — 첫 노드 전에 배포가 기록된다
+            self._pin(resumed.run_id, topology, record.model_overrides, deployment_id)
         else:
             # 재개 시작은 임대를 가져오는 조건부 갱신이다 — 끝난 run 이거나 소유자의 임대가 만료된
             # run 만 가져오고, 동시에 재개해도 가져온 쪽만 구동한다. 같은 checkpoint thread 를
@@ -200,6 +239,9 @@ class RunService:
                     message="run is still running under a live lease",
                     details={"run_id": run_id, "graph": record.graph},
                 )
+            if not record.deployment_id:
+                # 옛 기록 — 이제 소유자라 빈 배포를 채울 수 있다 (저장소는 빈 값만 채운다)
+                self._pin(run_id, topology, {}, deployment_id)
             self.results.pop(run_id, None)
             self._drive(run_id, lambda: self.submitter.resume(topology, run_id, lease_until=until))
         log.info("run resumed", graph=record.graph, run_id=run_id, mode=record.mode)
@@ -297,6 +339,7 @@ class RunService:
         topology: GraphTopology,
         *,
         model_overrides: Mapping[str, Mapping[str, Any]] | None = None,
+        deployment_id: str = "",
         create: bool = False,
     ) -> float:
         """run 기록을 이 프로세스의 소유 · 임대로 남기고, 쓴 임대 만료를 돌려준다."""
@@ -316,6 +359,7 @@ class RunService:
                 model_overrides={k: dict(v) for k, v in (model_overrides or {}).items()},
                 owner=lease.owner,
                 lease_until=until,
+                deployment_id=deployment_id,
                 # 저장소는 처음 기록에서만 받는다 — resume 의 재공지가 현재 그래프로 덮지 않는다
                 **participation(topology),
             )
@@ -326,19 +370,47 @@ class RunService:
             raise run_refused(run_id, topology.metadata.name)
         return until
 
-    def _pin_models(
+    def _sole_ready_deployment(self, record: RunRecord) -> str:
+        """배포가 없는 옛 기록 (#476) 이 이어갈 배포 — 그 그래프의 READY 배포가 하나일 때만."""
+        ready = sorted(
+            found.deployment_id
+            for found in self.deployments.deployments()
+            if found.graph == record.graph and found.status == DeploymentStatus.READY
+        )
+        if len(ready) > 1:
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_010,
+                message="run has no recorded deployment and several deployments run its graph",
+                details={"run_id": record.run_id, "graph": record.graph, "deployments": ready},
+            )
+        if not ready:
+            raise AaestroError(
+                category=ErrorCategory.GRAPH,
+                code=ErrorCode.GRAPH_006,
+                message="run has no recorded deployment and its graph has no ready deployment",
+                details={"run_id": record.run_id, "graph": record.graph},
+            )
+        return ready[0]
+
+    def _pin(
         self,
         run_id: str,
         topology: GraphTopology,
         model_overrides: Mapping[str, Mapping[str, Any]],
+        deployment_id: str,
     ) -> None:
-        """service run 기록에 override 를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다."""
-        if not model_overrides:
-            return
+        """run 기록에 override · 배포를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다."""
         record = self.store.get(run_id)
         if record is None:
             # 슬롯이 다른 저장소를 보면 여기가 첫 기록이다 — 빠뜨리면 resume 이 manifest 모델로 돈다
-            self._announce(run_id, topology, model_overrides=model_overrides)
+            self._announce(
+                run_id, topology, model_overrides=model_overrides, deployment_id=deployment_id
+            )
+            return
+        if record.deployment_id and (
+            not model_overrides or record.model_overrides == model_overrides
+        ):
             return
         pinned = self.store.upsert(
             RunRecord(
@@ -347,13 +419,14 @@ class RunService:
                     # 이 프로세스의 이름으로 쓴다 — 기록의 소유자를 실으면 남의 기록도 통과한다
                     "owner": self.submitter.manager.lease.owner,
                     "model_overrides": {k: dict(v) for k, v in model_overrides.items()},
+                    "deployment_id": deployment_id,
                 }
             )
         )
         if not pinned:
             # run 은 이미 떴다 — 그 사이 소유자가 바뀐 것이라 실패시키지 않고 남긴다
             log.warning(
-                "run model overrides not recorded, owner changed",
+                "run model overrides and deployment not recorded, owner changed",
                 graph=topology.metadata.name,
                 run_id=run_id,
                 error_code=ErrorCode.GRAPH_006,

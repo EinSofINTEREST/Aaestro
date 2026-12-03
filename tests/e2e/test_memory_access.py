@@ -22,6 +22,7 @@ from tests.e2e.conftest import (
     ENFORCER_TOKEN,
     NETWORK,
     REPO_ROOT,
+    agent_container,
     api,
     container_healthy,
     deployed_containers,
@@ -37,7 +38,6 @@ pytestmark = [pytest.mark.e2e, requires_docker]
 
 MEMORY = "aaestro-e2e-memory-registry"
 MEMORY_ALIAS = "memory-registry"
-AGENT = "aaestro-researcher-0"
 LONGTERM = "local:researcher:longterm"
 KNOWLEDGE = "group:research:knowledge"
 ORG = "global:global:org"
@@ -115,11 +115,13 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
 
 
 def call(op: str, alias: str, space: str) -> int:
-    return int(docker("exec", AGENT, "python", "-c", CALL, op, alias, space))
+    return int(
+        docker("exec", agent_container("researcher"), "python", "-c", CALL, op, alias, space)
+    )
 
 
 def started_at() -> str:
-    return docker("inspect", "-f", "{{.State.StartedAt}}", AGENT)
+    return docker("inspect", "-f", "{{.State.StartedAt}}", agent_container("researcher"))
 
 
 def becomes(expected: int, op: str, alias: str, space: str, *, what: str) -> None:

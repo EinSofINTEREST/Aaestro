@@ -33,11 +33,13 @@ class Replica:
 class Launcher:
     def __init__(self, replica: Replica) -> None:
         self._replica = replica
+        self.routed_to: list[str | None] = []
 
-    def replicas_of(self, agent):
+    def replicas_of(self, agent, *, deployment=None):
         return [self._replica] if agent == "planner" else []
 
-    def route(self, agent):
+    def route(self, agent, *, deployment=None):
+        self.routed_to.append(deployment)
         return self._replica
 
 
@@ -223,3 +225,13 @@ def test_an_out_of_range_limit_is_a_usage_error_and_nothing_is_sent(url, replica
     err = capsys.readouterr().err
     assert "usage:" in err and "Traceback" not in err
     assert replica.received == []
+
+
+def test_the_deployment_selector_reaches_the_launcher(replica):
+    """#476 — 같은 에이전트를 여러 배포가 띄우면 CLI ``--deployment`` 가 `?deployment=` 로 간다."""
+    launcher = Launcher(replica)
+    with serving(create_app(InMemoryRunStore(), direct=DirectDispatcher(launcher))) as url:
+        main(["agent-invoke", "planner", "--control-url", url])
+        main(["agent-invoke", "planner", "--control-url", url, "--deployment", "dep-b"])
+
+    assert launcher.routed_to == [None, "dep-b"]

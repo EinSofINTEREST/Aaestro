@@ -182,6 +182,8 @@ class RunView(BaseModel):
     failure_streak: int
     drain_requested: bool
     updated_at: str
+    deployment_id: str | None = None
+    """이 run 을 띄운 배포 — 옛 기록은 None."""
 
 
 def view_of(record: RunRecord) -> RunView:
@@ -195,6 +197,7 @@ def view_of(record: RunRecord) -> RunView:
         failure_streak=record.failure_streak,
         drain_requested=record.drain,
         updated_at=record.updated_at,
+        deployment_id=record.deployment_id or None,
     )
 
 
@@ -1050,19 +1053,24 @@ async def _frames(events: AsyncGenerator[TaskEvent, None]) -> AsyncIterator[byte
         yield f"data: {event.model_dump_json()}\n\n".encode()
 
 
-def _prepared(direct: DirectDispatcher, name: str, body: Any) -> DirectTask:
+def _prepared(direct: DirectDispatcher, name: str, body: Any, deployment: str | None) -> DirectTask:
     request = _parsed(body, DirectRequest)
     config = TaskConfig(**request.config.model_dump(exclude_none=True))
-    return direct.prepare(name, request.input, config)
+    return direct.prepare(name, request.input, config, deployment=deployment)
 
 
 def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
     """그래프 밖 단독 태스크 (02 Direct Requests, #396) — run 저장소에 남지 않는다."""
 
     @api.post("/v1/agents/{name}/invoke")
-    async def invoke_direct(name: str, body: Annotated[Any, Body()]) -> DirectInvokeResult:
-        """동기 실행 — 응답 전에는 id 를 모르므로 실행 중 steer 는 `/stream` 으로."""
-        task = _prepared(direct, name, body)
+    async def invoke_direct(
+        name: str, body: Annotated[Any, Body()], deployment: str | None = None
+    ) -> DirectInvokeResult:
+        """동기 실행 — 응답 전에는 id 를 모르므로 실행 중 steer 는 `/stream` 으로.
+
+        ``?deployment=`` 는 같은 에이전트를 여러 배포가 띄울 때 고르는 선택자다 (#476).
+        """
+        task = _prepared(direct, name, body, deployment)
         result = await direct.invoke(task)
         return DirectInvokeResult.model_validate(
             {
@@ -1074,9 +1082,11 @@ def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
         )
 
     @api.post("/v1/agents/{name}/stream")
-    async def stream_direct(name: str, body: Annotated[Any, Body()]) -> StreamingResponse:
-        """SSE 중계 — id 는 본문보다 먼저 응답 헤더로 알린다."""
-        task = _prepared(direct, name, body)
+    async def stream_direct(
+        name: str, body: Annotated[Any, Body()], deployment: str | None = None
+    ) -> StreamingResponse:
+        """SSE 중계 — id 는 본문보다 먼저 응답 헤더로 알린다. ``?deployment=`` 는 invoke 와 같다."""
+        task = _prepared(direct, name, body, deployment)
         # 헤더로 id 를 알리기 전에 진행 중으로 — 헤더 직후의 취소 · steer 가 NF_001 이 되지 않게
         direct.track(task)
         return _RelayResponse(

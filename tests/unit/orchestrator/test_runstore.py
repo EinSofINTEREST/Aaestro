@@ -135,6 +135,16 @@ def test_a_handle_update_does_not_erase_the_model_overrides(store):
     assert store.get("run-1").model_overrides == overrides
 
 
+def test_the_deployment_is_kept_once_set_and_an_old_empty_one_is_filled(store):
+    """#476 — 핸들만 아는 갱신 (빈 배포) 이 지우지 않고, 옛 기록의 빈 값만 채운다."""
+    store.upsert(record())
+    store.upsert(record(deployment_id="dep-a"))
+    store.upsert(record(status="failed"))
+    store.upsert(record(status="failed", deployment_id="dep-b"))
+
+    assert store.get("run-1").deployment_id == "dep-a"
+
+
 def test_the_sqlite_store_opens_a_database_from_before_model_overrides(tmp_path):
     """#358 이전 DB 에는 컬럼이 없다 — 열 때 더해야 기동이 죽지 않는다 (#254 와 같은 사정)."""
     import sqlite3
@@ -157,6 +167,7 @@ def test_the_sqlite_store_opens_a_database_from_before_model_overrides(tmp_path)
         assert store.get("run-old").model_overrides == {}
         store.upsert(record("run-old", model_overrides={"planner": {"name": "m"}}))
         assert store.get("run-old").model_overrides == {"planner": {"name": "m"}}
+        assert store.get("run-old").deployment_id == ""
     finally:
         store.close()
 
@@ -604,7 +615,18 @@ def test_sqlite_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
 # --- 손상 행의 모양은 열마다 거른다 — 부류 전체가 STOR_003 · 영구 (#850) -----------------------
 
 _MALFORMED_RUN_COLUMNS = [
-    *[(c, b"x") for c in ("graph", "mode", "status", "updated_at", "owner", "nonce")],
+    *[
+        (c, b"x")
+        for c in (
+            "graph",
+            "mode",
+            "status",
+            "updated_at",
+            "owner",
+            "nonce",
+            "deployment_id",
+        )
+    ],
     *[
         (c, "abc")
         for c in (

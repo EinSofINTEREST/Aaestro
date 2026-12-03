@@ -9,6 +9,7 @@ from typing import Annotated
 import httpx
 import httpx2
 import pytest
+import structlog.testing
 import yaml
 from fastapi import FastAPI
 from mcp.client.client import Client
@@ -20,7 +21,7 @@ from mcp_types.jsonrpc import HEADER_MISMATCH
 from mcp_types.version import LATEST_MODERN_VERSION
 from pydantic import Field
 
-from aaestro.access.client import DecisionSource
+from aaestro.access.client import DEPLOYMENT_UNREPORTED, DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS
 from aaestro.catalog import Catalog
 from aaestro.egress.connect import EgressMode
@@ -30,7 +31,7 @@ from tests.unit.egress.test_connect import Registry
 
 TOKEN = "corp-mcp-token"  # noqa: S105 — 테스트 값
 PUBLIC = "93.184.216.34"
-SIDECAR_HOST = "aaestro-researcher--mcp-browser"
+SIDECAR_HOST = "aaestro-dep-1-researcher--mcp-browser"
 
 
 class Identities(Registry):
@@ -39,6 +40,7 @@ class Identities(Registry):
     def __init__(self) -> None:
         super().__init__()
         self.identified: list[str] = []
+        self.deployments: dict[str, str | None] = {}  # 신원 → 배포 id, 없으면 dep-1
         self.allowed = {
             "mcp.corp.example",
             "mcp.corp.example:80",
@@ -47,11 +49,12 @@ class Identities(Registry):
             "lab.internal:9000",
         }
 
-    async def identify(self, credential):
+    async def identify_deployment(self, credential):
         self.identified.append(credential)
         if self.down:
-            return None, DecisionSource.UNREACHABLE
-        return self.identities.get(credential), DecisionSource.FRESH
+            return None, None, DecisionSource.UNREACHABLE
+        agent = self.identities.get(credential)
+        return agent, self.deployments.get(credential, "dep-1"), DecisionSource.FRESH
 
 
 class Server:
@@ -400,6 +403,17 @@ def test_a_seal_binds_agent_and_server():
     assert seal.open("researcher", "corp", "abc") is None
 
 
+def test_a_seal_binds_the_deployment():
+    from aaestro.egress.mcp import SessionSeal
+
+    seal = SessionSeal(key=b"k" * 32)
+    sealed = seal.seal("researcher", "browser", "abc", "dep-1")
+
+    assert seal.open("researcher", "browser", sealed, "dep-1") == "abc"
+    assert seal.open("researcher", "browser", sealed, "dep-2") is None
+    assert seal.open("researcher", "browser", sealed) is None
+
+
 async def test_a_listed_plaintext_server_that_resolves_publicly_is_refused(tmp_path):
     """사설로 적어 둔 이름이 공인 주소로 풀리면 평문으로 보내지 않는다 (#305 리뷰)."""
     server = Server()
@@ -436,6 +450,92 @@ async def test_a_sidecar_tool_goes_to_the_agents_own_sidecar_decided_per_tool(tm
     assert sent.headers["host"] == f"{SIDECAR_HOST}:3000"
     assert "authorization" not in sent.headers, "사이드카에 자격을 실었다"
     assert registry.asked == [("cred-researcher", "browser/navigate")]
+
+
+async def test_a_sidecar_is_addressed_by_the_deployment_of_the_identity(tmp_path):
+    """같은 에이전트의 두 배포는 각자의 사이드카로 간다 — 주소는 신원의 배포에서 나온다 (#476)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("browser/navigate")
+    registry.identities["cred-second"] = "researcher"
+    registry.deployments["cred-second"] = "dep-2"
+    second = "aaestro-dep-2-researcher--mcp-browser"
+    target = termination(
+        tmp_path, registry, server, addresses={SIDECAR_HOST: "172.30.5.2", second: "172.30.6.2"}
+    )
+
+    async with client_for(target) as client:
+        await post(client, server="browser", body=tool_call("navigate"))
+        await post(client, server="browser", body=tool_call("navigate"), credential="cred-second")
+
+    assert [r.headers["host"] for r in server.seen] == [f"{SIDECAR_HOST}:3000", f"{second}:3000"]
+
+
+async def test_a_sidecar_goes_to_the_old_name_when_the_registry_does_not_say_the_deployment(
+    tmp_path,
+):
+    """옛 control plane 의 runtime 은 옛 이름으로 띄운다 — 그 이름으로 보내고 드러낸다 (#476)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("browser/navigate")
+    registry.deployments["cred-researcher"] = DEPLOYMENT_UNREPORTED
+    old = "aaestro-researcher--mcp-browser"
+    target = termination(tmp_path, registry, server, addresses={old: "172.30.9.2"})
+
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client, server="browser", body=tool_call("navigate"))
+
+    assert response.status_code == 200
+    [sent] = server.seen
+    assert sent.headers["host"] == f"{old}:3000"
+    [info] = [e for e in logs if e["event"] == "mcp sidecar addressed by its pre-deployment name"]
+    assert info["log_level"] == "info"
+    assert (info["agent"], info["mcp_server"]) == ("researcher", "browser")
+
+
+async def test_a_sidecar_is_refused_when_the_registry_reports_a_null_deployment(tmp_path):
+    """키는 있는데 null 이면 옛 이름으로 보내지 않고 거절한다 — fail-closed (#476)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("browser/navigate")
+    registry.deployments["cred-researcher"] = None
+    target = termination(tmp_path, registry, server)
+
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client, server="browser", body=tool_call("navigate"))
+
+    assert response.status_code == 404
+    assert server.seen == []
+    [warning] = [e for e in logs if e["event"] == "mcp sidecar refused"]
+    assert warning["log_level"] == "warning"
+
+
+async def test_a_session_issued_to_one_deployment_is_refused_for_another_of_the_same_agent(
+    tmp_path,
+):
+    """봉인에 배포가 든다 — 같은 에이전트의 다른 배포 신원으로는 그 세션이 통하지 않는다 (#476)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("browser/navigate")
+    registry.identities["cred-second"] = "researcher"
+    registry.deployments["cred-second"] = "dep-2"
+    second = "aaestro-dep-2-researcher--mcp-browser"
+    target = termination(
+        tmp_path, registry, server, addresses={SIDECAR_HOST: "172.30.5.2", second: "172.30.6.2"}
+    )
+
+    async with client_for(target) as client:
+        issued = await post(client, server="browser", body=tool_call("navigate"))
+        session = issued.headers["mcp-session-id"]
+        stolen = await post(
+            client, server="browser", body=tool_call("navigate"), credential="cred-second",
+            **{"mcp-session-id": session},
+        )  # fmt: skip
+        own = await post(
+            client, server="browser", body=tool_call("navigate"), **{"mcp-session-id": session}
+        )
+
+    assert stolen.status_code == 404
+    assert own.status_code == 200
+    assert len(server.seen) == 2, "다른 배포의 세션이 사이드카로 갔다"
 
 
 async def test_a_revoked_sidecar_tool_is_refused_and_the_others_still_work(tmp_path):

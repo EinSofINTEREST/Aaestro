@@ -23,9 +23,11 @@ from typing import Any
 import pytest
 import yaml
 
+from aaestro.runtime.spec import container_name
 from tests.e2e.conftest import (
     CONTROL_TOKEN,
     REPO_ROOT,
+    agent_containers,
     api,
     plane_healthy,
     plane_url,
@@ -55,8 +57,9 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
         yield {"process": process}
     finally:
         stop(process)
-        for name in ("aaestro-claude-code-0", "aaestro-e2e-broken-0", "aaestro-planner-0"):
-            docker("rm", "-f", name, check=False)
+        for agent in ("claude-code", "e2e-broken", "planner"):
+            for name in agent_containers(agent):
+                docker("rm", "-f", name, check=False)
 
 
 def cli(*args: str) -> subprocess.CompletedProcess[str]:
@@ -146,7 +149,7 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
         assert status == 409, refused
         assert refused["error"]["code"] == "RT_012"
         assert refused["error"]["details"]["build_status"] == "failed"
-        assert docker("ps", "-aq", "--filter", "name=^aaestro-e2e-broken-") == ""
+        assert not agent_containers("e2e-broken")
 
         # --- 레퍼런스 planner 는 base 이미지를 선언한다 — 재료를 주면 두 이미지가 된다
         status, stored = api(
@@ -160,7 +163,7 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
             "declared": "aaestro/agent-base:0.1.0",
             "built": "aaestro/agent-planner:0.4.0",
         }
-        assert docker("ps", "-aq", "--filter", "name=^aaestro-planner-") == ""
+        assert not agent_containers("planner")
     finally:
         api("DELETE", "/v1/agents/planner/materials")
         api("DELETE", "/v1/graphs/e2e-broken")
@@ -202,10 +205,13 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
         deployment_id = deployment["deployment_id"]
         assert deployment["status"] == "ready", deployment
         assert {a["state"] for a in deployment["agents"]} == {"ready"}, deployment
-        assert image_of("aaestro-claude-code-0") == "aaestro/agent-claude-code:0.1.0"
+        assert (
+            image_of(container_name(deployment_id, "claude-code"))
+            == "aaestro/agent-claude-code:0.1.0"
+        )
         loaded = docker(
             "exec",
-            "aaestro-claude-code-0",
+            container_name(deployment_id, "claude-code"),
             "python",
             "-c",
             "import agent; print(agent.ClaudeCodeExecutor.__name__)",

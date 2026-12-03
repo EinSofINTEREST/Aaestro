@@ -18,13 +18,14 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 log = structlog.get_logger(__name__)
 
 
-def _key(agent: str, replica: int) -> str:
-    """할당 단위는 에이전트가 아니라 **레플리카**다.
+def _key(deployment: str, agent: str, replica: int) -> str:
+    """할당 단위는 에이전트가 아니라 **(배포, 레플리카)** 다.
 
     02 는 동일 manifest 의 N replica 기동을 허용한다 — 이름만으로 잡으면
-    두 번째 레플리카가 첫 번째의 포트를 물려받아 둘 다 깨진다.
+    두 번째 레플리카가 첫 번째의 포트를 물려받아 둘 다 깨진다. 같은 에이전트를 둘 이상의
+    배포가 띄울 수 있어 배포도 키에 든다 (#476).
     """
-    return f"{agent}/{replica}"
+    return f"{deployment}/{agent}/{replica}"
 
 
 @dataclass
@@ -36,13 +37,13 @@ class A2APortAllocator:
     Attributes:
         port_range: Inclusive ``(low, high)`` range this allocator owns —
             ``A2AConfig.port_range`` 가 그대로 들어온다.
-        assigned: Currently held ports, keyed by ``agent/replica``.
+        assigned: Currently held ports, keyed by ``deployment/agent/replica``.
     """
 
     port_range: tuple[int, int]
     assigned: dict[str, int] = field(default_factory=dict)
 
-    def allocate(self, agent: str, *, replica: int = 0) -> int:
+    def allocate(self, deployment: str, agent: str, *, replica: int = 0) -> int:
         """Reserve a port for one agent replica.
 
         레플리카 하나에 포트를 배정합니다. 같은 레플리카를 다시 요청하면
@@ -50,6 +51,7 @@ class A2APortAllocator:
         않게 합니다.
 
         Args:
+            deployment: The deployment that owns the replica.
             agent: The agent name.
             replica: Replica index — 같은 이름의 다른 레플리카는 다른 포트를 받습니다.
 
@@ -61,7 +63,7 @@ class A2APortAllocator:
                 조용히 겹쳐 주면 두 에이전트가 같은 포트를 열어 한쪽이
                 기동에 실패하고, 원인이 포트라는 것이 드러나지 않는다.
         """
-        key = _key(agent, replica)
+        key = _key(deployment, agent, replica)
         held = self.assigned.get(key)
         if held is not None:
             return held
@@ -72,7 +74,7 @@ class A2APortAllocator:
             if port in taken:
                 continue
             self.assigned[key] = port
-            log.debug("a2a port allocated", agent=agent, port=port)
+            log.debug("a2a port allocated", deployment_id=deployment, agent=agent, port=port)
             return port
 
         raise AaestroError(
@@ -87,7 +89,7 @@ class A2APortAllocator:
             },
         )
 
-    def reserve(self, agent: str, port: int, *, replica: int = 0) -> None:
+    def reserve(self, deployment: str, agent: str, port: int, *, replica: int = 0) -> None:
         """Claim a port that a container this process did not start already holds.
 
         재부착한 컨테이너가 쥔 포트를 이 레플리카 몫으로 잡습니다. 같은 레플리카를 다시 잡는 것은
@@ -98,7 +100,7 @@ class A2APortAllocator:
         Raises:
             AaestroError: RUNTIME/``RT_001`` on a port conflict or a different held port.
         """
-        key = _key(agent, replica)
+        key = _key(deployment, agent, replica)
         mine = self.assigned.get(key)
         if mine is not None and mine != port:
             raise AaestroError(
@@ -119,11 +121,13 @@ class A2APortAllocator:
             )
         self.assigned[key] = port
 
-    def held(self, agent: str, *, replica: int = 0) -> int | None:
+    def held(self, deployment: str, agent: str, *, replica: int = 0) -> int | None:
         """이 레플리카가 지금 쥔 포트 — 없으면 None."""
-        return self.assigned.get(_key(agent, replica))
+        return self.assigned.get(_key(deployment, agent, replica))
 
-    def release(self, agent: str, *, replica: int = 0, port: int | None = None) -> None:
+    def release(
+        self, deployment: str, agent: str, *, replica: int = 0, port: int | None = None
+    ) -> None:
         """Return one replica's port to the range.
 
         레플리카의 포트를 범위로 돌려줍니다. 미할당 레플리카에 대해서는
@@ -131,9 +135,10 @@ class A2APortAllocator:
         않아도 되게 합니다. ``port`` 를 주면 그 레플리카가 **그 포트를** 쥘 때만 놓습니다 —
         다른 포트의 예약은 남의 것이라 건드리지 않습니다.
         """
-        if port is not None and self.assigned.get(_key(agent, replica)) != port:
+        key = _key(deployment, agent, replica)
+        if port is not None and self.assigned.get(key) != port:
             return
-        self.assigned.pop(_key(agent, replica), None)
+        self.assigned.pop(key, None)
 
 
 __all__ = ["A2APortAllocator"]

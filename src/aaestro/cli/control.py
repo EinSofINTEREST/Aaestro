@@ -8,6 +8,7 @@ CLI 가 다른 프로세스의 run 을 조작하는 창구 (#102). 연결 실패
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlencode
 
 import httpx
 
@@ -246,9 +247,17 @@ class ControlClient:
         return result
 
     def invoke_agent(
-        self, agent: str, task_input: dict[str, Any], *, config: dict[str, Any] | None = None
+        self,
+        agent: str,
+        task_input: dict[str, Any],
+        *,
+        config: dict[str, Any] | None = None,
+        deployment: str | None = None,
     ) -> dict[str, Any]:
-        """direct 태스크를 동기 실행한다 (#750) — 결과가 돌아올 때까지 기다린다."""
+        """direct 태스크를 동기 실행한다 (#750) — 결과가 돌아올 때까지 기다린다.
+
+        ``deployment`` 는 같은 에이전트를 여러 배포가 띄울 때 고르는 배포다 (#476).
+        """
         body: dict[str, Any] = {"input": task_input}
         if config:
             body["config"] = config
@@ -257,7 +266,8 @@ class ControlClient:
         wait_s = (config or {}).get("timeout_s", DEFAULT_TASK_TIMEOUT_S) + 2 * CONTROL_OVERHEAD_S
         result: dict[str, Any] = self._request(
             "POST",
-            f"/v1/agents/{agent}/invoke",
+            f"/v1/agents/{agent}/invoke"
+            + ("" if deployment is None else f"?{urlencode({'deployment': deployment})}"),
             run_scoped=False,
             body=body,
             server_details=True,

@@ -25,6 +25,7 @@ from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.docker.errors import ImageMissingError
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState, RestartPolicy
+from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
 from tests.fixtures.waiting import reached, spin, until
 
@@ -83,7 +84,7 @@ def launcher(client: FakeDockerClient, waits: Recorder, **kwargs) -> AgentLaunch
 
 async def start_sick(agents: AgentLauncher) -> tuple:
     """기동한다 — probe 는 fixture 가 클래스 수준에서 아프게 해 두었다."""
-    launched = await agents.start(manifest())
+    launched = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     return launched, None
 
 
@@ -114,7 +115,9 @@ async def test_a_restart_keeps_the_baked_image():
     """#266 — 재시작만 base 이미지로 돌면 커스텀 실행기가 조용히 사라진다."""
     client = FakeDockerClient()
     agents = launcher(client, Recorder())
-    launched = await agents.start(manifest(), image="aaestro/agent-echo-baked:0.1.0")
+    launched = await agents.start(
+        manifest(), image="aaestro/agent-echo-baked:0.1.0", deployment=TEST_DEPLOYMENT
+    )
 
     await restart_now(agents, launched)
 
@@ -234,7 +237,7 @@ async def test_routing_skips_an_unhealthy_replica():
     """재시작 중인 레플리카로 보내면 그 태스크가 전부 실패한다."""
     waits = Recorder()
     agents = launcher(FakeDockerClient(), waits)
-    healthy = await agents.start(manifest(), replica=0)
+    healthy = await agents.start(manifest(), replica=0, deployment=TEST_DEPLOYMENT)
     healthy.client.health = _always_well  # type: ignore[method-assign]
     sick, _ = await start_sick_replica(agents, replica=1)
 
@@ -249,7 +252,7 @@ async def _always_well() -> HealthStatus:
 
 
 async def start_sick_replica(agents: AgentLauncher, *, replica: int) -> tuple:
-    launched = await agents.start(manifest(), replica=replica)
+    launched = await agents.start(manifest(), replica=replica, deployment=TEST_DEPLOYMENT)
     return launched, None
 
 
@@ -295,8 +298,8 @@ async def test_a_replica_that_recovers_during_the_backoff_is_not_replaced():
     assert launched.lifecycle.state is AgentState.READY
     assert len(client.created) == 1, "회복한 레플리카를 교체했다"
     assert not client.stopped and not client.removed, "회복한 컨테이너를 멈췄다"
-    assert agents.launched["echo", 0] is launched
-    monitor = agents._monitors.get(("echo", 0))
+    assert agents.launched[TEST_DEPLOYMENT, "echo", 0] is launched
+    monitor = agents._monitors.get((TEST_DEPLOYMENT, "echo", 0))
     assert monitor is not None and not monitor.done(), "회복한 레플리카의 감시를 멈췄다"
     counter = metrics.counter("aaestro_container_restarts_total")
     for reason in ("unhealthy", "failed", "gave_up", "permanent"):
@@ -359,7 +362,7 @@ async def test_restart_is_off_without_supervision():
     """감시를 켜지 않은 조립은 재시작도 하지 않는다 — 루프의 소유자가 없다."""
     agents = AgentLauncher(engine=DockerEngine(client=FakeDockerClient()))
 
-    await agents.start(manifest())
+    await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     await spin(30)
 
     assert not agents._restarts
@@ -369,7 +372,7 @@ async def test_a_reattached_agent_is_restarted_without_waiting_for_a_startup_gra
     """재부착은 이미 Ready 였던 기록만 붙인다 — 유예를 다시 주면 고장이 늦게 드러난다."""
     client = FakeDockerClient()
     agents = launcher(client, Recorder(), startup_grace_s=1_000.0)
-    first = await agents.start(manifest())
+    first = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     await agents.stop_all()
 
     adopted = await agents.adopt(
@@ -380,6 +383,7 @@ async def test_a_reattached_agent_is_restarted_without_waiting_for_a_startup_gra
         control_port=first.handle.control_port,
         token="remembered",  # noqa: S106 — 테스트 값
         restart_args={"manifest": manifest()},
+        deployment=TEST_DEPLOYMENT,
     )
 
     assert adopted is True
@@ -801,7 +805,7 @@ async def hold_a_replacement(agents: AgentLauncher, client: GatedDockerClient, l
     launched.lifecycle.record_health(healthy=False, threshold=1)
     agents._schedule_restart(launched)
     await until(client.entered.is_set)
-    assert ("echo", 0) not in agents.launched, (
+    assert (TEST_DEPLOYMENT, "echo", 0) not in agents.launched, (
         "교체가 레플리카를 목록에서 빼지 않았다 — 전제가 틀렸다"
     )
 
@@ -820,10 +824,12 @@ async def test_stopping_during_a_replacement_leaves_nothing_behind(stop_all: boo
     """#482 — 교체가 목록에서 뺀 틈의 정지가 재시작을 놓치면, 정지한 자리에 컨테이너가 다시 선다."""
     client = GatedDockerClient()
     agents = launcher(client, Recorder(), health_interval_s=None)
-    launched = await agents.start(manifest())
+    launched = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     await hold_a_replacement(agents, client, launched)
 
-    await stop_while_held(client, agents.stop_all() if stop_all else agents.stop("echo"))
+    await stop_while_held(
+        client, agents.stop_all() if stop_all else agents.stop("echo", deployment=TEST_DEPLOYMENT)
+    )
     await spin(20)
 
     assert not agents.launched, "정지 뒤 재시작이 레플리카를 다시 세웠다"
@@ -839,7 +845,7 @@ async def test_restart_reasons_exist_before_the_first_restart():
     metrics = Metrics(registry=registry)
     agents = launcher(FakeDockerClient(), Recorder(), metrics=metrics, health_interval_s=None)
 
-    await agents.start(manifest())
+    await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     for reason in ("unhealthy", "failed", "gave_up", "permanent"):
         sample = registry.get_sample_value(
@@ -853,14 +859,14 @@ async def test_a_stop_stuck_behind_a_hung_docker_call_still_times_out():
     """#482 — 끊은 태스크를 기다리며 바깥 취소까지 삼켜 `wait_for(stop)` 이 timeout 을 잃었다."""
     client = GatedDockerClient()
     agents = launcher(client, Recorder(), health_interval_s=None)
-    launched = await agents.start(manifest())
+    launched = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     await hold_a_replacement(agents, client, launched)
     assert client.gate is not None
 
     try:
         with pytest.raises(TimeoutError):
-            await asyncio.wait_for(agents.stop("echo"), STOP_DEADLINE_S)
-        assert ("echo", 0) in agents._restarts, "끊다 만 재시작이 소유자를 잃었다"
+            await asyncio.wait_for(agents.stop("echo", deployment=TEST_DEPLOYMENT), STOP_DEADLINE_S)
+        assert (TEST_DEPLOYMENT, "echo", 0) in agents._restarts, "끊다 만 재시작이 소유자를 잃었다"
     finally:
         client.gate.set()
 
@@ -920,8 +926,8 @@ async def test_stop_restart_scheduled_while_stopping_another_replica_leaves_no_o
             await restart_release.wait()
 
     agents = launcher(client, restart_sleep, health_interval_s=None)
-    first = await agents.start(manifest(), replica=0)
-    second = await agents.start(manifest(), replica=1)
+    first = await agents.start(manifest(), replica=0, deployment=TEST_DEPLOYMENT)
+    second = await agents.start(manifest(), replica=1, deployment=TEST_DEPLOYMENT)
 
     if hold == "engine_start":
         engine_start = agents.engine.start
@@ -944,14 +950,14 @@ async def test_stop_restart_scheduled_while_stopping_another_replica_leaves_no_o
         return await engine_stop(handle, *args, **kwargs)
 
     monkeypatch.setattr(agents.engine, "stop", held_stop)
-    stopping = asyncio.create_task(agents.stop("echo"))
+    stopping = asyncio.create_task(agents.stop("echo", deployment=TEST_DEPLOYMENT))
     await reached(stop_entered, stopping)
 
     # 둘째 레플리카의 감시 루프가 Unhealthy 를 보고한 것과 같은 콜백
     second.lifecycle.record_health(healthy=False, threshold=1)
     agents._promote(second, AgentState.UNHEALTHY, healthy=False)
     if hold == "finished":
-        await until(agents._restarts["echo", 1].done)
+        await until(agents._restarts[TEST_DEPLOYMENT, "echo", 1].done)
         assert len(client.created) == 3, "재시작이 새 컨테이너를 세우지 않았다 — 전제가 틀렸다"
     else:
         await until(restart_entered.is_set)
@@ -974,7 +980,8 @@ async def test_stop_restart_scheduled_while_stopping_another_replica_leaves_no_o
 def health_value(metrics: Metrics, replica: str) -> float | None:
     # labels() 는 없는 시계열을 만들어 버리므로 registry 를 직접 읽는다
     return metrics.registry.get_sample_value(
-        "aaestro_agent_health", {"agent": "echo", "replica": replica}
+        "aaestro_agent_health",
+        {"agent": "echo", "replica": replica, "deployment": TEST_DEPLOYMENT},
     )
 
 
@@ -1039,7 +1046,7 @@ async def test_a_failed_stop_pins_the_health_series_to_zero(monkeypatch: pytest.
         return False
 
     agents.engine.stop = failed_stop  # type: ignore[method-assign]
-    await agents.stop("echo")
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
 
     assert health_value(metrics, "0") == 0.0, "정지가 실패했는데 값이 0 이 아니다"
 
@@ -1057,7 +1064,9 @@ async def test_a_failed_stop_keeps_the_replica_for_a_retry(health_interval_s: fl
     )
     document = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     document["spec"]["a2a"] = {"enabled": True}
-    launched = await agents.start(AgentManifest.model_validate(document))
+    launched = await agents.start(
+        AgentManifest.model_validate(document), deployment=TEST_DEPLOYMENT
+    )
     port = launched.a2a_port
     results = iter([False, True])
     tried: list[str] = []
@@ -1067,20 +1076,22 @@ async def test_a_failed_stop_keeps_the_replica_for_a_retry(health_interval_s: fl
         return next(results)
 
     agents.engine.stop = flaky_stop  # type: ignore[method-assign]
-    await agents.stop("echo")
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
 
     assert agents.replicas_of("echo") == [launched], "제거 실패한 레플리카를 목록에서 뺐다"
-    assert ports.allocate("other") != port, "쥔 포트가 다른 에이전트에 재할당됐다"
-    assert agents.issuer.known("echo") is not None, "레플리카가 남았는데 토큰을 버렸다"
+    assert ports.allocate(TEST_DEPLOYMENT, "other") != port, "쥔 포트가 다른 에이전트에 재할당됐다"
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") is not None, (
+        "레플리카가 남았는데 토큰을 버렸다"
+    )
     with pytest.raises(AaestroError):
         agents.route("echo")  # 제거되지 않은 컨테이너로 태스크를 보내지 않는다
 
-    await agents.stop("echo")
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
 
     assert tried == [launched.handle.container_id] * 2, "같은 handle 로 재시도하지 않았다"
     assert not agents.replicas_of("echo")
-    assert "echo/0" not in ports.assigned
-    assert agents.issuer.known("echo") is None
+    assert f"{TEST_DEPLOYMENT}/echo/0" not in ports.assigned
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") is None
 
 
 async def test_a_late_retry_does_not_clear_the_replica_that_took_its_place():
@@ -1096,7 +1107,7 @@ async def test_a_late_retry_does_not_clear_the_replica_that_took_its_place():
     document = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     document["spec"]["a2a"] = {"enabled": True}
     declared = AgentManifest.model_validate(document)
-    await agents.start(declared)
+    await agents.start(declared, deployment=TEST_DEPLOYMENT)
     entered, gate = asyncio.Event(), asyncio.Event()
     calls = 0
 
@@ -1111,18 +1122,18 @@ async def test_a_late_retry_does_not_clear_the_replica_that_took_its_place():
         return True
 
     agents.engine.stop = scripted_stop  # type: ignore[method-assign]
-    await agents.stop("echo")
-    late = asyncio.create_task(agents.stop("echo"))
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
+    late = asyncio.create_task(agents.stop("echo", deployment=TEST_DEPLOYMENT))
     await entered.wait()
-    await agents.stop("echo")  # 먼저 끝나는 재시도
-    fresh = await agents.start(declared)
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)  # 먼저 끝나는 재시도
+    fresh = await agents.start(declared, deployment=TEST_DEPLOYMENT)
 
     gate.set()
     await late
 
-    assert agents.launched.get(("echo", 0)) is fresh, "새 레플리카의 추적을 지웠다"
-    assert ports.allocate("other") != fresh.a2a_port, "새 레플리카의 포트를 놓았다"
-    assert agents.issuer.known("echo") is not None, "새 레플리카의 토큰을 버렸다"
+    assert agents.launched.get((TEST_DEPLOYMENT, "echo", 0)) is fresh, "새 레플리카의 추적을 지웠다"
+    assert ports.allocate(TEST_DEPLOYMENT, "other") != fresh.a2a_port, "새 레플리카의 포트를 놓았다"
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") is not None, "새 레플리카의 토큰을 버렸다"
     agents.engine.stop = DockerEngine.stop.__get__(agents.engine)  # type: ignore[method-assign]
     await agents.stop_all()
 
@@ -1140,7 +1151,7 @@ async def test_a_late_retry_keeps_the_token_of_a_replica_still_starting():
     declared = AgentManifest.model_validate(
         yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
-    await agents.start(declared)
+    await agents.start(declared, deployment=TEST_DEPLOYMENT)
     stop_entered, stop_gate = asyncio.Event(), asyncio.Event()
     calls = 0
 
@@ -1155,10 +1166,10 @@ async def test_a_late_retry_keeps_the_token_of_a_replica_still_starting():
         return True
 
     agents.engine.stop = scripted_stop  # type: ignore[method-assign]
-    await agents.stop("echo")
-    late = asyncio.create_task(agents.stop("echo"))
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
+    late = asyncio.create_task(agents.stop("echo", deployment=TEST_DEPLOYMENT))
     await stop_entered.wait()
-    await agents.stop("echo")  # 먼저 끝나는 재시도
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)  # 먼저 끝나는 재시도
 
     start_entered, start_gate = asyncio.Event(), asyncio.Event()
     real_start = agents.engine.start
@@ -1169,7 +1180,7 @@ async def test_a_late_retry_keeps_the_token_of_a_replica_still_starting():
         return await real_start(spec)
 
     agents.engine.start = held_start  # type: ignore[method-assign]
-    starting = asyncio.create_task(agents.start(declared))
+    starting = asyncio.create_task(agents.start(declared, deployment=TEST_DEPLOYMENT))
     await start_entered.wait()
     stop_gate.set()
     await late
@@ -1178,7 +1189,7 @@ async def test_a_late_retry_keeps_the_token_of_a_replica_still_starting():
 
     injected = docker.created[-1]["environment"][AGENT_TOKEN_ENV]
     assert fresh.client._token == injected, "기동 중 레플리카의 토큰을 버려 주입값과 갈라졌다"
-    assert agents.issuer.known("echo") == injected
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") == injected
     agents.engine.stop = DockerEngine.stop.__get__(agents.engine)  # type: ignore[method-assign]
     await agents.stop_all()
 
@@ -1193,7 +1204,7 @@ async def test_a_deferred_token_release_finishes_when_the_held_start_fails(endin
     declared = AgentManifest.model_validate(
         yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
-    await agents.start(declared)
+    await agents.start(declared, deployment=TEST_DEPLOYMENT)
     start_entered, start_gate = asyncio.Event(), asyncio.Event()
 
     async def held_start(spec):
@@ -1202,10 +1213,10 @@ async def test_a_deferred_token_release_finishes_when_the_held_start_fails(endin
         raise RuntimeError("engine start failed")
 
     agents.engine.start = held_start  # type: ignore[method-assign]
-    starting = asyncio.create_task(agents.start(declared, replica=1))
+    starting = asyncio.create_task(agents.start(declared, replica=1, deployment=TEST_DEPLOYMENT))
     await start_entered.wait()
-    await agents.stop("echo")  # 기동 중이라 토큰 해제를 미룬다
-    assert agents.issuer.known("echo") is not None
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)  # 기동 중이라 토큰 해제를 미룬다
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") is not None
 
     if ending == "error":
         start_gate.set()
@@ -1217,7 +1228,7 @@ async def test_a_deferred_token_release_finishes_when_the_held_start_fails(endin
             await starting
 
     assert not agents.replicas_of("echo")
-    assert agents.issuer.known("echo") is None, "미룬 토큰 해제가 끝나지 않았다"
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") is None, "미룬 토큰 해제가 끝나지 않았다"
 
 
 async def test_a_failed_restart_keeps_the_token():
@@ -1227,8 +1238,8 @@ async def test_a_failed_restart_keeps_the_token():
     declared = AgentManifest.model_validate(
         yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
-    launched = await agents.start(declared)
-    token = agents.issuer.known("echo")
+    launched = await agents.start(declared, deployment=TEST_DEPLOYMENT)
+    token = agents.issuer.known(TEST_DEPLOYMENT, "echo")
 
     async def failing_start(spec):
         raise RuntimeError("engine start failed")
@@ -1238,7 +1249,7 @@ async def test_a_failed_restart_keeps_the_token():
         await agents._replace(launched)
 
     assert agents.replicas_of("echo") == [launched]
-    assert agents.issuer.known("echo") == token
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") == token
 
 
 async def test_a_start_that_registers_cancels_the_deferred_token_release():
@@ -1263,14 +1274,14 @@ async def test_a_start_that_registers_cancels_the_deferred_token_release():
         return await real_start(spec)
 
     agents.engine.start = held_start  # type: ignore[method-assign]
-    first = asyncio.create_task(agents.start(declared, replica=0))
-    second = asyncio.create_task(agents.start(declared, replica=1))
+    first = asyncio.create_task(agents.start(declared, replica=0, deployment=TEST_DEPLOYMENT))
+    second = asyncio.create_task(agents.start(declared, replica=1, deployment=TEST_DEPLOYMENT))
     await entered[0].wait()
     await entered[1].wait()
-    await agents.stop("echo")  # 둘 다 기동 중 — 해제를 미룬다
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)  # 둘 다 기동 중 — 해제를 미룬다
     gates[0].set()
     survivor = await first  # 성공한 레플리카가 토큰을 쓴다
-    token = agents.issuer.known("echo")
+    token = agents.issuer.known(TEST_DEPLOYMENT, "echo")
 
     gates[0] = asyncio.Event()
     outcome[0] = "fail"
@@ -1285,7 +1296,9 @@ async def test_a_start_that_registers_cancels_the_deferred_token_release():
         await replacing
 
     assert agents.replicas_of("echo") == [survivor]
-    assert agents.issuer.known("echo") == token, "되돌아온 레플리카의 토큰을 버렸다"
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") == token, (
+        "되돌아온 레플리카의 토큰을 버렸다"
+    )
 
 
 async def test_release_leaves_no_restart_the_watch_scheduled_while_it_was_cancelling():
@@ -1294,7 +1307,7 @@ async def test_release_leaves_no_restart_the_watch_scheduled_while_it_was_cancel
     agents = launcher(FakeDockerClient(), waits)
     launched, _ = await start_sick(agents)
     await until(lambda: bool(waits.waits))
-    first = agents._restarts[("echo", 0)]
+    first = agents._restarts[TEST_DEPLOYMENT, "echo", 0]
 
     # 첫 재시작이 끊기는 사이 감시가 한 번 더 Unhealthy 를 보고하게 한다
     original = agents._cancel_restart
@@ -1307,7 +1320,7 @@ async def test_release_leaves_no_restart_the_watch_scheduled_while_it_was_cancel
 
     reported: list[bool] = []
     agents._cancel_restart = cancel_then_report  # type: ignore[method-assign]
-    await agents.release("echo", replica=0)
+    await agents.release("echo", replica=0, deployment=TEST_DEPLOYMENT)
     await spin(50)
 
     assert reported, "경합이 재현되지 않았다"
@@ -1321,15 +1334,17 @@ async def test_release_during_a_replacement_cancels_it_and_keeps_the_original_st
     """교체가 레플리카를 목록에서 뺀 틈의 `release` 도 재시작을 끊는다 (#659)."""
     client = GatedDockerClient()
     agents = launcher(client, Recorder(), health_interval_s=None)
-    launched = await agents.start(manifest())
+    launched = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     await hold_a_replacement(agents, client, launched)
-    replacing = agents._restarts[("echo", 0)]
+    replacing = agents._restarts[TEST_DEPLOYMENT, "echo", 0]
 
-    await stop_while_held(client, agents.release("echo", replica=0))
+    await stop_while_held(client, agents.release("echo", replica=0, deployment=TEST_DEPLOYMENT))
     await spin(20)
 
     assert replacing.done(), "재시작이 끊기지 않았다"
-    assert agents.launched == {("echo", 0): launched}, "원래 레플리카가 목록에 돌아오지 않았다"
+    assert agents.launched == {(TEST_DEPLOYMENT, "echo", 0): launched}, (
+        "원래 레플리카가 목록에 돌아오지 않았다"
+    )
     assert launched.lifecycle.state is AgentState.STOPPED
     assert not agents._restarts
     # 취소된 교체가 만든 컨테이너는 정리되고, 놓은 원래 컨테이너는 그대로다 (#648)

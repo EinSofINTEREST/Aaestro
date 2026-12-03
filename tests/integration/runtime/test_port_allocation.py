@@ -32,6 +32,7 @@ pytestmark = pytest.mark.integration
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TEST_NETWORK = f"aaestro-net-ports-{RUN}"
+DEP = "dep-000000000000"
 PORT_RANGE = (9300, 9399)
 
 
@@ -73,7 +74,7 @@ def injected_port(container_id: str) -> int:
 @requires_docker
 async def test_the_runtime_allocates_from_its_range(launcher):
     """#170 — compose 의 고정 포트로는 이 경로가 한 번도 돌지 않았다."""
-    launched = await launcher.start(a2a_manifest("ports-one"))
+    launched = await launcher.start(a2a_manifest("ports-one"), deployment=DEP)
 
     port = injected_port(launched.handle.container_id)
 
@@ -83,8 +84,8 @@ async def test_the_runtime_allocates_from_its_range(launcher):
 @requires_docker
 async def test_two_agents_do_not_share_a_port(launcher):
     """같은 포트를 두 컨테이너가 열면 한쪽이 조용히 기동에 실패한다."""
-    first = await launcher.start(a2a_manifest("ports-a"))
-    second = await launcher.start(a2a_manifest("ports-b"))
+    first = await launcher.start(a2a_manifest("ports-a"), deployment=DEP)
+    second = await launcher.start(a2a_manifest("ports-b"), deployment=DEP)
 
     assert injected_port(first.handle.container_id) != injected_port(second.handle.container_id)
 
@@ -92,11 +93,11 @@ async def test_two_agents_do_not_share_a_port(launcher):
 @requires_docker
 async def test_a_stopped_agent_returns_its_port(launcher):
     """회수하지 않으면 재기동을 반복하는 운영에서 범위가 조용히 마른다."""
-    launched = await launcher.start(a2a_manifest("ports-recycle"))
+    launched = await launcher.start(a2a_manifest("ports-recycle"), deployment=DEP)
     taken = injected_port(launched.handle.container_id)
-    await launcher.stop(f"ports-recycle-{RUN}")
+    await launcher.stop(f"ports-recycle-{RUN}", deployment=DEP)
 
-    again = await launcher.start(a2a_manifest("ports-recycle"))
+    again = await launcher.start(a2a_manifest("ports-recycle"), deployment=DEP)
 
     assert injected_port(again.handle.container_id) == taken
 
@@ -111,10 +112,10 @@ async def test_an_exhausted_range_fails_loudly(echo_image):
         ports=A2APortAllocator(port_range=(9400, 9400)),
     )
     try:
-        await agents.start(a2a_manifest("ports-full-a"))
+        await agents.start(a2a_manifest("ports-full-a"), deployment=DEP)
 
         with pytest.raises(AaestroError) as excinfo:
-            await agents.start(a2a_manifest("ports-full-b"))
+            await agents.start(a2a_manifest("ports-full-b"), deployment=DEP)
 
         assert excinfo.value.code == ErrorCode.RT_001
     finally:
@@ -130,7 +131,7 @@ async def test_an_agent_without_a2a_consumes_no_port(launcher):
     raw["metadata"]["name"] = f"ports-quiet-{RUN}"
     manifest = AgentManifest.model_validate(raw)
 
-    launched = await launcher.start(manifest)
+    launched = await launcher.start(manifest, deployment=DEP)
 
     raw_env = docker(
         "inspect",

@@ -34,8 +34,8 @@ MAX_ABANDONED_TASKS = 256
 class TaskRoutedClients(Protocol):
     """노드 태스크를 받을 레플리카를 task_id 로 고르는 클라이언트 표 (#743)."""
 
-    def for_task(self, agent: str, task_id: str) -> ControlClient | None:
-        """이 태스크를 받을 클라이언트 — 없는 에이전트는 None."""
+    def for_task(self, agent: str, task_id: str, *, run_id: str) -> ControlClient | None:
+        """이 태스크를 받을 클라이언트 — run 의 배포 안에서 (#476). 없는 에이전트는 None."""
         ...
 
 
@@ -125,7 +125,7 @@ class ControlNodeRuntime:
         name = agent_name(node.agent)
         # 같은 task_id 는 같은 레플리카로 — 재개가 보낸 재실행이 옛 실행에 합류한다 (#743)
         client = (
-            self.clients.for_task(name, task.task_id)
+            self.clients.for_task(name, task.task_id, run_id=task.run_id)
             if isinstance(self.clients, TaskRoutedClients)
             else self.clients.get(name)
         )

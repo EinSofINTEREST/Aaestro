@@ -18,12 +18,11 @@ from typing import Any
 
 import pytest
 
-from tests.e2e.conftest import api, container_healthy, deployed_containers, until
+from tests.e2e.conftest import agent_container, api, container_healthy, deployed_containers, until
 from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = pytest.mark.e2e
 
-AGENT = "aaestro-researcher-0"
 MEMORY_SERVICE = "aaestro-e2e-memory-service-1"
 MEMORY_PORT = 18090
 INDEX_TIMEOUT_S = 60.0
@@ -43,14 +42,14 @@ def call(path: str, payload: dict[str, Any] | None = None, *, token: str, port: 
 
 def memory_token() -> str:
     """plane 이 배포한 에이전트가 받은 메모리 신원 — 컨테이너 env 에서 읽는다 (09)."""
-    return docker("exec", AGENT, "printenv", "AAESTRO_MEMORY_TOKEN").strip()
+    return docker("exec", agent_container("researcher"), "printenv", "AAESTRO_MEMORY_TOKEN").strip()
 
 
 def prompts_seen() -> list[str]:
     """대역이 받은 프롬프트 — 주입을 확인하는 유일한 창구다."""
     raw = docker(
         "exec",
-        AGENT,
+        agent_container("researcher"),
         "python",
         "-c",
         "import urllib.request,sys;"
@@ -100,7 +99,7 @@ def deployed(plane) -> dict[str, Any]:
     until(lambda: container_healthy(MEMORY_SERVICE), what="memory service health")
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
-    assert AGENT in deployed_containers()
+    assert deployed_containers()
     return plane
 
 
@@ -115,7 +114,7 @@ def test_the_memory_service_is_reachable_over_http(deployed):
 @requires_docker
 def test_no_store_credentials_reach_the_agent(deployed):
     """자격증명이 에이전트에 들어가면 서비스를 우회할 수 있어 이 배치가 무의미해진다."""
-    env = docker("exec", AGENT, "env")
+    env = docker("exec", agent_container("researcher"), "env")
 
     assert "AAESTRO_MEMORY__DSN" not in env
     assert "POSTGRES_PASSWORD" not in env

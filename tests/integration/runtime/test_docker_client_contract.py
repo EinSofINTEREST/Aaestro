@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 import uuid
 from typing import Any
 
@@ -312,7 +313,7 @@ async def test_sidecar_start_passes_its_own_hardening_check(client, echo_image):
     )  # fmt: skip
     client.ensure_image(echo_image)
     sidecars = McpSidecars(client)
-    name = sidecar_host(agent, "search")
+    name = sidecar_host(DEPLOYMENT, agent, "search")
     docker("rm", "-f", "-v", name, check=False)
     try:
         await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
@@ -322,6 +323,117 @@ async def test_sidecar_start_passes_its_own_hardening_check(client, echo_image):
     finally:
         await sidecars.stop(agent, deployment=DEPLOYMENT)
         docker("rm", "-f", "-v", name, check=False)
+
+
+def networks_of_container(name: str) -> set[str]:
+    """컨테이너가 붙은 네트워크 이름 — 멈춘 컨테이너도 읽는다 (echo 이미지는 오래 살지 않는다)."""
+    out = docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", name)
+    return set(json.loads(out))
+
+
+async def test_two_deployments_of_an_agent_run_their_own_sidecars(client, echo_image):
+    """같은 에이전트의 두 배포 (#476) — 사이드카가 따로 서고, 한쪽을 지워도 다른 쪽이 남는다.
+
+    각 사이드카는 자기 배포의 네트워크에만 붙는다.
+    """
+    from aaestro.core.manifest import sidecar_host
+    from aaestro.runtime.sidecars import McpSidecars, sidecar_network
+    from tests.fixtures.builders import make_manifest
+
+    # 이름은 DNS 레이블 (63자) 안에 들어야 한다 — 실제 배포 id (`dep-` + 12 hex) 와 같은 길이로 둔다
+    tag = uuid.uuid4().hex[:6]
+    agent = f"pair-{tag}"
+    dep_a, dep_b = f"dep-{tag}aaaaaa", f"dep-{tag}bbbbbb"
+    manifest = make_manifest(
+        metadata={"name": agent, "version": "0.1.0"},
+        spec={"mcp": {"servers": [{"name": "search", "transport": "streamable-http",
+                                    "sidecar": {"image": echo_image}}]}},
+    )  # fmt: skip
+    client.ensure_image(echo_image)
+    sidecars = McpSidecars(client)
+    host_a, host_b = sidecar_host(dep_a, agent, "search"), sidecar_host(dep_b, agent, "search")
+    cleanup = (host_a, host_b)
+    try:
+        await sidecars.start(manifest, {}, deployment=dep_a)
+        await sidecars.start(manifest, {}, deployment=dep_b)
+        for host in cleanup:
+            # echo 이미지는 오래 살지 않으므로 running 이 아니라 존재만 본다
+            assert client.find(host) is not None
+
+        net_a, net_b = sidecar_network(dep_a, agent), sidecar_network(dep_b, agent)
+        assert net_a != net_b
+        assert networks_of_container(host_a) == {net_a}
+        assert networks_of_container(host_b) == {net_b}
+
+        await sidecars.stop(agent, deployment=dep_a)
+        # echo 이미지는 오래 살지 않으므로 존재는 멈춘 컨테이너까지 본다
+        assert not docker("ps", "-aq", "--filter", f"name=^{host_a}$"), "A 의 사이드카가 남았다"
+        assert docker("ps", "-aq", "--filter", f"name=^{host_b}$"), "A 의 해체가 B 의 것을 지웠다"
+        assert docker("network", "inspect", "-f", "{{.Name}}", net_b) == net_b
+    finally:
+        await sidecars.stop(agent, deployment=dep_a)
+        await sidecars.stop(agent, deployment=dep_b)
+        for host in cleanup:
+            docker("rm", "-f", "-v", host, check=False)
+
+
+REACH = """
+import socket, sys, urllib.error, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1], timeout=5)
+    print("ANSWERED")
+except urllib.error.HTTPError:
+    print("ANSWERED")  # 서버가 답했다 — 경로가 없어 4xx 여도 닿은 것이다
+except urllib.error.URLError as err:
+    print("UNRESOLVED" if isinstance(err.reason, socket.gaierror) else f"ERR:{err.reason}")
+"""
+
+
+def test_a_deployments_sidecar_is_reached_only_from_its_own_network(base_image):
+    """같은 에이전트의 두 배포 (#476) — 사이드카 주소는 그 배포의 네트워크에서만 풀리고 답한다.
+
+    echo 이미지는 곧 끝나 Docker DNS 에 남지 않으므로, 오래 사는 stand-in 을 base 이미지로
+    같은 이름 · 네트워크에 띄운다 (새 이미지 없음). 주소는 실제 계산 경로 (`sidecar_url`) 에서 온다.
+    """
+    from aaestro.core.manifest import McpServerSpec, sidecar_host, sidecar_url
+    from aaestro.runtime.sidecars import sidecar_network
+
+    tag = uuid.uuid4().hex[:6]
+    agent = f"reach-{tag}"
+    dep_a, dep_b = f"dep-{tag}aaaaaa", f"dep-{tag}bbbbbb"
+    spec = McpServerSpec(
+        name="search", transport="streamable-http", sidecar={"image": "mcp/search:0.3.0"}
+    )
+    hosts = {dep: sidecar_host(dep, agent, "search") for dep in (dep_a, dep_b)}
+    nets = {dep: sidecar_network(dep, agent) for dep in (dep_a, dep_b)}
+
+    def reach(from_dep: str, to_dep: str) -> str:
+        return docker(
+            "run", "--rm", "--network", nets[from_dep], "--entrypoint", "python", base_image,
+            "-c", REACH, sidecar_url(to_dep, agent, spec),
+        )  # fmt: skip
+
+    try:
+        for dep in (dep_a, dep_b):
+            docker("network", "create", "--internal", nets[dep])
+            docker(
+                "run", "-d", "--name", hosts[dep], "--network", nets[dep],
+                "--entrypoint", "python", base_image, "-m", "http.server", "8000",
+            )  # fmt: skip
+        # 서버가 뜰 때까지 기다린다 — 자기 네트워크의 자기 주소가 답하면 준비된 것이다
+        for dep in (dep_a, dep_b):
+            for _ in range(20):
+                if reach(dep, dep) == "ANSWERED":
+                    break
+                time.sleep(0.5)
+        assert reach(dep_b, dep_b) == "ANSWERED"
+        assert reach(dep_a, dep_a) == "ANSWERED"
+        assert reach(dep_a, dep_b) == "UNRESOLVED", "A 의 네트워크에서 B 의 사이드카가 풀렸다"
+        assert reach(dep_b, dep_a) == "UNRESOLVED", "B 의 네트워크에서 A 의 사이드카가 풀렸다"
+    finally:
+        for dep in (dep_a, dep_b):
+            docker("rm", "-f", "-v", hosts[dep], check=False)
+            docker("network", "rm", nets[dep], check=False)
 
 
 async def verdict(client, image, kwargs, expected) -> list[str]:
@@ -531,6 +643,7 @@ async def test_two_agents_declaring_the_same_volume_get_separate_volumes(client,
                 AgentManifest.model_validate(document),
                 env={"AAESTRO_EXECUTOR": "echo", "AAESTRO_AGENT_TOKEN": TOKEN},
                 network=NETWORK,
+                deployment="dep-000000000000",
             )
         )
     volumes = {f"aaestro-{spec.labels['aaestro.agent']}.work" for spec in specs}

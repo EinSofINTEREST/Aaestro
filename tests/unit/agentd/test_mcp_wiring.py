@@ -20,7 +20,13 @@ from aaestro.core.manifest import AgentManifest
 from aaestro.core.skill import SkillContext
 from aaestro.observability.metrics import Metrics
 from aaestro.protocols.mcp.client import McpClient
-from aaestro.protocols.mcp.transport import HttpTransport, StdioTransport, TransportSelector
+from aaestro.protocols.mcp.transport import (
+    DEPLOYMENT_ID_ENV,
+    MCP_PROXY_URL_ENV,
+    HttpTransport,
+    StdioTransport,
+    TransportSelector,
+)
 from tests.fixtures.fake_mcp import FakeHttpClient, FakeStdioClient
 from tests.unit.agentd.test_reload import planner, root  # noqa: F401 — fixture
 
@@ -59,6 +65,38 @@ class Launchers:
 def test_nothing_declared_builds_no_client():
     assert build_mcp_client(planner()) is None
     assert isinstance(build_mcp_client(with_servers(FS), environ={}), McpClient)
+
+
+SIDECAR = {
+    "name": "browser",
+    "transport": "streamable-http",
+    "sidecar": {"image": "mcp/playwright:1.2.0"},
+}
+
+
+def test_a_sidecar_is_addressed_by_the_deployment_id_the_runtime_injected():
+    """프록시 없는 배포의 agentd 는 배포 id 로 자기 사이드카의 이름을 계산한다 (#476)."""
+    manifest = with_servers(SIDECAR)
+
+    client = build_mcp_client(manifest, environ={DEPLOYMENT_ID_ENV: "dep-1"})
+
+    url = client.transports.http.url_for(manifest.spec.mcp.servers[0])
+    assert url == "http://aaestro-dep-1-planner--mcp-browser:8000/mcp"
+
+
+def test_a_sidecar_without_a_deployment_id_is_refused_at_startup():
+    """env 가 없다고 옛 주소로 조용히 가지 않는다 — 기동이 CFG_001 로 거절한다."""
+    with pytest.raises(AaestroError) as exc_info:
+        build_mcp_client(with_servers(SIDECAR), environ={})
+
+    assert exc_info.value.code == "CFG_001"
+
+
+def test_behind_the_egress_proxy_a_sidecar_needs_no_deployment_id():
+    """프록시 뒤에서는 주소를 프록시가 계산한다 — 에이전트가 보내는 것은 서버 이름뿐이다."""
+    environ = {MCP_PROXY_URL_ENV: "http://aaestro-egress:8081/mcp"}
+
+    assert isinstance(build_mcp_client(with_servers(SIDECAR), environ=environ), McpClient)
 
 
 async def test_declared_tools_are_advertised_and_run_from_startup(root, monkeypatch):  # noqa: F811

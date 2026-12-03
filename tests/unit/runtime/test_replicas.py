@@ -24,6 +24,7 @@ from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import A2A_PORT_ENV
+from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -44,7 +45,7 @@ def launcher(client: FakeDockerClient, *, ports: bool = False) -> AgentLauncher:
 
 async def launch_replicas(agents: AgentLauncher, count: int) -> None:
     for replica in range(count):
-        await agents.start(manifest(), replica=replica)
+        await agents.start(manifest(), replica=replica, deployment=TEST_DEPLOYMENT)
 
 
 # --- 기동 -------------------------------------------------------------------
@@ -76,10 +77,10 @@ async def test_the_same_replica_twice_is_still_rejected():
     """덮어쓰면 첫 컨테이너가 미아가 된다 — 그 방어는 유지된다."""
     client = FakeDockerClient()
     agents = launcher(client)
-    await agents.start(manifest())
+    await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(manifest(), replica=0)
+        await agents.start(manifest(), replica=0, deployment=TEST_DEPLOYMENT)
 
     assert excinfo.value.code == ErrorCode.RT_010
     assert len(client.created) == 1
@@ -91,7 +92,7 @@ async def test_replicas_get_distinct_a2a_ports():
     agents = launcher(client, ports=True)
 
     for replica in range(2):
-        await agents.start(manifest(a2a=True), replica=replica)
+        await agents.start(manifest(a2a=True), replica=replica, deployment=TEST_DEPLOYMENT)
 
     ports = [created["environment"][A2A_PORT_ENV] for created in client.created]
     assert len(set(ports)) == 2
@@ -114,7 +115,7 @@ async def test_routing_spreads_across_replicas():
 
 async def test_routing_a_single_replica_always_returns_it():
     agents = launcher(FakeDockerClient())
-    await agents.start(manifest())
+    await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     assert agents.route("echo") is agents.route("echo")
 
@@ -138,7 +139,7 @@ async def test_stopping_one_replica_leaves_the_others():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 3)
 
-    await agents.stop("echo", replica=1)
+    await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
 
     assert [item.replica for item in agents.replicas_of("echo")] == [0, 2]
 
@@ -152,11 +153,11 @@ async def test_stopping_a_replica_that_is_not_listed_stops_nothing():
     agents = launcher(client)
     await launch_replicas(agents, 2)
 
-    await agents.stop("echo", replica=5)
+    await agents.stop("echo", replica=5, deployment=TEST_DEPLOYMENT)
 
     assert [item.replica for item in agents.replicas_of("echo")] == [0, 1]
     assert client.removed == []
-    assert agents.issuer.known("echo")
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo")
 
 
 async def test_stopping_one_replica_keeps_the_token():
@@ -164,9 +165,9 @@ async def test_stopping_one_replica_keeps_the_token():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 2)
 
-    await agents.stop("echo", replica=0)
+    await agents.stop("echo", replica=0, deployment=TEST_DEPLOYMENT)
 
-    assert agents.issuer.known("echo")
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo")
 
 
 async def test_stopping_the_agent_stops_every_replica():
@@ -174,10 +175,10 @@ async def test_stopping_the_agent_stops_every_replica():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 3)
 
-    await agents.stop("echo")
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
 
     assert not agents.replicas_of("echo")
-    assert not agents.issuer.known("echo")
+    assert not agents.issuer.known(TEST_DEPLOYMENT, "echo")
 
 
 async def test_a_stopped_replica_returns_its_port():
@@ -186,11 +187,11 @@ async def test_a_stopped_replica_returns_its_port():
     allocator = A2APortAllocator(port_range=(9100, 9199))
     agents = AgentLauncher(engine=DockerEngine(client=client), ports=allocator)
     for replica in range(2):
-        await agents.start(manifest(a2a=True), replica=replica)
+        await agents.start(manifest(a2a=True), replica=replica, deployment=TEST_DEPLOYMENT)
 
-    await agents.stop("echo", replica=1)
+    await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
 
-    assert set(allocator.assigned) == {"echo/0"}
+    assert set(allocator.assigned) == {f"{TEST_DEPLOYMENT}/echo/0"}
 
 
 async def test_routing_skips_a_stopped_replica():
@@ -198,7 +199,7 @@ async def test_routing_skips_a_stopped_replica():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 2)
     survivor = agents.replicas_of("echo")[0].client
-    await agents.stop("echo", replica=1)
+    await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
 
     assert [agents.route("echo") for _ in range(3)] == [survivor] * 3
 
@@ -246,7 +247,7 @@ async def test_routing_by_key_moves_only_the_keys_of_a_gone_replica():
     await launch_replicas(agents, 3)
     before = {f"t-{i}": agents.route("echo", key=f"t-{i}") for i in range(32)}
     gone = agents.replicas_of("echo")[2].client
-    await agents.stop("echo", replica=2)
+    await agents.stop("echo", replica=2, deployment=TEST_DEPLOYMENT)
 
     after = {key: agents.route("echo", key=key) for key in before}
 

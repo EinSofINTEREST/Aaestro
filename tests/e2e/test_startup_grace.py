@@ -22,6 +22,8 @@ import yaml
 
 from tests.e2e.conftest import (
     REPO_ROOT,
+    agent_container,
+    agent_containers,
     api,
     deployed_containers,
     plane_healthy,
@@ -34,7 +36,6 @@ from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
-WRITER = "aaestro-writer-0"
 SLOW_SERVER = {
     "name": "slow",
     "transport": "stdio",
@@ -89,9 +90,8 @@ def impatient(stack, tmp_path) -> Iterator[dict[str, Any]]:
 def first_container() -> str:
     """배포가 도는 동안 **처음 선** writer 컨테이너의 id — 갈아 끼우면 id 가 바뀐다."""
     for _ in range(600):
-        found = docker("inspect", "-f", "{{.Id}}", WRITER, check=False)
-        if found and not found.startswith("Error"):
-            return found
+        if names := agent_containers("writer", running=True):
+            return docker("inspect", "-f", "{{.Id}}", names[0])
         time.sleep(0.2)
     raise AssertionError("writer container never appeared")
 
@@ -107,8 +107,10 @@ def test_a_slow_starting_agent_becomes_ready_without_being_restarted(patient):
     # 배포 응답은 모든 레플리카가 Ready 가 된 순간의 관측이다 (#487)
     assert {a["state"] for a in record["agents"]} == {"ready"}, record
     # **처음 선 그 컨테이너**가 Ready 가 됐다 — 재시작이면 id 가 달라진다 (시간 비교로는 못 가른다)
-    assert docker("inspect", "-f", "{{.Id}}", WRITER) == started, "기동 중에 컨테이너가 갈렸다"
-    logs = docker("logs", "--tail", "60", WRITER, check=False)
+    assert docker("inspect", "-f", "{{.Id}}", agent_container("writer")) == started, (
+        "기동 중에 컨테이너가 갈렸다"
+    )
+    logs = docker("logs", "--tail", "60", agent_container("writer"), check=False)
     assert "agentd starting" in logs, logs[-600:]
 
 

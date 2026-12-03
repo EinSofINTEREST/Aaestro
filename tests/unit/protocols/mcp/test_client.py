@@ -38,6 +38,7 @@ def make_client(
     http: FakeHttpClient | None = None,
     *,
     environ: dict[str, str] | None = None,
+    deployment: str | None = "dep-1",
 ) -> McpClient:
     selector = TransportSelector(
         stdio=StdioTransport(
@@ -47,6 +48,7 @@ def make_client(
             agent="researcher",
             client=http or FakeHttpClient(),
             environ=environ or {},
+            deployment=deployment,
             sleep=no_sleep,
         ),
     )
@@ -132,7 +134,7 @@ async def test_a_sidecar_is_reached_by_the_name_the_runtime_gives_it():
 
     await make_client(http=http).start(McpServerSpec.model_validate(BROWSER))
 
-    assert http.connections == [("http://aaestro-researcher--mcp-browser:8000/mcp", {})]
+    assert http.connections == [("http://aaestro-dep-1-researcher--mcp-browser:8000/mcp", {})]
 
 
 async def test_a_sidecar_that_is_still_starting_is_waited_for():

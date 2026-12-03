@@ -894,7 +894,7 @@ def test_host_limits_reach_the_deployment_managers_author_and_the_launcher(tmp_p
         _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
     with pytest.raises(AaestroError) as excinfo:
-        manager.launcher.admit(echo)
+        manager.launcher.admit(echo, deployment="dep-test")
     assert excinfo.value.code == ErrorCode.RT_006
 
 
@@ -908,7 +908,7 @@ def test_without_host_limits_nothing_is_checked_against_the_host(tmp_path, monke
     echo = AgentManifest.model_validate(
         _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
-    manager.launcher.admit(echo)
+    manager.launcher.admit(echo, deployment="dep-test")
 
 
 def test_host_limits_reach_the_served_author(tmp_path, monkeypatch):
@@ -944,7 +944,7 @@ def test_a_memory_only_host_limit_reaches_the_author_and_the_launcher(tmp_path, 
         _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
     with pytest.raises(AaestroError) as excinfo:
-        manager.launcher.admit(echo)
+        manager.launcher.admit(echo, deployment="dep-test")
     assert excinfo.value.code == ErrorCode.RT_006
 
 
@@ -980,3 +980,34 @@ def test_decision_providers_reach_both_authors(tmp_path, monkeypatch):
     entrypoint.main()
 
     assert captured["author"].decision_providers == {"jev": frozenset({"en"})}
+
+
+def test_run_service_routes_nodes_by_the_run_store():
+    """#476 — store 가 빠지면 배포가 여럿일 때 run 노드가 RT_010 으로 실패한다."""
+    from types import SimpleNamespace
+
+    from aaestro.orchestrator.runstore import InMemoryRunStore
+
+    class Launcher:
+        def route(self, *args, **kwargs):
+            raise AssertionError("routed without consulting the run record")
+
+    config = SimpleNamespace(
+        orchestrator=SimpleNamespace(
+            max_concurrent_runs=1,
+            max_service_runs=1,
+            node_timeout_s=1.0,
+            state_artifact_root=None,
+            checkpointer="memory",
+            checkpointer_url=None,
+        )
+    )
+    service = entrypoint._run_service(  # noqa: SLF001
+        config,
+        SimpleNamespace(),
+        SimpleNamespace(launcher=Launcher()),
+        store=InMemoryRunStore(),
+    )
+
+    clients = service.submitter.runtime.clients
+    assert clients.for_task("agent", "t1", run_id="unrecorded") is None

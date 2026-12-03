@@ -310,6 +310,7 @@ def echo_spec(*, image: str | None = None, **overrides: Any):
     kwargs: dict[str, Any] = {
         "env": {"AAESTRO_EXECUTOR": "echo", "AAESTRO_AGENT_TOKEN": TOKEN},
         "network": TEST_NETWORK,
+        "deployment": "dep-000000000000",
     }
     kwargs.update(overrides)
     spec = build_container_spec(manifest, **kwargs)
@@ -447,7 +448,10 @@ async def test_a_stop_right_after_start_ends_on_sigterm_not_the_grace(engine):
 def test_the_cli_reference_client_passes_the_runtime_to_docker_create(monkeypatch):
     calls: list[tuple[str, ...]] = []
     monkeypatch.setattr(f"{__name__}.docker", lambda *args, **_: calls.append(args) or "cid")
-    kwargs = {**build_container_spec(make_manifest()).to_docker_kwargs(), "runtime": "runsc"}
+    kwargs = {
+        **build_container_spec(make_manifest(), deployment="dep-000000000000").to_docker_kwargs(),
+        "runtime": "runsc",
+    }
 
     CliDockerClient().create(**kwargs)
 

@@ -37,13 +37,13 @@ record is written.
 
 **One Docker daemon, one set of stores.** Several control planes can drive the same Docker daemon
 only if they share `orchestrator.deployment_store` (and the run, access, material and build
-stores) — a control plane sees which agent names are held only through the deployment store. Control
-planes with **different** stores on one daemon are not supported, and nothing detects that setup:
-container, sidecar and volume names are fixed by the agent name (`aaestro-<agent>-<replica>`,
-`aaestro-<agent>--mcp-<server>`, `aaestro-<agent>.<volume>`), and neither control plane sees the
-other's deployments. Deploying an agent the other one already runs replaces or removes that
-agent's MCP sidecars and then fails on the container name (`RT_001`), and a restart can reattach
-the other control plane's container, which it finds by name. With shared stores, the image build
+stores). Container, sidecar and network names carry the deployment id
+(`aaestro-<deployment>-<agent>-<replica>`, `aaestro-<deployment>-<agent>--mcp-<server>`,
+`aaestro-<deployment>-<agent>--mcp`), so deployments never collide on them — whichever control plane
+made them. Volumes are named by the agent alone (`aaestro-<agent>.<volume>`), so every deployment of
+an agent, from any control plane, mounts the same ones. Control planes with **different** stores on
+one daemon are still not supported, and nothing detects that setup: neither sees the other's
+deployments, so neither counts the other's containers toward a group quota. With shared stores, the image build
 claim (`RT_011`) is a lease in the build store: only one control plane builds an agent version at a
 time, and if the one building dies, the claim frees up when its 30-second lease runs out. The
 builder renews the lease every 10 seconds. If it cannot renew before the 30-second lease from its
@@ -557,8 +557,7 @@ reference graph. Per-agent tokens are never in a response.
 
 `degraded` is never stored. It is computed when the deployment is read, from the supervision
 state of its replicas, and turns back into `ready` by itself once they recover. Everything that
-acts on a deployment still sees `ready`: runs are accepted, its agents stay held (`RT_010`), and
-`DELETE` stops its containers. A `lost` deployment stays `lost` — it is not shown as `degraded`.
+acts on a deployment still sees `ready`: runs are accepted and `DELETE` stops its containers. A `lost` deployment stays `lost` — it is not shown as `degraded`.
 
 Each entry in `agents` carries the replica's `state`, read the same way:
 
@@ -589,6 +588,12 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
 - `400` (`VAL_002`) — an agent with build materials declares a `runtime.image` other than the
   tag its build produces (`aaestro/agent-<name>:<version>`). Two places naming two images
   leave no way to tell what runs.
+- `400` (`VAL_002`, `details.kind: name_length`, `details.limit: 63`) — a container name this
+  deployment would need (`aaestro-<deployment>-<agent>-<replica>`, or a sidecar
+  `aaestro-<deployment>-<agent>--mcp-<server>`) is longer than 63 characters. The agent container name
+  is the A2A host peers dial and the sidecar name is its address, and a DNS label stops at 63. Nothing
+  was started; shorten the agent or server name (the error's `agent` names it). Names are never
+  hashed down.
 - `400` (`VAL_002`) — `model_overrides` names a node that is not in the graph, or an override
   body is malformed (provider without name, unknown key). Nothing was started.
 - `409` (`RT_012`) — an agent with build materials has no `built` image for its version: never
@@ -598,22 +603,14 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
   deploy never builds for you. After the image tag rule changes, rebuild custom agents built
   earlier. Nothing was started and no deployment was recorded. Agents without materials run on
   the base image and are never gated.
-- `409` (`RT_010`) — an agent of this graph belongs to another deployment that is `starting`,
-  `ready` or `lost`, or to one being started or torn down right now. For this refusal
-  `details.agents` names the agents and `details.deployments` the deployments holding them (the
-  launcher's own `RT_010` for a single replica carries `details.replica` instead). Tear that
-  deployment down first; a graph and its agents deploy as a unit, so two live deployments cannot
-  share an agent. A deployment left `starting` by a crashed control plane keeps holding its
-  agents until it is torn down. The check runs before anything is touched: the other deployment
-  keeps its MCP sidecars and A2A ports, nothing was started and no deployment was recorded. The
-  final check and the `starting` record are one atomic write to the deployment store, so two control
-  planes sharing that store cannot both deploy the same agent — one of them gets this `409`. A
-  sidecar container of the same name whose `aaestro.deployment` label names another deployment that
-  still holds its agents (`starting`, `ready` or `lost`) is never replaced or removed: the deploy
-  fails with `RT_010` (`details.deployments` names its owner, `details.mcp_server` the server) and
-  is rolled back without touching it. A sidecar whose labels or owner record cannot be read fails
-  the deploy with a retryable `RT_001` instead. A sidecar left behind by a finished deployment (no
-  record, or `stopped` / `failed`) and one without the label are replaced.
+- Deployments do not hold agent names. The same graph — or another graph that shares an agent — can
+  be deployed again while the first deployment is live: each deployment gets its own id, containers,
+  MCP sidecars, sidecar networks, A2A ports and tokens. The group quota counts each deployment's
+  real resources. `409` (`RT_010`) is left for two cases: the same replica launched twice **inside one
+  deployment** (`details.replica`), and a request that names no deployment when several run the agent
+  (direct requests, resuming an old run record). A deployment id is created in the deployment store only if it is
+  not there yet; on a collision the deploy fails with a retryable `STOR_003` and nothing was started —
+  send it again for a new id.
 - `503` (`RT_002`) — an agent never became healthy before the deadline. Marked retryable:
   the containers were rolled back, so a second attempt is safe.
 
@@ -637,16 +634,31 @@ waits, without a limit, for every request still being served, a teardown include
 process is killed before they finish, the deployment is not recorded as `stopped`: after the
 restart it is reattached or shown as `lost`, and tearing it down again removes what is left —
 containers are found by their agent label. A container whose `aaestro.deployment` label names
-another deployment is left alone; one without the label (started before it existed) is still
-removed by name. A container whose labels cannot be read is not removed either: the deployment
-stays `lost` and the next teardown looks again.
+another deployment is left alone; one without the label (started before it existed) is removed
+only if no other live deployment declares that agent. A container whose labels cannot be read is
+not removed either: the deployment stays `lost` and the next teardown looks again. The MCP sidecars
+and the sidecar network belong to the deployment too: a teardown (and a rolled-back start) that
+cannot remove a sidecar or this deployment's sidecar network, cannot list the sidecars, or cannot
+read a sidecar's label (a label-less old sidecar whose owner cannot be checked is not removed) leaves the
+deployment `lost` rather than `stopped`, and tearing it down again looks again. A leftover sidecar
+keeps counting toward the host and group quota until it is removed, even after every replica has
+stopped and while the deployment is `lost`: the launcher reserves its share per (deployment, agent), the
+larger of the limit read at reattach and the declared share. The reservation lives in memory only, so
+after a control plane restart a sidecar left behind by a `lost` deployment is no longer counted (an
+accepted limit). A sidecar from before
+deployment ids (`aaestro-<agent>--mcp-<server>`) is removed, with its network, only if its label
+names this deployment, or it has no label and this deployment is the only live one that declares the
+agent. Failing to remove that old shared network is not counted as a leftover: the next teardown would
+not come back for it.
 
 ### Declared volumes
 
 A volume in a manifest's `spec.runtime.volumes` is not mounted under the name it declares. The
 runtime mounts `aaestro-<agent>.<name>`, so two agents that both declare `work` get two volumes
 (`aaestro-a.work`, `aaestro-b.work`). The `.` cannot appear in an agent name, so agent `a`'s
-`b-work` and agent `a-b`'s `work` never collide. Replicas of one agent share its volume. A
+`b-work` and agent `a-b`'s `work` never collide. Replicas of one agent share its volume, and so do **all deployments** of that agent: the volume is
+named by the agent, not by the deployment, so two live deployments of an agent can write to it at the
+same time. A
 declaration whose combined name exceeds Docker's 255 characters fails validation (`VAL_002`,
 the message names the position, not the name).
 
@@ -692,7 +704,8 @@ container cannot read from `groups/*.yaml` are passed as
 (no declaration, no key; local has no declaration and global is read-only, so neither is passed).
 **The quota is a write check inside agentd, not a disk limit on the volume** — code inside the
 container that writes to the volume directly can exceed it (01 Access Control: a check inside the
-controlled container is not enforcement). To pre-fill the global scope, create the volume
+controlled container is not enforcement). The check runs per container, and volumes are shared by
+name across deployments, so an agent deployed N times can write up to N times the group quota. To pre-fill the global scope, create the volume
 `aaestro.global.artifacts` and copy the files under its `global/` directory, the same way as a
 declared volume (see above).
 The artifact volume names count against Docker's 255-character limit like declared ones: an agent or
@@ -752,7 +765,12 @@ nobody:
 (`VAL_002`) as well, and `aaestro run --run-id` refuses it as a usage error; the value is never echoed. Run records stored before this check are left as they are.
 
 A `degraded` deployment accepts runs — it is `ready` underneath, and requests are routed to the
-replicas that are ready. A node whose agent has no ready replica fails with `RT_009`.
+replicas that are ready. A node whose agent has no ready replica in the run's deployment fails with `GRAPH_002` (`no running container for agent`).
+
+A run is bound to the deployment it was submitted to: the record keeps its `deployment_id`, and every
+node task of the run goes to that deployment's replicas, never to another deployment that runs the
+same agent. A node of a run whose record has no deployment is not sent anywhere and fails with
+`GRAPH_002`, and so does a node of a run whose deployment was torn down.
 
 Refusals: `404` (`NF_001`) when the deployment is unknown or not `ready`; `400` (`VAL_002`)
 when the graph on disk has been edited to a different version than the one deployed —
@@ -766,7 +784,8 @@ with the same id, exactly one wins and the other gets `409`.
 
 ### `GET /v1/runs`, `GET /v1/runs/{run_id}`
 
-The listing takes `?mode=mission|service`. A single run adds two fields once it has finished
+The listing takes `?mode=mission|service`. Each run carries `deployment_id` — the deployment it runs
+on, `null` for a record stored before deployments were recorded. A single run adds two fields once it has finished
 **in this process**: `state` (the final graph state) and `error`. After a control plane
 restart the record survives but that final state does not — durable state lives in the
 checkpointer.
@@ -780,6 +799,12 @@ is how a service run is stopped — there is no kill.
 ### `POST /v1/runs/{run_id}/resume`
 
 Continues a run from where it stopped. What that means differs by mode:
+
+A resume continues on the deployment in the run's record, and a `halted` service run's `:resumed`
+record keeps it. If that deployment was torn down, the resume is accepted and its nodes fail
+(`GRAPH_002`). A record without a deployment (stored before this was recorded) continues on the only
+`ready` deployment of its graph: `409` (`RT_010`, `details.deployments`) if several are ready,
+`409` (`GRAPH_006`) if none is.
 
 - **Service runs** resume from their last iteration, and only from two states. `halted` — the
   state a service graph reaches after too many consecutive failures (`GRAPH_005`) — continues
@@ -1015,6 +1040,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `config.max_turns` | Turn limit, a positive integer. Defaults to 20. |
 | `config.locale` | Promptset locale. |
 
+`?deployment=<id>` is an optional query parameter on both routes: the deployment whose replica takes
+the task. Leave it out when only one deployment runs the agent. When two or more do, the request is
+refused (`RT_010`, below) until it names one. It is a query parameter, not a body field, so the body
+rule below is unchanged.
+
 Any other key — `task_id`, `run_id`, `node_id`, `trace`, `caller`, a model or tool timeout — is
 `400` (`VAL_002`). The agent receives a task whose `run_id` is `direct-<hex>`, whose `task_id` is
 a fresh UUID, with `node_id` `null` (so the promptset's `default` template renders) and no graph in
@@ -1051,7 +1081,8 @@ Refusals:
 | Status | Code | When |
 |---|---|---|
 | `400` | `VAL_002` | The body is malformed or has an unknown key, a `config` value is out of range, or `name` is not a valid agent name. |
-| `404` | `NF_001` | The agent is not deployed here (unknown to the catalog, or not part of any deployment). |
+| `404` | `NF_001` | The agent is not deployed here (unknown to the catalog, or not part of any deployment), or `?deployment=` names a deployment that does not run it. |
+| `409` | `RT_010` | More than one deployment runs the agent and the request names none. `details.deployments` lists them; send `?deployment=<id>` (CLI: `--deployment`). With one deployment the selector is optional. |
 | `503` | `RT_009` | The agent is deployed but no replica is ready (retryable). |
 | `400` | `VAL_001` · `VAL_002` | `invoke` only: the agent's Control API rejected the body (restored from a closed set; the wording is the runtime's, not the agent's). |
 | per [Errors](#errors) | `RT_002` · `NET_*` | `invoke` only: the agent's Control API refused in any other way or could not be reached. A refusal body over 16 KiB is never restored and stays `RT_002`. On `stream` this is the closing `error` event. |
@@ -1324,12 +1355,20 @@ point can cache the refusal like any other answer.
 ```
 
 ```json
-{"agent": "researcher", "version": 42}
+{"agent": "researcher", "deployment_id": "dep-2fc94a0b5f24", "version": 42}
 ```
 
 An enforcement point that must resolve a name before it can ask for a decision — the Memory
 Service turns an alias into a space id through the agent's declarations — first learns who is
-asking. An unknown or revoked identity is `200` with `"agent": null`, cacheable like a denial.
+asking. An unknown or revoked identity is `200` with `"agent": null` and `"deployment_id": null`,
+cacheable like a denial.
+
+`deployment_id` is the deployment that issued the identity. The egress proxy computes the address of
+the agent's MCP sidecar from it, and it seals MCP sessions to it: a session id opened under one
+deployment's identity is refused under another's. An answer without the `deployment_id` key at all is
+an older registry — the proxy then addresses the sidecar by its old name
+(`aaestro-<agent>--mcp-<server>`) and logs it. A `null` for a live agent is refused. **Upgrade the
+control plane (the registry) first**, then the proxy.
 
 ### `POST /v1/access/runs` — enforcement point
 
@@ -1797,12 +1836,16 @@ spec:
         allowed_tools: [navigate, screenshot]
 ```
 
-The runtime starts it before the agent as `aaestro-<agent>--mcp-<server>` and removes it when the
-deployment is torn down or rolled back. The address comes from that name; a sidecar never declares a
-URL.
+The runtime starts it before the agent as `aaestro-<deployment>-<agent>--mcp-<server>` and removes it
+when the deployment is torn down or rolled back. The address comes from that name; a sidecar never
+declares a URL. The deployment id is in the name, so two deployments of one agent each run their own
+sidecar and never touch each other's. The runtime puts the id in each agent container as
+`AAESTRO_DEPLOYMENT_ID` (a reserved `AAESTRO_*` key — a manifest cannot list it), and an agent
+without the proxy builds its sidecar address from it; the proxy takes the id from the registry's
+answer (see [`POST /v1/access/identities`](#post-v1accessidentities--enforcement-point)).
 
-- **A network of its own.** An agent's sidecars sit on an internal network, `aaestro-<agent>--mcp`,
-  never on the agent network. With `runtime.egress_proxy`, the only other container on it is the
+- **A network of its own.** A deployment's sidecars for one agent sit on an internal network,
+  `aaestro-<deployment>-<agent>--mcp`, never on the agent network. With `runtime.egress_proxy`, the only other container on it is the
   proxy: the agent calls `…/mcp/<server>` as it would a remote server, and the proxy decides
   `mcp_tool` for every `tools/call`. Revoking one tool refuses its next call, the server's other tools
   keep working, and nothing restarts. There is no `egress` decision, because a sidecar is not an
@@ -1827,6 +1870,11 @@ URL.
   Without the proxy a sidecar has no way out.
 - **Plain http, private addresses only.** A sidecar carries no credential (`auth` is rejected for
   sidecars), so the proxy calls it over `http`, and only at an address that resolves privately.
+- **Teardown and upgrade.** A teardown removes the deployment's sidecars and network. One it cannot
+  remove, list or read the label of (or the deployment's own network it cannot remove) is left, and the
+  deployment becomes `lost` (a rolled-back start
+  does the same); tear it down again. Sidecars started before deployment ids carry the old names
+  (`aaestro-<agent>--mcp-<server>`); see the [upgrade runbook](runbooks/recovery.md#upgrading-to-per-deployment-names).
 - **Restarts.** Docker restarts a sidecar that exits with an error, up to five times. After a control
   plane restart, reattach brings back a sidecar that is gone or stopped, or that no longer matches
   its start arguments (hardening, networks, mounts), and marks the deployment `lost` if it cannot.
@@ -1972,8 +2020,10 @@ identity, as in `verify`.
 
 ## Operational notes
 
-- **One agent, one deployment.** Two graphs that share an agent cannot be deployed at the
-  same time (`409`, `RT_010`).
+- **An agent can run in several deployments.** Every deployment has its own containers, sidecars,
+  tokens and A2A ports, and a run is bound to the deployment it was submitted to (`deployment_id` in
+  the run record). Only volumes are shared, by agent name. A direct request to an agent that more than
+  one deployment runs has to name one (see [direct requests](#direct-requests)).
 - **Editing is blocked while deployed.** This is deliberate: the containers were built from a
   specific declaration, and letting the file drift would make the deployment unreproducible.
 - **Modifying a live system** means: deploy the new version, then tear the old one down.
@@ -1991,14 +2041,13 @@ identity, as in `verify`.
   start of that replica removes them. A container without the label (started before it existed) is
   not kept; a warning names it, and tearing the deployment down still removes it. A teardown that
   cannot remove such a container leaves the deployment `lost` instead of `stopped`.
-- **A cancelled start still being cleaned up holds its agent.** When a deploy fails or is cut
+- **A cancelled start still being cleaned up keeps its ports.** When a deploy fails or is cut
   while a container is still being created, the engine finishes cleaning that start up in the
   background; until then the container may still appear and its A2A port stays reserved. The
-  rolled-back deployment is recorded `lost` rather than `failed` and keeps holding its agents, so
-  deploying the same agent again is refused (`409`, `RT_010`; `details.settling` names the agents
-  still being cleaned up). Wait for the cleanup to finish, tear that deployment down (it becomes
-  `stopped`; a container the cleanup could not remove is removed by that teardown), then deploy
-  again. A teardown before the cleanup ends leaves it `lost`.
+  rolled-back deployment is recorded `lost` rather than `failed`. A new deployment of the same agent
+  is not blocked — it gets its own names. Wait for the cleanup to finish, then tear the `lost`
+  deployment down (it becomes `stopped`; a container the cleanup could not remove is removed by that
+  teardown). A teardown before the cleanup ends leaves it `lost`.
 
 ## CLI equivalents
 
@@ -2011,7 +2060,7 @@ identity, as in `verify`.
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
-| `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L]` |
+| `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L] [--deployment <id>]` |
 
 These commands take `--control-url` and `--control-token` (or `AAESTRO_CONTROL_TOKEN`).
 `agent-push` reads a directory, skips cache directories such as `__pycache__`, and refuses

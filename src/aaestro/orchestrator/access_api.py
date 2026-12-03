@@ -285,18 +285,21 @@ def mount_access(
 
     @enforcer.post("/v1/access/identities")
     async def identify(body: Annotated[Any, Body()]) -> dict[str, Any]:
-        """자격 → 에이전트. 강제 지점이 대상을 해석하려면 먼저 누구인지 알아야 한다 (메모리 별칭).
+        """자격 → 에이전트와 그것을 세운 배포. 강제 지점이 대상을 해석하려면 누구인지 알아야 한다.
 
         모르는 자격도 에러가 아니라 ``agent: null`` 이다 — 판정과 같은 이유로 캐시할 수 있어야 한다.
         """
         asked = parsed(body, IdentityRequest)
+        agent: str | None = None
+        deployment_id: str | None = None
         try:
-            agent: str | None = registry.identify(asked.credential)
+            found = registry.identity_of(asked.credential)
+            agent, deployment_id = found.agent, found.deployment_id
         except AaestroError as err:
             if err.code != ErrorCode.ACC_001:
                 raise
-            agent = None
-        return {"agent": agent, "version": registry.version()}
+        # 배포 id 는 강제 지점이 그 배포의 사이드카 주소를 계산하는 데 쓴다 (#476)
+        return {"agent": agent, "deployment_id": deployment_id, "version": registry.version()}
 
     feed = APIRouter(route_class=admit_first(_enforcer_or_agent(registry, enforcer_token)))
 

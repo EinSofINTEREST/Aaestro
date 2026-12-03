@@ -48,7 +48,8 @@ CREATE TABLE IF NOT EXISTS runs (
     epoch          INTEGER NOT NULL DEFAULT 0,
     origin_iteration INTEGER NOT NULL DEFAULT -1,
     origin_attempt INTEGER NOT NULL DEFAULT 0,
-    nonce          TEXT NOT NULL DEFAULT ''
+    nonce          TEXT NOT NULL DEFAULT '',
+    deployment_id  TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -67,6 +68,8 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     "origin_attempt": ("INTEGER NOT NULL DEFAULT 0", 0),
     # nonce 없는 옛 기록은 그 run 을 처음 다시 쓰는 소유자가 채운다 (upsert)
     "nonce": ("TEXT NOT NULL DEFAULT ''", ""),
+    # 배포가 run 을 묶지 않던 시절의 run — 재개가 그 그래프의 유일한 READY 배포로 채운다 (#476)
+    "deployment_id": ("TEXT NOT NULL DEFAULT ''", ""),
 }
 """첫 스키마 이후 더해진 컬럼 — 이름 → (선언, 그 기본값). `_migrate` 가 옛 DB 에 선언을 채우고,
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
@@ -145,6 +148,9 @@ class RunRecord:
     않게 한다. 한 번 정해지면 바뀌지 않는다: 갱신은 빈 값 (옛 기록) 만 채운다 — 소유자만 갱신할
     수 있으므로 claim · reopen 을 이긴 쪽 하나가 채운다. 재개는 기록의 값을 읽어 죽은 소유자와 같은
     id 를 낸다."""
+    deployment_id: str = ""
+    """run 의 노드 태스크가 가는 배포 (#476) — 같은 그래프를 여러 배포가 띄워도 run 은 자기 배포의
+    레플리카로만 간다. ``nonce`` 와 같이 빈 값 (옛 기록) 만 채우고 그 뒤로는 바뀌지 않는다."""
 
     def __post_init__(self) -> None:
         # 스냅샷은 권한 판정의 근거다 — 넘겨준 dict 나 읽어 간 값을 바꿔 run space 가 늘면 안 된다
@@ -297,6 +303,8 @@ class InMemoryRunStore:
                 "lease_until": lease_until,
                 "epoch": existing.epoch if existing is not None else record.epoch,
                 "nonce": (existing.nonce if existing is not None else "") or record.nonce,
+                "deployment_id": (existing.deployment_id if existing is not None else "")
+                or record.deployment_id,
                 "updated_at": _now(),
             }
         )
@@ -430,8 +438,9 @@ class SqliteRunStore:
                 INSERT INTO runs (run_id, graph, mode, status, iteration,
                                   failure_streak, drain, updated_at, model_overrides,
                                   memory_spaces, agents, transitions, owner, lease_until,
-                                  epoch, origin_iteration, origin_attempt, nonce)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                                  epoch, origin_iteration, origin_attempt, nonce,
+                                  deployment_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     -- 오른쪽은 갱신 전 행을 읽는다 — status 가 바뀐 갱신만 센다
                     transitions = runs.transitions + (runs.status <> excluded.status),
@@ -443,6 +452,9 @@ class SqliteRunStore:
                     origin_attempt = excluded.origin_attempt,
                     -- nonce 는 처음 정해진 뒤 바뀌지 않는다 — 옛 기록 (빈 값) 만 채운다
                     nonce = CASE WHEN runs.nonce = '' THEN excluded.nonce ELSE runs.nonce END,
+                    -- 배포도 nonce 와 같다 — 핸들만 아는 갱신 (빈 값) 이 지우지 않는다 (#476)
+                    deployment_id = CASE WHEN runs.deployment_id = ''
+                        THEN excluded.deployment_id ELSE runs.deployment_id END,
                     -- 구동 프로세스의 갱신이 다른 프로세스의 drain 요청을
                     -- 덮어쓰면 그 요청은 영원히 전달되지 않는다
                     drain = MAX(runs.drain, excluded.drain),
@@ -479,8 +491,9 @@ class SqliteRunStore:
                 INSERT INTO runs (run_id, graph, mode, status, iteration,
                                   failure_streak, drain, updated_at, model_overrides,
                                   memory_spaces, agents, transitions, owner, lease_until,
-                                  epoch, origin_iteration, origin_attempt, nonce)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?)
+                                  epoch, origin_iteration, origin_attempt, nonce,
+                                  deployment_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO NOTHING
                 """,
                     _row(record),
@@ -635,6 +648,7 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
         record.origin_iteration,
         record.origin_attempt,
         record.nonce,
+        record.deployment_id,
     )
 
 
@@ -688,6 +702,7 @@ def _record(row: sqlite3.Row) -> RunRecord:
         origin_iteration=_expect(column("origin_iteration"), int),
         origin_attempt=_expect(column("origin_attempt"), int),
         nonce=_expect(column("nonce"), str),
+        deployment_id=_expect(column("deployment_id"), str),
     )
 
 

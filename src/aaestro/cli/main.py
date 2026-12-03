@@ -1051,7 +1051,9 @@ def cmd_agent_invoke(args: argparse.Namespace) -> int:
         if value is not None
     }
     try:
-        result = _control_client(args).invoke_agent(args.agent, args.input, config=config)
+        result = _control_client(args).invoke_agent(
+            args.agent, args.input, config=config, deployment=args.deployment
+        )
     except AaestroError as err:
         return _report_control_failure(err, as_json=args.json)
 
@@ -1254,6 +1256,11 @@ def build_parser() -> argparse.ArgumentParser:
     invoke.add_argument("--timeout-s", type=task_timeout_s, default=None, dest="timeout_s")
     invoke.add_argument("--max-turns", type=positive_int, default=None, dest="max_turns")
     invoke.add_argument("--locale", default=None)
+    invoke.add_argument(
+        "--deployment",
+        default=None,
+        help="the deployment to send it to — required when several deployments run the agent",
+    )
     invoke.set_defaults(handler=cmd_agent_invoke)
 
     for command in (push, bake, invoke):

@@ -22,7 +22,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 import structlog
@@ -160,6 +160,20 @@ def _agent(body: dict[str, Any]) -> str | None:
     return agent
 
 
+DEPLOYMENT_UNREPORTED: Final = "\x00unreported"
+"""응답에 ``deployment_id`` 키 자체가 없다 (옛 레지스트리) — 키는 있는데 null 인 것과 다르다."""
+
+
+def _deployment(body: dict[str, Any]) -> str | None:
+    # 키가 없는 것 (옛 레지스트리 — 호환 경로) 과 null (배포를 모른다 — 거절) 을 가른다
+    if "deployment_id" not in body:
+        return DEPLOYMENT_UNREPORTED
+    deployment = body["deployment_id"]
+    if not (deployment is None or isinstance(deployment, str)):
+        raise _MalformedAnswerError("deployment_id")
+    return deployment
+
+
 def _answer(body: dict[str, Any]) -> tuple[tuple[Any, bool, str], int, float | None]:
     """결정 응답의 형태를 확인한다 — 어긋나면 ``_MalformedAnswerError``."""
     decided_by = _need(body, "decided_by")
@@ -221,20 +235,33 @@ class AccessClient:
 
     async def identify(self, credential: str) -> tuple[str | None, DecisionSource]:
         """The agent behind a credential — ``None`` if unknown, revoked, or undecidable."""
+        agent, _, source = await self.identify_deployment(credential)
+        return agent, source
+
+    async def identify_deployment(
+        self, credential: str
+    ) -> tuple[str | None, str | None, DecisionSource]:
+        """The agent and the deployment behind a credential (#476).
+
+        응답에 ``deployment_id`` 키가 없으면 (옛 레지스트리) ``DEPLOYMENT_UNREPORTED`` 이고,
+        키가 null 이면 ``None`` 이다 — 사이드카 주소처럼 배포 id 가 필요한 쪽은 ``None`` 을
+        거절하고 ``DEPLOYMENT_UNREPORTED`` 만 옛 이름으로 보낸다.
+        """
         key = _hash(credential)
 
         async def fetch() -> tuple[Any, int, float | None]:
             body = await self._post("/v1/access/identities", {"credential": credential})
-            return _agent(body), _version(body), None
+            return (_agent(body), _deployment(body)), _version(body), None
 
-        agent, source = await self._cached(
+        found, source = await self._cached(
             (self._identities, self._identities_denied),
             key,
             fetch,
             limit=MAX_CACHED_IDENTITIES,
-            allowed=lambda value: value is not None,
+            allowed=lambda value: value[0] is not None,
         )
-        return agent, source
+        agent, deployment = found if found is not None else (None, None)
+        return agent, deployment, source
 
     async def decide(
         self, credential: str, kind: ResourceKind, target: str, mode: Mode | None = None

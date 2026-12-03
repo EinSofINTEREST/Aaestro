@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import subprocess
 import sys
 import time
@@ -30,7 +29,6 @@ METRICS_PORT = 19702
 NETWORK = "aaestro-e2e-net"
 GRAPH = "research-pipeline"
 AGENTS = ("planner", "researcher", "writer")
-CONTAINER_NAME = re.compile(rf"aaestro-({'|'.join(AGENTS)})-\d+")
 DEADLINE_S = 120.0
 # 레지스트리 모드 plane 과 Memory Service 가 공유하는 강제 지점 자격 (e2e 고정 값)
 ENFORCER_TOKEN = "e2e-enforcer-token"  # noqa: S105
@@ -159,23 +157,73 @@ def api(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int
     try:
         with urllib.request.urlopen(request, timeout=DEADLINE_S) as response:  # noqa: S310
             raw = response.read()
-            return response.status, (json.loads(raw) if raw else None)  # 204 는 본문이 없다
+            payload = json.loads(raw) if raw else None  # 204 는 본문이 없다
+            if method == "POST" and path == "/v1/deployments" and payload:
+                KNOWN_DEPLOYMENTS.add(payload["deployment_id"])
+                CREATED_DEPLOYMENTS.add(payload["deployment_id"])
+            return response.status, payload
     except urllib.error.HTTPError as err:
         return err.code, json.loads(err.read() or b"null")
 
 
-def deployed_containers() -> dict[str, str]:
-    """이 그래프의 에이전트 자리(`aaestro-{agent}-{replica}`)에 서 있는 컨테이너 — 이름 → 상태.
+# 이 테스트 프로세스의 control plane 이 아는 배포 — 같은 daemon 을 다른 세션도 쓰므로 컨테이너는
+# 이름이 아니라 이 배포들의 라벨로만 좁힌다 (#476). 응답으로 받은 id 와 목록 API 로 채운다
+KNOWN_DEPLOYMENTS: set[str] = set()
+# 이 세션이 `POST /v1/deployments` 로 만든 배포만 — 지우는 정리는 이것만 쓴다. 목록 API 의 id 는
+# 같은 포트에 답한 다른 세션의 plane 것일 수 있다
+CREATED_DEPLOYMENTS: set[str] = set()
 
-    compose 의 `aaestro-e2e-*` 와 다른 테스트가 남긴 `aaestro-echo-*` 는 제외한다.
+
+def known_deployments() -> set[str]:
+    try:
+        status, listed = api("GET", "/v1/deployments")
+    except Exception:  # noqa: BLE001 — plane 이 내려간 뒤 (정리) 에는 기억한 id 만 쓴다
+        return KNOWN_DEPLOYMENTS
+    if status == 200:
+        KNOWN_DEPLOYMENTS.update(item["deployment_id"] for item in listed["items"])
+    return KNOWN_DEPLOYMENTS
+
+
+def _ps(*filters: str) -> list[tuple[str, str, str]]:
+    """(이름, 상태, 배포 id) — 에이전트 레플리카 컨테이너만 (사이드카는 뺀다)."""
+    fmt = '{{.Names}}\t{{.Status}}\t{{.Label "aaestro.deployment"}}\t{{.Label "aaestro.role"}}'
+    args = ["ps", "-a", "--format", fmt, "--filter", "label=aaestro.agent"]
+    for item in filters:
+        args += ["--filter", item]
+    # docker() 가 끝의 탭을 깎으므로 빈 라벨은 필드가 모자란 줄로 온다
+    rows = [(line.split("\t") + ["", ""])[:4] for line in docker(*args).splitlines()]
+    return [(name, status, dep) for name, status, dep, role in rows if role != "mcp-sidecar"]
+
+
+def deployed_containers() -> dict[str, str]:
+    """이 control plane 의 배포가 띄운 에이전트 컨테이너 — 이름 → 상태.
+
+    다른 배포 · 다른 세션의 컨테이너와 compose 의 `aaestro-e2e-*` 는 포함하지 않는다.
     """
-    out = docker("ps", "-a", "--format", "{{.Names}}\t{{.Status}}", "--filter", "name=^aaestro-")
-    return {
-        name: status
-        for line in out.splitlines()
-        for name, status in [line.split("\t", 1)]
-        if CONTAINER_NAME.fullmatch(name)
-    }
+    known = known_deployments()
+    return {name: status for name, status, dep in _ps() if dep in known}
+
+
+def agent_containers(
+    agent: str, *, deployment: str | None = None, running: bool = False
+) -> list[str]:
+    """에이전트의 컨테이너 이름들 — 배포를 주면 그 배포로, 아니면 이 plane 의 배포들로 좁힌다."""
+    wanted = {deployment} if deployment else known_deployments()
+    filters = [f"label=aaestro.agent={agent}", *(["status=running"] if running else [])]
+    return [name for name, _, dep in _ps(*filters) if dep in wanted]
+
+
+def agent_container(agent: str, replica: int = 0, *, deployment: str | None = None) -> str:
+    """실행 중인 에이전트 레플리카의 컨테이너 이름 — 하나여야 한다."""
+    wanted = {deployment} if deployment else known_deployments()
+    filters = [
+        f"label=aaestro.agent={agent}",
+        f"label=aaestro.replica={replica}",
+        "status=running",
+    ]
+    names = [name for name, _, dep in _ps(*filters) if dep in wanted]
+    assert len(names) == 1, f"{agent}-{replica}: expected one running container, found {names}"
+    return names[0]
 
 
 @pytest.fixture(scope="module")

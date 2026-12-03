@@ -20,6 +20,7 @@ from tests.e2e.conftest import (
     GRAPH,
     NETWORK,
     REPO_ROOT,
+    agent_container,
     api,
     deployed_containers,
     plane_healthy,
@@ -31,16 +32,13 @@ from tests.e2e.conftest import (
 from tests.e2e.test_a2a_access import run_in
 from tests.e2e.test_egress import (
     CARD,
-    DIRECT_SIDECAR,
-    PLANNER,
-    RESEARCHER,
-    SIDECAR,
     SIDECAR_IMAGE,
-    SIDECAR_NET,
     McpSession,
     build_sidecar_image,
+    direct_sidecar,
     networks_of,
     remove_sidecars,
+    sidecar_names,
     succeeded,
 )
 from tests.e2e.test_stack import docker, requires_docker
@@ -85,25 +83,27 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
 def test_without_the_proxy_only_the_owner_joins_its_sidecar_network(plane):
     status, record = api("POST", "/v1/deployments", {"graph": GRAPH})
     assert status == 201, record
+    researcher, planner = agent_container("researcher"), agent_container("planner")
+    sidecar, sidecar_net = sidecar_names(record["deployment_id"])
 
-    assert networks_of(SIDECAR) == {SIDECAR_NET}
-    assert docker("network", "inspect", "-f", "{{.Internal}}", SIDECAR_NET) == "true"
-    assert networks_of(RESEARCHER) == {NETWORK, SIDECAR_NET}
-    assert networks_of(PLANNER) == {NETWORK}
+    assert networks_of(sidecar) == {sidecar_net}
+    assert docker("network", "inspect", "-f", "{{.Internal}}", sidecar_net) == "true"
+    assert networks_of(researcher) == {NETWORK, sidecar_net}
+    assert networks_of(planner) == {NETWORK}
     # 소유 에이전트만 닿는다 — 같은 그래프의 다른 에이전트는 이름조차 풀지 못한다
-    assert run_in(RESEARCHER, DIRECT_SIDECAR) == "REACHED"
-    assert run_in(PLANNER, DIRECT_SIDECAR).startswith("BLOCKED")
+    assert run_in(researcher, direct_sidecar(sidecar)) == "REACHED"
+    assert run_in(planner, direct_sidecar(sidecar)).startswith("BLOCKED")
 
-    advertised = json.loads(run_in(RESEARCHER, CARD))
+    advertised = json.loads(run_in(researcher, CARD))
     assert {"mcp__tools__echo", "mcp__tools__add"} <= set(advertised), advertised
-    session = McpSession(RESEARCHER, "tools")
+    session = McpSession(researcher, "tools")
     assert succeeded(session.call("add", {"a": 20, "b": 22}), "42")
     session.close()
 
     status, stopped = api("DELETE", f"/v1/deployments/{record['deployment_id']}")
     assert status == 200, stopped
-    assert docker("ps", "-aq", "--filter", f"name=^{SIDECAR}$") == ""
-    assert docker("network", "ls", "-q", "--filter", f"name=^{SIDECAR_NET}$") == ""
+    assert docker("ps", "-aq", "--filter", f"name=^{sidecar}$") == ""
+    assert docker("network", "ls", "-q", "--filter", f"name=^{sidecar_net}$") == ""
 
 
 # 컨테이너 안에서 자기 Control API 를 부르고 **곧바로** health 를 읽는다 — 배포된 에이전트의 포트는
@@ -135,14 +135,16 @@ def test_a_session_that_cannot_reconnect_makes_the_agent_unhealthy_and_restarted
     """재연결을 소진한 필수 MCP 세션을 가진 에이전트가 Ready 로 남으면 안 된다 (#311)."""
     status, record = api("POST", "/v1/deployments", {"graph": GRAPH})
     assert status == 201, record
-    assert run_in(RESEARCHER, HEALTH) == "healthy"
-    before = container_id(RESEARCHER)
+    researcher = agent_container("researcher")
+    sidecar, _ = sidecar_names(record["deployment_id"])
+    assert run_in(researcher, HEALTH) == "healthy"
+    before = container_id(researcher)
 
-    docker("stop", SIDECAR)
+    docker("stop", sidecar)
     # 대역 모델이 사이드카 도구를 부르게 한다 — 세션은 도구 호출에서 단절을 알아채고
     # 재연결을 시도한다
     outcome, health = run_in(
-        RESEARCHER,
+        researcher,
         INVOKE_THEN_HEALTH,
         "e2e-mcp-down",
         'use tool mcp__tools__echo with {"text": "hi"}',
@@ -152,7 +154,7 @@ def test_a_session_that_cannot_reconnect_makes_the_agent_unhealthy_and_restarted
     assert health == "unhealthy"
     # runtime 의 health 루프가 Unhealthy 를 보고 컨테이너를 바꾼다 (02 Lifecycle 6)
     until(
-        lambda: container_id(RESEARCHER) not in ("", before),
+        lambda: container_id(researcher) not in ("", before),
         what="the unhealthy agent replaced by the runtime",
         timeout_s=90,
     )

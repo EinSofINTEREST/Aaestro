@@ -15,6 +15,7 @@ import urllib.request
 import pytest
 import yaml
 
+from aaestro.runtime.spec import container_name
 from tests.e2e.conftest import (
     AGENTS,
     GRAPH,
@@ -44,7 +45,7 @@ def test_deploy_reattach_and_teardown(plane):
     assert all(a["image"] == "aaestro/agent-base:0.1.0" for a in record["agents"])
 
     containers = deployed_containers()
-    assert sorted(containers) == [f"aaestro-{a}-0" for a in sorted(AGENTS)]
+    assert sorted(containers) == sorted(container_name(record["deployment_id"], a) for a in AGENTS)
     # Ready 는 runtime 의 health 판정을 지난 뒤여야 한다 — 지금 바로 healthy 여야 맞다
     for agent in record["agents"]:
         health = fetch(f"http://127.0.0.1:{agent['control_port']}/v1/health")
@@ -55,7 +56,7 @@ def test_deploy_reattach_and_teardown(plane):
         line.split("=", 1)
         for line in docker(
             "inspect",
-            "aaestro-researcher-0",
+            container_name(record["deployment_id"], "researcher"),
             "--format",
             "{{range .Config.Env}}{{println .}}{{end}}",
         ).splitlines()
@@ -63,12 +64,15 @@ def test_deploy_reattach_and_teardown(plane):
     )
     assert env["AAESTRO_A2A_EDGES"] == "researcher>planner"
     planner_port = next(a["a2a_port"] for a in record["agents"] if a["name"] == "planner")
-    assert env["AAESTRO_A2A_PEERS"] == f"planner=aaestro-planner-0:{planner_port}"
+    assert (
+        env["AAESTRO_A2A_PEERS"]
+        == f"planner={container_name(record['deployment_id'], 'planner')}:{planner_port}"
+    )
     assert env["ANTHROPIC_BASE_URL"] == "http://fake-provider:8000"
     assert "SEARCH_API_KEY" in env and "ANTHROPIC_API_KEY" in env
     mounts = docker(
         "inspect",
-        "aaestro-researcher-0",
+        container_name(record["deployment_id"], "researcher"),
         "--format",
         "{{range .Mounts}}{{.Destination}}:{{.RW}} {{end}}",
     )
@@ -150,7 +154,7 @@ def test_deploy_reattach_and_teardown(plane):
     # --- 감시/재시작: 죽은 컨테이너를 launcher 가 다시 세우고 기록이 그것을 따라간다
     #     (02 Lifecycle 6 — #213/#215 가 launcher 에 넣은 경로가 이 배포에서 실제로 돈다)
     old_writer = next(a for a in again["agents"] if a["name"] == "writer")
-    docker("kill", "aaestro-writer-0")
+    docker("kill", container_name(record["deployment_id"], "writer"))
 
     def replaced() -> dict | None:
         status, current = api("GET", f"/v1/deployments/{record['deployment_id']}")
@@ -165,7 +169,7 @@ def test_deploy_reattach_and_teardown(plane):
 
     new_writer = until(replaced, what="writer restarted after being killed")
     assert new_writer["container_id"] != old_writer["container_id"]
-    assert deployed_containers()["aaestro-writer-0"].startswith("Up")
+    assert deployed_containers()[container_name(record["deployment_id"], "writer")].startswith("Up")
 
     # --- 해체: 컨테이너가 남지 않고 기록은 남는다
     status, stopped = api("DELETE", f"/v1/deployments/{record['deployment_id']}")
@@ -226,7 +230,7 @@ def test_a_graph_made_in_the_ui_can_be_deployed_run_and_destroyed(plane):
         assert deployment["status"] == "ready", deployment
         assert [a["state"] for a in deployment["agents"]] == ["ready"], deployment
         assert [a["name"] for a in deployment["agents"]] == ["planner"]
-        assert sorted(deployed_containers()) == ["aaestro-planner-0"]
+        assert sorted(deployed_containers()) == [container_name(deployment_id, "planner")]
 
         # --- 그 배포에 run 을 낸다
         status, submitted = api(
@@ -275,7 +279,7 @@ def test_token_mode_deployment_injects_the_shared_key_and_opt_in(token_plane):
         line.split("=", 1)
         for line in docker(
             "inspect",
-            "aaestro-researcher-0",
+            container_name(record["deployment_id"], "researcher"),
             "--format",
             "{{range .Config.Env}}{{println .}}{{end}}",
         ).splitlines()

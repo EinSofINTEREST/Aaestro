@@ -55,7 +55,7 @@ fail the task — each one goes back to the model as an error result — so this
 
 ### AgentDown
 
-`aaestro_agent_health == 0` for 3 minutes. The gauge is per replica (`agent`, `replica` labels), so one unhealthy replica fires even when its siblings are healthy.
+`aaestro_agent_health == 0` for 3 minutes. The gauge is per replica (`agent`, `replica`, `deployment` labels), so one unhealthy replica fires even when its siblings are healthy. Replica numbers restart at 0 in every deployment of the same agent; `deployment` tells them apart.
 
 1. `aaestro agent inspect <agent>` — compare the manifest against what actually loaded.
 2. A failed `initialize()` keeps the container from reaching Ready. The usual causes are
@@ -111,7 +111,7 @@ sidecar only degrades the agent and triggers neither.
    reconnect attempts are exhausted the health component `mcp:<server>` is `unhealthy` (an
    `optional: true` server is reported `degraded` with `optional server unavailable` instead, so the
    agent is not restarted for it).
-3. Fix the cause (`docker logs <container>`), then redeploy the agent — the sidecar is replaced.
+3. Fix the cause (`docker logs <container>`), then tear the deployment down and deploy it again — sidecars are per deployment, so the new deployment starts its own (the container's `aaestro.deployment` label tells which deployment owns it).
 
 ### AgentFailed
 

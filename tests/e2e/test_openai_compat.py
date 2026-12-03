@@ -22,6 +22,7 @@ import yaml
 
 from tests.e2e.conftest import (
     REPO_ROOT,
+    agent_container,
     api,
     deployed_containers,
     plane_healthy,
@@ -37,7 +38,6 @@ from tests.e2e.test_egress import (
     PROXY,
     PROXY_KEY,
     PROXY_PROVIDER_PORT,
-    RESEARCHER,
     agents_network,
     build_proxy_image,
     container_env,
@@ -155,9 +155,10 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
 def test_openai_compat_agent_round_trips_a_tool_call_through_the_proxy(plane):
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
+    researcher = agent_container("researcher")
 
     # --- 에이전트 컨테이너: 주소는 프록시, 키 자리는 신원 — 실 키는 없다
-    env = container_env(RESEARCHER)
+    env = container_env(researcher)
     identity = env["AAESTRO_ACCESS_CREDENTIAL"]
     assert env["OPENAI_COMPAT_BASE_URL"] == "http://aaestro-egress:8081/openai-compat"
     assert env["OPENAI_COMPAT_API_KEY"] == identity
@@ -166,7 +167,7 @@ def test_openai_compat_agent_round_trips_a_tool_call_through_the_proxy(plane):
     # --- 도구 호출 왕복: 대역이 memory_search 를 부르게 하고, 그 결과를 받아 끝낸다
     before = len(provider_chats())
     outcome = run_in(
-        RESEARCHER, INVOKE, "e2e-openai-compat", 'use tool memory_search with {"query": "e2e"}'
+        researcher, INVOKE, "e2e-openai-compat", 'use tool memory_search with {"query": "e2e"}'
     )
     assert outcome == "completed", (outcome, getattr(run_in, "last_stderr", ""))
 
@@ -181,4 +182,4 @@ def test_openai_compat_agent_round_trips_a_tool_call_through_the_proxy(plane):
     assert identity not in json.dumps(provider_chats()), "에이전트 신원이 provider 로 새어 나갔다"
 
     # --- 같은 신원이라도 선언 밖 경로는 프록시가 막는다
-    assert run_in(RESEARCHER, FORBIDDEN_PATH) == "403 ACC_001"
+    assert run_in(researcher, FORBIDDEN_PATH) == "403 ACC_001"

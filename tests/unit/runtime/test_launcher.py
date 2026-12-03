@@ -21,6 +21,7 @@ from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
 from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import container_name
+from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
 from tests.fixtures.waiting import until
 
@@ -40,7 +41,7 @@ def launcher(client: FakeDockerClient | None = None) -> AgentLauncher:
 async def test_injected_and_carried_tokens_match():
     """발급처와 사용처가 어긋나면 컨테이너는 떴는데 호출이 전부 막힌다."""
     client = FakeDockerClient()
-    launched = await launcher(client).start(manifest())
+    launched = await launcher(client).start(manifest(), deployment=TEST_DEPLOYMENT)
 
     injected = client.created[0]["environment"][AGENT_TOKEN_ENV]
 
@@ -50,7 +51,9 @@ async def test_injected_and_carried_tokens_match():
 async def test_declared_secrets_survive_launch():
     client = FakeDockerClient()
 
-    await launcher(client).start(manifest(), secrets={"ANTHROPIC_API_KEY": "sk-x"})
+    await launcher(client).start(
+        manifest(), secrets={"ANTHROPIC_API_KEY": "sk-x"}, deployment=TEST_DEPLOYMENT
+    )
 
     assert client.created[0]["environment"]["ANTHROPIC_API_KEY"] == "sk-x"
 
@@ -59,7 +62,7 @@ async def test_client_points_at_the_mapped_port():
     """runtime 이 할당한 포트로 붙어야 한다 — 하드코딩하면 replica 가 깨진다."""
     client = FakeDockerClient(host_port=51000)
 
-    launched = await launcher(client).start(manifest())
+    launched = await launcher(client).start(manifest(), deployment=TEST_DEPLOYMENT)
 
     assert "51000" in launched.client._base_url
 
@@ -67,11 +70,12 @@ async def test_client_points_at_the_mapped_port():
 async def test_each_agent_gets_its_own_token():
     """한 에이전트의 토큰으로 다른 에이전트를 열 수 없어야 한다."""
     launch = launcher()
-    first = await launch.start(manifest())
+    first = await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
     second = await launch.start(
         manifest().model_copy(
             update={"metadata": manifest().metadata.model_copy(update={"name": "other"})}
-        )
+        ),
+        deployment=TEST_DEPLOYMENT,
     )
 
     assert first.client._token != second.client._token
@@ -80,25 +84,25 @@ async def test_each_agent_gets_its_own_token():
 async def test_stop_forgets_the_token():
     """죽은 에이전트의 토큰을 들고 있지 않는다."""
     launch = launcher()
-    await launch.start(manifest())
+    await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
-    await launch.stop("echo")
+    await launch.stop("echo", deployment=TEST_DEPLOYMENT)
 
-    assert launch.issuer.known("echo") is None
+    assert launch.issuer.known(TEST_DEPLOYMENT, "echo") is None
     assert launch.launched == {}
 
 
 async def test_stop_unknown_agent_is_a_noop():
     launch = launcher()
 
-    await launch.stop("never-started")
+    await launch.stop("never-started", deployment=TEST_DEPLOYMENT)
 
     assert launch.launched == {}
 
 
 async def test_stop_all_clears_every_agent():
     launch = launcher()
-    await launch.start(manifest())
+    await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     await launch.stop_all()
 
@@ -108,7 +112,7 @@ async def test_stop_all_clears_every_agent():
 async def test_clients_mapping_feeds_the_node_runtime():
     """ControlNodeRuntime 이 이 매핑을 그대로 받는다."""
     launch = launcher()
-    await launch.start(manifest())
+    await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     clients = launch.clients()
 
@@ -118,9 +122,9 @@ async def test_clients_mapping_feeds_the_node_runtime():
 async def test_stopped_container_is_removed():
     client = FakeDockerClient()
     launch = launcher(client)
-    launched = await launch.start(manifest())
+    launched = await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
-    await launch.stop("echo")
+    await launch.stop("echo", deployment=TEST_DEPLOYMENT)
 
     assert launched.handle.container_id in client.removed
 
@@ -129,7 +133,7 @@ async def test_stopped_container_is_removed():
 async def test_replica_index_reaches_the_container_name(replica):
     client = FakeDockerClient()
 
-    await launcher(client).start(manifest(), replica=replica)
+    await launcher(client).start(manifest(), replica=replica, deployment=TEST_DEPLOYMENT)
 
     assert client.created[0]["name"].endswith(str(replica))
 
@@ -141,14 +145,38 @@ async def test_launching_the_same_replica_twice_is_rejected():
     """덮어쓰면 첫 컨테이너가 미아가 된다 — **같은 레플리카**일 때만이다."""
     client = FakeDockerClient()
     launch = launcher(client)
-    await launch.start(manifest())
+    await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     with pytest.raises(AaestroError) as exc_info:
-        await launch.start(manifest(), replica=0)
+        await launch.start(manifest(), replica=0, deployment=TEST_DEPLOYMENT)
 
     assert exc_info.value.code == ErrorCode.RT_010
     # 거부는 기동 전에 — 컨테이너를 만들어놓고 버리면 안 된다
     assert len(client.created) == 1
+
+
+async def test_route_without_a_selector_skips_a_deployment_with_only_stopped_replicas():
+    """제거에 실패해 STOPPED 로 남은 레플리카만 가진 배포는 후보가 아니다 — 받을 수 있는 배포가
+    하나면 선택자 없이 그리로 간다 (#476)."""
+    agents = launcher(FakeDockerClient())
+    await agents.start(manifest(), deployment="dep-aaaaaaaaaaaa")
+    live = await agents.start(manifest(), deployment="dep-bbbbbbbbbbbb")
+    await agents.release("echo", deployment="dep-aaaaaaaaaaaa", replica=0)
+
+    assert agents.route("echo") is live.client
+    await agents.stop_all()
+
+
+async def test_route_without_a_selector_refuses_two_live_deployments():
+    agents = launcher(FakeDockerClient())
+    await agents.start(manifest(), deployment="dep-aaaaaaaaaaaa")
+    await agents.start(manifest(), deployment="dep-bbbbbbbbbbbb")
+
+    with pytest.raises(AaestroError) as caught:
+        agents.route("echo")
+
+    assert caught.value.code == ErrorCode.RT_010
+    await agents.stop_all()
 
 
 async def test_failed_stop_keeps_the_handle_for_retry():
@@ -159,7 +187,7 @@ async def test_failed_stop_keeps_the_handle_for_retry():
     """
     client = FakeDockerClient()
     launch = launcher(client)
-    launched = await launch.start(manifest())
+    launched = await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     async def failing_aclose() -> None:
         raise RuntimeError("connection pool busy")
@@ -167,29 +195,29 @@ async def test_failed_stop_keeps_the_handle_for_retry():
     launched.client.aclose = failing_aclose  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError):
-        await launch.stop("echo")
+        await launch.stop("echo", deployment=TEST_DEPLOYMENT)
 
     # 내부 키가 아니라 동작으로 본다: 핸들이 남아야 다시 정리할 수 있다
     assert launch.replicas_of("echo")
-    assert launch.issuer.known("echo")
+    assert launch.issuer.known(TEST_DEPLOYMENT, "echo")
 
 
 async def test_successful_stop_forgets_the_token():
     client = FakeDockerClient()
     launch = launcher(client)
-    await launch.start(manifest())
+    await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
-    await launch.stop("echo")
+    await launch.stop("echo", deployment=TEST_DEPLOYMENT)
 
     assert not launch.replicas_of("echo")
-    assert not launch.issuer.known("echo")
+    assert not launch.issuer.known(TEST_DEPLOYMENT, "echo")
 
 
 async def test_stop_all_cleans_every_agent_before_reporting_failure():
     """하나가 실패해도 나머지를 정리해야 한다 — docstring 이 약속한 동작이다."""
     client = FakeDockerClient()
     launch = launcher(client)
-    broken = await launch.start(manifest())
+    broken = await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     async def failing_aclose() -> None:
         raise RuntimeError("connection pool busy")
@@ -199,7 +227,8 @@ async def test_stop_all_cleans_every_agent_before_reporting_failure():
     healthy = await launch.start(
         manifest().model_copy(
             update={"metadata": manifest().metadata.model_copy(update={"name": "other"})}
-        )
+        ),
+        deployment=TEST_DEPLOYMENT,
     )
 
     with pytest.raises(AaestroError) as exc_info:
@@ -223,7 +252,9 @@ async def test_memory_endpoint_reaches_the_container():
     client = FakeDockerClient()
 
     await launcher(client).start(
-        manifest(), memory=MemoryEndpoint(url="http://memory:8080", token="opaque")
+        manifest(),
+        memory=MemoryEndpoint(url="http://memory:8080", token="opaque"),
+        deployment=TEST_DEPLOYMENT,
     )
 
     env = client.created[0]["environment"]
@@ -237,7 +268,7 @@ async def test_no_memory_endpoint_leaves_the_environment_alone():
 
     client = FakeDockerClient()
 
-    await launcher(client).start(manifest())
+    await launcher(client).start(manifest(), deployment=TEST_DEPLOYMENT)
 
     env = client.created[0]["environment"]
     assert MEMORY_URL_ENV not in env
@@ -251,7 +282,9 @@ async def test_storage_credentials_never_reach_the_container():
     client = FakeDockerClient()
 
     await launcher(client).start(
-        manifest(), memory=MemoryEndpoint(url="http://memory:8080", token="opaque")
+        manifest(),
+        memory=MemoryEndpoint(url="http://memory:8080", token="opaque"),
+        deployment=TEST_DEPLOYMENT,
     )
 
     env = client.created[0]["environment"]
@@ -304,24 +337,24 @@ async def test_a_replica_past_the_group_quota_is_refused_before_its_container():
     """배포 검증은 선언을 센다 — 실제로 떠 있는 레플리카를 더하면 넘는 기동은 RT_006 이다."""
     client = FakeDockerClient()
     agents, _ = quota_launcher(client, max_agents=1)
-    await agents.start(grouped())
+    await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
 
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(grouped(), replica=1)
+        await agents.start(grouped(), replica=1, deployment=TEST_DEPLOYMENT)
 
     assert excinfo.value.code == ErrorCode.RT_006
     assert len(client.created) == 1, "거부한 레플리카의 컨테이너가 만들어졌다"
-    assert ("worker", 1) not in agents.launched
+    assert (TEST_DEPLOYMENT, "worker", 1) not in agents.launched
     await agents.stop_all()
 
 
 async def test_a_stopped_replica_frees_its_share_of_the_quota():
     client = FakeDockerClient()
     agents, _ = quota_launcher(client, cpu="1.0")
-    await agents.start(grouped())
-    await agents.stop("worker")
+    await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)
 
-    await agents.start(grouped())
+    await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
 
     assert len(client.created) == 2
     await agents.stop_all()
@@ -330,23 +363,23 @@ async def test_a_stopped_replica_frees_its_share_of_the_quota():
 async def test_a_replica_whose_container_is_gone_holds_no_quota():
     """교체가 옛 컨테이너를 지우고 넘어지면 레플리카는 자리에 남지만 자원은 쥐지 않는다."""
     agents, _ = quota_launcher(cpu="1.0")
-    first = await agents.start(grouped())
+    first = await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
     first.stopped = True
 
-    await agents.start(grouped("second"))
+    await agents.start(grouped("second"), deployment=TEST_DEPLOYMENT)
 
-    assert ("second", 0) in agents.launched
+    assert (TEST_DEPLOYMENT, "second", 0) in agents.launched
     first.stopped = False
     await agents.stop_all()
 
 
 async def test_members_of_other_groups_do_not_count_against_the_group():
     agents, _ = quota_launcher(cpu="1.0")
-    await agents.start(grouped("outsider", group="other"))
+    await agents.start(grouped("outsider", group="other"), deployment=TEST_DEPLOYMENT)
 
-    await agents.start(grouped())
+    await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
 
-    assert ("worker", 0) in agents.launched
+    assert (TEST_DEPLOYMENT, "worker", 0) in agents.launched
     await agents.stop_all()
 
 
@@ -358,8 +391,8 @@ async def test_concurrent_launches_cannot_both_slip_under_the_quota():
     agents, _ = quota_launcher(client, max_agents=1)
 
     results = await asyncio.gather(
-        agents.start(grouped(), replica=0),
-        agents.start(grouped(), replica=1),
+        agents.start(grouped(), replica=0, deployment=TEST_DEPLOYMENT),
+        agents.start(grouped(), replica=1, deployment=TEST_DEPLOYMENT),
         return_exceptions=True,
     )
 
@@ -382,17 +415,17 @@ async def test_a_second_launch_of_a_starting_replica_keeps_the_first_reservation
         return await original(spec)
 
     monkeypatch.setattr(agents.engine, "start", held_start)
-    first = asyncio.create_task(agents.start(grouped()))
+    first = asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT))
     await asyncio.sleep(0)
     # 거부는 await 전에 난다 — 통과해 버리면 막힌 엔진에서 기다리므로 태스크로 띄워 본다
-    duplicate = asyncio.create_task(agents.start(grouped()))
+    duplicate = asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT))
     await asyncio.sleep(0)
     try:
         assert duplicate.done(), "같은 레플리카의 두 번째 기동이 거부되지 않았다"
         assert isinstance(duplicate.exception(), AaestroError)
         assert duplicate.exception().code == ErrorCode.RT_010
         with pytest.raises(AaestroError) as other:
-            await agents.start(grouped("other"))
+            await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
         assert other.value.code == ErrorCode.RT_006, "첫 기동의 예약이 사라졌다"
     finally:
         release.set()
@@ -402,10 +435,10 @@ async def test_a_second_launch_of_a_starting_replica_keeps_the_first_reservation
 
 async def test_the_host_capacity_counts_every_live_container():
     agents = AgentLauncher(engine=DockerEngine(client=FakeDockerClient()), host_cpu_cores=1.5)
-    await agents.start(grouped("first"))
+    await agents.start(grouped("first"), deployment=TEST_DEPLOYMENT)
 
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(grouped("second"))
+        await agents.start(grouped("second"), deployment=TEST_DEPLOYMENT)
 
     assert excinfo.value.code == ErrorCode.RT_006
     await agents.stop_all()
@@ -415,13 +448,13 @@ async def test_a_restart_replaces_its_own_share_instead_of_adding_to_it():
     """교체는 같은 자리를 다시 세운다 — 옛 것까지 세면 quota 경계의 에이전트가 못 선다."""
     client = FakeDockerClient()
     agents, _ = quota_launcher(client, cpu="1.0")
-    launched = await agents.start(grouped())
+    launched = await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
     launched.lifecycle.record_health(healthy=False, threshold=1)
 
     await agents._restart(launched)
 
     assert len(client.created) == 2
-    assert agents.launched["worker", 0].lifecycle.state is AgentState.STARTING
+    assert agents.launched[TEST_DEPLOYMENT, "worker", 0].lifecycle.state is AgentState.STARTING
     await agents.stop_all()
 
 
@@ -429,9 +462,9 @@ async def test_a_restart_refused_by_the_quota_fails_permanently():
     """quota 초과는 같은 선언으로 다시 세워도 같다 — backoff 로 반복하지 않고 Failed 로 간다."""
     client = FakeDockerClient()
     agents, _ = quota_launcher(client, cpu="1.5")
-    launched = await agents.start(grouped())
+    launched = await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
     # 그 사이 같은 그룹의 다른 에이전트가 quota 를 통과해 기동 중이다
-    agents._admitted["other", 0] = grouped("other")
+    agents._admitted[TEST_DEPLOYMENT, "other", 0] = grouped("other")
     launched.lifecycle.record_health(healthy=False, threshold=1)
 
     await agents._restart(launched)
@@ -445,14 +478,14 @@ async def test_a_restart_sees_a_quota_raised_after_the_first_launch():
     """기동 때의 그룹 스냅샷으로 재시작하면 늘린 quota 로 들어온 이웃 때문에 Failed 로 끝난다."""
     client = FakeDockerClient()
     agents, groups = quota_launcher(client, cpu="1.0")
-    alpha = await agents.start(grouped("alpha"))
+    alpha = await agents.start(grouped("alpha"), deployment=TEST_DEPLOYMENT)
     groups["research"] = quota_group(cpu="2.0")
-    await agents.start(grouped("beta"))
+    await agents.start(grouped("beta"), deployment=TEST_DEPLOYMENT)
     alpha.lifecycle.record_health(healthy=False, threshold=1)
 
     await agents._restart(alpha)
 
-    assert agents.launched["alpha", 0].lifecycle.state is AgentState.STARTING
+    assert agents.launched[TEST_DEPLOYMENT, "alpha", 0].lifecycle.state is AgentState.STARTING
     assert len(client.created) == 3
     await agents.stop_all()
 
@@ -461,8 +494,8 @@ async def test_a_restart_after_the_quota_shrank_fails_permanently():
     """줄인 quota 는 같은 선언으로 다시 세워도 넘는다 — 재시도 없이 Failed."""
     client = FakeDockerClient()
     agents, groups = quota_launcher(client, cpu="2.0")
-    alpha = await agents.start(grouped("alpha"))
-    await agents.start(grouped("beta"))
+    alpha = await agents.start(grouped("alpha"), deployment=TEST_DEPLOYMENT)
+    await agents.start(grouped("beta"), deployment=TEST_DEPLOYMENT)
     groups["research"] = quota_group(cpu="1.0")
     alpha.lifecycle.record_health(healthy=False, threshold=1)
 
@@ -546,10 +579,12 @@ async def test_a_cancelled_start_handed_to_the_engine_holds_its_quota_until_clea
     client = HeldClient("create")
     agents = held_launcher(client, max_agents=1)
     try:
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped())), 1)
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+        )
 
         with pytest.raises(AaestroError) as excinfo:
-            await agents.start(grouped("other"))
+            await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
         assert excinfo.value.code == ErrorCode.RT_006, "정리 중인 기동의 자리를 세지 않았다"
     finally:
         client.release()
@@ -558,8 +593,8 @@ async def test_a_cancelled_start_handed_to_the_engine_holds_its_quota_until_clea
     assert client.removed, "넘겨받은 정리가 컨테이너를 지우지 않았다"
     assert not agents._settling
 
-    await agents.start(grouped("other"))
-    assert ("other", 0) in agents.launched
+    await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
+    assert (TEST_DEPLOYMENT, "other", 0) in agents.launched
     await agents.stop_all()
 
 
@@ -568,14 +603,18 @@ async def test_two_cancelled_starts_of_one_replica_hold_the_quota_until_both_are
     client = HeldClient("create")
     agents = held_launcher(client, cpu="2.0")
     try:
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped())), 1)
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped())), 2)
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+        )
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 2
+        )
 
         client.held[0].set()  # 첫 정리만 끝낸다
         await until(lambda: len(agents.engine._cleanups) == 1)
 
         with pytest.raises(AaestroError) as excinfo:
-            await agents.start(grouped("other", cpu="2.0"))
+            await agents.start(grouped("other", cpu="2.0"), deployment=TEST_DEPLOYMENT)
         assert excinfo.value.code == ErrorCode.RT_006, "두 번째 정리가 도는 중에 자리가 풀렸다"
     finally:
         client.release()
@@ -594,7 +633,9 @@ async def test_shutdown_keeps_a_removal_its_cut_cleanup_left_running(monkeypatch
     client = HeldClient("create", "remove")
     agents = held_launcher(client, max_agents=1)
     try:
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped())), 1)
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+        )
         client.held[0].set()  # 생성은 끝나고 정리가 제거에서 붙잡힌다
         await until(lambda: len(client.held) == 2)
 
@@ -604,7 +645,7 @@ async def test_shutdown_keeps_a_removal_its_cut_cleanup_left_running(monkeypatch
         assert agents.engine._removals, "끊긴 정리가 넘긴 제거가 추적에서 빠졌다"
         assert [e for e in logs if e["event"].startswith("container removal still running")]
         with pytest.raises(AaestroError) as excinfo:
-            await agents.start(grouped("other"))
+            await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
         assert excinfo.value.code == ErrorCode.RT_006, "지우는 중인 컨테이너의 자리가 풀렸다"
     finally:
         client.release()
@@ -619,15 +660,17 @@ async def test_a_cancelled_stop_whose_removal_finished_frees_the_quota():
     """#648 — 취소된 정지가 끝낸 제거를 모르면 없는 컨테이너를 세어 다음 기동이 거짓 RT_006 이다."""
     client = HeldClient("remove")
     agents = held_launcher(client, max_agents=1)
-    launched = await agents.start(grouped())
-    await cancel_while_held(client, asyncio.create_task(agents.stop("worker")), 1)
+    launched = await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
+    await cancel_while_held(
+        client, asyncio.create_task(agents.stop("worker", deployment=TEST_DEPLOYMENT)), 1
+    )
     client.release()
     await agents.engine.settle_cleanups()
 
     assert client.removed
     assert launched.stopped, "제거가 끝났는데 남은 컨테이너로 센다"
-    await agents.start(grouped("other"))
-    assert ("other", 0) in agents.launched
+    await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
+    assert (TEST_DEPLOYMENT, "other", 0) in agents.launched
     await agents.stop_all()
 
 
@@ -641,13 +684,15 @@ async def test_a_cancelled_stop_whose_removal_failed_reports_it_and_keeps_the_qu
 
     client = HeldClient("remove")
     agents = held_launcher(client, max_agents=1)
-    launched = await agents.start(grouped())
+    launched = await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
     loop = asyncio.get_running_loop()
     leaked: list[dict] = []
     loop.set_exception_handler(lambda _loop, context: leaked.append(context))
     try:
         with structlog.testing.capture_logs() as logs:
-            await cancel_while_held(client, asyncio.create_task(agents.stop("worker")), 1)
+            await cancel_while_held(
+                client, asyncio.create_task(agents.stop("worker", deployment=TEST_DEPLOYMENT)), 1
+            )
             client._remove_failures = 1
             client.release()
             await until(lambda: not agents.engine._cleanups)
@@ -662,7 +707,7 @@ async def test_a_cancelled_stop_whose_removal_failed_reports_it_and_keeps_the_qu
     assert not leaked, "끊긴 제거의 예외가 회수되지 않았다"
     assert not launched.stopped
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(grouped("other"))
+        await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
     assert excinfo.value.code == ErrorCode.RT_006, "지우지 못한 컨테이너의 자리가 풀렸다"
     await agents.stop_all()
 
@@ -671,11 +716,13 @@ async def test_an_overlapping_stop_does_not_unmark_a_replica_an_earlier_removal_
     """#648 — 먼저 끝난 제거가 세운 표시를, 이미 없는 컨테이너에 대한 늦은 실패가 되돌렸다."""
     client = HeldClient("remove")
     agents = held_launcher(client, max_agents=1)
-    launched = await agents.start(grouped())
-    await cancel_while_held(client, asyncio.create_task(agents.stop("worker")), 1)
+    launched = await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
+    await cancel_while_held(
+        client, asyncio.create_task(agents.stop("worker", deployment=TEST_DEPLOYMENT)), 1
+    )
     assert not launched.stopped
 
-    second = asyncio.create_task(agents.stop("worker"))
+    second = asyncio.create_task(agents.stop("worker", deployment=TEST_DEPLOYMENT))
     await until(lambda: len(client.held) == 2)  # 두 번째 정지가 가드를 지나 제거에 닿았다
     client.held[0].set()
     await until(lambda: launched.stopped)
@@ -684,9 +731,9 @@ async def test_an_overlapping_stop_does_not_unmark_a_replica_an_earlier_removal_
     await second
 
     assert launched.stopped, "지운 레플리카가 다시 남은 것으로 돌아갔다"
-    assert ("worker", 0) not in agents.launched
+    assert (TEST_DEPLOYMENT, "worker", 0) not in agents.launched
     client.release()
-    await agents.start(grouped("other"))
+    await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
     await agents.stop_all()
 
 
@@ -695,11 +742,19 @@ async def test_cancelled_starts_of_one_replica_with_different_declarations_are_n
     client = HeldClient("create")
     agents = held_launcher(client, cpu="4.0")
     try:
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped(cpu="1.0"))), 1)
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped(cpu="2.0"))), 2)
+        await cancel_while_held(
+            client,
+            asyncio.create_task(agents.start(grouped(cpu="1.0"), deployment=TEST_DEPLOYMENT)),
+            1,
+        )
+        await cancel_while_held(
+            client,
+            asyncio.create_task(agents.start(grouped(cpu="2.0"), deployment=TEST_DEPLOYMENT)),
+            2,
+        )
 
         with pytest.raises(AaestroError) as excinfo:
-            await agents.start(grouped("other", cpu="1.5"))
+            await agents.start(grouped("other", cpu="1.5"), deployment=TEST_DEPLOYMENT)
         assert excinfo.value.code == ErrorCode.RT_006, "정리 중인 두 자리의 예약 3 을 2 로 셌다"
     finally:
         client.release()
@@ -734,10 +789,13 @@ async def test_admit_counts_agent_and_sidecar_maxima_of_differing_declarations_s
     )
     agents = held_launcher(HeldClient("create"), cpu="5.5")
     # 정리 중인 한 자리가 두 선언 중 어느 것인지 모른다 — 에이전트 2 + 이번 2 + 사이드카 2 = 6
-    agents._settling[asyncio.get_running_loop().create_future()] = [grouped(cpu="2.0"), sidecar]  # type: ignore[index]
+    agents._settling[asyncio.get_running_loop().create_future()] = (
+        TEST_DEPLOYMENT,
+        [grouped(cpu="2.0"), sidecar],
+    )  # type: ignore[index]
 
     with pytest.raises(AaestroError) as excinfo:
-        agents.admit(grouped(cpu="2.0"), replica=1)
+        agents.admit(grouped(cpu="2.0"), replica=1, deployment=TEST_DEPLOYMENT)
     assert excinfo.value.code == ErrorCode.RT_006
 
 
@@ -766,10 +824,10 @@ def test_admit_accepts_fractional_cpu_that_exactly_fits_the_quota():
         },
     )
     agents = held_launcher(HeldClient("create"), cpu="1.0")
-    agents._admitted[("worker", 0)] = worker
-    agents._admitted[("worker", 1)] = worker
+    agents._admitted[TEST_DEPLOYMENT, "worker", 0] = worker
+    agents._admitted[TEST_DEPLOYMENT, "worker", 1] = worker
 
-    agents.admit(worker, replica=2)
+    agents.admit(worker, replica=2, deployment=TEST_DEPLOYMENT)
 
 
 # --- 재부착이 세는 한도 (#649) ----------------------------------------------------
@@ -782,7 +840,7 @@ async def adopt_first(
 
     ``found`` 는 기동 뒤 그 컨테이너의 inspect 값에 덮을 필드다 (기동 대조는 통과시킨다).
     """
-    first = await agents.start(manifest())
+    first = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     agents.launched.clear()
     if found is not None:
         container_id = first.handle.container_id
@@ -795,6 +853,7 @@ async def adopt_first(
         control_port=first.handle.control_port,
         token="remembered",  # noqa: S106 — 테스트 값
         restart_args={"manifest": declared or manifest()},
+        deployment=TEST_DEPLOYMENT,
     )
 
 
@@ -813,7 +872,7 @@ async def test_adopt_refuses_a_container_without_resource_limits(found):
 async def test_adopt_refuses_a_container_whose_limits_cannot_be_read():
     client = FakeDockerClient()
     agents = launcher(client)
-    first = await agents.start(manifest())
+    first = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     agents.launched.clear()
     client._hardening_error = RuntimeError("daemon hiccup")
 
@@ -824,6 +883,7 @@ async def test_adopt_refuses_a_container_whose_limits_cannot_be_read():
         image=first.handle.image,
         control_port=first.handle.control_port,
         token="remembered",  # noqa: S106 — 테스트 값
+        deployment=TEST_DEPLOYMENT,
     )
 
     assert adopted is False
@@ -845,12 +905,53 @@ async def test_adopt_counts_a_sidecar_as_the_larger_of_declared_and_held():
         }
         return AgentManifest.model_validate(doc)
 
-    await McpSidecars(client).start(declared("1.0"), {}, deployment="dep-1")
+    await McpSidecars(client).start(declared("1.0"), {}, deployment=TEST_DEPLOYMENT)
 
     assert await adopt_first(client, agents, declared("0.25")) is True
-    held = agents.sidecars_held["echo"]
+    held = agents.sidecars_held[TEST_DEPLOYMENT, "echo"]
     assert held.cpu_cores == 1.0
     assert held.memory_bytes == 64 * 1024**2
+
+
+@pytest.mark.parametrize(
+    ("owner", "expected_cpu"),
+    [(TEST_DEPLOYMENT, 2.0), (None, 2.0), ("dep-someone-else", 1.0)],
+    ids=["mine", "unlabeled", "another-deployment"],
+)
+async def test_adopt_counts_a_live_legacy_sidecar_too(owner, expected_cpu):
+    """옛 이름 (#476 이전) 사이드카는 새 이름의 것이 선 뒤에도 해체까지 돈다 — 두 벌을 센다.
+
+    다른 배포 라벨의 옛 사이드카는 이 배포의 몫이 아니다.
+    """
+    from aaestro.runtime.sidecars import McpSidecars
+
+    client = FakeDockerClient()
+    agents = launcher(client)
+    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT)
+    labels = {"aaestro.agent": "echo", "aaestro.role": "mcp-sidecar"}
+    if owner is not None:
+        labels["aaestro.deployment"] = owner
+    client.create(
+        name="aaestro-echo--mcp-search", labels=labels, nano_cpus=1_000_000_000, mem_limit=1024
+    )
+
+    assert await adopt_first(client, agents, with_sidecar_cpu("0.25")) is True
+    assert agents.sidecars_held[TEST_DEPLOYMENT, "echo"].cpu_cores == expected_cpu
+
+
+async def test_adopt_refuses_when_a_legacy_sidecar_limits_cannot_be_read():
+    """옛 사이드카의 한도를 확인하지 못하면 붙이지 않는다 — 세지 못한 몫이 quota 밖에 남는다."""
+    from aaestro.runtime.sidecars import McpSidecars
+
+    client = FakeDockerClient()
+    agents = launcher(client)
+    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT)
+    legacy = client.create(
+        name="aaestro-echo--mcp-search", labels={"aaestro.deployment": TEST_DEPLOYMENT}
+    )
+    client.hardening_by_id[legacy] = {"NanoCpus": None, "Memory": None}
+
+    assert await adopt_first(client, agents, with_sidecar_cpu("0.25")) is False
 
 
 async def test_adopt_refuses_when_a_declared_sidecar_is_missing():
@@ -879,14 +980,17 @@ def with_sidecar_cpu(cpu: str, *, name: str = "echo") -> AgentManifest:
     return AgentManifest.model_validate(doc)
 
 
-async def stop_the_adopted_replica_while_another_starts(*, fail: bool) -> AgentLauncher:
+async def stop_the_adopted_replica_while_another_starts(
+    *, fail: bool, released: bool = False
+) -> AgentLauncher:
     """실제 1.0 · 선언 0.25 인 사이드카로 레플리카 0 을 재부착하고, 레플리카 1 이 엔진 기동을
-    기다리는 동안 레플리카 0 을 멈춘 뒤 기동을 끝낸다 (``fail`` 이면 기동이 실패한다)."""
+    기다리는 동안 레플리카 0 을 멈춘 뒤 기동을 끝낸다 (``fail`` 이면 기동이 실패한다).
+    ``released`` 면 기동이 끝나기 전에 해체가 사이드카 제거를 확인한다 (`release_sidecars`)."""
     from aaestro.runtime.sidecars import McpSidecars
 
     client = FakeDockerClient()
     agents = launcher(client)
-    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment="dep-1")
+    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT)
     assert await adopt_first(client, agents, with_sidecar_cpu("0.25")) is True
 
     entered, gate = asyncio.Event(), asyncio.Event()
@@ -902,9 +1006,13 @@ async def stop_the_adopted_replica_while_another_starts(*, fail: bool) -> AgentL
         return await original(spec)
 
     agents.engine.start = held_start  # type: ignore[method-assign]
-    starting = asyncio.create_task(agents.start(with_sidecar_cpu("0.25"), replica=1))
+    starting = asyncio.create_task(
+        agents.start(with_sidecar_cpu("0.25"), replica=1, deployment=TEST_DEPLOYMENT)
+    )
     await entered.wait()
-    await agents.stop("echo", replica=0)
+    await agents.stop("echo", replica=0, deployment=TEST_DEPLOYMENT)
+    if released:
+        agents.release_sidecars("echo", deployment=TEST_DEPLOYMENT)
     gate.set()
     if fail:
         with pytest.raises(AaestroError):
@@ -921,17 +1029,44 @@ async def test_a_sidecar_share_outlives_a_stop_while_another_replica_starts():
     echo 0.5 + 사이드카 실제 1.0 + beta 0.5 = 2.0 > 1.75. 몫을 잊으면 1.25 로 통과한다.
     """
     agents = await stop_the_adopted_replica_while_another_starts(fail=False)
-    assert ("echo", 1) in agents.launched
-    assert "echo" in agents.sidecars_held
+    assert (TEST_DEPLOYMENT, "echo", 1) in agents.launched
+    assert (TEST_DEPLOYMENT, "echo") in agents.sidecars_held
     agents.host_cpu_cores = 1.75
 
     beta = manifest().model_dump(by_alias=True, mode="json")
     beta["metadata"]["name"] = "beta"
     with pytest.raises(AaestroError) as caught:
-        await agents.start(AgentManifest.model_validate(beta))
+        await agents.start(AgentManifest.model_validate(beta), deployment=TEST_DEPLOYMENT)
 
     assert caught.value.code == ErrorCode.RT_006
     await agents.stop_all()
+
+
+@pytest.mark.parametrize("released", [True, False])
+async def test_a_deferred_forget_reserves_the_sidecars_only_if_their_removal_was_not_confirmed(
+    released,
+):
+    """미룬 정리가 해체의 사이드카 제거 확인 뒤에 돌면 예약하지 않는다 — 다시 잡으면 STOPPED 배포의
+    예약이라 놓을 길이 없다. 확인이 없었으면 (제거 실패 · 아직 안 지움) 예약한다. 토큰은 둘 다
+    버린다."""
+    agents = await stop_the_adopted_replica_while_another_starts(fail=True, released=released)
+
+    assert agents.launched == {}
+    assert ((TEST_DEPLOYMENT, "echo") in agents.sidecars_reserved) is not released
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") is None
+
+
+async def test_a_replica_started_after_its_sidecars_were_removed_reserves_nothing_on_stop():
+    """해체가 사이드카 제거를 확인한 뒤 기다리던 기동이 성공해도, 그 레플리카의 정지는 이미 지운
+    사이드카를 예약하지 않는다 — 배포는 STOPPED 라 그 예약은 놓을 길이 없다. 표시는 그 정지의
+    정리가 소비한다."""
+    agents = await stop_the_adopted_replica_while_another_starts(fail=False, released=True)
+    assert (TEST_DEPLOYMENT, "echo", 1) in agents.launched
+
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
+
+    assert (TEST_DEPLOYMENT, "echo") not in agents.sidecars_reserved
+    assert (TEST_DEPLOYMENT, "echo") not in agents._sidecars_gone  # noqa: SLF001 — 소비됐다
 
 
 async def test_a_sidecar_share_is_dropped_when_the_pending_start_fails():
@@ -939,33 +1074,33 @@ async def test_a_sidecar_share_is_dropped_when_the_pending_start_fails():
     agents = await stop_the_adopted_replica_while_another_starts(fail=True)
 
     assert agents.launched == {}
-    assert "echo" not in agents.sidecars_held
+    assert (TEST_DEPLOYMENT, "echo") not in agents.sidecars_held
 
 
 async def test_a_released_replica_keeps_its_container_and_quota_until_the_next_stop():
     """lost 배포의 레플리카는 Stopped 로 남아 quota 를 쥐고, 다음 정지가 지운다 (#659)."""
     client = FakeDockerClient()
     agents, _ = quota_launcher(client, max_agents=1)
-    launched = await agents.start(grouped())
+    launched = await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
 
-    await agents.release("worker", replica=0)
+    await agents.release("worker", replica=0, deployment=TEST_DEPLOYMENT)
 
-    assert agents.launched[("worker", 0)] is launched
+    assert agents.launched[TEST_DEPLOYMENT, "worker", 0] is launched
     assert launched.lifecycle.state is AgentState.STOPPED
     assert not client.removed, "놓은 컨테이너가 지워졌다"
-    assert ("worker", 0) not in agents._monitors
+    assert (TEST_DEPLOYMENT, "worker", 0) not in agents._monitors
     with pytest.raises(AaestroError) as routed:
         agents.route("worker")
     assert routed.value.code == ErrorCode.RT_009
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(grouped("other"))
+        await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
     assert excinfo.value.code == ErrorCode.RT_006, "놓은 컨테이너의 자리가 풀렸다"
 
     await agents.stop_all()
 
     assert client.removed, "정지가 놓은 컨테이너를 지우지 않았다"
     assert agents.launched == {}
-    await agents.start(grouped("other"))
+    await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
     await agents.stop_all()
 
 
@@ -983,7 +1118,7 @@ def orphan_launcher(client: HeldClient, *, cancel_wait_s: float) -> AgentLaunche
 
 async def assert_quota_held(agents: AgentLauncher, reason: str) -> None:
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(grouped("other"))
+        await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
     assert excinfo.value.code == ErrorCode.RT_006, reason
 
 
@@ -991,7 +1126,7 @@ async def test_a_cancelled_start_whose_immediate_removal_failed_keeps_the_quota_
     """#654 — 상한 안에 끝난 취소 기동의 제거가 실패하면 WARN 만 남고 자리가 풀렸다."""
     client = HeldClient("create")
     agents = orphan_launcher(client, cancel_wait_s=5.0)
-    starting = asyncio.create_task(agents.start(grouped()))
+    starting = asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT))
     await until(lambda: len(client.held) >= 1)
     client._remove_failures = 1
     starting.cancel()
@@ -1004,10 +1139,10 @@ async def test_a_cancelled_start_whose_immediate_removal_failed_keeps_the_quota_
     assert not client.removed
     await assert_quota_held(agents, "제거에 실패한 컨테이너의 자리가 풀렸다")
 
-    await agents.stop("worker")  # 다음 정지가 다시 지운다
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)  # 다음 정지가 다시 지운다
     assert client.removed == ["container-0001" + "0" * 20]
     assert not agents._orphans
-    await agents.start(grouped("other"))
+    await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
     await agents.stop_all()
 
 
@@ -1016,7 +1151,9 @@ async def test_a_handed_off_cleanup_whose_removal_failed_keeps_the_quota_until_t
     client = HeldClient("create")
     agents = orphan_launcher(client, cancel_wait_s=0.01)
     try:
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped())), 1)
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+        )
         client._remove_failures = 1
     finally:
         client.release()
@@ -1027,10 +1164,10 @@ async def test_a_handed_off_cleanup_whose_removal_failed_keeps_the_quota_until_t
     await assert_quota_held(agents, "정리가 제거에 실패한 컨테이너의 자리가 풀렸다")
 
     # 같은 레플리카의 다음 기동이 남은 컨테이너를 먼저 지우고 자리를 푼다
-    await agents.start(grouped())
+    await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
     assert len(client.removed) == 1
     assert not agents._orphans
-    assert ("worker", 0) in agents.launched
+    assert (TEST_DEPLOYMENT, "worker", 0) in agents.launched
     await agents.stop_all()
 
 
@@ -1039,7 +1176,9 @@ async def test_a_cut_cleanup_whose_removal_later_failed_keeps_the_quota():
     client = HeldClient("create", "remove")
     agents = orphan_launcher(client, cancel_wait_s=0.01)
     try:
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped())), 1)
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+        )
         client.held[0].set()  # 생성은 끝나고 정리가 제거에서 붙잡힌다
         await until(lambda: len(client.held) == 2)
         await agents.engine.settle_cleanups(timeout_s=0.01)
@@ -1062,16 +1201,18 @@ async def test_an_orphan_whose_removal_fails_again_stays_counted():
     client = HeldClient("create")
     agents = orphan_launcher(client, cancel_wait_s=0.01)
     try:
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped())), 1)
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+        )
         client._remove_failures = 2
     finally:
         client.release()
     await agents.engine.settle_cleanups()
 
-    await agents.stop("worker")
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)
     assert agents._orphans
     await assert_quota_held(agents, "다시 지우지 못한 컨테이너의 자리가 풀렸다")
-    await agents.stop("worker")
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)
     assert not agents._orphans
 
 
@@ -1080,8 +1221,16 @@ async def test_an_orphan_is_counted_with_every_declaration_its_cleanup_held():
     client = HeldClient("create")
     agents = held_launcher(client, cpu="4.0")
     try:
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped(cpu="1.0"))), 1)
-        await cancel_while_held(client, asyncio.create_task(agents.start(grouped(cpu="2.0"))), 2)
+        await cancel_while_held(
+            client,
+            asyncio.create_task(agents.start(grouped(cpu="1.0"), deployment=TEST_DEPLOYMENT)),
+            1,
+        )
+        await cancel_while_held(
+            client,
+            asyncio.create_task(agents.start(grouped(cpu="2.0"), deployment=TEST_DEPLOYMENT)),
+            2,
+        )
         client._remove_failures = 1
         client.held[0].set()  # 첫 정리만 끝나며 제거에 실패한다
         await until(lambda: len(agents.engine._cleanups) == 1)
@@ -1091,7 +1240,7 @@ async def test_an_orphan_is_counted_with_every_declaration_its_cleanup_held():
 
     assert len(agents._orphans) == 1
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(grouped("other", cpu="2.5"))
+        await agents.start(grouped("other", cpu="2.5"), deployment=TEST_DEPLOYMENT)
     assert excinfo.value.code == ErrorCode.RT_006, "남은 컨테이너를 첫 선언 (CPU 1) 으로만 셌다"
     await agents.stop_all()
 
@@ -1102,18 +1251,18 @@ async def test_a_failed_start_whose_half_made_container_was_not_removed_keeps_th
     client = FakeDockerClient(remove_failures=1, **{failure: RuntimeError("daemon hiccup")})
     agents = orphan_launcher(client, cancel_wait_s=0.01)
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(grouped())
+        await agents.start(grouped(), deployment=TEST_DEPLOYMENT)
     assert excinfo.value.code == ErrorCode.RT_001
 
     assert not client.removed
     assert agents._orphans, "지우지 못한 반쯤 만든 컨테이너를 넘겨받지 않았다"
     await assert_quota_held(agents, "지우지 못한 반쯤 만든 컨테이너의 자리가 풀렸다")
 
-    await agents.stop("worker")  # 다음 정지가 다시 지운다
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)  # 다음 정지가 다시 지운다
     assert client.removed == ["container-0001" + "0" * 20]
     assert not agents._orphans
     setattr(client, f"_{failure}", None)
-    await agents.start(grouped("other"))
+    await agents.start(grouped("other"), deployment=TEST_DEPLOYMENT)
     await agents.stop_all()
 
 
@@ -1125,7 +1274,7 @@ async def test_an_orphan_taken_by_a_smaller_start_keeps_the_larger_declaration()
 
     client = FakeDockerClient(start_error=RuntimeError("daemon hiccup"))
     agents = held_launcher(client, cpu="4.0")
-    name = container_name("worker", 0)
+    name = container_name(TEST_DEPLOYMENT, "worker", 0)
     failed, finish = asyncio.Event(), asyncio.Event()
     big = ContainerHandle(agent="worker", container_id="big" + "0" * 20, image="x", control_port=0)
 
@@ -1137,11 +1286,11 @@ async def test_an_orphan_taken_by_a_smaller_start_keeps_the_larger_declaration()
 
     cleanup = asyncio.create_task(big_cleanup())
     agents.engine._hold(cleanup, name)
-    agents._settle(grouped(cpu="2.0"), replica=0)
+    agents._settle(grouped(cpu="2.0"), replica=0, deployment=TEST_DEPLOYMENT)
     await failed.wait()
 
     with pytest.raises(AaestroError):  # 작은 선언의 기동이 실패하며 그 이름의 것을 넘겨받는다
-        await agents.start(grouped(cpu="1.0"))
+        await agents.start(grouped(cpu="1.0"), deployment=TEST_DEPLOYMENT)
     finish.set()
     await cleanup
     await asyncio.sleep(0)
@@ -1150,7 +1299,7 @@ async def test_an_orphan_taken_by_a_smaller_start_keeps_the_larger_declaration()
     assert big.container_id in agents._orphans
     client._start_error = None
     with pytest.raises(AaestroError) as excinfo:
-        await agents.start(grouped("other", cpu="2.5"))
+        await agents.start(grouped("other", cpu="2.5"), deployment=TEST_DEPLOYMENT)
     assert excinfo.value.code == ErrorCode.RT_006, "CPU 2 의 남은 컨테이너를 1 로 셌다"
     await agents.stop_all()
 
@@ -1159,7 +1308,9 @@ async def test_stop_all_retries_an_orphan_its_settling_left_behind():
     """#654 qa — 종료가 정리를 기다리는 사이 제거에 실패한 컨테이너는 다시 지우는 순회가 없었다."""
     client = HeldClient("create", "remove")
     agents = orphan_launcher(client, cancel_wait_s=0.01)
-    await cancel_while_held(client, asyncio.create_task(agents.start(grouped())), 1)
+    await cancel_while_held(
+        client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+    )
     client.held[0].set()  # 생성은 끝나고 정리가 제거에서 붙잡힌다
     await until(lambda: len(client.held) == 2)
 
@@ -1183,25 +1334,29 @@ async def test_stop_keeps_the_port_while_a_cut_replacement_is_still_settling(rem
     agents.ports = A2APortAllocator(port_range=(9100, 9110))
     worker = grouped()
     port = 9105  # 배포가 provision 에서 잡아 넘기는 포트
-    agents.ports.reserve(worker.name, port)
-    launched = await agents.start(worker, a2a_port=port)
+    agents.ports.reserve(TEST_DEPLOYMENT, worker.name, port)
+    launched = await agents.start(worker, a2a_port=port, deployment=TEST_DEPLOYMENT)
     client.steps = {"create"}
     replacing = asyncio.create_task(agents._replace(launched))  # noqa: SLF001
     try:
         await until(lambda: len(client.held) >= 1)
         replacing.cancel()
         await until(replacing.done, timeout_s=1.0)
-        assert agents.engine.pending_cleanups(container_name(worker.name, 0))
-        await agents.stop(worker.name)
-        assert agents.ports.held(worker.name) == port, "정리 중인 교체 기동의 포트를 정지가 놓았다"
+        assert agents.engine.pending_cleanups(container_name(TEST_DEPLOYMENT, worker.name, 0))
+        await agents.stop(worker.name, deployment=TEST_DEPLOYMENT)
+        assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == port, (
+            "정리 중인 교체 기동의 포트를 정지가 놓았다"
+        )
         client._remove_failures = int(removal_fails)  # noqa: SLF001
     finally:
         client.release()
     await agents.engine.settle_cleanups()
 
     if removal_fails:
-        assert agents.orphans_of(worker.name)
-        assert agents.ports.held(worker.name) == port, "지우지 못한 컨테이너의 포트를 놓았다"
-        await agents.stop(worker.name)
-    assert agents.ports.held(worker.name) is None
-    assert not agents.orphans_of(worker.name)
+        assert agents.orphans_of(worker.name, deployment=TEST_DEPLOYMENT)
+        assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == port, (
+            "지우지 못한 컨테이너의 포트를 놓았다"
+        )
+        await agents.stop(worker.name, deployment=TEST_DEPLOYMENT)
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None
+    assert not agents.orphans_of(worker.name, deployment=TEST_DEPLOYMENT)

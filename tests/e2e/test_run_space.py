@@ -11,13 +11,12 @@ import json
 
 import pytest
 
-from tests.e2e.conftest import api, deployed_containers, until
+from tests.e2e.conftest import agent_container, agent_containers, api, until
 from tests.e2e.test_auto_recall import prompts_seen
 from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
-AGENT = "aaestro-researcher-0"  # feed-monitor 의 watcher 노드
 RUN_ID = "e2e-run-space"
 RECALL_RUN = "e2e-run-recall"
 RECALL_OTHER_RUN = "e2e-run-recall-other"
@@ -51,7 +50,17 @@ except urllib.error.HTTPError as err:
 def call(
     op: str, run_id: str, content: str = CONTENT, query: str = "glaciers"
 ) -> tuple[int, object]:
-    out = docker("exec", AGENT, "python", "-c", CALL, op, run_id, content, query)
+    out = docker(
+        "exec",
+        agent_container("researcher"),  # feed-monitor 의 watcher 노드
+        "python",
+        "-c",
+        CALL,
+        op,
+        run_id,
+        content,
+        query,
+    )
     status, body = json.loads(out)
     return status, body
 
@@ -67,7 +76,7 @@ def assert_space_refused(op: str, run_id: str, what: str) -> None:
 def test_run_space_is_rw_while_running_and_ro_after_it_ends(plane):
     status, record = api("POST", "/v1/deployments", {"graph": "feed-monitor"})
     assert status == 201, record
-    assert AGENT in deployed_containers()
+    assert agent_containers("researcher", deployment=record["deployment_id"])
     status, run = api(
         "POST",
         "/v1/runs",
