@@ -956,7 +956,7 @@ modules/decisionsets/research-triage/0.1.0/
 - The question-level `bands` merge field by field over `defaults.bands` (`bands: {act_at: 0.7}` keeps the
   default `reject_at`); a merged result with `act_at <= reject_at` is `MOD_003`.
 - Wired in agentd: the recall filter and the input screen of tool results (#596) and of recalled
-  memory (#785). Not yet wired: graph decision nodes and tool gates (#597).
+  memory (#785), and tool gates (#597). Not yet wired: graph decision nodes.
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced
 as `alias.question`:
@@ -1018,7 +1018,15 @@ while the state fits, and text cut past the limit is not screened. With no
 provider, an unavailable provider or any other band, the model sees exactly what it sees without a
 decision model. The questions are resolved from the decisionsets at startup and on reload; a question
 that does not resolve is `MOD_001`, one whose `state` names are not the ones the use fills (`task`,
-`memory` / `text`) is `MOD_004`. Tool gates are not wired yet (#597). Agent health reports a
+`memory` / `text` / `task`, `tool_call`) is `MOD_004`. A tool gate (#597) asks once, before the call
+runs, about each call whose namespaced name matches one of its `tools` globs (case-sensitive; the first
+matching gate wins). The state is only the task input and the call's name and arguments, cut to the
+provider's state limit. `act` runs the call; `reject` does not — the model gets an `is_error` result
+`gated: <reason>` and the task goes on; `uncertain` follows the gate's `uncertain` (`block` by
+default). With no provider, an unavailable provider or a defect, the gate's `unavailable` decides
+(`allow` by default, with a WARN). After two blocks of the same tool in one task, later calls of it are
+blocked without asking. A gated call is not counted in `aaestro_tool_calls_total`; the reason and the
+WARN carry no argument or input values. Agent health reports a
 `decision` component,
 `degraded` while its circuit is open.
 
