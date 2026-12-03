@@ -606,13 +606,15 @@ async def test_stop_leaves_the_network_when_the_sidecars_cannot_be_listed():
 
 
 @pytest.mark.parametrize(
-    ("held", "cleaned"), [(True, False), (False, True), (RuntimeError("store down"), False)]
+    ("held", "cleaned", "left"),
+    [(True, False, False), (False, True, False), (RuntimeError("store down"), False, True)],
 )
 async def test_an_unlabeled_old_sidecar_is_removed_only_when_this_deployment_is_the_sole_holder(
-    held, cleaned
+    held, cleaned, left
 ):
     """라벨 없는 옛 사이드카는 이 에이전트를 선언한 다른 배포가 없을 때만 이 배포의 것이다. 다른
-    배포가 있거나 확인하지 못하면 지우지 않는다 (#476 결정 C)."""
+    배포가 있거나 확인하지 못하면 지우지 않는다 (#476 결정 C). 다른 배포가 쥔 것은 정상적인
+    남김이고, 확인하지 못한 것은 남았을 수 있다 — 호출자가 LOST 로 둔다."""
     asked = []
 
     def name_held_by_other(agent, deployment):
@@ -625,7 +627,7 @@ async def test_an_unlabeled_old_sidecar_is_removed_only_when_this_deployment_is_
     sidecars = McpSidecars(docker, proxy=PROXY, name_held_by_other=name_held_by_other)
     old = legacy_sidecar(docker, owner=None)
 
-    await sidecars.stop("researcher", deployment=DEPLOYMENT)
+    assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is left
 
     assert asked == [("researcher", DEPLOYMENT)]
     assert (old in docker.removed) is cleaned
@@ -658,7 +660,8 @@ async def test_the_owner_lookups_run_off_the_event_loop():
 
 @pytest.mark.parametrize("removable", [True, False])
 async def test_stop_reattaches_the_proxy_when_the_network_cannot_be_removed(removable):
-    """뗀 뒤 네트워크를 못 지우면 프록시를 같은 별칭으로 다시 붙인다 — 지웠으면 붙이지 않는다."""
+    """뗀 뒤 네트워크를 못 지우면 프록시를 같은 별칭으로 다시 붙인다 — 지웠으면 붙이지 않는다.
+    남은 네트워크는 남은 것으로 센다 — 배포마다 따로라 다음 해체 말고는 지울 쪽이 없다."""
 
     class Busy(FakeDockerClient):
         def remove_network(self, name):
@@ -672,11 +675,26 @@ async def test_stop_reattaches_the_proxy_when_the_network_cannot_be_removed(remo
     attached = list(docker.connected)
     network = f"aaestro-{DEPLOYMENT}-researcher--mcp"
 
-    await sidecars.stop("researcher", deployment=DEPLOYMENT)
+    assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is not removable
 
     reattached = docker.connected[len(attached) :]
     assert docker.disconnected == [(network, PROXY.container)]
     assert reattached == ([] if removable else [(network, PROXY.container, (PROXY.alias,))])
+
+
+async def test_stop_counts_a_network_it_could_not_remove_as_left_without_the_proxy():
+    """프록시 없이도 같다 — 지우지 못한 이 배포의 사이드카 네트워크는 LOST 로 다시 지운다."""
+
+    class Busy(FakeDockerClient):
+        def remove_network(self, name):
+            raise RuntimeError("network has active endpoints")
+
+    docker = Busy()
+    sidecars = McpSidecars(docker)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
+
+    assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is True
+    assert docker.removed  # 사이드카는 지웠다 — 남은 것은 네트워크다
 
 
 async def test_stop_counts_a_sidecar_whose_labels_cannot_be_read_as_left():

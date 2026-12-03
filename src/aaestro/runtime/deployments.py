@@ -1502,9 +1502,9 @@ class DeploymentManager:
             if c.caller in agent_of_node and c.callee in agent_of_node
         ]
         assigned: dict[str, int] = dict(ports or {})
-        if ports is None and self.launcher.ports is not None:
-            fresh: list[str] = []
-            try:
+        fresh: list[str] = []
+        try:
+            if ports is None and self.launcher.ports is not None:
                 for manifest in manifests:
                     if manifest.spec.a2a.enabled:
                         if self.launcher.ports.held(deployment_id, manifest.name) is None:
@@ -1512,69 +1512,72 @@ class DeploymentManager:
                         assigned[manifest.name] = self.launcher.ports.allocate(
                             deployment_id, manifest.name
                         )
-            except AaestroError:
-                # 범위가 말랐다 — 여기서 새로 잡은 것만 돌려준다. 같은 키가 이미 쥐던 포트는
-                # 그 주인 (정리 중인 기동 · 넘겨받은 컨테이너) 의 것이다 (#686)
+            stewards = self._running_stewards()
+            provisions: dict[str, Provision] = {}
+            for manifest in manifests:
+                # base 이미지 기본값(/app/manifest.yaml)이 아니라 디렉토리 마운트 안을 읽게 한다
+                env: dict[str, str] = {MANIFEST_ENV: MANIFEST_MOUNT_PATH}
+                credential = (credentials or {}).get(manifest.name)
+                if credential:
+                    # 강제 지점에 내미는 에이전트 신원 (01 Access Control 6) — 배선이라 provision 에
+                    env[ACCESS_CREDENTIAL_ENV] = credential
+                    if self.access_url:
+                        env[ACCESS_URL_ENV] = self.access_url
+                    if self.egress is not None:
+                        env.update(self.egress.env_for(manifest.name, credential))
+                        env.update(self.egress.decision_env(manifest))
+                # 권한 에이전트는 그래프 배선이 아니라 설정이 정한다 — 떠 있으면 모두가 요청할 수
+                # 있다. 호출은 표로만 증명되므로 레지스트리 모드에서만 잇는다
+                reachable = (
+                    {s: a for s, a in stewards.items() if s != manifest.name}
+                    if credential and self.access_url
+                    else {}
+                )
+                own_edges = [*edges, *((manifest.name, s) for s in reachable)]
+                if own_edges:
+                    env[A2A_EDGES_ENV] = ",".join(
+                        f"{caller}>{callee}" for caller, callee in own_edges
+                    )
+                    if not (credential and self.access_url):
+                        # 레지스트리 모드에서는 공유 서명 키를 넣지 않는다 — 그래프의 모든
+                        # 에이전트가 쥐는 키로는 누구든 다른 에이전트 행세의 토큰을 만든다 (#281)
+                        env[A2A_SECRET_ENV] = a2a_secret
+                        if self.allow_token_mode:
+                            env[ALLOW_TOKEN_MODE_ENV] = "1"
+                        else:
+                            # 게이트를 거치지 않는 재부착 · 재시작 경로다 (예: 레지스트리를 끄고
+                            # 재시작한 control plane). opt-in 을 넘기지 않으므로 agentd 가 거절한다
+                            log.warning(
+                                "a2a token mode is not allowed — the agent will refuse to start",
+                                deployment_id=deployment_id,
+                                graph=topology.metadata.name,
+                                agent=manifest.name,
+                                setting=ALLOW_TOKEN_MODE_ENV,
+                            )
+                peers = [
+                    f"{callee}={container_name(deployment_id, callee, 0)}:{assigned[callee]}"
+                    for caller, callee in edges
+                    if caller == manifest.name and callee in assigned
+                ]
+                peers += [f"{s}={address}" for s, address in reachable.items() if s not in assigned]
+                if peers:
+                    env[A2A_PEERS_ENV] = ",".join(peers)
+                provisions[manifest.name] = Provision(
+                    env=env,
+                    mounts=self._mounts(manifest.name),
+                    a2a_port=assigned.get(manifest.name),
+                    image=self._baked_image(manifest),
+                )
+            return provisions
+        except BaseException:
+            # 범위가 말랐거나 배선 (권한 에이전트 조회 등) 이 실패했다 — 여기서 새로 잡은 것만
+            # 돌려준다. 부른 쪽의 되감기는 provision 을 받지 못해 놓을 포트를 모른다. 같은 키가
+            # 이미 쥐던 포트는 그 주인 (정리 중인 기동 · 넘겨받은 컨테이너) 의 것이다 (#686)
+            if self.launcher.ports is not None:
                 for name in fresh:
                     if name in assigned:
                         self.launcher.ports.release(deployment_id, name, port=assigned[name])
-                raise
-
-        stewards = self._running_stewards()
-        provisions: dict[str, Provision] = {}
-        for manifest in manifests:
-            # base 이미지 기본값(/app/manifest.yaml)이 아니라 디렉토리 마운트 안을 읽게 한다
-            env: dict[str, str] = {MANIFEST_ENV: MANIFEST_MOUNT_PATH}
-            credential = (credentials or {}).get(manifest.name)
-            if credential:
-                # 강제 지점에 내미는 에이전트 신원 (01 Access Control 6) — 배선이라 provision 에
-                env[ACCESS_CREDENTIAL_ENV] = credential
-                if self.access_url:
-                    env[ACCESS_URL_ENV] = self.access_url
-                if self.egress is not None:
-                    env.update(self.egress.env_for(manifest.name, credential))
-                    env.update(self.egress.decision_env(manifest))
-            # 권한 에이전트는 그래프 배선이 아니라 설정이 정한다 — 떠 있으면 모두가 요청할 수 있다.
-            # 호출은 표로만 증명되므로 레지스트리 모드에서만 잇는다
-            reachable = (
-                {s: a for s, a in stewards.items() if s != manifest.name}
-                if credential and self.access_url
-                else {}
-            )
-            own_edges = [*edges, *((manifest.name, s) for s in reachable)]
-            if own_edges:
-                env[A2A_EDGES_ENV] = ",".join(f"{caller}>{callee}" for caller, callee in own_edges)
-                if not (credential and self.access_url):
-                    # 레지스트리 모드에서는 공유 서명 키를 넣지 않는다 — 그래프의 모든 에이전트가
-                    # 쥐는 키로는 누구든 다른 에이전트 행세의 토큰을 만든다 (#281)
-                    env[A2A_SECRET_ENV] = a2a_secret
-                    if self.allow_token_mode:
-                        env[ALLOW_TOKEN_MODE_ENV] = "1"
-                    else:
-                        # 게이트를 거치지 않는 재부착 · 재시작 경로다 (예: 레지스트리를 끄고
-                        # 재시작한 control plane). opt-in 을 넘기지 않으므로 agentd 가 거절한다
-                        log.warning(
-                            "a2a token mode is not allowed — the agent will refuse to start",
-                            deployment_id=deployment_id,
-                            graph=topology.metadata.name,
-                            agent=manifest.name,
-                            setting=ALLOW_TOKEN_MODE_ENV,
-                        )
-            peers = [
-                f"{callee}={container_name(deployment_id, callee, 0)}:{assigned[callee]}"
-                for caller, callee in edges
-                if caller == manifest.name and callee in assigned
-            ]
-            peers += [f"{s}={address}" for s, address in reachable.items() if s not in assigned]
-            if peers:
-                env[A2A_PEERS_ENV] = ",".join(peers)
-            provisions[manifest.name] = Provision(
-                env=env,
-                mounts=self._mounts(manifest.name),
-                a2a_port=assigned.get(manifest.name),
-                image=self._baked_image(manifest),
-            )
-        return provisions
+            raise
 
     @property
     def sidecars(self) -> McpSidecars:

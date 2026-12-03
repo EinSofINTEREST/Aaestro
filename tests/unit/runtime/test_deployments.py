@@ -1533,9 +1533,9 @@ async def test_reattach_reserves_the_a2a_ports_the_containers_hold(workspace, do
 
     ports = second.launcher.ports
     assert ports is not None
-    assert {k.split("/", 1)[1]: v for k, v in ports.assigned.items()} == {
-        "alpha/0": recorded["alpha"],
-        "beta/0": recorded["beta"],
+    assert ports.assigned == {
+        f"{record.deployment_id}/alpha/0": recorded["alpha"],
+        f"{record.deployment_id}/beta/0": recorded["beta"],
     }
     assert port_of(ports, "alpha") == recorded["alpha"], "같은 레플리카는 같은 포트다"
     # 실제 배포 경로 — 재부착한 컨테이너의 포트를 새 배포가 받지 않는다
@@ -1588,7 +1588,11 @@ def plant(docker: TrackingDocker, workspace: Path, name: str, **spec_args) -> st
     `deployment` 를 주지 않으면 배포 라벨이 없는 (라벨 도입 전) 컨테이너다.
     """
     from aaestro.core.manifest import AgentManifest
-    from aaestro.runtime.spec import DEPLOYMENT_LABEL, build_container_spec
+    from aaestro.runtime.spec import (
+        DEPLOYMENT_LABEL,
+        build_container_spec,
+        legacy_container_name,
+    )
 
     doc = yaml.safe_load((workspace / "agents" / name / "manifest.yaml").read_text("utf-8"))
     manifest = AgentManifest.model_validate(doc)
@@ -1597,7 +1601,9 @@ def plant(docker: TrackingDocker, workspace: Path, name: str, **spec_args) -> st
         manifest, **{"deployment": TEST_DEPLOYMENT, **spec_args}
     ).to_docker_kwargs()
     if not labelled:
+        # 라벨 도입 전 (#476 이전) 의 컨테이너는 이름에도 배포가 없다
         kwargs["labels"].pop(DEPLOYMENT_LABEL)
+        kwargs["name"] = legacy_container_name(name, spec_args.get("replica", 0))
     return docker.create(**kwargs)
 
 
@@ -1734,6 +1740,7 @@ async def test_teardown_leaves_another_deployments_container_of_the_same_name(
     record = await manager.deploy("wired")
     theirs = plant(docker, workspace, "alpha", deployment="dep-other", a2a_port=9107)
     legacy = plant(docker, workspace, "beta", a2a_port=9108)
+    assert docker.find("aaestro-beta-0") == legacy, "옛 컨테이너는 옛 이름으로 선다"
 
     stopped = await manager.teardown(record.deployment_id)
 
@@ -2327,6 +2334,30 @@ async def test_port_exhaustion_fails_the_deployment_and_frees_what_it_took(
     assert exc_info.value.code == ErrorCode.RT_001
     assert manager.launcher.ports.assigned == {}
     assert manager.deployments()[0].status == DeploymentStatus.FAILED
+    assert docker.created == []
+
+
+@pytest.mark.parametrize(
+    "error", [AaestroError(ErrorCategory.STORAGE, ErrorCode.STOR_003, "store down"), OSError()]
+)
+async def test_a_wiring_failure_after_the_ports_were_taken_frees_them(
+    workspace, docker, healthy, monkeypatch, error
+):
+    """포트를 잡은 뒤 배선 (권한 에이전트 조회) 이 넘어져도 잡은 것을 돌려준다 — 되감기는
+    provision 을 받지 못해 놓을 포트를 모른다. AaestroError 가 아닌 예외도 같다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    assert manager.launcher.ports is not None
+
+    def broken() -> dict[str, str]:
+        raise error
+
+    monkeypatch.setattr(manager, "_running_stewards", broken)
+
+    with pytest.raises(type(error)):
+        await manager.deploy("wired")
+
+    assert manager.launcher.ports.assigned == {}
     assert docker.created == []
 
 
@@ -4584,6 +4615,12 @@ async def test_a_new_control_plane_reattaches_every_deployment_by_its_own_names(
     assert all(r.status == DeploymentStatus.READY for r in touched)
     assert {k[0] for k in second.launcher.launched} == {a.deployment_id, b.deployment_id}
     assert len(second.launcher.launched) == 4
+    # 키마다 그 배포 · 레플리카가 기동 때 기록한 컨테이너를 쥔다 — 두 배포의 것이 엇갈리지 않는다
+    recorded = {
+        (r.deployment_id, x.name, x.replica): x.container_id for r in (a, b) for x in r.agents
+    }
+    held = {k: v.handle.container_id for k, v in second.launcher.launched.items()}
+    assert held == recorded
     await second.launcher.stop_all()
     await first.launcher.stop_all()
 
