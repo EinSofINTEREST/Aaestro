@@ -311,7 +311,7 @@ async def test_declarations_with_a_misspelled_key_is_400(api):
 # --- 조회 응답 = 선언의 별칭 키 (#387) ------------------------------------------
 
 
-async def test_get_agent_is_a_round_trippable_declaration(api, workspace):
+async def test_get_agent_is_a_round_trippable_declaration(workspace):
     shutil.copytree(
         REPO_ROOT / "modules" / "memorysets" / "agent-longterm",
         workspace / "modules" / "memorysets" / "agent-longterm",
@@ -320,14 +320,30 @@ async def test_get_agent_is_a_round_trippable_declaration(api, workspace):
     doc["spec"]["memory"] = {
         "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "notes", "mode": "ro"}]
     }
-    assert (await api.put("/v1/agents/rich", json=doc)).status_code == 200
-
-    served = (await api.get("/v1/agents/rich")).json()
+    shutil.copytree(
+        REPO_ROOT / "modules" / "decisionsets" / "research-triage",
+        workspace / "modules" / "decisionsets" / "research-triage",
+    )
+    catalog = Catalog.under(workspace)
+    author = Author(catalog=catalog, decision_providers={"jev": frozenset({"en"})})
+    app = create_app(InMemoryRunStore(), catalog=catalog, author=author)
+    doc["spec"]["decision"] = {
+        "provider": "jev",
+        "model": "jev-1.13",
+        "sets": [{"ref": "decisionsets/research-triage@0.1.0", "as": "triage"}],
+    }
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as api:
+        assert (await api.put("/v1/agents/rich", json=doc)).status_code == 200
+        served = (await api.get("/v1/agents/rich")).json()
+        assert (await api.put("/v1/agents/rich", json=served)).status_code == 200
+        again = (await api.get("/v1/agents/rich")).json()
 
     assert served["apiVersion"] == "aaestro/v1" and "api_version" not in served
     assert served["spec"]["memory"]["spaces"][0]["as"] == "notes"
-    assert (await api.put("/v1/agents/rich", json=served)).status_code == 200
-    assert (await api.get("/v1/agents/rich")).json() == served
+    assert served["spec"]["decision"]["sets"][0]["as"] == "triage"
+    assert again == served
 
 
 async def test_get_graph_is_a_round_trippable_declaration(api, workspace):
@@ -342,6 +358,19 @@ async def test_get_graph_is_a_round_trippable_declaration(api, workspace):
     assert served["spec"]["state"]["schema"] and "schema_ref" not in served["spec"]["state"]
     assert (await api.put("/v1/graphs/pipeline", json=served)).status_code == 200
     assert (await api.get("/v1/graphs/pipeline")).json() == served
+
+
+async def test_get_graph_with_declared_state_fields_round_trips(api, workspace):
+    document = graph_doc("fielded")
+    document["spec"]["state"] = {"fields": {"query": {"type": "string", "required": True}}}
+    assert (await api.put("/v1/graphs/fielded", json=document)).status_code == 200
+
+    served = (await api.get("/v1/graphs/fielded")).json()
+
+    state = served["spec"]["state"]
+    assert "fields" in state and "declared_fields" not in state
+    assert (await api.put("/v1/graphs/fielded", json=served)).status_code == 200
+    assert (await api.get("/v1/graphs/fielded")).json() == served
 
 
 async def test_get_group_is_a_valid_declaration(api):

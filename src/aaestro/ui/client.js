@@ -254,8 +254,7 @@ export function modelChangeNotices(original, form) {
   return notices;
 }
 
-// 조회 응답(`model_dump(mode="json")`)은 별칭이 아니라 필드명으로 나온다. 저장 입력은 별칭을 받으므로
-// 응답을 그대로 PUT 하면 `apiVersion` 이 없어 거절된다. 편집기가 읽고 쓰는 모양(별칭)으로 되돌린다.
+// 조회 응답은 선언과 같은 입력 키(별칭)로 나오므로(#387) 키를 되돌릴 필요는 없다.
 // 기본값으로 채워진 null 은 응답이 만든 최상위 선택 필드(문서·metadata·spec·노드·edge 한 단계)에서만
 // 걷어 낸다. 그 아래 하위 트리(노드의 model · spec.memory …)는 키의 유무가 의미라 null · "" · 빈 값을
 // 포함해 그대로 둔다 (`ModelOverride` 의 `max_tokens: null` 은 "아래 계층 값을 지운다" 이다).
