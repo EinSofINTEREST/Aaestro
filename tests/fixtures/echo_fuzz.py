@@ -233,6 +233,7 @@ RICH_CONFIG: dict[str, Any] = {
             "providers": ["anthropic"],
         },
         "agent_env": {"REGION_HINT": "ap-northeast-2"},
+        "secrets": {"source": "files", "dir": "/etc/aaestro/secrets"},
     },
     "orchestrator": {
         "checkpointer": "redis",
