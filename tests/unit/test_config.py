@@ -681,6 +681,7 @@ def test_secrets_files_source_with_absolute_dir(tmp_path):
         "    source: env\n    dir: /run/secrets\n",
         "    source: vault\n",
         "    source: env\n    path: /run/secrets\n",
+        '    source: files\n    dir: "/run/secrets\\0x"\n',
     ],
     ids=[
         "files-no-dir",
@@ -689,6 +690,7 @@ def test_secrets_files_source_with_absolute_dir(tmp_path):
         "env-with-dir",
         "unknown-source",
         "unknown-key",
+        "nul-in-dir",
     ],
 )
 def test_invalid_secrets_config_is_cfg_001(tmp_path, secrets):

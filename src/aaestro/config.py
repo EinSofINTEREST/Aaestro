@@ -219,6 +219,9 @@ class SecretsConfig(BaseModel):
             return self
         if not self.dir:
             raise ValueError("secrets source 'files' requires dir")
+        # NUL 이 든 경로는 realpath 가 ValueError 를 올린다 — 값은 싣지 않고 여기서 거절
+        if "\0" in self.dir:
+            raise ValueError("secrets dir contains a NUL byte")
         if not Path(self.dir).is_absolute():
             raise ValueError("secrets dir must be an absolute path")
         return self

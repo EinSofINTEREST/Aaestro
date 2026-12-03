@@ -472,11 +472,26 @@ def test_trusted_owner_is_root_or_this_user(monkeypatch):
     assert not secret_source._trusted_owner(4243)
 
 
+def _as_foreign_owner(monkeypatch) -> None:
+    """모든 소유자 확인이 0 도 euid 도 아닌 uid 를 보게 한다 — root 로 돌려도 결정적이다."""
+    euid, foreign = 4242, 4243
+    monkeypatch.setattr(secret_source.os, "geteuid", lambda: euid)
+    for name in ("stat", "lstat"):
+        real = getattr(Path, name)
+
+        def foreign_stat(self, *args, _real=real, **kwargs):
+            fields = list(_real(self, *args, **kwargs))
+            fields[4] = foreign  # st_uid
+            return os.stat_result(fields)
+
+        monkeypatch.setattr(Path, name, foreign_stat)
+
+
 def test_directory_owned_by_someone_else_is_rejected(root, monkeypatch):
     put(root, "global/KEY", FAKE)
     source = FileSecretSource(root)
-    # 이 사용자가 만든 트리를 "남의 것" 으로 보이게 — root 권한 없이 결정적으로
-    monkeypatch.setattr(secret_source.os, "geteuid", lambda: os.getuid() + 1)
+    # 이 사용자가 만든 트리를 "남의 것" 으로 보이게 — root 여부와 무관하게 결정적으로
+    _as_foreign_owner(monkeypatch)
 
     assert "not owned" in rejected(source, GLOBAL, None, "KEY")
     with pytest.raises(AaestroError):
@@ -489,7 +504,7 @@ def test_file_owned_by_someone_else_is_rejected(root, monkeypatch):
 
     def foreign_fstat(fd: int) -> os.stat_result:
         fields = list(real_fstat(fd))
-        fields[4] = os.getuid() + 1  # st_uid
+        fields[4] = 4243  # st_uid — 0 도 euid 도 아니게
         return os.stat_result(fields)
 
     monkeypatch.setattr(secret_source.os, "fstat", foreign_fstat)
@@ -500,7 +515,7 @@ def test_file_owned_by_someone_else_is_rejected(root, monkeypatch):
 def test_root_owned_by_someone_else_is_cfg_001(tmp_path, root, monkeypatch):
     repo = tmp_path / "repo"
     repo.mkdir()
-    monkeypatch.setattr(secret_source.os, "geteuid", lambda: os.getuid() + 1)
+    _as_foreign_owner(monkeypatch)
 
     with pytest.raises(AaestroError) as exc_info:
         open_secret_source(files(root), repo_root=repo, environ={})
@@ -557,6 +572,7 @@ def test_link_target_file_name_is_masked_in_the_other_readable_warning(root):
     assert LEAKY_NAME not in repr(logs)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
 def test_link_target_file_name_is_masked_in_os_error_details(root):
     put(root, f"global/{LEAKY_NAME}", FAKE, mode=0o000)
     (root / "global" / "KEY").symlink_to(LEAKY_NAME)
