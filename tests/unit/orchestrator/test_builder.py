@@ -12,13 +12,14 @@ from typing import Any
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 
-from aaestro.core.agent import TaskResult
+from aaestro.core.agent import DecisionAsk, TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import ModelConfig, ModelOverride
+from aaestro.core.topology import GraphTopology
 from aaestro.graphs.schemas import ResearchState
 from aaestro.orchestrator.builder import GraphBuilder, build_channel_schema, build_graph
 from tests.fixtures.fake_runtime import FakeRuntime
-from tests.fixtures.topologies import make_mission
+from tests.fixtures.topologies import make_mission, mission_dict
 
 _CONDITIONAL_EDGES = [
     {"from": "START", "to": "planner"},
@@ -651,3 +652,49 @@ async def test_unconditional_edge_is_used_when_no_condition_matches():
     await build_graph(topology, runtime).ainvoke({"query": "q", "_run_id": "r"})
 
     assert runtime.invoked == ["planner"]
+
+
+async def test_decision_node_task_carries_the_question_and_merges_the_decision():
+    """decision 노드 (#598) — 입력은 질문의 조각, 출력은 ``decision.`` 결과, 모델은 없다."""
+    topology = GraphTopology.model_validate(
+        mission_dict(
+            nodes=[
+                {
+                    "id": "screen",
+                    "agent": "agents/planner@0.1.0",
+                    "decision": {
+                        "question": "triage.needs_research",
+                        "state": {"plan": "state.query"},
+                    },
+                    "output_map": {"plan": "decision.band"},
+                }
+            ],
+            edges=[{"from": "START", "to": "screen"}, {"from": "screen", "to": "END"}],
+        )
+    )
+    runtime = FakeRuntime().script("screen", output={"value": True, "band": "act"})
+
+    def no_model(node):
+        raise AssertionError("a decision node resolves no model")
+
+    final = await build_graph(topology, runtime, models=no_model).ainvoke(
+        {"query": "q", "report": "leaked"}
+    )
+
+    task = runtime.tasks[0]
+    assert task.input == {"plan": "q"}
+    assert task.decision == DecisionAsk(question="triage.needs_research")
+    assert task.config.model is None
+    assert final["plan"] == "act"
+
+
+async def test_prompt_node_task_carries_no_decision():
+    runtime = (
+        FakeRuntime()
+        .script("planner", output={"plan": "P"})
+        .script("researcher", output={"findings": []})
+    )
+
+    await build_graph(linear_topology(), runtime).ainvoke({"query": "q"})
+
+    assert [t.decision for t in runtime.tasks] == [None, None]

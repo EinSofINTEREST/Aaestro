@@ -24,6 +24,7 @@ from aaestro.core.topology import NodeSpec, StateField, StateSpec, resolve_impor
 
 _STATE_PREFIX = "state."
 _OUTPUT_PREFIX = "output."
+_DECISION_PREFIX = "decision."
 
 
 def _state_error(message: str, **details: Any) -> AaestroError:
@@ -148,7 +149,8 @@ def extract_input(
 ) -> dict[str, Any]:
     """Build a task input mapping from graph state.
 
-    ``input_map`` 선언에 따라 state 에서 태스크 입력을 추출합니다.
+    ``input_map`` 선언에 따라 state 에서 태스크 입력을 추출합니다. decision 노드는
+    ``decision.state`` (질문의 조각 이름 → ``state.<field>``) 를 같은 규칙으로 읽습니다.
     ``state.<field>`` 형식만 state 를 참조하며, 그 외 값은 리터럴로 취급합니다.
 
     ``schema`` 를 주면 **선언된 기본값을 사용**합니다. LangGraph 채널은 값이
@@ -170,7 +172,8 @@ def extract_input(
     """
     defaults = schema_defaults(schema)
     extracted: dict[str, Any] = {}
-    for key, source in node.input_map.items():
+    sources = node.decision.state if node.decision is not None else node.input_map
+    for key, source in sources.items():
         # state 참조는 문자열 `state.<path>` 뿐 — 숫자/불리언/리스트 등은 리터럴
         if not (isinstance(source, str) and source.startswith(_STATE_PREFIX)):
             extracted[key] = source
@@ -231,6 +234,8 @@ def merge_output(
     """
     update: dict[str, Any] = {}
     known = state_fields(schema) if schema is not None else None
+    # decision 노드의 출력은 결정 결과다 — 토폴로지 검증이 ``decision.`` 만 받았다
+    prefix = _DECISION_PREFIX if node.decision is not None else _OUTPUT_PREFIX
 
     for state_key, source in node.output_map.items():
         if known is not None and state_key not in known:
@@ -238,7 +243,7 @@ def merge_output(
                 f"output_map targets unknown state field: {state_key}",
                 node_id=node.id,
             )
-        path = source.removeprefix(_OUTPUT_PREFIX) if source.startswith(_OUTPUT_PREFIX) else source
+        path = source.removeprefix(prefix)
         value = _read_path(output, path, node_id=node.id, source=source)
         if schema is not None:
             # **변환 결과**를 쓴다: 검증만 하고 원값을 넣으면 "3" 이 int 필드에

@@ -347,7 +347,7 @@ def _repeat_item(document: dict[str, Any], path: tuple[str | int, ...]) -> dict[
             RICH_GRAPH,
             ("spec", "nodes"),
             "spec.nodes",
-            "duplicate node id at index 0 and 3",
+            "duplicate node id at index 0 and 4",
         ),
         (
             AgentManifest,

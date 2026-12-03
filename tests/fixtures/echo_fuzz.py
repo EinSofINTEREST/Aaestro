@@ -196,12 +196,19 @@ RICH_GRAPH: dict[str, Any] = {
                 },
             },
             {"id": "sub", "graph": "graphs/sub-review@1.0.0"},
+            {
+                "id": "screen",
+                "agent": "agents/rich-agent@0.3.0",
+                "decision": {"question": "triage.needs_research", "state": {"plan": "state.query"}},
+                "output_map": {"busy": "decision.value"},
+            },
         ],
         "edges": [
             {"from": "START", "to": "watcher"},
             {"from": "watcher", "to": "sub", "condition": "state.busy", "max_iterations": 3},
             {"from": "watcher", "to": "END", "condition": "not state.busy"},
-            {"from": "sub", "to": "END"},
+            {"from": "sub", "to": "screen"},
+            {"from": "screen", "to": "END"},
         ],
         "connections": [{"caller": "watcher", "callee": "sub"}],
         "service": {

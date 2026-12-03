@@ -18,10 +18,13 @@ from pydantic import ValidationError
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.core.errors import ErrorCode
+from aaestro.core.topology import GraphTopology
 from aaestro.deploy import ValidationReport, validate_deployment
 from aaestro.modules.decisionset import DecisionsetLoader
+from aaestro.modules.promptset import PromptsetManifest
 from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.topologies import mission_dict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PROMPTSET_REF = "promptsets/test@0.1.0"
@@ -296,3 +299,83 @@ def test_a_question_whose_state_slots_differ_from_the_use_is_mod_004(use, questi
 
     assert decision_codes(report) == [ErrorCode.MOD_004]
     assert report.findings[0].details["use"] == use
+
+
+# --- 그래프 decision 노드 (#598, 04 Decision Nodes) ---------------------------------------
+
+
+def decision_graph(node_decision: dict[str, Any]) -> GraphTopology:
+    return GraphTopology.model_validate(
+        mission_dict(
+            nodes=[
+                {
+                    "id": "screen",
+                    "agent": "agents/planner@0.1.0",
+                    "decision": node_decision,
+                    "output_map": {"plan": "decision.band"},
+                }
+            ],
+            edges=[{"from": "START", "to": "screen"}, {"from": "screen", "to": "END"}],
+        )
+    )
+
+
+def validate_node(
+    node_decision: dict[str, Any], decision_spec: dict[str, Any] | None = None
+) -> ValidationReport:
+    loaded = DecisionsetLoader(ModuleRegistry.under(REPO_ROOT)).load(SET_REF)
+    # promptset 에 노드 템플릿 (screen) 이 없다 — decision 노드는 템플릿 검사에서 빠져야 한다
+    promptset = PromptsetManifest.model_validate(
+        {
+            "apiVersion": "aaestro/v1",
+            "kind": "Promptset",
+            "metadata": {"name": "test", "version": "0.1.0"},
+            "spec": {"engine": "jinja2", "templates": {"system": {"file": "sys.j2"}}},
+        }
+    )
+    return validate_deployment(
+        [decision_graph(node_decision)],
+        manifests={"planner": agent(decision_spec)},
+        resolvable_refs={PROMPTSET_REF, SET_REF},
+        promptsets={PROMPTSET_REF: promptset},
+        decisionsets={SET_REF: loaded},
+        decision_providers=PROVIDERS,
+    )
+
+
+def node_codes(report: ValidationReport) -> list[ErrorCode]:
+    return [f.code for f in report.findings if f.check == "decision_nodes"]
+
+
+def test_validate_decision_node_resolved_passes_without_a_node_template():
+    report = validate_node(
+        {"question": "triage.needs_research", "state": {"plan": "state.plan"}}, decision()
+    )
+
+    assert report.ok, report.findings
+
+
+def test_validate_decision_node_agent_without_spec_decision_is_mod_001():
+    report = validate_node({"question": "triage.needs_research", "state": {"plan": "state.plan"}})
+
+    assert node_codes(report) == [ErrorCode.MOD_001]
+    assert report.findings[0].details["node_id"] == "screen"
+
+
+@pytest.mark.parametrize("question", ["other.needs_research", "triage.no_such_question"])
+def test_validate_decision_node_unresolved_question_is_mod_001(question):
+    report = validate_node({"question": question, "state": {"plan": "state.plan"}}, decision())
+
+    assert node_codes(report) == [ErrorCode.MOD_001]
+    assert "no_such_question" not in str(report.findings)
+
+
+@pytest.mark.parametrize(
+    "state",
+    [{}, {"plan": "state.plan", "query": "state.query"}, {"draft": "state.plan"}],
+)
+def test_validate_decision_node_state_slots_mismatch_is_mod_004(state):
+    report = validate_node({"question": "triage.needs_research", "state": state}, decision())
+
+    assert node_codes(report) == [ErrorCode.MOD_004]
+    assert report.findings[0].details["slots"] == ["plan"]

@@ -49,7 +49,7 @@ if TYPE_CHECKING:
         GroupManifest,
         MemorySpaceRef,
     )
-    from aaestro.core.topology import GraphTopology, NodeSpec
+    from aaestro.core.topology import GraphTopology, NodeDecision, NodeSpec
     from aaestro.modules.decisionset import LoadedDecisionset
     from aaestro.modules.promptset import PromptsetManifest
 
@@ -64,10 +64,13 @@ _USE_SLOTS = {
 
 
 def _nodes_by_agent(topology: GraphTopology) -> dict[str, list[NodeSpec]]:
-    """에이전트 이름 → 그 에이전트가 맡은 노드들. 한 에이전트가 여러 노드를 맡을 수 있다."""
+    """에이전트 이름 → 그 에이전트가 맡은 프롬프트 노드들. 한 에이전트가 여러 노드를 맡을 수 있다.
+
+    decision 노드는 뺀다 — 템플릿을 렌더하지 않는다 (04 Compatibility 3).
+    """
     grouped: dict[str, list[NodeSpec]] = {}
     for node in topology.spec.nodes:
-        if node.agent is None:
+        if node.agent is None or node.decision is not None:
             continue
         grouped.setdefault(agent_name(node.agent), []).append(node)
     return grouped
@@ -227,6 +230,7 @@ class DeployValidator:
             findings.extend(self._check_connections(topology))
             findings.extend(self._check_mode_rules(topology))
             findings.extend(self._check_node_templates(topology))
+            findings.extend(self._check_decision_nodes(topology))
             findings.extend(self._check_state_compaction(topology))
             warnings.extend(self._warn_unbounded_state(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
@@ -672,6 +676,69 @@ class DeployValidator:
                 )
             )
         return findings
+
+    def _check_decision_nodes(self, topology: GraphTopology) -> list[Finding]:
+        """decision 노드의 질문이 그 에이전트의 decisionset 으로 해석되고 조각이 맞는지.
+
+        - 에이전트에 ``spec.decision`` 이 없거나 alias · 질문이 해석되지 않으면 ``MOD_001``
+        - 노드의 ``decision.state`` 키가 질문의 state 조각과 다르면 ``MOD_004``
+
+        해석되지 않은 set ref 는 module_refs 가 보고하므로 건너뛴다 (``_decision_problems`` 선례).
+        """
+        findings: list[Finding] = []
+        for node in topology.spec.nodes:
+            if node.agent is None or node.decision is None:
+                continue
+            bound = agent_name(node.agent)
+            manifest = self.manifests.get(bound)
+            if manifest is None:
+                continue  # agent_refs 가 이미 보고했다
+            details: dict[str, Any] = {
+                "graph": topology.metadata.name,
+                "node_id": node.id,
+                "agent": bound,
+            }
+            problem = self._decision_node_problem(manifest.spec.decision, node.decision)
+            if problem is not None:
+                code, message, extra = problem
+                findings.append(
+                    Finding(
+                        check="decision_nodes",
+                        code=code,
+                        message=message,
+                        details={**details, **extra},
+                    )
+                )
+        return findings
+
+    def _decision_node_problem(
+        self, declared: DecisionSpec | None, asked: NodeDecision
+    ) -> tuple[ErrorCode, str, dict[str, Any]] | None:
+        """decision 노드 하나의 문제 — (코드, 메시지, details), 없으면 None."""
+        if declared is None:
+            return ErrorCode.MOD_001, "decision node agent declares no spec.decision", {}
+        alias, _, question_name = asked.question.partition(".")
+        set_ref = {s.alias: s.ref for s in declared.sets}.get(alias)
+        if set_ref is None:
+            return ErrorCode.MOD_001, "question alias is not a declared set", {}
+        loaded = self.decisionsets.get(set_ref)
+        if loaded is None:
+            return None  # 해석 실패는 module_refs 가, 읽기 실패는 호출자가 보고한다
+        question = loaded.manifest.spec.questions.get(question_name)
+        if question is None:
+            return (
+                ErrorCode.MOD_001,
+                "question is not declared in the decisionset",
+                {"module_ref": set_ref},
+            )
+        slots, given = set(question.state), set(asked.state)
+        if slots != given:
+            return (
+                ErrorCode.MOD_004,
+                "decision node state does not match the question state slots",
+                {"module_ref": set_ref, "slots": sorted(slots), "node_state": sorted(given)},
+            )
+        return None
 
     def _check_decisions(self) -> list[Finding]:
         """결정 모델 선언이 닫혀 있는지 (01 Contract Validation 9, 02 Manifest Rules 8).

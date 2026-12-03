@@ -204,6 +204,18 @@ class TaskKey(NamedTuple):
         return cls(caller=None, task_id=task_id)
 
 
+class DecisionAsk(BaseModel):
+    """The question a graph decision node asks — answered by one decision, not the LLM loop.
+
+    그래프 decision 노드가 넣는 질문 (``alias.question``). 질문의 state 조각은 태스크 ``input``
+    의 키다 (조각 이름 → 값). direct · A2A 태스크에는 실리지 않는다 (02 Decision Tasks 5).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    question: str
+
+
 class TaskRequest(BaseModel):
     """A unit of work handed to an agent.
 
@@ -219,6 +231,8 @@ class TaskRequest(BaseModel):
     input: dict[str, Any] = Field(default_factory=dict)
     config: TaskConfig = Field(default_factory=TaskConfig)
     trace: TraceContext
+    decision: DecisionAsk | None = None
+    """있으면 LLM 루프 대신 결정 한 번으로 답한다 — 오케스트레이터만 채운다."""
     caller: str | None = None
     """A2A 로 받은 태스크의 **확인된** 호출자 — 피호출자의 수신 입구만 채운다 (#279).
 

@@ -728,3 +728,87 @@ def test_model_overrides_keep_the_api_version_alias_when_dumped():
     assert dumped["apiVersion"] == "aaestro/v1"
     assert "api_version" not in dumped
     assert GraphTopology.model_validate(dumped).node("planner").model.name == "m"
+
+
+# --- decision 노드 (#598, 04 Decision Nodes) ------------------------------------------
+
+
+def decision_node(**overrides) -> dict:
+    node = {
+        "id": "screen",
+        "agent": "agents/planner@0.1.0",
+        "decision": {"question": "triage.needs_research", "state": {"plan": "state.plan"}},
+        "output_map": {"plan": "decision.band"},
+    }
+    node.update(overrides)
+    return node
+
+
+def decision_graph(node: dict | None = None, edges: list | None = None) -> GraphTopology:
+    return GraphTopology.model_validate(
+        mission_dict(
+            nodes=[node or decision_node()],
+            edges=edges or [{"from": "START", "to": "screen"}, {"from": "screen", "to": "END"}],
+        )
+    )
+
+
+def test_validate_topology_decision_node_is_accepted():
+    topology = decision_graph()
+
+    validate_topology(topology, state_fields=frozenset({"plan", "query"}))
+    assert topology.spec.nodes[0].decision.question == "triage.needs_research"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"agent": None, "graph": "graphs/sub@1.0.0"},
+        {"input_map": {"plan": "state.plan"}},
+        {"model": {"name": "claude-haiku-4-5"}},
+        {"decision": {"question": "needs_research", "state": {}}},
+        {"decision": {"question": "a.b.c", "state": {}}},
+        {"decision": {"question": "triage.needs_research", "state": {"plan": "literal"}}},
+        {"decision": {"question": "triage.needs_research", "fields": []}},
+    ],
+)
+def test_node_spec_malformed_decision_node_is_rejected(change):
+    with pytest.raises(ValidationError):
+        decision_graph(decision_node(**change))
+
+
+def test_validate_topology_decision_node_without_default_edge_raises_graph_001():
+    topology = decision_graph(
+        edges=[
+            {"from": "START", "to": "screen"},
+            {"from": "screen", "to": "END", "condition": 'state.plan == "act"'},
+        ]
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        validate_topology(topology)
+    assert_graph_001(exc_info)
+    assert exc_info.value.details["node_id"] == "screen"
+
+
+@pytest.mark.parametrize("source", ["output.plan", "decision.verdict", "band", "decision."])
+def test_validate_topology_decision_node_output_outside_decision_raises_graph_001(source):
+    topology = decision_graph(decision_node(output_map={"plan": source}))
+
+    with pytest.raises(AaestroError) as exc_info:
+        validate_topology(topology)
+    assert_graph_001(exc_info)
+    assert exc_info.value.details["details_key"] == "plan"
+
+
+def test_validate_topology_decision_state_unknown_field_raises_graph_001():
+    topology = decision_graph(
+        decision_node(
+            decision={"question": "triage.needs_research", "state": {"plan": "state.nope"}}
+        )
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        validate_topology(topology, state_fields=frozenset({"plan"}))
+    assert_graph_001(exc_info)
+    assert "decision.state" in exc_info.value.message

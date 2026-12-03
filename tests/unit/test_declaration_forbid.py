@@ -230,9 +230,9 @@ def test_group_unknown_key_is_rejected():
 def test_graph_unknown_key_is_rejected():
     with pytest.raises(ValidationError) as exc_info:
         GraphTopology.model_validate(
-            _with(mission_dict(), ["spec", "nodes", 0], "decision", {"question": "x.y"})
+            _with(mission_dict(), ["spec", "nodes", 0], "decisions", {"question": "x.y"})
         )
-    assert exc_info.value.errors()[0]["loc"] == ("spec", "nodes", 0, "decision")
+    assert exc_info.value.errors()[0]["loc"] == ("spec", "nodes", 0, "decisions")
 
 
 def test_graph_unknown_connection_key_is_rejected():
