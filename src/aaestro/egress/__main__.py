@@ -48,15 +48,24 @@ OPENAI_COMPAT_UPSTREAM_ENV = "AAESTRO_EGRESS_OPENAI_COMPAT_UPSTREAM"
 """OpenAI 호환 provider 의 주소 — ``/v1`` **앞까지** (``https://api.openai.com``). 기본값이 없다:
 어느 서버를 가리키는지는 배치가 정한다."""
 OPENAI_COMPAT_KEY_ENV = "OPENAI_COMPAT_API_KEY"  # noqa: S105 — 키 이름이지 값이 아니다
-PROXY_HELD_SECRETS = frozenset({ANTHROPIC_KEY_ENV, OPENAI_COMPAT_KEY_ENV})
+KEYS_ENV_SUFFIX = "S"
+"""복수 키 env — 단수 이름에 ``S`` (``ANTHROPIC_API_KEYS``), 값은 쉼표로 (#360). 프록시가 429 를
+받은 키를 쉬게 하고 다음 키로 넘긴다. 단수와 함께 쓰면 기동하지 않는다."""
+ANTHROPIC_KEYS_ENV = ANTHROPIC_KEY_ENV + KEYS_ENV_SUFFIX
+OPENAI_COMPAT_KEYS_ENV = OPENAI_COMPAT_KEY_ENV + KEYS_ENV_SUFFIX
+PROXY_HELD_SECRETS = frozenset(
+    {ANTHROPIC_KEY_ENV, OPENAI_COMPAT_KEY_ENV, ANTHROPIC_KEYS_ENV, OPENAI_COMPAT_KEYS_ENV}
+)
 """프록시가 provider 호출에만 쓰는 비밀 — 원격 MCP 자격 목록에 올릴 수 없다."""
 MCP_TOKENS_ENV = "AAESTRO_EGRESS_MCP_TOKENS"
+DECISION_KEYS_ENV_PREFIX = "AAESTRO_EGRESS_DECISION_KEYS_"
 DECISION_PROVIDERS_ENV = "AAESTRO_EGRESS_DECISION_PROVIDERS"
 """결정 provider — 설정 ``decision.providers`` 와 같은 모양의 JSON 객체 (#595). 프록시는 설정 파일을
 읽지 않으므로 배포가 같은 선언을 실어 준다. 비우면 결정 provider 를 종단하지 않는다 (404)."""
 DECISION_KEY_ENV_PREFIX = "AAESTRO_EGRESS_DECISION_KEY_"
 """결정 provider 키 — 뒤에 provider 이름 대문자 (``-`` 는 ``_``). ``AAESTRO_`` 접두사라 원격 MCP
-자격 목록에 올릴 수 없고 (``_mcp_tokens``), 에이전트 ``env_allowlist`` 에도 적을 수 없다."""
+자격 목록에 올릴 수 없고 (``_mcp_tokens``), 에이전트 ``env_allowlist`` 에도 적을 수 없다.
+복수 키는 ``AAESTRO_EGRESS_DECISION_KEYS_<NAME>`` (#360)."""
 REGISTRY_ROOT_ENV_PREFIX = "AAESTRO_REGISTRY_ROOT_"
 """``registry.roots`` 의 루트별 env — 뒤에 키 이름 대문자 (`..._GRAPHS`). 프록시는 설정 파일을
 읽지 않으므로 (비밀을 쥔 컴포넌트라 입력을 줄인다) 배포가 이 env 로 같은 루트를 실어 준다."""
@@ -102,7 +111,7 @@ def settings(environ: Mapping[str, str]) -> dict[str, Any]:
             environ,
             private,
         ),
-        "anthropic_key": _key(environ, ANTHROPIC_KEY_ENV),
+        **_provider_keys(environ, "anthropic", ANTHROPIC_KEY_ENV),
         **_openai_compat(environ, private),
         "decision_providers": _decision_providers(environ, private),
         "allow_plaintext": environ.get(PLAINTEXT_UPSTREAM_ENV, "").lower() == "true",
@@ -164,20 +173,20 @@ def port_setting(environ: Mapping[str, str], key: str, default: int) -> int:
     return port
 
 
-def _openai_compat(environ: Mapping[str, str], private: frozenset[str]) -> dict[str, str]:
+def _openai_compat(environ: Mapping[str, str], private: frozenset[str]) -> dict[str, Any]:
     """OpenAI 호환 upstream 설정 — 주소와 키는 **함께** 있어야 한다.
 
     하나만 있으면 provider 가 조용히 등록되지 않고, 에이전트는 호출할 때에야 404 를 본다.
     키가 필요 없는 로컬 서버도 자리를 채운다 — 프록시는 에이전트 신원을 떼고 이 값을 싣는다.
     """
     raw = environ.get(OPENAI_COMPAT_UPSTREAM_ENV, "").strip()
-    key = _key(environ, OPENAI_COMPAT_KEY_ENV)
-    if not raw and not key:
-        return {"openai_compat_upstream": "", "openai_compat_key": ""}
-    if not raw or not key:
+    keys = _provider_keys(environ, "openai_compat", OPENAI_COMPAT_KEY_ENV)
+    if not raw and not keys["openai_compat_key"]:
+        return {"openai_compat_upstream": "", **keys}
+    if not raw or not keys["openai_compat_key"]:
         raise _config(
             "openai-compat upstream and key must be set together",
-            [OPENAI_COMPAT_UPSTREAM_ENV, OPENAI_COMPAT_KEY_ENV],
+            [OPENAI_COMPAT_UPSTREAM_ENV, OPENAI_COMPAT_KEY_ENV, OPENAI_COMPAT_KEYS_ENV],
         )
     upstream = _upstream(raw, OPENAI_COMPAT_UPSTREAM_ENV, environ, private)
     if urlsplit(upstream).path.rstrip("/").endswith("/v1"):
@@ -187,13 +196,13 @@ def _openai_compat(environ: Mapping[str, str], private: frozenset[str]) -> dict[
             "v1/chat/completions itself",
             [OPENAI_COMPAT_UPSTREAM_ENV],
         )
-    return {"openai_compat_upstream": upstream, "openai_compat_key": key}
+    return {"openai_compat_upstream": upstream, **keys}
 
 
 def _decision_providers(
     environ: Mapping[str, str], private: frozenset[str]
-) -> dict[str, tuple[Any, str]]:
-    """결정 provider 이름 → (선언, 키). 선언은 설정과 같은 모델로 검증한다.
+) -> dict[str, tuple[Any, tuple[str, ...]]]:
+    """결정 provider 이름 → (선언, 키들). 선언은 설정과 같은 모델로 검증한다.
 
     평문 ``http`` 는 그 provider 의 ``allow_plaintext`` **와** 사설 목적지 명시가 둘 다 있어야 한다
     (03 Egress 결정 모델 행) — 루프백도 예외가 아니다. 키가 없는 provider 는 기동하지 않는다
@@ -212,11 +221,11 @@ def _decision_providers(
         # 메시지가 받은 값 (URL) 을 되비출 수 있다 — 위치만 남기고 체인을 끊는다
         raise _config("decision providers setting is not a valid providers mapping",
                       [DECISION_PROVIDERS_ENV]) from None  # fmt: skip
-    resolved: dict[str, tuple[Any, str]] = {}
+    resolved: dict[str, tuple[Any, tuple[str, ...]]] = {}
     for name, provider in declared.items():
         key_env = decision_key_env(name)
-        key = _key(environ, key_env)
-        if not key:
+        keys = _keys(environ, key_env, decision_keys_env(name))
+        if not keys:
             raise _config("decision provider has no key", [DECISION_PROVIDERS_ENV, key_env])
         plaintext = urlsplit(provider.base_url).scheme == "http"
         if plaintext and not plaintext_allowed(
@@ -227,13 +236,43 @@ def _decision_providers(
                 "the destination listed as private",
                 [DECISION_PROVIDERS_ENV, PRIVATE_DESTINATIONS_ENV],
             )
-        resolved[name] = (provider, key)
+        resolved[name] = (provider, keys)
     return resolved
 
 
 def decision_key_env(provider: str) -> str:
     """결정 provider 의 키 env 이름 — ``posek-2`` → ``AAESTRO_EGRESS_DECISION_KEY_POSEK_2``."""
     return DECISION_KEY_ENV_PREFIX + provider.upper().replace("-", "_")
+
+
+def decision_keys_env(provider: str) -> str:
+    """결정 provider 의 복수 키 env 이름 — ``jev`` → ``AAESTRO_EGRESS_DECISION_KEYS_JEV``."""
+    return DECISION_KEYS_ENV_PREFIX + provider.upper().replace("-", "_")
+
+
+def _provider_keys(environ: Mapping[str, str], name: str, setting: str) -> dict[str, Any]:
+    """``<name>_key`` (첫 키 — 하나일 때의 표기) 와 ``<name>_keys`` (모든 키) 설정."""
+    keys = _keys(environ, setting, setting + KEYS_ENV_SUFFIX)
+    return {f"{name}_key": keys[0] if keys else "", f"{name}_keys": keys}
+
+
+def _keys(environ: Mapping[str, str], single: str, plural: str) -> tuple[str, ...]:
+    """단수 env 의 키 하나 또는 복수 env 의 키들 (쉼표로) — 없으면 빈 튜플 (#360).
+
+    둘을 함께 두면 어느 쪽이 쓰이는지 모호하고, 빈 항목 · 같은 키의 반복은 오설정이다 — 기동하지
+    않는다. 키 값은 메시지에 싣지 않는다.
+    """
+    key = _key(environ, single)
+    raw = environ.get(plural)
+    if raw is None:
+        return (key,) if key else ()
+    if key:
+        raise _config("set either the single provider key or the key list, not both",
+                      [single, plural])  # fmt: skip
+    keys = tuple(entry.strip() for entry in raw.split(","))
+    if not all(keys) or len(set(keys)) != len(keys):
+        raise _config("provider key list has a blank or repeated entry", [plural])
+    return keys
 
 
 def _key(environ: Mapping[str, str], setting: str) -> str:
@@ -339,6 +378,7 @@ async def run(config: dict[str, Any], *, metrics: Metrics | None = None) -> None
                 mode=config["mode"],
                 routers=_mcp_routers(config, access),
                 decision_upstreams=decision_upstreams(config),
+                metrics=metrics,
             ),
             host="0.0.0.0",  # noqa: S104
             port=config["provider_port"],
@@ -379,6 +419,8 @@ def provider_upstreams(config: Mapping[str, Any]) -> dict[str, Any]:
             base_url=config["anthropic_upstream"],
             target="anthropic",
             api_key=config["anthropic_key"],
+            # settings() 는 늘 싣는다 — 단수만 적은 설정 사전도 받는다
+            api_keys=config.get("anthropic_keys", ()),
             endpoints=ANTHROPIC_ENDPOINTS,
             request_headers=ANTHROPIC_REQUEST_HEADERS,
         )
@@ -387,6 +429,7 @@ def provider_upstreams(config: Mapping[str, Any]) -> dict[str, Any]:
             base_url=config["openai_compat_upstream"],
             target="openai-compat",
             api_key=config["openai_compat_key"],
+            api_keys=config.get("openai_compat_keys", ()),
             key_header=OPENAI_COMPAT_KEY_HEADER,
             key_scheme=OPENAI_COMPAT_KEY_SCHEME,
             endpoints=OPENAI_COMPAT_ENDPOINTS,
@@ -409,14 +452,14 @@ def decision_upstreams(config: Mapping[str, Any]) -> dict[str, Any]:
             base_url=provider.base_url.rstrip("/"),
             target=name,
             resource=ResourceKind.DECISION,
-            api_key=key,
+            api_keys=keys,
             # shortcut: 자격 자리는 Jev 와이어 (Authorization: Bearer) 하나다, 다른 kind 가 오면
             # DECISION_ENDPOINTS 처럼 kind 별 표로 옮긴다
             key_header="authorization",
             key_scheme="Bearer",
             endpoints=DECISION_ENDPOINTS[provider.kind],
         )
-        for name, (provider, key) in config["decision_providers"].items()
+        for name, (provider, keys) in config["decision_providers"].items()
     }
 
 

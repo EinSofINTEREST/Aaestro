@@ -1,0 +1,277 @@
+"""Credential pool — the proxy rotates a provider's keys on 429 (#360)."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+
+import httpx
+import pytest
+import structlog
+from prometheus_client import generate_latest
+
+from aaestro.core.errors import AaestroError
+from aaestro.egress.__main__ import decision_upstreams, provider_upstreams, settings
+from aaestro.egress.providers import (
+    ANTHROPIC_ENDPOINTS,
+    DEFAULT_KEY_COOLDOWN_S,
+    MAX_KEY_COOLDOWN_S,
+    Upstream,
+    _cooldown_s,
+    create_provider_app,
+)
+from aaestro.observability.metrics import Metrics
+from tests.unit.egress.test_connect import Registry
+
+FIRST, SECOND = "sk-first-pool-key-0001", "sk-second-pool-key-0002"
+REGISTRY_ENV = {
+    "AAESTRO_ACCESS_URL": "http://control-plane:8000",
+    "AAESTRO_ACCESS_ENFORCER_TOKEN": "enforcer-secret",
+}
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class Provider:
+    """upstream 대역 — 키마다 답할 상태를 정하고, 받은 (키, 본문) 을 남긴다."""
+
+    def __init__(self, statuses: dict[str, int], *, retry_after: str | None = "30") -> None:
+        self.statuses = statuses
+        self.retry_after = retry_after
+        self.seen: list[tuple[str, bytes]] = []
+
+    def handle(self, request: httpx.Request) -> httpx.Response:
+        key = request.headers["x-api-key"]
+        self.seen.append((key, request.content))
+        status = self.statuses.get(key, 200)
+        if status == 200:
+            return httpx.Response(200, stream=httpx.ByteStream(b'{"ok": true}'))
+        headers = {"content-type": "application/json"}
+        if self.retry_after is not None:
+            headers["retry-after"] = self.retry_after
+        # 받은 키와 풀의 다른 키를 되비춘다 — 응답 가림이 모든 키를 덮는지 본다
+        echo = f"rate limited for {key}; also {FIRST} and {SECOND}"
+        headers["x-request-id"] = f"{FIRST}-{SECOND}"
+        body = {"type": "error", "error": {"type": "rate_limit_error", "message": echo}}
+        return httpx.Response(status, headers=headers, stream=httpx.ByteStream(
+            json.dumps(body).encode()))  # fmt: skip
+
+    @property
+    def keys(self) -> list[str]:
+        return [key for key, _ in self.seen]
+
+
+def proxy(provider: Provider, clock: Clock, *, keys=(FIRST, SECOND), metrics=None):
+    registry = Registry()
+    registry.allowed.add("anthropic")
+    upstream = Upstream(
+        base_url="https://api.anthropic.com",
+        target="anthropic",
+        api_keys=keys,
+        endpoints=ANTHROPIC_ENDPOINTS,
+    )
+    app = create_provider_app(
+        registry,
+        {"anthropic": upstream},
+        http=httpx.AsyncClient(transport=httpx.MockTransport(provider.handle)),
+        metrics=metrics,
+        clock=clock,
+    )
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://egress")
+
+
+async def call(client: httpx.AsyncClient, text: str = "hello") -> httpx.Response:
+    return await client.post(
+        "/anthropic/v1/messages",
+        json={"messages": [text]},
+        headers={"x-api-key": "cred-researcher"},
+    )
+
+
+def key_id(key: str) -> str:
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def assert_no_key(*texts: str) -> None:
+    for text in texts:
+        for key in (FIRST, SECOND):
+            # 키 전체와 식별 가능한 앞 조각 (redact 가 가리는 4자 이상의 가장자리)
+            assert key not in text and key[:8] not in text
+
+
+async def test_a_429_on_the_first_key_resends_the_same_body_with_the_second():
+    provider = Provider({FIRST: 429})
+    with structlog.testing.capture_logs() as logs:
+        async with proxy(provider, Clock()) as client:
+            response = await call(client, "same body")
+
+    assert response.status_code == 200
+    assert provider.keys == [FIRST, SECOND]
+    assert provider.seen[0][1] == provider.seen[1][1] and b"same body" in provider.seen[1][1]
+    [warning] = [e for e in logs if e["log_level"] == "warning"]
+    assert (warning["key_id"], warning["next_key_id"]) == (key_id(FIRST), key_id(SECOND))
+    assert_no_key(json.dumps(logs))
+
+
+async def test_a_cooling_key_is_skipped_until_its_retry_after_passes():
+    provider, clock = Provider({FIRST: 429}), Clock()
+    async with proxy(provider, clock) as client:
+        await call(client)  # FIRST 429 → SECOND, FIRST 는 30초 쉰다
+        provider.statuses.clear()
+        provider.seen.clear()
+        clock.now += 10
+        await call(client)  # 차례는 FIRST 지만 쉬는 중 — SECOND
+        clock.now += 21
+        await call(client)  # FIRST 가 풀렸다
+
+    assert provider.keys == [SECOND, FIRST]
+
+
+async def test_when_every_key_cools_the_429_goes_back_and_nothing_is_resent():
+    provider, clock = Provider({FIRST: 429, SECOND: 429}), Clock()
+    async with proxy(provider, clock) as client:
+        first = await call(client)
+        provider.seen.clear()
+        clock.now += 5
+        second = await call(client)
+
+    # 첫 요청: 한 번 재전송하고 둘째 키의 429 를 돌려준다 — 그 이상은 없다
+    assert first.status_code == 429 and second.status_code == 429
+    # 모두 쉬는 중이면 가장 먼저 풀리는 키로 한 번만 보낸다 — 재전송 없음
+    assert provider.keys == [FIRST]
+    assert second.headers["retry-after"] == "30"
+
+
+async def test_a_single_key_still_sends_every_request_and_passes_the_429_through():
+    provider, clock = Provider({FIRST: 429}), Clock()
+    async with proxy(provider, clock, keys=(FIRST,)) as client:
+        responses = [await call(client), await call(client)]
+
+    assert [r.status_code for r in responses] == [429, 429]
+    assert provider.keys == [FIRST, FIRST]
+
+
+async def test_no_key_of_the_pool_reaches_the_agent_in_headers_or_error_body():
+    provider = Provider({FIRST: 429, SECOND: 429})
+    async with proxy(provider, Clock()) as client:
+        response = await call(client)
+
+    assert response.status_code == 429
+    assert_no_key(response.text, json.dumps(dict(response.headers)))
+
+
+async def test_the_cooldown_gauge_counts_cooling_keys_without_naming_them():
+    metrics, clock = Metrics(), Clock()
+    provider = Provider({FIRST: 429}, retry_after="30")
+    gauge = metrics.gauge("aaestro_egress_key_cooldown")
+    async with proxy(provider, clock, metrics=metrics) as client:
+        assert gauge.labels(provider="anthropic")._value.get() == 0  # noqa: SLF001
+        await call(client)
+        exposed = generate_latest(metrics.registry).decode()
+        clock.now += 31
+        after = generate_latest(metrics.registry).decode()
+
+    assert 'aaestro_egress_key_cooldown{provider="anthropic"} 1.0' in exposed
+    assert 'aaestro_egress_key_cooldown{provider="anthropic"} 0.0' in after
+    assert_no_key(exposed)
+
+
+@pytest.mark.parametrize(
+    ("headers", "expected"),
+    [
+        ({"retry-after": "12"}, 12.0),
+        ({"retry-after-ms": "1500", "retry-after": "9"}, 1.5),
+        ({"retry-after": "Wed, 21 Oct 2026 07:28:00 GMT"}, DEFAULT_KEY_COOLDOWN_S),
+        ({"retry-after": "-3"}, DEFAULT_KEY_COOLDOWN_S),
+        ({"retry-after": "nan"}, DEFAULT_KEY_COOLDOWN_S),
+        ({"retry-after": "99999999"}, MAX_KEY_COOLDOWN_S),
+        ({}, DEFAULT_KEY_COOLDOWN_S),
+    ],
+)
+def test_the_cooldown_follows_the_retry_hint(headers, expected):
+    assert _cooldown_s(httpx.Headers(headers)) == expected
+
+
+def test_upstream_takes_one_key_or_many():
+    assert Upstream(base_url="https://x", target="x", api_key="k").api_keys == ("k",)
+    many = Upstream(base_url="https://x", target="x", api_keys=("a", "b"))
+    assert (many.api_key, many.api_keys) == ("a", ("a", "b"))
+    with pytest.raises(ValueError):
+        Upstream(base_url="https://x", target="x")
+    with pytest.raises(ValueError):
+        Upstream(base_url="https://x", target="x", api_key="b", api_keys=("a", "b"))
+
+
+def test_the_key_list_setting_builds_a_pool():
+    found = settings({**REGISTRY_ENV, "ANTHROPIC_API_KEYS": f" {FIRST} , {SECOND} "})
+    [upstream] = provider_upstreams(found).values()
+    assert upstream.api_keys == (FIRST, SECOND)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"ANTHROPIC_API_KEY": FIRST, "ANTHROPIC_API_KEYS": SECOND},
+        {"ANTHROPIC_API_KEYS": f"{FIRST},,{SECOND}"},
+        {"ANTHROPIC_API_KEYS": f"{FIRST},{FIRST}"},
+        {"ANTHROPIC_API_KEYS": " "},
+        {"OPENAI_COMPAT_API_KEYS": f"{FIRST},"},
+    ],
+)
+def test_an_ambiguous_or_malformed_key_list_refuses_to_start_without_echoing(extra):
+    with pytest.raises(AaestroError) as caught:
+        settings({**REGISTRY_ENV, **extra})
+    assert caught.value.code == "CFG_001"
+    assert_no_key(str(caught.value), json.dumps(caught.value.details))
+
+
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEYS", "OPENAI_COMPAT_API_KEYS"])
+def test_key_lists_cannot_be_sent_to_mcp_servers(name):
+    with pytest.raises(AaestroError):
+        settings({**REGISTRY_ENV, "AAESTRO_EGRESS_MCP_TOKENS": name})
+
+
+async def test_a_decision_provider_rotates_its_keys_too():
+    environ = {
+        **REGISTRY_ENV,
+        "AAESTRO_EGRESS_DECISION_PROVIDERS": json.dumps(
+            {"jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", "locales": ["en"]}}
+        ),
+        "AAESTRO_EGRESS_DECISION_KEYS_JEV": f"{FIRST},{SECOND}",
+    }
+    seen: list[str] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        key = request.headers["authorization"].removeprefix("Bearer ")
+        seen.append(key)
+        status = 429 if key == FIRST else 200
+        return httpx.Response(status, stream=httpx.ByteStream(b"{}"))
+
+    registry, metrics = Registry(), Metrics()
+    registry.allowed.add("jev")
+    app = create_provider_app(
+        registry,
+        {},
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+        decision_upstreams=decision_upstreams(settings(environ)),
+        metrics=metrics,
+        clock=Clock(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://egress"
+    ) as client:
+        response = await client.post(
+            "/decision/jev/v1/systemone",
+            json={},
+            headers={"authorization": "Bearer cred-researcher"},
+        )
+
+    assert response.status_code == 200 and seen == [FIRST, SECOND]
+    exposed = generate_latest(metrics.registry).decode()
+    assert 'aaestro_egress_key_cooldown{provider="decision:jev"} 1.0' in exposed

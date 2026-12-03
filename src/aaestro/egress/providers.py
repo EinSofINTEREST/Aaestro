@@ -12,7 +12,10 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Mapping, Sequence
+import hashlib
+import math
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from http.cookiejar import CookieJar, DefaultCookiePolicy
 from typing import Any
@@ -40,6 +43,7 @@ from aaestro.egress.connect import (
 from aaestro.egress.mcp import MCP_PREFIX
 from aaestro.egress.redact import error_body, redact
 from aaestro.http_auth import AdmitBeforeRouting
+from aaestro.observability.metrics import Metrics
 
 log = structlog.get_logger(__name__)
 
@@ -90,6 +94,12 @@ EGRESS_ERROR_CODE_HEADER = "x-aaestro-egress-error-code"
 _BODY_HEADERS = frozenset({"content-type", "content-encoding"})
 """프록시가 다시 쓴 에러 본문에는 맞지 않는 헤더 — JSON 으로 새로 직렬화하고 디코딩한 뒤다."""
 
+RATE_LIMITED = 429
+DEFAULT_KEY_COOLDOWN_S = 60.0
+"""429 가 ``Retry-After`` 를 싣지 않았을 때 그 키를 빼 두는 시간 (#360)."""
+MAX_KEY_COOLDOWN_S = 3600.0
+"""upstream 이 준 ``Retry-After`` 의 상한 — 큰 값 하나로 키를 사실상 영구히 빼지 않게."""
+
 
 @dataclass(frozen=True)
 class Upstream:
@@ -98,7 +108,8 @@ class Upstream:
     Attributes:
         base_url: provider 주소 (예: ``https://api.anthropic.com``).
         target: 판정 대상 이름 — 모델은 provider 이름, 결정 provider 는 설정의 provider 이름.
-        api_key: 프록시만 쥐는 키.
+        api_key: 프록시만 쥐는 키 — 하나일 때의 표기. 여럿이면 이 값은 ``api_keys`` 의 첫 키다.
+        api_keys: 같은 provider 의 키들 (#360) — 429 를 받은 키를 쉬게 하고 다음 키로 넘긴다.
         key_header: 키를 싣는 헤더.
         key_scheme: 키 앞에 붙는 인증 스킴 (``Bearer``) — 비우면 키만 싣는다.
         request_headers: upstream 으로 통과시키는 요청 헤더 이름(소문자) — 그 밖은 떼어 낸다.
@@ -106,7 +117,7 @@ class Upstream:
 
     base_url: str
     target: str
-    api_key: str
+    api_key: str = ""
     key_header: str = "x-api-key"
     key_scheme: str = ""
     request_headers: frozenset[str] = COMMON_REQUEST_HEADERS
@@ -117,6 +128,55 @@ class Upstream:
 
     호스트 단위 판정만으로 경로를 열어 두면 모델 호출을 허락받은 에이전트가 프록시의 키로
     provider 의 다른(상태를 바꾸는) API 까지 부른다."""
+    api_keys: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        keys = self.api_keys or ((self.api_key,) if self.api_key else ())
+        if not keys or not all(keys):
+            raise ValueError("an upstream needs at least one non-empty key")
+        if self.api_key and self.api_key != keys[0]:
+            raise ValueError("api_key must be the first of api_keys")
+        object.__setattr__(self, "api_keys", keys)
+        object.__setattr__(self, "api_key", keys[0])
+
+
+class KeyPool:
+    """Round-robin over an upstream's keys, skipping keys cooling down after a 429 (#360).
+
+    보호 대상: ``_next`` · ``_until``. 이벤트 루프 하나에서만 바꾸고 바꾸는 메서드에 await 가 없어
+    동시 요청이 그 사이에 끼어들지 못한다. ``_until`` 은 길이가 고정된 리스트라 메트릭 스크레이프
+    스레드가 ``cooling`` 으로 읽어도 안전하다. 프로세스 메모리 — 재시작하면 모든 키가 다시 쓰인다.
+    """
+
+    def __init__(self, keys: tuple[str, ...], clock: Callable[[], float]) -> None:
+        self.keys = keys
+        self._clock = clock
+        self._until = [0.0] * len(keys)
+        self._next = 0
+
+    def pick(self, *, excluding: int | None = None) -> int | None:
+        """다음 차례의 쉬지 않는 키 — 모두 쉬고 있으면 None."""
+        now = self._clock()
+        for step in range(len(self.keys)):
+            index = (self._next + step) % len(self.keys)
+            if index != excluding and self._until[index] <= now:
+                self._next = (index + 1) % len(self.keys)
+                return index
+        return None
+
+    def first(self) -> int:
+        """요청의 첫 키 — 모두 쉬고 있으면 가장 먼저 풀리는 키로 보낸다 (키 하나는 늘 그 키다)."""
+        index = self.pick()
+        if index is None:
+            index = min(range(len(self.keys)), key=self._until.__getitem__)
+        return index
+
+    def cool(self, index: int, seconds: float) -> None:
+        self._until[index] = self._clock() + seconds
+
+    def cooling(self) -> int:
+        now = self._clock()
+        return sum(until > now for until in self._until)
 
 
 def create_provider_app(
@@ -128,12 +188,15 @@ def create_provider_app(
     routers: Sequence[APIRouter] = (),
     resolver: Resolver = resolve,
     decision_upstreams: Mapping[str, Upstream] | None = None,
+    metrics: Metrics | None = None,
+    clock: Callable[[], float] = time.monotonic,
 ) -> FastAPI:
     """Build the termination app — ``/{provider}/{path}`` forwards to that provider.
 
     ``routers`` 는 provider 경로보다 **먼저** 붙는다 — 원격 MCP 종단(``/mcp/{server}``)이
     ``mcp`` 라는 provider 로 잘못 잡히지 않게. 결정 provider 는 ``/decision/{name}/{path}`` 다
-    (#595) — 모델 API 와 같은 판정 · 키 주입 · 응답 가림을 지난다.
+    (#595) — 모델 API 와 같은 판정 · 키 주입 · 응답 가림을 지난다. upstream 마다 키 풀이 하나다
+    (#360) — ``clock`` 은 쿨다운을 재는 단조 시계다.
     """
     client = http or httpx.AsyncClient(timeout=UPSTREAM_TIMEOUT_S)
     # 모든 에이전트의 호출이 이 클라이언트 하나를 지난다 — 쿠키를 기억하면 한 에이전트의 호출에
@@ -158,6 +221,17 @@ def create_provider_app(
         app.include_router(router)
 
     decisions = decision_upstreams or {}
+    pools = {name: KeyPool(upstream.api_keys, clock) for name, upstream in upstreams.items()}
+    decision_pools = {
+        name: KeyPool(upstream.api_keys, clock) for name, upstream in decisions.items()
+    }
+    if metrics is not None:
+        cooldown = metrics.gauge("aaestro_egress_key_cooldown")
+        for name, pool in pools.items():
+            cooldown.labels(provider=name).set_function(pool.cooling)
+        # 모델 provider 와 이름 공간이 겹칠 수 있다 (#740) — 시계열이 합쳐지지 않게 가른다
+        for name, pool in decision_pools.items():
+            cooldown.labels(provider=f"decision:{name}").set_function(pool.cooling)
 
     @app.get(PROVIDERS_PATH)
     async def providers() -> dict[str, list[str]]:
@@ -171,8 +245,9 @@ def create_provider_app(
         if upstream is None:
             return _error(404, "unknown decision provider")
         return await _forward(
-            upstream, path, request, access=access, client=client, resolver=resolver, mode=mode
-        )
+            upstream, decision_pools[name], path, request,
+            access=access, client=client, resolver=resolver, mode=mode,
+        )  # fmt: skip
 
     @app.api_route("/{provider}/{path:path}", methods=["GET", "POST", "PUT", "PATCH", "DELETE"])
     async def forward(provider: str, path: str, request: Request) -> Response:
@@ -180,14 +255,16 @@ def create_provider_app(
         if upstream is None:
             return _error(404, "unknown provider")
         return await _forward(
-            upstream, path, request, access=access, client=client, resolver=resolver, mode=mode
-        )
+            upstream, pools[provider], path, request,
+            access=access, client=client, resolver=resolver, mode=mode,
+        )  # fmt: skip
 
     return app
 
 
 async def _forward(
     upstream: Upstream,
+    pool: KeyPool,
     path: str,
     request: Request,
     *,
@@ -196,7 +273,12 @@ async def _forward(
     resolver: Resolver,
     mode: EgressMode,
 ) -> Response:
-    """판정 → 엔드포인트 검사 → 신원 헤더를 떼고 키를 붙여 전달 → 응답 가림."""
+    """판정 → 엔드포인트 검사 → 신원 헤더를 떼고 키를 붙여 전달 → 응답 가림.
+
+    429 를 받으면 그 키를 쉬게 하고 쉬지 않는 다른 키가 있을 때만 같은 요청을 **한 번** 다시
+    보낸다 (#360) — 재전송을 더 하면 agentd 의 rate limit 재시도와 backoff 가 곱해진다 (05 Retry
+    Layering). 판정은 요청당 한 번이다.
+    """
     # 신원 판정이 엔드포인트 검사보다 먼저다 — 통하지 않는 자격은 어느 엔드포인트에서나
     # 같은 401 이라, 응답 차이로 허용 엔드포인트를 열거하지 못한다 (#495)
     credential = _credential(request)
@@ -224,32 +306,51 @@ async def _forward(
         for name, value in request.headers.items()
         if name.lower() in upstream.request_headers - _HOP_BY_HOP - _IDENTITY_HEADERS
     }
-    headers[upstream.key_header] = _key_value(upstream)
     base = await _pinned_base(upstream.base_url, resolver, headers)
     if base is None:
         log.error("provider plaintext to a public address refused", agent=verdict.agent or "",
                   resource=upstream.resource.value, target=upstream.target)  # fmt: skip
         return _error(502, "plain http is sent only to an upstream that resolves privately")
-    outbound = client.build_request(
-        request.method,
-        f"{base}/{endpoint}",
-        params=request.query_params,
-        headers=headers,
-        content=await request.body(),
-    )
-    try:
-        answer = await client.send(outbound, stream=True)
-    except httpx.HTTPError as err:
+    body = await request.body()
+    index = pool.first()
+    for attempt in range(2):
+        headers[upstream.key_header] = _key_value(upstream, pool.keys[index])
+        outbound = client.build_request(
+            request.method,
+            f"{base}/{endpoint}",
+            params=request.query_params,
+            headers=headers,
+            content=body,
+        )
+        try:
+            answer = await client.send(outbound, stream=True)
+        except httpx.HTTPError as err:
+            log.warning(
+                "provider upstream unreachable",
+                agent=verdict.agent or "",
+                resource=upstream.resource.value,
+                target=upstream.target,
+                exc_info=err,
+            )
+            return _error(502, "provider unreachable")
+        if answer.status_code != RATE_LIMITED:
+            break
+        pool.cool(index, _cooldown_s(answer.headers))
+        following = pool.pick(excluding=index) if attempt == 0 else None
+        if following is None:
+            break
+        await answer.aclose()
         log.warning(
-            "provider upstream unreachable",
+            "provider key rate limited, retrying with the next key",
             agent=verdict.agent or "",
             resource=upstream.resource.value,
             target=upstream.target,
-            exc_info=err,
+            key_id=_key_id(pool.keys[index]),
+            next_key_id=_key_id(pool.keys[following]),
         )
-        return _error(502, "provider unreachable")
+        index = following
     returned = {
-        name: redact(value, upstream.api_key)
+        name: redact(value, upstream.api_keys)
         for name, value in answer.headers.items()
         if _returned(name)
     }
@@ -263,12 +364,12 @@ async def _forward(
             background=BackgroundTask(answer.aclose),
         )
     try:
-        body = await error_body(answer, upstream.api_key)
+        error = await error_body(answer, upstream.api_keys)
     finally:
         await answer.aclose()
     return JSONResponse(
         status_code=answer.status_code,
-        content=body,
+        content=error,
         headers={k: v for k, v in returned.items() if k.lower() not in _BODY_HEADERS},
     )
 
@@ -332,11 +433,31 @@ def _forgetful_jar() -> CookieJar:
     return CookieJar(policy=DefaultCookiePolicy(allowed_domains=[]))
 
 
-def _key_value(upstream: Upstream) -> str:
+def _key_value(upstream: Upstream, key: str) -> str:
     """upstream 으로 보내는 자격 헤더 값 — 스킴이 있으면 ``Bearer <key>`` 모양으로."""
     if not upstream.key_scheme:
-        return upstream.api_key
-    return f"{upstream.key_scheme} {upstream.api_key}"
+        return key
+    return f"{upstream.key_scheme} {key}"
+
+
+def _key_id(key: str) -> str:
+    # 로그에서 키를 가리키는 이름 — 원문이 아니라 해시 앞 8자 (05 Secrets)
+    return hashlib.sha256(key.encode()).hexdigest()[:8]
+
+
+def _cooldown_s(headers: httpx.Headers) -> float:
+    """429 를 받은 키를 쉬게 할 시간 — ``retry-after-ms`` · ``retry-after`` (초), 없으면 기본값.
+
+    HTTP 날짜 형태는 단조 시계와 맞출 수 없어 기본값으로 본다.
+    """
+    for name, scale in (("retry-after-ms", 1000.0), ("retry-after", 1.0)):
+        try:
+            seconds = float(headers.get(name, "")) / scale
+        except ValueError:
+            continue
+        if math.isfinite(seconds) and seconds >= 0:
+            return min(seconds, MAX_KEY_COOLDOWN_S)
+    return DEFAULT_KEY_COOLDOWN_S
 
 
 def _credential(request: Request, *, bearer_only: bool = False) -> str:
@@ -412,7 +533,9 @@ __all__ = [
     "ANTHROPIC_ENDPOINTS",
     "ANTHROPIC_REQUEST_HEADERS",
     "COMMON_REQUEST_HEADERS",
+    "DEFAULT_KEY_COOLDOWN_S",
     "EGRESS_ERROR_CODE_HEADER",
+    "KeyPool",
     "OPENAI_COMPAT_ENDPOINTS",
     "OPENAI_COMPAT_KEY_HEADER",
     "OPENAI_COMPAT_KEY_SCHEME",
