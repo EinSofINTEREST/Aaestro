@@ -301,7 +301,6 @@ async def test_sidecar_start_passes_its_own_hardening_check(client, echo_image):
     에이전트 쪽 테스트의 짝이다. 이미지는 그 내용과 무관해 기존 통합 테스트의 echo 이미지를 쓴다 —
     base 이미지의 `VOLUME` 이 만든 익명 볼륨까지 실제로 거친다.
     """
-    from aaestro.core.manifest import sidecar_host
     from aaestro.runtime.sidecars import McpSidecars
     from tests.fixtures.builders import make_manifest
 
@@ -313,7 +312,7 @@ async def test_sidecar_start_passes_its_own_hardening_check(client, echo_image):
     )  # fmt: skip
     client.ensure_image(echo_image)
     sidecars = McpSidecars(client)
-    name = sidecar_host(DEPLOYMENT, agent, "search")
+    name = sidecars.names.sidecar(DEPLOYMENT, agent, "search")
     docker("rm", "-f", "-v", name, check=False)
     try:
         await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
@@ -336,11 +335,9 @@ async def test_two_deployments_of_an_agent_run_their_own_sidecars(client, echo_i
 
     각 사이드카는 자기 배포의 네트워크에만 붙는다.
     """
-    from aaestro.core.manifest import sidecar_host
-    from aaestro.runtime.sidecars import McpSidecars, sidecar_network
+    from aaestro.runtime.sidecars import McpSidecars
     from tests.fixtures.builders import make_manifest
 
-    # 이름은 DNS 레이블 (63자) 안에 들어야 한다 — 실제 배포 id (`dep-` + 12 hex) 와 같은 길이로 둔다
     tag = uuid.uuid4().hex[:6]
     agent = f"pair-{tag}"
     dep_a, dep_b = f"dep-{tag}aaaaaa", f"dep-{tag}bbbbbb"
@@ -351,7 +348,7 @@ async def test_two_deployments_of_an_agent_run_their_own_sidecars(client, echo_i
     )  # fmt: skip
     client.ensure_image(echo_image)
     sidecars = McpSidecars(client)
-    host_a, host_b = sidecar_host(dep_a, agent, "search"), sidecar_host(dep_b, agent, "search")
+    host_a, host_b = (sidecars.names.sidecar(dep, agent, "search") for dep in (dep_a, dep_b))
     cleanup = (host_a, host_b)
     try:
         await sidecars.start(manifest, {}, deployment=dep_a)
@@ -360,7 +357,7 @@ async def test_two_deployments_of_an_agent_run_their_own_sidecars(client, echo_i
             # echo 이미지는 오래 살지 않으므로 running 이 아니라 존재만 본다
             assert client.find(host) is not None
 
-        net_a, net_b = sidecar_network(dep_a, agent), sidecar_network(dep_b, agent)
+        net_a, net_b = (sidecars.names.network(dep, agent) for dep in (dep_a, dep_b))
         assert net_a != net_b
         assert networks_of_container(host_a) == {net_a}
         assert networks_of_container(host_b) == {net_b}
@@ -393,9 +390,11 @@ def test_a_deployments_sidecar_is_reached_only_from_its_own_network(base_image):
     """같은 에이전트의 두 배포 (#476) — 사이드카 주소는 그 배포의 네트워크에서만 풀리고 답한다.
 
     echo 이미지는 곧 끝나 Docker DNS 에 남지 않으므로, 오래 사는 stand-in 을 base 이미지로
-    같은 이름 · 네트워크에 띄운다 (새 이미지 없음). 주소는 실제 계산 경로 (`sidecar_url`) 에서 온다.
+    같은 이름 · 네트워크에 띄운다 (새 이미지 없음). 주소는 해시 이름 (#889) 으로
+    `sidecar_url` 이 만든다.
     """
-    from aaestro.core.manifest import McpServerSpec, sidecar_host, sidecar_url
+    from aaestro.core.manifest import McpServerSpec, sidecar_url
+    from aaestro.runtime.names import NameKind, hashed_name
     from aaestro.runtime.sidecars import sidecar_network
 
     tag = uuid.uuid4().hex[:6]
@@ -404,13 +403,13 @@ def test_a_deployments_sidecar_is_reached_only_from_its_own_network(base_image):
     spec = McpServerSpec(
         name="search", transport="streamable-http", sidecar={"image": "mcp/search:0.3.0"}
     )
-    hosts = {dep: sidecar_host(dep, agent, "search") for dep in (dep_a, dep_b)}
+    hosts = {dep: hashed_name(NameKind.SIDECAR, dep, agent, "search") for dep in (dep_a, dep_b)}
     nets = {dep: sidecar_network(dep, agent) for dep in (dep_a, dep_b)}
 
     def reach(from_dep: str, to_dep: str) -> str:
         return docker(
             "run", "--rm", "--network", nets[from_dep], "--entrypoint", "python", base_image,
-            "-c", REACH, sidecar_url(to_dep, agent, spec),
+            "-c", REACH, sidecar_url(hosts[to_dep], spec),
         )  # fmt: skip
 
     try:

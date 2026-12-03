@@ -36,7 +36,7 @@ from aaestro.orchestrator.bodies import parsed, then_guard
 from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from aaestro.access.registry import AccessRegistry
 
@@ -161,13 +161,21 @@ class AccessAudiences:
 
 
 def mount_access(
-    app: FastAPI, operator: APIRouter, registry: AccessRegistry, *, enforcer_token: str | None
+    app: FastAPI,
+    operator: APIRouter,
+    registry: AccessRegistry,
+    *,
+    enforcer_token: str | None,
+    sidecar_hosts: Callable[[str, str], Mapping[str, str]] | None = None,
 ) -> AccessAudiences:
     """Attach the three audiences' routes.
 
     ``operator`` 는 이미 control plane 토큰이 걸린 라우터다. 권한 에이전트와 강제 지점의 라우트는
     그 토큰을 요구하지 않으므로 앱에 따로 붙인다. 세 라우터 모두 자격을 **본문을 읽기 전에**
     확인한다 (#462) — 자격이 없으면 본문이 무엇이든 같은 거절이다.
+
+    ``sidecar_hosts`` 는 (배포 id, 에이전트) → 서버별 사이드카 호스트 — 배포 저장소의 이름 표다
+    (#889). 없으면 신원 답의 ``sidecars`` 는 빈 맵이다.
     """
     _mount_operator(operator, registry)
 
@@ -298,8 +306,18 @@ def mount_access(
         except AaestroError as err:
             if err.code != ErrorCode.ACC_001:
                 raise
-        # 배포 id 는 강제 지점이 그 배포의 사이드카 주소를 계산하는 데 쓴다 (#476)
-        return {"agent": agent, "deployment_id": deployment_id, "version": registry.version()}
+        # 사이드카 주소는 이름 표에서 — 이름이 해시라 강제 지점이 계산하지 못한다 (#889)
+        sidecars = (
+            dict(sidecar_hosts(deployment_id, agent))
+            if sidecar_hosts is not None and agent is not None and deployment_id is not None
+            else {}
+        )
+        return {
+            "agent": agent,
+            "deployment_id": deployment_id,
+            "sidecars": sidecars,
+            "version": registry.version(),
+        }
 
     feed = APIRouter(route_class=admit_first(_enforcer_or_agent(registry, enforcer_token)))
 

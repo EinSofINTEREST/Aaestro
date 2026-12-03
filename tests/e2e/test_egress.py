@@ -31,7 +31,7 @@ from typing import Any
 import pytest
 import yaml
 
-from aaestro.core.manifest import sidecar_host
+from aaestro.runtime.names import NameKind, hashed_name
 from aaestro.runtime.sidecars import sidecar_network
 from tests.e2e.conftest import (
     CONTROL_PORT,
@@ -199,9 +199,9 @@ def build_sidecar_image(tmp_path: Path) -> None:
 
 
 def sidecar_names(deployment_id: str) -> tuple[str, str]:
-    """(사이드카 컨테이너, 사이드카 네트워크) — 이름에 배포 id 가 든다 (#476)."""
+    """(사이드카 컨테이너, 사이드카 네트워크) — (배포, 에이전트, 서버) 의 해시다 (#889)."""
     return (
-        sidecar_host(deployment_id, "researcher", "tools"),
+        hashed_name(NameKind.SIDECAR, deployment_id, "researcher", "tools"),
         sidecar_network(deployment_id, "researcher"),
     )
 

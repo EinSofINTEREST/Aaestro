@@ -95,8 +95,7 @@ def test_the_assigned_a2a_port_reaches_the_container():
 def test_the_advertised_host_matches_the_container_name():
     """peer 는 이 이름으로 접속한다 — 해석되지 않으면 카드가 무의미하다.
 
-    컨테이너 이름은 ``aaestro-{agent}-{replica}`` 라 ``manifest.name`` 을
-    광고하면 Docker DNS 가 풀지 못한다.
+    컨테이너 이름은 해시라 (#889) ``manifest.name`` 을 광고하면 Docker DNS 가 풀지 못한다.
     """
     spec = build_container_spec(
         agent_manifest(a2a={"enabled": True}), a2a_port=9137, deployment=TEST_DEPLOYMENT
@@ -111,8 +110,8 @@ def test_the_advertised_host_follows_the_replica():
         agent_manifest(a2a={"enabled": True}), a2a_port=9137, replica=2, deployment=TEST_DEPLOYMENT
     )
 
-    assert spec.env[A2A_HOST_ENV] == spec.name
-    assert spec.name.endswith("-2")
+    agent = spec.labels["aaestro.agent"]
+    assert spec.env[A2A_HOST_ENV] == spec.name == container_name(TEST_DEPLOYMENT, agent, 2)
 
 
 def test_no_a2a_port_is_injected_when_not_declared():
@@ -301,21 +300,29 @@ def test_group_label_falls_back_to_global():
 # --- 이름 ------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("replica", "expected"),
-    [
-        (0, f"aaestro-{TEST_DEPLOYMENT}-researcher-0"),
-        (2, f"aaestro-{TEST_DEPLOYMENT}-researcher-2"),
-    ],
-)
-def test_container_names_are_unique_per_replica(replica, expected):
-    assert container_name(TEST_DEPLOYMENT, "researcher", replica) == expected
+def test_container_names_are_unique_per_replica():
+    names = {container_name(TEST_DEPLOYMENT, "researcher", replica) for replica in (0, 1, 2)}
+
+    assert len(names) == 3
+    assert all(len(name) == 28 for name in names)
+
+
+def test_a_recorded_name_is_the_spec_name_and_the_advertised_host():
+    """넘겨받은 옛 이름 (#889 이전) 이 표에 있으면 그 이름으로 다시 선다."""
+    spec = build_container_spec(
+        agent_manifest(a2a={"enabled": True}),
+        a2a_port=9137,
+        deployment=TEST_DEPLOYMENT,
+        name="aaestro-researcher-0",
+    )
+
+    assert spec.name == spec.env[A2A_HOST_ENV] == "aaestro-researcher-0"
 
 
 def test_spec_name_matches_the_replica():
     spec = build_container_spec(agent_manifest(), replica=1, deployment=TEST_DEPLOYMENT)
 
-    assert spec.name.endswith("-1")
+    assert spec.name == container_name(TEST_DEPLOYMENT, spec.labels["aaestro.agent"], 1)
     assert spec.labels["aaestro.replica"] == "1"
 
 

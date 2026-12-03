@@ -40,7 +40,7 @@ from aaestro.access.baselines import url_target
 from aaestro.access.client import DEPLOYMENT_UNREPORTED, DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind, target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import McpTransport, sidecar_url
+from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
 from aaestro.egress.connect import UNKNOWN_IDENTITY, EgressMode, is_public, resolve
 from aaestro.egress.redact import error_body, redact
 
@@ -125,12 +125,19 @@ class McpUpstreams:
     environ: Mapping[str, str]
     tokens: frozenset[str]
 
-    def resolve(self, agent: str, server: str, deployment: str | None) -> McpUpstream | None:
+    def resolve(
+        self,
+        agent: str,
+        server: str,
+        deployment: str | None,
+        sidecars: Mapping[str, str] | None = None,
+    ) -> McpUpstream | None:
         """The declared remote or sidecar server — None when the agent declares no such server.
 
-        ``deployment`` 는 판정한 신원의 배포다 — 사이드카 주소가 거기서 나온다. 모르면 (옛
-        레지스트리의 답에 키가 없다 — ``DEPLOYMENT_UNREPORTED``) 옛 control plane 의 runtime 이 띄운
-        옛 이름의 사이드카로 보내고, 키가 null 이면 거절한다 (#476).
+        사이드카 주소는 레지스트리 답의 ``sidecars`` (배포 저장소의 이름 표, #889) 에서 나온다 —
+        키는 있는데 그 서버가 없으면 거절한다. 키가 없으면 (옛 레지스트리) 배포 id 로 옛 (#476)
+        이름을 계산하고, 배포 키까지 없으면 (``DEPLOYMENT_UNREPORTED``) 그 이전 이름으로, 배포 키가
+        null 이면 거절한다.
 
         Raises:
             AaestroError: CONFIG/``CFG_002`` if the declared credential is not provided to the
@@ -146,7 +153,15 @@ class McpUpstreams:
         if declared is None or declared.transport is McpTransport.STDIO:
             return None
         if declared.sidecar is not None:
-            # 주소는 선언이 아니라 runtime 의 이름 규칙에서 — 에이전트가 고르지 못한다
+            # 주소는 선언이 아니라 runtime 의 이름 표에서 — 에이전트가 고르지 못한다
+            if sidecars is not None:
+                host = sidecars.get(server)
+                if host is None:
+                    log.warning("mcp sidecar refused", agent=agent, mcp_server=server,
+                                reason="registry did not report the sidecar")  # fmt: skip
+                    return None
+                url = sidecar_url(host, declared)
+                return McpUpstream(url=url, target=url_target(url) or "", token=None, sidecar=True)
             if deployment is None:
                 # 키는 있는데 null — 새 레지스트리가 배포를 모른다. 옛 전역 이름으로 보내지 않는다
                 log.warning("mcp sidecar refused", agent=agent, mcp_server=server,
@@ -156,7 +171,7 @@ class McpUpstreams:
                 log.info("mcp sidecar addressed by its pre-deployment name", agent=agent,
                          mcp_server=server)  # fmt: skip
                 deployment = None
-            url = sidecar_url(deployment, agent, declared)
+            url = sidecar_url(sidecar_host(deployment, agent, server), declared)
             return McpUpstream(url=url, target=url_target(url) or "", token=None, sidecar=True)
         if declared.url is None:
             return None
@@ -241,13 +256,13 @@ class McpTermination:
         credential = _bearer(request)
         if not credential:
             return _http_error(401, "agent identity required")
-        agent, deployment, source = await self.access.identify_deployment(credential)
+        agent, deployment, sidecars, source = await self.access.identify_placement(credential)
         if agent is None:
             if source is DecisionSource.UNREACHABLE:
                 return _http_error(503, "access registry unreachable", code="ACC_002")
             return _http_error(401, "agent identity refused")
         try:
-            upstream = self.upstreams.resolve(agent, server, deployment)
+            upstream = self.upstreams.resolve(agent, server, deployment, sidecars)
         except AaestroError as err:
             log.error("mcp credential unavailable", agent=agent, mcp_server=server,
                       error_code=err.code)  # fmt: skip

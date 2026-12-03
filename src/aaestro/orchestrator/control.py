@@ -512,7 +512,13 @@ def create_app(
     if access is not None:
         from aaestro.orchestrator.access_api import mount_access
 
-        audiences = mount_access(app, api, access, enforcer_token=enforcer_token)
+        audiences = mount_access(
+            app,
+            api,
+            access,
+            enforcer_token=enforcer_token,
+            sidecar_hosts=None if deployments is None else deployments.sidecar_hosts,
+        )
     before_routing = _any_audience(token, access, audiences, enforcer_token)
     if before_routing is not None:
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.

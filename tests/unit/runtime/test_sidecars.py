@@ -8,6 +8,7 @@ import pytest
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.runtime.docker.errors import ImageMissingError, NetworkIsolationError
+from aaestro.runtime.names import NameKind, hashed_name
 from aaestro.runtime.sidecars import (
     McpSidecars,
     ProxyAttachment,
@@ -19,8 +20,19 @@ from tests.fixtures.fake_docker import FakeDockerClient
 
 PROXY = ProxyAttachment(container="aaestro-egress-1", alias="aaestro-egress")
 DEPLOYMENT = "dep-1"
-SEARCH_NAME = "aaestro-dep-1-researcher--mcp-search"
 LEGACY_NETWORK = "aaestro-researcher--mcp"  # #476 이전의 이름
+
+
+def sc(deployment: str, server: str) -> str:
+    """사이드카 이름 — (배포, 에이전트, 서버) 의 해시다 (#889)."""
+    return hashed_name(NameKind.SIDECAR, deployment, "researcher", server)
+
+
+def net(deployment: str) -> str:
+    return sidecar_network(deployment, "researcher")
+
+
+SEARCH_NAME = sc(DEPLOYMENT, "search")
 
 
 def with_servers(*servers, env_allowlist=()):
@@ -72,12 +84,12 @@ async def test_start_runs_each_sidecar_hardened_on_its_own_internal_network():
 
     await McpSidecars(docker).start(manifest, AGENT_ENV, deployment=DEPLOYMENT)
 
-    network = "aaestro-dep-1-researcher--mcp"
+    network = net("dep-1")
     assert sidecar_network(DEPLOYMENT, "researcher") == network
     assert (network, True) in zip(docker.networks, docker.internal_requests, strict=True)
     browser, search = docker.created
-    assert browser["name"] == "aaestro-dep-1-researcher--mcp-browser"
-    assert search["name"] == "aaestro-dep-1-researcher--mcp-search"
+    assert browser["name"] == sc("dep-1", "browser")
+    assert search["name"] == sc("dep-1", "search")
     assert browser["network"] == network
     assert browser["ports"] == {}
     assert browser["user"] == "1000:1000"
@@ -114,7 +126,7 @@ async def test_with_the_proxy_only_the_proxy_joins_the_sidecar_network():
 
     await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
 
-    assert docker.connected == [("aaestro-dep-1-researcher--mcp", PROXY.container, (PROXY.alias,))]
+    assert docker.connected == [(net("dep-1"), PROXY.container, (PROXY.alias,))]
     assert sidecars.agent_networks(manifest, deployment=DEPLOYMENT) == ()
 
 
@@ -126,9 +138,7 @@ async def test_without_the_proxy_the_agent_joins_its_own_sidecar_network():
     await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
 
     assert docker.connected == []
-    assert sidecars.agent_networks(manifest, deployment=DEPLOYMENT) == (
-        "aaestro-dep-1-researcher--mcp",
-    )
+    assert sidecars.agent_networks(manifest, deployment=DEPLOYMENT) == (net("dep-1"),)
 
 
 async def test_an_agent_without_sidecars_touches_nothing():
@@ -161,8 +171,8 @@ async def test_stop_removes_the_sidecars_but_not_the_agent_replicas():
     assert len(started) == 2
     assert replica not in docker.removed
     assert sorted(docker.removed) == sorted(started)
-    assert docker.disconnected == [("aaestro-dep-1-researcher--mcp", PROXY.container)]
-    assert docker.removed_networks == ["aaestro-dep-1-researcher--mcp"]
+    assert docker.disconnected == [(net("dep-1"), PROXY.container)]
+    assert docker.removed_networks == [net("dep-1")]
 
 
 async def test_stop_keeps_cleaning_when_a_step_fails():
@@ -176,7 +186,7 @@ async def test_stop_keeps_cleaning_when_a_step_fails():
 
     await sidecars.stop("researcher", deployment=DEPLOYMENT)
 
-    assert docker.removed and docker.removed_networks == ["aaestro-dep-1-researcher--mcp"]
+    assert docker.removed and docker.removed_networks == [net("dep-1")]
 
 
 async def test_a_deploy_replaces_a_leftover_sidecar_but_reattach_reuses_a_sound_one():
@@ -207,7 +217,7 @@ async def test_reattach_replaces_a_sidecar_that_is_not_running():
 
 
 async def test_reattach_replaces_a_sidecar_attached_to_another_network():
-    docker = FakeDockerClient(attached=("aaestro-dep-1-researcher--mcp", "bridge"))
+    docker = FakeDockerClient(attached=(net("dep-1"), "bridge"))
     sidecars = McpSidecars(docker)
     manifest = with_servers(SEARCH)
     await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
@@ -388,9 +398,7 @@ async def test_a_sidecar_image_failure_is_rt_004_retryable_unless_missing(error,
 
 async def test_a_sidecar_network_that_is_not_internal_is_refused():
     docker = FakeDockerClient(
-        network_error=NetworkIsolationError(
-            "aaestro-dep-1-researcher--mcp", expected=True, actual=False
-        )
+        network_error=NetworkIsolationError(net("dep-1"), expected=True, actual=False)
     )
 
     with pytest.raises(AaestroError) as caught:
@@ -463,12 +471,12 @@ async def test_two_deployments_of_one_agent_run_their_own_sidecars_and_networks(
     await sidecars.start(manifest, {}, deployment="dep-2")
 
     assert [c["name"] for c in docker.created] == [
-        "aaestro-dep-1-researcher--mcp-search",
-        "aaestro-dep-2-researcher--mcp-search",
+        sc("dep-1", "search"),
+        sc("dep-2", "search"),
     ]
     assert [c["network"] for c in docker.created] == [
-        "aaestro-dep-1-researcher--mcp",
-        "aaestro-dep-2-researcher--mcp",
+        net("dep-1"),
+        net("dep-2"),
     ]
     assert docker.removed == []
     assert sidecars.agent_networks(manifest, deployment="dep-1") != sidecars.agent_networks(
@@ -482,14 +490,14 @@ async def test_stopping_one_deployment_leaves_the_others_sidecar_and_network():
     manifest = with_servers(SEARCH)
     await sidecars.start(manifest, {}, deployment="dep-1")
     await sidecars.start(manifest, {}, deployment="dep-2")
-    theirs = docker.find("aaestro-dep-2-researcher--mcp-search")
+    theirs = docker.find(sc("dep-2", "search"))
 
     await sidecars.stop("researcher", deployment="dep-1")
 
     assert theirs not in docker.removed
     assert len(docker.removed) == 1
-    assert docker.removed_networks == ["aaestro-dep-1-researcher--mcp"]
-    assert docker.disconnected == [("aaestro-dep-1-researcher--mcp", PROXY.container)]
+    assert docker.removed_networks == [net("dep-1")]
+    assert docker.disconnected == [(net("dep-1"), PROXY.container)]
 
 
 async def test_start_leaves_a_sidecar_under_the_old_name_alone():
@@ -514,7 +522,7 @@ async def test_stop_removes_a_sidecar_under_the_old_name_labeled_with_this_deplo
     await sidecars.stop("researcher", deployment=DEPLOYMENT)
 
     assert old in docker.removed
-    assert docker.removed_networks == [f"aaestro-{DEPLOYMENT}-researcher--mcp", LEGACY_NETWORK]
+    assert docker.removed_networks == [net(DEPLOYMENT), LEGACY_NETWORK]
     assert (LEGACY_NETWORK, PROXY.container) in docker.disconnected
 
 
@@ -528,7 +536,7 @@ async def test_stop_spares_another_deployments_sidecar_under_the_old_name():
 
     assert theirs not in docker.removed
     # 그 배포가 아직 쓰는 옛 네트워크 · 프록시 연결은 그대로다
-    assert docker.removed_networks == [f"aaestro-{DEPLOYMENT}-researcher--mcp"]
+    assert docker.removed_networks == [net(DEPLOYMENT)]
     assert all(network != LEGACY_NETWORK for network, _ in docker.disconnected)
 
 
@@ -673,7 +681,7 @@ async def test_stop_reattaches_the_proxy_when_the_network_cannot_be_removed(remo
     sidecars = McpSidecars(docker, proxy=PROXY)
     await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
     attached = list(docker.connected)
-    network = f"aaestro-{DEPLOYMENT}-researcher--mcp"
+    network = net(DEPLOYMENT)
 
     assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is not removable
 
@@ -720,3 +728,55 @@ async def test_stop_does_not_count_an_old_sidecar_kept_for_a_live_deployment_as_
 
     assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is False
     assert kept not in docker.removed
+
+
+# --- 이름 표 (#889) --------------------------------------------------------------
+
+
+def prehash_sidecar(docker: FakeDockerClient, owner: str, server: str = "search") -> str:
+    """#476 이름 (배포 id 가 이름에 든다) 의 사이드카 — #889 이전 배포가 남긴 것."""
+    labels = {"aaestro.agent": "researcher", "aaestro.role": "mcp-sidecar",
+              "aaestro.mcp_sidecar": server, "aaestro.deployment": owner}  # fmt: skip
+    return docker.create(name=f"aaestro-{DEPLOYMENT}-researcher--mcp-{server}", labels=labels)
+
+
+async def test_adopt_records_the_476_name_of_a_sidecar_whose_labels_match():
+    docker = FakeDockerClient()
+    prehash_sidecar(docker, DEPLOYMENT)
+    sidecars = McpSidecars(docker)
+
+    await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+
+    assert sidecars.names.sidecars(DEPLOYMENT, "researcher") == {
+        "search": f"aaestro-{DEPLOYMENT}-researcher--mcp-search"
+    }
+    assert sidecars.agent_networks(with_servers(SEARCH), deployment=DEPLOYMENT) == (
+        f"aaestro-{DEPLOYMENT}-researcher--mcp",
+    )
+
+
+async def test_adopt_leaves_a_sidecar_of_another_deployment_and_the_sidecar_gets_a_new_name():
+    docker = FakeDockerClient()
+    theirs = prehash_sidecar(docker, "dep-other")
+    sidecars = McpSidecars(docker)
+
+    await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT, reuse=True)
+
+    assert sidecars.names.sidecars(DEPLOYMENT, "researcher") == {"search": SEARCH_NAME}
+    assert theirs not in docker.removed
+
+
+async def test_adopt_records_an_unlabeled_pre_476_sidecar_only_for_the_sole_holder():
+    docker = FakeDockerClient()
+    legacy_sidecar(docker, owner=None)
+    shared = McpSidecars(docker, name_held_by_other=lambda agent, deployment: True)
+    sole = McpSidecars(docker, name_held_by_other=lambda agent, deployment: False)
+
+    await shared.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+    await sole.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+
+    assert shared.names.sidecars(DEPLOYMENT, "researcher") == {}
+    assert sole.names.sidecars(DEPLOYMENT, "researcher") == {
+        "search": "aaestro-researcher--mcp-search"
+    }

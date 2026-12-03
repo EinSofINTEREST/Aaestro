@@ -12,19 +12,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import ResourceSpec, sidecar_host
+from aaestro.core.manifest import ResourceSpec
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
+from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
 from aaestro.runtime.control import ControlClient
 from aaestro.runtime.docker.engine import DEFAULT_DRAIN_TIMEOUT_S, ContainerHandle, limits_of
 from aaestro.runtime.docker.errors import previous_not_removed
 from aaestro.runtime.health import DEFAULT_STARTUP_GRACE_S
 from aaestro.runtime.lifecycle import AgentLifecycle, AgentState
+from aaestro.runtime.names import ContainerNames, NameKind
 from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.quota import (
     ResourceTotals,
@@ -38,7 +41,6 @@ from aaestro.runtime.spec import (
     LOOPBACK,
     artifact_quota_env,
     build_container_spec,
-    container_name,
     legacy_sidecar_name,
 )
 from aaestro.runtime.tokens import TokenIssuer, authenticated_env
@@ -184,6 +186,8 @@ class AgentLauncher:
     engine: DockerEngine
     issuer: TokenIssuer = field(default_factory=TokenIssuer)
     ports: A2APortAllocator | None = None
+    names: ContainerNames = field(default_factory=ContainerNames)
+    """컨테이너 · 사이드카 이름 표 (#889) — `DeploymentManager` 가 배포 저장소로 바꿔 끼운다."""
     metrics: Metrics | None = None
     """`aaestro_agent_health` 를 채울 registry — 미주입 시 계측하지 않는다."""
     health_interval_s: float | None = None
@@ -354,6 +358,12 @@ class AgentLauncher:
             # 그룹 선언은 컨테이너가 못 본다 — 읽는 쪽이 바이트 값만 넘긴다. 재시작이 이 start 를
             # 다시 지나므로 지금의 선언을 따른다
             quotas = None if self.groups is None else artifact_quota_env(manifest, self.groups)
+            # 사이드카 주소는 표의 이름이다 — 프록시 없는 agentd 가 이것으로 부른다 (#889)
+            sidecar_hosts = {
+                s.name: self.names.sidecar(deployment, agent, s.name)
+                for s in manifest.spec.mcp.servers
+                if s.sidecar is not None
+            }
             spec = build_container_spec(
                 manifest,
                 env={
@@ -361,6 +371,7 @@ class AgentLauncher:
                         authenticated_env(self.issuer, deployment, agent, secrets), memory
                     ),
                     **({ARTIFACT_QUOTA_ENV: quotas} if quotas else {}),
+                    **({MCP_SIDECARS_ENV: json.dumps(sidecar_hosts)} if sidecar_hosts else {}),
                 },
                 replica=replica,
                 a2a_port=a2a_port,
@@ -369,6 +380,7 @@ class AgentLauncher:
                 image=image,
                 extra_networks=networks,
                 deployment=deployment,
+                name=self.names.agent(deployment, agent, replica),
             )
 
             # 02 Lifecycle — 이미지는 배포 파이프라인이 굽는다 (Rule 1). runtime 이
@@ -448,7 +460,8 @@ class AgentLauncher:
         계산은 하지 않는다.
         """
 
-        name = container_name(deployment, manifest.name, replica)
+        # 표에 없으면 이 레플리카는 컨테이너를 만든 적이 없다 — 엔진이 쥔 정리도 없다
+        name = self.names.find(NameKind.AGENT, deployment, manifest.name, str(replica)) or ""
 
         def settled(done: asyncio.Future[Any]) -> None:
             helds = self._settling.pop(done, (deployment, []))[1]
@@ -579,7 +592,8 @@ class AgentLauncher:
         key = (deployment, agent, replica)
         if self.ports is None or key in self.launched or key in self._admitted:
             return
-        if self.engine.pending_cleanups(container_name(deployment, agent, replica)):
+        name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
+        if name is not None and self.engine.pending_cleanups(name):
             return
         if any((o.deployment, o.handle.agent, o.replica) == key for o in self._orphans.values()):
             return
@@ -1192,9 +1206,12 @@ class AgentLauncher:
             if server.sidecar is None:
                 continue
             declared = server.sidecar.resources or ResourceSpec()
+            recorded = self.names.find(NameKind.SIDECAR, deployment, agent, server.name)
             try:
-                container_id = await asyncio.to_thread(
-                    self.engine.client.find, sidecar_host(deployment, agent, server.name)
+                container_id = (
+                    None
+                    if recorded is None
+                    else await asyncio.to_thread(self.engine.client.find, recorded)
                 )
             except Exception:  # noqa: BLE001 — 찾지 못한 사이드카는 아래에서 붙이지 않는 쪽으로 닫는다
                 container_id = None
@@ -1223,7 +1240,7 @@ class AgentLauncher:
             )
             # 전환기: 옛 이름 (#476 이전) 사이드카는 새 것이 선 뒤에도 해체까지 돈다 — 같이 센다
             legacy = await self._legacy_sidecar_held(
-                deployment, agent, server.name, image, declared
+                deployment, agent, server.name, image, declared, current=container_id
             )
             if legacy is None:
                 return None
@@ -1231,7 +1248,14 @@ class AgentLauncher:
         return total
 
     async def _legacy_sidecar_held(
-        self, deployment: str, agent: str, server: str, image: str, declared: ResourceSpec
+        self,
+        deployment: str,
+        agent: str,
+        server: str,
+        image: str,
+        declared: ResourceSpec,
+        *,
+        current: str | None,
     ) -> ResourceTotals | None:
         """이 배포의 옛 이름 사이드카 몫 — max(선언, 실제 한도). 없으면 0, 확인하지 못하면 None.
 
@@ -1242,7 +1266,8 @@ class AgentLauncher:
             container_id = await asyncio.to_thread(
                 self.engine.client.find, legacy_sidecar_name(agent, server)
             )
-            if container_id is None:
+            # 옛 이름을 넘겨받아 표에 오른 사이드카 (#889) 는 위에서 이미 셌다
+            if container_id is None or container_id == current:
                 return ResourceTotals()
             owner = (await asyncio.to_thread(self.engine.client.labels_of, container_id)).get(
                 DEPLOYMENT_LABEL

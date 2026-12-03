@@ -23,6 +23,7 @@ from aaestro.protocols.mcp.client import McpClient
 from aaestro.protocols.mcp.transport import (
     DEPLOYMENT_ID_ENV,
     MCP_PROXY_URL_ENV,
+    MCP_SIDECARS_ENV,
     HttpTransport,
     StdioTransport,
     TransportSelector,
@@ -74,8 +75,40 @@ SIDECAR = {
 }
 
 
-def test_a_sidecar_is_addressed_by_the_deployment_id_the_runtime_injected():
-    """프록시 없는 배포의 agentd 는 배포 id 로 자기 사이드카의 이름을 계산한다 (#476)."""
+def test_a_sidecar_is_addressed_by_the_host_the_runtime_injected():
+    """#889 — 이름은 해시라 agentd 가 계산하지 않는다. runtime 이 넣은 표의 이름으로 부른다."""
+    manifest = with_servers(SIDECAR)
+    environ = {
+        DEPLOYMENT_ID_ENV: "dep-1",
+        MCP_SIDECARS_ENV: '{"browser": "aaestro-0123456789abcdef0123"}',
+    }
+
+    client = build_mcp_client(manifest, environ=environ)
+
+    url = client.transports.http.url_for(manifest.spec.mcp.servers[0])
+    assert url == "http://aaestro-0123456789abcdef0123:8000/mcp"
+
+
+def test_a_sidecar_missing_from_the_injected_hosts_is_refused():
+    manifest = with_servers(SIDECAR)
+    client = build_mcp_client(manifest, environ={MCP_SIDECARS_ENV: "{}"})
+
+    with pytest.raises(AaestroError) as exc_info:
+        client.transports.http.url_for(manifest.spec.mcp.servers[0])
+
+    assert exc_info.value.code == "MCP_001"
+
+
+@pytest.mark.parametrize("raw", ["not json", "[]", '{"browser": 1}', '{"browser": ""}'])
+def test_malformed_injected_sidecar_hosts_are_refused_at_startup(raw):
+    with pytest.raises(AaestroError) as exc_info:
+        build_mcp_client(with_servers(SIDECAR), environ={MCP_SIDECARS_ENV: raw})
+
+    assert exc_info.value.code == "CFG_001"
+
+
+def test_a_sidecar_is_addressed_by_the_deployment_id_from_an_older_runtime():
+    """#889 이전 runtime 은 호스트를 넣지 않는다 — 배포 id 로 #476 이름을 계산한다."""
     manifest = with_servers(SIDECAR)
 
     client = build_mcp_client(manifest, environ={DEPLOYMENT_ID_ENV: "dep-1"})

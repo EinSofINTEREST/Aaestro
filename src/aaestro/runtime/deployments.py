@@ -34,7 +34,7 @@ import structlog
 from aaestro.access.client import ACCESS_URL_ENV
 from aaestro.access.model import ACCESS_CREDENTIAL_ENV
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import MANIFEST_ENV, agent_name, sidecar_host
+from aaestro.core.manifest import MANIFEST_ENV, agent_name
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.decision import (
     DECISION_KIND_ENV,
@@ -48,6 +48,7 @@ from aaestro.runtime.docker.engine import AGENT_LABEL, ContainerHandle
 from aaestro.runtime.images import image_tag
 from aaestro.runtime.launcher import LaunchedAgent, MemoryEndpoint
 from aaestro.runtime.lifecycle import AgentState
+from aaestro.runtime.names import ContainerNames, InMemoryNames, NameKind, NameRow, name_taken
 from aaestro.runtime.scope import ScopedSecrets
 from aaestro.runtime.sidecars import ROLE_LABEL, SIDECAR_ROLE, McpSidecars, sidecars_of
 from aaestro.runtime.spec import (
@@ -60,8 +61,8 @@ from aaestro.runtime.spec import (
     DEPLOYMENT_LABEL,
     WRITABLE_TMPFS,
     build_container_spec,
-    container_name,
     legacy_container_name,
+    prehash_container_name,
 )
 
 if TYPE_CHECKING:
@@ -85,10 +86,6 @@ PROXY_QUERY_TIMEOUT_S = 5.0
 """배포 전 프록시 provider 조회의 **총** 마감 — 목록 하나라 길 이유가 없다."""
 PROXY_ANSWER_MAX_BYTES = 64 * 1024
 """프록시 provider 목록 응답의 상한 (풀린 뒤 바이트) — control plane 밖에서 온 입력이다."""
-DEPLOYMENT_ID_PLACEHOLDER = "dep-" + "0" * 12
-"""배포 id 의 형식 — 이름 길이 검사가 배포 전에 쓴다 (id 는 `dep-` + 12 hex 로 고정이다)."""
-MAX_CONTAINER_NAME_LENGTH = 63
-"""컨테이너 이름 (= A2A 광고 주소 · 사이드카 DNS 이름) 의 상한 — DNS 레이블 길이다."""
 
 
 class DeploymentStatus(StrEnum):
@@ -216,6 +213,12 @@ class DeploymentStore(Protocol):
         """
         ...
 
+    # 컨테이너 이름 표 (#889) — `aaestro.runtime.names.NameStore` 와 같은 메서드다
+    def ensure_name(self, row: NameRow) -> str: ...
+    def names_of(self, deployment_id: str) -> Sequence[NameRow]: ...
+    def name_owner(self, name: str) -> NameRow | None: ...
+    def drop_names(self, deployment_id: str) -> None: ...
+
 
 def _storage_error(message: str, err: sqlite3.Error | None = None, **details: str) -> AaestroError:
     # 잠금류만 일시 장애 — 없는 테이블 · 손상은 다시 걸어도 같다
@@ -232,10 +235,11 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
-class InMemoryDeploymentStore:
+class InMemoryDeploymentStore(InMemoryNames):
     """테스트/단일 프로세스용."""
 
     def __init__(self) -> None:
+        super().__init__()
         self._records: dict[str, DeploymentRecord] = {}
 
     def upsert(self, record: DeploymentRecord) -> None:
@@ -267,6 +271,17 @@ CREATE TABLE IF NOT EXISTS deployments (
     a2a_secret    TEXT NOT NULL DEFAULT '',
     declared      TEXT NOT NULL DEFAULT '[]',
     model_overrides TEXT NOT NULL DEFAULT '{}'
+);
+"""
+
+_NAMES_SCHEMA = """
+CREATE TABLE IF NOT EXISTS container_names (
+    name          TEXT PRIMARY KEY,
+    deployment_id TEXT NOT NULL,
+    agent         TEXT NOT NULL,
+    kind          TEXT NOT NULL,
+    member        TEXT NOT NULL,
+    UNIQUE (deployment_id, agent, kind, member)
 );
 """
 
@@ -368,6 +383,64 @@ class SqliteDeploymentStore:
         except (ValueError, TypeError, RecursionError) as err:
             raise _storage_error("deployments could not be decoded") from err
 
+    def ensure_name(self, row: NameRow) -> str:
+        """키에 행이 없을 때만 넣고 (``INSERT OR IGNORE``) 그 키의 이름을 읽는다 — 한 잠금 안."""
+        try:
+            with self._lock:
+                conn = self._connect()
+                conn.execute(
+                    "INSERT OR IGNORE INTO container_names VALUES (?,?,?,?,?)",
+                    (row.name, row.deployment_id, row.agent, row.kind.value, row.member),
+                )
+                found = conn.execute(
+                    "SELECT name FROM container_names "
+                    "WHERE deployment_id = ? AND agent = ? AND kind = ? AND member = ?",
+                    (row.deployment_id, row.agent, row.kind.value, row.member),
+                ).fetchone()
+        except sqlite3.Error as err:
+            raise _storage_error(
+                "container name could not be stored", err, deployment_id=row.deployment_id
+            ) from err
+        if found is None:
+            # 키가 없는데 넣지 못했다 — 이름이 다른 키에 적혀 있다
+            raise name_taken(row)
+        return str(found["name"])
+
+    def names_of(self, deployment_id: str) -> Sequence[NameRow]:
+        return self._read_names("deployment_id = ?", deployment_id)
+
+    def name_owner(self, name: str) -> NameRow | None:
+        rows = self._read_names("name = ?", name)
+        return rows[0] if rows else None
+
+    def drop_names(self, deployment_id: str) -> None:
+        try:
+            with self._lock:
+                self._connect().execute(
+                    "DELETE FROM container_names WHERE deployment_id = ?", (deployment_id,)
+                )
+        except sqlite3.Error as err:
+            raise _storage_error(
+                "container names could not be dropped", err, deployment_id=deployment_id
+            ) from err
+
+    def _read_names(self, where: str, value: str) -> Sequence[NameRow]:
+        try:
+            with self._lock:
+                rows = (
+                    self._connect()
+                    .execute(f"SELECT * FROM container_names WHERE {where}", (value,))  # noqa: S608 — 고정 절만
+                    .fetchall()
+                )
+            return [
+                NameRow(r["name"], r["deployment_id"], r["agent"], NameKind(r["kind"]), r["member"])
+                for r in rows
+            ]
+        except sqlite3.Error as err:
+            raise _storage_error("container names could not be read", err) from err
+        except ValueError as err:
+            raise _storage_error("container names could not be decoded") from err
+
 
 def _write(conn: sqlite3.Connection, record: DeploymentRecord) -> None:
     _insert(
@@ -418,6 +491,7 @@ def _migrate(conn: sqlite3.Connection) -> None:
     #254: 컬럼이 늘어난 코드로 옛 DB 를 열면 기동이 죽었다. 기본값이 있는 컬럼만 더하므로
     기존 행은 그대로 읽힌다.
     """
+    conn.execute(_NAMES_SCHEMA)  # #889 이전 DB 에는 이름 표가 없다
     existing = {row["name"] for row in conn.execute("PRAGMA table_info(deployments)")}
     for name, declaration in _ADDED_COLUMNS.items():
         if name not in existing:
@@ -623,6 +697,8 @@ class DeploymentManager:
     task 의 소유자는 이 표다 — 끝나면 `_teardown_done` 이 지운다."""
 
     def __post_init__(self) -> None:
+        # 이름의 근거는 배포 저장소의 표다 (#889) — 재시작한 control plane 도 같은 이름을 쓴다
+        self.launcher.names = ContainerNames(self.store)
         if self.launcher.groups is None:
             # 기동 · 재시작 · 재부착이 모두 카탈로그의 **지금** 그룹 선언으로 quota 를 본다 (#474)
             self.launcher.groups = self._current_group
@@ -730,7 +806,6 @@ class DeploymentManager:
         # 기록을 남기기 전에 — 거절된 배포는 실패한 배포가 아니라 시작되지 않은 배포다
         self._check_images(manifests)
         _check_volume_paths(manifests)
-        _check_name_lengths(manifests)
         self._check_sidecars(manifests)
         self._check_token_mode(topology)
         # 기록 · 점유 전에 — 프록시에 upstream 이 없는 provider 는 기동해도 호출마다 404 다 (#644)
@@ -827,6 +902,8 @@ class DeploymentManager:
                     }
                 )
                 self.store.upsert(failed)
+                # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다
+                self.store.drop_names(deployment_id)
             bound.error(
                 "deployment failed and was rolled back", agents=len(launched), error_code=_code(err)
             )
@@ -935,6 +1012,7 @@ class DeploymentManager:
             **{**record.__dict__, "status": DeploymentStatus.STOPPED, "updated_at": _now()}
         )
         self.store.upsert(stopped)
+        self.store.drop_names(record.deployment_id)
         self._bind_log(stopped).info("deployment stopped", agents=len(record.agents))
         return stopped
 
@@ -986,6 +1064,7 @@ class DeploymentManager:
         touched: list[DeploymentRecord] = []
         for record in self.store.list():
             if record.status in (DeploymentStatus.READY, DeploymentStatus.LOST):
+                await self._adopt_names(record)
                 # 붙기 전에 쥔다 — lost 로 두는 어떤 경로든 컨테이너는 남아 포트를 쥔다 (#671)
                 conflict = await self._reserve_ports(record)
                 if conflict is not None and record.status == DeploymentStatus.READY:
@@ -1304,28 +1383,74 @@ class DeploymentManager:
     async def _find_container(
         self, record: DeploymentRecord, name: str, replica: int
     ) -> str | None:
-        """이 레플리카의 컨테이너 id — 새 이름을 먼저, 없으면 옛 이름 (#476 결정 C).
+        """이 레플리카의 컨테이너 id — 표의 이름으로 찾는다 (#889).
 
-        옛 이름 (`aaestro-{agent}-{replica}`) 의 컨테이너는 배포 라벨이 이 배포와 같을 때만
-        넘겨받는다. 라벨이 없는 더 옛 컨테이너는 그 에이전트 이름을 쥔 기록이 이 배포 하나뿐일
-        때만 — 그 밖의 것은 다른 배포의 것일 수 있다. 넘겨받은 것은 다음 재시작에서 새 이름이 된다.
+        표에 행이 없는 레플리카는 #889 이전 배포의 것이다: #476 이름, 없으면 그 이전 이름의
+        컨테이너를 라벨 (배포 · 에이전트 · 레플리카) 이 이 레플리카와 같을 때만 넘겨받고 그 옛
+        이름을 표에 적는다 — 재시작 · 프록시 · peers 가 그 이름을 계속 쓴다. 배포 라벨이 없는 더 옛
+        컨테이너는
+        그 에이전트를 선언한 살아 있는 배포가 이 하나뿐일 때만. 라벨이 맞지 않으면 넘겨받지 않고
+        WARN 한다 — 에이전트 이름이 ``dep-<hex>-x`` 꼴이면 옛 이름이 다른 배포의 것과 같아진다.
         조회 실패는 그대로 올린다 — 호출자가 각자의 닫는 쪽으로 처리한다.
         """
         client = self.launcher.engine.client
-        found = await asyncio.to_thread(
-            client.find, container_name(record.deployment_id, name, replica)
-        )
-        if found is not None:
-            return found
-        legacy = await asyncio.to_thread(client.find, legacy_container_name(name, replica))
-        if legacy is None:
-            return None
-        owner = (await asyncio.to_thread(client.labels_of, legacy)).get(DEPLOYMENT_LABEL)
-        if owner == record.deployment_id:
-            return legacy
-        if owner is None and self._sole_holder(record.deployment_id, name):
-            return legacy
+        names = self.launcher.names
+        recorded = names.find(NameKind.AGENT, record.deployment_id, name, str(replica))
+        if recorded is not None:
+            return await asyncio.to_thread(client.find, recorded)
+        for old in (
+            prehash_container_name(record.deployment_id, name, replica),
+            legacy_container_name(name, replica),
+        ):
+            found = await asyncio.to_thread(client.find, old)
+            if found is None:
+                continue
+            labels = await asyncio.to_thread(client.labels_of, found)
+            if self._labels_match(labels, record.deployment_id, name, replica):
+                names.ensure(NameKind.AGENT, record.deployment_id, name, str(replica), name=old)
+                return found
+            self._bind_log(record).warning(
+                "container with a former name not adopted; labels do not match",
+                agent=name,
+                replica=replica,
+                container_id=found[:12],
+                image="unknown",
+            )
         return None
+
+    def _labels_match(
+        self, labels: Mapping[str, str], deployment_id: str, name: str, replica: int
+    ) -> bool:
+        """옛 이름의 컨테이너가 이 레플리카의 것인가 — 있는 라벨은 모두 같아야 한다."""
+        if labels.get(AGENT_LABEL, name) != name:
+            return False
+        if labels.get("aaestro.replica", str(replica)) != str(replica):
+            return False
+        owner = labels.get(DEPLOYMENT_LABEL)
+        if owner is None:
+            return self._sole_holder(deployment_id, name)
+        return owner == deployment_id
+
+    async def _adopt_names(self, record: DeploymentRecord) -> None:
+        """#889 이전 배포의 옛 이름을 표에 적는다 — 재부착의 다른 어느 단계보다 먼저.
+
+        배선 (peers · 사이드카 주소 · 네트워크) 이 표의 이름으로 만들어지므로, 그 전에 넘겨받을 옛
+        이름이 적혀 있어야 한다. 선언을 읽지 못하면 사이드카는 건너뛴다 — 뒤의 단계가 lost 로 둔다.
+        """
+        names = self.launcher.names
+        for agent in record.agents:
+            if names.find(NameKind.AGENT, record.deployment_id, agent.name, str(agent.replica)):
+                continue
+            with contextlib.suppress(Exception):  # 조회 실패는 뒤의 단계가 각자 닫는 쪽으로 본다
+                await self._find_container(record, agent.name, agent.replica)
+        try:
+            manifests = self._agents_of(self.catalog.graph(record.graph))
+        except AaestroError:
+            return
+        sidecars = self.sidecars
+        for manifest in manifests:
+            if manifest.name in record.declared:
+                await sidecars.adopt(manifest, deployment=record.deployment_id)
 
     async def _live(
         self, record: DeploymentRecord, agent: DeployedAgent
@@ -1562,7 +1687,8 @@ class DeploymentManager:
                                 setting=ALLOW_TOKEN_MODE_ENV,
                             )
                 peers = [
-                    f"{callee}={container_name(deployment_id, callee, 0)}:{assigned[callee]}"
+                    f"{callee}={self.launcher.names.agent(deployment_id, callee, 0)}:"
+                    f"{assigned[callee]}"
                     for caller, callee in edges
                     if caller == manifest.name and callee in assigned
                 ]
@@ -1594,7 +1720,15 @@ class DeploymentManager:
             proxy=self.sidecar_proxy,
             holds=self._holds,
             name_held_by_other=self._name_held_by_other,
+            names=self.launcher.names,
         )
+
+    def sidecar_hosts(self, deployment_id: str, agent: str) -> dict[str, str]:
+        """Server → sidecar host of one deployment's agent — 레지스트리가 이그레스 프록시에 알린다.
+
+        배포 저장소의 이름 표에서 읽는다 (#889) — 이름은 해시라 프록시가 계산할 수 없다.
+        """
+        return self.launcher.names.sidecars(deployment_id, agent)
 
     def _holds(self, deployment_id: str) -> bool:
         """이 배포가 지금 살아 있는가 — 기록이 starting · ready · lost 다."""
@@ -1646,7 +1780,11 @@ class DeploymentManager:
                     and launched.deployment in ready
                     and launched.lifecycle.state is not AgentState.STOPPED
                 ):
-                    name = container_name(launched.deployment, steward, 0)
+                    name = self.launcher.names.find(
+                        NameKind.AGENT, launched.deployment, steward, "0"
+                    )
+                    if name is None:
+                        continue  # 기동된 레플리카는 이름이 표에 있다 — 없으면 고를 수 없다
                     found[steward] = f"{name}:{launched.a2a_port}"
                     break
         return found
@@ -1901,7 +2039,8 @@ class DeploymentManager:
         """엔진이 아직 정리 중인 이 에이전트의 기동이 있는가 — 그 컨테이너는 생기거나 남을 수 있고
         포트를 쥔다. 남은 것으로 세어 배포를 LOST 로 둔다 (#686). 이름이 배포마다 달라 새 배포는
         막지 않는다 (#476). 배포는 레플리카 0 만 띄운다 (`_launch`)."""
-        return bool(self.launcher.engine.pending_cleanups(container_name(deployment_id, name, 0)))
+        recorded = self.launcher.names.find(NameKind.AGENT, deployment_id, name, "0")
+        return recorded is not None and bool(self.launcher.engine.pending_cleanups(recorded))
 
     async def _wait_ready(self, launched: Sequence[LaunchedAgent]) -> None:
         deadline = self.clock() + self.ready_timeout_s
@@ -2057,33 +2196,6 @@ def _owned_overlap(mount_path: str) -> str | None:
         if path.is_relative_to(owned_path) and kind != "tmpfs":
             return kind
     return None
-
-
-def _check_name_lengths(manifests: Sequence[AgentManifest]) -> None:
-    """컨테이너 이름이 DNS 레이블 상한을 넘는 조합은 기동하지 않는다 (#476).
-
-    이름은 A2A 광고 주소 · 사이드카 주소라 63자를 넘으면 해석되지 않는다. 배포 id 는 기동 전에
-    `dep-` + 12 hex 로 정해지므로 같은 길이의 자리 표시로 센다. 해시로 줄이지 않는다 — 이름이
-    컨테이너와 선언의 대응을 말해 주는 단서다.
-
-    Raises:
-        AaestroError: VALIDATION/``VAL_002`` — details 에 사유 종류와 상한만 싣는다.
-    """
-    for manifest in manifests:
-        names = [container_name(DEPLOYMENT_ID_PLACEHOLDER, manifest.name, 0)]
-        names += [
-            sidecar_host(DEPLOYMENT_ID_PLACEHOLDER, manifest.name, server.name)
-            for server in manifest.spec.mcp.servers
-            if server.sidecar is not None
-        ]
-        if any(len(name) > MAX_CONTAINER_NAME_LENGTH for name in names):
-            raise AaestroError(
-                category=ErrorCategory.VALIDATION,
-                code=ErrorCode.VAL_002,
-                message="container name is too long for the deployment",
-                agent=manifest.name,
-                details={"kind": "name_length", "limit": MAX_CONTAINER_NAME_LENGTH},
-            )
 
 
 def _check_volume_paths(manifests: Sequence[AgentManifest]) -> None:

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+from typing import Any
 
 import httpx
 import pytest
@@ -27,6 +28,7 @@ class FakeRegistry:
         self.agent: str | None = "worker"
         self.deployment: str | None = "dep-1"
         self.sends_deployment = True  # False 면 이 필드가 없는 옛 레지스트리처럼 답한다
+        self.sidecars: Any = None  # None 이면 `sidecars` 키가 없는 옛 레지스트리 (#889)
         self.down = False
         self.feed_down = False
         self.status: int | None = None  # 설정하면 모든 요청에 이 상태로 답한다
@@ -62,6 +64,8 @@ class FakeRegistry:
             body = {"agent": self.agent, "version": self.version}
             if self.sends_deployment:
                 body["deployment_id"] = self.deployment
+            if self.sidecars is not None:
+                body["sidecars"] = self.sidecars
             return httpx.Response(200, json=body)
         body = json.loads(request.content)
         assert body["credential"] == "cred"
@@ -237,6 +241,36 @@ async def test_a_malformed_deployment_id_is_an_unreachable_answer(client, regist
     registry.deployment = 7  # type: ignore[assignment]
 
     assert await client.identify_deployment("cred") == (None, None, DecisionSource.UNREACHABLE)
+
+
+async def test_the_sidecar_hosts_behind_an_identity_are_returned(client, registry):
+    """#889 — 사이드카 이름은 해시라 레지스트리가 표의 이름을 알린다."""
+    registry.sidecars = {"browser": "aaestro-0123456789abcdef0123"}
+
+    assert await client.identify_placement("cred") == (
+        "worker",
+        "dep-1",
+        {"browser": "aaestro-0123456789abcdef0123"},
+        DecisionSource.FRESH,
+    )
+
+
+async def test_an_old_registry_without_sidecars_reports_none(client, registry):
+    _, _, sidecars, _ = await client.identify_placement("cred")
+
+    assert sidecars is None
+
+
+@pytest.mark.parametrize("sidecars", [[], {"browser": 1}, {"browser": ""}, "x"])
+async def test_malformed_sidecar_hosts_are_an_unreachable_answer(client, registry, sidecars):
+    registry.sidecars = sidecars
+
+    assert await client.identify_placement("cred") == (
+        None,
+        None,
+        None,
+        DecisionSource.UNREACHABLE,
+    )
 
 
 # --- 레지스트리 장애 -----------------------------------------------------------

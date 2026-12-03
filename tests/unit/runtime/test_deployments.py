@@ -38,13 +38,16 @@ from aaestro.runtime.docker.engine import ContainerHandle, DockerEngine
 from aaestro.runtime.images import BuildRecord, BuildStatus
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
+from aaestro.runtime.names import NameKind, NameRow, hashed_name
 from aaestro.runtime.ports import A2APortAllocator
+from aaestro.runtime.sidecars import prehash_sidecar_network, sidecar_network
 from aaestro.runtime.spec import (
     A2A_EDGES_ENV,
     A2A_PEERS_ENV,
     A2A_SECRET_ENV,
     DEFAULT_BASE_IMAGE,
     container_name,
+    prehash_container_name,
 )
 from tests.fixtures.builders import (
     TEST_DEPLOYMENT,
@@ -947,7 +950,7 @@ def wired_manager(
 
 def env_of(docker: TrackingDocker, agent: str) -> dict[str, str]:
     for created in docker.created:
-        if is_container(created["name"], agent):
+        if is_container(created, agent):
             return created["environment"]
     raise AssertionError(f"{agent} was not created")
 
@@ -980,7 +983,7 @@ async def test_declarations_are_mounted_read_only_into_the_base_image(workspace,
 
     await manager.deploy("wired")
 
-    volumes = next(c for c in docker.created if is_container(c["name"], "alpha"))["volumes"]
+    volumes = next(c for c in docker.created if is_container(c, "alpha"))["volumes"]
     declaration = str((workspace / "agents" / "alpha").resolve())
     promptsets = str((workspace / "modules" / "promptsets").resolve())
     assert volumes[declaration] == {"bind": "/app/declaration", "mode": "ro"}
@@ -992,7 +995,7 @@ async def test_declarations_are_mounted_read_only_into_the_base_image(workspace,
     assert all(v["mode"] == "ro" for v in declared.values())
     # 파일 하나를 바인드하지 않는다 — 원자적 교체가 떠 있는 컨테이너에 반영되지 않는다 (#275)
     assert not any(v["bind"].endswith(".yaml") for v in volumes.values())
-    created = next(c for c in docker.created if is_container(c["name"], "alpha"))
+    created = next(c for c in docker.created if is_container(c, "alpha"))
     assert created["environment"]["AAESTRO_MANIFEST"] == "/app/declaration/manifest.yaml"
     await manager.launcher.stop_all()
 
@@ -1014,22 +1017,22 @@ async def test_token_mode_without_the_opt_in_is_refused_before_any_container(
     assert manager.store.list() == []
 
 
-async def test_a_container_name_past_63_characters_is_refused_before_any_container(
+async def test_a_63_character_agent_name_deploys_under_a_28_character_hashed_name(
     workspace, docker, healthy
 ):
-    """#476 — 이름은 A2A 광고 주소라 DNS 레이블 상한을 넘으면 기동 전에 거절한다."""
-    long_name = "a" * 37  # aaestro- + dep id + - + 이름 + -0 = 64
+    """#889 — 이름은 해시라 에이전트 이름 길이가 DNS 레이블 상한에 닿지 않는다."""
+    long_name = "a" * 63
     write(workspace / "agents" / long_name / "manifest.yaml", agent_doc(long_name))
     write(workspace / "graphs" / "long.yaml", graph_doc("long", [long_name]))
     manager = wired_manager(workspace, docker)
 
-    with pytest.raises(AaestroError) as caught:
-        await manager.deploy("long")
+    record = await manager.deploy("long")
 
-    assert caught.value.code == ErrorCode.VAL_002
-    assert caught.value.details == {"kind": "name_length", "limit": 63}
-    assert docker.created == []
-    assert manager.store.list() == []
+    assert record.status == DeploymentStatus.READY
+    name = created_name(docker, long_name)
+    assert len(name) == 28
+    assert [r.name for r in manager.store.names_of(record.deployment_id)] == [name]
+    await manager.launcher.stop_all()
 
 
 async def test_token_mode_with_the_opt_in_deploys_and_warns(workspace, docker, healthy):
@@ -1068,7 +1071,7 @@ async def test_a_failed_deploy_returns_the_preallocated_ports(
     original = DockerEngine.start
 
     async def second_fails(self, spec):
-        if is_container(spec.name, "beta"):
+        if is_container(spec, "beta"):
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
@@ -2416,6 +2419,54 @@ def test_the_sqlite_store_adds_model_overrides_to_a_database_without_it(tmp_path
     assert store.get("dep-old").model_overrides == {"n0": {"name": "m"}}
 
 
+def test_the_sqlite_store_adds_the_name_table_to_a_database_without_it(tmp_path):
+    """#889 이전 DB — 이름 표가 없다. 열면 생기고, 키당 이름 하나 · 이름당 키 하나다."""
+    import sqlite3
+
+    path = tmp_path / "deployments.db"
+    with sqlite3.connect(path) as old:
+        old.execute(
+            "CREATE TABLE deployments (deployment_id TEXT PRIMARY KEY, graph TEXT NOT NULL, "
+            "version TEXT NOT NULL, status TEXT NOT NULL, agents TEXT NOT NULL, error TEXT, "
+            "updated_at TEXT NOT NULL)"
+        )
+
+    store = SqliteDeploymentStore(path=path)
+    row = NameRow("aaestro-old-name", "dep-old", "alpha", NameKind.AGENT, "0")
+
+    assert store.ensure_name(row) == "aaestro-old-name"
+    # 같은 키는 처음 적은 이름을 돌려준다 — 다른 이름을 주어도 바꾸지 않는다
+    assert store.ensure_name(NameRow("aaestro-other", "dep-old", "alpha", NameKind.AGENT, "0")) == (
+        "aaestro-old-name"
+    )
+    with pytest.raises(AaestroError) as caught:
+        store.ensure_name(NameRow("aaestro-old-name", "dep-new", "alpha", NameKind.AGENT, "0"))
+    assert caught.value.code == ErrorCode.STOR_003
+    assert store.name_owner("aaestro-old-name") == row
+    assert SqliteDeploymentStore(path=path).names_of("dep-old") == [row], "재시작을 넘지 못했다"
+
+    store.drop_names("dep-old")
+    assert store.names_of("dep-old") == []
+
+
+async def test_teardown_drops_the_names_and_a_lost_deployment_keeps_them(
+    workspace, docker, healthy
+):
+    """#889 — 끝난 배포의 이름은 지운다. LOST 는 다음 해체가 그 이름으로 지우므로 남긴다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    record = await manager.deploy("wired")
+    assert len(manager.store.names_of(record.deployment_id)) == 2
+
+    docker._remove_failures = 1  # noqa: SLF001 — 첫 제거만 실패한다
+    unfinished = await manager.teardown(record.deployment_id)
+    assert unfinished.status == DeploymentStatus.LOST
+    assert len(manager.store.names_of(record.deployment_id)) == 2
+
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+    assert manager.store.names_of(record.deployment_id) == []
+
+
 # --- 배포의 모델 override (#358) ----------------------------------------------------
 
 
@@ -2495,7 +2546,7 @@ def built(agent: str, status: BuildStatus = BuildStatus.BUILT) -> BuildRecord:
 
 def image_of(docker: TrackingDocker, agent: str) -> str:
     for created in docker.created:
-        if is_container(created["name"], agent):
+        if is_container(created, agent):
             return created["image"]
     raise AssertionError(f"{agent} was not created")
 
@@ -2692,7 +2743,7 @@ async def test_each_deployed_agent_carries_its_own_identity(manager, docker):
 
     credentials = {a.name: a.access_credential for a in record.agents}
     for name, credential in credentials.items():
-        created = next(c for c in docker.created if is_container(c["name"], name))
+        created = next(c for c in docker.created if is_container(c, name))
         assert created["environment"][ACCESS_CREDENTIAL_ENV] == credential
         assert registry.identify(credential) == name
     assert len(set(credentials.values())) == 2, "에이전트끼리 신원을 공유하면 서로를 사칭한다"
@@ -3208,12 +3259,12 @@ def test_an_ipv6_proxy_address_keeps_its_brackets():
 
 
 def sidecar_name(record: DeploymentRecord, agent: str = "alpha") -> str:
-    """배포마다 따로 서는 사이드카의 이름 (#476)."""
-    return f"aaestro-{record.deployment_id}-{agent}--mcp-search"
+    """배포마다 따로 서는 사이드카의 이름 (#476) — 해시다 (#889)."""
+    return hashed_name(NameKind.SIDECAR, record.deployment_id, agent, "search")
 
 
 def sidecar_net(record: DeploymentRecord, agent: str = "alpha") -> str:
-    return f"aaestro-{record.deployment_id}-{agent}--mcp"
+    return sidecar_network(record.deployment_id, agent)
 
 
 def with_sidecar(workspace: Path, agent: str = "alpha", image: str = "mcp/search:0.3.0") -> None:
@@ -3258,6 +3309,30 @@ def created(docker: FakeDockerClient, name: str) -> dict:
     return found
 
 
+async def test_reattach_keeps_the_476_names_of_a_pre_889_deployments_sidecar(
+    workspace, docker, healthy
+):
+    """#889 — 표에 행이 없는 옛 배포의 사이드카는 옛 이름으로 넘겨받는다. 새 이름으로 세우지 않는다.
+
+    재부착의 다른 단계 (사이드카 되살리기 · peers · 프록시 주소) 가 표를 읽기 전에 적혀야 한다.
+    """
+    with_sidecar(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("two")
+    old = f"aaestro-{record.deployment_id}-alpha--mcp-search"
+    next(c for c in docker.created if c["name"] == sidecar_name(record))["name"] = old
+    before_889(docker, store, record.deployment_id)
+
+    second = wired_manager(workspace, docker, store)
+    await second.reattach()
+
+    assert second.sidecar_hosts(record.deployment_id, "alpha") == {"search": old}
+    assert docker.find(sidecar_name(record)) is None, "옛 사이드카 옆에 새 이름으로 또 세웠다"
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
 async def test_a_sidecar_starts_before_its_agent_which_joins_its_network(
     manager, docker, workspace
 ):
@@ -3267,7 +3342,7 @@ async def test_a_sidecar_starts_before_its_agent_which_joins_its_network(
 
     names = [c["name"] for c in docker.created]
     assert names.index(sidecar_name(record)) < next(
-        i for i, n in enumerate(names) if is_container(n, "alpha")
+        i for i, c in enumerate(docker.created) if is_container(c, "alpha")
     )
     alpha = next(a for a in record.agents if a.name == "alpha")
     # 프록시가 없는 배포 — 에이전트만 자기 사이드카 네트워크에 붙는다. beta 는 붙지 않는다
@@ -3276,7 +3351,11 @@ async def test_a_sidecar_starts_before_its_agent_which_joins_its_network(
     await manager.teardown(record.deployment_id)
 
     assert docker.find(sidecar_name(record)) is None, "해체가 사이드카를 남겼다"
-    assert docker.removed_networks == [sidecar_net(record), sidecar_net(record, "beta")]
+    # beta 는 사이드카가 없어 표에 네트워크 행이 없다 — #889 이전 이름의 네트워크를 지우러 간다
+    assert docker.removed_networks == [
+        sidecar_net(record),
+        prehash_sidecar_network(record.deployment_id, "beta"),
+    ]
     assert running(docker) == []
 
 
@@ -3530,7 +3609,7 @@ async def test_a_rollback_that_leaves_a_replica_keeps_its_port_and_can_be_torn_d
     original = DockerEngine.start
 
     async def beta_fails(self, spec):
-        if is_container(spec.name, "beta"):
+        if is_container(spec, "beta"):
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
@@ -4013,7 +4092,7 @@ async def test_a_container_lookup_failure_loses_only_its_deployment(workspace, h
         calls = 0
 
         def find(self, name: str) -> str | None:
-            if is_container(name, "alpha"):
+            if any(c["name"] == name and is_container(c, "alpha") for c in self.created):
                 Flaky.calls += 1
                 if Flaky.calls == 2:  # 첫 호출은 격리 대조, 둘째가 `_live`
                     raise RuntimeError("daemon hiccup")
@@ -4155,7 +4234,7 @@ def artifact_workspace(
 
 
 def created_alpha(docker: FakeDockerClient) -> dict:
-    return next(c for c in docker.created if is_container(c["name"], "alpha"))
+    return next(c for c in docker.created if is_container(c, "alpha"))
 
 
 async def test_a_deployed_member_gets_the_artifact_volumes_and_quotas(manager, docker, workspace):
@@ -4205,7 +4284,7 @@ async def test_a_restart_carries_the_artifact_wiring_again(manager, docker, work
     launched.lifecycle.record_health(healthy=False, threshold=1)
     await manager.launcher._restart(launched)
 
-    restarted = [c for c in docker.created if is_container(c["name"], "alpha")][-1]
+    restarted = [c for c in docker.created if is_container(c, "alpha")][-1]
     assert restarted["environment"]["AAESTRO_ARTIFACT_QUOTAS"] == f"group={7 * 1024**2}"
     assert "/artifacts/group" in {v["bind"] for v in restarted["volumes"].values()}
     await manager.launcher.stop_all()
@@ -4539,7 +4618,7 @@ def test_a_malformed_deployment_id_raises_permanent_stor_003(tmp_path):
 
 def make_legacy(docker: TrackingDocker, agent: str, *, label: str | None) -> str:
     """옛 이름 컨테이너를 흉내 낸다 — 배포 라벨은 ``label`` (None 이면 라벨 없음)."""
-    created = next(c for c in docker.created if is_container(c["name"], agent))
+    created = next(c for c in docker.created if is_container(c, agent))
     created["name"] = f"aaestro-{agent}-0"
     labels = dict(created["labels"])
     if label is None:
@@ -4548,6 +4627,15 @@ def make_legacy(docker: TrackingDocker, agent: str, *, label: str | None) -> str
         labels["aaestro.deployment"] = label
     created["labels"] = labels
     return created["name"]
+
+
+def before_889(docker: TrackingDocker, store: InMemoryDeploymentStore, deployment_id: str) -> None:
+    """#889 이전 배포를 흉내 낸다 — 이름 표에 행이 없고, 해시 이름의 컨테이너는 #476 이름이다."""
+    for row in store.names_of(deployment_id):
+        for created in docker.created:  # 이미 옛 이름으로 바꾼 것 (`make_legacy`) 은 그대로 둔다
+            if row.kind is NameKind.AGENT and created["name"] == row.name:
+                created["name"] = prehash_container_name(deployment_id, row.agent, int(row.member))
+    store.drop_names(deployment_id)
 
 
 async def test_two_deployments_of_the_same_agents_are_both_ready(workspace, docker, healthy):
@@ -4634,6 +4722,7 @@ async def test_reattach_adopts_an_old_named_container_only_when_its_label_matche
     record = await first.deploy("wired")
     make_legacy(docker, "alpha", label=record.deployment_id)
     make_legacy(docker, "beta", label="dep-someone-else")
+    before_889(docker, store, record.deployment_id)
 
     second = wired_manager(workspace, docker, store)
     [after] = await second.reattach()
@@ -4655,6 +4744,7 @@ async def test_reattach_adopts_an_unlabeled_old_container_only_for_the_sole_hold
     only = await first.deploy("wired")
     make_legacy(docker, "alpha", label=None)
     make_legacy(docker, "beta", label=None)
+    before_889(docker, store, only.deployment_id)
 
     second = wired_manager(workspace, docker, store)
     [after] = await second.reattach()
@@ -4663,15 +4753,65 @@ async def test_reattach_adopts_an_unlabeled_old_container_only_for_the_sole_hold
     assert has_launched(second.launcher, "alpha") and has_launched(second.launcher, "beta")
     assert only.deployment_id == after.deployment_id
 
+    # 넘겨받은 옛 이름이 표에 오른다 — 재시작 · 프록시 · peers 가 그 이름을 쓴다 (#889)
+    assert {r.name for r in store.names_of(only.deployment_id)} == {
+        "aaestro-alpha-0",
+        "aaestro-beta-0",
+    }
+
     # 같은 에이전트를 쥔 배포가 둘이면 라벨 없는 옛 컨테이너가 누구의 것인지 모른다 — 붙지 않는다
     third = wired_manager(workspace, docker, store)
     other = await third.deploy("wired")
+    store.drop_names(only.deployment_id)  # 아직 넘겨받지 않은 #889 이전 배포
     fourth = wired_manager(workspace, docker, store)
     touched = {r.deployment_id: r for r in await fourth.reattach()}
     assert touched[only.deployment_id].status == DeploymentStatus.LOST
     assert touched[other.deployment_id].status == DeploymentStatus.READY
     for m in (first, second, third, fourth):
         await m.launcher.stop_all()
+
+
+async def test_an_agent_named_like_another_deployment_never_takes_its_container(
+    workspace, docker, healthy
+):
+    """#889 — 에이전트 ``dep-<A>-x`` 의 옛 이름은 배포 A 의 에이전트 ``x`` 의 #476 이름과 같다.
+
+    라벨이 다르므로 B 의 재부착은 A 의 컨테이너를 넘겨받지 않고, B 의 해체는 지우지 않는다.
+    """
+    store = InMemoryDeploymentStore()
+    write(workspace / "agents" / "x" / "manifest.yaml", agent_doc("x"))
+    write(workspace / "graphs" / "ga.yaml", graph_doc("ga", ["x"]))
+    first = wired_manager(workspace, docker, store)
+    a = await first.deploy("ga")
+    lookalike = f"{a.deployment_id}-x"
+    write(workspace / "agents" / lookalike / "manifest.yaml", agent_doc(lookalike))
+    write(workspace / "graphs" / "gb.yaml", graph_doc("gb", [lookalike]))
+    b = await first.deploy("gb")
+    # 둘 다 #889 이전 배포다. B 의 컨테이너는 사라졌고 A 의 것은 옛 이름 그대로 떠 있다
+    before_889(docker, store, a.deployment_id)
+    before_889(docker, store, b.deployment_id)
+    docker.removed.append(b.agents[0].container_id)
+    a_container = docker.find(f"aaestro-{a.deployment_id}-x-0")
+    assert a_container == docker.find(f"aaestro-{lookalike}-0"), "옛 이름이 겹치는 자리가 아니다"
+
+    second = wired_manager(workspace, docker, store)
+    with structlog.testing.capture_logs() as logs:
+        touched = {r.deployment_id: r for r in await second.reattach()}
+
+    assert touched[a.deployment_id].status == DeploymentStatus.READY, touched[a.deployment_id].error
+    assert touched[b.deployment_id].status == DeploymentStatus.LOST
+    assert any(
+        e["event"] == "container with a former name not adopted; labels do not match"
+        and e["agent"] == lookalike
+        for e in logs
+    )
+    assert {r.name for r in store.names_of(b.deployment_id)} == set()
+
+    await second.teardown(b.deployment_id)
+    assert a_container not in docker.removed, "B 의 해체가 A 의 컨테이너를 지웠다"
+    assert second.get(a.deployment_id).status == DeploymentStatus.READY
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
 
 
 async def test_tearing_down_y_leaves_the_unlabeled_old_container_x_adopted(
@@ -4683,6 +4823,7 @@ async def test_tearing_down_y_leaves_the_unlabeled_old_container_x_adopted(
     first = wired_manager(workspace, docker, store)
     x = await first.deploy("wired")
     make_legacy(docker, "alpha", label=None)
+    before_889(docker, store, x.deployment_id)
     second = wired_manager(workspace, docker, store)
     await second.reattach()  # X 가 유일한 holder 라 옛 컨테이너를 넘겨받는다
     legacy_id = docker.find("aaestro-alpha-0")
@@ -4707,6 +4848,7 @@ async def test_teardown_keeps_the_port_of_an_old_named_container_it_could_not_re
     record = await first.deploy("wired")
     for agent in ("alpha", "beta"):
         make_legacy(docker, agent, label=record.deployment_id)
+    before_889(docker, store, record.deployment_id)
     second = wired_manager(workspace, docker, store)
     second.secrets_env = {}  # 다시 세울 수 없다 — 붙지 않고 lost, 컨테이너는 남는다
     await second.reattach()
@@ -4765,6 +4907,7 @@ async def test_reattach_verifies_and_reserves_an_old_named_container(
     held = {a.a2a_port for a in record.agents}
     for agent in ("alpha", "beta"):
         make_legacy(docker, agent, label=record.deployment_id)
+    before_889(docker, store, record.deployment_id)
     legacy_ids = {docker.find("aaestro-alpha-0"), docker.find("aaestro-beta-0")}
     second = wired_manager(workspace, docker, store)
     engine = second.launcher.engine
