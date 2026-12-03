@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import pytest
+from prometheus_client import CollectorRegistry
 
 from aaestro.core.agent import HealthState
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import McpServerSpec
+from aaestro.observability.metrics import Metrics
 from aaestro.protocols.mcp.client import McpClient, split_namespaced
 from aaestro.protocols.mcp.transport import (
     SIDECAR_CONNECT_ATTEMPTS,
@@ -355,3 +357,21 @@ async def test_client_satisfies_the_bootstrap_launcher_contract():
     ).run()
 
     assert set(result.tools) == {"mcp__filesystem__read_file"}
+
+
+async def test_tool_missing_on_a_live_session_is_counted_as_unknown():
+    """서버는 맞고 tool 이 없으면 모델이 지어낸 이름이다 — 라벨로 쓰면 시계열이 는다 (#336)."""
+    metrics = Metrics(registry=CollectorRegistry())
+    client = make_client(FakeStdioClient(["read_file"]))
+    client = McpClient(agent="researcher", transports=client.transports, metrics=metrics)
+    await client.start(spec())
+
+    with pytest.raises(AaestroError):
+        await client.call_tool("mcp__filesystem__invented_by_model", {})
+
+    def count(tool: str) -> float:
+        labels = {"agent": "researcher", "server": "filesystem", "tool": tool, "status": "failed"}
+        return metrics.registry.get_sample_value("aaestro_mcp_tool_calls_total", labels) or 0.0
+
+    assert count("unknown") == 1.0
+    assert count("invented_by_model") == 0.0

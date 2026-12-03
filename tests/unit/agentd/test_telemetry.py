@@ -13,9 +13,11 @@ from prometheus_client import CollectorRegistry
 
 from aaestro.agentd.executor import Executor, ExecutorConfig, ExecutorServices
 from aaestro.agentd.telemetry import ExecutorTelemetry, tool_source
+from aaestro.agentd.tools import unknown_tool
 from aaestro.core.agent import TaskStatus, TraceContext
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.events import DoneEvent, ErrorEvent
+from aaestro.core.tools import UNREGISTERED_TOOL_CODES
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
@@ -638,3 +640,42 @@ async def test_behaviour_does_not_depend_on_the_graph_name():
 
     assert mine.output == theirs.output
     assert mine.status == theirs.status
+
+
+async def test_unregistered_tool_is_counted_under_the_fixed_unknown_label():
+    """모델이 지어낸 이름이 시계열을 만들지 않는다 (#336) — 로그가 아니라 라벨만 접는다."""
+    invented = "mcp__ghost__invented_by_model"
+    metrics = make_metrics()
+    tools = FakeTools()
+    tools.fail(
+        invented,
+        AaestroError(category=ErrorCategory.MCP, code=ErrorCode.MCP_002, message="unknown tool"),
+    )
+    executor, _ = make_executor([calls(invented), text("done")], metrics=metrics, tools=tools)
+
+    await executor.execute(make_task(trace=GRAPH_TRACE))
+
+    labels = {"agent": "researcher", "source": "mcp", "status": "failed"}
+    assert value(metrics, "aaestro_tool_calls_total", tool="unknown", **labels) == 1.0
+    assert value(metrics, "aaestro_tool_calls_total", tool=invented, **labels) == 0.0
+
+
+async def test_unregistered_skill_tool_is_counted_under_the_fixed_unknown_label():
+    """skillset 쪽 미등록 경로 (MOD_001) 도 접는다 — 집합에서 MOD_001 을 빼면 실패해야 한다."""
+    invented = "invented_by_model"
+    metrics = make_metrics()
+    tools = FakeTools()
+    tools.fail(invented, unknown_tool(invented, "researcher"))
+    executor, _ = make_executor([calls(invented), text("done")], metrics=metrics, tools=tools)
+
+    await executor.execute(make_task(trace=GRAPH_TRACE))
+
+    labels = {"agent": "researcher", "source": "skillset", "status": "failed"}
+    assert value(metrics, "aaestro_tool_calls_total", tool="unknown", **labels) == 1.0
+    assert value(metrics, "aaestro_tool_calls_total", tool=invented, **labels) == 0.0
+
+
+@pytest.mark.parametrize("name", ["invented_by_model", "mcp__ghost__invented_by_model"])
+def test_real_unknown_tool_code_is_in_the_unregistered_set(name):
+    """판정 집합이 실제 unknown_tool 이 내는 코드와 갈라지면 라벨 방어가 조용히 풀린다."""
+    assert unknown_tool(name, "researcher").code in UNREGISTERED_TOOL_CODES

@@ -12,7 +12,17 @@ from __future__ import annotations
 
 from typing import Final
 
+from aaestro.core.errors import ErrorCode
+
 MCP_TOOL_PREFIX: Final = "mcp__"
+
+UNKNOWN_TOOL: Final = "unknown"
+"""미등록 tool 의 메트릭 ``tool`` 라벨 — 호출자(모델)가 고른 값을 라벨로 쓰지 않는다 (#336)."""
+
+# 미등록 이름에 내는 코드 — skillset (agentd/tools.py unknown_tool) 은 MOD_001, MCP 는 MCP_002.
+# shortcut: 코드로 판별해 등록된 skill 이 직접 던진 MOD_001, 재연결 뒤 목록에서 빠진 MCP tool 의
+# MCP_002 도 unknown 으로 센다 — 정확히 가르려면 registry 에 등록 여부 조회를 더한다
+UNREGISTERED_TOOL_CODES: Final = frozenset({ErrorCode.MOD_001, ErrorCode.MCP_002})
 
 
 def is_mcp_tool(name: str) -> bool:
@@ -46,4 +56,11 @@ def split_namespaced(name: str) -> tuple[str, str] | None:
     return server, tool
 
 
-__all__ = ["MCP_TOOL_PREFIX", "is_mcp_tool", "namespaced", "split_namespaced"]
+__all__ = [
+    "MCP_TOOL_PREFIX",
+    "UNKNOWN_TOOL",
+    "UNREGISTERED_TOOL_CODES",
+    "is_mcp_tool",
+    "namespaced",
+    "split_namespaced",
+]

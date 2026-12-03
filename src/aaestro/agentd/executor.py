@@ -65,7 +65,7 @@ from aaestro.core.markers import (
     defang,
 )
 from aaestro.core.skill import SkillContext
-from aaestro.core.tools import is_mcp_tool
+from aaestro.core.tools import UNREGISTERED_TOOL_CODES, is_mcp_tool
 from aaestro.decision.uses import filter_relevant, looks_like_instructions, screen_memories
 from aaestro.modules.boundary import TASK_CONTEXT
 from aaestro.observability.logging import mask_secrets
@@ -1033,10 +1033,12 @@ class Executor:
             ) from err
         except asyncio.CancelledError:
             raise
-        except AaestroError:
+        except AaestroError as err:
             # 구조화 에러는 그대로 — `from err` 를 붙이면 자기 자신이 원인이 되어 원인 체인
             # (MCP 서버 · 프록시의 사유) 이 지워지고 모델이 사유를 받지 못한다
-            self._record_tool(call.name, status=STATUS_FAILED)
+            self._record_tool(
+                call.name, status=STATUS_FAILED, registered=err.code not in UNREGISTERED_TOOL_CODES
+            )
             raise
         except Exception as err:
             self._record_tool(call.name, status=STATUS_FAILED)
@@ -1069,10 +1071,10 @@ class Executor:
         self._record_tool(call.name, status=STATUS_COMPLETED)
         return event_value, await self._screened(outcome, call, task, binding)
 
-    def _record_tool(self, tool: str, *, status: str) -> None:
+    def _record_tool(self, tool: str, *, status: str, registered: bool = True) -> None:
         """tool 호출을 메트릭에 남긴다 — telemetry 미주입 시 무동작."""
         if self._services.telemetry is not None:
-            self._services.telemetry.tool_called(tool=tool, status=status)
+            self._services.telemetry.tool_called(tool=tool, status=status, registered=registered)
 
     def _cleanup(self) -> None:
         """취소 시 진행 중 자원을 정리한다."""
