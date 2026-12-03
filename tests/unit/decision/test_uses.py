@@ -16,7 +16,10 @@ from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.decision.client import DecisionClient
 from aaestro.decision.uses import (
     BoundQuestion,
+    DecisionUses,
+    ToolGate,
     filter_relevant,
+    judge_tool_call,
     looks_like_instructions,
     screen_memories,
 )
@@ -387,3 +390,92 @@ async def test_screen_memories_cuts_state_to_the_provider_limit():
     state = fake.asked[0][1]
     assert len(state) <= 200
     assert set(json.loads(state)["text"]) == {"1", "2"}
+
+
+# --- 도구 게이트 (#597) ---------------------------------------------------------
+
+FITS = "triage.tool_call_fits_task"
+GATE = ToolGate(
+    tools=("mcp__mail__*", "post_*"),
+    bound=BoundQuestion(
+        question=Question(name=FITS, kind=QuestionKind.PREDICATE, ask="fits the task"),
+        slots=("task", "tool_call"),
+    ),
+    block_uncertain=True,
+    block_unavailable=False,
+)
+
+
+async def judge(fake: FakeDecisionModel, *, arguments=None):
+    client = client_of(fake)
+    band = await judge_tool_call(
+        client,
+        GATE,
+        task_input={"query": "send the report"},
+        tool="mcp__mail__send",
+        arguments=arguments or {"to": "someone"},
+        task_id="t-1",
+    )
+    return client, band
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected"),
+    [
+        pytest.param(ACT, "act", id="act"),
+        pytest.param(UNCERTAIN, "uncertain", id="uncertain"),
+        pytest.param(REJECT, "reject", id="reject"),
+        pytest.param(DOWN, None, id="unavailable"),
+    ],
+)
+async def test_judge_tool_call_four_paths(answer, expected):
+    _, band = await judge(FakeDecisionModel({FITS: answer}))
+
+    assert band == expected
+
+
+async def test_judge_tool_call_state_is_the_task_and_the_call_only():
+    fake = FakeDecisionModel({FITS: ACT})
+
+    await judge(fake)
+
+    [(name, state)] = fake.asked
+    assert name == FITS
+    parsed = json.loads(state)
+    assert set(parsed) == {"task", "tool_call"}
+    assert set(parsed["tool_call"]) == {"name", "arguments"}
+
+
+async def test_judge_tool_call_cuts_state_to_the_provider_limit():
+    fake = FakeDecisionModel({FITS: ACT}, max_state_chars=200)
+
+    await judge(fake, arguments={"body": "z" * 5000})
+
+    assert len(fake.asked[0][1]) <= 200
+
+
+@pytest.mark.parametrize(("answer", "band"), [(ACT, "act"), (REJECT, "reject")])
+async def test_judge_tool_call_counts_the_band(answer, band):
+    client, _ = await judge(FakeDecisionModel({FITS: answer}))
+
+    labels = {"agent": "researcher", "use": "tool_gate", "question": FITS, "band": band}
+    assert sample(client, "aaestro_decision_bands_total", **labels) == 1.0
+
+
+async def test_judge_tool_call_unavailable_counts_no_band():
+    client, _ = await judge(FakeDecisionModel({FITS: DOWN}))
+
+    labels = {"agent": "researcher", "use": "tool_gate", "question": FITS, "band": "reject"}
+    assert sample(client, "aaestro_decision_bands_total", **labels) == 0.0
+
+
+def test_gate_for_takes_the_first_matching_gate_by_glob():
+    other = ToolGate(
+        tools=("mcp__*",), bound=GATE.bound, block_uncertain=False, block_unavailable=True
+    )
+    uses = DecisionUses(tool_gates=(GATE, other))
+
+    assert uses.gate_for("mcp__mail__send") is GATE
+    assert uses.gate_for("mcp__web__fetch") is other
+    assert uses.gate_for("fetch_page") is None
+    assert uses.gate_for("MCP__MAIL__SEND") is None  # 대소문자를 가린다

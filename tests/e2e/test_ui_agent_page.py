@@ -506,9 +506,9 @@ def test_saving_an_existing_name_without_loading_patches_the_server_declaration(
     body = last_put(ui)[1]
     assert hidden_blocks(body) == hidden_blocks(original)
     norm(body)
-    # 저장한 문서가 다음 저장의 원본이다 — 서버를 다시 읽지 않는다
+    # 저장한 문서가 다음 저장의 원본이다 — 서버를 다시 읽지 않는다 (미리보기 조회 1 + 첫 저장 1)
     ui.save()
-    assert ui.fake.log.count("GET /v1/agents/rich") == 1
+    assert ui.fake.log.count("GET /v1/agents/rich") == 2
     assert hidden_blocks(last_put(ui)[1]) == hidden_blocks(original)
 
 
@@ -578,3 +578,76 @@ def test_a_document_without_a_promptset_does_not_get_one_from_the_form(ui):
 
     assert ui.selects("select[name=promptset]")["select[name=promptset]"]["selectedIndex"] == -1
     assert "ref" not in ui.fake.validates[-1]["agents"][0]["spec"]["promptset"]
+
+
+def test_hidden_declarations_and_model_notices_are_shown_before_saving(ui):
+    page = ui.page
+    region = "#agent-hidden"
+    # 아직 아무것도 불러오지 않았다 — 새 에이전트에는 숨은 선언이 없다
+    assert page.is_hidden(region)
+
+    ui.load("rich")
+    assert page.is_visible(region)
+    shown = json.loads(page.text_content("#agent-hidden-json"))
+    assert shown["spec"]["model"]["fallbacks"][0]["name"] == "claude-haiku-4-5"
+    assert shown["spec"]["mcp"]["servers"][0]["name"] == "fs"
+    assert shown["spec"]["runtime"]["resources"]["cpu"] == "2.0"
+    assert page.locator("#agent-notices li").count() == 0
+
+    page.fill("#agent-form [name=model]", "other-model")
+    assert "fallback 1개" in page.text_content("#agent-notices li")
+
+    # 새 primary 가 숨은 fallback 과 같으면 어디서 고치는지까지 보인다
+    page.fill("#agent-form [name=model]", "claude-haiku-4-5")
+    notices = page.locator("#agent-notices li").all_text_contents()
+    assert len(notices) == 2 and "model.fallbacks" in notices[1]
+
+    # 이름을 다른 기존 에이전트로 바꾸면 저장이 그 선언을 원본으로 쓴다 — 영역도 따른다
+    page.fill("#agent-form [name=name]", "ghost")
+    page.wait_for_function(
+        "() => !document.querySelector('#agent-hidden').hidden &&"
+        " document.querySelector('#agent-notices li')"
+    )
+    assert page.is_visible(region)
+    assert len(page.locator("#agent-notices li").all_text_contents()) == 2
+    page.fill("#agent-form [name=name]", "min")  # 숨은 fallbacks 가 없는 기존 에이전트
+    page.wait_for_function("() => document.querySelector('#agent-notices li') === null")
+
+    # 없는 이름은 새 에이전트다 — 원본이 쓰이지 않으니 영역도 경고도 사라진다
+    page.fill("#agent-form [name=name]", "renamed")
+    page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
+    assert page.is_hidden(region)
+    assert page.locator("#agent-notices li").count() == 0
+
+
+def test_a_name_that_breaks_the_pattern_is_not_looked_up_and_hides_the_block(ui):
+    ui.load("rich")
+    assert ui.page.is_visible("#agent-hidden")
+    gets = [e for e in ui.fake.log if e.startswith("GET /v1/agents/")]
+
+    ui.page.fill("#agent-form [name=name]", "research-")
+    ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
+
+    assert [e for e in ui.fake.log if e.startswith("GET /v1/agents/")] == gets
+    assert ui.page.locator("#agent-notices li").count() == 0
+
+
+def test_deleting_the_agent_the_name_field_points_at_clears_its_block(ui):
+    ui.load("rich")
+    ui.page.fill("#agent-form [name=name]", "ghost")
+    ui.page.wait_for_function("() => !document.querySelector('#agent-hidden').hidden")
+
+    ui.delete()
+
+    ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
+    assert "ghost" not in ui.fake.agents
+
+
+def test_a_server_agent_without_declarations_outside_the_form_shows_no_block(ui):
+    """서버 GET 이 채운 기본값(resources · replicas …)은 숨은 선언이 아니다 (#388)."""
+    ui.load("rich")
+    assert ui.page.is_visible("#agent-hidden")  # 기본 상태가 숨김이라 먼저 보이게 해 둔다
+
+    ui.load("plain")
+
+    ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")

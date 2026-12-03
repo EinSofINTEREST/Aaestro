@@ -10,6 +10,7 @@ in-memory checkpointer 로는 넘길 수 없다 — 프로세스 밖에 state �
 
 from __future__ import annotations
 
+import contextlib
 import uuid
 from collections.abc import Iterator
 from pathlib import Path
@@ -20,7 +21,7 @@ import yaml
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphTopology
-from aaestro.orchestrator.checkpoint import build_checkpointer, close_checkpointer
+from aaestro.orchestrator.checkpoint import open_checkpointer
 from aaestro.orchestrator.run import RunManager, RunStatus
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.orchestrator.submit import RunSubmitter
@@ -75,27 +76,30 @@ async def process(service_stack: dict[str, int], tmp_path):
     store_path = str(tmp_path / "runs.db")
     opened: list[Any] = []
 
-    async def spawn() -> RunSubmitter:
-        clients = {
-            name: ControlClient(f"http://127.0.0.1:{port}", agent=name, token=agent_token(name))
-            for name, port in service_stack.items()
-        }
-        checkpointer = build_checkpointer("postgres", url=CHECKPOINT_URL)
-        submitter = RunSubmitter(
-            runtime=ControlNodeRuntime(clients=clients),
-            checkpointer=checkpointer,
-            manager=RunManager(store=SqliteRunStore(path=store_path)),
-        )
-        opened.append((clients, checkpointer))
-        return submitter
+    async with contextlib.AsyncExitStack() as stack:
 
-    try:
-        yield spawn
-    finally:
-        for clients, checkpointer in opened:
-            for client in clients.values():
-                await client.aclose()
-            await close_checkpointer(checkpointer)
+        async def spawn() -> RunSubmitter:
+            clients = {
+                name: ControlClient(f"http://127.0.0.1:{port}", agent=name, token=agent_token(name))
+                for name, port in service_stack.items()
+            }
+            checkpointer = await stack.enter_async_context(
+                open_checkpointer("postgres", url=CHECKPOINT_URL)
+            )
+            submitter = RunSubmitter(
+                runtime=ControlNodeRuntime(clients=clients),
+                checkpointer=checkpointer,
+                manager=RunManager(store=SqliteRunStore(path=store_path)),
+            )
+            opened.append(clients)
+            return submitter
+
+        try:
+            yield spawn
+        finally:
+            for clients in opened:
+                for client in clients.values():
+                    await client.aclose()
 
 
 async def no_sleep(_delay: float) -> None:

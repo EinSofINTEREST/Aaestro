@@ -101,6 +101,18 @@ must be re-bound there). After a successful save the saved document becomes the 
 The same shape for agent manifests: metadata and group, the model, module references, and the
 runtime block (image, entrypoint, `env_allowlist`, whether A2A is exposed).
 
+Declarations the form does not cover (`model.fallbacks` · `retry` · `circuit` · `effort` ·
+`max_tokens`, `mcp`, `runtime.resources` · `egress` · `volumes`, `a2a.capabilities`, …) are kept
+on save, so the editor lists them in a read-only **declarations not in the form** block (JSON) under
+the form (including a memory space's `as` and `mode`). The block shows the declaration a save
+would start from: the loaded agent's, or — if the name field is changed to another existing
+agent — that agent's. It is hidden for a name that does not exist yet.
+Because they are kept, changing the model leaves the hidden `fallbacks` in place: when the declaration has hidden `fallbacks`, a warning
+appears as soon as the model changes, and a second one when the new primary equals a hidden fallback (the
+server would refuse it as `fallback repeats the primary`) — remove that entry from
+`model.fallbacks` through the API or CLI. Top-level schema defaults the server fills in for a block the agent does not declare (`runtime.resources`, `replicas`, `a2a.capabilities`, a memory space's default `mode`, …) are not listed, so an agent with nothing outside the form shows no block; a memory space deselected in the form is dropped too, since saving removes it. Defaults inside a block the agent does declare (volumes, MCP servers, `decision`, …) are still shown as they are. The block is display only and shows no secret values (a
+manifest holds key names only).
+
 The description also uses a vertically resizable multiline field; saving preserves internal
 line breaks and trims leading and trailing whitespace.
 

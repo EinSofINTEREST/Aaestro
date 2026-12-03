@@ -37,6 +37,7 @@ from aaestro.core.agent import (
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import IdentifierProblem, identifier_problem
 from aaestro.core.manifest import AgentManifest, ModelOverride
+from aaestro.core.startup import startup_guard
 from aaestro.core.topology import GraphTopology
 from aaestro.http_auth import (
     AdmitBeforeRouting,
@@ -242,11 +243,15 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        # 재시작 뒤 Docker 가 들고 있는 컨테이너를 기록과 대조해 다시 붙는다 —
-        # 서버의 이벤트 루프 안에서 해야 health 감시 태스크가 살아남는다
-        if deployments is not None:
-            await deployments.reattach()
         try:
+            if runs is not None:
+                # checkpointer 를 이 루프에서 연다 — 닿지 않으면 첫 run 이 아니라 기동이 실패한다
+                with startup_guard(log, "checkpointer unavailable"):
+                    await runs.open()
+            # 재시작 뒤 Docker 가 들고 있는 컨테이너를 기록과 대조해 다시 붙는다 —
+            # 서버의 이벤트 루프 안에서 해야 health 감시 태스크가 살아남는다
+            if deployments is not None:
+                await deployments.reattach()
             yield
         finally:
             if runs is not None:

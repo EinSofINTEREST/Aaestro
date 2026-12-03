@@ -17,12 +17,12 @@ from typing import Any
 
 import pytest
 import structlog
+from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator import run as run_module
 from aaestro.orchestrator import submit as submit_module
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import DEFAULT_RUN_LEASE_S, RunLease, RunManager, RunStatus
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord, SqliteRunStore
 from aaestro.orchestrator.submit import RunSubmitter
@@ -280,7 +280,7 @@ def test_a_database_from_before_leases_opens_and_its_running_runs_are_claimable(
 
 async def test_a_run_whose_owner_died_resumes_from_its_last_iteration(path):
     """완료 조건 1 — 임대가 지난 running run 을 같은 id 로, 마지막 checkpoint 에서 잇는다."""
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     dead, _ = await died_mid_iteration(path, checkpointer)
     runtime = Watcher()
     successor = process(path, runtime, checkpointer, owner="b", clock=Clock(AFTER_EXPIRY))
@@ -305,7 +305,7 @@ async def test_a_run_whose_owner_died_resumes_from_its_last_iteration(path):
 
 async def test_a_run_with_a_live_lease_is_not_resumed(path):
     """완료 조건 2 — 다른 프로세스든 이 프로세스든 임대가 살아 있으면 GRAPH_006."""
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     owner, _ = await died_mid_iteration(path, checkpointer)
     elsewhere = process(path, Watcher(), checkpointer, owner="b", clock=Clock(T0 + 1))
 
@@ -319,7 +319,7 @@ async def test_a_run_with_a_live_lease_is_not_resumed(path):
 
 
 async def test_two_resumes_of_a_dead_run_have_one_winner(path):
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     dead, _ = await died_mid_iteration(path, checkpointer)
     resumers = [
         process(path, Watcher(), checkpointer, owner=name, clock=Clock(AFTER_EXPIRY))
@@ -340,7 +340,7 @@ async def test_two_resumes_of_a_dead_run_have_one_winner(path):
 
 async def test_a_drained_run_is_still_not_resumed(path):
     """완료 조건 3 — drain 으로 정상 정지한 run 은 임대가 지나도 재개 대상이 아니다."""
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     first = process(path, Watcher(), checkpointer, owner="a", clock=Clock())
     handle = await first.start_service(topology(), {"query": "q"}, run_id="svc", sleep=no_sleep)
     await first.drain_service(handle.run_id)
@@ -357,7 +357,7 @@ async def test_a_drained_run_is_still_not_resumed(path):
 
 async def test_an_owner_that_lost_its_lease_stops_mid_iteration(path):
     """완료 조건 4 — 갱신이 남에게 넘어간 것을 알면 진행 중인 회차를 끊고 더 쓰지 않는다."""
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     gate = Gate()
     owner, runtime = await died_mid_iteration(path, checkpointer, sleep=gate)
     task = owner.services["svc"]
@@ -383,9 +383,7 @@ async def test_an_owner_that_cannot_renew_stops_once_its_lease_ends():
             )
 
     gate = Gate()
-    owner, runtime = await died_mid_iteration(
-        "", build_checkpointer("memory"), sleep=gate, store=Unreachable()
-    )
+    owner, runtime = await died_mid_iteration("", MemorySaver(), sleep=gate, store=Unreachable())
     owner.manager.lease.clock.now = AFTER_EXPIRY  # 갱신을 못 한 채 임대 기간이 지났다
 
     gate.opened.set()
@@ -405,9 +403,7 @@ async def test_an_owner_sees_the_loss_at_the_iteration_boundary():
                 assert store.claim("svc", "b", AFTER_EXPIRY + 30, now=AFTER_EXPIRY)
             return await super().invoke(node, task)
 
-    owner = process(
-        "", TakenOver(), build_checkpointer("memory"), owner="a", clock=Clock(), store=store
-    )
+    owner = process("", TakenOver(), MemorySaver(), owner="a", clock=Clock(), store=store)
     handle = await owner.start_service(
         topology(), {"query": "q"}, run_id="svc", max_iterations=5, sleep=no_sleep
     )
@@ -450,7 +446,7 @@ async def test_a_live_owner_that_cannot_renew_stops_before_anyone_can_claim(path
     from aaestro.orchestrator.builder import build_graph
     from aaestro.orchestrator.run import ServiceRunner, iteration_thread
 
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     entered, original = asyncio.Event(), ServiceRunner._iterate
 
     async def stalls_before_checkpoint(self, handle, state):
@@ -512,7 +508,7 @@ async def test_a_new_submission_does_not_take_over_an_existing_ownerless_record(
     SqliteRunStore(path=path).upsert(
         RunRecord(run_id="m1", graph="other", mode=mode, status="running")
     )
-    submitter = process(path, Watcher(), build_checkpointer("memory"), owner="b", clock=Clock())
+    submitter = process(path, Watcher(), MemorySaver(), owner="b", clock=Clock())
 
     with pytest.raises(AaestroError) as excinfo:
         await submitter.start_service(topology(), {"query": "q"}, run_id="m1", sleep=no_sleep)
@@ -525,12 +521,12 @@ async def test_a_new_submission_does_not_take_over_an_existing_ownerless_record(
 
 async def test_starting_over_a_run_another_process_owns_is_refused(path):
     """남이 끝낸 run id 로 시작하면 202 뒤 조용히 멈추지 않고 곧바로 GRAPH_006 (qa repro2)."""
-    first = process(path, Watcher(), build_checkpointer("memory"), owner="one", clock=Clock())
+    first = process(path, Watcher(), MemorySaver(), owner="one", clock=Clock())
     await first.start_service(
         topology(), {"query": "q"}, run_id="svc", sleep=no_sleep, max_iterations=1
     )
     await first.services["svc"]
-    second = process(path, Watcher(), build_checkpointer("memory"), owner="two", clock=Clock())
+    second = process(path, Watcher(), MemorySaver(), owner="two", clock=Clock())
 
     with pytest.raises(AaestroError) as excinfo:
         await second.start_service(topology(), {"query": "q"}, run_id="svc", sleep=no_sleep)
@@ -544,18 +540,14 @@ async def test_starting_over_a_run_another_process_owns_is_refused(path):
 async def test_a_failed_resume_lets_go_of_the_lease(path):
     """가져온 뒤 재개가 실패하면 임대를 놓는다 — 다음 재개가 임대 기간 내내 409 를 받지 않는다."""
     SqliteRunStore(path=path).upsert(owned(lease_until=T0))  # checkpoint 없는 죽은 run
-    first = process(
-        path, Watcher(), build_checkpointer("memory"), owner="b", clock=Clock(AFTER_EXPIRY)
-    )
+    first = process(path, Watcher(), MemorySaver(), owner="b", clock=Clock(AFTER_EXPIRY))
 
     with pytest.raises(AaestroError) as excinfo:
         await first.resume_service(topology(), "svc", max_iterations=1, sleep=no_sleep)
     assert excinfo.value.code == ErrorCode.STOR_002
     assert first.manager.store.get("svc").lease_until == 0
 
-    retry = process(
-        path, Watcher(), build_checkpointer("memory"), owner="c", clock=Clock(AFTER_EXPIRY)
-    )
+    retry = process(path, Watcher(), MemorySaver(), owner="c", clock=Clock(AFTER_EXPIRY))
     with pytest.raises(AaestroError) as excinfo:
         await retry.resume_service(topology(), "svc", max_iterations=1, sleep=no_sleep)
     assert excinfo.value.code == ErrorCode.STOR_002  # 409 가 아니라 다시 가져가 같은 원인으로 실패
@@ -658,7 +650,7 @@ async def test_a_failing_let_go_does_not_hide_why_the_resume_failed(path):
     resumer = process(
         path,
         Watcher(),
-        build_checkpointer("memory"),
+        MemorySaver(),
         owner="b",
         clock=Clock(AFTER_EXPIRY),
         store=CannotRelease(path=path),
@@ -697,9 +689,7 @@ async def test_the_process_that_lost_the_lease_can_resume_once_it_expires(path):
     """임대를 잃고 멈춘 프로세스의 로컬 핸들 (STOPPED) 이 재개를 막지 않는다 — 기록을 읽는다."""
     clock, gate, store = Clock(), Gate(), Recovers(path=path)
     runtime = Watcher(block_at=3)
-    owner = process(
-        path, runtime, build_checkpointer("memory"), owner="a", clock=clock, sleep=gate, store=store
-    )
+    owner = process(path, runtime, MemorySaver(), owner="a", clock=clock, sleep=gate, store=store)
     await owner.start_service(topology(), {"query": "q"}, run_id="svc", sleep=no_sleep)
     await runtime.blocked.wait()
 
@@ -732,7 +722,7 @@ async def test_an_orphan_taken_over_and_killed_again_still_resumes(path):
     )
 
     graph = accumulating_service()
-    checkpointer = build_checkpointer("memory")
+    checkpointer = MemorySaver()
     first = process(path, PlansThenFails(succeed=2), checkpointer, owner="p1", clock=Clock())
     await first.start_service(graph, {"query": "q"}, run_id="svc", sleep=no_sleep)
     halted = await first.services["svc"]
@@ -823,7 +813,7 @@ async def test_lease_held_lets_the_result_through_when_the_holder_fails():
     submitter = RunSubmitter(
         runtime=Watcher(),
         manager=RunManager(store=store, lease=lease),
-        checkpointer=build_checkpointer("memory"),
+        checkpointer=MemorySaver(),
     )
 
     with structlog.testing.capture_logs() as logs:
@@ -840,7 +830,7 @@ async def test_lease_held_raises_the_body_error_when_the_holder_fails():
     submitter = RunSubmitter(
         runtime=Watcher(),
         manager=RunManager(store=store, lease=lease),
-        checkpointer=build_checkpointer("memory"),
+        checkpointer=MemorySaver(),
     )
 
     with (

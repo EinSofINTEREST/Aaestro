@@ -187,6 +187,76 @@ export function patchAgent(original, form) {
   return doc;
 }
 
+// null · 빈 값은 선언이 아니라 서버가 채운 기본값이다 — 화면에 싣지 않는다
+function pruned(value) {
+  if (Array.isArray(value)) return value.map(pruned);
+  if (value === null || typeof value !== "object") return value;
+  const entries = Object.entries(value).map(([k, v]) => [k, pruned(v)])
+    .filter(([, v]) => v !== null && !(typeof v === "object" && Object.keys(v).length === 0));
+  return Object.fromEntries(entries);
+}
+
+// 서버가 GET 에 채우는 AgentManifest 의 기본값 — 같은 값은 숨은 선언이 아니다 (#388).
+// JSON 리터럴이다: tests/unit/orchestrator/test_ui.py 가 파싱해 스키마의 실제 기본값과 대조한다.
+// shortcut: spec 최상위 · space/stdio mcp 항목만 다룬다 — 선언한 블록 안쪽의 하위 기본값(volumes[].read_only · sidecar port/path · decision 의 uncertain 등)은 남는다. 그것이 혼동을 주면 model_fields 재귀 대조 테스트와 함께 넓힌다.
+// null · 빈 값은 pruned 가 걷으므로 적지 않는다. memory_space · mcp_server 는 목록 항목 한 개의 기본값이다.
+export const AGENT_DEFAULTS = {"spec":{"a2a":{"capabilities":{"push_notifications":false,"streaming":false}},"runtime":{"max_concurrent_tasks":4,"replicas":1,"resources":{"cpu":"1.0","memory":"1Gi"}}},"memory_space":{"mode":"rw"},"mcp_server":{"optional":false}};
+
+// 기본값과 같은 리프를 지운다 (부분 일치는 다른 키만 남는다)
+function dropDefaults(target, defaults) {
+  if (!target || typeof target !== "object") return;
+  for (const [key, def] of Object.entries(defaults)) {
+    if (def !== null && typeof def === "object") dropDefaults(target[key], def);
+    else if (target[key] === def) delete target[key];
+  }
+}
+
+// patchAgent 가 덮어쓰는 키(폼이 다루는 것)를 뺀 나머지 — 저장해도 그대로 남는 숨은 선언이다 (#388).
+// patchAgent 와 같은 원본 규칙: 이름이 다르거나 원본이 없으면 아무것도 남지 않으므로 null.
+// 폼 키 목록을 patchAgent 와 함께 고친다. skillsets 는 ref 단위로 폼이 다루므로 뺀다.
+export function hiddenDeclarations(original, form) {
+  if (!original || original.metadata?.name !== form.name) return null;
+  const doc = structuredClone(original);
+  delete doc.apiVersion; delete doc.api_version; delete doc.kind;
+  for (const key of ["name", "version", "description", "group"]) delete doc.metadata?.[key];
+  const { spec = {} } = doc;
+  delete spec.model?.provider; delete spec.model?.name;
+  delete spec.promptset?.ref;
+  delete spec.skillsets;
+  // 폼은 ref 만 안다 — 별칭(폼이 만드는 기본 별칭과 다른 것) · 기본이 아닌 mode · writers 가 있는 space 는
+  // ref 와 함께 숨은 선언이다. 폼에서 해제한 ref 는 저장하면 사라지므로 (mergeByRef) 남지 않는다
+  if (spec.memory?.spaces) {
+    const kept = form.memorysets ? new Set(form.memorysets) : null;
+    spec.memory.spaces = spec.memory.spaces.filter((sp) => !kept || kept.has(sp.ref));
+    for (const sp of spec.memory.spaces) {
+      dropDefaults(sp, AGENT_DEFAULTS.memory_space);
+      const alias = sp.alias ?? sp.as;
+      if (alias === sp.ref.split("/")[1].split("@")[0]) { delete sp.alias; delete sp.as; }
+    }
+    spec.memory.spaces = spec.memory.spaces.filter((sp) => Object.keys(pruned(sp)).some((k) => k !== "ref"));
+  }
+  delete spec.runtime?.image; delete spec.runtime?.env_allowlist;
+  delete spec.entrypoint;
+  delete spec.a2a?.enabled;
+  dropDefaults(spec, AGENT_DEFAULTS.spec);
+  for (const server of spec.mcp?.servers || []) dropDefaults(server, AGENT_DEFAULTS.mcp_server);
+  const rest = pruned(doc);
+  return Object.keys(rest).length ? rest : null;
+}
+
+// 모델을 바꿀 때 숨은 fallback 이 만드는 일을 저장 전에 알린다 — 서버 거절(`fallback repeats the primary`)의 원인이 폼에 없다
+export function modelChangeNotices(original, form) {
+  if (!original || original.metadata?.name !== form.name) return [];
+  const model = original.spec?.model || {};
+  const fallbacks = model.fallbacks || [];
+  if (!fallbacks.length || (model.provider === form.provider && model.name === form.model)) return [];
+  const notices = [`모델을 바꿔도 숨은 선언의 fallback ${fallbacks.length}개는 그대로 남습니다.`];
+  if (fallbacks.some((f) => f.provider === form.provider && f.name === form.model)) {
+    notices.push(`새 모델 ${form.provider}/${form.model} 이 숨은 fallback 과 같아 저장이 거절됩니다 — 숨은 선언의 model.fallbacks 에서 그 항목을 빼야 합니다 (매니페스트를 API/CLI 로 고칩니다).`);
+  }
+  return notices;
+}
+
 // 조회 응답(`model_dump(mode="json")`)은 별칭이 아니라 필드명으로 나온다. 저장 입력은 별칭을 받으므로
 // 응답을 그대로 PUT 하면 `apiVersion` 이 없어 거절된다. 편집기가 읽고 쓰는 모양(별칭)으로 되돌린다.
 // 기본값으로 채워진 null 은 응답이 만든 최상위 선택 필드(문서·metadata·spec·노드·edge 한 단계)에서만

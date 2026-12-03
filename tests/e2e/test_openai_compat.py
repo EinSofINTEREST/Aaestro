@@ -24,7 +24,6 @@ from tests.e2e.conftest import (
     REPO_ROOT,
     api,
     deployed_containers,
-    memory_tokens,
     plane_healthy,
     start_plane,
     stop,
@@ -128,12 +127,10 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
         "providers": ["anthropic", "openai-compat"],
     }
     (config_dir / "e2e.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
     root = workspace(tmp_path)
     env = {"AAESTRO_MEMORY_URL": f"http://{MEMORY_ALIAS}:8090", "AAESTRO_REPO_ROOT": str(root)}
     agents_network()
-    process = start_plane(config_dir, tokens_path, env=env)
+    process = start_plane(config_dir, env=env)
     start_memory(also=(AGENTS,))
     start_forwarder()
     start_proxy(

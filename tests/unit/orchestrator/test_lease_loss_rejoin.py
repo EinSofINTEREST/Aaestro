@@ -15,12 +15,12 @@ import sqlite3
 from typing import Any
 
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.agentd.server import AgentRuntime
 from aaestro.core.agent import TaskRequest, TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.builder import TASK_SCOPE_KEY, build_graph, node_task_id, task_scope
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import DEFAULT_RUN_LEASE_S, RunLease, RunManager
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord, SqliteRunStore
 from aaestro.orchestrator.submit import RunSubmitter
@@ -150,7 +150,7 @@ async def until(predicate: Any) -> None:
 
 @pytest.mark.parametrize("make_store", STORES)
 async def test_a_resumed_mission_joins_the_node_its_dead_owner_left_running(make_store):
-    store, clock, checkpointer = make_store(), Clock(), build_checkpointer("memory")
+    store, clock, checkpointer = make_store(), Clock(), MemorySaver()
     executor = Executor(block="planner")
     agentd = Agentd(executor)
     gate = Gate()
@@ -197,7 +197,7 @@ SERVICE = make_service(
 async def test_a_claimed_service_run_joins_the_iteration_its_dead_owner_left_running(make_store):
     """A 의 회차 0 이 실패하고 같은 입력의 재시도 (회차 1, 시도 1) 도중 A 가 임대를 잃는다 — B 는
     기록의 (출처, 시도) 로 같은 id 를 내 그 실행에 합류한다."""
-    store, clock, checkpointer = make_store(), Clock(), build_checkpointer("memory")
+    store, clock, checkpointer = make_store(), Clock(), MemorySaver()
     executor = Executor(fail="watcher", block="watcher", block_at=2)
     agentd = Agentd(executor)
     gate = Gate()
@@ -234,7 +234,7 @@ async def test_a_claimed_service_run_joins_the_iteration_its_dead_owner_left_run
 @pytest.mark.parametrize("make_store", STORES)
 async def test_reopening_a_failed_mission_runs_the_failed_node_again(make_store):
     """끝난 run 의 재개는 epoch 를 올린다 — 같은 id 면 완료 캐시의 영구 실패를 그대로 돌려받는다."""
-    store, clock, checkpointer = make_store(), Clock(), build_checkpointer("memory")
+    store, clock, checkpointer = make_store(), Clock(), MemorySaver()
     executor = Executor(fail="planner")
     agentd = Agentd(executor)
     a = process(store, agentd, checkpointer, "A", clock, never)
@@ -254,7 +254,7 @@ async def test_reopening_a_failed_mission_runs_the_failed_node_again(make_store)
 @pytest.mark.parametrize("make_store", STORES)
 async def test_a_service_iteration_retried_after_a_failure_gets_new_task_ids(make_store):
     """같은 입력의 재시도는 시도 수가 올라 새 id 다 — 옛 실패 결과에 합류하지 않는다."""
-    store, clock, checkpointer = make_store(), Clock(), build_checkpointer("memory")
+    store, clock, checkpointer = make_store(), Clock(), MemorySaver()
     executor = Executor(fail="watcher")
     agentd = Agentd(executor)
     a = process(store, agentd, checkpointer, "A", clock, never)
@@ -293,7 +293,7 @@ class TakenAfterFailure(InMemoryRunStore):
 async def test_a_retry_lost_before_its_iteration_starts_is_resumed_with_a_new_task_id():
     """실패 뒤 다음 시도를 기록하기 전에 임대를 잃으면 재개가 실패한 시도의 id 로 캐시된 실패를
     받는다 — 다음 시도는 실패를 겪은 자리에서 기록한다."""
-    clock, checkpointer = Clock(), build_checkpointer("memory")
+    clock, checkpointer = Clock(), MemorySaver()
     executor = Executor(fail="watcher")
     agentd = Agentd(executor)
     store = TakenAfterFailure(lambda: executor.ran("watcher") == 1, clock)
@@ -379,9 +379,7 @@ async def test_a_reused_run_id_without_a_store_runs_its_nodes_again():
     executor = Executor()
     agentd = Agentd(executor)
     for query in ("first", "second"):
-        submitter = RunSubmitter(
-            runtime=agentd, manager=RunManager(), checkpointer=build_checkpointer("memory")
-        )
+        submitter = RunSubmitter(runtime=agentd, manager=RunManager(), checkpointer=MemorySaver())
         result = await submitter.submit(MISSION, {"query": query}, run_id="nightly")
         assert result.ok, result.error
 
@@ -395,7 +393,7 @@ async def test_a_reused_run_id_after_the_store_was_reset_runs_its_nodes_again(ma
     executor = Executor()
     agentd = Agentd(executor)
     for query in ("first", "second"):
-        a = process(make_store(), agentd, build_checkpointer("memory"), "A", Clock(), never)
+        a = process(make_store(), agentd, MemorySaver(), "A", Clock(), never)
         result = await a.submit(MISSION, {"query": query}, run_id="nightly")
         assert result.ok, result.error
 
@@ -408,9 +406,7 @@ async def test_a_resume_without_a_store_keeps_the_nonce_and_reruns_the_failed_no
     """저장소가 없으면 이 프로세스의 앞선 핸들이 기록이다 — 같은 nonce, epoch 는 오른다."""
     executor = Executor(fail="planner")
     agentd = Agentd(executor)
-    submitter = RunSubmitter(
-        runtime=agentd, manager=RunManager(), checkpointer=build_checkpointer("memory")
-    )
+    submitter = RunSubmitter(runtime=agentd, manager=RunManager(), checkpointer=MemorySaver())
 
     assert not (await submitter.submit(MISSION, {"query": "q"}, run_id="m-1")).ok
     nonce = submitter.manager.runs["m-1"].nonce
@@ -423,7 +419,7 @@ async def test_a_resume_without_a_store_keeps_the_nonce_and_reruns_the_failed_no
 
 @pytest.mark.parametrize("make_store", STORES)
 async def test_an_old_mission_record_gets_a_nonce_on_reopen_that_later_resumes_keep(make_store):
-    store, clock, checkpointer = make_store(), Clock(), build_checkpointer("memory")
+    store, clock, checkpointer = make_store(), Clock(), MemorySaver()
     executor = Executor(fail="planner")
     agentd = Agentd(executor)
     a = process(store, agentd, checkpointer, "A", clock, never)
@@ -443,7 +439,7 @@ async def test_an_old_mission_record_gets_a_nonce_on_reopen_that_later_resumes_k
 
 @pytest.mark.parametrize("make_store", STORES)
 async def test_an_old_service_record_gets_a_nonce_on_claim_that_the_next_owner_keeps(make_store):
-    store, clock, checkpointer = make_store(), Clock(), build_checkpointer("memory")
+    store, clock, checkpointer = make_store(), Clock(), MemorySaver()
     executor = Executor(block="watcher", block_at=2)
     agentd = Agentd(executor)
     a = process(store, agentd, checkpointer, "A", clock, never)

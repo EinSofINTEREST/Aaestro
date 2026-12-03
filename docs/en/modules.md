@@ -309,16 +309,24 @@ Answer it.
   a pair of markers (92 characters) around each, and a template may write a value many times.
   The renderer counts what the expressions have written; once that would pass the same 192,000
   budget, every later value is omitted — no half marker is ever produced, and what was already
-  written stays whole. An omitted value leaves the plain text `(omitted)` in its place, outside
+  written stays whole. An omitted value leaves a plain-text placeholder in its place, outside
   any fence, for the first 16 omissions (`MAX_OMISSION_MARKS`); later ones are written as
-  nothing, so the placeholders add at most 144 characters over the budget. The render-limit check
-  allows 9 characters per omission (at most 144), so placeholders never cause `VAL_002`; it counts
-  placeholders that never reach the output too (inside an unused capture), so the template's text
-  may pass the limit by that much. The placeholder does not name the variable — the renderer
-  only sees values. A capture holding an omitted value (`{% set blk %}{{ big }}{% endset %}`) is
-  `(omitted)`, not empty, so `{% if blk %}` is true (false again once the 16 placeholders are used
-  up). The prompt then carries
-  `[aaestro] Some input values were omitted because the prompt reached its input budget: N in all, M marked in place as (omitted).`
+  nothing. When the omitted output comes from one declared variable the placeholder names it —
+  `(omitted: <variable>)` — and otherwise it is `(omitted)`. The source is decided statically when
+  the template compiles: a context name (`{{ x }}`) or an attribute / subscript chain on one
+  (`{{ x.y }}`, `{{ x[0] }}`) names its root; filters, concatenation, calls, conditionals and local
+  names (loop targets, `set`, `with`, macro arguments) carry no name — a template that assigns a
+  name anywhere (even after the output or inside an `if` branch) gives `(omitted)` for every
+  output of that name. The name is carried only when it is a variable of this render, an ASCII
+  identifier and at most 64 characters (`MAX_OMISSION_NAME_CHARS`, never cut) — a global (`range`)
+  or a longer name gives `(omitted)`. The placeholders add at most 1,200 characters over the budget
+  (`OMISSION_RESERVE` — 16 placeholders with a 64-character name). The render-limit check allows
+  the total length of the placeholders actually written (at most 1,200), so placeholders never
+  cause `VAL_002`; it counts placeholders that never reach the output too (inside an unused
+  capture), so the template's text may pass the limit by that much. A capture holding an omitted
+  value (`{% set blk %}{{ big }}{% endset %}`) is `(omitted: big)`, not empty, so `{% if blk %}` is
+  true (false again once the 16 placeholders are used up). The prompt then carries
+  `[aaestro] Some input values were omitted because the prompt reached its input budget: N in all, M marked in place as (omitted: <variable>), or (omitted) when the value has no single source variable.`
   (M is at most 16) and a `template output omitted` warning is logged with the count and the budget. A template
   that writes each variable once as a whole (`{{ items }}`) never reaches this. A single output
   larger than the budget (50,000 Korean characters through `| tojson`, six characters each) is
@@ -956,7 +964,7 @@ modules/decisionsets/research-triage/0.1.0/
 - The question-level `bands` merge field by field over `defaults.bands` (`bands: {act_at: 0.7}` keeps the
   default `reject_at`); a merged result with `act_at <= reject_at` is `MOD_003`.
 - Wired in agentd: the recall filter and the input screen of tool results (#596) and of recalled
-  memory (#785). Not yet wired: graph decision nodes and tool gates (#597).
+  memory (#785), and tool gates (#597). Not yet wired: graph decision nodes.
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced
 as `alias.question`:
@@ -1018,7 +1026,15 @@ while the state fits, and text cut past the limit is not screened. With no
 provider, an unavailable provider or any other band, the model sees exactly what it sees without a
 decision model. The questions are resolved from the decisionsets at startup and on reload; a question
 that does not resolve is `MOD_001`, one whose `state` names are not the ones the use fills (`task`,
-`memory` / `text`) is `MOD_004`. Tool gates are not wired yet (#597). Agent health reports a
+`memory` / `text` / `task`, `tool_call`) is `MOD_004`. A tool gate (#597) asks once, before the call
+runs, about each call whose namespaced name matches one of its `tools` globs (case-sensitive; the first
+matching gate wins). The state is only the task input and the call's name and arguments, cut to the
+provider's state limit. `act` runs the call; `reject` does not — the model gets an `is_error` result
+`gated: <reason>` and the task goes on; `uncertain` follows the gate's `uncertain` (`block` by
+default). With no provider, an unavailable provider or a defect, the gate's `unavailable` decides
+(`allow` by default, with a WARN). After two blocks of the same tool in one task, later calls of it are
+blocked without asking. A gated call is not counted in `aaestro_tool_calls_total`; the reason and the
+WARN carry no argument or input values. Agent health reports a
 `decision` component,
 `degraded` while its circuit is open.
 

@@ -716,6 +716,36 @@ def test_the_served_run_service_resolves_node_models_from_the_catalog(tmp_path):
     assert runs.submitter.artifacts is None
 
 
+async def test_the_served_run_service_opens_the_configured_checkpointer(tmp_path):
+    """서버는 checkpointer 를 기동 때 열지 않는다 — lifespan 이 열 컨텍스트를 RunService 가 쥔다."""
+    from types import SimpleNamespace
+
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from aaestro.catalog import Catalog
+
+    config = SimpleNamespace(
+        orchestrator=SimpleNamespace(
+            max_concurrent_runs=1,
+            max_service_runs=1,
+            checkpointer="memory",
+            checkpointer_url=None,
+            node_timeout_s=30.0,
+            state_artifact_root=None,
+        )
+    )
+    runs = entrypoint._run_service(
+        config, Catalog.under(tmp_path), SimpleNamespace(launcher=None), store=SqliteRunStore()
+    )
+    assert runs.submitter.checkpointer is None
+
+    await runs.open()
+    try:
+        assert isinstance(runs.submitter.checkpointer, MemorySaver)
+    finally:
+        await runs.close()
+
+
 def test_the_served_run_service_keeps_compaction_originals_under_the_configured_root(tmp_path):
     """#371 — 설정 키가 저장소로 이어지지 않으면 summarize 그래프는 운영에서 늘 거절된다."""
     from types import SimpleNamespace

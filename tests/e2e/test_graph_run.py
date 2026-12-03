@@ -14,10 +14,10 @@ from pathlib import Path
 
 import pytest
 import yaml
+from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphTopology
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import RunStatus
 from aaestro.orchestrator.submit import RunSubmitter
 from aaestro.runtime.control import ControlClient
@@ -74,7 +74,7 @@ async def node_runtime(graph_stack: dict[str, int]):
 
 
 def submitter(runtime: ControlNodeRuntime) -> RunSubmitter:
-    return RunSubmitter(runtime=runtime, checkpointer=build_checkpointer("memory"))
+    return RunSubmitter(runtime=runtime, checkpointer=MemorySaver())
 
 
 @requires_docker

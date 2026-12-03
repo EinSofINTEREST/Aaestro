@@ -7,12 +7,12 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import ModelConfig
 from aaestro.core.topology import GraphMode
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import RESUMED_SUFFIX, RunHandle, RunManager, RunStatus
 from aaestro.orchestrator.runs import RoutedClients, RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
@@ -268,7 +268,7 @@ async def test_resume_through_the_control_plane_skips_completed_nodes(parts):
         submitter=RunSubmitter(
             runtime=runtime,
             manager=RunManager(store=store),
-            checkpointer=build_checkpointer("memory"),
+            checkpointer=MemorySaver(),
         ),
         store=store,
     )
@@ -405,7 +405,7 @@ def real_runs(parts, runtime, deployments: dict[str, DeploymentRecord]) -> RunSe
         submitter=RunSubmitter(
             runtime=runtime,
             manager=RunManager(store=store),
-            checkpointer=build_checkpointer("memory"),
+            checkpointer=MemorySaver(),
             models=base_models,
         ),
         store=store,
@@ -665,9 +665,7 @@ async def test_a_service_submission_pins_overrides_on_the_record_it_owns(parts):
                 )
             }
         ),
-        submitter=RunSubmitter(
-            runtime=Idle(), manager=manager, checkpointer=build_checkpointer("memory")
-        ),
+        submitter=RunSubmitter(runtime=Idle(), manager=manager, checkpointer=MemorySaver()),
         store=store,
     )
 

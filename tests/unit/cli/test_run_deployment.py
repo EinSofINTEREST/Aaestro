@@ -50,6 +50,9 @@ class TwoStepRuns:
             return None
         return self.results.get(run_id)
 
+    async def open(self) -> None:
+        return None
+
     async def close(self) -> None:
         return None
 

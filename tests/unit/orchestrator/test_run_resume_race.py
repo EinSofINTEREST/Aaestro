@@ -12,11 +12,11 @@ import threading
 from typing import Any
 
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import (
     DEFAULT_RUN_LEASE_S,
     RunHandle,
@@ -248,7 +248,7 @@ async def test_a_driven_mission_renews_its_lease_and_lets_go_when_it_ends(make_s
     submitter = RunSubmitter(
         runtime=runtime,
         manager=RunManager(store=store, lease=RunLease(owner="me", clock=clock, sleep=gate)),
-        checkpointer=build_checkpointer("memory"),
+        checkpointer=MemorySaver(),
     )
     driving = asyncio.create_task(submitter.submit(MISSION, {"query": "q"}, run_id="m-1"))
     await runtime.started.wait()
@@ -282,7 +282,7 @@ async def test_a_mission_that_lost_its_lease_stops_without_touching_the_record()
     submitter = RunSubmitter(
         runtime=runtime,
         manager=RunManager(store=store, lease=RunLease(owner="me", clock=Clock(), sleep=Gate())),
-        checkpointer=build_checkpointer("memory"),
+        checkpointer=MemorySaver(),
     )
 
     # 갱신이 배선되지 않으면 노드가 영원히 멈춘다 — 매달리지 않고 실패하게
@@ -308,7 +308,7 @@ class SlowRead:
 
     def __init__(self, during: Any, *, found: bool = True) -> None:
         self.during, self.found = during, found
-        self.inner = build_checkpointer("memory")
+        self.inner = MemorySaver()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
@@ -408,7 +408,7 @@ async def test_a_resumed_handle_measures_the_lease_the_store_holds():
 
 async def test_a_submitted_handle_measures_the_lease_the_announcement_wrote():
     store, clock = InMemoryRunStore(), Clock()
-    a = _driving(store, "A", clock, build_checkpointer("memory"))
+    a = _driving(store, "A", clock, MemorySaver())
     spy = Spy(a.submitter.manager, store)
 
     await a.submit("dep-1", {"query": "q"}, run_id="m-1")
@@ -473,7 +473,7 @@ class HeldReads:
     """이어갈 지점 읽기마다 테스트가 풀어 줄 때까지 멈춘다."""
 
     def __init__(self) -> None:
-        self.inner = build_checkpointer("memory")
+        self.inner = MemorySaver()
         self.gates: list[asyncio.Event] = []
 
     def __getattr__(self, name: str) -> Any:
@@ -582,7 +582,7 @@ class ReadsAfter:
     """갱신 태스크가 대기에 들어간 뒤에 이어갈 지점을 돌려준다."""
 
     def __init__(self, ready: asyncio.Event) -> None:
-        self.ready, self.inner = ready, build_checkpointer("memory")
+        self.ready, self.inner = ready, MemorySaver()
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self.inner, name)
@@ -665,7 +665,7 @@ class Renewed:
 def _saver_after(renewed: Renewed) -> Any:
     """첫 갱신이 끝난 뒤에 읽는 빈 checkpointer — 이어갈 지점이 없어 준비가 실패한다."""
 
-    class AfterRenewal(type(build_checkpointer("memory"))):  # type: ignore[misc]
+    class AfterRenewal(MemorySaver):  # type: ignore[misc]
         async def aget_tuple(self, config: Any) -> Any:
             await renewed.done.wait()
             return await super().aget_tuple(config)

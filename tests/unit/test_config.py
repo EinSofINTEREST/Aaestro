@@ -651,3 +651,64 @@ def test_decision_locales_reject_blank_malformed_and_duplicate_entries(locales):
         DecisionProviderConfig(kind="jev", base_url="https://h", locales=locales)
 
     assert "secret locale" not in str(field_problems(exc_info.value))
+
+
+# --- runtime.secrets (#892) ---------------------------------------------------
+
+
+def test_secrets_source_defaults_to_env(tmp_path):
+    config = load_config("dev", config_dir=write(tmp_path, ""), environ={})
+
+    assert config.runtime.secrets.source == "env"
+    assert config.runtime.secrets.dir is None
+
+
+def test_secrets_files_source_with_absolute_dir(tmp_path):
+    body = "runtime:\n  secrets:\n    source: files\n    dir: /run/secrets/aaestro\n"
+
+    config = load_config("dev", config_dir=write(tmp_path, body), environ={})
+
+    assert config.runtime.secrets.source == "files"
+    assert config.runtime.secrets.dir == "/run/secrets/aaestro"
+
+
+@pytest.mark.parametrize(
+    "secrets",
+    [
+        "    source: files\n",
+        "    source: files\n    dir: secrets\n",
+        "    source: files\n    dir: ''\n",
+        "    source: env\n    dir: /run/secrets\n",
+        "    source: vault\n",
+        "    source: env\n    path: /run/secrets\n",
+        '    source: files\n    dir: "/run/secrets\\0x"\n',
+    ],
+    ids=[
+        "files-no-dir",
+        "relative-dir",
+        "empty-dir",
+        "env-with-dir",
+        "unknown-source",
+        "unknown-key",
+        "nul-in-dir",
+    ],
+)
+def test_invalid_secrets_config_is_cfg_001(tmp_path, secrets):
+    directory = write(tmp_path, "runtime:\n  secrets:\n" + secrets)
+
+    with pytest.raises(AaestroError) as exc_info:
+        load_config("dev", config_dir=directory, environ={})
+
+    assert exc_info.value.code == "CFG_001"
+
+
+def test_secrets_config_from_env_overrides(tmp_path):
+    environ = {
+        f"{ENV_PREFIX}RUNTIME__SECRETS__SOURCE": "files",
+        f"{ENV_PREFIX}RUNTIME__SECRETS__DIR": "/run/secrets/aaestro",
+    }
+
+    config = load_config("dev", config_dir=write(tmp_path, ""), environ=environ)
+
+    assert config.runtime.secrets.source == "files"
+    assert config.runtime.secrets.dir == "/run/secrets/aaestro"

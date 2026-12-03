@@ -35,11 +35,11 @@ from aaestro.core.manifest import sidecar_host
 from aaestro.runtime.sidecars import sidecar_network
 from tests.e2e.conftest import (
     CONTROL_PORT,
+    ENFORCER_TOKEN,
     NETWORK,
     REPO_ROOT,
     api,
     deployed_containers,
-    memory_tokens,
     plane_healthy,
     start_plane,
     stop,
@@ -54,7 +54,6 @@ from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
-ENFORCER_TOKEN = "e2e-enforcer-token"  # noqa: S105 — test_memory_access 의 Memory Service 와 같은 값
 PROXY = "aaestro-e2e-egress"
 PROXY_PROVIDER_PORT = 18095
 """프록시 provider 창구를 연 호스트 loopback 포트 — control plane 이 배포 전에 묻는다 (#644).
@@ -367,8 +366,6 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
         "container": PROXY,
     }
     (config_dir / "e2e.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
     root = workspace(tmp_path)
     env = {
         "AAESTRO_MEMORY_URL": f"http://{MEMORY_ALIAS}:8090",
@@ -376,7 +373,7 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
         # 선언 검증이 자격을 해석할 수 있어야 한다 — 에이전트 env 로는 나가지 않는다
         MCP_TOKEN_ENV: MCP_TOKEN,
     }
-    state = {"start": lambda: start_plane(config_dir, tokens_path, env=env), "root": root}
+    state = {"start": lambda: start_plane(config_dir, env=env), "root": root}
     agents_network()
     state["process"] = state["start"]()
     start_memory(also=(AGENTS,))

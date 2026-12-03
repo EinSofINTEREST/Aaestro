@@ -17,10 +17,10 @@ import pytest
 from tests.e2e.conftest import (
     AGENTS,
     CONTROL_PORT,
+    ENFORCER_TOKEN,
     GRAPH,
     api,
     deployed_containers,
-    memory_tokens,
     plane_healthy,
     plane_url,
     start_plane,
@@ -32,7 +32,6 @@ from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
-ENFORCER_TOKEN = "e2e-enforcer-token"  # noqa: S105
 CREDENTIAL_ENV = "AAESTRO_ACCESS_CREDENTIAL"
 
 
@@ -47,12 +46,9 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
             "access_stewards": ["permission-agent"],
         },
     )
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
     state = {
-        "process": start_plane(config_dir, tokens_path),
+        "process": start_plane(config_dir),
         "config_dir": config_dir,
-        "tokens_path": tokens_path,
     }
     try:
         until(plane_healthy, what="control plane health")
@@ -98,7 +94,7 @@ def test_identities_are_injected_survive_a_restart_and_die_with_the_deployment(p
 
     # --- control plane 재시작: 신원은 레지스트리 저장소에 남는다
     stop(plane["process"])
-    plane["process"] = start_plane(plane["config_dir"], plane["tokens_path"])
+    plane["process"] = start_plane(plane["config_dir"])
     until(plane_healthy, what="control plane health after restart")
     assert all(identify(c) == agent for agent, c in credentials.items())
 

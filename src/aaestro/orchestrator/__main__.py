@@ -310,7 +310,7 @@ def _run_service(
     metrics: Any = None,
 ) -> RunService:
     """이 프로세스가 run 을 구동한다 — 노드 호출은 배포된 컨테이너로 라우팅된다 (#244)."""
-    from aaestro.orchestrator.checkpoint import build_checkpointer
+    from aaestro.orchestrator.checkpoint import open_checkpointer
     from aaestro.orchestrator.models import CatalogModels
     from aaestro.orchestrator.run import RunManager
     from aaestro.orchestrator.runs import RoutedClients, RunService
@@ -326,16 +326,22 @@ def _run_service(
             max_service_runs=orchestrator.max_service_runs,
             store=store,
         ),
-        checkpointer=build_checkpointer(
-            orchestrator.checkpointer, url=orchestrator.checkpointer_url
-        ),
         node_timeout_s=orchestrator.node_timeout_s,
         metrics=metrics,
         models=CatalogModels(catalog),
         # state 압축(summarize)의 원문 저장소 — 없으면 그런 그래프는 검증과 시작에서 거절된다
         artifacts=state_artifact_store(orchestrator.state_artifact_root),
     )
-    return RunService(catalog=catalog, deployments=deployments, submitter=submitter, store=store)
+    return RunService(
+        catalog=catalog,
+        deployments=deployments,
+        submitter=submitter,
+        store=store,
+        # 서버의 lifespan 이 연다 — 커넥션은 uvicorn 의 이벤트 루프에 묶인다
+        checkpointer=open_checkpointer(
+            orchestrator.checkpointer, url=orchestrator.checkpointer_url
+        ),
+    )
 
 
 def _image_builder(orchestrator: Any, catalog: Catalog, author: Author) -> ImageBuilder | None:

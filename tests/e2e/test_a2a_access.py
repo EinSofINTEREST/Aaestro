@@ -11,7 +11,6 @@ control plane 은 호스트에서 돈다. 에이전트는 내부 네트워크에
 
 from __future__ import annotations
 
-import json
 import subprocess
 from collections.abc import Iterator
 from typing import Any
@@ -20,10 +19,10 @@ import pytest
 
 from tests.e2e.conftest import (
     CONTROL_PORT,
+    ENFORCER_TOKEN,
     NETWORK,
     api,
     deployed_containers,
-    memory_tokens,
     plane_healthy,
     start_plane,
     stop,
@@ -35,7 +34,6 @@ from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
-ENFORCER_TOKEN = "e2e-enforcer-token"  # noqa: S105
 FORWARDER = "aaestro-e2e-control-forwarder"
 FORWARD = f"""
 import asyncio
@@ -135,12 +133,10 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
             "access_agent_url": "http://control-plane:8700",
         },
     )
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
     # 레지스트리를 켜면 에이전트는 신원을 메모리 토큰으로 내민다 — Memory Service 도
     # 레지스트리 모드여야 태스크가 기억을 불러올 수 있다 (둘은 함께 켠다)
     env = {"AAESTRO_MEMORY_URL": f"http://{MEMORY_ALIAS}:8090"}
-    state = {"process": start_plane(config_dir, tokens_path, env=env)}
+    state = {"process": start_plane(config_dir, env=env)}
     start_memory()
     try:
         until(plane_healthy, what="control plane health")
