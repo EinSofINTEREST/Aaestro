@@ -46,6 +46,13 @@ python -m aaestro.orchestrator
 태그를 한 번 더 구울 수 있다. 여유는 약 20초이고, 호스트 간 시계 차이 · 느린 저장소 · 막힌 이벤트 루프가 모두 그
 여유를 먹는다. 점유를 잃은 빌드는 새 빌드의 기록을 덮지 못한다.
 
+**v0.1 은 단일 호스트 구성이다.** control plane 의 저장소 다섯 (run · 배포 · 권한 · 빌드 · 재료) 은 그 호스트의
+control plane 들이 함께 쓰는 SQLite 파일이고, 일부 상태는 프로세스 메모리에 있다: `RunService.results` (끝난 mission 의
+결과), 권한 레지스트리의 최근 거부 기록, `TokenIssuer`, `A2APortAllocator`. control plane 을 여러 호스트로 나누는 구성은
+지원하지 않는다. run 임대와 원자적 생성은 저장소 하나를 함께 쓰는 프로세스끼리의 안전을 지킬 뿐, 저장소를 네트워크로
+공유하게 해 주지는 않는다. 여러 호스트로 나눌 계기가 생기면 구현한다: 저장소 Protocol 뒤의 Postgres 구현, 그리고 공유가
+필요한 상태 (임대 · 판정 캐시) 에는 Memcached · Redis 도 후보다.
+
 ## 인증
 
 **인증은 `orchestrator.control_token` 을 설정했을 때만 켜진다.** 토큰이 있으면 모든
