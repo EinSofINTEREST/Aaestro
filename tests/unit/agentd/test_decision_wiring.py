@@ -203,3 +203,44 @@ def test_decision_uses_slot_mismatch_is_mod_004():
 
     assert caught.value.code == "MOD_004"
     assert caught.value.details["question"] == "triage.contains_instructions"
+
+
+def test_decision_uses_resolves_tool_gates_alone():
+    uses = decision_uses(
+        with_uses(
+            tool_gates=[
+                {
+                    "tools": ["mcp__mail__*"],
+                    "question": "triage.tool_call_fits_task",
+                    "uncertain": "allow",
+                    "unavailable": "block",
+                },
+            ]
+        ),
+        registry(),
+    )
+
+    assert uses is not None
+    assert uses.recall_filter is None and uses.input_screen is None
+    [gate] = uses.tool_gates
+    assert gate.bound.question.name == "triage.tool_call_fits_task"
+    assert gate.bound.slots == ("task", "tool_call")
+    assert (gate.block_uncertain, gate.block_unavailable) == (False, True)
+    assert gate.tools == ("mcp__mail__*",)
+
+
+def test_decision_uses_tool_gate_unresolved_question_is_mod_001():
+    gates = [{"tools": ["post_*"], "question": "other.tool_call_fits_task"}]
+    with pytest.raises(AaestroError) as caught:
+        decision_uses(with_uses(tool_gates=gates), registry())
+
+    assert caught.value.code == "MOD_001"
+
+
+def test_decision_uses_tool_gate_slot_mismatch_is_mod_004():
+    # memory_is_relevant 의 조각은 [task, memory] — 게이트가 채우는 {task, tool_call} 과 다르다
+    gates = [{"tools": ["post_*"], "question": "triage.memory_is_relevant"}]
+    with pytest.raises(AaestroError) as caught:
+        decision_uses(with_uses(tool_gates=gates), registry())
+
+    assert caught.value.code == "MOD_004"

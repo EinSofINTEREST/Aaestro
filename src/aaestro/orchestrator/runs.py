@@ -11,6 +11,7 @@ import asyncio
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import AbstractAsyncContextManager, AsyncExitStack
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
@@ -26,6 +27,8 @@ from aaestro.resilience import cancel_all_and_wait
 from aaestro.runtime.deployments import DeploymentStatus
 
 if TYPE_CHECKING:
+    from langgraph.checkpoint.base import BaseCheckpointSaver
+
     from aaestro.catalog import Catalog
     from aaestro.core.topology import GraphTopology
     from aaestro.orchestrator.runstore import RunStore
@@ -120,6 +123,16 @@ class RunService:
     """완주한 mission 의 결과 — 최근 `max_results` 건만 쥔다. state 는 클 수 있고
     control plane 은 오래 산다; 전부 쥐면 메모리가 run 수만큼 자란다."""
     max_results: int = DEFAULT_MAX_RESULTS
+    checkpointer: AbstractAsyncContextManager[BaseCheckpointSaver[Any]] | None = None
+    """`open()` 이 열어 submitter 에 붙이고 `close()` 가 닫는 checkpointer — 커넥션은 연 이벤트
+    루프에 묶이므로 서버의 lifespan 이 연다. 없으면 submitter 가 가진 것을 그대로 쓴다."""
+    _resources: AsyncExitStack = field(default_factory=AsyncExitStack, init=False, repr=False)
+
+    async def open(self) -> None:
+        """Open the checkpointer this service owns and attach it to the submitter."""
+        if self.checkpointer is not None:
+            saver = await self._resources.enter_async_context(self.checkpointer)
+            self.submitter.use_checkpointer(saver)
 
     async def submit(
         self,
@@ -243,7 +256,11 @@ class RunService:
             # 아직 시작도 못 한 드라이버는 finally 를 타지 않아 스스로 빠지지 않는다
             self.drivers.clear()
             self.superseded.clear()
-            await self.submitter.stop_services()
+            try:
+                await self.submitter.stop_services()
+            finally:
+                # 드라이버와 service 가 멈춘 뒤에 닫는다 — 정리 중의 마지막 저장이 커넥션을 쓴다
+                await self._resources.aclose()
 
     def _lookup_for_log(self, run_id: str) -> RunRecord | None:
         """종료 경로의 로그용 조회 — 저장소 실패가 남은 정리와 종료 결과를 바꾸지 않게 한다."""

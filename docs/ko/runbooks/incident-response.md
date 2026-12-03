@@ -91,6 +91,24 @@ Aaestro 알림이 울렸을 때의 대응 절차. 규범 규칙:
    `runtime.health_check.startup_grace_s` 와 `orchestrator.deployment_ready_timeout_s` 를 함께
    올린다 — 유예만 올리면 배포가 먼저 `RT_002` 로 끝난다.
 
+**사이드카는 세지 않는다.** MCP 사이드카 (`sidecar:` 블록이 있는 transport) 는 runtime 이 아니라
+Docker 가 다시 세운다: `on-failure`, 최대 5회 (`SIDECAR_RESTART`). Docker 의 횟수는 시간 창이 없고
+컨테이너가 다시 만들어질 때만 초기화된다 — 에이전트의 10분 내 5회 상한과 다르다. runtime 은 이
+재시작을 세지 않는다: `aaestro_container_restarts_total` 은 에이전트 컨테이너만 담으므로 Docker 의
+사이드카 재시도만으로는 `ContainerRestartLoop` 도 `AgentFailed` 도 울리지 않는다. 다만 **필수**
+사이드카는 둘 다 간접으로 울릴 수 있다 — 에이전트의 재연결이 소진되면 health 가 `unhealthy` 가 되고,
+runtime 이 에이전트를 재시작하며, 그 재시작은 센다 (끝은 `gave_up`). 에이전트 재시작 루프에서
+`mcp:<server>` 가 unhealthy 면 에이전트보다 그 사이드카를 먼저 본다. `optional: true` 사이드카는
+에이전트를 degraded 로만 만들고 어느 알림도 울리지 않는다.
+
+1. 직접 본다: `docker ps -a --filter label=aaestro.role=mcp-sidecar --filter label=aaestro.agent=<agent>`
+   로 찾고 `docker inspect -f '{{.RestartCount}} {{.State.Status}}' <container>` 를 본다.
+   `RestartCount` 가 5 에 가깝고 `exited` 면 Docker 가 포기한 것이다.
+2. Docker 가 포기하면 그 에이전트의 서버는 사라진다. tool 호출은 `MCP_004` 로 실패하고, 재연결을
+   다 쓰면 health 컴포넌트 `mcp:<server>` 가 `unhealthy` 다 (`optional: true` 서버는 대신
+   `optional server unavailable` 의 `degraded` 로 보이고, 에이전트는 그것 때문에 재시작되지 않는다).
+3. 원인을 고치고 (`docker logs <container>`) 에이전트를 재배포한다 — 사이드카가 교체된다.
+
 ### AgentFailed
 
 레플리카의 재시작이 **Failed** 로 끝났다 — runtime 은 더 이상 재시작하지 않는다.
@@ -169,6 +187,7 @@ A2A 서버의 자격 거절은 여기서 세지 않는다 — [A2aInboundMisconf
 2. 알림의 `component` 와 `access registry rejected the request` 로그를 확인한다. 강제 지점 토큰을
    고치고 해당 컴포넌트를 재배포한다.
 3. 알림 구간 동안 거절이 더 세어지지 않으면 해소된다.
+4. 카운터는 강제 지점이 뜰 때 0 으로 먼저 노출되므로, 기동 뒤 첫 거절도 알림을 울린다.
 
 ### A2aInboundMisconfigured
 
@@ -180,6 +199,7 @@ A2A 서버가 호출자를 확인하는 중에 권한 레지스트리가 서버 
    지속 시간은 로그 양이 아니라 카운터로 본다.
 2. 피호출자가 레지스트리에 내미는 에이전트 신원을 고치고 해당 에이전트를 재배포한다.
 3. 알림 구간 동안 거절이 더 세어지지 않으면 해소된다.
+4. 모든 `reason` 시계열이 피호출자가 뜰 때 0 으로 먼저 노출되므로, 기동 뒤 첫 거절도 알림을 울린다.
 
 ### AccessGrantRefusalsSpike
 

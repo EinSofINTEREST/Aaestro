@@ -28,6 +28,13 @@ Without `orchestrator.deployment_store` the process refuses to start containers 
 `POST /v1/runs/{id}/resume` and `POST /v1/runs/{id}/steer` with `501` — it reads the run store
 but does not drive runs.
 
+With `orchestrator.deployment_store` set, the process opens the configured checkpointer
+(`orchestrator.checkpointer`, `redis` or `postgres`) at startup. If it cannot reach it, the process
+refuses to start: it logs one critical line (`checkpointer unavailable`, `STOR_002`) and exits,
+rather than starting and failing at the first run. `aaestro run` likewise opens the checkpointer
+before it submits, so an unreachable checkpointer fails the command with `STOR_002` before any run
+record is written.
+
 **One Docker daemon, one set of stores.** Several control planes can drive the same Docker daemon
 only if they share `orchestrator.deployment_store` (and the run, access, material and build
 stores) — a control plane sees which agent names are held only through the deployment store. Control

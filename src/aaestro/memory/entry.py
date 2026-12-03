@@ -195,7 +195,12 @@ class MemoryDraft(BaseModel):
     @classmethod
     def _within_cap(cls, value: str) -> str:
         """저장소와 같은 상한 — 넘으면 저장 장애 (500) 가 아니라 호출자 잘못 (``VAL_002``) 이다."""
-        if len(value.encode("utf-8")) > MAX_CONTENT_BYTES:
+        try:
+            size = len(value.encode("utf-8"))
+        except UnicodeEncodeError:
+            # codec 의 예외 문자열은 받은 문자를 싣는다 — 사유만 남긴다
+            raise ValueError("content is not encodable") from None
+        if size > MAX_CONTENT_BYTES:
             raise ValueError("content exceeds the size cap")
         return value
 

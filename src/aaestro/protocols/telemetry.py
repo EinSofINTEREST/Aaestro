@@ -9,6 +9,8 @@ from __future__ import annotations
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final
 
+from aaestro.core.tools import UNKNOWN_TOOL
+
 if TYPE_CHECKING:
     from aaestro.observability.metrics import Metrics
 
@@ -27,10 +29,13 @@ class McpTelemetry:
         self._metrics = metrics
         self._agent = agent
 
-    def tool_called(self, *, server: str, tool: str, status: str) -> None:
-        """tool 호출 결과를 집계한다."""
+    def tool_called(self, *, server: str, tool: str, status: str, registered: bool = True) -> None:
+        """tool 호출 결과를 집계한다 — 세션에 없는 이름은 모델이 고른 값이라 ``unknown`` 이다."""
         self._metrics.counter("aaestro_mcp_tool_calls_total").labels(
-            agent=self._agent, server=server, tool=tool, status=status
+            agent=self._agent,
+            server=server,
+            tool=tool if registered else UNKNOWN_TOOL,
+            status=status,
         ).inc()
 
 
@@ -85,6 +90,11 @@ class A2aInboundTelemetry:
     def __init__(self, metrics: Metrics, *, callee: str) -> None:
         self._metrics = metrics
         self._callee = callee
+        # 사유별 시계열을 0 으로 먼저 노출한다 — 첫 거절이 첫 샘플이면 increase() 가 놓친다
+        # (A2aInboundMisconfigured). 사유는 닫힌 집합이라 라벨이 늘지 않는다
+        counter = metrics.counter("aaestro_a2a_refusals_total")
+        for reason in A2aRefusal:
+            counter.labels(callee=callee, reason=reason.value)
 
     def refused(self, reason: A2aRefusal) -> None:
         """거절 하나를 센다."""

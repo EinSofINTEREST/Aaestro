@@ -97,6 +97,8 @@ TEMPLATES = {
         "{{ pad }}{% for i in range(100000) %}xxxxxxxxxx{% endfor %}",
         {"pad": {"type": "string", "default": "x" * 70_000}},
     ),
+    # 값 출력이 예산을 넘겨 생략된다 — 자리 표시가 출처 변수 이름을 싣는다 (#780)
+    "omit": ("{{ q }}" * 5, {"q": {"type": "string"}}),
     # 입력 탓 메모리 폭탄이지만 0값 렌더는 0 나누기로 끝난다 — 판정 불가라 VAL_002 그대로
     "zero-divides": (
         "{{ (q | center(width) | length) // width }}",
@@ -512,6 +514,14 @@ async def test_a_render_returns_the_same_text_as_in_process(registry):
     rendered = await RenderSandbox().render(loaded, "default", {"q": "x"}, agent="a")
 
     assert rendered == loaded.render("default", q="x")
+
+
+async def test_an_omitted_value_names_its_variable_in_the_child_render(registry):
+    rendered = await RenderSandbox().render(
+        promptset(registry), "omit", {"q": "Q" * 60_000}, agent="a"
+    )
+
+    assert rendered.endswith(">>(omitted: q)(omitted: q)")
 
 
 # --- 태스크 입력의 전송: 상한 안에서, 마감 안에서, 루프 밖에서 (#726 리뷰) --------------------

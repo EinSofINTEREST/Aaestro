@@ -209,6 +209,14 @@ class AccessClient:
         default_factory=dict, init=False
     )
 
+    def __post_init__(self) -> None:
+        # 시계열을 0 으로 먼저 노출한다 — 첫 거절이 첫 샘플이면 increase() 가 그것을 놓친다
+        # (AccessRegistryRejected). component 는 기동 때 코드가 정한 고정 값이다
+        if self.metrics is not None:
+            self.metrics.counter("aaestro_access_registry_rejections_total").labels(
+                component=self.component
+            )
+
     # --- 판정 ---------------------------------------------------------------
 
     async def identify(self, credential: str) -> tuple[str | None, DecisionSource]:

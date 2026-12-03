@@ -245,3 +245,21 @@ def test_a_body_that_is_not_json_becomes_mem_003_without_echoing_it(content):
     assert err.code == ErrorCode.MEM_003
     assert isinstance(err.__cause__, ValueError), "원인 체인을 보존한다"
     assert "qqproxy" not in str(err) + str(err.details)
+
+
+def test_a_lone_surrogate_is_refused_as_val_002_before_the_transport():
+    """endpoint 장애 (MEM_003) 도 날 UnicodeEncodeError 도 아니다 — 호출자 입력 탓 (#858)."""
+    from aaestro.core.errors import ErrorCategory
+
+    def explode(request):
+        raise AssertionError("must not be sent")
+
+    built = embedder(client=httpx.Client(transport=httpx.MockTransport(explode)))
+
+    with pytest.raises(AaestroError) as caught:
+        built.embed(["zzmark\ud800"])
+
+    err = caught.value
+    assert (err.category, err.code) == (ErrorCategory.VALIDATION, ErrorCode.VAL_002)
+    assert err.details["kind"] == "not_encodable"
+    assert "zzmark" not in repr(err.payload()) and err.__cause__ is None

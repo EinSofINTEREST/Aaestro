@@ -817,6 +817,8 @@ class ServiceRunner:
     def _record_iteration(self, status: str) -> None:
         """iteration 결과를 메트릭에 남긴다 — 메트릭 미주입 시 무동작."""
         if self._telemetry is not None:
+            # 생성 때가 아니라 첫 기록 때 — 시작 직후의 0 시계열은 ServiceRunStalled 를 오탐시킨다
+            self._telemetry.expose_halted()
             self._telemetry.iteration_finished(status=status)
 
     async def run(

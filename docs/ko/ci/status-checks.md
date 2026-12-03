@@ -120,9 +120,11 @@
     (`pull_request_target`) 는 더 빨리 판정한다. 리뷰에 이벤트 기반 경로는 없다:
     `pull_request_review` 직접 트리거 (#574) 도 `workflow_run` 중계 (#578) 도 봇 리뷰에서 승인
     대기에 걸렸다 (#584).
-  - 공개 저장소의 `pull_request_target` 은 2026-12-02 부터 기본 정책으로 막힌다
-    ("Securely using pull_request_target"). 저장소가 허용하지 않으면 그때부터 PR 이벤트가
-    판정되지 않는다 — 이 체크와 별도로 다룬다.
+  - 공개 저장소의 `pull_request_target` 에는 2026-12-02 부터 기본 정책이 강제된다
+    ("Securely using pull_request_target"). 이 저장소는 `.github/workflows/ci-review.yml` 로
+    범위를 좁힌 Actions 정책으로 허용하고 (#580), 그 날 이후에도 PR 이벤트 판정은 계속 돈다.
+    그 정책을 지우거나 넓히면 달라진다 — 모든 워크플로에 맞는 정책에 좁은 이벤트 목록을 걸면
+    다른 워크플로가 전부 기동 실패한다.
   - 쓰기 권한 토큰으로 **반복해** 쓰는 위조는 판정이 이길 수 없다. 그 루프가 그 sha 의
     1000건을 다 쓰면 판정 쓰기가 실패하고 위조가 남는다.
   - 쓸지 말지는 (state, description) 로만 판단한다 — 현재 status 를 누가 썼는지 (출처) 는

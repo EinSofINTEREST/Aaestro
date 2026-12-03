@@ -12,8 +12,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from langgraph.checkpoint.memory import MemorySaver
+
 from aaestro.core.agent import TaskResult
-from aaestro.orchestrator.checkpoint import build_checkpointer
 from aaestro.orchestrator.run import RunManager, RunStatus
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.orchestrator.submit import RunSubmitter
@@ -34,7 +35,7 @@ async def no_sleep(_delay: float) -> None:
 def submitter(store: InMemoryRunStore | None = None) -> RunSubmitter:
     return RunSubmitter(
         runtime=EchoRuntime(),
-        checkpointer=build_checkpointer("memory"),
+        checkpointer=MemorySaver(),
         manager=RunManager(store=store),
     )
 
@@ -107,7 +108,7 @@ async def test_a_halted_run_is_recorded_as_halted():
     store = InMemoryRunStore()
     runs = RunSubmitter(
         runtime=AlwaysFails(),
-        checkpointer=build_checkpointer("memory"),
+        checkpointer=MemorySaver(),
         manager=RunManager(store=store),
     )
 

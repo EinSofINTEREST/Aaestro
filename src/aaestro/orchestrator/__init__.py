@@ -27,9 +27,8 @@ from aaestro.orchestrator.builder import GraphBuilder, NodeRuntime, build_graph
 from aaestro.orchestrator.checkpoint import (
     DEFAULT_CHECKPOINTER,
     CheckpointerKind,
-    build_checkpointer,
-    guarded_restore,
-    guarded_save,
+    instrument_checkpointer,
+    open_checkpointer,
 )
 from aaestro.orchestrator.run import (
     DEFAULT_MAX_CONCURRENT_RUNS,
@@ -73,12 +72,11 @@ __all__ = [
     "ServiceSpec",
     "StateSpec",
     "SubgraphLoader",
-    "build_checkpointer",
+    "open_checkpointer",
     "build_graph",
     "extract_input",
     "schema_defaults",
-    "guarded_restore",
-    "guarded_save",
+    "instrument_checkpointer",
     "merge_output",
     "resolve_condition",
     "resolve_import_ref",

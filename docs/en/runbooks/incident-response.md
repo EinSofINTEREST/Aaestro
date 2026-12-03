@@ -93,6 +93,26 @@ More than five restarts in ten minutes.
    `runtime.health_check.startup_grace_s` and `orchestrator.deployment_ready_timeout_s` together;
    raising only the grace lets the deployment give up first (`RT_002`).
 
+**Sidecars are not counted.** An MCP sidecar (`transport` with a `sidecar:` block) is restarted by
+Docker, not by the runtime: `on-failure` with at most five retries (`SIDECAR_RESTART`). Docker's
+count has no time window and is only reset when the container is recreated, unlike the agent's
+five-in-ten-minutes ceiling. The runtime does not count these restarts:
+`aaestro_container_restarts_total` covers agent containers only, so Docker's sidecar retries never
+raise `ContainerRestartLoop` or `AgentFailed` by themselves. A **required** sidecar can still cause
+both indirectly — once the agent's reconnects are exhausted its health turns `unhealthy`, the
+runtime restarts the agent, and those agent restarts are counted (ending in `gave_up`). When an agent
+restart loop shows `mcp:<server>` unhealthy, check its sidecar before the agent. An `optional: true`
+sidecar only degrades the agent and triggers neither.
+
+1. Look for it directly: `docker ps -a --filter label=aaestro.role=mcp-sidecar --filter label=aaestro.agent=<agent>`,
+   then `docker inspect -f '{{.RestartCount}} {{.State.Status}}' <container>`. `RestartCount` near 5
+   with `exited` means Docker gave up.
+2. Once Docker gives up, the server is gone for that agent. Tool calls fail with `MCP_004`; after
+   reconnect attempts are exhausted the health component `mcp:<server>` is `unhealthy` (an
+   `optional: true` server is reported `degraded` with `optional server unavailable` instead, so the
+   agent is not restarted for it).
+3. Fix the cause (`docker logs <container>`), then redeploy the agent — the sidecar is replaced.
+
 ### AgentFailed
 
 A replica's restarts ended in **Failed** — the runtime will not restart it again.
@@ -177,6 +197,7 @@ here — [A2aInboundMisconfigured](#a2ainboundmisconfigured) covers it.
 2. Check the `component` label and the `access registry rejected the request` log line. Fix the
    enforcer token and redeploy that component.
 3. The alert clears once no refusal has been counted for the alert window.
+4. The counter is exposed at 0 when the enforcement point starts, so the very first refusal after a start still fires the alert.
 
 ### A2aInboundMisconfigured
 
@@ -188,6 +209,7 @@ the callee, not an outage of the registry: every inbound call to that `callee` f
    state change, so the counter, not the log volume, shows how long it lasts.
 2. Fix the agent identity the callee presents to the registry and redeploy that agent.
 3. The alert clears once no refusal has been counted for the alert window.
+4. Every `reason` series is exposed at 0 when the callee starts, so the very first refusal after a start still fires the alert.
 
 ### AccessGrantRefusalsSpike
 

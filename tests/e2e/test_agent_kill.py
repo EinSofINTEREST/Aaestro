@@ -19,7 +19,7 @@ import yaml
 
 from aaestro.core.errors import ErrorCode
 from aaestro.core.topology import GraphTopology
-from aaestro.orchestrator.checkpoint import build_checkpointer, close_checkpointer
+from aaestro.orchestrator.checkpoint import open_checkpointer
 from aaestro.orchestrator.run import RunManager, RunStatus
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.orchestrator.submit import RunSubmitter
@@ -77,18 +77,16 @@ async def runs(stack: dict[str, int], tmp_path):
         name: ControlClient(f"http://127.0.0.1:{port}", agent=name, token=agent_token(name))
         for name, port in stack.items()
     }
-    checkpointer = build_checkpointer("postgres", url=CHECKPOINT_URL)
-    submitter = RunSubmitter(
-        runtime=ControlNodeRuntime(clients=clients),
-        checkpointer=checkpointer,
-        manager=RunManager(store=SqliteRunStore(path=str(tmp_path / "runs.db"))),
-    )
     try:
-        yield submitter
+        async with open_checkpointer("postgres", url=CHECKPOINT_URL) as checkpointer:
+            yield RunSubmitter(
+                runtime=ControlNodeRuntime(clients=clients),
+                checkpointer=checkpointer,
+                manager=RunManager(store=SqliteRunStore(path=str(tmp_path / "runs.db"))),
+            )
     finally:
         for client in clients.values():
             await client.aclose()
-        await close_checkpointer(checkpointer)
 
 
 @pytest.fixture

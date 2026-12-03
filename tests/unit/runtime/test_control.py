@@ -1139,3 +1139,46 @@ async def test_non_stream_refusal_body_is_read_only_up_to_the_cap(call):
 
     assert exc_info.value.code == "RT_002"
     assert consumed <= CONTROL_REFUSAL_BODY_MAX_BYTES // len(chunk) + 1
+
+
+# --- 보낼 수 없는 본문 (짝 없는 surrogate) — 전송 전 VAL_002 (#858) ----------------
+
+
+async def _refused_before_send(call) -> AaestroError:
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json={})
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await call(client)
+
+    assert sent == []
+    return exc_info.value
+
+
+async def _drain_stream(client: ControlClient, task) -> None:
+    async for _ in client.stream(task):
+        pass
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        lambda client: client.invoke(make_task(input={"q": "SECRET-INPUT\ud800"})),
+        lambda client: _drain_stream(client, make_task(input={"q": "SECRET-INPUT\ud800"})),
+        lambda client: client.steer("t1", "SECRET-INPUT\ud800", by="op"),
+    ],
+    ids=["invoke", "stream", "steer"],
+)
+async def test_unencodable_body_is_val_002_before_sending(call):
+    err = await _refused_before_send(call)
+
+    assert (err.code, err.category, err.retryable) == ("VAL_002", ErrorCategory.VALIDATION, False)
+    assert err.details == {"field": "body", "kind": "not_encodable"}
+    assert err.agent == "researcher"
+    assert "SECRET-INPUT" not in str(err)
+    assert err.__cause__ is None
+    assert err.__context__ is None

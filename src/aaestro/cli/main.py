@@ -48,7 +48,7 @@ from aaestro.observability.logging import configure
 from aaestro.orchestrator.models import CatalogModels, resolve_node_model
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Callable, Mapping, Sequence
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -368,7 +368,7 @@ def cmd_check(args: argparse.Namespace) -> int:
 
 
 def checkpointer_for(args: argparse.Namespace) -> Any:
-    """Build the checkpointer a run should use.
+    """Open the checkpointer a run should use — an async context manager.
 
     설정이 backend 와 URL 을 쥐고, ``--checkpointer`` 는 override 입니다.
     URL 을 받을 자리가 없어 `--checkpointer postgres` 가 **어떤 조합으로도**
@@ -378,10 +378,10 @@ def checkpointer_for(args: argparse.Namespace) -> Any:
     자격증명은 파일에 굽지 않는 것이 기본이므로 URL 은
     ``AAESTRO_ORCHESTRATOR__CHECKPOINTER_URL`` 로 덮어쓸 수 있습니다.
     """
-    from aaestro.orchestrator.checkpoint import build_checkpointer
+    from aaestro.orchestrator.checkpoint import open_checkpointer
 
     orchestrator = orchestrator_config(args)
-    return build_checkpointer(
+    return open_checkpointer(
         args.checkpointer or orchestrator.checkpointer,
         url=orchestrator.checkpointer_url,
     )
@@ -531,7 +531,6 @@ def cmd_run(args: argparse.Namespace) -> int:
     """
     import asyncio
 
-    from aaestro.orchestrator.checkpoint import close_checkpointer
     from aaestro.orchestrator.state_artifacts import state_artifact_store
     from aaestro.orchestrator.submit import RunSubmitter
     from aaestro.runtime.nodes import ControlNodeRuntime
@@ -577,26 +576,25 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     # CLI 는 단발 실행이라 scrape 대상이 아니다 — 서버는 띄우지 않고 registry 만
     # 물려 각 계층의 집계가 실제로 돌게 한다 (상주 프로세스는 agentd 쪽)
-    checkpointer = checkpointer_for(args)
-    submitter = RunSubmitter(
-        runtime=ControlNodeRuntime(clients=_control_clients(args)),
-        manager=run_manager_for(args),
-        checkpointer=checkpointer,
-        metrics=Metrics(),
-        models=CatalogModels(catalog),
-        artifacts=state_artifact_store(state_artifact_root),
-    )
+    clients, manager = _control_clients(args), run_manager_for(args)
+
+    def submitter_for(checkpointer: Any) -> RunSubmitter:
+        return RunSubmitter(
+            runtime=ControlNodeRuntime(clients=clients),
+            manager=manager,
+            checkpointer=checkpointer,
+            metrics=Metrics(),
+            models=CatalogModels(catalog),
+            artifacts=state_artifact_store(state_artifact_root),
+        )
 
     if getattr(args, "service", False):
-        return _run_service(submitter, topology, payload, args, checkpointer=checkpointer)
+        return _run_service(submitter_for, topology, payload, args)
 
     async def run_once() -> Any:
-        # 여는 쪽이 닫는다 — checkpointer 를 만든 것이 여기이므로 정리도 여기서.
-        # 프로세스 종료에 기대면 소유자가 코드에 드러나지 않는다
-        try:
-            return await submitter.submit(topology, payload, run_id=args.run_id)
-        finally:
-            await close_checkpointer(checkpointer)
+        # 여는 쪽이 닫는다 — 커넥션은 이 루프에 묶이므로 asyncio.run 안에서 열고 닫는다
+        async with checkpointer_for(args) as checkpointer:
+            return await submitter_for(checkpointer).submit(topology, payload, run_id=args.run_id)
 
     result = asyncio.run(run_once())
 
@@ -614,12 +612,10 @@ def cmd_run(args: argparse.Namespace) -> int:
 
 
 def _run_service(
-    submitter: Any,
+    submitter_for: Callable[[Any], Any],
     topology: Any,
     payload: dict[str, Any],
     args: argparse.Namespace,
-    *,
-    checkpointer: Any = None,
 ) -> int:
     """Drive a service graph until interrupted or bounded.
 
@@ -632,6 +628,11 @@ def _run_service(
     import signal
 
     async def drive() -> Any:
+        # 상주 실행이라 더 중요하다 — 닫지 않으면 커넥션을 물고 있는다
+        async with checkpointer_for(args) as checkpointer:
+            return await drive_with(submitter_for(checkpointer))
+
+    async def drive_with(submitter: Any) -> Any:
         handle = await submitter.start_service(
             topology, payload, run_id=args.run_id, max_iterations=args.iterations
         )
@@ -652,11 +653,6 @@ def _run_service(
             if installed:
                 with contextlib.suppress(NotImplementedError):
                     loop.remove_signal_handler(signal.SIGINT)
-            # 상주 실행이라 더 중요하다 — 정리하지 않으면 커넥션을 물고 있는다
-            if checkpointer is not None:
-                from aaestro.orchestrator.checkpoint import close_checkpointer
-
-                await close_checkpointer(checkpointer)
         return handle
 
     try:

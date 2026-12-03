@@ -20,6 +20,10 @@ import stat
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 SKILL_FILE = "SKILL.md"
 
@@ -196,7 +200,9 @@ def open_directory(name: str | Path, *, dir_fd: int | None = None) -> int:
     return os.open(name, _DIR_FLAGS, dir_fd=dir_fd)
 
 
-def follow_link(base: Path, link: Path, *, scope: str = "skill") -> Path:
+def follow_link(
+    base: Path, link: Path, *, scope: str = "skill", visit: Callable[[Path], None] | None = None
+) -> Path:
     """Resolve a link one component at a time, never leaving ``base``.
 
     링크를 **구성 요소 하나씩** 해석합니다. 최종 경로만 보면 밖으로 나갔다가 돌아오는
@@ -210,6 +216,7 @@ def follow_link(base: Path, link: Path, *, scope: str = "skill") -> Path:
         base: The real path of the skill root.
         link: The real location of the link itself (inside ``base``).
         scope: What ``base`` is, for the message (``link leaves the {scope} root``).
+        visit: Called with every directory a name is looked up in, before the lookup.
 
     Returns:
         The real path the link names — a regular file or directory inside ``base``.
@@ -226,6 +233,8 @@ def follow_link(base: Path, link: Path, *, scope: str = "skill") -> Path:
         # 처리하면 OS 에서는 깨진 링크가 통과한다
         if not stat.S_ISDIR(current.lstat().st_mode):
             raise SkillViolation("files", f"link target does not exist: {label}")
+        if visit is not None:
+            visit(current)
         part = parts.pop(0)
         if part == "..":
             current = current.parent

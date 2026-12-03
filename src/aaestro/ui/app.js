@@ -1,6 +1,6 @@
 // 페이지 글루 — DOM 만 다룬다. REST 는 client.js 가, 선언 문서의 모양도 client.js 가 안다.
 import { agentsOfGraph, ApiError, bumpPatch, createClient, formatPairs,
-  materialPathProblem, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
+  hiddenDeclarations, materialPathProblem, modelChangeNotices, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
   unbuiltAgents, UNLISTED_SUFFIX, withSelected } from "./client.js";
 
 const $ = (selector) => document.querySelector(selector);
@@ -414,7 +414,32 @@ function showAgent(doc) {
   f.entrypoint.value = doc.spec.entrypoint || "";
   f.env_allowlist.value = (doc.spec.runtime?.env_allowlist || []).join(", ");
   f.a2a.checked = Boolean(doc.spec.a2a?.enabled);
+  refreshAgentHidden();
 }
+
+// 폼에 없는 선언과 모델 변경 경고 — 저장이 쓰는 원본(agentBase 와 같은 규칙)과 지금 폼 값으로 다시 그린다 (#388).
+// 이름 입력이 다른 기존 에이전트를 가리키면 그 선언이 원본이다. 조회가 비동기라 마지막 호출만 반영한다.
+let hiddenSeq = 0;
+async function refreshAgentHidden() {
+  const f = agentForm;
+  const form = { name: f.name.value.trim(), provider: f.provider.value.trim(), model: f.model.value.trim(),
+    memorysets: selected(f.memorysets) };
+  const seq = ++hiddenSeq;
+  let base = null, failure = null;
+  // 이름이 비었거나 패턴에 어긋난 입력 중간값은 조회하지 않는다 — 서버가 400 을 내 상태줄을 더럽힌다
+  if (form.name && !f.name.validity.patternMismatch) {
+    try { base = await agentBase(form.name); } catch (err) { failure = err; }
+  }
+  if (seq !== hiddenSeq) return;
+  const hidden = hiddenDeclarations(base, form);
+  $("#agent-hidden").hidden = !hidden;
+  $("#agent-hidden-json").textContent = hidden ? JSON.stringify(hidden, null, 2) : "";
+  $("#agent-notices").replaceChildren(...modelChangeNotices(base, form)
+    .map((text) => el("li", { className: "warning", textContent: `경고: ${text}` })));
+  if (failure) report(failure); // 오래된 원본을 그대로 두지 않고 비운 뒤 알린다
+}
+for (const name of ["name", "provider", "model"]) agentForm[name].addEventListener("input", refreshAgentHidden);
+agentForm.memorysets.addEventListener("change", refreshAgentHidden);
 
 async function validateAgent(doc) {
   try { return showFindings("#agent-findings", await api.validate({ agents: [doc || await currentAgentDocument()] })); }
@@ -437,6 +462,7 @@ agentForm.addEventListener("submit", async (event) => {
     const saved = await api.saveAgent(doc.metadata.name, doc);
     // 저장한 선언이 다음 저장의 원본이다 — 연속 저장이 같은 숨은 블록 위에서 이어진다
     loadedAgent = structuredClone(doc);
+    refreshAgentHidden();
     status(`저장됨: ${saved.path}`);
     await loadCatalog();
   } catch (err) { showApiFindings("#agent-findings", err); report(err); }
@@ -451,6 +477,7 @@ $("#agent-delete").addEventListener("click", async () => {
     status(`삭제됨: ${name}${kept}`);
     // 지운 에이전트의 선언만 버린다 — 다른 이름을 지웠다면 쥐고 있는 원본은 그대로다
     if (loadedAgent?.metadata?.name === name) loadedAgent = null;
+    refreshAgentHidden(); // 이름 칸이 가리키던 선언이 지워졌다 — 원본을 다시 고른다
     await loadCatalog();
   } catch (err) { report(err); }
 });

@@ -315,3 +315,35 @@ async def test_circuit_opens_after_repeated_failures():
 
     assert exc_info.value.code == "MCP_004"
     assert "circuit open" in str(exc_info.value.details.get("reason", ""))
+
+
+async def test_unencodable_arguments_are_val_002_before_the_call_and_not_counted():
+    """짝 없는 surrogate 는 SDK 쓰기에서 세션을 끊는다 — 보내기 전 거절, circuit 은 세지 않는다."""
+    transport = FakeTransport(["read_file"], result="ok")
+    session = make_session(transport)
+    await session.initialize()
+    arguments = {"path": "SECRET-ARG\ud800"}
+
+    for _ in range(6):
+        with pytest.raises(AaestroError) as exc_info:
+            await session.call_tool("read_file", arguments)
+        err = exc_info.value
+        assert (err.code, err.category, err.retryable) == (
+            "VAL_002",
+            ErrorCategory.VALIDATION,
+            False,
+        )
+        assert err.details == {
+            "mcp_server": "filesystem",
+            "tool": "read_file",
+            "field": "arguments",
+            "kind": "not_encodable",
+        }
+        assert "SECRET-ARG" not in str(err)
+        assert err.__cause__ is None
+        assert err.__context__ is None
+
+    assert transport.calls == []
+    assert session.connected
+    # 여섯 번 거절한 뒤에도 circuit 은 닫혀 있다 — 정상 호출이 그대로 간다
+    assert (await session.call_tool("read_file", {"path": "a.txt"})).content == "ok"

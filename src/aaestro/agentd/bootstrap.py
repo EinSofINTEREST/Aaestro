@@ -519,9 +519,9 @@ def decision_client(
 def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None:
     """Resolve the decision uses ``spec.decision`` declares against their decisionsets (#596).
 
-    결정 모델 쓰임 (회상 필터 · 입력 판별) 의 질문을 decisionset 에서 찾아 묶는다. 쓰임이 없으면
-    None. 질문 이름은 로그 · 메트릭의 ``question`` 라벨이 되도록 ``alias.question`` 으로 바꾼다.
-    decisionset 은 모듈이라 리로드가 다시 읽는다.
+    결정 모델 쓰임 (회상 필터 · 입력 판별 · 도구 게이트, #597) 의 질문을 decisionset 에서 찾아
+    묶는다. 쓰임이 없으면 None. 질문 이름은 로그 · 메트릭의 ``question`` 라벨이 되도록
+    ``alias.question`` 으로 바꾼다. decisionset 은 모듈이라 리로드가 다시 읽는다.
 
     Raises:
         AaestroError: MODULE/``MOD_001`` if a question does not resolve, ``MOD_004`` if the
@@ -532,13 +532,16 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
         INPUT_SCREEN_SLOTS,
         RECALL_FILTER,
         RECALL_FILTER_SLOTS,
+        TOOL_GATE,
+        TOOL_GATE_SLOTS,
         BoundQuestion,
         DecisionUses,
+        ToolGate,
     )
     from aaestro.modules.decisionset import DecisionsetLoader
 
     declared = manifest.spec.decision
-    if declared is None or (declared.recall_filter is None and declared.input_screen is None):
+    if declared is None or not declared.questions():
         return None
     sets = {s.alias: s.ref for s in declared.sets}
     loader = DecisionsetLoader(registry)
@@ -585,6 +588,15 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
         ),
         keep_uncertain=recall is None or recall.uncertain == "keep",
         input_screen=(bind(INPUT_SCREEN, screen.question, INPUT_SCREEN_SLOTS) if screen else None),
+        tool_gates=tuple(
+            ToolGate(
+                tools=gate.tools,
+                bound=bind(TOOL_GATE, gate.question, TOOL_GATE_SLOTS),
+                block_uncertain=gate.uncertain == "block",
+                block_unavailable=gate.unavailable == "block",
+            )
+            for gate in declared.tool_gates
+        ),
     )
 
 

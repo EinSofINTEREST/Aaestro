@@ -219,7 +219,7 @@ spec:
    `env_allowlist` 전부 manifest 스키마의 정식 필드다 (03 의 예시가 곧 스키마 계약)
 8. **Decision Declaration**: `spec.decision` 은 선택이다. 있으면 `provider` 와 `sets` 가 필수이고,
    `recall_filter` / `input_screen` / `tool_gates` 의 질문은 `sets` 의 alias 로 해석돼야 한다
-   (배포 검증 `MOD_001`). 질문 종류도 맞아야 한다 — 세 쓰임 모두 `predicate` (`MOD_003`). 질문의 state 조각은 쓰임이 채우는 슬롯과 같아야 한다 — 회상 필터 `task` · `memory`, 입력 판별 `text` (`MOD_004`, 04 Decisionset Rules 5).
+   (배포 검증 `MOD_001`). 질문 종류도 맞아야 한다 — 세 쓰임 모두 `predicate` (`MOD_003`). 질문의 state 조각은 쓰임이 채우는 슬롯과 같아야 한다 — 회상 필터 `task` · `memory`, 입력 판별 `text`, 도구 게이트 `task` · `tool_call` (`MOD_004`, 04 Decisionset Rules 5).
    `provider` 는 설정 `decision.providers` 의 이름이어야 하고 (없으면 `VAL_002` — 모델 provider 와 같은 결),
    프록시를 쓰면 그 provider 에 프록시의 실제 결정 upstream 이 있어야 하고 (`VAL_002`, 조회 실패는 `NET_001` / `NET_002`),
    프록시가 없으면 거절 대신 경고하며 원래 경로로 돈다 (#713),
@@ -513,7 +513,7 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    문자열이 빈 원인은 싣지 않는다). tool 이 던진 구조화 에러는 원인 체인을 보존한 채 넘어온다 —
    MCP 서버 · 프록시의 사유가 원인에 있다. `details` 는 싣지 않는다 — 값이 섞인다. tool 쪽이 쓴
    글 (`message` · `cause.message`) 은 신뢰하지 않는 데이터라 로그와 같은 비밀값 마스킹을 지나고
-   `MAX_TOOL_FAILURE_TEXT_CHARS` (1000자) 로 잘리며, 본문 전체가 `defang` 을 지난다. 실패 표시는
+   `MAX_TOOL_FAILURE_TEXT_CHARS` (1000자) 로 잘리며, 본문 전체가 `defang` 을 지난다 (짝 없는 surrogate 는 그 전에 `?` 로 치환 — Rule 10 과 같다). 실패 표시는
    `is_error` 로만 한다 — 본문에 머리말을 붙이지 않고 표현은 provider 어댑터가 정한다
    (openai-compat 은 `[tool error]` 앞줄). 스트림의 `ToolResultEvent.error`, tool 메트릭
    `status="failed"` (알림 `ToolHighFailureRate`) 는 그대로 남고, 실패마다 WARN
@@ -535,7 +535,8 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    `MAX_TOOL_RESULT_CHARS` (20000자) 를 넘으면 `defang` 앞에서 자르고 끝에 평문
    `(truncated: original size N characters, limit M)` 을 붙인다. 프레임워크 표기가 아니다 (`[aaestro]`
    머리말 없음 — 데이터 자리의 글). 상한은 `defang` 전 직렬화 길이 기준이라 무력화로 늘어난 만큼
-   넘을 수 있다. 잘린 결과의 스트림 `ToolResultEvent` 값은 같은 문자열이다 — MCP 결과는 `{"content": <그 문자열>, "is_error"}` 모양을 유지한다. WARN (`tool result truncated` — `agent`, `task_id`,
+   넘을 수 있다. 짝 없는 surrogate 는 직렬화 직후 `?` 로 치환한다 (A2A 응답과 같은 치환, #792) — 다음 모델 호출이 인코딩에서 터져
+   (`VAL_002`) 태스크가 끝나지 않게 (실패 결과는 Rule 8). 잘린 결과의 스트림 `ToolResultEvent` 값은 같은 문자열이다 — MCP 결과는 `{"content": <그 문자열>, "is_error"}` 모양을 유지한다. WARN (`tool result truncated` — `agent`, `task_id`,
    `tool`, `original_chars`, `limit`, 값은 싣지 않는다) 을 남긴다. 한 결과가 컨텍스트와 비용을 통째로
    차지하지 않게 하는 상한이다 — 큰 산출물은 artifact 참조로 (Output Discipline)
 11. **Truncated Response**: 모델 응답이 출력 토큰 상한에서 끊기면 (`max_tokens` / `length`) 최종 답이든 tool 호출이든 실행하지 않고 `LLM_004` 로 실패시킨다 — 잘린 산출물이 state 로 병합되지 않는다
@@ -592,10 +593,10 @@ if pending_steers:                                   # 턴 경계 — tool 결�
 
 ### Decision Hooks — 루프 안의 결정 모델
 
-> **구현 상태**: 회상 필터와 도구 결과의 입력 판별 (`[untrusted: instructions detected]`) 은 구현됐다 (#596) — 질문은 기동 · 리로드 때 decisionset 에서 해석하고 (`agentd/bootstrap.py` `decision_uses`, 해석 실패 `MOD_001` · 조각 불일치 `MOD_004`), 판정은 `decision/uses.py` 가 한다. 회상 필터는 `min_score` 를 넘은 기억을 한 요청에 묻고 (질문을 기억마다 복제) 예산 전에 거른다. 묶어 묻는 모양 — state 하나에 `task` 와 번호 붙인 기억 k 개, `ask` 끝에 ` (memory i)` — 은 decisionset calibration 세트의 단건 `{task, memory}` 모양과 다르다: `memory_is_relevant` 류 질문의 구간은 `aaestro decision calibrate` (#601) 가 이 묶은 모양으로 보정해야 한다. 회상 기억에 대한 입력 판별도 구현됐다 (#785, 09 Context Assembly 6) — 회상 필터 뒤에 필터가 남긴 기억을 같은 묶음 모양 (`{"text": {"1": …}}`, ` (memory i)`) 의 한 요청으로 묻고, `act` 인 기억의 출처 줄에 표시를 붙인다. 아직 아닌 것: 도구 게이트 (#597).
+> **구현 상태**: 회상 필터와 도구 결과의 입력 판별 (`[untrusted: instructions detected]`) 은 구현됐다 (#596) — 질문은 기동 · 리로드 때 decisionset 에서 해석하고 (`agentd/bootstrap.py` `decision_uses`, 해석 실패 `MOD_001` · 조각 불일치 `MOD_004`), 판정은 `decision/uses.py` 가 한다. 회상 필터는 `min_score` 를 넘은 기억을 한 요청에 묻고 (질문을 기억마다 복제) 예산 전에 거른다. 묶어 묻는 모양 — state 하나에 `task` 와 번호 붙인 기억 k 개, `ask` 끝에 ` (memory i)` — 은 decisionset calibration 세트의 단건 `{task, memory}` 모양과 다르다: `memory_is_relevant` 류 질문의 구간은 `aaestro decision calibrate` (#601) 가 이 묶은 모양으로 보정해야 한다. 회상 기억에 대한 입력 판별도 구현됐다 (#785, 09 Context Assembly 6) — 회상 필터 뒤에 필터가 남긴 기억을 같은 묶음 모양 (`{"text": {"1": …}}`, ` (memory i)`) 의 한 요청으로 묻고, `act` 인 기억의 출처 줄에 표시를 붙인다. 도구 게이트도 구현됐다 (#597) — 처음 맞는 게이트 하나가 호출마다 실행 전에 한 번 묻고 (state 는 태스크 입력 · 호출 이름 · 인자, `_fit` 로 자른다), 차단은 `gated: <사유>` 의 `is_error` 결과로 모델에 돌아가며 그 호출은 tool 메트릭에 세지 않는다. 차단 횟수는 태스크 수명의 카운터라 병렬 호출이 같은 차단 수를 볼 수 있다 (같은 턴의 호출은 각자 묻는다).
 
 `spec.decision` 이 있으면 루프의 세 자리에서 결정 모델을 부른다. 셋 다 **원래 경로를 바꾸지
-않는 층**이다 — provider 가 없거나 `uncertain` 이면 결정 모델이 없을 때와 같이 동작한다
+않는 층**이다 — provider 가 없거나 `uncertain` 이면 결정 모델이 없을 때와 같이 동작한다 (예외는 도구 게이트다 — 그 게이트의 `uncertain` (기본 `block`) · `unavailable` (기본 `allow`) 선언을 따른다)
 ([01-architecture.md](01-architecture.md) Decision Models).
 
 ```python

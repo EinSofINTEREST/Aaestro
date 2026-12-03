@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 import unicodedata
 from bisect import bisect_left
 from collections.abc import Awaitable, Callable, Hashable, Iterator, Mapping, Sequence
@@ -627,3 +628,38 @@ def raise_detached(error: AaestroError) -> NoReturn:
     except AaestroError as detached:
         detached.__context__ = None
         raise
+
+
+def require_encodable(
+    value: object,
+    *,
+    message: str,
+    agent: str | None = None,
+    task_id: str | None = None,
+    details: Mapping[str, object] | None = None,
+) -> None:
+    """Refuse a request body that cannot be sent as JSON, before any transport.
+
+    보낼 수 없는 본문 (짝 없는 surrogate · NaN · JSON 이 아닌 값 · 깊은 중첩) 을 전송 전에
+    ``VAL_002`` (``details.kind: not_encodable``) 로 거절한다. 전송 계층에서 터지면 그 대상의
+    장애로 읽혀 멀쩡한 provider · 서버의 circuit 을 센다. httpx ``json=`` 과 같은 인코딩으로 잰다.
+    원인 문자열은 받은 값을 들어 체인을 끊는다 (``raise_detached``).
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` — retryable 아님.
+    """
+    try:
+        json.dumps(value, ensure_ascii=False, allow_nan=False).encode()
+    # RecursionError — 인코더가 따라가지 못하는 깊은 중첩도 보낼 수 없는 본문이다
+    except (TypeError, ValueError, RecursionError):
+        raise_detached(
+            AaestroError(
+                ErrorCategory.VALIDATION,
+                ErrorCode.VAL_002,
+                message,
+                agent=agent,
+                task_id=task_id,
+                retryable=False,
+                details={**(details or {}), "kind": "not_encodable"},
+            )
+        )

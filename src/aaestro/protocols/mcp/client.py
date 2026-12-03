@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from aaestro.core.tools import MCP_TOOL_PREFIX, namespaced, split_namespaced
+from aaestro.core.errors import AaestroError
+from aaestro.core.tools import (
+    MCP_TOOL_PREFIX,
+    UNREGISTERED_TOOL_CODES,
+    namespaced,
+    split_namespaced,
+)
 from aaestro.protocols.mcp.errors import unknown_tool
 from aaestro.protocols.mcp.session import (
     DEFAULT_STARTUP_TIMEOUT_S,
@@ -137,7 +143,7 @@ class McpClient:
         started = time.monotonic()
         try:
             result = await session.call_tool(tool, arguments)
-        except Exception:
+        except Exception as err:
             log.error(
                 "mcp tool call failed",
                 agent=self.agent,
@@ -145,7 +151,14 @@ class McpClient:
                 tool=tool,
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
-            self._record(server=server, tool=tool, status=STATUS_FAILED)
+            self._record(
+                server=server,
+                tool=tool,
+                status=STATUS_FAILED,
+                registered=not (
+                    isinstance(err, AaestroError) and err.code in UNREGISTERED_TOOL_CODES
+                ),
+            )
             raise
 
         log.info(
@@ -158,10 +171,12 @@ class McpClient:
         self._record(server=server, tool=tool, status=STATUS_COMPLETED)
         return result
 
-    def _record(self, *, server: str, tool: str, status: str) -> None:
+    def _record(self, *, server: str, tool: str, status: str, registered: bool = True) -> None:
         """tool 호출을 메트릭에 남긴다 — telemetry 미주입 시 무동작."""
         if self._telemetry is not None:
-            self._telemetry.tool_called(server=server, tool=tool, status=status)
+            self._telemetry.tool_called(
+                server=server, tool=tool, status=status, registered=registered
+            )
 
     def tools(self) -> dict[str, str]:
         """바인딩된 tool 전체 — 네임스페이스 이름에서 소유 서버로."""

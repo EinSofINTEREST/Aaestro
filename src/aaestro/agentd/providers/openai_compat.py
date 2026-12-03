@@ -28,7 +28,7 @@ from aaestro.agentd.executor import (
 )
 from aaestro.agentd.providers.egress_refusal import egress_refusal
 from aaestro.core.agent import ModelUsage
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
 from aaestro.core.markers import TOOL_ERROR_MARK
 
 if TYPE_CHECKING:
@@ -199,7 +199,10 @@ class OpenAICompatModel:
                 model, invalid arguments) propagate unchanged — 프레임워크가 고칠 수
                 있는 실패가 아닙니다.
         """
-        response = await self._send(self._request(system, messages, tools))
+        request = self._request(system, messages, tools)
+        # 전송 계층에서 터지면 모델 장애로 읽힌다 — 입력 탓은 VAL_002 로 전송 전에 거절한다
+        require_encodable(request, message="model request is not encodable", agent=self.agent)
+        response = await self._send(request)
         self._raise_for_failure(response)
         return self._interpret(response)
 

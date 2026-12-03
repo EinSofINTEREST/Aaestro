@@ -14,7 +14,13 @@ import structlog
 from mcp.types.version import SUPPORTED_PROTOCOL_VERSIONS as _SDK_SUPPORTED_VERSIONS
 
 from aaestro.core.agent import ComponentHealth, HealthState
-from aaestro.core.errors import AaestroError, CircuitBreaker, ErrorCategory, ErrorCode
+from aaestro.core.errors import (
+    AaestroError,
+    CircuitBreaker,
+    ErrorCategory,
+    ErrorCode,
+    require_encodable,
+)
 from aaestro.observability.circuit import CircuitTelemetry
 from aaestro.protocols.mcp.errors import (
     startup_failed,
@@ -237,11 +243,19 @@ class McpSession:
             The tool result — its content is untrusted input.
 
         Raises:
-            AaestroError: MCP/``MCP_002`` if the tool is not bound,
+            AaestroError: VALIDATION/``VAL_002`` (``not_encodable``) before any call when the
+                arguments cannot be sent as JSON, MCP/``MCP_002`` if the tool is not bound,
                 ``MCP_003`` on execution failure, ``MCP_004`` if the transport
                 is gone and reconnection failed.
         """
         assert self.breaker is not None  # noqa: S101 — __post_init__ 가 보장
+        # 보낼 수 없는 인자는 서버 장애가 아니다 — SDK 쓰기에서 터지면 세션이 끊기고 breaker 가 센다
+        require_encodable(
+            arguments,
+            message="mcp tool arguments are not encodable",
+            agent=self.agent,
+            details={"mcp_server": self.name, "tool": tool, "field": "arguments"},
+        )
         if not self.breaker.can_attempt():
             raise transport_lost(self.agent, self.name, reason="circuit open")
 

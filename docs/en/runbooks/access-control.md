@@ -163,6 +163,52 @@ manifest's `spec.decision.provider`. Records already in the access store are not
 When a decision call is refused and `rules` has no `decision` record, the revocation is the `egress`
 record on `<provider>.decision.invalid`.
 
+## Moving Egress from Record to Enforce
+
+Turn enforcement on in two steps so an undeclared destination shows up as a log line, not an outage.
+The proxy reads `AAESTRO_EGRESS_MODE` at start (`record` or `enforce`, default `enforce`; any other
+value fails startup). Behavior of each mode: [Egress enforcement](../api.md#egress-enforcement) in the API reference.
+
+1. **Run in `record`.** Set `AAESTRO_EGRESS_MODE=record` on the egress proxy and restart it. Keep it
+   there for a full usage cycle of every deployed agent (a period that covers the slowest periodic
+   job). A denied call still goes through.
+2. **Collect the denials.** The proxy logs each one as a WARN, one message per path:
+   - `egress denied but recorded only` (CONNECT destinations, field `mode_egress=record`)
+   - `mcp call denied but recorded only` (remote MCP tools)
+   - `provider call denied but recorded only` (model and decision providers)
+
+   Group them by `agent`, `resource` and `target` (all three are log fields, with `decision=deny`,
+   `decision_source`, `decided_by`). Each distinct triple with `decided_by=default` is one missing
+   declaration; any other `decided_by` (`operator`, or a permission agent's name) is a revocation that
+   `record` mode is letting through (see the warning below). Calls with an
+   unknown identity (`... identity refused`) or an unreachable registry (`... undecidable`,
+   `ACC_002`) are refused in both modes and are not part of this list.
+3. **Declare what is legitimate.** For an `egress` target add the host to the agent manifest's
+   `runtime.egress` and redeploy that agent (a new manifest version). Model and decision providers
+   are declared by `spec.model` / `spec.decision.provider` only, not by `runtime.egress`. Do not
+   declare destinations you cannot explain — find what called them first.
+4. **Repeat until quiet.** Keep `record` until a full cycle produces no `recorded only` line for a
+   destination you intend to allow.
+5. **Switch to `enforce`.** Set `AAESTRO_EGRESS_MODE=enforce` (or remove the variable) and restart the
+   proxy. Denials now log `egress denied` (`mcp call denied`, `provider call denied`) with
+   `error_code=ACC_001` and the caller gets `403`.
+
+### Rolling back
+
+Within the first hours after the switch, watch the `ACC_001` denial lines and
+`aaestro_access_decisions_total{decision="deny"}`. If legitimate traffic is being refused, set
+`AAESTRO_EGRESS_MODE=record` again and restart the proxy — calls pass again and the denials keep being
+logged — then repeat step 2 to find the missing declaration. Do not use `AccessGrantRefusalsSpike`
+as the trigger: it counts refused *grants* (`aaestro_access_grants_total{op="refuse"}`), not
+egress denials; see [incident-response.md](incident-response.md#accessgrantrefusalsspike).
+**`record` mode lets revoked traffic through.** The proxy forwards every denial from a known agent in
+`record` mode, whatever decided it — a destination, MCP tool or provider that an operator revoked
+(Emergency Revocation above) is reachable again for as long as the proxy stays in `record`. The
+revocation records stay in the registry and apply again as soon as the proxy is back in `enforce`.
+Before switching to `record`, check `GET /v1/access/agents/{name}` → `rules` for active revocations; if
+one must hold, stop the affected agent instead (`docker stop`, or tear its deployment down). Use
+`record` as a short diagnostic window, not as the steady state.
+
 ## Widening a Permission
 
 Operators do not grant. A worker agent asks the permission agent over A2A, and the registry limits

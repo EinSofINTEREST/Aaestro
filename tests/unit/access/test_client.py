@@ -774,3 +774,14 @@ async def test_caller_run_participation_positive_without_expiry_is_not_a_node(mo
         False,
         DecisionSource.UNREACHABLE,
     )
+
+
+def test_rejections_series_is_exposed_at_zero_before_any_rejection():
+    # 첫 거절이 첫 샘플이면 increase() 알림이 놓친다 — 생성만으로 시계열이 0 으로 있어야 한다
+    metrics = Metrics()
+    AccessClient(base_url="http://cp", enforcer_token="t", component="memory", metrics=metrics)
+
+    sample = metrics.registry.get_sample_value(
+        "aaestro_access_registry_rejections_total", {"component": "memory"}
+    )
+    assert sample == 0.0

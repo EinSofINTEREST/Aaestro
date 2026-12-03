@@ -90,12 +90,12 @@ class LaunchedAgent:
     # 들고 있지 않으면 정지가 엉뚱한 레플리카의 포트를 놓아준다
     replica: int = 0
     restart_args: dict[str, Any] = field(default_factory=dict, repr=False)
+    """재기동에 필요한 인자 — 컨테이너를 새로 만들려면 원래 선언이 있어야 한다."""
     held: tuple[float, int] | None = None
     """컨테이너가 실제로 쥔 (CPU 코어, 메모리 바이트) — 재부착 때 읽는다. 지금 선언이 줄었어도
     떠 있는 컨테이너는 만들 때의 한도를 쥐므로 quota 재검증이 이것을 센다 (#474)."""
     a2a_port: int | None = None
     """할당받은 A2A 포트 — 배포 기록이 재시작 뒤 같은 포트를 돌려줘야 한다 (#243)."""
-    """재기동에 필요한 인자 — 컨테이너를 새로 만들려면 원래 선언이 있어야 한다."""
     stopped: bool = False
     """이 handle 의 컨테이너를 이미 **제거했다** — 실패한 교체가 되돌린 레플리카를
     다음 재시도가 또 정지시켜 이미 없는 컨테이너에 대한 거짓 WARN 을 남기지 않게 막는다.
@@ -199,6 +199,11 @@ class AgentLauncher:
     host_memory_bytes: int | None = None
     """기동 시 재검증의 호스트 메모리 한도 — None 이면 보지 않는다."""
     launched: dict[tuple[str, int], LaunchedAgent] = field(default_factory=dict)
+    """기동된 레플리카 — 키는 **(에이전트, replica)** 다.
+
+    이름만으로 잡으면 두 번째 레플리카가 첫 핸들을 덮어 컨테이너를 미아로
+    만든다. 01 Scalability 는 동일 manifest 의 N replica 기동을 규정한다.
+    """
     sidecars_held: dict[str, ResourceTotals] = field(default_factory=dict)
     """재부착 때 읽은 에이전트별 사이드카 몫 (서버마다 선언과 실제 한도 중 큰 쪽의 합, #649).
     사이드카는 레플리카가 아니라 에이전트에 붙고 레플리카 교체 (`_replace`) 로 다시 서지 않는다 —
@@ -220,11 +225,6 @@ class AgentLauncher:
     _restarts: dict[tuple[str, int], asyncio.Task[None]] = field(default_factory=dict, init=False)
     restart_sleep: Callable[[float], Awaitable[None]] | None = None
     """backoff 대기 — 06 은 테스트가 실제로 자는 것을 금지한다."""
-    """기동된 레플리카 — 키는 **(에이전트, replica)** 다.
-
-    이름만으로 잡으면 두 번째 레플리카가 첫 핸들을 덮어 컨테이너를 미아로
-    만든다. 01 Scalability 는 동일 manifest 의 N replica 기동을 규정한다.
-    """
 
     async def start(
         self,

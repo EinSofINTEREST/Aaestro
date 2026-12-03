@@ -20,7 +20,13 @@ from urllib.parse import urlsplit
 import httpx
 
 from aaestro.core.decision import Decision, QuestionKind
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    raise_detached,
+    require_encodable,
+)
 from aaestro.decision.bands import decision_from
 
 if TYPE_CHECKING:
@@ -156,8 +162,9 @@ class JevDecisionModel:
         """Ask every question about ``state`` in one request.
 
         Raises:
-            AaestroError: ``DEC_003`` over the limits or for a non-predicate question (before any
-                HTTP call), RATE_LIMIT/``DEC_002`` on 429, ``DEC_001`` on transport · 5xx
+            AaestroError: ``DEC_003`` over the limits or for a non-predicate question, VALIDATION/
+                ``VAL_002`` (``not_encodable``) for a lone surrogate (both before any HTTP call),
+                RATE_LIMIT/``DEC_002`` on 429, ``DEC_001`` on transport · 5xx
                 (retryable) or other non-2xx (permanent), TIMEOUT/``TO_004`` when the request
                 times out, ``DEC_004`` for a response outside the declared value set.
         """
@@ -171,6 +178,9 @@ class JevDecisionModel:
                 for qid, q in zip(ids, questions, strict=True)
             },
         }
+        require_encodable(
+            payload, message="decision request is not encodable", details={"provider": KIND}
+        )
         data = _parse(await self._post(payload))
         answers = data.get("answers")
         if not isinstance(answers, dict) or answers.keys() != set(ids):

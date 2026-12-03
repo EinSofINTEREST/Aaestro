@@ -25,7 +25,13 @@ from aaestro.agentd.executor import (
 )
 from aaestro.agentd.providers.egress_refusal import egress_refusal
 from aaestro.core.agent import ModelUsage
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    raise_detached,
+    require_encodable,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -34,6 +40,9 @@ if TYPE_CHECKING:
 
 # SDK 가 max_tokens 를 필수로 요구한다 — manifest 가 비워두면 이 값을 쓴다
 DEFAULT_MAX_TOKENS = 4096
+
+# SDK (anthropic._base_client) 가 요청 본문을 JSON 으로 만드는 메서드 — 직렬화 실패의 출처 판별
+SDK_REQUEST_BUILDER = "_build_request"
 STOP_MAX_TOKENS = "max_tokens"
 
 
@@ -61,6 +70,16 @@ def _model_error(
         retryable=retryable,
         details={"cause": cause},
     )
+
+
+def _raised_building_request(err: BaseException) -> bool:
+    """SDK 가 요청 본문을 직렬화하는 단계 (``_build_request``) 에서 난 예외인가."""
+    frame = err.__traceback__
+    while frame is not None:
+        if frame.tb_frame.f_code.co_name == SDK_REQUEST_BUILDER:
+            return True
+        frame = frame.tb_next
+    return False
 
 
 def _is_context_overflow(err: anthropic.BadRequestError) -> bool:
@@ -136,6 +155,11 @@ class AnthropicModel:
             request["output_config"] = {"effort": self.config.effort}
         if tools:
             request["tools"] = [_to_tool_schema(tool) for tool in tools]
+            # NaN 기본값 같은 스키마는 SDK 직렬화에서 날 ValueError 로 새어 INTERNAL_001 이 된다 —
+            # 대화는 SDK 원본 블록이라 못 재지만 tools 는 순수 JSON 이라 전송 전에 잰다
+            require_encodable(
+                request["tools"], message="model request is not encodable", agent=self.agent
+            )
 
         try:
             try:
@@ -146,6 +170,23 @@ class AnthropicModel:
                 if refusal is not None:
                     raise refusal from err
                 raise
+        except ValueError as err:
+            # SDK 직렬화에서 터진다 — 대화에 돌려보내는 provider 원본 블록이 JSON 이 아닌 객체라
+            # 전송 전 검사 (require_encodable) 를 쓸 수 없다. 입력 탓이라 provider 장애가 아니다.
+            # surrogate 는 UnicodeEncodeError, NaN · inf 는 요청 본문을 만드는 단계의 ValueError —
+            # 그 단계 밖의 ValueError 는 provider 쪽 결함일 수 있어 그대로 둔다
+            if not isinstance(err, UnicodeEncodeError) and not _raised_building_request(err):
+                raise
+            raise_detached(
+                AaestroError(
+                    ErrorCategory.VALIDATION,
+                    ErrorCode.VAL_002,
+                    "model request is not encodable",
+                    agent=self.agent,
+                    retryable=False,
+                    details={"kind": "not_encodable"},
+                )
+            )
         except anthropic.RateLimitError as err:
             raise _model_error(
                 ErrorCode.LLM_001,

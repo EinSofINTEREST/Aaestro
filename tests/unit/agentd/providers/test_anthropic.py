@@ -677,3 +677,113 @@ async def test_provider_blocks_are_sent_back_untouched_and_unshared():
     assert not hasattr(sdk_block, "cache_control")
     for request in provider.client.messages.requests:
         assert breakpoints(request) == [("system", 0), ("messages", 4)]
+
+
+async def test_a_lone_surrogate_in_the_conversation_is_val_002_not_a_provider_failure():
+    """실제 SDK 직렬화에서 터지는 UnicodeEncodeError 가 새지 않는다 (#858) — VAL_002, 값 없음."""
+    import httpx2
+
+    def unreachable(request):
+        raise AssertionError("must not be sent")
+
+    client = anthropic.AsyncAnthropic(
+        api_key="k",
+        base_url="http://egress",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(unreachable)),
+    )
+    provider = AnthropicModel(
+        config=ModelConfig(provider="anthropic", name=MODEL), agent="researcher", client=client
+    )
+
+    with pytest.raises(AaestroError) as caught:
+        await provider.run("", [UserTurn(parts=("zzmark\ud800",))], [])
+
+    err = caught.value
+    assert (err.category, err.code, err.retryable) == (
+        ErrorCategory.VALIDATION,
+        ErrorCode.VAL_002,
+        False,
+    )
+    assert "zzmark" not in repr(err.payload()) and err.__cause__ is None
+
+
+async def test_a_nan_in_a_tool_schema_is_val_002_not_internal():
+    """실제 SDK 직렬화의 ValueError 가 새어 INTERNAL_001 이 되지 않는다 (#858) — 전송 전 VAL_002."""
+    import httpx2
+
+    def unreachable(request):
+        raise AssertionError("must not be sent")
+
+    client = anthropic.AsyncAnthropic(
+        api_key="k",
+        base_url="http://egress",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(unreachable)),
+    )
+    provider = AnthropicModel(
+        config=ModelConfig(provider="anthropic", name=MODEL), agent="researcher", client=client
+    )
+    tool = {
+        "name": "search",
+        "description": "d",
+        "parameters": {"type": "object", "properties": {"x": {"default": float("nan")}}},
+    }
+
+    with pytest.raises(AaestroError) as caught:
+        await provider.run("", [UserTurn(parts=("hi",))], [tool])
+
+    err = caught.value
+    assert (err.category, err.code, err.retryable) == (
+        ErrorCategory.VALIDATION,
+        ErrorCode.VAL_002,
+        False,
+    )
+    assert err.details["kind"] == "not_encodable" and err.__cause__ is None
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+async def test_a_non_json_number_in_a_conversation_block_is_val_002_not_internal(value):
+    """대화의 원본 블록 (json.loads 로 받은 tool_use input) 의 NaN · inf 도 VAL_002 다 (#858)."""
+    import httpx2
+
+    def unreachable(request):
+        raise AssertionError("must not be sent")
+
+    client = anthropic.AsyncAnthropic(
+        api_key="k",
+        base_url="http://egress",
+        max_retries=0,
+        http_client=httpx2.AsyncClient(transport=httpx2.MockTransport(unreachable)),
+    )
+    provider = AnthropicModel(
+        config=ModelConfig(provider="anthropic", name=MODEL), agent="researcher", client=client
+    )
+    block = {"type": "tool_use", "id": "t1", "name": "search", "input": {"x": value}}
+    conversation = [
+        *OPENING,
+        AssistantTurn(content="", tool_calls=(ToolCall(id="t1", name="search"),), raw=[block]),
+        ToolTurn(outcomes=(ToolOutcome(call_id="t1", content="r"),)),
+    ]
+
+    with pytest.raises(AaestroError) as caught:
+        await provider.run("", conversation, [])
+
+    err = caught.value
+    assert (err.category, err.code, err.retryable) == (
+        ErrorCategory.VALIDATION,
+        ErrorCode.VAL_002,
+        False,
+    )
+    assert err.details["kind"] == "not_encodable" and err.__cause__ is None
+
+
+async def test_a_value_error_outside_request_building_propagates_unchanged():
+    """요청 직렬화 밖의 ValueError 는 입력 탓으로 덮지 않는다 — provider 쪽 결함이 가려지지 않게."""
+    original = ValueError("sdk response handling failed")
+    provider = model(original)
+
+    with pytest.raises(ValueError) as caught:
+        await provider.run("sys", OPENING, [])
+
+    assert caught.value is original
