@@ -52,6 +52,15 @@ plane can take the claim and bake the same tag a second time. That leaves a marg
 seconds, and clock skew between hosts, a slow store and a blocked event loop all count against it.
 The build that lost its claim cannot overwrite the new build's record.
 
+**v0.1 is a single-host setup.** The five control plane stores (run, deployment, access, build and
+material) are SQLite files that the control planes on that host share, and some state lives in
+process memory: `RunService.results` (finished mission results), the access registry's recent-denials
+list, `TokenIssuer` and `A2APortAllocator`. Splitting control planes across several hosts is not
+supported. The run lease and the atomic create keep processes that share one store safe from each
+other; they do not make the stores network-shared. We will build this when there is a reason to
+spread across hosts: a Postgres implementation behind the store protocols, and for state that needs
+sharing (leases, decision caches) Memcached or Redis are also candidates.
+
 ## Authentication
 
 **Authentication is on only when `orchestrator.control_token` is set.** With a token, every

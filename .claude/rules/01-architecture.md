@@ -520,6 +520,7 @@ TypeSafe 의 Jev 이지만, 시스템은 Jev 가 아니라 **`DecisionModel` 계
   선언형 정책(NetworkPolicy)으로 관리할 만큼 연결이 많아질 때, Pod 신원(ServiceAccount 토큰)이
   자체 신원 발급보다 유리해질 때. 강제 지점은 런타임과 무관한 서비스로 두어 그대로 옮긴다
 - Multi-host agent distribution
+- Multi-host control plane — Postgres 저장소 구현 (+ 공유 상태용 Memcached · Redis 검토), Horizontal Scaling 3 참조
 - 전용 vector DB backend (Qdrant 등 — MemoryStore 구현 추가)
 
 ## Directory Structure
@@ -880,6 +881,11 @@ observability:
 
 3. **Runtime Backend**
    - v0.1: 단일 호스트 Docker
+   - v0.1 은 **SQLite 저장소를 함께 쓰는 단일 호스트** 구성이다 — control plane 의 저장소 다섯 (run · 배포 · 권한 · 빌드 · 재료)
+     은 SQLite 이고, `RunService.results` · 권한 레지스트리의 최근 거부 기록 · `TokenIssuer` · `A2APortAllocator` 는
+     프로세스 메모리다. 그래서 control plane 을 여러 호스트로 나누는 구성은 지원하지 않는다 (run 임대 · 원자적 생성은
+     저장소를 함께 쓰는 프로세스 사이의 안전이다). 여러 호스트로 나눌 계기가 생기면 저장소 Protocol 뒤의 Postgres 구현을
+     만들고, 임대 · 판정 캐시처럼 공유 상태가 필요한 자리에는 Memcached · Redis 도 고려한다 (#327)
    - 향후: runtime 인터페이스 뒤에 Kubernetes backend 교체 (계약 변경 없음) —
      검토 계기는 Future 절 참조
 
