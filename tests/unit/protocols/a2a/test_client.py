@@ -11,7 +11,13 @@ import socket
 import pytest
 
 from aaestro.core.agent import TaskResult, TaskStatus
-from aaestro.core.errors import AaestroError, AaestroErrorPayload
+from aaestro.core.errors import (
+    NETWORK_RETRY,
+    AaestroError,
+    AaestroErrorPayload,
+    ErrorCategory,
+    ErrorCode,
+)
 from aaestro.core.skill import SkillSpec
 from aaestro.protocols.a2a.allowlist import Allowlist, Edge
 from aaestro.protocols.a2a.card import build_card
@@ -476,3 +482,68 @@ async def test_a_peer_run_that_ended_canceled_is_a_failure_not_an_empty_success(
         )
         == 6.0
     )
+
+
+# --- 보낼 수 없는 입력 (#812) -----------------------------------------------------
+
+
+async def test_call_unpaired_surrogate_input_raises_val_002_without_sending():
+    """요청이 나가지 않은 입력 문제는 끊김 (A2A_003 cutoff) 이 아니다 — breaker 도 재시도도 없다."""
+    peer = FakePeer()
+    waits: list[float] = []
+
+    async def record_wait(delay: float) -> None:
+        waits.append(delay)
+
+    client = make_client(peer)
+    client.retry = NETWORK_RETRY
+    client.retry_sleep = record_wait
+
+    for _ in range(5):
+        with pytest.raises(AaestroError) as exc_info:
+            await client.call("planner", make_task(input={"q": "\ud800"}))
+
+    err = exc_info.value
+    assert err.code == ErrorCode.VAL_002
+    assert err.category is ErrorCategory.VALIDATION
+    assert err.retryable is False
+    assert err.__cause__ is None
+    assert err.details["field"] == "input"
+    assert "\ud800" not in err.message
+    # repr 는 짝 없는 surrogate 를 \\ud800 로 이스케이프한다 — 날 값과 이스케이프 둘 다 본다
+    assert "\\ud800" not in repr(err.details)
+    assert not any("\ud800" in str(value) for value in err.details.values())
+    assert peer.sent == []
+    assert waits == []
+    # 다섯 번 거절돼도 peer 의 circuit 은 닫혀 있다 — 정상 위임이 그대로 간다
+    result = await client.call("planner", make_task())
+    assert result.status is TaskStatus.COMPLETED
+
+
+async def test_call_nan_input_raises_val_002_without_sending():
+    """NaN 은 JSON 이 아니다 — 결정 · MCP · Control API 와 같이 보내기 전에 거절한다."""
+    peer = FakePeer()
+    client = make_client(peer)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call("planner", make_task(input={"score": float("nan")}))
+
+    err = exc_info.value
+    assert (err.code, err.retryable) == (ErrorCode.VAL_002, False)
+    assert err.details["kind"] == "not_encodable"
+    assert err.__context__ is None
+    assert peer.sent == []
+
+
+async def test_call_unreachable_failure_logs_the_cause_kind():
+    """A2A_002 의 사유 (예외 종류 이름) 가 실패 로그에 남아야 원인을 가른다."""
+    from structlog.testing import capture_logs
+
+    client = make_client(FakePeer(error=ConnectionRefusedError("refused")))
+
+    with capture_logs() as logs, pytest.raises(AaestroError):
+        await client.call("planner", make_task())
+
+    (failed,) = [entry for entry in logs if entry["event"] == "a2a call failed"]
+    assert failed["error_code"] == "A2A_002"
+    assert failed["reason"] == "ConnectionRefusedError"

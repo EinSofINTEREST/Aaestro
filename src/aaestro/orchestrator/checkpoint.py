@@ -7,9 +7,11 @@ Checkpointer 설정과 에러 변환. 노드 완료마다 state 를 저장해 �
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, cast
 
+import structlog
 from langgraph.checkpoint.base import BaseCheckpointSaver
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -22,9 +24,11 @@ from aaestro.orchestrator.telemetry import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Awaitable, Callable
 
     from aaestro.observability.metrics import Metrics
+
+log = structlog.get_logger(__name__)
 
 
 class CheckpointerKind(StrEnum):
@@ -273,79 +277,90 @@ async def close_checkpointer(checkpointer: BaseCheckpointSaver[Any]) -> None:
     await closer()
 
 
-async def _guarded(
-    action: Callable[[], Any],
-    *,
+# LangGraph 가 저장 · 복원에 부르는 async 메서드 — 오케스트레이터는 ``ainvoke`` 로만 굴린다.
+# 동기 메서드는 감싸지 않는다: MemorySaver 의 async 메서드가 동기 메서드를 불러 두 번 센다
+_INSTRUMENTED: tuple[tuple[str, ErrorCode, str, str], ...] = (
+    ("aput", ErrorCode.STOR_001, "checkpoint save failed", OPERATION_SAVE),
+    ("aput_writes", ErrorCode.STOR_001, "checkpoint save failed", OPERATION_SAVE),
+    ("aget_tuple", ErrorCode.STOR_002, "checkpoint restore failed", OPERATION_LOAD),
+)
+_INSTRUMENTED_MARK = "_aaestro_instrumented"
+
+
+def instrument_checkpointer(
+    checkpointer: BaseCheckpointSaver[Any], metrics: Metrics | None = None
+) -> None:
+    """Count checkpoint saves and restores, and map their failures to STORAGE.
+
+    LangGraph 가 실제로 부르는 저장 (``aput`` · ``aput_writes``) 과 복원 (``aget_tuple``) 을
+    인스턴스에서 감싸 실패를 ``STOR_001`` / ``STOR_002`` 로 변환하고 (05 boundary — 항상),
+    registry 가 있으면 ``aaestro_checkpoint_operations_total`` 을 셉니다. 감싸기는 인스턴스
+    속성이라 saver 의 타입 — LangGraph 의 isinstance 검사 — 은 그대로입니다.
+    같은 saver 를 두 번 감싸지 않습니다. 앞서 registry 없이 감싼 saver 에 registry 를 주면
+    그때부터 셉니다. 이미 다른 registry 로 세는 saver 는 처음 registry 로 계속 세고 새 것은 WARN 과
+    함께 무시합니다 — 연산을 두 registry 에 나눠 세면 어느 쪽 ``CheckpointFailures`` 도 전부를 보지
+    못하고, saver 를 함께 쓰는 submitter 들 (각자 registry) 을 기동 실패로 만들지 않습니다.
+
+    Args:
+        checkpointer: The saver the compiled graphs will use.
+        metrics: Registry the counter lives in — ``None`` 이면 변환만 합니다.
+    """
+    state: _Instrumentation | None = getattr(checkpointer, _INSTRUMENTED_MARK, None)
+    if state is None:
+        state = _Instrumentation()
+        for name, code, message, operation in _INSTRUMENTED:
+            setattr(
+                checkpointer,
+                name,
+                _counted(getattr(checkpointer, name), code, message, operation, state),
+            )
+        setattr(checkpointer, _INSTRUMENTED_MARK, state)
+    if metrics is None or metrics is state.metrics:
+        return
+    if state.metrics is not None:
+        # 조립 시점 (submitter 생성) 이라 graph · run_id 가 아직 없다 — saver 종류로 가린다
+        log.warning(
+            "checkpointer already counted into another metrics registry, keeping the first",
+            checkpointer=type(checkpointer).__name__,
+        )
+        return
+    state.metrics = metrics
+    state.telemetry = CheckpointTelemetry(metrics)
+
+
+@dataclass
+class _Instrumentation:
+    """감싼 saver 가 세는 곳 — 감싼 뒤에 registry 를 붙일 수 있게 메서드가 이것을 읽는다."""
+
+    metrics: Metrics | None = None
+    telemetry: CheckpointTelemetry | None = None
+
+
+def _counted(
+    method: Callable[..., Awaitable[Any]],
     code: ErrorCode,
     message: str,
     operation: str,
-    graph: str,
-    run_id: str,
-    metrics: Metrics | None,
-) -> Any:
-    """저장/복원 공통 경로 — 실패를 구조화하고 결과를 계측한다."""
-    telemetry = None if metrics is None else CheckpointTelemetry(metrics)
-    try:
-        result = await action()
-    except AaestroError:
-        if telemetry is not None:
-            telemetry.operation(operation=operation, status=STATUS_FAILED)
-        raise
-    except Exception as err:
-        if telemetry is not None:
-            telemetry.operation(operation=operation, status=STATUS_FAILED)
-        raise _storage_error(code, message, graph=graph, run_id=run_id) from err
+    state: _Instrumentation,
+) -> Callable[..., Awaitable[Any]]:
+    """saver 메서드 하나를 결과 계측 + 실패 변환으로 감싼다."""
 
-    if telemetry is not None:
-        telemetry.operation(operation=operation, status=STATUS_COMPLETED)
-    return result
+    def record(status: str) -> None:
+        if state.telemetry is not None:
+            state.telemetry.operation(operation=operation, status=status)
 
+    async def counted(config: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            result = await method(config, *args, **kwargs)
+        except AaestroError:
+            record(STATUS_FAILED)
+            raise
+        except Exception as err:
+            # CancelledError 는 Exception 이 아니다 — 세지 않고 그대로 전파된다 (drain 경로)
+            record(STATUS_FAILED)
+            thread_id = config.get("configurable", {}).get("thread_id")
+            raise _storage_error(code, message, thread_id=thread_id) from err
+        record(STATUS_COMPLETED)
+        return result
 
-async def guarded_save(
-    save: Callable[[], Any],
-    *,
-    graph: str,
-    run_id: str,
-    metrics: Metrics | None = None,
-) -> Any:
-    """Run a checkpoint save, converting failures to ``STOR_001``.
-
-    Checkpoint 저장을 수행하고 실패를 ``STOR_001`` 로 변환합니다.
-
-    Raises:
-        AaestroError: STORAGE/``STOR_001`` if the save fails.
-    """
-    return await _guarded(
-        save,
-        code=ErrorCode.STOR_001,
-        message="checkpoint save failed",
-        operation=OPERATION_SAVE,
-        graph=graph,
-        run_id=run_id,
-        metrics=metrics,
-    )
-
-
-async def guarded_restore(
-    restore: Callable[[], Any],
-    *,
-    graph: str,
-    run_id: str,
-    metrics: Metrics | None = None,
-) -> Any:
-    """Run a checkpoint restore, converting failures to ``STOR_002``.
-
-    Checkpoint 복원을 수행하고 실패를 ``STOR_002`` 로 변환합니다.
-
-    Raises:
-        AaestroError: STORAGE/``STOR_002`` if the restore fails.
-    """
-    return await _guarded(
-        restore,
-        code=ErrorCode.STOR_002,
-        message="checkpoint restore failed",
-        operation=OPERATION_LOAD,
-        graph=graph,
-        run_id=run_id,
-        metrics=metrics,
-    )
+    return counted

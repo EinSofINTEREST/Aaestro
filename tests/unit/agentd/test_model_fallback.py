@@ -244,6 +244,26 @@ async def test_a_failure_no_fallback_can_fix_is_raised_immediately():
     assert fallback.turns == 0
 
 
+async def test_an_unencodable_request_is_not_retried_nor_fallen_back():
+    """VAL_002 (인코딩 불가 입력, #858) 는 모델 장애가 아니다 — 다른 모델도 못 보낸다."""
+    fallback = FakeModel([text("unused")])
+    refused = model_error(ErrorCategory.VALIDATION, ErrorCode.VAL_002, retryable=False)
+    primary = FakeModel([refused])
+    rig = Rig(
+        {"primary": primary, "backup": fallback},
+        declared(
+            backup("rate_limit", "server_error", "context_overflow"),
+            circuit=CircuitDeclaration(max_failures=1, reset_s=60),
+        ),
+    )
+
+    result = await rig.executor.execute(make_task())
+
+    assert result.error is not None
+    assert result.error.code == ErrorCode.VAL_002
+    assert (primary.turns, fallback.turns, rig.waits) == (1, 0, [])
+
+
 async def test_the_second_fallback_takes_over_when_the_first_also_fails():
     first = FakeModel([rate_limited()])
     second = FakeModel([text("second")])
@@ -270,6 +290,8 @@ async def test_the_second_fallback_takes_over_when_the_first_also_fails():
         (model_error(ErrorCategory.MODEL, ErrorCode.LLM_004, retryable=False), None),
         (model_error(ErrorCategory.CONFIG, ErrorCode.CFG_001, retryable=False), None),
         (RuntimeError("not ours"), None),
+        # 호출자 입력 탓 (전송 전 거절, #858) — provider 실패 부류가 아니다
+        (model_error(ErrorCategory.VALIDATION, ErrorCode.VAL_002, retryable=False), None),
     ],
 )
 def test_trigger_of_classifies_failures(err, expected):

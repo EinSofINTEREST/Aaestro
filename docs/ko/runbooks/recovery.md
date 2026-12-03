@@ -15,6 +15,8 @@ checkpoint 를 남기지 못하는 run 은 재개할 수 없다.
 3. 백엔드가 정상화되면 마지막 정상 checkpoint 에서 재개한다:
    `aaestro run resume <run_id>`.
 
+저장 (`aput`, `aput_writes`) 과 복원 (`aget_tuple`) 은 오케스트레이터가 LangGraph 에 넘기는 checkpointer 에서 세고, 그 실패는 `STOR_001` / `STOR_002` 로 올라온다. operation 별 `failed` 시계열은 기동 때 그 계측을 붙이면서 0 으로 먼저 노출되므로 첫 실패도 알림을 울린다.
+
 에러를 "지우려고" checkpoint 를 삭제하지 않는다 — 일관된 상태로 돌아가는 유일한
 경로다.
 
@@ -26,6 +28,8 @@ checkpoint 를 남기지 못하는 run 은 재개할 수 없다.
 1. 정지된 run 의 에러 코드 분포를 읽는다 — 연속 실패는 대개 단일 원인이 지배한다.
 2. 그 원인을 해소한다 (provider quota, MCP 서버, 토폴로지).
 3. 마지막 iteration checkpoint 에서 재개한다: `aaestro run resume <run_id>`.
+
+이 알림의 식은 두 갈래다. 그래프는 첫 iteration 결과를 기록할 때 `halted` 시계열을 0 으로 노출한다 — 그 0 이 한 번이라도 스크레이프됐으면 정지는 0 에서 1 로의 변화이고 `increase()` 가 그 뒤 10분 동안 알림을 울린다. 빠른 crash loop 는 그 첫 스크레이프 전에 정지할 수 있어 시계열이 처음부터 1 로 나타난다 — `increase()` 는 시계열의 첫 샘플을 보지 못한다. 둘째 갈래가 그것을 잡는다: 10~20분 전 창에 샘플이 하나도 없던 0 보다 큰 `halted` 시계열은 나타난 뒤 10분 동안 알림을 울린다. control plane 재시작 뒤의 새 0 은 카운터 리셋으로 재어지므로 그 뒤의 정지도 같은 방식으로 보인다. 보이지 않는 경우: 이전 프로세스가 시계열을 1 로 남겼고, 그 시계열의 마지막 스크레이프로부터 약 10분 안에 재시작했고, 새 프로세스가 그 0 이 스크레이프되기 전에 정지한 경우 — 앞뒤 샘플이 모두 1 이고 공백이 짧아 새 시계열로 세지 않는다. 더 일찍 노출하지 않는 이유: 시작 직후 0 시계열이 있으면 첫 iteration 이 끝나기 전에 `ServiceRunStalled` 가 울린다. 10분보다 짧은 스크레이프 공백은 이전 정지로 알림을 다시 울리지 않는다 — Prometheus 가 그보다 길게 끊겼다가 돌아오면 이전 정지로 알림이 한 번 더 울린다. 10~20분짜리 스크레이프 공백 안에 든 정지는 늦게 알린다: 둘째 갈래가 공백 직전 마지막 샘플 + 20분까지 막혀 있다가, 그 뒤 (공백 − 10)분 동안만 울린다 — promtool 2.37 실측으로 공백 11분은 41분에 한 번, 재시작 + 공백 12분은 41~42분에 울렸다. 재시작으로 시계열이 1 로 남은 채 10~20분 뒤 다시 정지하는 경우도 같은 지연을 받는다. 창의 경계는 Prometheus 버전에 따라 다를 수 있다 (3.x 는 범위 선택자의 왼쪽 경계가 열려 있다) — promtool 테스트는 2.x 로만 확인했다. 식은 `deployments/monitoring/alerts_test.yaml` 이 고정한다 (`promtool test rules deployments/monitoring/alerts_test.yaml`).
 
 run 은 **다음** iteration 부터 이어진다 — 완료된 iteration 은 반복되지 않는다.
 state 는 control plane 이 재시작한 뒤라도 checkpointer 에서 읽는다: 마지막 iteration 이 끝났으면

@@ -15,6 +15,8 @@ cannot checkpoint cannot resume.
 3. Once the backend is healthy, resume from the last good checkpoint:
    `aaestro run resume <run_id>`.
 
+Saves (`aput`, `aput_writes`) and restores (`aget_tuple`) are counted on the checkpointer the orchestrator hands to LangGraph, and their failures surface as `STOR_001` / `STOR_002`. The `failed` series for each operation is exposed at 0 when that instrumentation is attached at startup, so the first failure still fires the alert.
+
 Do not delete checkpoints to "clear" the error — they are the only path back to a
 consistent state.
 
@@ -27,6 +29,8 @@ so a crash loop cannot burn model quota indefinitely.
    far more often than not.
 2. Fix that cause (provider quota, MCP server, topology).
 3. Resume from the last iteration checkpoint: `aaestro run resume <run_id>`.
+
+The alert has two branches. The graph exposes its `halted` series at 0 when it records its first iteration result; once that 0 has been scraped at least once, a halt is a change from 0 to 1 and `increase()` fires on it for the next 10 minutes. A fast crash loop can halt before that first scrape, so the series first appears already at 1 — `increase()` never sees a series' first sample. The second branch catches that: a `halted` series above 0 with no sample at all in the window 10 to 20 minutes ago fires for 10 minutes after it appears. After a control-plane restart the new 0 is measured as a counter reset, so a halt after it is seen the same way. What is not seen: the previous process left the series at 1, the restart came within about 10 minutes of that series' last scrape, and the new process halts before its 0 is scraped — the samples on either side are both 1 and the gap is too short to count as a new series. The series is not exposed earlier because a zero series right after start makes `ServiceRunStalled` fire before the first iteration ends. Scrape gaps shorter than 10 minutes do not re-fire an earlier halt; after a Prometheus gap longer than that, an earlier halt fires the alert once more. A halt that lands inside a scrape gap of 10 to 20 minutes is delayed: the second branch stays blocked until 20 minutes after the series' last sample before the gap, and then fires for only (gap − 10) minutes — with promtool 2.37, an 11-minute gap fires once at 41m and a restart plus a 12-minute gap fires at 41–42m. The same delay applies when a restart leaves the series at 1 and the run halts again 10 to 20 minutes later. The window edges depend on the Prometheus version (3.x makes the left edge of a range selector open); the promtool test was run on 2.x only. The expression is pinned by `deployments/monitoring/alerts_test.yaml` (`promtool test rules deployments/monitoring/alerts_test.yaml`).
 
 The run continues from the **next** iteration; completed iterations are not repeated.
 Its state is read back from the checkpointer, even after the control plane restarted: the

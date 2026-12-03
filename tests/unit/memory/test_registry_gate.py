@@ -9,13 +9,15 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
+import structlog.testing
 
 from aaestro.access.baselines import MemoryBaseline
-from aaestro.access.client import AccessClient
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, Mode, ResourceKind
+from aaestro.access.client import AccessClient, DecisionSource
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, Mode, ResourceKind
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
@@ -23,6 +25,8 @@ from aaestro.config import load_config
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.memory.bootstrap import build_deployment
 from aaestro.memory.client import HttpMemoryAccess
+from aaestro.memory.gate import RegistryGate
+from aaestro.memory.service import AccessToken
 from aaestro.modules.memoryset import MemoryKind
 from aaestro.orchestrator.control import create_app as control_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
@@ -275,3 +279,60 @@ async def test_search_refuses_another_agents_space_id_and_undeclared_alias(stack
         assert (await refused(researcher.search("sidecar", spaces=[target]))).code == (
             ErrorCode.MEM_001
         )
+
+
+# --- 규칙 밖 space id (#812) -------------------------------------------------------
+
+
+class _CountingClient:
+    """decide 호출만 센다 — 규칙 밖 space id 는 레지스트리에 닿지 않아야 한다."""
+
+    def __init__(self) -> None:
+        self.targets: list[str] = []
+
+    async def decide(
+        self, presented: str, kind: ResourceKind, target: str, mode: Mode
+    ) -> SimpleNamespace:
+        self.targets.append(target)
+        return SimpleNamespace(allowed=True, source=DecisionSource.FRESH)
+
+
+def _gate_and_token() -> tuple[RegistryGate, _CountingClient, AccessToken]:
+    client = _CountingClient()
+    gate = RegistryGate(client=client, catalog=Catalog.under(REPO_ROOT))  # type: ignore[arg-type]
+    return gate, client, gate._declared("researcher")  # noqa: SLF001
+
+
+def _id_of_length(total: int) -> str:
+    prefix = "global:o:"
+    return prefix + "a" * (total - len(prefix))
+
+
+@pytest.mark.parametrize(
+    "alias",
+    [
+        pytest.param(_id_of_length(MAX_TARGET_CHARS + 1), id="too-long"),
+        pytest.param("global:owner:zz\x07al", id="c0-control-in-alias"),
+        pytest.param("global:owner:zz\ud800al", id="lone-surrogate"),
+        pytest.param("global:zz\x07own:alias", id="c0-control-in-owner"),
+    ],
+)
+async def test_narrow_malformed_space_id_skips_registry_and_logs_no_value(alias: str) -> None:
+    gate, client, token = _gate_and_token()
+
+    with structlog.testing.capture_logs() as logs:
+        narrowed = await gate.narrow("cred", token, [alias], write=False)
+
+    assert client.targets == [], "규칙 밖 space id 로 레지스트리를 불렀다"
+    assert narrowed.spaces == ()
+    assert "zz" not in str(logs) and "aaaa" not in str(logs), "값이 gate 로그에 실렸다"
+
+
+async def test_narrow_space_id_at_target_limit_is_still_asked() -> None:
+    gate, client, token = _gate_and_token()
+    at_limit = _id_of_length(MAX_TARGET_CHARS)
+
+    narrowed = await gate.narrow("cred", token, [at_limit], write=False)
+
+    assert client.targets == [at_limit]
+    assert [s.space_id for s in narrowed.spaces] == [at_limit]

@@ -19,6 +19,8 @@ STATUS_FAILED: Final = "failed"
 
 OPERATION_SAVE: Final = "save"
 OPERATION_LOAD: Final = "load"
+# RunStatus.HALTED 값 — run.py 가 이 모듈을 import 하므로 문자열로 둔다
+RUN_HALTED: Final = "halted"
 
 
 class OrchestratorTelemetry:
@@ -60,6 +62,12 @@ class OrchestratorTelemetry:
             graph=self._graph, status=status
         ).inc()
 
+    def expose_halted(self) -> None:
+        """halted 시계열을 0 으로 먼저 만든다 — 첫 샘플이면 ServiceRunHalted 가 놓친다."""
+        self._metrics.counter("aaestro_service_iterations_total").labels(
+            graph=self._graph, status=RUN_HALTED
+        )
+
     def idle_delay(self, seconds: float) -> None:
         """현재 idle backoff — 상주 그래프가 얼마나 쉬고 있는지 보여준다."""
         self._metrics.gauge("aaestro_service_idle_delay_seconds").labels(graph=self._graph).set(
@@ -88,6 +96,11 @@ class CheckpointTelemetry:
 
     def __init__(self, metrics: Metrics) -> None:
         self._metrics = metrics
+        # 첫 실패가 첫 샘플이면 CheckpointFailures 의 rate() 가 놓친다 — 0 으로 먼저 노출
+        for operation in (OPERATION_SAVE, OPERATION_LOAD):
+            metrics.counter("aaestro_checkpoint_operations_total").labels(
+                operation=operation, status=STATUS_FAILED
+            )
 
     def operation(self, *, operation: str, status: str) -> None:
         """저장/복원 한 번의 결과를 남긴다."""

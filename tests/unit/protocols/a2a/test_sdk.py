@@ -831,3 +831,42 @@ async def test_what_the_model_reads_never_carries_the_peer_url(transport, marker
     assert "planner.test" not in body
     if marker is not None:
         assert marker in body
+
+
+class _RecordingTransport(SdkPeerTransport):
+    """실제 ``build_message`` 를 지나는 SDK transport — 스트림 요청이 나갔는지만 센다."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self.requests: list[pb.SendMessageRequest] = []
+
+    async def _client(self, callee, *, token, headers):
+        requests = self.requests
+
+        class _Recording:
+            async def send_message(self, request):
+                requests.append(request)
+                response = pb.StreamResponse()
+                response.task.id = "t"
+                response.task.status.state = pb.TASK_STATE_COMPLETED
+                yield response
+
+        return _Recording()
+
+
+async def test_call_unpaired_surrogate_input_through_sdk_is_val_002_not_a_breaker_failure():
+    """짝 없는 surrogate 는 ``pb.Part`` 에서 터져 A2A_003 cutoff 로 breaker 가 셌다 (#812)."""
+    from aaestro.protocols.a2a.client import A2AClient
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    transport = _RecordingTransport(agent=CALLER, addresses={CALLEE: BASE_URL})
+    client = A2AClient(agent=CALLER, allowlist=allowlist, transport=transport)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task(input={"q": "\ud800"}))
+
+    # breaker 를 먼저 본다 — 고치기 전에는 여기서 실패 1 로 드러난다
+    assert client._breaker(CALLEE)._failures == 0
+    assert transport.requests == []
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.retryable is False

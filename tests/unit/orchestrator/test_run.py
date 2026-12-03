@@ -528,3 +528,21 @@ async def test_service_runner_iterates_a_real_compiled_graph():
     assert handle.status is RunStatus.STOPPED
     # 빈 state 로 시작하면 idle 분기를 타 watcher 만 돈다 — iteration 마다 한 번씩
     assert runtime.invoked == ["watcher", "watcher", "watcher"]
+
+
+def test_service_runner_exposes_halted_series_at_zero_on_first_iteration_record():
+    # 생성 직후엔 시계열이 없어야 하고 (ServiceRunStalled 오탐 방지) 첫 기록 때 0 으로 생긴다
+    from prometheus_client import CollectorRegistry
+
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics(registry=CollectorRegistry())
+    topology = make_service()
+    labels = {"graph": topology.name, "status": "halted"}
+
+    runner = ServiceRunner(topology, FakeGraph(), metrics=metrics)
+    assert metrics.registry.get_sample_value("aaestro_service_iterations_total", labels) is None
+
+    runner._record_iteration("failed")
+
+    assert metrics.registry.get_sample_value("aaestro_service_iterations_total", labels) == 0.0

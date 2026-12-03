@@ -513,7 +513,7 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    문자열이 빈 원인은 싣지 않는다). tool 이 던진 구조화 에러는 원인 체인을 보존한 채 넘어온다 —
    MCP 서버 · 프록시의 사유가 원인에 있다. `details` 는 싣지 않는다 — 값이 섞인다. tool 쪽이 쓴
    글 (`message` · `cause.message`) 은 신뢰하지 않는 데이터라 로그와 같은 비밀값 마스킹을 지나고
-   `MAX_TOOL_FAILURE_TEXT_CHARS` (1000자) 로 잘리며, 본문 전체가 `defang` 을 지난다. 실패 표시는
+   `MAX_TOOL_FAILURE_TEXT_CHARS` (1000자) 로 잘리며, 본문 전체가 `defang` 을 지난다 (짝 없는 surrogate 는 그 전에 `?` 로 치환 — Rule 10 과 같다). 실패 표시는
    `is_error` 로만 한다 — 본문에 머리말을 붙이지 않고 표현은 provider 어댑터가 정한다
    (openai-compat 은 `[tool error]` 앞줄). 스트림의 `ToolResultEvent.error`, tool 메트릭
    `status="failed"` (알림 `ToolHighFailureRate`) 는 그대로 남고, 실패마다 WARN
@@ -535,7 +535,8 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    `MAX_TOOL_RESULT_CHARS` (20000자) 를 넘으면 `defang` 앞에서 자르고 끝에 평문
    `(truncated: original size N characters, limit M)` 을 붙인다. 프레임워크 표기가 아니다 (`[aaestro]`
    머리말 없음 — 데이터 자리의 글). 상한은 `defang` 전 직렬화 길이 기준이라 무력화로 늘어난 만큼
-   넘을 수 있다. 잘린 결과의 스트림 `ToolResultEvent` 값은 같은 문자열이다 — MCP 결과는 `{"content": <그 문자열>, "is_error"}` 모양을 유지한다. WARN (`tool result truncated` — `agent`, `task_id`,
+   넘을 수 있다. 짝 없는 surrogate 는 직렬화 직후 `?` 로 치환한다 (A2A 응답과 같은 치환, #792) — 다음 모델 호출이 인코딩에서 터져
+   (`VAL_002`) 태스크가 끝나지 않게 (실패 결과는 Rule 8). 잘린 결과의 스트림 `ToolResultEvent` 값은 같은 문자열이다 — MCP 결과는 `{"content": <그 문자열>, "is_error"}` 모양을 유지한다. WARN (`tool result truncated` — `agent`, `task_id`,
    `tool`, `original_chars`, `limit`, 값은 싣지 않는다) 을 남긴다. 한 결과가 컨텍스트와 비용을 통째로
    차지하지 않게 하는 상한이다 — 큰 산출물은 artifact 참조로 (Output Discipline)
 11. **Truncated Response**: 모델 응답이 출력 토큰 상한에서 끊기면 (`max_tokens` / `length`) 최종 답이든 tool 호출이든 실행하지 않고 `LLM_004` 로 실패시킨다 — 잘린 산출물이 state 로 병합되지 않는다

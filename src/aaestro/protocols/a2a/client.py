@@ -23,6 +23,7 @@ from aaestro.core.errors import (
     ErrorCategory,
     ErrorCode,
     RetryPolicy,
+    require_encodable,
 )
 from aaestro.observability.circuit import CircuitTelemetry
 from aaestro.protocols.a2a.errors import peer_failure, task_rejected, unreachable
@@ -102,6 +103,28 @@ def _failed_before_connect(err: OSError) -> bool:
     return isinstance(err, (ConnectionRefusedError, socket.gaierror)) or (
         err.errno in PRE_CONNECT_ERRNOS
     )
+
+
+def _check_encodable(caller: str, callee: str, task: TaskRequest) -> None:
+    """보낼 수 없는 입력 (짝 없는 surrogate · NaN · JSON 이 아닌 값) 을 전송 전에 거절한다.
+
+    전송 중에 터지면 시작 여부를 알 수 없는 끊김 (A2A_003 cutoff) 으로 읽혀 멀쩡한 peer 의
+    breaker 가 센다. 결정 · MCP · Control API 와 같은 규칙 (``require_encodable``) 이다.
+    """
+    # 원인 문자열은 받은 값을 든다 — 필드 이름과 사유 종류만 남긴다 (03 A2A Client Rules 8)
+    require_encodable(
+        task.input,
+        message=f"a2a task input is not encodable: {callee}",
+        agent=caller,
+        details={"field": "input", "a2a_caller": caller, "a2a_callee": callee},
+    )
+
+
+def _unreachable_reason(err: AaestroError) -> str | None:
+    if err.code != ErrorCode.A2A_002:
+        return None
+    reason = err.details.get("reason", err.details.get("cause"))
+    return reason if isinstance(reason, str) else None
 
 
 @dataclass
@@ -193,6 +216,12 @@ class A2AClient:
             self._record(callee, status=STATUS_FAILED)
             raise
 
+        try:
+            _check_encodable(self.agent, callee, task)
+        except AaestroError:
+            self._record(callee, status=STATUS_FAILED)
+            raise
+
         breaker = self._breaker(callee)
         if not breaker.can_attempt():
             self._record(callee, status=STATUS_FAILED)
@@ -225,6 +254,8 @@ class A2AClient:
                 a2a_callee=callee,
                 a2a_task_id=task.task_id,
                 error_code=err.code,
+                # A2A_002 사유는 고정 문구 · 예외 종류 이름 — A2A_003 의 reason 은 peer 글일 수 있다
+                reason=_unreachable_reason(err),
                 duration_ms=int((time.monotonic() - started) * 1000),
             )
             self._record(callee, status=STATUS_FAILED)

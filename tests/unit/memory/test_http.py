@@ -797,6 +797,134 @@ async def test_malformed_body_leaves_one_failed_audit_line(served, op, body):
     assert counted == 1.0
 
 
+# --- 규칙 밖 별칭은 입구에서 받은 값 없이 VAL_002 (#812) ----------------------------
+
+_BAD_ALIAS_BODIES = {
+    "search": lambda a: '{"query": "q", "spaces": ["{a}"]}'.replace("{a}", a),
+    "append": lambda a: '{"space": "{a}", "entry": {"kind": "fact", "content": "c"}}'.replace(
+        "{a}", a
+    ),
+    "read": lambda a: '{"space": "{a}"}'.replace("{a}", a),
+    "latest": lambda a: '{"space": "{a}", "entry_id": "e"}'.replace("{a}", a),
+}
+# JSON 이스케이프로 보낸다 — surrogate 는 본문에 날 문자로 실을 수 없다
+_BAD_ALIASES = {
+    "surrogate": r"zzmark\ud800",
+    "c0": r"zzmark\u0001x",
+    "too_long": "zzmark" + "x" * 600,
+}
+
+
+@pytest.mark.parametrize("alias", list(_BAD_ALIASES))
+@pytest.mark.parametrize("op", list(_BAD_ALIAS_BODIES))
+async def test_a_malformed_alias_is_refused_as_val_002_without_the_value(served, op, alias):
+    from structlog.testing import capture_logs
+
+    access, service, *_ = served
+    before = len(service.audit_log)
+    with capture_logs() as logs:
+        response = await access.client.post(
+            f"{BASE_URL}/v1/{op}",
+            headers={
+                "authorization": f"Bearer {access.token}",
+                "content-type": "application/json",
+            },
+            content=_BAD_ALIAS_BODIES[op](_BAD_ALIASES[alias]),
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "VAL_002"
+    assert "zzmark" not in response.text
+    assert "zzmark" not in repr(logs)
+    added = service.audit_log[before:]
+    assert [(e["op"], e["status"], e["memory_space"]) for e in added] == [(op, "failed", "")]
+    assert "zzmark" not in repr(added)
+
+
+@pytest.mark.parametrize("op", list(_BAD_ALIAS_BODIES))
+async def test_a_malformed_alias_without_identity_is_still_401(op):
+    app, _, store = _auth_first_app()
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
+    try:
+        response = await client.post(
+            f"/v1/{op}",
+            content=_BAD_ALIAS_BODIES[op](r"zz\ud800"),
+            headers={"content-type": "application/json"},
+        )
+        assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+    finally:
+        await client.aclose()
+        store.close()
+
+
+async def test_the_longest_allowed_alias_passes_the_entrance(served):
+    from aaestro.access.model import MAX_TARGET_CHARS
+
+    access, *_ = served
+    response = await access.client.post(
+        f"{BASE_URL}/v1/read",
+        headers={"authorization": f"Bearer {access.token}"},
+        json={"space": "a" * MAX_TARGET_CHARS},
+    )
+
+    # 입구는 통과 — 선언되지 않은 별칭이라 MEM_001 (400 VAL_002 가 아니다)
+    assert response.json()["code"] == "MEM_001", response.text
+
+
+# --- 짝 없는 surrogate 는 문자열 필드마다 입구에서 받은 값 없이 VAL_002 (#858) -----------
+
+_SURROGATE_BODIES = {
+    "search_query": ("search", '{"query": "zzmark\\ud800", "spaces": ["longterm"]}'),
+    "append_content": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "zzmark\\ud800"}}',
+    ),
+    "append_tags": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "tags": ["zzmark\\ud800"]}}',
+    ),
+    "append_supersedes": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "supersedes": "zzmark\\ud800"}}',
+    ),
+    "append_task_id": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "source": {"task_id": "zzmark\\ud800"}}}',
+    ),
+    "latest_entry_id": ("latest", '{"space": "longterm", "entry_id": "zzmark\\ud800"}'),
+}
+
+
+@pytest.mark.parametrize("name", list(_SURROGATE_BODIES))
+async def test_a_lone_surrogate_in_a_text_field_is_refused_as_val_002_without_the_value(
+    served, name
+):
+    from structlog.testing import capture_logs
+
+    access, service, *_ = served
+    op, body = _SURROGATE_BODIES[name]
+    before = len(service.audit_log)
+    with capture_logs() as logs:
+        response = await access.client.post(
+            f"{BASE_URL}/v1/{op}",
+            headers={
+                "authorization": f"Bearer {access.token}",
+                "content-type": "application/json",
+            },
+            content=body,
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "VAL_002"
+    for seen in (response.text, repr(logs), repr(service.audit_log[before:])):
+        assert "zzmark" not in seen
+        assert "ud800" not in seen.lower()
+    assert [e["status"] for e in service.audit_log[before:]] == ["failed"]
+
+
 async def test_an_uncaught_exception_becomes_internal_001_without_its_text(served, monkeypatch):
     """#831 — 라우트가 던진 날 예외가 예외 문자열과 함께 새지 않는다."""
     _access, service, _token, _space, indexer, tokens = served

@@ -25,6 +25,7 @@ from aaestro.orchestrator.builder import (
     task_scope,
     without_iteration_counts,
 )
+from aaestro.orchestrator.checkpoint import instrument_checkpointer
 from aaestro.orchestrator.compactor import build_state_compactor
 from aaestro.orchestrator.run import (
     RESUMED_SUFFIX,
@@ -136,6 +137,9 @@ class RunSubmitter:
         # run 수가 영원히 0 으로 보이므로 같은 registry 를 물려준다
         if self.metrics is not None:
             self.manager.use_metrics(self.metrics)
+        if self.checkpointer is not None:
+            # 컴파일 전에 — 실패는 metrics 와 무관하게 STOR_* 가 되고, 집계는 registry 가 있을 때만
+            instrument_checkpointer(self.checkpointer, self.metrics)
 
     # 구동 중인 service 루프 — fire-and-forget 을 막기 위해 소유자를 명시한다 (07 Async 5)
     services: dict[str, asyncio.Task[RunHandle]] = field(default_factory=dict)

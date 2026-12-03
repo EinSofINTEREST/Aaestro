@@ -234,7 +234,16 @@ VAL_002: 필드 형식 오류 / 렌더할 수 없는 태스크 입력 — 너무
          이 코드로 남는다 — 입력 없이도 닿으면
          본문 탓 `MOD_004` (`system` 은 `MOD_003`) 다 (#756). 렌더 전에 직렬화한 태스크
          입력이 전송 상한 (`RENDER_INPUT_MAX_BYTES`) 을 넘는 것도 이 코드다 (`details.kind: input`,
-         `size_bytes` 는 상한을 넘은 시점까지 쓴 바이트 또는 상한보다 긴 문자열의 글자 수 — 실제 크기의 하한)
+         `size_bytes` 는 상한을 넘은 시점까지 쓴 바이트 또는 상한보다 긴 문자열의 글자 수 — 실제 크기의 하한).
+         보낼 본문을 JSON 으로 인코딩할 수 없는 것 (짝 없는 surrogate · NaN · JSON 이 아닌 값) 도 이 코드다 —
+         A2A 호출자의 위임 입력 (#812), MCP tool 인자, 결정 provider 요청, runtime 의 Control API 본문,
+         모델 요청 (openai-compat 은 `require_encodable`, anthropic 은 SDK 직렬화의 `UnicodeEncodeError`
+         를 변환 — 모델 fallback · circuit · 재시도를 움직이지 않는다), 임베딩 요청 (`MEM_003` 이 아니다),
+         Memory Service 입구의 문자열 필드 (검색 `query` · 항목 `content` · `latest` 의 `entry_id` — 받은
+         값 없이 400) (#858, `core.errors.require_encodable`). `details.kind: not_encodable` (+ `field` 등 위치만 — 값은
+         싣지 않고 원인 체인을 끊는다). 전송 전 거절이라 대상의 circuit breaker (peer · MCP 서버 · 결정
+         provider) 가 세지 않고 재시도하지 않는다. MCP 는 tool 실패로 모델에 돌아가고 (02 Loop Rules 8),
+         결정 쓰임은 unavailable (`reason="error"`) 로 원래 경로로 간다
 
 NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에도 맞지 않는 경로의 404 는 NF_001 이
         아니다 — 코드 없는 기본 응답 그대로다 ("그 표면이 없다", UI · CLI · runtime 이 이것으로 가른다).
@@ -530,7 +539,7 @@ aaestro_mcp_tool_calls_total{agent, server, tool, status}
                                                          #   재연결 뒤 목록에서 빠진 tool 의 MCP_002 도 unknown 으로 센다
 aaestro_a2a_calls_total{caller, callee, status}
 aaestro_a2a_refusals_total{callee, reason}                # 피호출자가 거절한 수신 요청 (guard + SDK 의 JSON-RPC 오류 코드, #724) — reason: no_credential|denied|unreachable|misconfigured|malformed|too_deep|unsupported.
-                                                         #   호출자 이름은 라벨이 아니다 — 확인되지 않은 값이다 (#420)
+                                                         #   호출자 이름은 라벨이 아니다 — 확인되지 않은 값이다 (#420). 사유 전 값을 기동 때 0 으로 먼저 노출한다 (#812 — A2aInboundMisconfigured 가 첫 거절을 놓치지 않게)
 
 # Runtime metrics
 aaestro_containers_running{agent}                        # Gauge
@@ -541,10 +550,10 @@ aaestro_agent_health{agent, replica}                    # Gauge: 1 healthy / 0 u
 aaestro_runs_active{graph, mode}                         # Gauge — mode: mission|service
 aaestro_runs_total{graph, mode, status}
 aaestro_node_duration_seconds{graph, node_id}
-aaestro_checkpoint_operations_total{operation, status}
+aaestro_checkpoint_operations_total{operation, status}   # save = aput · aput_writes, load = aget_tuple (orchestrator/checkpoint.py instrument_checkpointer). operation × failed 는 기동 때 0 으로 먼저 노출 — CheckpointFailures 의 rate() 가 첫 실패를 놓치지 않게 (#858)
 
 # Service run metrics
-aaestro_service_iterations_total{graph, status}          # Counter — iteration 단위
+aaestro_service_iterations_total{graph, status}          # Counter — iteration 단위. halted 는 그래프의 첫 iteration 결과를 기록할 때 0 으로 먼저 노출 (#858 — 재시작 뒤 정지를 increase() 가 보게. 시작 직후 노출은 ServiceRunStalled 오탐)
 aaestro_service_idle_delay_seconds{graph}                # Gauge — 현재 idle backoff
 
 # Graph state compaction ([04-module-system.md](04-module-system.md) State Compaction)
@@ -570,7 +579,8 @@ aaestro_access_grants_total{resource, op, decided_by}       # op: grant|revoke|r
                                                             #   라 이 시계열도 그대로 잡는다
 aaestro_access_registry_reachable{component}                # Gauge: 1 / 0 — 강제 지점별. 레지스트리가 답하지 못했거나 답의 형태가 틀리면 0
 aaestro_access_registry_rejections_total{component}         # Counter — 레지스트리가 강제 지점의 자격을 거절 (401 · 403). 설정 오류라
-                                                            #   reachable 을 0 으로 만들지 않는다 (답은 왔다)
+                                                            #   reachable 을 0 으로 만들지 않는다 (답은 왔다). 강제 지점이 뜰 때 0 으로 먼저 노출한다 — 첫 거절이 첫 샘플이면
+                                                            #   AccessRegistryRejected 의 increase() 가 놓친다 (#812)
 aaestro_access_cache_invalidations_total{component}
 ```
 
@@ -675,7 +685,17 @@ groups:
           summary: "Service graph {{ $labels.graph }} made no progress for 30m"
 
       - alert: ServiceRunHalted
-        expr: increase(aaestro_service_iterations_total{status="halted"}[10m]) > 0
+        # increase() 는 첫 샘플을 못 본다 — 첫 스크레이프 전에 정지한 crash loop 는 halted 가 1 로
+        # 처음 나타나므로, 10~20분 전 창에 샘플이 없던 halted > 0 시계열도 정지로 본다. 한 시점
+        # (offset 10m) 이 아니라 창을 봐야 짧은 스크레이프 공백이 거짓 발화가 되지 않는다 (#858)
+        expr: |
+          sum without (status) (
+            increase(aaestro_service_iterations_total{status="halted"}[10m]) > 0
+            or (
+              aaestro_service_iterations_total{status="halted"} > 0
+              unless present_over_time(aaestro_service_iterations_total{status="halted"}[10m] offset 10m)
+            )
+          )
         labels: {severity: critical}
         annotations:
           summary: "Service graph {{ $labels.graph }} halted (GRAPH_005 failure streak)"
