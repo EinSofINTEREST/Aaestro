@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -36,6 +37,22 @@ DEFAULT_CONFIG_DIR = "configs"
 DEFAULT_ENVIRONMENT = "dev"
 MEMORY_DB = ":memory:"
 """sqlite 의 in-memory 지시자 — 연결마다 별개라 프로세스 간에 공유되지 않는다."""
+
+
+def is_in_memory_sqlite(path: str) -> bool:
+    """Whether sqlite opens this path as an in-memory (or temporary) database.
+
+    sqlite 가 이 경로를 in-memory 로 여는지 판정합니다 — 빈 문자열은 임시 DB 다.
+    """
+    target = path.strip()
+    if not target or target == MEMORY_DB or target.startswith(f"file:{MEMORY_DB}"):
+        return True
+    # file: URI 는 쿼리의 mode=memory 로도 in-memory 가 된다 (file:memdb1?mode=memory&cache=shared)
+    return target.startswith("file:") and "memory" in parse_qs(urlsplit(target).query).get(
+        "mode", []
+    )
+
+
 ENVIRONMENT_ENV = "AAESTRO_ENV"
 CONFIG_DIR_ENV = "AAESTRO_CONFIG_DIR"
 REPO_ROOT_ENV = "AAESTRO_REPO_ROOT"
@@ -348,7 +365,7 @@ class OrchestratorConfig(BaseModel):
         if self.build_store is None:
             return self
         target = self.build_store.strip()
-        if not target or target == MEMORY_DB or target.startswith(f"file:{MEMORY_DB}"):
+        if is_in_memory_sqlite(target):
             raise ValueError(
                 "orchestrator.build_store must be a file path — "
                 "an in-memory database is private to each connection"
@@ -361,7 +378,7 @@ class OrchestratorConfig(BaseModel):
         if self.material_store is None:
             return self
         target = self.material_store.strip()
-        if not target or target == MEMORY_DB or target.startswith(f"file:{MEMORY_DB}"):
+        if is_in_memory_sqlite(target):
             raise ValueError(
                 "orchestrator.material_store must be a file path — "
                 "an in-memory database is private to each connection"
@@ -399,7 +416,7 @@ class OrchestratorConfig(BaseModel):
         if self.access_store is None:
             return self
         target = self.access_store.strip()
-        if not target or target == MEMORY_DB or target.startswith(f"file:{MEMORY_DB}"):
+        if is_in_memory_sqlite(target):
             raise ValueError(
                 "orchestrator.access_store must be a file path — "
                 "an in-memory database is private to each connection"
@@ -423,7 +440,7 @@ class OrchestratorConfig(BaseModel):
         if self.deployment_store is None:
             return self
         target = self.deployment_store.strip()
-        if not target or target == MEMORY_DB or target.startswith(f"file:{MEMORY_DB}"):
+        if is_in_memory_sqlite(target):
             raise ValueError(
                 "orchestrator.deployment_store must be a file path — "
                 "an in-memory database is private to each connection"
@@ -444,7 +461,7 @@ class OrchestratorConfig(BaseModel):
         if self.run_store is None:
             return self
         target = self.run_store.strip()
-        shared = target and target != MEMORY_DB and not target.startswith(f"file:{MEMORY_DB}")
+        shared = not is_in_memory_sqlite(target)
         if not shared:
             raise ValueError(
                 "orchestrator.run_store must be a file path — "
@@ -521,7 +538,8 @@ class MemoryConfig(BaseModel):
     index_lag_target_s: float = Field(default=5.0, gt=0)
     # sqlite 는 파일 경로, postgres 는 DSN. DSN 은 자격증명을 담으므로 설정
     # 파일이 아니라 AAESTRO_MEMORY__DSN 으로 주입한다 (01 Configuration Strategy)
-    path: str = ":memory:"
+    # 기본은 파일 — in-memory 는 재시작에 기억이 사라지므로 명시했을 때만 (기동 WARN)
+    path: str = "./var/memory.db"
     dsn: str = ""
 
 

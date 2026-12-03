@@ -61,7 +61,8 @@ from aaestro.config import load_config
 from aaestro.memory.bootstrap import build_deployment
 
 root = Path(sys.argv[1])
-config = load_config("dev", config_dir=root / "configs", environ={{}})
+in_memory = {{"AAESTRO_MEMORY__PATH": '":memory:"'}}
+config = load_config("dev", config_dir=root / "configs", environ=in_memory)
 {body}
 """
 
