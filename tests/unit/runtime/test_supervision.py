@@ -297,7 +297,9 @@ async def test_the_health_gauge_is_filled():
     metrics = Metrics(registry=CollectorRegistry())
     agents = launcher(StepSleep(0), metrics=metrics)
     await start_with(agents, [healthy()])
-    gauge = metrics.gauge("aaestro_agent_health").labels(agent="echo", replica="0")
+    gauge = metrics.gauge("aaestro_agent_health").labels(
+        agent="echo", replica="0", deployment=TEST_DEPLOYMENT
+    )
 
     await until(lambda: gauge._value.get() == 1.0)
 
@@ -316,15 +318,45 @@ async def test_health_series_is_per_replica_and_removed_on_stop():
 
     def value(replica: str) -> float | None:
         # labels() 는 없는 시계열을 만들어 버리므로 registry 를 직접 읽는다
-        return reg.get_sample_value(name, {"agent": "echo", "replica": replica})
+        return reg.get_sample_value(
+            name, {"agent": "echo", "replica": replica, "deployment": TEST_DEPLOYMENT}
+        )
 
     await until(lambda: value("0") == 1.0 and value("1") == 0.0)
 
     await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
 
     text = generate_latest(metrics.registry).decode()
-    assert 'aaestro_agent_health{agent="echo",replica="0"}' in text
-    assert 'aaestro_agent_health{agent="echo",replica="1"}' not in text
+    assert (
+        f'aaestro_agent_health{{agent="echo",deployment="{TEST_DEPLOYMENT}",replica="0"}}' in text
+    )
+    assert (
+        f'aaestro_agent_health{{agent="echo",deployment="{TEST_DEPLOYMENT}",replica="1"}}'
+        not in text
+    )
+    await agents.stop_all()
+
+
+async def test_health_series_of_another_deployment_survives_a_stop():
+    """같은 에이전트의 두 배포는 레플리카 번호가 같다 — 배포 A 를 정지해도 B 의 시계열은
+    지워지거나 0 이 되지 않는다 (#476)."""
+    metrics = Metrics(registry=CollectorRegistry())
+    agents = launcher(StepSleep(0), metrics=metrics)
+    for dep in ("dep-aaaaaaaaaaaa", "dep-bbbbbbbbbbbb"):
+        launched = await agents.start(manifest(), deployment=dep)
+        launched.client.health = ScriptedHealth([healthy()] * 5).health  # type: ignore[method-assign]
+
+    def value(dep: str) -> float | None:
+        return metrics.registry.get_sample_value(
+            "aaestro_agent_health", {"agent": "echo", "replica": "0", "deployment": dep}
+        )
+
+    await until(lambda: value("dep-aaaaaaaaaaaa") == 1.0 and value("dep-bbbbbbbbbbbb") == 1.0)
+
+    await agents.stop("echo", deployment="dep-aaaaaaaaaaaa")
+
+    assert value("dep-aaaaaaaaaaaa") is None
+    assert value("dep-bbbbbbbbbbbb") == 1.0
     await agents.stop_all()
 
 

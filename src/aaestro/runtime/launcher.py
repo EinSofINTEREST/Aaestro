@@ -34,10 +34,12 @@ from aaestro.runtime.quota import (
 )
 from aaestro.runtime.spec import (
     ARTIFACT_QUOTA_ENV,
+    DEPLOYMENT_LABEL,
     LOOPBACK,
     artifact_quota_env,
     build_container_spec,
     container_name,
+    legacy_sidecar_name,
 )
 from aaestro.runtime.tokens import TokenIssuer, authenticated_env
 
@@ -1184,7 +1186,51 @@ class AgentLauncher:
                     memory_bytes=max(declared.memory_bytes, held[1]),
                 )
             )
+            # 전환기: 옛 이름 (#476 이전) 사이드카는 새 것이 선 뒤에도 해체까지 돈다 — 같이 센다
+            legacy = await self._legacy_sidecar_held(
+                deployment, agent, server.name, image, declared
+            )
+            if legacy is None:
+                return None
+            total = total.plus(legacy)
         return total
+
+    async def _legacy_sidecar_held(
+        self, deployment: str, agent: str, server: str, image: str, declared: ResourceSpec
+    ) -> ResourceTotals | None:
+        """이 배포의 옛 이름 사이드카 몫 — max(선언, 실제 한도). 없으면 0, 확인하지 못하면 None.
+
+        배포 라벨이 이 배포이거나 없는 것 (라벨 도입 전) 만 이 배포의 것으로 센다 — 라벨 없는 것을
+        두 배포가 함께 세면 과대 계산이다 — 과소 계산 (quota 밖의 실제 자원) 보다 안전한 쪽이다.
+        """
+        try:
+            container_id = await asyncio.to_thread(
+                self.engine.client.find, legacy_sidecar_name(agent, server)
+            )
+            if container_id is None:
+                return ResourceTotals()
+            owner = (await asyncio.to_thread(self.engine.client.labels_of, container_id)).get(
+                DEPLOYMENT_LABEL
+            )
+        except Exception as err:  # noqa: BLE001 — 세지 못한 몫은 붙이지 않는 쪽으로 닫는다
+            log.error(
+                "legacy mcp sidecar not confirmed",
+                deployment_id=deployment,
+                agent=agent,
+                mcp_server=server,
+                image=image,
+                error=type(err).__name__,
+            )
+            return None
+        if owner not in (None, deployment):
+            return ResourceTotals()
+        held = await self._held_by(container_id, agent, image)
+        if held is None:
+            return None
+        return ResourceTotals(
+            cpu_cores=max(declared.cpu_cores, held[0]),
+            memory_bytes=max(declared.memory_bytes, held[1]),
+        )
 
     def replicas_of(self, agent: str, *, deployment: str | None = None) -> list[LaunchedAgent]:
         """이 에이전트의 기동된 레플리카 — (배포, replica) 순서로.
@@ -1217,8 +1263,9 @@ class AgentLauncher:
         상태가 갱신되므로(#213), 감시를 켜지 않았으면 기동된 전부를 후보로
         본다 — 아니면 감시 없는 조립이 통째로 라우팅 불가가 된다.
 
-        ``deployment`` 를 생략하면 그 에이전트를 가진 배포가 하나일 때만 그 배포로 간다 — 여럿이면
-        어느 쪽인지 호출자가 정해야 한다 (임시 규칙 — 선택자와 run 별 라우팅은 #476 4단계).
+        ``deployment`` 를 생략하면 그 에이전트의 정지되지 않은 레플리카를 가진 배포가 하나일 때만 그
+        배포로 간다 — 여럿이면 어느 쪽인지 호출자가 정해야 한다. run 의 노드 태스크는 run 기록의
+        배포를, direct 요청은 ``?deployment=`` 선택자를 넘긴다 (#476).
 
         Raises:
             AaestroError: RUNTIME/``RT_009`` if the agent has no launched replica.
@@ -1252,10 +1299,19 @@ class AgentLauncher:
         return replicas[cursor % len(replicas)].client
 
     def _single_deployment(self, agent: str, deployment: str | None) -> str | None:
-        """이름만 아는 호출자의 배포 — 하나면 그것, 없으면 None, 여럿이면 RT_010."""
+        """이름만 아는 호출자의 배포 — 하나면 그것, 없으면 None, 여럿이면 RT_010.
+
+        제거에 실패해 STOPPED 로 남은 레플리카만 가진 배포는 세지 않는다 — 요청을 받을 수 없다.
+        """
         if deployment is not None:
             return deployment
-        found = self.deployments_of(agent)
+        found = sorted(
+            {
+                r.deployment
+                for r in self.replicas_of(agent)
+                if r.lifecycle.state is not AgentState.STOPPED
+            }
+        )
         if len(found) > 1:
             raise AaestroError(
                 category=ErrorCategory.RUNTIME,
@@ -1324,11 +1380,13 @@ class AgentLauncher:
                     # 레플리카가 실제로 없어질 때만 지운다 — Failed · 교체 중에는 0 이 남아야
                     # AgentDown 이 이어진다 (_unwatch 는 그 경로에서도 불린다)
                     with contextlib.suppress(KeyError):
-                        gauge.remove(agent, str(launched.replica))
+                        gauge.remove(agent, str(launched.replica), deployment)
                 else:
                     # 제거 실패 — 감시가 멈춰 값이 갱신되지 않으니 0 으로 고정한다.
                     # 1 이 남으면 지워지지 않은 컨테이너가 healthy 로 보인다
-                    gauge.labels(agent=agent, replica=str(launched.replica)).set(0)
+                    gauge.labels(
+                        agent=agent, replica=str(launched.replica), deployment=deployment
+                    ).set(0)
             if launched.stopped and launched.a2a_port is not None:
                 # 끊긴 교체 기동을 엔진이 아직 정리 중이면 그 컨테이너가 포트를 쥘 수 있다 — 판정은
                 # 한 곳에서 하고, 정리가 끝날 때 다시 본다 (#686)
@@ -1363,7 +1421,7 @@ class AgentLauncher:
         if self.metrics is not None:
             # 감시가 멈춰 값이 갱신되지 않으니 0 으로 고정한다 — 1 이 남으면 healthy 로 보인다
             self.metrics.gauge("aaestro_agent_health").labels(
-                agent=agent, replica=str(replica)
+                agent=agent, replica=str(replica), deployment=deployment
             ).set(0)
 
     async def _quiesce(self, launched: LaunchedAgent) -> LaunchedAgent:

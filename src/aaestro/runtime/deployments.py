@@ -208,6 +208,14 @@ class DeploymentStore(Protocol):
     def get(self, deployment_id: str) -> DeploymentRecord | None: ...
     def list(self) -> Sequence[DeploymentRecord]: ...
 
+    def create(self, record: DeploymentRecord) -> bool:
+        """Record a new deployment only if its id is free — True when written.
+
+        확인과 쓰기가 한 연산이라 프로세스 사이에도 원자적이다 (#794). 같은 배포 id 의 기존 기록을
+        덮지 않는다 — 이름 점유는 없다 (#476), 배포 id 단위다.
+        """
+        ...
+
 
 def _storage_error(message: str, err: sqlite3.Error | None = None, **details: str) -> AaestroError:
     # 잠금류만 일시 장애 — 없는 테이블 · 손상은 다시 걸어도 같다
@@ -235,6 +243,13 @@ class InMemoryDeploymentStore:
 
     def get(self, deployment_id: str) -> DeploymentRecord | None:
         return self._records.get(deployment_id)
+
+    def create(self, record: DeploymentRecord) -> bool:
+        """한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
+        if record.deployment_id in self._records:
+            return False
+        self.upsert(record)
+        return True
 
     def list(self) -> Sequence[DeploymentRecord]:
         return sorted(self._records.values(), key=lambda r: r.updated_at)
@@ -305,6 +320,17 @@ class SqliteDeploymentStore:
                 "deployment could not be stored", err, deployment_id=record.deployment_id
             ) from err
 
+    def create(self, record: DeploymentRecord) -> bool:
+        """``ON CONFLICT DO NOTHING`` 한 문장 — 자동 커밋 모드라 트랜잭션이 열린 채 남지 않는다."""
+        try:
+            with self._lock:
+                cursor = _insert(self._connect(), record, "ON CONFLICT(deployment_id) DO NOTHING")
+        except sqlite3.Error as err:
+            raise _storage_error(
+                "deployment could not be stored", err, deployment_id=record.deployment_id
+            ) from err
+        return cursor.rowcount == 1
+
     def get(self, deployment_id: str) -> DeploymentRecord | None:
         try:
             with self._lock:
@@ -344,13 +370,20 @@ class SqliteDeploymentStore:
 
 
 def _write(conn: sqlite3.Connection, record: DeploymentRecord) -> None:
-    conn.execute(
-        "INSERT INTO deployments VALUES (?,?,?,?,?,?,?,?,?,?) "
+    _insert(
+        conn,
+        record,
         "ON CONFLICT(deployment_id) DO UPDATE SET "
         "graph=excluded.graph, version=excluded.version, status=excluded.status, "
         "agents=excluded.agents, error=excluded.error, updated_at=excluded.updated_at, "
         "a2a_secret=excluded.a2a_secret, declared=excluded.declared, "
         "model_overrides=excluded.model_overrides",
+    )
+
+
+def _insert(conn: sqlite3.Connection, record: DeploymentRecord, on_conflict: str) -> sqlite3.Cursor:
+    return conn.execute(
+        f"INSERT INTO deployments VALUES (?,?,?,?,?,?,?,?,?,?) {on_conflict}",  # noqa: S608 — 고정 절만
         (
             record.deployment_id,
             record.graph,
@@ -719,8 +752,16 @@ class DeploymentManager:
                 for node_id, o in overrides.items()
             },
         )
-        # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476)
-        self.store.upsert(record)
+        # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
+        # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794)
+        if not self.store.create(record):
+            raise AaestroError(
+                category=ErrorCategory.STORAGE,
+                code=ErrorCode.STOR_003,
+                message="deployment id already recorded",
+                retryable=True,  # 다시 보내면 새 id 를 받는다
+                details={"deployment_id": record.deployment_id},
+            )
         return await self._start(record, topology, manifests)
 
     async def _start(
@@ -855,7 +896,7 @@ class DeploymentManager:
                 except Exception as err:
                     failures.append(err)
                     broken.add(name)
-                    log.error("agent stop failed", agent=name, exc_info=err)
+                    self._bind_log(record).error("agent stop failed", agent=name, exc_info=err)
         finally:
             # 에이전트 정지가 실패해도 사이드카는 치운다 — 03 Placement 1, lifecycle 을 함께한다
             # 지우지 못한 사이드카는 다음 배포가 갈아 끼우지 않는다 (이름이 배포마다 다르다) — LOST
@@ -905,7 +946,12 @@ class DeploymentManager:
         try:
             found = await asyncio.to_thread(engine.client.labeled, {AGENT_LABEL: agent})
         except Exception as err:  # noqa: BLE001 — 찾지 못해도 해체는 끝까지 간다; 로그로 드러낸다
-            log.warning("orphan containers could not be listed", agent=agent, exc_info=err)
+            log.warning(
+                "orphan containers could not be listed",
+                deployment_id=deployment_id,
+                agent=agent,
+                exc_info=err,
+            )
             return True  # 남았을 수 있다 — 라벨을 읽지 못한 것과 같이 LOST 로 남긴다
         unread = False
         for container_id in found:
@@ -1017,6 +1063,7 @@ class DeploymentManager:
         except Exception as err:  # noqa: BLE001 — 가르지 못하면 지우지 않는다; 로그로 드러낸다
             log.warning(
                 "container labels could not be read; left for the next teardown",
+                deployment_id=deployment_id,
                 agent=agent,
                 container_id=container_id[:12],
                 image="unknown",
@@ -1297,7 +1344,12 @@ class DeploymentManager:
                     args["manifest"], args["secrets"], deployment=args["deployment"], reuse=True
                 )
             except AaestroError as err:
-                log.error("mcp sidecars could not be restored", agent=name, error_code=err.code)
+                log.error(
+                    "mcp sidecars could not be restored",
+                    deployment_id=args["deployment"],
+                    agent=name,
+                    error_code=err.code,
+                )
                 unready.append(name)
         return unready
 
@@ -1503,6 +1555,7 @@ class DeploymentManager:
                         # 재시작한 control plane). opt-in 을 넘기지 않으므로 agentd 가 거절한다
                         log.warning(
                             "a2a token mode is not allowed — the agent will refuse to start",
+                            deployment_id=deployment_id,
                             graph=topology.metadata.name,
                             agent=manifest.name,
                             setting=ALLOW_TOKEN_MODE_ENV,
@@ -1571,11 +1624,18 @@ class DeploymentManager:
         """
         if self.access is None:
             return {}
+        # READY 배포의 것이면 어느 배포든 된다 — 권한 에이전트는 배포가 아니라 설정이 정한다 (#476).
+        # 해체 중 · 실패한 배포와 제거에 실패해 Stopped 로 남은 레플리카의 포트는 닿지 않는다
+        ready = {r.deployment_id for r in self.store.list() if r.status == DeploymentStatus.READY}
         found: dict[str, str] = {}
         for steward in sorted(self.access.stewards):
-            # 어느 배포의 것이든 된다 — 권한 에이전트는 배포가 아니라 설정이 정한다 (#476)
-            for launched in self.launcher.replicas_of(steward):
-                if launched.replica == 0 and launched.a2a_port is not None:
+            for launched in self.launcher.replicas_of(steward):  # (배포, replica) 순 — 결정적
+                if (
+                    launched.replica == 0
+                    and launched.a2a_port is not None
+                    and launched.deployment in ready
+                    and launched.lifecycle.state is not AgentState.STOPPED
+                ):
                     name = container_name(launched.deployment, steward, 0)
                     found[steward] = f"{name}:{launched.a2a_port}"
                     break
@@ -1855,6 +1915,7 @@ class DeploymentManager:
             except Exception as err:  # noqa: BLE001 — 되감기 중 하나가 실패해도 나머지를 계속 정리한다
                 log.error(
                     "rollback could not stop an agent",
+                    deployment_id=agent.deployment,
                     agent=agent.agent,
                     container_id=agent.handle.short_id,
                     image=agent.handle.image,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -2153,6 +2154,71 @@ async def test_the_sqlite_store_keeps_the_a2a_secret(tmp_path, workspace, docker
     assert reopened.get(record.deployment_id).a2a_secret == record.a2a_secret
 
 
+# --- 배포 id 단위의 원자적 생성 (#794 · #476) ------------------------------------------
+
+
+def _record(deployment_id: str, graph: str) -> DeploymentRecord:
+    return DeploymentRecord(
+        deployment_id=deployment_id, graph=graph, version="0.1.0", status="starting"
+    )
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_create_does_not_overwrite_a_recorded_deployment_id(tmp_path, kind):
+    store = (
+        InMemoryDeploymentStore() if kind == "memory" else SqliteDeploymentStore(tmp_path / "d.db")
+    )
+
+    assert store.create(_record("dep-000000000001", "first")) is True
+    assert store.create(_record("dep-000000000001", "second")) is False
+
+    assert store.get("dep-000000000001").graph == "first"
+
+
+def test_create_across_two_sqlite_stores_lets_only_one_win(tmp_path):
+    """두 프로세스 (같은 파일의 두 연결) 가 같은 id 를 동시에 만들어도 하나만 기록된다."""
+    import threading
+
+    stores = [SqliteDeploymentStore(tmp_path / "d.db") for _ in range(2)]
+    for store in stores:
+        store.list()  # 스키마 생성을 경주 밖으로 뺀다
+    barrier = threading.Barrier(len(stores))
+    won: list[bool] = []
+
+    def create(store: SqliteDeploymentStore, graph: str) -> None:
+        barrier.wait()
+        won.append(store.create(_record("dep-000000000001", graph)))
+
+    threads = [
+        threading.Thread(target=create, args=(store, f"g{i}")) for i, store in enumerate(stores)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert sorted(won) == [False, True]
+    assert stores[1].get("dep-000000000001").graph in {"g0", "g1"}
+    assert len(stores[0].list()) == 1
+
+
+async def test_deploy_refuses_a_colliding_deployment_id(manager, monkeypatch):
+    """발급한 id 가 이미 기록돼 있으면 덮지 않고 retryable 로 거절한다 — 다시 보내면 새 id 다."""
+    import uuid
+
+    fixed = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    monkeypatch.setattr("aaestro.runtime.deployments.uuid.uuid4", lambda: fixed)
+    first = await manager.deploy("two")
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("two")
+
+    assert caught.value.code == ErrorCode.STOR_003
+    assert caught.value.retryable is True
+    assert manager.store.get(first.deployment_id) == first
+    await manager.launcher.stop_all()
+
+
 # --- 재시작이 바꾼 컨테이너를 기록이 따라간다 (#243) ----------------------------------
 
 
@@ -2838,6 +2904,39 @@ async def test_a_running_permission_agent_becomes_a_peer_of_every_later_deployme
     assert "permission-agent>permission-agent" not in steward_env.get(A2A_EDGES_ENV, ""), (
         "자기 자신을 peer 로"
     )
+    await manager.launcher.stop_all()
+
+
+@pytest.mark.parametrize("how", ["stopped_replica", "unready_deployment"])
+async def test_a_stopped_or_unready_permission_agent_is_not_wired(workspace, docker, healthy, how):
+    """제거에 실패해 Stopped 로 남은 레플리카 · READY 가 아닌 배포의 권한 에이전트 포트는 닿지
+    않는다 — READY 배포의 정지되지 않은 레플리카만 peer 가 된다 (#476)."""
+    wired_workspace(workspace)
+    steward_doc = agent_doc("permission-agent")
+    steward_doc["spec"]["a2a"] = {"enabled": True}
+    write(workspace / "agents" / "permission-agent" / "manifest.yaml", steward_doc)
+    write(workspace / "graphs" / "permissions.yaml", graph_doc("permissions", ["permission-agent"]))
+    manager = wired_manager(workspace, docker)
+    registry = with_access(manager)
+    registry.stewards = frozenset({"permission-agent"})
+    manager.access_url = "http://control-plane:8700"
+
+    first = await manager.deploy("permissions")
+    second = await manager.deploy("permissions")
+    # 배포 id 순으로 앞선 쪽을 막아야 "첫 것을 고른다" 와 갈린다
+    blocked, live = sorted([first, second], key=lambda r: r.deployment_id)
+    if how == "stopped_replica":
+        await manager.launcher.release(
+            "permission-agent", deployment=blocked.deployment_id, replica=0
+        )
+    else:
+        manager.store.upsert(dataclasses.replace(blocked, status=DeploymentStatus.LOST))
+
+    peers = manager._running_stewards()
+
+    port = manager.launcher.launched[live.deployment_id, "permission-agent", 0].a2a_port
+    steward = container_name(live.deployment_id, "permission-agent", 0)
+    assert peers == {"permission-agent": f"{steward}:{port}"}
     await manager.launcher.stop_all()
 
 

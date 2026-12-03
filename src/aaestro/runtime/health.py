@@ -157,7 +157,7 @@ class HealthMonitor:
         )
         if self.metrics is not None:
             self.metrics.gauge("aaestro_agent_health").labels(
-                agent=self.agent, replica=str(self.replica)
+                agent=self.agent, replica=str(self.replica), deployment=self.deployment_id
             ).set(1 if healthy else 0)
         return state
 

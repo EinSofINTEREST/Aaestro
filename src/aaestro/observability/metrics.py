@@ -135,7 +135,7 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
     MetricSpec(
         "aaestro_agent_health",
         "gauge",
-        ("agent", "replica"),
+        ("agent", "replica", "deployment"),
         "Agent health: 1 healthy, 0 unhealthy",
     ),
     # Orchestrator

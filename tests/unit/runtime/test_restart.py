@@ -980,7 +980,8 @@ async def test_stop_restart_scheduled_while_stopping_another_replica_leaves_no_o
 def health_value(metrics: Metrics, replica: str) -> float | None:
     # labels() 는 없는 시계열을 만들어 버리므로 registry 를 직접 읽는다
     return metrics.registry.get_sample_value(
-        "aaestro_agent_health", {"agent": "echo", "replica": replica}
+        "aaestro_agent_health",
+        {"agent": "echo", "replica": replica, "deployment": TEST_DEPLOYMENT},
     )
 
 

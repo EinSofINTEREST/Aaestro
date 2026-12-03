@@ -155,6 +155,30 @@ async def test_launching_the_same_replica_twice_is_rejected():
     assert len(client.created) == 1
 
 
+async def test_route_without_a_selector_skips_a_deployment_with_only_stopped_replicas():
+    """제거에 실패해 STOPPED 로 남은 레플리카만 가진 배포는 후보가 아니다 — 받을 수 있는 배포가
+    하나면 선택자 없이 그리로 간다 (#476)."""
+    agents = launcher(FakeDockerClient())
+    await agents.start(manifest(), deployment="dep-aaaaaaaaaaaa")
+    live = await agents.start(manifest(), deployment="dep-bbbbbbbbbbbb")
+    await agents.release("echo", deployment="dep-aaaaaaaaaaaa", replica=0)
+
+    assert agents.route("echo") is live.client
+    await agents.stop_all()
+
+
+async def test_route_without_a_selector_refuses_two_live_deployments():
+    agents = launcher(FakeDockerClient())
+    await agents.start(manifest(), deployment="dep-aaaaaaaaaaaa")
+    await agents.start(manifest(), deployment="dep-bbbbbbbbbbbb")
+
+    with pytest.raises(AaestroError) as caught:
+        agents.route("echo")
+
+    assert caught.value.code == ErrorCode.RT_010
+    await agents.stop_all()
+
+
 async def test_failed_stop_keeps_the_handle_for_retry():
     """유일한 재시도 수단을 먼저 버리면 미아 컨테이너를 정리할 방법이 없다.
 
@@ -887,6 +911,47 @@ async def test_adopt_counts_a_sidecar_as_the_larger_of_declared_and_held():
     held = agents.sidecars_held[TEST_DEPLOYMENT, "echo"]
     assert held.cpu_cores == 1.0
     assert held.memory_bytes == 64 * 1024**2
+
+
+@pytest.mark.parametrize(
+    ("owner", "expected_cpu"),
+    [(TEST_DEPLOYMENT, 2.0), (None, 2.0), ("dep-someone-else", 1.0)],
+    ids=["mine", "unlabeled", "another-deployment"],
+)
+async def test_adopt_counts_a_live_legacy_sidecar_too(owner, expected_cpu):
+    """옛 이름 (#476 이전) 사이드카는 새 이름의 것이 선 뒤에도 해체까지 돈다 — 두 벌을 센다.
+
+    다른 배포 라벨의 옛 사이드카는 이 배포의 몫이 아니다.
+    """
+    from aaestro.runtime.sidecars import McpSidecars
+
+    client = FakeDockerClient()
+    agents = launcher(client)
+    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT)
+    labels = {"aaestro.agent": "echo", "aaestro.role": "mcp-sidecar"}
+    if owner is not None:
+        labels["aaestro.deployment"] = owner
+    client.create(
+        name="aaestro-echo--mcp-search", labels=labels, nano_cpus=1_000_000_000, mem_limit=1024
+    )
+
+    assert await adopt_first(client, agents, with_sidecar_cpu("0.25")) is True
+    assert agents.sidecars_held[TEST_DEPLOYMENT, "echo"].cpu_cores == expected_cpu
+
+
+async def test_adopt_refuses_when_a_legacy_sidecar_limits_cannot_be_read():
+    """옛 사이드카의 한도를 확인하지 못하면 붙이지 않는다 — 세지 못한 몫이 quota 밖에 남는다."""
+    from aaestro.runtime.sidecars import McpSidecars
+
+    client = FakeDockerClient()
+    agents = launcher(client)
+    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT)
+    legacy = client.create(
+        name="aaestro-echo--mcp-search", labels={"aaestro.deployment": TEST_DEPLOYMENT}
+    )
+    client.hardening_by_id[legacy] = {"NanoCpus": None, "Memory": None}
+
+    assert await adopt_first(client, agents, with_sidecar_cpu("0.25")) is False
 
 
 async def test_adopt_refuses_when_a_declared_sidecar_is_missing():

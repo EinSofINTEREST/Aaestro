@@ -429,7 +429,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `duration_ms`   | int    | 경과 시간 (밀리초) |
 | `delay_ms`      | int    | 재시도 backoff 대기 (밀리초) |
 | `attempt`       | int    | 현재 시도 횟수 (1-based) |
-| `replica`       | int    | 레플리카 번호 (`aaestro_agent_health` 의 라벨) |
+| `replica`       | int    | 레플리카 번호 (`aaestro_agent_health` 의 라벨 — 레플리카 번호는 배포마다 0 부터라 그 게이지는 배포 id 라벨 `deployment` 도 싣는다) |
 | `max_attempts`  | int    | 최대 시도 횟수 |
 | `input_tokens`  | int    | 입력 토큰 수 |
 | `output_tokens` | int    | 출력 토큰 수 |
@@ -544,7 +544,7 @@ aaestro_a2a_refusals_total{callee, reason}                # 피호출자가 거�
 # Runtime metrics
 aaestro_containers_running{agent}                        # Gauge
 aaestro_container_restarts_total{agent, reason}         # reason: unhealthy|failed|gave_up|permanent — permanent 는 재시도 불가 기동 실패 (바로 Failed)
-aaestro_agent_health{agent, replica}                    # Gauge: 1 healthy / 0 unhealthy — 레플리카별 시계열, 정지하면 지운다
+aaestro_agent_health{agent, replica, deployment}        # Gauge: 1 healthy / 0 unhealthy — 레플리카별 시계열, 정지하면 지운다. deployment 는 배포 id — 한 에이전트를 여러 배포가 띄워도 배포마다 따로다 (#476)
 
 # Orchestrator metrics
 aaestro_runs_active{graph, mode}                         # Gauge — mode: mission|service
@@ -628,7 +628,7 @@ groups:
         for: 3m
         labels: {severity: critical}
         annotations:
-          summary: "Agent {{ $labels.agent }} replica {{ $labels.replica }} unhealthy for 3m"
+          summary: "Agent {{ $labels.agent }} replica {{ $labels.replica }} of deployment {{ $labels.deployment }} unhealthy for 3m"
 
       - alert: ContainerRestartLoop
         expr: increase(aaestro_container_restarts_total[10m]) > 5
