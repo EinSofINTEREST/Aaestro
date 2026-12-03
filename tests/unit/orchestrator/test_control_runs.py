@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+import contextlib
+
 import httpx
 import pytest
+from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.run import RunStatus
+from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
-from aaestro.orchestrator.submit import RunResult
+from aaestro.orchestrator.submit import RunResult, RunSubmitter
 
 
 class FakeRuns:
@@ -45,6 +49,9 @@ class FakeRuns:
 
     def result_of(self, run_id):
         return self.results.get(run_id)
+
+    async def open(self) -> None:
+        pass
 
     async def close(self) -> None:
         self.closed = True
@@ -140,6 +147,64 @@ async def test_shutdown_closes_the_run_service(store, runs):
         pass
 
     assert runs.closed
+
+
+def _served_runs(store, checkpointer) -> RunService:
+    return RunService(
+        catalog=None,  # type: ignore[arg-type]
+        deployments=None,  # type: ignore[arg-type]
+        submitter=RunSubmitter(runtime=object()),  # type: ignore[arg-type]
+        store=store,
+        checkpointer=checkpointer,
+    )
+
+
+async def test_the_lifespan_opens_the_checkpointer_and_closes_it_after_the_runs(store):
+    """커넥션은 연 이벤트 루프에 묶인다 — 서버의 lifespan 이 열고, 드라이버가 멈춘 뒤 닫는다."""
+    events: list[str] = []
+    saver = MemorySaver()
+
+    @contextlib.asynccontextmanager
+    async def checkpointer():
+        events.append("open")
+        yield saver
+        events.append("close")
+
+    runs = _served_runs(store, checkpointer())
+    app = create_app(store, runs=runs)
+
+    async with app.router.lifespan_context(app):
+        assert runs.submitter.checkpointer is saver, (
+            "lifespan 이 열지 않으면 run 이 저장되지 않는다"
+        )
+        assert events == ["open"]
+
+    assert events == ["open", "close"]
+
+
+async def test_an_unreachable_checkpointer_fails_the_startup_with_one_line(store):
+    """첫 run 이 아니라 기동이 실패한다 — 저장소 없이 run 을 받으면 재개를 약속할 수 없다."""
+    from structlog.testing import capture_logs
+
+    @contextlib.asynccontextmanager
+    async def checkpointer():
+        raise AaestroError(
+            category=ErrorCategory.STORAGE,
+            code=ErrorCode.STOR_002,
+            message="checkpoint store unavailable",
+        )
+        yield  # pragma: no cover
+
+    runs = _served_runs(store, checkpointer())
+    app = create_app(store, runs=runs)
+
+    with capture_logs() as logs, pytest.raises(SystemExit):
+        async with app.router.lifespan_context(app):
+            pass  # pragma: no cover
+
+    assert [(e["log_level"], e["error_code"]) for e in logs if "error_code" in e] == [
+        ("critical", ErrorCode.STOR_002)
+    ]
 
 
 async def test_resuming_a_run_that_is_not_halted_is_409(api, store):

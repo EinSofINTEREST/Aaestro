@@ -3,51 +3,194 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 
 import pytest
 from langgraph.checkpoint.base import empty_checkpoint
 from langgraph.checkpoint.memory import MemorySaver
 
-from aaestro.core.errors import AaestroError, ErrorCategory
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.checkpoint import (
     DEFAULT_CHECKPOINTER,
     CheckpointerKind,
-    build_checkpointer,
     instrument_checkpointer,
+    open_checkpointer,
 )
 
+SECRET_URL = "postgresql://aaestro:s3cret-pw@db.internal:5432/runs"
 
-def test_default_is_in_memory():
+
+async def _opened(kind=DEFAULT_CHECKPOINTER, **kwargs):
+    async with open_checkpointer(kind, **kwargs) as saver:
+        return saver
+
+
+async def test_default_is_in_memory():
     assert DEFAULT_CHECKPOINTER is CheckpointerKind.MEMORY
-    assert isinstance(build_checkpointer(), MemorySaver)
+    assert isinstance(await _opened(), MemorySaver)
 
 
-def test_default_keyword_resolves_to_framework_default():
+async def test_default_keyword_resolves_to_framework_default():
     """토폴로지의 checkpointer: default 는 프레임워크 기본값으로 해석된다."""
-    assert isinstance(build_checkpointer("default"), MemorySaver)
+    assert isinstance(await _opened("default"), MemorySaver)
 
 
-def test_memory_kind_builds_saver():
-    assert isinstance(build_checkpointer(CheckpointerKind.MEMORY), MemorySaver)
+async def test_memory_kind_opens_a_saver():
+    assert isinstance(await _opened(CheckpointerKind.MEMORY), MemorySaver)
 
 
 @pytest.mark.parametrize("kind", [CheckpointerKind.REDIS, CheckpointerKind.POSTGRES])
-def test_external_backend_requires_url(kind):
+async def test_external_backend_requires_url(kind):
     with pytest.raises(AaestroError) as exc_info:
-        build_checkpointer(kind)
+        await _opened(kind)
 
     assert exc_info.value.code == "CFG_001"
     assert exc_info.value.category is ErrorCategory.CONFIG
     assert "connection url" in exc_info.value.message
 
 
-def test_unknown_backend_is_rejected_with_cfg_001():
+async def test_unknown_backend_is_rejected_with_cfg_001():
     """설정 오류는 비구조화 ValueError 가 아니라 CFG_001 로 보고돼야 한다."""
     with pytest.raises(AaestroError) as exc_info:
-        build_checkpointer("cassandra")
+        await _opened("cassandra")
 
     assert exc_info.value.code == "CFG_001"
     assert exc_info.value.category is ErrorCategory.CONFIG
+
+
+class FakeSaver(MemorySaver):
+    """라이브러리 saver 대역 — ``from_conn_string`` 컨텍스트의 진입 · 종료와 setup 을 기록한다."""
+
+    def __init__(self, events: list[str], *, setup_error: Exception | None = None) -> None:
+        super().__init__()
+        self.events = events
+        self.setup_error = setup_error
+
+    async def setup(self) -> None:
+        self.events.append("setup")
+        if self.setup_error is not None:
+            raise self.setup_error
+
+
+def _factory(events: list[str], *, enter_error: Exception | None = None, **kwargs):
+    @contextlib.asynccontextmanager
+    async def from_conn_string(url):
+        events.append(f"enter {url}")
+        if enter_error is not None:
+            raise enter_error
+        try:
+            yield FakeSaver(events, **kwargs)
+        finally:
+            events.append("exit")
+
+    return from_conn_string
+
+
+@pytest.fixture
+def postgres(monkeypatch):
+    from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+    def install(events, **kwargs):
+        monkeypatch.setattr(AsyncPostgresSaver, "from_conn_string", _factory(events, **kwargs))
+
+    return install
+
+
+@pytest.fixture
+def redis(monkeypatch):
+    from langgraph.checkpoint.redis.aio import AsyncRedisSaver
+
+    def install(events, **kwargs):
+        monkeypatch.setattr(AsyncRedisSaver, "from_conn_string", _factory(events, **kwargs))
+
+    return install
+
+
+async def test_postgres_opens_through_the_library_context_and_prepares_the_schema(postgres):
+    events: list[str] = []
+    postgres(events)
+
+    async with open_checkpointer("postgres", url=SECRET_URL) as saver:
+        assert events == [f"enter {SECRET_URL}", "setup"]
+        assert isinstance(saver, FakeSaver)
+
+    assert events[-1] == "exit", "블록을 나가면 연 커넥션을 닫아야 한다"
+
+
+async def test_redis_relies_on_the_library_context_to_prepare(redis):
+    """redis 의 컨텍스트 진입이 인덱스를 준비한다 — setup 을 따로 부르지 않는다."""
+    events: list[str] = []
+    redis(events)
+
+    async with open_checkpointer("redis", url="redis://r:6379"):
+        assert events == ["enter redis://r:6379"]
+
+    assert events[-1] == "exit"
+
+
+async def test_an_error_inside_the_block_still_closes_and_is_not_converted(postgres):
+    """블록 안의 실패는 저장소 연결 실패가 아니다 — 그대로 올라가고 커넥션은 닫힌다."""
+    events: list[str] = []
+    postgres(events)
+
+    with pytest.raises(LookupError):
+        async with open_checkpointer("postgres", url=SECRET_URL):
+            raise LookupError("run failed")
+
+    assert events[-1] == "exit"
+
+
+@pytest.mark.parametrize("backend", ["postgres", "redis"])
+async def test_an_unreachable_store_is_stor_002_without_the_url(backend, request):
+    """에러 자신 (메시지 · details) 에는 URL 이 없고, 진단을 위해 원인은 잇는다 (05)."""
+    cause = OSError("connection refused")
+    request.getfixturevalue(backend)([], enter_error=cause)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await _opened(backend, url=SECRET_URL)
+
+    error = exc_info.value
+    assert (error.category, error.code, error.retryable) == (
+        ErrorCategory.STORAGE,
+        ErrorCode.STOR_002,
+        True,
+    )
+    assert error.details == {"checkpointer": backend, "cause": "OSError"}
+    assert error.__cause__ is cause
+    assert "s3cret-pw" not in f"{error} {error.details}"
+
+
+async def test_a_failed_setup_closes_the_connection_and_is_stor_002(postgres):
+    """setup 이 실패하면 이미 연 커넥션은 주인을 잃는다 — 재시도마다 쌓여 상한에 먼저 닿는다."""
+    events: list[str] = []
+    cause = RuntimeError("schema creation failed")
+    postgres(events, setup_error=cause)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await _opened("postgres", url=SECRET_URL)
+
+    assert exc_info.value.code == ErrorCode.STOR_002
+    assert exc_info.value.__cause__ is cause
+    assert events == [f"enter {SECRET_URL}", "setup", "exit"]
+
+
+async def test_cancellation_while_opening_is_not_converted(postgres):
+    postgres([], enter_error=asyncio.CancelledError())
+
+    with pytest.raises(asyncio.CancelledError):
+        await _opened("postgres", url=SECRET_URL)
+
+
+async def test_a_missing_driver_is_cfg_001(monkeypatch):
+    """선택 의존성이 없으면 저장소 장애가 아니라 설정 오류다."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "langgraph.checkpoint.postgres.aio", None)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await _opened("postgres", url=SECRET_URL)
+
+    assert exc_info.value.code == ErrorCode.CFG_001
 
 
 class RaisingSaver(MemorySaver):

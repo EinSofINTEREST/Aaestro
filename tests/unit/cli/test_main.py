@@ -474,27 +474,46 @@ def test_run_without_agent_addresses_fails_at_the_node(workspace, capsys):
     assert "failed" in capsys.readouterr().out
 
 
-def test_run_closes_the_checkpointer_it_opened(workspace, monkeypatch):
-    """여는 쪽이 닫는다 — 프로세스 종료에 기대면 소유자가 코드에 드러나지 않는다.
+@pytest.mark.parametrize("service", [False, True])
+def test_run_opens_and_closes_the_checkpointer_inside_the_event_loop(
+    workspace, monkeypatch, service
+):
+    """여는 쪽이 닫는다 — 커넥션은 연 루프에 묶이므로 ``asyncio.run`` 안에서 열고 닫는다.
 
-    상주 실행(service)에서는 그 기대 자체가 성립하지 않는다.
+    상주 실행(service)에서는 프로세스 종료에 기댈 수 없다.
     """
-    import aaestro.orchestrator.checkpoint as checkpoint_module
+    import asyncio
+    import contextlib
 
-    closed: list[object] = []
-    real = checkpoint_module.close_checkpointer
+    import aaestro.cli.main as cli_main
 
-    async def recording(checkpointer):
-        closed.append(checkpointer)
-        await real(checkpointer)
+    real = cli_main.checkpointer_for
+    events: list[str] = []
 
-    monkeypatch.setattr(checkpoint_module, "close_checkpointer", recording)
+    def recording(args):
+        @contextlib.asynccontextmanager
+        async def opened():
+            asyncio.get_running_loop()  # 루프 밖에서 열면 여기서 RuntimeError
+            events.append("open")
+            try:
+                async with real(args) as saver:
+                    yield saver
+            finally:
+                events.append("close")
+
+        return opened()
+
+    monkeypatch.setattr(cli_main, "checkpointer_for", recording)
     graph = str(workspace / "graphs" / "solo-graph.yaml")
+    argv = ["--root", str(workspace), "run", graph, "--input", '{"query": "q"}']
+    if service:
+        argv += ["--service", "--iterations", "1"]
 
-    # 노드는 에이전트 주소가 없어 실패하지만, 정리는 그와 무관하게 일어나야 한다
-    run_cli(["--root", str(workspace), "run", graph, "--input", '{"query": "q"}'])
+    # 노드는 에이전트 주소가 없어 (service 는 그래프 모드가 맞지 않아) 실패하지만,
+    # 정리는 그와 무관하게 일어나야 한다
+    run_cli(argv)
 
-    assert closed, "checkpointer 를 만든 곳이 닫지 않으면 커넥션이 샌다"
+    assert events == ["open", "close"], "checkpointer 를 연 곳이 닫지 않으면 커넥션이 샌다"
 
 
 @pytest.mark.parametrize("run_id", ["run\nx", "", "a" * 129, " run-1"])

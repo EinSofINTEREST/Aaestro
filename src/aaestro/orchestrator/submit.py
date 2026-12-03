@@ -138,8 +138,13 @@ class RunSubmitter:
         if self.metrics is not None:
             self.manager.use_metrics(self.metrics)
         if self.checkpointer is not None:
-            # 컴파일 전에 — 실패는 metrics 와 무관하게 STOR_* 가 되고, 집계는 registry 가 있을 때만
-            instrument_checkpointer(self.checkpointer, self.metrics)
+            self.use_checkpointer(self.checkpointer)
+
+    def use_checkpointer(self, checkpointer: BaseCheckpointSaver[Any]) -> None:
+        """Attach the saver runs persist to — 상주 프로세스는 lifespan 안에서 연 뒤 붙인다."""
+        # 컴파일 전에 — 실패는 metrics 와 무관하게 STOR_* 가 되고, 집계는 registry 가 있을 때만
+        instrument_checkpointer(checkpointer, self.metrics)
+        self.checkpointer = checkpointer
 
     # 구동 중인 service 루프 — fire-and-forget 을 막기 위해 소유자를 명시한다 (07 Async 5)
     services: dict[str, asyncio.Task[RunHandle]] = field(default_factory=dict)
