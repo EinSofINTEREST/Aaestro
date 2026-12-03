@@ -55,11 +55,15 @@ DOCKER_DIR := deployments/docker
 IMAGE_TAG ?= 0.1.0
 
 # compose 파일들이 `FROM` 으로 확장하는 바탕 — compose 는 이것을 빌드하지 않는다.
-# 스택을 올리는 타깃은 전부 이것을 선행해야 한다 (#222)
-build-base: ## agent-base 이미지 빌드
-	docker build -t aaestro/agent-base:$(IMAGE_TAG) -f $(DOCKER_DIR)/agent-base.Dockerfile .
+# 스택을 올리는 타깃은 전부 이것을 선행해야 한다 (#222). runtime-common 이 먼저다 —
+# agent-base · egress-proxy · memory-service 가 모두 그 위에서 extras 만 더한다 (#433)
+build-base: ## runtime-common + agent-base 이미지 빌드
+	docker build -t aaestro/runtime-common:$(IMAGE_TAG) -f $(DOCKER_DIR)/runtime-common.Dockerfile .
+	docker build -t aaestro/agent-base:$(IMAGE_TAG) \
+		--build-arg BASE_TAG=$(IMAGE_TAG) \
+		-f $(DOCKER_DIR)/agent-base.Dockerfile .
 
-build: build-base ## 에이전트 base image + 테스트 echo image 빌드
+build: build-base ## runtime-common · 에이전트 base image + 테스트 echo image 빌드
 	docker build -t aaestro/agent-echo:$(IMAGE_TAG) \
 		--build-arg BASE_TAG=$(IMAGE_TAG) \
 		-f $(DOCKER_DIR)/agent-echo.Dockerfile .

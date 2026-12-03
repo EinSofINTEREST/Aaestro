@@ -13,6 +13,7 @@ import tomllib
 from collections.abc import Iterable, Mapping
 from importlib.metadata import packages_distributions
 from pathlib import Path
+from typing import Any
 
 from tests.fixtures.subprocesses import assert_returncode, run_process
 
@@ -24,15 +25,36 @@ def _normalize(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def runtime_dependencies(repo_root: Path = REPO_ROOT) -> frozenset[str]:
-    """pyproject ``[project].dependencies`` 의 정규화된 배포판 이름 (extras · 버전 제외)."""
-    data = tomllib.loads((repo_root / "pyproject.toml").read_text("utf-8"))
+def _names(specs: Iterable[str]) -> set[str]:
     names = set()
-    for spec in data["project"]["dependencies"]:
+    for spec in specs:
         match = re.match(r"[A-Za-z0-9][A-Za-z0-9._-]*", spec)
         assert match, f"unparseable dependency: {spec!r}"
         names.add(_normalize(match.group()))
-    return frozenset(names)
+    # extras 가 다른 extras 를 가리키는 자기 참조 (aaestro[agent]) 는 의존성이 아니다
+    return names - {"aaestro"}
+
+
+def _project(repo_root: Path) -> dict[str, Any]:
+    project: dict[str, Any] = tomllib.loads((repo_root / "pyproject.toml").read_text("utf-8"))[
+        "project"
+    ]
+    return project
+
+
+def runtime_dependencies(repo_root: Path = REPO_ROOT) -> frozenset[str]:
+    """pyproject 공통 dependencies 와 모든 extras 의 정규화된 배포판 이름 (버전 제외)."""
+    project = _project(repo_root)
+    extras = project.get("optional-dependencies", {}).values()
+    return frozenset(_names(project["dependencies"]).union(*(_names(e) for e in extras)))
+
+
+def role_dependencies(extra: str, repo_root: Path = REPO_ROOT) -> frozenset[str]:
+    """역할 이미지가 설치하는 것 — 공통 dependencies 와 그 역할의 extra (#433)."""
+    project = _project(repo_root)
+    return frozenset(
+        _names(project["dependencies"]) | _names(project["optional-dependencies"][extra])
+    )
 
 
 def modules_of(dependencies: Iterable[str]) -> tuple[str, ...]:
@@ -55,12 +77,17 @@ def modules_of(dependencies: Iterable[str]) -> tuple[str, ...]:
 
 
 def assert_dependencies_classified(
-    forbidden: Iterable[str], allowed: Mapping[str, str], *, repo_root: Path = REPO_ROOT
+    forbidden: Iterable[str],
+    allowed: Mapping[str, str],
+    *,
+    extra: str,
+    repo_root: Path = REPO_ROOT,
 ) -> None:
     """pyproject 런타임 의존성이 각각 정확히 한 번 "금지" 또는 "허용 (사유)" 로 분류됐음을 단언한다.
 
     분류 없이 들어온 새 의존성, pyproject 에서 사라진 낡은 항목, 양쪽에 걸친 항목,
-    사유 없는 허용을 모두 실패로 본다.
+    사유 없는 허용을 모두 실패로 본다. 허용 목록은 그 역할 이미지가 설치하는 것
+    (공통 + ``extra``) 과 같아야 한다 — 이미지에 금지 의존성이 실리거나 허용한 것이 빠지지 않게.
     """
     declared = runtime_dependencies(repo_root)
     forbidden_set = {_normalize(d) for d in forbidden}
@@ -70,6 +97,11 @@ def assert_dependencies_classified(
     assert declared <= classified, f"unclassified dependencies: {sorted(declared - classified)}"
     assert classified <= declared, f"not in pyproject: {sorted(classified - declared)}"
     assert all(reason.strip() for reason in allowed.values()), "allowed needs a reason"
+    installed = role_dependencies(extra, repo_root)
+    assert installed == allowed_set, (
+        f"image extra {extra!r} differs from allowed: "
+        f"missing {sorted(allowed_set - installed)}, unexpected {sorted(installed - allowed_set)}"
+    )
 
 
 _SCRIPT = """

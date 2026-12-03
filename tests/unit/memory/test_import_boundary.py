@@ -51,6 +51,8 @@ ALLOWED_DEPENDENCIES = {
     "uvicorn": "Memory Service 서버",
     "psycopg": "postgres 백엔드",
 }
+# 이 역할 이미지가 설치하는 pyproject extra (#433)
+EXTRA = "memory"
 FORBIDDEN = (*FORBIDDEN_INTERNAL, *modules_of(FORBIDDEN_DEPENDENCIES))
 
 BOOTSTRAP = """
@@ -68,7 +70,7 @@ config = load_config("dev", config_dir=root / "configs", environ=in_memory)
 
 
 def test_every_runtime_dependency_is_classified() -> None:
-    assert_dependencies_classified(FORBIDDEN_DEPENDENCIES, ALLOWED_DEPENDENCIES)
+    assert_dependencies_classified(FORBIDDEN_DEPENDENCIES, ALLOWED_DEPENDENCIES, extra=EXTRA)
 
 
 def _run(body: str, root: Path = REPO_ROOT) -> None:
