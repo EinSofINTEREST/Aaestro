@@ -27,7 +27,6 @@ from tests.e2e.conftest import (
     CONTROL_TOKEN,
     REPO_ROOT,
     api,
-    memory_tokens,
     plane_healthy,
     plane_url,
     start_plane,
@@ -50,9 +49,7 @@ BUILD_DEADLINE_S = 900.0
 def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
     """모듈 전용 control plane — claude-code 의 CLI 를 대역으로 바꾼 설정."""
     config_dir = write_config(tmp_path, agent_env={"AAESTRO_CLAUDE_COMMAND": FAKE_CLI})
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
-    process = start_plane(config_dir, tokens_path)
+    process = start_plane(config_dir)
     try:
         until(plane_healthy, what="control plane health")
         yield {"process": process}

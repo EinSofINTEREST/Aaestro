@@ -26,6 +26,7 @@ from tests.e2e.conftest import (
     start_plane,
     stop,
     until,
+    write_config,
 )
 from tests.e2e.test_stack import docker, fetch, requires_docker
 
@@ -133,7 +134,7 @@ def test_deploy_reattach_and_teardown(plane):
 
     # --- 재부착: control plane 을 죽였다 살려도 컨테이너와 기록이 이어진다
     stop(plane["process"])
-    plane["process"] = start_plane(plane["config_dir"], plane["tokens_path"])
+    plane["process"] = start_plane(plane["config_dir"])
     until(plane_healthy, what="restarted control plane health")
 
     # 재부착한 레플리카는 첫 health 전까지 starting 이라 배포는 degraded 로 보인다 (#487) — 기다린다
@@ -249,3 +250,37 @@ def test_a_graph_made_in_the_ui_can_be_deployed_run_and_destroyed(plane):
     until(lambda: not deployed_containers(), what="containers removed", timeout_s=60)
     status, listed = api("GET", "/v1/graphs")
     assert "ui-made" not in [g["name"] for g in listed["items"]]
+
+
+@pytest.fixture
+def token_plane(stack, tmp_path):
+    """레지스트리 없는 토큰 모드 plane — 단일 신뢰 영역 opt-in 으로만 A2A 가 배선된다 (#415)."""
+    config_dir = write_config(tmp_path, registry=False)
+    process = start_plane(config_dir, env={"AAESTRO_ALLOW_A2A_TOKEN_MODE": "1"})
+    try:
+        until(plane_healthy, what="control plane health")
+        yield process
+    finally:
+        stop(process)
+        for name in deployed_containers():
+            docker("rm", "-f", name, check=False)
+
+
+def test_token_mode_deployment_injects_the_shared_key_and_opt_in(token_plane):
+    """배포 경로의 토큰 모드 — 서명 키와 opt-in 이 연결이 있는 에이전트 env 에 든다 (#415)."""
+    status, record = api("POST", "/v1/deployments", {"graph": GRAPH})
+    assert status == 201, record
+
+    env = dict(
+        line.split("=", 1)
+        for line in docker(
+            "inspect",
+            "aaestro-researcher-0",
+            "--format",
+            "{{range .Config.Env}}{{println .}}{{end}}",
+        ).splitlines()
+        if "=" in line
+    )
+    assert env["AAESTRO_A2A_EDGES"] == "researcher>planner"
+    assert env["AAESTRO_A2A_SECRET"]
+    assert env["AAESTRO_ALLOW_A2A_TOKEN_MODE"] == "1"

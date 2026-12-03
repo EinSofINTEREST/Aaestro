@@ -32,6 +32,8 @@ GRAPH = "research-pipeline"
 AGENTS = ("planner", "researcher", "writer")
 CONTAINER_NAME = re.compile(rf"aaestro-({'|'.join(AGENTS)})-\d+")
 DEADLINE_S = 120.0
+# 레지스트리 모드 plane 과 Memory Service 가 공유하는 강제 지점 자격 (e2e 고정 값)
+ENFORCER_TOKEN = "e2e-enforcer-token"  # noqa: S105
 HEADERS = {"Authorization": f"Bearer {CONTROL_TOKEN}"}
 
 
@@ -45,19 +47,14 @@ def until(predicate, *, what: str, timeout_s: float = DEADLINE_S):
     raise AssertionError(f"{what} did not happen within {timeout_s}s")
 
 
-def memory_tokens() -> dict[str, str]:
-    """Memory Service 가 기동하며 발급한 토큰 — compose 볼륨에서 읽는다."""
-    raw = docker(
-        "compose",
-        "-f",
-        str(COMPOSE_FILE),
-        "exec",
-        "-T",
-        "memory-service",
-        "cat",
-        "/tokens/memory.json",
-    )
-    return json.loads(raw)
+def _registry_settings(directory: Path) -> dict[str, Any]:
+    """레지스트리 모드 — Memory Service 컨테이너가 호스트의 plane 에 닿는다 (09)."""
+    return {
+        "control_host": "0.0.0.0",  # noqa: S104
+        "access_store": str(directory / "access.db"),
+        "access_enforcer_token": ENFORCER_TOKEN,
+        "access_agent_url": f"http://host.docker.internal:{CONTROL_PORT}",
+    }
 
 
 def write_config(
@@ -65,8 +62,12 @@ def write_config(
     *,
     agent_env: dict[str, str] | None = None,
     orchestrator: dict[str, Any] | None = None,
+    registry: bool = True,
 ) -> Path:
     """E2E control plane 설정.
+
+    ``registry=False`` 는 레지스트리 없는 토큰 모드 plane 이다 — 그 A2A 는 ``start_plane`` 의 env 에
+    ``AAESTRO_ALLOW_A2A_TOKEN_MODE=1`` 을 줘야 배포된다 (#415).
 
     재료·빌드 스토어를 **항상** 켠다 (#266): 켜 두면 배포 게이트가 모든 배포 앞에 선다.
     재료가 없는 레퍼런스 에이전트가 그대로 배포되는 것이 곧 declarative 회귀 확인이다.
@@ -90,6 +91,7 @@ def write_config(
                     "build_store": str(directory / "builds.db"),
                     "control_port": CONTROL_PORT,
                     "control_token": CONTROL_TOKEN,
+                    **(_registry_settings(directory) if registry else {}),
                     **(orchestrator or {}),
                 },
             }
@@ -99,9 +101,7 @@ def write_config(
     return directory
 
 
-def start_plane(
-    config_dir: Path, tokens_path: Path, *, env: dict[str, str] | None = None
-) -> subprocess.Popen[str]:
+def start_plane(config_dir: Path, *, env: dict[str, str] | None = None) -> subprocess.Popen[str]:
     return subprocess.Popen(  # noqa: S603
         [sys.executable, "-m", "aaestro.orchestrator"],
         cwd=REPO_ROOT,
@@ -115,13 +115,9 @@ def start_plane(
             "AAESTRO_REPO_ROOT": str(REPO_ROOT),
             "AAESTRO_METRICS_PORT": str(METRICS_PORT),
             "AAESTRO_MEMORY_URL": "http://memory-service:8090",
-            "AAESTRO_MEMORY_TOKENS_PATH": str(tokens_path),
             # secrets 의 값 원천은 control plane 의 환경이다 (02 Secrets Injection)
             "ANTHROPIC_API_KEY": "e2e-fake-key",
             "SEARCH_API_KEY": "e2e-search-key",
-            # 레지스트리 없이 뜬 plane 의 A2A 는 토큰 모드다 — e2e 는 단일 신뢰 영역이라
-            # 허용한다 (#415). 레지스트리를 켠 plane 에는 효과가 없다
-            "AAESTRO_ALLOW_A2A_TOKEN_MODE": "1",
             **(env or {}),
         },
     )
@@ -134,6 +130,10 @@ def stop(process: subprocess.Popen[str]) -> None:
             process.wait(timeout=30)
         except subprocess.TimeoutExpired:  # pragma: no cover - 방어
             process.kill()
+
+
+def container_healthy(name: str) -> bool:
+    return docker("inspect", "-f", "{{.State.Health.Status}}", name, check=False) == "healthy"
 
 
 def plane_url() -> str:
@@ -192,10 +192,8 @@ def stack() -> Iterator[None]:
 @pytest.fixture
 def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
     config_dir = write_config(tmp_path)
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
-    process = start_plane(config_dir, tokens_path)
-    state = {"process": process, "config_dir": config_dir, "tokens_path": tokens_path}
+    process = start_plane(config_dir)
+    state = {"process": process, "config_dir": config_dir}
     try:
         until(plane_healthy, what="control plane health")
         yield state
