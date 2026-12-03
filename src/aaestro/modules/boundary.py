@@ -14,11 +14,11 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from types import NoneType
-from typing import Any
+from typing import Any, override
 
 from jinja2 import Environment, nodes
 from jinja2.compiler import CodeGenerator, Frame
-from jinja2.idtracking import VAR_LOAD_RESOLVE, Symbols
+from jinja2.idtracking import VAR_LOAD_RESOLVE
 from jinja2.runtime import Context
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
@@ -448,28 +448,30 @@ def fence_input(scope: str, values: Mapping[str, Any], text: str) -> str:
     return f"{boundary.notice()}\n\n{fenced}" if boundary.marked else fenced
 
 
-def _output_source(node: nodes.Expr, frame: Frame) -> str | None:
+def _bound_names(template: nodes.Template) -> frozenset[str]:
+    """템플릿 어디서든 대입 · 바인딩되는 이름 — 출력 위치 · 스코프와 무관하게 모은다.
+
+    set · ``{% set %}`` 블록 · for · with 대상과 매크로 인자는 모두 ``ctx`` 가 ``store`` · ``param``
+    인 ``Name`` 이다 (튜플 대상의 원소 포함). ``NSRef`` (``ns.x = …``) 는 이름을 다시 묶지 않고
+    네임스페이스의 속성을 바꿀 뿐이라 넣지 않는다.
+    """
+    return frozenset(name.name for name in template.find_all(nodes.Name) if name.ctx != "load")
+
+
+def _output_source(node: nodes.Expr, frame: Frame, bound: frozenset[str]) -> str | None:
     """출력 표현식이 컨텍스트 변수 하나 (또는 그 속성 · 첨자) 면 그 이름 — 아니면 ``None``.
 
-    정적으로만 본다 (값 비교로 추측하지 않는다). 필터 · 결합 · 호출 · 조건식과 지역 이름
-    (for 대상 · set · with · 매크로 인자) 은 ``None`` 이다.
+    정적으로만 본다 (값 비교로 추측하지 않는다). 필터 · 결합 · 호출 · 조건식과, 템플릿 어디서든
+    대입되는 이름 (``bound`` — for 대상 · set · with · 매크로 인자) 은 ``None`` 이다.
     """
     while isinstance(node, nodes.Getattr | nodes.Getitem):
         node = node.node
-    if not isinstance(node, nodes.Name):
+    if not isinstance(node, nodes.Name) or node.name in bound:
         return None
-    symbols = frame.symbols
-    ref = symbols.find_ref(node.name)
-    # stores 검사의 보조 — Jinja 가 resolve 가 아닌 load 를 새로 만들 때의 방어
-    if ref is None or symbols.find_load(ref) != (VAR_LOAD_RESOLVE, node.name):
+    # AST 에 없는 암묵 바인딩 (for 의 loop, 매크로의 varargs · kwargs) 은 resolve 가 아니다
+    ref = frame.symbols.find_ref(node.name)
+    if ref is None or frame.symbols.find_load(ref) != (VAR_LOAD_RESOLVE, node.name):
         return None
-    # 가지 안의 set 은 바깥 stores 에도 남고 load 는 resolve 그대로다 — 어디서든 저장되는 이름은
-    # 런타임에 지역 값일 수 있다
-    scope: Symbols | None = symbols
-    while scope is not None:
-        if node.name in scope.stores:
-            return None
-        scope = scope.parent
     return node.name
 
 
@@ -477,10 +479,18 @@ class _SourcedCodeGenerator(CodeGenerator):
     """``Output`` 의 각 표현식마다 출처 이름을 finalize 훅의 두 번째 인자로 넘긴다 (#780).
 
     jinja2 3.1.6 (uv.lock) 내부 API 에 기댄다 — ``CodeGenerator._output_child_post`` (런타임
-    표현식의 finalize 호출을 닫는 자리), ``Frame.symbols`` · ``Symbols.find_ref`` · ``find_load`` ·
-    ``stores`` · ``parent``, ``idtracking.VAR_LOAD_RESOLVE``. 이름이 바뀌면 이름 있는 생략 테스트가
-    실패한다. 컴파일 시점 상수 접기 (``finalize.const``) 는 한 인자로 부른다 — 훅의 기본값 ``None``.
+    표현식의 finalize 호출을 닫는 자리), ``visit_Template`` (템플릿 노드를 받는 진입점),
+    ``Frame.symbols`` · ``Symbols.find_ref`` · ``find_load``, ``idtracking.VAR_LOAD_RESOLVE``.
+    이름이 바뀌면 이름 있는 생략 테스트가 실패한다. 컴파일 시점 상수 접기 (``finalize.const``) 는
+    한 인자로 부른다 — 훅의 기본값 ``None``.
     """
+
+    _bound: frozenset[str] = frozenset()
+
+    @override
+    def visit_Template(self, node: nodes.Template, frame: Frame | None = None) -> None:
+        self._bound = _bound_names(node)
+        super().visit_Template(node, frame)
 
     def _output_child_post(
         self, node: nodes.Expr, frame: Frame, finalize: CodeGenerator._FinalizeInfo
@@ -489,7 +499,7 @@ class _SourcedCodeGenerator(CodeGenerator):
             super()._output_child_post(node, frame, finalize)
             return
         # 원래 "))" — 안쪽이 finalize 호출, 바깥이 str(...). finalize 를 닫기 전에 출처를 끼운다
-        self.write(f", {_output_source(node, frame)!r}))")
+        self.write(f", {_output_source(node, frame, self._bound)!r}))")
 
 
 class GuardedEnvironment(ImmutableSandboxedEnvironment):

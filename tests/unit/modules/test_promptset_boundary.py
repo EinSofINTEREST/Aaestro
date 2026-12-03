@@ -1203,6 +1203,7 @@ def render_after_fill(tmp_path: Any, tail: str, **extra: dict[str, Any]) -> str:
         ("{{ xs[0] }}", "xs"),
         ("{{ o.l[0].z }}", "o"),
         ("{% for e in xs %}{{ x }}{% endfor %}", "x"),
+        ("{% set y = 1 %}{{ x }}", "x"),
     ],
 )
 def test_omitted_output_of_one_variable_names_it(tmp_path, tail, name):
@@ -1225,6 +1226,10 @@ def test_omitted_output_of_one_variable_names_it(tmp_path, tail, name):
         "{% macro m(x) %}{{ x }}{% endmacro %}{{ m('q') }}",
         "{% set x = 'q' %}{{ x }}",
         "{{ x }}{% set x = 'q' %}",
+        "{% for i in xs %}{% set x = i %}{% endfor %}{{ x }}",
+        "{% with %}{% set x = 1 %}{% endwith %}{{ x }}",
+        "{% for i in xs %}{{ x }}{% endfor %}{% for j in xs %}{% set x = j %}{% endfor %}",
+        "{% macro m() %}{% set x = 1 %}{% endmacro %}{{ x }}",
         "{% if x %}{% set x = 'q' %}{% endif %}{{ x }}",
         "{% with x = 'q' %}{{ x }}{% endwith %}",
         "{{ range }}",
