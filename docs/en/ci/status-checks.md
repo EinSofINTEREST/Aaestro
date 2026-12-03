@@ -131,9 +131,12 @@ status context.
     #574), and a new push (`pull_request_target`) judges it sooner. There is no
     event-driven path for reviews: both a direct `pull_request_review` trigger (#574) and a
     `workflow_run` relay (#578) waited for approval on bot reviews (#584).
-  - GitHub blocks `pull_request_target` by default in public repositories from
-    2026-12-02 ("Securely using pull_request_target"). Unless the repository allows it,
-    PR events stop being judged then; that is tracked separately from this check.
+  - GitHub enforces a default `pull_request_target` policy in public repositories from
+    2026-12-02 ("Securely using pull_request_target"). This repository allows it with an
+    Actions policy scoped to `.github/workflows/ci-review.yml` (#580); PR-event judgments
+    kept running after that date. Removing or widening that policy changes this — a policy
+    that matches every workflow with a narrow event list fails all other workflows at
+    startup.
   - A forgery written **repeatedly** by a write-access token cannot be beaten by the
     judgment. If that loop spends the 1000 statuses of the sha, the judge's writes fail
     and the forgery stays.
