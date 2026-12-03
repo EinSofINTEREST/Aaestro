@@ -207,6 +207,44 @@ async def test_an_unreachable_checkpointer_fails_the_startup_with_one_line(store
     ]
 
 
+async def test_close_stops_the_services_before_the_checkpointer_closes(store):
+    """정지 중의 마지막 저장이 커넥션을 쓴다 — 닫는 순서가 바뀌면 그 저장이 닫힌 커넥션에 닿는다."""
+    events: list[str] = []
+
+    @contextlib.asynccontextmanager
+    async def checkpointer():
+        yield MemorySaver()
+        events.append("close")
+
+    async def stop_services() -> None:
+        events.append("stop")
+
+    runs = _served_runs(store, checkpointer())
+    runs.submitter.stop_services = stop_services  # type: ignore[method-assign]
+
+    await runs.open()
+    await runs.close()
+
+    assert events == ["stop", "close"]
+
+
+async def test_a_failed_reattach_still_closes_the_runs(store):
+    """열린 checkpointer 가 기동 실패에 새지 않는다 — reattach 가 실패해도 lifespan 이 닫는다."""
+
+    class FailingDeployments:
+        async def reattach(self) -> None:
+            raise RuntimeError("docker unreachable")
+
+    runs = FakeRuns(store)
+    app = create_app(store, runs=runs, deployments=FailingDeployments())  # type: ignore[arg-type]
+
+    with pytest.raises(RuntimeError):
+        async with app.router.lifespan_context(app):
+            pass  # pragma: no cover
+
+    assert runs.closed
+
+
 async def test_resuming_a_run_that_is_not_halted_is_409(api, store):
     """#256 — 서버 잘못이 아니다. 운영자는 재개 대신 새로 제출하면 된다."""
     store.upsert(RunRecord(run_id="stopped", graph="g", mode="service", status="stopped"))

@@ -27,6 +27,12 @@ python -m aaestro.orchestrator
 `POST /v1/runs/{id}/resume` 과 `POST /v1/runs/{id}/steer` 에 `501` 로 답한다 — run 기록을 읽기만 하고 구동하지는 않기
 때문이다.
 
+`orchestrator.deployment_store` 가 있으면 기동할 때 설정된 checkpointer (`orchestrator.checkpointer`,
+`redis` 나 `postgres`) 를 연다. 닿지 못하면 기동하지 않는다 — critical 로그 한 줄
+(`checkpointer unavailable`, `STOR_002`) 을 남기고 끝난다. 떠 있다가 첫 run 에서 실패하지 않는다.
+`aaestro run` 도 제출하기 전에 checkpointer 를 열므로, 닿지 못하면 run 기록을 쓰기 전에 `STOR_002` 로
+실패한다.
+
 **Docker daemon 하나에 저장소 한 벌.** 여러 control plane 이 같은 Docker daemon 을 쓰려면
 `orchestrator.deployment_store` (와 run · 권한 · 재료 · 빌드 저장소) 를 함께 써야 한다 — 어느 에이전트
 이름이 점유됐는지 control plane 이 아는 길은 배포 저장소뿐이다. 저장소가 **다른** control plane 둘이 한 daemon 을 쓰는 구성은
