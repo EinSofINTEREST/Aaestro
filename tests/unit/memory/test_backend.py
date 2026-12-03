@@ -86,7 +86,16 @@ def test_file_path_does_not_warn(tmp_path):
     assert not [e for e in logs if e["log_level"] == "warning"]
 
 
-@pytest.mark.parametrize("path", ["file::memory:?cache=shared", " :memory: ", ""])
+@pytest.mark.parametrize(
+    "path",
+    [
+        "file::memory:?cache=shared",
+        " :memory: ",
+        "",
+        "file:memdb1?mode=memory&cache=shared",
+        "file:folder/memdb?mode=memory",
+    ],
+)
 def test_sqlite_in_memory_spellings_warn_and_create_no_directory(path, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
 
@@ -97,3 +106,9 @@ def test_sqlite_in_memory_spellings_warn_and_create_no_directory(path, tmp_path,
     warnings = [e for e in logs if e["log_level"] == "warning"]
     assert len(warnings) == 1
     assert list(tmp_path.iterdir()) == []
+
+
+def test_file_uri_with_other_mode_is_still_a_file(tmp_path):
+    from aaestro.config import is_in_memory_sqlite
+
+    assert not is_in_memory_sqlite(f"file:{tmp_path}/foo.db?mode=ro")

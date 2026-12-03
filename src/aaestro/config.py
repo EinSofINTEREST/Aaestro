@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal
+from urllib.parse import parse_qs, urlsplit
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator, model_validator
@@ -44,7 +45,12 @@ def is_in_memory_sqlite(path: str) -> bool:
     sqlite 가 이 경로를 in-memory 로 여는지 판정합니다 — 빈 문자열은 임시 DB 다.
     """
     target = path.strip()
-    return not target or target == MEMORY_DB or target.startswith(f"file:{MEMORY_DB}")
+    if not target or target == MEMORY_DB or target.startswith(f"file:{MEMORY_DB}"):
+        return True
+    # file: URI 는 쿼리의 mode=memory 로도 in-memory 가 된다 (file:memdb1?mode=memory&cache=shared)
+    return target.startswith("file:") and "memory" in parse_qs(urlsplit(target).query).get(
+        "mode", []
+    )
 
 
 ENVIRONMENT_ENV = "AAESTRO_ENV"
