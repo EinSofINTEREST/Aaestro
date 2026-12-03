@@ -854,7 +854,16 @@ graphs/{name}.yaml
    텍스트만 — 저장 시 검사 (`VAL_002`)
 5. **Build Record**: 굽기 결과(`built`/`failed`/`building`, 태그, 로그 꼬리)는 빌드 스토어
    (`orchestrator.build_store`) 에 남고, 배포 게이트가 이것을 본다 (상태와 기록의 태그 모두)
-   ([02-agent-implementation.md](02-agent-implementation.md) Lifecycle Rule 1)
+   ([02-agent-implementation.md](02-agent-implementation.md) Lifecycle Rule 1).
+   같은 기록이 빌드 점유다 (#850): 굽기는 행의 소유자 임대 (`owner` · `lease_until`) 를 원자적으로 잡고
+   (`BuildStore.claim` — 행이 없거나 임대가 끝났을 때만, 상태가 아니라 임대로 판정한다 — 취소는 굽기
+   스레드가 끝나기 전에 FAILED 를 쓴다), 굽는 동안 미루고, 굽기 스레드와 기록 쓰기가 모두 끝나면 놓는다.
+   잡지 못하면 `RT_011`. 결과 기록은 소유자일 때만 쓴다 — 점유를 잃은 빌드는 남의 기록을 덮지 못한다.
+   소유자는 빌드마다 다르다 (빌더 접두사 + 무작위 꼬리) — 같은 프로세스의 앞선 빌드도 다음 빌드의 기록 ·
+   임대를 건드리지 못한다 — 시작 전에 취소된 빌드는 점유 태스크가 임대를 놓은 뒤에 취소 콜백의 FAILED 를
+   쓸 수 있는데, 그 늦은 쓰기도 소유자 확인에서 막혀 새 빌드의 기록을 덮지 못하고, 같은 프로세스의 새
+   `start` 는 그 쓰기가 끝날 때까지 기다렸다가 잡는다.
+   임대 컬럼이 없던 옛 행은 만료로 본다
 6. **Seeds**: 저장소에 함께 싣는 예시 재료는 `examples/materials/<agent>/` 에 둔다 —
    프레임워크는 읽지 않으며, `aaestro agent-push` 로 스토어에 올린다
 

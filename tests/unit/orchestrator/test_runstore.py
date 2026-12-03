@@ -559,3 +559,154 @@ def test_read_only_store_does_not_create_a_missing_file(tmp_path):
         SqliteRunStore(path=missing, read_only=True)
 
     assert not missing.exists()
+
+
+# --- 잠금류만 재시도 가능, 나머지 sqlite 실패는 영구 (#850) -------------------------------------
+
+_RUN_STORE_CALLS = {
+    "upsert": lambda s: s.upsert(record()),
+    "create": lambda s: s.create(record("run-2")),
+    "claim": lambda s: s.claim("run-1", "owner", 10.0, now=1.0),
+    "reopen": lambda s: s.reopen("run-1", "owner", 10.0, now=1.0),
+    "renew": lambda s: s.renew("run-1", "owner", 10.0),
+    "release": lambda s: s.release("run-1", "owner", 10.0),
+    "get": lambda s: s.get("run-1"),
+    "list": lambda s: s.list(),
+    "list-by-mode": lambda s: s.list(mode="mission"),
+    "request_drain": lambda s: s.request_drain("run-1"),
+    "liveness": lambda s: s.liveness(),
+}
+
+
+def test_sqlite_methods_on_a_locked_database_raise_retryable_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_locked_is_retryable
+
+    path = tmp_path / "runs.db"
+    store = SqliteRunStore(path=path)
+    try:
+        check_locked_is_retryable(store, store._conn, path, _RUN_STORE_CALLS)  # noqa: SLF001
+    finally:
+        store.close()
+
+
+def test_sqlite_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_broken_is_permanent, drop_tables
+
+    path = tmp_path / "runs.db"
+    store = SqliteRunStore(path=path)
+    drop_tables(path, ("runs",))
+    try:
+        check_broken_is_permanent(store, _RUN_STORE_CALLS)
+    finally:
+        store.close()
+
+
+# --- 손상 행의 모양은 열마다 거른다 — 부류 전체가 STOR_003 · 영구 (#850) -----------------------
+
+_MALFORMED_RUN_COLUMNS = [
+    *[(c, b"x") for c in ("graph", "mode", "status", "updated_at", "owner", "nonce")],
+    *[
+        (c, "abc")
+        for c in (
+            "iteration",
+            "failure_streak",
+            "drain",
+            "transitions",
+            "lease_until",
+            "epoch",
+            "origin_iteration",
+            "origin_attempt",
+        )
+    ],
+    ("model_overrides", "[]"),
+    ("model_overrides", '{"n": 1}'),
+    ("model_overrides", b"{}"),
+    ("memory_spaces", "[]"),
+    ("memory_spaces", '{"a": 1}'),
+    ("memory_spaces", "{x"),
+    ("agents", "{}"),
+    ("agents", "[1]"),
+    ("agents", '[["w"]]'),
+    ("agents", "5"),
+]
+
+
+@pytest.mark.parametrize(("column", "bad"), _MALFORMED_RUN_COLUMNS)
+@pytest.mark.parametrize(
+    "read", [lambda s: s.get("run-1"), lambda s: s.list()], ids=["get", "list"]
+)
+def test_a_malformed_run_column_reads_as_permanent_stor_003(tmp_path, read, column, bad):
+    store = SqliteRunStore(path=tmp_path / "runs.db")
+    try:
+        store.upsert(record())
+        store._conn.execute(f"UPDATE runs SET {column} = ?", (bad,))  # noqa: SLF001, S608
+
+        with pytest.raises(AaestroError) as caught:
+            read(store)
+    finally:
+        store.close()
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError | TypeError)
+
+
+@pytest.mark.parametrize(
+    ("column", "good"),
+    [
+        ("model_overrides", "{}"),
+        ("model_overrides", '{"n0": {"name": "m"}}'),
+        ("memory_spaces", "{}"),
+        ("agents", "[]"),
+        ("lease_until", 0),
+        ("lease_until", 12.5),
+        ("owner", ""),
+        ("origin_iteration", -1),
+    ],
+)
+def test_boundary_run_rows_still_read(tmp_path, column, good):
+    store = SqliteRunStore(path=tmp_path / "runs.db")
+    try:
+        store.upsert(record())
+        store._conn.execute(f"UPDATE runs SET {column} = ?", (good,))  # noqa: SLF001, S608
+
+        assert store.get("run-1") is not None
+        assert len(store.list()) == 1
+    finally:
+        store.close()
+
+
+def test_a_malformed_run_id_reads_as_permanent_stor_003_in_list(tmp_path):
+    store = SqliteRunStore(path=tmp_path / "runs.db")
+    try:
+        store.upsert(record())
+        store._conn.execute("UPDATE runs SET run_id = ?", (b"x",))  # noqa: SLF001
+
+        with pytest.raises(AaestroError) as caught:
+            store.list()
+    finally:
+        store.close()
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+
+
+@pytest.mark.parametrize("column", ["model_overrides", "memory_spaces", "agents"])
+@pytest.mark.parametrize(
+    "read", [lambda s: s.get("run-1"), lambda s: s.list()], ids=["get", "list"]
+)
+def test_deeply_nested_json_in_a_run_row_is_permanent_stor_003(tmp_path, read, column):
+    """깊은 중첩은 RecursionError — RuntimeError 라 ValueError · TypeError 만 받으면 샌다."""
+    store = SqliteRunStore(path=tmp_path / "runs.db")
+    try:
+        store.upsert(record())
+        store._conn.execute(  # noqa: SLF001
+            f"UPDATE runs SET {column} = ?",  # noqa: S608
+            ("[" * 100_000,),
+        )
+
+        with pytest.raises(AaestroError) as caught:
+            read(store)
+    finally:
+        store.close()
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, RecursionError)

@@ -26,6 +26,7 @@ from aaestro.runtime import images
 from aaestro.runtime.docker.client import ImageBuildError
 from aaestro.runtime.images import (
     SKELETON_DOCKERFILE,
+    BuildLease,
     BuildRecord,
     BuildStatus,
     ImageBuilder,
@@ -771,6 +772,55 @@ async def test_a_build_canceled_before_it_starts_is_recorded_as_failed(gated):
     assert (await gated.build("custom")).status == BuildStatus.BUILT
 
 
+async def test_a_start_before_the_cancel_callback_keeps_the_new_build_record(gated):
+    """취소 콜백보다 새 `start()` 가 먼저 돌아도 새 빌드의 기록과 점유는 그대로다 (#832)."""
+    key = ("custom", "0.1.0")
+    await gated.start("custom")
+    first = gated.running[key]
+    second = asyncio.ensure_future(gated.start("custom"))
+    first.cancel()  # 첫 태스크의 취소 콜백은 같은 틱의 `second` 뒤에 돈다
+
+    record = await second
+    await asyncio.sleep(0)  # 콜백을 돌린다
+
+    assert record.status == BuildStatus.BUILDING
+    assert gated.record_of(*key).status == BuildStatus.BUILDING
+    assert gated.running[key] is not first
+    assert not gated.running[key].done()
+
+    gated.client.release.set()
+    assert (await gated.running[key]).status == BuildStatus.BUILT
+
+
+class _FailingBuildClient(GatedDockerClient):
+    def build(self, context: str, tag: str, *, buildargs: dict[str, str] | None = None) -> str:
+        self.entered.set()
+        self.release.wait(timeout=5)
+        raise ImageBuildError(tag, "step 1/1 failed", RuntimeError("boom"))
+
+
+async def test_a_build_failing_after_cancel_is_logged(gated, monkeypatch):
+    """취소된 뒤 스레드에서 늦게 실패한 굽기도 원인이 RT_004 로그로 남는다 (#832)."""
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    gated.client = _FailingBuildClient()
+    key = ("custom", "0.1.0")
+    with structlog.testing.capture_logs() as logs:
+        await gated.start("custom")
+        task = gated.running[key]
+        assert await asyncio.to_thread(gated.client.entered.wait, 5)
+        task.cancel()
+        gated.client.release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await asyncio.gather(*list(gated.settling.get(key, ())), return_exceptions=True)
+        await asyncio.sleep(0)  # 완료 콜백 (로그) 이 돌 틱
+
+    failures = [e for e in logs if e["event"] == "agent image build failed"]
+    assert len(failures) == 1
+    assert failures[0]["error_code"] == ErrorCode.RT_004
+    assert isinstance(failures[0]["exc_info"], ImageBuildError)
+
+
 # --- 취소 기록과 루프 밖 I/O (#832) ---------------------------------------------------
 
 
@@ -782,13 +832,12 @@ class _ThreadRecordingStore(InMemoryBuildStore):
         self.writes: list[tuple[BuildStatus, int]] = []
         self.written = threading.Event()
 
-    def upsert(self, record: BuildRecord) -> None:
-        # BUILDING 은 start() 가 점유 원자성 때문에 루프에서 쓴다 — 여기서는 _bake 의 기록만 본다
-        if record.status != BuildStatus.BUILDING:
-            self.writes.append((record.status, threading.get_ident()))
-        super().upsert(record)
-        if record.status != BuildStatus.BUILDING:
-            self.written.set()
+    def finish(self, record: BuildRecord, owner: str) -> bool:
+        # BUILDING 은 start() 가 점유 (claim) 로 루프에서 쓴다 — 결과 기록은 finish 로만 온다
+        self.writes.append((record.status, threading.get_ident()))
+        written = super().finish(record, owner)
+        self.written.set()
+        return written
 
 
 async def _settled_record(builder: ImageBuilder, store: _ThreadRecordingStore) -> BuildRecord:
@@ -1073,14 +1122,12 @@ class _FailingRecordStore(InMemoryBuildStore):
 
     def __init__(self) -> None:
         super().__init__()
-        self.entered, self.release = threading.Event(), threading.Event()
+        self.entered, self.unblock = threading.Event(), threading.Event()
 
-    def upsert(self, record: BuildRecord) -> None:
-        if record.status != BuildStatus.BUILDING:
-            self.entered.set()
-            self.release.wait(timeout=5)
-            raise OSError("disk full")
-        super().upsert(record)
+    def finish(self, record: BuildRecord, owner: str) -> bool:
+        self.entered.set()
+        self.unblock.wait(timeout=5)
+        raise OSError("disk full")
 
 
 async def test_a_record_write_failing_after_cancel_is_logged_once(builder, monkeypatch):
@@ -1099,14 +1146,14 @@ async def test_a_record_write_failing_after_cancel_is_logged_once(builder, monke
             assert await loop.run_in_executor(side, store.entered.wait, 5)
 
             task.cancel()
-            store.release.set()
+            store.unblock.set()
             with pytest.raises(asyncio.CancelledError):
                 await task
             # 워커 하나 — 이 작업이 끝났으면 실패한 쓰기의 결과는 이미 루프에 닿았다
             await loop.run_in_executor(pool, lambda: None)
             gc.collect()
     finally:
-        store.release.set()
+        store.unblock.set()
         loop.set_exception_handler(None)
         pool.shutdown(wait=True)
         side.shutdown(wait=True)
@@ -1129,7 +1176,7 @@ async def test_a_record_write_failing_without_cancel_propagates_unlogged(builder
     """대기가 끊기지 않았으면 실패는 호출자에게 간다 — 같은 실패를 따로 로그하지 않는다."""
     monkeypatch.setattr(images, "log", structlog.get_logger("test"))
     builder.builds = store = _FailingRecordStore()
-    store.release.set()
+    store.unblock.set()
 
     with structlog.testing.capture_logs() as logs, pytest.raises(OSError, match="disk full"):
         await builder.build("custom")
@@ -1292,3 +1339,496 @@ def test_refusals_carry_the_exact_line_not_the_offending_fragment(text, line):
     err = exc_info.value
     assert "marker" not in (err.message + str(err.details)).lower()
     assert err.details["line"] == line
+
+
+# --- sqlite 실패는 모든 공개 메서드에서 STOR_003 이고 잠금류만 재시도 가능 (#850) ----------------
+
+_BUILD = BuildRecord(agent="custom", version="0.1.0", status="built", image="img:0.1.0")
+_BUILD_STORE_CALLS = {
+    "upsert": lambda s: s.upsert(_BUILD),
+    "get": lambda s: s.get("custom", "0.1.0"),
+    "list": lambda s: s.list(),
+    "claim": lambda s: s.claim(_BUILD, "a", 10.0, now=0.0),
+    "renew": lambda s: s.renew("custom", "0.1.0", "a", 10.0),
+    "finish": lambda s: s.finish(_BUILD, "a"),
+    "release": lambda s: s.release("custom", "0.1.0", "a"),
+}
+
+
+def _opened_build_store(tmp_path):
+    path = tmp_path / "builds.db"
+    opened = SqliteBuildStore(path=path)
+    opened.list()  # 스키마를 만들고 연결을 연다
+    return opened, path
+
+
+def test_build_store_methods_on_a_locked_database_raise_retryable_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_locked_is_retryable
+
+    opened, path = _opened_build_store(tmp_path)
+
+    check_locked_is_retryable(opened, opened._conn, path, _BUILD_STORE_CALLS)
+
+
+def test_build_store_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_broken_is_permanent, drop_tables
+
+    opened, path = _opened_build_store(tmp_path)
+    drop_tables(path, ("builds",))
+
+    check_broken_is_permanent(opened, _BUILD_STORE_CALLS)
+
+
+def test_a_lock_while_opening_the_build_store_is_retryable_and_leaves_no_connection(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    path = tmp_path / "builds.db"
+    holder = sqlite3.connect(path)
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0})
+    )
+    opened = SqliteBuildStore(path=path)
+    try:
+        with pytest.raises(AaestroError) as caught:
+            opened.list()
+    finally:
+        holder.rollback()
+        holder.close()
+
+    assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, True)
+    assert opened._conn is None
+    assert opened.list() == []
+
+
+# --- 프로세스 사이의 빌드 점유 (#850) -------------------------------------------------
+
+_KEY = ("custom", "0.1.0")
+
+
+def _sharing(workspace, path, **kwargs) -> ImageBuilder:
+    """같은 기록 파일을 여는 다른 빌더 — 다른 프로세스와 같다 (연결 · 소유자 · 메모리가 따로)."""
+    materials = InMemoryMaterialStore()
+    materials.put(Materials(agent="custom", version="0.1.0", files={"src/agent.py": "MARK = 1"}))
+    return ImageBuilder(
+        catalog=Catalog.under(workspace),
+        materials=materials,
+        builds=SqliteBuildStore(path=path),
+        client=GatedDockerClient(),
+        workspace=workspace / "work",
+        **kwargs,
+    )
+
+
+async def _never(_seconds: float) -> None:
+    await asyncio.Event().wait()
+
+
+async def _settled(builder: ImageBuilder) -> None:
+    """빌드 태스크와 점유 태스크가 끝날 때까지 — 끝나면 임대는 놓였다."""
+    waiting = [t for t in (builder.running.get(_KEY), builder.holders.get(_KEY)) if t]
+    _, pending = await asyncio.wait(waiting, timeout=5)
+    assert not pending, "빌드 · 점유 태스크가 5초 안에 끝나지 않았다"
+
+
+async def _eventually(condition, *, timeout_s: float = 5.0) -> None:
+    """조건이 설 때까지 — 점유 태스크의 갱신은 스레드를 거쳐 틱 수로 셀 수 없다."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout_s
+    while not condition():
+        assert loop.time() < deadline, "조건이 제한 시간 안에 서지 않았다"
+        await asyncio.sleep(0.01)
+
+
+async def test_a_build_in_another_process_is_refused_until_it_ends(workspace, tmp_path):
+    """같은 저장소를 쓰는 두 빌더 — 메모리 검사는 서로를 모르므로 저장소의 점유가 가른다."""
+    path = tmp_path / "builds.db"
+    first, second = _sharing(workspace, path), _sharing(workspace, path)
+    second.client.release.set()
+    await first.start("custom")
+    assert await asyncio.to_thread(first.client.entered.wait, 5)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await second.start("custom")
+
+    assert exc_info.value.code == ErrorCode.RT_011
+    assert second.client.built == []
+    assert second.record_of(*_KEY).status == BuildStatus.BUILDING
+
+    first.client.release.set()
+    await _settled(first)
+    assert (await second.build("custom")).status == BuildStatus.BUILT
+    assert len(second.client.built) == 1
+
+
+async def test_a_stale_claim_is_taken_after_its_lease_expires(workspace, tmp_path, monkeypatch):
+    """굽던 프로세스가 죽으면 (갱신이 멈추면) 임대가 끝난 뒤 다른 쪽이 가져가고, 늦게 끝난
+    옛 굽기는 새 빌드의 기록을 덮지 못한다."""
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    now = [1000.0]
+    path = tmp_path / "builds.db"
+    dead = _sharing(workspace, path, lease=BuildLease(clock=lambda: now[0], sleep=_never))
+    taker = _sharing(workspace, path, lease=BuildLease(clock=lambda: now[0], sleep=_never))
+    await dead.start("custom")
+    assert await asyncio.to_thread(dead.client.entered.wait, 5)
+    holder = dead.holders[_KEY]
+    holder.cancel()
+    await asyncio.wait({holder}, timeout=5)
+    assert holder.done()
+
+    with pytest.raises(AaestroError) as exc_info:
+        await taker.start("custom")
+    assert exc_info.value.code == ErrorCode.RT_011
+
+    now[0] += 30.0
+    assert (await taker.start("custom")).status == BuildStatus.BUILDING
+
+    with structlog.testing.capture_logs() as logs:
+        dead.client.release.set()
+        assert (await dead.running[_KEY]).status == BuildStatus.BUILT
+    assert taker.record_of(*_KEY).status == BuildStatus.BUILDING, "잃은 쪽은 덮지 못한다"
+    assert [e["event"] for e in logs if e["log_level"] == "warning"] == [
+        "agent image build record skipped, lease lost"
+    ]
+
+    taker.client.release.set()
+    assert (await taker.running[_KEY]).status == BuildStatus.BUILT
+
+
+async def test_a_canceled_build_holds_the_claim_until_docker_build_returns(workspace, tmp_path):
+    """취소는 FAILED 를 먼저 쓰지만 굽기 스레드는 아직 돈다 — 그동안 다른 프로세스도 거절한다."""
+    path = tmp_path / "builds.db"
+    first, second = _sharing(workspace, path), _sharing(workspace, path)
+    second.client.release.set()
+    await first.start("custom")
+    task = first.running[_KEY]
+    assert await asyncio.to_thread(first.client.entered.wait, 5)
+
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert second.record_of(*_KEY).status == BuildStatus.FAILED
+    # 점유 태스크는 빌드 태스크의 끝을 보고 다시 판단한다 — 굽기 스레드가 남았으니 끝나면 안 된다.
+    # 틱 수가 아니라 시간으로 기다린다: 잘못 놓는 점유 태스크는 이 안에 끝난다 (스레드 한 번)
+    holder = first.holders[_KEY]
+    await asyncio.wait({holder}, timeout=1.0)
+    assert not holder.done(), "굽기 스레드가 도는 동안 점유를 놓았다"
+
+    with pytest.raises(AaestroError) as exc_info:
+        await second.start("custom")
+    assert exc_info.value.code == ErrorCode.RT_011
+
+    first.client.release.set()
+    await _settled(first)
+    assert (await second.build("custom")).status == BuildStatus.BUILT
+
+
+def test_a_row_from_before_leases_can_be_claimed(tmp_path):
+    """임대 컬럼이 없던 DB 의 행은 만료된 임대다 — building 으로 남은 옛 행이 버전을 막지 않는다."""
+    import sqlite3
+
+    path = tmp_path / "builds.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE builds (agent TEXT NOT NULL, version TEXT NOT NULL, "
+            "status TEXT NOT NULL, image TEXT NOT NULL, log TEXT NOT NULL DEFAULT '', "
+            "error TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (agent, version))"
+        )
+        conn.execute(
+            "INSERT INTO builds VALUES ('custom', '0.1.0', 'building', 'img', '', NULL, 't')"
+        )
+    conn.close()
+    store = SqliteBuildStore(path=path)
+    building = BuildRecord("custom", "0.1.0", BuildStatus.BUILDING, "img", updated_at="u")
+
+    assert store.claim(building, "new", 1030.0, now=1000.0)
+    assert store.get("custom", "0.1.0") == building
+    assert not store.claim(building, "other", 1060.0, now=1001.0)
+
+
+@pytest.fixture(params=["memory", "sqlite"])
+def build_store(request, tmp_path):
+    if request.param == "memory":
+        return InMemoryBuildStore()
+    return SqliteBuildStore(path=tmp_path / "builds.db")
+
+
+def _record(status: str) -> BuildRecord:
+    return BuildRecord("custom", "0.1.0", status, "img", updated_at="t")
+
+
+def test_claim_holds_until_the_lease_ends_or_is_released(build_store):
+    assert build_store.claim(_record(BuildStatus.BUILDING), "a", 30.0, now=0.0)
+    assert not build_store.claim(_record(BuildStatus.BUILDING), "b", 40.0, now=29.0)
+    assert not build_store.claim(_record(BuildStatus.BUILDING), "a", 40.0, now=29.0)
+
+    assert not build_store.renew("custom", "0.1.0", "b", 60.0)
+    assert build_store.renew("custom", "0.1.0", "a", 60.0)
+    assert not build_store.claim(_record(BuildStatus.BUILDING), "b", 90.0, now=59.0)
+
+    build_store.release("custom", "0.1.0", "b")  # 남의 것은 놓지 못한다
+    assert not build_store.claim(_record(BuildStatus.BUILDING), "b", 90.0, now=59.0)
+    build_store.release("custom", "0.1.0", "a")
+    assert build_store.claim(_record(BuildStatus.BUILDING), "b", 90.0, now=59.0)
+    assert build_store.claim(_record(BuildStatus.BUILDING), "a", 200.0, now=90.0), "만료 뒤"
+
+
+def test_finish_by_a_lost_owner_does_not_overwrite(build_store):
+    """점유를 잃은 쪽의 결과 기록은 새 소유자의 기록을 덮지 못한다 — 임대는 그대로다."""
+    build_store.claim(_record(BuildStatus.BUILDING), "a", 30.0, now=0.0)
+    assert build_store.claim(_record(BuildStatus.BUILDING), "b", 60.0, now=30.0)
+
+    assert not build_store.finish(_record(BuildStatus.BUILT), "a")
+    assert build_store.get("custom", "0.1.0").status == BuildStatus.BUILDING
+    assert build_store.finish(_record(BuildStatus.FAILED), "b")
+    assert build_store.get("custom", "0.1.0").status == BuildStatus.FAILED
+    assert not build_store.claim(_record(BuildStatus.BUILDING), "a", 90.0, now=59.0)
+
+
+def test_a_missing_row_cannot_be_renewed_or_finished(build_store):
+    assert not build_store.renew("custom", "0.1.0", "a", 30.0)
+    assert not build_store.finish(_record(BuildStatus.BUILT), "a")
+    assert build_store.get("custom", "0.1.0") is None
+
+
+async def test_the_holder_renews_while_baking_and_stops_when_the_claim_is_lost(gated, monkeypatch):
+    """굽는 동안 ``margin_s`` 마다 미루고, 남이 가져간 것을 알면 ERROR 를 남기고 멈춘다."""
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    now = [0.0]
+    paused, parked, resume = [False], asyncio.Event(), asyncio.Event()
+
+    async def tick(seconds: float) -> None:
+        if paused[0]:
+            # 다음 갱신 전에 세운다 — 스레드의 갱신이 심어 둔 소유자를 덮지 않게
+            parked.set()
+            await resume.wait()
+        now[0] += seconds
+        await asyncio.sleep(0)
+
+    gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
+    store = gated.builds
+    with structlog.testing.capture_logs() as logs:
+        await gated.start("custom")
+        await _eventually(lambda: store._leases[_KEY][1] > 30.0)  # noqa: SLF001
+        paused[0] = True
+        await asyncio.wait_for(parked.wait(), timeout=5)
+
+        store._leases[_KEY] = ("other", now[0] + 1000.0)  # noqa: SLF001
+        resume.set()
+        done, _ = await asyncio.wait({gated.holders[_KEY]}, timeout=5)
+        assert done, "잃은 뒤에도 점유 태스크가 끝나지 않았다"
+
+    assert [e["event"] for e in logs if e["log_level"] == "error"] == [
+        "agent image build lease lost"
+    ]
+    assert store._leases[_KEY][0] == "other", "잃은 점유는 놓지 않는다"  # noqa: SLF001
+    gated.client.release.set()
+    await gated.running[_KEY]
+    assert gated.record_of(*_KEY).status == BuildStatus.BUILDING
+
+
+class _BrokenLeaseStore(InMemoryBuildStore):
+    """임대 갱신 · 놓기가 잠금 STOR_003 으로 실패하는 저장소."""
+
+    def __init__(self, *, renew_fails: bool, release_fails: bool) -> None:
+        super().__init__()
+        self.renew_fails, self.release_fails = renew_fails, release_fails
+        self.renewals = 0
+
+    def _locked(self) -> AaestroError:
+        return AaestroError(
+            category=ErrorCategory.STORAGE,
+            code=ErrorCode.STOR_003,
+            message="build lease could not be renewed",
+            retryable=True,
+        )
+
+    def renew(self, agent: str, version: str, owner: str, lease_until: float) -> bool:
+        self.renewals += 1
+        if self.renew_fails:
+            raise self._locked()
+        return super().renew(agent, version, owner, lease_until)
+
+    def release(self, agent: str, version: str, owner: str) -> None:
+        if self.release_fails:
+            raise self._locked()
+        super().release(agent, version, owner)
+
+
+async def test_a_holder_that_cannot_renew_gives_up_at_its_stop_time(gated, monkeypatch):
+    """갱신이 계속 실패해도 정지 시각에서 ERROR 를 남기고 끝난다 — 쉬지 않고 돌지 않는다."""
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    now = [0.0]
+
+    async def tick(seconds: float) -> None:
+        now[0] += max(seconds, 0.0)  # asyncio.sleep 처럼 음수는 곧바로 돌아온다
+        await asyncio.sleep(0)
+
+    gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
+    gated.builds = store = _BrokenLeaseStore(renew_fails=True, release_fails=False)
+    with structlog.testing.capture_logs() as logs:
+        await gated.start("custom")
+        done, _ = await asyncio.wait({gated.holders[_KEY]}, timeout=5)
+
+    assert done, "정지 시각을 지나도 점유 태스크가 끝나지 않았다"
+    assert store.renewals == 2, "10초 · 20초에 한 번씩 — 정지 시각 (임대 30 − 여유 10) 에서 멈춘다"
+    warnings = [e for e in logs if e["event"] == "agent image build lease renewal failed"]
+    assert [(e["log_level"], e["error_code"]) for e in warnings] == [
+        ("warning", ErrorCode.STOR_003)
+    ] * 2
+    assert [e["event"] for e in logs if e["log_level"] == "error"] == [
+        "agent image build lease lost"
+    ]
+    gated.client.release.set()
+    await gated.running[_KEY]
+
+
+async def test_a_release_failure_is_logged_and_the_lease_left_to_expire(gated, monkeypatch):
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    gated.builds = store = _BrokenLeaseStore(renew_fails=False, release_fails=True)
+    gated.client.release.set()
+    with structlog.testing.capture_logs() as logs:
+        assert (await gated.build("custom")).status == BuildStatus.BUILT
+        done, _ = await asyncio.wait({gated.holders[_KEY]}, timeout=5)
+        assert done
+
+    failures = [e for e in logs if e["event"] == "agent image build lease release failed"]
+    assert [(e["log_level"], e["error_code"]) for e in failures] == [
+        ("warning", ErrorCode.STOR_003)
+    ]
+    assert store._leases[_KEY][1] > 0, "놓지 못한 임대는 만료를 기다린다"  # noqa: SLF001
+
+
+async def test_the_holder_renews_while_baking_fills_the_default_executor(gated):
+    """굽기가 기본 실행기를 다 차지해도 임대는 미뤄진다 — 갱신이 그 뒤에 줄 서면 만료된다 (#850)."""
+    loop = asyncio.get_running_loop()
+    crowded = ThreadPoolExecutor(max_workers=1)  # 유일한 워커를 docker build 가 쥔다
+    loop.set_default_executor(crowded)
+    now = [0.0]
+
+    async def tick(seconds: float) -> None:
+        now[0] += seconds
+        await asyncio.sleep(0)
+
+    gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
+    gated.builds = store = _BrokenLeaseStore(renew_fails=False, release_fails=False)
+    try:
+        await gated.start("custom")
+        await _eventually(gated.client.entered.is_set)
+        # 굽기 대역은 5초 뒤 스스로 풀린다 — 그보다 짧게 기다려야 줄 선 갱신과 갈린다
+        await _eventually(lambda: store.renewals >= 3, timeout_s=2.0)
+        assert gated.running[_KEY].done() is False, "굽기가 끝나기 전에 갱신돼야 한다"
+    finally:
+        gated.client.release.set()
+        await _settled(gated)
+        crowded.shutdown(wait=True)
+
+
+# --- 같은 빌더 안의 빌드도 소유자가 다르다 (#850) -------------------------------------
+
+
+def _holder_of(store) -> tuple[str, float]:
+    """기록 행의 (소유자, 임대 만료)."""
+    if isinstance(store, InMemoryBuildStore):
+        return store._leases[_KEY]  # noqa: SLF001
+    import sqlite3
+
+    with contextlib.closing(sqlite3.connect(store.path)) as conn:
+        return conn.execute(
+            "SELECT owner, lease_until FROM builds WHERE agent = ? AND version = ?", _KEY
+        ).fetchone()
+
+
+async def test_an_earlier_build_of_the_same_builder_cannot_touch_the_next_one(gated, build_store):
+    """빌더가 같아도 빌드마다 소유자가 달라 옛 빌드의 쓰기 · 갱신 · 놓기가 새 빌드에 닿지 않는다."""
+    gated.builds = build_store
+    gated.client.release.set()
+    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    await _settled(gated)
+    old_owner, _ = _holder_of(build_store)
+
+    gated.client.release.clear()
+    await gated.start("custom")
+    new_owner, lease_until = _holder_of(build_store)
+    assert old_owner != new_owner
+    assert old_owner.startswith(gated.lease.owner) and new_owner.startswith(gated.lease.owner)
+
+    assert not build_store.finish(_failed_record(), old_owner)
+    assert not build_store.renew("custom", "0.1.0", old_owner, lease_until + 100.0)
+    build_store.release("custom", "0.1.0", old_owner)
+    assert _holder_of(build_store) == (new_owner, lease_until)
+    assert build_store.get(*_KEY).status == BuildStatus.BUILDING
+
+    gated.client.release.set()
+    assert (await gated.running[_KEY]).status == BuildStatus.BUILT
+    await _settled(gated)
+
+
+def _failed_record() -> BuildRecord:
+    return BuildRecord("custom", "0.1.0", BuildStatus.FAILED, "img", error="x", updated_at="t")
+
+
+class _HeldFailedStore(InMemoryBuildStore):
+    """FAILED 결과 쓰기를 붙잡는다 — 취소 콜백의 늦은 쓰기를 고정된 순서로 만든다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.unblock = threading.Event(), threading.Event()
+
+    def finish(self, record: BuildRecord, owner: str) -> bool:
+        if record.status == BuildStatus.FAILED:
+            self.entered.set()
+            self.unblock.wait(timeout=5)
+        return super().finish(record, owner)
+
+
+async def test_a_start_waits_for_the_previous_builds_late_write_before_claiming(gated):
+    """앞선 빌드의 점유 태스크가 놓은 뒤 늦게 오는 취소 기록이 끝나야 새 빌드가 점유한다."""
+    gated.builds = store = _HeldFailedStore()
+    await gated.start("custom")
+    first = gated.running[_KEY]
+    second = asyncio.ensure_future(gated.start("custom"))
+    first.cancel()  # 첫 태스크의 취소 콜백은 `second` 가 앞선 점유 태스크를 기다리는 동안 돈다
+    try:
+        assert await asyncio.to_thread(store.entered.wait, 5), "취소 기록이 시작되지 않았다"
+        done, _ = await asyncio.wait({second}, timeout=1.0)
+        assert not done, "앞선 빌드의 기록 쓰기가 끝나기 전에 점유했다"
+    finally:
+        store.unblock.set()
+
+    record = await asyncio.wait_for(second, timeout=5)
+    assert record.status == BuildStatus.BUILDING
+    assert gated.record_of(*_KEY).status == BuildStatus.BUILDING
+    gated.client.release.set()
+    assert (await gated.running[_KEY]).status == BuildStatus.BUILT
+    await _settled(gated)
+
+
+async def test_two_starts_waiting_on_the_previous_build_claim_once(gated):
+    """앞선 빌드의 늦은 쓰기를 함께 기다린 두 `start` 중 하나만 잡고 다른 하나는 RT_011 이다."""
+    gated.builds = store = _HeldFailedStore()
+    await gated.start("custom")
+    first = gated.running[_KEY]
+    waiters = [asyncio.ensure_future(gated.start("custom")) for _ in range(2)]
+    first.cancel()
+    try:
+        assert await asyncio.to_thread(store.entered.wait, 5), "취소 기록이 시작되지 않았다"
+    finally:
+        store.unblock.set()
+
+    done, pending = await asyncio.wait(waiters, timeout=5)
+    for left in pending:
+        left.cancel()
+    assert not pending, "새 빌드를 기다리며 붙잡혔다 — 겹친 start 는 곧바로 RT_011 이어야 한다"
+    claimed = [w.result() for w in done if w.exception() is None]
+    refused = [w.exception() for w in done if w.exception() is not None]
+    assert [r.status for r in claimed] == [BuildStatus.BUILDING]
+    assert [(type(e), e.code) for e in refused] == [(AaestroError, ErrorCode.RT_011)]
+
+    gated.client.release.set()
+    assert (await asyncio.wait_for(gated.running[_KEY], timeout=5)).status == BuildStatus.BUILT
+    await _settled(gated)

@@ -4033,3 +4033,404 @@ async def test_a_container_without_the_artifact_mounts_is_not_reattached(workspa
 
     assert touched[record.deployment_id].status == DeploymentStatus.LOST
     assert touched[record.deployment_id].error.endswith("(Mounts)")
+
+
+# --- sqlite 실패는 모든 공개 메서드에서 STOR_003 이고 잠금류만 재시도 가능 (#850) ----------------
+
+_DEPLOYMENT = DeploymentRecord(deployment_id="d1", graph="g", version="1.0.0", status="ready")
+_DEPLOYMENT_STORE_CALLS = {
+    "upsert": lambda s: s.upsert(_DEPLOYMENT),
+    "create": lambda s: s.create(_DEPLOYMENT),
+    "get": lambda s: s.get("d1"),
+    "list": lambda s: s.list(),
+}
+
+
+def _opened_deployment_store(tmp_path):
+    path = tmp_path / "deployments.db"
+    opened = SqliteDeploymentStore(path=path)
+    opened.list()  # 스키마를 만들고 연결을 연다
+    return opened, path
+
+
+def test_deployment_store_methods_on_a_locked_database_raise_retryable_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_locked_is_retryable
+
+    opened, path = _opened_deployment_store(tmp_path)
+
+    check_locked_is_retryable(opened, opened._conn, path, _DEPLOYMENT_STORE_CALLS)
+
+
+def test_deployment_store_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
+    from tests.fixtures.sqlite_faults import check_broken_is_permanent, drop_tables
+
+    opened, path = _opened_deployment_store(tmp_path)
+    drop_tables(path, ("deployments",))
+
+    check_broken_is_permanent(opened, _DEPLOYMENT_STORE_CALLS)
+
+
+def test_a_lock_while_opening_the_deployment_store_is_retryable_and_leaves_no_connection(
+    tmp_path, monkeypatch
+):
+    import sqlite3
+
+    path = tmp_path / "deployments.db"
+    holder = sqlite3.connect(path)
+    holder.execute("BEGIN EXCLUSIVE")
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0})
+    )
+    opened = SqliteDeploymentStore(path=path)
+    try:
+        with pytest.raises(AaestroError) as caught:
+            opened.list()
+    finally:
+        holder.rollback()
+        holder.close()
+
+    assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, True)
+    assert opened._conn is None
+    assert opened.list() == []
+
+
+def test_a_lock_during_migration_is_retryable_and_leaves_no_connection(tmp_path, monkeypatch):
+    """옛 스키마의 ALTER 가 잠금에 막히면 반쯤 마이그레이션된 연결을 남기지 않는다 (#850)."""
+    import sqlite3
+
+    path = tmp_path / "deployments.db"
+    with sqlite3.connect(path) as old:
+        old.execute(
+            "CREATE TABLE deployments (deployment_id TEXT PRIMARY KEY, graph TEXT, version TEXT, "
+            "status TEXT, agents TEXT, error TEXT, updated_at TEXT)"
+        )
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN IMMEDIATE")  # 읽기는 통과하고 ALTER (쓰기) 만 막는다
+    real_connect = sqlite3.connect
+    monkeypatch.setattr(
+        sqlite3, "connect", lambda *a, **kw: real_connect(*a, **{**kw, "timeout": 0})
+    )
+    opened = SqliteDeploymentStore(path=path)
+    try:
+        with pytest.raises(AaestroError) as caught:
+            opened.list()
+    finally:
+        holder.rollback()
+        holder.close()
+
+    assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, True)
+    assert opened._conn is None
+    assert opened.list() == []
+
+
+@pytest.mark.parametrize(
+    "bad", ["{not json", "5", '["not an agent"]'], ids=["json", "scalar", "shape"]
+)
+@pytest.mark.parametrize("read", [lambda s: s.get("d1"), lambda s: s.list()], ids=["get", "list"])
+def test_a_corrupted_deployment_row_reads_as_permanent_stor_003(tmp_path, read, bad):
+    import sqlite3
+
+    opened, path = _opened_deployment_store(tmp_path)
+    opened.upsert(_DEPLOYMENT)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE deployments SET agents = ?", (bad,))
+
+    with pytest.raises(AaestroError) as caught:
+        read(opened)
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError | TypeError)
+
+
+class _FailingRollback:
+    """ROLLBACK 만 실패하는 연결 대역 — 나머지는 실제 연결로 간다."""
+
+    def __init__(self, conn) -> None:
+        self._conn = conn
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+    def execute(self, sql, *args):
+        if sql == "ROLLBACK":
+            import sqlite3
+
+            raise sqlite3.OperationalError("database is locked")
+        return self._conn.execute(sql, *args)
+
+
+def test_a_failed_rollback_in_create_does_not_mask_the_original_error(tmp_path):
+    """원래 오류 (실제 sqlite 오류) 가 그대로 올라오고 ROLLBACK 실패는 WARN 으로만 남는다 (#850)."""
+    import sqlite3
+
+    from structlog.testing import capture_logs
+
+    opened, path = _opened_deployment_store(tmp_path)
+    real = opened._conn
+    with sqlite3.connect(path) as conn:
+        conn.execute("DROP TABLE deployments")  # BEGIN 은 통과하고 SELECT 가 실제로 실패한다
+    opened._conn = _FailingRollback(real)
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        opened.create(_DEPLOYMENT)
+
+    assert "no such table" in str(caught.value.__cause__)
+    assert caught.value.__cause__.__context__ is None
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert [e["error_code"] for e in logs if e["log_level"] == "warning"] == [ErrorCode.STOR_003]
+    assert opened._conn is None  # 버린 연결 — 다음 사용이 다시 연다
+
+
+def test_create_with_a_corrupted_existing_row_raises_permanent_stor_003_and_leaves_no_transaction(
+    tmp_path,
+):
+    import sqlite3
+    from dataclasses import replace
+
+    opened, path = _opened_deployment_store(tmp_path)
+    opened.upsert(_DEPLOYMENT)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE deployments SET agents = '{not json'")
+
+    with pytest.raises(AaestroError) as caught:
+        opened.create(replace(_DEPLOYMENT, deployment_id="d2"))
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert not opened._conn.in_transaction
+    with sqlite3.connect(path) as conn:  # 손상 행을 치우면 같은 저장소의 다음 create 가 성공한다
+        conn.execute("DELETE FROM deployments")
+    assert opened.create(replace(_DEPLOYMENT, deployment_id="d2")) == {}
+    assert opened.get("d2") is not None
+
+
+@pytest.mark.parametrize(
+    "bad", ["[[1]]", '"ab"', "5", "{not json"], ids=["nested", "str", "int", "json"]
+)
+def test_create_with_malformed_declared_names_raises_permanent_stor_003(tmp_path, bad):
+    import sqlite3
+    from dataclasses import replace
+
+    opened, path = _opened_deployment_store(tmp_path)
+    opened.upsert(_DEPLOYMENT)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE deployments SET declared = ?", (bad,))
+
+    with pytest.raises(AaestroError) as caught:
+        opened.create(replace(_DEPLOYMENT, deployment_id="d2", declared=("a",)))
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert not opened._conn.in_transaction
+
+
+def test_a_failed_rollback_after_a_decode_error_keeps_it_and_the_next_create_succeeds(tmp_path):
+    """원래 오류가 가려지지 않고, 버린 연결 대신 다음 호출이 새 연결로 성공한다 (#850)."""
+    import sqlite3
+    from dataclasses import replace
+
+    from structlog.testing import capture_logs
+
+    opened, path = _opened_deployment_store(tmp_path)
+    opened.upsert(_DEPLOYMENT)
+    with sqlite3.connect(path) as conn:
+        conn.execute("UPDATE deployments SET agents = '{not json'")
+    opened._conn = _FailingRollback(opened._conn)
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        opened.create(replace(_DEPLOYMENT, deployment_id="d2"))
+
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert "locked" not in str(caught.value)
+    assert [e["error_code"] for e in logs if e["log_level"] == "warning"] == [ErrorCode.STOR_003]
+    assert opened._conn is None
+    with sqlite3.connect(path) as conn:
+        conn.execute("DELETE FROM deployments")
+    assert opened.create(replace(_DEPLOYMENT, deployment_id="d2")) == {}
+    assert opened.get("d2") is not None
+
+
+# --- 손상 행의 모양은 열마다 거른다 — 부류 전체가 STOR_003 · 영구 (#850) -----------------------
+
+_AGENT = {
+    "name": "w",
+    "replica": 0,
+    "container_id": "c",
+    "image": "i",
+    "control_port": 1,
+    "token": "t",
+    "a2a_port": None,
+    "access_credential": "",
+}
+
+
+def _agents_json(**changes):
+    import json
+
+    return json.dumps([{**_AGENT, **changes}])
+
+
+def _stored_deployment(tmp_path, column, value):
+    """DB 행의 한 열을 바꿔 둔 저장소 — 문자열 열의 비문자열은 BLOB 으로 넣는다 (친화도 회피)."""
+    import sqlite3
+
+    opened, path = _opened_deployment_store(tmp_path)
+    opened.upsert(_DEPLOYMENT)
+    with sqlite3.connect(path) as conn:
+        conn.execute(f"UPDATE deployments SET {column} = ?", (value,))  # noqa: S608
+    return opened
+
+
+_MALFORMED_DEPLOYMENT_COLUMNS = [
+    *[(c, b"x") for c in ("graph", "version", "status", "updated_at", "a2a_secret")],
+    ("error", b"x"),
+    ("declared", "[[1]]"),
+    ("declared", '"ab"'),
+    ("declared", "5"),
+    ("declared", b"[]"),
+    ("model_overrides", "[]"),
+    ("model_overrides", '{"n": 1}'),
+    ("model_overrides", '{"n": []}'),
+    ("model_overrides", b"{}"),
+    ("agents", "{}"),
+    ("agents", "[5]"),
+    ("agents", b"[]"),
+    ("agents", _agents_json(name=["w"])),
+    ("agents", _agents_json(name=5)),
+    ("agents", _agents_json(replica="0")),
+    ("agents", _agents_json(replica=True)),
+    ("agents", _agents_json(control_port=None)),
+    ("agents", _agents_json(a2a_port="9")),
+    ("agents", _agents_json(token=None)),
+    ("agents", _agents_json(extra=1)),
+]
+
+
+@pytest.mark.parametrize(("column", "bad"), _MALFORMED_DEPLOYMENT_COLUMNS)
+@pytest.mark.parametrize(
+    "call",
+    [lambda s: s.get("d1"), lambda s: s.list(), lambda s: s.create(_replaced("d2"))],
+    ids=["get", "list", "create"],
+)
+def test_a_malformed_deployment_column_raises_permanent_stor_003(tmp_path, call, column, bad):
+    opened = _stored_deployment(tmp_path, column, bad)
+
+    with pytest.raises(AaestroError) as caught:
+        call(opened)
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError | TypeError)
+    assert not opened._conn.in_transaction
+
+
+def _replaced(deployment_id):
+    from dataclasses import replace
+
+    return replace(_DEPLOYMENT, deployment_id=deployment_id, declared=("a",))
+
+
+@pytest.mark.parametrize(
+    ("column", "good"),
+    [
+        ("declared", "[]"),
+        ("model_overrides", "{}"),
+        ("model_overrides", '{"n0": {"name": "m"}}'),
+        ("a2a_secret", ""),
+        ("error", None),
+        ("agents", "[]"),
+        ("agents", _agents_json()),
+        ("agents", _agents_json(a2a_port=9100, access_credential="c")),
+    ],
+)
+def test_boundary_deployment_rows_still_read_and_create(tmp_path, column, good):
+    opened = _stored_deployment(tmp_path, column, good)
+
+    assert opened.get("d1") is not None
+    assert len(opened.list()) == 1
+    assert opened.create(_replaced("d2")) == {}
+
+
+@pytest.mark.parametrize("call", [lambda s: s.list(), lambda s: s.create(_replaced("d2"))])
+def test_a_malformed_deployment_id_raises_permanent_stor_003(tmp_path, call):
+    opened = _stored_deployment(tmp_path, "deployment_id", b"x")
+
+    with pytest.raises(AaestroError) as caught:
+        call(opened)
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+
+
+@pytest.mark.parametrize("column", ["agents", "declared", "model_overrides"])
+@pytest.mark.parametrize(
+    "call",
+    [lambda s: s.get("d1"), lambda s: s.list(), lambda s: s.create(_replaced("d2"))],
+    ids=["get", "list", "create"],
+)
+def test_deeply_nested_json_in_a_deployment_row_is_permanent_stor_003(tmp_path, call, column):
+    """깊은 중첩은 RecursionError 로 오는데 RuntimeError 라 ValueError 만 받으면 새어 나간다."""
+    opened = _stored_deployment(tmp_path, column, "[" * 100_000)
+
+    with pytest.raises(AaestroError) as caught:
+        call(opened)
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, RecursionError)
+    assert not opened._conn.in_transaction
+
+
+def test_a_caller_error_in_create_stays_a_raw_type_error(tmp_path):
+    """저장소 행이 멀쩡할 때 호출자가 준 잘못된 이름은 저장소 실패가 아니다 (#850)."""
+    opened, _ = _opened_deployment_store(tmp_path)
+    opened.upsert(_DEPLOYMENT)
+
+    with pytest.raises(TypeError):
+        opened.create(_replaced_declared((["x"],)))
+    assert not opened._conn.in_transaction
+
+
+def _replaced_declared(declared):
+    from dataclasses import replace
+
+    return replace(_DEPLOYMENT, deployment_id="d2", declared=declared)
+
+
+@pytest.mark.parametrize(
+    "agent",
+    [
+        {**_AGENT, "zzsecret_key": 1},
+        {k: v for k, v in _AGENT.items() if k != "token"},
+    ],
+    ids=["unknown-key", "missing-key"],
+)
+def test_an_agent_with_the_wrong_keys_is_rejected_without_naming_the_keys(tmp_path, agent):
+    import json
+
+    opened = _stored_deployment(tmp_path, "agents", json.dumps([agent]))
+
+    with pytest.raises(AaestroError) as caught:
+        opened.get("d1")
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    cause = caught.value.__cause__
+    assert isinstance(cause, ValueError)
+    for text in (str(caught.value), str(cause)):
+        assert "zzsecret_key" not in text
+        assert "token" not in text
+
+
+def test_an_agent_entry_without_the_optional_keys_still_reads_and_creates(tmp_path):
+    """옛 기록은 a2a_port · access_credential 이 없다 — 선택 키는 필수가 아니다 (#850)."""
+    import json
+
+    old = {k: v for k, v in _AGENT.items() if k not in ("a2a_port", "access_credential")}
+    opened = _stored_deployment(tmp_path, "agents", json.dumps([old]))
+
+    found = opened.get("d1")
+    assert found is not None
+    assert found.agents[0].a2a_port is None
+    assert found.agents[0].access_credential == ""
+    assert len(opened.list()) == 1
+    assert opened.create(_replaced("d2")) == {}

@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
@@ -22,9 +23,10 @@ from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
+from aaestro.core.sqlite import sqlite_transient
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Iterator, Mapping, Sequence
     from pathlib import Path
 
 DOCKERFILE = "Dockerfile"
@@ -76,10 +78,23 @@ class MaterialStore(Protocol):
     def delete(self, agent: str, version: str) -> bool: ...
 
 
-def _storage_error(message: str, **details: str) -> AaestroError:
+def _storage_error(message: str, *, retryable: bool = False, **details: str) -> AaestroError:
     return AaestroError(
-        category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message=message, details=details
+        category=ErrorCategory.STORAGE,
+        code=ErrorCode.STOR_003,
+        message=message,
+        retryable=retryable,
+        details=details,
     )
+
+
+@contextlib.contextmanager
+def _sqlite_guard(message: str, **details: str) -> Iterator[None]:
+    """sqlite 실패를 STOR_003 으로 바꾼다 — 잠금류만 retryable."""
+    try:
+        yield
+    except sqlite3.Error as err:
+        raise _storage_error(message, retryable=sqlite_transient(err), **details) from err
 
 
 def _invalid(message: str, **details: object) -> AaestroError:
@@ -220,15 +235,24 @@ class SqliteMaterialStore:
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
+            conn: sqlite3.Connection | None = None
             try:
-                self._conn = sqlite3.connect(
+                conn = sqlite3.connect(
                     str(self.path), isolation_level=None, check_same_thread=False
                 )
-                self._conn.row_factory = sqlite3.Row
-                self._conn.execute(_SCHEMA)
+                conn.row_factory = sqlite3.Row
+                conn.execute(_SCHEMA)
+                self._conn = conn
             except sqlite3.Error as err:
+                # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
+                self._conn = None
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
                 raise _storage_error(
-                    "material store could not be opened", path=str(self.path)
+                    "material store could not be opened",
+                    retryable=sqlite_transient(err),
+                    path=str(self.path),
                 ) from err
         return self._conn
 
@@ -250,25 +274,25 @@ class SqliteMaterialStore:
         )
 
     def _insert(self, materials: Materials, statement: str) -> int:
-        try:
-            with self._lock:
-                cursor = self._connect().execute(
-                    statement,
-                    (
-                        materials.agent,
-                        materials.version,
-                        json.dumps(dict(materials.files)),
-                        materials.updated_at or _now(),
-                    ),
-                )
-        except sqlite3.Error as err:
-            raise _storage_error(
+        with (
+            _sqlite_guard(
                 "materials could not be stored", agent=materials.agent, version=materials.version
-            ) from err
+            ),
+            self._lock,
+        ):
+            cursor = self._connect().execute(
+                statement,
+                (
+                    materials.agent,
+                    materials.version,
+                    json.dumps(dict(materials.files)),
+                    materials.updated_at or _now(),
+                ),
+            )
         return cursor.rowcount
 
     def get(self, agent: str, version: str) -> Materials | None:
-        with self._lock:
+        with _sqlite_guard("materials could not be read", agent=agent, version=version), self._lock:
             row = (
                 self._connect()
                 .execute(
@@ -276,10 +300,18 @@ class SqliteMaterialStore:
                 )
                 .fetchone()
             )
-        return _row(row) if row else None
+        if row is None:
+            return None
+        try:
+            return _row(row)
+        except (ValueError, TypeError, RecursionError) as err:
+            # 손상된 행 (깨진 JSON) 도 저장소 읽기 실패다 — 다시 걸어도 같다
+            raise _storage_error(
+                "materials could not be decoded", agent=agent, version=version
+            ) from err
 
     def versions(self, agent: str) -> Sequence[str]:
-        with self._lock:
+        with _sqlite_guard("materials could not be listed", agent=agent), self._lock:
             rows = (
                 self._connect()
                 .execute("SELECT version FROM materials WHERE agent = ? ORDER BY version", (agent,))
@@ -288,7 +320,10 @@ class SqliteMaterialStore:
         return [row["version"] for row in rows]
 
     def delete(self, agent: str, version: str) -> bool:
-        with self._lock:
+        with (
+            _sqlite_guard("materials could not be deleted", agent=agent, version=version),
+            self._lock,
+        ):
             cursor = self._connect().execute(
                 "DELETE FROM materials WHERE agent = ? AND version = ?", (agent, version)
             )
@@ -296,10 +331,16 @@ class SqliteMaterialStore:
 
 
 def _row(row: sqlite3.Row) -> Materials:
+    files = json.loads(row["files"])
+    # 모양이 틀린 행은 여기서 거른다 — 나중에 `.files.get` 의 AttributeError 로 먼 곳에서 터진다
+    if not isinstance(files, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) for k, v in files.items()
+    ):
+        raise ValueError("materials row has malformed files")
     return Materials(
         agent=row["agent"],
         version=row["version"],
-        files=json.loads(row["files"]),
+        files=files,
         updated_at=row["updated_at"],
     )
 

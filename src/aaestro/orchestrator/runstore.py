@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import sqlite3
 import threading
@@ -21,6 +22,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import agent_name
+from aaestro.core.sqlite import sqlite_transient
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -70,12 +72,13 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
 
 
-def _storage_error(message: str, **details: str) -> AaestroError:
-    """Run 레지스트리 실패를 STORAGE 카테고리로 옮긴다."""
+def _storage_error(message: str, err: sqlite3.Error | None = None, **details: str) -> AaestroError:
+    """Run 레지스트리 실패를 STORAGE 카테고리로 옮긴다 — sqlite 잠금류만 retryable."""
     return AaestroError(
         category=ErrorCategory.STORAGE,
         code=ErrorCode.STOR_003,
         message=message,
+        retryable=err is not None and sqlite_transient(err),
         details=details,
     )
 
@@ -411,7 +414,12 @@ class SqliteRunStore:
             self._conn.execute(_SCHEMA)
             _migrate(self._conn)
         except sqlite3.Error as err:
-            raise _storage_error("run store could not be opened", path=str(self.path)) from err
+            # 반쯤 초기화된 연결을 남기지 않는다
+            conn = getattr(self, "_conn", None)
+            if conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    conn.close()
+            raise _storage_error("run store could not be opened", err, path=str(self.path)) from err
 
     def upsert(self, record: RunRecord) -> bool:
         """기록을 남긴다 — 기존 drain 요청은 보존한다."""
@@ -457,7 +465,9 @@ class SqliteRunStore:
                     _row(record),
                 )
         except sqlite3.Error as err:
-            raise _storage_error("run record could not be stored", run_id=record.run_id) from err
+            raise _storage_error(
+                "run record could not be stored", err, run_id=record.run_id
+            ) from err
         return cursor.rowcount > 0
 
     def create(self, record: RunRecord) -> bool:
@@ -476,7 +486,9 @@ class SqliteRunStore:
                     _row(record),
                 )
         except sqlite3.Error as err:
-            raise _storage_error("run record could not be created", run_id=record.run_id) from err
+            raise _storage_error(
+                "run record could not be created", err, run_id=record.run_id
+            ) from err
         return cursor.rowcount > 0
 
     def claim(self, run_id: str, owner: str, lease_until: float, *, now: float) -> bool:
@@ -491,7 +503,7 @@ class SqliteRunStore:
                     (owner, lease_until, _now(), run_id, now),
                 )
         except sqlite3.Error as err:
-            raise _storage_error("run could not be claimed", run_id=run_id) from err
+            raise _storage_error("run could not be claimed", err, run_id=run_id) from err
         return cursor.rowcount > 0
 
     def reopen(self, run_id: str, owner: str, lease_until: float, *, now: float) -> bool:
@@ -513,7 +525,7 @@ class SqliteRunStore:
                     (*live, owner, lease_until, _now(), run_id, *live, now),
                 )
         except sqlite3.Error as err:
-            raise _storage_error("run could not be reopened", run_id=run_id) from err
+            raise _storage_error("run could not be reopened", err, run_id=run_id) from err
         return cursor.rowcount > 0
 
     def renew(self, run_id: str, owner: str, lease_until: float) -> bool:
@@ -525,7 +537,7 @@ class SqliteRunStore:
                     (lease_until, run_id, owner),
                 )
         except sqlite3.Error as err:
-            raise _storage_error("run lease could not be renewed", run_id=run_id) from err
+            raise _storage_error("run lease could not be renewed", err, run_id=run_id) from err
         return cursor.rowcount > 0
 
     def release(self, run_id: str, owner: str, lease_until: float) -> None:
@@ -538,7 +550,7 @@ class SqliteRunStore:
                     (run_id, owner, lease_until),
                 )
         except sqlite3.Error as err:
-            raise _storage_error("run lease could not be released", run_id=run_id) from err
+            raise _storage_error("run lease could not be released", err, run_id=run_id) from err
 
     def get(self, run_id: str) -> RunRecord | None:
         """기록 조회 — 다른 프로세스가 쓴 것도 보인다."""
@@ -549,9 +561,9 @@ class SqliteRunStore:
                 ).fetchone()
             return _record(row) if row is not None else None
         except sqlite3.Error as err:
-            raise _storage_error("run record could not be read", run_id=run_id) from err
-        except ValueError as err:
-            # 손상된 행(깨진 JSON)도 저장소 읽기 실패다
+            raise _storage_error("run record could not be read", err, run_id=run_id) from err
+        except (ValueError, TypeError, RecursionError) as err:
+            # 손상된 행(깨진 JSON · 틀린 모양)도 저장소 읽기 실패다
             raise _storage_error("run record could not be decoded", run_id=run_id) from err
 
     def list(self, *, mode: str | None = None) -> Sequence[RunRecord]:
@@ -568,8 +580,8 @@ class SqliteRunStore:
                     ).fetchall()
             return [_record(row) for row in rows]
         except sqlite3.Error as err:
-            raise _storage_error("run records could not be listed") from err
-        except ValueError as err:
+            raise _storage_error("run records could not be listed", err) from err
+        except (ValueError, TypeError, RecursionError) as err:
             raise _storage_error("run records could not be decoded") from err
 
     def request_drain(self, run_id: str) -> bool:
@@ -581,7 +593,7 @@ class SqliteRunStore:
                     (_now(), run_id),
                 )
         except sqlite3.Error as err:
-            raise _storage_error("drain request could not be recorded", run_id=run_id) from err
+            raise _storage_error("drain request could not be recorded", err, run_id=run_id) from err
         return cursor.rowcount > 0
 
     def liveness(self) -> tuple[int, int]:
@@ -592,7 +604,7 @@ class SqliteRunStore:
                     "SELECT COUNT(*), COALESCE(SUM(transitions), 0) FROM runs"
                 ).fetchone()
         except sqlite3.Error as err:
-            raise _storage_error("run liveness could not be read") from err
+            raise _storage_error("run liveness could not be read", err) from err
         return int(count), int(transitions)
 
     def close(self) -> None:
@@ -600,7 +612,7 @@ class SqliteRunStore:
         try:
             self._conn.close()
         except sqlite3.Error as err:
-            raise _storage_error("run store could not be closed") from err
+            raise _storage_error("run store could not be closed", err) from err
 
 
 def _row(record: RunRecord) -> tuple[Any, ...]:
@@ -626,32 +638,56 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
     )
 
 
+def _expect(value: Any, kind: type | tuple[type, ...]) -> Any:
+    """저장된 값의 타입을 확인한다 — 틀리면 값을 싣지 않고 ValueError (STOR_003 으로 바뀐다)."""
+    kinds = kind if isinstance(kind, tuple) else (kind,)
+    # bool 은 int 의 하위 타입이다 — 숫자 자리에 받지 않는다
+    if not isinstance(value, kinds) or isinstance(value, bool):
+        raise ValueError("run row has a malformed column")
+    return value
+
+
 def _record(row: sqlite3.Row) -> RunRecord:
-    """저장 행을 기록으로 — 마이그레이션 전 DB (읽기 전용) 의 없는 컬럼은 기본값으로 읽는다."""
+    """저장 행을 기록으로 — 마이그레이션 전 DB (읽기 전용) 의 없는 컬럼은 기본값으로 읽는다.
+
+    저장소 파일은 손으로 고쳐지거나 깨질 수 있다 — 모든 열의 모양을 확인해 틀린 값이 먼 곳에서
+    터지지 않게 한다 (ValueError · TypeError → STOR_003).
+    """
     present = set(row.keys())
 
     def column(name: str) -> Any:
         return row[name] if name in present else _ADDED_COLUMNS[name][1]
 
+    overrides = _expect(json.loads(_expect(column("model_overrides"), str)), dict)
+    for node, override in overrides.items():
+        _expect(node, str)
+        _expect(override, dict)
+    spaces = _expect(json.loads(_expect(column("memory_spaces"), str)), dict)
+    for alias, ref in spaces.items():
+        _expect(alias, str)
+        _expect(ref, str)
+    agents = _expect(json.loads(_expect(column("agents"), str)), list)
+    for name in agents:
+        _expect(name, str)
     return RunRecord(
-        run_id=row["run_id"],
-        graph=row["graph"],
-        mode=row["mode"],
-        status=row["status"],
-        iteration=row["iteration"],
-        failure_streak=row["failure_streak"],
-        drain=bool(row["drain"]),
-        updated_at=row["updated_at"],
-        model_overrides=json.loads(column("model_overrides")),
-        memory_spaces=json.loads(column("memory_spaces")),
-        agents=tuple(json.loads(column("agents"))),
-        transitions=column("transitions"),
-        owner=column("owner"),
-        lease_until=column("lease_until"),
-        epoch=column("epoch"),
-        origin_iteration=column("origin_iteration"),
-        origin_attempt=column("origin_attempt"),
-        nonce=column("nonce"),
+        run_id=_expect(row["run_id"], str),
+        graph=_expect(row["graph"], str),
+        mode=_expect(row["mode"], str),
+        status=_expect(row["status"], str),
+        iteration=_expect(row["iteration"], int),
+        failure_streak=_expect(row["failure_streak"], int),
+        drain=bool(_expect(row["drain"], int)),
+        updated_at=_expect(row["updated_at"], str),
+        model_overrides=overrides,
+        memory_spaces=spaces,
+        agents=tuple(agents),
+        transitions=_expect(column("transitions"), int),
+        owner=_expect(column("owner"), str),
+        lease_until=_expect(column("lease_until"), (int, float)),
+        epoch=_expect(column("epoch"), int),
+        origin_iteration=_expect(column("origin_iteration"), int),
+        origin_attempt=_expect(column("origin_attempt"), int),
+        nonce=_expect(column("nonce"), str),
     )
 
 
