@@ -34,7 +34,7 @@ and a value YAML cannot construct (`!!int abc`, `2024-02-30`) as
 control plane, Memory Service) print the file and the offending keys on one line and exit
 non-zero. A misspelled narrowing declaration (`allowed_tool`, `egres`,
 `mod`) therefore cannot fall back to a wider default. Declarations in the rules that the v0.1
-schema does not accept yet (e.g. graph node `decision`, memoryset
+schema does not accept yet (e.g. memoryset
 `compaction.importance`) are rejected the same way.
 
 The agent daemon inside the container validates its manifest with the same strictness as the
@@ -964,7 +964,16 @@ modules/decisionsets/research-triage/0.1.0/
 - The question-level `bands` merge field by field over `defaults.bands` (`bands: {act_at: 0.7}` keeps the
   default `reject_at`); a merged result with `act_at <= reject_at` is `MOD_003`.
 - Wired in agentd: the recall filter and the input screen of tool results (#596) and of recalled
-  memory (#785), and tool gates (#597). Not yet wired: graph decision nodes.
+  memory (#785), tool gates (#597), and graph decision nodes (#598).
+- A graph node may declare `decision: {question: alias.question, state: {piece: state.field}}` next to
+  `agent` (no `input_map` or `model`, `VAL_002`). Topology validation (`GRAPH_001`): the node needs an
+  unconditional out-edge, `output_map` may read only `decision.value|band|probability|distribution`, and
+  `state` may name only declared state fields. Deployment validation (finding `decision_nodes`): the node's
+  agent must declare `spec.decision` and resolve the question (`MOD_001`); mismatched `state` pieces are
+  `MOD_004`. agentd answers such a task with one decision, no LLM loop (0 tokens); when the provider is
+  missing or fails the output is `band: uncertain`, `value: null` with a WARN, so the default edge takes
+  the original path. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
+  default), and custom entrypoint / echo executors have no decision branch.
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced
 as `alias.question`:

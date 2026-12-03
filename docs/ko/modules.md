@@ -30,7 +30,7 @@ Aaestro 에서 배포 가능한 모든 것은 모듈입니다: 솔루션은 버�
 으로 보고됩니다. `aaestro validate` 와 프로세스 진입점(agentd · control
 plane · Memory Service)은 파일과 문제의 키를 한 줄로 출력하고 비정상 종료합니다. 그래서 좁히는 선언의
 오타(`allowed_tool`, `egres`, `mod`)가 더 넓은 기본값으로 바뀌지 않습니다. 규약에는 있으나
-v0.1 스키마가 아직 받지 않는 선언(그래프 노드 `decision`, memoryset
+v0.1 스키마가 아직 받지 않는 선언(memoryset
 `compaction.importance` 등)도 같은 방식으로 거절됩니다.
 
 컨테이너 안의 에이전트 데몬도 control plane 과 같은 엄격도로 manifest 를 검증하므로 "검증을
@@ -881,7 +881,15 @@ modules/decisionsets/research-triage/0.1.0/
 - 질문의 `bands` 는 `defaults.bands` 위에 필드 단위로 병합된다 (`bands: {act_at: 0.7}` 이면
   `reject_at` 은 defaults 의 값). 병합 결과가 `act_at <= reject_at` 이면 `MOD_003`.
 - agentd 에 연결된 것: 회상 필터, 도구 결과 (#596) 와 회상 기억 (#785) 의 입력 판별, 도구 게이트
-  (#597). 아직 연결되지 않은 것: 그래프 decision 노드.
+  (#597), 그래프 decision 노드 (#598).
+- 그래프 노드는 `agent` 옆에 `decision: {question: alias.question, state: {조각: state.필드}}` 를 선언할 수
+  있다 (`input_map` · `model` 은 선언 불가, `VAL_002`). 토폴로지 검증 (`GRAPH_001`): 조건 없는 out-edge 가
+  있어야 하고, `output_map` 은 `decision.value|band|probability|distribution` 만 읽으며, `state` 는 선언된
+  state 필드만 가리킨다. 배포 검증 (finding `decision_nodes`): 노드 에이전트가 `spec.decision` 을 선언하고
+  질문이 해석돼야 하며 (`MOD_001`), `state` 조각이 어긋나면 `MOD_004` 다. agentd 는 이 태스크를 LLM 루프
+  없이 결정 한 번 (0 토큰) 으로 답한다. provider 가 없거나 실패하면 출력은 `band: uncertain`,
+  `value: null` 과 WARN 이라 기본 edge 가 원래 경로로 보낸다. 아직 없는 것: 노드 `timeout_s` 기본값
+  `decision.timeout_s` (일반 노드 기본값을 쓴다), 커스텀 entrypoint · echo 실행기는 decision 분기가 없다.
 
 에이전트는 `spec.decision` 에 디시전셋을 붙이고 provider 를 정한다. 질문은 `alias.question` 으로 가리킨다:
 
