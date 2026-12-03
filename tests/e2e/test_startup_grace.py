@@ -10,7 +10,6 @@ agentd 가 기동 예산(서버당 15초)을 다 쓰고 degraded 로 계속한�
 
 from __future__ import annotations
 
-import json
 import shutil
 import time
 from collections.abc import Iterator
@@ -25,7 +24,6 @@ from tests.e2e.conftest import (
     REPO_ROOT,
     api,
     deployed_containers,
-    memory_tokens,
     plane_healthy,
     start_plane,
     stop,
@@ -66,11 +64,7 @@ def plane_with(tmp_path: Path, grace: float, ready_timeout: float) -> Iterator[d
     config = yaml.safe_load((config_dir / "e2e.yaml").read_text(encoding="utf-8"))
     config["runtime"]["health_check"]["startup_grace_s"] = grace
     (config_dir / "e2e.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
-    process = start_plane(
-        config_dir, tokens_path, env={"AAESTRO_REPO_ROOT": str(workspace(tmp_path))}
-    )
+    process = start_plane(config_dir, env={"AAESTRO_REPO_ROOT": str(workspace(tmp_path))})
     try:
         until(plane_healthy, what="control plane health")
         yield {"process": process}

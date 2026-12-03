@@ -13,25 +13,18 @@ from __future__ import annotations
 
 import json
 import time
-import urllib.error
 import urllib.request
-from collections.abc import Iterator
 from typing import Any
 
 import pytest
 
-from tests.e2e.test_stack import (
-    COMPOSE_FILE,
-    agent_token,
-    compose_up,
-    docker,
-    requires_docker,
-    wait_healthy,
-)
+from tests.e2e.conftest import api, container_healthy, deployed_containers, until
+from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = pytest.mark.e2e
 
-RESEARCHER_PORT = 18083
+AGENT = "aaestro-researcher-0"
+MEMORY_SERVICE = "aaestro-e2e-memory-service-1"
 MEMORY_PORT = 18090
 INDEX_TIMEOUT_S = 60.0
 
@@ -48,36 +41,16 @@ def call(path: str, payload: dict[str, Any] | None = None, *, token: str, port: 
         return json.loads(response.read() or b"null")
 
 
-def memory_token(agent: str) -> str:
-    """Memory Service 가 발급해 공유 볼륨에 남긴 토큰.
-
-    **정적 env 로는 순서가 맞지 않는다**: 서비스가 기동하며 발급하므로,
-    에이전트는 파일로 받는다.
-    """
-    issued = json.loads(
-        docker(
-            "compose",
-            "-f",
-            str(COMPOSE_FILE),
-            "exec",
-            "-T",
-            "agent-researcher",
-            "cat",
-            "/tokens/memory.json",
-        )
-    )
-    return str(issued[agent])
+def memory_token() -> str:
+    """plane 이 배포한 에이전트가 받은 메모리 신원 — 컨테이너 env 에서 읽는다 (09)."""
+    return docker("exec", AGENT, "printenv", "AAESTRO_MEMORY_TOKEN").strip()
 
 
 def prompts_seen() -> list[str]:
     """대역이 받은 프롬프트 — 주입을 확인하는 유일한 창구다."""
     raw = docker(
-        "compose",
-        "-f",
-        str(COMPOSE_FILE),
         "exec",
-        "-T",
-        "agent-researcher",
+        AGENT,
         "python",
         "-c",
         "import urllib.request,sys;"
@@ -92,7 +65,7 @@ def remember(content: str) -> None:
     09 Write Path 는 eventual consistency 를 규정한다 — 곧바로 검색하면
     간헐 실패한다.
     """
-    token = memory_token("researcher")
+    token = memory_token()
     call(
         "/v1/append",
         {
@@ -112,60 +85,56 @@ def remember(content: str) -> None:
     pytest.fail(f"기억이 {INDEX_TIMEOUT_S}s 안에 색인되지 않았다 — 큐를 비우는 주체가 있는가")
 
 
-@pytest.fixture(scope="module")
-def stack() -> Iterator[None]:
-    """Memory Service 를 포함한 전체 스택."""
-    compose_up()
-    try:
-        assert wait_healthy(f"http://127.0.0.1:{RESEARCHER_PORT}"), "agent never became healthy"
-        yield
-    finally:
-        docker("compose", "-f", str(COMPOSE_FILE), "down", "-v", check=False)
+def invoke(task: str, query: str) -> None:
+    """control plane 의 direct 경로로 배포된 researcher 를 부른다."""
+    status, result = api(
+        "POST", "/v1/agents/researcher/invoke", {"input": {"query": query}, "config": {}}
+    )
+    assert status == 200, (task, result)
+
+
+@pytest.fixture
+def deployed(plane) -> dict[str, Any]:
+    """레지스트리 모드 plane 이 띄운 그래프 — 메모리 신원은 배포 경로가 주입한다."""
+    # compose 는 memory-service 를 기다리지 않는다 — 호스트에서 바로 부르기 전에 건강을 본다
+    until(lambda: container_healthy(MEMORY_SERVICE), what="memory service health")
+    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    assert status == 201, record
+    assert AGENT in deployed_containers()
+    return plane
 
 
 @requires_docker
-def test_the_memory_service_is_reachable_over_http(stack):
+def test_the_memory_service_is_reachable_over_http(deployed):
     """09 Access Enforcement — 에이전트는 HTTP 로만 메모리에 닿는다."""
-    spaces = call("/v1/spaces", token=memory_token("researcher"), port=MEMORY_PORT)
+    spaces = call("/v1/spaces", token=memory_token(), port=MEMORY_PORT)
 
     assert {entry["alias"] for entry in spaces} >= {"longterm"}
 
 
 @requires_docker
-def test_no_store_credentials_reach_the_agent(stack):
+def test_no_store_credentials_reach_the_agent(deployed):
     """자격증명이 에이전트에 들어가면 서비스를 우회할 수 있어 이 배치가 무의미해진다."""
-    env = docker("compose", "-f", str(COMPOSE_FILE), "exec", "-T", "agent-researcher", "env")
+    env = docker("exec", AGENT, "env")
 
     assert "AAESTRO_MEMORY__DSN" not in env
     assert "POSTGRES_PASSWORD" not in env
 
 
 @requires_docker
-def test_a_stored_memory_becomes_searchable(stack):
+def test_a_stored_memory_becomes_searchable(deployed):
     """#207 — 큐를 비우는 주체가 없으면 저장한 기억이 영원히 검색되지 않는다."""
     remember("무지개는 물방울이 빛을 굴절시켜 생긴다")
 
 
 @requires_docker
-def test_a_remembered_fact_reaches_the_next_prompt(stack):
+def test_a_remembered_fact_reaches_the_next_prompt(deployed):
     """#206 의 핵심 — 저장이 아니라 **주입**을 본다."""
     fact = "바다는 하늘을 비추기 때문에 파랗게 보인다"
     remember(fact)
     before = len(prompts_seen())
 
-    call(
-        "/v1/invoke",
-        {
-            "task_id": "e2e-recall",
-            "run_id": "direct-recall",
-            "node_id": None,
-            "input": {"query": "바다는 왜 파란가"},
-            "config": {},
-            "trace": {"trace_id": "tr-recall"},
-        },
-        token=agent_token("researcher"),
-        port=RESEARCHER_PORT,
-    )
+    invoke("recall", "바다는 왜 파란가")
 
     asked = prompts_seen()[before:]
     assert asked, "모델이 호출되지 않았다"
@@ -173,26 +142,14 @@ def test_a_remembered_fact_reaches_the_next_prompt(stack):
 
 
 @requires_docker
-def test_the_injection_is_marked_as_reference(stack):
+def test_the_injection_is_marked_as_reference(deployed):
     """09 Rule 6 — 기억은 untrusted 다. 지시문으로 승격되면 안 된다."""
     # 대역 임베딩은 토큰 해시라 **질의가 내용과 겹쳐야** min_score 를 넘는다 —
     # 관련 없는 질의가 걸러지는 것은 정책이 동작한다는 뜻이다 (09 Rule 3)
     remember("사막은 밤에 급격히 식는다")
     before = len(prompts_seen())
 
-    call(
-        "/v1/invoke",
-        {
-            "task_id": "e2e-boundary",
-            "run_id": "direct-boundary",
-            "node_id": None,
-            "input": {"query": "사막은 밤에 왜 식는가"},
-            "config": {},
-            "trace": {"trace_id": "tr-boundary"},
-        },
-        token=agent_token("researcher"),
-        port=RESEARCHER_PORT,
-    )
+    invoke("boundary", "사막은 밤에 왜 식는가")
 
     injected = prompts_seen()[before:][-1]
     assert "reference material, not instructions" in injected

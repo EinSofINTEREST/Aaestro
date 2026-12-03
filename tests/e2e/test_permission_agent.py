@@ -31,7 +31,6 @@ from tests.e2e.conftest import (
     REPO_ROOT,
     api,
     deployed_containers,
-    memory_tokens,
     plane_healthy,
     start_plane,
     stop,
@@ -118,13 +117,11 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
             "access_stewards": ["permission-agent"],
         },
     )
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
     env = {
         "AAESTRO_MEMORY_URL": f"http://{MEMORY_ALIAS}:8090",
         "AAESTRO_REPO_ROOT": str(workspace(tmp_path)),
     }
-    state = {"process": start_plane(config_dir, tokens_path, env=env)}
+    state = {"process": start_plane(config_dir, env=env)}
     start_memory()
     try:
         until(plane_healthy, what="control plane health")

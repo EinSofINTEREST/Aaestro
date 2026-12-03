@@ -22,7 +22,6 @@ from tests.e2e.conftest import (
     REPO_ROOT,
     api,
     deployed_containers,
-    memory_tokens,
     plane_healthy,
     start_plane,
     stop,
@@ -72,11 +71,7 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
     build_sidecar_image(tmp_path)
     remove_sidecars()
     config_dir = write_config(tmp_path)
-    tokens_path = tmp_path / "memory.json"
-    tokens_path.write_text(json.dumps(memory_tokens()), encoding="utf-8")
-    process = start_plane(
-        config_dir, tokens_path, env={"AAESTRO_REPO_ROOT": str(workspace(tmp_path))}
-    )
+    process = start_plane(config_dir, env={"AAESTRO_REPO_ROOT": str(workspace(tmp_path))})
     try:
         until(plane_healthy, what="control plane health")
         yield {"process": process}
