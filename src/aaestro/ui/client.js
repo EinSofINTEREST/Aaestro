@@ -198,6 +198,7 @@ function pruned(value) {
 
 // 서버가 GET 에 채우는 AgentManifest 의 기본값 — 같은 값은 숨은 선언이 아니다 (#388).
 // JSON 리터럴이다: tests/unit/orchestrator/test_ui.py 가 파싱해 스키마의 실제 기본값과 대조한다.
+// shortcut: spec 최상위 · space/stdio mcp 항목만 다룬다 — 선언한 블록 안쪽의 하위 기본값(volumes[].read_only · sidecar port/path · decision 의 uncertain 등)은 남는다. 그것이 혼동을 주면 model_fields 재귀 대조 테스트와 함께 넓힌다.
 // null · 빈 값은 pruned 가 걷으므로 적지 않는다. memory_space · mcp_server 는 목록 항목 한 개의 기본값이다.
 export const AGENT_DEFAULTS = {"spec":{"a2a":{"capabilities":{"push_notifications":false,"streaming":false}},"runtime":{"max_concurrent_tasks":4,"replicas":1,"resources":{"cpu":"1.0","memory":"1Gi"}}},"memory_space":{"mode":"rw"},"mcp_server":{"optional":false}};
 
