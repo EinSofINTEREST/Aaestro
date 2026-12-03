@@ -198,7 +198,7 @@ function pruned(value) {
 
 // patchAgent 가 덮어쓰는 키(폼이 다루는 것)를 뺀 나머지 — 저장해도 그대로 남는 숨은 선언이다 (#388).
 // patchAgent 와 같은 원본 규칙: 이름이 다르거나 원본이 없으면 아무것도 남지 않으므로 null.
-// 폼 키 목록을 patchAgent 와 함께 고친다. skillsets · memory.spaces 는 ref 단위로 폼이 다루므로 뺀다.
+// 폼 키 목록을 patchAgent 와 함께 고친다. skillsets 는 ref 단위로 폼이 다루므로 뺀다.
 export function hiddenDeclarations(original, form) {
   if (!original || original.metadata?.name !== form.name) return null;
   const doc = structuredClone(original);
@@ -208,7 +208,10 @@ export function hiddenDeclarations(original, form) {
   delete spec.model?.provider; delete spec.model?.name;
   delete spec.promptset?.ref;
   delete spec.skillsets;
-  delete spec.memory?.spaces;
+  // 폼은 ref 만 안다 — as · mode · writers 가 있는 space 는 ref 와 함께 숨은 선언이다
+  if (spec.memory?.spaces) {
+    spec.memory.spaces = spec.memory.spaces.filter((sp) => Object.keys(sp).some((k) => k !== "ref"));
+  }
   delete spec.runtime?.image; delete spec.runtime?.env_allowlist;
   delete spec.entrypoint;
   delete spec.a2a?.enabled;

@@ -104,9 +104,11 @@ runtime block (image, entrypoint, `env_allowlist`, whether A2A is exposed).
 Declarations the form does not cover (`model.fallbacks` · `retry` · `circuit` · `effort` ·
 `max_tokens`, `mcp`, `runtime.resources` · `egress` · `volumes`, `a2a.capabilities`, …) are kept
 on save, so the editor lists them in a read-only **declarations not in the form** block (JSON) under
-the form. The block is hidden for a new agent and after a rename, since neither uses the original.
-Because they are kept, changing the model leaves the hidden `fallbacks` in place: a warning appears
-as soon as the model changes, and a second one when the new primary equals a hidden fallback (the
+the form (including a memory space's `as` and `mode`). The block shows the declaration a save
+would start from: the loaded agent's, or — if the name field is changed to another existing
+agent — that agent's. It is hidden for a name that does not exist yet.
+Because they are kept, changing the model leaves the hidden `fallbacks` in place: when the declaration has hidden `fallbacks`, a warning
+appears as soon as the model changes, and a second one when the new primary equals a hidden fallback (the
 server would refuse it as `fallback repeats the primary`) — remove that entry from
 `model.fallbacks` through the API or CLI. The block is display only and shows no secret values (a
 manifest holds key names only).

@@ -210,6 +210,7 @@ def test_the_agent_editor_shows_what_its_form_does_not_cover():
     app = (UI_ROOT / "app.js").read_text(encoding="utf-8")
     html = (UI_ROOT / "index.html").read_text(encoding="utf-8")
 
-    assert "hiddenDeclarations(loadedAgent" in app and "modelChangeNotices(loadedAgent" in app
+    assert "agentBase(form.name)" in app  # 저장과 같은 원본 규칙
+    assert "hiddenDeclarations(base" in app and "modelChangeNotices(base" in app
     assert 'id="agent-hidden" hidden' in html and 'id="agent-notices"' in html
     assert "innerHTML" not in app.split("function refreshAgentHidden")[1].split("\n}")[0]

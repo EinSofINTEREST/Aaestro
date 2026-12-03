@@ -506,9 +506,9 @@ def test_saving_an_existing_name_without_loading_patches_the_server_declaration(
     body = last_put(ui)[1]
     assert hidden_blocks(body) == hidden_blocks(original)
     norm(body)
-    # 저장한 문서가 다음 저장의 원본이다 — 서버를 다시 읽지 않는다
+    # 저장한 문서가 다음 저장의 원본이다 — 서버를 다시 읽지 않는다 (미리보기 조회 1 + 첫 저장 1)
     ui.save()
-    assert ui.fake.log.count("GET /v1/agents/rich") == 1
+    assert ui.fake.log.count("GET /v1/agents/rich") == 2
     assert hidden_blocks(last_put(ui)[1]) == hidden_blocks(original)
 
 
@@ -602,7 +602,19 @@ def test_hidden_declarations_and_model_notices_are_shown_before_saving(ui):
     notices = page.locator("#agent-notices li").all_text_contents()
     assert len(notices) == 2 and "model.fallbacks" in notices[1]
 
-    # 이름을 바꾸면 새 에이전트다 — 원본이 쓰이지 않으니 영역도 경고도 사라진다
+    # 이름을 다른 기존 에이전트로 바꾸면 저장이 그 선언을 원본으로 쓴다 — 영역도 따른다
+    page.fill("#agent-form [name=name]", "ghost")
+    page.wait_for_function(
+        "() => !document.querySelector('#agent-hidden').hidden &&"
+        " document.querySelector('#agent-notices li')"
+    )
+    assert page.is_visible(region)
+    assert len(page.locator("#agent-notices li").all_text_contents()) == 2
+    page.fill("#agent-form [name=name]", "min")  # 숨은 fallbacks 가 없는 기존 에이전트
+    page.wait_for_function("() => document.querySelector('#agent-notices li') === null")
+
+    # 없는 이름은 새 에이전트다 — 원본이 쓰이지 않으니 영역도 경고도 사라진다
     page.fill("#agent-form [name=name]", "renamed")
+    page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
     assert page.is_hidden(region)
     assert page.locator("#agent-notices li").count() == 0

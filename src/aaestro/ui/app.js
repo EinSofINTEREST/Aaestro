@@ -417,14 +417,21 @@ function showAgent(doc) {
   refreshAgentHidden();
 }
 
-// 폼에 없는 선언과 모델 변경 경고 — 원본(loadedAgent)과 지금 폼 값으로 매번 다시 그린다 (#388)
-function refreshAgentHidden() {
+// 폼에 없는 선언과 모델 변경 경고 — 저장이 쓰는 원본(agentBase 와 같은 규칙)과 지금 폼 값으로 다시 그린다 (#388).
+// 이름 입력이 다른 기존 에이전트를 가리키면 그 선언이 원본이다. 조회가 비동기라 마지막 호출만 반영한다.
+let hiddenSeq = 0;
+async function refreshAgentHidden() {
   const f = agentForm;
   const form = { name: f.name.value.trim(), provider: f.provider.value.trim(), model: f.model.value.trim() };
-  const hidden = hiddenDeclarations(loadedAgent, form);
+  const seq = ++hiddenSeq;
+  let base;
+  try { base = await agentBase(form.name); }
+  catch (err) { if (seq === hiddenSeq) report(err); return; }
+  if (seq !== hiddenSeq) return;
+  const hidden = hiddenDeclarations(base, form);
   $("#agent-hidden").hidden = !hidden;
   $("#agent-hidden-json").textContent = hidden ? JSON.stringify(hidden, null, 2) : "";
-  $("#agent-notices").replaceChildren(...modelChangeNotices(loadedAgent, form)
+  $("#agent-notices").replaceChildren(...modelChangeNotices(base, form)
     .map((text) => el("li", { className: "warning", textContent: `경고: ${text}` })));
 }
 for (const name of ["name", "provider", "model"]) agentForm[name].addEventListener("input", refreshAgentHidden);

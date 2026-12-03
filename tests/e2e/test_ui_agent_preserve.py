@@ -217,7 +217,14 @@ def hidden(page, original, **form):
 def test_hidden_declarations_are_what_patch_agent_keeps_but_the_form_lacks(page):
     shown = hidden(page, ORIGINAL)["hidden"]
 
-    assert set(shown["spec"]) == {"model", "mcp", "a2a", "runtime"}
+    assert set(shown["spec"]) == {"model", "memory", "mcp", "a2a", "runtime"}
+    # patchAgent 가 보존하는 space 의 별칭 · mode 도 숨은 선언이다 (ref 로 식별)
+    space = shown["spec"]["memory"]["spaces"][0]
+    assert (space["ref"], space["alias"], space["mode"]) == (
+        "memorysets/agent-longterm@0.1.0",
+        "longterm",
+        "ro",
+    )
     assert set(shown["spec"]["model"]) == {"max_tokens", "effort", "fallbacks", "retry", "circuit"}
     assert set(shown["spec"]["runtime"]) >= {"resources"}
     assert "env_allowlist" not in shown["spec"]["runtime"]
