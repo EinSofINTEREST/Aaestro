@@ -200,6 +200,9 @@ class FileSecretSource:
         except ValueError:
             return {}
         masked = ["<key>" if part == where.key else part for part in parts]
+        # 링크가 다른 이름의 파일을 가리키면 그 이름도 비밀 자리일 수 있다 — 파일 조각은 가린다
+        if where.key is not None and masked and not os.path.isdir(path):  # noqa: PTH112 — Path.is_dir 는 EACCES 를 올린다
+            masked[-1] = "<key>"
         return {"path": safe_label("/".join(masked) or ".")}
 
     def _is_key(self, entry: os.DirEntry[str], where: _Where) -> bool:
@@ -244,7 +247,7 @@ class FileSecretSource:
         except SkillViolation as violation:
             # 사유 뒤의 ": <위치>" 는 키 이름을 싣는다 — 사유만 옮긴다
             problem = violation.problem.rpartition(": ")[0] or violation.problem
-            raise where.error(problem) from None
+            raise_detached(where.error(problem))
 
     def _visitor(self, where: _Where) -> Callable[[Path], None]:
         def check(directory: Path) -> None:

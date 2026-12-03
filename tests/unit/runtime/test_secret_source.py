@@ -538,3 +538,46 @@ def test_keys_lists_regular_files_and_inside_links_only(root, tmp_path):
     (root / "global" / "DIRLINK_KEY").symlink_to("DIR_KEY")
 
     assert FileSecretSource(root).keys(GLOBAL, None) == {"FILE_KEY", "LINK_KEY", "real"}
+
+
+# --- 링크 대상 이름 가리기 · 원인 체인 (#892 리뷰) ---------------------------------
+
+LEAKY_NAME = "sk_live_FAKE"
+
+
+def test_link_target_file_name_is_masked_in_the_other_readable_warning(root):
+    put(root, f"global/{LEAKY_NAME}", FAKE, mode=0o644)
+    (root / "global" / "KEY").symlink_to(LEAKY_NAME)
+
+    with capture_logs() as logs:
+        FileSecretSource(root).value(GLOBAL, None, "KEY")
+
+    warnings = [e for e in logs if e["event"] == "secret file is readable by others"]
+    assert [w["path"] for w in warnings] == ["global/<key>"]
+    assert LEAKY_NAME not in repr(logs)
+
+
+def test_link_target_file_name_is_masked_in_os_error_details(root):
+    put(root, f"global/{LEAKY_NAME}", FAKE, mode=0o000)
+    (root / "global" / "KEY").symlink_to(LEAKY_NAME)
+
+    with pytest.raises(AaestroError) as exc_info:
+        FileSecretSource(root).value(GLOBAL, None, "KEY")
+
+    err = exc_info.value
+    assert err.code == "CFG_002"
+    assert err.details["path"] == "global/<key>"
+    assert LEAKY_NAME not in repr(err.details) + str(err)
+
+
+@pytest.mark.parametrize("target", ["nowhere", "../../outside"])
+def test_link_validation_error_drops_the_cause_and_context(root, target):
+    (root / "global").mkdir()
+    (root / "global" / "KEY").symlink_to(target)
+
+    with pytest.raises(AaestroError) as exc_info:
+        FileSecretSource(root).value(GLOBAL, None, "KEY")
+
+    # 원인 SkillViolation 이 키 이름이 든 위치를 쥔다 — 체인을 모두 끊는다
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
