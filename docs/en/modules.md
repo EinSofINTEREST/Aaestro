@@ -315,8 +315,9 @@ Answer it.
   `(omitted: <variable>)` — and otherwise it is `(omitted)`. The source is decided statically when
   the template compiles: a context name (`{{ x }}`) or an attribute / subscript chain on one
   (`{{ x.y }}`, `{{ x[0] }}`) names its root; filters, concatenation, calls, conditionals and local
-  names (loop targets, `set`, `with`, macro arguments, including a local that shadows a declared
-  variable) carry no name. The name is carried only when it is a variable of this render, an ASCII
+  names (loop targets, `set`, `with`, macro arguments) carry no name — a template that assigns a
+  name anywhere (even after the output or inside an `if` branch) gives `(omitted)` for every
+  output of that name. The name is carried only when it is a variable of this render, an ASCII
   identifier and at most 64 characters (`MAX_OMISSION_NAME_CHARS`, never cut) — a global (`range`)
   or a longer name gives `(omitted)`. The placeholders add at most 1,200 characters over the budget
   (`OMISSION_RESERVE` — 16 placeholders with a 64-character name). The render-limit check allows

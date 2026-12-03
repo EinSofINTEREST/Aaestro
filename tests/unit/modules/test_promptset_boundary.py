@@ -1224,6 +1224,7 @@ def test_omitted_output_of_one_variable_names_it(tmp_path, tail, name):
         "{% macro m(z) %}{{ z }}{% endmacro %}{{ m(x) }}",
         "{% macro m(x) %}{{ x }}{% endmacro %}{{ m('q') }}",
         "{% set x = 'q' %}{{ x }}",
+        "{{ x }}{% set x = 'q' %}",
         "{% if x %}{% set x = 'q' %}{% endif %}{{ x }}",
         "{% with x = 'q' %}{{ x }}{% endwith %}",
         "{{ range }}",

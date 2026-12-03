@@ -460,6 +460,7 @@ def _output_source(node: nodes.Expr, frame: Frame) -> str | None:
         return None
     symbols = frame.symbols
     ref = symbols.find_ref(node.name)
+    # stores 검사의 보조 — Jinja 가 resolve 가 아닌 load 를 새로 만들 때의 방어
     if ref is None or symbols.find_load(ref) != (VAR_LOAD_RESOLVE, node.name):
         return None
     # 가지 안의 set 은 바깥 stores 에도 남고 load 는 resolve 그대로다 — 어디서든 저장되는 이름은
