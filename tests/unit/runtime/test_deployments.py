@@ -3009,7 +3009,7 @@ def test_a_proxy_terminated_key_never_leaves_even_without_an_identity_override(m
     )
     manifest = manager.catalog.agent("alpha")
 
-    env = manager._env_for(manifest, Provision(env={}, mounts=(), a2a_port=None, image=None))  # noqa: SLF001
+    env = manager._env_for(manifest, Provision(env={}, mounts=(), a2a_port=None, image=None), "dep")  # noqa: SLF001
 
     assert "ANTHROPIC_API_KEY" not in env
 
@@ -3025,11 +3025,11 @@ def test_the_openai_compat_key_never_reaches_the_container_through_the_allowlist
     manager.secrets_env = {"ANTHROPIC_API_KEY": "k", "OPENAI_COMPAT_API_KEY": "sk-real-compat"}
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
-    plain = manager._env_for(manifest, provision)  # noqa: SLF001
+    plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
     manager.egress = EgressEndpoints(
         connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
     )
-    proxied = manager._env_for(manifest, provision)  # noqa: SLF001
+    proxied = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
 
     assert plain["OPENAI_COMPAT_API_KEY"] == "sk-real-compat", "프록시가 없으면 직접 붙는다"
     assert "OPENAI_COMPAT_API_KEY" not in proxied
@@ -3075,11 +3075,11 @@ def test_a_remote_mcp_credential_stays_with_the_proxy(manager):
     manager.secrets_env = {"ANTHROPIC_API_KEY": "k", "CORP_TOKEN": "corp", "LOCAL_TOKEN": "local"}
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
-    plain = manager._env_for(manifest, provision)  # noqa: SLF001
+    plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
     manager.egress = EgressEndpoints(
         connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
     )
-    proxied = manager._env_for(manifest, provision)  # noqa: SLF001
+    proxied = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
 
     assert plain["CORP_TOKEN"] == "corp", "프록시가 없으면 에이전트가 직접 붙는다"
     assert "CORP_TOKEN" not in proxied
@@ -3118,7 +3118,7 @@ def test_agent_env_cannot_smuggle_a_proxy_held_credential(manager):
     )
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
-    env = manager._env_for(manifest, provision)  # noqa: SLF001
+    env = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
 
     assert "CORP_SEARCH_BEARER" not in env
     assert env["OTHER_URL"] == "http://x"

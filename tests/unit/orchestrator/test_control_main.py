@@ -980,3 +980,34 @@ def test_decision_providers_reach_both_authors(tmp_path, monkeypatch):
     entrypoint.main()
 
     assert captured["author"].decision_providers == {"jev": frozenset({"en"})}
+
+
+def test_run_service_routes_nodes_by_the_run_store():
+    """#476 — store 가 빠지면 배포가 여럿일 때 run 노드가 RT_010 으로 실패한다."""
+    from types import SimpleNamespace
+
+    from aaestro.orchestrator.runstore import InMemoryRunStore
+
+    class Launcher:
+        def route(self, *args, **kwargs):
+            raise AssertionError("routed without consulting the run record")
+
+    config = SimpleNamespace(
+        orchestrator=SimpleNamespace(
+            max_concurrent_runs=1,
+            max_service_runs=1,
+            node_timeout_s=1.0,
+            state_artifact_root=None,
+            checkpointer="memory",
+            checkpointer_url=None,
+        )
+    )
+    service = entrypoint._run_service(  # noqa: SLF001
+        config,
+        SimpleNamespace(),
+        SimpleNamespace(launcher=Launcher()),
+        store=InMemoryRunStore(),
+    )
+
+    clients = service.submitter.runtime.clients
+    assert clients.for_task("agent", "t1", run_id="unrecorded") is None

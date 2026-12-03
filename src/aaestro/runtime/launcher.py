@@ -527,7 +527,7 @@ class AgentLauncher:
         실제 한도를 읽어 선언보다 크면 그만큼 더 센다 (#649). 읽지 못하면 선언으로 센다 — 넘겨받지
         않으면 아예 세지 않게 된다 (`_held_by` 가 ERROR 를 남긴다).
         """
-        held = await self._held_by(handle.container_id, handle.agent, handle.image)
+        held = await self._held_by(handle.container_id, handle.agent, handle.image, deployment)
         log.warning(
             "agent container left by an interrupted deployment; kept for removal",
             deployment_id=deployment,
@@ -1071,7 +1071,7 @@ class AgentLauncher:
             return False
         if not state.get("Running"):
             return False
-        held = await self._held_by(container_id, agent, image)
+        held = await self._held_by(container_id, agent, image, deployment)
         manifest = (restart_args or {}).get("manifest")
         sidecars = (
             None
@@ -1123,7 +1123,9 @@ class AgentLauncher:
         )
         return True
 
-    async def _held_by(self, container_id: str, agent: str, image: str) -> tuple[float, int] | None:
+    async def _held_by(
+        self, container_id: str, agent: str, image: str, deployment: str
+    ) -> tuple[float, int] | None:
         """컨테이너에 걸린 (CPU 코어, 메모리 바이트) 한도 — 읽지 못했거나 한도가 없으면 None.
 
         None 은 "붙이지 않는다" 다 (#649): 선언으로 세면 실제 한도가 quota 밖에 남는다.
@@ -1133,6 +1135,7 @@ class AgentLauncher:
         except Exception as err:  # noqa: BLE001 — 확인하지 못한 한도는 붙이지 않는 쪽으로 닫는다
             log.error(
                 "container limits not confirmed",
+                deployment_id=deployment,
                 agent=agent,
                 container_id=container_id[:12],
                 image=image,
@@ -1143,6 +1146,7 @@ class AgentLauncher:
         if limits is None:
             log.error(
                 "container has no resource limits",
+                deployment_id=deployment,
                 agent=agent,
                 container_id=container_id[:12],
                 image=image,
@@ -1169,11 +1173,16 @@ class AgentLauncher:
             except Exception:  # noqa: BLE001 — 찾지 못한 사이드카는 아래에서 붙이지 않는 쪽으로 닫는다
                 container_id = None
             image = server.sidecar.image
-            held = None if container_id is None else await self._held_by(container_id, agent, image)
+            held = (
+                None
+                if container_id is None
+                else await self._held_by(container_id, agent, image, deployment)
+            )
             if held is None:
                 found = {} if container_id is None else {"container_id": container_id[:12]}
                 log.error(
                     "mcp sidecar limits not confirmed",
+                    deployment_id=deployment,
                     agent=agent,
                     mcp_server=server.name,
                     image=image,
@@ -1224,7 +1233,7 @@ class AgentLauncher:
             return None
         if owner not in (None, deployment):
             return ResourceTotals()
-        held = await self._held_by(container_id, agent, image)
+        held = await self._held_by(container_id, agent, image, deployment)
         if held is None:
             return None
         return ResourceTotals(

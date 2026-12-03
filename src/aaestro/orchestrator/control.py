@@ -182,6 +182,8 @@ class RunView(BaseModel):
     failure_streak: int
     drain_requested: bool
     updated_at: str
+    deployment_id: str | None = None
+    """이 run 을 띄운 배포 — 옛 기록은 None."""
 
 
 def view_of(record: RunRecord) -> RunView:
@@ -195,6 +197,7 @@ def view_of(record: RunRecord) -> RunView:
         failure_streak=record.failure_streak,
         drain_requested=record.drain,
         updated_at=record.updated_at,
+        deployment_id=record.deployment_id or None,
     )
 
 

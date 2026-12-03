@@ -1761,7 +1761,7 @@ class DeploymentManager:
         return {
             m.name: {
                 "manifest": m,
-                "secrets": self._env_for(m, provisions[m.name]),
+                "secrets": self._env_for(m, provisions[m.name], record.deployment_id),
                 "memory": self._memory_for(m, provisions[m.name]),
                 "mounts": provisions[m.name].mounts,
                 "image": deployed.get(m.name) or provisions[m.name].image,
@@ -1798,7 +1798,9 @@ class DeploymentManager:
                 )
         return tuple(mounts)
 
-    def _env_for(self, manifest: AgentManifest, provision: Provision) -> dict[str, str]:
+    def _env_for(
+        self, manifest: AgentManifest, provision: Provision, deployment_id: str
+    ) -> dict[str, str]:
         """컨테이너 env — 인프라(agent_env) < 스코프 secrets < 배선(provision) 순으로 겹친다."""
         scoped = ScopedSecrets.for_agent(
             manifest,
@@ -1817,6 +1819,7 @@ class DeploymentManager:
             if dropped:
                 log.warning(
                     "agent_env keys held by the egress proxy were not injected",
+                    deployment_id=deployment_id,
                     agent=manifest.name,
                     keys=dropped,
                 )
@@ -1842,7 +1845,7 @@ class DeploymentManager:
     async def _launch(
         self, manifest: AgentManifest, provision: Provision, deployment_id: str
     ) -> LaunchedAgent:
-        env = self._env_for(manifest, provision)
+        env = self._env_for(manifest, provision, deployment_id)
         sidecars = self.sidecars
         # quota 에 걸리는 기동은 사이드카도 세우지 않는다 — launcher.start 가 직전에 다시 본다
         self.launcher.admit(manifest, deployment=deployment_id)
@@ -1886,8 +1889,8 @@ class DeploymentManager:
 
     def _settling(self, deployment_id: str, name: str) -> bool:
         """엔진이 아직 정리 중인 이 에이전트의 기동이 있는가 — 그 컨테이너는 생기거나 남을 수 있고
-        포트를 쥔다. 남은 것으로 세어 배포를 LOST 로 두고 같은 이름의 새 배포를 막는다 (#686).
-        배포는 레플리카 0 만 띄운다 (`_launch`)."""
+        포트를 쥔다. 남은 것으로 세어 배포를 LOST 로 둔다 (#686). 이름이 배포마다 달라 새 배포는
+        막지 않는다 (#476). 배포는 레플리카 0 만 띄운다 (`_launch`)."""
         return bool(self.launcher.engine.pending_cleanups(container_name(deployment_id, name, 0)))
 
     async def _wait_ready(self, launched: Sequence[LaunchedAgent]) -> None:
