@@ -21,7 +21,7 @@ from mcp_types.jsonrpc import HEADER_MISMATCH
 from mcp_types.version import LATEST_MODERN_VERSION
 from pydantic import Field
 
-from aaestro.access.client import DecisionSource
+from aaestro.access.client import DEPLOYMENT_UNREPORTED, DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS
 from aaestro.catalog import Catalog
 from aaestro.egress.connect import EgressMode
@@ -470,8 +470,30 @@ async def test_a_sidecar_is_addressed_by_the_deployment_of_the_identity(tmp_path
     assert [r.headers["host"] for r in server.seen] == [f"{SIDECAR_HOST}:3000", f"{second}:3000"]
 
 
-async def test_a_sidecar_is_refused_when_the_registry_does_not_say_the_deployment(tmp_path):
-    """옛 레지스트리는 배포 id 를 싣지 않는다 — 옛 이름으로 보내지 않고 거절한다 (#476)."""
+async def test_a_sidecar_goes_to_the_old_name_when_the_registry_does_not_say_the_deployment(
+    tmp_path,
+):
+    """옛 control plane 의 runtime 은 옛 이름으로 띄운다 — 그 이름으로 보내고 드러낸다 (#476)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("browser/navigate")
+    registry.deployments["cred-researcher"] = DEPLOYMENT_UNREPORTED
+    old = "aaestro-researcher--mcp-browser"
+    target = termination(tmp_path, registry, server, addresses={old: "172.30.9.2"})
+
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client, server="browser", body=tool_call("navigate"))
+
+    assert response.status_code == 200
+    [sent] = server.seen
+    assert sent.headers["host"] == f"{old}:3000"
+    [info] = [e for e in logs if e["event"] == "mcp sidecar addressed by its pre-deployment name"]
+    assert info["log_level"] == "info"
+    assert (info["agent"], info["mcp_server"]) == ("researcher", "browser")
+
+
+async def test_a_sidecar_is_refused_when_the_registry_reports_a_null_deployment(tmp_path):
+    """키는 있는데 null 이면 옛 이름으로 보내지 않고 거절한다 — fail-closed (#476)."""
     registry, server = Identities(), Server()
     registry.allowed.add("browser/navigate")
     registry.deployments["cred-researcher"] = None
@@ -485,8 +507,35 @@ async def test_a_sidecar_is_refused_when_the_registry_does_not_say_the_deploymen
     assert server.seen == []
     [warning] = [e for e in logs if e["event"] == "mcp sidecar refused"]
     assert warning["log_level"] == "warning"
-    assert (warning["agent"], warning["mcp_server"]) == ("researcher", "browser")
-    assert warning["reason"] == "registry did not report the deployment"
+
+
+async def test_a_session_issued_to_one_deployment_is_refused_for_another_of_the_same_agent(
+    tmp_path,
+):
+    """봉인에 배포가 든다 — 같은 에이전트의 다른 배포 신원으로는 그 세션이 통하지 않는다 (#476)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("browser/navigate")
+    registry.identities["cred-second"] = "researcher"
+    registry.deployments["cred-second"] = "dep-2"
+    second = "aaestro-dep-2-researcher--mcp-browser"
+    target = termination(
+        tmp_path, registry, server, addresses={SIDECAR_HOST: "172.30.5.2", second: "172.30.6.2"}
+    )
+
+    async with client_for(target) as client:
+        issued = await post(client, server="browser", body=tool_call("navigate"))
+        session = issued.headers["mcp-session-id"]
+        stolen = await post(
+            client, server="browser", body=tool_call("navigate"), credential="cred-second",
+            **{"mcp-session-id": session},
+        )  # fmt: skip
+        own = await post(
+            client, server="browser", body=tool_call("navigate"), **{"mcp-session-id": session}
+        )
+
+    assert stolen.status_code == 404
+    assert own.status_code == 200
+    assert len(server.seen) == 2, "다른 배포의 세션이 사이드카로 갔다"
 
 
 async def test_a_revoked_sidecar_tool_is_refused_and_the_others_still_work(tmp_path):

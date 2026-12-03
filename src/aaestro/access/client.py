@@ -22,7 +22,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 import httpx
 import structlog
@@ -160,9 +160,15 @@ def _agent(body: dict[str, Any]) -> str | None:
     return agent
 
 
+DEPLOYMENT_UNREPORTED: Final = "\x00unreported"
+"""응답에 ``deployment_id`` 키 자체가 없다 (옛 레지스트리) — 키는 있는데 null 인 것과 다르다."""
+
+
 def _deployment(body: dict[str, Any]) -> str | None:
-    # 옛 레지스트리는 이 필드를 싣지 않는다 — 없으면 모르는 것이다 (배포 id 가 필요한 쪽이 거절한다)
-    deployment = body.get("deployment_id")
+    # 키가 없는 것 (옛 레지스트리 — 호환 경로) 과 null (배포를 모른다 — 거절) 을 가른다
+    if "deployment_id" not in body:
+        return DEPLOYMENT_UNREPORTED
+    deployment = body["deployment_id"]
     if not (deployment is None or isinstance(deployment, str)):
         raise _MalformedAnswerError("deployment_id")
     return deployment
@@ -237,8 +243,9 @@ class AccessClient:
     ) -> tuple[str | None, str | None, DecisionSource]:
         """The agent and the deployment behind a credential (#476).
 
-        배포 id 는 옛 레지스트리가 답하지 않으면 ``None`` 이다 — 사이드카 주소처럼 배포 id 가
-        필요한 쪽이 그때 거절한다.
+        응답에 ``deployment_id`` 키가 없으면 (옛 레지스트리) ``DEPLOYMENT_UNREPORTED`` 이고,
+        키가 null 이면 ``None`` 이다 — 사이드카 주소처럼 배포 id 가 필요한 쪽은 ``None`` 을
+        거절하고 ``DEPLOYMENT_UNREPORTED`` 만 옛 이름으로 보낸다.
         """
         key = _hash(credential)
 

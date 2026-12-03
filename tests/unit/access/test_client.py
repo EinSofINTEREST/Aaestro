@@ -9,7 +9,7 @@ import json
 import httpx
 import pytest
 
-from aaestro.access.client import AccessClient, DecisionSource
+from aaestro.access.client import DEPLOYMENT_UNREPORTED, AccessClient, DecisionSource
 from aaestro.access.model import Mode, ResourceKind
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.waiting import until
@@ -217,14 +217,20 @@ async def test_the_deployment_behind_an_identity_is_returned_and_cached(client, 
     assert registry.calls.count("/v1/access/identities") == 1
 
 
-async def test_an_old_registry_without_a_deployment_id_leaves_it_unknown(client, registry):
-    """옛 응답에는 배포 id 가 없다 — 에이전트만 알고 배포는 모른다 (None). 거절은 쓰는 쪽."""
+async def test_an_old_registry_without_a_deployment_id_key_is_marked_unreported(client, registry):
+    """옛 응답에는 키 자체가 없다 — 표식으로 돌려준다 (null 과 다르다, 호환 경로는 쓰는 쪽)."""
     registry.sends_deployment = False
 
     agent, deployment, _ = await client.identify_deployment("cred")
 
-    assert (agent, deployment) == ("worker", None)
+    assert (agent, deployment) == ("worker", DEPLOYMENT_UNREPORTED)
     assert (await client.identify("cred"))[0] == "worker"
+
+
+async def test_a_null_deployment_id_stays_none(client, registry):
+    registry.deployment = None
+
+    assert await client.identify_deployment("cred") == ("worker", None, DecisionSource.FRESH)
 
 
 async def test_a_malformed_deployment_id_is_an_unreachable_answer(client, registry):

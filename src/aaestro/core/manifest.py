@@ -520,18 +520,22 @@ class McpSidecar(BaseModel):
         return value
 
 
-def sidecar_host(deployment: str, agent: str, server: str) -> str:
+def sidecar_host(deployment: str | None, agent: str, server: str) -> str:
     """The sidecar container's name — its address on the deployment's sidecar network.
 
     runtime 이 이 이름으로 띄우고, agentd 와 이그레스 프록시가 이 이름으로 부른다 — 주소를 선언에
     적지 않는다 (03 MCP 패턴 2). 같은 에이전트를 여러 배포가 띄워도 사이드카가 겹치지 않게 배포 id
     가 든다 (#476). 이름 규칙이 하이픈 연속을 막으므로 ``--`` 는 에이전트 이름과 서버 이름을
     헷갈리지 않게 가르고, 레플리카 컨테이너(``aaestro-{dep}-{agent}-{n}``)와도 겹치지 않는다.
+    ``deployment`` 가 None 이면 #476 이전 이름이다 — 배포를 알려 주지 않는 옛 control plane 의
+    runtime 이 그 이름으로 띄운다 (이그레스 프록시의 호환 경로만 쓴다).
     """
+    if deployment is None:
+        return f"aaestro-{agent}--mcp-{server}"
     return f"aaestro-{deployment}-{agent}--mcp-{server}"
 
 
-def sidecar_url(deployment: str, agent: str, server: McpServerSpec) -> str:
+def sidecar_url(deployment: str | None, agent: str, server: McpServerSpec) -> str:
     """Where this deployment's sidecar server answers — derived, never declared.
 
     Raises:

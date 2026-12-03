@@ -37,7 +37,7 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from aaestro.access.baselines import url_target
-from aaestro.access.client import DecisionSource
+from aaestro.access.client import DEPLOYMENT_UNREPORTED, DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind, target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import McpTransport, sidecar_url
@@ -129,7 +129,8 @@ class McpUpstreams:
         """The declared remote or sidecar server — None when the agent declares no such server.
 
         ``deployment`` 는 판정한 신원의 배포다 — 사이드카 주소가 거기서 나온다. 모르면 (옛
-        레지스트리의 답) 사이드카는 없는 서버로 거절한다: 옛 이름으로 보내지 않는다 (#476).
+        레지스트리의 답에 키가 없다 — ``DEPLOYMENT_UNREPORTED``) 옛 control plane 의 runtime 이 띄운
+        옛 이름의 사이드카로 보내고, 키가 null 이면 거절한다 (#476).
 
         Raises:
             AaestroError: CONFIG/``CFG_002`` if the declared credential is not provided to the
@@ -147,9 +148,14 @@ class McpUpstreams:
         if declared.sidecar is not None:
             # 주소는 선언이 아니라 runtime 의 이름 규칙에서 — 에이전트가 고르지 못한다
             if deployment is None:
+                # 키는 있는데 null — 새 레지스트리가 배포를 모른다. 옛 전역 이름으로 보내지 않는다
                 log.warning("mcp sidecar refused", agent=agent, mcp_server=server,
                             reason="registry did not report the deployment")  # fmt: skip
                 return None
+            if deployment == DEPLOYMENT_UNREPORTED:
+                log.info("mcp sidecar addressed by its pre-deployment name", agent=agent,
+                         mcp_server=server)  # fmt: skip
+                deployment = None
             url = sidecar_url(deployment, agent, declared)
             return McpUpstream(url=url, target=url_target(url) or "", token=None, sidecar=True)
         if declared.url is None:

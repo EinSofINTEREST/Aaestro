@@ -9,6 +9,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 import uuid
 from typing import Any
 
@@ -374,6 +375,65 @@ async def test_two_deployments_of_an_agent_run_their_own_sidecars(client, echo_i
         await sidecars.stop(agent, deployment=dep_b)
         for host in cleanup:
             docker("rm", "-f", "-v", host, check=False)
+
+
+REACH = """
+import socket, sys, urllib.error, urllib.request
+try:
+    urllib.request.urlopen(sys.argv[1], timeout=5)
+    print("ANSWERED")
+except urllib.error.HTTPError:
+    print("ANSWERED")  # 서버가 답했다 — 경로가 없어 4xx 여도 닿은 것이다
+except urllib.error.URLError as err:
+    print("UNRESOLVED" if isinstance(err.reason, socket.gaierror) else f"ERR:{err.reason}")
+"""
+
+
+def test_a_deployments_sidecar_is_reached_only_from_its_own_network(base_image):
+    """같은 에이전트의 두 배포 (#476) — 사이드카 주소는 그 배포의 네트워크에서만 풀리고 답한다.
+
+    echo 이미지는 곧 끝나 Docker DNS 에 남지 않으므로, 오래 사는 stand-in 을 base 이미지로
+    같은 이름 · 네트워크에 띄운다 (새 이미지 없음). 주소는 실제 계산 경로 (`sidecar_url`) 에서 온다.
+    """
+    from aaestro.core.manifest import McpServerSpec, sidecar_host, sidecar_url
+    from aaestro.runtime.sidecars import sidecar_network
+
+    tag = uuid.uuid4().hex[:6]
+    agent = f"reach-{tag}"
+    dep_a, dep_b = f"dep-{tag}aaaaaa", f"dep-{tag}bbbbbb"
+    spec = McpServerSpec(
+        name="search", transport="streamable-http", sidecar={"image": "mcp/search:0.3.0"}
+    )
+    hosts = {dep: sidecar_host(dep, agent, "search") for dep in (dep_a, dep_b)}
+    nets = {dep: sidecar_network(dep, agent) for dep in (dep_a, dep_b)}
+
+    def reach(from_dep: str, to_dep: str) -> str:
+        return docker(
+            "run", "--rm", "--network", nets[from_dep], "--entrypoint", "python", base_image,
+            "-c", REACH, sidecar_url(to_dep, agent, spec),
+        )  # fmt: skip
+
+    try:
+        for dep in (dep_a, dep_b):
+            docker("network", "create", "--internal", nets[dep])
+            docker(
+                "run", "-d", "--name", hosts[dep], "--network", nets[dep],
+                "--entrypoint", "python", base_image, "-m", "http.server", "8000",
+            )  # fmt: skip
+        # 서버가 뜰 때까지 기다린다 — 자기 네트워크의 자기 주소가 답하면 준비된 것이다
+        for dep in (dep_a, dep_b):
+            for _ in range(20):
+                if reach(dep, dep) == "ANSWERED":
+                    break
+                time.sleep(0.5)
+        assert reach(dep_b, dep_b) == "ANSWERED"
+        assert reach(dep_a, dep_a) == "ANSWERED"
+        assert reach(dep_a, dep_b) == "UNRESOLVED", "A 의 네트워크에서 B 의 사이드카가 풀렸다"
+        assert reach(dep_b, dep_a) == "UNRESOLVED", "B 의 네트워크에서 A 의 사이드카가 풀렸다"
+    finally:
+        for dep in (dep_a, dep_b):
+            docker("rm", "-f", "-v", hosts[dep], check=False)
+            docker("network", "rm", nets[dep], check=False)
 
 
 async def verdict(client, image, kwargs, expected) -> list[str]:

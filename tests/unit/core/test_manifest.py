@@ -668,6 +668,17 @@ def test_sidecar_names_never_collide_with_replicas_or_other_agents():
     assert sidecar_host("dep-1", "foo", "bar") != sidecar_host("dep-2", "foo", "bar")
 
 
+def test_sidecar_host_without_a_deployment_is_the_pre_476_name():
+    server = McpServerSpec(
+        name="browser", transport="streamable-http", sidecar={"image": "mcp/playwright:1.2.0"}
+    )
+
+    assert sidecar_host(None, "researcher", "browser") == "aaestro-researcher--mcp-browser"
+    assert sidecar_url(None, "researcher", server) == (
+        "http://aaestro-researcher--mcp-browser:8000/mcp"
+    )
+
+
 def test_sidecar_url_refuses_a_non_sidecar_server():
     server = McpServerSpec(name="fs", transport="stdio", command=("mcp-server-filesystem",))
 

@@ -677,3 +677,28 @@ async def test_stop_reattaches_the_proxy_when_the_network_cannot_be_removed(remo
     reattached = docker.connected[len(attached) :]
     assert docker.disconnected == [(network, PROXY.container)]
     assert reattached == ([] if removable else [(network, PROXY.container, (PROXY.alias,))])
+
+
+async def test_stop_counts_a_sidecar_whose_labels_cannot_be_read_as_left():
+    """주인을 확인하지 못한 컨테이너는 남았을 수 있다 — 호출자가 LOST 로 둔다."""
+
+    class Unreadable(FakeDockerClient):
+        def labels_of(self, container_id):
+            raise RuntimeError("daemon hiccup")
+
+    docker = Unreadable()
+    sidecars = McpSidecars(docker)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
+
+    assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is True
+    assert docker.removed == []
+
+
+async def test_stop_does_not_count_an_old_sidecar_kept_for_a_live_deployment_as_left():
+    """라벨 없는 옛 것을 다른 살아 있는 배포가 선언했으면 정상적인 남김 — LOST 가 아니다."""
+    docker = FakeDockerClient()
+    sidecars = McpSidecars(docker, name_held_by_other=lambda agent, deployment: True)
+    kept = legacy_sidecar(docker, owner=None)
+
+    assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is False
+    assert kept not in docker.removed

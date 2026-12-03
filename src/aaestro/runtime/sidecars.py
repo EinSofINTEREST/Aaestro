@@ -241,8 +241,10 @@ class McpSidecars:
         for container_id in labeled:
             owner = await self._foreign(agent, container_id, deployment)
             if owner is not None:
+                # 확인하지 못한 것은 남았을 수 있다 — 호출자가 LOST 로 두고 다음 해체가 다시 본다
+                left |= owner == _UNVERIFIED
                 # 옛 이름의 것만 옛 네트워크를 쓴다 — 새 이름은 배포마다 네트워크가 따로다
-                legacy_spared |= owner == _UNREAD or await self._is_legacy(
+                legacy_spared |= owner in (_UNVERIFIED, _UNREAD) or await self._is_legacy(
                     deployment, agent, container_id
                 )
                 continue
@@ -394,7 +396,10 @@ class McpSidecars:
                  container_id=container_id[:12], image=image)  # fmt: skip
 
     async def _foreign(self, agent: str, container_id: str, deployment: str) -> str | None:
-        """지켜야 할 다른 배포의 사이드카면 그 배포 id, 확인하지 못하면 `_UNREAD`, 아니면 None.
+        """지켜야 할 다른 배포의 사이드카면 그 배포 id, 아니면 None.
+
+        `_UNREAD` 는 살아 있는 다른 배포가 선언한 라벨 없는 옛 것 (정상적인 남김), `_UNVERIFIED` 는
+        라벨을 읽지 못한 것 (남았을 수 있다).
 
         None 은 지워도 된다는 뜻이다 — 이 배포의 것, 이 배포가 그 에이전트를 선언한 유일한 배포일
         때의 라벨 없는 옛 것 (#676 · #476), 이름을 놓은 (끝났거나 기록이 없는) 배포의 잔재.
@@ -413,7 +418,7 @@ class McpSidecars:
         except Exception as err:  # noqa: BLE001 — 가르지 못하면 지우지 않는다; 로그로 드러낸다
             log.warning("mcp sidecar owner could not be checked", agent=agent,
                         container_id=container_id[:12], error=type(err).__name__)  # fmt: skip
-            return _UNREAD
+            return _UNVERIFIED
 
     async def _sound(
         self, agent: str, container_id: str, network: str, expected: Mapping[str, Any]
@@ -446,7 +451,10 @@ class McpSidecars:
 
 
 _UNREAD: Final = "\x00unread"
-"""라벨이나 주인 배포를 확인하지 못한 컨테이너의 소유자 자리 — 어떤 배포 id 와도 같지 않다."""
+"""라벨 없는 옛 사이드카를 다른 살아 있는 배포가 선언해 남기는 소유자 자리 (정상적인 남김)."""
+
+_UNVERIFIED: Final = "\x00unverified"
+"""라벨 조회가 실패해 주인을 확인하지 못한 소유자 자리 — 남은 것으로 센다 (반환값 True)."""
 
 
 __all__ = [

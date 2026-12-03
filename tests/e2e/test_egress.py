@@ -31,6 +31,8 @@ from typing import Any
 import pytest
 import yaml
 
+from aaestro.core.manifest import sidecar_host
+from aaestro.runtime.sidecars import sidecar_network
 from tests.e2e.conftest import (
     CONTROL_PORT,
     NETWORK,
@@ -135,8 +137,6 @@ async def main():
 asyncio.run(main())
 """
 SIDECAR_IMAGE = "aaestro/e2e-mcp-sidecar:0.1.0"
-SIDECAR = "aaestro-researcher--mcp-tools"
-SIDECAR_NET = "aaestro-researcher--mcp"
 
 # 사이드카 이미지의 서버 — 자격 없이 듣는다. 닿는 길은 사이드카 네트워크의 프록시뿐이어야 한다
 SIDECAR_MCP = """
@@ -198,9 +198,25 @@ def build_sidecar_image(tmp_path: Path) -> None:
     docker("build", "-t", SIDECAR_IMAGE, str(context), timeout=900)
 
 
+def sidecar_names(deployment_id: str) -> tuple[str, str]:
+    """(사이드카 컨테이너, 사이드카 네트워크) — 이름에 배포 id 가 든다 (#476)."""
+    return (
+        sidecar_host(deployment_id, "researcher", "tools"),
+        sidecar_network(deployment_id, "researcher"),
+    )
+
+
 def remove_sidecars() -> None:
-    docker("rm", "-f", SIDECAR, check=False)
-    docker("network", "rm", SIDECAR_NET, check=False)
+    """어느 배포의 것이든 researcher 의 사이드카와 네트워크를 지운다 — 라벨 · 이름 꼬리로 찾는다."""
+    found = docker(
+        "ps", "-aq", "--filter", "label=aaestro.role=mcp-sidecar",
+        "--filter", "label=aaestro.agent=researcher", check=False,
+    )  # fmt: skip
+    for container in found.split():
+        docker("rm", "-f", "-v", container, check=False)
+    nets = docker("network", "ls", "--format", "{{.Name}}", "--filter", "name=-researcher--mcp")
+    for network in nets.split():
+        docker("network", "rm", network, check=False)
 
 
 def build_proxy_image() -> None:
@@ -672,10 +688,11 @@ def test_remote_mcp_tools_are_decided_one_by_one_through_the_proxy(plane):
 
 
 # 에이전트 컨테이너 안에서 사이드카에 **직접** 닿아 본다 — 프록시를 건너뛰는 길이 없어야 한다
-DIRECT_SIDECAR = f"""
+def direct_sidecar(host: str) -> str:
+    return f"""
 import socket
 try:
-    socket.create_connection(("{SIDECAR}", 8000), timeout=5).close()
+    socket.create_connection(("{host}", 8000), timeout=5).close()
     print("REACHED")
 except OSError as err:
     print("BLOCKED:" + type(err).__name__)
@@ -691,24 +708,27 @@ def test_an_agents_sidecar_is_reached_only_through_the_proxy_decided_per_tool(pl
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
     started = started_at(RESEARCHER)
+    sidecar, sidecar_net = sidecar_names(record["deployment_id"])
 
     # --- 사이드카는 자기 네트워크에만, 그 네트워크에 붙는 것은 프록시뿐
-    assert docker("inspect", "-f", "{{.State.Running}}", SIDECAR) == "true"
-    assert networks_of(SIDECAR) == {SIDECAR_NET}
-    assert docker("network", "inspect", "-f", "{{.Internal}}", SIDECAR_NET) == "true"
-    assert SIDECAR_NET in networks_of(PROXY)
+    assert docker("inspect", "-f", "{{.State.Running}}", sidecar) == "true"
+    assert networks_of(sidecar) == {sidecar_net}
+    assert docker("network", "inspect", "-f", "{{.Internal}}", sidecar_net) == "true"
+    assert sidecar_net in networks_of(PROXY)
     assert networks_of(RESEARCHER) == {AGENTS}, "에이전트가 사이드카 네트워크에 붙었다"
     hardening = docker(
         "inspect", "-f",
         "{{.Config.User}} {{.HostConfig.ReadonlyRootfs}} {{json .HostConfig.CapDrop}} "
         "{{json .HostConfig.SecurityOpt}} {{json .HostConfig.PortBindings}} "
         "{{json .HostConfig.Init}}",
-        SIDECAR,
+        sidecar,
     )  # fmt: skip
     assert hardening.split() == [
         "1000:1000", "true", '["ALL"]', '["no-new-privileges:true"]', "{}", "true",
     ], hardening  # fmt: skip
-    assert run_in(RESEARCHER, DIRECT_SIDECAR).startswith("BLOCKED"), "프록시를 건너뛰는 길이 있다"
+    assert run_in(RESEARCHER, direct_sidecar(sidecar)).startswith("BLOCKED"), (
+        "프록시를 건너뛰는 길이 있다"
+    )
 
     # --- agentd 가 기동 때 세션을 열어 도구를 광고한다
     advertised = json.loads(run_in(RESEARCHER, CARD))
@@ -744,6 +764,6 @@ def test_an_agents_sidecar_is_reached_only_through_the_proxy_decided_per_tool(pl
     # --- 해체하면 사이드카와 그 네트워크도 사라진다
     status, stopped = api("DELETE", f"/v1/deployments/{record['deployment_id']}")
     assert status == 200, stopped
-    assert docker("ps", "-aq", "--filter", f"name=^{SIDECAR}$") == ""
-    assert docker("network", "ls", "-q", "--filter", f"name=^{SIDECAR_NET}$") == ""
-    assert SIDECAR_NET not in networks_of(PROXY)
+    assert docker("ps", "-aq", "--filter", f"name=^{sidecar}$") == ""
+    assert docker("network", "ls", "-q", "--filter", f"name=^{sidecar_net}$") == ""
+    assert sidecar_net not in networks_of(PROXY)
