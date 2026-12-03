@@ -22,6 +22,8 @@ import pytest
 from tests.e2e.conftest import (
     CONTROL_TOKEN,
     REPO_ROOT,
+    agent_container,
+    agent_containers,
     api,
     deployed_containers,
     plane_url,
@@ -243,7 +245,7 @@ def _deploy(page) -> None:
     # 배포는 에이전트가 healthy 가 될 때까지 기다린다 — manager 의 상한(기본 60s)보다
     # 짧게 잡으면 느린 기동에서 화면이 아니라 테스트가 먼저 포기한다
     row.locator("td.status-ready").wait_for(timeout=DEPLOY_TIMEOUT_MS)
-    assert "aaestro-planner-0" in deployed_containers()
+    assert agent_containers("planner")
 
 
 def _run(page) -> None:
@@ -485,7 +487,7 @@ def _deploy_run_and_tear_down_custom(page) -> None:
     page.click("#deploy-form button[type=submit]")
     row = page.locator("#deployments tbody tr", has_text=GRAPH_NAME).first
     row.locator("td.status-ready").wait_for(timeout=DEPLOY_TIMEOUT_MS)
-    image = docker("inspect", "--format", "{{.Config.Image}}", f"aaestro-{CUSTOM}-0")
+    image = docker("inspect", "--format", "{{.Config.Image}}", agent_container(CUSTOM))
     assert image == "aaestro/agent-ui-custom:0.1.1", "구운 이미지가 아닌 것으로 돌았다"
 
     _run(page)

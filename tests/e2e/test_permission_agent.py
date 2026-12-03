@@ -29,6 +29,8 @@ from tests.e2e.conftest import (
     METRICS_PORT,
     NETWORK,
     REPO_ROOT,
+    agent_container,
+    agent_containers,
     api,
     deployed_containers,
     plane_healthy,
@@ -51,8 +53,6 @@ from tests.e2e.test_stack import docker, requires_docker
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
-WRITER = "aaestro-writer-0"
-STEWARD = "aaestro-permission-agent-0"
 
 # ask_peer 가 보내는 모양 그대로 — 요청은 JSON 문자열 하나
 ASK = """
@@ -129,16 +129,21 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
         yield state
     finally:
         stop(state["process"])
-        for name in (FORWARDER, MEMORY, STEWARD, *deployed_containers()):
+        for name in (
+            FORWARDER,
+            MEMORY,
+            *agent_containers("permission-agent"),
+            *deployed_containers(),
+        ):
             docker("rm", "-f", name, check=False)
 
 
 def ask(request: dict[str, Any], task: str) -> str:
-    return run_in(WRITER, ASK, json.dumps(request), task)
+    return run_in(agent_container("writer"), ASK, json.dumps(request), task)
 
 
 def append_org() -> int:
-    return int(run_in(WRITER, CALL, "append", "org", ORG))
+    return int(run_in(agent_container("writer"), CALL, "append", "org", ORG))
 
 
 def refusals() -> float:
@@ -155,7 +160,7 @@ def test_expansion_goes_through_the_permission_agent_under_running_agents(plane)
     assert status == 201, stewards
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
-    started = started_at(WRITER)
+    started = started_at(agent_container("writer"))
     assert append_org() == 401, "선언상 org 는 모두에게 읽기 전용이어야 한다"
 
     # --- 요청 → 권한 에이전트 → 기록 → 떠 있는 writer 의 다음 메모리 요청부터 반영
@@ -190,10 +195,10 @@ def test_expansion_goes_through_the_permission_agent_under_running_agents(plane)
     # --- 권한 에이전트가 멈춰도 이미 준 권한과 운영자의 회수는 그대로
     status, _ = api("DELETE", f"/v1/deployments/{stewards['deployment_id']}")
     assert status in (200, 202, 204), status
-    until(lambda: docker("ps", "-q", "--filter", f"name=^{STEWARD}$") == "", what="steward gone")
+    until(lambda: not agent_containers("permission-agent"), what="steward gone")
     assert append_org() == 200, "권한 에이전트가 멈추자 이미 부여된 권한이 사라졌다"
     revocation = {"agent": "writer", "kind": "memory", "target": ORG, "mode": "rw", "reason": "e2e"}
     status, revoked = api("POST", "/v1/access/revocations", revocation)
     assert status == 201, revoked
     until(lambda: append_org() == 401, what="revocation without the steward", timeout_s=30)
-    assert started_at(WRITER) == started, "권한 변경이 컨테이너를 재시작했다"
+    assert started_at(agent_container("writer")) == started, "권한 변경이 컨테이너를 재시작했다"
