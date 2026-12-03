@@ -37,7 +37,7 @@ def deciding() -> AgentManifest:
     doc["spec"]["decision"] = {
         "provider": "jev",
         "model": "jev-1.13",
-        "sets": [{"ref": "decisionsets/triage@0.1.0", "as": "triage"}],
+        "sets": [{"ref": "decisionsets/research-triage@0.1.0", "as": "triage"}],
     }
     return AgentManifest.model_validate(doc)
 
@@ -177,11 +177,22 @@ def test_decision_uses_resolves_questions_under_their_alias_names():
     assert uses.input_screen.question.bands.act_at == 0.7
 
 
-def test_decision_uses_without_spec_decision_or_uses_is_none():
+def test_decision_uses_without_spec_decision_is_none():
     plain = AgentManifest.model_validate(yaml.safe_load(RESEARCHER.read_text("utf-8")))
 
     assert decision_uses(plain, registry()) is None
-    assert decision_uses(with_uses(), registry()) is None
+
+
+def test_decision_uses_without_uses_still_binds_every_set_question_for_nodes():
+    """쓰임이 없어도 그래프 decision 노드가 고를 질문은 싣는다 (#598)."""
+    uses = decision_uses(with_uses(), registry())
+
+    assert uses is not None
+    assert uses.recall_filter is None and uses.input_screen is None and uses.tool_gates == ()
+    bound = uses.node_questions["triage.needs_research"]
+    assert bound.question.name == "triage.needs_research"
+    assert tuple(bound.slots) == ("plan",)
+    assert "triage.draft_meets_goal" in uses.node_questions
 
 
 @pytest.mark.parametrize(

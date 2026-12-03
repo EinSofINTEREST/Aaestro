@@ -17,7 +17,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import IdentifierProblem, identifier_problem
-from aaestro.core.manifest import ModelConfig
+from aaestro.core.manifest import QUESTION_REF_PATTERN, ModelConfig
 
 if TYPE_CHECKING:
     from aaestro.core.events import TaskEvent
@@ -213,7 +213,7 @@ class DecisionAsk(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    question: str
+    question: str = Field(pattern=QUESTION_REF_PATTERN)
 
 
 class TaskRequest(BaseModel):

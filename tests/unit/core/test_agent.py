@@ -7,6 +7,7 @@ from pydantic import ValidationError
 
 from aaestro.core.agent import (
     ComponentHealth,
+    DecisionAsk,
     HealthState,
     HealthStatus,
     ModelUsage,
@@ -128,3 +129,10 @@ def test_health_aggregation(states, expected):
 
 def test_health_aggregate_with_no_components_is_healthy():
     assert HealthStatus.aggregate({}).status is HealthState.HEALTHY
+
+
+@pytest.mark.parametrize("question", ["triage", "triage.needs research", "a.b.c", "x.\nwarn"])
+def test_decision_ask_malformed_question_is_rejected(question):
+    # 노드 선언과 같은 alias.question 형식 — 틀린 값이 agentd 로그의 question 필드에 실리지 않게
+    with pytest.raises(ValidationError):
+        DecisionAsk(question=question)

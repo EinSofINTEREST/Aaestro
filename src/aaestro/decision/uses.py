@@ -1,4 +1,4 @@
-"""Decision uses inside the agent loop — recall filter, input screen, tool gate.
+"""Decision uses inside the agent loop — recall filter, input screen, tool gate, decision node.
 
 결정 모델의 쓰임 (02 Decision Hooks, #596 · #785 · #597). 모두 원래 경로를 바꾸지 않는 층이다:
 provider 가 실패하면 (``AaestroError``) 결정 모델이 없을 때와 같은 답을 돌려준다 (01 Decision
@@ -15,7 +15,7 @@ import json
 import time
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fnmatch import fnmatchcase
 from typing import TYPE_CHECKING, Any, Final
 
@@ -35,6 +35,8 @@ RECALL_FILTER: Final = "recall_filter"
 INPUT_SCREEN: Final = "input_screen"
 TOOL_GATE: Final = "tool_gate"
 """05 의 ``decision_use`` 값 — manifest 키 ``tool_gates`` 와 다르다."""
+NODE: Final = "node"
+"""그래프 decision 노드의 태스크 (02 Decision Tasks)."""
 RECALL_FILTER_SLOTS: Final = frozenset({"task", "memory"})
 INPUT_SCREEN_SLOTS: Final = frozenset({"text"})
 TOOL_GATE_SLOTS: Final = frozenset({"task", "tool_call"})
@@ -74,6 +76,8 @@ class DecisionUses:
     keep_uncertain: bool = True
     input_screen: BoundQuestion | None = None
     tool_gates: tuple[ToolGate, ...] = ()
+    node_questions: Mapping[str, BoundQuestion] = field(default_factory=dict)
+    """sets 의 모든 질문 (``alias.question`` → 질문) — 그래프 decision 노드가 고른다."""
 
     def gate_for(self, tool: str) -> ToolGate | None:
         """선언 순서상 처음 맞는 게이트 — 한 호출은 한 번만 판정한다 (02 Decision Hooks 1)."""
@@ -272,6 +276,47 @@ async def judge_tool_call(
         },
     )
     return decision.band
+
+
+async def decide_node(
+    client: DecisionClient,
+    bound: BoundQuestion,
+    *,
+    task_input: Mapping[str, Any],
+    task_id: str,
+) -> Decision | None:
+    """Answer a graph decision node's question once; ``None`` is unavailable.
+
+    state 는 질문의 조각 이름 → 태스크 입력 값이다 (02 Decision Tasks). 값은 텍스트로 싣는다 —
+    문자열은 그대로, 그 밖은 JSON. 조각이 입력과 맞는지는 호출자가 먼저 본다.
+    """
+    values = {slot: task_input[slot] for slot in bound.slots}
+    texts = {slot: v if isinstance(v, str) else _dumps(v) for slot, v in values.items()}
+    started = time.monotonic()
+    try:
+        [decision] = await client.decide(
+            _fit(
+                lambda share: _dumps({slot: text[:share] for slot, text in texts.items()}),
+                client.provider.max_state_chars,
+            ),
+            [bound.question],
+            task_id=task_id,
+            use=NODE,
+        )
+    except AaestroError:
+        return None
+    _count_band(client, NODE, bound, decision)
+    # 입력 값은 싣지 않는다
+    log.info(
+        "decision node judged",
+        **_context(client, NODE, bound, task_id),
+        **{
+            LogField.BAND: decision.band,
+            LogField.PROBABILITY: decision.probability,
+            LogField.DURATION_MS: _elapsed_ms(started),
+        },
+    )
+    return decision
 
 
 def _per_memory(bound: BoundQuestion, count: int) -> list[Question]:

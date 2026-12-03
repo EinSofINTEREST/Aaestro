@@ -68,7 +68,9 @@ from aaestro.core.markers import (
 from aaestro.core.skill import SkillContext
 from aaestro.core.tools import UNREGISTERED_TOOL_CODES, is_mcp_tool
 from aaestro.decision.uses import (
+    NODE,
     TOOL_GATE,
+    decide_node,
     filter_relevant,
     judge_tool_call,
     looks_like_instructions,
@@ -1311,6 +1313,10 @@ class Executor:
         종료 이벤트는 대기열을 **닫은 뒤에** 낸다 — 소비자가 ``done`` 을 본 뒤에 보낸 steer 가
         접수됐다가 조용히 사라지지 않고 404 를 받게.
         """
+        if task.decision is not None:
+            # 그래프 decision 노드 — 렌더 · 회상 · 모델 루프 없이 결정 한 번 (02 Decision Tasks)
+            yield await self._decide(task)
+            return
         queue = self._open_steers(task)
         try:
             async with aclosing(self._turns(task, queue.pending, tally)) as events:
@@ -1320,6 +1326,79 @@ class Executor:
                     yield event
         finally:
             self._close_steers(task, queue)
+
+    async def _decide(self, task: TaskRequest) -> DoneEvent:
+        """Answer a decision node's question — usage is zero tokens.
+
+        provider 가 없거나 (에이전트의 ``spec.decision`` · 클라이언트) 닿지 않으면 실패가 아니라
+        ``uncertain`` 이다 — 그래프의 기본 edge 가 원래 경로로 보낸다 (02 Decision Tasks 4).
+        질문이 해석되지 않거나 입력이 질문의 조각과 다르면 배포 검증을 우회한 설정 오류라
+        실패로 둔다 (``MOD_001`` · ``MOD_004``). 에러에는 값을 싣지 않는다.
+
+        Raises:
+            AaestroError: MODULE/``MOD_001`` or ``MOD_004``.
+        """
+        assert task.decision is not None  # noqa: S101 — 호출자가 본다
+        question = task.decision.question
+        uses = self._binding.decision_uses
+        client = self._services.decision
+        fields = {
+            "agent": self._agent,
+            "task_id": task.task_id,
+            "decision_use": NODE,
+            "question": question,
+        }
+        unavailable = DoneEvent(
+            task_id=task.task_id,
+            output={
+                "value": None,
+                "band": Band.UNCERTAIN.value,
+                "probability": None,
+                "distribution": None,
+            },
+        )
+        if uses is None:
+            log.warning("decision node has no decision model, answering uncertain", **fields)
+            return unavailable
+        bound = uses.node_questions.get(question)
+        if bound is None:
+            raise AaestroError(
+                category=ErrorCategory.MODULE,
+                code=ErrorCode.MOD_001,
+                message="decision node question is not declared in the agent decisionsets",
+                agent=self._agent,
+                task_id=task.task_id,
+            )
+        if set(task.input) != set(bound.slots):
+            raise AaestroError(
+                category=ErrorCategory.MODULE,
+                code=ErrorCode.MOD_004,
+                message="decision node input does not match the question state slots",
+                agent=self._agent,
+                task_id=task.task_id,
+                details={"slots": sorted(bound.slots)},
+            )
+        if client is None:
+            log.warning("decision node has no decision model, answering uncertain", **fields)
+            return unavailable
+        # provider 실패의 WARN 은 DecisionClient 가 남긴다 — 여기서 다시 남기지 않는다
+        try:
+            decision = await decide_node(client, bound, task_input=task.input, task_id=task.task_id)
+        except Exception as err:
+            # 결정 계층의 결함 — 다른 쓰임과 같이 unavailable 로 읽는다 (01 원칙 2)
+            self._decision_use_failed(task, NODE, err, question=question)
+            decision = None
+        if decision is None:
+            return unavailable
+        return DoneEvent(
+            task_id=task.task_id,
+            output={
+                "value": decision.value,
+                "band": decision.band.value,
+                "probability": decision.probability,
+                "distribution": decision.distribution,
+            },
+        )
 
     def _open_steers(self, task: TaskRequest) -> _SteerQueue:
         """이 실행의 steer 대기열을 연다 — **먼저 시작한 실행이 접수 창구를 유지한다**.
