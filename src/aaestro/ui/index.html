@@ -114,7 +114,12 @@
           <button type="button" id="agent-delete" class="danger">삭제</button>
         </div>
       </form>
+      <ul id="agent-notices" class="findings"></ul>
       <ul id="agent-findings" class="findings"></ul>
+      <section id="agent-hidden" hidden>
+        <h3>폼에 없는 선언 (읽기 전용 — 저장해도 그대로 남습니다)</h3>
+        <pre id="agent-hidden-json"></pre>
+      </section>
 
       <form id="materials-form">
         <fieldset>

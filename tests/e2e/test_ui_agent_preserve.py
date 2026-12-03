@@ -197,3 +197,65 @@ def test_values_missing_from_the_catalog_stay_selectable(page):
     merged = page.evaluate(WITH_SELECTED, [pairs, ["b@1", "gone@1", "gone@1", ""]])
 
     assert merged == [*pairs, ["gone@1", "gone@1 (카탈로그에 없음)"]]
+
+
+HIDDEN = """
+async ([original, form]) => {
+  const { hiddenDeclarations, modelChangeNotices } = await import("./client.js");
+  return {
+    hidden: hiddenDeclarations(original, form),
+    notices: modelChangeNotices(original, form),
+  };
+}
+"""
+
+
+def hidden(page, original, **form):
+    return page.evaluate(HIDDEN, [original, {"name": "rich", **form}])
+
+
+def test_hidden_declarations_are_what_patch_agent_keeps_but_the_form_lacks(page):
+    shown = hidden(page, ORIGINAL)["hidden"]
+
+    assert set(shown["spec"]) == {"model", "memory", "mcp", "a2a", "runtime"}
+    # patchAgent 가 보존하는 space 의 별칭 · mode 도 숨은 선언이다 (ref 로 식별)
+    space = shown["spec"]["memory"]["spaces"][0]
+    assert (space["ref"], space["alias"], space["mode"]) == (
+        "memorysets/agent-longterm@0.1.0",
+        "longterm",
+        "ro",
+    )
+    assert set(shown["spec"]["model"]) == {"max_tokens", "effort", "fallbacks", "retry", "circuit"}
+    assert set(shown["spec"]["runtime"]) >= {"resources"}
+    assert "env_allowlist" not in shown["spec"]["runtime"]
+    assert shown["spec"]["a2a"]["capabilities"]["streaming"] is True
+    # 폼 키와 서버가 채운 기본값(null · 빈 값)은 싣지 않는다
+    assert "decision" not in shown["spec"] and "metadata" not in shown
+
+
+def test_hidden_declarations_are_empty_without_an_original_or_after_a_rename(page):
+    assert hidden(page, None)["hidden"] is None
+    assert hidden(page, ORIGINAL, name="copy")["hidden"] is None
+    bare = {"metadata": {"name": "rich"}, "spec": {"model": {"provider": "a", "name": "b"}}}
+    assert hidden(page, bare)["hidden"] is None
+
+
+def test_model_notices_warn_about_kept_fallbacks_and_a_colliding_primary(page):
+    same = hidden(page, ORIGINAL, provider="anthropic", model="claude-sonnet-5")
+    assert same["notices"] == []
+
+    changed = hidden(page, ORIGINAL, provider="openai", model="gpt-x")["notices"]
+    assert len(changed) == 1 and "fallback 1개" in changed[0]
+
+    clash = hidden(page, ORIGINAL, provider="anthropic", model="claude-haiku-4-5")["notices"]
+    assert len(clash) == 2 and "model.fallbacks" in clash[1]
+
+    assert hidden(page, ORIGINAL, name="copy", provider="x", model="y")["notices"] == []
+
+
+def test_a_deselected_memory_space_is_not_listed_as_kept(page):
+    kept = hidden(page, ORIGINAL, memorysets=["memorysets/agent-longterm@0.1.0"])["hidden"]
+    assert kept["spec"]["memory"]["spaces"][0]["mode"] == "ro"
+
+    dropped = hidden(page, ORIGINAL, memorysets=[])["hidden"]
+    assert "memory" not in dropped["spec"]
