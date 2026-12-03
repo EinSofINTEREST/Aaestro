@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import re
 
 import httpx
 import pytest
 
+from aaestro.core.manifest import AgentManifest, MemorySpaceRef
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.ui import UI_ROOT
@@ -214,3 +216,53 @@ def test_the_agent_editor_shows_what_its_form_does_not_cover():
     assert "hiddenDeclarations(base" in app and "modelChangeNotices(base" in app
     assert 'id="agent-hidden" hidden' in html and 'id="agent-notices"' in html
     assert "innerHTML" not in app.split("function refreshAgentHidden")[1].split("\n}")[0]
+
+
+def _leaves(value, path=()):
+    """null · 빈 값을 뺀 리프의 (경로, 값) — 서버가 채우는 기본값만 남긴다."""
+    if isinstance(value, dict):
+        for key, child in value.items():
+            yield from _leaves(child, (*path, key))
+    elif value not in (None, [], ""):
+        yield path, value
+
+
+def test_the_agent_defaults_constant_matches_the_manifest_schema():
+    """`AGENT_DEFAULTS` 는 스키마의 실제 기본값이다 — 한쪽이 바뀌면 실패한다 (#388)."""
+    source = (UI_ROOT / "client.js").read_text(encoding="utf-8")
+    literal = source.split("export const AGENT_DEFAULTS = ", 1)[1].split(";\n", 1)[0]
+    defaults = json.loads(literal)
+
+    minimal = {
+        "apiVersion": "aaestro/v1",
+        "kind": "Agent",
+        "metadata": {"name": "a", "version": "0.1.0"},
+        "spec": {
+            "model": {"provider": "anthropic", "name": "x"},
+            "promptset": {"ref": "promptsets/a@0.1.0"},
+            "mcp": {"servers": [{"name": "f", "transport": "stdio", "command": ["x"]}]},
+        },
+    }
+    dump = AgentManifest.model_validate(minimal).model_dump(mode="json")
+    server = dump["spec"]["mcp"]["servers"][0]
+    # 폼이 다루는 키(provider · name · ref · enabled)와 필수 값·항목은 기본값이 아니다
+    form_keys = {
+        ("model", "provider"),
+        ("model", "name"),
+        ("promptset", "ref"),
+        ("a2a", "enabled"),
+        ("mcp", "servers"),
+    }
+    server_scalars = {k: v for k, v in server.items() if v not in (None, [], "")}
+    expected = {
+        path: value
+        for path, value in _leaves({k: v for k, v in dump["spec"].items() if k != "mcp"})
+        if path not in form_keys
+    }
+    actual = dict(_leaves(defaults["spec"]))
+
+    assert actual == expected
+    assert defaults["memory_space"] == {"mode": MemorySpaceRef.model_fields["mode"].default.value}
+    assert {
+        k: v for k, v in server_scalars.items() if k not in ("name", "transport", "command")
+    } == defaults["mcp_server"]

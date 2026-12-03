@@ -110,7 +110,7 @@ agent — that agent's. It is hidden for a name that does not exist yet.
 Because they are kept, changing the model leaves the hidden `fallbacks` in place: when the declaration has hidden `fallbacks`, a warning
 appears as soon as the model changes, and a second one when the new primary equals a hidden fallback (the
 server would refuse it as `fallback repeats the primary`) — remove that entry from
-`model.fallbacks` through the API or CLI. The block is display only and shows no secret values (a
+`model.fallbacks` through the API or CLI. Values equal to the schema defaults the server fills in (`runtime.resources`, `replicas`, `a2a.capabilities`, a memory space's default `mode`, …) are not listed, so an agent with nothing outside the form shows no block; a memory space deselected in the form is dropped too, since saving removes it. The block is display only and shows no secret values (a
 manifest holds key names only).
 
 The description also uses a vertically resizable multiline field; saving preserves internal

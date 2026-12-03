@@ -641,3 +641,13 @@ def test_deleting_the_agent_the_name_field_points_at_clears_its_block(ui):
 
     ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
     assert "ghost" not in ui.fake.agents
+
+
+def test_a_server_agent_without_declarations_outside_the_form_shows_no_block(ui):
+    """서버 GET 이 채운 기본값(resources · replicas …)은 숨은 선언이 아니다 (#388)."""
+    ui.load("rich")
+    assert ui.page.is_visible("#agent-hidden")  # 기본 상태가 숨김이라 먼저 보이게 해 둔다
+
+    ui.load("plain")
+
+    ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
