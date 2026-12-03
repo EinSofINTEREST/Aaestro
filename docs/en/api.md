@@ -37,10 +37,11 @@ record is written.
 
 **One Docker daemon, one set of stores.** Several control planes can drive the same Docker daemon
 only if they share `orchestrator.deployment_store` (and the run, access, material and build
-stores). Container, sidecar and network names carry the deployment id
-(`aaestro-<deployment>-<agent>-<replica>`, `aaestro-<deployment>-<agent>--mcp-<server>`,
-`aaestro-<deployment>-<agent>--mcp`), so deployments never collide on them — whichever control plane
-made them. Volumes are named by the agent alone (`aaestro-<agent>.<volume>`), so every deployment of
+stores). Container, sidecar and network names are fixed-length hashes (`aaestro-` + 20 hex characters,
+28 in all) of the deployment, agent and replica or server, recorded in the deployment store's name table,
+so deployments never collide on them — whichever control plane made them. Read what a container is from
+its labels (`aaestro.deployment`, `aaestro.agent`, `aaestro.replica`), e.g.
+`docker ps --filter label=aaestro.agent=<name>`; the name itself says nothing. Volumes are named by the agent alone (`aaestro-<agent>.<volume>`), so every deployment of
 an agent, from any control plane, mounts the same ones. Control planes with **different** stores on
 one daemon are still not supported, and nothing detects that setup: neither sees the other's
 deployments, so neither counts the other's containers toward a group quota. With shared stores, the image build
@@ -593,12 +594,6 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
 - `400` (`VAL_002`) — an agent with build materials declares a `runtime.image` other than the
   tag its build produces (`aaestro/agent-<name>:<version>`). Two places naming two images
   leave no way to tell what runs.
-- `400` (`VAL_002`, `details.kind: name_length`, `details.limit: 63`) — a container name this
-  deployment would need (`aaestro-<deployment>-<agent>-<replica>`, or a sidecar
-  `aaestro-<deployment>-<agent>--mcp-<server>`) is longer than 63 characters. The agent container name
-  is the A2A host peers dial and the sidecar name is its address, and a DNS label stops at 63. Nothing
-  was started; shorten the agent or server name (the error's `agent` names it). Names are never
-  hashed down.
 - `400` (`VAL_002`) — `model_overrides` names a node that is not in the graph, or an override
   body is malformed (provider without name, unknown key). Nothing was started.
 - `409` (`RT_012`) — an agent with build materials has no `built` image for its version: never
@@ -651,7 +646,7 @@ stopped and while the deployment is `lost`: the launcher reserves its share per 
 larger of the limit read at reattach and the declared share. The reservation lives in memory only, so
 after a control plane restart a sidecar left behind by a `lost` deployment is no longer counted (an
 accepted limit). A sidecar from before
-deployment ids (`aaestro-<agent>--mcp-<server>`) is removed, with its network, only if its label
+deployment ids (`aaestro-<agent>--mcp-<server>`, before #476 names) is removed, with its network, only if its label
 names this deployment, or it has no label and this deployment is the only live one that declares the
 agent. Failing to remove that old shared network is not counted as a leftover: the next teardown would
 not come back for it.
@@ -1368,11 +1363,14 @@ Service turns an alias into a space id through the agent's declarations — firs
 asking. An unknown or revoked identity is `200` with `"agent": null` and `"deployment_id": null`,
 cacheable like a denial.
 
-`deployment_id` is the deployment that issued the identity. The egress proxy computes the address of
-the agent's MCP sidecar from it, and it seals MCP sessions to it: a session id opened under one
-deployment's identity is refused under another's. An answer without the `deployment_id` key at all is
-an older registry — the proxy then addresses the sidecar by its old name
-(`aaestro-<agent>--mcp-<server>`) and logs it. A `null` for a live agent is refused. **Upgrade the
+`deployment_id` is the deployment that issued the identity, and `sidecars` maps each of the agent's MCP
+servers to its sidecar host, read from the deployment store's name table. The egress proxy addresses
+the sidecar with `sidecars` and seals MCP sessions to the deployment: a session id opened under one
+deployment's identity is refused under another's. If `sidecars` has the key but not the server, the
+proxy refuses and logs a warning. An answer without the `sidecars` key is an older registry — the proxy
+then computes the pre-hash name from `deployment_id` (`aaestro-<deployment>-<agent>--mcp-<server>`),
+and without that key too, the name before deployment ids (`aaestro-<agent>--mcp-<server>`), and logs
+it. A `null` `deployment_id` for a live agent is refused. **Upgrade the
 control plane (the registry) first**, then the proxy.
 
 ### `POST /v1/access/runs` — enforcement point
@@ -1841,16 +1839,18 @@ spec:
         allowed_tools: [navigate, screenshot]
 ```
 
-The runtime starts it before the agent as `aaestro-<deployment>-<agent>--mcp-<server>` and removes it
-when the deployment is torn down or rolled back. The address comes from that name; a sidecar never
-declares a URL. The deployment id is in the name, so two deployments of one agent each run their own
-sidecar and never touch each other's. The runtime puts the id in each agent container as
-`AAESTRO_DEPLOYMENT_ID` (a reserved `AAESTRO_*` key — a manifest cannot list it), and an agent
-without the proxy builds its sidecar address from it; the proxy takes the id from the registry's
-answer (see [`POST /v1/access/identities`](#post-v1accessidentities--enforcement-point)).
+The runtime starts it before the agent under a hashed name (`aaestro-` + 20 hex characters) and removes
+it when the deployment is torn down or rolled back. The address comes from the deployment store's name
+table; a sidecar never declares a URL. The deployment is part of the name's hash, so two deployments of
+one agent each run their own sidecar and never touch each other's. The runtime puts the addresses in
+each agent container as `AAESTRO_MCP_SIDECARS` (JSON, server to host; a reserved `AAESTRO_*` key — a
+manifest cannot list it), and an agent without the proxy reads its sidecar address from it (a malformed
+value is `CFG_001`; without it, the agent computes the old name from `AAESTRO_DEPLOYMENT_ID`). The proxy
+takes the addresses from the registry's answer (see
+[`POST /v1/access/identities`](#post-v1accessidentities--enforcement-point)).
 
 - **A network of its own.** A deployment's sidecars for one agent sit on an internal network,
-  `aaestro-<deployment>-<agent>--mcp`, never on the agent network. With `runtime.egress_proxy`, the only other container on it is the
+  (hashed name, like the sidecar's), never on the agent network. With `runtime.egress_proxy`, the only other container on it is the
   proxy: the agent calls `…/mcp/<server>` as it would a remote server, and the proxy decides
   `mcp_tool` for every `tools/call`. Revoking one tool refuses its next call, the server's other tools
   keep working, and nothing restarts. There is no `egress` decision, because a sidecar is not an
@@ -1878,8 +1878,9 @@ answer (see [`POST /v1/access/identities`](#post-v1accessidentities--enforcement
 - **Teardown and upgrade.** A teardown removes the deployment's sidecars and network. One it cannot
   remove, list or read the label of (or the deployment's own network it cannot remove) is left, and the
   deployment becomes `lost` (a rolled-back start
-  does the same); tear it down again. Sidecars started before deployment ids carry the old names
-  (`aaestro-<agent>--mcp-<server>`); see the [upgrade runbook](runbooks/recovery.md#upgrading-to-per-deployment-names).
+  does the same); tear it down again. The deployment's rows in the name table are dropped when it ends
+  `stopped` or `failed` and kept while it is `lost`. Sidecars started before deployment ids carry the old
+  names (`aaestro-<agent>--mcp-<server>`); see the [upgrade runbook](runbooks/recovery.md#upgrading-to-per-deployment-names).
 - **Restarts.** Docker restarts a sidecar that exits with an error, up to five times. After a control
   plane restart, reattach brings back a sidecar that is gone or stopped, or that no longer matches
   its start arguments (hardening, networks, mounts), and marks the deployment `lost` if it cannot.

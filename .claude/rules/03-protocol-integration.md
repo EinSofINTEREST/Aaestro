@@ -181,7 +181,7 @@ spec:
           image: mcp/playwright:1.2.0
           resources: {cpu: "0.5", memory: 512Mi}
         # URL 은 runtime 이 사이드카 기동 후 주입 — 수동 URL 기입 금지
-        # 사이드카 이름 · 주소는 배포 id 로 정해진다 (aaestro-{dep}-{agent}--mcp-{server})
+        # 사이드카 이름은 해시 (aaestro- + 20 hex) 이고 주소는 배포 저장소의 이름 표에서 나온다 (#889)
 
       # 패턴 3 — external: 외부 원격 MCP 서버 (명시적 URL)
       - name: corp-search
@@ -323,11 +323,12 @@ Network). 외부로 나가는 호출은 전부 **egress proxy** 를 거치고, �
    동작은 실시간 통제 대상이 아니다
 4. **프록시 자체의 격리**: 프록시는 비밀값을 모두 쥐므로 최소 권한으로 따로 격리한다.
    도구 코드를 실행하지 않고, 에이전트 네트워크 쪽에는 프록시 포트만 연다
-5. **사이드카 주소는 배포 id 로 정해진다** (#476): 같은 에이전트를 여러 배포가 띄워도 사이드카 · 네트워크가
-   겹치지 않는다 (`aaestro-{dep}-{agent}--mcp-{server}`). 프록시는 요청의 에이전트 신원을 레지스트리에 묻고
-   (`POST /v1/access/identities`) 그 답의 `deployment_id` 와 에이전트 · 서버 이름으로 주소를 계산한다. 키 자체가
-   없으면 (옛 레지스트리) 옛 이름 (`aaestro-{agent}--mcp-{server}`) 으로 가고 로그를 남기며, 키가 있는데 `null` 이면
-   거절한다. 프록시 없는 배포의 agentd 는 env `AAESTRO_DEPLOYMENT_ID` 로 같은 주소를 만든다. 원격 MCP 세션 id 는
+5. **사이드카 주소는 배포 저장소의 이름 표에서 나온다** (#476 · #889): 같은 에이전트를 여러 배포가 띄워도 사이드카 · 네트워크가
+   겹치지 않는다 (이름은 해시, 02 Lifecycle Rules 5). 프록시는 요청의 에이전트 신원을 레지스트리에 묻고
+   (`POST /v1/access/identities`) 그 답의 `sidecars` (서버 → 호스트) 를 쓴다 — 키가 있는데 그 서버가 없으면 거절하고
+   WARN 한다. `sidecars` 키가 없으면 (옛 레지스트리) 답의 `deployment_id` 로 #476 이름을 계산하고, 그 키도 없으면 그 이전 이름
+   (`aaestro-{agent}--mcp-{server}`) 으로 가며 로그를 남기고, `deployment_id` 가 `null` 이면 거절한다. 프록시 없는 배포의 agentd 는
+   runtime 이 넣는 env `AAESTRO_MCP_SIDECARS` (JSON) 로 주소를 얻고, 없으면 `AAESTRO_DEPLOYMENT_ID` 로 옛 계산을 하며, 깨진 JSON 은 `CFG_001` 이다. 원격 MCP 세션 id 는
    (에이전트, 서버, 배포) 에 묶어 봉인하므로 한 배포의 신원으로 연 세션은 다른 배포에서 거절된다. 업그레이드는
    control plane (레지스트리) 먼저다
 
