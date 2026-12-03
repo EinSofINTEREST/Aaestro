@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 
-from aaestro.config import MEMORY_DB
+from aaestro.config import is_in_memory_sqlite
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.memory.store import SqliteMemoryStore
 
@@ -37,12 +37,14 @@ def create_store(config: MemoryConfig) -> MemoryStore:
         AaestroError: CONFIG/``CFG_001`` if the backend cannot be built.
     """
     if config.backend == "sqlite":
-        if config.path == MEMORY_DB:
+        # 설정 검증과 같이 앞뒤 공백을 걷는다 — 아니면 " :memory: " 라는 이름의 파일이 생긴다
+        path = config.path.strip()
+        if is_in_memory_sqlite(path):
             log.warning("memory store is in-memory, entries are lost on restart")
         else:
             # sqlite 는 디렉토리를 만들지 않는다
-            Path(config.path).parent.mkdir(parents=True, exist_ok=True)
-        return SqliteMemoryStore(path=config.path)
+            Path(path).parent.mkdir(parents=True, exist_ok=True)
+        return SqliteMemoryStore(path=path)
 
     # DSN 은 자격증명을 담으므로 설정 파일이 아니라 AAESTRO_MEMORY__DSN 으로
     # 주입한다 — 그래서 파일 검증이 아니라 저장소를 실제로 여는 여기서 확인한다
