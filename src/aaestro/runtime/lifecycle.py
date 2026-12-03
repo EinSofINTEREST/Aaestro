@@ -142,7 +142,7 @@ class AgentLifecycle:
             The new state.
 
         Raises:
-            AaestroError: RUNTIME/``RT_002`` for an illegal transition.
+            AaestroError: RUNTIME/``RT_007`` for an illegal transition.
         """
         if target == self.state:
             return self.state
@@ -213,7 +213,7 @@ class AgentLifecycle:
             Backoff delay in seconds.
 
         Raises:
-            AaestroError: RUNTIME/``RT_002`` when the crash-loop ceiling is hit;
+            AaestroError: RUNTIME/``RT_008`` when the crash-loop ceiling is hit;
                 the agent is moved to ``FAILED``.
         """
         self.restart_policy.record_restart()
