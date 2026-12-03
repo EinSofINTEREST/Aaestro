@@ -135,6 +135,7 @@ def test_unknown_run_lookup_is_rejected():
 
     assert exc_info.value.category is ErrorCategory.NOT_FOUND
     assert exc_info.value.code == "NF_001"
+    assert "run-missing" not in f"{exc_info.value} {exc_info.value.details}"
 
 
 def test_release_of_unknown_run_is_a_noop():

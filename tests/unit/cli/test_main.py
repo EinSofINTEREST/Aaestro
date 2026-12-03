@@ -497,6 +497,16 @@ def test_run_closes_the_checkpointer_it_opened(workspace, monkeypatch):
     assert closed, "checkpointer 를 만든 곳이 닫지 않으면 커넥션이 샌다"
 
 
+@pytest.mark.parametrize("run_id", ["run\nx", "", "a" * 129, " run-1"])
+def test_run_refuses_a_malformed_run_id_as_a_usage_error_without_the_value(run_id, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        build_parser().parse_args(["run", "g.yaml", "--run-id", run_id])
+
+    assert exc_info.value.code == EXIT_USAGE
+    if run_id.strip():
+        assert run_id not in capsys.readouterr().err
+
+
 def test_run_refuses_a_direct_run_id_as_a_usage_error():
     """`direct-` 는 runtime 이 direct 태스크에 발급하는 접두사다 — 제출과 같다 (#763)."""
     with pytest.raises(SystemExit) as exc_info:

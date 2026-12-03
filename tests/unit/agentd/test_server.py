@@ -13,6 +13,7 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+from starlette.requests import ClientDisconnect
 from structlog.testing import capture_logs
 
 from aaestro.agentd import server as server_module
@@ -209,6 +210,43 @@ def test_uncaught_exception_becomes_a_structured_error():
     assert body["code"] == ErrorCode.INTERNAL_001
     assert body["category"] == ErrorCategory.INTERNAL
     assert body["agent"] == "researcher"
+
+
+async def _errors_from_raising_route(err: Exception, called: str, template: str) -> list[dict]:
+    """터지는 라우트를 붙여 실제 서버처럼 handler 를 거치게 하고 ERROR 로그를 돌려준다."""
+    app = create_app(AgentRuntime(agent="researcher", executor=FakeExecutor()), token=TOKEN)
+
+    async def boom() -> None:
+        raise err
+
+    app.add_api_route(template, boom)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://agent", headers=AUTH
+        ) as http:
+            await http.get(called)
+    return [line for line in logs if line["log_level"] == "error"]
+
+
+async def test_uncaught_exception_logs_internal_001_with_the_route_template():
+    errors = await _errors_from_raising_route(
+        RuntimeError("secret-value"), "/v1/boom/caller-value", "/v1/boom/{item}"
+    )
+
+    assert len(errors) == 1
+    assert errors[0]["error_code"] == "INTERNAL_001"
+    assert errors[0]["cause"] == "RuntimeError"
+    assert errors[0]["path"] == "/v1/boom/{item}"
+    assert errors[0]["agent"] == "researcher"
+    assert "exc_info" not in errors[0]
+    assert "secret-value" not in str(errors[0])
+
+
+async def test_uncaught_client_disconnect_is_not_logged_as_an_error():
+    errors = await _errors_from_raising_route(ClientDisconnect(), "/v1/boom/x", "/v1/boom/{item}")
+
+    assert errors == []
 
 
 def test_structured_error_keeps_its_payload():
@@ -2136,3 +2174,280 @@ async def test_a_stream_left_mid_body_closes_its_relay_at_once():
         await create_app(runtime, token=TOKEN)(scope, receive, send)
 
     assert executor.closed == ["task-0001"]  # 응답이 돌아온 그 자리에서 — 끊는 데 GC 가 필요 없다
+
+
+# --- 합류 재실행과 drain · 합성 canceled 의 메트릭 (#796) --------------------------------
+
+
+class CountsCanceled(HangingExecutor):
+    """문이 열릴 때까지 도는 실행기 — 서버가 센 canceled 를 기록한다."""
+
+    def __init__(self, *, hang_after_done: bool = False) -> None:
+        super().__init__()
+        self.canceled: list[str] = []
+        self.hang_after_done = hang_after_done
+
+    async def execute(self, task):
+        self.calls.append(task.task_id)
+        self.working.set()
+        await self.gate.wait()
+        return TaskResult.completed(task, output={"content": "done"})
+
+    async def stream(self, task):
+        if not self.hang_after_done:
+            async for event in super().stream(task):
+                yield event
+            return
+        yield DoneEvent(task_id=task.task_id, status=TaskStatus.CANCELED)
+        self.working.set()
+        await self.gate.wait()  # 종료 이벤트를 낸 뒤에도 정리가 끝나지 않는다
+
+    def record_canceled(self, task, *, duration_s):
+        assert duration_s >= 0
+        self.canceled.append(task.task_id)
+
+
+async def test_a_canceled_invoke_is_counted_once_however_many_callers_waited():
+    """합성 canceled 는 실행 하나당 한 번 센다 — 겹친 호출 수만큼 세지 않는다 (#796)."""
+    executor = CountsCanceled()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+    task = make_task(task_id="t-cancel")
+    first = asyncio.create_task(runtime.run(task))
+    second = asyncio.create_task(runtime.run(task))
+    await until(executor.working.is_set)
+    await spin(5)  # 두 번째 호출이 합류한다
+
+    assert runtime.cancel("t-cancel") is True
+    results = await asyncio.wait_for(asyncio.gather(first, second), timeout=5)
+
+    assert [result.status for result in results] == [TaskStatus.CANCELED] * 2
+    assert executor.calls == ["t-cancel"]
+    assert executor.canceled == ["t-cancel"]
+
+
+async def test_a_completed_invoke_is_not_counted_as_canceled():
+    executor = CountsCanceled()
+    executor.gate.set()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+
+    result = await runtime.run(make_task(task_id="t-done"))
+
+    assert result.status == TaskStatus.COMPLETED
+    assert executor.canceled == []
+
+
+async def test_a_canceled_stream_is_counted_once():
+    """응답이 합성한 canceled 종료 이벤트도 센다 (#796)."""
+    executor = CountsCanceled()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+    app = create_app(runtime, token=TOKEN)
+    call = StreamCall(app, task_payload(), hold=False)
+    await until(executor.working.is_set)
+
+    assert runtime.cancel("task-0001") is True
+    await asyncio.wait_for(call.running, timeout=5)
+
+    assert call.frames[-1]["status"] == TaskStatus.CANCELED
+    assert executor.canceled == ["task-0001"]
+
+
+async def test_a_stream_canceled_after_the_executor_ended_it_is_not_counted_again():
+    """실행기가 종료 이벤트를 낸 뒤의 취소는 세지 않는다 — 실행기가 이미 셌다 (#796)."""
+    executor = CountsCanceled(hang_after_done=True)
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+    app = create_app(runtime, token=TOKEN)
+    call = StreamCall(app, task_payload(), hold=False)
+    await until(executor.working.is_set)
+
+    assert runtime.cancel("task-0001") is True
+    await asyncio.wait_for(call.running, timeout=5)
+
+    assert call.frames[-1]["status"] == TaskStatus.CANCELED
+    assert executor.canceled == []
+
+
+async def test_drain_stops_a_joined_call_from_rerunning_after_the_owner_is_canceled():
+    """drain 중 합류 대기의 앞선 실행이 끊기면 다시 실행하지 않고 canceled 로 끝난다 (#796)."""
+    tools = CleansUpSlowly()
+    tools.cleaned.set()
+    model = FakeModel([calls("post"), calls("post"), text("done")])
+    executor = Executor(
+        agent="researcher", model=model, tools=tools, render=async_render(lambda task: "prompt")
+    )
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+    task = make_task(task_id="t-join")
+    owner = asyncio.create_task(runtime.run(task))
+    await until(lambda: tools.started == ["post"])
+    # stream 생산자처럼 runtime 의 합류를 거치지 않고 실행기에서 합류한다
+    joined = asyncio.create_task(executor.execute(task))
+    await spin(5)
+    draining = asyncio.create_task(runtime.drain())
+    await until(lambda: runtime.draining)
+
+    owner.cancel()  # 앞선 호출자가 떠난다 — 실행이 끊긴다
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    result = await asyncio.wait_for(joined, timeout=5)
+    await asyncio.wait_for(draining, timeout=5)
+
+    assert result.status == TaskStatus.CANCELED
+    assert tools.started == ["post"]  # 다시 실행하지 않았다
+    assert model.turns == 1
+
+
+# --- 실제 실행기 + runtime + 메트릭: canceled 는 실행 단위 하나당 한 번 (#796) ---------------
+
+
+class GatedRun(FakeTools):
+    """문이 열릴 때까지 도는 도구 — 취소되면 바로 끝난다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def call(self, name, arguments, ctx):
+        self.started.append(name)
+        await self.gate.wait()
+        self.calls.append(name)
+        return "ok"
+
+
+def metered_runtime(responses, **runtime_kwargs):
+    """계측을 물린 실제 Executor 와 그 runtime."""
+    from prometheus_client import CollectorRegistry
+
+    from aaestro.agentd.telemetry import ExecutorTelemetry
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics(registry=CollectorRegistry())
+    tools = GatedRun()
+    executor = Executor(
+        agent="researcher",
+        model=FakeModel(responses),
+        tools=tools,
+        render=async_render(lambda task: "prompt"),
+        services=ExecutorServices(telemetry=ExecutorTelemetry(metrics, agent="researcher")),
+    )
+    runtime = AgentRuntime(agent="researcher", executor=executor, **runtime_kwargs)
+    return runtime, tools, metrics
+
+
+def counted(metrics, status: str) -> float:
+    """``aaestro_agent_tasks_total`` 의 그 status 합 — 라벨과 무관하게."""
+    return sum(
+        sample.value
+        for family in metrics.registry.collect()
+        for sample in family.samples
+        if sample.name == "aaestro_agent_tasks_total" and sample.labels.get("status") == status
+    )
+
+
+async def test_a_canceled_invoke_on_the_real_executor_is_counted_once():
+    runtime, tools, metrics = metered_runtime([calls("post"), text("done")])
+    running = asyncio.create_task(runtime.run(make_task(task_id="t-c")))
+    await until(lambda: tools.started == ["post"])
+
+    assert runtime.cancel("t-c") is True
+    result = await asyncio.wait_for(running, timeout=5)
+
+    assert result.status == TaskStatus.CANCELED
+    assert counted(metrics, "canceled") == 1
+    assert counted(metrics, "completed") == 0
+
+
+async def test_canceling_an_invoke_and_a_stream_joined_to_it_counts_one_cancel():
+    """같은 키의 stream 은 실행기 층에서 invoke 에 합류한다 — 실행은 하나라 canceled 도 하나."""
+    runtime, tools, metrics = metered_runtime([calls("post"), text("done")])
+    owner = asyncio.create_task(runtime.run(make_task()))
+    await until(lambda: tools.started == ["post"])
+    call = StreamCall(create_app(runtime, token=TOKEN), task_payload(), hold=False)
+    await spin(10)  # stream 이 합류 대기에 든다
+
+    assert runtime.cancel("task-0001") is True
+    result = await asyncio.wait_for(owner, timeout=5)
+    await asyncio.wait_for(call.running, timeout=5)
+
+    assert result.status == TaskStatus.CANCELED
+    assert call.frames[-1]["status"] == TaskStatus.CANCELED
+    assert tools.started == ["post"]
+    assert counted(metrics, "canceled") == 1
+
+
+async def test_a_joined_stream_whose_consumer_left_is_not_counted_when_the_owner_completes():
+    runtime, tools, metrics = metered_runtime([calls("post"), text("done")])
+    owner = asyncio.create_task(runtime.run(make_task()))
+    await until(lambda: tools.started == ["post"])
+    call = StreamCall(create_app(runtime, token=TOKEN), task_payload(), hold=False)
+    await spin(10)
+
+    call.running.cancel()  # 합류한 stream 의 소비자만 떠난다
+    with pytest.raises(asyncio.CancelledError):
+        await call.running
+    tools.gate.set()
+    result = await asyncio.wait_for(owner, timeout=5)
+
+    assert result.status == TaskStatus.COMPLETED
+    assert counted(metrics, "completed") == 1
+    assert counted(metrics, "canceled") == 0
+
+
+async def test_a_call_canceled_while_waiting_for_a_slot_is_counted_once():
+    """한 번도 실행되지 않은 호출도 한 단위다 — 칸 대기 중 취소는 canceled 하나."""
+    runtime, tools, metrics = metered_runtime([calls("post"), text("done")], max_concurrent_tasks=1)
+    first = asyncio.create_task(runtime.run(make_task(task_id="t-first")))
+    await until(lambda: tools.started == ["post"])
+    queued = asyncio.create_task(runtime.run(make_task(task_id="t-queued")))
+    await spin(10)
+
+    assert runtime.cancel("t-queued") is True
+    result = await asyncio.wait_for(queued, timeout=5)
+    tools.gate.set()
+    await asyncio.wait_for(first, timeout=5)
+
+    assert result.status == TaskStatus.CANCELED
+    assert counted(metrics, "canceled") == 1
+    assert counted(metrics, "completed") == 1
+
+
+async def test_a_joined_stream_that_reran_and_was_canceled_counts_its_own_cancel():
+    """앞선 실행이 끊겨 스스로 다시 돈 stream 은 그 실행의 주인이다 — 그 취소는 따로 센다."""
+    runtime, tools, metrics = metered_runtime([calls("post"), calls("post"), text("done")])
+    owner = asyncio.create_task(runtime.run(make_task()))
+    await until(lambda: tools.started == ["post"])
+    call = StreamCall(create_app(runtime, token=TOKEN), task_payload(), hold=False)
+    await spin(10)
+
+    owner.cancel()  # invoke 호출자가 떠난다 — 그 실행이 끊기고 stream 이 다시 돈다
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    await until(lambda: tools.started == ["post", "post"])
+    assert runtime.cancel("task-0001") is True
+    await asyncio.wait_for(call.running, timeout=5)
+
+    assert call.frames[-1]["status"] == TaskStatus.CANCELED
+    assert counted(metrics, "canceled") == 2  # 끊긴 실행 둘
+
+
+async def test_the_runtime_hands_the_executor_the_unit_start_before_the_slot_wait():
+    """실행기의 canceled duration 기준점은 칸을 기다리기 전 시각이다 — 서버와 같은 기준 (#796)."""
+    from aaestro.agentd.telemetry import UNIT_STARTED
+
+    class SeesUnitStart(CountsCanceled):
+        async def execute(self, task):
+            self.seen = (UNIT_STARTED.get(), asyncio.get_running_loop().time())
+            return await super().execute(task)
+
+    executor = SeesUnitStart()
+    runtime = AgentRuntime(agent="researcher", executor=executor, max_concurrent_tasks=1)
+    first = asyncio.create_task(runtime.run(make_task(task_id="t-first")))
+    await until(executor.working.is_set)
+    before = asyncio.get_running_loop().time()
+    queued = asyncio.create_task(runtime.run(make_task(task_id="t-queued")))
+    await spin(10)  # 칸을 기다린다
+    released = asyncio.get_running_loop().time()
+    executor.gate.set()
+    await asyncio.wait_for(asyncio.gather(first, queued), timeout=5)
+
+    unit_started, executed = executor.seen
+    assert unit_started is not None
+    assert before <= unit_started <= released < executed

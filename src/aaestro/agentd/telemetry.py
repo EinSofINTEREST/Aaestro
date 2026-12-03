@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Final
 
 from aaestro.core.tools import is_mcp_tool
@@ -16,10 +17,23 @@ if TYPE_CHECKING:
 
 STATUS_COMPLETED: Final = "completed"
 STATUS_FAILED: Final = "failed"
+STATUS_CANCELED: Final = "canceled"
+"""취소는 실패가 아니다 — 실행 단위 하나가 취소로 끝나면 한 번 센다 (#796)."""
+
 STATUS_RATE_LIMITED: Final = "rate_limited"
 """05 는 rate limit 을 failed 와 분리하라고 규정한다 — 재시도 전략이 다르고,
 ModelRateLimited 알림이 **이 값으로 필터**하기 때문이다. 뭉개면 알림이 영원히
 침묵한다."""
+
+JOINED_EXECUTION: ContextVar[bool] = ContextVar("aaestro_joined_execution", default=False)
+"""이 실행 단위가 실행기 층에서 같은 키의 앞선 실행에 합류했다 — 그 결과는 실행을 소유한 쪽이 센다.
+
+실행기가 합류 대기에 들어갈 때 켜고, 앞선 실행이 취소돼 스스로 실행하게 되면 끈다. 서버는 이것이
+켜진 단위의 취소를 세지 않는다 — 한 실행이 두 번 세지지 않게 (#754 와 같은 단위).
+"""
+
+UNIT_STARTED: ContextVar[float | None] = ContextVar("aaestro_unit_started", default=None)
+"""실행 단위가 칸을 기다리기 전의 이벤트 루프 시각 — canceled duration 의 기준점 (서버 · 실행기)."""
 
 SOURCE_MCP: Final = "mcp"
 SOURCE_SKILLSET: Final = "skillset"

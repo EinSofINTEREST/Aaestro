@@ -520,8 +520,8 @@ class RunManager:
             raise AaestroError(
                 category=ErrorCategory.NOT_FOUND,
                 code=ErrorCode.NF_001,
-                message=f"unknown run: {run_id}",
-                details={"run_id": run_id},
+                # 조회한 id 는 호출자 문자열일 수 있다 — 값을 싣지 않는다 (02 API Rules 3)
+                message="unknown run",
             )
         return run
 

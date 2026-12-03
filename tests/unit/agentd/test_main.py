@@ -677,3 +677,81 @@ def test_ask_peer_description_lists_the_reachable_peers():
     schemas = _executable_schemas(Result(), AgentToolRegistry(agent="r", peers=Peers()))
 
     assert "planner, writer" in schemas[0].description
+
+
+class _Memory:
+    def __init__(self, order: list[str]) -> None:
+        self.order = order
+
+    async def aclose(self) -> None:
+        self.order.append("memory")
+
+
+async def test_close_wiring_calls_the_custom_executor_shutdown_before_memory():
+    from aaestro.agentd.__main__ import _close_wiring
+
+    order: list[str] = []
+
+    class Custom:
+        async def shutdown(self) -> None:
+            order.append("shutdown")
+
+    await _close_wiring(Custom(), memory=_Memory(order))
+
+    assert order == ["shutdown", "memory"]
+
+
+async def test_close_wiring_warns_and_keeps_closing_when_shutdown_raises():
+    from aaestro.agentd.__main__ import _close_wiring
+
+    order: list[str] = []
+
+    class Custom:
+        async def shutdown(self) -> None:
+            raise RuntimeError("boom")
+
+    with capture_logs() as logs:
+        await _close_wiring(Custom(), memory=_Memory(order), agent="c")
+
+    assert order == ["memory"]
+    assert [e["agent"] for e in logs if e["event"] == "custom executor shutdown failed"] == ["c"]
+    assert [e["log_level"] for e in logs if e["event"] == "custom executor shutdown failed"] == [
+        "warning"
+    ]
+
+
+async def test_run_drains_in_flight_tasks_before_closing_the_wiring(monkeypatch):
+    import types
+
+    import aaestro.agentd.__main__ as agentd
+
+    order: list[str] = []
+
+    class Custom:
+        async def shutdown(self) -> None:
+            order.append("shutdown")
+
+    async def fake_build(*_a, **_k):
+        return Custom()
+
+    async def drain() -> None:
+        order.append("drain")
+
+    async def fake_serve(*_a, **_k) -> None:
+        order.append("serve")
+
+    app = types.SimpleNamespace(
+        state=types.SimpleNamespace(runtime=types.SimpleNamespace(run=None, drain=drain))
+    )
+    monkeypatch.setattr(agentd, "build_executor", fake_build)
+    monkeypatch.setattr(agentd, "build_app", lambda *_a, **_k: app)
+    monkeypatch.setattr(agentd, "_serve", fake_serve)
+    manifest = types.SimpleNamespace(
+        name="c",
+        spec=types.SimpleNamespace(entrypoint=None),
+        metadata=types.SimpleNamespace(version="0.1.0"),
+    )
+
+    await agentd._run(manifest, None, agentd.Serving(token=None, bind_host="127.0.0.1"))
+
+    assert order == ["serve", "drain", "shutdown"]

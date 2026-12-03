@@ -25,9 +25,12 @@ from aaestro.agentd.models import MODEL_RETRY_POLICIES, ModelChain, ModelLink
 from aaestro.agentd.slots import lend_slot, release_slot
 from aaestro.agentd.telemetry import (
     DIRECT_GRAPH,
+    JOINED_EXECUTION,
+    STATUS_CANCELED,
     STATUS_COMPLETED,
     STATUS_FAILED,
     STATUS_RATE_LIMITED,
+    UNIT_STARTED,
 )
 from aaestro.core.agent import (
     DEFAULT_MAX_TURNS,
@@ -425,6 +428,8 @@ class Executor:
         # 키는 _completed 와 같은 (호출자, task_id) — 운영자 steer 는 Control API 공간의 태스크에만
         # 닿고, peer 가 같은 id 로 보낸 태스크의 대기열과 섞이지 않는다 (03 A2A Client Rules 8)
         self._steers: dict[TaskKey, _SteerQueue] = {}
+        # drain 이 시작됐다 — 합류 대기 뒤 새 실행을 시작하지 않는다 (02 Lifecycle Rule 4)
+        self._draining = False
 
     @property
     def decision(self) -> DecisionClient | None:
@@ -515,7 +520,8 @@ class Executor:
         데몬이 죽지 않습니다 — 단 취소는 그대로 전파됩니다.
 
         같은 키로 진행 중인 실행이 있으면 그 결과를 기다립니다. 그 실행이 이유와 무관하게 취소되면
-        기다리던 쪽은 처음부터 다시 실행합니다 (의도된 동작, #416).
+        기다리던 쪽은 처음부터 다시 실행합니다 (의도된 동작, #416). drain 중이면 다시 실행하지 않고
+        ``canceled`` 로 끝납니다 (#796).
 
         Args:
             task: The task to run.
@@ -540,6 +546,26 @@ class Executor:
         owned.set_result(result)
         return result
 
+    def begin_drain(self) -> None:
+        """drain 시작 — 앞선 실행이 취소된 합류 대기는 다시 실행하지 않고 canceled 로 끝난다."""
+        self._draining = True
+
+    def record_canceled(self, task: TaskRequest, *, duration_s: float) -> None:
+        """취소로 끝난 실행 단위를 센다 — 실행은 취소를 전파만 하고 결과로 세지 않는다."""
+        if self._services.telemetry is not None:
+            self._services.telemetry.task_finished(
+                status=STATUS_CANCELED, duration_s=duration_s, graph=task.trace.graph
+            )
+
+    def _refuse_rerun(self, task: TaskRequest, started: float) -> TaskResult:
+        """drain 중이라 다시 실행하지 않는다 — 칸을 놓고 canceled 로 한 번 센다 (#796).
+
+        실행되지 않은 이 단위의 결과는 이쪽이 낸다 — 합류 표시가 켜져 있어 서버는 다시 세지 않는다.
+        """
+        release_slot()
+        self.record_canceled(task, duration_s=asyncio.get_running_loop().time() - started)
+        return TaskResult.canceled(task)
+
     async def _join(self, task: TaskRequest) -> TaskResult | TaskRequest:
         """같은 키의 앞선 실행에 합류하거나 기억한 결과를 찾는다 — execute 와 stream 공용.
 
@@ -549,9 +575,14 @@ class Executor:
         key = task.key
         # 합류 대기도 태스크 마감 안이다 — 옛 실행의 정리 시간이 마감 밖에서 흐르지 않게 (#416)
         deadline = asyncio.get_running_loop().time() + task.config.timeout_s
+        # canceled 의 duration 은 칸 대기를 포함한다 — 서버가 단위 시작 시각을 실었으면 그것부터
+        started = UNIT_STARTED.get()
+        if started is None:
+            started = asyncio.get_running_loop().time()
         waited = False
         while (running := self._running.get(key)) is not None:
             waited = True
+            JOINED_EXECUTION.set(True)  # 결과는 앞선 실행이 센다 — 다시 실행하게 되면 끈다
             try:
                 # 합류 대기는 칸을 쥐지 않는다 — 다시 실행할 때만 되잡는다 (#754)
                 async with lend_slot():
@@ -565,6 +596,9 @@ class Executor:
                         current = asyncio.current_task()
                         if current is not None and current.cancelling():
                             raise
+                        if self._draining and self._running.get(key) is None:
+                            # 칸을 되잡기 전에 끝낸다 — drain 이 칸 대기를 기다리지 않게
+                            return self._refuse_rerun(task, started)
                         # 앞선 실행이 취소됐다 — 취소를 물려받지 않고 다시 본다. 이유가 /cancel
                         # 이 아니어도 (앞선 호출자가 떠남) 같다: 처음부터 다시 실행한다 (#416)
                         continue
@@ -579,6 +613,10 @@ class Executor:
             return cached
         if not waited:
             return task
+        if self._draining:
+            # 칸을 되잡는 사이 drain 이 시작됐다 — 칸을 쥔 채 새 실행을 시작하지 않는다
+            return self._refuse_rerun(task, started)
+        JOINED_EXECUTION.set(False)  # 앞선 실행이 취소됐다 — 이제 이쪽이 실행을 소유한다
         # 대기 뒤 실행은 남은 마감만 쓴다 — 합쳐서 config.timeout_s 다
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:

@@ -105,6 +105,55 @@ async def test_completed_task_is_counted_with_its_labels():
     )
 
 
+def test_a_canceled_result_from_the_server_is_counted_under_canceled():
+    """서버가 합성한 canceled 결과도 태스크 카운터에 든다 (#796)."""
+    metrics = make_metrics()
+    executor, _ = make_executor([], metrics=metrics)
+
+    executor.record_canceled(make_task(trace=GRAPH_TRACE), duration_s=0.1)
+
+    labels = {"agent": "researcher", "group": "research", "graph": "research-pipeline"}
+    assert value(metrics, "aaestro_agent_tasks_total", status="canceled", **labels) == 1.0
+    assert value(metrics, "aaestro_agent_task_duration_seconds_count", **labels) == 1.0
+
+
+async def test_a_joined_call_refused_a_rerun_by_drain_is_counted_once():
+    """drain 이 막은 재실행은 실행되지 않은 한 단위다 — 합류한 쪽이 canceled 하나로 센다 (#796)."""
+    metrics = make_metrics()
+    tools = GatedSkill()
+    executor, _ = make_executor(
+        [calls(SKILL_TOOL), calls(SKILL_TOOL), text("done")], metrics=metrics, tools=tools
+    )
+    task = make_task(task_id="t-dup", trace=GRAPH_TRACE)
+    owner = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == [SKILL_TOOL])
+    joining = asyncio.create_task(executor.execute(task))
+    await asyncio.sleep(0)
+
+    executor.begin_drain()
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    result = await asyncio.wait_for(joining, timeout=5)
+
+    labels = {"agent": "researcher", "group": "research", "graph": "research-pipeline"}
+    assert result.status is TaskStatus.CANCELED
+    assert value(metrics, "aaestro_agent_tasks_total", status="canceled", **labels) == 1.0
+
+
+class GatedSkill(FakeTools):
+    """문이 열릴 때까지 도는 skill."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def call(self, name, arguments, ctx):
+        self.started.append(name)
+        await self.gate.wait()
+        return "ok"
+
+
 async def test_failed_task_is_counted_under_the_failed_status():
     """AgentHighFailureRate 알림이 이 라벨 조합에 의존한다."""
     metrics = make_metrics()

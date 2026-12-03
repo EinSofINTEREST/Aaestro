@@ -450,7 +450,9 @@ async def test_steer_for_a_node_that_is_not_running_is_not_found():
     await running.finish()
 
     assert exc_info.value.code == "NF_001"
-    assert exc_info.value.details == {"run_id": "run-1", "node_id": "writer"}
+    # 지목한 노드 이름은 호출자 문자열이다 — 에러가 되돌리지 않는다
+    assert exc_info.value.details == {}
+    assert "writer" not in str(exc_info.value)
 
 
 async def test_steer_after_the_node_finished_is_not_found():
