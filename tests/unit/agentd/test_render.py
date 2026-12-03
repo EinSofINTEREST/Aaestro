@@ -128,6 +128,9 @@ FAST_TIMEOUT_S = 0.2
 # CPU 소진이 부하에서도 벽시계보다 먼저 닿게 — 0.3초 CPU 를 10초 안에 받으면 된다 (#756, #758)
 CPU_BOUND = {"timeout_s": 10.0, "cpu_s": 0.3}
 HEADER_TIMEOUT_S = 1.0  # 자식이 머리를 쓸 시간은 넉넉히, 멈춘 3초보다는 짧게
+# 마감을 시험하지 않는 테스트의 벽시계 — 부하에서 직렬화 · 자식 기동 (hook 이 든 테스트 모듈 import)
+# 이 기본 2초를 넘어 kind: time 으로 경주하지 않게 (#758). 통과하는 렌더는 이만큼 기다리지 않는다
+UNTIMED_S = 60.0
 
 
 @pytest.fixture
@@ -219,7 +222,7 @@ async def test_a_template_rewritten_after_load_is_mod_004_not_internal(registry,
 @pytest.mark.parametrize("name", DENSE)
 async def test_render_dense_body_at_the_token_limit_fits_half_the_headroom(registry, name):
     """토큰 상한의 보정 — 상한까지 채운 본문이 여유분의 절반으로 컴파일 · 렌더된다 (#737)."""
-    sandbox = RenderSandbox(memory_headroom=RENDER_MEMORY_HEADROOM // 2)
+    sandbox = RenderSandbox(timeout_s=UNTIMED_S, memory_headroom=RENDER_MEMORY_HEADROOM // 2)
 
     await sandbox.render(promptset(registry), name, {"x": ""}, agent="test-agent")
 
@@ -337,7 +340,7 @@ async def test_the_system_template_is_rendered_in_the_child_process(registry):
             registry,
             memory=None,
             peers=None,
-            sandbox=RenderSandbox(child_hook=die),
+            sandbox=RenderSandbox(timeout_s=UNTIMED_S, child_hook=die),
         )
 
     assert exc_info.value.code == "INTERNAL_001"
@@ -357,6 +360,25 @@ def oversized_reply(conn: Connection) -> None:
 
 def stall(conn: Connection) -> None:
     time.sleep(60)
+
+
+def never_read(conn: Connection) -> None:
+    """입력을 읽지 않고 버티다 스스로 끝난다 — 그 전에 죽었다면 부모가 끊은 것이다."""
+    time.sleep(60)
+    os._exit(5)
+
+
+def record_exits(monkeypatch: pytest.MonkeyPatch) -> list[int | None]:
+    """거둔 자식의 종료 코드를 모은다 — 시간 대신 누가 끝냈는지로 단언한다 (#758)."""
+    exits: list[int | None] = []
+    reap = render_module._reap
+
+    async def recording(process: Any, *, grace_s: float) -> None:
+        await reap(process, grace_s=grace_s)
+        exits.append(process.exitcode)  # close 뒤에는 읽을 수 없다
+
+    monkeypatch.setattr(render_module, "_reap", recording)
+    return exits
 
 
 def starve(conn: Connection) -> None:
@@ -381,7 +403,7 @@ class RaiseWithValue:
 
 async def test_a_child_that_dies_without_a_reply_is_internal_001(registry):
     with pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox(child_hook=die).render(
+        await RenderSandbox(timeout_s=UNTIMED_S, child_hook=die).render(
             promptset(registry), "default", {"q": "x"}, agent="a", task_id="t"
         )
 
@@ -394,7 +416,7 @@ async def test_a_reply_beyond_the_size_limit_is_internal_001(registry):
     loaded = promptset(registry).model_copy(update={"render_limit": 1000})
 
     with pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox(child_hook=oversized_reply).render(
+        await RenderSandbox(timeout_s=UNTIMED_S, child_hook=oversized_reply).render(
             loaded, "default", {"q": "x"}, agent="a"
         )
 
@@ -406,7 +428,7 @@ async def test_an_unexpected_child_error_is_internal_001_with_its_type_only(regi
     stderr = tmp_path / "child-stderr"
 
     with pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox(child_hook=RaiseWithValue(str(stderr))).render(
+        await RenderSandbox(timeout_s=UNTIMED_S, child_hook=RaiseWithValue(str(stderr))).render(
             promptset(registry), "default", {"q": "x"}, agent="a", task_id="t"
         )
 
@@ -509,13 +531,9 @@ def probe_before_input(conn: Connection) -> None:
     os._exit(0)
 
 
-def slow_reader(conn: Connection) -> None:
-    time.sleep(2)
-
-
 async def test_the_child_limits_its_memory_before_it_receives_the_input(registry):
     """입력이 Process 인자면 진입 전에 풀려 상한 밖에서 입력 크기만큼 메모리를 쓴다."""
-    seen = await RenderSandbox(child_hook=probe_before_input).render(
+    seen = await RenderSandbox(timeout_s=UNTIMED_S, child_hook=probe_before_input).render(
         promptset(registry), "default", {"q": [MARKER + "x"] * 10}, agent="a"
     )
 
@@ -555,7 +573,7 @@ async def test_a_large_input_under_the_limit_renders_while_the_loop_keeps_runnin
 async def test_an_input_over_the_transfer_limit_is_refused_without_a_child(
     registry, monkeypatch, variables
 ):
-    sandbox = RenderSandbox()
+    sandbox = RenderSandbox(timeout_s=UNTIMED_S)  # 시험 대상은 상한 판정이다 — 마감이 아니다
 
     def no_child(*args: object, **kwargs: object) -> None:
         raise AssertionError("a child was started for an input over the limit")
@@ -571,17 +589,37 @@ async def test_an_input_over_the_transfer_limit_is_refused_without_a_child(
     assert "xxxx" not in str(error.payload())
 
 
-async def test_sending_the_input_counts_against_the_render_deadline(registry):
-    """자식이 입력을 읽지 않으면 전송이 막힌다 — 그 시간도 렌더 마감 안이다."""
-    started = time.perf_counter()
+async def test_sending_the_input_counts_against_the_render_deadline(registry, monkeypatch):
+    """자식이 입력을 읽지 않으면 전송이 막힌다 — 그 시간도 렌더 마감 안이다.
+
+    파이프 버퍼를 넘는 입력의 전송은 자식이 스스로 끝날 (종료 코드 5) 때까지 막힌다. 마감이 전송을
+    끊으면 자식은 그 전에 죽는다 — 경과 시간을 재지 않으므로 부하와 경주하지 않는다 (#758).
+    렌더의 마감은 전송이 시작될 때 흐르게 잡아 둔다 — 직렬화 · 기동이 마감을 다 쓰면 자식을 거두지
+    않은 채 ``kind: time`` 이 나 전송을 시험하지 못한다.
+    """
+    sandbox = RenderSandbox(child_hook=never_read)
+    exits = record_exits(monkeypatch)
+    real_timeout, send = asyncio.timeout, render_module._send
+    held: list[asyncio.Timeout] = []
+
+    def hold(delay: float | None) -> asyncio.Timeout:
+        if held:
+            return real_timeout(delay)  # 렌더의 마감 하나만 잡는다 — _reap 의 유예는 그대로
+        held.append(real_timeout(None))
+        return held[0]
+
+    async def sending(sender: Any, payload: bytearray) -> None:
+        held[0].reschedule(asyncio.get_running_loop().time() + FAST_TIMEOUT_S)
+        await send(sender, payload)
+
+    monkeypatch.setattr(render_module.asyncio, "timeout", hold)
+    monkeypatch.setattr(render_module, "_send", sending)
 
     with pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox(timeout_s=FAST_TIMEOUT_S, child_hook=slow_reader).render(
-            promptset(registry), "default", {"q": "z" * (1 << 20)}, agent="a"
-        )
+        await sandbox.render(promptset(registry), "default", {"q": "z" * (1 << 20)}, agent="a")
 
     assert (exc_info.value.code, exc_info.value.details["kind"]) == ("VAL_002", "time")
-    assert time.perf_counter() - started < 1.5
+    assert exits == [-signal.SIGKILL]
 
 
 async def test_the_input_is_serialized_off_the_event_loop_thread(registry, monkeypatch):
@@ -688,14 +726,17 @@ async def max_loop_gap(work: Any) -> tuple[Any, float]:
     return result, max(gaps, default=0.0)
 
 
-async def test_a_child_that_lingers_after_its_reply_is_killed_after_the_grace(registry):
-    sandbox = RenderSandbox(child_hook=reply_then_linger)
+async def test_a_child_that_lingers_after_its_reply_is_killed_after_the_grace(
+    registry, monkeypatch
+):
+    sandbox = RenderSandbox(timeout_s=UNTIMED_S, child_hook=reply_then_linger)
+    exits = record_exits(monkeypatch)
 
-    started = time.perf_counter()
     rendered = await sandbox.render(promptset(registry), "default", {"q": "x"}, agent="a")
 
     assert rendered == "lingered"
-    assert time.perf_counter() - started < 2.0  # 유예 (0.5초) 뒤 죽였다 — 3초를 다 기다리지 않는다
+    # 유예 (0.5초) 뒤 죽였다 — 3초를 다 기다렸다면 스스로 끝나 0 이다. 시간을 재지 않는다 (#758)
+    assert exits == [-signal.SIGKILL]
     assert multiprocessing.active_children() == []
 
 

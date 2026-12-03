@@ -20,8 +20,10 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.requests import ClientDisconnect
 
 from aaestro.agentd.slots import HELD_SLOT, Slot
+from aaestro.agentd.telemetry import JOINED_EXECUTION, UNIT_STARTED
 from aaestro.body_limit import read_capped
 from aaestro.core.agent import (
     HealthState,
@@ -245,23 +247,45 @@ class AgentRuntime:
         *,
         after: asyncio.Task[TaskResult] | None = None,
     ) -> TaskResult:
-        """칸을 얻으면 남은 마감으로 실행한다 — ``after`` 가 있으면 그것이 끝난 뒤에 칸을 잡는다."""
-        if after is not None:
-            try:
-                async with asyncio.timeout_at(deadline):
-                    await asyncio.wait({after})
-            except TimeoutError:
-                return TaskResult.failed(task, _queued_timeout_error(self, task))
-        admitted = await self.take_slot(task, deadline)
-        if isinstance(admitted, AaestroError):
-            return TaskResult.failed(task, admitted)
-        slot = Slot(self.semaphore, deadline)
-        HELD_SLOT.set(slot)  # 이 실행 태스크의 문맥 — peer 를 기다리는 동안 빌려준다
+        """칸을 얻으면 남은 마감으로 실행한다 — ``after`` 가 있으면 그것이 끝난 뒤에 칸을 잡는다.
+
+        취소로 끝나면 ``canceled`` 로 한 번 센다 — 기다리는 호출 수와 무관하게 실행 하나당 한 번.
+        """
+        started = asyncio.get_running_loop().time()
+        UNIT_STARTED.set(started)  # 실행기가 막은 재실행도 같은 기준점으로 잰다
         try:
-            result: TaskResult = await self.executor.execute(admitted)
-            return result
-        finally:
-            slot.release()
+            if after is not None:
+                try:
+                    async with asyncio.timeout_at(deadline):
+                        await asyncio.wait({after})
+                except TimeoutError:
+                    return TaskResult.failed(task, _queued_timeout_error(self, task))
+            admitted = await self.take_slot(task, deadline)
+            if isinstance(admitted, AaestroError):
+                return TaskResult.failed(task, admitted)
+            slot = Slot(self.semaphore, deadline)
+            HELD_SLOT.set(slot)  # 이 실행 태스크의 문맥 — peer 를 기다리는 동안 빌려준다
+            try:
+                result: TaskResult = await self.executor.execute(admitted)
+                return result
+            finally:
+                slot.release()
+        except asyncio.CancelledError:
+            self.record_canceled(task, started)
+            raise
+
+    def record_canceled(self, task: TaskRequest, started: float) -> None:
+        """취소로 끝난 실행을 메트릭에 센다 — 실행기는 취소를 전파만 하고 결과로 세지 않는다.
+
+        실행기 층에서 앞선 실행에 합류한 단위는 세지 않는다 — 그 결과는 소유한 실행이 센다.
+        세는 창구가 없는 실행기 (echo · 커스텀 entrypoint) 면 아무 일도 하지 않는다.
+        """
+        if JOINED_EXECUTION.get():
+            return
+        record = getattr(self.executor, "record_canceled", None)
+        if callable(record):
+            # 칸 대기를 포함한다 — 실행 전에 취소된 단위는 실행 시작 시각이 없다
+            record(task, duration_s=asyncio.get_running_loop().time() - started)
 
     async def take_slot(self, task: TaskRequest, deadline: float) -> TaskRequest | AaestroError:
         """칸을 얻어 남은 마감을 실은 태스크를 돌려준다 — 성공하면 호출자가 칸을 놓는다.
@@ -304,6 +328,10 @@ class AgentRuntime:
     async def drain(self) -> None:
         """새 태스크 수락을 멈추고 진행 중 태스크를 기다린다."""
         self.draining = True
+        # 실행기 층의 합류 대기도 drain 을 봐야 한다 — 앞선 실행이 취소돼도 다시 실행하지 않게
+        begin_drain = getattr(self.executor, "begin_drain", None)
+        if callable(begin_drain):
+            begin_drain()
         inflight = [task for tasks in self._inflight.values() for task in tasks]
         if inflight:
             await asyncio.gather(*inflight, return_exceptions=True)
@@ -504,8 +532,18 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
         return _error_response(err, status_for(err))
 
     @app.exception_handler(Exception)
-    async def _uncaught(_request: Request, err: Exception) -> JSONResponse:
+    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
         """예상 못한 예외를 INTERNAL 로 변환한다 — 데몬을 죽이지 않는다."""
+        # 호출자가 먼저 끊은 것은 정상 동작이다 — ERROR 로 세지 않는다
+        if not isinstance(err, ClientDisconnect):
+            # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만, 예외 문자열도 싣지 않는다
+            log.error(
+                "unhandled exception in agentd control api",
+                agent=runtime.agent,
+                error_code=str(ErrorCode.INTERNAL_001),
+                cause=type(err).__name__,
+                path=getattr(request.scope.get("route"), "path", None),
+            )
         return _error_response(
             AaestroError(
                 category=ErrorCategory.INTERNAL,
@@ -551,18 +589,26 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
         terminal: list[TaskEvent] = []
 
         async def produce() -> None:
-            admitted = await runtime.take_slot(task, deadline)
-            if isinstance(admitted, AaestroError):
-                refused = ErrorEvent(task_id=task.task_id, error=admitted.payload())
-                terminal.append(refused)
-                await relay.put(refused)
-                return
-            slot = Slot(runtime.semaphore, deadline)
-            HELD_SLOT.set(slot)  # producer 태스크의 문맥 — peer 를 기다리는 동안 빌려준다
+            started = asyncio.get_running_loop().time()
+            UNIT_STARTED.set(started)  # 실행기가 막은 재실행도 같은 기준점으로 잰다
             try:
-                await relay_stream(admitted)
-            finally:
-                slot.release()
+                admitted = await runtime.take_slot(task, deadline)
+                if isinstance(admitted, AaestroError):
+                    refused = ErrorEvent(task_id=task.task_id, error=admitted.payload())
+                    terminal.append(refused)
+                    await relay.put(refused)
+                    return
+                slot = Slot(runtime.semaphore, deadline)
+                HELD_SLOT.set(slot)  # producer 태스크의 문맥 — peer 를 기다리는 동안 빌려준다
+                try:
+                    await relay_stream(admitted)
+                finally:
+                    slot.release()
+            except asyncio.CancelledError:
+                # 종료 이벤트가 있으면 응답이 그것을 낸다 (실행기가 셌다) — 합성 canceled 만 센다
+                if not terminal:
+                    runtime.record_canceled(task, started)
+                raise
 
         async def relay_stream(admitted: TaskRequest) -> None:
             source = runtime.executor.stream(admitted)

@@ -8,12 +8,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import importlib
 import inspect
 import itertools
 import json
 import math
 import os
+import signal
+import threading
+import types
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -21,6 +25,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 import uvicorn
 from pydantic import ValidationError
+from uvicorn.server import HANDLED_SIGNALS
 
 from aaestro.agentd.a2a_server import admit_a2a_mode, build_peer_client
 from aaestro.agentd.health import agent_health
@@ -51,7 +56,7 @@ from aaestro.protocols.a2a.card import build_card
 from aaestro.protocols.a2a.tool import ASK_PEER_TOOL, peer_spec
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Sequence
 
     from fastapi import FastAPI
 
@@ -843,6 +848,7 @@ async def _run(manifest: AgentManifest, metrics: Metrics, serving: Serving) -> N
         await _close_memory(memory)
         raise
     # 실행기를 받은 순간부터 세션 정리는 여기 몫이다 — 앱 조립이 실패해도 세션을 남기지 않는다
+    app = None
     try:
         from aaestro.agentd.executor import Executor
 
@@ -869,15 +875,33 @@ async def _run(manifest: AgentManifest, metrics: Metrics, serving: Serving) -> N
         # A2A 로 받은 태스크도 Control 태스크와 같은 상한 · 추적 · drain 을 지난다 (#416)
         await _serve(app, manifest, app.state.runtime.run, serving.bind_host, metrics=metrics)
     finally:
-        await _close_wiring(executor, memory=memory)
+        # /v1/drain 없이 신호로 끝나도 진행 중 태스크를 기다린 뒤 정리한다 (02 Base Agent Contract)
+        if app is not None:
+            await app.state.runtime.drain()
+        await _close_wiring(executor, memory=memory, agent=manifest.name)
 
 
-async def _close_wiring(executor: Any, *, memory: MemoryAccess | None = None) -> None:
+async def _close_wiring(
+    executor: Any, *, memory: MemoryAccess | None = None, agent: str | None = None
+) -> None:
     """종료 시 배선이 쥔 연결을 정리한다.
 
     MCP 세션과 자식 프로세스 — 좀비 금지 (03 Session Management 2). Memory Service 클라이언트 —
-    열린 커넥션을 두고 끝내지 않는다 (#321).
+    열린 커넥션을 두고 끝내지 않는다 (#321). 커스텀 실행기 (BaseAgent) 의 ``shutdown()`` 은
+    진행 중 태스크 drain 뒤 (``_run`` 의 finally) 가장 먼저 부른다
+    (#749) — MCP · memory 가 살아 있을 때 정리하게.
     """
+    shutdown = getattr(executor, "shutdown", None)
+    if shutdown is not None:
+        try:
+            await shutdown()
+        except Exception as err:
+            # 아래 MCP · memory 정리는 계속한다 — CancelledError 는 BaseException 이라 전파된다
+            log.warning(
+                "custom executor shutdown failed",
+                agent=agent,
+                exc_info=err,
+            )
     tools = getattr(getattr(executor, "binding", None), "tools", None)
     mcp = getattr(tools, "mcp", None)
     if mcp is not None:
@@ -891,6 +915,28 @@ async def _close_memory(memory: Any) -> None:
     close = getattr(memory, "aclose", None)
     if close is not None:
         await close()
+
+
+@contextlib.contextmanager
+def _capture_signals(self: uvicorn.Server) -> Generator[None, None, None]:
+    # uvicorn 은 신호로 graceful 종료한 뒤 원래 핸들러로 되돌리고 그 신호를 다시 쏴 프로세스를
+    # 죽인다 — ``_run`` 의 finally (실행기 shutdown · MCP · memory 정리) 가 돌지 못한다 (#749).
+    # 재발신만 뺀 같은 동작이다. shortcut: uvicorn 내부 (HANDLED_SIGNALS) 에 기대, 올릴 때 확인
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+    original = {sig: signal.signal(sig, self.handle_exit) for sig in HANDLED_SIGNALS}
+    try:
+        yield
+    finally:
+        for sig, handler in original.items():
+            signal.signal(sig, handler)
+
+
+def _server(config: uvicorn.Config) -> uvicorn.Server:
+    server = uvicorn.Server(config)
+    server.capture_signals = types.MethodType(_capture_signals, server)  # type: ignore[method-assign]
+    return server
 
 
 async def _serve(
@@ -913,7 +959,7 @@ async def _serve(
     port = a2a_port()
     if peer_app is None or port is None:
         config = uvicorn.Config(app, host=bind_host, port=CONTROL_PORT, log_config=None)
-        await uvicorn.Server(config).serve()
+        await _server(config).serve()
         return
 
     await _serve_both(app, peer_app, port, bind_host)
@@ -922,12 +968,21 @@ async def _serve(
 async def _serve_both(control: Any, peer: Any, peer_port: int, bind_host: str) -> None:
     """두 서버를 함께 돌린다 — 하나가 끝나면 다른 하나도 정리한다."""
     servers = [
-        uvicorn.Server(uvicorn.Config(control, host=bind_host, port=CONTROL_PORT, log_config=None)),
-        uvicorn.Server(uvicorn.Config(peer, host=bind_host, port=peer_port, log_config=None)),
+        _server(uvicorn.Config(control, host=bind_host, port=CONTROL_PORT, log_config=None)),
+        _server(uvicorn.Config(peer, host=bind_host, port=peer_port, log_config=None)),
     ]
+
+    async def serve(server: uvicorn.Server) -> None:
+        try:
+            await server.serve()
+        finally:
+            # 신호 핸들러는 마지막에 건 서버 하나만 받는다 — 하나가 끝나면 나머지도 내려야 끝난다
+            for other in servers:
+                other.should_exit = True
+
     async with asyncio.TaskGroup() as group:
         for server in servers:
-            group.create_task(server.serve())
+            group.create_task(serve(server))
 
 
 if __name__ == "__main__":
