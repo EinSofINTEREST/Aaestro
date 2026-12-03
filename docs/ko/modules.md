@@ -281,14 +281,21 @@ Answer it.
   (92자) 이 붙고, 템플릿은 값을 여러 번 출력할 수도 있습니다. 렌더러는 표현식이 내보낸 길이를 세어,
   같은 예산 192,000 을 넘게 되는 순간부터 그 뒤의 값을 전부 생략합니다 — 반쪽 표기는 만들지
   않고, 이미 나간 것은 온전합니다. 생략된 값의 자리에는 처음 16번 (`MAX_OMISSION_MARKS`) 까지 경계
-  밖에 평문 `(omitted)` 가 남고 그 뒤는 빈 글이라, 자리 표시가 예산 위에 더하는 양은 많아야 144자입니다.
-  렌더 상한 검사는 생략 횟수만큼 (생략마다 9자, 많아야 144자) 여유를 둬 자리 표시 탓으로 `VAL_002` 가
-  나지 않습니다. 출력에 남지 않은 자리 표시 (쓰이지 않는 캡처 안의 것) 도 세므로, 템플릿 글이 상한을
-  그만큼 넘을 수 있습니다. 자리 표시는 변수 이름을 싣지 않습니다 — 렌더러는 값만
-  봅니다. 생략된 값을 담은 캡처 (`{% set blk %}{{ big }}{% endset %}`) 는 빈 글이 아니라 `(omitted)`
-  라 `{% if blk %}` 가 참입니다 (자리 표시 16개를 다 쓴 뒤에는 빈 글이라 거짓). 그때
+  밖에 평문 자리 표시가 남고 그 뒤는 빈 글입니다. 생략된 출력이 선언 변수 하나에서 왔으면 그 이름을
+  싣는 `(omitted: <변수 이름>)`, 아니면 `(omitted)` 입니다. 출처는 템플릿을 컴파일할 때 정적으로
+  정합니다 — 컨텍스트 이름 (`{{ x }}`) 이나 그 속성 · 첨자 사슬 (`{{ x.y }}`, `{{ x[0] }}`) 은 뿌리
+  이름을 싣고, 필터 · 결합 · 호출 · 조건식과 지역 이름 (for 대상 · `set` · `with` · 매크로 인자) 은
+  이름이 없습니다 — 템플릿 어디서든 (출력 뒤 · `if` 가지 안 포함) 같은 이름에 대입하면 그 이름의
+  출력은 전부 `(omitted)` 입니다. 이름은 이번 렌더의 변수이고 ASCII 식별자이며 64자
+  (`MAX_OMISSION_NAME_CHARS`, 자르지 않음) 이하일 때만 싣습니다 — 전역 (`range`) 이나 더 긴 이름은
+  `(omitted)` 입니다. 자리 표시가 예산 위에 더하는 양은 많아야 1,200자 (`OMISSION_RESERVE` — 64자
+  이름의 자리 표시 16개) 입니다. 렌더 상한 검사는 실제로 낸 자리 표시의 길이 합만큼 (많아야 1,200자)
+  여유를 둬 자리 표시 탓으로 `VAL_002` 가 나지 않습니다. 출력에 남지 않은 자리 표시 (쓰이지 않는 캡처
+  안의 것) 도 세므로, 템플릿 글이 상한을 그만큼 넘을 수 있습니다. 생략된 값을 담은 캡처
+  (`{% set blk %}{{ big }}{% endset %}`) 는 빈 글이 아니라 `(omitted: big)` 라 `{% if blk %}` 가
+  참입니다 (자리 표시 16개를 다 쓴 뒤에는 빈 글이라 거짓). 그때
   프롬프트에
-  `[aaestro] Some input values were omitted because the prompt reached its input budget: N in all, M marked in place as (omitted).`
+  `[aaestro] Some input values were omitted because the prompt reached its input budget: N in all, M marked in place as (omitted: <variable>), or (omitted) when the value has no single source variable.`
   (M 은 많아야 16) 가 실리고, `template output omitted` 경고가 생략된 수 · 예산과 함께 남습니다. 변수를 통째로 한
   번씩 출력하는 템플릿 (`{{ items }}`) 은 여기 닿지 않습니다. 출력 하나가 예산보다 크면 (한글
   50,000자를 `| tojson` 으로 — 글자당 6자) 그 값은 통째로 생략됩니다.

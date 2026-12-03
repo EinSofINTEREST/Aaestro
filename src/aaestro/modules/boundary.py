@@ -14,15 +14,18 @@ import re
 from collections import Counter
 from collections.abc import Mapping
 from types import NoneType
-from typing import Any
+from typing import Any, override
 
 from jinja2 import Environment, nodes
+from jinja2.compiler import CodeGenerator, Frame
+from jinja2.idtracking import VAR_LOAD_RESOLVE
 from jinja2.runtime import Context
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 from aaestro.core.markers import (
     CLOSE_MARK,
     NOTICE_PREFIX,
+    OMITTED_NAMED_VALUE,
     OMITTED_VALUE,
     OPEN_MARK,
     STEER_HEADER,
@@ -167,12 +170,24 @@ TRUNCATION_NOTICE = (
     f"{NOTICE_PREFIX} Input '{{name}}' was truncated: original size {{total}}, limit {{limit}}."
 )
 MAX_OMISSION_MARKS = 16
-"""생략된 값 자리에 ``OMITTED_VALUE`` 를 남기는 최대 횟수 — 그 뒤의 생략은 빈 글이다.
+"""생략된 값 자리에 자리 표시 (``OMITTED_NAMED_VALUE`` · ``OMITTED_VALUE``) 를 남기는 최대 횟수.
+
+그 뒤의 생략은 빈 글이다.
 
 반복문은 생략이 시작된 뒤에도 값을 몇 번이든 출력할 수 있다. 자리 표시가 개수 상한 없이 쌓이면
 그것이 다시 프롬프트를 부풀린다."""
 
-OMISSION_RESERVE = MAX_OMISSION_MARKS * len(OMITTED_VALUE)
+MAX_OMISSION_NAME_CHARS = 64
+"""자리 표시에 싣는 변수 이름의 최대 길이 — 넘으면 이름 없는 ``OMITTED_VALUE`` 다.
+
+자르지 않는다 — 잘린 이름이 다른 변수 이름과 같아질 수 있다."""
+
+_OMISSION_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+"""자리 표시에 싣는 이름의 모양 — ASCII 식별자만 (제어 · 비ASCII 문자가 프롬프트에 실리지 않게)."""
+
+OMISSION_RESERVE = MAX_OMISSION_MARKS * len(
+    OMITTED_NAMED_VALUE.format(name="x" * MAX_OMISSION_NAME_CHARS)
+)
 """자리 표시가 출력 예산 위에 더할 수 있는 최대 문자 수.
 
 값 출력은 예산 안에 머물고 (입력 예산과 같은 값이라 한 번씩 출력하는 값은 생략되지 않는다), 자리
@@ -182,7 +197,9 @@ OMISSION_RESERVE = MAX_OMISSION_MARKS * len(OMITTED_VALUE)
 
 OMISSION_NOTICE = (
     f"{NOTICE_PREFIX} Some input values were omitted because the prompt reached its input "
-    f"budget: {{count}} in all, {{marked}} marked in place as {OMITTED_VALUE}."
+    f"budget: {{count}} in all, {{marked}} marked in place as "
+    f"{OMITTED_NAMED_VALUE.format(name='<variable>')}, or {OMITTED_VALUE} when the value has "
+    "no single source variable."
 )
 """``marked`` 는 ``min(count, MAX_OMISSION_MARKS)`` — 실제로 자리 표시를 남긴 수."""
 
@@ -312,14 +329,20 @@ class Boundary:
     꺼낸 값이든 여기를 지나므로 전부 경계 안에 놓는다. 값 출력의 누적 길이가 출력 예산에 닿으면
     그 뒤의 값은 **생략** 한다 — 원소마다 붙는 표기나 여러 번의 출력이 프롬프트를 부풀려도 렌더는
     실패하지 않고, 이미 나간 것은 전부 온전한 여닫는 쌍이다. 생략된 자리에는 처음
-    ``MAX_OMISSION_MARKS`` 번까지 ``OMITTED_VALUE`` 를 남긴다 — 예산 위로 많아야
-    ``OMISSION_RESERVE`` 자다.
+    ``MAX_OMISSION_MARKS`` 번까지 자리 표시를 남긴다 — 출력이 이 렌더의 변수 하나에서 왔으면
+    ``OMITTED_NAMED_VALUE`` (이름은 코드 생성기가 ``source`` 로 넘긴다), 아니면 ``OMITTED_VALUE``.
+    예산 위로 많아야 ``OMISSION_RESERVE`` 자다.
     """
 
     def __init__(self, scope: str, values: Mapping[str, Any], *, output_budget: int) -> None:
         self.id = boundary_id(scope, values)
         self.marked = 0
         self.omitted = 0
+        self.mark_chars = 0
+        """낸 자리 표시의 길이 합 — 렌더 상한 검사의 여유 (많아야 ``OMISSION_RESERVE``).
+
+        출력에 남았는지는 보지 않는다 — 쓰이지 않는 캡처 안에서 낸 자리 표시도 센다."""
+        self._names = frozenset(values)
         self._written = 0
         self._budget = output_budget
         self._armed = False
@@ -337,7 +360,7 @@ class Boundary:
         """
         self._armed = True
 
-    def __call__(self, value: Any) -> Any:
+    def __call__(self, value: Any, source: str | None = None) -> Any:
         if not self._armed:
             return value
         raw = str(value)
@@ -360,7 +383,9 @@ class Boundary:
             self.omitted += 1
             if self.omitted > MAX_OMISSION_MARKS:
                 return ""
-            return OMITTED_VALUE
+            mark = self._omission_mark(source)
+            self.mark_chars += len(mark)
+            return mark
         self._written += cost
         if fenced:
             self.marked += 1
@@ -368,13 +393,16 @@ class Boundary:
             self._standing[text] += 1
         return text
 
-    @property
-    def mark_chars(self) -> int:
-        """생략 횟수로 센 자리 표시의 길이 합 — 렌더 상한 검사의 여유 (많아야 ``OMISSION_RESERVE``).
-
-        출력에 남았는지는 보지 않는다 — 쓰이지 않는 캡처 안에서 낸 자리 표시도 센다.
-        """
-        return min(self.omitted, MAX_OMISSION_MARKS) * len(OMITTED_VALUE)
+    def _omission_mark(self, source: str | None) -> str:
+        """생략 자리 표시 — 출처 이름이 이번 렌더의 변수이고 짧은 ASCII 식별자일 때만 싣는다."""
+        if (
+            source is not None
+            and source in self._names
+            and len(source) <= MAX_OMISSION_NAME_CHARS
+            and _OMISSION_NAME.fullmatch(source)
+        ):
+            return OMITTED_NAMED_VALUE.format(name=source)
+        return OMITTED_VALUE
 
     def _neutralized(self, raw: str) -> str:
         """값 안의 이 렌더의 id 를 더 나타나지 않을 때까지 무효로 바꾼다.
@@ -420,6 +448,60 @@ def fence_input(scope: str, values: Mapping[str, Any], text: str) -> str:
     return f"{boundary.notice()}\n\n{fenced}" if boundary.marked else fenced
 
 
+def _bound_names(template: nodes.Template) -> frozenset[str]:
+    """템플릿 어디서든 대입 · 바인딩되는 이름 — 출력 위치 · 스코프와 무관하게 모은다.
+
+    set · ``{% set %}`` 블록 · for · with 대상과 매크로 인자는 모두 ``ctx`` 가 ``store`` · ``param``
+    인 ``Name`` 이다 (튜플 대상의 원소 포함). ``NSRef`` (``ns.x = …``) 는 이름을 다시 묶지 않고
+    네임스페이스의 속성을 바꿀 뿐이라 넣지 않는다.
+    """
+    return frozenset(name.name for name in template.find_all(nodes.Name) if name.ctx != "load")
+
+
+def _output_source(node: nodes.Expr, frame: Frame, bound: frozenset[str]) -> str | None:
+    """출력 표현식이 컨텍스트 변수 하나 (또는 그 속성 · 첨자) 면 그 이름 — 아니면 ``None``.
+
+    정적으로만 본다 (값 비교로 추측하지 않는다). 필터 · 결합 · 호출 · 조건식과, 템플릿 어디서든
+    대입되는 이름 (``bound`` — for 대상 · set · with · 매크로 인자) 은 ``None`` 이다.
+    """
+    while isinstance(node, nodes.Getattr | nodes.Getitem):
+        node = node.node
+    if not isinstance(node, nodes.Name) or node.name in bound:
+        return None
+    # AST 에 없는 암묵 바인딩 (for 의 loop, 매크로의 varargs · kwargs) 은 resolve 가 아니다
+    ref = frame.symbols.find_ref(node.name)
+    if ref is None or frame.symbols.find_load(ref) != (VAR_LOAD_RESOLVE, node.name):
+        return None
+    return node.name
+
+
+class _SourcedCodeGenerator(CodeGenerator):
+    """``Output`` 의 각 표현식마다 출처 이름을 finalize 훅의 두 번째 인자로 넘긴다 (#780).
+
+    jinja2 3.1.6 (uv.lock) 내부 API 에 기댄다 — ``CodeGenerator._output_child_post`` (런타임
+    표현식의 finalize 호출을 닫는 자리), ``visit_Template`` (템플릿 노드를 받는 진입점),
+    ``Frame.symbols`` · ``Symbols.find_ref`` · ``find_load``, ``idtracking.VAR_LOAD_RESOLVE``.
+    이름이 바뀌면 이름 있는 생략 테스트가 실패한다. 컴파일 시점 상수 접기 (``finalize.const``) 는
+    한 인자로 부른다 — 훅의 기본값 ``None``.
+    """
+
+    _bound: frozenset[str] = frozenset()
+
+    @override
+    def visit_Template(self, node: nodes.Template, frame: Frame | None = None) -> None:
+        self._bound = _bound_names(node)
+        super().visit_Template(node, frame)
+
+    def _output_child_post(
+        self, node: nodes.Expr, frame: Frame, finalize: CodeGenerator._FinalizeInfo
+    ) -> None:
+        if finalize.src is None:
+            super()._output_child_post(node, frame, finalize)
+            return
+        # 원래 "))" — 안쪽이 finalize 호출, 바깥이 str(...). finalize 를 닫기 전에 출처를 끼운다
+        self.write(f", {_output_source(node, frame, self._bound)!r}))")
+
+
 class GuardedEnvironment(ImmutableSandboxedEnvironment):
     """Sandbox that refuses ``*`` and ``**`` before they build an oversized result.
 
@@ -429,6 +511,7 @@ class GuardedEnvironment(ImmutableSandboxedEnvironment):
     """
 
     intercepted_binops = frozenset({"*", "**"})
+    code_generator_class = _SourcedCodeGenerator
 
     def __init__(self, *, output_limit: int, **options: Any) -> None:
         super().__init__(**options)
@@ -479,6 +562,7 @@ __all__ = [
     "OperationRefusedError",
     "NEUTRALIZED_ID",
     "MAX_OMISSION_MARKS",
+    "MAX_OMISSION_NAME_CHARS",
     "OMISSION_NOTICE",
     "OMISSION_RESERVE",
     "TRUNCATION_NOTICE",
