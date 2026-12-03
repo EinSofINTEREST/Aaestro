@@ -9,6 +9,7 @@ dict 만 봐서 재시작을 넘는 재개가 `NF_001` 로 실패했다 (#186).
 
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Any
 
@@ -220,3 +221,225 @@ async def test_resume_still_refuses_a_run_that_is_not_halted(store_path):
         await restarted(store_path).resume_service(make_service(), "live", max_iterations=1)
 
     assert excinfo.value.code == ErrorCode.GRAPH_006
+
+
+# --- #830: 라우터 (조건 edge 평가) 예외로 실패한 회차는 노드 예외와 같이 실패로 본다 ---
+
+ROUTER_FIELDS = {
+    "fields": {"query": {"type": "string"}, "mode": {"type": "string"}, "plan": {"type": "string"}}
+}
+ROUTER_NODES = [
+    {
+        "id": "watcher",
+        "agent": "agents/feed-watcher@0.1.0",
+        "output_map": {"mode": "output.mode", "plan": "output.plan"},
+    },
+    {"id": "notifier", "agent": "agents/notifier@0.1.0"},
+]
+ROUTE_TO_NOTIFIER = {"from": "watcher", "to": "notifier", "condition": 'state.mode == "a"'}
+ROUTE_TO_END = {"from": "watcher", "to": "END", "condition": 'state.mode == "b"'}
+ROUTER_OLD_INPUT = {"query": "q", "plan": "P-old", "mode": "x"}
+
+
+def router_service(*edges: dict[str, Any]) -> Any:
+    return make_service(
+        state=ROUTER_FIELDS,
+        nodes=ROUTER_NODES,
+        edges=[{"from": "START", "to": "watcher"}, *edges, {"from": "notifier", "to": "END"}],
+    )
+
+
+class FixedOutput:
+    """watcher 가 정해진 출력을 내거나 (output=None 이면) 노드 예외로 실패한다."""
+
+    def __init__(self, output: dict[str, Any] | None) -> None:
+        self.output = output
+
+    async def invoke(self, node: Any, task: Any) -> TaskResult:
+        if node.id != "watcher":
+            return TaskResult.completed(task, output={})
+        if self.output is None:
+            raise AaestroError(category="graph", code="GRAPH_002", message="watcher down")
+        return TaskResult.completed(task, output=self.output)
+
+
+def boom(_state: Any) -> bool:
+    raise RuntimeError("condition blew up")
+
+
+async def failed_iteration(
+    store_path: str, topology: Any, output: dict[str, Any] | None
+) -> tuple[RunSubmitter, Any]:
+    checkpointer = build_checkpointer("memory")
+    submitter = process(store_path, FixedOutput(output), checkpointer)
+    handle = await submitter.start_service(
+        topology, ROUTER_OLD_INPUT, run_id="svc", max_iterations=1, sleep=no_sleep
+    )
+    await submitter.services[handle.run_id]
+    return submitter, handle
+
+
+ROUTER_FAILURES = {
+    "no_edge_matched": (
+        router_service(ROUTE_TO_NOTIFIER, ROUTE_TO_END),
+        {"mode": "c", "plan": "P-new"},
+    ),
+    "max_iterations": (
+        router_service(
+            {
+                "from": "watcher",
+                "to": "watcher",
+                "condition": 'state.mode == "a"',
+                "max_iterations": 1,
+            },
+            ROUTE_TO_END,
+        ),
+        {"mode": "a", "plan": "P-new"},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(ROUTER_FAILURES))
+async def test_resume_point_router_failure_reuses_the_iteration_input(store_path, case):
+    topology, output = ROUTER_FAILURES[case]
+    submitter, handle = await failed_iteration(store_path, topology, output)
+
+    state, boundary, _ = await submitter._resume_point(topology, handle)
+
+    assert state["plan"] == "P-old"  # 실패한 회차의 부분 출력 (P-new) 이 아니다
+    assert boundary is None
+
+
+async def test_resume_point_condition_function_raising_reuses_the_iteration_input(
+    store_path, monkeypatch
+):
+    monkeypatch.setattr("aaestro.graphs.conditions.has_new_items", boom)
+    topology = make_service(
+        state=ROUTER_FIELDS,
+        nodes=ROUTER_NODES,
+        edges=[
+            {"from": "START", "to": "watcher"},
+            {
+                "from": "watcher",
+                "to": "notifier",
+                "condition": "aaestro.graphs.conditions:has_new_items",
+            },
+            {"from": "watcher", "to": "END", "condition": "aaestro.graphs.conditions:idle"},
+            {"from": "notifier", "to": "END"},
+        ],
+    )
+    submitter, handle = await failed_iteration(store_path, topology, {"mode": "a", "plan": "P-new"})
+
+    state, boundary, _ = await submitter._resume_point(topology, handle)
+
+    assert state["plan"] == "P-old"
+    assert boundary is None
+
+
+async def test_resume_point_node_exception_reuses_the_iteration_input(store_path):
+    topology = router_service(ROUTE_TO_NOTIFIER, ROUTE_TO_END)
+    submitter, handle = await failed_iteration(store_path, topology, None)
+
+    state, boundary, _ = await submitter._resume_point(topology, handle)
+
+    assert state["plan"] == "P-old"
+    assert boundary is None
+
+
+async def test_resume_point_completed_iteration_keeps_output_and_boundary(store_path):
+    topology = router_service(ROUTE_TO_NOTIFIER, ROUTE_TO_END)
+    submitter, handle = await failed_iteration(store_path, topology, {"mode": "b", "plan": "P-new"})
+
+    state, boundary, _ = await submitter._resume_point(topology, handle)
+
+    assert state["plan"] == "P-new"
+    assert boundary == 0
+
+
+class SiblingNeverFinishes(FixedOutput):
+    """classifier 가 끝나지 않는다 — watcher 의 라우터 예외가 그 형제를 취소한다."""
+
+    async def invoke(self, node: Any, task: Any) -> TaskResult:
+        if node.id == "classifier":
+            await asyncio.Event().wait()
+        return await super().invoke(node, task)
+
+
+async def test_resume_point_router_failure_with_unfinished_sibling_reuses_the_iteration_input(
+    store_path,
+):
+    """동작 고정 — #830 회귀 가드가 아니다 (옛 판정에서도 통과한다).
+
+    next 가 비지 않으면 service 재개는 원래부터 회차 입력 경로로 갔다. 라우터가 실패한 watcher 는
+    next 에서 빠지고, 취소된 classifier 만 next 에 남는 snapshot 에서 그 동작을 고정한다.
+    """
+    topology = make_service(
+        state=ROUTER_FIELDS,
+        nodes=[*ROUTER_NODES, {"id": "classifier", "agent": "agents/classifier@0.1.0"}],
+        edges=[
+            {"from": "START", "to": "watcher"},
+            {"from": "START", "to": "classifier"},
+            ROUTE_TO_NOTIFIER,
+            ROUTE_TO_END,
+            {"from": "classifier", "to": "END"},
+            {"from": "notifier", "to": "END"},
+        ],
+    )
+    checkpointer = build_checkpointer("memory")
+    submitter = process(
+        store_path, SiblingNeverFinishes({"mode": "c", "plan": "P-new"}), checkpointer
+    )
+    handle = await submitter.start_service(
+        topology, ROUTER_OLD_INPUT, run_id="svc", max_iterations=1, sleep=no_sleep
+    )
+    await submitter.services[handle.run_id]
+
+    state, boundary, _ = await submitter._resume_point(topology, handle)
+
+    assert state["plan"] == "P-old"  # 끝난 회차로 보지 않고 같은 입력으로 다시 돈다
+    assert boundary is None
+
+
+class RecordsWatcherInput:
+    """watcher 가 받은 plan 입력을 기록하고 정상 완료한다 — 재개 회차가 받은 입력을 직접 본다."""
+
+    def __init__(self) -> None:
+        self.plans: list[Any] = []
+
+    async def invoke(self, node: Any, task: Any) -> TaskResult:
+        if node.id == "watcher":
+            self.plans.append(task.input.get("plan"))
+            return TaskResult.completed(task, output={"mode": "b", "plan": "P-resumed"})
+        return TaskResult.completed(task, output={})
+
+
+async def test_resume_service_after_router_failure_feeds_the_iteration_input(store_path):
+    watcher_with_input = {**ROUTER_NODES[0], "input_map": {"plan": "state.plan"}}
+    topology = make_service(
+        state=ROUTER_FIELDS,
+        nodes=[watcher_with_input, ROUTER_NODES[1]],
+        edges=[
+            {"from": "START", "to": "watcher"},
+            ROUTE_TO_NOTIFIER,
+            ROUTE_TO_END,
+            {"from": "notifier", "to": "END"},
+        ],
+        service={
+            "idle": {"min_delay_s": 30, "max_delay_s": 600},
+            "max_failure_streak": 1,
+        },
+    )
+    checkpointer = build_checkpointer("memory")
+    first = process(store_path, FixedOutput({"mode": "c", "plan": "P-new"}), checkpointer)
+    handle = await first.start_service(topology, ROUTER_OLD_INPUT, run_id="svc", sleep=no_sleep)
+    await first.services[handle.run_id]
+    assert handle.status is RunStatus.HALTED  # 라우터 예외 한 번이 실제로 run 을 정지시켰다
+    runtime = RecordsWatcherInput()
+
+    second = process(store_path, runtime, checkpointer)
+    resumed = await second.resume_service(
+        topology, "svc", max_iterations=handle.iteration + 1, sleep=no_sleep
+    )
+    await second.services[resumed.run_id]
+
+    assert runtime.plans == ["P-old"]  # 실패한 회차의 부분 출력 (P-new) 이 아니라 그 입력

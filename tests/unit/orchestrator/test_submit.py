@@ -6,13 +6,16 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.checkpoint import build_checkpointer
-from aaestro.orchestrator.run import RunStatus
+from aaestro.orchestrator.run import RunLease, RunManager, RunStatus
+from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunSubmitter, seed_state
 from tests.fixtures.topologies import make_mission, make_service
 
@@ -255,6 +258,194 @@ async def test_a_new_submission_cannot_reuse_a_finished_run_id():
         await submit.submit(make_mission(), {"query": "q"}, run_id="run-done")
 
     assert exc_info.value.code == "GRAPH_006"
+
+
+# --- #830: 라우터 예외로 실패한 mission run 의 재개 ---------------------------------
+
+ROUTER_STATE = {"fields": {"query": {"type": "string"}, "mode": {"type": "string"}}}
+ROUTER_NODES = [
+    {"id": "watcher", "agent": "agents/feed-watcher@0.1.0", "output_map": {"mode": "output.mode"}},
+    {"id": "notifier", "agent": "agents/notifier@0.1.0"},
+]
+CONDITION_EDGE = {
+    "from": "watcher",
+    "to": "notifier",
+    "condition": "aaestro.graphs.conditions:has_new_items",
+}
+
+
+def router_topology(*, declared: bool):
+    """watcher 의 조건 edge 가 선언식 (일치 없음 → GRAPH_001) 또는 함수 ref 인 mission."""
+    edges = [
+        {"from": "START", "to": "watcher"},
+        {"from": "watcher", "to": "notifier", "condition": 'state.mode == "a"'}
+        if declared
+        else CONDITION_EDGE,
+        {"from": "notifier", "to": "END"},
+    ]
+    return make_mission(state=ROUTER_STATE, nodes=ROUTER_NODES, edges=edges)
+
+
+def raise_runtime_error(state):
+    raise RuntimeError("router boom")
+
+
+def raise_graph_004(state):
+    raise AaestroError(category=ErrorCategory.GRAPH, code=ErrorCode.GRAPH_004, message="loop")
+
+
+@pytest.mark.parametrize(
+    ("declared", "router"),
+    [(True, None), (False, raise_graph_004), (False, raise_runtime_error)],
+    ids=["no-edge-matched", "condition-raises-graph-004", "condition-raises-runtime-error"],
+)
+@pytest.mark.parametrize("with_store", [False, True], ids=["no-store", "store-and-lease"])
+async def test_resume_after_router_failure_fails_without_rerunning_nodes(
+    monkeypatch, declared, router, with_store
+):
+    if router is not None:
+        monkeypatch.setattr("aaestro.graphs.conditions.has_new_items", router)
+    topology = router_topology(declared=declared)
+    runtime = ScriptedRuntime({"watcher": {"mode": "c"}})
+    # 저장소가 있으면 운영 경로 (`leased`) 로 돈다
+    manager = RunManager(store=InMemoryRunStore()) if with_store else None
+    submit = submitter(runtime, **({"manager": manager} if manager else {}))
+    run_id = f"run-router-{declared}-{router and router.__name__}"
+    failed = await submit.submit(topology, {"query": "q"}, run_id=run_id)
+    assert failed.status is RunStatus.FAILED
+    calls = len(runtime.invoked)
+
+    result = await submit.resume(topology, run_id)
+
+    assert result.status is RunStatus.FAILED
+    # checkpoint 의 task.error 는 문자열이라 원래 코드는 복원되지 않는다 — GRAPH_002 로 통일
+    assert result.error.code == ErrorCode.GRAPH_002
+    assert result.error.details["node_id"] == "watcher"
+    assert len(runtime.invoked) == calls  # 노드를 다시 돌리지 않았다
+    assert submit.manager.runs[run_id].status is RunStatus.FAILED
+
+
+async def test_resume_losing_the_lease_during_the_routing_check_is_refused_not_a_node_failure():
+    # 라우팅 실패 확인은 임대 안에서 한다 — 그 사이 남이 가져가면 GRAPH_006 이다 (GRAPH_002 아님)
+    topology = router_topology(declared=True)
+    checkpointer = build_checkpointer("memory")
+    store = InMemoryRunStore()
+    runtime = ScriptedRuntime({"watcher": {"mode": "c"}})
+    first = submitter(runtime, checkpointer=checkpointer, manager=RunManager(store=store))
+    failed = await first.submit(topology, {"query": "q"}, run_id="run-router-lease")
+    assert failed.status is RunStatus.FAILED
+
+    original = checkpointer.aget_tuple
+    reads = 0
+
+    async def stolen(config):
+        nonlocal reads
+        reads += 1
+        # upsert 는 소유자를 못 바꾼다 — 기록을 직접 바꾼다
+        if reads == 2:  # 첫 읽기는 resume 의 checkpoint 확인, 둘째가 구동 안의 라우팅 확인이다
+            record = store.get("run-router-lease")
+            store._records[record.run_id] = RunRecord(
+                **{**record.__dict__, "owner": "someone-else"}
+            )
+        # 양보하는 checkpointer (sqlite · postgres I/O) 를 흉내 낸다 — 코드가 보장하는 양보 아님.
+        # 임대 갱신 태스크는 work 가 처음 양보할 때 돌아 소유자가 바뀐 것을 본다
+        await asyncio.sleep(0)
+        return await original(config)
+
+    checkpointer.aget_tuple = stolen
+    lease = RunLease(owner="B")
+    until = lease.clock() + lease.duration_s
+    assert store.reopen("run-router-lease", "B", until, now=lease.clock())  # B 가 재개를 가져왔다
+    second = submitter(
+        runtime, checkpointer=checkpointer, manager=RunManager(store=store, lease=lease)
+    )
+
+    result = await second.resume(topology, "run-router-lease", lease_until=until)
+
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == ErrorCode.GRAPH_006
+
+
+class SiblingCancelledRuntime(ScriptedRuntime):
+    """classifier 의 첫 호출이 끝나지 않는다 — watcher 의 라우터 예외가 그 형제를 취소한다."""
+
+    async def invoke(self, node, task):
+        if node.id == "classifier" and "classifier" not in self.invoked:
+            self.invoked.append(node.id)
+            await asyncio.Event().wait()
+        return await super().invoke(node, task)
+
+
+async def test_resume_after_router_failure_with_unfinished_sibling_fails():
+    # 라우터가 실패한 watcher 는 next 에서 빠지고, 취소된 형제 classifier 만 next 에 남는다
+    topology = make_mission(
+        state=ROUTER_STATE,
+        nodes=[*ROUTER_NODES, {"id": "classifier", "agent": "agents/classifier@0.1.0"}],
+        edges=[
+            {"from": "START", "to": "watcher"},
+            {"from": "START", "to": "classifier"},
+            {"from": "watcher", "to": "notifier", "condition": 'state.mode == "a"'},
+            {"from": "classifier", "to": "END"},
+            {"from": "notifier", "to": "END"},
+        ],
+    )
+    runtime = SiblingCancelledRuntime({"watcher": {"mode": "c"}})
+    submit = submitter(runtime)
+    failed = await submit.submit(topology, {"query": "q"}, run_id="run-router-fan-out")
+    assert failed.status is RunStatus.FAILED
+    assert failed.error.code == ErrorCode.GRAPH_001
+
+    result = await submit.resume(topology, "run-router-fan-out")
+
+    # 형제만 다시 돌고 라우팅되지 않은 watcher 갈래를 버린 채 완료하지 않는다
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == ErrorCode.GRAPH_002
+    assert result.error.details["node_id"] == "watcher"
+    assert runtime.invoked.count("classifier") == 1
+
+
+async def test_resume_after_node_failure_with_finished_sibling_retries_the_node():
+    # 노드 예외의 watcher 는 next 에 남고, 끝난 형제 classifier 는 error="" 로 tasks 에 남는다
+    topology = make_mission(
+        state=ROUTER_STATE,
+        nodes=[
+            {"id": "watcher", "agent": "agents/feed-watcher@0.1.0"},
+            {"id": "classifier", "agent": "agents/classifier@0.1.0"},
+        ],
+        edges=[
+            {"from": "START", "to": "watcher"},
+            {"from": "START", "to": "classifier"},
+            {"from": "watcher", "to": "END"},
+            {"from": "classifier", "to": "END"},
+        ],
+    )
+    runtime = FailOnceRuntime("watcher")
+    submit = submitter(runtime)
+    failed = await submit.submit(topology, {"query": "q"}, run_id="run-node-fan-out")
+    assert failed.status is RunStatus.FAILED
+
+    result = await submit.resume(topology, "run-node-fan-out")
+
+    # 끝난 형제를 라우터 실패로 오인해 GRAPH_002 로 거절하지 않는다
+    assert result.status is RunStatus.COMPLETED
+    assert runtime.invoked.count("watcher") == 2
+    assert runtime.invoked.count("classifier") == 1
+
+
+async def test_submit_wraps_unexpected_graph_exception_as_internal_failure(monkeypatch):
+    class ExplodingGraph:
+        async def ainvoke(self, *args, **kwargs):
+            raise RuntimeError("router boom")
+
+    monkeypatch.setattr("aaestro.orchestrator.submit.build_graph", lambda *a, **k: ExplodingGraph())
+
+    result = await submitter(ScriptedRuntime()).submit(
+        make_mission(), {"query": "q"}, run_id="run-router-boom"
+    )
+
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == ErrorCode.INTERNAL_001
+    assert isinstance(result.error.__cause__, RuntimeError)
 
 
 # --- run 추적 정보 전파 ---------------------------------------------------------

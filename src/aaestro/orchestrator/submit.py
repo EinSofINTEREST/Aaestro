@@ -609,7 +609,8 @@ class RunSubmitter:
         같아야 합니다. 가장 최근 iteration 이
 
         - 끝까지 갔으면 그 **출력**
-        - 실패했으면 그 **입력** — 루프는 실패한 회차의 부분 결과를 버리고 같은 state 로 잇는다
+        - 실패했으면 (노드 예외든 라우터 — 조건 edge 평가 — 예외든) 그 **입력** — 루프는
+          실패한 회차의 부분 결과를 버리고 같은 state 로 잇는다
 
         Raises:
             AaestroError: STORAGE/``STOR_002`` if no iteration left a checkpoint.
@@ -624,7 +625,8 @@ class RunSubmitter:
 
         끝까지 간 iteration 의 **출력** 은 압축 전이다 — 살아 있는 루프는 그것을 압축해 다음
         입력을 만들었을 것이므로, 재개도 그 경계 (iteration 인덱스) 를 다시 지나야 한다.
-        실패한 iteration 의 **입력** 은 이미 경계를 지난 값이라 다시 지날 것이 없다 (None).
+        실패한 iteration (라우터 예외의 실패 task 는 next 에서 빠진다, #830) 의 **입력** 은
+        이미 경계를 지난 값이라 다시 지날 것이 없다 (None).
         """
         # state 만 읽고 노드를 실행하지 않는다 — 모델 해석기를 넘겨도 쓰이지 않는다
         graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
@@ -643,7 +645,7 @@ class RunSubmitter:
                     continue  # 이 세대가 이 회차를 돌지 않았다
                 # 살아 있는 루프와 같은 입력 — 노드별 통과 수는 다음 iteration 에 넘기지 않는다
                 # (#782). 실패한 회차의 입력도 거른다: 이월하던 옛 checkpoint 는 누적값을 싣는다
-                if not snapshot.next:
+                if not snapshot.next and not _failed_at_routing(snapshot):
                     return without_iteration_counts(snapshot.values), iteration, last
                 return without_iteration_counts(await _iteration_input(graph, config)), None, last
         raise AaestroError(
@@ -722,17 +724,23 @@ class RunSubmitter:
                     TASK_SCOPE_KEY: task_scope(handle.nonce, handle.epoch),
                 }
             }
+
+            async def run_graph() -> Any:
+                if initial_state is None:
+                    # 라우터가 실패한 task 는 next 에 없어 ainvoke(None) 이 건너뛴다 (#830).
+                    # 임대 안에서 확인한다 — 잃으면 노드 실패가 아니라 GRAPH_006 이다.
+                    # holder 는 work 가 처음 양보할 때 돌고, leased 는 work 예외를 그냥 올린다
+                    failed = _failed_at_routing(await graph.aget_state(config))
+                    if failed is not None:
+                        raise _routing_failure(failed, handle, topology.metadata.name)
+                return await graph.ainvoke(payload, config=config)
+
             store = self.manager.store
             if store is None:
-                final = await graph.ainvoke(payload, config=config)
+                final = await run_graph()
             else:
                 # 구동하는 동안 임대를 미룬다 — 소유자가 죽으면 다른 프로세스가 재개한다 (#723)
-                held = await leased(
-                    store,
-                    self.manager.lease,
-                    handle,
-                    lambda: graph.ainvoke(payload, config=config),
-                )
+                held = await leased(store, self.manager.lease, handle, run_graph)
                 if held is None:
                     # 임대를 잃었다 — 기록은 새 소유자의 것이라 쓰지 않는다 (release 가 거절한다)
                     raise run_refused(handle.run_id, topology.metadata.name)
@@ -754,6 +762,27 @@ class RunSubmitter:
                 status=RunStatus.FAILED,
                 error=err,
             )
+        except Exception as err:
+            wrapped = AaestroError(
+                category=ErrorCategory.INTERNAL,
+                code=ErrorCode.INTERNAL_001,
+                message="unexpected error during mission run",
+                details={"graph": topology.metadata.name, "run_id": handle.run_id},
+            )
+            wrapped.__cause__ = err
+            bound.error(
+                "graph run failed",
+                error_code=wrapped.code,
+                mode=str(topology.spec.mode),
+                exc_info=err,
+            )
+            return RunResult(
+                run_id=handle.run_id,
+                graph=topology.metadata.name,
+                mode=topology.spec.mode,
+                status=RunStatus.FAILED,
+                error=wrapped,
+            )
         else:
             outcome = RunStatus.COMPLETED
             bound.info("graph run completed", mode=str(topology.spec.mode))
@@ -769,6 +798,29 @@ class RunSubmitter:
             # 영원히 점유된 채 남는다. handle.status 는 RUNNING 그대로이므로
             # 실제 결과(outcome)로 반납해야 상태가 거짓말하지 않는다
             self.manager.release(handle.run_id, outcome)
+
+
+def _failed_at_routing(snapshot: Any) -> Any | None:
+    """라우터 예외로 끝난 snapshot 의 실패 task — error 가 남았는데 next 에 없다. 아니면 None.
+
+    노드 예외로 실패한 task 는 next 에 남아 재개가 다시 돌린다. 출력을 쓴 뒤 라우터가 실패한
+    task 는 next 에서 빠진다 — 병렬 형제가 끝나지 않아 next 가 비지 않아도 그렇다 (#830).
+    전제: 노드가 아무것도 쓰지 않은 채 라우터가 실패하면 langgraph 가 그 task 를 next 에 남겨
+    이 판정이 놓친다 — builder 의 `_with_iteration` 이 늘 iteration 키를 써서 지금은 닿지 않는다.
+    """
+    return next(
+        (task for task in snapshot.tasks if task.error and task.name not in snapshot.next), None
+    )
+
+
+def _routing_failure(task: Any, handle: RunHandle, graph: str) -> AaestroError:
+    """항상 GRAPH_002 — checkpoint 의 task.error 는 문자열이라 원래 코드를 복원할 수 없다."""
+    return AaestroError(
+        category=ErrorCategory.GRAPH,
+        code=ErrorCode.GRAPH_002,
+        message="run failed while routing and cannot be resumed",
+        details={"run_id": handle.run_id, "graph": graph, "node_id": task.name},
+    )
 
 
 async def _iteration_input(graph: Any, config: RunnableConfig) -> dict[str, Any]:
