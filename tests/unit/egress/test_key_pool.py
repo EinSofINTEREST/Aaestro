@@ -22,6 +22,7 @@ from aaestro.egress.providers import (
     ANTHROPIC_REQUEST_HEADERS,
     DEFAULT_KEY_COOLDOWN_S,
     MAX_KEY_COOLDOWN_S,
+    KeyPool,
     Upstream,
     _cooldown_s,
     create_provider_app,
@@ -356,3 +357,41 @@ def test_the_served_provider_app_exposes_the_cooldown_gauge():
 
     exposed = generate_latest(metrics.registry).decode()
     assert 'aaestro_egress_key_cooldown{provider="anthropic"} 0.0' in exposed
+
+
+def test_an_overlapping_429_never_shortens_a_running_cooldown():
+    clock = Clock()
+    pool = KeyPool((FIRST, SECOND), clock)
+    pool.cool(0, 30)
+    pool.cool(0, 5)  # 같은 키에 겹친 요청의 나중 429 — Retry-After 가 더 짧다
+
+    clock.now += 10
+    assert pool.pick() == 1, "앞선 30초 쿨다운이 5초로 줄었다"
+    assert pool.cooling() == 1
+
+
+async def test_a_fallback_send_while_every_key_rests_is_never_resent():
+    """모두 쉴 때 가장 먼저 풀리는 키로 보낸 요청은 응답 사이 다른 키가 풀려도 재전송하지 않는다."""
+    clock = Clock()
+    seen: list[str] = []
+    rests = {FIRST: "10", SECOND: "20"}
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        key = request.headers["x-api-key"]
+        seen.append(key)
+        if clock.now == 1005:  # 둘째 요청 — A 의 답이 오는 사이 B (1020) 가 풀린다
+            clock.now = 1021
+        return httpx.Response(
+            429, headers={"retry-after": rests[key]}, stream=httpx.ByteStream(b"{}")
+        )
+
+    provider = Provider({})
+    provider.handle = handle  # type: ignore[method-assign]
+    async with proxy(provider, clock) as client:
+        await call(client)  # 1000: A 429 (10초) → B 429 (20초) — A 1010 · B 1020 까지 쉰다
+        seen.clear()
+        clock.now = 1005
+        response = await call(client)
+
+    assert response.status_code == 429
+    assert seen == [FIRST]

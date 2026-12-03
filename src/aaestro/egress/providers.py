@@ -164,15 +164,17 @@ class KeyPool:
                 return index
         return None
 
-    def first(self) -> int:
-        """요청의 첫 키 — 모두 쉬고 있으면 가장 먼저 풀리는 키로 보낸다 (키 하나는 늘 그 키다)."""
+    def first(self) -> tuple[int, bool]:
+        """요청의 첫 키와 재전송 가능 여부 — 모두 쉬고 있으면 가장 먼저 풀리는 키로 한 번만 보낸다
+        (그 응답은 그대로 돌려준다 — 그 사이 다른 키가 풀려도 재전송하지 않는다)."""
         index = self.pick()
         if index is None:
-            index = min(range(len(self.keys)), key=self._until.__getitem__)
-        return index
+            return min(range(len(self.keys)), key=self._until.__getitem__), False
+        return index, True
 
     def cool(self, index: int, seconds: float) -> None:
-        self._until[index] = self._clock() + seconds
+        # 겹친 429 의 짧은 Retry-After 가 진행 중인 쿨다운을 줄이지 않게 — 늘리기만 한다
+        self._until[index] = max(self._until[index], self._clock() + seconds)
 
     def cooling(self) -> int:
         now = self._clock()
@@ -312,7 +314,7 @@ async def _forward(
                   resource=upstream.resource.value, target=upstream.target)  # fmt: skip
         return _error(502, "plain http is sent only to an upstream that resolves privately")
     body = await request.body()
-    index = pool.first()
+    index, resendable = pool.first()
     for attempt in range(2):
         headers[upstream.key_header] = _key_value(upstream, pool.keys[index])
         outbound = client.build_request(
@@ -336,7 +338,7 @@ async def _forward(
         if answer.status_code != RATE_LIMITED:
             break
         pool.cool(index, _cooldown_s(answer.headers))
-        following = pool.pick(excluding=index) if attempt == 0 else None
+        following = pool.pick(excluding=index) if attempt == 0 and resendable else None
         if following is None:
             break
         await answer.aclose()
