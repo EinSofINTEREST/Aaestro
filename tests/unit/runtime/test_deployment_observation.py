@@ -16,7 +16,6 @@ import pytest
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.core.agent import HealthState, HealthStatus
-from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore
@@ -214,10 +213,7 @@ async def test_a_replica_being_replaced_reads_absent_then_starting(api, manager)
 # --- 4 재시작 상한 -----------------------------------------------------------------------
 
 
-async def test_a_failed_replica_degrades_still_holds_its_agent_and_is_torn_down(
-    api, manager, docker, workspace
-):
-    shared.add_sidecar(workspace)  # 이름 점유는 사이드카를 선언한 에이전트에만 남는다 (#476)
+async def test_a_failed_replica_degrades_and_is_torn_down(api, manager, docker, workspace):
     record = await manager.deploy("two")
     lifecycle(manager, "alpha").transition(AgentState.UNHEALTHY)
     lifecycle(manager, "alpha").transition(AgentState.FAILED)  # plan_restart 가 포기한 자리
@@ -225,10 +221,6 @@ async def test_a_failed_replica_degrades_still_holds_its_agent_and_is_torn_down(
     body = await view(api, record.deployment_id)
     assert body["status"] == DEGRADED
     assert states(body)["alpha"] == ReplicaState.FAILED
-
-    with pytest.raises(AaestroError) as exc_info:
-        await manager.deploy("twice")
-    assert exc_info.value.code == ErrorCode.RT_010
 
     alpha = next(a.container_id for a in record.agents if a.name == "alpha")
     response = await api.delete(f"/v1/deployments/{record.deployment_id}")

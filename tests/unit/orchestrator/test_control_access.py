@@ -249,7 +249,9 @@ async def test_an_enforcer_learns_who_a_credential_belongs_to(api, registry):
     )
 
     assert known.json()["agent"] == "worker"
+    assert known.json()["deployment_id"] == "dep-1", "강제 지점이 사이드카 주소를 계산한다 (#476)"
     assert unknown.status_code == 200 and unknown.json()["agent"] is None
+    assert unknown.json()["deployment_id"] is None
     assert as_operator.status_code == 401, "운영자 토큰으로 강제 지점 라우트를 부를 수 없다"
 
 

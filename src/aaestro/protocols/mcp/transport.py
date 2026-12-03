@@ -30,6 +30,10 @@ log = structlog.get_logger(__name__)
 MCP_PROXY_URL_ENV = "AAESTRO_MCP_PROXY_URL"
 """runtime 이 이그레스 프록시를 켰을 때 넣는 원격 MCP 종단 주소."""
 
+DEPLOYMENT_ID_ENV = "AAESTRO_DEPLOYMENT_ID"
+"""runtime 이 컨테이너마다 넣는 배포 id — 프록시 없는 배포의 agentd 가 이것으로 자기 사이드카의
+주소를 계산한다 (`sidecar_url`, #476)."""
+
 SIDECAR_CONNECT_ATTEMPTS = 20
 SIDECAR_CONNECT_WAIT_S = 0.5
 """사이드카는 에이전트 직전에 선다 — 듣기 시작할 때까지 기동 예산(15s) 안에서 기다린다.
@@ -146,6 +150,8 @@ class HttpTransport:
     proxy_url: str | None = None
     """이그레스 프록시의 MCP 종단 (``…/mcp``) — 있으면 원격 서버(external·sidecar)는 전부 프록시로
     간다 (#282, #304). 프록시가 도구마다 판정한다."""
+    deployment: str | None = None
+    """이 에이전트를 세운 배포 id — 프록시 없이 사이드카에 직접 닿을 때 주소 계산에 든다."""
     identity: str | None = None
     """프록시에 내미는 에이전트 신원 — 서버 자격은 프록시가 붙인다."""
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -160,7 +166,9 @@ class HttpTransport:
             return f"{self.proxy_url.rstrip('/')}/{spec.name}"
         if spec.sidecar is not None:
             # runtime 이 이 이름으로 띄운다 — 선언에 주소를 적지 않는다 (03 MCP 패턴 2)
-            return sidecar_url(self.agent, spec)
+            if not self.deployment:
+                raise startup_failed(self.agent, spec.name, reason="deployment id unavailable")
+            return sidecar_url(self.deployment, self.agent, spec)
         return str(spec.url)
 
     def headers_for(self, spec: McpServerSpec) -> dict[str, str]:
@@ -250,6 +258,7 @@ class TransportSelector:
 
 
 __all__ = [
+    "DEPLOYMENT_ID_ENV",
     "MCP_PROXY_URL_ENV",
     "HttpClient",
     "HttpTransport",

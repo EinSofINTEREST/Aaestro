@@ -25,6 +25,8 @@ class FakeRegistry:
         self.allowed = True
         self.valid_until: float | None = None
         self.agent: str | None = "worker"
+        self.deployment: str | None = "dep-1"
+        self.sends_deployment = True  # False 면 이 필드가 없는 옛 레지스트리처럼 답한다
         self.down = False
         self.feed_down = False
         self.status: int | None = None  # 설정하면 모든 요청에 이 상태로 답한다
@@ -57,7 +59,10 @@ class FakeRegistry:
                     await asyncio.wait_for(self.changed.wait(), 0.05)
             return httpx.Response(200, json={"version": self.version})
         if path == "/v1/access/identities":
-            return httpx.Response(200, json={"agent": self.agent, "version": self.version})
+            body = {"agent": self.agent, "version": self.version}
+            if self.sends_deployment:
+                body["deployment_id"] = self.deployment
+            return httpx.Response(200, json=body)
         body = json.loads(request.content)
         assert body["credential"] == "cred"
         return httpx.Response(
@@ -194,6 +199,38 @@ async def test_identities_are_cached_and_dropped_like_decisions(client, registry
         await until(lambda: client._version == registry.version)  # noqa: SLF001
 
         assert await client.identify("cred") == (None, DecisionSource.FRESH)
+
+
+async def test_the_deployment_behind_an_identity_is_returned_and_cached(client, registry):
+    """강제 지점이 그 배포의 사이드카 주소를 계산한다 (#476)."""
+    async with watching(client, registry):
+        assert await client.identify_deployment("cred") == (
+            "worker",
+            "dep-1",
+            DecisionSource.FRESH,
+        )
+        assert await client.identify_deployment("cred") == (
+            "worker",
+            "dep-1",
+            DecisionSource.CACHE,
+        )
+    assert registry.calls.count("/v1/access/identities") == 1
+
+
+async def test_an_old_registry_without_a_deployment_id_leaves_it_unknown(client, registry):
+    """옛 응답에는 배포 id 가 없다 — 에이전트만 알고 배포는 모른다 (None). 거절은 쓰는 쪽."""
+    registry.sends_deployment = False
+
+    agent, deployment, _ = await client.identify_deployment("cred")
+
+    assert (agent, deployment) == ("worker", None)
+    assert (await client.identify("cred"))[0] == "worker"
+
+
+async def test_a_malformed_deployment_id_is_an_unreachable_answer(client, registry):
+    registry.deployment = 7  # type: ignore[assignment]
+
+    assert await client.identify_deployment("cred") == (None, None, DecisionSource.UNREACHABLE)
 
 
 # --- 레지스트리 장애 -----------------------------------------------------------

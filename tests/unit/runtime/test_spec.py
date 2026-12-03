@@ -10,6 +10,7 @@ import pytest
 
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import VolumeSpec, agent_volume_name
+from aaestro.protocols.mcp.transport import DEPLOYMENT_ID_ENV
 from aaestro.runtime.spec import (
     A2A_HOST_ENV,
     A2A_PORT_ENV,
@@ -245,12 +246,17 @@ def test_only_provided_env_is_injected():
         agent_manifest(), env={"ANTHROPIC_API_KEY": "v"}, deployment=TEST_DEPLOYMENT
     )
 
-    assert spec.env == {"ANTHROPIC_API_KEY": "v", ARTIFACT_ROOT_ENV: "/artifacts"}
+    assert spec.env == {
+        "ANTHROPIC_API_KEY": "v",
+        ARTIFACT_ROOT_ENV: "/artifacts",
+        DEPLOYMENT_ID_ENV: TEST_DEPLOYMENT,  # agentd 가 사이드카 주소를 계산한다 (#476)
+    }
 
 
 def test_env_defaults_to_the_artifact_root_only():
     assert build_container_spec(agent_manifest(), deployment=TEST_DEPLOYMENT).env == {
-        ARTIFACT_ROOT_ENV: "/artifacts"
+        ARTIFACT_ROOT_ENV: "/artifacts",
+        DEPLOYMENT_ID_ENV: TEST_DEPLOYMENT,
     }
 
 

@@ -1071,7 +1071,11 @@ class AgentLauncher:
             return False
         held = await self._held_by(container_id, agent, image)
         manifest = (restart_args or {}).get("manifest")
-        sidecars = None if manifest is None else await self._read_sidecars_held(agent, manifest)
+        sidecars = (
+            None
+            if manifest is None
+            else await self._read_sidecars_held(deployment, agent, manifest)
+        )
         if held is None or (manifest is not None and sidecars is None):
             return False
 
@@ -1145,7 +1149,7 @@ class AgentLauncher:
         return limits[0] / NANO_CPUS_PER_CORE, limits[1]
 
     async def _read_sidecars_held(
-        self, agent: str, manifest: AgentManifest
+        self, deployment: str, agent: str, manifest: AgentManifest
     ) -> ResourceTotals | None:
         """재부착한 사이드카 몫 — 서버마다 max(지금 선언, 실제 한도) 의 합. 확인하지 못하면 None.
 
@@ -1158,7 +1162,7 @@ class AgentLauncher:
             declared = server.sidecar.resources or ResourceSpec()
             try:
                 container_id = await asyncio.to_thread(
-                    self.engine.client.find, sidecar_host(agent, server.name)
+                    self.engine.client.find, sidecar_host(deployment, agent, server.name)
                 )
             except Exception:  # noqa: BLE001 — 찾지 못한 사이드카는 아래에서 붙이지 않는 쪽으로 닫는다
                 container_id = None

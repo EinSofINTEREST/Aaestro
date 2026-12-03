@@ -17,6 +17,7 @@ from aaestro.core.manifest import (
     agent_volume_name,
     group_artifact_volume_name,
 )
+from aaestro.protocols.mcp.transport import DEPLOYMENT_ID_ENV
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -243,6 +244,7 @@ def build_container_spec(
 
     ports = [PortBinding("control", DEFAULT_CONTROL_PORT)]
     resolved_env = dict(env or {})
+    resolved_env[DEPLOYMENT_ID_ENV] = deployment
     labels = {
         "aaestro.agent": manifest.name,
         "aaestro.agent_version": manifest.metadata.version,
@@ -342,11 +344,16 @@ def container_name(deployment: str, agent: str, replica: int = 0) -> str:
     return f"aaestro-{deployment}-{agent}-{replica}"
 
 
-def sidecar_container_name(deployment: str, agent: str, server: str) -> str:
-    """배포별 MCP 사이드카의 컨테이너 이름 — 실제 기동은 #476 3단계, 길이 검사가 먼저 쓴다."""
-    return f"aaestro-{deployment}-{agent}--mcp-{server}"
-
-
 def legacy_container_name(agent: str, replica: int = 0) -> str:
     """The pre-#476 container name — 재부착이 옛 컨테이너를 넘겨받을 때만 쓴다."""
     return f"aaestro-{agent}-{replica}"
+
+
+def legacy_sidecar_name(agent: str, server: str) -> str:
+    """The pre-#476 sidecar container name — 해체 · 재부착이 옛 사이드카를 가를 때만 쓴다."""
+    return f"aaestro-{agent}--mcp-{server}"
+
+
+def legacy_sidecar_network(agent: str) -> str:
+    """The pre-#476 sidecar network name."""
+    return f"aaestro-{agent}--mcp"

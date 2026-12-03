@@ -125,8 +125,11 @@ class McpUpstreams:
     environ: Mapping[str, str]
     tokens: frozenset[str]
 
-    def resolve(self, agent: str, server: str) -> McpUpstream | None:
+    def resolve(self, agent: str, server: str, deployment: str | None) -> McpUpstream | None:
         """The declared remote or sidecar server — None when the agent declares no such server.
+
+        ``deployment`` 는 판정한 신원의 배포다 — 사이드카 주소가 거기서 나온다. 모르면 (옛
+        레지스트리의 답) 사이드카는 없는 서버로 거절한다: 옛 이름으로 보내지 않는다 (#476).
 
         Raises:
             AaestroError: CONFIG/``CFG_002`` if the declared credential is not provided to the
@@ -143,7 +146,11 @@ class McpUpstreams:
             return None
         if declared.sidecar is not None:
             # 주소는 선언이 아니라 runtime 의 이름 규칙에서 — 에이전트가 고르지 못한다
-            url = sidecar_url(agent, declared)
+            if deployment is None:
+                log.warning("mcp sidecar refused", agent=agent, mcp_server=server,
+                            reason="registry did not report the deployment")  # fmt: skip
+                return None
+            url = sidecar_url(deployment, agent, declared)
             return McpUpstream(url=url, target=url_target(url) or "", token=None, sidecar=True)
         if declared.url is None:
             return None
@@ -177,17 +184,22 @@ class SessionSeal:
 
     key: bytes = field(default_factory=lambda: secrets.token_bytes(32))
 
-    def seal(self, agent: str, server: str, session: str) -> str:
-        return f"{session}.{self._mac(agent, server, session)}"
+    # 배포도 묶는다 — 같은 에이전트의 다른 배포가 받은 세션이 이 배포의 사이드카로 가지 않게 (#476)
+    def seal(self, agent: str, server: str, session: str, deployment: str | None = None) -> str:
+        return f"{session}.{self._mac(agent, server, session, deployment)}"
 
-    def open(self, agent: str, server: str, sealed: str) -> str | None:
+    def open(
+        self, agent: str, server: str, sealed: str, deployment: str | None = None
+    ) -> str | None:
         session, _, mac = sealed.rpartition(".")
-        if not session or not hmac.compare_digest(mac, self._mac(agent, server, session)):
+        if not session or not hmac.compare_digest(
+            mac, self._mac(agent, server, session, deployment)
+        ):
             return None
         return session
 
-    def _mac(self, agent: str, server: str, session: str) -> str:
-        message = f"{agent}\n{server}\n{session}".encode()
+    def _mac(self, agent: str, server: str, session: str, deployment: str | None) -> str:
+        message = f"{agent}\n{server}\n{session}\n{deployment or ''}".encode()
         return hmac.new(self.key, message, hashlib.sha256).hexdigest()[:SESSION_MAC_CHARS]
 
 
@@ -223,13 +235,13 @@ class McpTermination:
         credential = _bearer(request)
         if not credential:
             return _http_error(401, "agent identity required")
-        agent, source = await self.access.identify(credential)
+        agent, deployment, source = await self.access.identify_deployment(credential)
         if agent is None:
             if source is DecisionSource.UNREACHABLE:
                 return _http_error(503, "access registry unreachable", code="ACC_002")
             return _http_error(401, "agent identity refused")
         try:
-            upstream = self.upstreams.resolve(agent, server)
+            upstream = self.upstreams.resolve(agent, server, deployment)
         except AaestroError as err:
             log.error("mcp credential unavailable", agent=agent, mcp_server=server,
                       error_code=err.code)  # fmt: skip
@@ -249,7 +261,7 @@ class McpTermination:
         denied = await self._decide_tools(credential, calls)
         if denied is not None:
             return denied
-        return await self._forward(request, (agent, server), upstream, body)
+        return await self._forward(request, (agent, server, deployment), upstream, body)
 
     def _tool_calls(self, agent: str, server: str, body: bytes) -> Response | list[tuple[Any, str]]:
         """본문의 ``tools/call`` 을 (메시지 묶음의 JSON-RPC id 용 원본, ``server/tool``) 로 모은다.
@@ -299,9 +311,13 @@ class McpTermination:
         return None
 
     async def _forward(
-        self, request: Request, owner: tuple[str, str], upstream: McpUpstream, body: bytes
+        self,
+        request: Request,
+        owner: tuple[str, str, str | None],
+        upstream: McpUpstream,
+        body: bytes,
     ) -> Response:
-        agent, server = owner
+        agent, server, deployment = owner
         parts = urlsplit(upstream.url)
         # 사이드카에는 자격을 싣지 않는다 — 평문이어도 나갈 비밀이 없다. 사설 주소 요구는 아래에서
         plaintext = upstream.sidecar or (
@@ -314,7 +330,9 @@ class McpTermination:
                       resource=ResourceKind.EGRESS.value, target=upstream.target)  # fmt: skip
             return _http_error(502, "remote mcp server must use https")
         sealed = request.headers.get(SESSION_HEADER)
-        session = self.sessions.open(agent, server, sealed) if sealed is not None else None
+        session = (
+            self.sessions.open(agent, server, sealed, deployment) if sealed is not None else None
+        )
         if sealed is not None and session is None:
             # MCP 명세는 모르는 세션에 404 로 답하게 한다
             log.warning("mcp session not issued to this agent", agent=agent, mcp_server=server,
@@ -356,7 +374,7 @@ class McpTermination:
             return _http_error(502, "remote mcp server echoed the proxy credential")
         if issued is not None:
             headers = {k: v for k, v in headers.items() if k.lower() != SESSION_HEADER}
-            headers[SESSION_HEADER] = self.sessions.seal(agent, server, issued)
+            headers[SESSION_HEADER] = self.sessions.seal(agent, server, issued, deployment)
         if upstream.token is not None and not answer.is_success:
             try:
                 returned = await error_body(answer, upstream.token)

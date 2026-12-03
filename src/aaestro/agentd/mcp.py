@@ -30,9 +30,11 @@ def build_mcp_client(
     if not manifest.spec.mcp.servers:
         return None
     from aaestro.access.model import ACCESS_CREDENTIAL_ENV
+    from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
     from aaestro.protocols.mcp.client import McpClient
     from aaestro.protocols.mcp.sdk import SdkHttpClient, SdkStdioClient
     from aaestro.protocols.mcp.transport import (
+        DEPLOYMENT_ID_ENV,
         MCP_PROXY_URL_ENV,
         HttpTransport,
         StdioTransport,
@@ -41,6 +43,20 @@ def build_mcp_client(
 
     env = os.environ if environ is None else environ
     agent = manifest.name
+    deployment = env.get(DEPLOYMENT_ID_ENV) or None
+    if (
+        deployment is None
+        and not env.get(MCP_PROXY_URL_ENV)
+        and any(s.sidecar is not None for s in manifest.spec.mcp.servers)
+    ):
+        # 옛 주소로 조용히 가지 않는다 — runtime 이 배포 id 를 넣지 않았다
+        raise AaestroError(
+            category=ErrorCategory.CONFIG,
+            code=ErrorCode.CFG_001,
+            message="mcp sidecars need the deployment id from the runtime",
+            agent=agent,
+            details={"setting": DEPLOYMENT_ID_ENV},
+        )
     return McpClient(
         agent=agent,
         transports=TransportSelector(
@@ -51,6 +67,7 @@ def build_mcp_client(
                 environ=env,
                 # 이그레스 프록시가 켜진 배포 — 원격 서버는 프록시가 종단하고 자격을 붙인다 (#282)
                 proxy_url=env.get(MCP_PROXY_URL_ENV) or None,
+                deployment=deployment,
                 identity=env.get(ACCESS_CREDENTIAL_ENV) or None,
             ),
         ),

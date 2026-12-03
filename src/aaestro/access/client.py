@@ -160,6 +160,14 @@ def _agent(body: dict[str, Any]) -> str | None:
     return agent
 
 
+def _deployment(body: dict[str, Any]) -> str | None:
+    # 옛 레지스트리는 이 필드를 싣지 않는다 — 없으면 모르는 것이다 (배포 id 가 필요한 쪽이 거절한다)
+    deployment = body.get("deployment_id")
+    if not (deployment is None or isinstance(deployment, str)):
+        raise _MalformedAnswerError("deployment_id")
+    return deployment
+
+
 def _answer(body: dict[str, Any]) -> tuple[tuple[Any, bool, str], int, float | None]:
     """결정 응답의 형태를 확인한다 — 어긋나면 ``_MalformedAnswerError``."""
     decided_by = _need(body, "decided_by")
@@ -221,20 +229,32 @@ class AccessClient:
 
     async def identify(self, credential: str) -> tuple[str | None, DecisionSource]:
         """The agent behind a credential — ``None`` if unknown, revoked, or undecidable."""
+        agent, _, source = await self.identify_deployment(credential)
+        return agent, source
+
+    async def identify_deployment(
+        self, credential: str
+    ) -> tuple[str | None, str | None, DecisionSource]:
+        """The agent and the deployment behind a credential (#476).
+
+        배포 id 는 옛 레지스트리가 답하지 않으면 ``None`` 이다 — 사이드카 주소처럼 배포 id 가
+        필요한 쪽이 그때 거절한다.
+        """
         key = _hash(credential)
 
         async def fetch() -> tuple[Any, int, float | None]:
             body = await self._post("/v1/access/identities", {"credential": credential})
-            return _agent(body), _version(body), None
+            return (_agent(body), _deployment(body)), _version(body), None
 
-        agent, source = await self._cached(
+        found, source = await self._cached(
             (self._identities, self._identities_denied),
             key,
             fetch,
             limit=MAX_CACHED_IDENTITIES,
-            allowed=lambda value: value is not None,
+            allowed=lambda value: value[0] is not None,
         )
-        return agent, source
+        agent, deployment = found if found is not None else (None, None)
+        return agent, deployment, source
 
     async def decide(
         self, credential: str, kind: ResourceKind, target: str, mode: Mode | None = None

@@ -335,7 +335,7 @@ def with_sized_sidecar(workspace: Path, cpu: str, *more: tuple[str, str, str]) -
 
 
 def add_sidecar(workspace: Path, name: str = "alpha") -> None:
-    """사이드카를 선언한 에이전트만 이름을 쥔다 (#476) — 그 점유를 시험하는 테스트가 쓴다."""
+    """에이전트에 MCP 사이드카를 선언한다 (#476)."""
     path = workspace / "agents" / name / "manifest.yaml"
     doc = yaml.safe_load(path.read_text("utf-8"))
     doc["spec"]["mcp"] = {
@@ -366,15 +366,16 @@ async def test_a_reused_sidecar_counts_the_limits_it_was_started_with(
     with_sized_sidecar(workspace, "1.0")
     sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
     store = InMemoryDeploymentStore()
-    await sidecar_manager(workspace, docker, store).deploy("first")
-    reused = docker.find(SIDECAR)
+    first = await sidecar_manager(workspace, docker, store).deploy("first")
+    reused = docker.find(sidecar_name(first))
+    assert reused is not None, "사이드카가 서지 않았다 — 재사용 검사가 공허하다"
     with_sized_sidecar(workspace, shrunk)
     sized(workspace, "beta", "1.0" if refused else "0.5")
 
     second = sidecar_manager(workspace, docker, store)
     await second.reattach()
     assert has_launched(second.launcher, "alpha", 0), "재부착되지 않았다"
-    assert docker.find(SIDECAR) == reused, "사이드카를 재사용하지 않았다"
+    assert docker.find(sidecar_name(first)) == reused, "사이드카를 재사용하지 않았다"
 
     if refused:
         with pytest.raises(AaestroError) as excinfo:
@@ -469,7 +470,7 @@ async def test_a_sidecar_lookup_failure_loses_only_its_deployment(workspace, doc
 
     class Flaky(TrackingDocker):
         def find(self, name: str) -> str | None:
-            if name == SIDECAR:
+            if name == sidecar_name(broken):
                 raise RuntimeError("daemon hiccup")
             return super().find(name)
 
@@ -491,11 +492,12 @@ async def reattached_with_a_shrunk_sidecar(workspace, docker, store) -> Deployme
     quota_workspace(workspace)
     with_sized_sidecar(workspace, "1.0")
     sized(workspace, "beta", "0.25")
-    await sidecar_manager(workspace, docker, store).deploy("first")
+    first = await sidecar_manager(workspace, docker, store).deploy("first")
     with_sized_sidecar(workspace, "0.25")
     second = sidecar_manager(workspace, docker, store)
     await second.reattach()
     assert has_launched(second.launcher, "alpha", 0), "재부착되지 않았다"
+    second.first_deployment = first  # type: ignore[attr-defined] — 사이드카 이름을 찾는 테스트용
     return second
 
 
@@ -510,14 +512,17 @@ async def test_a_reused_sidecar_is_still_counted_after_its_agent_is_replaced(
     """
     store = InMemoryDeploymentStore()
     second = await reattached_with_a_shrunk_sidecar(workspace, docker, store)
-    sidecar = docker.find(SIDECAR)
+    sidecar = docker.find(sidecar_name(second.first_deployment))
+    assert sidecar is not None
     launched = second.launcher.launched[launched_key(second.launcher, "alpha", 0)]
     launched.lifecycle.transition(AgentState.UNHEALTHY)  # 재시작은 Unhealthy 에서 온다
     await second.launcher._replace(launched)  # noqa: SLF001 — 재시작 경로를 직접 태운다
     assert second.launcher.launched[launched_key(second.launcher, "alpha", 0)] is not launched, (
         "교체되지 않았다"
     )
-    assert docker.find(SIDECAR) == sidecar, "교체가 사이드카를 다시 세웠다"
+    assert docker.find(sidecar_name(second.first_deployment)) == sidecar, (
+        "교체가 사이드카를 다시 세웠다"
+    )
     sized(workspace, "beta", beta)
 
     if refused:
@@ -3048,8 +3053,14 @@ def test_an_ipv6_proxy_address_keeps_its_brackets():
 
 # --- MCP 사이드카 (#304) -------------------------------------------------------------
 
-SIDECAR = "aaestro-alpha--mcp-search"
-SIDECAR_NET = "aaestro-alpha--mcp"
+
+def sidecar_name(record: DeploymentRecord, agent: str = "alpha") -> str:
+    """배포마다 따로 서는 사이드카의 이름 (#476)."""
+    return f"aaestro-{record.deployment_id}-{agent}--mcp-search"
+
+
+def sidecar_net(record: DeploymentRecord, agent: str = "alpha") -> str:
+    return f"aaestro-{record.deployment_id}-{agent}--mcp"
 
 
 def with_sidecar(workspace: Path, agent: str = "alpha", image: str = "mcp/search:0.3.0") -> None:
@@ -3102,15 +3113,17 @@ async def test_a_sidecar_starts_before_its_agent_which_joins_its_network(
     record = await manager.deploy("two")
 
     names = [c["name"] for c in docker.created]
-    assert names.index(SIDECAR) < next(i for i, n in enumerate(names) if is_container(n, "alpha"))
+    assert names.index(sidecar_name(record)) < next(
+        i for i, n in enumerate(names) if is_container(n, "alpha")
+    )
     alpha = next(a for a in record.agents if a.name == "alpha")
     # 프록시가 없는 배포 — 에이전트만 자기 사이드카 네트워크에 붙는다. beta 는 붙지 않는다
-    assert docker.connected == [(SIDECAR_NET, alpha.container_id, ())]
+    assert docker.connected == [(sidecar_net(record), alpha.container_id, ())]
 
     await manager.teardown(record.deployment_id)
 
-    assert docker.find(SIDECAR) is None, "해체가 사이드카를 남겼다"
-    assert docker.removed_networks == [SIDECAR_NET, "aaestro-beta--mcp"]
+    assert docker.find(sidecar_name(record)) is None, "해체가 사이드카를 남겼다"
+    assert docker.removed_networks == [sidecar_net(record), sidecar_net(record, "beta")]
     assert running(docker) == []
 
 
@@ -3120,15 +3133,16 @@ async def test_behind_the_proxy_only_the_proxy_reaches_the_sidecar(manager, dock
 
     record = await manager.deploy("two")
 
-    assert docker.connected == [(SIDECAR_NET, "aaestro-egress-1", ("aaestro-egress",))]
-    agent_env, sidecar_env = env_of(docker, "alpha"), created(docker, SIDECAR)["environment"]
+    assert docker.connected == [(sidecar_net(record), "aaestro-egress-1", ("aaestro-egress",))]
+    agent_env = env_of(docker, "alpha")
+    sidecar_env = created(docker, sidecar_name(record))["environment"]
     # 바깥 호출은 소유 에이전트의 신원으로 같은 판정을 받는다 — 그 밖의 에이전트 env 는 없다
     assert sidecar_env["HTTPS_PROXY"] == agent_env["HTTPS_PROXY"]
     assert ACCESS_CREDENTIAL_ENV not in sidecar_env and "ANTHROPIC_API_KEY" not in sidecar_env
     alpha = next(a for a in record.agents if a.name == "alpha")
     await manager.launcher.stop_all()
     await manager.teardown(record.deployment_id)
-    assert (SIDECAR_NET, "aaestro-egress-1") in docker.disconnected
+    assert (sidecar_net(record), "aaestro-egress-1") in docker.disconnected
     assert alpha.container_id not in {c for _, c, _ in docker.connected}
 
 
@@ -3178,24 +3192,25 @@ async def test_a_failed_deploy_removes_the_sidecars_it_started(workspace, health
         await manager.deploy("two")
 
     assert caught.value.code == ErrorCode.RT_004
-    assert docker.find(SIDECAR) is None
+    [failed] = manager.deployments()
+    assert docker.find(sidecar_name(failed)) is None
     assert running(docker) == []
-    assert set(docker.removed_networks) >= {SIDECAR_NET, "aaestro-beta--mcp"}
-    assert [r.status for r in manager.deployments()] == [DeploymentStatus.FAILED]
+    assert set(docker.removed_networks) >= {sidecar_net(failed), sidecar_net(failed, "beta")}
+    assert failed.status == DeploymentStatus.FAILED
 
 
 async def test_reattach_brings_back_a_sidecar_that_disappeared(workspace, docker, healthy):
     with_sidecar(workspace)
     store = InMemoryDeploymentStore()
     record = await sidecar_manager(workspace, docker, store).deploy("two")
-    lost = docker.find(SIDECAR)
+    lost = docker.find(sidecar_name(record))
     docker.remove(lost)
 
     second = sidecar_manager(workspace, docker, store)
     touched = await second.reattach()
 
     assert [r.status for r in touched] == [DeploymentStatus.READY]
-    assert docker.find(SIDECAR) not in (None, lost)
+    assert docker.find(sidecar_name(record)) not in (None, lost)
     await second.launcher.stop_all()
     await second.teardown(record.deployment_id)
 
@@ -3203,21 +3218,22 @@ async def test_reattach_brings_back_a_sidecar_that_disappeared(workspace, docker
 async def test_reattach_keeps_a_running_sidecar(workspace, docker, healthy):
     with_sidecar(workspace)
     store = InMemoryDeploymentStore()
-    await sidecar_manager(workspace, docker, store).deploy("two")
-    alive = docker.find(SIDECAR)
+    record = await sidecar_manager(workspace, docker, store).deploy("two")
+    alive = docker.find(sidecar_name(record))
+    assert alive is not None
 
     second = sidecar_manager(workspace, docker, store)
     await second.reattach()
 
-    assert docker.find(SIDECAR) == alive and alive not in docker.removed
+    assert docker.find(sidecar_name(record)) == alive and alive not in docker.removed
     await second.launcher.stop_all()
 
 
 async def test_reattach_marks_lost_when_a_sidecar_cannot_be_restored(workspace, docker, healthy):
     with_sidecar(workspace)
     store = InMemoryDeploymentStore()
-    await sidecar_manager(workspace, docker, store).deploy("two")
-    docker.remove(docker.find(SIDECAR))
+    record = await sidecar_manager(workspace, docker, store).deploy("two")
+    docker.remove(docker.find(sidecar_name(record)))
 
     class NoPull(TrackingDocker):
         def ensure_image(self, image: str) -> None:
@@ -3299,7 +3315,7 @@ async def test_a_teardown_that_leaves_a_replica_is_not_recorded_stopped(manager,
     """제거에 실패한 레플리카가 launcher 에 남으면 해체는 끝나지 않았다 (#623).
 
     STOPPED 로 적으면 teardown 이 바로 반환해 같은 handle 로 다시 지울 길이 없고, 남은 레플리카가
-    재배포를 막는다. LOST + 사유로 남기고, 다시 해체하면 정리를 끝내고 STOPPED 가 된다.
+    재시도를 기다린다. LOST + 사유로 남기고, 다시 해체하면 정리를 끝내고 STOPPED 가 된다.
     """
     add_sidecar(workspace)
     record = await manager.deploy("two")
@@ -3311,10 +3327,6 @@ async def test_a_teardown_that_leaves_a_replica_is_not_recorded_stopped(manager,
     assert lost.status == DeploymentStatus.LOST
     assert "alpha" in (lost.error or "")
     assert manager.launcher.replicas_of("alpha") == [alpha]
-    with pytest.raises(AaestroError) as exc_info:
-        await manager.deploy("two")
-    assert exc_info.value.code == ErrorCode.RT_010
-    assert exc_info.value.details["deployments"] == [record.deployment_id]
 
     stopped = await manager.teardown(record.deployment_id)
 
@@ -4107,7 +4119,6 @@ async def test_a_container_without_the_artifact_mounts_is_not_reattached(workspa
 _DEPLOYMENT = DeploymentRecord(deployment_id="d1", graph="g", version="1.0.0", status="ready")
 _DEPLOYMENT_STORE_CALLS = {
     "upsert": lambda s: s.upsert(_DEPLOYMENT),
-    "create": lambda s: s.create(_DEPLOYMENT),
     "get": lambda s: s.get("d1"),
     "list": lambda s: s.list(),
 }
@@ -4212,114 +4223,6 @@ def test_a_corrupted_deployment_row_reads_as_permanent_stor_003(tmp_path, read, 
     assert isinstance(caught.value.__cause__, ValueError | TypeError)
 
 
-class _FailingRollback:
-    """ROLLBACK 만 실패하는 연결 대역 — 나머지는 실제 연결로 간다."""
-
-    def __init__(self, conn) -> None:
-        self._conn = conn
-
-    def __getattr__(self, name):
-        return getattr(self._conn, name)
-
-    def execute(self, sql, *args):
-        if sql == "ROLLBACK":
-            import sqlite3
-
-            raise sqlite3.OperationalError("database is locked")
-        return self._conn.execute(sql, *args)
-
-
-def test_a_failed_rollback_in_create_does_not_mask_the_original_error(tmp_path):
-    """원래 오류 (실제 sqlite 오류) 가 그대로 올라오고 ROLLBACK 실패는 WARN 으로만 남는다 (#850)."""
-    import sqlite3
-
-    from structlog.testing import capture_logs
-
-    opened, path = _opened_deployment_store(tmp_path)
-    real = opened._conn
-    with sqlite3.connect(path) as conn:
-        conn.execute("DROP TABLE deployments")  # BEGIN 은 통과하고 SELECT 가 실제로 실패한다
-    opened._conn = _FailingRollback(real)
-
-    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
-        opened.create(_DEPLOYMENT)
-
-    assert "no such table" in str(caught.value.__cause__)
-    assert caught.value.__cause__.__context__ is None
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert [e["error_code"] for e in logs if e["log_level"] == "warning"] == [ErrorCode.STOR_003]
-    assert opened._conn is None  # 버린 연결 — 다음 사용이 다시 연다
-
-
-def test_create_with_a_corrupted_existing_row_raises_permanent_stor_003_and_leaves_no_transaction(
-    tmp_path,
-):
-    import sqlite3
-    from dataclasses import replace
-
-    opened, path = _opened_deployment_store(tmp_path)
-    opened.upsert(_DEPLOYMENT)
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE deployments SET agents = '{not json'")
-
-    with pytest.raises(AaestroError) as caught:
-        opened.create(replace(_DEPLOYMENT, deployment_id="d2"))
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert isinstance(caught.value.__cause__, ValueError)
-    assert not opened._conn.in_transaction
-    with sqlite3.connect(path) as conn:  # 손상 행을 치우면 같은 저장소의 다음 create 가 성공한다
-        conn.execute("DELETE FROM deployments")
-    assert opened.create(replace(_DEPLOYMENT, deployment_id="d2")) == {}
-    assert opened.get("d2") is not None
-
-
-@pytest.mark.parametrize(
-    "bad", ["[[1]]", '"ab"', "5", "{not json"], ids=["nested", "str", "int", "json"]
-)
-def test_create_with_malformed_declared_names_raises_permanent_stor_003(tmp_path, bad):
-    import sqlite3
-    from dataclasses import replace
-
-    opened, path = _opened_deployment_store(tmp_path)
-    opened.upsert(_DEPLOYMENT)
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE deployments SET declared = ?", (bad,))
-
-    with pytest.raises(AaestroError) as caught:
-        opened.create(replace(_DEPLOYMENT, deployment_id="d2", declared=("a",)))
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
-    assert isinstance(caught.value.__cause__, ValueError)
-    assert not opened._conn.in_transaction
-
-
-def test_a_failed_rollback_after_a_decode_error_keeps_it_and_the_next_create_succeeds(tmp_path):
-    """원래 오류가 가려지지 않고, 버린 연결 대신 다음 호출이 새 연결로 성공한다 (#850)."""
-    import sqlite3
-    from dataclasses import replace
-
-    from structlog.testing import capture_logs
-
-    opened, path = _opened_deployment_store(tmp_path)
-    opened.upsert(_DEPLOYMENT)
-    with sqlite3.connect(path) as conn:
-        conn.execute("UPDATE deployments SET agents = '{not json'")
-    opened._conn = _FailingRollback(opened._conn)
-
-    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
-        opened.create(replace(_DEPLOYMENT, deployment_id="d2"))
-
-    assert isinstance(caught.value.__cause__, ValueError)
-    assert "locked" not in str(caught.value)
-    assert [e["error_code"] for e in logs if e["log_level"] == "warning"] == [ErrorCode.STOR_003]
-    assert opened._conn is None
-    with sqlite3.connect(path) as conn:
-        conn.execute("DELETE FROM deployments")
-    assert opened.create(replace(_DEPLOYMENT, deployment_id="d2")) == {}
-    assert opened.get("d2") is not None
-
-
 # --- 손상 행의 모양은 열마다 거른다 — 부류 전체가 STOR_003 · 영구 (#850) -----------------------
 
 _AGENT = {
@@ -4379,8 +4282,8 @@ _MALFORMED_DEPLOYMENT_COLUMNS = [
 @pytest.mark.parametrize(("column", "bad"), _MALFORMED_DEPLOYMENT_COLUMNS)
 @pytest.mark.parametrize(
     "call",
-    [lambda s: s.get("d1"), lambda s: s.list(), lambda s: s.create(_replaced("d2"))],
-    ids=["get", "list", "create"],
+    [lambda s: s.get("d1"), lambda s: s.list()],
+    ids=["get", "list"],
 )
 def test_a_malformed_deployment_column_raises_permanent_stor_003(tmp_path, call, column, bad):
     opened = _stored_deployment(tmp_path, column, bad)
@@ -4391,12 +4294,6 @@ def test_a_malformed_deployment_column_raises_permanent_stor_003(tmp_path, call,
     assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
     assert isinstance(caught.value.__cause__, ValueError | TypeError)
     assert not opened._conn.in_transaction
-
-
-def _replaced(deployment_id):
-    from dataclasses import replace
-
-    return replace(_DEPLOYMENT, deployment_id=deployment_id, declared=("a",))
 
 
 @pytest.mark.parametrize(
@@ -4412,29 +4309,18 @@ def _replaced(deployment_id):
         ("agents", _agents_json(a2a_port=9100, access_credential="c")),
     ],
 )
-def test_boundary_deployment_rows_still_read_and_create(tmp_path, column, good):
+def test_boundary_deployment_rows_still_read(tmp_path, column, good):
     opened = _stored_deployment(tmp_path, column, good)
 
     assert opened.get("d1") is not None
     assert len(opened.list()) == 1
-    assert opened.create(_replaced("d2")) == {}
-
-
-@pytest.mark.parametrize("call", [lambda s: s.list(), lambda s: s.create(_replaced("d2"))])
-def test_a_malformed_deployment_id_raises_permanent_stor_003(tmp_path, call):
-    opened = _stored_deployment(tmp_path, "deployment_id", b"x")
-
-    with pytest.raises(AaestroError) as caught:
-        call(opened)
-
-    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
 
 
 @pytest.mark.parametrize("column", ["agents", "declared", "model_overrides"])
 @pytest.mark.parametrize(
     "call",
-    [lambda s: s.get("d1"), lambda s: s.list(), lambda s: s.create(_replaced("d2"))],
-    ids=["get", "list", "create"],
+    [lambda s: s.get("d1"), lambda s: s.list()],
+    ids=["get", "list"],
 )
 def test_deeply_nested_json_in_a_deployment_row_is_permanent_stor_003(tmp_path, call, column):
     """깊은 중첩은 RecursionError 로 오는데 RuntimeError 라 ValueError 만 받으면 새어 나간다."""
@@ -4446,22 +4332,6 @@ def test_deeply_nested_json_in_a_deployment_row_is_permanent_stor_003(tmp_path, 
     assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
     assert isinstance(caught.value.__cause__, RecursionError)
     assert not opened._conn.in_transaction
-
-
-def test_a_caller_error_in_create_stays_a_raw_type_error(tmp_path):
-    """저장소 행이 멀쩡할 때 호출자가 준 잘못된 이름은 저장소 실패가 아니다 (#850)."""
-    opened, _ = _opened_deployment_store(tmp_path)
-    opened.upsert(_DEPLOYMENT)
-
-    with pytest.raises(TypeError):
-        opened.create(_replaced_declared((["x"],)))
-    assert not opened._conn.in_transaction
-
-
-def _replaced_declared(declared):
-    from dataclasses import replace
-
-    return replace(_DEPLOYMENT, deployment_id="d2", declared=declared)
 
 
 @pytest.mark.parametrize(
@@ -4488,7 +4358,7 @@ def test_an_agent_with_the_wrong_keys_is_rejected_without_naming_the_keys(tmp_pa
         assert "token" not in text
 
 
-def test_an_agent_entry_without_the_optional_keys_still_reads_and_creates(tmp_path):
+def test_an_agent_entry_without_the_optional_keys_still_reads(tmp_path):
     """옛 기록은 a2a_port · access_credential 이 없다 — 선택 키는 필수가 아니다 (#850)."""
     import json
 
@@ -4500,7 +4370,15 @@ def test_an_agent_entry_without_the_optional_keys_still_reads_and_creates(tmp_pa
     assert found.agents[0].a2a_port is None
     assert found.agents[0].access_credential == ""
     assert len(opened.list()) == 1
-    assert opened.create(_replaced("d2")) == {}
+
+
+def test_a_malformed_deployment_id_raises_permanent_stor_003(tmp_path):
+    opened = _stored_deployment(tmp_path, "deployment_id", b"x")
+
+    with pytest.raises(AaestroError) as caught:
+        opened.list()
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
 
 
 # --- #476 2단계: 이름 점유를 풀고 해체 · 재부착을 배포 단위로 --------------------------------
@@ -4565,21 +4443,6 @@ async def test_only_a_duplicate_inside_one_deployment_is_rt_010(workspace, docke
         )
 
     assert excinfo.value.code == ErrorCode.RT_010
-    await manager.launcher.stop_all()
-
-
-async def test_an_agent_with_a_sidecar_still_holds_its_name(workspace, docker, healthy):
-    """사이드카가 아직 이름 단위라 그것을 선언한 에이전트는 겹치지 못한다 (#476 3단계에서 제거)."""
-    wired_workspace(workspace)
-    add_sidecar(workspace)
-    manager = wired_manager(workspace, docker)
-    record = await manager.deploy("wired")
-
-    with pytest.raises(AaestroError) as excinfo:
-        await manager.deploy("wired")
-
-    assert excinfo.value.code == ErrorCode.RT_010
-    assert excinfo.value.details["deployments"] == [record.deployment_id]
     await manager.launcher.stop_all()
 
 
@@ -4730,51 +4593,6 @@ async def test_a_rollback_with_a_start_still_settling_is_lost_and_ports_stay_per
 
     assert ports.held(other.deployment_id, "alpha") == mine, "정리가 새 배포의 포트를 놓았다"
     await manager.launcher.stop_all()
-
-
-async def test_a_sidecar_agent_waits_for_a_start_still_settling(workspace, docker, healthy):
-    """사이드카를 선언한 에이전트는 정리 중인 기동이 있으면 기다리라는 RT_010 이다 (#686)."""
-    wired_workspace(workspace)
-    add_sidecar(workspace)
-    manager = wired_manager(workspace, docker)
-    cut = DeploymentRecord(
-        deployment_id="dep-cut",
-        graph="wired",
-        version="1.0.0",
-        status=DeploymentStatus.FAILED,  # 이름을 쥐지 않는다 — 정리 중인 기동만 남았다
-        declared=("alpha", "beta"),
-    )
-    manager.store.upsert(cut)
-    engine = manager.launcher.engine
-    engine.pending_cleanups = lambda name: ["pending"] if "dep-cut-alpha" in name else []  # type: ignore[method-assign]
-
-    with pytest.raises(AaestroError) as excinfo:
-        await manager.deploy("wired")
-
-    assert excinfo.value.code == ErrorCode.RT_010
-    assert "cleaned up" in excinfo.value.message
-    assert excinfo.value.details["settling"] == ["alpha"]
-    assert excinfo.value.details["deployments"] == []
-
-
-async def test_a_store_create_checks_only_the_exclusive_names(tmp_path):
-    from aaestro.runtime.deployments import SqliteDeploymentStore
-
-    for store in (InMemoryDeploymentStore(), SqliteDeploymentStore(path=tmp_path / "d.db")):
-        base = DeploymentRecord(
-            deployment_id="dep-1", graph="g", version="1", status="ready", declared=("a", "b")
-        )
-        later = DeploymentRecord(
-            deployment_id="dep-2", graph="g", version="1", status="ready", declared=("a", "b")
-        )
-        assert store.create(base) == {}
-        assert store.create(later, exclusive=[]) == {}, "exclusive 밖의 이름은 겹쳐도 기록된다"
-        assert store.get("dep-2") is not None
-        third = DeploymentRecord(
-            deployment_id="dep-3", graph="g", version="1", status="ready", declared=("a", "b")
-        )
-        assert set(store.create(third, exclusive=["a"])) == {"a"}, "exclusive 안의 이름은 거절된다"
-        assert store.get("dep-3") is None
 
 
 async def test_reattach_verifies_and_reserves_an_old_named_container(

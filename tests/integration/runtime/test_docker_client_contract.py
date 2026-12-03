@@ -312,7 +312,7 @@ async def test_sidecar_start_passes_its_own_hardening_check(client, echo_image):
     )  # fmt: skip
     client.ensure_image(echo_image)
     sidecars = McpSidecars(client)
-    name = sidecar_host(agent, "search")
+    name = sidecar_host(DEPLOYMENT, agent, "search")
     docker("rm", "-f", "-v", name, check=False)
     try:
         await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
@@ -322,6 +322,58 @@ async def test_sidecar_start_passes_its_own_hardening_check(client, echo_image):
     finally:
         await sidecars.stop(agent, deployment=DEPLOYMENT)
         docker("rm", "-f", "-v", name, check=False)
+
+
+def networks_of_container(name: str) -> set[str]:
+    """컨테이너가 붙은 네트워크 이름 — 멈춘 컨테이너도 읽는다 (echo 이미지는 오래 살지 않는다)."""
+    out = docker("inspect", "-f", "{{json .NetworkSettings.Networks}}", name)
+    return set(json.loads(out))
+
+
+async def test_two_deployments_of_an_agent_run_their_own_sidecars(client, echo_image):
+    """같은 에이전트의 두 배포 (#476) — 사이드카가 따로 서고, 한쪽을 지워도 다른 쪽이 남는다.
+
+    각 사이드카는 자기 배포의 네트워크에만 붙는다.
+    """
+    from aaestro.core.manifest import sidecar_host
+    from aaestro.runtime.sidecars import McpSidecars, sidecar_network
+    from tests.fixtures.builders import make_manifest
+
+    # 이름은 DNS 레이블 (63자) 안에 들어야 한다 — 실제 배포 id (`dep-` + 12 hex) 와 같은 길이로 둔다
+    tag = uuid.uuid4().hex[:6]
+    agent = f"pair-{tag}"
+    dep_a, dep_b = f"dep-{tag}aaaaaa", f"dep-{tag}bbbbbb"
+    manifest = make_manifest(
+        metadata={"name": agent, "version": "0.1.0"},
+        spec={"mcp": {"servers": [{"name": "search", "transport": "streamable-http",
+                                    "sidecar": {"image": echo_image}}]}},
+    )  # fmt: skip
+    client.ensure_image(echo_image)
+    sidecars = McpSidecars(client)
+    host_a, host_b = sidecar_host(dep_a, agent, "search"), sidecar_host(dep_b, agent, "search")
+    cleanup = (host_a, host_b)
+    try:
+        await sidecars.start(manifest, {}, deployment=dep_a)
+        await sidecars.start(manifest, {}, deployment=dep_b)
+        for host in cleanup:
+            found = client.find(host)
+            assert found is not None and client.inspect(found)["Running"] is True
+
+        net_a, net_b = sidecar_network(dep_a, agent), sidecar_network(dep_b, agent)
+        assert net_a != net_b
+        assert networks_of_container(host_a) == {net_a}
+        assert networks_of_container(host_b) == {net_b}
+
+        await sidecars.stop(agent, deployment=dep_a)
+        # echo 이미지는 오래 살지 않으므로 존재는 멈춘 컨테이너까지 본다
+        assert not docker("ps", "-aq", "--filter", f"name=^{host_a}$"), "A 의 사이드카가 남았다"
+        assert docker("ps", "-aq", "--filter", f"name=^{host_b}$"), "A 의 해체가 B 의 것을 지웠다"
+        assert docker("network", "inspect", "-f", "{{.Name}}", net_b) == net_b
+    finally:
+        await sidecars.stop(agent, deployment=dep_a)
+        await sidecars.stop(agent, deployment=dep_b)
+        for host in cleanup:
+            docker("rm", "-f", "-v", host, check=False)
 
 
 async def verdict(client, image, kwargs, expected) -> list[str]:
