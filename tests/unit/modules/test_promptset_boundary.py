@@ -18,7 +18,11 @@ from structlog.testing import capture_logs
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.markers import OMITTED_VALUE
-from aaestro.modules.boundary import MAX_OMISSION_MARKS, OMISSION_RESERVE
+from aaestro.modules.boundary import (
+    MAX_OMISSION_MARKS,
+    MAX_OMISSION_NAME_CHARS,
+    OMISSION_RESERVE,
+)
 from aaestro.modules.promptset import LoadedPromptset, PromptsetLoader, _check_source
 from aaestro.modules.registry import ModuleRegistry
 
@@ -1019,7 +1023,8 @@ def test_fences_around_each_element_are_absorbed_by_omission(tmp_path):
     assert notices[1:] == [
         "[aaestro] Input 'items' was truncated: original size 160002, limit 64000.",
         "[aaestro] Some input values were omitted because the prompt reached its input "
-        "budget: 10735 in all, 16 marked in place as (omitted).",
+        "budget: 10735 in all, 16 marked in place as "
+        "(omitted: <variable>), or (omitted) when the value has no single source variable.",
     ]
     assert logs[1] == {
         "event": "template output omitted",
@@ -1040,8 +1045,11 @@ def test_everything_after_the_budget_is_omitted_and_markers_stay_whole(tmp_path)
     outside, inside, notices = read(promptset.render("t", q="Q" * 60_000, small="s"))
 
     assert inside == ["Q" * 60_000] * 3
-    assert outside == "(omitted)(omitted)|(omitted)|"
-    assert notices[-1].endswith("budget: 3 in all, 3 marked in place as (omitted).")
+    assert outside == "(omitted: q)(omitted: q)|(omitted: small)|"
+    assert notices[-1].endswith(
+        "budget: 3 in all, 3 marked in place as "
+        "(omitted: <variable>), or (omitted) when the value has no single source variable."
+    )
 
 
 def test_numbers_are_omitted_past_the_budget_too(tmp_path):
@@ -1052,9 +1060,10 @@ def test_numbers_are_omitted_past_the_budget_too(tmp_path):
 
     assert rendered == (
         "[aaestro] Some input values were omitted because the prompt reached its input "
-        "budget: 90400 in all, 16 marked in place as (omitted).\n\n"
+        "budget: 90400 in all, 16 marked in place as "
+        "(omitted: <variable>), or (omitted) when the value has no single source variable.\n\n"
         + str(10**19) * 9_600
-        + "(omitted)" * 16
+        + "(omitted: n)" * 16
     )
 
 
@@ -1066,7 +1075,9 @@ def test_value_that_alone_exceeds_the_budget_is_omitted_whole(tmp_path):
 
     assert rendered == (
         "[aaestro] Some input values were omitted because the prompt reached its input "
-        "budget: 1 in all, 1 marked in place as (omitted).\n\nJ[(omitted)]"
+        "budget: 1 in all, 1 marked in place as "
+        "(omitted: <variable>), or (omitted) when the value has no single source variable."
+        "\n\nJ[(omitted)]"
     )
 
 
@@ -1162,7 +1173,100 @@ def test_writing_values_any_number_of_times_never_fails(tmp_path, source):
         # 값 출력은 예산 안, 자리 표시는 그 위에 많아야 OMISSION_RESERVE 자
         body = rendered.partition("\n\n")[2]
         assert len(body) <= 192_000 + OMISSION_RESERVE
-        assert body.count(OMITTED_VALUE) <= MAX_OMISSION_MARKS
+        assert len(re.findall(r"\(omitted(?:: \w+)?\)", body)) <= MAX_OMISSION_MARKS
+
+
+# --- 생략 자리 표시는 출처 변수 하나의 이름을 싣는다 (#780) ------------------------------------
+
+FILL = "{{ a }}" * 3
+"""예산을 거의 채우는 출력 — 그 뒤의 값 출력은 모두 생략된다."""
+
+NAMING_VARIABLES = {"a": STRING, "x": STRING, "o": OBJECT, "xs": ARRAY}
+
+
+def render_after_fill(tmp_path: Any, tail: str, **extra: dict[str, Any]) -> str:
+    """예산을 채운 뒤 ``tail`` 을 렌더해 본문 (안내문 뒤) 을 돌려준다."""
+    promptset = promptset_of(tmp_path, FILL + tail, {**NAMING_VARIABLES, **extra})
+    values = {"a": "A" * 63_900, "x": "xx", "o": {"k": "vv", "l": [{"z": "zz"}]}, "xs": ["e1"]}
+    values.update(dict.fromkeys(extra, "nn"))
+    rendered = promptset.render("t", **values)
+    assert "were omitted" in rendered
+    return rendered.partition("\n\n")[2]
+
+
+@pytest.mark.parametrize(
+    ("tail", "name"),
+    [
+        ("{{ x }}", "x"),
+        ("{{ o.k }}", "o"),
+        ("{{ o['k'] }}", "o"),
+        ("{{ xs[0] }}", "xs"),
+        ("{{ o.l[0].z }}", "o"),
+        ("{% for e in xs %}{{ x }}{% endfor %}", "x"),
+    ],
+)
+def test_omitted_output_of_one_variable_names_it(tmp_path, tail, name):
+    """jinja2 내부 API (코드 생성기 서브클래스) 가 무력해지면 이름 없는 표기로 떨어져 실패한다."""
+    body = render_after_fill(tmp_path, tail)
+
+    assert body.endswith(f"(omitted: {name})")
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "{{ x | upper }}",
+        "{{ x ~ x }}",
+        "{{ x if x else o }}",
+        "{{ o.get('k') }}",
+        "{% for e in xs %}{{ e }}{% endfor %}",
+        "{% set y = x %}{{ y }}",
+        "{% macro m(z) %}{{ z }}{% endmacro %}{{ m(x) }}",
+        "{% macro m(x) %}{{ x }}{% endmacro %}{{ m('q') }}",
+        "{% set x = 'q' %}{{ x }}",
+        "{% if x %}{% set x = 'q' %}{% endif %}{{ x }}",
+        "{% with x = 'q' %}{{ x }}{% endwith %}",
+        "{{ range }}",
+    ],
+)
+def test_omitted_output_without_a_single_source_variable_is_unnamed(tmp_path, tail):
+    body = render_after_fill(tmp_path, tail)
+
+    assert body.endswith("(omitted)")
+    assert "(omitted:" not in body
+
+
+def test_a_name_longer_than_the_limit_is_not_carried(tmp_path):
+    """자르지 않는다 — 잘린 이름이 다른 변수 이름과 같아질 수 있다."""
+    long_name = "n" * (MAX_OMISSION_NAME_CHARS + 1)
+    fits = "m" * MAX_OMISSION_NAME_CHARS
+
+    body = render_after_fill(
+        tmp_path, f"{{{{ {fits} }}}}{{{{ {long_name} }}}}", **{long_name: STRING, fits: STRING}
+    )
+
+    assert body.endswith(f"(omitted: {fits})(omitted)")
+
+
+def test_named_placeholders_stop_after_the_mark_limit(tmp_path):
+    body = render_after_fill(tmp_path, "{% for i in range(40) %}{{ x }}{% endfor %}")
+
+    assert body.endswith("(omitted: x)" * MAX_OMISSION_MARKS)
+    assert body.count("(omitted") == MAX_OMISSION_MARKS
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "{% set blk %}{{ x }}{% endset %}{% if blk == '(omitted: x)' %}named{% endif %}",
+        "{% macro m() %}{{ x }}{% endmacro %}{% if m() == '(omitted: x)' %}named{% endif %}",
+    ],
+)
+def test_omission_inside_a_capture_names_the_context_variable(tmp_path, tail):
+    """캡처 · 매크로 안에서 컨텍스트 변수를 직접 출력한 생략도 이름을 싣는다."""
+    body = render_after_fill(tmp_path, tail)
+
+    assert body.endswith("named")
 
 
 # --- 렌더 상한은 최후 방어다 -----------------------------------------------------------------
@@ -1212,8 +1316,21 @@ def test_placeholders_do_not_push_a_render_over_the_limit(tmp_path):
     rendered = promptset.render("t", a="A" * 63_900, b="b")
 
     body = rendered.partition("\n\n")[2]
-    assert len(body) == 255_876 + OMISSION_RESERVE  # 256,020 — 상한보다 자리 표시만큼 길다
-    assert body.endswith(OMITTED_VALUE * 16)
+    assert len(body) == 255_876 + 16 * len("(omitted: b)")  # 상한보다 자리 표시만큼 길다
+    assert body.endswith("(omitted: b)" * 16)
+
+
+def test_longest_named_placeholders_do_not_push_a_render_over_the_limit(tmp_path):
+    """이름 최대 길이 (64자) 의 자리 표시 16개 — 여유가 OMISSION_RESERVE 전부다."""
+    name = "b" * MAX_OMISSION_NAME_CHARS
+    source = "x" * 63_900 + "{{ a }}" * 3 + f"{{{{ {name} }}}}" * 16
+    promptset = promptset_of(tmp_path, source, {"a": STRING, name: STRING})
+
+    rendered = promptset.render("t", a="A" * 63_900, **{name: "b"})
+
+    body = rendered.partition("\n\n")[2]
+    assert len(body) == 255_876 + OMISSION_RESERVE  # 자리 표시가 가장 길 때 — 상한 위로 1,200자
+    assert body.endswith(f"(omitted: {name})" * 16)
 
 
 def test_unused_capture_placeholders_let_template_text_pass_the_limit_by_at_most_the_reserve(
@@ -1226,15 +1343,16 @@ def test_unused_capture_placeholders_let_template_text_pass_the_limit_by_at_most
         "{% for i in range(2561) %}" + "x" * 100 + "{% endfor %}"
     )
     promptset = promptset_of(tmp_path, source, {"a": STRING})
-    over = promptset_of(tmp_path, source + "x" * 45, {"a": STRING}, name="over")
+    reserve = 16 * len("(omitted: a)")  # 이 렌더가 실제로 낸 자리 표시의 길이 합
+    over = promptset_of(tmp_path, source + "x" * (reserve - 99), {"a": STRING}, name="over")
 
     rendered = promptset.render("t", a="A" * 200_000)
 
     body = rendered.partition("\n\n")[2]
-    assert body == "x" * 256_100  # 자리 표시 0개, 상한 위 100자 — 여유 144 안
+    assert body == "x" * 256_100  # 자리 표시 0개, 상한 위 100자 — 여유 192 안
     with pytest.raises(AaestroError) as exc_info:
         over.render("over", a="A" * 200_000)
-    assert exc_info.value.code == "VAL_002"  # 여유 144 를 넘는 1자는 그대로 막는다
+    assert exc_info.value.code == "VAL_002"  # 여유 192 를 넘는 1자는 그대로 막는다
 
 
 def test_capture_mixed_with_top_level_writes_fails_at_the_render_limit(tmp_path):

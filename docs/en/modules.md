@@ -309,16 +309,23 @@ Answer it.
   a pair of markers (92 characters) around each, and a template may write a value many times.
   The renderer counts what the expressions have written; once that would pass the same 192,000
   budget, every later value is omitted — no half marker is ever produced, and what was already
-  written stays whole. An omitted value leaves the plain text `(omitted)` in its place, outside
+  written stays whole. An omitted value leaves a plain-text placeholder in its place, outside
   any fence, for the first 16 omissions (`MAX_OMISSION_MARKS`); later ones are written as
-  nothing, so the placeholders add at most 144 characters over the budget. The render-limit check
-  allows 9 characters per omission (at most 144), so placeholders never cause `VAL_002`; it counts
-  placeholders that never reach the output too (inside an unused capture), so the template's text
-  may pass the limit by that much. The placeholder does not name the variable — the renderer
-  only sees values. A capture holding an omitted value (`{% set blk %}{{ big }}{% endset %}`) is
-  `(omitted)`, not empty, so `{% if blk %}` is true (false again once the 16 placeholders are used
-  up). The prompt then carries
-  `[aaestro] Some input values were omitted because the prompt reached its input budget: N in all, M marked in place as (omitted).`
+  nothing. When the omitted output comes from one declared variable the placeholder names it —
+  `(omitted: <variable>)` — and otherwise it is `(omitted)`. The source is decided statically when
+  the template compiles: a context name (`{{ x }}`) or an attribute / subscript chain on one
+  (`{{ x.y }}`, `{{ x[0] }}`) names its root; filters, concatenation, calls, conditionals and local
+  names (loop targets, `set`, `with`, macro arguments, including a local that shadows a declared
+  variable) carry no name. The name is carried only when it is a variable of this render, an ASCII
+  identifier and at most 64 characters (`MAX_OMISSION_NAME_CHARS`, never cut) — a global (`range`)
+  or a longer name gives `(omitted)`. The placeholders add at most 1,200 characters over the budget
+  (`OMISSION_RESERVE` — 16 placeholders with a 64-character name). The render-limit check allows
+  the total length of the placeholders actually written (at most 1,200), so placeholders never
+  cause `VAL_002`; it counts placeholders that never reach the output too (inside an unused
+  capture), so the template's text may pass the limit by that much. A capture holding an omitted
+  value (`{% set blk %}{{ big }}{% endset %}`) is `(omitted: big)`, not empty, so `{% if blk %}` is
+  true (false again once the 16 placeholders are used up). The prompt then carries
+  `[aaestro] Some input values were omitted because the prompt reached its input budget: N in all, M marked in place as (omitted: <variable>), or (omitted) when the value has no single source variable.`
   (M is at most 16) and a `template output omitted` warning is logged with the count and the budget. A template
   that writes each variable once as a whole (`{{ items }}`) never reaches this. A single output
   larger than the budget (50,000 Korean characters through `| tojson`, six characters each) is
