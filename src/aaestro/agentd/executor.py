@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from contextlib import aclosing
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
@@ -43,6 +43,7 @@ from aaestro.core.agent import (
     TaskResult,
     steer_issuer_problem,
 )
+from aaestro.core.decision import Band
 from aaestro.core.errors import (
     AaestroError,
     AaestroErrorPayload,
@@ -66,7 +67,13 @@ from aaestro.core.markers import (
 )
 from aaestro.core.skill import SkillContext
 from aaestro.core.tools import UNREGISTERED_TOOL_CODES, is_mcp_tool
-from aaestro.decision.uses import filter_relevant, looks_like_instructions, screen_memories
+from aaestro.decision.uses import (
+    TOOL_GATE,
+    filter_relevant,
+    judge_tool_call,
+    looks_like_instructions,
+    screen_memories,
+)
 from aaestro.modules.boundary import TASK_CONTEXT
 from aaestro.observability.logging import mask_secrets
 
@@ -118,6 +125,9 @@ MAX_PENDING_STEERS: Final = 8
 
 MAX_STEER_CHARS: Final = 4000
 """steer 한 건의 길이 상한 — 방향을 바꾸는 한마디이지 새 태스크 입력이 아니다."""
+
+GATE_BLOCK_LIMIT: Final = 2
+"""한 태스크에서 같은 도구가 이만큼 막히면 이후 호출은 판정 없이 막는다 (02 Decision Hooks 3)."""
 
 
 def _model_status(err: BaseException) -> str:
@@ -307,8 +317,8 @@ class ExecutorServices:
     없으면 그 선언을 쓸 수 없다 — 기본 체인으로 돌고 WARN 을 남긴다."""
     decision: DecisionClient | None = None
     """결정 provider 클라이언트 (#595) — 배선이라 리로드가 바꾸지 않는다 (02 Hot Reload).
-    쓰임 (회상 필터 · 입력 판별, #596) 은 ``ModuleBinding.decision_uses`` 와 둘 다 있을 때만 돈다.
-    도구 게이트는 아직이다 (#597)."""
+    회상 필터 · 입력 판별 (#596) 은 ``ModuleBinding.decision_uses`` 와 둘 다 있을 때만 돈다.
+    도구 게이트 (#597) 는 클라이언트가 없으면 게이트의 ``unavailable`` 선언을 따른다."""
 
 
 def _tool_error(
@@ -905,6 +915,51 @@ class Executor:
         # defang 뒤에 붙인다 — 진짜 표시가 무력화되지 않게
         return replace(outcome, content=f"{UNTRUSTED_INSTRUCTIONS}\n{outcome.content}")
 
+    async def _gate(
+        self, call: ToolCall, task: TaskRequest, binding: ModuleBinding, blocks: Counter[str]
+    ) -> str | None:
+        """도구 게이트 — 막으면 사유, 실행하면 ``None`` (02 Decision Hooks 2 · 3).
+
+        같은 도구가 이 태스크에서 두 번 막히면 이후 호출은 묻지 않고 막는다. 사유는 고정 문구다 —
+        인자 · 입력 값을 싣지 않는다. 막힌 호출은 실행되지 않았으므로 tool 메트릭에 세지 않는다.
+        """
+        uses = binding.decision_uses
+        gate = uses.gate_for(call.name) if uses is not None else None
+        if gate is None:
+            return None
+        fields = {"agent": self._agent, "task_id": task.task_id, "decision_use": TOOL_GATE}
+        fields |= {"question": gate.bound.question.name, "tool": call.name}
+        if blocks[call.name] >= GATE_BLOCK_LIMIT:
+            reason = "tool blocked repeatedly in this task"
+        else:
+            band: Band | None = None
+            client = self._services.decision
+            if client is not None:
+                try:
+                    band = await judge_tool_call(
+                        client,
+                        gate,
+                        task_input=task.input,
+                        tool=call.name,
+                        arguments=call.arguments,
+                        task_id=task.task_id,
+                    )
+                except Exception as err:
+                    # 결정 계층의 결함 — unavailable 로 읽는다 (01 원칙 2)
+                    self._decision_use_failed(task, TOOL_GATE, err, tool=call.name)
+            if band is None:
+                if not gate.block_unavailable:
+                    log.warning("tool gate unavailable, running the call", **fields)
+                    return None
+                reason = "decision model unavailable"
+            elif band is Band.ACT or (band is Band.UNCERTAIN and not gate.block_uncertain):
+                return None
+            else:
+                reason = f"tool call judged {band}"
+        blocks[call.name] += 1
+        log.warning("tool call gated", **fields, reason=reason)
+        return reason
+
     def _decision_use_failed(
         self, task: TaskRequest, use: str, err: Exception, **fields: str
     ) -> None:
@@ -1008,13 +1063,23 @@ class Executor:
         return min(task.config.tool_timeout_s, self._config.tool_timeout_s)
 
     async def _run_tool(
-        self, call: ToolCall, task: TaskRequest, ctx: SkillContext, binding: ModuleBinding
+        self,
+        call: ToolCall,
+        task: TaskRequest,
+        ctx: SkillContext,
+        binding: ModuleBinding,
+        gate_blocks: Counter[str],
     ) -> tuple[Any, ToolOutcome]:
         """단일 tool 을 상한 안에서 실행하고, 결과를 모델이 읽을 모양으로 바꾸고, 실패를 변환한다.
 
         결과를 실을 수 없는 것(직렬화 실패)도 그 도구의 실패다 — 태스크 실패가 아니다. 다만 도구는
-        이미 실행됐으므로 호출 실패와 다른 메시지로 알린다.
+        이미 실행됐으므로 호출 실패와 다른 메시지로 알린다. 게이트가 막은 호출은 실행하지 않고
+        ``gated:`` 결과로 돌려준다 (02 Decision Hooks 3).
         """
+        reason = await self._gate(call, task, binding, gate_blocks)
+        if reason is not None:
+            content = f"gated: {reason}"
+            return content, ToolOutcome(call_id=call.id, content=content, is_error=True)
         timeout = self._tool_timeout(call.name, task, binding)
         try:
             result = await asyncio.wait_for(
@@ -1312,6 +1377,8 @@ class Executor:
         chain = self._chain_for(task)
         max_turns = self._max_turns(task)
         ctx = self._skill_context(task)
+        # 도구 이름 → 이 태스크에서 게이트가 막은 횟수 — 태스크 수명 상태다 (02 Statelessness)
+        gate_blocks: Counter[str] = Counter()
 
         try:
             # 회상 대기 중의 취소도 같은 분기에서 정리한다 — 취소 정리는 이 try 한 곳이다
@@ -1345,7 +1412,7 @@ class Executor:
                 # 실패 반복의 상한은 turn 상한(LLM_005)이다
                 outcomes = []
                 for event, outcome in await self._invoke_tools(
-                    response.tool_calls, task, ctx, turn, binding
+                    response.tool_calls, task, ctx, turn, binding, gate_blocks
                 ):
                     yield event
                     outcomes.append(outcome)
@@ -1424,6 +1491,7 @@ class Executor:
         ctx: SkillContext,
         turn: int,
         binding: ModuleBinding,
+        gate_blocks: Counter[str],
     ) -> list[tuple[ToolResultEvent, ToolOutcome]]:
         """독립 tool 호출을 병렬 실행하고, 각 결과를 이벤트와 짝지어 돌려준다.
 
@@ -1436,7 +1504,7 @@ class Executor:
         """
         started = time.monotonic()
         outcomes = await asyncio.gather(
-            *(self._run_tool(call, task, ctx, binding) for call in calls),
+            *(self._run_tool(call, task, ctx, binding, gate_blocks) for call in calls),
             return_exceptions=True,
         )
         elapsed_ms = int((time.monotonic() - started) * 1000)
