@@ -300,6 +300,9 @@ Network). 외부로 나가는 호출은 전부 **egress proxy** 를 거치고, �
    에이전트에 프록시 CA 를 심지 않는다
 2. **자격증명은 프록시가 주입한다**: 종단하는 서비스의 키는 에이전트 env 에 없다
    ([02-agent-implementation.md](02-agent-implementation.md) Secrets Injection).
+   모델 · 결정 provider 는 키를 여럿 쥘 수 있다 (자격 풀, #360): 차례로 돌려 쓰고, 429 를 받은 키는
+   `Retry-After` 동안 쉬며 같은 요청을 쉬지 않는 다른 키로 **한 번만** 다시 보낸다 (재시도는 그대로 agentd 의 몫 —
+   05 Retry Layering). 모든 키가 쉬면 가장 먼저 풀리는 키로 요청을 한 번 보내고 그 응답 (429 포함) 을 그대로 돌려준다 — 재전송하지 않는다. 응답 가림은 풀의 모든 키에 적용된다.
    주입한 값은 응답으로도 돌아가지 않는다 (#390, `egress/redact.py`): 모델 API 와 원격 MCP 의 응답
    헤더는 허용 목록이고 (원격 MCP 는 `egress/mcp.py` `RETURNED_HEADERS` — `mcp` SDK 가 읽고 내는 헤더가
    근거, #636), 남는 헤더 값의 키 · 식별 가능한 조각은 가린다 (대소문자

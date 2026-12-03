@@ -582,6 +582,10 @@ aaestro_access_registry_rejections_total{component}         # Counter — 레지
                                                             #   reachable 을 0 으로 만들지 않는다 (답은 왔다). 강제 지점이 뜰 때 0 으로 먼저 노출한다 — 첫 거절이 첫 샘플이면
                                                             #   AccessRegistryRejected 의 increase() 가 놓친다 (#812)
 aaestro_access_cache_invalidations_total{component}
+
+# Egress credential pool (03 Egress, #360)
+aaestro_egress_key_cooldown{provider}                       # Gauge — 429 를 받아 쿨다운 중인 provider 키 수. provider: 모델 provider 이름 |
+                                                            #   결정 provider 는 decision:<name> (두 이름 공간이 겹칠 수 있다). 스크레이프 때 계산한다
 ```
 
 ### Health Checks

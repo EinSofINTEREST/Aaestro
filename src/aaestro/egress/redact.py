@@ -13,6 +13,7 @@ import json
 import math
 import re
 import zlib
+from collections.abc import Sequence
 from typing import Any
 from urllib.parse import quote, unquote
 
@@ -40,8 +41,8 @@ _DECODERS = {"gzip": 16 + zlib.MAX_WBITS, "x-gzip": 16 + zlib.MAX_WBITS, "deflat
 """스스로 해제하는 content-encoding — 그 밖(br · zstd · 여러 겹)은 상한을 걸 수 없어 고정 본문."""
 
 
-def redact(text: str, secret: str) -> str:
-    """Mask ``secret`` and its identifiable fragments in ``text``.
+def redact(text: str, secret: str | Sequence[str]) -> str:
+    """Mask ``secret`` (or each of several) and its identifiable fragments in ``text``.
 
     upstream 이 되비추는 모양을 넷으로 본다:
 
@@ -58,8 +59,13 @@ def redact(text: str, secret: str) -> str:
        겹치는 평범한 낱말까지 지우게 되고 키를 좁히는 힘도 작다
 
     가리는 것은 토막 단위다 — 조각이 다른 키 문자에 붙어 있으면 (``abcd1``) 더 긴 토막이 되어
-    조각 기준에 걸리지 않는다. ``secret`` 이 비면 그대로 돌려준다.
+    조각 기준에 걸리지 않는다. ``secret`` 이 비면 그대로 돌려준다. 여럿이면 (키 풀, #360) 하나씩
+    차례로 가린다.
     """
+    if not isinstance(secret, str):
+        for one in secret:
+            text = redact(text, one)
+        return text
     if not secret:
         return text
     if "%" in text:
@@ -120,7 +126,7 @@ def _is_fragment(token: str, lowered_secret: str) -> bool:
     )
 
 
-def _redact_json(value: Any, secret: str) -> Any:
+def _redact_json(value: Any, secret: str | Sequence[str]) -> Any:
     if isinstance(value, str):
         return redact(value, secret)
     if isinstance(value, list):
@@ -130,7 +136,7 @@ def _redact_json(value: Any, secret: str) -> Any:
     return value
 
 
-async def error_body(answer: httpx.Response, secret: str) -> dict[str, Any]:
+async def error_body(answer: httpx.Response, secret: str | Sequence[str]) -> dict[str, Any]:
     """Read a non-2xx upstream body within the cap and return what the agent may see.
 
     - JSON 객체가 아니거나, 상한을 넘거나, 읽기 · 해제가 실패하거나, 직렬화할 수 없는 수
