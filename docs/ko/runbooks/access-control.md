@@ -152,6 +152,43 @@ provider 이름 (`jev`) 에 대한 `decision` 이고, 선언은 매니페스트�
 결정 호출이 거부됐는데 `rules` 에 `decision` 기록이 없으면 회수는 `<provider>.decision.invalid` 에 대한
 `egress` 기록이다.
 
+## 이그레스를 기록 모드에서 강제 모드로 옮기기
+
+강제를 두 단계로 켜서, 선언되지 않은 목적지가 장애가 아니라 로그 줄로 드러나게 한다. 프록시는 기동 때
+`AAESTRO_EGRESS_MODE` (`record` 또는 `enforce`, 기본 `enforce`, 그 밖의 값은 기동 실패) 를 읽는다. 모드별
+동작은 API 문서의 [이그레스 강제](../api.md#이그레스-강제) 절.
+
+1. **`record` 로 운영한다.** 이그레스 프록시에 `AAESTRO_EGRESS_MODE=record` 를 주고 다시 띄운다. 배포된
+   모든 에이전트의 사용 주기 하나를 다 지날 때까지 둔다 (가장 느린 주기 작업을 덮는 기간). 거부된 호출도
+   통과한다.
+2. **거부를 모은다.** 프록시가 거부마다 경로별 WARN 한 줄을 남긴다:
+   - `egress denied but recorded only` (CONNECT 목적지, 필드 `mode_egress=record`)
+   - `mcp call denied but recorded only` (원격 MCP 도구)
+   - `provider call denied but recorded only` (모델 · 결정 provider)
+
+   `agent` · `resource` · `target` (모두 로그 필드이고 `decision=deny`, `decision_source`, `decided_by` 가
+   함께 실린다) 로 묶는다. 서로 다른 세 값의 조합 하나가 빠진 선언 하나다. 신원을 모르는 호출
+   (`... identity refused`) 과 레지스트리에 닿지 못한 호출 (`... undecidable`, `ACC_002`) 은 두 모드 모두
+   거부하므로 이 목록에 들지 않는다.
+3. **정당한 것을 선언한다.** `egress` 대상은 에이전트 매니페스트의 `runtime.egress` 에 호스트를 더하고 그
+   에이전트를 다시 배포한다 (매니페스트 새 버전). 모델 · 결정 provider 는 `runtime.egress` 가 아니라
+   `spec.model` / `spec.decision.provider` 로만 선언한다. 설명할 수 없는 목적지는 선언하지 말고 무엇이
+   불렀는지 먼저 찾는다.
+4. **조용해질 때까지 반복한다.** 허용하려는 목적지에 대해 한 주기 동안 `recorded only` 줄이 나오지 않을
+   때까지 `record` 를 유지한다.
+5. **`enforce` 로 바꾼다.** `AAESTRO_EGRESS_MODE=enforce` 로 두거나 변수를 지우고 프록시를 다시 띄운다.
+   이제 거부는 `egress denied` (`mcp call denied`, `provider call denied`) 와 `error_code=ACC_001` 로
+   남고 호출자는 `403` 을 받는다.
+
+### 되돌리기
+
+전환 직후 몇 시간은 `ACC_001` 거부 줄과 `aaestro_access_decisions_total{decision="deny"}` 를 본다. 정당한
+트래픽이 거부되면 `AAESTRO_EGRESS_MODE=record` 로 다시 두고 프록시를 다시 띄운다 — 호출은 다시 통과하고
+거부는 계속 기록된다 — 그리고 2 단계로 돌아가 빠진 선언을 찾는다. `AccessGrantRefusalsSpike` 를 계기로
+삼지 않는다: 그 알림은 이그레스 거부가 아니라 거절된 *부여* (`aaestro_access_grants_total{op="refuse"}`) 를
+센다 ([incident-response.md](incident-response.md#accessgrantrefusalsspike)). `record` 는 레지스트리로 한
+회수를 약하게 하지는 않지만 프록시가 막지 않을 뿐이므로, 상시 상태가 아니라 짧은 진단 구간으로만 쓴다.
+
 ## 권한을 넓힐 때
 
 운영자는 부여하지 않는다. 작업 에이전트가 A2A 로 권한 에이전트에게 요청하고, 레지스트리가 줄 수 있는
