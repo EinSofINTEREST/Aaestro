@@ -210,7 +210,10 @@ export function hiddenDeclarations(original, form) {
   delete spec.skillsets;
   // 폼은 ref 만 안다 — as · mode · writers 가 있는 space 는 ref 와 함께 숨은 선언이다
   if (spec.memory?.spaces) {
-    spec.memory.spaces = spec.memory.spaces.filter((sp) => Object.keys(sp).some((k) => k !== "ref"));
+    // 폼에서 해제한 ref 는 저장하면 사라지므로 (mergeByRef) 남지 않는다
+    const kept = form.memorysets ? new Set(form.memorysets) : null;
+    spec.memory.spaces = spec.memory.spaces.filter((sp) =>
+      (!kept || kept.has(sp.ref)) && Object.keys(sp).some((k) => k !== "ref"));
   }
   delete spec.runtime?.image; delete spec.runtime?.env_allowlist;
   delete spec.entrypoint;

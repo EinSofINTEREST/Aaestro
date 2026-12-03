@@ -251,3 +251,11 @@ def test_model_notices_warn_about_kept_fallbacks_and_a_colliding_primary(page):
     assert len(clash) == 2 and "model.fallbacks" in clash[1]
 
     assert hidden(page, ORIGINAL, name="copy", provider="x", model="y")["notices"] == []
+
+
+def test_a_deselected_memory_space_is_not_listed_as_kept(page):
+    kept = hidden(page, ORIGINAL, memorysets=["memorysets/agent-longterm@0.1.0"])["hidden"]
+    assert kept["spec"]["memory"]["spaces"][0]["mode"] == "ro"
+
+    dropped = hidden(page, ORIGINAL, memorysets=[])["hidden"]
+    assert "memory" not in dropped["spec"]

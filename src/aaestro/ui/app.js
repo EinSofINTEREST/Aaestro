@@ -422,19 +422,24 @@ function showAgent(doc) {
 let hiddenSeq = 0;
 async function refreshAgentHidden() {
   const f = agentForm;
-  const form = { name: f.name.value.trim(), provider: f.provider.value.trim(), model: f.model.value.trim() };
+  const form = { name: f.name.value.trim(), provider: f.provider.value.trim(), model: f.model.value.trim(),
+    memorysets: selected(f.memorysets) };
   const seq = ++hiddenSeq;
-  let base;
-  try { base = await agentBase(form.name); }
-  catch (err) { if (seq === hiddenSeq) report(err); return; }
+  let base = null, failure = null;
+  // 이름이 비었거나 패턴에 어긋난 입력 중간값은 조회하지 않는다 — 서버가 400 을 내 상태줄을 더럽힌다
+  if (form.name && !f.name.validity.patternMismatch) {
+    try { base = await agentBase(form.name); } catch (err) { failure = err; }
+  }
   if (seq !== hiddenSeq) return;
   const hidden = hiddenDeclarations(base, form);
   $("#agent-hidden").hidden = !hidden;
   $("#agent-hidden-json").textContent = hidden ? JSON.stringify(hidden, null, 2) : "";
   $("#agent-notices").replaceChildren(...modelChangeNotices(base, form)
     .map((text) => el("li", { className: "warning", textContent: `경고: ${text}` })));
+  if (failure) report(failure); // 오래된 원본을 그대로 두지 않고 비운 뒤 알린다
 }
 for (const name of ["name", "provider", "model"]) agentForm[name].addEventListener("input", refreshAgentHidden);
+agentForm.memorysets.addEventListener("change", refreshAgentHidden);
 
 async function validateAgent(doc) {
   try { return showFindings("#agent-findings", await api.validate({ agents: [doc || await currentAgentDocument()] })); }
@@ -471,7 +476,8 @@ $("#agent-delete").addEventListener("click", async () => {
     const kept = answer && answer.retained ? ` — 남은 파일: ${answer.retained.join(", ")}` : "";
     status(`삭제됨: ${name}${kept}`);
     // 지운 에이전트의 선언만 버린다 — 다른 이름을 지웠다면 쥐고 있는 원본은 그대로다
-    if (loadedAgent?.metadata?.name === name) { loadedAgent = null; refreshAgentHidden(); }
+    if (loadedAgent?.metadata?.name === name) loadedAgent = null;
+    refreshAgentHidden(); // 이름 칸이 가리키던 선언이 지워졌다 — 원본을 다시 고른다
     await loadCatalog();
   } catch (err) { report(err); }
 });

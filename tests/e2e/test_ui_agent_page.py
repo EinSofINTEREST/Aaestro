@@ -618,3 +618,26 @@ def test_hidden_declarations_and_model_notices_are_shown_before_saving(ui):
     page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
     assert page.is_hidden(region)
     assert page.locator("#agent-notices li").count() == 0
+
+
+def test_a_name_that_breaks_the_pattern_is_not_looked_up_and_hides_the_block(ui):
+    ui.load("rich")
+    assert ui.page.is_visible("#agent-hidden")
+    gets = [e for e in ui.fake.log if e.startswith("GET /v1/agents/")]
+
+    ui.page.fill("#agent-form [name=name]", "research-")
+    ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
+
+    assert [e for e in ui.fake.log if e.startswith("GET /v1/agents/")] == gets
+    assert ui.page.locator("#agent-notices li").count() == 0
+
+
+def test_deleting_the_agent_the_name_field_points_at_clears_its_block(ui):
+    ui.load("rich")
+    ui.page.fill("#agent-form [name=name]", "ghost")
+    ui.page.wait_for_function("() => !document.querySelector('#agent-hidden').hidden")
+
+    ui.delete()
+
+    ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
+    assert "ghost" not in ui.fake.agents
