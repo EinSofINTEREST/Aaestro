@@ -50,11 +50,26 @@ def runtime_dependencies(repo_root: Path = REPO_ROOT) -> frozenset[str]:
 
 
 def role_dependencies(extra: str, repo_root: Path = REPO_ROOT) -> frozenset[str]:
-    """역할 이미지가 설치하는 것 — 공통 dependencies 와 그 역할의 extra (#433)."""
+    """역할 이미지가 설치하는 것 — 공통 dependencies 와 그 역할의 extra (#433).
+
+    extra 가 자기 참조 (``aaestro[memory]``) 로 다른 extra 를 가리키면 pip 처럼 펼쳐 합친다.
+    """
     project = _project(repo_root)
-    return frozenset(
-        _names(project["dependencies"]) | _names(project["optional-dependencies"][extra])
-    )
+    extras = project.get("optional-dependencies", {})
+    names = _names(project["dependencies"])
+    pending, seen = [extra], set()
+    while pending:
+        current = pending.pop()
+        if current in seen:  # 순환 참조 (a → b → a)
+            continue
+        seen.add(current)
+        for spec in extras[current]:
+            names |= _names([spec])
+            if _normalize(spec.split("[", 1)[0].strip()) == "aaestro":
+                inner = re.search(r"\[([^\]]*)\]", spec)
+                assert inner, f"self reference without extras: {spec!r}"
+                pending.extend(e.strip() for e in inner.group(1).split(","))
+    return frozenset(names)
 
 
 def modules_of(dependencies: Iterable[str]) -> tuple[str, ...]:
