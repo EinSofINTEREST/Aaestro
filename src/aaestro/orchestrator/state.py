@@ -20,7 +20,14 @@ from aaestro.core.errors import (
     field_problems,
     raise_detached,
 )
-from aaestro.core.topology import NodeSpec, StateField, StateSpec, resolve_import_ref
+from aaestro.core.topology import (
+    NULLABLE_DECISION_OUTPUTS,
+    GraphTopology,
+    NodeSpec,
+    StateField,
+    StateSpec,
+    resolve_import_ref,
+)
 
 _STATE_PREFIX = "state."
 _OUTPUT_PREFIX = "output."
@@ -107,14 +114,15 @@ def inline_state_model(graph: str, fields: Mapping[str, StateField]) -> type[Bas
 def _field_definition(spec: StateField) -> tuple[Any, Any]:
     kind = _FIELD_TYPES[spec.type]
     description = spec.description
+    # nullable 판정은 토폴로지 검증 (decision 출력) 과 같은 규칙이다 — StateField.nullable 한 곳
+    if spec.nullable:
+        return kind | None, Field(default=None, description=description)
     if spec.required:
         return kind, Field(..., description=description)
     if spec.default is not None:
         default = spec.default
         return kind, Field(default_factory=lambda: copy.deepcopy(default), description=description)
-    if spec.type in _EMPTY_FACTORIES:
-        return kind, Field(default_factory=_EMPTY_FACTORIES[spec.type], description=description)
-    return kind | None, Field(default=None, description=description)
+    return kind, Field(default_factory=_EMPTY_FACTORIES[spec.type], description=description)
 
 
 def _class_name(graph: str) -> str:
@@ -284,6 +292,30 @@ def _coerced(schema: type[BaseModel], field: str, value: Any, *, node_id: str) -
                 problem=(field_problems(err) or [{"problem": "type mismatch"}])[0]["problem"],
             )
         )
+
+
+def null_rejecting_decision_outputs(
+    topology: GraphTopology, schema: type[BaseModel]
+) -> list[tuple[str, str]]:
+    """decision 노드가 null 일 수 있는 결과를 None 을 받지 않는 필드에 옮기는 곳 — (node_id, 키).
+
+    인라인 ``fields`` 는 토폴로지 검증이 닫는다. ``schema`` ref 는 모델의 타입을 봐야 알 수 있다.
+    """
+    found: list[tuple[str, str]] = []
+    for node in topology.spec.nodes:
+        if node.decision is None:
+            continue
+        for state_key, source in node.output_map.items():
+            declared = schema.model_fields.get(state_key)
+            if declared is None or source.removeprefix(_DECISION_PREFIX) not in (
+                NULLABLE_DECISION_OUTPUTS
+            ):
+                continue
+            try:
+                TypeAdapter(declared.annotation).validate_python(None)
+            except ValidationError:
+                found.append((node.id, state_key))
+    return found
 
 
 def validate_state(schema: type[BaseModel], state: dict[str, Any]) -> dict[str, Any]:

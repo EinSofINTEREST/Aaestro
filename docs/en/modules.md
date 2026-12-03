@@ -972,7 +972,11 @@ modules/decisionsets/research-triage/0.1.0/
   agent must declare `spec.decision` and resolve the question (`MOD_001`); mismatched `state` pieces are
   `MOD_004`. agentd answers such a task with one decision, no LLM loop (0 tokens); when the provider is
   missing or fails the output is `band: uncertain`, `value: null` with a WARN, so the default edge takes
-  the original path. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
+  the original path. Because those values are null, `decision.value`, `decision.probability` and
+  `decision.distribution` may map only to nullable state fields — inline fields with neither `default` nor
+  `required` (not `array` / `object`), or `schema` fields whose type accepts `None` — otherwise `GRAPH_001`
+  (topology validation for inline `fields`, deployment finding `decision_outputs` for `schema`);
+  `decision.band` maps anywhere. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
   default), and custom entrypoint / echo executors have no decision branch.
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced

@@ -812,3 +812,53 @@ def test_validate_topology_decision_state_unknown_field_raises_graph_001():
         validate_topology(topology, state_fields=frozenset({"plan"}))
     assert_graph_001(exc_info)
     assert "decision.state" in exc_info.value.message
+
+
+def inline_decision_graph(output_map: dict[str, str]) -> GraphTopology:
+    return GraphTopology.model_validate(
+        mission_dict(
+            state={
+                "fields": {
+                    "plan": {"type": "string"},
+                    "flag": {"type": "boolean", "default": False},
+                    "query": {"type": "string", "required": True},
+                    "seen": {"type": "array"},
+                    "verdict": {"type": "boolean"},
+                    "confidence": {"type": "number"},
+                }
+            },
+            nodes=[decision_node(output_map=output_map)],
+            edges=[{"from": "START", "to": "screen"}, {"from": "screen", "to": "END"}],
+        )
+    )
+
+
+@pytest.mark.parametrize("target", ["flag", "query", "seen"])
+@pytest.mark.parametrize("source", ["value", "probability", "distribution"])
+def test_validate_topology_nullable_decision_output_to_non_nullable_field_raises_graph_001(
+    target, source
+):
+    """unavailable 의 null 은 기본값 · 필수 · 빈 목록 필드에 병합되지 않는다 — 배포 전에 막는다."""
+    with pytest.raises(AaestroError) as exc_info:
+        validate_topology(inline_decision_graph({target: f"decision.{source}"}))
+
+    assert exc_info.value.code == "GRAPH_001"
+    assert exc_info.value.details == {
+        "graph": "research-pipeline",
+        "node_id": "screen",
+        "details_key": target,
+    }
+
+
+# distribution 을 받을 인라인 nullable 필드는 없다 — object 는 빈 dict 로 시작해 null 을 거절한다
+@pytest.mark.parametrize(
+    "output_map",
+    [{"verdict": "decision.value"}, {"confidence": "decision.probability"}],
+)
+def test_validate_topology_nullable_decision_output_to_nullable_field_is_accepted(output_map):
+    validate_topology(inline_decision_graph(output_map))
+
+
+@pytest.mark.parametrize("target", ["flag", "query", "seen", "plan"])
+def test_validate_topology_decision_band_to_any_field_is_accepted(target):
+    validate_topology(inline_decision_graph({target: "decision.band"}))

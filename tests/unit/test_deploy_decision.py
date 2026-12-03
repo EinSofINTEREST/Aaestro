@@ -13,8 +13,9 @@ from typing import Any
 
 import pytest
 import yaml
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
+from aaestro import deploy
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.core.errors import ErrorCode
@@ -304,7 +305,9 @@ def test_a_question_whose_state_slots_differ_from_the_use_is_mod_004(use, questi
 # --- 그래프 decision 노드 (#598, 04 Decision Nodes) ---------------------------------------
 
 
-def decision_graph(node_decision: dict[str, Any]) -> GraphTopology:
+def decision_graph(
+    node_decision: dict[str, Any], output_map: dict[str, str] | None = None
+) -> GraphTopology:
     return GraphTopology.model_validate(
         mission_dict(
             nodes=[
@@ -312,7 +315,7 @@ def decision_graph(node_decision: dict[str, Any]) -> GraphTopology:
                     "id": "screen",
                     "agent": "agents/planner@0.1.0",
                     "decision": node_decision,
-                    "output_map": {"plan": "decision.band"},
+                    "output_map": output_map or {"plan": "decision.band"},
                 }
             ],
             edges=[{"from": "START", "to": "screen"}, {"from": "screen", "to": "END"}],
@@ -321,7 +324,11 @@ def decision_graph(node_decision: dict[str, Any]) -> GraphTopology:
 
 
 def validate_node(
-    node_decision: dict[str, Any], decision_spec: dict[str, Any] | None = None
+    node_decision: dict[str, Any],
+    decision_spec: dict[str, Any] | None = None,
+    output_map: dict[str, str] | None = None,
+    *,
+    topology: GraphTopology | None = None,
 ) -> ValidationReport:
     loaded = DecisionsetLoader(ModuleRegistry.under(REPO_ROOT)).load(SET_REF)
     # promptset 에 노드 템플릿 (screen) 이 없다 — decision 노드는 템플릿 검사에서 빠져야 한다
@@ -334,7 +341,7 @@ def validate_node(
         }
     )
     return validate_deployment(
-        [decision_graph(node_decision)],
+        [topology or decision_graph(node_decision, output_map)],
         manifests={"planner": agent(decision_spec)},
         resolvable_refs={PROMPTSET_REF, SET_REF},
         promptsets={PROMPTSET_REF: promptset},
@@ -379,3 +386,79 @@ def test_validate_decision_node_state_slots_mismatch_is_mod_004(state):
 
     assert node_codes(report) == [ErrorCode.MOD_004]
     assert report.findings[0].details["slots"] == ["plan"]
+
+
+NEEDS_RESEARCH = {"question": "triage.needs_research", "state": {"plan": "state.plan"}}
+
+
+@pytest.mark.parametrize("target", ["query", "needs_research", "findings"])
+@pytest.mark.parametrize("source", ["value", "probability", "distribution"])
+def test_validate_decision_node_nullable_output_to_non_optional_schema_field_is_graph_001(
+    target, source
+):
+    """schema ref 는 모델 타입으로 본다 — None 을 받지 않는 필드로 옮기면 거절."""
+    report = validate_node(NEEDS_RESEARCH, decision(), {target: f"decision.{source}"})
+
+    found = [f for f in report.findings if f.check == "decision_outputs"]
+    assert [f.code for f in found] == [ErrorCode.GRAPH_001]
+    assert found[0].details == {
+        "graph": "research-pipeline",
+        "node_id": "screen",
+        "details_key": target,
+    }
+
+
+class _DecisionResultState(BaseModel):
+    """결정 결과의 타입에 맞는 Optional 필드 — 공용 schema 에 맞는 필드가 없어 테스트 안에 둔다."""
+
+    query: str
+    plan: str | None = None
+    needs_research: bool = True
+    verdict: bool | None = None
+    confidence: float | None = None
+    spread: dict[str, float] | None = None
+
+
+@pytest.mark.parametrize(
+    "output_map",
+    [
+        {"verdict": "decision.value"},
+        {"confidence": "decision.probability"},
+        {"spread": "decision.distribution"},
+        {"needs_research": "decision.band"},
+    ],
+)
+def test_validate_decision_node_output_to_optional_schema_field_passes(monkeypatch, output_map):
+    # schema ref 는 aaestro.graphs 안만 import 된다 — 해석 결과를 로컬 모델로 바꾼다
+    monkeypatch.setattr(deploy, "resolve_graph_state", lambda *_, **__: _DecisionResultState)
+
+    report = validate_node(NEEDS_RESEARCH, decision(), output_map)
+
+    assert report.ok, report.findings
+
+
+def test_validate_decision_node_inline_non_nullable_target_is_rejected_by_deploy():
+    """인라인 ``fields`` 는 배포 검증 안의 토폴로지 검증 (mode_rules) 이 막는다."""
+    inline = GraphTopology.model_validate(
+        mission_dict(
+            state={
+                "fields": {
+                    "plan": {"type": "string"},
+                    "flag": {"type": "boolean", "default": False},
+                }
+            },
+            nodes=[
+                {
+                    "id": "screen",
+                    "agent": "agents/planner@0.1.0",
+                    "decision": NEEDS_RESEARCH,
+                    "output_map": {"flag": "decision.value"},
+                }
+            ],
+            edges=[{"from": "START", "to": "screen"}, {"from": "screen", "to": "END"}],
+        )
+    )
+
+    report = validate_node(NEEDS_RESEARCH, decision(), topology=inline)
+
+    assert [(f.check, f.code) for f in report.findings] == [("mode_rules", ErrorCode.GRAPH_001)]

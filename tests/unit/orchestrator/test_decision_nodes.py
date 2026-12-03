@@ -38,6 +38,9 @@ TOPOLOGY = GraphTopology.model_validate(
                 "draft": {"type": "string"},
                 "screen": {"type": "string"},
                 "approved": {"type": "boolean", "default": False},
+                # nullable (기본값 · 필수 없음) — unavailable 의 null 을 받는다
+                "verdict": {"type": "boolean"},
+                "confidence": {"type": "number"},
             }
         },
         nodes=[
@@ -54,7 +57,11 @@ TOPOLOGY = GraphTopology.model_validate(
                     "question": QUESTION,
                     "state": {"query": "state.query", "draft": "state.draft"},
                 },
-                "output_map": {"screen": "decision.band"},
+                "output_map": {
+                    "screen": "decision.band",
+                    "verdict": "decision.value",
+                    "confidence": "decision.probability",
+                },
             },
             {
                 "id": "reviewer",
@@ -139,3 +146,29 @@ async def test_decision_node_band_routes_the_graph(answer, screen, path):
     assert runtime.invoked == path
     assert final["screen"] == screen
     assert model.calls == []
+
+
+async def test_unavailable_decision_leaves_none_in_nullable_fields_and_takes_the_default_edge():
+    """unavailable 의 null 은 nullable 필드에 None 으로 남고 노드는 실패하지 않는다."""
+    executor, _ = planner_executor(DOWN)
+    runtime = (
+        AgentdRuntime(executor)
+        .script("writer", output={"draft": "D"})
+        .script("reviewer", output={"approved": True})
+    )
+
+    final = await build_graph(TOPOLOGY, runtime).ainvoke({"query": "q"})
+
+    assert runtime.invoked == ["writer", "screen", "reviewer"]
+    assert final["verdict"] is None
+    assert final["confidence"] is None
+
+
+async def test_act_decision_fills_the_nullable_fields():
+    executor, _ = planner_executor(0.95)
+    runtime = AgentdRuntime(executor).script("writer", output={"draft": "D"})
+
+    final = await build_graph(TOPOLOGY, runtime).ainvoke({"query": "q"})
+
+    assert final["verdict"] is True
+    assert final["confidence"] == pytest.approx(0.95)

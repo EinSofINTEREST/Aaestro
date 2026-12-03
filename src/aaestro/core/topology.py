@@ -73,6 +73,9 @@ def _topology_error(message: str, **details: Any) -> AaestroError:
 DECISION_OUTPUTS = frozenset({"value", "band", "probability", "distribution"})
 """decision 노드의 ``output_map`` 이 읽을 수 있는 ``decision.<key>`` — 결정 결과의 필드."""
 
+NULLABLE_DECISION_OUTPUTS = frozenset({"value", "probability", "distribution"})
+"""unavailable 이면 null 인 결정 결과 — nullable state 필드에만 옮긴다 (``band`` 는 늘 문자열)."""
+
 _DECISION_PREFIX = "decision."
 
 
@@ -303,6 +306,14 @@ class StateField(BaseModel):
         if self.required and self.default is not None:
             raise ValueError("a required state field cannot declare a default")
         return self
+
+    @property
+    def nullable(self) -> bool:
+        """None 을 받는 필드인가 — 필수도 기본값도 없고, 빈 값으로 시작하는 목록 · 객체가 아니다.
+
+        인라인 state 모델 (``orchestrator.state.inline_state_model``) 이 이 판정으로 타입을 정한다.
+        """
+        return not self.required and self.default is None and self.type not in ("array", "object")
 
 
 class StateSpec(BaseModel):
@@ -733,6 +744,17 @@ def _check_decision_nodes(topology: GraphTopology) -> None:
                 raise _topology_error(
                     "decision node output_map must read decision.value, decision.band, "
                     "decision.probability or decision.distribution",
+                    graph=topology.name,
+                    node_id=node.id,
+                    details_key=state_key,
+                )
+            declared = (topology.spec.state.declared_fields or {}).get(state_key)
+            needs_null = field in NULLABLE_DECISION_OUTPUTS
+            if needs_null and declared is not None and not declared.nullable:
+                # unavailable 의 null 이 병합에서 GRAPH_003 이 되면 기본 edge 로 가지 못한다
+                raise _topology_error(
+                    "decision.value, decision.probability and decision.distribution are null "
+                    "when the decision model is unavailable — map them to a nullable state field",
                     graph=topology.name,
                     node_id=node.id,
                     details_key=state_key,

@@ -888,7 +888,11 @@ modules/decisionsets/research-triage/0.1.0/
   state 필드만 가리킨다. 배포 검증 (finding `decision_nodes`): 노드 에이전트가 `spec.decision` 을 선언하고
   질문이 해석돼야 하며 (`MOD_001`), `state` 조각이 어긋나면 `MOD_004` 다. agentd 는 이 태스크를 LLM 루프
   없이 결정 한 번 (0 토큰) 으로 답한다. provider 가 없거나 실패하면 출력은 `band: uncertain`,
-  `value: null` 과 WARN 이라 기본 edge 가 원래 경로로 보낸다. 아직 없는 것: 노드 `timeout_s` 기본값
+  `value: null` 과 WARN 이라 기본 edge 가 원래 경로로 보낸다. 그 값이 null 이므로 `decision.value` ·
+  `decision.probability` · `decision.distribution` 은 nullable state 필드에만 매핑한다 — `default` 도
+  `required` 도 없는 인라인 필드 (`array` · `object` 제외), 또는 타입이 `None` 을 받는 `schema` 필드. 아니면
+  `GRAPH_001` 이다 (인라인 `fields` 는 토폴로지 검증, `schema` 는 배포 finding `decision_outputs`).
+  `decision.band` 는 어디든 매핑한다. 아직 없는 것: 노드 `timeout_s` 기본값
   `decision.timeout_s` (일반 노드 기본값을 쓴다), 커스텀 entrypoint · echo 실행기는 decision 분기가 없다.
 
 에이전트는 `spec.decision` 에 디시전셋을 붙이고 provider 를 정한다. 질문은 `alias.question` 으로 가리킨다:

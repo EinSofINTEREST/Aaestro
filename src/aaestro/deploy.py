@@ -36,7 +36,7 @@ from aaestro.orchestrator.compaction import (
     SummarizePolicy,
 )
 from aaestro.orchestrator.compaction_schema import compaction_problems, list_fields
-from aaestro.orchestrator.state import resolve_graph_state
+from aaestro.orchestrator.state import null_rejecting_decision_outputs, resolve_graph_state
 from aaestro.orchestrator.state_artifacts import STATE_ARTIFACT_SETTING
 from aaestro.runtime.quota import check_group_quota, check_host_capacity
 
@@ -231,6 +231,7 @@ class DeployValidator:
             findings.extend(self._check_mode_rules(topology))
             findings.extend(self._check_node_templates(topology))
             findings.extend(self._check_decision_nodes(topology))
+            findings.extend(self._check_decision_outputs(topology))
             findings.extend(self._check_state_compaction(topology))
             warnings.extend(self._warn_unbounded_state(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
@@ -710,6 +711,39 @@ class DeployValidator:
                     )
                 )
         return findings
+
+    def _check_decision_outputs(self, topology: GraphTopology) -> list[Finding]:
+        """``schema`` ref 그래프의 decision 노드가 null 일 수 있는 결과를 None 을 받지 않는
+        필드에 옮기는지 (``GRAPH_001``). 인라인 ``fields`` 는 토폴로지 검증 (mode_rules) 이 본다.
+        """
+        if topology.spec.state.schema_ref is None or not any(
+            node.decision is not None for node in topology.spec.nodes
+        ):
+            return []
+        graph = topology.metadata.name
+        try:
+            schema = resolve_graph_state(topology.spec.state, graph=graph)
+        except AaestroError as err:
+            return [
+                Finding(
+                    check="decision_outputs",
+                    code=ErrorCode(err.code),
+                    message=err.message,
+                    details={"graph": graph, **err.details},
+                )
+            ]
+        return [
+            Finding(
+                check="decision_outputs",
+                code=ErrorCode.GRAPH_001,
+                message=(
+                    "decision.value, decision.probability and decision.distribution are null "
+                    "when the decision model is unavailable — map them to a nullable state field"
+                ),
+                details={"graph": graph, "node_id": node_id, "details_key": state_key},
+            )
+            for node_id, state_key in null_rejecting_decision_outputs(topology, schema)
+        ]
 
     def _decision_node_problem(
         self, declared: DecisionSpec | None, asked: NodeDecision

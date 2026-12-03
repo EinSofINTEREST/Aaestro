@@ -617,7 +617,7 @@ spec:
 
 ### Decision Nodes — 판정을 state 에 넣는 노드
 
-> **구현 상태**: 구현됐다 (#598). 스키마는 노드의 `decision:` 을 받고 (`agent` 와 함께만 — `input_map` · `model` 선언은 `VAL_002`), 토폴로지 검증이 `GRAPH_001` 을, 배포 검증이 `MOD_001` · `MOD_004` 를 낸다. 오케스트레이터가 `TaskRequest.decision` 을 싣고 `decision.` 출력을 state 로 매핑하며, agentd 기본 실행기가 결정 한 번으로 답한다. 남은 것: 규칙 6 의 `timeout_s` 기본값 (`decision.timeout_s`) 은 아직 없다 — 노드 timeout 은 다른 노드와 같은 기본값이다. 커스텀 entrypoint · echo 실행기는 decision 태스크 분기가 없다.
+> **구현 상태**: 구현됐다 (#598). 스키마는 노드의 `decision:` 을 받고 (`agent` 와 함께만 — `input_map` · `model` 선언은 `VAL_002`), 토폴로지 검증이 `GRAPH_001` 을, 배포 검증이 `MOD_001` · `MOD_004` 를 낸다. `decision.value` · `probability` · `distribution` 은 unavailable 이면 null 이라 nullable state 필드에만 매핑한다 — 인라인은 `default` · `required` 가 없는 필드 (`array` · `object` 제외), `schema` ref 는 타입이 `None` 을 받는 필드. 아니면 `GRAPH_001` (인라인은 토폴로지 검증, `schema` 는 배포 검증). 오케스트레이터가 `TaskRequest.decision` 을 싣고 `decision.` 출력을 state 로 매핑하며, agentd 기본 실행기가 결정 한 번으로 답한다. 남은 것: 규칙 6 의 `timeout_s` 기본값 (`decision.timeout_s`) 은 아직 없다 — 노드 timeout 은 다른 노드와 같은 기본값이다. 커스텀 entrypoint · echo 실행기는 decision 태스크 분기가 없다.
 
 노드는 LLM 태스크 대신 **결정 하나**를 낼 수 있다. 리뷰 순환의 1차 판정과 분기용 불리언이
 여기서 나온다 ([01-architecture.md](01-architecture.md) Decision Models 쓰임 3·4).
