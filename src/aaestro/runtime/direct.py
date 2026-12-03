@@ -140,14 +140,25 @@ class DirectDispatcher:
             self._held.discard(task.run_id)
             self._opened.discard(task.run_id)
 
-    def prepare(self, agent: str, task_input: dict[str, Any], config: TaskConfig) -> DirectTask:
+    def prepare(
+        self,
+        agent: str,
+        task_input: dict[str, Any],
+        config: TaskConfig,
+        *,
+        deployment: str | None = None,
+    ) -> DirectTask:
         """Issue ids and pick the replica — no I/O.
 
         id 를 발급하고 레플리카를 고릅니다. 호출자는 응답 전에 id 를 알 수 있습니다 (stream 헤더).
+        ``deployment`` 를 주면 그 배포의 레플리카만 고릅니다 (#476) — 같은 에이전트를 여러 배포가
+        띄우면 생략할 수 없습니다.
 
         Raises:
             AaestroError: VALIDATION/``VAL_002`` for a malformed agent name; NOT_FOUND/``NF_001``
-                if the agent is not deployed here; RUNTIME/``RT_009`` if no replica is ready.
+                if the agent is not deployed here (or not in the named deployment);
+                RUNTIME/``RT_010`` if several deployments run it and none is named;
+                RUNTIME/``RT_009`` if no replica is ready.
         """
         if not NAME_PATTERN.fullmatch(agent):
             # 경로의 값은 호출자가 고른 문자열이다 — 싣지 않는다
@@ -157,14 +168,15 @@ class DirectDispatcher:
                 message="invalid agent name",
                 details={"field": "name"},
             )
-        if not self._launcher.replicas_of(agent):
+        if not self._launcher.replicas_of(agent, deployment=deployment):
+            # 지목한 배포 id 는 호출자 문자열이다 — 싣지 않는다
             raise AaestroError(
                 category=ErrorCategory.NOT_FOUND,
                 code=ErrorCode.NF_001,
                 message="agent is not deployed",
                 agent=agent,
             )
-        client = self._launcher.route(agent)
+        client = self._launcher.route(agent, deployment=deployment)
         run_id = f"{DIRECT_RUN_PREFIX}{uuid4().hex}"
         request = TaskRequest(
             task_id=str(uuid4()),

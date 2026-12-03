@@ -154,10 +154,10 @@ class Launcher:
         self._replicas = replicas
         self.routed: list[str] = []
 
-    def replicas_of(self, agent):
+    def replicas_of(self, agent, *, deployment=None):
         return list(self._replicas.get(agent, []))
 
-    def route(self, agent):
+    def route(self, agent, *, deployment=None):
         self.routed.append(agent)
         replicas = self._replicas[agent]
         replicas.append(replicas.pop(0))
@@ -298,7 +298,7 @@ async def test_an_agent_that_is_not_deployed_is_nf_001(dispatcher, route):
 async def test_no_ready_replica_keeps_rt_009():
     launcher = Launcher(planner=[Agent().client()])
 
-    def unroutable(_agent):
+    def unroutable(_agent, **_):
         raise AaestroError(
             category=ErrorCategory.RUNTIME, code=ErrorCode.RT_009, message="x", retryable=True
         )
@@ -1258,3 +1258,20 @@ async def test_a_stream_whose_body_never_started_logs_its_end_once(agent, dispat
 
     ends = [entry for entry in logs if entry["event"] == "direct task completed"]
     assert [entry["status"] for entry in ends] == ["canceled"]
+
+
+@pytest.mark.parametrize("route", ["invoke", "stream"])
+async def test_an_agent_under_several_deployments_is_409_until_one_is_named(route):
+    """#476 — 어느 배포의 에이전트인지 모르면 아무 쪽이나 고르지 않는다."""
+    from tests.unit.runtime.test_direct import _echo_in
+
+    app = create_app(InMemoryRunStore(), direct=DirectDispatcher(await _echo_in("dep-a", "dep-b")))
+
+    async with api_for(app) as api:
+        response = await api.post(f"/v1/agents/echo/{route}", json={"input": {}})
+        unknown = await api.post(f"/v1/agents/echo/{route}?deployment=dep-zzz", json={"input": {}})
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "RT_010"
+    assert unknown.status_code == 404
+    assert unknown.json()["error"]["code"] == "NF_001"

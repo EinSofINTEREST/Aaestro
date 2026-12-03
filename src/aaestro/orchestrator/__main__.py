@@ -320,7 +320,7 @@ def _run_service(
 
     orchestrator = config.orchestrator
     submitter = RunSubmitter(
-        runtime=ControlNodeRuntime(clients=RoutedClients(deployments.launcher)),
+        runtime=ControlNodeRuntime(clients=RoutedClients(deployments.launcher, store=store)),
         manager=RunManager(
             max_concurrent_runs=orchestrator.max_concurrent_runs,
             max_service_runs=orchestrator.max_service_runs,

@@ -440,7 +440,7 @@ def test_pinning_overrides_does_not_write_another_owners_record(make_store):
     store.upsert(RunRecord(run_id="s-1", graph="g", mode="service", status="running", owner="B"))
     runs, _ = _service(store, owner="me")
 
-    runs._pin_models("s-1", MISSION, {"planner": {"name": "x"}})
+    runs._pin("s-1", MISSION, {"planner": {"name": "x"}}, "dep-1")
 
     assert store.get("s-1").model_overrides == {}
 

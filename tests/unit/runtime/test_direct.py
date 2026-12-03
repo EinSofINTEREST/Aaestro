@@ -69,10 +69,10 @@ class RoundRobin:
         self._replicas = replicas
         self.unrouted: AaestroError | None = None
 
-    def replicas_of(self, agent):
+    def replicas_of(self, agent, *, deployment=None):
         return list(self._replicas.get(agent, []))
 
-    def route(self, agent):
+    def route(self, agent, *, deployment=None):
         if self.unrouted is not None:
             raise self.unrouted
         replicas = self._replicas[agent]
@@ -409,3 +409,56 @@ async def test_a_cancel_held_after_the_agent_answered_the_stream_is_resent_at_on
     assert replica.cancels == 2 and not receipt.held
     assert dispatcher._held == set()
     await stream.aclose()
+
+
+# --- 같은 에이전트를 여러 배포가 띄울 때 (#476) ------------------------------------------
+
+
+async def _echo_in(*deployments: str):
+    from aaestro.runtime.docker.engine import DockerEngine
+    from aaestro.runtime.launcher import AgentLauncher
+    from tests.fixtures.fake_docker import FakeDockerClient
+    from tests.unit.runtime.test_replicas import manifest
+
+    launcher = AgentLauncher(engine=DockerEngine(client=FakeDockerClient()))
+    for deployment in deployments:
+        await launcher.start(manifest(), replica=0, deployment=deployment)
+    return launcher
+
+
+async def test_several_deployments_of_the_agent_need_a_selector():
+    dispatcher = DirectDispatcher(await _echo_in("dep-a", "dep-b"))
+
+    with pytest.raises(AaestroError) as caught:
+        dispatcher.prepare("echo", {}, TaskConfig())
+
+    assert caught.value.code == ErrorCode.RT_010
+    assert caught.value.details["deployments"] == ["dep-a", "dep-b"]
+
+
+async def test_the_selector_picks_that_deployments_replica():
+    launcher = await _echo_in("dep-a", "dep-b")
+    dispatcher = DirectDispatcher(launcher)
+
+    task = dispatcher.prepare("echo", {}, TaskConfig(), deployment="dep-b")
+
+    [expected] = launcher.replicas_of("echo", deployment="dep-b")
+    assert task.client is expected.client
+
+
+async def test_a_selected_deployment_without_the_agent_is_nf_001():
+    dispatcher = DirectDispatcher(await _echo_in("dep-a", "dep-b"))
+
+    with pytest.raises(AaestroError) as caught:
+        dispatcher.prepare("echo", {}, TaskConfig(), deployment="dep-zzz")
+
+    assert caught.value.code == ErrorCode.NF_001
+    assert "dep-zzz" not in str(caught.value.payload())
+
+
+async def test_one_deployment_needs_no_selector():
+    launcher = await _echo_in("dep-a")
+
+    task = DirectDispatcher(launcher).prepare("echo", {}, TaskConfig())
+
+    assert task.client is launcher.replicas_of("echo")[0].client

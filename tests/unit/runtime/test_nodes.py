@@ -72,9 +72,11 @@ class PinnedClients(dict):
         super().__init__()
         self.replicas = replicas
         self.asked: list[tuple[str, str]] = []
+        self.runs: list[str] = []
 
-    def for_task(self, agent: str, task_id: str) -> FakeControlClient:
+    def for_task(self, agent: str, task_id: str, *, run_id: str) -> FakeControlClient:
         self.asked.append((agent, task_id))
+        self.runs.append(run_id)
         return self.replicas[int(task_id[-1]) % len(self.replicas)]
 
 
@@ -88,6 +90,8 @@ async def test_a_node_task_goes_to_the_replica_its_task_id_picks():
         await runtime.invoke(node(), make_task(task_id="t-1"))
 
     assert clients.asked == [("planner", "t-1")] * 2
+    # run 의 배포를 고르는 열쇠 (#476) — 빠뜨리면 같은 그래프의 다른 배포로 샐 수 있다
+    assert clients.runs == ["run-0001"] * 2
     assert (replicas[0].calls, replicas[1].calls) == ([], ["t-1", "t-1"])
 
 
