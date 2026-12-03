@@ -10,10 +10,11 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NoReturn
+from typing import Any, NoReturn, cast
 
 from pydantic import BaseModel, ValidationError
 
@@ -43,6 +44,17 @@ MODULE_TYPES: tuple[str, ...] = (
     "decisionsets",
 )
 """API 로 읽을 수 있는 모듈 종류 — v0.1 은 전부 읽기 전용이다 (04 Registry 2)."""
+
+PARSED_CACHE_LIMIT = 4096
+"""파싱 캐시의 항목 상한 — 넘으면 통째로 비운다. 키는 실제 선언 파일 (에이전트 · 그룹 · 그래프)
+뿐이라 보통은 닿지 않는다. 지운 파일의 항목이 그 이름을 다시 묻지 않아 남는 것을 묶는다."""
+
+RECENT_WRITE_WINDOW_S = 2.0
+"""mtime 이 지금에서 이만큼 안이면 캐시에 담지 않는다 (racy-git 과 같은 방식).
+
+파일시스템의 mtime 은 coarse 시계 tick (ext4 는 수 ms) 으로 찍혀, 한 tick 안의 같은 길이 in-place
+편집 (authoring 롤백의 ``write_bytes``) 은 지문을 바꾸지 않는다. 방금 쓴 파일은 매번 다시 읽고,
+tick 이 지나 더 쓰일 수 없는 지문만 믿는다. 1초 tick 의 파일시스템 + 시계 오차 여유로 2초."""
 
 _PATH_LABEL_LIMIT = 4096
 """경로 · 메시지를 정제할 때의 길이 상한 — Linux 의 PATH_MAX. 이름 하나의 상한 (64) 으로 자르면
@@ -273,6 +285,23 @@ def _checked[T: BaseModel](
     return parsed
 
 
+_Stamp = tuple[int, int, int]
+
+
+def _stamp(path: Path) -> _Stamp | None:
+    """파일 지문 (inode, mtime_ns, 크기) — 원자적 교체는 inode, 다른 tick 의 편집은 mtime_ns 가
+    바뀐다.
+
+    같은 tick 안의 같은 길이 편집은 지문이 같다 — 그래서 최근에 쓴 파일은 담지 않는다
+    (`RECENT_WRITE_WINDOW_S`). 못 읽으면 None (캐시 안 함).
+    """
+    try:
+        stat = path.stat()
+    except OSError:
+        return None
+    return (stat.st_ino, stat.st_mtime_ns, stat.st_size)
+
+
 def _collect[T: BaseModel](
     paths: Iterable[Path],
     model: type[T],
@@ -330,6 +359,18 @@ class Catalog:
     """
 
     roots: RegistryRoots
+    _parsed: dict[tuple[Path, type[BaseModel], str], tuple[_Stamp, BaseModel]] = field(
+        default_factory=dict, init=False, repr=False, compare=False
+    )
+    """단건 조회 (``agent`` · ``group`` · ``graph``) 의 파싱 캐시 (#322) — 권한 판정마다 같은 선언을
+    다시 파싱 · 검증하지 않는다. 키는 (정규 경로, 모델, 조회한 이름), 값은 (지문, 모델) 이다 —
+    이름이 키에 있어야 링크로 같은 파일에 닿는 다른 이름이 이름-위치 검사를 건너뛰지 못한다.
+    모델은 frozen 이어도 얕게만 언다 (``input_map`` 같은 dict · list 는 고칠 수 있다) — 그래서
+    호출자는 늘 캐시와 독립된 깊은 복사본을 받는다. 실패는 담지 않는다.
+
+    authoring 라우트는 ``to_thread`` 로 이 카탈로그를 부른다 — 락 없이 dict 의 한 번의 get ·
+    대입 · pop · clear 만 쓴다 (GIL 아래 원자적). 경쟁해도 값은 늘 그 지문 동안 읽은 내용이라
+    틀린 값이 나가지 않고, 같은 파일을 두 번 파싱할 뿐이다."""
 
     @classmethod
     def under(cls, base: Path) -> Catalog:
@@ -353,6 +394,25 @@ class Catalog:
             )
         )
 
+    def _cached[T: BaseModel](
+        self, path: Path, model: type[T], key: Callable[[T], str], *, located: str
+    ) -> T:
+        """`_checked` 에 파일 지문 캐시를 씌운다 — 지문이 같으면 읽기 · 파싱 · 검증을 건너뛴다."""
+        slot = (path, cast(type[BaseModel], model), located)
+        stamp = _stamp(path)
+        hit = self._parsed.get(slot)
+        if stamp is not None and hit is not None and hit[0] == stamp:
+            return cast(T, hit[1].model_copy(deep=True))
+        parsed = _checked(path, model, key, located=located)
+        # 읽는 사이 파일이 바뀌었으면 담지 않는다 — 옛 지문에 새 내용이 묶이지 않게
+        window_ns = RECENT_WRITE_WINDOW_S * 1e9
+        recent = stamp is not None and stamp[1] > time.time_ns() - window_ns
+        if stamp is not None and not recent and _stamp(path) == stamp:
+            if len(self._parsed) >= PARSED_CACHE_LIMIT:
+                self._parsed.clear()
+            self._parsed[slot] = (stamp, parsed.model_copy(deep=True))
+        return parsed
+
     # --- agents ----------------------------------------------------------------
 
     def agents(self) -> Listing[AgentManifest]:
@@ -371,8 +431,9 @@ class Catalog:
     def agent(self, name: str) -> AgentManifest:
         path = self.agent_path(name)
         if not path.is_file():
+            self._parsed.pop((path, AgentManifest, name), None)
             raise not_found("agent", name)
-        return _checked(path, AgentManifest, lambda m: m.name, located=name)
+        return self._cached(path, AgentManifest, lambda m: m.name, located=name)
 
     # --- graphs ----------------------------------------------------------------
 
@@ -392,8 +453,9 @@ class Catalog:
     def graph(self, name: str) -> GraphTopology:
         path = self.graph_path(name)
         if not path.is_file():
+            self._parsed.pop((path, GraphTopology, name), None)
             raise not_found("graph", name)
-        return _checked(path, GraphTopology, lambda g: g.metadata.name, located=name)
+        return self._cached(path, GraphTopology, lambda g: g.metadata.name, located=name)
 
     # --- groups ----------------------------------------------------------------
 
@@ -413,8 +475,9 @@ class Catalog:
     def group(self, name: str) -> GroupManifest:
         path = self.group_path(name)
         if not path.is_file():
+            self._parsed.pop((path, GroupManifest, name), None)
             raise not_found("group", name)
-        return _checked(path, GroupManifest, lambda g: g.metadata.name, located=name)
+        return self._cached(path, GroupManifest, lambda g: g.metadata.name, located=name)
 
     # --- modules ---------------------------------------------------------------
 
