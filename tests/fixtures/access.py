@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import time
 from pathlib import Path
 
 import yaml
@@ -13,6 +15,13 @@ STEWARD = "permission-agent"
 def write(path: Path, document: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+def age(root: Path, seconds: float = 60.0) -> None:
+    """선언 파일을 캐시 창 (`RECENT_WRITE_WINDOW_S`) 밖으로 — 방금 쓴 파일은 캐시되지 않는다."""
+    then = time.time_ns() - int(seconds * 1e9)
+    for path in root.rglob("*.yaml"):
+        os.utime(path, ns=(then, then), follow_symlinks=False)
 
 
 def agent(name: str, group: str | None = None) -> dict:
