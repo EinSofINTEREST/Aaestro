@@ -74,10 +74,10 @@ class RoutedClients(Mapping[str, "ControlClient"]):
             raise
 
     def __iter__(self) -> Iterator[str]:
-        return iter(dict.fromkeys(name for name, _ in self._launcher.launched))
+        return iter(dict.fromkeys(name for _, name, _ in self._launcher.launched))
 
     def __len__(self) -> int:
-        return len({name for name, _ in self._launcher.launched})
+        return len({name for _, name, _ in self._launcher.launched})
 
 
 @runtime_checkable

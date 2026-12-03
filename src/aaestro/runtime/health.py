@@ -63,6 +63,8 @@ class HealthMonitor:
     agent: str
     probe: HealthProbe
     lifecycle: AgentLifecycle
+    deployment_id: str = ""
+    """로그 필드 — 같은 에이전트를 여러 배포가 띄워도 어느 쪽의 확인인지 드러낸다 (#476)."""
     replica: int = 0
     """게이지 라벨 — 레플리카마다 시계열이 갈려 healthy 가 unhealthy 를 덮지 않는다."""
     interval_s: float = DEFAULT_INTERVAL_S
@@ -141,6 +143,7 @@ class HealthMonitor:
             self.consecutive_failures += 1
             log.warning(
                 "agent health check failed",
+                deployment_id=self.deployment_id,
                 agent=self.agent,
                 attempt=self.consecutive_failures,
                 max_attempts=self.unhealthy_threshold,

@@ -864,7 +864,7 @@ def test_host_limits_reach_the_deployment_managers_author_and_the_launcher(tmp_p
         _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
     with pytest.raises(AaestroError) as excinfo:
-        manager.launcher.admit(echo)
+        manager.launcher.admit(echo, deployment="dep-test")
     assert excinfo.value.code == ErrorCode.RT_006
 
 
@@ -878,7 +878,7 @@ def test_without_host_limits_nothing_is_checked_against_the_host(tmp_path, monke
     echo = AgentManifest.model_validate(
         _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
-    manager.launcher.admit(echo)
+    manager.launcher.admit(echo, deployment="dep-test")
 
 
 def test_host_limits_reach_the_served_author(tmp_path, monkeypatch):
@@ -914,7 +914,7 @@ def test_a_memory_only_host_limit_reaches_the_author_and_the_launcher(tmp_path, 
         _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     )
     with pytest.raises(AaestroError) as excinfo:
-        manager.launcher.admit(echo)
+        manager.launcher.admit(echo, deployment="dep-test")
     assert excinfo.value.code == ErrorCode.RT_006
 
 

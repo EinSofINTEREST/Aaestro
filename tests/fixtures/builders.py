@@ -5,11 +5,15 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
 from aaestro.core.agent import TaskConfig, TaskRequest, TraceContext
 from aaestro.core.manifest import AgentManifest
+
+TEST_DEPLOYMENT = "dep-000000000000"
+"""단위 테스트가 launcher · spec 에 쓰는 배포 id — 형식은 실제 id (`dep-` + 12 hex) 와 같다."""
 
 
 def _merge_mapping(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
@@ -73,3 +77,39 @@ def async_render(render: Callable[[TaskRequest], str]) -> Callable[[TaskRequest]
         return render(task)
 
     return rendered
+
+
+def is_container(name: str, agent: str, replica: int = 0) -> bool:
+    """`name` 이 어느 배포의 그 에이전트 레플리카 컨테이너 이름인가 — 배포 id 는 매번 새로 난다."""
+    return (
+        re.fullmatch(rf"aaestro-dep-[0-9a-f]{{12}}-{re.escape(agent)}-{replica}", name) is not None
+    )
+
+
+def created_name(docker: Any, agent: str, replica: int = 0) -> str:
+    """fake docker 가 가장 나중에 만든 그 레플리카의 컨테이너 이름."""
+    return next(
+        c["name"] for c in reversed(docker.created) if is_container(c["name"], agent, replica)
+    )
+
+
+def launched_key(launcher: Any, agent: str, replica: int = 0) -> tuple[str, str, int]:
+    """launcher 가 쥔 그 레플리카의 키 — 배포 id 를 모르는 테스트가 찾는다 (하나여야 한다)."""
+    (found,) = [k for k in launcher.launched if k[1:] == (agent, replica)]
+    return found
+
+
+def has_launched(launcher: Any, agent: str, replica: int = 0) -> bool:
+    """launcher 가 어느 배포의 그 레플리카든 쥐는가."""
+    return any(k[1:] == (agent, replica) for k in launcher.launched)
+
+
+def port_of(ports: Any, agent: str, replica: int = 0) -> int | None:
+    """어느 배포든 그 레플리카가 쥔 포트 (배포가 하나뿐인 테스트용)."""
+    found = [p for k, p in ports.assigned.items() if k.split("/", 1)[1] == f"{agent}/{replica}"]
+    return found[0] if found else None
+
+
+def launched_names(launcher: Any) -> list[tuple[str, int]]:
+    """launcher 가 쥔 (에이전트, 레플리카) 목록 — 배포는 떼고 정렬."""
+    return sorted(k[1:] for k in launcher.launched)

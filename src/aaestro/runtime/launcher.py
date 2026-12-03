@@ -82,6 +82,8 @@ class LaunchedAgent:
     """
 
     agent: str
+    deployment: str
+    """이 레플리카를 세운 배포 — 키 · 컨테이너 이름 · 토큰 · 포트가 모두 이것으로 갈린다 (#476)."""
     handle: ContainerHandle
     client: ControlClient
     lifecycle: AgentLifecycle = field(default_factory=lambda: AgentLifecycle(agent=""))
@@ -115,6 +117,7 @@ class _Orphan:
     """
 
     handle: ContainerHandle
+    deployment: str
     replica: int
     manifests: tuple[AgentManifest, ...]
     a2a_port: int | None = None
@@ -198,31 +201,38 @@ class AgentLauncher:
     """기동 시 재검증의 호스트 CPU 한도 — None 이면 보지 않는다 (배포 검증과 같은 기본값)."""
     host_memory_bytes: int | None = None
     """기동 시 재검증의 호스트 메모리 한도 — None 이면 보지 않는다."""
-    launched: dict[tuple[str, int], LaunchedAgent] = field(default_factory=dict)
-    """기동된 레플리카 — 키는 **(에이전트, replica)** 다.
+    launched: dict[tuple[str, str, int], LaunchedAgent] = field(default_factory=dict)
+    """기동된 레플리카 — 키는 **(배포, 에이전트, replica)** 다.
 
     이름만으로 잡으면 두 번째 레플리카가 첫 핸들을 덮어 컨테이너를 미아로
-    만든다. 01 Scalability 는 동일 manifest 의 N replica 기동을 규정한다.
+    만든다. 01 Scalability 는 동일 manifest 의 N replica 기동을 규정한다. 같은 에이전트를
+    둘 이상의 배포가 띄울 수 있어 배포가 키에 든다 (#476).
     """
-    sidecars_held: dict[str, ResourceTotals] = field(default_factory=dict)
+    sidecars_held: dict[tuple[str, str], ResourceTotals] = field(default_factory=dict)
     """재부착 때 읽은 에이전트별 사이드카 몫 (서버마다 선언과 실제 한도 중 큰 쪽의 합, #649).
-    사이드카는 레플리카가 아니라 에이전트에 붙고 레플리카 교체 (`_replace`) 로 다시 서지 않는다 —
-    그래서 레플리카 수명과 떼어 두고, 그 에이전트의 레플리카가 모두 정지로 사라질 때 지운다."""
-    _admitted: dict[tuple[str, int], AgentManifest] = field(default_factory=dict, init=False)
+    사이드카는 레플리카가 아니라 (배포, 에이전트) 에 붙고 레플리카 교체 (`_replace`) 로 다시 서지
+    않는다 — 그래서 레플리카 수명과 떼어 두고, 그 (배포, 에이전트) 의 레플리카가 모두 정지로
+    사라질 때 지운다."""
+    _admitted: dict[tuple[str, str, int], AgentManifest] = field(default_factory=dict, init=False)
     """quota 를 통과했지만 아직 `launched` 에 오르지 않은 기동 — 동시 기동이 서로를 세게 한다."""
-    _settling: dict[asyncio.Future[Any], list[AgentManifest]] = field(
+    _settling: dict[asyncio.Future[Any], tuple[str, list[AgentManifest]]] = field(
         default_factory=dict, init=False
     )
-    """취소된 기동 중 엔진이 정리를 넘겨받은 것 (정리 태스크 → 선언) — 그 컨테이너가 아직 생기거나
-    남아 있을 수 있어 정리가 끝날 때까지 quota 에 센다 (#648). 태스크는 엔진이 쥔다."""
+    """취소된 기동 중 엔진이 정리를 넘겨받은 것 (정리 태스크 → (배포, 선언)) — 그 컨테이너가
+    아직 생기거나 남아 있을 수 있어 정리가 끝날 때까지 quota 에 센다 (#648). 태스크는 엔진이
+    쥔다."""
     _orphans: dict[str, _Orphan] = field(default_factory=dict, init=False)
     """취소 · 실패한 기동이 지우지 못한 컨테이너 (container_id → 자리) — 엔진에게서 넘겨받아
     quota 에 세고, 그 에이전트의 다음 정지 · 그 레플리카의 다음 기동이 다시 지운다 (#654)."""
-    _cursors: dict[str, int] = field(default_factory=dict, init=False)
-    _starting: dict[str, int] = field(default_factory=dict, init=False)
-    _forget_deferred: set[str] = field(default_factory=set, init=False)
-    _monitors: dict[tuple[str, int], asyncio.Task[None]] = field(default_factory=dict, init=False)
-    _restarts: dict[tuple[str, int], asyncio.Task[None]] = field(default_factory=dict, init=False)
+    _cursors: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
+    _starting: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
+    _forget_deferred: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _monitors: dict[tuple[str, str, int], asyncio.Task[None]] = field(
+        default_factory=dict, init=False
+    )
+    _restarts: dict[tuple[str, str, int], asyncio.Task[None]] = field(
+        default_factory=dict, init=False
+    )
     restart_sleep: Callable[[float], Awaitable[None]] | None = None
     """backoff 대기 — 06 은 테스트가 실제로 자는 것을 금지한다."""
 
@@ -238,7 +248,7 @@ class AgentLauncher:
         mounts: Sequence[Mapping[str, Any]] = (),
         image: str | None = None,
         networks: Sequence[str] = (),
-        deployment: str | None = None,
+        deployment: str,
     ) -> LaunchedAgent:
         """Start one agent with its token injected and wired.
 
@@ -258,8 +268,9 @@ class AgentLauncher:
                 다시 세운다 — 빠뜨리면 재시작한 컨테이너만 base 이미지로 돈다.
             networks: 더 붙을 네트워크 — 이그레스 프록시 없는 배포의 사이드카 네트워크 (#304).
                 재시작에도 같은 것을 다시 건다.
-            deployment: 이 컨테이너를 세우는 배포의 id — 라벨로 실려 재부착이 남은 컨테이너의
-                주인을 가른다 (#676). 재시작에도 같은 것을 다시 건다.
+            deployment: 이 컨테이너를 세우는 배포의 id — 이름 · 토큰 · 포트의 키이고 라벨로 실려
+                재부착이 남은 컨테이너의 주인을 가른다 (#476 · #676). 재시작에도 같은 것을 다시
+                건다.
             lifecycle: 이어붙일 상태. **재시작은 반드시 넘겨야 한다** — 새로
                 만들면 `RestartPolicy` 의 창(window)이 리셋되어 crash-loop
                 상한(02 Rule 6)이 영원히 걸리지 않는다.
@@ -268,12 +279,13 @@ class AgentLauncher:
             The launched agent — its client already carries the token.
 
         Raises:
-            AaestroError: RUNTIME/``RT_010`` if this replica is already launched —
-                호출자가 겹치는 배포를 해체하면 되는 상태 충돌입니다 (HTTP 409).
+            AaestroError: RUNTIME/``RT_010`` if this replica is already launched **in this
+                deployment** — 다른 배포의 같은 레플리카는 별개입니다 (HTTP 409).
             AaestroError: RUNTIME/``RT_006`` if this replica would push its group
                 or the host past the quota — 컨테이너를 만들기 전에 거부합니다.
         """
         agent = manifest.name
+        slot = (deployment, agent)
         # 재시작 교체는 lifecycle 을 넘긴다 — 실패하면 `_replace` 가 원래 레플리카를 같은 포트로
         # 되돌리므로 그 포트는 이 기동이 놓을 것이 아니다 (#676)
         replacing = lifecycle is not None
@@ -284,13 +296,18 @@ class AgentLauncher:
         cleared = [
             o.a2a_port
             for o in self._orphans.values()
-            if o.handle.agent == agent and o.replica == replica and o.a2a_port is not None
+            if (o.deployment, o.handle.agent, o.replica) == (deployment, agent, replica)
+            and o.a2a_port is not None
         ]
-        await self._remove_orphans(agent, replica=replica, release_ports=False)
+        await self._remove_orphans(deployment, agent, replica=replica, release_ports=False)
         # 같은 **레플리카**를 두 번 띄우면 첫 핸들을 덮어 컨테이너가 미아가 된다.
         # 다른 레플리카는 별개의 컨테이너이므로 허용한다 (01 Scalability)
         # 기동 중인 같은 레플리카도 — 덮어쓰면 첫 기동의 quota 예약이 사라진다
-        if (agent, replica) in self.launched or (agent, replica) in self._admitted:
+        if (deployment, agent, replica) in self.launched or (
+            deployment,
+            agent,
+            replica,
+        ) in self._admitted:
             raise AaestroError(
                 category=ErrorCategory.RUNTIME,
                 code=ErrorCode.RT_010,
@@ -301,18 +318,18 @@ class AgentLauncher:
 
         # 기동 중인 레플리카는 아직 목록에 없다 — 이 사이의 늦은 정지가 이미 주입한 토큰을
         # 버리지 못하게 센다 (#623)
-        self._starting[agent] = self._starting.get(agent, 0) + 1
+        self._starting[slot] = self._starting.get(slot, 0) + 1
         started = False
         try:
             # 검사와 등록 사이에 await 가 없어야 동시 기동이 둘 다 통과하지 못한다
-            self.admit(manifest, replica=replica)
-            self._admitted[agent, replica] = manifest
+            self.admit(manifest, deployment=deployment, replica=replica)
+            self._admitted[deployment, agent, replica] = manifest
             self._prime_restart_counter(agent)
 
             # 03 Rule 2 — 포트는 runtime 이 준다. 호출자가 명시하면 그것을 존중하고,
             # 아니면 범위에서 할당한다. A2A 가 꺼진 에이전트는 범위를 소비하지 않는다
             if a2a_port is None and self.ports is not None and manifest.spec.a2a.enabled:
-                a2a_port = self.ports.allocate(agent, replica=replica)
+                a2a_port = self.ports.allocate(deployment, agent, replica=replica)
 
             # 그룹 선언은 컨테이너가 못 본다 — 읽는 쪽이 바이트 값만 넘긴다. 재시작이 이 start 를
             # 다시 지나므로 지금의 선언을 따른다
@@ -320,7 +337,9 @@ class AgentLauncher:
             spec = build_container_spec(
                 manifest,
                 env={
-                    **_with_memory(authenticated_env(self.issuer, agent, secrets), memory),
+                    **_with_memory(
+                        authenticated_env(self.issuer, deployment, agent, secrets), memory
+                    ),
                     **({ARTIFACT_QUOTA_ENV: quotas} if quotas else {}),
                 },
                 replica=replica,
@@ -347,11 +366,12 @@ class AgentLauncher:
                 # 05 Retry Layering — runtime 이 재시도 주체다 (읽기만)
                 retry=NETWORK_RETRY,
                 # 컨테이너에 주입한 것과 같은 토큰 — 발급자가 하나이므로 일치한다
-                token=self.issuer.issue(agent),
+                token=self.issuer.issue(deployment, agent),
             )
 
             launched = LaunchedAgent(
                 agent=agent,
+                deployment=deployment,
                 handle=handle,
                 client=client,
                 replica=replica,
@@ -367,12 +387,13 @@ class AgentLauncher:
                 },
                 a2a_port=a2a_port,
             )
-            self.launched[agent, replica] = launched
+            self.launched[deployment, agent, replica] = launched
             # 등록된 레플리카가 토큰을 쓴다 — 정지가 미뤄 둔 해제는 이제 무효다
-            self._forget_deferred.discard(agent)
+            self._forget_deferred.discard(slot)
             self._watch(launched)
             log.info(
                 "agent launched",
+                deployment_id=deployment,
                 agent=agent,
                 container_id=handle.short_id,
                 image=handle.image,
@@ -381,24 +402,24 @@ class AgentLauncher:
             started = True
             return launched
         finally:
-            reserved = self._admitted.pop((agent, replica), None)
+            reserved = self._admitted.pop((deployment, agent, replica), None)
             if reserved is not None and not started:
-                self._settle(reserved, replica=replica)
+                self._settle(reserved, deployment=deployment, replica=replica)
             if not started and not replacing:
                 for port in cleared:
-                    self.release_if_unowned(agent, replica, port)
-            self._starting[agent] -= 1
-            if not self._starting[agent]:
-                del self._starting[agent]
+                    self.release_if_unowned(deployment, agent, replica, port)
+            self._starting[slot] -= 1
+            if not self._starting[slot]:
+                del self._starting[slot]
                 # 정지가 미뤄 둔 토큰 해제 — 기동이 실패 · 취소돼 남은 레플리카가 없으면
                 # 여기서 끝낸다. 재시작 교체의 실패는 정지가 미룬 것이 아니므로 토큰을
                 # 지키고 원래 레플리카가 되돌아온다
-                if agent in self._forget_deferred:
-                    self._forget_deferred.discard(agent)
-                    if not self.replicas_of(agent):
-                        self._forget(agent)
+                if slot in self._forget_deferred:
+                    self._forget_deferred.discard(slot)
+                    if not self.replicas_of(agent, deployment=deployment):
+                        self._forget(deployment, agent)
 
-    def _settle(self, manifest: AgentManifest, *, replica: int) -> None:
+    def _settle(self, manifest: AgentManifest, *, deployment: str, replica: int) -> None:
         """실패 · 취소된 기동의 정리가 엔진에 넘어갔으면 끝날 때까지 quota 자리를 옮겨 쥔다.
 
         이름의 정리 **전부** 를 쥔다 — 같은 레플리카가 차례로 취소되면 여럿이다. 하나가 끝나면
@@ -407,29 +428,35 @@ class AgentLauncher:
         계산은 하지 않는다.
         """
 
-        name = container_name(manifest.name, replica)
+        name = container_name(deployment, manifest.name, replica)
 
         def settled(done: asyncio.Future[Any]) -> None:
-            helds = self._settling.pop(done, [])
+            helds = self._settling.pop(done, (deployment, []))[1]
             # 정리가 제거에 실패했으면 그 컨테이너를 이 자리의 선언으로 넘겨받는다 (#654)
-            self._own_orphans(name, replica=replica, manifests=helds)
+            self._own_orphans(name, deployment=deployment, replica=replica, manifests=helds)
             for held in helds:
-                self._settle(held, replica=replica)
+                self._settle(held, deployment=deployment, replica=replica)
             # 정리가 끝났다 — 그동안 남겨 둔 포트를 이제 쥔 것이 없으면 놓는다 (#686)
-            port = None if self.ports is None else self.ports.held(manifest.name, replica=replica)
+            port = (
+                None
+                if self.ports is None
+                else self.ports.held(deployment, manifest.name, replica=replica)
+            )
             if port is not None:
-                self.release_if_unowned(manifest.name, replica, port)
+                self.release_if_unowned(deployment, manifest.name, replica, port)
 
         # 그 자리에서 끝난 정리의 제거 실패 — 엔진이 넘겨준다 (#654)
-        self._own_orphans(name, replica=replica, manifests=[manifest])
+        self._own_orphans(name, deployment=deployment, replica=replica, manifests=[manifest])
         for cleanup in self.engine.pending_cleanups(name):
             if cleanup not in self._settling:
-                self._settling[cleanup] = []
+                self._settling[cleanup] = (deployment, [])
                 cleanup.add_done_callback(settled)
-            if manifest not in self._settling[cleanup]:
-                self._settling[cleanup].append(manifest)
+            if manifest not in self._settling[cleanup][1]:
+                self._settling[cleanup][1].append(manifest)
 
-    def _own_orphans(self, name: str, *, replica: int, manifests: Sequence[AgentManifest]) -> None:
+    def _own_orphans(
+        self, name: str, *, deployment: str, replica: int, manifests: Sequence[AgentManifest]
+    ) -> None:
         """엔진이 지우지 못한 이 이름의 컨테이너를 넘겨받는다 — 소유자는 launcher 하나다 (#654).
 
         엔진은 그 컨테이너를 만든 기동의 선언을 모른다 — 정리 완료 콜백보다 다른 기동의 실패
@@ -438,28 +465,39 @@ class AgentLauncher:
         """
         for handle in self.engine.take_orphans(name):
             settling = [
-                h for helds in self._settling.values() for h in helds if h.name == handle.agent
+                h
+                for dep, helds in self._settling.values()
+                for h in helds
+                if dep == deployment and h.name == handle.agent
             ]
             log.warning(
                 "agent start left a container behind; kept for a retry",
+                deployment_id=deployment,
                 agent=handle.agent,
                 container_id=handle.short_id,
                 image=handle.image,
             )
-            port = None if self.ports is None else self.ports.held(handle.agent, replica=replica)
+            port = (
+                None
+                if self.ports is None
+                else self.ports.held(deployment, handle.agent, replica=replica)
+            )
             self._orphans[handle.container_id] = _Orphan(
-                handle, replica, (*manifests, *settling), port
+                handle, deployment, replica, (*manifests, *settling), port
             )
 
     async def _remove_orphans(
-        self, agent: str, *, replica: int | None, release_ports: bool = True
+        self, deployment: str, agent: str, *, replica: int | None, release_ports: bool = True
     ) -> None:
         """넘겨받은 컨테이너를 다시 지운다 — 지워지면 quota 자리를 푼다 (#654).
 
         실패하면 그대로 남아 다음 정지 · 기동이 또 지운다. 이미 없는 컨테이너는 제거 성공이다.
         """
         for container_id, orphan in list(self._orphans.items()):
-            if orphan.handle.agent != agent or replica not in (None, orphan.replica):
+            if (orphan.deployment, orphan.handle.agent) != (deployment, agent) or replica not in (
+                None,
+                orphan.replica,
+            ):
                 continue
 
             def removed(container_id: str = container_id) -> None:
@@ -473,6 +511,7 @@ class AgentLauncher:
         self,
         handle: ContainerHandle,
         *,
+        deployment: str,
         replica: int,
         manifest: AgentManifest,
         a2a_port: int | None = None,
@@ -489,11 +528,14 @@ class AgentLauncher:
         held = await self._held_by(handle.container_id, handle.agent, handle.image)
         log.warning(
             "agent container left by an interrupted deployment; kept for removal",
+            deployment_id=deployment,
             agent=handle.agent,
             container_id=handle.short_id,
             image=handle.image,
         )
-        self._orphans[handle.container_id] = _Orphan(handle, replica, (manifest,), a2a_port, held)
+        self._orphans[handle.container_id] = _Orphan(
+            handle, deployment, replica, (manifest,), a2a_port, held
+        )
 
     def orphan_removed(self, container_id: str, *, release_port: bool = True) -> None:
         """넘겨받은 컨테이너가 지워졌다 — 자리를 풀고 재부착이 예약한 포트를 놓는다.
@@ -503,29 +545,35 @@ class AgentLauncher:
         """
         orphan = self._orphans.pop(container_id, None)
         if orphan is not None and orphan.a2a_port is not None and release_port:
-            self.release_if_unowned(orphan.handle.agent, orphan.replica, orphan.a2a_port)
+            self.release_if_unowned(
+                orphan.deployment, orphan.handle.agent, orphan.replica, orphan.a2a_port
+            )
 
-    def release_if_unowned(self, agent: str, replica: int, port: int) -> None:
+    def release_if_unowned(self, deployment: str, agent: str, replica: int, port: int) -> None:
         """Release a replica's A2A port unless something still holds that slot.
 
         그 자리를 쥔 레플리카 · 기동 · 넘겨받은 컨테이너 · 엔진이 아직 정리 중인 기동이 없을 때만
         포트를 놓는다 (#676). 정리 중인 기동은 제거에 실패하면 그 포트를 쥔 채 남으므로, 정리가
         끝날 때 (`_settle`) 다시 본다 (#686).
         """
-        key = (agent, replica)
+        key = (deployment, agent, replica)
         if self.ports is None or key in self.launched or key in self._admitted:
             return
-        if self.engine.pending_cleanups(container_name(agent, replica)):
+        if self.engine.pending_cleanups(container_name(deployment, agent, replica)):
             return
-        if any((o.handle.agent, o.replica) == key for o in self._orphans.values()):
+        if any((o.deployment, o.handle.agent, o.replica) == key for o in self._orphans.values()):
             return
-        self.ports.release(agent, replica=replica, port=port)
+        self.ports.release(deployment, agent, replica=replica, port=port)
 
-    def orphans_of(self, agent: str) -> list[ContainerHandle]:
-        """이 에이전트의 넘겨받은 컨테이너 중 아직 지워지지 않은 것."""
-        return [o.handle for o in self._orphans.values() if o.handle.agent == agent]
+    def orphans_of(self, agent: str, *, deployment: str) -> list[ContainerHandle]:
+        """이 배포의 이 에이전트의 넘겨받은 컨테이너 중 아직 지워지지 않은 것."""
+        return [
+            o.handle
+            for o in self._orphans.values()
+            if (o.deployment, o.handle.agent) == (deployment, agent)
+        ]
 
-    def admit(self, manifest: AgentManifest, *, replica: int = 0) -> None:
+    def admit(self, manifest: AgentManifest, *, deployment: str, replica: int = 0) -> None:
         """Check that one more replica fits the group and host quota.
 
         이 레플리카를 더해도 그룹 · 호스트 quota 안인지 — 떠 있는 컨테이너 기준으로 센다.
@@ -544,8 +592,8 @@ class AgentLauncher:
             AaestroError: RUNTIME/``RT_006`` if the group or host quota would be exceeded.
         """
         group = None if self.groups is None else self.groups(manifest.group)
-        live: dict[tuple[str, int], AgentManifest] = dict(self._admitted)
-        excess: dict[str, ResourceTotals] = {}
+        live: dict[tuple[str, str, int], AgentManifest] = dict(self._admitted)
+        excess: dict[tuple[str, str], ResourceTotals] = {}
         for key, launched in self.launched.items():
             held = launched.restart_args.get("manifest")
             # shortcut: restart_args 없이 adopt 한 레플리카는 셀 수 없다 — 배포 경로는 늘 싣는다
@@ -553,43 +601,45 @@ class AgentLauncher:
                 continue
             live.setdefault(key, held)
             if launched.held is not None:
-                excess[key[0]] = excess.get(key[0], ResourceTotals()).plus(
+                excess[key[:2]] = excess.get(key[:2], ResourceTotals()).plus(
                     _excess(launched.held, held)
                 )
-        live[manifest.name, replica] = manifest
+        live[deployment, manifest.name, replica] = manifest
 
-        # 자리 (slot) 마다 그 자리일 수 있는 선언들 — 떠 있는 자리는 하나, 정리 중인 자리는 여럿
-        slots: dict[str, list[list[AgentManifest]]] = {}
-        for (name, _), held in live.items():
-            slots.setdefault(name, []).append([held])
-        for helds in self._settling.values():
-            slots.setdefault(helds[0].name, []).append(helds)
+        # 자리 (slot) 마다 그 자리일 수 있는 선언들 — 떠 있는 자리는 하나, 정리 중인 자리는 여럿.
+        # 에이전트 몫 · 사이드카 몫의 단위는 (배포, 에이전트) 다 — 같은 에이전트를 둘 이상의 배포가
+        # 띄우면 배포마다 실제 자원으로 센다 (#476)
+        slots: dict[tuple[str, str], list[list[AgentManifest]]] = {}
+        for (dep, name, _), held in live.items():
+            slots.setdefault((dep, name), []).append([held])
+        for dep, helds in self._settling.values():
+            slots.setdefault((dep, helds[0].name), []).append(helds)
         for orphan in self._orphans.values():
-            slots.setdefault(orphan.handle.agent, []).append(list(orphan.manifests))
+            owner = (orphan.deployment, orphan.handle.agent)
+            slots.setdefault(owner, []).append(list(orphan.manifests))
             if orphan.held is not None:
-                name = orphan.handle.agent
-                excess[name] = excess.get(name, ResourceTotals()).plus(
+                excess[owner] = excess.get(owner, ResourceTotals()).plus(
                     _excess(orphan.held, orphan.manifests[0])
                 )
 
         host = ResourceTotals()
         members = ResourceTotals()
-        for name, owned in slots.items():
+        for owner, owned in slots.items():
             # 자리마다 선언이 다를 수 있다 (취소된 재기동) — 에이전트 몫과 사이드카 몫을 따로,
             # 성분별 최댓값으로 세어 과소 계산하지 않는다. 사이드카는 에이전트당 한 번이다 (#648)
             helds = [held for slot in owned for held in slot]
             each = [held.spec.runtime.resources for held in helds]
             # 사이드카 몫은 직접 센다 — 합계에서 빼면 부동소수 오차로 딱 맞는 quota 를 넘긴다
             sidecars = [sidecar_demand(held) for held in helds]
-            if name in self.sidecars_held:
-                sidecars.append(self.sidecars_held[name])
+            if owner in self.sidecars_held:
+                sidecars.append(self.sidecars_held[owner])
             demand = ResourceTotals(
                 cpu_cores=max(r.cpu_cores for r in each) * len(owned)
                 + max(s.cpu_cores for s in sidecars),
                 memory_bytes=max(r.memory_bytes for r in each) * len(owned)
                 + max(s.memory_bytes for s in sidecars),
                 agents=len(owned),
-            ).plus(excess.get(name, ResourceTotals()))
+            ).plus(excess.get(owner, ResourceTotals()))
             host = host.plus(demand)
             if group is not None and any(held.group == group.name for held in helds):
                 members = members.plus(demand)
@@ -602,6 +652,7 @@ class AgentLauncher:
         except AaestroError as err:
             log.error(
                 "agent launch refused by quota",
+                deployment_id=deployment,
                 agent=manifest.name,
                 replica=replica,
                 error_code=err.code,
@@ -624,6 +675,7 @@ class AgentLauncher:
         from aaestro.runtime.health import HealthMonitor
 
         monitor = HealthMonitor(
+            deployment_id=launched.deployment,
             agent=launched.agent,
             probe=launched.client,
             lifecycle=launched.lifecycle,
@@ -636,7 +688,7 @@ class AgentLauncher:
             sleep=self.health_sleep,
             on_state=lambda state, healthy: self._promote(launched, state, healthy=healthy),
         )
-        self._monitors[launched.agent, launched.replica] = asyncio.create_task(
+        self._monitors[launched.deployment, launched.agent, launched.replica] = asyncio.create_task(
             self._poll(launched, monitor)
         )
 
@@ -655,6 +707,7 @@ class AgentLauncher:
         except Exception as err:
             log.error(
                 "agent health loop stopped",
+                deployment_id=launched.deployment,
                 agent=launched.agent,
                 container_id=launched.handle.short_id,
                 exc_info=err,
@@ -666,7 +719,7 @@ class AgentLauncher:
         재시작을 **한 번만** 건다: 감시 루프는 계속 돌아 Unhealthy 를 반복해서
         보고하므로, 진행 중인 재시작이 있으면 겹쳐 걸지 않는다.
         """
-        key = (launched.agent, launched.replica)
+        key = (launched.deployment, launched.agent, launched.replica)
         running = self._restarts.get(key)
         if running is not None and not running.done():
             return
@@ -693,6 +746,7 @@ class AgentLauncher:
         Control API 재시도와 곱해지면 한 번의 장애가 여러 겹으로 늘어난다.
         """
         agent = launched.agent
+        key = (launched.deployment, agent, launched.replica)
         delay = self._plan_restart(launched)
         if delay is None:
             # 포기한 레플리카를 계속 두드리지 않는다 — 실패한 교체 뒤에는 감시가 이미 없다
@@ -708,6 +762,7 @@ class AgentLauncher:
                 launched.lifecycle.restart_policy.withdraw_restart()
                 log.info(
                     "agent recovered before restart",
+                    deployment_id=launched.deployment,
                     agent=agent,
                     container_id=launched.handle.short_id,
                     image=launched.handle.image,
@@ -731,6 +786,7 @@ class AgentLauncher:
                 # 05 Retry Rule 4 — delay_ms 는 **다음** 시도 전의 대기다
                 log.warning(
                     "agent restart failed; retrying",
+                    deployment_id=launched.deployment,
                     agent=agent,
                     container_id=launched.handle.short_id,
                     image=launched.handle.image,
@@ -743,9 +799,10 @@ class AgentLauncher:
                 attempt += 1
                 continue
 
-            revived = self.launched[agent, launched.replica]
+            revived = self.launched[key]
             log.info(
                 "agent restarted",
+                deployment_id=launched.deployment,
                 agent=agent,
                 container_id=revived.handle.short_id,
                 image=revived.handle.image,
@@ -768,6 +825,7 @@ class AgentLauncher:
             # RT_008 — 상한 초과. lifecycle 이 이미 Failed 로 옮겼다
             log.error(
                 "agent restart limit exceeded",
+                deployment_id=launched.deployment,
                 agent=launched.agent,
                 container_id=launched.handle.short_id,
                 image=launched.handle.image,
@@ -789,6 +847,7 @@ class AgentLauncher:
         launched.lifecycle.transition(AgentState.FAILED)
         log.error(
             "agent restart failed permanently",
+            deployment_id=launched.deployment,
             agent=launched.agent,
             container_id=launched.handle.short_id,
             image=launched.handle.image,
@@ -829,7 +888,7 @@ class AgentLauncher:
         `stop` 이 이 레플리카를 찾지 못해 재시도를 끊지 못하고, 배포를 읽는 쪽은 아무
         일도 없는 것으로 본다 (#482).
         """
-        agent, replica = launched.agent, launched.replica
+        deployment, agent, replica = launched.deployment, launched.agent, launched.replica
         await self._unwatch(launched)
         replaced = False
         try:
@@ -843,16 +902,18 @@ class AgentLauncher:
                 raise previous_not_removed(
                     agent, launched.handle.image, container_id=launched.handle.short_id
                 )
-            del self.launched[agent, replica]
+            del self.launched[deployment, agent, replica]
             # A2A 포트는 **놓지 않는다**: peer 들의 env 에 이 포트가 굳어 있다 (#243 배선).
             # 할당기의 예약은 그대로 두고 같은 번호를 명시해 넘기면 start 가 재할당하지 않는다
 
             args = dict(launched.restart_args)
+            args.pop("deployment", None)  # 재부착이 비워 올 수 있다 — 아래서 직접 넘긴다
             # **같은 lifecycle 을 이어붙인다**: 새로 만들면 재시작 횟수가 리셋되어
             # crash-loop 상한이 영원히 걸리지 않는다
             await self.start(
                 args.pop("manifest"),
                 replica=replica,
+                deployment=deployment,
                 lifecycle=launched.lifecycle,
                 a2a_port=launched.a2a_port,
                 **args,
@@ -861,7 +922,7 @@ class AgentLauncher:
         finally:
             # 실패와 취소 모두 — 취소된 교체도 정지가 이 레플리카를 정리해야 한다
             if not replaced:
-                self.launched.setdefault((agent, replica), launched)
+                self.launched.setdefault((deployment, agent, replica), launched)
                 # start 가 STARTING 으로 올린 뒤 넘어졌다 — 뜨는 중으로 보이면 안 된다
                 if launched.lifecycle.state is AgentState.STARTING:
                     launched.lifecycle.transition(AgentState.UNHEALTHY)
@@ -879,6 +940,7 @@ class AgentLauncher:
                 # 다른 분류를 OOM 으로 남기면 운영자가 메모리 상한을 잘못 올린다
                 log.debug(
                     "agent container exit classified",
+                    deployment_id=launched.deployment,
                     agent=launched.agent,
                     container_id=launched.handle.short_id,
                     image=launched.handle.image,
@@ -887,6 +949,7 @@ class AgentLauncher:
                 return
             log.warning(
                 "agent container was oom killed; restarting",
+                deployment_id=launched.deployment,
                 agent=launched.agent,
                 container_id=launched.handle.short_id,
                 image=launched.handle.image,
@@ -895,6 +958,7 @@ class AgentLauncher:
         except Exception as err:  # noqa: BLE001 — 분류 실패가 교체를 막지 않는다
             log.debug(
                 "agent container exit state not inspected",
+                deployment_id=launched.deployment,
                 agent=launched.agent,
                 container_id=launched.handle.short_id,
                 image=launched.handle.image,
@@ -921,7 +985,7 @@ class AgentLauncher:
             agent=agent, reason=reason
         ).inc()
 
-    async def _cancel_restarts(self, agent: str, *, replica: int | None) -> None:
+    async def _cancel_restarts(self, deployment: str, agent: str, *, replica: int | None) -> None:
         """이 에이전트(레플리카)의 재시작을 끊는다 — 정지한 자리에 다시 세우지 않도록.
 
         목록이 아니라 **재시작 키로** 찾는다: 교체는 기동을 기다리는 동안 레플리카를
@@ -931,12 +995,12 @@ class AgentLauncher:
         keys = [
             key
             for key in self._restarts
-            if key[0] == agent and (replica is None or key[1] == replica)
+            if key[:2] == (deployment, agent) and (replica is None or key[2] == replica)
         ]
         for key in keys:
             await self._cancel_restart(key)
 
-    async def _cancel_restart(self, key: tuple[str, int]) -> None:
+    async def _cancel_restart(self, key: tuple[str, str, int]) -> None:
         """재시작 태스크 하나를 끊고 끝날 때까지 기다린다.
 
         끝난 뒤에야 목록에서 뺀다 — 기다리다 바깥에서 취소되면 태스크는 아직 돌고 있으니
@@ -949,7 +1013,7 @@ class AgentLauncher:
 
     async def _unwatch(self, launched: LaunchedAgent) -> None:
         """이 레플리카의 health 루프를 멈춘다 — 정지한 컨테이너를 계속 두드리지 않는다."""
-        key = (launched.agent, launched.replica)
+        key = (launched.deployment, launched.agent, launched.replica)
         task = self._monitors.get(key)
         if task is not None:
             await cancel_and_wait(task)
@@ -975,6 +1039,7 @@ class AgentLauncher:
         self,
         agent: str,
         *,
+        deployment: str,
         replica: int,
         container_id: str,
         image: str,
@@ -1017,7 +1082,7 @@ class AgentLauncher:
             control_port=control_port,
             control_host=control_host,
         )
-        self.issuer.remember(agent, token)
+        self.issuer.remember(deployment, agent, token)
         self._prime_restart_counter(agent)
         client = ControlClient(handle.control_url, agent=agent, retry=NETWORK_RETRY, token=token)
         # Ready 는 **선언하지 않는다** — 살아 있다는 것과 태스크를 받을 수 있다는
@@ -1027,6 +1092,7 @@ class AgentLauncher:
         lifecycle.transition(AgentState.STARTING)
         launched = LaunchedAgent(
             agent=agent,
+            deployment=deployment,
             handle=handle,
             client=client,
             replica=replica,
@@ -1035,14 +1101,15 @@ class AgentLauncher:
             restart_args=dict(restart_args or {}),
             held=held,
         )
-        self.launched[agent, replica] = launched
+        self.launched[deployment, agent, replica] = launched
         if sidecars is not None:
-            self.sidecars_held[agent] = sidecars
+            self.sidecars_held[deployment, agent] = sidecars
         # 이미 Ready 였던 기록만 붙인다 — control plane 재시작이 떠 있던 에이전트에게 기동 유예를
         # 다시 주면, 그 사이의 고장이 임계만큼 늦게 드러난다 (#297 리뷰)
         self._watch(launched, ready_once=True)
         log.info(
             "agent adopted",
+            deployment_id=deployment,
             agent=agent,
             container_id=handle.short_id,
             image=image,
@@ -1115,11 +1182,24 @@ class AgentLauncher:
             )
         return total
 
-    def replicas_of(self, agent: str) -> list[LaunchedAgent]:
-        """이 에이전트의 기동된 레플리카 — replica 순서로."""
-        return [launched for (name, _), launched in sorted(self.launched.items()) if name == agent]
+    def replicas_of(self, agent: str, *, deployment: str | None = None) -> list[LaunchedAgent]:
+        """이 에이전트의 기동된 레플리카 — (배포, replica) 순서로.
 
-    def route(self, agent: str, *, key: str | None = None) -> ControlClient:
+        ``deployment`` 를 주면 그 배포의 것만.
+        """
+        return [
+            launched
+            for (dep, name, _), launched in sorted(self.launched.items())
+            if name == agent and deployment in (None, dep)
+        ]
+
+    def deployments_of(self, agent: str) -> list[str]:
+        """이 에이전트의 레플리카를 가진 배포들 — 이름만 아는 호출자가 배포를 가를 때 쓴다."""
+        return sorted({dep for (dep, name, _) in self.launched if name == agent})
+
+    def route(
+        self, agent: str, *, key: str | None = None, deployment: str | None = None
+    ) -> ControlClient:
         """Pick a replica's client — by ``key`` when given, otherwise round-robin.
 
         레플리카 간 round-robin 으로 클라이언트를 고릅니다 (01 Scalability). ``key`` (노드 task_id)
@@ -1133,12 +1213,19 @@ class AgentLauncher:
         상태가 갱신되므로(#213), 감시를 켜지 않았으면 기동된 전부를 후보로
         본다 — 아니면 감시 없는 조립이 통째로 라우팅 불가가 된다.
 
+        ``deployment`` 를 생략하면 그 에이전트를 가진 배포가 하나일 때만 그 배포로 간다 — 여럿이면
+        어느 쪽인지 호출자가 정해야 한다 (임시 규칙 — 선택자와 run 별 라우팅은 #476 4단계).
+
         Raises:
             AaestroError: RUNTIME/``RT_009`` if the agent has no launched replica.
+            AaestroError: RUNTIME/``RT_010`` if several deployments run the agent and none is named.
         """
+        deployment = self._single_deployment(agent, deployment)
         # 제거에 실패해 남은 레플리카 (STOPPED) 는 감시 여부와 무관하게 후보가 아니다 (#623)
         replicas = [
-            r for r in self.replicas_of(agent) if r.lifecycle.state is not AgentState.STOPPED
+            r
+            for r in self.replicas_of(agent, deployment=deployment)
+            if r.lifecycle.state is not AgentState.STOPPED
         ]
         if self.health_interval_s is not None:
             ready = [item for item in replicas if item.lifecycle.accepts_tasks]
@@ -1155,11 +1242,27 @@ class AgentLauncher:
             # shortcut: 고른 레플리카가 준비 상태를 잃으면 다른 레플리카로 간다 — 그 사이 겹친
             # 실행은 합쳐지지 않는다. 실패시키는 쪽이 필요해지면 후보를 거르기 전에 고른다
             return max(replicas, key=lambda r: _rendezvous(key, r.replica)).client
-        cursor = self._cursors.get(agent, 0)
-        self._cursors[agent] = cursor + 1
+        slot = (replicas[0].deployment, agent)
+        cursor = self._cursors.get(slot, 0)
+        self._cursors[slot] = cursor + 1
         return replicas[cursor % len(replicas)].client
 
-    async def stop(self, agent: str, *, replica: int | None = None) -> None:
+    def _single_deployment(self, agent: str, deployment: str | None) -> str | None:
+        """이름만 아는 호출자의 배포 — 하나면 그것, 없으면 None, 여럿이면 RT_010."""
+        if deployment is not None:
+            return deployment
+        found = self.deployments_of(agent)
+        if len(found) > 1:
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_010,
+                message="agent runs under several deployments — name one",
+                agent=agent,
+                details={"deployments": found},
+            )
+        return found[0] if found else None
+
+    async def stop(self, agent: str, *, deployment: str, replica: int | None = None) -> None:
         """Stop an agent's replicas and forget its token.
 
         에이전트를 정지하고 토큰을 버립니다 — 죽은 토큰을 들고 있지 않습니다.
@@ -1168,21 +1271,23 @@ class AgentLauncher:
 
         Args:
             agent: The agent to stop.
+            deployment: The deployment whose replicas to stop — 다른 배포의 같은 에이전트는
+                토큰 · 포트 · 컨테이너가 남는다 (#476).
             replica: One replica, or **every** replica when omitted — 02 의
                 drain 은 에이전트 단위이므로 전부가 기본이다. 목록에 없는 레플리카는
                 아무것도 멈추지 않는다 (멱등 — 이미 정리된 것을 다시 멈추는 되감기).
         """
         # 진행 중인 재시작을 먼저 끊는다 — 놔두면 방금 정지한 자리에 컨테이너를
         # 다시 세워 미아를 만든다. 끊긴 교체는 원래 레플리카를 목록에 되돌린다
-        await self._cancel_restarts(agent, replica=replica)
+        await self._cancel_restarts(deployment, agent, replica=replica)
         if replica is None:
-            targets = self.replicas_of(agent)
+            targets = self.replicas_of(agent, deployment=deployment)
         else:
             # 없는 레플리카는 멈출 것이 없다 — 전부로 떨어지면 되감기가 형제를 죽인다 (#493)
-            found = self.launched.get((agent, replica))
+            found = self.launched.get((deployment, agent, replica))
             targets = [] if found is None else [found]
         for launched in targets:
-            key = (agent, launched.replica)
+            key = (deployment, agent, launched.replica)
             launched = await self._quiesce(launched)
             # 02 Lifecycle 5 — 정지 전에 새 태스크 수락을 멈춘다.
             # STARTING 에서 바로 멈추는 경우도 있어 Draining 을 강요하지 않는다
@@ -1203,6 +1308,7 @@ class AgentLauncher:
                 # 지운다 (#623). 놓으면 미아가 되고 포트가 다른 레플리카에 재할당된다
                 log.warning(
                     "agent container not removed; replica kept for a retry",
+                    deployment_id=deployment,
                     agent=agent,
                     replica=launched.replica,
                     container_id=launched.handle.short_id,
@@ -1222,25 +1328,25 @@ class AgentLauncher:
             if launched.stopped and launched.a2a_port is not None:
                 # 끊긴 교체 기동을 엔진이 아직 정리 중이면 그 컨테이너가 포트를 쥘 수 있다 — 판정은
                 # 한 곳에서 하고, 정리가 끝날 때 다시 본다 (#686)
-                self.release_if_unowned(agent, launched.replica, launched.a2a_port)
+                self.release_if_unowned(deployment, agent, launched.replica, launched.a2a_port)
         # 끊긴 재시작의 교체 기동이 남긴 것까지 — 위의 재시작 취소 뒤라야 보인다 (#654)
-        await self._remove_orphans(agent, replica=replica)
+        await self._remove_orphans(deployment, agent, replica=replica)
 
-        # 토큰은 에이전트 단위다 — 레플리카가 남아 있거나 기동 중이면 아직 버리지 않는다
-        if not self.replicas_of(agent):
-            if self._starting.get(agent):
-                self._forget_deferred.add(agent)  # 끝나는 기동이 마저 판단한다
+        # 토큰은 (배포, 에이전트) 단위다 — 레플리카가 남아 있거나 기동 중이면 아직 버리지 않는다
+        if not self.replicas_of(agent, deployment=deployment):
+            if self._starting.get((deployment, agent)):
+                self._forget_deferred.add((deployment, agent))  # 끝나는 기동이 마저 판단한다
             else:
-                self._forget(agent)
+                self._forget(deployment, agent)
 
-    async def release(self, agent: str, *, replica: int) -> None:
+    async def release(self, agent: str, *, deployment: str, replica: int) -> None:
         """붙였던 레플리카를 Stopped 로 남긴다 — 감시 · 재시작 · 라우팅에서만 빼고 컨테이너는 둔다.
 
         재부착한 배포가 lost 가 되면 신원 없는 레플리카가 재시작 · 라우팅되지 않게 한다. 컨테이너는
         지우지 않으니 목록에 남겨 `admit` 이 계속 세고 (제거에 실패한 정지와 같은 표현, #623),
         운영자의 다음 `stop` 이 지운다. 토큰 · 사이드카 몫 · 포트도 그때까지 쥔다.
         """
-        key = (agent, replica)
+        key = (deployment, agent, replica)
         # 조회 **전에** 끊는다: 교체가 `start` 를 기다리는 동안은 레플리카가 목록에 없다. 끊으면
         # `_replace` 의 finally 가 원래 레플리카를 되돌려 놓는다 (`stop` 과 같은 순서)
         await self._cancel_restart(key)
@@ -1262,20 +1368,20 @@ class AgentLauncher:
         감시를 끄는 동안 이 레플리카의 감시가 새 재시작을 걸었을 수 있다. 그 재시작이 이미 교체를
         끝냈으면 목록의 것이 새 컨테이너다.
         """
-        key = (launched.agent, launched.replica)
+        key = (launched.deployment, launched.agent, launched.replica)
         await self._unwatch(launched)
         await self._cancel_restart(key)
         return self.launched.get(key, launched)
 
-    def _forget(self, agent: str) -> None:
-        """레플리카가 하나도 남지 않은 에이전트의 토큰 · 라우팅 커서 · 재부착 사이드카 몫을 버린다.
+    def _forget(self, deployment: str, agent: str) -> None:
+        """레플리카가 없는 (배포, 에이전트) 의 토큰 · 라우팅 커서 · 재부착 사이드카 몫을 버린다.
 
         몫도 토큰과 같은 때 버린다: 기동 중인 레플리카가 있으면 사이드카가 살아 있으니 그 기동이
         끝날 때까지 남긴다 (#649).
         """
-        self.issuer.forget(agent)
-        self._cursors.pop(agent, None)
-        self.sidecars_held.pop(agent, None)
+        self.issuer.forget(deployment, agent)
+        self._cursors.pop((deployment, agent), None)
+        self.sidecars_held.pop((deployment, agent), None)
 
     async def _drain(self, launched: LaunchedAgent) -> None:
         """02 Lifecycle 4 — 진행 중 태스크가 끝나길 기다린 뒤에 정지한다.
@@ -1290,6 +1396,7 @@ class AgentLauncher:
         except Exception as err:  # noqa: BLE001 — drain 은 최선의 시도다; 어떤 실패도 정지를 막지 않는다
             log.warning(
                 "agent drain did not complete; stopping anyway",
+                deployment_id=launched.deployment,
                 agent=launched.agent,
                 container_id=launched.handle.short_id,
                 image=launched.handle.image,
@@ -1303,25 +1410,29 @@ class AgentLauncher:
         failures: list[BaseException] = []
         # 교체는 기동을 기다리는 동안 레플리카를 목록에서 잠시 뺀다 — 목록만 보면 그 틈의
         # 에이전트를 놓쳐, 정지가 끝난 뒤 재시작이 컨테이너를 다시 세운다 (#482)
-        names = [name for name, _ in self.launched] + [name for name, _ in self._restarts]
-        names += [orphan.handle.agent for orphan in self._orphans.values()]
-        for agent in dict.fromkeys(names):
+        names = [(dep, name) for dep, name, _ in self.launched]
+        names += [(dep, name) for dep, name, _ in self._restarts]
+        names += [(orphan.deployment, orphan.handle.agent) for orphan in self._orphans.values()]
+        for deployment, agent in dict.fromkeys(names):
             try:
-                await self.stop(agent)
+                await self.stop(agent, deployment=deployment)
             except asyncio.CancelledError:
                 raise
             except Exception as err:
                 failures.append(err)
-                log.error("agent stop failed", agent=agent, exc_info=err)
+                log.error("agent stop failed", deployment_id=deployment, agent=agent, exc_info=err)
         # 취소된 기동이 넘긴 컨테이너 정리 — 종료가 끝까지 기다리거나 끊는다 (07 Async 5)
         await self.engine.settle_cleanups()
         # 기다리는 사이 정리가 제거에 실패해 넘어온 것까지 한 번 더 지운다 — 종료 뒤에는 지울 주체가
         # 없다. 또 실패한 것은 다음 기동의 재부착 몫이다 (#654)
-        for agent in dict.fromkeys(orphan.handle.agent for orphan in self._orphans.values()):
-            await self._remove_orphans(agent, replica=None)
+        for deployment, agent in dict.fromkeys(
+            (orphan.deployment, orphan.handle.agent) for orphan in self._orphans.values()
+        ):
+            await self._remove_orphans(deployment, agent, replica=None)
         for orphan in self._orphans.values():
             log.warning(
                 "agent container not removed at shutdown; container may remain",
+                deployment_id=orphan.deployment,
                 agent=orphan.handle.agent,
                 container_id=orphan.handle.short_id,
                 image=orphan.handle.image,
@@ -1335,19 +1446,24 @@ class AgentLauncher:
                 details={"agents": len(failures)},
             ) from failures[0]
 
-    def clients(self) -> dict[str, ControlClient]:
+    def clients(self, *, deployment: str | None = None) -> dict[str, ControlClient]:
         """에이전트별 대표 클라이언트 — **레플리카가 여럿이면 라우팅되지 않는다.**
 
         분산이 필요하면 `route` 를 쓴다: 이 매핑은 값이 고정이라 같은 레플리카만
-        계속 부른다.
+        계속 부른다. ``deployment`` 를 생략하면 같은 에이전트를 여러 배포가 띄울 때 앞선 배포의
+        것이 대표다.
         """
-        return {name: replicas[0].client for name, replicas in self._by_agent().items()}
+        return {
+            name: replicas[0].client
+            for name, replicas in self._by_agent(deployment=deployment).items()
+        }
 
-    def _by_agent(self) -> dict[str, list[LaunchedAgent]]:
-        """에이전트별 레플리카 목록."""
+    def _by_agent(self, *, deployment: str | None = None) -> dict[str, list[LaunchedAgent]]:
+        """에이전트별 레플리카 목록 — ``deployment`` 를 주면 그 배포의 것만."""
         grouped: dict[str, list[LaunchedAgent]] = {}
-        for (name, _), launched in sorted(self.launched.items()):
-            grouped.setdefault(name, []).append(launched)
+        for (dep, name, _), launched in sorted(self.launched.items()):
+            if deployment in (None, dep):
+                grouped.setdefault(name, []).append(launched)
         return grouped
 
 

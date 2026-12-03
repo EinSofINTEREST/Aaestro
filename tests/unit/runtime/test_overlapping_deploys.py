@@ -25,7 +25,7 @@ from aaestro.runtime.deployments import (
 )
 from aaestro.runtime.docker.engine import AGENT_LABEL, DockerEngine
 from aaestro.runtime.lifecycle import AgentState
-from aaestro.runtime.spec import container_name
+from tests.fixtures.builders import created_name, is_container, launched_key
 from tests.fixtures.waiting import until
 from tests.unit.runtime.test_deployments import (  # noqa: F401 — fixture
     SIDECAR,
@@ -156,7 +156,7 @@ async def test_a_failed_deploy_frees_its_agents_for_the_next_attempt(overlap, mo
     failures = iter([True])
 
     async def alpha_fails_once(self, spec):
-        if spec.name == "aaestro-alpha-0" and next(failures, False):
+        if is_container(spec.name, "alpha") and next(failures, False):
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
@@ -186,12 +186,12 @@ async def test_an_overlap_while_a_restart_waits_for_its_container_is_refused(ove
     manager, fake = overlap
     running_one = await manager.deploy("solo")
     sidecar, ports = fake.find(SIDECAR), ports_of(manager)
-    launched = manager.launcher.launched[("alpha", 0)]
+    launched = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     parked, gate = asyncio.Event(), asyncio.Event()
     original = DockerEngine.start
 
     async def slow_restart(self, spec):
-        if spec.name == "aaestro-alpha-0" and asyncio.current_task() is restart:
+        if is_container(spec.name, "alpha") and asyncio.current_task() is restart:
             parked.set()
             await gate.wait()
         return await original(self, spec)
@@ -217,12 +217,12 @@ async def test_an_overlap_after_a_failed_restart_is_refused(overlap, monkeypatch
     manager, fake = overlap
     running_one = await manager.deploy("solo")
     sidecar, ports = fake.find(SIDECAR), ports_of(manager)
-    launched = manager.launcher.launched[("alpha", 0)]
+    launched = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
     original = DockerEngine.start
     failures = iter([True])
 
     async def fails_once(self, spec):
-        if spec.name == "aaestro-alpha-0" and next(failures, False):
+        if is_container(spec.name, "alpha") and next(failures, False):
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
@@ -319,7 +319,7 @@ async def test_teardown_of_an_interrupted_deployment_removes_its_orphan_containe
     first = make(InMemoryDeploymentStore())
     # 컨테이너는 그 배포의 라벨을 단다 — 끊긴 기록도 같은 id 다 (#676)
     deployment_id = (await first.deploy("solo")).deployment_id
-    agent_container = fake.find(container_name("alpha", 0))
+    agent_container = fake.find(created_name(fake, "alpha"))
     assert agent_container is not None
     orphans = set(fake.labeled({AGENT_LABEL: "alpha"}))
     assert agent_container in orphans
@@ -349,7 +349,7 @@ async def test_teardown_of_a_lost_deployment_removes_containers_the_launcher_nev
     store = InMemoryDeploymentStore()
     first = make(store)
     record = await first.deploy("solo")
-    agent_container = fake.find(container_name("alpha", 0))
+    agent_container = fake.find(created_name(fake, "alpha"))
     assert agent_container is not None and fake.find(SIDECAR) is not None
     # 새 control plane 이 이 배포를 붙이지 못했다 — 컨테이너는 살아 있고 launcher 는 모른다
     store.upsert(DeploymentRecord(**{**record.__dict__, "status": DeploymentStatus.LOST}))
@@ -457,7 +457,7 @@ async def test_a_cancelled_deploy_frees_its_agents(overlap, monkeypatch):
     original = DockerEngine.start
 
     async def parks_alpha(self, spec):
-        if spec.name == "aaestro-alpha-0" and not gate.is_set():
+        if is_container(spec.name, "alpha") and not gate.is_set():
             entered.set()
             await gate.wait()
         return await original(self, spec)
@@ -611,7 +611,7 @@ async def test_two_control_planes_sharing_a_store_let_only_one_deploy_through(pl
     assert record.status == DeploymentStatus.READY
     rows = SqliteDeploymentStore(path).list()
     assert [(r.deployment_id, r.status) for r in rows] == [(record.deployment_id, "ready")]
-    assert [c["name"] for c in fake.created].count(container_name("alpha", 0)) == 1
+    assert [c["name"] for c in fake.created].count(created_name(fake, "alpha")) == 1
     assert [c["name"] for c in fake.created].count(SIDECAR) == 1
     await a.launcher.stop_all()
 

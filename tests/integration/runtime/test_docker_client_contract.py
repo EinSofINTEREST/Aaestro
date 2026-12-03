@@ -531,6 +531,7 @@ async def test_two_agents_declaring_the_same_volume_get_separate_volumes(client,
                 AgentManifest.model_validate(document),
                 env={"AAESTRO_EXECUTOR": "echo", "AAESTRO_AGENT_TOKEN": TOKEN},
                 network=NETWORK,
+                deployment="dep-000000000000",
             )
         )
     volumes = {f"aaestro-{spec.labels['aaestro.agent']}.work" for spec in specs}

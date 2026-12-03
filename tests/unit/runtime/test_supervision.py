@@ -22,6 +22,7 @@ from aaestro.observability.metrics import Metrics
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
+from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
 from tests.fixtures.waiting import spin, until
 
@@ -104,7 +105,7 @@ async def start_with(agents: AgentLauncher, results: list[HealthStatus]):
     `start()` 는 감시 태스크를 만든 뒤 await 하지 않으므로, 돌아온 직후가
     유일하게 안전한 지점이다. 기본 클라이언트를 두면 실제 HTTP 를 시도한다.
     """
-    launched = await agents.start(manifest())
+    launched = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
     probe = ScriptedHealth(results)
     launched.client.health = probe.health  # type: ignore[method-assign]
     launched.client.drain = probe.drain  # type: ignore[method-assign]
@@ -118,7 +119,7 @@ async def test_a_launched_agent_starts_out_starting():
     """02 Rule 2 — 기동만으로 Ready 가 아니다. health OK 가 있어야 한다."""
     agents = AgentLauncher(engine=DockerEngine(client=FakeDockerClient()))
 
-    launched = await agents.start(manifest())
+    launched = await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     assert launched.lifecycle.state is AgentState.STARTING
     assert not launched.lifecycle.accepts_tasks
@@ -213,7 +214,7 @@ async def test_stopping_a_ready_agent_drains_before_the_container_stops():
     launched.client.drain = drain  # type: ignore[method-assign]
     agents.engine.stop = stop  # type: ignore[method-assign]
 
-    await agents.stop(manifest().name)
+    await agents.stop(manifest().name, deployment=TEST_DEPLOYMENT)
 
     assert order == ["drain", "stop"]
     assert probe.drains == [7.0]
@@ -227,7 +228,7 @@ async def test_a_drain_that_times_out_still_stops_the_container():
         category=ErrorCategory.TIMEOUT, code=ErrorCode.TO_001, message="slow"
     )
 
-    await agents.stop(manifest().name)
+    await agents.stop(manifest().name, deployment=TEST_DEPLOYMENT)
 
     assert probe.drains, "drain was never requested"
     assert launched.lifecycle.state is AgentState.STOPPED
@@ -241,7 +242,7 @@ async def test_an_unexpected_drain_error_still_stops_the_container():
     await until(lambda: launched.lifecycle.state is AgentState.READY)
     probe.drain_error = ValueError("garbled drain response")
 
-    await agents.stop(manifest().name)
+    await agents.stop(manifest().name, deployment=TEST_DEPLOYMENT)
 
     assert launched.lifecycle.state is AgentState.STOPPED
     assert agents.launched == {}
@@ -255,7 +256,9 @@ async def test_a_restart_keeps_the_a2a_port_and_its_reservation():
     agents = launcher(StepSleep(0), ports=A2APortAllocator(port_range=(9100, 9105)))
     document = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
     document["spec"]["a2a"] = {"enabled": True}
-    launched = await agents.start(AgentManifest.model_validate(document))
+    launched = await agents.start(
+        AgentManifest.model_validate(document), deployment=TEST_DEPLOYMENT
+    )
     probe = ScriptedHealth([healthy()])
     launched.client.health = probe.health  # type: ignore[method-assign]
     launched.client.drain = probe.drain  # type: ignore[method-assign]
@@ -266,7 +269,7 @@ async def test_a_restart_keeps_the_a2a_port_and_its_reservation():
 
     await agents._replace(launched)  # noqa: SLF001 — 재시작 경로
 
-    replaced = agents.launched[(manifest().name, 0)]
+    replaced = agents.launched[(TEST_DEPLOYMENT, manifest().name, 0)]
     client = agents.engine.client
     assert replaced.a2a_port == port
     assert client.created[-1]["environment"][A2A_PORT_ENV] == str(port)
@@ -280,7 +283,7 @@ async def test_a_starting_agent_is_stopped_without_a_drain():
     launched, probe = await start_with(agents, [sick()])
     await until(lambda: probe.calls >= 1)
 
-    await agents.stop(manifest().name)
+    await agents.stop(manifest().name, deployment=TEST_DEPLOYMENT)
 
     assert probe.drains == []
     assert launched.lifecycle.state is AgentState.STOPPED
@@ -307,7 +310,7 @@ async def test_health_series_is_per_replica_and_removed_on_stop():
     metrics = Metrics(registry=CollectorRegistry())
     agents = launcher(StepSleep(0), metrics=metrics)
     for replica, result in ((0, healthy()), (1, unhealthy())):
-        launched = await agents.start(manifest(), replica=replica)
+        launched = await agents.start(manifest(), replica=replica, deployment=TEST_DEPLOYMENT)
         launched.client.health = ScriptedHealth([result] * 5).health  # type: ignore[method-assign]
     name, reg = "aaestro_agent_health", metrics.registry
 
@@ -317,7 +320,7 @@ async def test_health_series_is_per_replica_and_removed_on_stop():
 
     await until(lambda: value("0") == 1.0 and value("1") == 0.0)
 
-    await agents.stop("echo", replica=1)
+    await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
 
     text = generate_latest(metrics.registry).decode()
     assert 'aaestro_agent_health{agent="echo",replica="0"}' in text
@@ -333,7 +336,7 @@ async def test_stopping_moves_the_lifecycle_to_stopped():
     launched, _ = await start_with(agents, [healthy()])
     await until(lambda: launched.lifecycle.state is AgentState.READY)
 
-    await agents.stop("echo")
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
 
     assert launched.lifecycle.state is AgentState.STOPPED
 
@@ -345,7 +348,7 @@ async def test_stopping_cancels_the_health_loop():
     await until(lambda: probe.calls > 0)
     seen = probe.calls
 
-    await agents.stop("echo")
+    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
     await spin(50)
 
     assert probe.calls == seen
@@ -359,7 +362,7 @@ async def test_supervision_is_off_by_default():
     """루프의 소유자가 분명해야 한다 — 켜지 않은 조립은 태스크를 만들지 않는다."""
     agents = AgentLauncher(engine=DockerEngine(client=FakeDockerClient()))
 
-    await agents.start(manifest())
+    await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
 
     assert not agents._monitors
 

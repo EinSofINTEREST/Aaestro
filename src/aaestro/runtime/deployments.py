@@ -61,6 +61,7 @@ from aaestro.runtime.spec import (
     WRITABLE_TMPFS,
     build_container_spec,
     container_name,
+    sidecar_container_name,
 )
 
 if TYPE_CHECKING:
@@ -84,6 +85,10 @@ PROXY_QUERY_TIMEOUT_S = 5.0
 """배포 전 프록시 provider 조회의 **총** 마감 — 목록 하나라 길 이유가 없다."""
 PROXY_ANSWER_MAX_BYTES = 64 * 1024
 """프록시 provider 목록 응답의 상한 (풀린 뒤 바이트) — control plane 밖에서 온 입력이다."""
+DEPLOYMENT_ID_PLACEHOLDER = "dep-" + "0" * 12
+"""배포 id 의 형식 — 이름 길이 검사가 배포 전에 쓴다 (id 는 `dep-` + 12 hex 로 고정이다)."""
+MAX_CONTAINER_NAME_LENGTH = 63
+"""컨테이너 이름 (= A2A 광고 주소 · 사이드카 DNS 이름) 의 상한 — DNS 레이블 길이다."""
 
 
 class DeploymentStatus(StrEnum):
@@ -708,14 +713,14 @@ class DeploymentManager:
             or record.deployment_id in self._teardowns
         ):
             return unknown
-        replicas = tuple(self._replica_state(agent) for agent in record.agents)
+        replicas = tuple(self._replica_state(record, agent) for agent in record.agents)
         degraded = record.status == DeploymentStatus.READY and any(
             state is not ReplicaState.READY for state in replicas
         )
         return ObservedDeployment(record, DEGRADED if degraded else record.status, replicas)
 
-    def _replica_state(self, agent: DeployedAgent) -> ReplicaState:
-        launched = self.launcher.launched.get((agent.name, agent.replica))
+    def _replica_state(self, record: DeploymentRecord, agent: DeployedAgent) -> ReplicaState:
+        launched = self.launcher.launched.get((record.deployment_id, agent.name, agent.replica))
         if launched is None:
             return ReplicaState.ABSENT
         return _OBSERVED[launched.lifecycle.state]
@@ -767,6 +772,7 @@ class DeploymentManager:
         # 기록을 남기기 전에 — 거절된 배포는 실패한 배포가 아니라 시작되지 않은 배포다
         self._check_images(manifests)
         _check_volume_paths(manifests)
+        _check_name_lengths(manifests)
         self._check_sidecars(manifests)
         self._check_token_mode(topology)
         # 기록 · 점유 전에 — 프록시에 upstream 이 없는 provider 는 기동해도 호출마다 404 다 (#644)
@@ -814,7 +820,11 @@ class DeploymentManager:
         try:
             credentials = self._issue_identities(manifests, deployment_id, graph_name)
             provisions = self._provision(
-                topology, manifests, a2a_secret=record.a2a_secret, credentials=credentials
+                topology,
+                manifests,
+                deployment_id=deployment_id,
+                a2a_secret=record.a2a_secret,
+                credentials=credentials,
             )
             for manifest in manifests:
                 # 사이드카부터 선다 — 반쯤 선 사이드카도 되감기가 치우도록 먼저 적는다
@@ -827,10 +837,10 @@ class DeploymentManager:
             await self._rollback(launched)
             for name in attempted:
                 await self.sidecars.stop(name, deployment=deployment_id)
-            self._release_ports(provisions)
+            self._release_ports(deployment_id, provisions)
             # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
             self._revoke_identities(deployment_id)
-            left = self._left_behind(attempted)
+            left = self._left_behind(deployment_id, attempted)
             if left:
                 # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
                 # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
@@ -858,7 +868,7 @@ class DeploymentManager:
                 "agents": tuple(
                     _deployed(
                         a,
-                        self.launcher.issuer.known(a.agent) or "",
+                        self.launcher.issuer.known(a.deployment, a.agent) or "",
                         provisions[a.agent].env.get(ACCESS_CREDENTIAL_ENV, ""),
                     )
                     for a in launched
@@ -923,7 +933,7 @@ class DeploymentManager:
         try:
             for name in names:
                 try:
-                    await self.launcher.stop(name)
+                    await self.launcher.stop(name, deployment=record.deployment_id)
                 except Exception as err:
                     failures.append(err)
                     broken.add(name)
@@ -945,7 +955,7 @@ class DeploymentManager:
             self._revoke_identities(record.deployment_id)
         # 제거에 실패하거나 정지가 넘어진 레플리카는 launcher 에 남는다 — STOPPED 로 적으면
         # teardown 이 바로 반환해 다시 지울 길이 없다. 예외를 올리기 **전에** LOST 로 남긴다
-        left = [*self._left_behind(names), *survivors]
+        left = [*self._left_behind(record.deployment_id, names), *survivors]
         touched: list[DeploymentRecord] = []
         if left:
             self._mark_lost(record, f"agent containers not removed: {', '.join(left)}", touched)
@@ -1039,7 +1049,7 @@ class DeploymentManager:
                 # 이름으로 찾는다 — launcher 의 재시작이 컨테이너를 갈아 끼우면
                 # id 와 control 포트가 바뀌지만 이름은 같은 자리를 가리킨다
                 try:
-                    live = await self._live(agent)
+                    live = await self._live(record, agent)
                 except Exception as err:  # noqa: BLE001 — 조회 실패는 이 배포만 lost 로; 뒤의 배포는 계속 붙는다
                     self._bind_log(record).warning(
                         "container lookup failed during reattach",
@@ -1050,6 +1060,7 @@ class DeploymentManager:
                     continue
                 if live is None or not await self.launcher.adopt(
                     agent.name,
+                    deployment=record.deployment_id,
                     replica=agent.replica,
                     container_id=live[0],
                     image=agent.image,
@@ -1065,7 +1076,9 @@ class DeploymentManager:
             if missing:
                 # 이미 붙인 레플리카도 놓는다 — 신원 없는 컨테이너가 감시 · 라우팅에 남지 않게
                 for agent in adopted:
-                    await self.launcher.release(agent.name, replica=agent.replica)
+                    await self.launcher.release(
+                        agent.name, deployment=record.deployment_id, replica=agent.replica
+                    )
                 self._mark_lost(record, f"containers missing: {', '.join(missing)}", touched)
                 # 붙지 못한 배포의 신원이 남지 않게 — 경화 불일치 lost 와 같다
                 self._revoke_orphaned_identities(record)
@@ -1140,6 +1153,7 @@ class DeploymentManager:
                     ContainerHandle(
                         agent=name, container_id=container_id, image="unknown", control_port=0
                     ),
+                    deployment=record.deployment_id,
                     replica=replica,
                     manifest=manifest,
                     a2a_port=port,
@@ -1164,7 +1178,7 @@ class DeploymentManager:
             )
             return None
         try:
-            ports.reserve(name, label, replica=replica)
+            ports.reserve(record.deployment_id, name, label, replica=replica)
         except AaestroError as err:
             self._bind_log(record).error(
                 "a2a port of a live container is held by another replica",
@@ -1190,14 +1204,17 @@ class DeploymentManager:
                 continue
             try:
                 found = await asyncio.to_thread(
-                    self.launcher.engine.client.find, container_name(agent.name, agent.replica)
+                    self.launcher.engine.client.find,
+                    container_name(record.deployment_id, agent.name, agent.replica),
                 )
             except Exception:  # noqa: BLE001 — 확인하지 못하면 컨테이너가 있다고 보고 포트를 쥔다
                 found = "unknown"
             if found is None:
                 continue
             try:
-                ports.reserve(agent.name, agent.a2a_port, replica=agent.replica)
+                ports.reserve(
+                    record.deployment_id, agent.name, agent.a2a_port, replica=agent.replica
+                )
             except AaestroError as err:
                 self._bind_log(record).error(
                     "a2a port of a live container is held by another replica",
@@ -1216,13 +1233,17 @@ class DeploymentManager:
         """
         ports = self.launcher.ports
         survived = False
-        held = {launched.replica for launched in self.launcher.replicas_of(name)}
+        held = {
+            launched.replica
+            for launched in self.launcher.replicas_of(name, deployment=record.deployment_id)
+        }
         for agent in record.agents:
             if agent.name != name or agent.replica in held:
                 continue
             try:
                 found = await asyncio.to_thread(
-                    self.launcher.engine.client.find, container_name(name, agent.replica)
+                    self.launcher.engine.client.find,
+                    container_name(record.deployment_id, name, agent.replica),
                 )
             except Exception:  # noqa: BLE001 — 사라졌는지 확인하지 못하면 놓지 않는다
                 survived = True
@@ -1235,7 +1256,9 @@ class DeploymentManager:
             if found is not None and mine is not False:
                 survived = True
             elif ports is not None and agent.a2a_port is not None:
-                ports.release(name, replica=agent.replica, port=agent.a2a_port)
+                ports.release(
+                    record.deployment_id, name, replica=agent.replica, port=agent.a2a_port
+                )
         return survived
 
     async def _isolated(
@@ -1269,7 +1292,8 @@ class DeploymentManager:
         for agent in record.agents:
             try:
                 container_id = await asyncio.to_thread(
-                    engine.client.find, container_name(agent.name, agent.replica)
+                    engine.client.find,
+                    container_name(record.deployment_id, agent.name, agent.replica),
                 )
                 if container_id is None:
                     continue  # 없는 컨테이너는 아래 대조가 missing 으로 보고한다
@@ -1305,11 +1329,13 @@ class DeploymentManager:
             return False
         return True
 
-    async def _live(self, agent: DeployedAgent) -> tuple[str, str, int] | None:
+    async def _live(
+        self, record: DeploymentRecord, agent: DeployedAgent
+    ) -> tuple[str, str, int] | None:
         """이 자리에 지금 서 있는 컨테이너의 (id, control 주소, control 포트) — 없으면 None."""
         engine = self.launcher.engine
         container_id = await asyncio.to_thread(
-            engine.client.find, container_name(agent.name, agent.replica)
+            engine.client.find, container_name(record.deployment_id, agent.name, agent.replica)
         )
         if container_id is None:
             return None
@@ -1339,7 +1365,7 @@ class DeploymentManager:
             return record
         agents = []
         for agent in record.agents:
-            launched = self.launcher.launched.get((agent.name, agent.replica))
+            launched = self.launcher.launched.get((record.deployment_id, agent.name, agent.replica))
             agents.append(_relaunched(agent, launched) if launched is not None else agent)
         if tuple(agents) == record.agents:
             return record
@@ -1462,6 +1488,7 @@ class DeploymentManager:
         topology: GraphTopology,
         manifests: Sequence[AgentManifest],
         *,
+        deployment_id: str,
         a2a_secret: str,
         ports: Mapping[str, int] | None = None,
         credentials: Mapping[str, str] | None = None,
@@ -1486,15 +1513,17 @@ class DeploymentManager:
             try:
                 for manifest in manifests:
                     if manifest.spec.a2a.enabled:
-                        if self.launcher.ports.held(manifest.name) is None:
+                        if self.launcher.ports.held(deployment_id, manifest.name) is None:
                             fresh.append(manifest.name)
-                        assigned[manifest.name] = self.launcher.ports.allocate(manifest.name)
+                        assigned[manifest.name] = self.launcher.ports.allocate(
+                            deployment_id, manifest.name
+                        )
             except AaestroError:
                 # 범위가 말랐다 — 여기서 새로 잡은 것만 돌려준다. 같은 키가 이미 쥐던 포트는
                 # 그 주인 (정리 중인 기동 · 넘겨받은 컨테이너) 의 것이다 (#686)
                 for name in fresh:
                     if name in assigned:
-                        self.launcher.ports.release(name, port=assigned[name])
+                        self.launcher.ports.release(deployment_id, name, port=assigned[name])
                 raise
 
         stewards = self._running_stewards()
@@ -1537,7 +1566,7 @@ class DeploymentManager:
                             setting=ALLOW_TOKEN_MODE_ENV,
                         )
             peers = [
-                f"{callee}={container_name(callee, 0)}:{assigned[callee]}"
+                f"{callee}={container_name(deployment_id, callee, 0)}:{assigned[callee]}"
                 for caller, callee in edges
                 if caller == manifest.name and callee in assigned
             ]
@@ -1601,9 +1630,12 @@ class DeploymentManager:
             return {}
         found: dict[str, str] = {}
         for steward in sorted(self.access.stewards):
-            launched = self.launcher.launched.get((steward, 0))
-            if launched is not None and launched.a2a_port is not None:
-                found[steward] = f"{container_name(steward, 0)}:{launched.a2a_port}"
+            # 어느 배포의 것이든 된다 — 권한 에이전트는 배포가 아니라 설정이 정한다 (#476)
+            for launched in self.launcher.replicas_of(steward):
+                if launched.replica == 0 and launched.a2a_port is not None:
+                    name = container_name(launched.deployment, steward, 0)
+                    found[steward] = f"{name}:{launched.a2a_port}"
+                    break
         return found
 
     def _claim(self, record: DeploymentRecord) -> list[str]:
@@ -1639,7 +1671,9 @@ class DeploymentManager:
         # 엔진이 아직 정리 중인 기동도 막는다 — 같은 키의 포트를 다시 잡고, 정리가 끝나며 그 포트를
         # 놓아 다른 에이전트가 받는다 (#686)
         taken = [
-            n for n in names if n in holders or self.launcher.replicas_of(n) or self._settling(n)
+            n
+            for n in names
+            if n in holders or self.launcher.replicas_of(n) or self._settling_in_any(n)
         ]
         if not taken:
             # 위의 읽기와 이 사이에 다른 프로세스가 기록했을 수 있다 — 저장소가 다시 보고 쓴다
@@ -1648,7 +1682,7 @@ class DeploymentManager:
             taken = [n for n in names if n in holders]
         if taken:
             deployments = sorted({d for n in taken for d in holders.get(n, ())})
-            settling = [n for n in taken if self._settling(n)]
+            settling = [n for n in taken if self._settling_in_any(n)]
             # 정리 중인 기동만 막았다면 해체할 배포가 없다 — 기다리면 풀린다 (#686)
             message = (
                 "agents still being cleaned up from a cancelled start — retry once it finishes"
@@ -1765,6 +1799,7 @@ class DeploymentManager:
         spec = build_container_spec(
             args["manifest"],
             replica=agent.replica,
+            deployment=args["deployment"],
             network=self.launcher.engine.network,
             mounts=args["mounts"],
             image=args["image"],
@@ -1779,7 +1814,12 @@ class DeploymentManager:
         ports = {a.name: a.a2a_port for a in record.agents if a.a2a_port is not None}
         credentials = {a.name: a.access_credential for a in record.agents if a.access_credential}
         provisions = self._provision(
-            topology, manifests, a2a_secret=record.a2a_secret, ports=ports, credentials=credentials
+            topology,
+            manifests,
+            deployment_id=record.deployment_id,
+            a2a_secret=record.a2a_secret,
+            ports=ports,
+            credentials=credentials,
         )
         # 이미지는 **기록에서** 가져온다 — 지금 스토어로 다시 유도하면, 재료·빌드 스토어 없이
         # 재시작한 control plane 에서는 None 이 되어 다음 재시작이 base 이미지로 떨어진다
@@ -1871,7 +1911,7 @@ class DeploymentManager:
         env = self._env_for(manifest, provision)
         sidecars = self.sidecars
         # quota 에 걸리는 기동은 사이드카도 세우지 않는다 — launcher.start 가 직전에 다시 본다
-        self.launcher.admit(manifest)
+        self.launcher.admit(manifest, deployment=deployment_id)
         # 에이전트보다 먼저 — agentd 가 기동하며 사이드카 세션을 연다 (03 Startup Sequence 3)
         await sidecars.start(manifest, env, deployment=deployment_id)
         return await self.launcher.start(
@@ -1885,7 +1925,7 @@ class DeploymentManager:
             deployment=deployment_id,
         )
 
-    def _release_ports(self, provisions: Mapping[str, Provision]) -> None:
+    def _release_ports(self, deployment_id: str, provisions: Mapping[str, Provision]) -> None:
         """되감기 뒤 미리 잡아 둔 포트를 돌려준다 — 기동 전에 실패하면 stop 이 안 돌려준다."""
         if self.launcher.ports is None:
             return
@@ -1894,9 +1934,9 @@ class DeploymentManager:
             # 쥔다 — 놓으면 다른 에이전트가 같은 번호를 받는다. 그 포트는 그것을 지우는 쪽 · 정리가
             # 끝나는 쪽이 놓는다 (#676 · #686)
             if provision.a2a_port is not None:
-                self.launcher.release_if_unowned(agent, 0, provision.a2a_port)
+                self.launcher.release_if_unowned(deployment_id, agent, 0, provision.a2a_port)
 
-    def _left_behind(self, names: Sequence[str]) -> list[str]:
+    def _left_behind(self, deployment_id: str, names: Sequence[str]) -> list[str]:
         """정지 뒤에도 launcher 가 쥔 레플리카 · 컨테이너가 있는 이름 — 제거 실패 · 넘어진 정지.
 
         넘겨받은 컨테이너 (#654) 도 센다 — 재제거가 실패했는데 STOPPED 로 적으면 다시 지울 길이
@@ -1905,16 +1945,20 @@ class DeploymentManager:
         return [
             name
             for name in names
-            if self.launcher.replicas_of(name)
-            or self.launcher.orphans_of(name)
-            or self._settling(name)
+            if self.launcher.replicas_of(name, deployment=deployment_id)
+            or self.launcher.orphans_of(name, deployment=deployment_id)
+            or self._settling(deployment_id, name)
         ]
 
-    def _settling(self, name: str) -> bool:
+    def _settling_in_any(self, name: str) -> bool:
+        """`_settling` 을 기록이 있는 모든 배포에 대해 — 이름 점유 (`_claim`) 가 묻는다 (#476)."""
+        return any(self._settling(r.deployment_id, name) for r in self.store.list())
+
+    def _settling(self, deployment_id: str, name: str) -> bool:
         """엔진이 아직 정리 중인 이 에이전트의 기동이 있는가 — 그 컨테이너는 생기거나 남을 수 있고
         포트를 쥔다. 남은 것으로 세어 배포를 LOST 로 두고 같은 이름의 새 배포를 막는다 (#686).
         배포는 레플리카 0 만 띄운다 (`_launch`)."""
-        return bool(self.launcher.engine.pending_cleanups(container_name(name, 0)))
+        return bool(self.launcher.engine.pending_cleanups(container_name(deployment_id, name, 0)))
 
     async def _wait_ready(self, launched: Sequence[LaunchedAgent]) -> None:
         deadline = self.clock() + self.ready_timeout_s
@@ -1935,7 +1979,9 @@ class DeploymentManager:
     async def _rollback(self, launched: Sequence[LaunchedAgent]) -> None:
         for agent in launched:
             try:
-                await self.launcher.stop(agent.agent, replica=agent.replica)
+                await self.launcher.stop(
+                    agent.agent, deployment=agent.deployment, replica=agent.replica
+                )
             except Exception as err:  # noqa: BLE001 — 되감기 중 하나가 실패해도 나머지를 계속 정리한다
                 log.error(
                     "rollback could not stop an agent",
@@ -2064,6 +2110,33 @@ def _owned_overlap(mount_path: str) -> str | None:
         if path.is_relative_to(owned_path) and kind != "tmpfs":
             return kind
     return None
+
+
+def _check_name_lengths(manifests: Sequence[AgentManifest]) -> None:
+    """컨테이너 이름이 DNS 레이블 상한을 넘는 조합은 기동하지 않는다 (#476).
+
+    이름은 A2A 광고 주소 · 사이드카 주소라 63자를 넘으면 해석되지 않는다. 배포 id 는 기동 전에
+    `dep-` + 12 hex 로 정해지므로 같은 길이의 자리 표시로 센다. 해시로 줄이지 않는다 — 이름이
+    컨테이너와 선언의 대응을 말해 주는 단서다.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` — details 에 사유 종류와 상한만 싣는다.
+    """
+    for manifest in manifests:
+        names = [container_name(DEPLOYMENT_ID_PLACEHOLDER, manifest.name, 0)]
+        names += [
+            sidecar_container_name(DEPLOYMENT_ID_PLACEHOLDER, manifest.name, server.name)
+            for server in manifest.spec.mcp.servers
+            if server.sidecar is not None
+        ]
+        if any(len(name) > MAX_CONTAINER_NAME_LENGTH for name in names):
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="container name is too long for the deployment",
+                agent=manifest.name,
+                details={"kind": "name_length", "limit": MAX_CONTAINER_NAME_LENGTH},
+            )
 
 
 def _check_volume_paths(manifests: Sequence[AgentManifest]) -> None:

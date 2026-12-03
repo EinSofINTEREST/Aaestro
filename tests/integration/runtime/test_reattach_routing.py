@@ -151,7 +151,7 @@ async def test_reattach_after_restart_routes_each_node_task_to_the_same_containe
         assert deployed.replica == 0
 
         # 다중 레플리카 배포가 남길 기록을 만든다 — 같은 선언 · 같은 배포 라벨로
-        launch_args = first.launcher.launched[AGENT, 0].restart_args
+        launch_args = first.launcher.launched[record.deployment_id, AGENT, 0].restart_args
         extra = []
         for replica in range(1, REPLICAS):
             launched = await first.launcher.start(**launch_args, replica=replica)
@@ -177,13 +177,15 @@ async def test_reattach_after_restart_routes_each_node_task_to_the_same_containe
     except BaseException:
         # 첫 단계가 실패하면 넘길 것이 없다 — 감시와 클라이언트를 놓는다 (컨테이너는 fixture)
         for launched in first.launcher.replicas_of(AGENT):
-            await first.launcher.release(AGENT, replica=launched.replica)
+            await first.launcher.release(
+                AGENT, deployment=launched.deployment, replica=launched.replica
+            )
             await launched.aclose()
         raise
 
     # control plane 이 죽는다: 감시 · 클라이언트만 멈추고 컨테이너는 Docker 가 그대로 든다
     for replica in range(REPLICAS):
-        await first.launcher.release(AGENT, replica=replica)
+        await first.launcher.release(AGENT, deployment=record.deployment_id, replica=replica)
     for launched in first.launcher.replicas_of(AGENT):
         await launched.aclose()
 

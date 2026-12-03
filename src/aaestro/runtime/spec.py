@@ -188,7 +188,7 @@ def build_container_spec(
     mounts: Sequence[Mapping[str, Any]] = (),
     image: str | None = None,
     extra_networks: Sequence[str] = (),
-    deployment: str | None = None,
+    deployment: str,
 ) -> ContainerSpec:
     """Derive a container spec from an agent manifest.
 
@@ -211,7 +211,8 @@ def build_container_spec(
             우선한다. 둘이 다르면 배포 검증이 먼저 거절한다.
         extra_networks: Networks joined before start — 이그레스 프록시 없는 배포에서 자기
             사이드카에 닿는 길 (#304). 공유·호스트 네트워크는 여기서도 거절한다.
-        deployment: The deployment that owns this container — `DEPLOYMENT_LABEL` 로 싣는다.
+        deployment: The deployment that owns this container — 이름 · `DEPLOYMENT_LABEL` 로 싣는다.
+            같은 에이전트를 여러 배포가 띄워도 컨테이너 이름이 겹치지 않게 한다 (#476).
 
     Returns:
         The container specification.
@@ -247,9 +248,8 @@ def build_container_spec(
         "aaestro.agent_version": manifest.metadata.version,
         "aaestro.group": manifest.group,
         "aaestro.replica": str(replica),
+        DEPLOYMENT_LABEL: deployment,
     }
-    if deployment is not None:
-        labels[DEPLOYMENT_LABEL] = deployment
     if manifest.spec.a2a.enabled and a2a_port is not None:
         labels[A2A_PORT_LABEL] = str(a2a_port)
         ports.append(PortBinding("a2a", a2a_port))
@@ -257,9 +257,9 @@ def build_container_spec(
         # 알려줘야 agentd 가 그 자리에 서버를 띄운다 (#166 / 03 Rule 2)
         resolved_env[A2A_PORT_ENV] = str(a2a_port)
         # 광고 주소는 **컨테이너가 실제로 응답하는 이름**이어야 한다.
-        # 컨테이너 이름은 aaestro-{agent}-{replica} 라 manifest.name 으로는
+        # 컨테이너 이름은 aaestro-{dep}-{agent}-{replica} 라 manifest.name 으로는
         # 해석되지 않는다 — 별칭을 달아 두 이름 모두 닿게 한다
-        resolved_env[A2A_HOST_ENV] = container_name(manifest.name, replica)
+        resolved_env[A2A_HOST_ENV] = container_name(deployment, manifest.name, replica)
 
     volumes = tuple(
         {
@@ -272,7 +272,7 @@ def build_container_spec(
     resolved_env[ARTIFACT_ROOT_ENV] = ARTIFACT_ROOT_PATH
 
     return ContainerSpec(
-        name=container_name(manifest.name, replica),
+        name=container_name(deployment, manifest.name, replica),
         image=image or runtime.image or base_image,
         env=resolved_env,
         network=network,
@@ -333,9 +333,20 @@ def artifact_quota_env(
     return None if limit is None else f"group={limit}"
 
 
-def container_name(agent: str, replica: int = 0) -> str:
-    """Build the container name for an agent replica.
+def container_name(deployment: str, agent: str, replica: int = 0) -> str:
+    """Build the container name for an agent replica of one deployment.
 
-    에이전트 레플리카의 컨테이너 이름을 만듭니다.
+    배포 하나의 에이전트 레플리카의 컨테이너 이름을 만듭니다. 같은 에이전트를 둘 이상의 배포가
+    띄워도 이름이 겹치지 않는다 (#476).
     """
+    return f"aaestro-{deployment}-{agent}-{replica}"
+
+
+def sidecar_container_name(deployment: str, agent: str, server: str) -> str:
+    """배포별 MCP 사이드카의 컨테이너 이름 — 실제 기동은 #476 3단계, 길이 검사가 먼저 쓴다."""
+    return f"aaestro-{deployment}-{agent}--mcp-{server}"
+
+
+def legacy_container_name(agent: str, replica: int = 0) -> str:
+    """The pre-#476 container name — 재부착이 옛 컨테이너를 넘겨받을 때만 쓴다."""
     return f"aaestro-{agent}-{replica}"
