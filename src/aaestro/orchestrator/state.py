@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 
+from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -20,10 +21,18 @@ from aaestro.core.errors import (
     field_problems,
     raise_detached,
 )
-from aaestro.core.topology import NodeSpec, StateField, StateSpec, resolve_import_ref
+from aaestro.core.topology import (
+    NULLABLE_DECISION_OUTPUTS,
+    GraphTopology,
+    NodeSpec,
+    StateField,
+    StateSpec,
+    resolve_import_ref,
+)
 
 _STATE_PREFIX = "state."
 _OUTPUT_PREFIX = "output."
+_DECISION_PREFIX = "decision."
 
 
 def _state_error(message: str, **details: Any) -> AaestroError:
@@ -106,14 +115,15 @@ def inline_state_model(graph: str, fields: Mapping[str, StateField]) -> type[Bas
 def _field_definition(spec: StateField) -> tuple[Any, Any]:
     kind = _FIELD_TYPES[spec.type]
     description = spec.description
+    # nullable 판정은 토폴로지 검증 (decision 출력) 과 같은 규칙이다 — StateField.nullable 한 곳
+    if spec.nullable:
+        return kind | None, Field(default=None, description=description)
     if spec.required:
         return kind, Field(..., description=description)
     if spec.default is not None:
         default = spec.default
         return kind, Field(default_factory=lambda: copy.deepcopy(default), description=description)
-    if spec.type in _EMPTY_FACTORIES:
-        return kind, Field(default_factory=_EMPTY_FACTORIES[spec.type], description=description)
-    return kind | None, Field(default=None, description=description)
+    return kind, Field(default_factory=_EMPTY_FACTORIES[spec.type], description=description)
 
 
 def _class_name(graph: str) -> str:
@@ -148,7 +158,8 @@ def extract_input(
 ) -> dict[str, Any]:
     """Build a task input mapping from graph state.
 
-    ``input_map`` 선언에 따라 state 에서 태스크 입력을 추출합니다.
+    ``input_map`` 선언에 따라 state 에서 태스크 입력을 추출합니다. decision 노드는
+    ``decision.state`` (질문의 조각 이름 → ``state.<field>``) 를 같은 규칙으로 읽습니다.
     ``state.<field>`` 형식만 state 를 참조하며, 그 외 값은 리터럴로 취급합니다.
 
     ``schema`` 를 주면 **선언된 기본값을 사용**합니다. LangGraph 채널은 값이
@@ -170,7 +181,8 @@ def extract_input(
     """
     defaults = schema_defaults(schema)
     extracted: dict[str, Any] = {}
-    for key, source in node.input_map.items():
+    sources = node.decision.state if node.decision is not None else node.input_map
+    for key, source in sources.items():
         # state 참조는 문자열 `state.<path>` 뿐 — 숫자/불리언/리스트 등은 리터럴
         if not (isinstance(source, str) and source.startswith(_STATE_PREFIX)):
             extracted[key] = source
@@ -231,6 +243,8 @@ def merge_output(
     """
     update: dict[str, Any] = {}
     known = state_fields(schema) if schema is not None else None
+    # decision 노드의 출력은 결정 결과다 — 토폴로지 검증이 ``decision.`` 만 받았다
+    prefix = _DECISION_PREFIX if node.decision is not None else _OUTPUT_PREFIX
 
     for state_key, source in node.output_map.items():
         if known is not None and state_key not in known:
@@ -238,7 +252,7 @@ def merge_output(
                 f"output_map targets unknown state field: {state_key}",
                 node_id=node.id,
             )
-        path = source.removeprefix(_OUTPUT_PREFIX) if source.startswith(_OUTPUT_PREFIX) else source
+        path = source.removeprefix(prefix)
         value = _read_path(output, path, node_id=node.id, source=source)
         if schema is not None:
             # **변환 결과**를 쓴다: 검증만 하고 원값을 넣으면 "3" 이 int 필드에
@@ -279,6 +293,82 @@ def _coerced(schema: type[BaseModel], field: str, value: Any, *, node_id: str) -
                 problem=(field_problems(err) or [{"problem": "type mismatch"}])[0]["problem"],
             )
         )
+
+
+def null_rejecting_decision_outputs(
+    topology: GraphTopology, schema: type[BaseModel]
+) -> list[tuple[str, str]]:
+    """decision 노드가 null 일 수 있는 결과를 None 을 받지 않는 필드에 옮기는 곳 — (node_id, 키).
+
+    인라인 ``fields`` 는 토폴로지 검증이 닫는다. ``schema`` ref 는 모델의 타입을 봐야 알 수 있다.
+    """
+    found: list[tuple[str, str]] = []
+    for node in topology.spec.nodes:
+        if node.decision is None:
+            continue
+        for state_key, source in node.output_map.items():
+            declared = schema.model_fields.get(state_key)
+            if declared is None or source.removeprefix(_DECISION_PREFIX) not in (
+                NULLABLE_DECISION_OUTPUTS
+            ):
+                continue
+            try:
+                TypeAdapter(declared.annotation).validate_python(None)
+            except ValidationError:
+                found.append((node.id, state_key))
+    return found
+
+
+def decision_output_type_mismatches(
+    node: NodeSpec,
+    kind: QuestionKind,
+    options: tuple[str, ...],
+    state: StateSpec,
+    schema: type[BaseModel] | None,
+) -> list[tuple[str, str, str]]:
+    """decision 노드가 결과를 그 타입을 받지 못하는 필드에 옮기는 곳 — (키, 출력, 기대 타입).
+
+    인라인 ``fields`` 는 ``value`` 만 본다 (나머지는 토폴로지 검증이 spec 만으로 닫는다).
+    ``schema`` 는 출력 종류별로 나올 수 있는 값 전부를 필드 타입에 넣고, 하나라도 거절하면 낸다.
+    모르는 출력 (``output.x`` · ``decision.foo``) 은 건너뛴다 — 토폴로지 검증이 GRAPH_001 이다.
+    """
+    keys = options or ("true", "false")
+    samples: dict[str, tuple[str, list[Any]]] = {
+        "value": (
+            ("boolean", [True, False])
+            if kind is QuestionKind.PREDICATE
+            else ("string", list(options))
+        ),
+        "probability": ("number", [0.5]),
+        "distribution": ("object", [dict.fromkeys(keys, 0.5)]),
+        "band": ("string", ["act", "uncertain", "reject"]),
+    }
+    found: list[tuple[str, str, str]] = []
+    for state_key, source in node.output_map.items():
+        output = source.removeprefix(_DECISION_PREFIX)
+        if output == source or output not in samples:
+            continue
+        expected, values = samples[output]
+        if state.declared_fields is not None:
+            declared_field = state.declared_fields.get(state_key)
+            if output == "value" and declared_field is not None and declared_field.type != expected:
+                found.append((state_key, output, expected))
+            continue
+        declared = schema.model_fields.get(state_key) if schema is not None else None
+        if declared is None:
+            continue
+        adapter: TypeAdapter[Any] = TypeAdapter(declared.annotation)
+        if not all(_accepts(adapter, value) for value in values):
+            found.append((state_key, output, expected))
+    return found
+
+
+def _accepts(adapter: TypeAdapter[Any], value: Any) -> bool:
+    try:
+        adapter.validate_python(value)
+    except ValidationError:
+        return False
+    return True
 
 
 def validate_state(schema: type[BaseModel], state: dict[str, Any]) -> dict[str, Any]:

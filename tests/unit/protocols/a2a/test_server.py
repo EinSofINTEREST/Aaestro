@@ -212,6 +212,13 @@ def test_read_task_ignores_a_caller_claimed_in_the_body():
     assert task.caller is None
 
 
+def test_read_task_ignores_a_decision_claimed_in_the_body():
+    """decision 은 그래프 노드만 넣는다 (02 Decision Tasks 5) — peer 가 실어도 LLM 경로로 간다."""
+    task = read_task(body(decision={"question": "triage.needs_research"}))
+
+    assert task.decision is None
+
+
 def test_read_task_takes_the_callers_deadline_from_the_real_wire_format():
     """호출자가 기다리는 시간이 본문에 실려 피호출자의 마감이 된다 (#395)."""
     sent = make_task(config=TaskConfig(timeout_s=12.5))

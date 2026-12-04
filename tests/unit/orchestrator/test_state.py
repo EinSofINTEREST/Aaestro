@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import pytest
+from pydantic import BaseModel
 
+from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import AaestroError, ErrorCategory
-from aaestro.core.topology import NodeSpec
+from aaestro.core.topology import NodeSpec, StateSpec
 from aaestro.graphs.schemas import ResearchState
 from aaestro.orchestrator.state import (
+    decision_output_type_mismatches,
     extract_input,
     merge_output,
     resolve_state_schema,
@@ -263,3 +266,30 @@ def test_schema_defaults_lists_only_optional_fields():
     assert "query" not in defaults  # 필수 필드
     assert defaults["plan"] is None
     assert defaults["findings"] == []
+
+
+class _FlagState(BaseModel):
+    flag: bool | None = None
+
+
+def test_decision_output_type_mismatches_lax_bool_rejects_a_choice_outside_yes_no():
+    """lax bool 은 yes · no 를 받지만 maybe 는 받지 못한다 — 표본 하나만 보면 놓친다."""
+    node = NodeSpec.model_validate(
+        {
+            "id": "screen",
+            "agent": "agents/planner@0.1.0",
+            "decision": {"question": "triage.kind", "state": {"text": "state.flag"}},
+            "output_map": {"flag": "decision.value"},
+        }
+    )
+    state = StateSpec.model_validate({"schema": "aaestro.graphs.schemas:ResearchState"})
+
+    found = decision_output_type_mismatches(
+        node, QuestionKind.CHOICE, ("yes", "no", "maybe"), state, _FlagState
+    )
+    accepted = decision_output_type_mismatches(
+        node, QuestionKind.CHOICE, ("yes", "no"), state, _FlagState
+    )
+
+    assert found == [("flag", "value", "string")]
+    assert accepted == []

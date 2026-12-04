@@ -520,7 +520,8 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
     """Resolve the decision uses ``spec.decision`` declares against their decisionsets (#596).
 
     결정 모델 쓰임 (회상 필터 · 입력 판별 · 도구 게이트, #597) 의 질문을 decisionset 에서 찾아
-    묶는다. 쓰임이 없으면 None. 질문 이름은 로그 · 메트릭의 ``question`` 라벨이 되도록
+    묶는다. ``spec.decision`` 이 없으면 None. 그래프 decision 노드 (#598) 가 고를 수 있게 sets 의
+    모든 질문도 싣는다 (``node_questions``). 질문 이름은 로그 · 메트릭의 ``question`` 라벨이 되도록
     ``alias.question`` 으로 바꾼다. decisionset 은 모듈이라 리로드가 다시 읽는다.
 
     Raises:
@@ -541,10 +542,11 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
     from aaestro.modules.decisionset import DecisionsetLoader
 
     declared = manifest.spec.decision
-    if declared is None or not declared.questions():
+    if declared is None:
         return None
     sets = {s.alias: s.ref for s in declared.sets}
     loader = DecisionsetLoader(registry)
+    loaded_sets = {alias: loader.load(ref) for alias, ref in sets.items()}
 
     def bind(use: str, reference: str, slots: frozenset[str]) -> BoundQuestion:
         alias, _, name = reference.partition(".")
@@ -557,7 +559,7 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
                 use=use,
                 question=reference,
             )
-        loaded = loader.load(ref)
+        loaded = loaded_sets[alias]
         question = loaded.questions.get(name)
         if question is None:
             raise _module_error(
@@ -581,8 +583,18 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
             )
         return BoundQuestion(question=question.model_copy(update={"name": reference}), slots=state)
 
+    # 노드 질문은 쓰임이 아니라 그래프가 고른다 — 조각은 노드의 decision.state 가 채운다
+    node_questions = {
+        f"{alias}.{name}": BoundQuestion(
+            question=question.model_copy(update={"name": f"{alias}.{name}"}),
+            slots=loaded.manifest.spec.questions[name].state,
+        )
+        for alias, loaded in loaded_sets.items()
+        for name, question in loaded.questions.items()
+    }
     recall, screen = declared.recall_filter, declared.input_screen
     return DecisionUses(
+        node_questions=node_questions,
         recall_filter=(
             bind(RECALL_FILTER, recall.question, RECALL_FILTER_SLOTS) if recall else None
         ),

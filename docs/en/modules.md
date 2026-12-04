@@ -34,7 +34,7 @@ and a value YAML cannot construct (`!!int abc`, `2024-02-30`) as
 control plane, Memory Service) print the file and the offending keys on one line and exit
 non-zero. A misspelled narrowing declaration (`allowed_tool`, `egres`,
 `mod`) therefore cannot fall back to a wider default. Declarations in the rules that the v0.1
-schema does not accept yet (e.g. graph node `decision`, memoryset
+schema does not accept yet (e.g. memoryset
 `compaction.importance`) are rejected the same way.
 
 The agent daemon inside the container validates its manifest with the same strictness as the
@@ -964,7 +964,31 @@ modules/decisionsets/research-triage/0.1.0/
 - The question-level `bands` merge field by field over `defaults.bands` (`bands: {act_at: 0.7}` keeps the
   default `reject_at`); a merged result with `act_at <= reject_at` is `MOD_003`.
 - Wired in agentd: the recall filter and the input screen of tool results (#596) and of recalled
-  memory (#785), and tool gates (#597). Not yet wired: graph decision nodes.
+  memory (#785), tool gates (#597), and graph decision nodes (#598).
+- A graph node may declare `decision: {question: alias.question, state: {piece: state.field}}` next to
+  `agent` (no `input_map` or `model`, `VAL_002`). Topology validation (`GRAPH_001`): the node needs an
+  unconditional out-edge, `output_map` may read only `decision.value|band|probability|distribution`, and
+  both the `state` references and the `output_map` targets must be state fields (deployment validation
+  passes the state field names for inline and `schema` graphs alike, so `input_map` references of ordinary
+  nodes are checked there too). Deployment validation (finding `decision_nodes`): the node's
+  agent must declare `spec.decision` and resolve the question (`MOD_001`); mismatched `state` pieces are
+  `MOD_004`. A deployment `model_overrides` entry for a decision node is `VAL_002` (it runs no model), and
+  the Control API refuses a task carrying `decision` without `node_id` with `VAL_002` (400, details
+  `{field: decision, reason: without_node_id}`) — direct requests never take the decision path; the A2A
+  inbound path drops `decision` from the body. agentd answers such a task with one decision, no LLM loop (0 tokens); when the provider is
+  missing or fails the output is `band: uncertain`, `value: null` with a WARN, so the default edge takes
+  the original path. Because those values are null, `decision.value`, `decision.probability` and
+  `decision.distribution` may map only to nullable state fields — inline fields with neither `default` nor
+  `required` (not `array` / `object`), or `schema` fields whose type accepts `None` — otherwise `GRAPH_001`
+  (topology validation for inline `fields`, deployment finding `decision_outputs` for `schema`);
+  Each output must also fit the target's type, else `GRAPH_001`: `value` is boolean for a predicate
+  and a string (level or option name) for rating · choice, `probability` a number (not `integer`),
+  `distribution` an object, `band` a string. Inline fields are matched by `type` (`value` at deployment
+  validation, since the question kind lives in the decisionset; the rest at topology validation);
+  `schema` fields are checked at deployment with a sample value through the field's type. An inline graph
+  has nowhere to put `distribution` — an inline `object` field is never nullable — so that mapping is
+  rejected. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
+  default), and custom entrypoint / echo executors have no decision branch.
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced
 as `alias.question`:

@@ -670,7 +670,9 @@ async def decide(self, task: TaskRequest) -> TaskResult:
 4. **unavailable 은 실패가 아니라 uncertain 이다**: provider 가 닿지 않으면 `band: uncertain`,
    `value: null` 로 답하고 WARN 을 남긴다 — 그래프의 기본 edge 가 원래 경로(LLM 노드)로 보낸다.
    그래서 decision 노드에는 조건 없는 기본 edge 가 하나 있어야 한다 (04 검증)
-5. **direct 요청에는 없다**: `decision` 은 그래프 노드가 넣는다. direct 요청은 항상 LLM 경로다
+5. **direct 요청에는 없다**: `decision` 은 그래프 노드가 넣는다. direct 요청은 항상 LLM 경로다 —
+   Control API 는 `node_id` 없이 `decision` 을 실은 태스크를 `VAL_002` (400, details 는 `field` · `reason`
+   만) 로 거절하고, A2A 수신은 본문의 `decision` 을 버린다
 
 ## Direct Requests — 인터랙티브 직접 호출
 

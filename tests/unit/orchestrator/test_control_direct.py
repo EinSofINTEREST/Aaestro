@@ -255,6 +255,7 @@ async def test_the_config_subset_reaches_the_agent(agent, dispatcher):
         {"input": {}, "node_id": "planner"},
         {"input": {}, "trace": {"trace_id": "t"}},
         {"input": {}, "caller": "peer"},
+        {"input": {}, "decision": {"question": "triage.needs_research"}},
         {"input": {}, "config": {"model": {"provider": "anthropic", "name": "x"}}},
         {"input": {}, "config": {"tool_timeout_s": 5}},
         {"input": {}, "config": {"timeout_s": 0}},

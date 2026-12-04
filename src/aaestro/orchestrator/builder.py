@@ -25,6 +25,7 @@ from pydantic import ValidationError
 
 from aaestro.core.agent import (
     CONTROL_OVERHEAD_S,
+    DecisionAsk,
     TaskConfig,
     TaskRequest,
     TaskResult,
@@ -520,9 +521,13 @@ class GraphBuilder:
             input=extract_input(node, state, schema=self._schema),
             config=TaskConfig(
                 timeout_s=node.timeout_s or self._node_timeout_s,
-                model=self._resolve_model(node),
+                # 결정 노드는 LLM 을 부르지 않는다 — provider 는 에이전트의 spec.decision
+                model=None if node.decision is not None else self._resolve_model(node),
             ),
             trace=TraceContext(trace_id=trace_id, graph=self._topology.name),
+            decision=(
+                DecisionAsk(question=node.decision.question) if node.decision is not None else None
+            ),
         )
 
     def _resolve_model(self, node: NodeSpec) -> ModelConfig | None:

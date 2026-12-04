@@ -133,3 +133,25 @@ def test_path_task_id_is_checked_before_unsupported_steer():
 
     assert response.status_code == 400
     assert response.json()["code"] == "VAL_002"
+
+
+DECISION = {"question": "triage.needs_research"}
+
+
+@pytest.mark.parametrize("path", ["/v1/invoke", "/v1/stream"])
+def test_decision_task_without_node_id_is_rejected_as_direct(path):
+    """decision 은 그래프 노드가 넣는다 — direct 태스크에는 없다 (02 Decision Tasks 5)."""
+    response, executor = post(path, body(node_id=None, decision=DECISION))
+
+    assert response.status_code == 400
+    assert response.json()["code"] == "VAL_002"
+    assert response.json()["details"] == {"field": "decision", "reason": "without_node_id"}
+    assert executor.seen == []
+    assert "needs_research" not in response.text
+
+
+def test_decision_task_with_node_id_passes():
+    response, executor = post("/v1/invoke", body(node_id="screen", decision=DECISION))
+
+    assert response.status_code == 200
+    assert executor.seen == ["t1"]
