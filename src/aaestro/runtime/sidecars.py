@@ -239,10 +239,10 @@ class McpSidecars:
 
         옛 사이드카가 사라졌어도 이 배포의 에이전트 컨테이너 (``agent_containers``) 가 옛 네트워크에
         붙어 있으면 그 네트워크를 적는다 — 새 해시 네트워크에 사이드카를 되살리면
-        에이전트와 떨어진다. 그 체계의 옛 사이드카 이름도 적는다 (그 이름의 컨테이너가 없을 때만) —
-        프록시 없는 옛 에이전트는 사이드카 주소를 그 이름으로 계산한다. 네트워크 행은 사이드카
-        행보다 먼저 적는다: 표에 다중 행 트랜잭션이
-        없으므로, 사이드카 행이 있으면 네트워크 행도 있다는 순서로 반쪽 기록을 막는다.
+        에이전트와 떨어진다. 그 체계의 옛 사이드카 이름도 적는다 (넘겨받지 못한 컨테이너가 그
+        이름을 쥐었으면 False 다) — 프록시 없는 옛 에이전트는 사이드카 주소를 그 이름으로
+        계산한다. 네트워크 행은 사이드카 행보다 먼저 적는다: 표에 다중 행 트랜잭션이 없으므로,
+        사이드카 행이 있으면 네트워크 행도 있다는 순서로 반쪽 기록을 막는다.
 
         Args:
             agent_containers: 재부착이 찾은 이 에이전트의 컨테이너 id (라벨로 가린 것).
@@ -321,15 +321,24 @@ class McpSidecars:
                     continue
                 break
             else:
-                # 그 이름의 컨테이너가 남아 있으면 (남의 것일 수 있다) 이름을 가져오지 않는다
-                if revive is not None and revive in missing:
-                    try:
-                        self.names.ensure(
-                            NameKind.SIDECAR, deployment, agent, server.name, name=revive
-                        )
-                    except Exception as err:  # noqa: BLE001 — 위와 같다
-                        self._adopt_failed(agent, deployment, server.name, err)
-                        adopted = False
+                if revive is None:
+                    continue
+                if revive not in missing:
+                    # 넘겨받지 못한 컨테이너가 그 이름을 쥐었다 — 해시 이름으로 세우면 옛 에이전트가
+                    # 닿지 못한 채 READY 로 남는다. 닫고 운영자가 그 컨테이너를 치운 뒤 다시 붙인다
+                    log.warning(
+                        "former mcp sidecar name held by another container; deployment not adopted",
+                        agent=agent,
+                        deployment_id=deployment,
+                        mcp_server=server.name,
+                    )
+                    adopted = False
+                    continue
+                try:
+                    self.names.ensure(NameKind.SIDECAR, deployment, agent, server.name, name=revive)
+                except Exception as err:  # noqa: BLE001 — 위와 같다
+                    self._adopt_failed(agent, deployment, server.name, err)
+                    adopted = False
         return adopted
 
     @staticmethod

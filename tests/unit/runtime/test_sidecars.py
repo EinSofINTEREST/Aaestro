@@ -917,15 +917,23 @@ async def test_adopt_keeps_the_agents_former_network_when_the_sidecar_is_gone(
     assert docker.created[-1]["name"] == old_sidecar
 
 
-async def test_adopt_leaves_a_former_name_still_held_by_a_container_it_does_not_own():
-    """옛 이름의 컨테이너가 남의 것이면 그 이름을 가져오지 않는다 — 해시 이름으로 선다."""
+async def test_adopt_refuses_when_a_former_name_is_held_by_a_container_it_does_not_own():
+    """옛 이름 체계가 확인됐는데 그 이름을 남의 컨테이너가 쥐면 이름을 가져오지 않고 False 다 —
+    해시 이름으로 세우면 옛 에이전트가 닿지 못한 채 READY 로 남는다 (PR #920 리뷰)."""
     docker = FakeDockerClient(attached=("aaestro-researcher--mcp",))
     docker.create(name="aaestro-researcher--mcp-search", labels={"aaestro.agent": "someone-else"})
     sidecars = McpSidecars(docker)
 
-    await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"])
+    with structlog.testing.capture_logs() as logs:
+        adopted = await sidecars.adopt(
+            with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"]
+        )
 
+    assert adopted is False
     assert sidecars.names.find(NameKind.SIDECAR, DEPLOYMENT, "researcher", "search") is None
+    assert "former mcp sidecar name held by another container; deployment not adopted" in [
+        e["event"] for e in logs
+    ]
 
 
 async def test_adopt_without_agent_containers_leaves_the_network_to_be_hashed():
