@@ -4094,7 +4094,7 @@ async def test_a_container_lookup_failure_loses_only_its_deployment(workspace, h
         def find(self, name: str) -> str | None:
             if any(c["name"] == name and is_container(c, "alpha") for c in self.created):
                 Flaky.calls += 1
-                if Flaky.calls == 2:  # 첫 호출은 격리 대조, 둘째가 `_live`
+                if Flaky.calls == 3:  # 이름 넘겨받기 · 격리 대조 다음, 셋째가 `_live`
                     raise RuntimeError("daemon hiccup")
             return super().find(name)
 
@@ -4118,6 +4118,43 @@ async def test_a_container_lookup_failure_loses_only_its_deployment(workspace, h
     assert [(e["agent"], e["error"], e["log_level"]) for e in warned] == [
         ("alpha", "RuntimeError", "warning")
     ]
+    await second.launcher.stop_all()
+
+
+async def test_a_name_table_lookup_failure_loses_only_its_deployment(workspace, healthy):
+    """이름 넘겨받기의 표 조회가 실패해도 재부착은 계속되고 그 배포만 lost 다 (#889)."""
+    failed: list[str] = []
+
+    def flaky_table(manager: DeploymentManager) -> None:
+        names_of = manager.store.names_of
+
+        def once(deployment_id: str):
+            if not failed and any(
+                a.name == "alpha" for a in manager.store.get(deployment_id).agents
+            ):
+                failed.append(deployment_id)
+                raise RuntimeError("table read failed")
+            return names_of(deployment_id)
+
+        manager.store.names_of = once
+
+    with structlog.testing.capture_logs() as logs:
+        broken, fine, registry, touched, second = await reattach_two_deployments(
+            workspace, TrackingDocker(), TrackingDocker(), flaky_table
+        )
+
+    assert failed == [broken.deployment_id]
+    assert touched[broken.deployment_id].status == DeploymentStatus.LOST
+    assert touched[broken.deployment_id].error == "former container names not adopted"
+    with pytest.raises(AaestroError):
+        registry.identify(broken.agents[0].access_credential)
+    assert touched[fine.deployment_id].status == DeploymentStatus.READY
+    warned = [
+        e
+        for e in logs
+        if e["event"] == "former container name not adopted; lookup or record failed"
+    ]
+    assert [(e["agent"], e["error"]) for e in warned] == [("alpha", "RuntimeError")]
     await second.launcher.stop_all()
 
 

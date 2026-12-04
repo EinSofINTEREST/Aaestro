@@ -99,7 +99,7 @@ def test_a_sidecar_missing_from_the_injected_hosts_is_refused():
     assert exc_info.value.code == "MCP_001"
 
 
-@pytest.mark.parametrize("raw", ["not json", "[]", '{"browser": 1}', '{"browser": ""}'])
+@pytest.mark.parametrize("raw", ["", "not json", "[]", '{"browser": 1}', '{"browser": ""}'])
 def test_malformed_injected_sidecar_hosts_are_refused_at_startup(raw):
     with pytest.raises(AaestroError) as exc_info:
         build_mcp_client(with_servers(SIDECAR), environ={MCP_SIDECARS_ENV: raw})

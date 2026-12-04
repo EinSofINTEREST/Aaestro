@@ -1449,13 +1449,14 @@ class DeploymentManager:
         Returns:
             조회 · 표 기록이 하나라도 실패했으면 False — 호출자가 해시 이름을 쓰기 전에 닫는다.
         """
-        names = self.launcher.names
         adopted = True
+        # 넘겨받은 에이전트 컨테이너 — 옛 사이드카가 사라져도 그 옛 네트워크를 지키게 한다
+        containers: dict[str, list[str]] = {}
         for agent in record.agents:
-            if names.find(NameKind.AGENT, record.deployment_id, agent.name, str(agent.replica)):
-                continue
             try:
-                await self._find_container(record, agent.name, agent.replica)
+                found = await self._find_container(record, agent.name, agent.replica)
+                if found is not None:
+                    containers.setdefault(agent.name, []).append(found)
             except Exception as err:  # noqa: BLE001 — 이 배포만 닫는다; 다른 배포는 계속 붙는다
                 self._bind_log(record).warning(
                     "former container name not adopted; lookup or record failed",
@@ -1474,7 +1475,9 @@ class DeploymentManager:
         sidecars = self.sidecars
         for manifest in manifests:
             if manifest.name in record.declared and not await sidecars.adopt(
-                manifest, deployment=record.deployment_id
+                manifest,
+                deployment=record.deployment_id,
+                agent_containers=containers.get(manifest.name, ()),
             ):
                 adopted = False
         return adopted

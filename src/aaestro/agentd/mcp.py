@@ -85,9 +85,10 @@ def _sidecar_hosts(raw: str | None, agent: str) -> dict[str, str] | None:
     from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
     from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
 
-    if not raw:
+    if raw is None:
         return None
     try:
+        # 빈 문자열은 "없음" 이 아니라 깨진 값이다 — 옛 계산으로 물러나지 않는다
         hosts = json.loads(raw)
     except ValueError:
         hosts = None

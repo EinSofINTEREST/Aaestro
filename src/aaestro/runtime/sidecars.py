@@ -55,7 +55,7 @@ from aaestro.runtime.spec import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Collection, Mapping
 
     from aaestro.core.manifest import AgentManifest, McpServerSpec
     from aaestro.runtime.docker.engine import DockerClient
@@ -226,7 +226,9 @@ class McpSidecars:
             name = self.names.sidecar(deployment, agent, server.name)
             await self._ensure(deployment, agent, server, env, network, name, reuse=reuse)
 
-    async def adopt(self, manifest: AgentManifest, *, deployment: str) -> bool:
+    async def adopt(
+        self, manifest: AgentManifest, *, deployment: str, agent_containers: Collection[str] = ()
+    ) -> bool:
         """Record the former names of a pre-#889 deployment's sidecars — 재부착이 기동 전에 부른다.
 
         표에 행이 없는 서버만 본다: #476 이름, 없으면 그 이전 이름의 사이드카를 찾아
@@ -235,21 +237,45 @@ class McpSidecars:
         그 에이전트를 선언한 유일한 배포일 때만. 라벨이 맞지 않으면 넘겨받지 않고 WARN 한다 —
         새 이름으로 새로 선다.
 
+        옛 사이드카가 사라졌어도 이 배포의 에이전트 컨테이너 (``agent_containers``) 가 옛 네트워크에
+        붙어 있으면 그 네트워크를 적는다 — 새 해시 네트워크에 사이드카를 되살리면
+        에이전트와 떨어진다. 네트워크 행은 사이드카 행보다 먼저 적는다: 표에 다중 행 트랜잭션이
+        없으므로, 사이드카 행이 있으면 네트워크 행도 있다는 순서로 반쪽 기록을 막는다.
+
+        Args:
+            agent_containers: 재부착이 찾은 이 에이전트의 컨테이너 id (라벨로 가린 것).
+
         Returns:
             조회 · 표 기록이 실패한 서버가 있으면 False (WARN) — 호출자가 해시 이름을 쓰기 전에
             그 배포를 닫아 다음 재부착이 다시 넘겨받게 한다.
         """
         agent = manifest.name
+        servers = sidecars_of(manifest)
+        try:
+            if servers and self.names.find(NameKind.NETWORK, deployment, agent) is None:
+                attached: set[str] = set()
+                for container_id in agent_containers:
+                    attached.update(await asyncio.to_thread(self.client.networks_of, container_id))
+                for network in (
+                    prehash_sidecar_network(deployment, agent),
+                    legacy_sidecar_network(agent),
+                ):
+                    if network in attached:
+                        self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
+                        break
+        except Exception as err:  # noqa: BLE001 — 가르지 못하면 넘겨받지 않고 호출자가 닫는다
+            self._adopt_failed(agent, deployment, servers[0].name, err)
+            return False
         adopted = True
-        for server in sidecars_of(manifest):
-            if self.names.find(NameKind.SIDECAR, deployment, agent, server.name) is not None:
-                continue
+        for server in servers:
             for old, network in (
                 (sidecar_host(deployment, agent, server.name),
                  prehash_sidecar_network(deployment, agent)),
                 (legacy_sidecar_name(agent, server.name), legacy_sidecar_network(agent)),
             ):  # fmt: skip
                 try:
+                    if self.names.find(NameKind.SIDECAR, deployment, agent, server.name):
+                        break
                     found = await asyncio.to_thread(self.client.find, old)
                     if found is None:
                         continue
@@ -264,21 +290,13 @@ class McpSidecars:
                         )
                     )
                     if mine:
+                        # 네트워크 먼저 — 사이드카 행만 남으면 다음 재부착이 해시 네트워크를 적는다
+                        self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
                         self.names.ensure(
                             NameKind.SIDECAR, deployment, agent, server.name, name=old
                         )
-                        self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
                 except Exception as err:  # noqa: BLE001 — 가르지 못하면 넘겨받지 않고 호출자가 닫는다
-                    log.warning(
-                        "former mcp sidecar not adopted; lookup or record failed",
-                        agent=agent,
-                        deployment_id=deployment,
-                        mcp_server=server.name,
-                        error_code=(
-                            err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001
-                        ),
-                        error=type(err).__name__,
-                    )
+                    self._adopt_failed(agent, deployment, server.name, err)
                     adopted = False
                     break
                 if not mine:
@@ -288,6 +306,17 @@ class McpSidecars:
                     continue
                 break
         return adopted
+
+    @staticmethod
+    def _adopt_failed(agent: str, deployment: str, server: str, err: Exception) -> None:
+        log.warning(
+            "former mcp sidecar not adopted; lookup or record failed",
+            agent=agent,
+            deployment_id=deployment,
+            mcp_server=server,
+            error_code=err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001,
+            error=type(err).__name__,
+        )
 
     async def stop(self, agent: str, *, deployment: str) -> bool:
         """Remove the deployment's sidecars and their network — 정리는 실패해도 끝까지 간다.
