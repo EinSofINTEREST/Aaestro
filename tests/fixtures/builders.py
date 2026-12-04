@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -79,18 +78,18 @@ def async_render(render: Callable[[TaskRequest], str]) -> Callable[[TaskRequest]
     return rendered
 
 
-def is_container(name: str, agent: str, replica: int = 0) -> bool:
-    """`name` 이 어느 배포의 그 에이전트 레플리카 컨테이너 이름인가 — 배포 id 는 매번 새로 난다."""
-    return (
-        re.fullmatch(rf"aaestro-dep-[0-9a-f]{{12}}-{re.escape(agent)}-{replica}", name) is not None
-    )
+def is_container(created: Any, agent: str, replica: int = 0) -> bool:
+    """`created` (fake docker 의 생성 인자 · `ContainerSpec`) 가 그 에이전트 레플리카의 것인가.
+
+    이름은 해시라 (#889) 라벨로 가른다 — 사이드카는 레플리카 라벨이 없다.
+    """
+    labels = created["labels"] if isinstance(created, dict) else created.labels
+    return labels.get("aaestro.agent") == agent and labels.get("aaestro.replica") == str(replica)
 
 
 def created_name(docker: Any, agent: str, replica: int = 0) -> str:
     """fake docker 가 가장 나중에 만든 그 레플리카의 컨테이너 이름."""
-    return next(
-        c["name"] for c in reversed(docker.created) if is_container(c["name"], agent, replica)
-    )
+    return next(c["name"] for c in reversed(docker.created) if is_container(c, agent, replica))
 
 
 def launched_key(launcher: Any, agent: str, replica: int = 0) -> tuple[str, str, int]:

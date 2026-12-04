@@ -174,6 +174,18 @@ def _deployment(body: dict[str, Any]) -> str | None:
     return deployment
 
 
+def _sidecars(body: dict[str, Any]) -> dict[str, str] | None:
+    """서버 → 사이드카 호스트 (#889) — 키가 없으면 (옛 레지스트리) None, 모양이 틀리면 거절."""
+    if "sidecars" not in body:
+        return None
+    hosts = body["sidecars"]
+    if not isinstance(hosts, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in hosts.items()
+    ):
+        raise _MalformedAnswerError("sidecars")
+    return hosts
+
+
 def _answer(body: dict[str, Any]) -> tuple[tuple[Any, bool, str], int, float | None]:
     """결정 응답의 형태를 확인한다 — 어긋나면 ``_MalformedAnswerError``."""
     decided_by = _need(body, "decided_by")
@@ -247,11 +259,22 @@ class AccessClient:
         키가 null 이면 ``None`` 이다 — 사이드카 주소처럼 배포 id 가 필요한 쪽은 ``None`` 을
         거절하고 ``DEPLOYMENT_UNREPORTED`` 만 옛 이름으로 보낸다.
         """
+        agent, deployment, _, source = await self.identify_placement(credential)
+        return agent, deployment, source
+
+    async def identify_placement(
+        self, credential: str
+    ) -> tuple[str | None, str | None, dict[str, str] | None, DecisionSource]:
+        """`identify_deployment` plus the sidecar hosts of that deployment's agent (#889).
+
+        세 번째 값은 서버 → 사이드카 호스트다 — 응답에 ``sidecars`` 키가 없으면 (옛 레지스트리)
+        None 이고, 호출자는 옛 이름 계산으로 간다.
+        """
         key = _hash(credential)
 
         async def fetch() -> tuple[Any, int, float | None]:
             body = await self._post("/v1/access/identities", {"credential": credential})
-            return (_agent(body), _deployment(body)), _version(body), None
+            return (_agent(body), _deployment(body), _sidecars(body)), _version(body), None
 
         found, source = await self._cached(
             (self._identities, self._identities_denied),
@@ -260,8 +283,8 @@ class AccessClient:
             limit=MAX_CACHED_IDENTITIES,
             allowed=lambda value: value[0] is not None,
         )
-        agent, deployment = found if found is not None else (None, None)
-        return agent, deployment, source
+        agent, deployment, sidecars = found if found is not None else (None, None, None)
+        return agent, deployment, sidecars, source
 
     async def decide(
         self, credential: str, kind: ResourceKind, target: str, mode: Mode | None = None

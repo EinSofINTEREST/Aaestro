@@ -9,6 +9,7 @@ MCP SDK 는 **선언한 에이전트만** 불러온다 — import 만으로 기�
 
 from __future__ import annotations
 
+import json
 import os
 from typing import TYPE_CHECKING
 
@@ -36,6 +37,7 @@ def build_mcp_client(
     from aaestro.protocols.mcp.transport import (
         DEPLOYMENT_ID_ENV,
         MCP_PROXY_URL_ENV,
+        MCP_SIDECARS_ENV,
         HttpTransport,
         StdioTransport,
         TransportSelector,
@@ -44,8 +46,10 @@ def build_mcp_client(
     env = os.environ if environ is None else environ
     agent = manifest.name
     deployment = env.get(DEPLOYMENT_ID_ENV) or None
+    sidecars = _sidecar_hosts(env.get(MCP_SIDECARS_ENV), agent)
     if (
         deployment is None
+        and sidecars is None
         and not env.get(MCP_PROXY_URL_ENV)
         and any(s.sidecar is not None for s in manifest.spec.mcp.servers)
     ):
@@ -68,11 +72,37 @@ def build_mcp_client(
                 # 이그레스 프록시가 켜진 배포 — 원격 서버는 프록시가 종단하고 자격을 붙인다 (#282)
                 proxy_url=env.get(MCP_PROXY_URL_ENV) or None,
                 deployment=deployment,
+                sidecars=sidecars,
                 identity=env.get(ACCESS_CREDENTIAL_ENV) or None,
             ),
         ),
         metrics=metrics,
     )
+
+
+def _sidecar_hosts(raw: str | None, agent: str) -> dict[str, str] | None:
+    """`MCP_SIDECARS_ENV` 의 서버 → 호스트 (#889) — 없으면 None, 모양이 틀리면 ``CFG_001``."""
+    from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+    from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
+
+    if raw is None:
+        return None
+    try:
+        # 빈 문자열은 "없음" 이 아니라 깨진 값이다 — 옛 계산으로 물러나지 않는다
+        hosts = json.loads(raw)
+    except ValueError:
+        hosts = None
+    if not isinstance(hosts, dict) or not all(
+        isinstance(k, str) and isinstance(v, str) and v for k, v in hosts.items()
+    ):
+        raise AaestroError(
+            category=ErrorCategory.CONFIG,
+            code=ErrorCode.CFG_001,
+            message="mcp sidecar hosts from the runtime are malformed",
+            agent=agent,
+            details={"setting": MCP_SIDECARS_ENV},
+        )
+    return hosts
 
 
 __all__ = ["build_mcp_client"]

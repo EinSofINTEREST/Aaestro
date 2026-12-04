@@ -252,7 +252,62 @@ async def test_an_enforcer_learns_who_a_credential_belongs_to(api, registry):
     assert known.json()["deployment_id"] == "dep-1", "강제 지점이 사이드카 주소를 계산한다 (#476)"
     assert unknown.status_code == 200 and unknown.json()["agent"] is None
     assert unknown.json()["deployment_id"] is None
+    assert "sidecars" not in known.json(), "배포 관리자가 없으면 키를 빼 강제 지점이 옛 경로로 간다"
     assert as_operator.status_code == 401, "운영자 토큰으로 강제 지점 라우트를 부를 수 없다"
+
+
+async def test_the_control_plane_answers_sidecar_hosts_from_its_deployments(registry):
+    """create_app 이 배포 관리자의 이름 표를 신원 답에 잇는다 (#889)."""
+    from types import SimpleNamespace
+
+    deployments = SimpleNamespace(sidecar_hosts=lambda d, a: {"browser": f"host-of-{d}-{a}"})
+    app = create_app(
+        InMemoryRunStore(),
+        catalog=registry.catalog,
+        token=CONTROL,
+        deployments=deployments,  # type: ignore[arg-type]
+        access=registry,
+        enforcer_token=ENFORCER,
+    )
+    worker = registry.issue_identity("worker", "dep-1")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as client:
+        known = await client.post(
+            "/v1/access/identities", json={"credential": worker}, headers=bearer(ENFORCER)
+        )
+
+    assert known.json()["sidecars"] == {"browser": "host-of-dep-1-worker"}
+
+
+async def test_an_enforcer_learns_the_sidecar_hosts_of_the_identitys_deployment(registry):
+    """#889 — 사이드카 이름은 해시라 레지스트리가 배포 저장소의 표 이름을 알린다."""
+    from fastapi import APIRouter, FastAPI
+
+    from aaestro.orchestrator.access_api import mount_access
+
+    asked: list[tuple[str, str]] = []
+
+    def hosts(deployment: str, agent_name: str) -> dict[str, str]:
+        asked.append((deployment, agent_name))
+        return {"browser": "aaestro-0123456789abcdef0123"}
+
+    app = FastAPI()
+    mount_access(app, APIRouter(), registry, enforcer_token=ENFORCER, sidecar_hosts=hosts)
+    worker = registry.issue_identity("worker", "dep-1")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as client:
+        known = await client.post(
+            "/v1/access/identities", json={"credential": worker}, headers=bearer(ENFORCER)
+        )
+        unknown = await client.post(
+            "/v1/access/identities", json={"credential": "made-up"}, headers=bearer(ENFORCER)
+        )
+
+    assert known.json()["sidecars"] == {"browser": "aaestro-0123456789abcdef0123"}
+    assert unknown.json()["sidecars"] == {}
+    assert asked == [("dep-1", "worker")]
 
 
 async def test_an_unknown_credential_is_a_cacheable_deny(api):

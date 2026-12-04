@@ -638,15 +638,15 @@ def test_pinned_sidecar_images_are_accepted(image):
     assert McpSidecar(image=image).image == image
 
 
-def test_sidecar_url_is_derived_from_the_agent_and_server():
+def test_sidecar_url_puts_the_declared_port_and_path_on_the_host():
     server = McpServerSpec(
         name="browser",
         transport="streamable-http",
         sidecar={"image": "mcp/playwright:1.2.0", "port": 3000, "path": "/rpc"},
     )
 
-    assert sidecar_url("dep-1", "researcher", server) == (
-        "http://aaestro-dep-1-researcher--mcp-browser:3000/rpc"
+    assert sidecar_url("aaestro-0123456789abcdef0123", server) == (
+        "http://aaestro-0123456789abcdef0123:3000/rpc"
     )
 
 
@@ -655,9 +655,7 @@ def test_sidecar_url_defaults_to_port_8000_and_mcp_path():
         name="browser", transport="streamable-http", sidecar={"image": "mcp/playwright:1.2.0"}
     )
 
-    assert sidecar_url("dep-1", "researcher", server) == (
-        "http://aaestro-dep-1-researcher--mcp-browser:8000/mcp"
-    )
+    assert sidecar_url("aaestro-sidecar", server) == "http://aaestro-sidecar:8000/mcp"
 
 
 def test_sidecar_names_never_collide_with_replicas_or_other_agents():
@@ -674,7 +672,7 @@ def test_sidecar_host_without_a_deployment_is_the_pre_476_name():
     )
 
     assert sidecar_host(None, "researcher", "browser") == "aaestro-researcher--mcp-browser"
-    assert sidecar_url(None, "researcher", server) == (
+    assert sidecar_url(sidecar_host(None, "researcher", "browser"), server) == (
         "http://aaestro-researcher--mcp-browser:8000/mcp"
     )
 
@@ -683,7 +681,7 @@ def test_sidecar_url_refuses_a_non_sidecar_server():
     server = McpServerSpec(name="fs", transport="stdio", command=("mcp-server-filesystem",))
 
     with pytest.raises(ValueError, match="not a sidecar"):
-        sidecar_url("dep-1", "researcher", server)
+        sidecar_url("aaestro-sidecar", server)
 
 
 @pytest.mark.parametrize(

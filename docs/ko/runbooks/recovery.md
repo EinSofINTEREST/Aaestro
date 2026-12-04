@@ -68,20 +68,26 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 
 ## 배포별 이름으로 업그레이드
 
-컨테이너 · 사이드카 · 네트워크 이름에 이제 배포 id 가 들어간다
-(`aaestro-<deployment>-<agent>-<replica>`, `aaestro-<deployment>-<agent>--mcp-<server>`,
-`aaestro-<deployment>-<agent>--mcp`). 업그레이드 전에 뜬 컨테이너는 옛 이름
-(`aaestro-<agent>-<replica>`, `aaestro-<agent>--mcp-<server>`) 을 그대로 쓴다.
+컨테이너 · 사이드카 · 네트워크 이름은 이제 고정 길이 해시 (`aaestro-` + 16진수 20자) 이고 배포 저장소의 이름
+표에 적힌다 — 이름에 에이전트가 보이지 않는다. 컨테이너는 라벨로 찾는다:
+`docker ps -a --filter label=aaestro.agent=<agent>` (`aaestro.deployment` · `aaestro.replica` 도 있다).
+업그레이드 전에 뜬 컨테이너는 그때의 이름을 그대로 쓴다 — 배포 id 가 든
+`aaestro-<deployment>-<agent>-<replica>` / `aaestro-<deployment>-<agent>--mcp-<server>` 이거나 더 옛
+`aaestro-<agent>-<replica>` / `aaestro-<agent>--mcp-<server>` 이다.
 
-1. **control plane 을 먼저 업그레이드하고, 이그레스 프록시와 에이전트 이미지는 그 뒤에 올린다.** 레지스트리가
-   이제 `POST /v1/access/identities` 에 `deployment_id` 를 답한다. 그 키를 받지 못한 프록시는 사이드카를 옛
-   이름으로 찾는데, 업그레이드 전에 뜬 사이드카에는 그 주소가 맞다.
-2. 재시작한 control plane 은 옛 컨테이너를 재부착한다: 새 이름을 먼저 찾고, 없으면 `aaestro.deployment` 라벨이
-   그 배포인 옛 이름 컨테이너를 넘겨받는다 (라벨이 없는 컨테이너는 그 에이전트를 선언한 다른 살아 있는 배포가
-   없을 때만). 그 레플리카의 다음 재시작이 새 이름을 준다.
-3. **업그레이드 전에 시작한 배포의 A2A 연결은 끊길 수 있다.** peer 와 A2A host 는 늘 새 이름을 쓰지만 넘겨받은
-   컨테이너는 아직 옛 이름이다. 그런 배포는 업그레이드 뒤에 해체하고 다시 배포한다 — 그 전까지 A2A 호출이 실패할
-   수 있다.
+1. **control plane 을 먼저 업그레이드하고, 이그레스 프록시와 에이전트 이미지는 그 뒤에 올린다. 프록시를
+   올리기 전에는 사이드카를 가진 배포를 새로 만들거나 재배포하지 않는다.** 레지스트리가 이제
+   `POST /v1/access/identities` 에 `deployment_id` 와 `sidecars` 를 답한다. 새 control plane 이 새로 띄우는
+   사이드카는 해시 이름 하나뿐이다. 옛 프록시는 `sidecars` 를 읽지 않고 #476 이름을 계산하고, 옛 agentd 이미지
+   (옛 base 위에 구운 커스텀 이미지 포함, 프록시 없는 배포) 도 `AAESTRO_MCP_SIDECARS` 를 무시하고 같은 계산을 하므로
+   그 배포의 사이드카 MCP 호출이 실패한다. 커스텀 이미지는 새 base 로 다시 구운 뒤 배포한다. 업그레이드 전에서
+   넘겨받은 옛 이름 사이드카는 이름이 그대로라 옛 프록시 · 옛 agentd 와도 맞는다.
+2. 재시작한 control plane 은 옛 컨테이너를 재부착한다: 이름 표에 행이 없는 레플리카 · 사이드카는 옛 이름의
+   컨테이너를 찾아 라벨 (배포 · 에이전트 · 레플리카) 이 맞을 때만 넘겨받는다 (배포 라벨이 없는 컨테이너는 그
+   에이전트를 선언한 다른 살아 있는 배포가 없을 때만). 라벨이 맞지 않으면 넘겨받지 않고 WARN 을 남긴다. 넘겨받은
+   컨테이너는 **옛 이름 그대로** 표에 오르고, 재시작 · peers · 사이드카 주소가 그 이름을 계속 쓴다.
+3. 업그레이드 전에 시작한 배포의 A2A 연결은 이어진다: peer 가 표에 적힌 옛 이름을 쓴다. 이 때문에 그 배포를
+   해체할 필요는 없다.
 4. 한동안 에이전트 하나에 사이드카가 둘 돌 수 있다 — 새 것과 옛 이름의 것. 둘 다 그룹 quota 에 센다. 해체가
    옛 것도, 그 네트워크도 지운다.
 5. 해체가 배포를 `lost` 로 남기면 (지우지 못했거나 읽지 못한 사이드카 · 컨테이너), `stopped` 가 될 때까지

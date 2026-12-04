@@ -136,7 +136,7 @@ async def test_rewinding_a_failed_overlapping_deploy_spares_the_running_deployme
     injected = []
 
     async def alpha_fails(self, spec):
-        if is_container(spec.name, "alpha") and first.deployment_id not in spec.name:
+        if is_container(spec, "alpha") and spec.labels["aaestro.deployment"] != first.deployment_id:
             injected.append(spec.name)
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
@@ -158,10 +158,10 @@ async def test_rewinding_a_failed_overlapping_deploy_spares_the_running_deployme
 
 async def test_tearing_down_an_interrupted_deployment_removes_unadopted_sidecar_and_network(planes):
     make, fake = planes
-    first = make(InMemoryDeploymentStore())
+    store = InMemoryDeploymentStore()  # 이름 표는 배포 기록과 같은 저장소에 있다 (#889)
+    first = make(store)
     rec = await first.deploy("solo")
     dep = rec.deployment_id
-    store = InMemoryDeploymentStore()
     store.upsert(interrupted(dep))
     m = make(store)
     assert (await m.teardown(dep)).status == DeploymentStatus.STOPPED
@@ -274,7 +274,7 @@ async def test_a_cancelled_deploy_leaves_nothing_behind(overlap, monkeypatch):
     original = DockerEngine.start
 
     async def parks(self, spec):
-        if is_container(spec.name, "alpha") and not gate.is_set():
+        if is_container(spec, "alpha") and not gate.is_set():
             entered.set()
             await gate.wait()
         return await original(self, spec)
@@ -288,7 +288,8 @@ async def test_a_cancelled_deploy_leaves_nothing_behind(overlap, monkeypatch):
     gate.set()
     assert running(fake) == []
     assert fake.labeled({}) == (), "취소된 배포의 컨테이너가 남았다"
-    sidecar_nets = [n for n in fake.networks if "--mcp" in n]
+    # 이름은 해시다 (#889) — 사이드카 네트워크는 에이전트 네트워크가 아닌 것이다
+    sidecar_nets = [n for n in fake.networks if n != manager.launcher.engine.network]
     assert sidecar_nets, "취소 전에 사이드카 네트워크가 만들어지지 않았다"
     assert set(sidecar_nets) <= set(fake.removed_networks), "사이드카 네트워크가 남았다"
     assert (await manager.deploy("overlap")).status == DeploymentStatus.READY
@@ -341,16 +342,15 @@ async def test_a_rewind_that_cannot_remove_the_sidecar_ends_lost(planes, monkeyp
     original = DockerEngine.start
 
     async def alpha_fails(self, spec):
-        if is_container(spec.name, "alpha"):
+        if is_container(spec, "alpha"):
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
     real = fake.remove
 
     def sticky(container_id):
-        if "--mcp-" in next(
-            c["name"] for c in fake.created if fake.find(c["name"]) == container_id
-        ):
+        created = next(c for c in fake.created if fake.find(c["name"]) == container_id)
+        if created["labels"].get("aaestro.role") == "mcp-sidecar":
             raise RuntimeError("busy")
         real(container_id)
 

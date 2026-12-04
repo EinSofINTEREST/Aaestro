@@ -12,19 +12,22 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
 from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import ResourceSpec, sidecar_host
+from aaestro.core.manifest import ResourceSpec
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
+from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
 from aaestro.runtime.control import ControlClient
 from aaestro.runtime.docker.engine import DEFAULT_DRAIN_TIMEOUT_S, ContainerHandle, limits_of
 from aaestro.runtime.docker.errors import previous_not_removed
 from aaestro.runtime.health import DEFAULT_STARTUP_GRACE_S
 from aaestro.runtime.lifecycle import AgentLifecycle, AgentState
+from aaestro.runtime.names import ContainerNames, NameKind
 from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.quota import (
     ResourceTotals,
@@ -38,7 +41,6 @@ from aaestro.runtime.spec import (
     LOOPBACK,
     artifact_quota_env,
     build_container_spec,
-    container_name,
     legacy_sidecar_name,
 )
 from aaestro.runtime.tokens import TokenIssuer, authenticated_env
@@ -184,6 +186,8 @@ class AgentLauncher:
     engine: DockerEngine
     issuer: TokenIssuer = field(default_factory=TokenIssuer)
     ports: A2APortAllocator | None = None
+    names: ContainerNames = field(default_factory=ContainerNames)
+    """컨테이너 · 사이드카 이름 표 (#889) — `DeploymentManager` 가 배포 저장소로 바꿔 끼운다."""
     metrics: Metrics | None = None
     """`aaestro_agent_health` 를 채울 registry — 미주입 시 계측하지 않는다."""
     health_interval_s: float | None = None
@@ -340,6 +344,8 @@ class AgentLauncher:
         # 버리지 못하게 센다 (#623)
         self._starting[slot] = self._starting.get(slot, 0) + 1
         started = False
+        # 기동이 고른 컨테이너 이름 — 실패 정리가 표를 다시 읽지 않고 이것을 쓴다
+        chosen: str | None = None
         try:
             # 검사와 등록 사이에 await 가 없어야 동시 기동이 둘 다 통과하지 못한다
             self.admit(manifest, deployment=deployment, replica=replica)
@@ -354,6 +360,13 @@ class AgentLauncher:
             # 그룹 선언은 컨테이너가 못 본다 — 읽는 쪽이 바이트 값만 넘긴다. 재시작이 이 start 를
             # 다시 지나므로 지금의 선언을 따른다
             quotas = None if self.groups is None else artifact_quota_env(manifest, self.groups)
+            chosen = self.names.agent(deployment, agent, replica)
+            # 사이드카 주소는 표의 이름이다 — 프록시 없는 agentd 가 이것으로 부른다 (#889)
+            sidecar_hosts = {
+                s.name: self.names.sidecar(deployment, agent, s.name)
+                for s in manifest.spec.mcp.servers
+                if s.sidecar is not None
+            }
             spec = build_container_spec(
                 manifest,
                 env={
@@ -361,6 +374,7 @@ class AgentLauncher:
                         authenticated_env(self.issuer, deployment, agent, secrets), memory
                     ),
                     **({ARTIFACT_QUOTA_ENV: quotas} if quotas else {}),
+                    **({MCP_SIDECARS_ENV: json.dumps(sidecar_hosts)} if sidecar_hosts else {}),
                 },
                 replica=replica,
                 a2a_port=a2a_port,
@@ -369,6 +383,7 @@ class AgentLauncher:
                 image=image,
                 extra_networks=networks,
                 deployment=deployment,
+                name=chosen,
             )
 
             # 02 Lifecycle — 이미지는 배포 파이프라인이 굽는다 (Rule 1). runtime 이
@@ -424,22 +439,36 @@ class AgentLauncher:
         finally:
             reserved = self._admitted.pop((deployment, agent, replica), None)
             if reserved is not None and not started:
-                self._settle(reserved, deployment=deployment, replica=replica)
-            if not started and not replacing:
-                for port in cleared:
-                    self.release_if_unowned(deployment, agent, replica, port)
-            self._starting[slot] -= 1
-            if not self._starting[slot]:
-                del self._starting[slot]
-                # 정지가 미뤄 둔 토큰 해제 — 기동이 실패 · 취소돼 남은 레플리카가 없으면
-                # 여기서 끝낸다. 재시작 교체의 실패는 정지가 미룬 것이 아니므로 토큰을
-                # 지키고 원래 레플리카가 되돌아온다
-                if slot in self._forget_deferred:
-                    self._forget_deferred.discard(slot)
-                    if not self.replicas_of(agent, deployment=deployment):
-                        self._forget(deployment, agent, manifest)
+                try:
+                    self._settle(reserved, deployment=deployment, replica=replica, name=chosen)
+                except Exception as err:  # noqa: BLE001 — 아래 기동 기록 정리를 막지 않는다
+                    log.warning(
+                        "failed launch cleanup not tracked; name lookup failed",
+                        deployment_id=deployment,
+                        agent=agent,
+                        replica=replica,
+                        error=type(err).__name__,
+                    )
+            try:
+                if not started and not replacing:
+                    for port in cleared:
+                        self.release_if_unowned(deployment, agent, replica, port)
+            finally:
+                # 포트 정리가 넘어져도 기동 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다
+                self._starting[slot] -= 1
+                if not self._starting[slot]:
+                    del self._starting[slot]
+                    # 정지가 미뤄 둔 토큰 해제 — 기동이 실패 · 취소돼 남은 레플리카가 없으면
+                    # 여기서 끝낸다. 재시작 교체의 실패는 정지가 미룬 것이 아니므로 토큰을
+                    # 지키고 원래 레플리카가 되돌아온다
+                    if slot in self._forget_deferred:
+                        self._forget_deferred.discard(slot)
+                        if not self.replicas_of(agent, deployment=deployment):
+                            self._forget(deployment, agent, manifest)
 
-    def _settle(self, manifest: AgentManifest, *, deployment: str, replica: int) -> None:
+    def _settle(
+        self, manifest: AgentManifest, *, deployment: str, replica: int, name: str | None = None
+    ) -> None:
         """실패 · 취소된 기동의 정리가 엔진에 넘어갔으면 끝날 때까지 quota 자리를 옮겨 쥔다.
 
         이름의 정리 **전부** 를 쥔다 — 같은 레플리카가 차례로 취소되면 여럿이다. 하나가 끝나면
@@ -448,14 +477,16 @@ class AgentLauncher:
         계산은 하지 않는다.
         """
 
-        name = container_name(deployment, manifest.name, replica)
+        # 표에 없으면 이 레플리카는 컨테이너를 만든 적이 없다 — 엔진이 쥔 정리도 없다
+        if name is None:
+            name = self.names.find(NameKind.AGENT, deployment, manifest.name, str(replica)) or ""
 
         def settled(done: asyncio.Future[Any]) -> None:
             helds = self._settling.pop(done, (deployment, []))[1]
             # 정리가 제거에 실패했으면 그 컨테이너를 이 자리의 선언으로 넘겨받는다 (#654)
             self._own_orphans(name, deployment=deployment, replica=replica, manifests=helds)
             for held in helds:
-                self._settle(held, deployment=deployment, replica=replica)
+                self._settle(held, deployment=deployment, replica=replica, name=name)
             # 정리가 끝났다 — 그동안 남겨 둔 포트를 이제 쥔 것이 없으면 놓는다 (#686)
             port = (
                 None
@@ -579,7 +610,20 @@ class AgentLauncher:
         key = (deployment, agent, replica)
         if self.ports is None or key in self.launched or key in self._admitted:
             return
-        if self.engine.pending_cleanups(container_name(deployment, agent, replica)):
+        try:
+            name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
+        except Exception as err:  # noqa: BLE001 — 소유를 모르면 놓지 않는다
+            # 엔진이 그 이름으로 정리 중일 수 있다 — 쥔 채로 두고 다음 정지 · 기동이 다시 본다
+            log.warning(
+                "a2a port kept; name lookup failed",
+                deployment_id=deployment,
+                agent=agent,
+                replica=replica,
+                port=port,
+                error=type(err).__name__,
+            )
+            return
+        if name is not None and self.engine.pending_cleanups(name):
             return
         if any((o.deployment, o.handle.agent, o.replica) == key for o in self._orphans.values()):
             return
@@ -1193,8 +1237,12 @@ class AgentLauncher:
                 continue
             declared = server.sidecar.resources or ResourceSpec()
             try:
-                container_id = await asyncio.to_thread(
-                    self.engine.client.find, sidecar_host(deployment, agent, server.name)
+                # 표 조회도 안에 둔다 — 읽지 못하면 이 레플리카만 붙이지 않는다 (재부착은 계속)
+                recorded = self.names.find(NameKind.SIDECAR, deployment, agent, server.name)
+                container_id = (
+                    None
+                    if recorded is None
+                    else await asyncio.to_thread(self.engine.client.find, recorded)
                 )
             except Exception:  # noqa: BLE001 — 찾지 못한 사이드카는 아래에서 붙이지 않는 쪽으로 닫는다
                 container_id = None
@@ -1223,7 +1271,7 @@ class AgentLauncher:
             )
             # 전환기: 옛 이름 (#476 이전) 사이드카는 새 것이 선 뒤에도 해체까지 돈다 — 같이 센다
             legacy = await self._legacy_sidecar_held(
-                deployment, agent, server.name, image, declared
+                deployment, agent, server.name, image, declared, current=container_id
             )
             if legacy is None:
                 return None
@@ -1231,7 +1279,14 @@ class AgentLauncher:
         return total
 
     async def _legacy_sidecar_held(
-        self, deployment: str, agent: str, server: str, image: str, declared: ResourceSpec
+        self,
+        deployment: str,
+        agent: str,
+        server: str,
+        image: str,
+        declared: ResourceSpec,
+        *,
+        current: str | None,
     ) -> ResourceTotals | None:
         """이 배포의 옛 이름 사이드카 몫 — max(선언, 실제 한도). 없으면 0, 확인하지 못하면 None.
 
@@ -1242,7 +1297,8 @@ class AgentLauncher:
             container_id = await asyncio.to_thread(
                 self.engine.client.find, legacy_sidecar_name(agent, server)
             )
-            if container_id is None:
+            # 옛 이름을 넘겨받아 표에 오른 사이드카 (#889) 는 위에서 이미 셌다
+            if container_id is None or container_id == current:
                 return ResourceTotals()
             owner = (await asyncio.to_thread(self.engine.client.labels_of, container_id)).get(
                 DEPLOYMENT_LABEL

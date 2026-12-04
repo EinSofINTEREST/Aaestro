@@ -71,22 +71,29 @@ grows with the store.
 
 ## Upgrading to per-deployment names
 
-Container, sidecar and network names now carry the deployment id
-(`aaestro-<deployment>-<agent>-<replica>`, `aaestro-<deployment>-<agent>--mcp-<server>`,
-`aaestro-<deployment>-<agent>--mcp`). Containers started before the upgrade keep the old names
-(`aaestro-<agent>-<replica>`, `aaestro-<agent>--mcp-<server>`).
+Container, sidecar and network names are now fixed-length hashes (`aaestro-` + 20 hex characters)
+recorded in the deployment store's name table, so they no longer show the agent. Find containers by
+label instead: `docker ps -a --filter label=aaestro.agent=<agent>` (also `aaestro.deployment`,
+`aaestro.replica`). Containers started before the upgrade keep the names they had, either
+`aaestro-<deployment>-<agent>-<replica>` / `aaestro-<deployment>-<agent>--mcp-<server>` (deployment ids)
+or the older `aaestro-<agent>-<replica>` / `aaestro-<agent>--mcp-<server>`.
 
-1. **Upgrade the control plane first, then the egress proxy and agent images.** The registry now
-   answers `deployment_id` on `POST /v1/access/identities`; a proxy that does not get the key still
-   addresses sidecars by their old names, which is the right address for a sidecar started before the
-   upgrade.
-2. After the restart the control plane reattaches old containers: it looks for the new name, and
-   if there is none, takes over the old-named container whose `aaestro.deployment` label is this
-   deployment (a container with no label only if no other live deployment declares that agent). The
-   next restart of that replica gives it the new name.
-3. **A2A links of a deployment that was started before the upgrade can break.** Peers and the A2A host
-   always use the new name, but a taken-over container still has the old one. Tear such a deployment
-   down after the upgrade and deploy it again; until you do, its A2A calls may fail.
+1. **Upgrade the control plane first, then the egress proxy and agent images — and do not create or
+   redeploy a deployment that has sidecars until the proxy is upgraded.** The registry now answers
+   `deployment_id` and `sidecars` on `POST /v1/access/identities`. A sidecar the new control plane
+   starts has a hashed name only. An old proxy ignores `sidecars` and computes the #476 name, and an old
+   agentd image (including a custom image baked on an old base, in a deployment without the proxy)
+   ignores `AAESTRO_MCP_SIDECARS` and does the same, so that deployment's sidecar MCP calls fail.
+   Rebuild custom images on the new base before deploying them. An old-named sidecar taken over from
+   before the upgrade keeps its name and still works with an old proxy and an old agentd.
+2. After the restart the control plane reattaches old containers: for a replica or sidecar with
+   no row in the name table it looks for the old-named container and takes it over only if its labels
+   (deployment, agent, replica) match (a container with no deployment label only if no other live
+   deployment declares that agent). A container whose labels do not match is not taken over, and a
+   warning is logged. The taken-over container goes into the table under its **old name**, and restarts,
+   peers and sidecar addresses keep using it.
+3. A2A links of a deployment that was started before the upgrade keep working: peers use the old name
+   the table records. There is no need to tear such a deployment down for this.
 4. For a while two sidecars can run for one agent — the new one and the old-named one. Both count toward
    the group quota. Teardown removes the old one, and its network, too.
 5. If a teardown leaves a deployment `lost` (a sidecar or container it could not remove or read), tear
