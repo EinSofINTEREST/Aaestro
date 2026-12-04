@@ -976,7 +976,13 @@ modules/decisionsets/research-triage/0.1.0/
   `decision.distribution` may map only to nullable state fields — inline fields with neither `default` nor
   `required` (not `array` / `object`), or `schema` fields whose type accepts `None` — otherwise `GRAPH_001`
   (topology validation for inline `fields`, deployment finding `decision_outputs` for `schema`);
-  `decision.band` maps anywhere. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
+  Each output must also fit the target's type, else `GRAPH_001`: `value` is boolean for a predicate
+  and a string (level or option name) for rating · choice, `probability` a number (not `integer`),
+  `distribution` an object, `band` a string. Inline fields are matched by `type` (`value` at deployment
+  validation, since the question kind lives in the decisionset; the rest at topology validation);
+  `schema` fields are checked at deployment with a sample value through the field's type. An inline graph
+  has nowhere to put `distribution` — an inline `object` field is never nullable — so that mapping is
+  rejected. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
   default), and custom entrypoint / echo executors have no decision branch.
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced

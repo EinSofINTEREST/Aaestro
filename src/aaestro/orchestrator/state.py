@@ -13,6 +13,7 @@ from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 
+from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -316,6 +317,58 @@ def null_rejecting_decision_outputs(
             except ValidationError:
                 found.append((node.id, state_key))
     return found
+
+
+def decision_output_type_mismatches(
+    node: NodeSpec,
+    kind: QuestionKind,
+    options: tuple[str, ...],
+    state: StateSpec,
+    schema: type[BaseModel] | None,
+) -> list[tuple[str, str, str]]:
+    """decision 노드가 결과를 그 타입을 받지 못하는 필드에 옮기는 곳 — (키, 출력, 기대 타입).
+
+    인라인 ``fields`` 는 ``value`` 만 본다 (나머지는 토폴로지 검증이 spec 만으로 닫는다).
+    ``schema`` 는 출력 종류별로 나올 수 있는 값 전부를 필드 타입에 넣고, 하나라도 거절하면 낸다.
+    모르는 출력 (``output.x`` · ``decision.foo``) 은 건너뛴다 — 토폴로지 검증이 GRAPH_001 이다.
+    """
+    keys = options or ("true", "false")
+    samples: dict[str, tuple[str, list[Any]]] = {
+        "value": (
+            ("boolean", [True, False])
+            if kind is QuestionKind.PREDICATE
+            else ("string", list(options))
+        ),
+        "probability": ("number", [0.5]),
+        "distribution": ("object", [dict.fromkeys(keys, 0.5)]),
+        "band": ("string", ["act", "uncertain", "reject"]),
+    }
+    found: list[tuple[str, str, str]] = []
+    for state_key, source in node.output_map.items():
+        output = source.removeprefix(_DECISION_PREFIX)
+        if output == source or output not in samples:
+            continue
+        expected, values = samples[output]
+        if state.declared_fields is not None:
+            declared_field = state.declared_fields.get(state_key)
+            if output == "value" and declared_field is not None and declared_field.type != expected:
+                found.append((state_key, output, expected))
+            continue
+        declared = schema.model_fields.get(state_key) if schema is not None else None
+        if declared is None:
+            continue
+        adapter: TypeAdapter[Any] = TypeAdapter(declared.annotation)
+        if not all(_accepts(adapter, value) for value in values):
+            found.append((state_key, output, expected))
+    return found
+
+
+def _accepts(adapter: TypeAdapter[Any], value: Any) -> bool:
+    try:
+        adapter.validate_python(value)
+    except ValidationError:
+        return False
+    return True
 
 
 def validate_state(schema: type[BaseModel], state: dict[str, Any]) -> dict[str, Any]:

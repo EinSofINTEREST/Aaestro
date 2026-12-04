@@ -29,9 +29,17 @@ from tests.fixtures.topologies import mission_dict
 QUESTION = "review.draft_meets_goal"
 DOWN = AaestroError(ErrorCategory.DECISION, "DEC_004", "bad answer", retryable=False)
 
-# 04 Decision Nodes 예시의 모양 — writer → screen → (act) END / (그 밖) reviewer → END
-TOPOLOGY = GraphTopology.model_validate(
-    mission_dict(
+
+def review_topology(value_target: str = "verdict") -> GraphTopology:
+    """04 Decision Nodes 예시의 모양 — writer → screen → (act) END / (그 밖) reviewer → END.
+
+    ``value_target`` 은 ``decision.value`` 를 받는 필드 — predicate 는 boolean, rating 은 string.
+    """
+    return GraphTopology.model_validate(review_dict(value_target))
+
+
+def review_dict(value_target: str) -> dict:
+    return mission_dict(
         state={
             "fields": {
                 "query": {"type": "string", "required": True},
@@ -40,6 +48,7 @@ TOPOLOGY = GraphTopology.model_validate(
                 "approved": {"type": "boolean", "default": False},
                 # nullable (기본값 · 필수 없음) — unavailable 의 null 을 받는다
                 "verdict": {"type": "boolean"},
+                "grade": {"type": "string"},
                 "confidence": {"type": "number"},
             }
         },
@@ -59,7 +68,7 @@ TOPOLOGY = GraphTopology.model_validate(
                 },
                 "output_map": {
                     "screen": "decision.band",
-                    "verdict": "decision.value",
+                    value_target: "decision.value",
                     "confidence": "decision.probability",
                 },
             },
@@ -78,6 +87,16 @@ TOPOLOGY = GraphTopology.model_validate(
             {"from": "reviewer", "to": "END"},
         ],
     )
+
+
+TOPOLOGY = review_topology()
+PREDICATE = Question(name=QUESTION, kind=QuestionKind.PREDICATE, ask="meets goal")
+RATING = Question(
+    name=QUESTION,
+    kind=QuestionKind.RATING,
+    ask="how well does the draft meet the goal",
+    options=("unusable", "weak", "acceptable", "strong"),
+    act_level="acceptable",
 )
 
 
@@ -96,7 +115,9 @@ class AgentdRuntime(FakeRuntime):
         return await self._executor.execute(task)
 
 
-def planner_executor(answer: float | AaestroError) -> tuple[Executor, FakeModel]:
+def planner_executor(
+    answer: float | tuple[float, ...] | AaestroError, question: Question = PREDICATE
+) -> tuple[Executor, FakeModel]:
     model = FakeModel([])
     client = DecisionClient(
         provider=FakeDecisionModel({QUESTION: answer}),
@@ -115,7 +136,7 @@ def planner_executor(answer: float | AaestroError) -> tuple[Executor, FakeModel]
     uses = DecisionUses(
         node_questions={
             QUESTION: BoundQuestion(
-                question=Question(name=QUESTION, kind=QuestionKind.PREDICATE, ask="meets goal"),
+                question=question,
                 slots=("query", "draft"),
             )
         }
@@ -172,3 +193,16 @@ async def test_act_decision_fills_the_nullable_fields():
 
     assert final["verdict"] is True
     assert final["confidence"] == pytest.approx(0.95)
+
+
+async def test_rating_decision_fills_a_string_field_on_the_act_path():
+    """rating 의 value 는 등급 이름이다 — string 필드에 채워지고 act 로 끝난다."""
+    executor, _ = planner_executor((0.0, 0.1, 0.2, 0.7), RATING)
+    runtime = AgentdRuntime(executor).script("writer", output={"draft": "D"})
+
+    final = await build_graph(review_topology("grade"), runtime).ainvoke({"query": "q"})
+
+    assert runtime.invoked == ["writer", "screen"]
+    assert final["screen"] == "act"
+    assert final["grade"] == "strong"
+    assert final["confidence"] == pytest.approx(0.9)

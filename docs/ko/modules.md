@@ -892,7 +892,12 @@ modules/decisionsets/research-triage/0.1.0/
   `decision.probability` · `decision.distribution` 은 nullable state 필드에만 매핑한다 — `default` 도
   `required` 도 없는 인라인 필드 (`array` · `object` 제외), 또는 타입이 `None` 을 받는 `schema` 필드. 아니면
   `GRAPH_001` 이다 (인라인 `fields` 는 토폴로지 검증, `schema` 는 배포 finding `decision_outputs`).
-  `decision.band` 는 어디든 매핑한다. 아직 없는 것: 노드 `timeout_s` 기본값
+  대상 필드는 출력의 타입도 받아야 한다 — 아니면 `GRAPH_001`: `value` 는 predicate 면 boolean, rating ·
+  choice 면 문자열 (등급 · 보기 이름), `probability` 는 number (`integer` 아님), `distribution` 은 object,
+  `band` 는 문자열. 인라인 필드는 `type` 으로 맞추고 (`value` 는 질문 종류가 decisionset 에 있어 배포 검증,
+  나머지는 토폴로지 검증), `schema` 필드는 배포 검증이 표본 값을 필드 타입에 넣어 본다. 인라인 그래프에는
+  `distribution` 을 담을 곳이 없다 — 인라인 `object` 필드는 nullable 이 아니므로 그 매핑은 거절된다.
+  아직 없는 것: 노드 `timeout_s` 기본값
   `decision.timeout_s` (일반 노드 기본값을 쓴다), 커스텀 entrypoint · echo 실행기는 decision 분기가 없다.
 
 에이전트는 `spec.decision` 에 디시전셋을 붙이고 provider 를 정한다. 질문은 `alias.question` 으로 가리킨다:

@@ -825,6 +825,8 @@ def inline_decision_graph(output_map: dict[str, str]) -> GraphTopology:
                     "seen": {"type": "array"},
                     "verdict": {"type": "boolean"},
                     "confidence": {"type": "number"},
+                    "label": {"type": "string"},
+                    "count": {"type": "integer"},
                 }
             },
             nodes=[decision_node(output_map=output_map)],
@@ -859,6 +861,33 @@ def test_validate_topology_nullable_decision_output_to_nullable_field_is_accepte
     validate_topology(inline_decision_graph(output_map))
 
 
-@pytest.mark.parametrize("target", ["flag", "query", "seen", "plan"])
-def test_validate_topology_decision_band_to_any_field_is_accepted(target):
+@pytest.mark.parametrize("target", ["query", "plan"])
+def test_validate_topology_decision_band_to_a_string_field_is_accepted(target):
     validate_topology(inline_decision_graph({target: "decision.band"}))
+
+
+@pytest.mark.parametrize(
+    ("output_map", "expected"),
+    [
+        ({"count": "decision.probability"}, "number"),  # integer 는 0.5 를 받지 못한다
+        ({"label": "decision.probability"}, "number"),
+        ({"verdict": "decision.band"}, "string"),
+        ({"flag": "decision.band"}, "string"),
+        # distribution 을 받을 인라인 nullable 필드는 없다 — 타입이 맞지 않아 거절된다
+        ({"label": "decision.distribution"}, "object"),
+    ],
+)
+def test_validate_topology_decision_output_to_a_mistyped_field_raises_graph_001(
+    output_map, expected
+):
+    """결정 모델이 정상으로 답하면 병합에서 GRAPH_003 이 될 매핑 — 배포 전에 막는다."""
+    with pytest.raises(AaestroError) as exc_info:
+        validate_topology(inline_decision_graph(output_map))
+
+    assert exc_info.value.code == "GRAPH_001"
+    assert f"needs a {expected} state field" in exc_info.value.message
+    assert exc_info.value.details == {
+        "graph": "research-pipeline",
+        "node_id": "screen",
+        "details_key": next(iter(output_map)),
+    }

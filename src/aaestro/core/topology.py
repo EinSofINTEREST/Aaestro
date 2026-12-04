@@ -76,6 +76,9 @@ DECISION_OUTPUTS = frozenset({"value", "band", "probability", "distribution"})
 NULLABLE_DECISION_OUTPUTS = frozenset({"value", "probability", "distribution"})
 """unavailable 이면 null 인 결정 결과 — nullable state 필드에만 옮긴다 (``band`` 는 늘 문자열)."""
 
+_INLINE_DECISION_TYPES = {"probability": "number", "band": "string", "distribution": "object"}
+"""인라인 필드가 받아야 하는 결정 결과의 타입 — ``value`` 는 질문 종류에 달려 배포 검증이 본다."""
+
 _DECISION_PREFIX = "decision."
 
 
@@ -755,6 +758,15 @@ def _check_decision_nodes(topology: GraphTopology) -> None:
                 raise _topology_error(
                     "decision.value, decision.probability and decision.distribution are null "
                     "when the decision model is unavailable — map them to a nullable state field",
+                    graph=topology.name,
+                    node_id=node.id,
+                    details_key=state_key,
+                )
+            expected = _INLINE_DECISION_TYPES.get(field)
+            if expected is not None and declared is not None and declared.type != expected:
+                # 결정 모델이 정상으로 답하면 병합에서 GRAPH_003 이 된다
+                raise _topology_error(
+                    f"decision.{field} needs a {expected} state field",
                     graph=topology.name,
                     node_id=node.id,
                     details_key=state_key,
