@@ -5,15 +5,15 @@ from __future__ import annotations
 import threading
 
 import pytest
+import structlog.testing
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.runtime.docker.errors import ImageMissingError, NetworkIsolationError
-from aaestro.runtime.names import NameKind, hashed_name
+from aaestro.runtime.names import NameKind, NameRow, hashed_name
 from aaestro.runtime.sidecars import (
     McpSidecars,
     ProxyAttachment,
     sidecar_env,
-    sidecar_network,
 )
 from tests.fixtures.builders import make_manifest
 from tests.fixtures.fake_docker import FakeDockerClient
@@ -29,7 +29,7 @@ def sc(deployment: str, server: str) -> str:
 
 
 def net(deployment: str) -> str:
-    return sidecar_network(deployment, "researcher")
+    return hashed_name(NameKind.NETWORK, deployment, "researcher")
 
 
 SEARCH_NAME = sc(DEPLOYMENT, "search")
@@ -85,7 +85,6 @@ async def test_start_runs_each_sidecar_hardened_on_its_own_internal_network():
     await McpSidecars(docker).start(manifest, AGENT_ENV, deployment=DEPLOYMENT)
 
     network = net("dep-1")
-    assert sidecar_network(DEPLOYMENT, "researcher") == network
     assert (network, True) in zip(docker.networks, docker.internal_requests, strict=True)
     browser, search = docker.created
     assert browser["name"] == sc("dep-1", "browser")
@@ -780,3 +779,23 @@ async def test_adopt_records_an_unlabeled_pre_476_sidecar_only_for_the_sole_hold
     assert sole.names.sidecars(DEPLOYMENT, "researcher") == {
         "search": "aaestro-researcher--mcp-search"
     }
+
+
+async def test_adopt_reports_a_name_it_could_not_record_instead_of_raising():
+    """표 기록 실패 (STOR_003) 는 False 로 알린다 — 재부착 전체를 멈추지 않는다 (#889 qa)."""
+    docker = FakeDockerClient()
+    prehash_sidecar(docker, DEPLOYMENT)
+    old = f"aaestro-{DEPLOYMENT}-researcher--mcp-search"
+    sidecars = McpSidecars(docker)
+    # 그 옛 이름이 이미 다른 키에 적혀 있다 — 기록이 STOR_003 으로 실패한다
+    sidecars.names.store.ensure_name(NameRow(old, "dep-other", "researcher", NameKind.SIDECAR, "x"))
+
+    with structlog.testing.capture_logs() as logs:
+        adopted = await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+
+    assert adopted is False
+    assert sidecars.names.sidecars(DEPLOYMENT, "researcher") == {}
+    [warned] = [
+        e for e in logs if e["event"] == "former mcp sidecar not adopted; lookup or record failed"
+    ]
+    assert warned["error_code"] == ErrorCode.STOR_003

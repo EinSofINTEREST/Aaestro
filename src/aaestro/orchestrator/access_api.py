@@ -175,7 +175,7 @@ def mount_access(
     확인한다 (#462) — 자격이 없으면 본문이 무엇이든 같은 거절이다.
 
     ``sidecar_hosts`` 는 (배포 id, 에이전트) → 서버별 사이드카 호스트 — 배포 저장소의 이름 표다
-    (#889). 없으면 신원 답의 ``sidecars`` 는 빈 맵이다.
+    (#889). 없으면 신원 답에 ``sidecars`` 키를 싣지 않는다 (강제 지점의 옛 경로).
     """
     _mount_operator(operator, registry)
 
@@ -306,18 +306,20 @@ def mount_access(
         except AaestroError as err:
             if err.code != ErrorCode.ACC_001:
                 raise
-        # 사이드카 주소는 이름 표에서 — 이름이 해시라 강제 지점이 계산하지 못한다 (#889)
-        sidecars = (
-            dict(sidecar_hosts(deployment_id, agent))
-            if sidecar_hosts is not None and agent is not None and deployment_id is not None
-            else {}
-        )
-        return {
+        answer: dict[str, Any] = {
             "agent": agent,
             "deployment_id": deployment_id,
-            "sidecars": sidecars,
             "version": registry.version(),
         }
+        # 사이드카 주소는 이름 표에서 — 이름이 해시라 강제 지점이 계산하지 못한다 (#889).
+        # 표가 없으면 키를 빼서 강제 지점이 배포 id 로 계산하는 옛 경로로 가게 한다
+        if sidecar_hosts is not None:
+            answer["sidecars"] = (
+                dict(sidecar_hosts(deployment_id, agent))
+                if agent is not None and deployment_id is not None
+                else {}
+            )
+        return answer
 
     feed = APIRouter(route_class=admit_first(_enforcer_or_agent(registry, enforcer_token)))
 

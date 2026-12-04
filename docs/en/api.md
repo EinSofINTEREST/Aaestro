@@ -1371,7 +1371,7 @@ proxy refuses and logs a warning. An answer without the `sidecars` key is an old
 then computes the pre-hash name from `deployment_id` (`aaestro-<deployment>-<agent>--mcp-<server>`),
 and without that key too, the name before deployment ids (`aaestro-<agent>--mcp-<server>`), and logs
 it. A `null` `deployment_id` for a live agent is refused. **Upgrade the
-control plane (the registry) first**, then the proxy.
+control plane (the registry) first**, then the proxy, and do not create or redeploy a deployment with sidecars before the proxy is upgraded: a sidecar the new control plane starts has a hashed name only, which an old proxy (or an old agentd image without the proxy) cannot compute. Rebuild custom images on the new base.
 
 ### `POST /v1/access/runs` — enforcement point
 

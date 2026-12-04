@@ -75,9 +75,13 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 `aaestro-<deployment>-<agent>-<replica>` / `aaestro-<deployment>-<agent>--mcp-<server>` 이거나 더 옛
 `aaestro-<agent>-<replica>` / `aaestro-<agent>--mcp-<server>` 이다.
 
-1. **control plane 을 먼저 업그레이드하고, 이그레스 프록시와 에이전트 이미지는 그 뒤에 올린다.** 레지스트리가
-   이제 `POST /v1/access/identities` 에 `deployment_id` 와 `sidecars` 를 답한다. `sidecars` 키를 받지 못한
-   프록시는 사이드카의 옛 이름을 계산하는데, 업그레이드 전에 뜬 사이드카에는 그 주소가 맞다.
+1. **control plane 을 먼저 업그레이드하고, 이그레스 프록시와 에이전트 이미지는 그 뒤에 올린다. 프록시를
+   올리기 전에는 사이드카를 가진 배포를 새로 만들거나 재배포하지 않는다.** 레지스트리가 이제
+   `POST /v1/access/identities` 에 `deployment_id` 와 `sidecars` 를 답한다. 새 control plane 이 새로 띄우는
+   사이드카는 해시 이름 하나뿐이다. 옛 프록시는 `sidecars` 를 읽지 않고 #476 이름을 계산하고, 옛 agentd 이미지
+   (옛 base 위에 구운 커스텀 이미지 포함, 프록시 없는 배포) 도 `AAESTRO_MCP_SIDECARS` 를 무시하고 같은 계산을 하므로
+   그 배포의 사이드카 MCP 호출이 실패한다. 커스텀 이미지는 새 base 로 다시 구운 뒤 배포한다. 업그레이드 전에서
+   넘겨받은 옛 이름 사이드카는 이름이 그대로라 옛 프록시 · 옛 agentd 와도 맞는다.
 2. 재시작한 control plane 은 옛 컨테이너를 재부착한다: 이름 표에 행이 없는 레플리카 · 사이드카는 옛 이름의
    컨테이너를 찾아 라벨 (배포 · 에이전트 · 레플리카) 이 맞을 때만 넘겨받는다 (배포 라벨이 없는 컨테이너는 그
    에이전트를 선언한 다른 살아 있는 배포가 없을 때만). 라벨이 맞지 않으면 넘겨받지 않고 WARN 을 남긴다. 넘겨받은

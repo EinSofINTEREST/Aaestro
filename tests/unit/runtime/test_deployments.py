@@ -40,7 +40,7 @@ from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
 from aaestro.runtime.names import NameKind, NameRow, hashed_name
 from aaestro.runtime.ports import A2APortAllocator
-from aaestro.runtime.sidecars import prehash_sidecar_network, sidecar_network
+from aaestro.runtime.sidecars import prehash_sidecar_network
 from aaestro.runtime.spec import (
     A2A_EDGES_ENV,
     A2A_PEERS_ENV,
@@ -3264,7 +3264,7 @@ def sidecar_name(record: DeploymentRecord, agent: str = "alpha") -> str:
 
 
 def sidecar_net(record: DeploymentRecord, agent: str = "alpha") -> str:
-    return sidecar_network(record.deployment_id, agent)
+    return hashed_name(NameKind.NETWORK, record.deployment_id, agent)
 
 
 def with_sidecar(workspace: Path, agent: str = "alpha", image: str = "mcp/search:0.3.0") -> None:
@@ -4927,6 +4927,186 @@ async def test_reattach_verifies_and_reserves_an_old_named_container(
     assert second.launcher.ports is not None
     assert set(second.launcher.ports.assigned.values()) == held
     await first.launcher.stop_all()
+
+
+def no_hashed_rows(store: InMemoryDeploymentStore, deployment_id: str) -> bool:
+    """표의 어느 행도 해시 이름이 아니다 — 옛 이름만 넘겨받혔다."""
+    return all(
+        row.name != hashed_name(row.kind, deployment_id, row.agent, row.member)
+        for row in store.names_of(deployment_id)
+    )
+
+
+async def test_a_failed_former_name_lookup_writes_no_hashed_name_and_is_retried(
+    workspace, docker, healthy, monkeypatch
+):
+    """#889 qa — 옛 이름 조회가 실패하면 그 배포는 해시 이름을 적기 전에 lost 로 닫힌다.
+
+    해시 이름이 표에 먼저 오르면 옛 컨테이너를 다시는 넘겨받지 못한다. 다음 재부착이 다시 본다.
+    """
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    before_889(docker, store, record.deployment_id)
+    old = prehash_container_name(record.deployment_id, "alpha", 0)
+    find = docker.find
+
+    def hiccup(name: str) -> str | None:
+        if name == old:
+            raise RuntimeError("daemon hiccup")
+        return find(name)
+
+    monkeypatch.setattr(docker, "find", hiccup)
+    second = wired_manager(workspace, docker, store)
+    with structlog.testing.capture_logs() as logs:
+        [after] = await second.reattach()
+
+    assert after.status == DeploymentStatus.LOST
+    assert no_hashed_rows(store, record.deployment_id), "조회가 실패했는데 해시 이름을 적었다"
+    assert docker.find(hashed_name(NameKind.AGENT, record.deployment_id, "alpha", "0")) is None
+    warned = [
+        e
+        for e in logs
+        if e["event"] == "former container name not adopted; lookup or record failed"
+    ]
+    assert [(e["agent"], e["error_code"]) for e in warned] == [("alpha", "INTERNAL_001")]
+
+    monkeypatch.setattr(docker, "find", find)
+    await wired_manager(workspace, docker, store).reattach()
+
+    assert old in {r.name for r in store.names_of(record.deployment_id)}
+    await first.launcher.stop_all()
+
+
+async def test_a_failed_former_sidecar_lookup_writes_no_hashed_name_and_is_retried(
+    workspace, docker, healthy, monkeypatch
+):
+    """사이드카도 같다 — 조회 실패 뒤에 해시 이름의 사이드카를 또 세우지 않는다 (#889 qa)."""
+    with_sidecar(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("two")
+    old = f"aaestro-{record.deployment_id}-alpha--mcp-search"
+    next(c for c in docker.created if c["name"] == sidecar_name(record))["name"] = old
+    before_889(docker, store, record.deployment_id)
+    find = docker.find
+
+    def hiccup(name: str) -> str | None:
+        if name == old:
+            raise RuntimeError("daemon hiccup")
+        return find(name)
+
+    monkeypatch.setattr(docker, "find", hiccup)
+    second = wired_manager(workspace, docker, store)
+    with structlog.testing.capture_logs() as logs:
+        [after] = await second.reattach()
+
+    assert after.status == DeploymentStatus.LOST
+    assert no_hashed_rows(store, record.deployment_id), "조회가 실패했는데 해시 이름을 적었다"
+    assert find(sidecar_name(record)) is None, "옛 사이드카 옆에 해시 이름으로 또 세웠다"
+    warned = [
+        e for e in logs if e["event"] == "former mcp sidecar not adopted; lookup or record failed"
+    ]
+    assert [(e["mcp_server"], e["error_code"]) for e in warned] == [("search", "INTERNAL_001")]
+
+    monkeypatch.setattr(docker, "find", find)
+    third = wired_manager(workspace, docker, store)
+    await third.reattach()
+
+    assert third.sidecar_hosts(record.deployment_id, "alpha") == {"search": old}
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+async def test_a_name_that_cannot_be_recorded_loses_only_its_deployment(workspace, docker, healthy):
+    """표 기록 실패 (STOR_003) 도 그 배포만 닫는다 — `reattach()` 가 멈추지 않는다 (#889 qa)."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    broken = await first.deploy("wired")
+    fine = await first.deploy("wired")
+    before_889(docker, store, broken.deployment_id)
+    old = prehash_container_name(broken.deployment_id, "alpha", 0)
+    # 그 옛 이름이 이미 다른 키에 적혀 있다 — 기록이 STOR_003 으로 실패한다
+    store.ensure_name(NameRow(old, "dep-other", "alpha", NameKind.AGENT, "0"))
+
+    touched = {r.deployment_id: r for r in await wired_manager(workspace, docker, store).reattach()}
+
+    assert touched[broken.deployment_id].status == DeploymentStatus.LOST
+    assert touched[fine.deployment_id].status == DeploymentStatus.READY
+    assert no_hashed_rows(store, broken.deployment_id)
+    await first.launcher.stop_all()
+
+
+async def test_an_adopted_replica_is_restarted_under_its_former_name(
+    workspace, docker, healthy, monkeypatch
+):
+    """#889 qa — 넘겨받은 레플리카의 재시작은 표의 옛 이름으로 다시 만든다."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    before_889(docker, store, record.deployment_id)
+    old = prehash_container_name(record.deployment_id, "alpha", 0)
+    second = wired_manager(workspace, docker, store)
+    [after] = await second.reattach()
+    assert after.status == DeploymentStatus.READY, after.error
+    launched = second.launcher.launched[launched_key(second.launcher, "alpha", 0)]
+    created_before = len(docker.created)
+
+    async def sick_until_replaced(self: ControlClient) -> HealthStatus:
+        # 새 컨테이너가 만들어지기 전까지는 아프다 — 백오프 뒤의 재확인이 재시작을 건너뛰지 않게
+        replaced = len(docker.created) > created_before
+        return HealthStatus(status=HealthState.HEALTHY if replaced else HealthState.UNHEALTHY)
+
+    monkeypatch.setattr(ControlClient, "health", sick_until_replaced)
+    launched.lifecycle.record_health(healthy=False, threshold=1)
+    await second.launcher._restart(launched)
+
+    [recreated] = [c for c in docker.created[created_before:] if is_container(c, "alpha")]
+    assert recreated["name"] == old
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+async def test_a_caller_reaches_an_adopted_callee_under_its_former_name(workspace, docker, healthy):
+    """#889 qa — 넘겨받은 callee 의 옛 이름이 caller 의 peers 에 실린다 (해시 이름이 아니다)."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    before_889(docker, store, record.deployment_id)
+    old = prehash_container_name(record.deployment_id, "alpha", 0)
+    second = wired_manager(workspace, docker, store)
+    await second.reattach()
+
+    beta = second.launcher.launched[launched_key(second.launcher, "beta", 0)]
+    alpha_port = next(a.a2a_port for a in record.agents if a.name == "alpha")
+    assert beta.restart_args["secrets"][A2A_PEERS_ENV] == f"alpha={old}:{alpha_port}"
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+async def test_a_rolled_back_deployment_drops_its_names(manager, docker, monkeypatch):
+    """되감겨 FAILED 로 끝난 배포의 이름 행은 남지 않는다 — 다시 쓰이지 않는다 (#889 qa)."""
+    original = docker.create
+    calls = {"n": 0}
+
+    def flaky(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("daemon hiccup")
+        return original(**kwargs)
+
+    monkeypatch.setattr(docker, "create", flaky)
+
+    with pytest.raises(AaestroError):
+        await manager.deploy("two")
+
+    [record] = manager.deployments()
+    assert record.status == DeploymentStatus.FAILED
+    assert manager.store.names_of(record.deployment_id) == []
 
 
 # --- 해체가 남긴 사이드카의 quota 몫 (#476 리뷰) ---------------------------------------

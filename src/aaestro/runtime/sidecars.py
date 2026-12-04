@@ -25,7 +25,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import structlog
 
-from aaestro.core.errors import AaestroError
+from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import ResourceSpec, sidecar_host
 from aaestro.runtime.docker.engine import (
     AGENT_LABEL,
@@ -77,11 +77,6 @@ SIDECAR_HOME: Final = "/tmp"  # noqa: S108 — 컨테이너 안 경로, read-onl
 
 PROXY_ENV_KEYS: Final = ("HTTPS_PROXY", "https_proxy")
 """사이드카가 소유 에이전트에게서 물려받는 이그레스 배선 — 이 밖의 에이전트 env 는 주지 않는다."""
-
-
-def sidecar_network(deployment: str, agent: str) -> str:
-    """The hashed sidecar network name — 그 사이드카와 (있으면) 이그레스 프록시만 붙는다 (#889)."""
-    return hashed_name(NameKind.NETWORK, deployment, agent)
 
 
 def prehash_sidecar_network(deployment: str, agent: str) -> str:
@@ -231,16 +226,21 @@ class McpSidecars:
             name = self.names.sidecar(deployment, agent, server.name)
             await self._ensure(deployment, agent, server, env, network, name, reuse=reuse)
 
-    async def adopt(self, manifest: AgentManifest, *, deployment: str) -> None:
+    async def adopt(self, manifest: AgentManifest, *, deployment: str) -> bool:
         """Record the former names of a pre-#889 deployment's sidecars — 재부착이 기동 전에 부른다.
 
         표에 행이 없는 서버만 본다: #476 이름, 없으면 그 이전 이름의 사이드카를 찾아
         라벨 (에이전트 · 서버 · 배포) 이 이 배포의 것일 때만 그 이름과 네트워크를 표에 적는다
         — 그 뒤의 재사용 · 주소 · 정리가 옛 이름을 그대로 쓴다. 라벨 없는 더 옛 것은 이 배포가
         그 에이전트를 선언한 유일한 배포일 때만. 라벨이 맞지 않으면 넘겨받지 않고 WARN 한다 —
-        새 이름으로 새로 선다. 조회 실패는 넘겨받지 않는 쪽으로 닫는다 (WARN).
+        새 이름으로 새로 선다.
+
+        Returns:
+            조회 · 표 기록이 실패한 서버가 있으면 False (WARN) — 호출자가 해시 이름을 쓰기 전에
+            그 배포를 닫아 다음 재부착이 다시 넘겨받게 한다.
         """
         agent = manifest.name
+        adopted = True
         for server in sidecars_of(manifest):
             if self.names.find(NameKind.SIDECAR, deployment, agent, server.name) is not None:
                 continue
@@ -263,19 +263,31 @@ class McpSidecars:
                             or (owner is None and not await self._taken_over(agent, deployment))
                         )
                     )
-                except Exception as err:  # noqa: BLE001 — 가르지 못하면 넘겨받지 않는다
-                    log.warning("former mcp sidecar not adopted; lookup failed", agent=agent,
-                                deployment_id=deployment, mcp_server=server.name,
-                                error=type(err).__name__)  # fmt: skip
+                    if mine:
+                        self.names.ensure(
+                            NameKind.SIDECAR, deployment, agent, server.name, name=old
+                        )
+                        self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
+                except Exception as err:  # noqa: BLE001 — 가르지 못하면 넘겨받지 않고 호출자가 닫는다
+                    log.warning(
+                        "former mcp sidecar not adopted; lookup or record failed",
+                        agent=agent,
+                        deployment_id=deployment,
+                        mcp_server=server.name,
+                        error_code=(
+                            err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001
+                        ),
+                        error=type(err).__name__,
+                    )
+                    adopted = False
                     break
                 if not mine:
                     log.warning("former mcp sidecar not adopted; labels do not match",
                                 agent=agent, deployment_id=deployment, mcp_server=server.name,
                                 container_id=found[:12])  # fmt: skip
                     continue
-                self.names.ensure(NameKind.SIDECAR, deployment, agent, server.name, name=old)
-                self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
                 break
+        return adopted
 
     async def stop(self, agent: str, *, deployment: str) -> bool:
         """Remove the deployment's sidecars and their network — 정리는 실패해도 끝까지 간다.
@@ -536,6 +548,5 @@ __all__ = [
     "ProxyAttachment",
     "sidecar_env",
     "sidecar_kwargs",
-    "sidecar_network",
     "sidecars_of",
 ]

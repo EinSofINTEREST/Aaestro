@@ -1064,11 +1064,17 @@ class DeploymentManager:
         touched: list[DeploymentRecord] = []
         for record in self.store.list():
             if record.status in (DeploymentStatus.READY, DeploymentStatus.LOST):
-                await self._adopt_names(record)
+                named = await self._adopt_names(record)
                 # 붙기 전에 쥔다 — lost 로 두는 어떤 경로든 컨테이너는 남아 포트를 쥔다 (#671)
                 conflict = await self._reserve_ports(record)
                 if conflict is not None and record.status == DeploymentStatus.READY:
                     self._mark_lost(record, f"a2a port already held: {conflict}", touched)
+                    self._revoke_orphaned_identities(record)
+                    continue
+                if not named and record.status == DeploymentStatus.READY:
+                    # 뒤의 단계가 해시 이름을 표에 먼저 적으면 옛 이름을 다시는 넘겨받지 못한다 —
+                    # 여기서 닫고 다음 재부착 · 해체가 다시 넘겨받는다
+                    self._mark_lost(record, "former container names not adopted", touched)
                     self._revoke_orphaned_identities(record)
                     continue
             if record.status == DeploymentStatus.STARTING:
@@ -1421,8 +1427,11 @@ class DeploymentManager:
     def _labels_match(
         self, labels: Mapping[str, str], deployment_id: str, name: str, replica: int
     ) -> bool:
-        """옛 이름의 컨테이너가 이 레플리카의 것인가 — 있는 라벨은 모두 같아야 한다."""
-        if labels.get(AGENT_LABEL, name) != name:
+        """옛 이름의 컨테이너가 이 레플리카의 것인가.
+
+        에이전트 라벨은 같아야 하고 (사이드카와 같은 기준), 레플리카 라벨은 있으면 같아야 한다.
+        """
+        if labels.get(AGENT_LABEL) != name:
             return False
         if labels.get("aaestro.replica", str(replica)) != str(replica):
             return False
@@ -1431,26 +1440,44 @@ class DeploymentManager:
             return self._sole_holder(deployment_id, name)
         return owner == deployment_id
 
-    async def _adopt_names(self, record: DeploymentRecord) -> None:
+    async def _adopt_names(self, record: DeploymentRecord) -> bool:
         """#889 이전 배포의 옛 이름을 표에 적는다 — 재부착의 다른 어느 단계보다 먼저.
 
         배선 (peers · 사이드카 주소 · 네트워크) 이 표의 이름으로 만들어지므로, 그 전에 넘겨받을 옛
         이름이 적혀 있어야 한다. 선언을 읽지 못하면 사이드카는 건너뛴다 — 뒤의 단계가 lost 로 둔다.
+
+        Returns:
+            조회 · 표 기록이 하나라도 실패했으면 False — 호출자가 해시 이름을 쓰기 전에 닫는다.
         """
         names = self.launcher.names
+        adopted = True
         for agent in record.agents:
             if names.find(NameKind.AGENT, record.deployment_id, agent.name, str(agent.replica)):
                 continue
-            with contextlib.suppress(Exception):  # 조회 실패는 뒤의 단계가 각자 닫는 쪽으로 본다
+            try:
                 await self._find_container(record, agent.name, agent.replica)
+            except Exception as err:  # noqa: BLE001 — 이 배포만 닫는다; 다른 배포는 계속 붙는다
+                self._bind_log(record).warning(
+                    "former container name not adopted; lookup or record failed",
+                    agent=agent.name,
+                    replica=agent.replica,
+                    error_code=err.code
+                    if isinstance(err, AaestroError)
+                    else ErrorCode.INTERNAL_001,
+                    error=type(err).__name__,
+                )
+                adopted = False
         try:
             manifests = self._agents_of(self.catalog.graph(record.graph))
         except AaestroError:
-            return
+            return adopted
         sidecars = self.sidecars
         for manifest in manifests:
-            if manifest.name in record.declared:
-                await sidecars.adopt(manifest, deployment=record.deployment_id)
+            if manifest.name in record.declared and not await sidecars.adopt(
+                manifest, deployment=record.deployment_id
+            ):
+                adopted = False
+        return adopted
 
     async def _live(
         self, record: DeploymentRecord, agent: DeployedAgent

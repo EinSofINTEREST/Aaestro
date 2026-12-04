@@ -78,10 +78,14 @@ label instead: `docker ps -a --filter label=aaestro.agent=<agent>` (also `aaestr
 `aaestro-<deployment>-<agent>-<replica>` / `aaestro-<deployment>-<agent>--mcp-<server>` (deployment ids)
 or the older `aaestro-<agent>-<replica>` / `aaestro-<agent>--mcp-<server>`.
 
-1. **Upgrade the control plane first, then the egress proxy and agent images.** The registry now
-   answers `deployment_id` and `sidecars` on `POST /v1/access/identities`; a proxy that does not get the
-   `sidecars` key still computes the sidecar's old name, which is the right address for a sidecar started
-   before the upgrade.
+1. **Upgrade the control plane first, then the egress proxy and agent images — and do not create or
+   redeploy a deployment that has sidecars until the proxy is upgraded.** The registry now answers
+   `deployment_id` and `sidecars` on `POST /v1/access/identities`. A sidecar the new control plane
+   starts has a hashed name only. An old proxy ignores `sidecars` and computes the #476 name, and an old
+   agentd image (including a custom image baked on an old base, in a deployment without the proxy)
+   ignores `AAESTRO_MCP_SIDECARS` and does the same, so that deployment's sidecar MCP calls fail.
+   Rebuild custom images on the new base before deploying them. An old-named sidecar taken over from
+   before the upgrade keeps its name and still works with an old proxy and an old agentd.
 2. After the restart the control plane reattaches old containers: for a replica or sidecar with
    no row in the name table it looks for the old-named container and takes it over only if its labels
    (deployment, agent, replica) match (a container with no deployment label only if no other live

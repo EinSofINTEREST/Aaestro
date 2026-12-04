@@ -395,7 +395,6 @@ def test_a_deployments_sidecar_is_reached_only_from_its_own_network(base_image):
     """
     from aaestro.core.manifest import McpServerSpec, sidecar_url
     from aaestro.runtime.names import NameKind, hashed_name
-    from aaestro.runtime.sidecars import sidecar_network
 
     tag = uuid.uuid4().hex[:6]
     agent = f"reach-{tag}"
@@ -404,7 +403,7 @@ def test_a_deployments_sidecar_is_reached_only_from_its_own_network(base_image):
         name="search", transport="streamable-http", sidecar={"image": "mcp/search:0.3.0"}
     )
     hosts = {dep: hashed_name(NameKind.SIDECAR, dep, agent, "search") for dep in (dep_a, dep_b)}
-    nets = {dep: sidecar_network(dep, agent) for dep in (dep_a, dep_b)}
+    nets = {dep: hashed_name(NameKind.NETWORK, dep, agent) for dep in (dep_a, dep_b)}
 
     def reach(from_dep: str, to_dep: str) -> str:
         return docker(

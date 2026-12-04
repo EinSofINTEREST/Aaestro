@@ -1260,7 +1260,7 @@ run scope 대상 (`run:<run_id>:<alias>`, #608) 은 선언 파일이 아니라 r
 `deployment_id` 로 #889 이전 이름 (`aaestro-<deployment>-<agent>--mcp-<server>`) 을 계산하고, 그 키도 없으면 배포 id
 도입 전 이름 (`aaestro-<agent>--mcp-<server>`) 으로 찾으며 로그를 남긴다. 살아 있는 에이전트의
 `deployment_id` 가 `null` 이면 거절한다. **control
-plane (레지스트리) 을 먼저 업그레이드하고** 프록시를 그 뒤에 올린다.
+plane (레지스트리) 을 먼저 업그레이드하고** 프록시를 그 뒤에 올린다. 프록시를 올리기 전에는 사이드카를 가진 배포를 새로 만들거나 재배포하지 않는다 — 새 control plane 이 띄운 사이드카는 해시 이름뿐이라 옛 프록시 (프록시 없는 배포는 옛 agentd 이미지) 가 그 주소를 계산하지 못한다. 커스텀 이미지는 새 base 로 다시 굽는다.
 
 ### `POST /v1/access/runs` — 강제 지점
 

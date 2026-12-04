@@ -330,7 +330,9 @@ Network). 외부로 나가는 호출은 전부 **egress proxy** 를 거치고, �
    (`aaestro-{agent}--mcp-{server}`) 으로 가며 로그를 남기고, `deployment_id` 가 `null` 이면 거절한다. 프록시 없는 배포의 agentd 는
    runtime 이 넣는 env `AAESTRO_MCP_SIDECARS` (JSON) 로 주소를 얻고, 없으면 `AAESTRO_DEPLOYMENT_ID` 로 옛 계산을 하며, 깨진 JSON 은 `CFG_001` 이다. 원격 MCP 세션 id 는
    (에이전트, 서버, 배포) 에 묶어 봉인하므로 한 배포의 신원으로 연 세션은 다른 배포에서 거절된다. 업그레이드는
-   control plane (레지스트리) 먼저다
+   control plane (레지스트리) 다음 이그레스 프록시 순이고, 프록시를 올리기 전에는 사이드카를 가진 배포를 새로 만들거나
+   재배포하지 않는다 — 새로 띄운 사이드카는 해시 이름뿐이라 옛 프록시 · 옛 agentd 이미지 (프록시 없는 배포) 는
+   #476 이름을 계산해 닿지 못한다 (커스텀 이미지는 새 base 로 다시 굽는다). 넘겨받은 옛 이름 사이드카는 옛 구성과도 맞다
 
 ### 공유 프록시에서 사이드카로 옮기는 계기
 
