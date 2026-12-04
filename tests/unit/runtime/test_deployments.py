@@ -2467,6 +2467,70 @@ async def test_teardown_drops_the_names_and_a_lost_deployment_keeps_them(
     assert manager.store.names_of(record.deployment_id) == []
 
 
+async def test_a_sidecar_stop_that_raises_does_not_skip_the_rest_of_the_teardown(
+    workspace, docker, healthy, monkeypatch
+):
+    """사이드카 정리 하나가 예외를 내도 다른 에이전트 · 신원 회수 · 포트 해제는 계속된다 —
+    그 배포는 LOST 로 남아 다음 해체가 다시 본다 (PR #920 리뷰)."""
+    with_sidecar(workspace)
+    manager = wired_manager(workspace, docker)
+    registry = with_access(manager)
+    record = await manager.deploy("two")
+    from aaestro.runtime.sidecars import McpSidecars
+
+    stop, stopped = McpSidecars.stop, []
+
+    async def flaky(self, agent: str, *, deployment: str) -> bool:
+        stopped.append(agent)
+        if agent == "alpha":
+            raise RuntimeError("table unreachable")
+        return await stop(self, agent, deployment=deployment)
+
+    monkeypatch.setattr(McpSidecars, "stop", flaky)
+
+    after = await manager.teardown(record.deployment_id)
+
+    assert after.status == DeploymentStatus.LOST
+    assert sorted(stopped) == ["alpha", "beta"]
+    for agent in record.agents:
+        with pytest.raises(AaestroError):
+            registry.identify(agent.access_credential)
+    await manager.launcher.stop_all()
+
+
+def failing_drop(store, times: int = 1) -> list[str]:
+    """첫 `times` 번의 이름 표 정리가 실패하는 저장소 — 종결 기록 뒤의 정리 실패를 재현한다."""
+    drop, failed = store.drop_names, []
+
+    def flaky(deployment_id: str) -> None:
+        if len(failed) < times:
+            failed.append(deployment_id)
+            raise AaestroError(ErrorCategory.STORAGE, "STOR_003", "names not dropped")
+        drop(deployment_id)
+
+    store.drop_names = flaky
+    return failed
+
+
+async def test_a_stopped_deployment_whose_names_were_not_dropped_drops_them_on_teardown(
+    workspace, docker, healthy
+):
+    """STOPPED 를 적은 뒤 이름 정리가 실패해도 해체를 다시 부르면 지운다 (PR #920 리뷰)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    record = await manager.deploy("wired")
+    failed = failing_drop(manager.store)
+
+    with pytest.raises(AaestroError):
+        await manager.teardown(record.deployment_id)
+    assert failed == [record.deployment_id]
+    assert manager.get(record.deployment_id).status == DeploymentStatus.STOPPED
+    assert len(manager.store.names_of(record.deployment_id)) == 2
+
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.STOPPED
+    assert manager.store.names_of(record.deployment_id) == []
+
+
 # --- 배포의 모델 override (#358) ----------------------------------------------------
 
 
@@ -4963,6 +5027,7 @@ async def test_reattach_verifies_and_reserves_an_old_named_container(
     assert set(verified) == legacy_ids, "옛 이름 컨테이너의 격리를 대조하지 않았다"
     assert second.launcher.ports is not None
     assert set(second.launcher.ports.assigned.values()) == held
+    await second.launcher.stop_all()
     await first.launcher.stop_all()
 
 
@@ -5010,9 +5075,12 @@ async def test_a_failed_former_name_lookup_writes_no_hashed_name_and_is_retried(
     assert [(e["agent"], e["error_code"]) for e in warned] == [("alpha", "INTERNAL_001")]
 
     monkeypatch.setattr(docker, "find", find)
-    await wired_manager(workspace, docker, store).reattach()
+    third = wired_manager(workspace, docker, store)
+    await third.reattach()
 
     assert old in {r.name for r in store.names_of(record.deployment_id)}
+    await third.launcher.stop_all()
+    await second.launcher.stop_all()
     await first.launcher.stop_all()
 
 
@@ -5052,6 +5120,28 @@ async def test_a_failed_former_sidecar_lookup_writes_no_hashed_name_and_is_retri
     await third.reattach()
 
     assert third.sidecar_hosts(record.deployment_id, "alpha") == {"search": old}
+    await third.launcher.stop_all()
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+async def test_an_old_record_without_declared_agents_still_adopts_its_former_sidecar(
+    workspace, docker, healthy
+):
+    """`declared` 가 비어 있는 옛 기록도 레플리카의 에이전트로 사이드카 이름을 넘겨받는다."""
+    with_sidecar(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("two")
+    old = f"aaestro-{record.deployment_id}-alpha--mcp-search"
+    next(c for c in docker.created if c["name"] == sidecar_name(record))["name"] = old
+    before_889(docker, store, record.deployment_id)
+    store.upsert(DeploymentRecord(**{**store.get(record.deployment_id).__dict__, "declared": ()}))
+
+    second = wired_manager(workspace, docker, store)
+    await second.reattach()
+
+    assert second.sidecar_hosts(record.deployment_id, "alpha") == {"search": old}
     await second.launcher.stop_all()
     await first.launcher.stop_all()
 
@@ -5068,11 +5158,13 @@ async def test_a_name_that_cannot_be_recorded_loses_only_its_deployment(workspac
     # 그 옛 이름이 이미 다른 키에 적혀 있다 — 기록이 STOR_003 으로 실패한다
     store.ensure_name(NameRow(old, "dep-other", "alpha", NameKind.AGENT, "0"))
 
-    touched = {r.deployment_id: r for r in await wired_manager(workspace, docker, store).reattach()}
+    second = wired_manager(workspace, docker, store)
+    touched = {r.deployment_id: r for r in await second.reattach()}
 
     assert touched[broken.deployment_id].status == DeploymentStatus.LOST
     assert touched[fine.deployment_id].status == DeploymentStatus.READY
     assert no_hashed_rows(store, broken.deployment_id)
+    await second.launcher.stop_all()
     await first.launcher.stop_all()
 
 
@@ -5143,6 +5235,33 @@ async def test_a_rolled_back_deployment_drops_its_names(manager, docker, monkeyp
 
     [record] = manager.deployments()
     assert record.status == DeploymentStatus.FAILED
+    assert manager.store.names_of(record.deployment_id) == []
+
+
+async def test_a_rolled_back_deployment_keeps_its_cause_when_names_are_not_dropped(
+    manager, docker, monkeypatch
+):
+    """되감기의 이름 정리가 실패해도 기동 실패의 원인이 올라가고, 해체가 이름을 지운다."""
+    original = docker.create
+    calls = {"n": 0}
+
+    def flaky(**kwargs):
+        calls["n"] += 1
+        if calls["n"] == 2:
+            raise RuntimeError("daemon hiccup")
+        return original(**kwargs)
+
+    monkeypatch.setattr(docker, "create", flaky)
+    failing_drop(manager.store)
+
+    with pytest.raises(AaestroError) as raised:
+        await manager.deploy("two")
+
+    assert raised.value.code != "STOR_003"
+    [record] = manager.deployments()
+    assert record.status == DeploymentStatus.FAILED
+    assert manager.store.names_of(record.deployment_id) != []
+    assert (await manager.teardown(record.deployment_id)).status == DeploymentStatus.FAILED
     assert manager.store.names_of(record.deployment_id) == []
 
 

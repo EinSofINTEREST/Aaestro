@@ -239,7 +239,9 @@ class McpSidecars:
 
         옛 사이드카가 사라졌어도 이 배포의 에이전트 컨테이너 (``agent_containers``) 가 옛 네트워크에
         붙어 있으면 그 네트워크를 적는다 — 새 해시 네트워크에 사이드카를 되살리면
-        에이전트와 떨어진다. 네트워크 행은 사이드카 행보다 먼저 적는다: 표에 다중 행 트랜잭션이
+        에이전트와 떨어진다. 그 체계의 옛 사이드카 이름도 적는다 (그 이름의 컨테이너가 없을 때만) —
+        프록시 없는 옛 에이전트는 사이드카 주소를 그 이름으로 계산한다. 네트워크 행은 사이드카
+        행보다 먼저 적는다: 표에 다중 행 트랜잭션이
         없으므로, 사이드카 행이 있으면 네트워크 행도 있다는 순서로 반쪽 기록을 막는다.
 
         Args:
@@ -251,8 +253,11 @@ class McpSidecars:
         """
         agent = manifest.name
         servers = sidecars_of(manifest)
+        held: str | None = None
         try:
-            if servers and self.names.find(NameKind.NETWORK, deployment, agent) is None:
+            if servers:
+                held = self.names.find(NameKind.NETWORK, deployment, agent)
+            if servers and held is None:
                 attached: set[str] = set()
                 for container_id in agent_containers:
                     attached.update(await asyncio.to_thread(self.client.networks_of, container_id))
@@ -261,13 +266,22 @@ class McpSidecars:
                     legacy_sidecar_network(agent),
                 ):
                     if network in attached:
-                        self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
+                        held = self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
                         break
         except Exception as err:  # noqa: BLE001 — 가르지 못하면 넘겨받지 않고 호출자가 닫는다
             self._adopt_failed(agent, deployment, servers[0].name, err)
             return False
         adopted = True
         for server in servers:
+            # 옛 네트워크를 지켰으면 사라진 사이드카도 그 체계의 옛 이름으로 되살린다 — 프록시 없는
+            # 옛 에이전트는 그 이름을 계산해 찾는다
+            revive = {
+                prehash_sidecar_network(deployment, agent): sidecar_host(
+                    deployment, agent, server.name
+                ),
+                legacy_sidecar_network(agent): legacy_sidecar_name(agent, server.name),
+            }.get(held or "")
+            missing: set[str] = set()
             for old, network in (
                 (sidecar_host(deployment, agent, server.name),
                  prehash_sidecar_network(deployment, agent)),
@@ -278,6 +292,7 @@ class McpSidecars:
                         break
                     found = await asyncio.to_thread(self.client.find, old)
                     if found is None:
+                        missing.add(old)
                         continue
                     labels = await asyncio.to_thread(self.client.labels_of, found)
                     owner = labels.get(DEPLOYMENT_LABEL)
@@ -305,6 +320,16 @@ class McpSidecars:
                                 container_id=found[:12])  # fmt: skip
                     continue
                 break
+            else:
+                # 그 이름의 컨테이너가 남아 있으면 (남의 것일 수 있다) 이름을 가져오지 않는다
+                if revive is not None and revive in missing:
+                    try:
+                        self.names.ensure(
+                            NameKind.SIDECAR, deployment, agent, server.name, name=revive
+                        )
+                    except Exception as err:  # noqa: BLE001 — 위와 같다
+                        self._adopt_failed(agent, deployment, server.name, err)
+                        adopted = False
         return adopted
 
     @staticmethod
@@ -331,7 +356,8 @@ class McpSidecars:
         사이드카를 지운 뒤라 다음 해체가 다시 지우러 오지 않는다 — 다음 정리까지 남을 수 있다).
 
         Returns:
-            지우지 못한 사이드카 · 이 배포의 사이드카 네트워크가 있거나 목록을 읽지 못했으면 True —
+            지우지 못한 사이드카 · 이 배포의 사이드카 네트워크가 있거나 목록 · 네트워크 이름을 읽지
+            못했으면 True —
             이름이 배포마다 달라 다음 배포가 대신 갈아 끼우지 않으므로 호출자가 배포를 LOST 로 두고
             다음 해체가 다시 지운다.
         """
@@ -357,10 +383,17 @@ class McpSidecars:
             left |= not await self._discard(agent, container_id)
         # 배포마다 따로인 네트워크라 남기면 다음 해체 말고는 지울 쪽이 없다 — 남은 것으로 센다.
         # 옛 네트워크는 세지 않는다: 옛 사이드카를 지운 뒤라 다음 해체가 다시 지우러 오지 않는다
-        recorded = self.names.find(NameKind.NETWORK, deployment, agent)
-        left |= await self._drop_network(
-            agent, recorded or prehash_sidecar_network(deployment, agent)
-        )
+        try:
+            recorded = self.names.find(NameKind.NETWORK, deployment, agent)
+        except Exception as err:  # noqa: BLE001 — 이름을 모르면 네트워크를 남기고 다음 해체가 다시 본다
+            log.warning(
+                "mcp sidecar network name could not be read", agent=agent, error=type(err).__name__
+            )
+            left = True
+        else:
+            left |= await self._drop_network(
+                agent, recorded or prehash_sidecar_network(deployment, agent)
+            )
         if legacy_removed and not legacy_spared:
             await self._drop_network(agent, legacy_sidecar_network(agent))
         return left

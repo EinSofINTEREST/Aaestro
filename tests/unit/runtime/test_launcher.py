@@ -12,6 +12,7 @@ import threading
 from pathlib import Path
 
 import pytest
+import structlog.testing
 import yaml
 
 from aaestro.core.agent import AGENT_TOKEN_ENV
@@ -893,6 +894,26 @@ async def test_adopt_refuses_a_container_whose_limits_cannot_be_read():
     assert agents.launched == {}
 
 
+async def test_adopt_refuses_when_the_sidecar_name_table_cannot_be_read():
+    """사이드카 이름 조회가 실패하면 그 레플리카만 붙이지 않는다 — 재부착 전체가 멈추지 않는다
+    (PR #920 리뷰)."""
+    client = FakeDockerClient()
+    agents = launcher(client)
+    find = agents.names.find
+
+    def unreadable(kind, *args, **kwargs):
+        if kind is NameKind.SIDECAR:
+            raise RuntimeError("table unreachable")
+        return find(kind, *args, **kwargs)
+
+    agents.names.find = unreadable  # type: ignore[method-assign]
+
+    assert await adopt_first(client, agents, with_sidecar_cpu("1.0")) is False
+    assert agents.launched == {}
+    assert (TEST_DEPLOYMENT, "echo") not in agents.sidecars_held
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") != "remembered"
+
+
 async def test_adopt_counts_a_sidecar_as_the_larger_of_declared_and_held():
     """사이드카 몫은 서버마다 max(지금 선언, 실제 한도) — 줄인 선언으로 과소 계산하지 않는다."""
     from aaestro.runtime.sidecars import McpSidecars
@@ -1392,3 +1413,28 @@ async def test_stop_keeps_the_port_while_a_cut_replacement_is_still_settling(rem
         await agents.stop(worker.name, deployment=TEST_DEPLOYMENT)
     assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None
     assert not agents.orphans_of(worker.name, deployment=TEST_DEPLOYMENT)
+
+
+async def test_a_failed_start_cleans_up_with_the_name_it_chose_even_if_the_table_is_unreadable():
+    """기동 실패 정리가 이름 표를 다시 읽지 않는다 — 읽기가 실패해도 원래 실패가 올라가고
+    기동 중 기록이 지워진다 (PR #920 리뷰)."""
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class Unreadable(InMemoryNames):
+        def names_of(self, deployment_id: str):
+            raise RuntimeError("table unreachable")
+
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup"))),
+        names=ContainerNames(Unreadable()),
+    )
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError):
+        await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
+
+    assert not agents._starting
+    assert not agents._admitted
+    # 고른 이름을 쓰므로 표를 다시 읽지 않는다 — 정리 추적을 놓쳤다는 WARN 이 없다
+    assert not [
+        e for e in logs if e["event"] == "failed launch cleanup not tracked; name lookup failed"
+    ]

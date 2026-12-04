@@ -612,6 +612,29 @@ async def test_stop_leaves_the_network_when_the_sidecars_cannot_be_listed():
     assert docker.removed_networks == []
 
 
+async def test_stop_counts_an_unreadable_network_name_as_left_and_keeps_the_row():
+    """네트워크 이름을 읽지 못하면 사이드카는 지우되 네트워크는 남기고 True 다 — 예외로 해체를
+    멈추지 않는다 (PR #920 리뷰). 행은 남아 다음 해체가 그 이름으로 지운다."""
+    store = FlakyNames()
+    docker = FakeDockerClient()
+    sidecars = McpSidecars(docker, names=ContainerNames(store))
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
+    store.fail_lookup = True
+
+    with structlog.testing.capture_logs() as logs:
+        assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is True
+
+    assert docker.removed  # 사이드카는 지웠다
+    assert docker.removed_networks == []
+    assert [e["event"] for e in logs if e["log_level"] == "warning"] == [
+        "mcp sidecar network name could not be read"
+    ]
+    store.fail_lookup = False
+    assert sidecars.names.find(NameKind.NETWORK, DEPLOYMENT, "researcher") is not None
+    assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is False
+    assert docker.removed_networks == [hashed_name(NameKind.NETWORK, DEPLOYMENT, "researcher")]
+
+
 @pytest.mark.parametrize(
     ("held", "cleaned", "left"),
     [(True, False, False), (False, True, False), (RuntimeError("store down"), False, True)],
@@ -869,10 +892,19 @@ async def test_adopt_never_leaves_a_sidecar_row_without_its_network_row():
 
 
 @pytest.mark.parametrize(
-    "old_network", [f"aaestro-{DEPLOYMENT}-researcher--mcp", "aaestro-researcher--mcp"]
+    ("old_network", "old_sidecar"),
+    [
+        (f"aaestro-{DEPLOYMENT}-researcher--mcp", f"aaestro-{DEPLOYMENT}-researcher--mcp-search"),
+        ("aaestro-researcher--mcp", "aaestro-researcher--mcp-search"),
+    ],
 )
-async def test_adopt_keeps_the_agents_former_network_when_the_sidecar_is_gone(old_network):
-    """옛 사이드카가 사라져도 이 배포의 에이전트가 붙은 옛 네트워크에 사이드카가 되살아난다."""
+async def test_adopt_keeps_the_agents_former_network_when_the_sidecar_is_gone(
+    old_network, old_sidecar
+):
+    """옛 사이드카가 사라져도 이 배포의 에이전트가 붙은 옛 네트워크에 옛 이름으로 되살아난다.
+
+    프록시 없는 옛 에이전트는 사이드카 주소를 그 체계의 옛 이름으로 계산한다 (PR #920 리뷰).
+    """
     docker = FakeDockerClient(attached=("aaestro-internal", old_network))
     sidecars = McpSidecars(docker)
 
@@ -882,6 +914,18 @@ async def test_adopt_keeps_the_agents_former_network_when_the_sidecar_is_gone(ol
     await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT, reuse=True)
 
     assert docker.created[-1]["network"] == old_network
+    assert docker.created[-1]["name"] == old_sidecar
+
+
+async def test_adopt_leaves_a_former_name_still_held_by_a_container_it_does_not_own():
+    """옛 이름의 컨테이너가 남의 것이면 그 이름을 가져오지 않는다 — 해시 이름으로 선다."""
+    docker = FakeDockerClient(attached=("aaestro-researcher--mcp",))
+    docker.create(name="aaestro-researcher--mcp-search", labels={"aaestro.agent": "someone-else"})
+    sidecars = McpSidecars(docker)
+
+    await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"])
+
+    assert sidecars.names.find(NameKind.SIDECAR, DEPLOYMENT, "researcher", "search") is None
 
 
 async def test_adopt_without_agent_containers_leaves_the_network_to_be_hashed():

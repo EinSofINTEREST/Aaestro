@@ -877,7 +877,7 @@ class DeploymentManager:
             for manifest in manifests:
                 if manifest.name not in attempted:
                     continue
-                if await self.sidecars.stop(manifest.name, deployment=deployment_id):
+                if await self._stop_sidecars(manifest.name, deployment_id):
                     survivors.append(manifest.name)
                     # 레플리카가 서지 못했어도 사이드카는 섰을 수 있다 — 남은 몫을 quota 에 센다
                     self.launcher.reserve_sidecars(manifest, deployment=deployment_id)
@@ -902,8 +902,12 @@ class DeploymentManager:
                     }
                 )
                 self.store.upsert(failed)
-                # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다
-                self.store.drop_names(deployment_id)
+                # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다.
+                # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
+                try:
+                    self.store.drop_names(deployment_id)
+                except AaestroError as drop_err:
+                    bound.warning("container names not dropped", error_code=drop_err.code)
             bound.error(
                 "deployment failed and was rolled back", agents=len(launched), error_code=_code(err)
             )
@@ -940,6 +944,8 @@ class DeploymentManager:
         if running is None:
             record = self.get(deployment_id)
             if record.status in (DeploymentStatus.STOPPED, DeploymentStatus.FAILED):
+                # 종결을 적은 뒤 이름 표 정리가 실패했을 수 있다 — 해체를 다시 부르면 다시 지운다
+                self.store.drop_names(deployment_id)
                 return record
             running = asyncio.create_task(self._teardown(record))
             self._teardowns[deployment_id] = running
@@ -983,7 +989,7 @@ class DeploymentManager:
             # 에이전트 정지가 실패해도 사이드카는 치운다 — 03 Placement 1, lifecycle 을 함께한다
             # 지우지 못한 사이드카는 다음 배포가 갈아 끼우지 않는다 (이름이 배포마다 다르다) — LOST
             for name in names:
-                if await self.sidecars.stop(name, deployment=record.deployment_id):
+                if await self._stop_sidecars(name, record.deployment_id):
                     survivors.append(name)  # 몫은 launcher 의 예약에 남는다 — 다음 해체가 놓는다
                 else:
                     self.launcher.release_sidecars(name, deployment=record.deployment_id)
@@ -1015,6 +1021,23 @@ class DeploymentManager:
         self.store.drop_names(record.deployment_id)
         self._bind_log(stopped).info("deployment stopped", agents=len(record.agents))
         return stopped
+
+    async def _stop_sidecars(self, agent: str, deployment_id: str) -> bool:
+        """`McpSidecars.stop` — 예상 밖의 예외도 남은 것으로 센다 (True).
+
+        사이드카 하나의 예외가 나머지 에이전트 · 신원 회수 · 포트 해제를 건너뛰지 않게 한다.
+        """
+        try:
+            return await self.sidecars.stop(agent, deployment=deployment_id)
+        except Exception as err:  # noqa: BLE001 — LOST 로 두고 다음 해체가 다시 본다
+            log.warning(
+                "mcp sidecars not stopped",
+                agent=agent,
+                deployment_id=deployment_id,
+                error_code=_code(err),
+                error=type(err).__name__,
+            )
+            return True
 
     async def _remove_orphans(self, agent: str, deployment_id: str) -> bool:
         """이 배포의 남은 컨테이너를 에이전트 라벨로 찾아 지운다 — launcher 의 핸들 없이.
@@ -1474,7 +1497,7 @@ class DeploymentManager:
             return adopted
         sidecars = self.sidecars
         for manifest in manifests:
-            if manifest.name in record.declared and not await sidecars.adopt(
+            if manifest.name in _agents_declared(record) and not await sidecars.adopt(
                 manifest,
                 deployment=record.deployment_id,
                 agent_containers=containers.get(manifest.name, ()),

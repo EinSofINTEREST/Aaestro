@@ -344,6 +344,8 @@ class AgentLauncher:
         # 버리지 못하게 센다 (#623)
         self._starting[slot] = self._starting.get(slot, 0) + 1
         started = False
+        # 기동이 고른 컨테이너 이름 — 실패 정리가 표를 다시 읽지 않고 이것을 쓴다
+        chosen: str | None = None
         try:
             # 검사와 등록 사이에 await 가 없어야 동시 기동이 둘 다 통과하지 못한다
             self.admit(manifest, deployment=deployment, replica=replica)
@@ -358,6 +360,7 @@ class AgentLauncher:
             # 그룹 선언은 컨테이너가 못 본다 — 읽는 쪽이 바이트 값만 넘긴다. 재시작이 이 start 를
             # 다시 지나므로 지금의 선언을 따른다
             quotas = None if self.groups is None else artifact_quota_env(manifest, self.groups)
+            chosen = self.names.agent(deployment, agent, replica)
             # 사이드카 주소는 표의 이름이다 — 프록시 없는 agentd 가 이것으로 부른다 (#889)
             sidecar_hosts = {
                 s.name: self.names.sidecar(deployment, agent, s.name)
@@ -380,7 +383,7 @@ class AgentLauncher:
                 image=image,
                 extra_networks=networks,
                 deployment=deployment,
-                name=self.names.agent(deployment, agent, replica),
+                name=chosen,
             )
 
             # 02 Lifecycle — 이미지는 배포 파이프라인이 굽는다 (Rule 1). runtime 이
@@ -436,7 +439,16 @@ class AgentLauncher:
         finally:
             reserved = self._admitted.pop((deployment, agent, replica), None)
             if reserved is not None and not started:
-                self._settle(reserved, deployment=deployment, replica=replica)
+                try:
+                    self._settle(reserved, deployment=deployment, replica=replica, name=chosen)
+                except Exception as err:  # noqa: BLE001 — 아래 기동 기록 정리를 막지 않는다
+                    log.warning(
+                        "failed launch cleanup not tracked; name lookup failed",
+                        deployment_id=deployment,
+                        agent=agent,
+                        replica=replica,
+                        error=type(err).__name__,
+                    )
             if not started and not replacing:
                 for port in cleared:
                     self.release_if_unowned(deployment, agent, replica, port)
@@ -451,7 +463,9 @@ class AgentLauncher:
                     if not self.replicas_of(agent, deployment=deployment):
                         self._forget(deployment, agent, manifest)
 
-    def _settle(self, manifest: AgentManifest, *, deployment: str, replica: int) -> None:
+    def _settle(
+        self, manifest: AgentManifest, *, deployment: str, replica: int, name: str | None = None
+    ) -> None:
         """실패 · 취소된 기동의 정리가 엔진에 넘어갔으면 끝날 때까지 quota 자리를 옮겨 쥔다.
 
         이름의 정리 **전부** 를 쥔다 — 같은 레플리카가 차례로 취소되면 여럿이다. 하나가 끝나면
@@ -461,14 +475,15 @@ class AgentLauncher:
         """
 
         # 표에 없으면 이 레플리카는 컨테이너를 만든 적이 없다 — 엔진이 쥔 정리도 없다
-        name = self.names.find(NameKind.AGENT, deployment, manifest.name, str(replica)) or ""
+        if name is None:
+            name = self.names.find(NameKind.AGENT, deployment, manifest.name, str(replica)) or ""
 
         def settled(done: asyncio.Future[Any]) -> None:
             helds = self._settling.pop(done, (deployment, []))[1]
             # 정리가 제거에 실패했으면 그 컨테이너를 이 자리의 선언으로 넘겨받는다 (#654)
             self._own_orphans(name, deployment=deployment, replica=replica, manifests=helds)
             for held in helds:
-                self._settle(held, deployment=deployment, replica=replica)
+                self._settle(held, deployment=deployment, replica=replica, name=name)
             # 정리가 끝났다 — 그동안 남겨 둔 포트를 이제 쥔 것이 없으면 놓는다 (#686)
             port = (
                 None
@@ -1206,8 +1221,9 @@ class AgentLauncher:
             if server.sidecar is None:
                 continue
             declared = server.sidecar.resources or ResourceSpec()
-            recorded = self.names.find(NameKind.SIDECAR, deployment, agent, server.name)
             try:
+                # 표 조회도 안에 둔다 — 읽지 못하면 이 레플리카만 붙이지 않는다 (재부착은 계속)
+                recorded = self.names.find(NameKind.SIDECAR, deployment, agent, server.name)
                 container_id = (
                     None
                     if recorded is None
