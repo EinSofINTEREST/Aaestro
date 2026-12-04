@@ -282,11 +282,14 @@ class McpSidecars:
                 legacy_sidecar_network(agent): legacy_sidecar_name(agent, server.name),
             }.get(held or "")
             missing: set[str] = set()
-            for old, network in (
+            candidates = (
                 (sidecar_host(deployment, agent, server.name),
                  prehash_sidecar_network(deployment, agent)),
                 (legacy_sidecar_name(agent, server.name), legacy_sidecar_network(agent)),
-            ):  # fmt: skip
+            )  # fmt: skip
+            # 옛 네트워크로 체계가 정해졌으면 그 체계의 이름만 — 다른 체계의 사이드카를 넘겨받으면
+            # 에이전트가 계산하는 주소와 이름이 어긋난 채 READY 가 된다
+            for old, network in (c for c in candidates if revive is None or c[0] == revive):
                 try:
                     if self.names.find(NameKind.SIDECAR, deployment, agent, server.name):
                         break

@@ -936,6 +936,41 @@ async def test_adopt_refuses_when_a_former_name_is_held_by_a_container_it_does_n
     ]
 
 
+async def test_adopt_on_the_476_network_does_not_take_a_pre_476_sidecar_instead():
+    """에이전트가 #476 네트워크에 있으면 #476 이름만 넘겨받는다 — 그 이름을 남의 컨테이너가 쥐면
+    이 배포의 pre-#476 사이드카가 있어도 그것을 적지 않고 False 다 (PR #920 리뷰)."""
+    docker = FakeDockerClient(attached=(f"aaestro-{DEPLOYMENT}-researcher--mcp",))
+    docker.create(
+        name=f"aaestro-{DEPLOYMENT}-researcher--mcp-search", labels={"aaestro.agent": "other"}
+    )
+    labels = {"aaestro.agent": "researcher", "aaestro.role": "mcp-sidecar",
+              "aaestro.mcp_sidecar": "search", "aaestro.deployment": DEPLOYMENT}  # fmt: skip
+    docker.create(name="aaestro-researcher--mcp-search", labels=labels)
+    sidecars = McpSidecars(docker)
+
+    adopted = await sidecars.adopt(
+        with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"]
+    )
+
+    assert adopted is False
+    assert sidecars.names.find(NameKind.SIDECAR, DEPLOYMENT, "researcher", "search") is None
+
+
+async def test_adopt_on_the_pre_476_network_does_not_take_a_476_sidecar_instead():
+    """반대 방향 — pre-#476 네트워크의 에이전트에는 이 배포의 #476 사이드카를 적지 않고 False 다."""
+    docker = FakeDockerClient(attached=("aaestro-researcher--mcp",))
+    prehash_sidecar(docker, owner=DEPLOYMENT)
+    docker.create(name="aaestro-researcher--mcp-search", labels={"aaestro.agent": "other"})
+    sidecars = McpSidecars(docker)
+
+    adopted = await sidecars.adopt(
+        with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"]
+    )
+
+    assert adopted is False
+    assert sidecars.names.find(NameKind.SIDECAR, DEPLOYMENT, "researcher", "search") is None
+
+
 async def test_adopt_without_agent_containers_leaves_the_network_to_be_hashed():
     docker = FakeDockerClient(attached=(f"aaestro-{DEPLOYMENT}-researcher--mcp",))
     sidecars = McpSidecars(docker)
