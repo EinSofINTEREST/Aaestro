@@ -891,3 +891,32 @@ def test_validate_topology_decision_output_to_a_mistyped_field_raises_graph_001(
         "node_id": "screen",
         "details_key": next(iter(output_map)),
     }
+
+
+def test_with_model_overrides_on_a_decision_node_raises_val_002():
+    """decision 노드는 모델을 돌리지 않는다 — 배포 override 로 model 금지를 우회하지 못한다."""
+    from aaestro.core.manifest import ModelOverride
+
+    topology = decision_graph()
+
+    with pytest.raises(AaestroError) as exc_info:
+        topology.with_model_overrides(
+            {"screen": ModelOverride.model_validate({"provider": "anthropic", "name": "m"})}
+        )
+
+    assert exc_info.value.code == "VAL_002"
+    assert exc_info.value.details == {"graph": "research-pipeline", "node_ids": ["screen"]}
+
+
+def test_validate_topology_decision_output_to_an_unknown_state_field_raises_graph_001():
+    topology = decision_graph(decision_node(output_map={"ghost": "decision.band"}))
+
+    with pytest.raises(AaestroError) as exc_info:
+        validate_topology(topology, state_fields=frozenset({"plan", "query"}))
+
+    assert exc_info.value.code == "GRAPH_001"
+    assert exc_info.value.details == {
+        "graph": "research-pipeline",
+        "node_id": "screen",
+        "details_key": "ghost",
+    }

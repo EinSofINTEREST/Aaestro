@@ -40,6 +40,7 @@ from aaestro.orchestrator.state import (
     decision_output_type_mismatches,
     null_rejecting_decision_outputs,
     resolve_graph_state,
+    state_fields,
 )
 from aaestro.orchestrator.state_artifacts import STATE_ARTIFACT_SETTING
 from aaestro.runtime.quota import check_group_quota, check_host_capacity
@@ -1044,9 +1045,20 @@ class DeployValidator:
     # --- 6. mode 별 토폴로지 규칙 ------------------------------------------
 
     def _check_mode_rules(self, topology: GraphTopology) -> list[Finding]:
-        """mission 은 END 도달, service 는 idle 정책 — 검증기에 위임한다."""
+        """mission 은 END 도달, service 는 idle 정책 — 검증기에 위임한다.
+
+        state 필드 이름도 넘겨 ``input_map`` · ``decision.state`` 참조와 decision 노드의
+        ``output_map`` 대상을 본다. 스키마를 해석하지 못하면 그 검사만 건너뛴다 — 해석 실패는
+        state_compaction · decision_outputs 와 run 시작이 보고한다.
+        """
         try:
-            validate_topology(topology)
+            fields: frozenset[str] | None = state_fields(
+                resolve_graph_state(topology.spec.state, graph=topology.metadata.name)
+            )
+        except AaestroError:
+            fields = None
+        try:
+            validate_topology(topology, state_fields=fields)
         except AaestroError as err:
             return [
                 Finding(

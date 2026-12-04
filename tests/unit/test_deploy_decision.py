@@ -597,3 +597,34 @@ def test_validate_decision_node_null_and_type_rejection_is_reported_once():
     found = [f for f in report.findings if f.check == "decision_outputs"]
     assert len(found) == 1
     assert "null" in found[0].message
+
+
+def mode_rule_findings(report: ValidationReport) -> list[tuple[ErrorCode, dict[str, Any]]]:
+    return [(f.code, f.details) for f in report.findings if f.check == "mode_rules"]
+
+
+def test_validate_decision_node_state_reference_to_an_unknown_field_is_graph_001():
+    """schema ref 그래프도 배포 검증이 decision.state 참조를 본다 — 아니면 실행에서 GRAPH_003."""
+    node_decision = {"question": "triage.needs_research", "state": {"plan": "state.no_such_field"}}
+
+    report = validate_node(node_decision, decision())
+
+    [(code, details)] = mode_rule_findings(report)
+    assert code is ErrorCode.GRAPH_001
+    assert details["node_id"] == "screen"
+    assert details["details_key"] == "plan"
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["schema", "inline"])
+def test_validate_decision_node_output_to_an_unknown_state_field_is_graph_001(inline):
+    output_map = {"ghost": "decision.band"}
+    topology = inline_graph(NEEDS_RESEARCH, output_map) if inline else None
+
+    report = validate_node(NEEDS_RESEARCH, decision(), output_map, topology=topology)
+
+    assert mode_rule_findings(report) == [
+        (
+            ErrorCode.GRAPH_001,
+            {"graph": "research-pipeline", "node_id": "screen", "details_key": "ghost"},
+        )
+    ]

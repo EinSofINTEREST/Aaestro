@@ -467,6 +467,17 @@ class GraphTopology(BaseModel):
                 message="model override names a node this graph does not have",
                 details={"graph": self.name, "node_ids": unknown},
             )
+        # decision 노드에는 모델이 없다 — 덮으면 노드의 model 금지를 우회하고 builder 가 버린다
+        deciding = sorted(
+            n.id for n in self.spec.nodes if n.decision is not None and n.id in overrides
+        )
+        if deciding:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="model override names a decision node, which runs no model",
+                details={"graph": self.name, "node_ids": deciding},
+            )
         nodes = tuple(
             node
             if node.id not in overrides
@@ -774,7 +785,7 @@ def _check_decision_nodes(topology: GraphTopology) -> None:
 
 
 def _check_input_maps(topology: GraphTopology, state_fields: frozenset[str]) -> None:
-    """input_map · decision.state 가 참조하는 state 키가 schema 에 존재해야 한다."""
+    """state 참조 (input_map · decision.state) 와 decision 노드 output_map 대상이 schema 에 있다."""
     for node in topology.spec.nodes:
         where, sources = (
             ("decision.state", node.decision.state)
@@ -791,6 +802,17 @@ def _check_input_maps(topology: GraphTopology, state_fields: frozenset[str]) -> 
                     graph=topology.name,
                     node_id=node.id,
                     details_key=target_key,
+                )
+        if node.decision is None:
+            continue
+        # decision 노드의 결과는 output_map 의 키로 state 에 병합된다 — 없는 필드면 GRAPH_003 이다
+        for state_key in node.output_map:
+            if state_key not in state_fields:
+                raise _topology_error(
+                    "decision node output_map targets an unknown state field",
+                    graph=topology.name,
+                    node_id=node.id,
+                    details_key=state_key,
                 )
 
 

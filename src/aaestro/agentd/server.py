@@ -899,6 +899,15 @@ def _reject_bad_identifiers(task: TaskRequest, agent: str) -> None:
         # node_id · span_id · graph 는 선택 필드 — 없는 것은 검사하지 않는다
         if value is not None:
             _reject_bad_identifier(name, value, agent)
+    if task.decision is not None and task.node_id is None:
+        # decision 은 그래프 노드가 넣는다 — direct 요청은 늘 LLM 경로다 (02 Decision Tasks 5)
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="a decision task needs a graph node",
+            agent=agent,
+            details={"field": "decision", "reason": "without_node_id"},
+        )
 
 
 def _reject_bad_identifier(name: str, value: str, agent: str) -> None:

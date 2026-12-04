@@ -968,9 +968,14 @@ modules/decisionsets/research-triage/0.1.0/
 - A graph node may declare `decision: {question: alias.question, state: {piece: state.field}}` next to
   `agent` (no `input_map` or `model`, `VAL_002`). Topology validation (`GRAPH_001`): the node needs an
   unconditional out-edge, `output_map` may read only `decision.value|band|probability|distribution`, and
-  `state` may name only declared state fields. Deployment validation (finding `decision_nodes`): the node's
+  both the `state` references and the `output_map` targets must be state fields (deployment validation
+  passes the state field names for inline and `schema` graphs alike, so `input_map` references of ordinary
+  nodes are checked there too). Deployment validation (finding `decision_nodes`): the node's
   agent must declare `spec.decision` and resolve the question (`MOD_001`); mismatched `state` pieces are
-  `MOD_004`. agentd answers such a task with one decision, no LLM loop (0 tokens); when the provider is
+  `MOD_004`. A deployment `model_overrides` entry for a decision node is `VAL_002` (it runs no model), and
+  the Control API refuses a task carrying `decision` without `node_id` with `VAL_002` (400, details
+  `{field: decision, reason: without_node_id}`) — direct requests never take the decision path; the A2A
+  inbound path drops `decision` from the body. agentd answers such a task with one decision, no LLM loop (0 tokens); when the provider is
   missing or fails the output is `band: uncertain`, `value: null` with a WARN, so the default edge takes
   the original path. Because those values are null, `decision.value`, `decision.probability` and
   `decision.distribution` may map only to nullable state fields — inline fields with neither `default` nor

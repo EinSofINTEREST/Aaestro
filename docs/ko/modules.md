@@ -884,9 +884,14 @@ modules/decisionsets/research-triage/0.1.0/
   (#597), 그래프 decision 노드 (#598).
 - 그래프 노드는 `agent` 옆에 `decision: {question: alias.question, state: {조각: state.필드}}` 를 선언할 수
   있다 (`input_map` · `model` 은 선언 불가, `VAL_002`). 토폴로지 검증 (`GRAPH_001`): 조건 없는 out-edge 가
-  있어야 하고, `output_map` 은 `decision.value|band|probability|distribution` 만 읽으며, `state` 는 선언된
-  state 필드만 가리킨다. 배포 검증 (finding `decision_nodes`): 노드 에이전트가 `spec.decision` 을 선언하고
-  질문이 해석돼야 하며 (`MOD_001`), `state` 조각이 어긋나면 `MOD_004` 다. agentd 는 이 태스크를 LLM 루프
+  있어야 하고, `output_map` 은 `decision.value|band|probability|distribution` 만 읽으며, `state` 참조와
+  `output_map` 대상은 state 필드여야 한다 (배포 검증이 인라인 · `schema` 그래프 모두 state 필드 이름을 넘기므로
+  일반 노드의 `input_map` 참조도 거기서 본다). 배포 검증 (finding `decision_nodes`): 노드 에이전트가
+  `spec.decision` 을 선언하고 질문이 해석돼야 하며 (`MOD_001`), `state` 조각이 어긋나면 `MOD_004` 다.
+  decision 노드를 가리키는 배포 `model_overrides` 는 `VAL_002` 다 (모델을 돌리지 않는다). Control API 는
+  `node_id` 없이 `decision` 을 실은 태스크를 `VAL_002` (400, details `{field: decision, reason:
+  without_node_id}`) 로 거절한다 — direct 요청은 decision 경로를 타지 않고, A2A 수신은 본문의 `decision`
+  을 버린다. agentd 는 이 태스크를 LLM 루프
   없이 결정 한 번 (0 토큰) 으로 답한다. provider 가 없거나 실패하면 출력은 `band: uncertain`,
   `value: null` 과 WARN 이라 기본 edge 가 원래 경로로 보낸다. 그 값이 null 이므로 `decision.value` ·
   `decision.probability` · `decision.distribution` 은 nullable state 필드에만 매핑한다 — `default` 도
