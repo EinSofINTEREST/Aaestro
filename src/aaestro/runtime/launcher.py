@@ -449,19 +449,22 @@ class AgentLauncher:
                         replica=replica,
                         error=type(err).__name__,
                     )
-            if not started and not replacing:
-                for port in cleared:
-                    self.release_if_unowned(deployment, agent, replica, port)
-            self._starting[slot] -= 1
-            if not self._starting[slot]:
-                del self._starting[slot]
-                # 정지가 미뤄 둔 토큰 해제 — 기동이 실패 · 취소돼 남은 레플리카가 없으면
-                # 여기서 끝낸다. 재시작 교체의 실패는 정지가 미룬 것이 아니므로 토큰을
-                # 지키고 원래 레플리카가 되돌아온다
-                if slot in self._forget_deferred:
-                    self._forget_deferred.discard(slot)
-                    if not self.replicas_of(agent, deployment=deployment):
-                        self._forget(deployment, agent, manifest)
+            try:
+                if not started and not replacing:
+                    for port in cleared:
+                        self.release_if_unowned(deployment, agent, replica, port)
+            finally:
+                # 포트 정리가 넘어져도 기동 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다
+                self._starting[slot] -= 1
+                if not self._starting[slot]:
+                    del self._starting[slot]
+                    # 정지가 미뤄 둔 토큰 해제 — 기동이 실패 · 취소돼 남은 레플리카가 없으면
+                    # 여기서 끝낸다. 재시작 교체의 실패는 정지가 미룬 것이 아니므로 토큰을
+                    # 지키고 원래 레플리카가 되돌아온다
+                    if slot in self._forget_deferred:
+                        self._forget_deferred.discard(slot)
+                        if not self.replicas_of(agent, deployment=deployment):
+                            self._forget(deployment, agent, manifest)
 
     def _settle(
         self, manifest: AgentManifest, *, deployment: str, replica: int, name: str | None = None
@@ -607,7 +610,19 @@ class AgentLauncher:
         key = (deployment, agent, replica)
         if self.ports is None or key in self.launched or key in self._admitted:
             return
-        name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
+        try:
+            name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
+        except Exception as err:  # noqa: BLE001 — 소유를 모르면 놓지 않는다
+            # 엔진이 그 이름으로 정리 중일 수 있다 — 쥔 채로 두고 다음 정지 · 기동이 다시 본다
+            log.warning(
+                "a2a port kept; name lookup failed",
+                deployment_id=deployment,
+                agent=agent,
+                replica=replica,
+                port=port,
+                error=type(err).__name__,
+            )
+            return
         if name is not None and self.engine.pending_cleanups(name):
             return
         if any((o.deployment, o.handle.agent, o.replica) == key for o in self._orphans.values()):

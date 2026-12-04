@@ -1438,3 +1438,63 @@ async def test_a_failed_start_cleans_up_with_the_name_it_chose_even_if_the_table
     assert not [
         e for e in logs if e["event"] == "failed launch cleanup not tracked; name lookup failed"
     ]
+
+
+async def test_a_failed_start_keeps_an_orphans_port_when_the_name_table_is_unreadable():
+    """기동 실패 정리가 남은 컨테이너의 포트 소유를 이름 표로 확인하지 못하면 포트를 쥔 채 두고
+    (WARN), 기동 중 기록은 그래도 내린다 (PR #920 리뷰)."""
+    from aaestro.runtime.docker.engine import ContainerHandle
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class Unreadable(InMemoryNames):
+        def names_of(self, deployment_id: str):
+            raise RuntimeError("table unreachable")
+
+    worker = manifest()
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup"))),
+        names=ContainerNames(Unreadable()),
+    )
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    port = 9105
+    agents.ports.reserve(TEST_DEPLOYMENT, worker.name, port)
+    left = ContainerHandle(agent=worker.name, container_id="left" + "0" * 20, image="x",
+                           control_port=0)  # fmt: skip
+    await agents.keep_orphan(
+        left, deployment=TEST_DEPLOYMENT, replica=0, manifest=worker, a2a_port=port
+    )
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError):
+        await agents.start(worker, a2a_port=port, deployment=TEST_DEPLOYMENT)
+
+    assert not agents._starting
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == port, (
+        "소유를 확인하지 못한 포트를 놓았다"
+    )
+    assert "a2a port kept; name lookup failed" in [e["event"] for e in logs]
+
+
+async def test_a_failed_start_clears_its_starting_record_even_if_port_cleanup_raises(monkeypatch):
+    """포트 정리가 넘어져도 기동 중 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다."""
+    from aaestro.runtime.docker.engine import ContainerHandle
+
+    worker = manifest()
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup")))
+    )
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    agents.ports.reserve(TEST_DEPLOYMENT, worker.name, 9105)
+    left = ContainerHandle(agent=worker.name, container_id="left" + "0" * 20, image="x",
+                           control_port=0)  # fmt: skip
+    await agents.keep_orphan(
+        left, deployment=TEST_DEPLOYMENT, replica=0, manifest=worker, a2a_port=9105
+    )
+
+    def boom(*args: object) -> None:
+        raise RuntimeError("port cleanup failed")
+
+    monkeypatch.setattr(agents, "release_if_unowned", boom)
+    with pytest.raises(RuntimeError):
+        await agents.start(worker, a2a_port=9105, deployment=TEST_DEPLOYMENT)
+
+    assert not agents._starting
