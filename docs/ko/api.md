@@ -845,14 +845,25 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `state_patch` | checkpoint 의 state 에 **얕게** 병합되는 객체 — 각 키가 그 채널의 값을 통째로 바꾼다. 저장되는 값은 state schema 가 변환한 값이다 (불리언 필드에 `"no"` 를 주면 `false` 가 저장된다). 기본 `{}`. |
 | `run_id` | 새 run 의 id. 생략하면 `run-<12 hex>`. run 제출과 같은 규칙이다: 올바른 식별자, `direct-` 접두사 금지 (`VAL_002`), 이미 기록이 있는 run id 는 `409` (`GRAPH_006`). |
 | `iteration` | service run 전용: checkpoint 를 찾을 iteration (정수 ≥ 0). mission run 에 주면 `400` (`VAL_002`). 선택. |
-| `inherit_run_memory` | 예약 — `true` 는 `501` 로 거절된다 (아래). 기본 `false`. |
+| `inherit_run_memory` | `true` 면 fork run 이 원본 run 의 run scope space 를 `origin.<원본 별칭>` 으로 **읽기 전용** 으로 읽는다 (아래). 기본 `false`: 상속 없음. |
 
 본문의 모르는 키는 `400` (`VAL_002`) 이다. 답은 `202` 와 **새** run 의 run view 에 `forked_from` 을 더한 것이다:
 
 ```json
 {"run_id": "run-3c91d0a7b2e4", "status": "running", "…": "…",
- "forked_from": {"run_id": "run-a2bce8e90f40", "checkpoint": "1ef4…"}}
+ "forked_from": {"run_id": "run-a2bce8e90f40", "checkpoint": "1ef4…"},
+ "inherited_memory": {"origin.scratch": "run:run-a2bce8e90f40:scratch"}}
 ```
+
+`inherited_memory` 는 노출 별칭 → 원본 space id 이고, 상속하지 않았으면 `{}` 다. fork 답에만 실린다.
+
+`inherit_run_memory: true` 면 fork run 의 노드는 원본 run 의 run space 를 `origin.<별칭>` 으로, 읽기 전용으로
+본다. 권한의 근거는 run 저장소가 fork 기록과 한 트랜잭션에서 쓰는 행이고 바뀌지 않는다 — 판정은 그 run 의
+행만 읽고 `forked_from` 계보를 따라가지 않는다. 다단 fork 는 평탄화한다: fork 의 fork 는 원본이 이어받은
+space 를 `origin.` 하나를 더 붙여 싣는다 (A → B → C: C 는 B 의 space 를 `origin.<b 별칭>`, A 의 space 를
+`origin.origin.<a 별칭>` 으로 본다). 노출 별칭이 fork run 자신의 run 별칭과 같으면 기록을 만들기 전에 `400`
+(`VAL_002`, `details.field: inherit_run_memory`, `reason: alias_conflict`), 별칭 · space id 가 형식 규칙을
+넘으면 `reason: alias_invalid` 다. local 별칭과 같으면 평소처럼 local 이 이긴다.
 
 `GET /v1/runs/{run_id}` 도 fork 된 run 에는 같은 `forked_from` 을, 그 밖의 run 에는 `null` 을 싣는다.
 
@@ -873,11 +884,11 @@ service run 의 checkpoint 는 목록이 보여 주는 것과 같은 iteration �
 
 | 상태 | 코드 | 언제 |
 |---|---|---|
-| `400` | `VAL_002` | 본문 형식이 틀렸거나 모르는 키가 있다. `checkpoint` 가 올바른 식별자가 아니다 (값은 싣지 않는다). `state_patch` 가 객체가 아니다. patch 키가 `_` 로 시작 (예약 채널) 하거나 state schema 밖이다. patch 한 state 가 schema 를 어긴다. service run 을 fork 할 때 그 iteration 의 입력에 patch 를 얹은 값이 현재 state schema 를 어긴다. `iteration` 을 mission run 에 줬거나 0 이상의 정수가 아니다. checkpoint 에 실행할 노드가 남지 않았다 (끝난 checkpoint). patch 값은 응답에 싣지 않고, 기록은 남지 않는다. |
+| `400` | `VAL_002` | 본문 형식이 틀렸거나 모르는 키가 있다. `inherit_run_memory` 를 지킬 수 없다 (`details.reason`: `alias_conflict` — 상속 별칭이 fork run 자신의 run 별칭과 같다, `alias_invalid` — 별칭 · space id 가 형식 규칙을 넘는다). `checkpoint` 가 올바른 식별자가 아니다 (값은 싣지 않는다). `state_patch` 가 객체가 아니다. patch 키가 `_` 로 시작 (예약 채널) 하거나 state schema 밖이다. patch 한 state 가 schema 를 어긴다. service run 을 fork 할 때 그 iteration 의 입력에 patch 를 얹은 값이 현재 state schema 를 어긴다. `iteration` 을 mission run 에 줬거나 0 이상의 정수가 아니다. checkpoint 에 실행할 노드가 남지 않았다 (끝난 checkpoint). patch 값은 응답에 싣지 않고, 기록은 남지 않는다. |
 | `404` | `NF_001` | 모르는 run 이거나, 찾는 iteration 안에서 checkpoint 가 **이 run 의 것이** 아니다 (다른 run 의 id 포함). |
 | `409` | `GRAPH_006` | 새 `run_id` 에 이미 기록이 있다. |
 | `500` | `STOR_001` / `STOR_002` | checkpoint 복사가 실패했다. 복사는 응답 **전에** 일어나므로 `202` 가 아니라 이 응답이 나가고, 새 run 의 기록은 `failed` 로 남는다. |
-| `501` | legacy 형태 ([Errors](#errors)) | checkpointer 가 durable 이 아니거나 (`orchestrator.checkpointer: memory`) `inherit_run_memory` 가 `true` 다 — 원본 run 의 run scope 메모리를 읽는 것은 아직 지원하지 않으며, 받아 놓고 무시하지 않고 거절한다. |
+| `501` | legacy 형태 ([Errors](#errors)) | checkpointer 가 durable 이 아니다 (`orchestrator.checkpointer: memory`). |
 
 #### fork 가 되돌리지 않는 것
 
@@ -887,9 +898,11 @@ fork 는 **graph state** 만 되돌리고 그 밖에는 아무것도 되돌리�
 - 그 노드가 append 한 **메모리 항목** — local · group · global space 와 원본 run 의 run space — 은 남는다.
   메모리는 append-only 다.
 - **외부 효과** — 보낸 메시지, 부수효과가 있는 도구, 쓴 artifact — 도 남는다.
-- **fork run 은 자기만의 빈 run space 로 시작한다.** run scope 메모리는 run id 로 구분되므로 fork 는 원본
-  run 이 자기 run space 에 넣은 것을 보지 못한다. `inherit_run_memory` 는 그 space 를 읽기 전용으로 읽게
-  하려는 옵션이지만 아직 지원하지 않는다 (`501`).
+- **fork run 은 자기만의 빈 run space 로 시작한다.** run scope 메모리는 run id 로 구분되므로
+  `inherit_run_memory` 가 없으면 fork 는 원본 run 이 자기 run space 에 넣은 것을 보지 못한다. 있으면 그 space 를
+  `origin.<별칭>` 으로 읽기 전용으로 읽는다 — 원본 space 를 보는 창이지 **분기 시점의 사본이 아니다**: 원본이
+  분기 뒤에 쓴 (지금 쓰고 있는) 기억도 보이므로, 다시 도는 노드는 자기가 처음에 남긴 기억을 회상할 수 있다.
+  쓰기와 항목의 `source.run_id` 는 fork run 자신의 것이고, 상속 별칭에 쓰면 `MEM_001` 이다.
 - **fork 지점 뒤의 노드는 fork run 에서 다시 실행된다.** 그래서 그 외부 효과는 원본 run 의 것 위에 **두 번**
   일어난다. 노드 태스크 id 는 run 마다 달라 에이전트의 멱등 캐시가 둘을 합치지 않는다.
 - 원본 run 은 그대로 남는다 — fork 는 원본을 멈추거나 지우지 않는다.
@@ -1367,14 +1380,19 @@ plane (레지스트리) 을 먼저 업그레이드하고** 프록시를 그 뒤�
 
 ```json
 {"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
- "version": 42}
+ "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
 ```
 
 이 신원이 그 run 의 노드인지와, run 시작 때 남긴 스냅샷 (#608) 의 run scope space 를 답한다 — Memory
 Service 가 이것으로 run space 후보를 만든다 (#609). 권한이 아니다: space 마다 여전히
 `POST /v1/access/decisions` 로 판정하므로 회수된 run space 는 계속 거부된다. 모르는 run · `direct-` run ·
 노드가 아닌 에이전트 · 다른 그래프로 배포된 신원 · 모르거나 폐기된 신원은 모두 `200` 에 `"node": false`
-와 빈 `spaces` 이며, 거부와 똑같이 캐시할 수 있다. `run_id` 는 식별자 규칙을 따른다 (`VAL_002`).
+와 빈 `spaces` (`"inherited": {}` 포함) 이며, 거부와 똑같이 캐시할 수 있다. `run_id` 는 식별자 규칙을 따른다
+(`VAL_002`).
+
+`inherited` 는 `inherit_run_memory` 로 만든 fork run 의 노드에게만 실린다: 노출 별칭 (`origin.<별칭>`) → 원본
+run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` 으로 후보에 올린다 — 다른 space 처럼 판정하되
+읽기 전용이다 (쓰기 요청도 `ro` 로 묻고, 쓰면 `MEM_001`). 그 밖에는 `{}` 다.
 
 ### `GET /v1/access/changes?after=<version>&wait_s=<seconds>` — 강제 지점 또는 에이전트
 
