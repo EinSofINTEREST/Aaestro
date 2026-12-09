@@ -293,6 +293,7 @@ def test_runbooks_reference_real_cli_commands():
     """runbook 이 안내하는 명령은 CLI 계약(#15)에 존재해야 한다."""
     documented = {
         "aaestro status",
+        "aaestro validate",
         "aaestro agent logs",
         "aaestro agent inspect",
         "aaestro run trace",

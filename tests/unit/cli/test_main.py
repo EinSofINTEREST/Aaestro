@@ -1233,3 +1233,285 @@ def test_local_validation_receives_the_configured_decision_providers(
         run_cli(argv[:3] + ([graph] if command != "validate" else []) + argv[3:])
 
     assert seen == [{"jev": frozenset({"en", "ko"})}]
+
+
+# --- secret 원천 (#894) -------------------------------------------------------
+
+
+def _local_key_workspace(workspace: Path, tmp_path: Path, source_dir: Path) -> list[str]:
+    """에이전트가 local 키 하나를 쓰고 files 원천을 설정한 저장소 — validate 인자를 돌려준다."""
+    path = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    manifest["spec"]["runtime"] = {"env_allowlist": ["LOCAL_KEY"]}
+    path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
+    config = _config_dir(tmp_path, f"runtime:\n  secrets: {{source: files, dir: {source_dir}}}\n")
+    return ["--root", str(workspace), "validate", "--config-dir", config]
+
+
+def test_validate_files_source_missing_dir_warns_and_passes(workspace, tmp_path, capsys):
+    argv = _local_key_workspace(workspace, tmp_path, tmp_path / "absent")
+
+    assert run_cli(argv) == EXIT_OK
+    out = capsys.readouterr().out
+    assert "env_allowlist check skipped" in out
+
+
+def test_validate_files_source_without_the_key_fails(workspace, tmp_path, tmp_path_factory, capsys):
+    # 원천은 저장소 밖이어야 열린다 — workspace 는 tmp_path 자체다
+    source = tmp_path_factory.mktemp("secrets")
+    (source / "agents" / "solo").mkdir(parents=True)
+    for path in (source, source / "agents", source / "agents" / "solo"):
+        path.chmod(0o700)
+
+    assert run_cli(_local_key_workspace(workspace, tmp_path, source)) == EXIT_FAILED
+    out = capsys.readouterr().out
+    assert "cannot be resolved" in out
+    assert "skipped" not in out
+
+
+def test_validate_files_source_with_the_key_passes(workspace, tmp_path, tmp_path_factory, capsys):
+    source = tmp_path_factory.mktemp("secrets")
+    (source / "agents" / "solo").mkdir(parents=True)
+    (source / "agents" / "solo" / "LOCAL_KEY").write_text("e2e-value", encoding="utf-8")
+    for path in (source, source / "agents", source / "agents" / "solo"):
+        path.chmod(0o700)
+    (source / "agents" / "solo" / "LOCAL_KEY").chmod(0o600)
+
+    assert run_cli(_local_key_workspace(workspace, tmp_path, source)) == EXIT_OK
+    assert "skipped" not in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
+@pytest.mark.parametrize("unreadable", ["root", "scope"])
+def test_validate_files_source_unreadable_by_the_user_warns_and_passes(
+    workspace, tmp_path, tmp_path_factory, capsys, unreadable
+):
+    source = tmp_path_factory.mktemp("secrets")
+    (source / "agents" / "solo").mkdir(parents=True)
+    blocked = source if unreadable == "root" else source / "agents" / "solo"
+    for path in (source, source / "agents", source / "agents" / "solo"):
+        path.chmod(0o700)
+    blocked.chmod(0o000)
+    try:
+        argv = _local_key_workspace(workspace, tmp_path, source)
+        assert run_cli(argv) == EXIT_OK
+        assert "env_allowlist check skipped" in capsys.readouterr().out
+    finally:
+        blocked.chmod(0o700)
+
+
+def test_validate_files_source_writable_by_others_still_fails(
+    workspace, tmp_path, tmp_path_factory
+):
+    source = tmp_path_factory.mktemp("secrets")
+    source.chmod(0o770)
+
+    assert run_cli(_local_key_workspace(workspace, tmp_path, source)) == EXIT_FAILED
+
+
+@pytest.mark.parametrize("command", ["deploy", "validate", "run"])
+def test_local_validation_receives_the_configured_secret_source(
+    workspace, tmp_path, tmp_path_factory, monkeypatch, command
+):
+    """세 명령이 같은 원천으로 판정해야 한다 — 한 명령만 빠지면 한쪽만 통과하는 상태가 생긴다."""
+    import aaestro.cli.main as cli
+
+    seen: list = []
+
+    def capture(root, topologies, **kwargs):
+        seen.append(kwargs.get("secrets") is not None and kwargs.get("secrets_lenient"))
+        raise SystemExit(0)
+
+    monkeypatch.setattr(cli, "validate_root", capture)
+    source = tmp_path_factory.mktemp("secrets")
+    config = _config_dir(tmp_path, f"runtime:\n  secrets: {{source: files, dir: {source}}}\n")
+    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    argv = ["--root", str(workspace), command]
+    argv += [graph] if command != "validate" else []
+    with pytest.raises(SystemExit):
+        run_cli([*argv, "--config-dir", config])
+
+    assert seen == [True]
+
+
+def _foreign_owner(monkeypatch) -> None:
+    """남의 소유 판정 — 파일을 남의 소유로 만들려면 root 가 필요하다."""
+    import aaestro.runtime.secret_source as source
+
+    monkeypatch.setattr(source, "_trusted_owner", lambda uid: False)
+
+
+def _secret_dir(tmp_path_factory) -> Path:
+    source = tmp_path_factory.mktemp("secrets")
+    source.chmod(0o700)
+    return source
+
+
+def test_validate_files_source_foreign_owner_warns_and_passes(
+    workspace, tmp_path, tmp_path_factory, monkeypatch, capsys
+):
+    _foreign_owner(monkeypatch)
+    argv = _local_key_workspace(workspace, tmp_path, _secret_dir(tmp_path_factory))
+
+    assert run_cli(argv) == EXIT_OK
+    assert "env_allowlist check skipped" in capsys.readouterr().out
+
+
+def test_validate_files_source_inner_foreign_owner_under_own_root_fails(
+    workspace, tmp_path, tmp_path_factory, monkeypatch, capsys
+):
+    """루트가 내 소유면 control plane 도 같은 사용자다 — 안쪽의 남의 소유는 서버도 거절한다."""
+    import aaestro.runtime.secret_source as source
+
+    seen = iter([True])  # 첫 판정 (원천 루트) 만 내 소유, 안쪽 (디렉토리 · 파일) 은 남의 소유
+    monkeypatch.setattr(source, "_trusted_owner", lambda uid: next(seen, False))
+    root = _secret_dir(tmp_path_factory)
+    (root / "agents" / "solo").mkdir(parents=True)
+    for path in (root / "agents", root / "agents" / "solo"):
+        path.chmod(0o700)
+    (root / "agents" / "solo" / "LOCAL_KEY").write_text("v", encoding="utf-8")
+    (root / "agents" / "solo" / "LOCAL_KEY").chmod(0o600)
+
+    assert run_cli(_local_key_workspace(workspace, tmp_path, root)) == EXIT_FAILED
+    out = capsys.readouterr().out
+    assert "not owned by root or this user" in out
+    assert "skipped" not in out
+
+
+def _foreign_secret_files(monkeypatch) -> None:
+    """정규 파일만 남의 uid 로 보이게 — 루트 · 스코프 디렉토리는 CLI 사용자 소유 그대로다."""
+    import stat
+
+    import aaestro.runtime.secret_source as source
+
+    real_lstat = os.lstat
+
+    def foreign_lstat(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if not stat.S_ISREG(info.st_mode):
+            return info
+        fields = list(info)
+        fields[4] = 4243  # st_uid — 0 도 euid 도 아니게
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(source.os, "lstat", foreign_lstat)
+
+
+def _secret_dir_with_local_key(tmp_path_factory) -> Path:
+    root = _secret_dir(tmp_path_factory)
+    (root / "agents" / "solo").mkdir(parents=True)
+    for path in (root / "agents", root / "agents" / "solo"):
+        path.chmod(0o700)
+    (root / "agents" / "solo" / "LOCAL_KEY").write_text("v", encoding="utf-8")
+    (root / "agents" / "solo" / "LOCAL_KEY").chmod(0o600)
+    return root
+
+
+def test_validate_files_source_foreign_file_under_own_root_fails(
+    workspace, tmp_path, tmp_path_factory, monkeypatch, capsys
+):
+    """계획된 키 파일의 소유자는 검증이 본다 — 검증을 통과하고 기동에서 처음 실패하지 않게."""
+    root = _secret_dir_with_local_key(tmp_path_factory)
+    _foreign_secret_files(monkeypatch)
+
+    assert run_cli(_local_key_workspace(workspace, tmp_path, root)) == EXIT_FAILED
+    out = capsys.readouterr().out
+    assert "secret file is not owned by root or this user" in out
+    assert "skipped" not in out
+
+
+def test_validate_files_source_foreign_file_under_other_root_warns_and_passes(
+    workspace, tmp_path, tmp_path_factory, monkeypatch, capsys
+):
+    """루트가 CLI 사용자 것이 아니면 control plane 은 다른 사용자다 — 파일 소유자는 경고다."""
+    import aaestro.runtime.secret_source as source
+
+    root = _secret_dir_with_local_key(tmp_path_factory)
+    _foreign_secret_files(monkeypatch)
+    # CLI 사용자는 4242 — 루트 (실제 uid) 는 남의 것이지만 원천은 열린다 (root 소유와 같은 판정)
+    monkeypatch.setattr(source.os, "geteuid", lambda: 4242)
+    monkeypatch.setattr(source, "_trusted_owner", lambda uid: uid != 4243)
+
+    assert run_cli(_local_key_workspace(workspace, tmp_path, root)) == EXIT_OK
+    assert "env_allowlist check skipped" in capsys.readouterr().out
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+def test_validate_files_source_group_writable_file_fails(
+    workspace, tmp_path, tmp_path_factory, capsys
+):
+    root = _secret_dir_with_local_key(tmp_path_factory)
+    (root / "agents" / "solo" / "LOCAL_KEY").chmod(0o620)
+
+    assert run_cli(_local_key_workspace(workspace, tmp_path, root)) == EXIT_FAILED
+    assert "secret file is writable by group or others" in capsys.readouterr().out
+
+
+def test_validate_files_source_ignores_broken_files_outside_the_plan(
+    workspace, tmp_path, tmp_path_factory, monkeypatch, capsys
+):
+    """allowlist 밖의 키 파일이 남의 것 · 그룹 쓰기여도 검증은 막히지 않는다 (계획된 키만 본다)."""
+    import stat
+
+    import aaestro.runtime.secret_source as source
+
+    root = _secret_dir_with_local_key(tmp_path_factory)
+    other = root / "agents" / "solo" / "OTHER_KEY"
+    other.write_text("v", encoding="utf-8")
+    other.chmod(0o620)
+    real_lstat = os.lstat
+
+    def foreign_other(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if not (stat.S_ISREG(info.st_mode) and os.fspath(path).endswith("OTHER_KEY")):
+            return info
+        fields = list(info)
+        fields[4] = 4243  # st_uid — 0 도 euid 도 아니게
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(source.os, "lstat", foreign_other)
+
+    assert run_cli(_local_key_workspace(workspace, tmp_path, root)) == EXIT_OK
+    assert "secret file" not in capsys.readouterr().out
+
+
+def test_open_secret_source_foreign_owner_fails_without_lenient(
+    workspace, tmp_path, tmp_path_factory, monkeypatch
+):
+    from aaestro.config import SecretsConfig
+    from aaestro.core.errors import AaestroError
+    from aaestro.runtime.secret_source import open_secret_source
+
+    _foreign_owner(monkeypatch)
+    config = SecretsConfig(source="files", dir=str(_secret_dir(tmp_path_factory)))
+
+    with pytest.raises(AaestroError, match="not owned by root or this user"):
+        open_secret_source(config, repo_root=workspace, environ={})
+
+
+def test_run_prints_validation_warnings(workspace, monkeypatch, capsys):
+    import aaestro.cli.main as cli
+    from aaestro.core.errors import ErrorCode
+    from aaestro.deploy import Finding, ValidationReport
+
+    warning = Finding(check="env_allowlist", code=ErrorCode.CFG_002, message="skipped for test")
+    failure = Finding(check="x", code=ErrorCode.CFG_002, message="failed for test")
+    monkeypatch.setattr(
+        cli, "validate_root", lambda *a, **k: ValidationReport((failure,), (warning,))
+    )
+    graph = str(workspace / "graphs" / "solo-graph.yaml")
+
+    assert run_cli(["--root", str(workspace), "--json", "run", graph]) == EXIT_FAILED
+    assert "skipped for test" in capsys.readouterr().out
+
+
+def test_run_service_prints_validation_warnings(workspace, capsys):
+    """service 경로도 mission 과 같이 검증 경고를 결과와 함께 보인다."""
+    graph = _service_graph(workspace, {})  # 압축 선언 없이 쌓이는 리스트 — 경고 하나
+    argv = ["--root", str(workspace), "run", graph, "--service", "--iterations", "1"]
+
+    # 노드는 에이전트 주소가 없어 실패하지만, 결과 출력에 경고가 실려야 한다
+    run_cli(argv)
+
+    output = capsys.readouterr().out
+    assert "state_compaction: service graph accumulates list state fields" in output

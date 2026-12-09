@@ -766,7 +766,7 @@ Graph state 를 우회하는 사이드채널 (공유 파일, 공유 DB 테이블
 ### Multi-Environment Support
 - Development, Staging, Production configs (`configs/{env}.yaml`)
 - Environment variable overrides (`AAESTRO_` prefix)
-- Secrets는 환경 변수 주입 — 파일/이미지에 저장 금지
+- Secrets 는 이미지 · 저장소에 저장 금지 — 스코프별 원천은 설정 `runtime.secrets` (`env` 레거시 | `files`, 02 Secrets Injection)
 
 ### Framework Configuration
 

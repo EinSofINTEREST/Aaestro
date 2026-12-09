@@ -55,6 +55,28 @@ def _registry_settings(directory: Path) -> dict[str, Any]:
     }
 
 
+def write_secrets(directory: Path) -> Path:
+    """E2E secret 원천 (files) — 저장소 밖 형제 디렉토리, 소유자만 쓰는 권한.
+
+    키의 스코프는 저장소 선언을 따른다: global 목록의 키는 ``global/``, research 그룹 목록의
+    키는 ``groups/research/``.
+    """
+    root = directory.with_name(f"{directory.name}-secrets")
+    for scope, key, value in (
+        ("global", "ANTHROPIC_API_KEY", "e2e-fake-key"),
+        ("groups/research", "SEARCH_API_KEY", "e2e-search-key"),
+    ):
+        folder = root / scope
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / key).write_text(value, encoding="utf-8")
+        (folder / key).chmod(0o600)
+        for path in (folder, *folder.parents):
+            path.chmod(0o700)
+            if path == root:
+                break
+    return root
+
+
 def write_config(
     directory: Path,
     *,
@@ -81,6 +103,8 @@ def write_config(
                         **(agent_env or {}),
                     },
                     "health_check": {"interval_s": 3, "timeout_s": 2},
+                    # 레거시 env 원천 대신 files 원천 (#894)
+                    "secrets": {"source": "files", "dir": str(write_secrets(directory))},
                 },
                 "orchestrator": {
                     "run_store": str(directory / "runs.db"),
@@ -113,9 +137,6 @@ def start_plane(config_dir: Path, *, env: dict[str, str] | None = None) -> subpr
             "AAESTRO_REPO_ROOT": str(REPO_ROOT),
             "AAESTRO_METRICS_PORT": str(METRICS_PORT),
             "AAESTRO_MEMORY_URL": "http://memory-service:8090",
-            # secrets 의 값 원천은 control plane 의 환경이다 (02 Secrets Injection)
-            "ANTHROPIC_API_KEY": "e2e-fake-key",
-            "SEARCH_API_KEY": "e2e-search-key",
             **(env or {}),
         },
     )
