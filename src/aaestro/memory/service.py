@@ -103,6 +103,8 @@ class MemorySpace:
     ``alias`` 는 요청한 문자열(``group:research:knowledge``), ``name`` 은 선언 이름이다."""
     decision_source: str = TOKEN_DECISION_SOURCE
     """이 space 에 닿아도 된다는 판정이 어디서 왔는지 — 레지스트리 입구가 판정의 출처로 채운다."""
+    inherited: bool = False
+    """fork 가 이어받은 다른 run 의 space (#365) — 판정이 무엇이든 읽기만 한다."""
 
     @property
     def space_id(self) -> str:
@@ -114,6 +116,8 @@ class MemorySpace:
 
     def may_write(self, agent: str) -> bool:
         """이 에이전트가 쓸 수 있는지."""
+        if self.inherited:
+            return False
         if self.scope is MemoryScope.GLOBAL:
             # 전역은 기본 read-only — writers 에 명시된 에이전트만 쓴다
             return agent in self.writers
@@ -485,6 +489,7 @@ def build_token(
     run_spaces: Sequence[tuple[str, str]] = (),
     local_modes: Mapping[str, MemoryMode] | None = None,
     run_id: str | None = None,
+    inherited_spaces: Mapping[str, tuple[str, str]] | None = None,
 ) -> AccessToken:
     """Issue an access token from the declarations that apply to an agent.
 
@@ -502,6 +507,8 @@ def build_token(
         local_modes: 매니페스트가 선언한 local space 의 mode — 없으면 rw.
         run_id: 이 토큰이 속한 run — 없으면 ``run_spaces`` 의 run 이 하나일 때 그것.
             run space 가 둘 이상의 run 에 걸치면 ValueError.
+        inherited_spaces: fork 가 이어받은 run space — 노출 별칭 → (원본 run, 원본 별칭) (#365).
+            원본 space id 로 읽기 전용이다. 토큰의 run 은 바꾸지 않는다 (fork 의 run).
 
     Returns:
         The access token.
@@ -528,6 +535,19 @@ def build_token(
     spaces.extend(
         MemorySpace(alias=alias, scope=MemoryScope.RUN, owner=run_id)
         for alias, run_id in run_spaces
+    )
+    # 상속은 한-run 검사에 들지 않는다 — 다른 run 의 space 를 읽기만 하고,
+    # 출처의 run 은 토큰의 run 이다
+    spaces.extend(
+        MemorySpace(
+            alias=alias,
+            scope=MemoryScope.RUN,
+            owner=origin_run,
+            name=origin_alias,
+            mode=MemoryMode.RO,
+            inherited=True,
+        )
+        for alias, (origin_run, origin_alias) in (inherited_spaces or {}).items()
     )
     runs = {owner for _alias, owner in run_spaces}
     if run_id is None and len(runs) == 1:

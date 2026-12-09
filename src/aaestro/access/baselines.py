@@ -14,7 +14,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol
 from urllib.parse import urlsplit
@@ -71,6 +71,30 @@ class RunRecords(Protocol):
     """
 
     def get(self, run_id: str) -> RunParticipation | None: ...
+
+    def inherited(self, run_id: str) -> Sequence[InheritedRunSpace]:
+        """이 run 이 이어받은 run space (#365)."""
+        ...
+
+    def inheritors(self, space_id: str) -> Sequence[str]:
+        """이 space 를 이어받은 run id 들 (#365)."""
+        ...
+
+
+class InheritedRunSpace(Protocol):
+    """One run space a forked run reads — ``orchestrator.runstore.InheritedSpace`` 의 모양."""
+
+    @property
+    def alias(self) -> str: ...
+
+    @property
+    def origin_run(self) -> str: ...
+
+    @property
+    def origin_alias(self) -> str: ...
+
+    @property
+    def space_id(self) -> str: ...
 
 
 @dataclass(frozen=True)
@@ -137,9 +161,20 @@ class MemoryBaseline:
         self, agent: str, run_id: str, alias: str, mode: Mode | None, identity: Identity | None
     ) -> bool:
         record = self.participation(agent, run_id, identity)
-        if record is None or alias not in record.memory_spaces:
+        if (
+            record is not None
+            and alias in record.memory_spaces
+            and (mode is not Mode.RW or record.live)
+        ):
+            return True
+        if mode is Mode.RW or self.runs is None:
             return False
-        return mode is not Mode.RW or record.live
+        # fork 가 이어받은 space (#365) — 그 fork 의 노드에게 읽기만. 원본 기록이 없어도 표가 근거다
+        space_id = f"run:{run_id}:{alias}"
+        return any(
+            self.participation(agent, fork, identity) is not None
+            for fork in self.runs.inheritors(space_id)
+        )
 
     def participation(
         self, agent: str, run_id: str, identity: Identity | None = None
@@ -486,6 +521,7 @@ __all__ = [
     "ModelBaseline",
     "MemoryBaseline",
     "RunParticipation",
+    "InheritedRunSpace",
     "RunRecords",
     "egress_target",
     "legacy_egress_target",

@@ -327,12 +327,13 @@ class AccessClient:
 
     async def run_participation(
         self, credential: str, run_id: str
-    ) -> tuple[bool, dict[str, str], DecisionSource]:
+    ) -> tuple[bool, dict[str, str], dict[str, tuple[str, str]], DecisionSource]:
         """Whether the credential's identity is a node of a run, and that run's run-scope spaces.
 
         run space 후보를 고르는 조회다 (#609) — 권한은 space 마다 ``decide`` 가 정한다.
         캐시 · 무효화 · 장애 시 동작은 판정과 같다: 레지스트리에 닿지 않고 캐시도 없으면
-        참여자가 아니다 (후보 없음).
+        참여자가 아니다 (후보 없음). 세 번째 값은 fork 가 이어받은 run space — 노출 별칭 →
+        (원본 run, 원본 별칭) (#365). ``inherited`` 가 없는 옛 레지스트리의 답은 빈 값이다.
         """
 
         async def fetch() -> tuple[Any, int, float | None]:
@@ -341,7 +342,19 @@ class AccessClient:
             if not isinstance(raw, dict):
                 raise _MalformedAnswerError("spaces")
             spaces = {str(alias): str(ref) for alias, ref in raw.items()}
-            return (_need(body, "node") is True, spaces), _version(body), None
+            found = body.get("inherited", {})
+            if not isinstance(found, dict):
+                raise _MalformedAnswerError("inherited")
+            inherited: dict[str, tuple[str, str]] = {}
+            for alias, origin in found.items():
+                if not (
+                    isinstance(origin, dict)
+                    and isinstance(origin.get("run_id"), str)
+                    and isinstance(origin.get("alias"), str)
+                ):
+                    raise _MalformedAnswerError("inherited")
+                inherited[str(alias)] = (origin["run_id"], origin["alias"])
+            return (_need(body, "node") is True, spaces, inherited), _version(body), None
 
         answer, source = await self._cached(
             (self._runs, self._runs_denied),
@@ -351,8 +364,8 @@ class AccessClient:
             allowed=lambda value: value[0],
         )
         if answer is None:
-            return False, {}, source
-        return answer[0], dict(answer[1]), source
+            return False, {}, {}, source
+        return answer[0], dict(answer[1]), dict(answer[2]), source
 
     async def caller_run_participation(
         self, ticket: str, caller: str, run_id: str

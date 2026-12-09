@@ -16,8 +16,9 @@ from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 import structlog
+from langgraph.checkpoint.base import copy_checkpoint
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.builder import (
     TASK_SCOPE_KEY,
@@ -43,10 +44,11 @@ from aaestro.orchestrator.run import (
 from aaestro.orchestrator.state import resolve_graph_state, validate_state
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
 
     from langchain_core.runnables import RunnableConfig
-    from langgraph.checkpoint.base import BaseCheckpointSaver
+    from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
+    from langgraph.types import StateSnapshot
 
     from aaestro.core.skill import ArtifactStore
     from aaestro.core.topology import GraphTopology
@@ -104,6 +106,27 @@ def seed_state(
         The state with reserved channels populated.
     """
     return {**dict(initial_state), "_run_id": run_id, "_trace_id": trace_id or run_id}
+
+
+RECENT_CHECKPOINT_ITERATIONS = 10
+"""iteration 을 지정하지 않은 service run 의 checkpoint 목록이 보는 최근 iteration 수 (#365)."""
+
+
+@dataclass(frozen=True)
+class ForkPoint:
+    """Where a fork starts — ``RunSubmitter.fork_point`` 가 확인한 것 (#365)."""
+
+    thread: str
+    """원본 checkpoint 의 thread."""
+    checkpoint: str
+    iteration: int | None
+    """service 의 iteration — mission 은 None."""
+    patch: dict[str, Any]
+    """state 스키마가 변환한 patch 값 — patch 한 키만."""
+    retry: dict[str, Any] | None = None
+    """service: fork 한 iteration 이 실패하면 다시 도는 입력 (원본 iteration 의 입력 + patch)."""
+    start: str | None = None
+    """service: 원본 iteration 의 입력 지점 (step 0) checkpoint id."""
 
 
 @dataclass
@@ -313,6 +336,217 @@ class RunSubmitter:
             raise
         return await self._drive(topology, handle, None, compactor)
 
+    async def checkpoints(
+        self,
+        topology: GraphTopology,
+        run_id: str,
+        *,
+        iteration: int = 0,
+        only: int | None = None,
+    ) -> list[tuple[StateSnapshot, int | None]]:
+        """List a run's node-boundary checkpoints, newest first, with their service iteration.
+
+        run 의 노드 경계 checkpoint — 다음에 실행할 그래프 노드가 있는 것만, 최신순입니다
+        (#365). 끝난 checkpoint 와 입력 전 지점 (``__start__``) 은 fork 대상이 아니라 뺍니다.
+        service run 은 ``only`` 의 iteration 하나를, 없으면 최근 ``RECENT_CHECKPOINT_ITERATIONS``
+        개 iteration 을 보고 그 iteration 을 함께 돌려줍니다 (mission 은 None).
+
+        Args:
+            iteration: 기록의 iteration — service thread 를 찾기 시작하는 곳.
+            only: 이 service iteration 만 본다.
+
+        Raises:
+            AaestroError: VALIDATION/``VAL_002`` if ``only`` is given for a mission run.
+                STORAGE/``STOR_002`` if the checkpointer cannot be read.
+        """
+        graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
+        found: list[tuple[StateSnapshot, int | None]] = []
+        with _reading_checkpoints(topology, run_id):
+            for thread, at in await _searched_threads(graph, topology, run_id, iteration, only):
+                found.extend(
+                    [
+                        (snapshot, at)
+                        async for snapshot in graph.aget_state_history(_thread_config(thread))
+                        if _is_boundary(snapshot, topology)
+                    ]
+                )
+        return found
+
+    async def fork_point(
+        self,
+        topology: GraphTopology,
+        run_id: str,
+        checkpoint_id: str,
+        state_patch: Mapping[str, Any],
+        *,
+        iteration: int = 0,
+        only: int | None = None,
+    ) -> ForkPoint:
+        """Check that a run can be forked at a checkpoint with a state patch.
+
+        fork 를 받을 수 있는지 기록을 만들기 전에 확인합니다 — 원본 thread 는 읽기만 합니다.
+        service run 은 checkpoint id 를 ``only`` 의 iteration thread 에서, 없으면 목록과 같은 최근
+        ``RECENT_CHECKPOINT_ITERATIONS`` 개 iteration 에서 최신부터 찾습니다 — 목록에 보이는 것은
+        힌트 없이 fork 됩니다.
+
+        Args:
+            iteration: 기록의 iteration — service thread 를 찾기 시작하는 곳.
+            only: 이 service iteration 에서만 찾는다.
+
+        Returns:
+            Where to fork, with the patch as the state schema converted it.
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if the run has no such checkpoint (다른 run 의
+                id 포함 — 찾는 범위 밖도). VALIDATION/``VAL_002`` if the checkpoint has no node left
+                to run, the patch does not fit the state schema, a service iteration's retry input
+                no longer fits it, or ``only`` is given for a mission run — 값은 싣지 않습니다.
+                STORAGE/``STOR_002`` if the checkpointer cannot be read.
+        """
+        graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
+        with _reading_checkpoints(topology, run_id):
+            for thread, at in await _searched_threads(graph, topology, run_id, iteration, only):
+                snapshot = await graph.aget_state(_checkpoint_config(thread, checkpoint_id))
+                if snapshot.created_at is None:
+                    continue
+                if not _is_boundary(snapshot, topology):
+                    raise _patch_error("checkpoint has no node left to run", run_id=run_id)
+                patch = _check_patch(topology, snapshot.values, state_patch)
+                if at is None:
+                    return ForkPoint(thread, checkpoint_id, None, patch)
+                started = await _iteration_start(graph, _thread_config(thread))
+                # 그 iteration 이 실패하면 다시 도는 입력 — 재개가 다시 돌 때와 같은 값
+                retry = {
+                    **without_iteration_counts({} if started is None else started.values),
+                    **patch,
+                }
+                # 기록을 만들기 전에 거른다 — 띄우는 자리 (start_service) 에서 터지면 기록이 남는다
+                _check_retry(topology, retry)
+                start = None if started is None else started.config["configurable"]["checkpoint_id"]
+                return ForkPoint(thread, checkpoint_id, at, patch, retry, start)
+        raise AaestroError(
+            category=ErrorCategory.NOT_FOUND,
+            code=ErrorCode.NF_001,
+            message="unknown checkpoint",
+            details={"run_id": run_id},
+        )
+
+    async def prepare_fork(
+        self, topology: GraphTopology, point: ForkPoint, *, run_id: str, lease_until: float
+    ) -> float:
+        """Copy the fork point into the new run's thread, holding the new run's lease.
+
+        원본 checkpoint 를 새 run 의 thread 로 복사합니다 (patch · 예약 채널을 얹어).
+        원본 thread 에는 쓰지 않습니다. 복사본의 ``next`` 는 원본 그대로입니다 — 채널 값만
+        바꾸고 다음 노드를 정하는 trigger 채널 · 버전은 두므로, patch 가 앞 노드의 out-edge
+        조건을 다시 평가하지 않습니다.
+        원본 checkpoint 의 pending writes (그 다음 step 에서 실행된 노드의 출력) 는 복사하지
+        않습니다 — 복사하면 다음 노드가 이미 끝난 것으로 보여 건너뜁니다.
+
+        service 는 원본 iteration 의 입력 지점 (step 0) 을 먼저 같은 값으로 복사합니다 — 재개가 그
+        iteration 을 다시 돌 때 읽는 입력이 살아 있는 루프의 재시도 입력과 같아야 합니다 (fork 의
+        fork 도 이 지점을 읽는다). 최신 checkpoint 는 fork 지점입니다.
+
+        준비 동안 새 run 의 임대를 미룹니다 (재개 준비와 같다).
+
+        **전제**: 호출자가 ``run_id`` 의 기록을 원자적 생성으로 먼저 만들었다 — ``fork_point`` 로
+        확인한 뒤.
+
+        Returns:
+            The lease expiry the record now holds — 구동이 이어받는다.
+
+        Raises:
+            AaestroError: STORAGE/``STOR_002`` if the checkpoint is gone or there is no
+                checkpointer; ``STOR_001`` if the copy cannot be saved. GRAPH/``GRAPH_006`` if
+                the new run's lease was lost meanwhile.
+        """
+        holder = RunHandle(
+            run_id=run_id, graph=topology.metadata.name, mode=topology.mode, lease_until=lease_until
+        )
+        async with self._lease_held(holder):
+            source = await self._fork_source(topology, point.thread, point.checkpoint, run_id)
+            assert self.checkpointer is not None  # noqa: S101 — _fork_source 가 확인했다
+            # 예약 채널은 새 run 의 것 — 노드 태스크의 run id · trace 가 여기서 나온다.
+            # 노드별 통과 수 (``_iterations``) 는 원본 값을 잇는다: mission 은 그 경로의
+            # 누적, service 는 그 iteration 안
+            values = {**point.patch, "_run_id": run_id, "_trace_id": run_id}
+            thread = (
+                run_id if point.iteration is None else iteration_thread(run_id, point.iteration)
+            )
+            if point.start is not None and point.start != point.checkpoint:
+                start = await self._fork_source(topology, point.thread, point.start, run_id)
+                await _copy_checkpoint(self.checkpointer, start, thread, values)
+            await _copy_checkpoint(self.checkpointer, source, thread, values)
+        if holder.lease_lost:
+            raise run_refused(run_id, topology.metadata.name)
+        return holder.lease_until
+
+    async def fork(
+        self, topology: GraphTopology, point: ForkPoint, *, run_id: str, lease_until: float = 0.0
+    ) -> RunResult:
+        """Run a new mission from the fork point ``prepare_fork`` copied (#365).
+
+        복사된 checkpoint 를 입력 없이 잇습니다. 슬롯은 복사 뒤에 잡습니다.
+        """
+        compactor = self._state_compactor(topology)
+        handle = self.manager.acquire(
+            topology, run_id=run_id, announced=True, lease_until=lease_until
+        )
+        return await self._drive(topology, handle, None, compactor)
+
+    async def fork_service(
+        self,
+        topology: GraphTopology,
+        point: ForkPoint,
+        *,
+        run_id: str,
+        lease_until: float = 0.0,
+        max_iterations: int | None = None,
+        is_idle: Callable[[dict[str, Any]], bool] | None = None,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+    ) -> RunHandle:
+        """Start a new service run from the fork point ``prepare_fork`` copied (#365).
+
+        새 service run 이 그 iteration 을 그 지점부터 입력 없이 이은 뒤 평소처럼 다음 iteration
+        으로 갑니다. 그 iteration 안의 노드별 통과 수는 checkpoint 값을 잇고, 다음 iteration 부터
+        0 에서 셉니다 (#782). 그 iteration 이 실패하면 ``point.retry`` (원본 iteration 의 입력에
+        patch 를 얹은 값) 로 재시도합니다. 슬롯은 새 service run 과 같이 셉니다.
+        """
+        assert point.iteration is not None and point.retry is not None  # noqa: S101 — service 지점
+        return await self.start_service(
+            topology,
+            point.retry,
+            run_id=run_id,
+            max_iterations=max_iterations,
+            is_idle=is_idle,
+            sleep=sleep,
+            start_iteration=point.iteration,
+            announced=True,
+            lease_until=lease_until,
+            from_checkpoint=True,
+        )
+
+    async def _fork_source(
+        self, topology: GraphTopology, thread: str, checkpoint_id: str, run_id: str
+    ) -> CheckpointTuple:
+        """fork 할 원본 checkpoint — 읽기만 한다."""
+        if self.checkpointer is None:
+            raise AaestroError(
+                category=ErrorCategory.STORAGE,
+                code=ErrorCode.STOR_002,
+                message="cannot fork without a checkpointer",
+                details={"run_id": run_id, "graph": topology.metadata.name},
+            )
+        source = await self.checkpointer.aget_tuple(_checkpoint_config(thread, checkpoint_id))
+        if source is None:
+            raise AaestroError(
+                category=ErrorCategory.STORAGE,
+                code=ErrorCode.STOR_002,
+                message="fork checkpoint is gone",
+                details={"run_id": run_id, "graph": topology.metadata.name},
+            )
+        return source
+
     @contextlib.asynccontextmanager
     async def _lease_held(self, handle: RunHandle) -> AsyncIterator[None]:
         """구동을 띄우기 전의 준비 동안 임대를 미룬다 — 잃으면 ``handle.lease_lost`` 가 선다."""
@@ -352,6 +586,8 @@ class RunSubmitter:
         resuming: bool = False,
         lease_until: float = 0.0,
         origin: tuple[int, int] | None = None,
+        announced: bool = False,
+        from_checkpoint: bool = False,
     ) -> RunHandle:
         """Start a service graph's perpetual loop.
 
@@ -376,6 +612,10 @@ class RunSubmitter:
             lease_until: The lease expiry ``RunManager.claim`` already wrote — resume 경로 전용.
             origin: The (input iteration, attempt) the first iteration continues — 임대 만료로
                 가져간 재개 전용 (``RunManager.acquire``, #743).
+            announced: 호출자가 기록을 원자적 생성으로 먼저 만들었다 — fork 전용
+                (``RunManager.acquire``).
+            from_checkpoint: 첫 iteration 이 thread 에 이미 있는 checkpoint 를 입력 없이 잇는다 —
+                fork 전용. ``initial_state`` 는 그 iteration 이 실패했을 때의 재시도 입력이다.
 
         Returns:
             The run handle — drain 요청과 상태 조회 창구입니다.
@@ -405,6 +645,7 @@ class RunSubmitter:
             # max_iterations 판정, 다음 재개의 탐색 시작점이 모두 이 값을 본다
             iteration=start_iteration,
             origin=origin,
+            announced=announced,
         )
         runner = ServiceRunner(
             topology,
@@ -432,6 +673,7 @@ class RunSubmitter:
                 max_iterations=max_iterations,
                 is_idle=is_idle,
                 pending_boundary=pending_boundary,
+                from_checkpoint=from_checkpoint,
             ),
             name=f"service-run:{handle.run_id}",
         )
@@ -809,6 +1051,137 @@ class RunSubmitter:
             self.manager.release(handle.run_id, outcome)
 
 
+def _checkpoint_config(run_id: str, checkpoint_id: str) -> RunnableConfig:
+    """run thread 의 특정 checkpoint — 다른 run 의 id 를 주면 찾지 못한다 (thread 가 다르다)."""
+    return {
+        "configurable": {"thread_id": run_id, "checkpoint_ns": "", "checkpoint_id": checkpoint_id}
+    }
+
+
+async def _run_threads(
+    graph: Any, topology: GraphTopology, run_id: str, iteration: int
+) -> list[tuple[str, int | None]]:
+    """run 의 checkpoint thread 와 그 service iteration — 최신순. mission 은 run id 하나다.
+
+    service 는 이 run id 의 iteration thread 만, 최근 ``RECENT_CHECKPOINT_ITERATIONS`` 개까지 본다
+    (재개로 이어진 앞 세대의 thread 는 그 run 의 것이다). 기록의 회차 뒤에도 thread 가 있을 수 있어
+    (`_resume_point` 와 같은 사정) 더 찾는다.
+    """
+    if topology.spec.mode is not GraphMode.SERVICE:
+        return [(run_id, None)]
+    last = iteration
+    while (await graph.aget_state(_thread_config(iteration_thread(run_id, last)))).values:
+        last += 1
+    # 과거 iteration 전부를 만들지 않는다 — 회차가 수백만이어도 최근 몇 개만 본다
+    oldest = max(last - RECENT_CHECKPOINT_ITERATIONS, 0)
+    return [(iteration_thread(run_id, at), at) for at in range(last - 1, oldest - 1, -1)]
+
+
+async def _searched_threads(
+    graph: Any, topology: GraphTopology, run_id: str, iteration: int, only: int | None
+) -> list[tuple[str, int | None]]:
+    """목록 · fork 가 보는 thread — service 는 ``only`` 하나, 없으면 최근 iteration 몇 개.
+
+    목록과 fork 가 같은 범위를 봐야 목록에 보이는 checkpoint 가 fork 된다.
+    """
+    service = topology.spec.mode is GraphMode.SERVICE
+    if only is not None and not service:
+        raise _patch_error("only service runs have iterations", run_id=run_id)
+    if only is not None:
+        return [(iteration_thread(run_id, only), only)]
+    return await _run_threads(graph, topology, run_id, iteration)
+
+
+def _is_boundary(snapshot: StateSnapshot, topology: GraphTopology) -> bool:
+    """다음에 실행할 그래프 노드가 있는 checkpoint 인가 — LangGraph 내부 노드는 노드가 아니다."""
+    nodes = {node.id for node in topology.spec.nodes}
+    return bool(snapshot.next) and set(snapshot.next) <= nodes
+
+
+def _patch_error(message: str, **details: Any) -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.VALIDATION,
+        code=ErrorCode.VAL_002,
+        message=message,
+        details=details,
+    )
+
+
+def _check_patch(
+    topology: GraphTopology, values: Mapping[str, Any], state_patch: Mapping[str, Any]
+) -> dict[str, Any]:
+    """checkpoint state 에 patch 를 얕게 병합한 결과가 state 스키마를 지키는지 — 아니면 VAL_002.
+
+    스키마가 변환한 patch 값 (patch 한 키만) 을 돌려준다.
+
+    예약 채널 (``_`` 로 시작) 과 스키마에 없는 키는 거절한다. 사유에는 필드 이름만 싣는다.
+    """
+    schema = resolve_graph_state(topology.spec.state, graph=topology.metadata.name)
+    reserved = sorted(printable_label(key) for key in state_patch if key.startswith("_"))
+    if reserved:
+        raise _patch_error("state patch touches reserved channels", fields=reserved)
+    unknown = sorted(printable_label(key) for key in state_patch if key not in schema.model_fields)
+    if unknown:
+        raise _patch_error("state patch has keys outside the state schema", fields=unknown)
+    merged = {key: value for key, value in values.items() if not key.startswith("_")}
+    try:
+        validated = validate_state(schema, {**merged, **state_patch})
+    except AaestroError as err:
+        if err.code != ErrorCode.GRAPH_003:
+            raise
+        # 운영자 입력의 거절이다 — 그래프 계약 위반 (GRAPH_003) 이 아니라 요청 검증으로 답한다
+        raise _patch_error(
+            "patched state does not satisfy the graph schema",
+            errors=err.details.get("errors", []),
+        ) from err
+    # 검증한 값을 쓴다 — 받은 값 ("no") 을 쓰면 스키마가 변환한 값 (False) 과 달라진다
+    return {key: validated[key] for key in state_patch}
+
+
+def _check_retry(topology: GraphTopology, retry: Mapping[str, Any]) -> None:
+    """service iteration 의 재시도 입력 (원본 입력 + patch) 이 스키마를 지키는지 — 아니면 VAL_002.
+
+    원본 입력은 그때의 스키마로 들어온 값이라 스키마가 바뀌었으면 어긋날 수 있다. 운영자가 고른
+    fork 의 거절이라 그래프 계약 위반 (GRAPH_003, 500) 이 아니라 요청 검증으로 답한다.
+    """
+    schema = resolve_graph_state(topology.spec.state, graph=topology.metadata.name)
+    try:
+        validate_state(schema, dict(retry))
+    except AaestroError as err:
+        if err.code != ErrorCode.GRAPH_003:
+            raise
+        raise _patch_error(
+            "the forked iteration's input does not satisfy the graph schema",
+            errors=err.details.get("errors", []),
+        ) from err
+
+
+async def _copy_checkpoint(
+    saver: BaseCheckpointSaver[Any],
+    source: CheckpointTuple,
+    thread_id: str,
+    values: Mapping[str, Any],
+) -> None:
+    """checkpoint 를 다른 thread 로 복사하며 채널 값을 덮는다 — 원본 thread 는 건드리지 않는다.
+
+    덮은 채널은 새 버전을 받는다: 버전 단위로 값을 저장하는 saver (postgres 의 blobs) 는 새
+    thread 에 ``new_versions`` 의 채널만 쓰므로, 버전 전체를 넘기지 않으면 값이 빠진다.
+    """
+    checkpoint = copy_checkpoint(source.checkpoint)
+    versions = dict(checkpoint["channel_versions"])
+    bumped = saver.get_next_version(max(versions.values(), default=None), None)
+    for key, value in values.items():
+        checkpoint["channel_values"][key] = value
+        versions[key] = bumped
+    checkpoint["channel_versions"] = versions
+    await saver.aput(
+        {"configurable": {"thread_id": thread_id, "checkpoint_ns": ""}},
+        checkpoint,
+        source.metadata,
+        versions,
+    )
+
+
 def _failed_at_routing(snapshot: Any) -> Any | None:
     """라우터 예외로 끝난 snapshot 의 실패 task — error 가 남았는데 next 에 없다. 아니면 None.
 
@@ -834,11 +1207,40 @@ def _routing_failure(task: Any, handle: RunHandle, graph: str) -> AaestroError:
 
 async def _iteration_input(graph: Any, config: RunnableConfig) -> dict[str, Any]:
     """실패한 iteration 이 받았던 state — step 0 checkpoint 가 입력이 반영된 첫 지점이다."""
-    started: dict[str, Any] = {}
+    started = await _iteration_start(graph, config)
+    return {} if started is None else dict(started.values)
+
+
+async def _iteration_start(graph: Any, config: RunnableConfig) -> StateSnapshot | None:
+    """iteration thread 의 입력 지점 (step 0 checkpoint) — 없으면 None."""
+    started: StateSnapshot | None = None
     async for snapshot in graph.aget_state_history(config):
         if snapshot.metadata and snapshot.metadata.get("step") == 0:
-            started = dict(snapshot.values)
+            started = snapshot
     return started
 
 
-__all__ = ["DEFAULT_NODE_TIMEOUT_S", "RunResult", "RunSubmitter", "seed_state"]
+@contextlib.contextmanager
+def _reading_checkpoints(topology: GraphTopology, run_id: str) -> Iterator[None]:
+    """checkpoint 이력 읽기의 저장소 오류를 ``STOR_002`` 로 — ``alist`` 는 계측되지 않는다."""
+    try:
+        yield
+    except AaestroError:
+        raise
+    except Exception as err:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE,
+            code=ErrorCode.STOR_002,
+            message="checkpoint history read failed",
+            details={"run_id": run_id, "graph": topology.metadata.name},
+        ) from err
+
+
+__all__ = [
+    "DEFAULT_NODE_TIMEOUT_S",
+    "RECENT_CHECKPOINT_ITERATIONS",
+    "ForkPoint",
+    "RunResult",
+    "RunSubmitter",
+    "seed_state",
+]

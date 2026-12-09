@@ -46,6 +46,20 @@
    > run 없이 간다 (peer 가 고른 run id 라서 — run space 를 보지 못하고, 그 별칭을 지정한 검색 · 쓰기는
    > `MEM_001`). run 을 빼는 것은
    > 컨테이너 안의 검사라 편의이지 강제가 아니다 (01 Access Control — 강제 지점은 Memory Service).
+   >
+   > **fork 의 상속** (#365): `POST /v1/runs/{id}/fork` 본문 `inherit_run_memory: true` 이면 fork run 이 원본
+   > run 의 run space 를 `origin.<원본 별칭>` 으로 **읽기 전용** 으로 본다 (기본 false 는 상속 없음). 근거는 run
+   > 저장소의 상속 표 (fork run · 노출 별칭 → 원본 run · 원본 별칭 · space id) 다 — fork 기록과 한 트랜잭션에서
+   > 쓰이고 바뀌지 않으며, 판정 · 조립은 그 run 의 행만 읽는다 (`forked_from` 계보로 계산하지 않는다). 다단
+   > fork 는 평탄화한다: 원본이 이어받은 행을 `origin.` 을 한 번 더 붙여 옮겨 적는다 (A → B → C 의 C 는
+   > `origin.<a>` 로 B, `origin.origin.<a>` 로 A 의 space). 노출 별칭이 fork run 자신의 run 별칭과 겹치면 기록을
+   > 만들기 전에 `VAL_002` (`details.field: inherit_run_memory`, `reason: alias_conflict`), 별칭 · space id 가
+   > 형식 규칙을 넘으면 `reason: alias_invalid` 다. local 별칭과 같으면 해석 순서대로 local 이 이긴다.
+   > **분기 시점의 사본이 아니라 원본 space 를 보는 읽기 전용 창이다**: 원본이 분기 뒤에 쓴 (진행 중이면 지금
+   > 쓰는) 기억도 보이고, 다시 도는 노드는 원본에서 자기가 남긴 기억을 회상할 수 있다. 쓰기와 출처
+   > (`source.run_id`) 는 fork run 자신의 것이고, fork run 의 자기 run space 는 비어 시작한다. 메트릭 `space`
+   > 라벨은 기존 규칙대로 `run:<별칭>` 이라 원본 시계열과 합쳐지고, 감사 로그의 `memory_space` 는 부른 별칭
+   > (`origin.<a>`) 이다.
    Cross-group 배선 그래프에서도 run 참여 노드 전원이 접근 (run 이 곧 경계)
 2. **local scope**: 컨테이너 재시작/재배포/그룹 이동과 무관하게 유지 — 에이전트 이름 기준.
    에이전트 버전 교체 시에도 승계 (기억은 이름에, 계약은 버전에)
@@ -330,7 +344,11 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    실행기의 `TaskMemory`, `memory_search`, auto-recall 이 모두 그 판단 (`TaskRequest.memory_run_id`) 을
    쓴다 — 노드인 다른 run 의 id 를 대는 위임 (#468) 은 이 확인으로 닫힌다. 앞 단계에서 확인되지 않은 run 은
    부정 표식 (`run_unconfirmed`) 으로 이후 위임에도 닫힌다 — 체인의 모든 에이전트 이미지가 이 버전 이상일
-   때만이다 (알려진 한계, 배포 검증은 강제하지 않는다)
+   때만이다 (알려진 한계, 배포 검증은 강제하지 않는다). 레지스트리의 run 조회 답 (`POST /v1/access/runs`) 에는
+   노드에게만 그 run 이 이어받은 space 의 표 (`inherited` — 노출 별칭 → 원본 run · 별칭, 아니면 `{}`) 가 더해지고,
+   Memory Service 가 이것으로 상속 space 를 조립한다 (#365, Scope Rules 1). 상속 별칭은 요청이 쓰기여도 읽기로
+   묻고 읽기로 담는다 — 쓰기는 `MEM_001`. A2A 피호출자도 확인된 run 의 노드이면 자기 신원으로 다시 조회하므로
+   그 run 의 상속 space 를 본다
 8. **run scope 는 레지스트리 모드 전용이다**: 토큰 모드 (레지스트리 없는 고정 토큰) 의 토큰은 run
    없이 발급돼 run space 가 실리지 않는다. 요청의 `X-Aaestro-Run` 헤더는 무시한다 (형식만 거른다) — 기동 검사가
    run space 선언을 막았으므로 열 것이 없고, 거절하면 run space 없는 그래프의 태스크까지 실패한다. 토큰 모드 Memory Service 는 카탈로그의 그래프가
@@ -346,7 +364,11 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    재개가 현재 그래프로 덮지 않는다 — 스냅샷이 없던 옛 run 기록은 run space 가 없다. run 의 시작 ·
    종료는 레지스트리가 run 저장소를 선언 파일과 같은 간격으로 읽어 알아채고 버전을 올린다 (다른
    프로세스가 구동한 run 도) — 판정 캐시가 버려진다. 읽는 값은 기록 수와 상태 전이 횟수의 합이라
-   한 주기 안에 끝 → 재개 → 끝이 몰려도 오른다 (iteration 진행으로는 오르지 않는다)
+   한 주기 안에 끝 → 재개 → 끝이 몰려도 오른다 (iteration 진행으로는 오르지 않는다).
+   **fork 가 이어받은 space** (#365): 대상은 원본 space id 그대로 (`run:<원본 run>:<별칭>`) 다 — 그 space 를 상속
+   표의 행으로 가진 fork run 의 노드인 신원에게 읽기만 준다 (rw 는 주지 않는다). 원본 기록이 없어도 표가
+   근거라 판정된다. 운영자가 그 space id 를 회수하면 원본과 상속이 함께 막힌다. 원본이 진행 중이어도 읽기 전용이다.
+   fork 기록의 생성이 run 기록 수를 올려 판정 캐시가 버려진다
 
 ### Context Assembly — 프롬프트 주입 규칙
 

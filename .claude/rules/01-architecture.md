@@ -333,7 +333,7 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
 
 | 자원 종류 | 대상 | 모드 | 강제 지점 |
 |---|---|---|---|
-| `memory` | space (별칭이 해석된 space id. run scope 는 `run:<run_id>:<alias>` — run 기록으로 판정, 09 Access Enforcement) | `ro` / `rw` | Memory Service |
+| `memory` | space (별칭이 해석된 space id. run scope 는 `run:<run_id>:<alias>` — run 기록으로 판정, fork 가 이어받은 원본 run space 는 상속 표로 `ro` 만, 09 Access Enforcement) | `ro` / `rw` | Memory Service |
 | `egress` | 목적지 `host[:port]` | — | Egress Proxy |
 | `mcp_tool` | `server/tool` (원격 MCP 만) | — | Egress Proxy (base URL 종단) |
 | `model` | 모델 provider 이름 (`anthropic`, `openai-compat`) — 선언은 manifest `spec.model` (primary · fallback) 뿐, `runtime.egress` 와 확장 상한은 열지 못한다 (#399) | — | Egress Proxy (base URL 종단, 운영자 키 주입) |
@@ -376,6 +376,9 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
    호출자와 기억 범위가 들어간다 — 범위가 다른 두 위임이 피호출자의 완료 캐시를 같이 쓰지 않게.
    알려진 한계: 체인의 모든 에이전트 이미지가 이 버전 이상일 때만 닫힌다 (가운데의 옛 agentd 는 표식을
    싣지 않는다) — 배포 검증은 강제하지 않는다. 업그레이드는 control plane (레지스트리) 먼저다
+   fork 의 `inherit_run_memory` (#365) 는 이 선택자에 원본 run 의 space 를 더하지 않는다 — run 저장소의 상속 표가
+   fork run 의 노드에게 원본 space id 를 **읽기 전용** 으로 열 뿐이고, 판정은 그 표의 행만 읽는다 (09 Access
+   Enforcement 9). 원본 space 를 보는 창이지 사본이 아니다
 
 ### 판정 캐시와 장애 시 동작
 

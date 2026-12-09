@@ -869,6 +869,131 @@ record keeps it. If that deployment was torn down, the resume is accepted and it
 `501` means this control plane has no deployment surface: it can read runs but does not drive
 them, and answering `200` would leave an operator believing a resume happened.
 
+### `GET /v1/runs/{run_id}/checkpoints`
+
+Lists the checkpoints a run can be forked from, newest first (#365). Only **node-boundary**
+checkpoints appear — ones with a graph node still to run; the finished checkpoint and the point
+before the input was applied are not fork points. A service run lists the checkpoints of its **10 most recent iterations**; the optional query
+`?iteration=N` (an integer ≥ 0, service runs only) lists just that iteration. On a fork of a service
+run, the list also shows the copied input point of the iteration that was forked.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" \
+  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/checkpoints
+```
+
+`200`, an array. Each item:
+
+| Field | |
+|---|---|
+| `checkpoint` | The checkpoint id — what `fork` takes. |
+| `next` | The nodes that would run next from this point. |
+| `created_at` | When the checkpoint was written. |
+| `iteration` | The service iteration the checkpoint belongs to; `null` for a mission run. |
+| `state` | State key → the length of that value's JSON (characters). The values themselves are not returned, and reserved channels (names starting with `_`) are left out. |
+
+Refusals: `404` (`NF_001`) for an unknown run; `400` (`VAL_002`) when `iteration` is given for a
+mission run, is negative, or is not an integer; `500` (`STOR_002`) when the checkpointer fails while
+the list is read; `501` (legacy shape, [Errors](#errors)) when the
+control plane's checkpointer is not durable (`orchestrator.checkpointer: memory`) — nothing
+survives to list or fork from.
+
+### `POST /v1/runs/{run_id}/fork`
+
+Starts a **new run** from a checkpoint of this one, with a patch applied to the state. Where a
+resume continues the same run, a fork leaves the original untouched — its record and checkpoints
+do not change, and it can be forked while it is still running.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"checkpoint": "1ef4…", "state_patch": {"plan": "use the 2024 figures"}}' \
+  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/fork
+```
+
+| Field | |
+|---|---|
+| `checkpoint` | A checkpoint id from the list above. Required. |
+| `state_patch` | An object merged **shallowly** into the checkpoint's state — each key replaces that channel's value whole. The value stored is the one the state schema produced (a boolean field given `"no"` holds `false`). Defaults to `{}`. |
+| `run_id` | The new run's id. Omit it for `run-<12 hex>`. The same rules as run submission: a well-formed identifier, no `direct-` prefix (`VAL_002`), and a run id that already has a record is `409` (`GRAPH_006`). |
+| `iteration` | Service runs only: the iteration whose checkpoints to search (an integer ≥ 0). Given for a mission run it is `400` (`VAL_002`). Optional. |
+| `inherit_run_memory` | `true` lets the fork run read the original run's run-scope spaces **read-only**, as `origin.<original alias>` (see below). Defaults to `false`: no inheritance. |
+
+An unknown key in the body is `400` (`VAL_002`). The answer is `202` and the run view of the
+**new** run, plus `forked_from`:
+
+```json
+{"run_id": "run-3c91d0a7b2e4", "status": "running", "…": "…",
+ "forked_from": {"run_id": "run-a2bce8e90f40", "checkpoint": "1ef4…"},
+ "inherited_memory": {"origin.scratch": "run:run-a2bce8e90f40:scratch"}}
+```
+
+`inherited_memory` maps each exposed alias to the original space id, and is `{}` when the fork
+did not inherit. Only the fork answer carries it.
+
+With `inherit_run_memory: true` the fork run's nodes see the original run's run space as
+`origin.<alias>`, read-only. The grant comes from rows the run store writes in the same
+transaction as the fork's record and never changes; decisions read only that run's rows, not the
+`forked_from` lineage. Forks flatten: a fork of a fork lists the original's inherited spaces with
+one more `origin.` (A → B → C: C sees B's space as `origin.<b alias>` and A's as
+`origin.origin.<a alias>`). An exposed alias equal to one of the fork run's own run aliases is
+`400` (`VAL_002`, `details.field: inherit_run_memory`, `reason: alias_conflict`) before any record
+is made, and an alias or space id that breaks the format rules is `reason: alias_invalid`; an
+alias equal to a local one loses to the local space as usual.
+
+`GET /v1/runs/{run_id}` carries the same `forked_from` on a forked run, and `null` on any other.
+
+On a service run the checkpoint is looked up in the same iterations the list shows — the 10 most
+recent, or just `iteration` when it is given — so a checkpoint from an older iteration needs
+`iteration`, and without it is `404` (`NF_001`).
+
+- The checkpoint is copied into the new run's own thread, the patch is laid over it, and the run
+  continues **from that point**: the nodes before it are not called again. The state schema
+  validates the patch merged into the checkpoint's state.
+- **The patch does not change which node runs next.** The checkpoint's next node is kept; the
+  edge conditions of the node before it are not evaluated again against the patched state. To
+  steer the route, fork from an earlier checkpoint.
+- A **mission** run goes from there to `END`. A **service** run finishes the rest of that
+  iteration, then continues with the next ones as a new service run; if that iteration fails it
+  is retried from the original iteration's input with the patch laid over it — and a `resume` of
+  the fork uses the same input. The service slot
+  is counted like a new service run's.
+- The new run takes the original record's model overrides and deployment. The control plane
+  process that accepted the fork owns the new run and drives it under a lease, exactly as for a
+  freshly submitted run.
+
+Refusals:
+
+| Status | Code | When |
+|---|---|---|
+| `400` | `VAL_002` | The body is malformed or has an unknown key; `inherit_run_memory` cannot be honoured (`details.reason`: `alias_conflict` — an inherited alias equals one of the fork run's own run aliases; `alias_invalid` — an alias or space id breaks the format rules); `checkpoint` is not a well-formed identifier (the value is not echoed); `state_patch` is not an object; a patch key starts with `_` (reserved channel) or is outside the state schema; the patched state breaks the schema; forking a service run, that iteration's input with the patch laid over it no longer satisfies the current state schema; `iteration` is given for a mission run or is not an integer ≥ 0; or the checkpoint has no node left to run (a finished one). The patch values are never echoed, and no record is left. |
+| `404` | `NF_001` | The run is unknown, or the checkpoint is not one of **this run's** (another run's id included) within the searched iterations. |
+| `409` | `GRAPH_006` | The new `run_id` already has a record. |
+| `500` | `STOR_001` / `STOR_002` | The checkpoint copy failed. The copy happens **before** the answer, so this is the response rather than a `202`, and the new run's record is left `failed`. |
+| `501` | legacy shape ([Errors](#errors)) | The checkpointer is not durable (`orchestrator.checkpointer: memory`). |
+
+#### What a fork does not undo
+
+A fork rewinds the **graph state** and nothing else. What the nodes before the fork point already
+did stays done:
+
+- **Memory entries** they appended — to local, group and global spaces, and to the original run's
+  run space — remain. Memory is append-only.
+- **External effects** — messages sent, tools with side effects, artifacts written — remain.
+- **The fork run starts with an empty run space of its own.** Run-scope memory is keyed by run
+  id, so without `inherit_run_memory` the fork cannot see what the original run put in its run
+  space. With it, the fork reads that space read-only as `origin.<alias>` — a window onto the
+  original space, **not a copy taken at the fork point**: what the original run writes after the
+  fork point (or is writing right now) is visible too, so a node that runs again can recall what
+  it left there the first time. Writes, and the `source.run_id` of an entry, are the fork run's own;
+  a write to an inherited alias is `MEM_001`.
+- **The nodes after the fork point run again, in the fork run**, so their external effects happen
+  a second time, on top of the original run's. Node task ids differ between runs, so an agent's
+  idempotency cache does not merge the two.
+- The original run goes on existing: a fork neither stops nor deletes it.
+
+Patch the state, not the world: if a node before the fork point sent something it should not have,
+the fork does not retract it.
+
 ### `POST /v1/runs/{run_id}/steer`
 
 Redirects the task a run is executing **without discarding the work done so far**. Cancelling
@@ -1381,7 +1506,7 @@ control plane (the registry) first**, then the proxy, and do not create or redep
 
 ```json
 {"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
- "version": 42}
+ "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
 ```
 
 Whether this identity is a node of the run, and the run-scope spaces of that run's snapshot taken
@@ -1389,7 +1514,13 @@ at run start (#608) — the Memory Service builds its run-space candidates from 
 not a permission: each space is still decided by `POST /v1/access/decisions`, so a revoked run
 space stays refused. An unknown run, a `direct-` run, an agent that is not a node, an identity
 deployed for another graph and an unknown or revoked identity are all `200` with `"node": false`
-and empty `spaces`, cacheable like a denial. `run_id` follows the identifier rule (`VAL_002`).
+and empty `spaces` (and `"inherited": {}`), cacheable like a denial. `run_id` follows the
+identifier rule (`VAL_002`).
+
+`inherited` is only for a node of a forked run that used `inherit_run_memory`: each exposed alias
+(`origin.<alias>`) maps to the original run and alias, and the Memory Service offers it as
+`run:<original run>:<alias>` — decided like any space but read-only (a write request is asked as
+`ro`, and a write is `MEM_001`). It is `{}` otherwise.
 
 ### `GET /v1/access/changes?after=<version>&wait_s=<seconds>` — enforcement point or agent
 
@@ -2063,6 +2194,8 @@ identity, as in `verify`.
 | `GET /v1/runs` | `aaestro run-list [--mode service]` |
 | `POST /v1/runs/{id}/drain` | `aaestro run-drain <id>` |
 | `POST /v1/runs/{id}/resume` | `aaestro run-resume <id>` |
+| `GET /v1/runs/{id}/checkpoints` | `aaestro run-checkpoints <id> [--iteration N]` |
+| `POST /v1/runs/{id}/fork` | `aaestro run-fork <id> --checkpoint <id> [--patch '<json object>'] [--run-id <new id>] [--iteration N] [--inherit-run-memory]` |
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |

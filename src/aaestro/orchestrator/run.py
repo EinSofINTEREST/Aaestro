@@ -829,6 +829,7 @@ class ServiceRunner:
         max_iterations: int | None = None,
         is_idle: Callable[[dict[str, Any]], bool] | None = None,
         pending_boundary: int | None = None,
+        from_checkpoint: bool = False,
     ) -> RunHandle:
         """Run the service loop until drained, halted, or bounded.
 
@@ -843,13 +844,18 @@ class ServiceRunner:
             pending_boundary: The iteration whose finished state ``initial_state`` is,
                 when its compaction has not been carried forward yet — 재개가 끝난
                 iteration 의 checkpoint 에서 이어갈 때 같은 경계를 다시 지나게 한다.
+            from_checkpoint: The first iteration continues the checkpoint already in its
+                thread, without input — fork 전용 (#365). ``initial_state`` 는 그 iteration 이
+                실패하면 재시도할 입력이다.
 
         Returns:
             The same handle, with terminal status recorded.
         """
 
         def work() -> Awaitable[RunHandle]:
-            return self._loop(handle, initial_state, max_iterations, is_idle, pending_boundary)
+            return self._loop(
+                handle, initial_state, max_iterations, is_idle, pending_boundary, from_checkpoint
+            )
 
         if self._lease is None or self._store is None:
             return await work()
@@ -863,6 +869,7 @@ class ServiceRunner:
         max_iterations: int | None,
         is_idle: Callable[[dict[str, Any]], bool] | None,
         pending_boundary: int | None,
+        from_checkpoint: bool = False,
     ) -> RunHandle:
         """`run` 의 iteration 루프 — 임대 갱신과 분리해 그 취소를 한 곳에서 가른다."""
         # 첫 입력도 회차 출력 · 재개와 같은 함수로 거른다 — 카운트가 실린 입력이 첫 회차와
@@ -898,7 +905,9 @@ class ServiceRunner:
                     break
                 # 노드별 통과 수는 iteration 마다 0 에서 센다 — 이월하면 순환 edge 의
                 # max_iterations 가 run 전체의 상한이 된다 (#782)
-                state = without_iteration_counts(await self._iterate(handle, state))
+                # fork 한 iteration 은 복사된 checkpoint 를 입력 없이 한 번 잇는다
+                given, from_checkpoint = (None if from_checkpoint else state), False
+                state = without_iteration_counts(await self._iterate(handle, given))
             except asyncio.CancelledError:
                 # 협조적 취소는 그대로 전파한다 (drain/shutdown 경로)
                 handle.status = RunStatus.STOPPED
@@ -930,7 +939,7 @@ class ServiceRunner:
         self._publish_or_log(handle)
         return handle
 
-    async def _iterate(self, handle: RunHandle, state: dict[str, Any]) -> dict[str, Any]:
+    async def _iterate(self, handle: RunHandle, state: dict[str, Any] | None) -> dict[str, Any]:
         """단일 iteration 실행 — iteration 단위 checkpoint 를 남긴다.
 
         실패하든 성공하든 iteration 은 진행한 것으로 센다 — 그래야 실패가 반복돼도
