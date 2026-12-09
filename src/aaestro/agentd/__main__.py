@@ -13,7 +13,6 @@ import importlib
 import inspect
 import itertools
 import json
-import math
 import os
 import signal
 import threading
@@ -47,8 +46,8 @@ from aaestro.core.startup import startup_guard
 from aaestro.core.tools import is_mcp_tool
 from aaestro.core.yamlio import YamlReadError, load_yaml_file
 from aaestro.http_auth import resolve_required_token
+from aaestro.memory import recall as memory_recall
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
-from aaestro.memory.recall import CHARS_PER_TOKEN
 from aaestro.memory.tool import MEMORY_SEARCH_TOOL
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import METRICS_PORT_ENV, Metrics
@@ -629,7 +628,7 @@ def _task_recall(
             # 태스크마다 한 번, 빈 회상은 0 — 주입량 추적 (09 Metrics)
             metrics.histogram("aaestro_memory_recall_injected_tokens").labels(
                 agent=manifest.name
-            ).observe(math.ceil(len(context) / CHARS_PER_TOKEN))
+            ).observe(memory_recall.estimate_tokens(context))
         return context
 
     return recall

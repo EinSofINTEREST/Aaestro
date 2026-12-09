@@ -478,3 +478,12 @@ def test_flagged_entry_marker_counts_toward_the_budget():
     budget = plain.estimated_tokens()
     assert apply_budget([plain], min_score=0.0, budget_tokens=budget) == (plain,)
     assert apply_budget([flagged], min_score=0.0, budget_tokens=budget) == ()
+
+
+def test_scored_entry_estimated_tokens_uses_the_shared_estimator(monkeypatch):
+    from aaestro.memory import recall as recall_module
+
+    item = ScoredEntry(entry=entry("x"), score=1.0, space=SPACE)
+    monkeypatch.setattr(recall_module, "estimate_tokens", lambda value: 42)
+
+    assert item.estimated_tokens() == 42

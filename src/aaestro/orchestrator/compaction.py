@@ -11,7 +11,6 @@ checkpoint 로 들어간다. 정책은 그래프 선언에 두고, 적용은 경
 from __future__ import annotations
 
 import json
-import math
 from typing import Any, Final
 
 from aaestro.core.compaction import (
@@ -67,16 +66,9 @@ def estimate_tokens(items: list[Any]) -> int:
     """
     # 추정할 때만 가져온다 — 이 모듈은 토폴로지가 import 하므로, 모듈 수준에서 가져오면 선언을
     # 읽는 것만으로 memory 계층이 딸려 온다
-    from aaestro.memory.recall import CHARS_PER_TOKEN
+    from aaestro.memory.recall import estimate_tokens as estimate
 
-    return sum(math.ceil(len(_as_text(item)) / CHARS_PER_TOKEN) for item in items)
-
-
-def _as_text(item: Any) -> str:
-    """항목의 결정적 텍스트 표현 — 키 순서에 따라 추정치와 중복 판정이 흔들리면 안 된다."""
-    if isinstance(item, str):
-        return item
-    return json.dumps(item, sort_keys=True, ensure_ascii=False, default=str)
+    return sum(estimate(item) for item in items)
 
 
 def _identity(item: Any) -> str:
@@ -160,9 +152,11 @@ def split_for_summary(
 
 def _chunk_end(older: list[Any]) -> int:
     """프롬프트 총 상한 안에 드는, 오래된 쪽부터의 항목 수."""
+    from aaestro.memory.recall import token_text
+
     total = 0
     for index, item in enumerate(older):
-        total += len(_capped(_as_text(item)))
+        total += len(_capped(token_text(item)))
         if total > SUMMARY_PROMPT_MAX_CHARS:
             return index
     return len(older)
@@ -175,7 +169,9 @@ def summary_items(older: list[Any]) -> list[str]:
     신뢰할 수 없습니다 — 구조를 문자열로 고정하고 (객체·리스트가 프롬프트 구조로 읽히지
     않게) 항목마다 길이를 자릅니다.
     """
-    return [_capped(_as_text(item)) for item in older]
+    from aaestro.memory.recall import token_text
+
+    return [_capped(token_text(item)) for item in older]
 
 
 def _capped(text: str) -> str:
