@@ -155,6 +155,8 @@ RICH_GRAPH: dict[str, Any] = {
             "fields": {
                 "query": {"type": "string", "required": True, "description": "what to look for"},
                 "busy": {"type": "boolean", "default": False},
+                # 기본값 · 필수가 없는 nullable 필드 — decision.value 는 unavailable 이면 null 이다
+                "verdict": {"type": "boolean"},
                 "seen_ids": {"type": "array"},
                 "first_seen": {"type": "array"},
                 "tags": {"type": "array"},
@@ -196,12 +198,19 @@ RICH_GRAPH: dict[str, Any] = {
                 },
             },
             {"id": "sub", "graph": "graphs/sub-review@1.0.0"},
+            {
+                "id": "screen",
+                "agent": "agents/rich-agent@0.3.0",
+                "decision": {"question": "triage.needs_research", "state": {"plan": "state.query"}},
+                "output_map": {"verdict": "decision.value"},
+            },
         ],
         "edges": [
             {"from": "START", "to": "watcher"},
             {"from": "watcher", "to": "sub", "condition": "state.busy", "max_iterations": 3},
             {"from": "watcher", "to": "END", "condition": "not state.busy"},
-            {"from": "sub", "to": "END"},
+            {"from": "sub", "to": "screen"},
+            {"from": "screen", "to": "END"},
         ],
         "connections": [{"caller": "watcher", "callee": "sub"}],
         "service": {

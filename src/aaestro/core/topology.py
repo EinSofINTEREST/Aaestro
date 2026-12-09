@@ -25,7 +25,13 @@ from aaestro.core.errors import (
     printable_label,
     repeated_positions,
 )
-from aaestro.core.manifest import AgentName, MemorySpec, ModelOverride, SemVer
+from aaestro.core.manifest import (
+    QUESTION_REF_PATTERN,
+    AgentName,
+    MemorySpec,
+    ModelOverride,
+    SemVer,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -64,6 +70,38 @@ def _topology_error(message: str, **details: Any) -> AaestroError:
     )
 
 
+DECISION_OUTPUTS = frozenset({"value", "band", "probability", "distribution"})
+"""decision 노드의 ``output_map`` 이 읽을 수 있는 ``decision.<key>`` — 결정 결과의 필드."""
+
+NULLABLE_DECISION_OUTPUTS = frozenset({"value", "probability", "distribution"})
+"""unavailable 이면 null 인 결정 결과 — nullable state 필드에만 옮긴다 (``band`` 는 늘 문자열)."""
+
+_INLINE_DECISION_TYPES = {"probability": "number", "band": "string", "distribution": "object"}
+"""인라인 필드가 받아야 하는 결정 결과의 타입 — ``value`` 는 질문 종류에 달려 배포 검증이 본다."""
+
+_DECISION_PREFIX = "decision."
+
+
+class NodeDecision(BaseModel):
+    """A decision node's question and the state slices it asks about.
+
+    decision 노드 선언 — 질문 (``alias.question``) 과 질문의 state 조각 이름 → ``state.<field>``.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    question: str = Field(pattern=QUESTION_REF_PATTERN)
+    state: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("state")
+    @classmethod
+    def _state_refs(cls, value: dict[str, str]) -> dict[str, str]:
+        """조각은 graph state 에서만 채운다 — 리터럴은 질문의 state 가 아니다."""
+        if any(not source.startswith("state.") for source in value.values()):
+            raise ValueError("decision state values must reference 'state.<field>'")
+        return value
+
+
 class NodeSpec(BaseModel):
     """A graph node bound to an agent or a subgraph.
 
@@ -81,6 +119,8 @@ class NodeSpec(BaseModel):
     timeout_s: float | None = None
     model: ModelOverride | None = None
     """이 노드에서만 에이전트 manifest 의 ``spec.model`` 을 덮는 부분 선언."""
+    decision: NodeDecision | None = None
+    """있으면 LLM 루프 대신 결정 한 번으로 답한다 — ``agent`` 의 ``spec.decision`` 이 답한다."""
 
     @field_validator("retry")
     @classmethod
@@ -116,6 +156,14 @@ class NodeSpec(BaseModel):
         if self.graph is not None and self.model is not None:
             # 서브그래프 노드에는 모델을 고를 에이전트가 없다 — 적어도 아무 효과가 없다
             raise ValueError("subgraph node must not declare 'model'")
+        if self.decision is not None:
+            if self.graph is not None:
+                raise ValueError("subgraph node must not declare 'decision'")
+            # 결정 노드는 프롬프트도 모델도 없다 — 입력은 decision.state, 모델은 결정 provider
+            if self.input_map:
+                raise ValueError("decision node must not declare 'input_map'")
+            if self.model is not None:
+                raise ValueError("decision node must not declare 'model'")
         return self
 
     @property
@@ -261,6 +309,14 @@ class StateField(BaseModel):
         if self.required and self.default is not None:
             raise ValueError("a required state field cannot declare a default")
         return self
+
+    @property
+    def nullable(self) -> bool:
+        """None 을 받는 필드인가 — 필수도 기본값도 없고, 빈 값으로 시작하는 목록 · 객체가 아니다.
+
+        인라인 state 모델 (``orchestrator.state.inline_state_model``) 이 이 판정으로 타입을 정한다.
+        """
+        return not self.required and self.default is None and self.type not in ("array", "object")
 
 
 class StateSpec(BaseModel):
@@ -410,6 +466,17 @@ class GraphTopology(BaseModel):
                 code=ErrorCode.VAL_002,
                 message="model override names a node this graph does not have",
                 details={"graph": self.name, "node_ids": unknown},
+            )
+        # decision 노드에는 모델이 없다 — 덮으면 노드의 model 금지를 우회하고 builder 가 버린다
+        deciding = sorted(
+            n.id for n in self.spec.nodes if n.decision is not None and n.id in overrides
+        )
+        if deciding:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="model override names a decision node, which runs no model",
+                details={"graph": self.name, "node_ids": deciding},
             )
         nodes = tuple(
             node
@@ -669,19 +736,83 @@ def _check_conditions(topology: GraphTopology) -> None:
             )
 
 
-def _check_input_maps(topology: GraphTopology, state_fields: frozenset[str]) -> None:
-    """input_map 이 참조하는 state 키가 schema 에 존재해야 한다."""
+def _check_decision_nodes(topology: GraphTopology) -> None:
+    """decision 노드는 기본 edge 하나를 두고 ``decision.`` 결과만 state 로 옮긴다.
+
+    ``uncertain`` · ``unavailable`` 은 원래 경로 (조건 없는 edge) 로 가야 하고, 결정 노드에는
+    모델 출력 (``output.``) 이 없다 (04 Decision Nodes 3 · 4).
+    """
+    unconditional = {edge.source for edge in topology.spec.edges if edge.condition is None}
     for node in topology.spec.nodes:
-        for target_key, source in node.input_map.items():
+        if node.decision is None:
+            continue
+        if node.id not in unconditional:
+            raise _topology_error(
+                "decision node requires an out-edge without a condition",
+                graph=topology.name,
+                node_id=node.id,
+            )
+        for state_key, source in node.output_map.items():
+            field = source.removeprefix(_DECISION_PREFIX)
+            if field == source or field not in DECISION_OUTPUTS:
+                raise _topology_error(
+                    "decision node output_map must read decision.value, decision.band, "
+                    "decision.probability or decision.distribution",
+                    graph=topology.name,
+                    node_id=node.id,
+                    details_key=state_key,
+                )
+            declared = (topology.spec.state.declared_fields or {}).get(state_key)
+            needs_null = field in NULLABLE_DECISION_OUTPUTS
+            if needs_null and declared is not None and not declared.nullable:
+                # unavailable 의 null 이 병합에서 GRAPH_003 이 되면 기본 edge 로 가지 못한다
+                raise _topology_error(
+                    "decision.value, decision.probability and decision.distribution are null "
+                    "when the decision model is unavailable — map them to a nullable state field",
+                    graph=topology.name,
+                    node_id=node.id,
+                    details_key=state_key,
+                )
+            expected = _INLINE_DECISION_TYPES.get(field)
+            if expected is not None and declared is not None and declared.type != expected:
+                # 결정 모델이 정상으로 답하면 병합에서 GRAPH_003 이 된다
+                raise _topology_error(
+                    f"decision.{field} needs a {expected} state field",
+                    graph=topology.name,
+                    node_id=node.id,
+                    details_key=state_key,
+                )
+
+
+def _check_input_maps(topology: GraphTopology, state_fields: frozenset[str]) -> None:
+    """state 참조 (input_map · decision.state) 와 decision 노드 output_map 대상이 schema 에 있다."""
+    for node in topology.spec.nodes:
+        where, sources = (
+            ("decision.state", node.decision.state)
+            if node.decision is not None
+            else ("input_map", node.input_map)
+        )
+        for target_key, source in sources.items():
             if not (isinstance(source, str) and source.startswith("state.")):
                 continue
             field = source.removeprefix("state.").split(".", 1)[0]
             if field not in state_fields:
                 raise _topology_error(
-                    f"input_map references unknown state field: {source}",
+                    f"{where} references unknown state field: {source}",
                     graph=topology.name,
                     node_id=node.id,
                     details_key=target_key,
+                )
+        if node.decision is None:
+            continue
+        # decision 노드의 결과는 output_map 의 키로 state 에 병합된다 — 없는 필드면 GRAPH_003 이다
+        for state_key in node.output_map:
+            if state_key not in state_fields:
+                raise _topology_error(
+                    "decision node output_map targets an unknown state field",
+                    graph=topology.name,
+                    node_id=node.id,
+                    details_key=state_key,
                 )
 
 
@@ -765,6 +896,7 @@ def validate_topology(
     _check_fan_out(topology)
     _check_connections(topology)
     _check_conditions(topology)
+    _check_decision_nodes(topology)
 
     if state_fields is not None:
         _check_input_maps(topology, state_fields)

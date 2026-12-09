@@ -36,7 +36,12 @@ from aaestro.orchestrator.compaction import (
     SummarizePolicy,
 )
 from aaestro.orchestrator.compaction_schema import compaction_problems, list_fields
-from aaestro.orchestrator.state import resolve_graph_state
+from aaestro.orchestrator.state import (
+    decision_output_type_mismatches,
+    null_rejecting_decision_outputs,
+    resolve_graph_state,
+    state_fields,
+)
 from aaestro.orchestrator.state_artifacts import STATE_ARTIFACT_SETTING
 from aaestro.runtime.quota import check_group_quota, check_host_capacity
 
@@ -49,8 +54,8 @@ if TYPE_CHECKING:
         GroupManifest,
         MemorySpaceRef,
     )
-    from aaestro.core.topology import GraphTopology, NodeSpec
-    from aaestro.modules.decisionset import LoadedDecisionset
+    from aaestro.core.topology import GraphTopology, NodeDecision, NodeSpec
+    from aaestro.modules.decisionset import LoadedDecisionset, QuestionDecl
     from aaestro.modules.promptset import PromptsetManifest
 
 log = structlog.get_logger(__name__)
@@ -64,10 +69,13 @@ _USE_SLOTS = {
 
 
 def _nodes_by_agent(topology: GraphTopology) -> dict[str, list[NodeSpec]]:
-    """에이전트 이름 → 그 에이전트가 맡은 노드들. 한 에이전트가 여러 노드를 맡을 수 있다."""
+    """에이전트 이름 → 그 에이전트가 맡은 프롬프트 노드들. 한 에이전트가 여러 노드를 맡을 수 있다.
+
+    decision 노드는 뺀다 — 템플릿을 렌더하지 않는다 (04 Compatibility 3).
+    """
     grouped: dict[str, list[NodeSpec]] = {}
     for node in topology.spec.nodes:
-        if node.agent is None:
+        if node.agent is None or node.decision is not None:
             continue
         grouped.setdefault(agent_name(node.agent), []).append(node)
     return grouped
@@ -227,6 +235,8 @@ class DeployValidator:
             findings.extend(self._check_connections(topology))
             findings.extend(self._check_mode_rules(topology))
             findings.extend(self._check_node_templates(topology))
+            findings.extend(self._check_decision_nodes(topology))
+            findings.extend(self._check_decision_outputs(topology))
             findings.extend(self._check_state_compaction(topology))
             warnings.extend(self._warn_unbounded_state(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
@@ -673,6 +683,152 @@ class DeployValidator:
             )
         return findings
 
+    def _check_decision_nodes(self, topology: GraphTopology) -> list[Finding]:
+        """decision 노드의 질문이 그 에이전트의 decisionset 으로 해석되고 조각이 맞는지.
+
+        - 에이전트에 ``spec.decision`` 이 없거나 alias · 질문이 해석되지 않으면 ``MOD_001``
+        - 노드의 ``decision.state`` 키가 질문의 state 조각과 다르면 ``MOD_004``
+
+        해석되지 않은 set ref 는 module_refs 가 보고하므로 건너뛴다 (``_decision_problems`` 선례).
+        """
+        findings: list[Finding] = []
+        for node in topology.spec.nodes:
+            if node.agent is None or node.decision is None:
+                continue
+            bound = agent_name(node.agent)
+            manifest = self.manifests.get(bound)
+            if manifest is None:
+                continue  # agent_refs 가 이미 보고했다
+            details: dict[str, Any] = {
+                "graph": topology.metadata.name,
+                "node_id": node.id,
+                "agent": bound,
+            }
+            problem = self._decision_node_problem(manifest.spec.decision, node.decision)
+            if problem is not None:
+                code, message, extra = problem
+                findings.append(
+                    Finding(
+                        check="decision_nodes",
+                        code=code,
+                        message=message,
+                        details={**details, **extra},
+                    )
+                )
+        return findings
+
+    def _check_decision_outputs(self, topology: GraphTopology) -> list[Finding]:
+        """decision 노드의 결과를 받을 수 있는 state 필드에 옮기는지 (``GRAPH_001``).
+
+        - null 일 수 있는 결과 (``value`` · ``probability`` · ``distribution``) 를 None 을 받지 않는
+          ``schema`` 필드에 옮기는가 — 인라인 ``fields`` 는 토폴로지 검증 (mode_rules) 이 본다
+        - 결과의 타입을 받지 못하는 필드에 옮기는가 — ``value`` 의 타입은 질문 종류가 정하므로
+          인라인 · ``schema`` 모두 여기서, 나머지 출력은 ``schema`` 만 (인라인은 토폴로지 검증)
+        """
+        nodes = [node for node in topology.spec.nodes if node.decision is not None]
+        if not nodes:
+            return []
+        graph = topology.metadata.name
+        schema = None
+        findings: list[Finding] = []
+        nulls: list[tuple[str, str]] = []
+        if topology.spec.state.schema_ref is not None:
+            try:
+                schema = resolve_graph_state(topology.spec.state, graph=graph)
+            except AaestroError as err:
+                return [
+                    Finding(
+                        check="decision_outputs",
+                        code=ErrorCode(err.code),
+                        message=err.message,
+                        details={"graph": graph, **err.details},
+                    )
+                ]
+            nulls = null_rejecting_decision_outputs(topology, schema)
+            findings.extend(
+                Finding(
+                    check="decision_outputs",
+                    code=ErrorCode.GRAPH_001,
+                    message=(
+                        "decision.value, decision.probability and decision.distribution are null "
+                        "when the decision model is unavailable — map them to a nullable state "
+                        "field"
+                    ),
+                    details={"graph": graph, "node_id": node_id, "details_key": state_key},
+                )
+                for node_id, state_key in nulls
+            )
+        for node in nodes:
+            question = self._node_question(node)
+            if question is None:
+                continue  # 해석되지 않은 질문은 decision_nodes 가 보고했다
+            findings.extend(
+                Finding(
+                    check="decision_outputs",
+                    code=ErrorCode.GRAPH_001,
+                    message=f"decision.{output} needs a {expected} state field",
+                    details={"graph": graph, "node_id": node.id, "details_key": state_key},
+                )
+                for state_key, output, expected in decision_output_type_mismatches(
+                    node,
+                    question.kind,
+                    question.levels or question.options,
+                    topology.spec.state,
+                    schema,
+                )
+                # null 로 이미 거절한 매핑은 한 번만 보고한다
+                if (node.id, state_key) not in nulls
+            )
+        return findings
+
+    def _node_question(self, node: NodeSpec) -> QuestionDecl | None:
+        """decision 노드의 질문 선언 — 에이전트 · set · 질문 중 하나라도 해석되지 않으면 None."""
+        if node.agent is None or node.decision is None:
+            return None
+        manifest = self.manifests.get(agent_name(node.agent))
+        if manifest is None or manifest.spec.decision is None:
+            return None
+        return self._resolve_node_question(manifest.spec.decision, node.decision)[1]
+
+    def _resolve_node_question(
+        self, declared: DecisionSpec, asked: NodeDecision
+    ) -> tuple[str | None, QuestionDecl | None]:
+        """(set ref, 질문 선언) — alias 가 없으면 (None, None), 질문이 없으면 (ref, None)."""
+        alias, _, question_name = asked.question.partition(".")
+        set_ref = {s.alias: s.ref for s in declared.sets}.get(alias)
+        if set_ref is None:
+            return None, None
+        loaded = self.decisionsets.get(set_ref)
+        if loaded is None:
+            return set_ref, None
+        return set_ref, loaded.manifest.spec.questions.get(question_name)
+
+    def _decision_node_problem(
+        self, declared: DecisionSpec | None, asked: NodeDecision
+    ) -> tuple[ErrorCode, str, dict[str, Any]] | None:
+        """decision 노드 하나의 문제 — (코드, 메시지, details), 없으면 None."""
+        if declared is None:
+            return ErrorCode.MOD_001, "decision node agent declares no spec.decision", {}
+        set_ref, question = self._resolve_node_question(declared, asked)
+        if set_ref is None:
+            return ErrorCode.MOD_001, "question alias is not a declared set", {}
+        if set_ref not in self.decisionsets:
+            return None  # 해석 실패는 module_refs 가, 읽기 실패는 호출자가 보고한다
+        if question is None:
+            return (
+                ErrorCode.MOD_001,
+                "question is not declared in the decisionset",
+                {"module_ref": set_ref},
+            )
+        slots, given = set(question.state), set(asked.state)
+        if slots != given:
+            return (
+                ErrorCode.MOD_004,
+                "decision node state does not match the question state slots",
+                {"module_ref": set_ref, "slots": sorted(slots), "node_state": sorted(given)},
+            )
+        return None
+
     def _check_decisions(self) -> list[Finding]:
         """결정 모델 선언이 닫혀 있는지 (01 Contract Validation 9, 02 Manifest Rules 8).
 
@@ -889,9 +1045,20 @@ class DeployValidator:
     # --- 6. mode 별 토폴로지 규칙 ------------------------------------------
 
     def _check_mode_rules(self, topology: GraphTopology) -> list[Finding]:
-        """mission 은 END 도달, service 는 idle 정책 — 검증기에 위임한다."""
+        """mission 은 END 도달, service 는 idle 정책 — 검증기에 위임한다.
+
+        state 필드 이름도 넘겨 ``input_map`` · ``decision.state`` 참조와 decision 노드의
+        ``output_map`` 대상을 본다. 스키마를 해석하지 못하면 그 검사만 건너뛴다 — 해석 실패는
+        state_compaction · decision_outputs 와 run 시작이 보고한다.
+        """
         try:
-            validate_topology(topology)
+            fields: frozenset[str] | None = state_fields(
+                resolve_graph_state(topology.spec.state, graph=topology.metadata.name)
+            )
+        except AaestroError:
+            fields = None
+        try:
+            validate_topology(topology, state_fields=fields)
         except AaestroError as err:
             return [
                 Finding(
