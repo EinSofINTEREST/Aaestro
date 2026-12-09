@@ -78,6 +78,19 @@ class SecretSource(Protocol):
         """
         ...
 
+    def check(
+        self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
+    ) -> None:
+        """Check a present key's file rules without reading its value.
+
+        배포 검증이 계획된 키에만 부른다 — 권한 · 소유자 · 링크는 검증이, 내용 (크기 · NUL ·
+        UTF-8) 은 기동의 `value` 가 본다.
+
+        Raises:
+            AaestroError: CONFIG/``CFG_002`` as `value` would for the same file rule.
+        """
+        ...
+
 
 HOST_DEPENDENT_KEYS = frozenset({"cause", "untrusted_owner"})
 """에러 ``details`` 의 표지 — 실행하는 호스트 · 사용자에 따라 갈리는 실패 (OS 읽기 실패 · 소유자
@@ -142,6 +155,12 @@ class EnvSecretSource:
             raise _Where(scope, owner, index).error("secret key is not in the source")
         return self._env[key]
 
+    def check(
+        self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
+    ) -> None:
+        # env 원천에는 파일 규칙이 없다
+        return
+
 
 class FileSecretSource:
     """Per-scope directories with one file per key.
@@ -177,14 +196,27 @@ class FileSecretSource:
     def value(
         self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
     ) -> str:
+        return self._lookup(_Where(scope, owner, index, key), self._read)
+
+    def check(
+        self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
+    ) -> None:
+        # value() 와 같은 경로 찾기 · 링크 검사 뒤 stat 만 — 열지 않는다
+        self._lookup(
+            _Where(scope, owner, index, key),
+            lambda path, where: self._check_file(os.lstat(path), path, where),
+        )
+
+    def _lookup[T](self, where: _Where, use: Callable[[Path, _Where], T]) -> T:
+        """Find the key's real file under its scope and hand it to ``use``."""
+        key = where.key or ""
         if not KEY_PATTERN.fullmatch(key):
-            raise _Where(scope, owner, index).error("secret key is not a valid env name")
-        where = _Where(scope, owner, index, key)
+            raise replace(where, key=None).error("secret key is not a valid env name")
         with self._os_errors(where):
             directory = self._scope_dir(where)
             if directory is None or not (directory / key).exists(follow_symlinks=False):
                 raise where.error("secret key is not in the source")
-            return self._read(self._follow(directory / key, where), where)
+            return use(self._follow(directory / key, where), where)
 
     @contextmanager
     def _os_errors(self, where: _Where) -> Iterator[None]:

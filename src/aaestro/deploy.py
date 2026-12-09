@@ -980,8 +980,9 @@ class DeployValidator:
 
     def _check_env_allowlists(self, warnings: list[Finding]) -> list[Finding]:
         """각 env 키가 기동과 같은 계획 (`plan_secrets`) 으로 해석되는지."""
-        findings = []
-        keys = self.secrets.keys if self.secrets is not None else None
+        findings: list[Finding] = []
+        source = self.secrets
+        keys = source.keys if source is not None else None
         for name, manifest in self.manifests.items():
             declared_group = manifest.metadata.group
             try:
@@ -989,27 +990,17 @@ class DeployValidator:
                     manifest, groups=self.groups, keys=keys, proxied=self.providers is not None
                 )
             except AaestroError as err:
-                if self.secrets_lenient and HOST_DEPENDENT_KEYS & err.details.keys():
-                    # 표지는 OS 읽기 실패 · 소유자 판정에만 붙는다 — 이 호스트 · 사용자의 사정
-                    warnings.append(
-                        Finding(
-                            check="env_allowlist",
-                            code=ErrorCode(err.code),
-                            message=f"env_allowlist check skipped: {err.message}",
-                            details={"agent": name, **err.details},
-                        )
-                    )
-                    continue
-                # 원천을 읽지 못함 (files 원천의 권한 · 링크) — details 에 값은 없다
-                findings.append(
-                    Finding(
-                        check="env_allowlist",
-                        code=ErrorCode(err.code),
-                        message=err.message,
-                        details={"agent": name, **err.details},
-                    )
-                )
+                self._source_failure(name, err, findings, warnings)
                 continue
+            # 계획된 키 파일만 본다 — 쓰지 않는 키의 파일이 깨져도 배포는 막히지 않는다.
+            # 키마다 따로 기록하고 이어 간다 — 한 키의 실패가 다른 키 · 미해석 보고를 가리지 않게
+            for planned in plan.resolved:
+                if source is None:
+                    break
+                try:
+                    source.check(planned.scope, planned.owner, planned.key, index=planned.index)
+                except AaestroError as err:
+                    self._source_failure(name, err, findings, warnings)
             for index in plan.unresolved:
                 # 키 이름이 아니라 위치로 가리킨다 (#386) — env 키 자리에 비밀 값 자체를 적는 실수가
                 # 드물지 않고, 스키마는 그 문자열을 통과시킨다. manifest 의 같은 검사와 맞춘다
@@ -1025,6 +1016,31 @@ class DeployValidator:
                     )
                 )
         return findings
+
+    def _source_failure(
+        self, name: str, err: AaestroError, findings: list[Finding], warnings: list[Finding]
+    ) -> None:
+        """원천 에러를 finding 으로 — 호스트에 따라 갈리는 실패는 lenient 면 경고다."""
+        if self.secrets_lenient and HOST_DEPENDENT_KEYS & err.details.keys():
+            # 표지는 OS 읽기 실패 · 소유자 판정에만 붙는다 — 이 호스트 · 사용자의 사정
+            warnings.append(
+                Finding(
+                    check="env_allowlist",
+                    code=ErrorCode(err.code),
+                    message=f"env_allowlist check skipped: {err.message}",
+                    details={"agent": name, **err.details},
+                )
+            )
+            return
+        # 원천을 읽지 못함 (files 원천의 권한 · 링크) — details 에 값은 없다
+        findings.append(
+            Finding(
+                check="env_allowlist",
+                code=ErrorCode(err.code),
+                message=err.message,
+                details={"agent": name, **err.details},
+            )
+        )
 
     # --- 5. connections --------------------------------------------------
 

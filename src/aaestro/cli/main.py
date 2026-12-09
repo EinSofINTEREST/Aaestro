@@ -475,6 +475,9 @@ class _UnreadableSource:
     def value(self, scope: Any, owner: str | None, key: str, *, index: int | None = None) -> str:
         raise self._error()
 
+    def check(self, scope: Any, owner: str | None, key: str, *, index: int | None = None) -> None:
+        raise self._error()
+
 
 class _OwnerStrict:
     """Re-raise a source's ``untrusted_owner`` failure without the host-dependent marker.
@@ -501,6 +504,12 @@ class _OwnerStrict:
     def value(self, scope: Any, owner: str | None, key: str, *, index: int | None = None) -> str:
         try:
             return self._inner.value(scope, owner, key, index=index)
+        except AaestroError as err:
+            raise self._strip(err) from err
+
+    def check(self, scope: Any, owner: str | None, key: str, *, index: int | None = None) -> None:
+        try:
+            self._inner.check(scope, owner, key, index=index)
         except AaestroError as err:
             raise self._strip(err) from err
 
@@ -692,7 +701,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
 
     if getattr(args, "service", False):
-        return _run_service(submitter_for, topology, payload, args)
+        return _run_service(submitter_for, topology, payload, args, warnings=warnings)
 
     async def run_once() -> Any:
         # 여는 쪽이 닫는다 — 커넥션은 이 루프에 묶이므로 asyncio.run 안에서 열고 닫는다
@@ -720,6 +729,8 @@ def _run_service(
     topology: Any,
     payload: dict[str, Any],
     args: argparse.Namespace,
+    *,
+    warnings: dict[str, Any],
 ) -> int:
     """Drive a service graph until interrupted or bounded.
 
@@ -762,7 +773,10 @@ def _run_service(
     try:
         handle = asyncio.run(drive())
     except KeyboardInterrupt:
-        emit({"graph": topology.metadata.name, "status": "interrupted"}, as_json=args.json)
+        emit(
+            {"graph": topology.metadata.name, "status": "interrupted", **warnings},
+            as_json=args.json,
+        )
         return EXIT_FAILED
 
     emit(
@@ -772,6 +786,7 @@ def _run_service(
             "status": str(handle.status),
             "iterations": handle.iteration,
             "error": handle.error.message if handle.error else None,
+            **warnings,
         },
         as_json=args.json,
     )

@@ -972,3 +972,49 @@ def test_marked_source_error_is_a_warning_with_lenient(marker):
 
     assert report.ok
     assert [w.check for w in report.warnings] == ["env_allowlist"]
+
+
+class _BrokenFiles(FakeSecretSource):
+    """계획된 키 중 ``broken`` 의 파일 검사가 실패하는 원천 — 값은 읽지 않는다."""
+
+    def __init__(self, broken: dict[str, dict[str, object]], **kwargs) -> None:
+        super().__init__(**kwargs)
+        self._broken = broken
+        self.checked: list[str] = []
+
+    def check(self, scope, owner, key, *, index=None):
+        self.checked.append(key)
+        if key in self._broken:
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_002,
+                message="secret file breaks a rule",
+                details={"scope": str(scope), "index": index, **self._broken[key]},
+            )
+
+
+def test_lenient_check_warning_does_not_hide_an_unresolved_key():
+    """경고로 넘어간 파일 검사가 같은 에이전트의 미해석 키를 가리지 않는다."""
+    manifests = {"planner": agent("planner", runtime={"env_allowlist": ["PRESENT", "MISSING"]})}
+    source = _BrokenFiles(
+        {"PRESENT": {"untrusted_owner": True}}, local={"planner": {"PRESENT": "v"}}
+    )
+
+    report = run([], manifests=manifests, secrets=source, secrets_lenient=True)
+
+    assert not report.ok
+    assert [w.check for w in report.warnings] == ["env_allowlist"]
+    (finding,) = report.findings
+    assert finding.details["index"] == 1
+
+
+def test_strict_check_reports_every_broken_planned_key():
+    manifests = {"planner": agent("planner", runtime={"env_allowlist": ["A_KEY", "B_KEY"]})}
+    source = _BrokenFiles(
+        {"A_KEY": {}, "B_KEY": {}}, local={"planner": {"A_KEY": "v", "B_KEY": "v"}}
+    )
+
+    report = run([], manifests=manifests, secrets=source)
+
+    assert [f.details["index"] for f in report.findings] == [0, 1]
+    assert source.checked == ["A_KEY", "B_KEY"]
