@@ -83,8 +83,8 @@ environment minus `AAESTRO_*`, and the local scope is empty. Startup logs
    `<dir>/groups/<group>/<KEY>`, keys listed in `groups/global.yaml` to `<dir>/global/<KEY>`.
    Keep the key lists in the group files as they are.
 2. Create the files with the rules under [File permissions](#file-permissions).
-3. Run the CLI `validate` command ([Getting started](../getting-started.md)). With a readable `files` source the CLI checks `env_allowlist` against it;
-   if the source cannot be read it skips that check and warns.
+3. Run `aaestro validate` ([Getting started](../getting-started.md)). With a readable `files` source the CLI checks `env_allowlist` against it;
+   if the source cannot be read from this host and user (missing, permissions, owned by someone else) it skips only that check and warns.
 4. Set `runtime.secrets.source: files` and `dir`, restart the control plane, then redeploy the
    graphs (running containers still hold the env they were created with).
 5. Remove the secrets from the control plane's environment.
@@ -98,10 +98,10 @@ The source refuses files it cannot trust (`CFG_001` for `dir` at startup, `CFG_0
   else is refused.
 - A file readable by others is **not** refused: it logs `secret file is readable by others` once per
   path. Docker Compose bind mounts cannot set a mode, so prefer `0400`/`0600` where you can.
-- Links are followed only while they stay inside `dir` (relative targets). Kubernetes Secret volumes
-  (`KEY -> ..data/KEY`, `..data -> ..<timestamp>`) and projected volumes (`global -> ..data/global`)
-  fit this rule. Their default mode `0644` works with the readable-by-others warning; set
-  `defaultMode: 0400` to silence it. Those files are usually owned by root, which the ownership rule
-  accepts even when the control plane runs as another user, provided the directories are not
-  group/other writable.
+- Links are followed only while they stay inside `dir` (relative targets), so a `..data` link that
+  resolves under `dir` is followed. The source refuses a group/other-writable directory with no
+  sticky-bit exception, and the mount point of a Kubernetes Secret or projected volume may itself be
+  group/other writable (`1777`). Do not use such a mount point as `dir`: point `dir` at a subdirectory
+  you own, or copy the files into an operator-owned directory. A volume's default file mode `0644`
+  only triggers the readable-by-others warning; `defaultMode: 0400` avoids it.
 - Anything else than a regular file (a directory, FIFO, device) is refused.

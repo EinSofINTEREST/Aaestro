@@ -76,8 +76,8 @@ local 은 비어 있다. 기동 때 `legacy env secret source is deprecated` 가
    `secrets` 에 있는 키는 `<dir>/groups/<group>/<KEY>`, `groups/global.yaml` 에 있는 키는
    `<dir>/global/<KEY>`. 그룹 파일의 키 목록은 그대로 둔다.
 2. [파일 권한](#파일-권한) 규칙대로 파일을 만든다.
-3. CLI 의 `validate` 명령 ([시작하기](../getting-started.md)) 을 돌린다. `files` 원천을 읽을 수 있으면 CLI 가 그것으로 `env_allowlist` 를 검증하고,
-   읽을 수 없으면 그 검사만 건너뛰고 경고한다.
+3. `aaestro validate` ([시작하기](../getting-started.md)) 를 돌린다. `files` 원천을 읽을 수 있으면 CLI 가 그것으로 `env_allowlist` 를 검증하고,
+   이 호스트 · 사용자에서 읽을 수 없으면 (없음 · 권한 · 남의 소유) 그 검사만 건너뛰고 경고한다.
 4. `runtime.secrets.source: files` 와 `dir` 을 설정하고 control plane 을 재시작한 뒤 그래프를 재배포한다
    (떠 있는 컨테이너는 만들 때의 env 를 쥔다).
 5. control plane 환경에서 시크릿을 제거한다.
@@ -90,8 +90,9 @@ local 은 비어 있다. 기동 때 `legacy env secret source is deprecated` 가
   을 돌리는 사용자 소유여야 한다. 다른 사용자 소유 파일은 거절된다.
 - other 가 읽을 수 있는 파일은 거절하지 **않고** 경로마다 한 번 `secret file is readable by others` 를
   남긴다. Docker Compose bind mount 는 mode 를 정하지 못하므로 가능하면 `0400`/`0600` 을 쓴다.
-- 링크는 `dir` 안에 머무를 때만 (상대 경로) 따라간다. Kubernetes Secret 볼륨 (`KEY -> ..data/KEY`,
-  `..data -> ..<timestamp>`) 과 projected 볼륨 (`global -> ..data/global`) 이 이 규칙 안에 든다. 기본 mode
-  `0644` 는 other 읽기 경고만 나고 동작한다. 줄이려면 `defaultMode: 0400` 을 쓴다. 이 파일들은 보통 root
-  소유이고, 디렉토리가 group · other 쓰기 불가이면 control plane 이 다른 사용자로 돌아도 소유 규칙을 통과한다.
+- 링크는 `dir` 안에 머무를 때만 (상대 경로) 따라간다 — `dir` 아래로 풀리는 `..data` 링크는 따라간다.
+  원천은 sticky 예외 없이 group · other 쓰기 가능 디렉토리를 거절하고, Kubernetes Secret · projected 볼륨의
+  마운트 지점 자체가 group · other 쓰기 가능 (`1777`) 일 수 있다. 그런 마운트 지점을 `dir` 로 두지 말고,
+  `dir` 을 소유한 하위 디렉토리로 두거나 운영자 소유 디렉토리로 파일을 옮긴다. 볼륨의 기본 파일 mode `0644`
+  는 other 읽기 경고만 낸다. `defaultMode: 0400` 이면 경고가 없다.
 - 일반 파일이 아닌 것 (디렉토리, FIFO, 장치) 은 거절된다.
