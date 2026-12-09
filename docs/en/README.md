@@ -17,6 +17,7 @@ framework built on LangGraph.
 | [getting-started.md](getting-started.md) | Prerequisites, environment setup, assembling a first solution |
 | [modules.md](modules.md) | Module system — skillsets, promptsets, memorysets, graphs, groups |
 | [api.md](api.md) | Control Plane REST API — catalog, authoring, deployments, runs |
+| [channels.md](channels.md) | Channel gateway — Slack / Telegram entry points, declaration, delivery guarantees |
 | [ui.md](ui.md) | Web UI — assembling, deploying, and running a system in a browser |
 | [testing.md](testing.md) | Test strategy, determinism rules, quality gates |
 | [ci/conventions.md](ci/conventions.md) | Repository governance and CI design rules |

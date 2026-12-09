@@ -17,6 +17,7 @@ LangGraph 기반 모듈형 멀티 에이전트 오케스트레이션 프레임�
 | [getting-started.md](getting-started.md) | 사전 요구사항, 환경 구성, 첫 솔루션 조립 |
 | [modules.md](modules.md) | 모듈 시스템 — 스킬셋/프롬프트셋/메모리셋/그래프/그룹 |
 | [api.md](api.md) | Control Plane REST API — 카탈로그·저작·배포·run |
+| [channels.md](channels.md) | 채널 게이트웨이 — Slack / Telegram 진입점, 선언, 전달 보장 |
 | [ui.md](ui.md) | Web UI — 브라우저에서 조립·배포·구동 |
 | [testing.md](testing.md) | 테스트 전략, 결정성 규칙, 품질 게이트 |
 | [ci/conventions.md](ci/conventions.md) | 저장소 거버넌스 및 CI 설계 규칙 |
