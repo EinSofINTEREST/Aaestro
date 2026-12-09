@@ -119,7 +119,7 @@ def test_build_platform_without_adapter_is_cfg_001(tmp_path):
     env = environ(repo(tmp_path, ("ops.yaml", CHANNEL_YAML)), OPS_BOT_TOKEN=BOT_SECRET)
 
     with pytest.raises(AaestroError) as caught:
-        build(channel_settings(env), env, metrics=Metrics())
+        build(channel_settings(env), env, metrics=Metrics(), adapters={})
 
     assert caught.value.code == ErrorCode.CFG_001
     assert caught.value.message == "platform adapter not available"
@@ -222,3 +222,12 @@ def test_main_failed_serve_logs_critical_and_exits_1(monkeypatch):
     assert critical["event"] == "channel gateway stopped on failure"
     assert critical["error_code"] == ErrorCode.STOR_003
     assert critical["cause"] == "AaestroError"
+
+
+def test_adapters_table_covers_every_declared_platform():
+    from typing import get_args
+
+    from aaestro.channels.platforms import ADAPTERS
+    from aaestro.core.channel import ChannelSpec
+
+    assert set(ADAPTERS) == set(get_args(ChannelSpec.model_fields["platform"].annotation))

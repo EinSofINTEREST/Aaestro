@@ -10,8 +10,9 @@ from collections.abc import Callable, Mapping
 
 from aaestro.channels.platforms.base import Adapter
 from aaestro.channels.platforms.slack import slack_adapter
+from aaestro.channels.platforms.telegram import telegram_adapter
 from aaestro.core.channel import ChannelManifest
 
 AdapterFactory = Callable[[ChannelManifest, Mapping[str, str]], Adapter]
 
-ADAPTERS: Mapping[str, AdapterFactory] = {"slack": slack_adapter}
+ADAPTERS: Mapping[str, AdapterFactory] = {"slack": slack_adapter, "telegram": telegram_adapter}

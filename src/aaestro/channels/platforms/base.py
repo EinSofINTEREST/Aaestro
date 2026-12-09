@@ -25,7 +25,8 @@ class InboundMessage:
         user: Platform user id.
         is_direct: Whether the message came in a direct conversation.
         text: Message body (untrusted).
-        reply_to: Reply anchor (slack ``thread_ts``, telegram ``message_id``).
+        reply_to: Reply anchor (slack ``thread_ts``, telegram ``message_id`` — in a topic
+            ``{message_thread_id}:{message_id}``).
     """
 
     platform: str
