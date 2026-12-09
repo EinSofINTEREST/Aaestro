@@ -23,6 +23,8 @@ import contextlib
 
 import pytest
 
+from aaestro.core.errors import AaestroError, ErrorCode
+
 
 @contextlib.contextmanager
 def _umask(mask: int) -> Iterator[None]:
@@ -76,6 +78,26 @@ async def test_put_after_state_store_leaves_state_private(tmp_path: Path) -> Non
 
     assert _mode(tmp_path / STATE_ARTIFACT_SCOPE) == 0o700
     assert _mode(tmp_path / STATE_ARTIFACT_SCOPE / "k") == 0o600
+
+
+async def test_put_through_a_linked_store_root_is_refused_and_leaves_the_target_alone(
+    tmp_path: Path,
+) -> None:
+    target = tmp_path / STATE_ARTIFACT_SCOPE
+    target.mkdir(mode=0o700)
+    target.chmod(0o700)
+    # 저장소 안의 key 경로 링크는 inner.put 이 막는다 — 남는 것은 저장소 루트 자신이다
+    mount_root = delivered_root(tmp_path, "dep", "writer")
+    mount_root.parent.mkdir(parents=True)
+    mount_root.symlink_to(target)
+
+    with _umask(0o077), pytest.raises(AaestroError) as caught:
+        await delivered_store(tmp_path, "dep", "writer").put("a/k", b"x")
+
+    assert caught.value.code == ErrorCode.STOR_003
+    assert caught.value.details == {}
+    assert _mode(target) == 0o700
+    assert _mode(target / DELIVERED_SCOPE / "a" / "k") == 0o600
 
 
 def test_delivered_key_is_deterministic_and_input_sensitive() -> None:

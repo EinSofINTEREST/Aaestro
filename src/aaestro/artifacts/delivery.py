@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from aaestro.artifacts.scope import DELIVERED_SCOPE
-from aaestro.artifacts.store import FilesystemArtifactStore, validate_key
+from aaestro.artifacts.store import FilesystemArtifactStore, storage_error, validate_key
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -52,14 +52,19 @@ class DeliveredArtifactStore:
     def _open_up(self, key: str) -> None:
         # 쓰기는 파일을 0600, 새 디렉토리를 umask 로 만든다 — 네임스페이스부터 파일까지 연다
         # inner.root 는 runtime 이 bind-mount 하는 디렉토리 — 모드를 그대로 가져가므로 같이 연다
-        self.inner.root.chmod(DELIVERED_DIR_MODE)
-        path = self.inner.root / self.inner.scope
-        path.chmod(DELIVERED_DIR_MODE)
         *dirs, name = key.split("/")
+        path = self.inner.root / self.inner.scope
+        levels = [self.inner.root, path]
         for part in dirs:
             path /= part
-            path.chmod(DELIVERED_DIR_MODE)
-        (path / name).chmod(DELIVERED_FILE_MODE)
+            levels.append(path)
+        levels.append(path / name)
+        # chmod 는 링크를 따른다 — 링크 대상 (state 원문 등) 이 0755 / 0644 로 열린다
+        if any(level.is_symlink() for level in levels):
+            raise storage_error("delivered artifact path is a symbolic link")
+        for level in levels[:-1]:
+            level.chmod(DELIVERED_DIR_MODE)
+        levels[-1].chmod(DELIVERED_FILE_MODE)
 
     async def get(self, ref: str) -> bytes:
         """Read an original by reference. / 참조로 원문을 읽는다."""
