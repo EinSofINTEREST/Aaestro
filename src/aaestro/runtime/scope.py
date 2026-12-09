@@ -118,15 +118,19 @@ def plan_secrets(
     global_listed = frozenset(reserved.spec.secrets) if reserved is not None else frozenset()
     terminated = proxy_terminated(manifest, proxied=proxied)
 
-    def present(scope: SecretScope, owner: str | None) -> frozenset[str]:
-        if keys is None:
-            return frozenset() if scope is SecretScope.LOCAL else group_listed | global_listed
-        return keys(scope, owner)
+    cache: dict[SecretScope, frozenset[str]] = {}
 
-    # 원천은 스코프마다 한 번만 묻는다 — files 원천은 묻는 것이 디렉토리 읽기다
-    local = present(SecretScope.LOCAL, agent)
-    in_group = present(SecretScope.GROUP, group_name) if group_listed else frozenset()
-    in_global = present(SecretScope.GLOBAL, None) if global_listed else frozenset()
+    def present(scope: SecretScope, owner: str | None) -> frozenset[str]:
+        # 원천은 스코프마다 한 번, 키가 그 스코프를 실제로 볼 때만 묻는다 — files 원천은
+        # 묻는 것이 디렉토리 읽기라 필요 없는 디렉토리가 깨져 있어도 배포가 막히면 안 된다
+        if scope not in cache:
+            if keys is None:
+                cache[scope] = (
+                    frozenset() if scope is SecretScope.LOCAL else group_listed | global_listed
+                )
+            else:
+                cache[scope] = keys(scope, owner)
+        return cache[scope]
 
     resolved: list[PlannedSecret] = []
     unresolved: list[int] = []
@@ -135,11 +139,11 @@ def plan_secrets(
             continue
         if key.startswith(FRAMEWORK_ENV_PREFIX):
             unresolved.append(index)
-        elif key in local:
+        elif key in present(SecretScope.LOCAL, agent):
             resolved.append(PlannedSecret(index, key, SecretScope.LOCAL, agent))
-        elif key in group_listed and key in in_group:
+        elif key in group_listed and key in present(SecretScope.GROUP, group_name):
             resolved.append(PlannedSecret(index, key, SecretScope.GROUP, group_name))
-        elif key in global_listed and key in in_global:
+        elif key in global_listed and key in present(SecretScope.GLOBAL, None):
             resolved.append(PlannedSecret(index, key, SecretScope.GLOBAL, None))
         else:
             unresolved.append(index)

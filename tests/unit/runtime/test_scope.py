@@ -158,6 +158,55 @@ def test_framework_keys_never_resolve():
     assert plan.unresolved == (0,)
 
 
+# --- 원천 조회는 필요한 스코프만, 한 번만 ------------------------------------------
+
+
+def recording_keys(source, *, broken=()):
+    """Wrap ``source.keys`` — 부른 스코프를 기록하고 ``broken`` 스코프는 예외를 던진다."""
+    calls: list[SecretScope] = []
+
+    def keys(scope, owner):
+        calls.append(scope)
+        if scope in broken:
+            raise AaestroError(
+                category=ErrorCategory.CONFIG, code=ErrorCode.CFG_002, message="source unreadable"
+            )
+        return source.keys(scope, owner)
+
+    return keys, calls
+
+
+def test_only_proxy_terminated_keys_never_query_the_source():
+    manifest = member_manifest(allowlist=("ANTHROPIC_API_KEY",))
+    keys, calls = recording_keys(EVERYWHERE)
+
+    plan_secrets(manifest, groups=GROUPS, keys=keys, proxied=True)
+
+    assert calls == []
+
+
+def test_keys_resolved_locally_do_not_touch_group_or_global():
+    keys, calls = recording_keys(EVERYWHERE, broken=(SecretScope.GLOBAL, SecretScope.GROUP))
+
+    plan = plan_secrets(member_manifest(), groups=GROUPS, keys=keys, proxied=False)
+
+    assert plan.unresolved == ()
+    assert calls == [SecretScope.LOCAL]
+
+
+def test_each_scope_is_queried_once_however_many_keys_look_at_it():
+    manifest = member_manifest(allowlist=("A", "B", "C"))
+    groups = {
+        "research": make_group("research", ("A", "B", "C")),
+        "global": make_group("global", ("A", "B", "C")),
+    }
+    keys, calls = recording_keys(FakeSecretSource())
+
+    plan_secrets(manifest, groups=groups, keys=keys, proxied=False)
+
+    assert sorted(calls, key=str) == sorted(SecretScope, key=str)
+
+
 # --- 원천 없는 사전 검증 ------------------------------------------------------
 
 
