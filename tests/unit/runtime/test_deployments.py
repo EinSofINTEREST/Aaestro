@@ -5515,3 +5515,49 @@ def test_validation_passes_exactly_when_launch_injects_the_planned_value(
     assert passed == (launched is not None or expected is None)
     if passed:
         assert launched == expected
+
+
+async def test_reattach_reads_the_source_again_through_the_same_plan(manager):
+    """control plane 재시작 뒤 재부착은 원천을 다시 읽는다 — 같은 계획이라 목록 밖 키는 빠지고,
+    지워진 키는 값 없는 CFG_002 다 (#893)."""
+    manager.secrets = FakeSecretSource(global_={"ANTHROPIC_API_KEY": "old"})
+    record = await manager.deploy("two")
+    manager.secrets = FakeSecretSource(global_={"ANTHROPIC_API_KEY": "new", "STRAY_KEY": "s"})
+
+    args = manager._restart_args_of(record)  # noqa: SLF001
+
+    assert {args[a]["secrets"]["ANTHROPIC_API_KEY"] for a in args} == {"new"}
+    assert all("STRAY_KEY" not in args[a]["secrets"] for a in args)
+
+    manager.secrets = FakeSecretSource()
+    with pytest.raises(AaestroError) as excinfo:
+        manager._restart_args_of(record)  # noqa: SLF001
+    assert excinfo.value.code == ErrorCode.CFG_002
+    assert "new" not in str(excinfo.value) + str(excinfo.value.details)
+    await manager.launcher.stop_all()
+
+
+def test_a_value_that_fails_to_read_at_launch_is_cfg_002_without_the_value(manager, tmp_path):
+    """검증은 키 이름만 본다 — 값 읽기 실패 (상한 초과 파일) 는 기동에서 값 없는 CFG_002 다."""
+    from aaestro.runtime.deployments import Provision
+    from aaestro.runtime.secret_source import MAX_SECRET_BYTES, FileSecretSource
+
+    root = tmp_path / "secrets"
+    (root / "global").mkdir(parents=True)
+    (root / "global" / "ANTHROPIC_API_KEY").write_text("x" * (MAX_SECRET_BYTES + 1))
+    # 원천은 group · other 가 쓸 수 있는 디렉토리를 거절한다 — umask 와 무관하게 막는다
+    for path in (root, root / "global"):
+        path.chmod(0o700)
+    (root / "global" / "ANTHROPIC_API_KEY").chmod(0o600)
+    manager.secrets = FileSecretSource(root)
+    manifest = manager.catalog.agent("alpha")
+
+    report = Author(catalog=manager.catalog, secrets=manager.secrets).validate(agents=[manifest])
+    with pytest.raises(AaestroError) as excinfo:
+        manager._env_for(  # noqa: SLF001
+            manifest, Provision(env={}, mounts=(), a2a_port=None, image=None), "dep"
+        )
+
+    assert not [f for f in report.findings if f.check == "env_allowlist"]
+    assert excinfo.value.code == ErrorCode.CFG_002
+    assert "x" * 32 not in str(excinfo.value) + str(excinfo.value.details)

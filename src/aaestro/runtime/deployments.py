@@ -648,7 +648,9 @@ class DeploymentManager:
         store: 배포 기록 — 프로세스 재시작을 넘겨야 한다.
         secrets: local/group/global 세 스코프의 값 원천 (`runtime.secrets`, #892). 무엇을
             통과시킬지는 배포 검증과 같은 `plan_secrets` 가 정하고 (#893), 값은 여기서 온다.
-            값은 기동 때 한 번 읽고 같은 배포의 재시작은 그 값을 다시 쓴다 — 회전은 재배포다.
+            같은 control plane 안의 launcher 재시작은 기동 때 꺼낸 값을 다시 쓴다. control plane
+            재시작 뒤 재부착 (`_restart_args_of`) 은 원천을 다시 읽는다 — 그 사이 바뀐 값이
+            반영되고, 지워진 키는 그 배포를 lost 로 만든다. 회전의 정식 경로는 재배포다.
         agent_env: 모든 에이전트에 주입하는 **비밀이 아닌** 인프라 env (provider base
             URL 등). secrets 와 달리 allowlist 를 거치지 않는다 — 어디에 provider 가
             있는지는 자격증명이 아니라 배치다. 여기 secret 을 넣으면 allowlist 를 우회하는

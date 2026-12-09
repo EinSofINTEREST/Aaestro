@@ -552,8 +552,8 @@ def test_run_and_validate_agree_on_the_same_repository(workspace):
     assert validate_root(workspace, [topology]).ok
 
 
-def test_global_secrets_resolve_for_every_command():
-    """run 이 global_secrets 를 빠뜨리면 deploy 는 통과하는 배포를 거부한다."""
+def test_global_list_keys_resolve_without_a_secret_source():
+    """원천 없는 CLI 검증은 global.yaml 목록의 키를 해석된 것으로 본다 — 저장소 그래프 통과."""
     topologies = [
         GraphTopology.model_validate(
             yaml.safe_load((REPO_ROOT / "graphs" / f"{name}.yaml").read_text())
