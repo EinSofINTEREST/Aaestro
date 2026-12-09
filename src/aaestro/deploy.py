@@ -44,6 +44,7 @@ from aaestro.orchestrator.state import (
 )
 from aaestro.orchestrator.state_artifacts import STATE_ARTIFACT_SETTING
 from aaestro.runtime.quota import check_group_quota, check_host_capacity
+from aaestro.runtime.scope import plan_secrets
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -57,6 +58,7 @@ if TYPE_CHECKING:
     from aaestro.core.topology import GraphTopology, NodeDecision, NodeSpec
     from aaestro.modules.decisionset import LoadedDecisionset, QuestionDecl
     from aaestro.modules.promptset import PromptsetManifest
+    from aaestro.runtime.secret_source import SecretSource
 
 log = structlog.get_logger(__name__)
 
@@ -197,8 +199,9 @@ class DeployValidator:
 
     없는 provider 를 선언한 에이전트는 거절한다.
     """
-    local_secrets: Mapping[str, frozenset[str]] = field(default_factory=dict)
-    global_secrets: frozenset[str] = frozenset()
+    secrets: SecretSource | None = None
+    """secret 원천 — 기동과 같은 원천의 키 이름으로 해석한다 (#893). None 이면 원천을 모른다:
+    local 은 없고 group · global 은 목록만 본다."""
     host_cpu_cores: float | None = None
     host_memory_bytes: int | None = None
     a2a_port_range: tuple[int, int] | None = None
@@ -967,22 +970,27 @@ class DeployValidator:
     # --- 4. env_allowlist 해석 --------------------------------------------
 
     def _check_env_allowlists(self) -> list[Finding]:
-        """각 env 키가 local > group > global 체인에서 해석되는지."""
+        """각 env 키가 기동과 같은 계획 (`plan_secrets`) 으로 해석되는지."""
         findings = []
+        keys = self.secrets.keys if self.secrets is not None else None
         for name, manifest in self.manifests.items():
-            local = self.local_secrets.get(name, frozenset())
-            # metadata.group 을 쓴다 — manifest.group 은 미선언 시 예약 그룹
-            # 'global' 로 기본값 처리되므로, 그걸 쓰면 미소속 에이전트가
-            # groups['global'] 의 secrets 로 통과한다. 런타임 해석
-            # (ScopedSecrets.for_agent) 은 미소속을 어떤 그룹 멤버로도 보지
-            # 않으므로 배포 검증만 통과하고 기동에서 CFG_002 로 실패한다
             declared_group = manifest.metadata.group
-            group = self.groups.get(declared_group) if declared_group else None
-            group_keys = frozenset(group.spec.secrets) if group else frozenset()
-
-            for index, key in enumerate(manifest.spec.runtime.env_allowlist):
-                if key in local or key in group_keys or key in self.global_secrets:
-                    continue
+            try:
+                plan = plan_secrets(
+                    manifest, groups=self.groups, keys=keys, proxied=self.providers is not None
+                )
+            except AaestroError as err:
+                # 원천을 읽지 못함 (files 원천의 권한 · 링크) — details 에 값은 없다
+                findings.append(
+                    Finding(
+                        check="env_allowlist",
+                        code=ErrorCode(err.code),
+                        message=err.message,
+                        details={"agent": name, **err.details},
+                    )
+                )
+                continue
+            for index in plan.unresolved:
                 # 키 이름이 아니라 위치로 가리킨다 (#386) — env 키 자리에 비밀 값 자체를 적는 실수가
                 # 드물지 않고, 스키마는 그 문자열을 통과시킨다. manifest 의 같은 검사와 맞춘다
                 findings.append(
@@ -1228,8 +1236,7 @@ def validate_deployment(
     memorysets: Mapping[str, LoadedMemoryset] | None = None,
     decisionsets: Mapping[str, LoadedDecisionset] | None = None,
     decision_providers: Mapping[str, frozenset[str]] | None = None,
-    local_secrets: Mapping[str, frozenset[str]] | None = None,
-    global_secrets: Iterable[str] = (),
+    secrets: SecretSource | None = None,
     host_cpu_cores: float | None = None,
     host_memory_bytes: int | None = None,
     a2a_port_range: tuple[int, int] | None = None,
@@ -1249,8 +1256,7 @@ def validate_deployment(
         memorysets: Memoryset ref to its loaded policy — memory 부착 검사 입력.
         decisionsets: Decisionset ref to its loaded questions — 결정 선언 검사 입력.
         decision_providers: Configured decision provider name to its locales.
-        local_secrets: Agent name to its locally available secret keys.
-        global_secrets: Globally available secret keys.
+        secrets: The secret source launches read — None checks the group and global lists only.
         host_cpu_cores: Host CPU ceiling.
         host_memory_bytes: Host memory ceiling.
         a2a_port_range: The runtime's allocatable A2A port range.
@@ -1269,8 +1275,7 @@ def validate_deployment(
         memorysets=dict(memorysets or {}),
         decisionsets=dict(decisionsets or {}),
         decision_providers=dict(decision_providers or {}),
-        local_secrets=dict(local_secrets or {}),
-        global_secrets=frozenset(global_secrets),
+        secrets=secrets,
         host_cpu_cores=host_cpu_cores,
         host_memory_bytes=host_memory_bytes,
         a2a_port_range=a2a_port_range,

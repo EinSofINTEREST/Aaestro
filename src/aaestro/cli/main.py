@@ -873,6 +873,46 @@ def cmd_run_resume(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_run_checkpoints(args: argparse.Namespace) -> int:
+    """List the node-boundary checkpoints a run can be forked from (#365)."""
+    try:
+        listed = _control_client(args).checkpoints(args.run_id, iteration=args.iteration)
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    emit({"run_id": args.run_id, "checkpoints": list(listed)}, as_json=args.json)
+    return EXIT_OK
+
+
+def cmd_run_fork(args: argparse.Namespace) -> int:
+    """Start a new run from a checkpoint of another run, with a state patch (#365).
+
+    원본 run 은 건드리지 않습니다. 분기 이전 노드가 일으킨 외부 효과 (메모리 append · 발송 ·
+    artifact) 는 되돌려지지 않습니다.
+    """
+    try:
+        result = _control_client(args).fork(
+            args.run_id,
+            args.checkpoint,
+            state_patch=args.patch,
+            new_run_id=args.new_run_id,
+            iteration=args.iteration,
+            inherit_run_memory=args.inherit_run_memory,
+        )
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    emit(
+        {
+            "run_id": result["run_id"],
+            "status": result["status"],
+            "forked_from": result.get("forked_from"),
+        },
+        as_json=args.json,
+    )
+    return EXIT_OK
+
+
 def cmd_run_steer(args: argparse.Namespace) -> int:
     """Queue an operator instruction for the task a run is executing right now.
 
@@ -1207,6 +1247,12 @@ def build_parser() -> argparse.ArgumentParser:
         ("run-drain", cmd_run_drain, "ask a run to stop after its current iteration"),
         ("run-resume", cmd_run_resume, "resume a halted run from its last iteration"),
         ("run-steer", cmd_run_steer, "redirect the task a run is executing, at its next turn"),
+        (
+            "run-checkpoints",
+            cmd_run_checkpoints,
+            "list the checkpoints a run can fork from",
+        ),
+        ("run-fork", cmd_run_fork, "start a new run from a checkpoint, with a state patch"),
     ):
         command = subcommands.add_parser(name, help=helptext)
         if name != "run-list":
@@ -1222,6 +1268,27 @@ def build_parser() -> argparse.ArgumentParser:
             )
             command.add_argument(
                 "--by", default=None, help="who issues it, for the audit trail (default: operator)"
+            )
+        if name in ("run-checkpoints", "run-fork"):
+            command.add_argument(
+                "--iteration",
+                type=int,
+                default=None,
+                help="only this iteration of a service run (default: the most recent ones)",
+            )
+        if name == "run-fork":
+            command.add_argument("--checkpoint", required=True, help="checkpoint id to fork from")
+            command.add_argument(
+                "--patch", type=json_object, default=None, help="state patch as a json object"
+            )
+            command.add_argument(
+                "--run-id", default=None, dest="new_run_id", help="id of the new run"
+            )
+            command.add_argument(
+                "--inherit-run-memory",
+                action="store_true",
+                dest="inherit_run_memory",
+                help="read the source run's run-scope memory as origin.<alias> (read-only)",
             )
         command.add_argument(
             "--control-url",

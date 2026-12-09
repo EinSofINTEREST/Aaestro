@@ -49,9 +49,26 @@ CREATE TABLE IF NOT EXISTS runs (
     origin_iteration INTEGER NOT NULL DEFAULT -1,
     origin_attempt INTEGER NOT NULL DEFAULT 0,
     nonce          TEXT NOT NULL DEFAULT '',
-    deployment_id  TEXT NOT NULL DEFAULT ''
+    deployment_id  TEXT NOT NULL DEFAULT '',
+    forked_from    TEXT NOT NULL DEFAULT '{}'
 );
 """
+
+_INHERITED_SCHEMA = """
+CREATE TABLE IF NOT EXISTS inherited_spaces (
+    run_id       TEXT NOT NULL,
+    alias        TEXT NOT NULL,
+    origin_run   TEXT NOT NULL,
+    origin_alias TEXT NOT NULL,
+    space_id     TEXT NOT NULL,
+    PRIMARY KEY (run_id, alias)
+)
+"""
+"""fork 가 이어받은 run space (#365) — 행은 fork 기록과 한 트랜잭션에서만 생기고 바뀌지 않는다."""
+
+_INHERITED_INDEX = (
+    "CREATE INDEX IF NOT EXISTS inherited_spaces_by_space ON inherited_spaces (space_id)"
+)
 
 _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     "model_overrides": ("TEXT NOT NULL DEFAULT '{}'", "{}"),
@@ -70,6 +87,8 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     "nonce": ("TEXT NOT NULL DEFAULT ''", ""),
     # 배포가 run 을 묶지 않던 시절의 run — 재개가 그 그래프의 유일한 READY 배포로 채운다 (#476)
     "deployment_id": ("TEXT NOT NULL DEFAULT ''", ""),
+    # fork 가 없던 시절의 run 은 분기된 run 이 아니다 (#365)
+    "forked_from": ("TEXT NOT NULL DEFAULT '{}'", "{}"),
 }
 """첫 스키마 이후 더해진 컬럼 — 이름 → (선언, 그 기본값). `_migrate` 가 옛 DB 에 선언을 채우고,
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
@@ -151,11 +170,16 @@ class RunRecord:
     deployment_id: str = ""
     """run 의 노드 태스크가 가는 배포 (#476) — 같은 그래프를 여러 배포가 띄워도 run 은 자기 배포의
     레플리카로만 간다. ``nonce`` 와 같이 빈 값 (옛 기록) 만 채우고 그 뒤로는 바뀌지 않는다."""
+    forked_from: Mapping[str, str] = field(default_factory=dict)
+    """이 run 이 분기된 곳 — ``{"run_id", "checkpoint"}`` (#365), 분기된 run 이 아니면 빈 값.
+
+    ``memory_spaces`` 와 같이 처음 기록에서만 정해지고 그 뒤의 갱신은 바꾸지 않는다."""
 
     def __post_init__(self) -> None:
         # 스냅샷은 권한 판정의 근거다 — 넘겨준 dict 나 읽어 간 값을 바꿔 run space 가 늘면 안 된다
         object.__setattr__(self, "memory_spaces", MappingProxyType(dict(self.memory_spaces)))
         object.__setattr__(self, "agents", tuple(self.agents))
+        object.__setattr__(self, "forked_from", MappingProxyType(dict(self.forked_from)))
 
     def orphaned(self, now: float) -> bool:
         """소유자가 죽은 run 인가 — ``running`` 인데 임대가 ``now`` 에 만료됐다 (#662).
@@ -169,6 +193,24 @@ class RunRecord:
     def live(self) -> bool:
         """진행 중인가 — run space 를 쓸 수 있는 동안 (끝난 run 은 읽기만, 09 Scope Rule 1)."""
         return self.status in LIVE_STATUSES
+
+
+@dataclass(frozen=True)
+class InheritedSpace:
+    """One run space a forked run reads from another run (#365).
+
+    fork 가 ``inherit_run_memory`` 로 이어받은 run space 한 행 — fork 기록과 함께 한 번 정해지고
+    바뀌지 않는다. 판정 · 조립은 이 행만 읽는다 (``forked_from`` 계보를 따라가지 않는다).
+    """
+
+    run_id: str
+    """이어받은 run (fork)."""
+    alias: str
+    """fork 의 노드가 부르는 별칭 — ``origin.<원본 별칭>``."""
+    origin_run: str
+    origin_alias: str
+    space_id: str
+    """원본 space id — ``run:<origin_run>:<origin_alias>``. 판정 대상이 이것이다."""
 
 
 LIVE_STATUSES = frozenset({"running", "draining"})
@@ -201,12 +243,21 @@ class RunStore(Protocol):
         """
         ...
 
-    def create(self, record: RunRecord) -> bool:
+    def create(self, record: RunRecord, *, inherited: Sequence[InheritedSpace] = ()) -> bool:
         """새 run 의 기록을 만든다 — 같은 id 의 기록이 없을 때만 (insert-if-absent).
 
         확인과 쓰기가 한 연산이라 프로세스 사이에도 원자적이다: 같은 id 로 동시에 만들면 하나만
         True (#711). 새 제출은 ``get`` + ``upsert`` 가 아니라 이것으로 확인 + 기록한다.
+        ``inherited`` (fork 의 상속 행, #365) 는 기록을 만들었을 때만 같은 연산으로 남는다.
         """
+        ...
+
+    def inherited(self, run_id: str) -> tuple[InheritedSpace, ...]:
+        """이 run 이 이어받은 run space — 없으면 빈 값 (#365)."""
+        ...
+
+    def inheritors(self, space_id: str) -> tuple[str, ...]:
+        """이 space 를 이어받은 run id 들 — 판정의 역조회 (#365)."""
         ...
 
     def claim(self, run_id: str, owner: str, lease_until: float, *, now: float) -> bool:
@@ -271,6 +322,7 @@ class InMemoryRunStore:
     """
 
     _records: dict[str, RunRecord] = field(default_factory=dict, init=False)
+    _inherited: dict[str, tuple[InheritedSpace, ...]] = field(default_factory=dict, init=False)
 
     def upsert(self, record: RunRecord) -> bool:
         """기록을 남긴다 — drain 요청은 보존한다."""
@@ -297,6 +349,7 @@ class InMemoryRunStore:
                 "model_overrides": overrides,
                 "memory_spaces": snapshot.memory_spaces,
                 "agents": snapshot.agents,
+                "forked_from": snapshot.forked_from,
                 "transitions": transitions,
                 # 소유자 없는 기록만 처음 온 소유자가 넘겨받는다 — 그 뒤는 claim · reopen 만
                 "owner": owner,
@@ -310,11 +363,25 @@ class InMemoryRunStore:
         )
         return True
 
-    def create(self, record: RunRecord) -> bool:
+    def create(self, record: RunRecord, *, inherited: Sequence[InheritedSpace] = ()) -> bool:
         """없을 때만 기록을 만든다."""
         if record.run_id in self._records:
             return False
+        if inherited:
+            self._inherited[record.run_id] = tuple(inherited)
         return self.upsert(record)
+
+    def inherited(self, run_id: str) -> tuple[InheritedSpace, ...]:
+        """이 run 이 이어받은 run space."""
+        return self._inherited.get(run_id, ())
+
+    def inheritors(self, space_id: str) -> tuple[str, ...]:
+        """이 space 를 이어받은 run id 들."""
+        return tuple(
+            run
+            for run, rows in self._inherited.items()
+            if any(r.space_id == space_id for r in rows)
+        )
 
     def claim(self, run_id: str, owner: str, lease_until: float, *, now: float) -> bool:
         """소유자가 죽은 run 을 가져온다 — 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
@@ -400,6 +467,7 @@ class SqliteRunStore:
     """True 면 sqlite 를 ``mode=ro`` 로 연다 — 파일을 만들지도 스키마를 쓰지도 않는다 (#665)."""
     _conn: sqlite3.Connection = field(init=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False)
+    _has_inherited: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         try:
@@ -414,6 +482,14 @@ class SqliteRunStore:
                     check_same_thread=False,
                 )
                 self._conn.row_factory = sqlite3.Row
+                # 옛 DB 에는 상속 표가 없다 — 읽기 전용은 만들지 못하므로 빈 상속으로 읽는다
+                self._has_inherited = (
+                    self._conn.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+                        ("inherited_spaces",),
+                    ).fetchone()
+                    is not None
+                )
                 return
             self._conn = sqlite3.connect(
                 str(self.path), isolation_level=None, check_same_thread=False
@@ -421,6 +497,9 @@ class SqliteRunStore:
             self._conn.row_factory = sqlite3.Row
             self._conn.execute(_SCHEMA)
             _migrate(self._conn)
+            self._conn.execute(_INHERITED_SCHEMA)
+            self._conn.execute(_INHERITED_INDEX)
+            self._has_inherited = True
         except sqlite3.Error as err:
             # 반쯤 초기화된 연결을 남기지 않는다
             conn = getattr(self, "_conn", None)
@@ -439,8 +518,8 @@ class SqliteRunStore:
                                   failure_streak, drain, updated_at, model_overrides,
                                   memory_spaces, agents, transitions, owner, lease_until,
                                   epoch, origin_iteration, origin_attempt, nonce,
-                                  deployment_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                                  deployment_id, forked_from)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     -- 오른쪽은 갱신 전 행을 읽는다 — status 가 바뀐 갱신만 센다
                     transitions = runs.transitions + (runs.status <> excluded.status),
@@ -462,7 +541,7 @@ class SqliteRunStore:
                     -- resume 이 다른 모델로 이어진다
                     model_overrides = CASE WHEN excluded.model_overrides = '{}'
                         THEN runs.model_overrides ELSE excluded.model_overrides END,
-                    -- memory_spaces · agents 는 갱신하지 않는다 — run 시작 때의 스냅샷이다.
+                    -- memory_spaces · agents · forked_from 은 갱신하지 않는다 — 시작 스냅샷이다.
                     -- owner · lease_until 은 소유자 없는 기록만 넘겨받는다 (그 뒤는 claim · renew)
                     owner = CASE WHEN runs.owner = ''
                         THEN excluded.owner ELSE runs.owner END,
@@ -482,27 +561,85 @@ class SqliteRunStore:
             ) from err
         return cursor.rowcount > 0
 
-    def create(self, record: RunRecord) -> bool:
-        """없을 때만 기록을 만든다 — 한 INSERT 라 같은 파일을 여는 프로세스 사이에도 원자적."""
+    def create(self, record: RunRecord, *, inherited: Sequence[InheritedSpace] = ()) -> bool:
+        """없을 때만 기록을 만든다 — 한 트랜잭션이라 같은 파일을 여는 프로세스 사이에도 원자적.
+
+        상속 행은 기록과 같은 트랜잭션이다 — 행 없는 fork 기록이 다른 프로세스에 보이지 않게.
+        """
         try:
             with self._lock:
-                cursor = self._conn.execute(
-                    """
-                INSERT INTO runs (run_id, graph, mode, status, iteration,
-                                  failure_streak, drain, updated_at, model_overrides,
-                                  memory_spaces, agents, transitions, owner, lease_until,
-                                  epoch, origin_iteration, origin_attempt, nonce,
-                                  deployment_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(run_id) DO NOTHING
-                """,
-                    _row(record),
-                )
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cursor = self._conn.execute(
+                        """
+                    INSERT INTO runs (run_id, graph, mode, status, iteration,
+                                      failure_streak, drain, updated_at, model_overrides,
+                                      memory_spaces, agents, transitions, owner, lease_until,
+                                      epoch, origin_iteration, origin_attempt, nonce,
+                                      deployment_id, forked_from)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(run_id) DO NOTHING
+                    """,
+                        _row(record),
+                    )
+                    created = cursor.rowcount > 0
+                    if created:
+                        self._conn.executemany(
+                            "INSERT INTO inherited_spaces VALUES (?, ?, ?, ?, ?)",
+                            [
+                                (r.run_id, r.alias, r.origin_run, r.origin_alias, r.space_id)
+                                for r in inherited
+                            ],
+                        )
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.execute("ROLLBACK")
+                    raise
         except sqlite3.Error as err:
             raise _storage_error(
                 "run record could not be created", err, run_id=record.run_id
             ) from err
-        return cursor.rowcount > 0
+        return created
+
+    def inherited(self, run_id: str) -> tuple[InheritedSpace, ...]:
+        """이 run 이 이어받은 run space — 표 없는 옛 DB (읽기 전용) 는 빈 값."""
+        rows = self._inherited_rows("run_id = ?", run_id)
+        try:
+            return tuple(
+                InheritedSpace(
+                    run_id=_expect(row["run_id"], str),
+                    alias=_expect(row["alias"], str),
+                    origin_run=_expect(row["origin_run"], str),
+                    origin_alias=_expect(row["origin_alias"], str),
+                    space_id=_expect(row["space_id"], str),
+                )
+                for row in rows
+            )
+        except ValueError as err:
+            raise _storage_error(
+                "inherited run spaces could not be decoded", run_id=run_id
+            ) from err
+
+    def inheritors(self, space_id: str) -> tuple[str, ...]:
+        """이 space 를 이어받은 run id 들."""
+        rows = self._inherited_rows("space_id = ?", space_id)
+        try:
+            return tuple(_expect(row["run_id"], str) for row in rows)
+        except ValueError as err:
+            raise _storage_error("inherited run spaces could not be decoded") from err
+
+    def _inherited_rows(self, where: str, value: str) -> list[sqlite3.Row]:
+        if not self._has_inherited:
+            return []
+        try:
+            with self._lock:
+                return self._conn.execute(
+                    f"SELECT * FROM inherited_spaces WHERE {where} ORDER BY alias",  # noqa: S608 — 상수
+                    (value,),
+                ).fetchall()
+        except sqlite3.Error as err:
+            raise _storage_error("inherited run spaces could not be read", err) from err
 
     def claim(self, run_id: str, owner: str, lease_until: float, *, now: float) -> bool:
         """소유자가 죽은 run 을 가져온다 — 조건과 쓰기가 한 UPDATE 라 프로세스 사이에도 원자적."""
@@ -649,6 +786,7 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
         record.origin_attempt,
         record.nonce,
         record.deployment_id,
+        json.dumps(dict(record.forked_from)),
     )
 
 
@@ -683,6 +821,10 @@ def _record(row: sqlite3.Row) -> RunRecord:
     agents = _expect(json.loads(_expect(column("agents"), str)), list)
     for name in agents:
         _expect(name, str)
+    forked_from = _expect(json.loads(_expect(column("forked_from"), str)), dict)
+    for key, value in forked_from.items():
+        _expect(key, str)
+        _expect(value, str)
     return RunRecord(
         run_id=_expect(row["run_id"], str),
         graph=_expect(row["graph"], str),
@@ -703,6 +845,7 @@ def _record(row: sqlite3.Row) -> RunRecord:
         origin_attempt=_expect(column("origin_attempt"), int),
         nonce=_expect(column("nonce"), str),
         deployment_id=_expect(column("deployment_id"), str),
+        forked_from=forked_from,
     )
 
 
@@ -731,6 +874,7 @@ def _now() -> str:
 __all__ = [
     "LIVE_STATUSES",
     "InMemoryRunStore",
+    "InheritedSpace",
     "RunRecord",
     "RunStore",
     "SqliteRunStore",

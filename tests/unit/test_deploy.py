@@ -11,11 +11,12 @@ from pathlib import Path
 
 import pytest
 
-from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphTopology
 from aaestro.deploy import validate_deployment
 from aaestro.modules.promptset import PromptsetManifest
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.secrets import FakeSecretSource
 from tests.fixtures.topologies import mission_dict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -279,7 +280,7 @@ def test_local_secret_resolves_the_key():
     report = run(
         [make_topology(["planner"])],
         manifests=manifests,
-        local_secrets={"planner": frozenset({"LOCAL_KEY"})},
+        secrets=FakeSecretSource(local={"planner": {"LOCAL_KEY": "v"}}),
     )
 
     assert report.ok
@@ -312,7 +313,7 @@ def test_global_secret_resolves_the_key():
     report = run(
         [make_topology(["planner"])],
         manifests=manifests,
-        global_secrets={"ANTHROPIC_API_KEY"},
+        groups={"global": group("global", secrets=["ANTHROPIC_API_KEY"])},
     )
 
     assert report.ok
@@ -537,9 +538,8 @@ def test_reference_deployment_passes_every_check():
     report = validate_deployment(
         topologies,
         manifests=manifests,
-        groups={"research": research},
+        groups={"research": research, "global": group("global", secrets=["ANTHROPIC_API_KEY"])},
         resolvable_refs=refs,
-        global_secrets={"ANTHROPIC_API_KEY"},
         a2a_port_range=(9100, 9199),
         host_cpu_cores=8.0,
     )
@@ -548,31 +548,96 @@ def test_reference_deployment_passes_every_check():
 
 
 def test_unaffiliated_agent_cannot_use_global_group_secrets():
-    """미소속 에이전트를 예약 그룹 멤버로 취급하면 배포 검증만 통과하고
-    기동에서 CFG_002 로 실패한다 — 런타임 해석과 어긋나면 안 된다."""
+    """미소속 에이전트를 예약 그룹 'global' 의 멤버로 보면 안 된다 — 그룹 단계의 값은 소속 그룹의
+    것만이다 (``manifest.group`` 은 미소속을 'global' 로 돌려준다)."""
     manifests = {"solo": agent("solo", runtime={"env_allowlist": ["GROUP_ONLY_KEY"]})}
     reserved = group("global", secrets=["GROUP_ONLY_KEY"])
+    # 값은 그룹 'global' 의 원천에만 있다 — global 원천에는 없다
+    source = FakeSecretSource(group={"global": {"GROUP_ONLY_KEY": "v"}})
 
-    report = run([], manifests=manifests, groups={"global": reserved})
+    report = run([], manifests=manifests, groups={"global": reserved}, secrets=source)
 
     assert "env_allowlist" in report.checks()
 
 
 def test_deploy_validation_agrees_with_runtime_resolution():
-    """같은 manifest 를 두 경로가 다르게 판정하면 검증의 의미가 없다."""
-    from aaestro.runtime.scope import ScopedSecrets
+    """같은 manifest 를 두 경로가 다르게 판정하면 검증의 의미가 없다 — 둘 다 같은 계획이다."""
+    from aaestro.runtime.scope import plan_secrets, secret_env
 
     manifest = agent("solo", runtime={"env_allowlist": ["GROUP_ONLY_KEY"]})
     reserved = group("global", secrets=["GROUP_ONLY_KEY"])
+    source = FakeSecretSource(group={"global": {"GROUP_ONLY_KEY": "v"}})
 
-    report = run([], manifests={"solo": manifest}, groups={"global": reserved})
-    scoped = ScopedSecrets.for_agent(
-        manifest, groups={"global": reserved}, group_values={"GROUP_ONLY_KEY": "v"}
-    )
+    report = run([], manifests={"solo": manifest}, groups={"global": reserved}, secrets=source)
+    plan = plan_secrets(manifest, groups={"global": reserved}, keys=source.keys, proxied=False)
 
     assert not report.ok
     with pytest.raises(AaestroError):
-        scoped.resolve("GROUP_ONLY_KEY")
+        secret_env(plan, source)
+
+
+def test_a_key_missing_from_the_global_list_does_not_resolve_even_in_the_source():
+    """global 원천 (레거시 env) 에 있어도 global.yaml 목록에 없으면 해석하지 않는다 (#893)."""
+    manifests = {"planner": agent("planner", runtime={"env_allowlist": ["STRAY_KEY"]})}
+    source = FakeSecretSource(global_={"STRAY_KEY": "v"})
+
+    report = run(
+        [make_topology(["planner"])],
+        manifests=manifests,
+        groups={"global": group("global", secrets=[])},
+        secrets=source,
+    )
+
+    assert "env_allowlist" in report.checks()
+
+
+def test_a_listed_key_absent_from_the_source_does_not_resolve():
+    """목록에 있어도 기동이 읽을 원천에 값이 없으면 검증이 먼저 거절한다 (#893)."""
+    manifests = {"planner": agent("planner", runtime={"env_allowlist": ["SEARCH_API_KEY"]})}
+
+    report = run(
+        [make_topology(["planner"])],
+        manifests=manifests,
+        groups={"global": group("global", secrets=["SEARCH_API_KEY"])},
+        secrets=FakeSecretSource(),
+    )
+
+    assert "env_allowlist" in report.checks()
+
+
+def test_a_proxy_terminated_key_needs_no_copy_in_the_source():
+    """프록시가 쥐는 키는 control plane 원천에 사본이 없어도 통과한다 (#893)."""
+    manifests = {"planner": agent("planner", runtime={"env_allowlist": ["ANTHROPIC_API_KEY"]})}
+
+    report = run(
+        [make_topology(["planner"])],
+        manifests=manifests,
+        secrets=FakeSecretSource(),
+        providers=frozenset({"anthropic"}),
+    )
+
+    assert "env_allowlist" not in report.checks()
+
+
+def test_an_unreadable_source_is_a_finding_without_values():
+    """원천을 읽지 못하면 그 에이전트의 finding 이다 — 검증 전체가 예외로 죽지 않는다."""
+
+    class Broken(FakeSecretSource):
+        def keys(self, scope, owner):
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_002,
+                message="secret file breaks a rule",
+                details={"scope": str(scope)},
+            )
+
+    manifests = {"planner": agent("planner", runtime={"env_allowlist": ["SEARCH_API_KEY"]})}
+
+    report = run([make_topology(["planner"])], manifests=manifests, secrets=Broken())
+
+    (finding,) = [f for f in report.findings if f.check == "env_allowlist"]
+    assert finding.code == ErrorCode.CFG_002
+    assert finding.details["agent"] == "planner"
 
 
 def test_reference_guard_lists_every_file_the_test_reads():

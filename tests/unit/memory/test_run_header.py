@@ -14,10 +14,11 @@ from pathlib import Path
 
 import httpx
 import pytest
+import structlog
 
 from aaestro.access.baselines import MemoryBaseline
 from aaestro.access.client import AccessClient, DecisionSource
-from aaestro.access.model import ResourceKind
+from aaestro.access.model import MAX_TARGET_CHARS, ResourceKind
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
@@ -28,7 +29,7 @@ from aaestro.memory.client import MEMORY_RUN_HEADER, HttpMemoryAccess
 from aaestro.modules.memoryset import MemoryKind
 from aaestro.orchestrator.control import create_app as control_app
 from aaestro.orchestrator.run import RunManager, RunStatus
-from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
+from aaestro.orchestrator.runstore import InheritedSpace, InMemoryRunStore, RunRecord
 from tests.fixtures.topologies import make_mission
 from tests.fixtures.waiting import until
 
@@ -233,7 +234,7 @@ async def test_an_unknown_credential_has_no_run(stack):
     stack.start()
     await stack.settled()
 
-    node, spaces, _ = await stack.client.run_participation("made-up", RUN)
+    node, spaces, _, _ = await stack.client.run_participation("made-up", RUN)
 
     assert (node, spaces) == (False, {})
 
@@ -244,7 +245,7 @@ async def test_a_malformed_run_space_from_the_registry_closes_to_refusal(stack, 
     await stack.settled()
 
     async def broken(credential: str, run_id: str):
-        return True, {"scratch": "not a module ref"}, DecisionSource.FRESH
+        return True, {"scratch": "not a module ref"}, {}, DecisionSource.FRESH
 
     monkeypatch.setattr(stack.client, "run_participation", broken)
     planner = stack.agent("planner")
@@ -302,7 +303,7 @@ async def test_a_direct_run_header_is_not_looked_up(stack, monkeypatch):
 
     async def counted(credential: str, run_id: str):
         asked.append(run_id)
-        return False, {}, DecisionSource.FRESH
+        return False, {}, {}, DecisionSource.FRESH
 
     monkeypatch.setattr(stack.client, "run_participation", counted)
     credential = stack.registry.issue_identity("planner", "dep-planner-direct", graph=GRAPH)
@@ -442,3 +443,142 @@ async def test_token_mode_ignores_a_valid_header_and_still_checks_its_form():
         assert len(service.audit_log) == before
     finally:
         store.close()
+
+
+# --- fork 가 이어받은 run space (#365) --------------------------------------------
+
+FORK = "fork-1"
+SOURCE_SPACE = f"run:{RUN}:scratch"
+
+
+def fork_of(stack: Stack, source: str = RUN, run_id: str = FORK) -> str:
+    """원본의 ``scratch`` 를 ``origin.scratch`` 로 잇고 자기 ``scratch`` 도 선언한 fork 기록."""
+    stack.runs.create(
+        RunRecord(
+            run_id=run_id,
+            graph=GRAPH,
+            mode="mission",
+            status="running",
+            memory_spaces={"scratch": SCRATCH["ref"]},
+            agents=("planner", "researcher"),
+        ),
+        inherited=[
+            InheritedSpace(run_id, "origin.scratch", source, "scratch", f"run:{source}:scratch")
+        ],
+    )
+    return run_id
+
+
+async def test_a_fork_node_reads_the_source_space_through_the_inherited_alias(stack):
+    stack.start()
+    await stack.settled()
+    stored = await stack.agent("planner").append("scratch", **fact("원본의 관찰"))
+    stack.manager.release(RUN, RunStatus.COMPLETED)
+    fork_of(stack)
+    await stack.settled()
+    forked = stack.agent("planner", run_id=FORK)
+
+    found = await forked.read("origin.scratch")
+
+    assert [e.entry_id for e in found] == [stored.entry_id]
+    assert found[0].space == SOURCE_SPACE, "상속 별칭은 원본 space id 로 풀린다"
+    modes = {s["alias"]: s["mode"] for s in await forked.spaces()}
+    assert modes == {**modes, "origin.scratch": "ro", "scratch": "rw"}
+
+
+async def test_an_inherited_space_stays_read_only_even_when_the_registry_allows_rw(stack):
+    """원본이 진행 중이고 같은 신원이 원본의 노드이기도 하면 레지스트리는 rw 를 준다 —
+    Memory Service 가 fork 쪽에서는 읽기로 묻고 읽기로 담는다."""
+    stack.start()
+    fork_of(stack)
+    await stack.settled()
+    forked = stack.agent("planner", run_id=FORK)
+
+    error = await refused(forked.append("origin.scratch", **fact()))
+
+    assert error.code == ErrorCode.MEM_001
+    assert {s["alias"]: s["mode"] for s in await forked.spaces()}["origin.scratch"] == "ro"
+    # 원본 run 에서는 여전히 쓴다 — 강등은 fork 쪽 별칭에만
+    assert (await stack.agent("planner").append("scratch", **fact())).space == SOURCE_SPACE
+
+
+async def test_a_fork_reads_what_the_source_writes_after_the_fork(stack):
+    """시점 필터는 없다 — fork 뒤에 원본 run 이 쓴 기억도 상속 별칭으로 읽힌다 (의도된 동작)."""
+    stack.start()
+    fork_of(stack)
+    await stack.settled()
+    later = await stack.agent("planner").append("scratch", **fact("fork 뒤의 관찰"))
+
+    found = await stack.agent("planner", run_id=FORK).read("origin.scratch")
+
+    assert later.entry_id in [e.entry_id for e in found]
+
+
+async def test_a_fork_writes_its_own_space_with_the_fork_as_provenance(stack):
+    stack.start()
+    stack.manager.release(RUN, RunStatus.COMPLETED)
+    fork_of(stack)
+    await stack.settled()
+
+    stored = await stack.agent("planner", run_id=FORK).append("scratch", **fact())
+
+    assert stored.space == f"run:{FORK}:scratch"
+    assert stored.source.run_id == FORK
+
+
+async def test_a_search_without_aliases_covers_the_inherited_space(stack):
+    """별칭을 지정하지 않은 검색은 토큰의 space 전부를 본다 — 상속 space 도 그 안에 든다.
+
+    색인은 이 스택에서 비동기라 결과가 아니라 검색이 본 space (감사 줄) 를 본다.
+    """
+    stack.start()
+    stack.manager.release(RUN, RunStatus.COMPLETED)
+    fork_of(stack)
+    await stack.settled()
+
+    with structlog.testing.capture_logs() as logs:
+        await stack.agent("planner", run_id=FORK).search("관찰")
+
+    searched = {
+        line["memory_space"]
+        for line in logs
+        if line["event"] == "memory access" and line.get("op") == "search"
+    }
+    assert {"scratch", "origin.scratch"} <= searched
+
+
+async def test_a_fork_without_inherited_rows_does_not_see_the_source(stack):
+    stack.start()
+    stack.manager.release(RUN, RunStatus.COMPLETED)
+    stack.runs.create(
+        RunRecord(
+            run_id=FORK,
+            graph=GRAPH,
+            mode="mission",
+            status="running",
+            memory_spaces={"scratch": SCRATCH["ref"]},
+            agents=("planner",),
+        )
+    )
+    await stack.settled()
+    forked = stack.agent("planner", run_id=FORK)
+
+    assert (await refused(forked.read("origin.scratch"))).code == ErrorCode.MEM_001
+    assert "origin.scratch" not in {s["alias"] for s in await forked.spaces()}
+
+
+async def test_an_inherited_alias_past_the_length_rule_from_the_registry_is_left_out(
+    stack, monkeypatch
+):
+    """레지스트리 답의 노출 별칭이 길이 규칙을 넘으면 그 행만 뺀다 — 미선언과 같은 MEM_001."""
+    stack.start()
+    await stack.settled()
+    long_alias = "origin." + "a" * MAX_TARGET_CHARS
+
+    async def answered(credential: str, run_id: str):
+        return True, {}, {long_alias: (RUN, "scratch")}, DecisionSource.FRESH
+
+    monkeypatch.setattr(stack.client, "run_participation", answered)
+    forked = stack.agent("planner", run_id=FORK)
+
+    assert long_alias not in {s["alias"] for s in await forked.spaces()}

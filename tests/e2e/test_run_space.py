@@ -8,10 +8,23 @@ Memory Service 를 부른다. 끝은 operator 의 drain 이다.
 from __future__ import annotations
 
 import json
+import uuid
+from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
-from tests.e2e.conftest import agent_container, agent_containers, api, until
+from tests.e2e.conftest import (
+    agent_container,
+    agent_containers,
+    api,
+    deployed_containers,
+    plane_healthy,
+    start_plane,
+    stop,
+    until,
+    write_config,
+)
 from tests.e2e.test_auto_recall import prompts_seen
 from tests.e2e.test_stack import docker, requires_docker
 
@@ -28,7 +41,8 @@ CALL = """
 import json, os, sys, urllib.error, urllib.request
 op, run_id = sys.argv[1:3]
 query = sys.argv[4] if len(sys.argv) > 4 else "glaciers"
-body = {"space": "scratch"} if op == "append" else {"query": query, "spaces": ["scratch"]}
+space = sys.argv[5] if len(sys.argv) > 5 else "scratch"
+body = {"space": space} if op == "append" else {"query": query, "spaces": [space]}
 if op == "append":
     body["entry"] = {"kind": "observation", "content": sys.argv[3]}
 headers = {"Authorization": "Bearer " + os.environ["AAESTRO_MEMORY_TOKEN"],
@@ -48,7 +62,11 @@ except urllib.error.HTTPError as err:
 
 
 def call(
-    op: str, run_id: str, content: str = CONTENT, query: str = "glaciers"
+    op: str,
+    run_id: str,
+    content: str = CONTENT,
+    query: str = "glaciers",
+    space: str = "scratch",
 ) -> tuple[int, object]:
     out = docker(
         "exec",
@@ -60,6 +78,7 @@ def call(
         run_id,
         content,
         query,
+        space,
     )
     status, body = json.loads(out)
     return status, body
@@ -181,3 +200,89 @@ def test_node_task_recalls_the_run_space_of_its_own_run_only(plane):
 
     for other in until(other_prompts, what="the other run's task prompt", timeout_s=60):
         assert other_fact not in other, "다른 run 의 기억이 이 run 의 프롬프트에 회상됐다"
+
+
+# --- fork 가 원본 run 의 run space 를 읽기 전용으로 잇는다 (#365) ----------------------
+
+# compose 의 postgres — fork 는 durable checkpointer 에서만 열린다 (in-memory 는 501)
+CHECKPOINT_URL = "postgresql://aaestro:aaestro@127.0.0.1:15433/aaestro"
+
+
+@pytest.fixture
+def durable_plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
+    config_dir = write_config(
+        tmp_path,
+        orchestrator={"checkpointer": "postgres", "checkpointer_url": CHECKPOINT_URL},
+    )
+    state = {"process": start_plane(config_dir), "config_dir": config_dir}
+    try:
+        until(plane_healthy, what="control plane health")
+        yield state
+    finally:
+        stop(state["process"])
+        for name in deployed_containers():
+            docker("rm", "-f", name, check=False)
+
+
+def drain_and_wait(run_id: str) -> None:
+    status, drained = api("POST", f"/v1/runs/{run_id}/drain")
+    assert status < 300, drained
+
+    def ended() -> bool:
+        _, current = api("GET", f"/v1/runs/{run_id}")
+        return current["status"] not in ("running", "draining")  # draining 은 아직 끝나지 않았다
+
+    until(ended, what=f"run {run_id} to end", timeout_s=60)
+
+
+def test_a_fork_inheriting_run_memory_reads_the_source_space_read_only(durable_plane):
+    # 같은 postgres 를 테스트마다 다시 쓴다 — 고정 id 는 옛 thread 를 이어 읽는다
+    suffix = uuid.uuid4().hex[:8]
+    source, inheriting, plain = f"e2e-src-{suffix}", f"e2e-fork-{suffix}", f"e2e-plain-{suffix}"
+    content = f"source scratch note {suffix}"
+    status, record = api("POST", "/v1/deployments", {"graph": "feed-monitor"})
+    assert status == 201, record
+    status, run = api(
+        "POST",
+        "/v1/runs",
+        {"deployment_id": record["deployment_id"], "input": {"feeds": []}, "run_id": source},
+    )
+    assert status == 202, run
+    until(lambda: call("append", source, content)[0] == 200, what="plant", timeout_s=30)
+    drain_and_wait(source)
+
+    status, listed = api("GET", f"/v1/runs/{source}/checkpoints")
+    assert status == 200 and listed, listed
+    checkpoint = listed[-1]["checkpoint"]
+
+    status, forked = api(
+        "POST",
+        f"/v1/runs/{source}/fork",
+        {"checkpoint": checkpoint, "inherit_run_memory": True, "run_id": inheriting},
+    )
+    assert status == 202, forked
+    assert forked["inherited_memory"] == {"origin.scratch": f"run:{source}:scratch"}
+
+    # --- 상속 별칭으로 원본의 기억을 읽는다 (색인은 비동기)
+    def found() -> list | None:
+        code, hits = call("search", inheriting, query=content, space="origin.scratch")
+        assert code == 200, hits
+        return [h for h in hits if h["entry"]["content"] == content] or None
+
+    hits = until(found, what="the source entry through origin.scratch", timeout_s=60)
+    assert hits[0]["space"] == f"run:{source}:scratch", hits[0]["space"]
+
+    # --- 쓰기는 거부 — 상속 space 는 읽기 전용이다
+    code, body = call("append", inheriting, "fork write", space="origin.scratch")
+    assert code == 401 and body["code"] == "MEM_001", (code, body)
+
+    # --- 음성 대조: 상속을 청하지 않은 fork 는 원본을 보지 못한다
+    status, other = api(
+        "POST", f"/v1/runs/{source}/fork", {"checkpoint": checkpoint, "run_id": plain}
+    )
+    assert status == 202 and other["inherited_memory"] == {}, other
+    code, body = call("search", plain, query=content, space="origin.scratch")
+    assert code == 401 and body["code"] == "MEM_001", (code, body)
+
+    drain_and_wait(inheriting)
+    drain_and_wait(plain)

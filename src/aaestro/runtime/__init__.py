@@ -22,7 +22,7 @@ from aaestro.runtime.quota import (
     demand_of,
     total_demand,
 )
-from aaestro.runtime.scope import ResolvedSecret, ScopedSecrets, SecretScope
+from aaestro.runtime.scope import SecretPlan, SecretScope, plan_secrets
 from aaestro.runtime.spec import (
     DEFAULT_NETWORK,
     ContainerSpec,
@@ -38,27 +38,27 @@ from aaestro.runtime.tokens import (
 
 __all__ = [
     "AgentLauncher",
-    "LaunchedAgent",
-    "DEFAULT_CONTROL_PORT",
-    "DEFAULT_NETWORK",
     "AgentLifecycle",
     "AgentState",
     "ContainerSpec",
     "ControlClient",
+    "DEFAULT_CONTROL_PORT",
+    "DEFAULT_NETWORK",
+    "LaunchedAgent",
     "PortBinding",
-    "ResolvedSecret",
     "ResourceTotals",
     "RestartPolicy",
-    "ScopedSecrets",
+    "SecretPlan",
     "SecretScope",
+    "TokenIssuer",
+    "authenticated_env",
     "build_container_spec",
     "check_group_quota",
     "check_host_capacity",
     "container_name",
     "control_url",
     "demand_of",
-    "total_demand",
-    "TokenIssuer",
-    "authenticated_env",
     "generate_token",
+    "plan_secrets",
+    "total_demand",
 ]

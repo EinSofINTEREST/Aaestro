@@ -15,6 +15,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.run import RunManager, RunStatus, ServiceRunner
 from aaestro.orchestrator.runstore import (
     LIVE_STATUSES,
+    InheritedSpace,
     InMemoryRunStore,
     RunRecord,
     SqliteRunStore,
@@ -170,6 +171,160 @@ def test_the_sqlite_store_opens_a_database_from_before_model_overrides(tmp_path)
         assert store.get("run-old").deployment_id == ""
     finally:
         store.close()
+
+
+# --- fork 출처 (#365) ------------------------------------------------------------
+
+FORKED = {"run_id": "run-src", "checkpoint": "ckpt-1"}
+
+
+def test_the_fork_origin_round_trips(store):
+    assert store.create(record(forked_from=FORKED))
+
+    assert dict(store.get("run-1").forked_from) == FORKED
+    assert [dict(found.forked_from) for found in store.list()] == [FORKED]
+
+
+def test_the_fork_origin_is_fixed_at_the_first_record(store):
+    store.create(record(forked_from=FORKED))
+
+    # 구동 중의 진행 기록은 출처를 싣지 않는다 — 지우거나 바꾸지 않아야 한다
+    store.upsert(record(iteration=3))
+    store.upsert(record(forked_from={"run_id": "other", "checkpoint": "x"}))
+
+    assert dict(store.get("run-1").forked_from) == FORKED
+
+
+def test_a_run_that_was_not_forked_has_no_origin(store):
+    store.upsert(record())
+
+    assert dict(store.get("run-1").forked_from) == {}
+
+
+def test_the_sqlite_store_opens_a_database_from_before_forks(tmp_path):
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path=path).close()
+    with sqlite3.connect(path) as old:
+        old.execute(
+            "INSERT INTO runs (run_id, graph, mode, status, updated_at) VALUES "
+            "('run-old', 'g', 'mission', 'failed', 't')"
+        )
+        old.execute("ALTER TABLE runs DROP COLUMN forked_from")
+
+    store = SqliteRunStore(path=path)
+    try:
+        assert dict(store.get("run-old").forked_from) == {}
+    finally:
+        store.close()
+
+
+# --- fork 의 run space 상속 (#365) ----------------------------------------------
+
+
+def inherited_row(run_id: str = "run-1", alias: str = "scratch") -> InheritedSpace:
+    return InheritedSpace(run_id, f"origin.{alias}", "run-src", alias, f"run:run-src:{alias}")
+
+
+def test_create_stores_the_record_with_its_inherited_rows(store):
+    assert store.create(record(), inherited=[inherited_row()])
+
+    assert store.get("run-1") is not None
+    assert store.inherited("run-1") == (inherited_row(),)
+
+
+def test_a_create_that_loses_on_the_id_writes_no_rows(store):
+    store.create(record())
+
+    assert not store.create(record(), inherited=[inherited_row()])
+    assert store.inherited("run-1") == ()
+
+
+def test_upsert_leaves_the_inherited_rows_alone(store):
+    store.create(record(), inherited=[inherited_row()])
+
+    store.upsert(record(iteration=2))
+
+    assert store.inherited("run-1") == (inherited_row(),)
+
+
+def test_inheritors_finds_the_forks_of_a_space(store):
+    store.create(record("run-1"), inherited=[inherited_row("run-1")])
+    store.create(record("run-2"), inherited=[inherited_row("run-2"), inherited_row("run-2", "b")])
+    store.create(record("run-3"))
+
+    assert sorted(store.inheritors("run:run-src:scratch")) == ["run-1", "run-2"]
+    assert store.inheritors("run:run-src:b") == ("run-2",)
+    assert store.inheritors("run:other:scratch") == ()
+
+
+def test_a_read_only_store_over_a_database_without_the_table_inherits_nothing(tmp_path):
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path=path).close()
+    with sqlite3.connect(path) as old:
+        old.execute("DROP TABLE inherited_spaces")
+
+    store = SqliteRunStore(path=path, read_only=True)
+    try:
+        assert store.inherited("run-1") == ()
+        assert store.inheritors("run:run-src:scratch") == ()
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize(
+    ("read", "column"),
+    [
+        *[("inherited", c) for c in ("alias", "origin_run", "origin_alias", "space_id")],
+        # inheritors 는 run_id 만 읽는다
+        ("inheritors", "run_id"),
+    ],
+)
+def test_a_malformed_inherited_row_reads_as_permanent_stor_003(tmp_path, read, column):
+    store = SqliteRunStore(path=tmp_path / "runs.db")
+    try:
+        store.create(record(), inherited=[inherited_row()])
+        store._conn.execute(  # noqa: SLF001
+            f"UPDATE inherited_spaces SET {column} = ?",  # noqa: S608
+            (b"x",),
+        )
+
+        with pytest.raises(AaestroError) as caught:
+            if read == "inherited":
+                store.inherited("run-1")
+            else:
+                store.inheritors("run:run-src:scratch")
+    finally:
+        store.close()
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
+def test_a_failed_inherited_row_insert_rolls_back_the_record(tmp_path):
+    store = SqliteRunStore(path=tmp_path / "runs.db")
+    try:
+        # 같은 (run, alias) 두 행 — 두 번째 INSERT 가 기본 키로 실패한다
+        with pytest.raises(AaestroError) as caught:
+            store.create(record(), inherited=[inherited_row(), inherited_row()])
+
+        assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+        assert isinstance(caught.value.__cause__, sqlite3.IntegrityError)
+        assert store.get("run-1") is None
+        assert store.inherited("run-1") == ()
+    finally:
+        store.close()
+
+
+def test_another_process_sees_the_inherited_rows(tmp_path):
+    path = tmp_path / "runs.db"
+    writer = SqliteRunStore(path=path)
+    reader = SqliteRunStore(path=path, read_only=True)
+    try:
+        writer.create(record(), inherited=[inherited_row()])
+        assert reader.inheritors("run:run-src:scratch") == ("run-1",)
+    finally:
+        writer.close()
+        reader.close()
 
 
 # --- run 참여 스냅샷 (#608) -------------------------------------------------------
@@ -526,9 +681,21 @@ def _close_with_broken_connection(store: SqliteRunStore) -> None:
         lambda s: s.list(mode="mission"),
         lambda s: s.request_drain("run-1"),
         lambda s: s.liveness(),
+        lambda s: s.inherited("run-1"),
+        lambda s: s.inheritors("run:run-src:scratch"),
         _close_with_broken_connection,
     ],
-    ids=["upsert", "get", "list", "list-by-mode", "request_drain", "liveness", "close"],
+    ids=[
+        "upsert",
+        "get",
+        "list",
+        "list-by-mode",
+        "request_drain",
+        "liveness",
+        "inherited",
+        "inheritors",
+        "close",
+    ],
 )
 def test_sqlite_methods_convert_database_errors_to_stor_003(tmp_path, call):
     """모든 공개 메서드가 같은 boundary 변환을 한다 — 호출자는 sqlite 예외 타입을 몰라도 된다."""
@@ -586,6 +753,8 @@ _RUN_STORE_CALLS = {
     "list-by-mode": lambda s: s.list(mode="mission"),
     "request_drain": lambda s: s.request_drain("run-1"),
     "liveness": lambda s: s.liveness(),
+    "inherited": lambda s: s.inherited("run-1"),
+    "inheritors": lambda s: s.inheritors("run:run-src:scratch"),
 }
 
 
@@ -605,7 +774,7 @@ def test_sqlite_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
 
     path = tmp_path / "runs.db"
     store = SqliteRunStore(path=path)
-    drop_tables(path, ("runs",))
+    drop_tables(path, ("runs", "inherited_spaces"))
     try:
         check_broken_is_permanent(store, _RUN_STORE_CALLS)
     finally:
@@ -650,6 +819,10 @@ _MALFORMED_RUN_COLUMNS = [
     ("agents", "[1]"),
     ("agents", '[["w"]]'),
     ("agents", "5"),
+    ("forked_from", "[]"),
+    ("forked_from", '{"run_id": 1}'),
+    ("forked_from", "{x"),
+    ("forked_from", b"{}"),
 ]
 
 
@@ -683,6 +856,7 @@ def test_a_malformed_run_column_reads_as_permanent_stor_003(tmp_path, read, colu
         ("lease_until", 12.5),
         ("owner", ""),
         ("origin_iteration", -1),
+        ("forked_from", "{}"),
     ],
 )
 def test_boundary_run_rows_still_read(tmp_path, column, good):

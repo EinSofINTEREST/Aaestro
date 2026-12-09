@@ -37,9 +37,9 @@ class Interleaved(SqliteRunStore):
         self._interleave()
         return found
 
-    def create(self, record: RunRecord) -> bool:
+    def create(self, record: RunRecord, *, inherited: Any = ()) -> bool:
         self._interleave()
-        return super().create(record)
+        return super().create(record, inherited=inherited)
 
 
 def _create(path: str, start: Any, results: Any) -> None:

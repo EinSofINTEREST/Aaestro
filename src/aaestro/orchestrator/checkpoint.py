@@ -44,6 +44,26 @@ class CheckpointerKind(StrEnum):
 
 DEFAULT_CHECKPOINTER = CheckpointerKind.MEMORY
 
+_KIND_MARK = "_aaestro_checkpointer_kind"
+
+
+def mark_checkpointer_kind(checkpointer: BaseCheckpointSaver[Any], kind: CheckpointerKind) -> None:
+    """Record which configured backend a saver was opened for.
+
+    saver 가 어느 설정 백엔드로 열렸는지 남깁니다 — ``open_checkpointer`` 가 붙입니다.
+    """
+    setattr(checkpointer, _KIND_MARK, kind)
+
+
+def durable_checkpointer(checkpointer: BaseCheckpointSaver[Any] | None) -> bool:
+    """Whether checkpoints outlive the process — judged by the configured backend.
+
+    설정된 백엔드가 memory 가 아닌지로 판정합니다 (saver 타입이 아니라). 종류 표시가 없는
+    saver (``open_checkpointer`` 를 거치지 않고 붙인 것) 는 durable 로 보지 않습니다.
+    """
+    kind = getattr(checkpointer, _KIND_MARK, None)
+    return kind is not None and kind is not CheckpointerKind.MEMORY
+
 
 def _storage_error(code: ErrorCode, message: str, **details: Any) -> AaestroError:
     """Checkpoint 저장소 실패를 STORAGE 카테고리로 변환한다."""
@@ -93,7 +113,9 @@ async def open_checkpointer(
     if resolved is CheckpointerKind.MEMORY:
         from langgraph.checkpoint.memory import MemorySaver
 
-        yield MemorySaver()
+        memory = MemorySaver()
+        mark_checkpointer_kind(memory, resolved)
+        yield memory
         return
 
     if url is None:
@@ -128,6 +150,7 @@ async def open_checkpointer(
             saver = await stack.enter_async_context(Saver.from_conn_string(url))
             if resolved is CheckpointerKind.POSTGRES:
                 await saver.setup()
+            mark_checkpointer_kind(saver, resolved)
         except Exception as err:
             # 원인을 잇는다 (05 원인 보존) — 진단 가능성을 택했다. 드라이버 예외 문구에
             # 연결 문자열 조각이 실릴 수 있다는 위험은 감수한다

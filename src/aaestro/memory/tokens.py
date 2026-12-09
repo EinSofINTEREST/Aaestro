@@ -12,7 +12,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.memory.service import build_token
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Mapping, Sequence
 
     from aaestro.core.manifest import AgentManifest, GroupManifest, MemorySpec
     from aaestro.memory.service import AccessToken
@@ -25,6 +25,7 @@ def issue_token(
     global_spaces: MemorySpec | None = None,
     run_id: str | None = None,
     run_spaces: MemorySpec | None = None,
+    inherited: Mapping[str, tuple[str, str]] | None = None,
 ) -> AccessToken:
     """Assemble an access token from the declarations that apply to an agent.
 
@@ -36,6 +37,8 @@ def issue_token(
         global_spaces: Spaces declared in ``groups/global.yaml``.
         run_id: The graph run this task belongs to; None for direct requests.
         run_spaces: Spaces declared by the graph config.
+        inherited: Run spaces a forked run reads — 노출 별칭 → (원본 run, 원본 별칭) (#365).
+            run 이 있을 때만 담긴다.
 
     Returns:
         The access token — 선언되지 않은 space 는 담기지 않습니다.
@@ -74,6 +77,7 @@ def issue_token(
         run_spaces=run_declared,
         # run space 를 선언하지 않은 그래프의 태스크도 자기 run 을 안다 — 기억의 출처가 그것이다
         run_id=run_id,
+        inherited_spaces=inherited if run_id is not None else None,
     )
 
 

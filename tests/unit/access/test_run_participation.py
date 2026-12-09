@@ -21,7 +21,7 @@ from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.run import RunManager, RunStatus
-from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
+from aaestro.orchestrator.runstore import InheritedSpace, InMemoryRunStore, RunRecord
 from tests.fixtures.access import access_workspace
 from tests.fixtures.topologies import make_mission
 
@@ -188,6 +188,91 @@ def test_the_snapshot_is_the_graph_at_run_start(registry, manager, runs):
 
     assert runs.get(run_id).memory_spaces == {"scratch": SCRATCH["ref"]}
     assert decide(registry, NODE, f"run:{run_id}:scratch", Mode.RW) is Outcome.ALLOW
+
+
+# --- fork 가 이어받은 run space (#365) ------------------------------------------
+
+SOURCE_SPACE = "run:src:scratch"
+
+
+def record_of(run_id: str, *agents: str, status: str = "running", spaces=None) -> RunRecord:
+    return RunRecord(
+        run_id=run_id,
+        graph="research-pipeline",
+        mode="mission",
+        status=status,
+        memory_spaces={"scratch": SCRATCH["ref"]} if spaces is None else spaces,
+        agents=agents,
+    )
+
+
+def fork(runs: InMemoryRunStore, *agents: str, run_id: str = "fork-1") -> str:
+    """원본 ``src`` 의 ``scratch`` 를 ``origin.scratch`` 로 이어받은 fork 기록."""
+    runs.create(
+        record_of(run_id, *agents, spaces={}),
+        inherited=[InheritedSpace(run_id, "origin.scratch", "src", "scratch", SOURCE_SPACE)],
+    )
+    return run_id
+
+
+def test_a_fork_node_reads_the_inherited_source_space(registry, runs):
+    runs.create(record_of("src", OUTSIDER, status="completed"))
+    fork(runs, NODE)
+
+    assert decide(registry, NODE, SOURCE_SPACE, Mode.RO) is Outcome.ALLOW
+
+
+def test_a_fork_node_cannot_write_a_live_source_space(registry, runs):
+    """원본이 진행 중이어도 fork 쪽 노드에게는 읽기만 — 표 경로는 rw 를 열지 않는다."""
+    runs.create(record_of("src", OUTSIDER))
+    fork(runs, NODE)
+
+    assert decide(registry, NODE, SOURCE_SPACE, Mode.RW) is Outcome.DENY
+
+
+def test_an_agent_that_is_not_a_fork_node_does_not_inherit(registry, runs):
+    runs.create(record_of("src", OUTSIDER, status="completed"))
+    fork(runs, "writer")
+
+    assert decide(registry, NODE, SOURCE_SPACE, Mode.RO) is Outcome.DENY
+
+
+def test_revoking_the_source_space_also_cuts_the_inherited_read(registry, runs):
+    # revoke 는 카탈로그에 있는 에이전트만 받는다 — fixture 의 loner 가 fork 노드다
+    runs.create(record_of("src", "worker", status="completed"))
+    fork(runs, OUTSIDER)
+    assert decide(registry, OUTSIDER, SOURCE_SPACE, Mode.RO) is Outcome.ALLOW
+
+    registry.revoke(OUTSIDER, ResourceKind.MEMORY, SOURCE_SPACE, reason="incident")
+
+    assert decide(registry, OUTSIDER, SOURCE_SPACE, Mode.RO) is Outcome.DENY
+
+
+def test_the_inherited_read_needs_no_source_record(registry, runs):
+    """판정은 표만 읽는다 — 원본 기록이 없어도 (지워졌어도) 행이 근거다."""
+    fork(runs, NODE)
+
+    assert decide(registry, NODE, SOURCE_SPACE, Mode.RO) is Outcome.ALLOW
+
+
+def test_run_participation_carries_the_inherited_rows_to_nodes_only(registry, runs):
+    fork(runs, NODE)
+    node = registry.issue_identity(NODE, "dep-1", graph="research-pipeline")
+    outsider = registry.issue_identity(OUTSIDER, "dep-1", graph="research-pipeline")
+
+    view = registry.run_participation(node, "fork-1")
+    other = registry.run_participation(outsider, "fork-1")
+
+    assert view.node and view.inherited == {"origin.scratch": ("src", "scratch")}
+    assert not other.node and other.inherited == {}
+
+
+def test_creating_a_fork_record_moves_the_version(registry, runs, clock):
+    before = settle(registry, clock)
+
+    fork(runs, NODE)
+
+    assert settle(registry, clock) > before
 
 
 # --- 캐시 무효화 ---------------------------------------------------------------

@@ -14,6 +14,7 @@ Memory Service 의 입구. 두 가지가 있다:
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Protocol
@@ -26,6 +27,7 @@ from aaestro.access.model import MAX_CREDENTIAL_CHARS, Mode, ResourceKind, targe
 from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import (
+    MEMORY_ALIAS_CHARS,
     RESERVED_GLOBAL_GROUP,
     MemoryMode,
     MemorySpaceRef,
@@ -40,6 +42,8 @@ if TYPE_CHECKING:
     from aaestro.memory.http import TokenRegistry
 
 log = structlog.get_logger(__name__)
+
+_ALIAS = re.compile(MEMORY_ALIAS_CHARS)
 
 
 def unauthorized(reason: str) -> AaestroError:
@@ -104,6 +108,7 @@ class RegistryGate:
             # 모르는 신원, 폐기된 신원, 판정 불가 모두 — 무엇이 없는지 알려주지 않는다
             raise unauthorized("memory token is not recognised")
         run_spaces: MemorySpec | None = None
+        inherited: dict[str, tuple[str, str]] = {}
         if run_id is not None and run_id.startswith(DIRECT_RUN_PREFIX):
             # direct 태스크에는 run 이 없다 — 조회하지 않는다 (run 캐시가 태스크마다 자라지 않게)
             run_id = None
@@ -111,18 +116,20 @@ class RegistryGate:
             # 후보는 레지스트리의 run 스냅샷이다 (#468 결정 a) — 노드가 아니면 (direct- ·
             # 모르는 run · 다른 그래프의 신원 포함) run 도 후보도 없다. 출처의 run 도 이 답이
             # 정한다 (09 Entry Rules 4)
-            node, spaces, _ = await self.client.run_participation(presented, run_id)
+            node, spaces, found, _ = await self.client.run_participation(presented, run_id)
             if node:
                 run_spaces = _run_spec(agent, spaces)
+                inherited = _inherited(agent, found)
             else:
                 run_id = None
         # space 별 판정이 없는 접근 (미선언 별칭) 의 출처는 신원 확인의 출처다
-        return replace(self._declared(agent, run_id, run_spaces), decision_source=source.value)
+        return replace(
+            self._declared(agent, run_id, run_spaces, inherited), decision_source=source.value
+        )
 
     async def narrow(
         self, presented: str, token: AccessToken, aliases: Sequence[str], *, write: bool
     ) -> AccessToken:
-        mode = Mode.RW if write else Mode.RO
         allowed: list[MemorySpace] = []
         refusals: list[tuple[str, str]] = []
         for alias in dict.fromkeys(aliases):
@@ -132,6 +139,10 @@ class RegistryGate:
                 space = None
             if space is None:
                 continue  # 미선언 — 서비스가 MEM_001 로 거부하고 감사 로그를 남긴다
+            # 이어받은 space 는 쓰기 요청이어도 읽기로 묻고 읽기로 담는다 (#365) — 판정이 rw 여도
+            # (원본 run 의 노드이기도 한 신원) fork 가 원본에 쓰지 못하게. 쓰기는 서비스가 MEM_001
+            writing = write and not space.inherited
+            mode = Mode.RW if writing else Mode.RO
             verdict = await self.client.decide(presented, ResourceKind.MEMORY, space.space_id, mode)
             _log_decision(token.agent, space, verdict.allowed, verdict.source, mode)
             if not verdict.allowed:
@@ -142,15 +153,19 @@ class RegistryGate:
             allowed.append(
                 replace(
                     space,
-                    mode=MemoryMode.RW if write else MemoryMode.RO,
-                    writers=(token.agent,) if write else (),
+                    mode=MemoryMode.RW if writing else MemoryMode.RO,
+                    writers=(token.agent,) if writing else (),
                     decision_source=verdict.source.value,
                 )
             )
         return replace(token, spaces=tuple(allowed), refusals=tuple(refusals))
 
     def _declared(
-        self, agent: str, run_id: str | None = None, run_spaces: MemorySpec | None = None
+        self,
+        agent: str,
+        run_id: str | None = None,
+        run_spaces: MemorySpec | None = None,
+        inherited: Mapping[str, tuple[str, str]] | None = None,
     ) -> AccessToken:
         try:
             manifest = self.catalog.agent(agent)
@@ -164,6 +179,7 @@ class RegistryGate:
             global_spaces=global_group.spec.memory if global_group else None,
             run_id=run_id,
             run_spaces=run_spaces,
+            inherited=inherited,
         )
 
 
@@ -187,6 +203,30 @@ def _run_spec(agent: str, spaces: Mapping[str, str]) -> MemorySpec:
             skipped=len(spaces) - len(kept),
         )
     return MemorySpec(spaces=tuple(kept))
+
+
+def _inherited(agent: str, found: Mapping[str, tuple[str, str]]) -> dict[str, tuple[str, str]]:
+    """레지스트리 답의 상속 space — 별칭 · 원본이 space id 로 읽히지 않는 행은 뺀다 (#365).
+
+    거부 쪽으로 닫는다: 뺀 별칭은 미선언과 같이 ``MEM_001`` 이다. 답의 값은 로그에 싣지 않는다.
+    """
+    kept = {
+        alias: (origin_run, origin_alias)
+        for alias, (origin_run, origin_alias) in found.items()
+        if _ALIAS.fullmatch(alias)
+        and target_is_valid(alias)
+        and _ALIAS.fullmatch(origin_alias)
+        and target_is_valid(f"run:{origin_run}:{origin_alias}")
+    }
+    if len(kept) < len(found):
+        log.warning(
+            "inherited run spaces from the registry are malformed, leaving them out",
+            agent=agent,
+            resource=ResourceKind.MEMORY.value,
+            target="run",
+            skipped=len(found) - len(kept),
+        )
+    return kept
 
 
 def _addressed_by_id(alias: str) -> MemorySpace | None:

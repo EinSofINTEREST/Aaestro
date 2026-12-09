@@ -283,11 +283,22 @@ def mount_access(
         except AaestroError as err:
             if err.code != ErrorCode.ACC_001:
                 raise
-            return {"agent": None, "node": False, "spaces": {}, "version": registry.version()}
+            return {
+                "agent": None,
+                "node": False,
+                "spaces": {},
+                "inherited": {},
+                "version": registry.version(),
+            }
         return {
             "agent": view.agent,
             "node": view.node,
             "spaces": view.spaces,
+            # fork 가 이어받은 run space — 노출 별칭 → 원본 (#365)
+            "inherited": {
+                alias: {"run_id": origin_run, "alias": origin_alias}
+                for alias, (origin_run, origin_alias) in view.inherited.items()
+            },
             "version": view.version,
         }
 

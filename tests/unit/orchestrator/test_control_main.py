@@ -20,6 +20,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator import __main__ as entrypoint
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import SqliteRunStore
+from aaestro.runtime.secret_source import EnvSecretSource
 
 
 def write_config(directory, orchestrator: dict) -> None:
@@ -308,6 +309,45 @@ def test_deployments_ask_the_builder_before_starting_custom_agents(tmp_path, mon
     entrypoint.main()
 
     assert isinstance(deployments.images, ImageBuilder)
+
+
+def test_validation_and_launch_share_one_secret_source(tmp_path, monkeypatch):
+    """#893 — 검증 (Author) 과 기동 (DeploymentManager) 이 같은 원천 객체를 본다."""
+    write_config(
+        tmp_path,
+        {
+            "run_store": str(tmp_path / "runs.db"),
+            "deployment_store": str(tmp_path / "deployments.db"),
+            "control_port": 18999,
+        },
+    )
+    monkeypatch.setenv("AAESTRO_ENV", "local")
+    monkeypatch.setenv("AAESTRO_CONFIG_DIR", str(tmp_path))
+    monkeypatch.setattr(entrypoint, "_setup_observability", lambda: None)
+
+    class Deployments:
+        author = None
+        images = None
+        launcher = None
+        secrets = None
+
+        def in_use(self, kind: str, name: str) -> bool:
+            return False
+
+    deployments = Deployments()
+
+    def manager(*_args, secrets, **_kwargs):
+        deployments.secrets = secrets
+        return deployments
+
+    monkeypatch.setattr(entrypoint, "_deployment_manager", manager)
+    monkeypatch.setattr(entrypoint, "_run_service", lambda *a, **k: None)
+    monkeypatch.setattr(entrypoint.uvicorn, "run", lambda app, **_kwargs: None)
+
+    entrypoint.main()
+
+    assert deployments.secrets is not None
+    assert deployments.author.secrets is deployments.secrets
 
 
 async def test_the_served_app_drives_runs_when_deployments_are_configured(tmp_path, monkeypatch):
@@ -649,7 +689,11 @@ def test_the_startup_grace_and_ready_timeout_reach_the_runtime(tmp_path, monkeyp
     )
 
     deployments = entrypoint._deployment_manager(  # noqa: SLF001 — 조립 함수를 직접 본다
-        config, Catalog.under(tmp_path), store_root=tmp_path, orchestrator=orchestrator
+        config,
+        Catalog.under(tmp_path),
+        store_root=tmp_path,
+        orchestrator=orchestrator,
+        secrets=EnvSecretSource({}),
     )
 
     assert deployments.ready_timeout_s == 180
@@ -866,7 +910,11 @@ def test_the_deployment_managers_own_author_gets_the_proxy_providers(tmp_path, m
     orchestrator = OrchestratorConfig(deployment_store=str(tmp_path / "deployments.db"))
 
     manager = entrypoint._deployment_manager(  # noqa: SLF001
-        config, Catalog.under(tmp_path), store_root=tmp_path, orchestrator=orchestrator
+        config,
+        Catalog.under(tmp_path),
+        store_root=tmp_path,
+        orchestrator=orchestrator,
+        secrets=EnvSecretSource({}),
     )
 
     assert manager.author.providers == frozenset({"anthropic", "openai-compat"})
@@ -884,7 +932,11 @@ def _deployments_with_host_limits(tmp_path, monkeypatch, limits):
     config = AaestroConfig.model_validate({"runtime": {"host_limits": limits} if limits else {}})
     orchestrator = OrchestratorConfig(deployment_store=str(tmp_path / "deployments.db"))
     manager = entrypoint._deployment_manager(  # noqa: SLF001 — 조립 함수를 직접 본다
-        config, Catalog.under(REPO_ROOT), store_root=tmp_path, orchestrator=orchestrator
+        config,
+        Catalog.under(REPO_ROOT),
+        store_root=tmp_path,
+        orchestrator=orchestrator,
+        secrets=EnvSecretSource({}),
     )
     return config, manager
 
@@ -970,7 +1022,11 @@ def test_decision_providers_reach_both_authors(tmp_path, monkeypatch):
     config = AaestroConfig.model_validate({"decision": {"providers": providers}})
     orchestrator = OrchestratorConfig(deployment_store=str(tmp_path / "deployments.db"))
     manager = entrypoint._deployment_manager(  # noqa: SLF001
-        config, Catalog.under(REPO_ROOT), store_root=tmp_path, orchestrator=orchestrator
+        config,
+        Catalog.under(REPO_ROOT),
+        store_root=tmp_path,
+        orchestrator=orchestrator,
+        secrets=EnvSecretSource({}),
     )
     assert manager.author.decision_providers == {"jev": frozenset({"en"})}
 
