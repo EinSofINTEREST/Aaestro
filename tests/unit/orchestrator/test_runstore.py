@@ -172,6 +172,51 @@ def test_the_sqlite_store_opens_a_database_from_before_model_overrides(tmp_path)
         store.close()
 
 
+# --- fork 출처 (#365) ------------------------------------------------------------
+
+FORKED = {"run_id": "run-src", "checkpoint": "ckpt-1"}
+
+
+def test_the_fork_origin_round_trips(store):
+    assert store.create(record(forked_from=FORKED))
+
+    assert dict(store.get("run-1").forked_from) == FORKED
+    assert [dict(found.forked_from) for found in store.list()] == [FORKED]
+
+
+def test_the_fork_origin_is_fixed_at_the_first_record(store):
+    store.create(record(forked_from=FORKED))
+
+    # 구동 중의 진행 기록은 출처를 싣지 않는다 — 지우거나 바꾸지 않아야 한다
+    store.upsert(record(iteration=3))
+    store.upsert(record(forked_from={"run_id": "other", "checkpoint": "x"}))
+
+    assert dict(store.get("run-1").forked_from) == FORKED
+
+
+def test_a_run_that_was_not_forked_has_no_origin(store):
+    store.upsert(record())
+
+    assert dict(store.get("run-1").forked_from) == {}
+
+
+def test_the_sqlite_store_opens_a_database_from_before_forks(tmp_path):
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path=path).close()
+    with sqlite3.connect(path) as old:
+        old.execute(
+            "INSERT INTO runs (run_id, graph, mode, status, updated_at) VALUES "
+            "('run-old', 'g', 'mission', 'failed', 't')"
+        )
+        old.execute("ALTER TABLE runs DROP COLUMN forked_from")
+
+    store = SqliteRunStore(path=path)
+    try:
+        assert dict(store.get("run-old").forked_from) == {}
+    finally:
+        store.close()
+
+
 # --- run 참여 스냅샷 (#608) -------------------------------------------------------
 
 
@@ -650,6 +695,10 @@ _MALFORMED_RUN_COLUMNS = [
     ("agents", "[1]"),
     ("agents", '[["w"]]'),
     ("agents", "5"),
+    ("forked_from", "[]"),
+    ("forked_from", '{"run_id": 1}'),
+    ("forked_from", "{x"),
+    ("forked_from", b"{}"),
 ]
 
 
@@ -683,6 +732,7 @@ def test_a_malformed_run_column_reads_as_permanent_stor_003(tmp_path, read, colu
         ("lease_until", 12.5),
         ("owner", ""),
         ("origin_iteration", -1),
+        ("forked_from", "{}"),
     ],
 )
 def test_boundary_run_rows_still_read(tmp_path, column, good):

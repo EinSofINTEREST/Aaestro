@@ -49,7 +49,8 @@ CREATE TABLE IF NOT EXISTS runs (
     origin_iteration INTEGER NOT NULL DEFAULT -1,
     origin_attempt INTEGER NOT NULL DEFAULT 0,
     nonce          TEXT NOT NULL DEFAULT '',
-    deployment_id  TEXT NOT NULL DEFAULT ''
+    deployment_id  TEXT NOT NULL DEFAULT '',
+    forked_from    TEXT NOT NULL DEFAULT '{}'
 );
 """
 
@@ -70,6 +71,8 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     "nonce": ("TEXT NOT NULL DEFAULT ''", ""),
     # 배포가 run 을 묶지 않던 시절의 run — 재개가 그 그래프의 유일한 READY 배포로 채운다 (#476)
     "deployment_id": ("TEXT NOT NULL DEFAULT ''", ""),
+    # fork 가 없던 시절의 run 은 분기된 run 이 아니다 (#365)
+    "forked_from": ("TEXT NOT NULL DEFAULT '{}'", "{}"),
 }
 """첫 스키마 이후 더해진 컬럼 — 이름 → (선언, 그 기본값). `_migrate` 가 옛 DB 에 선언을 채우고,
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
@@ -151,11 +154,16 @@ class RunRecord:
     deployment_id: str = ""
     """run 의 노드 태스크가 가는 배포 (#476) — 같은 그래프를 여러 배포가 띄워도 run 은 자기 배포의
     레플리카로만 간다. ``nonce`` 와 같이 빈 값 (옛 기록) 만 채우고 그 뒤로는 바뀌지 않는다."""
+    forked_from: Mapping[str, str] = field(default_factory=dict)
+    """이 run 이 분기된 곳 — ``{"run_id", "checkpoint"}`` (#365), 분기된 run 이 아니면 빈 값.
+
+    ``memory_spaces`` 와 같이 처음 기록에서만 정해지고 그 뒤의 갱신은 바꾸지 않는다."""
 
     def __post_init__(self) -> None:
         # 스냅샷은 권한 판정의 근거다 — 넘겨준 dict 나 읽어 간 값을 바꿔 run space 가 늘면 안 된다
         object.__setattr__(self, "memory_spaces", MappingProxyType(dict(self.memory_spaces)))
         object.__setattr__(self, "agents", tuple(self.agents))
+        object.__setattr__(self, "forked_from", MappingProxyType(dict(self.forked_from)))
 
     def orphaned(self, now: float) -> bool:
         """소유자가 죽은 run 인가 — ``running`` 인데 임대가 ``now`` 에 만료됐다 (#662).
@@ -297,6 +305,7 @@ class InMemoryRunStore:
                 "model_overrides": overrides,
                 "memory_spaces": snapshot.memory_spaces,
                 "agents": snapshot.agents,
+                "forked_from": snapshot.forked_from,
                 "transitions": transitions,
                 # 소유자 없는 기록만 처음 온 소유자가 넘겨받는다 — 그 뒤는 claim · reopen 만
                 "owner": owner,
@@ -439,8 +448,8 @@ class SqliteRunStore:
                                   failure_streak, drain, updated_at, model_overrides,
                                   memory_spaces, agents, transitions, owner, lease_until,
                                   epoch, origin_iteration, origin_attempt, nonce,
-                                  deployment_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                                  deployment_id, forked_from)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     -- 오른쪽은 갱신 전 행을 읽는다 — status 가 바뀐 갱신만 센다
                     transitions = runs.transitions + (runs.status <> excluded.status),
@@ -462,7 +471,7 @@ class SqliteRunStore:
                     -- resume 이 다른 모델로 이어진다
                     model_overrides = CASE WHEN excluded.model_overrides = '{}'
                         THEN runs.model_overrides ELSE excluded.model_overrides END,
-                    -- memory_spaces · agents 는 갱신하지 않는다 — run 시작 때의 스냅샷이다.
+                    -- memory_spaces · agents · forked_from 은 갱신하지 않는다 — 시작 스냅샷이다.
                     -- owner · lease_until 은 소유자 없는 기록만 넘겨받는다 (그 뒤는 claim · renew)
                     owner = CASE WHEN runs.owner = ''
                         THEN excluded.owner ELSE runs.owner END,
@@ -492,8 +501,8 @@ class SqliteRunStore:
                                   failure_streak, drain, updated_at, model_overrides,
                                   memory_spaces, agents, transitions, owner, lease_until,
                                   epoch, origin_iteration, origin_attempt, nonce,
-                                  deployment_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                                  deployment_id, forked_from)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO NOTHING
                 """,
                     _row(record),
@@ -649,6 +658,7 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
         record.origin_attempt,
         record.nonce,
         record.deployment_id,
+        json.dumps(dict(record.forked_from)),
     )
 
 
@@ -683,6 +693,10 @@ def _record(row: sqlite3.Row) -> RunRecord:
     agents = _expect(json.loads(_expect(column("agents"), str)), list)
     for name in agents:
         _expect(name, str)
+    forked_from = _expect(json.loads(_expect(column("forked_from"), str)), dict)
+    for key, value in forked_from.items():
+        _expect(key, str)
+        _expect(value, str)
     return RunRecord(
         run_id=_expect(row["run_id"], str),
         graph=_expect(row["graph"], str),
@@ -703,6 +717,7 @@ def _record(row: sqlite3.Row) -> RunRecord:
         origin_attempt=_expect(column("origin_attempt"), int),
         nonce=_expect(column("nonce"), str),
         deployment_id=_expect(column("deployment_id"), str),
+        forked_from=forked_from,
     )
 
 
