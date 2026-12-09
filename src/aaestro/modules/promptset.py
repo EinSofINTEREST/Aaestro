@@ -22,6 +22,7 @@ from pydantic import (
     model_validator,
 )
 
+from aaestro.core.agent import is_delivered_value
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -120,6 +121,9 @@ class VariableSpec(BaseModel):
 
     def check(self, value: Any) -> bool:
         """값이 선언된 타입에 맞는지 확인한다."""
+        # 전달 예산의 치환 객체는 선언 타입과 무관하게 받는다 — 값이 갈아 끼워진 것이다
+        if is_delivered_value(value):
+            return True
         expected = _TYPE_CHECKS[self.type]
         if self.type == "integer" and isinstance(value, bool):
             return False

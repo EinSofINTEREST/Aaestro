@@ -192,6 +192,34 @@ def extract_input(
     return extracted
 
 
+def check_input_budget(node: NodeSpec, values: Mapping[str, Any]) -> None:
+    """Fail the node when ``overflow: fail`` and its input exceeds the budget.
+
+    ``overflow: fail`` 예산을 넘긴 입력이면 runtime 을 부르기 전에 ``VAL_002`` 로 거절한다.
+    값은 details 에 싣지 않는다 — 이름과 수치만.
+    """
+    budget = node.input_budget
+    if budget is None or budget.overflow != "fail":
+        return
+    # 오케스트레이터 계층이 memory 를 모듈 수준에서 끌어오지 않게 lazy import
+    from aaestro.memory.recall import estimate_tokens
+
+    total = sum(estimate_tokens(v) for v in values.values())
+    if total > budget.tokens:
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="delivered values exceed the declared budget",
+            retryable=False,
+            details={
+                "kind": "budget",
+                "fields": sorted(values),
+                "tokens": total,
+                "limit": budget.tokens,
+            },
+        )
+
+
 def _read_path(
     state: dict[str, Any],
     path: str,

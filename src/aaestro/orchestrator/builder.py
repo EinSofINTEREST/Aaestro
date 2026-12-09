@@ -50,7 +50,12 @@ from aaestro.core.topology import (
     reentry_targets,
     resolve_condition,
 )
-from aaestro.orchestrator.state import extract_input, merge_output, resolve_graph_state
+from aaestro.orchestrator.state import (
+    check_input_budget,
+    extract_input,
+    merge_output,
+    resolve_graph_state,
+)
 from aaestro.orchestrator.telemetry import OrchestratorTelemetry
 from aaestro.resilience import retrying
 
@@ -514,11 +519,13 @@ class GraphBuilder:
             if scope is None
             else node_task_id(run_id, str(scope), node.id, passes)
         )
+        task_input = extract_input(node, state, schema=self._schema)
+        check_input_budget(node, task_input)
         return TaskRequest(
             task_id=task_id,
             run_id=run_id,
             node_id=node.id,
-            input=extract_input(node, state, schema=self._schema),
+            input=task_input,
             config=TaskConfig(
                 timeout_s=node.timeout_s or self._node_timeout_s,
                 # 결정 노드는 LLM 을 부르지 않는다 — provider 는 에이전트의 spec.decision

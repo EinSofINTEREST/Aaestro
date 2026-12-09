@@ -14,6 +14,7 @@ from aaestro.core.topology import (
     GraphMode,
     GraphTopology,
     IdlePolicy,
+    NodeSpec,
     resolve_import_ref,
     validate_topology,
 )
@@ -920,3 +921,58 @@ def test_validate_topology_decision_output_to_an_unknown_state_field_raises_grap
         "node_id": "screen",
         "details_key": "ghost",
     }
+
+
+# --- 전달 예산 (#372) ------------------------------------------------------------------
+
+
+def test_budget_declarations_are_parsed_onto_node_and_connection():
+    topology = make_mission(
+        nodes=[
+            {
+                "id": "planner",
+                "agent": "agents/planner@0.1.0",
+                "input_budget": {"tokens": 6000, "overflow": "fail"},
+            },
+            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+        ],
+        connections=[
+            {
+                "caller": "planner",
+                "callee": "researcher",
+                "response_budget": {"tokens": 4000, "overflow": "truncate"},
+            }
+        ],
+    )
+
+    node, other = topology.spec.nodes
+    assert node.input_budget.tokens == 6000
+    assert node.input_budget.overflow == "fail"
+    assert other.input_budget is None
+    assert topology.spec.connections[0].response_budget.overflow == "truncate"
+
+
+def test_budget_omitted_leaves_serialization_unchanged():
+    topology = make_mission()
+
+    dumped = topology.model_dump(exclude_none=True)
+
+    assert all("input_budget" not in n for n in dumped["spec"]["nodes"])
+
+
+@pytest.mark.parametrize(
+    "node",
+    [
+        {
+            "id": "screen",
+            "agent": "agents/planner@0.1.0",
+            "decision": {"question": "triage.needs_research", "state": {"plan": "state.plan"}},
+            "output_map": {"plan": "decision.band"},
+            "input_budget": {"tokens": 10},
+        },
+        {"id": "sub", "graph": "graphs/sub@1.0.0", "input_budget": {"tokens": 10}},
+    ],
+)
+def test_node_spec_input_budget_on_decision_or_subgraph_node_is_rejected(node):
+    with pytest.raises(ValidationError):
+        NodeSpec.model_validate(node)

@@ -485,3 +485,26 @@ def test_read_capped_stops_one_character_past_the_limit(tmp_path):
     path.write_text("a" * (MAX_TEMPLATE_BYTES * 2), encoding="utf-8")
 
     assert len(_read_capped(path)) == MAX_TEMPLATE_BYTES + 1
+
+
+@pytest.mark.parametrize("variable", ["query", "depth"])
+@pytest.mark.parametrize(
+    "delivered",
+    [
+        {"summary": "s", "artifact_ref": "artifact://x", "tokens": 9},
+        {"summary": "s", "tokens": 9},
+    ],
+)
+def test_render_delivered_value_passes_type_check_for_any_declared_type(
+    promptset, variable, delivered
+):
+    kwargs = {"query": "q", variable: delivered}
+
+    promptset.render("research", **kwargs)  # MOD_004 가 나지 않아야 한다
+
+
+def test_render_dict_with_other_keys_still_fails_type_check(promptset):
+    with pytest.raises(AaestroError) as exc_info:
+        promptset.render("research", query={"summary": "s", "tokens": 9, "x": 1})
+
+    assert exc_info.value.code == "MOD_004"

@@ -11,9 +11,9 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, runtime_checkable
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import IdentifierProblem, identifier_problem
@@ -29,6 +29,34 @@ DIRECT_RUN_PREFIX = "direct-"
 DEFAULT_MAX_TURNS = 20
 DEFAULT_TOOL_TIMEOUT_S = 60.0
 DEFAULT_A2A_DEPTH_LIMIT = 3
+DELIVERED_KEYS: Final = frozenset({"summary", "artifact_ref", "tokens"})
+"""``overflow: reference`` 가 넘치는 값을 갈아 끼운 치환 객체의 키 집합."""
+TRUNCATED_KEYS: Final = frozenset({"summary", "tokens"})
+"""``overflow: truncate`` 가 낸 치환 객체의 키 집합 — 원문 참조가 없다."""
+
+
+class DeliveryBudget(BaseModel):
+    """Token budget for values delivered across a node input or an A2A response.
+
+    노드 입력 또는 A2A 응답의 전달 예산. 넘칠 때의 동작을 ``overflow`` 가 정한다.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tokens: StrictInt = Field(gt=0)
+    overflow: Literal["reference", "truncate", "fail"] = "reference"
+
+
+def is_delivered_value(value: object) -> bool:
+    """Whether ``value`` is a delivery-budget substitute object.
+
+    예산이 갈아 끼운 치환 객체인지 — 키 집합이 정확히 맞을 때만 참이다.
+    """
+    return isinstance(value, dict) and (
+        value.keys() == DELIVERED_KEYS or value.keys() == TRUNCATED_KEYS
+    )
+
+
 CONTROL_OVERHEAD_S = 5.0
 """태스크 timeout 위에 호출자가 더 기다리는 여유 — Control API 왕복과 결과 직렬화 몫.
 

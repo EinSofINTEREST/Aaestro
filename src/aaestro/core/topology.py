@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Annotated, Any, Literal, Protocol
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from aaestro.core.agent import DeliveryBudget
 from aaestro.core.compaction import CompactionPolicy
 from aaestro.core.conditions import Predicate, is_import_ref, parse_condition
 from aaestro.core.errors import (
@@ -121,6 +122,8 @@ class NodeSpec(BaseModel):
     """이 노드에서만 에이전트 manifest 의 ``spec.model`` 을 덮는 부분 선언."""
     decision: NodeDecision | None = None
     """있으면 LLM 루프 대신 결정 한 번으로 답한다 — ``agent`` 의 ``spec.decision`` 이 답한다."""
+    input_budget: DeliveryBudget | None = None
+    """있으면 이 노드로 전달되는 입력의 토큰 예산 — 생략하면 제한 없음."""
 
     @field_validator("retry")
     @classmethod
@@ -156,6 +159,8 @@ class NodeSpec(BaseModel):
         if self.graph is not None and self.model is not None:
             # 서브그래프 노드에는 모델을 고를 에이전트가 없다 — 적어도 아무 효과가 없다
             raise ValueError("subgraph node must not declare 'model'")
+        if self.input_budget is not None and (self.graph is not None or self.decision is not None):
+            raise ValueError("subgraph or decision node must not declare 'input_budget'")
         if self.decision is not None:
             if self.graph is not None:
                 raise ValueError("subgraph node must not declare 'decision'")
@@ -222,6 +227,8 @@ class ConnectionSpec(BaseModel):
 
     caller: str
     callee: str
+    response_budget: DeliveryBudget | None = None
+    """있으면 callee 의 응답이 caller 에 전달될 때의 토큰 예산 — 생략하면 제한 없음."""
 
     @model_validator(mode="after")
     def _reject_self_call(self) -> ConnectionSpec:
