@@ -225,6 +225,34 @@ class ControlClient:
         result: dict[str, Any] = self._request("POST", f"/v1/runs/{run_id}/resume")
         return result
 
+    def checkpoints(self, run_id: str, *, iteration: int | None = None) -> Sequence[dict[str, Any]]:
+        """run 의 노드 경계 checkpoint — 최신순 (#365). service 는 iteration 하나를 고를 수 있다."""
+        query = "" if iteration is None else f"?iteration={iteration}"
+        listed: list[dict[str, Any]] = self._request("GET", f"/v1/runs/{run_id}/checkpoints{query}")
+        return listed
+
+    def fork(
+        self,
+        run_id: str,
+        checkpoint: str,
+        *,
+        state_patch: dict[str, Any] | None = None,
+        new_run_id: str | None = None,
+        inherit_run_memory: bool = False,
+    ) -> dict[str, Any]:
+        """checkpoint 에서 state 를 고쳐 새 run 으로 돌린다 (#365). 즉시 돌아온다."""
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/runs/{run_id}/fork",
+            body={
+                "checkpoint": checkpoint,
+                "state_patch": state_patch or {},
+                "run_id": new_run_id,
+                "inherit_run_memory": inherit_run_memory,
+            },
+        )
+        return result
+
     def steer(
         self, run_id: str, text: str, *, node: str | None = None, by: str | None = None
     ) -> dict[str, Any]:

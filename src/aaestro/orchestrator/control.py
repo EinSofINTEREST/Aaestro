@@ -13,12 +13,13 @@ from __future__ import annotations
 
 import hmac
 import inspect
+import json
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
 
 import structlog
-from fastapi import APIRouter, Body, FastAPI, HTTPException, Request, status
+from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, status
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, RedirectResponse, Response, StreamingResponse
@@ -62,6 +63,7 @@ from aaestro.ui import UI_ROOT
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 
+    from langgraph.types import StateSnapshot
     from starlette.types import Receive, Scope, Send
 
     from aaestro.access.registry import AccessRegistry
@@ -184,6 +186,8 @@ class RunView(BaseModel):
     updated_at: str
     deployment_id: str | None = None
     """이 run 을 띄운 배포 — 옛 기록은 None."""
+    forked_from: dict[str, str] | None = None
+    """분기된 run 이면 원본 ``{"run_id", "checkpoint"}`` (#365) — 아니면 None."""
 
 
 def view_of(record: RunRecord) -> RunView:
@@ -198,6 +202,7 @@ def view_of(record: RunRecord) -> RunView:
         drain_requested=record.drain,
         updated_at=record.updated_at,
         deployment_id=record.deployment_id or None,
+        forked_from=dict(record.forked_from) or None,
     )
 
 
@@ -898,6 +903,21 @@ def _mount_deployments(api: APIRouter, deployments: DeploymentManager) -> None:
         return _deployment_view(deployments, await deployments.teardown(deployment_id))
 
 
+def _chosen_run_id(value: str | None) -> str | None:
+    """호출자가 고른 새 run id 의 검사 — 제출과 fork 가 같은 규칙을 쓴다."""
+    # ``direct-`` 는 runtime 이 direct 태스크에 발급하는 접두사다 (02 Direct Request Rules 1) —
+    # 그 id 의 steer 는 direct 표로 가고 run space 도 없다 (#763). 사유에 값은 싣지 않는다
+    if value is None:
+        return value
+    if value.startswith(DIRECT_RUN_PREFIX):
+        raise ValueError("run id prefix is reserved for direct tasks")
+    # 호출자가 고른 id 는 로그 · 키로 쓰인다 — 식별자 규칙 (core.identifiers) 을 지킨다
+    problem = identifier_problem(value)
+    if problem is not None:
+        raise ValueError(f"run id is malformed: {problem.value}")
+    return value
+
+
 class RunSubmission(BaseModel):
     # DeployRequest 와 같은 이유 — 오타 난 키가 조용히 빠진 채 run 이 시작되지 않게
     model_config = ConfigDict(extra="forbid")
@@ -907,20 +927,73 @@ class RunSubmission(BaseModel):
     mode: str | None = None
     run_id: str | None = None
 
-    @field_validator("run_id")
+    _not_direct = field_validator("run_id")(_chosen_run_id)
+
+
+class ForkRequest(BaseModel):
+    """`/v1/runs/{run_id}/fork` 본문 (#365)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    checkpoint: str
+    state_patch: dict[str, Any] = Field(default_factory=dict)
+    run_id: str | None = None
+    inherit_run_memory: bool = False
+
+    _not_direct = field_validator("run_id")(_chosen_run_id)
+
+    @field_validator("checkpoint")
     @classmethod
-    def _not_direct(cls, value: str | None) -> str | None:
-        # ``direct-`` 는 runtime 이 direct 태스크에 발급하는 접두사다 (02 Direct Request Rules 1) —
-        # 그 id 의 steer 는 direct 표로 가고 run space 도 없다 (#763). 사유에 값은 싣지 않는다
-        if value is None:
-            return value
-        if value.startswith(DIRECT_RUN_PREFIX):
-            raise ValueError("run id prefix is reserved for direct tasks")
-        # 호출자가 고른 id 는 로그 · 키로 쓰인다 — 식별자 규칙 (core.identifiers) 을 지킨다
+    def _checkpoint_id(cls, value: str) -> str:
+        # 로그 · checkpointer 조회 키로 쓰인다 — 식별자 규칙을 지킨다. 사유에 값은 싣지 않는다
         problem = identifier_problem(value)
         if problem is not None:
-            raise ValueError(f"run id is malformed: {problem.value}")
+            raise ValueError(f"checkpoint id is malformed: {problem.value}")
         return value
+
+
+class CheckpointView(BaseModel):
+    """A node-boundary checkpoint of a run — state 값 원문은 싣지 않는다 (#365)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    checkpoint: str
+    next: list[str]
+    """이 지점에서 다음에 실행할 노드."""
+    created_at: str | None
+    iteration: int | None
+    """service run 의 iteration — mission 은 None."""
+    state: dict[str, int]
+    """state 키 → 그 값의 JSON 길이 (문자). 예약 채널 (``_`` 로 시작) 은 빠진다."""
+
+
+def _checkpoint_view(snapshot: StateSnapshot, iteration: int | None) -> CheckpointView:
+    return CheckpointView(
+        checkpoint=snapshot.config["configurable"]["checkpoint_id"],
+        next=list(snapshot.next),
+        created_at=snapshot.created_at,
+        iteration=iteration,
+        state={
+            key: len(json.dumps(value, default=str))
+            for key, value in snapshot.values.items()
+            if not key.startswith("_")
+        },
+    )
+
+
+def _fork_refusal(
+    run_id: str, runs: RunService, *, inherit_run_memory: bool = False
+) -> JSONResponse | None:
+    """fork · checkpoint 목록이 지원하지 않는 경우 — 501 거절을 이 한 곳에 모은다 (#365).
+
+    조용히 성공시키지 않는다. ``inherit_run_memory`` 는 run space 판정 (run id · run 기록 스냅샷,
+    access/) 을 고치지 않고는 줄 수 없어 받아 놓고 무시하지 않는다.
+    """
+    if not runs.durable:
+        return not_driven_here(run_id, "run checkpoints need a durable checkpointer")
+    if inherit_run_memory:
+        return not_driven_here(run_id, "inheriting run memory is not supported")
+    return None
 
 
 def _mount_runs(api: APIRouter, runs: RunService) -> None:
@@ -933,6 +1006,44 @@ def _mount_runs(api: APIRouter, runs: RunService) -> None:
             request.deployment_id, request.input, mode=request.mode, run_id=request.run_id
         )
         return view_of(record).model_dump()
+
+    @api.get("/v1/runs/{run_id}/checkpoints")
+    async def list_checkpoints(
+        run_id: str, iteration: Annotated[int | None, Query(ge=0)] = None
+    ) -> list[dict[str, Any]]:
+        """Node-boundary checkpoints of a run, newest first (#365).
+
+        service run 은 ``iteration`` 하나를, 없으면 최근 iteration 몇 개를 본다. mission 에
+        ``iteration`` 을 주면 ``VAL_002``.
+        """
+        record = runs.store.get(run_id)
+        if record is None:
+            raise unknown_run(run_id)
+        refused = _fork_refusal(run_id, runs)
+        if refused is not None:
+            return refused  # type: ignore[return-value]
+        return [
+            _checkpoint_view(found, at).model_dump()
+            for found, at in await runs.checkpoints(run_id, iteration=iteration)
+        ]
+
+    @api.post("/v1/runs/{run_id}/fork", status_code=status.HTTP_202_ACCEPTED)
+    async def fork_run(run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """Run a new run from a checkpoint of this one, with a state patch (#365).
+
+        원본 run 은 건드리지 않는다. 분기 이전 노드가 일으킨 외부 효과는 되돌려지지 않는다.
+        """
+        request = _parsed(body, ForkRequest)
+        record = runs.store.get(run_id)
+        if record is None:
+            raise unknown_run(run_id)
+        refused = _fork_refusal(run_id, runs, inherit_run_memory=request.inherit_run_memory)
+        if refused is not None:
+            return refused  # type: ignore[return-value]
+        forked = await runs.fork(
+            run_id, request.checkpoint, request.state_patch, new_run_id=request.run_id
+        )
+        return view_of(forked).model_dump()
 
 
 def _build_view(record: BuildRecord) -> dict[str, Any]:

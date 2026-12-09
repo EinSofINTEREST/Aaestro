@@ -20,6 +20,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode
+from aaestro.orchestrator.checkpoint import durable_checkpointer
 from aaestro.orchestrator.models import with_recorded_overrides
 from aaestro.orchestrator.run import RunStatus, run_refused
 from aaestro.orchestrator.runstore import RunRecord, participation
@@ -28,6 +29,7 @@ from aaestro.runtime.deployments import DeploymentStatus
 
 if TYPE_CHECKING:
     from langgraph.checkpoint.base import BaseCheckpointSaver
+    from langgraph.types import StateSnapshot
 
     from aaestro.catalog import Catalog
     from aaestro.core.topology import GraphTopology
@@ -247,6 +249,97 @@ class RunService:
         log.info("run resumed", graph=record.graph, run_id=run_id, mode=record.mode)
         return self._record(run_id, topology)
 
+    @property
+    def durable(self) -> bool:
+        """checkpoint 가 프로세스를 넘어 남는가 — 설정된 checkpointer 종류로 판정한다 (#365)."""
+        return durable_checkpointer(self.submitter.checkpointer)
+
+    async def checkpoints(
+        self, run_id: str, *, iteration: int | None = None
+    ) -> list[tuple[StateSnapshot, int | None]]:
+        """A run's node-boundary checkpoints, newest first, with their service iteration (#365).
+
+        service run 은 ``iteration`` 하나를, 없으면 최근 iteration 몇 개를 봅니다
+        (``RunSubmitter.checkpoints``). mission 에 ``iteration`` 을 주면 ``VAL_002``.
+
+        **전제**: 호출자가 fork 할 수 있는 run 인지 먼저 거른다 — durable checkpointer.
+        """
+        record = self._known(run_id)
+        return await self.submitter.checkpoints(
+            self.catalog.graph(record.graph), run_id, iteration=record.iteration, only=iteration
+        )
+
+    async def fork(
+        self,
+        run_id: str,
+        checkpoint_id: str,
+        state_patch: Mapping[str, Any],
+        *,
+        new_run_id: str | None = None,
+    ) -> RunRecord:
+        """Start a new run from a checkpoint of another run, with a state patch (#365).
+
+        다른 run 의 노드 경계 checkpoint 에서 state 를 고쳐 **새 run id** 로 그 지점부터 돌립니다.
+        원본 run 의 기록 · checkpoint 는 건드리지 않습니다 (진행 중인 원본도). 새 run 은 새 제출과
+        같이 이 프로세스가 소유 · 임대로 구동하고, 모델 override · 배포는 원본 기록에서 복사합니다.
+
+        service run 은 그 checkpoint 의 iteration 부터 새 service run 으로 이어 돈다 — 슬롯은 새
+        service run 과 같이 센다.
+
+        **전제**: 호출자가 fork 할 수 있는 run 인지 먼저 거른다 — durable checkpointer, run memory
+        상속 없음 (HTTP 표면의 501).
+
+        Raises:
+            AaestroError: ``NF_001`` (run · checkpoint 없음), ``VAL_002`` (patch · 끝난
+                checkpoint), ``GRAPH_006`` (새 run id 에 기록이 있음).
+        """
+        record = self._known(run_id)
+        topology = with_recorded_overrides(self.catalog.graph(record.graph), record.model_overrides)
+        # 기록을 만들기 전에 거른다 — 틀린 요청이 failed run 기록을 남기지 않게
+        point = await self.submitter.fork_point(
+            topology, run_id, checkpoint_id, state_patch, iteration=record.iteration
+        )
+        deployment_id = record.deployment_id or self._sole_ready_deployment(record)
+        forked = new_run_id or f"run-{uuid.uuid4().hex[:12]}"
+        until = self._announce(
+            forked,
+            topology,
+            model_overrides=record.model_overrides,
+            deployment_id=deployment_id,
+            create=True,
+            forked_from={"run_id": run_id, "checkpoint": checkpoint_id},
+        )
+        try:
+            until = await self.submitter.prepare_fork(
+                topology, point, run_id=forked, lease_until=until
+            )
+            if point.iteration is not None:
+                await self.submitter.fork_service(topology, point, run_id=forked, lease_until=until)
+        except BaseException as err:
+            # 띄우지 못했다 — 취소 (CancelledError 는 Exception 이 아니다) 를 포함해
+            # 방금 만든 running 기록을 닫는다. GRAPH_006 (준비 중 임대를 잃었다) 은
+            # 그 기록이 이제 남의 것이라는 뜻이다
+            if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
+                self._fail(forked)
+            raise
+        if point.iteration is None:
+            self._drive(
+                forked,
+                lambda: self.submitter.fork(topology, point, run_id=forked, lease_until=until),
+            )
+        # patch 값은 싣지 않는다 — 키 수만
+        log.info(
+            "run forked",
+            graph=record.graph,
+            run_id=forked,
+            forked_from_run=run_id,
+            forked_from_checkpoint=checkpoint_id,
+            patched_fields=len(state_patch),
+            # service run 로그는 iteration 을 싣는다 (05 Per-Component Required Fields)
+            **({} if point.iteration is None else {"iteration": point.iteration}),
+        )
+        return self._record(forked, topology)
+
     async def steer(
         self, run_id: str, text: str, *, by: str, node: str | None = None
     ) -> SteerReceipt | None:
@@ -313,6 +406,14 @@ class RunService:
 
     # --- 내부 --------------------------------------------------------------
 
+    def _known(self, run_id: str) -> RunRecord:
+        record = self.store.get(run_id)
+        if record is None:
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown run"
+            )
+        return record
+
     def _deployed(self, deployment_id: str) -> tuple[DeploymentRecord, GraphTopology]:
         deployment = self.deployments.get(deployment_id)
         if deployment.status != DeploymentStatus.READY:
@@ -341,6 +442,7 @@ class RunService:
         model_overrides: Mapping[str, Mapping[str, Any]] | None = None,
         deployment_id: str = "",
         create: bool = False,
+        forked_from: Mapping[str, str] | None = None,
     ) -> float:
         """run 기록을 이 프로세스의 소유 · 임대로 남기고, 쓴 임대 만료를 돌려준다."""
         # 비워 보내도 저장소가 기존 override 를 보존한다 — resume 의 재공지가 지우지 않는다
@@ -360,6 +462,7 @@ class RunService:
                 owner=lease.owner,
                 lease_until=until,
                 deployment_id=deployment_id,
+                forked_from=forked_from or {},
                 # 저장소는 처음 기록에서만 받는다 — resume 의 재공지가 현재 그래프로 덮지 않는다
                 **participation(topology),
             )
