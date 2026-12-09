@@ -159,3 +159,38 @@ async def test_skill_domain_errors_propagate_unchanged():
 
     with pytest.raises(ValueError, match="도메인 실패"):
         await registry(skillsets=[skillset]).call("search", {"query": "q"}, ctx())
+
+
+# --- artifact_read (#372) -----------------------------------------------------------
+
+
+class FakeArtifacts:
+    def __init__(self, data: bytes) -> None:
+        self._data = data
+        self.refs: list[str] = []
+
+    async def get(self, ref: str) -> bytes:
+        self.refs.append(ref)
+        return self._data
+
+    async def put(self, key: str, data: bytes) -> str:
+        raise AssertionError("artifact_read never writes")
+
+
+async def test_artifact_read_returns_the_chunk_from_the_task_artifacts():
+    from dataclasses import replace
+
+    from aaestro.artifacts.scope import DELIVERED_SCOPE
+    from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
+
+    ref = f"artifact://{DELIVERED_SCOPE}/run-1/doc"
+    artifacts = FakeArtifacts(b"original")
+    registry = AgentToolRegistry(agent="researcher")
+
+    result = await registry.call(
+        ARTIFACT_READ_TOOL, {"ref": ref}, replace(ctx(), artifacts=artifacts)
+    )
+
+    assert result["content"] == "original"
+    assert result["next_offset"] is None
+    assert artifacts.refs == [ref]

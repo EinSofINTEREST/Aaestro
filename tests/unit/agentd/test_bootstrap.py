@@ -15,6 +15,7 @@ from aaestro.agentd.bootstrap import (
     build_tool_registry,
     model_factory,
 )
+from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
 from aaestro.core.agent import HealthState
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import ModelConfig
@@ -147,6 +148,28 @@ def test_registry_merges_skillset_and_mcp_tools():
     )
 
     assert set(registry) == {"search", "mcp__fs__read_file"}
+
+
+def test_registry_registers_artifact_read_when_asked():
+    from aaestro.artifacts.tool import ARTIFACT_READ_SPEC
+
+    registry = build_tool_registry([], {}, agent="a", with_artifacts=True)
+
+    assert registry == {ARTIFACT_READ_TOOL: ARTIFACT_READ_SPEC}
+
+
+def test_a_skill_cannot_shadow_artifact_read():
+    """이름이 겹치면 둘 중 하나가 조용히 가려진다 (#372)."""
+    with pytest.raises(AaestroError) as exc_info:
+        build_tool_registry(
+            [FakeSkillset("skillsets/custom@0.1.0", [ARTIFACT_READ_TOOL])],
+            {},
+            agent="a",
+            with_artifacts=True,
+        )
+
+    assert exc_info.value.code == ErrorCode.MOD_002
+    assert exc_info.value.details["tool"] == ARTIFACT_READ_TOOL
 
 
 def test_registry_skips_oversized_mcp_schema_and_warns():
@@ -324,7 +347,8 @@ async def test_registry_includes_skillset_and_mcp_tools():
 
     result = await bootstrap(manifest, mcp=mcp, skillsets=skillsets).run()
 
-    assert set(result.tools) == {"search", "mcp__fs__read_file"}
+    # artifact_read 는 프레임워크 tool 로 늘 등록되고 광고는 태스크마다 정한다 (#372)
+    assert set(result.tools) == {"search", "mcp__fs__read_file", ARTIFACT_READ_TOOL}
 
 
 def test_empty_result_reports_healthy():

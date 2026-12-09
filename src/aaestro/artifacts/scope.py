@@ -16,7 +16,7 @@ import tempfile
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 import structlog
 
@@ -30,6 +30,12 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
+DELIVERED_SCOPE: Final = "orchestrator--delivered"
+"""전달 예산이 치환한 값의 원문이 놓이는 네임스페이스.
+
+오케스트레이터가 쓰고 받는 에이전트는 읽기만 한다.
+"""
+
 
 class ArtifactScope(StrEnum):
     """Artifact 가 놓인 스코프 — secrets/memory 와 같은 어휘."""
@@ -37,10 +43,20 @@ class ArtifactScope(StrEnum):
     LOCAL = "local"
     GROUP = "group"
     GLOBAL = "global"
+    DELIVERED = "delivered"
+    """전달 예산의 원문 — 오케스트레이터가 쓰고 에이전트는 읽기만 한다 (#372)."""
 
 
-RESOLUTION_ORDER = (ArtifactScope.LOCAL, ArtifactScope.GROUP, ArtifactScope.GLOBAL)
-"""가까운 스코프가 이긴다 — 01 Resource Scoping 의 해석 순서."""
+RESOLUTION_ORDER = (
+    ArtifactScope.LOCAL,
+    ArtifactScope.GROUP,
+    ArtifactScope.GLOBAL,
+    ArtifactScope.DELIVERED,
+)
+"""가까운 스코프가 이긴다 — 01 Resource Scoping 의 해석 순서.
+
+delivered 는 이름이 다른 스코프와 겹치지 않아 끝에 둔다.
+"""
 
 
 def denied(scope: str, reason: str, **details: str) -> AaestroError:
@@ -311,6 +327,7 @@ def _warn_write_failure(done: asyncio.Future[str]) -> None:
 
 
 __all__ = [
+    "DELIVERED_SCOPE",
     "RESOLUTION_ORDER",
     "ArtifactScope",
     "ScopedArtifacts",

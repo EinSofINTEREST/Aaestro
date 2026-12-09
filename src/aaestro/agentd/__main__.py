@@ -501,7 +501,7 @@ def _artifact_store(manifest: AgentManifest) -> Any:
         return None
 
     from aaestro.artifacts import FilesystemArtifactStore
-    from aaestro.artifacts.scope import ArtifactScope, ScopedArtifacts
+    from aaestro.artifacts.scope import DELIVERED_SCOPE, ArtifactScope, ScopedArtifacts
 
     # 스코프마다 볼륨이 `ROOT/<local|group|global>` 에 따로 걸린다 (runtime/spec.py) — 참조에 실리는
     # 이름 (`artifact://<에이전트|그룹|global>/…`) 은 그 아래 디렉토리다
@@ -514,6 +514,10 @@ def _artifact_store(manifest: AgentManifest) -> Any:
             root=base / ArtifactScope.GLOBAL.value, scope=GLOBAL_SCOPE
         ),
     }
+    # 전달 예산이 치환한 원문 — 오케스트레이터가 쓰고 에이전트는 읽기만 한다 (#372)
+    stores[ArtifactScope.DELIVERED] = FilesystemArtifactStore(
+        root=base / ArtifactScope.DELIVERED.value, scope=DELIVERED_SCOPE
+    )
     group = manifest.metadata.group
     if group:
         stores[ArtifactScope.GROUP] = FilesystemArtifactStore(

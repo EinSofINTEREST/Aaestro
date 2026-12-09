@@ -32,15 +32,18 @@ from aaestro.agentd.telemetry import (
     STATUS_RATE_LIMITED,
     UNIT_STARTED,
 )
+from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
 from aaestro.core.agent import (
     DEFAULT_MAX_TURNS,
     DEFAULT_TOOL_TIMEOUT_S,
+    DELIVERED_KEYS,
     MAX_STEER_BY_CHARS,
     ModelUsage,
     SteerProblem,
     TaskKey,
     TaskRequest,
     TaskResult,
+    is_delivered_value,
     steer_issuer_problem,
 )
 from aaestro.core.decision import Band
@@ -76,8 +79,9 @@ from aaestro.decision.uses import (
     looks_like_instructions,
     screen_memories,
 )
-from aaestro.modules.boundary import TASK_CONTEXT
+from aaestro.modules.boundary import DELIVERY_NOTICE, TASK_CONTEXT
 from aaestro.observability.logging import mask_secrets
+from aaestro.protocols.a2a.tool import ASK_PEER_TOOL
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -820,8 +824,15 @@ class Executor:
         today = self._services.clock().astimezone(UTC).date().isoformat()
         head = TASK_CONTEXT.format(agent=self._agent, date=today, turns=self._max_turns(task))
         prompt = await binding.render(task)
+        # 치환 안내는 렌더 뒤 · 회상 앞의 별도 part — 치환이 없으면 parts 가 바이트 단위로
+        # 같다 (#372)
+        substituted = sum(1 for value in task.input.values() if is_delivered_value(value))
+        if substituted:
+            prompt_parts: tuple[str, ...] = (prompt, DELIVERY_NOTICE.format(count=substituted))
+        else:
+            prompt_parts = (prompt,)
         if self._services.recall is None:
-            return UserTurn(parts=(head, prompt))
+            return UserTurn(parts=(head, *prompt_parts))
 
         refine = self._recall_refine(task, binding)
         try:
@@ -836,11 +847,11 @@ class Executor:
         except Exception as err:
             raise self._recall_failure(err) from err
         if not context:
-            return UserTurn(parts=(head, prompt))
+            return UserTurn(parts=(head, *prompt_parts))
         # 순서는 맥락 블록 → 렌더 → 회상이다: 프레임워크가 쓴 글이 데이터보다 앞서고, 렌더 맨 앞의
         # 진짜 경계 안내보다 회상 기억이 앞서지 않는다 — 기억이 앞이면 기억 속 위조 안내가
         # 시스템 지시가 가리키는 경계 안내 자리를 차지한다
-        return UserTurn(parts=(head, prompt, context))
+        return UserTurn(parts=(head, *prompt_parts, context))
 
     def _recall_refine(self, task: TaskRequest, binding: ModuleBinding) -> RecallRefine | None:
         """회상 필터 → 회상 기억의 입력 판별 (09 Context Assembly 1 · 6).
@@ -1452,7 +1463,7 @@ class Executor:
             AaestroError: When a turn fails or the turn ceiling is reached.
         """
         # 이 태스크가 끝까지 쓸 모듈 묶음과 모델 체인 — 리로드가 도중에 갈아 끼워도 섞이지 않는다
-        binding = self._binding
+        binding = _delivery_tools(self._binding, task)
         chain = self._chain_for(task)
         max_turns = self._max_turns(task)
         ctx = self._skill_context(task)
@@ -1636,6 +1647,30 @@ class Executor:
                 )
             )
         return paired
+
+
+def _delivery_tools(binding: ModuleBinding, task: TaskRequest) -> ModuleBinding:
+    """``artifact_read`` 를 쓸 일이 있는 태스크에만 광고한다 (#372).
+
+    ``ask_peer`` 가 있으면 늘 둔다 — 위임 응답도 치환돼 돌아올 수 있다. 그 밖에는 입력의 최상위
+    값에 원문 참조가 있는 치환 (``DELIVERED_KEYS``) 이 있을 때만 — 없으면 모델에 가는 tools 가
+    바뀌지 않는다.
+    """
+    names = {getattr(schema, "name", None) for schema in binding.tool_schemas}
+    if ARTIFACT_READ_TOOL not in names or ASK_PEER_TOOL in names:
+        return binding
+    if any(
+        isinstance(value, dict) and value.keys() == DELIVERED_KEYS for value in task.input.values()
+    ):
+        return binding
+    return replace(
+        binding,
+        tool_schemas=tuple(
+            schema
+            for schema in binding.tool_schemas
+            if getattr(schema, "name", None) != ARTIFACT_READ_TOOL
+        ),
+    )
 
 
 def _terminal_event(result: TaskResult) -> TaskEvent:

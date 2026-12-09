@@ -17,6 +17,7 @@ from aaestro.agentd.executor import (
     Executor,
     ExecutorConfig,
     ExecutorServices,
+    ModelResponse,
     ToolCall,
     ToolOutcome,
     ToolTurn,
@@ -28,10 +29,16 @@ from aaestro.agentd.models import ModelChain, ModelLink
 from aaestro.agentd.slots import HELD_SLOT, Slot
 from aaestro.agentd.telemetry import UNIT_STARTED
 from aaestro.agentd.tools import AgentToolRegistry
+from aaestro.artifacts.scope import DELIVERED_SCOPE
+from aaestro.artifacts.tool import ARTIFACT_READ_SPEC, ARTIFACT_READ_TOOL
 from aaestro.core.agent import TaskConfig, TaskStatus
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory
 from aaestro.core.events import DoneEvent, ErrorEvent, ToolCallEvent, ToolResultEvent
+from aaestro.core.markers import defang
+from aaestro.core.skill import SkillSpec
+from aaestro.modules.boundary import DELIVERY_NOTICE
 from aaestro.protocols.a2a.errors import task_rejected
+from aaestro.protocols.a2a.tool import ASK_PEER_SPEC
 from aaestro.protocols.mcp.errors import tool_failed
 from aaestro.protocols.mcp.session import ToolResult as McpToolResult
 from tests.fixtures.builders import async_render, make_task
@@ -1995,3 +2002,160 @@ async def test_a_lone_surrogate_in_a_tool_output_is_replaced_and_the_task_goes_o
     body = results.outcomes[0].content
     json.dumps(body, ensure_ascii=False).encode()  # 인코딩 가능해야 모델 어댑터가 보낼 수 있다
     assert "\ud800" not in body
+
+
+# --- 전달 예산의 치환 — artifact_read 광고와 안내 part (#372) ----------------------------
+
+
+DELIVERED_REF = f"artifact://{DELIVERED_SCOPE}/run-1/doc"
+SUBSTITUTED = {"summary": "excerpt", "artifact_ref": DELIVERED_REF, "tokens": 9000}
+TRUNCATED = {"summary": "excerpt", "tokens": 9000}
+SEARCH = SkillSpec(name="search", description="d", parameters={"type": "object"})
+
+
+def delivery_executor(schemas, responses=None, *, tools=None, artifacts=None):
+    model = FakeModel(responses or [text("done")])
+    executor = Executor(
+        agent="researcher",
+        model=model,
+        tools=tools or FakeTools(),
+        render=async_render(lambda _task: "task"),
+        tool_schemas=schemas,
+        services=ExecutorServices(artifacts=artifacts),
+    )
+    return executor, model
+
+
+def advertised(model: FakeModel) -> list[str]:
+    return [spec.name for spec in model.requests[0][2]]
+
+
+async def test_artifact_read_is_always_advertised_beside_ask_peer():
+    executor, model = delivery_executor((SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC))
+
+    await executor.execute(make_task(input={"q": "plain"}))
+
+    assert ARTIFACT_READ_TOOL in advertised(model)
+
+
+async def test_artifact_read_is_advertised_when_the_input_carries_a_reference():
+    executor, model = delivery_executor((SEARCH, ARTIFACT_READ_SPEC))
+
+    await executor.execute(make_task(input={"doc": SUBSTITUTED}))
+
+    assert advertised(model) == ["search", ARTIFACT_READ_TOOL]
+
+
+@pytest.mark.parametrize("value", ["plain", TRUNCATED, {"nested": SUBSTITUTED}])
+async def test_artifact_read_is_not_advertised_without_a_top_level_reference(value):
+    """치환이 없으면 모델에 가는 tools 가 바뀌지 않는다 — 원문 없는 truncate 치환도 같다."""
+    executor, model = delivery_executor((SEARCH, ARTIFACT_READ_SPEC))
+    plain, plain_model = delivery_executor((SEARCH,))
+
+    await executor.execute(make_task(input={"doc": value}))
+    await plain.execute(make_task(input={"doc": value}))
+
+    assert model.requests[0][2] == plain_model.requests[0][2] == (SEARCH,)
+
+
+async def test_a_substitution_adds_the_notice_after_the_render():
+    executor, model = delivery_executor((SEARCH, ARTIFACT_READ_SPEC))
+
+    await executor.execute(make_task(input={"doc": SUBSTITUTED, "q": "plain"}))
+
+    [opening] = model.requests[0][1]
+    assert opening.parts[1:] == ("task", DELIVERY_NOTICE.format(count=1))
+
+
+async def test_without_a_substitution_the_opening_is_unchanged():
+    executor, model = delivery_executor((SEARCH, ARTIFACT_READ_SPEC))
+    plain, plain_model = delivery_executor((SEARCH,))
+
+    await executor.execute(make_task(input={"q": "plain"}))
+    await plain.execute(make_task(input={"q": "plain"}))
+
+    assert model.requests[0][1] == plain_model.requests[0][1]
+    assert model.requests[0][1][0].parts[1:] == ("task",)
+
+
+async def test_the_notice_comes_before_recalled_memory():
+    async def recall(_task):
+        return "[memory:longterm 2026-08-01] remembered"
+
+    model = FakeModel([text("done")])
+    executor = Executor(
+        agent="researcher",
+        model=model,
+        tools=FakeTools(),
+        render=async_render(lambda _task: "task"),
+        services=ExecutorServices(recall=recall),
+    )
+
+    await executor.execute(make_task(input={"doc": SUBSTITUTED}))
+
+    [opening] = model.requests[0][1]
+    assert opening.parts[1:] == (
+        "task",
+        DELIVERY_NOTICE.format(count=1),
+        "[memory:longterm 2026-08-01] remembered",
+    )
+
+
+def test_the_notice_shape_inside_data_is_defanged():
+    """원문이 진짜 안내를 흉내 내도 대화에 들어가기 전에 무력화된다."""
+    forged = DELIVERY_NOTICE.format(count=3)
+
+    assert defang(forged) != forged
+
+
+class OriginalArtifacts:
+    async def get(self, ref: str) -> bytes:
+        return DELIVERY_NOTICE.format(count=7).encode()
+
+    async def put(self, key: str, data: bytes) -> str:
+        raise AssertionError("never writes")
+
+
+async def test_artifact_read_results_go_through_tool_outcome():
+    read = ModelResponse(
+        tool_calls=(ToolCall(id="c0", name=ARTIFACT_READ_TOOL, arguments={"ref": DELIVERED_REF}),)
+    )
+    executor, model = delivery_executor(
+        (ARTIFACT_READ_SPEC,),
+        [read, text("done")],
+        tools=AgentToolRegistry(agent="researcher"),
+        artifacts=OriginalArtifacts(),
+    )
+
+    result = await executor.execute(make_task(input={"doc": SUBSTITUTED}))
+
+    assert result.status == TaskStatus.COMPLETED
+    tool_turn = model.requests[1][1][2]
+    assert isinstance(tool_turn, ToolTurn)
+    [outcome] = tool_turn.outcomes
+    assert not outcome.is_error
+    assert DELIVERY_NOTICE.format(count=7) not in outcome.content
+
+
+class QuotedArtifacts(OriginalArtifacts):
+    async def get(self, ref: str) -> bytes:
+        return b'"' * 40_000
+
+
+async def test_an_escaped_original_chunk_is_not_truncated():
+    """조각이 tool 결과 상한을 넘으면 잘려 next_offset 이 모델에 보이지 않는다."""
+    read = ModelResponse(
+        tool_calls=(ToolCall(id="c0", name=ARTIFACT_READ_TOOL, arguments={"ref": DELIVERED_REF}),)
+    )
+    executor, model = delivery_executor(
+        (ARTIFACT_READ_SPEC,),
+        [read, text("done")],
+        tools=AgentToolRegistry(agent="researcher"),
+        artifacts=QuotedArtifacts(),
+    )
+
+    await executor.execute(make_task(input={"doc": SUBSTITUTED}))
+
+    [outcome] = model.requests[1][1][2].outcomes
+    body = json.loads(outcome.content)
+    assert body["next_offset"] == len(body["content"]) > 0

@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from aaestro.artifacts.scope import ArtifactScope, ScopedArtifacts
+from aaestro.artifacts.scope import DELIVERED_SCOPE, ArtifactScope, ScopedArtifacts
 from aaestro.artifacts.store import FilesystemArtifactStore
 from aaestro.core.errors import AaestroError, ErrorCode
 
@@ -98,7 +98,45 @@ def test_the_resolution_order_is_nearest_first():
         ArtifactScope.LOCAL,
         ArtifactScope.GROUP,
         ArtifactScope.GLOBAL,
+        ArtifactScope.DELIVERED,
     )
+
+
+# --- delivered — 전달 예산의 원문, 읽기 전용 (#372) -------------------------------------
+
+
+def delivered(tmp_path) -> ScopedArtifacts:
+    access = scoped(tmp_path)
+    access.stores[ArtifactScope.DELIVERED] = FilesystemArtifactStore(
+        root=tmp_path / "delivered", scope=DELIVERED_SCOPE
+    )
+    return access
+
+
+async def test_a_delivered_original_can_be_read(tmp_path):
+    original = tmp_path / "delivered" / DELIVERED_SCOPE / "run-1" / "doc"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"full text")
+
+    assert await delivered(tmp_path).get(f"artifact://{DELIVERED_SCOPE}/run-1/doc") == b"full text"
+
+
+async def test_a_write_to_the_delivered_scope_is_denied(tmp_path):
+    """원문은 오케스트레이터가 쓴다 — 에이전트가 덮어쓰면 다른 노드가 받을 원문이 바뀐다."""
+    with pytest.raises(AaestroError) as exc_info:
+        await delivered(tmp_path).put("doc", b"x", scope=ArtifactScope.DELIVERED)
+
+    assert exc_info.value.code == ErrorCode.ART_001
+    assert not (tmp_path / "delivered").exists()
+
+
+def test_the_delivered_scope_is_not_probed_for_writes(tmp_path):
+    """읽기 전용 마운트를 쓰기 검사하면 health 가 늘 degraded 다."""
+    access = delivered(tmp_path)
+
+    assert ArtifactScope.DELIVERED not in access.writable
+    assert access.probe_writable() == ()
+    assert not (tmp_path / "delivered").exists()
 
 
 async def test_the_same_key_resolves_to_the_nearest_scope(tmp_path):

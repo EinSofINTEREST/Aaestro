@@ -14,6 +14,7 @@ from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
 from fastapi.testclient import TestClient
 
 from aaestro.agentd.__main__ import build_app, build_executor, load_manifest
+from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 RESEARCHER = REPO_ROOT / "agents" / "researcher" / "manifest.yaml"
@@ -66,4 +67,5 @@ async def test_advertised_skills_are_all_runnable(served):
     advertised = {skill["name"] for skill in client.get("/v1/card").json()["skills"]}
 
     assert advertised == {spec.name for spec in executor.tool_schemas}
-    assert advertised <= set(executor.binding.tools._skills)
+    # artifact_read 는 프레임워크 tool 이라 스킬이 아니라 registry 가 직접 실행한다 (#372)
+    assert advertised - {ARTIFACT_READ_TOOL} <= set(executor.binding.tools._skills)
