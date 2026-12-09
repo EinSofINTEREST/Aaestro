@@ -10,8 +10,9 @@
 `groups/global.yaml` 의 `secrets` 에 있어야 한다 — 디렉토리에 있어도 목록에 없으면 해석하지 않는다.
 실패는 `CFG_002` 이고 키 이름이 아니라 `env_allowlist` 의 위치를 싣는다.
 
-모델 · 결정 provider · 원격 MCP 자격증명은 여기에 속하지 않는다. 이그레스 프록시가 자기 env 로
-쥔다 ([이그레스 강제](../api.md#이그레스-강제)) — 이 원천에서 읽지 않는다.
+이그레스 프록시를 쓰는 배포에서 모델 · 결정 provider · 원격 MCP 자격증명은 여기에 속하지 않는다. 프록시가
+자기 env 로 쥐므로 ([이그레스 강제](../api.md#이그레스-강제)) 그 키는 이 원천에서 읽지 않는다. 프록시가 없는
+배포에는 종단하는 곳이 없으므로 `env_allowlist` 에 있는 키는 다른 키처럼 이 원천에서 읽어 env 로 넣는다.
 
 ## 원천 설정
 
@@ -36,6 +37,8 @@ runtime:
   파일이나 편집기로 쓰는 편이 낫다 (`echo <value> > KEY` 도 동작한다).
 - `dir` 은 저장소 밖이어야 한다 (아니면 기동 때 `CFG_001`).
 - 해석할 때마다 읽는다 — 캐시가 없다.
+- 배포 검증과 `aaestro validate` 는 키 이름과 파일 메타데이터 (정규 파일 · group/other 쓰기 금지 · 소유자) 만
+  본다. **내용** 은 읽지 않는다 — 크기 상한 · NUL · UTF-8 문제는 컨테이너를 기동할 때 `CFG_002` 로 처음 드러난다.
 
 ## secret 회전
 
@@ -48,16 +51,24 @@ runtime:
    ```
 
    점으로 시작하는 임시 이름은 원천이 건너뛴다 (`KEY_PATTERN` 은 env 이름).
-2. 재배포한다. 시크릿은 컨테이너를 만들 때 env 로 들어가므로 떠 있는 컨테이너는 옛 값을 쥔다:
+2. 재배포한다. 시크릿은 컨테이너를 만들 때 env 로 들어가므로 떠 있는 컨테이너는 옛 값을 쥔다. 먼저 옛 배포의
+   `model_overrides` 를 읽는다 (`GET /v1/deployments/<id>`) — 빼고 POST 하면 빈 맵으로 새 배포가 생겨 모델이
+   바뀐다. 읽은 맵을 그대로 싣는다:
 
    ```bash
+   curl -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" \
+     http://127.0.0.1:8700/v1/deployments/<id>          # "model_overrides" 를 적어 둔다
    curl -X DELETE -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" \
      http://127.0.0.1:8700/v1/deployments/<id>
    curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type: application/json' \
-     -d '{"graph": "<graph>"}' http://127.0.0.1:8700/v1/deployments
+     -d '{"graph": "<graph>", "model_overrides": <첫 호출의 맵, 비어 있었으면 {}>}' \
+     http://127.0.0.1:8700/v1/deployments
    ```
 
-3. 발급처에서 옛 값을 폐기한다.
+3. 폐기하기 전에 두 응답을 확인한다. DELETE 는 `status: "stopped"` 여야 한다 — `lost` 면 컨테이너가 옛 값을 쥔 채
+   남았을 수 있으니 DELETE 를 다시 보낸다. POST 는 `ready` 여야 한다
+   ([배포 상태](../api.md#post-v1deployments)). 아니면 아직 폐기하지 않는다.
+4. 발급처에서 옛 값을 폐기한다.
 
 control plane 을 재시작하면: 재부착이 에이전트 env 를 원천에서 다시 만들지만 이미 떠 있는 컨테이너는
 건드리지 않는다. 런타임이 나중에 다시 세우는 레플리카 (unhealthy 재시작) 만 마지막 기동 · 재부착 때 읽은
@@ -76,11 +87,15 @@ local 은 비어 있다. 기동 때 `legacy env secret source is deprecated` 가
    `secrets` 에 있는 키는 `<dir>/groups/<group>/<KEY>`, `groups/global.yaml` 에 있는 키는
    `<dir>/global/<KEY>`. 그룹 파일의 키 목록은 그대로 둔다.
 2. [파일 권한](#파일-권한) 규칙대로 파일을 만든다.
-3. `aaestro validate` ([시작하기](../getting-started.md)) 를 돌린다. `files` 원천을 읽을 수 있으면 CLI 가 그것으로 `env_allowlist` 를 검증하고,
-   이 호스트 · 사용자에서 읽을 수 없으면 (없음 · 권한 · 남의 소유) 그 검사만 건너뛰고 경고한다.
-4. `runtime.secrets.source: files` 와 `dir` 을 설정하고 control plane 을 재시작한 뒤 그래프를 재배포한다
-   (떠 있는 컨테이너는 만들 때의 env 를 쥔다).
-5. control plane 환경에서 시크릿을 제거한다.
+3. 설정 파일 (`configs/<env>.yaml`) 에 `runtime.secrets.source: files` 와 `dir` 을 적는다.
+4. `aaestro validate [--env <env>] [--config-dir <dir>]` ([시작하기](../getting-started.md)) 로 그 설정을 검증하고
+   결과와 경고를 모두 해소한다. `files` 원천을 읽을 수 있으면 CLI 가 그것으로 `env_allowlist` 를 검증한다. 이
+   호스트 · 사용자에서 원천을 읽을 수 없거나 (디렉토리 없음 · 읽기 권한 없음), CLI 사용자가 `dir` 을 소유하지 않아
+   control plane 사용자와 다를 수 있을 때의 남의 소유 파일만 그 검사를 건너뛰고 경고한다. 사용자가 `dir` 을
+   소유하면 다른 non-root 사용자 소유의 스코프 디렉토리 · 파일은 경고가 아니라 실패다. 없는 키도 실패다.
+5. 그다음에야 control plane 을 재시작하고 그래프를 재배포한다 (떠 있는 컨테이너는 만들 때의 env 를 쥔다).
+   재시작 때 재부착이 원천을 다시 읽으므로 그 시점에 빠진 키는 배포를 `lost` 로 만든다.
+6. control plane 환경에서 시크릿을 제거한다.
 
 ## 파일 권한
 

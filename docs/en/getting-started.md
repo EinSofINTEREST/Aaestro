@@ -136,8 +136,10 @@ read the declarations from the configured `registry.roots` (`--env`, `--config-d
 tree the control plane reads; without a config directory they use the default layout.
 
 `validate`, `deploy` and `run` also check each agent's `env_allowlist`. When `runtime.secrets` is a
-readable `files` source, keys are resolved against it; if the source cannot be read, only that check is
-skipped with a warning (the exit code is unchanged). With the `env` source or no configuration, only the
+readable `files` source, keys are resolved against it (key names and file metadata only, not the file content). Only that check is
+skipped with a warning (the exit code is unchanged) when the source cannot be read from this host (missing
+or unreadable directory) or when you do not own `dir` and a file belongs to another user; if you own `dir`,
+a scope directory or file owned by another non-root user fails instead. With the `env` source or no configuration, only the
 group and global `secrets` lists are checked and local keys are not resolved. The control plane's deploy-time
 validation always runs.
 

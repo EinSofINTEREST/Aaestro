@@ -678,9 +678,11 @@ dropped, 64 KiB at most, UTF-8, no NUL). The directory, subdirectories and files
 group or other and must be owned by root or the control plane's user; a file readable by other only logs a
 warning. Links are followed only while they stay inside `dir`. Values are read at every resolution (no
 cache). Group and global keys are offered only if the group's (or `groups/global.yaml`) `secrets` list names
-them, and keys the egress proxy terminates are removed first. Deploy validation and startup use the same
-plan, so a deployment that validates cannot fail on resolution; a failure is `CFG_002` naming the position
-in `env_allowlist`, never the key or value. Rotating means replacing the file and redeploying — a running
+them, and, in a deployment that uses the egress proxy, keys the proxy terminates are removed first. Deploy validation and startup use the same
+plan, so which scope a key resolves from, and a key that is missing, agree between them. Validation checks
+key names and file metadata (regular file, not group/other writable, owner) but does not read the content;
+the size limit, NUL and UTF-8 are checked when the value is read at startup and fail there. A failure is
+`CFG_002` naming the position in `env_allowlist`, never the key or value. Rotating means replacing the file and redeploying — a running
 container's env does not change, though a restart after the control plane restarted re-reads the source (a
 deleted key marks that deployment `lost`). See the [secrets runbook](runbooks/secrets.md).
 

@@ -11,9 +11,11 @@ that group's `secrets`, a global key in `groups/global.yaml` `secrets`; a key th
 directory but not listed is not resolved. Failures are `CFG_002` and name the position in
 `env_allowlist`, not the key.
 
-Model, decision-provider and remote MCP credentials are not part of this. The egress proxy holds
-them in its own environment ([Egress enforcement](../api.md#egress-enforcement)); they are never
-read from this source.
+In a deployment that uses the egress proxy, model, decision-provider and remote MCP credentials are
+not part of this: the proxy holds them in its own environment
+([Egress enforcement](../api.md#egress-enforcement)) and those keys are never read from this source.
+Without the proxy nothing terminates them, so a key in `env_allowlist` is read from this source and
+injected as an environment variable like any other.
 
 ## Configuring the source
 
@@ -39,6 +41,9 @@ The `files` layout, one file per key (the key is an env name):
   (`echo <value> > KEY` also works).
 - `dir` must be outside the repository (`CFG_001` at startup otherwise).
 - The source is read at every resolution — there is no cache.
+- Deploy validation and `aaestro validate` check the key names and the file metadata (a regular
+  file, not group/other writable, owner). They do not read the **content**: the size limit, NUL and
+  UTF-8 problems first show up when a container is started, as `CFG_002`.
 
 ## Rotating a secret
 
@@ -52,16 +57,25 @@ The `files` layout, one file per key (the key is an env name):
 
    A dotted temporary name is skipped by the source (`KEY_PATTERN` is an env name).
 2. Redeploy. Secrets are injected as environment variables when a container is created, so a
-   running container keeps the old value:
+   running container keeps the old value. First read the old deployment's `model_overrides`
+   (`GET /v1/deployments/<id>`): a POST without it creates the deployment with an empty map and
+   changes the models. Send the same map back:
 
    ```bash
+   curl -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" \
+     http://127.0.0.1:8700/v1/deployments/<id>          # note "model_overrides"
    curl -X DELETE -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" \
      http://127.0.0.1:8700/v1/deployments/<id>
    curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type: application/json' \
-     -d '{"graph": "<graph>"}' http://127.0.0.1:8700/v1/deployments
+     -d '{"graph": "<graph>", "model_overrides": <the map from the first call, {} if it was empty>}' \
+     http://127.0.0.1:8700/v1/deployments
    ```
 
-3. Revoke the old value at its issuer.
+3. Check both answers before revoking. The DELETE must return `status: "stopped"` — `lost` means a
+   container may still be running with the old value, so send the DELETE again. The POST must return
+   `ready` ([deployment status](../api.md#post-v1deployments)); if it does not,
+   do not revoke yet.
+4. Revoke the old value at its issuer.
 
 What a control plane restart does: reattaching a deployment rebuilds each agent's environment from
 the source again, but it does not touch containers that are already running. Only a replica the
@@ -83,11 +97,17 @@ environment minus `AAESTRO_*`, and the local scope is empty. Startup logs
    `<dir>/groups/<group>/<KEY>`, keys listed in `groups/global.yaml` to `<dir>/global/<KEY>`.
    Keep the key lists in the group files as they are.
 2. Create the files with the rules under [File permissions](#file-permissions).
-3. Run `aaestro validate` ([Getting started](../getting-started.md)). With a readable `files` source the CLI checks `env_allowlist` against it;
-   if the source cannot be read from this host and user (missing, permissions, owned by someone else) it skips only that check and warns.
-4. Set `runtime.secrets.source: files` and `dir`, restart the control plane, then redeploy the
-   graphs (running containers still hold the env they were created with).
-5. Remove the secrets from the control plane's environment.
+3. Set `runtime.secrets.source: files` and `dir` in the configuration file (`configs/<env>.yaml`).
+4. Run `aaestro validate [--env <env>] [--config-dir <dir>]` ([Getting started](../getting-started.md))
+   so it reads that configuration, and clear every finding and warning. With a readable `files`
+   source the CLI checks `env_allowlist` against it. It skips only that check, with a warning, when
+   the source cannot be read from this host and user (the directory is missing or unreadable) or
+   when the control plane user differs and a file is owned by someone else: if you own `dir`, a scope
+   directory or file owned by another non-root user fails instead of warning. A missing key fails.
+5. Only then restart the control plane and redeploy the graphs (running containers still hold the
+   env they were created with). A restart reattaches deployments by reading the source again, and a
+   key that is missing at that point turns the deployment `lost`.
+6. Remove the secrets from the control plane's environment.
 
 ## File permissions
 
