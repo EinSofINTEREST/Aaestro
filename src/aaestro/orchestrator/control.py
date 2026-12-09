@@ -983,18 +983,13 @@ def _checkpoint_view(snapshot: StateSnapshot, iteration: int | None) -> Checkpoi
     )
 
 
-def _fork_refusal(
-    run_id: str, runs: RunService, *, inherit_run_memory: bool = False
-) -> JSONResponse | None:
+def _fork_refusal(run_id: str, runs: RunService) -> JSONResponse | None:
     """fork · checkpoint 목록이 지원하지 않는 경우 — 501 거절을 이 한 곳에 모은다 (#365).
 
-    조용히 성공시키지 않는다. ``inherit_run_memory`` 는 run space 판정 (run id · run 기록 스냅샷,
-    access/) 을 고치지 않고는 줄 수 없어 받아 놓고 무시하지 않는다.
+    조용히 성공시키지 않는다.
     """
     if not runs.durable:
         return not_driven_here(run_id, "run checkpoints need a durable checkpointer")
-    if inherit_run_memory:
-        return not_driven_here(run_id, "inheriting run memory is not supported")
     return None
 
 
@@ -1034,12 +1029,13 @@ def _mount_runs(api: APIRouter, runs: RunService) -> None:
         """Run a new run from a checkpoint of this one, with a state patch (#365).
 
         원본 run 은 건드리지 않는다. 분기 이전 노드가 일으킨 외부 효과는 되돌려지지 않는다.
+        ``inherit_run_memory`` 면 원본의 run space 를 ``origin.<별칭>`` 으로 읽기만 한다.
         """
         request = _parsed(body, ForkRequest)
         record = runs.store.get(run_id)
         if record is None:
             raise unknown_run(run_id)
-        refused = _fork_refusal(run_id, runs, inherit_run_memory=request.inherit_run_memory)
+        refused = _fork_refusal(run_id, runs)
         if refused is not None:
             return refused  # type: ignore[return-value]
         forked = await runs.fork(
@@ -1048,8 +1044,11 @@ def _mount_runs(api: APIRouter, runs: RunService) -> None:
             request.state_patch,
             new_run_id=request.run_id,
             iteration=request.iteration,
+            inherit_run_memory=request.inherit_run_memory,
         )
-        return view_of(forked).model_dump()
+        # 상속은 fork 응답에만 싣는다 — 노출 별칭 → 원본 space id (요청하지 않았으면 빈 값)
+        inherited = {row.alias: row.space_id for row in runs.store.inherited(forked.run_id)}
+        return {**view_of(forked).model_dump(), "inherited_memory": inherited}
 
 
 def _build_view(record: BuildRecord) -> dict[str, Any]:

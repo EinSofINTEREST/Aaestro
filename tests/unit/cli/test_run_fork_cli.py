@@ -14,7 +14,12 @@ import pytest
 from aaestro.cli.main import main
 from aaestro.orchestrator.control import create_app
 from tests.unit.cli.test_control import serving
-from tests.unit.orchestrator.test_run_fork import scripted, service_of, three_node_mission
+from tests.unit.orchestrator.test_run_fork import (
+    mission_with_spaces,
+    scripted,
+    service_of,
+    three_node_mission,
+)
 
 
 @pytest.fixture
@@ -92,11 +97,38 @@ def test_run_fork_refusals_exit_nonzero(forkable, capsys):
     assert unknown == 1
     assert "NF_001" in capsys.readouterr().out
 
-    memory = main(
-        ["run-fork", "src", "--checkpoint", "nope", "--inherit-run-memory", "--control-url", url]
-    )
-    assert memory == 1
-    assert "inheriting run memory is not supported" in capsys.readouterr().out
+
+def test_run_fork_inherit_run_memory_reaches_the_server(capsys):
+    """플래그가 서버에 닿으면 원본의 run space 가 상속 행으로 남는다 (#365)."""
+    runs = service_of(mission_with_spaces("scratch"), scripted())
+
+    async def source() -> None:
+        await runs.submit("dep-1", {"query": "q"}, run_id="src")
+        await asyncio.gather(*runs.drivers.values())
+
+    asyncio.run(source())
+    capsys.readouterr()  # 원본 run 의 로그를 비운다
+    with serving(create_app(runs.store, runs=runs)) as url:
+        main(["--json", "run-checkpoints", "src", "--control-url", url])
+        checkpoint = output(capsys)["checkpoints"][1]["checkpoint"]
+        code = main(
+            [
+                "--json",
+                "run-fork",
+                "src",
+                "--checkpoint",
+                checkpoint,
+                "--inherit-run-memory",
+                "--run-id",
+                "fork-cli",
+                "--control-url",
+                url,
+            ]
+        )
+
+    assert code == 0
+    assert output(capsys)["run_id"] == "fork-cli"
+    assert [r.space_id for r in runs.store.inherited("fork-cli")] == ["run:src:scratch"]
 
 
 def test_run_checkpoints_passes_the_iteration(forkable, capsys):

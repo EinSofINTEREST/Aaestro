@@ -396,6 +396,64 @@ async def test_run_participation_cache_is_bounded(monkeypatch):
     assert "run-49" in {run for _, run in client._runs_denied}, "가장 최근 것이 남는다"  # noqa: SLF001
 
 
+def _answering(monkeypatch, body: dict) -> AccessClient:
+    client = AccessClient(base_url="http://cp", enforcer_token="t", component="memory")
+
+    async def answer(path: str, _body: dict) -> dict:
+        return body
+
+    monkeypatch.setattr(client, "_post", answer)
+    return client
+
+
+async def test_run_participation_returns_the_inherited_spaces(monkeypatch):
+    """fork 가 이어받은 run space 를 별칭 → (원본 run, 원본 별칭) 으로 돌려준다 (#365)."""
+    client = _answering(
+        monkeypatch,
+        {
+            "node": True,
+            "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
+            "inherited": {"origin.scratch": {"run_id": "src", "alias": "scratch"}},
+            "version": 1,
+        },
+    )
+
+    node, spaces, inherited, source = await client.run_participation("cred", "fork-1")
+
+    assert (node, source) == (True, DecisionSource.FRESH)
+    assert spaces == {"scratch": "memorysets/run-scratch@0.1.0"}
+    assert inherited == {"origin.scratch": ("src", "scratch")}
+    # 캐시 적중도 같은 모양이다
+    assert (await client.run_participation("cred", "fork-1"))[2] == inherited
+
+
+async def test_an_old_registry_answer_without_inherited_inherits_nothing(monkeypatch):
+    client = _answering(monkeypatch, {"node": True, "spaces": {}, "version": 1})
+
+    node, _, inherited, _ = await client.run_participation("cred", "fork-1")
+
+    assert node and inherited == {}
+
+
+@pytest.mark.parametrize(
+    "inherited",
+    [
+        [],
+        {"origin.a": "src"},
+        {"origin.a": {"run_id": "src"}},
+        {"origin.a": {"run_id": 1, "alias": "a"}},
+    ],
+)
+async def test_a_malformed_inherited_answer_is_undecidable(monkeypatch, inherited):
+    client = _answering(
+        monkeypatch, {"node": True, "spaces": {}, "inherited": inherited, "version": 1}
+    )
+
+    node, spaces, found, source = await client.run_participation("cred", "fork-1")
+
+    assert (node, spaces, found, source) == (False, {}, {}, DecisionSource.UNREACHABLE)
+
+
 async def test_decision_and_identity_caches_are_bounded(monkeypatch):
     """대상 · 자격은 호출자가 고른다 — 서로 다른 것을 물어도 캐시는 상한을 넘지 않는다 (#698)."""
     from aaestro.access import client as access_client
@@ -464,7 +522,7 @@ async def test_flooding_denials_does_not_evict_allowed_answers_during_an_outage(
     verdict = await client.decide("A", ResourceKind.EGRESS, "api.good:443")
     assert (verdict.allowed, verdict.source) == (True, DecisionSource.CACHE)
     assert await client.identify("A") == ("a", DecisionSource.CACHE)
-    node, _, source = await client.run_participation("A", "run-1")
+    node, _, _, source = await client.run_participation("A", "run-1")
     assert (node, source) == (True, DecisionSource.CACHE)
 
 
@@ -637,7 +695,7 @@ async def test_a_malformed_answer_is_undecidable_not_an_exception(client, regist
     assert (verdict.allowed, verdict.source) == (False, DecisionSource.UNREACHABLE)
     assert (await fresh.identify("cred"))[1] is DecisionSource.UNREACHABLE
     assert (await fresh.verify_ticket("t")).source is DecisionSource.UNREACHABLE
-    assert (await fresh.run_participation("cred", "r"))[2] is DecisionSource.UNREACHABLE
+    assert (await fresh.run_participation("cred", "r"))[3] is DecisionSource.UNREACHABLE
     await fresh.aclose()
 
 

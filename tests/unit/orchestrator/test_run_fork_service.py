@@ -30,8 +30,9 @@ from tests.unit.orchestrator.test_run_fork import (
 SOURCE_ITERATIONS = 3
 
 
-def three_node_service(max_failure_streak: int = 5):
+def three_node_service(max_failure_streak: int = 5, **spec: Any):
     return make_service(
+        **spec,
         service={
             "idle": {"min_delay_s": 30, "max_delay_s": 600},
             "max_failure_streak": max_failure_streak,
@@ -424,3 +425,19 @@ async def test_an_iteration_hint_that_misses_the_checkpoint_is_nf_001():
         await runs.fork("src", checkpoint, {}, new_run_id="fork-1", iteration=2)
 
     assert exc_info.value.code == ErrorCode.NF_001
+
+
+async def test_a_service_fork_inheriting_run_memory_records_its_rows():
+    spaced = three_node_service(
+        memory={"spaces": [{"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}]}
+    )
+    runtime = scripted()
+    runs, _ = await service_with_source(runtime, topology=spaced)
+    checkpoint = await checkpoint_in(runs, 1, "classifier")
+
+    await runs.fork("src", checkpoint, {}, new_run_id="fork-1", inherit_run_memory=True)
+    await run_until(runs, runtime, nodes=1)
+
+    [row] = runs.store.inherited("fork-1")
+    assert (row.alias, row.space_id) == ("origin.scratch", "run:src:scratch")
+    assert runs.store.get("fork-1").mode == "service"

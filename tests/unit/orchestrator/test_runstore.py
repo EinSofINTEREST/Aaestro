@@ -15,6 +15,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.run import RunManager, RunStatus, ServiceRunner
 from aaestro.orchestrator.runstore import (
     LIVE_STATUSES,
+    InheritedSpace,
     InMemoryRunStore,
     RunRecord,
     SqliteRunStore,
@@ -215,6 +216,71 @@ def test_the_sqlite_store_opens_a_database_from_before_forks(tmp_path):
         assert dict(store.get("run-old").forked_from) == {}
     finally:
         store.close()
+
+
+# --- fork 의 run space 상속 (#365) ----------------------------------------------
+
+
+def inherited_row(run_id: str = "run-1", alias: str = "scratch") -> InheritedSpace:
+    return InheritedSpace(run_id, f"origin.{alias}", "run-src", alias, f"run:run-src:{alias}")
+
+
+def test_create_stores_the_record_with_its_inherited_rows(store):
+    assert store.create(record(), inherited=[inherited_row()])
+
+    assert store.get("run-1") is not None
+    assert store.inherited("run-1") == (inherited_row(),)
+
+
+def test_a_create_that_loses_on_the_id_writes_no_rows(store):
+    store.create(record())
+
+    assert not store.create(record(), inherited=[inherited_row()])
+    assert store.inherited("run-1") == ()
+
+
+def test_upsert_leaves_the_inherited_rows_alone(store):
+    store.create(record(), inherited=[inherited_row()])
+
+    store.upsert(record(iteration=2))
+
+    assert store.inherited("run-1") == (inherited_row(),)
+
+
+def test_inheritors_finds_the_forks_of_a_space(store):
+    store.create(record("run-1"), inherited=[inherited_row("run-1")])
+    store.create(record("run-2"), inherited=[inherited_row("run-2"), inherited_row("run-2", "b")])
+    store.create(record("run-3"))
+
+    assert sorted(store.inheritors("run:run-src:scratch")) == ["run-1", "run-2"]
+    assert store.inheritors("run:run-src:b") == ("run-2",)
+    assert store.inheritors("run:other:scratch") == ()
+
+
+def test_a_read_only_store_over_a_database_without_the_table_inherits_nothing(tmp_path):
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path=path).close()
+    with sqlite3.connect(path) as old:
+        old.execute("DROP TABLE inherited_spaces")
+
+    store = SqliteRunStore(path=path, read_only=True)
+    try:
+        assert store.inherited("run-1") == ()
+        assert store.inheritors("run:run-src:scratch") == ()
+    finally:
+        store.close()
+
+
+def test_another_process_sees_the_inherited_rows(tmp_path):
+    path = tmp_path / "runs.db"
+    writer = SqliteRunStore(path=path)
+    reader = SqliteRunStore(path=path, read_only=True)
+    try:
+        writer.create(record(), inherited=[inherited_row()])
+        assert reader.inheritors("run:run-src:scratch") == ("run-1",)
+    finally:
+        writer.close()
+        reader.close()
 
 
 # --- run 참여 스냅샷 (#608) -------------------------------------------------------

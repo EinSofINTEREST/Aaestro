@@ -593,3 +593,19 @@ async def test_the_adapter_audits_a_malformed_draft_as_failed():
         "longterm",
         "researcher",
     )
+
+
+def test_inherited_spaces_resolve_to_the_source_space_read_only():
+    """상속 space 는 원본 space id 로 풀리고 쓸 수 없다 — 토큰의 run 은 fork 다 (#365)."""
+    token = build_token(
+        agent="a",
+        group=None,
+        run_spaces=[("scratch", "fork-1")],
+        run_id="fork-1",
+        inherited_spaces={"origin.scratch": ("src", "scratch")},
+    )
+
+    inherited = token.resolve("origin.scratch")
+    assert inherited is not None and inherited.space_id == "run:src:scratch"
+    assert not inherited.may_write("a")
+    assert token.run_id == "fork-1"

@@ -14,6 +14,7 @@ import httpx
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 
+from aaestro.access.model import MAX_TARGET_CHARS
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator.checkpoint import (
     CheckpointerKind,
@@ -24,7 +25,7 @@ from aaestro.orchestrator.checkpoint import (
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.run import RunManager
 from aaestro.orchestrator.runs import RunService
-from aaestro.orchestrator.runstore import InMemoryRunStore
+from aaestro.orchestrator.runstore import InheritedSpace, InMemoryRunStore
 from aaestro.orchestrator.submit import RunSubmitter
 from aaestro.runtime.deployments import DeploymentRecord, DeploymentStatus
 from tests.fixtures.fake_runtime import FakeRuntime
@@ -610,16 +611,141 @@ async def test_an_iteration_hint_on_a_mission_fork_is_400(served_runs):
     assert runs.store.get("fork-1") is None
 
 
-async def test_inheriting_run_memory_is_501(served_runs):
+SCRATCH = {"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}
+
+
+def mission_with_spaces(*aliases: str):
+    return make_mission(
+        nodes=THREE_NODES,
+        edges=[
+            {"from": "START", "to": "planner"},
+            {"from": "planner", "to": "researcher"},
+            {"from": "researcher", "to": "writer"},
+            {"from": "writer", "to": "END"},
+        ],
+        memory={"spaces": [{**SCRATCH, "as": alias} for alias in aliases]},
+    )
+
+
+@pytest.fixture
+async def served_spaces(request):
+    aliases = getattr(request, "param", ("scratch",))
+    runs = service_of(mission_with_spaces(*aliases), scripted())
+    await finished_source(runs)
+    app = create_app(runs.store, runs=runs)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as client:
+        yield runs, client
+
+
+async def test_fork_inheriting_run_memory_exposes_the_source_spaces_read_only(served_spaces):
+    runs, api = served_spaces
+    checkpoint = await checkpoint_before(runs, "researcher")
+
+    response = await api.post(
+        "/v1/runs/src/fork",
+        json={"checkpoint": checkpoint, "inherit_run_memory": True, "run_id": "fork-1"},
+    )
+    await settle(runs)
+
+    assert response.status_code == 202
+    assert response.json()["inherited_memory"] == {"origin.scratch": "run:src:scratch"}
+    [row] = runs.store.inherited("fork-1")
+    assert (row.alias, row.origin_run, row.origin_alias) == ("origin.scratch", "src", "scratch")
+    # 조회 표면은 그대로다 — 상속은 fork 응답에만
+    assert "inherited_memory" not in (await api.get("/v1/runs/fork-1")).json()
+
+
+async def test_a_fork_of_a_fork_flattens_inheritance_to_the_first_source(served_spaces):
+    runs, _ = served_spaces
+    checkpoint = await checkpoint_before(runs, "researcher")
+    await runs.fork("src", checkpoint, {}, new_run_id="fork-1", inherit_run_memory=True)
+    await settle(runs)
+    again = await checkpoint_before(runs, "writer", run_id="fork-1")
+
+    await runs.fork("fork-1", again, {}, new_run_id="fork-2", inherit_run_memory=True)
+    await settle(runs)
+
+    rows = {
+        r.alias: (r.origin_run, r.origin_alias, r.space_id) for r in runs.store.inherited("fork-2")
+    }
+    assert rows == {
+        "origin.scratch": ("fork-1", "scratch", "run:fork-1:scratch"),
+        "origin.origin.scratch": ("src", "scratch", "run:src:scratch"),
+    }
+    assert sorted(runs.store.inheritors("run:src:scratch")) == ["fork-1", "fork-2"]
+
+
+@pytest.mark.parametrize("served_spaces", [("scratch", "origin.scratch")], indirect=True)
+async def test_an_inherited_alias_colliding_with_the_fork_own_space_is_400(served_spaces):
+    runs, api = served_spaces
+    checkpoint = await checkpoint_before(runs, "researcher")
+
+    response = await api.post(
+        "/v1/runs/src/fork",
+        json={"checkpoint": checkpoint, "inherit_run_memory": True, "run_id": "fork-1"},
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.VAL_002
+    assert error["details"] == {"field": "inherit_run_memory", "reason": "alias_conflict"}
+    assert runs.store.get("fork-1") is None
+    assert "fork-1" not in runs.drivers
+
+
+async def test_an_inherited_alias_past_the_length_rule_is_400(served_spaces, monkeypatch):
+    """평탄화로 길어진 노출 별칭은 space id 가 유효해도 거절한다 — 기록은 남지 않는다."""
+    runs, api = served_spaces
+    checkpoint = await checkpoint_before(runs, "researcher")
+    origin_alias = "a" * (MAX_TARGET_CHARS - len("origin.origin.") + 1)
+    old = InheritedSpace(
+        "src", f"origin.{origin_alias}", "old", origin_alias, f"run:old:{origin_alias}"
+    )
+    original = runs.store.inherited
+    monkeypatch.setattr(
+        runs.store, "inherited", lambda run_id: (old,) if run_id == "src" else original(run_id)
+    )
+
+    response = await api.post(
+        "/v1/runs/src/fork",
+        json={"checkpoint": checkpoint, "inherit_run_memory": True, "run_id": "fork-1"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["details"] == {
+        "field": "inherit_run_memory",
+        "reason": "alias_invalid",
+    }
+    assert runs.store.get("fork-1") is None
+    assert "fork-1" not in runs.drivers
+
+
+async def test_inheriting_from_a_run_without_run_spaces_inherits_nothing(served_runs):
     runs, _, api = served_runs
     checkpoint = await checkpoint_before(runs, "researcher")
 
     response = await api.post(
-        "/v1/runs/src/fork", json={"checkpoint": checkpoint, "inherit_run_memory": True}
+        "/v1/runs/src/fork",
+        json={"checkpoint": checkpoint, "inherit_run_memory": True, "run_id": "fork-1"},
     )
 
-    assert response.status_code == 501
-    assert runs.drivers == {}
+    assert response.status_code == 202
+    assert response.json()["inherited_memory"] == {}
+    assert runs.store.inherited("fork-1") == ()
+
+
+async def test_a_fork_without_inheritance_records_no_rows(served_spaces):
+    runs, api = served_spaces
+    checkpoint = await checkpoint_before(runs, "researcher")
+
+    response = await api.post("/v1/runs/src/fork", json={"checkpoint": checkpoint, "run_id": "f"})
+
+    assert response.status_code == 202
+    assert response.json()["inherited_memory"] == {}
+    assert runs.store.inherited("f") == ()
+    assert runs.store.inheritors("run:src:scratch") == ()
 
 
 async def test_a_memory_checkpointer_is_501_for_both_routes():

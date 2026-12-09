@@ -23,6 +23,7 @@ from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.config import load_config
 from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.manifest import MemoryMode
 from aaestro.memory.bootstrap import build_deployment
 from aaestro.memory.client import HttpMemoryAccess
 from aaestro.memory.gate import RegistryGate
@@ -338,3 +339,34 @@ async def test_narrow_space_id_at_target_limit_is_still_asked() -> None:
 
     assert client.targets == [at_limit]
     assert [s.space_id for s in narrowed.spaces] == [at_limit]
+
+
+class _ModeRecordingClient:
+    """레지스트리가 무엇이든 허용한다 — 강제 지점이 어떤 mode 로 묻는지만 기록한다 (#365)."""
+
+    def __init__(self) -> None:
+        self.asked: dict[str, Mode] = {}
+
+    async def decide(
+        self, presented: str, kind: ResourceKind, target: str, mode: Mode
+    ) -> SimpleNamespace:
+        self.asked[target] = mode
+        return SimpleNamespace(allowed=True, source=DecisionSource.FRESH)
+
+
+async def test_narrow_asks_and_keeps_an_inherited_space_read_only_on_a_write() -> None:
+    """판정이 rw 를 줘도 상속 space 는 읽기로 묻고 읽기로 담는다 — 자기 run space 는 쓰기다."""
+    client = _ModeRecordingClient()
+    gate = RegistryGate(client=client, catalog=Catalog.under(REPO_ROOT))  # type: ignore[arg-type]
+    token = gate._declared(  # noqa: SLF001
+        "planner",
+        "fork-1",
+        None,
+        {"origin.scratch": ("src", "scratch")},
+    )
+
+    narrowed = await gate.narrow("cred", token, ["origin.scratch"], write=True)
+
+    assert client.asked == {"run:src:scratch": Mode.RO}
+    [space] = narrowed.spaces
+    assert space.mode is MemoryMode.RO and space.writers == ()

@@ -101,6 +101,10 @@ class RunView:
     version: int
     valid_until: float | None = None
     """이 답을 쓸 수 있는 마지막 시각 (epoch 초) — 표에 기댄 답 (``caller_in_run``) 만 채운다."""
+    inherited: dict[str, tuple[str, str]] = field(default_factory=dict)
+    """fork 가 이어받은 run space — 노출 별칭 → (원본 run, 원본 별칭) (#365).
+
+    노드가 아니면 비어 있다."""
 
 
 DECLARATIONS_POLL_S = 2.0
@@ -338,8 +342,17 @@ class AccessRegistry:
         )
         if record is None:
             return RunView(identity.agent, node=False, spaces={}, version=version)
+        runs = baseline.runs if isinstance(baseline, MemoryBaseline) else None
+        inherited = {
+            row.alias: (row.origin_run, row.origin_alias)
+            for row in (runs.inherited(run_id) if runs is not None else ())
+        }
         return RunView(
-            identity.agent, node=True, spaces=dict(record.memory_spaces), version=version
+            identity.agent,
+            node=True,
+            spaces=dict(record.memory_spaces),
+            version=version,
+            inherited=inherited,
         )
 
     # --- A2A 호출 표 ------------------------------------------------------------

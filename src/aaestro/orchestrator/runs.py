@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -18,12 +19,14 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
 
+from aaestro.access.model import target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.manifest import MEMORY_ALIAS_CHARS
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.checkpoint import durable_checkpointer
 from aaestro.orchestrator.models import with_recorded_overrides
 from aaestro.orchestrator.run import RunStatus, run_refused
-from aaestro.orchestrator.runstore import RunRecord, participation
+from aaestro.orchestrator.runstore import InheritedSpace, RunRecord, participation
 from aaestro.resilience import cancel_all_and_wait
 from aaestro.runtime.deployments import DeploymentStatus
 
@@ -46,8 +49,22 @@ DEFAULT_MAX_RESULTS = 256
 """프로세스 메모리에 쥐는 완주 결과 수 — 넘치면 오래된 것부터 버린다."""
 
 
+INHERITED_PREFIX = "origin."
+"""fork 가 이어받은 run space 의 별칭 머리 — 원본 별칭 앞에 붙는다 (#365)."""
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _inheritance_refused(reason: str) -> AaestroError:
+    """상속을 만들 수 없는 fork — 기록을 만들기 전에 거절한다. 별칭 값은 싣지 않는다."""
+    return AaestroError(
+        category=ErrorCategory.VALIDATION,
+        code=ErrorCode.VAL_002,
+        message="run memory cannot be inherited",
+        details={"field": "inherit_run_memory", "reason": reason},
+    )
 
 
 class RoutedClients(Mapping[str, "ControlClient"]):
@@ -277,6 +294,7 @@ class RunService:
         *,
         new_run_id: str | None = None,
         iteration: int | None = None,
+        inherit_run_memory: bool = False,
     ) -> RunRecord:
         """Start a new run from a checkpoint of another run, with a state patch (#365).
 
@@ -289,12 +307,15 @@ class RunService:
         같은 최근 iteration 몇 개에서 찾는다 — 그 밖이면 ``NF_001``, mission 에 ``iteration``
         은 ``VAL_002``.
 
-        **전제**: 호출자가 fork 할 수 있는 run 인지 먼저 거른다 — durable checkpointer, run memory
-        상속 없음 (HTTP 표면의 501).
+        ``inherit_run_memory`` 면 원본 run 의 run space (와 원본이 이어받은 것) 를 ``origin.<별칭>``
+        으로 읽기 전용으로 잇는다 — 그 행은 새 run 기록과 함께 저장소에 남는다.
+
+        **전제**: 호출자가 fork 할 수 있는 run 인지 먼저 거른다 — durable checkpointer.
 
         Raises:
             AaestroError: ``NF_001`` (run · checkpoint 없음), ``VAL_002`` (patch · 끝난
-                checkpoint), ``GRAPH_006`` (새 run id 에 기록이 있음).
+                checkpoint · 상속 별칭이 겹치거나 형식이 틀림), ``GRAPH_006`` (새 run id 에 기록이
+                있음).
         """
         record = self._known(run_id)
         topology = with_recorded_overrides(self.catalog.graph(record.graph), record.model_overrides)
@@ -309,6 +330,7 @@ class RunService:
         )
         deployment_id = record.deployment_id or self._sole_ready_deployment(record)
         forked = new_run_id or f"run-{uuid.uuid4().hex[:12]}"
+        inherited = self._inheritance(record, forked, topology) if inherit_run_memory else ()
         until = self._announce(
             forked,
             topology,
@@ -316,6 +338,7 @@ class RunService:
             deployment_id=deployment_id,
             create=True,
             forked_from={"run_id": run_id, "checkpoint": checkpoint_id},
+            inherited=inherited,
         )
         try:
             until = await self.submitter.prepare_fork(
@@ -343,6 +366,7 @@ class RunService:
             forked_from_run=run_id,
             forked_from_checkpoint=checkpoint_id,
             patched_fields=len(state_patch),
+            inherited_spaces=len(inherited),
             # service run 로그는 iteration 을 싣는다 (05 Per-Component Required Fields)
             **({} if point.iteration is None else {"iteration": point.iteration}),
         )
@@ -451,35 +475,76 @@ class RunService:
         deployment_id: str = "",
         create: bool = False,
         forked_from: Mapping[str, str] | None = None,
+        inherited: tuple[InheritedSpace, ...] = (),
     ) -> float:
         """run 기록을 이 프로세스의 소유 · 임대로 남기고, 쓴 임대 만료를 돌려준다."""
-        # 비워 보내도 저장소가 기존 override 를 보존한다 — resume 의 재공지가 지우지 않는다
-        write = self.store.create if create else self.store.upsert
         # 새 기록은 처음부터 이 프로세스의 임대를 쥔다 — 소유자 없는 running 은 만료로 보여
         # 드라이버가 뜨기 전에 다른 프로세스의 재개가 가져갈 수 있다 (#723)
         lease = self.submitter.manager.lease
         until = lease.until()
-        written = write(
-            RunRecord(
-                run_id=run_id,
-                graph=topology.metadata.name,
-                mode=str(topology.spec.mode),
-                status=str(RunStatus.RUNNING),
-                updated_at=_now(),
-                model_overrides={k: dict(v) for k, v in (model_overrides or {}).items()},
-                owner=lease.owner,
-                lease_until=until,
-                deployment_id=deployment_id,
-                forked_from=forked_from or {},
-                # 저장소는 처음 기록에서만 받는다 — resume 의 재공지가 현재 그래프로 덮지 않는다
-                **participation(topology),
-            )
+        record = RunRecord(
+            run_id=run_id,
+            graph=topology.metadata.name,
+            mode=str(topology.spec.mode),
+            status=str(RunStatus.RUNNING),
+            updated_at=_now(),
+            model_overrides={k: dict(v) for k, v in (model_overrides or {}).items()},
+            owner=lease.owner,
+            lease_until=until,
+            deployment_id=deployment_id,
+            forked_from=forked_from or {},
+            # 저장소는 처음 기록에서만 받는다 — resume 의 재공지가 현재 그래프로 덮지 않는다
+            **participation(topology),
+        )
+        # 비워 보내도 저장소가 기존 override 를 보존한다 — resume 의 재공지가 지우지 않는다
+        written = (
+            self.store.create(record, inherited=inherited) if create else self.store.upsert(record)
         )
         if not written:
             # 새 제출이면 같은 id 의 기록이 이미 있고, 재공지면 다른 프로세스가 소유한 run
             # 기록이다 (같은 id 의 service run) — 202 를 내지 않는다
             raise run_refused(run_id, topology.metadata.name)
         return until
+
+    def _inheritance(
+        self, origin: RunRecord, forked: str, topology: GraphTopology
+    ) -> tuple[InheritedSpace, ...]:
+        """fork 가 읽을 원본의 run space — 원본의 것과 원본이 이어받은 것을 한 단으로 편다 (#365).
+
+        행은 원본 space id 를 그대로 가리킨다 — 판정이 계보를 따라가지 않고 이 행만 읽는다.
+        """
+        rows = [
+            InheritedSpace(
+                forked,
+                f"{INHERITED_PREFIX}{alias}",
+                origin.run_id,
+                alias,
+                f"run:{origin.run_id}:{alias}",
+            )
+            for alias in origin.memory_spaces
+        ] + [
+            InheritedSpace(
+                forked,
+                f"{INHERITED_PREFIX}{row.alias}",
+                row.origin_run,
+                row.origin_alias,
+                row.space_id,
+            )
+            for row in self.store.inherited(origin.run_id)
+        ]
+        taken = set(participation(topology)["memory_spaces"])
+        for row in rows:
+            if row.alias in taken:
+                raise _inheritance_refused("alias_conflict")
+            taken.add(row.alias)
+            # 별칭은 평탄화할 때마다 길어진다 — space id 와 같은 길이 규칙으로 묶는다
+            if (
+                re.fullmatch(MEMORY_ALIAS_CHARS, row.alias) is None
+                or not target_is_valid(row.alias)
+                or not target_is_valid(row.space_id)
+            ):
+                raise _inheritance_refused("alias_invalid")
+        return tuple(rows)
 
     def _sole_ready_deployment(self, record: RunRecord) -> str:
         """배포가 없는 옛 기록 (#476) 이 이어갈 배포 — 그 그래프의 READY 배포가 하나일 때만."""
