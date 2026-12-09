@@ -1063,15 +1063,18 @@ async def _run_threads(
 ) -> list[tuple[str, int | None]]:
     """run 의 checkpoint thread 와 그 service iteration — 최신순. mission 은 run id 하나다.
 
-    service 는 이 run id 의 iteration thread 만 본다 (재개로 이어진 앞 세대의 thread 는 그 run 의
-    것이다). 기록의 회차 뒤에도 thread 가 있을 수 있어 (`_resume_point` 와 같은 사정) 더 찾는다.
+    service 는 이 run id 의 iteration thread 만, 최근 ``RECENT_CHECKPOINT_ITERATIONS`` 개까지 본다
+    (재개로 이어진 앞 세대의 thread 는 그 run 의 것이다). 기록의 회차 뒤에도 thread 가 있을 수 있어
+    (`_resume_point` 와 같은 사정) 더 찾는다.
     """
     if topology.spec.mode is not GraphMode.SERVICE:
         return [(run_id, None)]
     last = iteration
     while (await graph.aget_state(_thread_config(iteration_thread(run_id, last)))).values:
         last += 1
-    return [(iteration_thread(run_id, at), at) for at in range(last - 1, -1, -1)]
+    # 과거 iteration 전부를 만들지 않는다 — 회차가 수백만이어도 최근 몇 개만 본다
+    oldest = max(last - RECENT_CHECKPOINT_ITERATIONS, 0)
+    return [(iteration_thread(run_id, at), at) for at in range(last - 1, oldest - 1, -1)]
 
 
 async def _searched_threads(
@@ -1086,8 +1089,7 @@ async def _searched_threads(
         raise _patch_error("only service runs have iterations", run_id=run_id)
     if only is not None:
         return [(iteration_thread(run_id, only), only)]
-    threads = await _run_threads(graph, topology, run_id, iteration)
-    return threads[:RECENT_CHECKPOINT_ITERATIONS] if service else threads
+    return await _run_threads(graph, topology, run_id, iteration)
 
 
 def _is_boundary(snapshot: StateSnapshot, topology: GraphTopology) -> bool:

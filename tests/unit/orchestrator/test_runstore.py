@@ -271,6 +271,50 @@ def test_a_read_only_store_over_a_database_without_the_table_inherits_nothing(tm
         store.close()
 
 
+@pytest.mark.parametrize(
+    ("read", "column"),
+    [
+        *[("inherited", c) for c in ("alias", "origin_run", "origin_alias", "space_id")],
+        # inheritors 는 run_id 만 읽는다
+        ("inheritors", "run_id"),
+    ],
+)
+def test_a_malformed_inherited_row_reads_as_permanent_stor_003(tmp_path, read, column):
+    store = SqliteRunStore(path=tmp_path / "runs.db")
+    try:
+        store.create(record(), inherited=[inherited_row()])
+        store._conn.execute(  # noqa: SLF001
+            f"UPDATE inherited_spaces SET {column} = ?",  # noqa: S608
+            (b"x",),
+        )
+
+        with pytest.raises(AaestroError) as caught:
+            if read == "inherited":
+                store.inherited("run-1")
+            else:
+                store.inheritors("run:run-src:scratch")
+    finally:
+        store.close()
+
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+    assert isinstance(caught.value.__cause__, ValueError)
+
+
+def test_a_failed_inherited_row_insert_rolls_back_the_record(tmp_path):
+    store = SqliteRunStore(path=tmp_path / "runs.db")
+    try:
+        # 같은 (run, alias) 두 행 — 두 번째 INSERT 가 기본 키로 실패한다
+        with pytest.raises(AaestroError) as caught:
+            store.create(record(), inherited=[inherited_row(), inherited_row()])
+
+        assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+        assert isinstance(caught.value.__cause__, sqlite3.IntegrityError)
+        assert store.get("run-1") is None
+        assert store.inherited("run-1") == ()
+    finally:
+        store.close()
+
+
 def test_another_process_sees_the_inherited_rows(tmp_path):
     path = tmp_path / "runs.db"
     writer = SqliteRunStore(path=path)
@@ -637,9 +681,21 @@ def _close_with_broken_connection(store: SqliteRunStore) -> None:
         lambda s: s.list(mode="mission"),
         lambda s: s.request_drain("run-1"),
         lambda s: s.liveness(),
+        lambda s: s.inherited("run-1"),
+        lambda s: s.inheritors("run:run-src:scratch"),
         _close_with_broken_connection,
     ],
-    ids=["upsert", "get", "list", "list-by-mode", "request_drain", "liveness", "close"],
+    ids=[
+        "upsert",
+        "get",
+        "list",
+        "list-by-mode",
+        "request_drain",
+        "liveness",
+        "inherited",
+        "inheritors",
+        "close",
+    ],
 )
 def test_sqlite_methods_convert_database_errors_to_stor_003(tmp_path, call):
     """모든 공개 메서드가 같은 boundary 변환을 한다 — 호출자는 sqlite 예외 타입을 몰라도 된다."""
@@ -697,6 +753,8 @@ _RUN_STORE_CALLS = {
     "list-by-mode": lambda s: s.list(mode="mission"),
     "request_drain": lambda s: s.request_drain("run-1"),
     "liveness": lambda s: s.liveness(),
+    "inherited": lambda s: s.inherited("run-1"),
+    "inheritors": lambda s: s.inheritors("run:run-src:scratch"),
 }
 
 
@@ -716,7 +774,7 @@ def test_sqlite_methods_on_a_broken_schema_raise_permanent_stor_003(tmp_path):
 
     path = tmp_path / "runs.db"
     store = SqliteRunStore(path=path)
-    drop_tables(path, ("runs",))
+    drop_tables(path, ("runs", "inherited_spaces"))
     try:
         check_broken_is_permanent(store, _RUN_STORE_CALLS)
     finally:

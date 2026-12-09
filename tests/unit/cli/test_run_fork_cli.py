@@ -95,7 +95,22 @@ def test_run_fork_refusals_exit_nonzero(forkable, capsys):
 
     unknown = main(["run-fork", "src", "--checkpoint", "nope", "--control-url", url])
     assert unknown == 1
-    assert "NF_001" in capsys.readouterr().out
+    printed = capsys.readouterr().out
+    assert "NF_001" in printed
+    # 있는 run 의 모르는 checkpoint 를 "unknown run" 으로 바꿔 보이지 않는다
+    assert "unknown checkpoint" in printed
+    assert "unknown run" not in printed
+
+
+def test_run_fork_of_an_unknown_run_still_says_unknown_run(forkable, capsys):
+    _runs, _runtime, url = forkable
+
+    code = main(["run-fork", "ghost", "--checkpoint", "nope", "--control-url", url])
+
+    assert code == 1
+    printed = capsys.readouterr().out
+    assert "NF_001" in printed
+    assert "unknown run" in printed
 
 
 def test_run_fork_inherit_run_memory_reaches_the_server(capsys):

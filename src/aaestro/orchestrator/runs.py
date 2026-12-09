@@ -339,6 +339,9 @@ class RunService:
             create=True,
             forked_from={"run_id": run_id, "checkpoint": checkpoint_id},
             inherited=inherited,
+            # service fork 는 고른 iteration 의 thread 에 복사한다 — 구동 전에 죽어도 재개가
+            # 그 thread 를 찾게 처음 기록에 그 회차를 쓴다
+            iteration=point.iteration or 0,
         )
         try:
             until = await self.submitter.prepare_fork(
@@ -476,6 +479,7 @@ class RunService:
         create: bool = False,
         forked_from: Mapping[str, str] | None = None,
         inherited: tuple[InheritedSpace, ...] = (),
+        iteration: int = 0,
     ) -> float:
         """run 기록을 이 프로세스의 소유 · 임대로 남기고, 쓴 임대 만료를 돌려준다."""
         # 새 기록은 처음부터 이 프로세스의 임대를 쥔다 — 소유자 없는 running 은 만료로 보여
@@ -487,6 +491,7 @@ class RunService:
             graph=topology.metadata.name,
             mode=str(topology.spec.mode),
             status=str(RunStatus.RUNNING),
+            iteration=iteration,
             updated_at=_now(),
             model_overrides={k: dict(v) for k, v in (model_overrides or {}).items()},
             owner=lease.owner,

@@ -825,7 +825,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 거절: 모르는 run 은 `404` (`NF_001`), mission run 에 `iteration` 을 주거나 음수 · 정수가 아니면 `400` (`VAL_002`),
 목록을 읽다가 checkpointer 가 실패하면 `500` (`STOR_002`), control plane 의 checkpointer 가 durable 이 아니면
-(`orchestrator.checkpointer: memory`) `501` (legacy 형태, [Errors](#errors)) — 나열하거나 fork 할 것이
+(`orchestrator.checkpointer: memory`) `501` (legacy 형태, [에러](#에러)) — 나열하거나 fork 할 것이
 남지 않는다.
 
 ### `POST /v1/runs/{run_id}/fork`
@@ -888,7 +888,7 @@ service run 의 checkpoint 는 목록이 보여 주는 것과 같은 iteration �
 | `404` | `NF_001` | 모르는 run 이거나, 찾는 iteration 안에서 checkpoint 가 **이 run 의 것이** 아니다 (다른 run 의 id 포함). |
 | `409` | `GRAPH_006` | 새 `run_id` 에 이미 기록이 있다. |
 | `500` | `STOR_001` / `STOR_002` | checkpoint 복사가 실패했다. 복사는 응답 **전에** 일어나므로 `202` 가 아니라 이 응답이 나가고, 새 run 의 기록은 `failed` 로 남는다. |
-| `501` | legacy 형태 ([Errors](#errors)) | checkpointer 가 durable 이 아니다 (`orchestrator.checkpointer: memory`). |
+| `501` | legacy 형태 ([에러](#에러)) | checkpointer 가 durable 이 아니다 (`orchestrator.checkpointer: memory`). |
 
 #### fork 가 되돌리지 않는 것
 

@@ -242,9 +242,11 @@ class ControlClient:
         inherit_run_memory: bool = False,
     ) -> dict[str, Any]:
         """checkpoint 에서 state 를 고쳐 새 run 으로 돌린다 (#365). 즉시 돌아온다."""
+        # fork 의 404 는 둘이다 (모르는 run / 모르는 checkpoint) — 서버의 사유를 그대로 옮긴다
         result: dict[str, Any] = self._request(
             "POST",
             f"/v1/runs/{run_id}/fork",
+            run_scoped=False,
             body={
                 "checkpoint": checkpoint,
                 "state_patch": state_patch or {},

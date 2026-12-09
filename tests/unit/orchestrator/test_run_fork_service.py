@@ -7,6 +7,8 @@ fork run 의 진행은 이벤트 루프 양보 (sleep(0)) 로만 기다린다 (0
 from __future__ import annotations
 
 import asyncio
+import time
+from types import SimpleNamespace
 from typing import Any
 
 import httpx
@@ -14,10 +16,14 @@ import pytest
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator.control import create_app
-from aaestro.orchestrator.run import RunManager, iteration_thread
+from aaestro.orchestrator.run import RunLease, RunManager, iteration_thread
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from aaestro.orchestrator.submit import RunSubmitter
+from aaestro.orchestrator.submit import (
+    RECENT_CHECKPOINT_ITERATIONS,
+    RunSubmitter,
+    _searched_threads,
+)
 from tests.fixtures.fake_runtime import FakeRuntime
 from tests.fixtures.topologies import make_service
 from tests.unit.orchestrator.test_run_fork import (
@@ -441,3 +447,45 @@ async def test_a_service_fork_inheriting_run_memory_records_its_rows():
     [row] = runs.store.inherited("fork-1")
     assert (row.alias, row.space_id) == ("origin.scratch", "run:src:scratch")
     assert runs.store.get("fork-1").mode == "service"
+
+
+async def test_the_searched_threads_of_a_huge_iteration_are_bounded():
+    class EmptyGraph:
+        async def aget_state(self, config):
+            return SimpleNamespace(values={})
+
+    huge = 10**9
+    threads = await _searched_threads(EmptyGraph(), three_node_service(), "src", huge, None)
+
+    # 과거 iteration 전부가 아니라 최근 몇 개만 만든다
+    assert len(threads) == RECENT_CHECKPOINT_ITERATIONS
+    assert threads[0] == (iteration_thread("src", huge - 1), huge - 1)
+    assert threads[-1][1] == huge - RECENT_CHECKPOINT_ITERATIONS
+
+
+async def test_a_service_fork_whose_process_died_before_driving_resumes_from_its_copy(
+    monkeypatch,
+):
+    runtime = scripted()
+    topology = three_node_service()
+    runs, saver = await service_with_source(runtime, topology=topology)
+    checkpoint = await checkpoint_in(runs, 1, "classifier")
+
+    async def died(*args, **kwargs):
+        return None  # prepare_fork 는 복사했고, 구동이 뜨기 전에 프로세스가 끊겼다
+
+    monkeypatch.setattr(runs.submitter, "fork_service", died)
+    await runs.fork("src", checkpoint, {"feeds": ["patched"]}, new_run_id="fork-1")
+    # 처음 기록이 복사한 iteration 을 가리켜야 재개가 그 thread 를 찾는다
+    assert runs.store.get("fork-1").iteration == 1
+
+    # 다른 프로세스 — 시계가 죽은 소유자의 임대 만료 뒤다
+    later = RunManager(store=runs.store, lease=RunLease(clock=lambda: time.time() + 3600))
+    other = RunSubmitter(runtime=runtime, manager=later, checkpointer=saver)
+    resumed = await other.resume_service(topology, "fork-1", max_iterations=3)
+    await asyncio.wait_for(other.services[resumed.run_id], timeout=10)
+
+    # 진행 중이던 회차는 실패로 보고 그 입력 (원본 입력 + patch) 으로 다음 회차를 연다
+    assert resumed.run_id == "fork-1"
+    watcher = [t for t in fork_tasks(runtime) if t.node_id == "watcher"]
+    assert watcher[0].input == {"feeds": ["patched"]}
