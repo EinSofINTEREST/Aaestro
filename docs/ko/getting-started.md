@@ -109,7 +109,7 @@ secret 값이 어디 있는지는 `runtime.secrets` 가 정합니다 (`source: f
 <secrets dir>/agents/researcher/<KEY>      # 한 에이전트의 local 키
 ```
 
-```yaml
+```text
 # configs/dev.yaml
 runtime:
   secrets: {source: files, dir: /etc/aaestro/secrets}   # 절대 경로, 저장소 밖

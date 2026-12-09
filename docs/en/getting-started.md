@@ -109,7 +109,7 @@ repository — the value is the file content, never put it in a declaration:
 <secrets dir>/agents/researcher/<KEY>      # local keys of one agent
 ```
 
-```yaml
+```text
 # configs/dev.yaml
 runtime:
   secrets: {source: files, dir: /etc/aaestro/secrets}   # absolute, outside the repository
