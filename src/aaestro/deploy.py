@@ -38,6 +38,7 @@ from aaestro.orchestrator.compaction import (
 from aaestro.orchestrator.compaction_schema import compaction_problems, list_fields
 from aaestro.orchestrator.state import (
     decision_output_type_mismatches,
+    delivery_needs_root,
     null_rejecting_decision_outputs,
     resolve_graph_state,
     state_fields,
@@ -241,6 +242,7 @@ class DeployValidator:
             findings.extend(self._check_decision_nodes(topology))
             findings.extend(self._check_decision_outputs(topology))
             findings.extend(self._check_state_compaction(topology))
+            findings.extend(self._check_delivery_budget(topology))
             warnings.extend(self._warn_unbounded_state(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
 
@@ -397,6 +399,25 @@ class DeployValidator:
                     )
                 )
         return findings
+
+    # --- 11a. 전달 예산 원문 저장소 ------------------------------------------
+
+    def _check_delivery_budget(self, topology: GraphTopology) -> list[Finding]:
+        """``overflow: reference`` 노드는 원문을 둘 저장소가 있어야 한다 (#372)."""
+        nodes = delivery_needs_root(topology)
+        if not nodes or self.state_artifacts:
+            return []
+        return [
+            Finding(
+                check="delivery_budget",
+                code=ErrorCode.GRAPH_001,
+                message=(
+                    "reference delivery needs somewhere to keep the originals — "
+                    f"set {STATE_ARTIFACT_SETTING}"
+                ),
+                details={"graph": topology.metadata.name, "nodes": nodes},
+            )
+        ]
 
     # --- 11. state 압축 선언 ------------------------------------------------
 

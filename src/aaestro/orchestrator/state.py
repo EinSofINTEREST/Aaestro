@@ -9,10 +9,15 @@ from __future__ import annotations
 import copy
 import json
 from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
+import structlog
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 
+from aaestro.artifacts.delivery import delivered_store
+from aaestro.core.agent import is_delivered_value
 from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import (
     AaestroError,
@@ -21,6 +26,7 @@ from aaestro.core.errors import (
     field_problems,
     raise_detached,
 )
+from aaestro.core.manifest import agent_name
 from aaestro.core.topology import (
     NULLABLE_DECISION_OUTPUTS,
     GraphTopology,
@@ -29,6 +35,9 @@ from aaestro.core.topology import (
     StateSpec,
     resolve_import_ref,
 )
+from aaestro.orchestrator.state_artifacts import delivered_key
+
+log = structlog.get_logger()
 
 _STATE_PREFIX = "state."
 _OUTPUT_PREFIX = "output."
@@ -192,20 +201,85 @@ def extract_input(
     return extracted
 
 
-def check_input_budget(node: NodeSpec, values: Mapping[str, Any]) -> None:
-    """Fail the node when ``overflow: fail`` and its input exceeds the budget.
+SUMMARY_CHARS = 200
+"""치환 객체 ``summary`` 의 길이 상한 — 앞부분 발췌라 값이 같으면 글자 하나까지 같다."""
 
-    ``overflow: fail`` 예산을 넘긴 입력이면 runtime 을 부르기 전에 ``VAL_002`` 로 거절한다.
-    값은 details 에 싣지 않는다 — 이름과 수치만.
+
+@dataclass(frozen=True)
+class DeliveryTarget:
+    """Where a ``reference`` node's originals go — the mount source and the run's deployment.
+
+    ``reference`` 치환의 원문을 둘 곳. 쓰는 쪽과 runtime 의 읽기 전용 마운트가 같은 절대 경로를
+    봐야 하므로 루트는 만들 때 한 번 절대 경로로 굳힌다.
+    """
+
+    state_root: Path
+    deployment_of: Callable[[str], str | None]
+    """run id → 배포 id. 라우팅이 쓰는 run 기록과 같은 값이어야 마운트가 맞다."""
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "state_root", Path(self.state_root).resolve())
+
+
+def _delivery_error(message: str, **details: Any) -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.GRAPH,
+        code=ErrorCode.GRAPH_001,
+        message=message,
+        details=details,
+    )
+
+
+def delivery_needs_root(topology: GraphTopology) -> list[str]:
+    """Ids of the nodes whose ``overflow: reference`` needs somewhere to keep originals.
+
+    원문을 둘 곳이 있어야 하는 노드 — 배포 검증과 run 시작이 같은 판정을 쓴다.
+    """
+    return [
+        node.id
+        for node in topology.spec.nodes
+        if node.input_budget is not None and node.input_budget.overflow == "reference"
+    ]
+
+
+def _substitute(text: str, tokens: int, ref: str | None) -> dict[str, Any]:
+    summary = text[:SUMMARY_CHARS]
+    if ref is None:
+        return {"summary": summary, "tokens": tokens}
+    return {"summary": summary, "artifact_ref": ref, "tokens": tokens}
+
+
+async def deliver_inputs(
+    node: NodeSpec,
+    values: dict[str, Any],
+    *,
+    graph: str,
+    run_id: str,
+    delivery: DeliveryTarget | None,
+) -> dict[str, Any]:
+    """Fit a node's input into its ``input_budget`` — substitute the biggest values first.
+
+    예산을 넘긴 입력의 큰 값부터 치환 객체로 갈아 끼운다 (같은 입력은 바이트까지 같은 결과 —
+    agentd 의 멱등 합류가 입력이 아니라 task_id 로 합치므로 재시도가 같은 입력을 봐야 한다).
+    ``fail`` 이면 ``VAL_002``. 예산 안이면 입력을 그대로 돌려준다.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` (``overflow: fail``), GRAPH/``GRAPH_001`` if a
+            ``reference`` node has nowhere to keep originals.
     """
     budget = node.input_budget
-    if budget is None or budget.overflow != "fail":
-        return
+    if budget is None:
+        return values
     # 오케스트레이터 계층이 memory 를 모듈 수준에서 끌어오지 않게 lazy import
-    from aaestro.memory.recall import estimate_tokens
+    from aaestro.memory.recall import estimate_tokens, token_text
 
-    total = sum(estimate_tokens(v) for v in values.values())
-    if total > budget.tokens:
+    sizes = {key: estimate_tokens(value) for key, value in values.items()}
+    # 목적지는 예산 판정보다 먼저 — 입력 크기로 결과가 갈리지 않게 (디렉토리는 put 에서만 생긴다)
+    store = _delivered_store(node, run_id, delivery) if budget.overflow == "reference" else None
+    total = sum(sizes.values())
+    if total <= budget.tokens:
+        return values
+    if budget.overflow == "fail":
         raise AaestroError(
             category=ErrorCategory.VALIDATION,
             code=ErrorCode.VAL_002,
@@ -218,6 +292,55 @@ def check_input_budget(node: NodeSpec, values: Mapping[str, Any]) -> None:
                 "limit": budget.tokens,
             },
         )
+
+    delivered = dict(values)
+    # 큰 값부터 — 키 이름으로 동률을 깨서 같은 입력이 늘 같은 치환을 낳게 한다
+    for key in sorted(values, key=lambda k: (-sizes[k], k)):
+        if total <= budget.tokens:
+            break
+        value = values[key]
+        if is_delivered_value(value):
+            continue
+        text = token_text(value)
+        # 쓰기 전에, 실제로 전달될 객체 (ref 포함) 의 크기로 판정 — 줄지 않으면 원문도 쓰지 않는다
+        ref = data = name = None
+        if store is not None:
+            data = text.encode("utf-8", errors="replace")
+            name = delivered_key(graph, run_id, node.id, data)
+            ref = store.ref_for(name)
+        substitute = _substitute(text, sizes[key], ref)
+        smaller = estimate_tokens(substitute)
+        if smaller >= sizes[key]:
+            continue
+        if store is not None and data is not None and name is not None:
+            await store.put(name, data)
+        delivered[key] = substitute
+        total += smaller - sizes[key]
+    log.info(
+        "node input delivered under budget",
+        graph=graph,
+        run_id=run_id,
+        node_id=node.id,
+        agent=agent_name(node.agent) if node.agent else None,
+        overflow=budget.overflow,
+        fields=sorted(k for k in delivered if delivered[k] is not values[k]),
+        within_budget=total <= budget.tokens,
+    )
+    return delivered
+
+
+def _delivered_store(node: NodeSpec, run_id: str, delivery: DeliveryTarget | None) -> Any:
+    """The store the receiving agent mounts — 배포를 알 수 없으면 조용히 건너뛰지 않고 거절한다."""
+    if delivery is None or node.agent is None:
+        raise _delivery_error(
+            "reference delivery needs somewhere to keep the originals", node_id=node.id
+        )
+    deployment = delivery.deployment_of(run_id)
+    if not deployment:
+        raise _delivery_error(
+            "reference delivery needs the run's deployment", node_id=node.id, run_id=run_id
+        )
+    return delivered_store(delivery.state_root, deployment, agent_name(node.agent))
 
 
 def _read_path(

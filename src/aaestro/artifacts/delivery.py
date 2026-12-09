@@ -11,7 +11,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final
 
 from aaestro.artifacts.scope import DELIVERED_SCOPE
-from aaestro.artifacts.store import FilesystemArtifactStore, storage_error, validate_key
+from aaestro.artifacts.store import (
+    ArtifactRef,
+    FilesystemArtifactStore,
+    storage_error,
+    validate_key,
+)
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,6 +42,10 @@ class DeliveredArtifactStore:
     """
 
     inner: FilesystemArtifactStore
+
+    def ref_for(self, key: str) -> str:
+        """The reference ``put`` will return for this key — 쓰지 않고 크기를 미리 재는 용도."""
+        return str(ArtifactRef(scope=self.inner.scope, key=validate_key(key, for_write=True)))
 
     async def put(self, key: str, data: bytes) -> str:
         """Store an original and return its reference.

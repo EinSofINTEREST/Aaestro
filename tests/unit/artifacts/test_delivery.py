@@ -118,3 +118,10 @@ def test_delivered_key_passes_write_validation_and_differs_from_state_prefix() -
 @pytest.mark.parametrize("origin", ["writer", "a2a.writer"])
 def test_delivered_key_origin_is_part_of_prefix(origin: str) -> None:
     assert delivered_key("g", "r", origin, b"d").startswith("delivery/")
+
+
+async def test_ref_for_matches_what_put_returns(tmp_path: Path) -> None:
+    store = delivered_store(tmp_path, "dep-1", "planner")
+    key = delivered_key("g", "r", "n", b"data")
+
+    assert store.ref_for(key) == await store.put(key, b"data")

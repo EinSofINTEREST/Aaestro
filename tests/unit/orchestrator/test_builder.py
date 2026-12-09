@@ -742,18 +742,13 @@ async def test_input_budget_fail_within_budget_runs_normally():
     assert runtime.invoked == ["planner", "researcher"]
 
 
-@pytest.mark.parametrize(
-    "budget", [{}, {"tokens": 1, "overflow": "reference"}, {"tokens": 1, "overflow": "truncate"}]
-)
-async def test_input_budget_non_fail_modes_leave_input_untouched(budget):
+async def test_input_budget_undeclared_leaves_input_untouched():
     runtime = (
         FakeRuntime()
         .script("planner", output={"plan": "P"})
         .script("researcher", output={"findings": []})
     )
 
-    await build_graph(_budget_topology(**budget), runtime).ainvoke(
-        {"query": "x" * 400, "_run_id": "run-1"}
-    )
+    await build_graph(_budget_topology(), runtime).ainvoke({"query": "x" * 400, "_run_id": "run-1"})
 
     assert runtime.tasks[0].input == {"query": "x" * 400}

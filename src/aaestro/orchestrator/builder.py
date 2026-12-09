@@ -51,7 +51,7 @@ from aaestro.core.topology import (
     resolve_condition,
 )
 from aaestro.orchestrator.state import (
-    check_input_budget,
+    deliver_inputs,
     extract_input,
     merge_output,
     resolve_graph_state,
@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     from aaestro.core.manifest import ModelConfig
     from aaestro.observability.metrics import Metrics
     from aaestro.orchestrator.compactor import StateCompactor
+    from aaestro.orchestrator.state import DeliveryTarget
 
     # 노드 → 그 노드 태스크의 해석된 모델. None 이면 agentd 가 manifest 기본값을 쓴다
     ModelResolver = Callable[[NodeSpec], ModelConfig | None]
@@ -240,8 +241,10 @@ class GraphBuilder:
         control_overhead_s: float = CONTROL_OVERHEAD_S,
         models: ModelResolver | None = None,
         compactor: StateCompactor | None = None,
+        delivery: DeliveryTarget | None = None,
     ) -> None:
         self._topology = topology
+        self._delivery = delivery
         self._models = models
         self._compactor = compactor
         # service 는 iteration 경계에서 러너가 압축한다 — 그래프 안에서 또 하면 경계가 둘이 된다
@@ -369,6 +372,18 @@ class GraphBuilder:
             # 태스크는 **재시도 밖에서** 만든다 — task_id 는 재시도 · 재개를 넘어 같다 (02 Rule 3,
             # #743): agentd 의 멱등 캐시 · 합류가 겹친 실행을 하나로 합친다
             task = self._make_task(node, state)
+            # 치환은 재시도 밖에서 한 번 — 재시도가 같은 입력 (같은 참조) 을 다시 보낸다
+            task = task.model_copy(
+                update={
+                    "input": await deliver_inputs(
+                        node,
+                        task.input,
+                        graph=self._topology.name,
+                        run_id=task.run_id,
+                        delivery=self._delivery,
+                    )
+                }
+            )
             # 강제는 agentd 가 timeout_s 에 한다 — 같은 값으로 끊으면 왕복만큼 먼저 끊어
             # agentd 가 보낸 TO_001 결과를 버린다 (#314). 여기는 그 결과가 올 틈까지 기다린다
             wait_s = task.config.timeout_s + self._control_overhead_s
@@ -520,7 +535,6 @@ class GraphBuilder:
             else node_task_id(run_id, str(scope), node.id, passes)
         )
         task_input = extract_input(node, state, schema=self._schema)
-        check_input_budget(node, task_input)
         return TaskRequest(
             task_id=task_id,
             run_id=run_id,
@@ -568,6 +582,7 @@ def build_graph(
     control_overhead_s: float = CONTROL_OVERHEAD_S,
     models: ModelResolver | None = None,
     compactor: StateCompactor | None = None,
+    delivery: DeliveryTarget | None = None,
 ) -> Any:
     """Build a runnable graph from a topology.
 
@@ -588,6 +603,8 @@ def build_graph(
             싣지 않아 agentd 가 manifest 기본값을 쓴다.
         compactor: Compacts declared state fields when a mission re-enters a node
             over a cycle edge — 선언이 없는 그래프는 None 입니다.
+        delivery: Where ``overflow: reference`` originals are kept — 없으면 그런 노드는
+            ``GRAPH_001`` 로 실패합니다.
 
     Returns:
         The compiled graph.
@@ -602,5 +619,6 @@ def build_graph(
         control_overhead_s=control_overhead_s,
         models=models,
         compactor=compactor,
+        delivery=delivery,
     )
     return builder.build(checkpointer=checkpointer)
