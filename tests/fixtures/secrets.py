@@ -48,3 +48,8 @@ class FakeSecretSource:
             )
         self.reads.append((scope, owner, key))
         return values[key]
+
+    def check(
+        self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
+    ) -> None:
+        return

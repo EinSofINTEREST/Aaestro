@@ -46,6 +46,7 @@ from aaestro.orchestrator.state import (
 from aaestro.orchestrator.state_artifacts import STATE_ARTIFACT_SETTING
 from aaestro.runtime.quota import check_group_quota, check_host_capacity
 from aaestro.runtime.scope import plan_secrets
+from aaestro.runtime.secret_source import HOST_DEPENDENT_KEYS
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
@@ -203,6 +204,14 @@ class DeployValidator:
     secrets: SecretSource | None = None
     """secret 원천 — 기동과 같은 원천의 키 이름으로 해석한다 (#893). None 이면 원천을 모른다:
     local 은 없고 group · global 은 목록만 본다."""
+    secrets_lenient: bool = False
+    """원천을 OS 수준에서 읽지 못하거나 (권한 · 없음) 소유자 판정 (``untrusted_owner``) 에 걸리면
+    그 에이전트의 env_allowlist 판정만 건너뛴다.
+
+    원천은 control plane 의 디렉토리라 CLI 를 돌리는 곳에서는 읽히지 않을 수 있다. 서버의
+    배포 검증은 이것을 켜지 않는다 — 그쪽은 강제다. 링크 · 형식 위반은 이 값과 무관하게 실패다.
+    소유자 판정 (``untrusted_owner``) 은 원천을 넘기는 쪽이 표지를 떼면 실패로 남는다 — CLI 는
+    원천 루트가 CLI 사용자 소유일 때 그렇게 한다."""
     host_cpu_cores: float | None = None
     host_memory_bytes: int | None = None
     a2a_port_range: tuple[int, int] | None = None
@@ -251,7 +260,7 @@ class DeployValidator:
         findings.extend(self._check_decisions())
         findings.extend(self._check_system_templates())
         findings.extend(self._check_groups())
-        findings.extend(self._check_env_allowlists())
+        findings.extend(self._check_env_allowlists(warnings))
         findings.extend(self._check_a2a_ports(topologies))
         findings.extend(self._check_quotas())
         findings.extend(self._check_model_providers(topologies))
@@ -999,10 +1008,11 @@ class DeployValidator:
 
     # --- 4. env_allowlist 해석 --------------------------------------------
 
-    def _check_env_allowlists(self) -> list[Finding]:
+    def _check_env_allowlists(self, warnings: list[Finding]) -> list[Finding]:
         """각 env 키가 기동과 같은 계획 (`plan_secrets`) 으로 해석되는지."""
-        findings = []
-        keys = self.secrets.keys if self.secrets is not None else None
+        findings: list[Finding] = []
+        source = self.secrets
+        keys = source.keys if source is not None else None
         for name, manifest in self.manifests.items():
             declared_group = manifest.metadata.group
             try:
@@ -1010,16 +1020,17 @@ class DeployValidator:
                     manifest, groups=self.groups, keys=keys, proxied=self.providers is not None
                 )
             except AaestroError as err:
-                # 원천을 읽지 못함 (files 원천의 권한 · 링크) — details 에 값은 없다
-                findings.append(
-                    Finding(
-                        check="env_allowlist",
-                        code=ErrorCode(err.code),
-                        message=err.message,
-                        details={"agent": name, **err.details},
-                    )
-                )
+                self._source_failure(name, err, findings, warnings)
                 continue
+            # 계획된 키 파일만 본다 — 쓰지 않는 키의 파일이 깨져도 배포는 막히지 않는다.
+            # 키마다 따로 기록하고 이어 간다 — 한 키의 실패가 다른 키 · 미해석 보고를 가리지 않게
+            for planned in plan.resolved:
+                if source is None:
+                    break
+                try:
+                    source.check(planned.scope, planned.owner, planned.key, index=planned.index)
+                except AaestroError as err:
+                    self._source_failure(name, err, findings, warnings)
             for index in plan.unresolved:
                 # 키 이름이 아니라 위치로 가리킨다 (#386) — env 키 자리에 비밀 값 자체를 적는 실수가
                 # 드물지 않고, 스키마는 그 문자열을 통과시킨다. manifest 의 같은 검사와 맞춘다
@@ -1035,6 +1046,31 @@ class DeployValidator:
                     )
                 )
         return findings
+
+    def _source_failure(
+        self, name: str, err: AaestroError, findings: list[Finding], warnings: list[Finding]
+    ) -> None:
+        """원천 에러를 finding 으로 — 호스트에 따라 갈리는 실패는 lenient 면 경고다."""
+        if self.secrets_lenient and HOST_DEPENDENT_KEYS & err.details.keys():
+            # 표지는 OS 읽기 실패 · 소유자 판정에만 붙는다 — 이 호스트 · 사용자의 사정
+            warnings.append(
+                Finding(
+                    check="env_allowlist",
+                    code=ErrorCode(err.code),
+                    message=f"env_allowlist check skipped: {err.message}",
+                    details={"agent": name, **err.details},
+                )
+            )
+            return
+        # 원천을 읽지 못함 (files 원천의 권한 · 링크) — details 에 값은 없다
+        findings.append(
+            Finding(
+                check="env_allowlist",
+                code=ErrorCode(err.code),
+                message=err.message,
+                details={"agent": name, **err.details},
+            )
+        )
 
     # --- 5. connections --------------------------------------------------
 
@@ -1267,6 +1303,7 @@ def validate_deployment(
     decisionsets: Mapping[str, LoadedDecisionset] | None = None,
     decision_providers: Mapping[str, frozenset[str]] | None = None,
     secrets: SecretSource | None = None,
+    secrets_lenient: bool = False,
     host_cpu_cores: float | None = None,
     host_memory_bytes: int | None = None,
     a2a_port_range: tuple[int, int] | None = None,
@@ -1287,6 +1324,9 @@ def validate_deployment(
         decisionsets: Decisionset ref to its loaded questions — 결정 선언 검사 입력.
         decision_providers: Configured decision provider name to its locales.
         secrets: The secret source launches read — None checks the group and global lists only.
+        secrets_lenient: Turn an OS-level read failure or an owner check (``untrusted_owner``) of
+            the source into a skipped check with a warning (CLI only). Owner failures stay
+            failures when the caller strips their marker.
         host_cpu_cores: Host CPU ceiling.
         host_memory_bytes: Host memory ceiling.
         a2a_port_range: The runtime's allocatable A2A port range.
@@ -1306,6 +1346,7 @@ def validate_deployment(
         decisionsets=dict(decisionsets or {}),
         decision_providers=dict(decision_providers or {}),
         secrets=secrets,
+        secrets_lenient=secrets_lenient,
         host_cpu_cores=host_cpu_cores,
         host_memory_bytes=host_memory_bytes,
         a2a_port_range=a2a_port_range,

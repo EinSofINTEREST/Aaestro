@@ -375,8 +375,6 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
     env = {
         "AAESTRO_MEMORY_URL": f"http://{MEMORY_ALIAS}:8090",
         "AAESTRO_REPO_ROOT": str(root),
-        # 선언 검증이 자격을 해석할 수 있어야 한다 — 에이전트 env 로는 나가지 않는다
-        MCP_TOKEN_ENV: MCP_TOKEN,
     }
     state = {"start": lambda: start_plane(config_dir, env=env), "root": root}
     agents_network()

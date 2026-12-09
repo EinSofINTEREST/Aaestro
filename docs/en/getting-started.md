@@ -99,6 +99,25 @@ spec:
       - {ref: memorysets/domain-knowledge@0.1.0, as: knowledge, mode: rw}
 ```
 
+Where the secret values live is set by `runtime.secrets` (`source: files` is the supported source; the
+default `env` is legacy and logs a deprecation warning). With `files`, keep one file per key outside the
+repository — the value is the file content, never put it in a declaration:
+
+```
+<secrets dir>/global/<KEY>                 # keys listed in groups/global.yaml
+<secrets dir>/groups/research/SEARCH_API_KEY   # keys listed in groups/research.yaml
+<secrets dir>/agents/researcher/<KEY>      # local keys of one agent
+```
+
+```text
+# configs/dev.yaml
+runtime:
+  secrets: {source: files, dir: /etc/aaestro/secrets}   # absolute, outside the repository
+```
+
+Files and directories must not be group/other writable. Rotate by replacing the file and redeploying;
+see [Secret sources](api.md#secret-sources) and the [secrets runbook](runbooks/secrets.md).
+
 ### 4. Validate before deploying
 
 Contract validation runs before anything starts — **if any deploy-time contract check
@@ -115,6 +134,14 @@ Both `validate` and `deploy` exit non-zero when a check fails, so they compose w
 scripts. Add `--json` for machine-readable output. `validate`, `deploy`, `status` and `run`
 read the declarations from the configured `registry.roots` (`--env`, `--config-dir`), the same
 tree the control plane reads; without a config directory they use the default layout.
+
+`validate`, `deploy` and `run` also check each agent's `env_allowlist`. When `runtime.secrets` is a
+readable `files` source, keys are resolved against it (key names and the metadata of the planned keys' files only, not the file content). Only that check is
+skipped with a warning (the exit code is unchanged) when the source cannot be read from this host (missing
+or unreadable directory) or when you do not own `dir` and a file belongs to another user; if you own `dir`,
+a scope directory or file owned by another non-root user fails instead. With the `env` source or no configuration, only the
+group and global `secrets` lists are checked and local keys are not resolved. The control plane's deploy-time
+validation always runs.
 
 Integrity checks compare records against reality — orphaned checkpoints, dangling
 module refs, ghost containers:

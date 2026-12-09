@@ -78,6 +78,24 @@ class SecretSource(Protocol):
         """
         ...
 
+    def check(
+        self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
+    ) -> None:
+        """Check a present key's file rules without reading its value.
+
+        배포 검증이 계획된 키에만 부른다 — 권한 · 소유자 · 링크는 검증이, 내용 (크기 · NUL ·
+        UTF-8) 은 기동의 `value` 가 본다.
+
+        Raises:
+            AaestroError: CONFIG/``CFG_002`` as `value` would for the same file rule.
+        """
+        ...
+
+
+HOST_DEPENDENT_KEYS = frozenset({"cause", "untrusted_owner"})
+"""에러 ``details`` 의 표지 — 실행하는 호스트 · 사용자에 따라 갈리는 실패 (OS 읽기 실패 · 소유자
+판정) 에만 붙는다. CLI 검증이 이것만 건너뛰고 경고한다 (링크 · 쓰기 권한 위반은 누가 해도 같다)."""
+
 
 def _trusted_owner(uid: int) -> bool:
     # ssh StrictModes 와 같은 결 — 남이 가진 파일 · 디렉토리는 그 사람이 바꿔 끼운다
@@ -137,6 +155,12 @@ class EnvSecretSource:
             raise _Where(scope, owner, index).error("secret key is not in the source")
         return self._env[key]
 
+    def check(
+        self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
+    ) -> None:
+        # env 원천에는 파일 규칙이 없다
+        return
+
 
 class FileSecretSource:
     """Per-scope directories with one file per key.
@@ -172,14 +196,27 @@ class FileSecretSource:
     def value(
         self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
     ) -> str:
+        return self._lookup(_Where(scope, owner, index, key), self._read)
+
+    def check(
+        self, scope: SecretScope, owner: str | None, key: str, *, index: int | None = None
+    ) -> None:
+        # value() 와 같은 경로 찾기 · 링크 검사 뒤 stat 만 — 열지 않는다
+        self._lookup(
+            _Where(scope, owner, index, key),
+            lambda path, where: self._check_file(os.lstat(path), path, where),
+        )
+
+    def _lookup[T](self, where: _Where, use: Callable[[Path, _Where], T]) -> T:
+        """Find the key's real file under its scope and hand it to ``use``."""
+        key = where.key or ""
         if not KEY_PATTERN.fullmatch(key):
-            raise _Where(scope, owner, index).error("secret key is not a valid env name")
-        where = _Where(scope, owner, index, key)
+            raise replace(where, key=None).error("secret key is not a valid env name")
         with self._os_errors(where):
             directory = self._scope_dir(where)
             if directory is None or not (directory / key).exists(follow_symlinks=False):
                 raise where.error("secret key is not in the source")
-            return self._read(self._follow(directory / key, where), where)
+            return use(self._follow(directory / key, where), where)
 
     @contextmanager
     def _os_errors(self, where: _Where) -> Iterator[None]:
@@ -267,6 +304,7 @@ class FileSecretSource:
         if not _trusted_owner(info.st_uid):
             raise where.error(
                 "secret directory is not owned by root or this user",
+                untrusted_owner=True,
                 **self._location(directory, where),
             )
 
@@ -301,7 +339,7 @@ class FileSecretSource:
             # 다른 사용자가 값을 바꿀 수 있으면 그 사람이 에이전트에 무엇이든 넣는다
             raise where.error("secret file is writable by group or others")
         if not _trusted_owner(info.st_uid):
-            raise where.error("secret file is not owned by root or this user")
+            raise where.error("secret file is not owned by root or this user", untrusted_owner=True)
         if info.st_mode & stat.S_IROTH and path not in self._warned:
             # 거절하지 않는다: compose 의 bind mount 는 mode 를 정하지 못한다
             self._warned.add(path)
@@ -345,7 +383,10 @@ def open_secret_source(
     if info.st_mode & _WRITABLE_BY_OTHERS:
         raise config_error("secrets dir is writable by group or others", dir=config.dir)
     if not _trusted_owner(info.st_uid):
-        raise config_error("secrets dir is not owned by root or this user", dir=config.dir)
+        # untrusted_owner: 사용자에 따라 갈리는 판정 — CLI 검증이 건너뛰도록 표지를 단다
+        raise config_error(
+            "secrets dir is not owned by root or this user", dir=config.dir, untrusted_owner=True
+        )
     return FileSecretSource(root)
 
 

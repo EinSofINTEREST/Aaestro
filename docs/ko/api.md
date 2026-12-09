@@ -622,6 +622,23 @@ Docker 상한 255자를 넘는 선언은 검증에서 거절된다 (`VAL_002` �
 tmpfs `/tmp` · `/workspace`) 와 같거나 · 그 상위이거나 · 그 하위이면 배포가 `VAL_002` 로 거절한다
 (`details` 는 필드와 runtime 경로의 종류를 말한다). tmpfs 의 하위는 허용한다 (`/tmp/.claude`).
 
+### Secret 원천
+
+에이전트의 `env_allowlist` 키는 설정 `runtime.secrets` 의 원천에서 local > group > global 순으로 해석된다.
+`source: env` (기본, 레거시) 는 local secret 이 없고 group · global 키는 control plane 자신의 환경변수
+(`AAESTRO_*` 제외) 에서 오며 기동 때 deprecated 경고를 남긴다. `source: files` 는 저장소 밖의 절대 경로 `dir`
+이 필요하고 키마다 파일 하나를 읽는다: `<dir>/global/<KEY>`, `<dir>/groups/<group>/<KEY>`,
+`<dir>/agents/<agent>/<KEY>` (끝 개행 하나 제거, 64 KiB 이하, UTF-8, NUL 금지). 디렉토리 · 하위 디렉토리 · 파일은
+group/other 쓰기가 금지이고 소유자는 root 거나 control plane 사용자여야 한다. other 읽기 가능한 파일은 경고만 남긴다.
+링크는 `dir` 안에 머무를 때만 따라간다. 값은 해석할 때마다 읽는다 (캐시 없음). group · global 키는 그룹 (또는
+`groups/global.yaml`) 의 `secrets` 목록에 있을 때만 제공되고, 이그레스 프록시를 쓰는 배포에서는 프록시가 종단하는 키를 먼저 뺀다. 배포 검증과
+기동이 같은 계획을 쓰므로 키가 어느 스코프에서 해석되는지와 없는 키는 둘이 일치한다. 검증은 키 이름과, 계획된 키의 파일
+메타데이터 (정규 파일 · group/other 쓰기 금지 · 소유자) 만 보고 내용은 읽지 않으며 계획에 없는 파일은 보지 않는다 — 크기 상한 · NUL · UTF-8 은
+기동 때 값을 읽을 때 확인하고 거기서 실패한다. 실패는 `CFG_002` 이고 키나 값이 아니라 `env_allowlist` 의
+위치를 싣는다. 회전은 파일을 바꾸고 재배포하는 것이다 — 떠 있는 컨테이너의 env 는 바뀌지 않지만
+control plane 재시작 뒤의 재시작은 원천을 다시 읽는다 (지워진 키는 그 배포를 `lost` 로 만든다).
+[secrets runbook](runbooks/secrets.md) 을 참조하세요.
+
 ### Artifact 스코프 볼륨
 
 선언한 볼륨과 별개로, runtime 은 에이전트가 닿을 수 있는 artifact 스코프 (01 Scoped Resources) 를
