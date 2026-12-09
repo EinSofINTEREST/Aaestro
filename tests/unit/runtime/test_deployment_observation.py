@@ -32,6 +32,7 @@ from aaestro.runtime.deployments import (
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
+from aaestro.runtime.secret_source import EnvSecretSource
 from tests.fixtures.builders import launched_key
 from tests.fixtures.waiting import until
 from tests.unit.orchestrator.test_runs import FakeSubmitter
@@ -110,7 +111,7 @@ def manager_for(
             restart_sleep=Park(),
         ),
         store=store,
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         ready_timeout_s=5.0,
         ready_poll_s=0.0,
         sleep=NoSleep(),

@@ -46,6 +46,7 @@ from aaestro.orchestrator.inuse import any_of, run_backed
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.protocols.a2a.allowlist import token_mode_allowed
 from aaestro.runtime.direct import DirectDispatcher
+from aaestro.runtime.secret_source import open_secret_source
 
 if TYPE_CHECKING:
     from aaestro.authoring import InUse
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
     from aaestro.orchestrator.runs import RunService
     from aaestro.runtime.deployments import DeploymentManager
     from aaestro.runtime.images import ImageBuilder
+    from aaestro.runtime.secret_source import SecretSource
 
 log = structlog.get_logger(__name__)
 
@@ -133,7 +135,11 @@ def _start(metrics: Metrics) -> None:
     # 설정의 registry.roots 는 상대 경로다 — 작업 디렉토리가 아니라 레포 루트 기준
     root = Path(os.environ.get(REPO_ROOT_ENV, ".")).resolve()
     catalog = Catalog.from_config(config.registry.roots, base=root)
-    deployments = _deployment_manager(config, catalog, store_root=root, orchestrator=orchestrator)
+    # 검증과 기동이 **같은 원천** 을 본다 (#893) — 따로 열면 한쪽만 통과하는 배포가 생긴다
+    secrets = open_secret_source(config.runtime.secrets, repo_root=root, environ=os.environ)
+    deployments = _deployment_manager(
+        config, catalog, store_root=root, orchestrator=orchestrator, secrets=secrets
+    )
     access = _access_registry(orchestrator, catalog, metrics=metrics, runs=store)
     if deployments is not None:
         # 배포가 에이전트마다 신원을 발급해 주입한다 (#277)
@@ -166,6 +172,7 @@ def _start(metrics: Metrics) -> None:
         state_artifacts=orchestrator.state_artifact_root is not None,
         **_host_limits(config),
         decision_providers=_decision_providers(config),
+        secrets=secrets,
     )
     if deployments is not None:
         # manager 는 검증에 author 를 쓴다 — 서로를 가리키므로 여기서 잇는다
@@ -211,12 +218,17 @@ def server_options(host: str, port: int) -> dict[str, Any]:
 
 
 def _deployment_manager(
-    config: Any, catalog: Catalog, *, store_root: Path, orchestrator: Any
+    config: Any,
+    catalog: Catalog,
+    *,
+    store_root: Path,
+    orchestrator: Any,
+    secrets: SecretSource,
 ) -> DeploymentManager | None:
     """배포 lifecycle 을 조립한다 — `deployment_store` 가 없으면 배포 표면을 열지 않는다.
 
-    Docker 데몬은 SDK 가 환경(DOCKER_HOST)에서 찾는다. secrets 의 값 원천은 이 프로세스의
-    환경변수다 — 무엇이 통과할지는 스코프 선언(allowlist / group / global)이 정한다.
+    Docker 데몬은 SDK 가 환경(DOCKER_HOST)에서 찾는다. secrets 의 값 원천은 `runtime.secrets` 가
+    정한 원천이다 — 무엇이 통과할지는 배포 검증과 같은 `plan_secrets` 가 정한다 (#893).
     """
     if orchestrator.deployment_store is None:
         log.warning("deployments disabled — orchestrator.deployment_store is not set")
@@ -246,10 +258,11 @@ def _deployment_manager(
             state_artifacts=orchestrator.state_artifact_root is not None,
             **_host_limits(config),
             decision_providers=_decision_providers(config),
+            secrets=secrets,
         ),
         launcher=launcher,
         store=SqliteDeploymentStore(path=orchestrator.deployment_store),
-        secrets_env=dict(os.environ),
+        secrets=secrets,
         agent_env=dict(config.runtime.agent_env),
         memory_url=os.environ.get(MEMORY_URL_ENV),
         memory_tokens=memory_tokens,
