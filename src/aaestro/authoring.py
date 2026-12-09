@@ -36,6 +36,7 @@ from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
 from aaestro.modules.memoryset import LoadedMemoryset, MemorysetLoader
 from aaestro.modules.promptset import PromptsetManifest
 from aaestro.modules.registry import ModuleRegistry
+from aaestro.runtime.secret_source import SecretSource
 
 log = structlog.get_logger(__name__)
 
@@ -164,6 +165,8 @@ class Author:
         host_memory_bytes: Host memory ceiling (#646).
         decision_providers: Configured decision provider name to its locales (#593). 비어 있으면
             `spec.decision` 을 선언한 에이전트가 검증에서 거절된다 — 설정에 없는 provider 다.
+        secrets: The secret source launches read (#893) — 기동과 같은 원천 · 계획을 본다.
+            None 이면 group · global 목록만 본다 (원천 없는 사전 검증).
     """
 
     catalog: Catalog
@@ -175,6 +178,7 @@ class Author:
     host_cpu_cores: float | None = None
     host_memory_bytes: int | None = None
     decision_providers: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    secrets: SecretSource | None = None
 
     # --- 검증 ----------------------------------------------------------------
 
@@ -224,11 +228,7 @@ class Author:
             memorysets=memorysets,
             decisionsets=decisionsets,
             decision_providers=self.decision_providers,
-            global_secrets=(
-                frozenset(saved_groups.items["global"].spec.secrets)
-                if "global" in saved_groups.items
-                else ()
-            ),
+            secrets=self.secrets,
             a2a_port_range=self.a2a_port_range,
             providers=self.providers,
             state_artifacts=self.state_artifacts,

@@ -22,7 +22,7 @@ from aaestro.runtime.quota import (
     demand_of,
     total_demand,
 )
-from aaestro.runtime.scope import ResolvedSecret, ScopedSecrets, SecretScope
+from aaestro.runtime.scope import SecretPlan, SecretScope, plan_secrets
 from aaestro.runtime.spec import (
     DEFAULT_NETWORK,
     ContainerSpec,
@@ -46,10 +46,10 @@ __all__ = [
     "ContainerSpec",
     "ControlClient",
     "PortBinding",
-    "ResolvedSecret",
     "ResourceTotals",
     "RestartPolicy",
-    "ScopedSecrets",
+    "SecretPlan",
+    "plan_secrets",
     "SecretScope",
     "build_container_spec",
     "check_group_quota",

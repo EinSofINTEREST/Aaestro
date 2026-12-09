@@ -1,26 +1,28 @@
-"""Scoped secret resolution.
+"""Scoped secret resolution plan.
 
-리소스 스코프 해석 — ``env_allowlist`` 의 각 키를 **local > group > global** 순으로
-해석한다. 가까운 스코프가 우선하며(shadowing 허용), 그룹 스코프 키는 그 그룹의
-``secrets`` 목록에 선언된 것만 멤버에게 제공된다.
+리소스 스코프 해석 — ``env_allowlist`` 의 각 키를 **local > 소속 group > global** 순으로
+해석하는 계획 (#893). 배포 검증과 기동 · 재부착이 같은 `plan_secrets` 를 써서 "검증은 통과,
+기동은 실패" 가 생기지 않게 한다. 계획은 원천의 **키 이름** 만 보고 값은 `secret_env` 가 계획대로
+꺼낸다.
 
 이 모듈은 값을 다루므로, 어떤 예외/로그에도 secret 값을 싣지 않는다 —
-노출되는 것은 키 이름과 출처 스코프뿐이다.
+노출되는 것은 키의 위치와 출처 스코프뿐이다.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import RESERVED_GLOBAL_GROUP
+from aaestro.core.manifest import FRAMEWORK_ENV_PREFIX, RESERVED_GLOBAL_GROUP
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from aaestro.core.manifest import AgentManifest, GroupManifest
+    from aaestro.runtime.secret_source import SecretSource
 
 
 class SecretScope(StrEnum):
@@ -34,171 +36,139 @@ class SecretScope(StrEnum):
     GLOBAL = "global"
 
 
+PROXY_TERMINATED_SECRETS = frozenset(
+    {"ANTHROPIC_API_KEY", "OPENAI_COMPAT_API_KEY", "ANTHROPIC_API_KEYS", "OPENAI_COMPAT_API_KEYS"}
+)
+"""이그레스 프록시가 종단해 스스로 주입하는 자격 — 에이전트 env 로 나가지 않는다.
+복수 이름은 프록시의 자격 풀 (#360) — allowlist 로 풀 전체가 에이전트에 들어가지 않게."""
+
+
+def remote_mcp_credentials(manifest: AgentManifest) -> frozenset[str]:
+    """원격 MCP 서버의 자격 이름 — 프록시가 붙이므로 에이전트 env 로 나가지 않는다 (02, #282)."""
+    return frozenset(
+        server.auth.token_env
+        for server in manifest.spec.mcp.servers
+        if server.url is not None and server.auth is not None
+    )
+
+
+def proxy_terminated(manifest: AgentManifest, *, proxied: bool) -> frozenset[str]:
+    """이 에이전트의 프록시가 쥐는 키 — 프록시가 없으면 없다."""
+    return PROXY_TERMINATED_SECRETS | remote_mcp_credentials(manifest) if proxied else frozenset()
+
+
 @dataclass(frozen=True)
-class ResolvedSecret:
-    """A resolved secret key and where it came from.
+class PlannedSecret:
+    """Where one allowlisted key resolves — 값은 없다."""
 
-    해석된 secret. ``value`` 는 주입에만 쓰이며 로그/에러에 실리지 않는다.
-    """
-
+    index: int
     key: str
-    # repr 에 값이 실리면 객체를 로깅하는 것만으로 secret 이 새어나간다
-    value: str = field(repr=False)
-    scope: SecretScope = SecretScope.LOCAL
-    group: str | None = None
-
-    def describe(self) -> dict[str, str]:
-        """Render an audit-safe description (never the value).
-
-        감사 로그용 표현 — 값은 포함하지 않는다.
-        """
-        described = {"key": self.key, "scope": str(self.scope)}
-        if self.group is not None:
-            described["group"] = self.group
-        return described
+    scope: SecretScope
+    owner: str | None
+    """local 이면 에이전트 이름, group 이면 그룹 이름, global 이면 None."""
 
 
-class ScopedSecrets:
-    """Resolves declared secret keys across local / group / global scopes.
+@dataclass(frozen=True)
+class SecretPlan:
+    """The resolution plan for one agent's ``env_allowlist``.
 
-    선언된 secret 키를 스코프 체인으로 해석한다.
+    Attributes:
+        resolved: 해석된 키 — allowlist 순서.
+        unresolved: 어느 스코프에서도 해석되지 않은 키의 allowlist 위치.
+        terminated: 프록시가 쥐어 해석하지 않고 뺀 키.
     """
 
-    def __init__(
-        self,
-        *,
-        local: Mapping[str, str] | None = None,
-        group: Mapping[str, str] | None = None,
-        global_: Mapping[str, str] | None = None,
-        group_name: str | None = None,
-        group_declared: frozenset[str] | None = None,
-        allowlist: frozenset[str] | None = None,
-    ) -> None:
-        self._local = dict(local or {})
-        self._group = dict(group or {})
-        self._global = dict(global_ or {})
-        self._group_name = group_name
-        # 그룹이 제공하기로 선언한 키 — 미선언 키는 멤버에게도 보이지 않는다
-        self._group_declared = group_declared if group_declared is not None else frozenset()
-        # 에이전트가 선언한 env_allowlist — None 이면 제한 없음 (테스트/저수준 사용)
-        self._allowlist = allowlist
+    group: str | None
+    resolved: tuple[PlannedSecret, ...]
+    unresolved: tuple[int, ...]
+    terminated: frozenset[str]
 
-    @classmethod
-    def for_agent(
-        cls,
-        manifest: AgentManifest,
-        *,
-        groups: Mapping[str, GroupManifest] | None = None,
-        local: Mapping[str, str] | None = None,
-        group_values: Mapping[str, str] | None = None,
-        global_values: Mapping[str, str] | None = None,
-    ) -> ScopedSecrets:
-        """Build a resolver for an agent's group membership.
 
-        에이전트의 소속에 맞는 해석기를 만듭니다.
+def plan_secrets(
+    manifest: AgentManifest,
+    *,
+    groups: Mapping[str, GroupManifest],
+    keys: Callable[[SecretScope, str | None], frozenset[str]] | None,
+    proxied: bool,
+) -> SecretPlan:
+    """Plan where each ``env_allowlist`` key of an agent resolves.
 
-        Args:
-            manifest: The agent manifest declaring membership and allowlist.
-            groups: Known group definitions keyed by name.
-            local: Agent-scoped secret values.
-            group_values: Group-scoped secret values.
-            global_values: Global-scoped secret values.
+    키마다 local > 소속 group > global 순으로 해석할 자리를 정한다 — 이름만 본다.
 
-        Returns:
-            A resolver bound to this agent's scope chain.
-        """
-        group_name = manifest.metadata.group
-        declared: frozenset[str] = frozenset()
+    Args:
+        manifest: The agent declaring membership and ``env_allowlist``.
+        groups: Group declarations by name — ``global`` 의 ``secrets`` 가 global 목록이다.
+        keys: The source's key names per scope and owner (``SecretSource.keys``). None 이면
+            원천을 모른다 — local 은 비고 group · global 은 목록만 본다 (원천 없는 사전 검증).
+        proxied: Whether an egress proxy terminates model and remote MCP credentials.
 
-        if group_name is not None and groups is not None:
-            definition = groups.get(group_name)
-            if definition is not None:
-                declared = frozenset(definition.spec.secrets)
+    Returns:
+        The plan. 그룹 · global 목록에 없는 키는 원천에 있어도 해석하지 않고,
+        ``AAESTRO_*`` 는 해석하지 않으며, 프록시가 쥐는 키는 해석 **전에** 뺀다.
+    """
+    agent = manifest.metadata.name
+    # metadata.group 이다 — manifest.group 은 미소속을 예약 그룹 'global' 로 돌려준다
+    group_name = manifest.metadata.group
+    group = groups.get(group_name) if group_name is not None else None
+    group_listed = frozenset(group.spec.secrets) if group is not None else frozenset()
+    reserved = groups.get(RESERVED_GLOBAL_GROUP)
+    global_listed = frozenset(reserved.spec.secrets) if reserved is not None else frozenset()
+    terminated = proxy_terminated(manifest, proxied=proxied)
 
-        return cls(
-            local=local,
-            group=group_values,
-            global_=global_values,
-            group_name=group_name,
-            group_declared=declared,
-            allowlist=frozenset(manifest.spec.runtime.env_allowlist),
-        )
+    def present(scope: SecretScope, owner: str | None) -> frozenset[str]:
+        if keys is None:
+            return frozenset() if scope is SecretScope.LOCAL else group_listed | global_listed
+        return keys(scope, owner)
 
-    def resolve(self, key: str, *, index: int | None = None) -> ResolvedSecret:
-        """Resolve a single key through the scope chain.
+    # 원천은 스코프마다 한 번만 묻는다 — files 원천은 묻는 것이 디렉토리 읽기다
+    local = present(SecretScope.LOCAL, agent)
+    in_group = present(SecretScope.GROUP, group_name) if group_listed else frozenset()
+    in_global = present(SecretScope.GLOBAL, None) if global_listed else frozenset()
 
-        키를 local > group > global 순으로 해석합니다.
+    resolved: list[PlannedSecret] = []
+    unresolved: list[int] = []
+    for index, key in enumerate(manifest.spec.runtime.env_allowlist):
+        if key in terminated:
+            continue
+        if key.startswith(FRAMEWORK_ENV_PREFIX):
+            unresolved.append(index)
+        elif key in local:
+            resolved.append(PlannedSecret(index, key, SecretScope.LOCAL, agent))
+        elif key in group_listed and key in in_group:
+            resolved.append(PlannedSecret(index, key, SecretScope.GROUP, group_name))
+        elif key in global_listed and key in in_global:
+            resolved.append(PlannedSecret(index, key, SecretScope.GLOBAL, None))
+        else:
+            unresolved.append(index)
+    return SecretPlan(
+        group=group_name,
+        resolved=tuple(resolved),
+        unresolved=tuple(unresolved),
+        terminated=terminated & frozenset(manifest.spec.runtime.env_allowlist),
+    )
 
-        Args:
-            key: The environment key to resolve.
-            index: Position of the key in ``env_allowlist`` — 실패 메시지가 키 이름 대신
-                이 위치를 싣는다 (#386 · #412: env 키 자리에 비밀 값을 적는 실수가 드물지 않다).
 
-        Returns:
-            The resolved secret with its originating scope.
+def unresolved_error(plan: SecretPlan, index: int) -> AaestroError:
+    """CFG_002 for an unresolved key — 키 이름이 아니라 위치를 싣는다 (#386 · #412)."""
+    return AaestroError(
+        category=ErrorCategory.CONFIG,
+        code=ErrorCode.CFG_002,
+        message=f"secret key cannot be resolved in any scope: spec.runtime.env_allowlist[{index}]",
+        details={"group": plan.group or RESERVED_GLOBAL_GROUP, "index": index},
+    )
 
-        Raises:
-            AaestroError: CONFIG/``CFG_002`` if the key resolves in no scope.
-        """
-        # 선언되지 않은 키는 어떤 스코프에서도 해석하지 않는다 —
-        # 그러지 않으면 에이전트가 allowlist 밖의 secret 을 읽을 수 있다
-        where = f": spec.runtime.env_allowlist[{index}]" if index is not None else ""
-        at = {"index": index} if index is not None else {}
-        if self._allowlist is not None and key not in self._allowlist:
-            raise AaestroError(
-                category=ErrorCategory.CONFIG,
-                code=ErrorCode.CFG_002,
-                message="secret key is not in the agent env_allowlist",
-                details={"group": self._group_name or RESERVED_GLOBAL_GROUP, **at},
-            )
 
-        if key in self._local:
-            return ResolvedSecret(key, self._local[key], SecretScope.LOCAL)
+def secret_env(plan: SecretPlan, source: SecretSource) -> dict[str, str]:
+    """Read the planned values from the source.
 
-        # 그룹 값은 그 그룹이 제공하기로 선언한 키에 한한다 —
-        # 비멤버는 물론, 멤버라도 미선언 키는 그룹 값으로 해석되지 않는다
-        if self._group_name is not None and key in self._group_declared and key in self._group:
-            return ResolvedSecret(key, self._group[key], SecretScope.GROUP, group=self._group_name)
+    계획대로 값만 꺼낸다 — 해석되지 않은 키가 있으면 아무것도 읽지 않고 실패한다.
 
-        if key in self._global:
-            return ResolvedSecret(key, self._global[key], SecretScope.GLOBAL)
-
-        raise AaestroError(
-            category=ErrorCategory.CONFIG,
-            code=ErrorCode.CFG_002,
-            message=f"secret key cannot be resolved in any scope{where}",
-            details={"group": self._group_name or RESERVED_GLOBAL_GROUP, **at},
-        )
-
-    def resolve_all(self, keys: tuple[str, ...]) -> dict[str, ResolvedSecret]:
-        """Resolve every declared key, failing on the first unresolvable one.
-
-        선언된 키를 전부 해석합니다 — 배포 검증에서 이 결과로 기동 가부를 판정합니다.
-
-        Args:
-            keys: The agent's ``env_allowlist``.
-
-        Returns:
-            Mapping of key to its resolution.
-
-        Raises:
-            AaestroError: CONFIG/``CFG_002`` on the first key that resolves nowhere.
-        """
-        return {key: self.resolve(key, index=at) for at, key in enumerate(keys)}
-
-    def env_for(self, keys: tuple[str, ...]) -> dict[str, str]:
-        """Build the container environment mapping for declared keys.
-
-        컨테이너에 주입할 env 매핑을 만듭니다 — allowlist 에 있는 키만 포함됩니다.
-        """
-        return {key: resolved.value for key, resolved in self.resolve_all(keys).items()}
-
-    def get(self, key: str) -> str | None:
-        """Look up a key, returning ``None`` when it resolves nowhere.
-
-        ``SecretsProvider`` 계약 구현 — 에이전트 코드가 쓰는 조회 경로입니다.
-        """
-        try:
-            return self.resolve(key).value
-        except AaestroError:
-            return None
+    Raises:
+        AaestroError: CONFIG/``CFG_002`` for the first unresolved key, or a source failure.
+    """
+    if plan.unresolved:
+        raise unresolved_error(plan, plan.unresolved[0])
+    return {
+        planned.key: source.value(planned.scope, planned.owner, planned.key, index=planned.index)
+        for planned in plan.resolved
+    }

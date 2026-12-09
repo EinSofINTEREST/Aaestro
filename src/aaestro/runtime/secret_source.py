@@ -71,7 +71,7 @@ class SecretSource(Protocol):
 
         Args:
             index: Position of the key in ``env_allowlist`` — 실패는 키 이름 대신 이 위치를 싣는다
-                (``ScopedSecrets.resolve`` 와 같은 규칙, #386 · #412).
+                (`secret_env` 의 미해석과 같은 규칙, #386 · #412).
 
         Raises:
             AaestroError: CONFIG/``CFG_002`` if the key is absent or its file breaks a rule.

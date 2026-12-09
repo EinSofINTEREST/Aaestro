@@ -1,17 +1,17 @@
-"""Unit tests for scoped secret resolution."""
+"""Unit tests for the scoped secret plan (#893)."""
 
 from __future__ import annotations
 
 import pytest
 
-from aaestro.core.errors import AaestroError, ErrorCategory
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import GroupManifest
-from aaestro.runtime.scope import ScopedSecrets, SecretScope
+from aaestro.runtime.scope import SecretScope, plan_secrets, secret_env
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.secrets import FakeSecretSource
 
 
-def make_group(name: str = "research", secrets: tuple[str, ...] = ("SEARCH_API_KEY",)):
-    """그룹 정의 — secrets 목록이 멤버에게 제공할 키를 결정한다."""
+def make_group(name: str, secrets: tuple[str, ...]) -> GroupManifest:
     return GroupManifest.model_validate(
         {
             "apiVersion": "aaestro/v1",
@@ -22,8 +22,7 @@ def make_group(name: str = "research", secrets: tuple[str, ...] = ("SEARCH_API_K
     )
 
 
-def member_manifest(group: str | None = "research", allowlist: tuple[str, ...] = ()):
-    """소속과 allowlist 만 바꿔 쓰는 에이전트 manifest."""
+def member_manifest(group: str | None = "research", allowlist: tuple[str, ...] = ("KEY",)):
     metadata = {"name": "researcher", "version": "0.1.0"}
     if group is not None:
         metadata["group"] = group
@@ -37,273 +36,172 @@ def member_manifest(group: str | None = "research", allowlist: tuple[str, ...] =
     )
 
 
+GROUPS = {
+    "research": make_group("research", ("KEY",)),
+    "global": make_group("global", ("KEY",)),
+}
+EVERYWHERE = FakeSecretSource(
+    local={"researcher": {"KEY": "local"}},
+    group={"research": {"KEY": "group"}},
+    global_={"KEY": "global"},
+)
+
+
+def env_of(manifest, source, groups=GROUPS, *, proxied=False):
+    plan = plan_secrets(manifest, groups=groups, keys=source.keys, proxied=proxied)
+    return secret_env(plan, source)
+
+
 # --- 우선순위 --------------------------------------------------------------
 
 
 def test_local_wins_over_group_and_global():
-    """가까운 스코프가 우선한다 (shadowing 허용)."""
-    secrets = ScopedSecrets(
-        local={"KEY": "local"},
-        group={"KEY": "group"},
-        global_={"KEY": "global"},
-        group_name="research",
-        group_declared=frozenset({"KEY"}),
-    )
-
-    resolved = secrets.resolve("KEY")
-
-    assert resolved.value == "local"
-    assert resolved.scope is SecretScope.LOCAL
+    assert env_of(member_manifest(), EVERYWHERE) == {"KEY": "local"}
 
 
 def test_group_wins_over_global():
-    secrets = ScopedSecrets(
-        group={"KEY": "group"},
-        global_={"KEY": "global"},
-        group_name="research",
-        group_declared=frozenset({"KEY"}),
-    )
+    source = FakeSecretSource(group={"research": {"KEY": "group"}}, global_={"KEY": "global"})
 
-    resolved = secrets.resolve("KEY")
+    plan = plan_secrets(member_manifest(), groups=GROUPS, keys=source.keys, proxied=False)
 
-    assert resolved.value == "group"
-    assert resolved.scope is SecretScope.GROUP
-    assert resolved.group == "research"
+    (planned,) = plan.resolved
+    assert (planned.scope, planned.owner) == (SecretScope.GROUP, "research")
+    assert secret_env(plan, source) == {"KEY": "group"}
 
 
 def test_global_is_the_last_resort():
-    secrets = ScopedSecrets(global_={"KEY": "global"})
-
-    resolved = secrets.resolve("KEY")
-
-    assert resolved.value == "global"
-    assert resolved.scope is SecretScope.GLOBAL
+    assert env_of(member_manifest(), FakeSecretSource(global_={"KEY": "global"})) == {
+        "KEY": "global"
+    }
 
 
-# --- 그룹 경계 -------------------------------------------------------------
+# --- 목록 게이트 -------------------------------------------------------------
 
 
 def test_non_member_does_not_see_group_values():
     """비멤버는 같은 키를 allowlist 에 넣어도 group 값으로 해석되지 않는다."""
-    secrets = ScopedSecrets(
-        group={"SEARCH_API_KEY": "group-secret"},
-        group_name=None,  # 소속 없음
-        group_declared=frozenset({"SEARCH_API_KEY"}),
+    source = FakeSecretSource(group={"research": {"KEY": "group"}})
+
+    plan = plan_secrets(member_manifest(group=None), groups=GROUPS, keys=source.keys, proxied=False)
+
+    assert plan.unresolved == (0,)
+
+
+def test_member_does_not_see_unlisted_group_keys():
+    source = FakeSecretSource(group={"research": {"KEY": "group"}})
+    groups = {"research": make_group("research", ())}
+
+    plan = plan_secrets(member_manifest(), groups=groups, keys=source.keys, proxied=False)
+
+    assert plan.unresolved == (0,)
+
+
+def test_a_key_outside_the_global_list_does_not_resolve_even_in_the_source():
+    source = FakeSecretSource(global_={"KEY": "global"})
+    groups = {"global": make_group("global", ())}
+
+    plan = plan_secrets(member_manifest(group=None), groups=groups, keys=source.keys, proxied=False)
+
+    assert plan.unresolved == (0,)
+
+
+def test_an_unknown_group_definition_yields_no_group_keys():
+    source = FakeSecretSource(group={"ghost": {"KEY": "group"}})
+
+    plan = plan_secrets(
+        member_manifest(group="ghost"), groups=GROUPS, keys=source.keys, proxied=False
     )
 
-    with pytest.raises(AaestroError) as exc_info:
-        secrets.resolve("SEARCH_API_KEY")
-
-    assert exc_info.value.code == "CFG_002"
+    assert plan.unresolved == (0,)
 
 
-def test_member_does_not_see_undeclared_group_keys():
-    """그룹이 제공하기로 선언하지 않은 키는 멤버에게도 보이지 않는다."""
-    secrets = ScopedSecrets(
-        group={"HIDDEN": "group-secret"},
-        group_name="research",
-        group_declared=frozenset({"SEARCH_API_KEY"}),  # HIDDEN 미선언
+# --- 프록시 · 예약 키 ----------------------------------------------------------
+
+
+def test_proxy_terminated_keys_leave_the_plan_before_resolution():
+    """프록시가 쥐는 키는 원천에 사본이 없어도 미해석이 아니다 — 해석 전에 빠진다."""
+    manifest = member_manifest(allowlist=("ANTHROPIC_API_KEY", "KEY"))
+    source = FakeSecretSource(global_={"KEY": "global"})
+
+    plan = plan_secrets(manifest, groups=GROUPS, keys=source.keys, proxied=True)
+
+    assert plan.terminated == frozenset({"ANTHROPIC_API_KEY"})
+    assert plan.unresolved == ()
+    assert secret_env(plan, source) == {"KEY": "global"}
+
+
+def test_without_a_proxy_the_same_key_must_resolve():
+    manifest = member_manifest(allowlist=("ANTHROPIC_API_KEY",))
+
+    plan = plan_secrets(manifest, groups=GROUPS, keys=FakeSecretSource().keys, proxied=False)
+
+    assert plan.unresolved == (0,)
+
+
+def test_framework_keys_never_resolve():
+    """``AAESTRO_*`` 는 배선이 넣는다 — 스키마를 지나쳐 와도 계획이 받지 않는다."""
+    manifest = member_manifest().model_copy(
+        update={
+            "spec": member_manifest().spec.model_copy(
+                update={
+                    "runtime": member_manifest().spec.runtime.model_copy(
+                        update={"env_allowlist": ["AAESTRO_SECRET"]}
+                    )
+                }
+            )
+        }
+    )
+    source = FakeSecretSource(local={"researcher": {"AAESTRO_SECRET": "v"}})
+
+    plan = plan_secrets(manifest, groups=GROUPS, keys=source.keys, proxied=False)
+
+    assert plan.unresolved == (0,)
+
+
+# --- 원천 없는 사전 검증 ------------------------------------------------------
+
+
+def test_without_a_source_listed_keys_count_as_present_and_local_is_empty():
+    plan = plan_secrets(
+        member_manifest(allowlist=("KEY", "OTHER")), groups=GROUPS, keys=None, proxied=False
     )
 
-    with pytest.raises(AaestroError) as exc_info:
-        secrets.resolve("HIDDEN")
-
-    assert exc_info.value.code == "CFG_002"
+    assert [p.key for p in plan.resolved] == ["KEY"]
+    assert plan.unresolved == (1,)
 
 
-def test_member_sees_declared_group_keys():
-    secrets = ScopedSecrets.for_agent(
-        member_manifest(allowlist=("SEARCH_API_KEY",)),
-        groups={"research": make_group()},
-        group_values={"SEARCH_API_KEY": "group-secret"},
-    )
-
-    assert secrets.resolve("SEARCH_API_KEY").scope is SecretScope.GROUP
+# --- 실패 ---------------------------------------------------------------------
 
 
-def test_agent_without_group_falls_back_to_global():
-    secrets = ScopedSecrets.for_agent(
-        member_manifest(group=None, allowlist=("ANTHROPIC_API_KEY",)),
-        groups={"research": make_group()},
-        global_values={"ANTHROPIC_API_KEY": "global-secret"},
-    )
+@pytest.mark.parametrize("declared", ["sk-live-this-is-a-real-secret-value", "MISSING"])
+def test_failure_names_a_position_not_the_key(declared):
+    """env 키 자리에 비밀 값을 적는 실수가 있다 — 실패가 그 문자열을 되풀이하지 않는다."""
+    source = FakeSecretSource(global_={"KEY": "the-value"})
+    manifest = member_manifest(allowlist=("KEY", declared))
 
-    assert secrets.resolve("ANTHROPIC_API_KEY").scope is SecretScope.GLOBAL
+    with pytest.raises(AaestroError) as excinfo:
+        env_of(manifest, source)
+
+    err = excinfo.value
+    assert err.category is ErrorCategory.CONFIG
+    assert err.code == ErrorCode.CFG_002
+    assert err.message.endswith("spec.runtime.env_allowlist[1]")
+    assert err.details == {"group": "research", "index": 1}
+    assert declared not in str(err) + str(err.details)
+    assert "the-value" not in str(err) + str(err.details)
 
 
-def test_unknown_group_definition_yields_no_group_keys():
-    secrets = ScopedSecrets.for_agent(
-        member_manifest(group="research"),
-        groups={},  # 정의를 못 찾음
-        group_values={"SEARCH_API_KEY": "group-secret"},
-    )
+def test_an_unresolved_plan_reads_no_value():
+    """미해석이 하나라도 있으면 아무 값도 꺼내지 않는다."""
+    source = FakeSecretSource(global_={"KEY": "v"})
 
     with pytest.raises(AaestroError):
-        secrets.resolve("SEARCH_API_KEY")
+        env_of(member_manifest(allowlist=("KEY", "MISSING")), source)
+
+    assert source.reads == []
 
 
-# --- 실패 처리 -------------------------------------------------------------
+def test_values_come_from_the_planned_scope_and_owner():
+    env_of(member_manifest(), EVERYWHERE)
 
-
-def test_unresolvable_key_raises_cfg_002():
-    with pytest.raises(AaestroError) as exc_info:
-        ScopedSecrets().resolve("MISSING")
-
-    assert exc_info.value.category is ErrorCategory.CONFIG
-    assert exc_info.value.code == "CFG_002"
-    assert "MISSING" not in exc_info.value.message + str(exc_info.value.details)
-
-
-def test_error_never_carries_the_secret_value():
-    """에러 메시지·details 에 값이 실리면 로그로 유출된다."""
-    secrets = ScopedSecrets(local={"OTHER": "super-secret-value"})
-
-    with pytest.raises(AaestroError) as exc_info:
-        secrets.resolve("MISSING")
-
-    rendered = f"{exc_info.value.message} {exc_info.value.details}"
-    assert "super-secret-value" not in rendered
-
-
-def test_describe_omits_the_value():
-    resolved = ScopedSecrets(local={"KEY": "super-secret-value"}).resolve("KEY")
-
-    described = resolved.describe()
-
-    assert described == {"key": "KEY", "scope": "local"}
-    assert "super-secret-value" not in str(described)
-
-
-def test_describe_includes_group_for_group_scope():
-    secrets = ScopedSecrets(
-        group={"KEY": "v"}, group_name="research", group_declared=frozenset({"KEY"})
-    )
-
-    assert secrets.resolve("KEY").describe() == {
-        "key": "KEY",
-        "scope": "group",
-        "group": "research",
-    }
-
-
-# --- 일괄 해석 -------------------------------------------------------------
-
-
-def test_resolve_all_covers_every_declared_key():
-    secrets = ScopedSecrets(
-        local={"A": "1"},
-        group={"B": "2"},
-        global_={"C": "3"},
-        group_name="research",
-        group_declared=frozenset({"B"}),
-    )
-
-    resolved = secrets.resolve_all(("A", "B", "C"))
-
-    assert {k: v.scope for k, v in resolved.items()} == {
-        "A": SecretScope.LOCAL,
-        "B": SecretScope.GROUP,
-        "C": SecretScope.GLOBAL,
-    }
-
-
-def test_resolve_all_fails_on_the_first_unresolvable_key():
-    secrets = ScopedSecrets(local={"A": "1"})
-
-    with pytest.raises(AaestroError) as exc_info:
-        secrets.resolve_all(("A", "MISSING"))
-
-    assert exc_info.value.details["index"] == 1
-
-
-def test_env_for_includes_only_declared_keys():
-    """allowlist 밖의 키는 컨테이너에 주입되지 않는다."""
-    secrets = ScopedSecrets(local={"DECLARED": "1", "UNDECLARED": "2"})
-
-    assert secrets.env_for(("DECLARED",)) == {"DECLARED": "1"}
-
-
-def test_env_for_empty_allowlist_is_empty():
-    assert ScopedSecrets(local={"A": "1"}).env_for(()) == {}
-
-
-# --- SecretsProvider 계약 ---------------------------------------------------
-
-
-def test_get_returns_value_or_none():
-    secrets = ScopedSecrets(local={"KEY": "value"})
-
-    assert secrets.get("KEY") == "value"
-    assert secrets.get("MISSING") is None
-
-
-def test_repr_never_exposes_the_value():
-    """객체를 로깅하는 것만으로 secret 이 새면 안 된다."""
-    resolved = ScopedSecrets(local={"KEY": "super-secret-value"}).resolve("KEY")
-
-    assert "super-secret-value" not in repr(resolved)
-    assert "KEY" in repr(resolved)
-    assert resolved.value == "super-secret-value"  # 주입 경로는 그대로 동작
-
-
-def test_undeclared_key_is_rejected_even_when_present():
-    """allowlist 밖의 키는 값이 있어도 해석하지 않는다."""
-    secrets = ScopedSecrets(
-        local={"DECLARED": "1", "UNDECLARED": "2"}, allowlist=frozenset({"DECLARED"})
-    )
-
-    assert secrets.resolve("DECLARED").value == "1"
-    with pytest.raises(AaestroError) as exc_info:
-        secrets.resolve("UNDECLARED")
-
-    assert exc_info.value.code == "CFG_002"
-    assert "env_allowlist" in exc_info.value.message
-
-
-def test_undeclared_global_key_is_rejected():
-    secrets = ScopedSecrets(global_={"LEAK": "v"}, allowlist=frozenset({"DECLARED"}))
-
-    assert secrets.get("LEAK") is None
-
-
-def test_for_agent_enforces_the_manifest_allowlist():
-    """for_agent 는 manifest 의 env_allowlist 를 강제해야 한다."""
-    secrets = ScopedSecrets.for_agent(
-        member_manifest(group=None, allowlist=("ANTHROPIC_API_KEY",)),
-        local={"ANTHROPIC_API_KEY": "ok", "OTHER_SECRET": "leak"},
-    )
-
-    assert secrets.get("ANTHROPIC_API_KEY") == "ok"
-    assert secrets.get("OTHER_SECRET") is None
-
-
-def test_resolver_without_allowlist_is_unrestricted():
-    """저수준 사용(테스트 등)에서는 allowlist 미지정이 제한 없음을 뜻한다."""
-    assert ScopedSecrets(local={"ANY": "v"}).get("ANY") == "v"
-
-
-# --- 값 없는 실패 (#412) ----------------------------------------------------
-
-
-@pytest.mark.parametrize("declared", [True, False])
-def test_resolution_failure_names_a_position_not_the_key(declared):
-    """env 키 자리에 비밀 값을 적는 실수가 있다 — 실패가 그 문자열을 되풀이하지 않는다."""
-    marker = "sk-MARKER-0123456789"
-    allowlist = (marker,) if declared else ("OTHER",)
-    secrets = ScopedSecrets.for_agent(
-        member_manifest(allowlist=allowlist), groups={"research": make_group()}
-    )
-
-    with pytest.raises(AaestroError) as exc_info:
-        secrets.resolve_all((marker,))
-
-    err = exc_info.value
-    assert marker not in err.message
-    assert marker not in str(err.details)
-    assert marker not in str(err.payload())
-    assert err.details["index"] == 0
-    if declared:
-        assert "env_allowlist[0]" in err.message
-    else:
-        # 이 키는 allowlist 에 없다 — 그 위치라고 말하지 않는다
-        assert err.message == "secret key is not in the agent env_allowlist"
+    assert EVERYWHERE.reads[-1] == (SecretScope.LOCAL, "researcher", "KEY")

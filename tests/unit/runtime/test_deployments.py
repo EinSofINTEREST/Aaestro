@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import itertools
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -40,6 +41,7 @@ from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
 from aaestro.runtime.names import NameKind, NameRow, hashed_name
 from aaestro.runtime.ports import A2APortAllocator
+from aaestro.runtime.secret_source import EnvSecretSource
 from aaestro.runtime.sidecars import prehash_sidecar_network
 from aaestro.runtime.spec import (
     A2A_EDGES_ENV,
@@ -59,6 +61,7 @@ from tests.fixtures.builders import (
     port_of,
 )
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.fixtures.secrets import FakeSecretSource
 from tests.fixtures.waiting import until
 from tests.unit.runtime.test_launcher import HeldClient
 
@@ -200,7 +203,7 @@ def manager(workspace, docker, healthy):
         author=Author(catalog=catalog),
         launcher=launcher,
         store=InMemoryDeploymentStore(),
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         ready_timeout_s=5.0,
         ready_poll_s=0.0,
         sleep=NoSleep(),
@@ -652,7 +655,7 @@ async def test_agents_that_never_get_healthy_time_out_and_roll_back(workspace, d
             engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
         ),
         store=InMemoryDeploymentStore(),
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         ready_timeout_s=30.0,
         ready_poll_s=0.0,
         sleep=NoSleep(),
@@ -776,7 +779,7 @@ async def test_a_restarted_control_plane_reattaches_running_containers(workspace
         catalog=catalog,
         author=Author(catalog=catalog),
         store=store,
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         launcher=AgentLauncher(
             engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
         ),
@@ -791,7 +794,7 @@ async def test_a_restarted_control_plane_reattaches_running_containers(workspace
         catalog=catalog,
         author=Author(catalog=catalog),
         store=store,
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         launcher=AgentLauncher(
             engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
         ),
@@ -817,7 +820,7 @@ async def test_missing_containers_mark_the_deployment_lost(workspace, docker, he
         catalog=catalog,
         author=Author(catalog=catalog),
         store=store,
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         launcher=AgentLauncher(
             engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
         ),
@@ -831,7 +834,7 @@ async def test_missing_containers_mark_the_deployment_lost(workspace, docker, he
         catalog=catalog,
         author=Author(catalog=catalog),
         store=store,
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         launcher=AgentLauncher(
             engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
         ),
@@ -941,7 +944,7 @@ def wired_manager(
             health_sleep=Tick(),
         ),
         store=store or InMemoryDeploymentStore(),
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         allow_token_mode=allow_token_mode,
         ready_poll_s=0.0,
         sleep=NoSleep(),
@@ -1096,7 +1099,7 @@ async def test_an_isolated_control_plane_reattaches_by_network_address(workspace
             catalog=catalog,
             author=Author(catalog=catalog),
             store=store,
-            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
             launcher=AgentLauncher(
                 engine=DockerEngine(client=docker, network="agents", internal=True),
                 health_interval_s=10.0,
@@ -1141,7 +1144,7 @@ async def test_reattach_refuses_containers_that_are_not_isolated(
         catalog=catalog,
         author=Author(catalog=catalog),
         store=store,
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         launcher=AgentLauncher(
             engine=DockerEngine(client=first_docker, network="agents"),
             health_interval_s=10.0,
@@ -1165,7 +1168,7 @@ async def test_reattach_refuses_containers_that_are_not_isolated(
         catalog=catalog,
         author=Author(catalog=catalog),
         store=store,
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         launcher=AgentLauncher(
             engine=DockerEngine(client=later, network="agents", internal=True),
             health_interval_s=10.0,
@@ -1216,7 +1219,7 @@ async def test_reattach_marks_a_deployment_with_lost_hardening_lost_and_moves_on
             catalog=catalog,
             author=Author(catalog=catalog),
             store=store,
-            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
             launcher=AgentLauncher(
                 engine=DockerEngine(client=client, network="agents", internal=True),
                 health_interval_s=10.0,
@@ -1277,7 +1280,7 @@ async def test_reattach_marks_a_deployment_whose_agent_left_the_graph_lost(works
             catalog=catalog,
             author=Author(catalog=catalog),
             store=store,
-            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
             launcher=AgentLauncher(
                 engine=DockerEngine(client=docker, network="agents", internal=True),
                 health_interval_s=10.0,
@@ -1328,7 +1331,7 @@ async def test_reattach_revokes_a_deployment_whose_manifest_is_gone(workspace, h
             catalog=catalog,
             author=Author(catalog=catalog),
             store=store,
-            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
             launcher=AgentLauncher(
                 engine=DockerEngine(client=docker, network="agents", internal=True),
                 health_interval_s=10.0,
@@ -1385,7 +1388,7 @@ async def test_a_docker_failure_during_the_isolation_check_fails_closed_and_move
             catalog=catalog,
             author=Author(catalog=catalog),
             store=store,
-            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
             launcher=AgentLauncher(
                 engine=DockerEngine(client=client, network="agents", internal=internal),
                 health_interval_s=10.0,
@@ -1512,7 +1515,7 @@ async def test_reattach_without_the_secrets_marks_the_deployment_lost(workspace,
     store = InMemoryDeploymentStore()
     await wired_manager(workspace, docker, store).deploy("wired")
     second = wired_manager(workspace, docker, store)
-    second.secrets_env = {}
+    second.secrets = EnvSecretSource({})
 
     touched = await second.reattach()
 
@@ -1562,7 +1565,7 @@ async def test_a_lost_deployment_keeps_its_ports_until_the_containers_are_gone(
     record = await first.deploy("wired")
     held = {a.a2a_port for a in record.agents}
     second = wired_manager(workspace, docker, store)
-    second.secrets_env = {}  # 다시 세울 수 없다 — 붙지 않고 lost, 컨테이너는 남는다
+    second.secrets = EnvSecretSource({})  # 다시 세울 수 없다 — 붙지 않고 lost, 컨테이너는 남는다
 
     [lost] = await second.reattach()
 
@@ -1899,7 +1902,7 @@ async def test_teardown_does_not_remove_a_container_whose_labels_cannot_be_read(
     first = wired_manager(workspace, docker, store)
     record = await first.deploy("wired")
     second = wired_manager(workspace, docker, store)
-    second.secrets_env = {}  # 다시 세울 수 없다 — launcher 밖에 남는 lost 배포
+    second.secrets = EnvSecretSource({})  # 다시 세울 수 없다 — launcher 밖에 남는 lost 배포
     [lost] = await second.reattach()
     assert lost.status == DeploymentStatus.LOST
     alpha = next(a.container_id for a in record.agents if a.name == "alpha")
@@ -2134,7 +2137,7 @@ async def test_a_portless_replica_that_survives_removal_keeps_the_teardown_open(
         catalog=manager.catalog,
         author=manager.author,
         store=manager.store,
-        secrets_env={},  # 붙지 않고 lost — launcher 는 이 컨테이너를 모른다
+        secrets=EnvSecretSource({}),  # 붙지 않고 lost — launcher 는 이 컨테이너를 모른다
         launcher=AgentLauncher(
             engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
         ),
@@ -2262,7 +2265,7 @@ async def test_reattach_finds_the_replaced_container_by_name(workspace, docker, 
             catalog=catalog,
             author=Author(catalog=catalog),
             store=store,
-            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
             launcher=AgentLauncher(
                 engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
             ),
@@ -2835,7 +2838,7 @@ async def test_a_rolled_back_deployment_leaves_no_live_identity(workspace, healt
         author=Author(catalog=catalog),
         launcher=AgentLauncher(engine=DockerEngine(client=failing)),
         store=InMemoryDeploymentStore(),
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         ready_poll_s=0.0,
         sleep=NoSleep(),
     )
@@ -3168,7 +3171,9 @@ def test_the_openai_compat_key_never_reaches_the_container_through_the_allowlist
     doc = agent_doc("alpha")
     doc["spec"]["runtime"] = {"env_allowlist": ["ANTHROPIC_API_KEY", "OPENAI_COMPAT_API_KEY"]}
     manifest = AgentManifest.model_validate(doc)
-    manager.secrets_env = {"ANTHROPIC_API_KEY": "k", "OPENAI_COMPAT_API_KEY": "sk-real-compat"}
+    manager.secrets = FakeSecretSource(
+        local={"alpha": {"ANTHROPIC_API_KEY": "k", "OPENAI_COMPAT_API_KEY": "sk-real-compat"}}
+    )
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
     plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
@@ -3191,7 +3196,7 @@ def test_the_provider_key_pools_never_reach_the_container_through_the_allowlist(
     doc = agent_doc("alpha")
     doc["spec"]["runtime"] = {"env_allowlist": list(pools)}
     manifest = AgentManifest.model_validate(doc)
-    manager.secrets_env = dict(pools)
+    manager.secrets = FakeSecretSource(local={"alpha": pools})
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
     plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
@@ -3241,7 +3246,9 @@ def test_a_remote_mcp_credential_stays_with_the_proxy(manager):
         ]
     }
     manifest = AgentManifest.model_validate(doc)
-    manager.secrets_env = {"ANTHROPIC_API_KEY": "k", "CORP_TOKEN": "corp", "LOCAL_TOKEN": "local"}
+    manager.secrets = FakeSecretSource(
+        local={"alpha": {"ANTHROPIC_API_KEY": "k", "CORP_TOKEN": "corp", "LOCAL_TOKEN": "local"}}
+    )
     provision = Provision(env={}, mounts=(), a2a_port=None, image=None)
 
     plain = manager._env_for(manifest, provision, "dep")  # noqa: SLF001
@@ -3281,7 +3288,7 @@ def test_agent_env_cannot_smuggle_a_proxy_held_credential(manager):
     }
     manifest = AgentManifest.model_validate(doc)
     manager.agent_env = {"CORP_SEARCH_BEARER": "t", "OTHER_URL": "http://x"}
-    manager.secrets_env = {"CORP_SEARCH_BEARER": "t"}
+    manager.secrets = FakeSecretSource(local={"alpha": {"CORP_SEARCH_BEARER": "t"}})
     manager.egress = EgressEndpoints(
         connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
     )
@@ -3348,7 +3355,7 @@ def sidecar_manager(workspace: Path, docker: FakeDockerClient, store=None) -> De
             engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
         ),
         store=store or InMemoryDeploymentStore(),
-        secrets_env={"ANTHROPIC_API_KEY": "k"},
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
         ready_timeout_s=5.0,
         ready_poll_s=0.0,
         sleep=NoSleep(),
@@ -4123,7 +4130,7 @@ async def reattach_two_deployments(workspace, first_docker, later, tamper):
             catalog=catalog,
             author=Author(catalog=catalog),
             store=store,
-            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
             launcher=AgentLauncher(
                 engine=DockerEngine(client=client), health_interval_s=10.0, health_sleep=Tick()
             ),
@@ -4416,7 +4423,7 @@ async def test_a_container_without_the_artifact_mounts_is_not_reattached(workspa
             catalog=catalog,
             author=Author(catalog=catalog),
             store=store,
-            secrets_env={"ANTHROPIC_API_KEY": "k"},
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
             launcher=AgentLauncher(
                 engine=DockerEngine(client=client, network="agents", internal=True),
                 health_interval_s=10.0,
@@ -4951,7 +4958,7 @@ async def test_teardown_keeps_the_port_of_an_old_named_container_it_could_not_re
         make_legacy(docker, agent, label=record.deployment_id)
     before_889(docker, store, record.deployment_id)
     second = wired_manager(workspace, docker, store)
-    second.secrets_env = {}  # 다시 세울 수 없다 — 붙지 않고 lost, 컨테이너는 남는다
+    second.secrets = EnvSecretSource({})  # 다시 세울 수 없다 — 붙지 않고 lost, 컨테이너는 남는다
     await second.reattach()
     ports = second.launcher.ports
     assert ports is not None and len(ports.assigned) == 2
@@ -5398,3 +5405,113 @@ async def test_a_sidecar_reservation_is_not_counted_twice_beside_its_replicas(
 
     assert beta_fits(manager)
     await manager.launcher.stop_all()
+
+
+# --- secrets: 검증 ⇔ 기동 (#893) ----------------------------------------------------
+
+SECRET_CASES = list(
+    itertools.product(
+        (False, True),  # terminated — 프록시가 종단하는 키 이름인가
+        (False, True),  # local 원천에 있음
+        (False, True),  # 소속 그룹 원천에 있음
+        (False, True),  # global 원천에 있음
+        (False, True),  # 그룹 목록에 있음
+        (False, True),  # global 목록에 있음
+        (False, True),  # 그룹 멤버
+        (False, True),  # 프록시 있음
+    )
+)
+
+
+def group_doc(name: str, secrets: list[str]) -> dict:
+    return {
+        "apiVersion": "aaestro/v1",
+        "kind": "Group",
+        "metadata": {"name": name, "version": "0.1.0"},
+        "spec": {"secrets": secrets},
+    }
+
+
+@pytest.mark.parametrize(
+    (
+        "terminated",
+        "in_local",
+        "in_group",
+        "in_global",
+        "group_lists",
+        "global_lists",
+        "member",
+        "proxied",
+    ),
+    SECRET_CASES,
+)
+def test_validation_passes_exactly_when_launch_injects_the_planned_value(
+    manager,
+    workspace,
+    terminated,
+    in_local,
+    in_group,
+    in_global,
+    group_lists,
+    global_lists,
+    member,
+    proxied,
+):
+    """검증과 기동이 같은 계획을 본다 — 한쪽만 통과하는 배포가 없다 (#893)."""
+    from aaestro.core.manifest import AgentManifest
+    from aaestro.runtime.deployments import EgressEndpoints, Provision
+
+    key = "ANTHROPIC_API_KEY" if terminated else "SEARCH_API_KEY"
+    write(workspace / "groups" / "team.yaml", group_doc("team", [key] if group_lists else []))
+    write(workspace / "groups" / "global.yaml", group_doc("global", [key] if global_lists else []))
+    doc = agent_doc("gamma")
+    doc["spec"]["runtime"] = {"env_allowlist": [key]}
+    if member:
+        doc["metadata"]["group"] = "team"
+    manifest = AgentManifest.model_validate(doc)
+    source = FakeSecretSource(
+        local={"gamma": {key: "local"}} if in_local else None,
+        group={"team": {key: "group"}} if in_group else None,
+        global_={key: "global"} if in_global else None,
+    )
+    author = Author(
+        catalog=manager.catalog,
+        providers=frozenset({"anthropic"}) if proxied else None,
+        secrets=source,
+    )
+    manager.secrets = source
+    if proxied:
+        manager.egress = EgressEndpoints(
+            connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
+        )
+
+    # 명세 그대로의 기대값 — 구현을 다시 쓰지 않고 규칙 문장을 옮긴 것이다
+    if terminated and proxied:
+        expected: str | None = None
+    elif in_local:
+        expected = "local"
+    elif member and group_lists and in_group:
+        expected = "group"
+    elif global_lists and in_global:
+        expected = "global"
+    else:
+        expected = "missing"
+
+    report = author.validate(agents=[manifest])
+    passed = not [
+        f for f in report.findings if f.check == "env_allowlist" and f.details["agent"] == "gamma"
+    ]
+    try:
+        env = manager._env_for(  # noqa: SLF001
+            manifest, Provision(env={}, mounts=(), a2a_port=None, image=None), "dep"
+        )
+    except AaestroError as err:
+        assert err.code == ErrorCode.CFG_002
+        launched = None
+    else:
+        launched = env.get(key)
+
+    assert passed == (expected != "missing")
+    assert passed == (launched is not None or expected is None)
+    if passed:
+        assert launched == expected

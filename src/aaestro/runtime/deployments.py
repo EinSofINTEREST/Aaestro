@@ -49,7 +49,8 @@ from aaestro.runtime.images import image_tag
 from aaestro.runtime.launcher import LaunchedAgent, MemoryEndpoint
 from aaestro.runtime.lifecycle import AgentState
 from aaestro.runtime.names import ContainerNames, InMemoryNames, NameKind, NameRow, name_taken
-from aaestro.runtime.scope import ScopedSecrets
+from aaestro.runtime.scope import plan_secrets, proxy_terminated, secret_env
+from aaestro.runtime.secret_source import EnvSecretSource, SecretSource
 from aaestro.runtime.sidecars import ROLE_LABEL, SIDECAR_ROLE, McpSidecars, sidecars_of
 from aaestro.runtime.spec import (
     A2A_EDGES_ENV,
@@ -645,9 +646,9 @@ class DeploymentManager:
         author: 배포 전 검증 (`Author.validate`) — 실패하면 아무것도 기동하지 않는다.
         launcher: 컨테이너를 실제로 띄우는 runtime.
         store: 배포 기록 — 프로세스 재시작을 넘겨야 한다.
-        secrets_env: local/group/global 세 스코프의 값 원천. v0.1 은 control plane
-            프로세스의 환경변수 하나다 — 스코프별 **선언**(allowlist / group.secrets /
-            global.secrets)이 무엇을 통과시킬지 정하고, 값은 여기서 온다.
+        secrets: local/group/global 세 스코프의 값 원천 (`runtime.secrets`, #892). 무엇을
+            통과시킬지는 배포 검증과 같은 `plan_secrets` 가 정하고 (#893), 값은 여기서 온다.
+            값은 기동 때 한 번 읽고 같은 배포의 재시작은 그 값을 다시 쓴다 — 회전은 재배포다.
         agent_env: 모든 에이전트에 주입하는 **비밀이 아닌** 인프라 env (provider base
             URL 등). secrets 와 달리 allowlist 를 거치지 않는다 — 어디에 provider 가
             있는지는 자격증명이 아니라 배치다. 여기 secret 을 넣으면 allowlist 를 우회하는
@@ -664,7 +665,7 @@ class DeploymentManager:
     author: Author
     launcher: AgentLauncher
     store: DeploymentStore
-    secrets_env: Mapping[str, str] = field(default_factory=dict)
+    secrets: SecretSource = field(default_factory=lambda: EnvSecretSource({}))
     agent_env: Mapping[str, str] = field(default_factory=dict)
     memory_url: str | None = None
     memory_tokens: Mapping[str, str] = field(default_factory=dict)
@@ -2003,19 +2004,18 @@ class DeploymentManager:
         self, manifest: AgentManifest, provision: Provision, deployment_id: str
     ) -> dict[str, str]:
         """컨테이너 env — 인프라(agent_env) < 스코프 secrets < 배선(provision) 순으로 겹친다."""
-        scoped = ScopedSecrets.for_agent(
+        # 배포 검증과 같은 계획이다 (#893) — 프록시가 종단하는 키는 해석 전에 빠진다 (02)
+        plan = plan_secrets(
             manifest,
             groups=self.catalog.groups().items,
-            local=self.secrets_env,
-            group_values=self.secrets_env,
-            global_values=self.secrets_env,
-        ).env_for(tuple(manifest.spec.runtime.env_allowlist))
+            keys=self.secrets.keys,
+            proxied=self.egress is not None,
+        )
+        scoped = secret_env(plan, self.secrets)
         infra = self.agent_env
         if self.egress is not None:
-            # 프록시가 종단하는 서비스의 키는 에이전트에게 주지 않는다 — 프록시가 주입한다 (02).
-            # agent_env 도 같다: 매니페스트마다 달라 기동 시 검사가 아니라 여기서 거른다
-            terminated = PROXY_TERMINATED_SECRETS | remote_mcp_credentials(manifest)
-            scoped = {k: v for k, v in scoped.items() if k not in terminated}
+            # agent_env 도 프록시가 쥐는 키를 거른다 — 매니페스트마다 달라 여기서 거른다
+            terminated = proxy_terminated(manifest, proxied=True)
             dropped = sorted(k for k in infra if k in terminated)
             if dropped:
                 log.warning(
@@ -2161,22 +2161,6 @@ def _relaunched(agent: DeployedAgent, launched: LaunchedAgent) -> DeployedAgent:
         image=launched.handle.image,
         control_port=launched.handle.control_port,
         a2a_port=launched.a2a_port,
-    )
-
-
-PROXY_TERMINATED_SECRETS = frozenset(
-    {"ANTHROPIC_API_KEY", "OPENAI_COMPAT_API_KEY", "ANTHROPIC_API_KEYS", "OPENAI_COMPAT_API_KEYS"}
-)
-"""이그레스 프록시가 종단해 스스로 주입하는 자격 — 에이전트 env 로 나가지 않는다.
-복수 이름은 프록시의 자격 풀 (#360) — allowlist 로 풀 전체가 에이전트에 들어가지 않게."""
-
-
-def remote_mcp_credentials(manifest: AgentManifest) -> frozenset[str]:
-    """원격 MCP 서버의 자격 이름 — 프록시가 붙이므로 에이전트 env 로 나가지 않는다 (02, #282)."""
-    return frozenset(
-        server.auth.token_env
-        for server in manifest.spec.mcp.servers
-        if server.url is not None and server.auth is not None
     )
 
 
