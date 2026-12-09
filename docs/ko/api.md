@@ -1962,6 +1962,11 @@ run 없이 그대로 돈다. 표 검사는 `verify` 와 같다. 이 피호출자
 `aaestro_access_registry_reachable` 가 0 이 된다. 형식이 틀린 `run_id` 는 `400` (`VAL_002`).
 bearer 는 `verify` 와 같이 피호출자 자신의 신원이다.
 
+### `POST /v1/access/a2a/deliver` — 피호출자
+
+연결이 `response_budget` 을 선언하면 피호출자는 A2A 응답의 `output` 을 답하기 전에 여기로 넘긴다
+(#372). control plane 이 그 예산을 적용해 `{"output": …}` 로 돌려준다. bearer 는 피호출자 자신의 신원이다.
+
 ## 운영 시 알아 둘 것
 
 - **한 에이전트가 여러 배포에서 돌 수 있다.** 배포마다 컨테이너 · 사이드카 · 토큰 · A2A 포트가 따로이고,

@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from aaestro.access.store import AccessStore, Identity
     from aaestro.catalog import Catalog
     from aaestro.core.manifest import AgentManifest, GroupManifest, McpServerSpec
+    from aaestro.core.topology import ConnectionSpec
 
 SPACE_ID = re.compile(
     rf"^(?P<scope>local|group|global):(?P<owner>[^:\s*]+):(?P<alias>{MEMORY_ALIAS_CHARS})$"
@@ -285,18 +286,31 @@ class A2ABaseline:
         return [(callee, None) for callee in sorted(callees)]
 
     def _connected(self, graph: str, caller: str, callee: str) -> bool:
+        return self.connection(graph, caller, callee) is not None
+
+    def connection(self, graph: str, caller: str, callee: str) -> ConnectionSpec | None:
+        """The declared ``caller → callee`` connection in ``graph`` — 없으면 None.
+
+        같은 두 에이전트를 잇는 연결이 여럿이면 응답 예산이 있는 것 중 가장 작은 예산을 고른다 —
+        예산은 호출자를 지키는 장치라 선언 순서로 느슨한 쪽이 이기지 않게 (#372).
+        """
         try:
             topology = self.catalog.graph(graph)
         except AaestroError as err:
             if err.code == ErrorCode.NF_001:
-                return False
+                return None
             raise
         # connections 는 **노드 id** 를 잇는다 — 노드의 에이전트로 풀어서 비교한다
         agent_of = {n.id: agent_name(n.agent) for n in topology.spec.nodes if n.agent}
-        return any(
-            agent_of.get(c.caller) == caller and agent_of.get(c.callee) == callee
+        found = [
+            c
             for c in topology.spec.connections
-        )
+            if agent_of.get(c.caller) == caller and agent_of.get(c.callee) == callee
+        ]
+        budgeted = [c for c in found if c.response_budget is not None]
+        if budgeted:
+            return min(budgeted, key=lambda c: c.response_budget.tokens)  # type: ignore[union-attr]
+        return found[0] if found else None
 
 
 def _manifest(catalog: Catalog, agent: str) -> AgentManifest | None:

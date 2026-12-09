@@ -294,3 +294,28 @@ def test_any_deployed_agent_may_ask_a_designated_permission_agent(tmp_path):
     )
     selfish, _ = registry.issue_ticket(steward, "permission-agent")
     assert not registry.verify_ticket(steward, selfish).allowed, "자기 자신은 요청 대상이 아니다"
+
+
+def test_the_tightest_response_budget_wins_among_parallel_connections(tmp_path):
+    """같은 두 에이전트를 잇는 연결이 여럿이면 선언 순서가 아니라 가장 작은 예산이다 (#372)."""
+    from tests.fixtures.access import agent, write
+    from tests.unit.runtime.test_deployments import graph_doc
+
+    for name in ("alpha", "beta"):
+        write(tmp_path / "agents" / name / "manifest.yaml", agent(name))
+    doc = graph_doc("one", ["beta", "alpha", "alpha"])  # n0=beta, n1 · n2=alpha
+    doc["spec"]["connections"] = [
+        {"caller": "n1", "callee": "n0"},
+        {"caller": "n2", "callee": "n0", "response_budget": {"tokens": 100}},
+        {"caller": "n1", "callee": "n0", "response_budget": {"tokens": 30}},
+    ]
+    write(tmp_path / "graphs" / "one.yaml", doc)
+    catalog = Catalog.under(tmp_path)
+    baseline = A2ABaseline(catalog, InMemoryAccessStore())
+
+    found = baseline.connection("one", "alpha", "beta")
+
+    assert found is not None and found.response_budget is not None
+    assert found.response_budget.tokens == 30
+    assert baseline.connection("one", "beta", "alpha") is None
+    assert baseline.connection("missing", "alpha", "beta") is None

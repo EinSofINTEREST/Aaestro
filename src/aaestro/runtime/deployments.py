@@ -88,6 +88,9 @@ DELIVERED_MOUNT_PATH: Final = f"{ARTIFACT_ROOT_PATH}/delivered"
 """오케스트레이터가 전달한 원문의 컨테이너 안 위치.
 
 agentd 가 ``AAESTRO_ARTIFACT_ROOT/delivered`` 로 읽는다."""
+A2A_BUDGETED_ENV: Final = "AAESTRO_A2A_BUDGETED"
+"""응답 예산 (``response_budget``) 이 걸린 호출자 이름 — 쉼표로 (#372). 값 (토큰 · overflow) 은
+싣지 않는다: control plane 이 토폴로지에서 읽는다. agentd ``a2a_server.BUDGETED_ENV`` 와 같다."""
 PROXY_QUERY_TIMEOUT_S = 5.0
 """배포 전 프록시 provider 조회의 **총** 마감 — 목록 하나라 길 이유가 없다."""
 PROXY_ANSWER_MAX_BYTES = 64 * 1024
@@ -1588,14 +1591,42 @@ class DeploymentManager:
         """레지스트리 없이 연결을 이으면 토큰 모드다 — opt-in 이 없으면 기동 전에 거절한다 (#415).
 
         Raises:
-            AaestroError: CONFIG/``CFG_001`` if the graph needs token mode and it is not allowed.
+            AaestroError: CONFIG/``CFG_001`` if the graph needs token mode and it is not allowed,
+                VALIDATION/``VAL_002`` if it declares a ``response_budget`` in token mode (#372).
         """
         if self.access is not None and self.access_url:
             return
+        self._refuse_unbudgetable(topology)
         agents = {node.id for node in topology.spec.nodes if node.agent}
         if any(c.caller in agents and c.callee in agents for c in topology.spec.connections):
             admit_token_mode(
                 allowed=self.allow_token_mode, component="deployments", graph=topology.metadata.name
+            )
+
+    def _refuse_unbudgetable(self, topology: GraphTopology) -> None:
+        """레지스트리 모드가 아닌데 ``response_budget`` 연결이 있으면 거절한다 (#372).
+
+        응답 예산은 control plane 이 피호출자 신원으로 판정한다 — 레지스트리 신원 없이는 적용할 수
+        없으므로 조용히 건너뛰지 않는다. 배포 게이트와 재부착 · 재시작 준비 (``_provision``) 가 같이
+        부른다 — 레지스트리를 끄고 재시작한 control plane 이 표식 없이 다시 세우지 않게.
+
+        Raises:
+            AaestroError: VALIDATION/``VAL_002`` with the graph and the budgeted connections.
+        """
+        if self.access is not None and self.access_url:
+            return
+        agents = {node.id for node in topology.spec.nodes if node.agent}
+        budgeted = [
+            f"{c.caller}>{c.callee}"
+            for c in topology.spec.connections
+            if c.response_budget is not None and c.caller in agents and c.callee in agents
+        ]
+        if budgeted:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="response_budget needs the access registry — token mode cannot apply it",
+                details={"graph": topology.metadata.name, "connections": budgeted},
             )
 
     async def _relayed_providers(self) -> tuple[frozenset[str], frozenset[str] | None] | None:
@@ -1690,7 +1721,11 @@ class DeploymentManager:
         peer 주소에 상대의 포트가 들어가므로 포트는 **기동 전에 전부** 정한다.
         `ports` 를 주면(재부착) 할당하지 않고 그 값을 쓴다 — 컨테이너 안의 env 는
         이미 그 포트로 굳어 있다.
+
+        Raises:
+            AaestroError: VALIDATION/``VAL_002`` for a ``response_budget`` without the registry.
         """
+        self._refuse_unbudgetable(topology)
         agent_of_node = {
             node.id: agent_name(node.agent) for node in topology.spec.nodes if node.agent
         }
@@ -1752,6 +1787,19 @@ class DeploymentManager:
                                 agent=manifest.name,
                                 setting=ALLOW_TOKEN_MODE_ENV,
                             )
+                budgeted = sorted(
+                    {
+                        agent_of_node[c.caller]
+                        for c in topology.spec.connections
+                        if c.response_budget is not None
+                        and c.caller in agent_of_node
+                        and agent_of_node.get(c.callee) == manifest.name
+                    }
+                )
+                if budgeted and credential and self.access_url:
+                    # 표식만 — 예산을 적용하는 것은 control plane 이다. 레지스트리 모드에서만
+                    # (토큰 모드의 response_budget 은 배포가 거절한다)
+                    env[A2A_BUDGETED_ENV] = ",".join(budgeted)
                 peers = [
                     f"{callee}={self.launcher.names.agent(deployment_id, callee, 0)}:"
                     f"{assigned[callee]}"
@@ -2031,7 +2079,8 @@ class DeploymentManager:
             proxied=self.egress is not None,
         )
         scoped = secret_env(plan, self.secrets)
-        infra = self.agent_env
+        # 응답 예산 표식은 runtime 이 그래프에서 계산한 값만 — agent_env 가 넣지 못한다 (#372)
+        infra = {k: v for k, v in self.agent_env.items() if k != A2A_BUDGETED_ENV}
         if self.egress is not None:
             # agent_env 도 프록시가 쥐는 키를 거른다 — 매니페스트마다 달라 여기서 거른다
             terminated = proxy_terminated(manifest, proxied=True)

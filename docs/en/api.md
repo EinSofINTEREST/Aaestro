@@ -2155,6 +2155,12 @@ answers `"node": true` without `valid_until`, and a newer enforcement point then
 `aaestro_access_registry_reachable` to 0 until the registry is upgraded. A malformed `run_id` is `400` (`VAL_002`). The bearer is the callee's own
 identity, as in `verify`.
 
+### `POST /v1/access/a2a/deliver` — the callee
+
+The callee hands an A2A answer's `output` here before replying, when its connection declares a
+`response_budget` (#372). The control plane applies that budget and returns `{"output": …}`. The
+bearer is the callee's own identity.
+
 ## Operational notes
 
 - **An agent can run in several deployments.** Every deployment has its own containers, sidecars,

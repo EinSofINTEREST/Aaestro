@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from aaestro.protocols.telemetry import A2aInboundTelemetry
 
     InboundHandler = Callable[[TaskRequest], Awaitable[TaskResult]]
+    ResponseDeliver = Callable[[str, str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 _STATE_OF = {
     TaskStatus.COMPLETED: pb.TaskState.TASK_STATE_COMPLETED,
@@ -481,12 +482,24 @@ class GuardedExecutor(AgentExecutor):
     호출은 에이전트 코드에 닿지 않습니다.
     """
 
-    def __init__(self, guard: InboundGuard, invoke: InboundHandler) -> None:
+    def __init__(
+        self,
+        guard: InboundGuard,
+        invoke: InboundHandler,
+        *,
+        deliver: ResponseDeliver | None = None,
+        budgeted: frozenset[str] = frozenset(),
+    ) -> None:
         self._guard = guard
         self._invoke = invoke
+        # 연결이 응답 예산을 선언한 호출자 — 예산 값은 control plane 만 안다 (#372)
+        self._deliver = deliver
+        self._budgeted = budgeted
 
     async def execute(self, context: Any, event_queue: Any) -> None:
         """수신 태스크 하나를 검증하고 실행한다."""
+        # 마감은 수신 확인 (run 참여 조회) 시간도 포함한다 — 전달이 남은 시간보다 오래 기다리지 않게
+        started = asyncio.get_running_loop().time()
         call = context.call_context
         task = self._read(context, call)
         caller = self._guard.check_task(headers_of(call), task, _verified_caller(call))
@@ -507,6 +520,7 @@ class GuardedExecutor(AgentExecutor):
             # 에이전트 안에서 새어 나온 취소 — SDK producer 는 이것을 삼키고 종결 상태 없이 끝나
             # 태스크가 본문을 든 채 ActiveTaskRegistry 에 남고 호출자는 답을 못 받는다 (#420)
             result = TaskResult.canceled(task)
+        result = await self._delivered(task, result, started)
         await event_queue.enqueue_event(
             pb.Task(
                 # id 는 **서버가 정한 것**을 쓴다 — 우리 내부 id 로 답하면
@@ -517,6 +531,39 @@ class GuardedExecutor(AgentExecutor):
                 artifacts=[pb.Artifact(parts=[pb.Part(text=encode_result(result))])],
             )
         )
+
+    async def _delivered(self, task: TaskRequest, result: TaskResult, started: float) -> TaskResult:
+        """Hand a completed answer to the control plane's budget when the connection declares one.
+
+        확인된 호출자 (레지스트리 모드) 만 — 토큰 모드의 호출자 이름은 사칭될 수 있다.
+        전달이 실패하면 원본을 보내지 않고 태스크를 실패로 끝낸다. 마감은 태스크의 남은 시간이다.
+        """
+        if (
+            self._deliver is None
+            or result.status is not TaskStatus.COMPLETED
+            or self._guard.verifier is None
+            or task.caller not in self._budgeted
+        ):
+            return result
+        remaining = task.config.timeout_s - (asyncio.get_running_loop().time() - started)
+        try:
+            async with asyncio.timeout(max(remaining, 0)):
+                output = await self._deliver(task.caller, task.run_id, task.task_id, result.output)
+        except TimeoutError:
+            return TaskResult.failed(
+                task,
+                AaestroError(
+                    category=ErrorCategory.TIMEOUT,
+                    code=ErrorCode.TO_001,
+                    message="task timed out delivering its response",
+                    task_id=task.task_id,
+                    retryable=True,
+                ),
+                usage=result.usage,
+            )
+        except AaestroError as err:
+            return TaskResult.failed(task, err, usage=result.usage)
+        return result.model_copy(update={"output": output})
 
     def _read(self, context: Any, call: Any) -> TaskRequest:
         """본문을 태스크로 되돌린다 — 입구 (``_admit``) 가 이미 같은 검사로 걸렀다."""

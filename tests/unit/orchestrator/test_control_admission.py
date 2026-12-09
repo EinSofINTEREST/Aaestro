@@ -422,6 +422,7 @@ def test_the_audience_paths_come_from_the_registered_routes(registry):
         "/v1/access/a2a/tickets",
         "/v1/access/a2a/verify",
         "/v1/access/a2a/runs",
+        "/v1/access/a2a/deliver",
         "/v1/access/grants",
     }
 

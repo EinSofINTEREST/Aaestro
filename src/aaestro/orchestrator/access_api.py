@@ -17,6 +17,7 @@ import hmac
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
+import structlog
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, status
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -29,10 +30,13 @@ from aaestro.access.model import (
     Rule,
     mode_problem,
 )
-from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.artifacts.delivery import delivered_store
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.http_auth import admit_first, presented_token, require_token
 from aaestro.orchestrator.bodies import parsed, then_guard
+from aaestro.orchestrator.state import fit_budget
+from aaestro.orchestrator.state_artifacts import STATE_ARTIFACT_SETTING, delivered_key
 from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS
 
 if TYPE_CHECKING:
@@ -40,8 +44,16 @@ if TYPE_CHECKING:
 
     from aaestro.access.registry import AccessRegistry
 
+log = structlog.get_logger(__name__)
+
 MAX_WAIT_S = 30.0
 """변경 알림 긴 폴링의 상한 — 프록시·로드밸런서의 유휴 끊김보다 짧게."""
+
+DELIVER_ROUTE = "/v1/access/a2a/deliver"
+DELIVER_BODY_LIMIT = 4 * 1024 * 1024
+"""deliver 본문 상한 — 피호출자의 응답 ``output`` 을 싣는다. agentd Control API 본문 상한
+(``agentd.server.MAX_BODY_BYTES``) 과 같은 값이다 (control plane 이 agentd 를 import 하지 않게 따로
+두고 테스트가 묶는다)."""
 
 _TARGET = Field(min_length=1, max_length=MAX_TARGET_CHARS, pattern=TARGET_PATTERN)
 
@@ -115,6 +127,20 @@ class CallerRunRequest(BaseModel):
     run_id: str
 
     @field_validator("run_id")
+    @classmethod
+    def _identifier(cls, value: str) -> str:
+        return _run_identifier(value)
+
+
+class DeliverRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    caller: str
+    run_id: str
+    a2a_task_id: str
+    output: dict[str, Any]
+
+    @field_validator("caller", "run_id", "a2a_task_id")
     @classmethod
     def _identifier(cls, value: str) -> str:
         return _run_identifier(value)
@@ -220,6 +246,65 @@ def mount_access(
             "version": view.version,
             "valid_until": view.valid_until,
         }
+
+    # 응답 전달 — 본문이 응답 하나를 싣으므로 상한만 다르다 (자격 확인은 같은 피호출자 신원)
+    deliveries = APIRouter(
+        route_class=admit_first(then_guard(_live_agent(registry), limit=DELIVER_BODY_LIMIT))
+    )
+
+    @deliveries.post(DELIVER_ROUTE)
+    async def deliver(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """피호출자의 A2A 응답에 연결의 ``response_budget`` 을 적용한다 (#372).
+
+        자격은 **피호출자 자신의** 신원이다. 호출자 이름은 피호출자의 주장이라, 그 호출자가 이
+        신원을 부르도록 선언된 연결만 받는다 (``ACC_001``). 예산이 없으면 ``output`` 그대로다.
+        ``reference`` 원문은 **호출자** 의 전달 디렉토리 (같은 배포) 에만 쓴다.
+        """
+        asked = parsed(body, DeliverRequest)
+        identity, budget = registry.response_budget(presented_token(request) or "", asked.caller)
+        if budget is None:
+            return {"output": asked.output}
+        store = None
+        if budget.overflow == "reference":
+            if registry.delivery_root is None:
+                # 원문을 둘 곳이 없다 — 원본을 조용히 보내지 않는다 (배포 검증이 먼저 막는다)
+                raise AaestroError(
+                    category=ErrorCategory.GRAPH,
+                    code=ErrorCode.GRAPH_001,
+                    message=(
+                        "reference delivery needs somewhere to keep the originals — "
+                        f"set {STATE_ARTIFACT_SETTING}"
+                    ),
+                )
+            if not identity.deployment_id:
+                # 원문을 둘 배포 디렉토리를 모른다 — 노드 입력의 같은 경우와 같다
+                raise AaestroError(
+                    category=ErrorCategory.GRAPH,
+                    code=ErrorCode.GRAPH_001,
+                    message="reference delivery needs the callee's deployment",
+                    agent=identity.agent,
+                )
+            store = delivered_store(registry.delivery_root, identity.deployment_id, asked.caller)
+        origin = f"a2a.{asked.caller}"
+        output, total = await fit_budget(
+            asked.output,
+            budget,
+            store=store,
+            key_of=lambda data: delivered_key(identity.graph, asked.run_id, origin, data),
+        )
+        if output is not asked.output:
+            log.info(
+                "a2a response delivered under budget",
+                agent=identity.agent,
+                a2a_caller=asked.caller,
+                a2a_callee=identity.agent,
+                a2a_task_id=asked.a2a_task_id,
+                run_id=asked.run_id,
+                graph=identity.graph,
+                overflow=budget.overflow,
+                within_budget=total <= budget.tokens,
+            )
+        return {"output": output}
 
     @stewards_only.post("/v1/access/grants", status_code=status.HTTP_201_CREATED)
     async def grant(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
@@ -346,12 +431,13 @@ def mount_access(
         return {"version": await registry.wait_for_change(after, timeout_s=wait_s)}
 
     app.include_router(agents)
+    app.include_router(deliveries)
     app.include_router(stewards_only)
     app.include_router(enforcer)
     app.include_router(feed)
     return AccessAudiences(
         enforcer=_paths(enforcer, feed),
-        agent=_paths(agents, stewards_only, feed),
+        agent=_paths(agents, deliveries, stewards_only, feed),
     )
 
 
@@ -447,4 +533,4 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
         return rule_view(registry.lift(rule_id))
 
 
-__all__ = ["mount_access"]
+__all__ = ["DELIVER_BODY_LIMIT", "DELIVER_ROUTE", "mount_access"]

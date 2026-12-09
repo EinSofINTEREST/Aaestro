@@ -125,3 +125,16 @@ async def test_ref_for_matches_what_put_returns(tmp_path: Path) -> None:
     key = delivered_key("g", "r", "n", b"data")
 
     assert store.ref_for(key) == await store.put(key, b"data")
+
+
+@pytest.mark.parametrize(
+    ("deployment", "agent"),
+    [("", "a"), ("..", "a"), (".", "a"), ("d/x", "a"), ("d\\x", "a"), ("d", ".."), ("d", "")],
+)
+def test_delivered_root_takes_only_single_path_segments(tmp_path, deployment, agent):
+    """신원의 배포 id 가 배포 영역을 벗어나지 못한다 (#372) — 값은 싣지 않는다."""
+    with pytest.raises(AaestroError) as caught:
+        delivered_root(tmp_path, deployment, agent)
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert ".." not in str(caught.value.details)

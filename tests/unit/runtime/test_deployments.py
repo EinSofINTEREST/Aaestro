@@ -29,6 +29,7 @@ from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.protocols.a2a.allowlist import ALLOW_TOKEN_MODE_ENV
 from aaestro.runtime.control import ControlClient
 from aaestro.runtime.deployments import (
+    A2A_BUDGETED_ENV,
     DeploymentManager,
     DeploymentRecord,
     DeploymentStatus,
@@ -3017,6 +3018,101 @@ async def test_registry_mode_gives_agents_the_registry_address_and_no_shared_sec
         assert env[A2A_EDGES_ENV] == "beta>alpha", "호출자 쪽 편의 검사는 그대로 쓴다"
     assert record.status == "ready"
     await manager.launcher.stop_all()
+
+
+def budgeted_workspace(workspace: Path) -> None:
+    """beta → alpha 연결에 응답 예산이 있다 (#372)."""
+    wired_workspace(workspace)
+    graph = graph_doc("wired", ["alpha", "beta"])
+    graph["spec"]["connections"] = [
+        {
+            "caller": "n1",
+            "callee": "n0",
+            "response_budget": {"tokens": 100, "overflow": "truncate"},
+        }
+    ]
+    write(workspace / "graphs" / "wired.yaml", graph)
+
+
+async def test_the_callee_of_a_budgeted_connection_gets_the_caller_marker(
+    workspace, docker, healthy
+):
+    """예산 값은 싣지 않는다 — 피호출자는 어느 호출자의 응답을 control plane 에 넘길지만 안다."""
+    budgeted_workspace(workspace)
+    manager = wired_manager(workspace, docker, allow_token_mode=False)
+    with_access(manager)
+    manager.access_url = "http://control-plane:8700"
+
+    await manager.deploy("wired")
+
+    assert env_of(docker, "alpha")[A2A_BUDGETED_ENV] == "beta"
+    assert A2A_BUDGETED_ENV not in env_of(docker, "beta")
+    await manager.launcher.stop_all()
+
+
+async def test_an_unbudgeted_connection_carries_no_marker(workspace, docker, healthy):
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker, allow_token_mode=False)
+    with_access(manager)
+    manager.access_url = "http://control-plane:8700"
+
+    await manager.deploy("wired")
+
+    assert A2A_BUDGETED_ENV not in env_of(docker, "alpha")
+    await manager.launcher.stop_all()
+
+
+async def test_operator_agent_env_cannot_plant_the_budget_marker(workspace, docker, healthy):
+    """표식은 runtime 이 계산한 값만 — 예산 없는 호출자가 끼면 왕복 실패가 태스크 실패다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker, allow_token_mode=False)
+    manager.agent_env = {A2A_BUDGETED_ENV: "beta", "SOME_BASE_URL": "http://x"}
+    with_access(manager)
+    manager.access_url = "http://control-plane:8700"
+
+    await manager.deploy("wired")
+
+    env = env_of(docker, "alpha")
+    assert A2A_BUDGETED_ENV not in env
+    assert env["SOME_BASE_URL"] == "http://x"
+    await manager.launcher.stop_all()
+
+
+async def test_reattach_without_the_registry_does_not_rebuild_a_budgeted_deployment(
+    workspace, docker, healthy
+):
+    """레지스트리 없이 재시작한 control plane 이 표식 없이 다시 세우면 원본이 간다 (#372)."""
+    budgeted_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store, allow_token_mode=False)
+    with_access(first)
+    first.access_url = "http://control-plane:8700"
+    await first.deploy("wired")
+    created = len(docker.created)
+
+    second = wired_manager(workspace, docker, store, allow_token_mode=True)
+    touched = await second.reattach()
+
+    assert [r.status for r in touched] == [DeploymentStatus.LOST]
+    assert "response_budget" in (touched[0].error or "")
+    assert second.launcher.launched == {}
+    assert len(docker.created) == created
+    await first.launcher.stop_all()
+
+
+async def test_token_mode_refuses_a_response_budget_before_any_container(
+    workspace, docker, healthy
+):
+    """토큰 모드의 호출자 이름은 확인되지 않아 예산을 적용할 수 없다 — 조용히 빼지 않는다."""
+    budgeted_workspace(workspace)
+    manager = wired_manager(workspace, docker, allow_token_mode=True)
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("wired")
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert caught.value.details == {"graph": "wired", "connections": ["n1>n0"]}
+    assert docker.created == []
 
 
 # --- 권한 에이전트 (#279) ------------------------------------------------------------------

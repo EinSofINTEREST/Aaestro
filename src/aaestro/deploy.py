@@ -403,9 +403,14 @@ class DeployValidator:
     # --- 11a. 전달 예산 원문 저장소 ------------------------------------------
 
     def _check_delivery_budget(self, topology: GraphTopology) -> list[Finding]:
-        """``overflow: reference`` 노드는 원문을 둘 저장소가 있어야 한다 (#372)."""
+        """``overflow: reference`` 노드 · 연결은 원문을 둘 저장소가 있어야 한다 (#372)."""
         nodes = delivery_needs_root(topology)
-        if not nodes or self.state_artifacts:
+        connections = [
+            f"{c.caller}>{c.callee}"
+            for c in topology.spec.connections
+            if c.response_budget is not None and c.response_budget.overflow == "reference"
+        ]
+        if not (nodes or connections) or self.state_artifacts:
             return []
         return [
             Finding(
@@ -415,7 +420,11 @@ class DeployValidator:
                     "reference delivery needs somewhere to keep the originals — "
                     f"set {STATE_ARTIFACT_SETTING}"
                 ),
-                details={"graph": topology.metadata.name, "nodes": nodes},
+                details={
+                    "graph": topology.metadata.name,
+                    "nodes": nodes,
+                    "connections": connections,
+                },
             )
         ]
 

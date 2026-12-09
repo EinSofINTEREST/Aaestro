@@ -16,8 +16,8 @@ from typing import Any
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 
-from aaestro.artifacts.delivery import delivered_store
-from aaestro.core.agent import is_delivered_value
+from aaestro.artifacts.delivery import DeliveredArtifactStore, delivered_store
+from aaestro.core.agent import DeliveryBudget, is_delivered_value
 from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import (
     AaestroError,
@@ -249,36 +249,31 @@ def _substitute(text: str, tokens: int, ref: str | None) -> dict[str, Any]:
     return {"summary": summary, "artifact_ref": ref, "tokens": tokens}
 
 
-async def deliver_inputs(
-    node: NodeSpec,
+async def fit_budget(
     values: dict[str, Any],
+    budget: DeliveryBudget,
     *,
-    graph: str,
-    run_id: str,
-    delivery: DeliveryTarget | None,
-) -> dict[str, Any]:
-    """Fit a node's input into its ``input_budget`` — substitute the biggest values first.
+    store: DeliveredArtifactStore | None,
+    key_of: Callable[[bytes], str],
+) -> tuple[dict[str, Any], int]:
+    """Substitute the biggest top-level values until ``values`` fit ``budget``.
 
-    예산을 넘긴 입력의 큰 값부터 치환 객체로 갈아 끼운다 (같은 입력은 바이트까지 같은 결과 —
-    agentd 의 멱등 합류가 입력이 아니라 task_id 로 합치므로 재시도가 같은 입력을 봐야 한다).
-    ``fail`` 이면 ``VAL_002``. 예산 안이면 입력을 그대로 돌려준다.
+    노드 입력과 A2A 응답이 같이 쓰는 치환 규칙 — 큰 값부터, 실제로 전달될 객체 (ref 포함) 의
+    크기로 쓰기 전에 판정하고, 줄지 않으면 그대로 둔다. 같은 값은 바이트까지 같은 결과다.
+    예산 안이면 ``values`` 를 **그대로** (같은 객체) 돌려준다. ``store`` 가 있으면 원문을
+    ``key_of(원문)`` 에 쓰고 ``artifact_ref`` 를 싣는다 (``reference``), 없으면 발췌만
+    (``truncate``).
 
     Raises:
-        AaestroError: VALIDATION/``VAL_002`` (``overflow: fail``), GRAPH/``GRAPH_001`` if a
-            ``reference`` node has nowhere to keep originals.
+        AaestroError: VALIDATION/``VAL_002`` (``details.kind: budget``) for ``overflow: fail``.
     """
-    budget = node.input_budget
-    if budget is None:
-        return values
     # 오케스트레이터 계층이 memory 를 모듈 수준에서 끌어오지 않게 lazy import
     from aaestro.memory.recall import estimate_tokens, token_text
 
     sizes = {key: estimate_tokens(value) for key, value in values.items()}
-    # 목적지는 예산 판정보다 먼저 — 입력 크기로 결과가 갈리지 않게 (디렉토리는 put 에서만 생긴다)
-    store = _delivered_store(node, run_id, delivery) if budget.overflow == "reference" else None
     total = sum(sizes.values())
     if total <= budget.tokens:
-        return values
+        return values, total
     if budget.overflow == "fail":
         raise AaestroError(
             category=ErrorCategory.VALIDATION,
@@ -306,7 +301,7 @@ async def deliver_inputs(
         ref = data = name = None
         if store is not None:
             data = text.encode("utf-8", errors="replace")
-            name = delivered_key(graph, run_id, node.id, data)
+            name = key_of(data)
             ref = store.ref_for(name)
         substitute = _substitute(text, sizes[key], ref)
         smaller = estimate_tokens(substitute)
@@ -316,6 +311,37 @@ async def deliver_inputs(
             await store.put(name, data)
         delivered[key] = substitute
         total += smaller - sizes[key]
+    return delivered, total
+
+
+async def deliver_inputs(
+    node: NodeSpec,
+    values: dict[str, Any],
+    *,
+    graph: str,
+    run_id: str,
+    delivery: DeliveryTarget | None,
+) -> dict[str, Any]:
+    """Fit a node's input into its ``input_budget`` — substitute the biggest values first.
+
+    예산을 넘긴 입력의 큰 값부터 치환 객체로 갈아 끼운다 (같은 입력은 바이트까지 같은 결과 —
+    agentd 의 멱등 합류가 입력이 아니라 task_id 로 합치므로 재시도가 같은 입력을 봐야 한다).
+    ``fail`` 이면 ``VAL_002``. 예산 안이면 입력을 그대로 돌려준다.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` (``overflow: fail``), GRAPH/``GRAPH_001`` if a
+            ``reference`` node has nowhere to keep originals.
+    """
+    budget = node.input_budget
+    if budget is None:
+        return values
+    # 목적지는 예산 판정보다 먼저 — 입력 크기로 결과가 갈리지 않게 (디렉토리는 put 에서만 생긴다)
+    store = _delivered_store(node, run_id, delivery) if budget.overflow == "reference" else None
+    delivered, total = await fit_budget(
+        values, budget, store=store, key_of=lambda data: delivered_key(graph, run_id, node.id, data)
+    )
+    if delivered is values:
+        return values
     log.info(
         "node input delivered under budget",
         graph=graph,
@@ -329,7 +355,9 @@ async def deliver_inputs(
     return delivered
 
 
-def _delivered_store(node: NodeSpec, run_id: str, delivery: DeliveryTarget | None) -> Any:
+def _delivered_store(
+    node: NodeSpec, run_id: str, delivery: DeliveryTarget | None
+) -> DeliveredArtifactStore:
     """The store the receiving agent mounts — 배포를 알 수 없으면 조용히 건너뛰지 않고 거절한다."""
     if delivery is None or node.agent is None:
         raise _delivery_error(

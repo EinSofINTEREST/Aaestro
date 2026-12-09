@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
 
-from aaestro.access.baselines import MemoryBaseline, legacy_egress_target
+from aaestro.access.baselines import A2ABaseline, MemoryBaseline, legacy_egress_target
 from aaestro.access.model import (
     DECLARATION,
     OPERATOR,
@@ -43,8 +43,11 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, AccessCeiling
 
 if TYPE_CHECKING:
+    from pathlib import Path
+
     from aaestro.access.store import AccessStore
     from aaestro.catalog import Catalog
+    from aaestro.core.agent import DeliveryBudget
     from aaestro.observability.metrics import Metrics
 
 log = structlog.get_logger(__name__)
@@ -209,6 +212,9 @@ class AccessRegistry:
     """run 의 시작 · 종료 — 선언 파일과 같은 간격으로 보고, 바뀌면 버전을 올린다 (#608).
     run space 판정 (``MemoryBaseline.runs``) 은 run 상태에 달렸는데 run 은 선언 파일을 바꾸지
     않는다."""
+    delivery_root: Path | None = None
+    """A2A 응답 원문 (``response_budget`` 의 ``reference``) 을 둘 루트 —
+    ``orchestrator.state_artifact_root`` (#372). 레지스트리는 쓰지 않고 deliver 라우트에 건넨다."""
     _runs_seen: Hashable = field(default=None, init=False, repr=False)
     _changed: asyncio.Event | None = field(default=None, init=False, repr=False)
     _declarations: tuple[tuple[str, int, int, int], ...] | None = field(
@@ -443,6 +449,34 @@ class AccessRegistry:
             version=version,
             valid_until=found.expires_at,
         )
+
+    def response_budget(
+        self, callee_credential: str, caller: str
+    ) -> tuple[Identity, DeliveryBudget | None]:
+        """The callee's identity and the budget on ``caller → callee`` in its deployed graph (#372).
+
+        호출자 이름은 피호출자의 주장이다 — 그 호출자가 **이 신원을** 부르도록 선언된 연결만
+        받는다. 그런 연결이 없으면 거절한다 (그 밖의 에이전트 디렉토리에는 쓰지 못하게).
+
+        Raises:
+            AaestroError: FORBIDDEN/``ACC_001`` if the credential is unknown or no such connection
+                is declared in the identity's graph.
+        """
+        identity = self.identity_of(callee_credential)
+        baseline = self.baselines.get(ResourceKind.A2A)
+        found = (
+            baseline.connection(identity.graph, caller, identity.agent)
+            if isinstance(baseline, A2ABaseline) and identity.graph
+            else None
+        )
+        if found is None:
+            raise AaestroError(
+                category=ErrorCategory.FORBIDDEN,
+                code=ErrorCode.ACC_001,
+                message="no declared connection to deliver this response on",
+                agent=identity.agent,
+            )
+        return identity, found.response_budget
 
     def _valid_ticket(
         self, callee_credential: str, ticket: str

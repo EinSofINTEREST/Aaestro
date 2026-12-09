@@ -434,3 +434,44 @@ def test_truncate_and_fail_need_no_store(overflow):
     report = validate(budget_service(overflow), state_artifacts=False)
 
     assert [f for f in report.findings if f.check == "delivery_budget"] == []
+
+
+def budget_connection(overflow: str) -> GraphTopology:
+    """w2 → w1 A2A 응답 예산 — 노드 입력 예산 없이 연결만 (#372)."""
+    return GraphTopology.model_validate(
+        service_dict(
+            nodes=[
+                {"id": "w1", "agent": "agents/writer@0.1.0"},
+                {"id": "w2", "agent": "agents/writer@0.1.0"},
+            ],
+            edges=[
+                {"from": "START", "to": "w1"},
+                {"from": "w1", "to": "w2"},
+                {"from": "w2", "to": "END"},
+            ],
+            connections=[
+                {
+                    "caller": "w2",
+                    "callee": "w1",
+                    "response_budget": {"tokens": 100, "overflow": overflow},
+                }
+            ],
+        )
+    )
+
+
+def test_a_reference_response_budget_without_a_store_is_rejected_at_deploy():
+    report = validate(budget_connection("reference"), state_artifacts=False)
+
+    finding = next(f for f in report.findings if f.check == "delivery_budget")
+    assert finding.code == ErrorCode.GRAPH_001
+    assert (finding.details["nodes"], finding.details["connections"]) == ([], ["w2>w1"])
+
+
+@pytest.mark.parametrize(
+    ("overflow", "state_artifacts"), [("reference", True), ("truncate", False), ("fail", False)]
+)
+def test_a_response_budget_that_needs_no_store_or_has_one_passes(overflow, state_artifacts):
+    report = validate(budget_connection(overflow), state_artifacts=state_artifacts)
+
+    assert [f for f in report.findings if f.check == "delivery_budget"] == []

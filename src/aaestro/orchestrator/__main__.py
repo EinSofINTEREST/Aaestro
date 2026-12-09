@@ -448,6 +448,12 @@ def _access_registry(
         },
         metrics=metrics,
         runs=runs,
+        # A2A 응답 원문 (`response_budget: reference`) — 노드 입력과 같은 전달 루트 (#372)
+        delivery_root=(
+            None
+            if orchestrator.state_artifact_root is None
+            else Path(orchestrator.state_artifact_root)
+        ),
     )
 
 

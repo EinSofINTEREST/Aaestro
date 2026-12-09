@@ -52,6 +52,13 @@ SECRET_ENV = "AAESTRO_A2A_SECRET"  # noqa: S105 — 키 이름이지 값이 아�
 
 MAX_DEPTH_ENV = "AAESTRO_A2A_MAX_DEPTH"
 
+BUDGETED_ENV = "AAESTRO_A2A_BUDGETED"
+"""응답 예산이 선언된 연결의 호출자 이름 — 쉼표로. **runtime 이 주입한다** (#372).
+
+예산 값은 싣지 않는다 — 이 목록은 control plane 에 응답을 넘길지만 가른다.
+``runtime.deployments.A2A_BUDGETED_ENV`` 와 같다.
+"""
+
 PEERS_ENV = "AAESTRO_A2A_PEERS"
 """peer 주소 — ``name=host:port`` 를 쉼표로. **runtime 이 주입한다.**
 
@@ -243,11 +250,19 @@ def build_a2a_app(
         secret=_local_secret() if registry else secret.encode("utf-8"),
     )
     verifier = None
+    delivery = None
     if registry:
         from aaestro.access.client import AccessClient
 
         # 피호출자는 **자기 신원**으로 받은 표를 확인한다 — 강제 지점 토큰을 컨테이너에 넣지 않는다
         verifier = AccessClient(base_url=registry[0], enforcer_token=registry[1], component="a2a")
+        budgeted = _budgeted_callers()
+        if budgeted:
+            from aaestro.agentd.delivery import ResponseDelivery
+
+            delivery = ResponseDelivery(
+                agent=manifest.name, base_url=registry[0], credential=registry[1]
+            )
     guard = InboundGuard(
         server=A2AServer(agent=manifest.name, allowlist=allowlist),
         max_depth=int(os.environ.get(MAX_DEPTH_ENV, str(DEFAULT_MAX_DEPTH))),
@@ -260,12 +275,17 @@ def build_a2a_app(
     card = _protobuf_card(manifest)
     handler = GuardedRequestHandler(
         guard=guard,
-        agent_executor=GuardedExecutor(guard, invoke),
+        agent_executor=GuardedExecutor(
+            guard,
+            invoke,
+            deliver=delivery,
+            budgeted=_budgeted_callers() if delivery is not None else frozenset(),
+        ),
         agent_card=card,
     )
     # 이 포트에는 카드와 JSON-RPC 만 연다 — FastAPI 의 문서 라우트는 자격 없이 닿는 창구다
     app = FastAPI(
-        lifespan=_following(verifier),
+        lifespan=_following(verifier, delivery),
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -286,7 +306,7 @@ def build_a2a_app(
     return app
 
 
-def _following(verifier: Any) -> Any:
+def _following(verifier: Any, delivery: Any = None) -> Any:
     """판정 캐시가 회수를 놓치지 않도록 서버가 도는 동안 변경 알림을 따라간다."""
 
     @contextlib.asynccontextmanager
@@ -302,7 +322,11 @@ def _following(verifier: Any) -> Any:
             try:
                 await cancel_and_wait(watching)
             finally:
-                await verifier.aclose()
+                try:
+                    await verifier.aclose()
+                finally:
+                    if delivery is not None:
+                        await delivery.aclose()
 
     return lifespan
 
@@ -343,6 +367,11 @@ def _advertised_host(manifest: AgentManifest) -> str:
     return os.environ.get(ADVERTISED_HOST_ENV, "").strip() or manifest.name
 
 
+def _budgeted_callers() -> frozenset[str]:
+    raw = os.environ.get(BUDGETED_ENV, "")
+    return frozenset(name.strip() for name in raw.split(",") if name.strip())
+
+
 def declared_edges() -> str:
     """현재 선언된 연결 문자열 — 진단용."""
     return os.environ.get(EDGES_ENV, "")
@@ -350,6 +379,7 @@ def declared_edges() -> str:
 
 __all__ = [
     "ADVERTISED_HOST_ENV",
+    "BUDGETED_ENV",
     "EDGES_ENV",
     "PEERS_ENV",
     "MAX_DEPTH_ENV",

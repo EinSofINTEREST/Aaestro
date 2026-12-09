@@ -14,6 +14,7 @@ from aaestro.artifacts.scope import DELIVERED_SCOPE
 from aaestro.artifacts.store import (
     ArtifactRef,
     FilesystemArtifactStore,
+    invalid_key,
     storage_error,
     validate_key,
 )
@@ -29,8 +30,15 @@ def delivered_root(state_root: Path, deployment: str, agent: str) -> Path:
     """The per-(deployment, agent) directory the runtime mounts read-only into the agent.
 
     (배포, 에이전트) 단위 디렉토리 — runtime 이 이것을 에이전트의 ``/artifacts/delivered`` 에
-    읽기 전용으로 건다.
+    읽기 전용으로 건다. 두 이름은 경로 조각 하나여야 한다 — 신원에서 온 값이 배포 영역을
+    벗어나지 못하게.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` if a name is empty, ``.`` / ``..`` or has a separator.
     """
+    for name in (deployment, agent):
+        if not isinstance(name, str) or name in ("", ".", "..") or "/" in name or "\\" in name:
+            raise invalid_key("delivered directory names must be single path segments")
     return state_root / DELIVERED_SCOPE / deployment / agent
 
 
