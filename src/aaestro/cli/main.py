@@ -46,6 +46,7 @@ from aaestro.core.topology import GraphTopology
 from aaestro.deploy import ValidationReport
 from aaestro.observability.logging import configure
 from aaestro.orchestrator.models import CatalogModels, resolve_node_model
+from aaestro.runtime.secret_source import SecretSource, open_secret_source
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -78,6 +79,8 @@ def validate_root(
     host_cpu_cores: float | None = None,
     host_memory_bytes: int | None = None,
     decision_providers: Mapping[str, frozenset[str]] | None = None,
+    secrets: SecretSource | None = None,
+    secrets_lenient: bool = False,
 ) -> ValidationReport:
     """Validate topologies against the repository's declarations.
 
@@ -98,6 +101,8 @@ def validate_root(
         host_memory_bytes=host_memory_bytes,
         # 결정 provider — 서버와 같은 설정 키다 (#593). 없으면 spec.decision 이 거절된다
         decision_providers=dict(decision_providers or {}),
+        secrets=secrets,
+        secrets_lenient=secrets_lenient,
     )
     return author.validate(graphs=topologies, with_saved_graphs=False)
 
@@ -204,6 +209,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         catalog=catalog,
         **host_limits_for(args),
         **decision_providers_for(args),
+        **secret_source_for(args, root),
     )
 
     # 경고는 실패가 아니다 — 판정(status · 종료 코드)을 바꾸지 않고, 있을 때만 싣는다
@@ -274,6 +280,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
         catalog=catalog,
         **host_limits_for(args),
         **decision_providers_for(args),
+        **secret_source_for(args, root),
     )
     ok = report.ok and not graphs.problems
 
@@ -445,6 +452,106 @@ def decision_providers_for(args: argparse.Namespace) -> dict[str, Any]:
     return {"decision_providers": {n: frozenset(p.locales) for n, p in providers.items()}}
 
 
+class _UnreadableSource:
+    """The configured dir cannot be read from this host — every lookup fails like a read error.
+
+    검증기가 "이 호스트에서 못 읽음" 으로 가려 경고하게 하는 자리 표시 원천이다.
+    """
+
+    def __init__(self, details: dict[str, Any]) -> None:
+        self._details = details
+
+    def _error(self) -> AaestroError:
+        return AaestroError(
+            category=ErrorCategory.CONFIG,
+            code=ErrorCode.CFG_002,
+            message="secret source cannot be read",
+            details=self._details,
+        )
+
+    def keys(self, scope: Any, owner: str | None) -> frozenset[str]:
+        raise self._error()
+
+    def value(self, scope: Any, owner: str | None, key: str, *, index: int | None = None) -> str:
+        raise self._error()
+
+    def check(self, scope: Any, owner: str | None, key: str, *, index: int | None = None) -> None:
+        raise self._error()
+
+
+class _OwnerStrict:
+    """Re-raise a source's ``untrusted_owner`` failure without the host-dependent marker.
+
+    원천 루트가 이 사용자 소유면 control plane 도 같은 사용자라 안쪽의 남의 소유는 서버도
+    거절한다 — 표지를 떼어 검증기가 경고로 건너뛰지 않고 실패로 세게 한다.
+    """
+
+    def __init__(self, inner: SecretSource) -> None:
+        self._inner = inner
+
+    def _strip(self, err: AaestroError) -> AaestroError:
+        details = {k: v for k, v in err.details.items() if k != "untrusted_owner"}
+        return AaestroError(
+            category=err.category, code=err.code, message=err.message, details=details
+        )
+
+    def keys(self, scope: Any, owner: str | None) -> frozenset[str]:
+        try:
+            return self._inner.keys(scope, owner)
+        except AaestroError as err:
+            raise self._strip(err) from err
+
+    def value(self, scope: Any, owner: str | None, key: str, *, index: int | None = None) -> str:
+        try:
+            return self._inner.value(scope, owner, key, index=index)
+        except AaestroError as err:
+            raise self._strip(err) from err
+
+    def check(self, scope: Any, owner: str | None, key: str, *, index: int | None = None) -> None:
+        try:
+            self._inner.check(scope, owner, key, index=index)
+        except AaestroError as err:
+            raise self._strip(err) from err
+
+
+def secret_source_for(args: argparse.Namespace, root: Path) -> dict[str, Any]:
+    """The configured secret source, as `validate_root` keywords.
+
+    설정이 ``files`` 원천이면 control plane 과 같은 원천으로 env_allowlist 를 본다. ``env`` (기본)
+    나 설정 없음은 원천 없이 목록만 본다 — CLI 의 env 는 control plane 의 env 가 아니다.
+    control plane 의 디렉토리가 이 호스트에서 읽히지 않으면 (없음 · 권한) 그 검사만 건너뛰고
+    경고한다. 소유자 판정도 CLI 사용자가 원천 루트의 소유자가 아닐 때만 건너뛴다 (그때는 control
+    plane 이 다른 사용자다) — 루트가 이 사용자 소유면 안쪽의 남의 소유는 서버도 거절하므로 실패한다.
+    쓰기 권한 · 링크 위반은 누가 해도 같아 늘 실패한다.
+    """
+    if not Path(getattr(args, "config_dir", DEFAULT_CONFIG_DIR)).is_dir():
+        return {}
+    config = load_config(
+        resolve_environment(getattr(args, "environment", None)),
+        config_dir=getattr(args, "config_dir", DEFAULT_CONFIG_DIR),
+    ).runtime.secrets
+    if config.source != "files":
+        return {}
+    try:
+        source: SecretSource = open_secret_source(config, repo_root=root, environ=os.environ)
+    except AaestroError as err:
+        if isinstance(err.__cause__, OSError):
+            source = _UnreadableSource({"cause": type(err.__cause__).__name__})
+        elif err.details.get("untrusted_owner"):
+            source = _UnreadableSource({"untrusted_owner": True})
+        else:
+            raise
+    else:
+        try:
+            owned = Path(os.path.realpath(config.dir or "")).stat().st_uid == os.geteuid()
+        except OSError as err:
+            # 열린 뒤 사라지거나 막힌 루트 — 여는 실패와 같이 이 호스트에서 못 읽는 것으로 본다
+            source, owned = _UnreadableSource({"cause": type(err).__name__}), False
+        if owned:
+            source = _OwnerStrict(source)
+    return {"secrets": source, "secrets_lenient": True}
+
+
 def run_manager_for(args: argparse.Namespace) -> Any:
     """Build the run manager, recording to the configured store when there is one.
 
@@ -558,7 +665,11 @@ def cmd_run(args: argparse.Namespace) -> int:
         catalog=catalog,
         **host_limits_for(args),
         **decision_providers_for(args),
+        **secret_source_for(args, root),
     )
+    # 경고는 실패가 아니다 — 있을 때만 싣는다 (`validate` 와 같다)
+    warning_lines = [_finding_line(f) for f in report.warnings]
+    warnings = {"warnings": warning_lines} if warning_lines else {}
     if not report.ok:
         # 검증에 실패한 그래프를 굴리면 노드 실행 중에야 실패한다
         emit(
@@ -566,6 +677,7 @@ def cmd_run(args: argparse.Namespace) -> int:
                 "graph": topology.metadata.name,
                 "status": "rejected",
                 "failures": [_finding_line(f) for f in report.findings],
+                **warnings,
             },
             as_json=args.json,
         )
@@ -589,7 +701,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         )
 
     if getattr(args, "service", False):
-        return _run_service(submitter_for, topology, payload, args)
+        return _run_service(submitter_for, topology, payload, args, warnings=warnings)
 
     async def run_once() -> Any:
         # 여는 쪽이 닫는다 — 커넥션은 이 루프에 묶이므로 asyncio.run 안에서 열고 닫는다
@@ -605,6 +717,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             "status": str(result.status),
             "state": result.state,
             "error": result.error.message if result.error else None,
+            **warnings,
         },
         as_json=args.json,
     )
@@ -616,6 +729,8 @@ def _run_service(
     topology: Any,
     payload: dict[str, Any],
     args: argparse.Namespace,
+    *,
+    warnings: dict[str, Any],
 ) -> int:
     """Drive a service graph until interrupted or bounded.
 
@@ -658,7 +773,10 @@ def _run_service(
     try:
         handle = asyncio.run(drive())
     except KeyboardInterrupt:
-        emit({"graph": topology.metadata.name, "status": "interrupted"}, as_json=args.json)
+        emit(
+            {"graph": topology.metadata.name, "status": "interrupted", **warnings},
+            as_json=args.json,
+        )
         return EXIT_FAILED
 
     emit(
@@ -668,6 +786,7 @@ def _run_service(
             "status": str(handle.status),
             "iterations": handle.iteration,
             "error": handle.error.message if handle.error else None,
+            **warnings,
         },
         as_json=args.json,
     )

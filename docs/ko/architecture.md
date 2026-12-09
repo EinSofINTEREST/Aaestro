@@ -71,6 +71,9 @@ local   ─ 개별 에이전트            (agents/<name>/manifest.yaml)
 - 에이전트는 최대 하나의 그룹에 소속 (`metadata.group`), 모두가 예약 그룹 `global` 의
   암묵적 멤버입니다.
 - 이름 충돌은 **local > group > global** 순으로 가까운 스코프가 우선합니다.
+- secrets 는 설정 `runtime.secrets` 의 원천에서 옵니다 — 저장소 밖 디렉토리의 `global/`,
+  `groups/<group>/`, `agents/<agent>/` 아래 키마다 파일 하나 (레거시 `env` 원천은 control plane 의
+  환경변수를 읽습니다). 검증과 기동이 같은 해석 계획을 씁니다.
 
 ## 권한 통제 — 컨테이너 밖에서 판정한다
 
@@ -127,7 +130,8 @@ local   ─ 개별 에이전트            (agents/<name>/manifest.yaml)
   호출자가 보낸 그대로입니다.
 
 실행 중 통제가 닿지 않는 것: 컨테이너 안에 머무는 효과, 에이전트가 이미 읽은 데이터, 환경변수로 주입된
-secrets (재배포가 필요합니다). [API 레퍼런스](api.md#권한-레지스트리)와
+secrets (재배포가 필요합니다 — secret 파일을 바꿔 회전합니다, [Secret 원천](api.md#secret-원천)과
+[secrets runbook](runbooks/secrets.md) 참조). [API 레퍼런스](api.md#권한-레지스트리)와
 [runbook](runbooks/access-control.md) 을 참조하세요.
 
 ## 컨텍스트 메모리

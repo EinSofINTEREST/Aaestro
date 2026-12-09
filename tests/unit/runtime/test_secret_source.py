@@ -6,6 +6,7 @@ secret 원천 — 레거시 env 와 스코프별 디렉토리. 값은 전부 가
 from __future__ import annotations
 
 import os
+import stat
 from pathlib import Path
 
 import pytest
@@ -510,6 +511,83 @@ def test_file_owned_by_someone_else_is_rejected(root, monkeypatch):
     monkeypatch.setattr(secret_source.os, "fstat", foreign_fstat)
 
     assert "file is not owned" in rejected(FileSecretSource(root), GLOBAL, None, "KEY")
+
+
+def _foreign_regular_files(monkeypatch) -> None:
+    """정규 파일의 lstat 만 남의 uid 를 보게 한다 — 루트 · 스코프 디렉토리는 이 사용자 것이다."""
+    real_lstat = os.lstat
+
+    def foreign_lstat(path, *args, **kwargs):
+        info = real_lstat(path, *args, **kwargs)
+        if not stat.S_ISREG(info.st_mode):
+            return info
+        fields = list(info)
+        fields[4] = 4243  # st_uid — 0 도 euid 도 아니게
+        return os.stat_result(fields)
+
+    monkeypatch.setattr(secret_source.os, "lstat", foreign_lstat)
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_check_rejects_a_file_owned_by_someone_else(root, monkeypatch, linked):
+    # 배포 검증은 값을 읽지 않는다 — 계획된 키의 파일 소유자는 check 가 본다
+    if linked:
+        put(root, "global/real", FAKE)
+        (root / "global" / "KEY").symlink_to("real")
+    else:
+        put(root, "global/KEY", FAKE)
+    _foreign_regular_files(monkeypatch)
+    source = FileSecretSource(root)
+
+    # keys 는 이름만 본다 — 쓰지 않는 키의 파일이 깨져도 계획이 막히지 않게
+    assert source.keys(GLOBAL, None) == {"KEY"} | ({"real"} if linked else set())
+    with pytest.raises(AaestroError) as exc_info:
+        source.check(GLOBAL, None, "KEY", index=0)
+
+    err = exc_info.value
+    assert err.code == "CFG_002"
+    assert err.message == "secret file is not owned by root or this user"
+    # CLI · 배포 검증이 호스트 따라 갈리는 실패로 가르는 표지
+    assert err.details["untrusted_owner"] is True
+    assert err.details["index"] == 0
+    assert "KEY" not in repr(err.details) + str(err)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores permission bits")
+def test_check_rejects_a_file_writable_by_others(root):
+    put(root, "global/KEY", FAKE, mode=0o620)
+    source = FileSecretSource(root)
+
+    assert source.keys(GLOBAL, None) == {"KEY"}
+    with pytest.raises(AaestroError) as exc_info:
+        source.check(GLOBAL, None, "KEY")
+
+    assert exc_info.value.code == "CFG_002"
+    assert exc_info.value.message == "secret file is writable by group or others"
+    assert "untrusted_owner" not in exc_info.value.details
+
+
+def test_check_does_not_read_the_value(root, monkeypatch):
+    # 내용 (크기 · NUL · UTF-8) 은 기동의 value 가 본다 — check 는 열지 않는다
+    put(root, "global/KEY", b"\0" * (MAX_SECRET_BYTES + 1))
+
+    def no_open(*args, **kwargs):
+        raise AssertionError("check must not open the file")
+
+    monkeypatch.setattr(secret_source.os, "open", no_open)
+
+    FileSecretSource(root).check(GLOBAL, None, "KEY")
+
+
+def test_check_missing_key_is_cfg_002(root):
+    (root / "global").mkdir(mode=0o700)
+
+    with pytest.raises(AaestroError, match="not in the source"):
+        FileSecretSource(root).check(GLOBAL, None, "KEY")
+
+
+def test_env_source_check_is_a_no_op():
+    EnvSecretSource({}).check(GLOBAL, None, "ANY")
 
 
 def test_root_owned_by_someone_else_is_cfg_001(tmp_path, root, monkeypatch):

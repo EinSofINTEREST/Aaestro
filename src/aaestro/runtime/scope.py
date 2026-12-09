@@ -102,8 +102,8 @@ def plan_secrets(
             원천을 모른다 — local 은 비고 group · global 은 목록만 본다 (원천 없는 사전 검증).
         proxied: Whether an egress proxy terminates model and remote MCP credentials.
 
-    키 이름만 본다 — 값 읽기 실패 (files 원천의 권한 · 링크 · 크기) 는 검증을 지나 기동의
-    `secret_env` 에서 CFG_002 가 된다.
+    키 이름만 본다 — 계획된 키 파일의 권한 · 소유자 · 링크는 배포 검증이 `SecretSource.check` 로
+    따로 보고, 내용 (크기 · NUL · UTF-8) 은 기동의 `secret_env` 가 값을 읽을 때 CFG_002 가 된다.
 
     Returns:
         The plan. 그룹 · global 목록에 없는 키는 원천에 있어도 해석하지 않고,
