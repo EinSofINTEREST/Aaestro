@@ -142,7 +142,9 @@ def gateway(stack, tmp_path_factory) -> Iterator[dict[str, Any]]:
         until(lambda: container_healthy(MEMORY_SERVICE), what="memory service health")
         status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
         assert status == 201, record
-        compose("up", "-d", "--build", "channel-gateway")
+        # --no-deps: 의존 서비스 (fake-provider) 를 다시 만들면 위에서 넣은 봇 토큰이 사라져
+        # getMe 가 401 이고 게이트웨이가 CFG_002 로 끝난다
+        compose("up", "-d", "--no-deps", "--build", "channel-gateway")
         until(lambda: container_healthy(GATEWAY), what="channel gateway health")
         yield {"process": process}
     finally:
