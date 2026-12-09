@@ -72,6 +72,9 @@ local   ─ a single agent           (agents/<name>/manifest.yaml)
 - An agent belongs to at most one group (`metadata.group`); everyone is implicitly a
   member of the reserved `global` group.
 - Name collisions resolve nearest-first: **local > group > global**.
+- Secrets come from the source set by `runtime.secrets` — one file per key under `global/`,
+  `groups/<group>/` and `agents/<agent>/` of a directory outside the repository (the legacy `env`
+  source reads the control plane's environment). Validation and startup share one resolution plan.
 
 ## Access Control — Decided Outside the Container
 
@@ -134,7 +137,8 @@ controlled container, on every request**:
   value. Logs and responses keep the id exactly as the caller sent it.
 
 Not reached at run time: effects that stay inside the container, data an agent already read, and
-secrets injected as environment variables (those need a redeploy). See the
+secrets injected as environment variables (those need a redeploy — rotate by replacing the secret file, see
+[Secret sources](api.md#secret-sources) and the [secrets runbook](runbooks/secrets.md)). See the
 [API reference](api.md#access-registry) and the [runbook](runbooks/access-control.md).
 
 ## Context Memory

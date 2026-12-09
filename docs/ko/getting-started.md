@@ -99,6 +99,25 @@ spec:
       - {ref: memorysets/domain-knowledge@0.1.0, as: knowledge, mode: rw}
 ```
 
+secret 값이 어디 있는지는 `runtime.secrets` 가 정합니다 (`source: files` 가 권장 원천이고, 기본 `env` 는
+레거시라 deprecated 경고를 남깁니다). `files` 에서는 저장소 밖에 키마다 파일 하나를 둡니다 — 값은 파일
+내용이고 선언에는 적지 않습니다:
+
+```
+<secrets dir>/global/<KEY>                 # groups/global.yaml 에 적은 키
+<secrets dir>/groups/research/SEARCH_API_KEY   # groups/research.yaml 에 적은 키
+<secrets dir>/agents/researcher/<KEY>      # 한 에이전트의 local 키
+```
+
+```yaml
+# configs/dev.yaml
+runtime:
+  secrets: {source: files, dir: /etc/aaestro/secrets}   # 절대 경로, 저장소 밖
+```
+
+파일과 디렉토리는 group/other 쓰기가 금지입니다. 회전은 파일을 바꾸고 재배포합니다.
+[Secret 원천](api.md#secret-원천)과 [secrets runbook](runbooks/secrets.md) 을 참조하세요.
+
 ### 4. 배포 전 검증
 
 계약 검증은 기동 전에 수행됩니다 — **배포 검증 항목 중 하나라도 실패하면
@@ -115,6 +134,11 @@ aaestro config dev                              # 환경별 해석된 설정
 조합할 수 있습니다. `--json` 을 붙이면 기계 판독 가능한 출력이 나옵니다.
 `validate` · `deploy` · `status` · `run` 은 설정의 `registry.roots` (`--env`, `--config-dir`) 에서
 선언을 읽는다 — control plane 이 읽는 것과 같은 트리다. 설정 디렉토리가 없으면 기본 배치를 쓴다.
+
+`validate` · `deploy` · `run` 은 에이전트의 `env_allowlist` 도 검사합니다. `runtime.secrets` 가 읽을 수 있는
+`files` 원천이면 키를 그 원천으로 해석하고, 원천을 읽을 수 없으면 그 검사만 경고와 함께 건너뜁니다 (종료 코드는
+그대로). `env` 원천이거나 설정이 없으면 group · global `secrets` 목록만 보고 local 키는 해석하지 않습니다.
+control plane 의 배포 시점 검증은 항상 수행됩니다.
 
 무결성 점검은 기록과 실체를 대조합니다 — 고아 checkpoint, 끊어진 모듈 ref,
 유령 컨테이너:

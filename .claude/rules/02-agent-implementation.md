@@ -340,9 +340,10 @@ spec:
 ### Secrets Injection — Scoped
 
 ```
+Secret source:   설정 runtime.secrets — env (레거시) | files (<dir>/{global,groups/<g>,agents/<a>}/<KEY>)
 Secret stores:   local(agent) ── group ── global   (3계층, 01 Resource Scoping)
-Runtime layer →  env_allowlist 각 키를 local > group > global 순으로 해석
-              → (기동 시) docker env 주입 → 컨테이너
+Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global 순으로 해석할 자리를 정함
+              → (기동 시) secret_env 가 원천에서 값을 읽어 docker env 주입 → 컨테이너
 ```
 
 - **프록시가 종단하는 서비스의 자격증명은 env 로 넣지 않는다**: 모델 API 키(`ANTHROPIC_API_KEY`,
@@ -351,6 +352,18 @@ Runtime layer →  env_allowlist 각 키를 local > group > global 순으로 해
   회수가 재배포 없이 반영된다
 - 그 밖의 secrets 는 runtime 이 기동 시점에 env 로 주입 — `env_allowlist` 에 있는 키만.
   env 로 넣은 값은 실시간 회수가 되지 않는다 (재배포 필요)
+- **원천** (`runtime.secrets`, #892): `source: env` (기본, 레거시) 는 local 이 비어 있고 group · global 은 `AAESTRO_*` 를
+  뺀 control plane 프로세스 env 이며 기동 때 deprecated WARN 을 남긴다. `source: files` 는 절대 경로 `dir` 아래
+  `global/<KEY>` · `groups/<group>/<KEY>` · `agents/<agent>/<KEY>` — 키마다 파일 하나 (끝 개행 하나 제거, 64 KiB 상한,
+  UTF-8, NUL 금지). `dir` 은 저장소 밖이어야 하고 (겹치면 기동 `CFG_001`), `dir` · 디렉토리 · 파일은 group/other 쓰기가
+  금지이며 소유자는 root 거나 이 프로세스 사용자다. other 읽기 가능한 파일은 거절하지 않고 WARN 한다. 링크는 루트 안에
+  머무를 때만 따라간다. 해석할 때마다 읽는다 (캐시 없음)
+- **해석 계획은 하나다** (`runtime/scope.py` `plan_secrets`, #893): 배포 검증 (`deploy.py`) 과 기동 (`deployments.py`
+  `_env_for`) 이 같은 계획을 쓴다 — 검증은 통과하고 기동은 실패하는 일이 없다. 프록시가 종단하는 키는 해석 전에 빼고,
+  원천은 키가 그 스코프를 볼 때만 묻는다. 실패 (`CFG_002`) 는 키 이름이 아니라 allowlist 위치를 싣는다
+- **회전**: 원천의 파일을 바꾸고 재배포한다 — 떠 있는 컨테이너의 env 는 바뀌지 않는다. control plane 재시작 뒤
+  재부착 · 재시작 (`_restart_args_of`) 은 원천을 다시 읽으므로 그 사이 바뀐 값이 들어가고, 지워진 키는 그 배포를 lost 로 만든다.
+  절차는 `docs/en/runbooks/secrets.md`
 - 키 해석은 **local > 소속 group > global** — 가까운 스코프 값이 우선 (shadowing 허용)
 - Group 스코프 키는 group.yaml 의 `secrets` 목록에 선언된 것만 멤버에게 제공 —
   비멤버 에이전트는 같은 키를 allowlist 에 넣어도 group 값으로 해석되지 않는다

@@ -667,6 +667,23 @@ module mounts, the `/artifacts` scope mounts, the `/tmp` and `/workspace` tmpfs)
 with `VAL_002` (`details` names the field and the kind of runtime path). Paths inside the tmpfs are
 allowed (`/tmp/.claude`).
 
+### Secret sources
+
+An agent's `env_allowlist` keys resolve local > group > global from the source set by
+`runtime.secrets`. `source: env` (default, legacy) has no local secrets; group and global keys come from
+the control plane's own environment (minus `AAESTRO_*`) and startup logs a deprecation warning.
+`source: files` (needs an absolute `dir`, outside the repository) reads one file per key:
+`<dir>/global/<KEY>`, `<dir>/groups/<group>/<KEY>`, `<dir>/agents/<agent>/<KEY>` (one trailing newline
+dropped, 64 KiB at most, UTF-8, no NUL). The directory, subdirectories and files must not be writable by
+group or other and must be owned by root or the control plane's user; a file readable by other only logs a
+warning. Links are followed only while they stay inside `dir`. Values are read at every resolution (no
+cache). Group and global keys are offered only if the group's (or `groups/global.yaml`) `secrets` list names
+them, and keys the egress proxy terminates are removed first. Deploy validation and startup use the same
+plan, so a deployment that validates cannot fail on resolution; a failure is `CFG_002` naming the position
+in `env_allowlist`, never the key or value. Rotating means replacing the file and redeploying — a running
+container's env does not change, though a restart after the control plane restarted re-reads the source (a
+deleted key marks that deployment `lost`). See the [secrets runbook](runbooks/secrets.md).
+
 ### Artifact scope volumes
 
 Besides the declared volumes, the runtime mounts the artifact scopes an agent can reach
