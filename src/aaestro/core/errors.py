@@ -159,8 +159,9 @@ class ErrorCode(StrEnum):
     ACC_002 = "ACC_002"  # 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (network, retryable)
     ACC_003 = "ACC_003"  # 부여 거절 — 상한 초과·자기 부여·작업 에이전트의 부여 호출 (forbidden)
 
-    # Channel gateway (#366) — 던지지 않고 로그의 error_code 로만 쓴다
+    # Channel gateway (#366) — CHAN_001 은 던지지 않고 로그의 error_code 로만 쓴다
     CHAN_001 = "CHAN_001"  # 채널 허용 목록 밖 사용자 — 응답 없이 기록만 (forbidden)
+    CHAN_002 = "CHAN_002"  # 메신저 플랫폼 rate limited — HTTP 429 (rate_limit, retryable)
 
     # Internal — 분류되지 않은 프레임워크 내부 실패 (최상위 핸들러 변환 대상)
     INTERNAL_001 = "INTERNAL_001"

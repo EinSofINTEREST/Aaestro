@@ -47,10 +47,9 @@ ALLOWED_DEPENDENCIES = {
     "httpx": "control plane 클라이언트",
     "fastapi": "공통 의존성 — 게이트웨이는 서버를 열지 않는다",
     "uvicorn": "공통 의존성 — 게이트웨이는 서버를 열지 않는다",
+    "websockets": "Slack Socket Mode 연결 (channels extra)",
 }
-# shortcut: 채널 전용 extra 가 아직 없어 공통 의존성만 설치하는 egress (빈 extra) 와
-# 같은 몫으로 잰다, 플랫폼 adapter 가 자기 의존성을 들이는 단계에서 channels extra 를 만들고 바꾼다
-EXTRA = "egress"
+EXTRA = "channels"
 FORBIDDEN = (*FORBIDDEN_INTERNAL, *modules_of(FORBIDDEN_DEPENDENCIES))
 
 BUILD_PATH = """
@@ -86,7 +85,9 @@ def test_every_runtime_dependency_is_classified() -> None:
 
 
 def test_main_import_pulls_no_control_plane_or_agent_modules() -> None:
-    assert_no_forbidden_imports("import aaestro.channels.__main__", FORBIDDEN)
+    assert_no_forbidden_imports(
+        "import aaestro.channels.__main__\nimport aaestro.channels.platforms.slack", FORBIDDEN
+    )
 
 
 def test_build_path_pulls_no_control_plane_or_agent_modules(tmp_path) -> None:

@@ -270,6 +270,8 @@ ACC_003: 부여 거절 — 확장 상한 초과, 권한 에이전트의 자기 �
 
 CHAN_001: 채널 허용 목록 (`spec.users.allow`) 밖 사용자의 메시지 — 응답 없이 기록만 한다 (category: forbidden).
           던지지 않는다 — 채널 게이트웨이의 WARN 로그 `error_code` 로만 남는다 (#366)
+CHAN_002: 메신저 플랫폼 rate limited — Slack · Telegram API 의 HTTP 429 (category: rate_limit, retryable).
+          회신 전송 (send) 은 재시도하지 않는다 (05 Retry Rules 5)
 
 INTERNAL_001: 예상치 못한 내부 오류 — 최상위 boundary 가 변환
 ```

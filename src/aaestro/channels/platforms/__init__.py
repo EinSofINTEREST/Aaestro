@@ -9,9 +9,9 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping
 
 from aaestro.channels.platforms.base import Adapter
+from aaestro.channels.platforms.slack import slack_adapter
 from aaestro.core.channel import ChannelManifest
 
 AdapterFactory = Callable[[ChannelManifest, Mapping[str, str]], Adapter]
 
-ADAPTERS: Mapping[str, AdapterFactory] = {}
-"""비어 있다 — Slack · Telegram adapter 는 다음 단계 (#366) 에서 들어온다."""
+ADAPTERS: Mapping[str, AdapterFactory] = {"slack": slack_adapter}

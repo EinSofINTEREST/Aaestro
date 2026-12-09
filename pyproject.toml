@@ -37,6 +37,10 @@ egress = []
 memory = [
     "psycopg[binary]>=3.2.0",
 ]
+# 채널 게이트웨이 — Slack Socket Mode 의 WebSocket 연결
+channels = [
+    "websockets>=16.1.1",
+]
 # control plane (CLI · 오케스트레이터 · runtime) — 배포 검증 · 레지스트리가 에이전트 쪽 프로토콜
 # 모듈과 memory 저장소를 같은 프로세스에서 쓰므로 둘을 함께 받는다
 control = [
@@ -51,7 +55,7 @@ control = [
 [dependency-groups]
 dev = [
     # 개발 · 테스트는 모든 역할의 코드를 한 환경에서 돌린다 — extras 를 전부 받는다
-    "aaestro[control,egress]",
+    "aaestro[control,egress,channels]",
     "ruff>=0.8.0",
     "mypy>=1.13.0",
     "pytest>=8.3.0",

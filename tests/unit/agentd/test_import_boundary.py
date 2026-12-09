@@ -50,6 +50,7 @@ FORBIDDEN_DEPENDENCIES = (
     "langgraph-checkpoint-redis",
     "langchain-core",
     "psycopg",
+    "websockets",
 )
 ALLOWED_DEPENDENCIES = {
     "pydantic": "core 계약",
