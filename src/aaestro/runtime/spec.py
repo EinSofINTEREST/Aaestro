@@ -18,6 +18,7 @@ from aaestro.core.manifest import (
     group_artifact_volume_name,
 )
 from aaestro.protocols.mcp.transport import DEPLOYMENT_ID_ENV
+from aaestro.runtime.names import NameKind, hashed_name
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -190,6 +191,7 @@ def build_container_spec(
     image: str | None = None,
     extra_networks: Sequence[str] = (),
     deployment: str,
+    name: str | None = None,
 ) -> ContainerSpec:
     """Derive a container spec from an agent manifest.
 
@@ -241,6 +243,8 @@ def build_container_spec(
             )
 
     runtime = manifest.spec.runtime
+    # 이름의 근거는 배포 저장소의 표다 (#889) — 넘겨받은 옛 이름이면 호출자가 그 이름을 준다
+    name = name or container_name(deployment, manifest.name, replica)
 
     ports = [PortBinding("control", DEFAULT_CONTROL_PORT)]
     resolved_env = dict(env or {})
@@ -259,9 +263,9 @@ def build_container_spec(
         # 알려줘야 agentd 가 그 자리에 서버를 띄운다 (#166 / 03 Rule 2)
         resolved_env[A2A_PORT_ENV] = str(a2a_port)
         # 광고 주소는 **컨테이너가 실제로 응답하는 이름**이어야 한다.
-        # 컨테이너 이름은 aaestro-{dep}-{agent}-{replica} 라 manifest.name 으로는
-        # 해석되지 않는다 — 별칭을 달아 두 이름 모두 닿게 한다
-        resolved_env[A2A_HOST_ENV] = container_name(deployment, manifest.name, replica)
+        # 컨테이너 이름은 해시라 manifest.name 으로는 해석되지 않는다 — 별칭을 달아 두 이름 모두
+        # 닿게 한다
+        resolved_env[A2A_HOST_ENV] = name
 
     volumes = tuple(
         {
@@ -274,7 +278,7 @@ def build_container_spec(
     resolved_env[ARTIFACT_ROOT_ENV] = ARTIFACT_ROOT_PATH
 
     return ContainerSpec(
-        name=container_name(deployment, manifest.name, replica),
+        name=name,
         image=image or runtime.image or base_image,
         env=resolved_env,
         network=network,
@@ -336,11 +340,16 @@ def artifact_quota_env(
 
 
 def container_name(deployment: str, agent: str, replica: int = 0) -> str:
-    """Build the container name for an agent replica of one deployment.
+    """Build the hashed container name for an agent replica of one deployment.
 
-    배포 하나의 에이전트 레플리카의 컨테이너 이름을 만듭니다. 같은 에이전트를 둘 이상의 배포가
-    띄워도 이름이 겹치지 않는다 (#476).
+    배포 하나의 에이전트 레플리카의 컨테이너 이름 (28자 해시, #889) 을 만듭니다. 기동이 쓰는 이름은
+    배포 저장소의 표가 정한다 (`ContainerNames`) — 재부착이 넘겨받은 옛 이름일 수 있다.
     """
+    return hashed_name(NameKind.AGENT, deployment, agent, str(replica))
+
+
+def prehash_container_name(deployment: str, agent: str, replica: int = 0) -> str:
+    """The #476 container name — 재부착이 #889 이전 컨테이너를 넘겨받을 때만 쓴다."""
     return f"aaestro-{deployment}-{agent}-{replica}"
 
 

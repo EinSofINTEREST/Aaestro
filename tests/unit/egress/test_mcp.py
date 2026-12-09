@@ -41,6 +41,8 @@ class Identities(Registry):
         super().__init__()
         self.identified: list[str] = []
         self.deployments: dict[str, str | None] = {}  # 신원 → 배포 id, 없으면 dep-1
+        # 신원 → 사이드카 호스트 (#889). 없으면 답에 키가 없다 (옛 레지스트리)
+        self.sidecars: dict[str, dict[str, str]] = {}
         self.allowed = {
             "mcp.corp.example",
             "mcp.corp.example:80",
@@ -49,12 +51,13 @@ class Identities(Registry):
             "lab.internal:9000",
         }
 
-    async def identify_deployment(self, credential):
+    async def identify_placement(self, credential):
         self.identified.append(credential)
         if self.down:
-            return None, None, DecisionSource.UNREACHABLE
+            return None, None, None, DecisionSource.UNREACHABLE
         agent = self.identities.get(credential)
-        return agent, self.deployments.get(credential, "dep-1"), DecisionSource.FRESH
+        deployment = self.deployments.get(credential, "dep-1")
+        return agent, deployment, self.sidecars.get(credential), DecisionSource.FRESH
 
 
 class Server:
@@ -468,6 +471,39 @@ async def test_a_sidecar_is_addressed_by_the_deployment_of_the_identity(tmp_path
         await post(client, server="browser", body=tool_call("navigate"), credential="cred-second")
 
     assert [r.headers["host"] for r in server.seen] == [f"{SIDECAR_HOST}:3000", f"{second}:3000"]
+
+
+async def test_a_sidecar_is_addressed_by_the_host_the_registry_reports(tmp_path):
+    """#889 — 사이드카 이름은 해시라 프록시가 계산하지 않는다. 레지스트리의 표 이름으로 보낸다."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("browser/navigate")
+    hashed = "aaestro-0123456789abcdef0123"
+    registry.sidecars["cred-researcher"] = {"browser": hashed}
+    target = termination(tmp_path, registry, server, addresses={hashed: "172.30.7.2"})
+
+    async with client_for(target) as client:
+        response = await post(client, server="browser", body=tool_call("navigate"))
+
+    assert response.status_code == 200
+    [sent] = server.seen
+    assert sent.headers["host"] == f"{hashed}:3000"
+
+
+async def test_a_sidecar_the_registry_does_not_report_is_refused(tmp_path):
+    """키는 있는데 그 서버가 없으면 이름을 계산해 보내지 않는다 — 거절하고 WARN (#889)."""
+    registry, server = Identities(), Server()
+    registry.allowed.add("browser/navigate")
+    registry.sidecars["cred-researcher"] = {}
+    target = termination(tmp_path, registry, server)
+
+    with structlog.testing.capture_logs() as logs:
+        async with client_for(target) as client:
+            response = await post(client, server="browser", body=tool_call("navigate"))
+
+    assert response.status_code == 404
+    assert server.seen == []
+    [warning] = [e for e in logs if e["event"] == "mcp sidecar refused"]
+    assert warning["reason"] == "registry did not report the sidecar"
 
 
 async def test_a_sidecar_goes_to_the_old_name_when_the_registry_does_not_say_the_deployment(

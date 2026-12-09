@@ -35,9 +35,11 @@ python -m aaestro.orchestrator
 
 **Docker daemon 하나에 저장소 한 벌.** 여러 control plane 이 같은 Docker daemon 을 쓰려면
 `orchestrator.deployment_store` (와 run · 권한 · 재료 · 빌드 저장소) 를 함께 써야 한다. 컨테이너 ·
-사이드카 · 네트워크 이름에 배포 id 가 들어가므로
-(`aaestro-<deployment>-<agent>-<replica>`, `aaestro-<deployment>-<agent>--mcp-<server>`,
-`aaestro-<deployment>-<agent>--mcp`) 배포끼리 그 이름이 겹치지 않는다 — 어느 control plane 이 만들었든 같다.
+사이드카 · 네트워크 이름은 배포 · 에이전트 · 레플리카 (또는 서버) 의 고정 길이 해시
+(`aaestro-` + 16진수 20자, 모두 28자) 이고 배포 저장소의 이름 표에 적힌다. 그래서 배포끼리 그 이름이 겹치지
+않는다 — 어느 control plane 이 만들었든 같다. 컨테이너가 무엇인지는 라벨 (`aaestro.deployment` ·
+`aaestro.agent` · `aaestro.replica`) 로 읽는다 — 예: `docker ps --filter label=aaestro.agent=<name>`. 이름 자체는
+아무것도 말해 주지 않는다.
 볼륨은 에이전트 이름만으로 정해지므로 (`aaestro-<agent>.<volume>`) 한 에이전트의 모든 배포가, 어느 control
 plane 의 것이든, 같은 볼륨을 마운트한다. 저장소가 **다른** control plane 둘이 한 daemon 을 쓰는 구성은 여전히
 지원하지 않고, 그 구성을 알아채는 장치도 없다: 어느 쪽도 다른 쪽의 배포를 보지 못하므로 다른 쪽의 컨테이너를
@@ -558,11 +560,6 @@ primary 와 같은 fallback 은 거절됩니다.
   아무것도 기동하지 않았다. [이그레스 강제](#이그레스-강제) 참조.
 - `400` (`VAL_002`) — 빌드 재료가 있는 에이전트가 빌드 태그(`aaestro/agent-<name>:<version>`)
   와 다른 `runtime.image` 를 선언했다. 두 곳이 다른 이미지를 가리키면 무엇이 도는지 알 수 없다.
-- `400` (`VAL_002`, `details.kind: name_length`, `details.limit: 63`) — 이 배포에 필요한 컨테이너 이름
-  (`aaestro-<deployment>-<agent>-<replica>`, 또는 사이드카 `aaestro-<deployment>-<agent>--mcp-<server>`) 이
-  63자를 넘는다. 에이전트 컨테이너 이름은 peer 가 부르는 A2A host 이고 사이드카 이름은 그 주소인데, DNS
-  레이블은 63자까지다. 아무것도 기동하지 않았다. 에이전트나 서버 이름을 줄인다 (에러의 `agent` 가 그
-  에이전트를 적는다). 이름은 해시로 줄이지 않는다.
 - `400` (`VAL_002`) — `model_overrides` 가 그래프에 없는 노드를 가리키거나 override 본문이 잘못됐다
   (provider 만 적음, 모르는 키). 아무것도 기동하지 않았다.
 - `409` (`RT_012`) — 빌드 재료가 있는 에이전트에 그 버전의 `built` 이미지가 없다: 굽힌 적이
@@ -609,7 +606,7 @@ control plane 을 멈출 때도 진행 중인 해체가 끝나기를 기다린 �
 다 멈춘 뒤에도, 배포가 `lost` 인 동안에도 — host · group quota 에 센다: launcher 가 (배포, 에이전트) 별로 재부착 때 읽은
 실제 한도와 선언 몫 중 큰 쪽을 예약한다. 이 예약은 메모리에만 있어 control plane 이 재시작하면 `lost` 배포에 남은
 사이드카는 다시 세지 않는다 (감수한 한계). 배포 id 도입 전의 사이드카
-(`aaestro-<agent>--mcp-<server>`) 는 라벨이 이 배포를 가리키거나, 라벨이 없고 이 배포가 그 에이전트를 선언한
+(`aaestro-<agent>--mcp-<server>`, #476 이전 이름) 는 라벨이 이 배포를 가리키거나, 라벨이 없고 이 배포가 그 에이전트를 선언한
 유일한 살아 있는 배포일 때만 그 네트워크와 함께 지운다. 그 옛 공용 네트워크의 삭제 실패는 남은 것으로 세지 않는다 —
 다음 해체가 그 네트워크를 다시 지우러 오지 않는다.
 
@@ -1256,11 +1253,14 @@ run scope 대상 (`run:<run_id>:<alias>`, #608) 은 선언 파일이 아니라 r
 에이전트의 선언으로 별칭을 space id 로 바꾼다. 모르거나 폐기된 신원은 `200` 에 `"agent": null`, `"deployment_id": null` 이며,
 거부와 똑같이 캐시할 수 있다.
 
-`deployment_id` 는 그 신원을 발급한 배포다. 이그레스 프록시는 이것으로 에이전트의 MCP 사이드카 주소를 계산하고,
-MCP 세션을 이 배포에 봉인한다: 한 배포의 신원으로 연 세션 id 는 다른 배포의 신원으로는 거절된다. 답에
-`deployment_id` 키 자체가 없으면 옛 레지스트리다 — 프록시는 그때 사이드카를 옛 이름
-(`aaestro-<agent>--mcp-<server>`) 으로 찾고 로그를 남긴다. 살아 있는 에이전트의 `null` 은 거절한다. **control
-plane (레지스트리) 을 먼저 업그레이드하고** 프록시를 그 뒤에 올린다.
+`deployment_id` 는 그 신원을 발급한 배포이고, `sidecars` 는 그 에이전트의 MCP 서버마다 사이드카 호스트를
+배포 저장소의 이름 표에서 읽어 맵으로 준다. 이그레스 프록시는 `sidecars` 로 사이드카 주소를 정하고, MCP 세션을
+이 배포에 봉인한다: 한 배포의 신원으로 연 세션 id 는 다른 배포의 신원으로는 거절된다. `sidecars` 키는 있는데 그
+서버가 없으면 프록시는 거절하고 WARN 을 남긴다. `sidecars` 키 자체가 없으면 옛 레지스트리다 — 프록시는 그때
+`deployment_id` 로 #889 이전 이름 (`aaestro-<deployment>-<agent>--mcp-<server>`) 을 계산하고, 그 키도 없으면 배포 id
+도입 전 이름 (`aaestro-<agent>--mcp-<server>`) 으로 찾으며 로그를 남긴다. 살아 있는 에이전트의
+`deployment_id` 가 `null` 이면 거절한다. **control
+plane (레지스트리) 을 먼저 업그레이드하고** 프록시를 그 뒤에 올린다. 프록시를 올리기 전에는 사이드카를 가진 배포를 새로 만들거나 재배포하지 않는다 — 새 control plane 이 띄운 사이드카는 해시 이름뿐이라 옛 프록시 (프록시 없는 배포는 옛 agentd 이미지) 가 그 주소를 계산하지 못한다. 커스텀 이미지는 새 base 로 다시 굽는다.
 
 ### `POST /v1/access/runs` — 강제 지점
 
@@ -1687,15 +1687,16 @@ spec:
         allowed_tools: [navigate, screenshot]
 ```
 
-runtime 이 에이전트보다 먼저 `aaestro-<deployment>-<agent>--mcp-<server>` 라는 이름으로 띄우고, 배포를 해체하거나
-되감을 때 지운다. 주소는 그 이름에서 나온다 — 사이드카는 URL 을 선언하지 않는다. 이름에 배포 id 가 들어 있어
-한 에이전트의 두 배포는 각자 사이드카를 띄우고 서로의 것을 건드리지 않는다. runtime 은 배포 id 를 에이전트
-컨테이너에 `AAESTRO_DEPLOYMENT_ID` 로 넣고 (예약된 `AAESTRO_*` 키라 매니페스트가 적을 수 없다), 프록시 없는
-에이전트는 그것으로 사이드카 주소를 만들며, 프록시는 레지스트리의 답에서 id 를 얻는다
+runtime 이 에이전트보다 먼저 해시 이름 (`aaestro-` + 16진수 20자) 으로 띄우고, 배포를 해체하거나 되감을 때 지운다.
+주소는 배포 저장소의 이름 표에서 나온다 — 사이드카는 URL 을 선언하지 않는다. 배포가 이름의 해시에 들어 있어
+한 에이전트의 두 배포는 각자 사이드카를 띄우고 서로의 것을 건드리지 않는다. runtime 은 그 주소를 에이전트
+컨테이너에 `AAESTRO_MCP_SIDECARS` (JSON, 서버 → 호스트. 예약된 `AAESTRO_*` 키라 매니페스트가 적을 수 없다) 로
+넣고, 프록시 없는 에이전트는 그것에서 사이드카 주소를 읽는다 (깨진 값은 `CFG_001`, 없으면
+`AAESTRO_DEPLOYMENT_ID` 로 옛 이름을 계산한다). 프록시는 레지스트리의 답에서 주소를 얻는다
 ([`POST /v1/access/identities`](#post-v1accessidentities--강제-지점) 참조).
 
 - **자기 네트워크.** 한 배포의 한 에이전트 사이드카는 에이전트 네트워크가 아니라 내부 네트워크
-  `aaestro-<deployment>-<agent>--mcp` 에 있다. `runtime.egress_proxy` 를 켜면 거기 함께 붙는 컨테이너는 프록시뿐이다: 에이전트는 원격 서버처럼
+  (사이드카처럼 해시 이름) 에 있다. `runtime.egress_proxy` 를 켜면 거기 함께 붙는 컨테이너는 프록시뿐이다: 에이전트는 원격 서버처럼
   `…/mcp/<server>` 를 부르고, 프록시가 `tools/call` 마다 `mcp_tool` 을 판정한다. 도구 하나를 회수하면 그
   도구의 다음 호출이 거부되고 같은 서버의 다른 도구는 계속 동작하며, 아무것도 재시작하지 않는다. 사이드카는
   바깥 목적지가 아니므로 `egress` 판정은 없다. 프록시가 없으면 소유 에이전트의 레플리카가 그 네트워크에 직접
@@ -1715,7 +1716,8 @@ runtime 이 에이전트보다 먼저 `aaestro-<deployment>-<agent>--mcp-<server
 - **평문 http, 사설 주소만.** 사이드카는 자격을 싣지 않으므로(사이드카에는 `auth` 를 선언할 수 없다) 프록시는
   `http` 로 부르고, 사설 주소로 풀릴 때만 보낸다.
 - **해체와 업그레이드.** 해체는 배포의 사이드카와 네트워크를 지운다. 지우지 못하거나 (이 배포의 사이드카 네트워크 포함),
-  목록을 읽지 못하거나, 라벨을 읽지 못한 사이드카는 남고 배포는 `lost` 가 된다 (되감긴 기동도 같다). 다시 해체한다. 배포 id 도입 전에
+  목록을 읽지 못하거나, 라벨을 읽지 못한 사이드카는 남고 배포는 `lost` 가 된다 (되감긴 기동도 같다). 다시 해체한다. 이름 표의 그 배포 행은
+  `stopped` · `failed` 로 끝나면 지우고 `lost` 인 동안 남긴다. 배포 id 도입 전에
   뜬 사이드카는 옛 이름 (`aaestro-<agent>--mcp-<server>`) 을 쓴다 —
   [업그레이드 runbook](runbooks/recovery.md#배포별-이름으로-업그레이드) 참조.
 - **재시작.** 오류로 끝난 사이드카는 Docker 가 다섯 번까지 다시 띄운다. control plane 이 재시작하면 재부착이

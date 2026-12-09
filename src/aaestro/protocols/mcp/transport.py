@@ -17,7 +17,7 @@ import structlog
 from tenacity import AsyncRetrying, RetryCallState, retry_if_exception, stop_after_attempt
 
 from aaestro.core.errors import AaestroError
-from aaestro.core.manifest import McpTransport, sidecar_url
+from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
 from aaestro.observability.logging import LogField
 from aaestro.protocols.mcp.errors import startup_failed
 from aaestro.protocols.mcp.session import Connection, ToolResult
@@ -31,8 +31,12 @@ MCP_PROXY_URL_ENV = "AAESTRO_MCP_PROXY_URL"
 """runtime 이 이그레스 프록시를 켰을 때 넣는 원격 MCP 종단 주소."""
 
 DEPLOYMENT_ID_ENV = "AAESTRO_DEPLOYMENT_ID"
-"""runtime 이 컨테이너마다 넣는 배포 id — 프록시 없는 배포의 agentd 가 이것으로 자기 사이드카의
-주소를 계산한다 (`sidecar_url`, #476)."""
+"""runtime 이 컨테이너마다 넣는 배포 id — `MCP_SIDECARS_ENV` 를 주지 않는 옛 control plane 아래서
+agentd 가 이것으로 자기 사이드카의 옛 (#476) 주소를 계산한다."""
+
+MCP_SIDECARS_ENV = "AAESTRO_MCP_SIDECARS"
+"""runtime 이 사이드카를 선언한 에이전트에 넣는 서버 → 사이드카 호스트 (JSON 객체, #889). 이름은
+해시이고 근거는 배포 저장소의 표라 agentd 가 계산할 수 없다 — 이 값으로 부른다."""
 
 SIDECAR_CONNECT_ATTEMPTS = 20
 SIDECAR_CONNECT_WAIT_S = 0.5
@@ -151,7 +155,9 @@ class HttpTransport:
     """이그레스 프록시의 MCP 종단 (``…/mcp``) — 있으면 원격 서버(external·sidecar)는 전부 프록시로
     간다 (#282, #304). 프록시가 도구마다 판정한다."""
     deployment: str | None = None
-    """이 에이전트를 세운 배포 id — 프록시 없이 사이드카에 직접 닿을 때 주소 계산에 든다."""
+    """이 에이전트를 세운 배포 id — ``sidecars`` 가 없을 때 옛 (#476) 주소 계산에 든다."""
+    sidecars: Mapping[str, str] | None = None
+    """서버 → 사이드카 호스트 (`MCP_SIDECARS_ENV`, #889) — 프록시 없이 사이드카에 닿을 때."""
     identity: str | None = None
     """프록시에 내미는 에이전트 신원 — 서버 자격은 프록시가 붙인다."""
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -165,10 +171,16 @@ class HttpTransport:
             # 주소는 프록시가 **선언에서** 다시 찾는다 — 에이전트가 보내는 것은 서버 이름뿐이다
             return f"{self.proxy_url.rstrip('/')}/{spec.name}"
         if spec.sidecar is not None:
-            # runtime 이 이 이름으로 띄운다 — 선언에 주소를 적지 않는다 (03 MCP 패턴 2)
+            # runtime 이 띄운 이름이다 — 선언에 주소를 적지 않는다 (03 MCP 패턴 2)
+            if self.sidecars is not None:
+                host = self.sidecars.get(spec.name)
+                if host is None:
+                    raise startup_failed(self.agent, spec.name, reason="sidecar host not provided")
+                return sidecar_url(host, spec)
+            # 옛 control plane — 사이드카 이름을 배포 id 로 계산하던 때다
             if not self.deployment:
                 raise startup_failed(self.agent, spec.name, reason="deployment id unavailable")
-            return sidecar_url(self.deployment, self.agent, spec)
+            return sidecar_url(sidecar_host(self.deployment, self.agent, spec.name), spec)
         return str(spec.url)
 
     def headers_for(self, spec: McpServerSpec) -> dict[str, str]:
@@ -260,6 +272,7 @@ class TransportSelector:
 __all__ = [
     "DEPLOYMENT_ID_ENV",
     "MCP_PROXY_URL_ENV",
+    "MCP_SIDECARS_ENV",
     "HttpClient",
     "HttpTransport",
     "StdioClient",

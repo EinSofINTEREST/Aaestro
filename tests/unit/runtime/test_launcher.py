@@ -7,18 +7,22 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 from pathlib import Path
 
 import pytest
+import structlog.testing
 import yaml
 
 from aaestro.core.agent import AGENT_TOKEN_ENV
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import AgentManifest, GroupManifest
+from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
+from aaestro.runtime.names import NameKind
 from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import container_name
 from tests.fixtures.builders import TEST_DEPLOYMENT
@@ -135,7 +139,7 @@ async def test_replica_index_reaches_the_container_name(replica):
 
     await launcher(client).start(manifest(), replica=replica, deployment=TEST_DEPLOYMENT)
 
-    assert client.created[0]["name"].endswith(str(replica))
+    assert client.created[0]["name"] == container_name(TEST_DEPLOYMENT, "echo", replica)
 
 
 # --- lifecycle 상태의 무결성 -------------------------------------------------
@@ -890,6 +894,26 @@ async def test_adopt_refuses_a_container_whose_limits_cannot_be_read():
     assert agents.launched == {}
 
 
+async def test_adopt_refuses_when_the_sidecar_name_table_cannot_be_read():
+    """사이드카 이름 조회가 실패하면 그 레플리카만 붙이지 않는다 — 재부착 전체가 멈추지 않는다
+    (PR #920 리뷰)."""
+    client = FakeDockerClient()
+    agents = launcher(client)
+    find = agents.names.find
+
+    def unreadable(kind, *args, **kwargs):
+        if kind is NameKind.SIDECAR:
+            raise RuntimeError("table unreachable")
+        return find(kind, *args, **kwargs)
+
+    agents.names.find = unreadable  # type: ignore[method-assign]
+
+    assert await adopt_first(client, agents, with_sidecar_cpu("1.0")) is False
+    assert agents.launched == {}
+    assert (TEST_DEPLOYMENT, "echo") not in agents.sidecars_held
+    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") != "remembered"
+
+
 async def test_adopt_counts_a_sidecar_as_the_larger_of_declared_and_held():
     """사이드카 몫은 서버마다 max(지금 선언, 실제 한도) — 줄인 선언으로 과소 계산하지 않는다."""
     from aaestro.runtime.sidecars import McpSidecars
@@ -905,7 +929,9 @@ async def test_adopt_counts_a_sidecar_as_the_larger_of_declared_and_held():
         }
         return AgentManifest.model_validate(doc)
 
-    await McpSidecars(client).start(declared("1.0"), {}, deployment=TEST_DEPLOYMENT)
+    await McpSidecars(client, names=agents.names).start(
+        declared("1.0"), {}, deployment=TEST_DEPLOYMENT
+    )
 
     assert await adopt_first(client, agents, declared("0.25")) is True
     held = agents.sidecars_held[TEST_DEPLOYMENT, "echo"]
@@ -927,7 +953,9 @@ async def test_adopt_counts_a_live_legacy_sidecar_too(owner, expected_cpu):
 
     client = FakeDockerClient()
     agents = launcher(client)
-    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT)
+    await McpSidecars(client, names=agents.names).start(
+        with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT
+    )
     labels = {"aaestro.agent": "echo", "aaestro.role": "mcp-sidecar"}
     if owner is not None:
         labels["aaestro.deployment"] = owner
@@ -945,7 +973,9 @@ async def test_adopt_refuses_when_a_legacy_sidecar_limits_cannot_be_read():
 
     client = FakeDockerClient()
     agents = launcher(client)
-    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT)
+    await McpSidecars(client, names=agents.names).start(
+        with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT
+    )
     legacy = client.create(
         name="aaestro-echo--mcp-search", labels={"aaestro.deployment": TEST_DEPLOYMENT}
     )
@@ -980,6 +1010,27 @@ def with_sidecar_cpu(cpu: str, *, name: str = "echo") -> AgentManifest:
     return AgentManifest.model_validate(doc)
 
 
+async def test_an_agent_with_sidecars_is_told_their_recorded_hosts():
+    """#889 — 사이드카 이름은 해시라 agentd 가 계산하지 못한다. 표의 이름을 env 로 넣는다."""
+    client = FakeDockerClient()
+    agents = launcher(client)
+    agents.names.ensure(NameKind.SIDECAR, TEST_DEPLOYMENT, "echo", "search", name="aaestro-old")
+
+    await agents.start(with_sidecar_cpu("0.5"), deployment=TEST_DEPLOYMENT)
+
+    assert json.loads(client.created[-1]["environment"][MCP_SIDECARS_ENV]) == {
+        "search": "aaestro-old"
+    }
+
+
+async def test_an_agent_without_sidecars_gets_no_sidecar_hosts():
+    client = FakeDockerClient()
+
+    await launcher(client).start(manifest(), deployment=TEST_DEPLOYMENT)
+
+    assert MCP_SIDECARS_ENV not in client.created[-1]["environment"]
+
+
 async def stop_the_adopted_replica_while_another_starts(
     *, fail: bool, released: bool = False
 ) -> AgentLauncher:
@@ -990,7 +1041,9 @@ async def stop_the_adopted_replica_while_another_starts(
 
     client = FakeDockerClient()
     agents = launcher(client)
-    await McpSidecars(client).start(with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT)
+    await McpSidecars(client, names=agents.names).start(
+        with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT
+    )
     assert await adopt_first(client, agents, with_sidecar_cpu("0.25")) is True
 
     entered, gate = asyncio.Event(), asyncio.Event()
@@ -1270,11 +1323,11 @@ async def test_an_orphan_taken_by_a_smaller_start_keeps_the_larger_declaration()
     """#654 qa — 큰 선언의 정리가 남긴 컨테이너를 그 정리의 완료 콜백보다 먼저 작은 선언의 실패한
     기동이 넘겨받으면 CPU 2 의 컨테이너를 1 로 세었다."""
     from aaestro.runtime.docker.engine import ContainerHandle
-    from aaestro.runtime.spec import container_name
 
     client = FakeDockerClient(start_error=RuntimeError("daemon hiccup"))
     agents = held_launcher(client, cpu="4.0")
-    name = container_name(TEST_DEPLOYMENT, "worker", 0)
+    # 정리가 쥔 이름은 앞선 기동이 표에 적은 이름이다 (#889)
+    name = agents.names.agent(TEST_DEPLOYMENT, "worker", 0)
     failed, finish = asyncio.Event(), asyncio.Event()
     big = ContainerHandle(agent="worker", container_id="big" + "0" * 20, image="x", control_port=0)
 
@@ -1360,3 +1413,88 @@ async def test_stop_keeps_the_port_while_a_cut_replacement_is_still_settling(rem
         await agents.stop(worker.name, deployment=TEST_DEPLOYMENT)
     assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None
     assert not agents.orphans_of(worker.name, deployment=TEST_DEPLOYMENT)
+
+
+async def test_a_failed_start_cleans_up_with_the_name_it_chose_even_if_the_table_is_unreadable():
+    """기동 실패 정리가 이름 표를 다시 읽지 않는다 — 읽기가 실패해도 원래 실패가 올라가고
+    기동 중 기록이 지워진다 (PR #920 리뷰)."""
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class Unreadable(InMemoryNames):
+        def names_of(self, deployment_id: str):
+            raise RuntimeError("table unreachable")
+
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup"))),
+        names=ContainerNames(Unreadable()),
+    )
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError):
+        await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
+
+    assert not agents._starting
+    assert not agents._admitted
+    # 고른 이름을 쓰므로 표를 다시 읽지 않는다 — 정리 추적을 놓쳤다는 WARN 이 없다
+    assert not [
+        e for e in logs if e["event"] == "failed launch cleanup not tracked; name lookup failed"
+    ]
+
+
+async def test_a_failed_start_keeps_an_orphans_port_when_the_name_table_is_unreadable():
+    """기동 실패 정리가 남은 컨테이너의 포트 소유를 이름 표로 확인하지 못하면 포트를 쥔 채 두고
+    (WARN), 기동 중 기록은 그래도 내린다 (PR #920 리뷰)."""
+    from aaestro.runtime.docker.engine import ContainerHandle
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class Unreadable(InMemoryNames):
+        def names_of(self, deployment_id: str):
+            raise RuntimeError("table unreachable")
+
+    worker = manifest()
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup"))),
+        names=ContainerNames(Unreadable()),
+    )
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    port = 9105
+    agents.ports.reserve(TEST_DEPLOYMENT, worker.name, port)
+    left = ContainerHandle(agent=worker.name, container_id="left" + "0" * 20, image="x",
+                           control_port=0)  # fmt: skip
+    await agents.keep_orphan(
+        left, deployment=TEST_DEPLOYMENT, replica=0, manifest=worker, a2a_port=port
+    )
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError):
+        await agents.start(worker, a2a_port=port, deployment=TEST_DEPLOYMENT)
+
+    assert not agents._starting
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == port, (
+        "소유를 확인하지 못한 포트를 놓았다"
+    )
+    assert "a2a port kept; name lookup failed" in [e["event"] for e in logs]
+
+
+async def test_a_failed_start_clears_its_starting_record_even_if_port_cleanup_raises(monkeypatch):
+    """포트 정리가 넘어져도 기동 중 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다."""
+    from aaestro.runtime.docker.engine import ContainerHandle
+
+    worker = manifest()
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup")))
+    )
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    agents.ports.reserve(TEST_DEPLOYMENT, worker.name, 9105)
+    left = ContainerHandle(agent=worker.name, container_id="left" + "0" * 20, image="x",
+                           control_port=0)  # fmt: skip
+    await agents.keep_orphan(
+        left, deployment=TEST_DEPLOYMENT, replica=0, manifest=worker, a2a_port=9105
+    )
+
+    def boom(*args: object) -> None:
+        raise RuntimeError("port cleanup failed")
+
+    monkeypatch.setattr(agents, "release_if_unowned", boom)
+    with pytest.raises(RuntimeError):
+        await agents.start(worker, a2a_port=9105, deployment=TEST_DEPLOYMENT)
+
+    assert not agents._starting

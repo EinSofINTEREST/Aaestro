@@ -1266,7 +1266,7 @@ async def test_a_start_that_registers_cancels_the_deferred_token_release():
     outcome = {0: "ok", 1: "fail"}
 
     async def held_start(spec):
-        replica = int(spec.name.rsplit("-", 1)[-1])  # aaestro-{agent}-{replica}
+        replica = int(spec.labels["aaestro.replica"])  # 이름은 해시다 (#889)
         entered[replica].set()
         await gates[replica].wait()
         if outcome[replica] == "fail":

@@ -297,6 +297,9 @@ def test_deployments_ask_the_builder_before_starting_custom_agents(tmp_path, mon
         def in_use(self, kind: str, name: str) -> bool:
             return False
 
+        def sidecar_hosts(self, deployment_id: str, agent: str) -> dict[str, str]:
+            return {}
+
     deployments = Deployments()
     monkeypatch.setattr(entrypoint, "_deployment_manager", lambda *a, **k: deployments)
     monkeypatch.setattr(entrypoint, "_run_service", lambda *a, **k: None)
@@ -341,6 +344,9 @@ async def test_the_served_app_drives_runs_when_deployments_are_configured(tmp_pa
 
         def in_use(self, kind: str, name: str) -> bool:
             return False
+
+        def sidecar_hosts(self, deployment_id: str, agent: str) -> dict[str, str]:
+            return {}
 
         def get(self, deployment_id: str):
             raise AaestroError(
@@ -392,6 +398,9 @@ def _serve_with(tmp_path, monkeypatch, orchestrator: dict):
 
         def in_use(self, kind: str, name: str) -> bool:
             return False
+
+        def sidecar_hosts(self, deployment_id: str, agent: str) -> dict[str, str]:
+            return {}
 
     deployments = Deployments()
     monkeypatch.setattr(entrypoint, "_deployment_manager", lambda *a, **k: deployments)
@@ -825,6 +834,9 @@ def test_the_served_author_and_the_deployment_wiring_get_the_proxy_providers(tmp
 
         def in_use(self, kind: str, name: str) -> bool:
             return False
+
+        def sidecar_hosts(self, deployment_id: str, agent: str) -> dict[str, str]:
+            return {}
 
     deployments = Deployments()
     monkeypatch.setattr(entrypoint, "_deployment_manager", lambda *a, **k: deployments)

@@ -5,22 +5,34 @@ from __future__ import annotations
 import threading
 
 import pytest
+import structlog.testing
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.runtime.docker.errors import ImageMissingError, NetworkIsolationError
+from aaestro.runtime.names import ContainerNames, InMemoryNames, NameKind, NameRow, hashed_name
 from aaestro.runtime.sidecars import (
     McpSidecars,
     ProxyAttachment,
     sidecar_env,
-    sidecar_network,
 )
 from tests.fixtures.builders import make_manifest
 from tests.fixtures.fake_docker import FakeDockerClient
 
 PROXY = ProxyAttachment(container="aaestro-egress-1", alias="aaestro-egress")
 DEPLOYMENT = "dep-1"
-SEARCH_NAME = "aaestro-dep-1-researcher--mcp-search"
 LEGACY_NETWORK = "aaestro-researcher--mcp"  # #476 이전의 이름
+
+
+def sc(deployment: str, server: str) -> str:
+    """사이드카 이름 — (배포, 에이전트, 서버) 의 해시다 (#889)."""
+    return hashed_name(NameKind.SIDECAR, deployment, "researcher", server)
+
+
+def net(deployment: str) -> str:
+    return hashed_name(NameKind.NETWORK, deployment, "researcher")
+
+
+SEARCH_NAME = sc(DEPLOYMENT, "search")
 
 
 def with_servers(*servers, env_allowlist=()):
@@ -72,12 +84,11 @@ async def test_start_runs_each_sidecar_hardened_on_its_own_internal_network():
 
     await McpSidecars(docker).start(manifest, AGENT_ENV, deployment=DEPLOYMENT)
 
-    network = "aaestro-dep-1-researcher--mcp"
-    assert sidecar_network(DEPLOYMENT, "researcher") == network
+    network = net("dep-1")
     assert (network, True) in zip(docker.networks, docker.internal_requests, strict=True)
     browser, search = docker.created
-    assert browser["name"] == "aaestro-dep-1-researcher--mcp-browser"
-    assert search["name"] == "aaestro-dep-1-researcher--mcp-search"
+    assert browser["name"] == sc("dep-1", "browser")
+    assert search["name"] == sc("dep-1", "search")
     assert browser["network"] == network
     assert browser["ports"] == {}
     assert browser["user"] == "1000:1000"
@@ -114,7 +125,7 @@ async def test_with_the_proxy_only_the_proxy_joins_the_sidecar_network():
 
     await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
 
-    assert docker.connected == [("aaestro-dep-1-researcher--mcp", PROXY.container, (PROXY.alias,))]
+    assert docker.connected == [(net("dep-1"), PROXY.container, (PROXY.alias,))]
     assert sidecars.agent_networks(manifest, deployment=DEPLOYMENT) == ()
 
 
@@ -126,9 +137,7 @@ async def test_without_the_proxy_the_agent_joins_its_own_sidecar_network():
     await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
 
     assert docker.connected == []
-    assert sidecars.agent_networks(manifest, deployment=DEPLOYMENT) == (
-        "aaestro-dep-1-researcher--mcp",
-    )
+    assert sidecars.agent_networks(manifest, deployment=DEPLOYMENT) == (net("dep-1"),)
 
 
 async def test_an_agent_without_sidecars_touches_nothing():
@@ -161,8 +170,8 @@ async def test_stop_removes_the_sidecars_but_not_the_agent_replicas():
     assert len(started) == 2
     assert replica not in docker.removed
     assert sorted(docker.removed) == sorted(started)
-    assert docker.disconnected == [("aaestro-dep-1-researcher--mcp", PROXY.container)]
-    assert docker.removed_networks == ["aaestro-dep-1-researcher--mcp"]
+    assert docker.disconnected == [(net("dep-1"), PROXY.container)]
+    assert docker.removed_networks == [net("dep-1")]
 
 
 async def test_stop_keeps_cleaning_when_a_step_fails():
@@ -176,7 +185,7 @@ async def test_stop_keeps_cleaning_when_a_step_fails():
 
     await sidecars.stop("researcher", deployment=DEPLOYMENT)
 
-    assert docker.removed and docker.removed_networks == ["aaestro-dep-1-researcher--mcp"]
+    assert docker.removed and docker.removed_networks == [net("dep-1")]
 
 
 async def test_a_deploy_replaces_a_leftover_sidecar_but_reattach_reuses_a_sound_one():
@@ -207,7 +216,7 @@ async def test_reattach_replaces_a_sidecar_that_is_not_running():
 
 
 async def test_reattach_replaces_a_sidecar_attached_to_another_network():
-    docker = FakeDockerClient(attached=("aaestro-dep-1-researcher--mcp", "bridge"))
+    docker = FakeDockerClient(attached=(net("dep-1"), "bridge"))
     sidecars = McpSidecars(docker)
     manifest = with_servers(SEARCH)
     await sidecars.start(manifest, {}, deployment=DEPLOYMENT)
@@ -388,9 +397,7 @@ async def test_a_sidecar_image_failure_is_rt_004_retryable_unless_missing(error,
 
 async def test_a_sidecar_network_that_is_not_internal_is_refused():
     docker = FakeDockerClient(
-        network_error=NetworkIsolationError(
-            "aaestro-dep-1-researcher--mcp", expected=True, actual=False
-        )
+        network_error=NetworkIsolationError(net("dep-1"), expected=True, actual=False)
     )
 
     with pytest.raises(AaestroError) as caught:
@@ -463,12 +470,12 @@ async def test_two_deployments_of_one_agent_run_their_own_sidecars_and_networks(
     await sidecars.start(manifest, {}, deployment="dep-2")
 
     assert [c["name"] for c in docker.created] == [
-        "aaestro-dep-1-researcher--mcp-search",
-        "aaestro-dep-2-researcher--mcp-search",
+        sc("dep-1", "search"),
+        sc("dep-2", "search"),
     ]
     assert [c["network"] for c in docker.created] == [
-        "aaestro-dep-1-researcher--mcp",
-        "aaestro-dep-2-researcher--mcp",
+        net("dep-1"),
+        net("dep-2"),
     ]
     assert docker.removed == []
     assert sidecars.agent_networks(manifest, deployment="dep-1") != sidecars.agent_networks(
@@ -482,14 +489,14 @@ async def test_stopping_one_deployment_leaves_the_others_sidecar_and_network():
     manifest = with_servers(SEARCH)
     await sidecars.start(manifest, {}, deployment="dep-1")
     await sidecars.start(manifest, {}, deployment="dep-2")
-    theirs = docker.find("aaestro-dep-2-researcher--mcp-search")
+    theirs = docker.find(sc("dep-2", "search"))
 
     await sidecars.stop("researcher", deployment="dep-1")
 
     assert theirs not in docker.removed
     assert len(docker.removed) == 1
-    assert docker.removed_networks == ["aaestro-dep-1-researcher--mcp"]
-    assert docker.disconnected == [("aaestro-dep-1-researcher--mcp", PROXY.container)]
+    assert docker.removed_networks == [net("dep-1")]
+    assert docker.disconnected == [(net("dep-1"), PROXY.container)]
 
 
 async def test_start_leaves_a_sidecar_under_the_old_name_alone():
@@ -514,7 +521,7 @@ async def test_stop_removes_a_sidecar_under_the_old_name_labeled_with_this_deplo
     await sidecars.stop("researcher", deployment=DEPLOYMENT)
 
     assert old in docker.removed
-    assert docker.removed_networks == [f"aaestro-{DEPLOYMENT}-researcher--mcp", LEGACY_NETWORK]
+    assert docker.removed_networks == [net(DEPLOYMENT), LEGACY_NETWORK]
     assert (LEGACY_NETWORK, PROXY.container) in docker.disconnected
 
 
@@ -528,7 +535,7 @@ async def test_stop_spares_another_deployments_sidecar_under_the_old_name():
 
     assert theirs not in docker.removed
     # 그 배포가 아직 쓰는 옛 네트워크 · 프록시 연결은 그대로다
-    assert docker.removed_networks == [f"aaestro-{DEPLOYMENT}-researcher--mcp"]
+    assert docker.removed_networks == [net(DEPLOYMENT)]
     assert all(network != LEGACY_NETWORK for network, _ in docker.disconnected)
 
 
@@ -605,6 +612,29 @@ async def test_stop_leaves_the_network_when_the_sidecars_cannot_be_listed():
     assert docker.removed_networks == []
 
 
+async def test_stop_counts_an_unreadable_network_name_as_left_and_keeps_the_row():
+    """네트워크 이름을 읽지 못하면 사이드카는 지우되 네트워크는 남기고 True 다 — 예외로 해체를
+    멈추지 않는다 (PR #920 리뷰). 행은 남아 다음 해체가 그 이름으로 지운다."""
+    store = FlakyNames()
+    docker = FakeDockerClient()
+    sidecars = McpSidecars(docker, names=ContainerNames(store))
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
+    store.fail_lookup = True
+
+    with structlog.testing.capture_logs() as logs:
+        assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is True
+
+    assert docker.removed  # 사이드카는 지웠다
+    assert docker.removed_networks == []
+    assert [e["event"] for e in logs if e["log_level"] == "warning"] == [
+        "mcp sidecar network name could not be read"
+    ]
+    store.fail_lookup = False
+    assert sidecars.names.find(NameKind.NETWORK, DEPLOYMENT, "researcher") is not None
+    assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is False
+    assert docker.removed_networks == [hashed_name(NameKind.NETWORK, DEPLOYMENT, "researcher")]
+
+
 @pytest.mark.parametrize(
     ("held", "cleaned", "left"),
     [(True, False, False), (False, True, False), (RuntimeError("store down"), False, True)],
@@ -673,7 +703,7 @@ async def test_stop_reattaches_the_proxy_when_the_network_cannot_be_removed(remo
     sidecars = McpSidecars(docker, proxy=PROXY)
     await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT)
     attached = list(docker.connected)
-    network = f"aaestro-{DEPLOYMENT}-researcher--mcp"
+    network = net(DEPLOYMENT)
 
     assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is not removable
 
@@ -720,3 +750,231 @@ async def test_stop_does_not_count_an_old_sidecar_kept_for_a_live_deployment_as_
 
     assert await sidecars.stop("researcher", deployment=DEPLOYMENT) is False
     assert kept not in docker.removed
+
+
+# --- 이름 표 (#889) --------------------------------------------------------------
+
+
+def prehash_sidecar(docker: FakeDockerClient, owner: str, server: str = "search") -> str:
+    """#476 이름 (배포 id 가 이름에 든다) 의 사이드카 — #889 이전 배포가 남긴 것."""
+    labels = {"aaestro.agent": "researcher", "aaestro.role": "mcp-sidecar",
+              "aaestro.mcp_sidecar": server, "aaestro.deployment": owner}  # fmt: skip
+    return docker.create(name=f"aaestro-{DEPLOYMENT}-researcher--mcp-{server}", labels=labels)
+
+
+async def test_adopt_records_the_476_name_of_a_sidecar_whose_labels_match():
+    docker = FakeDockerClient()
+    prehash_sidecar(docker, DEPLOYMENT)
+    sidecars = McpSidecars(docker)
+
+    await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+
+    assert sidecars.names.sidecars(DEPLOYMENT, "researcher") == {
+        "search": f"aaestro-{DEPLOYMENT}-researcher--mcp-search"
+    }
+    assert sidecars.agent_networks(with_servers(SEARCH), deployment=DEPLOYMENT) == (
+        f"aaestro-{DEPLOYMENT}-researcher--mcp",
+    )
+
+
+async def test_adopt_leaves_a_sidecar_of_another_deployment_and_the_sidecar_gets_a_new_name():
+    docker = FakeDockerClient()
+    theirs = prehash_sidecar(docker, "dep-other")
+    sidecars = McpSidecars(docker)
+
+    await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT, reuse=True)
+
+    assert sidecars.names.sidecars(DEPLOYMENT, "researcher") == {"search": SEARCH_NAME}
+    assert theirs not in docker.removed
+
+
+async def test_adopt_records_an_unlabeled_pre_476_sidecar_only_for_the_sole_holder():
+    docker = FakeDockerClient()
+    legacy_sidecar(docker, owner=None)
+    shared = McpSidecars(docker, name_held_by_other=lambda agent, deployment: True)
+    sole = McpSidecars(docker, name_held_by_other=lambda agent, deployment: False)
+
+    await shared.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+    await sole.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+
+    assert shared.names.sidecars(DEPLOYMENT, "researcher") == {}
+    assert sole.names.sidecars(DEPLOYMENT, "researcher") == {
+        "search": "aaestro-researcher--mcp-search"
+    }
+
+
+async def test_adopt_reports_a_name_it_could_not_record_instead_of_raising():
+    """표 기록 실패 (STOR_003) 는 False 로 알린다 — 재부착 전체를 멈추지 않는다 (#889 qa)."""
+    docker = FakeDockerClient()
+    prehash_sidecar(docker, DEPLOYMENT)
+    old = f"aaestro-{DEPLOYMENT}-researcher--mcp-search"
+    sidecars = McpSidecars(docker)
+    # 그 옛 이름이 이미 다른 키에 적혀 있다 — 기록이 STOR_003 으로 실패한다
+    sidecars.names.store.ensure_name(NameRow(old, "dep-other", "researcher", NameKind.SIDECAR, "x"))
+
+    with structlog.testing.capture_logs() as logs:
+        adopted = await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+
+    assert adopted is False
+    assert sidecars.names.sidecars(DEPLOYMENT, "researcher") == {}
+    [warned] = [
+        e for e in logs if e["event"] == "former mcp sidecar not adopted; lookup or record failed"
+    ]
+    assert warned["error_code"] == ErrorCode.STOR_003
+
+
+class FlakyNames(InMemoryNames):
+    """표 조회 · 특정 종류의 기록이 실패하는 저장소 — 재부착의 반쪽 기록을 재현한다."""
+
+    def __init__(
+        self, *, fail_lookup: bool = False, fail_kind: NameKind | None = None, ok_lookups: int = 0
+    ) -> None:
+        super().__init__()
+        self.fail_lookup = fail_lookup
+        self.fail_kind = fail_kind
+        self.ok_lookups = ok_lookups  # 조회 실패 전에 통과시킬 조회 수
+
+    def names_of(self, deployment_id: str):
+        if self.fail_lookup and self.ok_lookups <= 0:
+            raise RuntimeError("table unreachable")
+        self.ok_lookups -= 1
+        return super().names_of(deployment_id)
+
+    def ensure_name(self, row: NameRow) -> str:
+        if row.kind is self.fail_kind:
+            raise RuntimeError("table write failed")
+        return super().ensure_name(row)
+
+
+@pytest.mark.parametrize("network_recorded", [False, True])
+async def test_adopt_reports_a_failed_table_lookup_instead_of_raising(network_recorded):
+    """표 조회 실패도 False + WARN 이다 — 재부착 전체를 멈추지 않는다 (#889 qa).
+
+    네트워크 행이 이미 있으면 네트워크 조회는 지나고 서버마다의 조회가 실패한다.
+    """
+    docker = FakeDockerClient()
+    prehash_sidecar(docker, DEPLOYMENT)
+    store = FlakyNames(fail_lookup=True, ok_lookups=int(network_recorded))
+    if network_recorded:
+        InMemoryNames.ensure_name(
+            store, NameRow("net", DEPLOYMENT, "researcher", NameKind.NETWORK, "")
+        )
+    sidecars = McpSidecars(docker, names=ContainerNames(store))
+
+    with structlog.testing.capture_logs() as logs:
+        adopted = await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+
+    assert adopted is False
+    assert [e["error_code"] for e in logs if e["event"].startswith("former mcp sidecar")] == [
+        ErrorCode.INTERNAL_001
+    ]
+
+
+async def test_adopt_never_leaves_a_sidecar_row_without_its_network_row():
+    """네트워크 기록이 실패하면 사이드카 행도 남지 않고, 다음 재부착이 둘 다 넘겨받는다."""
+    docker = FakeDockerClient()
+    prehash_sidecar(docker, DEPLOYMENT)
+    store = FlakyNames(fail_kind=NameKind.NETWORK)
+    sidecars = McpSidecars(docker, names=ContainerNames(store))
+
+    assert await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT) is False
+    assert store.names_of(DEPLOYMENT) == []
+
+    store.fail_kind = None
+    assert await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT) is True
+    assert sidecars.names.sidecars(DEPLOYMENT, "researcher") == {
+        "search": f"aaestro-{DEPLOYMENT}-researcher--mcp-search"
+    }
+    assert sidecars.names.find(NameKind.NETWORK, DEPLOYMENT, "researcher") == (
+        f"aaestro-{DEPLOYMENT}-researcher--mcp"
+    )
+
+
+@pytest.mark.parametrize(
+    ("old_network", "old_sidecar"),
+    [
+        (f"aaestro-{DEPLOYMENT}-researcher--mcp", f"aaestro-{DEPLOYMENT}-researcher--mcp-search"),
+        ("aaestro-researcher--mcp", "aaestro-researcher--mcp-search"),
+    ],
+)
+async def test_adopt_keeps_the_agents_former_network_when_the_sidecar_is_gone(
+    old_network, old_sidecar
+):
+    """옛 사이드카가 사라져도 이 배포의 에이전트가 붙은 옛 네트워크에 옛 이름으로 되살아난다.
+
+    프록시 없는 옛 에이전트는 사이드카 주소를 그 체계의 옛 이름으로 계산한다 (PR #920 리뷰).
+    """
+    docker = FakeDockerClient(attached=("aaestro-internal", old_network))
+    sidecars = McpSidecars(docker)
+
+    assert await sidecars.adopt(
+        with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"]
+    )
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT, reuse=True)
+
+    assert docker.created[-1]["network"] == old_network
+    assert docker.created[-1]["name"] == old_sidecar
+
+
+async def test_adopt_refuses_when_a_former_name_is_held_by_a_container_it_does_not_own():
+    """옛 이름 체계가 확인됐는데 그 이름을 남의 컨테이너가 쥐면 이름을 가져오지 않고 False 다 —
+    해시 이름으로 세우면 옛 에이전트가 닿지 못한 채 READY 로 남는다 (PR #920 리뷰)."""
+    docker = FakeDockerClient(attached=("aaestro-researcher--mcp",))
+    docker.create(name="aaestro-researcher--mcp-search", labels={"aaestro.agent": "someone-else"})
+    sidecars = McpSidecars(docker)
+
+    with structlog.testing.capture_logs() as logs:
+        adopted = await sidecars.adopt(
+            with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"]
+        )
+
+    assert adopted is False
+    assert sidecars.names.find(NameKind.SIDECAR, DEPLOYMENT, "researcher", "search") is None
+    assert "former mcp sidecar name held by another container; deployment not adopted" in [
+        e["event"] for e in logs
+    ]
+
+
+async def test_adopt_on_the_476_network_does_not_take_a_pre_476_sidecar_instead():
+    """에이전트가 #476 네트워크에 있으면 #476 이름만 넘겨받는다 — 그 이름을 남의 컨테이너가 쥐면
+    이 배포의 pre-#476 사이드카가 있어도 그것을 적지 않고 False 다 (PR #920 리뷰)."""
+    docker = FakeDockerClient(attached=(f"aaestro-{DEPLOYMENT}-researcher--mcp",))
+    docker.create(
+        name=f"aaestro-{DEPLOYMENT}-researcher--mcp-search", labels={"aaestro.agent": "other"}
+    )
+    labels = {"aaestro.agent": "researcher", "aaestro.role": "mcp-sidecar",
+              "aaestro.mcp_sidecar": "search", "aaestro.deployment": DEPLOYMENT}  # fmt: skip
+    docker.create(name="aaestro-researcher--mcp-search", labels=labels)
+    sidecars = McpSidecars(docker)
+
+    adopted = await sidecars.adopt(
+        with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"]
+    )
+
+    assert adopted is False
+    assert sidecars.names.find(NameKind.SIDECAR, DEPLOYMENT, "researcher", "search") is None
+
+
+async def test_adopt_on_the_pre_476_network_does_not_take_a_476_sidecar_instead():
+    """반대 방향 — pre-#476 네트워크의 에이전트에는 이 배포의 #476 사이드카를 적지 않고 False 다."""
+    docker = FakeDockerClient(attached=("aaestro-researcher--mcp",))
+    prehash_sidecar(docker, owner=DEPLOYMENT)
+    docker.create(name="aaestro-researcher--mcp-search", labels={"aaestro.agent": "other"})
+    sidecars = McpSidecars(docker)
+
+    adopted = await sidecars.adopt(
+        with_servers(SEARCH), deployment=DEPLOYMENT, agent_containers=["agent-0"]
+    )
+
+    assert adopted is False
+    assert sidecars.names.find(NameKind.SIDECAR, DEPLOYMENT, "researcher", "search") is None
+
+
+async def test_adopt_without_agent_containers_leaves_the_network_to_be_hashed():
+    docker = FakeDockerClient(attached=(f"aaestro-{DEPLOYMENT}-researcher--mcp",))
+    sidecars = McpSidecars(docker)
+
+    await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+
+    assert sidecars.names.find(NameKind.NETWORK, DEPLOYMENT, "researcher") is None

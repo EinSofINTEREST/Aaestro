@@ -12,11 +12,11 @@ import yaml
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import AgentManifest
-from aaestro.runtime.deployments import _check_name_lengths
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
+from aaestro.runtime.names import NameKind
 from aaestro.runtime.ports import A2APortAllocator
-from aaestro.runtime.spec import container_name, legacy_container_name
+from aaestro.runtime.spec import container_name, legacy_container_name, prehash_container_name
 from aaestro.runtime.tokens import TokenIssuer
 from tests.fixtures.fake_docker import FakeDockerClient
 
@@ -48,8 +48,12 @@ async def start(agents: AgentLauncher, deployment: str, *, replica: int = 0):
 # --- 이름 ---------------------------------------------------------------------
 
 
-def test_container_name_carries_the_deployment():
-    assert container_name(DEP_A, "echo", 2) == f"aaestro-{DEP_A}-echo-2"
+def test_container_name_is_a_fixed_length_hash_of_the_key():
+    assert len(container_name(DEP_A, "echo", 2)) == 28
+    assert container_name(DEP_A, "echo", 2).startswith("aaestro-")
+    assert container_name(DEP_A, "echo", 2) != container_name(DEP_B, "echo", 2)
+    assert container_name(DEP_A, "echo", 2) != container_name(DEP_A, "echo", 1)
+    assert prehash_container_name(DEP_A, "echo", 2) == f"aaestro-{DEP_A}-echo-2"
     assert legacy_container_name("echo", 2) == "aaestro-echo-2"
 
 
@@ -115,29 +119,30 @@ def test_a_token_of_another_deployment_is_a_different_token():
     assert issuer.issue(DEP_A, "echo") == issuer.issue(DEP_A, "echo")
 
 
-# --- 이름 길이 ----------------------------------------------------------------
+# --- 이름 표 (#889) -------------------------------------------------------------
 
 
-def test_a_container_name_of_63_characters_passes_and_64_is_refused():
-    fits = "a" * 36  # aaestro- (8) + dep id (16) + - + 이름 + -0 = 27 + 이름
-    _check_name_lengths([manifest(fits)])
+@pytest.mark.parametrize("name", ["a", "a" * 63])
+async def test_container_name_is_28_characters_whatever_the_agent_name(name):
+    agents = launcher()
+    port = agents.ports.allocate(DEP_A, name)
 
-    with pytest.raises(AaestroError) as excinfo:
-        _check_name_lengths([manifest(fits + "a")])
+    launched = await agents.start(manifest(name), deployment=DEP_A, a2a_port=port)
 
-    assert excinfo.value.code == ErrorCode.VAL_002
-    assert excinfo.value.details == {"kind": "name_length", "limit": 63}
-
-
-def _sidecar(server: str) -> list[dict]:
-    return [{"name": server, "transport": "streamable-http", "sidecar": {"image": "mcp/x:1.0.0"}}]
+    recorded = agents.names.find(NameKind.AGENT, DEP_A, name, "0")
+    assert recorded == container_name(DEP_A, name, 0)
+    assert len(recorded) == 28
+    client = agents.engine.client
+    assert client.find(recorded) == launched.handle.container_id
 
 
-def test_a_sidecar_name_of_64_characters_is_refused():
-    agent = "a" * 20  # 컨테이너 이름은 47 — 사이드카가 31 + 20 + 서버 이름
-    _check_name_lengths([manifest(agent, servers=_sidecar("s" * 12))])
+async def test_a_restarted_replica_keeps_its_recorded_name():
+    agents = launcher()
+    # 재부착이 옛 이름을 적은 자리 — 다시 세워도 그 이름이다
+    agents.names.ensure(NameKind.AGENT, DEP_A, "echo", "0", name="aaestro-former-name")
+    await start(agents, DEP_A)
+    await agents.stop("echo", deployment=DEP_A)
 
-    with pytest.raises(AaestroError) as excinfo:
-        _check_name_lengths([manifest(agent, servers=_sidecar("s" * 13))])
+    again = await start(agents, DEP_A)
 
-    assert excinfo.value.details == {"kind": "name_length", "limit": 63}
+    assert agents.engine.client.find("aaestro-former-name") == again.handle.container_id

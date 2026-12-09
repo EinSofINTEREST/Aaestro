@@ -481,8 +481,8 @@ class DockerClient(Protocol):
     def find(self, name: str) -> str | None:
         """이름으로 컨테이너 id 를 찾는다 — 없으면 None.
 
-        컨테이너 이름은 결정적(`aaestro-{agent}-{replica}`)이라 재시작을 넘겨
-        같은 자리를 가리킨다. id 는 재시작마다 바뀐다 (#243 reattach).
+        컨테이너 이름은 배포 저장소의 표가 정해 (#889) 재시작을 넘겨 같은 자리를 가리킨다.
+        id 는 재시작마다 바뀐다 (#243 reattach).
         """
         ...
 
