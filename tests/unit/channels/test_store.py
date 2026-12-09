@@ -164,3 +164,18 @@ async def test_record_corrupt_file_raises_stor_003_without_text(tmp_path):
     assert caught.value.retryable is False
     assert caught.value.__cause__ is not None
     assert caught.value.details == {"path": str(path)}
+
+
+async def test_mark_done_drops_the_body_but_keeps_dedup(store, tmp_path):
+    await store.record("ops", message())
+    await store.mark_done("ops", "c1:1")
+
+    conn = sqlite3.connect(tmp_path / "channels.db")
+    try:
+        (text,) = conn.execute(
+            "SELECT text FROM inbox WHERE channel = 'ops' AND delivery_key = 'c1:1'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert text == ""
+    assert await store.record("ops", message()) is False

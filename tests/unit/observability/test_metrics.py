@@ -184,6 +184,10 @@ def test_metric_contract_snapshot():
         "aaestro_access_registry_rejections_total": {"kind": "counter", "labels": ["component"]},
         "aaestro_access_cache_invalidations_total": {"kind": "counter", "labels": ["component"]},
         "aaestro_egress_key_cooldown": {"kind": "gauge", "labels": ["provider"]},
+        "aaestro_channel_messages_total": {
+            "kind": "counter",
+            "labels": ["platform", "direction", "status"],
+        },
     }
 
 

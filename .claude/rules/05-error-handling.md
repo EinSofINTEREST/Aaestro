@@ -268,6 +268,9 @@ ACC_002: 권한 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 
 ACC_003: 부여 거절 — 확장 상한 초과, 권한 에이전트의 자기 부여·자기 상한 변경, 작업 에이전트의
          부여 API 호출 (category: forbidden, HTTP 403)
 
+CHAN_001: 채널 허용 목록 (`spec.users.allow`) 밖 사용자의 메시지 — 응답 없이 기록만 한다 (category: forbidden).
+          던지지 않는다 — 채널 게이트웨이의 WARN 로그 `error_code` 로만 남는다 (#366)
+
 INTERNAL_001: 예상치 못한 내부 오류 — 최상위 boundary 가 변환
 ```
 
@@ -466,6 +469,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `agentd/` | `agent`, `task_id` (+모델 호출은 `model`, `input_tokens`, `output_tokens`) |
 | `decision/` | `agent`, `task_id`, `decision_use`, `question` (+판정 로그는 `band`, `probability`, `duration_ms` / 게이트 차단은 `tool`) |
 | `modules/` | `module_ref` |
+| `channels/` | `channel`, `platform` (+메시지 로그는 `chat`, `platform_user`) |
 | `access/`, `egress/` | `agent`, `resource`, `target` (+판정 로그는 `decision`, `decision_source` / 부여 로그는 `grant_id`, `decided_by`) |
 
 ### Log Context Binding
@@ -586,6 +590,10 @@ aaestro_access_cache_invalidations_total{component}
 # Egress credential pool (03 Egress, #360)
 aaestro_egress_key_cooldown{provider}                       # Gauge — 429 를 받아 쿨다운 중인 provider 키 수. provider: 모델 provider 이름 |
                                                             #   결정 provider 는 decision:<name> (두 이름 공간이 겹칠 수 있다). 스크레이프 때 계산한다
+
+# Channel gateway (#366)
+aaestro_channel_messages_total{platform, direction, status}  # direction: inbound|outbound, status: completed|denied|failed —
+                                                            #   denied 는 허용 목록 밖 사용자 (CHAN_001) · 맞는 바인딩 없음. 조합 전부를 기동 때 0 으로 먼저 노출한다
 ```
 
 ### Health Checks

@@ -80,7 +80,8 @@ def _sqlite_guard(message: str, channel: str) -> Iterator[None]:
 class ChannelStore:
     """SQLite store for one gateway process (all its channels).
 
-    채널 게이트웨이 프로세스 하나의 저장소. 본문이 담기므로 파일은 0600 으로 만든다.
+    채널 게이트웨이 프로세스 하나의 저장소. 처리 중인 본문이 담기므로 파일은 0600 으로
+    만든다 — 본문은 ``mark_done`` 이 지운다.
     쿼리는 ``asyncio.to_thread`` 로 이벤트 루프 밖에서 돌고, 연결 생성과 모든 쿼리는 ``_lock``
     으로 직렬화한다 (연결 하나를 여러 스레드가 쓰므로).
 
@@ -195,12 +196,17 @@ class ChannelStore:
         ]
 
     async def mark_done(self, channel: str, delivery_key: str) -> None:
-        """Mark a recorded message as handled. 기록된 메시지를 처리 완료로 표시한다."""
+        """Mark a recorded message as handled and drop its body.
+
+        기록된 메시지를 처리 완료로 표시하고 본문을 지운다 — 복구는 pending 만 읽으므로
+        done 의 본문은 쓸 데가 없고 (허용 목록 밖 사용자의 것 포함) 남기면 개인정보만 쌓인다.
+        키는 재전달 중복 제거에 남긴다.
+        """
         await self._run(
             "inbound message could not be marked done",
             channel,
             lambda conn: conn.execute(
-                "UPDATE inbox SET status = ? WHERE channel = ? AND delivery_key = ?",
+                "UPDATE inbox SET status = ?, text = '' WHERE channel = ? AND delivery_key = ?",
                 (DONE, channel, delivery_key),
             ),
         )
