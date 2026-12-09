@@ -936,3 +936,39 @@ def test_a_declared_system_template_passes():
     report = system_report({"system": {"file": "y.j2"}, "solo": {"file": "s.j2"}})
 
     assert "system_template" not in report.checks()
+
+
+def _marked_source(**details):
+    """키 목록을 읽을 때 표지가 붙은 원천 에러를 내는 대역."""
+
+    class Marked:
+        def keys(self, scope, owner):
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_002,
+                message="secret source cannot be read",
+                details=details,
+            )
+
+    return Marked()
+
+
+@pytest.mark.parametrize("marker", [{"cause": "PermissionError"}, {"untrusted_owner": True}])
+def test_marked_source_error_is_a_finding_without_lenient(marker):
+    manifests = {"planner": agent("planner", runtime={"env_allowlist": ["LOCAL_KEY"]})}
+
+    report = run([], manifests=manifests, secrets=_marked_source(**marker))
+
+    assert not report.ok
+    assert "env_allowlist" in report.checks()
+    assert report.warnings == ()
+
+
+@pytest.mark.parametrize("marker", [{"cause": "PermissionError"}, {"untrusted_owner": True}])
+def test_marked_source_error_is_a_warning_with_lenient(marker):
+    manifests = {"planner": agent("planner", runtime={"env_allowlist": ["LOCAL_KEY"]})}
+
+    report = run([], manifests=manifests, secrets=_marked_source(**marker), secrets_lenient=True)
+
+    assert report.ok
+    assert [w.check for w in report.warnings] == ["env_allowlist"]

@@ -167,6 +167,9 @@ class Author:
             `spec.decision` 을 선언한 에이전트가 검증에서 거절된다 — 설정에 없는 provider 다.
         secrets: The secret source launches read (#893) — 기동과 같은 원천 · 계획을 본다.
             None 이면 group · global 목록만 본다 (원천 없는 사전 검증).
+        secrets_lenient: Skip the env_allowlist check with a warning when the source cannot be
+            read at OS level (CLI 전용, 서버 배포 검증은 쓰지 않는다). 소유자 판정은
+            원천이 표지를 떼면 실패로 남는다.
     """
 
     catalog: Catalog
@@ -179,6 +182,7 @@ class Author:
     host_memory_bytes: int | None = None
     decision_providers: Mapping[str, frozenset[str]] = field(default_factory=dict)
     secrets: SecretSource | None = None
+    secrets_lenient: bool = False
 
     # --- 검증 ----------------------------------------------------------------
 
@@ -229,6 +233,7 @@ class Author:
             decisionsets=decisionsets,
             decision_providers=self.decision_providers,
             secrets=self.secrets,
+            secrets_lenient=self.secrets_lenient,
             a2a_port_range=self.a2a_port_range,
             providers=self.providers,
             state_artifacts=self.state_artifacts,
