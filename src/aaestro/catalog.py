@@ -18,6 +18,7 @@ from typing import Any, NoReturn, cast
 
 from pydantic import BaseModel, ValidationError
 
+from aaestro.core.channel import ChannelManifest
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -478,6 +479,28 @@ class Catalog:
             self._parsed.pop((path, GroupManifest, name), None)
             raise not_found("group", name)
         return self._cached(path, GroupManifest, lambda g: g.metadata.name, located=name)
+
+    # --- channels --------------------------------------------------------------
+
+    def channels(self) -> Listing[ChannelManifest]:
+        root = self.roots.channels
+        return _collect(
+            root.glob("*.yaml") if root is not None else (),
+            ChannelManifest,
+            lambda c: c.metadata.name,
+            located=lambda path: path.stem,
+            root=root,
+        )
+
+    def channel(self, name: str) -> ChannelManifest:
+        root = self.roots.channels
+        if root is None:
+            raise not_found("channel", name)
+        path = contained(root, "channel", name, f"{name}.yaml")
+        if not path.is_file():
+            self._parsed.pop((path, ChannelManifest, name), None)
+            raise not_found("channel", name)
+        return self._cached(path, ChannelManifest, lambda c: c.metadata.name, located=name)
 
     # --- modules ---------------------------------------------------------------
 

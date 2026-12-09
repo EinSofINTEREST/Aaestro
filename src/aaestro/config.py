@@ -518,6 +518,7 @@ class RegistryRoots(BaseModel):
     agents: str = "./agents"
     graphs: str = "./graphs"
     groups: str = "./groups"
+    channels: str = "./channels"
 
 
 class RegistryConfig(BaseModel):
