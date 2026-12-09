@@ -24,6 +24,7 @@ framework built on LangGraph.
 | [runbooks/incident-response.md](runbooks/incident-response.md) | Alerts, first response, escalation |
 | [runbooks/recovery.md](runbooks/recovery.md) | Restoring runs, reindexing memory, backups |
 | [runbooks/access-control.md](runbooks/access-control.md) | Emergency revocation and registry outages |
+| [runbooks/secrets.md](runbooks/secrets.md) | Rotating a secret, moving off the legacy env source, file permissions |
 
 ## Commands
 
