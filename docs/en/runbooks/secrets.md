@@ -41,8 +41,8 @@ The `files` layout, one file per key (the key is an env name):
   (`echo <value> > KEY` also works).
 - `dir` must be outside the repository (`CFG_001` at startup otherwise).
 - The source is read at every resolution — there is no cache.
-- Deploy validation and `aaestro validate` check the key names and the file metadata (a regular
-  file, not group/other writable, owner). They do not read the **content**: the size limit, NUL and
+- Deploy validation and `aaestro validate` check the key names and, for the planned keys only, the file metadata (a regular
+  file, not group/other writable, owner); files outside the plan are not looked at. They do not read the **content**: the size limit, NUL and
   UTF-8 problems first show up when a container is started, as `CFG_002`.
 
 ## Rotating a secret

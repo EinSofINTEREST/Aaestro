@@ -680,7 +680,7 @@ warning. Links are followed only while they stay inside `dir`. Values are read a
 cache). Group and global keys are offered only if the group's (or `groups/global.yaml`) `secrets` list names
 them, and, in a deployment that uses the egress proxy, keys the proxy terminates are removed first. Deploy validation and startup use the same
 plan, so which scope a key resolves from, and a key that is missing, agree between them. Validation checks
-key names and file metadata (regular file, not group/other writable, owner) but does not read the content;
+key names and, for the planned keys only, the file metadata (regular file, not group/other writable, owner) but does not read the content and does not look at files outside the plan;
 the size limit, NUL and UTF-8 are checked when the value is read at startup and fail there. A failure is
 `CFG_002` naming the position in `env_allowlist`, never the key or value. Rotating means replacing the file and redeploying — a running
 container's env does not change, though a restart after the control plane restarted re-reads the source (a

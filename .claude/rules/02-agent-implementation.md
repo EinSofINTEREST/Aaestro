@@ -346,7 +346,7 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
               → (기동 시) secret_env 가 원천에서 값을 읽어 docker env 주입 → 컨테이너
 ```
 
-- **프록시가 종단하는 서비스의 자격증명은 env 로 넣지 않는다**: 모델 API 키(`ANTHROPIC_API_KEY`,
+- **egress proxy 를 쓰는 배포에서는 프록시가 종단하는 서비스의 자격증명을 env 로 넣지 않는다** (`runtime/scope.py` `proxy_terminated` — 프록시가 없으면 그 키도 allowlist 에서 원천으로 해석해 env 로 들어간다): 모델 API 키(`ANTHROPIC_API_KEY`,
   `OPENAI_COMPAT_API_KEY` — 그 자리에는 에이전트 신원이 들어간다), 결정 모델 API 키,
   원격 MCP 서버 자격증명은 egress proxy 가 요청에 주입한다. 에이전트 컨테이너는 그 값을 갖지 않으므로
   회수가 재배포 없이 반영된다
@@ -360,7 +360,7 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   머무를 때만 따라간다. 해석할 때마다 읽는다 (캐시 없음)
 - **해석 계획은 하나다** (`runtime/scope.py` `plan_secrets`, #893): 배포 검증 (`deploy.py`) 과 기동 (`deployments.py`
   `_env_for`) 이 같은 계획을 쓴다 — 키 해석 (어느 스코프에서 찾는지 · 없는 키) 은 검증과 기동이 일치한다. 값 내용 (크기 · NUL · UTF-8) 은 검증이 읽지
-  않고 (키 이름과 파일 메타데이터만 본다) 기동 때 읽으므로 거기서 `CFG_002` 로 실패할 수 있다. 프록시를 쓰는 배포에서는 프록시가 종단하는 키를 해석 전에 빼고,
+  않고 (키 이름과, 계획된 키의 파일 메타데이터만 본다 — 계획에 없는 파일은 보지 않는다) 기동 때 읽으므로 거기서 `CFG_002` 로 실패할 수 있다. 프록시를 쓰는 배포에서는 프록시가 종단하는 키를 해석 전에 빼고,
   원천은 키가 그 스코프를 볼 때만 묻는다. 실패 (`CFG_002`) 는 키 이름이 아니라 allowlist 위치를 싣는다
 - **회전**: 원천의 파일을 바꾸고 재배포한다 — 떠 있는 컨테이너의 env 는 바뀌지 않는다. control plane 재시작 뒤
   재부착 · 재시작 (`_restart_args_of`) 은 원천을 다시 읽으므로 그 사이 바뀐 값이 들어가고, 지워진 키는 그 배포를 lost 로 만든다.
