@@ -31,6 +31,7 @@ from aaestro.agentd.__main__ import load_manifest
 from aaestro.catalog import Catalog, parse_declaration
 from aaestro.config import AaestroConfig, load_config
 from aaestro.core import errors
+from aaestro.core.channel import ChannelManifest
 from aaestro.core.errors import (
     MAX_FIELD_LENGTH,
     MAX_LABEL_LENGTH,
@@ -536,6 +537,12 @@ def _site(label: str, model: type[BaseModel], document: dict[str, Any], root: Pa
             "catalog.graphs": catalog.graphs,
             "catalog.graph": lambda: catalog.graph(name),
             "parse_declaration": lambda: parse_declaration(path, GraphTopology),
+        }
+    elif model is ChannelManifest:
+        path = root / "channels" / f"{name}.yaml"
+        entries = {
+            "catalog.channels": catalog.channels,
+            "catalog.channel": lambda: catalog.channel(name),
         }
     elif model is AaestroConfig:
         path = root / "configs" / "dev.yaml"

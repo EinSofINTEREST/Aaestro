@@ -19,6 +19,7 @@ import yaml
 from pydantic import BaseModel
 
 from aaestro.config import AaestroConfig
+from aaestro.core.channel import ChannelManifest
 from aaestro.core.manifest import AgentManifest, GroupManifest
 from aaestro.core.topology import GraphTopology
 from tests.fixtures.declarations import KIND_MODELS, MARKER, REPO_ROOT, _declaration_documents
@@ -144,6 +145,32 @@ RICH_GROUP: dict[str, Any] = {
     },
 }
 
+RICH_CHANNEL: dict[str, Any] = {
+    "apiVersion": "aaestro/v1",
+    "kind": "Channel",
+    "metadata": {"name": "rich-channel", "version": "0.1.0", "description": "every optional field"},
+    "spec": {
+        "platform": "slack",
+        "secrets": {"app": "SLACK_APP_TOKEN", "bot": "SLACK_BOT_TOKEN"},
+        "users": {"allow": ["U001", "U002"]},
+        "bindings": [
+            {
+                "match": {"chat": "C001"},
+                "target": {"graph": "research-pipeline", "input_key": "query"},
+            },
+            {
+                "match": {"direct": True},
+                "target": {
+                    "agent": "researcher",
+                    "deployment": "dep-1",
+                    "input_key": "query",
+                    "reply_key": "content",
+                },
+            },
+        ],
+    },
+}
+
 RICH_GRAPH: dict[str, Any] = {
     "apiVersion": "aaestro/v1",
     "kind": "Graph",
@@ -259,6 +286,7 @@ RICH_CONFIG: dict[str, Any] = {
         "control_token": "operator-token-value",
         "access_store": "/var/lib/aaestro/access.db",
         "access_enforcer_token": "enforcer-token-value",
+        "channel_token": "channel-token-value",
         "access_agent_url": "http://control-plane:8090",
         "access_stewards": ["steward"],
         "max_concurrent_runs": 10,
@@ -306,6 +334,7 @@ RICH_DOCUMENTS: tuple[tuple[str, type[BaseModel], dict[str, Any]], ...] = (
     ("rich:agent", AgentManifest, RICH_AGENT),
     ("rich:group", GroupManifest, RICH_GROUP),
     ("rich:graph", GraphTopology, RICH_GRAPH),
+    ("rich:channel", ChannelManifest, RICH_CHANNEL),
     ("rich:config", AaestroConfig, RICH_CONFIG),
 )
 
