@@ -12,6 +12,7 @@ from structlog.testing import capture_logs
 from aaestro.channels.__main__ import build, serve
 from aaestro.channels.control_client import ControlClient
 from aaestro.channels.platforms.fake import FakeAdapter
+from aaestro.channels.platforms.telegram import TelegramAdapter
 from aaestro.channels.settings import channel_settings
 from aaestro.channels.store import ChannelStore
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -78,6 +79,15 @@ def test_channel_settings_reads_the_environment(tmp_path):
         ({"AAESTRO_CHANNEL_STORE": " "}, ["AAESTRO_CHANNEL_STORE"]),
         ({"AAESTRO_CHANNEL_TOKENS": "x"}, ["AAESTRO_CHANNEL_TOKENS"]),
         ({"AAESTRO_REGISTRY_ROOT_NOPE": "./x"}, ["AAESTRO_REGISTRY_ROOT_NOPE"]),
+        (
+            {"AAESTRO_CHANNEL_TELEGRAM_API_BASE": "fake-provider:8000"},
+            ["AAESTRO_CHANNEL_TELEGRAM_API_BASE"],
+        ),
+        ({"AAESTRO_CHANNEL_TELEGRAM_API_BASE": "http://"}, ["AAESTRO_CHANNEL_TELEGRAM_API_BASE"]),
+        (
+            {"AAESTRO_CHANNEL_TELEGRAM_API_BASE": "http://bot test:8000"},
+            ["AAESTRO_CHANNEL_TELEGRAM_API_BASE"],
+        ),
     ],
 )
 def test_channel_settings_bad_environment_is_cfg_001(tmp_path, change, keys):
@@ -100,6 +110,54 @@ def test_build_assembles_one_gateway_per_channel_with_resolved_secrets(tmp_path)
     assert len(gateways) == 1
     assert seen == [{"bot": BOT_SECRET}]
     assert isinstance(store, ChannelStore) and isinstance(control, ControlClient)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(None, None), (" ", None), (" http://bot.test:8000 ", "http://bot.test:8000")],
+)
+def test_channel_settings_telegram_api_base_is_optional(tmp_path, value, expected):
+    env = environ(tmp_path)
+    if value is not None:
+        env["AAESTRO_CHANNEL_TELEGRAM_API_BASE"] = value
+
+    assert channel_settings(env).telegram_api_base == expected
+
+
+async def test_build_passes_the_telegram_api_base_to_the_default_adapter(tmp_path):
+    env = environ(
+        repo(tmp_path, ("ops.yaml", CHANNEL_YAML)),
+        OPS_BOT_TOKEN=BOT_SECRET,
+        AAESTRO_CHANNEL_TELEGRAM_API_BASE="http://bot.test:8000",
+    )
+
+    gateways, store, control = build(channel_settings(env), env, metrics=Metrics())
+    adapter = gateways[0]._adapter
+    try:
+        assert isinstance(adapter, TelegramAdapter)
+        assert adapter._prefix.startswith("http://bot.test:8000/bot")
+    finally:
+        await adapter.close()
+        await control.aclose()
+        await store.close()
+
+
+async def test_build_leaves_an_injected_adapter_factory_alone_with_an_api_base(tmp_path):
+    env = environ(
+        repo(tmp_path, ("ops.yaml", CHANNEL_YAML)),
+        OPS_BOT_TOKEN=BOT_SECRET,
+        AAESTRO_CHANNEL_TELEGRAM_API_BASE="http://bot.test:8000",
+    )
+    seen: list[dict[str, str]] = []
+
+    gateways, store, control = build(
+        channel_settings(env), env, metrics=Metrics(), adapters=fake_adapters(seen)
+    )
+    await control.aclose()
+    await store.close()
+
+    assert len(gateways) == 1
+    assert seen == [{"bot": BOT_SECRET}]
 
 
 @pytest.mark.parametrize("value", [None, "  "])

@@ -1,0 +1,19 @@
+# e2e 채널 (#366) — 게이트웨이 컨테이너가 AAESTRO_REGISTRY_ROOT_CHANNELS 로 이 디렉토리를 읽는다.
+# 봇 토큰은 가짜 Telegram (fake-provider) 이 받는 테스트 값이고 env 키 이름만 여기 있다
+apiVersion: aaestro/v1
+kind: Channel
+metadata:
+  name: e2e-telegram
+  version: 0.1.0
+  description: e2e 채널 — 그룹 메시지는 run, 다이렉트 메시지는 researcher 호출
+spec:
+  platform: telegram
+  secrets:
+    bot: E2E_TELEGRAM_BOT_TOKEN
+  users:
+    allow: ["7001"]
+  bindings:
+    - match: {chat: "-1001"}
+      target: {graph: research-pipeline, input_key: query}
+    - match: {direct: true}
+      target: {agent: researcher, input_key: query, reply_key: content}

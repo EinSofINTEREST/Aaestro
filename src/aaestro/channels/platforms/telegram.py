@@ -199,9 +199,12 @@ def telegram_adapter(
     *,
     transport: httpx.AsyncBaseTransport | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
+    api_base: str = API_BASE,
 ) -> TelegramAdapter:
     """Adapter factory for ``ADAPTERS["telegram"]`` — takes ``secrets["bot"]``."""
-    return TelegramAdapter(secrets["bot"], channel=channel.name, transport=transport, sleep=sleep)
+    return TelegramAdapter(
+        secrets["bot"], channel=channel.name, transport=transport, api_base=api_base, sleep=sleep
+    )
 
 
 def _is_int(value: object) -> bool:

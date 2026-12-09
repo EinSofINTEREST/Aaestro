@@ -92,9 +92,51 @@ services:
     security_opt:
       - no-new-privileges:true
     pids_limit: 64
+    # 테스트가 가짜 Telegram 에 메시지를 넣고 보낸 회신을 읽는 창구 (tests/e2e/test_channels.py)
+    ports:
+      - "127.0.0.1:18086:8000"
     # read_only rootfs 에서도 파이썬이 임시 파일을 쓸 수 있어야 한다
     tmpfs:
       - /tmp:size=16m
+
+  # 채널 게이트웨이 (#366) — 플랫폼 토큰은 이 컨테이너만 갖는다. control plane 이 떠 있어야
+  # 의미가 있으므로 profile 뒤에 두고 test_channels.py 가 plane 을 띄운 뒤 직접 기동한다
+  channel-gateway:
+    profiles: [channels]
+    image: aaestro/channel-gateway:${IMAGE_TAG:-0.1.0}
+    build:
+      context: ../..
+      dockerfile: deployments/docker/channel-gateway.Dockerfile
+      args:
+        BASE_TAG: ${IMAGE_TAG:-0.1.0}
+    networks: [aaestro-e2e-net]
+    read_only: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    environment:
+      AAESTRO_CHANNEL_CONTROL_URL: http://host.docker.internal:18702
+      # control token 과 다른 채널 범위 토큰 — 세 라우트 밖은 401 (plane 설정 channel_token)
+      AAESTRO_CHANNEL_TOKEN: e2e-channel-token
+      AAESTRO_CHANNEL_TELEGRAM_API_BASE: http://fake-provider:8000
+      AAESTRO_REGISTRY_ROOT_CHANNELS: tests/e2e/channels
+      # 가짜 봇 토큰 — 다른 컨테이너 env 에 없는지 테스트가 이 값으로 찾는다
+      E2E_TELEGRAM_BOT_TOKEN: "424242:E2E-CHANNEL-MARKER"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "127.0.0.1:19705:9090"
+    volumes:
+      - ../..:/repo:ro
+      # 받은 메시지 기록 — 재시작을 넘겨야 재전달 중복 제거가 성립한다
+      - channel-data:/var/lib/aaestro
+    tmpfs:
+      - /tmp:size=16m
+    depends_on:
+      fake-provider:
+        condition: service_healthy
 
   agent-echo:
     <<: *agent-defaults
@@ -192,6 +234,7 @@ services:
 
 volumes:
   memory-data:
+  channel-data:
   # checkpoint 는 **재시작을 넘겨 살아남아야** 검증이 성립한다.
   # 기본은 호스트의 /data 아래 — 경로가 없는 환경(CI)은 AAESTRO_E2E_DATA 로
   # 옮긴다. bind 대상이 없으면 compose 가 기동 자체를 거부하기 때문이다

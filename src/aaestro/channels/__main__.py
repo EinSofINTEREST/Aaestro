@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import os
 import signal
 from pathlib import Path
@@ -18,6 +19,7 @@ from aaestro.catalog import Catalog
 from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import Gateway
 from aaestro.channels.platforms import ADAPTERS, AdapterFactory
+from aaestro.channels.platforms.telegram import telegram_adapter
 from aaestro.channels.settings import ChannelSettings, channel_settings, config_error
 from aaestro.channels.store import ChannelStore
 from aaestro.config import RegistryRoots
@@ -70,6 +72,12 @@ def build(
         )
     if not listing.items:
         raise config_error("no channel is declared", [])
+    # 기본 생성 함수에만 씌운다 — 주입된 다른 생성 함수는 api_base 를 받는다는 보장이 없다
+    if settings.telegram_api_base is not None and adapters.get("telegram") is telegram_adapter:
+        adapters = {
+            **adapters,
+            "telegram": functools.partial(telegram_adapter, api_base=settings.telegram_api_base),
+        }
     planned: list[tuple[str, AdapterFactory, dict[str, str]]] = []
     for name, channel in sorted(listing.items.items()):
         keys = {"bot": channel.spec.secrets.bot, "app": channel.spec.secrets.app}
