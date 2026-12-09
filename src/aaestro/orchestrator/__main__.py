@@ -267,6 +267,11 @@ def _deployment_manager(
         memory_url=os.environ.get(MEMORY_URL_ENV),
         memory_tokens=memory_tokens,
         ready_timeout_s=orchestrator.deployment_ready_timeout_s,
+        state_artifact_root=(
+            None
+            if orchestrator.state_artifact_root is None
+            else Path(orchestrator.state_artifact_root)
+        ),
     )
 
 

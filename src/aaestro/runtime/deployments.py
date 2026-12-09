@@ -33,6 +33,7 @@ import structlog
 
 from aaestro.access.client import ACCESS_URL_ENV
 from aaestro.access.model import ACCESS_CREDENTIAL_ENV
+from aaestro.artifacts.delivery import DELIVERED_DIR_MODE, delivered_root
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import MANIFEST_ENV, agent_name
 from aaestro.core.sqlite import sqlite_transient
@@ -83,6 +84,10 @@ PROXY_PROVIDERS_PATH = "/v1/providers"
 """프록시가 실제로 중계하는 provider 목록 — ``egress/providers.py`` ``PROVIDERS_PATH`` 와 같다.
 
 runtime 은 egress 패키지 (FastAPI 앱) 를 import 하지 않는다 — 경로 문자열만 공유한다."""
+DELIVERED_MOUNT_PATH: Final = f"{ARTIFACT_ROOT_PATH}/delivered"
+"""오케스트레이터가 전달한 원문의 컨테이너 안 위치.
+
+agentd 가 ``AAESTRO_ARTIFACT_ROOT/delivered`` 로 읽는다."""
 PROXY_QUERY_TIMEOUT_S = 5.0
 """배포 전 프록시 provider 조회의 **총** 마감 — 목록 하나라 길 이유가 없다."""
 PROXY_ANSWER_MAX_BYTES = 64 * 1024
@@ -689,6 +694,11 @@ class DeploymentManager:
     sidecar_proxy: ProxyAttachment | None = None
     """사이드카 네트워크에 붙일 프록시 컨테이너 (#304) — 프록시를 켠 배포에서 사이드카를 쓰려면
     필요하다. 에이전트가 사이드카에 직접 닿지 않고 프록시의 도구 판정을 거치게 한다."""
+    state_artifact_root: Path | None = None
+    """오케스트레이터 원문 저장소 (``orchestrator.state_artifact_root``, #372).
+
+    있으면 그 아래 (배포, 에이전트) 의 전달 원문 디렉토리를 컨테이너 ``/artifacts/delivered`` 에
+    읽기 전용으로 건다."""
     ready_timeout_s: float = DEFAULT_READY_TIMEOUT_S
     ready_poll_s: float = DEFAULT_READY_POLL_S
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -1753,7 +1763,7 @@ class DeploymentManager:
                     env[A2A_PEERS_ENV] = ",".join(peers)
                 provisions[manifest.name] = Provision(
                     env=env,
-                    mounts=self._mounts(manifest.name),
+                    mounts=self._mounts(manifest.name, deployment_id),
                     a2a_port=assigned.get(manifest.name),
                     image=self._baked_image(manifest),
                 )
@@ -1975,11 +1985,12 @@ class DeploymentManager:
             for m in manifests
         }
 
-    def _mounts(self, agent: str) -> tuple[Mapping[str, Any], ...]:
+    def _mounts(self, agent: str, deployment_id: str) -> tuple[Mapping[str, Any], ...]:
         """base 이미지에 선언을 들여보낸다 — 선언 디렉토리와 모듈 루트들, 전부 읽기 전용.
 
         전부 **디렉토리** 마운트다 (#275). 없는 모듈 루트는 걸지 않는다: Docker 는 없는
-        호스트 경로를 root 소유 디렉토리로 만들어 버린다.
+        호스트 경로를 root 소유 디렉토리로 만들어 버린다. 같은 이유로 전달 원문 디렉토리는
+        걸기 전에 만든다 (#372).
         """
         roots = self.catalog.roots
         mounts: list[Mapping[str, Any]] = [
@@ -2000,6 +2011,12 @@ class DeploymentManager:
                         "read_only": True,
                     }
                 )
+        if self.state_artifact_root is not None:
+            delivered = _open_delivered(self.state_artifact_root, deployment_id, agent=agent)
+            # 레플리카는 같은 디렉토리를 본다 — 쓰는 쪽은 오케스트레이터뿐이다
+            mounts.append(
+                {"name": str(delivered), "mount_path": DELIVERED_MOUNT_PATH, "read_only": True}
+            )
         return tuple(mounts)
 
     def _env_for(
@@ -2164,6 +2181,44 @@ def _relaunched(agent: DeployedAgent, launched: LaunchedAgent) -> DeployedAgent:
         control_port=launched.handle.control_port,
         a2a_port=launched.a2a_port,
     )
+
+
+def _open_delivered(root: Path, deployment_id: str, *, agent: str) -> Path:
+    """전달 원문 디렉토리를 만들고 원문 저장소 루트 아래 단계를 0755 로 연다 — umask 와 무관하게.
+
+    컨테이너는 uid 1000 으로 읽는다 — umask 077 의 0700 이면 마운트는 되지만 읽히지 않는다.
+    저장소 루트 자체는 건드리지 않는다 (바인드 마운트는 출처의 상위 권한을 보지 않는다).
+    루트 아래 단계가 심볼릭 링크면 거절한다 — chmod · 바인드가 링크 대상 (state 원문 · 다른
+    에이전트의 원문) 에 걸려 격리가 깨진다.
+    """
+    try:
+        # 절대 경로여야 한다 — 상대 경로는 Docker 가 이름 있는 볼륨으로 읽는다
+        state_root = root.resolve()
+        path = delivered_root(state_root, deployment_id, agent)
+        levels = [p for p in (path, *path.parents) if state_root in p.parents]
+        if any(p.is_symlink() for p in levels):
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_001,
+                message="delivered artifact directory is a symbolic link",
+                agent=agent,
+                details={"error": "symlink"},
+            )
+        path.mkdir(parents=True, exist_ok=True)
+        for part in (path, *path.parents):
+            if part == state_root:
+                break
+            part.chmod(DELIVERED_DIR_MODE)
+    # resolve() 는 링크 순환에서 OSError 가 아니라 RuntimeError 를 던진다
+    except (OSError, RuntimeError) as err:
+        raise AaestroError(
+            category=ErrorCategory.RUNTIME,
+            code=ErrorCode.RT_001,
+            message="delivered artifact directory could not be prepared",
+            agent=agent,
+            details={"error": type(err).__name__},
+        ) from err
+    return path
 
 
 @dataclass(frozen=True)

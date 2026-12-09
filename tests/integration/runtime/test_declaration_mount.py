@@ -69,7 +69,7 @@ def container(workspace: Path, base_image: str) -> Iterator[str]:
         store=InMemoryDeploymentStore(),
     )
     flags: list[str] = []
-    for mount in manager._mounts("claude-code"):  # noqa: SLF001 — 배포의 실제 마운트 계산
+    for mount in manager._mounts("claude-code", "dep-mount"):  # noqa: SLF001 — 실제 마운트 계산
         flags += ["--mount", f"type=bind,src={mount['name']},dst={mount['mount_path']},readonly"]
     name = f"aaestro-mount-{uuid.uuid4().hex[:8]}"
     docker(
