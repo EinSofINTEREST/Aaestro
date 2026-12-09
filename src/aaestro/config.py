@@ -340,6 +340,9 @@ class OrchestratorConfig(BaseModel):
     access_enforcer_token: str | None = Field(default=None, min_length=1)
     """강제 지점(Memory Service, 이그레스 프록시, A2A 서버)이 판정 라우트에 내미는 토큰. control
     plane 토큰과 **달라야** 한다 — 같으면 강제 지점이 운영자 권한을 덤으로 갖는다."""
+    channel_token: str | None = Field(default=None, min_length=1)
+    """채널 게이트웨이가 내미는 범위 토큰 (#366) — run 제출 · 배포 목록 · direct invoke 셋만 닿는다.
+    운영자 · 강제 지점 토큰과 **달라야** 한다 — 같으면 범위가 사라진다."""
     access_agent_url: str | None = Field(default=None, min_length=1)
     """에이전트 컨테이너에서 닿는 control plane 주소 — A2A 호출자가 표를 받고 피호출자가 확인하는 곳
     (#281). 레지스트리를 켜면 필수다: 없으면 에이전트가 공유 서명 키로 되돌아가야 하는데, 그 키는
@@ -431,6 +434,19 @@ class OrchestratorConfig(BaseModel):
         ):
             raise ValueError(
                 "orchestrator.access_enforcer_token must differ from orchestrator.control_token"
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _channel_token_is_its_own(self) -> OrchestratorConfig:
+        """채널 토큰이 다른 토큰과 같으면 게이트웨이가 그 청중의 권한을 덤으로 갖는다."""
+        if self.channel_token is not None and self.channel_token in (
+            self.control_token,
+            self.access_enforcer_token,
+        ):
+            raise ValueError(
+                "orchestrator.channel_token must differ from orchestrator.control_token "
+                "and orchestrator.access_enforcer_token"
             )
         return self
 
