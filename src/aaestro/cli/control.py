@@ -238,6 +238,7 @@ class ControlClient:
         *,
         state_patch: dict[str, Any] | None = None,
         new_run_id: str | None = None,
+        iteration: int | None = None,
         inherit_run_memory: bool = False,
     ) -> dict[str, Any]:
         """checkpoint 에서 state 를 고쳐 새 run 으로 돌린다 (#365). 즉시 돌아온다."""
@@ -248,6 +249,7 @@ class ControlClient:
                 "checkpoint": checkpoint,
                 "state_patch": state_patch or {},
                 "run_id": new_run_id,
+                "iteration": iteration,
                 "inherit_run_memory": inherit_run_memory,
             },
         )

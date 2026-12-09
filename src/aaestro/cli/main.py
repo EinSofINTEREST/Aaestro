@@ -896,6 +896,7 @@ def cmd_run_fork(args: argparse.Namespace) -> int:
             args.checkpoint,
             state_patch=args.patch,
             new_run_id=args.new_run_id,
+            iteration=args.iteration,
             inherit_run_memory=args.inherit_run_memory,
         )
     except AaestroError as err:
@@ -1268,7 +1269,7 @@ def build_parser() -> argparse.ArgumentParser:
             command.add_argument(
                 "--by", default=None, help="who issues it, for the audit trail (default: operator)"
             )
-        if name == "run-checkpoints":
+        if name in ("run-checkpoints", "run-fork"):
             command.add_argument(
                 "--iteration",
                 type=int,

@@ -359,18 +359,10 @@ class RunSubmitter:
             AaestroError: VALIDATION/``VAL_002`` if ``only`` is given for a mission run.
                 STORAGE/``STOR_002`` if the checkpointer cannot be read.
         """
-        service = topology.spec.mode is GraphMode.SERVICE
-        if only is not None and not service:
-            raise _patch_error("only service runs have iterations", run_id=run_id)
         graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
         found: list[tuple[StateSnapshot, int | None]] = []
         with _reading_checkpoints(topology, run_id):
-            if only is not None:
-                threads: list[tuple[str, int | None]] = [(iteration_thread(run_id, only), only)]
-            else:
-                threads = await _run_threads(graph, topology, run_id, iteration)
-                threads = threads[:RECENT_CHECKPOINT_ITERATIONS] if service else threads
-            for thread, at in threads:
+            for thread, at in await _searched_threads(graph, topology, run_id, iteration, only):
                 found.extend(
                     [
                         (snapshot, at)
@@ -388,28 +380,32 @@ class RunSubmitter:
         state_patch: Mapping[str, Any],
         *,
         iteration: int = 0,
+        only: int | None = None,
     ) -> ForkPoint:
         """Check that a run can be forked at a checkpoint with a state patch.
 
         fork 를 받을 수 있는지 기록을 만들기 전에 확인합니다 — 원본 thread 는 읽기만 합니다.
-        service run 은 checkpoint id 를 찾아 최신 iteration 부터 모든 iteration thread 를 봅니다.
+        service run 은 checkpoint id 를 ``only`` 의 iteration thread 에서, 없으면 목록과 같은 최근
+        ``RECENT_CHECKPOINT_ITERATIONS`` 개 iteration 에서 최신부터 찾습니다 — 목록에 보이는 것은
+        힌트 없이 fork 됩니다.
 
         Args:
             iteration: 기록의 iteration — service thread 를 찾기 시작하는 곳.
+            only: 이 service iteration 에서만 찾는다.
 
         Returns:
             Where to fork, with the patch as the state schema converted it.
 
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if the run has no such checkpoint (다른 run 의
-                id 포함). VALIDATION/``VAL_002`` if the checkpoint has no node left to run or the
-                patch does not fit the state schema — 값은 싣지 않습니다. GRAPH/``GRAPH_003`` if
-                a service iteration's retry input no longer fits the schema. STORAGE/``STOR_002``
-                if the checkpointer cannot be read.
+                id 포함 — 찾는 범위 밖도). VALIDATION/``VAL_002`` if the checkpoint has no node left
+                to run, the patch does not fit the state schema, a service iteration's retry input
+                no longer fits it, or ``only`` is given for a mission run — 값은 싣지 않습니다.
+                STORAGE/``STOR_002`` if the checkpointer cannot be read.
         """
         graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
         with _reading_checkpoints(topology, run_id):
-            for thread, at in await _run_threads(graph, topology, run_id, iteration):
+            for thread, at in await _searched_threads(graph, topology, run_id, iteration, only):
                 snapshot = await graph.aget_state(_checkpoint_config(thread, checkpoint_id))
                 if snapshot.created_at is None:
                     continue
@@ -425,7 +421,7 @@ class RunSubmitter:
                     **patch,
                 }
                 # 기록을 만들기 전에 거른다 — 띄우는 자리 (start_service) 에서 터지면 기록이 남는다
-                self._reject_invalid_state(topology, retry)
+                _check_retry(topology, retry)
                 start = None if started is None else started.config["configurable"]["checkpoint_id"]
                 return ForkPoint(thread, checkpoint_id, at, patch, retry, start)
         raise AaestroError(
@@ -1078,6 +1074,22 @@ async def _run_threads(
     return [(iteration_thread(run_id, at), at) for at in range(last - 1, -1, -1)]
 
 
+async def _searched_threads(
+    graph: Any, topology: GraphTopology, run_id: str, iteration: int, only: int | None
+) -> list[tuple[str, int | None]]:
+    """목록 · fork 가 보는 thread — service 는 ``only`` 하나, 없으면 최근 iteration 몇 개.
+
+    목록과 fork 가 같은 범위를 봐야 목록에 보이는 checkpoint 가 fork 된다.
+    """
+    service = topology.spec.mode is GraphMode.SERVICE
+    if only is not None and not service:
+        raise _patch_error("only service runs have iterations", run_id=run_id)
+    if only is not None:
+        return [(iteration_thread(run_id, only), only)]
+    threads = await _run_threads(graph, topology, run_id, iteration)
+    return threads[:RECENT_CHECKPOINT_ITERATIONS] if service else threads
+
+
 def _is_boundary(snapshot: StateSnapshot, topology: GraphTopology) -> bool:
     """다음에 실행할 그래프 노드가 있는 checkpoint 인가 — LangGraph 내부 노드는 노드가 아니다."""
     nodes = {node.id for node in topology.spec.nodes}
@@ -1122,6 +1134,24 @@ def _check_patch(
         ) from err
     # 검증한 값을 쓴다 — 받은 값 ("no") 을 쓰면 스키마가 변환한 값 (False) 과 달라진다
     return {key: validated[key] for key in state_patch}
+
+
+def _check_retry(topology: GraphTopology, retry: Mapping[str, Any]) -> None:
+    """service iteration 의 재시도 입력 (원본 입력 + patch) 이 스키마를 지키는지 — 아니면 VAL_002.
+
+    원본 입력은 그때의 스키마로 들어온 값이라 스키마가 바뀌었으면 어긋날 수 있다. 운영자가 고른
+    fork 의 거절이라 그래프 계약 위반 (GRAPH_003, 500) 이 아니라 요청 검증으로 답한다.
+    """
+    schema = resolve_graph_state(topology.spec.state, graph=topology.metadata.name)
+    try:
+        validate_state(schema, dict(retry))
+    except AaestroError as err:
+        if err.code != ErrorCode.GRAPH_003:
+            raise
+        raise _patch_error(
+            "the forked iteration's input does not satisfy the graph schema",
+            errors=err.details.get("errors", []),
+        ) from err
 
 
 async def _copy_checkpoint(

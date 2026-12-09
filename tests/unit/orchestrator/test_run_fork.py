@@ -596,6 +596,20 @@ async def test_an_iteration_query_on_a_mission_or_malformed_is_400(served_runs, 
     assert response.json()["error"]["code"] == ErrorCode.VAL_002
 
 
+async def test_an_iteration_hint_on_a_mission_fork_is_400(served_runs):
+    runs, _, api = served_runs
+    checkpoint = await checkpoint_before(runs, "researcher")
+
+    for iteration in (0, -1):
+        response = await api.post(
+            "/v1/runs/src/fork",
+            json={"checkpoint": checkpoint, "iteration": iteration, "run_id": "fork-1"},
+        )
+        assert response.status_code == 400
+        assert response.json()["error"]["code"] == ErrorCode.VAL_002
+    assert runs.store.get("fork-1") is None
+
+
 async def test_inheriting_run_memory_is_501(served_runs):
     runs, _, api = served_runs
     checkpoint = await checkpoint_before(runs, "researcher")

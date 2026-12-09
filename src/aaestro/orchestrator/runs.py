@@ -276,6 +276,7 @@ class RunService:
         state_patch: Mapping[str, Any],
         *,
         new_run_id: str | None = None,
+        iteration: int | None = None,
     ) -> RunRecord:
         """Start a new run from a checkpoint of another run, with a state patch (#365).
 
@@ -284,7 +285,9 @@ class RunService:
         같이 이 프로세스가 소유 · 임대로 구동하고, 모델 override · 배포는 원본 기록에서 복사합니다.
 
         service run 은 그 checkpoint 의 iteration 부터 새 service run 으로 이어 돈다 — 슬롯은 새
-        service run 과 같이 센다.
+        service run 과 같이 센다. checkpoint 는 ``iteration`` 의 thread 에서, 없으면 목록과
+        같은 최근 iteration 몇 개에서 찾는다 — 그 밖이면 ``NF_001``, mission 에 ``iteration``
+        은 ``VAL_002``.
 
         **전제**: 호출자가 fork 할 수 있는 run 인지 먼저 거른다 — durable checkpointer, run memory
         상속 없음 (HTTP 표면의 501).
@@ -297,7 +300,12 @@ class RunService:
         topology = with_recorded_overrides(self.catalog.graph(record.graph), record.model_overrides)
         # 기록을 만들기 전에 거른다 — 틀린 요청이 failed run 기록을 남기지 않게
         point = await self.submitter.fork_point(
-            topology, run_id, checkpoint_id, state_patch, iteration=record.iteration
+            topology,
+            run_id,
+            checkpoint_id,
+            state_patch,
+            iteration=record.iteration,
+            only=iteration,
         )
         deployment_id = record.deployment_id or self._sole_ready_deployment(record)
         forked = new_run_id or f"run-{uuid.uuid4().hex[:12]}"

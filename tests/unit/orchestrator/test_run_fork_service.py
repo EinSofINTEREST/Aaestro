@@ -352,3 +352,75 @@ async def test_a_service_fork_point_history_read_failure_is_stor_002():
 
     assert exc_info.value.code == ErrorCode.STOR_002
     assert runs.store.get("fork-1") is None
+
+
+# --- 재시도 입력의 스키마 · 탐색 범위 (#365 N4 · N1) -----------------------------------
+
+
+def stricter_service():
+    """원본이 돈 뒤 바뀐 스키마 — watcher 가 내는 ``new_items`` 를 필수로 한다.
+
+    fork 지점 (classifier 앞) 의 state 는 그것을 가졌지만 iteration 0 의 입력은 갖지 않았다.
+    """
+    nodes = three_node_service().spec.model_dump(by_alias=True, exclude_none=True)
+    return make_service(
+        state={
+            "fields": {
+                "feeds": {"type": "array"},
+                "new_items": {"type": "array", "required": True},
+                "seen_ids": {"type": "array"},
+                "notified": {"type": "integer"},
+            }
+        },
+        nodes=nodes["nodes"],
+        edges=nodes["edges"],
+    )
+
+
+async def test_a_retry_input_the_schema_no_longer_accepts_is_400_val_002():
+    runs, _ = await service_with_source(scripted())
+    # iteration 0 의 입력은 제출한 state 다 — 뒤 iteration 의 입력은 앞 iteration 의 출력이라
+    # new_items 가 있다
+    checkpoint = await checkpoint_in(runs, 0, "classifier")
+    runs.catalog = FakeCatalog(stricter_service())
+    app = create_app(runs.store, runs=runs)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as api:
+        response = await api.post(
+            "/v1/runs/src/fork", json={"checkpoint": checkpoint, "run_id": "fork-1"}
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.VAL_002
+    assert runs.store.get("fork-1") is None
+
+
+async def test_a_checkpoint_outside_the_recent_iterations_needs_the_iteration_hint(monkeypatch):
+    runtime = scripted()
+    runs, _ = await service_with_source(runtime)
+    checkpoint = await checkpoint_in(runs, 1, "classifier")
+    # 목록 · fork 가 최근 1개 iteration (2) 만 본다
+    monkeypatch.setattr("aaestro.orchestrator.submit.RECENT_CHECKPOINT_ITERATIONS", 1)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await runs.fork("src", checkpoint, {}, new_run_id="fork-1")
+    assert exc_info.value.code == ErrorCode.NF_001
+    assert runs.store.get("fork-1") is None
+
+    forked = await runs.fork("src", checkpoint, {}, new_run_id="fork-1", iteration=1)
+    await run_until(runs, runtime, nodes=1)
+
+    assert forked.forked_from["run_id"] == "src"
+    first = next(task for task in runtime.tasks if task.run_id == "fork-1")
+    assert first.node_id == "classifier"
+
+
+async def test_an_iteration_hint_that_misses_the_checkpoint_is_nf_001():
+    runs, _ = await service_with_source(scripted())
+    checkpoint = await checkpoint_in(runs, 1, "classifier")
+
+    with pytest.raises(AaestroError) as exc_info:
+        await runs.fork("src", checkpoint, {}, new_run_id="fork-1", iteration=2)
+
+    assert exc_info.value.code == ErrorCode.NF_001

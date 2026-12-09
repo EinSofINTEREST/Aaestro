@@ -915,6 +915,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `checkpoint` | A checkpoint id from the list above. Required. |
 | `state_patch` | An object merged **shallowly** into the checkpoint's state — each key replaces that channel's value whole. The value stored is the one the state schema produced (a boolean field given `"no"` holds `false`). Defaults to `{}`. |
 | `run_id` | The new run's id. Omit it for `run-<12 hex>`. The same rules as run submission: a well-formed identifier, no `direct-` prefix (`VAL_002`), and a run id that already has a record is `409` (`GRAPH_006`). |
+| `iteration` | Service runs only: the iteration whose checkpoints to search (an integer ≥ 0). Given for a mission run it is `400` (`VAL_002`). Optional. |
 | `inherit_run_memory` | Reserved — `true` is refused with `501` (see below). Defaults to `false`. |
 
 An unknown key in the body is `400` (`VAL_002`). The answer is `202` and the run view of the
@@ -926,6 +927,10 @@ An unknown key in the body is `400` (`VAL_002`). The answer is `202` and the run
 ```
 
 `GET /v1/runs/{run_id}` carries the same `forked_from` on a forked run, and `null` on any other.
+
+On a service run the checkpoint is looked up in the same iterations the list shows — the 10 most
+recent, or just `iteration` when it is given — so a checkpoint from an older iteration needs
+`iteration`, and without it is `404` (`NF_001`).
 
 - The checkpoint is copied into the new run's own thread, the patch is laid over it, and the run
   continues **from that point**: the nodes before it are not called again. The state schema
@@ -946,10 +951,9 @@ Refusals:
 
 | Status | Code | When |
 |---|---|---|
-| `400` | `VAL_002` | The body is malformed or has an unknown key; `checkpoint` is not a well-formed identifier (the value is not echoed); `state_patch` is not an object; a patch key starts with `_` (reserved channel) or is outside the state schema; the patched state breaks the schema; or the checkpoint has no node left to run (a finished one). The patch values are never echoed. |
-| `404` | `NF_001` | The run is unknown, or the checkpoint is not one of **this run's** (another run's id included). |
+| `400` | `VAL_002` | The body is malformed or has an unknown key; `checkpoint` is not a well-formed identifier (the value is not echoed); `state_patch` is not an object; a patch key starts with `_` (reserved channel) or is outside the state schema; the patched state breaks the schema; forking a service run, that iteration's input with the patch laid over it no longer satisfies the current state schema; `iteration` is given for a mission run or is not an integer ≥ 0; or the checkpoint has no node left to run (a finished one). The patch values are never echoed, and no record is left. |
+| `404` | `NF_001` | The run is unknown, or the checkpoint is not one of **this run's** (another run's id included) within the searched iterations. |
 | `409` | `GRAPH_006` | The new `run_id` already has a record. |
-| `500` | `GRAPH_003` | Forking a service run: that iteration's input, with the patch laid over it, no longer satisfies the current state schema. No record is left. |
 | `500` | `STOR_001` / `STOR_002` | The checkpoint copy failed. The copy happens **before** the answer, so this is the response rather than a `202`, and the new run's record is left `failed`. |
 | `501` | legacy shape ([Errors](#errors)) | The checkpointer is not durable (`orchestrator.checkpointer: memory`) or `inherit_run_memory` is `true` — reading the original run's run-scope memory is not supported yet, and it is refused rather than accepted and ignored. |
 
@@ -2168,7 +2172,7 @@ identity, as in `verify`.
 | `POST /v1/runs/{id}/drain` | `aaestro run-drain <id>` |
 | `POST /v1/runs/{id}/resume` | `aaestro run-resume <id>` |
 | `GET /v1/runs/{id}/checkpoints` | `aaestro run-checkpoints <id> [--iteration N]` |
-| `POST /v1/runs/{id}/fork` | `aaestro run-fork <id> --checkpoint <id> [--patch '<json object>'] [--run-id <new id>] [--inherit-run-memory]` |
+| `POST /v1/runs/{id}/fork` | `aaestro run-fork <id> --checkpoint <id> [--patch '<json object>'] [--run-id <new id>] [--iteration N] [--inherit-run-memory]` |
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |

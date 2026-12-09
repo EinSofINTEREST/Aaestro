@@ -938,6 +938,8 @@ class ForkRequest(BaseModel):
     checkpoint: str
     state_patch: dict[str, Any] = Field(default_factory=dict)
     run_id: str | None = None
+    iteration: int | None = Field(default=None, ge=0)
+    """service run 의 iteration — 그 iteration 에서만 checkpoint 를 찾는다."""
     inherit_run_memory: bool = False
 
     _not_direct = field_validator("run_id")(_chosen_run_id)
@@ -1041,7 +1043,11 @@ def _mount_runs(api: APIRouter, runs: RunService) -> None:
         if refused is not None:
             return refused  # type: ignore[return-value]
         forked = await runs.fork(
-            run_id, request.checkpoint, request.state_patch, new_run_id=request.run_id
+            run_id,
+            request.checkpoint,
+            request.state_patch,
+            new_run_id=request.run_id,
+            iteration=request.iteration,
         )
         return view_of(forked).model_dump()
 

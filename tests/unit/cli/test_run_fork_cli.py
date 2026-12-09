@@ -107,3 +107,14 @@ def test_run_checkpoints_passes_the_iteration(forkable, capsys):
 
     assert code == 1
     assert "VAL_002" in capsys.readouterr().out
+
+
+def test_run_fork_passes_the_iteration(forkable, capsys):
+    """mission 에는 iteration 이 없다 — 옵션이 본문에 실렸다는 증거가 그 거절이다."""
+    runs, _runtime, url = forkable
+
+    code = main(["run-fork", "src", "--checkpoint", "c", "--iteration", "0", "--control-url", url])
+
+    assert code == 1
+    assert "VAL_002" in capsys.readouterr().out
+    assert runs.store.get("fork-cli") is None

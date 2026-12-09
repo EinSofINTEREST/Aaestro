@@ -844,6 +844,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 | `checkpoint` | 위 목록의 checkpoint id. 필수. |
 | `state_patch` | checkpoint 의 state 에 **얕게** 병합되는 객체 — 각 키가 그 채널의 값을 통째로 바꾼다. 저장되는 값은 state schema 가 변환한 값이다 (불리언 필드에 `"no"` 를 주면 `false` 가 저장된다). 기본 `{}`. |
 | `run_id` | 새 run 의 id. 생략하면 `run-<12 hex>`. run 제출과 같은 규칙이다: 올바른 식별자, `direct-` 접두사 금지 (`VAL_002`), 이미 기록이 있는 run id 는 `409` (`GRAPH_006`). |
+| `iteration` | service run 전용: checkpoint 를 찾을 iteration (정수 ≥ 0). mission run 에 주면 `400` (`VAL_002`). 선택. |
 | `inherit_run_memory` | 예약 — `true` 는 `501` 로 거절된다 (아래). 기본 `false`. |
 
 본문의 모르는 키는 `400` (`VAL_002`) 이다. 답은 `202` 와 **새** run 의 run view 에 `forked_from` 을 더한 것이다:
@@ -854,6 +855,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 ```
 
 `GET /v1/runs/{run_id}` 도 fork 된 run 에는 같은 `forked_from` 을, 그 밖의 run 에는 `null` 을 싣는다.
+
+service run 의 checkpoint 는 목록이 보여 주는 것과 같은 iteration 에서 찾는다 — 최근 10개, 또는 `iteration` 을
+주면 그것만. 그래서 더 오래된 iteration 의 checkpoint 는 `iteration` 이 필요하고, 없으면 `404` (`NF_001`) 다.
 
 - checkpoint 는 새 run 자신의 thread 로 복사되고 그 위에 patch 가 얹혀, run 이 **그 지점부터** 이어진다 —
   그 앞의 노드는 다시 호출되지 않는다. patch 를 checkpoint 의 state 에 병합한 결과를 state schema 로 검증한다.
@@ -869,10 +873,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 
 | 상태 | 코드 | 언제 |
 |---|---|---|
-| `400` | `VAL_002` | 본문 형식이 틀렸거나 모르는 키가 있다. `checkpoint` 가 올바른 식별자가 아니다 (값은 싣지 않는다). `state_patch` 가 객체가 아니다. patch 키가 `_` 로 시작 (예약 채널) 하거나 state schema 밖이다. patch 한 state 가 schema 를 어긴다. checkpoint 에 실행할 노드가 남지 않았다 (끝난 checkpoint). patch 값은 응답에 싣지 않는다. |
-| `404` | `NF_001` | 모르는 run 이거나, checkpoint 가 **이 run 의 것이** 아니다 (다른 run 의 id 포함). |
+| `400` | `VAL_002` | 본문 형식이 틀렸거나 모르는 키가 있다. `checkpoint` 가 올바른 식별자가 아니다 (값은 싣지 않는다). `state_patch` 가 객체가 아니다. patch 키가 `_` 로 시작 (예약 채널) 하거나 state schema 밖이다. patch 한 state 가 schema 를 어긴다. service run 을 fork 할 때 그 iteration 의 입력에 patch 를 얹은 값이 현재 state schema 를 어긴다. `iteration` 을 mission run 에 줬거나 0 이상의 정수가 아니다. checkpoint 에 실행할 노드가 남지 않았다 (끝난 checkpoint). patch 값은 응답에 싣지 않고, 기록은 남지 않는다. |
+| `404` | `NF_001` | 모르는 run 이거나, 찾는 iteration 안에서 checkpoint 가 **이 run 의 것이** 아니다 (다른 run 의 id 포함). |
 | `409` | `GRAPH_006` | 새 `run_id` 에 이미 기록이 있다. |
-| `500` | `GRAPH_003` | service run 을 fork 할 때 그 iteration 의 입력에 patch 를 얹은 값이 현재 state schema 를 어긴다. 기록은 남지 않는다. |
 | `500` | `STOR_001` / `STOR_002` | checkpoint 복사가 실패했다. 복사는 응답 **전에** 일어나므로 `202` 가 아니라 이 응답이 나가고, 새 run 의 기록은 `failed` 로 남는다. |
 | `501` | legacy 형태 ([Errors](#errors)) | checkpointer 가 durable 이 아니거나 (`orchestrator.checkpointer: memory`) `inherit_run_memory` 가 `true` 다 — 원본 run 의 run scope 메모리를 읽는 것은 아직 지원하지 않으며, 받아 놓고 무시하지 않고 거절한다. |
 
@@ -1976,7 +1979,7 @@ bearer 는 `verify` 와 같이 피호출자 자신의 신원이다.
 | `POST /v1/runs/{id}/drain` | `aaestro run-drain <id>` |
 | `POST /v1/runs/{id}/resume` | `aaestro run-resume <id>` |
 | `GET /v1/runs/{id}/checkpoints` | `aaestro run-checkpoints <id> [--iteration N]` |
-| `POST /v1/runs/{id}/fork` | `aaestro run-fork <id> --checkpoint <id> [--patch '<json object>'] [--run-id <new id>] [--inherit-run-memory]` |
+| `POST /v1/runs/{id}/fork` | `aaestro run-fork <id> --checkpoint <id> [--patch '<json object>'] [--run-id <new id>] [--iteration N] [--inherit-run-memory]` |
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
