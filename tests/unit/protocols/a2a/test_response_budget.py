@@ -21,7 +21,7 @@ from fastapi import FastAPI
 from aaestro.access.baselines import A2ABaseline
 from aaestro.access.client import AccessClient
 from aaestro.access.model import ResourceKind
-from aaestro.access.registry import AccessRegistry
+from aaestro.access.registry import AccessRegistry, credential_hash
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.agentd.delivery import ResponseDelivery
 from aaestro.artifacts.scope import DELIVERED_SCOPE
@@ -32,8 +32,9 @@ from aaestro.orchestrator.control import create_app as control_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.protocols.a2a.allowlist import Allowlist, Edge
 from aaestro.protocols.a2a.client import A2AClient, A2AServer
+from aaestro.protocols.a2a.sdk import CALLER_HEADER
 from aaestro.protocols.a2a.server import GuardedExecutor, GuardedRequestHandler, InboundGuard
-from aaestro.protocols.a2a.tickets import TicketSource
+from aaestro.protocols.a2a.tickets import TICKET_HEADER, TicketSource
 from tests.fixtures.access import agent, write
 from tests.fixtures.builders import make_task
 from tests.unit.protocols.a2a.test_sdk import peer_card, transport_to
@@ -67,8 +68,11 @@ class Stack:
             baselines={ResourceKind.A2A: A2ABaseline(catalog, store)},
             delivery_root=self.state_root,
         )
+        # 피호출자는 다른 배포 (dep-2) 다 — 원문은 호출자 배포 (dep-1) 에 남아야 한다 (#372)
         self.credentials = {
-            name: self.registry.issue_identity(name, "dep-1", graph=GRAPH)
+            name: self.registry.issue_identity(
+                name, "dep-2" if name == "planner" else "dep-1", graph=GRAPH
+            )
             for name in ("planner", "researcher", "writer")
         }
         control = control_app(
@@ -97,9 +101,9 @@ class Stack:
             http=delivery_http or self._http(),
         )
 
-        async def deliver(caller, run_id, a2a_task_id, output):
-            self.delivered.append(caller)
-            return await delivery(caller, run_id, a2a_task_id, output)
+        async def deliver(ticket, run_id, a2a_task_id, output):
+            self.delivered.append(ticket)
+            return await delivery(ticket, run_id, a2a_task_id, output)
 
         async def handle(task):
             return TaskResult.completed(task, output=dict(ANSWER))
@@ -121,8 +125,17 @@ class Stack:
     def _http(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=self.control, base_url="http://cp")
 
-    def caller(self, name: str = "researcher") -> A2AClient:
+    def caller(self, name: str = "researcher", headers: dict | None = None) -> A2AClient:
         transport = transport_to(self.planner)
+        if headers:
+            made = transport._new_http  # noqa: SLF001
+
+            def claiming():
+                http = made()
+                http.headers.update(headers)
+                return http
+
+            transport._new_http = claiming  # type: ignore[method-assign]  # noqa: SLF001
         transport.agent = name
         return A2AClient(
             agent=name,
@@ -149,12 +162,41 @@ async def test_a_budgeted_caller_receives_the_substituted_answer(tmp_path):
 
     result = await stack.caller().call("planner", make_task())
 
-    assert stack.delivered == ["researcher"]
+    assert len(stack.delivered) == 1
     assert result.output["note"] == "ok"
     assert set(result.output["report"]) == DELIVERED_KEYS
     kept = [p for p in stack.state_root.rglob("*") if p.is_file()]
     caller_dir = stack.state_root / DELIVERED_SCOPE / "dep-1" / "researcher" / DELIVERED_SCOPE
     assert kept and all(caller_dir in path.parents for path in kept)
+
+
+async def test_a_deployment_claimed_by_the_caller_is_ignored(tmp_path):
+    """호출자가 헤더로 다른 배포를 주장해도 — 레지스트리의 표 확인 기록 (dep-1) 만 쓴다."""
+    stack = Stack(tmp_path)
+    stack.registry.issue_identity("researcher", "dep-2", graph=GRAPH)
+
+    result = await stack.caller(
+        headers={"x-aaestro-deployment": "dep-2", "x-aaestro-caller-deployment": "dep-2"}
+    ).call("planner", make_task())
+
+    assert set(result.output["report"]) == DELIVERED_KEYS
+    kept = [p for p in stack.state_root.rglob("*") if p.is_file()]
+    caller_dir = stack.state_root / DELIVERED_SCOPE / "dep-1" / "researcher"
+    assert kept and all(caller_dir in path.parents for path in kept)
+
+
+async def test_the_guard_hands_the_verified_ticket_hash_to_delivery(tmp_path):
+    stack = Stack(tmp_path)
+    stack.registry.issue_identity("researcher", "dep-2", graph=GRAPH)
+    tickets = stack.caller().tickets
+    assert tickets is not None
+    issued = await tickets.ticket_for("planner")
+
+    verified = await stack.guard.admit_verified(
+        {CALLER_HEADER: "researcher", TICKET_HEADER: issued, "x-aaestro-deployment": "dep-2"}
+    )
+
+    assert verified == ("researcher", credential_hash(issued))
 
 
 async def test_a_caller_without_the_marker_never_round_trips(tmp_path):
@@ -222,6 +264,28 @@ async def test_a_failed_delivery_fails_the_task_and_never_sends_the_original(tmp
 # --- 전달을 부르지 않는 경우 · 마감 --------------------------------------------------
 
 
+TICKET = "a" * 64
+
+
+async def test_without_a_verified_ticket_the_original_is_never_sent():
+    """입구를 거치지 않은 태스크 — 전달할 표가 없으면 원본 대신 실패 (ACC_001)."""
+    calls: list[str] = []
+
+    async def deliver(ticket, *_):
+        calls.append(ticket)
+        return {}
+
+    task = _task()
+    result = TaskResult.completed(task, output=dict(ANSWER))
+
+    delivered = await _executor(deliver)._delivered(task, result, 0.0, None)  # noqa: SLF001
+
+    assert calls == []
+    assert delivered.status is TaskStatus.FAILED
+    assert delivered.error is not None and delivered.error.code == ErrorCode.ACC_001
+    assert "word" not in repr(delivered)
+
+
 def _executor(deliver, *, verifier: object | None = object()) -> GuardedExecutor:
     guard = SimpleNamespace(verifier=verifier)
     return GuardedExecutor(
@@ -248,7 +312,7 @@ async def test_token_mode_never_delivers():
 
     task = _task()
     result = TaskResult.completed(task, output=dict(ANSWER))
-    delivered = await _executor(deliver, verifier=None)._delivered(task, result, 0.0)  # noqa: SLF001
+    delivered = await _executor(deliver, verifier=None)._delivered(task, result, 0.0, TICKET)  # noqa: SLF001
 
     assert calls == [] and delivered is result
 
@@ -265,7 +329,7 @@ async def test_only_a_completed_answer_is_delivered():
         task, AaestroError(category=ErrorCategory.MODEL, code=ErrorCode.LLM_005, message="x")
     )
 
-    assert await _executor(deliver)._delivered(task, failed, 0.0) is failed  # noqa: SLF001
+    assert await _executor(deliver)._delivered(task, failed, 0.0, TICKET) is failed  # noqa: SLF001
     assert calls == []
 
 
@@ -278,7 +342,7 @@ async def test_a_delivery_past_the_task_deadline_is_to_001():
     started = asyncio.get_running_loop().time()
     result = TaskResult.completed(task, output=dict(ANSWER))
 
-    delivered = await _executor(deliver)._delivered(task, result, started)  # noqa: SLF001
+    delivered = await _executor(deliver)._delivered(task, result, started, TICKET)  # noqa: SLF001
 
     assert delivered.status is TaskStatus.FAILED
     assert delivered.error is not None and delivered.error.code == ErrorCode.TO_001

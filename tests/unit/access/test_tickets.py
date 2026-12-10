@@ -12,7 +12,13 @@ import pytest
 
 from aaestro.access.baselines import A2ABaseline
 from aaestro.access.model import ResourceKind
-from aaestro.access.registry import INVALID_TICKET, TICKET_TTL_S, AccessRegistry
+from aaestro.access.registry import (
+    INVALID_TICKET,
+    TICKET_TTL_S,
+    VERIFIED_TICKET_KEEP_S,
+    AccessRegistry,
+    credential_hash,
+)
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
@@ -68,6 +74,21 @@ def test_a_declared_connection_is_allowed_by_the_callee(registry, agents):
 
     assert decision.allowed
     assert (decision.agent, decision.decided_by) == ("researcher", "declaration")
+
+
+def test_an_allowed_verification_is_recorded_for_response_delivery(registry):
+    """응답 전달이 호출자를 정하는 기록 (#372) — 표의 주인 신원 (같은 이름의 다른 배포가 아니다)."""
+    registry.issue_identity("researcher", "dep-1", graph=GRAPH)
+    caller = registry.issue_identity("researcher", "dep-2", graph=GRAPH)
+    callee = registry.issue_identity("planner", "dep-1", graph=GRAPH)
+    ticket, expires_at = registry.issue_ticket(caller, "planner")
+
+    assert registry.verify_ticket(callee, ticket).allowed
+    record = registry.store.verified(credential_hash(callee), credential_hash(ticket))
+
+    assert record is not None and record.caller_hash == credential_hash(caller)
+    assert record.expires_at == expires_at + VERIFIED_TICKET_KEEP_S
+    assert registry.store.verified(credential_hash(caller), credential_hash(ticket)) is None
 
 
 def test_the_reverse_direction_is_not_declared(registry, agents):

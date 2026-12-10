@@ -50,6 +50,7 @@ if TYPE_CHECKING:
     from aaestro.protocols.telemetry import A2aInboundTelemetry
 
     InboundHandler = Callable[[TaskRequest], Awaitable[TaskResult]]
+    # (확인한 표의 해시, run id, a2a task id, output) → 전달할 output
     ResponseDeliver = Callable[[str, str, str, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 _STATE_OF = {
@@ -70,9 +71,19 @@ VERIFIED_CALLER_STATE = "aaestro_verified_caller"
 """요청 입구가 확인한 호출자를 실행기에 넘기는 자리 — SDK 의 호출 컨텍스트 상태."""
 
 
+VERIFIED_TICKET_STATE = "aaestro_verified_ticket"
+"""입구가 레지스트리로 확인한 표의 해시 — 응답 전달이 이것으로 호출자를 가리킨다 (#372)."""
+
+
 def _verified_caller(context: Any) -> str | None:
     state = getattr(context, "state", None) or {}
     found = state.get(VERIFIED_CALLER_STATE)
+    return found if isinstance(found, str) else None
+
+
+def _verified_ticket(context: Any) -> str | None:
+    state = getattr(context, "state", None) or {}
+    found = state.get(VERIFIED_TICKET_STATE)
     return found if isinstance(found, str) else None
 
 
@@ -270,6 +281,11 @@ class InboundGuard:
         return verified
 
     async def admit(self, headers: Mapping[str, str]) -> str:
+        """Authorize one inbound call — the verified caller name (``admit_verified``)."""
+        caller, _ = await self.admit_verified(headers)
+        return caller
+
+    async def admit_verified(self, headers: Mapping[str, str]) -> tuple[str, str | None]:
         """Authorize one inbound call by its credential — before the SDK starts the task.
 
         SDK 가 태스크 실행을 시작한 뒤에 await 하고 거부하면 호출자는 거부 사유 대신 끝나지 않은
@@ -277,15 +293,16 @@ class InboundGuard:
         가른다: 실행기에서야 거부하면 SDK 가 자격 없는 요청마다 태스크를 만들고 본문을 쥔다 (#414).
 
         Returns:
-            The verified caller name.
+            The verified caller name and, in registry mode, the hash of the verified ticket
+            (``None`` in token mode).
 
         Raises:
             AaestroError: A2A/``A2A_004`` if the call is not allowed, ``ACC_002`` (retryable) if the
             registry could not be reached to decide.
         """
         if self.verifier is None:
-            return self._token_caller(headers)
-        from aaestro.access.client import DecisionSource
+            return self._token_caller(headers), None
+        from aaestro.access.client import DecisionSource, ticket_hash
         from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS, TICKET_HEADER
 
         # 헤더의 이름 주장은 표와 대조하는 데만 쓴다 — 에러에는 싣지 않는다 (확인되지 않은 값, #773)
@@ -336,7 +353,7 @@ class InboundGuard:
             # 레지스트리가 방금 우리 자격으로 확인해 줬다 — 다음 misconfigured 는 다시 ERROR 다.
             # 캐시 적중은 우리 자격을 다시 쓴 것이 아니라 증거가 아니다
             self._misconfigured_logged = False
-        return verdict.agent
+        return verdict.agent, ticket_hash(ticket)
 
     async def caller_in_run(
         self, headers: Mapping[str, str], task: TaskRequest, caller: str
@@ -520,7 +537,7 @@ class GuardedExecutor(AgentExecutor):
             # 에이전트 안에서 새어 나온 취소 — SDK producer 는 이것을 삼키고 종결 상태 없이 끝나
             # 태스크가 본문을 든 채 ActiveTaskRegistry 에 남고 호출자는 답을 못 받는다 (#420)
             result = TaskResult.canceled(task)
-        result = await self._delivered(task, result, started)
+        result = await self._delivered(task, result, started, _verified_ticket(call))
         await event_queue.enqueue_event(
             pb.Task(
                 # id 는 **서버가 정한 것**을 쓴다 — 우리 내부 id 로 답하면
@@ -532,11 +549,14 @@ class GuardedExecutor(AgentExecutor):
             )
         )
 
-    async def _delivered(self, task: TaskRequest, result: TaskResult, started: float) -> TaskResult:
+    async def _delivered(
+        self, task: TaskRequest, result: TaskResult, started: float, ticket: str | None
+    ) -> TaskResult:
         """Hand a completed answer to the control plane's budget when the connection declares one.
 
         확인된 호출자 (레지스트리 모드) 만 — 토큰 모드의 호출자 이름은 사칭될 수 있다.
         전달이 실패하면 원본을 보내지 않고 태스크를 실패로 끝낸다. 마감은 태스크의 남은 시간이다.
+        ``ticket`` 은 입구가 확인한 표의 해시다 — control plane 이 그 확인 기록으로 호출자를 정한다.
         """
         if (
             self._deliver is None
@@ -545,10 +565,22 @@ class GuardedExecutor(AgentExecutor):
             or task.caller not in self._budgeted
         ):
             return result
+        if ticket is None:
+            # 입구를 거치지 않은 태스크 — 원본을 보내지 않는다 (전달이 실패한 것과 같다)
+            return TaskResult.failed(
+                task,
+                AaestroError(
+                    category=ErrorCategory.FORBIDDEN,
+                    code=ErrorCode.ACC_001,
+                    message="response delivery refused",
+                    task_id=task.task_id,
+                ),
+                usage=result.usage,
+            )
         remaining = task.config.timeout_s - (asyncio.get_running_loop().time() - started)
         try:
             async with asyncio.timeout(max(remaining, 0)):
-                output = await self._deliver(task.caller, task.run_id, task.task_id, result.output)
+                output = await self._deliver(ticket, task.run_id, task.task_id, result.output)
         except TimeoutError:
             return TaskResult.failed(
                 task,
@@ -693,7 +725,7 @@ class GuardedRequestHandler(DefaultRequestHandler):
             raise self._refused("message_send_to_existing_task")
         headers = headers_of(context)
         try:
-            caller = await self._guard.admit(headers)
+            caller, ticket = await self._guard.admit_verified(headers)
             # 본문 · 깊이도 실행 전에 본다 — 실행기에서 거절하면 SDK 가 내부 오류 (-32603) 로 답하고
             # 요청마다 ERROR · traceback 을 남긴다 (#773). 실행기는 같은 검사를 다시 한다 (통과한다)
             self._guard.screen(headers, get_message_text(params.message), caller)
@@ -705,6 +737,7 @@ class GuardedRequestHandler(DefaultRequestHandler):
         state = getattr(context, "state", None)
         if state is not None:
             state[VERIFIED_CALLER_STATE] = caller
+            state[VERIFIED_TICKET_STATE] = ticket
 
 
 SDK_REFUSALS: Final[Mapping[int, A2aRefusal]] = MappingProxyType(

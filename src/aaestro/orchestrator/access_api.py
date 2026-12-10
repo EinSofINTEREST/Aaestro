@@ -31,6 +31,7 @@ from aaestro.access.model import (
     mode_problem,
 )
 from aaestro.artifacts.delivery import delivered_store
+from aaestro.core.agent import is_delivered_value
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.http_auth import admit_first, presented_token, require_token
@@ -41,8 +42,11 @@ from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping
+    from pathlib import Path
 
     from aaestro.access.registry import AccessRegistry
+    from aaestro.access.store import Identity
+    from aaestro.artifacts.delivery import DeliveredArtifactStore
 
 log = structlog.get_logger(__name__)
 
@@ -50,6 +54,8 @@ MAX_WAIT_S = 30.0
 """변경 알림 긴 폴링의 상한 — 프록시·로드밸런서의 유휴 끊김보다 짧게."""
 
 DELIVER_ROUTE = "/v1/access/a2a/deliver"
+TICKET_HASH_PATTERN = r"^[0-9a-f]{64}$"
+"""표 해시 (sha256 hex) — 레지스트리 ``credential_hash`` 의 모양."""
 DELIVER_BODY_LIMIT = 4 * 1024 * 1024
 """deliver 본문 상한 — 피호출자의 응답 ``output`` 을 싣는다. agentd Control API 본문 상한
 (``agentd.server.MAX_BODY_BYTES``) 과 같은 값이다 (control plane 이 agentd 를 import 하지 않게 따로
@@ -135,12 +141,13 @@ class CallerRunRequest(BaseModel):
 class DeliverRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    caller: str
+    ticket_hash: str = Field(pattern=TICKET_HASH_PATTERN)
+    """피호출자가 확인한 표의 해시 — 호출자 · 그 배포는 레지스트리의 확인 기록이 정한다 (#372)."""
     run_id: str
     a2a_task_id: str
     output: dict[str, Any]
 
-    @field_validator("caller", "run_id", "a2a_task_id")
+    @field_validator("run_id", "a2a_task_id")
     @classmethod
     def _identifier(cls, value: str) -> str:
         return _run_identifier(value)
@@ -254,57 +261,70 @@ def mount_access(
 
     @deliveries.post(DELIVER_ROUTE)
     async def deliver(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        """피호출자의 A2A 응답에 연결의 ``response_budget`` 을 적용한다 (#372).
+        """피호출자의 A2A 응답에 그 호출을 허가한 연결의 ``response_budget`` 을 적용한다 (#372).
 
-        자격은 **피호출자 자신의** 신원이다. 호출자 이름은 피호출자의 주장이라, 그 호출자가 이
-        신원을 부르도록 선언된 연결만 받는다 (``ACC_001``). 예산이 없으면 ``output`` 그대로다.
-        ``reference`` 원문은 **호출자** 의 전달 디렉토리 (같은 배포) 에만 쓴다.
+        자격은 **피호출자 자신의** 신원이다. 호출자는 이 신원이 확인한 표 (``ticket_hash``)
+        의 기록이 정하고, 연결은 그 호출자 신원의 그래프에서 고른다 — 기록 · 연결이 없으면
+        ``ACC_001``. ``reference`` 원문은 **호출자** 의 전달 디렉토리 (그 배포) 에만 쓴다.
+        응답이 피호출자 자신이 받은 원문의 참조를 넘기면 그 원문을 호출자 디렉토리로 옮긴다 —
+        받는 쪽은 자기 디렉토리만 읽는다. 예산이 없으면 그 밖에는 ``output`` 그대로다.
         """
+        from aaestro.memory.recall import token_text
+
         asked = parsed(body, DeliverRequest)
-        identity, budget = registry.response_budget(presented_token(request) or "", asked.caller)
-        if budget is None:
-            return {"output": asked.output}
-        store = None
-        if budget.overflow == "reference":
-            if registry.delivery_root is None:
-                # 원문을 둘 곳이 없다 — 원본을 조용히 보내지 않는다 (배포 검증이 먼저 막는다)
-                raise AaestroError(
-                    category=ErrorCategory.GRAPH,
-                    code=ErrorCode.GRAPH_001,
-                    message=(
-                        "reference delivery needs somewhere to keep the originals — "
-                        f"set {STATE_ARTIFACT_SETTING}"
-                    ),
-                )
-            if not identity.deployment_id:
-                # 원문을 둘 배포 디렉토리를 모른다 — 노드 입력의 같은 경우와 같다
-                raise AaestroError(
-                    category=ErrorCategory.GRAPH,
-                    code=ErrorCode.GRAPH_001,
-                    message="reference delivery needs the callee's deployment",
-                    agent=identity.agent,
-                )
-            store = delivered_store(registry.delivery_root, identity.deployment_id, asked.caller)
-        origin = f"a2a.{asked.caller}"
-        output, total = await fit_budget(
-            asked.output,
-            budget,
-            store=store,
-            key_of=lambda data: delivered_key(identity.graph, asked.run_id, origin, data),
+        callee, caller, budget = registry.response_budget(
+            presented_token(request) or "", asked.ticket_hash
         )
-        if output is not asked.output:
+        root = registry.delivery_root
+        # 배포 없는 신원은 원문 디렉토리가 없다 — reference 만 GRAPH_001, 나머지는 그대로 간다
+        store = (
+            None
+            if root is None or not caller.deployment_id
+            else delivered_store(root, caller.deployment_id, caller.agent)
+        )
+        origin = f"a2a.{caller.agent}"
+
+        def key_of(data: bytes) -> str:
+            return delivered_key(caller.graph, asked.run_id, origin, data)
+
+        output, unverified = await _forwarded(asked.output, root, callee, store, key_of)
+        if budget is None:
+            return {"output": output}
+        if budget.overflow == "reference" and store is None:
+            # 원문을 둘 곳이 없다 — 원본을 조용히 보내지 않는다 (배포 검증이 먼저 막는다)
+            raise AaestroError(
+                category=ErrorCategory.GRAPH,
+                code=ErrorCode.GRAPH_001,
+                message=(
+                    "reference delivery needs somewhere to keep the originals — "
+                    f"set {STATE_ARTIFACT_SETTING}"
+                ),
+            )
+        # 확인되지 않은 참조는 원시 값이다 — 글로 넘겨 치환 면제를 받지 않게 하고, 그대로면 되돌린다
+        values = output | {key: token_text(output[key]) for key in unverified}
+        fitted, total = await fit_budget(
+            values,
+            budget,
+            store=store if budget.overflow == "reference" else None,
+            key_of=key_of,
+        )
+        if fitted is not values:
             log.info(
                 "a2a response delivered under budget",
-                agent=identity.agent,
-                a2a_caller=asked.caller,
-                a2a_callee=identity.agent,
+                agent=callee.agent,
+                a2a_caller=caller.agent,
+                a2a_callee=callee.agent,
                 a2a_task_id=asked.a2a_task_id,
                 run_id=asked.run_id,
-                graph=identity.graph,
+                graph=caller.graph,
                 overflow=budget.overflow,
                 within_budget=total <= budget.tokens,
             )
-        return {"output": output}
+        return {
+            "output": {
+                key: output[key] if value is values[key] else value for key, value in fitted.items()
+            }
+        }
 
     @stewards_only.post("/v1/access/grants", status_code=status.HTTP_201_CREATED)
     async def grant(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
@@ -531,6 +551,54 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
     async def lift(rule_id: str) -> dict[str, Any]:
         """회수를 되돌리거나 부여를 일찍 끝낸다 — 기록은 지우지 않고 종료 시각을 남긴다."""
         return rule_view(registry.lift(rule_id))
+
+
+async def _forwarded(
+    output: dict[str, Any],
+    root: Path | None,
+    callee: Identity,
+    store: DeliveredArtifactStore | None,
+    key_of: Callable[[bytes], str],
+) -> tuple[dict[str, Any], frozenset[str]]:
+    """응답이 넘기는 전달 참조를 받는 쪽 디렉토리로 옮긴다 (#372).
+
+    피호출자 자신이 받은 원문 (자기 배포 · 자기 디렉토리) 을 가리키는 참조만 원문을 복사하고 참조를
+    다시 쓴다 (같은 내용 주소 규칙) — 받는 쪽 마운트는 자기 디렉토리뿐이라 그대로면 읽지 못한다.
+    원문이 없거나 다른 곳을 가리키는 참조는 모양만 같은 값이다 — 그 키를 돌려준다 (원시 값).
+    """
+    forwarded = {
+        key: value
+        for key, value in output.items()
+        if is_delivered_value(value) and "artifact_ref" in value
+    }
+    if not forwarded:
+        return output, frozenset()
+    own = (
+        delivered_store(root, callee.deployment_id, callee.agent)
+        if root is not None and callee.deployment_id
+        else None
+    )
+    rewritten = dict(output)
+    raw: set[str] = set()
+    for key, value in forwarded.items():
+        data = await _own_original(own, value["artifact_ref"])
+        if data is None or store is None:
+            raw.add(key)
+            continue
+        rewritten[key] = value | {"artifact_ref": await store.put(key_of(data), data)}
+    return rewritten, frozenset(raw)
+
+
+async def _own_original(own: DeliveredArtifactStore | None, ref: Any) -> bytes | None:
+    """피호출자 자신의 디렉토리에 있는 원문 — 다른 스코프 · 없는 원문 · 틀린 참조는 None."""
+    if own is None or not isinstance(ref, str):
+        return None
+    try:
+        return await own.get(ref)
+    except AaestroError as err:
+        if err.code in (ErrorCode.NF_001, ErrorCode.VAL_002):
+            return None
+        raise
 
 
 __all__ = ["DELIVER_BODY_LIMIT", "DELIVER_ROUTE", "mount_access"]

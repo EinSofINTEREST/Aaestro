@@ -38,7 +38,8 @@ from aaestro.access.model import (
     Rule,
     mode_problem,
 )
-from aaestro.access.store import Identity, Ticket
+from aaestro.access.store import Identity, Ticket, VerifiedTicket
+from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, AccessCeiling
 
@@ -128,6 +129,13 @@ class Denial:
 
 TICKET_TTL_S = 300.0
 """A2A 호출 표의 수명 — 호출자는 만료 전까지 같은 피호출자에게 재사용한다."""
+
+VERIFIED_TICKET_KEEP_S = DEFAULT_TASK_TIMEOUT_S + CONTROL_OVERHEAD_S
+"""표 확인 기록이 표의 만료 **뒤에** 남는 시간 (#372) — 응답 전달이 이 기록으로 호출자를 정한다.
+
+표는 만료 직전까지 재사용되고 (강제 지점이 판정을 표의 만료까지 캐시한다), 받은 A2A 태스크의 마감은
+피호출자의 기본 상한 (``DEFAULT_TASK_TIMEOUT_S`` — 본문의 마감은 줄이기만 한다) 을 넘지 않는다.
+여유는 Control API 왕복 몫 (``CONTROL_OVERHEAD_S``) 이다."""
 
 INVALID_TICKET = "invalid-ticket"
 """표가 없거나, 만료됐거나, 다른 피호출자의 것이거나, 발급받은 신원이 폐기된 판정의 출처."""
@@ -415,6 +423,18 @@ class AccessRegistry:
         until = found.expires_at
         if decision.valid_until is not None:
             until = min(until, decision.valid_until)
+        if decision.allowed:
+            # 응답 전달이 쓸 호출자 — 피호출자의 주장이 아니라 이 확인이 정한다 (#372)
+            now = self.clock()
+            self.store.put_verified(
+                VerifiedTicket(
+                    callee_hash=credential_hash(callee_credential),
+                    ticket_hash=found.ticket_hash,
+                    caller_hash=found.caller_hash,
+                    expires_at=found.expires_at + VERIFIED_TICKET_KEEP_S,
+                ),
+                now,
+            )
         return replace(decision, valid_until=until)
 
     def caller_in_run(self, callee_credential: str, ticket: str, run_id: str) -> RunView:
@@ -451,32 +471,44 @@ class AccessRegistry:
         )
 
     def response_budget(
-        self, callee_credential: str, caller: str
-    ) -> tuple[Identity, DeliveryBudget | None]:
-        """The callee's identity and the budget on ``caller → callee`` in its deployed graph (#372).
+        self, callee_credential: str, ticket_hash: str
+    ) -> tuple[Identity, Identity, DeliveryBudget | None]:
+        """The callee's and the caller's identities and the budget of the call's connection (#372).
 
-        호출자 이름은 피호출자의 주장이다 — 그 호출자가 **이 신원을** 부르도록 선언된 연결만
-        받는다. 그런 연결이 없으면 거절한다 (그 밖의 에이전트 디렉토리에는 쓰지 못하게).
+        호출자는 이 피호출자가 확인한 표의 기록 (``verify_ticket``) 이 정한다 — 피호출자는 표의
+        해시만 내민다. 예산은 그 호출을 허가한 연결 — **호출자 신원의 배포 그래프** 의
+        ``caller → callee`` — 에서 고른다. 기록이 없거나 (다른 피호출자의 표 · 지어낸 해시 포함)
+        만료됐거나, 호출자 신원이 회수됐거나, 연결이 없으면 거절한다.
 
         Raises:
-            AaestroError: FORBIDDEN/``ACC_001`` if the credential is unknown or no such connection
-                is declared in the identity's graph.
+            AaestroError: FORBIDDEN/``ACC_001`` if the credential is unknown, there is no live
+                verification of this ticket by this callee, the caller identity is revoked or no
+                such connection is declared in its graph.
         """
         identity = self.identity_of(callee_credential)
-        baseline = self.baselines.get(ResourceKind.A2A)
-        found = (
-            baseline.connection(identity.graph, caller, identity.agent)
-            if isinstance(baseline, A2ABaseline) and identity.graph
+        record = self.store.verified(identity.credential_hash, ticket_hash)
+        caller = (
+            self.store.identity(record.caller_hash)
+            if record is not None and self.clock() < record.expires_at
             else None
         )
-        if found is None:
+        baseline = self.baselines.get(ResourceKind.A2A)
+        found = (
+            baseline.connection(caller.graph, caller.agent, identity.agent)
+            if isinstance(baseline, A2ABaseline)
+            and caller is not None
+            and caller.revoked_at is None
+            and caller.graph
+            else None
+        )
+        if caller is None or found is None:
             raise AaestroError(
                 category=ErrorCategory.FORBIDDEN,
                 code=ErrorCode.ACC_001,
-                message="no declared connection to deliver this response on",
+                message="no verified call to deliver this response on",
                 agent=identity.agent,
             )
-        return identity, found.response_budget
+        return identity, caller, found.response_budget
 
     def _valid_ticket(
         self, callee_credential: str, ticket: str

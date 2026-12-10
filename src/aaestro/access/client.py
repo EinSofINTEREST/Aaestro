@@ -622,7 +622,16 @@ def _hash(credential: str) -> str:
     return hashlib.sha256(credential.encode()).hexdigest()
 
 
+def ticket_hash(ticket: str) -> str:
+    """The hash the registry keys a ticket by — 레지스트리 ``credential_hash`` 와 같은 값.
+
+    응답 전달이 확인한 표를 가리킬 때 쓴다 (#372) — 표 자체는 control plane 에 다시 보내지 않는다.
+    """
+    return _hash(ticket)
+
+
 __all__ = [
+    "ticket_hash",
     "ACCESS_URL_ENV",
     "ENFORCER_TOKEN_ENV",
     "AccessClient",
