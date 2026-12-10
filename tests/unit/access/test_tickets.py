@@ -340,3 +340,61 @@ def test_the_tightest_response_budget_wins_among_parallel_connections(tmp_path):
     assert found.response_budget.tokens == 30
     assert baseline.connection("one", "beta", "alpha") is None
     assert baseline.connection("missing", "alpha", "beta") is None
+
+
+def _split_graph_world(tmp_path):
+    """G1 은 planner → writer (예산 있음), G2 는 writer 가 있으나 연결이 없다 (#933)."""
+    from aaestro.core.manifest import agent_name
+    from tests.fixtures.access import agent, write
+    from tests.unit.runtime.test_deployments import graph_doc
+
+    for name in ("planner", "writer", "other"):
+        write(tmp_path / "agents" / name / "manifest.yaml", agent(name))
+    g1 = graph_doc("g1", ["planner", "writer"])
+    g1["spec"]["connections"] = [
+        {"caller": "n0", "callee": "n1", "response_budget": {"tokens": 30}}
+    ]
+    write(tmp_path / "graphs" / "g1.yaml", g1)
+    write(tmp_path / "graphs" / "g2.yaml", graph_doc("g2", ["writer", "other"]))
+    catalog = Catalog.under(tmp_path)
+    store = InMemoryAccessStore()
+    registry = AccessRegistry(
+        store=store, catalog=catalog, baselines={ResourceKind.A2A: A2ABaseline(catalog, store)}
+    )
+    caller = registry.issue_identity("planner", "dep-1", graph="g1")
+    callee = registry.issue_identity("writer", "dep-2", graph="g2")
+    return registry, catalog, caller, callee, agent_name
+
+
+def test_a_ticket_from_another_graphs_caller_is_verified_and_gets_that_graphs_budget(tmp_path):
+    """현재 동작 — 표는 피호출자 이름에만 묶여 호출자 그래프 (G1) 의 예산이 적용된다 (#933)."""
+    registry, _, caller, callee, _ = _split_graph_world(tmp_path)
+    ticket, _ = registry.issue_ticket(caller, "writer")
+
+    assert registry.verify_ticket(callee, ticket).allowed
+    _, _, budget = registry.response_budget(callee, credential_hash(ticket))
+
+    assert budget is not None and budget.tokens == 30
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason="#933: 예산 적용 여부 (피호출자 배포 그래프) 와 값 (호출자 그래프) 이 갈린다",
+)
+def test_the_callee_graph_budgeted_callers_include_the_caller_whose_graph_budgets_it(tmp_path):
+    registry, catalog, caller, callee, agent_name = _split_graph_world(tmp_path)
+    ticket, _ = registry.issue_ticket(caller, "writer")
+
+    # runtime/deployments.py 의 budgeted 계산식 (피호출자 배포 그래프 G2 기준)
+    topology = catalog.graph("g2")
+    agent_of_node = {n.id: agent_name(n.agent) for n in topology.spec.nodes if n.agent}
+    budgeted = {
+        agent_of_node[c.caller]
+        for c in topology.spec.connections
+        if c.response_budget is not None
+        and c.caller in agent_of_node
+        and agent_of_node.get(c.callee) == "writer"
+    }
+
+    assert registry.verify_ticket(callee, ticket).allowed
+    assert "planner" in budgeted
