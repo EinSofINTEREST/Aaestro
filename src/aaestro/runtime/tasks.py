@@ -21,7 +21,7 @@ from aaestro.core.agent import SteerRecord, TaskProgress, steer_issuer_problem
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.core.manifest import NAME_PATTERN
-from aaestro.runtime.control import NO_ROUTE
+from aaestro.runtime.control import NO_ROUTE, NOT_A_SEGMENT, is_path_segment
 from aaestro.runtime.lifecycle import AgentState
 
 if TYPE_CHECKING:
@@ -336,11 +336,11 @@ def _ref(launched: LaunchedAgent, err: AaestroError) -> ReplicaRef:
 def _require_identifier(field: str, value: str) -> None:
     """식별자 규칙 (core.identifiers) 으로 거른다 — 값은 싣지 않는다.
 
-    ``.`` · ``..`` 는 경로 segment 로 보낼 수 없다 — 레플리카마다 거절돼 모두 답하지 못한 것으로
-    보이지 않게 묻기 전에 거른다.
+    한 경로 segment 로 라우팅될 수 없는 값 (``control.is_path_segment``) 도 — 레플리카마다 거절돼
+    모두 답하지 못한 것으로 보이지 않게 묻기 전에 거른다.
     """
     problem = identifier_problem(value)
-    reason = "dot_segment" if value in (".", "..") else problem.value if problem else None
+    reason = NOT_A_SEGMENT if not is_path_segment(value) else problem.value if problem else None
     if reason is not None:
         raise AaestroError(
             category=ErrorCategory.VALIDATION,

@@ -1179,8 +1179,8 @@ with a short per-replica limit (`REPLICA_QUERY_TIMEOUT_S`, 3 seconds). It picks 
 same way direct requests do: with several deployments and none named it is `RT_010`
 (`details.deployments`), an agent with no live replica (or none in the named deployment) is
 `NF_001`, and replicas left `Stopped` after a failed removal are not asked — an agent with only
-`Stopped` replicas left is `NF_001` too. One replica's failure
-does not fail the call:
+`Stopped` replicas left is `NF_001` too. One replica's failure does not fail the fan-out query —
+the steer post that follows it does propagate its failure (a `500` is `RT_002`):
 
 - **List** returns `tasks` (each `TaskProgress` plus `deployment_id` and `replica`), `unreachable`
   and `agentd_outdated` (each `{deployment_id, replica, error_code}` — the code only, no value).
@@ -1203,9 +1203,10 @@ does not fail the call:
   and none has it is it `NF_001`.
 
 `ref` and steer id are checked with the identifier rules before any replica is asked (`VAL_002`,
-the field and reason only). `.` and `..` are refused too (`reason: dot_segment`): HTTP clients fold
-them as path segments, so every Control API path id (`cancel`, `steer`, `tasks/{ref}/steer`,
-`steers/{id}`) refuses them before sending.
+the field and reason only). A path id must route as one segment — `.`, `..` and any value with
+`/` are refused (`reason: not_a_segment`): HTTP clients fold dot segments and the agent decodes
+`%2F` before routing. Every Control API path id (`cancel`, `steer`, `tasks/{ref}/steer`,
+`steers/{id}`) and the steer id sent in a body (read back by path) are checked before sending.
 
 ### `POST /v1/runs/{run_id}/cancel`
 

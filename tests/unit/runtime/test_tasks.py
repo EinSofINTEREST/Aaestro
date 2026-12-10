@@ -368,16 +368,17 @@ async def test_steer_record_found_while_another_replica_hangs(monkeypatch):
     assert lookup.replica == 0
 
 
-@pytest.mark.parametrize("value", [".", ".."])
-async def test_dot_segment_ids_are_refused_before_any_replica_is_asked(value):
-    client = FakeClient(records={value: record("s-1")})
+@pytest.mark.parametrize("value", [".", "..", "a/b"])
+async def test_non_segment_ids_are_refused_before_any_replica_is_asked(value):
+    client = FakeClient([progress("r-a")], records={value: record("s-1")})
     tasks = ReplicaTasks(await _with_clients(client))
 
     for call in (
         tasks.steer_record("echo", value),
         tasks.steer("echo", value, "x", by="ops", steer_id="s-1"),
+        tasks.steer("echo", "r-a", "x", by="ops", steer_id=value),
     ):
         with pytest.raises(AaestroError) as caught:
             await call
-        assert caught.value.details["reason"] == "dot_segment"
+        assert caught.value.details["reason"] == "not_a_segment"
     assert client.steers == []

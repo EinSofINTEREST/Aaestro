@@ -391,9 +391,12 @@ class ControlClient:
                 when the agentd predates the route); ``VAL_002`` for a known over-limit refusal or
                 a duplicate id (``details``: ``field=id``, ``reason=duplicate``); else as ``steer``.
         """
+        path = f"/v1/tasks/{_segment(ref, field='ref')}/steer"
+        # 본문의 id 는 steer_record 가 경로로 다시 읽는다 — 읽을 수 없는 id 는 기록되게 두지 않는다
+        _segment(steer_id, field="steer_id")
         response = await self._send(
             "POST",
-            f"/v1/tasks/{_segment(ref, field='ref')}/steer",
+            path,
             body={"text": text, "by": by, "id": steer_id},
             timeout_s=DEFAULT_STEER_TIMEOUT_S,
         )
@@ -777,17 +780,28 @@ def _control_refusal(response: httpx.Response, body: bytes | None = None) -> tup
     return code, refusal[1]
 
 
-def _segment(value: str, *, field: str) -> str:
-    """경로 segment 하나로 인코딩한다.
+NOT_A_SEGMENT = "not_a_segment"
+"""경로 식별자 거절 사유 — 한 경로 segment 로 라우팅될 수 없는 값 (``/`` 포함 · ``.`` · ``..``)."""
 
-    ``.`` · ``..`` 는 httpx 가 접어 다른 경로로 나가므로 거절한다 (값은 싣지 않는다).
+
+def is_path_segment(value: str) -> bool:
+    """Whether ``value`` routes as one path segment of the Control API.
+
+    한 경로 segment 로 라우팅될 수 있는가. ``.`` · ``..`` 는 httpx 가 접고, ``/`` 는 인코딩해도
+    서버가 디코드한 뒤 라우팅해 다른 경로가 된다. runtime 이 Control API 의 유일한 호출자라
+    보내기 전에 여기서 거른다 — 본문으로 보낸 뒤 경로로 다시 읽는 id 도 같다.
     """
-    if value in (".", ".."):
+    return value not in (".", "..") and "/" not in value
+
+
+def _segment(value: str, *, field: str) -> str:
+    """경로 segment 하나로 인코딩한다 — 라우팅될 수 없는 값은 VAL_002 (값은 싣지 않는다)."""
+    if not is_path_segment(value):
         raise AaestroError(
             category=ErrorCategory.VALIDATION,
             code=ErrorCode.VAL_002,
-            message="path identifier is a dot segment",
-            details={"field": field, "reason": "dot_segment"},
+            message="path identifier is not a single segment",
+            details={"field": field, "reason": NOT_A_SEGMENT},
         )
     return quote(value, safe="")
 

@@ -1073,7 +1073,7 @@ runtime (`runtime/tasks.py` `ReplicaTasks`, #936) 은 에이전트의 살아 있
 레플리카마다 짧은 상한 (`REPLICA_QUERY_TIMEOUT_S`, 3초) 을 둔다. 배포는 direct 요청과 같은 규칙으로
 고른다: 배포가 여럿인데 지목하지 않으면 `RT_010` (`details.deployments`), 살아 있는 레플리카가 없거나
 지목한 배포에 없으면 `NF_001` 이고, 제거에 실패해 `Stopped` 로 남은 레플리카에는 묻지 않는다 — `Stopped` 레플리카만 남은 에이전트도 `NF_001` 이다. 한
-레플리카의 실패가 호출을 실패시키지 않는다:
+레플리카의 실패가 fan-out 조회를 실패시키지 않는다 — 그 뒤의 steer POST 는 실패를 그대로 올린다 (`500` 이면 `RT_002`):
 
 - **목록** 은 `tasks` (`TaskProgress` 에 `deployment_id` · `replica` 를 더한 것), `unreachable`,
   `agentd_outdated` (각각 `{deployment_id, replica, error_code}` — 코드만, 값은 없다) 를 돌려준다. 시간
@@ -1093,8 +1093,10 @@ runtime (`runtime/tasks.py` `ReplicaTasks`, #936) 은 에이전트의 살아 있
   아니라 모름이다. 모두 답했는데 없을 때만 `NF_001` 이다.
 
 `ref` 와 steer id 는 레플리카에 묻기 전에 식별자 규칙으로 거른다 (`VAL_002`, 필드와 사유만).
-`.` · `..` 도 거절한다 (`reason: dot_segment`) — HTTP 클라이언트가 경로 segment 로 접으므로 Control API 경로의
-id (`cancel` · `steer` · `tasks/{ref}/steer` · `steers/{id}`) 는 보내기 전에 거른다.
+경로 id 는 한 segment 로 라우팅돼야 한다 — `.` · `..` 와 `/` 가 든 값은 거절한다 (`reason: not_a_segment`).
+HTTP 클라이언트가 점 segment 를 접고 에이전트는 `%2F` 를 디코드한 뒤 라우팅하기 때문이다. Control API 경로의
+id (`cancel` · `steer` · `tasks/{ref}/steer` · `steers/{id}`) 와 본문으로 보내고 경로로 다시 읽는 steer id 를
+보내기 전에 거른다.
 
 ### `POST /v1/runs/{run_id}/cancel`
 

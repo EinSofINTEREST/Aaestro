@@ -1344,10 +1344,10 @@ _PATH_CALLS = [
 ]
 
 
-@pytest.mark.parametrize("value", [".", ".."])
+@pytest.mark.parametrize("value", [".", "..", "a/b", "/"])
 @pytest.mark.parametrize(("call", "expected"), _PATH_CALLS)
-async def test_dot_segment_identifier_is_val_002_and_never_sent(call, expected, value):
-    """httpx 는 `.` · `..` segment 를 접는다 — 보내면 다른 경로에 닿는다."""
+async def test_non_segment_identifier_is_val_002_and_never_sent(call, expected, value):
+    """`.` · `..` 는 httpx 가 접고, `/` 는 서버가 디코드한 뒤 라우팅한다 — 다른 경로에 닿는다."""
     sent: list[httpx.Request] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -1359,8 +1359,26 @@ async def test_dot_segment_identifier_is_val_002_and_never_sent(call, expected, 
             await call(client, value)
 
     assert exc_info.value.code == "VAL_002"
-    assert exc_info.value.details["reason"] == "dot_segment"
+    assert exc_info.value.details["reason"] == "not_a_segment"
     assert set(exc_info.value.details) == {"field", "reason"}
+    assert sent == []
+
+
+@pytest.mark.parametrize("steer_id", ["..", "a/b"])
+async def test_steer_task_refuses_an_id_steer_record_cannot_read_back(steer_id):
+    """본문의 id 는 steer_record 가 경로로 다시 읽는다 — 읽을 수 없는 id 는 POST 전에 거절한다."""
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(202, json={"status": "queued"})
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.steer_task("r-1", "x", by="ops", steer_id=steer_id)
+
+    assert exc_info.value.code == "VAL_002"
+    assert exc_info.value.details == {"field": "steer_id", "reason": "not_a_segment"}
     assert sent == []
 
 
@@ -1375,6 +1393,6 @@ async def test_path_identifiers_are_one_encoded_segment(call, expected):
         return httpx.Response(202, json={"status": "queued"})
 
     async with client_with(handler) as client:
-        await call(client, "a/b?c#d")
+        await call(client, "a?c#d%")
 
-    assert raw_paths == [expected.format("a%2Fb%3Fc%23d").encode()]
+    assert raw_paths == [expected.format("a%3Fc%23d%25").encode()]
