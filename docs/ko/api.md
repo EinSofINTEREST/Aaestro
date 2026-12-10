@@ -998,7 +998,7 @@ run 의 결과를 확인하고, 방향이 중요했다면 다시 제출한다. �
 |---|---|---|
 | `404` | `NF_001` | 모르는 run 이거나, 진행 중인 태스크가 없거나 (끝났거나 두 노드 사이), 지목한 `node` 가 실행 중이 아니거나, 에이전트가 아직 루프에 들어가지 않았거나 (노드가 방금 배정됐다 — 다시 시도한다), 지시가 닿기 직전에 태스크가 끝났다. 어느 것인지는 `message` 가 말한다. |
 | `400` | `VAL_002` | 본문이 형식에 맞지 않거나 모르는 키가 있다. `text` 가 비었거나 4000자를 넘는다. `by` 가 비었거나 공백뿐이거나 200자를 넘거나 제어문자·개행을 담았다. 그 태스크에 이미 8건이 대기 중이다. 여러 노드가 실행 중인데 `node` 를 생략했다 (details 의 `running` 에 목록). 그 노드에 진행 중인 태스크가 둘 이상이라 노드 이름으로 가를 수 없다 (`task_ids` 에 목록). |
-| `501` | 레거시 모양 ([에러](#에러)) | 이 control plane 이 그 run 을 구동하지 않거나 (위 resume 참고), 에이전트의 실행기가 steer 를 지원하지 않는다 — 구현하지 않은 커스텀 `spec.entrypoint`. `200` 으로 답하는 일은 없다. |
+| `501` | 레거시 모양 ([에러](#에러)) | 이 control plane 이 그 run 을 구동하지 않거나 (위 resume 참고), 에이전트의 실행기가 steer 를 지원하지 않는다 — `intervene` 훅을 구현하지 않은 커스텀 `spec.entrypoint`. `200` 으로 답하는 일은 없다. |
 
 **Direct 태스크.** `direct-` run id ([direct 스트림](#direct-요청) 의 `x-aaestro-run` 헤더) 도
 같은 방법으로 steer 한다. run 저장소를 먼저 본다 — 거기에 기록이 있으면 (새 제출은 `direct-…` id 를
@@ -1025,8 +1025,7 @@ steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전�
 
 control plane 아래, 에이전트 자신의 Control API (runtime 토큰만 — 다른 라우트와 같은 인증 · 식별자
 검증 · 4 MiB 본문 상한) 에는 실행 중인 태스크를 참조로 지목하고 지시가 어떻게 됐는지 따라가는 라우트
-셋이 있다. 이를 쓰는 control plane 라우트는 후속 (#937) 이고, runtime fan-out (#936), 커스텀
-실행기의 `intervene` 훅 (#940) 도 후속이다.
+셋이 있다. 이를 쓰는 control plane 라우트는 후속 (#937) 이고, runtime fan-out (#936) 도 후속이다.
 
 | 에이전트 라우트 | |
 |---|---|
@@ -1059,8 +1058,26 @@ Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 다�
 `steerable` · `unsteerable` 은 참고 정보이지 강제 조건이 아니다. 칸을 기다리는 중 (`not_started`) 인 `ref` 는
 실행기 창구가 아직 없어 `404` (`NF_001`) 다. `turn_limit` 인 실행에 보낸 지시는 `202` 로 접수되지만 반영되지
 않는다 — 기본 실행기는 `dropped` (`turn_limit`) 로 남기되 그 마지막 모델 호출이 실패 · 취소 · timeout 으로 끝나면
-`dropped` (`task_ended`) 이고, 커스텀 실행기는 태스크가 끝날 때 `dropped` (`task_ended`) 로 남긴다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고
+`dropped` (`task_ended`) 이고, 커스텀 실행기는 `intervene` 으로 달리 알리지 않으면 태스크가 끝날 때 `dropped` (`task_ended`) 로 남긴다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고
 실제로 지시를 반영하는 것은 먼저 시작한 실행일 수 있다.
+
+커스텀 실행기 (`spec.entrypoint`) 는 선택 훅 `BaseAgent.intervene(key, intervention)` 으로 지시를 받는다
+(#940). 실행기에 `steer` 메서드가 없고 이 훅을 재정의했으면 (`BaseAgent` 를 상속하지 않은 실행기는 메서드만
+있으면) 두 steer 라우트가 지시를 훅에 넘긴다. 그 전에 에이전트가 키가 실행 중인지 (아니면 실행기에 묻지 않고
+`404` `NF_001`) 보고, 기본 실행기와 같은 상한 (`400` `VAL_002`, 같은 문구 · `details`) 을 적용한다. 훅이 던진
+`AaestroError` 는 그대로 돌아가고 그 지시는 기록에 남지 않는다. `Intervention` 은 `text` · `by` · `steer_id` 를
+싣고 (`repr` 에 본문이 없다), 실행기는 지시를 대화에 넣으면 `intervention.applied(turn)`, 넣지 못하면
+`intervention.dropped(reason)` 로 알린다 — 처음 알림만 센다. 알리지 않은 지시는 그 키의 모든 실행이 끝나면
+`dropped` (`task_ended`) 다. 알리지 않은 지시는 대기 건수 상한과 `pending_steers` 에 든다 — 실행기가
+`progress()` 를 알려도 대기 수는 에이전트가 센 값이다. 칸을 기다리는 실행은 기본 경로와 같다: `not_started` 로
+보고하고 훅에 넘기지 않는다 (그 `ref`, 그리고 어느 실행도 시작하지 않은 `task_id` 는 `404` `NF_001`). 같은 키가
+겹쳐 돌면 실행기는 (다른 steer 와 같이) 먼저 시작한 실행에 지시를 반영해야 한다 — 에이전트는 그 키의 모든
+실행이 끝날 때까지 기록을 `queued` 로 둔다. 훅 경로의 로그는 기본 실행기와 같고 본문은 없다: `steer queued`
+(`run_id` · `pending` 포함), 그리고 결말마다 한 번 `steer applied` · `steer dropped, turn limit reached` ·
+`steer dropped, task ended before the next turn boundary` (`steer_ids` 포함, id 없는 지시는 빈 목록).
+`steer queued` 는 훅을 부르기 전에 남기고, 훅이 던지면 WARN `steer refused by executor` (`error_code`,
+`AaestroError` 가 아니면 `exception_type`) 가 결말이다. 기본 훅을
+그대로 둔 실행기와 echo 실행기는 여전히 `501` 이다.
 
 레코드는 에이전트가 쥔다 — id 는 호출자가 발급하고 control plane 은 저장하지 않는다. 종결된 레코드
 (`applied` · `dropped`) 는 `MAX_STEER_RECORDS` (256) 까지 먼저 들어온 것부터 버리고, 컨테이너가

@@ -1091,7 +1091,7 @@ Refusals:
 |---|---|---|
 | `404` | `NF_001` | The run is unknown; or it has no task in flight (finished, or between two nodes); or the named `node` is not running; or the agent has not entered its loop yet (the node was dispatched a moment ago — try again); or the task ended just before the instruction arrived. The `message` says which. |
 | `400` | `VAL_002` | The body is malformed or has an unknown key; `text` is empty or longer than 4000 characters; `by` is empty or only whitespace, longer than 200 characters, or contains control characters or a line break; 8 instructions are already waiting on that task; several nodes are running and `node` was omitted (`running` in the details lists them); or the node has more than one task in flight, which a node name cannot tell apart (`task_ids` lists them). |
-| `501` | legacy shape ([Errors](#errors)) | This control plane does not drive the run (see resume above), or the agent's executor does not support steering — a custom `spec.entrypoint` that does not implement it. Never answered as `200`. |
+| `501` | legacy shape ([Errors](#errors)) | This control plane does not drive the run (see resume above), or the agent's executor does not support steering — a custom `spec.entrypoint` that does not implement the `intervene` hook. Never answered as `200`. |
 
 **Direct tasks.** A `direct-` run id (from the `x-aaestro-run` header of a [direct
 stream](#direct-requests)) is steered the same way. The run store is checked first: a graph run
@@ -1123,8 +1123,7 @@ on the task stream carries it.
 Below the control plane, the agent's own Control API (runtime token only — the same
 authentication, identifier checks and 4 MiB body limit as its other routes) has three routes
 for addressing a running task by reference and following what became of an instruction. The
-control plane routes that use them are a follow-up (#937), as are the runtime fan-out (#936)
-and the custom-executor `intervene` hook (#940).
+control plane routes that use them are a follow-up (#937), as is the runtime fan-out (#936).
 
 | Agent route | |
 |---|---|
@@ -1162,9 +1161,33 @@ waiting for a slot (`not_started`) has no executor queue yet, so a steer to it i
 (`NF_001`). An instruction sent to an execution at `turn_limit` is accepted (`202`) but not
 applied: the default executor records it `dropped` (`turn_limit`) — or `dropped` (`task_ended`)
 if that last model call fails, is cancelled or times out — and a custom executor records it
-`dropped` (`task_ended`) when the task ends. If the same key runs twice
+`dropped` (`task_ended`) when the task ends unless it reports otherwise through `intervene`. If the same key runs twice
 at once, the record's `ref` is the one you sent, while the execution that actually applies the
 instruction may be the one that started first.
+
+A custom executor (`spec.entrypoint`) receives steers through the optional
+`BaseAgent.intervene(key, intervention)` hook (#940). When the executor has no `steer` method and
+overrides the hook (an executor that does not subclass `BaseAgent` only needs the method), both
+steer routes hand the instruction to it. Before that, the agent checks that the key is running
+(`404` `NF_001` otherwise, without asking the executor) and applies the same limits as the default
+executor (`400` `VAL_002`, same messages and `details`). An `AaestroError` raised by the hook is
+returned as is and the instruction is not recorded. `Intervention` carries `text`, `by` and
+`steer_id` (its `repr` leaves the text out); the executor calls `intervention.applied(turn)` when
+the instruction enters its conversation and `intervention.dropped(reason)` when it cannot — only
+the first call counts. An instruction it never reports becomes `dropped` (`task_ended`) once every
+execution of that key has ended. Unreported instructions count toward the pending limit and
+`pending_steers` — the agent's own count, even when the executor also reports `progress()`. An
+execution still waiting for a slot behaves as on the default path: it is reported `not_started`
+and is never handed to the hook (`404` `NF_001` for its `ref`, and for a `task_id` none of whose
+executions has started). If the same key runs twice at once, the executor must apply the
+instruction to the execution that started first (as any steer) — the agent keeps the record
+`queued` until every execution of that key has ended. The hook path logs what the default executor
+logs, without the text: `steer queued` (with `run_id` and `pending`), then once per outcome
+`steer applied`, `steer dropped, turn limit reached` or `steer dropped, task ended before the next
+turn boundary` (with `steer_ids`, empty for an instruction without an id). `steer queued` is written
+before the hook is called; if the hook raises, the outcome is a warning `steer refused by executor`
+(with `error_code`, or `exception_type` for an exception that is not an `AaestroError`). An executor that keeps
+`BaseAgent`'s default hook, and the echo executor, still answer `501`.
 
 The agent holds the records; the control plane does not store them (the caller issues the id).
 Resolved records (`applied`, `dropped`) are kept first-in-first-out up to
