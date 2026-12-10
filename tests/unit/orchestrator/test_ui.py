@@ -85,6 +85,9 @@ def test_the_client_covers_every_ui_facing_route():
         "/resume",
         "/materials",
         "/image",
+        "/v1/tasks",
+        "/steer?",
+        "/steers/",
     ):
         assert path in source, path
 

@@ -1,7 +1,7 @@
 // 페이지 글루 — DOM 만 다룬다. REST 는 client.js 가, 선언 문서의 모양도 client.js 가 안다.
 import { agentsOfGraph, ApiError, bumpPatch, createClient, formatPairs,
-  hiddenDeclarations, materialPathProblem, modelChangeNotices, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
-  unbuiltAgents, UNLISTED_SUFFIX, withSelected } from "./client.js";
+  hiddenDeclarations, materialPathProblem, steerState, modelChangeNotices, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
+  unbuiltAgents, UNLISTED_SUFFIX, UNSTEERABLE_REASONS, unsteerableReason, withSelected } from "./client.js";
 
 const $ = (selector) => document.querySelector(selector);
 const el = (tag, props = {}, children = []) => {
@@ -732,6 +732,117 @@ function watch(runId) {
   };
   setTimeout(tick, 1000);
 }
+
+// --- 실행 중 작업 · 개입 (#939) ---------------------------------------------------
+// 태스크 하나에 지시 하나 — 일괄 개입은 없다 (#937). 레코드는 agentd 가 쥐므로 결말까지 조회한다
+
+const taskKey = (t) => `${t.deployment_id}/${t.agent}/${t.ref}`;
+const liveTasks = new Map();
+const unsupported = new Set(); // 501 을 받은 실행 — progress 가 아직 steerable 이어도 막는다
+const sentSteers = new Map(); // steer_id → {agent, deployment_id, task_id, state, done}
+let tasksBusy = false;
+
+function steerReason(task) {
+  if (!task) return "진행 중인 작업이 없음";
+  if (unsupported.has(taskKey(task))) return UNSUPPORTED_REASON;
+  return unsteerableReason(task);
+}
+const UNSUPPORTED_REASON = UNSTEERABLE_REASONS.executor_unsupported;
+const STEER_CLASS = { queued: "status-running", applied: "status-completed", dropped: "status-failed" };
+// 같은 task_id 라도 배포 · 레플리카 · peer 호출자 · ref 가 다르면 다른 실행이다 (02 Steering 9)
+const taskSource = (t) => (t.source === "peer" ? `peer ← ${t.a2a_caller}` : t.source);
+const taskLabel = (t) => `${t.agent} · ${t.deployment_id} #${t.replica} · ${taskSource(t)} · ${t.run_id}${t.node_id ? ` · ${t.node_id}` : ""} · ${t.task_id} · ref ${t.ref}`;
+
+function syncSteerForm() {
+  const reason = steerReason(liveTasks.get($("#steer-task").value));
+  $("#steer-text").disabled = reason !== null;
+  $("#steer-form button").disabled = reason !== null;
+  $("#steer-reason").textContent = reason ? `개입 불가: ${reason}` : "";
+}
+
+function renderSteers() {
+  $("#steers tbody").replaceChildren(...[...sentSteers].map(([id, s]) => el("tr", {}, [
+    el("td", { textContent: id }),
+    el("td", { textContent: s.agent }),
+    el("td", { textContent: s.task_id }),
+    el("td", { textContent: s.state, className: STEER_CLASS[s.state.split(" ")[0]] || "muted" }),
+  ])));
+}
+
+async function loadTasks() {
+  let view;
+  try { view = await api.tasks(); }
+  catch (err) {
+    // 낡은 목록에 개입을 보내지 않게 비우고 입력을 막는다
+    liveTasks.clear();
+    $("#tasks tbody").replaceChildren();
+    fillSelect("#steer-task", []);
+    syncSteerForm();
+    $("#tasks-note").textContent = accessOff(err) ? "이 control plane 은 배포 저장소가 없어 작업을 조회할 수 없습니다" : `작업 조회 실패: ${err.message}`;
+    return;
+  }
+  liveTasks.clear();
+  for (const t of view.tasks) liveTasks.set(taskKey(t), t);
+  const gaps = [["응답 없음", view.unreachable], ["옛 agentd", view.agentd_outdated], ["묻지 못함", view.skipped]]
+    .filter(([, list]) => (list || []).length).map(([label, list]) => `${label} ${list.length}`);
+  $("#tasks-note").textContent = gaps.length ? `일부 레플리카를 보지 못했습니다 — ${gaps.join(", ")}` : "";
+  $("#tasks tbody").replaceChildren(...view.tasks.map((t) => el("tr", {}, [
+    el("td", { textContent: t.agent }),
+    el("td", { textContent: `${t.deployment_id} #${t.replica}` }),
+    el("td", { textContent: taskSource(t) }),
+    el("td", { textContent: `${t.run_id}${t.node_id ? ` · ${t.node_id}` : ""}` }),
+    el("td", { textContent: `${t.turn} / ${t.max_turns}` }),
+    el("td", { textContent: `${t.phase || ""}${t.last_tool ? ` (${t.last_tool})` : ""}` }),
+    el("td", { textContent: steerReason(t) || `가능${t.pending_steers ? ` · 대기 ${t.pending_steers}` : ""}` }),
+  ])));
+  fillSelect("#steer-task", view.tasks.map((t) => [taskKey(t), taskLabel(t)]));
+  syncSteerForm();
+}
+
+async function pollSteers() {
+  for (const [id, s] of sentSteers) {
+    if (s.done) continue;
+    try {
+      const { record } = await api.steerRecord(s.agent, s.deployment_id, id);
+      s.state = steerState(record);
+      s.done = Boolean(record) && record.state !== "queued";
+    } catch (err) {
+      const gone = err instanceof ApiError && err.code === "NF_001";
+      s.state = gone ? "없음 (레코드가 사라졌습니다)" : steerState(null);
+      s.done = gone;
+    }
+  }
+  renderSteers();
+}
+
+async function tickTasks() {
+  if (tasksBusy || document.hidden || !$("#tab-runs").classList.contains("active")) return;
+  tasksBusy = true;
+  try { await Promise.all([loadTasks(), pollSteers()]); } finally { tasksBusy = false; }
+}
+
+$("#steer-task").addEventListener("change", syncSteerForm);
+$("#steer-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const task = liveTasks.get($("#steer-task").value);
+  const text = $("#steer-text").value.trim();
+  if (!task || steerReason(task)) return syncSteerForm();
+  if (!text) return report(new Error("지시를 적으세요"));
+  try {
+    const sent = await api.steer(task.agent, task.deployment_id, task.ref, text);
+    sentSteers.set(sent.steer_id, { agent: task.agent, deployment_id: task.deployment_id, task_id: task.task_id, state: "queued", done: false });
+    $("#steer-text").value = "";
+    status(`개입 접수: ${sent.steer_id} → ${task.agent} (${task.task_id})`);
+    renderSteers();
+  } catch (err) {
+    if (!(err instanceof ApiError && err.status === 501)) return report(err);
+    unsupported.add(taskKey(task));
+    syncSteerForm();
+    status(`개입 불가: ${UNSUPPORTED_REASON}`, true);
+  }
+});
+setInterval(tickTasks, 2000);
+document.querySelector("#tabs button[data-tab=runs]").addEventListener("click", tickTasks);
 
 // --- 권한 (#283) -----------------------------------------------------------------
 
