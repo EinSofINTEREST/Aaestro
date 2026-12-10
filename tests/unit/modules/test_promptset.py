@@ -508,3 +508,8 @@ def test_render_dict_with_other_keys_still_fails_type_check(promptset):
         promptset.render("research", query={"summary": "s", "tokens": 9, "x": 1})
 
     assert exc_info.value.code == "MOD_004"
+
+
+def test_delivered_shaped_default_fails_the_type_check_at_load():
+    with pytest.raises(ValueError, match="default value does not match"):
+        VariableSpec(type="integer", default={"summary": "s", "tokens": 9})
