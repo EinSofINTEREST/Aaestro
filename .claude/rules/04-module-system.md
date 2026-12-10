@@ -779,14 +779,21 @@ connections:
    노드 입력이면 노드 실패이고 service run 에서는 기존 실패 규칙 그대로 iteration 실패로 세어 `max_failure_streak`
    뒤 `GRAPH_005` 다. A2A 응답이면 피호출자 태스크가 `VAL_002` 로 끝난다
 6. **치환 객체는 모든 선언 타입에서 받는다**: promptset 변수 검증이 선언 타입과 무관하게 치환 객체를 받는다.
-   키 집합이 정확히 `{summary, artifact_ref, tokens}` 또는 `{summary, tokens}` 인 객체만 치환으로 읽고,
-   이미 치환된 값은 다시 치환하지 않는다
+   치환으로 읽는 것은 키 집합이 정확히 `{summary, artifact_ref, tokens}` 또는 `{summary, tokens}` 이고
+   값도 맞는 객체뿐이다 — `summary` 는 200자 (`SUMMARY_CHARS`) 이하 문자열, `tokens` 는 양의 정수 (불리언 제외),
+   `artifact_ref` 는 (있으면) `artifact://orchestrator--delivered/` 접두에 저장소가 쓰기로 받는 key 다.
+   모양만 흉내 낸 값은 일반 값이라 예산을 받는다 (`is_delivered_value`). 이미 치환된 값은 다시 치환하지 않는다.
+   이 예외는 렌더되는 값에만 적용된다 — 선언된 `default` 가 치환 모양이어도 타입 검사를 받는다 (로드 `MOD_003`)
 7. **예산에 못 닿아도 계속한다**: 큰 값을 다 치환해도 합이 예산을 넘으면 (치환 객체의 최소 크기 · 값이 많음) 실패하지
    않고 전달한다. 로그 `node input delivered under budget` · `a2a response delivered under budget` 의
    `within_budget=false` 가 그 경우다 (`overflow`, `fields` 포함, 값은 싣지 않는다)
 8. **받는 쪽 안내**: 치환된 입력 값이 있으면 렌더된 프롬프트 뒤 · 회상 앞에 `[aaestro]` 안내 part 가 붙어 요약이
-   원문이 아니고 `artifact_ref` 가 있는 값은 `artifact_read` 로 읽을 수 있다고 알린다. 치환이 없으면 모델에 가는
-   메시지는 바이트 단위로 같다. 노드 입력은 재시도 밖에서 한 번만 치환한다 (재시도가 같은 참조를 다시 보낸다)
+   원문이 아니고 `artifact_ref` 가 있는 값은 `artifact_read` 로 읽을 수 있다고 알린다. `ask_peer` 가 있다고 `artifact_read` 를
+   늘 광고하지 않는다 — 태스크 입력에 원문 참조가 있는 치환이 있을 때, 또는 원문 참조가 있는 치환 응답을 `ask_peer` 가 받은
+   다음 턴부터 광고한다. 예산이 없으면 모델에 가는 tools 와 메시지는 바이트 단위로 같다. 치환된 `ask_peer` 응답이 오면
+   프레임워크 안내 (`PEER_DELIVERY_NOTICE`) 가 tool 결과 뒤 user 턴의 part 로 붙는다 (02 Steering 과 같은 턴 경계 —
+   도구 결과 본문은 데이터라 거기 둔 안내는 무력화된다). 마지막 회차 (다음 모델 호출 없음) 에는 붙지 않고, 치환 수는
+   Tool Result Cap 으로 잘리기 전의 원래 결과로 센다. 노드 입력은 재시도 밖에서 한 번만 치환한다 (재시도가 같은 참조를 다시 보낸다)
 9. **원문 저장소**: `reference` 는 `orchestrator.state_artifact_root` 가 필요하다 (`GRAPH_001`) — 배포 검증과
    run 시작 (제출 · 재개 · fork · service) 이 같은 판정으로 보며, 배포 검증은 노드와 연결 양쪽을, run 시작은 노드를 본다.
    로컬 CLI (`aaestro deploy` · `validate`) 는 state 압축과 같은 방식으로 루트를 푼다. 로컬 `aaestro run` 은 노드의 원문을
