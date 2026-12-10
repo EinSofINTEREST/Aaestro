@@ -1011,6 +1011,45 @@ steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전�
 닿지 않으며, 그 로그 줄에는 사유만 있고 값은 없다 (`node` · `run_id` 는 `details` 에 필드 이름). 지시 본문은 로그에 남기지 않는다
 (길이만). 태스크 스트림의 `steer` 이벤트에는 실린다.
 
+#### 에이전트 쪽 태스크 표와 steer 레코드
+
+control plane 아래, 에이전트 자신의 Control API (runtime 토큰만 — 다른 라우트와 같은 인증 · 식별자
+검증 · 4 MiB 본문 상한) 에는 실행 중인 태스크를 참조로 지목하고 지시가 어떻게 됐는지 따라가는 라우트
+셋이 있다. 이를 쓰는 control plane 라우트는 후속 (#937) 이고, runtime fan-out (#936), 마지막
+경계에 닿은 steer 를 위한 한 턴 더 (#935), 커스텀 실행기의 `intervene` 훅 (#940) 도 후속이다.
+
+| 에이전트 라우트 | |
+|---|---|
+| `GET /v1/tasks` | `{"tasks": [TaskProgress]}` — 이 레플리카에서 실행 중인 태스크 전부: 그래프 노드, direct 태스크, A2A 로 peer 에게서 받은 태스크. |
+| `POST /v1/tasks/{ref}/steer` | 본문 `{"text", "by", "id"}`, `202` `{"status": "queued"}`. 모르는 `ref` 는 `404` (`NF_001`), 기존 steer 상한 · 형식이 틀린 `ref` / `id` · 이미 쓴 `id` (`details`: `field: id`, `reason: duplicate`) 는 `400` (`VAL_002`), steer 를 모르는 실행기는 `501` (`unsupported`). |
+| `GET /v1/steers/{id}` | `SteerRecord`. 모르는 id 는 `404` (`NF_001`). |
+| `POST /v1/steer/{task_id}` | 그대로이되 선택 필드 `id` 를 받는다 — 있으면 같은 레코드를 남긴다. |
+
+`TaskProgress` 필드: `ref`, `task_id`, `source` (`graph` · `direct` · `peer` — 호출자가 있으면
+`peer`, run id 가 `direct-` 로 시작하면 `direct`, 나머지는 `graph`), `a2a_caller`, `run_id`,
+`node_id`, `graph`, `started_at`, `turn` (0 부터, `steer` 이벤트가 싣는 번호와 같다), `max_turns`,
+`phase` (`waiting` · `model` · `tools` · `null`), `last_tool` (이름만 — 인자는 싣지 않는다),
+`steerable`, `unsteerable` (안 되는 이유: `executor_unsupported` · `decision_task` · `turn_limit` ·
+`queue_full` · `not_started`), `pending_steers`.
+
+`ref` 는 에이전트가 실행마다 발급하는 불투명한 값이다. 권한 경계가 아니다 — runtime 토큰 뒤에서만
+닿는다. peer 에게서 받은 태스크는 `task_id` 만으로 가리킬 수 없으므로 (키가 호출자와 `task_id` 다)
+`ref` 로 지목한다. `ref` 로 보낸 지시는 그 실행의 대기열로 가고, 우연히 같은 `task_id` 를 가진
+Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 다른 steer 와 같이 먼저 시작한 실행이
+창구를 쥔다. 에이전트가 peer 에게 위임한 태스크를 지목할 수 있는 곳은 여기뿐이다 — control plane
+에서는 여전히 지목할 수 없다.
+
+`SteerRecord` 필드: `steer_id`, `task_id`, `ref`, `state` (`queued` · `applied` · `dropped`), `turn`
+(applied 일 때 — 실행기가 지시를 넣은 회차), `reason` (dropped 일 때: `task_ended` · `turn_limit`),
+`text_chars`, `queued_at`, `resolved_at`. 본문은 레코드에 없다. 태스크가 끝날 때 남은 `queued` 는
+`dropped` (`task_ended`) 가 된다 — 기본 실행기와 커스텀 실행기가 에이전트의 같은 추적을 쓴다.
+
+레코드는 에이전트가 쥔다 — id 는 호출자가 발급하고 control plane 은 저장하지 않는다. 종결된 레코드
+(`applied` · `dropped`) 는 `MAX_STEER_RECORDS` (256) 까지 먼저 들어온 것부터 버리고, 컨테이너가
+재시작하면 사라진다 — 감사 기록이 아니다 (감사는 로그: `steer queued` 는 `steer_id`, `steer applied`
+와 `steer dropped, task ended before the next turn boundary` 는 `steer_ids` 를 싣는다). 태스크 스트림의
+`steer` 이벤트는 이제 보고하는 지시의 `steer_id` 를 싣는다.
+
 ### `POST /v1/runs/{run_id}/cancel`
 
 지금 진행 중인 [direct 태스크](#direct-요청) 를 취소한다. 본문은 없다 — 보내도 무시된다: 내용은
