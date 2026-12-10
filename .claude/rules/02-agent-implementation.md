@@ -646,6 +646,10 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    - `GET /v1/steers/{id}` 의 `SteerRecord`: `steer_id`, `task_id`, `ref`, `state` (`queued` | `applied` |
      `dropped`), `turn` (applied), `reason` (dropped: `task_ended` | `turn_limit`), `text_chars`, `queued_at`,
      `resolved_at`. 본문은 싣지 않는다. 모르는 id 는 `NF_001`
+   - `steerable` · `unsteerable` 은 참고 정보이지 강제 조건이 아니다: 칸을 기다리는 중 (`not_started`) 인 `ref` 는 실행기
+     창구가 아직 없어 `NF_001` (404) 이고, `turn_limit` 인 실행에 보낸 지시는 202 로 접수되지만 반영되지 않고 태스크가
+     끝나면 `dropped` (`task_ended`) 다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고 실제로 반영하는 것은
+     먼저 시작한 실행일 수 있다
    - 레코드는 agentd 가 쥔다 — steer id 는 호출자가 발급하고 control plane 은 저장하지 않는다. 종결 상태
      (applied · dropped) 는 FIFO 상한 `MAX_STEER_RECORDS` (256) 로 오래된 것부터 버리고, 컨테이너가 재시작하면
      사라진다 (Statelessness — 감사 기록이 아니다. 감사는 로그)

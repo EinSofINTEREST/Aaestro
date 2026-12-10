@@ -1040,9 +1040,14 @@ Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 다�
 에서는 여전히 지목할 수 없다.
 
 `SteerRecord` 필드: `steer_id`, `task_id`, `ref`, `state` (`queued` · `applied` · `dropped`), `turn`
-(applied 일 때 — 실행기가 지시를 넣은 회차), `reason` (dropped 일 때: `task_ended` · `turn_limit`),
+(applied 일 때 — 실행기가 지시를 넣은 회차), `reason` (dropped 일 때: `task_ended` · `turn_limit` — `turn_limit` 은 아직 어떤 코드도 내지 않는다. 마지막 턴 처리 (#935) 부터 나온다),
 `text_chars`, `queued_at`, `resolved_at`. 본문은 레코드에 없다. 태스크가 끝날 때 남은 `queued` 는
 `dropped` (`task_ended`) 가 된다 — 기본 실행기와 커스텀 실행기가 에이전트의 같은 추적을 쓴다.
+
+`steerable` · `unsteerable` 은 참고 정보이지 강제 조건이 아니다. 칸을 기다리는 중 (`not_started`) 인 `ref` 는
+실행기 창구가 아직 없어 `404` (`NF_001`) 다. `turn_limit` 인 실행에 보낸 지시는 `202` 로 접수되지만 반영되지
+않고, 태스크가 끝나면 `dropped` (`task_ended`) 가 된다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고
+실제로 지시를 반영하는 것은 먼저 시작한 실행일 수 있다.
 
 레코드는 에이전트가 쥔다 — id 는 호출자가 발급하고 control plane 은 저장하지 않는다. 종결된 레코드
 (`applied` · `dropped`) 는 `MAX_STEER_RECORDS` (256) 까지 먼저 들어온 것부터 버리고, 컨테이너가

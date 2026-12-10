@@ -1141,9 +1141,16 @@ to a peer can be addressed — from the control plane it still cannot.
 
 `SteerRecord` fields: `steer_id`, `task_id`, `ref`, `state` (`queued`, `applied` or
 `dropped`), `turn` (when applied — the turn the executor added it at), `reason` (when dropped:
-`task_ended` or `turn_limit`), `text_chars`, `queued_at` and `resolved_at`. The text is never in
+`task_ended` or `turn_limit` — nothing emits `turn_limit` yet; it comes with the last-turn handling, #935), `text_chars`, `queued_at` and `resolved_at`. The text is never in
 the record. Whatever is still `queued` when the task ends becomes `dropped` (`task_ended`) —
 the default and custom executors share the same tracking in the agent.
+
+`steerable` and `unsteerable` are information, not enforced conditions. A `ref` whose task is still
+waiting for a slot (`not_started`) has no executor queue yet, so a steer to it is `404`
+(`NF_001`). An instruction sent to an execution at `turn_limit` is accepted (`202`) but not
+applied, and becomes `dropped` (`task_ended`) when the task ends. If the same key runs twice
+at once, the record's `ref` is the one you sent, while the execution that actually applies the
+instruction may be the one that started first.
 
 The agent holds the records; the control plane does not store them (the caller issues the id).
 Resolved records (`applied`, `dropped`) are kept first-in-first-out up to
