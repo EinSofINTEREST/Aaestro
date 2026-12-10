@@ -2004,19 +2004,25 @@ bearer 는 `verify` 와 같이 피호출자 자신의 신원이다.
 {"output": {"findings": {"summary": "…", "artifact_ref": "artifact://orchestrator--delivered/…", "tokens": 9120}}}
 ```
 
-연결이 `response_budget` 을 선언하면 피호출자는 완료된 A2A 응답의 `output` 을 답하기 전에 여기로 넘긴다
+본문은 `{ticket_hash, run_id, a2a_task_id, output}` 이다 (`ticket_hash` 는 sha256 hex 64자, `caller` · 배포 필드는
+`400` 으로 거절한다). 연결이 `response_budget` 을 선언하면 피호출자는 완료된 A2A 응답의 `output` 을 답하기 전에 여기로 넘긴다
 (#372). 어느 호출자가 예산 대상인지는 runtime 이 넣는 `AAESTRO_A2A_BUDGETED` 로 안다 (이름만 — 예산 값은
-control plane 만 안다). control plane 이 피호출자의 그래프에서 `caller → callee` 연결의 예산을 적용해
+control plane 만 안다). control plane 이 호출자 신원의 그래프에서 `caller → callee` 연결의 예산을 적용해
 `{"output": …}` 로 돌려준다:
 
 - 예산 안이거나 예산이 없으면 `output` 은 그대로다. 넘으면 최상위 값 중 큰 것부터
   `{summary, artifact_ref, tokens}` (`reference`, 요약은 앞 200자) 또는 `{summary, tokens}` (`truncate`) 로
   치환하고, `fail` 은 `VAL_002` (`details.kind: budget`) 이다. 같은 두 에이전트를 잇는 연결이 여럿이면
   `tokens` 가 가장 작은 것이 이긴다.
-- `reference` 는 원문을 피호출자 배포 안의 **호출자의** 전달 디렉토리 (위 참조) 에 쓰므로 호출자만 읽는다.
-  `orchestrator.state_artifact_root` 나 배포를 알 수 없으면 `GRAPH_001` 이다.
-- bearer 는 피호출자 자신의 신원이다. 호출자 이름은 피호출자의 주장이라, 그 그래프에 그 호출자에서 이 신원으로
-  가는 연결이 선언돼 있어야 하고 아니면 `403` (`ACC_001`) 이다. 본문 상한은 4 MiB 다.
+- `reference` 는 원문을 **호출자 배포의** 호출자 전달 디렉토리 (위 참조, 배포 간 호출이면 호출자 쪽) 에 쓰므로
+  호출자만 읽는다. `orchestrator.state_artifact_root` 나 배포를 알 수 없으면 `GRAPH_001` 이다. 응답에 피호출자 자신이
+  받은 원문을 가리키는 참조가 실리면 그 원문을 호출자 디렉토리로 복사하고 참조를 다시 쓴다 (원문이 없는 참조는 원시
+  값으로 예산을 다시 받는다).
+- bearer 는 피호출자 자신의 신원이다. 호출자 · 배포 · 그래프는 피호출자의 주장이 아니라 이 피호출자가 확인 (허용) 한
+  표의 레지스트리 기록에서 정하고, 기록은 표 만료 + 태스크 최대 마감 (`VERIFIED_TICKET_KEEP_S`) 동안 남는다. 기록이
+  없거나 만료됐거나 다른 피호출자의 것, 지어낸 해시, 회수된 호출자, 호출자 그래프에 연결 없음은 `403` (`ACC_001`) 이다.
+  A2A 입구 (레지스트리 모드) 가 확인한 표 해시를 넘기고, 표가 없는 태스크는 원본 대신 `ACC_001` 로 실패한다.
+  본문 상한은 4 MiB 다.
 - 전달 실패는 태스크 실패다 — 피호출자는 원본을 대신 보내지 않는다. 마감은 태스크의 남은 시간 (`TO_001`) 이다.
 - 토큰 모드 (레지스트리 없음) 배포가 `response_budget` 을 선언하면 `VAL_002` 로 거절한다 (배포 · 재부착 · 재시작
   모두) — 거기서는 호출자 이름을 믿을 수 없다.

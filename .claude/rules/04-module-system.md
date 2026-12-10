@@ -800,7 +800,8 @@ connections:
    둘 배포가 없어 `reference` 노드를 실행하지 못하고 `GRAPH_001` 이다.
    원문은 같은 루트의 네임스페이스 `orchestrator--delivered` (state 압축의 `orchestrator--state` 와 따로) 에 (배포,
    에이전트) 단위로 놓이고 (02 Volumes), 에이전트 artifact 스코프 (local / group / global) 가 **아니다**.
-   노드 입력의 배포는 run 기록의 배포 (라우팅과 같은 값) 이고 알 수 없으면 `GRAPH_001` 이다. 전달 원문의 자동
+   노드 입력의 배포는 run 기록의 배포 (라우팅과 같은 값) 이고 알 수 없으면 `GRAPH_001` 이다. A2A 응답의 원문은 호출자
+   신원 배포의 디렉토리에 놓인다 (03 Rule 9 — 호출자 배포는 레지스트리의 확인된 표 기록에서 정한다). 전달 원문의 자동
    정리는 아직 없다 (후속 #924)
 
 ### Graph Rules

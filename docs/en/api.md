@@ -2201,20 +2201,27 @@ identity, as in `verify`.
 {"output": {"findings": {"summary": "…", "artifact_ref": "artifact://orchestrator--delivered/…", "tokens": 9120}}}
 ```
 
-The callee hands a completed A2A answer's `output` here before replying, when its connection
-declares a `response_budget` (#372); the callee knows which callers are budgeted from the runtime's
+The body is `{ticket_hash, run_id, a2a_task_id, output}` (`ticket_hash` is 64 hex characters of sha256;
+a `caller` or deployment field is refused with `400`). The callee hands a completed A2A answer's
+`output` here before replying, when its connection declares a `response_budget` (#372); the callee knows which callers are budgeted from the runtime's
 `AAESTRO_A2A_BUDGETED` (names only — the budget values are the control plane's). The control plane
-applies the budget of the `caller → callee` connection in the callee's graph and returns `{"output": …}`:
+applies the budget of the `caller → callee` connection in the caller's graph and returns `{"output": …}`:
 
 - Within budget (or no budget), `output` comes back unchanged. Over budget, the biggest top-level
   values are replaced by `{summary, artifact_ref, tokens}` (`reference`, the summary is the first
   200 characters) or `{summary, tokens}` (`truncate`); `fail` is `VAL_002` (`details.kind: budget`).
   If several connections join the same two agents, the smallest `tokens` wins.
-- `reference` writes the original into the **caller's** delivered directory in the callee's
-  deployment (see above), so only the caller can read it. Without `orchestrator.state_artifact_root`
-  or a deployment, it is `GRAPH_001`.
-- The bearer is the callee's own identity. The caller name is the callee's claim: a connection
-  from that caller to this identity must be declared in its graph, otherwise `403` (`ACC_001`).
+- `reference` writes the original into the **caller's** delivered directory, in the caller's
+  deployment (see above; for a cross-deployment call, the caller's side), so only the caller can read
+  it. Without `orchestrator.state_artifact_root` or a deployment, it is `GRAPH_001`. A reference in
+  the answer to an original the callee itself received is copied into the caller's directory and
+  rewritten; a reference with no original behind it is treated as a raw value and budgeted again.
+- The bearer is the callee's own identity. The caller, its deployment and its graph are not claimed
+  by the callee: they come from the registry's record of the ticket this callee verified (allowed),
+  kept until the ticket's expiry plus the longest task deadline (`VERIFIED_TICKET_KEEP_S`). A missing
+  or expired record, another callee's record, an invented hash, a revoked caller, or no connection
+  from the caller's graph is `403` (`ACC_001`). The A2A entry (registry mode) passes the verified
+  ticket hash along; a task without a ticket fails with `ACC_001` instead of sending the original.
   The body limit is 4 MiB.
 - Delivery failure fails the task: the callee never sends the original instead. The task's
   remaining time is the deadline (`TO_001`).
