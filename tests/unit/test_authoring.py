@@ -1154,3 +1154,110 @@ def test_a_lock_that_cannot_be_created_is_a_typed_storage_error(author, workspac
     assert excinfo.value.code == ErrorCode.STOR_003
     assert excinfo.value.details == {"cause": "PermissionError"}
     assert isinstance(excinfo.value.__cause__, PermissionError)
+
+
+# --- 채널 선언 (#366) ---------------------------------------------------------------
+
+
+def channel(*, agent: str | None = "alpha", graph: str | None = None) -> dict:
+    target = {"input_key": "text", **({"agent": agent} if graph is None else {"graph": graph})}
+    return {
+        "apiVersion": "aaestro/v1",
+        "kind": "Channel",
+        "metadata": {"name": "ops", "version": "0.1.0"},
+        "spec": {
+            "platform": "telegram",
+            "secrets": {"bot": "OPS_BOT_TOKEN"},
+            "bindings": [{"match": {"direct": True}, "target": target}],
+            "users": {"allow": ["42"]},
+        },
+    }
+
+
+def test_validate_passes_a_well_formed_channel(author, workspace):
+    write(workspace / "channels" / "ops.yaml", channel())
+
+    report = author.validate()
+
+    assert report.ok
+    assert report.findings == ()
+
+
+def test_validate_flags_a_channel_that_fails_its_schema(author, workspace):
+    broken = channel()
+    broken["spec"]["platform"] = "irc"
+    write(workspace / "channels" / "ops.yaml", broken)
+
+    report = author.validate()
+
+    assert not report.ok
+    finding = report.findings[0]
+    assert finding.check == "catalog"
+    assert finding.code == ErrorCode.VAL_002
+    assert "ops.yaml" in str(finding.details)
+
+
+def test_validate_flags_a_channel_binding_to_an_unknown_agent(author, workspace):
+    write(workspace / "channels" / "ops.yaml", channel(agent="nobody"))
+
+    (finding,) = author.validate().findings
+
+    assert (finding.check, finding.code) == ("channels", ErrorCode.MOD_001)
+    assert finding.details["agent"] == "nobody"
+
+
+def test_validate_passes_a_channel_binding_to_a_saved_graph(author, workspace):
+    author.save_graph("pipeline", graph("pipeline"))
+    write(workspace / "channels" / "ops.yaml", channel(graph="pipeline"))
+
+    assert author.validate(with_saved_graphs=False).ok
+
+
+def test_validate_passes_a_channel_binding_to_a_drafted_graph(author, workspace):
+    write(workspace / "channels" / "ops.yaml", channel(graph="draft"))
+
+    assert author.validate(graphs=[graph("draft")]).ok
+
+
+def test_validate_flags_a_channel_binding_to_an_unknown_graph(author, workspace):
+    write(workspace / "channels" / "ops.yaml", channel(graph="nobody"))
+
+    (finding,) = author.validate().findings
+
+    assert (finding.check, finding.code) == ("channels", ErrorCode.MOD_001)
+    assert finding.details["graph"] == "nobody"
+
+
+def test_a_channel_target_that_cannot_be_read_is_not_reported_as_unknown(author, workspace):
+    """깨진 대상 파일은 카탈로그 finding 하나로 족하고, 지목 검증에는 새어 들지 않는다."""
+    (workspace / "graphs" / "pipe.yaml").write_text("not: [valid", encoding="utf-8")
+    write(workspace / "channels" / "ops.yaml", channel(graph="pipe"))
+
+    assert author.validate(graphs=[graph("other")], with_saved_graphs=False).ok
+    assert "channels" not in author.validate().checks()
+
+    (workspace / "agents" / "beta").mkdir()
+    (workspace / "agents" / "beta" / "manifest.yaml").write_text("not: [valid", encoding="utf-8")
+    write(workspace / "channels" / "ops.yaml", channel(agent="beta"))
+
+    full = author.validate(with_saved_graphs=False)
+    assert "channels" not in full.checks()
+    assert full.checks() == ("catalog",)
+
+
+def test_a_channel_target_cannot_be_deleted(author, workspace):
+    author.save_graph("pipeline", graph("pipeline"))
+    write(workspace / "channels" / "ops.yaml", channel(graph="pipeline"))
+
+    with pytest.raises(AaestroError) as excinfo:
+        author.delete_graph("pipeline")
+    assert excinfo.value.details["referenced_by"] == ["ops"]
+    assert (workspace / "graphs" / "pipeline.yaml").exists()
+
+    (workspace / "channels" / "ops.yaml").unlink()
+    author.delete_graph("pipeline")
+    write(workspace / "channels" / "ops.yaml", channel(agent="alpha"))
+    with pytest.raises(AaestroError) as excinfo:
+        author.delete_agent("alpha")
+    assert excinfo.value.details["referenced_by"] == ["ops"]
+    assert (workspace / "agents" / "alpha" / "manifest.yaml").exists()
