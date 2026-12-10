@@ -699,7 +699,7 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      `ambiguous`, 답하지 못한 레플리카가 있으면 `VAL_002` `replicas_unanswered`, 일괄 개입은 없다. 202 · steer 를
      모르는 실행기는 501 `unsupported`), `GET /v1/agents/{name}/steers/{id}` (일부가 답하지 못해 못 찾으면 `record: null`).
      `steer_id` 는 control plane 이 발급하고 저장하지 않는다 (레코드는 agentd). run steer 응답도 `steer_id` 를 싣는다.
-     CLI (#938) 와 Web UI (#939) 는 후속이다
+     CLI (#938) 는 후속이다. Web UI (#939) 는 구현됐다
 
 ### Decision Hooks — 루프 안의 결정 모델
 

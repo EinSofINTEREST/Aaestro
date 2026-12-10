@@ -14,6 +14,7 @@ import json
 import os
 import re
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
@@ -61,6 +62,15 @@ _ASKS_FOR = re.compile(r"exactly these keys: (.+)")
 # 이름 바로 뒤에 닫는 표기 (``<<end-…``) 가 붙을 수 있다. ``.`` · ``/`` 가 든 이름도 잡혀야 한다
 _USE_TOOL = re.compile(r"use tool ([^\s<]+)")
 _WITH = re.compile(r"\s+with\s+")
+# ``hold <N>s`` — 응답을 N 초 늦춘다. 실행 중인 태스크가 있어야 하는 E2E (UI 개입, #939) 용
+_HOLD = re.compile(r"hold (\d{1,2})s")
+
+
+def hold_for(prompt: str) -> None:
+    """프롬프트가 ``hold <N>s`` 를 담으면 응답 전에 N 초 기다린다 — 같은 프롬프트면 늘 같다."""
+    wanted = _HOLD.search(prompt)
+    if wanted is not None:
+        time.sleep(int(wanted.group(1)))
 
 
 def tool_use_for(payload: dict[str, Any], prompt: str) -> dict[str, Any] | None:
@@ -428,6 +438,7 @@ class Handler(BaseHTTPRequestHandler):
             prompt = prompt_of(payload)
             _remember(prompt)
             _remember_model(payload.get("model", ""))
+            hold_for(prompt)
             answer = tool_use_for(payload, prompt) or respond_to(prompt)
         self._json(200, answer)
 
