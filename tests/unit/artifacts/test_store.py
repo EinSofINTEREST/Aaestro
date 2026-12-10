@@ -17,6 +17,7 @@ from aaestro.artifacts.store import (
     MAX_KEY_CHARS,
     MAX_KEY_SEGMENT_CHARS,
     MAX_REF_CHARS,
+    MAX_SCOPE_CHARS,
     ArtifactRef,
     digest_key,
     validate_key,
@@ -358,3 +359,13 @@ def test_the_delivery_key_and_ref_fit_within_the_store_limits():
 
     assert _DELIVERED_KEY_MAX_CHARS <= MAX_KEY_CHARS
     assert len(_DELIVERED_REF_PREFIX) + _DELIVERED_KEY_MAX_CHARS <= MAX_REF_CHARS
+
+
+def test_parse_ref_scope_over_255_is_val_002_even_with_a_short_key():
+    with pytest.raises(AaestroError) as exc_info:
+        parse_ref(f"artifact://{'s' * 256}/k")
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.details == {
+        "reason": "reference scope is too long",
+        "limit": MAX_SCOPE_CHARS,
+    }

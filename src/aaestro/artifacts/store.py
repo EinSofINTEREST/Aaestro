@@ -35,7 +35,7 @@ MAX_KEY_CHARS: Final = 512
 MAX_SCOPE_CHARS: Final = 255
 """스코프 길이 상한 — 스코프는 디렉토리 이름 하나다."""
 MAX_REF_CHARS: Final = len(SCHEME) + MAX_SCOPE_CHARS + 1 + MAX_KEY_CHARS
-"""참조 길이 상한 — 스코프와 key 의 상한을 합친 값이라 참조 전체 길이로 스코프도 묶인다."""
+"""참조 길이 상한 — 스코프와 key 의 상한을 합친 값. 스코프는 따로 검사한다."""
 
 TEMP_PREFIX = ".tmp-"
 """원자적 쓰기의 임시 파일 접두사 — 읽기에서도 key 로 받지 않는다."""
@@ -109,6 +109,8 @@ def parse_ref(raw: str) -> ArtifactRef:
     match = _REF_PATTERN.fullmatch(raw)
     if match is None:
         raise invalid_key("reference must be artifact://scope/key")
+    if len(match["scope"]) > MAX_SCOPE_CHARS:
+        raise invalid_key("reference scope is too long", limit=MAX_SCOPE_CHARS)
     # 참조 안의 key 도 같은 검사를 통과해야 한다 — 읽기 경로로 탈출당하면
     # 쓰기를 막은 의미가 없다
     return ArtifactRef(scope=match["scope"], key=validate_key(match["key"]))
