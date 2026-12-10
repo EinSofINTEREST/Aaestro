@@ -66,6 +66,7 @@ NOT_FORBIDDEN = {
     "HealthStatus": "health 응답",
     "TaskProgress": "agentd 응답 (GET /v1/tasks)",
     "TaskList": "agentd 응답 (GET /v1/tasks)",
+    "_TaskList": "runtime 이 읽는 agentd 응답 (GET /v1/tasks)",
     "SteerRecord": "agentd 응답 (GET /v1/steers/{id})",
     "ModelUsage": "TaskResult 에 실려 오간다",
     "TaskConfig": "TaskRequest 에 실려 오간다",

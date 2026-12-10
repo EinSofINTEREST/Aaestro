@@ -1182,3 +1182,199 @@ async def test_unencodable_body_is_val_002_before_sending(call):
     assert "SECRET-INPUT" not in str(err)
     assert err.__cause__ is None
     assert err.__context__ is None
+
+
+# --- 진행 중 태스크 · ref 지목 steer · 개입 기록 (#936) -------------------------------------
+
+_PROGRESS = {
+    "ref": "r-1",
+    "task_id": "t-1",
+    "source": "graph",
+    "run_id": "run-1",
+    "started_at": "2026-12-10T00:00:00Z",
+    "steerable": True,
+}
+_RECORD = {
+    "steer_id": "s-1",
+    "task_id": "t-1",
+    "state": "queued",
+    "text_chars": 3,
+    "queued_at": "2026-12-10T00:00:00Z",
+}
+
+
+async def test_tasks_parses_the_task_list():
+    async with client_with(json_response({"tasks": [_PROGRESS]})) as client:
+        running = await client.tasks()
+
+    assert [(t.ref, t.task_id) for t in running] == [("r-1", "t-1")]
+
+
+@pytest.mark.parametrize("body", _MALFORMED_2XX_BODIES)
+async def test_tasks_malformed_2xx_body_becomes_rt_002_without_the_value(body):
+    async with client_with(_raw(200, body)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.tasks()
+
+    _assert_scrubbed(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("response", "outdated"),
+    [
+        pytest.param(httpx.Response(404, json={"detail": "Not Found"}), True, id="codeless"),
+        pytest.param(httpx.Response(404, content=b"not json"), True, id="non-json"),
+        pytest.param(
+            agentd_error(404, category="not_found", code="NF_001", message="x"), False, id="typed"
+        ),
+    ],
+)
+async def test_codeless_404_is_told_apart_from_a_typed_one(response, outdated):
+    """옛 agentd 는 이 경로를 몰라 코드 없는 404 를 낸다 — 세 메서드가 같은 표시를 낸다."""
+    calls = (
+        lambda c: c.tasks(),
+        lambda c: c.steer_task("r-1", "x", by="ops", steer_id="s-1"),
+        lambda c: c.steer_record("s-1"),
+    )
+    for call in calls:
+        async with client_with(lambda request: response) as client:
+            with pytest.raises(AaestroError) as exc_info:
+                await call(client)
+
+        assert exc_info.value.code == "NF_001"
+        assert (exc_info.value.details.get("kind") == "no_route") is outdated
+
+
+async def test_steer_task_posts_to_the_ref_and_202_is_true():
+    seen: list[tuple[str, dict]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(202, json={"status": "queued"})
+
+    async with client_with(handler) as client:
+        assert await client.steer_task("r-1", "turn left", by="ops", steer_id="s-1") is True
+
+    assert seen == [("/v1/tasks/r-1/steer", {"text": "turn left", "by": "ops", "id": "s-1"})]
+
+
+async def test_steer_task_unsupported_executor_is_false():
+    async with client_with(json_response({"status": "unsupported"}, status=501)) as client:
+        assert await client.steer_task("r-1", "x", by="ops", steer_id="s-1") is False
+
+
+async def test_steer_task_duplicate_id_is_a_cleaned_distinct_val_002():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "category": "validation",
+                "code": "VAL_002",
+                "message": f"agent wrote {_SECRET}",
+                "details": {"field": "id", "reason": "duplicate", "echo": _SECRET},
+                "retryable": False,
+            },
+        )
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.steer_task("r-1", "x", by="ops", steer_id="s-1")
+
+    err = exc_info.value
+    assert err.code == "VAL_002"
+    assert err.message == "steer id is already recorded"
+    assert err.details == {"field": "id", "reason": "duplicate"}
+    assert _SECRET not in str(err)
+
+
+async def test_steer_record_parses_the_record():
+    async with client_with(json_response(_RECORD)) as client:
+        found = await client.steer_record("s-1")
+
+    assert (found.steer_id, found.state) == ("s-1", "queued")
+
+
+@pytest.mark.parametrize("body", _MALFORMED_2XX_BODIES)
+async def test_steer_record_malformed_2xx_body_becomes_rt_002_without_the_value(body):
+    async with client_with(_raw(200, body)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.steer_record("s-1")
+
+    _assert_scrubbed(exc_info.value)
+
+
+async def test_tasks_compressed_response_is_refused():
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            headers={"content-encoding": "gzip"},
+            stream=_LazyBody(json.dumps({"tasks": [_PROGRESS]}).encode()),
+        )
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.tasks()
+
+    assert exc_info.value.code == "RT_002"
+
+
+@pytest.mark.parametrize(
+    "call",
+    [
+        pytest.param(lambda c: c.cancel("t-1"), id="cancel"),
+        pytest.param(lambda c: c.steer("t-1", "x", by="ops"), id="steer"),
+        pytest.param(lambda c: c.health(), id="health"),
+    ],
+)
+async def test_existing_routes_404_details_stay_empty(call):
+    """`no_route` 표시는 #936 라우트만 — 기존 404 의 details 는 운영자 응답에 그대로 오른다."""
+    async with client_with(json_response({"detail": "Not Found"}, status=404)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await call(client)
+
+    assert exc_info.value.code == "NF_001"
+    assert exc_info.value.details == {}
+
+
+_PATH_CALLS = [
+    (lambda c, v: c.cancel(v), "/v1/cancel/{}"),
+    (lambda c, v: c.steer(v, "x", by="ops"), "/v1/steer/{}"),
+    (lambda c, v: c.steer_task(v, "x", by="ops", steer_id="s-1"), "/v1/tasks/{}/steer"),
+    (lambda c, v: c.steer_record(v), "/v1/steers/{}"),
+]
+
+
+@pytest.mark.parametrize("value", [".", ".."])
+@pytest.mark.parametrize(("call", "expected"), _PATH_CALLS)
+async def test_dot_segment_identifier_is_val_002_and_never_sent(call, expected, value):
+    """httpx 는 `.` · `..` segment 를 접는다 — 보내면 다른 경로에 닿는다."""
+    sent: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(202, json={"status": "queued"})
+
+    async with client_with(handler) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await call(client, value)
+
+    assert exc_info.value.code == "VAL_002"
+    assert exc_info.value.details["reason"] == "dot_segment"
+    assert set(exc_info.value.details) == {"field", "reason"}
+    assert sent == []
+
+
+@pytest.mark.parametrize(("call", "expected"), _PATH_CALLS)
+async def test_path_identifiers_are_one_encoded_segment(call, expected):
+    raw_paths: list[bytes] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        raw_paths.append(request.url.raw_path)
+        if request.url.raw_path.startswith(b"/v1/steers/"):
+            return httpx.Response(200, json=_RECORD)
+        return httpx.Response(202, json={"status": "queued"})
+
+    async with client_with(handler) as client:
+        await call(client, "a/b?c#d")
+
+    assert raw_paths == [expected.format("a%2Fb%3Fc%23d").encode()]

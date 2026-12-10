@@ -1362,7 +1362,7 @@ class AgentLauncher:
             AaestroError: RUNTIME/``RT_009`` if the agent has no launched replica.
             AaestroError: RUNTIME/``RT_010`` if several deployments run the agent and none is named.
         """
-        deployment = self._single_deployment(agent, deployment)
+        deployment = self.single_deployment(agent, deployment)
         # 제거에 실패해 남은 레플리카 (STOPPED) 는 감시 여부와 무관하게 후보가 아니다 (#623)
         replicas = [
             r
@@ -1389,7 +1389,7 @@ class AgentLauncher:
         self._cursors[slot] = cursor + 1
         return replicas[cursor % len(replicas)].client
 
-    def _single_deployment(self, agent: str, deployment: str | None) -> str | None:
+    def single_deployment(self, agent: str, deployment: str | None) -> str | None:
         """이름만 아는 호출자의 배포 — 하나면 그것, 없으면 None, 여럿이면 RT_010.
 
         제거에 실패해 STOPPED 로 남은 레플리카만 가진 배포는 세지 않는다 — 요청을 받을 수 없다.

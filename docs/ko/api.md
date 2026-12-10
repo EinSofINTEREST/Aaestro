@@ -1017,8 +1017,8 @@ steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전�
 
 control plane 아래, 에이전트 자신의 Control API (runtime 토큰만 — 다른 라우트와 같은 인증 · 식별자
 검증 · 4 MiB 본문 상한) 에는 실행 중인 태스크를 참조로 지목하고 지시가 어떻게 됐는지 따라가는 라우트
-셋이 있다. 이를 쓰는 control plane 라우트는 후속 (#937) 이고, runtime fan-out (#936), 마지막
-경계에 닿은 steer 를 위한 한 턴 더 (#935), 커스텀 실행기의 `intervene` 훅 (#940) 도 후속이다.
+셋이 있다. runtime 은 이것을 모든 레플리카에 묻는다 (아래). 이를 쓰는 control plane 라우트는 후속 (#937)
+이고, 마지막 경계에 닿은 steer 를 위한 한 턴 더 (#935), 커스텀 실행기의 `intervene` 훅 (#940) 도 후속이다.
 
 | 에이전트 라우트 | |
 |---|---|
@@ -1056,6 +1056,33 @@ Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 다�
 재시작하면 사라진다 — 감사 기록이 아니다 (감사는 로그: `steer queued` 는 `steer_id`, `steer applied`
 와 `steer dropped, task ended before the next turn boundary` 는 `steer_ids` 를 싣는다). 태스크 스트림의
 `steer` 이벤트는 이제 보고하는 지시의 `steer_id` 를 싣는다.
+
+runtime (`runtime/tasks.py` `ReplicaTasks`, #936) 은 에이전트의 살아 있는 레플리카 전부에 동시에 묻고,
+레플리카마다 짧은 상한 (`REPLICA_QUERY_TIMEOUT_S`, 3초) 을 둔다. 배포는 direct 요청과 같은 규칙으로
+고른다: 배포가 여럿인데 지목하지 않으면 `RT_010` (`details.deployments`), 살아 있는 레플리카가 없거나
+지목한 배포에 없으면 `NF_001` 이고, 제거에 실패해 `Stopped` 로 남은 레플리카에는 묻지 않는다 — `Stopped` 레플리카만 남은 에이전트도 `NF_001` 이다. 한
+레플리카의 실패가 호출을 실패시키지 않는다:
+
+- **목록** 은 `tasks` (`TaskProgress` 에 `deployment_id` · `replica` 를 더한 것), `unreachable`,
+  `agentd_outdated` (각각 `{deployment_id, replica, error_code}` — 코드만, 값은 없다) 를 돌려준다. 시간
+  안에 답하지 않음 · 전송 실패 · 해석할 수 없는 본문 · 그 밖의 거절 (`401` · `403` · `5xx` · 예상 밖 오류) 은 `unreachable`, 코드 없는 `404` (이 라우트보다
+  옛 agentd) 는 `agentd_outdated` 다 — 거절 본문 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`) 을 넘는 `404` 도 읽지
+  않으므로 같다.
+- **steer** 는 목록에 그 `ref` 가 있는 레플리카를 찾아 그 하나에만 보낸다 — 재시도하지 않는다.
+  `task_id` · `deployment_id` · `replica` · `supported` (steer 를 모르는 실행기 `501` 이면 `false`) 를
+  돌려준다. 답한 레플리카 어디에도 그 `ref` 가 없으면 `NF_001` 이고 `details` 에 답하지 못한 · 옛
+  레플리카 수가 실린다. 중복 id 는 따로 가려지는 `VAL_002` (`details` `{field: id, reason: duplicate}`,
+  고정 문구) 다. 로그 `steer forwarded to agent` 에는 `agent` · `task_id` · `deployment_id` · `replica` ·
+  `steer_id` · `steered_by` · `text_chars` · `supported` 가 실리고 본문은 없다. `by` 는 보내기 전에
+  control plane 과 같은 발행자 규칙으로 거르고 (`VAL_002`, `details` `{field: by, reason}`), 식별자 규칙을
+  지나지 못하는 에이전트의 `task_id` 는 로그에서 빼고 `null` 로 돌려준다.
+- **레코드** 는 처음 찾은 레코드를 `deployment_id` · `replica` 와 함께 돌려준다. 답한 레플리카에는 없고
+  일부가 답하지 않았으면 `record` 가 `null` 이고 `unreachable` · `agentd_outdated` 목록이 실린다 — 없음이
+  아니라 모름이다. 모두 답했는데 없을 때만 `NF_001` 이다.
+
+`ref` 와 steer id 는 레플리카에 묻기 전에 식별자 규칙으로 거른다 (`VAL_002`, 필드와 사유만).
+`.` · `..` 도 거절한다 (`reason: dot_segment`) — HTTP 클라이언트가 경로 segment 로 접으므로 Control API 경로의
+id (`cancel` · `steer` · `tasks/{ref}/steer` · `steers/{id}`) 는 보내기 전에 거른다.
 
 ### `POST /v1/runs/{run_id}/cancel`
 

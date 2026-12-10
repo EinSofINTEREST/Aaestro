@@ -657,7 +657,12 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      기본 실행기와 커스텀 실행기가 agentd 의 같은 추적표를 쓴다. `turn_limit` 사유는 마지막 턴 처리 (#935) 가 쓴다
    - 로그: `steer queued` 에 `steer_id`, `steer applied` · `steer dropped, task ended before the next turn
      boundary` 에 `steer_ids`. 본문은 여전히 남기지 않는다
-   - control plane 라우트 (#937), runtime fan-out (#936), 마지막 턴 한 번 더 (#935), 커스텀 훅 `intervene` (#940) 는 후속이다
+   - runtime fan-out (#936, `runtime/tasks.py` `ReplicaTasks`): 에이전트의 살아 있는 레플리카 전부에 동시에 묻고 (레플리카마다
+     `REPLICA_QUERY_TIMEOUT_S`, 3초) 목록을 합친다. 답하지 못한 곳은 `unreachable`, 코드 없는 404 (옛 agentd) 는
+     `agentd_outdated` 로 결과에 실리고 한 곳의 실패가 호출을 실패시키지 않는다. steer 는 그 `ref` 를 가진 레플리카
+     하나에만 보낸다 (없으면 `NF_001`). 레코드 조회는 일부가 답하지 않으면 `record: null` (모름), 모두 답했는데 없을 때만
+     `NF_001` 이다. 배포 지목은 direct 와 같다 (`RT_010`)
+   - control plane 라우트 (#937), 마지막 턴 한 번 더 (#935), 커스텀 훅 `intervene` (#940) 는 후속이다
 
 ### Decision Hooks — 루프 안의 결정 모델
 
