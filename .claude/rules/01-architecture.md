@@ -236,6 +236,7 @@ local   ─ 개별 에이전트                (agents/<name>/manifest.yaml)
 | Secrets (env) | 전사 공용 키 | 그룹 공용 키 (멤버만) | 에이전트 전용 키 |
 | Memory space | 전역 지식 (기본 ro) | 그룹 지식 베이스 (멤버 rw 기본) | 에이전트 장기 기억 |
 | Artifact 저장 | 전역 공유 산출물 | 그룹 산출물 | 에이전트 산출물 |
+| 전달된 원문 (전달 예산이 치환한 값 · A2A 응답 원문, 04 Delivery Budget) | — | — | 받는 에이전트 전용 ro — (배포, 에이전트) 단위, 쓰는 쪽은 오케스트레이터 |
 | Resource quota | 호스트 총량 | 그룹 합계 상한 | manifest limit |
 
 상세 규칙: secrets 는 [02-agent-implementation.md](02-agent-implementation.md),

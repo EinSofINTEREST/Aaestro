@@ -754,6 +754,23 @@ reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.
   containers are left running. Tear it down with `DELETE /v1/deployments/{id}` and deploy again;
   the new containers mount the prefixed volume.
 
+### Delivered originals (`/artifacts/delivered`)
+
+When `orchestrator.state_artifact_root` is set, the runtime mounts one more directory, read-only:
+`/artifacts/delivered`. It holds the originals that a delivery budget (`input_budget` on a node,
+`response_budget` on a connection — see the [module system](modules.md)) replaced by an excerpt.
+The directory is `<state_artifact_root>/orchestrator--delivered/<deployment>/<agent>`: one per
+(deployment, agent), shared by the agent's replicas, and no other agent's or deployment's directory
+is mounted. Only the control plane writes it (directories `0755`, files `0644`; the state-compaction
+originals stay `0700` / `0600`, and a symbolic link is refused). The receiving agent reads it with the
+framework tool `artifact_read` (`ref` = the `artifact://orchestrator--delivered/…` reference in the
+substituted value, optional `offset`); any other scope is `ART_001`. The setting is the same
+directory that state compaction uses (the namespaces differ: `orchestrator--state` vs
+`orchestrator--delivered`). Without it, a graph that declares `overflow: reference` is refused
+(`GRAPH_001`) at deploy validation and when a run starts, and local `aaestro run` cannot run such a
+node (it has no deployment to keep the original for). Delivered originals are not pruned
+automatically yet (#924). A container started before the setting existed has no such mount — redeploy.
+
 ## Runs
 
 A run drives a deployed graph. Because the deployment knows where its agents are, submitting
@@ -2176,9 +2193,36 @@ identity, as in `verify`.
 
 ### `POST /v1/access/a2a/deliver` — the callee
 
-The callee hands an A2A answer's `output` here before replying, when its connection declares a
-`response_budget` (#372). The control plane applies that budget and returns `{"output": …}`. The
-bearer is the callee's own identity.
+```json
+{"caller": "planner", "run_id": "<the delegated task's run_id>", "a2a_task_id": "<task id>", "output": {"findings": "…"}}
+```
+
+```json
+{"output": {"findings": {"summary": "…", "artifact_ref": "artifact://orchestrator--delivered/…", "tokens": 9120}}}
+```
+
+The callee hands a completed A2A answer's `output` here before replying, when its connection
+declares a `response_budget` (#372); the callee knows which callers are budgeted from the runtime's
+`AAESTRO_A2A_BUDGETED` (names only — the budget values are the control plane's). The control plane
+applies the budget of the `caller → callee` connection in the callee's graph and returns `{"output": …}`:
+
+- Within budget (or no budget), `output` comes back unchanged. Over budget, the biggest top-level
+  values are replaced by `{summary, artifact_ref, tokens}` (`reference`, the summary is the first
+  200 characters) or `{summary, tokens}` (`truncate`); `fail` is `VAL_002` (`details.kind: budget`).
+  If several connections join the same two agents, the smallest `tokens` wins.
+- `reference` writes the original into the **caller's** delivered directory in the callee's
+  deployment (see above), so only the caller can read it. Without `orchestrator.state_artifact_root`
+  or a deployment, it is `GRAPH_001`.
+- The bearer is the callee's own identity. The caller name is the callee's claim: a connection
+  from that caller to this identity must be declared in its graph, otherwise `403` (`ACC_001`).
+  The body limit is 4 MiB.
+- Delivery failure fails the task: the callee never sends the original instead. The task's
+  remaining time is the deadline (`TO_001`).
+- A deployment in token mode (no registry) that declares a `response_budget` is refused with
+  `VAL_002` (at deployment, re-attach and restart alike) — the caller name there cannot be trusted.
+- Upgrade the control plane (this route) first. A budget is added to a running graph by
+  redeploying it: the callee's env is fixed at start, and a callee on an older agentd image ignores
+  it and answers without a budget (rebuild custom images on the new base).
 
 ## Operational notes
 

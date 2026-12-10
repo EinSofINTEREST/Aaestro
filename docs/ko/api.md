@@ -699,6 +699,21 @@ artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는
   컨테이너는 남는다. `DELETE /v1/deployments/{id}` 로 해체하고 다시 배포하면 새 컨테이너가 접두사
   붙은 볼륨을 마운트한다.
 
+### 전달 원문 (`/artifacts/delivered`)
+
+`orchestrator.state_artifact_root` 가 설정돼 있으면 runtime 은 디렉토리 하나를 더 읽기 전용으로
+마운트한다: `/artifacts/delivered`. 전달 예산 (노드의 `input_budget`, 연결의 `response_budget` —
+[모듈 시스템](modules.md) 참조) 이 발췌로 갈아 끼운 값의 원문이 여기 있다. 디렉토리는
+`<state_artifact_root>/orchestrator--delivered/<배포>/<에이전트>` — (배포, 에이전트) 마다 하나이고 레플리카가
+함께 보며, 다른 에이전트 · 다른 배포의 디렉토리는 마운트되지 않는다. 쓰는 쪽은 control plane 뿐이다
+(디렉토리 `0755`, 파일 `0644`. state 압축 원문은 그대로 `0700` / `0600` 이고 심볼릭 링크는 거절한다).
+받는 에이전트는 프레임워크 도구 `artifact_read` (`ref` = 치환된 값의 `artifact://orchestrator--delivered/…`
+참조, 선택 `offset`) 로 읽고, 다른 스코프는 `ART_001` 이다. 설정은 state 압축이 쓰는 디렉토리와 같다
+(네임스페이스가 `orchestrator--state` 와 `orchestrator--delivered` 로 다르다). 설정이 없으면
+`overflow: reference` 를 선언한 그래프는 배포 검증과 run 시작에서 `GRAPH_001` 로 거절되고, 로컬
+`aaestro run` 은 그런 노드를 실행하지 못한다 (원문을 둘 배포가 없다). 전달 원문의 자동 정리는 아직 없다 (#924).
+설정이 생기기 전에 띄운 컨테이너에는 이 마운트가 없다 — 다시 배포한다.
+
 ## Run
 
 Run 은 배포된 그래프를 구동한다. 배포가 에이전트의 위치를 알고 있으므로, run 제출에는
@@ -1981,8 +1996,33 @@ bearer 는 `verify` 와 같이 피호출자 자신의 신원이다.
 
 ### `POST /v1/access/a2a/deliver` — 피호출자
 
-연결이 `response_budget` 을 선언하면 피호출자는 A2A 응답의 `output` 을 답하기 전에 여기로 넘긴다
-(#372). control plane 이 그 예산을 적용해 `{"output": …}` 로 돌려준다. bearer 는 피호출자 자신의 신원이다.
+```json
+{"caller": "planner", "run_id": "<위임 태스크의 run_id>", "a2a_task_id": "<태스크 id>", "output": {"findings": "…"}}
+```
+
+```json
+{"output": {"findings": {"summary": "…", "artifact_ref": "artifact://orchestrator--delivered/…", "tokens": 9120}}}
+```
+
+연결이 `response_budget` 을 선언하면 피호출자는 완료된 A2A 응답의 `output` 을 답하기 전에 여기로 넘긴다
+(#372). 어느 호출자가 예산 대상인지는 runtime 이 넣는 `AAESTRO_A2A_BUDGETED` 로 안다 (이름만 — 예산 값은
+control plane 만 안다). control plane 이 피호출자의 그래프에서 `caller → callee` 연결의 예산을 적용해
+`{"output": …}` 로 돌려준다:
+
+- 예산 안이거나 예산이 없으면 `output` 은 그대로다. 넘으면 최상위 값 중 큰 것부터
+  `{summary, artifact_ref, tokens}` (`reference`, 요약은 앞 200자) 또는 `{summary, tokens}` (`truncate`) 로
+  치환하고, `fail` 은 `VAL_002` (`details.kind: budget`) 이다. 같은 두 에이전트를 잇는 연결이 여럿이면
+  `tokens` 가 가장 작은 것이 이긴다.
+- `reference` 는 원문을 피호출자 배포 안의 **호출자의** 전달 디렉토리 (위 참조) 에 쓰므로 호출자만 읽는다.
+  `orchestrator.state_artifact_root` 나 배포를 알 수 없으면 `GRAPH_001` 이다.
+- bearer 는 피호출자 자신의 신원이다. 호출자 이름은 피호출자의 주장이라, 그 그래프에 그 호출자에서 이 신원으로
+  가는 연결이 선언돼 있어야 하고 아니면 `403` (`ACC_001`) 이다. 본문 상한은 4 MiB 다.
+- 전달 실패는 태스크 실패다 — 피호출자는 원본을 대신 보내지 않는다. 마감은 태스크의 남은 시간 (`TO_001`) 이다.
+- 토큰 모드 (레지스트리 없음) 배포가 `response_budget` 을 선언하면 `VAL_002` 로 거절한다 (배포 · 재부착 · 재시작
+  모두) — 거기서는 호출자 이름을 믿을 수 없다.
+- control plane (이 라우트) 을 먼저 올린다. 실행 중인 그래프에 예산을 더하려면 다시 배포한다: 피호출자의 env 는
+  기동 때 정해지고, 옛 agentd 이미지의 피호출자는 이를 읽지 않아 예산 없이 답한다 (커스텀 이미지는 새 base 로
+  다시 굽는다).
 
 ## 운영 시 알아 둘 것
 
