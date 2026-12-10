@@ -15,7 +15,7 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.modules.registry import inside
@@ -27,6 +27,15 @@ SCHEME = "artifact://"
 """참조 접두사 — 값이 참조임을 한눈에 드러낸다."""
 
 _REF_PATTERN = re.compile(r"^artifact://(?P<scope>[a-z0-9-]+)/(?P<key>[A-Za-z0-9._/-]+)$")
+
+MAX_KEY_SEGMENT_CHARS: Final = 255
+"""key 조각 길이 상한 — 파일 이름 한도 (NAME_MAX 255 바이트, key 는 ASCII 라 글자 = 바이트)."""
+MAX_KEY_CHARS: Final = 512
+"""key 길이 상한 — 지금 만드는 가장 긴 key (전달 원문 239자) 의 두 배 여유, PATH_MAX 와도 멀다."""
+MAX_SCOPE_CHARS: Final = 255
+"""스코프 길이 상한 — 스코프는 디렉토리 이름 하나다."""
+MAX_REF_CHARS: Final = len(SCHEME) + MAX_SCOPE_CHARS + 1 + MAX_KEY_CHARS
+"""참조 길이 상한 — 스코프와 key 의 상한을 합친 값. 스코프는 따로 검사한다."""
 
 TEMP_PREFIX = ".tmp-"
 """원자적 쓰기의 임시 파일 접두사 — 읽기에서도 key 로 받지 않는다."""
@@ -45,13 +54,19 @@ def storage_error(message: str, **details: Any) -> AaestroError:
     )
 
 
-def invalid_key(reason: str) -> AaestroError:
-    """받아들일 수 없는 key — 저장 전에 막는다. 받은 값은 싣지 않는다 (#412)."""
+def invalid_key(reason: str, *, limit: int | None = None) -> AaestroError:
+    """받아들일 수 없는 key — 저장 전에 막는다. 받은 값은 싣지 않는다 (#412).
+
+    길이 상한 위반은 ``limit`` 만 더 싣는다 — 실제 길이도 싣지 않는다.
+    """
+    details: dict[str, Any] = {"reason": reason}
+    if limit is not None:
+        details["limit"] = limit
     return AaestroError(
         category=ErrorCategory.VALIDATION,
         code=ErrorCode.VAL_002,
         message=f"invalid artifact key: {reason}",
-        details={"reason": reason},
+        details=details,
     )
 
 
@@ -89,9 +104,13 @@ def parse_ref(raw: str) -> ArtifactRef:
     Raises:
         AaestroError: VALIDATION/``VAL_002`` if the reference is malformed.
     """
+    if len(raw) > MAX_REF_CHARS:
+        raise invalid_key("reference is too long", limit=MAX_REF_CHARS)
     match = _REF_PATTERN.fullmatch(raw)
     if match is None:
         raise invalid_key("reference must be artifact://scope/key")
+    if len(match["scope"]) > MAX_SCOPE_CHARS:
+        raise invalid_key("reference scope is too long", limit=MAX_SCOPE_CHARS)
     # 참조 안의 key 도 같은 검사를 통과해야 한다 — 읽기 경로로 탈출당하면
     # 쓰기를 막은 의미가 없다
     return ArtifactRef(scope=match["scope"], key=validate_key(match["key"]))
@@ -115,7 +134,11 @@ def validate_key(key: str, *, for_write: bool = False) -> str:
     """
     if not key:
         raise invalid_key("key must not be empty")
+    if len(key) > MAX_KEY_CHARS:
+        raise invalid_key("key is too long", limit=MAX_KEY_CHARS)
     segments = key.split("/")
+    if any(len(segment) > MAX_KEY_SEGMENT_CHARS for segment in segments):
+        raise invalid_key("key segment is too long", limit=MAX_KEY_SEGMENT_CHARS)
     if ".." in segments:
         # `../` 한 조각이면 루트 밖 어디든 쓸 수 있다
         raise invalid_key("key must not traverse upwards")
@@ -181,6 +204,7 @@ class FilesystemArtifactStore:
     def put_blocking(self, key: str, data: bytes) -> str:
         """``put`` 의 동기 핵심 — 스레드 안에서 잠금을 쥔 채 쓰려는 호출자가 쓴다."""
         key = validate_key(key, for_write=True)
+        self._check_scope()
         try:
             self._write_atomic(key, data)
         except OSError as err:
@@ -252,6 +276,11 @@ class FilesystemArtifactStore:
             Path(tmp_name).unlink(missing_ok=True)
             raise
 
+    def _check_scope(self) -> None:
+        """스코프 이름이 상한을 넘으면 파일시스템 접근 전에 거절한다 (parse_ref 와 같은 규칙)."""
+        if len(self.scope) > MAX_SCOPE_CHARS:
+            raise invalid_key("scope is too long", limit=MAX_SCOPE_CHARS)
+
     def _path_for(self, key: str) -> Path:
         """key 를 저장 경로로 — 검증된 key 만 들어온다."""
         resolved = inside(self.root / self.scope, self.root / self.scope / key)
@@ -285,6 +314,7 @@ class FilesystemArtifactStore:
                 STORAGE/``STOR_003`` if the delete fails.
         """
         key = validate_key(key)
+        self._check_scope()
         try:
             await asyncio.to_thread(self._delete, key)
         except OSError as err:
@@ -389,6 +419,10 @@ def digest_key(prefix: str, data: bytes) -> str:
 
 
 __all__ = [
+    "MAX_KEY_CHARS",
+    "MAX_KEY_SEGMENT_CHARS",
+    "MAX_REF_CHARS",
+    "MAX_SCOPE_CHARS",
     "SCHEME",
     "ArtifactRef",
     "FilesystemArtifactStore",

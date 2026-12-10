@@ -190,3 +190,18 @@ async def test_store_without_file_mode_still_writes_0600(tmp_path: Path) -> None
         await store.put("k", b"x")
 
     assert _mode(tmp_path / "local" / "k") == 0o600
+
+
+async def test_put_and_get_with_an_over_long_segment_are_val_002_not_oserror(
+    tmp_path: Path,
+) -> None:
+    store = delivered_store(tmp_path, "dep", "writer")
+    key = "k" * 256
+
+    with pytest.raises(AaestroError) as put_info:
+        await store.put(key, b"x")
+    with pytest.raises(AaestroError) as get_info:
+        await store.get(f"artifact://{DELIVERED_SCOPE}/{key}")
+
+    assert put_info.value.code == ErrorCode.VAL_002
+    assert get_info.value.code == ErrorCode.VAL_002
