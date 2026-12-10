@@ -391,7 +391,7 @@ async def test_steering_a_graph_run_named_direct_goes_to_the_graph_path(agent, d
     steered_ids: list[str] = []
 
     class Runs:
-        async def steer(self, run_id, text, *, by, node):
+        async def steer(self, run_id, text, *, by, node, steer_id=None):
             steered_ids.append(run_id)  # 반환 없음 = 런타임이 전달하지 못함 (501) — 경로 표식
 
     app = create_app(store, runs=Runs(), direct=dispatcher)  # type: ignore[arg-type]
@@ -427,9 +427,13 @@ async def test_a_direct_stream_is_steered_on_the_replica_that_took_it():
         "node": None,
         "task_id": task_id,
         "agent": "planner",
+        "steer_id": response.json()["steer_id"],
         "status": "queued",
     }
-    assert took.bodies("/v1/steer/") == [{"text": "look at 2024", "by": "alice"}]
+    # 응답의 steer_id 가 agentd 본문의 id 다 — 레코드 조회의 키
+    assert took.bodies("/v1/steer/") == [
+        {"text": "look at 2024", "by": "alice", "id": response.json()["steer_id"]}
+    ]
     assert [path for path, _ in took.requests if path.startswith("/v1/steer/")] == [
         f"/v1/steer/{task_id}"
     ]

@@ -11,6 +11,7 @@ Resume 은 다르다: 이어갈 state 가 구동 프로세스의 핸들에 있�
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import inspect
 import json
@@ -18,6 +19,7 @@ import re
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
+from uuid import uuid4
 
 import structlog
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, status
@@ -38,7 +40,7 @@ from aaestro.core.agent import (
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import IdentifierProblem, identifier_problem
-from aaestro.core.manifest import AgentManifest, ModelOverride
+from aaestro.core.manifest import NAME_PATTERN, AgentManifest, ModelOverride
 from aaestro.core.startup import startup_guard
 from aaestro.core.topology import GraphTopology
 from aaestro.http_auth import (
@@ -78,6 +80,7 @@ if TYPE_CHECKING:
     from aaestro.runtime.deployments import DeploymentManager, DeploymentRecord
     from aaestro.runtime.direct import DirectDispatcher, DirectTask
     from aaestro.runtime.images import ImageBuilder
+    from aaestro.runtime.tasks import ReplicaTask, ReplicaTasks, TaskListing
 
 HEALTH_PATH = "/v1/health"
 OPEN_ROUTES: frozenset[OpenRoute] = frozenset({("GET", HEALTH_PATH), ("GET", "/"), ("GET", "/ui")})
@@ -95,6 +98,9 @@ TASK_HEADER = "x-aaestro-task"
 CANCEL_ROUTE = "/v1/runs/{run_id}/cancel"
 """본문을 읽지 않는 라우트 — 본문 가드의 JSON 검사 (중복 키 · 중첩) 를 건너뛴다 (#750)."""
 STEER_ROUTE = "/v1/runs/{run_id}/steer"
+AGENT_STEER_ROUTE = "/v1/agents/{name}/steer"
+STEER_REFUSALS = {STEER_ROUTE: "run steer refused", AGENT_STEER_ROUTE: "agent steer refused"}
+"""라우트에 닿기 전에 거절된 steer 의 감사 줄 이름 — 경로마다."""
 
 DEFAULT_STEERED_BY = "operator"
 """steer 본문이 ``by`` 를 생략했을 때의 감사 이름 — control plane 토큰은 사람을 가르지 않는다."""
@@ -135,9 +141,10 @@ def _audit_early_steer_refusal(request: Request, problem: AaestroError) -> None:
     경로 ``run_id`` 는 기록으로 확인되지 않은 호출자 문자열이라 싣지 않는다 (`_on_bad_body` 와
     같다). 받은 본문 · 키도 싣지 않는다 (02 Steering 7).
     """
-    if getattr(request.scope.get("route"), "path", None) != STEER_ROUTE:
+    event = STEER_REFUSALS.get(getattr(request.scope.get("route"), "path", None) or "")
+    if event is None:
         return
-    log.warning("run steer refused", error_code=str(problem.code), reason=problem.message)
+    log.warning(event, error_code=str(problem.code), reason=problem.message)
 
 
 def unknown_run(run_id: str) -> AaestroError:
@@ -223,6 +230,7 @@ def create_app(
     enforcer_token: str | None = None,
     direct: DirectDispatcher | None = None,
     channel_token: str | None = None,
+    tasks: ReplicaTasks | None = None,
 ) -> FastAPI:
     """Build the Control Plane app.
 
@@ -243,6 +251,8 @@ def create_app(
             라우트를 열지 않는다 — 읽기 전용 배포가 있을 수 있다.
         access: The access registry (#277). 없으면 권한 라우트를 열지 않는다.
         direct: Sends direct tasks to deployed agents (#396). 없으면 direct 라우트를 열지 않는다.
+        tasks: Lists and steers agents' running tasks across replicas (#937). 없으면 에이전트
+            태스크 라우트 넷을 열지 않는다 — 운영자 토큰만 닿는다.
         enforcer_token: 강제 지점이 판정·변경 알림 라우트에 내미는 토큰 — control plane 토큰과
             따로 둔다. 강제 지점이 운영자 권한을 덤으로 갖지 않게.
         channel_token: 채널 게이트웨이의 범위 토큰 (#366) — 채널 라우터의 셋 (run 제출 ·
@@ -312,11 +322,12 @@ def create_app(
         UI 가 한 가지 모양만 다루게 (#242 리뷰)."""
         # bodies.parsed() 도 필수 누락을 VAL_002 로 답한다 — 한 앱 안에서 코드가 갈리지 않게
         problem = request_validation_error(err, distinguish_missing=False)
-        if getattr(request.scope.get("route"), "path", None) == STEER_ROUTE:
+        event = STEER_REFUSALS.get(getattr(request.scope.get("route"), "path", None) or "")
+        if event is not None:
             # JSON 이 아닌 steer 본문은 라우트에 닿기 전에 여기로 온다 — 감사 줄은 남긴다.
-            # 그래프 · run_id 는 기록 없이 호출자 문자열이라 싣지 않는다
+            # 그래프 · run_id · 에이전트 이름은 확인 전의 호출자 문자열이라 싣지 않는다
             log.warning(
-                "run steer refused",
+                event,
                 error_code=str(ErrorCode.VAL_002),
                 reason="request body is not valid json",
             )
@@ -450,10 +461,13 @@ def create_app(
             log.warning("run steer refused", error_code=str(ErrorCode.NF_001), reason="unknown run")
             raise unknown_run(run_id)
         request = _steer_request(body, graph=record.graph, run_id=run_id)
+        # 레코드 조회 (`GET /v1/agents/{name}/steers/{id}`) 의 키 — control plane 은 저장하지 않는다
+        steer_id = uuid4().hex
         # 거절도 남긴다 — 누가 어느 run 에 넣으려다 왜 막혔는지가 감사의 절반이다. 본문은 길이만
         audit: dict[str, Any] = {
             "graph": record.graph,
             "run_id": run_id,
+            "steer_id": steer_id,
             "steered_by": request.by,
             "text_chars": len(request.text),
             **({"node_id": request.node} if request.node else {}),
@@ -464,7 +478,9 @@ def create_app(
                 run_id, "this control plane does not drive the run"
             )
         try:
-            receipt = await runs.steer(run_id, request.text, by=request.by, node=request.node)
+            receipt = await runs.steer(
+                run_id, request.text, by=request.by, node=request.node, steer_id=steer_id
+            )
         except AaestroError as err:
             log.warning("run steer refused", error_code=str(err.code), **audit)
             raise
@@ -488,6 +504,7 @@ def create_app(
             "node": receipt.node_id,
             "task_id": receipt.task_id,
             "agent": receipt.agent,
+            "steer_id": steer_id,
             "status": "queued",
         }
 
@@ -528,6 +545,8 @@ def create_app(
         _mount_runs(api, runs, channel_api)
     if direct is not None:
         _mount_direct(api, direct, channel_api)
+    if tasks is not None:
+        _mount_agent_tasks(api, tasks)
     audiences = None
     if access is not None:
         from aaestro.orchestrator.access_api import mount_access
@@ -1297,6 +1316,255 @@ def _mount_direct(api: APIRouter, direct: DirectDispatcher, channel: APIRouter) 
         )
 
 
+class AgentSteerRequest(BaseModel):
+    """`/v1/agents/{name}/steer` 본문 (#937)."""
+
+    # 오타 난 키(``ref``)를 무시하면 지시가 다른 실행으로 간다
+    model_config = ConfigDict(extra="forbid")
+
+    text: str
+    by: str = DEFAULT_STEERED_BY
+    """감사용 이름 — **호출자의 주장**이다. 인증된 신원이 아니다."""
+    task: str | None = None
+    """agentd 가 발급한 실행 ``ref`` — 생략하면 진행 중 태스크가 하나일 때만 간다."""
+
+
+CANDIDATE_FIELDS = ("ref", "task_id", "source", "run_id", "node_id", "a2a_caller")
+"""모호한 steer 의 ``details.tasks`` 에 싣는 필드 — 고를 수 있을 만큼만."""
+
+
+def _mount_agent_tasks(api: APIRouter, tasks: ReplicaTasks) -> None:
+    """에이전트 단위 진행 중 태스크 조회 · 개입 (02 Steering 9, #937) — 운영자 토큰만 닿는다."""
+
+    @api.get("/v1/tasks")
+    async def list_all_tasks() -> dict[str, Any]:
+        """배포된 (배포, 에이전트) 쌍마다 따로 묻고 평평하게 합친다 — 한 쌍의 실패는 건너뛴다."""
+        pairs = tasks.deployed()
+        listings = await asyncio.gather(*(_listing_or_error(tasks, dep, n) for dep, n in pairs))
+        merged: dict[str, list[dict[str, Any]]] = {
+            "tasks": [],
+            "unreachable": [],
+            "agentd_outdated": [],
+            "skipped": [],
+        }
+        for (dep, name), listing in zip(pairs, listings, strict=True):
+            if isinstance(listing, str):
+                # "태스크 없음" 과 "묻지 못함" 을 가르게 — 코드만 싣는다 (메시지 · details 없음)
+                merged["skipped"].append(
+                    {"agent": name, "deployment_id": dep, "error_code": listing}
+                )
+                continue
+            for key, items in listing.model_dump(mode="json").items():
+                merged[key].extend({**item, "agent": name} for item in items)
+        return merged
+
+    @api.get("/v1/agents/{name}/tasks")
+    async def list_agent_tasks(name: str, deployment: str | None = None) -> dict[str, Any]:
+        """그 에이전트의 레플리카 전부에 묻는다 — ``?deployment=`` 는 direct 와 같은 선택자다."""
+        listing = await tasks.list_tasks(name, deployment=deployment)
+        return {"agent": name, **listing.model_dump(mode="json")}
+
+    @api.post(AGENT_STEER_ROUTE, status_code=status.HTTP_202_ACCEPTED)
+    async def steer_agent(
+        name: str, body: Annotated[Any, Body()], deployment: str | None = None
+    ) -> dict[str, Any]:
+        """Queue an operator instruction for one running task of the agent.
+
+        **접수이지 반영이 아닙니다** — 결말은 ``GET /v1/agents/{name}/steers/{steer_id}`` 로 봅니다.
+        ``task`` 를 생략하면 진행 중 태스크가 정확히 하나이고 모든 레플리카가 답했을 때만
+        그리로 갑니다.
+        """
+        target = _agent_target(name, deployment)
+        request = _agent_steer_request(body, target)
+        steer_id = uuid4().hex
+        audit: dict[str, Any] = {
+            **target,
+            "steer_id": steer_id,
+            "steered_by": request.by,
+            "text_chars": len(request.text),
+            **({"ref": request.task} if request.task is not None else {}),
+        }
+        try:
+            ref = request.task
+            if ref is None:
+                chosen = await _only_task(tasks, name, deployment)
+                ref = chosen.ref
+                # 거절 줄도 이 시점에 확정된 대상을 싣는다 — runtime 이 거절해도 남게
+                audit.update(
+                    ref=ref,
+                    deployment_id=chosen.deployment_id,
+                    replica=chosen.replica,
+                    **(
+                        {"task_id": chosen.task_id}
+                        if identifier_problem(chosen.task_id) is None
+                        else {}
+                    ),
+                )
+            receipt = await tasks.steer(
+                name, ref, request.text, by=request.by, steer_id=steer_id, deployment=deployment
+            )
+        except AaestroError as err:
+            log.warning("agent steer refused", error_code=str(err.code), **audit)
+            raise
+        audit.update(
+            ref=ref,
+            deployment_id=receipt.deployment_id,
+            replica=receipt.replica,
+            **({"task_id": receipt.task_id} if receipt.task_id is not None else {}),
+        )
+        if not receipt.supported:
+            log.warning("agent steer refused", reason="executor does not support steer", **audit)
+            return JSONResponse(  # type: ignore[return-value]
+                status_code=status.HTTP_501_NOT_IMPLEMENTED, content={"status": "unsupported"}
+            )
+        log.info("agent steer queued", **audit)
+        return {
+            "steer_id": steer_id,
+            "agent": name,
+            "deployment_id": receipt.deployment_id,
+            "replica": receipt.replica,
+            "ref": ref,
+            "task_id": receipt.task_id,
+            "status": "queued",
+        }
+
+    @api.get("/v1/agents/{name}/steers/{steer_id}")
+    async def agent_steer_record(
+        name: str, steer_id: str, deployment: str | None = None
+    ) -> dict[str, Any]:
+        """개입 레코드 — 답하지 않은 레플리카가 있으면 ``record: null`` (모름) 도 200 이다."""
+        lookup = await tasks.steer_record(name, steer_id, deployment=deployment)
+        return {"agent": name, **lookup.model_dump(mode="json")}
+
+
+async def _listing_or_error(tasks: ReplicaTasks, deployment: str, agent: str) -> TaskListing | str:
+    """그 쌍의 목록 — 실패하면 에러 코드."""
+    try:
+        return await tasks.list_tasks(agent, deployment=deployment)
+    except AaestroError as err:
+        # 레플리카가 다 멈춘 배포 (NF_001) 등 — 다른 에이전트의 목록까지 버리지 않는다
+        log.warning(
+            "agent task listing skipped",
+            agent=agent,
+            deployment_id=deployment,
+            error_code=str(err.code),
+        )
+        return str(err.code)
+    except Exception as err:  # noqa: BLE001 — 한 쌍의 예외가 gather 를 깨 다른 쌍까지 버리지 않게
+        # runtime/tasks.py `_ask` 와 같은 결 — 예외 문자열에는 값이 섞일 수 있어 종류 이름만
+        log.warning(
+            "agent task listing skipped",
+            agent=agent,
+            deployment_id=deployment,
+            error_code=str(ErrorCode.INTERNAL_001),
+            exception_type=type(err).__name__,
+        )
+        return str(ErrorCode.INTERNAL_001)
+
+
+def _agent_target(name: str, deployment: str | None) -> dict[str, Any]:
+    """경로 이름 · 배포 선택자를 감사 줄에 싣기 전에 거른다 — 틀린 값은 싣지 않는다."""
+    if not NAME_PATTERN.fullmatch(name):
+        log.warning("agent steer refused", error_code=str(ErrorCode.VAL_002), reason="invalid name")
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="invalid agent name",
+            details={"field": "name"},
+        )
+    if deployment is None:
+        return {"agent": name}
+    problem = identifier_problem(deployment)
+    if problem is not None:
+        log.warning(
+            "agent steer refused",
+            agent=name,
+            error_code=str(ErrorCode.VAL_002),
+            reason=problem.value,
+        )
+        raise _malformed_identifier("deployment", problem, operation="steer")
+    return {"agent": name, "deployment_id": deployment}
+
+
+def _agent_steer_request(body: Any, target: dict[str, Any]) -> AgentSteerRequest:
+    """본문을 읽고 ``by`` · ``task`` 를 감사 줄에 싣기 전에 거른다 (`_steer_request` 와 같은 결)."""
+    try:
+        request = _parsed(body, AgentSteerRequest)
+    except AaestroError as err:
+        log.warning(
+            "agent steer refused",
+            error_code=str(err.code),
+            reason="request body failed schema validation",
+            **target,
+        )
+        raise
+    issuer = steer_issuer_problem(request.by)
+    task = identifier_problem(request.task) if request.task is not None else None
+    if issuer is not None:
+        reason, error = (
+            str(issuer),
+            AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message=str(issuer),
+                details={"max_by_chars": MAX_STEER_BY_CHARS},
+            ),
+        )
+    elif task is not None:
+        reason, error = task.value, _malformed_identifier("task", task, operation="steer")
+    else:
+        return request
+    log.warning(
+        "agent steer refused",
+        error_code=str(ErrorCode.VAL_002),
+        reason=reason,
+        text_chars=len(request.text),
+        **target,
+        **({"steered_by": request.by} if issuer is None else {}),
+        **({"ref": request.task} if request.task is not None and task is None else {}),
+    )
+    raise error
+
+
+async def _only_task(tasks: ReplicaTasks, agent: str, deployment: str | None) -> ReplicaTask:
+    """``task`` 를 생략한 steer 의 대상 — 하나뿐이고 모두 답했을 때만. 일괄 steer 는 없다."""
+    listing = await tasks.list_tasks(agent, deployment=deployment)
+    silent = len(listing.unreachable) + len(listing.agentd_outdated)
+    if len(listing.tasks) == 1 and not silent:
+        return listing.tasks[0]
+    if not listing.tasks and not silent:
+        raise AaestroError(
+            category=ErrorCategory.NOT_FOUND,
+            code=ErrorCode.NF_001,
+            message="agent has no running task",
+            agent=agent,
+        )
+    # 답하지 않은 레플리카가 있으면 보이는 태스크 수와 무관하게 유일하다고 말할 수 없다
+    raise AaestroError(
+        category=ErrorCategory.VALIDATION,
+        code=ErrorCode.VAL_002,
+        message="steer target is ambiguous; name one with task",
+        agent=agent,
+        details={
+            "field": "task",
+            "reason": "replicas_unanswered" if silent else "ambiguous",
+            "tasks": [_candidate(item.model_dump()) for item in listing.tasks],
+            "unreachable": len(listing.unreachable),
+            "agentd_outdated": len(listing.agentd_outdated),
+        },
+    )
+
+
+def _candidate(task: dict[str, Any]) -> dict[str, Any]:
+    """agentd 가 준 문자열은 식별자 규칙을 지날 때만 싣는다 — 응답 · 로그를 위조하지 못하게."""
+    picked = {
+        key: value
+        for key in CANDIDATE_FIELDS
+        if isinstance(value := task.get(key), str) and identifier_problem(value) is None
+    }
+    return {**picked, "deployment_id": task["deployment_id"], "replica": task["replica"]}
+
+
 def _steer_request(
     body: Any, *, graph: str, run_id: str, caller_run_id: bool = False
 ) -> SteerRequest:
@@ -1394,9 +1662,11 @@ async def _steer_direct(
 ) -> dict[str, Any] | JSONResponse:
     """진행 중 direct 태스크의 steer — 감사 로그는 그래프 run 의 steer 와 같은 필드다."""
     request = _steer_request(body, graph=DIRECT_GRAPH, run_id=run_id, caller_run_id=True)
+    steer_id = uuid4().hex
     audit: dict[str, Any] = {
         "graph": DIRECT_GRAPH,
         "run_id": run_id,
+        "steer_id": steer_id,
         "steered_by": request.by,
         "text_chars": len(request.text),
         **({"node_id": request.node} if request.node else {}),
@@ -1406,7 +1676,7 @@ async def _steer_direct(
         log.warning("run steer refused", error_code=str(ErrorCode.NF_001), **audit)
         raise _direct_not_in_flight()
     try:
-        receipt = await direct.steer(run_id, request.text, by=request.by)
+        receipt = await direct.steer(run_id, request.text, by=request.by, steer_id=steer_id)
     except AaestroError as err:
         log.warning("run steer refused", error_code=str(err.code), **audit)
         raise
@@ -1423,6 +1693,7 @@ async def _steer_direct(
         "node": None,
         "task_id": receipt.task_id,
         "agent": receipt.agent,
+        "steer_id": steer_id,
         "status": "queued",
     }
 
@@ -1462,6 +1733,7 @@ async def _cancel_direct(direct: DirectDispatcher | None, run_id: str) -> dict[s
 
 
 __all__ = [
+    "AgentSteerRequest",
     "DirectInvokeResult",
     "DirectRequest",
     "RunView",

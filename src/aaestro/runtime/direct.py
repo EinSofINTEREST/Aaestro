@@ -329,7 +329,9 @@ class DirectDispatcher:
         self._held.discard(task.run_id)
         _log_forwarded(task)
 
-    async def steer(self, run_id: str, text: str, *, by: str) -> DirectSteerReceipt:
+    async def steer(
+        self, run_id: str, text: str, *, by: str, steer_id: str | None = None
+    ) -> DirectSteerReceipt:
         """Forward an operator instruction to a direct task in flight.
 
         진행 중 direct 태스크를 받은 레플리카에 운영자 지시를 전달합니다. 접수이지 반영이
@@ -343,7 +345,7 @@ class DirectDispatcher:
         task = self.inflight.get(run_id)
         if task is None:
             raise _not_in_flight()
-        supported = await task.client.steer(task.task_id, text, by=by)
+        supported = await task.client.steer(task.task_id, text, by=by, steer_id=steer_id)
         log.info(
             "steer forwarded to agent",
             agent=task.agent,
@@ -351,6 +353,7 @@ class DirectDispatcher:
             run_id=run_id,
             task_id=task.task_id,
             steered_by=by,
+            **({"steer_id": steer_id} if steer_id is not None else {}),
             text_chars=len(text),
             supported=supported,
         )

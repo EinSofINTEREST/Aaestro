@@ -1444,3 +1444,18 @@ async def test_tasks_optional_identifiers_may_be_null():
     body = {"tasks": [{**_PROGRESS, "node_id": None, "graph": None, "a2a_caller": None}]}
     async with client_with(json_response(body)) as client:
         assert [t.ref for t in await client.tasks()] == ["r-1"]
+
+
+@pytest.mark.parametrize("value", ["bad\nforged", " padded", "x" * 129])
+async def test_tasks_broken_last_tool_is_nulled_not_refused(value):
+    """last_tool 은 대상을 고르지 않는 표시값 — 목록을 버리지 않고 그 값만 비운다."""
+    body = {
+        "tasks": [
+            {**_PROGRESS, "last_tool": value},
+            {**_PROGRESS, "ref": "r-2", "last_tool": "search"},
+        ]
+    }
+    async with client_with(json_response(body)) as client:
+        running = await client.tasks()
+
+    assert [(t.ref, t.last_tool) for t in running] == [("r-1", None), ("r-2", "search")]

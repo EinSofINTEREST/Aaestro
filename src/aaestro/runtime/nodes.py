@@ -189,7 +189,13 @@ class ControlNodeRuntime:
         return task
 
     async def steer(
-        self, run_id: str, text: str, *, by: str, node: str | None = None
+        self,
+        run_id: str,
+        text: str,
+        *,
+        by: str,
+        node: str | None = None,
+        steer_id: str | None = None,
     ) -> SteerReceipt:
         """Forward an operator instruction to the task a run is executing right now.
 
@@ -201,6 +207,7 @@ class ControlNodeRuntime:
             text: The instruction.
             by: Who issued it — 감사용.
             node: The node to steer. 생략하면 지금 실행 중인 노드 — 하나일 때만.
+            steer_id: control plane 이 발급한 개입 id — 있으면 agentd 가 기록을 남긴다.
 
         Returns:
             Which task received it, and whether its executor supports steering.
@@ -229,7 +236,7 @@ class ControlNodeRuntime:
             raise _ambiguous(run_id, running, node=node)
 
         target = running[0]
-        supported = await target.client.steer(target.task_id, text, by=by)
+        supported = await target.client.steer(target.task_id, text, by=by, steer_id=steer_id)
         log.info(
             "steer forwarded to agent",
             agent=target.agent,
@@ -237,6 +244,7 @@ class ControlNodeRuntime:
             run_id=run_id,
             task_id=target.task_id,
             steered_by=by,
+            **({"steer_id": steer_id} if steer_id is not None else {}),
             text_chars=len(text),
             supported=supported,
         )

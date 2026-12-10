@@ -76,7 +76,7 @@ class FakeSteerer:
         self.steers: list[tuple[str, str, str, str | None]] = []
         self.refusal: AaestroError | None = None
 
-    async def steer(self, run_id, text, *, by, node=None) -> SteerReceipt:
+    async def steer(self, run_id, text, *, by, node=None, steer_id=None) -> SteerReceipt:
         if self.refusal is not None:
             raise self.refusal
         self.steers.append((run_id, text, by, node))

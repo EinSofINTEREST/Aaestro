@@ -57,7 +57,7 @@ class Replica:
         finally:
             self.closed = True
 
-    async def steer(self, task_id, text, *, by):
+    async def steer(self, task_id, text, *, by, steer_id=None):
         self.steers.append((task_id, text, by))
         return self.supported
 
