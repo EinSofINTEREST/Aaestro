@@ -363,3 +363,28 @@ def test_refs_the_store_would_refuse_are_not_delivered_values(key):
 def test_delivered_value_boundaries():
     assert is_delivered_value({"summary": "x" * 200, "tokens": 1})
     assert not is_delivered_value({"summary": "x" * 201, "tokens": 1})
+
+
+async def test_a_value_with_an_unpaired_surrogate_is_refused_before_anything_is_written(tmp_path):
+    """바꿔 쓴 원문이 저장되면 artifact_read 가 다른 내용을 돌려준다 — 저장 전에 VAL_002."""
+    node = budget_topology(tokens=100, overflow="reference").spec.nodes[0]
+    values = {"query": "x" * 4000 + "\ud800"}
+
+    with pytest.raises(AaestroError) as raised:
+        await deliver_inputs(node, values, graph="g", run_id="r", delivery=target(tmp_path))
+
+    assert raised.value.code == ErrorCode.VAL_002
+    assert raised.value.details["kind"] == "not_encodable"
+    assert "\ud800" not in str(raised.value.details)
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_an_unencodable_value_after_a_good_one_leaves_no_orphan_original(tmp_path):
+    node = budget_topology(tokens=100, overflow="reference").spec.nodes[0]
+    values = {"a": "x" * 8000, "b": "y" * 4000 + "\ud800"}
+
+    with pytest.raises(AaestroError) as raised:
+        await deliver_inputs(node, values, graph="g", run_id="r", delivery=target(tmp_path))
+
+    assert raised.value.code == ErrorCode.VAL_002
+    assert list(tmp_path.iterdir()) == []

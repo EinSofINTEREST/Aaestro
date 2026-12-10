@@ -25,6 +25,7 @@ from aaestro.core.errors import (
     ErrorCode,
     field_problems,
     raise_detached,
+    require_encodable,
 )
 from aaestro.core.manifest import agent_name
 from aaestro.core.topology import (
@@ -284,6 +285,17 @@ async def fit_budget(
             },
         )
 
+    if store is not None:
+        # 쓰기 전에 전부 검사한다 — 뒤 값의 거절이 앞 값의 고아 원문을 남기지 않게. 바꿔 쓰지 않고
+        # 거절한다: 원문이 달라지면 artifact_read 가 다른 내용을 돌려준다
+        for key, value in values.items():
+            if not is_delivered_value(value):
+                require_encodable(
+                    token_text(value),
+                    message="delivered value is not encodable",
+                    details={"field": key},
+                )
+
     delivered = dict(values)
     # 큰 값부터 — 키 이름으로 동률을 깨서 같은 입력이 늘 같은 치환을 낳게 한다
     for key in sorted(values, key=lambda k: (-sizes[k], k)):
@@ -296,7 +308,7 @@ async def fit_budget(
         # 쓰기 전에, 실제로 전달될 객체 (ref 포함) 의 크기로 판정 — 줄지 않으면 원문도 쓰지 않는다
         ref = data = name = None
         if store is not None:
-            data = text.encode("utf-8", errors="replace")
+            data = text.encode("utf-8")
             name = key_of(data)
             ref = store.ref_for(name)
         substitute = _substitute(text, sizes[key], ref)

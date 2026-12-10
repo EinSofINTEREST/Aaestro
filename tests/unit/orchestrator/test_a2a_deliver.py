@@ -20,7 +20,7 @@ from aaestro.access.registry import (
     credential_hash,
 )
 from aaestro.access.store import TICKETS_PER_EDGE, InMemoryAccessStore
-from aaestro.artifacts.delivery import delivered_store
+from aaestro.artifacts.delivery import DeliveredArtifactStore, delivered_store
 from aaestro.artifacts.scope import DELIVERED_SCOPE
 from aaestro.catalog import Catalog
 from aaestro.core.agent import DELIVERED_KEYS, TRUNCATED_KEYS
@@ -410,6 +410,31 @@ async def test_a_forwarded_reference_is_copied_to_the_callers_directory(
     assert moved["artifact_ref"] != ref
     mine = delivered_store(state_root, "dep-1", "alpha")
     assert await mine.get(moved["artifact_ref"]) == b"the forwarded original"
+
+
+async def test_one_original_behind_several_fields_is_copied_once(
+    api, registry, state_root, monkeypatch
+):
+    callee, ticket = call(registry, "refs")
+    ref = await own_original(state_root)
+    puts: list[str] = []
+    real_put = DeliveredArtifactStore.put
+
+    async def counting_put(self, key, data):
+        puts.append(key)
+        return await real_put(self, key, data)
+
+    monkeypatch.setattr(DeliveredArtifactStore, "put", counting_put)
+    value = {"summary": "the forwarded", "artifact_ref": ref, "tokens": 6}
+
+    answered = await api.post(
+        DELIVER_ROUTE, json=body({"a": value, "b": dict(value)}, ticket), headers=bearer(callee)
+    )
+
+    assert answered.status_code == 200, answered.text
+    output = answered.json()["output"]
+    assert output["a"]["artifact_ref"] == output["b"]["artifact_ref"] != ref
+    assert len(puts) == 1
 
 
 @pytest.mark.parametrize(

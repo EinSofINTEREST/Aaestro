@@ -580,12 +580,18 @@ async def _forwarded(
     )
     rewritten = dict(output)
     raw: set[str] = set()
+    copied: dict[str, str | None] = {}  # 원본 참조 → 복사된 참조 (없으면 None) — 한 번만 읽고 쓴다
     for key, value in forwarded.items():
-        data = await _own_original(own, value["artifact_ref"])
-        if data is None or store is None:
+        source = value["artifact_ref"]
+        if source not in copied:
+            data = await _own_original(own, source)
+            copied[source] = (
+                None if data is None or store is None else await store.put(key_of(data), data)
+            )
+        if copied[source] is None:
             raw.add(key)
             continue
-        rewritten[key] = value | {"artifact_ref": await store.put(key_of(data), data)}
+        rewritten[key] = value | {"artifact_ref": copied[source]}
     return rewritten, frozenset(raw)
 
 

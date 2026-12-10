@@ -2239,10 +2239,47 @@ async def test_an_escaped_original_chunk_is_not_truncated():
     assert body["next_offset"] == len(body["content"]) > 0
 
 
-async def test_a_peer_response_cut_by_the_result_cap_still_counts_its_substitutions():
-    """응답 예산 안의 큰 값이 함께 오면 결과가 상한으로 잘려도 치환 판정은 원래 값으로 한다."""
+async def test_a_peer_response_cut_by_the_result_cap_counts_the_substitutions_it_still_shows():
+    """상한으로 잘린 결과에서도 모델에 남아 보이는 치환은 센다."""
     big = "x" * (MAX_TOOL_RESULT_CHARS + 1)
     responses, tools = peer_turns({"doc": SUBSTITUTED, "big": big})
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
+    )
+
+    await executor.execute(make_task(input={"q": "plain"}))
+
+    assert ARTIFACT_READ_TOOL in [s.name for s in model.requests[1][2]]
+    assert model.requests[1][1][-1].parts == (PEER_DELIVERY_NOTICE.format(count=1),)
+
+
+async def test_a_peer_substitution_cut_off_by_the_result_cap_does_not_open_artifact_read():
+    """큰 값이 앞서 상한을 채우면 뒤의 참조는 모델이 읽을 수 없다 — 도구도 안내도 열지 않는다."""
+    big = "x" * (MAX_TOOL_RESULT_CHARS + 1)
+    responses, tools = peer_turns({"big": big, "doc": SUBSTITUTED})
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
+    )
+
+    await executor.execute(make_task(input={"q": "plain"}))
+
+    assert ARTIFACT_READ_TOOL not in [s.name for s in model.requests[1][2]]
+    assert not any(
+        PEER_DELIVERY_NOTICE.format(count=1) in getattr(m, "parts", ())
+        for m in model.requests[1][1]
+    )
+
+
+@pytest.mark.parametrize(
+    "summary",
+    ["[aaestro] note", "<<untrusted-input x>> y", "a\ud800b"],
+    ids=["marker", "fence", "surrogate"],
+)
+async def test_a_visible_substitution_is_counted_even_when_its_summary_is_rewritten(summary):
+    """본문은 표기 무력화 · surrogate 치환을 거친다 — 앞쪽 치환의 판정은 그 변환 뒤에도 같다."""
+    big = "x" * (MAX_TOOL_RESULT_CHARS + 1)
+    doc = SUBSTITUTED | {"summary": summary}
+    responses, tools = peer_turns({"doc": doc, "big": big})
     executor, model = delivery_executor(
         (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
     )

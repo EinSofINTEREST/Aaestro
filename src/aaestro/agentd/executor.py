@@ -1146,11 +1146,12 @@ class Executor:
                 limit=MAX_TOOL_RESULT_CHARS,
             )
         self._record_tool(call.name, status=STATUS_COMPLETED)
-        # 치환은 상한으로 잘리기 전의 원래 결과로 센다 — 잘린 뒤에는 문자열이라 셀 수 없다
+        # 모델에 보이는 치환만 센다 — 상한 뒤로 잘려 나간 참조는 모델이 읽을 수 없다
+        visible = outcome.content if original_chars is not None else None
         return (
             event_value,
             await self._screened(outcome, call, task, binding),
-            _peer_substitutions(call.name, result),
+            _peer_substitutions(call.name, result, visible),
         )
 
     def _record_tool(self, tool: str, *, status: str, registered: bool = True) -> None:
@@ -1690,12 +1691,20 @@ def _delivery_tools(binding: ModuleBinding, task: TaskRequest) -> ModuleBinding:
     )
 
 
-def _peer_substitutions(tool: str, result: Any) -> tuple[int, int]:
-    """``ask_peer`` 응답 ``output`` 의 (치환된 값 수, 그중 원문 참조가 있는 수)."""
+def _peer_substitutions(tool: str, result: Any, visible: str | None = None) -> tuple[int, int]:
+    """``ask_peer`` 응답 ``output`` 의 (치환된 값 수, 그중 원문 참조가 있는 수).
+
+    ``visible`` 은 상한으로 잘린 뒤의 본문이다 — 주면 그 안에 통째로 남은 치환만 센다.
+    """
     output = result.get("output") if tool == ASK_PEER_TOOL and isinstance(result, dict) else None
     values = (
         [v for v in output.values() if is_delivered_value(v)] if isinstance(output, dict) else []
     )
+    if visible is not None:
+        # 본문과 같은 변환 (_encodable · defang) 을 거친 모양으로 찾는다
+        values = [
+            v for v in values if defang(_encodable(json.dumps(v, ensure_ascii=False))) in visible
+        ]
     return len(values), sum("artifact_ref" in v for v in values)
 
 
