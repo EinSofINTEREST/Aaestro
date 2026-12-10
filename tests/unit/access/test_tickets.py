@@ -80,7 +80,7 @@ def test_an_allowed_verification_is_recorded_for_response_delivery(registry):
     """응답 전달이 호출자를 정하는 기록 (#372) — 표의 주인 신원 (같은 이름의 다른 배포가 아니다)."""
     registry.issue_identity("researcher", "dep-1", graph=GRAPH)
     caller = registry.issue_identity("researcher", "dep-2", graph=GRAPH)
-    callee = registry.issue_identity("planner", "dep-1", graph=GRAPH)
+    callee = registry.issue_identity("planner", "dep-2", graph=GRAPH)
     ticket, expires_at = registry.issue_ticket(caller, "planner")
 
     assert registry.verify_ticket(callee, ticket).allowed
@@ -300,6 +300,7 @@ def test_any_deployed_agent_may_ask_a_designated_permission_agent(tmp_path):
     registry = AccessRegistry(
         store=store,
         catalog=catalog,
+        stewards=frozenset({"permission-agent"}),
         baselines={
             ResourceKind.A2A: A2ABaseline(catalog, store, stewards=frozenset({"permission-agent"}))
         },
@@ -313,8 +314,28 @@ def test_any_deployed_agent_may_ask_a_designated_permission_agent(tmp_path):
     assert not registry.verify_ticket(writer, back).allowed, (
         "권한 에이전트가 아무나 부르게 되지 않는다"
     )
+    # 배포 검사가 아니라 baseline 이 막는다 — 같은 배포의 writer 로도 거절된다
+    same_deployment = registry.issue_identity("writer", "dep-2", graph=GRAPH)
+    back_same, _ = registry.issue_ticket(steward, "writer")
+    assert not registry.verify_ticket(same_deployment, back_same).allowed
     selfish, _ = registry.issue_ticket(steward, "permission-agent")
     assert not registry.verify_ticket(steward, selfish).allowed, "자기 자신은 요청 대상이 아니다"
+
+
+def test_a_steward_called_across_deployments_has_no_connection_budget(tmp_path):
+    """권한 에이전트는 배포 너머로도 불리지만 호출자 그래프에 연결이 없다 — 예산 없음 (#933)."""
+    registry, _, caller, _, _ = _split_graph_world(tmp_path)
+    registry.stewards = frozenset({"other"})
+    registry.baselines = {
+        ResourceKind.A2A: A2ABaseline(registry.catalog, registry.store, stewards=registry.stewards)
+    }
+    steward = registry.issue_identity("other", "dep-2", graph="g2")
+    ticket, _ = registry.issue_ticket(caller, "other")
+
+    assert registry.verify_ticket(steward, ticket).allowed
+    _, _, budget = registry.response_budget(steward, credential_hash(ticket))
+
+    assert budget is None
 
 
 def test_the_tightest_response_budget_wins_among_parallel_connections(tmp_path):
@@ -366,35 +387,32 @@ def _split_graph_world(tmp_path):
     return registry, catalog, caller, callee, agent_name
 
 
-def test_a_ticket_from_another_graphs_caller_is_verified_and_gets_that_graphs_budget(tmp_path):
-    """현재 동작 — 표는 피호출자 이름에만 묶여 호출자 그래프 (G1) 의 예산이 적용된다 (#933)."""
+def test_a_ticket_across_deployments_is_refused_even_for_the_same_agent_name(tmp_path):
+    """D1 planner 의 표를 D2 writer 가 쓰지 못한다 — 배포 간 직접 호출은 거절 (#933)."""
     registry, _, caller, callee, _ = _split_graph_world(tmp_path)
     ticket, _ = registry.issue_ticket(caller, "writer")
 
-    assert registry.verify_ticket(callee, ticket).allowed
-    _, _, budget = registry.response_budget(callee, credential_hash(ticket))
+    assert not registry.verify_ticket(callee, ticket).allowed
+    assert not registry.caller_in_run(callee, ticket, "run-1").node
+    with pytest.raises(AaestroError) as err:
+        registry.response_budget(callee, credential_hash(ticket))
+    assert err.value.code == ErrorCode.ACC_001
+
+
+def test_a_ticket_within_one_deployment_is_verified_and_gets_its_budget(tmp_path):
+    registry, _, caller, _, _ = _split_graph_world(tmp_path)
+    same = registry.issue_identity("writer", "dep-1", graph="g1")
+    ticket, _ = registry.issue_ticket(caller, "writer")
+
+    assert registry.verify_ticket(same, ticket).allowed
+    _, _, budget = registry.response_budget(same, credential_hash(ticket))
 
     assert budget is not None and budget.tokens == 30
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="#933: 예산 적용 여부 (피호출자 배포 그래프) 와 값 (호출자 그래프) 이 갈린다",
-)
-def test_the_callee_graph_budgeted_callers_include_the_caller_whose_graph_budgets_it(tmp_path):
-    registry, catalog, caller, callee, agent_name = _split_graph_world(tmp_path)
+def test_a_ticket_to_a_steward_crosses_deployments(tmp_path):
+    registry, _, caller, callee, _ = _split_graph_world(tmp_path)
+    registry.stewards = frozenset({"writer"})
     ticket, _ = registry.issue_ticket(caller, "writer")
 
-    # runtime/deployments.py 의 budgeted 계산식 (피호출자 배포 그래프 G2 기준)
-    topology = catalog.graph("g2")
-    agent_of_node = {n.id: agent_name(n.agent) for n in topology.spec.nodes if n.agent}
-    budgeted = {
-        agent_of_node[c.caller]
-        for c in topology.spec.connections
-        if c.response_budget is not None
-        and c.caller in agent_of_node
-        and agent_of_node.get(c.callee) == "writer"
-    }
-
     assert registry.verify_ticket(callee, ticket).allowed
-    assert "planner" in budgeted

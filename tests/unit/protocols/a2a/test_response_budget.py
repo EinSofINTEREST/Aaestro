@@ -68,11 +68,9 @@ class Stack:
             baselines={ResourceKind.A2A: A2ABaseline(catalog, store)},
             delivery_root=self.state_root,
         )
-        # 피호출자는 다른 배포 (dep-2) 다 — 원문은 호출자 배포 (dep-1) 에 남아야 한다 (#372)
+        # 배포 간 직접 호출은 거절되므로 (#933) 모두 같은 배포다
         self.credentials = {
-            name: self.registry.issue_identity(
-                name, "dep-2" if name == "planner" else "dep-1", graph=GRAPH
-            )
+            name: self.registry.issue_identity(name, "dep-1", graph=GRAPH)
             for name in ("planner", "researcher", "writer")
         }
         control = control_app(
@@ -171,7 +169,7 @@ async def test_a_budgeted_caller_receives_the_substituted_answer(tmp_path):
 
 
 async def test_a_deployment_claimed_by_the_caller_is_ignored(tmp_path):
-    """호출자가 헤더로 다른 배포를 주장해도 — 레지스트리의 표 확인 기록 (dep-1) 만 쓴다."""
+    """호출자가 헤더로 다른 배포 (dep-2) 를 주장해도 — 레지스트리의 표 확인 기록 (dep-1) 만 쓴다."""
     stack = Stack(tmp_path)
     stack.registry.issue_identity("researcher", "dep-2", graph=GRAPH)
 

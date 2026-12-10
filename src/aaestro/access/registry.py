@@ -478,7 +478,8 @@ class AccessRegistry:
         호출자는 이 피호출자가 확인한 표의 기록 (``verify_ticket``) 이 정한다 — 피호출자는 표의
         해시만 내민다. 예산은 그 호출을 허가한 연결 — **호출자 신원의 배포 그래프** 의
         ``caller → callee`` — 에서 고른다. 기록이 없거나 (다른 피호출자의 표 · 지어낸 해시 포함)
-        만료됐거나, 호출자 신원이 회수됐거나, 연결이 없으면 거절한다.
+        만료됐거나, 호출자 신원이 회수됐거나, 연결이 없으면 거절한다. 단 피호출자가 권한 에이전트면
+        연결이 없어도 거절하지 않고 예산 없음 (``None``) 이다.
 
         Raises:
             AaestroError: FORBIDDEN/``ACC_001`` if the credential is unknown, there is no live
@@ -501,6 +502,9 @@ class AccessRegistry:
             and caller.graph
             else None
         )
+        if caller is not None and found is None and identity.agent in self.stewards:
+            # 권한 에이전트 호출은 연결이 아니라 설정이 허가한다 — 적용할 연결 예산이 없다 (#933)
+            return identity, caller, None
         if caller is None or found is None:
             raise AaestroError(
                 category=ErrorCategory.FORBIDDEN,
@@ -515,14 +519,21 @@ class AccessRegistry:
     ) -> tuple[str, tuple[Ticket, Identity] | None]:
         """피호출자 이름과, 쓸 수 있는 표면 (표, 호출자 신원) — 아니면 None.
 
-        남의 표 · 만료된 표 · 회수되거나 사라진 호출자 신원은 None 이다.
+        남의 표 · 다른 배포의 표 · 만료된 표 · 회수되거나 사라진 호출자 신원은 None 이다.
         """
-        callee = self.identify(callee_credential)
+        callee_identity = self.identity_of(callee_credential)
+        callee = callee_identity.agent
         found = self.store.ticket(credential_hash(ticket)) if ticket else None
         caller_identity = self.store.identity(found.caller_hash) if found else None
         if (
             found is None
             or found.callee != callee
+            # 배포 간 직접 호출은 거절한다 (#933) — 권한 에이전트만 설정이 정한 예외다
+            or (
+                caller_identity is not None
+                and caller_identity.deployment_id != callee_identity.deployment_id
+                and callee not in self.stewards
+            )
             or self.clock() >= found.expires_at
             or caller_identity is None
             or caller_identity.revoked_at is not None

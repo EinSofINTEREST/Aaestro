@@ -192,6 +192,17 @@ async def test_an_identity_outside_the_connection_is_refused_and_writes_nothing(
     assert files_under(state_root) == []
 
 
+async def test_a_ticket_across_deployments_is_never_delivered(api, registry, state_root):
+    """배포 간 직접 호출은 verify 에서 거절돼 확인 기록이 없다 — 전달도 ACC_001 이다 (#933)."""
+    callee, ticket = call(registry, "refs", callee_deployment="dep-2")
+
+    answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
+
+    assert answered.status_code == 403
+    assert answered.json()["error"]["code"] == "ACC_001"
+    assert files_under(state_root) == []
+
+
 @pytest.mark.parametrize("token", [None, "made-up", ENFORCER])
 async def test_no_agent_credential_is_401_before_routing(api, token):
     headers = bearer(token) if token else {}
@@ -352,17 +363,13 @@ async def test_a_revoked_caller_identity_cannot_be_delivered_to(api, registry, s
     ("caller_graph", "callee_graph", "substituted"),
     [("plain", "refs", False), ("refs", "plain", True)],
 )
-async def test_the_callers_deployment_picks_the_budget_and_the_directory(
+async def test_the_callers_graph_picks_the_budget_and_the_directory(
     api, registry, state_root, caller_graph, callee_graph, substituted
 ):
-    """배포를 넘는 정당한 호출 (G1 alpha → G2 beta) — 호출을 허가한 쪽 (호출자 배포의 연결) 의
-    예산이 적용되고 원문은 호출자 배포 디렉토리에 남는다 (피호출자 배포가 아니다)."""
-    callee, ticket = call(
-        registry,
-        caller_graph,
-        callee_deployment="dep-2",
-        callee_graph=callee_graph,
-    )
+    """같은 배포의 호출 — 호출을 허가한 쪽 (호출자 그래프의 연결) 의 예산이 적용되고 원문은
+    호출자 배포 디렉토리에 남는다. 같은 배포에 두 그래프는 실제 발급에서는 나오지 않는 인위적
+    조합이다 — 호출자 그래프 기준 선택만 떼어 본다."""
+    callee, ticket = call(registry, caller_graph, callee_graph=callee_graph)
 
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
 
@@ -497,7 +504,7 @@ async def test_several_references_without_originals_all_lose_the_exemption(
 @pytest.mark.parametrize("graph", ["refs", "cuts", "plain"])
 async def test_a_caller_without_a_deployment_has_no_directory(api, registry, state_root, graph):
     """배포 없는 호출자 — reference 만 원문을 둘 곳이 없어 GRAPH_001, 나머지는 전달된다."""
-    callee, ticket = call(registry, graph, caller_deployment="")
+    callee, ticket = call(registry, graph, caller_deployment="", callee_deployment="")
 
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
 

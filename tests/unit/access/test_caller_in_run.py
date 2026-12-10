@@ -11,13 +11,14 @@ run 을 기억 접근에 싣는다. 확인하는 계약:
 
 from __future__ import annotations
 
+import dataclasses
 from pathlib import Path
 
 import pytest
 
 from aaestro.access.baselines import MemoryBaseline
 from aaestro.access.model import ResourceKind
-from aaestro.access.registry import TICKET_TTL_S, AccessRegistry
+from aaestro.access.registry import TICKET_TTL_S, AccessRegistry, credential_hash
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
@@ -73,7 +74,7 @@ def registry(tmp_path: Path, clock: Clock, runs: InMemoryRunStore) -> AccessRegi
 @pytest.fixture
 def agents(registry: AccessRegistry) -> dict[str, str]:
     return {
-        name: registry.issue_identity(name, f"dep-{name}", graph=GRAPH)
+        name: registry.issue_identity(name, "dep-1", graph=GRAPH)
         for name in ("worker", "peer", "loner")
     }
 
@@ -111,7 +112,8 @@ def test_an_unknown_or_direct_run_is_not_joined(registry, agents, run_id):
 
 
 def test_a_caller_deployed_for_another_graph_is_not_in_the_run(registry, agents):
-    other = registry.issue_identity("worker", "dep-other", graph="elsewhere")
+    """실제 발급에서는 나오지 않는 인위적 조합 — 그래프 검사만 떼어 본다."""
+    other = registry.issue_identity("worker", "dep-1", graph="elsewhere")
     ticket, _ = registry.issue_ticket(other, "peer")
 
     assert not registry.caller_in_run(agents["peer"], ticket, RUN).node
@@ -135,7 +137,9 @@ def test_an_expired_ticket_is_not_accepted(registry, agents, clock):
 
 def test_a_revoked_caller_identity_is_not_accepted(registry, agents):
     ticket, _ = registry.issue_ticket(agents["worker"], "peer")
-    registry.revoke_deployment("dep-worker")
+    # 같은 배포의 피호출자는 살려 두려고 배포가 아니라 호출자 신원 하나만 회수한다
+    caller = registry.store.identity(credential_hash(agents["worker"]))
+    registry.store.put_identity(dataclasses.replace(caller, revoked_at=1.0))
 
     assert not ask(registry, agents, ticket=ticket).node
 
