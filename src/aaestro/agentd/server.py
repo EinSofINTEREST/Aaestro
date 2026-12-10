@@ -10,7 +10,11 @@ agentd 가 컨테이너 내부에서 서빙하는 표준 API. Runtime layer 외�
 from __future__ import annotations
 
 import asyncio
+from collections import deque
+from dataclasses import dataclass
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
 import structlog
 from a2a.utils.constants import AGENT_CARD_WELL_KNOWN_PATH
@@ -28,10 +32,15 @@ from aaestro.body_limit import read_capped
 from aaestro.core.agent import (
     HealthState,
     HealthStatus,
+    SteerDropReason,
+    SteerRecord,
+    SteerState,
     TaskKey,
+    TaskProgress,
     TaskRequest,
     TaskResult,
     TaskStatus,
+    Unsteerable,
 )
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
 from aaestro.core.events import DoneEvent, ErrorEvent, TaskEvent, ToolCallEvent, ToolResultEvent
@@ -49,6 +58,10 @@ DEFAULT_MAX_CONCURRENT_TASKS = 4
 HEALTH_PATH = "/v1/health"
 """토큰 없이 닿는 유일한 경로 — Docker healthcheck 가 직접 부른다 (02 API Rules 4)."""
 SSE_MEDIA_TYPE = "text/event-stream"
+MAX_STEER_RECORDS = 256
+"""끝난 (applied · dropped) 개입 기록의 상한 — 넘으면 가장 오래 끝난 것부터 잊는다.
+
+``queued`` 는 세지 않는다 — 실행기의 대기열 상한 (태스크당) 이 이미 묶는다."""
 
 
 class Acknowledgement(BaseModel):
@@ -73,6 +86,25 @@ class SteerRequest(BaseModel):
 
     text: str
     by: str
+    id: str | None = None
+    """있으면 개입 기록을 남긴다 — ``GET /v1/steers/{id}`` 로 결말을 본다."""
+
+
+class TaskList(BaseModel):
+    """`GET /v1/tasks` 응답 — 진행 중 실행을 시작 순서로."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tasks: list[TaskProgress]
+
+
+@dataclass(frozen=True)
+class _Tracked:
+    """추적 중인 실행 하나 — ref 는 agentd 가 실행마다 발급하는 불투명 값이다 (권한 경계 아님)."""
+
+    ref: str
+    task: TaskRequest
+    started_at: datetime
 
 
 class AgentRuntime:
@@ -107,6 +139,12 @@ class AgentRuntime:
         # ``run`` 의 진행 중 실행과 그것을 기다리는 호출 수 — 같은 키는 칸을 하나만 쓴다 (#416)
         self._runs: dict[TaskKey, asyncio.Task[TaskResult]] = {}
         self._waiters: dict[asyncio.Task[TaskResult], int] = {}
+        # ref → 추적 중인 실행 (GET /v1/tasks · ref 지목 steer)
+        self._tracked: dict[str, _Tracked] = {}
+        # 개입 기록 — queued 는 키와 함께 따로 쥐어 태스크가 끝나면 dropped 로 접는다
+        self._steer_records: dict[str, SteerRecord] = {}
+        self._queued_steers: dict[str, TaskKey] = {}
+        self._resolved_steers: deque[str] = deque()
 
     def card(self) -> dict[str, Any]:
         """A2A AgentCard."""
@@ -136,22 +174,65 @@ class AgentRuntime:
             self._card = dict(card)
         return True
 
-    def track(self, key: TaskKey, task: asyncio.Task[Any]) -> None:
-        """진행 중 태스크를 등록한다 — 취소 대상 추적용.
+    def track(self, request: TaskRequest, task: asyncio.Task[Any]) -> None:
+        """진행 중 태스크를 등록한다 — 취소 · 목록 · ref 지목 steer 의 추적용.
 
         키는 멱등 캐시와 같은 ``TaskRequest.key`` 다: id 만으로 잡으면 peer 가 같은 id 의
-        A2A 태스크로 진행 중 노드 태스크의 자리를 덮을 수 있다 (#400).
+        A2A 태스크로 진행 중 노드 태스크의 자리를 덮을 수 있다 (#400). 그 키의 실행이 모두
+        끝나면 남은 queued 개입 기록을 ``dropped(task_ended)`` 로 접는다 — 실행기 종류와 무관하게.
         """
+        key = request.key
+        ref = uuid4().hex
+        self._tracked[ref] = _Tracked(ref=ref, task=request, started_at=datetime.now(UTC))
         self._inflight.setdefault(key, []).append(task)
 
         def forget(_done: asyncio.Task[Any]) -> None:
+            self._tracked.pop(ref, None)
             tasks = self._inflight.get(key, [])
             if task in tasks:
                 tasks.remove(task)
             if not tasks:
                 self._inflight.pop(key, None)
+                for steer_id in [s for s, k in self._queued_steers.items() if k == key]:
+                    self._resolve_steer(
+                        steer_id, SteerState.DROPPED, reason=SteerDropReason.TASK_ENDED
+                    )
 
         task.add_done_callback(forget)
+
+    def tasks(self) -> list[TaskProgress]:
+        """진행 중 실행 목록 — 시작 순서. 루프의 위치는 실행기가 알리면 싣는다."""
+        steerable = callable(getattr(self.executor, "steer", None))
+        progress = getattr(self.executor, "progress", None)
+        listed = []
+        for tracked in sorted(self._tracked.values(), key=lambda t: t.started_at):
+            task = tracked.task
+            loop = progress(task.key) if callable(progress) else None
+            reason = _unsteerable(task, loop, steerable=steerable)
+            listed.append(
+                TaskProgress(
+                    ref=tracked.ref,
+                    task_id=task.task_id,
+                    source=task.source,
+                    a2a_caller=task.caller,
+                    run_id=task.run_id,
+                    node_id=task.node_id,
+                    graph=task.trace.graph,
+                    started_at=tracked.started_at,
+                    turn=loop.turn if loop else 0,
+                    max_turns=loop.max_turns if loop else None,
+                    phase=loop.phase if loop else None,
+                    last_tool=loop.last_tool if loop else None,
+                    steerable=reason is None,
+                    unsteerable=reason,
+                    pending_steers=loop.pending if loop else 0,
+                )
+            )
+        return listed
+
+    def steer_record(self, steer_id: str) -> SteerRecord | None:
+        """id 로 남긴 개입 기록 — 없거나 이미 잊었으면 None."""
+        return self._steer_records.get(steer_id)
 
     def cancel(self, task_id: str) -> bool:
         """Control API 로 들어온 진행 중 태스크를 취소한다. 없으면 False.
@@ -194,11 +275,11 @@ class AgentRuntime:
         deadline = asyncio.get_running_loop().time() + task.config.timeout_s
         joined = False
         if running is None or running.done():
-            running = self._start(key, self._admitted(task, deadline))
+            running = self._start(task, self._admitted(task, deadline))
         elif running.cancelling():
             # 끊기는 중인 실행이 정리하며 칸을 쥔 동안 칸을 하나 더 잡지 않는다 — 대체 실행은
             # 그것이 끝난 뒤에 칸을 잡고, 그 사이 들어온 재시도는 이 대체 실행에 합류한다
-            running = self._start(key, self._admitted(task, deadline, after=running))
+            running = self._start(task, self._admitted(task, deadline, after=running))
         else:
             joined = True
         self._waiters[running] = self._waiters.get(running, 0) + 1
@@ -226,8 +307,9 @@ class AgentRuntime:
                 running.cancel()  # 아무도 기다리지 않는 실행은 돌릴 이유가 없다 (끝났으면 무시)
 
     def _start(
-        self, key: TaskKey, work: Coroutine[Any, Any, TaskResult]
+        self, task: TaskRequest, work: Coroutine[Any, Any, TaskResult]
     ) -> asyncio.Task[TaskResult]:
+        key = task.key
         running = asyncio.create_task(work)
         self._runs[key] = running
 
@@ -237,7 +319,7 @@ class AgentRuntime:
                 del self._runs[key]
 
         running.add_done_callback(forget)
-        self.track(key, running)
+        self.track(task, running)
         return running
 
     async def _admitted(
@@ -313,17 +395,106 @@ class AgentRuntime:
         config = task.config.model_copy(update={"timeout_s": remaining})
         return task.model_copy(update={"config": config})
 
-    async def steer(self, task_id: str, text: str, *, by: str) -> bool:
+    async def steer(self, task_id: str, text: str, *, by: str, steer_id: str | None = None) -> bool:
         """진행 중 태스크에 운영자 지시를 대기시킨다 — steer 를 모르는 실행기면 False.
 
         진행 여부는 실행기가 안다: 서버의 추적표는 대기 중인 호출 · 스트림 생산자를 쥐지, 실행기의
-        steer 창구가 열렸는지는 모른다.
+        steer 창구가 열렸는지는 모른다. 대상은 Control API 공간의 태스크뿐이다.
         """
+        key = TaskKey.from_control(task_id)
+        ref = next((t.ref for t in self._tracked.values() if t.task.key == key), None)
+        return await self._steer(key, ref, text, by=by, steer_id=steer_id)
+
+    async def steer_ref(self, ref: str, text: str, *, by: str, steer_id: str | None = None) -> bool:
+        """ref 가 가리키는 실행에 지시를 대기시킨다 — steer 를 모르는 실행기면 False.
+
+        실행의 키 (호출자 포함) 로 보낸다 — peer 태스크를 가리킨 지시가 같은 id 의 Control
+        태스크 대화에 들어가지 않게.
+
+        Raises:
+            AaestroError: ``NF_001`` if no running task has this ref.
+        """
+        tracked = self._tracked.get(ref)
+        if tracked is None:
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND,
+                code=ErrorCode.NF_001,
+                message="no in-flight task for this ref",
+                agent=self.agent,
+            )
+        return await self._steer(tracked.task.key, ref, text, by=by, steer_id=steer_id)
+
+    async def _steer(
+        self, key: TaskKey, ref: str | None, text: str, *, by: str, steer_id: str | None
+    ) -> bool:
         steer = getattr(self.executor, "steer", None)
         if not callable(steer):
             return False
-        await steer(task_id, text, by=by)
+        # 실행기가 모르는 키워드는 넘기지 않는다 — id 없는 Control 태스크 steer 는 예전 호출 그대로
+        extra: dict[str, Any] = {}
+        if key.caller is not None:
+            extra["caller"] = key.caller
+        if steer_id is not None:
+            if steer_id in self._steer_records:
+                raise AaestroError(
+                    category=ErrorCategory.VALIDATION,
+                    code=ErrorCode.VAL_002,
+                    message="steer id is already recorded",
+                    agent=self.agent,
+                    task_id=key.task_id,
+                    details={"field": "id", "reason": "duplicate"},
+                )
+            extra["steer_id"] = steer_id
+            extra["on_applied"] = lambda turn: self._resolve_steer(
+                steer_id, SteerState.APPLIED, turn=turn
+            )
+            # 기록을 await 전에 만든다 — 실행기 steer 가 양보하는 사이의 applied · 같은 id 의 동시
+            # 요청 · 먼저 끝난 태스크를 기록이 놓치지 않게
+            self._steer_records[steer_id] = SteerRecord(
+                steer_id=steer_id,
+                task_id=key.task_id,
+                ref=ref,
+                state=SteerState.QUEUED,
+                text_chars=len(text),
+                queued_at=datetime.now(UTC),
+            )
+            self._queued_steers[steer_id] = key
+        try:
+            await steer(key.task_id, text, by=by, **extra)
+        except BaseException:
+            # 접수되지 않은 개입은 기록에서 지운다 — 이미 끝난 기록은 FIFO 가 쥐고 있어 둔다
+            if steer_id is not None and self._queued_steers.pop(steer_id, None) is not None:
+                del self._steer_records[steer_id]
+            raise
+        if steer_id is not None and key not in self._inflight:
+            # await 도중 그 키의 실행이 끝나 forget 이 먼저 돌았다 — 남은 queued 를 대신 접는다
+            self._resolve_steer(steer_id, SteerState.DROPPED, reason=SteerDropReason.TASK_ENDED)
         return True
+
+    def _resolve_steer(
+        self,
+        steer_id: str,
+        state: SteerState,
+        *,
+        turn: int | None = None,
+        reason: SteerDropReason | None = None,
+    ) -> None:
+        """queued 기록을 끝낸다 — queued 가 아니면 무시, 끝난 기록은 상한까지만 쥔다."""
+        record = self._steer_records.get(steer_id)
+        if record is None or record.state is not SteerState.QUEUED:
+            return
+        del self._queued_steers[steer_id]
+        self._steer_records[steer_id] = record.model_copy(
+            update={
+                "state": state,
+                "turn": turn,
+                "reason": reason,
+                "resolved_at": datetime.now(UTC),
+            }
+        )
+        self._resolved_steers.append(steer_id)
+        while len(self._resolved_steers) > MAX_STEER_RECORDS:
+            del self._steer_records[self._resolved_steers.popleft()]
 
     async def drain(self) -> None:
         """새 태스크 수락을 멈추고 진행 중 태스크를 기다린다."""
@@ -663,7 +834,7 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
                 )
 
         producer = asyncio.create_task(produce())
-        runtime.track(task.key, producer)
+        runtime.track(task, producer)
         started = False  # 본문 생성기가 돌기 시작했다 — 정리는 그쪽 finally 가 맡는다
 
         async def events() -> AsyncGenerator[bytes, None]:
@@ -793,12 +964,53 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
         운영자가 방향이 바뀐 줄 안다. 본문은 `/reload` 와 같은 ``unsupported`` 다.
         """
         _reject_bad_identifier("task_id", task_id, runtime.agent)
-        if not await runtime.steer(task_id, body.text, by=body.by):
-            return JSONResponse(
-                status_code=status.HTTP_501_NOT_IMPLEMENTED,
-                content=Acknowledgement(status="unsupported").model_dump(),
-            )
+        if body.id is not None:
+            _reject_bad_identifier("id", body.id, runtime.agent)
+        if not await runtime.steer(task_id, body.text, by=body.by, steer_id=body.id):
+            return _unsupported()
         return Acknowledgement(status="queued")
+
+    @router.get("/tasks", response_model=TaskList)
+    async def tasks() -> TaskList:
+        """진행 중 실행 목록 — graph · direct · peer 태스크 모두, 시작 순서로."""
+        return TaskList(tasks=runtime.tasks())
+
+    @router.post(
+        "/tasks/{ref}/steer",
+        response_model=Acknowledgement,
+        status_code=status.HTTP_202_ACCEPTED,
+        responses={
+            status.HTTP_501_NOT_IMPLEMENTED: {
+                "model": Acknowledgement,
+                "description": "이 실행기는 steer 를 지원하지 않는다",
+            }
+        },
+    )
+    async def steer_task(ref: str, body: SteerRequest) -> Acknowledgement | JSONResponse:
+        """ref 로 가리킨 실행의 다음 턴 경계에 지시를 대기시킨다 — peer 태스크도 닿는다.
+
+        ``queued`` 는 접수다. 결말은 ``id`` 를 실었으면 ``GET /v1/steers/{id}`` 로 본다.
+        """
+        _reject_bad_identifier("ref", ref, runtime.agent)
+        if body.id is not None:
+            _reject_bad_identifier("id", body.id, runtime.agent)
+        if not await runtime.steer_ref(ref, body.text, by=body.by, steer_id=body.id):
+            return _unsupported()
+        return Acknowledgement(status="queued")
+
+    @router.get("/steers/{steer_id}", response_model=SteerRecord)
+    async def steer_record(steer_id: str) -> SteerRecord:
+        """id 로 접수한 개입의 결말 — queued · applied · dropped. 본문은 싣지 않는다."""
+        _reject_bad_identifier("id", steer_id, runtime.agent)
+        record = runtime.steer_record(steer_id)
+        if record is None:
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND,
+                code=ErrorCode.NF_001,
+                message="no steer record for this id",
+                agent=runtime.agent,
+            )
+        return record
 
     @router.post("/reload", response_model=Acknowledgement)
     async def reload() -> Acknowledgement:
@@ -830,6 +1042,30 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
     app.include_router(router)
     app.include_router(well_known)
     return app
+
+
+def _unsupported() -> JSONResponse:
+    """steer 를 모르는 실행기의 501 — `/reload` 와 같은 ``unsupported`` 본문."""
+    return JSONResponse(
+        status_code=status.HTTP_501_NOT_IMPLEMENTED,
+        content=Acknowledgement(status="unsupported").model_dump(),
+    )
+
+
+def _unsteerable(task: TaskRequest, loop: Any, *, steerable: bool) -> Unsteerable | None:
+    """지금 steer 를 받을 수 없는 이유 — 우선순위 순으로 하나. ``loop`` 은 실행기의 진행 보고."""
+    if not steerable:
+        return Unsteerable.EXECUTOR_UNSUPPORTED
+    if task.decision is not None:
+        return Unsteerable.DECISION_TASK
+    if loop is None:
+        return Unsteerable.NOT_STARTED
+    # 마지막 회차에서는 실행기가 steer 를 꺼내지 않는다 — 다음 모델 호출이 없다
+    if loop.max_turns is not None and loop.turn + 1 >= loop.max_turns:
+        return Unsteerable.TURN_LIMIT
+    if loop.pending >= loop.max_pending:
+        return Unsteerable.QUEUE_FULL
+    return None
 
 
 def _draining_error(runtime: AgentRuntime) -> AaestroError:
@@ -938,7 +1174,9 @@ __all__ = [
     "Acknowledgement",
     "AgentRuntime",
     "AaestroErrorPayload",
+    "MAX_STEER_RECORDS",
     "SteerRequest",
+    "TaskList",
     "create_app",
     "require_token",
 ]

@@ -332,6 +332,15 @@ class TaskRequest(BaseModel):
         return TaskKey(caller=self.caller, task_id=self.task_id)
 
     @property
+    def source(self) -> TaskSource:
+        """어디서 온 태스크인가 — 확인된 호출자가 있으면 peer, ``direct-`` run 이면 direct."""
+        if self.caller is not None:
+            return TaskSource.PEER
+        if self.run_id.startswith(DIRECT_RUN_PREFIX):
+            return TaskSource.DIRECT
+        return TaskSource.GRAPH
+
+    @property
     def is_direct(self) -> bool:
         """그래프 run 과 무관한 direct 요청인지 — ``node_id`` 부재로 판별."""
         return self.node_id is None
@@ -408,6 +417,96 @@ class TaskResult(BaseModel):
             status=TaskStatus.CANCELED,
             usage=usage or ModelUsage(),
         )
+
+
+class TaskSource(StrEnum):
+    """Where a running task came from — 진행 중 태스크의 출처."""
+
+    GRAPH = "graph"
+    DIRECT = "direct"
+    PEER = "peer"
+
+
+class TaskPhase(StrEnum):
+    """What a running task's loop is doing now — 루프가 지금 하는 일."""
+
+    WAITING = "waiting"
+    MODEL = "model"
+    TOOLS = "tools"
+
+
+class Unsteerable(StrEnum):
+    """Why a running task cannot take a steer now — the closed set of reasons.
+
+    지금 steer 를 받을 수 없는 이유의 닫힌 집합.
+    """
+
+    EXECUTOR_UNSUPPORTED = "executor_unsupported"
+    DECISION_TASK = "decision_task"
+    TURN_LIMIT = "turn_limit"
+    QUEUE_FULL = "queue_full"
+    NOT_STARTED = "not_started"
+
+
+class SteerState(StrEnum):
+    """A recorded steer's state — 접수 (queued) 뒤 반영 (applied) 또는 버림 (dropped)."""
+
+    QUEUED = "queued"
+    APPLIED = "applied"
+    DROPPED = "dropped"
+
+
+class SteerDropReason(StrEnum):
+    """Why a queued steer was dropped — 반영되지 못한 이유."""
+
+    TASK_ENDED = "task_ended"
+    TURN_LIMIT = "turn_limit"
+
+
+class TaskProgress(BaseModel):
+    """A running task as the agent sees it — what ``GET /v1/tasks`` lists.
+
+    에이전트가 보는 진행 중 태스크 하나. ``ref`` 는 실행마다 agentd 가 발급하는 불투명 값이고
+    권한 경계가 아니다. 도구는 이름만 싣는다 (인자는 데이터라 싣지 않는다).
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    ref: str
+    task_id: str
+    source: TaskSource
+    a2a_caller: str | None = None
+    run_id: str
+    node_id: str | None = None
+    graph: str | None = None
+    started_at: datetime
+    turn: int = 0
+    """``SteerEvent.turn`` 과 같은 0-based 회차."""
+    max_turns: int | None = None
+    phase: TaskPhase | None = None
+    last_tool: str | None = None
+    steerable: bool
+    unsteerable: Unsteerable | None = None
+    pending_steers: int = 0
+
+
+class SteerRecord(BaseModel):
+    """What became of one identified steer — 본문은 싣지 않는다 (길이만).
+
+    id 를 실어 보낸 steer 하나의 결말 기록.
+    """
+
+    model_config = ConfigDict(frozen=True)
+
+    steer_id: str
+    task_id: str
+    ref: str | None = None
+    state: SteerState
+    turn: int | None = None
+    reason: SteerDropReason | None = None
+    text_chars: int
+    queued_at: datetime
+    resolved_at: datetime | None = None
 
 
 class ComponentHealth(BaseModel):

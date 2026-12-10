@@ -115,6 +115,9 @@ def test_health_is_unauthenticated():
         ("get", "/v1/card", False),
         ("post", "/v1/cancel/t1", False),
         ("post", "/v1/steer/t1", False),
+        ("get", "/v1/tasks", False),
+        ("post", "/v1/tasks/r1/steer", False),
+        ("get", "/v1/steers/s1", False),
         ("post", "/v1/reload", False),
         ("post", "/v1/drain", False),
     ],
@@ -702,7 +705,7 @@ async def test_cancel_stops_an_inflight_task():
     runtime = AgentRuntime(agent="researcher", executor=FakeExecutor(delay=5))
     task = make_task(task_id="t-cancel")
     running = asyncio.create_task(runtime.executor.execute(task))
-    runtime.track(task.key, running)
+    runtime.track(task, running)
 
     assert runtime.cancel("t-cancel") is True
 
@@ -722,7 +725,7 @@ async def test_drain_waits_for_inflight_tasks():
     runtime = AgentRuntime(agent="researcher", executor=executor)
     task = make_task(task_id="t-drain")
     running = asyncio.create_task(runtime.executor.execute(task))
-    runtime.track(task.key, running)
+    runtime.track(task, running)
     await reached(executor.running, running)
 
     await runtime.drain()
@@ -736,7 +739,7 @@ async def test_completed_tasks_are_untracked():
     runtime = AgentRuntime(agent="researcher", executor=FakeExecutor())
     task = make_task(task_id="t-done")
     running = asyncio.create_task(runtime.executor.execute(task))
-    runtime.track(task.key, running)
+    runtime.track(task, running)
 
     await running
     await asyncio.sleep(0)  # done callback 이 돌 기회를 준다
@@ -803,7 +806,7 @@ async def test_cancel_does_not_reach_a_peer_task_with_the_same_id():
     runtime = AgentRuntime(agent="researcher", executor=FakeExecutor(delay=5))
     peer_task = make_task(task_id="t-shared", caller="writer")
     running = asyncio.create_task(runtime.executor.execute(peer_task))
-    runtime.track(peer_task.key, running)
+    runtime.track(peer_task, running)
 
     assert runtime.cancel("t-shared") is False
 
@@ -819,8 +822,8 @@ async def test_a_peer_task_does_not_take_the_place_of_an_inflight_node_task():
     peer_task = make_task(task_id="t-shared", caller="writer")
     node_running = asyncio.create_task(runtime.executor.execute(node_task))
     peer_running = asyncio.create_task(runtime.executor.execute(peer_task))
-    runtime.track(node_task.key, node_running)
-    runtime.track(peer_task.key, peer_running)
+    runtime.track(node_task, node_running)
+    runtime.track(peer_task, peer_running)
 
     assert runtime.cancel("t-shared") is True
 
@@ -1129,11 +1132,11 @@ async def test_a_late_done_callback_does_not_clear_the_newer_run():
 async def test_cancel_stops_every_call_waiting_on_the_same_key():
     """같은 키의 겹친 호출은 한 실행을 기다린다 — 마지막 것만 끊으면 실행은 그대로 돈다 (#416)."""
     runtime = AgentRuntime(agent="researcher", executor=FakeExecutor())
-    key = make_task(task_id="t-dup").key
+    request = make_task(task_id="t-dup")
     first = asyncio.create_task(asyncio.Event().wait())
     second = asyncio.create_task(asyncio.Event().wait())
-    runtime.track(key, first)
-    runtime.track(key, second)
+    runtime.track(request, first)
+    runtime.track(request, second)
 
     assert runtime.cancel("t-dup") is True
 
@@ -1348,7 +1351,7 @@ async def test_a_same_id_stream_finishing_does_not_drop_the_running_invoke():
     runtime = AgentRuntime(agent="researcher", executor=executor)
     invoke = make_task()
     invoking = asyncio.create_task(asyncio.Event().wait())
-    runtime.track(invoke.key, invoking)
+    runtime.track(invoke, invoking)
 
     call = StreamCall(create_app(runtime, token=TOKEN), task_payload(), hold=False)
     await asyncio.wait_for(call.running, timeout=5)

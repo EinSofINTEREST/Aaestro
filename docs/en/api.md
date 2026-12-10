@@ -1109,6 +1109,58 @@ never reaches the agent, and its log line carries the reason but not the value (
 field for `node` and `run_id`). The instruction text is not written to logs (only its length); the `steer` event
 on the task stream carries it.
 
+#### Agent-side task table and steer records
+
+Below the control plane, the agent's own Control API (runtime token only — the same
+authentication, identifier checks and 4 MiB body limit as its other routes) has three routes
+for addressing a running task by reference and following what became of an instruction. The
+control plane routes that use them are a follow-up (#937), as are the runtime fan-out (#936),
+one more turn for a steer that arrives at the last boundary (#935) and the custom-executor
+`intervene` hook (#940).
+
+| Agent route | |
+|---|---|
+| `GET /v1/tasks` | `{"tasks": [TaskProgress]}` — every task running on this replica: graph nodes, direct tasks and tasks received from a peer over A2A. |
+| `POST /v1/tasks/{ref}/steer` | Body `{"text", "by", "id"}` (`id` is optional — without it the instruction is accepted, `202`, but no record is kept, so `GET /v1/steers/{id}` cannot show its outcome); `202` `{"status": "queued"}`. `404` (`NF_001`) for an unknown `ref`; `400` (`VAL_002`) for the usual steer limits, a malformed `ref` or `id`, or an `id` already used (`details`: `field: id`, `reason: duplicate`); `501` (`unsupported`) from an executor that does not steer. |
+| `GET /v1/steers/{id}` | A `SteerRecord`. `404` (`NF_001`) for an unknown id. |
+| `POST /v1/steer/{task_id}` | Unchanged, but takes an optional `id`; with it the agent keeps the same record. |
+
+`TaskProgress` fields: `ref`, `task_id`, `source` (`graph`, `direct` or `peer` — `peer` when the
+task has a caller, `direct` when the run id starts with `direct-`, otherwise `graph`),
+`a2a_caller`, `run_id`, `node_id`, `graph`, `started_at`, `turn` (0-based, the same number a
+`steer` event carries), `max_turns`, `phase` (`waiting`, `model`, `tools` or `null`),
+`last_tool` (the name only, never the arguments), `steerable`, `unsteerable` (why not:
+`executor_unsupported`, `decision_task`, `turn_limit`, `queue_full` or `not_started`) and
+`pending_steers`.
+
+`ref` is an opaque value the agent issues for each execution. It is not an authorization
+boundary — it is only reachable behind the runtime token. A task received from a peer cannot be
+named by `task_id` alone (its key is the caller and the `task_id`), so it is addressed by `ref`;
+an instruction sent by `ref` goes to that execution's queue and never to a Control task that
+happens to share the `task_id`. If the same key runs twice at once, the execution that started
+first keeps the queue, as for any steer. This is the one place a task an agent delegated
+to a peer can be addressed — from the control plane it still cannot.
+
+`SteerRecord` fields: `steer_id`, `task_id`, `ref`, `state` (`queued`, `applied` or
+`dropped`), `turn` (when applied — the turn the executor added it at), `reason` (when dropped:
+`task_ended` or `turn_limit` — nothing emits `turn_limit` yet; it comes with the last-turn handling, #935), `text_chars`, `queued_at` and `resolved_at`. The text is never in
+the record. Whatever is still `queued` when the task ends becomes `dropped` (`task_ended`) —
+the default and custom executors share the same tracking in the agent.
+
+`steerable` and `unsteerable` are information, not enforced conditions. A `ref` whose task is still
+waiting for a slot (`not_started`) has no executor queue yet, so a steer to it is `404`
+(`NF_001`). An instruction sent to an execution at `turn_limit` is accepted (`202`) but not
+applied, and becomes `dropped` (`task_ended`) when the task ends. If the same key runs twice
+at once, the record's `ref` is the one you sent, while the execution that actually applies the
+instruction may be the one that started first.
+
+The agent holds the records; the control plane does not store them (the caller issues the id).
+Resolved records (`applied`, `dropped`) are kept first-in-first-out up to
+`MAX_STEER_RECORDS` (256), and are gone when the container restarts — they are not an audit
+trail (the logs are: `steer queued` carries `steer_id`; `steer applied` and
+`steer dropped, task ended before the next turn boundary` carry `steer_ids`). A `steer` event on
+a task stream now carries the `steer_id` of the instruction it reports.
+
 ### `POST /v1/runs/{run_id}/cancel`
 
 Cancels a [direct task](#direct-requests) that is running right now. There is no body — a body

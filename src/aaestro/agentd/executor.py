@@ -40,6 +40,7 @@ from aaestro.core.agent import (
     ModelUsage,
     SteerProblem,
     TaskKey,
+    TaskPhase,
     TaskRequest,
     TaskResult,
     is_delivered_value,
@@ -88,6 +89,7 @@ if TYPE_CHECKING:
         AsyncIterator,
         Awaitable,
         Callable,
+        Iterable,
         Mapping,
         Sequence,
     )
@@ -229,14 +231,36 @@ class Steer:
 
     text: str
     by: str
+    steer_id: str | None = None
+    on_applied: Callable[[int], None] | None = None
+    """반영된 회차를 받는다 — 접수한 쪽 (agentd 의 개입 기록) 이 queued → applied 로 바꾼다."""
+
+
+@dataclass(frozen=True)
+class LoopProgress:
+    """Where a running task's loop stands — what ``Executor.progress`` reports.
+
+    진행 중 루프의 위치. ``turn`` 은 ``SteerEvent.turn`` 과 같은 0-based 회차다.
+    """
+
+    turn: int
+    max_turns: int | None
+    phase: TaskPhase
+    last_tool: str | None
+    pending: int
+    max_pending: int = MAX_PENDING_STEERS
 
 
 @dataclass
 class _SteerQueue:
-    """실행 하나의 steer 대기열 — 어느 run 의 태스크인지와 함께 쥔다 (로그의 ``run_id``)."""
+    """실행 하나의 steer 대기열 — 어느 run 의 태스크인지와 루프의 위치를 함께 쥔다."""
 
     run_id: str
     pending: list[Steer] = field(default_factory=list)
+    turn: int = 0
+    max_turns: int | None = None
+    phase: TaskPhase = TaskPhase.WAITING
+    last_tool: str | None = None
 
 
 class Model(Protocol):
@@ -474,7 +498,33 @@ class Executor:
         """
         self._binding = binding
 
-    async def steer(self, task_id: str, text: str, *, by: str) -> None:
+    def progress(self, key: TaskKey) -> LoopProgress | None:
+        """Report where the running task's loop stands, or None if its queue is not open.
+
+        진행 중 루프의 위치 — 창구가 열리지 않았으면 (아직 시작 전 · 끝남 · decision 태스크) None.
+        창구는 먼저 시작한 실행의 것이다 (``_open_steers``).
+        """
+        queue = self._steers.get(key)
+        if queue is None:
+            return None
+        return LoopProgress(
+            turn=queue.turn,
+            max_turns=queue.max_turns,
+            phase=queue.phase,
+            last_tool=queue.last_tool,
+            pending=len(queue.pending),
+        )
+
+    async def steer(
+        self,
+        task_id: str,
+        text: str,
+        *,
+        by: str,
+        caller: str | None = None,
+        steer_id: str | None = None,
+        on_applied: Callable[[int], None] | None = None,
+    ) -> None:
         """Queue an operator instruction for a running task's next turn boundary.
 
         진행 중인 태스크의 다음 턴 경계에 넣을 운영자 지시를 대기열에 올립니다.
@@ -487,13 +537,17 @@ class Executor:
             task_id: The running task to steer.
             text: The instruction. 본문은 로그에 남기지 않습니다 (길이만).
             by: Who issued it — 감사용으로 로그와 이벤트에 남습니다.
+            caller: The task's confirmed A2A caller — ``None`` 은 Control API 공간이다.
+                peer 태스크는 agentd 가 ref 로 가리킨 경우에만 이것으로 닿는다.
+            steer_id: The caller's id for this steer — 로그와 ``SteerEvent`` 에 실린다.
+            on_applied: Called with the turn when the steer enters the conversation.
 
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if the task is not running here (끝났거나
                 모르는 태스크), VALIDATION/``VAL_002`` if the text or ``by`` is empty or too
                 long, or too many instructions are already waiting.
         """
-        queue = self._steers.get(TaskKey.from_control(task_id))
+        queue = self._steers.get(TaskKey(caller=caller, task_id=task_id))
         if queue is None:
             raise AaestroError(
                 category=ErrorCategory.NOT_FOUND,
@@ -517,12 +571,13 @@ class Executor:
                     "max_pending": MAX_PENDING_STEERS,
                 },
             )
-        pending.append(Steer(text=text, by=by))
+        pending.append(Steer(text=text, by=by, steer_id=steer_id, on_applied=on_applied))
         log.info(
             "steer queued",
             agent=self._agent,
             task_id=task_id,
             run_id=queue.run_id,
+            steer_id=steer_id,
             steered_by=by,
             text_chars=len(text),
             pending=len(pending),
@@ -1335,7 +1390,7 @@ class Executor:
             return
         queue = self._open_steers(task)
         try:
-            async with aclosing(self._turns(task, queue.pending, tally)) as events:
+            async with aclosing(self._turns(task, queue, tally)) as events:
                 async for event in events:
                     if isinstance(event, DoneEvent):
                         self._close_steers(task, queue)
@@ -1446,11 +1501,12 @@ class Executor:
             run_id=task.run_id,
             dropped=len(queue.pending),
             issuers=sorted({steer.by for steer in queue.pending}),
+            steer_ids=_steer_ids(queue.pending),
         )
         queue.pending.clear()
 
     async def _turns(
-        self, task: TaskRequest, pending: list[Steer], tally: _UsageTally
+        self, task: TaskRequest, queue: _SteerQueue, tally: _UsageTally
     ) -> AsyncGenerator[TaskEvent]:
         """The one tool loop — model turns, tool calls, and the terminal event.
 
@@ -1473,6 +1529,8 @@ class Executor:
         advertised = False
         chain = self._chain_for(task)
         max_turns = self._max_turns(task)
+        pending = queue.pending
+        queue.max_turns = max_turns
         ctx = self._skill_context(task)
         # 도구 이름 → 이 태스크에서 게이트가 막은 횟수 — 태스크 수명 상태다 (02 Statelessness)
         gate_blocks: Counter[str] = Counter()
@@ -1481,6 +1539,7 @@ class Executor:
             # 회상 대기 중의 취소도 같은 분기에서 정리한다 — 취소 정리는 이 try 한 곳이다
             messages: list[Message] = [await self._opening(task, binding)]
             for turn in range(max_turns):
+                queue.turn, queue.phase = turn, TaskPhase.MODEL
                 response = await self._model_turn(messages, binding, chain)
                 tally.usage = tally.usage.merge(response.usage)
                 if response.truncated:
@@ -1507,6 +1566,7 @@ class Executor:
 
                 # 도구 실패도 결과다 — 모델이 사유를 읽고 인자를 고치거나 다른 길을 택한다.
                 # 실패 반복의 상한은 turn 상한(LLM_005)이다
+                queue.phase, queue.last_tool = TaskPhase.TOOLS, response.tool_calls[-1].name
                 outcomes = []
                 substituted = referenced = 0
                 for event, outcome, (count, with_ref) in await self._invoke_tools(
@@ -1549,10 +1609,20 @@ class Executor:
                             turn=turn,
                             applied=len(steers),
                             issuers=sorted({steer.by for steer in steers}),
+                            steer_ids=_steer_ids(steers),
                         )
+                    # 반영 기록은 yield 보다 먼저 전부 — 소비자가 첫 이벤트 뒤에 떠나도
+                    # 같은 user 턴에 든 개입이 task_ended 로 떨어지지 않게
+                    for steer in steers:
+                        if steer.on_applied is not None:
+                            steer.on_applied(turn)
                     for steer in steers:
                         yield SteerEvent(
-                            task_id=task.task_id, text=steer.text, by=steer.by, turn=turn
+                            task_id=task.task_id,
+                            text=steer.text,
+                            by=steer.by,
+                            turn=turn,
+                            steer_id=steer.steer_id,
                         )
         except asyncio.CancelledError:
             self._cleanup()
@@ -1744,6 +1814,11 @@ def _steer_problem(text: str, by: str, *, waiting: int) -> SteerProblem | None:
     return None
 
 
+def _steer_ids(steers: Iterable[Steer]) -> list[str]:
+    """로그에 싣는 steer id 목록 — id 없이 접수된 것은 뺀다."""
+    return [steer.steer_id for steer in steers if steer.steer_id is not None]
+
+
 def _steer_part(steer: Steer) -> str:
     """steer 한 건이 user 턴에 실리는 모양 — 머리말로 태스크 입력과 구분한다."""
     return f"{STEER_HEADER}\n{steer.text}"
@@ -1911,6 +1986,7 @@ __all__ = [
     "Executor",
     "ExecutorConfig",
     "ExecutorServices",
+    "LoopProgress",
     "Model",
     "Message",
     "ModelResponse",

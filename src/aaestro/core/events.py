@@ -78,6 +78,8 @@ class SteerEvent(_BaseEvent):
     text: str
     by: str
     turn: int = 0
+    steer_id: str | None = None
+    """접수 때 호출자가 붙인 id — ``GET /v1/steers/{id}`` 의 기록과 잇는다."""
 
 
 class DoneEvent(_BaseEvent):

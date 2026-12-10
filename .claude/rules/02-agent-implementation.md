@@ -451,7 +451,10 @@ POST /v1/stream          # TaskRequest → SSE(TaskEvent 스트림)
 GET  /v1/health          # HealthStatus (모델/MCP/모듈 종합)
 GET  /v1/card            # A2A AgentCard
 POST /v1/cancel/{task_id}# 진행 중 태스크 취소
-POST /v1/steer/{task_id} # 진행 중 태스크의 다음 턴 경계에 운영자 지시 대기 ({"text", "by"})
+POST /v1/steer/{task_id} # 진행 중 태스크의 다음 턴 경계에 운영자 지시 대기 ({"text", "by", "id"?})
+GET  /v1/tasks           # 이 레플리카에서 진행 중인 태스크 전부 ({"tasks": [TaskProgress]})
+POST /v1/tasks/{ref}/steer # ref 로 지목한 실행에 지시 대기 ({"text", "by", "id"?}) → 202 queued
+GET  /v1/steers/{id}     # 개입 레코드 SteerRecord — queued | applied | dropped (본문 없음)
 POST /v1/reload          # promptset/skillset hot reload
 POST /v1/drain           # graceful drain 개시
 ```
@@ -625,6 +628,36 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    본문을 그대로 올리지 않는다 — `NF_001` · `VAL_002` 만 구분하고 나머지 필드는 runtime 이
    정한다. 운영자에게 보이는 문구도 그렇다: `VAL_002` 의 구체 사유는 닫힌 집합
    (`SteerProblem`) 의 원소와 정확히 같을 때만 옮기고, 아니면 코드별 고정 문구다
+9. **ref 와 개입 레코드** (#934): agentd 는 진행 중 태스크를 실행마다 발급한 불투명 `ref` 로 추적표에
+   올린다 — 그래프 노드 · direct · A2A 로 받은 peer 태스크 모두다. `ref` 는 권한 경계가 아니다 (runtime
+   토큰 뒤에만 있다). peer 태스크는 키가 (호출자, `task_id`) 라 `task_id` 만으로 가리킬 수 없으므로 (03 A2A
+   Client Rules 8) `ref` 로 지목한다. `ref` 로 보낸 개입은 그 실행의 키 (호출자, `task_id`) 대기열로 가고 같은
+   `task_id` 의 Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 먼저 시작한 실행이 창구를 쥔다 (6 그대로)
+   - `GET /v1/tasks` 의 `TaskProgress`: `ref`, `task_id`, `source` (`graph` | `direct` | `peer` — 호출자가 있으면
+     peer, run id 가 `direct-` 면 direct, 나머지 graph), `a2a_caller`, `run_id`, `node_id`, `graph`, `started_at`,
+     `turn` (0 부터, steer 이벤트의 `turn` 과 같다), `max_turns`, `phase` (`waiting` | `model` | `tools` | null),
+     `last_tool` (이름만 — 인자는 싣지 않는다), `steerable`, `unsteerable` (`executor_unsupported` |
+     `decision_task` | `turn_limit` | `queue_full` | `not_started`), `pending_steers`
+   - `POST /v1/tasks/{ref}/steer` 의 `id` 는 선택이다 — 없으면 202 이고 레코드를 남기지 않는다 (`GET /v1/steers/{id}` 로 결말을 볼 수 없다)
+   - `POST /v1/tasks/{ref}/steer` 의 실패: 모르는 `ref` 는 `NF_001` (404), 기존 steer 상한 사유 · 형식이 틀린
+     `ref` / `id` · 이미 쓴 `id` (`details` `field: id`, `reason: duplicate`) 는 `VAL_002` (400), steer 를 모르는
+     실행기는 `unsupported` (501). `POST /v1/steer/{task_id}` 도 선택 필드 `id` 를 받아 있으면 같은 레코드를
+     남긴다 — 응답은 그대로다
+   - `GET /v1/steers/{id}` 의 `SteerRecord`: `steer_id`, `task_id`, `ref`, `state` (`queued` | `applied` |
+     `dropped`), `turn` (applied), `reason` (dropped: `task_ended` | `turn_limit`), `text_chars`, `queued_at`,
+     `resolved_at`. 본문은 싣지 않는다. 모르는 id 는 `NF_001`
+   - `steerable` · `unsteerable` 은 참고 정보이지 강제 조건이 아니다: 칸을 기다리는 중 (`not_started`) 인 `ref` 는 실행기
+     창구가 아직 없어 `NF_001` (404) 이고, `turn_limit` 인 실행에 보낸 지시는 202 로 접수되지만 반영되지 않고 태스크가
+     끝나면 `dropped` (`task_ended`) 다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고 실제로 반영하는 것은
+     먼저 시작한 실행일 수 있다
+   - 레코드는 agentd 가 쥔다 — steer id 는 호출자가 발급하고 control plane 은 저장하지 않는다. 종결 상태
+     (applied · dropped) 는 FIFO 상한 `MAX_STEER_RECORDS` (256) 로 오래된 것부터 버리고, 컨테이너가 재시작하면
+     사라진다 (Statelessness — 감사 기록이 아니다. 감사는 로그)
+   - applied 는 실행기가 반영한 회차와 함께 알린다. 태스크가 끝날 때 남은 queued 는 `dropped` (`task_ended`) 다 —
+     기본 실행기와 커스텀 실행기가 agentd 의 같은 추적표를 쓴다. `turn_limit` 사유는 마지막 턴 처리 (#935) 가 쓴다
+   - 로그: `steer queued` 에 `steer_id`, `steer applied` · `steer dropped, task ended before the next turn
+     boundary` 에 `steer_ids`. 본문은 여전히 남기지 않는다
+   - control plane 라우트 (#937), runtime fan-out (#936), 마지막 턴 한 번 더 (#935), 커스텀 훅 `intervene` (#940) 는 후속이다
 
 ### Decision Hooks — 루프 안의 결정 모델
 
