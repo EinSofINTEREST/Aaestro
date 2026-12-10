@@ -1997,7 +1997,7 @@ bearer 는 `verify` 와 같이 피호출자 자신의 신원이다.
 ### `POST /v1/access/a2a/deliver` — 피호출자
 
 ```json
-{"caller": "planner", "run_id": "<위임 태스크의 run_id>", "a2a_task_id": "<태스크 id>", "output": {"findings": "…"}}
+{"ticket_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "run_id": "<위임 태스크의 run_id>", "a2a_task_id": "<태스크 id>", "output": {"findings": "…"}}
 ```
 
 ```json

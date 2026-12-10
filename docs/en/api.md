@@ -2194,7 +2194,7 @@ identity, as in `verify`.
 ### `POST /v1/access/a2a/deliver` — the callee
 
 ```json
-{"caller": "planner", "run_id": "<the delegated task's run_id>", "a2a_task_id": "<task id>", "output": {"findings": "…"}}
+{"ticket_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "run_id": "<the delegated task's run_id>", "a2a_task_id": "<task id>", "output": {"findings": "…"}}
 ```
 
 ```json
