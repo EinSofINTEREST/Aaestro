@@ -105,6 +105,10 @@ class ReplicaTasks:
     def __init__(self, launcher: AgentLauncher) -> None:
         self._launcher = launcher
 
+    def deployed(self) -> list[tuple[str, str]]:
+        """(배포, 에이전트) 쌍마다 하나 — 같은 에이전트를 여러 배포가 띄워도 배포마다 따로 묻게."""
+        return sorted({(dep, name) for dep, name, _ in self._launcher.launched})
+
     async def list_tasks(self, agent: str, *, deployment: str | None = None) -> TaskListing:
         """List the agent's running tasks across its replicas.
 
@@ -174,20 +178,25 @@ class ReplicaTasks:
                 },
             )
         launched, item = found
-        supported = await launched.client.steer_task(ref, text, by=by, steer_id=steer_id)
         # agentd 본문의 값이다 — 식별자 규칙을 지날 때만 로그 · 결과에 싣는다
         task_id = item.task_id if identifier_problem(item.task_id) is None else None
-        log.info(
-            "steer forwarded to agent",
-            agent=agent,
+        target = {
+            "agent": agent,
             **({"task_id": task_id} if task_id is not None else {}),
-            deployment_id=launched.deployment,
-            replica=launched.replica,
-            steer_id=steer_id,
-            steered_by=by,
-            text_chars=len(text),
-            supported=supported,
-        )
+            "deployment_id": launched.deployment,
+            "replica": launched.replica,
+            "ref": ref,
+            "steer_id": steer_id,
+            "steered_by": by,
+            "text_chars": len(text),
+        }
+        try:
+            supported = await launched.client.steer_task(ref, text, by=by, steer_id=steer_id)
+        except AaestroError as err:
+            # 대상은 여기서 확정된다 — 거절돼도 어느 레플리카였는지 남긴다 (메시지 · details 없이)
+            log.warning("steer refused by agent", error_code=str(err.code), **target)
+            raise
+        log.info("steer forwarded to agent", supported=supported, **target)
         return TaskSteerReceipt(
             task_id=task_id,
             deployment_id=launched.deployment,

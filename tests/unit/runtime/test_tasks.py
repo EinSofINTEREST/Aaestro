@@ -441,3 +441,40 @@ async def test_steer_record_replica_with_a_broken_identifier_is_unreachable():
     # 하나는 없다고 답하고 하나는 깨진 값을 냈다 — 모름 (record null) 이지 NF_001 이 아니다
     assert lookup.record is None
     assert [(r.replica, r.error_code) for r in lookup.unreachable] == [(1, "RT_002")]
+
+
+async def test_steer_agent_refusal_is_raised_as_is_and_logged_with_the_target():
+    """ref 를 가진 레플리카가 거절해도 대상이 WARN 에 남는다 — control plane 줄과 steer_id 로."""
+    refusal = AaestroError(
+        category=ErrorCategory.VALIDATION,
+        code=ErrorCode.VAL_002,
+        message="too many pending steers SECRET-MESSAGE",
+        details={"limit": "SECRET-DETAIL"},
+    )
+    clients = (
+        FakeClient([progress("r-a", "t-a")]),
+        FakeClient([progress("r-b", "t-b")], steer_failure=refusal),
+    )
+    tasks = ReplicaTasks(await _with_clients(*clients))
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        await tasks.steer("echo", "r-b", "SECRET-TEXT", by="ops", steer_id="s-1")
+
+    assert caught.value is refusal
+    (line,) = [e for e in logs if e["event"] == "steer refused by agent"]
+    assert line["log_level"] == "warning"
+    assert {k: line[k] for k in ("agent", "deployment_id", "replica", "task_id", "ref")} == {
+        "agent": "echo",
+        "deployment_id": "dep-a",
+        "replica": 1,
+        "task_id": "t-b",
+        "ref": "r-b",
+    }
+    assert (line["steer_id"], line["steered_by"], line["text_chars"], line["error_code"]) == (
+        "s-1",
+        "ops",
+        len("SECRET-TEXT"),
+        "VAL_002",
+    )
+    assert "SECRET" not in repr(logs)
+    assert not [e for e in logs if e["event"] == "steer forwarded to agent"]

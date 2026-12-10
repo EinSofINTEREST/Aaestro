@@ -17,7 +17,7 @@ python -m aaestro.orchestrator
 |---|---|
 | Run 조회·drain | 항상 |
 | 카탈로그·저작 | 항상 — `registry.roots` 는 `AAESTRO_REPO_ROOT` 기준으로 해석된다 |
-| 배포·run 제출·재개·steer·direct 요청 | `orchestrator.deployment_store` 가 설정된 경우 — 아니면 direct 요청 라우트가 없다 (`404`) |
+| 배포·run 제출·재개·steer·direct 요청·에이전트 태스크 · steer 라우트 | `orchestrator.deployment_store` 가 설정된 경우 — 아니면 direct 요청 라우트가 없다 (`404`) |
 | 빌드 재료 | `orchestrator.material_store` 가 설정된 경우 — 아니면 라우트가 `400` (`CFG_001`) 로 답한다 |
 | 이미지 빌드, 커스텀 에이전트의 배포 게이트 | `orchestrator.material_store` **와** `orchestrator.build_store` 가 모두 설정된 경우 — 아니면 이미지 라우트가 없다 (`404`) |
 | 권한 레지스트리 | `orchestrator.access_store` 가 설정된 경우 — 아니면 라우트가 없다 (`404`) |
@@ -967,8 +967,12 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 
 ```json
 {"run_id": "run-a2bce8e90f40", "node": "researcher", "task_id": "…",
- "agent": "researcher", "status": "queued"}
+ "agent": "researcher", "steer_id": "…", "status": "queued"}
 ```
+
+`steer_id` 는 control plane 이 발급하고 저장하지는 않는다. 지시가 어떻게 됐는지는
+`GET /v1/agents/{agent}/steers/{steer_id}` ([아래](#get-v1agentsnamesteersid)) 로 본다. 같은 `steer_id` 가
+runtime 의 `steer forwarded to agent` 로그 줄에도 실리고, id 를 발급한 뒤 control plane 이 거절하면 `run steer refused` 에도 실린다 (발급 전에 거절된 요청 — 깨진 본문 · 잘못된 `by` · `node` · 모르는 run — 의 줄에는 `steer_id` 가 없다).
 
 **언제 반영되나.** 에이전트는 다음 *턴 경계* — 현재 턴의 tool 결과 바로 뒤 — 에 지시를 user
 턴으로 넣는다 (`assistant(tool 호출) → tool 결과 → user(steer)`). 진행 중인 모델 호출에는
@@ -1014,7 +1018,8 @@ run 저장소를 읽지 못하면 `direct-` id 도 direct 표로 넘어가지 �
 실패한다 — 그래프 run 인지 가를 수 없어서다 (fail closed).
 
 steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전트가 A2A 로 peer 에게 위임한
-태스크는 여기서 지목할 수 없다 — 위임한 노드를 steer 한다. 거절된 지시도 control plane 이
+태스크는 run 으로는 지목할 수 없다 — 위임한 노드를 steer 하거나, peer 의 태스크를
+[`POST /v1/agents/{name}/steer`](#post-v1agentsnamesteer) 로 지목한다. 거절된 지시도 control plane 이
 누가 시도했는지와 함께 로그에 남긴다 (`run steer refused`). control plane 은 로그를 남기거나 전달하기 전에
 `by` (에이전트와 같은 규칙) 와 `node` · direct 태스크의 run id (식별자 규칙) 를 본다 — 형식이 틀린 값은
 거기서 `400` (`VAL_002`) 으로 거절되고 (모르는 · 끝난 `direct-` id 의 `404` 와 `501` 보다 먼저), 에이전트에
@@ -1025,8 +1030,8 @@ steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전�
 
 control plane 아래, 에이전트 자신의 Control API (runtime 토큰만 — 다른 라우트와 같은 인증 · 식별자
 검증 · 4 MiB 본문 상한) 에는 실행 중인 태스크를 참조로 지목하고 지시가 어떻게 됐는지 따라가는 라우트
-셋이 있다. runtime 은 이것을 모든 레플리카에 묻는다 (아래). 이를 쓰는 control plane 라우트는 후속 (#937)
-이다.
+셋이 있다. runtime 은 이것을 모든 레플리카에 묻고 (아래), control plane 은 이 절 뒤의
+[에이전트 태스크 · steer 라우트](#에이전트-태스크--steer-라우트) 로 노출한다.
 
 | 에이전트 라우트 | |
 |---|---|
@@ -1046,8 +1051,8 @@ control plane 아래, 에이전트 자신의 Control API (runtime 토큰만 — 
 닿는다. peer 에게서 받은 태스크는 `task_id` 만으로 가리킬 수 없으므로 (키가 호출자와 `task_id` 다)
 `ref` 로 지목한다. `ref` 로 보낸 지시는 그 실행의 대기열로 가고, 우연히 같은 `task_id` 를 가진
 Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 다른 steer 와 같이 먼저 시작한 실행이
-창구를 쥔다. 에이전트가 peer 에게 위임한 태스크를 지목할 수 있는 곳은 여기뿐이다 — control plane
-에서는 여전히 지목할 수 없다.
+창구를 쥔다. 에이전트가 peer 에게 위임한 태스크를 지목할 수 있는 곳은 여기뿐이다 — control plane 은
+`POST /v1/agents/{name}/steer` 의 `task` 에 그 `ref` 를 실어 닿는다.
 
 `SteerRecord` 필드: `steer_id`, `task_id`, `ref`, `state` (`queued` · `applied` · `dropped`), `turn`
 (applied 일 때 — 실행기가 지시를 넣은 회차), `reason` (dropped 일 때: `task_ended` · `turn_limit`),
@@ -1064,7 +1069,10 @@ Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 다�
 
 커스텀 실행기 (`spec.entrypoint`) 는 선택 훅 `BaseAgent.intervene(key, intervention)` 으로 지시를 받는다
 (#940). 실행기에 `steer` 메서드가 없고 이 훅을 재정의했으면 (`BaseAgent` 를 상속하지 않은 실행기는 메서드만
-있으면) 두 steer 라우트가 지시를 훅에 넘긴다. 그 전에 에이전트가 키가 실행 중인지 (아니면 실행기에 묻지 않고
+있으면) 두 steer 라우트가 지시를 훅에 넘긴다. 실행기가 `steer` 를 직접 구현하면 키워드 `steer_id` · `on_applied` ·
+`on_dropped` (A2A 태스크면 `caller` 도) 를 받아야 한다 — control plane 라우트는 늘 개입 id 를 보내므로 agentd 가
+넘긴다 (`**kwargs` 도 된다). 아니면 `intervene` 훅을 쓴다. `steer(task_id, text, *, by)` 만 받는 실행기는
+`TypeError` 로 실패하며 호환 분기는 두지 않는다. 훅에 넘기기 전에 에이전트가 키가 실행 중인지 (아니면 실행기에 묻지 않고
 `404` `NF_001`) 보고, 기본 실행기와 같은 상한 (`400` `VAL_002`, 같은 문구 · `details`) 을 적용한다. 훅이 던진
 `AaestroError` 는 그대로 돌아가고 그 지시는 기록에 남지 않는다. `Intervention` 은 `text` · `by` · `steer_id` 를
 싣고 (`repr` 에 본문이 없다), 실행기는 지시를 대화에 넣으면 `intervention.applied(turn)`, 넣지 못하면
@@ -1117,6 +1125,62 @@ runtime (`runtime/tasks.py` `ReplicaTasks`, #936) 은 에이전트의 살아 있
 HTTP 클라이언트가 점 segment 를 접고 에이전트는 `%2F` 를 디코드한 뒤 라우팅하기 때문이다. Control API 경로의
 id (`cancel` · `steer` · `tasks/{ref}/steer` · `steers/{id}`) 와 본문으로 보내고 경로로 다시 읽는 steer id 를
 보내기 전에 거른다.
+
+### 에이전트 태스크 · steer 라우트
+
+run 이 아니라 **에이전트** 로 실행 중인 태스크를 지목하는 라우트 넷이다. run steer 가 닿지 못하는
+태스크 — 다른 곳에서 시작한 direct 태스크, 에이전트가 peer 에게서 A2A 로 받은 태스크 — 에 닿는다.
+운영자 토큰만 닿는다: 에이전트 신원 토큰 · A2A 자격 · 채널 토큰은 거절한다. direct 요청 라우트처럼
+`orchestrator.deployment_store` 가 설정돼 있을 때만 있다 (아니면 `404`). `?deployment=` 는
+[direct 요청](#direct-요청) 과 같은 규칙이다: 여러 배포가 띄우는 에이전트는 지목해야 하고 (없으면 `409`
+`RT_010`), 그 에이전트를 띄우지 않는 배포는 `404` (`NF_001`) 다. 태스크 · 레코드 필드는 위 에이전트 쪽
+`TaskProgress` · `SteerRecord` 와 같다.
+
+| 라우트 | |
+|---|---|
+| `GET /v1/agents/{name}/tasks?deployment=` | `{"agent", "tasks", "unreachable", "agentd_outdated"}`. 태스크는 `TaskProgress` 에 `deployment_id` · `replica` 를 더한 것이다. `unreachable` 은 답하지 못한 레플리카, `agentd_outdated` 는 이 라우트를 모르는 옛 agentd 의 레플리카 (각각 `{deployment_id, replica, error_code}`) — "태스크 없음" 과 "묻지 못함" 이 갈린다. |
+| `GET /v1/tasks` | 배포된 모든 (배포, 에이전트) 쌍에 묻고 평평하게 합친다: `tasks` · `unreachable` · `agentd_outdated` 의 각 항목에 `agent` 가 더해진다. 아예 묻지 못한 쌍은 `skipped: [{agent, deployment_id, error_code}]` 다. 여러 배포가 띄우는 에이전트도 `409` 가 아니라 배포마다 묻는다. |
+| `POST /v1/agents/{name}/steer?deployment=` | 태스크 하나에 지시를 대기시킨다. |
+| `GET /v1/agents/{name}/steers/{id}?deployment=` | 지시가 어떻게 됐는지. |
+
+#### `POST /v1/agents/{name}/steer`
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"text": "2024 수치를 쓴다.", "by": "alice", "task": "<ref>"}' \
+  "http://127.0.0.1:8700/v1/agents/researcher/steer?deployment=<id>"
+```
+
+본문 `{"text", "by"?, "task"?}` — `text` · `by` 는 run steer 와 같은 상한이고, `task` 는 에이전트가
+발급한 `ref` 다 (`GET /v1/agents/{name}/tasks`). 모르는 키는 `400` 이다. `task` 를 생략하면
+진행 중 태스크가 정확히 하나이고 모든 레플리카가 답했을 때만 그리로 간다. 모든 태스크에 한꺼번에
+steer 하는 방법은 없다.
+
+`202` — 접수된 것이지 **반영된 것이 아니다**:
+
+```json
+{"steer_id": "…", "agent": "researcher", "deployment_id": "…", "replica": 0,
+ "ref": "…", "task_id": "…", "status": "queued"}
+```
+
+| 상태 | 코드 | 언제 |
+|---|---|---|
+| `404` | `NF_001` | `task` 를 생략했는데 실행 중인 태스크가 없다. `task` 가 어느 레플리카에도 없다. 태스크가 아직 칸을 기다리는 중이다. |
+| `400` | `VAL_002` | 본문이 깨졌거나 모르는 키가 있다. `text` · `by` · `task` 가 상한을 어긴다. `task` 를 생략했는데 대상이 하나로 정해지지 않을 때도 이 코드다: `details.reason` 이 `ambiguous` (태스크가 여럿) 또는 `replicas_unanswered` (답하지 못한 레플리카가 있다 — 보이는 태스크 수와 무관). 둘 다 `details.tasks` (태스크마다 `ref` · `task_id` · `source` · `run_id` · `node_id` · `a2a_caller` · `deployment_id` · `replica` — 지시 본문은 없다) 와 정수인 `details.unreachable` · `details.agentd_outdated` 를 싣는다. |
+| `409` | `RT_010` | 여러 배포가 띄우는 에이전트인데 `?deployment=` 가 없다. |
+| `501` | `{"status": "unsupported"}` | 그 태스크의 실행기가 steer 를 모른다. |
+
+`steer_id` 는 control plane 이 발급하고 저장하지 않는다 — 레코드는 에이전트가 쥐고 컨테이너가 재시작하면
+사라진다. 요청마다 로그가 남는다: `agent steer queued` (INFO) · `agent steer refused` (WARN) 에
+`agent` · `deployment_id` · `replica` · `ref` · `task_id` · `steer_id` · `steered_by` · `text_chars` 가
+실린다 — 지시 본문은 없고, 거절된 요청도 남는다 (검증을 통과한 필드만).
+
+#### `GET /v1/agents/{name}/steers/{id}`
+
+`{"agent", "record", "deployment_id", "replica", "unreachable", "agentd_outdated"}` — `record` 는
+`SteerRecord` (`queued` · `applied` · `dropped`) 다. 모든 레플리카가 답했는데 없을 때만 `404`
+(`NF_001`) 다. 일부가 답하지 못해 찾지 못하면 `200` 에 `record: null` 이다 — 없음이 아니라 모름이고,
+누가 답하지 못했는지는 `unreachable` · `agentd_outdated` 에 있다.
 
 ### `POST /v1/runs/{run_id}/cancel`
 

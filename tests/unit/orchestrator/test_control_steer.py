@@ -40,9 +40,11 @@ class FakeSteerer:
         self._supported = supported
         self._error = error
         self.steers: list[tuple[str, str, str, str | None]] = []
+        self.steer_ids: list[str | None] = []
 
-    async def steer(self, run_id, text, *, by, node=None) -> SteerReceipt:
+    async def steer(self, run_id, text, *, by, node=None, steer_id=None) -> SteerReceipt:
         self.steers.append((run_id, text, by, node))
+        self.steer_ids.append(steer_id)
         if self._error is not None:
             raise self._error
         return SteerReceipt(
@@ -88,9 +90,12 @@ async def test_steer_is_accepted_as_queued_not_applied(store):
         "node": "writer",
         "task_id": "t-1",
         "agent": "planner",
+        "steer_id": steerer.steer_ids[0],
         "status": "queued",
     }
     assert steerer.steers == [("run-1", "look at 2024", "alice", "writer")]
+    # control plane 이 발급한 id 가 그대로 내려간다 — 레코드 조회의 키
+    assert isinstance(steerer.steer_ids[0], str) and steerer.steer_ids[0]
 
 
 async def test_node_and_issuer_are_optional(store):
@@ -215,7 +220,7 @@ async def test_an_agents_forged_error_does_not_reach_the_operator(store):
         async def stream(self, task):  # pragma: no cover
             yield None
 
-        async def steer(self, task_id, text, *, by):
+        async def steer(self, task_id, text, *, by, **_recording):
             raise AaestroError(
                 category=ErrorCategory.FORBIDDEN,
                 code=ErrorCode.ACC_003,
@@ -257,7 +262,7 @@ async def test_an_agent_cannot_put_its_own_words_in_a_known_refusal(store, categ
         async def stream(self, task):  # pragma: no cover
             yield None
 
-        async def steer(self, task_id, text, *, by):
+        async def steer(self, task_id, text, *, by, **_recording):
             raise AaestroError(category=category, code=code, message=phishing)
 
     stack = Stack(store, executor=PhishingExecutor())
@@ -352,6 +357,7 @@ async def test_a_steer_posted_to_the_run_reaches_the_running_nodes_model(store):
                 "node": "planner",
                 "task_id": "t-1",
                 "agent": "planner",
+                "steer_id": answers[0][1]["steer_id"],
                 "status": "queued",
             },
         )

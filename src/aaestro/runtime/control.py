@@ -323,7 +323,7 @@ class ControlClient:
             timeout_s=DEFAULT_CANCEL_TIMEOUT_S,
         )
 
-    async def steer(self, task_id: str, text: str, *, by: str) -> bool:
+    async def steer(self, task_id: str, text: str, *, by: str, steer_id: str | None = None) -> bool:
         """Queue an operator instruction for a running task.
 
         진행 중 태스크의 다음 턴 경계에 넣을 운영자 지시를 대기시킵니다. 접수이지 반영이
@@ -335,6 +335,7 @@ class ControlClient:
             task_id: The running task to steer.
             text: The instruction.
             by: Who issued it — 감사용.
+            steer_id: 있으면 본문 ``id`` 로 실어 개입 기록을 남기게 한다 (``steer_record``).
 
         Returns:
             ``False`` when the agent's executor does not support steering (``501``) —
@@ -346,10 +347,16 @@ class ControlClient:
                 컨테이너가 쓰므로 코드 외에는 정제합니다 (``STEER_REFUSALS``). 그 밖의 실패는
                 다른 호출과 같이 상태 코드 기준(``RT_002``), 전송 실패는 ``NET_*``.
         """
+        path = f"/v1/steer/{_segment(task_id, field='task_id')}"
+        body = {"text": text, "by": by}
+        if steer_id is not None:
+            # steer_task 와 같다 — 경로로 다시 읽을 수 없는 id 는 기록되게 두지 않는다
+            _segment(steer_id, field="steer_id")
+            body["id"] = steer_id
         response = await self._send(
             "POST",
-            f"/v1/steer/{_segment(task_id, field='task_id')}",
-            body={"text": text, "by": by},
+            path,
+            body=body,
             timeout_s=DEFAULT_STEER_TIMEOUT_S,
             task_id=task_id,
         )
@@ -389,7 +396,13 @@ class ControlClient:
                 },
                 path_fields=("ref",),
             )
-        return listed
+        # last_tool 은 대상 선택에 쓰지 않는 표시값 — 규칙을 어기면 목록을 버리지 않고 비운다
+        return [
+            item
+            if item.last_tool is None or identifier_problem(item.last_tool) is None
+            else item.model_copy(update={"last_tool": None})
+            for item in listed
+        ]
 
     async def steer_task(self, ref: str, text: str, *, by: str, steer_id: str) -> bool:
         """Queue an operator instruction for the run that ``ref`` points at.

@@ -677,7 +677,8 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    - **커스텀 실행기의 `intervene`** (#940): `BaseAgent.intervene(key, intervention)` 은 선택 훅이다. 두 개입
      라우트 (`/v1/steer/{task_id}` · `/v1/tasks/{ref}/steer`) 는 실행기에 `steer` 가 없고 이 훅을 재정의했으면
      (BaseAgent 를 상속하지 않은 실행기는 메서드가 있으면) 지시를 훅에 넘긴다 — `steer` 가 있으면 그 길이 이긴다.
-     넘기기 전에 agentd 가 키가 진행 중인지 (아니면 실행기에 묻지 않고 `NF_001`) 와 기본 실행기와 같은 상한
+     커스텀 실행기가 `steer` 를 직접 구현하면 control plane 경로가 늘 보내는 개입 id 때문에 agentd 가 키워드 `steer_id` · `on_applied` · `on_dropped` (A2A 태스크면 `caller` 도) 를 넘기므로 이를 받아야 한다 (`**kwargs` 도 된다) — 아니면 `intervene` 훅을 쓴다. `steer(task_id, text, *, by)` 만 받는 실행기는 `TypeError` 로 실패한다 (데모 단계라 호환 분기를 두지 않는다).
+     훅에 넘기기 전에 agentd 가 키가 진행 중인지 (아니면 실행기에 묻지 않고 `NF_001`) 와 기본 실행기와 같은 상한
      (`VAL_002`, 같은 문구 · `details`) 을 본다. 훅이 던진 `AaestroError` 는 그대로 올라가고 그 지시는 기록에 남지
      않는다. `Intervention` 은 `text` · `by` · `steer_id` 를 싣고 (`repr` 에 본문이 없다), 실행기는 대화에 넣으면
      `intervention.applied(turn)`, 넣지 못하면 `intervention.dropped(reason)` 로 알린다 — 처음 알림만 센다.
@@ -691,7 +692,14 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      task ended before the next turn boundary` (`steer_ids`, id 없는 개입은 빈 목록). `steer queued` 는 훅을 부르기 전에
      남기고, 훅이 던지면 WARN `steer refused by executor` (`error_code`, `AaestroError` 가 아니면 `exception_type`) 가
      결말이다. 본문은 남기지 않는다
-   - control plane 라우트 (#937) 는 후속이다
+   - control plane 라우트 (#937) 는 구현됐다 — 운영자 토큰만 닿는다: `GET /v1/agents/{name}/tasks` · `GET /v1/tasks`
+     (진행 중 태스크 — 답하지 못한 레플리카는 `unreachable` · 옛 agentd 는 `agentd_outdated`, 전체 목록은 묻지 못한
+     쌍을 `skipped`), `POST /v1/agents/{name}/steer` (본문 `task` = `ref`, 생략하면 진행 중 태스크가 하나이고 모든
+     레플리카가 답했을 때만 — 모든 레플리카가 답했는데 태스크가 없으면 `NF_001`, 태스크가 여럿이면 `VAL_002`
+     `ambiguous`, 답하지 못한 레플리카가 있으면 `VAL_002` `replicas_unanswered`, 일괄 개입은 없다. 202 · steer 를
+     모르는 실행기는 501 `unsupported`), `GET /v1/agents/{name}/steers/{id}` (일부가 답하지 못해 못 찾으면 `record: null`).
+     `steer_id` 는 control plane 이 발급하고 저장하지 않는다 (레코드는 agentd). run steer 응답도 `steer_id` 를 싣는다.
+     CLI (#938) 와 Web UI (#939) 는 후속이다
 
 ### Decision Hooks — 루프 안의 결정 모델
 

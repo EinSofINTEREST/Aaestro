@@ -160,7 +160,7 @@ class RunningClient:
             raise self.failure
         return TaskResult.completed(task, output={})
 
-    async def steer(self, task_id, text, *, by):
+    async def steer(self, task_id, text, *, by, steer_id=None):
         self.steers.append((task_id, text, by))
         return self._supported
 

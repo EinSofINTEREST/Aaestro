@@ -47,6 +47,7 @@ from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.protocols.a2a.allowlist import token_mode_allowed
 from aaestro.runtime.direct import DirectDispatcher
 from aaestro.runtime.secret_source import open_secret_source
+from aaestro.runtime.tasks import ReplicaTasks
 
 if TYPE_CHECKING:
     from aaestro.authoring import InUse
@@ -206,6 +207,7 @@ def _start(metrics: Metrics) -> None:
             enforcer_token=orchestrator.access_enforcer_token,
             channel_token=orchestrator.channel_token,
             direct=None if deployments is None else DirectDispatcher(deployments.launcher),
+            tasks=None if deployments is None else ReplicaTasks(deployments.launcher),
         ),
         **server_options(orchestrator.control_host, orchestrator.control_port),
     )

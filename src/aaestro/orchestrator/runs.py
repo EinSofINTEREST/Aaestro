@@ -135,7 +135,13 @@ class SteerableRuntime(Protocol):
     """진행 중 run 의 태스크에 운영자 지시를 전달할 수 있는 노드 런타임 (#364)."""
 
     async def steer(
-        self, run_id: str, text: str, *, by: str, node: str | None = None
+        self,
+        run_id: str,
+        text: str,
+        *,
+        by: str,
+        node: str | None = None,
+        steer_id: str | None = None,
     ) -> SteerReceipt:
         """run 이 지금 실행 중인 노드 태스크에 지시를 대기시킨다."""
         ...
@@ -376,7 +382,13 @@ class RunService:
         return self._record(forked, topology)
 
     async def steer(
-        self, run_id: str, text: str, *, by: str, node: str | None = None
+        self,
+        run_id: str,
+        text: str,
+        *,
+        by: str,
+        node: str | None = None,
+        steer_id: str | None = None,
     ) -> SteerReceipt | None:
         """Forward an operator instruction to the task a run is executing right now.
 
@@ -393,7 +405,7 @@ class RunService:
         runtime = self.submitter.runtime
         if not isinstance(runtime, SteerableRuntime):
             return None
-        return await runtime.steer(run_id, text, by=by, node=node)
+        return await runtime.steer(run_id, text, by=by, node=node, steer_id=steer_id)
 
     def result_of(self, run_id: str) -> RunResult | None:
         """완주한 mission 의 결과 — 이 프로세스가 구동한 것만 안다."""
