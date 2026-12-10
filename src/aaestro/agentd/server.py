@@ -448,10 +448,8 @@ class AgentRuntime:
             extra["on_applied"] = lambda turn: self._resolve_steer(
                 steer_id, SteerState.APPLIED, turn=turn
             )
-        await steer(key.task_id, text, by=by, **extra)
-        if steer_id is not None:
-            # shortcut: 실행기 steer 가 await 도중 반영까지 하면 그 applied 는 기록 전이라 잃는다 —
-            # 기본 실행기는 접수만 하고 돌아온다. 그런 실행기가 생기면 기록을 먼저 만든다
+            # 기록을 await 전에 만든다 — 실행기 steer 가 양보하는 사이의 applied · 같은 id 의 동시
+            # 요청 · 먼저 끝난 태스크를 기록이 놓치지 않게
             self._steer_records[steer_id] = SteerRecord(
                 steer_id=steer_id,
                 task_id=key.task_id,
@@ -461,6 +459,16 @@ class AgentRuntime:
                 queued_at=datetime.now(UTC),
             )
             self._queued_steers[steer_id] = key
+        try:
+            await steer(key.task_id, text, by=by, **extra)
+        except BaseException:
+            # 접수되지 않은 개입은 기록에서 지운다 — 이미 끝난 기록은 FIFO 가 쥐고 있어 둔다
+            if steer_id is not None and self._queued_steers.pop(steer_id, None) is not None:
+                del self._steer_records[steer_id]
+            raise
+        if steer_id is not None and key not in self._inflight:
+            # await 도중 그 키의 실행이 끝나 forget 이 먼저 돌았다 — 남은 queued 를 대신 접는다
+            self._resolve_steer(steer_id, SteerState.DROPPED, reason=SteerDropReason.TASK_ENDED)
         return True
 
     def _resolve_steer(

@@ -13,9 +13,10 @@ from typing import Any
 import httpx
 import pytest
 
-from aaestro.agentd.executor import Executor, UserTurn
+from aaestro.agentd.executor import MAX_PENDING_STEERS, Executor, LoopProgress, UserTurn
 from aaestro.agentd.server import MAX_STEER_RECORDS, AgentRuntime, create_app
-from aaestro.core.agent import TaskResult
+from aaestro.core.agent import DecisionAsk, TaskPhase, TaskResult
+from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.core.markers import STEER_HEADER
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
@@ -102,6 +103,38 @@ class GatedExecutor:
 
     async def _steer(self, task_id, text_, *, by, **extra):
         self.steers.append({"task_id": task_id, **extra})
+
+
+class SlowSteerExecutor(GatedExecutor):
+    """첫 steer 가 문 (``release``) 이 열릴 때까지 양보하는 커스텀 실행기."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def _steer(self, task_id, text_, *, by, **extra):
+        first = not self.entered.is_set()
+        self.entered.set()
+        if first:
+            await self.release.wait()
+        await super()._steer(task_id, text_, by=by, **extra)
+
+
+class ReportingExecutor(GatedExecutor):
+    """루프 위치를 정해 둔 값으로 알리는 실행기 — ``GET /v1/tasks`` 의 판정만 본다."""
+
+    def __init__(self, loop: LoopProgress | None) -> None:
+        super().__init__()
+        self.loop = loop
+
+    def progress(self, key):
+        return self.loop
+
+
+def invoke(http: httpx.AsyncClient, **overrides: Any) -> asyncio.Task[httpx.Response]:
+    task = make_task(**overrides).model_dump(mode="json")
+    return asyncio.create_task(http.post("/v1/invoke", json=task))
 
 
 async def only_ref(http: httpx.AsyncClient) -> str:
@@ -342,3 +375,155 @@ async def test_steer_records_keep_at_most_the_newest_resolved_records():
 
     assert oldest.status_code == 404
     assert (second.json()["state"], newest.json()["state"]) == ("dropped", "dropped")
+
+
+# --- QA 왕복 1: steer 를 기다리는 동안의 경합 · steer 불가 사유 ------------------------
+
+
+async def test_steer_record_task_ends_while_executor_steer_yields_is_dropped_task_ended():
+    """실행기 steer 가 양보하는 사이 태스크가 끝나 forget 이 먼저 돌아도 queued 로 남지 않는다."""
+    executor = SlowSteerExecutor()
+    app, runtime = make_app(executor)
+
+    async with client(app) as http:
+        running = invoke(http)
+        await executor.running.wait()
+        ref = await only_ref(http)
+        steering = asyncio.create_task(
+            http.post(f"/v1/tasks/{ref}/steer", json={**STEER, "id": "race-1"})
+        )
+        await executor.entered.wait()
+        executor.gate.set()
+        await running
+        executor.release.set()
+        accepted = await steering
+        record = (await http.get("/v1/steers/race-1")).json()
+
+    assert accepted.status_code == 202
+    assert (record["state"], record["reason"]) == ("dropped", "task_ended")
+    assert runtime._queued_steers == {}
+
+
+async def test_steer_same_id_while_first_steer_yields_is_duplicate():
+    executor = SlowSteerExecutor()
+    app, _runtime = make_app(executor)
+
+    async with client(app) as http:
+        running = invoke(http)
+        await executor.running.wait()
+        ref = await only_ref(http)
+        first = asyncio.create_task(http.post(f"/v1/tasks/{ref}/steer", json={**STEER, "id": "d"}))
+        await executor.entered.wait()
+        second = await http.post(f"/v1/tasks/{ref}/steer", json={**STEER, "id": "d"})
+        executor.release.set()
+        accepted = await first
+        executor.gate.set()
+        await running
+
+    assert accepted.status_code == 202
+    assert (second.status_code, second.json()["details"]) == (
+        400,
+        {"field": "id", "reason": "duplicate"},
+    )
+    assert len(executor.steers) == 1
+
+
+async def test_steer_refused_by_executor_leaves_no_record():
+    executor = GatedExecutor()
+
+    async def refuse(task_id, text_, *, by, **extra):
+        raise AaestroError(category=ErrorCategory.NOT_FOUND, code="NF_001", message="gone")
+
+    executor.steer = refuse
+    app, runtime = make_app(executor)
+
+    async with client(app) as http:
+        running = invoke(http)
+        await executor.running.wait()
+        ref = await only_ref(http)
+        refused = await http.post(f"/v1/tasks/{ref}/steer", json={**STEER, "id": "r-1"})
+        record = await http.get("/v1/steers/r-1")
+        executor.gate.set()
+        await running
+
+    assert refused.status_code == 404
+    assert record.status_code == 404
+    assert (runtime._steer_records, runtime._queued_steers) == ({}, {})
+
+
+def _loop(**overrides: Any) -> LoopProgress:
+    base = {"turn": 0, "max_turns": 5, "phase": TaskPhase.TOOLS, "last_tool": None, "pending": 0}
+    return LoopProgress(**{**base, **overrides})
+
+
+@pytest.mark.parametrize(
+    ("loop", "overrides", "reason"),
+    [
+        (_loop(), {"decision": DecisionAsk(question="triage.fits")}, "decision_task"),
+        (_loop(turn=1, max_turns=2), {}, "turn_limit"),
+        (_loop(turn=0, max_turns=2), {}, None),
+        (_loop(pending=MAX_PENDING_STEERS), {}, "queue_full"),
+        (None, {}, "not_started"),
+    ],
+    ids=["decision_task", "turn_limit", "before_last_turn", "queue_full", "not_started"],
+)
+async def test_tasks_reports_why_a_task_cannot_be_steered(loop, overrides, reason):
+    executor = ReportingExecutor(loop)
+    app, _runtime = make_app(executor)
+
+    async with client(app) as http:
+        running = invoke(http, **overrides)
+        await executor.running.wait()
+        [entry] = (await http.get("/v1/tasks")).json()["tasks"]
+        executor.gate.set()
+        await running
+
+    assert (entry["unsteerable"], entry["steerable"]) == (reason, reason is None)
+
+
+async def test_steer_task_without_id_is_accepted_and_keeps_no_record():
+    executor = GatedExecutor()
+    app, runtime = make_app(executor)
+
+    async with client(app) as http:
+        running = invoke(http)
+        await executor.running.wait()
+        ref = await only_ref(http)
+        accepted = await http.post(f"/v1/tasks/{ref}/steer", json=STEER)
+        executor.gate.set()
+        await running
+
+    assert (accepted.status_code, accepted.json()) == (202, {"status": "queued"})
+    assert "steer_id" not in executor.steers[0]
+    assert runtime._steer_records == {}
+
+
+async def test_tasks_canceled_task_leaves_the_list():
+    executor = GatedExecutor()
+    app, _runtime = make_app(executor)
+
+    async with client(app) as http:
+        running = invoke(http)
+        await executor.running.wait()
+        await http.post("/v1/cancel/task-0001")
+        result = (await running).json()
+        listed = (await http.get("/v1/tasks")).json()
+
+    assert result["status"] == "canceled"
+    assert listed == {"tasks": []}
+
+
+async def test_legacy_steer_accepted_after_the_task_ended_is_dropped_task_ended():
+    """끝난 태스크의 steer 를 실행기가 받아도 (커스텀 실행기) 기록이 queued 로 남지 않는다."""
+    executor = GatedExecutor()
+    executor.gate.set()
+    app, runtime = make_app(executor)
+
+    async with client(app) as http:
+        await http.post("/v1/invoke", json=make_task().model_dump(mode="json"))
+        accepted = await http.post("/v1/steer/task-0001", json={**STEER, "id": "late-1"})
+        record = (await http.get("/v1/steers/late-1")).json()
+
+    assert accepted.status_code == 200
+    assert (record["state"], record["reason"], record["ref"]) == ("dropped", "task_ended", None)
+    assert runtime._queued_steers == {}
