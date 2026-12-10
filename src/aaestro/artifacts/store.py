@@ -70,9 +70,9 @@ def invalid_key(reason: str, *, limit: int | None = None) -> AaestroError:
     )
 
 
-def _write_failure(key: str, err: OSError) -> AaestroError:
-    """쓰기 경로 (저장 · 덮어쓸 크기 확인) 의 OS 오류를 STOR_003 으로."""
-    return storage_error("artifact could not be stored", key=key, cause=type(err).__name__)
+def _write_failure(err: OSError) -> AaestroError:
+    """쓰기 경로 (저장 · 덮어쓸 크기 확인) 의 OS 오류를 STOR_003 으로. key 는 싣지 않는다 (#942)."""
+    return storage_error("artifact could not be stored", cause=type(err).__name__)
 
 
 @dataclass(frozen=True)
@@ -104,6 +104,8 @@ def parse_ref(raw: str) -> ArtifactRef:
     Raises:
         AaestroError: VALIDATION/``VAL_002`` if the reference is malformed.
     """
+    if not isinstance(raw, str):
+        raise invalid_key("reference must be a string")
     if len(raw) > MAX_REF_CHARS:
         raise invalid_key("reference is too long", limit=MAX_REF_CHARS)
     match = _REF_PATTERN.fullmatch(raw)
@@ -132,6 +134,8 @@ def validate_key(key: str, *, for_write: bool = False) -> str:
     Raises:
         AaestroError: VALIDATION/``VAL_002`` for traversal or malformed keys.
     """
+    if not isinstance(key, str):
+        raise invalid_key("key must be a string")
     if not key:
         raise invalid_key("key must not be empty")
     if len(key) > MAX_KEY_CHARS:
@@ -208,7 +212,7 @@ class FilesystemArtifactStore:
         try:
             self._write_atomic(key, data)
         except OSError as err:
-            raise _write_failure(key, err) from err
+            raise _write_failure(err) from err
         return str(ArtifactRef(scope=self.scope, key=key))
 
     async def get(self, ref: str) -> bytes:
@@ -234,7 +238,7 @@ class FilesystemArtifactStore:
                 category=ErrorCategory.NOT_FOUND,
                 code=ErrorCode.NF_001,
                 message="artifact belongs to another scope",
-                details={"ref": ref, "scope": self.scope},
+                details={"scope": self.scope},
             )
 
         try:
@@ -244,12 +248,9 @@ class FilesystemArtifactStore:
                 category=ErrorCategory.NOT_FOUND,
                 code=ErrorCode.NF_001,
                 message="unknown artifact",
-                details={"ref": ref},
             ) from err
         except OSError as err:
-            raise storage_error(
-                "artifact could not be read", ref=ref, cause=type(err).__name__
-            ) from err
+            raise storage_error("artifact could not be read", cause=type(err).__name__) from err
 
     def _read(self, key: str) -> bytes:
         """경로 해석 (resolve · lstat) 까지 한 스레드 호출에서 읽는다."""
@@ -318,9 +319,7 @@ class FilesystemArtifactStore:
         try:
             await asyncio.to_thread(self._delete, key)
         except OSError as err:
-            raise storage_error(
-                "artifact could not be deleted", key=key, cause=type(err).__name__
-            ) from err
+            raise storage_error("artifact could not be deleted", cause=type(err).__name__) from err
 
     def _plain_path(self, key: str) -> Path | None:
         """링크를 따라가지 않고, 경로 전체가 일반 파일일 때만 그 경로 — 아니면 None."""
@@ -353,7 +352,7 @@ class FilesystemArtifactStore:
             return await asyncio.to_thread(read)
         except OSError as err:
             raise storage_error(
-                "artifact could not be inspected", key=key, cause=type(err).__name__
+                "artifact could not be inspected", cause=type(err).__name__
             ) from err
 
     async def stored_entries(self) -> list[tuple[str, float]]:
@@ -410,7 +409,7 @@ class FilesystemArtifactStore:
         except FileNotFoundError:
             return 0  # 확인한 뒤 quota 잠금 밖의 delete 가 지웠다 — 없는 key 와 같다
         except OSError as err:  # 중간 조각이 파일 (NotADirectoryError) 이거나 권한 문제
-            raise _write_failure(key, err) from err
+            raise _write_failure(err) from err
 
 
 def digest_key(prefix: str, data: bytes) -> str:

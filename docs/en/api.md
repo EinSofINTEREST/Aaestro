@@ -716,6 +716,8 @@ scope. The reference format is the contract between nodes and is not changed.
 
 An artifact key is at most 512 characters with each `/`-separated segment at most 255, and a reference at most 779 with a scope of at most 255; anything longer is `VAL_002` from the store API (put, get, delete and reference parsing — the value is not echoed, only the reason and the limit).
 
+The other store errors carry no key or reference either. At most they carry the scope name (`ART_001`, and `NF_001` for a reference to another scope) or the exception type (`STOR_003`); `NF_001` for an unknown artifact has empty details. A key or reference that is not a string is `VAL_002` as well.
+
 Group and global are the exception to "no volume sharing between agents": membership is the access
 boundary, and a non-member never gets the group volume. The names cannot collide with a declared
 volume (`aaestro-<agent>.<name>`): group and global start with `aaestro.`, and a manifest cannot
