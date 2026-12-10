@@ -295,3 +295,71 @@ async def test_a_submit_without_a_destination_refuses_before_any_node_runs():
 
     assert exc_info.value.code == ErrorCode.GRAPH_001
     assert rt.invoked == []
+
+
+REF = f"artifact://{DELIVERED_SCOPE}/a/k"
+
+
+@pytest.mark.parametrize(
+    "lookalike",
+    [
+        {"summary": "x" * 4000, "tokens": 1000},
+        {"summary": "s", "tokens": True},
+        {"summary": "s", "tokens": 0},
+        {"summary": "s", "artifact_ref": "artifact://other/k", "tokens": 9},
+        {"summary": "s", "artifact_ref": f"artifact://{DELIVERED_SCOPE}/../k", "tokens": 9},
+        {"summary": "s", "artifact_ref": 5, "tokens": 9},
+    ],
+)
+def test_substitute_lookalikes_are_not_delivered_values(lookalike):
+    assert not is_delivered_value(lookalike)
+
+
+@pytest.mark.parametrize(
+    "real",
+    [{"summary": "s", "tokens": 9}, {"summary": "s", "artifact_ref": REF, "tokens": 9}],
+)
+def test_validated_substitutes_are_delivered_values(real):
+    assert is_delivered_value(real)
+
+
+async def test_oversized_lookalike_is_shrunk_by_the_budget():
+    rt = runtime()
+    value = {"summary": "x" * 4000, "tokens": 1000}
+
+    await build_graph(budget_topology(tokens=100, overflow="truncate"), rt).ainvoke(
+        {"query": value, "_run_id": "run-1"}
+    )
+
+    assert estimate_tokens(rt.tasks[0].input["query"]) < estimate_tokens(value)
+
+
+def test_core_ref_prefix_matches_the_delivered_scope():
+    from aaestro.core.agent import _DELIVERED_REF_PREFIX
+
+    assert f"artifact://{DELIVERED_SCOPE}/" == _DELIVERED_REF_PREFIX
+
+
+def test_refs_built_by_delivered_key_are_delivered_values():
+    from aaestro.artifacts.store import ArtifactRef, validate_key
+
+    long_name = "n" * 300
+    key = delivered_key(long_name, long_name, "a2a." + long_name, b"data")
+    ref = str(ArtifactRef(scope=DELIVERED_SCOPE, key=validate_key(key, for_write=True)))
+
+    assert is_delivered_value({"summary": "s", "artifact_ref": ref, "tokens": 1})
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["a" * 400000, "/x", "//x", "a//b", "./x", "a/./b", ".tmp-x/k", ".h", "a b", "a\nb", "a/", "é"],
+)
+def test_refs_the_store_would_refuse_are_not_delivered_values(key):
+    ref = f"artifact://{DELIVERED_SCOPE}/{key}"
+
+    assert not is_delivered_value({"summary": "s", "artifact_ref": ref, "tokens": 1})
+
+
+def test_delivered_value_boundaries():
+    assert is_delivered_value({"summary": "x" * 200, "tokens": 1})
+    assert not is_delivered_value({"summary": "x" * 201, "tokens": 1})

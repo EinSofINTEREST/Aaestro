@@ -166,7 +166,10 @@ def test_delivery_budget_malformed_is_rejected(bad):
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
-        ({"summary": "s", "artifact_ref": "r", "tokens": 3}, True),
+        (
+            {"summary": "s", "artifact_ref": "artifact://orchestrator--delivered/a/k", "tokens": 3},
+            True,
+        ),
         ({"summary": "s", "tokens": 3}, True),
         ({"summary": "s", "artifact_ref": "r", "tokens": 3, "extra": 1}, False),
         ({"summary": "s"}, False),

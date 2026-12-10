@@ -491,7 +491,7 @@ def test_read_capped_stops_one_character_past_the_limit(tmp_path):
 @pytest.mark.parametrize(
     "delivered",
     [
-        {"summary": "s", "artifact_ref": "artifact://x", "tokens": 9},
+        {"summary": "s", "artifact_ref": "artifact://orchestrator--delivered/a/k", "tokens": 9},
         {"summary": "s", "tokens": 9},
     ],
 )

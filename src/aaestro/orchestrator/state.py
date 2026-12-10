@@ -17,7 +17,7 @@ import structlog
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
 
 from aaestro.artifacts.delivery import DeliveredArtifactStore, delivered_store
-from aaestro.core.agent import DeliveryBudget, is_delivered_value
+from aaestro.core.agent import SUMMARY_CHARS, DeliveryBudget, is_delivered_value
 from aaestro.core.decision import QuestionKind
 from aaestro.core.errors import (
     AaestroError,
@@ -199,10 +199,6 @@ def extract_input(
         path = source.removeprefix(_STATE_PREFIX)
         extracted[key] = _read_path(state, path, node_id=node.id, source=source, defaults=defaults)
     return extracted
-
-
-SUMMARY_CHARS = 200
-"""치환 객체 ``summary`` 의 길이 상한 — 앞부분 발췌라 값이 같으면 글자 하나까지 같다."""
 
 
 @dataclass(frozen=True)

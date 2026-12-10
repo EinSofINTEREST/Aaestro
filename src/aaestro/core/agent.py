@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
@@ -47,13 +48,43 @@ class DeliveryBudget(BaseModel):
     overflow: Literal["reference", "truncate", "fail"] = "reference"
 
 
-def is_delivered_value(value: object) -> bool:
-    """Whether ``value`` is a delivery-budget substitute object.
+SUMMARY_CHARS: Final = 200
+"""치환 객체 ``summary`` 의 길이 상한 — 앞부분 발췌라 값이 같으면 글자 하나까지 같다."""
+# core 는 내부 의존이 없어 artifacts.scope.DELIVERED_SCOPE 를 복제한다 (동기화는 테스트)
+_DELIVERED_REF_PREFIX: Final = "artifact://orchestrator--delivered/"
+_KEY_PATTERN: Final = re.compile(r"[A-Za-z0-9][A-Za-z0-9._/-]*")
+# delivered_key 의 최대: "delivery/" + 조각 셋 (읽는 글 48 + "." + 해시 16) + 구분자 + 내용 해시 32
+_DELIVERED_KEY_MAX_CHARS: Final = len("delivery/") + 3 * (48 + 1 + 16) + 2 + 1 + 32
 
-    예산이 갈아 끼운 치환 객체인지 — 키 집합이 정확히 맞을 때만 참이다.
+
+def is_delivered_value(value: object) -> bool:
+    """Whether ``value`` is a valid delivery-budget substitute object.
+
+    예산이 갈아 끼운 치환 객체인지 — 키 집합이 정확히 맞고 값도 치환이 낳을 수 있는
+    모양일 때만 참이다. 모양만 흉내 낸 큰 값은 일반 값이라 예산을 받는다.
     """
-    return isinstance(value, dict) and (
-        value.keys() == DELIVERED_KEYS or value.keys() == TRUNCATED_KEYS
+    if not isinstance(value, dict) or value.keys() not in (DELIVERED_KEYS, TRUNCATED_KEYS):
+        return False
+    summary, tokens = value["summary"], value["tokens"]
+    if not isinstance(summary, str) or len(summary) > SUMMARY_CHARS:
+        return False
+    if not isinstance(tokens, int) or isinstance(tokens, bool) or tokens <= 0:
+        return False
+    ref = value.get("artifact_ref")
+    if "artifact_ref" not in value:
+        return True
+    if not isinstance(ref, str) or not ref.startswith(_DELIVERED_REF_PREFIX):
+        return False
+    return _is_writable_key(ref.removeprefix(_DELIVERED_REF_PREFIX))
+
+
+def _is_writable_key(key: str) -> bool:
+    """``validate_key(for_write=True)`` 가 받는 key 인가 (규칙 복제 — 테스트가 동기화)."""
+    segments = key.split("/")
+    return (
+        len(key) <= _DELIVERED_KEY_MAX_CHARS
+        and _KEY_PATTERN.fullmatch(key) is not None
+        and all(s and not s.startswith(".") for s in segments)
     )
 
 
