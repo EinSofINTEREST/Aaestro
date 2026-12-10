@@ -1,0 +1,257 @@
+"""The channel process's own SQLite store — inbox and conversation → run map.
+
+채널 프로세스의 저장소. 받은 메시지 (inbox) 는 확인 (다음 ``receive``) 전에 여기 durable 하게
+기록되고, 재전달은 ``(channel, delivery_key)`` 로 걸러진다. 대화 (스레드) 는 run 하나에 묶인다.
+키는 채널 이름 (``metadata.name``) 으로 가른다 — 한 프로세스가 여러 채널을 돈다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import sqlite3
+import threading
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar
+
+from aaestro.channels.platforms.base import InboundMessage
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.sqlite import sqlite_transient
+
+if TYPE_CHECKING:
+    from collections.abc import Callable, Iterator
+
+T = TypeVar("T")
+
+PENDING = "pending"
+DONE = "done"
+DEFAULT_BUSY_TIMEOUT_S = 5.0
+"""sqlite3 의 기본 잠금 대기와 같다 — 다른 저장소와 같은 값."""
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS inbox (
+    seq              INTEGER PRIMARY KEY AUTOINCREMENT,
+    channel          TEXT NOT NULL,
+    delivery_key     TEXT NOT NULL,
+    platform         TEXT NOT NULL,
+    conversation_key TEXT NOT NULL,
+    chat             TEXT NOT NULL,
+    user             TEXT NOT NULL,
+    is_direct        INTEGER NOT NULL,
+    text             TEXT NOT NULL,
+    reply_to         TEXT NOT NULL,
+    status           TEXT NOT NULL,
+    received_at      TEXT NOT NULL,
+    UNIQUE (channel, delivery_key)
+);
+CREATE TABLE IF NOT EXISTS conversations (
+    channel          TEXT NOT NULL,
+    conversation_key TEXT NOT NULL,
+    run_id           TEXT NOT NULL,
+    created_at       TEXT NOT NULL,
+    PRIMARY KEY (channel, conversation_key)
+);
+"""
+# shortcut: done 행을 지우지 않는다 — 메시지 수만큼 자란다, 보존 정책이 필요해지면 prune 추가
+
+
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+@contextlib.contextmanager
+def _sqlite_guard(message: str, channel: str) -> Iterator[None]:
+    """sqlite 실패를 STOR_003 으로 바꾼다 — 잠금류만 retryable. 메시지 본문은 싣지 않는다."""
+    try:
+        yield
+    except sqlite3.Error as err:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE,
+            code=ErrorCode.STOR_003,
+            message=message,
+            retryable=sqlite_transient(err),
+            details={"channel": channel},
+        ) from err
+
+
+@dataclass
+class ChannelStore:
+    """SQLite store for one gateway process (all its channels).
+
+    채널 게이트웨이 프로세스 하나의 저장소. 처리 중인 본문이 담기므로 파일은 0600 으로
+    만든다 — 본문은 ``mark_done`` 이 지운다.
+    쿼리는 ``asyncio.to_thread`` 로 이벤트 루프 밖에서 돌고, 연결 생성과 모든 쿼리는 ``_lock``
+    으로 직렬화한다 (연결 하나를 여러 스레드가 쓰므로).
+
+    Args:
+        path: SQLite file path.
+        clock: UTC clock for ``received_at`` / ``created_at``.
+        busy_timeout_s: How long a query waits for another connection's lock.
+    """
+
+    path: str | Path
+    clock: Callable[[], datetime] = _utc_now
+    busy_timeout_s: float = DEFAULT_BUSY_TIMEOUT_S
+    _conn: sqlite3.Connection | None = field(default=None, init=False, repr=False)
+    _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+
+    def _connect(self) -> sqlite3.Connection:
+        if self._conn is None:
+            conn: sqlite3.Connection | None = None
+            try:
+                path = Path(self.path)
+                path.touch(mode=0o600, exist_ok=True)
+                path.chmod(0o600)
+                conn = sqlite3.connect(
+                    str(path),
+                    timeout=self.busy_timeout_s,
+                    isolation_level=None,
+                    check_same_thread=False,
+                )
+                conn.row_factory = sqlite3.Row
+                conn.executescript(_SCHEMA)
+            except (sqlite3.Error, OSError) as err:
+                # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
+                if conn is not None:
+                    with contextlib.suppress(sqlite3.Error):
+                        conn.close()
+                raise AaestroError(
+                    category=ErrorCategory.STORAGE,
+                    code=ErrorCode.STOR_003,
+                    message="channel store could not be opened",
+                    retryable=sqlite_transient(err),
+                    details={"path": str(self.path)},
+                ) from err
+            self._conn = conn
+        return self._conn
+
+    async def _run(self, message: str, channel: str, work: Callable[[sqlite3.Connection], T]) -> T:
+        def locked() -> T:
+            with _sqlite_guard(message, channel), self._lock:
+                return work(self._connect())
+
+        return await asyncio.to_thread(locked)
+
+    async def record(self, channel: str, message: InboundMessage) -> bool:
+        """Record a received message as pending; False if it was already recorded.
+
+        받은 메시지를 ``pending`` 으로 기록한다. 한 INSERT 라 확인과 쓰기가 원자적이다 —
+        이미 있으면 (상태와 무관) False.
+        """
+        row = (
+            channel,
+            message.delivery_key,
+            message.platform,
+            message.conversation_key,
+            message.chat,
+            message.user,
+            int(message.is_direct),
+            message.text,
+            message.reply_to,
+            PENDING,
+            self.clock().isoformat(),
+        )
+        rowcount = await self._run(
+            "inbound message could not be recorded",
+            channel,
+            lambda conn: (
+                conn.execute(
+                    "INSERT INTO inbox (channel, delivery_key, platform, conversation_key, "
+                    "chat, user, is_direct, text, reply_to, status, received_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(channel, delivery_key) DO NOTHING",
+                    row,
+                ).rowcount
+            ),
+        )
+        return rowcount > 0
+
+    async def pending(self, channel: str) -> list[InboundMessage]:
+        """Pending messages of a channel, in the order they were recorded.
+
+        ``pending`` 인 메시지를 기록한 순서대로 — 재시작 뒤에도 남는다.
+        """
+        rows = await self._run(
+            "pending messages could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT * FROM inbox WHERE channel = ? AND status = ? ORDER BY seq",
+                (channel, PENDING),
+            ).fetchall(),
+        )
+        return [
+            InboundMessage(
+                platform=row["platform"],
+                delivery_key=row["delivery_key"],
+                conversation_key=row["conversation_key"],
+                chat=row["chat"],
+                user=row["user"],
+                is_direct=bool(row["is_direct"]),
+                text=row["text"],
+                reply_to=row["reply_to"],
+            )
+            for row in rows
+        ]
+
+    async def mark_done(self, channel: str, delivery_key: str) -> None:
+        """Mark a recorded message as handled and drop its body.
+
+        기록된 메시지를 처리 완료로 표시하고 본문을 지운다 — 복구는 pending 만 읽으므로
+        done 의 본문은 쓸 데가 없고 (허용 목록 밖 사용자의 것 포함) 남기면 개인정보만 쌓인다.
+        키는 재전달 중복 제거에 남긴다.
+        """
+        await self._run(
+            "inbound message could not be marked done",
+            channel,
+            lambda conn: conn.execute(
+                "UPDATE inbox SET status = ?, text = '' WHERE channel = ? AND delivery_key = ?",
+                (DONE, channel, delivery_key),
+            ),
+        )
+
+    async def bind(self, channel: str, conversation_key: str, run_id: str) -> None:
+        """Map a conversation to a run; an existing mapping is kept (thread = run).
+
+        대화를 run 에 묶는다. 이미 있으면 덮지 않는다 — 첫 매핑이 남는다.
+        """
+        created_at = self.clock().isoformat()
+        await self._run(
+            "conversation could not be bound",
+            channel,
+            lambda conn: conn.execute(
+                "INSERT INTO conversations (channel, conversation_key, run_id, created_at) "
+                "VALUES (?,?,?,?) "
+                "ON CONFLICT(channel, conversation_key) DO NOTHING",
+                (channel, conversation_key, run_id, created_at),
+            ),
+        )
+
+    async def run_for(self, channel: str, conversation_key: str) -> str | None:
+        """The run a conversation is bound to, or None. 대화가 묶인 run — 없으면 None."""
+        row = await self._run(
+            "conversation could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT run_id FROM conversations WHERE channel = ? AND conversation_key = ?",
+                (channel, conversation_key),
+            ).fetchone(),
+        )
+        return None if row is None else str(row["run_id"])
+
+    async def close(self) -> None:
+        """Close the connection; the next call reopens it. 연결을 닫는다 — 다음 호출이 다시 연다.
+
+        진행 중 쿼리의 잠금 대기 동안 이벤트 루프를 막지 않게 스레드에서 락을 잡는다.
+        """
+        # shortcut: 종료 직전 취소된 쿼리가 close 뒤에 돌면 연결이 다시 열려 프로세스 종료까지
+        # 남는다, 데이터는 일관적
+        await asyncio.to_thread(self._close)
+
+    def _close(self) -> None:
+        with self._lock:
+            if self._conn is not None:
+                with contextlib.suppress(sqlite3.Error):
+                    self._conn.close()
+                self._conn = None

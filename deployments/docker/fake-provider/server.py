@@ -13,7 +13,8 @@ import hashlib
 import json
 import os
 import re
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 PORT = int(os.environ.get("FAKE_PROVIDER_PORT", "8000"))
@@ -331,6 +332,74 @@ def _remember(prompt: str) -> None:
     del _SEEN[:-MAX_SEEN]
 
 
+TELEGRAM_POLL_WAIT_S = 1.0
+"""getUpdates 가 빈 배열 전에 기다리는 시간 — long polling 흉내, 테스트가 느려지지 않게 짧다."""
+
+
+class FakeTelegram:
+    """Telegram Bot API stand-in — **E2E 전용** (#366). 실 Telegram 은 부르지 않는다.
+
+    봇 토큰은 env 가 아니라 테스트가 ``/telegram/reset`` 으로 넣는다 — 이 컨테이너 env 에 토큰이
+    있으면 "토큰은 게이트웨이만 쥔다" 검사가 이 컨테이너를 빼야 한다.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Condition()
+        self._reset(None)
+
+    def _reset(self, token: str | None) -> None:
+        self.token = token
+        self.updates: list[dict[str, Any]] = []
+        self.sent: list[dict[str, Any]] = []
+        self.offset = 0
+        self.next_id = 1
+
+    def reset(self, token: str | None) -> dict[str, Any]:
+        with self._lock:
+            self._reset(token)
+        return {"ok": True}
+
+    def inject(self, message: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            update = {"update_id": self.next_id, "message": message}
+            self.next_id += 1
+            self.updates.append(update)
+            self._lock.notify_all()
+        return {"update_id": update["update_id"]}
+
+    def state(self) -> dict[str, Any]:
+        with self._lock:
+            return {"offset": self.offset, "pending": len(self.updates), "sent": list(self.sent)}
+
+    def call(self, token: str, method: str, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
+        if self.token is None or token != self.token:
+            return 401, {"ok": False, "error_code": 401, "description": "Unauthorized"}
+        if method == "getMe":
+            return 200, {"ok": True, "result": {"id": 1, "is_bot": True, "username": "e2e_bot"}}
+        if method == "getUpdates":
+            return 200, {"ok": True, "result": self._updates(body)}
+        if method == "sendMessage":
+            with self._lock:
+                self.sent.append(body)
+                return 200, {"ok": True, "result": {"message_id": 100000 + len(self.sent)}}
+        return 404, {"ok": False, "error_code": 404, "description": "Not Found"}
+
+    def _updates(self, body: dict[str, Any]) -> list[dict[str, Any]]:
+        offset = body.get("offset")
+        with self._lock:
+            if isinstance(offset, int):
+                # offset 보다 작은 update 는 확인된 것이다 — Telegram 처럼 지운다
+                self.updates = [u for u in self.updates if u["update_id"] >= offset]
+                self.offset = max(self.offset, offset)
+            if not self.updates:
+                self._lock.wait(TELEGRAM_POLL_WAIT_S)
+            return list(self.updates)
+
+
+TELEGRAM = FakeTelegram()
+_BOT_PATH = re.compile(r"^/bot([^/]+)/([A-Za-z]+)$")
+
+
 class Handler(BaseHTTPRequestHandler):
     """Minimal request handler — one endpoint, no auth."""
 
@@ -338,6 +407,8 @@ class Handler(BaseHTTPRequestHandler):
         """모델 호출 요청에 결정적으로 응답한다."""
         length = min(int(self.headers.get("content-length", 0)), MAX_BODY_BYTES)
         raw = self.rfile.read(length) if length else b"{}"
+        if self._telegram_post(raw):
+            return
         _remember_key(self.headers.get("x-api-key", ""))
         try:
             payload = json.loads(raw)
@@ -358,8 +429,32 @@ class Handler(BaseHTTPRequestHandler):
             _remember(prompt)
             _remember_model(payload.get("model", ""))
             answer = tool_use_for(payload, prompt) or respond_to(prompt)
+        self._json(200, answer)
+
+    def _telegram_post(self, raw: bytes) -> bool:
+        """Bot API 와 그 제어 경로 — 맞으면 답하고 True."""
+        bot = _BOT_PATH.match(self.path)
+        if bot is None and not self.path.startswith("/telegram/"):
+            return False
+        try:
+            payload = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            payload = None
+        if not isinstance(payload, dict):
+            self._json(400, {"ok": False, "error_code": 400})
+        elif bot is not None:
+            self._json(*TELEGRAM.call(bot.group(1), bot.group(2), payload))
+        elif self.path == "/telegram/reset":
+            self._json(200, TELEGRAM.reset(payload.get("token")))
+        elif self.path == "/telegram/updates":
+            self._json(200, TELEGRAM.inject(payload))
+        else:
+            self._json(404, {"ok": False, "error_code": 404})
+        return True
+
+    def _json(self, status: int, answer: Any) -> None:
         body = json.dumps(answer).encode()
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("content-type", "application/json")
         self.send_header("content-length", str(len(body)))
         self.end_headers()
@@ -379,6 +474,8 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(_MODELS).encode()
         elif self.path.rstrip("/").endswith("/chats"):
             body = json.dumps(_CHATS).encode()
+        elif self.path.rstrip("/") == "/telegram":
+            body = json.dumps(TELEGRAM.state()).encode()
         else:
             body = b'{"status":"healthy"}'
         self.send_response(200)
@@ -393,7 +490,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main() -> None:
     """Serve until stopped."""
-    HTTPServer(("0.0.0.0", PORT), Handler).serve_forever()  # noqa: S104
+    # 스레드 서버 — getUpdates 의 대기가 모델 · 임베딩 요청을 막지 않게
+    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()  # noqa: S104
 
 
 if __name__ == "__main__":

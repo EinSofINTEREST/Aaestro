@@ -429,3 +429,73 @@ def test_a_module_with_an_outside_link_is_not_published(workspace, tmp_path):
 
     assert listed.items == {}
     assert [p.code for p in listed.problems] == [ErrorCode.MOD_003]
+
+
+# --- channels (#366) -----------------------------------------------------------
+
+
+def _channel(**spec):
+    base = {
+        "platform": "slack",
+        "secrets": {"app": "A", "bot": "B"},
+        "bindings": [{"match": {"direct": True}, "target": {"agent": "a", "input_key": "q"}}],
+        "users": {"allow": []},
+    }
+    return {
+        "apiVersion": "aaestro/v1",
+        "kind": "Channel",
+        "metadata": {"name": "x", "version": "0.1.0"},
+        "spec": {**base, **spec},
+    }
+
+
+def test_channels_are_read_from_their_root(workspace):
+    write(workspace / "channels" / "x.yaml", _channel())
+
+    found = Catalog.under(workspace).channels()
+
+    assert list(found.items) == ["x"] and found.problems == ()
+    assert Catalog.under(workspace).channel("x").spec.platform == "slack"
+
+
+def test_channels_missing_root_is_empty(workspace):
+    assert Catalog.under(workspace).channels().items == {}
+
+
+def test_channels_broken_declaration_is_a_problem_like_groups(workspace):
+    write(workspace / "channels" / "x.yaml", _channel(secrets={"bot": "B"}))
+    write(workspace / "groups" / "g.yaml", {"apiVersion": "aaestro/v1", "kind": "Group"})
+
+    channel_problem = Catalog.under(workspace).channels().problems[0]
+    group_problem = Catalog.under(workspace).groups().problems[0]
+
+    assert channel_problem.code == group_problem.code
+    assert channel_problem.path.endswith("channels/x.yaml")
+
+
+def test_channel_unknown_key_is_rejected(workspace):
+    write(workspace / "channels" / "x.yaml", _channel(bogus=1))
+
+    assert Catalog.under(workspace).channels().problems
+    write(workspace / "groups" / "x.yaml", {"apiVersion": "aaestro/v1", "kind": "Group", "z": 1})
+    with pytest.raises(AaestroError) as channel_err:
+        Catalog.under(workspace).channel("x")
+    with pytest.raises(AaestroError) as group_err:
+        Catalog.under(workspace).group("x")
+    assert channel_err.value.code == group_err.value.code
+
+
+def test_channel_not_found_has_the_groups_code(workspace):
+    from aaestro.modules.registry import RegistryRoots
+
+    with pytest.raises(AaestroError) as group_err:
+        Catalog.under(workspace).group("nope")
+    with pytest.raises(AaestroError) as missing:
+        Catalog.under(workspace).channel("nope")
+    no_root = Catalog(
+        roots=RegistryRoots(**{**Catalog.under(workspace).roots.__dict__, "channels": None})
+    )
+    with pytest.raises(AaestroError) as unset:
+        no_root.channel("nope")
+
+    assert missing.value.code == unset.value.code == group_err.value.code

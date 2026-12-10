@@ -1,0 +1,181 @@
+"""Channel store — inbox dedup and conversation → run map (#366)."""
+
+from __future__ import annotations
+
+import asyncio
+import sqlite3
+import stat
+from datetime import UTC, datetime
+
+import pytest
+
+from aaestro.channels.platforms.base import InboundMessage
+from aaestro.channels.store import ChannelStore
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+
+FIXED = datetime(2026, 12, 9, tzinfo=UTC)
+
+
+def message(key: str = "c1:1", conversation: str = "c1:1") -> InboundMessage:
+    return InboundMessage(
+        platform="fake",
+        delivery_key=key,
+        conversation_key=conversation,
+        chat="c1",
+        user="u1",
+        is_direct=False,
+        text="hello",
+        reply_to="1",
+    )
+
+
+@pytest.fixture
+async def store(tmp_path):
+    store = ChannelStore(tmp_path / "channels.db", clock=lambda: FIXED)
+    yield store
+    await store.close()
+
+
+async def test_record_same_delivery_twice_records_once(store):
+    assert await store.record("ops", message()) is True
+    assert await store.record("ops", message()) is False
+
+    assert await store.pending("ops") == [message()]
+
+
+async def test_record_concurrent_duplicates_exactly_one_wins(store):
+    results = await asyncio.gather(*(store.record("ops", message()) for _ in range(16)))
+
+    assert results.count(True) == 1
+    assert len(await store.pending("ops")) == 1
+
+
+async def test_record_other_channel_same_key_records_separately(store):
+    assert await store.record("ops", message()) is True
+    assert await store.record("dev", message()) is True
+
+    assert await store.pending("ops") == [message()]
+    assert await store.pending("dev") == [message()]
+
+
+async def test_pending_keeps_recorded_order(store):
+    for key in ("c1:3", "c1:1", "c1:2"):
+        await store.record("ops", message(key))
+
+    assert [m.delivery_key for m in await store.pending("ops")] == ["c1:3", "c1:1", "c1:2"]
+
+
+async def test_reopen_keeps_pending_and_bindings(tmp_path):
+    path = tmp_path / "channels.db"
+    first = ChannelStore(path)
+    await first.record("ops", message("c1:1"))
+    await first.record("ops", message("c1:2"))
+    await first.mark_done("ops", "c1:1")
+    await first.bind("ops", "c1:1", "run-a")
+    await first.close()
+
+    second = ChannelStore(path)
+    try:
+        assert [m.delivery_key for m in await second.pending("ops")] == ["c1:2"]
+        assert await second.run_for("ops", "c1:1") == "run-a"
+        # 처리한 메시지의 재전달도 걸러진다
+        assert await second.record("ops", message("c1:1")) is False
+    finally:
+        await second.close()
+
+
+async def test_bind_twice_keeps_first_run(store):
+    await store.bind("ops", "c1:1", "run-a")
+    await store.bind("ops", "c1:1", "run-b")
+
+    assert await store.run_for("ops", "c1:1") == "run-a"
+    assert await store.run_for("dev", "c1:1") is None
+
+
+async def test_connect_creates_owner_only_file(store, tmp_path):
+    await store.record("ops", message())
+
+    assert stat.S_IMODE((tmp_path / "channels.db").stat().st_mode) == 0o600
+
+
+async def test_connect_existing_readable_file_narrows_to_owner_only(tmp_path):
+    path = tmp_path / "channels.db"
+    path.touch()
+    path.chmod(0o644)
+    store = ChannelStore(path)
+    try:
+        await store.record("ops", message())
+    finally:
+        await store.close()
+
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+
+
+async def test_record_while_other_connection_locks_raises_retryable_stor_003(tmp_path):
+    path = tmp_path / "channels.db"
+    store = ChannelStore(path, busy_timeout_s=0.0)
+    await store.record("ops", message("c1:0"))
+    holder = sqlite3.connect(path, isolation_level=None)
+    holder.execute("BEGIN EXCLUSIVE")
+    try:
+        with pytest.raises(AaestroError) as caught:
+            await store.record("ops", message("c1:1"))
+    finally:
+        holder.execute("ROLLBACK")
+        holder.close()
+        await store.close()
+
+    assert caught.value.code == ErrorCode.STOR_003
+    assert caught.value.retryable is True
+    assert caught.value.details == {"channel": "ops"}
+    assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+
+
+async def test_pending_after_table_dropped_raises_permanent_stor_003(tmp_path):
+    path = tmp_path / "channels.db"
+    store = ChannelStore(path)
+    await store.record("ops", message())
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("DROP TABLE inbox")
+    other.close()
+    try:
+        with pytest.raises(AaestroError) as caught:
+            await store.pending("ops")
+    finally:
+        await store.close()
+
+    assert caught.value.category is ErrorCategory.STORAGE
+    assert caught.value.code == ErrorCode.STOR_003
+    assert caught.value.retryable is False
+    assert caught.value.details == {"channel": "ops"}
+    assert isinstance(caught.value.__cause__, sqlite3.OperationalError)
+
+
+async def test_record_corrupt_file_raises_stor_003_without_text(tmp_path):
+    path = tmp_path / "channels.db"
+    path.write_bytes(b"not a sqlite database" * 100)
+    store = ChannelStore(path)
+
+    with pytest.raises(AaestroError) as caught:
+        await store.record("ops", message())
+
+    assert caught.value.category is ErrorCategory.STORAGE
+    assert caught.value.code == ErrorCode.STOR_003
+    assert caught.value.retryable is False
+    assert caught.value.__cause__ is not None
+    assert caught.value.details == {"path": str(path)}
+
+
+async def test_mark_done_drops_the_body_but_keeps_dedup(store, tmp_path):
+    await store.record("ops", message())
+    await store.mark_done("ops", "c1:1")
+
+    conn = sqlite3.connect(tmp_path / "channels.db")
+    try:
+        (text,) = conn.execute(
+            "SELECT text FROM inbox WHERE channel = 'ops' AND delivery_key = 'c1:1'"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert text == ""
+    assert await store.record("ops", message()) is False

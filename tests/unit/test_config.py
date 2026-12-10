@@ -378,6 +378,17 @@ def test_the_enforcer_token_must_differ_from_the_control_token():
     )
 
 
+@pytest.mark.parametrize("other", ["control_token", "access_enforcer_token"])
+def test_the_channel_token_must_differ_from_the_other_tokens(other):
+    """같으면 게이트웨이가 그 청중의 권한을 덤으로 갖는다 (#366)."""
+    from aaestro.config import OrchestratorConfig
+
+    with pytest.raises(ValueError, match="channel_token must differ"):
+        OrchestratorConfig(**{other: "same-token"}, channel_token="same-token")
+
+    assert OrchestratorConfig(**{other: "a"}, channel_token="c").channel_token == "c"
+
+
 @pytest.mark.parametrize(
     "url",
     [

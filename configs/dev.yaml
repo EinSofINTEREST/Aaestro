@@ -43,6 +43,7 @@ registry:
     agents: ./agents
     graphs: ./graphs
     groups: ./groups
+    channels: ./channels
 
 # 결정 모델 provider — 이름 → 어댑터 kind + 옵션 (#593). manifest 의 spec.decision.provider 가 이름을 가리킨다.
 # locales 는 calibration 을 통과한 언어만. 없으면 spec.decision 을 선언한 에이전트는 배포 검증에서 거절된다

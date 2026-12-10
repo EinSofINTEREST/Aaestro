@@ -223,8 +223,20 @@ class Author:
         decisionsets, unreadable = self._decisionsets(manifests.values(), published)
         unloadable.extend(unreadable)
 
+        saved_channels = self.catalog.channels()
         report = validate_deployment(
             topologies,
+            channels=saved_channels.items,
+            # 읽지 못한 선언도 "있는" 이름이다 — 그 결함은 카탈로그 finding 이 말한다 (#472)
+            graph_names={
+                *saved_graphs.items,
+                *drafted,
+                *(Path(p.path).stem for p in saved_graphs.problems),
+            },
+            agent_names={
+                *manifests,
+                *(Path(p.path).parent.name for p in saved_agents.problems),
+            },
             manifests=manifests,
             groups=saved_groups.items,
             resolvable_refs=published,
@@ -246,6 +258,7 @@ class Author:
         problems = [
             *saved_agents.problems,
             *saved_groups.problems,
+            *saved_channels.problems,
             *(saved_graphs.problems if with_saved_graphs else ()),
             *(p for t in MODULE_TYPES for p in self.catalog.modules(t).problems),
         ]
@@ -487,6 +500,7 @@ class Author:
         path = self._graph_path(name)
         if not path.is_file():
             raise not_found("graph", name)
+        self._refuse_if_channel_targets("graph", name)
         self._refuse_if_in_use("graph", name)
         path.unlink()
 
@@ -535,6 +549,7 @@ class Author:
                 agent=name,
                 referenced_by=referenced_by,
             )
+        self._refuse_if_channel_targets("agent", name)
         self._refuse_if_in_use("agent", name)
         path.unlink()
         return self._clear_agent_directory(path.parent, name)
@@ -698,6 +713,20 @@ class Author:
         self._refuse_if_in_use("agent", name)
         self._store().put(Materials(agent=name, version=version, files={}))
         return True
+
+    def _refuse_if_channel_targets(self, kind: str, name: str) -> None:
+        """채널 binding 이 가리키는 대상은 지우지 못한다 — 지우면 다음 검증이 전부 깨진다."""
+        referenced_by = sorted(
+            channel_name
+            for channel_name, channel in self.catalog.channels().items.items()
+            if any(getattr(b.target, kind) == name for b in channel.spec.bindings)
+        )
+        if referenced_by:
+            raise _rejected(
+                f"{kind} is referenced by channels and cannot be deleted",
+                **{kind: name},
+                referenced_by=referenced_by,
+            )
 
     def _refuse_if_in_use(self, kind: str, name: str) -> None:
         if self.in_use is not None and self.in_use(kind, name):

@@ -50,6 +50,9 @@ agent = [
     { name = "httpx2" },
     { name = "mcp" },
 ]
+channels = [
+    { name = "websockets" },
+]
 control = [
     { name = "a2a-sdk" },
     { name = "anthropic" },
@@ -68,7 +71,7 @@ memory = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "aaestro", extra = ["control"] },
+    { name = "aaestro", extra = ["channels", "control"] },
     { name = "mypy" },
     { name = "playwright" },
     { name = "pytest" },
@@ -103,12 +106,13 @@ requires-dist = [
     { name = "structlog", specifier = ">=24.4.0" },
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "uvicorn", specifier = ">=0.32.0" },
+    { name = "websockets", marker = "extra == 'channels'", specifier = ">=16.1.1" },
 ]
-provides-extras = ["agent", "egress", "memory", "control"]
+provides-extras = ["agent", "egress", "memory", "channels", "control"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "aaestro", extras = ["control", "egress"] },
+    { name = "aaestro", extras = ["control", "egress", "channels"] },
     { name = "mypy", specifier = ">=1.13.0" },
     { name = "playwright", specifier = ">=1.62.0" },
     { name = "pytest", specifier = ">=8.3.0" },

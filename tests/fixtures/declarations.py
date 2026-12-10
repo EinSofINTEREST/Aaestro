@@ -14,6 +14,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel
 
+from aaestro.core.channel import ChannelManifest
 from aaestro.core.manifest import AgentManifest, GroupManifest
 from aaestro.core.topology import GraphTopology
 from aaestro.modules.decisionset import DecisionsetManifest
@@ -65,6 +66,7 @@ KIND_MODELS: dict[str, type[BaseModel]] = {
     "Agent": AgentManifest,
     "Group": GroupManifest,
     "Graph": GraphTopology,
+    "Channel": ChannelManifest,
     "Skillset": SkillsetManifest,
     "Promptset": PromptsetManifest,
     "Memoryset": MemorysetManifest,

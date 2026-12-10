@@ -75,6 +75,7 @@ Covers:
 - Per-agent protocol isolation principles
 - A2A server/client rules, AgentCard, task lifecycle
 - Inter-agent call authorization (connection allowlist, callee-side per-request decisions)
+- Channel gateway as a forwarding-only boundary exception (see `docs/en/channels.md`)
 - Egress — what the proxy terminates, host-level CONNECT decisions, when to move to sidecars
 - MCP server declaration, transports, tool namespacing
 - Protocol error mapping and version pinning

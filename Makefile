@@ -46,7 +46,7 @@ e2e-up: build-base ## E2E 스택 기동 (fake provider + 에이전트)
 	IMAGE_TAG=$(IMAGE_TAG) docker compose -f $(DOCKER_DIR)/compose.e2e.yaml up -d --build
 
 e2e-down: ## E2E 스택 정지
-	IMAGE_TAG=$(IMAGE_TAG) docker compose -f $(DOCKER_DIR)/compose.e2e.yaml down -v
+	IMAGE_TAG=$(IMAGE_TAG) docker compose -f $(DOCKER_DIR)/compose.e2e.yaml --profile channels down -v
 
 check: lint typecheck test ## 머지 전 로컬 전체 검증
 
@@ -63,10 +63,13 @@ build-base: ## runtime-common + agent-base 이미지 빌드
 		--build-arg BASE_TAG=$(IMAGE_TAG) \
 		-f $(DOCKER_DIR)/agent-base.Dockerfile .
 
-build: build-base ## runtime-common · 에이전트 base image + 테스트 echo image 빌드
+build: build-base ## runtime-common · 에이전트 base image + 테스트 echo image · 채널 게이트웨이 빌드
 	docker build -t aaestro/agent-echo:$(IMAGE_TAG) \
 		--build-arg BASE_TAG=$(IMAGE_TAG) \
 		-f $(DOCKER_DIR)/agent-echo.Dockerfile .
+	docker build -t aaestro/channel-gateway:$(IMAGE_TAG) \
+		--build-arg BASE_TAG=$(IMAGE_TAG) \
+		-f $(DOCKER_DIR)/channel-gateway.Dockerfile .
 
 up: build-base ## 개발 스택 기동
 	IMAGE_TAG=$(IMAGE_TAG) docker compose -f $(DOCKER_DIR)/compose.yaml up -d --build

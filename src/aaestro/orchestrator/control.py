@@ -14,6 +14,7 @@ from __future__ import annotations
 import hmac
 import inspect
 import json
+import re
 from contextlib import asynccontextmanager
 from dataclasses import asdict
 from typing import TYPE_CHECKING, Annotated, Any
@@ -81,6 +82,8 @@ if TYPE_CHECKING:
 HEALTH_PATH = "/v1/health"
 OPEN_ROUTES: frozenset[OpenRoute] = frozenset({("GET", HEALTH_PATH), ("GET", "/"), ("GET", "/ui")})
 """자격 없이 닿는 (메서드, 경로) — health 와 운영자 화면 (화면 자체는 데이터를 갖지 않는다)."""
+ChannelRoute = tuple[frozenset[str], re.Pattern[str]]
+"""채널 토큰이 닿는 라우트 하나 — 선언한 메서드와 경로 정규식 (전체 일치로 본다)."""
 OPEN_PREFIXES: tuple[OpenRoute, ...] = (("GET", "/ui/"),)
 """화면의 정적 파일 — 인증은 화면이 부르는 `/v1/*` 에 있다."""
 
@@ -219,6 +222,7 @@ def create_app(
     access: AccessRegistry | None = None,
     enforcer_token: str | None = None,
     direct: DirectDispatcher | None = None,
+    channel_token: str | None = None,
 ) -> FastAPI:
     """Build the Control Plane app.
 
@@ -241,6 +245,8 @@ def create_app(
         direct: Sends direct tasks to deployed agents (#396). 없으면 direct 라우트를 열지 않는다.
         enforcer_token: 강제 지점이 판정·변경 알림 라우트에 내미는 토큰 — control plane 토큰과
             따로 둔다. 강제 지점이 운영자 권한을 덤으로 갖지 않게.
+        channel_token: 채널 게이트웨이의 범위 토큰 (#366) — 채널 라우터의 셋 (run 제출 ·
+            배포 목록 · direct invoke) 만 닿고, 그 밖은 자격이 없을 때와 같은 401 이다.
         token: Bearer token every request must present (#241). None 이면 검사하지
             않는다 — 그것이 안전한지(loopback 인지)는 진입점이 판단한다.
             ``/v1/health`` 만 예외다 (02 API Rules 4 와 같은 이유).
@@ -284,6 +290,15 @@ def create_app(
             _guard_except_cancel(require_token(token, realm="control plane token"))
         )
     )
+    # 채널 게이트웨이가 닿는 라우트만 — 라우팅 전 검사의 허용 패턴도 이 라우터에서 뽑는다
+    channel_api = APIRouter(
+        route_class=admit_first(_guard_except_cancel(_operator_or_channel(token, channel_token)))
+    )
+    if token is None and channel_token is not None:
+        log.warning(
+            "channel token is set but the control plane has no token — "
+            "every caller reaches every route, so the channel scope means nothing"
+        )
 
     @app.get(HEALTH_PATH)
     async def health() -> dict[str, str]:
@@ -508,11 +523,11 @@ def create_app(
     if builder is not None:
         _mount_images(api, builder)
     if deployments is not None:
-        _mount_deployments(api, deployments)
+        _mount_deployments(api, deployments, channel_api)
     if runs is not None:
-        _mount_runs(api, runs)
+        _mount_runs(api, runs, channel_api)
     if direct is not None:
-        _mount_direct(api, direct)
+        _mount_direct(api, direct, channel_api)
     audiences = None
     if access is not None:
         from aaestro.orchestrator.access_api import mount_access
@@ -524,7 +539,9 @@ def create_app(
             enforcer_token=enforcer_token,
             sidecar_hosts=None if deployments is None else deployments.sidecar_hosts,
         )
-    before_routing = _any_audience(token, access, audiences, enforcer_token)
+    before_routing = _any_audience(
+        token, access, audiences, enforcer_token, channel_token, _patterns(channel_api)
+    )
     if before_routing is not None:
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.
         # 여기서는 청중을 가리고 그 청중이 닿는 경로인지만 본다. 라우트별 검사가 다시 좁힌다
@@ -537,6 +554,7 @@ def create_app(
         )
 
     app.include_router(api)
+    app.include_router(channel_api)
     _mount_ui(app)
     return app
 
@@ -551,12 +569,15 @@ def _any_audience(
     access: AccessRegistry | None,
     audiences: AccessAudiences | None,
     enforcer_token: str | None,
+    channel_token: str | None = None,
+    channel_routes: tuple[ChannelRoute, ...] = (),
 ) -> Callable[[Request], None] | None:
     """라우팅 전 검사 — 어느 청중인지 가리고, 그 청중이 닿는 경로인지 본다.
 
     운영자 토큰은 전부, enforcer 토큰은 강제 지점 라우트만, 살아 있는 에이전트 신원은 에이전트가
-    쓰는 access 라우트만 닿는다. 에이전트 컨테이너는 신뢰하지 않으므로 (01) 자기 청중 밖의 라우트
-    표도 열거하지 못해야 한다 — 청중 밖 경로는 자격이 없을 때와 **같은** 401 이다.
+    쓰는 access 라우트만, 채널 토큰은 ``channel_routes`` (메서드 + 경로 전체 일치) 만 닿는다.
+    에이전트 컨테이너는 신뢰하지 않으므로 (01) 자기 청중 밖의 라우트 표도 열거하지 못해야
+    한다 — 청중 밖 경로는 자격이 없을 때와 **같은** 401 이다.
 
     한 청중이라도 자격 없이 열려 있으면 (토큰 미설정) None 이다 — 그 청중의 라우트에 누구나 닿으므로
     라우팅 전에 막을 것이 없다.
@@ -574,10 +595,25 @@ def _any_audience(
         is_enforcer = enforcer_token is not None and hmac.compare_digest(
             presented.encode(), enforcer_token.encode()
         )
+        is_channel = channel_token is not None and hmac.compare_digest(
+            presented.encode(), channel_token.encode()
+        )
         if is_operator or (is_enforcer and path in enforcer_paths):
             return
+        # 라우터가 맞추는 경로 그대로 — url.path 는 urlsplit 이 \t \r \n 을 지운 값이라 어긋난다
+        routed = request.scope["path"]
+        if is_channel and any(
+            request.method in methods and pattern.fullmatch(routed)
+            for methods, pattern in channel_routes
+        ):
+            return
         # 신원 조회는 경로와 무관하게 한다 — 저장소 장애의 503 이 "에이전트 경로" 를 드러내지 않게
-        is_agent = not is_enforcer and access is not None and _is_live_agent(access, presented)
+        is_agent = (
+            not is_enforcer
+            and not is_channel
+            and access is not None
+            and _is_live_agent(access, presented)
+        )
         if is_agent and path in agent_paths:
             return
         raise HTTPException(
@@ -585,6 +621,35 @@ def _any_audience(
             detail="invalid control plane token",
             headers={"WWW-Authenticate": "Bearer"},
         )
+
+    return check
+
+
+def _patterns(router: APIRouter) -> tuple[ChannelRoute, ...]:
+    """라우터의 (선언한 메서드, 경로 정규식) — 손으로 쓴 목록이 라우트와 어긋나지 않게."""
+    return tuple(
+        (frozenset(route.methods), route.path_regex)  # type: ignore[attr-defined]
+        for route in router.routes
+    )
+
+
+def _operator_or_channel(token: str | None, channel_token: str | None) -> Callable[[Request], None]:
+    """운영자 토큰, 또는 채널 토큰 — 누가 냈는지를 ``request.state.submitted_by`` 에 남긴다."""
+
+    def check(request: Request) -> None:
+        presented = presented_token(request) or ""
+        # 둘 다 비교한다 — 어느 토큰인지가 시간으로 드러나지 않게
+        is_operator = token is None or hmac.compare_digest(presented.encode(), token.encode())
+        is_channel = channel_token is not None and hmac.compare_digest(
+            presented.encode(), channel_token.encode()
+        )
+        if not (is_operator or is_channel):
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="invalid control plane token",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        request.state.submitted_by = "channel" if is_channel else "operator"
 
     return check
 
@@ -876,7 +941,7 @@ class DeployRequest(BaseModel):
     """노드 id → 부분 모델 선언. 모르는 노드 id 는 배포가 ``VAL_002`` 로 거절한다."""
 
 
-def _mount_deployments(api: APIRouter, deployments: DeploymentManager) -> None:
+def _mount_deployments(api: APIRouter, deployments: DeploymentManager, channel: APIRouter) -> None:
     """배포 lifecycle — 검증 → 실제 컨테이너 기동 → health → 기록 → 해체 (#243).
 
     토큰은 응답에 싣지 않는다 — 기록에는 있지만 API 로 내보낼 이유가 없다.
@@ -890,7 +955,7 @@ def _mount_deployments(api: APIRouter, deployments: DeploymentManager) -> None:
             await deployments.deploy(request.graph, model_overrides=request.model_overrides),
         )
 
-    @api.get("/v1/deployments")
+    @channel.get("/v1/deployments")
     async def list_deployments() -> dict[str, Any]:
         return {"items": [_deployment_view(deployments, r) for r in deployments.deployments()]}
 
@@ -993,12 +1058,19 @@ def _fork_refusal(run_id: str, runs: RunService) -> JSONResponse | None:
     return None
 
 
-def _mount_runs(api: APIRouter, runs: RunService) -> None:
+def _mount_runs(api: APIRouter, runs: RunService, channel: APIRouter) -> None:
     """run 제출 — 주소는 배포가 안다 (#244). 제출은 즉시 돌아온다."""
 
-    @api.post("/v1/runs", status_code=status.HTTP_202_ACCEPTED)
-    async def submit_run(body: Annotated[Any, Body()]) -> dict[str, Any]:
+    @channel.post("/v1/runs", status_code=status.HTTP_202_ACCEPTED)
+    async def submit_run(http: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         request = _parsed(body, RunSubmission)
+        # 제출 전이라 graph · run_id 를 아직 모른다 — 실패한 제출에도 누가 냈는지 남게 먼저 쓴다
+        log.info(
+            "run submission received",
+            deployment_id=request.deployment_id,
+            submitted_by=http.state.submitted_by,
+            **({"run_id": request.run_id} if request.run_id is not None else {}),
+        )
         record = await runs.submit(
             request.deployment_id, request.input, mode=request.mode, run_id=request.run_id
         )
@@ -1181,18 +1253,25 @@ def _prepared(direct: DirectDispatcher, name: str, body: Any, deployment: str | 
     return direct.prepare(name, request.input, config, deployment=deployment)
 
 
-def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
+def _mount_direct(api: APIRouter, direct: DirectDispatcher, channel: APIRouter) -> None:
     """그래프 밖 단독 태스크 (02 Direct Requests, #396) — run 저장소에 남지 않는다."""
 
-    @api.post("/v1/agents/{name}/invoke")
+    @channel.post("/v1/agents/{name}/invoke")
     async def invoke_direct(
-        name: str, body: Annotated[Any, Body()], deployment: str | None = None
+        http: Request, name: str, body: Annotated[Any, Body()], deployment: str | None = None
     ) -> DirectInvokeResult:
         """동기 실행 — 응답 전에는 id 를 모르므로 실행 중 steer 는 `/stream` 으로.
 
         ``?deployment=`` 는 같은 에이전트를 여러 배포가 띄울 때 고르는 선택자다 (#476).
         """
         task = _prepared(direct, name, body, deployment)
+        log.info(
+            "direct task submitted",
+            agent=task.agent,
+            run_id=task.run_id,
+            task_id=task.task_id,
+            submitted_by=http.state.submitted_by,
+        )
         result = await direct.invoke(task)
         return DirectInvokeResult.model_validate(
             {

@@ -250,6 +250,13 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         ("provider",),
         "Provider keys the egress proxy is holding out after a 429",
     ),
+    # Channel gateway (#366)
+    MetricSpec(
+        "aaestro_channel_messages_total",
+        "counter",
+        ("platform", "direction", "status"),
+        "Channel gateway messages by direction (inbound / outbound) and status",
+    ),
 )
 """표준 메트릭 계약 — 05 의 Metrics Collection 과 1:1 대응."""
 

@@ -13,6 +13,12 @@
      에이전트가 연 호출을 요청 단위로 판정하고 전달만 한다. MCP 서버는 여전히 에이전트별
      (stdio / 전용 사이드카 / external) 이고, 프록시는 그 사이의 강제 지점일 뿐이다
      (아래 Egress 절)
+   - **예외 — 채널 게이트웨이** (`python -m aaestro.channels`): 메신저 (Slack · Telegram) 와 control plane 사이의
+     **전달 전용 경계** 다. 도구를 호스팅하지 않고 에이전트 · 프로토콜 (A2A · MCP) 세션을 갖지 않는다.
+     플랫폼 자격은 이 프로세스만 쥐고 (선언은 env 키 이름만), control plane 에는 채널 범위 토큰으로
+     run 제출 · 배포 목록 · direct invoke 세 라우트에만 닿는다 — 에이전트 컨테이너에 직접 닿지 않는다.
+     메시지 본문은 untrusted input 이라 바인딩의 `input_key` 값으로만 전달된다
+     (`docs/en/channels.md`)
 3. **선언 필수**: 에이전트가 사용하는 모든 프로토콜 자원은 manifest 에 선언되어야 한다
 4. **격리 경계 = 컨테이너 경계**: MCP 서버는 소유 에이전트의 컨테이너 내부(stdio) 또는
    해당 에이전트 전용 사이드카로만 실행된다

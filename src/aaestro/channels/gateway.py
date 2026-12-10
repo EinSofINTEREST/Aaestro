@@ -1,0 +1,310 @@
+"""One channel's gateway loop — receive, record, then submit a run or invoke an agent.
+
+채널 하나의 게이트웨이. 받은 메시지를 기록한 뒤 곧바로 다음 메시지를 받고 (adapter 의 확인 계약),
+처리 (run 제출 · direct invoke) 는 receive 루프 밖의 작업자가 한다. 메시지 본문은 신뢰하지 않는
+입력이다 — 바인딩의 ``input_key`` 값으로만 가고, 로그 · 에러 · 라벨에는 길이만 싣는다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+from typing import TYPE_CHECKING, Any
+
+import structlog
+
+from aaestro.channels.platforms.base import OutboundMessage
+from aaestro.core.agent import TaskStatus
+from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCode, require_encodable
+from aaestro.resilience import retrying
+
+if TYPE_CHECKING:
+    import random
+    from collections.abc import Awaitable, Callable
+
+    from aaestro.channels.control_client import ControlClient
+    from aaestro.channels.platforms.base import Adapter, InboundMessage
+    from aaestro.channels.store import ChannelStore
+    from aaestro.core.channel import BindingTarget, ChannelManifest
+    from aaestro.observability.metrics import Metrics
+
+MAX_CONCURRENT_MESSAGES = 4
+"""채널 하나가 동시에 처리하는 메시지 수 — 느린 invoke 하나가 나머지를 막지 않게."""
+MAX_REPLY_CHARS = 3500
+"""응답 길이 상한 — 플랫폼 한 메시지 상한 (Telegram 4096자) 아래로 여유를 둔다."""
+FAILURE_NOTICE = "The request could not be completed{code}."
+"""agent 대상이 실패했을 때 대화에 보내는 안내 — 코드는 ``ErrorCode`` 멤버일 때만 싣는다 (태스크
+결과의 코드는 에이전트가 쓴 값일 수 있다). 에러 message · details · 본문은 싣지 않는다."""
+RUN_ID_PREFIX = "ch-"
+SUBMITTABLE = frozenset({"ready", "degraded"})
+"""저장된 READY 의 관측값 둘 — ``/v1/deployments`` 는 레플리카 하나가 unhealthy 면 ``degraded`` 를
+보이지만 control plane 의 배포 선택 (``_sole_ready_deployment``) 은 저장된 READY 로 판정한다."""
+METRIC = "aaestro_channel_messages_total"
+INBOUND, OUTBOUND = "inbound", "outbound"
+COMPLETED, DENIED, FAILED = "completed", "denied", "failed"
+_EXPOSED = ((INBOUND, COMPLETED), (INBOUND, DENIED), (INBOUND, FAILED),
+            (OUTBOUND, COMPLETED), (OUTBOUND, FAILED))  # fmt: skip
+
+
+def channel_run_id(channel: str, delivery_key: str) -> str:
+    """The run id of a message — deterministic, so a replayed submit hits ``GRAPH_006``.
+
+    재시작 뒤 같은 메시지를 다시 제출해도 같은 run id 라 control plane 이 이중 run 을 막는다.
+    """
+    digest = hashlib.sha256(f"{channel}\0{delivery_key}".encode()).hexdigest()
+    return RUN_ID_PREFIX + digest[:32]
+
+
+class Gateway:
+    """Runs one channel declaration over one adapter.
+
+    채널 선언 하나를 adapter 하나로 돈다. 저장소 · control plane 클라이언트는 프로세스의 것을
+    함께 쓴다.
+
+    Args:
+        channel: The channel declaration.
+        adapter: The platform connection.
+        store: Inbox dedup and conversation → run map.
+        control: Control plane client (channel token).
+        metrics: Metrics holder.
+        sleep: Retry wait — tests pass a no-op.
+        rng: Retry jitter randomness.
+    """
+
+    def __init__(
+        self,
+        channel: ChannelManifest,
+        adapter: Adapter,
+        store: ChannelStore,
+        control: ControlClient,
+        metrics: Metrics,
+        *,
+        sleep: Callable[[float], Awaitable[None]] | None = None,
+        rng: random.Random | None = None,
+    ) -> None:
+        self._channel = channel
+        self._adapter = adapter
+        self._store = store
+        self._control = control
+        self._sleep = sleep
+        self._rng = rng
+        self._allow = frozenset(channel.spec.users.allow)
+        platform = channel.spec.platform
+        self._log = structlog.get_logger(__name__).bind(channel=channel.name, platform=platform)
+        counter = metrics.counter(METRIC)
+        self._counters = {
+            (direction, status): counter.labels(platform=platform, direction=direction,
+                                                status=status)
+            for direction, status in _EXPOSED
+        }  # fmt: skip
+
+    async def run(self) -> None:
+        """Receive until cancelled; a failed record ends the loop and closes the adapter.
+
+        기록에 실패하면 다음 receive 를 부르지 않고 (확인되면 유실된다) 그 예외로 끝난다.
+
+        Raises:
+            AaestroError: The store failure that stopped the receive loop.
+            asyncio.CancelledError: When cancelled.
+        """
+        try:
+            await self._adapter.connect()
+            queue: asyncio.Queue[InboundMessage] = asyncio.Queue()
+            for message in await self._store.pending(self._channel.name):
+                queue.put_nowait(message)
+            try:
+                async with asyncio.TaskGroup() as group:
+                    for _ in range(MAX_CONCURRENT_MESSAGES):
+                        group.create_task(self._work(queue))
+                    await self._receive(queue)
+            except BaseExceptionGroup as failed:
+                if len(failed.exceptions) == 1:
+                    # from 없이 — 기록 실패의 원인 (sqlite) 체인을 그대로 둔다
+                    raise failed.exceptions[0]  # noqa: B904
+                raise
+        finally:
+            try:
+                await self._adapter.close()
+            except Exception as err:  # noqa: BLE001 — close 실패가 원 예외 · 취소를 가리지 않게
+                self._log.warning("channel adapter close failed", cause=type(err).__name__)
+
+    async def _receive(self, queue: asyncio.Queue[InboundMessage]) -> None:
+        while True:
+            message = await self._adapter.receive()
+            if not self._storable(message):
+                continue
+            # 이미 기록된 것 (재전달) 은 다시 처리하지 않는다
+            if await self._store.record(self._channel.name, message):
+                queue.put_nowait(message)
+
+    def _storable(self, message: InboundMessage) -> bool:
+        """Refuse a message that cannot be stored or sent (a lone surrogate) before recording.
+
+        기록할 수 없는 메시지는 다음 receive 가 확인해 버린다 — 영구히 보낼 수 없으므로
+        재전달도 같다.
+        값은 싣지 않는다 (``chat`` · ``platform_user`` 도 그 값일 수 있다).
+        """
+        fields = (message.delivery_key, message.conversation_key, message.chat, message.user,
+                  message.text, message.reply_to)  # fmt: skip
+        try:
+            require_encodable(fields, message="channel message cannot be encoded")
+        except AaestroError as err:
+            self._log.error("channel message refused before recording", error_code=err.code)
+            self._counters[INBOUND, FAILED].inc()
+            return False
+        return True
+
+    async def _work(self, queue: asyncio.Queue[InboundMessage]) -> None:
+        while True:
+            await self.handle(await queue.get())
+
+    async def handle(self, message: InboundMessage) -> None:
+        """Handle one recorded message and mark it done — failures are logged and counted.
+
+        한 메시지의 실패가 게이트웨이를 멈추지 않는다. 실패도 ``done`` 이다 — 재시작이 실패한
+        메시지를 끝없이 다시 보내지 않게.
+        """
+        log = self._log.bind(chat=message.chat, platform_user=message.user)
+        try:
+            status = await self._dispatch(message, log)
+        except AaestroError as err:
+            http_status = err.details.get("http_status")
+            extra = {} if http_status is None else {"http_status": http_status}
+            log.error("channel message failed", error_code=err.code, **extra)
+            status = FAILED
+        except Exception as err:  # noqa: BLE001 — 한 메시지의 결함이 채널 전체를 멈추지 않게
+            log.error(
+                "channel message failed",
+                error_code=ErrorCode.INTERNAL_001,
+                cause=type(err).__name__,
+            )
+            status = FAILED
+        try:
+            await self._store.mark_done(self._channel.name, message.delivery_key)
+        except AaestroError as err:
+            # pending 으로 남아 재시작이 다시 처리한다 — run 제출은 같은 run id 라 이중 run 이 없다
+            log.error("channel message could not be marked done", error_code=err.code)
+        self._counters[INBOUND, status].inc()
+
+    async def _dispatch(self, message: InboundMessage, log: Any) -> str:
+        """The inbound status to count."""
+        if message.user not in self._allow:
+            log.warning(
+                "channel message from a user outside the allow list",
+                error_code=ErrorCode.CHAN_001,
+                text_chars=len(message.text),
+            )
+            return DENIED
+        binding = self._channel.spec.binding_for(message.chat, message.is_direct)
+        if binding is None:
+            log.info("channel message matches no binding", text_chars=len(message.text))
+            return DENIED
+        target = binding.target
+        if target.graph is not None:
+            return await self._submit(message, target, target.graph, log)
+        return await self._invoke(message, target, log)
+
+    async def _submit(
+        self, message: InboundMessage, target: BindingTarget, graph: str, log: Any
+    ) -> str:
+        deployment = target.deployment or await self._ready_deployment(graph, log)
+        if deployment is None:
+            return FAILED
+        run_id = channel_run_id(self._channel.name, message.delivery_key)
+        log = log.bind(run_id=run_id)
+        payload = {target.input_key: message.text}
+        # 메시지마다 새 run 이다 — 같은 대화의 후속 메시지를 진행 중 run 에 steer 하는 것은 #367
+        try:
+            await retrying(
+                NETWORK_RETRY,
+                lambda: self._control.submit_run(deployment, payload, run_id=run_id),
+                sleep=self._sleep,
+                rng=self._rng,
+                channel=self._channel.name,
+                platform=self._channel.spec.platform,
+                run_id=run_id,
+            )
+        except AaestroError as err:
+            if err.code != ErrorCode.GRAPH_006:
+                raise
+            # 앞선 시도가 접수됐다 (timeout 뒤 재시도 · 재시작 복구) — 완료로 센다. 재시작 복구는
+            # 드물게 두 번 셀 수 있다 (감수)
+            await self._store.bind(self._channel.name, message.conversation_key, run_id)
+            log.info("channel run was already submitted")
+            return COMPLETED
+        await self._store.bind(self._channel.name, message.conversation_key, run_id)
+        log.info("channel run submitted", text_chars=len(message.text))
+        return COMPLETED
+
+    async def _ready_deployment(self, graph: str, log: Any) -> str | None:
+        items = await retrying(
+            NETWORK_RETRY,
+            self._control.list_deployments,
+            sleep=self._sleep,
+            rng=self._rng,
+            channel=self._channel.name,
+            platform=self._channel.spec.platform,
+        )
+        ready = [
+            item["deployment_id"]
+            for item in items
+            if item.get("graph") == graph
+            and item.get("status") in SUBMITTABLE
+            and isinstance(item.get("deployment_id"), str)
+        ]
+        if len(ready) != 1:
+            log.warning("channel graph has no single ready deployment", graph=graph,
+                        ready_deployments=len(ready))  # fmt: skip
+            return None
+        return str(ready[0])
+
+    async def _invoke(self, message: InboundMessage, target: BindingTarget, log: Any) -> str:
+        log = log.bind(agent=str(target.agent))
+        try:
+            return await self._invoke_agent(message, target, log)
+        except Exception as err:
+            # 취소는 Exception 이 아니라 안내 없이 그대로 간다 — 실패 기록 · 계수는 handle 몫
+            code = err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001
+            await self._notify_failure(message, code, log)
+            raise
+
+    async def _notify_failure(self, message: InboundMessage, code: object, log: Any) -> None:
+        shown = f" ({code})" if isinstance(code, str) and code in ErrorCode else ""
+        await self._reply(message, FAILURE_NOTICE.format(code=shown), log)
+
+    async def _invoke_agent(self, message: InboundMessage, target: BindingTarget, log: Any) -> str:
+        agent = str(target.agent)
+        # shortcut: direct invoke 는 멱등 키가 없다 — invoke 뒤 mark_done 전에 죽으면 재시작 때
+        # 다시 호출된다, #367 의 전달 기록이 들어올 때 닫는다
+        result = await self._control.invoke_agent(
+            agent, {target.input_key: message.text}, deployment=target.deployment
+        )
+        if result.get("status") != TaskStatus.COMPLETED:
+            error = result.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            log.error("channel agent task failed", error_code=code)
+            await self._notify_failure(message, code, log)
+            return FAILED
+        log.info("channel agent task completed", text_chars=len(message.text))
+        output = result.get("output")
+        if target.reply_key is None:
+            return COMPLETED
+        if isinstance(output, dict) and target.reply_key in output:
+            await self._reply(message, output[target.reply_key], log)
+        else:
+            log.warning("channel agent output has no reply key", reply_key=target.reply_key)
+        return COMPLETED
+
+    async def _reply(self, message: InboundMessage, value: Any, log: Any) -> None:
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        outbound = OutboundMessage(
+            chat=message.chat, reply_to=message.reply_to, text=text[:MAX_REPLY_CHARS]
+        )
+        try:
+            await self._adapter.send(outbound)
+        except Exception as err:  # noqa: BLE001 — 플랫폼마다 예외가 다르다, 응답 실패는 입력 처리를 되돌리지 않는다
+            log.warning("channel reply failed", cause=type(err).__name__)
+            self._counters[OUTBOUND, FAILED].inc()
+            return
+        self._counters[OUTBOUND, COMPLETED].inc()

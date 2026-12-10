@@ -1,0 +1,294 @@
+# 채널 게이트웨이
+
+한국어 | **[English](../en/channels.md)**
+
+채널 게이트웨이는 메신저 (Slack, Telegram) 를 Aaestro 에 잇는다. 허용된 대화의 메시지 하나가
+그래프 run 이나 에이전트 직접 호출을 시작하고, 에이전트의 답은 그 대화로 돌아간다. 규칙 수준의
+문구는 [`.claude/rules/03-protocol-integration.md`](../../.claude/rules/03-protocol-integration.md)
+에 있고, 이 문서는 운영자 안내다.
+
+## 1. 무엇이고 경계는 어디인가
+
+게이트웨이는 별도 프로세스 (`python -m aaestro.channels`) 다. 이그레스 프록시처럼 **전달 전용
+경계** 다:
+
+- 도구를 호스팅하지 않고 에이전트 · 프로토콜 세션 (A2A, MCP) 을 갖지 않는다.
+- 플랫폼 자격 (Slack 토큰, Telegram 봇 토큰) 은 이 프로세스만 쥔다. 에이전트 · control plane ·
+  선언 파일에는 값이 없다 — 선언은 환경 변수 키 이름만 적고, 프로세스가 그것을 읽는다.
+- control plane 에는 **채널 범위 토큰** 으로 딱 세 라우트만 닿는다 (5절). 에이전트 컨테이너와는
+  직접 통신하지 않고, 직접 호출도 control plane 의 direct invoke 라우트를 거친다.
+- 메시지 본문은 신뢰하지 않는 입력이다 (8절).
+
+```
+Slack / Telegram ──▶ 게이트웨이 ──▶ control plane ──▶ 그래프 run   (POST /v1/runs)
+                          ▲                      └──▶ 에이전트     (POST /v1/agents/{name}/invoke)
+                          └──────── 응답 (direct invoke 만) ◀──────┘
+```
+
+## 2. 채널 선언
+
+채널은 선언 파일 `channels/<name>.yaml` 이다 (카탈로그 루트는 `registry.roots.channels` 이고 제공되는
+설정에서는 `./channels`). 게이트웨이 프로세스 하나가 거기서 찾은 선언마다 adapter 하나를 돌린다.
+선언이 하나도 없으면 기동하지 않는다.
+
+Slack (Socket Mode):
+
+```yaml
+apiVersion: aaestro/v1
+kind: Channel
+metadata:
+  name: ops-slack
+  version: 0.1.0
+  description: Slack workspace entry point
+
+spec:
+  platform: slack
+  secrets:
+    app: SLACK_APP_TOKEN          # xapp- token — opens the Socket Mode connection
+    bot: SLACK_BOT_TOKEN          # xoxb- token — sends replies
+  bindings:
+    - match: {chat: C0123456789}  # a channel id
+      target:
+        graph: research-pipeline
+        input_key: query
+    - match: {direct: true}       # direct messages to the bot
+      target:
+        agent: researcher
+        input_key: query
+        reply_key: findings
+  users:
+    allow: [U0123456789]
+```
+
+Telegram (long polling):
+
+```yaml
+apiVersion: aaestro/v1
+kind: Channel
+metadata:
+  name: ops-telegram
+  version: 0.1.0
+  description: Telegram bot entry point
+
+spec:
+  platform: telegram
+  secrets:
+    bot: TELEGRAM_BOT_TOKEN
+  bindings:
+    - match: {direct: true}
+      target:
+        agent: researcher
+        input_key: query
+        reply_key: findings
+  users:
+    allow: ["123456789"]
+```
+
+두 파일 모두 `ChannelManifest` (`src/aaestro/core/channel.py`) 검증을 통과한다:
+
+```bash
+uv run python -c "import yaml; from aaestro.core.channel import ChannelManifest; \
+ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
+```
+
+### 필드
+
+| 필드 | 뜻 |
+|---|---|
+| `spec.platform` | `slack` 또는 `telegram` |
+| `spec.secrets.bot` | 봇 토큰을 담은 env 키 이름. 필수 |
+| `spec.secrets.app` | Slack 앱 수준 토큰을 담은 env 키 이름. `slack` 은 필수, `telegram` 은 금지 |
+| `spec.bindings[]` | 하나 이상. `match` 가 대화를 고르고 `target` 이 메시지가 시작할 일을 정한다 |
+| `match.chat` | 플랫폼 chat id (Slack 채널 id, Telegram chat id) |
+| `match.direct` | `true` — 다이렉트 대화. 바인딩마다 `chat` / `direct` 중 정확히 하나 |
+| `target.graph` / `target.agent` | 정확히 하나. 그래프는 run 을 시작하고, 에이전트는 직접 호출한다 |
+| `target.deployment` | 선택. 제출하거나 호출할 배포 id |
+| `target.input_key` | 필수. 메시지 본문이 이 입력 키의 값으로 간다 |
+| `target.reply_key` | 선택, 에이전트 대상만. 이 출력 키의 값을 대화로 돌려보낸다 |
+| `spec.users.allow` | 채널을 쓸 수 있는 플랫폼 사용자 id. 빈 목록은 아무도 허용하지 않는다 |
+
+### 검증 규칙
+
+- 모르는 키는 어디서든 거절한다. id (`chat`, 사용자 id, `deployment`, 키) 는 비어 있지 않고 128자
+  이하이며 출력 가능한 문자만, 앞뒤 공백 없음이어야 한다.
+- `secrets.app` 과 `secrets.bot` 은 서로 다른 키여야 하고, 키는 `AAESTRO_` 로 시작하거나 공백 ·
+  `=` · NUL 을 담을 수 없다.
+- 바인딩은 위에서부터 맞추고 첫 매치가 이긴다. 앞선 `match` 를 되풀이하면 닿지 않는 선언이라 거절한다.
+  어느 바인딩에도 맞지 않는 메시지는 버려지고 `denied` 로 센다.
+- `direct` 는 다이렉트 대화만 맞춘다. Slack 그룹 DM 과 채널은 direct 가 아니다.
+
+## 3. 메시지에 일어나는 일
+
+1. adapter 가 메시지를 받고, 게이트웨이는 플랫폼에 다음 메시지를 요청하기 **전에** 저장소에
+   durable 하게 기록한다. 재전달된 메시지 (같은 플랫폼 id) 는 무시한다.
+2. 보낸 사람이 `users.allow` 에 있어야 한다. 아니면 아무것도 돌려보내지 않고 로그 (`CHAN_001`,
+   `text_chars` 만 — 본문은 싣지 않는다) 만 남기고 `denied` 로 센다.
+3. 처음 맞는 바인딩이 대상을 정한다.
+4. **그래프 대상** — 메시지마다 **새 run** 이다. run id 는 결정적이다: `ch-` + `sha256(<채널 이름> NUL
+   <delivery key>)` 의 앞 32 hex 문자. 같은 메시지를 다시 제출하면 control plane 이 `GRAPH_006` 으로
+   거절하고, 이미 제출된 것으로 센다. 입력은 `{<input_key>: <메시지 본문>}` 이다.
+   - `target.deployment` 가 있으면 그 배포로 간다.
+   - 없으면 배포 목록을 읽어 그 그래프의 `ready` 또는 `degraded` 배포가 **정확히 하나** 여야 한다.
+     없거나 여럿이면 경고 로그를 남기고 그 메시지는 실패한다.
+5. **에이전트 대상** — control plane 의 direct invoke 로 에이전트를 부른다 (`target.deployment` 가
+   있으면 `?deployment=`). 태스크가 완료되고 `reply_key` 가 있으면 그 키의 출력 값을 같은 대화로
+   돌려보낸다 (Slack: 원래 스레드에, Telegram: 원 메시지에 대한 답장으로). 문자열이 아닌 값은 JSON 으로
+   보내고 본문은 3500자에서 자른다. `reply_key` 가 없거나 출력에 그 키가 없으면 응답이 없다 (키가
+   없는 경우는 경고 로그).
+6. 에이전트 태스크 (또는 호출 자체) 가 실패하면 그 메시지가 온 chat (그룹 바인딩이면 그룹) 으로 짧은 안내 `The request could not be completed
+   (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
+   details · 본문 — 은 보내지 않는다. 그래프 대상은 안내를 보내지 않는다.
+7. 결과와 무관하게 메시지는 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
+
+> **아직 구현되지 않음 (#367):** **그래프 run 의 결과는 채팅으로 돌아가지 않고**, 같은 스레드의 후속
+> 메시지는 진행 중인 run 을 steer 하지 않고 또 하나의 run 을 시작한다. 응답이 가는 것은 에이전트
+> (direct 요청) 의 답뿐이다.
+
+## 4. 전달 보장
+
+- **최소 한 번 수신 + 중복 제거.** inbox 키는 (채널, 플랫폼 메시지 id) 다. adapter 는 게이트웨이가
+  기록한 뒤 **다음** receive 호출에서야 플랫폼에 확인한다. 기록이 실패하면 게이트웨이는 다시
+  받지 않고 멈춘다.
+- **재시작 복구.** 저장소에 `pending` 으로 남은 메시지는 재시작 뒤 다시 처리한다. 그래프 제출은 멱등
+  (같은 run id) 이다. **direct invoke 에는 멱등 키가 없다**: 호출과 done 표시 사이에 죽으면 에이전트가
+  두 번 불릴 수 있다. 알려진 한계이고 #367 에서 다룬다.
+- **재시도.** 배포 목록 읽기와 run 제출은 일시적 네트워크 실패를 재시도한다 (세 번). direct invoke 와
+  응답 전송은 재시도하지 않는다. 응답 실패는 로그와 지표 (`outbound`/`failed`) 로 남고, 처리한
+  메시지를 되돌리지 않는다.
+- 저장소는 중복 제거용 delivery key 와 대화 → run 매핑을 계속 보관한다. 메시지 본문은 done 이 되면
+  지운다.
+
+## 5. 실행
+
+```bash
+uv sync --extra channels            # Slack Socket Mode 용 websockets
+python -m aaestro.channels
+```
+
+### 이미지
+
+`make build` 가 `deployments/docker/channel-gateway.Dockerfile` 로 `aaestro/channel-gateway:<IMAGE_TAG>` 를
+굽는다 (`runtime-common` 에 `channels` extra). uid 1000 으로 돌고 진입점은 `python -m aaestro.channels`,
+이미지 기본 env 는 `AAESTRO_REPO_ROOT=/repo` · `AAESTRO_CHANNEL_STORE=/var/lib/aaestro/channels.db` 다.
+
+- 저장소 (선언) 를 `/repo` 에 읽기 전용으로 마운트한다. 게이트웨이는 읽기만 한다.
+- `/var/lib/aaestro` 에 볼륨을 마운트한다. 없으면 컨테이너를 교체할 때 저장소가 사라져 재전달된 메시지의
+  중복 제거가 유지되지 않는다.
+- HEALTHCHECK 는 `AAESTRO_METRICS_PORT` (기본 `9090`) 의 `/metrics` 를 요청한다.
+
+```yaml
+# compose 조각 — <꺾쇠> 값은 자리 표시
+services:
+  channel-gateway:
+    image: aaestro/channel-gateway:<IMAGE_TAG>
+    read_only: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      AAESTRO_CHANNEL_CONTROL_URL: <이 컨테이너에서 닿는 control plane URL>
+      AAESTRO_CHANNEL_TOKEN: <채널 토큰>
+      SLACK_APP_TOKEN: <앱 수준 토큰>     # 키 이름은 선언이 정한다
+      SLACK_BOT_TOKEN: <봇 토큰>
+    volumes:
+      - <저장소 체크아웃>:/repo:ro             # channels/<name>.yaml 을 여기서 읽는다
+      - channel-data:/var/lib/aaestro        # 재시작을 넘어 중복 제거를 유지
+    tmpfs:
+      - /tmp:size=16m
+volumes:
+  channel-data:
+```
+
+### 환경 변수
+
+설정은 전부 환경에서 읽고 설정 파일은 읽지 않는다. 모르는 `AAESTRO_CHANNEL_*` 키나 빠진 필수 키는
+기동을 막는다 (`CFG_001`).
+
+| 키 | 필수 | 뜻 |
+|---|---|---|
+| `AAESTRO_CHANNEL_CONTROL_URL` | 예 | control plane 기본 URL |
+| `AAESTRO_CHANNEL_TOKEN` | 예 | 채널 토큰 (아래) |
+| `AAESTRO_CHANNEL_STORE` | 예 | 게이트웨이 저장소 SQLite 파일 (`0600` 으로 만든다) |
+| `AAESTRO_CHANNEL_TELEGRAM_API_BASE` | 아니오 | 자체 호스팅 Telegram Bot API 서버의 기본 URL. `http://` · `https://` 만 받고 그 밖은 `CFG_001`. 없으면 `https://api.telegram.org` |
+| `AAESTRO_REPO_ROOT` | 예 | 선언을 읽을 저장소 루트 |
+| `AAESTRO_REGISTRY_ROOT_<NAME>` | 아니오 | 레지스트리 루트 재지정. 예: `AAESTRO_REGISTRY_ROOT_CHANNELS`. 모르는 이름이나 빈 값은 `CFG_001` |
+| `AAESTRO_METRICS_PORT` | 아니오 | 메트릭 포트 (기본 `9090`, `0` 은 임시 포트) |
+| `AAESTRO_LOG_LEVEL` / `AAESTRO_LOG_FORMAT` | 아니오 | 로그 레벨 (기본 `INFO`) 과 형식 (기본 `json`, 다른 값은 콘솔용 pretty 출력) |
+| 선언한 `secrets.app` / `secrets.bot` 키 | 예 | 플랫폼 자격. 빠지면 `CFG_002` 로 기동이 멈춘다 (키 이름만 싣는다) |
+
+### 채널 토큰
+
+control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHESTRATOR__CHANNEL_TOKEN`) 을
+정하고 같은 값을 게이트웨이에 `AAESTRO_CHANNEL_TOKEN` 으로 준다. 이 토큰은 아래 라우트에만 닿고, 다른
+라우트는 `401` 이다:
+
+- `GET /v1/deployments`
+- `POST /v1/runs`
+- `POST /v1/agents/{name}/invoke`
+
+이 범위로도 할 수 있는 것: **어느** 배포에든 run 을 제출하고, run id 를 고르고, **어느** 에이전트든
+직접 호출하고, 컨테이너 id · 이미지 · 포트가 든 배포 목록을 본다. 게이트웨이 프로세스의 자격으로
+다룬다.
+
+규칙:
+
+- `orchestrator.control_token` · `orchestrator.access_enforcer_token` 과 **달라야** 한다. 같으면 설정
+  로드가 실패한다.
+- 게이트웨이가 낸 run · direct 호출은 control plane 로그에 `submitted_by=channel` 로 남는다 (운영자
+  토큰은 `operator`).
+- control token 이 없는 control plane 에 채널 토큰을 두면 경고를 남긴다: 모든 호출자가 모든 라우트에
+  닿으므로 범위가 의미 없다.
+
+## 6. 플랫폼 준비
+
+**Slack** (Socket Mode, 공개 URL 불필요). 아래 토큰 · 이벤트 구독 · 권한은 Slack 앱 설정에서 필요한 것이다 (Slack 문서 기준). 게이트웨이는 이를 검사하지 않고, Slack 이 토큰이나 Socket Mode 를 거절할 때만 실패한다:
+
+1. Socket Mode 를 켜고 앱 수준 토큰 (`xapp-…`) 을 만든다 — 연결을 여는 데만 쓴다 (`secrets.app`).
+2. 앱을 워크스페이스에 설치해 봇 토큰 (`xoxb-…`) 을 받는다 — 응답 전송에만 쓴다 (`secrets.bot`).
+   `chat:write` 권한을 준다.
+3. 봇 이벤트 `message.channels`, `message.groups`, `message.im`, `message.mpim` 을 구독하고, 봇을
+   들을 채널에 초대한다.
+4. 응답은 평문이고 (마크업 끔, `&` `<` `>` 이스케이프) 원래 스레드에 달린다.
+
+저장소에 흔적 없이 건너뛰는 Slack 메시지: 편집 · 삭제 · 입장 등 subtype 이 있는 것, 봇이 쓴 글
+(게이트웨이 자신의 응답 포함), 빈 본문. 앱에서 Socket Mode 가 꺼져 있으면 `CFG_002` 로 기동이 실패한다.
+
+**Telegram** (`getUpdates` long polling, webhook 없음):
+
+1. 봇을 만들고 토큰을 받는다 (`secrets.bot`).
+2. 봇에 webhook 이 설정돼 있거나 다른 소비자가 polling 하면 안 된다. 그러면 Telegram 이 `409` 로
+   답하고 게이트웨이는 `CFG_001` 로 멈춘다.
+3. 자체 호스팅 Bot API 서버를 쓰려면 `AAESTRO_CHANNEL_TELEGRAM_API_BASE` 를 정한다. 봇 토큰은 요청 URL 경로 (`/bot<token>/…`) 에 들어가므로 `http://` 기본 URL 은 토큰을 평문으로 보낸다 — 신뢰하는 내부망에서만 `http://` 를 쓴다.
+4. 사람이 보낸 텍스트 메시지만 받고, 그 밖의 update 와 봇이 보낸 것은 건너뛴다. 응답은 평문이고 원
+   메시지에 대한 답장이며 (포럼 토픽이면 같은 토픽), UTF-16 4096 단위에서 자른다.
+
+## 7. 관측
+
+- 지표: `aaestro_channel_messages_total{platform, direction, status}` — `direction` 은 `inbound` ·
+  `outbound`, `status` 는 `completed` · `denied` · `failed` (`denied` 는 허용 목록 밖 사용자 또는 맞는
+  바인딩 없음). 시리즈는 기동 때 미리 노출한다.
+- 로그 필드: 모든 줄에 `channel`, `platform`. 메시지 줄은 `chat`, `platform_user` 를 더하고 run 제출은
+  `run_id`, 에이전트 호출은 `agent` 를 더한다. 실패는 `error_code` 를 싣는다. 메시지 본문은 로그에
+  싣지 않고 길이 (`text_chars`) 만 싣는다.
+- 에러 코드: `CHAN_001` (허용 목록 밖 사용자 — 로그에만 남고 던지지 않는다), `CHAN_002` (플랫폼 rate
+  limit, HTTP 429, retryable, 응답 전송은 재시도하지 않는다). 기동 거부: `CFG_001` (모르는 설정, 읽을
+  수 없거나 없는 선언, 지원하지 않는 플랫폼, Telegram polling 충돌), `CFG_002` (자격 미설정 또는
+  플랫폼이 거절). 저장소 실패는 `STOR_003`.
+- 감사: control plane 이 게이트웨이가 낸 run · direct invoke 를 `submitted_by=channel` 로 남긴다.
+
+## 8. 보안 메모
+
+- 메시지 본문은 신뢰하지 않는다. 바인딩의 `input_key` 값으로만 전달되고, 그래프 · 에이전트 · 배포 ·
+  run id 를 고르지 못한다.
+- 본문과 토큰은 로그에 남기지 않는다. 에러 details 에는 키 이름과 개수만 싣고 값은 싣지 않는다.
+- 저장소 파일은 `0600` 으로 만들고, 메시지 본문은 done 이 되면 지운다.
+- `users.allow` 가 비어 있으면 아무도 허용하지 않는다. 발신자 id 는 바인딩을 찾기 전에 먼저 검사한다.
+- 게이트웨이에서 에이전트로 가는 네트워크 경로는 없다. 모든 것은 5절의 control plane 라우트를 거친다.
+
+## 9. 알려진 한계와 후속
+
+- 그래프 run 의 결과는 응답하지 않고, 스레드 후속 메시지는 진행 중 run 을 steer 하지 않는다 (#367).
+- 호출과 done 표시 사이에 죽으면 direct invoke 가 두 번 돌 수 있다 (#367).
+- 저장소는 끝난 inbox 행을 지우지 않는다 (본문 없는 작은 행이 메시지당 하나).
+- `aaestro validate` 는 아직 채널 선언을 검사하지 않는다. 잘못된 선언은 게이트웨이가 기동 때 읽고
+  거절한다.

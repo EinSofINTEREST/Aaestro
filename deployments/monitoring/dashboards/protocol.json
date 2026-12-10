@@ -13,6 +13,8 @@
      "targets": [{"expr": "sum by (server, status) (rate(aaestro_mcp_tool_calls_total[5m]))"}]},
     {"title": "MCP tool failure rate", "type": "timeseries",
      "targets": [{"expr": "sum by (server) (rate(aaestro_mcp_tool_calls_total{status=\"failed\"}[5m])) / sum by (server) (rate(aaestro_mcp_tool_calls_total[5m]))"}]},
+    {"title": "Channel messages (platform x direction x status)", "type": "timeseries",
+     "targets": [{"expr": "sum by (platform, direction, status) (rate(aaestro_channel_messages_total[5m]))"}]},
     {"title": "Circuit state", "type": "state-timeline",
      "targets": [{"expr": "aaestro_circuit_state"}]}
   ]

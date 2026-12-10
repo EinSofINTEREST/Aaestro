@@ -204,6 +204,7 @@ def _start(metrics: Metrics) -> None:
             runs=runs,
             access=access,
             enforcer_token=orchestrator.access_enforcer_token,
+            channel_token=orchestrator.channel_token,
             direct=None if deployments is None else DirectDispatcher(deployments.launcher),
         ),
         **server_options(orchestrator.control_host, orchestrator.control_port),

@@ -1,0 +1,306 @@
+# Channel Gateway
+
+**[한국어](../ko/channels.md)** | English
+
+The channel gateway connects chat platforms (Slack, Telegram) to Aaestro. A message in an
+allowed conversation starts a graph run or a direct agent call, and an agent's answer goes back to
+the conversation. Rule-level wording lives in
+[`.claude/rules/03-protocol-integration.md`](../../.claude/rules/03-protocol-integration.md);
+this page is the operator guide.
+
+## 1. What it is and where its boundary is
+
+The gateway is a separate process (`python -m aaestro.channels`). It is a **forwarding-only
+boundary**, like the egress proxy:
+
+- It hosts no tools and holds no agent or protocol sessions (no A2A, no MCP).
+- Platform credentials (Slack tokens, Telegram bot token) are held by this process only. Agents,
+  the control plane and the declaration files never contain a value — the declaration names an
+  environment key, the process reads it.
+- It reaches the control plane with a **channel-scoped token** for exactly three routes (section 5).
+  It never talks to an agent container directly; direct calls go through the control plane's
+  direct-invoke route.
+- The text of a message is untrusted input (section 8).
+
+```
+Slack / Telegram ──▶ gateway ──▶ control plane ──▶ graph run   (POST /v1/runs)
+                       ▲                      └──▶ agent       (POST /v1/agents/{name}/invoke)
+                       └──────── reply (direct invoke only) ◀──┘
+```
+
+## 2. Declaring a channel
+
+A channel is a declaration file `channels/<name>.yaml` (the catalog root is `registry.roots.channels`,
+`./channels` in the shipped configs). One gateway process runs one adapter per declaration found there;
+startup fails when there is none.
+
+Slack (Socket Mode):
+
+```yaml
+apiVersion: aaestro/v1
+kind: Channel
+metadata:
+  name: ops-slack
+  version: 0.1.0
+  description: Slack workspace entry point
+
+spec:
+  platform: slack
+  secrets:
+    app: SLACK_APP_TOKEN          # xapp- token — opens the Socket Mode connection
+    bot: SLACK_BOT_TOKEN          # xoxb- token — sends replies
+  bindings:
+    - match: {chat: C0123456789}  # a channel id
+      target:
+        graph: research-pipeline
+        input_key: query
+    - match: {direct: true}       # direct messages to the bot
+      target:
+        agent: researcher
+        input_key: query
+        reply_key: findings
+  users:
+    allow: [U0123456789]
+```
+
+Telegram (long polling):
+
+```yaml
+apiVersion: aaestro/v1
+kind: Channel
+metadata:
+  name: ops-telegram
+  version: 0.1.0
+  description: Telegram bot entry point
+
+spec:
+  platform: telegram
+  secrets:
+    bot: TELEGRAM_BOT_TOKEN
+  bindings:
+    - match: {direct: true}
+      target:
+        agent: researcher
+        input_key: query
+        reply_key: findings
+  users:
+    allow: ["123456789"]
+```
+
+Both files validate against `ChannelManifest` (`src/aaestro/core/channel.py`):
+
+```bash
+uv run python -c "import yaml; from aaestro.core.channel import ChannelManifest; \
+ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
+```
+
+### Fields
+
+| Field | Meaning |
+|---|---|
+| `spec.platform` | `slack` or `telegram` |
+| `spec.secrets.bot` | Name of the env key holding the bot token. Required |
+| `spec.secrets.app` | Name of the env key holding the Slack app-level token. Required for `slack`, forbidden for `telegram` |
+| `spec.bindings[]` | At least one. `match` picks conversations, `target` says what a message starts |
+| `match.chat` | A platform chat id (Slack channel id, Telegram chat id) |
+| `match.direct` | `true` — direct conversations. Exactly one of `chat` / `direct` per binding |
+| `target.graph` / `target.agent` | Exactly one. A graph starts a run; an agent is called directly |
+| `target.deployment` | Optional deployment id to submit to or invoke on |
+| `target.input_key` | Required. The message text is sent as the value of this input key |
+| `target.reply_key` | Optional, agent targets only. The output key whose value is sent back |
+| `spec.users.allow` | Platform user ids allowed to use the channel. An empty list allows nobody |
+
+### Validation rules
+
+- Unknown keys are rejected everywhere. Ids (`chat`, user ids, `deployment`, keys) must be non-empty,
+  at most 128 characters, printable, with no surrounding whitespace.
+- `secrets.app` and `secrets.bot` must be different keys, and a key must not start with `AAESTRO_`,
+  contain whitespace, `=` or NUL.
+- Bindings are matched top to bottom, first match wins. Repeating an earlier `match` is rejected as
+  unreachable. A message that matches no binding is dropped and counted as `denied`.
+- `direct` matches direct conversations only. Slack group DMs and channels are not direct.
+
+## 3. What happens to a message
+
+1. The adapter receives the message and the gateway records it durably in its store **before**
+   asking the platform for the next one. A redelivered message (same platform id) is ignored.
+2. The sender must be in `users.allow`. Otherwise nothing is sent back; the message is only logged
+   (`CHAN_001`, with `text_chars`, never the text) and counted as `denied`.
+3. The first matching binding decides the target.
+4. **Graph target** — every message starts a **new run**. The run id is deterministic:
+   `ch-` plus the first 32 hex characters of `sha256(<channel name> NUL <delivery key>)`, so
+   submitting the same message twice is refused by the control plane with `GRAPH_006` and
+   counted as already submitted. The input is `{<input_key>: <message text>}`.
+   - With `target.deployment` the run goes to that deployment.
+   - Without it the gateway lists deployments and needs **exactly one** deployment of the graph
+     that is `ready` or `degraded`; zero or several are logged as a warning and the message fails.
+5. **Agent target** — the gateway calls the agent through the control plane's direct invoke
+   (`?deployment=` when `target.deployment` is set). When the task completes and `reply_key` is set,
+   the output value under that key is sent back to the same conversation (Slack: in the original
+   thread; Telegram: as a reply to the message). A non-string value is sent as JSON; text is cut at
+   3500 characters. No `reply_key`, or a missing key in the output, means no reply (a missing key is
+   logged as a warning).
+6. If an agent task fails (or the call itself fails) the gateway replies to the chat the message came from (the group, for a group binding) with a short notice
+   `The request could not be completed (<error code>).`. The code appears only when it is a known
+   Aaestro code. Nothing else — no message, details or text — is sent. Graph targets send no notice.
+7. The message is marked done whatever the result, so a restart does not replay failures.
+
+> **Not implemented yet (#367):** the **result of a graph run is not sent back** to the chat, and a
+> follow-up message in the same thread starts another run instead of steering the running one. Only
+> agent (direct-request) answers are replied.
+
+## 4. Delivery guarantees
+
+- **At-least-once receive, deduplicated.** The inbox key is (channel, platform message id). The
+  adapter acknowledges a message to the platform only on the *next* receive call, after the gateway
+  recorded it; if recording fails the gateway stops instead of receiving again.
+- **Restart recovery.** Messages still `pending` in the store are processed again after a restart. A
+  graph submit is idempotent (same run id). A **direct invoke has no idempotency key**: a crash
+  between the call and marking the message done can call the agent twice. This is a known limit,
+  tracked with #367.
+- **Retries.** Listing deployments and submitting a run retry transient network failures (three
+  attempts). A direct invoke and reply sends are not retried. A reply failure is logged and counted
+  (`outbound`/`failed`) and does not undo the handled message.
+- The store keeps the delivery keys (to deduplicate) and the conversation → run map forever; message
+  bodies are deleted when the message is done.
+
+## 5. Running it
+
+```bash
+uv sync --extra channels            # websockets for Slack Socket Mode
+python -m aaestro.channels
+```
+
+### Image
+
+`make build` builds `aaestro/channel-gateway:<IMAGE_TAG>` from `deployments/docker/channel-gateway.Dockerfile`
+(`runtime-common` plus the `channels` extra). The image runs as uid 1000 with
+`python -m aaestro.channels` as the entrypoint and these defaults: `AAESTRO_REPO_ROOT=/repo` and
+`AAESTRO_CHANNEL_STORE=/var/lib/aaestro/channels.db`.
+
+- Mount the repository (the declarations) at `/repo` read-only; the gateway only reads it.
+- Mount a volume at `/var/lib/aaestro`. Without one the store is lost on container replacement and
+  redelivered messages are no longer de-duplicated.
+- The healthcheck requests `/metrics` on `AAESTRO_METRICS_PORT` (default `9090`).
+
+```yaml
+# compose fragment — values in <angle brackets> are placeholders
+services:
+  channel-gateway:
+    image: aaestro/channel-gateway:<IMAGE_TAG>
+    read_only: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      AAESTRO_CHANNEL_CONTROL_URL: <control plane URL reachable from this container>
+      AAESTRO_CHANNEL_TOKEN: <channel token>
+      SLACK_APP_TOKEN: <app-level token>     # key names come from the declaration
+      SLACK_BOT_TOKEN: <bot token>
+    volumes:
+      - <repo checkout>:/repo:ro             # channels/<name>.yaml is read from here
+      - channel-data:/var/lib/aaestro        # keeps de-duplication across restarts
+    tmpfs:
+      - /tmp:size=16m
+volumes:
+  channel-data:
+```
+
+### Environment
+
+All settings come from the environment; the process reads no config file. An unknown
+`AAESTRO_CHANNEL_*` key stops startup (`CFG_001`), as does a missing required key.
+
+| Key | Required | Meaning |
+|---|---|---|
+| `AAESTRO_CHANNEL_CONTROL_URL` | yes | Control plane base URL |
+| `AAESTRO_CHANNEL_TOKEN` | yes | The channel token (see below) |
+| `AAESTRO_CHANNEL_STORE` | yes | SQLite file of the gateway store (created `0600`) |
+| `AAESTRO_CHANNEL_TELEGRAM_API_BASE` | no | Base URL of a self-hosted Telegram Bot API server. Only `http://` and `https://` are accepted, anything else is `CFG_001`. Unset means `https://api.telegram.org` |
+| `AAESTRO_REPO_ROOT` | yes | Repository root the declarations are read from |
+| `AAESTRO_REGISTRY_ROOT_<NAME>` | no | Override a registry root, e.g. `AAESTRO_REGISTRY_ROOT_CHANNELS`; an unknown name or empty value is `CFG_001` |
+| `AAESTRO_METRICS_PORT` | no | Metrics port (default `9090`, `0` = ephemeral) |
+| `AAESTRO_LOG_LEVEL` / `AAESTRO_LOG_FORMAT` | no | Log level (default `INFO`) and format (`json` is the default; any other value gives pretty console output) |
+| each declared `secrets.app` / `secrets.bot` key | yes | The platform credentials. A missing one stops startup with `CFG_002` (key names only) |
+
+### The channel token
+
+Set `orchestrator.channel_token` on the control plane (environment override
+`AAESTRO_ORCHESTRATOR__CHANNEL_TOKEN`) and give the same value to the gateway as
+`AAESTRO_CHANNEL_TOKEN`. It reaches exactly these routes and nothing else (any other route answers
+`401`):
+
+- `GET /v1/deployments`
+- `POST /v1/runs`
+- `POST /v1/agents/{name}/invoke`
+
+What that scope still allows: it can submit a run to **any** deployment, choose the run id, call
+**any** agent directly, and read the deployment list, which includes container ids, images and
+ports. Treat it as a credential of the gateway process.
+
+Rules:
+
+- It must differ from `orchestrator.control_token` and `orchestrator.access_enforcer_token`; equal
+  values fail config loading.
+- Runs and direct calls it makes are logged by the control plane with `submitted_by=channel`
+  (`operator` for the operator token).
+- A control plane without a control token logs a warning when a channel token is set: every caller
+  reaches every route, so the scope means nothing.
+
+## 6. Preparing the platform
+
+**Slack** (Socket Mode, no public URL needed). The tokens, event subscriptions and scopes below are settings in the Slack app (per Slack's documentation); the gateway does not check them, it only fails when Slack refuses the token or Socket Mode:
+
+1. Enable Socket Mode and create an app-level token (`xapp-…`) — it only opens the connection
+   (`secrets.app`).
+2. Install the app to the workspace to get the bot token (`xoxb-…`) — it only sends replies
+   (`secrets.bot`). Grant the `chat:write` scope.
+3. Subscribe to the bot events `message.channels`, `message.groups`, `message.im` and
+   `message.mpim`, and invite the bot to the channels it should listen in.
+4. Replies are plain text (markup disabled, `&`, `<`, `>` escaped) in the original thread.
+
+Slack messages that are skipped without a trace in the store: edits, deletions, joins and other
+subtypes, messages from bots (including the gateway's own replies), and empty text. If Socket Mode
+is disabled for the app, startup fails with `CFG_002`.
+
+**Telegram** (long polling via `getUpdates`; no webhook):
+
+1. Create the bot and take its token (`secrets.bot`).
+2. The bot must have no webhook set and no other consumer polling it. Telegram answers `409` in that
+   case and the gateway stops with `CFG_001`.
+3. To use a self-hosted Bot API server set `AAESTRO_CHANNEL_TELEGRAM_API_BASE`. The bot token is part of the request URL path (`/bot<token>/…`), so an `http://` base sends it in plain text — use `http://` only on a trusted internal network.
+4. Only text messages from humans are received; other updates and bot senders are skipped.
+   Replies are plain text, as a reply to the original message (in the same topic for forum topics),
+   and are cut at 4096 UTF-16 units.
+
+## 7. Observability
+
+- Metric: `aaestro_channel_messages_total{platform, direction, status}` — `direction` is `inbound` or
+  `outbound`, `status` is `completed`, `denied` or `failed` (`denied` = user outside the allow list,
+  or no matching binding). Series are exposed at startup.
+- Log fields: `channel`, `platform` on every line; message lines add `chat` and `platform_user`;
+  run submissions add `run_id`, agent calls add `agent`. Failures carry `error_code`. Message text
+  is never logged — only its length (`text_chars`).
+- Error codes: `CHAN_001` (user outside the allow list — logged, never raised), `CHAN_002` (platform
+  rate limit, HTTP 429, retryable; a reply send is not retried). Startup refusals: `CFG_001` (unknown
+  setting, unreadable or missing declarations, unsupported platform, Telegram polling conflict),
+  `CFG_002` (credential not set or refused by the platform). Store failures are `STOR_003`.
+- Audit: the control plane logs `submitted_by=channel` for runs and direct invokes made by the gateway.
+
+## 8. Security notes
+
+- The message text is untrusted. It is passed only as the value of the binding's `input_key`; it never
+  selects a graph, agent, deployment or run id.
+- The text and the tokens are not logged. Error details carry key names and counts, never values.
+- The store file is created with mode `0600`; a message body is removed when the message is done.
+- An empty `users.allow` denies everyone. Sender ids are checked before a binding is even looked up.
+- The gateway has no network path to agents; everything goes through the control plane routes in
+  section 5.
+
+## 9. Known limits and follow-ups
+
+- Graph run results are not replied, and thread follow-ups do not steer a running run (#367).
+- A direct invoke can run twice across a crash between the call and marking the message done (#367).
+- The store never prunes finished inbox rows (they hold no body, one small row per message).
+- `aaestro validate` does not check channel declarations yet; the gateway reads and rejects bad
+  declarations at startup.

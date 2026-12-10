@@ -92,6 +92,7 @@ class RegistryRoots:
     # None 이면 for_type 이 MOD_001 로 답한다 (조용히 다른 루트를 쓰지 않는다)
     skillpacks: Path | None = None
     decisionsets: Path | None = None
+    channels: Path | None = None
 
     @classmethod
     def under(cls, base: Path) -> RegistryRoots:
@@ -108,6 +109,7 @@ class RegistryRoots:
             agents=base / "agents",
             graphs=base / "graphs",
             groups=base / "groups",
+            channels=base / "channels",
         )
 
     def for_type(self, module_type: str) -> Path:

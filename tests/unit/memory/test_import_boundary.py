@@ -38,6 +38,7 @@ FORBIDDEN_DEPENDENCIES = (
     "mcp",
     "httpx2",
     "anthropic",
+    "websockets",
 )
 ALLOWED_DEPENDENCIES = {
     "pydantic": "core 계약",

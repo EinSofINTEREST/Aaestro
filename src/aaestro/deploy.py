@@ -50,6 +50,7 @@ from aaestro.runtime.secret_source import HOST_DEPENDENT_KEYS
 if TYPE_CHECKING:
     from collections.abc import Iterable, Iterator, Mapping, Sequence
 
+    from aaestro.core.channel import ChannelManifest
     from aaestro.core.manifest import (
         AgentManifest,
         DecisionSpec,
@@ -219,6 +220,15 @@ class DeployValidator:
 
     None 이면 프록시가 없다 — 논리 호스트가 알려진 provider 면 통과한다.
     """
+    channels: Mapping[str, ChannelManifest] = field(default_factory=dict)
+    """채널 선언 — binding 대상 (agent · graph) 이 존재하는지 본다 (#366)."""
+    graph_names: frozenset[str] = frozenset()
+    """채널 binding 의 graph 대상이 해석되는 이름 — 선언 파일이 있는 그래프 (읽지 못한 것 포함)."""
+    agent_names: frozenset[str] = frozenset()
+    """채널 binding 의 agent 대상이 해석되는 이름 — 선언 파일이 있는 에이전트 (읽지 못한 것 포함).
+
+    읽지 못한 선언은 카탈로그 finding 이 이미 보고하므로 여기서 "없음" 으로 다시 내지 않는다 (#472).
+    """
     state_artifacts: bool = False
     """state 압축 원문을 둘 저장소 (`orchestrator.state_artifact_root`) 가 설정됐는지.
 
@@ -253,6 +263,7 @@ class DeployValidator:
             warnings.extend(self._warn_unbounded_state(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
 
+        findings.extend(self._check_channels())
         findings.extend(self._check_module_refs())
         findings.extend(self._check_memory_attachments(topologies))
         findings.extend(self._check_decisions())
@@ -315,6 +326,29 @@ class DeployValidator:
                             "module_ref": node.agent,
                             "declared_version": declared,
                         },
+                    )
+                )
+        return findings
+
+    def _check_channels(self) -> list[Finding]:
+        """채널 binding 의 agent · graph 대상이 존재하는지."""
+        findings = []
+        for name, channel in self.channels.items():
+            for at, binding in enumerate(channel.spec.bindings):
+                target = binding.target
+                kind, ref, known = (
+                    ("agent", target.agent, self.agent_names)
+                    if target.agent is not None
+                    else ("graph", target.graph, self.graph_names)
+                )
+                if ref in known:
+                    continue
+                findings.append(
+                    Finding(
+                        check="channels",
+                        code=ErrorCode.MOD_001,
+                        message=f"channel binding targets an unknown {kind}: {ref}",
+                        details={"channel": name, "binding": at, kind: ref},
                     )
                 )
         return findings
@@ -1279,6 +1313,9 @@ def validate_deployment(
     a2a_port_range: tuple[int, int] | None = None,
     providers: frozenset[str] | None = None,
     state_artifacts: bool = False,
+    channels: Mapping[str, ChannelManifest] | None = None,
+    graph_names: Iterable[str] = (),
+    agent_names: Iterable[str] = (),
 ) -> ValidationReport:
     """Validate a deployment against every contract check.
 
@@ -1322,6 +1359,9 @@ def validate_deployment(
         a2a_port_range=a2a_port_range,
         providers=providers,
         state_artifacts=state_artifacts,
+        channels=dict(channels or {}),
+        graph_names=frozenset(graph_names),
+        agent_names=frozenset(agent_names),
     )
     return validator.validate(list(topologies))
 

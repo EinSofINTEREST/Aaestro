@@ -40,6 +40,7 @@ registry:
     agents: ./agents
     graphs: ./graphs
     groups: ./groups
+    channels: ./channels
 
 memory:
   # DSN 은 자격증명을 담으므로 파일이 아니라 AAESTRO_MEMORY__DSN 으로 주입한다
