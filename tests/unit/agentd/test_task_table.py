@@ -15,7 +15,7 @@ import pytest
 
 from aaestro.agentd.executor import MAX_PENDING_STEERS, Executor, LoopProgress, UserTurn
 from aaestro.agentd.server import MAX_STEER_RECORDS, AgentRuntime, create_app
-from aaestro.core.agent import DecisionAsk, TaskPhase, TaskResult
+from aaestro.core.agent import DecisionAsk, TaskConfig, TaskPhase, TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.core.events import SteerEvent
 from aaestro.core.markers import STEER_HEADER
@@ -244,22 +244,33 @@ async def test_steer_task_ref_reaches_only_the_peer_conversation_and_is_applied(
     assert "text" not in record
 
 
-async def test_steer_record_queued_when_the_task_ends_is_dropped_task_ended():
-    """기본 실행기 — 마지막 모델 호출 도중의 지시는 반영되지 못하고 끝난다."""
+@pytest.mark.parametrize(
+    ("max_turns", "expected"),
+    [
+        # 최종 응답 직후도 턴 경계다 — 한 턴 더 돌며 반영된다 (#935)
+        (20, ("applied", 1, None)),
+        # 다음 모델 호출이 없는 자리 — turn 상한으로 반영되지 못한다
+        (2, ("dropped", None, "turn_limit")),
+    ],
+)
+async def test_steer_record_during_the_final_model_call(max_turns, expected):
+    """기본 실행기 — 최종 모델 호출 도중의 지시는 상한 안이면 applied, 상한 자리면 turn_limit."""
     executor, model, _tools = make_executor()
     app, _runtime = make_app(executor)
 
     async with client(app) as http:
 
         async def steer_late() -> None:
+            model.during_final = None
             ref = await only_ref(http)
             await http.post(f"/v1/tasks/{ref}/steer", json={**STEER, "id": "late"})
 
         model.during_final = steer_late
-        await http.post("/v1/invoke", json=make_task().model_dump(mode="json"))
+        task = make_task(config=TaskConfig(max_turns=max_turns))
+        await http.post("/v1/invoke", json=task.model_dump(mode="json"))
         record = (await http.get("/v1/steers/late")).json()
 
-    assert (record["state"], record["reason"]) == ("dropped", "task_ended")
+    assert (record["state"], record["turn"], record["reason"]) == expected
     assert record["resolved_at"] is not None
 
 
@@ -555,4 +566,69 @@ async def test_steer_records_at_one_boundary_are_all_applied_when_the_stream_con
     await asyncio.sleep(0)  # done 콜백이 도는 한 턴
 
     records = [runtime.steer_record(i) for i in ("a-1", "a-2")]
+    assert [(r.state, r.turn) for r in records] == [("applied", 0), ("applied", 0)]
+
+
+async def test_steer_records_at_a_final_boundary_are_all_applied_when_the_stream_consumer_leaves():
+    """최종 응답 경계도 — 첫 SteerEvent 뒤 소비자가 떠나도 같은 user 턴의 개입은 전부 applied."""
+    executor, model, _tools = make_executor()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+
+    async def both() -> None:
+        model.during_final = None
+        for steer_id in ("f-1", "f-2"):
+            await runtime.steer("task-0001", "narrow it", by="alice", steer_id=steer_id)
+
+    model.during_final = both
+
+    async def consume() -> None:
+        stream = executor.stream(make_task())
+        async for event in stream:
+            if isinstance(event, SteerEvent):
+                break
+        await stream.aclose()
+
+    consumer = asyncio.create_task(consume())
+    runtime.track(make_task(), consumer)
+    await consumer
+    await asyncio.sleep(0)  # done 콜백이 도는 한 턴
+
+    records = [runtime.steer_record(i) for i in ("f-1", "f-2")]
+    assert [(r.state, r.turn) for r in records] == [("applied", 1), ("applied", 1)]
+
+
+async def test_steer_records_merged_into_the_opening_are_all_applied_when_the_consumer_leaves():
+    """빈 최종 응답을 지우고 opening 에 합치는 경로도 — 소비자가 떠나도 두 기록 모두 applied."""
+    model = FakeModel([text(""), text("done")])
+    executor = Executor(
+        agent="researcher",
+        model=model,
+        tools=FakeTools(),
+        render=async_render(lambda task: "prompt"),
+    )
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+    first_call = model.run
+
+    async def run(system, messages, tools):
+        response = await first_call(system, messages, tools)
+        if len(model.requests) == 1:
+            for steer_id in ("m-1", "m-2"):
+                await runtime.steer("task-0001", "narrow it", by="alice", steer_id=steer_id)
+        return response
+
+    model.run = run
+
+    async def consume() -> None:
+        stream = executor.stream(make_task())
+        async for event in stream:
+            if isinstance(event, SteerEvent):
+                break
+        await stream.aclose()
+
+    consumer = asyncio.create_task(consume())
+    runtime.track(make_task(), consumer)
+    await consumer
+    await asyncio.sleep(0)  # done 콜백이 도는 한 턴
+
+    records = [runtime.steer_record(i) for i in ("m-1", "m-2")]
     assert [(r.state, r.turn) for r in records] == [("applied", 0), ("applied", 0)]
