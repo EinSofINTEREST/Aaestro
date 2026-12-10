@@ -1119,7 +1119,7 @@ one more turn for a steer that arrives at the last boundary (#935) and the custo
 | Agent route | |
 |---|---|
 | `GET /v1/tasks` | `{"tasks": [TaskProgress]}` — every task running on this replica: graph nodes, direct tasks and tasks received from a peer over A2A. |
-| `POST /v1/tasks/{ref}/steer` | Body `{"text", "by", "id"}`; `202` `{"status": "queued"}`. `404` (`NF_001`) for an unknown `ref`; `400` (`VAL_002`) for the usual steer limits, a malformed `ref` or `id`, or an `id` already used (`details`: `field: id`, `reason: duplicate`); `501` (`unsupported`) from an executor that does not steer. |
+| `POST /v1/tasks/{ref}/steer` | Body `{"text", "by", "id"}` (`id` is optional — without it the instruction is accepted, `202`, but no record is kept, so `GET /v1/steers/{id}` cannot show its outcome); `202` `{"status": "queued"}`. `404` (`NF_001`) for an unknown `ref`; `400` (`VAL_002`) for the usual steer limits, a malformed `ref` or `id`, or an `id` already used (`details`: `field: id`, `reason: duplicate`); `501` (`unsupported`) from an executor that does not steer. |
 | `GET /v1/steers/{id}` | A `SteerRecord`. `404` (`NF_001`) for an unknown id. |
 | `POST /v1/steer/{task_id}` | Unchanged, but takes an optional `id`; with it the agent keeps the same record. |
 

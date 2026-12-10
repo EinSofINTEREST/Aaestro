@@ -453,7 +453,7 @@ GET  /v1/card            # A2A AgentCard
 POST /v1/cancel/{task_id}# 진행 중 태스크 취소
 POST /v1/steer/{task_id} # 진행 중 태스크의 다음 턴 경계에 운영자 지시 대기 ({"text", "by", "id"?})
 GET  /v1/tasks           # 이 레플리카에서 진행 중인 태스크 전부 ({"tasks": [TaskProgress]})
-POST /v1/tasks/{ref}/steer # ref 로 지목한 실행에 지시 대기 ({"text", "by", "id"}) → 202 queued
+POST /v1/tasks/{ref}/steer # ref 로 지목한 실행에 지시 대기 ({"text", "by", "id"?}) → 202 queued
 GET  /v1/steers/{id}     # 개입 레코드 SteerRecord — queued | applied | dropped (본문 없음)
 POST /v1/reload          # promptset/skillset hot reload
 POST /v1/drain           # graceful drain 개시
@@ -638,6 +638,7 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      `turn` (0 부터, steer 이벤트의 `turn` 과 같다), `max_turns`, `phase` (`waiting` | `model` | `tools` | null),
      `last_tool` (이름만 — 인자는 싣지 않는다), `steerable`, `unsteerable` (`executor_unsupported` |
      `decision_task` | `turn_limit` | `queue_full` | `not_started`), `pending_steers`
+   - `POST /v1/tasks/{ref}/steer` 의 `id` 는 선택이다 — 없으면 202 이고 레코드를 남기지 않는다 (`GET /v1/steers/{id}` 로 결말을 볼 수 없다)
    - `POST /v1/tasks/{ref}/steer` 의 실패: 모르는 `ref` 는 `NF_001` (404), 기존 steer 상한 사유 · 형식이 틀린
      `ref` / `id` · 이미 쓴 `id` (`details` `field: id`, `reason: duplicate`) 는 `VAL_002` (400), steer 를 모르는
      실행기는 `unsupported` (501). `POST /v1/steer/{task_id}` 도 선택 필드 `id` 를 받아 있으면 같은 레코드를

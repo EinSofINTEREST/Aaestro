@@ -1021,7 +1021,7 @@ control plane 아래, 에이전트 자신의 Control API (runtime 토큰만 — 
 | 에이전트 라우트 | |
 |---|---|
 | `GET /v1/tasks` | `{"tasks": [TaskProgress]}` — 이 레플리카에서 실행 중인 태스크 전부: 그래프 노드, direct 태스크, A2A 로 peer 에게서 받은 태스크. |
-| `POST /v1/tasks/{ref}/steer` | 본문 `{"text", "by", "id"}`, `202` `{"status": "queued"}`. 모르는 `ref` 는 `404` (`NF_001`), 기존 steer 상한 · 형식이 틀린 `ref` / `id` · 이미 쓴 `id` (`details`: `field: id`, `reason: duplicate`) 는 `400` (`VAL_002`), steer 를 모르는 실행기는 `501` (`unsupported`). |
+| `POST /v1/tasks/{ref}/steer` | 본문 `{"text", "by", "id"}` (`id` 는 선택 — 없으면 접수 (`202`) 되지만 레코드를 남기지 않아 `GET /v1/steers/{id}` 로 결말을 볼 수 없다), `202` `{"status": "queued"}`. 모르는 `ref` 는 `404` (`NF_001`), 기존 steer 상한 · 형식이 틀린 `ref` / `id` · 이미 쓴 `id` (`details`: `field: id`, `reason: duplicate`) 는 `400` (`VAL_002`), steer 를 모르는 실행기는 `501` (`unsupported`). |
 | `GET /v1/steers/{id}` | `SteerRecord`. 모르는 id 는 `404` (`NF_001`). |
 | `POST /v1/steer/{task_id}` | 그대로이되 선택 필드 `id` 를 받는다 — 있으면 같은 레코드를 남긴다. |
 
