@@ -177,6 +177,24 @@ is `halted` or `failed`. What resuming means depends on the mode — a service r
 from its last iteration, a mission run from its last checkpoint. See the
 [API reference](api.md#post-v1runsrun_idresume) for the exact contract.
 
+#### 실행 중 작업 — steering a running task
+
+Below the runs table, **실행 중 작업** lists every task the agents are running right now
+(graph nodes, direct requests and peer tasks), refreshed every two seconds while the Run tab
+is open: agent, deployment and replica, source, run and node, turn, and phase. A note above
+the table says when some replicas could not be asked.
+
+To steer, pick one task, write one instruction and press **개입**. The instruction joins the
+conversation at the next turn boundary — it does not interrupt a model call. The sent
+instruction appears in the table below with its state: `queued` until the agent applies it,
+then `applied (turn N)`, or `dropped (reason)` if the task ended or ran out of turns first.
+There is no bulk steer: one task, one instruction.
+
+The input is disabled, with the reason next to it, when the selected task cannot take an
+instruction — a decision-node task, a task at its turn limit, a full queue, a task still
+waiting for a slot — or when its executor answered that it does not support steering. See
+[Agent task and steer routes](api.md#agent-task-and-steer-routes) for the contract.
+
 ### 권한 — who may do what
 
 Open only when the control plane runs the access registry (`orchestrator.access_store`); otherwise
@@ -236,6 +254,7 @@ agent (deletion is refused while anything still references it).
 | Save refused with a version message | the content changed but the version did not — bump it |
 | Save refused with "currently deployed" | tear the deployment down first |
 | A run ends immediately with `GRAPH_002` | an agent could not run the node; open its container logs |
+| 실행 중 작업 says the tasks cannot be listed | `orchestrator.deployment_store` is not configured |
 | 배포 is disabled with a build warning | an agent in the graph has materials but no `built` image — build it in the agent editor |
 | **빌드** answers "agent has no build materials" | save materials first; declarative agents do not build |
 | Material save refused with a version message | that version's materials are immutable — bump the agent's version |

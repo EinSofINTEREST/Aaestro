@@ -69,7 +69,36 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     accessAgent: (name) => call("GET", `/v1/access/agents/${encodeURIComponent(name)}`),
     revoke: (revocation) => call("POST", "/v1/access/revocations", revocation),
     liftRule: (ruleId) => call("DELETE", `/v1/access/rules/${encodeURIComponent(ruleId)}`),
+    // 실행 중 태스크와 개입 (#937, #939) — 태스크 하나에 지시 하나. 일괄 개입은 없다
+    tasks: () => call("GET", "/v1/tasks"),
+    steer: (agent, deploymentId, ref, text) =>
+      call("POST", `/v1/agents/${encodeURIComponent(agent)}/steer?deployment=${encodeURIComponent(deploymentId)}`, { text, task: ref }),
+    steerRecord: (agent, deploymentId, steerId) =>
+      call("GET", `/v1/agents/${encodeURIComponent(agent)}/steers/${encodeURIComponent(steerId)}?deployment=${encodeURIComponent(deploymentId)}`),
   };
+}
+
+// TaskProgress.unsteerable → 화면 문구. 모르는 값은 그대로 보인다 (숨기지 않는다)
+export const UNSTEERABLE_REASONS = {
+  executor_unsupported: "실행기가 개입을 지원하지 않음",
+  decision_task: "결정 노드 태스크 — 모델 루프가 없음",
+  turn_limit: "turn 상한에 닿음 — 반영할 다음 turn 이 없음",
+  queue_full: "대기 중인 개입이 상한에 닿음",
+  not_started: "아직 시작 전 (실행 칸 대기)",
+};
+
+export function unsteerableReason(task) {
+  if (task.steerable) return null;
+  return UNSTEERABLE_REASONS[task.unsteerable] || task.unsteerable || "개입할 수 없음";
+}
+
+// SteerRecord → 한 줄. record 가 null 이면 일부 레플리카가 답하지 않아 모른다 — 계속 묻는다
+export function steerState(record) {
+  // null 은 일부 레플리카가 답하지 않아 모른다는 뜻이다 — 없음이 아니다 (#937)
+  if (!record) return "unknown (조회 불가 — 다시 묻는 중)";
+  if (record.state === "applied") return `applied (turn ${record.turn})`;
+  if (record.state === "dropped") return `dropped (${record.reason})`;
+  return record.state;
 }
 
 // 기록 하나의 지금 상태 — 되돌렸거나(lifted) 만료됐거나(expired) 아직 유효하거나(active)
