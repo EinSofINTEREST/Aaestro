@@ -1175,7 +1175,10 @@ instruction may be the one that started first.
 A custom executor (`spec.entrypoint`) receives steers through the optional
 `BaseAgent.intervene(key, intervention)` hook (#940). When the executor has no `steer` method and
 overrides the hook (an executor that does not subclass `BaseAgent` only needs the method), both
-steer routes hand the instruction to it. Before that, the agent checks that the key is running
+steer routes hand the instruction to it. An executor that implements `steer` itself must accept the keywords
+`steer_id`, `on_applied` and `on_dropped` (plus `caller` for an A2A task) — the control plane routes always send an
+intervention id, so agentd passes them (`**kwargs` works); otherwise use the `intervene` hook. A `steer(task_id, text, *, by)`
+that takes nothing else fails with `TypeError`; no compatibility branch is kept. Before handing an instruction to the hook, the agent checks that the key is running
 (`404` `NF_001` otherwise, without asking the executor) and applies the same limits as the default
 executor (`400` `VAL_002`, same messages and `details`). An `AaestroError` raised by the hook is
 returned as is and the instruction is not recorded. `Intervention` carries `text`, `by` and

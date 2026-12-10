@@ -1069,7 +1069,10 @@ Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 다�
 
 커스텀 실행기 (`spec.entrypoint`) 는 선택 훅 `BaseAgent.intervene(key, intervention)` 으로 지시를 받는다
 (#940). 실행기에 `steer` 메서드가 없고 이 훅을 재정의했으면 (`BaseAgent` 를 상속하지 않은 실행기는 메서드만
-있으면) 두 steer 라우트가 지시를 훅에 넘긴다. 그 전에 에이전트가 키가 실행 중인지 (아니면 실행기에 묻지 않고
+있으면) 두 steer 라우트가 지시를 훅에 넘긴다. 실행기가 `steer` 를 직접 구현하면 키워드 `steer_id` · `on_applied` ·
+`on_dropped` (A2A 태스크면 `caller` 도) 를 받아야 한다 — control plane 라우트는 늘 개입 id 를 보내므로 agentd 가
+넘긴다 (`**kwargs` 도 된다). 아니면 `intervene` 훅을 쓴다. `steer(task_id, text, *, by)` 만 받는 실행기는
+`TypeError` 로 실패하며 호환 분기는 두지 않는다. 훅에 넘기기 전에 에이전트가 키가 실행 중인지 (아니면 실행기에 묻지 않고
 `404` `NF_001`) 보고, 기본 실행기와 같은 상한 (`400` `VAL_002`, 같은 문구 · `details`) 을 적용한다. 훅이 던진
 `AaestroError` 는 그대로 돌아가고 그 지시는 기록에 남지 않는다. `Intervention` 은 `text` · `by` · `steer_id` 를
 싣고 (`repr` 에 본문이 없다), 실행기는 지시를 대화에 넣으면 `intervention.applied(turn)`, 넣지 못하면
