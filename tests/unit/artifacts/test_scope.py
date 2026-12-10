@@ -655,3 +655,13 @@ def test_a_write_failing_after_loop_shutdown_is_still_reported(tmp_path, monkeyp
     else:
         assert failed == []
         assert (tmp_path / "researcher" / "a").read_bytes() == b"x"
+
+
+async def test_get_undeclared_scope_details_omit_the_ref():
+    access = ScopedArtifacts(stores={})
+
+    with pytest.raises(AaestroError) as exc_info:
+        await access.get("artifact://nowhere/MARKER")
+
+    assert exc_info.value.code == ErrorCode.ART_001
+    assert exc_info.value.details == {"scope": "nowhere"}

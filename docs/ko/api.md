@@ -666,6 +666,8 @@ WARN `artifact scope not writable` (`agent`, `scope`) 을 남기고 health 를 `
 
 artifact key 는 512자 이하이고 `/` 로 나뉜 조각은 각 255자 이하, 참조는 779자 (스코프는 255자) 이하다 — 넘으면 저장소 API (put · get · delete · 참조 해석) 가 `VAL_002` 로 거절한다 (값은 싣지 않고 사유와 상한만 싣는다).
 
+그 밖의 저장소 에러도 key · 참조를 싣지 않는다. 싣는 것은 많아야 스코프 이름 (`ART_001`, 다른 스코프를 가리킨 참조의 `NF_001`) 과 예외 종류 (`STOR_003`) 뿐이고, 없는 artifact 의 `NF_001` 은 details 가 비어 있다. 문자열이 아닌 key · 참조도 `VAL_002` 다.
+
 group · global 은 "에이전트 간 볼륨 공유 금지" 의 예외다: 소속이 접근 경계이고 비멤버는 group 볼륨을
 받지 않는다. 이름은 선언 볼륨 (`aaestro-<agent>.<name>`) 과 겹칠 수 없다: group · global 은 `aaestro.` 로
 시작하고, 매니페스트는 `artifacts` 라는 볼륨을 선언할 수 없다 (`VAL_002` — local 볼륨 이름이다).

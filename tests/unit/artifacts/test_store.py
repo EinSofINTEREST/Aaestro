@@ -386,3 +386,95 @@ def test_parse_ref_scope_over_255_is_val_002_even_with_a_short_key():
         "reason": "reference scope is too long",
         "limit": MAX_SCOPE_CHARS,
     }
+
+
+# --- 에러 details 에 key · ref 를 싣지 않는다 (#942) ---------------------------------
+
+
+def _boom(*_args, **_kwargs):
+    raise PermissionError("/secret/path/MARKER")
+
+
+async def test_get_other_scope_omits_the_ref_from_details(store):
+    with pytest.raises(AaestroError) as exc_info:
+        await store.get("artifact://other/MARKER")
+
+    assert exc_info.value.code == ErrorCode.NF_001
+    assert exc_info.value.details == {"scope": "researcher"}
+
+
+async def test_get_unknown_key_has_empty_details(store):
+    with pytest.raises(AaestroError) as exc_info:
+        await store.get("artifact://researcher/MARKER")
+
+    assert exc_info.value.code == ErrorCode.NF_001
+    assert exc_info.value.details == {}
+
+
+async def test_get_read_failure_details_hold_only_the_cause(store, monkeypatch):
+    ref = await store.put("MARKER", b"x")
+    monkeypatch.setattr(Path, "read_bytes", _boom)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await store.get(ref)
+
+    assert exc_info.value.code == ErrorCode.STOR_003
+    assert exc_info.value.details == {"cause": "PermissionError"}
+
+
+async def test_put_write_failure_details_hold_only_the_cause(store, monkeypatch):
+    monkeypatch.setattr(store, "_write_atomic", _boom)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await store.put("MARKER", b"x")
+
+    assert exc_info.value.code == ErrorCode.STOR_003
+    assert exc_info.value.details == {"cause": "PermissionError"}
+
+
+def test_size_of_failure_details_hold_only_the_cause(store, monkeypatch):
+    monkeypatch.setattr(store, "_plain_path", _boom)
+
+    with pytest.raises(AaestroError) as exc_info:
+        store.size_of("MARKER")
+
+    assert exc_info.value.code == ErrorCode.STOR_003
+    assert exc_info.value.details == {"cause": "PermissionError"}
+
+
+async def test_delete_failure_details_hold_only_the_cause(store, monkeypatch):
+    monkeypatch.setattr(store, "_delete", _boom)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await store.delete("MARKER")
+
+    assert exc_info.value.code == ErrorCode.STOR_003
+    assert exc_info.value.details == {"cause": "PermissionError"}
+
+
+async def test_modified_at_failure_details_hold_only_the_cause(store, monkeypatch):
+    monkeypatch.setattr(store, "_plain_path", _boom)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await store.modified_at("MARKER")
+
+    assert exc_info.value.code == ErrorCode.STOR_003
+    assert exc_info.value.details == {"cause": "PermissionError"}
+
+
+@pytest.mark.parametrize("bad", [None, 123, b"x"])
+def test_validate_key_non_string_is_val_002(bad):
+    with pytest.raises(AaestroError) as exc_info:
+        validate_key(bad)
+
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.details == {"reason": "key must be a string"}
+
+
+@pytest.mark.parametrize("bad", [None, 123, b"x"])
+def test_parse_ref_non_string_is_val_002(bad):
+    with pytest.raises(AaestroError) as exc_info:
+        parse_ref(bad)
+
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.details == {"reason": "reference must be a string"}
