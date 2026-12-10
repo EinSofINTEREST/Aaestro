@@ -1208,6 +1208,8 @@ the steer post that follows it does propagate its failure (a `500` is `RT_002`):
 
 - **List** returns `tasks` (each `TaskProgress` plus `deployment_id` and `replica`), `unreachable`
   and `agentd_outdated` (each `{deployment_id, replica, error_code}` — the code only, no value).
+  A body whose identifiers break the identifier rules (or, for a `ref` / steer id the runtime sends
+  back in a path, do not route as one segment) is an unparseable body (`RT_002`, field name only).
   No answer in time, a transport failure, an unparseable body or any other refusal (`401`,
   `403`, `5xx`, an unexpected error) is `unreachable`; a codeless `404` (an agentd older than
   these routes) is `agentd_outdated` — so is a `404` whose body exceeds the refusal body limit

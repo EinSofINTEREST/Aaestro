@@ -382,3 +382,62 @@ async def test_non_segment_ids_are_refused_before_any_replica_is_asked(value):
             await call
         assert caught.value.details["reason"] == "not_a_segment"
     assert client.steers == []
+
+
+# --- 깨진 식별자를 낸 레플리카는 unreachable 로 들고 나머지 결과는 남는다 ---------------------
+
+
+async def _real_client_replica(launcher, index: int, payload: dict) -> None:
+    """레플리카 하나에 실제 ControlClient (MockTransport) 를 끼운다 — 검증 배선까지 지난다."""
+    import httpx
+
+    from aaestro.runtime.control import ControlClient
+
+    transport = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
+    )
+    launched = launcher.replicas_of("echo")[index]
+    launched.client = ControlClient(  # type: ignore[assignment]
+        "http://agent:8080", agent="echo", token="t", client=transport
+    )
+
+
+_BROKEN_PROGRESS = {
+    "ref": "r-x",
+    "task_id": "\nFAKE",
+    "source": "graph",
+    "run_id": "run-1",
+    "started_at": "2026-12-10T00:00:00Z",
+    "steerable": True,
+}
+
+
+async def test_list_tasks_replica_with_a_broken_identifier_is_unreachable():
+    launcher = await _with_clients(FakeClient([progress("r-a")]), FakeClient())
+    await _real_client_replica(launcher, 1, {"tasks": [_BROKEN_PROGRESS]})
+
+    listing = await ReplicaTasks(launcher).list_tasks("echo")
+
+    assert [t.ref for t in listing.tasks] == ["r-a"]
+    assert [(r.replica, r.error_code) for r in listing.unreachable] == [(1, "RT_002")]
+
+
+async def test_steer_record_replica_with_a_broken_identifier_is_unreachable():
+    launcher = await _with_clients(FakeClient(), FakeClient())
+    await _real_client_replica(
+        launcher,
+        1,
+        {
+            "steer_id": "s-1",
+            "task_id": "\nFAKE",
+            "state": "queued",
+            "text_chars": 3,
+            "queued_at": "2026-12-10T00:00:00Z",
+        },
+    )
+
+    lookup = await ReplicaTasks(launcher).steer_record("echo", "s-1")
+
+    # 하나는 없다고 답하고 하나는 깨진 값을 냈다 — 모름 (record null) 이지 NF_001 이 아니다
+    assert lookup.record is None
+    assert [(r.replica, r.error_code) for r in lookup.unreachable] == [(1, "RT_002")]

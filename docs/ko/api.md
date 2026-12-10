@@ -1094,7 +1094,9 @@ runtime (`runtime/tasks.py` `ReplicaTasks`, #936) 은 에이전트의 살아 있
 레플리카의 실패가 fan-out 조회를 실패시키지 않는다 — 그 뒤의 steer POST 는 실패를 그대로 올린다 (`500` 이면 `RT_002`):
 
 - **목록** 은 `tasks` (`TaskProgress` 에 `deployment_id` · `replica` 를 더한 것), `unreachable`,
-  `agentd_outdated` (각각 `{deployment_id, replica, error_code}` — 코드만, 값은 없다) 를 돌려준다. 시간
+  `agentd_outdated` (각각 `{deployment_id, replica, error_code}` — 코드만, 값은 없다) 를 돌려준다. 식별자가 식별자 규칙을
+  어기는 본문 (경로로 다시 보내는 `ref` · steer id 는 한 segment 로 라우팅되지 않는 값도) 은 해석할 수 없는 본문
+  (`RT_002`, 필드 이름만) 이다. 시간
   안에 답하지 않음 · 전송 실패 · 해석할 수 없는 본문 · 그 밖의 거절 (`401` · `403` · `5xx` · 예상 밖 오류) 은 `unreachable`, 코드 없는 `404` (이 라우트보다
   옛 agentd) 는 `agentd_outdated` 다 — 거절 본문 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`) 을 넘는 `404` 도 읽지
   않으므로 같다.

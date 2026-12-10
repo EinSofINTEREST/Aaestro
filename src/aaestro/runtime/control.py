@@ -34,6 +34,7 @@ from aaestro.core.errors import (
     require_encodable,
 )
 from aaestro.core.events import TaskEvent
+from aaestro.core.identifiers import identifier_problem
 from aaestro.resilience import retrying
 
 if TYPE_CHECKING:
@@ -373,9 +374,22 @@ class ControlClient:
             "GET", "/v1/tasks", timeout_s=DEFAULT_STEER_TIMEOUT_S, mark_no_route=True
         )
         try:
-            return _TaskList.model_validate(payload).tasks
+            listed = _TaskList.model_validate(payload).tasks
         except _MALFORMED as err:
             raise_detached(self._malformed(err, task_id=None))
+        for item in listed:
+            self._require_identifiers(
+                {
+                    "ref": item.ref,
+                    "task_id": item.task_id,
+                    "run_id": item.run_id,
+                    "node_id": item.node_id,
+                    "graph": item.graph,
+                    "a2a_caller": item.a2a_caller,
+                },
+                path_fields=("ref",),
+            )
+        return listed
 
     async def steer_task(self, ref: str, text: str, *, by: str, steer_id: str) -> bool:
         """Queue an operator instruction for the run that ``ref`` points at.
@@ -425,9 +439,14 @@ class ControlClient:
             mark_no_route=True,
         )
         try:
-            return SteerRecord.model_validate(payload)
+            found = SteerRecord.model_validate(payload)
         except _MALFORMED as err:
             raise_detached(self._malformed(err, task_id=None))
+        self._require_identifiers(
+            {"steer_id": found.steer_id, "task_id": found.task_id, "ref": found.ref},
+            path_fields=("steer_id", "ref"),
+        )
+        return found
 
     async def reload(self) -> None:
         """Hot-reload promptset and skillset modules.
@@ -653,6 +672,7 @@ class ControlClient:
         *,
         task_id: str | None,
         message: str = BROKEN_RESULT,
+        field: str | None = None,
     ) -> AaestroError:
         """해석할 수 없는 응답 본문 · 스트림 프레임 — 예외 종류 이름만 싣고 값은 싣지 않는다."""
         return AaestroError(
@@ -661,8 +681,21 @@ class ControlClient:
             message=message,
             agent=self._agent,
             task_id=task_id,
-            details={} if err is None else {"cause": type(err).__name__},
+            details=({} if err is None else {"cause": type(err).__name__})
+            | ({} if field is None else {"field": field}),
         )
+
+    def _require_identifiers(
+        self, values: dict[str, str | None], *, path_fields: tuple[str, ...]
+    ) -> None:
+        """레플리카가 낸 식별자를 거른다 — 컨테이너는 신뢰 경계 밖이다. 어긋나면 값 없이 RT_002."""
+        for name, value in values.items():
+            if value is None:
+                continue
+            if identifier_problem(value) is not None or (
+                name in path_fields and not is_path_segment(value)
+            ):
+                raise self._malformed(None, task_id=None, field=name)
 
     def _timeout_error(self, err: Exception, *, task_id: str | None) -> AaestroError:
         """Timeout 을 구조화 에러로 변환한다."""

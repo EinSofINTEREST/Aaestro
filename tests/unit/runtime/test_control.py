@@ -1396,3 +1396,51 @@ async def test_path_identifiers_are_one_encoded_segment(call, expected):
         await call(client, "a?c#d%")
 
     assert raw_paths == [expected.format("a%3Fc%23d%25").encode()]
+
+
+# --- 레플리카가 낸 식별자 검증 (신뢰 경계 밖의 값) ---------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("task_id", "\nFAKE"),
+        ("ref", "a/b"),
+        ("ref", ".."),
+        ("run_id", "run\n1"),
+        ("node_id", " padded"),
+        ("graph", "g\x00"),
+        ("a2a_caller", ""),
+    ],
+)
+async def test_tasks_broken_identifier_is_rt_002_without_the_value(field, value):
+    async with client_with(json_response({"tasks": [{**_PROGRESS, field: value}]})) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.tasks()
+
+    err = exc_info.value
+    assert (err.code, err.retryable) == ("RT_002", False)
+    assert err.details == {"field": field}
+    assert not value or (value not in str(err) and value not in repr(err.details))
+    assert err.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("task_id", "\nFAKE"), ("steer_id", "s/1"), ("ref", ".")],
+)
+async def test_steer_record_broken_identifier_is_rt_002_without_the_value(field, value):
+    async with client_with(json_response({**_RECORD, field: value})) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.steer_record("s-1")
+
+    err = exc_info.value
+    assert (err.code, err.retryable) == ("RT_002", False)
+    assert err.details == {"field": field}
+    assert value not in str(err)
+
+
+async def test_tasks_optional_identifiers_may_be_null():
+    body = {"tasks": [{**_PROGRESS, "node_id": None, "graph": None, "a2a_caller": None}]}
+    async with client_with(json_response(body)) as client:
+        assert [t.ref for t in await client.tasks()] == ["r-1"]
