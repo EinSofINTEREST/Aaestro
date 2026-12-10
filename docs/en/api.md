@@ -1067,13 +1067,20 @@ would break the task's prompt-cache prefix). Several instructions waiting at the
 become one user turn. Each one is prefixed with `[operator steer]` so the model can tell it
 from the task input. On providers where tool results already travel in the `user` role, the
 instruction is appended to that same message rather than sent as a second `user` message.
+The moment the model returns its final answer (no tool calls) is a turn boundary too: if an
+instruction is waiting and the turn limit leaves another turn, the agent keeps that answer as an
+assistant turn, adds the instruction as a user turn and calls the model once more. The task's
+output — and the stream's single `done` event — is the answer of that last call, not the one it
+replaced. The replaced answer's text has already gone out as `token` events, so a stream
+consumer takes the final `done` output as the result. An answer with no text, or only whitespace, is not sent back
+to the model; the instruction simply follows the previous turn.
 
-**It may not take effect at all.** If the task ends before another turn boundary — the model
-was already writing its final answer, a model call failed, the turn limit was reached, the task
-was cancelled (a failed tool call does not end the task — it goes back to the model as an error
-result) — the instruction is dropped. `queued` is not a promise. The agent logs a
-`WARN` (`steer dropped, task ended before the next turn boundary`, with `agent`, `task_id`,
-`run_id`, and who issued it) and nothing else happens; check the run's output, and resubmit
+**It may not take effect at all.** If the boundary it waits for has no next model call — the
+turn limit was reached — or the task ends before another turn boundary — a model call failed,
+the task was cancelled or timed out (a failed tool call does not end the task — it goes back to
+the model as an error result) — the instruction is dropped. `queued` is not a promise. The agent
+logs a `WARN` (`steer dropped, turn limit reached` or `steer dropped, task ended before the next
+turn boundary`, with `agent`, `task_id`, `run_id`, and who issued it) and nothing else happens; check the run's output, and resubmit
 if the direction mattered. A stream consumer sees a `steer` event at the moment an
 instruction enters the conversation, and none if it was dropped. The event says the
 instruction was added — the model reads it on its next call, and that call can still fail.
@@ -1116,9 +1123,8 @@ on the task stream carries it.
 Below the control plane, the agent's own Control API (runtime token only — the same
 authentication, identifier checks and 4 MiB body limit as its other routes) has three routes
 for addressing a running task by reference and following what became of an instruction. The
-control plane routes that use them are a follow-up (#937), as are the runtime fan-out (#936),
-one more turn for a steer that arrives at the last boundary (#935) and the custom-executor
-`intervene` hook (#940).
+control plane routes that use them are a follow-up (#937), as are the runtime fan-out (#936)
+and the custom-executor `intervene` hook (#940).
 
 | Agent route | |
 |---|---|
@@ -1145,22 +1151,27 @@ to a peer can be addressed — from the control plane it still cannot.
 
 `SteerRecord` fields: `steer_id`, `task_id`, `ref`, `state` (`queued`, `applied` or
 `dropped`), `turn` (when applied — the turn the executor added it at), `reason` (when dropped:
-`task_ended` or `turn_limit` — nothing emits `turn_limit` yet; it comes with the last-turn handling, #935), `text_chars`, `queued_at` and `resolved_at`. The text is never in
-the record. Whatever is still `queued` when the task ends becomes `dropped` (`task_ended`) —
-the default and custom executors share the same tracking in the agent.
+`task_ended` or `turn_limit`), `text_chars`, `queued_at` and `resolved_at`. The text is never in
+the record. The default executor records `turn_limit` when the instruction waits at a boundary
+with no next model call (the final answer or the tool results of the last allowed turn).
+Whatever is still `queued` when the task ends becomes `dropped` (`task_ended`) — the default
+and custom executors share the same tracking in the agent.
 
 `steerable` and `unsteerable` are information, not enforced conditions. A `ref` whose task is still
 waiting for a slot (`not_started`) has no executor queue yet, so a steer to it is `404`
 (`NF_001`). An instruction sent to an execution at `turn_limit` is accepted (`202`) but not
-applied, and becomes `dropped` (`task_ended`) when the task ends. If the same key runs twice
+applied: the default executor records it `dropped` (`turn_limit`) — or `dropped` (`task_ended`)
+if that last model call fails, is cancelled or times out — and a custom executor records it
+`dropped` (`task_ended`) when the task ends. If the same key runs twice
 at once, the record's `ref` is the one you sent, while the execution that actually applies the
 instruction may be the one that started first.
 
 The agent holds the records; the control plane does not store them (the caller issues the id).
 Resolved records (`applied`, `dropped`) are kept first-in-first-out up to
 `MAX_STEER_RECORDS` (256), and are gone when the container restarts — they are not an audit
-trail (the logs are: `steer queued` carries `steer_id`; `steer applied` and
-`steer dropped, task ended before the next turn boundary` carry `steer_ids`). A `steer` event on
+trail (the logs are: `steer queued` carries `steer_id`; `steer applied`,
+`steer dropped, turn limit reached` and `steer dropped, task ended before the next turn
+boundary` carry `steer_ids`). A `steer` event on
 a task stream now carries the `steer_id` of the instruction it reports.
 
 ### `POST /v1/runs/{run_id}/cancel`

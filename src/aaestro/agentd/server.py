@@ -448,6 +448,9 @@ class AgentRuntime:
             extra["on_applied"] = lambda turn: self._resolve_steer(
                 steer_id, SteerState.APPLIED, turn=turn
             )
+            extra["on_dropped"] = lambda reason: self._resolve_steer(
+                steer_id, SteerState.DROPPED, reason=reason
+            )
             # 기록을 await 전에 만든다 — 실행기 steer 가 양보하는 사이의 applied · 같은 id 의 동시
             # 요청 · 먼저 끝난 태스크를 기록이 놓치지 않게
             self._steer_records[steer_id] = SteerRecord(

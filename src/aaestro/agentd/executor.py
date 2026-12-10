@@ -38,6 +38,7 @@ from aaestro.core.agent import (
     DEFAULT_TOOL_TIMEOUT_S,
     MAX_STEER_BY_CHARS,
     ModelUsage,
+    SteerDropReason,
     SteerProblem,
     TaskKey,
     TaskPhase,
@@ -219,7 +220,8 @@ class ToolTurn:
 Message = UserTurn | AssistantTurn | ToolTurn
 """대화 한 칸. 역할이 번갈아 쌓인다: user → assistant → tool → assistant → …
 
-운영자 steer 가 있으면 tool 뒤에 user 가 한 번 더 온다: … → tool → user(steer) → assistant → …"""
+운영자 steer 가 있으면 tool 뒤에 user 가 한 번 더 온다: … → tool → user(steer) → assistant → …
+최종 응답 직후의 steer 는 assistant(최종 내용) → user(steer) 로 붙는다."""
 
 
 @dataclass(frozen=True)
@@ -234,6 +236,10 @@ class Steer:
     steer_id: str | None = None
     on_applied: Callable[[int], None] | None = None
     """반영된 회차를 받는다 — 접수한 쪽 (agentd 의 개입 기록) 이 queued → applied 로 바꾼다."""
+    on_dropped: Callable[[SteerDropReason], None] | None = None
+    """반영되지 못한 이유를 받는다 — 지금은 turn 상한 (``turn_limit``) 만.
+
+    태스크 종료 (``task_ended``) 는 접수한 쪽이 접는다."""
 
 
 @dataclass(frozen=True)
@@ -524,14 +530,15 @@ class Executor:
         caller: str | None = None,
         steer_id: str | None = None,
         on_applied: Callable[[int], None] | None = None,
+        on_dropped: Callable[[SteerDropReason], None] | None = None,
     ) -> None:
         """Queue an operator instruction for a running task's next turn boundary.
 
         진행 중인 태스크의 다음 턴 경계에 넣을 운영자 지시를 대기열에 올립니다.
 
-        **접수이지 반영이 아닙니다.** 지시는 tool 결과가 붙은 직후에만 대화에 들어갑니다 —
-        모델 호출 도중에는 끼어들지 않고, 태스크가 그 전에 끝나면 반영되지 않은 채 WARN 으로
-        남습니다. 반영 시점은 ``SteerEvent`` 가 알립니다.
+        **접수이지 반영이 아닙니다.** 지시는 턴 경계 — tool 결과가 붙은 직후, 또는 최종 응답 직후
+        (한 턴 더 돈다) — 에만 대화에 들어갑니다. 모델 호출 도중에는 끼어들지 않고, turn 상한이나
+        태스크 종료로 반영되지 못하면 WARN 으로 남습니다. 반영 시점은 ``SteerEvent`` 가 알립니다.
 
         Args:
             task_id: The running task to steer.
@@ -541,6 +548,7 @@ class Executor:
                 peer 태스크는 agentd 가 ref 로 가리킨 경우에만 이것으로 닿는다.
             steer_id: The caller's id for this steer — 로그와 ``SteerEvent`` 에 실린다.
             on_applied: Called with the turn when the steer enters the conversation.
+            on_dropped: Called with the reason when the turn limit leaves no turn to apply it.
 
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if the task is not running here (끝났거나
@@ -571,7 +579,15 @@ class Executor:
                     "max_pending": MAX_PENDING_STEERS,
                 },
             )
-        pending.append(Steer(text=text, by=by, steer_id=steer_id, on_applied=on_applied))
+        pending.append(
+            Steer(
+                text=text,
+                by=by,
+                steer_id=steer_id,
+                on_applied=on_applied,
+                on_dropped=on_dropped,
+            )
+        )
         log.info(
             "steer queued",
             agent=self._agent,
@@ -1549,6 +1565,16 @@ class Executor:
                     yield TokenEvent(task_id=task.task_id, text=response.content)
 
                 if response.is_final:
+                    if pending and turn + 1 < max_turns:
+                        # 최종 응답 직후도 턴 경계다 — 그 내용을 assistant 턴으로 두고 지시를 실어
+                        # 한 턴 더 돈다. 출력은 마지막 응답의 것이라 여기서는 다듬지 않는다
+                        steers = tuple(pending)
+                        pending.clear()
+                        _append_final_steers(messages, response, steers)
+                        for steer_event in self._apply_steers(task, turn, steers):
+                            yield steer_event
+                        continue
+                    self._drop_at_turn_limit(task, turn, pending)
                     yield DoneEvent(
                         task_id=task.task_id,
                         output=self._shape_output(response.content, task, binding),
@@ -1600,35 +1626,68 @@ class Executor:
                     # 여러 건은 user 턴 **하나**로. tool 결과 뒤에 user 턴이 오는 것은 프레임워크
                     # 대화 타입에서의 순서다 — provider 의 wire 역할 교대는 어댑터가 맞춘다
                     messages.append(UserTurn(parts=(*notice, *(_steer_part(s) for s in steers))))
-                    if steers:
-                        log.info(
-                            "steer applied",
-                            agent=self._agent,
-                            task_id=task.task_id,
-                            run_id=task.run_id,
-                            turn=turn,
-                            applied=len(steers),
-                            issuers=sorted({steer.by for steer in steers}),
-                            steer_ids=_steer_ids(steers),
-                        )
-                    # 반영 기록은 yield 보다 먼저 전부 — 소비자가 첫 이벤트 뒤에 떠나도
-                    # 같은 user 턴에 든 개입이 task_ended 로 떨어지지 않게
-                    for steer in steers:
-                        if steer.on_applied is not None:
-                            steer.on_applied(turn)
-                    for steer in steers:
-                        yield SteerEvent(
-                            task_id=task.task_id,
-                            text=steer.text,
-                            by=steer.by,
-                            turn=turn,
-                            steer_id=steer.steer_id,
-                        )
+                    for steer_event in self._apply_steers(task, turn, steers):
+                        yield steer_event
+                if not more:
+                    self._drop_at_turn_limit(task, turn, pending)
         except asyncio.CancelledError:
             self._cleanup()
             raise
 
         raise self._turn_ceiling(task, max_turns)
+
+    def _apply_steers(
+        self, task: TaskRequest, turn: int, steers: tuple[Steer, ...]
+    ) -> list[SteerEvent]:
+        """대화에 든 지시를 기록하고 낼 이벤트를 돌려준다 — 호출자가 그 뒤에 yield 한다.
+
+        반영 기록은 yield 보다 먼저 전부 — 소비자가 첫 이벤트 뒤에 떠나도 같은 user 턴에 든
+        개입이 task_ended 로 떨어지지 않게.
+        """
+        if not steers:
+            return []
+        log.info(
+            "steer applied",
+            agent=self._agent,
+            task_id=task.task_id,
+            run_id=task.run_id,
+            turn=turn,
+            applied=len(steers),
+            issuers=sorted({steer.by for steer in steers}),
+            steer_ids=_steer_ids(steers),
+        )
+        for steer in steers:
+            if steer.on_applied is not None:
+                steer.on_applied(turn)
+        return [
+            SteerEvent(
+                task_id=task.task_id,
+                text=steer.text,
+                by=steer.by,
+                turn=turn,
+                steer_id=steer.steer_id,
+            )
+            for steer in steers
+        ]
+
+    def _drop_at_turn_limit(self, task: TaskRequest, turn: int, pending: list[Steer]) -> None:
+        """다음 모델 호출이 없는 자리에 남은 지시를 ``turn_limit`` 로 접는다 — 버리되 남긴다."""
+        if not pending:
+            return
+        log.warning(
+            "steer dropped, turn limit reached",
+            agent=self._agent,
+            task_id=task.task_id,
+            run_id=task.run_id,
+            turn=turn,
+            dropped=len(pending),
+            issuers=sorted({steer.by for steer in pending}),
+            steer_ids=_steer_ids(pending),
+        )
+        for steer in pending:
+            if steer.on_dropped is not None:
+                steer.on_dropped(SteerDropReason.TURN_LIMIT)
+        pending.clear()
 
     def _max_turns(self, task: TaskRequest) -> int:
         """이번 태스크의 turn 상한.
@@ -1817,6 +1876,25 @@ def _steer_problem(text: str, by: str, *, waiting: int) -> SteerProblem | None:
 def _steer_ids(steers: Iterable[Steer]) -> list[str]:
     """로그에 싣는 steer id 목록 — id 없이 접수된 것은 뺀다."""
     return [steer.steer_id for steer in steers if steer.steer_id is not None]
+
+
+def _append_final_steers(
+    messages: list[Message], response: ModelResponse, steers: tuple[Steer, ...]
+) -> None:
+    """최종 응답 경계의 steer 를 대화에 붙인다 — assistant(최종 내용) → user(steer).
+
+    내용이 비거나 공백뿐인 최종 응답은 붙이지 않는다 — provider 가 거절할 수 있다 (anthropic 은
+    ``content: []`` 와 공백만 있는 text 블록을, openai-compat 은 ``content: None`` 을).
+    그 응답을 대화에서 지우므로
+    직전이 user 턴이면 그 parts 뒤에 합친다 — user 턴이 이어지지 않게.
+    """
+    parts = tuple(_steer_part(s) for s in steers)
+    if response.content.strip():
+        messages.append(AssistantTurn(response.content, response.tool_calls, raw=response.raw))
+    elif isinstance(messages[-1], UserTurn):
+        messages[-1] = UserTurn(parts=(*messages[-1].parts, *parts))
+        return
+    messages.append(UserTurn(parts=parts))
 
 
 def _steer_part(steer: Steer) -> str:

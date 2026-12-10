@@ -25,7 +25,7 @@ from aaestro.agentd.executor import (
     ToolTurn,
     UserTurn,
 )
-from aaestro.core.agent import TaskConfig, TaskKey, TaskStatus
+from aaestro.core.agent import SteerDropReason, TaskConfig, TaskKey, TaskStatus
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.events import (
     DoneEvent,
@@ -313,27 +313,163 @@ async def test_the_stream_consumer_cannot_steer_once_it_has_seen_done():
 # --- 반영되지 못한 steer ------------------------------------------------------
 
 
-async def test_a_steer_that_arrives_during_the_final_model_call_is_dropped_loudly():
-    """ "queued" 로 답한 지시가 흔적 없이 사라지면 운영자는 반영됐다고 믿는다."""
-    executor, model, _tools = make_executor([text("done")])
-    model.during[0] = steering(executor, "SECRET-STEER-BODY", by="alice")
+async def test_a_steer_during_the_final_model_call_gets_one_more_turn():
+    """최종 응답 직후도 턴 경계다 — 최종 내용을 assistant 턴으로 두고 한 번 더 돈다 (#935)."""
+    executor, model, _tools = make_executor([text("draft"), text("revised")])
+    applied: list[int] = []
+
+    async def hook() -> None:
+        await executor.steer(TASK_ID, "cite sources", by="alice", on_applied=applied.append)
+
+    model.during[0] = hook
+
+    result = await executor.execute(make_task())
+
+    assert len(model.requests) == 2
+    _system, messages, _tools = model.requests[1]
+    assert messages[-2:] == (AssistantTurn("draft", (), raw=None), steer_turn("cite sources"))
+    assert result.status is TaskStatus.COMPLETED
+    assert result.output == {"content": "revised"}
+    assert applied == [0]
+
+
+async def test_stream_after_a_final_turn_steer_ends_with_one_done_of_the_last_answer():
+    executor, model, _tools = make_executor([text("draft"), text("revised")])
+    model.during[0] = steering(executor, "cite sources", by="alice")
+
+    events = [event async for event in executor.stream(make_task())]
+
+    assert [type(event) for event in events] == [TokenEvent, SteerEvent, TokenEvent, DoneEvent]
+    assert (events[1].text, events[1].turn) == ("cite sources", 0)
+    assert events[-1].output == {"content": "revised"}
+
+
+def no_repeated_role(messages) -> bool:
+    roles = [type(m) for m in messages]
+    return all(a is not b for a, b in zip(roles, roles[1:], strict=False))
+
+
+@pytest.mark.parametrize("blank", ["", " \n"])
+async def test_an_empty_final_answer_after_the_opening_is_not_sent_back(blank):
+    """빈 · 공백뿐인 assistant 메시지는 provider 가 거절한다 — 지우고 지시를 opening 에 합친다."""
+    executor, model, _tools = make_executor([text(blank), text("done")])
+    model.during[0] = steering(executor, "try again")
+
+    result = await executor.execute(make_task())
+
+    _system, messages, _tools = model.requests[1]
+    assert [type(m) for m in messages] == [UserTurn]
+    assert messages[0].parts[-1] == f"{STEER_HEADER}\ntry again"
+    assert messages[0].parts[:-1] == model.requests[0][1][0].parts
+    assert result.output == {"content": "done"}
+
+
+@pytest.mark.parametrize("blank", ["", " \n"])
+async def test_an_empty_final_answer_after_tool_results_is_not_sent_back(blank):
+    executor, model, _tools = make_executor([calls("search"), text(blank), text("done")])
+    model.during[1] = steering(executor, "try again")
+
+    await executor.execute(make_task())
+
+    _system, messages, _tools = model.requests[2]
+    assert [type(m) for m in messages] == [UserTurn, AssistantTurn, ToolTurn, UserTurn]
+    assert no_repeated_role(messages)
+    assert messages[-1] == steer_turn("try again")
+
+
+async def test_an_empty_final_answer_without_a_steer_ends_as_before():
+    """병합 분기는 steer 가 있을 때만 — 없으면 대화를 건드리지 않고 그 응답으로 끝난다."""
+    executor, model, _tools = make_executor([calls("search"), text("")])
+
+    events = [event async for event in executor.stream(make_task())]
+
+    assert len(model.requests) == 2
+    first, second = (messages for _s, messages, _t in model.requests)
+    assert [type(m) for m in second] == [UserTurn, AssistantTurn, ToolTurn]
+    assert wire(second[:1]) == wire(first)  # opening 을 고쳐 쓰지 않았다
+    assert [type(event) for event in events] == [ToolCallEvent, ToolResultEvent, DoneEvent]
+    assert events[-1].output == {"content": ""}
+
+
+@pytest.mark.parametrize(
+    ("max_turns", "applied", "dropped"),
+    [
+        (20, [0, 1, 1], []),
+        # 두 번째 최종 응답이 마지막 회차다 — 그 경계의 지시는 turn 상한으로 접힌다
+        (2, [0], [SteerDropReason.TURN_LIMIT, SteerDropReason.TURN_LIMIT]),
+    ],
+)
+async def test_a_second_final_turn_steer_gets_another_turn_or_the_turn_limit(
+    max_turns, applied, dropped
+):
+    executor, model, _tools = make_executor([text("a"), text("b"), text("c")], max_turns=max_turns)
+    seen_applied: list[int] = []
+    seen_dropped: list[SteerDropReason] = []
+
+    def sending(*texts: str):
+        async def hook() -> None:
+            for body in texts:
+                await executor.steer(
+                    TASK_ID,
+                    body,
+                    by="alice",
+                    on_applied=seen_applied.append,
+                    on_dropped=seen_dropped.append,
+                )
+
+        return hook
+
+    model.during[0] = sending("x")
+    model.during[1] = sending("y", "z")
+
+    result = await executor.execute(make_task())
+
+    assert (seen_applied, seen_dropped) == (applied, dropped)
+    if max_turns == 2:
+        assert len(model.requests) == 2
+        assert result.output == {"content": "b"}
+        return
+    _system, messages, _tools = model.requests[2]
+    assert messages[-1] == steer_turn("y", "z")
+    assert no_repeated_role(messages)
+    assert result.output == {"content": "c"}
+
+
+async def test_a_final_turn_steer_at_the_turn_limit_is_dropped_turn_limit():
+    """상한 자리에서는 한 턴 더 돌지 않는다 — 모델 호출은 max_turns 를 넘지 않는다."""
+    executor, model, _tools = make_executor([text("done")], max_turns=1)
+    dropped: list[SteerDropReason] = []
+
+    async def hook() -> None:
+        await executor.steer(TASK_ID, "SECRET-STEER-BODY", by="alice", on_dropped=dropped.append)
+
+    model.during[0] = hook
 
     with structlog.testing.capture_logs() as logs:
         result = await executor.execute(make_task())
 
+    assert len(model.requests) == 1
     assert result.status is TaskStatus.COMPLETED
-    dropped = [entry for entry in logs if entry["event"].startswith("steer dropped")]
-    assert len(dropped) == 1
-    assert dropped[0]["log_level"] == "warning"
-    assert (dropped[0]["agent"], dropped[0]["task_id"]) == ("researcher", TASK_ID)
-    assert (dropped[0]["dropped"], dropped[0]["issuers"]) == (1, ["alice"])
-    assert dropped[0]["run_id"] == "run-0001"
+    assert result.output == {"content": "done"}
+    assert dropped == [SteerDropReason.TURN_LIMIT]
+    warned = [entry for entry in logs if entry["event"].startswith("steer dropped")]
+    assert [entry["event"] for entry in warned] == ["steer dropped, turn limit reached"]
+    assert warned[0]["log_level"] == "warning"
+    assert (warned[0]["agent"], warned[0]["task_id"]) == ("researcher", TASK_ID)
+    assert (warned[0]["dropped"], warned[0]["issuers"]) == (1, ["alice"])
+    assert (warned[0]["run_id"], warned[0]["turn"]) == ("run-0001", 0)
+    assert "SECRET-STEER-BODY" not in json.dumps(logs, default=str)
 
 
 async def test_a_steer_on_the_last_allowed_turn_is_not_reported_as_applied():
     """다음 모델 호출이 없는 회차에서 꺼내면 반영된 척하게 된다."""
     executor, _model, tools = make_executor([calls("search")], max_turns=1)
-    tools.during["search"] = steering(executor, "no next turn")
+    dropped: list[SteerDropReason] = []
+
+    async def hook() -> None:
+        await executor.steer(TASK_ID, "no next turn", by="alice", on_dropped=dropped.append)
+
+    tools.during["search"] = hook
 
     with structlog.testing.capture_logs() as logs:
         events = [event async for event in executor.stream(make_task())]
@@ -341,6 +477,7 @@ async def test_a_steer_on_the_last_allowed_turn_is_not_reported_as_applied():
     assert not any(isinstance(event, SteerEvent) for event in events)
     assert isinstance(events[-1], ErrorEvent) and events[-1].error.code == ErrorCode.LLM_005
     assert [entry["dropped"] for entry in logs if entry["event"].startswith("steer dropped")] == [1]
+    assert dropped == [SteerDropReason.TURN_LIMIT]
 
 
 async def test_steer_text_never_reaches_the_logs():
