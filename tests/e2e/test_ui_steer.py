@@ -95,6 +95,9 @@ def test_a_steer_sent_from_the_ui_is_shown_applied_with_its_turn(page):  # noqa:
         page.click("#run-form button[type=submit]")
 
         page.wait_for_selector("#tasks tbody tr:has-text('planner')")
+        page.wait_for_selector("#steer-task option:has-text('planner')", state="attached")
+        assert page.is_disabled("#steer-text")  # 운영자가 고르기 전에는 막혀 있다
+        page.select_option("#steer-task", index=1)
         assert page.is_enabled("#steer-text")
         assert page.locator("#steer-reason").inner_text() == ""
         page.fill("#steer-text", INSTRUCTION)
@@ -150,6 +153,8 @@ class FakePlane:
         self.steers: list[dict] = []
         self.accept = False  # True 면 POST 를 202 로 받고 레코드 조회에 self.record 를 답한다
         self.record: dict | None = None
+        self.hold_records = False  # True 면 레코드 조회에 답하지 않는다 — 느린 레플리카
+        self.held: list = []
 
     def handle(self, route):
         path = route.request.url.split(ORIGIN, 1)[1].split("?")[0]
@@ -166,6 +171,9 @@ class FakePlane:
             if self.accept:
                 return reply({"steer_id": "s1", "status": "queued"}, 202)
             return reply({"status": "unsupported"}, 501)
+        if path.endswith("/steers/s1") and self.hold_records:
+            self.held.append(route)
+            return None
         if path.endswith("/steers/s1"):
             return reply({"agent": "planner", "record": self.record, "unreachable": [0]})
         if path == "/v1/health":
@@ -247,7 +255,9 @@ def test_an_executor_that_answers_501_disables_the_input_with_its_reason(fake_pa
 def test_runs_with_the_same_task_id_are_told_apart(fake_page):
     """배포 · 레플리카 · peer 호출자 · ref 가 옵션과 표에 보여 같은 task_id 의 실행이 갈린다."""
     ui, _ = fake_page
-    labels = ui.eval_on_selector_all("#steer-task option", "os => os.map((o) => o.textContent)")
+    labels = ui.eval_on_selector_all(
+        "#steer-task option[value]:not([value=''])", "os => os.map((o) => o.textContent)"
+    )
 
     assert len(set(labels)) == len(labels) == 3
     assert any("peer ← writer" in label and "ref peer" in label for label in labels)
@@ -275,3 +285,53 @@ def test_an_unknown_record_shows_unknown_and_keeps_polling_until_applied(fake_pa
         " === 'applied (turn 3)'"
     )
     assert state.get_attribute("class") == "status-completed"
+
+
+def test_a_selected_task_that_disappears_clears_the_choice_and_keeps_the_draft(fake_page):
+    """고른 실행이 다음 갱신에서 사라지면 남은 실행으로 옮겨 가지 않고 선택을 비워 입력을 막는다."""
+    ui, plane = fake_page
+    assert ui.locator("#steer-task").input_value() == ""  # 처음에도 자동으로 고르지 않는다
+    assert ui.is_disabled("#steer-text")
+    assert ui.locator("#steer-reason").inner_text() == "개입 불가: 대상을 고르세요"
+
+    ui.select_option("#steer-task", "dep-1/planner/live")
+    ui.fill("#steer-text", "draft instruction")
+    plane.tasks = [t for t in plane.tasks if t["ref"] != "live"]  # 남은 peer 실행은 개입 가능하다
+
+    ui.wait_for_function("() => document.querySelector('#steer-text').disabled")
+    assert ui.locator("#steer-task").input_value() == ""
+    assert ui.is_disabled("#steer-form button[type=submit]")
+    assert "다시 고르세요" in ui.locator("#steer-reason").inner_text()
+    assert ui.locator("#steer-text").input_value() == "draft instruction"
+    shot(ui, "e-steer-selection-lost")
+
+    ui.select_option("#steer-task", "dep-1/planner/peer")
+    assert ui.is_enabled("#steer-text")
+    assert ui.locator("#steer-reason").inner_text() == ""
+    assert plane.steers == []
+
+
+def test_a_slow_record_lookup_does_not_stall_the_task_table(fake_page):
+    """레코드 조회가 답하지 않아도 태스크 표는 제 주기로 갱신된다."""
+    ui, plane = fake_page
+    plane.accept = True
+    plane.hold_records = True
+    ui.select_option("#steer-task", "dep-1/planner/live")
+    ui.fill("#steer-text", "go")
+    ui.click("#steer-form button[type=submit]")
+    for _ in range(50):  # 레코드 조회가 걸려 있는 상태를 만든다
+        if plane.held:
+            break
+        ui.wait_for_timeout(100)
+    assert plane.held
+
+    plane.tasks = [progress("live", turn=7)]
+    ui.wait_for_function(
+        "() => document.querySelector('#tasks tbody').textContent.includes('7 / 20')",
+        timeout=5000,
+    )
+    assert ui.locator("#tasks tbody tr").count() == 1
+    for (
+        route
+    ) in plane.held:  # 걸린 조회를 닫는다 — 컨텍스트를 닫을 때 취소 traceback 을 남기지 않게
+        route.abort()
