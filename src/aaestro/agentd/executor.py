@@ -36,7 +36,9 @@ from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
 from aaestro.core.agent import (
     DEFAULT_MAX_TURNS,
     DEFAULT_TOOL_TIMEOUT_S,
+    MAX_PENDING_STEERS,
     MAX_STEER_BY_CHARS,
+    MAX_STEER_CHARS,
     ModelUsage,
     SteerDropReason,
     SteerProblem,
@@ -44,8 +46,8 @@ from aaestro.core.agent import (
     TaskPhase,
     TaskRequest,
     TaskResult,
+    check_steer,
     is_delivered_value,
-    steer_issuer_problem,
 )
 from aaestro.core.decision import Band
 from aaestro.core.errors import (
@@ -124,15 +126,6 @@ REMEMBERED_RESULTS: Final = 1024
 재시도 창(05 NETWORK_RETRY: 최대 30s × 3)에 드는 태스크 수보다 넉넉하면 된다.
 """
 
-
-MAX_PENDING_STEERS: Final = 8
-"""한 태스크에 반영을 기다리는 steer 수의 상한 — 넘으면 ``VAL_002`` 로 거절한다.
-
-턴 경계마다 비워지므로 정상 사용에서는 한두 건이다. 상한이 없으면 모델 호출 한 번이 길게
-매달린 동안 대기열이 끝없이 자란다 (#315 와 같은 부류)."""
-
-MAX_STEER_CHARS: Final = 4000
-"""steer 한 건의 길이 상한 — 방향을 바꾸는 한마디이지 새 태스크 입력이 아니다."""
 
 GATE_BLOCK_LIMIT: Final = 2
 """한 태스크에서 같은 도구가 이만큼 막히면 이후 호출은 판정 없이 막는다 (02 Decision Hooks 3)."""
@@ -565,20 +558,7 @@ class Executor:
                 task_id=task_id,
             )
         pending = queue.pending
-        problem = _steer_problem(text, by, waiting=len(pending))
-        if problem is not None:
-            raise AaestroError(
-                category=ErrorCategory.VALIDATION,
-                code=ErrorCode.VAL_002,
-                message=str(problem),
-                agent=self._agent,
-                task_id=task_id,
-                details={
-                    "max_chars": MAX_STEER_CHARS,
-                    "max_by_chars": MAX_STEER_BY_CHARS,
-                    "max_pending": MAX_PENDING_STEERS,
-                },
-            )
+        check_steer(text, by, waiting=len(pending), agent=self._agent, task_id=task_id)
         pending.append(
             Steer(
                 text=text,
@@ -1853,24 +1833,6 @@ def _event_result(task: TaskRequest, event: DoneEvent | ErrorEvent) -> TaskResul
     return TaskResult(
         task_id=task.task_id, status=event.status, output=event.output, usage=event.usage
     )
-
-
-def _steer_problem(text: str, by: str, *, waiting: int) -> SteerProblem | None:
-    """steer 를 받을 수 없는 이유 — 받을 수 있으면 None.
-
-    사유는 닫힌 집합(``SteerProblem``)에서만 고른다: runtime 이 그 집합에 있는 문구만 운영자에게
-    옮기므로, 여기서 자유 문구를 지어내면 운영자는 뭉뚱그린 사유를 본다.
-    """
-    if not text.strip():
-        return SteerProblem.TEXT_EMPTY
-    if len(text) > MAX_STEER_CHARS:
-        return SteerProblem.TEXT_TOO_LONG
-    issuer = steer_issuer_problem(by)
-    if issuer is not None:
-        return issuer
-    if waiting >= MAX_PENDING_STEERS:
-        return SteerProblem.TOO_MANY_PENDING
-    return None
 
 
 def _steer_ids(steers: Iterable[Steer]) -> list[str]:
