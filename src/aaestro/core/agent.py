@@ -8,8 +8,8 @@ from __future__ import annotations
 
 import re
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, runtime_checkable
@@ -138,6 +138,59 @@ def steer_issuer_problem(by: object) -> SteerProblem | None:
     """
     problem = identifier_problem(by, max_chars=MAX_STEER_BY_CHARS, trimmed=False)
     return None if problem is None else _ISSUER_PROBLEMS[problem]
+
+
+MAX_PENDING_STEERS: Final = 8
+"""한 태스크에 반영을 기다리는 steer 수의 상한 — 넘으면 ``VAL_002`` 로 거절한다.
+
+턴 경계마다 비워지므로 정상 사용에서는 한두 건이다. 상한이 없으면 모델 호출 한 번이 길게
+매달린 동안 대기열이 끝없이 자란다 (#315 와 같은 부류)."""
+
+MAX_STEER_CHARS: Final = 4000
+"""steer 한 건의 길이 상한 — 방향을 바꾸는 한마디이지 새 태스크 입력이 아니다."""
+
+
+def steer_problem(text: str, by: str, *, waiting: int) -> SteerProblem | None:
+    """Why a steer cannot be taken, or None when it can.
+
+    steer 를 받을 수 없는 이유 — 받을 수 있으면 None. 기본 실행기와 커스텀 실행기 (``intervene``)
+    경로가 같은 규칙을 쓴다. 사유는 닫힌 집합(``SteerProblem``)에서만 고른다: runtime 이 그 집합에
+    있는 문구만 운영자에게 옮기므로, 여기서 자유 문구를 지어내면 운영자는 뭉뚱그린 사유를 본다.
+    """
+    if not text.strip():
+        return SteerProblem.TEXT_EMPTY
+    if len(text) > MAX_STEER_CHARS:
+        return SteerProblem.TEXT_TOO_LONG
+    issuer = steer_issuer_problem(by)
+    if issuer is not None:
+        return issuer
+    if waiting >= MAX_PENDING_STEERS:
+        return SteerProblem.TOO_MANY_PENDING
+    return None
+
+
+def check_steer(text: str, by: str, *, waiting: int, agent: str, task_id: str) -> None:
+    """Refuse a steer that breaks ``steer_problem`` with ``VAL_002``.
+
+    받을 수 없는 steer 를 ``VAL_002`` 로 거절한다 — 두 경로가 같은 message · details 를 낸다.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` with the ``SteerProblem`` text as the message.
+    """
+    problem = steer_problem(text, by, waiting=waiting)
+    if problem is not None:
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message=str(problem),
+            agent=agent,
+            task_id=task_id,
+            details={
+                "max_chars": MAX_STEER_CHARS,
+                "max_by_chars": MAX_STEER_BY_CHARS,
+                "max_pending": MAX_PENDING_STEERS,
+            },
+        )
 
 
 class TaskStatus(StrEnum):
@@ -463,6 +516,31 @@ class SteerDropReason(StrEnum):
     TURN_LIMIT = "turn_limit"
 
 
+@dataclass(frozen=True)
+class Intervention:
+    """An operator instruction handed to a custom executor's ``intervene`` hook.
+
+    커스텀 실행기의 ``intervene`` 훅이 받는 운영자 지시 한 건. agentd 가 본문 · ``by`` · 대기 수를
+    이미 검사했다. 실행기는 반영하면 ``applied(turn)``, 반영할 자리가 없으면 ``dropped(reason)``
+    으로 알린다 — 둘 다 멱등이고, 어느 쪽도 부르지 않은 채 그 키의 실행이 모두 끝나면 agentd 가
+    ``dropped(task_ended)`` 로 접는다. 본문은 로그에 싣지 않는다 (``repr`` 에도 없다).
+    """
+
+    text: str = field(repr=False)
+    by: str
+    steer_id: str | None = None
+    on_applied: Callable[[int], None] = field(default=lambda _turn: None, repr=False)
+    on_dropped: Callable[[SteerDropReason], None] = field(default=lambda _reason: None, repr=False)
+
+    def applied(self, turn: int) -> None:
+        """Report the 0-based turn the instruction entered — 반영한 회차를 알린다."""
+        self.on_applied(turn)
+
+    def dropped(self, reason: SteerDropReason) -> None:
+        """Report why it could not be applied — 반영하지 못한 이유를 알린다 (예: ``turn_limit``)."""
+        self.on_dropped(reason)
+
+
 class TaskProgress(BaseModel):
     """A running task as the agent sees it — what ``GET /v1/tasks`` lists.
 
@@ -704,3 +782,18 @@ class BaseAgent(ABC):
     @abstractmethod
     async def shutdown(self) -> None:
         """Graceful shutdown. 진행 중 태스크 drain 후 MCP/A2A 세션 정리."""
+
+    async def intervene(self, key: TaskKey, intervention: Intervention) -> None:
+        """Optional hook: take an operator instruction for the running task ``key``.
+
+        선택 훅 — 진행 중 태스크 ``key`` (호출자, ``task_id``) 에 운영자 지시를 받는다. 재정의하지
+        않으면 agentd 는 이 실행기를 개입 미지원으로 보고 steer 라우트에 501 ``unsupported`` 로
+        답한다 — 이 기본 구현은 불리지 않는다. 재정의하면 agentd 가 진행 여부 (``NF_001``) 와
+        본문 · 상한 (``VAL_002``) 을 먼저 보고 부른다. 접수이지 반영이 아니다: 반영 시점은
+        ``intervention.applied(turn)`` 으로 알린다. 훅이 던진 ``AaestroError`` 는 그대로 응답이
+        된다. 칸을 기다리는 (시작 전) 실행에는 부르지 않는다.
+
+        같은 키가 겹쳐 돌면 먼저 시작한 실행에 반영해야 한다 (02 Steering 6) — agentd 는 그 키의
+        모든 실행이 끝날 때까지 기록을 queued 로 둔다.
+        """
+        raise NotImplementedError
