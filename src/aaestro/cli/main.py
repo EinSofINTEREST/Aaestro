@@ -1226,6 +1226,88 @@ def cmd_agent_invoke(args: argparse.Namespace) -> int:
     return EXIT_OK if result.get("status") == "completed" else EXIT_FAILED
 
 
+def cmd_agent_tasks(args: argparse.Namespace) -> int:
+    """List the tasks running on deployed agents (all agents, or one).
+
+    진행 중 태스크를 레플리카 전부에 물어 보여 줍니다. 답하지 못한 레플리카는
+    ``unreachable`` · ``agentd_outdated`` 로 실립니다 — 빈 ``tasks`` 가 "없음" 이라는 뜻이 아닙니다.
+    """
+    if args.agent is None and args.deployment is not None:
+        # 전체 조회는 배포를 가르지 않는다 — 조용히 무시하면 좁혀졌다고 믿는다
+        build_parser().error("--deployment needs an agent")
+    try:
+        result = _control_client(args).agent_tasks(args.agent, deployment=args.deployment)
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    emit(result, as_json=args.json)
+    return EXIT_OK
+
+
+def cmd_agent_steer(args: argparse.Namespace) -> int:
+    """Queue an operator instruction for one running task of an agent.
+
+    에이전트의 진행 중 태스크 하나에 지시를 넣습니다 — **접수만 하고 돌아옵니다.**
+    태스크가 둘 이상이거나 일부 레플리카가 답하지 않으면 ``--task`` 로 지목해야 합니다.
+    """
+    try:
+        result = _control_client(args).steer_agent(
+            args.agent, args.text, task=args.task, by=args.by, deployment=args.deployment
+        )
+    except AaestroError as err:
+        if err.details.get("reason") in ("ambiguous", "replicas_unanswered"):
+            err.details["hint"] = "pick one task and resend with --task <ref>"
+        return _report_control_failure(err, as_json=args.json)
+
+    status_command = f"aaestro agent-steer-status {args.agent} {result.get('steer_id')}"
+    if args.deployment is not None:
+        # 안내대로 친 명령이 RT_010 으로 끝나지 않게
+        status_command += f" --deployment {args.deployment}"
+    emit(
+        {
+            **{
+                key: result.get(key)
+                for key in (
+                    "steer_id",
+                    "agent",
+                    "deployment_id",
+                    "replica",
+                    "ref",
+                    "task_id",
+                    "status",
+                )
+            },
+            "note": (
+                "queued for the next turn boundary; not applied if the task ends first — "
+                f"check with: {status_command}"
+            ),
+        },
+        as_json=args.json,
+    )
+    return EXIT_OK
+
+
+def cmd_agent_steer_status(args: argparse.Namespace) -> int:
+    """Show how a queued agent steer ended (queued, applied or dropped).
+
+    접수한 지시의 결말을 보여 줍니다. 일부 레플리카가 답하지 않아 모르면 ``record`` 가 null 입니다.
+    """
+    try:
+        result = _control_client(args).agent_steer_status(
+            args.agent, args.steer_id, deployment=args.deployment
+        )
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    if result.get("record") is None:
+        result = {
+            **result,
+            "note": "unknown: some replicas did not answer, so the record may exist on one of them",
+        }
+    emit(result, as_json=args.json)
+    return EXIT_OK
+
+
 def _build_summary(record: dict[str, Any]) -> dict[str, Any]:
     summary = {key: record.get(key) for key in ("agent", "version", "status", "image")}
     if record.get("status") == "failed":
@@ -1449,7 +1531,35 @@ def build_parser() -> argparse.ArgumentParser:
     )
     invoke.set_defaults(handler=cmd_agent_invoke)
 
-    for command in (push, bake, invoke):
+    tasks = subcommands.add_parser(
+        "agent-tasks", help="list the tasks running on deployed agents (all, or one agent)"
+    )
+    tasks.add_argument("agent", nargs="?", default=None, help="limit to this agent")
+    steer = subcommands.add_parser(
+        "agent-steer", help="queue an instruction for one running task of an agent"
+    )
+    steer.add_argument("agent")
+    steer.add_argument("text", help="the instruction")
+    steer.add_argument("--task", default=None, help="task ref from agent-tasks")
+    steer.add_argument("--by", default=None, help="who is steering (an audit hint, not identity)")
+    steer_status = subcommands.add_parser(
+        "agent-steer-status", help="show whether a queued agent steer was applied or dropped"
+    )
+    steer_status.add_argument("agent")
+    steer_status.add_argument("steer_id")
+    for command, handler in (
+        (tasks, cmd_agent_tasks),
+        (steer, cmd_agent_steer),
+        (steer_status, cmd_agent_steer_status),
+    ):
+        command.add_argument(
+            "--deployment",
+            default=None,
+            help="the deployment to ask — required when several deployments run the agent",
+        )
+        command.set_defaults(handler=handler)
+
+    for command in (push, bake, invoke, tasks, steer, steer_status):
         command.add_argument(
             "--control-url",
             default=None,
