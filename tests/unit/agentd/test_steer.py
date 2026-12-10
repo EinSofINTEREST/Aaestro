@@ -349,9 +349,10 @@ def no_repeated_role(messages) -> bool:
     return all(a is not b for a, b in zip(roles, roles[1:], strict=False))
 
 
-async def test_an_empty_final_answer_after_the_opening_is_not_sent_back():
-    """빈 assistant 메시지는 provider 가 거절한다 — 빈 응답을 지우고 지시를 opening 에 합친다."""
-    executor, model, _tools = make_executor([text(""), text("done")])
+@pytest.mark.parametrize("blank", ["", " \n"])
+async def test_an_empty_final_answer_after_the_opening_is_not_sent_back(blank):
+    """빈 · 공백뿐인 assistant 메시지는 provider 가 거절한다 — 지우고 지시를 opening 에 합친다."""
+    executor, model, _tools = make_executor([text(blank), text("done")])
     model.during[0] = steering(executor, "try again")
 
     result = await executor.execute(make_task())
@@ -363,8 +364,9 @@ async def test_an_empty_final_answer_after_the_opening_is_not_sent_back():
     assert result.output == {"content": "done"}
 
 
-async def test_an_empty_final_answer_after_tool_results_is_not_sent_back():
-    executor, model, _tools = make_executor([calls("search"), text(""), text("done")])
+@pytest.mark.parametrize("blank", ["", " \n"])
+async def test_an_empty_final_answer_after_tool_results_is_not_sent_back(blank):
+    executor, model, _tools = make_executor([calls("search"), text(blank), text("done")])
     model.during[1] = steering(executor, "try again")
 
     await executor.execute(make_task())

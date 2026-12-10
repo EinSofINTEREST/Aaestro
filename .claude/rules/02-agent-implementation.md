@@ -595,7 +595,7 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    최종 응답 (tool 호출 없음) 직후도 턴 경계다 (#935): 지시가 기다리고 turn 상한이 한 턴을 남기면
    `assistant(최종 내용) → user(steer)` 를 붙여 한 턴 더 돈다 — 출력 (`TaskResult.output`, 하나뿐인
    `DoneEvent`) 은 마지막 응답의 것이다. 대체된 최종 답의 글은 이미 `TokenEvent` 로 나갔으므로 스트림
-   소비자는 마지막 `done` 의 출력을 기준으로 삼는다. 글이 빈 최종 응답은 붙이지 않는다 — 빈 assistant
+   소비자는 마지막 `done` 의 출력을 기준으로 삼는다. 글이 비거나 공백뿐인 최종 응답은 붙이지 않는다 — 그런 assistant
    메시지를 provider 가 거절하므로 그 응답을 대화에서 지우고, 직전이 user 턴이면 그 parts 뒤에 합친다
    (이미 보낸 메시지를 고쳐 쓰지 않는다는 원칙의 유일한 예외 — 앞 parts 는 그대로 두고 뒤에 덧붙이기만 한다)
 2. **user 턴이다, system 이 아니다**: 운영자 지시지만 system 을 바꾸면 그 태스크의 프롬프트

@@ -1070,7 +1070,7 @@ instruction is waiting and the turn limit leaves another turn, the agent keeps t
 assistant turn, adds the instruction as a user turn and calls the model once more. The task's
 output — and the stream's single `done` event — is the answer of that last call, not the one it
 replaced. The replaced answer's text has already gone out as `token` events, so a stream
-consumer takes the final `done` output as the result. An answer with no text is not sent back
+consumer takes the final `done` output as the result. An answer with no text, or only whitespace, is not sent back
 to the model; the instruction simply follows the previous turn.
 
 **It may not take effect at all.** If the boundary it waits for has no next model call — the

@@ -1883,12 +1883,13 @@ def _append_final_steers(
 ) -> None:
     """최종 응답 경계의 steer 를 대화에 붙인다 — assistant(최종 내용) → user(steer).
 
-    내용이 빈 최종 응답은 붙이지 않는다 — 빈 assistant 메시지는 provider 가 거절할 수 있다
-    (anthropic ``content: []`` · openai-compat ``content: None``). 그 빈 응답을 대화에서 지우므로
+    내용이 비거나 공백뿐인 최종 응답은 붙이지 않는다 — provider 가 거절할 수 있다 (anthropic 은
+    ``content: []`` 와 공백만 있는 text 블록을, openai-compat 은 ``content: None`` 을).
+    그 응답을 대화에서 지우므로
     직전이 user 턴이면 그 parts 뒤에 합친다 — user 턴이 이어지지 않게.
     """
     parts = tuple(_steer_part(s) for s in steers)
-    if response.content:
+    if response.content.strip():
         messages.append(AssistantTurn(response.content, response.tool_calls, raw=response.raw))
     elif isinstance(messages[-1], UserTurn):
         messages[-1] = UserTurn(parts=(*messages[-1].parts, *parts))
