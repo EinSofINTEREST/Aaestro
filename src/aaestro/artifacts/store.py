@@ -15,7 +15,7 @@ import stat
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.modules.registry import inside
@@ -27,6 +27,15 @@ SCHEME = "artifact://"
 """참조 접두사 — 값이 참조임을 한눈에 드러낸다."""
 
 _REF_PATTERN = re.compile(r"^artifact://(?P<scope>[a-z0-9-]+)/(?P<key>[A-Za-z0-9._/-]+)$")
+
+MAX_KEY_SEGMENT_CHARS: Final = 255
+"""key 조각 길이 상한 — 파일 이름 한도 (NAME_MAX 255 바이트, key 는 ASCII 라 글자 = 바이트)."""
+MAX_KEY_CHARS: Final = 512
+"""key 길이 상한 — 지금 만드는 가장 긴 key (전달 원문 239자) 의 두 배 여유, PATH_MAX 와도 멀다."""
+MAX_SCOPE_CHARS: Final = 255
+"""스코프 길이 상한 — 스코프는 디렉토리 이름 하나다."""
+MAX_REF_CHARS: Final = len(SCHEME) + MAX_SCOPE_CHARS + 1 + MAX_KEY_CHARS
+"""참조 길이 상한 — 스코프와 key 의 상한을 합친 값이라 참조 전체 길이로 스코프도 묶인다."""
 
 TEMP_PREFIX = ".tmp-"
 """원자적 쓰기의 임시 파일 접두사 — 읽기에서도 key 로 받지 않는다."""
@@ -45,13 +54,19 @@ def storage_error(message: str, **details: Any) -> AaestroError:
     )
 
 
-def invalid_key(reason: str) -> AaestroError:
-    """받아들일 수 없는 key — 저장 전에 막는다. 받은 값은 싣지 않는다 (#412)."""
+def invalid_key(reason: str, *, limit: int | None = None) -> AaestroError:
+    """받아들일 수 없는 key — 저장 전에 막는다. 받은 값은 싣지 않는다 (#412).
+
+    길이 상한 위반은 ``limit`` 만 더 싣는다 — 실제 길이도 싣지 않는다.
+    """
+    details: dict[str, Any] = {"reason": reason}
+    if limit is not None:
+        details["limit"] = limit
     return AaestroError(
         category=ErrorCategory.VALIDATION,
         code=ErrorCode.VAL_002,
         message=f"invalid artifact key: {reason}",
-        details={"reason": reason},
+        details=details,
     )
 
 
@@ -89,6 +104,8 @@ def parse_ref(raw: str) -> ArtifactRef:
     Raises:
         AaestroError: VALIDATION/``VAL_002`` if the reference is malformed.
     """
+    if len(raw) > MAX_REF_CHARS:
+        raise invalid_key("reference is too long", limit=MAX_REF_CHARS)
     match = _REF_PATTERN.fullmatch(raw)
     if match is None:
         raise invalid_key("reference must be artifact://scope/key")
@@ -115,7 +132,11 @@ def validate_key(key: str, *, for_write: bool = False) -> str:
     """
     if not key:
         raise invalid_key("key must not be empty")
+    if len(key) > MAX_KEY_CHARS:
+        raise invalid_key("key is too long", limit=MAX_KEY_CHARS)
     segments = key.split("/")
+    if any(len(segment) > MAX_KEY_SEGMENT_CHARS for segment in segments):
+        raise invalid_key("key segment is too long", limit=MAX_KEY_SEGMENT_CHARS)
     if ".." in segments:
         # `../` 한 조각이면 루트 밖 어디든 쓸 수 있다
         raise invalid_key("key must not traverse upwards")
@@ -389,6 +410,10 @@ def digest_key(prefix: str, data: bytes) -> str:
 
 
 __all__ = [
+    "MAX_KEY_CHARS",
+    "MAX_KEY_SEGMENT_CHARS",
+    "MAX_REF_CHARS",
+    "MAX_SCOPE_CHARS",
     "SCHEME",
     "ArtifactRef",
     "FilesystemArtifactStore",

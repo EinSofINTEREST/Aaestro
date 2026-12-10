@@ -14,7 +14,7 @@ import json
 from typing import TYPE_CHECKING, Any, Final
 
 from aaestro.artifacts.scope import DELIVERED_SCOPE
-from aaestro.artifacts.store import parse_ref
+from aaestro.artifacts.store import MAX_REF_CHARS, parse_ref
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.skill import SkillSpec
 
@@ -28,9 +28,9 @@ ARTIFACT_READ_RESULT_MAX_CHARS: Final = 19_000
 """결과 전체의 직렬화 길이 상한 — agentd 의 tool 결과 상한 (``MAX_TOOL_RESULT_CHARS``, 20000) 보다
 작아야 잘리지 않고 ``next_offset`` 이 모델에 보인다. 계층 방향상 import 하지 못해 두 값의 관계는
 테스트가 단언한다."""
-ARTIFACT_READ_REF_MAX_CHARS: Final = 1024
-"""``ref`` 길이 상한 — 결과에 ``ref`` 가 그대로 실리므로, 길면 조각을 1자로 줄여도
-결과 상한을 넘는다."""
+ARTIFACT_READ_REF_MAX_CHARS: Final = MAX_REF_CHARS
+"""``ref`` 길이 상한 — 저장소가 받는 참조의 상한과 같다 (상수 하나). 결과에 ``ref`` 가
+그대로 실리므로 이보다 길면 결과 상한을 넘을 수 있다."""
 
 ARTIFACT_READ_SPEC: Final = SkillSpec(
     name=ARTIFACT_READ_TOOL,

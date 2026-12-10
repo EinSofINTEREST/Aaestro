@@ -714,6 +714,8 @@ the value is not echoed): the reference `artifact://<name>/<key>` carries only t
 resolved local → group → global, so equal names would read a group or global artifact from the local
 scope. The reference format is the contract between nodes and is not changed.
 
+An artifact key is at most 512 characters with each `/`-separated segment at most 255, and a reference at most 779; anything longer is `VAL_002` on put, get, delete and reference parsing (the value is not echoed — only the reason and the limit).
+
 Group and global are the exception to "no volume sharing between agents": membership is the access
 boundary, and a non-member never gets the group volume. The names cannot collide with a declared
 volume (`aaestro-<agent>.<name>`): group and global start with `aaestro.`, and a manifest cannot

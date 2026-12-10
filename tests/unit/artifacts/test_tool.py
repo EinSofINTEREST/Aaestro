@@ -11,7 +11,7 @@ import pytest
 
 from aaestro.agentd.executor import MAX_TOOL_RESULT_CHARS
 from aaestro.artifacts.scope import DELIVERED_SCOPE, ArtifactScope, ScopedArtifacts
-from aaestro.artifacts.store import FilesystemArtifactStore
+from aaestro.artifacts.store import MAX_KEY_CHARS, FilesystemArtifactStore
 from aaestro.artifacts.tool import (
     ARTIFACT_READ_CHUNK_CHARS,
     ARTIFACT_READ_REF_MAX_CHARS,
@@ -194,8 +194,17 @@ class RecordingStore:
 
 
 def ref_of_length(length: int) -> str:
+    """조각이 255 이하인 key 로 길이를 맞춘다 — 도달 가능한 최대는 key 512 에서 끝난다."""
     prefix = f"artifact://{DELIVERED_SCOPE}/"
-    return prefix + "k" * (length - len(prefix))
+    body = length - len(prefix)
+    segments = []
+    while body > 0:
+        take = min(body, 255)
+        if body - take == 1:
+            take -= 1  # 남은 1자는 구분자만 되고 조각이 못 된다
+        segments.append("k" * take)
+        body -= take + 1
+    return prefix + "/".join(segments)
 
 
 async def test_a_ref_over_the_limit_is_val_002_before_the_store():
@@ -212,7 +221,9 @@ async def test_a_ref_over_the_limit_is_val_002_before_the_store():
 
 
 async def test_a_ref_at_the_limit_with_an_escaped_original_stays_under_the_cap():
-    ref = ref_of_length(ARTIFACT_READ_REF_MAX_CHARS)
+    # 이 스코프로 도달 가능한 가장 긴 ref — key 상한 (512) 에 닿는 길이
+    ref = ref_of_length(len(f"artifact://{DELIVERED_SCOPE}/") + MAX_KEY_CHARS)
+    assert len(ref) <= ARTIFACT_READ_REF_MAX_CHARS
     store = RecordingStore(b'"' * 40_000)
 
     result = await run_artifact_read(store, {"ref": ref})

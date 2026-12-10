@@ -664,6 +664,8 @@ WARN `artifact scope not writable` (`agent`, `scope`) 을 남기고 health 를 `
 참조 `artifact://<이름>/<key>` 는 스코프의 **이름**만 싣고 local → group → global 순으로 맞추므로, 이름이
 같으면 group · global 산출물의 참조가 local 로 읽힌다. 참조 형식은 노드 간 전달 계약이라 바꾸지 않는다.
 
+artifact key 는 512자 이하이고 `/` 로 나뉜 조각은 각 255자 이하, 참조는 779자 이하다 — 넘으면 put · get · delete · 참조 해석 모두 `VAL_002` 다 (값은 싣지 않고 사유와 상한만 싣는다).
+
 group · global 은 "에이전트 간 볼륨 공유 금지" 의 예외다: 소속이 접근 경계이고 비멤버는 group 볼륨을
 받지 않는다. 이름은 선언 볼륨 (`aaestro-<agent>.<name>`) 과 겹칠 수 없다: group · global 은 `aaestro.` 로
 시작하고, 매니페스트는 `artifacts` 라는 볼륨을 선언할 수 없다 (`VAL_002` — local 볼륨 이름이다).

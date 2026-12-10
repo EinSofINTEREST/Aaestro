@@ -13,7 +13,14 @@ from pathlib import Path
 import pytest
 
 from aaestro.artifacts import FilesystemArtifactStore, parse_ref
-from aaestro.artifacts.store import ArtifactRef, digest_key, validate_key
+from aaestro.artifacts.store import (
+    MAX_KEY_CHARS,
+    MAX_KEY_SEGMENT_CHARS,
+    MAX_REF_CHARS,
+    ArtifactRef,
+    digest_key,
+    validate_key,
+)
 from aaestro.core.errors import AaestroError, ErrorCode
 
 
@@ -262,3 +269,92 @@ def test_a_refused_reference_is_not_echoed():
         parse_ref("artifact://scope/key\nMARKER")
 
     assert "MARKER" not in str(exc_info.value.payload())
+
+
+# --- 길이 상한 (#925) -----------------------------------------------------------
+
+
+def key_of_length(length: int) -> str:
+    """조각이 255 이하인 key 를 정확히 length 자로 만든다."""
+    parts, rest = [], length
+    while rest > 0:
+        take = min(rest, 255)
+        if rest - take == 1:
+            take -= 1  # 남은 1자는 구분자만 되고 조각이 못 된다 — 한 자 덜어 다음 조각에 준다
+        parts.append("k" * take)
+        rest -= take + 1
+    return "/".join(parts)
+
+
+@pytest.mark.parametrize("for_write", [True, False])
+def test_validate_key_at_the_length_limit_passes_and_one_over_is_val_002(for_write):
+    at_limit = key_of_length(MAX_KEY_CHARS)
+    assert len(at_limit) == MAX_KEY_CHARS
+    assert validate_key(at_limit, for_write=for_write) == at_limit
+
+    over = key_of_length(MAX_KEY_CHARS + 1)
+    with pytest.raises(AaestroError) as exc_info:
+        validate_key(over, for_write=for_write)
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.details == {"reason": "key is too long", "limit": MAX_KEY_CHARS}
+    assert over not in str(exc_info.value)
+    assert over not in str(exc_info.value.details)
+
+
+@pytest.mark.parametrize("for_write", [True, False])
+def test_validate_key_segment_at_255_passes_and_256_is_val_002(for_write):
+    assert validate_key("k" * 255, for_write=for_write)
+    with pytest.raises(AaestroError) as exc_info:
+        validate_key("k" * 256, for_write=for_write)
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.details == {
+        "reason": "key segment is too long",
+        "limit": MAX_KEY_SEGMENT_CHARS,
+    }
+
+
+def test_parse_ref_at_the_length_limit_passes_and_one_over_is_val_002():
+    scope = "s" * 255
+    key = key_of_length(MAX_KEY_CHARS)
+    raw = f"artifact://{scope}/{key}"
+    assert len(raw) == MAX_REF_CHARS
+    assert parse_ref(raw).key == key
+
+    with pytest.raises(AaestroError) as exc_info:
+        parse_ref(raw + "k")
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.details == {"reason": "reference is too long", "limit": MAX_REF_CHARS}
+    assert scope not in str(exc_info.value)
+
+
+async def test_a_key_at_the_limit_round_trips_through_the_filesystem(store):
+    key = key_of_length(MAX_KEY_CHARS)
+
+    ref = await store.put(key, b"data")
+
+    assert await store.get(ref) == b"data"
+    await store.delete(key)
+    assert store.stored_keys() == []
+
+
+async def test_over_limit_keys_are_val_002_without_touching_the_filesystem(store, tmp_path):
+    key = key_of_length(MAX_KEY_CHARS + 1)
+
+    with pytest.raises(AaestroError) as put_info:
+        await store.put(key, b"x")
+    with pytest.raises(AaestroError) as get_info:
+        await store.get(f"artifact://researcher/{key}")
+    with pytest.raises(AaestroError) as delete_info:
+        await store.delete(key)
+
+    for info in (put_info, get_info, delete_info):
+        assert info.value.code == ErrorCode.VAL_002
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_delivery_key_and_ref_fit_within_the_store_limits():
+    # core 는 artifacts 를 import 하지 못해 자기 상수를 따로 쥔다 — 관계는 여기서 지킨다
+    from aaestro.core.agent import _DELIVERED_KEY_MAX_CHARS, _DELIVERED_REF_PREFIX
+
+    assert _DELIVERED_KEY_MAX_CHARS <= MAX_KEY_CHARS
+    assert len(_DELIVERED_REF_PREFIX) + _DELIVERED_KEY_MAX_CHARS <= MAX_REF_CHARS
