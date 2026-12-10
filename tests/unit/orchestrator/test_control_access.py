@@ -383,7 +383,7 @@ async def test_an_agent_gets_a_ticket_and_the_callee_verifies_it_with_its_own_id
 async def test_the_callee_asks_whether_the_ticket_holder_is_in_a_run(api, registry):
     """레지스트리에 run 기록이 없으면 노드도 없다 — 거절이 아니라 ``node: false`` (#765)."""
     caller = registry.issue_identity("worker", "dep-1")
-    callee = registry.issue_identity("peer", "dep-2")
+    callee = registry.issue_identity("peer", "dep-1")
     issued = await api.post(
         "/v1/access/a2a/tickets", json={"callee": "peer"}, headers=bearer(caller)
     )

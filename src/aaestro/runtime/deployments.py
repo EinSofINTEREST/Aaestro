@@ -1787,6 +1787,8 @@ class DeploymentManager:
                                 agent=manifest.name,
                                 setting=ALLOW_TOKEN_MODE_ENV,
                             )
+                # 피호출자 배포 그래프로 충분하다 — 배포 간 직접 A2A 는 거절된다 (#933)
+                # 권한 에이전트는 연결 예산이 없다 (#933)
                 budgeted = sorted(
                     {
                         agent_of_node[c.caller]

@@ -2065,8 +2065,9 @@ the callee decides each call itself:
    identity. The ticket lives five minutes and is reused until thirty seconds before it expires.
 2. The caller sends the ticket in `x-aaestro-a2a-ticket`. Its identity never leaves for the callee.
 3. The callee's A2A server sends the ticket to the registry, authenticating with **its own**
-   identity. The registry refuses a ticket issued for another callee, an expired one, and one
-   whose caller identity was revoked; otherwise it decides `a2a` for (caller, callee).
+   identity. The registry refuses a ticket issued for another callee, a ticket whose caller
+   runs in another deployment than the callee (direct cross-deployment calls are refused, except
+   to a permission agent; #933), an expired one, and one whose caller identity was revoked; otherwise it decides `a2a` for (caller, callee).
 4. A denial — or no decision while the registry is unreachable and nothing is cached — is
    `A2A_004`, before the task reaches the agent. The callee caches decisions, follows the change
    feed with its own identity, and never keeps one past the ticket's expiry.
@@ -2161,7 +2162,8 @@ token reaches the route and is `403` (`ACC_001`). An unknown callee is `404`.
  "valid_until": 1789381500.0}
 ```
 
-A ticket that is not for this callee, expired, forged, or from a revoked caller is `200` with
+A ticket that is not for this callee, whose caller runs in another deployment than the callee
+(except for a permission agent; #933), expired, forged, or from a revoked caller is `200` with
 `"agent": null, "decision": "deny", "decided_by": "invalid-ticket"`. The bearer must be a live
 agent identity — otherwise the `401` of [Authentication](#authentication) before routing, or
 `403` (`ACC_001`) for the control plane token.
@@ -2222,6 +2224,7 @@ applies the budget of the `caller → callee` connection in the caller's graph a
   or expired record, another callee's record, an invented hash, a revoked caller, or no connection
   from the caller's graph is `403` (`ACC_001`). The A2A entry (registry mode) passes the verified
   ticket hash along; a task without a ticket fails with `ACC_001` instead of sending the original.
+  A permission agent called across deployments has no connection budget: its answer goes out as is (#933).
   The body limit is 4 MiB.
 - Delivery failure fails the task: the callee never sends the original instead. The task's
   remaining time is the deadline (`TO_001`).
