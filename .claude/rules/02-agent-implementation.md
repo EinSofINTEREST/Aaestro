@@ -691,7 +691,13 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      task ended before the next turn boundary` (`steer_ids`, id 없는 개입은 빈 목록). `steer queued` 는 훅을 부르기 전에
      남기고, 훅이 던지면 WARN `steer refused by executor` (`error_code`, `AaestroError` 가 아니면 `exception_type`) 가
      결말이다. 본문은 남기지 않는다
-   - control plane 라우트 (#937) 는 후속이다
+   - control plane 라우트 (#937) 는 구현됐다 — 운영자 토큰만 닿는다: `GET /v1/agents/{name}/tasks` · `GET /v1/tasks`
+     (진행 중 태스크 — 답하지 못한 레플리카는 `unreachable` · 옛 agentd 는 `agentd_outdated`, 전체 목록은 묻지 못한
+     쌍을 `skipped`), `POST /v1/agents/{name}/steer` (본문 `task` = `ref`, 생략하면 진행 중 태스크가 하나이고 모든
+     레플리카가 답했을 때만 — 아니면 `VAL_002` `ambiguous` · `replicas_unanswered`, 일괄 개입은 없다. 202 · steer 를
+     모르는 실행기는 501 `unsupported`), `GET /v1/agents/{name}/steers/{id}` (일부가 답하지 못해 못 찾으면 `record: null`).
+     `steer_id` 는 control plane 이 발급하고 저장하지 않는다 (레코드는 agentd). run steer 응답도 `steer_id` 를 싣는다.
+     CLI (#938) 와 Web UI (#939) 는 후속이다
 
 ### Decision Hooks — 루프 안의 결정 모델
 

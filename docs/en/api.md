@@ -18,7 +18,7 @@ It reads `configs/{AAESTRO_ENV}.yaml`. Which surfaces open depends on that file:
 |---|---|
 | Runs (read, drain) | always |
 | Catalog, authoring | always — `registry.roots` resolves against `AAESTRO_REPO_ROOT` |
-| Deployments, run submission, resume, steer, direct requests | `orchestrator.deployment_store` is set — otherwise the direct request routes are absent (`404`) |
+| Deployments, run submission, resume, steer, direct requests, agent task and steer routes | `orchestrator.deployment_store` is set — otherwise the direct request routes are absent (`404`) |
 | Build materials | `orchestrator.material_store` is set — otherwise the routes answer `400` (`CFG_001`) |
 | Image builds, and the deploy gate on custom agents | `orchestrator.material_store` **and** `orchestrator.build_store` are set — otherwise the image routes are absent (`404`) |
 | Access registry | `orchestrator.access_store` is set — otherwise the routes are absent (`404`) |
@@ -1056,8 +1056,12 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 
 ```json
 {"run_id": "run-a2bce8e90f40", "node": "researcher", "task_id": "…",
- "agent": "researcher", "status": "queued"}
+ "agent": "researcher", "steer_id": "…", "status": "queued"}
 ```
+
+`steer_id` is issued by the control plane (and not stored there). Follow what became of the
+instruction with `GET /v1/agents/{agent}/steers/{steer_id}`
+([below](#get-v1agentsnamesteersid)). The same `steer_id` is in the runtime's `steer forwarded to agent` log line, and in `run steer refused` when the control plane refuses the request after issuing the id (a request refused before that — malformed body, bad `by` or `node`, unknown run — has no `steer_id` in its line).
 
 **When it takes effect.** The agent adds the instruction at its next *turn boundary* — right
 after the tool results of the current turn, as a user turn
@@ -1109,7 +1113,8 @@ it fails with the store's error (`STOR_003`), because the control plane cannot t
 graph run (fail closed).
 
 What cannot be steered: only the LLM tool loop has turn boundaries, and a task an agent
-delegated to a peer over A2A is not addressable from here — steer the node that delegated.
+delegated to a peer over A2A is not addressable through a run — steer the node that delegated, or
+name the peer's task with [`POST /v1/agents/{name}/steer`](#post-v1agentsnamesteer).
 Refused instructions are logged by the control plane too (`run steer refused`), with who tried.
 The control plane checks `by` (with the agent's rule), `node`, and the run id of a direct task (with
 the identifier rule) before it logs or forwards anything. A malformed value is refused with `400`
@@ -1123,8 +1128,8 @@ on the task stream carries it.
 Below the control plane, the agent's own Control API (runtime token only — the same
 authentication, identifier checks and 4 MiB body limit as its other routes) has three routes
 for addressing a running task by reference and following what became of an instruction. The
-runtime asks every replica for them (below). The control plane routes that use them are a
-follow-up (#937).
+runtime asks every replica for them (below), and the control plane exposes them as the
+[agent task and steer routes](#agent-task-and-steer-routes) that follow this section.
 
 | Agent route | |
 |---|---|
@@ -1147,7 +1152,8 @@ named by `task_id` alone (its key is the caller and the `task_id`), so it is add
 an instruction sent by `ref` goes to that execution's queue and never to a Control task that
 happens to share the `task_id`. If the same key runs twice at once, the execution that started
 first keeps the queue, as for any steer. This is the one place a task an agent delegated
-to a peer can be addressed — from the control plane it still cannot.
+to a peer can be addressed; the control plane reaches it through `POST /v1/agents/{name}/steer`
+with `task` set to the `ref`.
 
 `SteerRecord` fields: `steer_id`, `task_id`, `ref`, `state` (`queued`, `applied` or
 `dropped`), `turn` (when applied — the turn the executor added it at), `reason` (when dropped:
@@ -1233,6 +1239,65 @@ the field and reason only). A path id must route as one segment — `.`, `..` an
 `/` are refused (`reason: not_a_segment`): HTTP clients fold dot segments and the agent decodes
 `%2F` before routing. Every Control API path id (`cancel`, `steer`, `tasks/{ref}/steer`,
 `steers/{id}`) and the steer id sent in a body (read back by path) are checked before sending.
+
+### Agent task and steer routes
+
+Four routes address a running task by **agent** instead of by run. They reach tasks a run steer
+cannot — direct tasks started elsewhere, and tasks an agent received from a peer over A2A. Only the
+operator token reaches them: an agent identity token, an A2A credential or a channel token is
+refused. They exist only when `orchestrator.deployment_store` is set, like the direct request
+routes (otherwise `404`). `?deployment=` follows the [direct request](#direct-requests) rule: an
+agent that several deployments run needs it (`409` `RT_010` without it), and a deployment that does
+not run the agent is `404` (`NF_001`). The per-task and per-record fields are the agent-side
+`TaskProgress` and `SteerRecord` above.
+
+| Route | |
+|---|---|
+| `GET /v1/agents/{name}/tasks?deployment=` | `{"agent", "tasks", "unreachable", "agentd_outdated"}`. Each task is a `TaskProgress` plus `deployment_id` and `replica`. `unreachable` lists replicas that did not answer, `agentd_outdated` those whose agentd does not know this route (`{deployment_id, replica, error_code}` each) — so "no tasks" and "could not ask" stay apart. |
+| `GET /v1/tasks` | Asks every deployed (deployment, agent) pair and merges the answers flat: `tasks`, `unreachable` and `agentd_outdated` entries each gain `agent`. A pair that could not be asked at all is in `skipped: [{agent, deployment_id, error_code}]`. An agent run by several deployments is asked once per deployment, not `409`. |
+| `POST /v1/agents/{name}/steer?deployment=` | Queues an instruction for one task. |
+| `GET /v1/agents/{name}/steers/{id}?deployment=` | What became of an instruction. |
+
+#### `POST /v1/agents/{name}/steer`
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"text": "Use the 2024 figures.", "by": "alice", "task": "<ref>"}' \
+  "http://127.0.0.1:8700/v1/agents/researcher/steer?deployment=<id>"
+```
+
+Body `{"text", "by"?, "task"?}` — `text` and `by` follow the run steer limits; `task` is the `ref`
+the agent issued (see `GET /v1/agents/{name}/tasks`). An unknown key is `400`. Without `task` the
+instruction goes to the only task in flight, and only if every replica answered; there is no way to
+steer all tasks at once.
+
+`202` — queued, **not applied**:
+
+```json
+{"steer_id": "…", "agent": "researcher", "deployment_id": "…", "replica": 0,
+ "ref": "…", "task_id": "…", "status": "queued"}
+```
+
+| Status | Code | When |
+|---|---|---|
+| `404` | `NF_001` | `task` was omitted and no task is running; `task` names no task on any replica; or the task is still waiting for a slot. |
+| `400` | `VAL_002` | The body is malformed or has an unknown key, or `text` / `by` / `task` break their limits. Also when `task` was omitted and the target is not unique: `details.reason` is `ambiguous` (several tasks) or `replicas_unanswered` (some replica did not answer — whatever number of tasks is visible). Both carry `details.tasks` (per task `ref`, `task_id`, `source`, `run_id`, `node_id`, `a2a_caller`, `deployment_id`, `replica` — never the instruction), and `details.unreachable` and `details.agentd_outdated` as counts. |
+| `409` | `RT_010` | Several deployments run the agent and `?deployment=` is missing. |
+| `501` | `{"status": "unsupported"}` | The task's executor does not steer. |
+
+The control plane issues `steer_id` and does not store it; the agent holds the record, and it is
+gone when the container restarts. Each request is logged: `agent steer queued` (INFO) or
+`agent steer refused` (WARN) with `agent`, `deployment_id`, `replica`, `ref`, `task_id`,
+`steer_id`, `steered_by` and `text_chars` — never the instruction text, and refused requests too
+(only the fields that passed validation).
+
+#### `GET /v1/agents/{name}/steers/{id}`
+
+`{"agent", "record", "deployment_id", "replica", "unreachable", "agentd_outdated"}`, where `record`
+is a `SteerRecord` (`queued`, `applied` or `dropped`). `404` (`NF_001`) only when every replica
+answered and none has it. If some replica did not answer and the record was not found, the answer is
+`200` with `record: null` — "unknown", not "absent" — and `unreachable` / `agentd_outdated` say who
+did not answer.
 
 ### `POST /v1/runs/{run_id}/cancel`
 
