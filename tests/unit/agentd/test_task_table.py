@@ -17,6 +17,7 @@ from aaestro.agentd.executor import MAX_PENDING_STEERS, Executor, LoopProgress, 
 from aaestro.agentd.server import MAX_STEER_RECORDS, AgentRuntime, create_app
 from aaestro.core.agent import DecisionAsk, TaskPhase, TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory
+from aaestro.core.events import SteerEvent
 from aaestro.core.markers import STEER_HEADER
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
@@ -527,3 +528,31 @@ async def test_legacy_steer_accepted_after_the_task_ended_is_dropped_task_ended(
     assert accepted.status_code == 200
     assert (record["state"], record["reason"], record["ref"]) == ("dropped", "task_ended", None)
     assert runtime._queued_steers == {}
+
+
+async def test_steer_records_at_one_boundary_are_all_applied_when_the_stream_consumer_leaves():
+    """같은 user 턴에 든 개입은 첫 SteerEvent 뒤 소비자가 떠나도 전부 applied 다."""
+    executor, _model, tools = make_executor()
+    runtime = AgentRuntime(agent="researcher", executor=executor)
+
+    async def both() -> None:
+        for steer_id in ("a-1", "a-2"):
+            await runtime.steer("task-0001", "narrow it", by="alice", steer_id=steer_id)
+
+    tools.hook = both
+
+    async def consume() -> None:
+        stream = executor.stream(make_task())
+        async for event in stream:
+            if isinstance(event, SteerEvent):
+                break
+        await stream.aclose()
+
+    # 추적표에 올려 둔다 — 소비자가 끝나면 정리 콜백이 남은 queued 를 task_ended 로 접는다
+    consumer = asyncio.create_task(consume())
+    runtime.track(make_task(), consumer)
+    await consumer
+    await asyncio.sleep(0)  # done 콜백이 도는 한 턴
+
+    records = [runtime.steer_record(i) for i in ("a-1", "a-2")]
+    assert [(r.state, r.turn) for r in records] == [("applied", 0), ("applied", 0)]

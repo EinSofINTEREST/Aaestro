@@ -1611,9 +1611,12 @@ class Executor:
                             issuers=sorted({steer.by for steer in steers}),
                             steer_ids=_steer_ids(steers),
                         )
+                    # 반영 기록은 yield 보다 먼저 전부 — 소비자가 첫 이벤트 뒤에 떠나도
+                    # 같은 user 턴에 든 개입이 task_ended 로 떨어지지 않게
                     for steer in steers:
                         if steer.on_applied is not None:
                             steer.on_applied(turn)
+                    for steer in steers:
                         yield SteerEvent(
                             task_id=task.task_id,
                             text=steer.text,
