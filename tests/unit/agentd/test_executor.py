@@ -13,6 +13,7 @@ import pytest
 
 from aaestro.agentd import executor as executor_module
 from aaestro.agentd.executor import (
+    MAX_TOOL_RESULT_CHARS,
     AssistantTurn,
     Executor,
     ExecutorConfig,
@@ -34,9 +35,9 @@ from aaestro.artifacts.tool import ARTIFACT_READ_SPEC, ARTIFACT_READ_TOOL
 from aaestro.core.agent import TaskConfig, TaskStatus
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory
 from aaestro.core.events import DoneEvent, ErrorEvent, ToolCallEvent, ToolResultEvent
-from aaestro.core.markers import defang
+from aaestro.core.markers import NOTICE_PREFIX, defang
 from aaestro.core.skill import SkillSpec
-from aaestro.modules.boundary import DELIVERY_NOTICE
+from aaestro.modules.boundary import DELIVERY_NOTICE, PEER_DELIVERY_NOTICE
 from aaestro.protocols.a2a.errors import task_rejected
 from aaestro.protocols.a2a.tool import ASK_PEER_SPEC
 from aaestro.protocols.mcp.errors import tool_failed
@@ -2030,12 +2031,89 @@ def advertised(model: FakeModel) -> list[str]:
     return [spec.name for spec in model.requests[0][2]]
 
 
-async def test_artifact_read_is_always_advertised_beside_ask_peer():
+async def test_artifact_read_is_not_advertised_beside_ask_peer_without_a_substitution():
+    """예산이 없으면 ask_peer 가 있어도 모델에 가는 tools 가 이전과 같다."""
     executor, model = delivery_executor((SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC))
+    plain, plain_model = delivery_executor((SEARCH, ASK_PEER_SPEC))
+
+    await executor.execute(make_task(input={"q": "plain"}))
+    await plain.execute(make_task(input={"q": "plain"}))
+
+    assert model.requests[0][2] == plain_model.requests[0][2] == (SEARCH, ASK_PEER_SPEC)
+
+
+def peer_turns(output):
+    """ask_peer 한 번 뒤 종료하는 모델 응답과, 그 결과를 돌려주는 tools."""
+    call = ToolCall(id="c0", name="ask_peer", arguments={"peer": "p", "request": "r"})
+    return (
+        [ModelResponse(tool_calls=(call,)), text("done")],
+        FakeTools().script("ask_peer", {"peer": "p", "output": output}),
+    )
+
+
+async def test_a_substituted_peer_response_opens_artifact_read_from_the_next_turn():
+    responses, tools = peer_turns({"doc": SUBSTITUTED, "q": "plain"})
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
+    )
 
     await executor.execute(make_task(input={"q": "plain"}))
 
-    assert ARTIFACT_READ_TOOL in advertised(model)
+    assert [s.name for s in model.requests[0][2]] == ["search", "ask_peer"]
+    assert [s.name for s in model.requests[1][2]] == ["search", "ask_peer", ARTIFACT_READ_TOOL]
+
+
+async def test_a_substituted_peer_response_adds_the_notice_outside_the_tool_result():
+    responses, tools = peer_turns({"doc": SUBSTITUTED, "t": TRUNCATED, "q": "plain"})
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
+    )
+
+    await executor.execute(make_task(input={"q": "plain"}))
+
+    *_, tool_turn, notice_turn = model.requests[1][1]
+    assert isinstance(tool_turn, ToolTurn)
+    assert isinstance(notice_turn, UserTurn)
+    assert notice_turn.parts == (PEER_DELIVERY_NOTICE.format(count=2),)
+    # 본문은 데이터 자리라 안내가 들어 있지 않다
+    assert NOTICE_PREFIX not in tool_turn.outcomes[0].content
+
+
+async def test_an_unsubstituted_peer_response_leaves_tools_and_messages_unchanged():
+    responses, tools = peer_turns({"doc": "plain", "n": {"nested": SUBSTITUTED}})
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
+    )
+    responses, tools = peer_turns({"doc": "plain", "n": {"nested": SUBSTITUTED}})
+    plain, plain_model = delivery_executor((SEARCH, ASK_PEER_SPEC), responses, tools=tools)
+
+    await executor.execute(make_task(input={"q": "plain"}))
+    await plain.execute(make_task(input={"q": "plain"}))
+
+    assert model.requests[1][2] == plain_model.requests[1][2]
+    assert model.requests[1][1] == plain_model.requests[1][1]
+
+
+async def test_the_peer_notice_and_a_steer_share_one_user_turn():
+    task = make_task(input={"q": "plain"})
+    responses, tools = peer_turns({"doc": SUBSTITUTED})
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
+    )
+    call = tools.call
+
+    async def steering_call(name, arguments, ctx):
+        await executor.steer(task.task_id, "look again", by="op")
+        return await call(name, arguments, ctx)
+
+    tools.call = steering_call
+
+    await executor.execute(task)
+
+    last = model.requests[1][1][-1]
+    assert isinstance(last, UserTurn)
+    assert last.parts[0] == PEER_DELIVERY_NOTICE.format(count=1)
+    assert len(last.parts) == 2
 
 
 async def test_artifact_read_is_advertised_when_the_input_carries_a_reference():
@@ -2159,3 +2237,48 @@ async def test_an_escaped_original_chunk_is_not_truncated():
     [outcome] = model.requests[1][1][2].outcomes
     body = json.loads(outcome.content)
     assert body["next_offset"] == len(body["content"]) > 0
+
+
+async def test_a_peer_response_cut_by_the_result_cap_still_counts_its_substitutions():
+    """응답 예산 안의 큰 값이 함께 오면 결과가 상한으로 잘려도 치환 판정은 원래 값으로 한다."""
+    big = "x" * (MAX_TOOL_RESULT_CHARS + 1)
+    responses, tools = peer_turns({"doc": SUBSTITUTED, "big": big})
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
+    )
+
+    await executor.execute(make_task(input={"q": "plain"}))
+
+    assert ARTIFACT_READ_TOOL in [s.name for s in model.requests[1][2]]
+    assert model.requests[1][1][-1].parts == (PEER_DELIVERY_NOTICE.format(count=1),)
+
+
+async def test_a_truncate_only_peer_response_notifies_but_does_not_open_artifact_read():
+    responses, tools = peer_turns({"t": TRUNCATED})
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC), responses, tools=tools
+    )
+
+    await executor.execute(make_task(input={"q": "plain"}))
+
+    assert ARTIFACT_READ_TOOL not in [s.name for s in model.requests[1][2]]
+    assert model.requests[1][1][-1].parts == (PEER_DELIVERY_NOTICE.format(count=1),)
+
+
+async def test_a_substitution_shaped_result_of_another_tool_is_not_a_peer_substitution():
+    executor, model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC, ARTIFACT_READ_SPEC),
+        [calls("search"), text("done")],
+        tools=FakeTools().script("search", {"output": {"doc": SUBSTITUTED}}),
+    )
+    plain, plain_model = delivery_executor(
+        (SEARCH, ASK_PEER_SPEC),
+        [calls("search"), text("done")],
+        tools=FakeTools().script("search", {"output": {"doc": SUBSTITUTED}}),
+    )
+
+    await executor.execute(make_task(input={"q": "plain"}))
+    await plain.execute(make_task(input={"q": "plain"}))
+
+    assert model.requests[1][2] == plain_model.requests[1][2]
+    assert model.requests[1][1] == plain_model.requests[1][1]
