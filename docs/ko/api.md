@@ -2262,7 +2262,7 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
 출력하고, `--deployment` 는 에이전트와 함께만 받는다. `agent-steer` 는 접수만 한다 — 영수증과 결말을 확인할
 `agent-steer-status` 명령을 출력한다. steer 를 모르는 실행기 (501) 와 모호한 대상 (`ambiguous` ·
 `replicas_unanswered`, 후보 `tasks` 포함) 은 0 이 아닌 코드로 끝나며 후자는 `--task <ref>` 로 다시 보내라는
-hint 를 함께 낸다. `agent-steer-status` 는 일부 레플리카가 답하지 않으면 `record: null` 과 안내를 출력한다.
+hint 를 함께 낸다. `agent-steer-status` 는 답한 레플리카 어디에도 기록이 없고 동시에 답하지 않은 레플리카가 있을 때만 `record: null` 과 안내를 출력한다 — 답한 레플리카 하나에 기록이 있으면 다른 레플리카가 답하지 않아도 그 레코드를 돌려준다.
 
 `aaestro validate` 를 표에서 뺀 것은 의도적이다 — 저장소를 직접 읽는 **로컬** 명령이고
 control plane 플래그를 받지 않는다. 저장하지 않은 초안을 검증하는 원격 대응이

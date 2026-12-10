@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import json
 
+import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
+from aaestro.cli.control import STEER_REQUEST_TIMEOUT_S
 from aaestro.cli.main import main
 from tests.unit.cli.test_control import serving
 
@@ -217,3 +219,59 @@ def test_ambiguous_deployment_prints_the_candidate_deployments(url, plane, capsy
     printed = json.loads(capsys.readouterr().out)
     assert printed["error_code"] == "RT_010"
     assert printed["deployments"] == ["dep-1", "dep-2"]
+
+
+def test_agent_steer_request_uses_the_long_steer_timeout(url, plane, monkeypatch):
+    plane.replies["/v1/agents/planner/steer"] = (202, QUEUED)
+    seen: list[float] = []
+    real = httpx.request
+
+    def spy(method, target, **kwargs):
+        seen.append(kwargs["timeout"])
+        return real(method, target, **kwargs)
+
+    monkeypatch.setattr(httpx, "request", spy)
+
+    assert main(["--json", "agent-steer", "planner", "go", "--control-url", url]) == 0
+    assert seen == [STEER_REQUEST_TIMEOUT_S]
+    assert STEER_REQUEST_TIMEOUT_S > 16
+
+
+def test_agent_steer_with_no_candidates_does_not_hint_task(url, plane, capsys):
+    plane.replies["/v1/agents/planner/steer"] = (
+        400,
+        {
+            "error": {
+                "category": "validation",
+                "code": "VAL_002",
+                "message": "cannot pick a task",
+                "details": {"reason": "replicas_unanswered", "tasks": []},
+            }
+        },
+    )
+
+    assert main(["--json", "agent-steer", "planner", "go", "--control-url", url]) == 1
+    hint = json.loads(capsys.readouterr().out)["hint"]
+    assert "--task" not in hint
+    assert "agent-tasks" in hint
+
+
+def test_agent_steer_status_command_keeps_the_control_url(url, plane, capsys):
+    plane.replies["/v1/agents/planner/steer"] = (202, QUEUED)
+
+    assert main(["--json", "agent-steer", "planner", "go", "--control-url", url]) == 0
+    assert f"--control-url {url}" in json.loads(capsys.readouterr().out)["note"]
+
+
+def test_agent_steer_status_command_uses_the_receipt_deployment(url, plane, capsys):
+    plane.replies["/v1/agents/planner/steer"] = (202, QUEUED)
+
+    assert main(["--json", "agent-steer", "planner", "go", "--control-url", url]) == 0
+    assert "--deployment dep-1" in json.loads(capsys.readouterr().out)["note"]
+
+
+def test_steer_timeout_covers_the_runtime_budget():
+    from aaestro.runtime.control import DEFAULT_STEER_TIMEOUT_S
+    from aaestro.runtime.tasks import REPLICA_QUERY_TIMEOUT_S
+
+    assert STEER_REQUEST_TIMEOUT_S >= 2 * REPLICA_QUERY_TIMEOUT_S + DEFAULT_STEER_TIMEOUT_S

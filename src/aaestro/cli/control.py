@@ -109,6 +109,11 @@ def _detail(response: httpx.Response) -> str:
     return "control plane request failed"
 
 
+# task 생략 시 서버: 레플리카 조회 2회 (runtime.tasks.REPLICA_QUERY_TIMEOUT_S 3초) + steer POST
+# (runtime.control.DEFAULT_STEER_TIMEOUT_S 10초) + 여유 5초 — runtime import 를 피해 숫자로 둔다
+STEER_REQUEST_TIMEOUT_S = 21.0
+
+
 class ControlClient:
     """Talks to the Control Plane over HTTP.
 
@@ -340,6 +345,7 @@ class ControlClient:
             f"/v1/agents/{agent}/steer" + _deployment_query(deployment),
             run_scoped=False,
             body=body,
+            timeout_s=STEER_REQUEST_TIMEOUT_S,
             server_details=True,
         )
         return result

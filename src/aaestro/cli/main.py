@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shlex
 import sys
 import time
 from pathlib import Path
@@ -1256,13 +1257,22 @@ def cmd_agent_steer(args: argparse.Namespace) -> int:
         )
     except AaestroError as err:
         if err.details.get("reason") in ("ambiguous", "replicas_unanswered"):
-            err.details["hint"] = "pick one task and resend with --task <ref>"
+            if err.details.get("tasks"):
+                err.details["hint"] = "pick one task and resend with --task <ref>"
+            else:
+                err.details["hint"] = (
+                    "no task candidates: replicas did not answer; "
+                    "rerun agent-tasks after they recover"
+                )
         return _report_control_failure(err, as_json=args.json)
 
     status_command = f"aaestro agent-steer-status {args.agent} {result.get('steer_id')}"
-    if args.deployment is not None:
-        # 안내대로 친 명령이 RT_010 으로 끝나지 않게
-        status_command += f" --deployment {args.deployment}"
+    # 안내대로 친 명령이 RT_010 으로 끝나지 않게 — 서버가 암묵적으로 고른 배포도 영수증으로 지목한다
+    deployment = result.get("deployment_id") or args.deployment
+    if deployment is not None:
+        status_command += f" --deployment {shlex.quote(str(deployment))}"
+    if getattr(args, "control_url", None):
+        status_command += f" --control-url {shlex.quote(args.control_url)}"
     emit(
         {
             **{
@@ -1302,7 +1312,10 @@ def cmd_agent_steer_status(args: argparse.Namespace) -> int:
     if result.get("record") is None:
         result = {
             **result,
-            "note": "unknown: some replicas did not answer, so the record may exist on one of them",
+            "note": (
+                "unknown: no answering replica has the record and some replicas did not answer, "
+                "so it may exist on one of them"
+            ),
         }
     emit(result, as_json=args.json)
     return EXIT_OK

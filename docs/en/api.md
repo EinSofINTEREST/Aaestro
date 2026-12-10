@@ -2493,7 +2493,7 @@ the answer) — to cancel, send the task with `stream`, which gives the id first
 the all-agents listing); `--deployment` needs an agent. `agent-steer` only queues — it prints the receipt and
 the `agent-steer-status` command to check the outcome; an unsupported executor (501) and an ambiguous target
 (`ambiguous` · `replicas_unanswered`, with the candidate `tasks`) exit non-zero, the latter with a hint to resend
-with `--task <ref>`. `agent-steer-status` prints `record: null` with a note when some replicas did not answer.
+with `--task <ref>`. `agent-steer-status` prints `record: null` with a note only when no answering replica has the record and some replicas did not answer; a record found on one answering replica is returned even if others did not answer.
 
 `aaestro validate` is deliberately absent from that table: it is a **local** command that
 reads the repository directly and takes no control-plane flags. `POST /v1/validate` is the
