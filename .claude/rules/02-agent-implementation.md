@@ -666,6 +666,14 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      커스텀 실행기가 쓴다
    - 로그: `steer queued` 에 `steer_id`, `steer applied` · `steer dropped, turn limit reached` · `steer dropped,
      task ended before the next turn boundary` 에 `steer_ids`. 본문은 여전히 남기지 않는다
+   - runtime fan-out (#936, `runtime/tasks.py` `ReplicaTasks`): 에이전트의 살아 있는 레플리카 전부에 동시에 묻고 (레플리카마다
+     `REPLICA_QUERY_TIMEOUT_S`, 3초) 목록을 합친다. 답하지 못한 곳은 `unreachable`, 코드 없는 404 (옛 agentd) 는
+     `agentd_outdated` 로 결과에 실리고 한 곳의 실패가 fan-out 조회를 실패시키지 않는다. steer 는 그 `ref` 를 가진 레플리카
+     하나에만 보낸다 (없으면 `NF_001`, POST 의 실패는 그대로 올린다). 경로에 실리는 id (와 본문으로 보내 경로로 다시 읽는
+     steer id) 는 한 segment 로 라우팅돼야 한다 — `/` 를 담거나 `.` · `..` 이면 보내기 전에 `VAL_002` (`reason: not_a_segment`). 레코드 조회는 답한 레플리카 어디에도 없고 일부가 답하지 않았으면 `record: null` (모름) 이다 — 답한
+     레플리카 하나에 있으면 다른 레플리카가 답하지 않아도 그 레코드다 —, 모두 답했는데 없을 때만
+     `NF_001` 이다. 레플리카가 낸 식별자가 규칙 (`core.identifiers`, 경로로 다시 보내는 `ref` · steer id 는 한
+     segment 도) 을 어기면 계약 밖 본문 (`RT_002`, 받은 값은 싣지 않는다) 으로 보고 `unreachable` 에 둔다. 배포 지목은 direct 와 같다 (`RT_010`)
    - **커스텀 실행기의 `intervene`** (#940): `BaseAgent.intervene(key, intervention)` 은 선택 훅이다. 두 개입
      라우트 (`/v1/steer/{task_id}` · `/v1/tasks/{ref}/steer`) 는 실행기에 `steer` 가 없고 이 훅을 재정의했으면
      (BaseAgent 를 상속하지 않은 실행기는 메서드가 있으면) 지시를 훅에 넘긴다 — `steer` 가 있으면 그 길이 이긴다.
@@ -683,7 +691,7 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      task ended before the next turn boundary` (`steer_ids`, id 없는 개입은 빈 목록). `steer queued` 는 훅을 부르기 전에
      남기고, 훅이 던지면 WARN `steer refused by executor` (`error_code`, `AaestroError` 가 아니면 `exception_type`) 가
      결말이다. 본문은 남기지 않는다
-   - control plane 라우트 (#937), runtime fan-out (#936) 는 후속이다
+   - control plane 라우트 (#937) 는 후속이다
 
 ### Decision Hooks — 루프 안의 결정 모델
 

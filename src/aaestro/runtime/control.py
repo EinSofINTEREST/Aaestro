@@ -11,13 +11,17 @@ from __future__ import annotations
 
 import json
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import httpx
+from pydantic import BaseModel, ConfigDict
 
 from aaestro.core.agent import (
     CONTROL_OVERHEAD_S,
     HealthStatus,
     SteerProblem,
+    SteerRecord,
+    TaskProgress,
     TaskRequest,
     TaskResult,
 )
@@ -30,6 +34,7 @@ from aaestro.core.errors import (
     require_encodable,
 )
 from aaestro.core.events import TaskEvent
+from aaestro.core.identifiers import identifier_problem
 from aaestro.resilience import retrying
 
 if TYPE_CHECKING:
@@ -78,6 +83,15 @@ _REFUSAL_STATUSES = frozenset().union(*(statuses for statuses, _ in CONTROL_REFU
 STEER_REFUSAL_DETAILS = ("max_chars", "max_by_chars", "max_pending")
 """거절 details 에서 남기는 키 — 상한 숫자뿐이다. 그 밖의 키는 버린다."""
 
+NO_ROUTE = "no_route"
+"""``details.kind`` of an ``NF_001`` raised for a 404 without a code — the agentd has no such route.
+
+코드 없는 404 는 "그 표면이 없다" (05 NF_001) — 이 경로를 모르는 옛 agentd 다. agentd 가 낸 typed
+``NF_001`` (대상이 없다) 과 가른다."""
+
+DUPLICATE_STEER_ID = "steer id is already recorded"
+"""같은 id 의 개입 기록이 이미 있다는 agentd 의 ``VAL_002`` 거절을 옮길 때의 고정 문구."""
+
 _SSE_DATA_PREFIX = "data:"
 
 BROKEN_RESULT = "agent returned a result outside the control api contract"
@@ -85,6 +99,14 @@ BROKEN_EVENT = "agent stream sent an event outside the control api contract"
 
 _MALFORMED = (ValueError, RecursionError)
 """깨진 본문이 내는 예외 — JSON · UTF-8 · pydantic 검증은 ValueError, 깊은 중첩은 RecursionError."""
+
+
+class _TaskList(BaseModel):
+    """``GET /v1/tasks`` 응답 — agentd ``TaskList`` 와 같은 모양 (agentd 를 import 하지 않는다)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    tasks: list[TaskProgress]
 
 
 def _event_adapter() -> TypeAdapter[TaskEvent]:
@@ -295,7 +317,10 @@ class ControlClient:
         진행 중 태스크를 취소합니다.
         """
         await self._request(
-            "POST", f"/v1/cancel/{task_id}", task_id=task_id, timeout_s=DEFAULT_CANCEL_TIMEOUT_S
+            "POST",
+            f"/v1/cancel/{_segment(task_id, field='task_id')}",
+            task_id=task_id,
+            timeout_s=DEFAULT_CANCEL_TIMEOUT_S,
         )
 
     async def steer(self, task_id: str, text: str, *, by: str) -> bool:
@@ -323,7 +348,7 @@ class ControlClient:
         """
         response = await self._send(
             "POST",
-            f"/v1/steer/{task_id}",
+            f"/v1/steer/{_segment(task_id, field='task_id')}",
             body={"text": text, "by": by},
             timeout_s=DEFAULT_STEER_TIMEOUT_S,
             task_id=task_id,
@@ -335,6 +360,93 @@ class ControlClient:
             raise refusal
         self._raise_for_status(response, task_id=task_id, restore_typed=False)
         return True
+
+    async def tasks(self) -> list[TaskProgress]:
+        """List the agent's running tasks.
+
+        에이전트의 진행 중 실행 목록 (``GET /v1/tasks``). 읽기라 재시도 경로를 탑니다.
+
+        Raises:
+            AaestroError: ``NF_001`` with ``details.kind == NO_ROUTE`` when the agentd predates the
+                route; ``RT_002`` for a body outside the contract; ``NET_*`` on transport failure.
+        """
+        payload = await self._retrying_read(
+            "GET", "/v1/tasks", timeout_s=DEFAULT_STEER_TIMEOUT_S, mark_no_route=True
+        )
+        try:
+            listed = _TaskList.model_validate(payload).tasks
+        except _MALFORMED as err:
+            raise_detached(self._malformed(err, task_id=None))
+        for item in listed:
+            self._require_identifiers(
+                {
+                    "ref": item.ref,
+                    "task_id": item.task_id,
+                    "run_id": item.run_id,
+                    "node_id": item.node_id,
+                    "graph": item.graph,
+                    "a2a_caller": item.a2a_caller,
+                },
+                path_fields=("ref",),
+            )
+        return listed
+
+    async def steer_task(self, ref: str, text: str, *, by: str, steer_id: str) -> bool:
+        """Queue an operator instruction for the run that ``ref`` points at.
+
+        ref 로 가리킨 실행의 다음 턴 경계에 지시를 대기시킵니다 — id 를 실어 결말을
+        ``steer_record`` 로 볼 수 있습니다. ``steer`` 와 같이 **재시도하지 않습니다**.
+
+        Returns:
+            ``False`` when the executor does not support steering (``501``).
+
+        Raises:
+            AaestroError: ``NF_001`` if no running task has this ref (``details.kind == NO_ROUTE``
+                when the agentd predates the route); ``VAL_002`` for a known over-limit refusal or
+                a duplicate id (``details``: ``field=id``, ``reason=duplicate``); else as ``steer``.
+        """
+        path = f"/v1/tasks/{_segment(ref, field='ref')}/steer"
+        # 본문의 id 는 steer_record 가 경로로 다시 읽는다 — 읽을 수 없는 id 는 기록되게 두지 않는다
+        _segment(steer_id, field="steer_id")
+        response = await self._send(
+            "POST",
+            path,
+            body={"text": text, "by": by, "id": steer_id},
+            timeout_s=DEFAULT_STEER_TIMEOUT_S,
+        )
+        if response.status_code == httpx.codes.NOT_IMPLEMENTED:
+            return False
+        refusal = _steer_refusal(response, agent=self._agent, task_id=None)
+        if refusal is not None:
+            raise refusal
+        self._raise_for_status(response, task_id=None, restore_typed=False, mark_no_route=True)
+        return True
+
+    async def steer_record(self, steer_id: str) -> SteerRecord:
+        """Read what became of an identified steer.
+
+        id 를 실어 보낸 개입의 결말 (queued · applied · dropped) 을 읽습니다.
+
+        Raises:
+            AaestroError: ``NF_001`` if the agent has no record for this id (``details.kind ==
+                NO_ROUTE`` when the agentd predates the route); ``RT_002`` for a body outside the
+                contract.
+        """
+        payload = await self._retrying_read(
+            "GET",
+            f"/v1/steers/{_segment(steer_id, field='steer_id')}",
+            timeout_s=DEFAULT_STEER_TIMEOUT_S,
+            mark_no_route=True,
+        )
+        try:
+            found = SteerRecord.model_validate(payload)
+        except _MALFORMED as err:
+            raise_detached(self._malformed(err, task_id=None))
+        self._require_identifiers(
+            {"steer_id": found.steer_id, "task_id": found.task_id, "ref": found.ref},
+            path_fields=("steer_id", "ref"),
+        )
+        return found
 
     async def reload(self) -> None:
         """Hot-reload promptset and skillset modules.
@@ -391,6 +503,7 @@ class ControlClient:
         timeout_s: float | None = None,
         task_id: str | None = None,
         authenticated: bool = True,
+        mark_no_route: bool = False,
     ) -> Any:
         """Control API 를 호출하고 2xx 본문을 JSON 으로 읽는다 — 깨진 본문은 RT_002."""
         response = await self._request(
@@ -400,6 +513,7 @@ class ControlClient:
             timeout_s=timeout_s,
             task_id=task_id,
             authenticated=authenticated,
+            mark_no_route=mark_no_route,
         )
         if not response.content:
             return {}
@@ -417,6 +531,7 @@ class ControlClient:
         timeout_s: float | None = None,
         task_id: str | None = None,
         authenticated: bool = True,
+        mark_no_route: bool = False,
     ) -> httpx.Response:
         """Control API 를 호출하고 비 2xx 만 구조화 에러로 바꾼다 — 본문은 해석하지 않는다."""
         response = await self._send(
@@ -427,7 +542,7 @@ class ControlClient:
             task_id=task_id,
             authenticated=authenticated,
         )
-        self._raise_for_status(response, task_id=task_id)
+        self._raise_for_status(response, task_id=task_id, mark_no_route=mark_no_route)
         return response
 
     async def _send(
@@ -497,12 +612,15 @@ class ControlClient:
         task_id: str | None,
         restore_typed: bool = True,
         body: bytes | None = None,
+        mark_no_route: bool = False,
     ) -> None:
         """비 2xx 응답을 구조화 에러로 변환한다.
 
         ``restore_typed`` 가 꺼지면 agentd 의 typed 4xx 코드를 복원하지 않는다 — steer 는 알려진
         거절을 먼저 가려내므로 (#448) 나머지 ``VAL_00x`` 가 운영자 입력 오류로 읽히면 안 된다.
         ``body`` 는 아직 읽히지 않은 스트림 응답이 미리 읽어 넘긴 본문이다.
+        ``mark_no_route`` 는 #936 라우트만 켠다 — 코드 없는 404 를 ``details.kind`` 로 표시하고,
+        기존 라우트의 404 details (운영자 응답에 그대로 오른다) 는 바꾸지 않는다.
         """
         if response.is_success:
             return
@@ -524,6 +642,9 @@ class ControlClient:
                 message=f"control endpoint not found: {response.request.url.path}",
                 agent=self._agent,
                 task_id=task_id,
+                details={"kind": NO_ROUTE}
+                if mark_no_route and _is_codeless(response, body)
+                else {},
             )
         if status in (401, 403):
             raise AaestroError(
@@ -551,6 +672,7 @@ class ControlClient:
         *,
         task_id: str | None,
         message: str = BROKEN_RESULT,
+        field: str | None = None,
     ) -> AaestroError:
         """해석할 수 없는 응답 본문 · 스트림 프레임 — 예외 종류 이름만 싣고 값은 싣지 않는다."""
         return AaestroError(
@@ -559,8 +681,21 @@ class ControlClient:
             message=message,
             agent=self._agent,
             task_id=task_id,
-            details={} if err is None else {"cause": type(err).__name__},
+            details=({} if err is None else {"cause": type(err).__name__})
+            | ({} if field is None else {"field": field}),
         )
+
+    def _require_identifiers(
+        self, values: dict[str, str | None], *, path_fields: tuple[str, ...]
+    ) -> None:
+        """레플리카가 낸 식별자를 거른다 — 컨테이너는 신뢰 경계 밖이다. 어긋나면 값 없이 RT_002."""
+        for name, value in values.items():
+            if value is None:
+                continue
+            if identifier_problem(value) is not None or (
+                name in path_fields and not is_path_segment(value)
+            ):
+                raise self._malformed(None, task_id=None, field=name)
 
     def _timeout_error(self, err: Exception, *, task_id: str | None) -> AaestroError:
         """Timeout 을 구조화 에러로 변환한다."""
@@ -585,7 +720,9 @@ class ControlClient:
         )
 
 
-def _steer_refusal(response: httpx.Response, *, agent: str, task_id: str) -> AaestroError | None:
+def _steer_refusal(
+    response: httpx.Response, *, agent: str, task_id: str | None
+) -> AaestroError | None:
     """에이전트의 steer 거절 중 알려진 둘(``STEER_REFUSALS``)만 정제해 돌려준다 — 아니면 None.
 
     본문을 그대로 복원하지 않는다: 에이전트가 임의의 코드·카테고리·``retryable``·details 를
@@ -608,10 +745,21 @@ def _steer_refusal(response: httpx.Response, *, agent: str, task_id: str) -> Aae
         return None
 
     message, details = body.get("message"), body.get("details")
+    known = details if isinstance(details, dict) else {}
+    duplicate = known.get("field") == "id" and known.get("reason") == "duplicate"
+    if code == ErrorCode.VAL_002 and duplicate:
+        # 받은 값을 옮기지 않는다 — 같은 뜻의 runtime 상수로 다시 쓴다
+        return AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=code,
+            message=DUPLICATE_STEER_ID,
+            agent=agent,
+            task_id=task_id,
+            details={"field": "id", "reason": "duplicate"},
+        )
     # 본문 형식 검증 실패도 400+VAL_002 로 온다 — 닫힌 사유 집합의 문구일 때만 "상한 초과" 로 읽는다
     if code == ErrorCode.VAL_002 and not _is_steer_problem(message):
         return None
-    known = details if isinstance(details, dict) else {}
     return AaestroError(
         category=expected[1],
         code=code,
@@ -663,6 +811,48 @@ def _control_refusal(response: httpx.Response, body: bytes | None = None) -> tup
     if refusal is None or response.status_code not in refusal[0]:
         return None
     return code, refusal[1]
+
+
+NOT_A_SEGMENT = "not_a_segment"
+"""경로 식별자 거절 사유 — 한 경로 segment 로 라우팅될 수 없는 값 (``/`` 포함 · ``.`` · ``..``)."""
+
+
+def is_path_segment(value: str) -> bool:
+    """Whether ``value`` routes as one path segment of the Control API.
+
+    한 경로 segment 로 라우팅될 수 있는가. ``.`` · ``..`` 는 httpx 가 접고, ``/`` 는 인코딩해도
+    서버가 디코드한 뒤 라우팅해 다른 경로가 된다. runtime 이 Control API 의 유일한 호출자라
+    보내기 전에 여기서 거른다 — 본문으로 보낸 뒤 경로로 다시 읽는 id 도 같다.
+    """
+    return value not in (".", "..") and "/" not in value
+
+
+def _segment(value: str, *, field: str) -> str:
+    """경로 segment 하나로 인코딩한다 — 라우팅될 수 없는 값은 VAL_002 (값은 싣지 않는다)."""
+    if not is_path_segment(value):
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="path identifier is not a single segment",
+            details={"field": field, "reason": NOT_A_SEGMENT},
+        )
+    return quote(value, safe="")
+
+
+def _is_codeless(response: httpx.Response, body: bytes | None = None) -> bool:
+    """본문에 문자열 ``code`` 가 없는 응답인가 — 404 면 라우트가 없는 것이다 (``NO_ROUTE``).
+
+    읽히지 않은 스트림 응답 (``stream`` 의 404) 은 건드리지 않고 False 다.
+    """
+    try:
+        raw = response.content if body is None else body
+    except httpx.ResponseNotRead:
+        return False
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, RecursionError):
+        return True
+    return not (isinstance(parsed, dict) and isinstance(parsed.get("code"), str))
 
 
 def _is_steer_problem(claimed: object) -> bool:

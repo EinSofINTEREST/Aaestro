@@ -1123,7 +1123,8 @@ on the task stream carries it.
 Below the control plane, the agent's own Control API (runtime token only — the same
 authentication, identifier checks and 4 MiB body limit as its other routes) has three routes
 for addressing a running task by reference and following what became of an instruction. The
-control plane routes that use them are a follow-up (#937), as is the runtime fan-out (#936).
+runtime asks every replica for them (below). The control plane routes that use them are a
+follow-up (#937).
 
 | Agent route | |
 |---|---|
@@ -1196,6 +1197,42 @@ trail (the logs are: `steer queued` carries `steer_id`; `steer applied`,
 `steer dropped, turn limit reached` and `steer dropped, task ended before the next turn
 boundary` carry `steer_ids`). A `steer` event on
 a task stream now carries the `steer_id` of the instruction it reports.
+
+The runtime (`runtime/tasks.py` `ReplicaTasks`, #936) asks every live replica of an agent at once,
+with a short per-replica limit (`REPLICA_QUERY_TIMEOUT_S`, 3 seconds). It picks the deployment the
+same way direct requests do: with several deployments and none named it is `RT_010`
+(`details.deployments`), an agent with no live replica (or none in the named deployment) is
+`NF_001`, and replicas left `Stopped` after a failed removal are not asked — an agent with only
+`Stopped` replicas left is `NF_001` too. One replica's failure does not fail the fan-out query —
+the steer post that follows it does propagate its failure (a `500` is `RT_002`):
+
+- **List** returns `tasks` (each `TaskProgress` plus `deployment_id` and `replica`), `unreachable`
+  and `agentd_outdated` (each `{deployment_id, replica, error_code}` — the code only, no value).
+  A body whose identifiers break the identifier rules (or, for a `ref` / steer id the runtime sends
+  back in a path, do not route as one segment) is an unparseable body (`RT_002`, field name only).
+  No answer in time, a transport failure, an unparseable body or any other refusal (`401`,
+  `403`, `5xx`, an unexpected error) is `unreachable`; a codeless `404` (an agentd older than
+  these routes) is `agentd_outdated` — so is a `404` whose body exceeds the refusal body limit
+  (`CONTROL_REFUSAL_BODY_MAX_BYTES`), since it is not read.
+- **Steer** finds the replica whose list has the `ref` and posts only to it — no retry. It returns
+  `task_id`, `deployment_id`, `replica` and `supported` (`false` for an executor without steer,
+  `501`). No replica that answered has the `ref`: `NF_001` with the counts of unreachable and
+  outdated replicas in `details`. A duplicate id stays a distinct `VAL_002`
+  (`details` `{field: id, reason: duplicate}`, fixed wording). The log line `steer forwarded to
+  agent` carries `agent`, `task_id`, `deployment_id`, `replica`, `steer_id`, `steered_by`,
+  `text_chars` and `supported` — never the text. `by` is checked with the control plane's issuer
+  rule before the post (`VAL_002`, `details` `{field: by, reason}`), and an agent-reported `task_id`
+  that fails the identifier rules is left out of the log and returned as `null`.
+- **Record** returns the first record found with its `deployment_id` and `replica`. When it is
+  missing on the replicas that answered but some did not, `record` is `null` with the
+  `unreachable` / `agentd_outdated` lists — unknown, not absent. Only when every replica answered
+  and none has it is it `NF_001`.
+
+`ref` and steer id are checked with the identifier rules before any replica is asked (`VAL_002`,
+the field and reason only). A path id must route as one segment — `.`, `..` and any value with
+`/` are refused (`reason: not_a_segment`): HTTP clients fold dot segments and the agent decodes
+`%2F` before routing. Every Control API path id (`cancel`, `steer`, `tasks/{ref}/steer`,
+`steers/{id}`) and the steer id sent in a body (read back by path) are checked before sending.
 
 ### `POST /v1/runs/{run_id}/cancel`
 
