@@ -15,6 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
+from aaestro.artifacts.tool import ARTIFACT_READ_TOOL, run_artifact_read
 from aaestro.core.agent import TaskMemory
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.tools import is_mcp_tool
@@ -97,6 +98,10 @@ class AgentToolRegistry:
             if self.peers is None:
                 raise unknown_tool(name, self.agent)
             return await run_ask_peer(self.peers, ctx, dict(arguments))
+
+        if name == ARTIFACT_READ_TOOL:
+            # 원문 저장소가 없어도 등록된다 — 거절은 run_artifact_read 가 한다 (ART_001)
+            return await run_artifact_read(ctx.artifacts, dict(arguments))
 
         if is_mcp_tool(name):
             if self.mcp is None:

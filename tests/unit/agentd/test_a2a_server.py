@@ -17,6 +17,7 @@ import pytest
 import yaml
 
 from aaestro.agentd.a2a_server import (
+    BUDGETED_ENV,
     EDGES_ENV,
     MAX_DEPTH_ENV,
     PORT_ENV,
@@ -137,6 +138,65 @@ def test_registry_mode_serves_without_a_shared_secret_and_verifies_with_the_regi
 
 def test_token_mode_has_no_registry_verifier(injected):
     assert build_a2a_app(manifest("researcher"), invoke).state.guard.verifier is None
+
+
+def _executor_kwargs(monkeypatch) -> list[dict]:
+    """조립이 실행기에 넘긴 인자를 본다 — 앱은 실행기를 드러내지 않는다."""
+    from aaestro.protocols.a2a import server
+
+    seen: list[dict] = []
+
+    class Spy(server.GuardedExecutor):
+        def __init__(self, guard, invoke, **kwargs):
+            seen.append(kwargs)
+            super().__init__(guard, invoke, **kwargs)
+
+    monkeypatch.setattr(server, "GuardedExecutor", Spy)
+    return seen
+
+
+def test_registry_mode_hands_budgeted_callers_to_the_control_plane(registry_mode, monkeypatch):
+    """표식 env 가 실행기의 전달 콜백과 호출자 집합이 된다 (#372)."""
+    from aaestro.agentd.delivery import ResponseDelivery
+
+    seen = _executor_kwargs(monkeypatch)
+    monkeypatch.setenv(BUDGETED_ENV, "researcher, writer,")
+
+    build_a2a_app(manifest("planner"), invoke)
+
+    (kwargs,) = seen
+    assert kwargs["budgeted"] == frozenset({"researcher", "writer"})
+    deliver = kwargs["deliver"]
+    assert isinstance(deliver, ResponseDelivery)
+    assert (deliver.base_url, deliver.credential) == (
+        "http://control-plane:8700",
+        "researcher-identity",
+    )
+
+
+def test_without_the_marker_nothing_is_delivered(registry_mode, monkeypatch):
+    seen = _executor_kwargs(monkeypatch)
+    monkeypatch.delenv(BUDGETED_ENV, raising=False)
+
+    build_a2a_app(manifest("planner"), invoke)
+
+    assert seen == [{"deliver": None, "budgeted": frozenset()}]
+
+
+def test_token_mode_never_delivers_even_with_the_marker(injected, monkeypatch):
+    """토큰 모드의 호출자는 확인된 이름이 아니다 — 표식이 있어도 콜백을 만들지 않는다."""
+    seen = _executor_kwargs(monkeypatch)
+    monkeypatch.setenv(BUDGETED_ENV, "researcher")
+
+    build_a2a_app(manifest("planner"), invoke)
+
+    assert seen == [{"deliver": None, "budgeted": frozenset()}]
+
+
+def test_the_marker_env_name_matches_the_runtime():
+    from aaestro.runtime.deployments import A2A_BUDGETED_ENV
+
+    assert BUDGETED_ENV == A2A_BUDGETED_ENV
 
 
 def test_registry_mode_calls_peers_with_tickets(registry_mode, monkeypatch):

@@ -93,6 +93,40 @@ def test_the_store_is_built_when_a_root_is_injected(tmp_path, monkeypatch):
     assert built.stores[ArtifactScope.LOCAL].scope == "test-agent"
 
 
+async def test_the_built_store_reads_delivered_originals(tmp_path, monkeypatch):
+    """전달 예산의 원문은 `ROOT/delivered` 마운트 아래에 있다 (#372)."""
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
+    from aaestro.artifacts.scope import DELIVERED_SCOPE
+    from tests.fixtures.builders import make_manifest
+
+    original = tmp_path / "delivered" / DELIVERED_SCOPE / "k"
+    original.parent.mkdir(parents=True)
+    original.write_bytes(b"full")
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+
+    built = _artifact_store(make_manifest())
+
+    assert await built.get(f"artifact://{DELIVERED_SCOPE}/k") == b"full"
+
+
+def test_a_missing_delivered_mount_does_not_degrade_health(tmp_path, monkeypatch):
+    """원문 마운트가 없는 배포 (옛 runtime · 치환 없는 그래프) 가 degraded 로 보이면 안 된다."""
+    from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
+    from aaestro.agentd.health import agent_health
+    from aaestro.core.agent import HealthState
+    from tests.fixtures.builders import make_manifest
+
+    monkeypatch.setenv(ARTIFACT_ROOT_ENV, str(tmp_path))
+
+    built = _artifact_store(make_manifest())
+
+    assert built.unwritable == ()
+    assert not (tmp_path / "delivered").exists()
+    health = agent_health(executor_with(built, RecordingTools()))
+    assert "artifacts" not in health.components
+    assert HealthState.DEGRADED not in {c.state for c in health.components.values()}
+
+
 def test_no_store_without_an_injected_root(monkeypatch):
     from aaestro.agentd.__main__ import ARTIFACT_ROOT_ENV, _artifact_store
     from tests.fixtures.builders import make_manifest

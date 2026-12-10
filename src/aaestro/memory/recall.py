@@ -6,10 +6,11 @@ RRF 병합과 컨텍스트 주입 예산. 관련 없는 기억은 노이즈이�
 
 from __future__ import annotations
 
+import json
 import math
 import time
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import structlog
 
@@ -42,6 +43,47 @@ CHARS_PER_TOKEN = 4
 """토큰 추정 계수. 정확한 토크나이저 없이도 예산을 보수적으로 지키기 위한 근사."""
 
 log = structlog.get_logger(__name__)
+
+
+def token_text(value: Any) -> str:
+    """Return the text whose length is counted as tokens.
+
+    토큰을 셀 글 — 문자열은 그대로, 그 밖은 결정적 JSON (키 순서가 추정치를 흔들면 안 된다).
+    """
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(_string_keys(value), sort_keys=True, ensure_ascii=False, default=str)
+    except _KeyCollisionError:
+        # 정규화 뒤 키가 겹치면 하나가 사라진다 — 원문이 되는 글이라 정렬 없이 그대로 직렬화한다
+        return json.dumps(value, ensure_ascii=False, default=str)
+
+
+class _KeyCollisionError(Exception):
+    """정규화한 dict 키가 서로 겹침."""
+
+
+def _string_keys(value: Any) -> Any:
+    """dict 키를 JSON 문자열로 먼저 바꾼다 — 섞인 타입 키가 정렬에서 TypeError 를 내지 않게."""
+    if isinstance(value, dict):
+        out = {
+            (k if isinstance(k, str) else json.dumps(k)): _string_keys(v) for k, v in value.items()
+        }
+        if len(out) != len(value):
+            raise _KeyCollisionError
+        return out
+    if isinstance(value, list | tuple):
+        return [_string_keys(v) for v in value]
+    return value
+
+
+def estimate_tokens(value: Any) -> int:
+    """Estimate the prompt tokens of a value — the one estimator every budget shares.
+
+    값이 프롬프트에서 차지할 토큰 추정치. 올림한다: 추정은 넘치는 쪽이 아니라
+    남는 쪽으로 틀려야 한다. 회상 예산 · state 압축 · 주입량 관측이 모두 이 함수를 쓴다.
+    """
+    return math.ceil(len(token_text(value)) / CHARS_PER_TOKEN)
 
 
 @dataclass(frozen=True)
@@ -85,7 +127,7 @@ class ScoredEntry:
         예산을 넘긴다. 추정은 넘치는 쪽이 아니라 남는 쪽으로 틀려야 한다.
         실제로 주입되는 글 (무력화 뒤) 로 센다 — 무력화는 글을 늘릴 수 있다.
         """
-        return max(1, math.ceil(len(self.rendered()) / CHARS_PER_TOKEN))
+        return max(1, estimate_tokens(self.rendered()))
 
 
 def reciprocal_rank_fusion(
@@ -389,7 +431,9 @@ __all__ = [
     "Recall",
     "ScoredEntry",
     "apply_budget",
+    "estimate_tokens",
     "normalize_scores",
     "reciprocal_rank_fusion",
     "render_context",
+    "token_text",
 ]

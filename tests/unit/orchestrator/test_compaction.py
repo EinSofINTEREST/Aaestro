@@ -470,3 +470,9 @@ def test_reading_a_topology_does_not_pull_in_the_memory_layer():
     )
 
     assert done.stdout.strip() == "False"
+
+
+def test_estimate_tokens_delegates_to_the_shared_estimator(monkeypatch):
+    monkeypatch.setattr("aaestro.memory.recall.estimate_tokens", lambda value: 7)
+
+    assert estimate_tokens(["a", "b"]) == 14

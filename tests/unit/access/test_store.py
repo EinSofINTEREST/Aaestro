@@ -8,7 +8,15 @@ import pytest
 from structlog.testing import capture_logs
 
 from aaestro.access.model import Effect, ResourceKind, Rule
-from aaestro.access.store import Identity, InMemoryAccessStore, SqliteAccessStore, Ticket
+from aaestro.access.store import (
+    _SCHEMA,
+    _VERIFIED_TABLE,
+    Identity,
+    InMemoryAccessStore,
+    SqliteAccessStore,
+    Ticket,
+    VerifiedTicket,
+)
 from aaestro.core.errors import AaestroError, ErrorCode
 
 
@@ -47,6 +55,51 @@ def test_revoking_identities_moves_the_version_only_when_something_was_revoked(s
     assert store.version() == 0
     assert store.revoke_identities("dep-1", at=2.0) == 1
     assert store.version() == 1
+
+
+def verified(ticket: str = "t", *, callee: str = "c", expires_at: float = 10.0):
+    return VerifiedTicket(
+        callee_hash=callee, ticket_hash=ticket, caller_hash="h", expires_at=expires_at
+    )
+
+
+def test_a_verification_is_kept_per_callee_without_moving_the_version(store):
+    """응답 전달의 확인 기록 (#372) — 판정이 아니라 버전 (캐시 무효화) 을 건드리지 않는다."""
+    store.put_verified(verified(), now=1.0)
+
+    assert store.verified("c", "t") == verified()
+    assert store.verified("other-callee", "t") is None, "다른 피호출자의 확인은 쓰지 못한다"
+    assert store.verified("c", "unknown") is None
+    assert store.version() == 0
+
+
+def test_reverifying_keeps_the_later_expiry_and_expired_records_are_dropped(store):
+    store.put_verified(verified(expires_at=10.0), now=1.0)
+    store.put_verified(verified(expires_at=5.0), now=1.0)
+    found = store.verified("c", "t")
+    assert found is not None and found.expires_at == 10.0
+
+    store.put_verified(verified("t2", expires_at=30.0), now=20.0)
+
+    assert store.verified("c", "t") is None, "만료된 기록은 다음 쓰기에서 지워진다"
+    assert store.verified("c", "t2") is not None
+
+
+def test_a_store_from_before_verified_tickets_opens_and_records(tmp_path):
+    """#372 이전 파일에는 verified_tickets 표가 없다 — 열 때 만들고 기존 기록은 그대로다."""
+    path = tmp_path / "access.db"
+    before = _SCHEMA.replace(_VERIFIED_TABLE, "")
+    assert before != _SCHEMA
+    with sqlite3.connect(path) as conn:
+        conn.executescript(before)
+        conn.execute("INSERT INTO identities VALUES ('h', 'planner', 'dep-0', 1.0, NULL, 'g')")
+
+    store = SqliteAccessStore(path=path)
+    store.put_verified(verified(), now=1.0)
+
+    assert store.verified("c", "t") == verified()
+    found = store.identity("h")
+    assert found is not None and (found.agent, found.graph) == ("planner", "g")
 
 
 def test_a_rule_whose_version_cannot_be_written_is_not_kept(tmp_path):
@@ -161,6 +214,8 @@ STORE_CALLS = {
     "rule": lambda s: s.rule("rule-1"),
     "rules": lambda s: s.rules("worker"),
     "live_graphs": lambda s: s.live_graphs("worker"),
+    "put_verified": lambda s: s.put_verified(verified(), 1.0),
+    "verified": lambda s: s.verified("c", "t"),
     "put_ticket": lambda s: s.put_ticket(TICKET),
     "ticket": lambda s: s.ticket("t"),
     "touch": lambda s: s.touch(),
@@ -191,7 +246,7 @@ def without_tables(tmp_path):
     opened = SqliteAccessStore(path=path)
     opened.version()
     with sqlite3.connect(path) as conn:
-        for table in ("identities", "rules", "tickets", "registry_version"):
+        for table in ("identities", "rules", "tickets", "verified_tickets", "registry_version"):
             conn.execute(f"DROP TABLE {table}")
     return opened
 

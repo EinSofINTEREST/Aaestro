@@ -12,7 +12,13 @@ import pytest
 
 from aaestro.access.baselines import A2ABaseline
 from aaestro.access.model import ResourceKind
-from aaestro.access.registry import INVALID_TICKET, TICKET_TTL_S, AccessRegistry
+from aaestro.access.registry import (
+    INVALID_TICKET,
+    TICKET_TTL_S,
+    VERIFIED_TICKET_KEEP_S,
+    AccessRegistry,
+    credential_hash,
+)
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
@@ -68,6 +74,21 @@ def test_a_declared_connection_is_allowed_by_the_callee(registry, agents):
 
     assert decision.allowed
     assert (decision.agent, decision.decided_by) == ("researcher", "declaration")
+
+
+def test_an_allowed_verification_is_recorded_for_response_delivery(registry):
+    """응답 전달이 호출자를 정하는 기록 (#372) — 표의 주인 신원 (같은 이름의 다른 배포가 아니다)."""
+    registry.issue_identity("researcher", "dep-1", graph=GRAPH)
+    caller = registry.issue_identity("researcher", "dep-2", graph=GRAPH)
+    callee = registry.issue_identity("planner", "dep-1", graph=GRAPH)
+    ticket, expires_at = registry.issue_ticket(caller, "planner")
+
+    assert registry.verify_ticket(callee, ticket).allowed
+    record = registry.store.verified(credential_hash(callee), credential_hash(ticket))
+
+    assert record is not None and record.caller_hash == credential_hash(caller)
+    assert record.expires_at == expires_at + VERIFIED_TICKET_KEEP_S
+    assert registry.store.verified(credential_hash(caller), credential_hash(ticket)) is None
 
 
 def test_the_reverse_direction_is_not_declared(registry, agents):
@@ -294,3 +315,28 @@ def test_any_deployed_agent_may_ask_a_designated_permission_agent(tmp_path):
     )
     selfish, _ = registry.issue_ticket(steward, "permission-agent")
     assert not registry.verify_ticket(steward, selfish).allowed, "자기 자신은 요청 대상이 아니다"
+
+
+def test_the_tightest_response_budget_wins_among_parallel_connections(tmp_path):
+    """같은 두 에이전트를 잇는 연결이 여럿이면 선언 순서가 아니라 가장 작은 예산이다 (#372)."""
+    from tests.fixtures.access import agent, write
+    from tests.unit.runtime.test_deployments import graph_doc
+
+    for name in ("alpha", "beta"):
+        write(tmp_path / "agents" / name / "manifest.yaml", agent(name))
+    doc = graph_doc("one", ["beta", "alpha", "alpha"])  # n0=beta, n1 · n2=alpha
+    doc["spec"]["connections"] = [
+        {"caller": "n1", "callee": "n0"},
+        {"caller": "n2", "callee": "n0", "response_budget": {"tokens": 100}},
+        {"caller": "n1", "callee": "n0", "response_budget": {"tokens": 30}},
+    ]
+    write(tmp_path / "graphs" / "one.yaml", doc)
+    catalog = Catalog.under(tmp_path)
+    baseline = A2ABaseline(catalog, InMemoryAccessStore())
+
+    found = baseline.connection("one", "alpha", "beta")
+
+    assert found is not None and found.response_budget is not None
+    assert found.response_budget.tokens == 30
+    assert baseline.connection("one", "beta", "alpha") is None
+    assert baseline.connection("missing", "alpha", "beta") is None

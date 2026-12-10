@@ -41,7 +41,11 @@ from aaestro.orchestrator.run import (
     run_refused,
     stop_holder,
 )
-from aaestro.orchestrator.state import resolve_graph_state, validate_state
+from aaestro.orchestrator.state import (
+    delivery_needs_root,
+    resolve_graph_state,
+    validate_state,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping
@@ -55,6 +59,7 @@ if TYPE_CHECKING:
     from aaestro.observability.metrics import Metrics
     from aaestro.orchestrator.builder import ModelResolver, NodeRuntime
     from aaestro.orchestrator.compactor import StateCompactor
+    from aaestro.orchestrator.state import DeliveryTarget
 
 DEFAULT_NODE_TIMEOUT_S = 300.0
 
@@ -155,6 +160,9 @@ class RunSubmitter:
     없으면 ``summarize`` 를 선언한 그래프는 시작을 거부한다: 원문을 둘 곳 없이 요약하면 잃는다.
     """
 
+    delivery: DeliveryTarget | None = None
+    """``overflow: reference`` 노드의 원문을 두는 곳 — 없으면 그런 그래프는 시작을 거부한다."""
+
     def __post_init__(self) -> None:
         # 기본 manager 는 registry 를 모른 채 만들어진다 — 슬롯 게이지만 빠지면
         # run 수가 영원히 0 으로 보이므로 같은 registry 를 물려준다
@@ -224,6 +232,8 @@ class RunSubmitter:
 
     def _state_compactor(self, topology: GraphTopology) -> StateCompactor | None:
         """이 그래프의 state 압축기 — 선언이 없으면 None 이라 압축 경로 자체가 생기지 않는다."""
+        # 실행하는 모든 경로 (제출 · 재개 · fork · service) 가 지나는 자리라 전달 선언도 여기서 본다
+        self._reject_undeliverable(topology)
         return build_state_compactor(
             topology,
             runtime=self.runtime,
@@ -231,6 +241,20 @@ class RunSubmitter:
             metrics=self.metrics,
             timeout_s=self.node_timeout_s,
         )
+
+    def _reject_undeliverable(self, topology: GraphTopology) -> None:
+        """원문을 둘 곳 없이 ``reference`` 를 선언한 그래프는 노드가 돌기 전에 거절한다."""
+        nodes = delivery_needs_root(topology)
+        if nodes and self.delivery is None:
+            raise AaestroError(
+                category=ErrorCategory.GRAPH,
+                code=ErrorCode.GRAPH_001,
+                message=(
+                    "reference delivery needs somewhere to keep the originals — "
+                    "set orchestrator.state_artifact_root"
+                ),
+                details={"graph": topology.metadata.name, "nodes": nodes},
+            )
 
     def _reject_invalid_state(
         self, topology: GraphTopology, initial_state: Mapping[str, Any]
@@ -656,6 +680,7 @@ class RunSubmitter:
                 node_timeout_s=self.node_timeout_s,
                 metrics=self.metrics,
                 models=self.models,
+                delivery=self.delivery,
             ),
             sleep=sleep,
             metrics=self.metrics,
@@ -960,6 +985,7 @@ class RunSubmitter:
             metrics=self.metrics,
             models=self.models,
             compactor=compactor,
+            delivery=self.delivery,
         )
         bound = log.bind(graph=topology.metadata.name, run_id=handle.run_id)
         outcome = RunStatus.FAILED

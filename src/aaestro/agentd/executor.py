@@ -32,6 +32,7 @@ from aaestro.agentd.telemetry import (
     STATUS_RATE_LIMITED,
     UNIT_STARTED,
 )
+from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
 from aaestro.core.agent import (
     DEFAULT_MAX_TURNS,
     DEFAULT_TOOL_TIMEOUT_S,
@@ -41,6 +42,7 @@ from aaestro.core.agent import (
     TaskKey,
     TaskRequest,
     TaskResult,
+    is_delivered_value,
     steer_issuer_problem,
 )
 from aaestro.core.decision import Band
@@ -76,8 +78,9 @@ from aaestro.decision.uses import (
     looks_like_instructions,
     screen_memories,
 )
-from aaestro.modules.boundary import TASK_CONTEXT
+from aaestro.modules.boundary import DELIVERY_NOTICE, PEER_DELIVERY_NOTICE, TASK_CONTEXT
 from aaestro.observability.logging import mask_secrets
+from aaestro.protocols.a2a.tool import ASK_PEER_TOOL
 
 if TYPE_CHECKING:
     from collections.abc import (
@@ -820,8 +823,15 @@ class Executor:
         today = self._services.clock().astimezone(UTC).date().isoformat()
         head = TASK_CONTEXT.format(agent=self._agent, date=today, turns=self._max_turns(task))
         prompt = await binding.render(task)
+        # 치환 안내는 렌더 뒤 · 회상 앞의 별도 part — 치환이 없으면 parts 가 바이트 단위로
+        # 같다 (#372)
+        substituted = sum(1 for value in task.input.values() if is_delivered_value(value))
+        if substituted:
+            prompt_parts: tuple[str, ...] = (prompt, DELIVERY_NOTICE.format(count=substituted))
+        else:
+            prompt_parts = (prompt,)
         if self._services.recall is None:
-            return UserTurn(parts=(head, prompt))
+            return UserTurn(parts=(head, *prompt_parts))
 
         refine = self._recall_refine(task, binding)
         try:
@@ -836,11 +846,11 @@ class Executor:
         except Exception as err:
             raise self._recall_failure(err) from err
         if not context:
-            return UserTurn(parts=(head, prompt))
+            return UserTurn(parts=(head, *prompt_parts))
         # 순서는 맥락 블록 → 렌더 → 회상이다: 프레임워크가 쓴 글이 데이터보다 앞서고, 렌더 맨 앞의
         # 진짜 경계 안내보다 회상 기억이 앞서지 않는다 — 기억이 앞이면 기억 속 위조 안내가
         # 시스템 지시가 가리키는 경계 안내 자리를 차지한다
-        return UserTurn(parts=(head, prompt, context))
+        return UserTurn(parts=(head, *prompt_parts, context))
 
     def _recall_refine(self, task: TaskRequest, binding: ModuleBinding) -> RecallRefine | None:
         """회상 필터 → 회상 기억의 입력 판별 (09 Context Assembly 1 · 6).
@@ -1071,7 +1081,7 @@ class Executor:
         ctx: SkillContext,
         binding: ModuleBinding,
         gate_blocks: Counter[str],
-    ) -> tuple[Any, ToolOutcome]:
+    ) -> tuple[Any, ToolOutcome, tuple[int, int]]:
         """단일 tool 을 상한 안에서 실행하고, 결과를 모델이 읽을 모양으로 바꾸고, 실패를 변환한다.
 
         결과를 실을 수 없는 것(직렬화 실패)도 그 도구의 실패다 — 태스크 실패가 아니다. 다만 도구는
@@ -1081,7 +1091,7 @@ class Executor:
         reason = await self._gate(call, task, binding, gate_blocks)
         if reason is not None:
             content = f"gated: {reason}"
-            return content, ToolOutcome(call_id=call.id, content=content, is_error=True)
+            return content, ToolOutcome(call_id=call.id, content=content, is_error=True), (0, 0)
         timeout = self._tool_timeout(call.name, task, binding)
         try:
             result = await asyncio.wait_for(
@@ -1136,7 +1146,13 @@ class Executor:
                 limit=MAX_TOOL_RESULT_CHARS,
             )
         self._record_tool(call.name, status=STATUS_COMPLETED)
-        return event_value, await self._screened(outcome, call, task, binding)
+        # 모델에 보이는 치환만 센다 — 상한 뒤로 잘려 나간 참조는 모델이 읽을 수 없다
+        visible = outcome.content if original_chars is not None else None
+        return (
+            event_value,
+            await self._screened(outcome, call, task, binding),
+            _peer_substitutions(call.name, result, visible),
+        )
 
     def _record_tool(self, tool: str, *, status: str, registered: bool = True) -> None:
         """tool 호출을 메트릭에 남긴다 — telemetry 미주입 시 무동작."""
@@ -1452,7 +1468,9 @@ class Executor:
             AaestroError: When a turn fails or the turn ceiling is reached.
         """
         # 이 태스크가 끝까지 쓸 모듈 묶음과 모델 체인 — 리로드가 도중에 갈아 끼워도 섞이지 않는다
-        binding = self._binding
+        bound = self._binding
+        binding = _delivery_tools(bound, task)
+        advertised = False
         chain = self._chain_for(task)
         max_turns = self._max_turns(task)
         ctx = self._skill_context(task)
@@ -1490,11 +1508,14 @@ class Executor:
                 # 도구 실패도 결과다 — 모델이 사유를 읽고 인자를 고치거나 다른 길을 택한다.
                 # 실패 반복의 상한은 turn 상한(LLM_005)이다
                 outcomes = []
-                for event, outcome in await self._invoke_tools(
+                substituted = referenced = 0
+                for event, outcome, (count, with_ref) in await self._invoke_tools(
                     response.tool_calls, task, ctx, turn, binding, gate_blocks
                 ):
                     yield event
                     outcomes.append(outcome)
+                    substituted += count
+                    referenced += with_ref
 
                 # 모델이 보낸 그대로(raw) 되돌리고, 모든 결과를 **한** 메시지에 모은다 —
                 # 나눠 보내면 모델이 병렬 호출을 멈추도록 학습된다
@@ -1506,21 +1527,29 @@ class Executor:
                 # 턴 경계 — tool 결과가 붙은 직후에만 steer 를 넣는다 (assistant → tool → user).
                 # 모델 호출 도중에는 끼어들지 않고, 이미 보낸 메시지는 고치지 않는다.
                 # 다음 모델 호출이 없는 마지막 회차에서는 꺼내지 않는다 — 반영된 척하지 않게
-                if pending and turn + 1 < max_turns:
-                    steers = tuple(pending)
+                # A2A 응답의 치환 안내도 같은 경계에 싣는다 — 도구 결과 본문은 defang 을 지나는
+                # 데이터 자리라 프레임워크 안내를 거기 둘 수 없다 (#372)
+                if referenced and not advertised:
+                    # 원문을 읽을 길은 치환된 응답을 받은 다음 턴부터 연다
+                    binding, advertised = bound, True
+                more = turn + 1 < max_turns
+                notice = (PEER_DELIVERY_NOTICE.format(count=substituted),) if substituted else ()
+                steers = tuple(pending) if more else ()
+                if more and (steers or notice):
                     pending.clear()
                     # 여러 건은 user 턴 **하나**로. tool 결과 뒤에 user 턴이 오는 것은 프레임워크
                     # 대화 타입에서의 순서다 — provider 의 wire 역할 교대는 어댑터가 맞춘다
-                    messages.append(UserTurn(parts=tuple(_steer_part(s) for s in steers)))
-                    log.info(
-                        "steer applied",
-                        agent=self._agent,
-                        task_id=task.task_id,
-                        run_id=task.run_id,
-                        turn=turn,
-                        applied=len(steers),
-                        issuers=sorted({steer.by for steer in steers}),
-                    )
+                    messages.append(UserTurn(parts=(*notice, *(_steer_part(s) for s in steers))))
+                    if steers:
+                        log.info(
+                            "steer applied",
+                            agent=self._agent,
+                            task_id=task.task_id,
+                            run_id=task.run_id,
+                            turn=turn,
+                            applied=len(steers),
+                            issuers=sorted({steer.by for steer in steers}),
+                        )
                     for steer in steers:
                         yield SteerEvent(
                             task_id=task.task_id, text=steer.text, by=steer.by, turn=turn
@@ -1571,14 +1600,15 @@ class Executor:
         turn: int,
         binding: ModuleBinding,
         gate_blocks: Counter[str],
-    ) -> list[tuple[ToolResultEvent, ToolOutcome]]:
+    ) -> list[tuple[ToolResultEvent, ToolOutcome, tuple[int, int]]]:
         """독립 tool 호출을 병렬 실행하고, 각 결과를 이벤트와 짝지어 돌려준다.
 
         하나가 실패해도 형제 호출을 중도 취소하지 않는다 — 취소된 호출은 결과도
         메트릭도 남기지 못해, 다중 tool 턴의 집계가 조용히 비게 된다.
 
         Returns:
-            ``(이벤트, 모델이 읽을 결과)`` 쌍. 실패한 호출은 이벤트에 ``error`` 를 싣고,
+            ``(이벤트, 모델이 읽을 결과, (치환 수, 원문 참조가 있는 수))`` 쌍.
+            실패한 호출은 이벤트에 ``error`` 를 싣고,
             결과는 사유를 담은 ``is_error`` 결과다 (`tool_failure`).
         """
         started = time.monotonic()
@@ -1588,7 +1618,7 @@ class Executor:
         )
         elapsed_ms = int((time.monotonic() - started) * 1000)
 
-        paired: list[tuple[ToolResultEvent, ToolOutcome]] = []
+        paired: list[tuple[ToolResultEvent, ToolOutcome, tuple[int, int]]] = []
         for call, outcome in zip(calls, outcomes, strict=True):
             if isinstance(outcome, asyncio.CancelledError):
                 raise outcome  # 정리는 루프의 취소 분기가 한 번 한다
@@ -1619,10 +1649,11 @@ class Executor:
                             error=error.payload(),
                         ),
                         tool_failure(call, error),
+                        (0, 0),
                     )
                 )
                 continue
-            result, read_back = outcome
+            result, read_back, substitutions = outcome
             paired.append(
                 (
                     ToolResultEvent(
@@ -1633,9 +1664,48 @@ class Executor:
                         duration_ms=elapsed_ms,
                     ),
                     read_back,
+                    substitutions,
                 )
             )
         return paired
+
+
+def _delivery_tools(binding: ModuleBinding, task: TaskRequest) -> ModuleBinding:
+    """``artifact_read`` 를 쓸 일이 있는 태스크에만 광고한다 (#372).
+
+    입력의 최상위 값에 원문 참조가 있는 치환이 있을 때만 — 없으면 모델에 가는
+    tools 가 바뀌지 않는다. 위임 응답이 치환돼 돌아오면 그 다음 턴부터 ``_turns`` 가 연다.
+    """
+    names = {getattr(schema, "name", None) for schema in binding.tool_schemas}
+    if ARTIFACT_READ_TOOL not in names:
+        return binding
+    if any(is_delivered_value(value) and "artifact_ref" in value for value in task.input.values()):
+        return binding
+    return replace(
+        binding,
+        tool_schemas=tuple(
+            schema
+            for schema in binding.tool_schemas
+            if getattr(schema, "name", None) != ARTIFACT_READ_TOOL
+        ),
+    )
+
+
+def _peer_substitutions(tool: str, result: Any, visible: str | None = None) -> tuple[int, int]:
+    """``ask_peer`` 응답 ``output`` 의 (치환된 값 수, 그중 원문 참조가 있는 수).
+
+    ``visible`` 은 상한으로 잘린 뒤의 본문이다 — 주면 그 안에 통째로 남은 치환만 센다.
+    """
+    output = result.get("output") if tool == ASK_PEER_TOOL and isinstance(result, dict) else None
+    values = (
+        [v for v in output.values() if is_delivered_value(v)] if isinstance(output, dict) else []
+    )
+    if visible is not None:
+        # 본문과 같은 변환 (_encodable · defang) 을 거친 모양으로 찾는다
+        values = [
+            v for v in values if defang(_encodable(json.dumps(v, ensure_ascii=False))) in visible
+        ]
+    return len(values), sum("artifact_ref" in v for v in values)
 
 
 def _terminal_event(result: TaskResult) -> TaskEvent:

@@ -437,3 +437,27 @@ async def test_task_recall_observes_zero_for_an_empty_recall(monkeypatch):
     name = "aaestro_memory_recall_injected_tokens"
     assert metrics.registry.get_sample_value(f"{name}_count", {"agent": "planner"}) == 1.0
     assert metrics.registry.get_sample_value(f"{name}_sum", {"agent": "planner"}) == 0.0
+
+
+async def test_task_recall_observes_the_shared_token_estimate(monkeypatch):
+    from types import SimpleNamespace
+
+    from aaestro.memory import recall as recall_module
+    from aaestro.observability.metrics import Metrics
+    from tests.fixtures.builders import make_task
+
+    class Memory:
+        async def recall_for_task(self, query, **_):
+            return "context"
+
+    monkeypatch.setattr(
+        agentd, "_recall_policy", lambda manifest, registry: RecallSpec(auto=True, k=5)
+    )
+    monkeypatch.setattr(recall_module, "estimate_tokens", lambda value: 99)
+    metrics = Metrics()
+    recall = agentd._task_recall(SimpleNamespace(name="planner"), None, Memory(), metrics=metrics)
+
+    await recall(make_task(input={"q": 1}))
+
+    name = "aaestro_memory_recall_injected_tokens_sum"
+    assert metrics.registry.get_sample_value(name, {"agent": "planner"}) == 99.0

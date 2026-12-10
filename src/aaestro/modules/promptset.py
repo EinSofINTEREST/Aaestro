@@ -22,6 +22,7 @@ from pydantic import (
     model_validator,
 )
 
+from aaestro.core.agent import is_delivered_value
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -118,8 +119,14 @@ class VariableSpec(BaseModel):
             raise ValueError("required variable must not declare a default")
         return self
 
-    def check(self, value: Any) -> bool:
-        """값이 선언된 타입에 맞는지 확인한다."""
+    def check(self, value: Any, *, allow_delivered: bool = False) -> bool:
+        """값이 선언된 타입에 맞는지 확인한다.
+
+        ``allow_delivered`` 는 렌더 값에만 켠다 — 선언된 default 는 원래 타입 검사를 받는다.
+        """
+        # 전달 예산의 치환 객체는 선언 타입과 무관하게 받는다 — 값이 갈아 끼워진 것이다
+        if allow_delivered and is_delivered_value(value):
+            return True
         expected = _TYPE_CHECKS[self.type]
         if self.type == "integer" and isinstance(value, bool):
             return False
@@ -475,7 +482,7 @@ class LoadedPromptset(BaseModel):
         for name, variable in spec.variables.items():
             if name in variables:
                 value = variables[name]
-                if not variable.check(value):
+                if not variable.check(value, allow_delivered=True):
                     raise AaestroError(
                         category=ErrorCategory.MODULE,
                         code=ErrorCode.MOD_004,

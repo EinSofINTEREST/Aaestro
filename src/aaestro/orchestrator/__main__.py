@@ -268,6 +268,11 @@ def _deployment_manager(
         memory_url=os.environ.get(MEMORY_URL_ENV),
         memory_tokens=memory_tokens,
         ready_timeout_s=orchestrator.deployment_ready_timeout_s,
+        state_artifact_root=(
+            None
+            if orchestrator.state_artifact_root is None
+            else Path(orchestrator.state_artifact_root)
+        ),
     )
 
 
@@ -328,13 +333,15 @@ def _run_service(
     from aaestro.orchestrator.models import CatalogModels
     from aaestro.orchestrator.run import RunManager
     from aaestro.orchestrator.runs import RoutedClients, RunService
+    from aaestro.orchestrator.state import DeliveryTarget
     from aaestro.orchestrator.state_artifacts import state_artifact_store
     from aaestro.orchestrator.submit import RunSubmitter
     from aaestro.runtime.nodes import ControlNodeRuntime
 
     orchestrator = config.orchestrator
+    clients = RoutedClients(deployments.launcher, store=store)
     submitter = RunSubmitter(
-        runtime=ControlNodeRuntime(clients=RoutedClients(deployments.launcher, store=store)),
+        runtime=ControlNodeRuntime(clients=clients),
         manager=RunManager(
             max_concurrent_runs=orchestrator.max_concurrent_runs,
             max_service_runs=orchestrator.max_service_runs,
@@ -345,6 +352,16 @@ def _run_service(
         models=CatalogModels(catalog),
         # state 압축(summarize)의 원문 저장소 — 없으면 그런 그래프는 검증과 시작에서 거절된다
         artifacts=state_artifact_store(orchestrator.state_artifact_root),
+        # 전달 원문 (`overflow: reference`) — 쓰는 디렉토리가 runtime 이 마운트하는 배포 디렉토리와
+        # 같아야 해서 배포 id 는 라우팅과 같은 run 기록에서 읽는다
+        delivery=(
+            None
+            if orchestrator.state_artifact_root is None
+            else DeliveryTarget(
+                Path(orchestrator.state_artifact_root),
+                clients.deployment_of,
+            )
+        ),
     )
     return RunService(
         catalog=catalog,
@@ -432,6 +449,12 @@ def _access_registry(
         },
         metrics=metrics,
         runs=runs,
+        # A2A 응답 원문 (`response_budget: reference`) — 노드 입력과 같은 전달 루트 (#372)
+        delivery_root=(
+            None
+            if orchestrator.state_artifact_root is None
+            else Path(orchestrator.state_artifact_root)
+        ),
     )
 
 

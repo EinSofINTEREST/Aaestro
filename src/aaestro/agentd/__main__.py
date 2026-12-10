@@ -13,7 +13,6 @@ import importlib
 import inspect
 import itertools
 import json
-import math
 import os
 import signal
 import threading
@@ -47,8 +46,8 @@ from aaestro.core.startup import startup_guard
 from aaestro.core.tools import is_mcp_tool
 from aaestro.core.yamlio import YamlReadError, load_yaml_file
 from aaestro.http_auth import resolve_required_token
+from aaestro.memory import recall as memory_recall
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
-from aaestro.memory.recall import CHARS_PER_TOKEN
 from aaestro.memory.tool import MEMORY_SEARCH_TOOL
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import METRICS_PORT_ENV, Metrics
@@ -502,7 +501,7 @@ def _artifact_store(manifest: AgentManifest) -> Any:
         return None
 
     from aaestro.artifacts import FilesystemArtifactStore
-    from aaestro.artifacts.scope import ArtifactScope, ScopedArtifacts
+    from aaestro.artifacts.scope import DELIVERED_SCOPE, ArtifactScope, ScopedArtifacts
 
     # 스코프마다 볼륨이 `ROOT/<local|group|global>` 에 따로 걸린다 (runtime/spec.py) — 참조에 실리는
     # 이름 (`artifact://<에이전트|그룹|global>/…`) 은 그 아래 디렉토리다
@@ -515,6 +514,10 @@ def _artifact_store(manifest: AgentManifest) -> Any:
             root=base / ArtifactScope.GLOBAL.value, scope=GLOBAL_SCOPE
         ),
     }
+    # 전달 예산이 치환한 원문 — 오케스트레이터가 쓰고 에이전트는 읽기만 한다 (#372)
+    stores[ArtifactScope.DELIVERED] = FilesystemArtifactStore(
+        root=base / ArtifactScope.DELIVERED.value, scope=DELIVERED_SCOPE
+    )
     group = manifest.metadata.group
     if group:
         stores[ArtifactScope.GROUP] = FilesystemArtifactStore(
@@ -629,7 +632,7 @@ def _task_recall(
             # 태스크마다 한 번, 빈 회상은 0 — 주입량 추적 (09 Metrics)
             metrics.histogram("aaestro_memory_recall_injected_tokens").labels(
                 agent=manifest.name
-            ).observe(math.ceil(len(context) / CHARS_PER_TOKEN))
+            ).observe(memory_recall.estimate_tokens(context))
         return context
 
     return recall

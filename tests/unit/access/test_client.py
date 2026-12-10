@@ -920,3 +920,11 @@ def test_rejections_series_is_exposed_at_zero_before_any_rejection():
         "aaestro_access_registry_rejections_total", {"component": "memory"}
     )
     assert sample == 0.0
+
+
+def test_the_ticket_hash_is_the_registrys_key():
+    """응답 전달이 보내는 표 해시가 레지스트리의 기록 키와 같아야 표를 가리킨다 (#372)."""
+    from aaestro.access.client import ticket_hash
+    from aaestro.access.registry import credential_hash
+
+    assert ticket_hash("some-ticket") == credential_hash("some-ticket")

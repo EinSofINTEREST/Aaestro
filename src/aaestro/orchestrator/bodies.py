@@ -56,15 +56,16 @@ def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
-async def guard_body(request: Request) -> None:
+async def guard_body(request: Request, *, limit: int | None = None) -> None:
     """Cap the body size and refuse duplicate JSON keys, before FastAPI parses it.
 
     파싱 · 검증 **전에** 본문을 읽어 상한과 중복 키를 본다.
     상한을 넘는 청크를 받는 즉시 멈춘다. 읽은 본문은
     FastAPI 가 같은 ``request.body()`` 로 다시 쓰도록 되돌려 둔다 — 깨진 JSON · UTF-8 은 여기서
-    건드리지 않고 기존 거절 경로에 맡긴다.
+    건드리지 않고 기존 거절 경로에 맡긴다. ``limit`` 을 주면 라우트 표 대신 그 상한을 쓴다 —
+    라우트가 자기 상한을 갖는 자리 (A2A 응답 전달, #372).
     """
-    data = await read_capped(request, _body_limit(request))
+    data = await read_capped(request, _body_limit(request) if limit is None else limit)
     if not data:
         return
     try:
@@ -88,17 +89,20 @@ async def guard_body(request: Request) -> None:
         return
 
 
-def then_guard(admit: Callable[[Request], Any]) -> Callable[[Request], Awaitable[None]]:
+def then_guard(
+    admit: Callable[[Request], Any], *, limit: int | None = None
+) -> Callable[[Request], Awaitable[None]]:
     """Run the caller check (sync or async) first, then the body guard.
 
     자격 검사 **뒤에** 본문 가드를 건다 — 자격 없는 큰 본문은 읽지 않고 거절된다.
+    ``limit`` 은 ``guard_body`` 에 그대로 간다 (없으면 라우트 표의 상한).
     """
 
     async def admit_then_guard(request: Request) -> None:
         outcome = admit(request)
         if inspect.isawaitable(outcome):
             await outcome
-        await guard_body(request)
+        await guard_body(request, limit=limit)
 
     return admit_then_guard
 

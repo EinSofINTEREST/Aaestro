@@ -48,7 +48,9 @@ class Stack:
             root / "groups" / "research.yaml", group("research", {"access": {"ceiling": ceiling}})
         )
         catalog = Catalog.under(root)
-        settings = SimpleNamespace(access_store=root / "access.db", access_stewards=[STEWARD])
+        settings = SimpleNamespace(
+            access_store=root / "access.db", access_stewards=[STEWARD], state_artifact_root=None
+        )
         self.registry = _access_registry(settings, catalog)
         control = control_app(
             InMemoryRunStore(),

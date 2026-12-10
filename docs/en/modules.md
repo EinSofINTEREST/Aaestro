@@ -753,6 +753,37 @@ items, so that the originals are no longer needed to continue the work.
 - **Metrics**: `aaestro_state_compactions_total{graph, field, strategy, status}` and
   `aaestro_state_field_tokens{graph, field}` (estimated tokens after each boundary).
 
+### Delivery budget
+
+A node input or an A2A response can be bounded by tokens (#372). Without a declaration there is no limit.
+
+```yaml
+nodes:
+  - id: writer
+    input_budget: {tokens: 6000, overflow: reference}   # reference | truncate | fail
+connections:
+  - {caller: planner, callee: researcher, response_budget: {tokens: 4000, overflow: reference}}
+```
+
+- `tokens` is a positive integer; `overflow` is `reference` (default), `truncate` or `fail`.
+  `input_budget` is for agent nodes only (not subgraph or decision nodes).
+- Within budget the value is delivered byte for byte as before. Over budget, the biggest top-level
+  values become `{summary, artifact_ref, tokens}` (`reference`) or `{summary, tokens}` (`truncate`);
+  the summary is the first 200 characters. `fail` is `VAL_002` (`details.kind: budget`).
+- The receiving agent reads a `reference` original with `artifact_read` (see
+  [api.md](api.md#delivered-originals-artifactsdelivered)). Its prompt carries a notice that the
+  value is an excerpt. `artifact_read` is advertised only when the task input has a substituted value
+  with an original, or from the turn after `ask_peer` returned one; a substituted `ask_peer` response
+  also gets a framework notice as a part of the user turn after the tool results (the steering turn
+  boundary). Without a budget the tools and messages are byte for byte the same. A value counts as
+  substituted only if its shape and contents match (`summary` of at most 200 characters, positive
+  integer `tokens`, a valid `artifact_ref`); an imitation is an ordinary value and gets the budget. The
+  exemption applies to rendered values only: a declared promptset `default` of that shape is still
+  type-checked (`MOD_003`). If the values still do not fit after substitution, delivery goes on and the
+  log says `within_budget=false`.
+- `reference` needs `orchestrator.state_artifact_root`; otherwise `GRAPH_001` at deploy validation and
+  run start. A `response_budget` needs the access registry (token mode: `VAL_002`).
+
 ## Agents — model resilience
 
 An agent's `spec.model` may declare what to do when the primary model fails. Every field below is

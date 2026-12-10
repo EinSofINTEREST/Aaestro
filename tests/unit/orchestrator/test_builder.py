@@ -698,3 +698,57 @@ async def test_prompt_node_task_carries_no_decision():
     await build_graph(linear_topology(), runtime).ainvoke({"query": "q"})
 
     assert [t.decision for t in runtime.tasks] == [None, None]
+
+
+# --- 전달 예산 (#372) ---------------------------------------------------------------
+
+
+def _budget_topology(**budget: Any):
+    nodes = linear_topology().spec.nodes
+    planner = nodes[0].model_dump(exclude_none=True)
+    if budget:
+        planner["input_budget"] = budget
+    return make_mission(nodes=[planner, nodes[1].model_dump(exclude_none=True)])
+
+
+async def test_input_budget_fail_over_budget_raises_val_002_without_invoking():
+    runtime = FakeRuntime().script("planner", output={"plan": "P"})
+
+    with pytest.raises(AaestroError) as exc_info:
+        await build_graph(_budget_topology(tokens=1, overflow="fail"), runtime).ainvoke(
+            {"query": "x" * 400, "_run_id": "run-1"}
+        )
+
+    err = exc_info.value
+    assert err.code == ErrorCode.VAL_002
+    assert err.retryable is False
+    assert err.details["kind"] == "budget"
+    assert err.details["fields"] == ["query"]
+    assert "x" * 10 not in repr(err.details)
+    assert runtime.invoked == []
+
+
+async def test_input_budget_fail_within_budget_runs_normally():
+    runtime = (
+        FakeRuntime()
+        .script("planner", output={"plan": "P"})
+        .script("researcher", output={"findings": []})
+    )
+
+    await build_graph(_budget_topology(tokens=1000, overflow="fail"), runtime).ainvoke(
+        {"query": "q", "_run_id": "run-1"}
+    )
+
+    assert runtime.invoked == ["planner", "researcher"]
+
+
+async def test_input_budget_undeclared_leaves_input_untouched():
+    runtime = (
+        FakeRuntime()
+        .script("planner", output={"plan": "P"})
+        .script("researcher", output={"findings": []})
+    )
+
+    await build_graph(_budget_topology(), runtime).ainvoke({"query": "x" * 400, "_run_id": "run-1"})
+
+    assert runtime.tasks[0].input == {"query": "x" * 400}

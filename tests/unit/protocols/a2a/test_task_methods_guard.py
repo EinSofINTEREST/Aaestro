@@ -115,11 +115,11 @@ class StubGuard:
         self.allow = allow
         self.asked = 0
 
-    async def admit(self, headers: Any) -> str | None:
+    async def admit_verified(self, headers: Any) -> tuple[str, str | None]:
         self.asked += 1
         if not self.allow:
             raise not_allowed("unknown", CALLEE, owner=CALLEE, reason="no ticket")
-        return CALLER
+        return CALLER, None
 
     def screen(self, headers: Any, text: str, caller: str) -> None:
         """본문 · 깊이 검사 — 이 대역에서는 늘 통과한다 (실제 검사는 조립 테스트가 본다)."""

@@ -78,6 +78,7 @@
 | 나중에 검색해서 참고할 관찰/근거/중간 결과 | **Memory** (run scope) |
 | run 을 넘어 축적되는 사실/교훈 | **Memory** (local / group / global scope) |
 | 대용량 원문/파일 | **Artifact 저장소** + memory 에 참조(`artifact_ref`) 저장 |
+| 전달 예산이 치환한 노드 입력 · A2A 응답의 원문 | **전달 원문 저장소** (오케스트레이터가 쓰고 받는 에이전트가 `artifact_read` 로 읽는다, 04 Delivery Budget) — memory 에 넣지 않는다 |
 
 Memory 를 노드 간 데이터 전달 통로로 쓰는 것은 안티패턴 — 계약된 전달은 반드시 state 로
 (checkpoint/재개 가능성 보장).

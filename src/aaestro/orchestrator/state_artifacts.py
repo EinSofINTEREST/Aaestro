@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import structlog
 
-from aaestro.artifacts.store import FilesystemArtifactStore, parse_ref
+from aaestro.artifacts.store import FilesystemArtifactStore, digest_key, parse_ref
 from aaestro.core.errors import AaestroError
 
 if TYPE_CHECKING:
@@ -37,6 +37,8 @@ STATE_ARTIFACT_SETTING: Final = "orchestrator.state_artifact_root"
 
 ARTIFACT_KEY_PREFIX: Final = "state-compaction"
 _KEY_ROOT: Final = f"{ARTIFACT_KEY_PREFIX}/"
+
+DELIVERY_KEY_PREFIX: Final = "delivery"
 
 _SECONDS_PER_DAY: Final = 86400
 _PRIVATE_DIR_MODE: Final = 0o700
@@ -75,6 +77,16 @@ def artifact_key(graph: str, run_id: str, field: str, boundary: str) -> str:
     다른 경계 · 필드 · run · 그래프는 절대 같은 key 가 되지 않는다 — 겹치면 앞선 원문을 잃는다.
     """
     return f"{field_key_prefix(graph, run_id, field)}/{_slug(boundary)}"
+
+
+def delivered_key(graph: str, run_id: str, origin: str, data: bytes) -> str:
+    """The key of a delivered original — content-addressed, so a retry or resume reuses it.
+
+    전달 원문의 key. 내용 주소라 같은 run · 출처 · 값이면 같은 key 다. ``origin`` 은 노드 id
+    또는 ``a2a.<caller>`` 이다.
+    """
+    prefix = f"{DELIVERY_KEY_PREFIX}/{_slug(graph)}/{_slug(run_id)}/{_slug(origin)}"
+    return digest_key(prefix, data)
 
 
 def is_own_reference(ref: Any, *, graph: str, run_id: str, field: str) -> bool:

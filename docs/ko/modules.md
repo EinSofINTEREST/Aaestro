@@ -684,6 +684,34 @@ items, so that the originals are no longer needed to continue the work.
 - **메트릭**: `aaestro_state_compactions_total{graph, field, strategy, status}` 와
   `aaestro_state_field_tokens{graph, field}` (경계마다의 추정 토큰).
 
+### 전달 예산
+
+노드 입력이나 A2A 응답의 크기를 토큰으로 묶을 수 있다 (#372). 선언이 없으면 제한이 없다.
+
+```yaml
+nodes:
+  - id: writer
+    input_budget: {tokens: 6000, overflow: reference}   # reference | truncate | fail
+connections:
+  - {caller: planner, callee: researcher, response_budget: {tokens: 4000, overflow: reference}}
+```
+
+- `tokens` 는 양의 정수이고 `overflow` 는 `reference` (기본) · `truncate` · `fail` 이다.
+  `input_budget` 은 에이전트 노드에만 둔다 (서브그래프 · decision 노드는 안 된다).
+- 예산 안이면 값은 이전과 바이트 단위로 같다. 넘으면 최상위 값 중 큰 것부터 `{summary, artifact_ref, tokens}`
+  (`reference`) 또는 `{summary, tokens}` (`truncate`) 로 바뀐다. 요약은 앞 200자다. `fail` 은 `VAL_002`
+  (`details.kind: budget`) 이다.
+- 받는 에이전트는 `reference` 원문을 `artifact_read` 로 읽는다 ([api.md](api.md#전달-원문-artifactsdelivered)).
+  프롬프트에 값이 발췌라는 안내가 붙는다. `artifact_read` 는 태스크 입력에 원문이 있는 치환 값이 있을 때, 또는
+  `ask_peer` 가 그런 응답을 돌려준 다음 턴부터만 광고한다. 치환된 `ask_peer` 응답에는 프레임워크 안내가 tool
+  결과 뒤 user 턴의 part 로 붙는다 (steer 와 같은 턴 경계). 예산이 없으면 tools 와 메시지는 바이트 단위로 같다.
+  치환으로 읽는 것은 모양과 내용이 모두 맞는 값뿐이다 (`summary` 200자 이하, 양의 정수 `tokens`, 유효한
+  `artifact_ref`) — 흉내 낸 값은 일반 값이라 예산을 받는다. 이 예외는 렌더되는 값에만 적용돼 선언된 promptset
+  `default` 가 같은 모양이어도 타입 검사를 받는다 (`MOD_003`). 치환한 뒤에도 예산에 닿지 못하면 전달은 계속되고 로그에
+  `within_budget=false` 가 남는다.
+- `reference` 는 `orchestrator.state_artifact_root` 가 필요하다 — 없으면 배포 검증과 run 시작에서 `GRAPH_001` 이다.
+  `response_budget` 은 접근 레지스트리가 필요하다 (토큰 모드는 `VAL_002`).
+
 ## 에이전트 — 모델 회복력
 
 에이전트의 `spec.model` 은 primary 모델이 실패했을 때의 동작을 선언할 수 있습니다. 아래 필드는

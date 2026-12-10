@@ -8,12 +8,14 @@ from pydantic import ValidationError
 from aaestro.core.agent import (
     ComponentHealth,
     DecisionAsk,
+    DeliveryBudget,
     HealthState,
     HealthStatus,
     ModelUsage,
     TaskResult,
     TaskStatus,
     TraceContext,
+    is_delivered_value,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from tests.fixtures.builders import make_task
@@ -136,3 +138,45 @@ def test_decision_ask_malformed_question_is_rejected(question):
     # 노드 선언과 같은 alias.question 형식 — 틀린 값이 agentd 로그의 question 필드에 실리지 않게
     with pytest.raises(ValidationError):
         DecisionAsk(question=question)
+
+
+# --- 전달 예산 (#372) ----------------------------------------------------------------
+
+
+def test_delivery_budget_defaults_overflow_to_reference():
+    assert DeliveryBudget(tokens=10).overflow == "reference"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"tokens": 0},
+        {"tokens": -1},
+        {"tokens": True},
+        {"tokens": "10"},
+        {"tokens": 10, "overflow": "drop"},
+        {"tokens": 10, "extra": 1},
+    ],
+)
+def test_delivery_budget_malformed_is_rejected(bad):
+    with pytest.raises(ValidationError):
+        DeliveryBudget.model_validate(bad)
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (
+            {"summary": "s", "artifact_ref": "artifact://orchestrator--delivered/a/k", "tokens": 3},
+            True,
+        ),
+        ({"summary": "s", "tokens": 3}, True),
+        ({"summary": "s", "artifact_ref": "r", "tokens": 3, "extra": 1}, False),
+        ({"summary": "s"}, False),
+        ({"artifact_ref": "r", "tokens": 3}, False),
+        (["summary", "tokens"], False),
+        ("summary", False),
+    ],
+)
+def test_is_delivered_value_matches_exact_key_sets_only(value, expected):
+    assert is_delivered_value(value) is expected

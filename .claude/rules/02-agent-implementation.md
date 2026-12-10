@@ -327,6 +327,14 @@ spec:
      group (`aaestro.group.<group>.artifacts`) 은 **소속 멤버만 rw**, global (`aaestro.global.artifacts`) 은
      **ro** 라 컨테이너 밖에서 강제된다. 소속이 접근 경계이고 비멤버는 group 볼륨을 받지 않는다. 이름은
      선언 볼륨과 겹치지 않는다 (`aaestro.` 접두사 · 매니페스트 볼륨 이름 `artifacts` 예약, `VAL_002`).
+     세 번째 예외는 **전달 원문 디렉토리** (`/artifacts/delivered`, #372) 다: 전달 예산 (04 Delivery Budget) 이
+     치환한 값의 원문을 오케스트레이터가 `orchestrator.state_artifact_root` 아래 (배포, 에이전트) 단위
+     디렉토리에 쓰고, runtime 이 그 디렉토리 하나를 받는 에이전트에 **ro** 로 마운트한다 (`orchestrator.state_artifact_root`
+     가 설정됐을 때만). 레플리카는 같은 디렉토리를 보고 다른 에이전트 · 다른 배포의 것은 마운트되지 않는다.
+     쓰는 쪽은 오케스트레이터뿐이라 에이전트 사이의 사이드채널이 아니다. 전달 원문만 0755 / 0644 이고
+     (state 압축 원문은 0700 / 0600 그대로) 심볼릭 링크는 거절한다. 읽는 길은 프레임워크 도구 `artifact_read`
+     (agentd 가 등록한다 — 이 이름은 예약돼 같은 이름의 도구는 기동이 거절한다. 모델에 광고하는 시점은 04 Delivery Budget 8) 하나다:
+     `ref` (`artifact://orchestrator--delivered/…`) 와 `offset` 으로 한 조각씩 읽고, 그 밖의 스코프는 `ART_001` 이다
      quota (그룹 선언만) 는 `AAESTRO_ARTIFACT_QUOTAS` 로 넘긴다 — **agentd 안의 쓰기 검사이지 볼륨의 디스크
      상한이 아니다** (컨테이너 안 코드가 직접 쓰면 넘을 수 있다). 검사는 컨테이너마다 돌고 볼륨은 배포를 넘어 공유되므로 에이전트를 N 번 배포하면 quota 의 N 배까지 쓸 수 있다. 이름이 길어 255자를 넘으면 배포 검증이
      거절한다 (`VAL_002`). 옛 base 위의 이미지는 볼륨이 root 소유라 agentd 가 기동 때 확인해 WARN +
@@ -370,7 +378,12 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   비멤버 에이전트는 같은 키를 allowlist 에 넣어도 group 값으로 해석되지 않는다
 - `AAESTRO_*` 키는 프레임워크가 배선으로 넣는 것이라 `env_allowlist` 에 적을 수 없다 — 매니페스트
   검증이 위치만 실어 거절한다 (#415: allowlist 로 공유 A2A 서명 키 · 토큰 모드 opt-in 이 들어가지 않게).
-  `AAESTRO_DEPLOYMENT_ID` (이 컨테이너를 세운 배포 id, #476) · `AAESTRO_MCP_SIDECARS` (사이드카 호스트, #889) 도 그런 배선 키다
+  `AAESTRO_DEPLOYMENT_ID` (이 컨테이너를 세운 배포 id, #476) · `AAESTRO_MCP_SIDECARS` (사이드카 호스트, #889) 도 그런 배선 키다.
+  `AAESTRO_A2A_BUDGETED` (#372) 는 연결에 `response_budget` 이 걸린 호출자 이름 (쉼표) 으로, runtime 이 그래프에서
+  계산해 레지스트리 모드의 피호출자에게만 넣는다 — 예산 값은 싣지 않고 `agent_env` 로 덮어쓸 수 없다.
+  이것은 컨테이너 env 라 기동 때 정해지므로 **예산 선언을 더하려면 재배포한다**.
+  피호출자의 agentd 이미지도 이 버전 이상이어야 한다 — 옛 agentd 는 이 키를 읽지 않아 응답이 예산 없이 나간다
+  (커스텀 이미지는 새 base 로 다시 굽는다). 업그레이드는 control plane (deliver 라우트) 이 먼저다
 - 배포 검증: `env_allowlist` 의 각 키가 세 스코프 중 하나에서 해석 가능해야 함
   (실패 시 `CFG_002`)
 - 로그에 secret 값 출력 금지 (structlog processor 로 마스킹)
@@ -583,6 +596,8 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    맞춘다** — 도구 결과를 `user` 역할로 보내는 provider 에서는 steer 가 연속된 `user` 메시지가
    되므로 어댑터가 한 메시지로 합친다 (`tool_result` 블록 먼저, steer 의 text 가 그 뒤). 연속된
    같은 역할을 받아 주는 것에 기대지 않는다
+   같은 경계에는 치환된 `ask_peer` 응답의 프레임워크 안내 (`PEER_DELIVERY_NOTICE`, 04 Delivery Budget 8) 도 실린다 —
+   steer 가 함께 있으면 한 user 턴의 parts 다
 4. **steer 가 없으면 아무것도 바뀌지 않는다**: 모델에 가는 `messages` 가 바이트 단위로 같다
 5. **접수는 반영 보장이 아니다**: 마지막 모델 호출(tool 호출 없음) 도중에 온 지시, 모델 호출
    실패·turn 상한·취소·timeout 으로 끝난 태스크의 지시는 반영되지 않는다 (tool 실패는 태스크를

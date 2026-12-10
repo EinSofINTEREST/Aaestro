@@ -754,6 +754,23 @@ reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.
   containers are left running. Tear it down with `DELETE /v1/deployments/{id}` and deploy again;
   the new containers mount the prefixed volume.
 
+### Delivered originals (`/artifacts/delivered`)
+
+When `orchestrator.state_artifact_root` is set, the runtime mounts one more directory, read-only:
+`/artifacts/delivered`. It holds the originals that a delivery budget (`input_budget` on a node,
+`response_budget` on a connection — see the [module system](modules.md)) replaced by an excerpt.
+The directory is `<state_artifact_root>/orchestrator--delivered/<deployment>/<agent>`: one per
+(deployment, agent), shared by the agent's replicas, and no other agent's or deployment's directory
+is mounted. Only the control plane writes it (directories `0755`, files `0644`; the state-compaction
+originals stay `0700` / `0600`, and a symbolic link is refused). The receiving agent reads it with the
+framework tool `artifact_read` (`ref` = the `artifact://orchestrator--delivered/…` reference in the
+substituted value, optional `offset`); any other scope is `ART_001`. The setting is the same
+directory that state compaction uses (the namespaces differ: `orchestrator--state` vs
+`orchestrator--delivered`). Without it, a graph that declares `overflow: reference` is refused
+(`GRAPH_001`) at deploy validation and when a run starts, and local `aaestro run` cannot run such a
+node (it has no deployment to keep the original for). Delivered originals are not pruned
+automatically yet (#924). A container started before the setting existed has no such mount — redeploy.
+
 ## Runs
 
 A run drives a deployed graph. Because the deployment knows where its agents are, submitting
@@ -2173,6 +2190,46 @@ answers `"node": true` without `valid_until`, and a newer enforcement point then
 `access registry answer malformed` (ERROR) on every such call and drops
 `aaestro_access_registry_reachable` to 0 until the registry is upgraded. A malformed `run_id` is `400` (`VAL_002`). The bearer is the callee's own
 identity, as in `verify`.
+
+### `POST /v1/access/a2a/deliver` — the callee
+
+```json
+{"ticket_hash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "run_id": "<the delegated task's run_id>", "a2a_task_id": "<task id>", "output": {"findings": "…"}}
+```
+
+```json
+{"output": {"findings": {"summary": "…", "artifact_ref": "artifact://orchestrator--delivered/…", "tokens": 9120}}}
+```
+
+The body is `{ticket_hash, run_id, a2a_task_id, output}` (`ticket_hash` is 64 hex characters of sha256;
+a `caller` or deployment field is refused with `400`). The callee hands a completed A2A answer's
+`output` here before replying, when its connection declares a `response_budget` (#372); the callee knows which callers are budgeted from the runtime's
+`AAESTRO_A2A_BUDGETED` (names only — the budget values are the control plane's). The control plane
+applies the budget of the `caller → callee` connection in the caller's graph and returns `{"output": …}`:
+
+- Within budget (or no budget), `output` comes back unchanged. Over budget, the biggest top-level
+  values are replaced by `{summary, artifact_ref, tokens}` (`reference`, the summary is the first
+  200 characters) or `{summary, tokens}` (`truncate`); `fail` is `VAL_002` (`details.kind: budget`).
+  If several connections join the same two agents, the smallest `tokens` wins.
+- `reference` writes the original into the **caller's** delivered directory, in the caller's
+  deployment (see above; for a cross-deployment call, the caller's side), so only the caller can read
+  it. Without `orchestrator.state_artifact_root` or a deployment, it is `GRAPH_001`. A reference in
+  the answer to an original the callee itself received is copied into the caller's directory and
+  rewritten; a reference with no original behind it is treated as a raw value and budgeted again.
+- The bearer is the callee's own identity. The caller, its deployment and its graph are not claimed
+  by the callee: they come from the registry's record of the ticket this callee verified (allowed),
+  kept until the ticket's expiry plus the longest task deadline (`VERIFIED_TICKET_KEEP_S`). A missing
+  or expired record, another callee's record, an invented hash, a revoked caller, or no connection
+  from the caller's graph is `403` (`ACC_001`). The A2A entry (registry mode) passes the verified
+  ticket hash along; a task without a ticket fails with `ACC_001` instead of sending the original.
+  The body limit is 4 MiB.
+- Delivery failure fails the task: the callee never sends the original instead. The task's
+  remaining time is the deadline (`TO_001`).
+- A deployment in token mode (no registry) that declares a `response_budget` is refused with
+  `VAL_002` (at deployment, re-attach and restart alike) — the caller name there cannot be trusted.
+- Upgrade the control plane (this route) first. A budget is added to a running graph by
+  redeploying it: the callee's env is fixed at start, and a callee on an older agentd image ignores
+  it and answers without a budget (rebuild custom images on the new base).
 
 ## Operational notes
 

@@ -21,6 +21,7 @@ from aaestro.agentd.__main__ import (
     load_manifest,
 )
 from aaestro.agentd.echo import EchoExecutor
+from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
 from aaestro.core.agent import TaskStatus
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import AgentManifest
@@ -331,7 +332,8 @@ async def test_every_advertised_tool_is_runnable(monkeypatch):
 
     for spec in executor.tool_schemas:
         assert executor.binding.tools.timeout_for(spec.name) >= 0.0
-        assert spec.name in executor.binding.tools._skills
+        # artifact_read 는 프레임워크 tool 이라 registry 가 직접 실행한다 (#372)
+        assert spec.name == ARTIFACT_READ_TOOL or spec.name in executor.binding.tools._skills
 
 
 def test_mcp_tools_carry_their_schema():

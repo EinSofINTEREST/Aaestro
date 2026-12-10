@@ -212,6 +212,7 @@ RICH_GRAPH: dict[str, Any] = {
                 "output_map": {"busy": "output.busy"},
                 "retry": 1,
                 "timeout_s": 30,
+                "input_budget": {"tokens": 4000, "overflow": "truncate"},
                 "model": {
                     "provider": "anthropic",
                     "name": "claude-haiku-4-5",
@@ -239,7 +240,13 @@ RICH_GRAPH: dict[str, Any] = {
             {"from": "sub", "to": "screen"},
             {"from": "screen", "to": "END"},
         ],
-        "connections": [{"caller": "watcher", "callee": "sub"}],
+        "connections": [
+            {
+                "caller": "watcher",
+                "callee": "sub",
+                "response_budget": {"tokens": 2000, "overflow": "reference"},
+            }
+        ],
         "service": {
             "idle": {"min_delay_s": 30, "max_delay_s": 600, "multiplier": 2.0},
             "max_failure_streak": 5,

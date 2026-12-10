@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
 
 import structlog
 
+from aaestro.artifacts.tool import ARTIFACT_READ_SPEC, ARTIFACT_READ_TOOL
 from aaestro.core.agent import ComponentHealth, HealthState, HealthStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
 from aaestro.core.markers import defang
@@ -256,6 +257,7 @@ def build_tool_registry(
     agent: str,
     with_memory: bool = False,
     with_peers: bool = False,
+    with_artifacts: bool = False,
     mcp_schemas: Mapping[str, Mapping[str, Any]] | None = None,
     mcp_descriptions: Mapping[str, str] | None = None,
     model_chain: ModelConfig | None = None,
@@ -273,6 +275,8 @@ def build_tool_registry(
             거부되어 루프에 빠집니다.
         with_memory: Register the framework ``memory_search`` tool — memory 가
             붙지 않았는데 노출하면 모델이 부를 수 없는 tool 을 본다.
+        with_artifacts: Register the framework ``artifact_read`` tool — 전달 예산이 치환한
+            원문을 읽는 창구. 광고는 태스크마다 executor 가 고른다 (#372).
         mcp_schemas: Namespaced tool name to its input schema — 이름만 담으면
             모델이 인자를 채울 수 없다.
         mcp_descriptions: Namespaced tool name to the server's own description —
@@ -364,6 +368,16 @@ def build_tool_registry(
                 tool=ASK_PEER_TOOL,
             )
         registry[ASK_PEER_TOOL] = ASK_PEER_SPEC
+
+    if with_artifacts:
+        if ARTIFACT_READ_TOOL in registry:
+            raise _module_error(
+                ErrorCode.MOD_002,
+                f"tool name is reserved by the framework: {ARTIFACT_READ_TOOL}",
+                agent,
+                tool=ARTIFACT_READ_TOOL,
+            )
+        registry[ARTIFACT_READ_TOOL] = ARTIFACT_READ_SPEC
 
     return registry
 
@@ -676,6 +690,8 @@ class Bootstrap:
             with_memory=bool(self._manifest.spec.memory.spaces),
             # A2A 를 켠 에이전트만 위임 창구를 본다 (03 Rule 1)
             with_peers=self._manifest.spec.a2a.enabled,
+            # 치환된 입력은 어느 에이전트에게나 올 수 있다 — 광고 여부는 태스크마다 정한다
+            with_artifacts=True,
             # 스키마를 흘리지 않으면 모델이 MCP tool 의 인자를 채울 수 없다
             mcp_schemas=self._mcp.schemas() if self._mcp is not None else None,
             mcp_descriptions=self._mcp.descriptions() if self._mcp is not None else None,

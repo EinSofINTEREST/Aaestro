@@ -196,7 +196,7 @@ RT_011:  이미 진행 중인 이미지 빌드 — 중복 요청 거부 (상태 
          저장소를 같이 쓰는 다른 프로세스의 빌드도 막고, 굽던 프로세스가 죽으면 임대 만료 뒤 풀린다 (#850)
 RT_012:  굽지 않았거나 빌드가 실패했거나 기록의 태그가 띄울 태그와 다른 커스텀 이미지 — 배포 거부 (상태 충돌, HTTP 409)
 
-GRAPH_001: 토폴로지 검증 실패
+GRAPH_001: 토폴로지 검증 실패 / 전달 예산 `reference` 를 둘 원문 저장소 (`orchestrator.state_artifact_root`) · 배포를 알 수 없음 (04 Delivery Budget, 노드 입력 · A2A 응답)
 GRAPH_002: Node 실행 실패 (에이전트 에러 wrapping)
 GRAPH_003: State schema 불일치 / 병합 실패
 GRAPH_004: Max iterations 초과 (mission)
@@ -252,7 +252,7 @@ NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에�
         (`http_errors.unroutable_problem`, #462). 셋 다 자격이 있는 호출자만 본다 — 자격이 없으면
         라우팅 전에 401 이다
 
-ART_001: Artifact 스코프 미선언 / 접근 거부
+ART_001: Artifact 스코프 미선언 / 접근 거부 — `artifact_read` 가 전달 원문 스코프 밖의 ref 나 원문 저장소가 없는 에이전트에서 거절하는 경우 포함
 ART_002: Artifact quota 초과 — 저장 거부
 
 STOR_001: Checkpoint 저장 실패

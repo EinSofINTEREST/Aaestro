@@ -62,6 +62,22 @@ class Ticket:
     expires_at: float
 
 
+@dataclass(frozen=True)
+class VerifiedTicket:
+    """A ticket a callee verified — who called it, kept for the inbound task's lifetime (#372).
+
+    응답 전달이 호출자 · 그 배포를 이 기록으로 정한다 — 피호출자가 본문으로 주장하는 값을 믿지
+    않게. 표 자체 (TTL · 엣지당 정리) 와 따로 남는다: 표가 지워진 뒤에도 진행 중 태스크가 전달한다.
+    """
+
+    callee_hash: str
+    """표를 확인한 피호출자 신원의 해시 — 다른 피호출자는 이 기록으로 전달하지 못한다."""
+    ticket_hash: str
+    caller_hash: str
+    """표를 발급받은 호출자 신원의 해시 — 그 신원이 배포 · 그래프를 정한다."""
+    expires_at: float
+
+
 @runtime_checkable
 class AccessStore(Protocol):
     def put_identity(self, identity: Identity) -> None: ...
@@ -90,6 +106,14 @@ class AccessStore(Protocol):
         ...
 
     def ticket(self, ticket_hash: str) -> Ticket | None: ...
+    def put_verified(self, record: VerifiedTicket, now: float) -> None:
+        """Keep a verification, dropping expired ones — 버전은 올리지 않는다 (판정이 아니다).
+
+        같은 (피호출자, 표) 를 다시 확인하면 늦은 만료를 남긴다.
+        """
+        ...
+
+    def verified(self, callee_hash: str, ticket_hash: str) -> VerifiedTicket | None: ...
 
     def touch(self) -> int:
         """Bump the version for a change that has no record — a declaration file changed."""
@@ -105,6 +129,7 @@ class InMemoryAccessStore:
     _identities: dict[str, Identity] = field(default_factory=dict)
     _rules: dict[str, Rule] = field(default_factory=dict)
     _tickets: dict[str, Ticket] = field(default_factory=dict)
+    _verified: dict[tuple[str, str], VerifiedTicket] = field(default_factory=dict)
     _version: int = 0
 
     def put_identity(self, identity: Identity) -> None:
@@ -163,6 +188,18 @@ class InMemoryAccessStore:
     def ticket(self, ticket_hash: str) -> Ticket | None:
         return self._tickets.get(ticket_hash)
 
+    def put_verified(self, record: VerifiedTicket, now: float) -> None:
+        for key, found in list(self._verified.items()):
+            if found.expires_at <= now:
+                del self._verified[key]
+        key = (record.callee_hash, record.ticket_hash)
+        held = self._verified.get(key)
+        if held is None or held.expires_at < record.expires_at:
+            self._verified[key] = record
+
+    def verified(self, callee_hash: str, ticket_hash: str) -> VerifiedTicket | None:
+        return self._verified.get((callee_hash, ticket_hash))
+
     def touch(self) -> int:
         self._version += 1
         return self._version
@@ -175,7 +212,20 @@ def _order(rule: Rule) -> tuple[float, str]:
     return (rule.created_at, rule.rule_id)
 
 
-_SCHEMA = """
+_VERIFIED_TABLE = """
+CREATE TABLE IF NOT EXISTS verified_tickets (
+    callee_hash TEXT NOT NULL,
+    ticket_hash TEXT NOT NULL,
+    caller_hash TEXT NOT NULL,
+    expires_at  REAL NOT NULL,
+    PRIMARY KEY (callee_hash, ticket_hash)
+);
+CREATE INDEX IF NOT EXISTS verified_tickets_by_expiry ON verified_tickets (expires_at);
+"""
+"""표 확인 기록 (#372) — ``IF NOT EXISTS`` 라 이 표가 없는 옛 파일도 열 때 만들어진다."""
+
+_SCHEMA = (
+    """
 CREATE TABLE IF NOT EXISTS identities (
     credential_hash TEXT PRIMARY KEY,
     agent           TEXT NOT NULL,
@@ -216,6 +266,8 @@ CREATE TABLE IF NOT EXISTS registry_version (
 );
 INSERT OR IGNORE INTO registry_version (id, version) VALUES (1, 0);
 """
+    + _VERIFIED_TABLE
+)
 
 
 @dataclass
@@ -421,6 +473,24 @@ class SqliteAccessStore:
             ).fetchone()
         return Ticket(**dict(row)) if row else None
 
+    def put_verified(self, record: VerifiedTicket, now: float) -> None:
+        with self._transaction() as conn:
+            conn.execute("DELETE FROM verified_tickets WHERE expires_at <= ?", (now,))
+            conn.execute(
+                "INSERT INTO verified_tickets VALUES (?,?,?,?) "
+                "ON CONFLICT (callee_hash, ticket_hash) "
+                "DO UPDATE SET expires_at = max(expires_at, excluded.expires_at)",
+                (record.callee_hash, record.ticket_hash, record.caller_hash, record.expires_at),
+            )
+
+    def verified(self, callee_hash: str, ticket_hash: str) -> VerifiedTicket | None:
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT * FROM verified_tickets WHERE callee_hash = ? AND ticket_hash = ?",
+                (callee_hash, ticket_hash),
+            ).fetchone()
+        return VerifiedTicket(**dict(row)) if row else None
+
     def touch(self) -> int:
         with self._transaction() as conn:
             return _bump(conn)
@@ -463,4 +533,11 @@ def _rule(row: sqlite3.Row) -> Rule:
     )
 
 
-__all__ = ["AccessStore", "Identity", "InMemoryAccessStore", "SqliteAccessStore", "Ticket"]
+__all__ = [
+    "AccessStore",
+    "Identity",
+    "InMemoryAccessStore",
+    "SqliteAccessStore",
+    "Ticket",
+    "VerifiedTicket",
+]

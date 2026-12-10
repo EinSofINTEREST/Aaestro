@@ -8,6 +8,7 @@ from __future__ import annotations
 import pytest
 from prometheus_client import CollectorRegistry
 
+from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
 from aaestro.core.agent import HealthState
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import McpServerSpec
@@ -358,7 +359,7 @@ async def test_client_satisfies_the_bootstrap_launcher_contract():
         mcp_launcher=client,
     ).run()
 
-    assert set(result.tools) == {"mcp__filesystem__read_file"}
+    assert set(result.tools) == {"mcp__filesystem__read_file", ARTIFACT_READ_TOOL}
 
 
 async def test_tool_missing_on_a_live_session_is_counted_as_unknown():

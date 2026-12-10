@@ -98,7 +98,7 @@ class RoutedClients(Mapping[str, "ControlClient"]):
         """이 태스크를 받을 레플리카 — run 의 배포 안에서 task_id 해시로 고정한다. 없으면 None."""
         deployment = None
         if self._store is not None:
-            deployment = self._deployment_of(run_id)
+            deployment = self.deployment_of(run_id)
             if deployment is None:
                 # 배포에 묶이지 않은 run — 배포가 하나뿐이라고 아무 쪽으로나 보내지 않는다
                 log.error(
@@ -116,7 +116,7 @@ class RoutedClients(Mapping[str, "ControlClient"]):
                 return None
             raise
 
-    def _deployment_of(self, run_id: str | None) -> str | None:
+    def deployment_of(self, run_id: str | None) -> str | None:
         """run 기록의 배포 — 기록이 없거나 배포가 비어 있으면 None."""
         if self._store is None or run_id is None:
             return None
