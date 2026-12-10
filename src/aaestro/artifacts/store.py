@@ -204,6 +204,7 @@ class FilesystemArtifactStore:
     def put_blocking(self, key: str, data: bytes) -> str:
         """``put`` 의 동기 핵심 — 스레드 안에서 잠금을 쥔 채 쓰려는 호출자가 쓴다."""
         key = validate_key(key, for_write=True)
+        self._check_scope()
         try:
             self._write_atomic(key, data)
         except OSError as err:
@@ -275,6 +276,11 @@ class FilesystemArtifactStore:
             Path(tmp_name).unlink(missing_ok=True)
             raise
 
+    def _check_scope(self) -> None:
+        """스코프 이름이 상한을 넘으면 파일시스템 접근 전에 거절한다 (parse_ref 와 같은 규칙)."""
+        if len(self.scope) > MAX_SCOPE_CHARS:
+            raise invalid_key("scope is too long", limit=MAX_SCOPE_CHARS)
+
     def _path_for(self, key: str) -> Path:
         """key 를 저장 경로로 — 검증된 key 만 들어온다."""
         resolved = inside(self.root / self.scope, self.root / self.scope / key)
@@ -308,6 +314,7 @@ class FilesystemArtifactStore:
                 STORAGE/``STOR_003`` if the delete fails.
         """
         key = validate_key(key)
+        self._check_scope()
         try:
             await asyncio.to_thread(self._delete, key)
         except OSError as err:

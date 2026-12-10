@@ -353,6 +353,23 @@ async def test_over_limit_keys_are_val_002_without_touching_the_filesystem(store
     assert list(tmp_path.iterdir()) == []
 
 
+async def test_store_scope_over_255_is_val_002_for_put_and_delete_without_touching_the_fs(tmp_path):
+    long_store = FilesystemArtifactStore(root=tmp_path, scope="s" * 256)
+
+    for call in (long_store.put("k", b"x"), long_store.delete("k")):
+        with pytest.raises(AaestroError) as exc_info:
+            await call
+        assert exc_info.value.code == ErrorCode.VAL_002
+        assert exc_info.value.details == {"reason": "scope is too long", "limit": MAX_SCOPE_CHARS}
+    assert list(tmp_path.iterdir()) == []
+
+
+async def test_store_scope_of_255_can_put(tmp_path):
+    ok_store = FilesystemArtifactStore(root=tmp_path, scope="s" * 255)
+
+    assert await ok_store.get(await ok_store.put("k", b"x")) == b"x"
+
+
 def test_the_delivery_key_and_ref_fit_within_the_store_limits():
     # core 는 artifacts 를 import 하지 못해 자기 상수를 따로 쥔다 — 관계는 여기서 지킨다
     from aaestro.core.agent import _DELIVERED_KEY_MAX_CHARS, _DELIVERED_REF_PREFIX
