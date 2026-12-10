@@ -487,3 +487,18 @@ def test_scored_entry_estimated_tokens_uses_the_shared_estimator(monkeypatch):
     monkeypatch.setattr(recall_module, "estimate_tokens", lambda value: 42)
 
     assert item.estimated_tokens() == 42
+
+
+def test_token_text_accepts_mixed_type_dict_keys():
+    from aaestro.memory.recall import token_text
+
+    assert token_text({1: "a", "b": 2}) == '{"1": "a", "b": 2}'
+    assert token_text({"b": 1, "a": [{2: 3}]}) == '{"a": [{"2": 3}], "b": 1}'
+
+
+def test_token_text_keeps_both_values_when_normalized_keys_collide():
+    from aaestro.memory.recall import token_text
+
+    text = token_text({1: "a", "1": "b", "z": {2: "x", "2": "y"}})
+
+    assert all(part in text for part in ('"a"', '"b"', '"x"', '"y"'))

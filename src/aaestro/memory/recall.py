@@ -52,7 +52,29 @@ def token_text(value: Any) -> str:
     """
     if isinstance(value, str):
         return value
-    return json.dumps(value, sort_keys=True, ensure_ascii=False, default=str)
+    try:
+        return json.dumps(_string_keys(value), sort_keys=True, ensure_ascii=False, default=str)
+    except _KeyCollisionError:
+        # 정규화 뒤 키가 겹치면 하나가 사라진다 — 원문이 되는 글이라 정렬 없이 그대로 직렬화한다
+        return json.dumps(value, ensure_ascii=False, default=str)
+
+
+class _KeyCollisionError(Exception):
+    """정규화한 dict 키가 서로 겹침."""
+
+
+def _string_keys(value: Any) -> Any:
+    """dict 키를 JSON 문자열로 먼저 바꾼다 — 섞인 타입 키가 정렬에서 TypeError 를 내지 않게."""
+    if isinstance(value, dict):
+        out = {
+            (k if isinstance(k, str) else json.dumps(k)): _string_keys(v) for k, v in value.items()
+        }
+        if len(out) != len(value):
+            raise _KeyCollisionError
+        return out
+    if isinstance(value, list | tuple):
+        return [_string_keys(v) for v in value]
+    return value
 
 
 def estimate_tokens(value: Any) -> int:
