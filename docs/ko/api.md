@@ -2243,6 +2243,9 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
 | `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L] [--deployment <id>]` |
+| `GET /v1/tasks` · `GET /v1/agents/{name}/tasks` | `aaestro agent-tasks [<name>] [--deployment <id>]` |
+| `POST /v1/agents/{name}/steer` | `aaestro agent-steer <name> "<text>" [--task <ref>] [--by <who>] [--deployment <id>]` |
+| `GET /v1/agents/{name}/steers/{id}` | `aaestro agent-steer-status <name> <steer id> [--deployment <id>]` |
 
 이 명령들은 `--control-url` 과 `--control-token` (또는 `AAESTRO_CONTROL_TOKEN`) 을 받는다.
 `agent-push` 는 디렉토리를 읽되 `__pycache__` 같은 캐시 디렉토리는 건너뛰고 심볼릭 링크는
@@ -2254,6 +2257,12 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
 보내지 않는다. 실행 도중 취소는 못 한다 (run id 가 응답과 함께 온다) —
 취소하려면 `stream` 으로 보낸다. `stream` 은 응답 헤더 `x-aaestro-run` 으로 id 를 먼저 주고, 그 id 로
 `POST /v1/runs/{run_id}/cancel` 을 부른다.
+
+`agent-tasks` 는 서버의 답 (`tasks` · `unreachable` · `agentd_outdated`, 전체 조회는 `skipped` 도) 을 그대로
+출력하고, `--deployment` 는 에이전트와 함께만 받는다. `agent-steer` 는 접수만 한다 — 영수증과 결말을 확인할
+`agent-steer-status` 명령을 출력한다. steer 를 모르는 실행기 (501) 와 모호한 대상 (`ambiguous` ·
+`replicas_unanswered`, 후보 `tasks` 포함) 은 0 이 아닌 코드로 끝나며 후자는 `--task <ref>` 로 다시 보내라는
+hint 를 함께 낸다. `agent-steer-status` 는 일부 레플리카가 답하지 않으면 `record: null` 과 안내를 출력한다.
 
 `aaestro validate` 를 표에서 뺀 것은 의도적이다 — 저장소를 직접 읽는 **로컬** 명령이고
 control plane 플래그를 받지 않는다. 저장하지 않은 초안을 검증하는 원격 대응이
