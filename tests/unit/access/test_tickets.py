@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import sqlite3
 from pathlib import Path
 
@@ -336,6 +337,25 @@ def test_a_steward_called_across_deployments_has_no_connection_budget(tmp_path):
     _, _, budget = registry.response_budget(steward, credential_hash(ticket))
 
     assert budget is None
+
+
+def test_a_steward_call_with_a_revoked_caller_is_refused_at_delivery(tmp_path):
+    """verify 뒤 호출자가 회수되면 권한 에이전트 예외도 ACC_001 이다 (#933)."""
+    registry, _, caller, _, _ = _split_graph_world(tmp_path)
+    registry.stewards = frozenset({"other"})
+    registry.baselines = {
+        ResourceKind.A2A: A2ABaseline(registry.catalog, registry.store, stewards=registry.stewards)
+    }
+    steward = registry.issue_identity("other", "dep-2", graph="g2")
+    ticket, _ = registry.issue_ticket(caller, "other")
+    assert registry.verify_ticket(steward, ticket).allowed
+    held = registry.store.identity(credential_hash(caller))
+    registry.store.put_identity(dataclasses.replace(held, revoked_at=1.0))
+
+    with pytest.raises(AaestroError) as err:
+        registry.response_budget(steward, credential_hash(ticket))
+
+    assert err.value.code == ErrorCode.ACC_001
 
 
 def test_the_tightest_response_budget_wins_among_parallel_connections(tmp_path):

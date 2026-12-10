@@ -502,7 +502,12 @@ class AccessRegistry:
             and caller.graph
             else None
         )
-        if caller is not None and found is None and identity.agent in self.stewards:
+        if (
+            caller is not None
+            and caller.revoked_at is None
+            and found is None
+            and identity.agent in self.stewards
+        ):
             # 권한 에이전트 호출은 연결이 아니라 설정이 허가한다 — 적용할 연결 예산이 없다 (#933)
             return identity, caller, None
         if caller is None or found is None:
