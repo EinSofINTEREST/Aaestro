@@ -60,15 +60,16 @@ class DeliveredArtifactStore:
 
         원문을 저장하고 참조를 돌려줍니다 — 저장소 구현의 오류는 그대로 전파합니다.
         """
-        # put 이 취소되면 아래 chmod 가 돌지 않아 0600 파일이 남을 수 있다 — 그 참조는 전달되지
-        # 않고, key 가 내용 주소라 같은 값의 다음 put 이 다시 연다
+        key = validate_key(key, for_write=True)
+        # 파일은 inner 가 교체 전에 0644 로 만들므로 링크 거절을 쓰기 전에 한다 (대상에 읽을 수 있는
+        # 파일이 남지 않게). 쓴 뒤 취소돼도 파일은 이미 읽을 수 있고 디렉토리는 다음 put 이 연다
+        await asyncio.to_thread(self._levels, key)
         ref = await self.inner.put(key, data)
-        await asyncio.to_thread(self._open_up, validate_key(key, for_write=True))
+        await asyncio.to_thread(self._open_up, key)
         return ref
 
-    def _open_up(self, key: str) -> None:
-        # 쓰기는 파일을 0600, 새 디렉토리를 umask 로 만든다 — 네임스페이스부터 파일까지 연다
-        # inner.root 는 runtime 이 bind-mount 하는 디렉토리 — 모드를 그대로 가져가므로 같이 연다
+    def _levels(self, key: str) -> list[Path]:
+        """루트부터 파일까지의 경로 — 링크가 하나라도 있으면 거절한다."""
         *dirs, name = key.split("/")
         path = self.inner.root / self.inner.scope
         levels = [self.inner.root, path]
@@ -79,6 +80,12 @@ class DeliveredArtifactStore:
         # chmod 는 링크를 따른다 — 링크 대상 (state 원문 등) 이 0755 / 0644 로 열린다
         if any(level.is_symlink() for level in levels):
             raise storage_error("delivered artifact path is a symbolic link")
+        return levels
+
+    def _open_up(self, key: str) -> None:
+        # 새 디렉토리는 umask 로 만들어진다 — 네임스페이스부터 파일까지 연다
+        # inner.root 는 runtime 이 bind-mount 하는 디렉토리 — 모드를 그대로 가져가므로 같이 연다
+        levels = self._levels(key)
         for level in levels[:-1]:
             level.chmod(DELIVERED_DIR_MODE)
         levels[-1].chmod(DELIVERED_FILE_MODE)
@@ -91,4 +98,5 @@ class DeliveredArtifactStore:
 def delivered_store(state_root: Path, deployment: str, agent: str) -> DeliveredArtifactStore:
     """The store for one (deployment, agent). / 한 (배포, 에이전트) 의 저장소."""
     root = delivered_root(state_root, deployment, agent)
-    return DeliveredArtifactStore(FilesystemArtifactStore(root=root, scope=DELIVERED_SCOPE))
+    inner = FilesystemArtifactStore(root=root, scope=DELIVERED_SCOPE, file_mode=DELIVERED_FILE_MODE)
+    return DeliveredArtifactStore(inner)

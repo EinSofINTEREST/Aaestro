@@ -147,10 +147,12 @@ class FilesystemArtifactStore:
     Attributes:
         root: 저장 루트.
         scope: 이 저장소가 쓰는 스코프 이름 — 참조에 실립니다.
+        file_mode: 설정하면 교체 전에 임시 파일에 이 모드를 건다 (기본은 mkstemp 의 0600).
     """
 
     root: Path
     scope: str = "local"
+    file_mode: int | None = None
 
     def __post_init__(self) -> None:
         self.root = Path(self.root)
@@ -242,6 +244,9 @@ class FilesystemArtifactStore:
                 raise
             with handle:
                 handle.write(data)
+                if self.file_mode is not None:
+                    # 교체 뒤에 chmod 하면 같은 key 의 재쓰기가 읽는 쪽에 0600 파일을 잠시 보인다
+                    os.fchmod(handle.fileno(), self.file_mode)
             Path(tmp_name).replace(target)
         except BaseException:
             Path(tmp_name).unlink(missing_ok=True)

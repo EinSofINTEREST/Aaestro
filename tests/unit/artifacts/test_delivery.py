@@ -97,7 +97,7 @@ async def test_put_through_a_linked_store_root_is_refused_and_leaves_the_target_
     assert caught.value.code == ErrorCode.STOR_003
     assert caught.value.details == {}
     assert _mode(target) == 0o700
-    assert _mode(target / DELIVERED_SCOPE / "a" / "k") == 0o600
+    assert not (target / DELIVERED_SCOPE).exists()  # 링크는 쓰기 전에 거절된다
 
 
 def test_delivered_key_is_deterministic_and_input_sensitive() -> None:
@@ -138,3 +138,55 @@ def test_delivered_root_takes_only_single_path_segments(tmp_path, deployment, ag
 
     assert caught.value.code == ErrorCode.VAL_002
     assert ".." not in str(caught.value.details)
+
+
+def _spy_replace(monkeypatch: pytest.MonkeyPatch, seen: list[int]) -> None:
+    from pathlib import Path as _Path
+
+    original = _Path.replace
+
+    def spy(self: Path, target: Path) -> Path:
+        seen.append(_mode(self))
+        return original(self, target)
+
+    monkeypatch.setattr(_Path, "replace", spy)
+
+
+async def test_put_same_key_twice_replaces_with_a_readable_temp_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = delivered_store(tmp_path, "dep", "writer")
+    await store.put("k", b"x")
+    seen: list[int] = []
+    _spy_replace(monkeypatch, seen)
+
+    with _umask(0o077):
+        await store.put("k", b"x")
+
+    assert seen == [0o644]
+
+
+async def test_put_interrupted_after_replace_leaves_file_readable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = delivered_store(tmp_path, "dep", "writer")
+    await store.put("k", b"x")
+
+    def boom(self: object, key: str) -> None:
+        raise RuntimeError("cancelled before chmod")
+
+    monkeypatch.setattr(type(store), "_open_up", boom)
+    with _umask(0o077), pytest.raises(RuntimeError):
+        await store.put("k", b"x")
+
+    namespace = tmp_path / DELIVERED_SCOPE / "dep" / "writer" / DELIVERED_SCOPE
+    assert _mode(namespace / "k") == 0o644
+
+
+async def test_store_without_file_mode_still_writes_0600(tmp_path: Path) -> None:
+    store = FilesystemArtifactStore(root=tmp_path, scope="local")
+
+    with _umask(0o000):
+        await store.put("k", b"x")
+
+    assert _mode(tmp_path / "local" / "k") == 0o600
