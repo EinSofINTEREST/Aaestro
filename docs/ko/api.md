@@ -666,6 +666,8 @@ WARN `artifact scope not writable` (`agent`, `scope`) 을 남기고 health 를 `
 
 artifact key 는 512자 이하이고 `/` 로 나뉜 조각은 각 255자 이하, 참조는 779자 (스코프는 255자) 이하다 — 넘으면 저장소 API (put · get · delete · 참조 해석) 가 `VAL_002` 로 거절한다 (값은 싣지 않고 사유와 상한만 싣는다).
 
+그 밖의 저장소 에러도 key · 참조를 싣지 않는다. 싣는 것은 많아야 스코프 이름 (`ART_001`, 다른 스코프를 가리킨 참조의 `NF_001`) 과 예외 종류 (`STOR_003`) 뿐이고, 없는 artifact 의 `NF_001` 은 details 가 비어 있다. 문자열이 아닌 key · 참조도 `VAL_002` 다.
+
 group · global 은 "에이전트 간 볼륨 공유 금지" 의 예외다: 소속이 접근 경계이고 비멤버는 group 볼륨을
 받지 않는다. 이름은 선언 볼륨 (`aaestro-<agent>.<name>`) 과 겹칠 수 없다: group · global 은 `aaestro.` 로
 시작하고, 매니페스트는 `artifacts` 라는 볼륨을 선언할 수 없다 (`VAL_002` — local 볼륨 이름이다).
@@ -974,12 +976,18 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 그 태스크의 프롬프트 캐시 prefix 가 깨진다). 같은 경계에 쌓인 여러 지시는 user 턴 하나가 된다.
 모델이 태스크 입력과 구분할 수 있게 각 지시 앞에 `[operator steer]` 가 붙는다. tool 결과가 이미
 `user` 역할로 가는 provider 에서는 지시를 두 번째 `user` 메시지로 보내지 않고 그 메시지 뒤에 붙인다.
+모델이 최종 답 (tool 호출 없음) 을 돌려준 순간도 턴 경계다: 지시가 기다리고 있고 turn 상한이 한 턴을
+더 남기면, 에이전트는 그 답을 assistant 턴으로 두고 지시를 user 턴으로 붙여 모델을 한 번 더 부른다.
+태스크의 출력 — 그리고 스트림의 하나뿐인 `done` 이벤트 — 은 그 마지막 호출의 답이고, 대체된 답이 아니다.
+대체된 답의 글은 이미 `token` 이벤트로 나갔으므로 스트림 소비자는 마지막 `done` 의 출력을 결과로 삼는다.
+글이 없거나 공백뿐인 답은 모델에 되돌려 보내지 않고, 지시가 바로 앞 턴에 이어 붙는다.
 
-**반영되지 않을 수도 있다.** 다음 턴 경계가 오기 전에 태스크가 끝나면 — 모델이 이미 최종 답을
-쓰고 있었거나, 모델 호출이 실패했거나, turn 상한에 닿았거나, 태스크가 취소됐으면 — 지시는 버려진다
-(tool 호출의 실패는 태스크를 끝내지 않는다 — 오류 결과로 모델에 돌아간다).
-`queued` 는 약속이 아니다. 에이전트는 `WARN` 을 남기고 (`steer dropped, task ended before the
-next turn boundary` — `agent`, `task_id`, `run_id`, 누가 냈는지) 그 밖의 일은 일어나지 않는다.
+**반영되지 않을 수도 있다.** 기다린 경계 뒤에 모델 호출이 없거나 — turn 상한에 닿았거나 — 다음
+턴 경계가 오기 전에 태스크가 끝나면 — 모델 호출이 실패했거나, 태스크가 취소됐거나 timeout 이면 —
+지시는 버려진다 (tool 호출의 실패는 태스크를 끝내지 않는다 — 오류 결과로 모델에 돌아간다).
+`queued` 는 약속이 아니다. 에이전트는 `WARN` 을 남기고 (`steer dropped, turn limit reached` 또는
+`steer dropped, task ended before the next turn boundary` — `agent`, `task_id`, `run_id`, 누가
+냈는지) 그 밖의 일은 일어나지 않는다.
 run 의 결과를 확인하고, 방향이 중요했다면 다시 제출한다. 스트림 소비자는 지시가 대화에 들어간
 순간 `steer` 이벤트를 보고, 버려졌으면 보지 못한다. 이벤트는 지시가 대화에 붙었다는 것까지만
 말한다 — 모델은 다음 호출에서 읽고, 그 호출은 실패할 수 있다.
@@ -1018,7 +1026,7 @@ steer 할 수 없는 것: 턴 경계는 LLM tool 루프에만 있고, 에이전�
 control plane 아래, 에이전트 자신의 Control API (runtime 토큰만 — 다른 라우트와 같은 인증 · 식별자
 검증 · 4 MiB 본문 상한) 에는 실행 중인 태스크를 참조로 지목하고 지시가 어떻게 됐는지 따라가는 라우트
 셋이 있다. runtime 은 이것을 모든 레플리카에 묻는다 (아래). 이를 쓰는 control plane 라우트는 후속 (#937)
-이고, 마지막 경계에 닿은 steer 를 위한 한 턴 더 (#935), 커스텀 실행기의 `intervene` 훅 (#940) 도 후속이다.
+이고, 커스텀 실행기의 `intervene` 훅 (#940) 도 후속이다.
 
 | 에이전트 라우트 | |
 |---|---|
@@ -1042,19 +1050,23 @@ Control 태스크에는 들어가지 않는다. 같은 키가 겹쳐 돌면 다�
 에서는 여전히 지목할 수 없다.
 
 `SteerRecord` 필드: `steer_id`, `task_id`, `ref`, `state` (`queued` · `applied` · `dropped`), `turn`
-(applied 일 때 — 실행기가 지시를 넣은 회차), `reason` (dropped 일 때: `task_ended` · `turn_limit` — `turn_limit` 은 아직 어떤 코드도 내지 않는다. 마지막 턴 처리 (#935) 부터 나온다),
-`text_chars`, `queued_at`, `resolved_at`. 본문은 레코드에 없다. 태스크가 끝날 때 남은 `queued` 는
-`dropped` (`task_ended`) 가 된다 — 기본 실행기와 커스텀 실행기가 에이전트의 같은 추적을 쓴다.
+(applied 일 때 — 실행기가 지시를 넣은 회차), `reason` (dropped 일 때: `task_ended` · `turn_limit`),
+`text_chars`, `queued_at`, `resolved_at`. 본문은 레코드에 없다. 기본 실행기는 다음 모델 호출이 없는
+경계 (최종 답, 마지막 허용 회차의 tool 결과) 에서 기다린 지시를 `turn_limit` 으로 남긴다. 태스크가
+끝날 때 남은 `queued` 는 `dropped` (`task_ended`) 가 된다 — 기본 실행기와 커스텀 실행기가 에이전트의
+같은 추적을 쓴다.
 
 `steerable` · `unsteerable` 은 참고 정보이지 강제 조건이 아니다. 칸을 기다리는 중 (`not_started`) 인 `ref` 는
 실행기 창구가 아직 없어 `404` (`NF_001`) 다. `turn_limit` 인 실행에 보낸 지시는 `202` 로 접수되지만 반영되지
-않고, 태스크가 끝나면 `dropped` (`task_ended`) 가 된다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고
+않는다 — 기본 실행기는 `dropped` (`turn_limit`) 로 남기되 그 마지막 모델 호출이 실패 · 취소 · timeout 으로 끝나면
+`dropped` (`task_ended`) 이고, 커스텀 실행기는 태스크가 끝날 때 `dropped` (`task_ended`) 로 남긴다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고
 실제로 지시를 반영하는 것은 먼저 시작한 실행일 수 있다.
 
 레코드는 에이전트가 쥔다 — id 는 호출자가 발급하고 control plane 은 저장하지 않는다. 종결된 레코드
 (`applied` · `dropped`) 는 `MAX_STEER_RECORDS` (256) 까지 먼저 들어온 것부터 버리고, 컨테이너가
-재시작하면 사라진다 — 감사 기록이 아니다 (감사는 로그: `steer queued` 는 `steer_id`, `steer applied`
-와 `steer dropped, task ended before the next turn boundary` 는 `steer_ids` 를 싣는다). 태스크 스트림의
+재시작하면 사라진다 — 감사 기록이 아니다 (감사는 로그: `steer queued` 는 `steer_id`, `steer applied` ·
+`steer dropped, turn limit reached` · `steer dropped, task ended before the next turn boundary` 는
+`steer_ids` 를 싣는다). 태스크 스트림의
 `steer` 이벤트는 이제 보고하는 지시의 `steer_id` 를 싣는다.
 
 runtime (`runtime/tasks.py` `ReplicaTasks`, #936) 은 에이전트의 살아 있는 레플리카 전부에 동시에 묻고,

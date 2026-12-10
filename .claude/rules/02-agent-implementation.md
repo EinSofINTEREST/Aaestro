@@ -591,7 +591,13 @@ if pending_steers:                                   # 턴 경계 — tool 결�
 ```
 
 1. **턴 경계에서만**: `assistant(tool_calls) → tool → user(steer)`. 모델 호출 도중에 끼어들지
-   않고, 이미 보낸 메시지를 고쳐 쓰지 않는다. 즉시 중단이 필요하면 취소 후 재제출한다
+   않고, 이미 보낸 메시지를 고쳐 쓰지 않는다. 즉시 중단이 필요하면 취소 후 재제출한다.
+   최종 응답 (tool 호출 없음) 직후도 턴 경계다 (#935): 지시가 기다리고 turn 상한이 한 턴을 남기면
+   `assistant(최종 내용) → user(steer)` 를 붙여 한 턴 더 돈다 — 출력 (`TaskResult.output`, 하나뿐인
+   `DoneEvent`) 은 마지막 응답의 것이다. 대체된 최종 답의 글은 이미 `TokenEvent` 로 나갔으므로 스트림
+   소비자는 마지막 `done` 의 출력을 기준으로 삼는다. 글이 비거나 공백뿐인 최종 응답은 붙이지 않는다 — 그런 assistant
+   메시지를 provider 가 거절하므로 그 응답을 대화에서 지우고, 직전이 user 턴이면 그 parts 뒤에 합친다
+   (이미 보낸 메시지를 고쳐 쓰지 않는다는 원칙의 유일한 예외 — 앞 parts 는 그대로 두고 뒤에 덧붙이기만 한다)
 2. **user 턴이다, system 이 아니다**: 운영자 지시지만 system 을 바꾸면 그 태스크의 프롬프트
    캐시 prefix 가 깨진다. 머리말 `[operator steer]` 로 태스크 입력·도구 결과와 구분한다 —
    untrusted 경계 표시는 붙이지 않는다 (운영자 입력이다)
@@ -602,9 +608,10 @@ if pending_steers:                                   # 턴 경계 — tool 결�
    같은 경계에는 치환된 `ask_peer` 응답의 프레임워크 안내 (`PEER_DELIVERY_NOTICE`, 04 Delivery Budget 8) 도 실린다 —
    steer 가 함께 있으면 한 user 턴의 parts 다
 4. **steer 가 없으면 아무것도 바뀌지 않는다**: 모델에 가는 `messages` 가 바이트 단위로 같다
-5. **접수는 반영 보장이 아니다**: 마지막 모델 호출(tool 호출 없음) 도중에 온 지시, 모델 호출
-   실패·turn 상한·취소·timeout 으로 끝난 태스크의 지시는 반영되지 않는다 (tool 실패는 태스크를
-   끝내지 않는다 — Loop Rules 8). 그때는 `agent`, `task_id`
+5. **접수는 반영 보장이 아니다**: 다음 모델 호출이 없는 경계 (마지막 허용 회차의 최종 응답 · tool
+   결과) 에서 기다린 지시는 `dropped` (`turn_limit`) 이고 WARN `steer dropped, turn limit reached` 를 남긴다 —
+   모델 호출은 turn 상한을 넘지 않는다. 모델 호출 실패·취소·timeout 으로 끝난 태스크의 지시는
+   `dropped` (`task_ended`) 다 (tool 실패는 태스크를 끝내지 않는다 — Loop Rules 8). 둘 다 `agent`, `task_id`
    를 실은 WARN 을 남긴다 — 접수해 놓고 조용히 버리지 않는다. 종료 이벤트는 대기열을 닫은
    **뒤에** 낸다: `done` 을 본 뒤의 steer 는 404 다
 6. **대기열은 태스크 수명**: 루프 진입 때 생기고 종료(완료·실패·취소·timeout) 때 지워진다 —
@@ -647,22 +654,23 @@ if pending_steers:                                   # 턴 경계 — tool 결�
      `dropped`), `turn` (applied), `reason` (dropped: `task_ended` | `turn_limit`), `text_chars`, `queued_at`,
      `resolved_at`. 본문은 싣지 않는다. 모르는 id 는 `NF_001`
    - `steerable` · `unsteerable` 은 참고 정보이지 강제 조건이 아니다: 칸을 기다리는 중 (`not_started`) 인 `ref` 는 실행기
-     창구가 아직 없어 `NF_001` (404) 이고, `turn_limit` 인 실행에 보낸 지시는 202 로 접수되지만 반영되지 않고 태스크가
-     끝나면 `dropped` (`task_ended`) 다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고 실제로 반영하는 것은
+     창구가 아직 없어 `NF_001` (404) 이고, `turn_limit` 인 실행에 보낸 지시는 202 로 접수되지만 반영되지 않는다 —
+     기본 실행기는 `dropped` (`turn_limit`) 이되 그 마지막 모델 호출이 실패 · 취소 · timeout 으로 끝나면 `dropped`
+     (`task_ended`) 이고, 커스텀 실행기는 태스크가 끝날 때 `dropped` (`task_ended`) 다. 같은 키가 겹쳐 돌면 레코드의 `ref` 는 보낸 `ref` 이고 실제로 반영하는 것은
      먼저 시작한 실행일 수 있다
    - 레코드는 agentd 가 쥔다 — steer id 는 호출자가 발급하고 control plane 은 저장하지 않는다. 종결 상태
      (applied · dropped) 는 FIFO 상한 `MAX_STEER_RECORDS` (256) 로 오래된 것부터 버리고, 컨테이너가 재시작하면
      사라진다 (Statelessness — 감사 기록이 아니다. 감사는 로그)
    - applied 는 실행기가 반영한 회차와 함께 알린다. 태스크가 끝날 때 남은 queued 는 `dropped` (`task_ended`) 다 —
-     기본 실행기와 커스텀 실행기가 agentd 의 같은 추적표를 쓴다. `turn_limit` 사유는 마지막 턴 처리 (#935) 가 쓴다
-   - 로그: `steer queued` 에 `steer_id`, `steer applied` · `steer dropped, task ended before the next turn
-     boundary` 에 `steer_ids`. 본문은 여전히 남기지 않는다
+     기본 실행기와 커스텀 실행기가 agentd 의 같은 추적표를 쓴다. `turn_limit` 은 기본 실행기가 쓴다 (Rule 5)
+   - 로그: `steer queued` 에 `steer_id`, `steer applied` · `steer dropped, turn limit reached` · `steer dropped,
+     task ended before the next turn boundary` 에 `steer_ids`. 본문은 여전히 남기지 않는다
    - runtime fan-out (#936, `runtime/tasks.py` `ReplicaTasks`): 에이전트의 살아 있는 레플리카 전부에 동시에 묻고 (레플리카마다
      `REPLICA_QUERY_TIMEOUT_S`, 3초) 목록을 합친다. 답하지 못한 곳은 `unreachable`, 코드 없는 404 (옛 agentd) 는
      `agentd_outdated` 로 결과에 실리고 한 곳의 실패가 호출을 실패시키지 않는다. steer 는 그 `ref` 를 가진 레플리카
      하나에만 보낸다 (없으면 `NF_001`). 레코드 조회는 일부가 답하지 않으면 `record: null` (모름), 모두 답했는데 없을 때만
      `NF_001` 이다. 배포 지목은 direct 와 같다 (`RT_010`)
-   - control plane 라우트 (#937), 마지막 턴 한 번 더 (#935), 커스텀 훅 `intervene` (#940) 는 후속이다
+   - control plane 라우트 (#937), 커스텀 훅 `intervene` (#940) 는 후속이다
 
 ### Decision Hooks — 루프 안의 결정 모델
 

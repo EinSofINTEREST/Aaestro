@@ -59,13 +59,13 @@ delivered 는 이름이 다른 스코프와 겹치지 않아 끝에 둔다.
 """
 
 
-def denied(scope: str, reason: str, **details: str) -> AaestroError:
+def denied(scope: str, reason: str) -> AaestroError:
     """스코프 밖 접근 — 조용히 허용하면 경계가 무의미해진다."""
     return AaestroError(
         category=ErrorCategory.FORBIDDEN,
         code=ErrorCode.ART_001,
         message=f"artifact scope access denied: {reason}",
-        details={"scope": scope, **details},
+        details={"scope": scope},
     )
 
 
@@ -288,7 +288,7 @@ class ScopedArtifacts:
             if store is not None and store.scope == parsed.scope:
                 return await store.get(ref)
 
-        raise denied(parsed.scope, "scope was not declared for this agent", ref=ref)
+        raise denied(parsed.scope, "scope was not declared for this agent")
 
 
 def _in_executor[**P, T](

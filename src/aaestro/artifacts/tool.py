@@ -112,7 +112,7 @@ async def run_artifact_read(
     try:
         data = await artifacts.get(ref)
     except AaestroError as err:
-        # 저장소의 거절은 details · message 에 받은 ref 를 싣는다 — 모델이 고른 값이라 버린다
+        # 모델로 가는 경계라 원인 체인 (OSError 경로) 과 저장소 details 를 끊는다
         raise AaestroError(
             category=err.category,
             code=err.code,
