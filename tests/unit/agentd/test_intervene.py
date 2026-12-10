@@ -33,7 +33,7 @@ from aaestro.core.agent import (
     TaskResult,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.events import TaskEvent
+from aaestro.core.events import DoneEvent, TaskEvent
 from tests.fixtures.builders import make_task
 
 TOKEN = "agent-token"
@@ -670,3 +670,28 @@ async def test_intervene_echo_executor_ref_route_answers_501():
     await runner
 
     assert (response.status_code, response.json()) == (501, {"status": "unsupported"})
+
+
+class StreamingIntervenable(IntervenableAgent):
+    """``/v1/stream`` 으로 도는 실행기 — 문이 열릴 때까지 종료 이벤트를 내지 않는다."""
+
+    async def stream(self, task: Any) -> AsyncIterator[TaskEvent]:
+        self.running.set()
+        await self.gate.wait()
+        yield DoneEvent(task_id=task.task_id)
+
+
+async def test_intervene_stream_task_reaches_the_hook():
+    executor = StreamingIntervenable()
+    app, _runtime = make_app(executor)
+
+    async with client(app) as http:
+        task = make_task().model_dump(mode="json")
+        streaming = asyncio.create_task(http.post("/v1/stream", json=task))
+        await executor.running.wait()
+        response = await send(http, "ref", {**STEER, "id": "i-1"})
+        executor.gate.set()
+        await streaming
+
+    assert response.status_code == 202
+    assert [k.task_id for k, _ in executor.received] == ["task-0001"]
