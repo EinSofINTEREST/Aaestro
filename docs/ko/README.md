@@ -109,6 +109,9 @@ uv run aaestro <command>          # venv 를 활성화했다면 그냥 `aaestro`
 | `aaestro run-list` / `run-drain <id>` / `run-resume <id>` | control plane 을 통한 run 조작 |
 | `aaestro run-steer <id> "<text>"` | run 이 실행 중인 태스크에 지시 추가 — 다음 턴 경계에서 반영되고, 태스크가 먼저 끝나면 반영되지 않는다 |
 | `aaestro agent-invoke <agent> [--input '{...}']` | 배포된 에이전트에 control plane 을 거쳐 direct 태스크를 보내고 결과를 출력 |
+| `aaestro agent-tasks [<agent>]` | 배포된 에이전트에서 진행 중인 태스크 목록 |
+| `aaestro agent-steer <agent> "<text>" [--task <ref>]` | 에이전트의 진행 중 태스크 하나에 지시 추가 — steer id 를 출력 |
+| `aaestro agent-steer-status <agent> <steer id>` | 그 지시가 반영됐는지 버려졌는지 확인 |
 
 `--json` (서브커맨드 앞에) 은 기계 판독 출력으로, `--root` 는 작업 디렉토리가 아닌 다른
 저장소를 가리킬 때 씁니다.

@@ -2474,6 +2474,9 @@ applies the budget of the `caller → callee` connection in the caller's graph a
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
 | `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L] [--deployment <id>]` |
+| `GET /v1/tasks` · `GET /v1/agents/{name}/tasks` | `aaestro agent-tasks [<name>] [--deployment <id>]` |
+| `POST /v1/agents/{name}/steer` | `aaestro agent-steer <name> "<text>" [--task <ref>] [--by <who>] [--deployment <id>]` |
+| `GET /v1/agents/{name}/steers/{id}` | `aaestro agent-steer-status <name> <steer id> [--deployment <id>]` |
 
 These commands take `--control-url` and `--control-token` (or `AAESTRO_CONTROL_TOKEN`).
 `agent-push` reads a directory, skips cache directories such as `__pycache__`, and refuses
@@ -2485,6 +2488,13 @@ numbers are finite — `NaN`, `Infinity` and numbers that overflow to infinity (
 error (exit `2`) and nothing is sent. It cannot cancel the task mid-flight (the run id arrives with
 the answer) — to cancel, send the task with `stream`, which gives the id first in the
 `x-aaestro-run` response header, and use `POST /v1/runs/{run_id}/cancel`.
+
+`agent-tasks` prints the server's answer as is (`tasks`, `unreachable`, `agentd_outdated`, and `skipped` for
+the all-agents listing); `--deployment` needs an agent. `agent-steer` only queues — it prints the receipt and
+the `agent-steer-status` command to check the outcome; an unsupported executor (501) and an ambiguous target
+(`ambiguous` · `replicas_unanswered`, with the candidate `tasks`) exit non-zero, the latter with a hint: resend
+with `--task <ref>` when candidates are listed, or rerun `agent-tasks` once the replicas recover when
+`replicas_unanswered` comes with an empty candidate list. `agent-steer-status` prints `record: null` with a note only when no answering replica has the record and some replicas did not answer; a record found on one answering replica is returned even if others did not answer.
 
 `aaestro validate` is deliberately absent from that table: it is a **local** command that
 reads the repository directly and takes no control-plane flags. `POST /v1/validate` is the

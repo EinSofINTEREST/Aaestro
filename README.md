@@ -118,6 +118,9 @@ uv run aaestro <command>          # or `aaestro` inside an activated venv
 | `aaestro run-list` / `run-drain <id>` / `run-resume <id>` | operate runs through a control plane |
 | `aaestro run-steer <id> "<text>"` | add an instruction to the task a run is executing — applied at its next turn boundary, or not at all if the task ends first |
 | `aaestro agent-invoke <agent> [--input '{...}']` | send a direct task to a deployed agent through the control plane and print its result |
+| `aaestro agent-tasks [<agent>]` | list the tasks running on deployed agents |
+| `aaestro agent-steer <agent> "<text>" [--task <ref>]` | queue an instruction for one running task of an agent — prints a steer id |
+| `aaestro agent-steer-status <agent> <steer id>` | show whether that instruction was applied or dropped |
 
 `--json` (before the subcommand) switches to machine-readable output; `--root` points at a
 repository other than the working directory.

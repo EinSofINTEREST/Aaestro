@@ -104,7 +104,14 @@ def _detail(response: httpx.Response) -> str:
         message = error.get("message")
         if isinstance(message, str):
             return message
+    if response.status_code == httpx.codes.NOT_IMPLEMENTED and body == {"status": "unsupported"}:
+        return "the agent's executor does not support steer"
     return "control plane request failed"
+
+
+# task 생략 시 서버: 레플리카 조회 2회 (runtime.tasks.REPLICA_QUERY_TIMEOUT_S 3초) + steer POST
+# (runtime.control.DEFAULT_STEER_TIMEOUT_S 10초) + 여유 5초 — runtime import 를 피해 숫자로 둔다
+STEER_REQUEST_TIMEOUT_S = 21.0
 
 
 class ControlClient:
@@ -306,6 +313,58 @@ class ControlClient:
             timeout_s=wait_s,
         )
         return result
+
+    def agent_tasks(
+        self, agent: str | None = None, *, deployment: str | None = None
+    ) -> dict[str, Any]:
+        """진행 중 태스크 조회 — 에이전트를 생략하면 배포된 전부 (#938)."""
+        path = "/v1/tasks" if agent is None else f"/v1/agents/{agent}/tasks"
+        result: dict[str, Any] = self._request(
+            "GET", path + _deployment_query(deployment), run_scoped=False, server_details=True
+        )
+        return result
+
+    def steer_agent(
+        self,
+        agent: str,
+        text: str,
+        *,
+        task: str | None = None,
+        by: str | None = None,
+        deployment: str | None = None,
+    ) -> dict[str, Any]:
+        """에이전트의 진행 중 태스크 하나에 지시를 대기시킨다 — 접수이지 반영이 아니다 (#938)."""
+        body: dict[str, Any] = {"text": text}
+        # 생략한 값은 싣지 않는다 — null 을 보내면 서버 기본값(`by`)을 덮는다
+        if task is not None:
+            body["task"] = task
+        if by is not None:
+            body["by"] = by
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/agents/{agent}/steer" + _deployment_query(deployment),
+            run_scoped=False,
+            body=body,
+            timeout_s=STEER_REQUEST_TIMEOUT_S,
+            server_details=True,
+        )
+        return result
+
+    def agent_steer_status(
+        self, agent: str, steer_id: str, *, deployment: str | None = None
+    ) -> dict[str, Any]:
+        """개입 레코드 — 일부 레플리카가 답하지 않았으면 ``record`` 는 null (모름) 이다 (#938)."""
+        result: dict[str, Any] = self._request(
+            "GET",
+            f"/v1/agents/{agent}/steers/{steer_id}" + _deployment_query(deployment),
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
+
+def _deployment_query(deployment: str | None) -> str:
+    return "" if deployment is None else f"?{urlencode({'deployment': deployment})}"
 
 
 __all__ = [
