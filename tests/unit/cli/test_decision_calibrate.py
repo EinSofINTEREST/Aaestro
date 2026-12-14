@@ -16,6 +16,8 @@ import pytest
 from aaestro.access.baselines import url_target
 from aaestro.cli import main as cli
 from aaestro.cli.main import EXIT_FAILED, EXIT_OK, EXIT_USAGE, main
+from aaestro.core.decision import QuestionKind
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.decision.providers.fake import FakeDecisionModel
 from aaestro.decision.providers.jev import JevDecisionModel
 from tests.fixtures.calibration import REF, calibration_dir, make_decisionset
@@ -265,3 +267,26 @@ def test_decision_calibrate_target_precision_reaches_the_report(repo: Path):
 
     report = json.loads((calibration_dir(repo) / "report.json").read_text())
     assert report["target_precision"] == 0.95
+
+
+@pytest.mark.parametrize("failure", ["pre_check", "provider"])
+def test_decision_calibrate_live_failure_still_closes_the_adapter(
+    repo: Path, configured: list, monkeypatch: pytest.MonkeyPatch, failure: str
+):
+    def adapter_for(kind: str):
+        def build(**kwargs: Any) -> ClosingFake:
+            if failure == "pre_check":
+                fake = ClosingFake({"p": 0.9})
+                fake.supported_kinds = frozenset({QuestionKind.PREDICATE})  # r 에서 DEC_003
+                return fake
+            refused = AaestroError(ErrorCategory.DECISION, ErrorCode.DEC_001, "down")
+            return ClosingFake({"p": refused})
+
+        return build
+
+    monkeypatch.setattr(cli, "adapter_for", adapter_for)
+
+    assert live(repo) == EXIT_FAILED
+
+    assert ClosingFake.closed == 1
+    assert not (calibration_dir(repo) / "report.json").exists()

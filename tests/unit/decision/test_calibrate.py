@@ -25,7 +25,13 @@ from aaestro.decision.providers.jev import JevDecisionModel
 from aaestro.decision.uses import state_text
 from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
 from aaestro.modules.registry import ModuleRegistry
-from tests.fixtures.calibration import REF, label_rows, make_decisionset, write_rows
+from tests.fixtures.calibration import (
+    REF,
+    calibration_dir,
+    label_rows,
+    make_decisionset,
+    write_rows,
+)
 
 
 class ByState:
@@ -293,3 +299,54 @@ async def test_oracle_for_known_labels_answers_mostly_right(repo: Path):
     # 대역은 정답 쪽으로 기운다 — 선언 구간의 act 정밀도가 우연보다 높아야 파이프라인 검사가 된다
     for entry in report["questions"].values():
         assert entry["declared"]["act"]["precision"] > 0.7
+
+
+async def test_read_label_sets_blank_lines_and_line_separator_in_text_are_calibrated(repo: Path):
+    # 로더가 받는 파일은 보정도 받는다 — 빈 줄은 건너뛰고, 문자열 안 U+2028 은 줄 끝이 아니다
+    rows = label_rows("p")
+    rows[0] = {**rows[0], "state": {"note": "first\u2028second"}}
+    text = "\n".join(json.dumps(row, ensure_ascii=False) for row in rows)
+    (calibration_dir(repo) / "p.jsonl").write_text("\n" + text.replace("\n", "\n\n", 3) + "\n\n")
+    loaded, root = load(repo)
+
+    sets = read_label_sets(loaded, root, only={"p"})
+    report = await calibrate(loaded, sets, oracle_for(sets), provider_name="fake", model=None)
+
+    assert len(sets["p"].rows) == 50
+    assert report["questions"]["p"]["rows"] == 50
+
+
+async def test_calibrate_unencodable_state_raises_val_002_before_any_call(repo: Path):
+    rows = label_rows("p")
+    rows[40] = {**rows[40], "state": {"note": "\ud800"}}
+    write_rows(repo, "p", rows)  # json.dumps 의 \ud800 이스케이프 — 로더는 받는다
+    loaded, root = load(repo)
+    sets = read_label_sets(loaded, root, only={"p"})
+    calls: list[httpx.Request] = []
+
+    with pytest.raises(AaestroError) as exc:
+        await calibrate(loaded, sets, jev_counting(calls), provider_name="jev", model="m")
+
+    assert exc.value.code == ErrorCode.VAL_002
+    assert exc.value.details == {"module_ref": REF, "question": "p", "kind": "not_encodable"}
+    assert calls == []
+
+
+async def test_write_report_failure_leaves_no_temporary_file(
+    repo: Path, monkeypatch: pytest.MonkeyPatch
+):
+    loaded, root = load(repo)
+    sets = read_label_sets(loaded, root)
+    report = await calibrate(loaded, sets, oracle_for(sets), provider_name="fake", model=None)
+
+    def broken(self: Path, target: object) -> Path:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Path, "replace", broken)
+
+    with pytest.raises(OSError):
+        write_report(root, report)
+
+    names = [p.name for p in (root / "calibration").iterdir()]
+    assert "report.json" not in names
+    assert [n for n in names if n.startswith(".report-")] == []

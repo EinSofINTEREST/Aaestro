@@ -8,6 +8,7 @@ report 에는 집계만 싣는다 — state 원문 · 행별 확률은 싣지 �
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import tempfile
@@ -16,7 +17,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from aaestro.core.decision import Band, QuestionKind
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
 from aaestro.decision.providers.fake import LabelOracleDecisionModel
 from aaestro.decision.uses import state_text
 from aaestro.modules.decisionset import CALIBRATION_DIR
@@ -92,7 +93,8 @@ def read_label_sets(
 
     Raises:
         AaestroError: MODULE/``MOD_003`` when a set is too small, misses a label or repeats a
-            state, when a selected question has no set, or when nothing is left to calibrate.
+            state, when a set cannot be read, when a selected question has no set, or when
+            nothing is left to calibrate.
     """
     directory = module_root / CALIBRATION_DIR
     sets: dict[str, LabelSet] = {}
@@ -107,15 +109,26 @@ def read_label_sets(
         slots = loaded.manifest.spec.questions[name].state
         data = path.read_bytes()
         rows = [
-            (state_text(row["state"], slots), row["label"])
-            for row in map(json.loads, data.decode("utf-8").splitlines())
-            if row
+            (state_text(row["state"], slots), row["label"]) for row in _rows(loaded.ref, name, data)
         ]
         _check_set(loaded.ref, question, rows)
         sets[name] = LabelSet(rows, fingerprint(question, slots, data))
     if not sets:
         raise _rejected(loaded.ref, "-", "no label set")
     return sets
+
+
+def _rows(ref: str, question: str, data: bytes) -> list[dict[str, Any]]:
+    """Rows split and skipped like the loader (``_scan_rows``) — what it accepts, we accept.
+
+    파일 핸들과 같은 줄 나누기 (``\\n`` · ``\\r``) 다 — ``str.splitlines`` 는 문자열 안의
+    U+2028 에서도 잘라 로더가 받은 행을 깬다. 로드 뒤 파일이 바뀌어도 원시 예외를 올리지 않는다.
+    """
+    try:
+        lines = io.StringIO(data.decode("utf-8"), newline=None).readlines()
+        return [json.loads(line) for line in lines if line.strip()]
+    except (ValueError, RecursionError):  # UnicodeDecodeError · JSONDecodeError 포함
+        raise _rejected(ref, question, "unreadable label set") from None
 
 
 def oracle_for(sets: dict[str, LabelSet]) -> LabelOracleDecisionModel:
@@ -128,13 +141,21 @@ def check_provider(
 ) -> None:
     """Refuse, before any call, what the provider would reject part-way through.
 
-    한 행이라도 provider 가 받지 않을 것 (질문 종류 · state 길이) 이면 첫 호출 전에 거절한다 —
-    실 provider 에 몇십 번 돈을 낸 뒤 중단되지 않게.
+    한 행이라도 provider 가 받지 않을 것 (보낼 수 없는 본문 · 질문 종류 · state 길이) 이면 첫
+    호출 전에 거절한다 — 실 provider 에 몇십 번 돈을 낸 뒤 중단되지 않게.
 
     Raises:
-        AaestroError: DECISION/``DEC_003`` naming the question (no state text).
+        AaestroError: VALIDATION/``VAL_002`` (``not_encodable``) or DECISION/``DEC_003``,
+            naming the question (no state text).
     """
     for name, label_set in sets.items():
+        details = {"module_ref": loaded.ref, "question": name}
+        # provider 가 보낼 수 없어 전송 전에 VAL_002 로 거절할 본문 (짝 없는 surrogate 등) 도 먼저
+        require_encodable(
+            [loaded.questions[name].ask, *(state for state, _ in label_set.rows)],
+            message="calibration set is not encodable",
+            details=details,
+        )
         if loaded.questions[name].kind not in provider.supported_kinds:
             raise _over_limit(loaded.ref, name, "question kind not supported")
         if any(len(state) > provider.max_state_chars for state, _ in label_set.rows):
