@@ -186,7 +186,7 @@ def test_openai_compat_is_not_terminated_unless_configured():
     """기본 주소가 없다 — 설정하지 않으면 그 provider 는 프록시에 없다."""
     from aaestro.egress.__main__ import provider_upstreams
 
-    found = settings({**REGISTRY, "ANTHROPIC_API_KEY": "sk-ant"})
+    found = settings({**REGISTRY, "ANTHROPIC_API_KEY": "sk-ant-key"})
 
     assert (found["openai_compat_upstream"], found["openai_compat_key"]) == ("", "")
     assert sorted(provider_upstreams(found)) == ["anthropic"]
@@ -261,23 +261,25 @@ def test_openai_compat_upstream_with_a_path_prefix_is_accepted(upstream):
 def test_a_blank_provider_key_is_refused(name, blank):
     """공백뿐인 키는 "없음" 이 아니라 오설정이다 — 빈 자격을 실어 보내다 401 로 드러난다."""
     with pytest.raises(AaestroError) as exc_info:
-        settings({**COMPAT, "ANTHROPIC_API_KEY": "sk-ant", name: blank})
+        settings({**COMPAT, "ANTHROPIC_API_KEY": "sk-ant-key", name: blank})
 
     assert exc_info.value.code == ErrorCode.CFG_001
     assert exc_info.value.details["settings"] == [name]
 
 
 def test_a_provider_key_loses_its_surrounding_whitespace():
-    found = settings({**COMPAT, "ANTHROPIC_API_KEY": " sk-ant\n", "OPENAI_COMPAT_API_KEY": "sk-c "})
+    found = settings(
+        {**COMPAT, "ANTHROPIC_API_KEY": " sk-ant-key\n", "OPENAI_COMPAT_API_KEY": "sk-compat "}
+    )
 
-    assert (found["anthropic_key"], found["openai_compat_key"]) == ("sk-ant", "sk-c")
+    assert (found["anthropic_key"], found["openai_compat_key"]) == ("sk-ant-key", "sk-compat")
 
 
 def test_the_anthropic_upstream_passes_its_protocol_headers():
     from aaestro.egress.__main__ import provider_upstreams
     from aaestro.egress.providers import ANTHROPIC_REQUEST_HEADERS, COMMON_REQUEST_HEADERS
 
-    upstreams = provider_upstreams(settings({**COMPAT, "ANTHROPIC_API_KEY": "sk-ant"}))
+    upstreams = provider_upstreams(settings({**COMPAT, "ANTHROPIC_API_KEY": "sk-ant-key"}))
 
     assert upstreams["anthropic"].request_headers == ANTHROPIC_REQUEST_HEADERS
     assert upstreams["openai-compat"].request_headers == COMMON_REQUEST_HEADERS

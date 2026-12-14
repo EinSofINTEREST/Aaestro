@@ -154,6 +154,15 @@ def _mcp_tokens(environ: Mapping[str, str]) -> frozenset[str]:
     if reserved:
         raise _config(f"proxy-held secrets cannot be sent to mcp servers: {reserved}",
                       [MCP_TOKENS_ENV])  # fmt: skip
+    for name in sorted(names):
+        value = environ.get(name)
+        if not value:  # 비어 있으면 요청 때 CFG_002 — 여기서는 있는 값만 잰다
+            continue
+        if value != value.strip():
+            # 주입 값과 가림 대상이 같아야 하므로 몰래 다듬지 않고 거절한다 — 모델 키는 다듬는다
+            raise _config("mcp credential has surrounding whitespace",
+                          [MCP_TOKENS_ENV, name])  # fmt: skip
+        _refuse_short(value, [MCP_TOKENS_ENV, name])
     return names
 
 
@@ -280,6 +289,8 @@ def _keys(environ: Mapping[str, str], single: str, plural: str) -> tuple[str, ..
     key = _key(environ, single)
     raw = environ.get(plural)
     if raw is None:
+        if key:
+            _refuse_short(key, [single])
         return (key,) if key else ()
     if single in environ:  # 빈 단수도 "함께 둔 것" 이다 — 값이 아니라 존재로 본다
         raise _config("set either the single provider key or the key list, not both",
@@ -287,7 +298,21 @@ def _keys(environ: Mapping[str, str], single: str, plural: str) -> tuple[str, ..
     keys = tuple(entry.strip() for entry in raw.split(","))
     if not all(keys) or len(set(keys)) != len(keys):
         raise _config("provider key list has a blank or repeated entry", [plural])
+    for position, entry in enumerate(keys, 1):
+        _refuse_short(entry, [plural], f"entry {position} of ")
     return keys
+
+
+def _refuse_short(secret: str, settings: list[str], where: str = "") -> None:
+    """가림이 원문을 지킬 수 없는 짧은 자격은 기동하지 않는다 (#903, ``MIN_SECRET_BYTES``).
+
+    값 · 길이는 싣지 않는다 — 위치 (설정 이름 · 몇 번째 항목) 만.
+    """
+    from aaestro.egress.redact import MIN_SECRET_BYTES
+
+    if len(secret.encode()) < MIN_SECRET_BYTES:
+        raise _config(f"{where}the credential is shorter than the {MIN_SECRET_BYTES} bytes the "
+                      "proxy can mask in responses", settings)  # fmt: skip
 
 
 def _key(environ: Mapping[str, str], setting: str) -> str:
