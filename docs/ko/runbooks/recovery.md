@@ -90,10 +90,41 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
    해체할 필요는 없다.
 4. 한동안 에이전트 하나에 사이드카가 둘 돌 수 있다 — 새 것과 옛 이름의 것. 둘 다 그룹 quota 에 센다. 해체가
    옛 것도, 그 네트워크도 지운다.
-5. 해체가 배포를 `lost` 로 남기면 (지우지 못했거나 읽지 못한 사이드카 · 컨테이너), `stopped` 가 될 때까지
-   다시 해체한다.
+5. 해체가 배포를 `lost` 로 남기면 [lost 에 걸린 배포](#lost-에-걸린-배포) 를 본다.
 6. **옛 버전으로 롤백하기 전에는 모든 배포를 해체한다.** 옛 코드는 옛 이름으로 컨테이너를 찾으므로 배포 id 가 든
    이름의 컨테이너를 보지 못하거나 지워 버린다.
+
+## lost 에 걸린 배포
+
+런타임이 배포가 깨끗하다는 것도 사라졌다는 것도 확인하지 못하면 배포는 `lost` 다. 원인은 기록의 `error`
+필드 (`GET /v1/deployments/{id}`) 와 WARN 로그 `deployment lost` (`reason`) 에 있다.
+
+**언제 생기나**
+
+| `reason` 의 시작 | 원인 |
+|---|---|
+| `agent containers not removed: …` | 해체 · 되감긴 기동이 레플리카를 지우지 못했거나, 컨테이너의 라벨을 읽지 못했거나 (그러면 지우지 않는다), 되감긴 기동의 엔진 정리가 아직 끝나지 않았다 |
+| (자기 reason 없음 — 위 줄로 나타난다) | 사이드카나 이 배포의 사이드카 네트워크를 지우지 못했거나, 사이드카 목록 · 사이드카의 라벨 · 네트워크 이름을 읽지 못했다: 로그에 `mcp sidecar removal failed`, `mcp sidecars could not be listed`, `mcp sidecar owner could not be checked`, `mcp sidecar network name could not be read` 가 남는다 |
+| `containers missing: …` | control plane 재시작 뒤 레플리카 컨테이너가 없거나 조회하지 못했다 |
+| `mcp sidecars not restored: …` | 재부착이 사이드카를 되살리지 못했다 |
+| `container hardening mismatch` / `network isolation mismatch` / `network isolation unverifiable` | 재부착이 컨테이너의 격리를 확인하지 못했다 — 컨테이너는 건드리지 않고 신원을 회수한다 |
+| `cannot rebuild from declarations: …` | 배포에 필요한 매니페스트 · secret 키 · 그래프 노드가 사라졌다 |
+| `a2a port already held: …` / `former container names not adopted` | 재부착이 포트 충돌을 만났거나 옛 이름의 컨테이너를 넘겨받지 못했다 |
+
+옛 공용 사이드카 네트워크 (`aaestro-<agent>--mcp`) 의 삭제 실패는 배포를 `lost` 로 만들지 **않는다**.
+
+**해소 절차**
+
+1. 원인을 읽는다: `GET /v1/deployments/{id}` 의 `error`, 위 경고가 있는지 control plane 로그.
+2. 남은 것을 찾는다: `docker ps -a --filter label=aaestro.deployment=<id>` (`--filter label=aaestro.agent=<name>`
+   으로 좁힌다). 사이드카도 같은 라벨을 단다.
+3. 원인을 없앤다 (Docker daemon 에 닿지 않음, 멈춘 컨테이너, 사라진 매니페스트 · secret). 경화 불일치 · 컨테이너
+   없음 같은 원인은 제자리에서 고치지 말고 재배포한다.
+4. 다시 해체한다: `DELETE /v1/deployments/{id}` (CLI 명령은 없다). 해체가 다시 보고 남은 것을 지운다 —
+   기록이 `stopped` 가 될 때까지 반복한다. 이미 `stopped` · `failed` 인 기록은 그대로 돌아온다.
+5. quota: 남은 사이드카는 배포가 `lost` 인 동안 호스트 · 그룹 quota 에 센다. 이 예약은 control plane 메모리에만
+   있어, control plane 을 재시작하면 `lost` 배포의 남은 사이드카는 돌고 있어도 **더 이상 세지 않는다**. quota
+   에 기대지 말고 위 절차로 지운다.
 
 ## 백업과 복원
 

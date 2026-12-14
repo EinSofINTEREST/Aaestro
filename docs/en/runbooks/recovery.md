@@ -96,10 +96,44 @@ or the older `aaestro-<agent>-<replica>` / `aaestro-<agent>--mcp-<server>`.
    the table records. There is no need to tear such a deployment down for this.
 4. For a while two sidecars can run for one agent — the new one and the old-named one. Both count toward
    the group quota. Teardown removes the old one, and its network, too.
-5. If a teardown leaves a deployment `lost` (a sidecar or container it could not remove or read), tear
-   it down again until it is `stopped`.
+5. If a teardown leaves a deployment `lost`, see [Deployment stuck in lost](#deployment-stuck-in-lost).
 6. **Before rolling back to an older version, tear down every deployment.** The older code finds
    containers by the old names and would not see, or would remove, the ones named with deployment ids.
+
+## Deployment stuck in lost
+
+A deployment is `lost` when the runtime cannot prove it is clean or gone. Its `error` field (in
+`GET /v1/deployments/{id}`) and the WARN log `deployment lost` (`reason`) carry the cause.
+
+**When it happens**
+
+| `reason` starts with | Cause |
+|---|---|
+| `agent containers not removed: …` | a teardown or a rolled-back start could not remove a replica, could not read a container's labels (it is not removed then), or an engine cleanup of a rolled-back start is still pending |
+| (no own reason — appears as the one above) | a sidecar or this deployment's sidecar network could not be removed, the sidecar list or a sidecar's label / network name could not be read: the log shows `mcp sidecar removal failed`, `mcp sidecars could not be listed`, `mcp sidecar owner could not be checked` or `mcp sidecar network name could not be read` |
+| `containers missing: …` | after a control plane restart a replica container was gone or could not be looked up |
+| `mcp sidecars not restored: …` | reattach could not bring the sidecars back |
+| `container hardening mismatch` / `network isolation mismatch` / `network isolation unverifiable` | reattach could not confirm the container's isolation; it is left alone and its identity is revoked |
+| `cannot rebuild from declarations: …` | a manifest, a secret key or a graph node the deployment needs is gone |
+| `a2a port already held: …` / `former container names not adopted` | reattach found a port conflict or could not take over old-named containers |
+
+The old shared sidecar network (`aaestro-<agent>--mcp`) failing to delete does **not** make a
+deployment `lost`.
+
+**Resolve it**
+
+1. Read the cause: `GET /v1/deployments/{id}` (`error`), and the control plane log for the warnings above.
+2. Find what is left: `docker ps -a --filter label=aaestro.deployment=<id>` (add
+   `--filter label=aaestro.agent=<name>` to narrow it). Sidecars carry the same label.
+3. Remove the cause (Docker daemon unreachable, a container stuck, a missing manifest or secret).
+   For hardening, mismatch or missing-container causes, redeploy instead of fixing in place.
+4. Tear it down again: `DELETE /v1/deployments/{id}` (there is no CLI command for it). The
+   teardown looks again and removes what is left; repeat until the record shows `stopped`. A
+   `stopped` or `failed` record is returned unchanged.
+5. Quota: a sidecar that is left behind keeps counting toward the host and group quota while the
+   deployment is `lost`. That reservation lives in the control plane's memory only — after a
+   control plane restart a `lost` deployment's leftover sidecar is **not** counted any more, though it
+   still runs. Remove it with the steps above rather than relying on quota.
 
 ## Backup and Restore
 
