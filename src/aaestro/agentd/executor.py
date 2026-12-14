@@ -2008,8 +2008,11 @@ def tool_failure(call: ToolCall, error: AaestroError) -> ToolOutcome:
         "message": _untrusted_text(error.message),
     }
     reason = _cause_text(error.__cause__)
-    # 문자열이 빈 원인 (tool timeout 의 TimeoutError) 은 사유를 더하지 않는다
-    if reason:
+    # 문자열이 빈 원인 (tool timeout 의 TimeoutError — OSError 계열이다) 은 사유를 더하지 않는다
+    if reason and isinstance(error.__cause__, OSError):
+        # OSError 문자열에는 컨테이너 안 경로가 섞이므로 종류만 싣는다 (#946)
+        body["cause"] = {"type": type(error.__cause__).__name__}
+    elif reason:
         body["cause"] = {"type": type(error.__cause__).__name__, "message": _untrusted_text(reason)}
     content = json.dumps({"error": body}, ensure_ascii=False)
     return ToolOutcome(call_id=call.id, content=defang(_encodable(content)), is_error=True)
