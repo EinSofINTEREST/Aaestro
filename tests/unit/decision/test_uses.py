@@ -509,7 +509,7 @@ async def test_decide_node_warns_once_when_the_state_is_cut_without_values():
     assert warned["log_level"] == "warning"
     assert warned["truncated_slots"] == ["plan"]
     assert warned["limit"] == 200
-    assert warned["original_chars"] > 200
+    assert warned["original_chars"] == len("SECRETPLAN" * 100) + len("short")
     assert (warned["agent"], warned["task_id"], warned["decision_use"]) == (
         "researcher",
         "t-1",

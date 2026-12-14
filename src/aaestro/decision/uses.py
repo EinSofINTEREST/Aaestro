@@ -299,15 +299,16 @@ async def decide_node(
 
     limit = client.provider.max_state_chars
     state = _fit(build, limit)
-    original = build(max((len(t) for t in texts.values()), default=0))
-    if len(original) > limit:
+    # 전체 직렬화는 하지 않는다 — 보낸 state (많아야 limit 글자) 를 읽어 원래 조각과 견준다
+    kept = json.loads(state)
+    cut = sorted(slot for slot in texts if kept[slot] != texts[slot])
+    if cut:
         # 값은 싣지 않는다 — 잘린 조각 이름과 길이만
-        kept = json.loads(state)
         log.warning(
             "decision state truncated",
             **_context(client, NODE, bound, task_id),
-            truncated_slots=sorted(slot for slot in texts if kept[slot] != texts[slot]),
-            original_chars=len(original),
+            truncated_slots=cut,
+            original_chars=sum(len(t) for t in texts.values()),
             limit=limit,
         )
     try:
