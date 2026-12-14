@@ -547,7 +547,7 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    도구는 이미 실행됐으므로, 호출 실패로 읽혀 부수효과 도구가 같은 인자로 다시 불리지 않게
    (05 Retry Rules 5 와 같은 결). 본문은 JSON `{"error": {code, category, retryable, message,
    cause?}}` 이다. `cause` 는 원인 예외의 `type` 이름과 문자열이다 (`AaestroError` 원인과
-   문자열이 빈 원인은 싣지 않는다). tool 이 던진 구조화 에러는 원인 체인을 보존한 채 넘어온다 —
+   문자열이 빈 원인은 싣지 않는다). `OSError` 계열 원인은 경로가 섞이므로 `type` 만 싣고 `message` 는 싣지 않는다 (#946). 그 밖의 원인 예외 문자열에는 경로가 남을 수 있다 — 받아들인 한계이고, 도구 작성자가 경로를 메시지에 싣지 않는다. tool 이 던진 구조화 에러는 원인 체인을 보존한 채 넘어온다 —
    MCP 서버 · 프록시의 사유가 원인에 있다. `details` 는 싣지 않는다 — 값이 섞인다. tool 쪽이 쓴
    글 (`message` · `cause.message`) 은 신뢰하지 않는 데이터라 로그와 같은 비밀값 마스킹을 지나고
    `MAX_TOOL_FAILURE_TEXT_CHARS` (1000자) 로 잘리며, 본문 전체가 `defang` 을 지난다 (짝 없는 surrogate 는 그 전에 `?` 로 치환 — Rule 10 과 같다). 실패 표시는

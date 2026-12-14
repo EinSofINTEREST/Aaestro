@@ -236,7 +236,7 @@ Answer it.
   would invite the model to run a side-effecting tool again with the same arguments. The body
   is JSON: `{"error": {"code", "category", "retryable", "message", "cause": {"type", "message"}}}`
   — `cause` only when the error carries a non-empty underlying exception (an MCP server's own
-  reason travels here); `details` is never included. Text written by the tool side (`message`,
+  reason travels here; an `OSError`-family cause carries `type` only, since its text holds paths; other cause texts may still contain paths, so tool authors keep paths out of messages); `details` is never included. Text written by the tool side (`message`,
   `cause.message`) is untrusted: secrets are masked with the same rules as the logs, it is cut
   at 1000 characters, and the whole body has its notation neutralized like any other tool
   result. The stream's `tool_result` event still carries the error, the tool metric still counts
