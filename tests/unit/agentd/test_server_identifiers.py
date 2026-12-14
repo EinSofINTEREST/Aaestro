@@ -190,5 +190,12 @@ def test_decision_task_to_an_executor_without_decide_answers_uncertain_on_stream
     )
 
     assert response.status_code == 200
-    assert '"band":"uncertain"' in response.text.replace(" ", "")
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert [e["type"] for e in events] == ["done"]
+    assert events[0]["status"] == "completed"
+    assert events[0]["output"] == UNCERTAIN
     assert executor.seen == []

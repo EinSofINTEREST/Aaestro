@@ -747,3 +747,31 @@ def test_validate_decision_node_custom_entrypoint_agent_is_mod_002():
 
     assert node_codes(report) == [ErrorCode.MOD_002]
     assert report.findings[0].details["node_id"] == "screen"
+
+
+def custom_manifest(with_decision: bool):
+    spec = {
+        "model": {"provider": "anthropic", "name": "claude-sonnet-5"},
+        "promptset": {"ref": PROMPTSET_REF},
+        "entrypoint": "agent:Custom",
+    }
+    if with_decision:
+        spec["decision"] = decision()
+    return make_manifest(metadata={"name": "planner", "version": "0.1.0"}, spec=spec)
+
+
+def test_validate_decision_node_custom_entrypoint_still_reports_a_bad_question():
+    """MOD_002 가 같은 노드의 질문 검사를 가리지 않는다 — 운영자가 한 번에 본다."""
+    report = validate_node(
+        {"question": "triage.no_such_question", "state": {}},
+        decision(),
+        manifest=custom_manifest(with_decision=True),
+    )
+
+    assert node_codes(report) == [ErrorCode.MOD_002, ErrorCode.MOD_001]
+
+
+def test_validate_decision_node_custom_entrypoint_without_spec_decision_reports_both():
+    report = validate_node(NEEDS_RESEARCH, None, manifest=custom_manifest(with_decision=False))
+
+    assert node_codes(report) == [ErrorCode.MOD_002, ErrorCode.MOD_001]

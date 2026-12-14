@@ -828,7 +828,6 @@ class DeployValidator:
                         details=details,
                     )
                 )
-                continue
             problem = self._decision_node_problem(manifest.spec.decision, node.decision)
             if problem is not None:
                 code, message, extra = problem
