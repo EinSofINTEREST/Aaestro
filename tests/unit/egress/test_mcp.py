@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Annotated
@@ -28,6 +29,7 @@ from aaestro.egress.connect import EgressMode
 from aaestro.egress.mcp import McpTermination, McpUpstreams
 from aaestro.egress.providers import create_provider_app
 from tests.unit.egress.test_connect import Registry
+from tests.unit.egress.test_providers import BREAKS, TrackedStream, call_through_break
 
 TOKEN = "corp-mcp-token"  # noqa: S105 — 테스트 값
 PUBLIC = "93.184.216.34"
@@ -952,3 +954,22 @@ async def test_a_duplicated_routing_header_is_refused_through_the_proxy_as_it_is
     assert direct.status_code == 400 and direct.json()["error"]["code"] == HEADER_MISMATCH
     assert proxied.status_code == 400, "프록시를 거친 중복 헤더가 합쳐져 통과했다"
     assert proxied.json()["error"]["code"] == HEADER_MISMATCH
+
+
+@pytest.mark.parametrize("path", list(BREAKS))
+async def test_a_broken_mcp_stream_still_closes_the_upstream_response(tmp_path, path):
+    """원격 MCP 의 2xx 스트림도 모델 종단과 같다 — 끊겨도 upstream 응답을 닫는다 (#903)."""
+    options, wrap = BREAKS[path]
+    stream = TrackedStream(**options)
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    )
+    target = termination(tmp_path, Identities(), Server(), http=http)
+    app = create_provider_app(target.access, {}, routers=[target.router()])
+    asgi = wrap(app) if wrap else app
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=asgi), base_url="http://egress"
+    ) as client:
+        await asyncio.wait_for(call_through_break(client, post), 5)
+
+    assert stream.closed, "upstream 응답이 닫히지 않았다"

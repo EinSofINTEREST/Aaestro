@@ -34,7 +34,6 @@ import httpx
 import structlog
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
 
 from aaestro.access.baselines import url_target
 from aaestro.access.client import DEPLOYMENT_UNREPORTED, DecisionSource
@@ -191,6 +190,24 @@ class McpUpstreams:
                     details={"mcp_server": server, "token_env": name},
                 )
         return McpUpstream(url=declared.url, target=target, token=token)
+
+
+class UpstreamStream(StreamingResponse):
+    """Stream an upstream 2xx body and always close the upstream response afterwards (#903).
+
+    upstream 2xx 본문을 그대로 흘리고, 어떻게 끝나든 upstream 응답을 닫는다. Starlette 의
+    ``background`` 는 읽기 · 전송 중 예외 (클라이언트 끊김 포함) 에는 돌지 않아 연결이 샌다.
+    """
+
+    def __init__(self, answer: httpx.Response, *, headers: Mapping[str, str]) -> None:
+        super().__init__(answer.aiter_raw(), status_code=answer.status_code, headers=headers)
+        self._answer = answer
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self._answer.aclose()  # 이미 닫혔으면 아무것도 하지 않는다
 
 
 @dataclass(frozen=True)
@@ -406,12 +423,7 @@ class McpTermination:
                 content=returned,
                 headers={k: v for k, v in headers.items() if k.lower() not in _BODY_HEADERS},
             )
-        return StreamingResponse(
-            answer.aiter_raw(),
-            status_code=answer.status_code,
-            headers=headers,
-            background=BackgroundTask(answer.aclose),
-        )
+        return UpstreamStream(answer, headers=headers)
 
     async def _address(self, parts: Any, target: str) -> str | None:
         """연결할 주소 — 확인한 주소로 붙어 판정과 연결 사이에 이름이 바뀌지 못하게 한다."""

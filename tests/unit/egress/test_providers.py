@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 
 import httpx
@@ -776,3 +777,118 @@ async def test_the_mcp_path_takes_only_a_bearer_but_the_model_path_also_takes_x_
     # 미들웨어의 거절 모양 (error.type) 이어야 라우팅 전에 막힌 것이다
     assert mcp.status_code == 401 and mcp.json()["error"]["type"] == "permission_error"
     assert model.status_code == 404  # 자격은 통과해 provider 조회까지 갔다
+
+
+class TrackedStream(httpx.AsyncByteStream):
+    """upstream 2xx 본문 대역 — 닫혔는지 남긴다 (#903).
+
+    ``fail`` 이면 한 청크 뒤에 끊기고, ``hang`` 이면 한 청크 뒤에 멈춰 클라이언트가 먼저
+    떠나게 한다.
+    """
+
+    def __init__(self, *, fail: bool = False, hang: bool = False) -> None:
+        self.fail = fail
+        self.hang = hang
+        self.closed = False
+
+    async def __aiter__(self):
+        yield b"data: {}\n\n"
+        if self.fail:
+            raise httpx.ReadError("upstream dropped mid-stream")
+        if self.hang:
+            await asyncio.Event().wait()
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def failing_send(app):
+    """본문을 보내다 끊기는 클라이언트 — ASGI 2.4 서버는 끊김을 ``OSError`` 로 알린다."""
+
+    async def wrapped(scope, receive, send):
+        async def send_until_body(message):
+            if message["type"] == "http.response.body":
+                raise OSError("client went away")
+            await send(message)
+
+        scope = {**scope, "asgi": {"version": "3.0", "spec_version": "2.4"}}
+        await app(scope, receive, send_until_body)
+
+    return wrapped
+
+
+def disconnecting(app):
+    """요청 본문 뒤 바로 떠나는 클라이언트 — ASGI 2.3 서버 (운영 uvicorn) 는 끊김을
+    ``receive()`` 의 ``http.disconnect`` 로 알리고, Starlette 는 task group 으로 스트림을 끊는다."""
+
+    async def wrapped(scope, receive, send):
+        body_read = False
+
+        async def receive_then_leave():
+            nonlocal body_read
+            if body_read:
+                return {"type": "http.disconnect"}
+            message = await receive()
+            body_read = not message.get("more_body", False)
+            return message
+
+        scope = {**scope, "asgi": {"version": "3.0", "spec_version": "2.3"}}
+        await app(scope, receive_then_leave, send)
+
+    return wrapped
+
+
+BREAKS = {
+    "upstream-read": ({"fail": True}, None),
+    "client-send": ({}, failing_send),
+    "client-disconnect": ({"hang": True}, disconnecting),
+}
+"""스트림이 끊기는 세 길 — (upstream 대역 옵션, ASGI 래퍼)."""
+
+
+async def call_through_break(client: httpx.AsyncClient, send) -> None:
+    """끊긴 요청 — 어느 예외로 끝나든, 응답이 반쯤 오든 상관없다. 단언은 upstream 이 닫혔는가뿐."""
+    with contextlib.suppress(Exception):  # 끊김의 모양은 경로마다 다르다
+        await send(client)
+
+
+def streaming_app(stream: TrackedStream, wrap=None) -> httpx.AsyncClient:
+    registry = Registry()
+    registry.allowed.add("anthropic")
+    upstream = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    )
+    app = create_provider_app(
+        registry,
+        {
+            "anthropic": Upstream(
+                base_url="https://api.anthropic.com",
+                target="anthropic",
+                api_key=KEY,
+                endpoints=ANTHROPIC_ENDPOINTS,
+                request_headers=ANTHROPIC_REQUEST_HEADERS,
+            )
+        },
+        http=upstream,
+    )
+    asgi = wrap(app) if wrap else app
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=asgi), base_url="http://egress")
+
+
+async def test_a_completed_stream_closes_the_upstream_response():
+    stream = TrackedStream()
+    async with streaming_app(stream) as client:
+        response = await call(client)
+
+    assert response.status_code == 200 and stream.closed
+
+
+@pytest.mark.parametrize("path", list(BREAKS))
+async def test_a_broken_stream_still_closes_the_upstream_response(path):
+    """읽기 · 전송 중 예외에는 Starlette 가 background 를 돌리지 않는다 — 새지 않게 (#903)."""
+    options, wrap = BREAKS[path]
+    stream = TrackedStream(**options)
+    async with streaming_app(stream, wrap) as client:
+        await asyncio.wait_for(call_through_break(client, call), 5)
+
+    assert stream.closed, "upstream 응답이 닫히지 않았다"
