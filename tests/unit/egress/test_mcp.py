@@ -302,7 +302,20 @@ async def test_a_batch_with_a_denied_tool_is_refused_whole(tmp_path):
     assert response.status_code == 403 and server.seen == []
 
 
-@pytest.mark.parametrize("tool", ["x" * MAX_TARGET_CHARS, "has space", "new\nline"])
+@pytest.mark.parametrize(
+    "tool",
+    [
+        "x" * MAX_TARGET_CHARS,
+        "has space",
+        "new\nline",
+        "a\x7fb",
+        "a\x85b",
+        "a\u202eb",
+        "a\u2066b",
+        "a\ue000b",
+        "a\u0378b",
+    ],
+)
 async def test_a_malformed_tool_target_is_refused_without_asking_the_registry(tmp_path, tool):
     """호출자가 고른 도구 이름이 레지스트리 400 을 만들지 못한다 — 400 VAL_002 (#790)."""
     registry, server = Identities(), Server()

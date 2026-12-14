@@ -167,8 +167,27 @@ async def test_a_request_that_did_not_come_over_a2a_is_refused(registry):
             )
         },
         {"request": "[]"},
+        *[
+            {
+                "request": json.dumps(
+                    {"kind": "egress", "target": f"a{c}b.example.com", "ttl_s": 60, "reason": "r"}
+                )
+            }
+            for c in ("\x7f", "\x85", "\u202e", "\u200b", "\ue000", "\u0378")
+        ],
     ],
-    ids=["names-another-agent", "free-text", "mode-on-egress", "not-an-object"],
+    ids=[
+        "names-another-agent",
+        "free-text",
+        "mode-on-egress",
+        "not-an-object",
+        "del",
+        "c1",
+        "bidi",
+        "zwsp",
+        "private-use",
+        "unassigned",
+    ],
 )
 async def test_a_malformed_request_is_refused_without_guessing(registry, raw):
     """다른 에이전트 이름을 적을 자리가 없다 — 문장을 해석해 요청을 지어내지도 않는다."""

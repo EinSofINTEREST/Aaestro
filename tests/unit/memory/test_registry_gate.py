@@ -318,6 +318,11 @@ def _id_of_length(total: int) -> str:
         pytest.param("global:owner:zz\x07al", id="c0-control-in-alias"),
         pytest.param("global:owner:zz\ud800al", id="lone-surrogate"),
         pytest.param("global:zz\x07own:alias", id="c0-control-in-owner"),
+        pytest.param("global:owner:zz\x7fal", id="del"),
+        pytest.param("global:owner:zz\x85al", id="c1"),
+        pytest.param("global:owner:zz\u202eal", id="bidi-cf"),
+        pytest.param("global:owner:zz\ue000al", id="private-use-co"),
+        pytest.param("global:owner:zz\u0378al", id="unassigned-cn"),
     ],
 )
 async def test_narrow_malformed_space_id_skips_registry_and_logs_no_value(alias: str) -> None:

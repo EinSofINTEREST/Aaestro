@@ -19,16 +19,16 @@ from typing import TYPE_CHECKING, Annotated, Any, ClassVar
 
 import structlog
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from aaestro.access.model import (
     MAX_CREDENTIAL_CHARS,
     MAX_TARGET_CHARS,
-    TARGET_PATTERN,
     Mode,
     ResourceKind,
     Rule,
     mode_problem,
+    target_is_valid,
 )
 from aaestro.artifacts.delivery import delivered_store
 from aaestro.core.agent import is_delivered_value
@@ -61,7 +61,15 @@ DELIVER_BODY_LIMIT = 4 * 1024 * 1024
 (``agentd.server.MAX_BODY_BYTES``) 과 같은 값이다 (control plane 이 agentd 를 import 하지 않게 따로
 두고 테스트가 묶는다)."""
 
-_TARGET = Field(min_length=1, max_length=MAX_TARGET_CHARS, pattern=TARGET_PATTERN)
+
+def _check_target(value: str) -> str:
+    if not target_is_valid(value):
+        raise ValueError("invalid target")  # 값은 싣지 않는다
+    return value
+
+
+_TARGET = Field(min_length=1, max_length=MAX_TARGET_CHARS)
+_Target = Annotated[str, AfterValidator(_check_target)]
 
 
 class _Request(BaseModel):
@@ -83,14 +91,14 @@ class RevocationRequest(_Request):
     memory_needs_mode: ClassVar[bool] = False  # 모드 없는 메모리 회수 = 읽기·쓰기 모두 회수
 
     agent: str
-    target: str = _TARGET
+    target: _Target = _TARGET
     reason: str = Field(min_length=1, max_length=1000)
     expires_in_s: float | None = Field(default=None, gt=0)
 
 
 class GrantRequest(_Request):
     agent: str
-    target: str = _TARGET
+    target: _Target = _TARGET
     ttl_s: float = Field(gt=0)
     reason: str = Field(min_length=1, max_length=1000)
     requested_by: str = Field(min_length=1, max_length=200)
@@ -162,7 +170,7 @@ def _run_identifier(value: str) -> str:
 
 class DecisionRequest(_Request):
     credential: str = Field(min_length=1, max_length=MAX_CREDENTIAL_CHARS)
-    target: str = _TARGET
+    target: _Target = _TARGET
 
 
 def rule_view(rule: Rule) -> dict[str, Any]:

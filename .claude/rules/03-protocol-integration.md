@@ -391,7 +391,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | 보낼 본문을 인코딩할 수 없음 — A2A 위임 입력 · MCP tool 인자 · 결정 provider 요청 · 모델 요청 · 임베딩 요청 (caller 측 전송 전 거절 — 짝 없는 surrogate · JSON 이 아닌 값, `details.kind: not_encodable`, 값 없음, circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아가고 결정 쓰임은 unavailable 로 원래 경로) | `validation` | `VAL_002` | 아니오 |
 | 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
-| 강제 지점이 받은 판정 대상 (CONNECT 목적지 · 원격 MCP 도구 이름) 이 target 규칙 (1–512자, 공백 · C0 없음) 을 어김 — 레지스트리에 묻지 않고 거절 | `validation` | `VAL_002` | 아니오 |
+| 강제 지점이 받은 판정 대상 (CONNECT 목적지 · 원격 MCP 도구 이름) 이 target 규칙 (1–512자, 공백 · 제어 · 서식 문자 (범주 C*) 없음) 을 어김 — 레지스트리에 묻지 않고 거절 | `validation` | `VAL_002` | 아니오 |
 
 호출자 쪽 A2A 실패는 `raise ... from err` 의 예외다 (05 Error Handling Principles 2): 원인 사슬은 모델 본문에
 실리므로 URL 이 든 SDK 클라이언트 예외를 두지 않고, 정리된 사유 (`PeerTaskError` — 예외 종류 · 원인 종류 ·

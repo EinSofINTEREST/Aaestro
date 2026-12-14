@@ -43,7 +43,23 @@ def test_a_memory_space_must_be_an_explicit_persistent_space_id(space):
 
 @pytest.mark.parametrize("field", ["egress", "mcp_tool", "a2a"])
 @pytest.mark.parametrize(
-    "target", ["*", "*.example.com", "", "  ", "host\n", "ho st", "host\t:443", "a/b\r"]
+    "target",
+    [
+        "*",
+        "*.example.com",
+        "",
+        "  ",
+        "host\n",
+        "ho st",
+        "host\t:443",
+        "a/b\r",
+        "a\x7fb",
+        "a\x85b",
+        "a\u202eb",
+        "a\u200bb",
+        "a\ue000b",
+        "a\u0378b",
+    ],  # fmt: skip
 )
 def test_other_targets_refuse_blanks_and_wildcards(field, target):
     with pytest.raises(ValidationError):
