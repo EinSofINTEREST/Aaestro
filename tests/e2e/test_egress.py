@@ -38,6 +38,7 @@ from tests.e2e.conftest import (
     NETWORK,
     REPO_ROOT,
     agent_container,
+    agent_containers,
     api,
     deployed_containers,
     plane_healthy,
@@ -196,6 +197,10 @@ def build_sidecar_image(tmp_path: Path) -> None:
     docker("build", "-t", SIDECAR_IMAGE, str(context), timeout=900)
 
 
+# 이 세션의 사이드카 네트워크 — 사이드카가 이미 지워져도 네트워크만 남은 것을 지운다
+SIDECAR_NETWORKS: set[str] = set()
+
+
 def sidecar_names(deployment_id: str) -> tuple[str, str]:
     """(사이드카 컨테이너, 사이드카 네트워크) — 이름은 해시라 라벨로 찾는다 (#889).
 
@@ -210,13 +215,21 @@ def sidecar_names(deployment_id: str) -> tuple[str, str]:
     assert len(found) == 1, found
     networks = networks_of(found[0])
     assert len(networks) == 1, networks
-    return found[0], next(iter(networks))
+    network = next(iter(networks))
+    SIDECAR_NETWORKS.add(network)
+    # 사이드카 전용이어야 한다 — 공유 에이전트 네트워크도, 다른 에이전트가 붙은 네트워크도 아니다
+    assert network != NETWORK, "사이드카가 공유 네트워크에 붙었다"
+    assert network != AGENTS, "사이드카가 공유 네트워크에 붙었다"
+    for agent in ("planner", "writer"):
+        for other in agent_containers(agent, deployment=deployment_id):
+            assert network not in networks_of(other), (agent, network)
+    return found[0], network
 
 
 def remove_sidecars() -> None:
     """이 세션이 만든 배포가 띄운 researcher 의 사이드카와 네트워크만 지운다."""
     known = set(CREATED_DEPLOYMENTS)
-    networks: set[str] = set()
+    networks = set(SIDECAR_NETWORKS)
     found = docker(
         "ps", "-a", "--format", '{{.ID}}\t{{.Label "aaestro.deployment"}}',
         "--filter", "label=aaestro.role=mcp-sidecar",
@@ -233,7 +246,7 @@ def remove_sidecars() -> None:
             ):
                 networks.add(network)
             docker("rm", "-f", "-v", container, check=False)
-    for network in networks:
+    for network in networks - {NETWORK, AGENTS}:
         docker("network", "rm", network, check=False)
 
 
