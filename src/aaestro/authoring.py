@@ -127,7 +127,8 @@ def _serialized[**P, R](
 
     @functools.wraps(method)
     def locked(self: Author, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        with self._locked():
+        with self._locked() as held:
+            assert held  # noqa: S101 — 기다리는 잠금은 잡은 뒤에만 돌아온다
             return method(self, *args, **kwargs)
 
     return locked
@@ -581,10 +582,19 @@ class Author:
         directory.rmdir()
         return []
 
+    def declarations_locked(self) -> contextlib.AbstractContextManager[bool]:
+        """Try the declaration store lock without waiting.
+
+        배포가 선언을 읽어 기록을 남길 때까지 저장을 막는다 (#849). 잡았으면 ``True`` 를 내고
+        블록 끝에서 놓는다. 다른 쪽이 쥐고 있으면 기다리지 않고 ``False`` — async 호출자가
+        이벤트 루프를 세우지 않고 다시 시도하게.
+        """
+        return self._locked(wait=False)
+
     # --- 내부 ---------------------------------------------------------------
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, wait: bool = True) -> Iterator[bool]:
         """선언 저장소 하나에 배타 ``flock`` — 다른 프로세스 · 스레드의 저장과 직렬화 (#824).
 
         확인 (버전 bump · 배포 중) 과 쓰기 사이에 다른 저장이 끼면 둘 다 확인을 지나 나중 쓰기가
@@ -608,10 +618,13 @@ class Author:
             raise _lock_failed(err) from err
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False  # wait=False 에서만 — 다른 쪽이 쥐고 있다
+                return
             except OSError as err:
                 raise _lock_failed(err) from err
-            yield
+            yield True
         finally:
             os.close(fd)  # 닫으면 잠금도 풀린다
 
@@ -661,6 +674,7 @@ class Author:
         found = self._store().get(name, version)
         return found or Materials(agent=name, version=version, files={})
 
+    @_serialized
     def save_materials(self, name: str, files: Mapping[str, str]) -> Materials:
         """Validate and store one agent version's build materials.
 
@@ -669,8 +683,9 @@ class Author:
         구운 이미지와 어긋나므로, 무엇이 도는지 알 수 없게 된다.
 
         불변성은 재료 스토어의 원자적 생성이 지킨다 — 프로세스 사이의 동시 저장도 하나만 이긴다
-        (#798). 배포 중 확인은 다른 저장소 (배포 기록 · 진행 중 run) 를 보므로 그 원자성 밖이다:
-        재료가 아직 없는 버전의 첫 저장과 그 에이전트의 배포가 겹치면 둘 다 지날 수 있다.
+        (#798). 배포 중 확인은 다른 저장소 (배포 기록 · 진행 중 run) 를 보므로 그 원자성 밖이라,
+        확인부터 쓰기까지를 선언 저장소 잠금 안에서 한다 — 배포도 이미지 검사부터 기록까지 같은
+        잠금을 쥐므로 (#849), 첫 저장이 검사와 기록 사이에 끼어 굽지 않은 태그로 뜨지 않는다.
 
         Raises:
             AaestroError: VALIDATION/``VAL_002`` 경로·크기 규칙 위반,
@@ -695,12 +710,16 @@ class Author:
         # 그대로 돌려주면 같은 쓰기가 PUT 응답과 이후 GET 에서 다르게 보인다
         return existing
 
+    @_serialized
     def delete_materials(self, name: str) -> bool:
         """Clear the materials for an agent's current version — the declaration stays.
 
         **행을 지우지 않고 빈 집합으로 덮는다.** 지워 버리면 불변성 검사의 유일한 근거가
         사라져서, 삭제한 뒤 같은 버전에 다른 내용을 넣을 수 있다 — 그 버전으로 구운 이미지가
         무엇으로 만들어졌는지 알 수 없게 된다. 내용을 바꾸려면 여전히 버전을 올려야 한다.
+
+        확인부터 쓰기까지 선언 저장소 잠금 안이다 — 배포의 이미지 검사와 기록 사이에 삭제가 끼면
+        커스텀 에이전트가 base 이미지로 뜬다 (#849).
 
         Returns:
             Whether anything was there to clear.

@@ -316,6 +316,16 @@ serialized across processes by an exclusive file lock, `.authoring.lock` in the 
 tree save different content under the same version at the same time, only one is written and the
 other gets the version conflict (`MOD_002`). The wait blocks the control plane's request handling
 while the other process's save runs.
+Deploys take the same lock (without waiting on it — they poll) from reading the declarations
+until the deployment is recorded (#849). A save and a deploy racing each other therefore end one
+of two ways: the save lands first and the deploy validates the saved declaration, or the deploy
+records first and the save is refused as in use. A deploy never mounts a declaration it did not
+validate. Saving or clearing build materials (`PUT`/`DELETE /v1/agents/{name}/materials`) takes
+the same lock, so a custom agent never starts from materials other than the ones its deploy
+checked. A deploy therefore has to be able to open (and create) `.authoring.lock` in the graphs
+root — on a read-only declaration tree it fails with `STOR_003` ("declaration store lock failed").
+If another holder keeps the lock for more than 5 seconds the deploy keeps waiting and logs one
+`deploy waiting for the declaration store lock` warning.
 
 ### `PUT /v1/declarations`
 
