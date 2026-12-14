@@ -9,7 +9,9 @@
    - HTTP 앱의 최상위는 ASGI 경계 하나 (`http_errors.ErrorBoundary`, #980) 다 — 응답 시작 전 예외는
      typed 500 `INTERNAL_001` 로 끝내고 다시 올리지 않는다 (서버 로그에 traceback · 예외 문자열 없음).
      응답 시작 뒤 예외는 500 을 보낼 수 없으므로 WARN `response aborted after it started` 를 남기고
-     다시 올린다 (연결은 서버가 끊는다). 호출자가 먼저 끊은 것 (`ClientDisconnect`) 은 조용히 끝낸다
+     다시 올린다 (연결은 서버가 끊는다) — 그러면 서버 (uvicorn) 가 ERROR `Exception in ASGI application` 과
+     예외 메시지가 실린 traceback 을 남긴다. 진단용으로 일부러 둔다 (#980 결정) — 이 경로의 방어선은
+     예외 메시지에 받은 값을 넣지 않는다는 규칙이다. 호출자가 먼저 끊은 것 (`ClientDisconnect`) 은 조용히 끝낸다
    - 에이전트 실패가 graph state 를 오염시키지 않는다 — checkpoint 경계에서 격리
    - 에러를 삼키지 않는다 — 처리하거나 전파하거나, 둘 중 하나
 

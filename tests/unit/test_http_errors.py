@@ -297,6 +297,25 @@ async def test_boundary_reraises_after_the_response_started_with_a_warning_not_i
     assert SECRET not in str(logs)
 
 
+async def test_boundary_names_the_original_type_of_a_handled_exception_after_the_start():
+    """핸들러가 있는 예외가 스트림 도중 나면 Starlette 가 RuntimeError 로 감싼다."""
+    from structlog.testing import capture_logs
+
+    handled = AaestroError(category=ErrorCategory.INTERNAL, code="X", message=SECRET)
+    app = _app(handled, started=True)
+
+    @app.exception_handler(AaestroError)
+    async def _handled(_request, _err):  # pragma: no cover - 응답 시작 뒤라 불리지 않는다
+        return None
+
+    with capture_logs() as logs, pytest.raises(RuntimeError):
+        await _call(app)
+
+    (line,) = logs
+    assert line["cause"] == "AaestroError"
+    assert SECRET not in str(logs)
+
+
 @pytest.mark.parametrize("started", [False, True])
 async def test_boundary_ends_a_client_disconnect_quietly(started):
     from starlette.requests import ClientDisconnect
@@ -342,7 +361,9 @@ def test_a_real_uvicorn_server_logs_no_traceback_for_an_unhandled_exception(capl
                 time.sleep(0.02)
             assert server.started
             port = server.servers[0].sockets[0].getsockname()[1]
-            response = httpx.get(f"http://127.0.0.1:{port}/boom/caller-value")
+            # 환경의 HTTP_PROXY 를 타지 않게 — loopback 서버로 곧장 간다
+            with httpx.Client(trust_env=False) as client:
+                response = client.get(f"http://127.0.0.1:{port}/boom/caller-value")
         finally:
             server.should_exit = True
             thread.join(timeout=10)

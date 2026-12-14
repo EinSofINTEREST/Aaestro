@@ -2449,8 +2449,8 @@ async def test_the_runtime_hands_the_executor_the_unit_start_before_the_slot_wai
 async def test_a_body_cut_off_by_the_caller_ends_in_the_body_cap_layers_400():
     """#874 — 본문 중 끊김은 본문 상한 층 (read_capped) 이 400 으로 끝내 서버까지 안 올라간다.
 
-    QuietClientDisconnect 의 테스트가 아니다 — 그 층을 빼도 통과한다. 층을 지키는 것은 스트림 도중
-    끊김 테스트들이다.
+    ErrorBoundary 의 끊김 처리 테스트가 아니다 — 그 분기를 빼도 통과한다. 끊김 처리를 지키는 것은
+    스트림 도중 끊김 테스트들이다.
     """
     app = create_app(AgentRuntime(agent="researcher", executor=FakeExecutor()), token=TOKEN)
     scope = {

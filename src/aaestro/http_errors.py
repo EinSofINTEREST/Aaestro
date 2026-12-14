@@ -242,6 +242,9 @@ class ErrorBoundary:
             cause = type(err).__name__
             path = getattr(scope.get("route"), "path", None)
             if started:
+                if isinstance(err, RuntimeError) and err.__cause__ is not None:
+                    # Starlette 는 핸들러가 있는 예외가 응답 시작 뒤에 나면 RuntimeError 로 감싼다
+                    cause = type(err.__cause__).__name__
                 log.warning(
                     "response aborted after it started", cause=cause, path=path, **self._fields
                 )

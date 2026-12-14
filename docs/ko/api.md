@@ -131,9 +131,12 @@ provider 포트) 는 처리하지 못한 예외를 한 경계 (`http_errors.Erro
 시작되기 전이면 typed `500` `INTERNAL_001` 로 답하고 ERROR 한 줄 (라우트 템플릿과 예외 종류 —
 예외 문자열은 싣지 않는다) 을 남긴다 — 서버 로그에 traceback 이 남지 않는다. 응답이 시작된 뒤
 (예: 모델 스트림을 보내던 upstream 이 끊긴 경우) 에는 `500` 을 보낼 수 없다: 경계는 WARN
-`response aborted after it started` 를 남기고 연결은 서버가 끊으며, 이그레스 프록시는 읽던
-upstream 을 가리키는 `upstream stream interrupted` 도 남긴다. 호출자가 먼저 끊은 요청은 기록하지
-않는다.
+`response aborted after it started` 를 남기고 예외를 다시 올려 서버가 연결을 끊는다 — 이때 서버
+(uvicorn) 가 ERROR `Exception in ASGI application` 과 예외 메시지가 실린 traceback 을 남긴다.
+이 traceback 은 진단용으로 일부러 둔다. 받은 값이 거기 실리지 않게 하는 것은 예외 메시지에 받은
+값을 넣지 않는다는 기존 규칙이다. 그래서 이그레스의 2xx 스트림이 upstream 쪽에서 끊기면 한 요청에
+WARN 두 줄 (읽던 upstream 을 가리키는 `upstream stream interrupted`, `response aborted after it
+started`) 과 그 ERROR 가 남는다. 호출자가 먼저 끊은 요청은 기록하지 않는다.
 
 JSON 요청 본문에 같은 객체 키가 (어느 깊이에서든) 반복되면 `400` `VAL_002` 이고, `details` 에는
 키 이름 (`key`) 만 싣는다 — 값은 싣지 않는다. 본문이 1 MiB 를 넘으면
