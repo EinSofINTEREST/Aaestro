@@ -69,17 +69,28 @@ def test_all_documented_alerts_are_defined(alert_rules):
     assert defined == documented
 
 
-def test_service_run_halted_example_matches_the_deployed_rule(alert_rules):
-    """05 의 ServiceRunHalted 예시는 배포 식과 같다 — 첫 샘플 · 공백 처리가 식에 있다 (#858)."""
+def test_alert_examples_match_the_deployed_rules(alert_rules):
+    """05 의 알림 예시는 배포 식과 같다 — 라벨 매칭 · 첫 샘플 처리가 식에 있다 (#858 · #880)."""
     text = (RULES / "05-error-handling.md").read_text(encoding="utf-8")
     block = re.search(r"```yaml\n(groups:.*?)```", text, re.DOTALL)
     assert block, "05 의 알림 블록을 찾지 못했다"
 
-    def halted_expr(doc: dict) -> str:
-        rule = next(r for r in doc["groups"][0]["rules"] if r["alert"] == "ServiceRunHalted")
-        return " ".join(rule["expr"].split())
+    def normalized(doc: dict) -> dict[str, tuple]:
+        return {
+            r["alert"]: (
+                " ".join(r["expr"].split()),
+                r.get("for"),
+                r["labels"],
+                r["annotations"]["summary"],
+            )
+            for r in doc["groups"][0]["rules"]
+        }
 
-    assert halted_expr(yaml.safe_load(block.group(1))) == halted_expr(alert_rules)
+    documented = normalized(yaml.safe_load(block.group(1)))
+    deployed = normalized(alert_rules)
+    assert documented.keys() == deployed.keys()
+    for name, rule in deployed.items():
+        assert documented[name] == rule, name
 
 
 def test_alert_expressions_reference_registered_metrics(alert_rules):
