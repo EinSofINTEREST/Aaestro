@@ -379,7 +379,7 @@ class AgentRuntime:
                     async with asyncio.timeout_at(deadline):
                         await asyncio.wait({after})
                 except TimeoutError:
-                    return TaskResult.failed(task, _queued_timeout_error(self, task))
+                    return TaskResult.failed(task, self.record_unrun(task, started))
             admitted = await self.take_slot(task, deadline)
             if isinstance(admitted, AaestroError):
                 return TaskResult.failed(task, admitted)
@@ -410,6 +410,18 @@ class AgentRuntime:
             # 칸 대기를 포함한다 — 실행 전에 취소된 단위는 실행 시작 시각이 없다
             record(task, duration_s=asyncio.get_running_loop().time() - started)
 
+    def record_unrun(self, task: TaskRequest, started: float | None = None) -> AaestroError:
+        """칸 대기 중 마감이 지난 단위를 failed 로 한 번 세고 그 TO_001 을 돌려준다 (#865).
+
+        drain 거절 (``RT_005``) 은 세지 않는다 — 운영자 조작이라 실패율 알림의 오탐이 된다.
+        """
+        now = asyncio.get_running_loop().time()
+        record = getattr(self.executor, "record_failed", None)
+        if callable(record):
+            begun = started if started is not None else UNIT_STARTED.get()
+            record(task, duration_s=now - (begun if begun is not None else now))
+        return _queued_timeout_error(self, task)
+
     def mark_started(self) -> None:
         """지금 도는 추적 실행이 칸을 얻어 실행기에 닿는다고 남긴다 — 개입 훅의 not_started 판정."""
         current = asyncio.current_task()
@@ -426,12 +438,12 @@ class AgentRuntime:
             async with asyncio.timeout_at(deadline):
                 await self.semaphore.acquire()
         except TimeoutError:
-            return _queued_timeout_error(self, task)
+            return self.record_unrun(task)
         remaining = deadline - asyncio.get_running_loop().time()
         refusal = (
             _draining_error(self)
             if self.draining
-            else _queued_timeout_error(self, task)
+            else self.record_unrun(task)
             if remaining <= 0
             else None
         )

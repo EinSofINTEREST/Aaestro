@@ -258,7 +258,8 @@ NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에�
         같은 프레임워크 거절 중 틀린 메서드 405 와 FastAPI 가 해독하지 못한 본문 400 (깨진 UTF-8 —
         `FRAMEWORK_BODY_PARSE_DETAIL` 로 판별, 앱이 낸 다른 400 은 그대로) 은 VAL_002
         (`http_errors.unroutable_problem`, #462). 셋 다 자격이 있는 호출자만 본다 — 자격이 없으면
-        라우팅 전에 401 이다
+        라우팅 전에 401 이다. 단 Memory Service 는 예외다 — 라우트 매칭이 신원보다 먼저라 무인증 호출자도
+        404 · 405 를 본다 (09 Access Enforcement 7)
 
 ART_001: Artifact 스코프 미선언 / 접근 거부 — `artifact_read` 가 전달 원문 스코프 밖의 ref 나 원문 저장소가 없는 에이전트에서 거절하는 경우 포함
 ART_002: Artifact quota 초과 — 저장 거부
@@ -513,10 +514,10 @@ Prometheus (`prometheus-client`) 사용. 표준 메트릭:
 |---|---|
 | `completed` | 정상 완료 |
 | `ok` | 정상 완료 (memory 연산 — 감사 로그와 같은 어휘) |
-| `failed` | 실패 — 모든 계층 공통 (`error` 같은 동의어 금지) |
+| `failed` | 실패 — 모든 계층 공통 (`error` 같은 동의어 금지). 칸 대기 · 합류 뒤 칸 되잡기에서 마감이 지난 `TO_001` 도 실행 단위 하나당 한 번 센다 (#865) |
 | `denied` | 권한 거부 (memory ACL) |
 | `rate_limited` | provider rate limit — 재시도 전략이 다르므로 분리 |
-| `canceled` | 취소 — 호출자 · 운영자 cancel 또는 drain 으로 실행되지 않거나 끊김 (실패 아님) |
+| `canceled` | 취소 — 호출자 · 운영자 cancel 또는 drain 으로 실행되지 않거나 끊김 (실패 아님). 칸 대기 중 drain 거절 (`RT_005`) 은 어느 status 로도 세지 않는다 — 운영자 조작이라 `AgentHighFailureRate` 의 오탐이 된다 |
 | `halted` | service run 이 연속 실패 임계로 정지 (`GRAPH_005`) |
 | `stopped` | service run 이 drain 요청으로 정상 정지 |
 
