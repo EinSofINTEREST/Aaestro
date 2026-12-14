@@ -1704,26 +1704,29 @@ async def test_a_release_failure_is_logged_and_the_lease_left_to_expire(gated, m
 
 
 class _ExplodingLeaseStore(InMemoryBuildStore):
-    """renew / release 가 AaestroError 가 아닌 예외를 던지는 저장소."""
+    """renew 가 처음 N 번, release 가 항상 AaestroError 가 아닌 예외를 던지는 저장소."""
 
-    def __init__(self, *, renew_fails: bool) -> None:
+    def __init__(self, *, renew_explosions: int = 0, release_explodes: bool = False) -> None:
         super().__init__()
-        self.renew_fails = renew_fails
+        self.renew_explosions, self.release_explodes = renew_explosions, release_explodes
         self.released = 0
 
     def renew(self, agent: str, version: str, owner: str, lease_until: float) -> bool:
-        if self.renew_fails and lease_until > 0:
+        if self.renew_explosions and lease_until > 0:
+            self.renew_explosions -= 1
             raise RuntimeError("renew exploded")
         return super().renew(agent, version, owner, lease_until)
 
     def release(self, agent: str, version: str, owner: str) -> None:
         self.released += 1
-        if not self.renew_fails:
+        if self.release_explodes:
             raise RuntimeError("release exploded")
         super().release(agent, version, owner)
 
 
-async def test_an_unexpected_renew_error_is_logged_and_the_lease_released(gated, monkeypatch):
+async def test_an_unexpected_renew_error_is_logged_and_the_lease_kept_while_baking(
+    gated, monkeypatch
+):
     monkeypatch.setattr(images, "log", structlog.get_logger("test"))
     now = [0.0]
 
@@ -1732,10 +1735,16 @@ async def test_an_unexpected_renew_error_is_logged_and_the_lease_released(gated,
         await asyncio.sleep(0)
 
     gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
-    gated.builds = store = _ExplodingLeaseStore(renew_fails=True)
+    gated.builds = store = _ExplodingLeaseStore(renew_explosions=1)
     with structlog.testing.capture_logs() as logs:
         await gated.start("custom")
         holder = gated.holders[_KEY]
+        await _eventually(lambda: store.renew_explosions == 0)
+        await _eventually(lambda: now[0] >= 20)  # 다음 주기에 다시 미뤘다
+        assert store.released == 0, "굽기가 도는 동안에는 놓지 않는다"
+        assert store._leases[_KEY][1] > 0  # noqa: SLF001
+        gated.client.release.set()
+        await gated.running[_KEY]
         done, _ = await asyncio.wait({holder}, timeout=5)
 
     assert done
@@ -1746,15 +1755,44 @@ async def test_an_unexpected_renew_error_is_logged_and_the_lease_released(gated,
     assert [(e["agent"], e["image"], e["error_code"]) for e in errors] == [
         ("custom", "aaestro/agent-custom:0.1.0", ErrorCode.INTERNAL_001)
     ]
-    assert store.released == 1, "예상 밖 오류에도 점유를 놓는다"
+    assert store.released == 1, "굽기가 끝난 뒤에 놓는다"
+    assert gated.record_of(*_KEY).status == BuildStatus.BUILT
+
+
+async def test_an_unexpected_clock_error_in_the_holder_is_logged_without_releasing(
+    gated, monkeypatch
+):
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+
+    calls = [0]
+
+    def broken_clock() -> float:
+        calls[0] += 1
+        if calls[0] > 1:  # start 의 점유 시각은 통과하고 holder 의 첫 읽기에서 터진다
+            raise RuntimeError("clock exploded")
+        return 0.0
+
+    gated.lease = BuildLease(clock=broken_clock, sleep=_never)
+    gated.builds = store = _ExplodingLeaseStore()
+    with structlog.testing.capture_logs() as logs:
+        await gated.start("custom")
+        holder = gated.holders[_KEY]
+        done, _ = await asyncio.wait({holder}, timeout=5)
+
+    assert done
+    assert holder.exception() is None
+    errors = [e for e in logs if e["event"] == "agent image build lease holder failed unexpectedly"]
+    assert [(e["agent"], e["image"], e["error_code"]) for e in errors] == [
+        ("custom", "aaestro/agent-custom:0.1.0", ErrorCode.INTERNAL_001)
+    ]
+    assert store.released == 0, "굽기 중일 수 있어 놓지 않는다"
     gated.client.release.set()
     await gated.running[_KEY]
-    assert gated.record_of(*_KEY).status == BuildStatus.BUILT
 
 
 async def test_an_unexpected_release_error_is_logged_and_hides_no_result(gated, monkeypatch):
     monkeypatch.setattr(images, "log", structlog.get_logger("test"))
-    gated.builds = _ExplodingLeaseStore(renew_fails=False)
+    gated.builds = _ExplodingLeaseStore(release_explodes=True)
     gated.client.release.set()
     with structlog.testing.capture_logs() as logs:
         await gated.start("custom")
