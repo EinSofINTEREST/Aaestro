@@ -15,7 +15,7 @@ import structlog
 from aaestro.authoring import InUse
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import agent_name
-from aaestro.orchestrator.run import RunStatus
+from aaestro.orchestrator.runstore import UNFINISHED_STATUSES
 
 if TYPE_CHECKING:
     from aaestro.catalog import Catalog
@@ -23,8 +23,8 @@ if TYPE_CHECKING:
 
 log = structlog.get_logger(__name__)
 
-ACTIVE = frozenset({str(RunStatus.RUNNING), str(RunStatus.DRAINING)})
-"""드레인 중도 아직 그 그래프로 돈다 — 끝날 때까지 선언은 고정이다."""
+ACTIVE = UNFINISHED_STATUSES
+"""드레인 중 · 결정 대기 중도 아직 그 그래프의 run 이다 — 끝날 때까지 선언은 고정이다."""
 
 
 def run_backed(store: RunStore, catalog: Catalog) -> InUse:

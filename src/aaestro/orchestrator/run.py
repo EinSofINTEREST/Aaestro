@@ -63,6 +63,8 @@ class RunStatus(StrEnum):
     FAILED = "failed"
     HALTED = "halted"
     STOPPED = "stopped"
+    WAITING_HUMAN = "waiting_human"
+    """승인 게이트에서 사람의 결정을 기다린다 (#1000) — 끝나지 않았지만 슬롯 · 임대가 없다."""
 
 
 @dataclass
@@ -629,6 +631,23 @@ class RunManager:
             self._close_record(run)
         finally:
             self._settle(run)
+
+    def suspend(self, run_id: str) -> None:
+        """Free the slot of a run that waits for a human decision.
+
+        결정 대기로 들어간 run 의 슬롯을 돌려줍니다 (#1000). 기록 · 임대는 저장소의 ``park`` 가 이미
+        바꿨으므로 쓰지 않습니다. active 게이지는 내리지만 ``aaestro_runs_total`` 은 세지 않습니다 —
+        끝난 run 이 아닙니다. 핸들마다 한 번이고, 결정 뒤 재개는 새 핸들로 슬롯을 다시 잡습니다.
+        """
+        run = self._runs.get(run_id)
+        if run is None or run._released:
+            return
+        run.status = RunStatus.WAITING_HUMAN
+        run._released = True
+        if self._metrics is not None:
+            self._metrics.gauge("aaestro_runs_active").labels(
+                graph=run.graph, mode=run.mode.value
+            ).dec()
 
     def _close_record(self, run: RunHandle) -> None:
         """끝난 run 의 기록을 남기고 임대를 놓는다 — 실패는 ERROR · WARN 으로 남기고 삼키지 않는다.
