@@ -2,7 +2,7 @@ apiVersion: aaestro/v1
 kind: Agent
 metadata:
   name: researcher
-  version: 0.3.0
+  version: 0.4.0
   group: research
   description: 계획을 근거 수집으로 옮기는 에이전트
 
@@ -19,6 +19,7 @@ spec:
 
   skillsets:
     - ref: skillsets/web-search@0.2.0
+    - ref: skillsets/run-notes@0.1.0
 
   memory:
     spaces:

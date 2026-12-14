@@ -26,7 +26,7 @@ spec:
       output_map: {plan: output.plan, needs_research: output.needs_research}
 
     - id: researcher
-      agent: agents/researcher@0.3.0
+      agent: agents/researcher@0.4.0
       input_map: {plan: state.plan}
       output_map: {findings: output.findings}
 
