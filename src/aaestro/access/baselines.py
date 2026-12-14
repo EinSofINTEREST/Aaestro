@@ -56,7 +56,7 @@ class RunParticipation(Protocol):
     def graph(self) -> str: ...
 
     @property
-    def live(self) -> bool: ...
+    def unfinished(self) -> bool: ...
 
     @property
     def agents(self) -> tuple[str, ...]: ...
@@ -165,7 +165,7 @@ class MemoryBaseline:
         if (
             record is not None
             and alias in record.memory_spaces
-            and (mode is not Mode.RW or record.live)
+            and (mode is not Mode.RW or record.unfinished)
         ):
             return True
         if mode is Mode.RW or self.runs is None:
