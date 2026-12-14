@@ -160,6 +160,42 @@ def test_calibration_directory_entry_limit(repo: Path):
     assert exc.value.code == ErrorCode.MOD_003
 
 
+def _full_pack(repo: Path) -> Path:
+    """질문 50개 · 라벨 세트 50개 · report.json 이 모두 있는 decisionset."""
+    edit(
+        repo,
+        lambda q: [
+            q.update({f"q{i}": {"kind": "predicate", "ask": "Is it", "state": ["x"]}})
+            for i in range(50 - len(q))
+        ],
+    )
+    directory = pack_dir(repo) / "calibration"
+    for path in directory.iterdir():
+        path.unlink()
+    doc = yaml.safe_load((pack_dir(repo) / "decisionset.yaml").read_text())
+    for name, decl in doc["spec"]["questions"].items():
+        state = dict.fromkeys(decl["state"], "v")
+        label = decl.get("levels", decl.get("options", [True]))[0]
+        (directory / f"{name}.jsonl").write_text(
+            json.dumps({"state": state, "label": label}) + "\n"
+        )
+    (directory / "report.json").write_text("{}")
+    return directory
+
+
+def test_load_max_questions_with_report_json_loads(repo: Path):
+    _full_pack(repo)
+    assert len(load(repo).questions) == 50
+
+
+def test_load_one_entry_over_limit_is_mod_003(repo: Path):
+    (_full_pack(repo) / "extra.txt").write_text("")
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "too many entries" in exc.value.message
+
+
 def test_partial_bands_merge_field_wise(repo: Path):
     edit(repo, lambda q: q["needs_research"].update(bands={"act_at": 0.7}))
     bands = load(repo).questions["needs_research"].bands

@@ -31,8 +31,8 @@ CALIBRATION_DIR = "calibration"
 MAX_QUESTIONS = 50
 MAX_CALIBRATION_BYTES = 1024 * 1024
 MAX_CALIBRATION_ROWS = 10_000
-MAX_CALIBRATION_FILES = MAX_QUESTIONS
-"""질문마다 세트 하나이므로 질문 상한이 곧 파일 수 상한이다."""
+MAX_CALIBRATION_FILES = MAX_QUESTIONS + 1
+"""질문마다 세트 하나이고 `calibrate` 가 쓰는 report.json 하나가 더 있다."""
 
 _IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 
