@@ -1,0 +1,16 @@
+apiVersion: aaestro/v1
+kind: Skillset
+metadata:
+  name: run-notes
+  version: 0.1.0
+  description: 태스크의 run space 에 메모를 남기는 스킬 (run 범위 기억 쓰기의 레퍼런스)
+
+spec:
+  skills:
+    - name: remember
+      entrypoint: skills.notes:remember
+      description: 이 run 의 run space 에 메모 하나를 기록
+      timeout_s: 30
+
+  requires:
+    python: ">=3.12"

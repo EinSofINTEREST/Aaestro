@@ -202,6 +202,66 @@ def test_node_task_recalls_the_run_space_of_its_own_run_only(plane):
         assert other_fact not in other, "다른 run 의 기억이 이 run 의 프롬프트에 회상됐다"
 
 
+def remember_prompt(note: str) -> str:
+    return 'use tool remember with {"note": "' + note + '"}'
+
+
+def test_node_task_writes_its_run_space_through_the_skill_and_the_next_task_recalls_it(plane):
+    """태스크 쓰기 경로 — skill (`ctx.memory`, TaskMemory) 이 자기 run 의 run space 에 쓴다 (#884).
+
+    대역 모델이 watcher 프롬프트의 `use tool remember` 를 읽고 skill 을 부른다. 같은 run 의 다음
+    iteration 이 그 메모를 auto-recall 로 받는다. skill 은 run 을 고를 수 없으므로 다른 run 에
+    못 쓴다는 것은 run 이 없는 direct 태스크의 skill 호출이 `MEM_001` 로 거부되는 것으로 본다.
+    """
+    suffix = uuid.uuid4().hex[:8]  # 고정 id 는 postgres 의 옛 thread 를 이어 읽는다
+    run_id, direct_note = f"e2e-skill-write-{suffix}", f"direct note {suffix}"
+    # 회상 질의는 태스크 입력 JSON 이다 — 메모의 단어가 충분히 겹치게 여러 단어로 쓴다
+    note = f"glacier retreat survey note {suffix} alpha beta gamma"
+    feed = remember_prompt(note)
+    status, record = api("POST", "/v1/deployments", {"graph": "feed-monitor"})
+    assert status == 201, record
+    status, run = api(
+        "POST",
+        "/v1/runs",
+        {"deployment_id": record["deployment_id"], "input": {"feeds": [feed]}, "run_id": run_id},
+    )
+    assert status == 202, run
+
+    # --- 첫 iteration 의 skill 호출이 run space 에 메모를 남긴다 (색인은 비동기)
+    def written() -> list | None:
+        code, hits = call("search", run_id, query=note)
+        assert code == 200, hits
+        return [h for h in hits if h["entry"]["content"] == note] or None
+
+    hits = until(written, what="the skill-written note in the run space", timeout_s=90)
+    assert hits[0]["space"].startswith(f"run:{run_id}:"), hits[0]["space"]
+    assert hits[0]["entry"]["source"]["run_id"] == run_id, hits[0]["entry"]["source"]
+
+    # --- 다음 iteration (idle 지연 뒤) 의 프롬프트에 그 메모가 회상 블록으로 실린다
+    def recalled() -> str | None:
+        for p in prompts_seen():
+            # 입력 값에도 메모가 있으므로 회상 블록 (`[memory:` 뒤) 안에서만 찾는다
+            if feed in p and "[memory:" in p and note in p.split("[memory:", 1)[1]:
+                return p
+        return None
+
+    until(recalled, what="the written note recalled by the next task", timeout_s=180)
+
+    # --- run 이 없는 direct 태스크는 같은 skill 로 쓰지 못한다 (실패는 WARN 으로 남는다)
+    status, result = api(
+        "POST",
+        "/v1/agents/researcher/invoke",
+        {"input": {"query": remember_prompt(direct_note)}, "config": {}},
+    )
+    assert status == 200, result
+    logs = docker("logs", agent_container("researcher"), check=False)
+    assert any(
+        "tool call failed, returned to model" in line and "MEM_001" in line
+        for line in logs.splitlines()
+    ), "direct 태스크의 skill 쓰기가 MEM_001 로 거부되지 않았다"
+    drain_and_wait(run_id)
+
+
 # --- fork 가 원본 run 의 run space 를 읽기 전용으로 잇는다 (#365) ----------------------
 
 # compose 의 postgres — fork 는 durable checkpointer 에서만 열린다 (in-memory 는 501)

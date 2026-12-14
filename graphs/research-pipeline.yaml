@@ -2,7 +2,7 @@ apiVersion: aaestro/v1
 kind: Graph
 metadata:
   name: research-pipeline
-  version: 1.0.0
+  version: 1.0.1
   description: 질의 → 계획 → 리서치 → 작성 파이프라인
 
 spec:
@@ -25,7 +25,7 @@ spec:
       output_map: {plan: output.plan, needs_research: output.needs_research}
 
     - id: researcher
-      agent: agents/researcher@0.3.0
+      agent: agents/researcher@0.4.0
       input_map: {plan: state.plan}
       output_map: {findings: output.findings}
 
