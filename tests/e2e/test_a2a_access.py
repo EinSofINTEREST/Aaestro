@@ -17,11 +17,11 @@ from typing import Any
 
 import pytest
 
-from aaestro.runtime.spec import container_name
 from tests.e2e.conftest import (
     CONTROL_PORT,
     ENFORCER_TOKEN,
     NETWORK,
+    agent_container,
     api,
     deployed_containers,
     plane_healthy,
@@ -174,7 +174,8 @@ def test_a2a_connections_are_decided_by_the_callee_on_every_call(plane):
     status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
     assert status == 201, record
     dep = record["deployment_id"]
-    researcher, planner = container_name(dep, "researcher"), container_name(dep, "planner")
+    researcher = agent_container("researcher", deployment=dep)
+    planner = agent_container("planner", deployment=dep)
     started = {name: started_at(name) for name in (researcher, planner)}
     env = docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", researcher)
     assert "AAESTRO_A2A_SECRET=" not in env, "레지스트리 모드에 공유 서명 키가 들어갔다"

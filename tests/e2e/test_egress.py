@@ -31,7 +31,6 @@ from typing import Any
 import pytest
 import yaml
 
-from aaestro.runtime.names import NameKind, hashed_name
 from tests.e2e.conftest import (
     CONTROL_PORT,
     CREATED_DEPLOYMENTS,
@@ -198,16 +197,26 @@ def build_sidecar_image(tmp_path: Path) -> None:
 
 
 def sidecar_names(deployment_id: str) -> tuple[str, str]:
-    """(사이드카 컨테이너, 사이드카 네트워크) — (배포, 에이전트, 서버) 의 해시다 (#889)."""
-    return (
-        hashed_name(NameKind.SIDECAR, deployment_id, "researcher", "tools"),
-        hashed_name(NameKind.NETWORK, deployment_id, "researcher"),
-    )
+    """(사이드카 컨테이너, 사이드카 네트워크) — 이름은 해시라 라벨로 찾는다 (#889).
+
+    네트워크는 라벨이 없어 사이드카가 붙은 유일한 네트워크로 얻는다.
+    """
+    found = docker(
+        "ps", "-a", "--format", "{{.Names}}",
+        "--filter", f"label=aaestro.deployment={deployment_id}",
+        "--filter", "label=aaestro.agent=researcher",
+        "--filter", "label=aaestro.mcp_sidecar=tools",
+    ).split()  # fmt: skip
+    assert len(found) == 1, found
+    networks = networks_of(found[0])
+    assert len(networks) == 1, networks
+    return found[0], next(iter(networks))
 
 
 def remove_sidecars() -> None:
     """이 세션이 만든 배포가 띄운 researcher 의 사이드카와 네트워크만 지운다."""
     known = set(CREATED_DEPLOYMENTS)
+    networks: set[str] = set()
     found = docker(
         "ps", "-a", "--format", '{{.ID}}\t{{.Label "aaestro.deployment"}}',
         "--filter", "label=aaestro.role=mcp-sidecar",
@@ -216,11 +225,16 @@ def remove_sidecars() -> None:
     for line in found.splitlines():
         container, _, deployment = line.partition("\t")
         if deployment in known:
+            for network in json.loads(
+                docker(
+                    "inspect", "-f", "{{json .NetworkSettings.Networks}}", container, check=False
+                )
+                or "{}"
+            ):
+                networks.add(network)
             docker("rm", "-f", "-v", container, check=False)
-    for deployment in known:
-        docker(
-            "network", "rm", hashed_name(NameKind.NETWORK, deployment, "researcher"), check=False
-        )
+    for network in networks:
+        docker("network", "rm", network, check=False)
 
 
 def build_proxy_image() -> None:
