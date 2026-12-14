@@ -21,7 +21,12 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphMode, GraphTopology
-from aaestro.orchestrator.builder import TASK_SCOPE_KEY, task_scope, without_iteration_counts
+from aaestro.orchestrator.builder import (
+    TASK_SCOPE_KEY,
+    merging_state,
+    task_scope,
+    without_iteration_counts,
+)
 from aaestro.orchestrator.runstore import RunRecord, participation
 from aaestro.orchestrator.telemetry import (
     STATUS_COMPLETED,
@@ -993,7 +998,8 @@ class ServiceRunner:
             }
         }
         try:
-            result = await self._graph.ainvoke(state, config)
+            with merging_state(handle.graph, handle.run_id):
+                result = await self._graph.ainvoke(state, config)
         finally:
             handle.iteration += 1
         handle.state = dict(result)

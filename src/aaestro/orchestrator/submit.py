@@ -23,6 +23,7 @@ from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.builder import (
     TASK_SCOPE_KEY,
     build_graph,
+    merging_state,
     task_scope,
     without_iteration_counts,
 )
@@ -906,24 +907,30 @@ class RunSubmitter:
         """
         # state 만 읽고 노드를 실행하지 않는다 — 모델 해석기를 넘겨도 쓰이지 않는다
         graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
-        # 기록의 회차 뒤에도 thread 가 있을 수 있다 — 죽은 소유자의 진행 중이던 회차, 기록 없이
-        # 넘어간 실패 회차. 그 thread 를 다시 쓰면 옛 채널 값 위에 새 입력이 얹힌다 (#662)
-        last = previous.iteration
-        while (
-            await graph.aget_state(_thread_config(iteration_thread(previous.run_id, last)))
-        ).values:
-            last += 1
-        for iteration in range(last - 1, -1, -1):
-            for generation in run_generations(previous.run_id):
-                config = _thread_config(iteration_thread(generation, iteration))
-                snapshot = await graph.aget_state(config)
-                if not snapshot.values:
-                    continue  # 이 세대가 이 회차를 돌지 않았다
-                # 살아 있는 루프와 같은 입력 — 노드별 통과 수는 다음 iteration 에 넘기지 않는다
-                # (#782). 실패한 회차의 입력도 거른다: 이월하던 옛 checkpoint 는 누적값을 싣는다
-                if not snapshot.next and not _failed_at_routing(snapshot):
-                    return without_iteration_counts(snapshot.values), iteration, last
-                return without_iteration_counts(await _iteration_input(graph, config)), None, last
+        # 병렬 노드의 같은 키 쓰기로 실패한 회차는 읽기가 남은 쓰기를 다시 적용하다 터진다 (#845)
+        with merging_state(topology.metadata.name, previous.run_id):
+            # 기록의 회차 뒤에도 thread 가 있을 수 있다 — 죽은 소유자의 진행 중이던 회차, 기록 없이
+            # 넘어간 실패 회차. 그 thread 를 다시 쓰면 옛 채널 값 위에 새 입력이 얹힌다 (#662)
+            last = previous.iteration
+            while (
+                await graph.aget_state(_thread_config(iteration_thread(previous.run_id, last)))
+            ).values:
+                last += 1
+            for iteration in range(last - 1, -1, -1):
+                for generation in run_generations(previous.run_id):
+                    config = _thread_config(iteration_thread(generation, iteration))
+                    snapshot = await graph.aget_state(config)
+                    if not snapshot.values:
+                        continue  # 이 세대가 이 회차를 돌지 않았다
+                    # 살아 있는 루프와 같은 입력 — 노드별 통과 수는 다음 iteration 에 넘기지 않는다
+                    # (#782). 실패한 회차의 입력도 거른다: 이월하던 옛 checkpoint 는 누적값을 싣는다
+                    if not snapshot.next and not _failed_at_routing(snapshot):
+                        return without_iteration_counts(snapshot.values), iteration, last
+                    return (
+                        without_iteration_counts(await _iteration_input(graph, config)),
+                        None,
+                        last,
+                    )
         raise AaestroError(
             category=ErrorCategory.STORAGE,
             code=ErrorCode.STOR_002,
@@ -1003,14 +1010,15 @@ class RunSubmitter:
             }
 
             async def run_graph() -> Any:
-                if initial_state is None:
-                    # 라우터가 실패한 task 는 next 에 없어 ainvoke(None) 이 건너뛴다 (#830).
-                    # 임대 안에서 확인한다 — 잃으면 노드 실패가 아니라 GRAPH_006 이다
-                    # (leased 가 work 예외를 올리기 전에 저장소의 소유자를 본다, #872)
-                    failed = _failed_at_routing(await graph.aget_state(config))
-                    if failed is not None:
-                        raise _routing_failure(failed, handle, topology.metadata.name)
-                return await graph.ainvoke(payload, config=config)
+                with merging_state(topology.metadata.name, handle.run_id):
+                    if initial_state is None:
+                        # 라우터가 실패한 task 는 next 에 없어 ainvoke(None) 이 건너뛴다 (#830).
+                        # 임대 안에서 확인한다 — 잃으면 노드 실패가 아니라 GRAPH_006 이다
+                        # (leased 가 work 예외를 올리기 전에 저장소의 소유자를 본다, #872)
+                        failed = _failed_at_routing(await graph.aget_state(config))
+                        if failed is not None:
+                            raise _routing_failure(failed, handle, topology.metadata.name)
+                    return await graph.ainvoke(payload, config=config)
 
             store = self.manager.store
             if store is None:
@@ -1096,8 +1104,10 @@ async def _run_threads(
     if topology.spec.mode is not GraphMode.SERVICE:
         return [(run_id, None)]
     last = iteration
-    while (await graph.aget_state(_thread_config(iteration_thread(run_id, last)))).values:
-        last += 1
+    # checkpoint_id 없는 읽기는 남은 쓰기를 다시 적용한다 — 병합 실패는 저장소 장애가 아니다 (#845)
+    with merging_state(topology.metadata.name, run_id):
+        while (await graph.aget_state(_thread_config(iteration_thread(run_id, last)))).values:
+            last += 1
     # 과거 iteration 전부를 만들지 않는다 — 회차가 수백만이어도 최근 몇 개만 본다
     oldest = max(last - RECENT_CHECKPOINT_ITERATIONS, 0)
     return [(iteration_thread(run_id, at), at) for at in range(last - 1, oldest - 1, -1)]

@@ -692,3 +692,95 @@ async def test_mission_run_fails_with_graph_003_when_import_condition_raises(mon
     assert result.error.code == ErrorCode.GRAPH_003
     assert result.error.details["from"] == "planner"
     assert result.error.details["to"] == "researcher"
+
+
+# --- #845: 병렬 노드의 같은 키 쓰기 — superstep 병합 실패는 GRAPH_003 ----------------------
+# 배포 검증은 조건 없는 fan-out 을 거절한다 (#313) — 검증 밖에서 만든 그래프
+# (그 검증 전의 run 등) 의 실행 · 재개가 타입 없는 예외로 죽지 않는지 본다
+
+SAME_KEY_STATE = {"fields": {"query": {"type": "string"}, "plan": {"type": "string"}}}
+SAME_KEY_NODES = [
+    {"id": "watcher", "agent": "agents/feed-watcher@0.1.0", "output_map": {"plan": "output.plan"}},
+    {"id": "notifier", "agent": "agents/notifier@0.1.0", "output_map": {"plan": "output.plan"}},
+]
+SAME_KEY_EDGES = [
+    {"from": "START", "to": "watcher"},
+    {"from": "START", "to": "notifier"},
+    {"from": "watcher", "to": "END"},
+    {"from": "notifier", "to": "END"},
+]
+
+
+class SecretPlanRuntime:
+    """두 노드가 같은 키에 서로 다른 값을 쓴다 — 값이 에러에 실리면 안 된다."""
+
+    async def invoke(self, node, task):
+        return TaskResult.completed(task, output={"plan": f"secret-{node.id}"})
+
+
+def assert_merge_failure(err: AaestroError) -> None:
+    assert err.code == ErrorCode.GRAPH_003
+    assert err.category is ErrorCategory.GRAPH
+    assert not err.retryable
+    assert type(err.__cause__).__name__ == "InvalidUpdateError"  # 원인 체인 보존
+    assert err.details["cause"] == "InvalidUpdateError"
+    assert "secret" not in repr(err.details)
+    assert "secret" not in err.message
+
+
+@pytest.mark.parametrize("with_store", [False, True], ids=["no-store", "store-and-lease"])
+async def test_parallel_same_key_write_fails_with_graph_003_and_so_does_the_resume(with_store):
+    topology = make_mission(state=SAME_KEY_STATE, nodes=SAME_KEY_NODES, edges=SAME_KEY_EDGES)
+    manager = RunManager(store=InMemoryRunStore()) if with_store else None
+    submit = submitter(SecretPlanRuntime(), **({"manager": manager} if manager else {}))
+
+    failed = await submit.submit(topology, {"query": "q"}, run_id="run-same-key")
+
+    assert failed.status is RunStatus.FAILED
+    assert_merge_failure(failed.error)
+
+    resumed = await submit.resume(topology, "run-same-key")
+
+    assert resumed.status is RunStatus.FAILED
+    assert_merge_failure(resumed.error)
+
+
+async def test_parallel_same_key_service_iteration_and_resume_fail_with_graph_003():
+    topology = make_service(
+        state=SAME_KEY_STATE,
+        nodes=SAME_KEY_NODES,
+        edges=SAME_KEY_EDGES,
+        service={"idle": {"min_delay_s": 1, "max_delay_s": 2}, "max_failure_streak": 1},
+    )
+    submit = submitter(SecretPlanRuntime(), manager=RunManager(store=InMemoryRunStore()))
+    handle = await submit.start_service(topology, {"query": "q"}, run_id="svc-same-key")
+    await submit.services[handle.run_id]
+
+    assert handle.status is RunStatus.HALTED
+    assert_merge_failure(handle.error.__cause__)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await submit.resume_service(topology, "svc-same-key", max_iterations=1)
+
+    assert_merge_failure(exc_info.value)
+
+
+async def test_parallel_same_key_service_checkpoint_listing_and_fork_fail_with_graph_003():
+    # 회차를 세는 읽기가 남은 쓰기를 다시 적용한다 — STOR_002 (저장소 장애) 로 보이면 안 된다
+    topology = make_service(
+        state=SAME_KEY_STATE,
+        nodes=SAME_KEY_NODES,
+        edges=SAME_KEY_EDGES,
+        service={"idle": {"min_delay_s": 1, "max_delay_s": 2}, "max_failure_streak": 1},
+    )
+    submit = submitter(SecretPlanRuntime(), manager=RunManager(store=InMemoryRunStore()))
+    handle = await submit.start_service(topology, {"query": "q"}, run_id="svc-same-key-list")
+    await submit.services[handle.run_id]
+
+    with pytest.raises(AaestroError) as listed:
+        await submit.checkpoints(topology, "svc-same-key-list", iteration=0)
+    with pytest.raises(AaestroError) as forked:
+        await submit.fork_point(topology, "svc-same-key-list", "any-checkpoint", {}, iteration=0)
+
+    assert_merge_failure(listed.value)
+    assert_merge_failure(forked.value)

@@ -818,6 +818,9 @@ connections:
    - START 에서 모든 노드 도달 가능 (END 도달 요건은 아래 mode 규칙)
    - `input_map` 의 state 키와 모든 노드의 `output_map` 대상 (키) 이 state schema 에 존재
    - conditional edge 의 조건 함수 import 가능
+   - 조건 없는 out-edge 는 노드 (START 포함) 당 하나 — 병렬 분기는 지원하지 않는다 (#313). 병렬 노드가
+     같은 키를 쓰면 superstep 병합이 실패하므로 여기서 막는다. 검증을 지나지 않은 그래프의 그 실패는
+     실행 · 재개 모두 `GRAPH_003` 이다 (#845)
    - `connections` 의 caller/callee 가 모두 그래프 노드
    - decision 노드: 질문 참조가 그 노드 에이전트의 decisionset alias 로 해석되고, `state` 가
      질문의 조각과 일치하며, `output_map` 이 `decision.` 만 읽고, 조건 없는 out-edge 가 하나 있다

@@ -198,7 +198,8 @@ RT_012:  굽지 않았거나 빌드가 실패했거나 기록의 태그가 띄�
 
 GRAPH_001: 토폴로지 검증 실패 / 전달 예산 `reference` 를 둘 원문 저장소 (`orchestrator.state_artifact_root`) · 배포를 알 수 없음 (04 Delivery Budget, 노드 입력 · A2A 응답)
 GRAPH_002: Node 실행 실패 (에이전트 에러 wrapping)
-GRAPH_003: State schema 불일치 / 병합 실패
+GRAPH_003: State schema 불일치 / 병합 실패 — superstep 병합 실패 (병렬 노드의 같은 키 쓰기, LangGraph
+           `InvalidUpdateError`) 도 이 코드다. 실행과 남은 쓰기를 다시 적용하는 재개 읽기 모두 (#845)
 GRAPH_004: Max iterations 초과 (mission)
 GRAPH_005: Service iteration 연속 실패 임계 초과 — run 정지
 GRAPH_006: Run 상태가 요청한 조작과 맞지 않음 (상태 충돌, HTTP 409) — service run 재개는 `halted` 와
