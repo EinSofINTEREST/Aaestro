@@ -45,4 +45,9 @@ jobs:
       # 실패하면 테스트가 공식 Playwright 이미지로 넘어가므로 job 을 멈추지는 않는다
       - run: uv run playwright install --with-deps chromium
         continue-on-error: true
+      # compose.e2e.yaml 의 checkpoint 볼륨은 호스트 경로 bind — 러너에는 /data 가 없다 (#928)
+      - name: Prepare e2e data directory
+        run: |
+          echo "AAESTRO_E2E_DATA=${{ runner.temp }}/aaestro-e2e" >> "$GITHUB_ENV"
+          mkdir -p "${{ runner.temp }}/aaestro-e2e/checkpoints"
       - run: make test-e2e
