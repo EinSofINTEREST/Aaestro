@@ -711,6 +711,16 @@ class DeploymentManager:
     )
     """배포 id → 진행 중인 해체. 같은 배포의 두 번째 해체는 새로 돌지 않고 여기에 합류한다.
     task 의 소유자는 이 표다 — 끝나면 `_teardown_done` 이 지운다."""
+    _starts: dict[str, asyncio.Task[DeploymentRecord]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    """배포 id → 이 프로세스에서 진행 중인 기동 (`_start`). 해체가 이것을 끊고 되감기를 기다린다
+    (#907). 소유자는 기동을 부른 `deploy` 다 — 끝나면 거기서 지운다.
+    shortcut: 다른 프로세스가 구동 중이거나 죽은 프로세스가 남긴 STARTING 은 여기 없어 끊지 못한다 —
+    해체는 지금처럼 돌고 늦게 끝난 그 기동이 기록을 덮을 수 있다. 저장소를 함께 쓰는 여러 control
+    plane 의 기동 소유를 기록하게 되면 그 기록으로 가린다."""
+    _rolling_back: set[str] = field(default_factory=set, init=False, repr=False)
+    """되감기에 들어간 기동의 배포 id — 해체는 이것을 끊지 않고 끝나기만 기다린다."""
 
     def __post_init__(self) -> None:
         # 이름의 근거는 배포 저장소의 표다 (#889) — 재시작한 control plane 도 같은 이름을 쓴다
@@ -804,7 +814,9 @@ class DeploymentManager:
             AaestroError: VALIDATION/``VAL_002`` if an override names an unknown node,
                 ``VAL_001`` if the graph fails deployment validation,
                 CONFIG/``CFG_001`` if the graph declares connections, the access registry is off
-                and token mode is not explicitly allowed (#415).
+                and token mode is not explicitly allowed (#415),
+                RUNTIME/``RT_010`` if a teardown cancelled this start — 되감기가 끝났고 기록은
+                해체의 것이다 (#907).
         """
         # 선언을 읽기 **전에** 묻는다 — 이 뒤로 기록을 남길 때까지 await 가 없어야 묻는 사이 바뀐
         # 선언이 검증을 비켜 가지 않고, 동시에 온 선언 저장도 `in_use` 로 막힌다 (#644)
@@ -855,7 +867,27 @@ class DeploymentManager:
                 retryable=True,  # 다시 보내면 새 id 를 받는다
                 details={"deployment_id": record.deployment_id},
             )
-        return await self._start(record, topology, manifests)
+        # 기동을 안쪽 태스크로 돌린다 — 해체가 요청 태스크가 아니라 기동만 끊는다 (#907). 바깥 취소
+        # (요청 끊김 · 종료) 는 await 가 안쪽으로 넘겨 전과 같이 되감긴다
+        starting = asyncio.create_task(self._start(record, topology, manifests))
+        self._starts[record.deployment_id] = starting
+        try:
+            return await starting
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not starting.cancelled() or (current is not None and current.cancelling()):
+                raise
+            # 바깥은 취소되지 않았다 — 해체가 기동을 끊었다. 형식 없는 500 대신 상태 충돌로 답한다
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_010,
+                message="deployment was torn down while it was starting",
+                details={"deployment_id": record.deployment_id},
+            ) from None
+        finally:
+            if self._starts.get(record.deployment_id) is starting:
+                del self._starts[record.deployment_id]
+            self._rolling_back.discard(record.deployment_id)
 
     async def _start(
         self,
@@ -890,6 +922,8 @@ class DeploymentManager:
                 )
             await self._wait_ready(launched)
         except BaseException as err:
+            # 되감기는 해체가 끊지 않는다 — 기다리기만 한다 (#907)
+            self._rolling_back.add(deployment_id)
             await self._rollback(launched)
             survivors = []
             for manifest in manifests:
@@ -985,6 +1019,15 @@ class DeploymentManager:
             )
 
     async def _teardown(self, record: DeploymentRecord) -> DeploymentRecord:
+        starting = self._starts.get(record.deployment_id)
+        if starting is not None:
+            # 진행 중인 기동을 끊고 되감기가 끝나야 해체한다 — 놔두면 늦게 끝난 기동이 해체가 적은
+            # STOPPED 를 READY 로 덮고 레플리카를 남긴다 (#907). 이 태스크의 취소는 그대로 전파한다
+            if record.deployment_id not in self._rolling_back:
+                starting.cancel()
+            await asyncio.wait({starting})
+            # 되감기가 적은 FAILED · LOST 를 해체의 결과가 덮는다 — 이름은 그 기록에서 읽는다
+            record = self.get(record.deployment_id)
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
         return await self._stop(record, names)
