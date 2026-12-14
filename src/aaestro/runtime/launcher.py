@@ -243,6 +243,16 @@ class AgentLauncher:
     _cursors: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
     _starting: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
     _forget_deferred: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _ports_deferred: set[tuple[str, str, int, int]] = field(default_factory=set, init=False)
+    """이름 표 조회가 실패해 해제를 미룬 (배포, 에이전트, 레플리카, 포트) — 다음 정지 ·
+    기동 (어느 배포든) 이 다시 판정한다 (#922). 호출처는 그 뒤 기록을 지우므로 여기 남기지
+    않으면 포트가 영영 예약된다."""
+    _claiming: dict[tuple[str, str, int], int] = field(default_factory=dict, init=False)
+    """기동이 자리를 쥐러 가는 중인 (배포, 에이전트, 레플리카) → 겹친 수 (#922).
+
+    `start` 는 넘겨받은 컨테이너를 지우는 await 동안, 교체 (`_replace`) 는 옛 레플리카를 `launched`
+    에서 내린 뒤 새 기동이 끝날 때까지 센다. 그 사이 제거가 끝나면 (`orphan_removed`) 자리는
+    `launched` · `_admitted` · `_orphans` 어디에도 없어 이 기록만 쥔다."""
     _sidecars_gone: set[tuple[str, str]] = field(default_factory=set, init=False)
     """미룬 정리를 기다리는 동안 해체가 사이드카 제거를 확인한 (배포, 에이전트) — 그 정리가 예약을
     다시 잡지 않게 한다 (끝난 배포의 예약은 놓을 길이 없다).
@@ -323,7 +333,12 @@ class AgentLauncher:
             if (o.deployment, o.handle.agent, o.replica) == (deployment, agent, replica)
             and o.a2a_port is not None
         ]
-        await self._remove_orphans(deployment, agent, replica=replica, release_ports=False)
+        # 지우는 await 동안 자리를 기록한다 — 이 뒤 `_admitted` 등록까지는 await 가 없다
+        self._claim((deployment, agent, replica))
+        try:
+            await self._remove_orphans(deployment, agent, replica=replica, release_ports=False)
+        finally:
+            self._unclaim((deployment, agent, replica))
         # 같은 **레플리카**를 두 번 띄우면 첫 핸들을 덮어 컨테이너가 미아가 된다.
         # 다른 레플리카는 별개의 컨테이너이므로 허용한다 (01 Scalability)
         # 기동 중인 같은 레플리카도 — 덮어쓰면 첫 기동의 quota 예약이 사라진다
@@ -453,6 +468,9 @@ class AgentLauncher:
                 if not started and not replacing:
                     for port in cleared:
                         self.release_if_unowned(deployment, agent, replica, port)
+                if not replacing:
+                    # 교체는 실패하면 원래 레플리카가 같은 포트로 돌아오므로 판정하지 않는다 (#676)
+                    self._retry_deferred_ports()
             finally:
                 # 포트 정리가 넘어져도 기동 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다
                 self._starting[slot] -= 1
@@ -608,12 +626,17 @@ class AgentLauncher:
         끝날 때 (`_settle`) 다시 본다 (#686).
         """
         key = (deployment, agent, replica)
+        if key in self._claiming:
+            # 기동이 같은 포트로 이 자리를 쥐러 가는 중 — 미룬 항목은 남겨 그 뒤의 판정에 맡긴다
+            return
+        self._ports_deferred.discard((deployment, agent, replica, port))
         if self.ports is None or key in self.launched or key in self._admitted:
             return
         try:
             name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
         except Exception as err:  # noqa: BLE001 — 소유를 모르면 놓지 않는다
             # 엔진이 그 이름으로 정리 중일 수 있다 — 쥔 채로 두고 다음 정지 · 기동이 다시 본다
+            self._ports_deferred.add((deployment, agent, replica, port))
             log.warning(
                 "a2a port kept; name lookup failed",
                 deployment_id=deployment,
@@ -628,6 +651,25 @@ class AgentLauncher:
         if any((o.deployment, o.handle.agent, o.replica) == key for o in self._orphans.values()):
             return
         self.ports.release(deployment, agent, replica=replica, port=port)
+
+    def _claim(self, key: tuple[str, str, int]) -> None:
+        self._claiming[key] = self._claiming.get(key, 0) + 1
+
+    def _unclaim(self, key: tuple[str, str, int]) -> None:
+        self._claiming[key] -= 1
+        if not self._claiming[key]:
+            del self._claiming[key]
+
+    def _retry_deferred_ports(self) -> None:
+        """조회 실패로 미룬 포트 해제를 전부 다시 판정한다 — 또 실패하면 남는다 (#922).
+
+        자기 자리만 보지 않는다: 기동 실패로 FAILED 가 된 배포는 정지 · 기동이 다시 오지 않으므로
+        다른 배포의 정지 · 기동이 대신 본다. 판정은 `release_if_unowned` 의 소유 조건 그대로라
+        뜬 · 기동 중 · 자리를 쥐러 가는 기동 (`_claiming`) · 정리 중 · 넘겨받은 자리의 포트는
+        놓지 않는다.
+        """
+        for d, a, r, port in sorted(self._ports_deferred):
+            self.release_if_unowned(d, a, r, port)
 
     def orphans_of(self, agent: str, *, deployment: str) -> list[ContainerHandle]:
         """이 배포의 이 에이전트의 넘겨받은 컨테이너 중 아직 지워지지 않은 것."""
@@ -963,6 +1005,7 @@ class AgentLauncher:
         deployment, agent, replica = launched.deployment, launched.agent, launched.replica
         await self._unwatch(launched)
         replaced = False
+        self._claim((deployment, agent, replica))
         try:
             if not launched.stopped:
                 # 지우기 전에만 볼 수 있다 — 교체된 컨테이너는 사라지고 OOM 이 unhealthy 로 묻힌다
@@ -992,6 +1035,7 @@ class AgentLauncher:
             )
             replaced = True
         finally:
+            self._unclaim((deployment, agent, replica))
             # 실패와 취소 모두 — 취소된 교체도 정지가 이 레플리카를 정리해야 한다
             if not replaced:
                 self.launched.setdefault((deployment, agent, replica), launched)
@@ -1488,6 +1532,7 @@ class AgentLauncher:
                 self.release_if_unowned(deployment, agent, launched.replica, launched.a2a_port)
         # 끊긴 재시작의 교체 기동이 남긴 것까지 — 위의 재시작 취소 뒤라야 보인다 (#654)
         await self._remove_orphans(deployment, agent, replica=replica)
+        self._retry_deferred_ports()
 
         # 토큰은 (배포, 에이전트) 단위다 — 레플리카가 남아 있거나 기동 중이면 아직 버리지 않는다
         if not self.replicas_of(agent, deployment=deployment):

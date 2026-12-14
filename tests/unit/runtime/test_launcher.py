@@ -1474,6 +1474,184 @@ async def test_a_failed_start_keeps_an_orphans_port_when_the_name_table_is_unrea
     assert "a2a port kept; name lookup failed" in [e["event"] for e in logs]
 
 
+def _flaky_names_launcher(**engine_kwargs):
+    """이름 표 읽기를 켜고 끌 수 있는 launcher — 조회 실패로 미룬 포트 해제를 본다 (#922)."""
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class Flaky(InMemoryNames):
+        broken = True
+
+        def names_of(self, deployment_id: str):
+            if self.broken:
+                raise RuntimeError("table unreachable")
+            return super().names_of(deployment_id)
+
+    store = Flaky()
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(**engine_kwargs)), names=ContainerNames(store)
+    )
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    agents.ports.reserve(TEST_DEPLOYMENT, manifest().name, 9105)
+    return agents, store
+
+
+async def test_release_if_unowned_lookup_failure_keeps_the_port_and_remembers_it():
+    agents, _ = _flaky_names_launcher()
+
+    agents.release_if_unowned(TEST_DEPLOYMENT, manifest().name, 0, 9105)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, manifest().name) == 9105
+    assert agents._ports_deferred == {(TEST_DEPLOYMENT, manifest().name, 0, 9105)}
+
+
+async def test_stop_after_the_name_table_recovers_releases_a_deferred_port():
+    agents, store = _flaky_names_launcher()
+    agents.release_if_unowned(TEST_DEPLOYMENT, manifest().name, 0, 9105)
+
+    store.broken = False
+    await agents.stop(manifest().name, deployment=TEST_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, manifest().name) is None, "미룬 포트가 영영 남았다"
+    assert not agents._ports_deferred
+
+
+async def test_stop_while_the_name_table_is_still_down_keeps_a_deferred_port():
+    agents, _ = _flaky_names_launcher()
+    agents.release_if_unowned(TEST_DEPLOYMENT, manifest().name, 0, 9105)
+
+    await agents.stop(manifest().name, deployment=TEST_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, manifest().name) == 9105
+    assert agents._ports_deferred == {(TEST_DEPLOYMENT, manifest().name, 0, 9105)}
+
+
+async def test_a_new_start_of_the_same_replica_keeps_a_deferred_port_it_now_holds():
+    agents, store = _flaky_names_launcher()
+    worker = manifest()
+    agents.release_if_unowned(TEST_DEPLOYMENT, worker.name, 0, 9105)
+
+    store.broken = False
+    launched = await agents.start(worker, a2a_port=9105, deployment=TEST_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == 9105, (
+        "다시 선 레플리카의 포트를 놓았다"
+    )
+    assert launched.a2a_port == 9105
+    assert not agents._ports_deferred
+
+
+OTHER_DEPLOYMENT = "dep-111111111111"
+
+
+async def test_a_failed_start_after_the_table_recovers_releases_its_deferred_port():
+    """기동 실패 정리 (`not started` 분기 뒤) 도 미룬 포트를 다시 판정한다."""
+    agents, store = _flaky_names_launcher(start_error=RuntimeError("daemon hiccup"))
+    worker = manifest()
+    agents.release_if_unowned(TEST_DEPLOYMENT, worker.name, 0, 9105)
+
+    store.broken = False
+    with pytest.raises(AaestroError):
+        await agents.start(worker, replica=1, deployment=TEST_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None, "미룬 포트가 영영 남았다"
+    assert not agents._ports_deferred
+
+
+async def test_stopping_another_replica_releases_a_deferred_port_of_replica_zero():
+    """미룬 항목은 자리를 가리지 않고 다시 판정한다 — `stop(replica=1)` 도 replica 0 의 것을
+    놓는다."""
+    agents, store = _flaky_names_launcher()
+    agents.release_if_unowned(TEST_DEPLOYMENT, manifest().name, 0, 9105)
+
+    store.broken = False
+    await agents.stop(manifest().name, deployment=TEST_DEPLOYMENT, replica=1)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, manifest().name) is None
+    assert not agents._ports_deferred
+
+
+@pytest.mark.parametrize("via", ["stop", "start"])
+async def test_another_deployment_releases_a_failed_deployments_deferred_port(via):
+    """FAILED 배포는 정지 · 기동이 다시 오지 않는다 — 다른 배포의 정지 · 기동이 대신 놓는다."""
+    agents, store = _flaky_names_launcher()
+    agents.release_if_unowned(TEST_DEPLOYMENT, manifest().name, 0, 9105)
+
+    store.broken = False
+    if via == "stop":
+        await agents.stop(manifest().name, deployment=OTHER_DEPLOYMENT)
+    else:
+        await agents.start(manifest(), deployment=OTHER_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, manifest().name) is None, (
+        "끝난 배포의 미룬 포트가 영영 남았다"
+    )
+    assert (TEST_DEPLOYMENT, manifest().name, 0, 9105) not in agents._ports_deferred
+
+
+@pytest.mark.parametrize("via", ["replace", "start"])
+async def test_another_deployments_retry_keeps_the_port_of_a_slot_being_claimed(via):
+    """기동이 넘겨받은 컨테이너를 지운 직후 · `_admitted` 에 오르기 전에 다른 배포의 정지 · 기동이
+    미룬 항목을 다시 판정해도 그 포트를 놓지 않는다 — 교체와 평범한 기동 모두 (#922 · PR #970)."""
+    from aaestro.runtime.docker.engine import ContainerHandle
+
+    agents, store = _flaky_names_launcher()
+    store.broken = False
+    worker = manifest()
+    slot = (TEST_DEPLOYMENT, worker.name, 0, 9105)
+    launched = None
+    if via == "replace":
+        launched = await agents.start(worker, a2a_port=9105, deployment=TEST_DEPLOYMENT)
+    left = ContainerHandle(agent=worker.name, container_id="left" + "0" * 20, image="x",
+                           control_port=0)  # fmt: skip
+    await agents.keep_orphan(
+        left, deployment=TEST_DEPLOYMENT, replica=0, manifest=worker, a2a_port=9105
+    )
+    in_gap: list[tuple[int | None, bool]] = []
+    removed = agents.orphan_removed
+
+    def removed_then_retry(container_id: str, *, release_port: bool = True) -> None:
+        removed(container_id, release_port=release_port)
+        # 같은 틱에 다른 배포의 정지가 미룬 항목을 다시 판정하는 자리 — 그 정지의 재판정은 동기다
+        agents._ports_deferred.add(slot)
+        agents._retry_deferred_ports()
+        in_gap.append(
+            (agents.ports.held(TEST_DEPLOYMENT, worker.name), slot in agents._ports_deferred)
+        )
+
+    agents.orphan_removed = removed_then_retry  # type: ignore[method-assign]
+    if launched is not None:
+        await agents._replace(launched)
+    else:
+        await agents.start(worker, a2a_port=9105, deployment=TEST_DEPLOYMENT)
+
+    assert in_gap, "기동이 넘겨받은 컨테이너를 지우지 않았다 — 틈을 재현하지 못했다"
+    assert all(held == 9105 for held, _ in in_gap), "자리를 쥐러 가는 기동의 포트를 놓았다"
+    assert all(kept for _, kept in in_gap), "기동 중이라 미룬 판정을 목록에서 지웠다"
+    assert (TEST_DEPLOYMENT, worker.name, 0) in agents.launched
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == 9105
+    assert not agents._claiming
+
+
+async def test_a_failed_plain_start_still_releases_the_port_of_the_orphan_it_cleared():
+    """자리 기록은 넘겨받은 컨테이너 제거 동안만이다 — 실패한 평범한 기동은 그 포트를 놓는다."""
+    from aaestro.runtime.docker.engine import ContainerHandle
+
+    agents, store = _flaky_names_launcher(start_error=RuntimeError("daemon hiccup"))
+    store.broken = False
+    worker = manifest()
+    left = ContainerHandle(agent=worker.name, container_id="left" + "0" * 20, image="x",
+                           control_port=0)  # fmt: skip
+    await agents.keep_orphan(
+        left, deployment=TEST_DEPLOYMENT, replica=0, manifest=worker, a2a_port=9105
+    )
+
+    with pytest.raises(AaestroError):
+        await agents.start(worker, a2a_port=9105, deployment=TEST_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None, "실패한 기동의 포트가 남았다"
+    assert not agents._claiming
+
+
 async def test_a_failed_start_clears_its_starting_record_even_if_port_cleanup_raises(monkeypatch):
     """포트 정리가 넘어져도 기동 중 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다."""
     from aaestro.runtime.docker.engine import ContainerHandle
