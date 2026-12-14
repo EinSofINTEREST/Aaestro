@@ -10,14 +10,16 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import time
 import uuid
-from collections.abc import Hashable
+from collections.abc import Hashable, Iterator
 from dataclasses import replace
 from typing import TYPE_CHECKING, Annotated, Any, Protocol, TypedDict, runtime_checkable
 
 import structlog
 from langgraph.config import get_config
+from langgraph.errors import InvalidUpdateError
 from langgraph.graph import END as LG_END
 from langgraph.graph import START as LG_START
 from langgraph.graph import StateGraph
@@ -192,6 +194,26 @@ def _graph_error(
         retryable=retryable,
         details=details,
     )
+
+
+@contextlib.contextmanager
+def merging_state(graph: str, run_id: str) -> Iterator[None]:
+    """Turn a LangGraph superstep merge failure into ``GRAPH_003``.
+
+    superstep 병합 실패 (병렬 노드의 같은 키 쓰기, #845) 를 ``GRAPH_003`` 으로 바꿉니다 —
+    실행 (``ainvoke``) 과 남은 쓰기를 다시 적용하는 재개 읽기 (``aget_state``) 양쪽에서 납니다.
+    예외 문자열은 키 이름과 값 모양이 섞이므로 종류 이름만 싣습니다.
+    """
+    try:
+        yield
+    except InvalidUpdateError as err:
+        raise _graph_error(
+            ErrorCode.GRAPH_003,
+            "state merge failed",
+            graph=graph,
+            run_id=run_id,
+            cause=type(err).__name__,
+        ) from err
 
 
 def task_scope(nonce: str, epoch: int, origin: str = "") -> str:

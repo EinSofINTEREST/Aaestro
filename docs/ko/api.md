@@ -253,6 +253,8 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 `targets` 포함). 옆에 조건 edge 가 없으면 두 대상이 병렬로 돌고, 반복 카운터 `_iterations` 를
 포함한 공유 state 에 두 분기를 합치는 규칙이 없어 run 이 실패한다. 조건 edge 옆이라면 기본
 경로로는 첫 번째만 쓰인다. 병렬 분기는 아직 지원하지 않는다.
+그래도 두 분기가 이 검사를 지난 그래프 (검사가 생기기 전에 검증된 것) 의 run 은 두 분기가 같은
+state 키를 쓰면 `GRAPH_003` 으로 실패하고, 그 재개도 같다.
 
 finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" 에 대한 정상적인 답이기
 때문이다. 초안 형식 자체가 아니면 `400` (`VAL_002`).
