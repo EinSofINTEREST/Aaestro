@@ -483,26 +483,27 @@ class AgentLauncher:
                         self._forget_deferred.discard(slot)
                         if not self.replicas_of(agent, deployment=deployment):
                             self._forget(deployment, agent, manifest)
-                    elif (
-                        not started
-                        and not replacing
-                        and self._token_unheld(deployment, agent, chosen)
-                    ):
+                    elif not started and not replacing and self._token_unheld(deployment, agent):
                         # 첫 기동이 취소 · 실패했고 되감기가 멈출 레플리카도 없다 — 발급만 남은 토큰
                         self.issuer.forget(deployment, agent)
 
-    def _token_unheld(self, deployment: str, agent: str, name: str | None) -> bool:
-        """이 (배포, 에이전트) 의 토큰을 쥘 컨테이너가 없다 (레플리카 · 기동 · 정리)."""
-        if self.replicas_of(agent, deployment=deployment) or any(
-            k[:2] == (deployment, agent) for k in self._admitted
-        ):
+    def _token_unheld(self, deployment: str, agent: str) -> bool:
+        """이 (배포, 에이전트) 의 토큰을 쥘 것이 없다 (레플리카 · 넘겨받은 컨테이너 · 정리 중 기동).
+
+        제거에 실패한 컨테이너 · 엔진이 정리 중인 기동은 토큰을 쥔 채 남고 다음 정지가 다시
+        판정한다 (02 Lifecycle 5). 진행 중인 기동은 호출자가 이미 거른다 (`_starting`).
+        """
+        if self.replicas_of(agent, deployment=deployment):
             return False
         if any(
             (o.deployment, o.handle.agent) == (deployment, agent) for o in self._orphans.values()
         ):
             return False
-        # 엔진이 정리 중이면 제거에 실패해 컨테이너가 남을 수 있다 — 토큰도 쥔다 (02 Lifecycle 5)
-        return name is None or not self.engine.pending_cleanups(name)
+        return not any(
+            dep == deployment and h.name == agent
+            for dep, helds in self._settling.values()
+            for h in helds
+        )
 
     def _settle(
         self, manifest: AgentManifest, *, deployment: str, replica: int, name: str | None = None
@@ -1602,7 +1603,8 @@ class AgentLauncher:
         예약이 풀린다 (`release_sidecars`). 기동 중인 레플리카가 있으면 그 기동이 끝날 때까지
         부르지 않는다 (#649). 선언을 모르면 (restart_args 없이 붙인 레플리카) 있던 예약을 둔다.
         """
-        self.issuer.forget(deployment, agent)
+        if self._token_unheld(deployment, agent):
+            self.issuer.forget(deployment, agent)
         self._cursors.pop((deployment, agent), None)
         held = self.sidecars_held.pop((deployment, agent), None)
         if (deployment, agent) in self._sidecars_gone:
