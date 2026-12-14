@@ -2763,7 +2763,8 @@ async def test_a_restart_judges_the_group_quota_the_catalog_declares_now(
     sized(workspace, "beta", "1.0")
     await manager.deploy("second")
     alpha = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
-    # 감시는 실제 10ms 마다 돈다 — 재시작 대기 중에 Ready 로 되돌리면 교체가 건너뛰어진다
+    # deploy 가 안쪽 태스크를 기다리며 한 바퀴 더 양보해 감시가 먼저 돈다 — 재시작 대기 중에
+    # Ready 로 되돌려 교체가 건너뛰어진다 (감시를 떼지 않으면 결정적으로 실패한다, #907)
     await manager.launcher._unwatch(alpha)
     alpha.lifecycle.record_health(healthy=False, threshold=1)
     manager.launcher.restart_sleep = NoSleep()
@@ -5775,3 +5776,129 @@ async def test_cancelling_the_deploy_caller_still_rolls_back(
     assert manager.deployments()[0].status == DeploymentStatus.FAILED
     assert running(docker) == []
     assert not manager.launcher.launched
+
+
+def gate_rollback(manager: DeploymentManager, monkeypatch) -> tuple[asyncio.Event, asyncio.Event]:
+    """되감기의 첫 단계 (`_rollback`) 를 붙잡는다 — (붙잡혔다, 풀어라)."""
+    original = manager._rollback  # noqa: SLF001
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def gated(launched) -> None:
+        entered.set()
+        await release.wait()
+        await original(launched)
+
+    monkeypatch.setattr(manager, "_rollback", gated)
+    return entered, release
+
+
+async def test_teardown_waits_for_the_rollback_of_the_start_it_cancelled(
+    workspace, docker, healthy, monkeypatch
+):
+    """해체가 끊은 기동의 되감기가 끝날 때까지 해체가 기다린다 — 되감기의 FAILED 가 해체의
+    STOPPED 를 덮지 않는다 (#907)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, release = gate_starts(manager, monkeypatch, nth=2)
+    rolling, finish = gate_rollback(manager, monkeypatch)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    tearing = asyncio.create_task(manager.teardown(dep))
+    await rolling.wait()
+    await asyncio.sleep(0.05)
+    assert not tearing.done(), "해체가 되감기를 기다리지 않았다"
+    finish.set()
+    release.set()
+
+    assert (await tearing).status == DeploymentStatus.STOPPED
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert_nothing_left(manager, docker, dep)
+
+
+async def test_teardown_during_a_failure_rollback_waits_without_cancelling_it(
+    workspace, docker, healthy, monkeypatch
+):
+    """다른 실패로 이미 되감는 기동은 해체가 끊지 않고 기다린다 — deploy 는 원래 실패 코드를
+    받고, 기록은 해체가 쓴 STOPPED 로 끝난다 (#907)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+
+    async def unhealthy(launched) -> None:
+        raise AaestroError(
+            category=ErrorCategory.RUNTIME, code=ErrorCode.RT_002, message="not ready"
+        )
+
+    monkeypatch.setattr(manager, "_wait_ready", unhealthy)
+    rolling, finish = gate_rollback(manager, monkeypatch)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await rolling.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    tearing = asyncio.create_task(manager.teardown(dep))
+    await asyncio.sleep(0.05)
+    assert not tearing.done(), "해체가 되감기를 기다리지 않았다"
+    finish.set()
+
+    assert (await tearing).status == DeploymentStatus.STOPPED
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_002
+    assert_nothing_left(manager, docker, dep)
+
+
+async def test_cancelling_the_deploy_caller_during_a_teardown_rollback_leaves_nothing(
+    workspace, docker, healthy, monkeypatch
+):
+    """해체가 끊어 되감는 중에 deploy 요청자가 끊겨도 되감기는 포트 · 신원까지 끝낸다 (#907)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, release = gate_starts(manager, monkeypatch, nth=2)
+    rolling, finish = gate_rollback(manager, monkeypatch)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    tearing = asyncio.create_task(manager.teardown(dep))
+    await rolling.wait()
+    deploying.cancel()
+    await asyncio.sleep(0.05)
+    finish.set()
+    release.set()
+
+    assert (await tearing).status == DeploymentStatus.STOPPED
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+    assert_nothing_left(manager, docker, dep)
+
+
+async def test_cancelling_the_deploy_caller_twice_still_finishes_the_rollback(
+    workspace, docker, healthy, monkeypatch
+):
+    """되감기 중의 두 번째 취소도 되감기를 끊지 않는다 — 끝난 뒤 취소로 올라간다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, _ = gate_starts(manager, monkeypatch, nth=2)
+    rolling, finish = gate_rollback(manager, monkeypatch)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+
+    deploying.cancel()
+    await rolling.wait()
+    deploying.cancel()
+    await asyncio.sleep(0.05)
+    assert not deploying.done(), "되감기가 끝나기 전에 취소가 올라갔다"
+    finish.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+    assert manager.deployments()[0].status == DeploymentStatus.FAILED
+    launcher = manager.launcher
+    assert running(docker) == []
+    assert not launcher.launched
+    assert launcher.ports is not None
+    assert all(port_of(launcher.ports, a) is None for a in ("alpha", "beta")), "포트가 남았다"
+    assert not launcher.issuer.known(manager.deployments()[0].deployment_id, "alpha")
