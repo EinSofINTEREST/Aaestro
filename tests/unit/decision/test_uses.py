@@ -18,6 +18,7 @@ from aaestro.decision.uses import (
     BoundQuestion,
     DecisionUses,
     ToolGate,
+    decide_node,
     filter_relevant,
     judge_tool_call,
     looks_like_instructions,
@@ -479,3 +480,59 @@ def test_gate_for_takes_the_first_matching_gate_by_glob():
     assert uses.gate_for("mcp__web__fetch") is other
     assert uses.gate_for("fetch_page") is None
     assert uses.gate_for("MCP__MAIL__SEND") is None  # 대소문자를 가린다
+
+
+# --- decision 노드 state 절단 경고 (#966) ------------------------------------------------
+
+
+NODE_Q = BoundQuestion(
+    question=Question(name="triage.needs_research", kind=QuestionKind.PREDICATE, ask="needs more"),
+    slots=("plan", "note"),
+)
+
+
+async def node_logs(max_state_chars: int):
+    fake = FakeDecisionModel({"triage.needs_research": ACT}, max_state_chars=max_state_chars)
+    with capture_logs() as logs:
+        await decide_node(
+            client_of(fake),
+            NODE_Q,
+            task_input={"plan": "SECRETPLAN" * 100, "note": "short"},
+            task_id="t-1",
+        )
+    return [e for e in logs if e["event"] == "decision state truncated"]
+
+
+async def test_decide_node_warns_once_when_the_state_is_cut_without_values():
+    [warned] = await node_logs(200)
+
+    assert warned["log_level"] == "warning"
+    assert warned["truncated_slots"] == ["plan"]
+    assert warned["limit"] == 200
+    assert warned["original_chars"] == len("SECRETPLAN" * 100) + len("short")
+    assert (warned["agent"], warned["task_id"], warned["decision_use"]) == (
+        "researcher",
+        "t-1",
+        "node",
+    )
+    assert warned["question"] == "triage.needs_research"
+    assert "SECRETPLAN" not in json.dumps(warned, default=str)
+
+
+async def test_decide_node_sends_the_cut_state_and_keeps_short_slots_whole():
+    fake = FakeDecisionModel({"triage.needs_research": ACT}, max_state_chars=200)
+
+    await decide_node(
+        client_of(fake),
+        NODE_Q,
+        task_input={"plan": "SECRETPLAN" * 100, "note": "short"},
+        task_id="t-1",
+    )
+
+    sent = fake.asked[0][1]
+    assert len(sent) <= 200
+    assert json.loads(sent)["note"] == "short"
+
+
+async def test_decide_node_is_silent_when_the_state_fits():
+    assert await node_logs(16000) == []

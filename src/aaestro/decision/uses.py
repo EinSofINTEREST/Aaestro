@@ -293,16 +293,26 @@ async def decide_node(
     values = {slot: task_input[slot] for slot in bound.slots}
     texts = {slot: v if isinstance(v, str) else _dumps(v) for slot, v in values.items()}
     started = time.monotonic()
-    try:
-        [decision] = await client.decide(
-            _fit(
-                lambda share: _dumps({slot: text[:share] for slot, text in texts.items()}),
-                client.provider.max_state_chars,
-            ),
-            [bound.question],
-            task_id=task_id,
-            use=NODE,
+
+    def build(share: int) -> str:
+        return _dumps({slot: text[:share] for slot, text in texts.items()})
+
+    limit = client.provider.max_state_chars
+    state = _fit(build, limit)
+    # 전체 직렬화는 하지 않는다 — 보낸 state (많아야 limit 글자) 를 읽어 원래 조각과 견준다
+    kept = json.loads(state)
+    cut = sorted(slot for slot in texts if kept[slot] != texts[slot])
+    if cut:
+        # 값은 싣지 않는다 — 잘린 조각 이름과 길이만
+        log.warning(
+            "decision state truncated",
+            **_context(client, NODE, bound, task_id),
+            truncated_slots=cut,
+            original_chars=sum(len(t) for t in texts.values()),
+            limit=limit,
         )
+    try:
+        [decision] = await client.decide(state, [bound.question], task_id=task_id, use=NODE)
     except AaestroError:
         return None
     _count_band(client, NODE, bound, decision)

@@ -682,7 +682,10 @@ items, so that the originals are no longer needed to continue the work.
   없음, `MOD_004` 변수 · 출력 키 불일치) 을 본다. 상주 그래프에서 정책 없이 쌓일 수 있는 리스트
   필드 — 어떤 노드가 읽고 (`input_map`) 다시 쓰는 (`output_map`) 필드 — 는 실패가 아니라
   **경고** 를 받는다. 아무 노드도 쓰지 않는 리스트나, 이전 값을 읽지 않고 새로 만드는 리스트는
-  iteration 을 넘어 자라지 않으므로 대상이 아니다. 경고는 리포트의 `warnings` 에 실린다
+  iteration 을 넘어 자라지 않으므로 대상이 아니다. 모드와 무관하게 decision 노드가
+  `decision.state` 로 읽는 리스트 필드에 정책이 없어도 **경고** (`decision_state_compaction`) 를
+  받는다 — provider 의 `max_state_chars` 를 넘는 state 는 조각마다 잘리고 `decision state
+  truncated` 로 기록된다. 경고는 리포트의 `warnings` 에 실린다
   (control API, `aaestro validate` / `deploy` — `--json` 포함).
 - **메트릭**: `aaestro_state_compactions_total{graph, field, strategy, status}` 와
   `aaestro_state_field_tokens{graph, field}` (경계마다의 추정 토큰).
