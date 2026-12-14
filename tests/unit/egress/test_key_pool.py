@@ -27,6 +27,7 @@ from aaestro.egress.providers import (
     _cooldown_s,
     create_provider_app,
 )
+from aaestro.egress.redact import MIN_SECRET_BYTES
 from aaestro.observability.metrics import Metrics
 from tests.unit.egress.test_connect import Registry
 
@@ -395,3 +396,66 @@ async def test_a_fallback_send_while_every_key_rests_is_never_resent():
 
     assert response.status_code == 429
     assert seen == [FIRST]
+
+
+# --- 가릴 수 없는 짧은 자격 (#903) ----------------------------------------------
+
+LONG_ENOUGH = "abcdefghijklmnop"[:MIN_SECRET_BYTES]
+TOO_SHORT = LONG_ENOUGH[:-1]
+JEV = json.dumps({"jev": {"kind": "jev", "base_url": "https://api.typesafe.ai", "locales": ["en"]}})
+
+
+@pytest.mark.parametrize(
+    ("extra", "where"),
+    [
+        ({"ANTHROPIC_API_KEY": "{key}"}, ["ANTHROPIC_API_KEY"]),
+        ({"ANTHROPIC_API_KEYS": FIRST + ",{key}"}, ["ANTHROPIC_API_KEYS"]),
+        (
+            {"AAESTRO_EGRESS_DECISION_PROVIDERS": JEV, "AAESTRO_EGRESS_DECISION_KEY_JEV": "{key}"},
+            ["AAESTRO_EGRESS_DECISION_KEY_JEV"],
+        ),
+        (
+            {"AAESTRO_EGRESS_MCP_TOKENS": "CORP_TOKEN", "CORP_TOKEN": "{key}"},
+            ["AAESTRO_EGRESS_MCP_TOKENS", "CORP_TOKEN"],
+        ),
+    ],
+    ids=["single", "list", "decision", "mcp"],
+)
+def test_a_credential_shorter_than_the_masking_minimum_refuses_to_start(extra, where):
+    """가림이 원문을 지키는 최소 길이에서는 뜨고, 한 바이트 짧으면 위치만 실어 거절한다."""
+    fill = lambda key: {k: v.replace("{key}", key) for k, v in extra.items()}  # noqa: E731
+
+    settings({**REGISTRY_ENV, **fill(LONG_ENOUGH)})
+    with pytest.raises(AaestroError) as caught:
+        settings({**REGISTRY_ENV, **fill(TOO_SHORT)})
+
+    assert caught.value.code == "CFG_001"
+    assert caught.value.details["settings"] == where
+    assert TOO_SHORT not in str(caught.value) + str(caught.value.details)
+    assert str(len(TOO_SHORT)) not in str(caught.value).replace(str(MIN_SECRET_BYTES), "")
+
+
+def test_the_short_entry_of_a_key_list_is_named_by_its_position():
+    with pytest.raises(AaestroError) as caught:
+        settings({**REGISTRY_ENV, "ANTHROPIC_API_KEYS": f"{FIRST},{TOO_SHORT},{SECOND}"})
+
+    assert "entry 2 of" in caught.value.message
+
+
+def test_the_minimum_counts_utf8_bytes_not_characters():
+    """가림은 키의 UTF-8 바이트를 base64 로 본다 — 4글자 · 8바이트 키는 뜬다."""
+    key = "가나ab"
+    assert len(key) < MIN_SECRET_BYTES <= len(key.encode())
+
+    settings({**REGISTRY_ENV, "ANTHROPIC_API_KEY": key})
+
+
+@pytest.mark.parametrize("token", [f"  {LONG_ENOUGH} ", f"{LONG_ENOUGH}\n", f" {TOO_SHORT[:5]} "])
+def test_an_mcp_credential_with_surrounding_whitespace_refuses_to_start(token):
+    """MCP 자격은 원문 그대로 주입 · 가림 대상이 된다 — 다듬지 않고 위치만 실어 거절한다."""
+    with pytest.raises(AaestroError) as caught:
+        settings({**REGISTRY_ENV, "AAESTRO_EGRESS_MCP_TOKENS": "CORP_TOKEN", "CORP_TOKEN": token})
+
+    assert caught.value.code == "CFG_001"
+    assert caught.value.details["settings"] == ["AAESTRO_EGRESS_MCP_TOKENS", "CORP_TOKEN"]
+    assert token.strip() not in str(caught.value) + str(caught.value.details)

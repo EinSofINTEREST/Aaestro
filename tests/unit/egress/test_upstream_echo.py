@@ -32,7 +32,13 @@ from aaestro.egress.providers import (
     Upstream,
     create_provider_app,
 )
-from aaestro.egress.redact import MAX_ERROR_BODY_BYTES, REDACTED, WITHHELD_MESSAGE, redact
+from aaestro.egress.redact import (
+    MAX_ERROR_BODY_BYTES,
+    MIN_SECRET_BYTES,
+    REDACTED,
+    WITHHELD_MESSAGE,
+    redact,
+)
 from tests.unit.egress.test_connect import Registry
 
 KEY = "sk-proj-Ab3dEf6hIj9kLm2nOp5qRs8tUv1wXy4z"  # 테스트 값
@@ -248,6 +254,25 @@ async def test_openai_compat_still_reads_a_masked_overflow_as_llm_002(error):
 )
 def test_the_fragment_rule(text, masked):
     assert redact(text, KEY) == masked
+
+
+@pytest.mark.parametrize("lead", [b"", b"u", b"us"], ids=["lead-0", "lead-1", "lead-2"])
+def test_a_key_of_the_minimum_length_is_masked_in_every_base64_alignment(lead):
+    """가림이 보장되는 최소 길이 (#903) — 앞에 몇 바이트가 붙든 키 바이트의 base64 가 가려진다."""
+    key = "abcdefghijklmnop"[:MIN_SECRET_BYTES]
+    encoded = base64.b64encode(lead + key.encode()).decode()
+
+    masked = redact(f"echo {encoded}", key)
+
+    assert REDACTED in masked and encoded not in masked
+
+
+def test_a_key_one_byte_shorter_escapes_one_base64_alignment():
+    """한 바이트 짧으면 1바이트 정렬의 base64 가 그대로 나간다 — 그래서 기동이 거절한다."""
+    key = "abcdefghijklmnop"[: MIN_SECRET_BYTES - 1]
+    encoded = base64.b64encode(b"u" + key.encode()).decode()
+
+    assert redact(encoded, key) == encoded
 
 
 def test_an_empty_secret_masks_nothing():

@@ -1771,7 +1771,9 @@ provider 마다 모델 호출에 필요한 경로만 연다 — `anthropic` 은 
 키는 돌아오지도 않는다. 응답 헤더도 허용 목록이다 (`content-type`, `content-encoding`,
 `request-id` / `x-request-id`, `retry-after` / `retry-after-ms`, `x-should-retry`,
 `anthropic-ratelimit-*`, `x-ratelimit-*`) — 그 값에 든 키 전체나 식별 가능한 조각은 가린다. 대소문자를
-바꾼 것, `%XX` 로 인코딩한 것, 표준 · URL-safe base64 안에 든 것도 같다. 성공 (2xx) 응답은 그대로
+바꾼 것, `%XX` 로 인코딩한 것, 표준 · URL-safe base64 안에 든 것도 같다. base64
+가림이 원문 복원을 막을 수 있는 최소 길이인 8 바이트보다 짧은 provider 키 · 원격 MCP 토큰으로는 프록시가
+기동하지 않는다 (`CFG_001` — 설정 이름과 위치만 싣는다). 성공 (2xx) 응답은 그대로
 흘려보낸다. 그 밖의 응답은 (64 KiB 까지 — `gzip` / `deflate` 는 프록시가 직접 그 상한까지만 푼다) 읽어
 JSON 본문의 모든 문자열을 가리고, `401` / `403` 은 메시지를 고정 문구로 바꾸되 에러 `type` · `code` 는
 남긴다. JSON 객체가 아니거나, 그보다 크거나, 읽기 · 해제가 실패하거나, 다른 인코딩이거나, JSON 이 싣지

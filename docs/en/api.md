@@ -1945,7 +1945,9 @@ The key does not come back either. Response headers are an allowlist too (`conte
 `content-encoding`, `request-id` / `x-request-id`, `retry-after` / `retry-after-ms`,
 `x-should-retry`, `anthropic-ratelimit-*`, `x-ratelimit-*`), and any copy or identifiable fragment
 of the key in their values is masked — also in another letter case, percent-encoded, or inside
-standard or URL-safe base64. A successful (2xx) answer streams through unchanged; any other answer is
+standard or URL-safe base64. The proxy refuses to start (`CFG_001`, naming only the setting and
+position) with a provider key or remote MCP token shorter than 8 bytes, the shortest the base64
+masking can keep from being decoded back. A successful (2xx) answer streams through unchanged; any other answer is
 read (up to 64 KiB, decompressed by the proxy itself for `gzip` / `deflate` and only up to that cap),
 every string in its JSON body is masked, and for `401` / `403` the message is replaced with a fixed
 one while the error `type` and `code` stay. A body that is not a JSON object, is larger than that,
