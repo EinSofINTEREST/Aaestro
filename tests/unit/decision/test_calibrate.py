@@ -6,17 +6,23 @@ import json
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
+import httpx
 import pytest
 
-from aaestro.core.decision import Decision, Question
-from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.decision import Decision, Question, QuestionKind
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.decision.bands import decision_from
 from aaestro.decision.calibrate import (
+    LabelSet,
     calibrate,
+    on_grid,
     oracle_for,
     read_label_sets,
     write_report,
 )
+from aaestro.decision.providers.fake import FakeDecisionModel
+from aaestro.decision.providers.jev import JevDecisionModel
+from aaestro.decision.uses import state_text
 from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
 from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.calibration import REF, label_rows, make_decisionset, write_rows
@@ -27,6 +33,7 @@ class ByState:
 
     max_questions = 200
     max_state_chars = 16000
+    supported_kinds = frozenset(QuestionKind)
 
     def __init__(self, answers: Mapping[str, float | list[float]]) -> None:
         self._answers = answers
@@ -52,7 +59,8 @@ def state(note: str) -> str:
 async def table(repo: Path, question: str, rows: list[tuple[bool | str, object]]) -> dict:
     """Calibrate one question over (label, answer) rows; returns that question's entry."""
     loaded, _ = load(repo)
-    sets = {question: [(state(f"n{i}"), label) for i, (label, _) in enumerate(rows)]}
+    labelled = [(state(f"n{i}"), label) for i, (label, _) in enumerate(rows)]
+    sets = {question: LabelSet(labelled, "fp")}
     provider = ByState({state(f"n{i}"): answer for i, (_, answer) in enumerate(rows)})
     report = await calibrate(loaded, sets, provider, provider_name="fake", model=None)
     return report["questions"][question]
@@ -100,7 +108,124 @@ def test_read_label_sets_skips_unlabelled_question(repo: Path):
     sets = read_label_sets(loaded, root)
 
     assert set(sets) == {"p", "r", "c"}
-    assert len(sets["p"]) == 50
+    assert len(sets["p"].rows) == 50
+    assert all(len(s.fingerprint) == 64 for s in sets.values())
+
+
+def test_read_label_sets_builds_state_like_a_decision_node(repo: Path):
+    # 조각 순서는 선언 ([second, first]) 을 따르고, 문자열이 아닌 값은 JSON 텍스트가 된다
+    rows = [{"state": {"first": f"f{i}", "second": i}, "label": i % 2 == 0} for i in range(50)]
+    write_rows(repo, "pair", rows)
+    loaded, root = load(repo)
+
+    sets = read_label_sets(loaded, root, only={"pair"})
+
+    first_state = sets["pair"].rows[0][0]
+    assert first_state == json.dumps({"second": "0", "first": "f0"})
+    assert first_state == state_text(rows[0]["state"], ["second", "first"])
+
+
+def test_read_label_sets_only_reads_selected_questions(repo: Path):
+    loaded, root = load(repo)
+
+    assert set(read_label_sets(loaded, root, only={"p"})) == {"p"}
+
+
+def test_read_label_sets_selected_question_without_set_raises_mod_003(repo: Path):
+    loaded, root = load(repo)
+
+    with pytest.raises(AaestroError) as exc:
+        read_label_sets(loaded, root, only={"unlabelled"})
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert exc.value.details["question"] == "unlabelled"
+
+
+def test_read_label_sets_repeated_state_raises_mod_003_without_values(repo: Path):
+    rows = label_rows("p", 50)
+    rows[7] = {**rows[3], "label": not rows[3]["label"]}
+    write_rows(repo, "p", rows)
+    loaded, root = load(repo)
+
+    with pytest.raises(AaestroError) as exc:
+        read_label_sets(loaded, root)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "repeated state" in exc.value.message
+    assert "state-" not in str(exc.value) + repr(exc.value.details)
+
+
+def test_read_label_sets_fingerprint_follows_label_file(repo: Path):
+    loaded, root = load(repo)
+    before = read_label_sets(loaded, root)["p"].fingerprint
+    rows = label_rows("p")
+    rows[0] = {**rows[0], "label": not rows[0]["label"]}
+    write_rows(repo, "p", rows)
+
+    assert read_label_sets(loaded, root)["p"].fingerprint != before
+
+
+@pytest.mark.parametrize(
+    ("threshold", "key"),
+    [(0.8, "0.80"), (0.15000000000000002, "0.15"), (0.7951, None), (0.83, None)],
+)
+def test_on_grid_only_exact_grid_values_get_a_key(threshold: float, key: str | None):
+    assert on_grid(threshold) == key
+
+
+def jev_counting(calls: list[httpx.Request]) -> JevDecisionModel:
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request)
+        return httpx.Response(500)
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+    return JevDecisionModel(
+        base_url="https://jev.example", model="m", credential=None, timeout_s=1.0, client=client
+    )
+
+
+async def test_calibrate_unsupported_kind_raises_dec_003_before_any_call(repo: Path):
+    loaded, root = load(repo)
+    sets = read_label_sets(loaded, root)  # p 다음에 rating r — Jev 는 predicate 만
+    calls: list[httpx.Request] = []
+
+    with pytest.raises(AaestroError) as exc:
+        await calibrate(loaded, sets, jev_counting(calls), provider_name="jev", model="m")
+
+    assert (exc.value.category, exc.value.code) == (ErrorCategory.DECISION, ErrorCode.DEC_003)
+    assert exc.value.details == {"module_ref": REF, "question": "r"}
+    assert calls == []
+
+
+async def test_calibrate_state_over_provider_limit_raises_dec_003_before_any_call(repo: Path):
+    loaded, root = load(repo)
+    sets = read_label_sets(loaded, root, only={"p"})
+    # 대역은 한도를 스스로 검사하지 않는다 — 막는 것은 보정의 사전 검사뿐이다
+    provider = FakeDecisionModel({"p": 0.9}, max_state_chars=10)
+
+    with pytest.raises(AaestroError) as exc:
+        await calibrate(loaded, sets, provider, provider_name="fake", model=None)
+
+    assert exc.value.code == ErrorCode.DEC_003
+    assert "state-" not in str(exc.value) + repr(exc.value.details)
+    assert provider.calls == 0
+
+
+async def test_write_report_replaces_a_link_instead_of_following_it(repo: Path, tmp_path: Path):
+    loaded, root = load(repo)
+    sets = read_label_sets(loaded, root)
+    outside = tmp_path / "outside.json"
+    outside.write_text("keep")
+    (root / "calibration" / "report.json").symlink_to(outside)
+
+    path = write_report(
+        root, await calibrate(loaded, sets, oracle_for(sets), provider_name="fake", model=None)
+    )
+
+    assert outside.read_text() == "keep"
+    assert not path.is_symlink()
+    assert json.loads(path.read_text())["provider"] == "fake"
+    assert [p.name for p in path.parent.glob(".report-*")] == []
 
 
 @pytest.mark.parametrize(

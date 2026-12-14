@@ -138,6 +138,7 @@ class JevDecisionModel:
 
     max_questions: int = MAX_QUESTIONS
     max_state_chars: int = MAX_STATE_CHARS
+    supported_kinds: frozenset[QuestionKind] = frozenset({QuestionKind.PREDICATE})
 
     def __init__(
         self,
@@ -155,6 +156,7 @@ class JevDecisionModel:
         self._model = model
         self._headers = {"authorization": f"Bearer {credential}"} if credential else {}
         # 프로세스 수명 동안 쓴다 — 형제 (openai_compat) 와 같이 어댑터가 쥔다
+        self._owns_client = client is None
         self._client = client or httpx.AsyncClient()
         self._timeout = httpx.Timeout(timeout_s)
 
@@ -196,12 +198,17 @@ class JevDecisionModel:
             )
         return decisions
 
+    async def aclose(self) -> None:
+        """Close the HTTP client this adapter created (an injected one is the caller's)."""
+        if self._owns_client:
+            await self._client.aclose()
+
     def _check_limits(self, state: str, questions: Sequence[Question]) -> None:
         if not 1 <= len(questions) <= self.max_questions:
             raise _error(ErrorCode.DEC_003, "question count out of range", retryable=False)
         if len(state) > self.max_state_chars:
             raise _error(ErrorCode.DEC_003, "state too long", retryable=False)
-        if any(q.kind is not QuestionKind.PREDICATE for q in questions):
+        if any(q.kind not in self.supported_kinds for q in questions):
             raise _error(ErrorCode.DEC_003, "question kind not supported", retryable=False)
 
     async def _post(self, payload: dict[str, Any]) -> bytes:

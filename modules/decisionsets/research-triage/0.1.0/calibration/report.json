@@ -21,6 +21,7 @@
           "rows": 6
         }
       },
+      "fingerprint": "30b1e8398eeb8640e3d39ba762889941e8e31e94b639ab7c98cd0bd784d436d9",
       "kind": "rating",
       "rows": 60,
       "thresholds": {
@@ -272,6 +273,7 @@
           "rows": 7
         }
       },
+      "fingerprint": "515c8538df9734f8ad34ef065ec6e63d34bf172d739f9d2f2fc40ba45476bb93",
       "kind": "predicate",
       "rows": 56,
       "thresholds": {

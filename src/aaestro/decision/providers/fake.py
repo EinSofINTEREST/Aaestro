@@ -35,6 +35,7 @@ class FakeDecisionModel:
         self._answers = answers
         self.max_questions = max_questions
         self.max_state_chars = max_state_chars
+        self.supported_kinds = frozenset(QuestionKind)
         self.asked: list[tuple[str, str]] = []  # (question name, state) 검증용
         self.calls = 0  # decide 호출 횟수 — 한 요청에 묻는지 검증용
 
@@ -78,6 +79,7 @@ class LabelOracleDecisionModel:
         self._truth = truth
         self.max_questions = max_questions
         self.max_state_chars = max_state_chars
+        self.supported_kinds = frozenset(QuestionKind)
 
     async def decide(self, state: str, questions: Sequence[Question]) -> list[Decision]:
         return [decision_from(q, self._answer(q, state)) for q in questions]

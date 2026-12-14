@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import math
 import os
 import shlex
 import sys
@@ -64,7 +65,9 @@ from aaestro.runtime.secret_source import SecretSource, open_secret_source
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
+    from aaestro.decision.calibrate import LabelSet
     from aaestro.decision.providers.registry import DecisionProvider
+    from aaestro.modules.decisionset import LoadedDecisionset
 
 EXIT_OK = 0
 EXIT_FAILED = 1
@@ -1357,59 +1360,85 @@ def live_decision_provider(args: argparse.Namespace) -> DecisionProvider:
     """Build the configured decision provider for ``decision calibrate --live``.
 
     설정 ``decision.providers[<name>]`` 의 kind 로 어댑터를 고른다. 자격증명은 이그레스 프록시와
-    같은 env (``AAESTRO_EGRESS_DECISION_KEY_<NAME>``) 에서 읽는다 — 값은 어디에도 출력하지 않는다.
-    실 provider 호출은 비용이 든다 (08 규약 5) — 이 경로는 테스트에서 어댑터 대역으로만 돈다.
+    같은 함수로 같은 env (단수 ``AAESTRO_EGRESS_DECISION_KEY_<NAME>`` · 복수 ``..._KEYS_<NAME>``,
+    복수면 첫 키) 에서 읽고, 평문 ``http`` 도 프록시와 같은 판정 (``plaintext_allowed``) 을 지난다.
+    키 값은 어디에도 출력하지 않는다. 실 provider 호출은 비용이 든다 (08 규약 5) — 이 경로는
+    테스트에서 어댑터 대역으로만 돈다.
 
     Raises:
-        AaestroError: CONFIG/``CFG_001`` for a provider the config does not declare.
+        AaestroError: CONFIG/``CFG_001`` for a provider the config does not declare, a provider
+            with no key, or plain http the egress proxy would refuse — all before any call.
     """
     # 이그레스 모듈은 서버 의존 (uvicorn) 을 끌어온다 — 실 호출 경로에서만 읽는다
-    from aaestro.egress.__main__ import decision_key_env
+    from urllib.parse import urlsplit
+
+    from aaestro.access.baselines import url_target
+    from aaestro.egress.__main__ import (
+        decision_key_env,
+        decision_keys,
+        decision_keys_env,
+        plaintext_allowed,
+        private_destinations,
+    )
 
     decision = load_config(
         resolve_environment(args.environment), config_dir=args.config_dir
     ).decision
-    declared = decision.providers.get(args.provider)
+    name = args.provider
+    declared = decision.providers.get(name)
     if declared is None:
-        raise AaestroError(
-            ErrorCategory.CONFIG,
-            ErrorCode.CFG_001,
-            "decision provider is not configured",
-            details={"provider": args.provider},
+        raise _live_refused("decision provider is not configured", provider=name)
+    keys = decision_keys(os.environ, name)
+    if not keys:
+        raise _live_refused(
+            "decision provider has no key",
+            provider=name,
+            settings=[decision_key_env(name), decision_keys_env(name)],
+        )
+    if urlsplit(declared.base_url).scheme == "http" and not plaintext_allowed(
+        declared.allow_plaintext, url_target(declared.base_url), private_destinations(os.environ)
+    ):
+        raise _live_refused(
+            "plain http needs allow_plaintext and the destination listed as private",
+            provider=name,
         )
     return adapter_for(declared.kind)(
         base_url=declared.base_url,
         model=args.model,
-        credential=os.environ.get(decision_key_env(args.provider)) or None,
+        credential=keys[0],
         timeout_s=decision.timeout_s,
         allow_plaintext=declared.allow_plaintext,
     )
+
+
+def _live_refused(message: str, **details: Any) -> AaestroError:
+    return AaestroError(ErrorCategory.CONFIG, ErrorCode.CFG_001, message, details=details)
 
 
 def cmd_decision_calibrate(args: argparse.Namespace) -> int:
     """Run a decisionset's label sets and write ``calibration/report.json``.
 
     기본은 라벨을 아는 결정적 대역 (fake) 이다 — 파이프라인 검사이지 실측이 아니다.
-    ``--live`` 만 설정의 실 provider 를 부른다 (비용 — 08 규약 5).
+    ``--live`` 만 설정의 실 provider 를 부른다 (비용 — 08 규약 5). provider 가 받지 않을 행
+    (질문 종류 · state 길이) 은 첫 호출 전에 거절한다 — ``--question`` 으로 질문을 고를 수 있다.
     """
     if args.live and not (args.provider and args.model):
         print("error: --live needs --provider and --model", file=sys.stderr)
         return EXIT_USAGE
+    target = args.target_precision
+    if not (math.isfinite(target) and 0.0 < target <= 1.0):
+        print("error: --target-precision must be a number in (0, 1]", file=sys.stderr)
+        return EXIT_USAGE
     registry = ModuleRegistry(catalog_for(args, Path(args.root)).roots)
     loaded = DecisionsetLoader(registry).load(args.ref)
+    unknown = sorted(set(args.questions or ()) - set(loaded.questions))
+    if unknown:
+        print(f"error: unknown question: {', '.join(unknown)}", file=sys.stderr)
+        return EXIT_USAGE
     module_root = registry.resolve(args.ref).root
-    sets = read_label_sets(loaded, module_root)
+    sets = read_label_sets(loaded, module_root, only=args.questions)
     provider = live_decision_provider(args) if args.live else oracle_for(sets)
-    report = asyncio.run(
-        calibrate(
-            loaded,
-            sets,
-            provider,
-            provider_name=args.provider if args.live else "fake",
-            model=args.model if args.live else None,
-            target_precision=args.target_precision,
-        )
-    )
+    report = asyncio.run(_calibrate_and_close(loaded, sets, provider, args))
     path = write_report(module_root, report)
     if args.json:
         print(json.dumps({"report": str(path), **report}, ensure_ascii=False, indent=2))
@@ -1417,6 +1446,28 @@ def cmd_decision_calibrate(args: argparse.Namespace) -> int:
         print(format_report(report))
         print(f"\nreport: {path}")
     return EXIT_OK
+
+
+async def _calibrate_and_close(
+    loaded: LoadedDecisionset,
+    sets: dict[str, LabelSet],
+    provider: DecisionProvider,
+    args: argparse.Namespace,
+) -> dict[str, Any]:
+    try:
+        return await calibrate(
+            loaded,
+            sets,
+            provider,
+            provider_name=args.provider if args.live else "fake",
+            model=args.model if args.live else None,
+            target_precision=args.target_precision,
+        )
+    finally:
+        # live 어댑터가 만든 HTTP 클라이언트를 닫는다 — 대역에는 닫을 것이 없다
+        close = getattr(provider, "aclose", None)
+        if close is not None:
+            await close()
 
 
 def _add_state_artifacts(command: argparse.ArgumentParser, *, with_config: bool = False) -> None:
@@ -1691,6 +1742,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_TARGET_PRECISION,
         dest="target_precision",
+    )
+    calibrate_cmd.add_argument(
+        "--question",
+        action="append",
+        default=None,
+        dest="questions",
+        help="calibrate only this question (repeatable) — e.g. leave out kinds the provider lacks",
     )
     calibrate_cmd.add_argument("--env", default=None, dest="environment")
     calibrate_cmd.add_argument("--config-dir", default=DEFAULT_CONFIG_DIR, dest="config_dir")

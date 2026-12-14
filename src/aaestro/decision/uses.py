@@ -290,8 +290,7 @@ async def decide_node(
     state 는 질문의 조각 이름 → 태스크 입력 값이다 (02 Decision Tasks). 값은 텍스트로 싣는다 —
     문자열은 그대로, 그 밖은 JSON. 조각이 입력과 맞는지는 호출자가 먼저 본다.
     """
-    values = {slot: task_input[slot] for slot in bound.slots}
-    texts = {slot: v if isinstance(v, str) else _dumps(v) for slot, v in values.items()}
+    texts = slot_texts(task_input, bound.slots)
     started = time.monotonic()
 
     def build(share: int) -> str:
@@ -327,6 +326,24 @@ async def decide_node(
         },
     )
     return decision
+
+
+def slot_texts(values: Mapping[str, Any], slots: Sequence[str]) -> dict[str, str]:
+    """The question's state slots as text, in declared order — strings as is, the rest as JSON.
+
+    decision 노드와 보정 (``decision calibrate``) 이 같은 규칙으로 state 를 짓는다 — 보정한 구간이
+    운영에서 보내는 모양에 맞게.
+    """
+    return {slot: _text(values[slot]) for slot in slots}
+
+
+def state_text(values: Mapping[str, Any], slots: Sequence[str]) -> str:
+    """The serialized state a decision node sends when nothing is truncated."""
+    return _dumps(slot_texts(values, slots))
+
+
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else _dumps(value)
 
 
 def _per_memory(bound: BoundQuestion, count: int) -> list[Question]:

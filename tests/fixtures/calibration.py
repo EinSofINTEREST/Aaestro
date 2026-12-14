@@ -45,6 +45,10 @@ spec:
       kind: predicate
       ask: Nobody labelled this
       state: [note]
+    pair:
+      kind: predicate
+      ask: The two notes agree
+      state: [second, first]
 """
 
 LABELS: dict[str, tuple[bool | str, ...]] = {
