@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections import Counter
 from collections.abc import Mapping, Sequence
 
@@ -51,3 +52,51 @@ class FakeDecisionModel:
             seen[q.name] += 1
             decisions.append(decision_from(q, answer))
         return decisions
+
+
+# 오라클 대역의 흔들림 — 약 5% 는 반대로 확신, 약 10% 는 0.4~0.6 의 불확실, 나머지는 정답 쪽 확신
+_WRONG_BELOW = 13  # / 256
+_UNSURE_BELOW = 39  # / 256
+
+
+class LabelOracleDecisionModel:
+    """Deterministic stand-in that knows each row's gold label — for the calibration pipeline.
+
+    calibration 파이프라인 검사용 대역이다 — **실측이 아니다** (report 의 ``provider: "fake"``).
+    질문 이름 → 직렬화한 state → 정답 표를 받아, state 의 sha256 으로 정한 결정적 흔들림을
+    섞어 답한다: 대부분 정답 쪽으로 확신하고, 일부는 불확실, 소수는 반대로 확신한다 — 정밀도가
+    1.0 이 아닌 표가 나오게.
+    """
+
+    def __init__(
+        self,
+        truth: Mapping[str, Mapping[str, bool | str]],
+        *,
+        max_questions: int = MAX_QUESTIONS,
+        max_state_chars: int = MAX_STATE_CHARS,
+    ) -> None:
+        self._truth = truth
+        self.max_questions = max_questions
+        self.max_state_chars = max_state_chars
+
+    async def decide(self, state: str, questions: Sequence[Question]) -> list[Decision]:
+        return [decision_from(q, self._answer(q, state)) for q in questions]
+
+    def _answer(self, question: Question, state: str) -> float | list[float]:
+        label = self._truth[question.name][state]
+        digest = hashlib.sha256(f"{question.name}\0{state}".encode()).digest()
+        roll, spread = digest[0], digest[1] / 255
+        if question.kind is QuestionKind.PREDICATE:
+            if _UNSURE_BELOW > roll >= _WRONG_BELOW:
+                return 0.4 + 0.2 * spread
+            sure = 0.85 + 0.14 * spread
+            return sure if bool(label) is (roll >= _WRONG_BELOW) else 1.0 - sure
+        n = len(question.options)
+        if _UNSURE_BELOW > roll >= _WRONG_BELOW:
+            return [1.0 / n] * n
+        target = question.options.index(str(label))
+        if roll < _WRONG_BELOW:
+            target = (target + 1 + digest[2] % (n - 1)) % n
+        mass = 0.85 + 0.1 * spread
+        rest = (1.0 - mass) / (n - 1)
+        return [mass if i == target else rest for i in range(n)]
