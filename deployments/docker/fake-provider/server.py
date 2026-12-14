@@ -129,6 +129,59 @@ def _answered(payload: dict[str, Any]) -> bool:
     return False
 
 
+_ANSWER = re.compile(r"answer (0(?:\.\d+)?|1(?:\.0+)?)\b")
+# 회상 필터 · 회상 기억 판별은 질문을 기억마다 복제하고 ask 끝에 순번을 붙인다 (decision/uses.py)
+_MEMORY_INDEX = re.compile(r" \(memory (\d+)\)$")
+
+
+def decide(payload: dict[str, Any]) -> dict[str, Any]:
+    """Answer a Jev ``/v1/systemone`` request with deterministic probabilities.
+
+    결정 provider 대역 (#602) — 질문마다 확률을 정한다. 지시 ``answer <p>`` 를 그 질문이 보는
+    글에서 찾는다: 순번이 붙은 질문 (``(memory i)``) 은 state 의 i 번째 기억, 아니면 state 전체,
+    그다음 ask. 지시가 없으면 해시라 같은 요청은 늘 같은 답이다.
+    """
+    state = str(payload.get("state", ""))
+    questions = payload.get("questions") or {}
+    answers = {
+        qid: {"noul": _probability(_ask_of(question), state)} for qid, question in questions.items()
+    }
+    return {
+        "answers": answers,
+        "usage": {"input_tokens": max(len(state) // 4, 1), "output_tokens": 1},
+    }
+
+
+def _ask_of(question: object) -> str:
+    instructions = question.get("instructions") if isinstance(question, dict) else None
+    return str(instructions.get("question", "")) if isinstance(instructions, dict) else ""
+
+
+def _probability(ask: str, state: str) -> float:
+    for text in (_scope(ask, state), ask):
+        found = _ANSWER.findall(text)
+        if found:
+            return float(found[-1])
+    digest = hashlib.blake2b(f"{ask}\0{state}".encode(), digest_size=2).digest()
+    return int.from_bytes(digest, "big") / 0xFFFF
+
+
+def _scope(ask: str, state: str) -> str:
+    """순번이 붙은 질문이 보는 기억 하나 — 묶음 state 의 다른 기억 지시에 휘둘리지 않게."""
+    index = _MEMORY_INDEX.search(ask)
+    if index is None:
+        return state
+    try:
+        parsed = json.loads(state)
+    except json.JSONDecodeError:
+        return state
+    for slot in ("memory", "text"):
+        numbered = parsed.get(slot) if isinstance(parsed, dict) else None
+        if isinstance(numbered, dict) and index.group(1) in numbered:
+            return str(numbered[index.group(1)])
+    return state
+
+
 def chat_completion(payload: dict[str, Any]) -> dict[str, Any]:
     """Answer an OpenAI Chat Completions request — the same rules as the Messages path.
 
@@ -315,6 +368,45 @@ _CHATS: list[dict[str, Any]] = []
 도구 결과가 ``role: tool`` 로 돌아왔는지 본다. 본문은 남기지 않는다."""
 
 
+_DECISIONS: list[dict[str, Any]] = []
+"""받은 결정 요청의 요지 — **E2E 전용** (#602). 프록시가 Bearer 자리에 무엇을 실었는지, 어느 질문에
+무엇을 답했는지 본다. state 본문은 남기지 않는다."""
+
+
+_TOOL_RESULTS: list[dict[str, Any]] = []
+"""Messages 요청에 실려 온 ``tool_result`` 블록 — **E2E 전용** (#602). 입력 판별의 표시와 게이트의
+``gated:`` 결과가 모델에 닿았는지 본다 (``prompt_of`` 는 text 블록만 모은다)."""
+
+
+def _remember_decision(authorization: str, payload: dict[str, Any], answer: dict[str, Any]) -> None:
+    questions = payload.get("questions") or {}
+    _DECISIONS.append(
+        {
+            "authorization": authorization,
+            "asks": [_ask_of(question) for question in questions.values()],
+            "answers": [value["noul"] for value in answer["answers"].values()],
+        }
+    )
+    del _DECISIONS[:-MAX_SEEN]
+
+
+def _remember_tool_results(payload: dict[str, Any]) -> None:
+    for message in payload.get("messages") or []:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if not isinstance(block, dict) or block.get("type") != "tool_result":
+                continue
+            inner = block.get("content")
+            if isinstance(inner, list):
+                inner = "\n".join(
+                    str(part.get("text", "")) for part in inner if isinstance(part, dict)
+                )
+            _TOOL_RESULTS.append({"content": str(inner), "is_error": bool(block.get("is_error"))})
+    del _TOOL_RESULTS[:-MAX_SEEN]
+
+
 def _remember_chat(authorization: str, payload: dict[str, Any]) -> None:
     _CHATS.append(
         {
@@ -429,6 +521,9 @@ class Handler(BaseHTTPRequestHandler):
         # 경로로 갈라야 한다 — 모델과 embedding 은 응답 모양이 다르다
         if self.path.rstrip("/").endswith("/embeddings"):
             answer = embed(payload)
+        elif self.path.rstrip("/").endswith("/v1/systemone"):
+            answer = decide(payload)
+            _remember_decision(self.headers.get("authorization", ""), payload, answer)
         elif self.path.rstrip("/").endswith("/chat/completions"):
             _remember_chat(self.headers.get("authorization", ""), payload)
             _remember(chat_prompt_of(payload))
@@ -437,6 +532,7 @@ class Handler(BaseHTTPRequestHandler):
         else:
             prompt = prompt_of(payload)
             _remember(prompt)
+            _remember_tool_results(payload)
             _remember_model(payload.get("model", ""))
             hold_for(prompt)
             answer = tool_use_for(payload, prompt) or respond_to(prompt)
@@ -485,6 +581,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.dumps(_MODELS).encode()
         elif self.path.rstrip("/").endswith("/chats"):
             body = json.dumps(_CHATS).encode()
+        elif self.path.rstrip("/").endswith("/decisions"):
+            body = json.dumps(_DECISIONS).encode()
+        elif self.path.rstrip("/").endswith("/tool-results"):
+            body = json.dumps(_TOOL_RESULTS).encode()
         elif self.path.rstrip("/") == "/telegram":
             body = json.dumps(TELEGRAM.state()).encode()
         else:
