@@ -285,7 +285,7 @@ class HttpMemoryAccess:
                 code=ErrorCode.VAL_002,
                 message="memory search got unknown arguments",
                 agent=self.agent,
-                details={"fields": unknown},
+                details={"unknown_count": len(unknown)},
             )
         payload: dict[str, Any] = {"query": query}
         for key in ("spaces", "k"):

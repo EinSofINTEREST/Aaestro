@@ -704,7 +704,7 @@ class TaskMemory:
                 category=ErrorCategory.VALIDATION,
                 code=ErrorCode.VAL_002,
                 message="memory search got unknown arguments",
-                details={"fields": unknown},
+                details={"unknown_count": len(unknown)},
             )
         return await self._access.search(query, run_id=self._run_id, **kwargs)
 
