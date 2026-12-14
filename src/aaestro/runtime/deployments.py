@@ -963,9 +963,12 @@ class DeploymentManager:
             )
             # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
             # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794).
-            # 생성도 기동처럼 추적한다 — 생성을 기다리는 사이 온 해체가 끊고 기다리게 (#825)
+            # 생성도 기동처럼 추적한다 — 생성을 기다리는 사이 온 해체가 끊고 기다리게 (#825).
+            # 이미 기동 중인 id 면 그 기록이 있다 — 생성 전에 충돌로 답해 추적표를 덮지 않는다
+            created = record.deployment_id not in self._starts
             try:
-                created = await self._tracked(record.deployment_id, self._create(record, held))
+                if created:
+                    created = await self._tracked(record.deployment_id, self._create(record, held))
             except asyncio.CancelledError:
                 # 생성 태스크가 끝난 뒤 · 이 요청이 다시 돌기 전에 끊기면 `_create` 의 정리가 돌지
                 # 않는다 — 기동하지 않을 STARTING 이 선언을 붙잡지 않게 닫는다 (이미 닫혔거나 남이
@@ -1050,24 +1053,7 @@ class DeploymentManager:
                 )
             await self._wait_ready(launched)
         except BaseException as err:
-            # 되감기는 해체가 끊지 않는다 — 기다리기만 한다 (#907)
-            self._rolling_back.add(deployment_id)
-            # 해체 (`teardown`) 와 같은 보호 — 되감기는 태스크로 돌려 다음 취소 (요청 끊김) 에도
-            # 포트 · 신원 · 기록까지 끝낸다. 그 취소는 끝난 뒤 다시 올린다
-            unwinding = asyncio.ensure_future(
-                self._unwind(record, err, launched, attempted, provisions, manifests)
-            )
-            interrupted = False
-            while True:
-                try:
-                    await asyncio.shield(unwinding)
-                    break
-                except asyncio.CancelledError:
-                    if unwinding.done():
-                        raise
-                    interrupted = True
-            if interrupted:
-                raise asyncio.CancelledError from err
+            await self._unwind_shielded(record, err, launched, attempted, provisions, manifests)
             raise
 
         ready = DeploymentRecord(
@@ -1085,10 +1071,44 @@ class DeploymentManager:
                 "updated_at": _now(),
             }
         )
-        # 끊겨도 쓰기가 끝난 뒤에 끊긴다 — 해체가 그 뒤에 기록을 읽어 READY 를 정지한다 (#825)
-        await _settle(self._put, ready)
+        try:
+            # 끊겨도 쓰기가 끝난 뒤에 끊긴다 — 그 READY 를 기동 중에 끊긴 배포처럼 되감는다 (#825).
+            # 요청 끊김이면 READY 가 남지 않고, 해체면 해체가 되감기를 기다린 뒤 STOPPED 를 적는다
+            await _settle(self._put, ready)
+        except asyncio.CancelledError as err:
+            await self._unwind_shielded(record, err, launched, attempted, provisions, manifests)
+            raise
         bound.info("deployment ready", agents=len(launched))
         return ready
+
+    async def _unwind_shielded(
+        self,
+        record: DeploymentRecord,
+        err: BaseException,
+        launched: Sequence[LaunchedAgent],
+        attempted: Sequence[str],
+        provisions: Mapping[str, Provision],
+        manifests: Sequence[AgentManifest],
+    ) -> None:
+        """되감기를 끝까지 돌린다 — 그 사이 온 취소는 끝난 뒤 다시 올린다."""
+        # 되감기는 해체가 끊지 않는다 — 기다리기만 한다 (#907)
+        self._rolling_back.add(record.deployment_id)
+        # 해체 (`teardown`) 와 같은 보호 — 되감기는 태스크로 돌려 다음 취소 (요청 끊김) 에도
+        # 포트 · 신원 · 기록까지 끝낸다. 그 취소는 끝난 뒤 다시 올린다
+        unwinding = asyncio.ensure_future(
+            self._unwind(record, err, launched, attempted, provisions, manifests)
+        )
+        interrupted = False
+        while True:
+            try:
+                await asyncio.shield(unwinding)
+                break
+            except asyncio.CancelledError:
+                if unwinding.done():
+                    raise
+                interrupted = True
+        if interrupted:
+            raise asyncio.CancelledError from err
 
     async def _unwind(
         self,

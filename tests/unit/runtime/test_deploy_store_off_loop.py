@@ -35,6 +35,7 @@ from tests.unit.runtime.test_deployments import (  # noqa: F401 — pytest fixtu
     TrackingDocker,
     docker,
     healthy,
+    running,
     workspace,
 )
 
@@ -535,3 +536,67 @@ async def test_a_deploy_does_not_wait_on_executor_threads_held_by_declaration_sa
     assert deploying.result().status == DeploymentStatus.READY
     assert saves[0].result() is True, "저장이 배포의 잠금이 풀리기 전에 끝났다"
     await manager.launcher.stop_all()
+
+
+async def test_a_deploy_canceled_during_its_ready_write_rolls_back(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """READY 쓰기를 기다리다 요청이 끊기면 (해체가 아니라) 쓰기가 끝난 뒤에도 되감는다.
+
+    되감지 않으면 끊긴 배포가 READY 로 남고 컨테이너가 떠 있다 — 기동 중에 끊긴 배포와 결과가
+    다르다."""
+    store = HeldReadyStore()
+    manager = manager_on(workspace, docker, store)
+    deploying = asyncio.create_task(manager.deploy("two"))
+    await until(store.entered.is_set)
+
+    deploying.cancel()
+    await spin(5)
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+
+    (record,) = store.list()
+    assert record.status == DeploymentStatus.FAILED
+    assert manager.launcher.launched == {}
+    assert running(docker) == []
+    assert not manager.in_use("graph", "two")
+
+
+async def test_a_colliding_deploy_does_not_untrack_the_start_it_collided_with(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """같은 id 의 두 번째 배포가 거절돼도 첫 배포의 기동은 추적표에 남는다 — 해체가 그것을 끊는다.
+
+    덮어쓰면 두 번째 배포가 끝나며 항목을 지워, 해체가 기동을 모른 채 늦은 READY 가 남는다."""
+    import uuid
+
+    fixed = uuid.UUID("00000000-0000-4000-8000-000000000001")
+    monkeypatch.setattr("aaestro.runtime.deployments.uuid.uuid4", lambda: fixed)
+    store = HeldReadyStore()
+    manager = manager_on(workspace, docker, store)
+    first = asyncio.create_task(manager.deploy("two"))
+    await until(store.entered.is_set)
+    (starting,) = store.list()
+
+    with pytest.raises(AaestroError) as collided:
+        await manager.deploy("two")
+    assert (collided.value.code, collided.value.retryable) == (ErrorCode.STOR_003, True)
+    assert store.get(starting.deployment_id) == starting
+
+    tearing = asyncio.create_task(manager.teardown(starting.deployment_id))
+    await spin(5)
+    store.release.set()
+
+    stopped = await tearing
+    with pytest.raises(AaestroError) as excinfo:
+        await first
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert stopped.status == DeploymentStatus.STOPPED
+    assert store.get(starting.deployment_id).status == DeploymentStatus.STOPPED
+    assert manager.launcher.launched == {}
