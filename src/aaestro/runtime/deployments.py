@@ -868,8 +868,13 @@ class DeploymentManager:
                 details={"deployment_id": record.deployment_id},
             )
         # 기동을 안쪽 태스크로 돌린다 — 해체가 요청 태스크가 아니라 기동만 끊는다 (#907). 바깥 취소
-        # (요청 끊김 · 종료) 는 await 가 안쪽으로 넘겨 전과 같이 되감긴다
-        starting = asyncio.create_task(self._start(record, topology, manifests))
+        # (요청 끊김 · 종료) 는 await 가 안쪽으로 넘겨 전과 같이 되감긴다. 첫 await 까지 바로 돈다 —
+        # 첫 스텝 전에 끊기면 되감기가 돌지 않아 기록이 STARTING 으로 남는다
+        starting = asyncio.Task(
+            self._start(record, topology, manifests),
+            loop=asyncio.get_running_loop(),
+            eager_start=True,
+        )
         self._starts[record.deployment_id] = starting
         try:
             return await starting

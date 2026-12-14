@@ -5902,3 +5902,53 @@ async def test_cancelling_the_deploy_caller_twice_still_finishes_the_rollback(
     assert launcher.ports is not None
     assert all(port_of(launcher.ports, a) is None for a in ("alpha", "beta")), "포트가 남았다"
     assert not launcher.issuer.known(manager.deployments()[0].deployment_id, "alpha")
+
+
+class _OnTrack(dict):
+    """기동 태스크를 추적표에 올리는 순간 `hook(task)` 을 부른다 — 첫 스텝 전의 틈을 흉내 낸다."""
+
+    def __init__(self, hook) -> None:
+        super().__init__()
+        self._hook = hook
+
+    def __setitem__(self, key, task) -> None:
+        super().__setitem__(key, task)
+        self._hook(key)
+
+
+async def test_cancelling_the_deploy_caller_right_after_the_start_is_created_rolls_back(
+    workspace, docker, healthy
+):
+    """기동 태스크를 만든 직후 요청자가 끊겨도 되감기가 돈다 — 기록이 STARTING 으로 남아
+    선언을 쥐지 않는다 (#907, 기동 태스크는 첫 await 까지 바로 돈다)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    deploying: asyncio.Task = asyncio.create_task(manager.deploy("wired"))
+    manager._starts = _OnTrack(lambda _: deploying.cancel())  # noqa: SLF001
+
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+
+    assert manager.deployments()[0].status == DeploymentStatus.FAILED
+    assert not manager.in_use("graph", "wired"), "STARTING 기록이 선언을 쥐었다"
+    launcher = manager.launcher
+    assert running(docker) == [] and not launcher.launched
+    assert launcher.ports is not None
+    assert all(port_of(launcher.ports, a) is None for a in ("alpha", "beta")), "포트가 남았다"
+
+
+async def test_a_teardown_right_after_the_start_is_created_ends_stopped(workspace, docker, healthy):
+    """기동 태스크를 만든 직후의 해체도 기동을 끊고 STOPPED 로 끝난다 — deploy 는 RT_010."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    tearing: list[asyncio.Task] = []
+    manager._starts = _OnTrack(  # noqa: SLF001
+        lambda dep: tearing.append(asyncio.ensure_future(manager.teardown(dep)))
+    )
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.deploy("wired")
+    assert excinfo.value.code == ErrorCode.RT_010
+    dep = manager.deployments()[0].deployment_id
+    assert (await tearing[0]).status == DeploymentStatus.STOPPED
+    assert_nothing_left(manager, docker, dep)
