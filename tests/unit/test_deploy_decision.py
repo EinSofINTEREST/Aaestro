@@ -714,3 +714,19 @@ def test_decision_node_reading_a_non_list_does_not_warn():
 
     assert not report.findings
     assert state_warnings(report) == []
+
+
+class _NullableListState(BaseModel):
+    plan: list[str] | None = None
+    band: str | None = None
+
+
+def test_decision_node_reading_a_nullable_list_from_a_schema_ref_warns(monkeypatch):
+    # schema ref 는 aaestro.graphs 안만 import 된다 — 해석 결과를 로컬 모델로 바꾼다
+    monkeypatch.setattr(deploy, "resolve_graph_state", lambda *_, **__: _NullableListState)
+
+    report = validate_node(NEEDS_RESEARCH, decision(), {"band": "decision.band"})
+
+    assert not report.findings
+    [warning] = state_warnings(report)
+    assert warning.details["fields"] == ["plan"]

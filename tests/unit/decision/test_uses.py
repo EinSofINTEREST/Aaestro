@@ -519,5 +519,20 @@ async def test_decide_node_warns_once_when_the_state_is_cut_without_values():
     assert "SECRETPLAN" not in json.dumps(warned, default=str)
 
 
+async def test_decide_node_sends_the_cut_state_and_keeps_short_slots_whole():
+    fake = FakeDecisionModel({"triage.needs_research": ACT}, max_state_chars=200)
+
+    await decide_node(
+        client_of(fake),
+        NODE_Q,
+        task_input={"plan": "SECRETPLAN" * 100, "note": "short"},
+        task_id="t-1",
+    )
+
+    sent = fake.asked[0][1]
+    assert len(sent) <= 200
+    assert json.loads(sent)["note"] == "short"
+
+
 async def test_decide_node_is_silent_when_the_state_fits():
     assert await node_logs(16000) == []
