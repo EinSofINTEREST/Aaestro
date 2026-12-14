@@ -51,7 +51,7 @@ from aaestro.core.identifiers import identifier_problem
 from aaestro.core.tools import is_mcp_tool
 from aaestro.http_auth import AdmitBeforeRouting, admit_first, require_token
 from aaestro.http_errors import (
-    QuietClientDisconnect,
+    ErrorBoundary,
     request_validation_error,
     status_for,
     unroutable_problem,
@@ -878,8 +878,14 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
         # 라우트별 검사(guarded)와 같은 검사다: 라우터에서 빠진 라우트도 이 층이 막는다
         open_health = frozenset({("GET", HEALTH_PATH)})
         app.add_middleware(AdmitBeforeRouting, admit=check, open_routes=open_health)
-    # 호출자가 먼저 끊은 요청 (스트림 도중 포함) 이 uvicorn 의 ERROR 로 남지 않게 (#874)
-    app.add_middleware(QuietClientDisconnect)
+    # 처리하지 못한 예외의 최상위 경계 — 마지막에 붙여 인증 층까지 감싼다. 호출자가 먼저 끊은
+    # 요청은 조용히, 응답 시작 전 예외는 INTERNAL_001 이고 다시 올리지 않는다 (#874 · #980)
+    app.add_middleware(
+        ErrorBoundary,
+        event="unhandled exception in agentd control api",
+        message="unhandled error in control api",
+        agent=runtime.agent,
+    )
 
     @app.exception_handler(RequestValidationError)
     async def _bad_body(_request: Request, err: RequestValidationError) -> JSONResponse:
@@ -909,29 +915,6 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
     async def _structured(_request: Request, err: AaestroError) -> JSONResponse:
         """구조화 에러는 payload 그대로 돌려준다 — 매핑은 공용 규칙을 따른다 (#234)."""
         return _error_response(err, status_for(err))
-
-    @app.exception_handler(Exception)
-    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
-        """예상 못한 예외를 INTERNAL 로 변환한다 — 데몬을 죽이지 않는다."""
-        # 호출자가 먼저 끊은 것은 QuietClientDisconnect 가 여기 오기 전에 끝낸다
-        # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만, 예외 문자열도 싣지 않는다
-        log.error(
-            "unhandled exception in agentd control api",
-            agent=runtime.agent,
-            error_code=str(ErrorCode.INTERNAL_001),
-            cause=type(err).__name__,
-            path=getattr(request.scope.get("route"), "path", None),
-        )
-        return _error_response(
-            AaestroError(
-                category=ErrorCategory.INTERNAL,
-                code=ErrorCode.INTERNAL_001,
-                message="unhandled error in control api",
-                agent=runtime.agent,
-                details={"cause": type(err).__name__},
-            ),
-            status.HTTP_500_INTERNAL_SERVER_ERROR,
-        )
 
     # 무인증은 이 라우트 하나뿐이다 — 검사하는 라우터 밖(앱)에 둔 것이 의도다
     @app.get(HEALTH_PATH, response_model=HealthStatus)

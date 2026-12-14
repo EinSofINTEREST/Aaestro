@@ -986,3 +986,21 @@ async def test_a_broken_mcp_stream_still_closes_the_upstream_response(tmp_path, 
         await asyncio.wait_for(call_through_break(client, post), 5)
 
     assert stream.closed, "upstream 응답이 닫히지 않았다"
+
+
+async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(tmp_path):
+    """#980 — 도중에 끊긴 upstream 은 어느 서버인지 남는다. 내부 오류 (ERROR) 가 아니다."""
+    stream = TrackedStream(fail=True)
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    )
+    target = termination(tmp_path, Identities(), Server(), http=http)
+    with structlog.testing.capture_logs() as logs, pytest.raises(httpx.ReadError):
+        async with client_for(target) as client:
+            await post(client)
+
+    assert [e for e in logs if e["log_level"] == "error"] == []
+    (interrupted,) = [e for e in logs if e["event"] == "upstream stream interrupted"]
+    assert interrupted["mcp_server"] == "corp"
+    assert interrupted["agent"] == "researcher"
+    assert TOKEN not in str(logs)

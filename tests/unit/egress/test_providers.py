@@ -895,6 +895,26 @@ async def test_a_broken_stream_still_closes_the_upstream_response(path):
     assert stream.closed, "upstream 응답이 닫히지 않았다"
 
 
+async def test_an_upstream_that_breaks_mid_stream_is_logged_as_that_upstream_not_internal():
+    """#980 — 200 의 일부를 보낸 뒤 upstream 이 끊기면 프록시 내부 오류 (ERROR INTERNAL_001) 가
+    아니라 어느 provider 인지 남는다. 예외는 다시 올라간다 — 연결은 서버가 끊는다."""
+    stream = TrackedStream(fail=True)
+    with capture_logs() as logs, pytest.raises(httpx.ReadError):
+        async with streaming_app(stream) as client:
+            await call(client)
+
+    assert [e for e in logs if e["log_level"] == "error"] == []
+    (interrupted,) = [e for e in logs if e["event"] == "upstream stream interrupted"]
+    assert interrupted["log_level"] == "warning"
+    assert interrupted["cause"] == "ReadError"
+    assert interrupted["target"] == "anthropic"
+    assert interrupted["resource"] == "model"
+    assert KEY not in str(logs)
+    (aborted,) = [e for e in logs if e["event"] == "response aborted after it started"]
+    assert aborted["log_level"] == "warning"
+    assert stream.closed
+
+
 async def _gone_call(app, *, body_first: bool) -> None:
     """호출자가 끊은 요청을 ASGI 로 — ``body_first`` 면 본문을 받은 뒤 응답 시작에서 끊긴다."""
     scope = {
@@ -985,7 +1005,8 @@ async def _call_with_registry_error(err: Exception):
             )
         },
     )
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    # 앱이 예외를 다시 올리면 여기서 터진다 — 서버 (uvicorn) 가 traceback 을 남기는 경로다 (#980)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
     with capture_logs() as logs:
         async with httpx.AsyncClient(transport=transport, base_url="http://egress") as http:
             response = await http.post(
@@ -994,7 +1015,7 @@ async def _call_with_registry_error(err: Exception):
     return response, [line for line in logs if line["log_level"] == "error"]
 
 
-async def test_an_uncaught_exception_becomes_internal_001_without_its_text():
+async def test_an_uncaught_exception_becomes_internal_001_without_its_text(caplog):
     """#866 — 형식 없는 500 이 아니라 typed 본문, 프록시 거절 헤더 없음, 예외 문자열 없음."""
     response, errors = await _call_with_registry_error(RuntimeError("secret-value"))
 
@@ -1009,3 +1030,5 @@ async def test_an_uncaught_exception_becomes_internal_001_without_its_text():
     assert errors[0]["path"] == "/{provider}/{path:path}"  # 받은 경로가 아니라 라우트 템플릿
     assert "exc_info" not in errors[0]
     assert "secret-value" not in str(errors[0])
+    assert "secret-value" not in caplog.text
+    assert "Traceback" not in caplog.text

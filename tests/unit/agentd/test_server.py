@@ -222,7 +222,8 @@ async def _errors_from_raising_route(err: Exception, called: str, template: str)
         raise err
 
     app.add_api_route(template, boom)
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    # 앱이 예외를 다시 올리면 여기서 터진다 — 서버 (uvicorn) 가 traceback 을 남기는 경로다 (#980)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
     with capture_logs() as logs:
         async with httpx.AsyncClient(
             transport=transport, base_url="http://agent", headers=AUTH
@@ -231,7 +232,7 @@ async def _errors_from_raising_route(err: Exception, called: str, template: str)
     return [line for line in logs if line["log_level"] == "error"]
 
 
-async def test_uncaught_exception_logs_internal_001_with_the_route_template():
+async def test_uncaught_exception_logs_internal_001_with_the_route_template(caplog):
     errors = await _errors_from_raising_route(
         RuntimeError("secret-value"), "/v1/boom/caller-value", "/v1/boom/{item}"
     )
@@ -243,6 +244,8 @@ async def test_uncaught_exception_logs_internal_001_with_the_route_template():
     assert errors[0]["agent"] == "researcher"
     assert "exc_info" not in errors[0]
     assert "secret-value" not in str(errors[0])
+    assert "secret-value" not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 def test_structured_error_keeps_its_payload():
@@ -2446,8 +2449,8 @@ async def test_the_runtime_hands_the_executor_the_unit_start_before_the_slot_wai
 async def test_a_body_cut_off_by_the_caller_ends_in_the_body_cap_layers_400():
     """#874 — 본문 중 끊김은 본문 상한 층 (read_capped) 이 400 으로 끝내 서버까지 안 올라간다.
 
-    QuietClientDisconnect 의 테스트가 아니다 — 그 층을 빼도 통과한다. 층을 지키는 것은 스트림 도중
-    끊김 테스트들이다.
+    ErrorBoundary 의 끊김 처리 테스트가 아니다 — 그 분기를 빼도 통과한다. 끊김 처리를 지키는 것은
+    스트림 도중 끊김 테스트들이다.
     """
     app = create_app(AgentRuntime(agent="researcher", executor=FakeExecutor()), token=TOKEN)
     scope = {

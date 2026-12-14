@@ -8,6 +8,7 @@ control plane 은 저장소 실패를 400 으로 내려 **서버 장애를 클�
 
 from __future__ import annotations
 
+import json
 from http import HTTPStatus
 
 import pytest
@@ -178,3 +179,197 @@ def test_another_400_is_left_alone():
 def test_other_statuses_are_left_to_the_default_handling(status_code):
     """404 도 여기 든다 — 코드 없는 404 가 "그 표면이 없다" 는 약속이다 (UI · CLI · runtime)."""
     assert unroutable_problem(StarletteHTTPException(status_code)) is None
+
+
+# --- ErrorBoundary (#980) ---------------------------------------------------
+
+SECRET = "secret-value-980"
+
+
+def _scope(path: str = "/boom") -> dict:
+    return {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.3"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"t")],
+        "client": ("127.0.0.1", 1),
+        "server": ("t", 80),
+    }
+
+
+def _app(error: BaseException, *, started: bool = False, **kwargs):
+    """`/boom/{item}` 가 `error` 를 던지는 앱 — `started` 면 응답 머리를 보낸 뒤에 던진다."""
+    from fastapi import FastAPI
+    from fastapi.responses import StreamingResponse
+
+    from aaestro.http_errors import ErrorBoundary
+
+    app = FastAPI()
+    app.add_middleware(ErrorBoundary, event="unhandled exception in test", message="m", **kwargs)
+
+    async def body():
+        yield b"partial"
+        raise error
+
+    @app.get("/boom/{item}")
+    async def boom(item: str):
+        if started:
+            return StreamingResponse(body())
+        raise error
+
+    return app
+
+
+async def _call(app, path: str = "/boom/caller-value") -> list[dict]:
+    """ASGI 로 직접 부른다 — 앱이 예외를 올리면 여기서 터진다. 보낸 메시지를 돌려준다."""
+    sent: list[dict] = []
+    done = False
+
+    async def receive():
+        nonlocal done
+        if done:  # 스트림의 끊김 감시가 기다리는 자리 — 응답이 끝나면 취소된다
+            import anyio
+
+            await anyio.sleep_forever()
+        done = True
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    await app(_scope(path), receive, send)
+    return sent
+
+
+async def test_boundary_answers_typed_500_before_the_response_starts_and_does_not_reraise(caplog):
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        sent = await _call(_app(RuntimeError(SECRET), agent="planner"))  # 올라오면 여기서 터진다
+
+    assert sent[0]["status"] == 500
+    body = json.loads(sent[1]["body"])
+    assert body["code"] == "INTERNAL_001"
+    assert body["agent"] == "planner"
+    assert body["details"] == {"cause": "RuntimeError"}
+    (line,) = logs
+    assert line["event"] == "unhandled exception in test"
+    assert line["log_level"] == "error"
+    assert line["path"] == "/boom/{item}"  # 받은 경로가 아니라 라우트 템플릿
+    assert line["agent"] == "planner"
+    assert "exc_info" not in line
+    for seen in (str(logs), str(sent), caplog.text):
+        assert SECRET not in seen
+        assert "caller-value" not in seen
+    assert "Traceback" not in caplog.text
+
+
+async def test_boundary_renders_with_the_app_error_shape():
+    from fastapi.responses import JSONResponse
+
+    def render(problem: AaestroError) -> JSONResponse:
+        return JSONResponse(status_code=500, content={"error": problem.payload().model_dump()})
+
+    sent = await _call(_app(RuntimeError(SECRET), render=render))
+
+    assert json.loads(sent[1]["body"])["error"]["code"] == "INTERNAL_001"
+
+
+async def test_boundary_reraises_after_the_response_started_with_a_warning_not_internal_001():
+    """500 을 보낼 수 없다 — 다시 올리되 (서버가 연결을 끊는다) 내부 오류로 기록하지 않는다."""
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs, pytest.raises(RuntimeError):
+        await _call(_app(RuntimeError(SECRET), started=True))
+
+    (line,) = logs
+    assert line["event"] == "response aborted after it started"
+    assert line["log_level"] == "warning"
+    assert line["cause"] == "RuntimeError"
+    assert line["path"] == "/boom/{item}"
+    assert "error_code" not in line
+    assert SECRET not in str(logs)
+
+
+async def test_boundary_names_the_original_type_of_a_handled_exception_after_the_start():
+    """핸들러가 있는 예외가 스트림 도중 나면 Starlette 가 RuntimeError 로 감싼다."""
+    from structlog.testing import capture_logs
+
+    handled = AaestroError(category=ErrorCategory.INTERNAL, code="X", message=SECRET)
+    app = _app(handled, started=True)
+
+    @app.exception_handler(AaestroError)
+    async def _handled(_request, _err):  # pragma: no cover - 응답 시작 뒤라 불리지 않는다
+        return None
+
+    with capture_logs() as logs, pytest.raises(RuntimeError):
+        await _call(app)
+
+    (line,) = logs
+    assert line["cause"] == "AaestroError"
+    assert SECRET not in str(logs)
+
+
+@pytest.mark.parametrize("started", [False, True])
+async def test_boundary_ends_a_client_disconnect_quietly(started):
+    from starlette.requests import ClientDisconnect
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs:
+        await _call(_app(ClientDisconnect(), started=started))
+
+    assert logs == []
+
+
+async def test_boundary_leaves_non_http_scopes_alone():
+    from aaestro.http_errors import ErrorBoundary
+
+    async def lifespan(_scope, _receive, _send):
+        raise RuntimeError("startup failed")
+
+    boundary = ErrorBoundary(lifespan, event="e", message="m")
+
+    with pytest.raises(RuntimeError):
+        await boundary({"type": "lifespan"}, None, None)
+
+
+def test_a_real_uvicorn_server_logs_no_traceback_for_an_unhandled_exception(caplog):
+    """운영 listener 와 같이 log_config=None — uvicorn 이 남기는 stdlib 줄을 실제로 본다."""
+    import logging
+    import threading
+    import time
+
+    import httpx
+    import uvicorn
+
+    config = uvicorn.Config(
+        _app(RuntimeError(SECRET)), host="127.0.0.1", port=0, log_config=None, lifespan="off"
+    )
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    with caplog.at_level(logging.DEBUG):
+        thread.start()
+        try:
+            deadline = time.monotonic() + 10
+            while not server.started and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert server.started
+            port = server.servers[0].sockets[0].getsockname()[1]
+            # 환경의 HTTP_PROXY 를 타지 않게 — loopback 서버로 곧장 간다
+            with httpx.Client(trust_env=False) as client:
+                response = client.get(f"http://127.0.0.1:{port}/boom/caller-value")
+        finally:
+            server.should_exit = True
+            thread.join(timeout=10)
+
+    assert response.status_code == 500
+    assert response.json()["code"] == "INTERNAL_001"
+    assert "Exception in ASGI application" not in caplog.text
+    assert "Traceback" not in caplog.text
+    assert SECRET not in caplog.text

@@ -136,6 +136,20 @@ Status codes follow one rule — **who can fix it**:
 | `500` | the server has to fix it | `RT_001`, `GRAPH_002`, `STOR_003`, `INTERNAL_001` (an uncaught exception — `details.cause` is the exception type only) |
 | `503` | not now, but worth retrying | anything with `retryable: true` |
 
+Every HTTP listener (control plane, Memory Service, agentd Control API and A2A port, egress
+provider port) ends an unhandled exception at one boundary (`http_errors.ErrorBoundary`). Before
+the response has started, it answers the typed `500` `INTERNAL_001` and logs one ERROR line (the
+route template and the exception type, never the exception text) — the server log gets no
+traceback. After the response has started (a stream cut part-way, for example an upstream that
+drops a model stream), no `500` can be sent: the boundary logs the WARN `response aborted after it
+started` and re-raises it, so the server closes the connection — and the server (uvicorn) then logs
+its own ERROR `Exception in ASGI application` with a traceback that carries the exception message.
+That traceback is kept on purpose, for diagnosis; what keeps received values out of it is the
+existing rule that exception messages never carry them. An egress 2xx stream cut by its upstream
+therefore leaves, for one request, two WARN lines (`upstream stream interrupted`, naming the
+upstream it was reading from, and `response aborted after it started`) plus that ERROR. A caller
+that hangs up first is not logged.
+
 A JSON request body that repeats an object key (at any depth) is `400` `VAL_002`, with the
 `key` in `details` — never the value. A body over 1 MiB (the
 materials upload has its own cap that holds worst-case JSON escaping — see the materials route below) is `413`

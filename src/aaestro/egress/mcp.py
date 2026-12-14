@@ -199,13 +199,21 @@ class UpstreamStream(StreamingResponse):
     ``background`` 는 읽기 · 전송 중 예외 (클라이언트 끊김 포함) 에는 돌지 않아 연결이 샌다.
     """
 
-    def __init__(self, answer: httpx.Response, *, headers: Mapping[str, str]) -> None:
+    def __init__(
+        self, answer: httpx.Response, *, headers: Mapping[str, str], upstream: Mapping[str, str]
+    ) -> None:
         super().__init__(answer.aiter_raw(), status_code=answer.status_code, headers=headers)
         self._answer = answer
+        self._upstream = upstream
 
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         try:
             await super().__call__(scope, receive, send)
+        except httpx.TransportError as err:
+            # 2xx 응답 도중 upstream 이 끊겼다 — 프록시 결함이 아니므로 어느 upstream 인지
+            # 남기고 다시 올린다 (연결은 서버가 끊는다, #980). 값 · URL 은 싣지 않는다
+            log.warning("upstream stream interrupted", cause=type(err).__name__, **self._upstream)
+            raise
         finally:
             await self._answer.aclose()  # 이미 닫혔으면 아무것도 하지 않는다
 
@@ -423,7 +431,16 @@ class McpTermination:
                 content=returned,
                 headers={k: v for k, v in headers.items() if k.lower() not in _BODY_HEADERS},
             )
-        return UpstreamStream(answer, headers=headers)
+        return UpstreamStream(
+            answer,
+            headers=headers,
+            upstream={
+                "agent": agent,
+                "mcp_server": server,
+                "resource": ResourceKind.MCP_TOOL.value,
+                "target": server,
+            },
+        )
 
     async def _address(self, parts: Any, target: str) -> str | None:
         """연결할 주소 — 확인한 주소로 붙어 판정과 연결 사이에 이름이 바뀌지 못하게 한다."""

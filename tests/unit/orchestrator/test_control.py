@@ -401,10 +401,11 @@ class ExplodingStore(BrokenStore):
         return RuntimeError("secret value")
 
 
-async def test_an_uncaught_exception_becomes_internal_001_without_its_text():
+async def test_an_uncaught_exception_becomes_internal_001_without_its_text(caplog):
     """#831 — 라우트가 던진 날 예외가 기본 500 본문이나 예외 문자열로 새지 않는다."""
     app = create_app(ExplodingStore())
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    # 앱이 예외를 다시 올리면 여기서 터진다 — 서버 (uvicorn) 가 traceback 을 남기는 경로다 (#980)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
     with capture_logs() as logs:
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as api:
             response = await api.get("/v1/runs")
@@ -420,6 +421,8 @@ async def test_an_uncaught_exception_becomes_internal_001_without_its_text():
     assert entry["cause"] == "RuntimeError"
     assert entry["path"] == "/v1/runs"
     assert "secret value" not in str(logs)
+    assert "secret value" not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 class DisconnectingStore(BrokenStore):
@@ -467,7 +470,8 @@ async def test_a_client_disconnect_ends_quietly_without_reaching_the_server():
 async def test_the_uncaught_log_names_the_route_template_not_the_caller_value():
     """#831 — 경로에는 호출자 값이 들어가므로 로그에는 라우트 템플릿만 남는다."""
     app = create_app(ExplodingStore())
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    # 앱이 예외를 다시 올리면 여기서 터진다 — 서버 (uvicorn) 가 traceback 을 남기는 경로다 (#980)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
     with capture_logs() as logs:
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as api:
             response = await api.post("/v1/runs/caller-chosen-id/drain")
