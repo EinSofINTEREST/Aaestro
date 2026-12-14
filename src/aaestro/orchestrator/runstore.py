@@ -70,6 +70,7 @@ CREATE TABLE IF NOT EXISTS inherited_spaces (
 
 _DECISIONS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS run_decisions (
+    seq            INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id         TEXT NOT NULL,
     gate_id        TEXT NOT NULL,
     node_id        TEXT NOT NULL,
@@ -80,12 +81,13 @@ CREATE TABLE IF NOT EXISTS run_decisions (
     decided_by     TEXT NOT NULL,
     reason         TEXT NOT NULL,
     patched_fields TEXT NOT NULL,
-    decided_at     REAL NOT NULL,
-    PRIMARY KEY (run_id, gate_id)
+    decided_at     REAL NOT NULL
 )
 """
 """승인 게이트의 결정 이력 (#1000) — 행은 ``decide`` 가 run 갱신과 한 트랜잭션에서만 남기고
-바뀌지 않는다. 키가 (run, 게이트) 라 한 게이트에 두 결정이 남지 않는다."""
+바뀌지 않는다. 한 대기에 결정이 하나뿐인 것은 run 갱신의 조건이 지킨다 — 게이트 id 는 다시 쓰일
+수 있어 (재개 · 다음 iteration) 키가 아니다. 순서는 삽입 순서 (``seq``) 다."""
+_DECISIONS_INDEX = "CREATE INDEX IF NOT EXISTS run_decisions_run ON run_decisions (run_id)"
 
 _INHERITED_INDEX = (
     "CREATE INDEX IF NOT EXISTS inherited_spaces_by_space ON inherited_spaces (space_id)"
@@ -466,7 +468,10 @@ class InMemoryRunStore:
         """기록을 남긴다 — drain 요청은 보존한다."""
         existing = self._records.get(record.run_id)
         if existing is not None and (
-            existing.owner not in ("", record.owner) or existing.mode != record.mode
+            existing.owner not in ("", record.owner)
+            or existing.mode != record.mode
+            # 결정 대기에서 나가는 길은 decide 뿐이다
+            or existing.status == WAITING_HUMAN
         ):
             return False
         owner, lease_until = record.owner, record.lease_until
@@ -559,7 +564,8 @@ class InMemoryRunStore:
     def renew(self, run_id: str, owner: str, lease_until: float) -> bool:
         """임대를 미룬다 — 소유자일 때만."""
         existing = self._records.get(run_id)
-        if existing is None or existing.owner != owner:
+        # 결정 대기는 임대를 쥐지 않는다 — 옛 소유자의 갱신이 임대를 되살리지 않게
+        if existing is None or existing.owner != owner or existing.status == WAITING_HUMAN:
             return False
         self._records[run_id] = RunRecord(**{**existing.__dict__, "lease_until": lease_until})
         return True
@@ -610,7 +616,8 @@ class InMemoryRunStore:
             **{
                 **existing.__dict__,
                 "status": "running" if resumed else "stopped",
-                "owner": owner if resumed else existing.owner,
+                # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 되살리지 않게
+                "owner": owner,
                 "lease_until": lease_until if resumed else 0.0,
                 "gate": None,
                 "transitions": existing.transitions + 1,
@@ -691,6 +698,7 @@ class SqliteRunStore:
             self._conn.execute(_INHERITED_SCHEMA)
             self._conn.execute(_INHERITED_INDEX)
             self._conn.execute(_DECISIONS_SCHEMA)
+            self._conn.execute(_DECISIONS_INDEX)
             self._has_inherited = self._has_decisions = True
         except sqlite3.Error as err:
             # 반쯤 초기화된 연결을 남기지 않는다
@@ -753,8 +761,10 @@ class SqliteRunStore:
                 -- mode 가 다른 갱신은 다른 run 이다 — 같은 id 를 먼저 쓴 mission 을 덮지 않는다
                 WHERE (runs.owner = '' OR runs.owner = excluded.owner)
                     AND runs.mode = excluded.mode
+                    -- 결정 대기에서 나가는 길은 decide 뿐이다 (#1000)
+                    AND runs.status <> ?
                 """,
-                    _row(record),
+                    (*_row(record), WAITING_HUMAN),
                 )
         except sqlite3.Error as err:
             raise _storage_error(
@@ -884,8 +894,10 @@ class SqliteRunStore:
         try:
             with self._lock:
                 cursor = self._conn.execute(
-                    "UPDATE runs SET lease_until = ? WHERE run_id = ? AND owner = ?",
-                    (lease_until, run_id, owner),
+                    # 결정 대기는 임대를 쥐지 않는다 — 옛 소유자의 갱신이 임대를 되살리지 않게
+                    "UPDATE runs SET lease_until = ?"
+                    " WHERE run_id = ? AND owner = ? AND status <> ?",
+                    (lease_until, run_id, owner, WAITING_HUMAN),
                 )
         except sqlite3.Error as err:
             raise _storage_error("run lease could not be renewed", err, run_id=run_id) from err
@@ -950,15 +962,14 @@ class SqliteRunStore:
                     ).fetchone()
                     cursor = self._conn.execute(
                         """
-                    UPDATE runs SET status = ?,
-                                    owner = CASE WHEN ? THEN ? ELSE owner END,
-                                    lease_until = ?, pending_gate = '', pending = '{}',
+                    UPDATE runs SET status = ?, owner = ?, lease_until = ?,
+                                    pending_gate = '', pending = '{}',
                                     transitions = transitions + 1, updated_at = ?
                     WHERE run_id = ? AND status = ? AND pending_gate = ?
                     """,
                         (
                             "running" if resumed else "stopped",
-                            resumed,
+                            # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 못 살리게
                             owner,
                             lease_until if resumed else 0.0,
                             _now(),
@@ -971,7 +982,12 @@ class SqliteRunStore:
                     if decided:
                         gate = _gate(row["pending_gate"], row["pending"])
                         self._conn.execute(
-                            "INSERT INTO run_decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            """
+                        INSERT INTO run_decisions (run_id, gate_id, node_id, gate, iteration,
+                                                   requested_at, verdict, decided_by, reason,
+                                                   patched_fields, decided_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
                             (
                                 run_id,
                                 gate.gate_id,
@@ -1004,7 +1020,7 @@ class SqliteRunStore:
         try:
             with self._lock:
                 rows = self._conn.execute(
-                    "SELECT * FROM run_decisions WHERE run_id = ? ORDER BY decided_at, rowid",
+                    "SELECT * FROM run_decisions WHERE run_id = ? ORDER BY seq",
                     (run_id,),
                 ).fetchall()
             return tuple(_decision(row) for row in rows)

@@ -8,6 +8,7 @@ run 저장소의 ``park`` · ``decide`` · ``decisions`` 계약. 대기 상태�
 from __future__ import annotations
 
 import sqlite3
+import threading
 
 import pytest
 from prometheus_client import CollectorRegistry
@@ -145,7 +146,12 @@ def test_a_refusal_stops_the_run_without_a_lease(store, kind):
     assert store.decide("run-1", "g1", verdict(kind), owner="proc-b", lease_until=LATER)
 
     record = store.get("run-1")
-    assert (record.status, record.lease_until, record.gate) == ("stopped", 0.0, None)
+    assert (record.status, record.owner, record.lease_until, record.gate) == (
+        "stopped",
+        "proc-b",
+        0.0,
+        None,
+    )
 
 
 def test_a_decision_leaves_one_history_line(store):
@@ -215,21 +221,45 @@ def test_a_late_decision_does_not_land_on_the_next_gate(store):
     assert [e.gate.gate_id for e in store.decisions("run-1")] == ["g1"]
 
 
-def test_two_processes_deciding_one_gate_leave_one_winner(tmp_path):
+RACE_ROUNDS = 20
+
+
+def test_two_processes_deciding_one_gate_at_once_leave_one_winner(tmp_path):
+    """같은 파일을 연 두 인스턴스가 스레드 둘에서 동시에 결정한다 — 매 회 하나만 이긴다."""
     path = tmp_path / "runs.db"
     a, b = SqliteRunStore(path=path), SqliteRunStore(path=path)
     try:
-        running(a)
-        a.park("run-1", OWNER, gate())
+        for round_ in range(RACE_ROUNDS):
+            run_id = f"run-{round_}"
+            running(a, run_id)
+            assert a.park(run_id, OWNER, gate())
+            barrier = threading.Barrier(2)
+            results: dict[str, object] = {}
 
-        results = [
-            a.decide("run-1", "g1", verdict("approve"), owner="proc-a2", lease_until=LATER),
-            b.decide("run-1", "g1", verdict("reject"), owner="proc-b", lease_until=LATER),
-        ]
+            def decide(name, store, kind, run_id=run_id, barrier=barrier, results=results):
+                barrier.wait()
+                try:
+                    results[name] = store.decide(
+                        run_id, "g1", verdict(kind), owner=name, lease_until=LATER
+                    )
+                except Exception as err:  # noqa: BLE001 — 관찰한 예외를 단언에 싣는다
+                    results[name] = err
 
-        assert results == [True, False]
-        assert b.get("run-1").status == "running"
-        assert [e.decision.verdict for e in b.decisions("run-1")] == ["approve"]
+            threads = [
+                threading.Thread(target=decide, args=("proc-a2", a, "approve")),
+                threading.Thread(target=decide, args=("proc-b", b, "reject")),
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+
+            assert sorted(results.values(), key=str) == [False, True], results
+            [entry] = b.decisions(run_id)
+            winner = next(name for name, won in results.items() if won is True)
+            record = b.get(run_id)
+            assert record.owner == winner
+            assert entry.decision.verdict == ("approve" if winner == "proc-a2" else "reject")
     finally:
         a.close()
         b.close()
@@ -285,6 +315,83 @@ def test_an_update_does_not_erase_the_gate(store):
     )
 
     assert store.get("run-1").gate == gate()
+
+
+def test_an_old_owner_update_does_not_take_a_run_out_of_waiting(store):
+    running(store)
+    store.park("run-1", OWNER, gate())
+    before = store.get("run-1")
+
+    written = store.upsert(
+        RunRecord(run_id="run-1", graph="g", mode="mission", status="running", owner=OWNER)
+    )
+
+    assert written is False
+    assert store.get("run-1") == before
+    assert store.decide("run-1", "g1", verdict(), owner="proc-b", lease_until=LATER)
+
+
+@pytest.mark.parametrize("kind", ["reject", "timeout", "drained"])
+def test_an_old_owner_update_does_not_revive_a_refused_run(store, kind):
+    running(store)
+    store.park("run-1", OWNER, gate())
+    store.decide("run-1", "g1", verdict(kind), owner="proc-b", lease_until=LATER)
+
+    written = store.upsert(
+        RunRecord(run_id="run-1", graph="g", mode="mission", status="running", owner=OWNER)
+    )
+
+    assert written is False
+    assert store.get("run-1").status == "stopped"
+
+
+def test_a_waiting_run_gets_no_lease_back(store):
+    running(store)
+    store.park("run-1", OWNER, gate())
+
+    assert store.renew("run-1", OWNER, LATER) is False
+    store.release("run-1", OWNER, 0.0)
+
+    record = store.get("run-1")
+    assert (record.status, record.lease_until, record.gate) == ("waiting_human", 0.0, gate())
+
+
+def test_a_finished_run_still_renews_for_its_owner(store):
+    """renew 는 대기 중만 막는다 — 끝난 기록의 반납 (InMemory release) 이 renew 를 쓴다."""
+    store.create(
+        RunRecord(run_id="done", graph="g", mode="mission", status="completed", owner=OWNER)
+    )
+
+    assert store.renew("done", OWNER, LATER) is True
+
+
+def test_a_drain_request_reaches_a_waiting_run(store):
+    """drain 은 upsert 가 아니라 따로 세운다 — 대기 중에도 남고 대기는 그대로다."""
+    running(store)
+    store.park("run-1", OWNER, gate())
+
+    assert store.request_drain("run-1")
+
+    record = store.get("run-1")
+    assert (record.status, record.drain) == ("waiting_human", True)
+
+
+def test_a_reused_gate_id_leaves_a_line_per_decision_in_order(store):
+    running(store)
+    store.park("run-1", OWNER, gate("g1"))
+    store.decide(
+        "run-1", "g1", verdict("approve", decided_at=900.0), owner=OWNER, lease_until=LATER
+    )
+    store.park("run-1", OWNER, gate("g1", iteration=4))
+    store.decide("run-1", "g1", verdict("edit", decided_at=100.0), owner=OWNER, lease_until=LATER)
+
+    entries = store.decisions("run-1")
+
+    # 순서는 결정 시각이 아니라 남긴 순서다
+    assert [(e.gate.iteration, e.decision.verdict) for e in entries] == [
+        (3, "approve"),
+        (4, "edit"),
+    ]
 
 
 def test_unfinished_statuses_are_the_live_ones_and_waiting():
