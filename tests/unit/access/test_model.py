@@ -23,7 +23,7 @@ def test_the_registry_model_accepts_exactly_what_the_enforcement_points_accept(t
     assert accepted == target_is_valid(target)
 
 
-@pytest.mark.parametrize("target", ["a\x7fb", "a\x85b", "a‮b", "ab", "a͸b"])
+@pytest.mark.parametrize("target", ["a\x7fb", "a\x85b", "a\u202eb", "a\ue000b", "a\u0378b"])
 def test_target_is_valid_refuses_category_c(target):
     assert not target_is_valid(target)
 

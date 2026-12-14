@@ -21,11 +21,11 @@ import asyncio
 import json
 import os
 from collections import OrderedDict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import httpx
 import structlog
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from aaestro.access.client import ACCESS_URL_ENV
 from aaestro.access.model import ACCESS_CREDENTIAL_ENV, Mode, ResourceKind, mode_problem
@@ -38,6 +38,7 @@ from aaestro.core.errors import (
     raise_detached,
 )
 from aaestro.core.events import DoneEvent, ErrorEvent
+from aaestro.core.identifiers import target_is_valid
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator
@@ -53,6 +54,12 @@ REMEMBERED_ANSWERS = 1024
 """재시도에 같은 답을 주려고 기억하는 답의 수 — 넘치면 오래된 것부터 잊는다 (상주 프로세스)."""
 
 
+def _check_target(value: str) -> str:
+    if not target_is_valid(value):
+        raise ValueError("invalid target")  # 값은 싣지 않는다
+    return value
+
+
 class ExpansionRequest(BaseModel):
     """What a worker may ask for — for itself only.
 
@@ -62,7 +69,7 @@ class ExpansionRequest(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     kind: ResourceKind
-    target: str = Field(min_length=1, max_length=512, pattern=r"^[^\s\x00-\x1f]+$")
+    target: Annotated[str, AfterValidator(_check_target)]
     mode: Mode | None = None
     ttl_s: float = Field(gt=0)
     reason: str = Field(min_length=1, max_length=1000)

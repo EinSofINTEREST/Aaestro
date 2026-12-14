@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import unicodedata
 from enum import StrEnum
 from typing import Final
 
@@ -65,4 +66,24 @@ def identifier_problem(
     return None
 
 
-__all__ = ["MAX_IDENTIFIER_CHARS", "IdentifierProblem", "identifier_problem"]
+MAX_TARGET_CHARS = 512
+"""판정 대상 (target) 의 형식 — 1..``MAX_TARGET_CHARS`` 자, 유니코드 공백과 범주 C* 문자 (C0 · DEL ·
+C1 · bidi 등 서식 · surrogate · 사설 영역 · 미할당) 없음 (#869: 로그 위조 방지).
+레지스트리 요청 모델과 강제 지점이 같은 정의를 쓴다 — 호출자가 고른 host · 도구 이름이
+레지스트리 400 을 만들지 못하게 (#790)."""
+
+
+def target_is_valid(target: str) -> bool:
+    """레지스트리 요청 모델의 ``target`` 과 같은 판정 — 강제 지점이 묻기 전에 거른다 (#790)."""
+    return 0 < len(target) <= MAX_TARGET_CHARS and not any(
+        c.isspace() or unicodedata.category(c)[0] == "C" for c in target
+    )
+
+
+__all__ = [
+    "MAX_IDENTIFIER_CHARS",
+    "MAX_TARGET_CHARS",
+    "IdentifierProblem",
+    "identifier_problem",
+    "target_is_valid",
+]
