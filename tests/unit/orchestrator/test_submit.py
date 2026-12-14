@@ -763,3 +763,24 @@ async def test_parallel_same_key_service_iteration_and_resume_fail_with_graph_00
         await submit.resume_service(topology, "svc-same-key", max_iterations=1)
 
     assert_merge_failure(exc_info.value)
+
+
+async def test_parallel_same_key_service_checkpoint_listing_and_fork_fail_with_graph_003():
+    # 회차를 세는 읽기가 남은 쓰기를 다시 적용한다 — STOR_002 (저장소 장애) 로 보이면 안 된다
+    topology = make_service(
+        state=SAME_KEY_STATE,
+        nodes=SAME_KEY_NODES,
+        edges=SAME_KEY_EDGES,
+        service={"idle": {"min_delay_s": 1, "max_delay_s": 2}, "max_failure_streak": 1},
+    )
+    submit = submitter(SecretPlanRuntime(), manager=RunManager(store=InMemoryRunStore()))
+    handle = await submit.start_service(topology, {"query": "q"}, run_id="svc-same-key-list")
+    await submit.services[handle.run_id]
+
+    with pytest.raises(AaestroError) as listed:
+        await submit.checkpoints(topology, "svc-same-key-list", iteration=0)
+    with pytest.raises(AaestroError) as forked:
+        await submit.fork_point(topology, "svc-same-key-list", "any-checkpoint", {}, iteration=0)
+
+    assert_merge_failure(listed.value)
+    assert_merge_failure(forked.value)

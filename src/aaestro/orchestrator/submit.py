@@ -1104,8 +1104,10 @@ async def _run_threads(
     if topology.spec.mode is not GraphMode.SERVICE:
         return [(run_id, None)]
     last = iteration
-    while (await graph.aget_state(_thread_config(iteration_thread(run_id, last)))).values:
-        last += 1
+    # checkpoint_id 없는 읽기는 남은 쓰기를 다시 적용한다 — 병합 실패는 저장소 장애가 아니다 (#845)
+    with merging_state(topology.metadata.name, run_id):
+        while (await graph.aget_state(_thread_config(iteration_thread(run_id, last)))).values:
+            last += 1
     # 과거 iteration 전부를 만들지 않는다 — 회차가 수백만이어도 최근 몇 개만 본다
     oldest = max(last - RECENT_CHECKPOINT_ITERATIONS, 0)
     return [(iteration_thread(run_id, at), at) for at in range(last - 1, oldest - 1, -1)]

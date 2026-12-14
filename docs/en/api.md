@@ -270,7 +270,9 @@ would run in parallel, and the run would fail because shared state (including th
 counter `_iterations`) has no rule for merging two branches. Beside conditional edges, only
 the first would ever be taken as the fallback. Parallel branches are not supported yet.
 A run whose graph got two branches past this check anyway (one validated before the check
-existed) fails with `GRAPH_003` when both write the same state key, and so does its resume.
+existed, or a graph file edited on disk after the run started — resume reads the catalog's
+current graph without checking its version or validating it again) fails with `GRAPH_003` when
+both write the same state key, and so do its resume and its checkpoint listing.
 
 Findings are `200`, not an error status — an invalid draft is a normal answer to "is this
 valid yet?". A body that is not a draft at all is `400` (`VAL_002`).
