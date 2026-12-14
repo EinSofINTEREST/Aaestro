@@ -587,7 +587,7 @@ MANIFEST_MOUNT_PATH = f"{DECLARATION_MOUNT_PATH}/manifest.yaml"
 MODULES_MOUNT_PATH = "/app/modules"
 """agentd 의 기본 `AAESTRO_ROOT` 아래 모듈 자리 — base 이미지 계약."""
 
-MODULE_TYPES = ("skillsets", "promptsets", "memorysets")
+MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "decisionsets")
 
 IMAGE_CODE_PATH = "/app"
 """base 이미지의 WORKDIR — agentd 매니페스트 · 커스텀 에이전트 코드가 이미지에 실리는 자리."""
