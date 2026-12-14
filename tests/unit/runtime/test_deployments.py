@@ -985,6 +985,20 @@ async def test_the_graph_connections_become_a2a_env_in_the_containers(workspace,
     await manager.launcher.stop_all()
 
 
+async def test_decisionsets_root_is_mounted_read_only_when_it_exists(workspace, docker, healthy):
+    """#992 — decisionset 선언 에이전트의 agentd 가 모듈을 찾으려면 루트가 실려야 한다."""
+    wired_workspace(workspace)
+    (workspace / "modules" / "decisionsets").mkdir(parents=True, exist_ok=True)
+    manager = wired_manager(workspace, docker)
+
+    await manager.deploy("wired")
+
+    volumes = next(c for c in docker.created if is_container(c, "alpha"))["volumes"]
+    root = str((workspace / "modules" / "decisionsets").resolve())
+    assert volumes[root] == {"bind": "/app/modules/decisionsets", "mode": "ro"}
+    await manager.launcher.stop_all()
+
+
 async def test_declarations_are_mounted_read_only_into_the_base_image(workspace, docker, healthy):
     """02 Rule 2 — declarative agent 는 이미지를 굽지 않으므로 runtime 이 선언을 싣는다."""
     wired_workspace(workspace)
@@ -3661,6 +3675,8 @@ def with_volume(workspace: Path, mount_path: str) -> None:
         ("/workspace", "tmpfs"),
         ("/app/declaration", "declaration"),
         ("/app/modules/promptsets", "modules"),
+        ("/app/modules/decisionsets", "modules"),
+        ("/app/modules/decisionsets/x", "modules"),
         ("/app", "declaration"),  # 상위 — 가장 먼저 맞는 소유 경로의 종류
         ("/", "declaration"),
         ("/app/modules", "modules"),
