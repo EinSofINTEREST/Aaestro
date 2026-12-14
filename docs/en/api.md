@@ -640,7 +640,7 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
   MCP sidecars, sidecar networks, A2A ports and tokens. The group quota counts each deployment's
   real resources. `409` (`RT_010`) is left for four cases: the same replica launched twice **inside one
   deployment** (`details.replica`), a request that names no deployment when several run the agent
-  (direct requests, resuming an old run record), and a deploy whose start a teardown cancelled
+  (direct requests, resuming an old run record), a deploy whose start a teardown cancelled
   (`details.deployment_id`, see `DELETE` below), and a container name the name table already holds for another key (a hash collision or an adopted former name). A deployment id is created in the deployment store only if it is
   not there yet; on a collision the deploy fails with a retryable `STOR_003` and nothing was started —
   send it again for a new id.

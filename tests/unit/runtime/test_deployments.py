@@ -2254,6 +2254,31 @@ async def test_deploy_refuses_a_colliding_deployment_id(manager, monkeypatch):
     await manager.launcher.stop_all()
 
 
+async def test_deploy_fails_with_rt_010_when_its_container_name_is_taken(
+    manager, monkeypatch, docker
+):
+    """이름 표에 다른 키로 적힌 이름은 상태 충돌이다 — 409, 컨테이너 없음 (#916)."""
+    import uuid
+
+    from aaestro.http_errors import status_for
+
+    monkeypatch.setattr(
+        "aaestro.runtime.deployments.uuid.uuid4",
+        lambda: uuid.UUID("00000000-0000-4000-8000-000000000001"),
+    )
+    taken = hashed_name(NameKind.AGENT, "dep-000000000000", "alpha", "0")
+    manager.store.ensure_name(NameRow(taken, "dep-other", "alpha", NameKind.AGENT, "0"))
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("two")
+
+    assert caught.value.code == ErrorCode.RT_010
+    assert caught.value.retryable is False
+    assert status_for(caught.value) == 409
+    assert [r.status for r in manager.store.list()] == [DeploymentStatus.FAILED]
+    assert running(docker) == []
+
+
 # --- 재시작이 바꾼 컨테이너를 기록이 따라간다 (#243) ----------------------------------
 
 
