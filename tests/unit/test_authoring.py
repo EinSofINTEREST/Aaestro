@@ -546,6 +546,9 @@ class _Interleaved(SqliteMaterialStore):
 
     확인과 쓰기가 갈라져 있으면 확인은 "없음" 을 보고 쓰기는 다른 쪽의 재료를 덮는다 —
     스레드 경합을 기다리지 않고 그 틈을 결정적으로 만든다.
+    같은 선언 트리의 저장은 선언 잠금으로 직렬화되므로 (#849) 이 틈에 끼는 것은 잠금 밖의 쓰기다 —
+    재료 저장소만 함께 쓰는 쪽. 그래서 다른 쪽은 저장소에 직접 쓴다 (같은 스레드에서 Author 를
+    부르면 이미 쥔 잠금을 기다려 멈춘다).
     """
 
     rival: Callable[[], object] | None = None
@@ -558,9 +561,11 @@ class _Interleaved(SqliteMaterialStore):
         return found
 
 
-def _racing_authors(workspace: Path, tmp_path: Path) -> tuple[Author, _Interleaved, Author]:
+def _racing_authors(
+    workspace: Path, tmp_path: Path
+) -> tuple[Author, _Interleaved, SqliteMaterialStore]:
     path = tmp_path / "materials.db"
-    rival = Author(catalog=Catalog.under(workspace), materials=SqliteMaterialStore(path=path))
+    rival = SqliteMaterialStore(path=path)  # 같은 파일의 다른 연결
     store = _Interleaved(path=path)
     return Author(catalog=Catalog.under(workspace), materials=store), store, rival
 
@@ -568,7 +573,9 @@ def _racing_authors(workspace: Path, tmp_path: Path) -> tuple[Author, _Interleav
 def test_a_racing_save_of_different_materials_loses_with_mod_002(workspace, tmp_path):
     """같은 파일의 다른 연결이 사이에 넣으면 진 쪽은 덮지 않고 불변성 위반으로 거절된다."""
     author, store, rival = _racing_authors(workspace, tmp_path)
-    store.rival = lambda: rival.save_materials("alpha", {"src/agent.py": "RIVAL"})
+    store.rival = lambda: rival.create(
+        Materials(agent="alpha", version="0.1.0", files={"src/agent.py": "RIVAL"})
+    )
 
     with pytest.raises(AaestroError) as exc_info:
         author.save_materials("alpha", {"src/agent.py": "MINE"})
@@ -580,7 +587,9 @@ def test_a_racing_save_of_different_materials_loses_with_mod_002(workspace, tmp_
 def test_a_racing_save_of_the_same_materials_succeeds_for_both(workspace, tmp_path):
     """같은 PUT 이 겹친 것은 재시도와 같다 — 둘 다 성공하고 저장된 기록을 받는다."""
     author, store, rival = _racing_authors(workspace, tmp_path)
-    store.rival = lambda: rival.save_materials("alpha", {"src/agent.py": "SAME"})
+    store.rival = lambda: rival.create(
+        Materials(agent="alpha", version="0.1.0", files={"src/agent.py": "SAME"})
+    )
 
     saved = author.save_materials("alpha", {"src/agent.py": "SAME"})
 

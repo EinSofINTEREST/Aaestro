@@ -15,6 +15,7 @@ import contextlib
 import dataclasses
 import functools
 import json
+import math
 import secrets
 import sqlite3
 import threading
@@ -82,6 +83,8 @@ DEFAULT_READY_TIMEOUT_S = 60.0
 DEFAULT_READY_POLL_S = 0.5
 DECLARATION_LOCK_POLL_S = 0.05
 """선언 저장이 쥔 잠금을 다시 묻는 간격 — 저장은 짧다 (#849)."""
+DECLARATION_LOCK_WARN_S = 5.0
+"""잠금을 이만큼 기다리면 WARN 을 한 번 남긴다 — 상한은 두지 않는다 (저장 쪽도 끝없이 기다린다)."""
 PROXY_PROVIDERS_PATH = "/v1/providers"
 """프록시가 실제로 중계하는 provider 목록 — ``egress/providers.py`` ``PROVIDERS_PATH`` 와 같다.
 
@@ -800,7 +803,7 @@ class DeploymentManager:
         return any(name in _agents_declared(r) for r in live)
 
     @contextlib.asynccontextmanager
-    async def _declarations_held(self) -> AsyncIterator[None]:
+    async def _declarations_held(self, graph: str) -> AsyncIterator[None]:
         """선언 저장 (`Author`) 과 같은 잠금 — 블록 안에서는 await 하지 않는다 (#849).
 
         기다리는 잠금을 스레드에서 잡지 않는다: 잡힌 뒤 이 코루틴이 다시 돌기 전에 같은 루프의
@@ -808,11 +811,20 @@ class DeploymentManager:
         shortcut: 짧은 간격의 폴링이라 저장이 끊임없이 이어지면 배포가 늦어진다 — 저장 라우트가
         루프 밖 (``to_thread``, #848) 으로 옮겨지면 스레드에서 기다리는 잠금으로 바꿀 수 있다.
         """
+        polls = 0
         while True:
             with self.author.declarations_locked() as held:
                 if held:
                     yield
                     return
+            # 시계가 아니라 다시 묻은 횟수로 센다 — 주입된 sleep 이 실제로 기다리지 않아도 같다
+            polls += 1
+            if polls == math.ceil(DECLARATION_LOCK_WARN_S / DECLARATION_LOCK_POLL_S):
+                log.warning(
+                    "deploy waiting for the declaration store lock",
+                    graph=graph,
+                    waited_ms=round(polls * DECLARATION_LOCK_POLL_S * 1000),
+                )
             await self.sleep(DECLARATION_LOCK_POLL_S)
 
     # --- 배포 --------------------------------------------------------------
@@ -840,7 +852,7 @@ class DeploymentManager:
         # 선언 읽기부터 기록까지 선언 저장과 같은 잠금 안에서 — 검증한 선언과 마운트되는 선언이
         # 같고, 기록이 생긴 뒤의 저장은 `in_use` 가 막는다 (#849). 이 구간에는 await 가 없다 —
         # 같은 이벤트 루프의 동기 저장이 잠금을 기다리며 루프를 세우지 않게 (#644)
-        async with self._declarations_held():
+        async with self._declarations_held(graph_name):
             overrides = dict(model_overrides or {})
             topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
             report = self.author.validate(graphs=[topology], with_saved_graphs=False)

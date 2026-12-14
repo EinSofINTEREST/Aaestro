@@ -674,6 +674,7 @@ class Author:
         found = self._store().get(name, version)
         return found or Materials(agent=name, version=version, files={})
 
+    @_serialized
     def save_materials(self, name: str, files: Mapping[str, str]) -> Materials:
         """Validate and store one agent version's build materials.
 
@@ -682,8 +683,9 @@ class Author:
         구운 이미지와 어긋나므로, 무엇이 도는지 알 수 없게 된다.
 
         불변성은 재료 스토어의 원자적 생성이 지킨다 — 프로세스 사이의 동시 저장도 하나만 이긴다
-        (#798). 배포 중 확인은 다른 저장소 (배포 기록 · 진행 중 run) 를 보므로 그 원자성 밖이다:
-        재료가 아직 없는 버전의 첫 저장과 그 에이전트의 배포가 겹치면 둘 다 지날 수 있다.
+        (#798). 배포 중 확인은 다른 저장소 (배포 기록 · 진행 중 run) 를 보므로 그 원자성 밖이라,
+        확인부터 쓰기까지를 선언 저장소 잠금 안에서 한다 — 배포도 이미지 검사부터 기록까지 같은
+        잠금을 쥐므로 (#849), 첫 저장이 검사와 기록 사이에 끼어 굽지 않은 태그로 뜨지 않는다.
 
         Raises:
             AaestroError: VALIDATION/``VAL_002`` 경로·크기 규칙 위반,
@@ -708,12 +710,16 @@ class Author:
         # 그대로 돌려주면 같은 쓰기가 PUT 응답과 이후 GET 에서 다르게 보인다
         return existing
 
+    @_serialized
     def delete_materials(self, name: str) -> bool:
         """Clear the materials for an agent's current version — the declaration stays.
 
         **행을 지우지 않고 빈 집합으로 덮는다.** 지워 버리면 불변성 검사의 유일한 근거가
         사라져서, 삭제한 뒤 같은 버전에 다른 내용을 넣을 수 있다 — 그 버전으로 구운 이미지가
         무엇으로 만들어졌는지 알 수 없게 된다. 내용을 바꾸려면 여전히 버전을 올려야 한다.
+
+        확인부터 쓰기까지 선언 저장소 잠금 안이다 — 배포의 이미지 검사와 기록 사이에 삭제가 끼면
+        커스텀 에이전트가 base 이미지로 뜬다 (#849).
 
         Returns:
             Whether anything was there to clear.
