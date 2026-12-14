@@ -905,6 +905,9 @@ def test_agent_env_refuses_secret_looking_keys(workspace, docker, key):
             agent_env={key: "x"},
         )
     assert excinfo.value.code == ErrorCode.CFG_002
+    # 배선 키는 env_allowlist 도 거절하므로 지우라고만 안내한다 (PR #954 리뷰)
+    wiring = key.startswith("AAESTRO_")
+    assert ("env_allowlist" in excinfo.value.message) is not wiring
 
 
 async def test_agent_env_reaches_the_container_alongside_secrets(manager, docker):

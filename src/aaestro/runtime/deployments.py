@@ -718,17 +718,21 @@ class DeploymentManager:
         if self.launcher.groups is None:
             # 기동 · 재시작 · 재부착이 모두 카탈로그의 **지금** 그룹 선언으로 quota 를 본다 (#474)
             self.launcher.groups = self._current_group
-        secretish = [
-            k for k in self.agent_env if _looks_secret(k) or k.upper().startswith(WIRING_ENV_PREFIX)
-        ]
+        wiring = [k for k in self.agent_env if k.upper().startswith(WIRING_ENV_PREFIX)]
+        if wiring:
+            # 배선 키는 프레임워크가 넣는다 — env_allowlist 도 거절하므로 지우라고만 안내한다
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_002,
+                message="agent_env must not carry AAESTRO_* wiring keys — remove them",
+                details={"keys": wiring},
+            )
+        secretish = [k for k in self.agent_env if _looks_secret(k)]
         if secretish:
             raise AaestroError(
                 category=ErrorCategory.CONFIG,
                 code=ErrorCode.CFG_002,
-                message=(
-                    "agent_env must not carry secrets or proxy-only keys"
-                    " — secrets go through env_allowlist"
-                ),
+                message="agent_env must not carry secrets — secrets go through env_allowlist",
                 details={"keys": secretish},
             )
 
