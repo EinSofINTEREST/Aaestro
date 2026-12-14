@@ -442,6 +442,10 @@ modules/          # the module roots
 src/              # your materials
 ```
 
+Copying the module roots goes through the same containment check as the registry: a link under
+`modules/<type>/` that is absolute, leaves that root, dangles, loops, or names a special file fails the
+build with `MOD_003` before the modules are copied and before Docker is called (#994).
+
 The skeleton copies those three into `/app` and puts `/app/src` on `PYTHONPATH`, so a manifest
 `spec.entrypoint: agent:MyAgent` resolves to `src/agent.py`. A `Dockerfile` of your own must:
 
