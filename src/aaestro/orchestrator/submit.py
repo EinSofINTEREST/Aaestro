@@ -1005,8 +1005,8 @@ class RunSubmitter:
             async def run_graph() -> Any:
                 if initial_state is None:
                     # 라우터가 실패한 task 는 next 에 없어 ainvoke(None) 이 건너뛴다 (#830).
-                    # 임대 안에서 확인한다 — 잃으면 노드 실패가 아니라 GRAPH_006 이다.
-                    # holder 는 work 가 처음 양보할 때 돌고, leased 는 work 예외를 그냥 올린다
+                    # 임대 안에서 확인한다 — 잃으면 노드 실패가 아니라 GRAPH_006 이다
+                    # (leased 가 work 예외를 올리기 전에 저장소의 소유자를 본다, #872)
                     failed = _failed_at_routing(await graph.aget_state(config))
                     if failed is not None:
                         raise _routing_failure(failed, handle, topology.metadata.name)

@@ -366,6 +366,76 @@ async def test_resume_losing_the_lease_during_the_routing_check_is_refused_not_a
     assert result.error.code == ErrorCode.GRAPH_006
 
 
+async def test_resume_losing_the_lease_before_a_non_yielding_routing_check_is_refused():
+    # 양보 없는 checkpointer (MemorySaver) — holder 가 돌기 전의 라우팅 실패도 GRAPH_006 (#872)
+    topology = router_topology(declared=True)
+    checkpointer = MemorySaver()
+    store = InMemoryRunStore()
+    runtime = ScriptedRuntime({"watcher": {"mode": "c"}})
+    first = submitter(runtime, checkpointer=checkpointer, manager=RunManager(store=store))
+    failed = await first.submit(topology, {"query": "q"}, run_id="run-router-still")
+    assert failed.status is RunStatus.FAILED
+
+    original = checkpointer.aget_tuple
+    reads = 0
+
+    async def stolen(config):
+        nonlocal reads
+        reads += 1
+        if reads == 2:  # 구동 안의 라우팅 확인 — 양보 없이 소유자를 바꾼다
+            record = store.get("run-router-still")
+            store._records[record.run_id] = RunRecord(
+                **{**record.__dict__, "owner": "someone-else"}
+            )
+        return await original(config)
+
+    checkpointer.aget_tuple = stolen
+    lease = RunLease(owner="B")
+    until = lease.clock() + lease.duration_s
+    assert store.reopen("run-router-still", "B", until, now=lease.clock())
+    second = submitter(
+        runtime, checkpointer=checkpointer, manager=RunManager(store=store, lease=lease)
+    )
+
+    result = await second.resume(topology, "run-router-still", lease_until=until)
+
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == ErrorCode.GRAPH_006
+
+
+class StealThenFailRuntime:
+    """노드가 실패하기 직전에 다른 소유자가 임대를 가져간다 — 다음 갱신 (margin_s) 전이다."""
+
+    def __init__(self, store: InMemoryRunStore, run_id: str) -> None:
+        self._store = store
+        self._run_id = run_id
+
+    async def invoke(self, node, task):
+        record = self._store.get(self._run_id)
+        self._store._records[self._run_id] = RunRecord(
+            **{**record.__dict__, "owner": "someone-else"}
+        )
+        raise AaestroError(category=ErrorCategory.GRAPH, code=ErrorCode.GRAPH_002, message="x")
+
+
+async def _never(_seconds: float) -> None:
+    await asyncio.Event().wait()  # 갱신은 첫 한 번뿐 — 다음 주기가 오지 않는다
+
+
+@pytest.mark.parametrize("lost", [True, False], ids=["lease-taken", "lease-held"])
+async def test_node_failure_reports_graph_006_only_when_the_lease_was_taken(lost):
+    store = InMemoryRunStore()
+    runtime = StealThenFailRuntime(store, "run-node-lease") if lost else FailingRuntime()
+    manager = RunManager(store=store, lease=RunLease(owner="A", sleep=_never))
+
+    result = await submitter(runtime, manager=manager).submit(
+        make_mission(), {"query": "q"}, run_id="run-node-lease"
+    )
+
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == (ErrorCode.GRAPH_006 if lost else ErrorCode.GRAPH_002)
+
+
 class SiblingCancelledRuntime(ScriptedRuntime):
     """classifier 의 첫 호출이 끝나지 않는다 — watcher 의 라우터 예외가 그 형제를 취소한다."""
 

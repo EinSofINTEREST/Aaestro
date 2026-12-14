@@ -229,7 +229,8 @@ async def leased[T](
 
     구동하는 동안 임대를 미룬다 (`hold_lease`). 임대를 잃으면 ``work`` 를 취소하고 None 을
     돌려준다 — mission 구동과 service 루프가 같이 쓴다 (#723). 바깥의 취소 (drain · 종료) 가
-    겹치면 그대로 올린다.
+    겹치면 그대로 올린다. ``work`` 가 예외로 끝나면 저장소의 소유자를 확인해 임대를 잃었으면
+    None, 아니면 그 예외를 그대로 올린다 (#872).
     """
     task = asyncio.current_task()
     if task is None:  # pragma: no cover - 이벤트 루프 밖에서는 부를 수 없다
@@ -252,8 +253,46 @@ async def leased[T](
             raise
         task.uncancel()
         return None
+    except Exception as err:
+        # holder 는 work 가 처음 양보할 때에야 돈다 — 실패를 올리기 전에 저장소에 묻는다 (#872)
+        if not _lease_gone(store, lease, handle):
+            raise
+        _mark_lost(handle)
+        log.warning(
+            "run work failed after the lease was lost",
+            graph=handle.graph,
+            run_id=handle.run_id,
+            iteration=handle.iteration,
+            error_code=err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001,
+            exc_info=err,
+        )
+        # work 가 임대 취소를 다른 예외로 바꿔 올렸다 — 그 취소만 거둔다. 바깥 취소가 겹쳤으면
+        # 남겨 두어 stop_holder 가 취소를 올린다
+        if stopped_by_lease and task.cancelling() == 1:
+            task.uncancel()
+        return None
     finally:
         await stop_holder(holder, handle)
+
+
+def _lease_gone(store: RunStore, lease: RunLease, handle: RunHandle) -> bool:
+    """임대를 이미 잃었는가 — 확인이 실패하면 잃지 않은 것으로 본다 (원래 실패를 가리지 않게)."""
+    if handle.lease_lost:
+        return True
+    try:
+        record = store.get(handle.run_id)
+    except Exception as err:
+        log.warning(
+            "run lease check failed",
+            graph=handle.graph,
+            run_id=handle.run_id,
+            iteration=handle.iteration,
+            error_code=err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001,
+            exc_info=err,
+        )
+        return False
+    # 빈 owner 는 남이 가져간 것이 아니다 — `ServiceRunner._lost_to` 와 같은 규칙
+    return record is None or record.owner not in ("", lease.owner)
 
 
 async def stop_holder(holder: asyncio.Task[None], handle: RunHandle) -> None:
