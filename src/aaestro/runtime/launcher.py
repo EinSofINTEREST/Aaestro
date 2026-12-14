@@ -483,6 +483,26 @@ class AgentLauncher:
                         self._forget_deferred.discard(slot)
                         if not self.replicas_of(agent, deployment=deployment):
                             self._forget(deployment, agent, manifest)
+                    elif (
+                        not started
+                        and not replacing
+                        and self._token_unheld(deployment, agent, chosen)
+                    ):
+                        # 첫 기동이 취소 · 실패했고 되감기가 멈출 레플리카도 없다 — 발급만 남은 토큰
+                        self.issuer.forget(deployment, agent)
+
+    def _token_unheld(self, deployment: str, agent: str, name: str | None) -> bool:
+        """이 (배포, 에이전트) 의 토큰을 쥘 컨테이너가 없다 (레플리카 · 기동 · 정리)."""
+        if self.replicas_of(agent, deployment=deployment) or any(
+            k[:2] == (deployment, agent) for k in self._admitted
+        ):
+            return False
+        if any(
+            (o.deployment, o.handle.agent) == (deployment, agent) for o in self._orphans.values()
+        ):
+            return False
+        # 엔진이 정리 중이면 제거에 실패해 컨테이너가 남을 수 있다 — 토큰도 쥔다 (02 Lifecycle 5)
+        return name is None or not self.engine.pending_cleanups(name)
 
     def _settle(
         self, manifest: AgentManifest, *, deployment: str, replica: int, name: str | None = None
