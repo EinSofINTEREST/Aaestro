@@ -42,6 +42,7 @@ from aaestro.egress.connect import (
 from aaestro.egress.mcp import MCP_PREFIX, UpstreamStream
 from aaestro.egress.redact import error_body, redact
 from aaestro.http_auth import AdmitBeforeRouting
+from aaestro.http_errors import QuietClientDisconnect
 from aaestro.observability.metrics import Metrics
 
 log = structlog.get_logger(__name__)
@@ -218,6 +219,8 @@ def create_provider_app(
         render_error=_unauthenticated,
         open_routes=frozenset({("GET", PROVIDERS_PATH)}),
     )
+    # 호출자가 먼저 끊은 요청이 uvicorn 의 ERROR · traceback 으로 남지 않게 (#874)
+    app.add_middleware(QuietClientDisconnect)
     for router in routers:
         app.include_router(router)
 

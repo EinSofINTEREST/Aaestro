@@ -13,7 +13,6 @@ import json
 import httpx
 import pytest
 from fastapi.testclient import TestClient
-from starlette.requests import ClientDisconnect
 from structlog.testing import capture_logs
 
 from aaestro.agentd import server as server_module
@@ -244,12 +243,6 @@ async def test_uncaught_exception_logs_internal_001_with_the_route_template():
     assert errors[0]["agent"] == "researcher"
     assert "exc_info" not in errors[0]
     assert "secret-value" not in str(errors[0])
-
-
-async def test_uncaught_client_disconnect_is_not_logged_as_an_error():
-    errors = await _errors_from_raising_route(ClientDisconnect(), "/v1/boom/x", "/v1/boom/{item}")
-
-    assert errors == []
 
 
 def test_structured_error_keeps_its_payload():
@@ -2058,17 +2051,17 @@ async def test_a_cancel_right_after_the_stream_headers_reaches_the_task():
 
 async def test_a_client_gone_at_the_stream_headers_does_not_leak_the_task():
     """헤더를 보내다 끊기면 생성기는 시작되지 않는다 — 헤더 전에 시작한 실행은 응답이 끊는다."""
-    from starlette.requests import ClientDisconnect
-
     executor = HangingExecutor()
     runtime = AgentRuntime(agent="researcher", executor=executor)
 
     async def gone():
         raise OSError("client went away")
 
-    with pytest.raises(ClientDisconnect):
+    # 끊김은 앱 밖 (uvicorn 의 ERROR · traceback) 으로 올라가지 않는다 (#874)
+    with capture_logs() as logs:
         await stream_with_header_hook(create_app(runtime, token=TOKEN), task_payload(), gone)
 
+    assert [e for e in logs if e["log_level"] == "error"] == []
     await until(lambda: not runtime._inflight)
 
 
@@ -2082,8 +2075,6 @@ class FailsFirstExecutor(FakeExecutor):
 
 async def test_a_stream_that_failed_before_the_headers_finished_is_logged_not_leaked():
     """본문이 시작되지 않았는데 producer 가 이미 예외로 끝났다 — 거두지 않으면 'never retrieved'."""
-    from starlette.requests import ClientDisconnect
-
     runtime = AgentRuntime(agent="researcher", executor=FailsFirstExecutor())
 
     async def gone():
@@ -2091,8 +2082,7 @@ async def test_a_stream_that_failed_before_the_headers_finished_is_logged_not_le
         raise OSError("client went away")
 
     with capture_logs() as logs:
-        with pytest.raises(ClientDisconnect):
-            await stream_with_header_hook(create_app(runtime, token=TOKEN), task_payload(), gone)
+        await stream_with_header_hook(create_app(runtime, token=TOKEN), task_payload(), gone)
         await spin(5)  # 끝난 태스크의 done 콜백은 다음 루프 턴에 돈다
 
     failures = [entry for entry in logs if entry["event"] == "executor stream failed while closing"]
@@ -2122,8 +2112,6 @@ class WaitingCleanupExecutor(FakeExecutor):
 
 async def test_a_cancelled_stream_left_at_the_headers_is_not_cancelled_twice():
     """/cancel 로 끊기는 중인 실행에 응답 정리가 취소를 또 걸면 실행기 정리의 await 가 잘린다."""
-    from starlette.requests import ClientDisconnect
-
     executor = WaitingCleanupExecutor()
     runtime = AgentRuntime(agent="researcher", executor=executor)
     app = create_app(runtime, token=TOKEN)
@@ -2134,8 +2122,7 @@ async def test_a_cancelled_stream_left_at_the_headers_is_not_cancelled_twice():
         await executor.cleaning.wait()
         raise OSError("client went away")
 
-    with pytest.raises(ClientDisconnect):
-        await stream_with_header_hook(app, task_payload(), cancel_then_leave)
+    await stream_with_header_hook(app, task_payload(), cancel_then_leave)
     executor.finish_cleanup.set()
 
     await until(lambda: not runtime._inflight)
@@ -2144,8 +2131,6 @@ async def test_a_cancelled_stream_left_at_the_headers_is_not_cancelled_twice():
 
 async def test_a_stream_left_mid_body_closes_its_relay_at_once():
     """본문 도중 끊기면 응답이 생성기를 닫는다 — GC 를 기다리지 않고 실행기까지 정리된다."""
-    from starlette.requests import ClientDisconnect
-
     executor = HangingExecutor()
     runtime = AgentRuntime(agent="researcher", executor=executor)
 
@@ -2173,8 +2158,10 @@ async def test_a_stream_left_mid_body_closes_its_relay_at_once():
         "client": ("test", 1),
         "server": ("agent", 80),
     }
-    with pytest.raises(ClientDisconnect):
+    with capture_logs() as logs:
         await create_app(runtime, token=TOKEN)(scope, receive, send)
+
+    assert [e for e in logs if e["log_level"] == "error"] == []
 
     assert executor.closed == ["task-0001"]  # 응답이 돌아온 그 자리에서 — 끊는 데 GC 가 필요 없다
 
@@ -2454,3 +2441,36 @@ async def test_the_runtime_hands_the_executor_the_unit_start_before_the_slot_wai
     unit_started, executed = executor.seen
     assert unit_started is not None
     assert before <= unit_started <= released < executed
+
+
+async def test_a_caller_that_hangs_up_mid_body_does_not_reach_the_server():
+    """#874 — 본문을 읽다 끊긴 요청은 앱 밖 (uvicorn 의 ERROR · traceback) 으로 올라가지 않는다."""
+    app = create_app(AgentRuntime(agent="researcher", executor=FakeExecutor()), token=TOKEN)
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/invoke",
+        "raw_path": b"/v1/invoke",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"authorization", f"Bearer {TOKEN}".encode()),
+            (b"content-type", b"application/json"),
+        ],
+        "client": ("test", 1),
+        "server": ("agent", 80),
+    }
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        return
+
+    with capture_logs() as logs:
+        await app(scope, receive, send)
+
+    assert [e for e in logs if e["log_level"] == "error"] == []
