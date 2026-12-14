@@ -674,6 +674,9 @@ spec:
    안에서 결정 모델을 부르는 형태는 없다 — 재개 시 재판정하면 같은 run 이 다른 길로 간다
 6. **결정 노드는 싸고 빨라야 한다**: `timeout_s` 기본은 `decision.timeout_s`(5초). 결정
    노드가 LLM 노드만큼 느리면 그 노드는 제자리가 아니다
+7. **state 절단은 알린다**: 직렬화한 state 가 provider 의 `max_state_chars` 를 넘으면 조각마다
+   앞부분만 보내고 WARN `decision state truncated` (`truncated_slots` · `original_chars` ·
+   `limit`, 값은 싣지 않는다) 를 남긴다. 배포 검증은 압축 선언 없는 리스트 필드를 읽는 노드를 경고한다
 
 ### State Compaction — 필드별 압축 정책
 
@@ -825,7 +828,9 @@ connections:
      노드 에이전트로 해석되고 (`MOD_001` / `MOD_002` / `GRAPH_001`), 그 promptset 에 `template` 이
      요약 계약 (`items` → `summary`) 으로 있다 (`MOD_002` / `MOD_004`). service 그래프에서 같은
      노드가 읽고 다시 쓰는 리스트 필드 (iteration 을 넘어 쌓일 수 있는 것) 에 선언이 없으면
-     **경고** 한다 — 배포를 막지 않는다
+     **경고** 한다 — 배포를 막지 않는다. decision 노드가 `decision.state` 로 읽는 리스트
+     필드에 선언이 없으면 모드와 무관하게 **경고** 한다 (`decision_state_compaction`, #966) —
+     직렬화한 state 가 provider 의 `max_state_chars` 를 넘으면 조각이 잘린다
 3. **Mode & Cycle Policy**
    - **두 모드 공통**: END 도달 필수. 순환 edge (self-loop 포함, 재시도/refinement
      패턴) 는 허용하되 `max_iterations` 명시 필수 — 미명시 시 검증 실패.

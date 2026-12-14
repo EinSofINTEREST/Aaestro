@@ -654,3 +654,63 @@ def test_validate_plain_node_output_to_an_unknown_state_field_is_graph_001(inlin
             {"graph": "research-pipeline", "node_id": "planner", "details_key": "ghost"},
         )
     ]
+
+
+# --- decision 노드가 읽는 리스트 필드의 압축 경고 (#966) ---------------------------------
+
+
+def list_read_graph(plan_type: str, compaction: dict[str, Any] | None) -> GraphTopology:
+    state: dict[str, Any] = {
+        "fields": {"plan": {"type": plan_type}, "band": {"type": "string"}},
+    }
+    if compaction is not None:
+        state["compaction"] = compaction
+    return GraphTopology.model_validate(
+        mission_dict(
+            state=state,
+            nodes=[
+                {
+                    "id": "screen",
+                    "agent": "agents/planner@0.1.0",
+                    "decision": NEEDS_RESEARCH,
+                    "output_map": {"band": "decision.band"},
+                }
+            ],
+            edges=[{"from": "START", "to": "screen"}, {"from": "screen", "to": "END"}],
+        )
+    )
+
+
+def state_warnings(report: ValidationReport) -> list[Any]:
+    return [w for w in report.warnings if w.check == "decision_state_compaction"]
+
+
+def test_decision_node_reading_an_uncompacted_list_warns_without_blocking():
+    topology = list_read_graph("array", None)
+
+    report = validate_node(NEEDS_RESEARCH, decision(), topology=topology)
+
+    assert report.ok
+    assert not report.findings
+    [warning] = state_warnings(report)
+    assert warning.details == {
+        "graph": "research-pipeline",
+        "node_id": "screen",
+        "fields": ["plan"],
+    }
+
+
+def test_decision_node_reading_a_compacted_list_does_not_warn():
+    topology = list_read_graph("array", {"plan": {"strategy": "keep_last", "n": 5}})
+
+    report = validate_node(NEEDS_RESEARCH, decision(), topology=topology)
+
+    assert not report.findings
+    assert state_warnings(report) == []
+
+
+def test_decision_node_reading_a_non_list_does_not_warn():
+    report = validate_node(NEEDS_RESEARCH, decision(), topology=list_read_graph("string", None))
+
+    assert not report.findings
+    assert state_warnings(report) == []

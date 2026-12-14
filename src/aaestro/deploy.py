@@ -263,6 +263,7 @@ class DeployValidator:
             findings.extend(self._check_state_compaction(topology))
             findings.extend(self._check_delivery_budget(topology))
             warnings.extend(self._warn_unbounded_state(topology))
+            warnings.extend(self._warn_decision_state_lists(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
 
         findings.extend(self._check_channels())
@@ -634,6 +635,42 @@ class DeployValidator:
                 details={"graph": graph, "fields": unbounded},
             )
         ]
+
+    def _warn_decision_state_lists(self, topology: GraphTopology) -> list[Finding]:
+        """decision 노드가 읽는 리스트 필드에 압축 선언이 없으면 경고한다 (모드 무관, #966).
+
+        결정 provider 의 ``max_state_chars`` 를 넘으면 조각이 조용히 잘려 판정이 입력의 앞부분만
+        본다 — 압축으로 크기를 다스리지 않은 리스트가 그 위험이다.
+        """
+        if not any(n.decision is not None for n in topology.spec.nodes):
+            return []
+        graph = topology.metadata.name
+        try:
+            lists = list_fields(resolve_graph_state(topology.spec.state, graph=graph))
+        except AaestroError:
+            return []  # 스키마를 읽지 못하는 문제는 다른 검사의 실패다
+        findings = []
+        for node in topology.spec.nodes:
+            if node.decision is None:
+                continue
+            read = {
+                source.removeprefix(_STATE_REF_PREFIX).split(".", 1)[0]
+                for source in node.decision.state.values()
+            }
+            unbounded = sorted((read & lists) - set(topology.spec.state.compaction))
+            if unbounded:
+                findings.append(
+                    Finding(
+                        check="decision_state_compaction",
+                        code=ErrorCode.GRAPH_001,
+                        message=(
+                            "decision node reads list state fields without a compaction policy; "
+                            f"the state may be truncated: {', '.join(unbounded)}"
+                        ),
+                        details={"graph": graph, "node_id": node.id, "fields": unbounded},
+                    )
+                )
+        return findings
 
     # --- 2. 모듈 ref 해석 -------------------------------------------------
 

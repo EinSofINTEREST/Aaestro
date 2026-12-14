@@ -751,7 +751,10 @@ items, so that the originals are no longer needed to continue the work.
   key). A service graph gets a **warning**, not a failure, for a list field that can pile up
   without a policy — one that some node both reads (`input_map`) and writes (`output_map`).
   A list no node writes, or one a node rebuilds without reading the previous value, does not
-  carry growth across iterations and is not flagged. The report carries warnings under
+  carry growth across iterations and is not flagged. Any graph also gets a **warning**
+  (`decision_state_compaction`) when a decision node reads a list field through `decision.state`
+  without a policy: a state longer than the provider's `max_state_chars` is cut per slice and
+  logged as `decision state truncated`. The report carries warnings under
   `warnings` (control API, and `aaestro validate` / `deploy`, also with `--json`).
 - **Metrics**: `aaestro_state_compactions_total{graph, field, strategy, status}` and
   `aaestro_state_field_tokens{graph, field}` (estimated tokens after each boundary).
