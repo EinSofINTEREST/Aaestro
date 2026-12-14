@@ -5937,6 +5937,44 @@ async def test_cancelling_the_deploy_caller_right_after_the_start_is_created_rol
     assert all(port_of(launcher.ports, a) is None for a in ("alpha", "beta")), "포트가 남았다"
 
 
+async def test_cancelling_the_first_start_leaves_no_token_behind(
+    workspace, docker, healthy, monkeypatch
+):
+    """첫 기동 (`engine.start`) 이 취소돼도 발급된 토큰이 남지 않는다 (#983)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, _ = gate_starts(manager, monkeypatch, nth=1)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    deploying.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+
+    assert not manager.launcher.issuer.known(dep, "alpha")
+    assert not manager.launcher.issuer.known(dep, "beta")
+
+
+async def test_a_failed_first_start_leaves_no_token_behind(workspace, docker, healthy, monkeypatch):
+    """취소가 아닌 실패로 끝난 첫 기동도 같다 (#983)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+
+    async def refuse(spec):
+        raise AaestroError(
+            category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="start refused"
+        )
+
+    monkeypatch.setattr(manager.launcher.engine, "start", refuse)
+    with pytest.raises(AaestroError):
+        await manager.deploy("wired")
+
+    dep = manager.deployments()[0].deployment_id
+    assert not manager.launcher.issuer.known(dep, "alpha")
+    assert not manager.launcher.issuer.known(dep, "beta")
+
+
 async def test_a_teardown_right_after_the_start_is_created_ends_stopped(workspace, docker, healthy):
     """기동 태스크를 만든 직후의 해체도 기동을 끊고 STOPPED 로 끝난다 — deploy 는 RT_010."""
     wired_workspace(workspace)

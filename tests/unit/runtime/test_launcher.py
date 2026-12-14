@@ -1298,6 +1298,111 @@ async def test_an_orphan_is_counted_with_every_declaration_its_cleanup_held():
     await agents.stop_all()
 
 
+# --- 토큰은 쥔 것이 없을 때만 잊는다 (#983, 02 Lifecycle 5) ------------------------------
+
+
+def token_of(agents: AgentLauncher) -> str | None:
+    return agents.issuer.known(TEST_DEPLOYMENT, "worker")
+
+
+async def test_a_failed_start_keeps_the_token_while_another_replica_is_up():
+    """레플리카 0 이 떠 있으면 레플리카 1 의 기동 실패가 공유 토큰을 지우지 않는다 (#983)."""
+    client = FakeDockerClient()
+    agents = AgentLauncher(engine=DockerEngine(client=client), restart_sleep=_no_wait)
+    await agents.start(grouped(), replica=0, deployment=TEST_DEPLOYMENT)
+    client._start_error = RuntimeError("daemon hiccup")
+
+    with pytest.raises(AaestroError):
+        await agents.start(grouped(), replica=1, deployment=TEST_DEPLOYMENT)
+
+    assert token_of(agents)
+    await agents.stop_all()
+    assert token_of(agents) is None
+
+
+async def test_a_cancelled_first_start_keeps_the_token_while_its_container_is_an_orphan():
+    """취소된 첫 기동의 제거가 실패해 컨테이너가 남으면 토큰도 쥔다 — 다음 정지가 지운다."""
+    client = HeldClient("create")
+    agents = orphan_launcher(client, cancel_wait_s=5.0)
+    starting = asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT))
+    await until(lambda: len(client.held) >= 1)
+    client._remove_failures = 1
+    starting.cancel()
+    await asyncio.sleep(0)
+    client.release()
+    await until(starting.done, timeout_s=1.0)
+
+    assert agents._orphans
+    assert token_of(agents), "남은 컨테이너가 있는데 토큰을 버렸다"
+
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)
+    assert not agents._orphans
+    assert token_of(agents) is None
+
+
+async def test_a_cancelled_first_start_keeps_the_token_while_the_engine_cleans_up():
+    """엔진이 취소된 기동을 아직 정리 중이면 토큰을 쥔다 — 정리가 끝난 뒤 정지가 지운다."""
+    client = HeldClient("create")
+    agents = held_launcher(client)
+    try:
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+        )
+        assert agents._settling
+        assert token_of(agents), "정리 중인데 토큰을 버렸다"
+    finally:
+        client.release()
+    await agents.engine.settle_cleanups()
+
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)
+    assert token_of(agents) is None
+
+
+async def test_a_failed_start_keeps_the_token_while_another_replicas_cleanup_is_pending():
+    """다른 레플리카의 정리가 남아 있으면, 이름이 다른 마지막 기동의 실패가 토큰을 지우지 않는다."""
+    client = HeldClient("create")
+    agents = held_launcher(client)
+    try:
+        await cancel_while_held(
+            client,
+            asyncio.create_task(agents.start(grouped(), replica=0, deployment=TEST_DEPLOYMENT)),
+            1,
+        )
+        client.steps = set()  # 레플리카 1 은 붙잡히지 않고 실패한다
+        client._start_error = RuntimeError("daemon hiccup")
+        with pytest.raises(AaestroError):
+            await agents.start(grouped(), replica=1, deployment=TEST_DEPLOYMENT)
+
+        assert agents._settling
+        assert token_of(agents), "레플리카 0 의 정리가 남았는데 토큰을 버렸다"
+    finally:
+        client.release()
+    await agents.engine.settle_cleanups()
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)
+    assert token_of(agents) is None
+
+
+async def test_stop_keeps_the_token_while_an_orphan_cannot_be_removed():
+    """정지가 남은 컨테이너를 다시 지우지 못하면 토큰을 쥐고, 지운 정지가 잊는다."""
+    client = HeldClient("create")
+    agents = orphan_launcher(client, cancel_wait_s=0.01)
+    try:
+        await cancel_while_held(
+            client, asyncio.create_task(agents.start(grouped(), deployment=TEST_DEPLOYMENT)), 1
+        )
+        client._remove_failures = 2
+    finally:
+        client.release()
+    await agents.engine.settle_cleanups()
+
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)
+    assert agents._orphans
+    assert token_of(agents), "제거에 실패한 컨테이너가 남았는데 정지가 토큰을 버렸다"
+    await agents.stop("worker", deployment=TEST_DEPLOYMENT)
+    assert not agents._orphans
+    assert token_of(agents) is None
+
+
 @pytest.mark.parametrize("failure", ["hardening_error", "start_error"])
 async def test_a_failed_start_whose_half_made_container_was_not_removed_keeps_the_quota(failure):
     """#654 — 경화 대조 · 시작이 실패한 뒤 반쯤 만든 컨테이너의 제거가 실패하면 자리가 풀렸다."""
