@@ -30,7 +30,7 @@ from aaestro.core.identifiers import identifier_problem
 from aaestro.core.manifest import MemoryMode
 from aaestro.http_errors import QuietClientDisconnect, request_validation_error, status_for
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
-from aaestro.memory.entry import MemoryDraft
+from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
@@ -132,6 +132,7 @@ class SearchRequest(BaseModel):
     query: EncodableText
     spaces: tuple[SpaceAlias, ...] | None = None
     k: int = Field(default=6, ge=1, le=MAX_SEARCH_K)
+    filters: MemoryFilter | None = None
 
 
 class AppendRequest(BaseModel):
@@ -377,7 +378,13 @@ def create_app(
         )
         resolved = service.searchable(token, aliases)
         try:
-            found = recall.search(request.query, spaces=resolved, k=request.k)
+            found = recall.search(
+                request.query,
+                spaces=resolved,
+                k=request.k,
+                kinds=request.filters.kinds if request.filters else None,
+                tags=request.filters.tags if request.filters else None,
+            )
         except AaestroError:
             service.record_search(token, aliases, status="failed")
             raise

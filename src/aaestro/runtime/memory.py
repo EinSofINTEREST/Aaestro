@@ -14,8 +14,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from aaestro.core.errors import AaestroError
-from aaestro.memory.entry import draft_from
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.memory.entry import draft_from, search_filter_from
 from aaestro.memory.recall import AutoRecall, render_context
 
 if TYPE_CHECKING:
@@ -51,14 +51,25 @@ class ServiceMemoryAccess:
 
         Args:
             query: The search text.
-            **kwargs: ``spaces`` / ``k`` / ``kinds`` / ``tags``.
+            **kwargs: ``spaces`` / ``k`` / ``filters`` — HTTP 클라이언트와 같은 인자다.
 
         Returns:
             Scored entries, best-first.
         """
         # run 은 토큰이 정한다 (발급 때 고정) — 호출의 run 은 HTTP 클라이언트의 헤더용이라 버린다
-        kwargs.pop("run_id", None)
-        requested: Sequence[str] | None = kwargs.pop("spaces", None)
+        unknown = set(kwargs) - {"spaces", "k", "filters", "run_id"}
+        if unknown:
+            # 경계 검사 (searchable) 전에 거절한다 — HTTP 클라이언트와 같은 허용 집합
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="memory search got unknown arguments",
+                agent=self.token.agent,
+                details={"unknown_count": len(unknown)},
+            )
+        raw = kwargs.get("filters")
+        filters = search_filter_from({} if raw is None else raw, agent=self.token.agent)
+        requested: Sequence[str] | None = kwargs.get("spaces")
         if requested is None:
             requested = [space.alias for space in self.token.spaces]
         # 같은 별칭을 두 번 넘겨도 한 번만 본다 — 중복 검색은 비용만 늘린다
@@ -67,7 +78,15 @@ class ServiceMemoryAccess:
         # 별칭 해석이 곧 경계 검사다 — 선언되지 않은 별칭은 여기서 MEM_001 (감사 줄 포함)
         resolved = self.service.searchable(self.token, requested)
         try:
-            found = list(self.recall.search(query, spaces=resolved, **kwargs))
+            found = list(
+                self.recall.search(
+                    query,
+                    spaces=resolved,
+                    **({"k": kwargs["k"]} if "k" in kwargs else {}),
+                    kinds=filters.kinds or None,
+                    tags=filters.tags or None,
+                )
+            )
         except AaestroError:
             self.service.record_search(self.token, requested, status="failed")
             raise

@@ -698,6 +698,14 @@ class TaskMemory:
         거짓이면 run 없는 검색이라 run space 는 보지 않습니다.
         """
         self._refuse_run(kwargs)
+        unknown = sorted(set(kwargs) - {"spaces", "k", "filters"})
+        if unknown:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="memory search got unknown arguments",
+                details={"unknown_count": len(unknown)},
+            )
         return await self._access.search(query, run_id=self._run_id, **kwargs)
 
     async def append(self, space: str, **kwargs: Any) -> Any:

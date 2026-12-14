@@ -91,6 +91,9 @@ async def search(
 않는다 (넘기면 `VAL_002`). 에이전트에 memory 접근이 없으면 `None` 이다 (#695).
 A2A 로 받은 태스크의 `ctx.memory` 는 레지스트리가 호출자의 그 run 참여를 확인했을 때만 run 을 싣고
 (`ctx.memory_run_id`, #765), 아니면 읽기 · 쓰기 모두 run 없이 간다.
+`ctx.memory.search(query, spaces=…, k=…, filters=MemoryFilter(kinds=[…], tags=[…]))` 의 `filters` 는
+상위 `k` 를 고르기 전에 적용된다 (항목 kind 가 `kinds` 중 하나이고 `tags` 를 전부 가진 것). 형식이 틀린
+필터와 그 밖의 인자는 `VAL_002` 다 (#860).
 
 **`SkillContext` 는 런타임에 import 하세요 — `TYPE_CHECKING` 뒤에 두지 마세요.**
 tool 스키마는 `get_type_hints()` 로 시그니처에서 도출됩니다. 어노테이션의 이름이

@@ -294,6 +294,9 @@ results = await ctx.memory.search(
     filters=MemoryFilter(kinds=[MemoryKind.FACT, MemoryKind.SUMMARY], tags=["mcp"]),
 )
 # results: list[ScoredEntry] — entry + score + space (provenance 포함)
+# filters: kinds 는 항목 kind 가 그중 하나, tags 는 지정한 태그를 전부 포함 (AND). 비우면 그 축은 거르지 않는다.
+# 필터는 k 개를 고르기 전에 인덱스 단계에서 적용된다 — 필터 때문에 결과가 k 보다 조용히 줄지 않는다.
+# 형식 위반 (모르는 kind · 태그 규칙 위반 · 모르는 키) 과 spaces · k · filters 밖의 인자는 VAL_002.
 
 # 저장 — 내용만 싣는다. id · 시각 · 출처의 신원은 서비스가 발급한다 (Entry Rules 4 · 5)
 stored = await ctx.memory.append(

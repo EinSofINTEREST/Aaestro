@@ -96,6 +96,9 @@ Memory goes through `ctx.memory` (`search` · `append`) — bound to the task's 
 passes `run_id` (doing so is `VAL_002`); it is `None` when the agent has no memory access (#695).
 For a task received over A2A, `ctx.memory` reads and writes carry the run only when the registry
 confirmed the caller is a node of that run (`ctx.memory_run_id`, #765); otherwise they go without it.
+`ctx.memory.search(query, spaces=…, k=…, filters=MemoryFilter(kinds=[…], tags=[…]))` applies `filters`
+before the top `k` is picked (an entry's kind is one of `kinds` and it carries every tag in `tags`);
+a malformed filter or any other argument is `VAL_002` (#860).
 
 **Import `SkillContext` at runtime, not under `TYPE_CHECKING`.** The tool schema is
 derived from your signature via `get_type_hints()`. If a name in the annotations cannot
