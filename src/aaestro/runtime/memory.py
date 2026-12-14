@@ -67,7 +67,8 @@ class ServiceMemoryAccess:
                 agent=self.token.agent,
                 details={"unknown_count": len(unknown)},
             )
-        filters = search_filter_from(kwargs.get("filters") or {}, agent=self.token.agent)
+        raw = kwargs.get("filters")
+        filters = search_filter_from({} if raw is None else raw, agent=self.token.agent)
         requested: Sequence[str] | None = kwargs.get("spaces")
         if requested is None:
             requested = [space.alias for space in self.token.spaces]

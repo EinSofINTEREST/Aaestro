@@ -429,7 +429,16 @@ async def test_service_adapter_applies_filters(access):
 
 
 @pytest.mark.parametrize(
-    "kwargs", [{"filters": {"kinds": ["nope"]}}, {"kind": ["fact"]}, {"kinds": ["fact"]}]
+    "kwargs",
+    [
+        {"filters": {"kinds": ["nope"]}},
+        {"kind": ["fact"]},
+        {"kinds": ["fact"]},
+        {"filters": []},
+        {"filters": False},
+        {"filters": 0},
+        {"filters": ""},
+    ],
 )
 async def test_service_adapter_refuses_bad_filters_and_unknown_arguments(access, kwargs):
     adapter, _space_id, _registry = access
