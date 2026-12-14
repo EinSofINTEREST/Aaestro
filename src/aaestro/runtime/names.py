@@ -65,7 +65,7 @@ class NameStore(Protocol):
     def ensure_name(self, row: NameRow) -> str:
         """The recorded name of ``row.key`` — records ``row`` first when the key has none.
 
-        확인과 쓰기가 한 연산이다. 이름이 이미 다른 키의 것이면 STORAGE/``STOR_003``.
+        확인과 쓰기가 한 연산이다. 이름이 이미 다른 키의 것이면 RUNTIME/``RT_010`` (상태 충돌).
         """
         ...
 
@@ -77,8 +77,8 @@ class NameStore(Protocol):
 def name_taken(row: NameRow) -> AaestroError:
     """이름이 다른 키에 이미 적혀 있다 — 해시 충돌이거나 다른 배포가 넘겨받은 옛 이름이다."""
     return AaestroError(
-        category=ErrorCategory.STORAGE,
-        code=ErrorCode.STOR_003,
+        category=ErrorCategory.RUNTIME,
+        code=ErrorCode.RT_010,
         message="container name is recorded for another key",
         agent=row.agent,
         details={"deployment_id": row.deployment_id, "kind": row.kind.value},

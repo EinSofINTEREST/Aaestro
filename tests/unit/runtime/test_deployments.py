@@ -2468,7 +2468,9 @@ def test_the_sqlite_store_adds_the_name_table_to_a_database_without_it(tmp_path)
     )
     with pytest.raises(AaestroError) as caught:
         store.ensure_name(NameRow("aaestro-old-name", "dep-new", "alpha", NameKind.AGENT, "0"))
-    assert caught.value.code == ErrorCode.STOR_003
+    assert caught.value.code == ErrorCode.RT_010
+    assert caught.value.category == ErrorCategory.RUNTIME
+    assert not caught.value.retryable
     assert store.name_owner("aaestro-old-name") == row
     assert SqliteDeploymentStore(path=path).names_of("dep-old") == [row], "재시작을 넘지 못했다"
 
@@ -5263,7 +5265,7 @@ async def test_an_old_record_without_declared_agents_still_adopts_its_former_sid
 
 
 async def test_a_name_that_cannot_be_recorded_loses_only_its_deployment(workspace, docker, healthy):
-    """표 기록 실패 (STOR_003) 도 그 배포만 닫는다 — `reattach()` 가 멈추지 않는다 (#889 qa)."""
+    """이름 충돌 (RT_010) 도 그 배포만 닫는다 — `reattach()` 가 멈추지 않는다 (#889 qa)."""
     wired_workspace(workspace)
     store = InMemoryDeploymentStore()
     first = wired_manager(workspace, docker, store)
@@ -5271,7 +5273,7 @@ async def test_a_name_that_cannot_be_recorded_loses_only_its_deployment(workspac
     fine = await first.deploy("wired")
     before_889(docker, store, broken.deployment_id)
     old = prehash_container_name(broken.deployment_id, "alpha", 0)
-    # 그 옛 이름이 이미 다른 키에 적혀 있다 — 기록이 STOR_003 으로 실패한다
+    # 그 옛 이름이 이미 다른 키에 적혀 있다 — 기록이 RT_010 으로 실패한다
     store.ensure_name(NameRow(old, "dep-other", "alpha", NameKind.AGENT, "0"))
 
     second = wired_manager(workspace, docker, store)

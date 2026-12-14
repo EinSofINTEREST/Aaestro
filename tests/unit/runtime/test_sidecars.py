@@ -805,12 +805,12 @@ async def test_adopt_records_an_unlabeled_pre_476_sidecar_only_for_the_sole_hold
 
 
 async def test_adopt_reports_a_name_it_could_not_record_instead_of_raising():
-    """표 기록 실패 (STOR_003) 는 False 로 알린다 — 재부착 전체를 멈추지 않는다 (#889 qa)."""
+    """표 기록 실패 (RT_010) 는 False 로 알린다 — 재부착 전체를 멈추지 않는다 (#889 qa)."""
     docker = FakeDockerClient()
     prehash_sidecar(docker, DEPLOYMENT)
     old = f"aaestro-{DEPLOYMENT}-researcher--mcp-search"
     sidecars = McpSidecars(docker)
-    # 그 옛 이름이 이미 다른 키에 적혀 있다 — 기록이 STOR_003 으로 실패한다
+    # 그 옛 이름이 이미 다른 키에 적혀 있다 — 기록이 RT_010 으로 실패한다
     sidecars.names.store.ensure_name(NameRow(old, "dep-other", "researcher", NameKind.SIDECAR, "x"))
 
     with structlog.testing.capture_logs() as logs:
@@ -821,7 +821,7 @@ async def test_adopt_reports_a_name_it_could_not_record_instead_of_raising():
     [warned] = [
         e for e in logs if e["event"] == "former mcp sidecar not adopted; lookup or record failed"
     ]
-    assert warned["error_code"] == ErrorCode.STOR_003
+    assert warned["error_code"] == ErrorCode.RT_010
 
 
 class FlakyNames(InMemoryNames):
