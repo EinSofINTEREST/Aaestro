@@ -461,5 +461,7 @@ async def test_a_route_waiting_on_the_declaration_lock_does_not_stall_other_requ
     finally:
         os.close(lock_fd)  # 닫으면 잠금이 풀린다
         reached.cancel()
-    response = await asyncio.wait_for(request, timeout=HANG_GUARD_S)
-    assert response.status_code == expected
+        # 실패 경로에서도 두 태스크를 거둔 뒤에 fixture 를 내린다
+        await asyncio.wait({request, reached}, timeout=HANG_GUARD_S)
+    assert request.done(), f"{route} did not finish after the lock was released"
+    assert request.result().status_code == expected
