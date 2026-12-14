@@ -784,6 +784,7 @@ async def test_import_condition_raising_becomes_graph_003_with_edge_and_cause(mo
 
     err = exc_info.value
     assert err.code == ErrorCode.GRAPH_003
+    assert err.details["cause"] == "RuntimeError"
     assert err.details["from"] == "planner"
     assert err.details["to"] == "researcher"
     assert isinstance(err.__cause__, RuntimeError)
