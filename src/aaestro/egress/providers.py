@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse, Response
 
 from aaestro.access.client import DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.decision import DECISION_PROXY_PREFIX
 from aaestro.decision.providers import jev
 from aaestro.egress.connect import (
@@ -42,7 +42,7 @@ from aaestro.egress.connect import (
 from aaestro.egress.mcp import MCP_PREFIX, UpstreamStream
 from aaestro.egress.redact import error_body, redact
 from aaestro.http_auth import AdmitBeforeRouting
-from aaestro.http_errors import QuietClientDisconnect
+from aaestro.http_errors import ErrorBoundary
 from aaestro.observability.metrics import Metrics
 
 log = structlog.get_logger(__name__)
@@ -219,34 +219,15 @@ def create_provider_app(
         render_error=_unauthenticated,
         open_routes=frozenset({("GET", PROVIDERS_PATH)}),
     )
-    # 호출자가 먼저 끊은 요청이 uvicorn 의 ERROR · traceback 으로 남지 않게 (#874)
-    app.add_middleware(QuietClientDisconnect)
+    # 처리하지 못한 예외의 최상위 경계 (#874 · #980). 프록시의 권한 거절 헤더는 싣지 않는다 —
+    # 판정이 아니라 프록시 자신의 결함이다
+    app.add_middleware(
+        ErrorBoundary,
+        event="unhandled exception in egress provider api",
+        message="unhandled error in egress provider api",
+    )
     for router in routers:
         app.include_router(router)
-
-    @app.exception_handler(Exception)
-    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
-        """예상 못한 예외를 INTERNAL_001 로 — 형식 없는 500 과 로그 없는 실패를 막는다 (#866)."""
-        # 호출자가 먼저 끊은 것은 QuietClientDisconnect 가 여기 오기 전에 끝낸다.
-        # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만, 예외 문자열도 싣지 않는다
-        log.error(
-            "unhandled exception in egress provider api",
-            error_code=str(ErrorCode.INTERNAL_001),
-            cause=type(err).__name__,
-            path=getattr(request.scope.get("route"), "path", None),
-        )
-        # 프록시의 권한 거절 헤더는 싣지 않는다 — 판정이 아니라 프록시 자신의 결함이다
-        return JSONResponse(
-            status_code=500,
-            content=AaestroError(
-                category=ErrorCategory.INTERNAL,
-                code=ErrorCode.INTERNAL_001,
-                message="unhandled error in egress provider api",
-                details={"cause": type(err).__name__},
-            )
-            .payload()
-            .model_dump(mode="json"),
-        )
 
     decisions = decision_upstreams or {}
     pools = {name: KeyPool(upstream.api_keys, clock) for name, upstream in upstreams.items()}
@@ -385,7 +366,15 @@ async def _forward(
     if answer.is_success:
         # 2xx 는 원문 그대로 흘린다 — 버퍼링하면 모델 스트리밍이 깨진다. 성공 본문에 요청을
         # 되비추는 upstream 은 위협 모델 밖으로 둔다 (#390)
-        return UpstreamStream(answer, headers=returned)
+        return UpstreamStream(
+            answer,
+            headers=returned,
+            upstream={
+                "agent": verdict.agent or "",
+                "resource": upstream.resource.value,
+                "target": upstream.target,
+            },
+        )
     try:
         error = await error_body(answer, upstream.api_keys)
     finally:

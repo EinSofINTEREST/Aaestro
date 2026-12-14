@@ -28,7 +28,7 @@ from aaestro.access.model import target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.core.manifest import MemoryMode
-from aaestro.http_errors import QuietClientDisconnect, request_validation_error, status_for
+from aaestro.http_errors import ErrorBoundary, request_validation_error, status_for
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
@@ -219,7 +219,12 @@ def create_app(
         openapi_url=None,
         redirect_slashes=False,
     )
-    app.add_middleware(QuietClientDisconnect)
+    # 처리하지 못한 예외의 최상위 경계 — 끊김은 조용히, 나머지는 INTERNAL_001 (#874 · #980)
+    app.add_middleware(
+        ErrorBoundary,
+        event="unhandled exception in memory service",
+        message="unhandled error in memory service",
+    )
 
     # 무인증은 이 라우트 하나뿐이다 — route_class 를 바꾸기 **전에** 등록해 AdmitFirstRoute 를
     # 타지 않게 한다 (의도). 프로세스가 응답하는지만 말하고 저장소 · 레지스트리 상태는 싣지 않는다
@@ -326,28 +331,6 @@ def create_app(
         """
         http_status = status_for(err, overrides=ACCESS_DENIED)
         return JSONResponse(status_code=http_status, content=err.payload().model_dump(mode="json"))
-
-    @app.exception_handler(Exception)
-    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
-        """예상 못한 예외를 INTERNAL_001 로 — 예외 문자열은 싣지 않는다."""
-        # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만 싣는다. traceback 은 uvicorn
-        route = request.scope.get("route")
-        log.error(
-            "unhandled exception in memory service",
-            error_code=str(ErrorCode.INTERNAL_001),
-            cause=type(err).__name__,
-            path=getattr(route, "path", None),
-        )
-        problem = AaestroError(
-            category=ErrorCategory.INTERNAL,
-            code=ErrorCode.INTERNAL_001,
-            message="unhandled error in memory service",
-            details={"cause": type(err).__name__},
-        )
-        return JSONResponse(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            content=problem.payload().model_dump(mode="json"),
-        )
 
     async def granted(
         request: Request, aliases: list[str] | None, *, write: bool

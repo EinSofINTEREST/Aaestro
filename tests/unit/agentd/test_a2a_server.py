@@ -1147,14 +1147,15 @@ async def _call_raising_route(app, err: Exception, called: str, template: str):
         raise err
 
     app.add_api_route(template, boom)
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    # 앱이 예외를 다시 올리면 여기서 터진다 — 서버 (uvicorn) 가 traceback 을 남기는 경로다 (#980)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
     with capture_logs() as logs:
         async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as http:
             response = await http.get(called)
     return response, [line for line in logs if line["log_level"] == "error"]
 
 
-async def test_an_uncaught_exception_outside_the_sdk_becomes_internal_001(injected):
+async def test_an_uncaught_exception_outside_the_sdk_becomes_internal_001(injected, caplog):
     """#866 — SDK 밖 (카드 라우트 · 미들웨어) 의 예외는 typed 500 + 라우트 템플릿 ERROR 다.
 
     JSON-RPC 요청 안의 예외는 SDK 가 먼저 -32603 으로 답한다 (그 계약은 그대로다).
@@ -1176,6 +1177,8 @@ async def test_an_uncaught_exception_outside_the_sdk_becomes_internal_001(inject
     assert errors[0]["agent"] == "planner"
     assert "exc_info" not in errors[0]
     assert "secret-value" not in str(errors[0])
+    assert "secret-value" not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 async def test_a_caller_hang_up_outside_the_sdk_is_not_an_error(injected):

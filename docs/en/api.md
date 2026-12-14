@@ -136,6 +136,15 @@ Status codes follow one rule — **who can fix it**:
 | `500` | the server has to fix it | `RT_001`, `GRAPH_002`, `STOR_003`, `INTERNAL_001` (an uncaught exception — `details.cause` is the exception type only) |
 | `503` | not now, but worth retrying | anything with `retryable: true` |
 
+Every HTTP listener (control plane, Memory Service, agentd Control API and A2A port, egress
+provider port) ends an unhandled exception at one boundary (`http_errors.ErrorBoundary`). Before
+the response has started, it answers the typed `500` `INTERNAL_001` and logs one ERROR line (the
+route template and the exception type, never the exception text) — the server log gets no
+traceback. After the response has started (a stream cut part-way, for example an upstream that
+drops a model stream), no `500` can be sent: the boundary logs the WARN `response aborted after it
+started` and lets the server close the connection, and the egress proxy also logs `upstream stream
+interrupted` with the upstream it was reading from. A caller that hangs up first is not logged.
+
 A JSON request body that repeats an object key (at any depth) is `400` `VAL_002`, with the
 `key` in `details` — never the value. A body over 1 MiB (the
 materials upload has its own cap that holds worst-case JSON escaping — see the materials route below) is `413`

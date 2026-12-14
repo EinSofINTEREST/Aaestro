@@ -51,7 +51,7 @@ from aaestro.http_auth import (
     require_token,
 )
 from aaestro.http_errors import (
-    QuietClientDisconnect,
+    ErrorBoundary,
     request_validation_error,
     status_for,
     unroutable_problem,
@@ -292,7 +292,6 @@ def create_app(
         openapi_url=None,
         redirect_slashes=False,
     )
-    app.add_middleware(QuietClientDisconnect)
     # 읽기도 보호한다 — 카탈로그에는 env_allowlist 같은 운영 정보가 있다. 토큰은 본문을 읽기
     # 전에 본다 — `Depends` 는 본문 파싱보다 늦어 깨진 본문이 인증보다 먼저 거절된다 (#462)
     api = APIRouter(
@@ -363,26 +362,6 @@ def create_app(
         나갔다 — 서버 장애를 클라이언트 잘못으로 보고한 셈이다.
         """
         return _error_response(err)
-
-    @app.exception_handler(Exception)
-    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
-        """예상 못한 예외를 INTERNAL_001 로 — 예외 문자열은 싣지 않는다."""
-        # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만 싣는다. traceback 은 uvicorn
-        route = request.scope.get("route")
-        log.error(
-            "unhandled exception in control plane",
-            error_code=str(ErrorCode.INTERNAL_001),
-            cause=type(err).__name__,
-            path=getattr(route, "path", None),
-        )
-        return _error_response(
-            AaestroError(
-                category=ErrorCategory.INTERNAL,
-                code=ErrorCode.INTERNAL_001,
-                message="unhandled error in control plane",
-                details={"cause": type(err).__name__},
-            )
-        )
 
     @api.get("/v1/runs")
     async def list_runs(mode: str | None = None) -> list[dict[str, Any]]:
@@ -572,6 +551,13 @@ def create_app(
             render_error=_error_response,
         )
 
+    # 처리하지 못한 예외의 최상위 경계 — 마지막에 붙여 라우팅 전 검사까지 감싼다 (#874 · #980)
+    app.add_middleware(
+        ErrorBoundary,
+        event="unhandled exception in control plane",
+        message="unhandled error in control plane",
+        render=_error_response,
+    )
     app.include_router(api)
     app.include_router(channel_api)
     _mount_ui(app)

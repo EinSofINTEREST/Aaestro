@@ -925,7 +925,9 @@ async def test_a_lone_surrogate_in_a_text_field_is_refused_as_val_002_without_th
     assert [e["status"] for e in service.audit_log[before:]] == ["failed"]
 
 
-async def test_an_uncaught_exception_becomes_internal_001_without_its_text(served, monkeypatch):
+async def test_an_uncaught_exception_becomes_internal_001_without_its_text(
+    served, monkeypatch, caplog
+):
     """#831 — 라우트가 던진 날 예외가 예외 문자열과 함께 새지 않는다."""
     _access, service, _token, _space, indexer, tokens = served
 
@@ -936,7 +938,8 @@ async def test_an_uncaught_exception_becomes_internal_001_without_its_text(serve
     secret = next(iter(tokens._tokens))  # noqa: SLF001
     store = service.store
     app = create_app(service, Recall(indexes=indexer.indexes, store=store), tokens, indexer=indexer)
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    # 앱이 예외를 다시 올리면 여기서 터진다 — 서버 (uvicorn) 가 traceback 을 남기는 경로다 (#980)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
     with capture_logs() as logs:
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
             response = await client.post(
@@ -956,6 +959,8 @@ async def test_an_uncaught_exception_becomes_internal_001_without_its_text(serve
     assert logged["cause"] == "RuntimeError"
     assert logged["path"] == "/v1/append"
     assert "secret value" not in str(logs)
+    assert "secret value" not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 def _raising_app(served, error: BaseException, route: str):
@@ -976,7 +981,7 @@ def _raising_app(served, error: BaseException, route: str):
 async def _call_raising(served, error: BaseException, path: str, route: str):
     """`route` 라는 파라미터 라우트를 앱에 더해 `error` 를 던지게 하고 `path` 로 부른다."""
     app, secret = _raising_app(served, error, route)
-    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=True)
     with capture_logs() as logs:
         async with httpx.AsyncClient(transport=transport, base_url=BASE_URL) as client:
             await client.get(path, headers={"Authorization": f"Bearer {secret}"})

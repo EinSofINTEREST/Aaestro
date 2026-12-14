@@ -6,6 +6,10 @@
 
 1. **Fail Gracefully**
    - 태스크 실패가 데몬/오케스트레이터를 죽이지 않는다 — 최상위 핸들러에서 수습
+   - HTTP 앱의 최상위는 ASGI 경계 하나 (`http_errors.ErrorBoundary`, #980) 다 — 응답 시작 전 예외는
+     typed 500 `INTERNAL_001` 로 끝내고 다시 올리지 않는다 (서버 로그에 traceback · 예외 문자열 없음).
+     응답 시작 뒤 예외는 500 을 보낼 수 없으므로 WARN `response aborted after it started` 를 남기고
+     다시 올린다 (연결은 서버가 끊는다). 호출자가 먼저 끊은 것 (`ClientDisconnect`) 은 조용히 끝낸다
    - 에이전트 실패가 graph state 를 오염시키지 않는다 — checkpoint 경계에서 격리
    - 에러를 삼키지 않는다 — 처리하거나 전파하거나, 둘 중 하나
 
@@ -274,7 +278,7 @@ CHAN_001: 채널 허용 목록 (`spec.users.allow`) 밖 사용자의 메시지 �
 CHAN_002: 메신저 플랫폼 rate limited — Slack · Telegram API 의 HTTP 429 (category: rate_limit, retryable).
           회신 전송 (send) 은 재시도하지 않는다 (05 Retry Rules 5)
 
-INTERNAL_001: 예상치 못한 내부 오류 — 최상위 boundary 가 변환
+INTERNAL_001: 예상치 못한 내부 오류 — 최상위 boundary 가 변환 (응답 시작 전만 — 시작 뒤 예외는 이 코드가 아니다)
 ```
 
 ## Retry Logic

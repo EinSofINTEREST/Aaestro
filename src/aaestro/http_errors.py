@@ -14,8 +14,8 @@
 앱마다 다른 것이 **의도된** 경우는 `overrides` 로 남긴다 — 없애는 것이 목적이
 아니라 한 곳에서 보이게 하는 것이 목적이다.
 
-호출자가 먼저 끊은 요청 (``ClientDisconnect``) 을 조용히 끝내는 층도 여기 하나만 둔다
-(:class:`QuietClientDisconnect`).
+처리하지 못한 예외의 최상위 경계 (호출자가 먼저 끊은 요청을 조용히 끝내는 것 포함) 도 여기
+하나만 둔다 (:class:`ErrorBoundary`).
 """
 
 from __future__ import annotations
@@ -23,16 +23,21 @@ from __future__ import annotations
 from http import HTTPStatus
 from typing import TYPE_CHECKING
 
+import structlog
 from starlette.requests import ClientDisconnect
+from starlette.responses import JSONResponse
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, field_problems
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Callable, Mapping
 
     from fastapi.exceptions import RequestValidationError
     from starlette.exceptions import HTTPException as StarletteHTTPException
-    from starlette.types import ASGIApp, Receive, Scope, Send
+    from starlette.responses import Response
+    from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+log = structlog.get_logger(__name__)
 
 CODE_STATUS: Mapping[str, int] = {
     # 없는 리소스를 400 으로 답하면 호출자가 "요청이 틀렸나" 를 먼저 의심한다
@@ -161,6 +166,7 @@ __all__ = [
     "CATEGORY_STATUS",
     "CODE_STATUS",
     "DEFAULT_STATUS",
+    "ErrorBoundary",
     "FRAMEWORK_BODY_PARSE_DETAIL",
     "RETRYABLE_STATUS",
     "request_validation_error",
@@ -169,22 +175,89 @@ __all__ = [
 ]
 
 
-class QuietClientDisconnect:
-    """ASGI middleware that ends a request quietly once the caller has disconnected.
+def _internal_payload(problem: AaestroError) -> Response:
+    return JSONResponse(
+        status_code=DEFAULT_STATUS, content=problem.payload().model_dump(mode="json")
+    )
 
-    호출자가 먼저 끊은 것은 정상 동작이다 — ERROR · INTERNAL_001 로 세지 않는다. 앱의
-    ``Exception`` 핸들러로는 막지 못한다: ServerErrorMiddleware 가 응답 뒤에 다시 올려 uvicorn 이
-    traceback 을 남긴다. ``ClientDisconnect`` 전용 핸들러도 안 된다: 응답을 시작한 뒤의 끊김
-    (스트림) 을 ExceptionMiddleware 가 ``RuntimeError`` 로 바꾼다. 그래서 둘 사이의 층
-    (``app.add_middleware``) 에서 잡는다. 스트림 도중 끊김이 예외가 되는 것은 ASGI spec ≥ 2.4
-    서버뿐이다 — uvicorn 은 2.3 이라 그 끊김은 예외 없이 조용히 끝난다.
+
+class ErrorBoundary:
+    """ASGI middleware that ends every request the app could not handle — one rule for all apps.
+
+    앱이 처리하지 못한 예외의 최상위 경계 (#980). ``app.add_middleware`` 로 **마지막에** 붙여
+    다른 미들웨어 (인증 · 본문 상한 · 거절 집계) 까지 감싼다. 순서는 예외 종류로 정한다:
+
+    1. ``ClientDisconnect`` — 호출자가 먼저 끊은 것은 정상 동작이다. 응답 시작과 무관하게 조용히
+       끝낸다 (#874).
+    2. 응답 시작 **전** 의 예외 — typed 500 ``INTERNAL_001`` 을 보내고 **다시 올리지 않는다**.
+       ``Exception`` 핸들러로는 안 된다: ServerErrorMiddleware 가 500 뒤에 다시 올려 uvicorn 이
+       ``Exception in ASGI application`` 과 traceback (예외 문자열 포함) 을 남긴다.
+    3. 응답 시작 **뒤** 의 예외 — 500 을 보낼 수 없다. 내부 오류로 읽히지 않게 WARN
+       ``response aborted after it started`` 를 남기고 다시 올린다 (삼키지 않는다 — 연결은 서버가
+       끊는다).
+
+    로그 · 응답에는 예외 종류 이름과 라우트 템플릿만 싣는다 — 예외 문자열과 실제 경로에는 호출자
+    값이 들어간다. ``scope["route"]`` 는 라우터가 같은 scope 에 채우므로 예외 뒤에 읽힌다.
+
+    Args:
+        event: The ERROR log message for an unhandled exception (app-specific).
+        message: The ``INTERNAL_001`` message in the response body.
+        agent: The agent name to put on the log line and the error, if any.
+        render: Builds the 500 response from the error — the app's own error shape.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        event: str,
+        message: str,
+        agent: str | None = None,
+        render: Callable[[AaestroError], Response] = _internal_payload,
+    ) -> None:
         self.app = app
+        self._event = event
+        self._message = message
+        self._fields = {} if agent is None else {"agent": agent}
+        self._agent = agent
+        self._render = render
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
-        try:
+        if scope["type"] != "http":
             await self.app(scope, receive, send)
+            return
+        started = False
+
+        async def watched(message: Message) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, receive, watched)
         except ClientDisconnect:
             return
+        except Exception as err:
+            cause = type(err).__name__
+            path = getattr(scope.get("route"), "path", None)
+            if started:
+                log.warning(
+                    "response aborted after it started", cause=cause, path=path, **self._fields
+                )
+                raise
+            log.error(
+                self._event,
+                error_code=str(ErrorCode.INTERNAL_001),
+                cause=cause,
+                path=path,
+                **self._fields,
+            )
+            problem = AaestroError(
+                category=ErrorCategory.INTERNAL,
+                code=ErrorCode.INTERNAL_001,
+                message=self._message,
+                agent=self._agent,
+                details={"cause": cause},
+            )
+            await self._render(problem)(scope, receive, send)
