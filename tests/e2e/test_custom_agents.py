@@ -23,10 +23,10 @@ from typing import Any
 import pytest
 import yaml
 
-from aaestro.runtime.spec import container_name
 from tests.e2e.conftest import (
     CONTROL_TOKEN,
     REPO_ROOT,
+    agent_container,
     agent_containers,
     api,
     plane_healthy,
@@ -205,13 +205,11 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
         deployment_id = deployment["deployment_id"]
         assert deployment["status"] == "ready", deployment
         assert {a["state"] for a in deployment["agents"]} == {"ready"}, deployment
-        assert (
-            image_of(container_name(deployment_id, "claude-code"))
-            == "aaestro/agent-claude-code:0.1.0"
-        )
+        claude_code = agent_container("claude-code", deployment=deployment_id)
+        assert image_of(claude_code) == "aaestro/agent-claude-code:0.1.0"
         loaded = docker(
             "exec",
-            container_name(deployment_id, "claude-code"),
+            claude_code,
             "python",
             "-c",
             "import agent; print(agent.ClaudeCodeExecutor.__name__)",
