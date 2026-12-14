@@ -327,7 +327,8 @@ modules/decisionsets/research-triage/
 └── 0.1.0/
     ├── decisionset.yaml       # 질문 선언 (필수)
     └── calibration/           # 구간을 정한 라벨 데이터 (권장 — 06 Calibration)
-        └── memory_is_relevant.jsonl
+        ├── memory_is_relevant.jsonl
+        └── report.json        # `aaestro decision calibrate` 산출 — 구간별 정밀도 · 지문
 ```
 
 ### decisionset.yaml
@@ -381,7 +382,7 @@ spec:
 1. **질문 종류는 셋뿐**: `predicate` / `rating` / `choice`. 값 집합은 선언에 닫혀 있다 —
    provider 가 그 밖의 값을 돌려주면 `DEC_004` 이지 새 값이 아니다
 2. **구간은 선언이다**: `act_at` / `reject_at` 은 라벨 데이터로 정하고 파일에 남긴다
-   ([06-testing.md](06-testing.md) Calibration). 코드에 임계값을 두지 않는다.
+   ([06-testing.md](06-testing.md) Calibration). 코드에 임계값을 두지 않는다. 구간은 0.05 격자 위의 값이다.
    `rating` 은 `act_level` 이상 등급의 누적 확률, `choice` 는 1위 보기의 확률로 구간을 읽는다.
    `choice` 의 `reject` 는 반대 보기가 아니라 "어느 보기도 믿을 수 없다" 다 — `uncertain` 과
    같이 원래 경로로 간다 (01 Decision Models 계약)
@@ -617,7 +618,7 @@ spec:
 
 ### Decision Nodes — 판정을 state 에 넣는 노드
 
-> **구현 상태**: 구현됐다 (#598). 스키마는 노드의 `decision:` 을 받고 (`agent` 와 함께만 — `input_map` · `model` 선언은 `VAL_002`), 토폴로지 검증이 `GRAPH_001` 을, 배포 검증이 `MOD_001` · `MOD_004` 를 낸다. `decision.state` 참조와 `output_map` 대상은 state 필드여야 한다 — 배포 검증이 인라인 · `schema` 그래프 모두 state 필드 이름을 넘겨 보므로 (`GRAPH_001`) 일반 노드의 `input_map` 참조와 `output_map` 대상도 거기서 본다. decision 노드를 가리키는 배포 `model_overrides` 는 `VAL_002` 다. `decision.value` · `probability` · `distribution` 은 unavailable 이면 null 이라 nullable state 필드에만 매핑한다 — 인라인은 `default` · `required` 가 없는 필드 (`array` · `object` 제외), `schema` ref 는 타입이 `None` 을 받는 필드. 아니면 `GRAPH_001` (인라인은 토폴로지 검증, `schema` 는 배포 검증). 대상 필드는 출력의 타입도 받아야 한다 (`GRAPH_001`) — `value` 는 predicate 면 boolean · rating · choice 면 문자열 (질문 종류가 decisionset 에 있어 배포 검증), `probability` number (`integer` 아님), `distribution` object, `band` 문자열. 인라인 그래프에는 `distribution` 을 담을 곳이 없다 (인라인 `object` 는 nullable 이 아니라 거절된다). 오케스트레이터가 `TaskRequest.decision` 을 싣고 `decision.` 출력을 state 로 매핑하며, agentd 기본 실행기가 결정 한 번으로 답한다. 남은 것: 규칙 6 의 `timeout_s` 기본값 (`decision.timeout_s`) 은 아직 없다 — 노드 timeout 은 다른 노드와 같은 기본값이다. 커스텀 entrypoint · echo 실행기는 decision 태스크 분기가 없다.
+> **구현 상태**: 구현됐다 (#598). 스키마는 노드의 `decision:` 을 받고 (`agent` 와 함께만 — `input_map` · `model` 선언은 `VAL_002`), 토폴로지 검증이 `GRAPH_001` 을, 배포 검증이 `MOD_001` · `MOD_004` 를 낸다. `decision.state` 참조와 `output_map` 대상은 state 필드여야 한다 — 배포 검증이 인라인 · `schema` 그래프 모두 state 필드 이름을 넘겨 보므로 (`GRAPH_001`) 일반 노드의 `input_map` 참조와 `output_map` 대상도 거기서 본다. decision 노드를 가리키는 배포 `model_overrides` 는 `VAL_002` 다. `decision.value` · `probability` · `distribution` 은 unavailable 이면 null 이라 nullable state 필드에만 매핑한다 — 인라인은 `default` · `required` 가 없는 필드 (`array` · `object` 제외), `schema` ref 는 타입이 `None` 을 받는 필드. 아니면 `GRAPH_001` (인라인은 토폴로지 검증, `schema` 는 배포 검증). 대상 필드는 출력의 타입도 받아야 한다 (`GRAPH_001`) — `value` 는 predicate 면 boolean · rating · choice 면 문자열 (질문 종류가 decisionset 에 있어 배포 검증), `probability` number (`integer` 아님), `distribution` object, `band` 문자열. 인라인 그래프에는 `distribution` 을 담을 곳이 없다 (인라인 `object` 는 nullable 이 아니라 거절된다). 오케스트레이터가 `TaskRequest.decision` 을 싣고 `decision.` 출력을 state 로 매핑하며, agentd 기본 실행기가 결정 한 번으로 답한다. 남은 것: 규칙 6 의 `timeout_s` 기본값 (`decision.timeout_s`) 은 아직 없다 — 노드 timeout 은 다른 노드와 같은 기본값이다. decide 분기가 없는 실행기 (커스텀 entrypoint · echo) 는 decision 태스크를 받으면 실행기에 넘기지 않고 `completed` + `band: uncertain` (`value` · `probability` · `distribution` null) 으로 답하며 WARN 한다 (agentd 서버, `/invoke` · `/stream`). 배포 검증은 decision 노드의 에이전트가 `spec.entrypoint` 를 선언하면 `MOD_002` 로 거절한다.
 
 노드는 LLM 태스크 대신 **결정 하나**를 낼 수 있다. 리뷰 순환의 1차 판정과 분기용 불리언이
 여기서 나온다 ([01-architecture.md](01-architecture.md) Decision Models 쓰임 3·4).

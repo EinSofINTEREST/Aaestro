@@ -142,8 +142,9 @@ mostly handing work back to the LLM path.
 
 1. Check `aaestro_decision_bands_total` per question — one question, or all of them? One
    question means its wording or bands; all of them means the provider or the locale.
-2. Re-run the calibration for that decisionset version (06 Calibration — the labeled set under
-   the module's `calibration/`) and compare the report with the declared `act_at` / `reject_at`.
+2. Re-run the calibration for that decisionset version (`aaestro decision calibrate <ref> --live ...` —
+   06 Calibration, the labeled set under the module's `calibration/`; `--live` calls the provider and
+   costs money) and compare `calibration/report.json` with the declared `act_at` / `reject_at`.
 3. Publish a new decisionset version with corrected bands (patch) or wording (minor). The
    system keeps working meanwhile — `uncertain` always takes the original path.
 

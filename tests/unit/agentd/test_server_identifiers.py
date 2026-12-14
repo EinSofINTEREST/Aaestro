@@ -12,9 +12,12 @@ from aaestro.core.agent import TaskResult
 from aaestro.core.identifiers import identifier_problem
 
 AUTH = {"authorization": "Bearer t"}
+JSON = {"content-type": "application/json"}
 
 
 class _Executor:
+    decides = True
+
     def __init__(self) -> None:
         self.seen: list[str] = []
 
@@ -155,3 +158,44 @@ def test_decision_task_with_node_id_passes():
 
     assert response.status_code == 200
     assert executor.seen == ["t1"]
+
+
+UNCERTAIN = {"value": None, "band": "uncertain", "probability": None, "distribution": None}
+
+
+def test_decision_task_to_an_executor_without_decide_answers_uncertain_on_invoke():
+    class Plain(_Executor):
+        decides = False
+
+    executor = Plain()
+    api = TestClient(create_app(AgentRuntime(agent="a", executor=executor), token="t"))
+    response = api.post(
+        "/v1/invoke", content=body(node_id="screen", decision=DECISION), headers=AUTH | JSON
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "completed"
+    assert response.json()["output"] == UNCERTAIN
+    assert executor.seen == []
+
+
+def test_decision_task_to_an_executor_without_decide_answers_uncertain_on_stream():
+    class Plain(_Executor):
+        decides = False
+
+    executor = Plain()
+    api = TestClient(create_app(AgentRuntime(agent="a", executor=executor), token="t"))
+    response = api.post(
+        "/v1/stream", content=body(node_id="screen", decision=DECISION), headers=AUTH | JSON
+    )
+
+    assert response.status_code == 200
+    events = [
+        json.loads(line.removeprefix("data: "))
+        for line in response.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert [e["type"] for e in events] == ["done"]
+    assert events[0]["status"] == "completed"
+    assert events[0]["output"] == UNCERTAIN
+    assert executor.seen == []

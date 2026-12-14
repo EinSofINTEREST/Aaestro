@@ -60,7 +60,7 @@ BASE_IMAGE_PREFIX = "aaestro/agent-base:"
 IMAGE_PREFIX = "aaestro/agent-"
 MANIFEST_NAME = "manifest.yaml"
 MODULES_NAME = "modules"
-MODULE_TYPES = ("skillsets", "promptsets", "memorysets")
+MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "decisionsets")
 
 SKELETON_DOCKERFILE = f"""\
 # 스켈레톤 기본 — 재료에 Dockerfile 이 없을 때 쓴다 (#265).

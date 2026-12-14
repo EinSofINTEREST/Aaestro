@@ -419,6 +419,9 @@ class Executor:
     태스크를 모델·tool 루프로 실행한다.
     """
 
+    # decision 태스크의 decide 분기가 있다 — agentd 서버가 없는 실행기의 decision 태스크를 막는 기준
+    decides = True
+
     def __init__(
         self,
         *,

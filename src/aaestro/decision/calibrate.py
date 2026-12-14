@@ -1,0 +1,337 @@
+"""Decisionset calibration — precision tables from labelled sets.
+
+decisionset 의 라벨 세트를 provider 로 돌려 구간별 정밀도 표를 만든다 (06 Calibration).
+질문 하나씩 단건으로 묻는다 — 회상 필터 · 회상 입력 판별의 묶은 모양은 보정하지 않는다.
+report 에는 집계만 싣는다 — state 원문 · 행별 확률은 싣지 않는다.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Final
+
+from aaestro.core.decision import Band, QuestionKind
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
+from aaestro.decision.providers.fake import LabelOracleDecisionModel
+from aaestro.decision.uses import state_text
+from aaestro.modules.decisionset import CALIBRATION_DIR
+
+if TYPE_CHECKING:
+    from collections.abc import Collection, Sequence
+
+    from aaestro.core.decision import Decision, Question
+    from aaestro.decision.providers.registry import DecisionProvider
+    from aaestro.modules.decisionset import LoadedDecisionset
+
+MIN_ROWS: Final = 50
+REPORT_FILE: Final = "report.json"
+DEFAULT_TARGET_PRECISION: Final = 0.9
+# 0.05 ~ 0.95, 0.05 간격 — 선언 구간은 이 격자 위의 값이어야 회귀 테스트가 읽는다
+THRESHOLDS: Final = tuple(round(i * 0.05, 2) for i in range(1, 20))
+_GRID_STEP: Final = 0.05
+_GRID_TOLERANCE: Final = 1e-9
+
+Row = tuple[str, bool | str]
+"""(직렬화한 state, 정답 라벨)."""
+
+
+@dataclass(frozen=True)
+class LabelSet:
+    """One question's labelled rows and the fingerprint of what produced them."""
+
+    rows: list[Row]
+    fingerprint: str
+
+
+def grid_key(threshold: float) -> str:
+    """The report key for a threshold (``"0.80"``)."""
+    return f"{threshold:.2f}"
+
+
+def on_grid(threshold: float) -> str | None:
+    """The report key when ``threshold`` lies on the 0.05 grid, else ``None``.
+
+    반올림한 키로 읽지 않는다 — 0.7951 이 "0.80" 칸으로 읽히지 않게.
+    """
+    nearest = round(threshold / _GRID_STEP) * _GRID_STEP
+    return grid_key(nearest) if abs(threshold - nearest) < _GRID_TOLERANCE else None
+
+
+def fingerprint(question: Question, slots: Sequence[str], data: bytes) -> str:
+    """sha256 over a question's declaration and its label file bytes.
+
+    문구 · 종류 · 보기 · 기준 등급 · 조각이나 라벨이 바뀌면 달라진다 — 오래된 report 를 잡는다.
+    """
+    declaration = json.dumps(
+        {
+            "ask": question.ask,
+            "kind": question.kind.value,
+            "options": list(question.options),
+            "act_level": question.act_level,
+            "state": list(slots),
+        },
+        sort_keys=True,
+        ensure_ascii=False,
+    )
+    return hashlib.sha256(declaration.encode() + b"\0" + data).hexdigest()
+
+
+def read_label_sets(
+    loaded: LoadedDecisionset, module_root: Path, *, only: Collection[str] | None = None
+) -> dict[str, LabelSet]:
+    """Read the label sets, checking the calibration requirements.
+
+    로더가 행 형태 · 라벨 값을 이미 검증했다 — 여기서는 보정 요건 (행 수 · 라벨 분포 · 중복)
+    만 본다. state 는 decision 노드와 같은 규칙으로 짓는다 (``uses.state_text``). ``only`` 가
+    없으면 라벨 세트가 없는 질문은 건너뛰고, 있으면 그 질문들만 읽는다 (세트가 없으면 거절).
+
+    Raises:
+        AaestroError: MODULE/``MOD_003`` when a set is too small, misses a label or repeats a
+            state, when a set cannot be read, when a selected question has no set, or when
+            nothing is left to calibrate.
+    """
+    directory = module_root / CALIBRATION_DIR
+    sets: dict[str, LabelSet] = {}
+    for name, question in loaded.questions.items():
+        if only is not None and name not in only:
+            continue
+        path = directory / f"{name}.jsonl"
+        if not path.is_file():
+            if only is not None:
+                raise _rejected(loaded.ref, name, "no label set")
+            continue
+        slots = loaded.manifest.spec.questions[name].state
+        data = path.read_bytes()
+        rows = [
+            (state_text(row["state"], slots), row["label"]) for row in _rows(loaded.ref, name, data)
+        ]
+        _check_set(loaded.ref, question, rows)
+        sets[name] = LabelSet(rows, fingerprint(question, slots, data))
+    if not sets:
+        raise _rejected(loaded.ref, "-", "no label set")
+    return sets
+
+
+def _rows(ref: str, question: str, data: bytes) -> list[dict[str, Any]]:
+    """Rows split and skipped like the loader (``_scan_rows``) — what it accepts, we accept.
+
+    파일 핸들과 같은 줄 나누기 (``\\n`` · ``\\r``) 다 — ``str.splitlines`` 는 문자열 안의
+    U+2028 에서도 잘라 로더가 받은 행을 깬다. 로드 뒤 파일이 바뀌어도 원시 예외를 올리지 않는다.
+    """
+    try:
+        lines = io.StringIO(data.decode("utf-8"), newline=None).readlines()
+        return [json.loads(line) for line in lines if line.strip()]
+    except (ValueError, RecursionError):  # UnicodeDecodeError · JSONDecodeError 포함
+        raise _rejected(ref, question, "unreadable label set") from None
+
+
+def oracle_for(sets: dict[str, LabelSet]) -> LabelOracleDecisionModel:
+    """The fake provider that knows the gold labels of ``sets``."""
+    return LabelOracleDecisionModel({name: dict(s.rows) for name, s in sets.items()})
+
+
+def check_provider(
+    loaded: LoadedDecisionset, sets: dict[str, LabelSet], provider: DecisionProvider
+) -> None:
+    """Refuse, before any call, what the provider would reject part-way through.
+
+    한 행이라도 provider 가 받지 않을 것 (보낼 수 없는 본문 · 질문 종류 · state 길이) 이면 첫
+    호출 전에 거절한다 — 실 provider 에 몇십 번 돈을 낸 뒤 중단되지 않게.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` (``not_encodable``) or DECISION/``DEC_003``,
+            naming the question (no state text).
+    """
+    for name, label_set in sets.items():
+        details = {"module_ref": loaded.ref, "question": name}
+        # provider 가 보낼 수 없어 전송 전에 VAL_002 로 거절할 본문 (짝 없는 surrogate 등) 도 먼저
+        require_encodable(
+            [loaded.questions[name].ask, *(state for state, _ in label_set.rows)],
+            message="calibration set is not encodable",
+            details=details,
+        )
+        if loaded.questions[name].kind not in provider.supported_kinds:
+            raise _over_limit(loaded.ref, name, "question kind not supported")
+        if any(len(state) > provider.max_state_chars for state, _ in label_set.rows):
+            raise _over_limit(loaded.ref, name, "state too long")
+
+
+async def calibrate(
+    loaded: LoadedDecisionset,
+    sets: dict[str, LabelSet],
+    provider: DecisionProvider,
+    *,
+    provider_name: str,
+    model: str | None,
+    target_precision: float = DEFAULT_TARGET_PRECISION,
+) -> dict[str, Any]:
+    """Ask each labelled row once and tabulate precision per band.
+
+    행마다 질문 하나로 provider 를 부르고, 선언 구간과 격자 임계값마다 정밀도를 센다.
+    provider 가 받지 않을 행은 첫 호출 전에 거절하고 (``check_provider``), 그 밖의 provider
+    실패는 그대로 올라간다 — 반쪽 표를 쓰지 않는다.
+    """
+    check_provider(loaded, sets, provider)
+    questions: dict[str, Any] = {}
+    for name, label_set in sets.items():
+        question = loaded.questions[name]
+        answered = [
+            ((await provider.decide(state, [question]))[0], label)
+            for state, label in label_set.rows
+        ]
+        questions[name] = {**_tabulate(question, answered), "fingerprint": label_set.fingerprint}
+    return {
+        "module_ref": loaded.ref,
+        "provider": provider_name,
+        "model": model,
+        "target_precision": target_precision,
+        "questions": questions,
+    }
+
+
+def write_report(module_root: Path, report: dict[str, Any]) -> Path:
+    """Write ``calibration/report.json`` deterministically (same input, same bytes).
+
+    같은 디렉토리의 임시 파일에 쓰고 ``os.replace`` 로 바꾼다 — 반쯤 쓴 report 가 남지 않고,
+    report 자리의 링크를 따라가 다른 파일을 덮지 않는다.
+    """
+    path = module_root / CALIBRATION_DIR / REPORT_FILE
+    text = json.dumps(report, sort_keys=True, indent=2, ensure_ascii=False) + "\n"
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=".report-", suffix=".tmp")
+    temp = Path(name)
+    try:
+        os.fchmod(fd, 0o644)  # mkstemp 의 0600 이 아니라 저장소에 싣는 보통 파일 권한
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        temp.replace(path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def format_report(report: dict[str, Any]) -> str:
+    """A plain-text precision table for the terminal."""
+    lines = [f"{report['module_ref']}  provider={report['provider']}  model={report['model']}"]
+    for name, entry in sorted(report["questions"].items()):
+        declared = entry["declared"]
+        lines += [
+            "",
+            f"{name} ({entry['kind']}, {entry['rows']} rows)",
+            f"  declared act_at={declared['act_at']} reject_at={declared['reject_at']}: "
+            f"act {_cell(declared['act'])}  uncertain {declared['uncertain']['rows']}  "
+            f"reject {_cell(declared['reject'])}",
+            "  threshold  act(p>=t)          reject(p<=t)",
+        ]
+        for key, cell in sorted(entry["thresholds"].items()):
+            lines.append(f"  {key}       {_cell(cell['act']):<18} {_cell(cell['reject'])}")
+    return "\n".join(lines)
+
+
+def _rejected(ref: str, question: str, reason: str) -> AaestroError:
+    # 값은 싣지 않는다 — 위치와 사유만
+    return AaestroError(
+        ErrorCategory.MODULE,
+        ErrorCode.MOD_003,
+        f"calibration set rejected: {reason}",
+        details={"module_ref": ref, "question": question},
+    )
+
+
+def _over_limit(ref: str, question: str, reason: str) -> AaestroError:
+    return AaestroError(
+        ErrorCategory.DECISION,
+        ErrorCode.DEC_003,
+        f"calibration set exceeds the provider: {reason}",
+        details={"module_ref": ref, "question": question},
+    )
+
+
+def _check_set(ref: str, question: Question, rows: list[Row]) -> None:
+    if len(rows) < MIN_ROWS:
+        raise _rejected(ref, question.name, f"fewer than {MIN_ROWS} rows")
+    if len({state for state, _ in rows}) != len(rows):
+        raise _rejected(ref, question.name, "repeated state")
+    seen = {label for _, label in rows}
+    wanted: set[bool | str] = (
+        {True, False} if question.kind is QuestionKind.PREDICATE else set(question.options)
+    )
+    if not wanted <= seen:
+        raise _rejected(ref, question.name, "not every label appears")
+
+
+def _act_correct(question: Question, decision: Decision, label: bool | str) -> bool:
+    if question.kind is QuestionKind.PREDICATE:
+        return label is True
+    if question.kind is QuestionKind.RATING:
+        return _at_or_above_act_level(question, label)
+    return decision.value == label
+
+
+def _at_or_above_act_level(question: Question, label: bool | str) -> bool:
+    if question.act_level is None:  # Question 검증이 막지만 타입 좁히기용
+        raise ValueError("rating needs act_level")
+    return question.options.index(str(label)) >= question.options.index(question.act_level)
+
+
+def _reject_correct(question: Question, label: bool | str) -> bool:
+    if question.kind is QuestionKind.PREDICATE:
+        return label is False
+    return not _at_or_above_act_level(question, label)
+
+
+def _count(hits: list[bool]) -> dict[str, Any]:
+    return {
+        "rows": len(hits),
+        "correct": sum(hits),
+        "precision": sum(hits) / len(hits) if hits else None,
+    }
+
+
+def _tabulate(question: Question, answered: list[tuple[Decision, bool | str]]) -> dict[str, Any]:
+    has_reject = question.kind is not QuestionKind.CHOICE  # choice 의 reject 는 uncertain 이다
+    acts = [(d.probability, _act_correct(question, d, label)) for d, label in answered]
+    rejects = (
+        [(d.probability, _reject_correct(question, label)) for d, label in answered]
+        if has_reject
+        else []
+    )
+    thresholds = {
+        grid_key(t): {
+            "act": _count([ok for p, ok in acts if p >= t]),
+            "reject": _count([ok for p, ok in rejects if p <= t]) if has_reject else None,
+        }
+        for t in THRESHOLDS
+    }
+    bands = [d.band for d, _ in answered]
+    declared = {
+        "act_at": question.bands.act_at,
+        "reject_at": question.bands.reject_at,
+        "act": _count([ok for (_, ok), b in zip(acts, bands, strict=True) if b is Band.ACT]),
+        "uncertain": {"rows": bands.count(Band.UNCERTAIN)},
+        "reject": (
+            _count([ok for (_, ok), b in zip(rejects, bands, strict=True) if b is Band.REJECT])
+            if has_reject
+            else None
+        ),
+    }
+    return {
+        "kind": question.kind.value,
+        "rows": len(answered),
+        "declared": declared,
+        "thresholds": thresholds,
+    }
+
+
+def _cell(count: dict[str, Any] | None) -> str:
+    if count is None:
+        return "-"
+    precision = count["precision"]
+    shown = "n/a" if precision is None else f"{precision:.3f}"
+    return f"{shown} ({count['correct']}/{count['rows']})"

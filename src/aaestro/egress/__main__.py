@@ -97,7 +97,7 @@ def settings(environ: Mapping[str, str]) -> dict[str, Any]:
         mode = EgressMode(raw_mode)
     except ValueError as err:
         raise _config(f"unknown egress mode: {raw_mode}", [MODE_ENV]) from err
-    private = _names(environ.get(PRIVATE_DESTINATIONS_ENV, ""))
+    private = private_destinations(environ)
     return {
         "access_url": url,
         "enforcer_token": token,
@@ -235,7 +235,7 @@ def _decision_providers(
     resolved: dict[str, tuple[Any, tuple[str, ...]]] = {}
     for name, provider in declared.items():
         key_env = decision_key_env(name)
-        keys = _keys(environ, key_env, decision_keys_env(name))
+        keys = decision_keys(environ, name)
         if not keys:
             raise _config("decision provider has no key", [DECISION_PROVIDERS_ENV, key_env])
         plaintext = urlsplit(provider.base_url).scheme == "http"
@@ -272,6 +272,19 @@ def decision_key_env(provider: str) -> str:
 def decision_keys_env(provider: str) -> str:
     """결정 provider 의 복수 키 env 이름 — ``jev`` → ``AAESTRO_EGRESS_DECISION_KEYS_JEV``."""
     return DECISION_KEYS_ENV_PREFIX + provider.upper().replace("-", "_")
+
+
+def decision_keys(environ: Mapping[str, str], provider: str) -> tuple[str, ...]:
+    """결정 provider 의 키들 — 단수 · 복수 env 중 하나 (#360). 없으면 빈 튜플.
+
+    프록시와 ``aaestro decision calibrate --live`` 가 같은 규칙으로 읽는다.
+    """
+    return _keys(environ, decision_key_env(provider), decision_keys_env(provider))
+
+
+def private_destinations(environ: Mapping[str, str]) -> frozenset[str]:
+    """평문 ``http`` 를 받을 수 있게 명시한 사설 목적지 (``plaintext_allowed`` 의 입력)."""
+    return _names(environ.get(PRIVATE_DESTINATIONS_ENV, ""))
 
 
 def _provider_keys(environ: Mapping[str, str], name: str, setting: str) -> dict[str, Any]:
