@@ -229,7 +229,8 @@ async def leased[T](
 
     구동하는 동안 임대를 미룬다 (`hold_lease`). 임대를 잃으면 ``work`` 를 취소하고 None 을
     돌려준다 — mission 구동과 service 루프가 같이 쓴다 (#723). 바깥의 취소 (drain · 종료) 가
-    겹치면 그대로 올린다.
+    겹치면 그대로 올린다. ``work`` 가 예외로 끝나면 저장소의 소유자를 확인해 임대를 잃었으면
+    None, 아니면 그 예외를 그대로 올린다 (#872).
     """
     task = asyncio.current_task()
     if task is None:  # pragma: no cover - 이벤트 루프 밖에서는 부를 수 없다
@@ -252,8 +253,33 @@ async def leased[T](
             raise
         task.uncancel()
         return None
+    except Exception:
+        # holder 는 work 가 처음 양보할 때에야 돈다 — 실패를 올리기 전에 저장소에 묻는다 (#872)
+        if _lease_gone(store, lease, handle):
+            _mark_lost(handle)
+            return None
+        raise
     finally:
         await stop_holder(holder, handle)
+
+
+def _lease_gone(store: RunStore, lease: RunLease, handle: RunHandle) -> bool:
+    """임대를 이미 잃었는가 — 확인이 실패하면 잃지 않은 것으로 본다 (원래 실패를 가리지 않게)."""
+    if handle.lease_lost:
+        return True
+    try:
+        record = store.get(handle.run_id)
+    except Exception as err:
+        log.warning(
+            "run lease check failed",
+            graph=handle.graph,
+            run_id=handle.run_id,
+            iteration=handle.iteration,
+            error_code=err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001,
+            exc_info=err,
+        )
+        return False
+    return record is None or record.owner != lease.owner
 
 
 async def stop_holder(holder: asyncio.Task[None], handle: RunHandle) -> None:

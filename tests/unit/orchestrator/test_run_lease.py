@@ -896,3 +896,70 @@ async def test_leased_does_not_swallow_a_holder_base_exception():
         await run_module.leased(InMemoryRunStore(), lease, handle, work)
 
     assert _holder_warnings(logs) == []
+
+
+# --- #872: work 가 실패하면 올리기 전에 임대를 확인한다 ---------------------------------
+
+
+def _held() -> tuple[InMemoryRunStore, RunLease, run_module.RunHandle]:
+    store = InMemoryRunStore()
+    store.upsert(owned(owner="a", lease_until=T0 + DEFAULT_RUN_LEASE_S))
+    handle = run_module.RunHandle(
+        run_id="svc",
+        graph="feed-monitor",
+        mode=topology().mode,
+        lease_until=T0 + DEFAULT_RUN_LEASE_S,
+    )
+    return store, RunLease(owner="a", clock=Clock()), handle
+
+
+def _steal(store: InMemoryRunStore) -> None:
+    # upsert 는 소유자를 못 바꾼다 — 기록을 직접 바꾼다
+    record = store.get("svc")
+    store._records["svc"] = RunRecord(**{**record.__dict__, "owner": "b"})
+
+
+async def test_leased_returns_none_when_work_fails_after_the_lease_was_taken():
+    # 양보하지 않는 work — holder 는 한 번도 돌지 않았다
+    store, lease, handle = _held()
+
+    async def work() -> str:
+        _steal(store)
+        raise ValueError("node failed")
+
+    assert await run_module.leased(store, lease, handle, work) is None
+    assert handle.lease_lost
+
+
+async def test_leased_raises_the_work_error_while_the_lease_is_held():
+    store, lease, handle = _held()
+
+    async def work() -> str:
+        raise ValueError("node failed")
+
+    with pytest.raises(ValueError, match="node failed"):
+        await run_module.leased(store, lease, handle, work)
+    assert not handle.lease_lost
+
+
+class UnreadableStore(InMemoryRunStore):
+    """기록 조회가 터진다 — 임대 확인 실패."""
+
+    def get(self, run_id: str) -> RunRecord | None:
+        raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x")
+
+
+async def test_leased_raises_the_work_error_when_the_lease_check_fails():
+    store = UnreadableStore()
+    store.upsert(owned(owner="a", lease_until=T0 + DEFAULT_RUN_LEASE_S))
+    _, lease, handle = _held()
+
+    async def work() -> str:
+        raise ValueError("node failed")
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(ValueError, match="node failed"):
+        await run_module.leased(store, lease, handle, work)
+
+    [warning] = [e for e in logs if e["event"] == "run lease check failed"]
+    assert warning["error_code"] == ErrorCode.STOR_003
+    assert not handle.lease_lost
