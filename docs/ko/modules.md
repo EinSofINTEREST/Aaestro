@@ -924,7 +924,7 @@ modules/decisionsets/research-triage/0.1.0/
   프록시와 같은 키 env (`AAESTRO_EGRESS_DECISION_KEY_<NAME>` 또는 `..._KEYS_<NAME>`, 없으면 `CFG_001`) 가
   필요하다. provider 가 받지 않는 질문 종류 · state 길이는 첫 호출 전에 `DEC_003` 이다 (Jev 는 `predicate`
   만 — 나머지는 `--question` 으로 빼고 돌린다). 일부 질문만 돌리면 보고서는 그 질문들로만 덮인다. 회상 필터 ·
-  회상 기억 판별의 묶은 모양 (` (memory i)`) 은 보정하지 않는다 (후속 #TBD-bundled). 유닛 테스트는 provider 호출
+  회상 기억 판별의 묶은 모양 (` (memory i)`) 은 보정하지 않는다 (후속 #989). 유닛 테스트는 provider 호출
   없이 보고서를 읽어 선언 구간이 0.05 격자 위이고 정밀도가 0.9 (테스트 상수) 이상인지, 보고서의 지문 · 구간이
   현재 파일과 같은지 본다 — 다르면 재보정한다.
 - 질문의 `bands` 는 `defaults.bands` 위에 필드 단위로 병합된다 (`bands: {act_at: 0.7}` 이면

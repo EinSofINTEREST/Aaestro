@@ -1013,7 +1013,7 @@ modules/decisionsets/research-triage/0.1.0/
   `..._KEYS_<NAME>`, else `CFG_001`). A question kind or state length the provider does not accept is
   `DEC_003` before the first call (Jev takes `predicate` only — pass the others out with `--question`);
   a partial run overwrites the report with just those questions. The batched shape used by the recall
-  filter and the recalled-memory screen (` (memory i)`) is not calibrated (follow-up #TBD-bundled).
+  filter and the recalled-memory screen (` (memory i)`) is not calibrated (follow-up #989).
   A unit test reads the report with no provider call: declared bands must sit on the 0.05 grid with
   precision at or above 0.9 (a test constant), and the report's fingerprints and bands must match the
   current files — otherwise recalibrate.

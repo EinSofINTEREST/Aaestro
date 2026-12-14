@@ -309,7 +309,7 @@ decisionset 의 `act_at` / `reject_at` 은 추측이 아니라 **라벨 데이�
    **`--live` 만 설정의 실 provider 를 부른다** — 비용이 드는 명시적 작업이다 (08 규약 5 — 실 API
    호출은 사전 확인). provider 가 받지 않는 질문 종류 (Jev 는 predicate 만) 는 첫 호출 전에 `DEC_003` 이라
    `--question` 으로 빼고 돌린다. CI 에서는 돌지 않는다. 회상 필터 · 회상 기억 입력 판별의 묶은 모양은
-   보정하지 않는다 (후속 #TBD-bundled)
+   보정하지 않는다 (후속 #989)
 3. **locale 검증**: provider 의 `locales` 는 그 언어의 라벨 세트로 calibration 을 통과한
    언어만 적는다. 한국어 질문을 쓰려면 한국어 라벨 세트로 먼저 확인한다 — provider 문서가
    말하지 않는 것을 믿지 않는다
