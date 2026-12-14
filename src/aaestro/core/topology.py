@@ -792,7 +792,7 @@ def _check_decision_nodes(topology: GraphTopology) -> None:
 
 
 def _check_input_maps(topology: GraphTopology, state_fields: frozenset[str]) -> None:
-    """state 참조 (input_map · decision.state) 와 decision 노드 output_map 대상이 schema 에 있다."""
+    """state 참조 (input_map · decision.state) 와 모든 노드의 output_map 대상이 schema 에 있다."""
     for node in topology.spec.nodes:
         where, sources = (
             ("decision.state", node.decision.state)
@@ -810,13 +810,11 @@ def _check_input_maps(topology: GraphTopology, state_fields: frozenset[str]) -> 
                     node_id=node.id,
                     details_key=target_key,
                 )
-        if node.decision is None:
-            continue
-        # decision 노드의 결과는 output_map 의 키로 state 에 병합된다 — 없는 필드면 GRAPH_003 이다
+        # 노드 결과는 output_map 의 키로 state 에 병합된다 — 없는 필드면 GRAPH_003 이다
         for state_key in node.output_map:
             if state_key not in state_fields:
                 raise _topology_error(
-                    "decision node output_map targets an unknown state field",
+                    "output_map targets an unknown state field",
                     graph=topology.name,
                     node_id=node.id,
                     details_key=state_key,

@@ -914,7 +914,7 @@ modules/decisionsets/research-triage/0.1.0/
   있다 (`input_map` · `model` 은 선언 불가, `VAL_002`). 토폴로지 검증 (`GRAPH_001`): 조건 없는 out-edge 가
   있어야 하고, `output_map` 은 `decision.value|band|probability|distribution` 만 읽으며, `state` 참조와
   `output_map` 대상은 state 필드여야 한다 (배포 검증이 인라인 · `schema` 그래프 모두 state 필드 이름을 넘기므로
-  일반 노드의 `input_map` 참조도 거기서 본다). 배포 검증 (finding `decision_nodes`): 노드 에이전트가
+  일반 노드의 `input_map` 참조와 `output_map` 대상도 거기서 본다). 배포 검증 (finding `decision_nodes`): 노드 에이전트가
   `spec.decision` 을 선언하고 질문이 해석돼야 하며 (`MOD_001`), `state` 조각이 어긋나면 `MOD_004` 다.
   decision 노드를 가리키는 배포 `model_overrides` 는 `VAL_002` 다 (모델을 돌리지 않는다). Control API 는
   `node_id` 없이 `decision` 을 실은 태스크를 `VAL_002` (400, details `{field: decision, reason:

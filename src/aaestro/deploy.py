@@ -1155,9 +1155,9 @@ class DeployValidator:
     def _check_mode_rules(self, topology: GraphTopology) -> list[Finding]:
         """mission 은 END 도달, service 는 idle 정책 — 검증기에 위임한다.
 
-        state 필드 이름도 넘겨 ``input_map`` · ``decision.state`` 참조와 decision 노드의
-        ``output_map`` 대상을 본다. 스키마를 해석하지 못하면 그 검사만 건너뛴다 — 해석 실패는
-        state_compaction · decision_outputs 와 run 시작이 보고한다.
+        state 필드 이름도 넘겨 ``input_map`` · ``decision.state`` 참조와 노드의
+        ``output_map`` 대상 (모든 노드) 을 본다. 스키마를 해석하지 못하면 그 검사만 건너뛴다 —
+        해석 실패는 state_compaction · decision_outputs 와 run 시작이 보고한다.
         """
         try:
             fields: frozenset[str] | None = state_fields(
