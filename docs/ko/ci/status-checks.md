@@ -22,7 +22,7 @@
 | `Lint` | `ci-quality.yml` / `lint` | `make lint` — ruff check + ruff format --check | Yes |
 | `Type Check` | `ci-quality.yml` / `typecheck` | `make typecheck` — mypy (`src/aaestro/core` strict) | Yes |
 | `Test` | `ci-quality.yml` / `test` | `make test` — pytest unit + 커버리지 70% 강제 | Yes |
-| `Integration Test` | `ci-quality.yml` / `integration` | `make test-integration` — Docker 기반 통합 테스트 | Yes |
+| `Integration Test` | `ci-quality.yml` / `integration` | `make test-integration` — Docker 기반 통합 테스트. Postgres 16 · redis-stack 서비스 컨테이너로 checkpointer 테스트를 실행 | Yes |
 | `Commit Lint` | `ci-convention.yml` / `commit-lint` | PR 의 모든 커밋 메시지 `[카테고리]:` 포맷 강제 | Yes |
 | `PR Title Lint` | `ci-convention.yml` / `pr-title-lint` | PR 타이틀 `[카테고리#이슈번호] 제목` (또는 `[카테고리#이슈번호]: 제목`) 엄격 강제 (PR only) | Yes |
 | `Linked Issue Check` | `ci-convention.yml` / `linked-issue` | closing reference 최소 1개 검증 (`closingIssuesReferences.totalCount ≥ 1`, PR only; bot allowlist 적용) | Yes |
