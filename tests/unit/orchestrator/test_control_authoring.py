@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import os
 import shutil
+import threading
 from pathlib import Path
 
 import httpx
 import pytest
 import yaml
 
-from aaestro.authoring import Author
+from aaestro.authoring import DECLARATION_LOCK_NAME, Author
 from aaestro.catalog import Catalog
 from aaestro.core.errors import ErrorCode
 from aaestro.core.manifest import GroupManifest, ModelOverride
@@ -17,6 +21,7 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.declarations import publish_global_memorysets
 
+HANG_GUARD_S = 3.0
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -379,3 +384,39 @@ async def test_get_group_is_a_valid_declaration(api):
     assert served["apiVersion"] == "aaestro/v1" and "api_version" not in served
     # 그룹은 PUT 이 없다 — 같은 스키마가 응답을 그대로 다시 받는지로 왕복을 본다
     assert GroupManifest.model_validate(served).model_dump(mode="json", by_alias=True) == served
+
+
+async def test_a_save_waiting_on_the_declaration_lock_does_not_stall_other_requests(
+    api, workspace, monkeypatch
+):
+    """다른 프로세스가 선언 잠금을 쥔 동안에도 같은 앱의 다른 요청이 답한다 (#848)."""
+    lock_fd = os.open(workspace / "graphs" / DECLARATION_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o644)
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    released = threading.Event()
+    at_lock = threading.Event()
+    real_flock = fcntl.flock
+
+    def observed_flock(fd: int, operation: int) -> None:
+        at_lock.set()
+        real_flock(fd, operation)
+
+    def release() -> None:
+        released.set()
+        os.close(lock_fd)  # 닫으면 잠금이 풀린다
+
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
+    # 루프가 잠금에서 서 버리는 회귀에서도 테스트가 끝나도록 — 그 경우 health 는 풀린 뒤에야 답한다
+    guard = threading.Timer(HANG_GUARD_S, release)
+    guard.start()
+    saving = asyncio.create_task(api.put("/v1/graphs/pipeline", json=graph_doc("pipeline")))
+    try:
+        assert await asyncio.to_thread(at_lock.wait, HANG_GUARD_S), "save never reached the lock"
+        health = await asyncio.wait_for(api.get("/v1/health"), timeout=HANG_GUARD_S)
+        assert health.status_code == 200
+        assert not released.is_set(), "health answered only after the lock was released"
+        assert not saving.done()
+    finally:
+        guard.cancel()
+        if not released.is_set():
+            release()
+    assert (await asyncio.wait_for(saving, timeout=HANG_GUARD_S)).status_code == 200

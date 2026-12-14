@@ -848,7 +848,8 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
         """그래프와 에이전트를 **함께** 검증하고 함께 쓴다 — 에이전트 버전을 올리면서
         그것을 참조하는 그래프를 같이 올릴 때 따로는 어느 순서로도 통과하지 못한다."""
         draft = _parsed(body, Declarations)
-        written = author.save_all(
+        written = await asyncio.to_thread(
+            author.save_all,
             graphs={n: _parsed(g, GraphTopology) for n, g in draft.graphs.items()},
             agents={n: _parsed(a, AgentManifest) for n, a in draft.agents.items()},
         )
@@ -856,16 +857,16 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
 
     @api.put("/v1/graphs/{name}")
     async def put_graph(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        path = author.save_graph(name, _parsed(body, GraphTopology))
+        path = await asyncio.to_thread(author.save_graph, name, _parsed(body, GraphTopology))
         return {"name": name, "path": str(path)}
 
     @api.delete("/v1/graphs/{name}", status_code=status.HTTP_204_NO_CONTENT)
     async def delete_graph(name: str) -> None:
-        author.delete_graph(name)
+        await asyncio.to_thread(author.delete_graph, name)
 
     @api.put("/v1/agents/{name}")
     async def put_agent(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        path = author.save_agent(name, _parsed(body, AgentManifest))
+        path = await asyncio.to_thread(author.save_agent, name, _parsed(body, AgentManifest))
         return {"name": name, "path": str(path)}
 
     @api.get("/v1/agents/{name}/materials")
@@ -875,11 +876,11 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
     @api.put("/v1/agents/{name}/materials")
     async def put_materials(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
         request = _parsed(body, MaterialUpload)
-        return _materials_view(author.save_materials(name, request.files))
+        return _materials_view(await asyncio.to_thread(author.save_materials, name, request.files))
 
     @api.delete("/v1/agents/{name}/materials", status_code=status.HTTP_204_NO_CONTENT)
     async def delete_materials(name: str) -> None:
-        author.delete_materials(name)
+        await asyncio.to_thread(author.delete_materials, name)
 
     @api.delete(
         "/v1/agents/{name}",
@@ -905,7 +906,7 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
     )
     async def delete_agent(name: str) -> Response:
         """선언을 지운다 — 빈 디렉토리는 함께, 사람이 둔 파일이 남으면 그 목록을 답한다 (#258)."""
-        retained = author.delete_agent(name)
+        retained = await asyncio.to_thread(author.delete_agent, name)
         if not retained:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         return JSONResponse(status_code=status.HTTP_200_OK, content={"retained": retained})
