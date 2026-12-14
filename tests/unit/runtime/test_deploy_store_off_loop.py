@@ -8,8 +8,10 @@ SQLite 저장소는 잠금을 기다리며 수 초까지 설 수 있다 — 루�
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -419,3 +421,117 @@ async def test_a_teardown_reading_while_another_finished_does_not_stop_again(
 
     assert first.status == second.status == DeploymentStatus.STOPPED
     assert stops == stopped_once, "끝난 배포를 다시 정지했다"
+
+
+async def test_a_teardown_seeing_a_finished_creation_also_cancels_the_start(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """생성 태스크가 끝난 뒤 · deploy 가 돌아오기 전에 해체가 추적표를 읽어도 뒤이은 기동을 끊는다.
+
+    끝난 생성 태스크만 기다리면 deploy 가 그 사이 등록한 기동을 놓쳐, 해체가 STOPPED 를 적은 뒤
+    기동이 READY 로 덮고 레플리카가 남는다."""
+    store = InMemoryDeploymentStore()
+    manager = manager_on(workspace, docker, store)
+    real_create = manager._create  # noqa: SLF001
+    tearing: list[asyncio.Task[DeploymentRecord]] = []
+
+    async def create_then_teardown(record: DeploymentRecord, *args):
+        created = await real_create(record, *args)
+        # 해체의 첫 스텝이 이 생성 태스크가 끝난 뒤 · deploy 가 재개하기 전에 돌게 한다
+        tearing.append(asyncio.create_task(manager.teardown(record.deployment_id)))
+        await asyncio.sleep(0)
+        return created
+
+    monkeypatch.setattr(manager, "_create", create_then_teardown)
+
+    deploying = asyncio.create_task(manager.deploy("two"))
+    await until(lambda: bool(tearing))
+    stopped = await tearing[0]
+    outcome = (await asyncio.gather(deploying, return_exceptions=True))[0]
+
+    assert isinstance(outcome, AaestroError), f"기동이 해체 뒤에 끝났다: {outcome!r}"
+    assert outcome.code == ErrorCode.RT_010
+    assert stopped.status == DeploymentStatus.STOPPED
+    assert store.get(stopped.deployment_id).status == DeploymentStatus.STOPPED
+    assert manager.launcher.launched == {}
+    await manager.launcher.stop_all()
+
+
+async def test_a_deploy_canceled_after_creation_before_it_resumes_leaves_no_starting(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """생성이 끝나고 deploy 가 그 결과를 받기 전에 요청이 끊겨도 STARTING 을 남기지 않는다."""
+    store = InMemoryDeploymentStore()
+    manager = manager_on(workspace, docker, store)
+    real_create = manager._create  # noqa: SLF001
+    deploying: list[asyncio.Task[DeploymentRecord]] = []
+
+    async def create_then_cancel(record: DeploymentRecord, *args):
+        created = await real_create(record, *args)
+        # 생성 태스크가 끝난 직후 · deploy 의 재개보다 먼저 취소가 닿는다
+        asyncio.get_running_loop().call_soon(deploying[0].cancel)
+        return created
+
+    monkeypatch.setattr(manager, "_create", create_then_cancel)
+
+    deploying.append(asyncio.create_task(manager.deploy("two")))
+    with pytest.raises(asyncio.CancelledError):
+        await deploying[0]
+
+    (record,) = store.list()
+    assert record.status == DeploymentStatus.FAILED
+    assert not manager.in_use("graph", "two")
+    assert docker.created == []
+
+
+async def test_a_deploy_does_not_wait_on_executor_threads_held_by_declaration_saves(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """선언 잠금을 쥔 배포가 기본 executor 를 기다리지 않는다 — 저장 라우트가 그 worker 를 다 쥔다.
+
+    저장 (`to_thread`) 은 worker 안에서 배포가 쥔 flock 을 기다린다. 배포가 같은 executor 에 일을
+    넣으면 빈 worker 를 기다리고 worker 는 배포를 기다리는 교착이다 — 생성은 취소도 받지 않는다.
+    flock 대기는 스레드 밖에서 풀 수 없어 테스트가 멈추므로, 배포가 잠금을 놓을 때 열리는
+    문으로 대신한다."""
+    loop = asyncio.get_running_loop()
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=1))
+    manager = manager_on(workspace, docker, InMemoryDeploymentStore())
+    real_validate, real_locked = Author.validate, Author.declarations_locked
+    released = threading.Event()  # 배포가 선언 잠금을 놓으면 열린다 — 저장이 기다리는 flock 의 대역
+    saves: list[asyncio.Future[bool]] = []
+
+    @contextlib.contextmanager
+    def locked_then_released(self: Author):
+        with real_locked(self) as held:
+            yield held
+        if held:
+            released.set()
+
+    def validate_while_a_save_waits(self: Author, *args, **kwargs):
+        # 배포가 잠금을 쥔 순간 — 저장 라우트가 하나뿐인 worker 를 잡고 잠금에서 선다
+        saves.append(loop.run_in_executor(None, released.wait, HANG_GUARD_S))
+        return real_validate(self, *args, **kwargs)
+
+    monkeypatch.setattr(Author, "declarations_locked", locked_then_released)
+    monkeypatch.setattr(Author, "validate", validate_while_a_save_waits)
+
+    deploying = asyncio.create_task(manager.deploy("two"))
+    try:
+        done, _ = await asyncio.wait({deploying}, timeout=5)
+    finally:
+        released.set()
+        await asyncio.gather(deploying, *saves, return_exceptions=True)
+
+    assert deploying in done, "배포가 저장 라우트가 쥔 worker 를 기다렸다"
+    assert deploying.result().status == DeploymentStatus.READY
+    assert saves[0].result() is True, "저장이 배포의 잠금이 풀리기 전에 끝났다"
+    await manager.launcher.stop_all()

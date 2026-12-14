@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import dataclasses
 import functools
@@ -885,7 +886,43 @@ class DeploymentManager:
         relayed = await self._relayed_providers()
         # 선언 읽기부터 기록까지 선언 저장과 같은 잠금 안에서 — 검증한 선언과 마운트되는 선언이
         # 같고, 기록이 생긴 뒤의 저장은 `in_use` 가 막는다 (#849). 이 구간의 await 는 저장소 ·
-        # 빌드 조회를 루프 밖으로 넘긴 것뿐이다 (#825) — 선언 저장이 모두 루프 밖이라 안전하다
+        # 빌드 조회를 루프 밖으로 넘긴 것뿐이다 (#825). 기본 executor 가 아니라 이 배포만의
+        # 스레드로 넘긴다 — 선언 저장 (`to_thread`) 이 기본 executor 의 worker 를 모두 쥔 채
+        # 이 잠금을 기다리면 그 worker 를 기다리는 배포와 교착이다
+        held = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="deploy-declarations"
+        )
+        try:
+            record, topology, manifests = await self._record_held(
+                graph_name, model_overrides, relayed, held
+            )
+        finally:
+            held.shutdown(wait=False)  # 남은 호출은 끝까지 돌고 스레드가 그 뒤에 끝난다
+        # 생성 태스크가 끝난 뒤 여기까지 await 가 없다 — 해체가 추적표에서 빠진 틈을 보지 않는다.
+        # 생성이 끝나고 이 요청이 다시 돌기 전에 온 해체는 끝난 생성 태스크만 기다렸다 — 기동을
+        # 올리면 그 해체가 모르는 기동이 STOPPED 를 READY 로 덮는다 (#825)
+        if record.deployment_id in self._teardowns:
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_010,
+                message="deployment was torn down while it was starting",
+                details={"deployment_id": record.deployment_id},
+            )
+        try:
+            return await self._tracked(
+                record.deployment_id, self._start(record, topology, manifests)
+            )
+        finally:
+            self._rolling_back.discard(record.deployment_id)
+
+    async def _record_held(
+        self,
+        graph_name: str,
+        model_overrides: Mapping[str, ModelOverride] | None,
+        relayed: tuple[frozenset[str], frozenset[str] | None] | None,
+        held: concurrent.futures.Executor,
+    ) -> tuple[DeploymentRecord, GraphTopology, list[AgentManifest]]:
+        """선언 잠금 안에서 검증하고 STARTING 기록을 만든다 — 저장소 호출은 ``held`` 스레드로."""
         async with self._declarations_held(graph_name):
             overrides = dict(model_overrides or {})
             topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
@@ -900,7 +937,7 @@ class DeploymentManager:
 
             manifests = self._agents_of(topology)
             # 기록을 남기기 전에 — 거절된 배포는 실패한 배포가 아니라 시작되지 않은 배포다
-            await asyncio.to_thread(self._check_images, manifests)
+            await _settle_on(held, self._check_images, manifests)
             _check_volume_paths(manifests)
             self._check_sidecars(manifests)
             self._check_token_mode(topology)
@@ -927,7 +964,15 @@ class DeploymentManager:
             # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
             # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794).
             # 생성도 기동처럼 추적한다 — 생성을 기다리는 사이 온 해체가 끊고 기다리게 (#825)
-            if not await self._tracked(record.deployment_id, self._create(record)):
+            try:
+                created = await self._tracked(record.deployment_id, self._create(record, held))
+            except asyncio.CancelledError:
+                # 생성 태스크가 끝난 뒤 · 이 요청이 다시 돌기 전에 끊기면 `_create` 의 정리가 돌지
+                # 않는다 — 기동하지 않을 STARTING 이 선언을 붙잡지 않게 닫는다 (이미 닫혔거나 남이
+                # 바꾼 기록은 `_abandon` 이 건드리지 않는다)
+                await _settle_on(held, self._abandon, record)
+                raise
+            if not created:
                 raise AaestroError(
                     category=ErrorCategory.STORAGE,
                     code=ErrorCode.STOR_003,
@@ -935,13 +980,7 @@ class DeploymentManager:
                     retryable=True,  # 다시 보내면 새 id 를 받는다
                     details={"deployment_id": record.deployment_id},
                 )
-        # 생성 태스크가 끝난 뒤 여기까지 await 가 없다 — 해체가 추적표에서 빠진 틈을 보지 않는다
-        try:
-            return await self._tracked(
-                record.deployment_id, self._start(record, topology, manifests)
-            )
-        finally:
-            self._rolling_back.discard(record.deployment_id)
+        return record, topology, manifests
 
     async def _tracked[T](self, deployment_id: str, work: Coroutine[Any, Any, T]) -> T:
         """기동 단계를 안쪽 태스크로 돌리고 추적표에 올린다 — 해체가 요청이 아니라 그 단계만 끊는다.
@@ -968,12 +1007,12 @@ class DeploymentManager:
             if self._starts.get(deployment_id) is task:
                 del self._starts[deployment_id]
 
-    async def _create(self, record: DeploymentRecord) -> bool:
+    async def _create(self, record: DeploymentRecord, held: concurrent.futures.Executor) -> bool:
         """기록을 만든다 — 끊겨도 스레드의 생성은 끝까지 가므로 그 STARTING 을 FAILED 로 닫는다."""
         try:
-            return await _settle(self.store.create, record)
+            return await _settle_on(held, self.store.create, record)
         except asyncio.CancelledError:
-            await _settle(self._abandon, record)
+            await _settle_on(held, self._abandon, record)
             raise
 
     async def _start(
@@ -2719,7 +2758,19 @@ async def _settle[**P, T](call: Callable[P, T], *args: P.args, **kwargs: P.kwarg
     부른 쪽의 정리 (되감기 · 해체) 가 아직 끝나지 않은 쓰기보다 먼저 읽고 쓴다. 그래서 호출이
     끝날 때까지 기다린 뒤 취소를 다시 올린다 (결과 · 실패는 버린다 — 부른 쪽은 끊겼다).
     """
-    running = asyncio.ensure_future(asyncio.to_thread(call, *args, **kwargs))
+    return await _finish(asyncio.ensure_future(asyncio.to_thread(call, *args, **kwargs)))
+
+
+async def _settle_on[**P, T](
+    executor: concurrent.futures.Executor, call: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """`_settle` 과 같되 기본 executor 가 아니라 ``executor`` 의 스레드에서 돈다."""
+    loop = asyncio.get_running_loop()
+    return await _finish(loop.run_in_executor(executor, functools.partial(call, *args, **kwargs)))
+
+
+async def _finish[T](running: asyncio.Future[T]) -> T:
+    """스레드의 호출을 끝까지 기다리고, 그 사이 온 취소는 호출이 끝난 뒤에 올린다."""
     interrupted = False
     while not running.done():
         try:
