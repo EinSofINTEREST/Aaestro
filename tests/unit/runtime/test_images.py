@@ -303,6 +303,18 @@ async def test_a_build_assembles_the_declared_layout(builder, docker):
     assert "modules/promptsets/solo/0.1.0/promptset.yaml" in context
 
 
+async def test_a_build_carries_the_decisionsets_root(builder, workspace, docker):
+    """#992 — 빌드 컨텍스트에 decisionsets 가 실려야 구운 이미지의 agentd 가 모듈을 찾는다."""
+    write(
+        workspace / "modules" / "decisionsets" / "triage" / "0.1.0" / "decisionset.yaml",
+        {"kind": "Decisionset"},
+    )
+
+    await builder.build("custom")
+
+    assert "modules/decisionsets/triage/0.1.0/decisionset.yaml" in docker.contexts[0]
+
+
 async def test_the_baked_manifest_is_the_declared_file_byte_for_byte(builder, workspace, docker):
     """재직렬화는 flow 스타일과 주석을 잃고 크기가 부푼다 (#795)."""
     raw = (
