@@ -247,10 +247,12 @@ class AgentLauncher:
     """이름 표 조회가 실패해 해제를 미룬 (배포, 에이전트, 레플리카, 포트) — 다음 정지 ·
     기동 (어느 배포든) 이 다시 판정한다 (#922). 호출처는 그 뒤 기록을 지우므로 여기 남기지
     않으면 포트가 영영 예약된다."""
-    _replacing: set[tuple[str, str, int]] = field(default_factory=set, init=False)
-    """교체 (`_replace`) 중인 (배포, 에이전트, 레플리카) — 옛 레플리카를 `launched` 에서 내린 뒤
-    새 기동이 `_admitted` 에 오르기까지 자리를 쥔다. 그 사이 넘겨받은 컨테이너 제거가 끝나면
-    (`orphan_removed`) 다른 기록에는 남지 않는다 (#922)."""
+    _claiming: dict[tuple[str, str, int], int] = field(default_factory=dict, init=False)
+    """기동이 자리를 쥐러 가는 중인 (배포, 에이전트, 레플리카) → 겹친 수 (#922).
+
+    `start` 는 넘겨받은 컨테이너를 지우는 await 동안, 교체 (`_replace`) 는 옛 레플리카를 `launched`
+    에서 내린 뒤 새 기동이 끝날 때까지 센다. 그 사이 제거가 끝나면 (`orphan_removed`) 자리는
+    `launched` · `_admitted` · `_orphans` 어디에도 없어 이 기록만 쥔다."""
     _sidecars_gone: set[tuple[str, str]] = field(default_factory=set, init=False)
     """미룬 정리를 기다리는 동안 해체가 사이드카 제거를 확인한 (배포, 에이전트) — 그 정리가 예약을
     다시 잡지 않게 한다 (끝난 배포의 예약은 놓을 길이 없다).
@@ -331,7 +333,12 @@ class AgentLauncher:
             if (o.deployment, o.handle.agent, o.replica) == (deployment, agent, replica)
             and o.a2a_port is not None
         ]
-        await self._remove_orphans(deployment, agent, replica=replica, release_ports=False)
+        # 지우는 await 동안 자리를 기록한다 — 이 뒤 `_admitted` 등록까지는 await 가 없다
+        self._claim((deployment, agent, replica))
+        try:
+            await self._remove_orphans(deployment, agent, replica=replica, release_ports=False)
+        finally:
+            self._unclaim((deployment, agent, replica))
         # 같은 **레플리카**를 두 번 띄우면 첫 핸들을 덮어 컨테이너가 미아가 된다.
         # 다른 레플리카는 별개의 컨테이너이므로 허용한다 (01 Scalability)
         # 기동 중인 같은 레플리카도 — 덮어쓰면 첫 기동의 quota 예약이 사라진다
@@ -619,8 +626,8 @@ class AgentLauncher:
         끝날 때 (`_settle`) 다시 본다 (#686).
         """
         key = (deployment, agent, replica)
-        if key in self._replacing:
-            # 교체가 같은 포트로 다시 세운다 — 미룬 항목은 남겨 교체가 끝난 뒤의 판정에 맡긴다
+        if key in self._claiming:
+            # 기동이 같은 포트로 이 자리를 쥐러 가는 중 — 미룬 항목은 남겨 그 뒤의 판정에 맡긴다
             return
         self._ports_deferred.discard((deployment, agent, replica, port))
         if self.ports is None or key in self.launched or key in self._admitted:
@@ -645,12 +652,21 @@ class AgentLauncher:
             return
         self.ports.release(deployment, agent, replica=replica, port=port)
 
+    def _claim(self, key: tuple[str, str, int]) -> None:
+        self._claiming[key] = self._claiming.get(key, 0) + 1
+
+    def _unclaim(self, key: tuple[str, str, int]) -> None:
+        self._claiming[key] -= 1
+        if not self._claiming[key]:
+            del self._claiming[key]
+
     def _retry_deferred_ports(self) -> None:
         """조회 실패로 미룬 포트 해제를 전부 다시 판정한다 — 또 실패하면 남는다 (#922).
 
         자기 자리만 보지 않는다: 기동 실패로 FAILED 가 된 배포는 정지 · 기동이 다시 오지 않으므로
         다른 배포의 정지 · 기동이 대신 본다. 판정은 `release_if_unowned` 의 소유 조건 그대로라
-        뜬 · 기동 중 · 교체 중 (`_replacing`) · 정리 중 · 넘겨받은 자리의 포트는 놓지 않는다.
+        뜬 · 기동 중 · 자리를 쥐러 가는 기동 (`_claiming`) · 정리 중 · 넘겨받은 자리의 포트는
+        놓지 않는다.
         """
         for d, a, r, port in sorted(self._ports_deferred):
             self.release_if_unowned(d, a, r, port)
@@ -989,7 +1005,7 @@ class AgentLauncher:
         deployment, agent, replica = launched.deployment, launched.agent, launched.replica
         await self._unwatch(launched)
         replaced = False
-        self._replacing.add((deployment, agent, replica))
+        self._claim((deployment, agent, replica))
         try:
             if not launched.stopped:
                 # 지우기 전에만 볼 수 있다 — 교체된 컨테이너는 사라지고 OOM 이 unhealthy 로 묻힌다
@@ -1019,7 +1035,7 @@ class AgentLauncher:
             )
             replaced = True
         finally:
-            self._replacing.discard((deployment, agent, replica))
+            self._unclaim((deployment, agent, replica))
             # 실패와 취소 모두 — 취소된 교체도 정지가 이 레플리카를 정리해야 한다
             if not replaced:
                 self.launched.setdefault((deployment, agent, replica), launched)
