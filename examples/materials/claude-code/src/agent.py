@@ -28,7 +28,7 @@ if TYPE_CHECKING:
     from aaestro.core.agent import TaskRequest
     from aaestro.core.events import TaskEvent
 
-COMMAND_ENV = "AAESTRO_CLAUDE_COMMAND"
+COMMAND_ENV = "CLAUDE_CODE_COMMAND"
 """CLI 호출 명령 — 플래그가 바뀌어도 이미지 교체로 끝나도록 env 로 받는다."""
 
 DEFAULT_COMMAND = "claude -p --output-format json --permission-mode bypassPermissions"

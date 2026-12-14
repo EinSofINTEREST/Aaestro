@@ -178,7 +178,7 @@ async def test_a_nonzero_exit_fails_the_task_without_raising(monkeypatch):
 @pytest.mark.parametrize(
     ("command", "message"),
     [
-        ('claude -p "unbalanced', "AAESTRO_CLAUDE_COMMAND is not a valid command line"),
+        ('claude -p "unbalanced', "CLAUDE_CODE_COMMAND is not a valid command line"),
         ("/nonexistent/claude -p", "claude code could not be started"),
     ],
     ids=["malformed-command", "missing-executable"],

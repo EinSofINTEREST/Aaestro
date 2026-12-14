@@ -50,7 +50,7 @@ BUILD_DEADLINE_S = 900.0
 @pytest.fixture
 def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
     """모듈 전용 control plane — claude-code 의 CLI 를 대역으로 바꾼 설정."""
-    config_dir = write_config(tmp_path, agent_env={"AAESTRO_CLAUDE_COMMAND": FAKE_CLI})
+    config_dir = write_config(tmp_path, agent_env={"CLAUDE_CODE_COMMAND": FAKE_CLI})
     process = start_plane(config_dir)
     try:
         until(plane_healthy, what="control plane health")

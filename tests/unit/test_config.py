@@ -725,3 +725,9 @@ def test_secrets_config_from_env_overrides(tmp_path):
 
     assert config.runtime.secrets.source == "files"
     assert config.runtime.secrets.dir == "/run/secrets/aaestro"
+
+
+def test_runtime_agent_env_refuses_wiring_keys() -> None:
+    with pytest.raises(ValidationError):
+        RuntimeConfig.model_validate({"agent_env": {"AAESTRO_A2A_PEERS": "x"}})
+    assert RuntimeConfig.model_validate({"agent_env": {"SOME_URL": "x"}}).agent_env
