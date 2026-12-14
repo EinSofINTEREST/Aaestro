@@ -243,6 +243,10 @@ class AgentLauncher:
     _cursors: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
     _starting: dict[tuple[str, str], int] = field(default_factory=dict, init=False)
     _forget_deferred: set[tuple[str, str]] = field(default_factory=set, init=False)
+    _ports_deferred: set[tuple[str, str, int, int]] = field(default_factory=set, init=False)
+    """이름 표 조회가 실패해 해제를 미룬 (배포, 에이전트, 레플리카, 포트) — 그 자리의 다음 정지 ·
+    기동이 다시 판정한다 (#922). 호출처는 그 뒤 기록을 지우므로 여기 남기지 않으면 포트가 영영
+    예약된다."""
     _sidecars_gone: set[tuple[str, str]] = field(default_factory=set, init=False)
     """미룬 정리를 기다리는 동안 해체가 사이드카 제거를 확인한 (배포, 에이전트) — 그 정리가 예약을
     다시 잡지 않게 한다 (끝난 배포의 예약은 놓을 길이 없다).
@@ -453,6 +457,9 @@ class AgentLauncher:
                 if not started and not replacing:
                     for port in cleared:
                         self.release_if_unowned(deployment, agent, replica, port)
+                if not replacing:
+                    # 교체는 실패하면 원래 레플리카가 같은 포트로 돌아오므로 판정하지 않는다 (#676)
+                    self._retry_deferred_ports(deployment, agent, replica=replica)
             finally:
                 # 포트 정리가 넘어져도 기동 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다
                 self._starting[slot] -= 1
@@ -608,12 +615,14 @@ class AgentLauncher:
         끝날 때 (`_settle`) 다시 본다 (#686).
         """
         key = (deployment, agent, replica)
+        self._ports_deferred.discard((deployment, agent, replica, port))
         if self.ports is None or key in self.launched or key in self._admitted:
             return
         try:
             name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
         except Exception as err:  # noqa: BLE001 — 소유를 모르면 놓지 않는다
             # 엔진이 그 이름으로 정리 중일 수 있다 — 쥔 채로 두고 다음 정지 · 기동이 다시 본다
+            self._ports_deferred.add((deployment, agent, replica, port))
             log.warning(
                 "a2a port kept; name lookup failed",
                 deployment_id=deployment,
@@ -628,6 +637,12 @@ class AgentLauncher:
         if any((o.deployment, o.handle.agent, o.replica) == key for o in self._orphans.values()):
             return
         self.ports.release(deployment, agent, replica=replica, port=port)
+
+    def _retry_deferred_ports(self, deployment: str, agent: str, *, replica: int | None) -> None:
+        """조회 실패로 미룬 포트 해제를 다시 판정한다 — 또 실패하면 남는다 (#922)."""
+        for d, a, r, port in sorted(self._ports_deferred):
+            if (d, a) == (deployment, agent) and replica in (None, r):
+                self.release_if_unowned(d, a, r, port)
 
     def orphans_of(self, agent: str, *, deployment: str) -> list[ContainerHandle]:
         """이 배포의 이 에이전트의 넘겨받은 컨테이너 중 아직 지워지지 않은 것."""
@@ -1488,6 +1503,7 @@ class AgentLauncher:
                 self.release_if_unowned(deployment, agent, launched.replica, launched.a2a_port)
         # 끊긴 재시작의 교체 기동이 남긴 것까지 — 위의 재시작 취소 뒤라야 보인다 (#654)
         await self._remove_orphans(deployment, agent, replica=replica)
+        self._retry_deferred_ports(deployment, agent, replica=replica)
 
         # 토큰은 (배포, 에이전트) 단위다 — 레플리카가 남아 있거나 기동 중이면 아직 버리지 않는다
         if not self.replicas_of(agent, deployment=deployment):
