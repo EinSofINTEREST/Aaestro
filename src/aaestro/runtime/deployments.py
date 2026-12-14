@@ -15,7 +15,6 @@ import contextlib
 import dataclasses
 import functools
 import json
-import math
 import secrets
 import sqlite3
 import threading
@@ -811,19 +810,22 @@ class DeploymentManager:
         shortcut: 짧은 간격의 폴링이라 저장이 끊임없이 이어지면 배포가 늦어진다 — 저장 라우트가
         루프 밖 (``to_thread``, #848) 으로 옮겨지면 스레드에서 기다리는 잠금으로 바꿀 수 있다.
         """
-        polls = 0
+        started: float | None = None
+        warned = False
         while True:
             with self.author.declarations_locked() as held:
                 if held:
                     yield
                     return
-            # 시계가 아니라 다시 묻은 횟수로 센다 — 주입된 sleep 이 실제로 기다리지 않아도 같다
-            polls += 1
-            if polls == math.ceil(DECLARATION_LOCK_WARN_S / DECLARATION_LOCK_POLL_S):
+            # 다시 묻은 횟수가 아니라 경과로 잰다 — 바쁜 루프에서 sleep 이 늦게 돌아와도 실제 대기다
+            now = self.clock()
+            started = now if started is None else started
+            if not warned and now - started >= DECLARATION_LOCK_WARN_S:
+                warned = True
                 log.warning(
                     "deploy waiting for the declaration store lock",
                     graph=graph,
-                    waited_ms=round(polls * DECLARATION_LOCK_POLL_S * 1000),
+                    waited_ms=round((now - started) * 1000),
                 )
             await self.sleep(DECLARATION_LOCK_POLL_S)
 

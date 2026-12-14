@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import threading
 from pathlib import Path
 from typing import Any
@@ -39,7 +40,6 @@ from tests.unit.runtime.test_deployments import (  # noqa: F401 — pytest fixtu
 )
 
 HANG_GUARD_S = 30  # 정상 경로는 기다리지 않는다 — 잠금이 없을 때 걸리지 않게 하는 상한일 뿐이다
-CUT_IN_WAIT_S = 0.2  # 재료 요청이 끼어들 틈 — 잠금이 있으면 이만큼 기다린 뒤 배포가 이어진다
 DOCKERFILE = "FROM aaestro/agent-base:0.1.0\n"
 
 
@@ -138,7 +138,9 @@ class CuttingImages:
     """배포가 재료를 처음 물을 때 (`_check_images`) 다른 스레드의 재료 요청을 끼워 넣는다 (#849).
 
     `needs_build` 는 재료 저장소를 그대로 읽는다 — 기록 뒤 `_provision` 이 다시 물을 때
-    끼어든 요청이 보인다. 잠금이 있으면 요청은 배포의 기록까지 막혔다가 배포 중으로 거절된다.
+    끼어든 요청이 보인다. 배포는 끼어든 스레드가 선언 잠금 획득 (`flock`) 에 닿았거나 재료 연산을
+    끝냈다는 신호를 받은 뒤에만 검사에서 돌아온다 — 시간으로 맞추지 않는다. 잠금이 있으면 그
+    스레드는 배포의 기록까지 막혔다가 배포 중으로 거절되고, 없으면 연산이 검사와 기록 사이에 끝난다.
     """
 
     def __init__(self, materials: InMemoryMaterialStore, cut_in: Any) -> None:
@@ -146,21 +148,23 @@ class CuttingImages:
         self.cut_in = cut_in
         self.outcome: list[object] = []
         self.thread: threading.Thread | None = None
+        self.progressed = threading.Event()  # 잠금에 닿았거나 · 연산이 끝났다
 
     def needs_build(self, agent: str, version: str) -> bool:
         if agent == "alpha" and self.thread is None:
-            done = threading.Event()
 
             def run() -> None:
                 try:
                     self.outcome.append(self.cut_in())
                 except AaestroError as err:
                     self.outcome.append(err.code)
-                done.set()
+                self.progressed.set()
 
             self.thread = threading.Thread(target=run)
             self.thread.start()
-            done.wait(CUT_IN_WAIT_S)
+            assert self.progressed.wait(HANG_GUARD_S), (
+                "끼어든 재료 요청이 잠금에도 끝에도 닿지 않았다"
+            )
         found = self.materials.get(agent, version)
         return bool(found and found.files)
 
@@ -168,12 +172,21 @@ class CuttingImages:
         return built(agent) if agent == "alpha" else None
 
 
-async def deploy_with_cut_in(manager, materials, cut_in):  # noqa: F811
+async def deploy_with_cut_in(manager, materials, cut_in, monkeypatch):  # noqa: F811
     images = CuttingImages(materials, cut_in)
+    real_flock = fcntl.flock
+
+    def observed_flock(fd: int, operation: int) -> None:
+        if threading.current_thread() is images.thread:
+            images.progressed.set()  # 잠금을 기다리기 **전에** 알린다 — 그 뒤 막힌다
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
     manager.images = images
     record = await manager.deploy("two")
     assert images.thread is not None
     images.thread.join(HANG_GUARD_S)
+    assert not images.thread.is_alive(), "끼어든 재료 요청이 끝나지 않았다"
     return record, images.outcome
 
 
@@ -181,6 +194,7 @@ async def test_a_materials_delete_cannot_cut_between_the_image_check_and_the_rec
     manager,  # noqa: F811
     workspace,  # noqa: F811
     docker,  # noqa: F811
+    monkeypatch,
 ):
     """(a) 검사가 본 재료를 삭제가 지우면 커스텀 에이전트가 base 이미지로 뜬다 — 삭제는 거절된다."""
     materials = InMemoryMaterialStore()
@@ -188,7 +202,7 @@ async def test_a_materials_delete_cannot_cut_between_the_image_check_and_the_rec
     author = Author(catalog=Catalog.under(workspace), materials=materials, in_use=manager.in_use)
 
     _, outcome = await deploy_with_cut_in(
-        manager, materials, lambda: author.delete_materials("alpha")
+        manager, materials, lambda: author.delete_materials("alpha"), monkeypatch
     )
     try:
         assert image_of(docker, "alpha") == "aaestro/agent-alpha:0.1.0", "검사와 다른 이미지로 떴다"
@@ -203,13 +217,17 @@ async def test_a_first_materials_save_cannot_cut_between_the_image_check_and_the
     manager,  # noqa: F811
     workspace,  # noqa: F811
     docker,  # noqa: F811
+    monkeypatch,
 ):
     """(b) 검사가 재료 없음을 본 뒤 첫 저장이 끼면 굽지 않은 태그로 뜬다 — 저장은 거절된다."""
     materials = InMemoryMaterialStore()
     author = Author(catalog=Catalog.under(workspace), materials=materials, in_use=manager.in_use)
 
     _, outcome = await deploy_with_cut_in(
-        manager, materials, lambda: author.save_materials("alpha", {"Dockerfile": DOCKERFILE})
+        manager,
+        materials,
+        lambda: author.save_materials("alpha", {"Dockerfile": DOCKERFILE}),
+        monkeypatch,
     )
     try:
         assert image_of(docker, "alpha") == DEFAULT_BASE_IMAGE, (
@@ -222,29 +240,42 @@ async def test_a_first_materials_save_cannot_cut_between_the_image_check_and_the
 
 
 async def test_a_long_wait_for_the_declaration_lock_warns_once(manager):  # noqa: F811
-    """다른 쪽이 잠금을 오래 쥐면 배포는 실패하지 않고 기다리되, WARN 을 한 번만 남긴다."""
-    threshold = round(DECLARATION_LOCK_WARN_S / DECLARATION_LOCK_POLL_S)
+    """잠금을 오래 기다려도 배포는 실패하지 않고, 경과가 임계를 넘은 뒤 WARN 을 한 번만 남긴다.
+
+    시계만 앞으로 돌린다 — 실제로 기다리지 않고, 다시 묻은 횟수 (4) 가 명목 횟수 (100) 에 한참
+    못 미쳐도 경과로 판정되는지 본다 (바쁜 루프에서 sleep 이 늦게 돌아오는 경우).
+    """
+    event = "deploy waiting for the declaration store lock"
     holder = manager.author.declarations_locked()
     assert holder.__enter__()
-    polls = 0
+    now = 0.0
+    # 못 잡을 때마다 (시점 → 다음 시점): 임계 전 · 임계를 넘김 · 더 지남 · 그 뒤 놓는다
+    advances = iter([DECLARATION_LOCK_WARN_S - 0.1, DECLARATION_LOCK_WARN_S + 0.2, 60.0])
+    warned_at_each_poll: list[int] = []
 
-    async def counting_sleep(delay: float) -> None:
-        nonlocal polls
+    async def stepping_sleep(delay: float) -> None:
+        nonlocal now
         if delay == DECLARATION_LOCK_POLL_S:
-            polls += 1
-            if polls == threshold * 3:  # 임계를 넘겨 한참 기다린 뒤에 놓는다
+            warned_at_each_poll.append(sum(e["event"] == event for e in logs))
+            nxt = next(advances, None)
+            if nxt is None:
                 holder.__exit__(None, None, None)
+            else:
+                now = nxt
         await asyncio.sleep(0)
 
-    manager.sleep = counting_sleep
+    manager.sleep = stepping_sleep
+    manager.clock = lambda: now
     with capture_logs() as logs:
         record = await asyncio.wait_for(manager.deploy("two"), HANG_GUARD_S)
     try:
-        warned = [e for e in logs if e["event"] == "deploy waiting for the declaration store lock"]
+        # 0초 · 4.9초에는 없고, 5.2초에 한 번, 60초에도 더 없다
+        assert warned_at_each_poll == [0, 0, 1, 1]
+        warned = [e for e in logs if e["event"] == event]
         assert len(warned) == 1
         assert warned[0]["log_level"] == "warning"
         assert warned[0]["graph"] == "two"
-        assert warned[0]["waited_ms"] == round(DECLARATION_LOCK_WARN_S * 1000)
+        assert warned[0]["waited_ms"] == round((DECLARATION_LOCK_WARN_S + 0.2) * 1000)
         assert record.graph == "two"
     finally:
         await manager.launcher.stop_all()
