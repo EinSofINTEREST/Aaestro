@@ -85,8 +85,9 @@ CREATE TABLE IF NOT EXISTS run_decisions (
 )
 """
 """승인 게이트의 결정 이력 (#1000) — 행은 ``decide`` 가 run 갱신과 한 트랜잭션에서만 남기고
-바뀌지 않는다. 한 대기에 결정이 하나뿐인 것은 run 갱신의 조건이 지킨다 — 게이트 id 는 다시 쓰일
-수 있어 (재개 · 다음 iteration) 키가 아니다. 순서는 삽입 순서 (``seq``) 다."""
+바뀌지 않는다. 한 대기에 결정이 하나뿐인 것은 run 갱신의 조건이, 게이트 id 가 run 안에서 한 번뿐인
+것은 ``park`` 의 조건이 지킨다 — 그래서 이 표에는 유일 제약을 두지 않는다 (decide 의 삽입이 충돌로
+실패해 run 이 대기에 갇히지 않게). 순서는 삽입 순서 (``seq``) 다."""
 _DECISIONS_INDEX = "CREATE INDEX IF NOT EXISTS run_decisions_run ON run_decisions (run_id)"
 
 _INHERITED_INDEX = (
@@ -145,6 +146,8 @@ class Gate:
     """A pending human decision on one node (#1000).
 
     run 이 기다리는 승인 게이트 한 건 — 값은 싣지 않는다 (``summary`` 는 필드 이름 → 추정 토큰 수).
+    ``gate_id`` 는 run 안에서 한 번만 쓴다 — 결정 요청이 대기 한 번을 가리키게 저장소의 ``park`` 가
+    결정된 id 를 거절한다. 다음 조각의 호출자가 대기마다 새 id 를 만든다.
     """
 
     gate_id: str
@@ -397,6 +400,9 @@ class RunStore(Protocol):
 
         ``owner`` 가 소유자이고 run 이 진행 중 (running · draining) 일 때만 ``waiting_human`` 으로
         바꾸고 임대를 놓으며 (만료 0) 게이트를 남긴다. 아니면 아무것도 바꾸지 않고 False.
+        게이트 id 는 run 안에서 한 번만 쓴다 — 결정 이력에 같은 id 가 있으면 False 다 (앞선 대기를
+        겨냥한 늦은 결정이 다음 대기를 결정하지 못하게). 다음 조각의 호출자가 대기마다
+        새 id 를 만든다.
         """
         ...
 
@@ -577,9 +583,14 @@ class InMemoryRunStore:
             self.renew(run_id, owner, 0.0)
 
     def park(self, run_id: str, owner: str, gate: Gate) -> bool:
-        """결정 대기로 둔다 — 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
+        """결정 대기로 둔다 — 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다.
+
+        게이트 id 는 run 안에서 한 번만 쓴다 — 다음 조각의 호출자가 대기마다 새 id 를 만든다.
+        """
         existing = self._records.get(run_id)
         if existing is None or existing.owner != owner or not existing.live:
+            return False
+        if any(e.gate.gate_id == gate.gate_id for e in self._decisions.get(run_id, ())):
             return False
         self._records[run_id] = RunRecord(
             **{
@@ -916,7 +927,10 @@ class SqliteRunStore:
             raise _storage_error("run lease could not be released", err, run_id=run_id) from err
 
     def park(self, run_id: str, owner: str, gate: Gate) -> bool:
-        """결정 대기로 둔다 — 조건과 쓰기가 한 UPDATE 라 프로세스 사이에도 원자적."""
+        """결정 대기로 둔다 — 조건과 쓰기가 한 UPDATE 라 프로세스 사이에도 원자적.
+
+        게이트 id 는 run 안에서 한 번만 쓴다 — 다음 조각의 호출자가 대기마다 새 id 를 만든다.
+        """
         live = sorted(LIVE_STATUSES)
         marks = ", ".join("?" for _ in live)
         try:
@@ -926,6 +940,9 @@ class SqliteRunStore:
                 UPDATE runs SET status = ?, lease_until = 0, pending_gate = ?, pending = ?,
                                 transitions = transitions + 1, updated_at = ?
                 WHERE run_id = ? AND owner = ? AND status IN ({marks})
+                    AND NOT EXISTS (
+                        SELECT 1 FROM run_decisions WHERE run_id = ? AND gate_id = ?
+                    )
                 """,  # noqa: S608 — 자리표시자 개수만 만든다, 값은 바인딩
                     (
                         WAITING_HUMAN,
@@ -935,6 +952,8 @@ class SqliteRunStore:
                         run_id,
                         owner,
                         *live,
+                        run_id,
+                        gate.gate_id,
                     ),
                 )
         except sqlite3.Error as err:

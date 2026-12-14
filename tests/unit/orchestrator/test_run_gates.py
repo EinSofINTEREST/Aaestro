@@ -376,21 +376,48 @@ def test_a_drain_request_reaches_a_waiting_run(store):
     assert (record.status, record.drain) == ("waiting_human", True)
 
 
-def test_a_reused_gate_id_leaves_a_line_per_decision_in_order(store):
+def test_a_decided_gate_id_cannot_be_parked_again(store):
+    """게이트 id 는 run 안에서 한 번만 쓴다 — 결정 요청이 대기 한 번을 가리키게."""
+    running(store)
+    store.park("run-1", OWNER, gate("g1"))
+    store.decide("run-1", "g1", verdict(), owner=OWNER, lease_until=LATER)
+    before = store.get("run-1")
+
+    assert not store.park("run-1", OWNER, gate("g1", iteration=4))
+    # 앞선 대기를 겨냥한 늦은 거절이 다음 대기를 멈추지 못한다
+    assert not store.decide("run-1", "g1", verdict("reject"), owner="proc-b", lease_until=LATER)
+
+    assert store.get("run-1") == before
+    assert len(store.decisions("run-1")) == 1
+
+
+def test_a_late_decision_for_an_earlier_wait_does_not_stop_the_next_one(store):
+    running(store)
+    store.park("run-1", OWNER, gate("g1"))
+    assert store.decide("run-1", "g1", verdict(), owner=OWNER, lease_until=LATER)
+    assert store.park("run-1", OWNER, gate("g2", iteration=4))
+    before = store.get("run-1")
+
+    # iteration 3 을 겨냥했던 늦은 · 재시도된 거절
+    assert not store.decide("run-1", "g1", verdict("reject"), owner="proc-b", lease_until=LATER)
+
+    assert store.get("run-1") == before
+    assert [e.gate.gate_id for e in store.decisions("run-1")] == ["g1"]
+
+
+def test_decisions_read_in_the_order_they_were_left(store):
     running(store)
     store.park("run-1", OWNER, gate("g1"))
     store.decide(
         "run-1", "g1", verdict("approve", decided_at=900.0), owner=OWNER, lease_until=LATER
     )
-    store.park("run-1", OWNER, gate("g1", iteration=4))
-    store.decide("run-1", "g1", verdict("edit", decided_at=100.0), owner=OWNER, lease_until=LATER)
-
-    entries = store.decisions("run-1")
+    store.park("run-1", OWNER, gate("g2", iteration=4))
+    store.decide("run-1", "g2", verdict("edit", decided_at=100.0), owner=OWNER, lease_until=LATER)
 
     # 순서는 결정 시각이 아니라 남긴 순서다
-    assert [(e.gate.iteration, e.decision.verdict) for e in entries] == [
-        (3, "approve"),
-        (4, "edit"),
+    assert [(e.gate.gate_id, e.decision.verdict) for e in store.decisions("run-1")] == [
+        ("g1", "approve"),
+        ("g2", "edit"),
     ]
 
 

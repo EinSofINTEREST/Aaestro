@@ -195,7 +195,8 @@
      살아 있으면 (이 프로세스의 것이라도) `GRAPH_006` 이다. 소유자 없는 옛 mission 기록은 만료로 본다
    - 노드 `approval` 이 멈춘 run 은 `waiting_human` 이다. 대기 중에는 임대와 슬롯을 쥐지 않고, 결정의
      조건부 갱신 (`RunStore.decide` — 같은 게이트의 결정은 하나만 이기고 이력 한 줄과 한 트랜잭션) 이 임대를
-     가져와 checkpoint 에서 잇는다. 재개 (`claim` · `reopen`) 는 대기 중인 run 을 가져가지 않는다 (`GRAPH_006`).
+     가져와 checkpoint 에서 잇는다. 한 대기에 결정은 하나이고 게이트 id 는 대기마다 새것이다 — `park` 가
+     이미 결정된 id 를 거절해 앞선 대기를 겨냥한 늦은 결정이 다음 대기를 결정하지 못한다. 재개 (`claim` · `reopen`) 는 대기 중인 run 을 가져가지 않는다 (`GRAPH_006`).
      > **구현 상태**: 승인 게이트는 아직 구현 전이다 (#362) — run 저장소의 상태 · 원자 연산 (`park` · `decide` ·
      > 결정 이력) 만 있고 (#1000), 대기 상태를 만드는 노드 선언 · interrupt 감지 · API 는 없다
    - 누적하는 리스트 state 는 그래프의 `state.compaction` 선언으로 **iteration 사이에서만**
