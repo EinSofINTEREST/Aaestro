@@ -17,7 +17,7 @@ from pydantic import ValidationError
 
 from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
-from aaestro.memory.entry import MemoryEntry, draft_from
+from aaestro.memory.entry import MemoryEntry, draft_from, search_filter_from
 from aaestro.memory.recall import (
     ScoredEntry,
     apply_budget,
@@ -269,17 +269,32 @@ class HttpMemoryAccess:
 
         Args:
             query: The search text.
-            **kwargs: ``spaces`` / ``k`` / ``run_id`` — ``run_id`` 는 이 검색이 속한 태스크의
-                run 이다. 한 클라이언트를 동시 태스크가 함께 쓰므로 인스턴스가 아니라 호출이
-                싣는다 (#610).
+            **kwargs: ``spaces`` / ``k`` / ``filters`` (``MemoryFilter``, 선택 전에 적용) /
+                ``run_id`` — 그 밖의 키는 ``VAL_002`` 다.
+                ``run_id`` 는 이 검색이 속한 태스크의 run 이다. 한 클라이언트를 동시 태스크가
+                함께 쓰므로 인스턴스가 아니라 호출이 싣는다 (#610).
 
         Returns:
             Scored entries, best-first.
         """
+        unknown = sorted(set(kwargs) - {"spaces", "k", "filters", "run_id"})
+        if unknown:
+            # 조용히 버리면 필터를 준 호출이 필터 없이 결과를 받는다 (#748)
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="memory search got unknown arguments",
+                agent=self.agent,
+                details={"unknown_count": len(unknown)},
+            )
         payload: dict[str, Any] = {"query": query}
         for key in ("spaces", "k"):
             if key in kwargs and kwargs[key] is not None:
                 payload[key] = kwargs[key]
+        if kwargs.get("filters") is not None:
+            payload["filters"] = search_filter_from(kwargs["filters"], agent=self.agent).model_dump(
+                mode="json"
+            )
 
         found = await self._post("/v1/search", payload, run_id=kwargs.get("run_id"))
         return [

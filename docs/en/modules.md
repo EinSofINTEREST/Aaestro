@@ -96,6 +96,9 @@ Memory goes through `ctx.memory` (`search` · `append`) — bound to the task's 
 passes `run_id` (doing so is `VAL_002`); it is `None` when the agent has no memory access (#695).
 For a task received over A2A, `ctx.memory` reads and writes carry the run only when the registry
 confirmed the caller is a node of that run (`ctx.memory_run_id`, #765); otherwise they go without it.
+`ctx.memory.search(query, spaces=…, k=…, filters=MemoryFilter(kinds=[…], tags=[…]))` applies `filters`
+before the top `k` is picked (an entry's kind is one of `kinds` and it carries every tag in `tags`);
+a malformed filter or any other argument is `VAL_002` (#860).
 
 **Import `SkillContext` at runtime, not under `TYPE_CHECKING`.** The tool schema is
 derived from your signature via `get_type_hints()`. If a name in the annotations cannot
@@ -236,7 +239,7 @@ Answer it.
   would invite the model to run a side-effecting tool again with the same arguments. The body
   is JSON: `{"error": {"code", "category", "retryable", "message", "cause": {"type", "message"}}}`
   — `cause` only when the error carries a non-empty underlying exception (an MCP server's own
-  reason travels here); `details` is never included. Text written by the tool side (`message`,
+  reason travels here; an `OSError`-family cause carries `type` only, since its text holds paths; other cause texts may still contain paths, so tool authors keep paths out of messages); `details` is never included. Text written by the tool side (`message`,
   `cause.message`) is untrusted: secrets are masked with the same rules as the logs, it is cut
   at 1000 characters, and the whole body has its notation neutralized like any other tool
   result. The stream's `tool_result` event still carries the error, the tool metric still counts
@@ -1000,7 +1003,7 @@ modules/decisionsets/research-triage/0.1.0/
   `agent` (no `input_map` or `model`, `VAL_002`). Topology validation (`GRAPH_001`): the node needs an
   unconditional out-edge, `output_map` may read only `decision.value|band|probability|distribution`, and
   both the `state` references and the `output_map` targets must be state fields (deployment validation
-  passes the state field names for inline and `schema` graphs alike, so `input_map` references of ordinary
+  passes the state field names for inline and `schema` graphs alike, so `input_map` references and `output_map` targets of ordinary
   nodes are checked there too). Deployment validation (finding `decision_nodes`): the node's
   agent must declare `spec.decision` and resolve the question (`MOD_001`); mismatched `state` pieces are
   `MOD_004`. A deployment `model_overrides` entry for a decision node is `VAL_002` (it runs no model), and

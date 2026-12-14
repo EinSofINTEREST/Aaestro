@@ -24,8 +24,7 @@ from urllib.parse import urlsplit, urlunsplit
 import httpx
 import structlog
 from fastapi import APIRouter, FastAPI, Request
-from fastapi.responses import JSONResponse, Response, StreamingResponse
-from starlette.background import BackgroundTask
+from fastapi.responses import JSONResponse, Response
 
 from aaestro.access.client import DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
@@ -40,7 +39,7 @@ from aaestro.egress.connect import (
     is_public,
     resolve,
 )
-from aaestro.egress.mcp import MCP_PREFIX
+from aaestro.egress.mcp import MCP_PREFIX, UpstreamStream
 from aaestro.egress.redact import error_body, redact
 from aaestro.http_auth import AdmitBeforeRouting
 from aaestro.observability.metrics import Metrics
@@ -359,12 +358,7 @@ async def _forward(
     if answer.is_success:
         # 2xx 는 원문 그대로 흘린다 — 버퍼링하면 모델 스트리밍이 깨진다. 성공 본문에 요청을
         # 되비추는 upstream 은 위협 모델 밖으로 둔다 (#390)
-        return StreamingResponse(
-            answer.aiter_raw(),
-            status_code=answer.status_code,
-            headers=returned,
-            background=BackgroundTask(answer.aclose),
-        )
+        return UpstreamStream(answer, headers=returned)
     try:
         error = await error_body(answer, upstream.api_keys)
     finally:

@@ -1688,9 +1688,11 @@ unreachable. Memory decisions require `mode`.
 the registry about a longer credential — they refuse it like a request with no credential
 (407 / 401, #775).
 
-`target` is 1–512 characters with no whitespace (Unicode) or C0 control character (an unpaired
-surrogate is refused too) — one rule, `access.model.target_is_valid`, shared by the registry request
-models and the enforcement points. A CONNECT destination or a remote MCP `tools/call` tool name that
+`target` is 1–512 characters with no whitespace (Unicode) or control, format or other category-C
+character (C0, DEL, C1, bidi controls, private-use, unassigned; an unpaired surrogate is refused
+too) — one rule, `target_is_valid` (`core/identifiers.py`, re-exported by `access.model`), shared by
+the registry request models, the expansion request, the ceiling declarations and the enforcement
+points. A CONNECT destination or a remote MCP `tools/call` tool name that
 breaks it is refused `400` (`VAL_002`) without asking the registry (#790).
 
 A run-scope target (`run:<run_id>:<alias>`, #608) is decided from the run record, not from a
@@ -1945,7 +1947,10 @@ The key does not come back either. Response headers are an allowlist too (`conte
 `content-encoding`, `request-id` / `x-request-id`, `retry-after` / `retry-after-ms`,
 `x-should-retry`, `anthropic-ratelimit-*`, `x-ratelimit-*`), and any copy or identifiable fragment
 of the key in their values is masked — also in another letter case, percent-encoded, or inside
-standard or URL-safe base64. A successful (2xx) answer streams through unchanged; any other answer is
+standard or URL-safe base64. The proxy refuses to start (`CFG_001`, naming only the setting and
+position) with a provider key or remote MCP token shorter than 8 bytes, the shortest the base64
+masking can keep from being decoded back. An allowlisted MCP token set to an empty string does not stop startup;
+a request that needs it fails with `CFG_002` instead. A successful (2xx) answer streams through unchanged; any other answer is
 read (up to 64 KiB, decompressed by the proxy itself for `gzip` / `deflate` and only up to that cap),
 every string in its JSON body is masked, and for `401` / `403` the message is replaced with a fixed
 one while the error `type` and `code` stay. A body that is not a JSON object, is larger than that,

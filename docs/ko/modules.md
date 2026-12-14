@@ -91,6 +91,9 @@ async def search(
 않는다 (넘기면 `VAL_002`). 에이전트에 memory 접근이 없으면 `None` 이다 (#695).
 A2A 로 받은 태스크의 `ctx.memory` 는 레지스트리가 호출자의 그 run 참여를 확인했을 때만 run 을 싣고
 (`ctx.memory_run_id`, #765), 아니면 읽기 · 쓰기 모두 run 없이 간다.
+`ctx.memory.search(query, spaces=…, k=…, filters=MemoryFilter(kinds=[…], tags=[…]))` 의 `filters` 는
+상위 `k` 를 고르기 전에 적용된다 (항목 kind 가 `kinds` 중 하나이고 `tags` 를 전부 가진 것). 형식이 틀린
+필터와 그 밖의 인자는 `VAL_002` 다 (#860).
 
 **`SkillContext` 는 런타임에 import 하세요 — `TYPE_CHECKING` 뒤에 두지 마세요.**
 tool 스키마는 `get_type_hints()` 로 시그니처에서 도출됩니다. 어노테이션의 이름이
@@ -216,7 +219,7 @@ Answer it.
   말합니다: 도구는 이미 실행됐고, 호출 실패로 읽히면 모델이 부수효과 도구를 같은 인자로 다시 부를 수
   있습니다. 본문은 JSON
   `{"error": {"code", "category", "retryable", "message", "cause": {"type", "message"}}}` 입니다 —
-  `cause` 는 에러에 문자열이 있는 원인 예외가 있을 때만 싣고 (MCP 서버의 사유가 여기 실린다),
+  `cause` 는 에러에 문자열이 있는 원인 예외가 있을 때만 싣고 (MCP 서버의 사유가 여기 실린다. `OSError` 계열 원인은 경로가 섞이므로 `type` 만 싣습니다. 그 밖의 원인 예외 문자열에는 경로가 남을 수 있으니 도구 작성자는 경로를 메시지에 싣지 않습니다),
   `details` 는 싣지 않습니다. 도구 쪽이 쓴 글 (`message` · `cause.message`) 은 신뢰하지 않는
   데이터라 로그와 같은 규칙으로 비밀값을 가리고 1000자로 자르며, 본문 전체가 다른 도구 결과처럼 표기
   무력화를 지납니다. 스트림의 `tool_result` 이벤트는 여전히 에러를 싣고, 도구 메트릭은 `failed` 로
@@ -914,7 +917,7 @@ modules/decisionsets/research-triage/0.1.0/
   있다 (`input_map` · `model` 은 선언 불가, `VAL_002`). 토폴로지 검증 (`GRAPH_001`): 조건 없는 out-edge 가
   있어야 하고, `output_map` 은 `decision.value|band|probability|distribution` 만 읽으며, `state` 참조와
   `output_map` 대상은 state 필드여야 한다 (배포 검증이 인라인 · `schema` 그래프 모두 state 필드 이름을 넘기므로
-  일반 노드의 `input_map` 참조도 거기서 본다). 배포 검증 (finding `decision_nodes`): 노드 에이전트가
+  일반 노드의 `input_map` 참조와 `output_map` 대상도 거기서 본다). 배포 검증 (finding `decision_nodes`): 노드 에이전트가
   `spec.decision` 을 선언하고 질문이 해석돼야 하며 (`MOD_001`), `state` 조각이 어긋나면 `MOD_004` 다.
   decision 노드를 가리키는 배포 `model_overrides` 는 `VAL_002` 다 (모델을 돌리지 않는다). Control API 는
   `node_id` 없이 `decision` 을 실은 태스크를 `VAL_002` (400, details `{field: decision, reason:

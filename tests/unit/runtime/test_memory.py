@@ -402,3 +402,69 @@ async def test_a_correction_in_another_space_does_not_hide_a_shared_memory():
 
     assert [s.entry.entry_id for s in found] == [org.entry_id]
     store.close()
+
+
+# --- search filters (#860) ----------------------------------------------------
+
+
+async def test_service_adapter_applies_filters(access):
+    from aaestro.memory.entry import MemoryFilter
+
+    adapter, space_id, registry = access
+    spec = ChunkSpec(max_tokens=400, overlap_tokens=40)
+    fact = await adapter.append(
+        "longterm", kind=MemoryKind.FACT, content="sidecar note", tags=["a"]
+    )
+    obs = await adapter.append(
+        "longterm", kind=MemoryKind.OBSERVATION, content="sidecar note", tags=["b"]
+    )
+    for item in (fact, obs):
+        registry.indexes[space_id].add(item, spec)
+
+    by_kind = await adapter.search("sidecar", filters=MemoryFilter(kinds=[MemoryKind.FACT]))
+    by_tag = await adapter.search("sidecar", filters=MemoryFilter(tags=["b"]))
+
+    assert [s.entry.entry_id for s in by_kind] == [fact.entry_id]
+    assert [s.entry.entry_id for s in by_tag] == [obs.entry_id]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"filters": {"kinds": ["nope"]}},
+        {"kind": ["fact"]},
+        {"kinds": ["fact"]},
+        {"filters": []},
+        {"filters": False},
+        {"filters": 0},
+        {"filters": ""},
+    ],
+)
+async def test_service_adapter_refuses_bad_filters_and_unknown_arguments(access, kwargs):
+    adapter, _space_id, _registry = access
+    adapter.recall = None  # type: ignore[assignment]  # 거절은 검색 전이어야 한다
+
+    with pytest.raises(AaestroError) as exc_info:
+        await adapter.search("q", **kwargs)
+
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert exc_info.value.agent == adapter.token.agent
+
+
+async def test_task_memory_refuses_unknown_arguments_itself():
+    """하위 어댑터가 검사하지 않아도 TaskMemory 가 막는다 — 인자를 그대로 받는 대역 위에서."""
+    from aaestro.core.agent import TaskMemory
+
+    class Recording:
+        calls: list = []
+
+        async def search(self, query, **kwargs):
+            self.calls.append(kwargs)
+            return []
+
+    inner = Recording()
+    with pytest.raises(AaestroError) as exc_info:
+        await TaskMemory(inner, None).search("q", kind=["fact"])
+
+    assert exc_info.value.code == ErrorCode.VAL_002
+    assert inner.calls == []

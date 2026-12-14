@@ -401,9 +401,9 @@ def test_the_proxy_terminates_only_providers_that_have_an_adapter():
         {
             "AAESTRO_ACCESS_URL": "http://control-plane:8700",
             "AAESTRO_ACCESS_ENFORCER_TOKEN": "e",
-            "ANTHROPIC_API_KEY": "sk-ant",
+            "ANTHROPIC_API_KEY": "sk-ant-test-key",
             "AAESTRO_EGRESS_OPENAI_COMPAT_UPSTREAM": "https://api.openai.com",
-            "OPENAI_COMPAT_API_KEY": "sk-compat",
+            "OPENAI_COMPAT_API_KEY": "sk-compat-test-key",
         }
     )
 

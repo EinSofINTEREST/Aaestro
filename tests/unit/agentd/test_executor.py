@@ -266,6 +266,23 @@ async def test_skill_failure_returns_skill_001_and_cause_to_the_model():
     }
 
 
+async def test_oserror_cause_reaches_the_model_as_type_only():
+    """저장 실패의 OSError 문자열에는 컨테이너 안 경로가 있어 모델로 보내지 않는다 (#946)."""
+    try:
+        raise OSError(13, "Permission denied", "/artifacts/local/x")
+    except OSError as err:
+        stored = AaestroError(ErrorCategory.STORAGE, "STOR_003", "artifact write failed")
+        stored.__cause__ = err
+    tools = FakeTools().fail("search", stored)
+    executor, model, _ = make_executor([calls("search"), text("done")], tools)
+
+    await executor.execute(make_task())
+
+    outcome, error = returned_failure(model)
+    assert "/artifacts" not in outcome.content
+    assert error["cause"] == {"type": "PermissionError"}
+
+
 async def test_mcp_tool_failure_returns_mcp_003():
     """출처가 다르면 재시도·알림 전략도 달라야 한다."""
     tools = FakeTools().fail("mcp__fs__read_file", RuntimeError("boom"))

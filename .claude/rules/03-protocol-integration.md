@@ -334,7 +334,8 @@ Network). 외부로 나가는 호출은 전부 **egress proxy** 를 거치고, �
    주입한 값은 응답으로도 돌아가지 않는다 (#390, `egress/redact.py`): 모델 API 와 원격 MCP 의 응답
    헤더는 허용 목록이고 (원격 MCP 는 `egress/mcp.py` `RETURNED_HEADERS` — `mcp` SDK 가 읽고 내는 헤더가
    근거, #636), 남는 헤더 값의 키 · 식별 가능한 조각은 가린다 (대소문자
-   무시, `%XX` · base64 형태 포함). 비-2xx 본문은 상한 안에서 읽어 (압축은 프록시가 상한까지만 푼다)
+   무시, `%XX` · base64 형태 포함 — base64 가림이 원문을 지키는 최소 길이 (`MIN_SECRET_BYTES`, 8 바이트) 보다
+   짧은 키 · MCP 자격은 기동이 `CFG_001` 로 거절한다 — 위치만 싣는다, #903). 비-2xx 본문은 상한 안에서 읽어 (압축은 프록시가 상한까지만 푼다)
    가리고 (401 · 403 은 메시지를 고정 문구로, 에러 `type` · `code` 는 보존), JSON 이 아니거나 상한을
    넘거나 읽기 · 해제가 실패하면 상태 코드와 허용 헤더를 남긴 고정 본문이다. 원격 MCP 의 세션 id 에
    자격이 들면 가릴 수 없어 `502` 로 거절한다. 2xx 는 스트리밍을 지키려 그대로 흘린다 — 성공
@@ -391,7 +392,7 @@ v0.1 은 **전달 전용 공유 프록시** 하나로 시작한다. 격리 요�
 | 보낼 본문을 인코딩할 수 없음 — A2A 위임 입력 · MCP tool 인자 · 결정 provider 요청 · 모델 요청 · 임베딩 요청 (caller 측 전송 전 거절 — 짝 없는 surrogate · JSON 이 아닌 값, `details.kind: not_encodable`, 값 없음, circuit breaker 에 세지 않음. MCP 는 tool 실패로 모델에 돌아가고 결정 쓰임은 unavailable 로 원래 경로) | `validation` | `VAL_002` | 아니오 |
 | 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider 판정 거부 | `forbidden` | `ACC_001` | 아니오 |
 | 판정 불가 (레지스트리 도달 불가, 캐시 없음) | `network` | `ACC_002` | 예 |
-| 강제 지점이 받은 판정 대상 (CONNECT 목적지 · 원격 MCP 도구 이름) 이 target 규칙 (1–512자, 공백 · C0 없음) 을 어김 — 레지스트리에 묻지 않고 거절 | `validation` | `VAL_002` | 아니오 |
+| 강제 지점이 받은 판정 대상 (CONNECT 목적지 · 원격 MCP 도구 이름) 이 target 규칙 (1–512자, 공백 · 제어 · 서식 문자 (범주 C*) 없음) 을 어김 — 레지스트리에 묻지 않고 거절 | `validation` | `VAL_002` | 아니오 |
 
 호출자 쪽 A2A 실패는 `raise ... from err` 의 예외다 (05 Error Handling Principles 2): 원인 사슬은 모델 본문에
 실리므로 URL 이 든 SDK 클라이언트 예외를 두지 않고, 정리된 사유 (`PeerTaskError` — 예외 종류 · 원인 종류 ·

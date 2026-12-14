@@ -1995,7 +1995,8 @@ def tool_failure(call: ToolCall, error: AaestroError) -> ToolOutcome:
 
     실패를 태스크 실패로 올리지 않고 사유와 함께 돌려준다 — 모델이 인자를 고치거나 다른 길을
     택할 수 있게 (#546). 본문은 코드 · 카테고리 · retryable · 사유이고, 도구 예외를 감싼 경우
-    원인의 타입 이름과 문자열을 더한다. ``details`` 는 싣지 않는다 — 값이 섞인다.
+    원인의 타입 이름과 문자열을 더한다 (``OSError`` 계열 — ``ConnectionError`` 등 하위
+    포함 — 은 경로가 섞이므로 타입 이름만). ``details`` 는 싣지 않는다 — 값이 섞인다.
 
     사유 원문은 신뢰하지 않는 데이터다: 비밀값을 가리고 길이를 자른 뒤, 직렬화한 본문 전체가
     ``defang`` 을 지난다 (`tool_outcome` 과 같은 경계). 실패 표시는 ``is_error`` 로만 하고 본문에
@@ -2008,8 +2009,11 @@ def tool_failure(call: ToolCall, error: AaestroError) -> ToolOutcome:
         "message": _untrusted_text(error.message),
     }
     reason = _cause_text(error.__cause__)
-    # 문자열이 빈 원인 (tool timeout 의 TimeoutError) 은 사유를 더하지 않는다
-    if reason:
+    # 문자열이 빈 원인 (tool timeout 의 TimeoutError — OSError 계열이다) 은 사유를 더하지 않는다
+    if reason and isinstance(error.__cause__, OSError):
+        # OSError 문자열에는 컨테이너 안 경로가 섞이므로 종류만 싣는다 (#946)
+        body["cause"] = {"type": type(error.__cause__).__name__}
+    elif reason:
         body["cause"] = {"type": type(error.__cause__).__name__, "message": _untrusted_text(reason)}
     content = json.dumps({"error": body}, ensure_ascii=False)
     return ToolOutcome(call_id=call.id, content=defang(_encodable(content)), is_error=True)

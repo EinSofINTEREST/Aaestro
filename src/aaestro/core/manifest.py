@@ -26,6 +26,7 @@ from pydantic import (
 )
 
 from aaestro.core.errors import repeated_positions
+from aaestro.core.identifiers import target_is_valid
 
 RESERVED_GLOBAL_GROUP = "global"
 MANIFEST_ENV = "AAESTRO_MANIFEST"
@@ -1199,7 +1200,7 @@ class AccessCeiling(BaseModel):
     def _no_blank_targets(cls, values: tuple[str, ...]) -> tuple[str, ...]:
         # 빈 문자열 · 공백류 · 와일드카드를 허용하면 상한이 "무엇이든" 이 된다
         for value in values:
-            if not value or "*" in value or re.search(r"\s", value):
+            if "*" in value or not target_is_valid(value):
                 raise ValueError("ceiling targets must be explicit — no blanks or wildcards")
         return values
 

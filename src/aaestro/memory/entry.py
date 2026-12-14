@@ -240,6 +240,43 @@ class MemoryDraft(BaseModel):
         )
 
 
+class MemoryFilter(BaseModel):
+    """Search filter — an entry's kind is one of ``kinds`` and it carries every tag in ``tags``.
+
+    검색 필터 (09 Retrieval API). 비어 있는 쪽은 그 축을 거르지 않는다. ``tags`` 는 전부 포함해야
+    통과한다 (AND). 태그 규칙은 항목의 태그와 같다.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    kinds: Annotated[tuple[MemoryKind, ...], Field(max_length=len(MemoryKind))] = ()
+    tags: Annotated[tuple[StrictStr, ...], Field(max_length=MAX_TAGS)] = ()
+
+    @field_validator("tags")
+    @classmethod
+    def _well_formed_tags(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        return MemoryDraft._well_formed_tags(value)
+
+
+def search_filter_from(value: Any, *, agent: str | None = None) -> MemoryFilter:
+    """Validate the ``filters`` search argument — ``VAL_002`` without echoing the value.
+
+    ``filters`` 인자를 검증한다. 어긋나면 받은 값 없이 ``VAL_002`` 다.
+    """
+    try:
+        return MemoryFilter.model_validate(value)
+    except ValidationError as err:
+        raise_detached(
+            AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="memory search filters failed validation",
+                agent=agent,
+                details={"errors": field_problems(err)},
+            )
+        )
+
+
 def draft_from(fields: Mapping[str, Any], *, agent: str | None = None) -> MemoryDraft:
     """Validate append keyword arguments into a draft — the one shape every client accepts.
 
@@ -274,6 +311,8 @@ __all__ = [
     "DraftSource",
     "MemoryDraft",
     "MemoryEntry",
+    "MemoryFilter",
     "MemorySource",
     "draft_from",
+    "search_filter_from",
 ]

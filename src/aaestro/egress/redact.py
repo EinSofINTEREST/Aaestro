@@ -113,6 +113,12 @@ def _base64_needles(secret: str) -> list[str]:
     return [n for n in needles if len(n) >= _MIN_INNER_CHARS]
 
 
+MIN_SECRET_BYTES = next(n for n in range(1, 64) if len(_base64_needles("x" * n)) == 6)
+"""가림이 보장되는 키의 최소 UTF-8 바이트 수 (#903) — 세 정렬 모두에서 키 바이트만으로 정해지는
+base64 글자열이 8자 이상인 가장 짧은 길이 (지금은 8). 더 짧은 키는 어떤 정렬의 base64 가 가려지지
+않아 원문이 되돌아간다 — 프록시는 그런 키로 기동하지 않는다 (``egress.__main__``)."""
+
+
 def _holds_window(token: str, windows: frozenset[str]) -> bool:
     return any(token[i : i + _MIN_INNER_CHARS] in windows for i in range(len(token) - 7))
 
@@ -218,4 +224,11 @@ def _withheld() -> dict[str, Any]:
     return {"type": "error", "error": {"type": "api_error", "message": WITHHELD_MESSAGE}}
 
 
-__all__ = ["MAX_ERROR_BODY_BYTES", "REDACTED", "WITHHELD_MESSAGE", "error_body", "redact"]
+__all__ = [
+    "MAX_ERROR_BODY_BYTES",
+    "MIN_SECRET_BYTES",
+    "REDACTED",
+    "WITHHELD_MESSAGE",
+    "error_body",
+    "redact",
+]

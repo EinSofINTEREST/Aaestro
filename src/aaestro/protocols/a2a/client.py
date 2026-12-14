@@ -224,8 +224,19 @@ class A2AClient:
 
         breaker = self._breaker(callee)
         if not breaker.can_attempt():
+            # 시도 없이 거절해도 다른 실패 경로와 같은 로그가 남아야 운영자가 원인을 가른다
+            err = unreachable(self.agent, callee, reason="circuit open")
+            log.warning(
+                "a2a call failed",
+                a2a_caller=self.agent,
+                a2a_callee=callee,
+                a2a_task_id=task.task_id,
+                error_code=err.code,
+                reason=_unreachable_reason(err),
+                duration_ms=0,
+            )
             self._record(callee, status=STATUS_FAILED)
-            raise unreachable(self.agent, callee, reason="circuit open")
+            raise err
 
         token, headers = await self._credentials(callee)
         # 위임 체인이 이어지도록 trace 를 자식으로 넘긴다 — run 전체가 단일 trace

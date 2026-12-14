@@ -1539,8 +1539,9 @@ Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는
 지점 (이그레스 프록시 · Memory Service) 은 그보다 긴 자격을 레지스트리에 묻지 않고 자격이 없는 요청과
 같이 거절한다 (407 / 401, #775).
 
-`target` 은 1–512자이고 유니코드 공백 · C0 제어 문자가 없어야 한다 (짝 없는 surrogate 도 거절) — 규칙은
-`access.model.target_is_valid` 하나이고 레지스트리 요청 모델과 강제 지점이 같이 쓴다. 이 규칙을 어긴 CONNECT
+`target` 은 1–512자이고 유니코드 공백과 제어 · 서식 문자 (범주 C* — C0 · DEL · C1 · bidi 제어 · 사설 영역 · 미할당 · 짝 없는 surrogate) 가 없어야 한다 — 규칙은
+`target_is_valid` (`core/identifiers.py`, `access.model` 이 다시 내보낸다) 하나이고 레지스트리 요청 모델 · 확장 요청 ·
+상한 선언 · 강제 지점이 같이 쓴다. 이 규칙을 어긴 CONNECT
 목적지나 원격 MCP `tools/call` 의 도구 이름은 레지스트리에 묻지 않고 `400` (`VAL_002`) 으로 거절한다 (#790).
 
 run scope 대상 (`run:<run_id>:<alias>`, #608) 은 선언 파일이 아니라 run 기록으로 판정한다: run 이
@@ -1771,7 +1772,9 @@ provider 마다 모델 호출에 필요한 경로만 연다 — `anthropic` 은 
 키는 돌아오지도 않는다. 응답 헤더도 허용 목록이다 (`content-type`, `content-encoding`,
 `request-id` / `x-request-id`, `retry-after` / `retry-after-ms`, `x-should-retry`,
 `anthropic-ratelimit-*`, `x-ratelimit-*`) — 그 값에 든 키 전체나 식별 가능한 조각은 가린다. 대소문자를
-바꾼 것, `%XX` 로 인코딩한 것, 표준 · URL-safe base64 안에 든 것도 같다. 성공 (2xx) 응답은 그대로
+바꾼 것, `%XX` 로 인코딩한 것, 표준 · URL-safe base64 안에 든 것도 같다. base64
+가림이 원문 복원을 막을 수 있는 최소 길이인 8 바이트보다 짧은 provider 키 · 원격 MCP 토큰으로는 프록시가
+기동하지 않는다 (`CFG_001` — 설정 이름과 위치만 싣는다). 빈 값으로 둔 허용 목록의 MCP 토큰은 기동을 막지 않는다 — 그 토큰이 필요한 요청이 `CFG_002` 로 실패한다. 성공 (2xx) 응답은 그대로
 흘려보낸다. 그 밖의 응답은 (64 KiB 까지 — `gzip` / `deflate` 는 프록시가 직접 그 상한까지만 푼다) 읽어
 JSON 본문의 모든 문자열을 가리고, `401` / `403` 은 메시지를 고정 문구로 바꾸되 에러 `type` · `code` 는
 남긴다. JSON 객체가 아니거나, 그보다 크거나, 읽기 · 해제가 실패하거나, 다른 인코딩이거나, JSON 이 싣지
