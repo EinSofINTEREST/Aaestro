@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
 import contextlib
 import dataclasses
 import functools
@@ -20,7 +21,15 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -715,16 +724,18 @@ class DeploymentManager:
     )
     """배포 id → 진행 중인 해체. 같은 배포의 두 번째 해체는 새로 돌지 않고 여기에 합류한다.
     task 의 소유자는 이 표다 — 끝나면 `_teardown_done` 이 지운다."""
-    _starts: dict[str, asyncio.Task[DeploymentRecord]] = field(
-        default_factory=dict, init=False, repr=False
-    )
-    """배포 id → 이 프로세스에서 진행 중인 기동 (`_start`). 해체가 이것을 끊고 되감기를 기다린다
-    (#907). 소유자는 기동을 부른 `deploy` 다 — 끝나면 거기서 지운다.
+    _starts: dict[str, asyncio.Task[Any]] = field(default_factory=dict, init=False, repr=False)
+    """배포 id → 이 프로세스에서 진행 중인 기록 생성 · 기동 (`_create` · `_start`). 해체가 이것을
+    끊고 되감기를 기다린다 (#907). 소유자는 기동을 부른 `deploy` 다 — 끝나면 거기서 지운다.
     shortcut: 다른 프로세스가 구동 중이거나 죽은 프로세스가 남긴 STARTING 은 여기 없어 끊지 못한다 —
     해체는 지금처럼 돌고 늦게 끝난 그 기동이 기록을 덮을 수 있다. 저장소를 함께 쓰는 여러 control
     plane 의 기동 소유를 기록하게 되면 그 기록으로 가린다."""
     _rolling_back: set[str] = field(default_factory=set, init=False, repr=False)
     """되감기에 들어간 기동의 배포 id — 해체는 이것을 끊지 않고 끝나기만 기다린다."""
+    _record_writes: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    """이 매니저의 기록 쓰기를 직렬화한다 (#825). 쓰기는 스레드에서 돌므로 (``_settle``) 다시 읽고
+    조건을 보고 쓰는 구간 (`_write_refreshed` · `_abandon`) 이 다른 쓰기와 섞이지 않게 한다.
+    스레드 안에서만 쥐고 await 를 넘기지 않는다 — 저장소 자신의 잠금보다 바깥이다."""
 
     def __post_init__(self) -> None:
         # 이름의 근거는 배포 저장소의 표다 (#889) — 재시작한 control plane 도 같은 이름을 쓴다
@@ -757,13 +768,30 @@ class DeploymentManager:
     # --- 조회 --------------------------------------------------------------
 
     def get(self, deployment_id: str) -> DeploymentRecord:
+        """동기 조회 — 동기 호출자 (run 서비스 · authoring) 용. async 경로는 `fetch` 를 쓴다."""
+        return self._refresh_now(self._stored(deployment_id))
+
+    def deployments(self) -> Sequence[DeploymentRecord]:
+        """동기 목록 — `get` 과 같다. async 경로는 `fetch_all` 을 쓴다."""
+        return [self._refresh_now(r) for r in self.store.list()]
+
+    async def fetch(self, deployment_id: str) -> DeploymentRecord:
+        """`get` 과 같은 답 — 저장소 호출은 이벤트 루프 밖에서 한다 (#825).
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if the deployment is unknown.
+        """
+        return await self._refresh(await asyncio.to_thread(self._stored, deployment_id))
+
+    async def fetch_all(self) -> Sequence[DeploymentRecord]:
+        """`deployments` 와 같은 답 — 저장소 호출은 이벤트 루프 밖에서 한다 (#825)."""
+        return [await self._refresh(r) for r in await asyncio.to_thread(self.store.list)]
+
+    def _stored(self, deployment_id: str) -> DeploymentRecord:
         record = self.store.get(deployment_id)
         if record is None:
             raise not_deployed(deployment_id)
-        return self._refresh(record)
-
-    def deployments(self) -> Sequence[DeploymentRecord]:
-        return [self._refresh(r) for r in self.store.list()]
+        return record
 
     def observe(self, record: DeploymentRecord) -> ObservedDeployment:
         """Compute what the deployment looks like right now, without writing anything.
@@ -803,12 +831,15 @@ class DeploymentManager:
 
     @contextlib.asynccontextmanager
     async def _declarations_held(self, graph: str) -> AsyncIterator[None]:
-        """선언 저장 (`Author`) 과 같은 잠금 — 블록 안에서는 await 하지 않는다 (#849).
+        """선언 저장 (`Author`) 과 같은 잠금 (#849).
+
+        블록 안의 await 는 스레드로 넘긴 저장소 · 빌드 조회뿐이다 (#825). 잠금을 쥔 채 기다리는
+        것이 안전한 것은 선언을 저장하는 쪽이 모두 루프 밖 (``to_thread``, #848) 이기 때문이다 —
+        루프에서 동기로 저장하는 호출자가 다시 생기면 이 블록이 끝나기를 루프가 서서 기다리는
+        교착이 된다.
 
         기다리는 잠금을 스레드에서 잡지 않는다: 잡힌 뒤 이 코루틴이 다시 돌기 전에 같은 루프의
         동기 저장이 잠금을 기다리며 루프를 세우면 교착이다. 대신 잡히지 않으면 놓고 다시 묻는다.
-        저장 라우트는 이제 루프 밖 (``to_thread``, #848) 이라 그 교착은 라우트로는 생기지 않지만,
-        폴링은 루프에서 동기로 저장하는 호출자가 다시 생겨도 안전하다.
         shortcut: 짧은 간격의 폴링이라 저장이 끊임없이 이어지면 배포가 늦어진다 — 그 지연이
         관측되면 스레드에서 기다리는 잠금으로 바꾼다.
         """
@@ -854,8 +885,44 @@ class DeploymentManager:
         """
         relayed = await self._relayed_providers()
         # 선언 읽기부터 기록까지 선언 저장과 같은 잠금 안에서 — 검증한 선언과 마운트되는 선언이
-        # 같고, 기록이 생긴 뒤의 저장은 `in_use` 가 막는다 (#849). 이 구간에는 await 가 없다 —
-        # 같은 이벤트 루프의 동기 저장이 잠금을 기다리며 루프를 세우지 않게 (#644)
+        # 같고, 기록이 생긴 뒤의 저장은 `in_use` 가 막는다 (#849). 이 구간의 await 는 저장소 ·
+        # 빌드 조회를 루프 밖으로 넘긴 것뿐이다 (#825). 기본 executor 가 아니라 이 배포만의
+        # 스레드로 넘긴다 — 선언 저장 (`to_thread`) 이 기본 executor 의 worker 를 모두 쥔 채
+        # 이 잠금을 기다리면 그 worker 를 기다리는 배포와 교착이다
+        held = concurrent.futures.ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="deploy-declarations"
+        )
+        try:
+            record, topology, manifests = await self._record_held(
+                graph_name, model_overrides, relayed, held
+            )
+        finally:
+            held.shutdown(wait=False)  # 남은 호출은 끝까지 돌고 스레드가 그 뒤에 끝난다
+        # 생성 태스크가 끝난 뒤 여기까지 await 가 없다 — 해체가 추적표에서 빠진 틈을 보지 않는다.
+        # 생성이 끝나고 이 요청이 다시 돌기 전에 온 해체는 끝난 생성 태스크만 기다렸다 — 기동을
+        # 올리면 그 해체가 모르는 기동이 STOPPED 를 READY 로 덮는다 (#825)
+        if record.deployment_id in self._teardowns:
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_010,
+                message="deployment was torn down while it was starting",
+                details={"deployment_id": record.deployment_id},
+            )
+        try:
+            return await self._tracked(
+                record.deployment_id, self._start(record, topology, manifests)
+            )
+        finally:
+            self._rolling_back.discard(record.deployment_id)
+
+    async def _record_held(
+        self,
+        graph_name: str,
+        model_overrides: Mapping[str, ModelOverride] | None,
+        relayed: tuple[frozenset[str], frozenset[str] | None] | None,
+        held: concurrent.futures.Executor,
+    ) -> tuple[DeploymentRecord, GraphTopology, list[AgentManifest]]:
+        """선언 잠금 안에서 검증하고 STARTING 기록을 만든다 — 저장소 호출은 ``held`` 스레드로."""
         async with self._declarations_held(graph_name):
             overrides = dict(model_overrides or {})
             topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
@@ -870,7 +937,7 @@ class DeploymentManager:
 
             manifests = self._agents_of(topology)
             # 기록을 남기기 전에 — 거절된 배포는 실패한 배포가 아니라 시작되지 않은 배포다
-            self._check_images(manifests)
+            await _settle_on(held, self._check_images, manifests)
             _check_volume_paths(manifests)
             self._check_sidecars(manifests)
             self._check_token_mode(topology)
@@ -895,8 +962,20 @@ class DeploymentManager:
                 },
             )
             # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
-            # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794)
-            if not self.store.create(record):
+            # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794).
+            # 생성도 기동처럼 추적한다 — 생성을 기다리는 사이 온 해체가 끊고 기다리게 (#825).
+            # 이미 기동 중인 id 면 그 기록이 있다 — 생성 전에 충돌로 답해 추적표를 덮지 않는다
+            created = record.deployment_id not in self._starts
+            try:
+                if created:
+                    created = await self._tracked(record.deployment_id, self._create(record, held))
+            except asyncio.CancelledError:
+                # 생성 태스크가 끝난 뒤 · 이 요청이 다시 돌기 전에 끊기면 `_create` 의 정리가 돌지
+                # 않는다 — 기동하지 않을 STARTING 이 선언을 붙잡지 않게 닫는다 (이미 닫혔거나 남이
+                # 바꾼 기록은 `_abandon` 이 건드리지 않는다)
+                await _settle_on(held, self._abandon, record)
+                raise
+            if not created:
                 raise AaestroError(
                     category=ErrorCategory.STORAGE,
                     code=ErrorCode.STOR_003,
@@ -904,32 +983,40 @@ class DeploymentManager:
                     retryable=True,  # 다시 보내면 새 id 를 받는다
                     details={"deployment_id": record.deployment_id},
                 )
-        # 기동을 안쪽 태스크로 돌린다 — 해체가 요청 태스크가 아니라 기동만 끊는다 (#907). 바깥 취소
-        # (요청 끊김 · 종료) 는 await 가 안쪽으로 넘겨 전과 같이 되감긴다. 첫 await 까지 바로 돈다 —
-        # 첫 스텝 전에 끊기면 되감기가 돌지 않아 기록이 STARTING 으로 남는다
-        starting = asyncio.Task(
-            self._start(record, topology, manifests),
-            loop=asyncio.get_running_loop(),
-            eager_start=True,
-        )
-        self._starts[record.deployment_id] = starting
+        return record, topology, manifests
+
+    async def _tracked[T](self, deployment_id: str, work: Coroutine[Any, Any, T]) -> T:
+        """기동 단계를 안쪽 태스크로 돌리고 추적표에 올린다 — 해체가 요청이 아니라 그 단계만 끊는다.
+
+        바깥 취소 (요청 끊김 · 종료) 는 await 가 안쪽으로 넘겨 전과 같이 되감긴다 (#907). 첫 await
+        까지 바로 돈다 — 첫 스텝 전에 끊기면 되감기가 돌지 않아 기록이 STARTING 으로 남는다.
+        """
+        task = asyncio.Task(work, loop=asyncio.get_running_loop(), eager_start=True)
+        self._starts[deployment_id] = task
         try:
-            return await starting
+            return await task
         except asyncio.CancelledError:
             current = asyncio.current_task()
-            if not starting.cancelled() or (current is not None and current.cancelling()):
+            if not task.cancelled() or (current is not None and current.cancelling()):
                 raise
             # 바깥은 취소되지 않았다 — 해체가 기동을 끊었다. 형식 없는 500 대신 상태 충돌로 답한다
             raise AaestroError(
                 category=ErrorCategory.RUNTIME,
                 code=ErrorCode.RT_010,
                 message="deployment was torn down while it was starting",
-                details={"deployment_id": record.deployment_id},
+                details={"deployment_id": deployment_id},
             ) from None
         finally:
-            if self._starts.get(record.deployment_id) is starting:
-                del self._starts[record.deployment_id]
-            self._rolling_back.discard(record.deployment_id)
+            if self._starts.get(deployment_id) is task:
+                del self._starts[deployment_id]
+
+    async def _create(self, record: DeploymentRecord, held: concurrent.futures.Executor) -> bool:
+        """기록을 만든다 — 끊겨도 스레드의 생성은 끝까지 가므로 그 STARTING 을 FAILED 로 닫는다."""
+        try:
+            return await _settle_on(held, self.store.create, record)
+        except asyncio.CancelledError:
+            await _settle_on(held, self._abandon, record)
+            raise
 
     async def _start(
         self,
@@ -949,11 +1036,13 @@ class DeploymentManager:
         attempted: list[str] = []
         try:
             credentials = self._issue_identities(manifests, deployment_id, graph_name)
+            stewards = await self._running_stewards()
             provisions = self._provision(
                 topology,
                 manifests,
                 deployment_id=deployment_id,
                 a2a_secret=record.a2a_secret,
+                stewards=stewards,
                 credentials=credentials,
             )
             for manifest in manifests:
@@ -964,24 +1053,7 @@ class DeploymentManager:
                 )
             await self._wait_ready(launched)
         except BaseException as err:
-            # 되감기는 해체가 끊지 않는다 — 기다리기만 한다 (#907)
-            self._rolling_back.add(deployment_id)
-            # 해체 (`teardown`) 와 같은 보호 — 되감기는 태스크로 돌려 다음 취소 (요청 끊김) 에도
-            # 포트 · 신원 · 기록까지 끝낸다. 그 취소는 끝난 뒤 다시 올린다
-            unwinding = asyncio.ensure_future(
-                self._unwind(record, err, launched, attempted, provisions, manifests)
-            )
-            interrupted = False
-            while True:
-                try:
-                    await asyncio.shield(unwinding)
-                    break
-                except asyncio.CancelledError:
-                    if unwinding.done():
-                        raise
-                    interrupted = True
-            if interrupted:
-                raise asyncio.CancelledError from err
+            await self._unwind_shielded(record, err, launched, attempted, provisions, manifests)
             raise
 
         ready = DeploymentRecord(
@@ -999,9 +1071,44 @@ class DeploymentManager:
                 "updated_at": _now(),
             }
         )
-        self.store.upsert(ready)
+        try:
+            # 끊겨도 쓰기가 끝난 뒤에 끊긴다 — 그 READY 를 기동 중에 끊긴 배포처럼 되감는다 (#825).
+            # 요청 끊김이면 READY 가 남지 않고, 해체면 해체가 되감기를 기다린 뒤 STOPPED 를 적는다
+            await _settle(self._put, ready)
+        except asyncio.CancelledError as err:
+            await self._unwind_shielded(record, err, launched, attempted, provisions, manifests)
+            raise
         bound.info("deployment ready", agents=len(launched))
         return ready
+
+    async def _unwind_shielded(
+        self,
+        record: DeploymentRecord,
+        err: BaseException,
+        launched: Sequence[LaunchedAgent],
+        attempted: Sequence[str],
+        provisions: Mapping[str, Provision],
+        manifests: Sequence[AgentManifest],
+    ) -> None:
+        """되감기를 끝까지 돌린다 — 그 사이 온 취소는 끝난 뒤 다시 올린다."""
+        # 되감기는 해체가 끊지 않는다 — 기다리기만 한다 (#907)
+        self._rolling_back.add(record.deployment_id)
+        # 해체 (`teardown`) 와 같은 보호 — 되감기는 태스크로 돌려 다음 취소 (요청 끊김) 에도
+        # 포트 · 신원 · 기록까지 끝낸다. 그 취소는 끝난 뒤 다시 올린다
+        unwinding = asyncio.ensure_future(
+            self._unwind(record, err, launched, attempted, provisions, manifests)
+        )
+        interrupted = False
+        while True:
+            try:
+                await asyncio.shield(unwinding)
+                break
+            except asyncio.CancelledError:
+                if unwinding.done():
+                    raise
+                interrupted = True
+        if interrupted:
+            raise asyncio.CancelledError from err
 
     async def _unwind(
         self,
@@ -1034,7 +1141,7 @@ class DeploymentManager:
             # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
             # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
             reason = f"agent containers not removed: {', '.join(left)} (deploy failed: {err})"
-            self._mark_lost(record, reason, [])
+            await self._mark_lost(record, reason, [])
         else:
             failed = DeploymentRecord(
                 **{
@@ -1044,11 +1151,11 @@ class DeploymentManager:
                     "updated_at": _now(),
                 }
             )
-            self.store.upsert(failed)
+            await _settle(self._put, failed)
             # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다.
             # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
             try:
-                self.store.drop_names(deployment_id)
+                await _settle(self.store.drop_names, deployment_id)
             except AaestroError as drop_err:
                 bound.warning("container names not dropped", error_code=drop_err.code)
         bound.error(
@@ -1064,13 +1171,20 @@ class DeploymentManager:
         남기지 않는다.
         """
         running = self._teardowns.get(deployment_id)
-        if running is None:
-            record = self.get(deployment_id)
-            if record.status in (DeploymentStatus.STOPPED, DeploymentStatus.FAILED):
+        # 생성 · 기동 중인 배포는 기록이 아직 없을 수 있다 — 조회는 `_teardown` 이 그 뒤에 한다
+        if running is None and deployment_id not in self._starts:
+            record = await self.fetch(deployment_id)
+            # 조회를 기다린 사이 같은 배포의 다른 해체가 섰을 수 있다 — 그것에 합류한다
+            running = self._teardowns.get(deployment_id)
+            if running is None and record.status in (
+                DeploymentStatus.STOPPED,
+                DeploymentStatus.FAILED,
+            ):
                 # 종결을 적은 뒤 이름 표 정리가 실패했을 수 있다 — 해체를 다시 부르면 다시 지운다
-                self.store.drop_names(deployment_id)
+                await _settle(self.store.drop_names, deployment_id)
                 return record
-            running = asyncio.create_task(self._teardown(record))
+        if running is None:
+            running = asyncio.create_task(self._teardown(deployment_id))
             self._teardowns[deployment_id] = running
             running.add_done_callback(lambda task: self._teardown_done(deployment_id, task))
         return await asyncio.shield(running)
@@ -1089,16 +1203,24 @@ class DeploymentManager:
                 error_code=_code(err),
             )
 
-    async def _teardown(self, record: DeploymentRecord) -> DeploymentRecord:
-        starting = self._starts.get(record.deployment_id)
+    async def _teardown(self, deployment_id: str) -> DeploymentRecord:
+        starting = self._starts.get(deployment_id)
         if starting is not None:
-            # 진행 중인 기동을 끊고 되감기가 끝나야 해체한다 — 놔두면 늦게 끝난 기동이 해체가 적은
-            # STOPPED 를 READY 로 덮고 레플리카를 남긴다 (#907). 이 태스크의 취소는 그대로 전파한다
-            if record.deployment_id not in self._rolling_back:
+            # 진행 중인 생성 · 기동을 끊고 되감기가 끝나야 해체한다 — 놔두면 늦게 끝난 기동이
+            # 해체가 적은 STOPPED 를 READY 로 덮고 레플리카를 남긴다 (#907). 이 태스크의 취소는
+            # 그대로 전파한다
+            if deployment_id not in self._rolling_back:
                 starting.cancel()
             await asyncio.wait({starting})
-            # 되감기가 적은 FAILED · LOST 를 해체의 결과가 덮는다 — 이름은 그 기록에서 읽는다
-            record = self.get(record.deployment_id)
+        # 되감기가 적은 FAILED · LOST 를 해체의 결과가 덮는다 — 이름은 그 기록에서 읽는다
+        record = await self.fetch(deployment_id)
+        if starting is None and record.status in (
+            DeploymentStatus.STOPPED,
+            DeploymentStatus.FAILED,
+        ):
+            # 조회를 기다린 사이 앞선 해체가 끝났다 — 끝난 배포는 다시 정지하지 않는다
+            await _settle(self.store.drop_names, deployment_id)
+            return record
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
         return await self._stop(record, names)
@@ -1141,7 +1263,9 @@ class DeploymentManager:
         left = list(dict.fromkeys([*self._left_behind(record.deployment_id, names), *survivors]))
         touched: list[DeploymentRecord] = []
         if left:
-            self._mark_lost(record, f"agent containers not removed: {', '.join(left)}", touched)
+            await self._mark_lost(
+                record, f"agent containers not removed: {', '.join(left)}", touched
+            )
         if failures:
             raise failures[0]
         if touched:
@@ -1149,8 +1273,8 @@ class DeploymentManager:
         stopped = DeploymentRecord(
             **{**record.__dict__, "status": DeploymentStatus.STOPPED, "updated_at": _now()}
         )
-        self.store.upsert(stopped)
-        self.store.drop_names(record.deployment_id)
+        await _settle(self._put, stopped)
+        await _settle(self.store.drop_names, record.deployment_id)
         self._bind_log(stopped).info("deployment stopped", agents=len(record.agents))
         return stopped
 
@@ -1217,19 +1341,19 @@ class DeploymentManager:
         사라진 컨테이너는 `lost` 로 표시한다 — 조용히 지우면 운영자가 모른다.
         """
         touched: list[DeploymentRecord] = []
-        for record in self.store.list():
+        for record in await asyncio.to_thread(self.store.list):
             if record.status in (DeploymentStatus.READY, DeploymentStatus.LOST):
                 named = await self._adopt_names(record)
                 # 붙기 전에 쥔다 — lost 로 두는 어떤 경로든 컨테이너는 남아 포트를 쥔다 (#671)
                 conflict = await self._reserve_ports(record)
                 if conflict is not None and record.status == DeploymentStatus.READY:
-                    self._mark_lost(record, f"a2a port already held: {conflict}", touched)
+                    await self._mark_lost(record, f"a2a port already held: {conflict}", touched)
                     self._revoke_orphaned_identities(record)
                     continue
                 if not named and record.status == DeploymentStatus.READY:
                     # 뒤의 단계가 해시 이름을 표에 먼저 적으면 옛 이름을 다시는 넘겨받지 못한다 —
                     # 여기서 닫고 다음 재부착 · 해체가 다시 넘겨받는다
-                    self._mark_lost(record, "former container names not adopted", touched)
+                    await self._mark_lost(record, "former container names not adopted", touched)
                     self._revoke_orphaned_identities(record)
                     continue
             if record.status == DeploymentStatus.STARTING:
@@ -1243,11 +1367,15 @@ class DeploymentManager:
             if record.status != DeploymentStatus.READY:
                 continue
             try:
-                restart_args = self._restart_args_of(record)
+                restart_args = self._restart_args_of(
+                    record, stewards=await self._running_stewards()
+                )
             except AaestroError as err:
                 # 선언이나 secrets 가 사라졌으면 다시 세울 수 없다 — 붙지 않고
                 # 운영자에게 보인다. 조용히 붙이면 첫 재시작에서 넘어진다
-                self._mark_lost(record, f"cannot rebuild from declarations: {err.message}", touched)
+                await self._mark_lost(
+                    record, f"cannot rebuild from declarations: {err.message}", touched
+                )
                 # 격리를 대조하지 못한 컨테이너도 신원으로 메모리·peer·모델에 닿지 못하게 한다
                 self._revoke_orphaned_identities(record)
                 continue
@@ -1255,7 +1383,9 @@ class DeploymentManager:
                 continue
             unready = await self._resume_sidecars(restart_args)
             if unready:
-                self._mark_lost(record, f"mcp sidecars not restored: {', '.join(unready)}", touched)
+                await self._mark_lost(
+                    record, f"mcp sidecars not restored: {', '.join(unready)}", touched
+                )
                 continue
             missing = []
             adopted: list[DeployedAgent] = []
@@ -1293,11 +1423,11 @@ class DeploymentManager:
                     await self.launcher.release(
                         agent.name, deployment=record.deployment_id, replica=agent.replica
                     )
-                self._mark_lost(record, f"containers missing: {', '.join(missing)}", touched)
+                await self._mark_lost(record, f"containers missing: {', '.join(missing)}", touched)
                 # 붙지 못한 배포의 신원이 남지 않게 — 경화 불일치 lost 와 같다
                 self._revoke_orphaned_identities(record)
             else:
-                touched.append(self._refresh(record))
+                touched.append(await self._refresh(record))
         return touched
 
     async def _mine(self, container_id: str, deployment_id: str, *, agent: str) -> bool | None:
@@ -1319,12 +1449,13 @@ class DeploymentManager:
             return None
         owner = labels.get(DEPLOYMENT_LABEL)
         if owner is None:
-            return self._sole_holder(deployment_id, agent)
+            return await self._sole_holder(deployment_id, agent)
         return owner == deployment_id
 
-    def _sole_holder(self, deployment_id: str, name: str) -> bool:
+    async def _sole_holder(self, deployment_id: str, name: str) -> bool:
         """라벨 없는 옛 컨테이너는 그 이름을 쥔 다른 살아 있는 배포가 없을 때만 이 배포의 것이다."""
-        return not self._name_held_by_other(name, deployment_id)  # 같은 기준을 한 곳에 둔다
+        # 같은 기준을 한 곳에 둔다 — 저장소 목록은 루프 밖에서 읽는다 (#825)
+        return not await asyncio.to_thread(self._name_held_by_other, name, deployment_id)
 
     async def _keep_leftovers(self, record: DeploymentRecord) -> None:
         """레플리카 기록 없이 남은 이 배포의 컨테이너를 launcher 에 넘긴다 (#676).
@@ -1499,7 +1630,7 @@ class DeploymentManager:
             self._bind_log(record).error(
                 "deployment not reattached — agent is no longer in the graph", agent=dropped[0]
             )
-            self._mark_lost(
+            await self._mark_lost(
                 record, "cannot rebuild from declarations: agent is no longer in the graph", touched
             )
             self._revoke_orphaned_identities(record)
@@ -1536,7 +1667,7 @@ class DeploymentManager:
                 **extra,
             )
             detail = f" ({', '.join(extra['fields'])})" if extra else ""
-            self._mark_lost(record, f"{reason}: {agent.name}{detail}", touched)
+            await self._mark_lost(record, f"{reason}: {agent.name}{detail}", touched)
             self._revoke_orphaned_identities(record)
             return False
         return True
@@ -1567,7 +1698,7 @@ class DeploymentManager:
             if found is None:
                 continue
             labels = await asyncio.to_thread(client.labels_of, found)
-            if self._labels_match(labels, record.deployment_id, name, replica):
+            if await self._labels_match(labels, record.deployment_id, name, replica):
                 names.ensure(NameKind.AGENT, record.deployment_id, name, str(replica), name=old)
                 return found
             self._bind_log(record).warning(
@@ -1579,7 +1710,7 @@ class DeploymentManager:
             )
         return None
 
-    def _labels_match(
+    async def _labels_match(
         self, labels: Mapping[str, str], deployment_id: str, name: str, replica: int
     ) -> bool:
         """옛 이름의 컨테이너가 이 레플리카의 것인가.
@@ -1592,7 +1723,7 @@ class DeploymentManager:
             return False
         owner = labels.get(DEPLOYMENT_LABEL)
         if owner is None:
-            return self._sole_holder(deployment_id, name)
+            return await self._sole_holder(deployment_id, name)
         return owner == deployment_id
 
     async def _adopt_names(self, record: DeploymentRecord) -> bool:
@@ -1670,23 +1801,87 @@ class DeploymentManager:
                 unready.append(name)
         return unready
 
-    def _refresh(self, record: DeploymentRecord) -> DeploymentRecord:
-        """launcher 가 아는 현재 컨테이너로 기록을 맞춘다 — 재시작이 id/포트를 바꾼다."""
+    def _refreshed(self, record: DeploymentRecord) -> DeploymentRecord | None:
+        """launcher 가 아는 현재 컨테이너로 맞춘 기록 — 바뀐 것이 없으면 None.
+
+        재시작이 id/포트를 바꾼다. launcher 의 표를 읽으므로 루프에서만 부른다.
+        """
         if record.status != DeploymentStatus.READY:
-            return record
+            return None
         agents = []
         for agent in record.agents:
             launched = self.launcher.launched.get((record.deployment_id, agent.name, agent.replica))
             agents.append(_relaunched(agent, launched) if launched is not None else agent)
         if tuple(agents) == record.agents:
-            return record
-        refreshed = DeploymentRecord(
+            return None
+        return DeploymentRecord(
             **{**record.__dict__, "agents": tuple(agents), "updated_at": _now()}
         )
-        self.store.upsert(refreshed)
-        return refreshed
 
-    def _mark_lost(
+    def _refresh_now(self, record: DeploymentRecord) -> DeploymentRecord:
+        """`_refresh` 의 동기판 — 동기 조회 (`get` · `deployments`) 가 쓴다."""
+        refreshed = self._refreshed(record)
+        return record if refreshed is None else self._write_refreshed(record, refreshed)
+
+    async def _refresh(self, record: DeploymentRecord) -> DeploymentRecord:
+        """기록을 지금 컨테이너로 맞춘다 — 쓰기는 루프 밖에서, 다른 쓰기와 섞이지 않게 (#825)."""
+        refreshed = self._refreshed(record)
+        if refreshed is None:
+            return record
+        return await _settle(self._write_refreshed, record, refreshed)
+
+    def _write_refreshed(
+        self, seen: DeploymentRecord, refreshed: DeploymentRecord
+    ) -> DeploymentRecord:
+        """읽은 기록이 그대로일 때만 맞춘 기록을 쓴다 — 아니면 저장된 기록을 돌려준다.
+
+        읽기와 쓰기 사이에 해체 · 되감기가 STOPPED · FAILED · LOST 를 적었으면 그것이 이긴다 —
+        옛 READY 로 덮으면 끝난 배포가 살아 있는 것으로 보인다 (#825).
+        """
+        with self._record_writes:
+            stored = self.store.get(seen.deployment_id)
+            if stored != seen:
+                return seen if stored is None else stored
+            self.store.upsert(refreshed)
+            return refreshed
+
+    def _put(self, record: DeploymentRecord) -> None:
+        """기록 쓰기 — 스레드에서 부른다 (`_settle`)."""
+        with self._record_writes:
+            self.store.upsert(record)
+
+    def _abandon(self, record: DeploymentRecord) -> None:
+        """생성을 기다리다 끊긴 배포의 STARTING 기록을 FAILED 로 닫는다 — 기동은 시작하지 않았다.
+
+        이 요청이 만든 기록 (같은 서명 키) 이고 아직 STARTING 일 때만 쓴다. 쓰지 못하면 남기고
+        WARN 한다 — 끊긴 요청의 취소를 저장소 오류로 바꾸지 않는다.
+        """
+        with self._record_writes:
+            try:
+                stored = self.store.get(record.deployment_id)
+                if (
+                    stored is None
+                    or stored.a2a_secret != record.a2a_secret
+                    or stored.status != DeploymentStatus.STARTING
+                ):
+                    return
+                reason = "deploy request was canceled before the agents were started"
+                self.store.upsert(
+                    DeploymentRecord(
+                        **{
+                            **stored.__dict__,
+                            "status": DeploymentStatus.FAILED,
+                            "error": reason,
+                            "updated_at": _now(),
+                        }
+                    )
+                )
+            except AaestroError as err:
+                self._bind_log(record).warning(
+                    "canceled deployment left in starting", error_code=err.code
+                )
+
+    async def _mark_lost(
         self, record: DeploymentRecord, reason: str, touched: list[DeploymentRecord]
     ) -> None:
         lost = DeploymentRecord(
@@ -1697,7 +1892,7 @@ class DeploymentManager:
                 "updated_at": _now(),
             }
         )
-        self.store.upsert(lost)
+        await _settle(self._put, lost)
         touched.append(lost)
         self._bind_log(lost).warning("deployment lost", reason=reason)
 
@@ -1829,6 +2024,7 @@ class DeploymentManager:
         *,
         deployment_id: str,
         a2a_secret: str,
+        stewards: Mapping[str, str],
         ports: Mapping[str, int] | None = None,
         credentials: Mapping[str, str] | None = None,
     ) -> dict[str, Provision]:
@@ -1836,7 +2032,8 @@ class DeploymentManager:
 
         peer 주소에 상대의 포트가 들어가므로 포트는 **기동 전에 전부** 정한다.
         `ports` 를 주면(재부착) 할당하지 않고 그 값을 쓴다 — 컨테이너 안의 env 는
-        이미 그 포트로 굳어 있다.
+        이미 그 포트로 굳어 있다. ``stewards`` 는 부르는 쪽이 `_running_stewards` 로 미리 읽는다 —
+        저장소 목록을 루프 밖에서 읽게 (#825).
 
         Raises:
             AaestroError: VALIDATION/``VAL_002`` for a ``response_budget`` without the registry.
@@ -1861,7 +2058,6 @@ class DeploymentManager:
                         assigned[manifest.name] = self.launcher.ports.allocate(
                             deployment_id, manifest.name
                         )
-            stewards = self._running_stewards()
             provisions: dict[str, Provision] = {}
             for manifest in manifests:
                 # base 이미지 기본값(/app/manifest.yaml)이 아니라 디렉토리 마운트 안을 읽게 한다
@@ -1992,7 +2188,7 @@ class DeploymentManager:
                 details={"agents": declaring, "setting": "runtime.egress_proxy.container"},
             )
 
-    def _running_stewards(self) -> dict[str, str]:
+    async def _running_stewards(self) -> dict[str, str]:
         """지금 떠 있는 권한 에이전트의 A2A 주소 — 이름 → ``container:port``.
 
         다른 배포에 속한 컨테이너다. 권한 에이전트를 나중에 세우면 이미 떠 있던 에이전트의 env 에는
@@ -2002,7 +2198,8 @@ class DeploymentManager:
             return {}
         # READY 배포의 것이면 어느 배포든 된다 — 권한 에이전트는 배포가 아니라 설정이 정한다 (#476).
         # 해체 중 · 실패한 배포와 제거에 실패해 Stopped 로 남은 레플리카의 포트는 닿지 않는다
-        ready = {r.deployment_id for r in self.store.list() if r.status == DeploymentStatus.READY}
+        records = await asyncio.to_thread(self.store.list)  # 루프 밖에서 읽는다 (#825)
+        ready = {r.deployment_id for r in records if r.status == DeploymentStatus.READY}
         found: dict[str, str] = {}
         for steward in sorted(self.access.stewards):
             for launched in self.launcher.replicas_of(steward):  # (배포, replica) 순 — 결정적
@@ -2121,8 +2318,13 @@ class DeploymentManager:
         )
         return spec.hardening_kwargs()
 
-    def _restart_args_of(self, record: DeploymentRecord) -> dict[str, dict[str, Any]]:
-        """기록된 배포의 컨테이너를 같은 선언으로 다시 세우는 데 필요한 것 전부."""
+    def _restart_args_of(
+        self, record: DeploymentRecord, *, stewards: Mapping[str, str]
+    ) -> dict[str, dict[str, Any]]:
+        """기록된 배포의 컨테이너를 같은 선언으로 다시 세우는 데 필요한 것 전부.
+
+        ``stewards`` 는 `_running_stewards` 의 답이다 — 부르는 쪽이 루프 밖에서 읽는다 (#825).
+        """
         topology = self.catalog.graph(record.graph)
         manifests = self._agents_of(topology)
         ports = {a.name: a.a2a_port for a in record.agents if a.a2a_port is not None}
@@ -2132,6 +2334,7 @@ class DeploymentManager:
             manifests,
             deployment_id=record.deployment_id,
             a2a_secret=record.a2a_secret,
+            stewards=stewards,
             ports=ports,
             credentials=credentials,
         )
@@ -2566,6 +2769,38 @@ def _malformed(details: dict[str, Any]) -> AaestroError:
     return _proxy_error(
         ErrorCode.NET_001, "egress proxy provider list is malformed", details, retryable=False
     )
+
+
+async def _settle[**P, T](call: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """저장소 호출을 루프 밖 스레드에서 돌리고 끝까지 기다린다 (#825).
+
+    기다리는 동안 취소가 와도 스레드의 호출은 멈추지 않는다 — 쓰기가 끝나기 전에 취소를 올리면
+    부른 쪽의 정리 (되감기 · 해체) 가 아직 끝나지 않은 쓰기보다 먼저 읽고 쓴다. 그래서 호출이
+    끝날 때까지 기다린 뒤 취소를 다시 올린다 (결과 · 실패는 버린다 — 부른 쪽은 끊겼다).
+    """
+    return await _finish(asyncio.ensure_future(asyncio.to_thread(call, *args, **kwargs)))
+
+
+async def _settle_on[**P, T](
+    executor: concurrent.futures.Executor, call: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """`_settle` 과 같되 기본 executor 가 아니라 ``executor`` 의 스레드에서 돈다."""
+    loop = asyncio.get_running_loop()
+    return await _finish(loop.run_in_executor(executor, functools.partial(call, *args, **kwargs)))
+
+
+async def _finish[T](running: asyncio.Future[T]) -> T:
+    """스레드의 호출을 끝까지 기다리고, 그 사이 온 취소는 호출이 끝난 뒤에 올린다."""
+    interrupted = False
+    while not running.done():
+        try:
+            await asyncio.wait({running})
+        except asyncio.CancelledError:
+            interrupted = True
+    if interrupted:
+        running.exception()  # 실패를 거둔다 — 볼 곳이 없다는 경고를 남기지 않게
+        raise asyncio.CancelledError
+    return running.result()
 
 
 def _code(err: BaseException) -> str:

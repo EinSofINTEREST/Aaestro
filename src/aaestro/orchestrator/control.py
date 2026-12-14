@@ -963,11 +963,12 @@ def _mount_deployments(api: APIRouter, deployments: DeploymentManager, channel: 
 
     @channel.get("/v1/deployments")
     async def list_deployments() -> dict[str, Any]:
-        return {"items": [_deployment_view(deployments, r) for r in deployments.deployments()]}
+        records = await deployments.fetch_all()  # 저장소는 루프 밖에서 읽는다 (#825)
+        return {"items": [_deployment_view(deployments, r) for r in records]}
 
     @api.get("/v1/deployments/{deployment_id}")
     async def get_deployment(deployment_id: str) -> dict[str, Any]:
-        return _deployment_view(deployments, deployments.get(deployment_id))
+        return _deployment_view(deployments, await deployments.fetch(deployment_id))
 
     @api.delete("/v1/deployments/{deployment_id}")
     async def delete_deployment(deployment_id: str) -> dict[str, Any]:
