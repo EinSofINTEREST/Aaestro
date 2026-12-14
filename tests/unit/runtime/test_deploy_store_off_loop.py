@@ -371,3 +371,51 @@ async def test_a_second_teardown_arriving_while_the_first_reads_joins_it(
 
     assert {r.status for r in results} == {DeploymentStatus.STOPPED}
     assert stops == [record.deployment_id], "늦은 해체가 따로 정지를 돌렸다"
+
+
+class HoldNextReadStore(InMemoryDeploymentStore):
+    """`hold` 를 켠 뒤 첫 `get` 하나만 읽은 채 `release` 까지 선다 — 낡은 조회를 쥔 해체의 창."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hold = False
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def get(self, deployment_id: str) -> DeploymentRecord | None:
+        read = super().get(deployment_id)  # 읽고 나서 선다 — 돌려줄 때는 낡은 기록이다
+        if self.hold:
+            self.hold = False
+            self.entered.set()
+            self.release.wait(HANG_GUARD_S)
+        return read
+
+
+async def test_a_teardown_reading_while_another_finished_does_not_stop_again(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """늦은 해체가 READY 를 읽고 기다리는 사이 앞선 해체가 끝나면 다시 정지하지 않는다."""
+    store = HoldNextReadStore()
+    manager = manager_on(workspace, docker, store)
+    record = await manager.deploy("two")
+    stops: list[str] = []
+    real_stop = manager.launcher.stop
+
+    async def counted(name: str, **kwargs):
+        stops.append(name)
+        return await real_stop(name, **kwargs)
+
+    monkeypatch.setattr(manager.launcher, "stop", counted)
+    store.hold = True
+    late = asyncio.create_task(manager.teardown(record.deployment_id))
+    await until(store.entered.is_set)  # 늦은 해체는 READY 조회에서 선다
+
+    first = await manager.teardown(record.deployment_id)
+    stopped_once = list(stops)
+    store.release.set()
+    second = await late
+
+    assert first.status == second.status == DeploymentStatus.STOPPED
+    assert stops == stopped_once, "끝난 배포를 다시 정지했다"

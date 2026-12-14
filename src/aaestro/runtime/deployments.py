@@ -1155,6 +1155,13 @@ class DeploymentManager:
             await asyncio.wait({starting})
         # 되감기가 적은 FAILED · LOST 를 해체의 결과가 덮는다 — 이름은 그 기록에서 읽는다
         record = await self.fetch(deployment_id)
+        if starting is None and record.status in (
+            DeploymentStatus.STOPPED,
+            DeploymentStatus.FAILED,
+        ):
+            # 조회를 기다린 사이 앞선 해체가 끝났다 — 끝난 배포는 다시 정지하지 않는다
+            await _settle(self.store.drop_names, deployment_id)
+            return record
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
         return await self._stop(record, names)
