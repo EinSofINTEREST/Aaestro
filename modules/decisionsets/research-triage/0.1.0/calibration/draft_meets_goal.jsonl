@@ -1,2 +1,60 @@
+{"state": {"query": "Explain how HTTP caching works", "draft": "Caches store responses keyed by URL, honor Cache-Control max-age and revalidate with ETag or Last-Modified when stale."}, "label": "strong"}
 {"state": {"query": "Explain how HTTP caching works", "draft": "Caches store responses keyed by URL and reuse them until max-age expires."}, "label": "acceptable"}
 {"state": {"query": "Explain how HTTP caching works", "draft": "It is fast."}, "label": "weak"}
+{"state": {"query": "Explain how HTTP caching works", "draft": "Bananas are yellow."}, "label": "unusable"}
+{"state": {"query": "Describe how a hash map handles collisions", "draft": "Colliding keys share a bucket through chaining or probe to the next slot, and the table resizes when the load factor grows."}, "label": "strong"}
+{"state": {"query": "Describe how a hash map handles collisions", "draft": "When two keys land in the same bucket they are stored in a list in that bucket."}, "label": "acceptable"}
+{"state": {"query": "Describe how a hash map handles collisions", "draft": "It handles them somehow."}, "label": "weak"}
+{"state": {"query": "Describe how a hash map handles collisions", "draft": "The weather is nice today."}, "label": "unusable"}
+{"state": {"query": "Summarize what TLS provides to a web connection", "draft": "TLS gives confidentiality through encryption, integrity through message authentication and server identity through certificates."}, "label": "strong"}
+{"state": {"query": "Summarize what TLS provides to a web connection", "draft": "TLS encrypts the traffic between browser and server."}, "label": "acceptable"}
+{"state": {"query": "Summarize what TLS provides to a web connection", "draft": "It is about security."}, "label": "weak"}
+{"state": {"query": "Summarize what TLS provides to a web connection", "draft": "A list of pizza toppings."}, "label": "unusable"}
+{"state": {"query": "Explain what a database index is for", "draft": "An index keeps a sorted structure such as a b-tree over columns so lookups and range scans avoid reading the whole table, at a write cost."}, "label": "strong"}
+{"state": {"query": "Explain what a database index is for", "draft": "An index makes lookups on a column faster."}, "label": "acceptable"}
+{"state": {"query": "Explain what a database index is for", "draft": "Indexes are good."}, "label": "weak"}
+{"state": {"query": "Explain what a database index is for", "draft": "The train leaves at noon."}, "label": "unusable"}
+{"state": {"query": "Describe how garbage collection finds unused objects", "draft": "A tracing collector marks everything reachable from roots and sweeps the rest; generational schemes scan young objects more often."}, "label": "strong"}
+{"state": {"query": "Describe how garbage collection finds unused objects", "draft": "The collector frees objects that nothing refers to anymore."}, "label": "acceptable"}
+{"state": {"query": "Describe how garbage collection finds unused objects", "draft": "Memory gets cleaned."}, "label": "weak"}
+{"state": {"query": "Describe how garbage collection finds unused objects", "draft": "My cat likes boxes."}, "label": "unusable"}
+{"state": {"query": "Explain the purpose of a load balancer", "draft": "A load balancer spreads requests across healthy backends, removes failed ones via health checks and can terminate tls."}, "label": "strong"}
+{"state": {"query": "Explain the purpose of a load balancer", "draft": "It sends incoming requests to several servers."}, "label": "acceptable"}
+{"state": {"query": "Explain the purpose of a load balancer", "draft": "It balances things."}, "label": "weak"}
+{"state": {"query": "Explain the purpose of a load balancer", "draft": "Tomorrow is a holiday."}, "label": "unusable"}
+{"state": {"query": "Describe what a mutex prevents", "draft": "A mutex lets only one thread enter a critical section at a time, preventing data races on shared state."}, "label": "strong"}
+{"state": {"query": "Describe what a mutex prevents", "draft": "A mutex stops two threads from changing the same data at once."}, "label": "acceptable"}
+{"state": {"query": "Describe what a mutex prevents", "draft": "It locks."}, "label": "weak"}
+{"state": {"query": "Describe what a mutex prevents", "draft": "The sky is blue."}, "label": "unusable"}
+{"state": {"query": "Explain how DNS resolves a name", "draft": "A resolver asks root, then tld, then authoritative servers for the record, caching each answer for its ttl."}, "label": "strong"}
+{"state": {"query": "Explain how DNS resolves a name", "draft": "DNS turns a domain name into an ip address by asking name servers."}, "label": "acceptable"}
+{"state": {"query": "Explain how DNS resolves a name", "draft": "It finds websites."}, "label": "weak"}
+{"state": {"query": "Explain how DNS resolves a name", "draft": "Bread is made from flour."}, "label": "unusable"}
+{"state": {"query": "Summarize why tests should be deterministic", "draft": "Deterministic tests fail only when the code changes, so failures point at real regressions and runs can be parallel and repeated."}, "label": "strong"}
+{"state": {"query": "Summarize why tests should be deterministic", "draft": "Tests that give the same result every time are easier to trust."}, "label": "acceptable"}
+{"state": {"query": "Summarize why tests should be deterministic", "draft": "Flaky is bad."}, "label": "weak"}
+{"state": {"query": "Summarize why tests should be deterministic", "draft": "Birds can fly south."}, "label": "unusable"}
+{"state": {"query": "Explain what a message queue decouples", "draft": "A queue decouples producers from consumers in time and rate, buffering work so either side can scale or fail independently."}, "label": "strong"}
+{"state": {"query": "Explain what a message queue decouples", "draft": "Producers can send messages without waiting for consumers."}, "label": "acceptable"}
+{"state": {"query": "Explain what a message queue decouples", "draft": "Messages wait."}, "label": "weak"}
+{"state": {"query": "Explain what a message queue decouples", "draft": "Mountains are tall."}, "label": "unusable"}
+{"state": {"query": "Describe how version control tracks changes", "draft": "Version control records snapshots as commits with parents, so history, branches and merges can be inspected and restored."}, "label": "strong"}
+{"state": {"query": "Describe how version control tracks changes", "draft": "It saves each change so you can go back to older versions."}, "label": "acceptable"}
+{"state": {"query": "Describe how version control tracks changes", "draft": "It saves files."}, "label": "weak"}
+{"state": {"query": "Describe how version control tracks changes", "draft": "Coffee is hot."}, "label": "unusable"}
+{"state": {"query": "Explain why rate limiting is used for apis", "draft": "Rate limits protect shared capacity and fairness by capping requests per client, returning 429 with a retry hint when exceeded."}, "label": "strong"}
+{"state": {"query": "Explain why rate limiting is used for apis", "draft": "Rate limiting stops one client from sending too many requests."}, "label": "acceptable"}
+{"state": {"query": "Explain why rate limiting is used for apis", "draft": "To limit things."}, "label": "weak"}
+{"state": {"query": "Explain why rate limiting is used for apis", "draft": "The ocean is salty."}, "label": "unusable"}
+{"state": {"query": "Describe the role of a container image", "draft": "An image is an immutable layered filesystem plus metadata that a runtime starts as an isolated container."}, "label": "strong"}
+{"state": {"query": "Describe the role of a container image", "draft": "An image packages an app and its dependencies to run as a container."}, "label": "acceptable"}
+{"state": {"query": "Describe the role of a container image", "draft": "It is a file."}, "label": "weak"}
+{"state": {"query": "Describe the role of a container image", "draft": "Shoes come in pairs."}, "label": "unusable"}
+{"state": {"query": "Explain what eventual consistency means", "draft": "Replicas may disagree briefly but converge to the same value once updates stop propagating."}, "label": "strong"}
+{"state": {"query": "Explain what eventual consistency means", "draft": "Data becomes the same everywhere after some time."}, "label": "acceptable"}
+{"state": {"query": "Explain what eventual consistency means", "draft": "It is eventually fine."}, "label": "weak"}
+{"state": {"query": "Explain what eventual consistency means", "draft": "Pencils are made of wood."}, "label": "unusable"}
+{"state": {"query": "Summarize the trade-off of caching in general", "draft": "Caching trades memory and staleness risk for lower latency and load, so invalidation policy decides correctness."}, "label": "strong"}
+{"state": {"query": "Summarize the trade-off of caching in general", "draft": "Caches make reads faster but can serve old data."}, "label": "acceptable"}
+{"state": {"query": "Summarize the trade-off of caching in general", "draft": "Caches help."}, "label": "weak"}
+{"state": {"query": "Summarize the trade-off of caching in general", "draft": "Grass is green."}, "label": "unusable"}

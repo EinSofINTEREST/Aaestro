@@ -1,0 +1,203 @@
+"""Regression — every published report.json backs the decisionset's declared bands.
+
+provider 를 부르지 않는다 — report.json 과 decisionset.yaml (· 라벨 파일의 지문) 만 읽어
+선언 구간 (`act_at` · `reject_at`) 이 보고된 정밀도 목표 안에 있는지 본다 (06 Calibration 4).
+목표는 이 테스트의 상수다 — report 가 스스로 목표를 낮춰 통과하지 못하게.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import shutil
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from aaestro.core.decision import QuestionKind
+from aaestro.decision.calibrate import REPORT_FILE, fingerprint, on_grid
+from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
+from aaestro.modules.registry import ModuleRegistry
+
+REPO_ROOT = Path(__file__).resolve().parents[3]
+TARGET_PRECISION = 0.9
+REPORTS = sorted(REPO_ROOT.glob(f"modules/decisionsets/*/*/calibration/{REPORT_FILE}"))
+
+
+def module_ref(report_path: Path) -> str:
+    version_dir = report_path.parent.parent
+    return f"decisionsets/{version_dir.parent.name}@{version_dir.name}"
+
+
+def band_problems(
+    loaded: LoadedDecisionset, report: dict[str, Any], label_files: dict[str, bytes]
+) -> list[str]:
+    """Where the declared bands are not backed by the report — empty when they are."""
+    problems = [
+        f"{name}: label set not in report" for name in set(label_files) - set(report["questions"])
+    ]
+    target = report["target_precision"]
+    if not (
+        isinstance(target, float | int) and math.isfinite(target) and target >= TARGET_PRECISION
+    ):
+        problems.append(f"report target precision {target} is below {TARGET_PRECISION}")
+    for name, entry in report["questions"].items():
+        question = loaded.questions[name]
+        slots = loaded.manifest.spec.questions[name].state
+        data = label_files.get(name)
+        if data is None or entry.get("fingerprint") != fingerprint(question, slots, data):
+            problems.append(f"{name}: label set or question changed since the report — recalibrate")
+        declared = entry["declared"]
+        if (declared["act_at"], declared["reject_at"]) != (
+            question.bands.act_at,
+            question.bands.reject_at,
+        ):
+            problems.append(f"{name}: declared bands changed since the report — recalibrate")
+        bands = [("act", question.bands.act_at)]
+        if question.kind is not QuestionKind.CHOICE:
+            bands.append(("reject", question.bands.reject_at))
+        for side, threshold in bands:
+            key = on_grid(threshold)
+            cell = entry["thresholds"].get(key) if key is not None else None
+            if cell is None:
+                problems.append(f"{name}: {side} threshold {threshold} is not on the report grid")
+                continue
+            precision = cell[side]["precision"]
+            if precision is None or precision < TARGET_PRECISION:
+                problems.append(
+                    f"{name}: {side} precision {precision} at {threshold} < {TARGET_PRECISION}"
+                )
+    return problems
+
+
+def check(repo: Path, report_path: Path) -> list[str]:
+    loaded = DecisionsetLoader(ModuleRegistry.under(repo)).load(module_ref(report_path))
+    label_files = {path.stem: path.read_bytes() for path in report_path.parent.glob("*.jsonl")}
+    return band_problems(loaded, json.loads(report_path.read_text(encoding="utf-8")), label_files)
+
+
+def test_reports_exist():
+    assert REPORTS, "no calibration/report.json under modules/decisionsets"
+
+
+@pytest.mark.parametrize("report_path", REPORTS, ids=module_ref)
+def test_report_declared_bands_within_reported_precision(report_path: Path):
+    assert check(REPO_ROOT, report_path) == []
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> Path:
+    shutil.copytree(REPO_ROOT / "modules" / "decisionsets", tmp_path / "modules" / "decisionsets")
+    return tmp_path
+
+
+def set_bands(report_path: Path, question: str, bands: dict[str, float]) -> None:
+    path = report_path.parent.parent / "decisionset.yaml"
+    doc = yaml.safe_load(path.read_text())
+    doc["spec"]["questions"][question]["bands"] = bands
+    path.write_text(yaml.safe_dump(doc))
+
+
+def copied(repo: Path, report_path: Path) -> Path:
+    return repo / report_path.relative_to(REPO_ROOT)
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+def test_check_act_at_below_target_precision_reports_question(repo: Path, report_path: Path):
+    target = copied(repo, report_path)
+    # 0.05 는 거의 모든 행이 act 라 정밀도가 목표에 닿지 않는다
+    question = next(iter(json.loads(target.read_text())["questions"]))
+    set_bands(target, question, {"act_at": 0.05, "reject_at": 0.01})
+
+    problems = check(repo, target)
+
+    assert any(p.startswith(f"{question}: act precision") for p in problems)
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+def test_check_threshold_off_grid_reports_question(repo: Path, report_path: Path):
+    target = copied(repo, report_path)
+    question = next(iter(json.loads(target.read_text())["questions"]))
+    set_bands(target, question, {"act_at": 0.83, "reject_at": 0.2})
+
+    assert f"{question}: act threshold 0.83 is not on the report grid" in check(repo, target)
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+def test_check_label_set_missing_from_report_is_reported(repo: Path, report_path: Path):
+    target = copied(repo, report_path)
+    report = json.loads(target.read_text())
+    dropped = next(iter(report["questions"]))
+    del report["questions"][dropped]
+    target.write_text(json.dumps(report))
+
+    assert f"{dropped}: label set not in report" in check(repo, target)
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+def test_check_threshold_near_grid_is_not_read_as_grid(repo: Path, report_path: Path):
+    target = copied(repo, report_path)
+    question = next(iter(json.loads(target.read_text())["questions"]))
+    set_bands(target, question, {"act_at": 0.7951, "reject_at": 0.2})
+
+    assert f"{question}: act threshold 0.7951 is not on the report grid" in check(repo, target)
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+def test_check_reject_precision_below_target_reports_question(repo: Path, report_path: Path):
+    target = copied(repo, report_path)
+    report = json.loads(target.read_text())
+    question = next(
+        name for name, entry in report["questions"].items() if entry["declared"]["reject"]
+    )
+    # reject 정밀도가 목표 밑인 격자 칸을 report 에서 고른다 — 그 칸을 선언하면 걸려야 한다
+    low = next(
+        key
+        for key, cell in sorted(report["questions"][question]["thresholds"].items())
+        if cell["reject"]["precision"] is not None and cell["reject"]["precision"] < 0.9
+    )
+    set_bands(target, question, {"act_at": 0.99, "reject_at": float(low)})
+
+    problems = check(repo, target)
+
+    assert any(p.startswith(f"{question}: reject precision") for p in problems)
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+def test_check_changed_bands_ask_for_recalibration(repo: Path, report_path: Path):
+    target = copied(repo, report_path)
+    question = next(iter(json.loads(target.read_text())["questions"]))
+    set_bands(target, question, {"act_at": 0.85, "reject_at": 0.15})
+
+    assert f"{question}: declared bands changed since the report — recalibrate" in check(
+        repo, target
+    )
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+def test_check_flipped_labels_fail_the_fingerprint(repo: Path, report_path: Path):
+    target = copied(repo, report_path)
+    question = next(iter(json.loads(target.read_text())["questions"]))
+    labels = target.parent / f"{question}.jsonl"
+    rows = [json.loads(line) for line in labels.read_text().splitlines() if line]
+    flipped = {True: False, False: True}
+    for row in rows:
+        row["label"] = flipped.get(row["label"], row["label"])
+    labels.write_text("".join(json.dumps(row) + "\n" for row in rows[::-1]))
+
+    assert f"{question}: label set or question changed since the report — recalibrate" in check(
+        repo, target
+    )
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+@pytest.mark.parametrize("lowered", [0.0, float("nan"), 0.5])
+def test_check_report_lowering_its_own_target_fails(repo: Path, report_path: Path, lowered: float):
+    target = copied(repo, report_path)
+    report = json.loads(target.read_text())
+    report["target_precision"] = lowered
+    target.write_text(json.dumps(report))
+
+    assert any(p.startswith("report target precision") for p in check(repo, target))

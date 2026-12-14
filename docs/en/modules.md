@@ -987,7 +987,9 @@ validated by the control plane without calling any provider.
 ```
 modules/decisionsets/research-triage/0.1.0/
 ├── decisionset.yaml
-└── calibration/<question>.jsonl      # optional labeled sets, one {"state": {...}, "label": ...} per line
+└── calibration/
+    ├── <question>.jsonl              # optional labeled sets, one {"state": {...}, "label": ...} per line
+    └── report.json                   # written by `aaestro decision calibrate`
 ```
 
 - Question shape is the `Question` contract: `kind` is `predicate`, `rating` or `choice`; at most
@@ -998,6 +1000,23 @@ modules/decisionsets/research-triage/0.1.0/
   option. Any violation is `MOD_003` and the version is not published. Rejection messages never
   carry the offending values. The 50-row minimum is checked by `aaestro decision calibrate`,
   not at load.
+- `aaestro decision calibrate <ref> [--question <name> ...] [--live --provider <name> --model <id>]
+  [--target-precision 0.9] [--env] [--config-dir] [--json]` runs each question's labeled set one
+  item at a time and prints precision per threshold (0.05 grid) plus the declared bands, then
+  writes `calibration/report.json` (counts, precision, declared bands and a per-question
+  `fingerprint` of the declaration and the label file — no state text). It also checks the label
+  sets (`MOD_003`: at least 50 rows, no duplicate state, both labels for `predicate`, every level /
+  option for `rating` / `choice`). By default it uses a deterministic stand-in that knows the labels —
+  a pipeline check, not a measurement (the report says `provider: "fake"`, and the example
+  `report.json` in the repository is such output). Only `--live` calls the configured provider; that
+  costs money and needs the egress proxy's key env (`AAESTRO_EGRESS_DECISION_KEY_<NAME>` or
+  `..._KEYS_<NAME>`, else `CFG_001`). A question kind or state length the provider does not accept is
+  `DEC_003` before the first call (Jev takes `predicate` only — pass the others out with `--question`);
+  a partial run overwrites the report with just those questions. The batched shape used by the recall
+  filter and the recalled-memory screen (` (memory i)`) is not calibrated (follow-up #989).
+  A unit test reads the report with no provider call: declared bands must sit on the 0.05 grid with
+  precision at or above 0.9 (a test constant), and the report's fingerprints and bands must match the
+  current files — otherwise recalibrate.
 - The question-level `bands` merge field by field over `defaults.bands` (`bands: {act_at: 0.7}` keeps the
   default `reject_at`); a merged result with `act_at <= reject_at` is `MOD_003`.
 - Wired in agentd: the recall filter and the input screen of tool results (#596) and of recalled

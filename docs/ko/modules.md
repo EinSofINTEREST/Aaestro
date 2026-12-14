@@ -903,7 +903,9 @@ finding 이 `details.findings` 로 실립니다. 하나라도 걸리면 아무�
 ```
 modules/decisionsets/research-triage/0.1.0/
 ├── decisionset.yaml
-└── calibration/<question>.jsonl      # 선택 — 한 줄이 {"state": {...}, "label": ...} 인 라벨 세트
+└── calibration/
+    ├── <question>.jsonl              # 선택 — 한 줄이 {"state": {...}, "label": ...} 인 라벨 세트
+    └── report.json                   # `aaestro decision calibrate` 가 쓴다
 ```
 
 - 질문 형태는 `Question` 계약을 따른다: `kind` 는 `predicate` · `rating` · `choice`, 보기는 최대
@@ -912,6 +914,19 @@ modules/decisionsets/research-triage/0.1.0/
   `label` 은 불리언 (`predicate`) 또는 선언된 등급 · 보기여야 한다. 어긋나면 `MOD_003` 이고 그
   버전은 게시되지 않는다. 거절 메시지는 값을 싣지 않는다. 50건 최소는 로드가 아니라
   `aaestro decision calibrate` 가 본다.
+- `aaestro decision calibrate <ref> [--question <name> ...] [--live --provider <name> --model <id>]
+  [--target-precision 0.9] [--env] [--config-dir] [--json]` 는 질문마다 라벨 세트를 단건으로 돌려
+  임계값별 (0.05 격자) 정밀도와 선언 구간을 표로 찍고 `calibration/report.json` 을 쓴다 (건수 ·
+  정밀도 · 선언 구간 · 질문 선언과 라벨 파일의 `fingerprint` — state 원문은 없다). 라벨 세트도 검사한다
+  (`MOD_003`: 50건 이상, state 중복 없음, `predicate` 는 양쪽 라벨, `rating` / `choice` 는 모든 등급 · 보기).
+  기본은 라벨을 아는 결정적 대역이라 파이프라인 검사이지 실측이 아니다 (보고서에 `provider: "fake"`,
+  저장소의 예시 `report.json` 도 그 산출물이다). `--live` 만 설정의 provider 를 부르고, 비용이 들며 이그레스
+  프록시와 같은 키 env (`AAESTRO_EGRESS_DECISION_KEY_<NAME>` 또는 `..._KEYS_<NAME>`, 없으면 `CFG_001`) 가
+  필요하다. provider 가 받지 않는 질문 종류 · state 길이는 첫 호출 전에 `DEC_003` 이다 (Jev 는 `predicate`
+  만 — 나머지는 `--question` 으로 빼고 돌린다). 일부 질문만 돌리면 보고서는 그 질문들로만 덮인다. 회상 필터 ·
+  회상 기억 판별의 묶은 모양 (` (memory i)`) 은 보정하지 않는다 (후속 #989). 유닛 테스트는 provider 호출
+  없이 보고서를 읽어 선언 구간이 0.05 격자 위이고 정밀도가 0.9 (테스트 상수) 이상인지, 보고서의 지문 · 구간이
+  현재 파일과 같은지 본다 — 다르면 재보정한다.
 - 질문의 `bands` 는 `defaults.bands` 위에 필드 단위로 병합된다 (`bands: {act_at: 0.7}` 이면
   `reject_at` 은 defaults 의 값). 병합 결과가 `act_at <= reject_at` 이면 `MOD_003`.
 - agentd 에 연결된 것: 회상 필터, 도구 결과 (#596) 와 회상 기억 (#785) 의 입력 판별, 도구 게이트

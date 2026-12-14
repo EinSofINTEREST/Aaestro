@@ -299,19 +299,25 @@ decisionset 의 `act_at` / `reject_at` 은 추측이 아니라 **라벨 데이�
    한 줄이 `{"state": {...}, "label": <gold>}` 이고 `label` 의 형태는 질문 종류가 정한다:
    `predicate` 는 `true` / `false`, `rating` 은 선언된 등급 이름 하나(`"acceptable"`),
    `choice` 는 선언된 보기 하나(`"bug"`). 선언 밖의 값이 있으면 로더가 거부한다 (`MOD_003`).
-   최소 50건, `predicate` 는 양쪽 라벨, `rating` / `choice` 는 모든 등급·보기가 나오게. **실제 태스크·기억·
+   최소 50건, 중복 state 없음, `predicate` 는 양쪽 라벨, `rating` / `choice` 는 모든 등급·보기가 나오게 —
+   `aaestro decision calibrate` 가 검사한다 (`MOD_003`, 라벨 세트 없는 질문은 건너뛴다). **실제 태스크·기억·
    도구 결과를 그대로 넣지 않는다** — 모듈은 git 에 실리고, 비밀값이 아니라도 개인정보·테넌트
    기밀이 섞인다. 합성 예시이거나 되돌릴 수 없게 비식별화한 것만 두고, 실 데이터에서 파생한
    세트는 커밋 전에 프라이버시 검토를 거친다 (PR 본문에 검토자 명시)
-2. **구간 계산**: `aaestro decision calibrate <ref>` 가 실 provider 로 라벨 세트를 돌려 구간별
-   정밀도 표를 낸다. 이것이 **유일한 실 provider 호출**이고, 비용이 드는 명시적 작업이다
-   (08 규약 5 — 실 API 호출은 사전 확인). CI 에서는 돌지 않는다
+2. **구간 계산**: `aaestro decision calibrate <ref>` 가 라벨 세트를 질문마다 단건으로 돌려 구간별
+   정밀도 표를 낸다. 기본은 라벨을 아는 결정적 대역 (fake — 파이프라인 검사이지 실측이 아니다) 이고,
+   **`--live` 만 설정의 실 provider 를 부른다** — 비용이 드는 명시적 작업이다 (08 규약 5 — 실 API
+   호출은 사전 확인). provider 가 받지 않는 질문 종류 (Jev 는 predicate 만) 는 첫 호출 전에 `DEC_003` 이라
+   `--question` 으로 빼고 돌린다. CI 에서는 돌지 않는다. 회상 필터 · 회상 기억 입력 판별의 묶은 모양은
+   보정하지 않는다 (후속 #989)
 3. **locale 검증**: provider 의 `locales` 는 그 언어의 라벨 세트로 calibration 을 통과한
    언어만 적는다. 한국어 질문을 쓰려면 한국어 라벨 세트로 먼저 확인한다 — provider 문서가
    말하지 않는 것을 믿지 않는다
-4. **회귀**: calibration 결과(구간별 정밀도)는 `calibration/report.json` 으로 남긴다. 유닛
-   테스트는 이 파일을 읽어 선언된 구간이 보고된 정밀도 안에 있는지만 확인한다 — provider 를
-   부르지 않는다
+4. **회귀**: calibration 결과(0.05 격자의 act · reject 건수 · 정밀도, 선언 구간 집계, 질문별 `fingerprint`)는
+   `calibration/report.json` 으로 남는다 (state 원문 없음). 유닛 테스트는 이 파일 · decisionset · 라벨
+   파일만 읽고 (provider 를 부르지 않는다) 선언 구간이 0.05 격자 위이고 그 정밀도가 목표 (0.9 — 테스트
+   상수) 이상인지, report 의 지문 · 선언 구간이 현재와 같은지 (다르면 재보정), 라벨 세트가 있는 질문이
+   모두 report 에 있는지 본다. 저장소의 예시 report 는 fake 산출물이다
 5. **재보정 시점**: `ask` 문구를 바꿨을 때, provider·모델 id 를 바꿨을 때,
    `DecisionModelMostlyUncertain` 알림이 울렸을 때
 

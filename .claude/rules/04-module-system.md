@@ -327,7 +327,8 @@ modules/decisionsets/research-triage/
 └── 0.1.0/
     ├── decisionset.yaml       # 질문 선언 (필수)
     └── calibration/           # 구간을 정한 라벨 데이터 (권장 — 06 Calibration)
-        └── memory_is_relevant.jsonl
+        ├── memory_is_relevant.jsonl
+        └── report.json        # `aaestro decision calibrate` 산출 — 구간별 정밀도 · 지문
 ```
 
 ### decisionset.yaml
@@ -381,7 +382,7 @@ spec:
 1. **질문 종류는 셋뿐**: `predicate` / `rating` / `choice`. 값 집합은 선언에 닫혀 있다 —
    provider 가 그 밖의 값을 돌려주면 `DEC_004` 이지 새 값이 아니다
 2. **구간은 선언이다**: `act_at` / `reject_at` 은 라벨 데이터로 정하고 파일에 남긴다
-   ([06-testing.md](06-testing.md) Calibration). 코드에 임계값을 두지 않는다.
+   ([06-testing.md](06-testing.md) Calibration). 코드에 임계값을 두지 않는다. 구간은 0.05 격자 위의 값이다.
    `rating` 은 `act_level` 이상 등급의 누적 확률, `choice` 는 1위 보기의 확률로 구간을 읽는다.
    `choice` 의 `reject` 는 반대 보기가 아니라 "어느 보기도 믿을 수 없다" 다 — `uncertain` 과
    같이 원래 경로로 간다 (01 Decision Models 계약)
