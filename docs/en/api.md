@@ -1688,7 +1688,7 @@ unreachable. Memory decisions require `mode`.
 the registry about a longer credential — they refuse it like a request with no credential
 (407 / 401, #775).
 
-`target` is 1–512 characters with no whitespace (Unicode) or C0 control character (an unpaired
+`target` is 1–512 characters with no whitespace (Unicode) or control, format or other category-C character (C0, DEL, C1, bidi controls, private-use, unassigned; an unpaired
 surrogate is refused too) — one rule, `access.model.target_is_valid`, shared by the registry request
 models and the enforcement points. A CONNECT destination or a remote MCP `tools/call` tool name that
 breaks it is refused `400` (`VAL_002`) without asking the registry (#790).

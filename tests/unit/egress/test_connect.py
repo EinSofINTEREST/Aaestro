@@ -222,7 +222,15 @@ async def test_an_overlong_credential_is_refused_without_asking_the_registry(sch
 
 
 @pytest.mark.parametrize(
-    "host", ["a" * (MAX_TARGET_CHARS + 1), "a" * 600 + ".example.com"], ids=["over", "long"]
+    "host",
+    [
+        "a" * (MAX_TARGET_CHARS + 1),
+        "a" * 600 + ".example.com",
+        "a\x7fb.com",
+        "a\u202eb.com",
+        "a\ue000b.com",
+    ],
+    ids=["over", "long", "del", "bidi-cf", "private-use-co"],  # fmt: skip
 )
 async def test_a_malformed_target_is_refused_without_asking_the_registry(host):
     """레지스트리가 400 으로 거절할 대상은 묻지 않고 400 — 모르는 자격으로도 같다 (#790)."""

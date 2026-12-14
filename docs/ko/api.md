@@ -1539,7 +1539,7 @@ Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는
 지점 (이그레스 프록시 · Memory Service) 은 그보다 긴 자격을 레지스트리에 묻지 않고 자격이 없는 요청과
 같이 거절한다 (407 / 401, #775).
 
-`target` 은 1–512자이고 유니코드 공백 · C0 제어 문자가 없어야 한다 (짝 없는 surrogate 도 거절) — 규칙은
+`target` 은 1–512자이고 유니코드 공백과 제어 · 서식 문자 (범주 C* — C0 · DEL · C1 · bidi 제어 · 사설 영역 · 미할당 · 짝 없는 surrogate) 가 없어야 한다 — 규칙은
 `access.model.target_is_valid` 하나이고 레지스트리 요청 모델과 강제 지점이 같이 쓴다. 이 규칙을 어긴 CONNECT
 목적지나 원격 MCP `tools/call` 의 도구 이름은 레지스트리에 묻지 않고 `400` (`VAL_002`) 으로 거절한다 (#790).
 
