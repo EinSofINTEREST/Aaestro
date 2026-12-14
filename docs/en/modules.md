@@ -1043,8 +1043,8 @@ modules/decisionsets/research-triage/0.1.0/
   validation, since the question kind lives in the decisionset; the rest at topology validation);
   `schema` fields are checked at deployment with a sample value through the field's type. An inline graph
   has nowhere to put `distribution` — an inline `object` field is never nullable — so that mapping is
-  rejected. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
-  default). Executors without a decision branch (custom entrypoint, echo) answer a decision task with
+  rejected. Without a node `timeout_s`, the task deadline is twice `decision.timeout_s` (10 s by default), so a
+  provider timeout answers `uncertain` instead of failing the task with `TO_001`. Executors without a decision branch (custom entrypoint, echo) answer a decision task with
   `completed` and `band: uncertain` (null `value` / `probability` / `distribution`) plus a WARN, so the
   default edge runs; deployment validation rejects a custom entrypoint agent on a decision node (`MOD_002`).
 

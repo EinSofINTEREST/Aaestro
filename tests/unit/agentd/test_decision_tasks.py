@@ -171,3 +171,29 @@ async def test_execute_decision_task_counts_the_node_band():
     registry = client.metrics.registry  # type: ignore[union-attr]
     labels = {"agent": "planner", "use": "node", "question": QUESTION, "band": "act"}
     assert registry.get_sample_value("aaestro_decision_bands_total", labels) == 1.0
+
+
+async def test_execute_decision_task_provider_timeout_is_uncertain_within_the_task_deadline():
+    """결정 호출 예산이 태스크 마감 (그 2배) 보다 먼저 닿아 TO_001 이 아니다 (#912)."""
+    import asyncio
+
+    from aaestro.core.agent import TaskConfig
+
+    class Stalled:
+        async def decide(self, state, questions):
+            await asyncio.sleep(3600)
+
+    client = DecisionClient(
+        provider=Stalled(),
+        agent="planner",
+        provider_kind="jev",
+        model="jev-1",
+        metrics=Metrics(),
+        timeout_s=0.01,
+    )
+    task = decision_task(config=TaskConfig(timeout_s=0.02))
+
+    result = await executor(FakeModel([]), decision=client).execute(task)
+
+    assert result.status is TaskStatus.COMPLETED
+    assert result.output == UNCERTAIN

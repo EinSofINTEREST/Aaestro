@@ -751,6 +751,7 @@ def test_the_served_run_service_resolves_node_models_from_the_catalog(tmp_path):
 
     catalog = Catalog.under(tmp_path)
     config = SimpleNamespace(
+        decision=SimpleNamespace(timeout_s=5.0),
         orchestrator=SimpleNamespace(
             max_concurrent_runs=1,
             max_service_runs=1,
@@ -758,7 +759,7 @@ def test_the_served_run_service_resolves_node_models_from_the_catalog(tmp_path):
             checkpointer_url=None,
             node_timeout_s=30.0,
             state_artifact_root=None,
-        )
+        ),
     )
 
     runs = entrypoint._run_service(
@@ -778,6 +779,7 @@ async def test_the_served_run_service_opens_the_configured_checkpointer(tmp_path
     from aaestro.catalog import Catalog
 
     config = SimpleNamespace(
+        decision=SimpleNamespace(timeout_s=5.0),
         orchestrator=SimpleNamespace(
             max_concurrent_runs=1,
             max_service_runs=1,
@@ -785,7 +787,7 @@ async def test_the_served_run_service_opens_the_configured_checkpointer(tmp_path
             checkpointer_url=None,
             node_timeout_s=30.0,
             state_artifact_root=None,
-        )
+        ),
     )
     runs = entrypoint._run_service(
         config, Catalog.under(tmp_path), SimpleNamespace(launcher=None), store=SqliteRunStore()
@@ -806,6 +808,7 @@ def test_the_served_run_service_keeps_compaction_originals_under_the_configured_
     from aaestro.catalog import Catalog
 
     config = SimpleNamespace(
+        decision=SimpleNamespace(timeout_s=5.0),
         orchestrator=SimpleNamespace(
             max_concurrent_runs=1,
             max_service_runs=1,
@@ -813,7 +816,7 @@ def test_the_served_run_service_keeps_compaction_originals_under_the_configured_
             checkpointer_url=None,
             node_timeout_s=30.0,
             state_artifact_root=str(tmp_path / "originals"),
-        )
+        ),
     )
 
     runs = entrypoint._run_service(
@@ -1061,6 +1064,7 @@ def test_run_service_routes_nodes_by_the_run_store():
             raise AssertionError("routed without consulting the run record")
 
     config = SimpleNamespace(
+        decision=SimpleNamespace(timeout_s=5.0),
         orchestrator=SimpleNamespace(
             max_concurrent_runs=1,
             max_service_runs=1,
@@ -1068,7 +1072,7 @@ def test_run_service_routes_nodes_by_the_run_store():
             state_artifact_root=None,
             checkpointer="memory",
             checkpointer_url=None,
-        )
+        ),
     )
     service = entrypoint._run_service(  # noqa: SLF001
         config,

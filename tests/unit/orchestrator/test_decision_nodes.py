@@ -206,3 +206,35 @@ async def test_rating_decision_fills_a_string_field_on_the_act_path():
     assert final["screen"] == "act"
     assert final["grade"] == "strong"
     assert final["confidence"] == pytest.approx(0.9)
+
+
+# --- 태스크 timeout 기본값 (#912) ------------------------------------------------------------
+
+
+async def _timeouts(topology: GraphTopology, **build: float) -> dict[str, float]:
+    runtime = (
+        FakeRuntime()
+        .script("writer", output={"draft": "D"})
+        .script("screen", output={"band": "act", "value": True, "probability": 0.9})
+    )
+    await build_graph(topology, runtime, **build).ainvoke({"query": "q"})
+    return {t.node_id: t.config.timeout_s for t in runtime.tasks}
+
+
+async def test_decision_node_timeout_defaults_to_twice_the_decision_budget():
+    timeouts = await _timeouts(TOPOLOGY)
+
+    assert timeouts["screen"] == 10.0
+    # 일반 노드는 그대로다
+    assert timeouts["writer"] == 300.0
+
+
+async def test_decision_node_timeout_follows_the_configured_decision_budget():
+    assert (await _timeouts(TOPOLOGY, decision_timeout_s=7.0))["screen"] == 14.0
+
+
+async def test_decision_node_declared_timeout_wins():
+    raw = review_dict("verdict")
+    next(n for n in raw["spec"]["nodes"] if n["id"] == "screen")["timeout_s"] = 3.0
+
+    assert (await _timeouts(GraphTopology.model_validate(raw)))["screen"] == 3.0
