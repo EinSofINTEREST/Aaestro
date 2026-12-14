@@ -253,12 +253,24 @@ async def leased[T](
             raise
         task.uncancel()
         return None
-    except Exception:
+    except Exception as err:
         # holder 는 work 가 처음 양보할 때에야 돈다 — 실패를 올리기 전에 저장소에 묻는다 (#872)
-        if _lease_gone(store, lease, handle):
-            _mark_lost(handle)
-            return None
-        raise
+        if not _lease_gone(store, lease, handle):
+            raise
+        _mark_lost(handle)
+        log.warning(
+            "run work failed after the lease was lost",
+            graph=handle.graph,
+            run_id=handle.run_id,
+            iteration=handle.iteration,
+            error_code=err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001,
+            exc_info=err,
+        )
+        # work 가 임대 취소를 다른 예외로 바꿔 올렸다 — 그 취소만 거둔다. 바깥 취소가 겹쳤으면
+        # 남겨 두어 stop_holder 가 취소를 올린다
+        if stopped_by_lease and task.cancelling() == 1:
+            task.uncancel()
+        return None
     finally:
         await stop_holder(holder, handle)
 
@@ -279,7 +291,8 @@ def _lease_gone(store: RunStore, lease: RunLease, handle: RunHandle) -> bool:
             exc_info=err,
         )
         return False
-    return record is None or record.owner != lease.owner
+    # 빈 owner 는 남이 가져간 것이 아니다 — `ServiceRunner._lost_to` 와 같은 규칙
+    return record is None or record.owner not in ("", lease.owner)
 
 
 async def stop_holder(holder: asyncio.Task[None], handle: RunHandle) -> None:
