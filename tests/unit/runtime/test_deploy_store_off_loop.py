@@ -1,0 +1,373 @@
+"""배포 기록 저장소는 이벤트 루프 밖에서 부른다 (#825).
+
+SQLite 저장소는 잠금을 기다리며 수 초까지 설 수 있다 — 루프에서 부르면 그동안 health · 다른 요청이
+모두 선다. 여기서는 루프 스레드에서 불리면 터지는 저장소로 각 경로를 돌리고,
+호출이 await 로 쪼개지며 생긴 경합 · 취소 창을 막았는지 본다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import dataclasses
+import threading
+from pathlib import Path
+
+import pytest
+
+from aaestro.authoring import Author
+from aaestro.catalog import Catalog
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.runtime.deployments import (
+    DeploymentManager,
+    DeploymentRecord,
+    DeploymentStatus,
+    InMemoryDeploymentStore,
+)
+from aaestro.runtime.docker.engine import DockerEngine
+from aaestro.runtime.launcher import AgentLauncher
+from aaestro.runtime.secret_source import EnvSecretSource
+from tests.fixtures.waiting import spin, until
+from tests.unit.runtime.test_deployments import (  # noqa: F401 — pytest fixture
+    NoSleep,
+    Tick,
+    TrackingDocker,
+    docker,
+    healthy,
+    workspace,
+)
+
+HANG_GUARD_S = 30  # 정상 경로는 기다리지 않는다 — 막힌 스레드가 테스트를 붙잡지 않게 하는 상한
+GUARDED = ("create", "get", "list", "upsert", "drop_names")
+"""배포 기록을 읽고 쓰는 메서드 — 이름 표 (`ensure_name` · `names_of`) 는 이 이슈의 범위 밖이다."""
+
+
+class LoopGuardedStore(InMemoryDeploymentStore):
+    """기록 메서드가 이벤트 루프 스레드에서 불리면 터진다 — 어느 경로가 루프를 세우는지 드러낸다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop_thread: int | None = None
+        self.on_loop: list[str] = []
+
+    def _check(self, method: str) -> None:
+        if threading.get_ident() == self.loop_thread:
+            self.on_loop.append(method)
+            raise AssertionError(f"deployment store {method} called on the event loop thread")
+
+    def create(self, record: DeploymentRecord) -> bool:
+        self._check("create")
+        return super().create(record)
+
+    def get(self, deployment_id: str) -> DeploymentRecord | None:
+        self._check("get")
+        return super().get(deployment_id)
+
+    def list(self) -> list[DeploymentRecord]:
+        self._check("list")
+        return super().list()
+
+    def upsert(self, record: DeploymentRecord) -> None:
+        self._check("upsert")
+        super().upsert(record)
+
+    def drop_names(self, deployment_id: str) -> None:
+        self._check("drop_names")
+        super().drop_names(deployment_id)
+
+
+def manager_on(root: Path, client: TrackingDocker, store) -> DeploymentManager:
+    catalog = Catalog.under(root)
+    return DeploymentManager(
+        catalog=catalog,
+        author=Author(catalog=catalog),
+        launcher=AgentLauncher(
+            engine=DockerEngine(client=client), health_interval_s=10.0, health_sleep=Tick()
+        ),
+        store=store,
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
+        ready_timeout_s=5.0,
+        ready_poll_s=0.0,
+        sleep=NoSleep(),
+    )
+
+
+@pytest.fixture
+def guarded() -> LoopGuardedStore:
+    store = LoopGuardedStore()
+    store.loop_thread = threading.get_ident()  # pytest-asyncio 는 테스트 스레드에서 루프를 돌린다
+    return store
+
+
+@pytest.fixture
+def manager(workspace, docker, healthy, guarded):  # noqa: F811
+    return manager_on(workspace, docker, guarded)
+
+
+# --- 경로마다 루프 밖 -----------------------------------------------------------
+
+
+def test_the_guard_trips_on_the_loop_thread(guarded):
+    """대역 자체의 확인 — 루프 스레드에서 부르면 터진다 (아래 테스트가 헛돌지 않게)."""
+    with pytest.raises(AssertionError):
+        guarded.list()
+
+
+async def test_deploy_records_creation_and_ready_off_the_loop(manager, guarded):
+    record = await manager.deploy("two")
+
+    assert record.status == DeploymentStatus.READY
+    assert guarded.on_loop == []
+    await manager.launcher.stop_all()
+
+
+async def test_a_failed_deploy_records_failed_off_the_loop(manager, guarded, monkeypatch):
+    async def refused(self, manifest, **kwargs):
+        raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="no")
+
+    monkeypatch.setattr(AgentLauncher, "start", refused)
+
+    with pytest.raises(AaestroError):
+        await manager.deploy("two")
+
+    (record,) = await manager.fetch_all()
+    assert record.status == DeploymentStatus.FAILED
+    assert guarded.on_loop == []
+
+
+async def test_teardown_records_stopped_off_the_loop(manager, guarded):
+    record = await manager.deploy("two")
+
+    stopped = await manager.teardown(record.deployment_id)
+    again = await manager.teardown(record.deployment_id)  # 종결된 배포의 이름 표 정리
+
+    assert stopped.status == again.status == DeploymentStatus.STOPPED
+    assert guarded.on_loop == []
+
+
+async def test_fetch_and_fetch_all_read_off_the_loop(manager, guarded):
+    record = await manager.deploy("two")
+
+    assert (await manager.fetch(record.deployment_id)).deployment_id == record.deployment_id
+    assert [r.deployment_id for r in await manager.fetch_all()] == [record.deployment_id]
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.fetch("dep-missing")
+    assert excinfo.value.code == ErrorCode.NF_001
+    assert guarded.on_loop == []
+    await manager.launcher.stop_all()
+
+
+async def test_reattach_reads_and_writes_off_the_loop(workspace, docker, healthy, guarded):  # noqa: F811
+    """재시작 뒤 재부착 — 목록 읽기 · READY 갱신 · LOST 쓰기 모두 루프 밖이다."""
+    first = manager_on(workspace, docker, guarded)
+    kept = await first.deploy("two")
+    lost = await first.deploy("two")
+    docker.remove(lost.agents[0].container_id)  # 누가 밖에서 지웠다 — 그 배포는 LOST 로 적힌다
+
+    second = manager_on(workspace, docker, guarded)
+    touched = {r.deployment_id: r.status for r in await second.reattach()}
+
+    assert touched == {
+        kept.deployment_id: DeploymentStatus.READY,
+        lost.deployment_id: DeploymentStatus.LOST,
+    }
+    assert guarded.on_loop == []
+    await second.launcher.stop_all()
+
+
+# --- 경합 · 취소 창 -------------------------------------------------------------
+
+
+class HeldCreateStore(InMemoryDeploymentStore):
+    """`create` 가 풀릴 때까지 스레드에서 선다 — 생성을 기다리는 동안 요청이 끊기는 창."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def create(self, record: DeploymentRecord) -> bool:
+        self.entered.set()
+        self.release.wait(HANG_GUARD_S)
+        return super().create(record)
+
+
+async def test_a_deploy_canceled_while_its_record_is_created_leaves_no_starting(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """생성을 기다리다 끊기면 스레드의 생성은 끝까지 간다 — 그 STARTING 을 FAILED 로 닫는다.
+
+    닫지 않으면 기동하지 않은 배포가 STARTING 으로 남아 선언을 붙잡는다 (`in_use`)."""
+    store = HeldCreateStore()
+    manager = manager_on(workspace, docker, store)
+    deploying = asyncio.create_task(manager.deploy("two"))
+    await until(store.entered.is_set)
+
+    deploying.cancel()
+    await spin(5)
+    assert not deploying.done(), "생성이 끝나기 전에 취소가 올라왔다"
+    store.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+
+    (record,) = store.list()
+    assert record.status == DeploymentStatus.FAILED
+    assert not manager.in_use("graph", "two")
+    assert docker.created == []
+
+
+async def test_a_refresh_does_not_overwrite_a_record_written_while_it_waited(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """조회가 읽고 쓰는 사이에 해체가 STOPPED 를 적으면 그것이 이긴다 — 옛 READY 로 덮지 않는다."""
+    store = InMemoryDeploymentStore()
+    manager = manager_on(workspace, docker, store)
+    record = await manager.deploy("two")
+    real = manager._refreshed  # noqa: SLF001
+
+    def racing(seen: DeploymentRecord) -> DeploymentRecord | None:
+        # 읽은 뒤 · 쓰기 전 — 같은 순간에 해체가 끝났다
+        store.upsert(dataclasses.replace(seen, status=DeploymentStatus.STOPPED))
+        real(seen)
+        return dataclasses.replace(seen, updated_at="refreshed")
+
+    monkeypatch.setattr(manager, "_refreshed", racing)
+
+    answered = await manager.fetch(record.deployment_id)
+
+    assert answered.status == DeploymentStatus.STOPPED
+    assert store.get(record.deployment_id).status == DeploymentStatus.STOPPED
+    await manager.launcher.stop_all()
+
+
+class HeldReadyStore(InMemoryDeploymentStore):
+    """READY 쓰기가 풀릴 때까지 스레드에서 선다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def upsert(self, record: DeploymentRecord) -> None:
+        if record.status == DeploymentStatus.READY:
+            self.entered.set()
+            self.release.wait(HANG_GUARD_S)
+        super().upsert(record)
+
+
+async def test_a_start_canceled_during_its_ready_write_waits_for_the_write(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """READY 쓰기를 기다리다 끊겨도 쓰기가 끝난 뒤에 끊긴다 — 해체가 그 뒤에 읽어 정지한다.
+
+    먼저 끊기면 해체가 STARTING 을 읽고 STOPPED 를 적은 뒤 늦은 READY 가 덮는다."""
+    store = HeldReadyStore()
+    manager = manager_on(workspace, docker, store)
+    deploying = asyncio.create_task(manager.deploy("two"))
+    await until(store.entered.is_set)
+    (starting,) = store.list()
+
+    tearing = asyncio.create_task(manager.teardown(starting.deployment_id))
+    await spin(5)
+    assert not deploying.done(), "READY 쓰기가 끝나기 전에 기동이 끊겼다"
+    store.release.set()
+
+    stopped = await tearing
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert stopped.status == DeploymentStatus.STOPPED
+    assert store.get(starting.deployment_id).status == DeploymentStatus.STOPPED
+
+
+class CreatedThenHeldStore(InMemoryDeploymentStore):
+    """생성은 커밋하고 돌아오기 전에 선다 — 기록이 보이는데 deploy 는 아직 생성을 기다리는 창."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def create(self, record: DeploymentRecord) -> bool:
+        created = super().create(record)
+        self.entered.set()
+        self.release.wait(HANG_GUARD_S)
+        return created
+
+
+async def test_a_teardown_while_the_record_is_being_created_ends_stopped(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """생성이 커밋된 뒤 · deploy 가 돌아오기 전에 온 해체도 #907 과 같다 — 기동을 막고 STOPPED.
+
+    막지 않으면 해체가 STARTING 을 STOPPED 로 적은 뒤 deploy 가 기동해 READY 로 덮는다."""
+    store = CreatedThenHeldStore()
+    manager = manager_on(workspace, docker, store)
+    deploying = asyncio.create_task(manager.deploy("two"))
+    await until(store.entered.is_set)
+    (starting,) = store.list()
+
+    tearing = asyncio.create_task(manager.teardown(starting.deployment_id))
+    await spin(5)
+    store.release.set()
+
+    stopped = await tearing
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert stopped.status == DeploymentStatus.STOPPED
+    assert store.get(starting.deployment_id).status == DeploymentStatus.STOPPED
+    assert manager.launcher.launched == {}
+    assert docker.created == []
+
+
+class GatedReadStore(InMemoryDeploymentStore):
+    """`gated` 를 켜면 `get` 이 허가를 하나씩 받아야 돌아온다 — 조회를 기다리는 해체의 창."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gated = False
+        self.permits = threading.Semaphore(0)
+
+    def get(self, deployment_id: str) -> DeploymentRecord | None:
+        if self.gated:
+            self.permits.acquire(timeout=HANG_GUARD_S)
+        return super().get(deployment_id)
+
+
+async def test_a_second_teardown_arriving_while_the_first_reads_joins_it(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """두 해체가 함께 기록을 읽는 사이 먼저 선 해체가 있으면 늦은 쪽은 합류한다 — 정지는 한 번."""
+    store = GatedReadStore()
+    manager = manager_on(workspace, docker, store)
+    record = await manager.deploy("two")
+    stops: list[str] = []
+    real_stop = manager._stop  # noqa: SLF001
+
+    async def counted(seen: DeploymentRecord, names):
+        stops.append(seen.deployment_id)
+        return await real_stop(seen, names)
+
+    monkeypatch.setattr(manager, "_stop", counted)
+    store.gated = True
+    first = asyncio.create_task(manager.teardown(record.deployment_id))
+    second = asyncio.create_task(manager.teardown(record.deployment_id))
+    await spin(5)  # 둘 다 조회에서 선다
+
+    store.permits.release()  # 하나만 먼저 읽힌다 — 그 해체가 선다
+    await until(lambda: record.deployment_id in manager._teardowns)  # noqa: SLF001
+    store.permits.release(10)
+
+    results = await asyncio.gather(first, second)
+
+    assert {r.status for r in results} == {DeploymentStatus.STOPPED}
+    assert stops == [record.deployment_id], "늦은 해체가 따로 정지를 돌렸다"

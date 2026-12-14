@@ -1461,6 +1461,7 @@ def test_token_mode_env_without_the_opt_in_carries_no_opt_in(workspace, docker):
             manager._agents_of(topology),
             deployment_id="dep-probe",
             a2a_secret="s",
+            stewards={},
             ports={"alpha": 9100},
         )
 
@@ -1851,6 +1852,7 @@ async def test_provision_out_of_ports_releases_only_what_it_allocated(workspace,
             manager._agents_of(topology),
             deployment_id="dep-probe",
             a2a_secret="s",  # noqa: SLF001
+            stewards={},
         )
 
     assert excinfo.value.code == ErrorCode.RT_001
@@ -2311,16 +2313,18 @@ async def test_declarations_are_protected_while_agents_are_still_starting(
     그 선언을 덮어쓴다."""
     wired_workspace(workspace)
     manager = wired_manager(workspace, docker)
-    gate = asyncio.Event()
+    gate, entered = asyncio.Event(), asyncio.Event()
     original = AgentLauncher.start
 
     async def slow_start(self, manifest, **kwargs):
+        entered.set()
         await gate.wait()
         return await original(self, manifest, **kwargs)
 
     monkeypatch.setattr(AgentLauncher, "start", slow_start)
     deploying = asyncio.create_task(manager.deploy("wired"))
-    await asyncio.sleep(0)
+    # 기록 생성은 스레드에서 돈다 (#825) — 한 스텝이 아니라 기동에 닿을 때까지 기다린다
+    await entered.wait()
 
     assert manager.in_use("agent", "alpha") and manager.in_use("agent", "beta")
     assert manager.in_use("graph", "wired")
@@ -2361,7 +2365,7 @@ async def test_a_wiring_failure_after_the_ports_were_taken_frees_them(
     manager = wired_manager(workspace, docker)
     assert manager.launcher.ports is not None
 
-    def broken() -> dict[str, str]:
+    async def broken() -> dict[str, str]:
         raise error
 
     monkeypatch.setattr(manager, "_running_stewards", broken)
@@ -3169,7 +3173,7 @@ async def test_a_stopped_or_unready_permission_agent_is_not_wired(workspace, doc
     else:
         manager.store.upsert(dataclasses.replace(blocked, status=DeploymentStatus.LOST))
 
-    peers = manager._running_stewards()
+    peers = await manager._running_stewards()
 
     port = manager.launcher.launched[live.deployment_id, "permission-agent", 0].a2a_port
     steward = container_name(live.deployment_id, "permission-agent", 0)
@@ -4396,6 +4400,7 @@ def test_a_decision_declaring_agent_reaches_its_provider_through_the_proxy(manag
         [deciding, plain],
         deployment_id="dep-probe",
         a2a_secret="s",
+        stewards={},
         credentials={"alpha": "c-a", "beta": "c-b"},
     )
 
@@ -5612,14 +5617,14 @@ async def test_reattach_reads_the_source_again_through_the_same_plan(manager):
     record = await manager.deploy("two")
     manager.secrets = FakeSecretSource(global_={"ANTHROPIC_API_KEY": "new", "STRAY_KEY": "s"})
 
-    args = manager._restart_args_of(record)  # noqa: SLF001
+    args = manager._restart_args_of(record, stewards={})  # noqa: SLF001
 
     assert {args[a]["secrets"]["ANTHROPIC_API_KEY"] for a in args} == {"new"}
     assert all("STRAY_KEY" not in args[a]["secrets"] for a in args)
 
     manager.secrets = FakeSecretSource()
     with pytest.raises(AaestroError) as excinfo:
-        manager._restart_args_of(record)  # noqa: SLF001
+        manager._restart_args_of(record, stewards={})  # noqa: SLF001
     assert excinfo.value.code == ErrorCode.CFG_002
     assert "new" not in str(excinfo.value) + str(excinfo.value.details)
     await manager.launcher.stop_all()
