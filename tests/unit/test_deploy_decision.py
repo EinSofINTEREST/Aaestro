@@ -628,3 +628,29 @@ def test_validate_decision_node_output_to_an_unknown_state_field_is_graph_001(in
             {"graph": "research-pipeline", "node_id": "screen", "details_key": "ghost"},
         )
     ]
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["schema", "inline"])
+def test_validate_plain_node_output_to_an_unknown_state_field_is_graph_001(inline):
+    """일반 에이전트 노드의 output_map 대상도 배포 검증이 본다 — 아니면 실행에서 GRAPH_003."""
+    node = {
+        "id": "planner",
+        "agent": "agents/planner@0.1.0",
+        "output_map": {"ghost": "output.plan"},
+    }
+    spec: dict[str, Any] = {
+        "nodes": [node],
+        "edges": [{"from": "START", "to": "planner"}, {"from": "planner", "to": "END"}],
+    }
+    if inline:
+        spec["state"] = {"fields": {"query": {"type": "string", "required": True}}}
+    topology = GraphTopology.model_validate(mission_dict(**spec))
+
+    report = validate_node({}, decision(), topology=topology)
+
+    assert mode_rule_findings(report) == [
+        (
+            ErrorCode.GRAPH_001,
+            {"graph": "research-pipeline", "node_id": "planner", "details_key": "ghost"},
+        )
+    ]

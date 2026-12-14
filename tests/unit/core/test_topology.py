@@ -462,14 +462,34 @@ def test_output_map_unknown_state_field_is_rejected_for_plain_node():
     assert exc_info.value.details["node_id"] == "planner"
 
 
-def test_output_map_known_field_passes_and_unchecked_without_state_fields():
-    nodes = [
-        {"id": "planner", "agent": "agents/planner@0.1.0", "output_map": {"plan": "output.plan"}},
-        {"id": "researcher", "agent": "agents/researcher@0.1.0"},
-    ]
-    validate_topology(make_mission(nodes=nodes), state_fields=frozenset({"query", "plan"}))
-    bad = [{**nodes[0], "output_map": {"zzz": "output.plan"}}, nodes[1]]
-    validate_topology(make_mission(nodes=bad))
+def test_output_map_known_state_field_passes():
+    topology = make_mission(
+        nodes=[
+            {
+                "id": "planner",
+                "agent": "agents/planner@0.1.0",
+                "output_map": {"plan": "output.plan"},
+            },
+            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+        ]
+    )
+
+    validate_topology(topology, state_fields=frozenset({"query", "plan"}))
+
+
+def test_output_map_unknown_field_without_state_fields_is_not_checked():
+    topology = make_mission(
+        nodes=[
+            {
+                "id": "planner",
+                "agent": "agents/planner@0.1.0",
+                "output_map": {"zzz": "output.plan"},
+            },
+            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+        ]
+    )
+
+    validate_topology(topology)
 
 
 def test_input_map_known_state_field_passes():
