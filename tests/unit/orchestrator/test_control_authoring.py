@@ -2,21 +2,27 @@
 
 from __future__ import annotations
 
+import asyncio
+import fcntl
+import os
 import shutil
+import threading
 from pathlib import Path
 
 import httpx
 import pytest
 import yaml
 
-from aaestro.authoring import Author
+from aaestro.authoring import DECLARATION_LOCK_NAME, Author
 from aaestro.catalog import Catalog
 from aaestro.core.errors import ErrorCode
 from aaestro.core.manifest import GroupManifest, ModelOverride
+from aaestro.materials import InMemoryMaterialStore
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.declarations import publish_global_memorysets
 
+HANG_GUARD_S = 3.0
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
@@ -379,3 +385,86 @@ async def test_get_group_is_a_valid_declaration(api):
     assert served["apiVersion"] == "aaestro/v1" and "api_version" not in served
     # 그룹은 PUT 이 없다 — 같은 스키마가 응답을 그대로 다시 받는지로 왕복을 본다
     assert GroupManifest.model_validate(served).model_dump(mode="json", by_alias=True) == served
+
+
+MATERIALS = {"files": {"Dockerfile": "FROM aaestro/agent-base:0.1.0", "src/agent.py": "X = 1"}}
+LOCKED_ROUTES = {
+    "put_declarations": ([], ("PUT", "/v1/declarations", {"graphs": {"p": graph_doc("p")}}, 200)),
+    "put_graph": ([], ("PUT", "/v1/graphs/p", graph_doc("p"), 200)),
+    "delete_graph": (
+        [("PUT", "/v1/graphs/p", graph_doc("p"))],
+        ("DELETE", "/v1/graphs/p", None, 204),
+    ),
+    "put_agent": ([], ("PUT", "/v1/agents/beta", agent_doc("beta"), 200)),
+    "delete_agent": (
+        [("PUT", "/v1/agents/beta", agent_doc("beta"))],
+        ("DELETE", "/v1/agents/beta", None, 204),
+    ),
+    "put_materials": ([], ("PUT", "/v1/agents/alpha/materials", MATERIALS, 200)),
+    "delete_materials": (
+        [("PUT", "/v1/agents/alpha/materials", MATERIALS)],
+        ("DELETE", "/v1/agents/alpha/materials", None, 204),
+    ),
+}
+
+
+@pytest.fixture
+async def api_with_materials(workspace):
+    catalog = Catalog.under(workspace)
+    author = Author(catalog=catalog, materials=InMemoryMaterialStore())
+    app = create_app(InMemoryRunStore(), catalog=catalog, author=author)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as client:
+        yield client
+
+
+@pytest.mark.parametrize("route", list(LOCKED_ROUTES))
+async def test_a_route_waiting_on_the_declaration_lock_does_not_stall_other_requests(
+    api_with_materials, workspace, monkeypatch, route
+):
+    """선언 잠금을 기다리는 저장 · 삭제 라우트가 같은 앱의 다른 요청을 세우지 않는다 (#848).
+
+    타이머 없이 순서를 직접 쥔다 — 잠금을 쥔다 → 요청을 띄운다 → 워커 스레드가 flock 에 닿는다
+    → 그 사이 health 가 답한다 → 잠금을 푼다 → 요청이 끝난다. 이벤트 루프 스레드가 flock 을
+    부르면 (to_thread 를 뺀 회귀) 대기하지 않고 바로 실패시켜 멈추지 않는다.
+    """
+    api = api_with_materials
+    prepare, (method, url, body, expected) = LOCKED_ROUTES[route]
+    for step_method, step_url, step_body in prepare:
+        assert (await api.request(step_method, step_url, json=step_body)).status_code == 200
+
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    at_lock = asyncio.Event()
+    real_flock = fcntl.flock
+    lock_fd = os.open(workspace / "graphs" / DECLARATION_LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o644)
+    real_flock(lock_fd, fcntl.LOCK_EX)
+
+    def observed_flock(fd: int, operation: int) -> None:
+        if threading.get_ident() == loop_thread:
+            raise AssertionError("declaration lock awaited on the event loop thread")
+        loop.call_soon_threadsafe(at_lock.set)
+        real_flock(fd, operation)
+
+    monkeypatch.setattr(fcntl, "flock", observed_flock)
+    request = asyncio.create_task(api.request(method, url, json=body))
+    reached = asyncio.create_task(at_lock.wait())
+    try:
+        await asyncio.wait(
+            {request, reached}, timeout=HANG_GUARD_S, return_when=asyncio.FIRST_COMPLETED
+        )
+        assert reached.done(), f"{route} never waited on the lock off the loop"
+        health = await asyncio.wait_for(api.get("/v1/health"), timeout=HANG_GUARD_S)
+        assert health.status_code == 200
+        assert not request.done()
+    finally:
+        os.close(lock_fd)  # 닫으면 잠금이 풀린다
+        reached.cancel()
+        # 실패 경로에서도 두 태스크를 거둔 뒤에 fixture 를 내린다
+        _, unsettled = await asyncio.wait({request, reached}, timeout=HANG_GUARD_S)
+        for task in unsettled:  # 잠금이 풀려 워커 스레드는 끝난다 — 남은 것은 끊고 거둔다
+            task.cancel()
+        await asyncio.gather(request, reached, return_exceptions=True)  # 끝난 것의 예외도 회수한다
+    assert request.done(), f"{route} did not finish after the lock was released"
+    assert request.result().status_code == expected
