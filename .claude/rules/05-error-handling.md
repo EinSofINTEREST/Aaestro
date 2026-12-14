@@ -258,7 +258,8 @@ NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에�
         같은 프레임워크 거절 중 틀린 메서드 405 와 FastAPI 가 해독하지 못한 본문 400 (깨진 UTF-8 —
         `FRAMEWORK_BODY_PARSE_DETAIL` 로 판별, 앱이 낸 다른 400 은 그대로) 은 VAL_002
         (`http_errors.unroutable_problem`, #462). 셋 다 자격이 있는 호출자만 본다 — 자격이 없으면
-        라우팅 전에 401 이다
+        라우팅 전에 401 이다. 단 Memory Service 는 예외다 — 라우트 매칭이 신원보다 먼저라 무인증 호출자도
+        404 · 405 를 본다 (09 Access Enforcement 7)
 
 ART_001: Artifact 스코프 미선언 / 접근 거부 — `artifact_read` 가 전달 원문 스코프 밖의 ref 나 원문 저장소가 없는 에이전트에서 거절하는 경우 포함
 ART_002: Artifact quota 초과 — 저장 거부
