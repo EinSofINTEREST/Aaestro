@@ -596,3 +596,29 @@ async def test_the_failure_log_names_the_edge_only_for_condition_failures(code, 
 
     failed = next(entry for entry in logs if entry["event"] == "graph run failed")
     assert failed.get("edge") == expected
+
+
+async def test_mission_run_fails_with_graph_003_when_import_condition_raises(monkeypatch):
+    def boom(state):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("aaestro.graphs.conditions.boom", boom, raising=False)
+    topology = make_mission(
+        nodes=[
+            {"id": "planner", "agent": "agents/planner@0.1.0"},
+            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+        ],
+        edges=[
+            {"from": "START", "to": "planner"},
+            {"from": "planner", "to": "researcher", "condition": "aaestro.graphs.conditions:boom"},
+            {"from": "planner", "to": "END"},
+            {"from": "researcher", "to": "END"},
+        ],
+    )
+
+    result = await submitter(ScriptedRuntime()).submit(topology, {"query": "q"})
+
+    assert result.status is RunStatus.FAILED
+    assert result.error.code == ErrorCode.GRAPH_003
+    assert result.error.details["from"] == "planner"
+    assert result.error.details["to"] == "researcher"

@@ -752,3 +752,52 @@ async def test_input_budget_undeclared_leaves_input_untouched():
     await build_graph(_budget_topology(), runtime).ainvoke({"query": "x" * 400, "_run_id": "run-1"})
 
     assert runtime.tasks[0].input == {"query": "x" * 400}
+
+
+def _raising_condition_topology(monkeypatch: pytest.MonkeyPatch):
+    """import 참조 조건 함수가 임의 예외를 던지는 토폴로지 — 함수는 import 전에 심어야 한다."""
+
+    def boom(state: dict[str, Any]) -> bool:
+        raise RuntimeError("secret-state-value")
+
+    monkeypatch.setattr("aaestro.graphs.conditions.boom", boom, raising=False)
+    return make_mission(
+        nodes=[
+            {"id": "planner", "agent": "agents/planner@0.1.0"},
+            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+        ],
+        edges=[
+            {"from": "START", "to": "planner"},
+            {"from": "planner", "to": "researcher", "condition": "aaestro.graphs.conditions:boom"},
+            {"from": "planner", "to": "END"},
+            {"from": "researcher", "to": "END"},
+        ],
+    )
+
+
+async def test_import_condition_raising_becomes_graph_003_with_edge_and_cause(monkeypatch):
+    topology = _raising_condition_topology(monkeypatch)
+    runtime = FakeRuntime().script("planner")
+
+    with pytest.raises(AaestroError) as exc_info:
+        await build_graph(topology, runtime).ainvoke({"query": "q", "_run_id": "run-1"})
+
+    err = exc_info.value
+    assert err.code == ErrorCode.GRAPH_003
+    assert err.details["cause"] == "RuntimeError"
+    assert err.details["from"] == "planner"
+    assert err.details["to"] == "researcher"
+    assert isinstance(err.__cause__, RuntimeError)
+    assert "secret-state-value" not in str(err) + repr(err.details)
+
+
+def test_condition_cancellation_is_not_wrapped():
+    """CancelledError 는 BaseException 이라 GRAPH_003 으로 감싸지 않는다."""
+    topology = linear_topology()
+    builder = GraphBuilder(topology, FakeRuntime())
+
+    def cancel(state: dict[str, Any]) -> bool:
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        builder._holds(topology.spec.edges[0], cancel, {})

@@ -352,6 +352,16 @@ class GraphBuilder:
             if err.code == ErrorCode.GRAPH_003:
                 err.details.update({"from": edge.source, "to": edge.target})
             raise
+        except Exception as err:
+            # import 참조 조건 함수는 임의 코드다 — 라우터 밖으로 날 예외를 GRAPH_003 으로 바꾼다.
+            # 예외 문자열은 값이 섞이므로 종류 이름만 싣는다
+            raise _graph_error(
+                ErrorCode.GRAPH_003,
+                "edge condition evaluation failed",
+                graph=self._topology.name,
+                cause=type(err).__name__,
+                **{"from": edge.source, "to": edge.target},  # type: ignore[arg-type]  # from 은 예약어라 dict 로 푼다
+            ) from err
 
     def _check_iterations(self, state: dict[str, Any], node_id: str, limit: int) -> None:
         """cycle edge 의 반복 상한을 강제한다 (mission 무한 루프 방지)."""
