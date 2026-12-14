@@ -2335,6 +2335,58 @@ def counted(metrics, status: str) -> float:
     )
 
 
+async def test_a_call_whose_deadline_passes_while_queued_is_counted_failed_once():
+    """칸 대기 중 마감으로 거절한 TO_001 도 실패 한 건이다 — 실행기가 못 세는 단위 (#865)."""
+    runtime, tools, metrics = metered_runtime([calls("post"), text("done")], max_concurrent_tasks=1)
+    first = asyncio.create_task(runtime.run(make_task(task_id="t-first")))
+    await until(lambda: tools.started == ["post"])
+
+    late = make_task(task_id="t-late", config=TaskConfig(timeout_s=0.05))
+    result = await asyncio.wait_for(runtime.run(late), timeout=5)
+    tools.gate.set()
+    await asyncio.wait_for(first, timeout=5)
+
+    assert result.error.code == "TO_001"
+    assert counted(metrics, "failed") == 1
+    assert counted(metrics, "completed") == 1
+
+
+async def test_a_stream_whose_deadline_passes_while_queued_is_counted_failed_once():
+    runtime, tools, metrics = metered_runtime([calls("post"), text("done")], max_concurrent_tasks=1)
+    first = asyncio.create_task(runtime.run(make_task(task_id="t-first")))
+    await until(lambda: tools.started == ["post"])
+
+    payload = task_payload(task_id="t-late", config=TaskConfig(timeout_s=0.05))
+    call = StreamCall(create_app(runtime, token=TOKEN), payload, hold=False)
+    await asyncio.wait_for(call.running, timeout=5)
+    tools.gate.set()
+    await asyncio.wait_for(first, timeout=5)
+
+    assert call.frames[-1]["error"]["code"] == "TO_001"
+    assert counted(metrics, "failed") == 1
+
+
+async def test_a_queued_call_refused_by_drain_is_not_counted():
+    """drain 거절 (RT_005) 은 운영자 조작이라 세지 않는다 — 실패율 알림 오탐 방지 (#865)."""
+    runtime, tools, metrics = metered_runtime([calls("post"), text("done")], max_concurrent_tasks=1)
+    first = asyncio.create_task(runtime.run(make_task(task_id="t-first")))
+    await until(lambda: tools.started == ["post"])
+    queued = asyncio.create_task(runtime.run(make_task(task_id="t-queued", caller="writer")))
+    await spin(10)
+
+    draining = asyncio.create_task(runtime.drain())
+    await spin(10)
+    tools.gate.set()
+    await draining
+    result = await asyncio.wait_for(queued, timeout=5)
+    await asyncio.wait_for(first, timeout=5)
+
+    assert result.error.code == "RT_005"
+    assert counted(metrics, "failed") == 0
+    assert counted(metrics, "canceled") == 0
+    assert counted(metrics, "completed") == 1
+
+
 async def test_a_canceled_invoke_on_the_real_executor_is_counted_once():
     runtime, tools, metrics = metered_runtime([calls("post"), text("done")])
     running = asyncio.create_task(runtime.run(make_task(task_id="t-c")))
