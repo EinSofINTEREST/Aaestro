@@ -127,7 +127,8 @@ def _serialized[**P, R](
 
     @functools.wraps(method)
     def locked(self: Author, /, *args: P.args, **kwargs: P.kwargs) -> R:
-        with self._locked():
+        with self._locked() as held:
+            assert held  # noqa: S101 — 기다리는 잠금은 잡은 뒤에만 돌아온다
             return method(self, *args, **kwargs)
 
     return locked
@@ -581,10 +582,19 @@ class Author:
         directory.rmdir()
         return []
 
+    def declarations_locked(self) -> contextlib.AbstractContextManager[bool]:
+        """Try the declaration store lock without waiting.
+
+        배포가 선언을 읽어 기록을 남길 때까지 저장을 막는다 (#849). 잡았으면 ``True`` 를 내고
+        블록 끝에서 놓는다. 다른 쪽이 쥐고 있으면 기다리지 않고 ``False`` — async 호출자가
+        이벤트 루프를 세우지 않고 다시 시도하게.
+        """
+        return self._locked(wait=False)
+
     # --- 내부 ---------------------------------------------------------------
 
     @contextlib.contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, wait: bool = True) -> Iterator[bool]:
         """선언 저장소 하나에 배타 ``flock`` — 다른 프로세스 · 스레드의 저장과 직렬화 (#824).
 
         확인 (버전 bump · 배포 중) 과 쓰기 사이에 다른 저장이 끼면 둘 다 확인을 지나 나중 쓰기가
@@ -608,10 +618,13 @@ class Author:
             raise _lock_failed(err) from err
         try:
             try:
-                fcntl.flock(fd, fcntl.LOCK_EX)
+                fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield False  # wait=False 에서만 — 다른 쪽이 쥐고 있다
+                return
             except OSError as err:
                 raise _lock_failed(err) from err
-            yield
+            yield True
         finally:
             os.close(fd)  # 닫으면 잠금도 풀린다
 

@@ -316,6 +316,11 @@ serialized across processes by an exclusive file lock, `.authoring.lock` in the 
 tree save different content under the same version at the same time, only one is written and the
 other gets the version conflict (`MOD_002`). The wait blocks the control plane's request handling
 while the other process's save runs.
+Deploys take the same lock (without waiting on it — they poll) from reading the declarations
+until the deployment is recorded (#849). A save and a deploy racing each other therefore end one
+of two ways: the save lands first and the deploy validates the saved declaration, or the deploy
+records first and the save is refused as in use. A deploy never mounts a declaration it did not
+validate.
 
 ### `PUT /v1/declarations`
 

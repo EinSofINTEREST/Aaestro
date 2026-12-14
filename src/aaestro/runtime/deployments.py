@@ -20,7 +20,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -80,6 +80,8 @@ log = structlog.get_logger(__name__)
 
 DEFAULT_READY_TIMEOUT_S = 60.0
 DEFAULT_READY_POLL_S = 0.5
+DECLARATION_LOCK_POLL_S = 0.05
+"""선언 저장이 쥔 잠금을 다시 묻는 간격 — 저장은 짧다 (#849)."""
 PROXY_PROVIDERS_PATH = "/v1/providers"
 """프록시가 실제로 중계하는 provider 목록 — ``egress/providers.py`` ``PROVIDERS_PATH`` 와 같다.
 
@@ -797,6 +799,22 @@ class DeploymentManager:
             return any(r.graph == name for r in live)
         return any(name in _agents_declared(r) for r in live)
 
+    @contextlib.asynccontextmanager
+    async def _declarations_held(self) -> AsyncIterator[None]:
+        """선언 저장 (`Author`) 과 같은 잠금 — 블록 안에서는 await 하지 않는다 (#849).
+
+        기다리는 잠금을 스레드에서 잡지 않는다: 잡힌 뒤 이 코루틴이 다시 돌기 전에 같은 루프의
+        동기 저장이 잠금을 기다리며 루프를 세우면 교착이다. 대신 잡히지 않으면 놓고 다시 묻는다.
+        shortcut: 짧은 간격의 폴링이라 저장이 끊임없이 이어지면 배포가 늦어진다 — 저장 라우트가
+        루프 밖 (``to_thread``, #848) 으로 옮겨지면 스레드에서 기다리는 잠금으로 바꿀 수 있다.
+        """
+        while True:
+            with self.author.declarations_locked() as held:
+                if held:
+                    yield
+                    return
+            await self.sleep(DECLARATION_LOCK_POLL_S)
+
     # --- 배포 --------------------------------------------------------------
 
     async def deploy(
@@ -818,55 +836,58 @@ class DeploymentManager:
                 RUNTIME/``RT_010`` if a teardown cancelled this start — 되감기가 끝났고 기록은
                 해체의 것이다 (#907).
         """
-        # 선언을 읽기 **전에** 묻는다 — 이 뒤로 기록을 남길 때까지 await 가 없어야 묻는 사이 바뀐
-        # 선언이 검증을 비켜 가지 않고, 동시에 온 선언 저장도 `in_use` 로 막힌다 (#644)
         relayed = await self._relayed_providers()
-        overrides = dict(model_overrides or {})
-        topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
-        report = self.author.validate(graphs=[topology], with_saved_graphs=False)
-        if not report.ok:
-            raise AaestroError(
-                category=ErrorCategory.VALIDATION,
-                code=ErrorCode.VAL_001,
-                message="graph failed deployment validation",
-                details={"graph": graph_name, "findings": [f.message for f in report.findings]},
-            )
+        # 선언 읽기부터 기록까지 선언 저장과 같은 잠금 안에서 — 검증한 선언과 마운트되는 선언이
+        # 같고, 기록이 생긴 뒤의 저장은 `in_use` 가 막는다 (#849). 이 구간에는 await 가 없다 —
+        # 같은 이벤트 루프의 동기 저장이 잠금을 기다리며 루프를 세우지 않게 (#644)
+        async with self._declarations_held():
+            overrides = dict(model_overrides or {})
+            topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
+            report = self.author.validate(graphs=[topology], with_saved_graphs=False)
+            if not report.ok:
+                raise AaestroError(
+                    category=ErrorCategory.VALIDATION,
+                    code=ErrorCode.VAL_001,
+                    message="graph failed deployment validation",
+                    details={"graph": graph_name, "findings": [f.message for f in report.findings]},
+                )
 
-        manifests = self._agents_of(topology)
-        # 기록을 남기기 전에 — 거절된 배포는 실패한 배포가 아니라 시작되지 않은 배포다
-        self._check_images(manifests)
-        _check_volume_paths(manifests)
-        self._check_sidecars(manifests)
-        self._check_token_mode(topology)
-        # 기록 · 점유 전에 — 프록시에 upstream 이 없는 provider 는 기동해도 호출마다 404 다 (#644)
-        _check_proxy_upstreams(topology, manifests, relayed)
-        # 사이드카 · 포트 · 신원 · 기록 어느 것보다 먼저 — 겹치는 배포의 되감기는 떠 있는 배포의
-        # 사이드카와 포트 기록을 치운다 (#473). 첫 await 전에 잡아야 동시에 온 배포도 막힌다
-        # 배포 id 를 점유 전에 정한다 — 기동 중에 막힌 배포가 무엇을 기다리는지 알 수 있게
-        record = DeploymentRecord(
-            deployment_id=f"dep-{uuid.uuid4().hex[:12]}",
-            graph=graph_name,
-            version=topology.metadata.version,
-            status=DeploymentStatus.STARTING,
-            updated_at=_now(),
-            a2a_secret=secrets.token_urlsafe(32),
-            # 첫 await 전에 적는다 — 기동 중에도 authoring 이 이 선언을 못 건드리게
-            declared=tuple(m.name for m in manifests),
-            model_overrides={
-                node_id: o.model_dump(mode="json", exclude_unset=True)
-                for node_id, o in overrides.items()
-            },
-        )
-        # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
-        # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794)
-        if not self.store.create(record):
-            raise AaestroError(
-                category=ErrorCategory.STORAGE,
-                code=ErrorCode.STOR_003,
-                message="deployment id already recorded",
-                retryable=True,  # 다시 보내면 새 id 를 받는다
-                details={"deployment_id": record.deployment_id},
+            manifests = self._agents_of(topology)
+            # 기록을 남기기 전에 — 거절된 배포는 실패한 배포가 아니라 시작되지 않은 배포다
+            self._check_images(manifests)
+            _check_volume_paths(manifests)
+            self._check_sidecars(manifests)
+            self._check_token_mode(topology)
+            # 기록 · 점유 전에 — 프록시에 upstream 이 없는 provider 는 기동해도 호출마다 404 다
+            # (#644)
+            _check_proxy_upstreams(topology, manifests, relayed)
+            # 사이드카 · 포트 · 신원 · 기록 어느 것보다 먼저 — 겹치는 배포의 되감기는 떠 있는 배포의
+            # 사이드카와 포트 기록을 치운다 (#473). 첫 await 전에 잡아야 동시에 온 배포도 막힌다
+            # 배포 id 를 점유 전에 정한다 — 기동 중에 막힌 배포가 무엇을 기다리는지 알 수 있게
+            record = DeploymentRecord(
+                deployment_id=f"dep-{uuid.uuid4().hex[:12]}",
+                graph=graph_name,
+                version=topology.metadata.version,
+                status=DeploymentStatus.STARTING,
+                updated_at=_now(),
+                a2a_secret=secrets.token_urlsafe(32),
+                # 첫 await 전에 적는다 — 기동 중에도 authoring 이 이 선언을 못 건드리게
+                declared=tuple(m.name for m in manifests),
+                model_overrides={
+                    node_id: o.model_dump(mode="json", exclude_unset=True)
+                    for node_id, o in overrides.items()
+                },
             )
+            # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
+            # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794)
+            if not self.store.create(record):
+                raise AaestroError(
+                    category=ErrorCategory.STORAGE,
+                    code=ErrorCode.STOR_003,
+                    message="deployment id already recorded",
+                    retryable=True,  # 다시 보내면 새 id 를 받는다
+                    details={"deployment_id": record.deployment_id},
+                )
         # 기동을 안쪽 태스크로 돌린다 — 해체가 요청 태스크가 아니라 기동만 끊는다 (#907). 바깥 취소
         # (요청 끊김 · 종료) 는 await 가 안쪽으로 넘겨 전과 같이 되감긴다. 첫 await 까지 바로 돈다 —
         # 첫 스텝 전에 끊기면 되감기가 돌지 않아 기록이 STARTING 으로 남는다
