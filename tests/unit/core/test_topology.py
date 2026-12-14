@@ -442,6 +442,36 @@ def test_input_map_unknown_state_field_is_rejected():
     assert "unknown state field" in exc_info.value.message
 
 
+def test_output_map_unknown_state_field_is_rejected_for_plain_node():
+    topology = make_mission(
+        nodes=[
+            {
+                "id": "planner",
+                "agent": "agents/planner@0.1.0",
+                "output_map": {"nonexistent": "output.plan"},
+            },
+            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+        ]
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        validate_topology(topology, state_fields=frozenset({"query", "plan"}))
+
+    assert_graph_001(exc_info)
+    assert "output_map targets an unknown state field" in exc_info.value.message
+    assert exc_info.value.details["node_id"] == "planner"
+
+
+def test_output_map_known_field_passes_and_unchecked_without_state_fields():
+    nodes = [
+        {"id": "planner", "agent": "agents/planner@0.1.0", "output_map": {"plan": "output.plan"}},
+        {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+    ]
+    validate_topology(make_mission(nodes=nodes), state_fields=frozenset({"query", "plan"}))
+    bad = [{**nodes[0], "output_map": {"zzz": "output.plan"}}, nodes[1]]
+    validate_topology(make_mission(nodes=bad))
+
+
 def test_input_map_known_state_field_passes():
     validate_topology(make_mission(), state_fields=frozenset({"query", "plan"}))
 

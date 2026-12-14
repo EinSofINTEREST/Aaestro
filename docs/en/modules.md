@@ -1000,7 +1000,7 @@ modules/decisionsets/research-triage/0.1.0/
   `agent` (no `input_map` or `model`, `VAL_002`). Topology validation (`GRAPH_001`): the node needs an
   unconditional out-edge, `output_map` may read only `decision.value|band|probability|distribution`, and
   both the `state` references and the `output_map` targets must be state fields (deployment validation
-  passes the state field names for inline and `schema` graphs alike, so `input_map` references of ordinary
+  passes the state field names for inline and `schema` graphs alike, so `input_map` references and `output_map` targets of ordinary
   nodes are checked there too). Deployment validation (finding `decision_nodes`): the node's
   agent must declare `spec.decision` and resolve the question (`MOD_001`); mismatched `state` pieces are
   `MOD_004`. A deployment `model_overrides` entry for a decision node is `VAL_002` (it runs no model), and
