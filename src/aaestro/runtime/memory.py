@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
 from aaestro.core.errors import AaestroError
-from aaestro.memory.entry import draft_from
+from aaestro.memory.entry import draft_from, search_filter_from
 from aaestro.memory.recall import AutoRecall, render_context
 
 if TYPE_CHECKING:
@@ -51,13 +51,14 @@ class ServiceMemoryAccess:
 
         Args:
             query: The search text.
-            **kwargs: ``spaces`` / ``k`` / ``kinds`` / ``tags``.
+            **kwargs: ``spaces`` / ``k`` / ``filters`` — HTTP 클라이언트와 같은 인자다.
 
         Returns:
             Scored entries, best-first.
         """
         # run 은 토큰이 정한다 (발급 때 고정) — 호출의 run 은 HTTP 클라이언트의 헤더용이라 버린다
         kwargs.pop("run_id", None)
+        filters = search_filter_from(kwargs.pop("filters", None) or {})
         requested: Sequence[str] | None = kwargs.pop("spaces", None)
         if requested is None:
             requested = [space.alias for space in self.token.spaces]
@@ -67,7 +68,15 @@ class ServiceMemoryAccess:
         # 별칭 해석이 곧 경계 검사다 — 선언되지 않은 별칭은 여기서 MEM_001 (감사 줄 포함)
         resolved = self.service.searchable(self.token, requested)
         try:
-            found = list(self.recall.search(query, spaces=resolved, **kwargs))
+            found = list(
+                self.recall.search(
+                    query,
+                    spaces=resolved,
+                    **kwargs,
+                    kinds=filters.kinds or None,
+                    tags=filters.tags or None,
+                )
+            )
         except AaestroError:
             self.service.record_search(self.token, requested, status="failed")
             raise
