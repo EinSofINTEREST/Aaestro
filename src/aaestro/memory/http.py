@@ -28,7 +28,12 @@ from aaestro.access.model import target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.core.manifest import MemoryMode
-from aaestro.http_errors import ErrorBoundary, request_validation_error, status_for
+from aaestro.http_errors import (
+    ErrorBoundary,
+    request_validation_error,
+    status_for,
+    unroutable_problem,
+)
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
@@ -289,32 +294,15 @@ def create_app(
 
     @app.exception_handler(StarletteHTTPException)
     async def _unroutable_or_unreadable(request: Request, err: StarletteHTTPException) -> Response:
-        """400 (깨진 UTF-8 등) · 404 · 405 도 typed 모양으로 — 기본 ``{"detail"}`` 이 아니다.
+        """400 (깨진 UTF-8 등) · 405 도 typed 모양으로 — 기본 ``{"detail"}`` 이 아니다.
 
         404 · 405 는 라우트 매칭에서 나므로 인증보다 먼저다 — 문서 경로를 닫았으므로 드러나는
         것은 라우트 몇 개의 존재뿐이다 (09 Access Enforcement 7). 값은 싣지 않는다.
+        라우트 부재의 404 는 다른 앱과 같이 코드 없는 기본 응답이다 (#494).
         """
-        typed = {
-            status.HTTP_400_BAD_REQUEST: (
-                ErrorCategory.VALIDATION,
-                ErrorCode.VAL_002,
-                "request body could not be read",
-            ),
-            status.HTTP_404_NOT_FOUND: (
-                ErrorCategory.NOT_FOUND,
-                ErrorCode.NF_001,
-                "route not found",
-            ),
-            status.HTTP_405_METHOD_NOT_ALLOWED: (
-                ErrorCategory.VALIDATION,
-                ErrorCode.VAL_002,
-                "method not allowed",
-            ),
-        }.get(err.status_code)
-        if typed is None:
+        problem = unroutable_problem(err)
+        if problem is None:
             return await http_exception_handler(request, err)
-        category, code, message = typed
-        problem = AaestroError(category=category, code=code, message=message)
         return JSONResponse(
             status_code=err.status_code,
             content=problem.payload().model_dump(mode="json"),

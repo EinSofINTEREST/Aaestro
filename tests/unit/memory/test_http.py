@@ -706,17 +706,17 @@ async def test_health_is_the_only_route_open_without_identity():
         store.close()
 
 
-async def test_unknown_routes_and_methods_get_a_typed_refusal_without_values():
+async def test_unknown_routes_are_plain_404_and_wrong_methods_a_typed_refusal():
     app, _, store = _auth_first_app()
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
     try:
         missing = await client.get("/v1/nope")
         assert missing.status_code == 404
-        assert (missing.json()["category"], missing.json()["code"]) == ("not_found", "NF_001")
+        assert missing.json() == {"detail": "Not Found"}  # 코드 없는 404 (#494)
         wrong = await client.get("/v1/search")
         assert wrong.status_code == 405
         assert (wrong.json()["category"], wrong.json()["code"]) == ("validation", "VAL_002")
-        assert "detail" not in missing.json() and "detail" not in wrong.json()
+        assert "detail" not in wrong.json()
     finally:
         await client.aclose()
         store.close()
@@ -735,8 +735,7 @@ async def test_slash_variants_of_routes_are_not_redirected_but_refused_as_unrout
             response = await client.request(method, path, json={})
             assert response.status_code == 404, (path, response.status_code)
             assert "location" not in response.headers, path
-            body = response.json()
-            assert (body["category"], body["code"]) == ("not_found", "NF_001"), path
+            assert response.json() == {"detail": "Not Found"}, path
     finally:
         await client.aclose()
         store.close()
