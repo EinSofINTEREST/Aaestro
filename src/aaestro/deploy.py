@@ -801,6 +801,7 @@ class DeployValidator:
 
         - 에이전트에 ``spec.decision`` 이 없거나 alias · 질문이 해석되지 않으면 ``MOD_001``
         - 노드의 ``decision.state`` 키가 질문의 state 조각과 다르면 ``MOD_004``
+        - 에이전트가 ``spec.entrypoint`` (커스텀 실행기) 를 선언하면 ``MOD_002``
 
         해석되지 않은 set ref 는 module_refs 가 보고하므로 건너뛴다 (``_decision_problems`` 선례).
         """
@@ -817,6 +818,17 @@ class DeployValidator:
                 "node_id": node.id,
                 "agent": bound,
             }
+            if manifest.spec.entrypoint is not None:
+                # 커스텀 실행기는 decision 태스크를 받지 못한다 — 런타임 답은 늘 uncertain
+                findings.append(
+                    Finding(
+                        check="decision_nodes",
+                        code=ErrorCode.MOD_002,
+                        message="decision node agent uses a custom entrypoint executor",
+                        details=details,
+                    )
+                )
+                continue
             problem = self._decision_node_problem(manifest.spec.decision, node.decision)
             if problem is not None:
                 code, message, extra = problem

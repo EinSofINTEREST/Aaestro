@@ -329,6 +329,7 @@ def validate_node(
     output_map: dict[str, str] | None = None,
     *,
     topology: GraphTopology | None = None,
+    manifest: Any = None,
 ) -> ValidationReport:
     loaded = DecisionsetLoader(ModuleRegistry.under(REPO_ROOT)).load(SET_REF)
     # promptset 에 노드 템플릿 (screen) 이 없다 — decision 노드는 템플릿 검사에서 빠져야 한다
@@ -342,7 +343,7 @@ def validate_node(
     )
     return validate_deployment(
         [topology or decision_graph(node_decision, output_map)],
-        manifests={"planner": agent(decision_spec)},
+        manifests={"planner": manifest or agent(decision_spec)},
         resolvable_refs={PROMPTSET_REF, SET_REF},
         promptsets={PROMPTSET_REF: promptset},
         decisionsets={SET_REF: loaded},
@@ -730,3 +731,19 @@ def test_decision_node_reading_a_nullable_list_from_a_schema_ref_warns(monkeypat
     assert not report.findings
     [warning] = state_warnings(report)
     assert warning.details["fields"] == ["plan"]
+
+
+def test_validate_decision_node_custom_entrypoint_agent_is_mod_002():
+    custom = make_manifest(
+        metadata={"name": "planner", "version": "0.1.0"},
+        spec={
+            "model": {"provider": "anthropic", "name": "claude-sonnet-5"},
+            "promptset": {"ref": PROMPTSET_REF},
+            "decision": decision(),
+            "entrypoint": "agent:Custom",
+        },
+    )
+    report = validate_node(NEEDS_RESEARCH, decision(), manifest=custom)
+
+    assert node_codes(report) == [ErrorCode.MOD_002]
+    assert report.findings[0].details["node_id"] == "screen"

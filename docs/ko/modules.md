@@ -937,7 +937,10 @@ modules/decisionsets/research-triage/0.1.0/
   나머지는 토폴로지 검증), `schema` 필드는 배포 검증이 표본 값을 필드 타입에 넣어 본다. 인라인 그래프에는
   `distribution` 을 담을 곳이 없다 — 인라인 `object` 필드는 nullable 이 아니므로 그 매핑은 거절된다.
   아직 없는 것: 노드 `timeout_s` 기본값
-  `decision.timeout_s` (일반 노드 기본값을 쓴다), 커스텀 entrypoint · echo 실행기는 decision 분기가 없다.
+  `decision.timeout_s` (일반 노드 기본값을 쓴다).
+  decision 분기가 없는 실행기 (커스텀 entrypoint · echo) 는 decision 태스크에 `completed` + `band: uncertain`
+  (`value` · `probability` · `distribution` 은 null) 과 WARN 으로 답해 기본 edge 가 돈다. 배포 검증은 decision
+  노드의 에이전트가 커스텀 entrypoint 면 `MOD_002` 로 거절한다.
 
 에이전트는 `spec.decision` 에 디시전셋을 붙이고 provider 를 정한다. 질문은 `alias.question` 으로 가리킨다:
 
