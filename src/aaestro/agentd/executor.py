@@ -626,6 +626,18 @@ class Executor:
                 status=STATUS_CANCELED, duration_s=duration_s, graph=task.trace.graph
             )
 
+    def record_failed(self, task: TaskRequest, *, duration_s: float) -> None:
+        """실행하지 못하고 마감으로 실패한 단위를 센다 — 실행이 결과로 세지 못하는 거절 (#865)."""
+        if self._services.telemetry is not None:
+            self._services.telemetry.task_finished(
+                status=STATUS_FAILED, duration_s=duration_s, graph=task.trace.graph
+            )
+
+    def _unrun_timeout(self, task: TaskRequest, started: float) -> TaskResult:
+        """칸을 되잡다 · 대기 뒤 마감이 지났다 — 실행되지 않은 이 단위의 TO_001 을 한 번 센다."""
+        self.record_failed(task, duration_s=asyncio.get_running_loop().time() - started)
+        return TaskResult.failed(task, self._timeout_error(task))
+
     def _refuse_rerun(self, task: TaskRequest, started: float) -> TaskResult:
         """drain 중이라 다시 실행하지 않는다 — 칸을 놓고 canceled 로 한 번 센다 (#796).
 
@@ -675,7 +687,7 @@ class Executor:
                     return result
             except AaestroError:
                 # 다시 실행하려 칸을 되잡다 마감이 지났다
-                return TaskResult.failed(task, self._timeout_error(task))
+                return self._unrun_timeout(task, started)
         remembered = self._completed.get(task.caller)
         cached = remembered.get(key) if remembered is not None else None
         if cached is not None:
@@ -689,7 +701,7 @@ class Executor:
         # 대기 뒤 실행은 남은 마감만 쓴다 — 합쳐서 config.timeout_s 다
         remaining = deadline - asyncio.get_running_loop().time()
         if remaining <= 0:
-            return TaskResult.failed(task, self._timeout_error(task))
+            return self._unrun_timeout(task, started)
         config = task.config.model_copy(update={"timeout_s": remaining})
         return task.model_copy(update={"config": config})
 
