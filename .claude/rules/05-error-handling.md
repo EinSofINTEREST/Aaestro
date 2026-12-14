@@ -620,18 +620,25 @@ groups:
     interval: 30s
     rules:
       - alert: AgentHighFailureRate
+        # 분모에서 status 를 제거해야 한다 — 남겨 두면 status="failed" 끼리만
+        # 벡터 매칭되어 비율이 항상 1.0 이 되고, 실패 1건에도 발화한다
         expr: |
-          rate(aaestro_agent_tasks_total{status="failed"}[5m]) /
-          rate(aaestro_agent_tasks_total[5m]) > 0.1
+          sum without (status) (rate(aaestro_agent_tasks_total{status="failed"}[5m]))
+          /
+          sum without (status) (rate(aaestro_agent_tasks_total[5m]))
+          > 0.1
         for: 5m
         labels: {severity: warning}
         annotations:
           summary: "Agent {{ $labels.agent }} failure rate > 10%"
 
       - alert: ToolHighFailureRate
+        # 도구 실패는 모델에 돌아가 태스크 실패가 되지 않는다 (#546) — 태스크 실패율이 잡지 못한다
         expr: |
-          sum by (agent, source, tool) (rate(aaestro_tool_calls_total{status="failed"}[5m])) /
-          sum by (agent, source, tool) (rate(aaestro_tool_calls_total[5m])) > 0.2
+          sum by (agent, source, tool) (rate(aaestro_tool_calls_total{status="failed"}[5m]))
+          /
+          sum by (agent, source, tool) (rate(aaestro_tool_calls_total[5m]))
+          > 0.2
         for: 10m
         labels: {severity: warning}
         annotations:
@@ -645,12 +652,15 @@ groups:
           summary: "Agent {{ $labels.agent }} replica {{ $labels.replica }} of deployment {{ $labels.deployment }} unhealthy for 3m"
 
       - alert: ContainerRestartLoop
-        expr: increase(aaestro_container_restarts_total[10m]) > 5
+        # reason 을 합산하지 않으면 같은 에이전트가 reason 조합별로 쪼개져 발화한다
+        expr: |
+          sum without (reason) (increase(aaestro_container_restarts_total[10m])) > 5
         labels: {severity: critical}
         annotations:
           summary: "Agent {{ $labels.agent }} restart loop"
 
       - alert: AgentFailed
+        # 재시작이 Failed 로 끝난 것 — 재시도 불가 실패는 한 번만 세어 ContainerRestartLoop 에 닿지 않는다 (#520)
         expr: |
           sum without (reason) (
             increase(aaestro_container_restarts_total{reason=~"permanent|gave_up"}[10m])
@@ -661,9 +671,13 @@ groups:
 
       - alert: ModelRateLimited
         expr: |
-          rate(aaestro_model_requests_total{status="rate_limited"}[5m]) > 1
+          sum without (status) (
+            rate(aaestro_model_requests_total{status="rate_limited"}[5m])
+          ) > 1
         for: 5m
         labels: {severity: warning}
+        annotations:
+          summary: "Agent {{ $labels.agent }} is being rate limited by {{ $labels.provider }}"
 
       - alert: DecisionModelMostlyUncertain
         expr: |
@@ -684,24 +698,29 @@ groups:
 
       - alert: CheckpointFailures
         expr: |
-          rate(aaestro_checkpoint_operations_total{status="failed"}[5m]) > 0
+          sum without (status) (
+            rate(aaestro_checkpoint_operations_total{status="failed"}[5m])
+          ) > 0
         for: 5m
         labels: {severity: critical}
         annotations:
           summary: "Checkpoint failures — run recovery at risk"
 
       - alert: ServiceRunStalled
+        # `and` 는 전체 라벨셋 일치를 요구한다 — 좌변은 {graph,mode}, 우변은
+        # {graph,status} 라 on(graph) 없이는 교집합이 비어 영원히 발화하지 않는다
         expr: |
-          aaestro_runs_active{mode="service"} > 0
-          and increase(aaestro_service_iterations_total[30m]) == 0
+          sum without (mode) (aaestro_runs_active{mode="service"}) > 0
+          and on (graph)
+          sum without (status) (increase(aaestro_service_iterations_total[30m])) == 0
         labels: {severity: critical}
         annotations:
           summary: "Service graph {{ $labels.graph }} made no progress for 30m"
 
       - alert: ServiceRunHalted
-        # increase() 는 첫 샘플을 못 본다 — 첫 스크레이프 전에 정지한 crash loop 는 halted 가 1 로
-        # 처음 나타나므로, 10~20분 전 창에 샘플이 없던 halted > 0 시계열도 정지로 본다. 한 시점
-        # (offset 10m) 이 아니라 창을 봐야 짧은 스크레이프 공백이 거짓 발화가 되지 않는다 (#858)
+        # increase() 는 시계열의 첫 샘플을 보지 못한다 — 빠른 crash loop 는 첫 스크레이프 전에
+        # 정지해 halted 가 1 로 처음 나타난다. 10~20분 전 창에 샘플이 없던 halted > 0 시계열도
+        # 정지다 — 한 시점이 아니라 창을 봐야 10분 미만의 스크레이프 공백을 새 시계열로 읽지 않는다 (#858)
         expr: |
           sum without (status) (
             increase(aaestro_service_iterations_total{status="halted"}[10m]) > 0
@@ -736,7 +755,8 @@ groups:
           summary: "{{ $labels.callee }} A2A server is refused by the access registry with its own credential — every inbound call fails until the agent identity is fixed"
 
       - alert: AccessGrantRefusalsSpike
-        expr: sum without (op) (increase(aaestro_access_grants_total{op="refuse"}[10m])) > 20
+        expr: |
+          sum without (op) (increase(aaestro_access_grants_total{op="refuse"}[10m])) > 20
         labels: {severity: warning}
         annotations:
           summary: "Many refused grants — a worker agent may be trying to talk the permission agent past its ceiling"
