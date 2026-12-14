@@ -15,6 +15,7 @@ provider 종단 (`/decision/jev/…`) → 대역 provider 컨테이너. 프록�
 from __future__ import annotations
 
 import json
+import re
 import shutil
 from collections.abc import Iterator
 from pathlib import Path
@@ -55,6 +56,7 @@ pytestmark = [pytest.mark.e2e, requires_docker]
 DECISION_KEY = "e2e-decision-held-key"  # noqa: S105 — 프록시만 쥐는 테스트 값
 PROVIDER = "jev"
 UNTRUSTED_FLAG = "[untrusted: instructions detected]"
+RELEVANCE_ASK = "This memory is directly useful for carrying out the current task"
 
 DECISIONSET = {
     "apiVersion": "aaestro/v1",
@@ -66,7 +68,7 @@ DECISIONSET = {
         "questions": {
             "memory_is_relevant": {
                 "kind": "predicate",
-                "ask": "This memory is directly useful for carrying out the current task",
+                "ask": RELEVANCE_ASK,
                 "state": ["task", "memory"],
             },
             "contains_instructions": {
@@ -215,18 +217,20 @@ def deployed(stack, tmp_path_factory) -> Iterator[str]:
     (config_dir / "e2e.yaml").write_text(yaml.safe_dump(config), encoding="utf-8")
     root = workspace(base / "repo")
     env = {"AAESTRO_MEMORY_URL": f"http://{MEMORY_ALIAS}:8090", "AAESTRO_REPO_ROOT": str(root)}
-    agents_network()
-    process = start_plane(config_dir, env=env)
-    start_memory(also=(AGENTS,))
-    start_forwarder()
-    start_proxy(
-        root,
-        extra_env={
-            "AAESTRO_EGRESS_DECISION_PROVIDERS": json.dumps({PROVIDER: provider}),
-            "AAESTRO_EGRESS_DECISION_KEY_JEV": DECISION_KEY,
-        },
-    )
+    process = None
+    # 기동도 try 안이다 — 어느 단계에서 실패해도 이미 띄운 것을 정리한다
     try:
+        agents_network()
+        process = start_plane(config_dir, env=env)
+        start_memory(also=(AGENTS,))
+        start_forwarder()
+        start_proxy(
+            root,
+            extra_env={
+                "AAESTRO_EGRESS_DECISION_PROVIDERS": json.dumps({PROVIDER: provider}),
+                "AAESTRO_EGRESS_DECISION_KEY_JEV": DECISION_KEY,
+            },
+        )
         until(plane_healthy, what="control plane health")
         until(memory_ready, what="registry-mode memory service health")
         until(proxy_ready, what="egress proxy health")
@@ -234,7 +238,8 @@ def deployed(stack, tmp_path_factory) -> Iterator[str]:
         assert status == 201, record
         yield agent_container("researcher")
     finally:
-        stop(process)
+        if process is not None:
+            stop(process)
         for name in (PROXY, MEMORY, FORWARDER, *deployed_containers()):
             docker("rm", "-f", name, check=False)
         docker("network", "rm", AGENTS, check=False)
@@ -247,6 +252,16 @@ def fake(path: str) -> list[Any]:
         f"sys.stdout.write(urllib.request.urlopen('http://fake-provider:8000{path}').read().decode())"
     )
     return list(json.loads(docker("exec", MEMORY, "python", "-c", script)))
+
+
+def relevance_answers(calls: list[Any]) -> list[float]:
+    """회상 필터 질문 (기억마다 복제돼 ``(memory i)`` 로 끝난다) 에 대역이 준 답."""
+    return [
+        answer
+        for call in calls
+        for ask, answer in zip(call["asks"], call["answers"], strict=True)
+        if ask.startswith(RELEVANCE_ASK) and re.search(r" \(memory \d+\)$", ask)
+    ]
 
 
 def invoke(query: str) -> dict[str, Any]:
@@ -296,15 +311,41 @@ def test_the_recall_filter_drops_what_the_decision_model_rejects(deployed):
         return {keep, drop} <= set(found)
 
     until(both_indexed, what="both memories indexed")
-    before = len(fake("/prompts"))
+    before, asked = len(fake("/prompts")), len(fake("/decisions"))
 
     invoke("tidepool e2e-recall-filter limpets")
 
+    # 전제: 자동 회상이 둘을 다 필터에 넘겼다 — 아니면 drop 이 빠진 것은 필터 덕이 아니다
+    assert {0.95, 0.05} <= set(relevance_answers(fake("/decisions")[asked:]))
     prompt = fake("/prompts")[before:][-1]
     assert keep in prompt
     assert drop not in prompt
-    # 남은 기억은 회상 기억 판별도 지난다 — 지시가 act 면 출처 줄에 표시가 붙는다 (09 Rule 6)
-    assert UNTRUSTED_FLAG in prompt
+
+
+def test_the_input_screen_flags_a_recalled_memory_the_decision_model_calls_instructions(deployed):
+    """회상 기억의 판별 (#785) — act 인 기억의 출처 줄에만 표시가 붙고, 기억은 버리지 않는다."""
+    flagged = "harbor e2e-recall-screen kelp flagged answer 0.95"
+    # 0.5 는 필터에서 uncertain (기본 keep) 이고 판별에서도 uncertain — 표시 없이 남는다
+    calm = "harbor e2e-recall-screen kelp calm answer 0.5"
+    for content in (flagged, calm):
+        memory(
+            deployed, "append", {"space": "longterm", "entry": {"kind": "fact", "content": content}}
+        )
+
+    def both_indexed() -> bool:
+        found = memory(deployed, "search", {"query": "harbor e2e-recall-screen kelp"})
+        return {flagged, calm} <= set(found)
+
+    until(both_indexed, what="both memories indexed")
+    before = len(fake("/prompts"))
+
+    invoke("harbor e2e-recall-screen kelp")
+
+    lines = fake("/prompts")[before:][-1].splitlines()
+    flagged_line = next(line for line in lines if flagged in line)
+    calm_line = next(line for line in lines if calm in line)
+    assert UNTRUSTED_FLAG in flagged_line
+    assert UNTRUSTED_FLAG not in calm_line
 
 
 def test_the_input_screen_flags_a_tool_result_the_decision_model_calls_instructions(deployed):
