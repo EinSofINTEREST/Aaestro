@@ -270,3 +270,32 @@ async def test_resuming_a_live_run_is_rejected():
 
     handle.request_drain()
     await asyncio.wait_for(sub.services[handle.run_id], timeout=10)
+
+
+async def test_service_iteration_fails_with_graph_003_when_import_condition_raises(monkeypatch):
+    def boom(state):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("aaestro.graphs.conditions.boom", boom, raising=False)
+    topology = make_service(
+        service={"idle": {"min_delay_s": 1, "max_delay_s": 2}, "max_failure_streak": 1},
+        edges=[
+            {"from": "START", "to": "watcher"},
+            {"from": "watcher", "to": "notifier", "condition": "aaestro.graphs.conditions:boom"},
+            {"from": "watcher", "to": "END"},
+            {"from": "notifier", "to": "END"},
+        ],
+    )
+    sub = submitter(EchoRuntime())
+
+    handle = await sub.start_service(
+        topology, {"feeds": []}, run_id="svc-cond", max_iterations=3, sleep=no_sleep
+    )
+    await asyncio.wait_for(sub.services[handle.run_id], timeout=10)
+
+    assert handle.status is RunStatus.HALTED
+    cause = handle.error.__cause__
+    assert isinstance(cause, AaestroError)
+    assert cause.code == ErrorCode.GRAPH_003
+    assert cause.details["from"] == "watcher"
+    assert cause.details["to"] == "notifier"
