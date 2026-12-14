@@ -364,7 +364,7 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    떠 있는 서비스가 모른다 — 토큰 모드 배포를 막는 배포 검증 (PR #471 이후) 에서 다룰 몫이다
 9. **run space 는 run 기록이 판정한다** (#608): 대상은 `run:<run_id>:<alias>` 다. run 이 시작할 때의
    그래프 (`RunRecord` 의 스냅샷 — 별칭 → memoryset ref, 노드 에이전트) 에서 이 에이전트가 노드이고
-   그 별칭이 선언됐으면, 진행 중 (running · draining) 에는 rw, 끝난 뒤에는 ro. 모르는 run · `direct-`
+   그 별칭이 선언됐으면, 진행 중 (running · draining) 또는 결정 대기 (waiting_human) 에는 rw, 끝난 뒤에는 ro. 모르는 run · `direct-`
    run · 노드가 아닌 에이전트 · 다른 그래프로 배포된 신원은 거부. 스냅샷은 처음 기록에서만 정해지고
    재개가 현재 그래프로 덮지 않는다 — 스냅샷이 없던 옛 run 기록은 run space 가 없다. run 의 시작 ·
    종료는 레지스트리가 run 저장소를 선언 파일과 같은 간격으로 읽어 알아채고 버전을 올린다 (다른

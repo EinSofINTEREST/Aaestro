@@ -117,6 +117,27 @@ def test_an_ended_run_is_read_only(registry, manager, ended):
     assert decide(registry, NODE, f"run:{run_id}:scratch", Mode.RW) is Outcome.DENY
 
 
+def test_a_run_waiting_for_a_decision_is_still_writable_and_read_only_after(
+    registry, manager, runs
+):
+    """결정 대기는 끝난 run 이 아니다 — rw. 거절로 끝나면 ro (#1000)."""
+    from aaestro.orchestrator.runstore import Gate, GateDecision
+
+    run_id = start(manager)
+    owner = manager.lease.owner
+    assert runs.park(
+        run_id, owner, Gate(gate_id="g", node_id=NODE, kind="before", iteration=0, requested_at=0)
+    )
+
+    assert decide(registry, NODE, f"run:{run_id}:scratch", Mode.RW) is Outcome.ALLOW
+
+    rejected = GateDecision(verdict="reject", decided_by="op", decided_at=1.0)
+    assert runs.decide(run_id, "g", rejected, owner=owner, lease_until=0.0)
+
+    assert decide(registry, NODE, f"run:{run_id}:scratch", Mode.RW) is Outcome.DENY
+    assert decide(registry, NODE, f"run:{run_id}:scratch", Mode.RO) is Outcome.ALLOW
+
+
 def test_an_agent_that_is_not_a_node_is_denied(registry, manager):
     run_id = start(manager)
 

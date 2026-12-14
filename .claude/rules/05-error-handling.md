@@ -212,7 +212,8 @@ GRAPH_006: Run 상태가 요청한 조작과 맞지 않음 (상태 충돌, HTTP 
            소유자의 임대가 만료된 `running` 만 받는다 (임대가 살아 있는 run · draining · stopped · 다른
            재개가 먼저 가져간 run 은 이 코드, 01 Mode Rules 2). mission run 재개는 끝난 run 과 소유자의 임대가
            만료된 `running` · `draining` 만 받는다 — 같은 임대를 쓴다 (임대가 살아 있는 run 은 어느 프로세스든
-           이 코드, 동시 재개는 하나만 이긴다, #723). 새 제출의 run id 에 기록이 이미 있어도 이 코드다
+           이 코드, 동시 재개는 하나만 이긴다, #723). 결정 대기 (`waiting_human`) 중인 run 의 재개도 이 코드다
+           (#1000 — 결정만 잇는다). 새 제출의 run id 에 기록이 이미 있어도 이 코드다
 
 MOD_001: 모듈 ref 해석 실패
 MOD_002: 모듈 버전/의존성 충돌 / 에이전트 ↔ promptset 조합 불일치 (노드 · `default` · `system` 템플릿 부재) /
@@ -514,10 +515,10 @@ Prometheus (`prometheus-client`) 사용. 표준 메트릭:
 |---|---|
 | `completed` | 정상 완료 |
 | `ok` | 정상 완료 (memory 연산 — 감사 로그와 같은 어휘) |
-| `failed` | 실패 — 모든 계층 공통 (`error` 같은 동의어 금지) |
+| `failed` | 실패 — 모든 계층 공통 (`error` 같은 동의어 금지). 칸 대기 · 합류 뒤 칸 되잡기에서 마감이 지난 `TO_001` 도 실행 단위 하나당 한 번 센다 (#865) |
 | `denied` | 권한 거부 (memory ACL) |
 | `rate_limited` | provider rate limit — 재시도 전략이 다르므로 분리 |
-| `canceled` | 취소 — 호출자 · 운영자 cancel 또는 drain 으로 실행되지 않거나 끊김 (실패 아님) |
+| `canceled` | 취소 — 호출자 · 운영자 cancel 또는 drain 으로 실행되지 않거나 끊김 (실패 아님). 칸 대기 중 drain 거절 (`RT_005`) 은 어느 status 로도 세지 않는다 — 운영자 조작이라 `AgentHighFailureRate` 의 오탐이 된다 |
 | `halted` | service run 이 연속 실패 임계로 정지 (`GRAPH_005`) |
 | `stopped` | service run 이 drain 요청으로 정상 정지 |
 

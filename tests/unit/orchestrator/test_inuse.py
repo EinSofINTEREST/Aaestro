@@ -36,3 +36,10 @@ def test_a_finished_run_releases():
     in_use = run_backed(store_with("completed"), Catalog.under(REPO_ROOT))
 
     assert not in_use("graph", "research-pipeline") and not in_use("agent", "planner")
+
+
+def test_a_run_waiting_for_a_decision_still_pins():
+    """결정 대기는 끝난 run 이 아니다 — 재개가 그 그래프 · 에이전트로 잇는다 (#1000)."""
+    in_use = run_backed(store_with("waiting_human"), Catalog.under(REPO_ROOT))
+
+    assert in_use("graph", "research-pipeline") and in_use("agent", "planner")

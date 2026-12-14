@@ -12,6 +12,7 @@ import pytest
 from prometheus_client import CollectorRegistry
 
 from aaestro.agentd.executor import Executor, ExecutorConfig, ExecutorServices
+from aaestro.agentd.slots import HELD_SLOT, Slot
 from aaestro.agentd.telemetry import ExecutorTelemetry, tool_source
 from aaestro.agentd.tools import unknown_tool
 from aaestro.core.agent import TaskStatus, TraceContext
@@ -141,6 +142,93 @@ async def test_a_joined_call_refused_a_rerun_by_drain_is_counted_once():
     labels = {"agent": "researcher", "group": "research", "graph": "research-pipeline"}
     assert result.status is TaskStatus.CANCELED
     assert value(metrics, "aaestro_agent_tasks_total", status="canceled", **labels) == 1.0
+
+
+async def test_a_joined_call_whose_deadline_passes_retaking_its_slot_is_counted_failed_once():
+    """합류 뒤 칸을 되잡다 마감이 지난 호출은 실패 한 건이다 (#865)."""
+    metrics = make_metrics()
+    tools = GatedSkill()
+    executor, _ = make_executor([calls(SKILL_TOOL)], metrics=metrics, tools=tools)
+    task = make_task(task_id="t-dup", trace=GRAPH_TRACE)
+    semaphore = asyncio.Semaphore(1)
+    loop = asyncio.get_running_loop()
+    holding = asyncio.Event()
+
+    async def joined():
+        await semaphore.acquire()
+        holding.set()
+        slot = Slot(semaphore, loop.time() + 0.05)
+        HELD_SLOT.set(slot)
+        try:
+            return await executor.execute(task)
+        finally:
+            slot.release()
+
+    owner = asyncio.create_task(executor.execute(task))
+    await until(lambda: tools.started == [SKILL_TOOL])
+    joining = asyncio.create_task(joined())
+    await until(lambda: holding.is_set() and not semaphore.locked())
+    await semaphore.acquire()  # 다른 일이 칸을 쥔 채 놓지 않는다
+    owner.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await owner
+    result = await asyncio.wait_for(joining, timeout=5)
+
+    labels = {"agent": "researcher", "group": "research", "graph": "research-pipeline"}
+    assert result.error.code == "TO_001"
+    assert value(metrics, "aaestro_agent_tasks_total", status="failed", **labels) == 1.0
+    assert value(metrics, "aaestro_agent_tasks_total", status="canceled", **labels) == 0.0
+
+
+class ClockJumpingExecutor(Executor):
+    """합류 호출이 앞선 실행의 취소를 본 직후 (drain 확인) 루프 시계를 마감 너머로 민다."""
+
+    jump_s = 0.0
+    offset = 0.0
+
+    @property
+    def _draining(self) -> bool:
+        ClockJumpingExecutor.offset += ClockJumpingExecutor.jump_s
+        return False
+
+    @_draining.setter
+    def _draining(self, _value: bool) -> None:
+        pass
+
+
+async def test_a_joined_call_with_no_time_left_after_owner_cancel_is_counted_failed_once():
+    """앞선 실행이 취소돼 다시 보니 마감이 지났다 — remaining<=0 도 실패 한 건 (#865)."""
+    metrics = make_metrics()
+    tools = GatedSkill()
+    executor = ClockJumpingExecutor(
+        agent="researcher",
+        model=FakeModel([calls(SKILL_TOOL)]),
+        tools=tools,
+        render=async_render(lambda task: "prompt"),
+        services=ExecutorServices(telemetry=ExecutorTelemetry(metrics, agent="researcher")),
+    )
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    loop.time = lambda: real_time() + ClockJumpingExecutor.offset  # type: ignore[method-assign]
+    try:
+        task = make_task(task_id="t-dup", trace=GRAPH_TRACE)
+        owner = asyncio.create_task(executor.execute(task))
+        await until(lambda: tools.started == [SKILL_TOOL])
+        joining = asyncio.create_task(executor.execute(task))
+        await asyncio.sleep(0)
+        ClockJumpingExecutor.jump_s = 3600.0  # 합류 대기가 끝나는 순간부터 시계가 마감 너머다
+        owner.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await owner
+        result = await asyncio.wait_for(joining, timeout=5)
+    finally:
+        loop.time = real_time  # type: ignore[method-assign]
+        ClockJumpingExecutor.jump_s = ClockJumpingExecutor.offset = 0.0
+
+    labels = {"agent": "researcher", "group": "", "graph": "research-pipeline"}
+    assert result.error.code == "TO_001"
+    assert value(metrics, "aaestro_agent_tasks_total", status="failed", **labels) == 1.0
+    assert value(metrics, "aaestro_agent_tasks_total", status="canceled", **labels) == 0.0
 
 
 class GatedSkill(FakeTools):
