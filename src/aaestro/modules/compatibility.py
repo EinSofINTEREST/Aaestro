@@ -6,12 +6,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection, Iterable, Mapping, Sequence
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import AgentManifest
 from aaestro.modules.promptset import DEFAULT_TEMPLATE, SYSTEM_TEMPLATE, LoadedPromptset
-from aaestro.modules.skillset import LoadedSkillset
+from aaestro.modules.skillset import LoadedSkillset, SkillsetRequirement
 
 
 def check_skillset_env(manifest: AgentManifest, skillset: LoadedSkillset) -> None:
@@ -36,6 +36,35 @@ def check_skillset_env(manifest: AgentManifest, skillset: LoadedSkillset) -> Non
             agent=manifest.name,
             details={"skillset": skillset.ref, "missing_env_index": missing},
         )
+
+
+def check_requirement_pins(
+    agent: str, requirements: Mapping[str, Sequence[SkillsetRequirement]]
+) -> None:
+    """Verify an agent's skillsets do not pin one package to different versions (#436).
+
+    한 이미지에 설치되는 스킬셋들의 ``name==version`` 고정이 서로 어긋나는지 봅니다
+    (04 Loading Isolation). 판정은 고정 줄만 본다 — 범위 지정자끼리의 충돌은 빌드의 pip 가
+    드러낸다. 버전은 글자 그대로 비교한다 (``1.0`` 과 ``1.0.0`` 도 다르게 본다 —
+    막는 쪽으로 틀린다).
+
+    Raises:
+        AaestroError: MODULE/``MOD_002`` naming the package and both skillset refs.
+    """
+    pins: dict[str, tuple[str, str]] = {}
+    for ref, lines in requirements.items():
+        for requirement in lines:
+            if requirement.pin is None:
+                continue
+            pinned, owner = pins.setdefault(requirement.name, (requirement.pin, ref))
+            if pinned != requirement.pin:
+                raise AaestroError(
+                    category=ErrorCategory.MODULE,
+                    code=ErrorCode.MOD_002,
+                    message=(f"skillsets pin different versions of package: {requirement.name}"),
+                    agent=agent,
+                    details={"package": requirement.name, "skillsets": [owner, ref]},
+                )
 
 
 def check_promptset_templates(

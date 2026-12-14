@@ -203,3 +203,37 @@ async def test_a_broken_dockerfile_fails_with_its_log(builder, workspace):
     assert record.error
     assert list((workspace / "work").iterdir()) == [], "실패해도 임시 디렉토리는 남지 않는다"
     assert not docker("images", "-q", record.image), "실패한 빌드가 태그를 남겼다"
+
+
+async def test_skillset_requirements_are_installed_into_the_baked_image(builder, workspace):
+    """#436 — 선언한 스킬셋의 requirements.txt 는 굽는 단계에서 설치되어 이미지 안에서 import 된다.
+
+    base 에 없는 작은 순수 파이썬 패키지 (iniconfig) 를 쓴다 — 실 PyPI 에 닿는 유일한 테스트다.
+    """
+    skillset = workspace / "modules" / "skillsets" / "needs-ini" / "0.1.0"
+    skillset.mkdir(parents=True)
+    (skillset / "skillset.yaml").write_text("kind: Skillset\n", encoding="utf-8")
+    (skillset / "requirements.txt").write_text("iniconfig==2.0.0\n", encoding="utf-8")
+    path = workspace / "agents" / "custom" / "manifest.yaml"
+    manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
+    manifest["spec"]["skillsets"] = [{"ref": "skillsets/needs-ini@0.1.0"}]
+    path.write_text(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), "utf-8")
+
+    record = await builder.build("custom")
+    try:
+        assert record.status == BuildStatus.BUILT, record.error
+        version = docker(
+            "run",
+            "--rm",
+            "--read-only",
+            "--user",
+            "1000:1000",
+            "--entrypoint",
+            "python",
+            record.image,
+            "-c",
+            "import iniconfig, importlib.metadata as m; print(m.version('iniconfig'))",
+        )
+        assert version == "2.0.0"
+    finally:
+        docker("rmi", "-f", record.image, check=False)

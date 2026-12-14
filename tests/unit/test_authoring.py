@@ -6,6 +6,7 @@ import contextlib
 import fcntl
 import multiprocessing
 import os
+import shutil
 import threading
 from collections.abc import Callable
 from pathlib import Path
@@ -1270,3 +1271,68 @@ def test_a_channel_target_cannot_be_deleted(author, workspace):
         author.delete_agent("alpha")
     assert excinfo.value.details["referenced_by"] == ["ops"]
     assert (workspace / "agents" / "alpha" / "manifest.yaml").exists()
+
+
+# --- skillset requirements (#436) ---------------------------------------------------------
+
+NEEDS_SIX = "skillsets/needs-six@0.1.0"
+
+
+def _skillset_with_requirements(workspace: Path, requirements: str | bytes) -> None:
+    """저장소의 run-notes 스킬셋을 이름만 바꿔 게시하고 requirements.txt 를 붙인다."""
+    root = workspace / "modules" / "skillsets" / "needs-six" / "0.1.0"
+    shutil.copytree(REPO_ROOT / "modules" / "skillsets" / "run-notes" / "0.1.0", root)
+    document = yaml.safe_load((root / "skillset.yaml").read_text(encoding="utf-8"))
+    document["metadata"]["name"] = "needs-six"
+    write(root / "skillset.yaml", document)
+    target = root / "requirements.txt"
+    if isinstance(requirements, bytes):
+        target.write_bytes(requirements)
+    else:
+        target.write_text(requirements, encoding="utf-8")
+
+
+def _agent_with_skillset(name: str = "solo") -> AgentManifest:
+    document = agent(name).model_dump(mode="json", by_alias=True, exclude_none=True)
+    document["spec"]["skillsets"] = [{"ref": NEEDS_SIX}]
+    return AgentManifest.model_validate(document)
+
+
+def _requirement_findings(report):
+    return [f for f in report.findings if f.check == "skillset_requirements"]
+
+
+def test_a_declarative_agent_with_skillset_requirements_is_refused(workspace):
+    _skillset_with_requirements(workspace, "six==1.16.0\n")
+    author = Author(catalog=Catalog.under(workspace), materials=InMemoryMaterialStore())
+
+    (finding,) = _requirement_findings(author.validate(agents=[_agent_with_skillset()]))
+
+    assert finding.code == ErrorCode.MOD_002
+    assert finding.details == {"agent": "solo", "skillsets": [NEEDS_SIX]}
+
+
+def test_an_agent_with_materials_may_declare_skillset_requirements(workspace):
+    _skillset_with_requirements(workspace, "six==1.16.0\n")
+    materials = InMemoryMaterialStore()
+    materials.put(Materials(agent="solo", version="0.1.0", files={"src/agent.py": "MARK = 1"}))
+    author = Author(catalog=Catalog.under(workspace), materials=materials)
+
+    assert _requirement_findings(author.validate(agents=[_agent_with_skillset()])) == []
+
+
+def test_without_a_material_store_the_declarative_check_is_skipped(workspace):
+    _skillset_with_requirements(workspace, "six==1.16.0\n")
+    author = Author(catalog=Catalog.under(workspace))
+
+    assert _requirement_findings(author.validate(agents=[_agent_with_skillset()])) == []
+
+
+def test_unreadable_requirements_are_a_finding_not_a_crash(workspace):
+    _skillset_with_requirements(workspace, b"\xff\xfe not utf-8\n")
+    author = Author(catalog=Catalog.under(workspace))
+
+    (finding,) = _requirement_findings(author.validate(agents=[_agent_with_skillset()]))
+
+    assert finding.code == ErrorCode.MOD_003
+    assert finding.details == {"agent": "solo", "skillset": NEEDS_SIX}

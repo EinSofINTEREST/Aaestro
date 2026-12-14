@@ -858,7 +858,9 @@ Material store (agent, version) → files      # 커스텀 에이전트의 빌�
 
 1. **Declarative Agent** (기본): manifest 만으로 정의 — agentd 의 기본 실행 루프 사용.
    base 이미지에 선언(manifest, modules)을 읽기 전용으로 마운트해 돈다. 빌드 없음.
-   대부분의 에이전트는 promptset + skillset 조합으로 충분해야 한다
+   대부분의 에이전트는 promptset + skillset 조합으로 충분해야 한다.
+   `requirements.txt` 가 있는 skillset 은 declarative agent 에 붙일 수 없다 — 설치는 이미지 빌드만 하므로
+   배포 검증이 `MOD_002` 로 거절한다 (#436, 04 Loading Isolation). 재료를 올려 커스텀 이미지로 굽는다
 2. **Custom Agent**: 빌드 재료의 `src/agent.py` 에 `BaseAgent` 서브클래스 제공 — manifest 의
    `spec.entrypoint: agent:ResearchAgent` 로 지정. 커스텀 구현도 모든 계약 규칙 준수
 3. **Build Materials**: 커스텀 에이전트의 `Dockerfile` 과 `src/` 는 저장소가 아니라

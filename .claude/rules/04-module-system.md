@@ -127,8 +127,15 @@ async def search(ctx: SkillContext, query: str, max_results: int = 10) -> list[d
 ### Loading Isolation
 
 - 스킬셋 코드는 **소유 에이전트의 컨테이너 안에서만** import/실행된다
-- `requirements.txt` 는 에이전트 이미지 빌드 시 설치 — 런타임 pip install 금지
-- 두 스킬셋의 의존성이 충돌하면 같은 에이전트에 조합 불가 — 배포 검증에서 차단
+- `requirements.txt` 는 커스텀 에이전트 이미지 빌드 시 설치 — 런타임 pip install 금지 (#436).
+  빌더 (`runtime/images.py`) 가 선언한 스킬셋의 것만 모아 Dockerfile (스켈레톤 · 운영자 것 모두) 마지막
+  스테이지 끝에 고정 설치 단계를 붙인다 — base 에 있는 패키지는 base 버전으로 묶는다 (`-c`)
+- 문법은 닫혀 있다 (`이름[extras] 버전지정자` 만 — pip 옵션 · URL · 경로 · 환경 표지는 `VAL_002`, 줄 번호만
+  싣는다). 파일은 `MAX_YAML_BYTES` · UTF-8 · 일반 파일 (`MOD_003`)
+- requirements 가 있는 스킬셋을 선언한 declarative 에이전트 (재료 없음) 는 배포 검증이 거절한다 (`MOD_002`) —
+  배포가 대신 굽지 않는다
+- 두 스킬셋이 같은 패키지를 다른 버전으로 고정 (`이름==버전`) 하면 같은 에이전트에 조합 불가 — 배포 검증과
+  빌더가 `MOD_002` 로 차단한다. 범위 지정자끼리의 충돌은 빌드의 pip 가 드러낸다
 
 ## Promptset Modules
 

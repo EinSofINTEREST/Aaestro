@@ -36,6 +36,7 @@ from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
 from aaestro.modules.memoryset import LoadedMemoryset, MemorysetLoader
 from aaestro.modules.promptset import PromptsetManifest
 from aaestro.modules.registry import ModuleRegistry
+from aaestro.modules.skillset import SkillsetRequirement, read_requirements
 from aaestro.runtime.secret_source import SecretSource
 
 log = structlog.get_logger(__name__)
@@ -223,6 +224,8 @@ class Author:
         unloadable.extend(unreadable)
         decisionsets, unreadable = self._decisionsets(manifests.values(), published)
         unloadable.extend(unreadable)
+        requirements, unreadable = self._skillset_requirements(manifests.values(), published)
+        unloadable.extend(unreadable)
 
         saved_channels = self.catalog.channels()
         report = validate_deployment(
@@ -245,6 +248,8 @@ class Author:
             memorysets=memorysets,
             decisionsets=decisionsets,
             decision_providers=self.decision_providers,
+            skillset_requirements=requirements,
+            built_agents=self._built_agents(manifests),
             secrets=self.secrets,
             secrets_lenient=self.secrets_lenient,
             a2a_port_range=self.a2a_port_range,
@@ -324,6 +329,44 @@ class Author:
                     )
                 )
         return found, problems
+
+    def _skillset_requirements(
+        self, manifests: Iterable[AgentManifest], published: frozenset[str]
+    ) -> tuple[dict[str, tuple[SkillsetRequirement, ...]], list[Finding]]:
+        """선언된 skillset 의 ``requirements.txt`` 를 ref 로 모은다 (#436).
+
+        게시된 ref 만 읽고, 읽지 못한 것은 finding 으로 남긴다 — `_promptsets` 와 같은 이유.
+        """
+        registry = ModuleRegistry(self.catalog.roots)
+        found: dict[str, tuple[SkillsetRequirement, ...]] = {}
+        problems: list[Finding] = []
+        for manifest in manifests:
+            for ref in (s.ref for s in manifest.spec.skillsets):
+                if ref in found or ref not in published:
+                    continue
+                try:
+                    found[ref] = read_requirements(registry.resolve(ref), ref)
+                except AaestroError as err:
+                    found[ref] = ()
+                    problems.append(
+                        Finding(
+                            check="skillset_requirements",
+                            code=ErrorCode(err.code),
+                            message=f"skillset requirements could not be read: {err.message}",
+                            details={"agent": manifest.name, "skillset": ref},
+                        )
+                    )
+        return found, problems
+
+    def _built_agents(self, manifests: Mapping[str, AgentManifest]) -> frozenset[str] | None:
+        """빌드 재료가 있는 에이전트 (#436) — 재료 저장소가 없으면 None (declarative 판정 안 함)."""
+        if self.materials is None:
+            return None
+        return frozenset(
+            name
+            for name, manifest in manifests.items()
+            if (found := self.materials.get(name, manifest.metadata.version)) and found.files
+        )
 
     def _memorysets(
         self,
