@@ -711,6 +711,16 @@ class DeploymentManager:
     )
     """배포 id → 진행 중인 해체. 같은 배포의 두 번째 해체는 새로 돌지 않고 여기에 합류한다.
     task 의 소유자는 이 표다 — 끝나면 `_teardown_done` 이 지운다."""
+    _starts: dict[str, asyncio.Task[DeploymentRecord]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    """배포 id → 이 프로세스에서 진행 중인 기동 (`_start`). 해체가 이것을 끊고 되감기를 기다린다
+    (#907). 소유자는 기동을 부른 `deploy` 다 — 끝나면 거기서 지운다.
+    shortcut: 다른 프로세스가 구동 중이거나 죽은 프로세스가 남긴 STARTING 은 여기 없어 끊지 못한다 —
+    해체는 지금처럼 돌고 늦게 끝난 그 기동이 기록을 덮을 수 있다. 저장소를 함께 쓰는 여러 control
+    plane 의 기동 소유를 기록하게 되면 그 기록으로 가린다."""
+    _rolling_back: set[str] = field(default_factory=set, init=False, repr=False)
+    """되감기에 들어간 기동의 배포 id — 해체는 이것을 끊지 않고 끝나기만 기다린다."""
 
     def __post_init__(self) -> None:
         # 이름의 근거는 배포 저장소의 표다 (#889) — 재시작한 control plane 도 같은 이름을 쓴다
@@ -804,7 +814,9 @@ class DeploymentManager:
             AaestroError: VALIDATION/``VAL_002`` if an override names an unknown node,
                 ``VAL_001`` if the graph fails deployment validation,
                 CONFIG/``CFG_001`` if the graph declares connections, the access registry is off
-                and token mode is not explicitly allowed (#415).
+                and token mode is not explicitly allowed (#415),
+                RUNTIME/``RT_010`` if a teardown cancelled this start — 되감기가 끝났고 기록은
+                해체의 것이다 (#907).
         """
         # 선언을 읽기 **전에** 묻는다 — 이 뒤로 기록을 남길 때까지 await 가 없어야 묻는 사이 바뀐
         # 선언이 검증을 비켜 가지 않고, 동시에 온 선언 저장도 `in_use` 로 막힌다 (#644)
@@ -855,7 +867,32 @@ class DeploymentManager:
                 retryable=True,  # 다시 보내면 새 id 를 받는다
                 details={"deployment_id": record.deployment_id},
             )
-        return await self._start(record, topology, manifests)
+        # 기동을 안쪽 태스크로 돌린다 — 해체가 요청 태스크가 아니라 기동만 끊는다 (#907). 바깥 취소
+        # (요청 끊김 · 종료) 는 await 가 안쪽으로 넘겨 전과 같이 되감긴다. 첫 await 까지 바로 돈다 —
+        # 첫 스텝 전에 끊기면 되감기가 돌지 않아 기록이 STARTING 으로 남는다
+        starting = asyncio.Task(
+            self._start(record, topology, manifests),
+            loop=asyncio.get_running_loop(),
+            eager_start=True,
+        )
+        self._starts[record.deployment_id] = starting
+        try:
+            return await starting
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            if not starting.cancelled() or (current is not None and current.cancelling()):
+                raise
+            # 바깥은 취소되지 않았다 — 해체가 기동을 끊었다. 형식 없는 500 대신 상태 충돌로 답한다
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_010,
+                message="deployment was torn down while it was starting",
+                details={"deployment_id": record.deployment_id},
+            ) from None
+        finally:
+            if self._starts.get(record.deployment_id) is starting:
+                del self._starts[record.deployment_id]
+            self._rolling_back.discard(record.deployment_id)
 
     async def _start(
         self,
@@ -890,45 +927,24 @@ class DeploymentManager:
                 )
             await self._wait_ready(launched)
         except BaseException as err:
-            await self._rollback(launched)
-            survivors = []
-            for manifest in manifests:
-                if manifest.name not in attempted:
-                    continue
-                if await self._stop_sidecars(manifest.name, deployment_id):
-                    survivors.append(manifest.name)
-                    # 레플리카가 서지 못했어도 사이드카는 섰을 수 있다 — 남은 몫을 quota 에 센다
-                    self.launcher.reserve_sidecars(manifest, deployment=deployment_id)
-                else:
-                    self.launcher.release_sidecars(manifest.name, deployment=deployment_id)
-            self._release_ports(deployment_id, provisions)
-            # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
-            self._revoke_identities(deployment_id)
-            left = list(dict.fromkeys([*self._left_behind(deployment_id, attempted), *survivors]))
-            if left:
-                # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
-                # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
-                reason = f"agent containers not removed: {', '.join(left)} (deploy failed: {err})"
-                self._mark_lost(record, reason, [])
-            else:
-                failed = DeploymentRecord(
-                    **{
-                        **record.__dict__,
-                        "status": DeploymentStatus.FAILED,
-                        "error": str(err),
-                        "updated_at": _now(),
-                    }
-                )
-                self.store.upsert(failed)
-                # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다.
-                # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
-                try:
-                    self.store.drop_names(deployment_id)
-                except AaestroError as drop_err:
-                    bound.warning("container names not dropped", error_code=drop_err.code)
-            bound.error(
-                "deployment failed and was rolled back", agents=len(launched), error_code=_code(err)
+            # 되감기는 해체가 끊지 않는다 — 기다리기만 한다 (#907)
+            self._rolling_back.add(deployment_id)
+            # 해체 (`teardown`) 와 같은 보호 — 되감기는 태스크로 돌려 다음 취소 (요청 끊김) 에도
+            # 포트 · 신원 · 기록까지 끝낸다. 그 취소는 끝난 뒤 다시 올린다
+            unwinding = asyncio.ensure_future(
+                self._unwind(record, err, launched, attempted, provisions, manifests)
             )
+            interrupted = False
+            while True:
+                try:
+                    await asyncio.shield(unwinding)
+                    break
+                except asyncio.CancelledError:
+                    if unwinding.done():
+                        raise
+                    interrupted = True
+            if interrupted:
+                raise asyncio.CancelledError from err
             raise
 
         ready = DeploymentRecord(
@@ -949,6 +965,58 @@ class DeploymentManager:
         self.store.upsert(ready)
         bound.info("deployment ready", agents=len(launched))
         return ready
+
+    async def _unwind(
+        self,
+        record: DeploymentRecord,
+        err: BaseException,
+        launched: Sequence[LaunchedAgent],
+        attempted: Sequence[str],
+        provisions: Mapping[str, Provision],
+        manifests: Sequence[AgentManifest],
+    ) -> None:
+        """실패 · 취소된 기동의 되감기 — 이 배포가 만든 것만 치우고 FAILED (남으면 LOST) 를 쓴다."""
+        deployment_id = record.deployment_id
+        bound = self._bind_log(record)
+        await self._rollback(launched)
+        survivors = []
+        for manifest in manifests:
+            if manifest.name not in attempted:
+                continue
+            if await self._stop_sidecars(manifest.name, deployment_id):
+                survivors.append(manifest.name)
+                # 레플리카가 서지 못했어도 사이드카는 섰을 수 있다 — 남은 몫을 quota 에 센다
+                self.launcher.reserve_sidecars(manifest, deployment=deployment_id)
+            else:
+                self.launcher.release_sidecars(manifest.name, deployment=deployment_id)
+        self._release_ports(deployment_id, provisions)
+        # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
+        self._revoke_identities(deployment_id)
+        left = list(dict.fromkeys([*self._left_behind(deployment_id, attempted), *survivors]))
+        if left:
+            # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
+            # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
+            reason = f"agent containers not removed: {', '.join(left)} (deploy failed: {err})"
+            self._mark_lost(record, reason, [])
+        else:
+            failed = DeploymentRecord(
+                **{
+                    **record.__dict__,
+                    "status": DeploymentStatus.FAILED,
+                    "error": str(err),
+                    "updated_at": _now(),
+                }
+            )
+            self.store.upsert(failed)
+            # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다.
+            # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
+            try:
+                self.store.drop_names(deployment_id)
+            except AaestroError as drop_err:
+                bound.warning("container names not dropped", error_code=drop_err.code)
+        bound.error(
+            "deployment failed and was rolled back", agents=len(launched), error_code=_code(err)
+        )
 
     async def teardown(self, deployment_id: str) -> DeploymentRecord:
         """Drain then stop every agent (02 Lifecycle 4·5). 기록은 남긴다.
@@ -985,6 +1053,15 @@ class DeploymentManager:
             )
 
     async def _teardown(self, record: DeploymentRecord) -> DeploymentRecord:
+        starting = self._starts.get(record.deployment_id)
+        if starting is not None:
+            # 진행 중인 기동을 끊고 되감기가 끝나야 해체한다 — 놔두면 늦게 끝난 기동이 해체가 적은
+            # STOPPED 를 READY 로 덮고 레플리카를 남긴다 (#907). 이 태스크의 취소는 그대로 전파한다
+            if record.deployment_id not in self._rolling_back:
+                starting.cancel()
+            await asyncio.wait({starting})
+            # 되감기가 적은 FAILED · LOST 를 해체의 결과가 덮는다 — 이름은 그 기록에서 읽는다
+            record = self.get(record.deployment_id)
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
         names = list(dict.fromkeys([*record.declared, *(a.name for a in record.agents)]))
         return await self._stop(record, names)

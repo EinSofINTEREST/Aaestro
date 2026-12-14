@@ -2763,6 +2763,9 @@ async def test_a_restart_judges_the_group_quota_the_catalog_declares_now(
     sized(workspace, "beta", "1.0")
     await manager.deploy("second")
     alpha = manager.launcher.launched[launched_key(manager.launcher, "alpha", 0)]
+    # deploy 가 안쪽 태스크를 기다리며 한 바퀴 더 양보해 감시가 먼저 돈다 — 재시작 대기 중에
+    # Ready 로 되돌려 교체가 건너뛰어진다 (감시를 떼지 않으면 결정적으로 실패한다, #907)
+    await manager.launcher._unwatch(alpha)
     alpha.lifecycle.record_health(healthy=False, threshold=1)
     manager.launcher.restart_sleep = NoSleep()
 
@@ -5646,3 +5649,306 @@ def test_a_value_that_fails_to_read_at_launch_is_cfg_002_without_the_value(manag
     assert not [f for f in report.findings if f.check == "env_allowlist"]
     assert excinfo.value.code == ErrorCode.CFG_002
     assert "x" * 32 not in str(excinfo.value) + str(excinfo.value.details)
+
+
+# --- 기동 중 해체 (#907) ---------------------------------------------------------
+
+
+def gate_starts(
+    manager: DeploymentManager, monkeypatch, *, nth: int
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """`nth` 번째 컨테이너 기동을 붙잡는다 — (붙잡혔다, 풀어라). 해체 뒤에 풀어 늦게 끝난 기동을
+    흉내 낸다 — 해체가 기동을 끊었으면 풀어도 아무 일이 없다."""
+    engine = manager.launcher.engine
+    original = engine.start
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = itertools.count(1)
+
+    async def gated(spec):
+        if next(calls) == nth:
+            entered.set()
+            await release.wait()
+        return await original(spec)
+
+    monkeypatch.setattr(engine, "start", gated)
+    # 끊기지 않은 기동 (뮤테이션) 이 멈춘 레플리카를 기다리며 오래 돌지 않게
+    manager.ready_timeout_s = 1.0
+    return entered, release
+
+
+def assert_nothing_left(manager: DeploymentManager, docker: TrackingDocker, dep: str) -> None:
+    launcher = manager.launcher
+    assert manager.get(dep).status == DeploymentStatus.STOPPED
+    assert not [k for k in launcher.launched if k[0] == dep], "레플리카가 남았다"
+    assert running(docker) == [], "컨테이너가 남았다"
+    assert launcher.ports is not None
+    assert all(port_of(launcher.ports, a) is None for a in ("alpha", "beta")), "포트가 남았다"
+    assert not [k for k in launcher.sidecars_reserved if k[0] == dep], "사이드카 예약이 남았다"
+    assert not launcher.issuer.known(dep, "alpha") and not launcher.issuer.known(dep, "beta")
+
+
+@pytest.mark.parametrize("nth", [1, 2], ids=["first-agent", "second-agent"])
+async def test_teardown_during_a_start_cancels_it_and_stays_stopped(
+    workspace, docker, healthy, monkeypatch, nth
+):
+    """해체가 진행 중인 기동을 끊고 되감기를 기다린다 — 늦게 끝난 기동이 STOPPED 를 READY 로
+    덮거나 레플리카를 남기지 않는다 (#907)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, release = gate_starts(manager, monkeypatch, nth=nth)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    stopped = await manager.teardown(dep)
+    release.set()
+
+    assert stopped.status == DeploymentStatus.STOPPED
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert_nothing_left(manager, docker, dep)
+
+
+async def test_teardown_while_waiting_for_health_cancels_the_start(workspace, docker, monkeypatch):
+    """준비 확인 (`_wait_ready`) 중의 해체도 기동을 끊는다 — 뜬 레플리카는 되감기가 지운다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    waiting, release = asyncio.Event(), asyncio.Event()
+
+    async def never_ready(launched) -> None:
+        waiting.set()
+        await release.wait()  # 해체 뒤에 풀린다 — 끊기지 않았으면 READY 로 간다
+
+    monkeypatch.setattr(manager, "_wait_ready", never_ready)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await waiting.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    assert (await manager.teardown(dep)).status == DeploymentStatus.STOPPED
+    release.set()
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert_nothing_left(manager, docker, dep)
+
+
+async def test_teardown_of_a_start_whose_rollback_cannot_remove_stays_lost(
+    workspace, docker, healthy, monkeypatch
+):
+    """되감기와 해체가 컨테이너를 지우지 못하면 기존 규칙대로 LOST 로 남아 다음 해체가 지운다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, release = gate_starts(manager, monkeypatch, nth=2)  # alpha 는 떴다
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+    dep = manager.deployments()[0].deployment_id
+    docker._remove_failures = 10  # noqa: SLF001
+
+    lost = await manager.teardown(dep)
+    release.set()
+
+    assert lost.status == DeploymentStatus.LOST
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert manager.get(dep).status == DeploymentStatus.LOST, "취소된 기동이 기록을 덮었다"
+    assert manager.launcher.replicas_of("alpha", deployment=dep)
+    docker._remove_failures = 0  # noqa: SLF001
+    assert (await manager.teardown(dep)).status == DeploymentStatus.STOPPED
+    await manager.launcher.stop_all()
+
+
+async def test_cancelling_the_deploy_caller_still_rolls_back(
+    workspace, docker, healthy, monkeypatch
+):
+    """바깥 취소 (요청 끊김 · 종료) 는 전처럼 취소로 올라가고 기동은 되감긴다 — RT_010 이 아니다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, _ = gate_starts(manager, monkeypatch, nth=2)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+
+    deploying.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+
+    assert manager.deployments()[0].status == DeploymentStatus.FAILED
+    assert running(docker) == []
+    assert not manager.launcher.launched
+
+
+def gate_rollback(manager: DeploymentManager, monkeypatch) -> tuple[asyncio.Event, asyncio.Event]:
+    """되감기의 첫 단계 (`_rollback`) 를 붙잡는다 — (붙잡혔다, 풀어라)."""
+    original = manager._rollback  # noqa: SLF001
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def gated(launched) -> None:
+        entered.set()
+        await release.wait()
+        await original(launched)
+
+    monkeypatch.setattr(manager, "_rollback", gated)
+    return entered, release
+
+
+async def test_teardown_waits_for_the_rollback_of_the_start_it_cancelled(
+    workspace, docker, healthy, monkeypatch
+):
+    """해체가 끊은 기동의 되감기가 끝날 때까지 해체가 기다린다 — 되감기의 FAILED 가 해체의
+    STOPPED 를 덮지 않는다 (#907)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, release = gate_starts(manager, monkeypatch, nth=2)
+    rolling, finish = gate_rollback(manager, monkeypatch)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    tearing = asyncio.create_task(manager.teardown(dep))
+    await rolling.wait()
+    await asyncio.sleep(0.05)
+    assert not tearing.done(), "해체가 되감기를 기다리지 않았다"
+    finish.set()
+    release.set()
+
+    assert (await tearing).status == DeploymentStatus.STOPPED
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert_nothing_left(manager, docker, dep)
+
+
+async def test_teardown_during_a_failure_rollback_waits_without_cancelling_it(
+    workspace, docker, healthy, monkeypatch
+):
+    """다른 실패로 이미 되감는 기동은 해체가 끊지 않고 기다린다 — deploy 는 원래 실패 코드를
+    받고, 기록은 해체가 쓴 STOPPED 로 끝난다 (#907)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+
+    async def unhealthy(launched) -> None:
+        raise AaestroError(
+            category=ErrorCategory.RUNTIME, code=ErrorCode.RT_002, message="not ready"
+        )
+
+    monkeypatch.setattr(manager, "_wait_ready", unhealthy)
+    rolling, finish = gate_rollback(manager, monkeypatch)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await rolling.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    tearing = asyncio.create_task(manager.teardown(dep))
+    await asyncio.sleep(0.05)
+    assert not tearing.done(), "해체가 되감기를 기다리지 않았다"
+    finish.set()
+
+    assert (await tearing).status == DeploymentStatus.STOPPED
+    with pytest.raises(AaestroError) as excinfo:
+        await deploying
+    assert excinfo.value.code == ErrorCode.RT_002
+    assert_nothing_left(manager, docker, dep)
+
+
+async def test_cancelling_the_deploy_caller_during_a_teardown_rollback_leaves_nothing(
+    workspace, docker, healthy, monkeypatch
+):
+    """해체가 끊어 되감는 중에 deploy 요청자가 끊겨도 되감기는 포트 · 신원까지 끝낸다 (#907)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, release = gate_starts(manager, monkeypatch, nth=2)
+    rolling, finish = gate_rollback(manager, monkeypatch)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+    dep = manager.deployments()[0].deployment_id
+
+    tearing = asyncio.create_task(manager.teardown(dep))
+    await rolling.wait()
+    deploying.cancel()
+    await asyncio.sleep(0.05)
+    finish.set()
+    release.set()
+
+    assert (await tearing).status == DeploymentStatus.STOPPED
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+    assert_nothing_left(manager, docker, dep)
+
+
+async def test_cancelling_the_deploy_caller_twice_still_finishes_the_rollback(
+    workspace, docker, healthy, monkeypatch
+):
+    """되감기 중의 두 번째 취소도 되감기를 끊지 않는다 — 끝난 뒤 취소로 올라간다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    entered, _ = gate_starts(manager, monkeypatch, nth=2)
+    rolling, finish = gate_rollback(manager, monkeypatch)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    await entered.wait()
+
+    deploying.cancel()
+    await rolling.wait()
+    deploying.cancel()
+    await asyncio.sleep(0.05)
+    assert not deploying.done(), "되감기가 끝나기 전에 취소가 올라갔다"
+    finish.set()
+
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+    assert manager.deployments()[0].status == DeploymentStatus.FAILED
+    launcher = manager.launcher
+    assert running(docker) == []
+    assert not launcher.launched
+    assert launcher.ports is not None
+    assert all(port_of(launcher.ports, a) is None for a in ("alpha", "beta")), "포트가 남았다"
+    assert not launcher.issuer.known(manager.deployments()[0].deployment_id, "alpha")
+
+
+class _OnTrack(dict):
+    """기동 태스크를 추적표에 올리는 순간 `hook(task)` 을 부른다 — 첫 스텝 전의 틈을 흉내 낸다."""
+
+    def __init__(self, hook) -> None:
+        super().__init__()
+        self._hook = hook
+
+    def __setitem__(self, key, task) -> None:
+        super().__setitem__(key, task)
+        self._hook(key)
+
+
+async def test_cancelling_the_deploy_caller_right_after_the_start_is_created_rolls_back(
+    workspace, docker, healthy
+):
+    """기동 태스크를 만든 직후 요청자가 끊겨도 되감기가 돈다 — 기록이 STARTING 으로 남아
+    선언을 쥐지 않는다 (#907, 기동 태스크는 첫 await 까지 바로 돈다)."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    deploying: asyncio.Task = asyncio.create_task(manager.deploy("wired"))
+    manager._starts = _OnTrack(lambda _: deploying.cancel())  # noqa: SLF001
+
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+
+    assert manager.deployments()[0].status == DeploymentStatus.FAILED
+    assert not manager.in_use("graph", "wired"), "STARTING 기록이 선언을 쥐었다"
+    launcher = manager.launcher
+    assert running(docker) == [] and not launcher.launched
+    assert launcher.ports is not None
+    assert all(port_of(launcher.ports, a) is None for a in ("alpha", "beta")), "포트가 남았다"
+
+
+async def test_a_teardown_right_after_the_start_is_created_ends_stopped(workspace, docker, healthy):
+    """기동 태스크를 만든 직후의 해체도 기동을 끊고 STOPPED 로 끝난다 — deploy 는 RT_010."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    tearing: list[asyncio.Task] = []
+    manager._starts = _OnTrack(  # noqa: SLF001
+        lambda dep: tearing.append(asyncio.ensure_future(manager.teardown(dep)))
+    )
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.deploy("wired")
+    assert excinfo.value.code == ErrorCode.RT_010
+    dep = manager.deployments()[0].deployment_id
+    assert (await tearing[0]).status == DeploymentStatus.STOPPED
+    assert_nothing_left(manager, docker, dep)
