@@ -24,7 +24,6 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.requests import ClientDisconnect
 
 from aaestro.agentd.slots import HELD_SLOT, Slot
 from aaestro.agentd.telemetry import JOINED_EXECUTION, UNIT_STARTED
@@ -51,7 +50,12 @@ from aaestro.core.events import DoneEvent, ErrorEvent, TaskEvent, ToolCallEvent,
 from aaestro.core.identifiers import identifier_problem
 from aaestro.core.tools import is_mcp_tool
 from aaestro.http_auth import AdmitBeforeRouting, admit_first, require_token
-from aaestro.http_errors import request_validation_error, status_for, unroutable_problem
+from aaestro.http_errors import (
+    QuietClientDisconnect,
+    request_validation_error,
+    status_for,
+    unroutable_problem,
+)
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
@@ -874,6 +878,8 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
         # 라우트별 검사(guarded)와 같은 검사다: 라우터에서 빠진 라우트도 이 층이 막는다
         open_health = frozenset({("GET", HEALTH_PATH)})
         app.add_middleware(AdmitBeforeRouting, admit=check, open_routes=open_health)
+    # 호출자가 먼저 끊은 요청 (스트림 도중 포함) 이 uvicorn 의 ERROR 로 남지 않게 (#874)
+    app.add_middleware(QuietClientDisconnect)
 
     @app.exception_handler(RequestValidationError)
     async def _bad_body(_request: Request, err: RequestValidationError) -> JSONResponse:
@@ -907,16 +913,15 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
     @app.exception_handler(Exception)
     async def _uncaught(request: Request, err: Exception) -> JSONResponse:
         """예상 못한 예외를 INTERNAL 로 변환한다 — 데몬을 죽이지 않는다."""
-        # 호출자가 먼저 끊은 것은 정상 동작이다 — ERROR 로 세지 않는다
-        if not isinstance(err, ClientDisconnect):
-            # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만, 예외 문자열도 싣지 않는다
-            log.error(
-                "unhandled exception in agentd control api",
-                agent=runtime.agent,
-                error_code=str(ErrorCode.INTERNAL_001),
-                cause=type(err).__name__,
-                path=getattr(request.scope.get("route"), "path", None),
-            )
+        # 호출자가 먼저 끊은 것은 QuietClientDisconnect 가 여기 오기 전에 끝낸다
+        # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만, 예외 문자열도 싣지 않는다
+        log.error(
+            "unhandled exception in agentd control api",
+            agent=runtime.agent,
+            error_code=str(ErrorCode.INTERNAL_001),
+            cause=type(err).__name__,
+            path=getattr(request.scope.get("route"), "path", None),
+        )
         return _error_response(
             AaestroError(
                 category=ErrorCategory.INTERNAL,

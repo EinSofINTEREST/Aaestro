@@ -8,6 +8,7 @@ import json
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
 from aaestro.egress.connect import EgressMode
@@ -892,3 +893,71 @@ async def test_a_broken_stream_still_closes_the_upstream_response(path):
         await asyncio.wait_for(call_through_break(client, call), 5)
 
     assert stream.closed, "upstream 응답이 닫히지 않았다"
+
+
+async def _gone_call(app, *, body_first: bool) -> None:
+    """호출자가 끊은 요청을 ASGI 로 — ``body_first`` 면 본문을 받은 뒤 응답 시작에서 끊긴다."""
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/anthropic/v1/messages",
+        "raw_path": b"/anthropic/v1/messages",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [
+            (b"host", b"egress"),
+            (b"content-type", b"application/json"),
+            (b"anthropic-version", b"2023-06-01"),
+            (b"x-api-key", b"cred-researcher"),
+        ],
+        "client": ("10.0.0.1", 1),
+        "server": ("egress", 80),
+    }
+    delivered = False
+
+    async def receive():
+        nonlocal delivered
+        if body_first and not delivered:
+            delivered = True
+            return {"type": "http.request", "body": b"{}", "more_body": False}
+        return {"type": "http.disconnect"}
+
+    async def send(message):
+        if body_first and message["type"] == "http.response.start":
+            raise OSError("client went away")
+
+    await asyncio.wait_for(app(scope, receive, send), timeout=5)
+
+
+@pytest.mark.parametrize("body_first", [False, True], ids=["mid-body", "mid-stream"])
+async def test_a_caller_that_hangs_up_does_not_reach_the_server(body_first):
+    """#874 — 끊김은 앱 밖으로 올라가지 않고 (ERROR 없음), upstream 응답은 새지 않는다."""
+    stream = TrackedStream()
+    registry = Registry()
+    registry.allowed.add("anthropic")
+    upstream = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    )
+    app = create_provider_app(
+        registry,
+        {
+            "anthropic": Upstream(
+                base_url="https://api.anthropic.com",
+                target="anthropic",
+                api_key=KEY,
+                endpoints=ANTHROPIC_ENDPOINTS,
+                request_headers=ANTHROPIC_REQUEST_HEADERS,
+            )
+        },
+        http=upstream,
+    )
+
+    with capture_logs() as logs:
+        await _gone_call(app, body_first=body_first)  # 앱 밖으로 올라가면 여기서 터진다
+
+    assert [e for e in logs if e["log_level"] == "error"] == []
+    if body_first:  # 본문 중 끊김은 upstream 을 열기 전에 끝난다
+        assert stream.closed, "upstream 응답이 닫히지 않았다"
