@@ -890,6 +890,8 @@ async def test_the_sqlite_store_survives_a_reopen(tmp_path, manager):
         # 이름이 비밀처럼 안 보여도 프록시 전용 키는 에이전트 env 에 못 들어간다
         "AAESTRO_EGRESS_DECISION_KEY_JEV",
         "AAESTRO_EGRESS_MODE",
+        "AAESTRO_A2A_PEERS",
+        "AAESTRO_A2A_BUDGETED",
     ],
 )
 def test_agent_env_refuses_secret_looking_keys(workspace, docker, key):
@@ -903,6 +905,9 @@ def test_agent_env_refuses_secret_looking_keys(workspace, docker, key):
             agent_env={key: "x"},
         )
     assert excinfo.value.code == ErrorCode.CFG_002
+    # 배선 키는 env_allowlist 도 거절하므로 지우라고만 안내한다 (PR #954 리뷰)
+    wiring = key.startswith("AAESTRO_")
+    assert ("env_allowlist" in excinfo.value.message) is not wiring
 
 
 async def test_agent_env_reaches_the_container_alongside_secrets(manager, docker):
@@ -3059,22 +3064,6 @@ async def test_an_unbudgeted_connection_carries_no_marker(workspace, docker, hea
     await manager.deploy("wired")
 
     assert A2A_BUDGETED_ENV not in env_of(docker, "alpha")
-    await manager.launcher.stop_all()
-
-
-async def test_operator_agent_env_cannot_plant_the_budget_marker(workspace, docker, healthy):
-    """표식은 runtime 이 계산한 값만 — 예산 없는 호출자가 끼면 왕복 실패가 태스크 실패다."""
-    wired_workspace(workspace)
-    manager = wired_manager(workspace, docker, allow_token_mode=False)
-    manager.agent_env = {A2A_BUDGETED_ENV: "beta", "SOME_BASE_URL": "http://x"}
-    with_access(manager)
-    manager.access_url = "http://control-plane:8700"
-
-    await manager.deploy("wired")
-
-    env = env_of(docker, "alpha")
-    assert A2A_BUDGETED_ENV not in env
-    assert env["SOME_BASE_URL"] == "http://x"
     await manager.launcher.stop_all()
 
 

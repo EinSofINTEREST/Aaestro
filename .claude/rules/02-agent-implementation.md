@@ -378,6 +378,7 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   비멤버 에이전트는 같은 키를 allowlist 에 넣어도 group 값으로 해석되지 않는다
 - `AAESTRO_*` 키는 프레임워크가 배선으로 넣는 것이라 `env_allowlist` 에 적을 수 없다 — 매니페스트
   검증이 위치만 실어 거절한다 (#415: allowlist 로 공유 A2A 서명 키 · 토큰 모드 opt-in 이 들어가지 않게).
+  운영자 공용 `runtime.agent_env` 도 같은 키를 받지 않는다 (설정 로드 `CFG_001`, #927).
   `AAESTRO_DEPLOYMENT_ID` (이 컨테이너를 세운 배포 id, #476) · `AAESTRO_MCP_SIDECARS` (사이드카 호스트, #889) 도 그런 배선 키다.
   `AAESTRO_A2A_BUDGETED` (#372) 는 연결에 `response_budget` 이 걸린 호출자 이름 (쉼표) 으로, runtime 이 그래프에서
   계산해 레지스트리 모드의 피호출자에게만 넣는다 — 예산 값은 싣지 않고 `agent_env` 로 덮어쓸 수 없다.

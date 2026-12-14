@@ -662,7 +662,7 @@ class DeploymentManager:
         agent_env: 모든 에이전트에 주입하는 **비밀이 아닌** 인프라 env (provider base
             URL 등). secrets 와 달리 allowlist 를 거치지 않는다 — 어디에 provider 가
             있는지는 자격증명이 아니라 배치다. 여기 secret 을 넣으면 allowlist 를 우회하는
-            것이므로, 이름이 secret 패턴이거나 `AAESTRO_EGRESS_` 로 시작하면 거부한다.
+            것이므로, 이름이 secret 패턴이거나 `AAESTRO_` 로 시작하면 거부한다.
             프록시가 종단하는 자격 이름 (모델 키 · 원격 MCP 토큰) 은 프록시가 있으면
             env 조립 때 거른다.
         memory_url / memory_tokens: Memory Service 주소와 에이전트별 토큰 파일 내용.
@@ -718,19 +718,21 @@ class DeploymentManager:
         if self.launcher.groups is None:
             # 기동 · 재시작 · 재부착이 모두 카탈로그의 **지금** 그룹 선언으로 quota 를 본다 (#474)
             self.launcher.groups = self._current_group
-        secretish = [
-            k
-            for k in self.agent_env
-            if _looks_secret(k) or k.upper().startswith(PROXY_ONLY_ENV_PREFIX)
-        ]
+        wiring = [k for k in self.agent_env if k.upper().startswith(WIRING_ENV_PREFIX)]
+        if wiring:
+            # 배선 키는 프레임워크가 넣는다 — env_allowlist 도 거절하므로 지우라고만 안내한다
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_002,
+                message="agent_env must not carry AAESTRO_* wiring keys — remove them",
+                details={"keys": wiring},
+            )
+        secretish = [k for k in self.agent_env if _looks_secret(k)]
         if secretish:
             raise AaestroError(
                 category=ErrorCategory.CONFIG,
                 code=ErrorCode.CFG_002,
-                message=(
-                    "agent_env must not carry secrets or proxy-only keys"
-                    " — secrets go through env_allowlist"
-                ),
+                message="agent_env must not carry secrets — secrets go through env_allowlist",
                 details={"keys": secretish},
             )
 
@@ -2081,8 +2083,7 @@ class DeploymentManager:
             proxied=self.egress is not None,
         )
         scoped = secret_env(plan, self.secrets)
-        # 응답 예산 표식은 runtime 이 그래프에서 계산한 값만 — agent_env 가 넣지 못한다 (#372)
-        infra = {k: v for k, v in self.agent_env.items() if k != A2A_BUDGETED_ENV}
+        infra = dict(self.agent_env)
         if self.egress is not None:
             # agent_env 도 프록시가 쥐는 키를 거른다 — 매니페스트마다 달라 여기서 거른다
             terminated = proxy_terminated(manifest, proxied=True)
@@ -2457,8 +2458,8 @@ def _code(err: BaseException) -> str:
     return str(getattr(err, "code", type(err).__name__))
 
 
-# 프록시 전용 자격 · 설정 env — 에이전트에 있을 이유가 없다 (egress 진입점은 import 하지 않는다)
-PROXY_ONLY_ENV_PREFIX = "AAESTRO_EGRESS_"
+# 프레임워크 배선 키 (`AAESTRO_EGRESS_*` 포함) — 운영자 공용 env 로 못 준다 (#927)
+WIRING_ENV_PREFIX = "AAESTRO_"
 
 
 def _looks_secret(key: str) -> bool:

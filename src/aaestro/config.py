@@ -263,9 +263,17 @@ class RuntimeConfig(BaseModel):
     agent_env: dict[str, str] = Field(default_factory=dict)
     """모든 에이전트 컨테이너에 주입하는 **비밀이 아닌** 인프라 env — provider base URL
     처럼 "어디에 있는가" 를 알리는 값. secrets 는 여기가 아니라 env_allowlist 로 간다
-    (02 Secrets Injection); 이름이 secret 패턴이거나 `AAESTRO_EGRESS_` 로 시작하면 기동을
-    거부한다 (#243). 프록시가 종단하는 자격 이름 (모델 키 · 원격 MCP 토큰) 은 프록시가 있으면
+    (02 Secrets Injection); 이름이 secret 패턴이거나 프레임워크 배선 키 (`AAESTRO_*`) 면 기동을
+    거부한다 (#243, #927). 프록시가 종단하는 자격 이름 (모델 키 · 원격 MCP 토큰) 은 프록시가 있으면
     env 조립 때 거른다."""
+
+    @field_validator("agent_env")
+    @classmethod
+    def _reject_wiring_keys(cls, value: dict[str, str]) -> dict[str, str]:
+        """`AAESTRO_*` 는 runtime 이 넣는 배선 키다 — 공용 env 로는 로드에서 거절 (#927)."""
+        if any(k.upper().startswith("AAESTRO_") for k in value):
+            raise ValueError("agent_env must not carry AAESTRO_* wiring keys")
+        return value
 
     @model_validator(mode="after")
     def _reject_host_network(self) -> RuntimeConfig:

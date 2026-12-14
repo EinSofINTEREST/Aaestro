@@ -725,3 +725,27 @@ def test_secrets_config_from_env_overrides(tmp_path):
 
     assert config.runtime.secrets.source == "files"
     assert config.runtime.secrets.dir == "/run/secrets/aaestro"
+
+
+def test_runtime_agent_env_refuses_wiring_keys() -> None:
+    with pytest.raises(ValidationError):
+        RuntimeConfig.model_validate({"agent_env": {"AAESTRO_A2A_PEERS": "x"}})
+    assert RuntimeConfig.model_validate({"agent_env": {"SOME_URL": "x"}}).agent_env
+
+
+@pytest.mark.parametrize("source", ["file", "env"])
+def test_load_config_refuses_wiring_keys_in_agent_env_without_echoing_the_value(tmp_path, source):
+    """소문자로 바뀐 env 경로 키도 같은 CFG_001 이고, 받은 값은 어디에도 싣지 않는다 (#927)."""
+    if source == "file":
+        directory = write(tmp_path, 'runtime:\n  agent_env:\n    aaestro_a2a_peers: "SECRETVAL"\n')
+        environ: dict[str, str] = {}
+    else:
+        directory = write(tmp_path, "")
+        environ = {f"{ENV_PREFIX}RUNTIME__AGENT_ENV__AAESTRO_X": "SECRETVAL"}
+
+    with pytest.raises(AaestroError) as exc_info:
+        load_config("dev", config_dir=directory, environ=environ)
+
+    assert exc_info.value.code == "CFG_001"
+    assert "SECRETVAL" not in str(exc_info.value)
+    assert "SECRETVAL" not in repr(exc_info.value.details)
