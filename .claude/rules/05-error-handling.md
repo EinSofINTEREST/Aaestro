@@ -215,7 +215,8 @@ GRAPH_006: Run 상태가 요청한 조작과 맞지 않음 (상태 충돌, HTTP 
            이 코드, 동시 재개는 하나만 이긴다, #723). 새 제출의 run id 에 기록이 이미 있어도 이 코드다
 
 MOD_001: 모듈 ref 해석 실패
-MOD_002: 모듈 버전/의존성 충돌 / 에이전트 ↔ promptset 조합 불일치 (노드 · `default` · `system` 템플릿 부재)
+MOD_002: 모듈 버전/의존성 충돌 / 에이전트 ↔ promptset 조합 불일치 (노드 · `default` · `system` 템플릿 부재) /
+         decision 노드에 커스텀 entrypoint 에이전트 (decide 분기가 없는 실행기 — 02 Decision Tasks 5, #913)
 MOD_003: 모듈 스키마(yaml) 검증 실패 / 게시된 모듈의 파일 문제 — 선언된 템플릿 파일이 없거나
          읽히지 않거나, 문법이 틀리거나, 복잡도 상한 (바이트 · 토큰 · 표현식 깊이, `details.kind: bytes | tokens | depth`) 을 넘거나, 경계를 우회하는 구문을 쓴다 (로드 시점, 04 Promptset Rules 2) / `system` 템플릿의 변수 선언 · 빈 렌더 · 렌더 상한 (CPU · 메모리 · 렌더 길이 · 연산, `details.kind`) 에 닿는 본문 (agentd 기동, 04 Promptset Rules 6 · #756)
 MOD_004: Promptset 변수 검증 실패 / 렌더 시점의 템플릿 문제 (거절되는 구문, 복잡도 상한 (바이트 · 토큰 · 표현식 깊이) 초과, 없는 필터 · 전역,

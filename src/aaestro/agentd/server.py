@@ -45,6 +45,7 @@ from aaestro.core.agent import (
     Unsteerable,
     check_steer,
 )
+from aaestro.core.decision import Band
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
 from aaestro.core.events import DoneEvent, ErrorEvent, TaskEvent, ToolCallEvent, ToolResultEvent
 from aaestro.core.identifiers import identifier_problem
@@ -58,7 +59,7 @@ from aaestro.http_errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Coroutine
 
     from starlette.types import Receive, Scope, Send
 
@@ -386,6 +387,8 @@ class AgentRuntime:
             slot = Slot(self.semaphore, deadline)
             HELD_SLOT.set(slot)  # 이 실행 태스크의 문맥 — peer 를 기다리는 동안 빌려준다
             try:
+                if _undecidable(self, admitted):
+                    return TaskResult.completed(admitted, output=dict(UNCERTAIN_OUTPUT))
                 result: TaskResult = await self.executor.execute(admitted)
                 return result
             finally:
@@ -973,7 +976,10 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
                 raise
 
         async def relay_stream(admitted: TaskRequest) -> None:
-            source = runtime.executor.stream(admitted)
+            if _undecidable(runtime, admitted):
+                source = _uncertain_stream(admitted)
+            else:
+                source = runtime.executor.stream(admitted)
             try:
                 async for produced in source:
                     # 응답은 첫 종료 이벤트만 쓴다 — 뒤의 것은 쌓지 않는다 (#639)
@@ -1233,6 +1239,33 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
     app.include_router(router)
     app.include_router(well_known)
     return app
+
+
+# decision 태스크를 받을 수 없는 실행기의 답 — 기본 루프의 unavailable 과 같은 모양
+UNCERTAIN_OUTPUT: dict[str, Any] = {
+    "value": None,
+    "band": Band.UNCERTAIN.value,
+    "probability": None,
+    "distribution": None,
+}
+
+
+def _undecidable(runtime: AgentRuntime, task: TaskRequest) -> bool:
+    """decision 태스크인데 실행기에 decide 분기가 없으면 True — WARN 을 남긴다."""
+    if task.decision is None or getattr(runtime.executor, "decides", False):
+        return False
+    log.warning(
+        "executor cannot answer decision tasks, answering uncertain",
+        agent=runtime.agent,
+        task_id=task.task_id,
+        decision_use="node",
+        question=task.decision.question,
+    )
+    return True
+
+
+async def _uncertain_stream(task: TaskRequest) -> AsyncIterator[TaskEvent]:
+    yield DoneEvent(task_id=task.task_id, output=dict(UNCERTAIN_OUTPUT))
 
 
 def _unsupported() -> JSONResponse:

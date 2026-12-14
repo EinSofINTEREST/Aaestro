@@ -1044,7 +1044,9 @@ modules/decisionsets/research-triage/0.1.0/
   `schema` fields are checked at deployment with a sample value through the field's type. An inline graph
   has nowhere to put `distribution` — an inline `object` field is never nullable — so that mapping is
   rejected. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
-  default), and custom entrypoint / echo executors have no decision branch.
+  default). Executors without a decision branch (custom entrypoint, echo) answer a decision task with
+  `completed` and `band: uncertain` (null `value` / `probability` / `distribution`) plus a WARN, so the
+  default edge runs; deployment validation rejects a custom entrypoint agent on a decision node (`MOD_002`).
 
 An agent attaches decisionsets and names its provider in `spec.decision`; questions are referenced
 as `alias.question`:

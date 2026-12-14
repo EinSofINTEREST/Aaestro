@@ -125,6 +125,9 @@ class SlowSteerExecutor(GatedExecutor):
 class ReportingExecutor(GatedExecutor):
     """루프 위치를 정해 둔 값으로 알리는 실행기 — ``GET /v1/tasks`` 의 판정만 본다."""
 
+    # decision 태스크도 실행기까지 온다 — 없으면 서버가 uncertain 으로 바로 답한다 (#913)
+    decides = True
+
     def __init__(self, loop: LoopProgress | None) -> None:
         super().__init__()
         self.loop = loop
