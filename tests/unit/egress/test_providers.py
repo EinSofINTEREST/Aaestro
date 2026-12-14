@@ -961,3 +961,51 @@ async def test_a_caller_that_hangs_up_does_not_reach_the_server(body_first):
     assert [e for e in logs if e["log_level"] == "error"] == []
     if body_first:  # 본문 중 끊김은 upstream 을 열기 전에 끝난다
         assert stream.closed, "upstream 응답이 닫히지 않았다"
+
+
+class _RaisingRegistry(Registry):
+    def __init__(self, err: Exception) -> None:
+        super().__init__()
+        self.err = err
+
+    async def decide(self, credential, kind, target, mode=None):
+        raise self.err
+
+
+async def _call_with_registry_error(err: Exception):
+    app = create_provider_app(
+        _RaisingRegistry(err),
+        {
+            "anthropic": Upstream(
+                base_url="https://api.anthropic.com",
+                target="anthropic",
+                api_key=KEY,
+                endpoints=ANTHROPIC_ENDPOINTS,
+                request_headers=ANTHROPIC_REQUEST_HEADERS,
+            )
+        },
+    )
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url="http://egress") as http:
+            response = await http.post(
+                "/anthropic/v1/messages", json={}, headers={"x-api-key": "cred-researcher"}
+            )
+    return response, [line for line in logs if line["log_level"] == "error"]
+
+
+async def test_an_uncaught_exception_becomes_internal_001_without_its_text():
+    """#866 — 형식 없는 500 이 아니라 typed 본문, 프록시 거절 헤더 없음, 예외 문자열 없음."""
+    response, errors = await _call_with_registry_error(RuntimeError("secret-value"))
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["code"] == "INTERNAL_001"
+    assert body["details"] == {"cause": "RuntimeError"}
+    assert EGRESS_ERROR_CODE_HEADER not in response.headers  # 권한 거절로 읽히면 안 된다
+    assert "secret-value" not in response.text
+    assert len(errors) == 1
+    assert errors[0]["error_code"] == "INTERNAL_001"
+    assert errors[0]["path"] == "/{provider}/{path:path}"  # 받은 경로가 아니라 라우트 템플릿
+    assert "exc_info" not in errors[0]
+    assert "secret-value" not in str(errors[0])

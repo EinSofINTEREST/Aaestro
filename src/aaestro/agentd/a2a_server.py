@@ -232,8 +232,11 @@ def build_a2a_app(
     from a2a.server.routes.agent_card_routes import create_agent_card_routes
     from a2a.server.routes.fastapi_routes import add_a2a_routes_to_fastapi
     from a2a.server.routes.jsonrpc_routes import create_jsonrpc_routes
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
+    from fastapi.responses import JSONResponse
 
+    from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+    from aaestro.http_errors import QuietClientDisconnect
     from aaestro.protocols.a2a.client import A2AServer
     from aaestro.protocols.a2a.server import (
         DEFAULT_MAX_DEPTH,
@@ -301,6 +304,34 @@ def build_a2a_app(
     )
     # SDK 가 guard 앞에서 거절한 요청도 세고, 요청마다 ERROR · traceback 을 남기지 않는다 (#724)
     app.add_middleware(SdkRefusalCounter, guard=guard, path="/")
+    # 호출자가 먼저 끊은 요청이 uvicorn 의 ERROR 로 남지 않게 (#874 와 같다)
+    app.add_middleware(QuietClientDisconnect)
+
+    @app.exception_handler(Exception)
+    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
+        """SDK 밖 (카드 라우트 · 미들웨어) 에서 난 예외를 INTERNAL_001 로 — JSON-RPC 요청의
+        내부 오류는 SDK 가 먼저 -32603 으로 바꾸므로 여기 오지 않는다 (#866)."""
+        # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만, 예외 문자열도 싣지 않는다
+        log.error(
+            "unhandled exception in a2a server",
+            agent=manifest.name,
+            error_code=str(ErrorCode.INTERNAL_001),
+            cause=type(err).__name__,
+            path=getattr(request.scope.get("route"), "path", None),
+        )
+        return JSONResponse(
+            status_code=500,
+            content=AaestroError(
+                category=ErrorCategory.INTERNAL,
+                code=ErrorCode.INTERNAL_001,
+                message="unhandled error in a2a server",
+                agent=manifest.name,
+                details={"cause": type(err).__name__},
+            )
+            .payload()
+            .model_dump(mode="json"),
+        )
+
     quiet_sdk_client_errors()
     log.info("a2a server ready", agent=manifest.name, port=a2a_port())
     return app

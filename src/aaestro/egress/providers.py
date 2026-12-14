@@ -28,7 +28,7 @@ from fastapi.responses import JSONResponse, Response
 
 from aaestro.access.client import DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
-from aaestro.core.errors import AaestroError, ErrorCategory
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.decision import DECISION_PROXY_PREFIX
 from aaestro.decision.providers import jev
 from aaestro.egress.connect import (
@@ -223,6 +223,30 @@ def create_provider_app(
     app.add_middleware(QuietClientDisconnect)
     for router in routers:
         app.include_router(router)
+
+    @app.exception_handler(Exception)
+    async def _uncaught(request: Request, err: Exception) -> JSONResponse:
+        """예상 못한 예외를 INTERNAL_001 로 — 형식 없는 500 과 로그 없는 실패를 막는다 (#866)."""
+        # 호출자가 먼저 끊은 것은 QuietClientDisconnect 가 여기 오기 전에 끝낸다.
+        # 실제 경로에는 호출자 값이 들어가므로 라우트 템플릿만, 예외 문자열도 싣지 않는다
+        log.error(
+            "unhandled exception in egress provider api",
+            error_code=str(ErrorCode.INTERNAL_001),
+            cause=type(err).__name__,
+            path=getattr(request.scope.get("route"), "path", None),
+        )
+        # 프록시의 권한 거절 헤더는 싣지 않는다 — 판정이 아니라 프록시 자신의 결함이다
+        return JSONResponse(
+            status_code=500,
+            content=AaestroError(
+                category=ErrorCategory.INTERNAL,
+                code=ErrorCode.INTERNAL_001,
+                message="unhandled error in egress provider api",
+                details={"cause": type(err).__name__},
+            )
+            .payload()
+            .model_dump(mode="json"),
+        )
 
     decisions = decision_upstreams or {}
     pools = {name: KeyPool(upstream.api_keys, clock) for name, upstream in upstreams.items()}

@@ -1137,3 +1137,79 @@ def test_a_result_with_a_lone_surrogate_is_replaced_not_revived():
     revived = read_output(pb.Task(artifacts=[pb.Artifact(parts=[part])]))
     revived["a"].encode()  # 호출자 쪽에도 surrogate 가 없다
     assert "한" in revived["a"]
+
+
+async def _call_raising_route(app, err: Exception, called: str, template: str):
+    import httpx
+    from structlog.testing import capture_logs
+
+    async def boom() -> None:
+        raise err
+
+    app.add_api_route(template, boom)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    with capture_logs() as logs:
+        async with httpx.AsyncClient(transport=transport, base_url="http://agent.test") as http:
+            response = await http.get(called)
+    return response, [line for line in logs if line["log_level"] == "error"]
+
+
+async def test_an_uncaught_exception_outside_the_sdk_becomes_internal_001(injected):
+    """#866 — SDK 밖 (카드 라우트 · 미들웨어) 의 예외는 typed 500 + 라우트 템플릿 ERROR 다.
+
+    JSON-RPC 요청 안의 예외는 SDK 가 먼저 -32603 으로 답한다 (그 계약은 그대로다).
+    """
+    app = build_a2a_app(manifest("planner"), invoke)
+
+    response, errors = await _call_raising_route(
+        app, RuntimeError("secret-value"), "/boom/caller-value", "/boom/{item}"
+    )
+
+    assert response.status_code == 500
+    body = response.json()
+    assert body["code"] == ErrorCode.INTERNAL_001
+    assert body["agent"] == "planner"
+    assert body["details"] == {"cause": "RuntimeError"}
+    assert "secret-value" not in response.text
+    assert len(errors) == 1
+    assert errors[0]["path"] == "/boom/{item}"
+    assert errors[0]["agent"] == "planner"
+    assert "exc_info" not in errors[0]
+    assert "secret-value" not in str(errors[0])
+
+
+async def test_a_caller_hang_up_outside_the_sdk_is_not_an_error(injected):
+    """ASGI 로 직접 부른다 — httpx 전송은 응답 없이 끝난 앱을 실패로 보지만 uvicorn 은 아니다."""
+    from starlette.requests import ClientDisconnect
+    from structlog.testing import capture_logs
+
+    async def boom() -> None:
+        raise ClientDisconnect
+
+    app = build_a2a_app(manifest("planner"), invoke)
+    app.add_api_route("/boom", boom)
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "GET",
+        "scheme": "http",
+        "path": "/boom",
+        "raw_path": b"/boom",
+        "root_path": "",
+        "query_string": b"",
+        "headers": [(b"host", b"agent.test")],
+        "client": ("127.0.0.1", 1),
+        "server": ("agent.test", 80),
+    }
+
+    async def receive():
+        return {"type": "http.disconnect"}
+
+    async def send(_message):
+        return
+
+    with capture_logs() as logs:
+        await app(scope, receive, send)  # 앱 밖으로 올라가면 여기서 터진다
+
+    assert [line for line in logs if line["log_level"] == "error"] == []
