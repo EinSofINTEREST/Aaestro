@@ -268,6 +268,24 @@ def test_run_hands_each_node_task_its_resolved_model(workspace, monkeypatch):
     assert [f.name for f in seen[0].fallbacks] == ["claude-haiku-4-5"]
 
 
+def test_run_hands_the_configured_decision_budget_to_the_submitter(workspace, monkeypatch):
+    from aaestro.orchestrator import submit
+
+    seen = []
+    real = submit.RunSubmitter
+
+    def spy(**kwargs):
+        seen.append(kwargs["decision_timeout_s"])
+        return real(**kwargs)
+
+    monkeypatch.setattr(submit, "RunSubmitter", spy)
+    monkeypatch.setattr("aaestro.cli.main.decision_timeout_for", lambda args: 7.0)
+
+    run_cli(["--root", str(workspace), "run", with_model_layers(workspace), "--input", "{}"])
+
+    assert seen == [7.0]
+
+
 # --- config -------------------------------------------------------------------
 
 

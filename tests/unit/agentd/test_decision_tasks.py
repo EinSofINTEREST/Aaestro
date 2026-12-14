@@ -173,27 +173,23 @@ async def test_execute_decision_task_counts_the_node_band():
     assert registry.get_sample_value("aaestro_decision_bands_total", labels) == 1.0
 
 
-async def test_execute_decision_task_provider_timeout_is_uncertain_within_the_task_deadline():
-    """결정 호출 예산이 태스크 마감 (그 2배) 보다 먼저 닿아 TO_001 이 아니다 (#912)."""
-    import asyncio
+async def test_execute_decision_task_provider_timeout_is_uncertain_with_to_004():
+    """provider 의 timeout 은 TO_001 이 아니라 uncertain 이고 사유는 TO_004 다 (#912).
 
-    from aaestro.core.agent import TaskConfig
+    호출 즉시 TimeoutError 를 내는 provider 는 `asyncio.timeout` 이 만료한 것과 같은 `except
+    TimeoutError` 변환을 탄다 — 실제 타이머 없이 같은 경로를 시험한다.
+    """
 
-    class Stalled:
+    class TimingOut(FakeDecisionModel):
         async def decide(self, state, questions):
-            await asyncio.sleep(3600)
+            raise TimeoutError
 
-    client = DecisionClient(
-        provider=Stalled(),
-        agent="planner",
-        provider_kind="jev",
-        model="jev-1",
-        metrics=Metrics(),
-        timeout_s=0.01,
-    )
-    task = decision_task(config=TaskConfig(timeout_s=0.02))
+    client = client_of(TimingOut({}))
 
-    result = await executor(FakeModel([]), decision=client).execute(task)
+    with capture_logs() as logs:
+        result = await executor(FakeModel([]), decision=client).execute(decision_task())
 
     assert result.status is TaskStatus.COMPLETED
     assert result.output == UNCERTAIN
+    unavailable = [e for e in logs if e["event"].startswith("decision unavailable")]
+    assert [(e["error_code"], e["reason"]) for e in unavailable] == [("TO_004", "timeout")]

@@ -24,7 +24,7 @@ from tests.fixtures.builders import async_render
 from tests.fixtures.fake_decision import FakeDecisionModel
 from tests.fixtures.fake_model import FakeModel, FakeTools
 from tests.fixtures.fake_runtime import FakeRuntime
-from tests.fixtures.topologies import mission_dict
+from tests.fixtures.topologies import mission_dict, service_dict
 
 QUESTION = "review.draft_meets_goal"
 DOWN = AaestroError(ErrorCategory.DECISION, "DEC_004", "bad answer", retryable=False)
@@ -238,3 +238,65 @@ async def test_decision_node_declared_timeout_wins():
     next(n for n in raw["spec"]["nodes"] if n["id"] == "screen")["timeout_s"] = 3.0
 
     assert (await _timeouts(GraphTopology.model_validate(raw)))["screen"] == 3.0
+
+
+# --- 설정값이 RunSubmitter 를 지나 노드 태스크에 닿는다 (#912) ---------------------------------
+
+SCREEN_OUTPUT = {"band": "act", "value": True, "probability": 0.9}
+
+
+def screen_runtime() -> FakeRuntime:
+    return (
+        FakeRuntime()
+        .script("writer", output={"draft": "D"})
+        .script("planner", output=SCREEN_OUTPUT)
+        .script("screen", output=SCREEN_OUTPUT)
+    )
+
+
+async def test_a_submitted_mission_gives_decision_nodes_twice_the_configured_budget():
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from aaestro.orchestrator.submit import RunSubmitter
+
+    runtime = screen_runtime()
+    submitter = RunSubmitter(runtime=runtime, checkpointer=MemorySaver(), decision_timeout_s=7.0)
+
+    await submitter.submit(TOPOLOGY, {"query": "q"}, run_id="m-1")
+
+    assert {t.node_id: t.config.timeout_s for t in runtime.tasks}["screen"] == 14.0
+
+
+async def test_a_started_service_gives_decision_nodes_twice_the_configured_budget():
+    import asyncio
+
+    from langgraph.checkpoint.memory import MemorySaver
+
+    from aaestro.orchestrator.submit import RunSubmitter
+
+    topology = GraphTopology.model_validate(
+        service_dict(
+            state={"fields": {"query": {"type": "string"}, "screen": {"type": "string"}}},
+            nodes=[
+                {
+                    "id": "screen",
+                    "agent": "agents/planner@0.4.0",
+                    "decision": {"question": QUESTION, "state": {"query": "state.query"}},
+                    "output_map": {"screen": "decision.band"},
+                }
+            ],
+            edges=[{"from": "START", "to": "screen"}, {"from": "screen", "to": "END"}],
+        )
+    )
+    runtime = screen_runtime()
+    submitter = RunSubmitter(runtime=runtime, checkpointer=MemorySaver(), decision_timeout_s=7.0)
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    handle = await submitter.start_service(
+        topology, {"query": "q"}, run_id="s-1", max_iterations=1, sleep=no_sleep
+    )
+    await asyncio.wait_for(submitter.services[handle.run_id], timeout=10)
+
+    assert runtime.tasks[0].config.timeout_s == 14.0

@@ -751,7 +751,7 @@ def test_the_served_run_service_resolves_node_models_from_the_catalog(tmp_path):
 
     catalog = Catalog.under(tmp_path)
     config = SimpleNamespace(
-        decision=SimpleNamespace(timeout_s=5.0),
+        decision=SimpleNamespace(timeout_s=7.0),
         orchestrator=SimpleNamespace(
             max_concurrent_runs=1,
             max_service_runs=1,
@@ -767,6 +767,8 @@ def test_the_served_run_service_resolves_node_models_from_the_catalog(tmp_path):
     )
 
     assert runs.submitter.models == CatalogModels(catalog)
+    # 설정 decision.timeout_s 가 제출자에 닿는다 (#912)
+    assert runs.submitter.decision_timeout_s == 7.0
     assert runs.submitter.artifacts is None
 
 
