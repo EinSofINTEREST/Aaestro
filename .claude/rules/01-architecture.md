@@ -564,7 +564,9 @@ aaestro/
 │       │
 │       ├── modules/             # 모듈 시스템
 │       │   ├── skillset.py      # Skillset 스키마 + 로더
-│       │   ├── promptset.py     # Promptset 스키마 + 로더 (Jinja2)
+│       │   ├── promptset.py     # Promptset 렌더러 + 로더 (Jinja2)
+│       │   ├── promptset_schema.py  # Promptset 선언 스키마 (jinja2 없이)
+│       │   ├── promptset_source.py  # 템플릿 원문 읽기 · 구문 검사 · 게시 검증
 │       │   ├── memoryset.py     # Memoryset 스키마 (정책 선언)
 │       │   ├── decisionset.py   # Decisionset 스키마 + 로더 (질문·구간)
 │       │   ├── skillpack.py     # Skillpack 스키마 + 로더 (Agent Skills 표준 검증 — 실행 없음)

@@ -6,45 +6,25 @@
 
 from __future__ import annotations
 
-import posixpath
 from collections.abc import Iterator
-from pathlib import Path, PurePosixPath
-from typing import Any, Literal
+from pathlib import Path
+from typing import Any
 
 import structlog
-from jinja2 import StrictUndefined, TemplateAssertionError, TemplateSyntaxError, meta, nodes
-from pydantic import (
-    BaseModel,
-    ConfigDict,
-    Field,
-    ValidationError,
-    field_validator,
-    model_validator,
-)
+from jinja2 import StrictUndefined
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from aaestro.core.agent import is_delivered_value
-from aaestro.core.errors import (
-    AaestroError,
-    ErrorCategory,
-    ErrorCode,
-    printable_label,
-    repeated_positions,
-)
-from aaestro.core.manifest import SemVer
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
 from aaestro.modules.boundary import (
     DEFAULT_RENDER_LIMIT,
     FENCE_COST,
     MAX_OMISSION_MARKS,
-    MAX_TEMPLATE_BYTES,
     OMISSION_NOTICE,
     TRUNCATION_NOTICE,
     Boundary,
     GuardedEnvironment,
     OperationRefusedError,
     RenderLimitError,
-    TemplateTooComplexError,
-    UnsupportedSyntaxError,
-    check_syntax,
 )
 from aaestro.modules.budget import (
     DEFAULT_VARIABLE_LIMIT,
@@ -54,181 +34,40 @@ from aaestro.modules.budget import (
     clip,
     weigh,
 )
-from aaestro.modules.registry import ModulePath, ModuleRegistry, inside, reject_module
+from aaestro.modules.promptset_schema import (
+    DEFAULT_TEMPLATE,
+    SYSTEM_TEMPLATE,
+    ZERO_VALUES,
+    PromptsetManifest,
+    PromptsetMetadata,
+    PromptsetSpec,
+    TemplateSpec,
+    VariableSpec,
+)
+from aaestro.modules.promptset_source import (
+    _check_source,
+    _inside_root,
+    _is_file,
+    _read_capped,
+    _uncompilable,
+    _vet_template,
+)
+from aaestro.modules.registry import ModulePath, ModuleRegistry, reject_module
 
-DEFAULT_TEMPLATE = "default"
-SYSTEM_TEMPLATE = "system"
-"""운영자 지시 템플릿 이름 — 변수 없이 ``default_locale`` 로 렌더된다 (agentd 기동)."""
+__all__ = [
+    "DEFAULT_TEMPLATE",
+    "SYSTEM_TEMPLATE",
+    "ZERO_VALUES",
+    "LoadedPromptset",
+    "PromptsetLoader",
+    "PromptsetManifest",
+    "PromptsetMetadata",
+    "PromptsetSpec",
+    "TemplateSpec",
+    "VariableSpec",
+]
 
 log = structlog.get_logger(__name__)
-
-_TYPE_CHECKS: dict[str, type | tuple[type, ...]] = {
-    "string": str,
-    "integer": int,
-    "number": (int, float),
-    "boolean": bool,
-    "array": (list, tuple),
-    "object": dict,
-}
-
-ZERO_VALUES: dict[str, type] = {
-    "string": str,
-    "integer": int,
-    "number": int,
-    "boolean": bool,
-    "array": list,
-    "object": dict,
-}
-"""필수 변수의 타입별 0값 생성자 — 입력 없이도 상한에 닿는 본문을 가르는 다시 렌더에 쓴다 (#756)."""
-
-
-class VariableSpec(BaseModel):
-    """A declared template variable.
-
-    선언된 템플릿 변수 — 렌더 시 이 스키마로 검증된다.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    type: Literal["string", "integer", "number", "boolean", "array", "object"]
-    required: bool = False
-    default: Any = None
-
-    @model_validator(mode="after")
-    def _check_default_matches_type(self) -> VariableSpec:
-        """default 가 선언 타입과 맞는지 로드 시점에 확인한다.
-
-        어긋난 default 는 렌더 시점에야 실패하거나, 조용히 잘못된 값으로
-        렌더된다 — 모듈 로드에서 즉시 잡는다.
-        """
-        if self.default is not None and not self.check(self.default):
-            raise ValueError(f"default value does not match declared type '{self.type}'")
-        return self
-
-    @model_validator(mode="after")
-    def _check_required_has_no_default(self) -> VariableSpec:
-        """required 와 default 는 서로 모순된 계약이라 로드에서 거절한다.
-
-        required 는 호출자가 반드시 준다는 약속이고 default 는 안 줘도 된다는 약속이다.
-        렌더가 default 를 적용하면 required 가 뜻을 잃고, 적용하지 않으면 default 가
-        죽은 선언이 된다 — 렌더 시점의 누락 오류로 늦게 드러나기 전에 막는다.
-        """
-        # null default 는 default 없음과 같다 — 렌더가 구분하지 않고, 선언 여부로 가르면
-        # model_dump 가 내보내는 default: None 때문에 dump -> validate 왕복이 깨진다
-        if self.required and self.default is not None:
-            raise ValueError("required variable must not declare a default")
-        return self
-
-    def check(self, value: Any, *, allow_delivered: bool = False) -> bool:
-        """값이 선언된 타입에 맞는지 확인한다.
-
-        ``allow_delivered`` 는 렌더 값에만 켠다 — 선언된 default 는 원래 타입 검사를 받는다.
-        """
-        # 전달 예산의 치환 객체는 선언 타입과 무관하게 받는다 — 값이 갈아 끼워진 것이다
-        if allow_delivered and is_delivered_value(value):
-            return True
-        expected = _TYPE_CHECKS[self.type]
-        if self.type == "integer" and isinstance(value, bool):
-            return False
-        if self.type == "number" and isinstance(value, bool):
-            return False
-        return isinstance(value, expected)
-
-
-class TemplateSpec(BaseModel):
-    """A template declaration."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    file: str
-    variables: dict[str, VariableSpec] = Field(default_factory=dict)
-    output_keys: tuple[str, ...] = ()
-    """이 템플릿이 요구하는 응답 키.
-
-    **요구하는 곳과 선언하는 곳이 같아야** 드리프트가 구조적으로 불가능하다.
-    에이전트 단위로 두면 같은 에이전트가 노드마다 다른 키를 낼 수 없고,
-    에이전트가 자기 배선을 알아야 하게 된다 (02 Rule 6 위반).
-    """
-
-    @field_validator("file")
-    @classmethod
-    def _inside_module_root(cls, value: str) -> str:
-        """모듈 루트 기준 상대 경로만 — 절대 · 루트 위로 가는 경로는 루트 밖 파일을 읽는다 (#408).
-
-        이른 거절일 뿐이다 — 문자열 정규화는 링크를 모른다 (``link/..`` 를 글자로 접는다). 실제
-        경로는 읽기 직전에 다시 본다 (:func:`_inside_root`). 메시지에 값은 싣지 않는다.
-        """
-        normalized = posixpath.normpath(value)
-        if posixpath.isabs(value) or normalized == ".." or normalized.startswith("../"):
-            raise ValueError("template file must be a relative path inside the module root")
-        # 파일을 가리키지 않는 값 — 루트 자신 (``.`` · 빈 값) 이나 ``..`` 로 끝나는 경로. locale
-        # 오버라이드가 쓰는 ``Path(file).name`` 이 ``..`` 가 되면 디렉토리가 후보가 된다
-        if PurePosixPath(value).name in ("", ".."):
-            raise ValueError("template file must name a file")
-        return value
-
-    @field_validator("output_keys")
-    @classmethod
-    def _named_keys(cls, value: tuple[str, ...]) -> tuple[str, ...]:
-        """키는 state schema 필드명과 맞물리므로 식별자 모양이어야 한다."""
-        for index, key in enumerate(value):
-            if not key.isidentifier():
-                raise ValueError(f"output key at index {index} must be an identifier")
-        repeated = repeated_positions(value)
-        if repeated:
-            raise ValueError(f"output keys must be unique (repeated at index {repeated})")
-        return value
-
-
-class PromptsetSpec(BaseModel):
-    """Promptset body."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    engine: Literal["jinja2"] = "jinja2"
-    default_locale: str = "en"
-    templates: dict[str, TemplateSpec]
-
-    @field_validator("templates")
-    @classmethod
-    def _non_empty(cls, value: dict[str, TemplateSpec]) -> dict[str, TemplateSpec]:
-        """템플릿이 하나도 없는 프롬프트셋은 무의미하다."""
-        if not value:
-            raise ValueError("promptset must declare at least one template")
-        return value
-
-    @model_validator(mode="after")
-    def _system_takes_no_variables(self) -> PromptsetSpec:
-        """``system`` 은 입력 없이 렌더되므로 변수를 선언할 이유가 없다.
-
-        required 여부 · default 유무로 갈라 예외를 두면 조합마다 다시 샌다 (#445). ``system`` 이
-        없는 것은 여기서 거절하지 않는다 — 기본 실행 루프를 쓰는지는 에이전트가 안다.
-        """
-        system = self.templates.get(SYSTEM_TEMPLATE)
-        if system is not None and system.variables:
-            raise ValueError("system template must not declare variables")
-        return self
-
-
-class PromptsetMetadata(BaseModel):
-    """Promptset metadata."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    name: str
-    version: SemVer
-    description: str | None = None
-
-
-class PromptsetManifest(BaseModel):
-    """``promptset.yaml`` document."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    api_version: Literal["aaestro/v1"] = Field(alias="apiVersion")
-    kind: Literal["Promptset"]
-    metadata: PromptsetMetadata
-    spec: PromptsetSpec
 
 
 class LoadedPromptset(BaseModel):
@@ -641,166 +480,3 @@ def _check_template_files(
                 _vet_template(source, ref, name, frozenset(spec.variables), locale)
             else:
                 _check_source(source, ref, name, ErrorCode.MOD_003)
-
-
-def _inside_root(root: Path, candidate: Path) -> Path | None:
-    """``candidate`` 의 실제 경로가 버전 디렉토리의 실제 경로 안이면 그 경로, 아니면 None (#408).
-
-    OS 는 링크를 따라간 뒤 ``..`` 를 적용하므로 루트 안 링크와 ``..`` 를 엮으면 문자열 검사를
-    통과한 채 밖을 읽는다. 해석한 경로를 돌려준다 — 검사한 경로로 읽어야 한다.
-    """
-    try:
-        return inside(root, candidate)
-    except ValueError:  # NUL 이 든 경로 — resolve 가 던진다
-        return None
-
-
-def _read_capped(path: Path) -> str:
-    """템플릿을 상한 근처까지만 읽는다 (#769) — ``read_text`` 와 같은 디코딩 · 개행 변환.
-
-    글자 수 기준으로 ``MAX_TEMPLATE_BYTES + 1`` 까지만 읽으면 상한을 넘는 파일은
-    ``_check_source`` 의 바이트 검사가 그대로 거절한다.
-    상한 뒤에 있는 디코딩 오류는 bytes 거절로 나간다.
-    """
-    with path.open(encoding="utf-8") as handle:
-        return handle.read(MAX_TEMPLATE_BYTES + 1)
-
-
-def _is_file(candidate: Path) -> bool:
-    """``Path.is_file`` — 경로로 쓸 수 없는 값 (너무 긴 이름, NUL) 도 "없음" 이다.
-
-    ``is_file`` 은 ``ENAMETOOLONG`` 과 NUL 이 든 경로에서 예외를 올린다. 선언의 ``file`` 은 어떤
-    문자열이든 올 수 있으므로 그대로 두면 로더가 traceback 으로 터진다.
-    """
-    try:
-        return candidate.is_file()
-    except (OSError, ValueError):
-        return False
-
-
-def _check_source(source: str, ref: str, template: str, code: ErrorCode) -> None:
-    """경계를 우회하는 구문을 거절한다 — 템플릿 원문은 싣지 않는다.
-
-    같은 검사를 로드 (``MOD_003`` — 모듈이 잘못 게시됐다) 와 렌더 (``MOD_004``) 가 쓴다.
-    """
-    label = printable_label(template)
-    try:
-        check_syntax(source)
-    except TemplateTooComplexError as err:
-        raise AaestroError(
-            category=ErrorCategory.MODULE,
-            code=code,
-            message=f"template is too complex to compile: {label}",
-            details={"promptset": ref, "template": label, "kind": err.kind, "limit": err.limit},
-        ) from err
-    except UnsupportedSyntaxError as err:
-        raise AaestroError(
-            category=ErrorCategory.MODULE,
-            code=code,
-            message=f"template uses unsupported syntax: {label}",
-            details={"promptset": ref, "template": label, "node": err.kind, "line": err.line},
-        ) from err
-    except TemplateSyntaxError as err:
-        raise AaestroError(
-            category=ErrorCategory.MODULE,
-            code=code,
-            message=f"template syntax is invalid: {label}",
-            details={"promptset": ref, "template": label, "line": err.lineno},
-        ) from err
-    except MemoryError:
-        raise
-    except Exception as err:
-        raise _uncompilable(err, ref, template, code) from None
-
-
-def _uncompilable_reason(err: Exception, label: str) -> tuple[str, str | None]:
-    """파서 · 컴파일러가 던진 예외를 (사유, 원인 종류 이름) 으로 — 예외 문자열은 쓰지 않는다.
-
-    예외 문자열에 템플릿 조각이 실릴 수 있어 종류 이름만 싣는다.
-    """
-    if isinstance(err, TemplateAssertionError):
-        # 컴파일이 이름을 해석하다 만난 없는 필터 · test — 구문 오류가 아니다
-        return f"template uses unknown filters or tests: {label}", None
-    if isinstance(err, TemplateSyntaxError):
-        return f"template syntax is invalid: {label} (line {err.lineno})", None
-    if isinstance(err, RecursionError):
-        # 깊은 중첩 — 파서 · 컴파일러가 던진다
-        return f"template nesting is too deep: {label}", None
-    if isinstance(err, SyntaxError):
-        # 컴파일러가 만든 파이썬 코드가 언어 한도 (정적 중첩 블록 20) 를 넘는다
-        return f"template is too complex to compile: {label}", None
-    # 정수 리터럴 한도의 ValueError 등
-    return f"template could not be compiled: {label}", type(err).__name__
-
-
-def _uncompilable(err: Exception, ref: str, template: str, code: ErrorCode) -> AaestroError:
-    """파싱 · 컴파일 실패를 typed 에러로 — 로드는 MOD_003, 렌더는 MOD_004."""
-    label = printable_label(template)
-    reason, cause = _uncompilable_reason(err, label)
-    details: dict[str, Any] = {"promptset": ref, "template": label}
-    if cause is not None:
-        details["cause"] = cause
-    return AaestroError(category=ErrorCategory.MODULE, code=code, message=reason, details=details)
-
-
-MAX_REPORTED_NAMES = 10
-"""거절 사유에 싣는 이름의 상한 — 템플릿이 만든 이름이라 개수와 길이를 묶는다."""
-
-
-def _vet_template(
-    source: str, ref: str, template: str, declared: frozenset[str], locale: str | None
-) -> None:
-    """게시 검증 — 구문 검사에 더해 렌더 환경으로 컴파일하고 선언 밖의 이름을 거절한다 (#716).
-
-    ``check_syntax`` 는 파싱까지다 — 없는 필터 · 테스트와 제거된 전역 (``lipsum``) · 선언하지 않은
-    변수는 이름 해석에서 드러난다. 렌더하지 않는다 (코드 실행 없음). 값 · 원문은 싣지 않는다.
-    """
-    environment = GuardedEnvironment(
-        output_limit=DEFAULT_RENDER_LIMIT, autoescape=False, undefined=StrictUndefined
-    )
-    # 사유 · details 에 실리는 이름은 모두 정제한다 — 선언의 키는 제어 문자를 담을 수 있다
-    label = printable_label(template)
-    locale_details: dict[str, Any] = {} if locale is None else {"locale": printable_label(locale)}
-    names: list[str] = []
-    cause: str | None = None
-    try:
-        _check_source(source, ref, label, ErrorCode.MOD_003)
-        tree = environment.parse(source)
-        environment.compile(tree)
-        # 컴파일은 조건 자리의 없는 test 를 지나친다 — AST 의 이름을 환경과 직접 대조한다
-        names = [
-            node.name
-            for node in tree.find_all((nodes.Filter, nodes.Test))
-            if node.name
-            not in (environment.filters if isinstance(node, nodes.Filter) else environment.tests)
-        ]
-        if names:
-            reason = f"template uses unknown filters or tests: {label}"
-        else:
-            names = sorted(
-                meta.find_undeclared_variables(tree) - declared - set(environment.globals)
-            )
-            reason = f"template uses undeclared names: {label}"
-    except AaestroError as err:
-        # 구문 거절 — 다른 게시 거절과 같이 locale 을 싣고 원인 (파서 예외) 은 끊는다
-        raise AaestroError(
-            category=err.category,
-            code=err.code,
-            message=err.message,
-            details={**err.details, **locale_details},
-        ) from None
-    except MemoryError:
-        raise
-    except Exception as err:
-        reason, cause = _uncompilable_reason(err, label)
-    else:
-        if not names:
-            return
-    details: dict[str, Any] = {"promptset": ref, "template": label, **locale_details}
-    if cause is not None:
-        details["cause"] = cause
-    if names:
-        details["names"] = [printable_label(n) for n in sorted(set(names))[:MAX_REPORTED_NAMES]]
-    raise AaestroError(
-        category=ErrorCategory.MODULE, code=ErrorCode.MOD_003, message=reason, details=details
-    ) from None
