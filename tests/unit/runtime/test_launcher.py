@@ -1540,6 +1540,78 @@ async def test_a_new_start_of_the_same_replica_keeps_a_deferred_port_it_now_hold
     assert not agents._ports_deferred
 
 
+OTHER_DEPLOYMENT = "dep-111111111111"
+
+
+async def test_a_failed_start_after_the_table_recovers_releases_its_deferred_port():
+    """기동 실패 정리 (`not started` 분기 뒤) 도 미룬 포트를 다시 판정한다."""
+    agents, store = _flaky_names_launcher(start_error=RuntimeError("daemon hiccup"))
+    worker = manifest()
+    agents.release_if_unowned(TEST_DEPLOYMENT, worker.name, 0, 9105)
+
+    store.broken = False
+    with pytest.raises(AaestroError):
+        await agents.start(worker, replica=1, deployment=TEST_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None, "미룬 포트가 영영 남았다"
+    assert not agents._ports_deferred
+
+
+async def test_stopping_another_replica_releases_a_deferred_port_of_replica_zero():
+    """미룬 항목은 자리를 가리지 않고 다시 판정한다 — `stop(replica=1)` 도 replica 0 의 것을
+    놓는다."""
+    agents, store = _flaky_names_launcher()
+    agents.release_if_unowned(TEST_DEPLOYMENT, manifest().name, 0, 9105)
+
+    store.broken = False
+    await agents.stop(manifest().name, deployment=TEST_DEPLOYMENT, replica=1)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, manifest().name) is None
+    assert not agents._ports_deferred
+
+
+@pytest.mark.parametrize("via", ["stop", "start"])
+async def test_another_deployment_releases_a_failed_deployments_deferred_port(via):
+    """FAILED 배포는 정지 · 기동이 다시 오지 않는다 — 다른 배포의 정지 · 기동이 대신 놓는다."""
+    agents, store = _flaky_names_launcher()
+    agents.release_if_unowned(TEST_DEPLOYMENT, manifest().name, 0, 9105)
+
+    store.broken = False
+    if via == "stop":
+        await agents.stop(manifest().name, deployment=OTHER_DEPLOYMENT)
+    else:
+        await agents.start(manifest(), deployment=OTHER_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, manifest().name) is None, (
+        "끝난 배포의 미룬 포트가 영영 남았다"
+    )
+    assert (TEST_DEPLOYMENT, manifest().name, 0, 9105) not in agents._ports_deferred
+
+
+@pytest.mark.parametrize("holder", ["admitted", "orphan"])
+async def test_another_deployments_stop_keeps_a_deferred_port_of_a_slot_being_replaced(holder):
+    """교체 중인 자리 (start 가 `_admitted` 에 올림 · 옛 컨테이너를 지우는 중) 의 포트는
+    놓지 않는다."""
+    from aaestro.runtime.docker.engine import ContainerHandle
+
+    agents, store = _flaky_names_launcher()
+    worker = manifest()
+    agents.release_if_unowned(TEST_DEPLOYMENT, worker.name, 0, 9105)
+    if holder == "admitted":
+        agents._admitted[TEST_DEPLOYMENT, worker.name, 0] = worker
+    else:
+        left = ContainerHandle(agent=worker.name, container_id="left" + "0" * 20, image="x",
+                               control_port=0)  # fmt: skip
+        await agents.keep_orphan(
+            left, deployment=TEST_DEPLOYMENT, replica=0, manifest=worker, a2a_port=9105
+        )
+
+    store.broken = False
+    await agents.stop(worker.name, deployment=OTHER_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == 9105, "교체 중인 자리의 포트를 놓았다"
+
+
 async def test_a_failed_start_clears_its_starting_record_even_if_port_cleanup_raises(monkeypatch):
     """포트 정리가 넘어져도 기동 중 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다."""
     from aaestro.runtime.docker.engine import ContainerHandle
