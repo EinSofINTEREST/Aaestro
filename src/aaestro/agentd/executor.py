@@ -131,6 +131,15 @@ GATE_BLOCK_LIMIT: Final = 2
 """한 태스크에서 같은 도구가 이만큼 막히면 이후 호출은 판정 없이 막는다 (02 Decision Hooks 3)."""
 
 
+UNCERTAIN_OUTPUT: Final[Mapping[str, Any]] = {
+    "value": None,
+    "band": Band.UNCERTAIN.value,
+    "probability": None,
+    "distribution": None,
+}
+"""결정하지 못한 decision 태스크의 답 — provider unavailable · 마감 모두 (02 Decision Tasks 4)."""
+
+
 def _model_status(err: BaseException) -> str:
     """실패를 05 의 status 어휘로 분류한다.
 
@@ -633,9 +642,43 @@ class Executor:
                 status=STATUS_FAILED, duration_s=duration_s, graph=task.trace.graph
             )
 
+    def answer_undecided(self, task: TaskRequest, *, duration_s: float | None) -> TaskResult:
+        """Answer a decision task that ran out of time as uncertain, not as a failure.
+
+        마감 때문에 결정을 내지 못한 decision 태스크의 답 (#912) — ``duration_s`` 가 있으면
+        completed 로 한 번 센다 (합류한 단위는 None — 결과는 앞선 실행이 센다).
+        """
+        result = self._undecided(task)
+        if duration_s is not None:
+            self._record_task(result, task=task, duration_s=duration_s)
+        return result
+
+    def _undecided(self, task: TaskRequest) -> TaskResult:
+        """provider unavailable 과 같은 모양 · 메트릭 (reason=timeout) 의 uncertain 답."""
+        # 늦은 import — executor 의 import 그래프를 늘리지 않는다 (bootstrap 과 같다)
+        from aaestro.decision.client import REASON_TIMEOUT
+
+        assert task.decision is not None  # noqa: S101 — 호출자가 본다
+        log.warning(
+            "decision task deadline reached, answering uncertain",
+            agent=self._agent,
+            task_id=task.task_id,
+            decision_use=NODE,
+            question=task.decision.question,
+        )
+        client = self._services.decision
+        if client is not None and client.metrics is not None:
+            client.metrics.counter("aaestro_decision_unavailable_total").labels(
+                agent=client.agent, provider=client.provider_kind, reason=REASON_TIMEOUT
+            ).inc()
+        return TaskResult.completed(task, output=dict(UNCERTAIN_OUTPUT))
+
     def _unrun_timeout(self, task: TaskRequest, started: float) -> TaskResult:
         """칸을 되잡다 · 대기 뒤 마감이 지났다 — 실행되지 않은 이 단위의 TO_001 을 한 번 센다."""
-        self.record_failed(task, duration_s=asyncio.get_running_loop().time() - started)
+        duration_s = asyncio.get_running_loop().time() - started
+        if task.decision is not None:
+            return self.answer_undecided(task, duration_s=duration_s)
+        self.record_failed(task, duration_s=duration_s)
         return TaskResult.failed(task, self._timeout_error(task))
 
     def _refuse_rerun(self, task: TaskRequest, started: float) -> TaskResult:
@@ -672,7 +715,11 @@ class Executor:
                         async with asyncio.timeout_at(deadline):
                             result = await asyncio.shield(running)
                     except TimeoutError:
-                        result = TaskResult.failed(task, self._timeout_error(task))
+                        result = (
+                            self._undecided(task)
+                            if task.decision is not None
+                            else TaskResult.failed(task, self._timeout_error(task))
+                        )
                     except asyncio.CancelledError:
                         current = asyncio.current_task()
                         if current is not None and current.cancelling():
@@ -720,6 +767,8 @@ class Executor:
                 result = TaskResult.failed(
                     task, self._unexpected_failure(task, err), usage=tally.usage
                 )
+            elif task.decision is not None:
+                result = self._undecided(task)
             else:
                 if watch.cut:
                     # 모델이 태스크 마감까지 답하지 않았다 — health 가 그것을 봐야 한다
@@ -1347,8 +1396,10 @@ class Executor:
             details={"cause": type(err).__name__},
         )
 
-    def _timeout_event(self, task: TaskRequest, tally: _UsageTally) -> ErrorEvent:
-        """태스크 상한 초과를 종료 이벤트로 만든다."""
+    def _timeout_event(self, task: TaskRequest, tally: _UsageTally) -> TaskEvent:
+        """태스크 상한 초과를 종료 이벤트로 만든다 — decision 태스크는 uncertain 의 done."""
+        if task.decision is not None:
+            return _terminal_event(self._undecided(task))
         return ErrorEvent(
             task_id=task.task_id,
             error=AaestroError(
@@ -1430,15 +1481,7 @@ class Executor:
             "decision_use": NODE,
             "question": question,
         }
-        unavailable = DoneEvent(
-            task_id=task.task_id,
-            output={
-                "value": None,
-                "band": Band.UNCERTAIN.value,
-                "probability": None,
-                "distribution": None,
-            },
-        )
+        unavailable = DoneEvent(task_id=task.task_id, output=dict(UNCERTAIN_OUTPUT))
         if uses is None:
             log.warning("decision node has no decision model, answering uncertain", **fields)
             return unavailable

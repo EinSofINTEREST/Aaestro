@@ -774,7 +774,11 @@ async def decide(self, task: TaskRequest) -> TaskResult:
    조건 안에서 결정 모델을 부르지 않는다 (재개 시 재판정 금지, 01 Decision Models 3)
 4. **unavailable 은 실패가 아니라 uncertain 이다**: provider 가 닿지 않으면 `band: uncertain`,
    `value: null` 로 답하고 WARN 을 남긴다 — 그래프의 기본 edge 가 원래 경로(LLM 노드)로 보낸다.
-   그래서 decision 노드에는 조건 없는 기본 edge 가 하나 있어야 한다 (04 검증)
+   그래서 decision 노드에는 조건 없는 기본 edge 가 하나 있어야 한다 (04 검증).
+   태스크 자신의 마감 (`config.timeout_s`) 이 결정 전에 지나도 같다 — 칸 대기 · 같은 키 실행의 합류 대기 ·
+   결정 호출 도중 어디서든 agentd 는 `TO_001` 대신 같은 `uncertain` 출력의 `completed` 로 답하고 WARN
+   (`agent`, `task_id`, `decision_use`, `question`) 과 `aaestro_decision_unavailable_total{reason="timeout"}` 을
+   남긴다 (`/invoke` · `/stream` 같음, #912). 취소 (`canceled`) · drain 거절 (`RT_005`) · 검증 거절은 그대로다
 5. **decide 분기가 없는 실행기**: 커스텀 entrypoint · echo 실행기는 decision 태스크를 받지 못한다 — agentd 서버가
    실행기에 넘기지 않고 `completed` + `band: uncertain` (`value` · `probability` · `distribution` null, 4 와 같은
    모양) 으로 답하고 WARN (`agent`, `task_id`) 을 남긴다. 배포 검증은 정적으로 아는 커스텀 entrypoint 만
