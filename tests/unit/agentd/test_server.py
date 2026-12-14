@@ -2443,8 +2443,12 @@ async def test_the_runtime_hands_the_executor_the_unit_start_before_the_slot_wai
     assert before <= unit_started <= released < executed
 
 
-async def test_a_caller_that_hangs_up_mid_body_does_not_reach_the_server():
-    """#874 — 본문을 읽다 끊긴 요청은 앱 밖 (uvicorn 의 ERROR · traceback) 으로 올라가지 않는다."""
+async def test_a_body_cut_off_by_the_caller_ends_in_the_body_cap_layers_400():
+    """#874 — 본문 중 끊김은 본문 상한 층 (read_capped) 이 400 으로 끝내 서버까지 안 올라간다.
+
+    QuietClientDisconnect 의 테스트가 아니다 — 그 층을 빼도 통과한다. 층을 지키는 것은 스트림 도중
+    끊김 테스트들이다.
+    """
     app = create_app(AgentRuntime(agent="researcher", executor=FakeExecutor()), token=TOKEN)
     scope = {
         "type": "http",

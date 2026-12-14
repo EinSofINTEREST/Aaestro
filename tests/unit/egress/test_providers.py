@@ -8,6 +8,7 @@ import json
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind
 from aaestro.egress.connect import EgressMode
@@ -894,9 +895,8 @@ async def test_a_broken_stream_still_closes_the_upstream_response(path):
     assert stream.closed, "upstream 응답이 닫히지 않았다"
 
 
-async def _gone_call(app, *, body_first: bool) -> list[dict]:
+async def _gone_call(app, *, body_first: bool) -> None:
     """호출자가 끊은 요청을 ASGI 로 — ``body_first`` 면 본문을 받은 뒤 응답 시작에서 끊긴다."""
-    sent: list[dict] = []
     scope = {
         "type": "http",
         "asgi": {"version": "3.0", "spec_version": "2.4"},
@@ -926,20 +926,21 @@ async def _gone_call(app, *, body_first: bool) -> list[dict]:
         return {"type": "http.disconnect"}
 
     async def send(message):
-        sent.append(message)
         if body_first and message["type"] == "http.response.start":
             raise OSError("client went away")
 
     await asyncio.wait_for(app(scope, receive, send), timeout=5)
-    return sent
 
 
 @pytest.mark.parametrize("body_first", [False, True], ids=["mid-body", "mid-stream"])
 async def test_a_caller_that_hangs_up_does_not_reach_the_server(body_first):
-    """#874 — 끊김은 앱 밖 (uvicorn 의 ERROR · traceback) 으로 올라가지 않는다."""
+    """#874 — 끊김은 앱 밖으로 올라가지 않고 (ERROR 없음), upstream 응답은 새지 않는다."""
+    stream = TrackedStream()
     registry = Registry()
     registry.allowed.add("anthropic")
-    upstream = httpx.AsyncClient(transport=httpx.MockTransport(Provider().handle))
+    upstream = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, stream=stream))
+    )
     app = create_provider_app(
         registry,
         {
@@ -954,4 +955,9 @@ async def test_a_caller_that_hangs_up_does_not_reach_the_server(body_first):
         http=upstream,
     )
 
-    await _gone_call(app, body_first=body_first)  # 앱 밖으로 올라가면 여기서 터진다
+    with capture_logs() as logs:
+        await _gone_call(app, body_first=body_first)  # 앱 밖으로 올라가면 여기서 터진다
+
+    assert [e for e in logs if e["log_level"] == "error"] == []
+    if body_first:  # 본문 중 끊김은 upstream 을 열기 전에 끝난다
+        assert stream.closed, "upstream 응답이 닫히지 않았다"
