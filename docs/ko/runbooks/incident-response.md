@@ -137,8 +137,9 @@ decisionset 질문이 절반 넘게 `uncertain` 으로 답해, 결정 모델이 
 
 1. `aaestro_decision_bands_total` 을 질문별로 본다 — 한 질문인가, 전부인가? 한 질문이면 문구나
    구간의 문제이고, 전부면 provider 나 locale 의 문제다.
-2. 그 decisionset 버전의 calibration 을 다시 돌려(06 Calibration — 모듈의 `calibration/` 라벨
-   세트) 보고서를 선언된 `act_at` / `reject_at` 과 비교한다.
+2. 그 decisionset 버전의 calibration 을 다시 돌려(CLI `decision calibrate <ref> --live ...` —
+   06 Calibration, 모듈의 `calibration/` 라벨 세트. `--live` 는 provider 를 부르며 비용이 든다)
+   `calibration/report.json` 을 선언된 `act_at` / `reject_at` 과 비교한다.
 3. 구간을 고친 새 버전(patch) 또는 문구를 고친 새 버전(minor)을 게시한다. 그동안 시스템은
    그대로 돈다 — `uncertain` 은 언제나 원래 경로로 간다.
 
