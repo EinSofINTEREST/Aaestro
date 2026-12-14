@@ -36,7 +36,7 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import structlog
 from pydantic import ValidationError
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
 from aaestro.core.manifest import AgentManifest
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
@@ -980,13 +980,15 @@ def _check_root_links(root: Path, module_type: str) -> None:
     try:
         check_links(root, scope="module")
     except SkillViolation as violation:
+        # safe_label 은 범주 C* 만 바꾼다 — 줄 구분자 (U+2028 등) 가 남아 한 번 더 거른다
+        problem = printable_label(violation.problem)
         raise AaestroError(
             category=ErrorCategory.MODULE,
             code=ErrorCode.MOD_003,
-            message=f"invalid module file in build context: {violation.problem}",
+            message=f"invalid module file in build context: {problem}",
             details={
                 "module_type": module_type,
-                "errors": [{"field": violation.field, "problem": violation.problem}],
+                "errors": [{"field": printable_label(violation.field), "problem": problem}],
             },
         ) from None
     except OSError:

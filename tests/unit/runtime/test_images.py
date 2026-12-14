@@ -2022,6 +2022,23 @@ def test_the_copy_error_carries_no_link_target(builder, workspace, tmp_path_fact
     assert not (context / "modules" / "promptsets").exists(), "복사가 시작되기 전에 거절한다"
 
 
+def test_the_copy_error_prints_no_line_separator_from_a_link_name(
+    builder, workspace, tmp_path_factory
+):
+    outside = tmp_path_factory.mktemp("outside")
+    version = workspace / "modules" / "skillsets" / "pack" / "0.1.0"
+    version.mkdir(parents=True)
+    (version / "le\u2028ak.txt").symlink_to(outside)
+    context = workspace / "ctx"
+    context.mkdir()
+
+    with pytest.raises(AaestroError) as exc_info:
+        builder._copy_modules(context)
+
+    err = exc_info.value
+    assert "\u2028" not in f"{err.message} {err.details}"
+
+
 def test_a_relative_link_inside_the_root_is_still_copied(builder, workspace):
     version = workspace / "modules" / "decisionsets" / "pack" / "0.1.0"
     version.mkdir(parents=True)
