@@ -781,6 +781,14 @@ class ImageBuilder:
                     # 일시 장애일 수 있다 — 정지 시각 전까지는 다음 주기에 다시 미룬다
                     bound.warning("agent image build lease renewal failed", error_code=err.code)
                     continue
+                except Exception as err:  # noqa: BLE001 — 태스크 예외로만 남지 않게 로그로 드러낸다
+                    # 예상 밖 오류는 되살릴 수 없다 — 점유를 놓으러 간다 (임대는 만료로도 풀린다)
+                    bound.error(
+                        "agent image build lease renewal failed unexpectedly",
+                        error_code=ErrorCode.INTERNAL_001,
+                        exc_info=err,
+                    )
+                    break
                 if not renewed:
                     bound.error("agent image build lease lost")
                     return
@@ -790,6 +798,12 @@ class ImageBuilder:
             except AaestroError as err:
                 # 놓지 못해도 임대가 끝나면 다른 쪽이 가져간다 — 그때까지 같은 버전은 RT_011 이다
                 bound.warning("agent image build lease release failed", error_code=err.code)
+            except Exception as err:  # noqa: BLE001 — 태스크 예외로만 남지 않게 로그로 드러낸다
+                bound.error(
+                    "agent image build lease release failed unexpectedly",
+                    error_code=ErrorCode.INTERNAL_001,
+                    exc_info=err,
+                )
         finally:
             # 취소로 끊겼어도 도는 호출은 끝까지 돌고 그 뒤 스레드가 정리된다
             lease_thread.shutdown(wait=False)

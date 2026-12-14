@@ -1703,6 +1703,76 @@ async def test_a_release_failure_is_logged_and_the_lease_left_to_expire(gated, m
     assert store._leases[_KEY][1] > 0, "놓지 못한 임대는 만료를 기다린다"  # noqa: SLF001
 
 
+class _ExplodingLeaseStore(InMemoryBuildStore):
+    """renew / release 가 AaestroError 가 아닌 예외를 던지는 저장소."""
+
+    def __init__(self, *, renew_fails: bool) -> None:
+        super().__init__()
+        self.renew_fails = renew_fails
+        self.released = 0
+
+    def renew(self, agent: str, version: str, owner: str, lease_until: float) -> bool:
+        if self.renew_fails and lease_until > 0:
+            raise RuntimeError("renew exploded")
+        return super().renew(agent, version, owner, lease_until)
+
+    def release(self, agent: str, version: str, owner: str) -> None:
+        self.released += 1
+        if not self.renew_fails:
+            raise RuntimeError("release exploded")
+        super().release(agent, version, owner)
+
+
+async def test_an_unexpected_renew_error_is_logged_and_the_lease_released(gated, monkeypatch):
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    now = [0.0]
+
+    async def tick(seconds: float) -> None:
+        now[0] += max(seconds, 0.0)
+        await asyncio.sleep(0)
+
+    gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
+    gated.builds = store = _ExplodingLeaseStore(renew_fails=True)
+    with structlog.testing.capture_logs() as logs:
+        await gated.start("custom")
+        holder = gated.holders[_KEY]
+        done, _ = await asyncio.wait({holder}, timeout=5)
+
+    assert done
+    assert holder.exception() is None
+    errors = [
+        e for e in logs if e["event"] == "agent image build lease renewal failed unexpectedly"
+    ]
+    assert [(e["agent"], e["image"], e["error_code"]) for e in errors] == [
+        ("custom", "aaestro/agent-custom:0.1.0", ErrorCode.INTERNAL_001)
+    ]
+    assert store.released == 1, "예상 밖 오류에도 점유를 놓는다"
+    gated.client.release.set()
+    await gated.running[_KEY]
+    assert gated.record_of(*_KEY).status == BuildStatus.BUILT
+
+
+async def test_an_unexpected_release_error_is_logged_and_hides_no_result(gated, monkeypatch):
+    monkeypatch.setattr(images, "log", structlog.get_logger("test"))
+    gated.builds = _ExplodingLeaseStore(renew_fails=False)
+    gated.client.release.set()
+    with structlog.testing.capture_logs() as logs:
+        await gated.start("custom")
+        holder = gated.holders[_KEY]
+        await gated.running[_KEY]
+        assert gated.record_of(*_KEY).status == BuildStatus.BUILT
+        done, _ = await asyncio.wait({holder}, timeout=5)
+        assert done
+
+    assert holder.exception() is None
+    errors = [
+        e for e in logs if e["event"] == "agent image build lease release failed unexpectedly"
+    ]
+    assert [(e["agent"], e["image"], e["error_code"]) for e in errors] == [
+        ("custom", "aaestro/agent-custom:0.1.0", ErrorCode.INTERNAL_001)
+    ]
+
+
 async def test_the_holder_renews_while_baking_fills_the_default_executor(gated):
     """굽기가 기본 실행기를 다 차지해도 임대는 미뤄진다 — 갱신이 그 뒤에 줄 서면 만료된다 (#850)."""
     loop = asyncio.get_running_loop()
