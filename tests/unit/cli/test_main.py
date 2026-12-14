@@ -535,6 +535,15 @@ def test_run_refuses_a_direct_run_id_as_a_usage_error():
     assert build_parser().parse_args(["run", "g.yaml", "--run-id", "run-1"]).run_id == "run-1"
 
 
+@pytest.mark.parametrize("raw", ["{bad SECRET", "[1]", '{"a": NaN}', '{"a": "\\ud800"}'])
+def test_run_refuses_a_broken_input_as_a_usage_error_without_the_value(raw, capsys):
+    with pytest.raises(SystemExit) as exc_info:
+        build_parser().parse_args(["run", "g.yaml", "--input", raw])
+
+    assert exc_info.value.code == EXIT_USAGE
+    assert "SECRET" not in capsys.readouterr().err
+
+
 def test_run_parses_agent_addresses():
     args = build_parser().parse_args(
         ["run", "g.yaml", "--agent", "planner=http://a:8080", "--agent", "writer=http://b:8080"]
