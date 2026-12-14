@@ -408,6 +408,10 @@ modules/          # 모듈 루트
 src/              # 재료
 ```
 
+모듈 루트 복사는 레지스트리와 같은 containment 검사를 지난다. `modules/<종류>/` 아래의 링크가 절대 경로이거나
+그 루트를 벗어나거나 대상이 없거나 순환하거나 특수 파일을 가리키면, 아무것도 복사하기 전에 Docker 를 부르지 않고
+`MOD_003` 으로 굽기가 실패한다 (#994).
+
 스켈레톤은 이 셋을 `/app` 에 복사하고 `/app/src` 를 `PYTHONPATH` 에 올린다. 그래서
 매니페스트의 `spec.entrypoint: agent:MyAgent` 는 `src/agent.py` 로 해석된다. 직접 쓴
 `Dockerfile` 은 다음을 지켜야 한다:

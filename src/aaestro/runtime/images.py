@@ -41,6 +41,7 @@ from aaestro.core.manifest import AgentManifest
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
+from aaestro.modules.skilltree import SkillViolation, check_links
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable, Iterator, Sequence
@@ -959,12 +960,43 @@ class ImageBuilder:
 
     def _copy_modules(self, context: Path) -> None:
         """모듈 루트를 컨텍스트로 — 없는 루트는 만들지 않는다."""
+        roots = [
+            (module_type, root)
+            for module_type in MODULE_TYPES
+            if (root := self.catalog.roots.for_type(module_type)).is_dir()
+        ]
+        # 복사는 링크를 따라가므로 루트 밖 링크는 호스트 파일을 이미지에 싣는다 (#994).
+        # 복사 단위인 종류 루트를 containment 루트로 삼아 복사하기 전에 전부 검사한다
+        for module_type, root in roots:
+            _check_root_links(root, module_type)
         modules = context / MODULES_NAME
         modules.mkdir(exist_ok=True)
-        for module_type in MODULE_TYPES:
-            root = self.catalog.roots.for_type(module_type)
-            if root.is_dir():
-                shutil.copytree(root, modules / module_type, dirs_exist_ok=True)
+        for module_type, root in roots:
+            shutil.copytree(root, modules / module_type, dirs_exist_ok=True)
+
+
+def _check_root_links(root: Path, module_type: str) -> None:
+    """종류 루트의 링크가 루트 밖에 닿으면 ``MOD_003`` — 레지스트리 Containment 와 같은 규칙."""
+    try:
+        check_links(root, scope="module")
+    except SkillViolation as violation:
+        raise AaestroError(
+            category=ErrorCategory.MODULE,
+            code=ErrorCode.MOD_003,
+            message=f"invalid module file in build context: {violation.problem}",
+            details={
+                "module_type": module_type,
+                "errors": [{"field": violation.field, "problem": violation.problem}],
+            },
+        ) from None
+    except OSError:
+        # OSError 문자열은 경로를 싣는다 — 모듈 안의 파일 이름은 신뢰하지 않는 입력이다
+        raise AaestroError(
+            category=ErrorCategory.MODULE,
+            code=ErrorCode.MOD_003,
+            message=f"module directory cannot be read: {module_type}",
+            details={"module_type": module_type},
+        ) from None
 
 
 class _ContextHandoff:

@@ -1952,3 +1952,90 @@ async def test_two_starts_waiting_on_the_previous_build_claim_once(gated):
     gated.client.release.set()
     assert (await asyncio.wait_for(gated.running[_KEY], timeout=5)).status == BuildStatus.BUILT
     await _settled(gated)
+
+
+# --- 빌드 컨텍스트의 링크 containment (#994) ----------------------------------------------
+
+LINK_KINDS = ("skillsets", "promptsets", "memorysets", "decisionsets")
+SECRET = "host-secret-content"
+
+
+def _escaping_link(kind: str, root: Path, shape: str, outside: Path) -> Path:
+    """``shape`` 모양의 루트 밖 링크를 종류 루트 안에 만든다 — 대상은 전부 tmp 안이다."""
+    link = root / kind / "pack" / "0.1.0" / "leak.txt"
+    link.parent.mkdir(parents=True, exist_ok=True)
+    target = outside / "secret.txt"
+    target.write_text(SECRET, encoding="utf-8")
+    if shape == "absolute":
+        link.symlink_to(target)
+    elif shape == "relative_out":
+        link.symlink_to(os.path.relpath(target, link.parent))
+    elif shape == "dangling":
+        link.symlink_to("nowhere.txt")
+    elif shape == "loop":
+        link.symlink_to("leak.txt")
+    elif shape == "kind_root":  # 종류 루트 바로 아래의 링크도 잡혀야 한다
+        link = root / kind / "leak.txt"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        link.symlink_to(target)
+    return link
+
+
+@pytest.mark.parametrize("kind", LINK_KINDS)
+@pytest.mark.parametrize("shape", ["absolute", "relative_out", "dangling", "loop", "kind_root"])
+async def test_a_link_leaving_a_module_root_fails_the_build_before_docker(
+    builder, workspace, docker, tmp_path_factory, kind, shape
+):
+    outside = tmp_path_factory.mktemp("outside")
+    link = _escaping_link(kind, workspace / "modules", shape, outside)
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert docker.contexts == [], "Docker 는 불리지 않는다"
+    assert builder.record_of("custom", "0.1.0").status == BuildStatus.FAILED
+    assert "MOD_003" in record.error
+    assert str(outside) not in record.error and SECRET not in record.error
+    # 링크를 치우면 점유가 풀려 있어 같은 버전을 다시 굽는다 (RT_011 이 아니다)
+    link.unlink()
+    again = await builder.build("custom")
+    assert again.status == BuildStatus.BUILT
+    assert all(SECRET not in content for content in docker.contexts[0].values())
+
+
+def test_the_copy_error_carries_no_link_target(builder, workspace, tmp_path_factory):
+    outside = tmp_path_factory.mktemp("outside")
+    _escaping_link("skillsets", workspace / "modules", "absolute", outside)
+    context = workspace / "ctx"
+    context.mkdir()
+
+    with pytest.raises(AaestroError) as exc_info:
+        builder._copy_modules(context)
+
+    err = exc_info.value
+    assert (err.category, err.code, err.retryable) == (
+        ErrorCategory.MODULE,
+        ErrorCode.MOD_003,
+        False,
+    )
+    assert str(outside) not in f"{err.message} {err.details} {err.__cause__!r}"
+    assert not (context / "modules" / "promptsets").exists(), "복사가 시작되기 전에 거절한다"
+
+
+def test_a_relative_link_inside_the_root_is_still_copied(builder, workspace):
+    version = workspace / "modules" / "decisionsets" / "pack" / "0.1.0"
+    version.mkdir(parents=True)
+    (version / "real.txt").write_text("inside", encoding="utf-8")
+    (version / "alias.txt").symlink_to("real.txt")
+    (workspace / "modules" / "decisionsets" / "pack" / "0.2.0").mkdir()
+    (workspace / "modules" / "decisionsets" / "pack" / "0.2.0" / "other.txt").symlink_to(
+        "../0.1.0/real.txt"
+    )
+    context = workspace / "ctx"
+    context.mkdir()
+
+    builder._copy_modules(context)
+
+    copied = context / "modules" / "decisionsets" / "pack"
+    assert (copied / "0.1.0" / "alias.txt").read_text(encoding="utf-8") == "inside"
+    assert (copied / "0.2.0" / "other.txt").read_text(encoding="utf-8") == "inside"
