@@ -299,10 +299,16 @@ async def test_circuit_opens_after_repeated_peer_failures():
         with pytest.raises(AaestroError):
             await client.call("planner", make_task())
 
-    with pytest.raises(AaestroError) as exc_info:
+    from structlog.testing import capture_logs
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as exc_info:
         await client.call("planner", make_task())
 
     assert exc_info.value.details.get("reason") == "circuit open"
+    (failed,) = [entry for entry in logs if entry["event"] == "a2a call failed"]
+    assert failed["error_code"] == "A2A_002"
+    assert failed["reason"] == "circuit open"
+    assert failed["a2a_callee"] == "planner"
 
 
 def test_peers_reports_declared_callees():
