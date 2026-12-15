@@ -144,6 +144,12 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         "aaestro_runs_total", "counter", ("graph", "mode", "status"), "Graph runs by status"
     ),
     MetricSpec(
+        "aaestro_approval_decisions_total",
+        "counter",
+        ("graph", "verdict"),
+        "Approval gate decisions by verdict",
+    ),
+    MetricSpec(
         "aaestro_node_duration_seconds", "histogram", ("graph", "node_id"), "Node execution time"
     ),
     MetricSpec(

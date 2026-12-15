@@ -316,7 +316,10 @@ class GraphBuilder:
         graph: StateGraph[Any, Any, Any, Any] = StateGraph(build_channel_schema(self._schema))
 
         for node in self._topology.spec.nodes:
-            graph.add_node(node.id, self._compacting_on_reentry(node, self._node_runner(node)))
+            graph.add_node(
+                node.id,
+                self._gated(node, self._compacting_on_reentry(node, self._node_runner(node))),
+            )
 
         self._wire_edges(graph)
         return graph.compile(checkpointer=checkpointer)
@@ -475,6 +478,41 @@ class GraphBuilder:
                 telemetry.node_finished(node_id=node.id, duration_s=time.perf_counter() - started)
 
         return timed
+
+    def _gated(self, node: NodeSpec, inner: Any) -> Any:
+        """승인 게이트 — ``approval`` 노드 앞에서 사람의 결정을 기다린다 (#362). 아니면 그대로.
+
+        LangGraph ``interrupt`` 로 멈추고, 재개 (``Command(resume=...)``) 하면 노드 함수가 처음부터
+        다시 돌아 답을 받는다 — 앞 노드는 다시 돌지 않는다. 게이트 id 는 구동기가 만든다.
+        """
+        if node.approval is None:
+            return inner
+
+        from langgraph.types import interrupt
+
+        from aaestro.memory.recall import estimate_tokens
+
+        async def gated(state: dict[str, Any]) -> dict[str, Any]:
+            # 값은 싣지 않는다 — 필드마다 추정 토큰 수만 (예약 채널 제외)
+            summary = {
+                key: estimate_tokens(value)
+                for key, value in state.items()
+                if not key.startswith("_")
+            }
+            answer = interrupt(
+                {
+                    "node_id": node.id,
+                    "kind": "before",
+                    "iteration": (state.get(_ITERATION_KEY) or {}).get(node.id, 0),
+                    "summary": summary,
+                }
+            )
+            patch = dict((answer or {}).get("patch") or {})
+            out: dict[str, Any] = await inner({**state, **patch})
+            # patch 도 state 에 남겨야 다음 노드가 고친 값을 읽는다 — 노드 출력이 이긴다
+            return {**patch, **(out or {})}
+
+        return gated
 
     def _compacting_on_reentry(self, node: NodeSpec, runner: Any) -> Any:
         """순환 edge 로 다시 들어오는 노드의 러너 앞에 압축을 세운다 — 그런 노드가 아니면 그대로.

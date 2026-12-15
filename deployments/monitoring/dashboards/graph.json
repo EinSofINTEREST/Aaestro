@@ -7,6 +7,8 @@
      "targets": [{"expr": "histogram_quantile(0.95, sum by (le, node_id) (rate(aaestro_node_duration_seconds_bucket[5m])))"}]},
     {"title": "Runs by status", "type": "timeseries",
      "targets": [{"expr": "sum by (graph, status) (increase(aaestro_runs_total[1h]))"}]},
+    {"title": "Approval decisions by verdict", "type": "timeseries",
+     "targets": [{"expr": "sum by (graph, verdict) (increase(aaestro_approval_decisions_total[1h]))"}]},
     {"title": "Active runs by mode", "type": "timeseries",
      "targets": [{"expr": "sum by (mode) (aaestro_runs_active)"}]},
     {"title": "Service iterations", "type": "timeseries",
