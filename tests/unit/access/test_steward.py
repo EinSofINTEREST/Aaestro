@@ -289,3 +289,15 @@ def test_the_agent_does_not_start_without_its_identity(monkeypatch):
         PermissionAgent()
 
     assert exc_info.value.code == ErrorCode.CFG_001
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("nan")])
+def test_expansion_request_rejects_non_finite_ttl(value):
+    from pydantic import ValidationError
+
+    from aaestro.access.steward import ExpansionRequest
+
+    with pytest.raises(ValidationError):
+        ExpansionRequest.model_validate(
+            {"kind": "egress", "target": "api.search.example.com", "ttl_s": value, "reason": "x"}
+        )

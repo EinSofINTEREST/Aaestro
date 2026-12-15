@@ -12,6 +12,7 @@ from aaestro.core.agent import (
     HealthState,
     HealthStatus,
     ModelUsage,
+    TaskConfig,
     TaskResult,
     TaskStatus,
     TraceContext,
@@ -180,3 +181,10 @@ def test_delivery_budget_malformed_is_rejected(bad):
 )
 def test_is_delivered_value_matches_exact_key_sets_only(value, expected):
     assert is_delivered_value(value) is expected
+
+
+@pytest.mark.parametrize("field", ["timeout_s", "tool_timeout_s"])
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_task_config_rejects_non_finite_timeouts(field, value):
+    with pytest.raises(ValidationError):
+        TaskConfig(**{field: value})

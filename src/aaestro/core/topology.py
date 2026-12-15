@@ -117,7 +117,7 @@ class NodeSpec(BaseModel):
     input_map: dict[str, Any] = Field(default_factory=dict)
     output_map: dict[str, str] = Field(default_factory=dict)
     retry: int = 0
-    timeout_s: float | None = None
+    timeout_s: float | None = Field(default=None, allow_inf_nan=False)
     model: ModelOverride | None = None
     """이 노드에서만 에이전트 manifest 의 ``spec.model`` 을 덮는 부분 선언."""
     decision: NodeDecision | None = None
@@ -247,9 +247,9 @@ class IdlePolicy(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    min_delay_s: float = DEFAULT_IDLE_MIN_DELAY_S
-    max_delay_s: float = DEFAULT_IDLE_MAX_DELAY_S
-    multiplier: float = 2.0
+    min_delay_s: float = Field(default=DEFAULT_IDLE_MIN_DELAY_S, allow_inf_nan=False)
+    max_delay_s: float = Field(default=DEFAULT_IDLE_MAX_DELAY_S, allow_inf_nan=False)
+    multiplier: float = Field(default=2.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _check_bounds(self) -> IdlePolicy:

@@ -251,9 +251,9 @@ class TaskConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True)
 
-    timeout_s: float = DEFAULT_TASK_TIMEOUT_S
+    timeout_s: float = Field(default=DEFAULT_TASK_TIMEOUT_S, allow_inf_nan=False)
     max_turns: int = DEFAULT_MAX_TURNS
-    tool_timeout_s: float = DEFAULT_TOOL_TIMEOUT_S
+    tool_timeout_s: float = Field(default=DEFAULT_TOOL_TIMEOUT_S, allow_inf_nan=False)
     locale: str | None = None
     model: ModelConfig | None = None
     """그래프가 해석한 이 태스크의 모델.

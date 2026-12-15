@@ -1160,3 +1160,17 @@ def test_distinct_agent_group_and_scope_names_are_accepted():
     manifest = make_manifest(metadata={"name": "worker", "group": "research"})
 
     assert (manifest.name, manifest.metadata.group) == ("worker", "research")
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize(
+    "extra",
+    [
+        lambda v: {"retry": {"network": {"start_s": v, "attempts": 1}}},
+        lambda v: {"retry": {"network": {"start_s": 1, "attempts": 1, "max_s": v}}},
+        lambda v: {"circuit": {"max_failures": 1, "reset_s": v}},
+    ],
+)
+def test_non_finite_resilience_times_are_rejected(extra, value):
+    with pytest.raises(ValidationError):
+        ModelConfig.model_validate({**PRIMARY, **extra(value)})

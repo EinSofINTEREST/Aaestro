@@ -140,3 +140,16 @@ def test_recall_k_above_the_search_limit_is_mod_003(tmp_path):
         tmp_path / "ok", f"  scope: run\n{INDEX}  recall:\n    k: {MAX_SEARCH_K}\n"
     )
     assert ok.load("memorysets/custom@0.1.0").manifest.spec.recall.k == MAX_SEARCH_K
+
+
+@pytest.mark.parametrize("field", ["vector_weight", "lexical_weight"])
+@pytest.mark.parametrize("value", [".inf", "-.inf", ".nan"])
+def test_non_finite_hybrid_weight_is_rejected(tmp_path, field, value):
+    loader = _write_memoryset(
+        tmp_path, "  scope: run\n" + INDEX + f"    hybrid:\n      {field}: {value}\n"
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        loader.load("memorysets/custom@0.1.0")
+
+    assert exc_info.value.code == "MOD_003"
