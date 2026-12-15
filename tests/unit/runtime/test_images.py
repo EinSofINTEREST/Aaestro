@@ -2186,3 +2186,45 @@ def test_module_types_match_the_deployment_mounts():
     from aaestro.runtime import deployments, images
 
     assert images.MODULE_TYPES == deployments.MODULE_TYPES
+
+
+async def test_a_hard_linked_skillpack_file_fails_the_build_before_docker(
+    builder, workspace, docker, tmp_path_factory
+):
+    """copytree 는 하드링크를 새 파일로 복사한다 — 루트 밖 호스트 파일이 이미지에 실린다."""
+    outside = tmp_path_factory.mktemp("outside")
+    secret = outside / "secret.txt"
+    secret.write_text(SECRET, encoding="utf-8")
+    pack = workspace / "modules" / "skillpacks" / "pack" / "0.1.0"
+    pack.mkdir(parents=True)
+    os.link(secret, pack / "leak-name.txt")
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert docker.contexts == []
+    assert "MOD_003" in record.error and SECRET not in record.error
+    assert "leak-name" not in record.error
+
+
+async def test_a_special_skillpack_file_fails_the_build_before_docker(builder, workspace, docker):
+    pack = workspace / "modules" / "skillpacks" / "pack" / "0.1.0"
+    pack.mkdir(parents=True)
+    os.mkfifo(pack / "pipe-name")
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert docker.contexts == []
+    assert "MOD_003" in record.error and "pipe-name" not in record.error
+
+
+async def test_a_build_without_a_skillpacks_root_skips_it(builder, workspace, docker):
+    import dataclasses
+
+    roots = dataclasses.replace(builder.catalog.roots, skillpacks=None)
+    object.__setattr__(builder.catalog, "roots", roots)
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.BUILT

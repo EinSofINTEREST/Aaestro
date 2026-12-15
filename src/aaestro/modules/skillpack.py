@@ -47,6 +47,10 @@ SKILLS_DIR = "skills"
 MAX_SKILLS_PER_PACK = 50
 """skillpack 하나의 skill 수 상한 — skill 마다 name/description 이 기동 시 컨텍스트에 실린다."""
 
+# 팩 버전 디렉토리 직속 항목 상한 — skill 당 항목 상한 (MAX_SKILL_FILES) 과 같은 값
+MAX_PACK_ROOT_ENTRIES = 200
+PACK_ROOT = "pack root"
+
 MAX_FRONTMATTER_BYTES = 16 * 1024
 """frontmatter 상한 — 필드 여섯 개의 길이 상한을 다 채워도 2 KiB 남짓이다. YAML 파싱은
 바이트당 비용이 커서 (순수 Python), 파일 상한만 두면 1 MiB frontmatter 하나가 몇 초를 쓴다."""
@@ -335,6 +339,7 @@ def _load_skills(pack_root: Path, progress: _Progress) -> None:
     어느 구간이 링크로 바뀌어도 다른 파일을 읽지 않는다.
     """
     skills_root = Path(os.path.realpath(pack_root)) / SKILLS_DIR
+    _check_pack_root(skills_root.parent)
     _require_directory(skills_root, SKILLS_DIR)
     skills_fd = open_directory(skills_root)
     try:
@@ -342,12 +347,14 @@ def _load_skills(pack_root: Path, progress: _Progress) -> None:
         if len(entries) > MAX_SKILLS_PER_PACK:
             raise SkillViolation(SKILLS_DIR, f"more than {MAX_SKILLS_PER_PACK} entries")
         for entry in entries:
-            progress.skill = safe_label(entry.name)
+            name = progress.skill = safe_label(entry.name)
             mode = entry.stat(follow_symlinks=False).st_mode
             if stat.S_ISREG(mode):
+                progress.skill = None  # 거절 사유에 신뢰하지 않는 파일 이름을 싣지 않는다
+                _reject_hard_link(entry.stat(follow_symlinks=False), SKILLS_DIR)
                 # README · .DS_Store · .gitkeep — 받아 온 묶음에 흔하다. 팩을 거절할 일이 아니다
                 progress.warnings.append(
-                    f"{SKILLS_DIR}/{progress.skill} is not a skill directory and is skipped"
+                    f"{SKILLS_DIR}/{name} is not a skill directory and is skipped"
                 )
                 continue
             if not stat.S_ISDIR(mode):
@@ -363,6 +370,32 @@ def _load_skills(pack_root: Path, progress: _Progress) -> None:
             raise SkillViolation(SKILLS_DIR, "holds no skill")
     finally:
         os.close(skills_fd)
+
+
+def _reject_hard_link(info: os.stat_result, where: str) -> None:
+    """skill 디렉토리 밖의 일반 파일이 여러 번 링크됐으면 거절한다 (lstat 만 — 열지 않는다).
+
+    파일 이름은 신뢰하지 않는 입력이라 싣지 않는다 (Skillpack Rules 7) — 위치만 말한다.
+    """
+    if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+        raise SkillViolation(where, "hard-linked file is not allowed")
+
+
+def _check_pack_root(pack_root: Path) -> None:
+    """팩 버전 디렉토리 직속 항목만 본다 — 하위 디렉토리는 ``skills/`` 만 읽는다.
+
+    상한 검사가 skill 로드보다 먼저다. 링크 (symlink) 는 containment 검사 소관이라 건드리지 않는다.
+    """
+    entries = bounded_scandir(pack_root, MAX_PACK_ROOT_ENTRIES)
+    if len(entries) > MAX_PACK_ROOT_ENTRIES:
+        raise SkillViolation(PACK_ROOT, f"more than {MAX_PACK_ROOT_ENTRIES} entries")
+    for entry in entries:
+        info = entry.stat(follow_symlinks=False)
+        _reject_hard_link(info, PACK_ROOT)
+        if not (
+            stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
+        ):
+            raise SkillViolation(PACK_ROOT, "entry is a special file")
 
 
 def _require_directory(path: Path, label: str) -> None:

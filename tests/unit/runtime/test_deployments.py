@@ -1016,6 +1016,41 @@ async def test_skillpacks_root_is_mounted_read_only_when_it_exists(workspace, do
     await manager.launcher.stop_all()
 
 
+async def test_an_unconfigured_skillpacks_root_is_skipped_not_refused(workspace, docker, healthy):
+    """skillpacks 루트는 선택이다 — 설정하지 않은 배포가 for_type 의 MOD_001 로 죽지 않는다."""
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    roots = dataclasses.replace(manager.catalog.roots, skillpacks=None)
+    object.__setattr__(manager.catalog, "roots", roots)
+
+    await manager.deploy("wired")
+
+    volumes = next(c for c in docker.created if is_container(c, "alpha"))["volumes"]
+    assert not any(v["bind"] == "/app/modules/skillpacks" for v in volumes.values())
+    await manager.launcher.stop_all()
+
+
+async def test_deploy_validates_off_the_event_loop_thread(workspace, docker, healthy, monkeypatch):
+    """선언 잠금 안의 검증이 모듈을 훑는다 — 루프 밖에서 돌고 취소돼도 끝까지 기다린다."""
+    import threading
+
+    seen: list[int] = []
+    original = Author.validate
+
+    def recording(self, *args, **kwargs):
+        seen.append(threading.get_ident())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Author, "validate", recording)
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+
+    await manager.deploy("wired")
+
+    assert seen and threading.get_ident() not in seen
+    await manager.launcher.stop_all()
+
+
 async def test_decisionsets_root_is_mounted_read_only_when_it_exists(workspace, docker, healthy):
     """#992 — decisionset 선언 에이전트의 agentd 가 모듈을 찾으려면 루트가 실려야 한다."""
     wired_workspace(workspace)

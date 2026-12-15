@@ -279,3 +279,40 @@ async def test_a_long_wait_for_the_declaration_lock_warns_once(manager):  # noqa
         assert record.graph == "two"
     finally:
         await manager.launcher.stop_all()
+
+
+async def test_a_deploy_canceled_during_validation_keeps_the_declaration_lock_until_it_ends(
+    manager,  # noqa: F811
+    monkeypatch,
+):
+    """검증이 스레드에서 도는 동안 취소돼도 스레드가 끝나기 전에는 선언 잠금이 풀리지 않는다.
+
+    `_settle` 이 아니라 단순 `to_thread` 였다면 취소가 바로 잠금을 놓아, 아직 선언을 읽는 검증
+    옆에서 저장이 선언을 바꾼다 (#849).
+    """
+    entered, release = threading.Event(), threading.Event()
+    real_validate = Author.validate
+
+    def held_validate(self, *args, **kwargs):
+        entered.set()
+        release.wait(HANG_GUARD_S)
+        return real_validate(self, *args, **kwargs)
+
+    monkeypatch.setattr(Author, "validate", held_validate)
+    deploying = asyncio.create_task(manager.deploy("two"))
+    try:
+        await until(entered.is_set)
+        deploying.cancel()
+        for _ in range(20):  # 취소가 처리될 기회를 준다 — 실제로 기다리지 않는다
+            await asyncio.sleep(0)
+
+        assert not deploying.done(), "취소가 검증 스레드를 기다리지 않았다"
+        with manager.author.declarations_locked() as held:
+            assert not held, "검증 스레드가 도는 중에 선언 잠금이 풀렸다"
+    finally:
+        release.set()
+        await asyncio.gather(deploying, return_exceptions=True)
+
+    with manager.author.declarations_locked() as held:
+        assert held
+    await manager.launcher.stop_all()

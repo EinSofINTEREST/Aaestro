@@ -6,6 +6,7 @@ agentd 기동 시퀀스 (03 MCP Startup Sequence). 순서를 지키는 것 자�
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import json
 import math
@@ -698,9 +699,14 @@ class Bootstrap:
         promptset = self._promptsets.load(self._manifest.spec.promptset.ref)
         skillsets = tuple(self._skillsets.load(ref.ref) for ref in self._manifest.spec.skillsets)
         # 로더가 없으면 skillpack 을 노출하지 않는 실행기다 — 로드 실패 (MOD_003) 는 기동 실패다
+        # 팩마다 skill 디렉토리를 훑고 SKILL.md 를 읽는다 — 서빙 루프를 세우지 않게 스레드에서.
+        # promptset · skillset 로드는 기존대로 루프 위다 (이 PR 의 범위 밖)
+        loader = self._skillpacks
         skillpacks = (
-            tuple(self._skillpacks.load(ref.ref) for ref in self._manifest.spec.skillpacks)
-            if self._skillpacks is not None
+            await asyncio.to_thread(
+                lambda: tuple(loader.load(ref.ref) for ref in self._manifest.spec.skillpacks)
+            )
+            if loader is not None
             else ()
         )
 

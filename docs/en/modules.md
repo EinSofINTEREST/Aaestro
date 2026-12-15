@@ -529,7 +529,7 @@ the skill and the field
 | `allowed-tools` as a YAML list | the standard defines a space-separated string |
 | a `SKILL.md` that does not start with `---` | the standard requires frontmatter; without `name` and `description` nothing can select the skill |
 | a `SKILL.md` that is a symbolic link | it is read through a file descriptor so that what is checked is what is read (see below) |
-| hard-linked files | there is no way to tell what else they are a name for |
+| hard-linked files (also files beside the skill directories: the pack root and directly under `skills/`) | there is no way to tell what else they are a name for |
 | a broken pack no agent references | published packs are validated as a whole, like every other module type — otherwise the breakage surfaces the day someone references it |
 
 ### Containment and limits
