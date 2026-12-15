@@ -291,13 +291,12 @@ def test_the_agent_does_not_start_without_its_identity(monkeypatch):
     assert exc_info.value.code == ErrorCode.CFG_001
 
 
-@pytest.mark.parametrize("value", [float("inf"), float("nan")])
-def test_expansion_request_rejects_non_finite_ttl(value):
-    from pydantic import ValidationError
+@pytest.mark.parametrize("ttl", [float("inf"), float("nan")])
+async def test_a_non_finite_ttl_is_refused_before_any_grant_call(registry, ttl):
+    link = Link()
 
-    from aaestro.access.steward import ExpansionRequest
+    result = await steward_for(registry, link=link).execute(request(ttl_s=ttl))
 
-    with pytest.raises(ValidationError):
-        ExpansionRequest.model_validate(
-            {"kind": "egress", "target": "api.search.example.com", "ttl_s": value, "reason": "x"}
-        )
+    assert result.error.code == ErrorCode.VAL_002
+    assert link.calls == 0 and allows(registry, "worker") == []
+    assert "inf" not in str(result.error.details) and "nan" not in str(result.error.details)

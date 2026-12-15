@@ -1030,7 +1030,7 @@ def test_node_spec_input_budget_on_decision_or_subgraph_node_is_rejected(node):
 
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
 def test_non_finite_node_timeout_is_rejected(value):
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc_info:
         GraphTopology.model_validate(
             mission_dict(
                 nodes=[
@@ -1039,6 +1039,7 @@ def test_non_finite_node_timeout_is_rejected(value):
                 ]
             )
         )
+    assert {e["type"] for e in exc_info.value.errors()} == {"finite_number"}
 
 
 @pytest.mark.parametrize("field", ["min_delay_s", "max_delay_s", "multiplier"])
@@ -1046,5 +1047,7 @@ def test_non_finite_node_timeout_is_rejected(value):
 def test_non_finite_idle_policy_is_rejected(field, value):
     kwargs = {"min_delay_s": 30.0, "max_delay_s": 600.0, "multiplier": 2.0, field: value}
 
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc_info:
         IdlePolicy(**kwargs)
+
+    assert {e["type"] for e in exc_info.value.errors()} == {"finite_number"}

@@ -1172,5 +1172,7 @@ def test_distinct_agent_group_and_scope_names_are_accepted():
     ],
 )
 def test_non_finite_resilience_times_are_rejected(extra, value):
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc_info:
         ModelConfig.model_validate({**PRIMARY, **extra(value)})
+
+    assert {e["type"] for e in exc_info.value.errors()} == {"finite_number"}

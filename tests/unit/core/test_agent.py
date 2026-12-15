@@ -186,5 +186,7 @@ def test_is_delivered_value_matches_exact_key_sets_only(value, expected):
 @pytest.mark.parametrize("field", ["timeout_s", "tool_timeout_s"])
 @pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
 def test_task_config_rejects_non_finite_timeouts(field, value):
-    with pytest.raises(ValidationError):
+    with pytest.raises(ValidationError) as exc_info:
         TaskConfig(**{field: value})
+
+    assert {e["type"] for e in exc_info.value.errors()} == {"finite_number"}
