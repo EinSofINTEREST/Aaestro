@@ -255,6 +255,27 @@ RICH_GRAPH: dict[str, Any] = {
     },
 }
 
+# 승인 게이트는 mission 그래프에만 있다 — service 인 RICH_GRAPH 에 넣을 수 없어 따로 둔다 (#1001)
+RICH_MISSION_GRAPH: dict[str, Any] = {
+    "apiVersion": "aaestro/v1",
+    "kind": "Graph",
+    "metadata": {"name": "rich-mission", "version": "1.0.0"},
+    "spec": {
+        "mode": "mission",
+        "goal": "exercise the mission-only graph fields",
+        "state": {"fields": {"query": {"type": "string", "required": True}}},
+        "nodes": [
+            {
+                "id": "publisher",
+                "agent": "agents/rich-agent@0.3.0",
+                "approval": "before",
+                "approval_timeout_s": 3600,
+            }
+        ],
+        "edges": [{"from": "START", "to": "publisher"}, {"from": "publisher", "to": "END"}],
+    },
+}
+
 RICH_CONFIG: dict[str, Any] = {
     "runtime": {
         "backend": "docker",
@@ -341,6 +362,7 @@ RICH_DOCUMENTS: tuple[tuple[str, type[BaseModel], dict[str, Any]], ...] = (
     ("rich:agent", AgentManifest, RICH_AGENT),
     ("rich:group", GroupManifest, RICH_GROUP),
     ("rich:graph", GraphTopology, RICH_GRAPH),
+    ("rich:mission-graph", GraphTopology, RICH_MISSION_GRAPH),
     ("rich:channel", ChannelManifest, RICH_CHANNEL),
     ("rich:config", AaestroConfig, RICH_CONFIG),
 )
