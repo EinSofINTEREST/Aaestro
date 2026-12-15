@@ -21,6 +21,7 @@ from aaestro.agentd.server import AgentRuntime, create_app
 from aaestro.agentd.telemetry import ExecutorTelemetry
 from aaestro.core.agent import DecisionAsk, TaskConfig, TaskStatus
 from aaestro.core.decision import Question, QuestionKind
+from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.decision.client import DecisionClient
 from aaestro.decision.uses import BoundQuestion, DecisionUses
 from aaestro.observability.metrics import Metrics
@@ -311,3 +312,71 @@ async def test_decision_task_without_a_client_starved_of_a_slot_answers_uncertai
     assert len(warnings_of(logs)) == 1
     assert unavailable_timeouts(metrics) == 0
     assert counted(metrics, "completed") == 2
+
+
+# 완료 캐시 — 마감으로 낸 uncertain 은 남기지 않고, 판정과 provider unavailable 은 남긴다 (#912)
+ROOMY = TaskConfig(timeout_s=5)
+DOWN = AaestroError(ErrorCategory.DECISION, "DEC_004", "bad answer", retryable=False)
+
+
+async def test_invoke_retry_after_deadline_during_the_call_decides_again():
+    fake = Blocking()
+    runtime, _, _ = build(fake)
+    running = asyncio.create_task(runtime.run(decision_task(config=CALL_DEADLINE)))
+    await asyncio.wait_for(fake.entered.wait(), timeout=5)
+    with clock_ahead(CALL_JUMP_S):
+        first = await asyncio.wait_for(running, timeout=5)
+    fake.gate.set()
+
+    again = await asyncio.wait_for(runtime.run(decision_task(config=ROOMY)), timeout=5)
+
+    assert first.output == UNCERTAIN
+    assert fake.calls == 1  # 캐시가 아니라 provider 가 답했다 (끊긴 첫 호출은 세지 않는다)
+    assert again.output["band"] == "act"
+
+
+async def test_stream_retry_after_deadline_during_the_call_decides_again():
+    fake = Blocking()
+    runtime, _, _ = build(fake)
+    app = create_app(runtime, token="agent-token")
+    fields = {
+        "task_id": "t-decide",
+        "node_id": "screen",
+        "input": {"plan": "find sources"},
+        "decision": DecisionAsk(question=QUESTION),
+    }
+
+    call = StreamCall(app, task_payload(**fields, config=CALL_DEADLINE), hold=False)
+    await asyncio.wait_for(fake.entered.wait(), timeout=5)
+    with clock_ahead(CALL_JUMP_S):
+        await asyncio.wait_for(call.running, timeout=5)
+    fake.gate.set()
+    retry = StreamCall(app, task_payload(**fields, config=ROOMY), hold=False)
+    await asyncio.wait_for(retry.running, timeout=5)
+
+    assert call.frames[-1]["output"] == UNCERTAIN
+    assert fake.calls == 1
+    assert retry.frames[-1]["output"]["band"] == "act"
+
+
+async def test_retry_after_provider_unavailable_replays_the_cached_uncertain():
+    fake = FakeDecisionModel({QUESTION: DOWN})
+    runtime, _, _ = build(fake)
+
+    first = await asyncio.wait_for(runtime.run(decision_task(config=ROOMY)), timeout=5)
+    again = await asyncio.wait_for(runtime.run(decision_task(config=ROOMY)), timeout=5)
+
+    assert first.output == UNCERTAIN
+    assert again.output == UNCERTAIN
+    assert fake.calls == 1  # 두 번째는 완료 캐시에서 — provider 를 다시 부르지 않는다
+
+
+async def test_retry_after_a_decision_replays_the_cached_answer():
+    fake = FakeDecisionModel({QUESTION: 0.95})
+    runtime, _, _ = build(fake)
+
+    first = await asyncio.wait_for(runtime.run(decision_task(config=ROOMY)), timeout=5)
+    again = await asyncio.wait_for(runtime.run(decision_task(config=ROOMY)), timeout=5)
+
+    assert first.output["band"] == again.output["band"] == "act"
+    assert fake.calls == 1

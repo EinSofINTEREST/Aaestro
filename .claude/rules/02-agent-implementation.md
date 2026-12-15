@@ -778,7 +778,8 @@ async def decide(self, task: TaskRequest) -> TaskResult:
    태스크 자신의 마감 (`config.timeout_s`) 이 결정 전에 지나도 같다 — 칸 대기 · 같은 키 실행의 합류 대기 ·
    결정 호출 도중 어디서든 agentd 는 `TO_001` 대신 같은 `uncertain` 출력의 `completed` 로 답하고 WARN
    (`agent`, `task_id`, `decision_use`, `question`) 과, 결정 클라이언트가 있으면 (없으면 WARN 만) `aaestro_decision_unavailable_total{reason="timeout"}` 을
-   남긴다 (`/invoke` · `/stream` 같음, #912). 취소 (`canceled`) · drain 거절 (`RT_005`) · 검증 거절은 그대로다
+   남긴다 (`/invoke` · `/stream` 같음, #912). 취소 (`canceled`) · drain 거절 (`RT_005`) · 검증 거절은 그대로다.
+   마감으로 낸 uncertain 은 완료 캐시에 남지 않아 같은 태스크의 재호출은 다시 결정한다 (provider unavailable 의 uncertain 은 남는다)
 5. **decide 분기가 없는 실행기**: 커스텀 entrypoint · echo 실행기는 decision 태스크를 받지 못한다 — agentd 서버가
    실행기에 넘기지 않고 `completed` + `band: uncertain` (`value` · `probability` · `distribution` null, 4 와 같은
    모양) 으로 답하고 WARN (`agent`, `task_id`) 을 남긴다. 배포 검증은 정적으로 아는 커스텀 entrypoint 만

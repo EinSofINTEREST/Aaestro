@@ -1048,7 +1048,7 @@ modules/decisionsets/research-triage/0.1.0/
   out of its own deadline before deciding — waiting for a concurrency slot, waiting on the same task
   already running, or during the decision call — is not a `TO_001` failure either: agentd answers
   `completed` with the same `uncertain` output, a WARN, and — when the agent has a decision client (otherwise only the WARN) — `aaestro_decision_unavailable_total{reason="timeout"}`
-  (`/invoke` and `/stream` alike). Cancellation stays `canceled` and a drain refusal stays `RT_005`. Executors without a decision branch (custom entrypoint, echo) answer a decision task with
+  (`/invoke` and `/stream` alike). Cancellation stays `canceled` and a drain refusal stays `RT_005`. A deadline uncertain is not kept in the completion cache, so a retry of the same task decides again (an uncertain from an unavailable provider is kept). Executors without a decision branch (custom entrypoint, echo) answer a decision task with
   `completed` and `band: uncertain` (null `value` / `probability` / `distribution`) plus a WARN, so the
   default edge runs; deployment validation rejects a custom entrypoint agent on a decision node (`MOD_002`).
 

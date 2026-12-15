@@ -757,6 +757,7 @@ class Executor:
         watch = _ModelWatch()
         tally = _UsageTally()
         watching = _MODEL_WATCH.set(watch)
+        undecided = False
         try:
             # expired() 로 태스크 마감과 안에서 올라온 TimeoutError 를 가른다 (stream 과 같은 의미)
             deadline = asyncio.timeout(task.config.timeout_s)
@@ -769,6 +770,7 @@ class Executor:
                 )
             elif task.decision is not None:
                 result = self._undecided(task)
+                undecided = True
             else:
                 if watch.cut:
                     # 모델이 태스크 마감까지 답하지 않았다 — health 가 그것을 봐야 한다
@@ -791,8 +793,9 @@ class Executor:
         self._log_outcome(task, error=result.error, usage=result.usage, duration_s=duration_s)
 
         # 재시도 가능한 실패를 캐싱하면 이 계층이 유일한 재시도 계층인데도
-        # 재시도가 영원히 무효화된다 — 성공과 영구 실패만 기억한다
-        if result.error is None or not result.error.retryable:
+        # 재시도가 영원히 무효화된다 — 성공과 영구 실패만 기억한다. 마감 uncertain 은
+        # 판정이 아니라 시간 부족이라 같은 키의 재호출이 다시 결정하게 남기지 않는다 (#912)
+        if not undecided and (result.error is None or not result.error.retryable):
             self._remember(task.key, result)
         return result
 
@@ -1309,13 +1312,14 @@ class Executor:
         # 이 스트림이 소유자다 — 같은 키의 execute · stream 이 이 실행에 합류한다
         owned: asyncio.Future[TaskResult] = asyncio.get_running_loop().create_future()
         self._running[key] = owned
+        timed_out: list[bool] = []
         try:
-            async with aclosing(self._owned_stream(task)) as events:
+            async with aclosing(self._owned_stream(task, timed_out)) as events:
                 async for event in events:
                     if isinstance(event, DoneEvent | ErrorEvent) and not owned.done():
                         result = _event_result(task, event)
-                        # execute 와 같은 규칙 — 성공과 영구 실패만 기억한다
-                        if result.error is None or not result.error.retryable:
+                        # execute 와 같은 규칙 — 성공과 영구 실패만, 마감으로 낸 답은 빼고 기억한다
+                        if not timed_out and (result.error is None or not result.error.retryable):
                             self._remember(key, result)
                         owned.set_result(result)
                         del self._running[key]
@@ -1327,8 +1331,14 @@ class Executor:
             if self._running.get(key) is owned:
                 del self._running[key]
 
-    async def _owned_stream(self, task: TaskRequest) -> AsyncGenerator[TaskEvent]:
-        """소유자 스트림의 실행 — 마감과 태스크 완료 로그를 붙인다."""
+    async def _owned_stream(
+        self, task: TaskRequest, timed_out: list[bool]
+    ) -> AsyncGenerator[TaskEvent]:
+        """소유자 스트림의 실행 — 마감과 태스크 완료 로그를 붙인다.
+
+        마감으로 끝내면 ``timed_out`` 에 표시를 남긴다 — 종료 이벤트 모양으로는 provider
+        unavailable 의 uncertain 과 가를 수 없다.
+        """
         deadline = asyncio.get_running_loop().time() + task.config.timeout_s
         started = time.perf_counter()
         tally = _UsageTally()
@@ -1359,6 +1369,7 @@ class Executor:
                 if remaining <= 0:
                     # 종료 이벤트보다 먼저 닫는다 — 끝났다고 알린 태스크가 steer 를 받지 않게
                     await events.aclose()
+                    timed_out.append(True)
                     yield finished(self._timeout_event(task, tally))
                     return
                 try:
@@ -1366,6 +1377,7 @@ class Executor:
                 except StopAsyncIteration:
                     return
                 except TimeoutError:
+                    timed_out.append(True)
                     yield finished(self._timeout_event(task, tally))
                     return
                 yield finished(event)
