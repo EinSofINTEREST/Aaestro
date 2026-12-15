@@ -245,6 +245,14 @@ def _lg_endpoint(node_id: str) -> str:
     return node_id
 
 
+DEFAULT_DECISION_TIMEOUT_S = 5.0
+"""설정 ``decision.timeout_s`` 기본값 — config 는 client 를 import 하지 않아 같은 값을 따로 둔다."""
+
+DECISION_NODE_TIMEOUT_FACTOR = 2.0
+"""결정 노드 태스크 마감 = ``decision.timeout_s`` × 이 값 — provider timeout 이 TO_001 이 아니라
+uncertain 으로 돌아올 여유 (04 Decision Nodes 6)."""
+
+
 class GraphBuilder:
     """Builds a runnable graph from a validated topology.
 
@@ -258,6 +266,7 @@ class GraphBuilder:
         *,
         state_schema: type[BaseModel] | None = None,
         node_timeout_s: float = 300.0,
+        decision_timeout_s: float = DEFAULT_DECISION_TIMEOUT_S,
         metrics: Metrics | None = None,
         retry_sleep: Callable[[float], Awaitable[None]] | None = None,
         control_overhead_s: float = CONTROL_OVERHEAD_S,
@@ -279,6 +288,7 @@ class GraphBuilder:
         self._runtime = runtime
         self._schema = state_schema or resolve_graph_state(topology.spec.state, graph=topology.name)
         self._node_timeout_s = node_timeout_s
+        self._decision_node_timeout_s = decision_timeout_s * DECISION_NODE_TIMEOUT_FACTOR
         # 06 은 시간 의존 로직이 테스트에서 실제로 자는 것을 금지한다
         self._retry_sleep = retry_sleep
         self._telemetry = (
@@ -573,7 +583,10 @@ class GraphBuilder:
             node_id=node.id,
             input=task_input,
             config=TaskConfig(
-                timeout_s=node.timeout_s or self._node_timeout_s,
+                timeout_s=node.timeout_s
+                or (
+                    self._node_timeout_s if node.decision is None else self._decision_node_timeout_s
+                ),
                 # 결정 노드는 LLM 을 부르지 않는다 — provider 는 에이전트의 spec.decision
                 model=None if node.decision is not None else self._resolve_model(node),
             ),
@@ -609,6 +622,7 @@ def build_graph(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     state_schema: type[BaseModel] | None = None,
     node_timeout_s: float = 300.0,
+    decision_timeout_s: float = DEFAULT_DECISION_TIMEOUT_S,
     metrics: Metrics | None = None,
     retry_sleep: Callable[[float], Awaitable[None]] | None = None,
     control_overhead_s: float = CONTROL_OVERHEAD_S,
@@ -626,6 +640,7 @@ def build_graph(
         checkpointer: Checkpointer attached to the compiled graph.
         state_schema: Optional pre-resolved state schema.
         node_timeout_s: Default per-node timeout.
+        decision_timeout_s: 설정 ``decision.timeout_s`` — 결정 노드의 기본 timeout 은 이 값의 2배다.
         metrics: Optional metric registry for node latency.
         retry_sleep: Injected wait for node retries — 06 은 시간 의존 로직이
             테스트에서 실제로 자는 것을 금지합니다.
@@ -646,6 +661,7 @@ def build_graph(
         runtime,
         state_schema=state_schema,
         node_timeout_s=node_timeout_s,
+        decision_timeout_s=decision_timeout_s,
         retry_sleep=retry_sleep,
         metrics=metrics,
         control_overhead_s=control_overhead_s,

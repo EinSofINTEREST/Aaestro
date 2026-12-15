@@ -2393,7 +2393,7 @@ async def test_a_slot_taken_with_no_time_left_is_given_back_and_counted_failed_o
 
     refused = await runtime.take_slot(make_task(task_id="t-late"), loop.time() - 1)
 
-    assert refused.code == "TO_001"
+    assert refused.error.code == "TO_001"
     assert runtime.semaphore._value == 1  # 호출자가 놓을 칸이 아니다 — 이미 돌려줬다
     assert counted(metrics, "failed") == 1
     assert counted(metrics, "canceled") == 0

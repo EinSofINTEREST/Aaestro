@@ -21,6 +21,7 @@ from langgraph.checkpoint.base import copy_checkpoint
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.builder import (
+    DEFAULT_DECISION_TIMEOUT_S,
     TASK_SCOPE_KEY,
     build_graph,
     merging_state,
@@ -151,6 +152,8 @@ class RunSubmitter:
     manager: RunManager = field(default_factory=RunManager)
     checkpointer: BaseCheckpointSaver[Any] | None = None
     node_timeout_s: float = DEFAULT_NODE_TIMEOUT_S
+    decision_timeout_s: float = DEFAULT_DECISION_TIMEOUT_S
+    """설정 ``decision.timeout_s`` — 결정 노드 태스크 timeout 의 기준 (그 2배)."""
     metrics: Metrics | None = None
     """계측 registry — 여기서 넘기지 않으면 각 계층의 집계 로직이 무동작이다."""
     models: ModelResolver | None = None
@@ -679,6 +682,7 @@ class RunSubmitter:
                 self.runtime,
                 checkpointer=self.checkpointer,
                 node_timeout_s=self.node_timeout_s,
+                decision_timeout_s=self.decision_timeout_s,
                 metrics=self.metrics,
                 models=self.models,
                 delivery=self.delivery,
@@ -989,6 +993,7 @@ class RunSubmitter:
             self.runtime,
             checkpointer=self.checkpointer,
             node_timeout_s=self.node_timeout_s,
+            decision_timeout_s=self.decision_timeout_s,
             metrics=self.metrics,
             models=self.models,
             compactor=compactor,

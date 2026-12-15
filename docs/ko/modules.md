@@ -951,8 +951,12 @@ modules/decisionsets/research-triage/0.1.0/
   `band` 는 문자열. 인라인 필드는 `type` 으로 맞추고 (`value` 는 질문 종류가 decisionset 에 있어 배포 검증,
   나머지는 토폴로지 검증), `schema` 필드는 배포 검증이 표본 값을 필드 타입에 넣어 본다. 인라인 그래프에는
   `distribution` 을 담을 곳이 없다 — 인라인 `object` 필드는 nullable 이 아니므로 그 매핑은 거절된다.
-  아직 없는 것: 노드 `timeout_s` 기본값
-  `decision.timeout_s` (일반 노드 기본값을 쓴다).
+  노드 `timeout_s` 를 선언하지 않으면 태스크 마감은 `decision.timeout_s` 의 2배 (기본 10초) 다 —
+  provider timeout 이 `TO_001` 로 태스크를 실패시키지 않고 `uncertain` 으로 답한다. 결정을 내기 전에
+  태스크 자신의 마감이 지난 decision 태스크 — 동시 실행 칸을 기다리다, 같은 태스크의 진행 중 실행에 합류해
+  기다리다, 결정 호출 도중 — 도 `TO_001` 실패가 아니다: agentd 가 `completed` 와 같은 `uncertain` 출력으로
+  답하고 WARN 과, 결정 클라이언트가 있으면 (없으면 WARN 만) `aaestro_decision_unavailable_total{reason="timeout"}` 을 남긴다 (`/invoke` · `/stream` 모두).
+  취소는 `canceled`, drain 거절은 `RT_005` 그대로다. 마감으로 낸 uncertain 은 완료 캐시에 남지 않아 같은 태스크의 재호출은 다시 결정한다 (provider unavailable 의 uncertain 은 남는다).
   decision 분기가 없는 실행기 (커스텀 entrypoint · echo) 는 decision 태스크에 `completed` + `band: uncertain`
   (`value` · `probability` · `distribution` 은 null) 과 WARN 으로 답해 기본 edge 가 돈다. 배포 검증은 decision
   노드의 에이전트가 커스텀 entrypoint 면 `MOD_002` 로 거절한다.
