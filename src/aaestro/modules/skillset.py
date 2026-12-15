@@ -72,7 +72,7 @@ class SkillDeclaration(BaseModel):
     name: str
     entrypoint: str
     description: str | None = None
-    timeout_s: float = DEFAULT_SKILL_TIMEOUT_S
+    timeout_s: float = Field(default=DEFAULT_SKILL_TIMEOUT_S, allow_inf_nan=False)
 
     @field_validator("entrypoint")
     @classmethod
