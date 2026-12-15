@@ -955,7 +955,7 @@ modules/decisionsets/research-triage/0.1.0/
   provider timeout 이 `TO_001` 로 태스크를 실패시키지 않고 `uncertain` 으로 답한다. 결정을 내기 전에
   태스크 자신의 마감이 지난 decision 태스크 — 동시 실행 칸을 기다리다, 같은 태스크의 진행 중 실행에 합류해
   기다리다, 결정 호출 도중 — 도 `TO_001` 실패가 아니다: agentd 가 `completed` 와 같은 `uncertain` 출력으로
-  답하고 WARN 과 `aaestro_decision_unavailable_total{reason="timeout"}` 을 남긴다 (`/invoke` · `/stream` 모두).
+  답하고 WARN 과, 결정 클라이언트가 있으면 (없으면 WARN 만) `aaestro_decision_unavailable_total{reason="timeout"}` 을 남긴다 (`/invoke` · `/stream` 모두).
   취소는 `canceled`, drain 거절은 `RT_005` 그대로다.
   decision 분기가 없는 실행기 (커스텀 entrypoint · echo) 는 decision 태스크에 `completed` + `band: uncertain`
   (`value` · `probability` · `distribution` 은 null) 과 WARN 으로 답해 기본 edge 가 돈다. 배포 검증은 decision

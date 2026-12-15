@@ -9,6 +9,8 @@ agentd 는 `completed` + `band: uncertain` 으로 답하고 WARN 과
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import replace
 
 from prometheus_client import CollectorRegistry
@@ -40,6 +42,22 @@ USES = DecisionUses(
 UNCERTAIN = {"value": None, "band": "uncertain", "probability": None, "distribution": None}
 SHORT = TaskConfig(timeout_s=0.05)
 WARNING = "decision task deadline reached, answering uncertain"
+# 결정 호출 도중의 마감 — provider 진입 뒤에 루프 시계를 미뤄 태스크 마감 (1초) 만 지나게 한다.
+# 결정 호출 자신의 상한 (decision.timeout_s 5초) 은 지나지 않아야 TO_004 경로로 빠지지 않는다
+CALL_DEADLINE = TaskConfig(timeout_s=1)
+CALL_JUMP_S = 2.0
+
+
+@contextmanager
+def clock_ahead(seconds: float) -> Iterator[None]:
+    """루프 시계를 앞으로 민다 — 실제로 기다리지 않고 마감을 지나게 한다 (test_telemetry 선례)."""
+    loop = asyncio.get_running_loop()
+    real_time = loop.time
+    loop.time = lambda: real_time() + seconds  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        del loop.time
 
 
 class Blocking(FakeDecisionModel):
@@ -56,11 +74,16 @@ class Blocking(FakeDecisionModel):
         return await super().decide(state, questions)
 
 
-def build(fake: FakeDecisionModel, *, max_concurrent_tasks: int = 4):
+def build(fake: FakeDecisionModel | None, *, max_concurrent_tasks: int = 4):
     metrics = Metrics(registry=CollectorRegistry())
     tools = GatedRun()
-    client = DecisionClient(
-        provider=fake, agent="planner", provider_kind="jev", model="jev-1", metrics=metrics
+    # fake 가 None 이면 결정 클라이언트가 없는 에이전트 (프록시 없는 배포)
+    client = (
+        None
+        if fake is None
+        else DecisionClient(
+            provider=fake, agent="planner", provider_kind="jev", model="jev-1", metrics=metrics
+        )
     )
     executor = Executor(
         agent="planner",
@@ -174,7 +197,10 @@ async def test_invoke_decision_task_deadline_during_the_call_answers_uncertain()
     runtime, _, metrics = build(fake)
 
     with capture_logs() as logs:
-        result = await asyncio.wait_for(runtime.run(decision_task()), timeout=5)
+        running = asyncio.create_task(runtime.run(decision_task(config=CALL_DEADLINE)))
+        await asyncio.wait_for(fake.entered.wait(), timeout=5)
+        with clock_ahead(CALL_JUMP_S):
+            result = await asyncio.wait_for(running, timeout=5)
 
     assert result.status is TaskStatus.COMPLETED
     assert result.output == UNCERTAIN
@@ -193,12 +219,14 @@ async def test_stream_decision_task_deadline_during_the_call_ends_with_an_uncert
         node_id="screen",
         input={"plan": "find sources"},
         decision=DecisionAsk(question=QUESTION),
-        config=SHORT,
+        config=CALL_DEADLINE,
     )
 
     with capture_logs() as logs:
         call = StreamCall(create_app(runtime, token="agent-token"), payload, hold=False)
-        await asyncio.wait_for(call.running, timeout=5)
+        await asyncio.wait_for(fake.entered.wait(), timeout=5)
+        with clock_ahead(CALL_JUMP_S):
+            await asyncio.wait_for(call.running, timeout=5)
 
     [done] = call.frames
     assert done["type"] == "done"
@@ -265,3 +293,21 @@ async def test_stream_decision_task_joined_past_its_deadline_ends_with_an_uncert
     assert fake.calls == 1
     assert len(warnings_of(logs)) == 1
     assert unavailable_timeouts(metrics) == 1
+
+
+async def test_decision_task_without_a_client_starved_of_a_slot_answers_uncertain_with_a_warning():
+    """클라이언트가 없으면 WARN 만 — provider 라벨이 없어 unavailable 메트릭은 세지 않는다."""
+    runtime, tools, metrics = build(None, max_concurrent_tasks=1)
+    first = asyncio.create_task(runtime.run(make_task(task_id="t-first")))
+    await until(lambda: tools.started == ["post"])
+
+    with capture_logs() as logs:
+        result = await asyncio.wait_for(runtime.run(decision_task()), timeout=5)
+    tools.gate.set()
+    await asyncio.wait_for(first, timeout=5)
+
+    assert result.status is TaskStatus.COMPLETED
+    assert result.output == UNCERTAIN
+    assert len(warnings_of(logs)) == 1
+    assert unavailable_timeouts(metrics) == 0
+    assert counted(metrics, "completed") == 2
