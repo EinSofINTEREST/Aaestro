@@ -603,6 +603,8 @@ def test_decision_defaults_to_no_provider(tmp_path):
         ("https://api.typesafe.ai", "ftp://api.typesafe.ai"),
         ("      locales: [en]\n", "      locales: []\n"),
         ("  timeout_s: 3", "  timeout_s: 0"),
+        ("  timeout_s: 3", "  timeout_s: .inf"),
+        ("  timeout_s: 3", "  timeout_s: .nan"),
         ("  timeout_s: 3", "  timeout_s: 3\n  typo: 1"),
     ],
 )

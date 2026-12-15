@@ -171,3 +171,25 @@ async def test_execute_decision_task_counts_the_node_band():
     registry = client.metrics.registry  # type: ignore[union-attr]
     labels = {"agent": "planner", "use": "node", "question": QUESTION, "band": "act"}
     assert registry.get_sample_value("aaestro_decision_bands_total", labels) == 1.0
+
+
+async def test_execute_decision_task_provider_timeout_is_uncertain_with_to_004():
+    """provider 의 timeout 은 TO_001 이 아니라 uncertain 이고 사유는 TO_004 다 (#912).
+
+    호출 즉시 TimeoutError 를 내는 provider 는 `asyncio.timeout` 이 만료한 것과 같은 `except
+    TimeoutError` 변환을 탄다 — 실제 타이머 없이 같은 경로를 시험한다.
+    """
+
+    class TimingOut(FakeDecisionModel):
+        async def decide(self, state, questions):
+            raise TimeoutError
+
+    client = client_of(TimingOut({}))
+
+    with capture_logs() as logs:
+        result = await executor(FakeModel([]), decision=client).execute(decision_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert result.output == UNCERTAIN
+    unavailable = [e for e in logs if e["event"].startswith("decision unavailable")]
+    assert [(e["error_code"], e["reason"]) for e in unavailable] == [("TO_004", "timeout")]

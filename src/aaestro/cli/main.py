@@ -420,6 +420,14 @@ def orchestrator_config(args: argparse.Namespace) -> Any:
     ).orchestrator
 
 
+def decision_timeout_for(args: argparse.Namespace) -> float:
+    """설정 ``decision.timeout_s`` — 결정 노드 태스크 timeout 의 기준 (2배)."""
+    return load_config(
+        resolve_environment(getattr(args, "environment", None)),
+        config_dir=getattr(args, "config_dir", DEFAULT_CONFIG_DIR),
+    ).decision.timeout_s
+
+
 def state_artifact_root_for(args: argparse.Namespace) -> str | None:
     """Where state-compaction originals go for this invocation.
 
@@ -675,6 +683,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     catalog = catalog_for(args, root)
 
     state_artifact_root = state_artifact_root_for(args)
+    decision_timeout_s = decision_timeout_for(args)
     report = validate_root(
         root,
         [topology],
@@ -713,6 +722,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             runtime=ControlNodeRuntime(clients=clients),
             manager=manager,
             checkpointer=checkpointer,
+            decision_timeout_s=decision_timeout_s,
             metrics=Metrics(),
             models=CatalogModels(catalog),
             artifacts=state_artifact_store(state_artifact_root),

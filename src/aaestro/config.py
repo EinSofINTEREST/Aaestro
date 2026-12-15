@@ -626,7 +626,7 @@ class DecisionConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     # decision.client.DEFAULT_TIMEOUT_S 와 같은 값 — client 는 무거워 설정이 import 하지 않는다
-    timeout_s: float = Field(default=5.0, gt=0)
+    timeout_s: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     """결정 호출 전체 상한 — 재시도 대기 포함 (05 DECISION_RETRY)."""
     providers: dict[Annotated[str, Field(pattern=r"^[a-z][a-z0-9-]*$")], DecisionProviderConfig] = (
         Field(default_factory=dict)

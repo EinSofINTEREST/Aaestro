@@ -350,6 +350,7 @@ def _run_service(
             store=store,
         ),
         node_timeout_s=orchestrator.node_timeout_s,
+        decision_timeout_s=config.decision.timeout_s,
         metrics=metrics,
         models=CatalogModels(catalog),
         # state 압축(summarize)의 원문 저장소 — 없으면 그런 그래프는 검증과 시작에서 거절된다
