@@ -1002,6 +1002,20 @@ async def test_the_graph_connections_become_a2a_env_in_the_containers(workspace,
     await manager.launcher.stop_all()
 
 
+async def test_skillpacks_root_is_mounted_read_only_when_it_exists(workspace, docker, healthy):
+    """#1025 — skillpack 선언 에이전트의 agentd 가 팩을 읽으려면 루트가 실려야 한다."""
+    wired_workspace(workspace)
+    (workspace / "modules" / "skillpacks").mkdir(parents=True, exist_ok=True)
+    manager = wired_manager(workspace, docker)
+
+    await manager.deploy("wired")
+
+    volumes = next(c for c in docker.created if is_container(c, "alpha"))["volumes"]
+    root = str((workspace / "modules" / "skillpacks").resolve())
+    assert volumes[root] == {"bind": "/app/modules/skillpacks", "mode": "ro"}
+    await manager.launcher.stop_all()
+
+
 async def test_decisionsets_root_is_mounted_read_only_when_it_exists(workspace, docker, healthy):
     """#992 — decisionset 선언 에이전트의 agentd 가 모듈을 찾으려면 루트가 실려야 한다."""
     wired_workspace(workspace)
@@ -4008,6 +4022,7 @@ def with_volume(workspace: Path, mount_path: str) -> None:
         ("/app/declaration", "declaration"),
         ("/app/modules/promptsets", "modules"),
         ("/app/modules/decisionsets", "modules"),
+        ("/app/modules/skillpacks", "modules"),
         ("/app/modules/decisionsets/x", "modules"),
         ("/app", "declaration"),  # 상위 — 가장 먼저 맞는 소유 경로의 종류
         ("/", "declaration"),
