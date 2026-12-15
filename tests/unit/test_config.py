@@ -651,6 +651,10 @@ def test_time_settings_reject_non_finite_values(tmp_path, path, value):
         load_config("dev", config_dir=write(tmp_path, _nested_yaml(path, value)), environ={})
 
     assert exc_info.value.code == "CFG_001"
+    if value == ".inf":
+        # 대소 비교 (timeout ≤ interval, min ≤ max) 가 대신 거절한 것이 아니어야 한다
+        errors = exc_info.value.details["errors"]
+        assert {"field": path, "problem": "Input should be a finite number"} in errors
 
 
 @pytest.mark.parametrize("path", TIME_FIELDS)
