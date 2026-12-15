@@ -71,7 +71,7 @@ class ExpansionRequest(BaseModel):
     kind: ResourceKind
     target: Annotated[str, AfterValidator(_check_target)]
     mode: Mode | None = None
-    ttl_s: float = Field(gt=0)
+    ttl_s: float = Field(gt=0, allow_inf_nan=False)
     reason: str = Field(min_length=1, max_length=1000)
 
     @model_validator(mode="after")

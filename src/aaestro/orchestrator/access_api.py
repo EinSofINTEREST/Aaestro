@@ -93,13 +93,13 @@ class RevocationRequest(_Request):
     agent: str
     target: _Target = _TARGET
     reason: str = Field(min_length=1, max_length=1000)
-    expires_in_s: float | None = Field(default=None, gt=0)
+    expires_in_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
 
 class GrantRequest(_Request):
     agent: str
     target: _Target = _TARGET
-    ttl_s: float = Field(gt=0)
+    ttl_s: float = Field(gt=0, allow_inf_nan=False)
     reason: str = Field(min_length=1, max_length=1000)
     requested_by: str = Field(min_length=1, max_length=200)
 

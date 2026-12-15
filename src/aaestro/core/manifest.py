@@ -257,9 +257,9 @@ class RetryDeclaration(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    start_s: float = Field(gt=0)
+    start_s: float = Field(gt=0, allow_inf_nan=False)
     attempts: int = Field(ge=1)
-    max_s: float | None = Field(default=None, gt=0)
+    max_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _max_not_below_start(self) -> RetryDeclaration:
@@ -290,7 +290,7 @@ class CircuitDeclaration(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     max_failures: int = Field(ge=1)
-    reset_s: float = Field(gt=0)
+    reset_s: float = Field(gt=0, allow_inf_nan=False)
 
 
 class ModelConfig(BaseModel):
