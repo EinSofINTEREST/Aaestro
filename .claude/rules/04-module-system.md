@@ -693,6 +693,36 @@ spec:
    앞부분만 보내고 WARN `decision state truncated` (`truncated_slots` · `original_chars` ·
    `limit`, 값은 싣지 않는다) 를 남긴다. 배포 검증은 압축 선언 없는 리스트 필드를 읽는 노드를 경고한다
 
+### Node Approval — 노드 실행 전 사람의 결정
+
+노드가 `approval` 을 선언하면 그 노드는 실행되기 **전에** 멈추고 사람의 결정을 기다린다 (#362, #1001).
+
+```yaml
+nodes:
+  - id: publisher
+    agent: agents/writer@0.4.0
+    approval: before
+    approval_timeout_s: 3600    # 선택 — Gate.deadline 에 기록만 한다
+```
+
+1. **스키마** (`core/topology.py` `NodeSpec`): `approval` 은 `before` 만 받는다 — `after` 는 `VAL_002` 다 (#1002 에서 구현).
+   `approval_timeout_s` 는 양수 · 유한한 수이고 `approval` 이 있을 때만 쓸 수 있다. 서브그래프 노드 · decision 노드의
+   `approval` 과 service 그래프의 `approval` 도 `VAL_002` 다 (service 는 #1003).
+2. **영속 checkpointer 필수**: 대기는 checkpoint 에서 이어 가므로 `orchestrator.checkpointer` 가 `memory` 면
+   배포 검증 (`deploy.py` `_check_approval`) 과 run 제출 · 재개 · fork (`submit.py` `_reject_volatile_approval`) 가 같은
+   `GRAPH_001` 로 거절한다. run 저장소가 없어도 `GRAPH_001` 이다. 로컬 CLI (`aaestro run` · `deploy` · `validate`) 는
+   설정 `orchestrator.checkpointer` 가 `memory` 가 아닐 때만 영속으로 본다 — 설정 디렉토리가 없으면 `memory` 로 보고 거절한다.
+3. **대기**: 노드 러너의 가장 바깥에서 LangGraph `interrupt()` 를 건다 (`orchestrator/builder.py` `_gated`). interrupt
+   payload 에는 필드별 추정 토큰만 싣고 값은 싣지 않는다. 구동기가 interrupt 를 받으면 게이트 (`gate_id` 는 대기마다
+   새것) 를 기록하고 임대와 슬롯을 놓는다 — run 은 `waiting_human` 이다 (01 Mode Rules 2).
+4. **결정**: `POST /v1/runs/{run_id}/decisions` (`approve` · `reject` · `edit`). approve · edit 는 같은 thread 를
+   `Command(resume=…)` 로 잇는다 — 게이트 노드부터 실행하고 앞 노드는 다시 돌지 않는다. edit 의 `state_patch` 는
+   기록 전에 fork 와 같은 검증을 지난다. reject 는 run 을 `stopped` 로 끝낸다. 대기 중인 run 의 drain 은 게이트를
+   `drained` 로 닫고 run 을 `stopped` 로 만든다. 값 (`state_patch` · `reason`) 은 응답 · 로그에 싣지 않고 감사 로그
+   `approval decision recorded` 에는 필드 이름만 싣는다. 대기 중인 게이트와 state 미리보기는 `GET /v1/runs/{run_id}/gate`.
+5. **만료는 아직 없다**: `approval_timeout_s` 는 `Gate.deadline` 에 기록될 뿐 만료 처리는 하지 않는다 (#1004).
+   `state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
+
 ### State Compaction — 필드별 압축 정책
 
 상주 그래프의 리스트 필드는 iteration 마다 자라고, 그 state 가 매 노드의 프롬프트와 checkpoint 로
@@ -839,6 +869,8 @@ connections:
    - `connections` 의 caller/callee 가 모두 그래프 노드
    - decision 노드: 질문 참조가 그 노드 에이전트의 decisionset alias 로 해석되고, `state` 가
      질문의 조각과 일치하며, `output_map` 이 `decision.` 만 읽고, 조건 없는 out-edge 가 하나 있다
+   - `approval` 노드: `approval: before` 만, `approval_timeout_s` 는 `approval` 과 함께, 서브그래프 · decision 노드 · service
+     그래프에는 없다 (`VAL_002`). `orchestrator.checkpointer` 는 영속이어야 한다 (`GRAPH_001`, Node Approval)
    - `input_budget` · `response_budget`: `reference` 가 있으면 `orchestrator.state_artifact_root` 가 설정돼 있다
      (`GRAPH_001`). 토큰 모드 (레지스트리 없는 배포) 의 `response_budget` 은 `VAL_002`
    - `state.compaction`: 대상이 state schema 의 리스트 필드이고, `summarize` 는 원문 저장소

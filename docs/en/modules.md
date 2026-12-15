@@ -706,8 +706,8 @@ spec:
   declares `summarize` is rejected at deploy validation and again when a run starts
   (`GRAPH_001`; the message names the setting). **Cleanup**: nothing prunes these automatically —
   run `aaestro state-artifacts-prune` (e.g. from cron) to delete originals older than
-  `orchestrator.state_artifact_retention_days` (default 30). Originals of live (running or
-  draining) runs are kept, and if the run store (`orchestrator.run_store`) cannot be read nothing
+  `orchestrator.state_artifact_retention_days` (default 30). Originals of unfinished (running, draining or
+  waiting for an approval decision) runs are kept, and if the run store (`orchestrator.run_store`) cannot be read nothing
   is deleted and the command fails. Do not run it while the orchestrator is resuming or compacting
   those runs (avoid the cron time).
 - **The summary call**: the orchestrator calls the `compactor` agent once through the runtime,
@@ -815,6 +815,34 @@ connections:
   log says `within_budget=false`.
 - `reference` needs `orchestrator.state_artifact_root`; otherwise `GRAPH_001` at deploy validation and
   run start. A `response_budget` needs the access registry (token mode: `VAL_002`).
+
+### Node approval
+
+A node that declares `approval: before` stops **before** it runs, and a person decides (#362, #1001). Only mission
+graphs and agent nodes can; the first slice implements `before`.
+
+```yaml
+nodes:
+  - id: publisher
+    agent: agents/writer@0.4.0
+    approval: before
+    approval_timeout_s: 3600    # optional — recorded as the gate's deadline only
+```
+
+- **Schema.** `approval` takes only `before`; `approval: after` is `VAL_002` (not implemented yet).
+  `approval_timeout_s` is a positive finite number and needs `approval`. A subgraph node, a decision node or a
+  service graph that declares `approval` is `VAL_002`. Nothing expires a gate yet — the timeout is only written to
+  the gate's `deadline`.
+- **A durable checkpointer is required.** The wait continues from a checkpoint, so a graph with an `approval` node is
+  `GRAPH_001` when `orchestrator.checkpointer` is `memory` — at deploy validation, and again at run submit,
+  resume and fork (also when there is no run store). The local `aaestro run`, `deploy` and `validate` read the same
+  setting from the config; a missing config directory counts as `memory` and is rejected.
+- **The wait.** The run becomes `waiting_human`, records a gate (a new id every wait) and gives up its lease and
+  slot. The gate carries the estimated tokens of each state field, never the values.
+- **The decision** (`approve`, `reject`, `edit` — [API](api.md#post-v1runsrun_iddecisions), CLI `run-decide`) continues
+  the same thread from the gate node; earlier nodes do not run again. `reject` ends the run as `stopped`. Draining
+  a waiting run closes its gate and stops it.
+- `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.
 
 ## Agents — model resilience
 

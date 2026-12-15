@@ -202,7 +202,9 @@ RT_011:  이미 진행 중인 이미지 빌드 — 중복 요청 거부 (상태 
          저장소를 같이 쓰는 다른 프로세스의 빌드도 막고, 굽던 프로세스가 죽으면 임대 만료 뒤 풀린다 (#850)
 RT_012:  굽지 않았거나 빌드가 실패했거나 기록의 태그가 띄울 태그와 다른 커스텀 이미지 — 배포 거부 (상태 충돌, HTTP 409)
 
-GRAPH_001: 토폴로지 검증 실패 / 전달 예산 `reference` 를 둘 원문 저장소 (`orchestrator.state_artifact_root`) · 배포를 알 수 없음 (04 Delivery Budget, 노드 입력 · A2A 응답)
+GRAPH_001: 토폴로지 검증 실패 / 전달 예산 `reference` 를 둘 원문 저장소 (`orchestrator.state_artifact_root`) · 배포를 알 수 없음 (04 Delivery Budget, 노드 입력 · A2A 응답) /
+           `approval` 노드가 있는데 checkpointer 가 영속이 아님 (`orchestrator.checkpointer: memory` 또는 run 저장소 없음 —
+           배포 검증과 run 제출 · 재개 · fork 가 같은 코드, 04 Node Approval) / 결정을 이을 슬롯이 없음 (결정은 기록하지 않는다, #1001)
 GRAPH_002: Node 실행 실패 (에이전트 에러 wrapping)
 GRAPH_003: State schema 불일치 / 병합 실패 — superstep 병합 실패 (병렬 노드의 같은 키 쓰기, LangGraph
            `InvalidUpdateError`) 도 이 코드다. 실행과 남은 쓰기를 다시 적용하는 재개 읽기 모두 (#845)
@@ -216,7 +218,8 @@ GRAPH_006: Run 상태가 요청한 조작과 맞지 않음 (상태 충돌, HTTP 
            (#1000 — 결정만 잇는다). 새 제출의 run id 에 기록이 이미 있어도 이 코드다. run 이 시작한 그래프
            버전 (`RunRecord.graph_version`) 과 카탈로그의 현재 버전이 다른 재개도 임대를 가져가기 전에 이
            코드다 (#975, `details.recorded` · `current` — 버전을 기록하기 전의 기록은 대조하지 않고, 버전을
-           올리지 않고 고친 그래프는 잡지 못한다)
+           올리지 않고 고친 그래프는 잡지 못한다). 승인 게이트의 결정도 이 코드다 (#1001) — 대기 중이 아닌 run ·
+           대기 중인 것과 다른 게이트 · 이미 결정된 게이트 · 동시 결정에서 진 쪽
 
 MOD_001: 모듈 ref 해석 실패
 MOD_002: 모듈 버전/의존성 충돌 / 에이전트 ↔ promptset 조합 불일치 (노드 · `default` · `system` 템플릿 부재) /
@@ -235,7 +238,10 @@ MEM_004: 조회 · 검색 실패 / 인덱스 손상 — 저장소의 읽기 쿼�
          연결 · 잠금류 일시 장애는 retryable, 손상된 행 · 무결성 · 프로그래밍 오류는 아니다
 
 VAL_001: 필수 필드 누락
-VAL_002: 필드 형식 오류 / 렌더할 수 없는 태스크 입력 — 너무 깊은 중첩, 출력할 수 없는 수,
+VAL_002: 필드 형식 오류 / 노드 `approval` 선언 위반 (`approval: after` — 아직 지원하지 않는다, `approval_timeout_s` 가
+         양수 · 유한이 아니거나 `approval` 없이 선언, 서브그래프 · decision 노드 · service 그래프의 `approval`, 04 Node
+         Approval) / 승인 결정 본문 위반 (`by` 규칙 위반, `reason` 1000자 초과 · 제어 문자, 게이트 id 형식, edit 의
+         `state_patch` 가 fork 와 같은 검증을 어김) / 렌더할 수 없는 태스크 입력 — 너무 깊은 중첩, 출력할 수 없는 수,
          결과가 상한을 넘을 연산 (`details.kind: operation`), 템플릿의 글이 반복문으로 부풀어 렌더
          상한을 넘은 경우 (`details.kind: output`), 입력이 잘린 렌더에서의 표현식 실패 (04 Promptset
          Rules 2 — 값 출력이 예산을 넘는 것은 에러가 아니라 생략이다). 렌더의 시간 · 메모리 상한 초과
@@ -568,6 +574,7 @@ aaestro_agent_health{agent, replica, deployment}        # Gauge: 1 healthy / 0 u
 # Orchestrator metrics
 aaestro_runs_active{graph, mode}                         # Gauge — mode: mission|service
 aaestro_runs_total{graph, mode, status}
+aaestro_approval_decisions_total{graph, verdict}         # verdict: approve|reject|edit|drained — 승인 게이트 결정 (#362). 기동 때 0 으로 노출하지 않는다
 aaestro_node_duration_seconds{graph, node_id}
 aaestro_checkpoint_operations_total{operation, status}   # save = aput · aput_writes, load = aget_tuple (orchestrator/checkpoint.py instrument_checkpointer). operation × failed 는 기동 때 0 으로 먼저 노출 — CheckpointFailures 의 rate() 가 첫 실패를 놓치지 않게 (#858)
 
