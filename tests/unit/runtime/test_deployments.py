@@ -1286,6 +1286,53 @@ async def test_reattach_marks_a_deployment_with_lost_hardening_lost_and_moves_on
     await second.launcher.stop_all()
 
 
+async def test_reattach_lost_after_a_teardown_wrote_stopped_keeps_stopped(workspace, healthy):
+    """재부착이 격리 대조를 기다리는 사이 해체가 STOPPED 를 적으면 LOST 로 덮지 않는다 (#995)."""
+    catalog = Catalog.under(workspace)
+    store = InMemoryDeploymentStore()
+    first_docker = TrackingDocker()
+
+    def manager_with(client) -> DeploymentManager:
+        return DeploymentManager(
+            catalog=catalog,
+            author=Author(catalog=catalog),
+            store=store,
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
+            launcher=AgentLauncher(
+                engine=DockerEngine(client=client, network="agents", internal=True),
+                health_interval_s=10.0,
+                health_sleep=Tick(),
+            ),
+            ready_poll_s=0.0,
+            sleep=NoSleep(),
+        )
+
+    first = manager_with(first_docker)
+    record = await first.deploy("two")
+    await first.launcher.stop_all()
+
+    class TornDownMeanwhile(TrackingDocker):
+        def hardening_of(self, container_id: str) -> dict:
+            # 대조가 기다리는 지점에서 다른 해체가 끝난다 — 저장된 기록이 STOPPED 가 된다
+            stored = store.get(record.deployment_id)
+            store.upsert(dataclasses.replace(stored, status=DeploymentStatus.STOPPED))
+            found = super().hardening_of(container_id)
+            found["Privileged"] = True  # 대조가 실패해 재부착이 LOST 로 닫으려 한다
+            return found
+
+    later = TornDownMeanwhile(attached=("agents",))
+    later.created = list(first_docker.created)
+    second = manager_with(later)
+
+    with structlog.testing.capture_logs() as logs:
+        touched = await second.reattach()
+
+    assert store.get(record.deployment_id).status == DeploymentStatus.STOPPED
+    assert [r for r in touched if r.deployment_id == record.deployment_id] == []
+    assert not [e for e in logs if e["event"] == "deployment lost"]
+    await second.launcher.stop_all()
+
+
 async def test_reattach_marks_a_deployment_whose_agent_left_the_graph_lost(workspace, healthy):
     """배포 뒤 그래프에서 빠진 노드는 기대값을 유도할 선언이 없다 — 확인 불가가 아니라 재구성 불가.
 

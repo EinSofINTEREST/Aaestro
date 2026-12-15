@@ -1347,13 +1347,17 @@ class DeploymentManager:
                 # 붙기 전에 쥔다 — lost 로 두는 어떤 경로든 컨테이너는 남아 포트를 쥔다 (#671)
                 conflict = await self._reserve_ports(record)
                 if conflict is not None and record.status == DeploymentStatus.READY:
-                    await self._mark_lost(record, f"a2a port already held: {conflict}", touched)
+                    await self._mark_lost(
+                        record, f"a2a port already held: {conflict}", touched, if_unchanged=True
+                    )
                     self._revoke_orphaned_identities(record)
                     continue
                 if not named and record.status == DeploymentStatus.READY:
                     # 뒤의 단계가 해시 이름을 표에 먼저 적으면 옛 이름을 다시는 넘겨받지 못한다 —
                     # 여기서 닫고 다음 재부착 · 해체가 다시 넘겨받는다
-                    await self._mark_lost(record, "former container names not adopted", touched)
+                    await self._mark_lost(
+                        record, "former container names not adopted", touched, if_unchanged=True
+                    )
                     self._revoke_orphaned_identities(record)
                     continue
             if record.status == DeploymentStatus.STARTING:
@@ -1374,7 +1378,10 @@ class DeploymentManager:
                 # 선언이나 secrets 가 사라졌으면 다시 세울 수 없다 — 붙지 않고
                 # 운영자에게 보인다. 조용히 붙이면 첫 재시작에서 넘어진다
                 await self._mark_lost(
-                    record, f"cannot rebuild from declarations: {err.message}", touched
+                    record,
+                    f"cannot rebuild from declarations: {err.message}",
+                    touched,
+                    if_unchanged=True,
                 )
                 # 격리를 대조하지 못한 컨테이너도 신원으로 메모리·peer·모델에 닿지 못하게 한다
                 self._revoke_orphaned_identities(record)
@@ -1384,7 +1391,10 @@ class DeploymentManager:
             unready = await self._resume_sidecars(restart_args)
             if unready:
                 await self._mark_lost(
-                    record, f"mcp sidecars not restored: {', '.join(unready)}", touched
+                    record,
+                    f"mcp sidecars not restored: {', '.join(unready)}",
+                    touched,
+                    if_unchanged=True,
                 )
                 continue
             missing = []
@@ -1423,7 +1433,9 @@ class DeploymentManager:
                     await self.launcher.release(
                         agent.name, deployment=record.deployment_id, replica=agent.replica
                     )
-                await self._mark_lost(record, f"containers missing: {', '.join(missing)}", touched)
+                await self._mark_lost(
+                    record, f"containers missing: {', '.join(missing)}", touched, if_unchanged=True
+                )
                 # 붙지 못한 배포의 신원이 남지 않게 — 경화 불일치 lost 와 같다
                 self._revoke_orphaned_identities(record)
             else:
@@ -1631,7 +1643,10 @@ class DeploymentManager:
                 "deployment not reattached — agent is no longer in the graph", agent=dropped[0]
             )
             await self._mark_lost(
-                record, "cannot rebuild from declarations: agent is no longer in the graph", touched
+                record,
+                "cannot rebuild from declarations: agent is no longer in the graph",
+                touched,
+                if_unchanged=True,
             )
             self._revoke_orphaned_identities(record)
             return False
@@ -1667,7 +1682,9 @@ class DeploymentManager:
                 **extra,
             )
             detail = f" ({', '.join(extra['fields'])})" if extra else ""
-            await self._mark_lost(record, f"{reason}: {agent.name}{detail}", touched)
+            await self._mark_lost(
+                record, f"{reason}: {agent.name}{detail}", touched, if_unchanged=True
+            )
             self._revoke_orphaned_identities(record)
             return False
         return True
@@ -1881,9 +1898,25 @@ class DeploymentManager:
                     "canceled deployment left in starting", error_code=err.code
                 )
 
+    def _put_if_unchanged(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
+        """읽은 기록이 그대로일 때만 쓴다 — 아니면 False (`_write_refreshed` 와 같은 대조)."""
+        with self._record_writes:
+            if self.store.get(seen.deployment_id) != seen:
+                return False
+            self.store.upsert(record)
+            return True
+
     async def _mark_lost(
-        self, record: DeploymentRecord, reason: str, touched: list[DeploymentRecord]
+        self,
+        record: DeploymentRecord,
+        reason: str,
+        touched: list[DeploymentRecord],
+        *,
+        if_unchanged: bool = False,
     ) -> None:
+        """LOST 를 쓴다. ``if_unchanged`` 면 읽은 기록이 그대로일 때만 — 재부착이 기다리는 사이
+        해체 · 되감기가 적은 결과를 옛 기록으로 덮지 않게 (#995). 되감기 · 해체는 자기 결과를
+        의도적으로 덮으므로 조건 없이 쓴다."""
         lost = DeploymentRecord(
             **{
                 **record.__dict__,
@@ -1892,7 +1925,14 @@ class DeploymentManager:
                 "updated_at": _now(),
             }
         )
-        await _settle(self._put, lost)
+        if if_unchanged:
+            if not await _settle(self._put_if_unchanged, record, lost):
+                self._bind_log(record).debug(
+                    "deployment not marked lost; record changed while reattaching", reason=reason
+                )
+                return
+        else:
+            await _settle(self._put, lost)
         touched.append(lost)
         self._bind_log(lost).warning("deployment lost", reason=reason)
 
