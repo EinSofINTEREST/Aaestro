@@ -1333,6 +1333,134 @@ async def test_reattach_lost_after_a_teardown_wrote_stopped_keeps_stopped(worksp
     await second.launcher.stop_all()
 
 
+@pytest.mark.parametrize("refreshed", [True, False])
+async def test_reattach_revokes_identities_only_when_it_wrote_lost(workspace, healthy, refreshed):
+    """조건부 LOST 가 다른 매니저의 READY 갱신에 지면 신원을 그대로 둔다 — 이기면 회수 (#995)."""
+    catalog = Catalog.under(workspace)
+    store = InMemoryDeploymentStore()
+    first_docker = TrackingDocker()
+
+    def manager_with(client) -> DeploymentManager:
+        return DeploymentManager(
+            catalog=catalog,
+            author=Author(catalog=catalog),
+            store=store,
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
+            launcher=AgentLauncher(
+                engine=DockerEngine(client=client, network="agents", internal=True),
+                health_interval_s=10.0,
+                health_sleep=Tick(),
+            ),
+            ready_poll_s=0.0,
+            sleep=NoSleep(),
+        )
+
+    first = manager_with(first_docker)
+    registry = with_access(first)
+    record = await first.deploy("two")
+    await first.launcher.stop_all()
+
+    class RefreshedMeanwhile(TrackingDocker):
+        def hardening_of(self, container_id: str) -> dict:
+            if refreshed:
+                # 대조가 기다리는 사이 다른 매니저가 같은 배포를 READY 로 맞춰 적는다
+                stored = store.get(record.deployment_id)
+                store.upsert(dataclasses.replace(stored, error="refreshed elsewhere"))
+            found = super().hardening_of(container_id)
+            found["Privileged"] = True
+            return found
+
+    later = RefreshedMeanwhile(attached=("agents",))
+    later.created = list(first_docker.created)
+    second = manager_with(later)
+    second.access = registry
+
+    await second.reattach()
+
+    credential = record.agents[0].access_credential
+    if refreshed:
+        assert store.get(record.deployment_id).status == DeploymentStatus.READY
+        assert registry.identify(credential) == record.agents[0].name
+    else:
+        assert store.get(record.deployment_id).status == DeploymentStatus.LOST
+        with pytest.raises(AaestroError):
+            registry.identify(credential)
+    await second.launcher.stop_all()
+
+
+@pytest.mark.parametrize("moment", ["before", "during", "after"])
+async def test_reattach_raced_by_a_teardown_around_sidecars_leaves_nothing_behind(
+    workspace, docker, healthy, monkeypatch, moment
+):
+    """사이드카 재개 직전 · 도중 · 직후에 해체가 끝나면 이 재부착이 세운 것 — 사이드카 · 레플리카 ·
+    포트 — 이 남지 않는다. 다음 해체는 STOPPED 를 보고 바로 반환하므로 치울 쪽이 없다 (#995).
+
+    before: 격리 대조 중 (재개 전 확인이 잡는다) / during: 재개 도중 (재개 뒤 확인이 잡는다) /
+    after: 재개 뒤 레플리카 컨테이너까지 지워짐 (조건부 LOST 가 지고 되돌린다).
+    """
+    from aaestro.runtime.sidecars import McpSidecars
+
+    wired_workspace(workspace)
+    doc = agent_doc("alpha")
+    doc["spec"]["a2a"] = {"enabled": True}
+    doc["spec"]["mcp"] = {
+        "servers": [
+            {"name": "search", "transport": "streamable-http", "sidecar": {"image": "mcp/s:0.3.0"}}
+        ]
+    }
+    write(workspace / "agents" / "alpha" / "manifest.yaml", doc)
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    record = await first.deploy("wired")
+    await first.launcher.stop_all()
+
+    def stopped() -> None:
+        stored = store.get(record.deployment_id)
+        store.upsert(dataclasses.replace(stored, status=DeploymentStatus.STOPPED))
+
+    class TornDownWhileChecking(TrackingDocker):
+        def hardening_of(self, container_id: str) -> dict:
+            if moment == "before" and self.find(sidecar_name(record)) is not None:
+                self.removed.append(self.find(sidecar_name(record)))  # 해체가 사이드카를 지운다
+                stopped()
+            return super().hardening_of(container_id)
+
+    later = TornDownWhileChecking()
+    later.created = list(docker.created)
+    created_before = len(later.created)
+    second = wired_manager(workspace, later, store)
+    original = McpSidecars.start
+
+    async def racing(self, manifest, agent_env, *, deployment, reuse=False):
+        if manifest.name == "alpha" and moment != "before":
+            later.removed.append(later.find(sidecar_name(record)))  # 해체가 지운 자리
+            if moment == "after":
+                later.removed.append(later.find(created_name(later, "alpha")))
+            else:
+                stopped()
+        await original(self, manifest, agent_env, deployment=deployment, reuse=reuse)
+        if manifest.name == "alpha" and moment == "after":
+            stopped()  # 다시 세운 사이드카를 해체는 보지 못했다
+
+    monkeypatch.setattr(McpSidecars, "start", racing)
+
+    touched = await second.reattach()
+
+    assert store.get(record.deployment_id).status == DeploymentStatus.STOPPED
+    assert [r for r in touched if r.deployment_id == record.deployment_id] == []
+    assert later.find(sidecar_name(record)) is None, "되살린 사이드카가 남았다"
+    if moment == "before":
+        # 재개 전에 바뀐 기록을 보면 사이드카를 아예 다시 세우지 않는다
+        made = [c.get("name") for c in later.created[created_before:]]
+        assert sidecar_name(record) not in made
+    ports = second.launcher.ports
+    assert ports is not None
+    assert not [k for k in ports.assigned if k.startswith(record.deployment_id)]
+    assert not [k for k in second.launcher.launched if k[0] == record.deployment_id]
+    assert not [k for k in second.launcher.sidecars_reserved if k[0] == record.deployment_id]
+    await second.launcher.stop_all()
+
+
 async def test_reattach_marks_a_deployment_whose_agent_left_the_graph_lost(workspace, healthy):
     """배포 뒤 그래프에서 빠진 노드는 기대값을 유도할 선언이 없다 — 확인 불가가 아니라 재구성 불가.
 

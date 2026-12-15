@@ -1347,18 +1347,18 @@ class DeploymentManager:
                 # 붙기 전에 쥔다 — lost 로 두는 어떤 경로든 컨테이너는 남아 포트를 쥔다 (#671)
                 conflict = await self._reserve_ports(record)
                 if conflict is not None and record.status == DeploymentStatus.READY:
-                    await self._mark_lost(
-                        record, f"a2a port already held: {conflict}", touched, if_unchanged=True
-                    )
-                    self._revoke_orphaned_identities(record)
+                    if await self._reattach_lost(
+                        record, f"a2a port already held: {conflict}", touched
+                    ):
+                        self._revoke_orphaned_identities(record)
                     continue
                 if not named and record.status == DeploymentStatus.READY:
                     # 뒤의 단계가 해시 이름을 표에 먼저 적으면 옛 이름을 다시는 넘겨받지 못한다 —
                     # 여기서 닫고 다음 재부착 · 해체가 다시 넘겨받는다
-                    await self._mark_lost(
-                        record, "former container names not adopted", touched, if_unchanged=True
-                    )
-                    self._revoke_orphaned_identities(record)
+                    if await self._reattach_lost(
+                        record, "former container names not adopted", touched
+                    ):
+                        self._revoke_orphaned_identities(record)
                     continue
             if record.status == DeploymentStatus.STARTING:
                 # 기동 도중 죽은 배포다 — 붙일 기록(신원 포함)이 없으니 발급된 신원만 남는다
@@ -1377,24 +1377,25 @@ class DeploymentManager:
             except AaestroError as err:
                 # 선언이나 secrets 가 사라졌으면 다시 세울 수 없다 — 붙지 않고
                 # 운영자에게 보인다. 조용히 붙이면 첫 재시작에서 넘어진다
-                await self._mark_lost(
-                    record,
-                    f"cannot rebuild from declarations: {err.message}",
-                    touched,
-                    if_unchanged=True,
-                )
-                # 격리를 대조하지 못한 컨테이너도 신원으로 메모리·peer·모델에 닿지 못하게 한다
-                self._revoke_orphaned_identities(record)
+                if await self._reattach_lost(
+                    record, f"cannot rebuild from declarations: {err.message}", touched
+                ):
+                    # 격리를 대조하지 못한 컨테이너도 신원으로 메모리·peer·모델에 닿지 못하게 한다
+                    self._revoke_orphaned_identities(record)
                 continue
             if not await self._isolated(record, restart_args, touched):
                 continue
+            if not await _settle(self._unchanged, record):
+                # 기다리는 사이 해체 · 되감기가 기록을 바꿨다 — 사이드카를 다시 세우지 않는다 (#995)
+                await self._undo_reattach(record, adopted=(), sidecars=False)
+                continue
             unready = await self._resume_sidecars(restart_args)
             if unready:
-                await self._mark_lost(
+                await self._reattach_lost(
                     record,
                     f"mcp sidecars not restored: {', '.join(unready)}",
                     touched,
-                    if_unchanged=True,
+                    sidecars=True,
                 )
                 continue
             missing = []
@@ -1433,11 +1434,18 @@ class DeploymentManager:
                     await self.launcher.release(
                         agent.name, deployment=record.deployment_id, replica=agent.replica
                     )
-                await self._mark_lost(
-                    record, f"containers missing: {', '.join(missing)}", touched, if_unchanged=True
-                )
-                # 붙지 못한 배포의 신원이 남지 않게 — 경화 불일치 lost 와 같다
-                self._revoke_orphaned_identities(record)
+                if await self._reattach_lost(
+                    record,
+                    f"containers missing: {', '.join(missing)}",
+                    touched,
+                    adopted=adopted,
+                    sidecars=True,
+                ):
+                    # 붙지 못한 배포의 신원이 남지 않게 — 경화 불일치 lost 와 같다
+                    self._revoke_orphaned_identities(record)
+            elif not await _settle(self._unchanged, record):
+                # 붙이는 사이 해체 · 되감기가 끝났다 — 붙인 것을 되돌리고 그 결과를 둔다 (#995)
+                await self._undo_reattach(record, adopted=adopted, sidecars=True)
             else:
                 touched.append(await self._refresh(record))
         return touched
@@ -1642,13 +1650,10 @@ class DeploymentManager:
             self._bind_log(record).error(
                 "deployment not reattached — agent is no longer in the graph", agent=dropped[0]
             )
-            await self._mark_lost(
-                record,
-                "cannot rebuild from declarations: agent is no longer in the graph",
-                touched,
-                if_unchanged=True,
-            )
-            self._revoke_orphaned_identities(record)
+            if await self._reattach_lost(
+                record, "cannot rebuild from declarations: agent is no longer in the graph", touched
+            ):
+                self._revoke_orphaned_identities(record)
             return False
         for agent in record.agents:
             try:
@@ -1682,10 +1687,8 @@ class DeploymentManager:
                 **extra,
             )
             detail = f" ({', '.join(extra['fields'])})" if extra else ""
-            await self._mark_lost(
-                record, f"{reason}: {agent.name}{detail}", touched, if_unchanged=True
-            )
-            self._revoke_orphaned_identities(record)
+            if await self._reattach_lost(record, f"{reason}: {agent.name}{detail}", touched):
+                self._revoke_orphaned_identities(record)
             return False
         return True
 
@@ -1898,6 +1901,11 @@ class DeploymentManager:
                     "canceled deployment left in starting", error_code=err.code
                 )
 
+    def _unchanged(self, seen: DeploymentRecord) -> bool:
+        """저장된 기록이 읽은 기록과 같은가 — 스레드에서 부른다 (`_settle`)."""
+        with self._record_writes:
+            return self.store.get(seen.deployment_id) == seen
+
     def _put_if_unchanged(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
         """읽은 기록이 그대로일 때만 쓴다 — 아니면 False (`_write_refreshed` 와 같은 대조)."""
         with self._record_writes:
@@ -1906,6 +1914,75 @@ class DeploymentManager:
             self.store.upsert(record)
             return True
 
+    async def _reattach_lost(
+        self,
+        record: DeploymentRecord,
+        reason: str,
+        touched: list[DeploymentRecord],
+        *,
+        adopted: Sequence[DeployedAgent] = (),
+        sidecars: bool = False,
+    ) -> bool:
+        """재부착의 LOST — 읽은 기록이 그대로일 때만 쓴다. 지면 이 재부착이 만든 것을 되돌린다.
+
+        Returns:
+            LOST 를 썼으면 True — 호출자는 그때만 LOST 를 전제로 한 뒷일 (신원 회수) 을 한다.
+            지면 False: 이긴 기록 (READY 갱신 · 해체 · 되감기) 이 그 몫을 정한다 (#995).
+        """
+        if await self._mark_lost(record, reason, touched, if_unchanged=True):
+            return True
+        await self._undo_reattach(record, adopted=adopted, sidecars=sidecars)
+        return False
+
+    async def _undo_reattach(
+        self, record: DeploymentRecord, *, adopted: Sequence[DeployedAgent], sidecars: bool
+    ) -> None:
+        """기다리는 사이 기록이 바뀐 배포에서 이 재부착이 만든 것을 되돌린다 (#995).
+
+        해체 · 되감기가 끝낸 배포 (STOPPED · FAILED · 기록 없음) 는 다시 치울 쪽이 없다 — 붙인
+        레플리카 · 되살린 사이드카 · 쥔 포트 · 적은 이름을 지운다. 그 밖 (READY · LOST) 은 기록을 쓴
+        쪽이 이어받으므로 붙인 레플리카만 감시에서 빼고 컨테이너 · 포트는 남긴다 (#671). 정리 하나의
+        실패는 WARN 으로 남기고 재부착을 넘어뜨리지 않는다 — 해체가 이미 지운 것일 수 있다.
+        """
+        deployment_id = record.deployment_id
+        stored = await _settle(self.store.get, deployment_id)
+        if stored is not None and stored.status not in (
+            DeploymentStatus.STOPPED,
+            DeploymentStatus.FAILED,
+        ):
+            for agent in adopted:
+                await self.launcher.release(
+                    agent.name, deployment=deployment_id, replica=agent.replica
+                )
+            return
+        bound = self._bind_log(record)
+        for name in dict.fromkeys(agent.name for agent in adopted):
+            try:
+                await self.launcher.stop(name, deployment=deployment_id)
+            except Exception as err:  # noqa: BLE001 — 다른 정리는 계속한다; 로그로 드러낸다
+                bound.warning(
+                    "replica adopted by an outdated reattach not stopped",
+                    agent=name,
+                    error_code=_code(err),
+                    error=type(err).__name__,
+                )
+        if sidecars:
+            for name in sorted(_agents_declared(record)):
+                if await self._stop_sidecars(name, deployment_id):
+                    bound.warning(
+                        "sidecars restored by an outdated reattach not removed", agent=name
+                    )
+                else:
+                    self.launcher.release_sidecars(name, deployment=deployment_id)
+        ports = self.launcher.ports
+        if ports is not None:
+            for agent in record.agents:
+                if agent.a2a_port is not None:
+                    ports.release(
+                        deployment_id, agent.name, replica=agent.replica, port=agent.a2a_port
+                    )
+        await _settle(self.store.drop_names, deployment_id)
+
     async def _mark_lost(
         self,
         record: DeploymentRecord,
@@ -1913,7 +1990,7 @@ class DeploymentManager:
         touched: list[DeploymentRecord],
         *,
         if_unchanged: bool = False,
-    ) -> None:
+    ) -> bool:
         """LOST 를 쓴다. ``if_unchanged`` 면 읽은 기록이 그대로일 때만 — 재부착이 기다리는 사이
         해체 · 되감기가 적은 결과를 옛 기록으로 덮지 않게 (#995). 되감기 · 해체는 자기 결과를
         의도적으로 덮으므로 조건 없이 쓴다."""
@@ -1930,11 +2007,12 @@ class DeploymentManager:
                 self._bind_log(record).debug(
                     "deployment not marked lost; record changed while reattaching", reason=reason
                 )
-                return
+                return False
         else:
             await _settle(self._put, lost)
         touched.append(lost)
         self._bind_log(lost).warning("deployment lost", reason=reason)
+        return True
 
     # --- 내부 --------------------------------------------------------------
 
