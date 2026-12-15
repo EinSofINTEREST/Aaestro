@@ -732,6 +732,11 @@ class DeploymentManager:
     plane 의 기동 소유를 기록하게 되면 그 기록으로 가린다."""
     _rolling_back: set[str] = field(default_factory=set, init=False, repr=False)
     """되감기에 들어간 기동의 배포 id — 해체는 이것을 끊지 않고 끝나기만 기다린다."""
+    _reattach_reserved: dict[str, list[tuple[str, int, int]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    """배포 id → 재부착의 `_reserve_ports` 가 새로 잡은 (에이전트, 레플리카, 포트) — 이미 쥐고 있던
+    것은 들지 않는다. `_undo_reattach` 가 이것만 놓는다 (#995)."""
     _record_writes: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """이 매니저의 기록 쓰기를 직렬화한다 (#825). 쓰기는 스레드에서 돌므로 (``_settle``) 다시 읽고
     조건을 보고 쓰는 구간 (`_write_refreshed` · `_abandon`) 이 다른 쓰기와 섞이지 않게 한다.
@@ -1448,6 +1453,8 @@ class DeploymentManager:
                 await self._undo_reattach(record, adopted=adopted, sidecars=True)
             else:
                 touched.append(await self._refresh(record))
+        # 되돌리기에 쓰이지 않은 기록은 재부착이 끝나면 쓸모가 없다
+        self._reattach_reserved.clear()
         return touched
 
     async def _mine(self, container_id: str, deployment_id: str, *, agent: str) -> bool | None:
@@ -1571,6 +1578,7 @@ class DeploymentManager:
         if ports is None:
             return None
         conflict: str | None = None
+        reserved = self._reattach_reserved[record.deployment_id] = []
         for agent in record.agents:
             if agent.a2a_port is None:
                 continue
@@ -1580,10 +1588,13 @@ class DeploymentManager:
                 found = "unknown"
             if found is None:
                 continue
+            held = ports.held(record.deployment_id, agent.name, replica=agent.replica)
             try:
                 ports.reserve(
                     record.deployment_id, agent.name, agent.a2a_port, replica=agent.replica
                 )
+                if held is None:
+                    reserved.append((agent.name, agent.replica, agent.a2a_port))
             except AaestroError as err:
                 self._bind_log(record).error(
                     "a2a port of a live container is held by another replica",
@@ -1937,36 +1948,55 @@ class DeploymentManager:
     async def _undo_reattach(
         self, record: DeploymentRecord, *, adopted: Sequence[DeployedAgent], sidecars: bool
     ) -> None:
-        """기다리는 사이 기록이 바뀐 배포에서 이 재부착이 만든 것을 되돌린다 (#995).
+        """기다리는 사이 기록이 바뀐 배포에서 이 재부착이 만든 것만 되돌린다 (#995).
 
         해체 · 되감기가 끝낸 배포 (STOPPED · FAILED · 기록 없음) 는 다시 치울 쪽이 없다 — 붙인
-        레플리카 · 되살린 사이드카 · 쥔 포트 · 적은 이름을 지운다. 그 밖 (READY · LOST) 은 기록을 쓴
-        쪽이 이어받으므로 붙인 레플리카만 감시에서 빼고 컨테이너 · 포트는 남긴다 (#671). 정리 하나의
+        레플리카 · 되살린 사이드카 · 새로 잡은 포트 · 이름 표를 지운다. 지우지 못한 레플리카 ·
+        사이드카는 launcher 가 포트 · 몫을 쥔 채 남긴다. 그 밖 (READY · LOST) 은 기록을 쓴 쪽이
+        이어받으므로 붙인 레플리카만 감시에서 빼고 컨테이너 · 포트는 남긴다 (#671). 정리 하나의
         실패는 WARN 으로 남기고 재부착을 넘어뜨리지 않는다 — 해체가 이미 지운 것일 수 있다.
+        shortcut: 지우기 직전마다 기록을 다시 읽지만 그 읽기와 지우기 사이의 변경은 막지 못한다,
+        저장소의 조건부 정리로 닫는다 (#1015).
         """
         deployment_id = record.deployment_id
-        stored = await _settle(self.store.get, deployment_id)
-        if stored is not None and stored.status not in (
-            DeploymentStatus.STOPPED,
-            DeploymentStatus.FAILED,
-        ):
+        bound = self._bind_log(record)
+        reserved = self._reattach_reserved.pop(deployment_id, [])
+        if not await self._ended(deployment_id):
             for agent in adopted:
-                await self.launcher.release(
+                try:
+                    await self.launcher.release(
+                        agent.name, deployment=deployment_id, replica=agent.replica
+                    )
+                except Exception as err:  # noqa: BLE001 — 다른 배포의 재부착은 계속한다
+                    bound.warning(
+                        "replica adopted by an outdated reattach not released",
+                        agent=agent.name,
+                        replica=agent.replica,
+                        error_code=_code(err),
+                        error=type(err).__name__,
+                    )
+            return
+        for agent in adopted:
+            try:
+                # 이 재부착이 붙인 레플리카만 — 포트는 제거에 성공했을 때 launcher 가 놓는다
+                await self.launcher.stop(
                     agent.name, deployment=deployment_id, replica=agent.replica
                 )
-            return
-        bound = self._bind_log(record)
-        for name in dict.fromkeys(agent.name for agent in adopted):
-            try:
-                await self.launcher.stop(name, deployment=deployment_id)
             except Exception as err:  # noqa: BLE001 — 다른 정리는 계속한다; 로그로 드러낸다
                 bound.warning(
                     "replica adopted by an outdated reattach not stopped",
-                    agent=name,
+                    agent=agent.name,
+                    replica=agent.replica,
                     error_code=_code(err),
                     error=type(err).__name__,
                 )
-        if sidecars:
+        ports = self.launcher.ports
+        if ports is not None:
+            attached = {(agent.name, agent.replica) for agent in adopted}
+            for name, replica, port in reserved:
+                if (name, replica) not in attached:  # 붙이기 전에 예약만 한 것
+                    ports.release(deployment_id, name, replica=replica, port=port)
+        if sidecars and await self._ended(deployment_id):
             for name in sorted(_agents_declared(record)):
                 if await self._stop_sidecars(name, deployment_id):
                     bound.warning(
@@ -1974,14 +2004,24 @@ class DeploymentManager:
                     )
                 else:
                     self.launcher.release_sidecars(name, deployment=deployment_id)
-        ports = self.launcher.ports
-        if ports is not None:
-            for agent in record.agents:
-                if agent.a2a_port is not None:
-                    ports.release(
-                        deployment_id, agent.name, replica=agent.replica, port=agent.a2a_port
-                    )
-        await _settle(self.store.drop_names, deployment_id)
+        if not await self._ended(deployment_id):
+            return
+        try:
+            await _settle(self.store.drop_names, deployment_id)
+        except Exception as err:  # noqa: BLE001 — 다음 해체 · 재배포가 다시 지운다
+            bound.warning(
+                "container names of an outdated reattach not dropped",
+                error_code=_code(err),
+                error=type(err).__name__,
+            )
+
+    async def _ended(self, deployment_id: str) -> bool:
+        """저장된 기록이 해체 · 되감기로 끝났는가 (STOPPED · FAILED · 기록 없음)."""
+        stored = await _settle(self.store.get, deployment_id)
+        return stored is None or stored.status in (
+            DeploymentStatus.STOPPED,
+            DeploymentStatus.FAILED,
+        )
 
     async def _mark_lost(
         self,

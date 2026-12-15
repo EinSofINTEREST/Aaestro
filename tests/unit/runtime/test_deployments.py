@@ -1388,15 +1388,16 @@ async def test_reattach_revokes_identities_only_when_it_wrote_lost(workspace, he
     await second.launcher.stop_all()
 
 
-@pytest.mark.parametrize("moment", ["before", "during", "after"])
+@pytest.mark.parametrize("moment", ["before", "during", "after", "missing"])
 async def test_reattach_raced_by_a_teardown_around_sidecars_leaves_nothing_behind(
     workspace, docker, healthy, monkeypatch, moment
 ):
     """사이드카 재개 직전 · 도중 · 직후에 해체가 끝나면 이 재부착이 세운 것 — 사이드카 · 레플리카 ·
     포트 — 이 남지 않는다. 다음 해체는 STOPPED 를 보고 바로 반환하므로 치울 쪽이 없다 (#995).
 
-    before: 격리 대조 중 (재개 전 확인이 잡는다) / during: 재개 도중 (재개 뒤 확인이 잡는다) /
-    after: 재개 뒤 레플리카 컨테이너까지 지워짐 (조건부 LOST 가 지고 되돌린다).
+    before: 격리 대조 중 (재개 전 확인이 잡는다) / during: 재개 도중 / after: 재개 직후 (둘 다
+    레플리카를 실제로 붙인 뒤 확인이 잡아 되돌린다) / missing: 재개 뒤 레플리카 컨테이너까지 지워짐
+    (조건부 LOST 가 지고 되돌린다).
     """
     from aaestro.runtime.sidecars import McpSidecars
 
@@ -1434,15 +1435,16 @@ async def test_reattach_raced_by_a_teardown_around_sidecars_leaves_nothing_behin
     async def racing(self, manifest, agent_env, *, deployment, reuse=False):
         if manifest.name == "alpha" and moment != "before":
             later.removed.append(later.find(sidecar_name(record)))  # 해체가 지운 자리
-            if moment == "after":
+            if moment == "missing":
                 later.removed.append(later.find(created_name(later, "alpha")))
-            else:
+            elif moment == "during":
                 stopped()
         await original(self, manifest, agent_env, deployment=deployment, reuse=reuse)
-        if manifest.name == "alpha" and moment == "after":
+        if manifest.name == "alpha" and moment in ("after", "missing"):
             stopped()  # 다시 세운 사이드카를 해체는 보지 못했다
 
     monkeypatch.setattr(McpSidecars, "start", racing)
+    replica = later.find(created_name(later, "alpha"))
 
     touched = await second.reattach()
 
@@ -1453,11 +1455,122 @@ async def test_reattach_raced_by_a_teardown_around_sidecars_leaves_nothing_behin
         # 재개 전에 바뀐 기록을 보면 사이드카를 아예 다시 세우지 않는다
         made = [c.get("name") for c in later.created[created_before:]]
         assert sidecar_name(record) not in made
+    if moment in ("during", "after"):
+        assert replica in later.removed, "붙인 레플리카를 되돌리지 않았다"
+    assert store.names_of(record.deployment_id) == [], "이름 표 행이 남았다"
     ports = second.launcher.ports
     assert ports is not None
     assert not [k for k in ports.assigned if k.startswith(record.deployment_id)]
     assert not [k for k in second.launcher.launched if k[0] == record.deployment_id]
     assert not [k for k in second.launcher.sidecars_reserved if k[0] == record.deployment_id]
+    await second.launcher.stop_all()
+
+
+@pytest.mark.parametrize("removal_fails", [False, True])
+async def test_undoing_a_reattach_touches_only_the_replicas_it_adopted(
+    workspace, docker, healthy, removal_fails
+):
+    """되돌리기는 이 재부착이 붙인 레플리카만 멈춘다 — 같은 배포 · 에이전트의 다른 레플리카와 그
+    포트, 재부착 전부터 쥔 포트는 남고, 제거에 실패한 레플리카는 launcher 가 포트를 쥔 채
+    남긴다 (#995)."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    manager = wired_manager(workspace, docker, store)
+    record = await manager.deploy("wired")
+    store.upsert(dataclasses.replace(record, status=DeploymentStatus.STOPPED))
+    [adopted] = [a for a in record.agents if a.name == "alpha"]
+    key = (record.deployment_id, "alpha")
+    # 같은 배포 · 에이전트의 레플리카 하나를 더 띄운다 — 이 재부착이 붙인 것이 아니다
+    manifest = manager.launcher.launched[(*key, adopted.replica)].restart_args["manifest"]
+    other = await manager.launcher.start(manifest, replica=1, deployment=record.deployment_id)
+    ports = manager.launcher.ports
+    assert ports is not None
+    assert other.a2a_port is not None
+    [beta] = [a for a in record.agents if a.name == "beta"]
+    # 새 프로세스처럼 alpha 포트만 비운다 — 재부착의 예약이 alpha 는 새로 잡고 beta 는 이미 쥐었다
+    ports.release(*key, replica=adopted.replica)
+    assert await manager._reserve_ports(record) is None  # noqa: SLF001
+    docker._remove_failures = 10 if removal_fails else 0  # noqa: SLF001
+
+    await manager._undo_reattach(record, adopted=[adopted], sidecars=False)  # noqa: SLF001
+
+    docker._remove_failures = 0  # noqa: SLF001
+    assert (*key, other.replica) in manager.launcher.launched, "다른 레플리카를 멈췄다"
+    assert ports.held(*key, replica=other.replica) == other.a2a_port
+    assert ports.held(record.deployment_id, "beta") == beta.a2a_port, "이미 쥔 포트를 놓았다"
+    if removal_fails:
+        assert (*key, adopted.replica) in manager.launcher.launched
+        assert ports.held(*key, replica=adopted.replica) == adopted.a2a_port
+    else:
+        assert (*key, adopted.replica) not in manager.launcher.launched
+        assert ports.held(*key, replica=adopted.replica) is None
+    await manager.launcher.stop_all()
+
+
+async def test_undoing_a_reattach_reads_the_record_again_before_dropping_names(
+    workspace, docker, healthy, monkeypatch
+):
+    """멈추는 사이 기록이 종결 상태를 벗어나면 이름 표를 지우지 않는다 — 지우기 직전에 다시 읽는다
+    (#995)."""
+    wired_workspace(workspace)
+    store = InMemoryDeploymentStore()
+    manager = wired_manager(workspace, docker, store)
+    record = await manager.deploy("wired")
+    store.upsert(dataclasses.replace(record, status=DeploymentStatus.STOPPED))
+    [adopted] = [a for a in record.agents if a.name == "alpha"]
+    names = store.names_of(record.deployment_id)
+    assert names
+    original = manager.launcher.stop
+
+    async def revived(agent: str, *, deployment: str, replica: int | None = None) -> None:
+        await original(agent, deployment=deployment, replica=replica)
+        store.upsert(dataclasses.replace(record, status=DeploymentStatus.READY))
+
+    monkeypatch.setattr(manager.launcher, "stop", revived)
+
+    await manager._undo_reattach(record, adopted=[adopted], sidecars=False)  # noqa: SLF001
+
+    assert store.names_of(record.deployment_id) == names
+    await manager.launcher.stop_all()
+
+
+async def test_reattach_goes_on_when_undoing_a_raced_deployment_cannot_drop_names(
+    workspace, healthy
+):
+    """되돌리기의 이름 표 정리가 실패해도 WARN 만 남기고 뒤의 배포를 붙인다 (#995)."""
+    first_docker = TrackingDocker()
+    failed: list[str] = []
+
+    class TornDownMeanwhile(TrackingDocker):
+        def hardening_of(self, container_id: str) -> dict:
+            store = self.store
+            for stored in store.list():
+                if stored.graph == "two" and stored.status == DeploymentStatus.READY:
+                    store.upsert(dataclasses.replace(stored, status=DeploymentStatus.STOPPED))
+            return super().hardening_of(container_id)
+
+    later = TornDownMeanwhile()
+
+    def tamper(second: DeploymentManager) -> None:
+        later.store = second.store
+
+        def broken(deployment_id: str) -> None:
+            failed.append(deployment_id)
+            raise RuntimeError("store unavailable")
+
+        second.store.drop_names = broken
+
+    with structlog.testing.capture_logs() as logs:
+        broken_record, fine, _registry, touched, second = await reattach_two_deployments(
+            workspace, first_docker, later, tamper
+        )
+
+    assert failed == [broken_record.deployment_id]
+    assert fine.deployment_id in touched, "뒤의 배포가 재부착되지 않았다"
+    [warning] = [
+        e for e in logs if e["event"] == "container names of an outdated reattach not dropped"
+    ]
+    assert warning["error"] == "RuntimeError"
     await second.launcher.stop_all()
 
 
