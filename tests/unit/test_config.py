@@ -621,6 +621,45 @@ def test_invalid_decision_settings_are_cfg_001(tmp_path, needle, replacement):
     assert "pw@" not in str(exc_info.value.details)
 
 
+TIME_FIELDS = [
+    "runtime.health_check.interval_s",
+    "runtime.health_check.timeout_s",
+    "runtime.health_check.startup_grace_s",
+    "orchestrator.service_defaults.idle_min_delay_s",
+    "orchestrator.service_defaults.idle_max_delay_s",
+    "orchestrator.deployment_ready_timeout_s",
+    "orchestrator.node_timeout_s",
+    "protocols.mcp.startup_timeout_s",
+    "memory.index_lag_target_s",
+    "decision.timeout_s",
+]
+
+
+def _nested_yaml(path: str, value: str) -> str:
+    """점 경로를 중첩 YAML 한 덩어리로 바꾼다."""
+    *parents, leaf = path.split(".")
+    lines = [f"{'  ' * depth}{key}:" for depth, key in enumerate(parents)]
+    lines.append(f"{'  ' * len(parents)}{leaf}: {value}")
+    return "\n".join(lines) + "\n"
+
+
+@pytest.mark.parametrize("value", [".inf", "-.inf", ".nan"])
+@pytest.mark.parametrize("path", TIME_FIELDS)
+def test_time_settings_reject_non_finite_values(tmp_path, path, value):
+    """시간 값이 inf 면 기한이 영영 오지 않는다 — 유한한 수만 받는다."""
+    with pytest.raises(AaestroError) as exc_info:
+        load_config("dev", config_dir=write(tmp_path, _nested_yaml(path, value)), environ={})
+
+    assert exc_info.value.code == "CFG_001"
+
+
+@pytest.mark.parametrize("path", TIME_FIELDS)
+def test_time_settings_accept_finite_positive_values(tmp_path, path):
+    # idle_max 는 기본 min (30) 이상이고 health timeout 은 기본 interval (10) 이하여야 한다
+    value = "700" if path.endswith("idle_max_delay_s") else "7.5"
+    load_config("dev", config_dir=write(tmp_path, _nested_yaml(path, value)), environ={})
+
+
 @pytest.mark.parametrize(
     ("base_url", "reason"),
     [

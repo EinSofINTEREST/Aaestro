@@ -126,10 +126,10 @@ class HealthCheckConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    interval_s: float = Field(default=10.0, gt=0)
-    timeout_s: float = Field(default=3.0, gt=0)
+    interval_s: float = Field(default=10.0, gt=0, allow_inf_nan=False)
+    timeout_s: float = Field(default=3.0, gt=0, allow_inf_nan=False)
     unhealthy_threshold: int = Field(default=3, gt=0)
-    startup_grace_s: float = Field(default=45.0, ge=0)
+    startup_grace_s: float = Field(default=45.0, ge=0, allow_inf_nan=False)
     """기동 유예 — 처음 Ready 가 되기 전까지 이 시간 안의 실패는 재시작을 일으키지 않는다 (#297).
 
     기동이 `interval_s × unhealthy_threshold` 보다 긴 에이전트(MCP 서버 여럿, 원격 initialize)는
@@ -288,8 +288,8 @@ class ServiceDefaults(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    idle_min_delay_s: float = Field(default=30.0, gt=0)
-    idle_max_delay_s: float = Field(default=600.0, gt=0)
+    idle_min_delay_s: float = Field(default=30.0, gt=0, allow_inf_nan=False)
+    idle_max_delay_s: float = Field(default=600.0, gt=0, allow_inf_nan=False)
     max_failure_streak: int = Field(default=5, gt=0)
 
     @model_validator(mode="after")
@@ -319,7 +319,7 @@ class OrchestratorConfig(BaseModel):
     **연결마다 다른 private DB** 를 연다. 그러면 CLI 와 control plane 이 서로 다른
     저장소를 보게 되어, 이 설정이 있는데도 run 이 보이지 않는 상태가 조용히 재현된다 —
     미설정보다 나쁘다. 설정했다고 믿기 때문이다."""
-    deployment_ready_timeout_s: float = Field(default=60.0, gt=0)
+    deployment_ready_timeout_s: float = Field(default=60.0, gt=0, allow_inf_nan=False)
     """배포가 에이전트의 Ready 를 기다리는 상한 — 넘기면 `RT_002` 로 롤백한다.
 
     기동이 느린 에이전트를 받으려면 이 값과 `runtime.health_check.startup_grace_s` 를 함께 올린다 —
@@ -367,7 +367,7 @@ class OrchestratorConfig(BaseModel):
     원문은 이 기간과 무관하게 지우지 않는다."""
     max_concurrent_runs: int = Field(default=10, gt=0)
     max_service_runs: int = Field(default=5, gt=0)
-    node_timeout_s: float = Field(default=300.0, gt=0)
+    node_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
     service_defaults: ServiceDefaults = Field(default_factory=ServiceDefaults)
 
     @model_validator(mode="after")
@@ -517,7 +517,7 @@ class McpConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    startup_timeout_s: float = Field(default=15.0, gt=0)
+    startup_timeout_s: float = Field(default=15.0, gt=0, allow_inf_nan=False)
 
 
 class ProtocolsConfig(BaseModel):
@@ -560,7 +560,7 @@ class MemoryConfig(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     backend: Literal["sqlite", "postgres"] = "sqlite"
-    index_lag_target_s: float = Field(default=5.0, gt=0)
+    index_lag_target_s: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     # sqlite 는 파일 경로, postgres 는 DSN. DSN 은 자격증명을 담으므로 설정
     # 파일이 아니라 AAESTRO_MEMORY__DSN 으로 주입한다 (01 Configuration Strategy)
     # 기본은 파일 — in-memory 는 재시작에 기억이 사라지므로 명시했을 때만 (기동 WARN)
