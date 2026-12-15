@@ -18,7 +18,7 @@ import json
 import re
 from contextlib import asynccontextmanager
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import uuid4
 
 import structlog
@@ -59,7 +59,7 @@ from aaestro.http_errors import (
 from aaestro.materials import Materials
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
-from aaestro.orchestrator.runstore import refuse_version_drift
+from aaestro.orchestrator.runstore import RESUMING_VERDICTS, WAITING_HUMAN, refuse_version_drift
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
@@ -182,6 +182,33 @@ class SteerRequest(BaseModel):
     """생략하면 지금 실행 중인 노드."""
 
 
+GATE_PREVIEW_CHARS = 2000
+"""게이트 조회가 필드마다 싣는 값 미리보기의 길이 — 사람이 판단할 만큼, 응답이 부풀지 않을 만큼."""
+
+MAX_DECISION_REASON_CHARS = 1000
+
+
+class DecisionRequest(BaseModel):
+    """`POST /v1/runs/{run_id}/decisions` 본문 (#362)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    gate_id: str
+    verdict: Literal["approve", "reject", "edit"]
+    by: str
+    """감사용 이름 — 호출자의 주장이다 (steer 의 `by` 와 같은 규칙)."""
+    reason: str = Field(default="", max_length=MAX_DECISION_REASON_CHARS)
+    state_patch: dict[str, Any] | None = None
+
+    @field_validator("reason")
+    @classmethod
+    def _single_printable_line(cls, value: str) -> str:
+        # 사유는 감사 기록에 실린다 — 개행 · 제어 문자로 줄을 위조하지 못하게
+        if any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("reason must not contain control characters")
+        return value
+
+
 class RunView(BaseModel):
     """A run as the control plane reports it."""
 
@@ -199,6 +226,8 @@ class RunView(BaseModel):
     """이 run 을 띄운 배포 — 옛 기록은 None."""
     forked_from: dict[str, str] | None = None
     """분기된 run 이면 원본 ``{"run_id", "checkpoint"}`` (#365) — 아니면 None."""
+    pending: dict[str, Any] | None = None
+    """결정을 기다리는 run 의 게이트 (#362) — 값은 싣지 않는다. 대기 중이 아니면 None."""
 
 
 def view_of(record: RunRecord) -> RunView:
@@ -214,6 +243,11 @@ def view_of(record: RunRecord) -> RunView:
         updated_at=record.updated_at,
         deployment_id=record.deployment_id or None,
         forked_from=dict(record.forked_from) or None,
+        pending=(
+            record.gate.pending()
+            if record.status == WAITING_HUMAN and record.gate is not None
+            else None
+        ),
     )
 
 
@@ -391,6 +425,9 @@ def create_app(
         기다리면 HTTP timeout 과 drain timeout 이 뒤엉킵니다. 실제 정지는
         구동 프로세스가 iteration 경계에서 수행합니다.
         """
+        if runs is not None:
+            # 결정 대기 중인 run 은 구동 프로세스가 없어 서비스가 게이트를 닫고 멈춘다
+            return view_of(await runs.drain(run_id)).model_dump()
         if not store.request_drain(run_id):
             raise unknown_run(run_id)
         record = store.get(run_id)
@@ -1070,8 +1107,103 @@ def _fork_refusal(run_id: str, runs: RunService) -> JSONResponse | None:
     return None
 
 
+def _gate_state(values: dict[str, Any], summary: dict[str, int]) -> dict[str, Any]:
+    """게이트가 기다리는 state — 필드별 미리보기. 값은 응답에만 실린다 (로그 · 저장 금지)."""
+    shown: dict[str, Any] = {}
+    for key, value in values.items():
+        if key.startswith("_"):
+            continue
+        try:
+            text = json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = "<unserializable>"
+        shown[key] = {
+            "preview": text[:GATE_PREVIEW_CHARS],
+            "truncated": len(text) > GATE_PREVIEW_CHARS,
+            "tokens": summary.get(key, 0),
+        }
+    return shown
+
+
+def _decision_request(body: Any) -> DecisionRequest:
+    """결정 본문을 읽고 감사 줄에 실릴 호출자 문자열을 먼저 거른다 — 받은 값은 싣지 않는다.
+
+    경로 `run_id` 는 아직 저장소로 확인하지 않은 호출자 문자열이라 거절 줄에도 싣지 않는다.
+    """
+    request = _parsed(body, DecisionRequest)
+    issuer = steer_issuer_problem(request.by)
+    if issuer is not None:
+        log.warning(
+            "run decision refused",
+            error_code=str(ErrorCode.VAL_002),
+            reason=str(issuer),
+        )
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message=str(issuer),
+            details={"max_by_chars": MAX_STEER_BY_CHARS},
+        )
+    gate = identifier_problem(request.gate_id)
+    if gate is not None:
+        log.warning(
+            "run decision refused",
+            error_code=str(ErrorCode.VAL_002),
+            reason=gate.value,
+        )
+        raise _malformed_identifier("gate_id", gate, operation="decision")
+    return request
+
+
 def _mount_runs(api: APIRouter, runs: RunService, channel: APIRouter) -> None:
     """run 제출 — 주소는 배포가 안다 (#244). 제출은 즉시 돌아온다."""
+
+    @api.post("/v1/runs/{run_id}/decisions", status_code=status.HTTP_202_ACCEPTED)
+    async def decide_run(run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """Record a human decision on the approval gate a run waits on (#362).
+
+        접수 즉시 돌아온다 — approve · edit 는 run 을 이어 구동하고 reject 는 끝낸다.
+        `state_patch` · `reason` 은 응답 · 로그에 싣지 않는다.
+        """
+        request = _decision_request(body)
+        decision = await runs.decide(
+            run_id,
+            request.gate_id,
+            request.verdict,
+            by=request.by,
+            reason=request.reason,
+            state_patch=request.state_patch,
+        )
+        return {
+            "run_id": run_id,
+            "gate_id": request.gate_id,
+            "verdict": decision.verdict,
+            "decided_at": decision.decided_at,
+            "status": "running" if decision.verdict in RESUMING_VERDICTS else "stopped",
+        }
+
+    @api.get("/v1/runs/{run_id}/gate")
+    async def get_gate(run_id: str) -> Any:
+        """The approval gate a run waits on, with a preview of the state to decide on (#362)."""
+        record = runs.store.get(run_id)
+        if record is None or record.status != WAITING_HUMAN or record.gate is None:
+            raise unknown_run(run_id)
+        gate = record.gate
+        values: dict[str, Any] = {}
+        if runs.durable:
+            snapshots = await runs.checkpoints(run_id)
+            if snapshots:
+                values = dict(snapshots[0][0].values)
+        return {
+            "run_id": run_id,
+            "gate_id": gate.gate_id,
+            "node_id": gate.node_id,
+            "kind": gate.kind,
+            "iteration": gate.iteration,
+            "requested_at": gate.requested_at,
+            "deadline": gate.deadline,
+            "state": _gate_state(values, dict(gate.summary)),
+        }
 
     @channel.post("/v1/runs", status_code=status.HTTP_202_ACCEPTED)
     async def submit_run(http: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
