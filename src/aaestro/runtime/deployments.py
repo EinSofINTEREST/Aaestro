@@ -235,6 +235,14 @@ class DeploymentStore(Protocol):
         """
         ...
 
+    def replace(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
+        """Overwrite the record only if the stored one is still ``seen`` — True when written.
+
+        저장된 기록의 상태 · ``updated_at`` 이 ``seen`` 과 같을 때만 쓴다. 확인과 쓰기가 한 연산이라
+        저장소를 함께 쓰는 다른 control plane 이 그 사이 적은 종결 기록을 덮지 않는다 (#1015).
+        """
+        ...
+
     # 컨테이너 이름 표 (#889) — `aaestro.runtime.names.NameStore` 와 같은 메서드다
     def ensure_name(self, row: NameRow) -> str: ...
     def names_of(self, deployment_id: str) -> Sequence[NameRow]: ...
@@ -273,6 +281,13 @@ class InMemoryDeploymentStore(InMemoryNames):
     def create(self, record: DeploymentRecord) -> bool:
         """한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
         if record.deployment_id in self._records:
+            return False
+        self.upsert(record)
+        return True
+
+    def replace(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
+        stored = self._records.get(seen.deployment_id)
+        if stored is None or _version(stored) != _version(seen):
             return False
         self.upsert(record)
         return True
@@ -362,6 +377,22 @@ class SqliteDeploymentStore:
         try:
             with self._lock:
                 cursor = _insert(self._connect(), record, "ON CONFLICT(deployment_id) DO NOTHING")
+        except sqlite3.Error as err:
+            raise _storage_error(
+                "deployment could not be stored", err, deployment_id=record.deployment_id
+            ) from err
+        return cursor.rowcount == 1
+
+    def replace(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
+        """``UPDATE … WHERE status = ? AND updated_at = ?`` 한 문장 — 프로세스 사이에도 원자적."""
+        try:
+            with self._lock:
+                cursor = self._connect().execute(
+                    "UPDATE deployments SET graph=?, version=?, status=?, agents=?, error=?, "
+                    "updated_at=?, a2a_secret=?, declared=?, model_overrides=? "
+                    "WHERE deployment_id=? AND status=? AND updated_at=?",
+                    (*_columns(record)[1:], record.deployment_id, seen.status, seen.updated_at),
+                )
         except sqlite3.Error as err:
             raise _storage_error(
                 "deployment could not be stored", err, deployment_id=record.deployment_id
@@ -479,19 +510,33 @@ def _write(conn: sqlite3.Connection, record: DeploymentRecord) -> None:
 def _insert(conn: sqlite3.Connection, record: DeploymentRecord, on_conflict: str) -> sqlite3.Cursor:
     return conn.execute(
         f"INSERT INTO deployments VALUES (?,?,?,?,?,?,?,?,?,?) {on_conflict}",  # noqa: S608 — 고정 절만
-        (
-            record.deployment_id,
-            record.graph,
-            record.version,
-            record.status,
-            json.dumps([a.__dict__ for a in record.agents]),
-            record.error,
-            record.updated_at,
-            record.a2a_secret,
-            json.dumps(list(record.declared)),
-            json.dumps(record.model_overrides),
-        ),
+        _columns(record),
     )
+
+
+def _columns(record: DeploymentRecord) -> tuple[Any, ...]:
+    """``deployments`` 표의 열 순서 그대로의 값."""
+    return (
+        record.deployment_id,
+        record.graph,
+        record.version,
+        record.status,
+        json.dumps([a.__dict__ for a in record.agents]),
+        record.error,
+        record.updated_at,
+        record.a2a_secret,
+        json.dumps(list(record.declared)),
+        json.dumps(record.model_overrides),
+    )
+
+
+def _version(record: DeploymentRecord) -> tuple[str, str]:
+    """`DeploymentStore.replace` 가 대조하는 값 — 모든 쓰기가 ``updated_at`` 을 새로 찍는다.
+
+    shortcut: 같은 마이크로초 · 같은 상태의 두 쓰기는 가르지 못한다,
+    쓰기 순번 열을 두게 되면 그것으로 바꾼다.
+    """
+    return record.status, record.updated_at
 
 
 def _holders(
@@ -727,9 +772,11 @@ class DeploymentManager:
     _starts: dict[str, asyncio.Task[Any]] = field(default_factory=dict, init=False, repr=False)
     """배포 id → 이 프로세스에서 진행 중인 기록 생성 · 기동 (`_create` · `_start`). 해체가 이것을
     끊고 되감기를 기다린다 (#907). 소유자는 기동을 부른 `deploy` 다 — 끝나면 거기서 지운다.
-    shortcut: 다른 프로세스가 구동 중이거나 죽은 프로세스가 남긴 STARTING 은 여기 없어 끊지 못한다 —
-    해체는 지금처럼 돌고 늦게 끝난 그 기동이 기록을 덮을 수 있다. 저장소를 함께 쓰는 여러 control
-    plane 의 기동 소유를 기록하게 되면 그 기록으로 가린다."""
+    다른 프로세스가 구동 중인 기동은 여기 없어 끊지 못한다 — 그 기동은 READY · FAILED · LOST 를
+    자기가 적은 기록 위에만 써서 (`DeploymentStore.replace`) 해체의 종결 기록을 덮지 않고 되감는다
+    (#1015). shortcut: 그 기동의 컨테이너는 health 대기가 끝날 때까지 (최대 ``ready_timeout_s``) 떠
+    있고, 해체의 라벨 정리가 지운 뒤 그 기동이 다시 세우는 것은 막지 못한다 — 기동 소유를 기록하게
+    되면 해체가 그 기록으로 기동을 끊는다."""
     _rolling_back: set[str] = field(default_factory=set, init=False, repr=False)
     """되감기에 들어간 기동의 배포 id — 해체는 이것을 끊지 않고 끝나기만 기다린다."""
     _reattach_reserved: dict[str, list[tuple[str, int, int]]] = field(
@@ -739,7 +786,8 @@ class DeploymentManager:
     것은 들지 않는다. `_undo_reattach` 가 이것만 놓는다 (#995)."""
     _record_writes: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     """이 매니저의 기록 쓰기를 직렬화한다 (#825). 쓰기는 스레드에서 돌므로 (``_settle``) 다시 읽고
-    조건을 보고 쓰는 구간 (`_write_refreshed` · `_abandon`) 이 다른 쓰기와 섞이지 않게 한다.
+    조건을 보고 쓰는 구간 (`_abandon`) 이 다른 쓰기와 섞이지 않게 한다. 프로세스 사이의 조건부
+    쓰기는 저장소의 `DeploymentStore.replace` 가 맡는다 (#1015).
     스레드 안에서만 쥐고 await 를 넘기지 않는다 — 저장소 자신의 잠금보다 바깥이다."""
 
     def __post_init__(self) -> None:
@@ -1082,11 +1130,24 @@ class DeploymentManager:
             # 끊겨도 쓰기가 끝난 뒤에 끊긴다 — 그 READY 를 기동 중에 끊긴 배포처럼 되감는다 (#825).
             # 요청 끊김이면 READY 가 남지 않고, 해체면 해체가 되감기를 기다린 뒤 STOPPED 를 적는다.
             # 저장소 오류도 같다 — 띄운 컨테이너를 남긴 채 STARTING 으로 두지 않는다 (#1010).
-            # 쓴 뒤에 실패했어도 되감기의 FAILED 가 그 READY 를 덮는다
-            await _settle(self._put, ready)
+            # 쓴 뒤에 실패했어도 되감기의 FAILED 가 그 READY 를 덮는다 (``ready`` 도 대조 후보다)
+            written = await _settle(self._put_if_unchanged, (record,), ready)
         except BaseException as err:
-            await self._unwind_shielded(record, err, launched, attempted, provisions, manifests)
+            await self._unwind_shielded(
+                record, err, launched, attempted, provisions, manifests, ready=ready
+            )
             raise
+        if not written:
+            # 저장소를 함께 쓰는 다른 control plane 이 기동 중에 해체해 종결을 적었다 — 그 기록을
+            # READY 로 덮지 않고 이 기동이 세운 것을 되감는다 (#1015)
+            ended = AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_010,
+                message="deployment was torn down while it was starting",
+                details={"deployment_id": deployment_id},
+            )
+            await self._unwind_shielded(record, ended, launched, attempted, provisions, manifests)
+            raise ended
         bound.info("deployment ready", agents=len(launched))
         return ready
 
@@ -1098,6 +1159,8 @@ class DeploymentManager:
         attempted: Sequence[str],
         provisions: Mapping[str, Provision],
         manifests: Sequence[AgentManifest],
+        *,
+        ready: DeploymentRecord | None = None,
     ) -> None:
         """되감기를 끝까지 돌린다 — 그 사이 온 취소는 끝난 뒤 다시 올린다."""
         # 되감기는 해체가 끊지 않는다 — 기다리기만 한다 (#907)
@@ -1105,7 +1168,7 @@ class DeploymentManager:
         # 해체 (`teardown`) 와 같은 보호 — 되감기는 태스크로 돌려 다음 취소 (요청 끊김) 에도
         # 포트 · 신원 · 기록까지 끝낸다. 그 취소는 끝난 뒤 다시 올린다
         unwinding = asyncio.ensure_future(
-            self._unwind(record, err, launched, attempted, provisions, manifests)
+            self._unwind(record, err, launched, attempted, provisions, manifests, ready=ready)
         )
         interrupted = False
         while True:
@@ -1127,9 +1190,16 @@ class DeploymentManager:
         attempted: Sequence[str],
         provisions: Mapping[str, Provision],
         manifests: Sequence[AgentManifest],
+        *,
+        ready: DeploymentRecord | None = None,
     ) -> None:
-        """실패 · 취소된 기동의 되감기 — 이 배포가 만든 것만 치우고 FAILED (남으면 LOST) 를 쓴다."""
+        """실패 · 취소된 기동의 되감기 — 이 배포가 만든 것만 치우고 FAILED (남으면 LOST) 를 쓴다.
+
+        기록은 이 기동이 적은 것 (STARTING, 썼으면 ``ready``) 일 때만 쓴다 — 저장소를 함께 쓰는
+        다른 control plane 의 해체가 적은 종결 기록은 덮지 않는다 (#1015).
+        """
         deployment_id = record.deployment_id
+        own = (record,) if ready is None else (record, ready)
         bound = self._bind_log(record)
         await self._rollback(launched)
         survivors = []
@@ -1150,7 +1220,8 @@ class DeploymentManager:
             # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
             # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
             reason = f"agent containers not removed: {', '.join(left)} (deploy failed: {err})"
-            await self._mark_lost(record, reason, [])
+            if not await self._mark_lost(record, reason, [], over=own):
+                await self._mark_lost_over_ended(record, reason)
         else:
             failed = DeploymentRecord(
                 **{
@@ -1160,11 +1231,15 @@ class DeploymentManager:
                     "updated_at": _now(),
                 }
             )
-            await _settle(self._put, failed)
+            written = await _settle(self._put_if_unchanged, own, failed)
+            if not written:
+                bound.debug("deployment not marked failed; another teardown ended it")
             # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다.
+            # 남이 끝낸 배포도 이 기동이 그 뒤에 적은 이름이 남을 수 있다 — 끝났으면 지운다.
             # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
             try:
-                await _settle(self.store.drop_names, deployment_id)
+                if written or await self._ended(deployment_id):
+                    await _settle(self.store.drop_names, deployment_id)
             except AaestroError as drop_err:
                 bound.warning("container names not dropped", error_code=drop_err.code)
         bound.error(
@@ -1871,14 +1946,14 @@ class DeploymentManager:
         """읽은 기록이 그대로일 때만 맞춘 기록을 쓴다 — 아니면 저장된 기록을 돌려준다.
 
         읽기와 쓰기 사이에 해체 · 되감기가 STOPPED · FAILED · LOST 를 적었으면 그것이 이긴다 —
-        옛 READY 로 덮으면 끝난 배포가 살아 있는 것으로 보인다 (#825).
+        옛 READY 로 덮으면 끝난 배포가 살아 있는 것으로 보인다 (#825). 대조와 쓰기는 저장소의 한
+        연산이라 저장소를 함께 쓰는 다른 control plane 의 쓰기도 덮지 않는다 (#1015).
         """
         with self._record_writes:
+            if self.store.replace(seen, refreshed):
+                return refreshed
             stored = self.store.get(seen.deployment_id)
-            if stored != seen:
-                return seen if stored is None else stored
-            self.store.upsert(refreshed)
-            return refreshed
+            return seen if stored is None else stored
 
     def _put(self, record: DeploymentRecord) -> None:
         """기록 쓰기 — 스레드에서 부른다 (`_settle`)."""
@@ -1901,7 +1976,10 @@ class DeploymentManager:
                 ):
                     return
                 reason = "deploy request was canceled before the agents were started"
-                self.store.upsert(
+                # 읽은 STARTING 위에만 — 그 사이 다른 control plane 이 적은 종결을 덮지 않는다
+                # (#1015)
+                self.store.replace(
+                    stored,
                     DeploymentRecord(
                         **{
                             **stored.__dict__,
@@ -1909,7 +1987,7 @@ class DeploymentManager:
                             "error": reason,
                             "updated_at": _now(),
                         }
-                    )
+                    ),
                 )
             except AaestroError as err:
                 self._bind_log(record).warning(
@@ -1921,13 +1999,13 @@ class DeploymentManager:
         with self._record_writes:
             return self.store.get(seen.deployment_id) == seen
 
-    def _put_if_unchanged(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
-        """읽은 기록이 그대로일 때만 쓴다 — 아니면 False (`_write_refreshed` 와 같은 대조)."""
+    def _put_if_unchanged(self, seen: Sequence[DeploymentRecord], record: DeploymentRecord) -> bool:
+        """저장된 기록이 ``seen`` 중 하나일 때만 쓴다 — 아니면 False (`DeploymentStore.replace`).
+
+        대조와 쓰기가 저장소의 한 연산이라 다른 control plane 이 그 사이 적은 기록을 덮지 않는다
+        (#1015). 후보마다 따로 대조한다 — 하나가 이기면 나머지는 대조하지 않는다."""
         with self._record_writes:
-            if self.store.get(seen.deployment_id) != seen:
-                return False
-            self.store.upsert(record)
-            return True
+            return any(self.store.replace(candidate, record) for candidate in seen)
 
     async def _reattach_lost(
         self,
@@ -1944,7 +2022,7 @@ class DeploymentManager:
             LOST 를 썼으면 True — 호출자는 그때만 LOST 를 전제로 한 뒷일 (신원 회수) 을 한다.
             지면 False: 이긴 기록 (READY 갱신 · 해체 · 되감기) 이 그 몫을 정한다 (#995).
         """
-        if await self._mark_lost(record, reason, touched, if_unchanged=True):
+        if await self._mark_lost(record, reason, touched, over=(record,)):
             return True
         await self._undo_reattach(record, adopted=adopted, sidecars=sidecars)
         return False
@@ -2019,6 +2097,25 @@ class DeploymentManager:
                 error=type(err).__name__,
             )
 
+    async def _mark_lost_over_ended(self, record: DeploymentRecord, reason: str) -> None:
+        """되감기가 남긴 것이 있는데 남의 해체가 끝난 기록을 적었으면 LOST 로 덮는다.
+
+        끝난 기록 (STOPPED · FAILED) 이면 teardown 이 바로 반환해 남은 것을 다시 지울 쪽이 없다
+        (#1015). 방금 읽은 기록 위에만 쓰고, 저장된 것이 LOST · READY · STARTING 이면 그대로
+        둔다 — 그 기록을 쓴 쪽이 이어받는다. 대조에 지면 한 번만 다시 읽는다."""
+        for _ in range(2):
+            stored = await _settle(self.store.get, record.deployment_id)
+            if stored is None or stored.status not in (
+                DeploymentStatus.STOPPED,
+                DeploymentStatus.FAILED,
+            ):
+                return
+            if await self._mark_lost(record, reason, [], over=(stored,)):
+                return
+        self._bind_log(record).warning(
+            "deployment not marked lost over an ended record; record kept changing", reason=reason
+        )
+
     async def _ended(self, deployment_id: str) -> bool:
         """저장된 기록이 해체 · 되감기로 끝났는가 (STOPPED · FAILED · 기록 없음)."""
         stored = await _settle(self.store.get, deployment_id)
@@ -2033,11 +2130,11 @@ class DeploymentManager:
         reason: str,
         touched: list[DeploymentRecord],
         *,
-        if_unchanged: bool = False,
+        over: Sequence[DeploymentRecord] = (),
     ) -> bool:
-        """LOST 를 쓴다. ``if_unchanged`` 면 읽은 기록이 그대로일 때만 — 재부착이 기다리는 사이
-        해체 · 되감기가 적은 결과를 옛 기록으로 덮지 않게 (#995). 되감기 · 해체는 자기 결과를
-        의도적으로 덮으므로 조건 없이 쓴다."""
+        """LOST 를 쓴다. ``over`` 가 있으면 저장된 기록이 그중 하나일 때만 — 재부착 · 되감기가
+        기다리는 사이 해체 (다른 control plane 의 것 포함) 가 적은 결과를 덮지 않게 (#995 · #1015).
+        해체는 자기 결과를 의도적으로 덮으므로 조건 없이 쓴다."""
         lost = DeploymentRecord(
             **{
                 **record.__dict__,
@@ -2046,10 +2143,10 @@ class DeploymentManager:
                 "updated_at": _now(),
             }
         )
-        if if_unchanged:
-            if not await _settle(self._put_if_unchanged, record, lost):
+        if over:
+            if not await _settle(self._put_if_unchanged, over, lost):
                 self._bind_log(record).debug(
-                    "deployment not marked lost; record changed while reattaching", reason=reason
+                    "deployment not marked lost; record changed meanwhile", reason=reason
                 )
                 return False
         else:

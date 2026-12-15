@@ -638,10 +638,11 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
 - Deployments do not hold agent names. The same graph — or another graph that shares an agent — can
   be deployed again while the first deployment is live: each deployment gets its own id, containers,
   MCP sidecars, sidecar networks, A2A ports and tokens. The group quota counts each deployment's
-  real resources. `409` (`RT_010`) is left for four cases: the same replica launched twice **inside one
+  real resources. `409` (`RT_010`) is left for five cases: the same replica launched twice **inside one
   deployment** (`details.replica`), a request that names no deployment when several run the agent
   (direct requests, resuming an old run record), a deploy whose start a teardown cancelled
-  (`details.deployment_id`, see `DELETE` below), and a container name the name table already holds for another key (a hash collision or an adopted former name). A deployment id is created in the deployment store only if it is
+  (`details.deployment_id`, see `DELETE` below), a deploy that another control plane sharing the store
+  tore down while it was starting (`details.deployment_id`, see `DELETE` below), and a container name the name table already holds for another key (a hash collision or an adopted former name). A deployment id is created in the deployment store only if it is
   not there yet; on a collision the deploy fails with a retryable `STOR_003` and nothing was started —
   send it again for a new id.
 - `503` (`RT_002`) — an agent never became healthy before the deadline. Marked retryable:
@@ -669,7 +670,11 @@ off, `409` (`RT_010`) instead of a late `ready`; if it was already rolling back 
 the teardown does not cut that rollback but waits for it, and the deploy gets that failure's own code;
 if it had just written `ready`, the deploy gets `ready` and the record still ends `stopped`. A `starting`
 deployment driven by another process, or left by one that died, has no start here to cancel: the
-teardown runs as before.
+teardown runs as before. A start in another control plane sharing the store writes `ready` (and its
+rollback writes `failed` or `lost`) only over the record it wrote itself, so it never overwrites the
+`stopped` or `lost` this teardown recorded: it rolls back what it started instead, and its deploy request
+gets `409` (`RT_010`). If that rollback cannot remove what it started, it writes `lost` over this
+teardown's `stopped` so the next teardown removes the rest. Until then its containers can run — at most until its health deadline.
 Stopping the control plane also waits for teardowns in progress before it exits — shutdown
 waits, without a limit, for every request still being served, a teardown included. If the
 process is killed before they finish, the deployment is not recorded as `stopped`: after the
