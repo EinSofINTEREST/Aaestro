@@ -44,7 +44,8 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 1. `aaestro run trace <run_id>` — 실패 노드와 그 `task_id` 를 찾는다.
 2. 저장된 요청으로 에이전트를 단독 재현한다: `aaestro replay <task>`.
 3. 수정 후 재개한다: `aaestro run resume <run_id>`. 이미 성공한 노드는 다시 실행되지
-   않는다.
+   않는다. 그래프 버전을 올린 수정은 재개되지 않는다 (`409` `GRAPH_006`) — run 은 시작한 버전으로
+   완주하므로 새 run 을 제출한다.
 
 ## 메모리 인덱스 손상
 

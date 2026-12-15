@@ -211,6 +211,24 @@ async def test_the_source_record_and_thread_are_unchanged_by_a_fork():
     assert await thread_dump(saver, "src") == thread_before
 
 
+async def test_a_fork_records_the_graph_version_it_runs_on():
+    """fork 는 현재 카탈로그의 그래프로 돈다 — 원본의 버전이 아니라 그 버전을 남긴다 (#975)."""
+    topology = three_node_mission()
+    runs = service_of(topology, scripted())
+    await finished_source(runs)
+    checkpoint = await checkpoint_before(runs, "researcher")
+    bumped = topology.model_copy(
+        update={"metadata": topology.metadata.model_copy(update={"version": "1.1.0"})}
+    )
+    runs.catalog = FakeCatalog(bumped)
+
+    await runs.fork("src", checkpoint, {}, new_run_id="fork-1")
+    await settle(runs)
+
+    assert runs.store.get("src").graph_version == "1.0.0"
+    assert runs.store.get("fork-1").graph_version == "1.1.0"
+
+
 async def test_a_patch_does_not_reroute_the_fork_point():
     """운영자가 고른 지점에서 시작한다 — patch 가 앞 노드의 조건 edge 를 다시 평가하지 않는다."""
     runtime = scripted().script("planner", output={"plan": "p", "needs_research": True})

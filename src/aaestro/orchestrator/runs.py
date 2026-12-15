@@ -57,6 +57,23 @@ def _now() -> str:
     return datetime.now(UTC).isoformat()
 
 
+def refuse_version_drift(record: RunRecord, topology: GraphTopology) -> None:
+    """Refuse to resume a run on a graph version other than the one it started with (#975).
+
+    run 이 시작한 그래프 버전과 카탈로그의 현재 버전이 다르면 ``GRAPH_006`` — 재개는 같은
+    checkpoint 를 이어 쓰므로 다른 토폴로지로 잇지 않는다. 버전을 남기지 않은 옛 기록은 대조하지
+    않는다. 버전을 올리지 않고 내용만 바꾼 그래프는 잡지 못한다.
+    """
+    current = topology.metadata.version
+    if record.graph_version and record.graph_version != current:
+        raise AaestroError(
+            category=ErrorCategory.GRAPH,
+            code=ErrorCode.GRAPH_006,
+            message="graph version differs from the one the run started with",
+            details={"recorded": record.graph_version, "current": current},
+        )
+
+
 def _inheritance_refused(reason: str) -> AaestroError:
     """상속을 만들 수 없는 fork — 기록을 만들기 전에 거절한다. 별칭 값은 싣지 않는다."""
     return AaestroError(
@@ -242,6 +259,8 @@ class RunService:
             )
         # 제출 때 복사해 둔 override 로 잇는다 — 배포가 사라졌어도 시작할 때의 모델이다
         topology = with_recorded_overrides(self.catalog.graph(record.graph), record.model_overrides)
+        # 임대를 가져가거나 상태를 바꾸기 전에 — 거절이 기록을 건드리지 않게
+        refuse_version_drift(record, topology)
         # 기록의 배포로 잇는다 — 기록의 배포가 해체됐어도 여기서 거절하지 않는다 (노드가 GRAPH_002)
         # shortcut: 옛 기록의 유일한 READY 배포 판정과 임대 획득 사이에 배포가 바뀔 수 있다 —
         # 옛 기록에만 있는 좁은 창이라 감수한다

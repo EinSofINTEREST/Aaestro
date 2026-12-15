@@ -266,7 +266,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 포함한 공유 state 에 두 분기를 합치는 규칙이 없어 run 이 실패한다. 조건 edge 옆이라면 기본
 경로로는 첫 번째만 쓰인다. 병렬 분기는 아직 지원하지 않는다.
 그래도 두 분기가 이 검사를 지난 그래프 (검사가 생기기 전에 검증된 것, 또는 run 이 시작된 뒤 디스크에서
-고친 그래프 파일 — 재개는 카탈로그의 현재 그래프를 버전 대조 · 재검증 없이 읽는다) 의 run 은 두 분기가
+버전을 올리지 않고 고친 그래프 파일 — 재개는 바뀐 그래프 버전을 거절하지만 그래프를 다시 검증하지는 않는다) 의 run 은 두 분기가
 같은 state 키를 쓰면 `GRAPH_003` 으로 실패하고, 그 재개와 checkpoint 목록도 같다.
 
 finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" 에 대한 정상적인 답이기
@@ -815,7 +815,14 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
 멈춘 자리에서 이어간다. 재개는 run 기록의 배포에서 이어지고, `halted` service run 의 `:resumed` 기록도 그것을
 물려받는다. 그 배포가 해체됐어도 재개는 받아들여지고 노드가 실패한다 (`GRAPH_002`). 배포가 기록되지 않은
 기록 (그것을 기록하기 전에 저장된 것) 은 그 그래프의 `ready` 배포가 하나일 때만 거기서 이어진다: 여럿이면
-`409` (`RT_010`, `details.deployments`), 없으면 `409` (`GRAPH_006`). 그 의미는 모드마다 다르다:
+`409` (`RT_010`, `details.deployments`), 없으면 `409` (`GRAPH_006`).
+
+run 은 시작한 그래프의 `metadata.version` 을 기록한다 (fork 는 fork 하는 시점의 그래프 버전). 카탈로그의
+그래프 버전이 그와 다르면 재개는 임대를 가져가거나 기록을 건드리기 전에 `409` (`GRAPH_006`,
+`details.recorded` · `details.current`) 다 — checkpoint 를 다른 토폴로지로 잇게 된다. 새 버전에는 새 run 을
+제출한다. 버전을 기록하기 전의 기록은 대조하지 않는다. 버전을 올리지 않고 고친 그래프는 잡지 못한다.
+
+그 의미는 모드마다 다르다:
 
 - **service run** 은 마지막 iteration 부터, 두 상태에서만 이어간다. `halted` — service 그래프가
   연속 실패 임계를 넘어 도달하는 상태 (`GRAPH_005`) — 는 새 run id (`<run_id>:resumed`) 로 잇는다.

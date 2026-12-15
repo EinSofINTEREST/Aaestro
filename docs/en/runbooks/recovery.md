@@ -46,7 +46,8 @@ never merged.
 1. `aaestro run trace <run_id>` — find the failing node and its `task_id`.
 2. Reproduce the agent in isolation with the stored request: `aaestro replay <task>`.
 3. After fixing, resume: `aaestro run resume <run_id>`. Nodes that already succeeded do
-   not re-execute.
+   not re-execute. A fix that bumps the graph version cannot be resumed (`409` `GRAPH_006`) —
+   the run finishes on the version it started with, so submit a new run instead.
 
 ## Memory Index Corruption
 
