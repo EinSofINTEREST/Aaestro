@@ -892,12 +892,14 @@ def _bumped(topology, version: str = "1.1.0"):
     )
 
 
+# 새 버전에서 사라진 노드를 가리키는 override 도 VAL_002 가 아니라 버전 거절이 먼저다
+@pytest.mark.parametrize("overrides", [{}, {"ghost-node": {"name": "claude-haiku-4-5"}}])
 @pytest.mark.parametrize(
     ("which", "status"),
     [("mission", "failed"), ("mission", "running"), ("service", "halted"), ("service", "running")],
 )
 async def test_resume_on_another_graph_version_is_graph_006_before_taking_the_lease(
-    parts, which, status
+    parts, which, status, overrides
 ):
     store, _, submitter, mission, service = parts
     topology = mission if which == "mission" else service
@@ -918,6 +920,7 @@ async def test_resume_on_another_graph_version_is_graph_006_before_taking_the_le
             lease_until=1.0,
             deployment_id="dep-1",
             graph_version="1.0.0",
+            model_overrides=overrides,
         )
     )
     before = store.get("r-1")

@@ -351,6 +351,23 @@ def participation(topology: GraphTopology) -> dict[str, Any]:
     }
 
 
+def refuse_version_drift(record: RunRecord, topology: GraphTopology) -> None:
+    """Refuse to resume a run on a graph version other than the one it started with (#975).
+
+    run 이 시작한 그래프 버전과 카탈로그의 현재 버전이 다르면 ``GRAPH_006`` — 재개는 같은
+    checkpoint 를 이어 쓰므로 다른 토폴로지로 잇지 않는다. 버전을 남기지 않은 옛 기록은 대조하지
+    않는다. 버전을 올리지 않고 내용만 바꾼 그래프는 잡지 못한다.
+    """
+    current = topology.metadata.version
+    if record.graph_version and record.graph_version != current:
+        raise AaestroError(
+            category=ErrorCategory.GRAPH,
+            code=ErrorCode.GRAPH_006,
+            message="graph version differs from the one the run started with",
+            details={"recorded": record.graph_version, "current": current},
+        )
+
+
 @runtime_checkable
 class RunStore(Protocol):
     """Where run records live so other processes can reach them."""

@@ -7,6 +7,7 @@ API 가 저장소만으로 답할 수 있어야 하고, resume 은 구동 프로
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -138,6 +139,37 @@ async def test_resume_delegates_to_the_driving_process(store):
 
     assert resumed == ["run-1"]
     assert body["run_id"] == "run-1:resumed"
+
+
+class _VersionedCatalog:
+    def __init__(self, version: str) -> None:
+        self._version = version
+
+    def graph(self, name: str):
+        return SimpleNamespace(metadata=SimpleNamespace(name=name, version=self._version))
+
+
+@pytest.mark.parametrize(("current", "refused"), [("1.1.0", True), ("1.0.0", False)])
+async def test_resume_callback_runs_only_on_the_recorded_graph_version(store, current, refused):
+    # runs 없이 콜백만 받은 control plane 도 RunService.resume 과 같은 버전 대조를 지난다 (#975)
+    resumed: list[str] = []
+
+    async def resume(run_id: str):
+        resumed.append(run_id)
+
+    store.upsert(record(status="halted", graph_version="1.0.0"))
+    app = create_app(store, resume=resume, catalog=_VersionedCatalog(current))
+
+    async with client_for(app) as api:
+        response = await api.post("/v1/runs/run-1/resume")
+
+    if refused:
+        assert response.status_code == 409
+        assert response.json()["error"]["code"] == "GRAPH_006"
+        assert resumed == []
+    else:
+        assert response.status_code == 200
+        assert resumed == ["run-1"]
 
 
 async def test_resume_without_a_driver_is_refused(api, store):
