@@ -427,3 +427,27 @@ def test_invalid_skill_signature_error_does_not_carry_the_original_message(tmp_p
     err = exc_info.value
     assert "zz_marker" not in err.message + str(err.details)
     assert err.details["error"] == "ValueError"
+
+
+@pytest.mark.parametrize("value", [".inf", "-.inf", ".nan"])
+def test_non_finite_skill_timeout_raises_mod_003(tmp_path, value):
+    loader = _write_skillset(
+        tmp_path,
+        yaml_body=HEADER
+        + f"    - name: a\n      entrypoint: skills.mod:a\n      timeout_s: {value}\n",
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        loader.load("skillsets/custom@0.1.0")
+
+    assert exc_info.value.code == "MOD_003"
+    # skill 모듈이 없어서 난 MOD_003 이 아니어야 한다 — 선언 검증에서 거절된다
+    assert [e["field"] for e in exc_info.value.details["errors"]] == ["spec.skills.0.timeout_s"]
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+def test_non_finite_skill_timeout_is_a_finite_number_error(value):
+    with pytest.raises(ValidationError) as exc_info:
+        SkillDeclaration(name="a", entrypoint="skills.mod:a", timeout_s=value)
+
+    assert [e["type"] for e in exc_info.value.errors()] == ["finite_number"]
