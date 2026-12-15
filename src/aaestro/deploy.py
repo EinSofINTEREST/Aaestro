@@ -27,7 +27,11 @@ from aaestro.decision.uses import (
     RECALL_FILTER_SLOTS,
     TOOL_GATE_SLOTS,
 )
-from aaestro.modules.compatibility import check_promptset_templates, check_system_template
+from aaestro.modules.compatibility import (
+    check_promptset_templates,
+    check_requirement_pins,
+    check_system_template,
+)
 from aaestro.modules.memoryset import LoadedMemoryset, MemoryScope, check_attachment_scope
 from aaestro.modules.promptset import LoadedPromptset
 from aaestro.orchestrator.compaction import (
@@ -61,6 +65,7 @@ if TYPE_CHECKING:
     from aaestro.core.topology import GraphTopology, NodeDecision, NodeSpec
     from aaestro.modules.decisionset import LoadedDecisionset, QuestionDecl
     from aaestro.modules.promptset import PromptsetManifest
+    from aaestro.modules.skillset import SkillsetRequirement
     from aaestro.runtime.secret_source import SecretSource
 
 log = structlog.get_logger(__name__)
@@ -197,6 +202,18 @@ class DeployValidator:
 
     비어 있으면 그 검사는 질문을 보지 못한다 — `Author.validate` 가 채운다.
     """
+    skillset_requirements: Mapping[str, tuple[SkillsetRequirement, ...]] = field(
+        default_factory=dict
+    )
+    """skillset ref → ``requirements.txt`` 의 검증된 줄 (#436). 없는 ref 는 requirements 가 없다.
+
+    비어 있으면 그 검사는 아무것도 보지 못한다 — `Author.validate` 가 채운다.
+    """
+    built_agents: frozenset[str] | None = None
+    """빌드 재료가 있는 (커스텀 이미지를 굽는) 에이전트 이름 (#436).
+
+    None 이면 재료 저장소를 모른다 (재료 표면이 없는 조립) — declarative 판정을 하지 않는다.
+    """
     decision_providers: Mapping[str, frozenset[str]] = field(default_factory=dict)
     """설정 ``decision.providers`` 의 이름 → 검증된 locales.
 
@@ -268,6 +285,7 @@ class DeployValidator:
 
         findings.extend(self._check_channels())
         findings.extend(self._check_module_refs())
+        findings.extend(self._check_skillset_requirements())
         findings.extend(self._check_memory_attachments(topologies))
         findings.extend(self._check_decisions())
         findings.extend(self._check_system_templates())
@@ -1029,6 +1047,48 @@ class DeployValidator:
                     {**details, "slots": sorted(state), "expected": sorted(slots)},
                 )
 
+    def _check_skillset_requirements(self) -> list[Finding]:
+        """스킬셋 ``requirements.txt`` 가 설치될 수 있는 조합인지 (#436, 04 Loading Isolation).
+
+        requirements 는 커스텀 이미지 빌드가 설치한다 — declarative 에이전트는 base 이미지에 선언만
+        마운트해 돌므로 설치할 곳이 없다. 런타임 pip install 은 금지라 거절하고, 배포가 대신 굽지
+        않는다. 같은 패키지를 서로 다른 버전으로 고정한 스킬셋 조합도 거절한다.
+        """
+        findings = []
+        for name, manifest in self.manifests.items():
+            requirements = {
+                ref: self.skillset_requirements[ref]
+                for ref in (s.ref for s in manifest.spec.skillsets)
+                if self.skillset_requirements.get(ref)
+            }
+            if not requirements:
+                continue
+            if self.built_agents is not None and name not in self.built_agents:
+                findings.append(
+                    Finding(
+                        check="skillset_requirements",
+                        code=ErrorCode.MOD_002,
+                        message=(
+                            "skillset requirements need a custom image — declarative agents "
+                            "run on the base image and nothing installs them; push build "
+                            "materials and build the image"
+                        ),
+                        details={"agent": name, "skillsets": sorted(requirements)},
+                    )
+                )
+            try:
+                check_requirement_pins(name, requirements)
+            except AaestroError as err:
+                findings.append(
+                    Finding(
+                        check="skillset_requirements",
+                        code=ErrorCode(err.code),
+                        message=err.message,
+                        details={"agent": name, **err.details},
+                    )
+                )
+        return findings
+
     def _check_system_templates(self) -> list[Finding]:
         """`spec.entrypoint` 없는 에이전트의 promptset 이 ``system`` 을 선언하는지 (#445).
 
@@ -1384,6 +1444,8 @@ def validate_deployment(
     memorysets: Mapping[str, LoadedMemoryset] | None = None,
     decisionsets: Mapping[str, LoadedDecisionset] | None = None,
     decision_providers: Mapping[str, frozenset[str]] | None = None,
+    skillset_requirements: Mapping[str, tuple[SkillsetRequirement, ...]] | None = None,
+    built_agents: Iterable[str] | None = None,
     secrets: SecretSource | None = None,
     secrets_lenient: bool = False,
     host_cpu_cores: float | None = None,
@@ -1408,6 +1470,8 @@ def validate_deployment(
         memorysets: Memoryset ref to its loaded policy — memory 부착 검사 입력.
         decisionsets: Decisionset ref to its loaded questions — 결정 선언 검사 입력.
         decision_providers: Configured decision provider name to its locales.
+        skillset_requirements: Skillset ref to its validated requirements lines (#436).
+        built_agents: Agents with build materials — None when the material store is unknown.
         secrets: The secret source launches read — None checks the group and global lists only.
         secrets_lenient: Turn an OS-level read failure or an owner check (``untrusted_owner``) of
             the source into a skipped check with a warning (CLI only). Owner failures stay
@@ -1430,6 +1494,8 @@ def validate_deployment(
         memorysets=dict(memorysets or {}),
         decisionsets=dict(decisionsets or {}),
         decision_providers=dict(decision_providers or {}),
+        skillset_requirements=dict(skillset_requirements or {}),
+        built_agents=None if built_agents is None else frozenset(built_agents),
         secrets=secrets,
         secrets_lenient=secrets_lenient,
         host_cpu_cores=host_cpu_cores,

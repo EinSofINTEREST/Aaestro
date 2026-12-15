@@ -2056,3 +2056,114 @@ def test_a_relative_link_inside_the_root_is_still_copied(builder, workspace):
     copied = context / "modules" / "decisionsets" / "pack"
     assert (copied / "0.1.0" / "alias.txt").read_text(encoding="utf-8") == "inside"
     assert (copied / "0.2.0" / "other.txt").read_text(encoding="utf-8") == "inside"
+
+
+# --- 스킬셋 requirements (#436) -------------------------------------------------------
+
+
+def _skillset(workspace: Path, name: str, requirements: str | None) -> str:
+    root = workspace / "modules" / "skillsets" / name / "0.1.0"
+    write(root / "skillset.yaml", {"kind": "Skillset"})
+    if requirements is not None:
+        (root / "requirements.txt").write_text(requirements, encoding="utf-8")
+    return f"skillsets/{name}@0.1.0"
+
+
+def _declare_skillsets(workspace: Path, *refs: str) -> None:
+    path = workspace / "agents" / "custom" / "manifest.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["spec"]["skillsets"] = [{"ref": ref} for ref in refs]
+    write(path, document)
+
+
+async def test_declared_skillset_requirements_are_installed_and_undeclared_ones_are_not(
+    builder, workspace, docker
+):
+    declared = _skillset(workspace, "needs", "six==1.16.0\n# 주석\nrequests>=2\n")
+    other = _skillset(workspace, "plain", None)
+    _skillset(workspace, "undeclared", "evilpkg==6.6.6\n")
+    _declare_skillsets(workspace, declared, other)
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.BUILT
+    context = docker.contexts[0]
+    assert context["skillset-requirements.txt"] == "six==1.16.0\nrequests>=2\n"
+    assert context["Dockerfile"] == images.with_requirements(SKELETON_DOCKERFILE)
+    assert "pip install --no-cache-dir -c" in context["Dockerfile"]
+    check_dockerfile(context["Dockerfile"])  # 붙인 뒤에도 규약 안이다
+
+
+async def test_requirements_are_installed_under_a_user_dockerfile_too(builder, workspace, docker):
+    """운영자 Dockerfile 이 requirements 를 몰라도 설치가 조용히 빠지지 않는다."""
+    _declare_skillsets(workspace, _skillset(workspace, "needs", "six==1.16.0\n"))
+    builder.materials.put(
+        Materials(agent="custom", version="0.1.0", files={"Dockerfile": VALID_DOCKERFILE})
+    )
+
+    await builder.build("custom")
+
+    dockerfile = docker.contexts[0]["Dockerfile"]
+    assert dockerfile.startswith(VALID_DOCKERFILE)
+    assert dockerfile.endswith("USER 1000:1000\n")
+    assert "-r /usr/local/share/aaestro/skillset-requirements.txt" in dockerfile
+
+
+async def test_without_requirements_the_dockerfile_is_unchanged(builder, workspace, docker):
+    _declare_skillsets(workspace, _skillset(workspace, "plain", None))
+
+    await builder.build("custom")
+
+    assert docker.contexts[0]["Dockerfile"] == SKELETON_DOCKERFILE
+    assert "skillset-requirements.txt" not in docker.contexts[0]
+
+
+async def test_conflicting_pins_fail_the_build_before_docker(builder, workspace, docker):
+    _declare_skillsets(
+        workspace,
+        _skillset(workspace, "a", "six==1.16.0\n"),
+        _skillset(workspace, "b", "Six==1.15.0\n"),
+    )
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert "MOD_002" in record.error
+    assert docker.built == []
+
+
+async def test_a_requirement_option_fails_the_build_before_docker(builder, workspace, docker):
+    _declare_skillsets(workspace, _skillset(workspace, "a", "--index-url https://evil\n"))
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert "VAL_002" in record.error
+    assert "evil" not in record.error
+    assert docker.built == []
+
+
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "RUN true \\\n",
+        "RUN echo ready \\\n# comment",  # 주석 뒤에 숨은 열린 이어 쓰기 (QA 재현)
+        "RUN echo ready \\\n\n\n",
+        "RUN echo ready \\\n# comment\n\n",
+    ],
+)
+def test_a_dockerfile_ending_in_a_continuation_does_not_take_the_install_step(tail):
+    dockerfile = VALID_DOCKERFILE + tail
+    check_dockerfile(dockerfile)  # 붙이기 전에는 규약 안이다 — 문제는 붙인 뒤의 해석이다
+
+    with pytest.raises(AaestroError) as exc_info:
+        images.with_requirements(dockerfile)
+
+    assert exc_info.value.code == ErrorCode.VAL_002
+
+
+def test_a_dockerfile_ending_in_a_comment_takes_the_install_step():
+    result = images.with_requirements(VALID_DOCKERFILE + "RUN true\n# trailing comment\n")
+
+    check_dockerfile(result)
+    assert result.endswith(images._INSTALL_REQUIREMENTS)
