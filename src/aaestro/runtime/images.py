@@ -41,6 +41,9 @@ from aaestro.core.manifest import AgentManifest
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
+from aaestro.modules.compatibility import check_requirement_pins
+from aaestro.modules.registry import ModuleRegistry
+from aaestro.modules.skillset import read_requirements
 from aaestro.modules.skilltree import SkillViolation, check_links
 
 if TYPE_CHECKING:
@@ -75,6 +78,23 @@ COPY --chown=1000:1000 {SOURCE_ROOT}/ /app/{SOURCE_ROOT}/
 
 ENV PYTHONPATH=/app/{SOURCE_ROOT} \\
     AAESTRO_ROOT=/app
+"""
+
+REQUIREMENTS_NAME = "skillset-requirements.txt"
+_REQUIREMENTS_TARGET = "/usr/local/share/aaestro/skillset-requirements.txt"
+_BASE_CONSTRAINTS = "/usr/local/share/aaestro/base-constraints.txt"
+
+# 스킬셋 requirements 설치 단계 (#436) — 스켈레톤 · 운영자 Dockerfile 모두 마지막 스테이지 끝에
+# 붙인다 (운영자가 빠뜨려도 조용히 빠지지 않게). 설치는 root 로 하고 base 의 사용자로 되돌린다
+# (런타임도 1000:1000 으로 띄운다). base 에 이미 설치된 패키지는 그 버전으로 묶는다 — 스킬셋이
+# agentd 의 의존성을 바꾸면 빌드가 실패하지 조용히 덮이지 않는다
+_INSTALL_REQUIREMENTS = f"""
+# 스킬셋 requirements — 빌더가 붙인다 (#436)
+USER root
+COPY {REQUIREMENTS_NAME} {_REQUIREMENTS_TARGET}
+RUN pip list --format=freeze > {_BASE_CONSTRAINTS} \\
+    && pip install --no-cache-dir -c {_BASE_CONSTRAINTS} -r {_REQUIREMENTS_TARGET}
+USER 1000:1000
 """
 
 _FLAG = re.compile(r"^--\S+")
@@ -307,6 +327,25 @@ def check_dockerfile(text: str) -> None:
             # 설치 동안 root 로 올라가는 것은 흔하다 — 되돌리지 않고 끝나는 것이 문제다
             raise _invalid("Dockerfile must not end as root (02 Security)", line=user[0])
     _check_sources(instructions)
+
+
+def with_requirements(dockerfile: str) -> str:
+    """Append the skillset requirements install step to a Dockerfile (#436).
+
+    스킬셋 requirements 설치 단계를 마지막 스테이지 끝에 붙입니다. 붙인 결과를 `check_dockerfile` 과
+    같은 지시문 파서로 다시 읽어 끝의 지시문들이 설치 단계 그대로인지 봅니다 — 열린 이어 쓰기
+    (뒤에 주석 · 빈 줄만 있어도) 는 설치 단계를 앞 지시문의 인자로 흡수하므로 거절합니다.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` if the install step would not parse as its own
+            instructions.
+    """
+    result = dockerfile.rstrip("\n") + "\n" + _INSTALL_REQUIREMENTS
+    block = [(keyword, rest) for _, keyword, rest in _instructions(_INSTALL_REQUIREMENTS)]
+    tail = [(keyword, rest) for _, keyword, rest in _instructions(result)[-len(block) :]]
+    if tail != block:
+        raise _invalid("Dockerfile must not end with an open line continuation")
+    return result
 
 
 def _from_parts(rest: str) -> tuple[str, str]:
@@ -939,7 +978,6 @@ class ImageBuilder:
 
     def _assemble(self, context: Path, agent: str, materials: Materials, dockerfile: str) -> None:
         """스토어의 재료와 카탈로그의 선언을 컨텍스트에 모은다 (#263 레이아웃)."""
-        (context / DOCKERFILE).write_text(dockerfile, encoding="utf-8")
         # 원본 바이트 그대로 — 다시 직렬화하면 flow 스타일 선언이 몇 배로 부푼다 (#795).
         # 카탈로그 검증 뒤 파일이 바뀔 수 있으므로 **쓰는 바이트를 다시 검증한다** (#797).
         # 선언 파일의 주석까지 그대로 구워진다 — 비밀값은 선언에 적지 않는다 (02 Security).
@@ -948,6 +986,13 @@ class ImageBuilder:
         if not _declares(raw, agent, materials.version):
             raise _invalid("agent declaration changed after validation", agent=agent)
         (context / MANIFEST_NAME).write_bytes(raw)
+        requirements = self._requirements(raw, agent)
+        if requirements:
+            (context / REQUIREMENTS_NAME).write_text(
+                "".join(f"{line}\n" for line in requirements), encoding="utf-8"
+            )
+            dockerfile = with_requirements(dockerfile)
+        (context / DOCKERFILE).write_text(dockerfile, encoding="utf-8")
         source = context / SOURCE_ROOT
         source.mkdir(exist_ok=True)
         for relative, content in materials.files.items():
@@ -957,6 +1002,21 @@ class ImageBuilder:
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
         self._copy_modules(context)
+
+    def _requirements(self, raw: bytes, agent: str) -> list[str]:
+        """선언한 스킬셋들의 requirements 줄 — 선언하지 않은 스킬셋의 것은 넣지 않는다 (#436).
+
+        배포 검증과 같은 판정 (읽기 · 문법 · 고정 충돌) 을 굽기 직전에 다시 한다 — 검증 뒤 모듈
+        파일이 바뀌어도 검증하지 않은 줄이 설치되지 않게. 같은 줄은 한 번만 남긴다.
+        """
+        manifest = AgentManifest.model_validate(load_yaml_bytes(raw))
+        registry = ModuleRegistry(self.catalog.roots)
+        found = {
+            ref: read_requirements(registry.resolve(ref), ref)
+            for ref in (s.ref for s in manifest.spec.skillsets)
+        }
+        check_requirement_pins(agent, found)
+        return list(dict.fromkeys(r.line for lines in found.values() for r in lines))
 
     def _copy_modules(self, context: Path) -> None:
         """모듈 루트를 컨텍스트로 — 없는 루트는 만들지 않는다."""
@@ -1179,4 +1239,5 @@ __all__ = [
     "SqliteBuildStore",
     "check_dockerfile",
     "image_tag",
+    "with_requirements",
 ]

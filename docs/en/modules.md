@@ -118,6 +118,32 @@ The framework warns (`skill type hints could not be resolved` /
 `skill parameters have no type`) rather than failing, so dynamically defined skills stay
 possible. `LoadedSkillset.untyped_parameters()` reports the same thing per tool.
 
+### Third-party dependencies — `requirements.txt`
+
+A skillset may ship a `requirements.txt` next to `skillset.yaml` (#436). It is installed **only when
+a custom agent image is baked** (`aaestro agent-build`): the builder collects the files of the
+skillsets the manifest declares (never the undeclared ones) and appends a fixed install step to the
+last stage of the Dockerfile — the skeleton or yours, so a material Dockerfile that does not mention
+them still installs them. Packages already in the base image are held at their base version
+(`pip install -c` with the base's `pip freeze`), so a skillset cannot replace an agentd dependency;
+the build fails instead. Nothing is installed at runtime.
+
+- The file is untrusted input with a closed grammar: one `name[extras] specifiers` per line
+  (`six==1.16.0`, `requests>=2,<3`), blank lines and `#` comments allowed. pip options (lines
+  starting with `-`, e.g. `--index-url`), URLs, paths and environment markers (`;`) are refused with
+  `VAL_002`; the error names the skillset and the line number, never the line. Whitespace is ASCII
+  space and tab only, and specifiers pip would refuse are refused too (`~=` with a single release
+  segment such as `~=1`, `.*` outside `==` / `!=`, local versions in ordering comparisons, versions
+  that are not PEP 440). Up to `MAX_YAML_BYTES` (1 MiB), UTF-8, a regular file — otherwise `MOD_003`.
+  Keeping the line out applies to validation errors: the build record's log tail does carry package
+  names and versions from the install step's pip output — a diagnostic record behind the operator
+  token.
+- Deploy validation (`skillset_requirements`, `MOD_002`) refuses a **declarative** agent (no build
+  materials) that declares a skillset with requirements — it runs on the base image and nothing
+  would install them; push materials and build. Saving a declaration and draft validation (`POST /v1/validate`) do not refuse it — materials can only be pushed to a saved declaration version — so a draft check does not warn about this ahead of time. It also refuses two skillsets of one agent that pin
+  the same package (`name==version`, names compared after PEP 503 normalization) to different
+  versions. The builder runs the same checks again before baking.
+
 ## Promptsets
 
 Templates are selected by graph `node_id` (or `default` for direct requests). Variables

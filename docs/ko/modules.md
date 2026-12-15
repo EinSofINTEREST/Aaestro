@@ -113,6 +113,29 @@ from aaestro.core.skill import SkillContext, skill
 (`skill type hints could not be resolved` / `skill parameters have no type`).
 `LoadedSkillset.untyped_parameters()` 가 tool 별로 같은 내용을 보고합니다.
 
+### 서드파티 의존성 — `requirements.txt`
+
+스킬셋은 `skillset.yaml` 옆에 `requirements.txt` 를 둘 수 있습니다 (#436). 이 파일은 **커스텀 에이전트
+이미지를 구울 때만** 설치됩니다 (`aaestro agent-build`): 빌더가 manifest 가 선언한 스킬셋의 파일만 모아
+(선언하지 않은 스킬셋의 것은 넣지 않습니다) Dockerfile 의 마지막 스테이지 끝에 고정된 설치 단계를 붙입니다 —
+스켈레톤이든 운영자 Dockerfile 이든 같으므로, 재료의 Dockerfile 이 requirements 를 몰라도 설치가 빠지지
+않습니다. base 이미지에 이미 있는 패키지는 base 의 버전으로 묶여 (`pip install -c` 에 base 의 `pip freeze`)
+스킬셋이 agentd 의 의존성을 바꾸지 못하고, 그런 조합은 빌드가 실패합니다. 런타임에는 아무것도 설치하지 않습니다.
+
+- 이 파일은 신뢰하지 않는 입력이고 문법이 닫혀 있습니다: 한 줄에 `이름[extras] 버전지정자` 하나
+  (`six==1.16.0`, `requests>=2,<3`), 빈 줄과 `#` 주석만 허용합니다. pip 옵션 (`-` 로 시작하는 줄 — 예:
+  `--index-url`) · URL · 경로 · 환경 표지 (`;`) 는 `VAL_002` 로 거절하고, 에러에는 스킬셋과 줄 번호만 싣고
+  줄 내용은 싣지 않습니다. 공백은 ASCII 공백 · 탭만 받고, pip 가 거절할 지정자 (`~=1` 처럼 release 조각이
+  하나인 `~=`, `==` · `!=` 밖의 `.*`, 순서 비교의 local 버전, PEP 440 꼴이 아닌 버전) 도 거절합니다.
+  `MAX_YAML_BYTES` (1 MiB) 이하 · UTF-8 · 일반 파일이어야 합니다 — 아니면 `MOD_003`.
+  줄 내용을 싣지 않는 것은 검증 에러의 이야기입니다 — 빌드 기록의 로그 꼬리에는 설치 단계의 pip 출력으로
+  패키지 이름 · 버전이 남습니다 (운영자 토큰 뒤의 진단 기록).
+- 배포 검증 (`skillset_requirements`, `MOD_002`) 은 requirements 가 있는 스킬셋을 선언한 **declarative**
+  에이전트 (빌드 재료 없음) 를 거절합니다 — base 이미지로 돌아 설치할 곳이 없으므로 재료를 올리고 굽습니다. 선언 저장과 초안 검증 (`POST /v1/validate`) 은 거절하지 않습니다 — 재료는 저장된 선언
+  버전에만 올릴 수 있으므로, 초안 검증이 이 조건을 미리 알려 주지는 않습니다.
+  한 에이전트의 두 스킬셋이 같은 패키지 (`이름==버전`, 이름은 PEP 503 정규화 후 비교) 를 서로 다른 버전으로
+  고정해도 거절합니다. 빌더도 굽기 전에 같은 검사를 다시 합니다.
+
 ## 프롬프트셋
 
 템플릿은 그래프 `node_id` (direct 요청은 `default`) 로 선택됩니다. 변수는 스키마로

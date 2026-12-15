@@ -69,8 +69,8 @@ class HybridSpec(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    vector_weight: float = Field(default=0.6, ge=0.0)
-    lexical_weight: float = Field(default=0.4, ge=0.0)
+    vector_weight: float = Field(default=0.6, ge=0.0, allow_inf_nan=False)
+    lexical_weight: float = Field(default=0.4, ge=0.0, allow_inf_nan=False)
 
     @model_validator(mode="after")
     def _at_least_one_positive(self) -> HybridSpec:

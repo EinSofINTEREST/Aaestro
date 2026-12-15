@@ -289,3 +289,14 @@ def test_the_agent_does_not_start_without_its_identity(monkeypatch):
         PermissionAgent()
 
     assert exc_info.value.code == ErrorCode.CFG_001
+
+
+@pytest.mark.parametrize("ttl", [float("inf"), float("nan")])
+async def test_a_non_finite_ttl_is_refused_before_any_grant_call(registry, ttl):
+    link = Link()
+
+    result = await steward_for(registry, link=link).execute(request(ttl_s=ttl))
+
+    assert result.error.code == ErrorCode.VAL_002
+    assert link.calls == 0 and allows(registry, "worker") == []
+    assert "inf" not in str(result.error.details) and "nan" not in str(result.error.details)

@@ -10,8 +10,12 @@ import hashlib
 import importlib.abc
 import importlib.machinery
 import importlib.util
+import os
+import re
+import stat
 import sys
 from collections.abc import Callable, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
 from typing import Any, Literal
@@ -22,11 +26,39 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_valida
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, repeated_positions
 from aaestro.core.manifest import SemVer
 from aaestro.core.skill import SkillSpec, build_spec, get_spec
+from aaestro.core.yamlio import MAX_YAML_BYTES
 from aaestro.modules.registry import ModulePath, ModuleRegistry, reject_module
 
 log = structlog.get_logger(__name__)
 
 DEFAULT_SKILL_TIMEOUT_S = 60.0
+REQUIREMENTS_FILE = "requirements.txt"
+
+# requirements.txt 의 닫힌 문법 (#436) — 이름 · extras · 버전 지정자만. 나머지는 거절한다
+_IDENT = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+_VERSION = r"[A-Za-z0-9][A-Za-z0-9.*+!_-]*"
+_OPERATOR = r"===|==|!=|~=|<=|>=|<|>"
+_SPEC = rf"(?:{_OPERATOR})[ \t]*{_VERSION}"
+# 공백은 ASCII 공백 · 탭만 — 비 ASCII 공백 (NBSP) 을 pip 와 다르게 읽지 않게 (re.ASCII)
+_REQUIREMENT = re.compile(
+    rf"(?P<name>{_IDENT})[ \t]*(?:\[[ \t]*{_IDENT}(?:[ \t]*,[ \t]*{_IDENT})*[ \t]*\])?"
+    rf"[ \t]*(?P<specs>{_SPEC}(?:[ \t]*,[ \t]*{_SPEC})*)?",
+    re.ASCII,
+)
+_ONE_SPEC = re.compile(rf"(?P<op>{_OPERATOR})[ \t]*(?P<version>{_VERSION})", re.ASCII)
+# PEP 440 공개 버전 (packaging 의 VERSION_PATTERN 을 줄인 것) — 지정자마다 붙는 규칙은 _spec_problem
+_PEP440 = re.compile(
+    r"v?(?:\d+!)?(?P<release>\d+(?:\.\d+)*)"
+    r"(?:[-_.]?(?:a|b|c|rc|alpha|beta|pre|preview)[-_.]?\d*)?"
+    r"(?:-\d+|[-_.]?(?:post|rev|r)[-_.]?\d*)?"
+    r"(?:[-_.]?dev[-_.]?\d*)?"
+    r"(?P<local>\+[a-z0-9]+(?:[-_.][a-z0-9]+)*)?",
+    re.ASCII | re.IGNORECASE,
+)
+_PIN = re.compile(r"==[ \t]*(?P<version>[A-Za-z0-9][A-Za-z0-9.+!_-]*)", re.ASCII)
+_COMMENT = re.compile(r"(?:^|[ \t])#.*$", re.ASCII)
+_PRINTABLE_ASCII = re.compile(r"[ \t\x21-\x7e]*", re.ASCII)
+_SEPARATORS = re.compile(r"[-_.]+")
 
 
 class SkillDeclaration(BaseModel):
@@ -119,6 +151,124 @@ class SkillsetManifest(BaseModel):
     kind: Literal["Skillset"]
     metadata: SkillsetMetadata
     spec: SkillsetSpec
+
+
+@dataclass(frozen=True)
+class SkillsetRequirement:
+    """One validated line of a skillset's ``requirements.txt`` (#436).
+
+    스킬셋 ``requirements.txt`` 의 검증된 한 줄. ``line`` 은 닫힌 문법을 지난 것이라 pip 에
+    그대로 넘긴다. ``pin`` 은 ``name==version`` 하나뿐인 줄의 버전이다 — 충돌 판정은 이것만 본다.
+    """
+
+    name: str
+    line: str
+    pin: str | None
+
+
+def read_requirements(path: ModulePath, ref: str) -> tuple[SkillsetRequirement, ...]:
+    """Read and validate a skillset's ``requirements.txt`` — empty when there is none.
+
+    스킬셋의 ``requirements.txt`` 를 읽어 검증합니다. 신뢰하지 않는 입력이라 문법이 닫혀
+    있습니다: ``이름[extras] 버전지정자`` 만 받고, pip 옵션 (``-`` 로 시작 — ``--index-url`` 로
+    설치 출처를 바꾸지 못하게) · URL · 경로 · 환경 표지 (``;``) 는 거절합니다. 에러에는 스킬셋
+    ref 와 줄 번호만 싣고 줄 내용은 싣지 않습니다.
+
+    Raises:
+        AaestroError: MODULE/``MOD_003`` if the file cannot be read, is not a regular file,
+            is larger than ``MAX_YAML_BYTES`` or is not UTF-8; VALIDATION/``VAL_002`` on a
+            line outside the grammar.
+    """
+    file = path.root / REQUIREMENTS_FILE
+    if not file.exists() and not file.is_symlink():
+        return ()
+    raw = _read_requirements_file(file, ref)
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise _requirements_file_error("requirements.txt is not utf-8", ref) from None
+    found: list[SkillsetRequirement] = []
+    for number, raw_line in enumerate(text.splitlines(), start=1):
+        line = _COMMENT.sub("", raw_line).strip(" \t")
+        if not line:
+            continue
+        match = _REQUIREMENT.fullmatch(line) if _PRINTABLE_ASCII.fullmatch(line) else None
+        if match is None or any(
+            _spec_problem(m["op"], m["version"]) for m in _ONE_SPEC.finditer(match["specs"] or "")
+        ):
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message=(
+                    "requirements.txt line must be 'name[extras] specifiers' — "
+                    "pip options, urls, paths and markers are not accepted"
+                ),
+                details={"skillset": ref, "line": number},
+            )
+        specs = match["specs"] or ""
+        pinned = _PIN.fullmatch(specs)
+        found.append(
+            SkillsetRequirement(
+                name=normalize_package(match["name"]),
+                line=line,
+                pin=pinned["version"] if pinned else None,
+            )
+        )
+    return tuple(found)
+
+
+def _spec_problem(operator: str, version: str) -> bool:
+    """pip 가 거절할 지정자인가 — 검증을 통과하고 빌드에서야 실패하지 않게.
+
+    shortcut: PEP 440 의 주요 규칙만 본다 (버전 꼴 · `.*` · local · `~=` 조각 수) —
+    완전한 판정이 필요해지면 packaging 을 의존성으로 들인다.
+    """
+    if operator == "===":
+        return False  # 임의 문자열 비교 — 버전 꼴을 요구하지 않는다
+    wildcard = operator in ("==", "!=") and version.endswith(".*")
+    base = version.removesuffix(".*") if wildcard else version
+    parsed = _PEP440.fullmatch(base)
+    if parsed is None:
+        return True
+    if wildcard:
+        return parsed.end("release") != len(base)  # `.*` 는 release 바로 뒤에만
+    if operator in ("==", "!="):
+        return False
+    if parsed["local"]:
+        return True  # 순서 비교 · `~=` 는 local 버전을 받지 않는다
+    return operator == "~=" and "." not in parsed["release"]
+
+
+def normalize_package(name: str) -> str:
+    """PEP 503 이름 정규화 — ``Foo_Bar`` 와 ``foo-bar`` 는 같은 패키지다."""
+    return _SEPARATORS.sub("-", name).lower()
+
+
+def _read_requirements_file(file: Path, ref: str) -> bytes:
+    """일반 파일만, 상한 + 1 바이트까지 — FIFO 에서 멈추지 않고 링크는 따라가지 않는다."""
+    try:
+        fd = os.open(file, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        with os.fdopen(fd, "rb") as handle:
+            if not stat.S_ISREG(os.fstat(handle.fileno()).st_mode):
+                raise _requirements_file_error("requirements.txt is not a regular file", ref)
+            raw = handle.read(MAX_YAML_BYTES + 1)
+    except OSError:
+        # OSError 문자열은 경로를 싣는다
+        raise _requirements_file_error("requirements.txt could not be read", ref) from None
+    if len(raw) > MAX_YAML_BYTES:
+        raise _requirements_file_error(
+            f"requirements.txt is larger than {MAX_YAML_BYTES} bytes", ref
+        )
+    return raw
+
+
+def _requirements_file_error(message: str, ref: str) -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.MODULE,
+        code=ErrorCode.MOD_003,
+        message=message,
+        details={"skillset": ref},
+    )
 
 
 class LoadedSkill(BaseModel):

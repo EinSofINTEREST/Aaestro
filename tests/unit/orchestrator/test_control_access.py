@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 
 import httpx
@@ -113,6 +114,37 @@ async def test_a_malformed_revocation_is_400(api, change):
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == ErrorCode.VAL_002
+
+
+@pytest.mark.parametrize("literal", ["1e400", "Infinity", "NaN"])
+async def test_a_non_finite_revocation_expiry_is_400_and_stores_nothing(api, registry, literal):
+    body = json.dumps(REVOCATION)[:-1] + f', "expires_in_s": {literal}}}'
+
+    response = await api.post(
+        "/v1/access/revocations",
+        content=body,
+        headers={**bearer(CONTROL), "content-type": "application/json"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.VAL_002
+    assert registry.rules("worker") == []
+
+
+@pytest.mark.parametrize("literal", ["1e400", "Infinity", "NaN"])
+async def test_a_non_finite_grant_ttl_is_400_and_grants_nothing(api, registry, literal):
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    body = json.dumps(GRANT).replace('"ttl_s": 60', f'"ttl_s": {literal}')
+
+    response = await api.post(
+        "/v1/access/grants",
+        content=body,
+        headers={**bearer(steward), "content-type": "application/json"},
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.VAL_002
+    assert registry.rules("worker") == []
 
 
 # --- 권한 에이전트 --------------------------------------------------------------
