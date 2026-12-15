@@ -1080,9 +1080,11 @@ class DeploymentManager:
         )
         try:
             # 끊겨도 쓰기가 끝난 뒤에 끊긴다 — 그 READY 를 기동 중에 끊긴 배포처럼 되감는다 (#825).
-            # 요청 끊김이면 READY 가 남지 않고, 해체면 해체가 되감기를 기다린 뒤 STOPPED 를 적는다
+            # 요청 끊김이면 READY 가 남지 않고, 해체면 해체가 되감기를 기다린 뒤 STOPPED 를 적는다.
+            # 저장소 오류도 같다 — 띄운 컨테이너를 남긴 채 STARTING 으로 두지 않는다 (#1010).
+            # 쓴 뒤에 실패했어도 되감기의 FAILED 가 그 READY 를 덮는다
             await _settle(self._put, ready)
-        except asyncio.CancelledError as err:
+        except BaseException as err:
             await self._unwind_shielded(record, err, launched, attempted, provisions, manifests)
             raise
         bound.info("deployment ready", agents=len(launched))
