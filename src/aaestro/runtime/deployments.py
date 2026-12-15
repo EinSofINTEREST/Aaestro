@@ -1233,7 +1233,7 @@ class DeploymentManager:
             )
             written = await _settle(self._put_if_unchanged, own, failed)
             if not written:
-                bound.debug("deployment not marked failed; another teardown ended it")
+                bound.debug("deployment not marked failed; record changed meanwhile")
             # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다.
             # 남이 끝낸 배포도 이 기동이 그 뒤에 적은 이름이 남을 수 있다 — 끝났으면 지운다.
             # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
@@ -1916,7 +1916,9 @@ class DeploymentManager:
 
         재시작이 id/포트를 바꾼다. launcher 의 표를 읽으므로 루프에서만 부른다.
         """
-        if record.status != DeploymentStatus.READY:
+        # 기동 · 되감기가 끝나지 않은 배포는 그 기동이 기록을 쥔다 — 여기서 READY 를 새로 쓰면
+        # 되감기의 조건부 쓰기 (자기가 쓴 READY 위에만) 가 빗나가 컨테이너 없는 READY 가 남는다
+        if record.status != DeploymentStatus.READY or record.deployment_id in self._starts:
             return None
         agents = []
         for agent in record.agents:

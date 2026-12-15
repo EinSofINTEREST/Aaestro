@@ -6684,3 +6684,87 @@ async def test_a_start_launching_after_another_managers_teardown_drops_its_names
     await starter.launcher.stop_all()
     assert observed == {"status": DeploymentStatus.STOPPED, "running": [], "names": []}
     assert excinfo.value.code == ErrorCode.RT_010
+
+
+class _CancelAfterReady(InMemoryDeploymentStore):
+    """READY 를 쓴 직후 deploy 태스크에 취소를 건다 — 요청이 끊긴 것과 같다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.task: asyncio.Task | None = None
+
+    def replace(self, seen, record) -> bool:
+        written = super().replace(seen, record)
+        ready = record.status == DeploymentStatus.READY
+        if written and ready and seen.status == DeploymentStatus.STARTING:
+            self.loop.call_soon_threadsafe(self.task.cancel)
+        return written
+
+
+@pytest.mark.parametrize("left", [False, True])
+async def test_rollback_after_ready_is_not_lost_to_a_refresh_meanwhile(
+    workspace, healthy, monkeypatch, left
+):
+    """READY 를 쓴 뒤 취소돼 되감는 동안 다른 레플리카가 갈아 끼워지고 조회가 들어와도, 되감기가
+    FAILED (남은 것이 있으면 LOST) 를 쓴다 — 조회 갱신이 READY 를 새로 써서 되감기의 조건부 쓰기가
+    빗나가면 컨테이너 없는 READY 가 남는다 (#1028)."""
+    store, docker = _CancelAfterReady(), TrackingDocker()
+    manager = _manager_on(workspace, docker, store)
+    launcher = manager.launcher
+    real_stop = launcher.stop
+    refreshed: list[DeploymentStatus] = []
+
+    async def stop(agent, *, deployment, replica):
+        if not refreshed:
+            # 다른 레플리카가 health 재시작으로 갈아 끼워졌다 (launcher 교체와 같은 결과)
+            other = next(k for k in launcher.launched if k[1] != agent)
+            old = launcher.launched[other]
+            launcher.launched[other] = dataclasses.replace(
+                old,
+                handle=dataclasses.replace(
+                    old.handle, container_id="replaced-" + old.handle.container_id
+                ),
+            )
+            refreshed.append(manager.get(deployment).status)
+        return await real_stop(agent, deployment=deployment, replica=replica)
+
+    async def left_behind(agent: str, deployment_id: str) -> bool:
+        return True
+
+    launcher.stop = stop
+    if left:
+        monkeypatch.setattr(manager, "_stop_sidecars", left_behind)
+    store.loop = asyncio.get_running_loop()
+    store.task = asyncio.create_task(manager.deploy("two"))
+    with pytest.raises(asyncio.CancelledError):
+        await store.task
+
+    (record,) = store.list()
+    expected = DeploymentStatus.LOST if left else DeploymentStatus.FAILED
+    assert refreshed == [DeploymentStatus.READY]
+    assert record.status == expected, f"rolled back but stored {record.status}"
+    assert launcher.launched == {}
+    if not left:
+        assert list(store.names_of(record.deployment_id)) == []
+    await launcher.stop_all()
+
+
+async def test_refresh_after_a_finished_deploy_follows_the_replaced_container(workspace, healthy):
+    """기동이 끝난 배포의 조회는 바뀐 컨테이너로 기록을 맞춘다 — 기동 중 갱신을 막는 가드가 끝난
+    배포까지 막지 않는다 (#1028)."""
+    store, docker = InMemoryDeploymentStore(), TrackingDocker()
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy("two")
+    launcher = manager.launcher
+    key = next(iter(launcher.launched))
+    old = launcher.launched[key]
+    launcher.launched[key] = dataclasses.replace(
+        old, handle=dataclasses.replace(old.handle, container_id="replaced-1028")
+    )
+
+    seen = manager.get(record.deployment_id)
+
+    assert "replaced-1028" in [a.container_id for a in seen.agents]
+    assert "replaced-1028" in [a.container_id for a in store.get(record.deployment_id).agents]
+    await launcher.stop_all()
