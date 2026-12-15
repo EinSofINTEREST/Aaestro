@@ -688,6 +688,111 @@ async def test_agents_that_never_get_healthy_time_out_and_roll_back(workspace, d
     assert manager.deployments()[0].status == DeploymentStatus.FAILED
 
 
+class RefusingStore(InMemoryDeploymentStore):
+    """지정한 상태의 쓰기를 저장소 오류로 거절한다 — ``commit`` 이면 쓴 뒤에 거절한다."""
+
+    def __init__(self, *refused: DeploymentStatus, commit: bool = False) -> None:
+        super().__init__()
+        self.refused, self.commit = set(refused), commit
+        self.errors: list[AaestroError] = []
+
+    def upsert(self, record: DeploymentRecord) -> None:
+        if record.status not in self.refused:
+            super().upsert(record)
+            return
+        if self.commit:
+            super().upsert(record)
+        error = AaestroError(
+            ErrorCategory.STORAGE, ErrorCode.STOR_003, "store down", retryable=True
+        )
+        self.errors.append(error)
+        raise error from OSError("disk")
+
+
+def _manager_on(workspace: Path, docker: FakeDockerClient, store) -> DeploymentManager:
+    catalog = Catalog.under(workspace)
+    return DeploymentManager(
+        catalog=catalog,
+        author=Author(catalog=catalog),
+        launcher=AgentLauncher(
+            engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
+        ),
+        store=store,
+        secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
+        ready_timeout_s=5.0,
+        ready_poll_s=0.0,
+        sleep=NoSleep(),
+    )
+
+
+def _assert_rolled_back(manager: DeploymentManager, docker: FakeDockerClient) -> None:
+    (record,) = manager.store.list()
+    assert manager.launcher.launched == {}
+    assert running(docker) == [], "READY 쓰기 실패 뒤 컨테이너가 남았다"
+    for name in record.declared:
+        assert not manager.launcher.issuer.known(record.deployment_id, name)
+
+
+@pytest.mark.parametrize("commit", [False, True], ids=["not-written", "written-then-failed"])
+async def test_a_failed_ready_write_rolls_back_like_a_failed_start(
+    workspace, docker, healthy, commit
+):
+    """READY 쓰기의 저장소 오류도 기동 중 실패처럼 되감는다 (#1010) — STARTING · READY 로 남지 않고,
+    올라가는 것은 원래의 저장소 오류다. 쓴 뒤에 실패했어도 되감기의 FAILED 가 덮는다."""
+    store = RefusingStore(DeploymentStatus.READY, commit=commit)
+    manager = _manager_on(workspace, docker, store)
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("two")
+
+    (refused,) = store.errors
+    assert caught.value is refused
+    assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, True)
+    assert isinstance(caught.value.__cause__, OSError)
+    (record,) = store.list()
+    assert record.status == DeploymentStatus.FAILED
+    assert record.error == str(refused)
+    assert not manager.in_use("graph", "two")
+    _assert_rolled_back(manager, docker)
+
+
+async def test_a_failed_ready_write_whose_rollback_write_also_fails_ends_like_a_failed_start(
+    workspace, docker, healthy, monkeypatch
+):
+    """되감기의 FAILED 쓰기도 실패하면 기동 중 실패의 되감기와 같은 결말이다 — 컨테이너 · 포트 ·
+    신원은 정리되고, 기록은 STARTING 으로 남아 선언을 붙잡으며,
+    올라가는 것은 FAILED 쓰기의 오류다."""
+    ready_store = RefusingStore(DeploymentStatus.READY, DeploymentStatus.FAILED)
+    on_ready = _manager_on(workspace, docker, ready_store)
+
+    with pytest.raises(AaestroError) as from_ready:
+        await on_ready.deploy("two")
+
+    _, failed_write = ready_store.errors
+    assert from_ready.value is failed_write
+    assert ready_store.list()[0].status == DeploymentStatus.STARTING
+    assert on_ready.in_use("graph", "two")
+    _assert_rolled_back(on_ready, docker)
+
+    # 비교 기준 — 기동 중 실패 (health 시간 초과) 의 되감기에서 FAILED 쓰기가 실패한 결말
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    monkeypatch.setattr(ControlClient, "health", sick)
+    start_store = RefusingStore(DeploymentStatus.FAILED)
+    on_start = _manager_on(workspace, docker, start_store)
+    on_start.ready_timeout_s = 0.0
+
+    with pytest.raises(AaestroError) as from_start:
+        await on_start.deploy("two")
+
+    (failed_write,) = start_store.errors
+    assert from_start.value is failed_write
+    assert start_store.list()[0].status == DeploymentStatus.STARTING
+    assert on_start.in_use("graph", "two")
+    _assert_rolled_back(on_start, docker)
+
+
 # --- 해체 / in_use ---------------------------------------------------------------
 
 
