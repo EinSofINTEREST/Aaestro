@@ -331,6 +331,9 @@ class AgentRuntime:
         except TimeoutError:
             if not waiting.expired():
                 raise  # 실행이 던진 TimeoutError — 대기 마감이 아니다
+            if task.decision is not None:
+                # 결과는 합류한 실행이 센다 — 여기서는 세지 않는다
+                return self.undecided(task, counted=False)
             # 합류한 실행은 이미 시작했을 수 있다 — started 표시를 붙이지 않는다 (A2A_003)
             return TaskResult.failed(task, _joined_timeout_error(self, task))
         except asyncio.CancelledError:
@@ -379,10 +382,10 @@ class AgentRuntime:
                     async with asyncio.timeout_at(deadline):
                         await asyncio.wait({after})
                 except TimeoutError:
-                    return TaskResult.failed(task, self.record_unrun(task, started))
+                    return self.unrun(task, started)
             admitted = await self.take_slot(task, deadline)
-            if isinstance(admitted, AaestroError):
-                return TaskResult.failed(task, admitted)
+            if isinstance(admitted, TaskResult):
+                return admitted
             self.mark_started()
             slot = Slot(self.semaphore, deadline)
             HELD_SLOT.set(slot)  # 이 실행 태스크의 문맥 — peer 를 기다리는 동안 빌려준다
@@ -422,28 +425,62 @@ class AgentRuntime:
             record(task, duration_s=now - (begun if begun is not None else now))
         return _queued_timeout_error(self, task)
 
+    def unrun(self, task: TaskRequest, started: float | None = None) -> TaskResult:
+        """칸 대기 중 마감이 지난 단위의 답 — decision 태스크는 실패가 아니라 uncertain (#912)."""
+        if task.decision is None:
+            return TaskResult.failed(task, self.record_unrun(task, started))
+        return self.undecided(task, started)
+
+    def undecided(
+        self, task: TaskRequest, started: float | None = None, *, counted: bool = True
+    ) -> TaskResult:
+        """마감 때문에 결정을 내지 못한 decision 태스크를 uncertain 으로 답한다.
+
+        실행기가 답하면 WARN · unavailable 메트릭 · completed 집계가 실행기 것과 같다. 그 창구가
+        없는 실행기 (echo · 커스텀 entrypoint) 는 WARN 만 남긴다.
+        """
+        answer = getattr(self.executor, "answer_undecided", None)
+        if callable(answer):
+            duration_s = None
+            if counted:
+                now = asyncio.get_running_loop().time()
+                begun = started if started is not None else UNIT_STARTED.get()
+                duration_s = now - (begun if begun is not None else now)
+            result: TaskResult = answer(task, duration_s=duration_s)
+            return result
+        assert task.decision is not None  # noqa: S101 — 호출자가 본다
+        log.warning(
+            "decision task deadline reached, answering uncertain",
+            agent=self.agent,
+            task_id=task.task_id,
+            decision_use="node",
+            question=task.decision.question,
+        )
+        return TaskResult.completed(task, output=dict(UNCERTAIN_OUTPUT))
+
     def mark_started(self) -> None:
         """지금 도는 추적 실행이 칸을 얻어 실행기에 닿는다고 남긴다 — 개입 훅의 not_started 판정."""
         current = asyncio.current_task()
         if current is not None:
             self._started.add(current)
 
-    async def take_slot(self, task: TaskRequest, deadline: float) -> TaskRequest | AaestroError:
+    async def take_slot(self, task: TaskRequest, deadline: float) -> TaskRequest | TaskResult:
         """칸을 얻어 남은 마감을 실은 태스크를 돌려준다 — 성공하면 호출자가 칸을 놓는다.
 
-        대기가 마감을 넘으면 ``TO_001``, 그 사이 drain 이 시작되면 ``RT_005`` 를 돌려주고 칸은
-        쥐지 않는다 (호출자가 포기한 태스크가 칸이 난 뒤에 돌지 않게, 03 A2A Client Rules 4).
+        대기가 마감을 넘으면 ``TO_001`` (decision 태스크는 uncertain 답), 그 사이 drain 이 시작되면
+        ``RT_005`` 결과를 돌려주고 칸은 쥐지 않는다 (호출자가 포기한 태스크가 칸이 난 뒤에 돌지
+        않게, 03 A2A Client Rules 4).
         """
         try:
             async with asyncio.timeout_at(deadline):
                 await self.semaphore.acquire()
         except TimeoutError:
-            return self.record_unrun(task)
+            return self.unrun(task)
         remaining = deadline - asyncio.get_running_loop().time()
         refusal = (
-            _draining_error(self)
+            TaskResult.failed(task, _draining_error(self))
             if self.draining
-            else self.record_unrun(task)
+            else self.unrun(task)
             if remaining <= 0
             else None
         )
@@ -969,8 +1006,12 @@ def create_app(runtime: AgentRuntime, *, token: str | None = None) -> FastAPI:
             UNIT_STARTED.set(started)  # 실행기가 막은 재실행도 같은 기준점으로 잰다
             try:
                 admitted = await runtime.take_slot(task, deadline)
-                if isinstance(admitted, AaestroError):
-                    refused = ErrorEvent(task_id=task.task_id, error=admitted.payload())
+                if isinstance(admitted, TaskResult):
+                    refused: TaskEvent = (
+                        ErrorEvent(task_id=task.task_id, error=admitted.error)
+                        if admitted.error is not None
+                        else DoneEvent(task_id=task.task_id, output=admitted.output)
+                    )
                     terminal.append(refused)
                     await relay.put(refused)
                     return

@@ -131,6 +131,15 @@ GATE_BLOCK_LIMIT: Final = 2
 """한 태스크에서 같은 도구가 이만큼 막히면 이후 호출은 판정 없이 막는다 (02 Decision Hooks 3)."""
 
 
+UNCERTAIN_OUTPUT: Final[Mapping[str, Any]] = {
+    "value": None,
+    "band": Band.UNCERTAIN.value,
+    "probability": None,
+    "distribution": None,
+}
+"""결정하지 못한 decision 태스크의 답 — provider unavailable · 마감 모두 (02 Decision Tasks 4)."""
+
+
 def _model_status(err: BaseException) -> str:
     """실패를 05 의 status 어휘로 분류한다.
 
@@ -633,9 +642,43 @@ class Executor:
                 status=STATUS_FAILED, duration_s=duration_s, graph=task.trace.graph
             )
 
+    def answer_undecided(self, task: TaskRequest, *, duration_s: float | None) -> TaskResult:
+        """Answer a decision task that ran out of time as uncertain, not as a failure.
+
+        마감 때문에 결정을 내지 못한 decision 태스크의 답 (#912) — ``duration_s`` 가 있으면
+        completed 로 한 번 센다 (합류한 단위는 None — 결과는 앞선 실행이 센다).
+        """
+        result = self._undecided(task)
+        if duration_s is not None:
+            self._record_task(result, task=task, duration_s=duration_s)
+        return result
+
+    def _undecided(self, task: TaskRequest) -> TaskResult:
+        """provider unavailable 과 같은 모양 · 메트릭 (reason=timeout) 의 uncertain 답."""
+        # 늦은 import — executor 의 import 그래프를 늘리지 않는다 (bootstrap 과 같다)
+        from aaestro.decision.client import REASON_TIMEOUT
+
+        assert task.decision is not None  # noqa: S101 — 호출자가 본다
+        log.warning(
+            "decision task deadline reached, answering uncertain",
+            agent=self._agent,
+            task_id=task.task_id,
+            decision_use=NODE,
+            question=task.decision.question,
+        )
+        client = self._services.decision
+        if client is not None and client.metrics is not None:
+            client.metrics.counter("aaestro_decision_unavailable_total").labels(
+                agent=client.agent, provider=client.provider_kind, reason=REASON_TIMEOUT
+            ).inc()
+        return TaskResult.completed(task, output=dict(UNCERTAIN_OUTPUT))
+
     def _unrun_timeout(self, task: TaskRequest, started: float) -> TaskResult:
         """칸을 되잡다 · 대기 뒤 마감이 지났다 — 실행되지 않은 이 단위의 TO_001 을 한 번 센다."""
-        self.record_failed(task, duration_s=asyncio.get_running_loop().time() - started)
+        duration_s = asyncio.get_running_loop().time() - started
+        if task.decision is not None:
+            return self.answer_undecided(task, duration_s=duration_s)
+        self.record_failed(task, duration_s=duration_s)
         return TaskResult.failed(task, self._timeout_error(task))
 
     def _refuse_rerun(self, task: TaskRequest, started: float) -> TaskResult:
@@ -672,7 +715,11 @@ class Executor:
                         async with asyncio.timeout_at(deadline):
                             result = await asyncio.shield(running)
                     except TimeoutError:
-                        result = TaskResult.failed(task, self._timeout_error(task))
+                        result = (
+                            self._undecided(task)
+                            if task.decision is not None
+                            else TaskResult.failed(task, self._timeout_error(task))
+                        )
                     except asyncio.CancelledError:
                         current = asyncio.current_task()
                         if current is not None and current.cancelling():
@@ -710,6 +757,7 @@ class Executor:
         watch = _ModelWatch()
         tally = _UsageTally()
         watching = _MODEL_WATCH.set(watch)
+        undecided = False
         try:
             # expired() 로 태스크 마감과 안에서 올라온 TimeoutError 를 가른다 (stream 과 같은 의미)
             deadline = asyncio.timeout(task.config.timeout_s)
@@ -720,6 +768,9 @@ class Executor:
                 result = TaskResult.failed(
                     task, self._unexpected_failure(task, err), usage=tally.usage
                 )
+            elif task.decision is not None:
+                result = self._undecided(task)
+                undecided = True
             else:
                 if watch.cut:
                     # 모델이 태스크 마감까지 답하지 않았다 — health 가 그것을 봐야 한다
@@ -742,8 +793,9 @@ class Executor:
         self._log_outcome(task, error=result.error, usage=result.usage, duration_s=duration_s)
 
         # 재시도 가능한 실패를 캐싱하면 이 계층이 유일한 재시도 계층인데도
-        # 재시도가 영원히 무효화된다 — 성공과 영구 실패만 기억한다
-        if result.error is None or not result.error.retryable:
+        # 재시도가 영원히 무효화된다 — 성공과 영구 실패만 기억한다. 마감 uncertain 은
+        # 판정이 아니라 시간 부족이라 같은 키의 재호출이 다시 결정하게 남기지 않는다 (#912)
+        if not undecided and (result.error is None or not result.error.retryable):
             self._remember(task.key, result)
         return result
 
@@ -1260,13 +1312,14 @@ class Executor:
         # 이 스트림이 소유자다 — 같은 키의 execute · stream 이 이 실행에 합류한다
         owned: asyncio.Future[TaskResult] = asyncio.get_running_loop().create_future()
         self._running[key] = owned
+        timed_out: list[bool] = []
         try:
-            async with aclosing(self._owned_stream(task)) as events:
+            async with aclosing(self._owned_stream(task, timed_out)) as events:
                 async for event in events:
                     if isinstance(event, DoneEvent | ErrorEvent) and not owned.done():
                         result = _event_result(task, event)
-                        # execute 와 같은 규칙 — 성공과 영구 실패만 기억한다
-                        if result.error is None or not result.error.retryable:
+                        # execute 와 같은 규칙 — 성공과 영구 실패만, 마감으로 낸 답은 빼고 기억한다
+                        if not timed_out and (result.error is None or not result.error.retryable):
                             self._remember(key, result)
                         owned.set_result(result)
                         del self._running[key]
@@ -1278,8 +1331,14 @@ class Executor:
             if self._running.get(key) is owned:
                 del self._running[key]
 
-    async def _owned_stream(self, task: TaskRequest) -> AsyncGenerator[TaskEvent]:
-        """소유자 스트림의 실행 — 마감과 태스크 완료 로그를 붙인다."""
+    async def _owned_stream(
+        self, task: TaskRequest, timed_out: list[bool]
+    ) -> AsyncGenerator[TaskEvent]:
+        """소유자 스트림의 실행 — 마감과 태스크 완료 로그를 붙인다.
+
+        마감으로 끝내면 ``timed_out`` 에 표시를 남긴다 — 종료 이벤트 모양으로는 provider
+        unavailable 의 uncertain 과 가를 수 없다.
+        """
         deadline = asyncio.get_running_loop().time() + task.config.timeout_s
         started = time.perf_counter()
         tally = _UsageTally()
@@ -1310,6 +1369,7 @@ class Executor:
                 if remaining <= 0:
                     # 종료 이벤트보다 먼저 닫는다 — 끝났다고 알린 태스크가 steer 를 받지 않게
                     await events.aclose()
+                    timed_out.append(True)
                     yield finished(self._timeout_event(task, tally))
                     return
                 try:
@@ -1317,6 +1377,7 @@ class Executor:
                 except StopAsyncIteration:
                     return
                 except TimeoutError:
+                    timed_out.append(True)
                     yield finished(self._timeout_event(task, tally))
                     return
                 yield finished(event)
@@ -1347,8 +1408,10 @@ class Executor:
             details={"cause": type(err).__name__},
         )
 
-    def _timeout_event(self, task: TaskRequest, tally: _UsageTally) -> ErrorEvent:
-        """태스크 상한 초과를 종료 이벤트로 만든다."""
+    def _timeout_event(self, task: TaskRequest, tally: _UsageTally) -> TaskEvent:
+        """태스크 상한 초과를 종료 이벤트로 만든다 — decision 태스크는 uncertain 의 done."""
+        if task.decision is not None:
+            return _terminal_event(self._undecided(task))
         return ErrorEvent(
             task_id=task.task_id,
             error=AaestroError(
@@ -1430,15 +1493,7 @@ class Executor:
             "decision_use": NODE,
             "question": question,
         }
-        unavailable = DoneEvent(
-            task_id=task.task_id,
-            output={
-                "value": None,
-                "band": Band.UNCERTAIN.value,
-                "probability": None,
-                "distribution": None,
-            },
-        )
+        unavailable = DoneEvent(task_id=task.task_id, output=dict(UNCERTAIN_OUTPUT))
         if uses is None:
             log.warning("decision node has no decision model, answering uncertain", **fields)
             return unavailable

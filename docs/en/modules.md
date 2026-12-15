@@ -1069,8 +1069,12 @@ modules/decisionsets/research-triage/0.1.0/
   validation, since the question kind lives in the decisionset; the rest at topology validation);
   `schema` fields are checked at deployment with a sample value through the field's type. An inline graph
   has nowhere to put `distribution` — an inline `object` field is never nullable — so that mapping is
-  rejected. Not yet: the node `timeout_s` default of `decision.timeout_s` (it uses the usual node
-  default). Executors without a decision branch (custom entrypoint, echo) answer a decision task with
+  rejected. Without a node `timeout_s`, the task deadline is twice `decision.timeout_s` (10 s by default), so a
+  provider timeout answers `uncertain` instead of failing the task with `TO_001`. A decision task that runs
+  out of its own deadline before deciding — waiting for a concurrency slot, waiting on the same task
+  already running, or during the decision call — is not a `TO_001` failure either: agentd answers
+  `completed` with the same `uncertain` output, a WARN, and — when the agent has a decision client (otherwise only the WARN) — `aaestro_decision_unavailable_total{reason="timeout"}`
+  (`/invoke` and `/stream` alike). Cancellation stays `canceled` and a drain refusal stays `RT_005`. A deadline uncertain is not kept in the completion cache, so a retry of the same task decides again (an uncertain from an unavailable provider is kept). Executors without a decision branch (custom entrypoint, echo) answer a decision task with
   `completed` and `band: uncertain` (null `value` / `probability` / `distribution`) plus a WARN, so the
   default edge runs; deployment validation rejects a custom entrypoint agent on a decision node (`MOD_002`).
 
