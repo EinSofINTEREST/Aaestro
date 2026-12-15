@@ -2143,8 +2143,27 @@ async def test_a_requirement_option_fails_the_build_before_docker(builder, works
     assert docker.built == []
 
 
-def test_a_dockerfile_ending_in_a_continuation_does_not_take_the_install_step():
+@pytest.mark.parametrize(
+    "tail",
+    [
+        "RUN true \\\n",
+        "RUN echo ready \\\n# comment",  # 주석 뒤에 숨은 열린 이어 쓰기 (QA 재현)
+        "RUN echo ready \\\n\n\n",
+        "RUN echo ready \\\n# comment\n\n",
+    ],
+)
+def test_a_dockerfile_ending_in_a_continuation_does_not_take_the_install_step(tail):
+    dockerfile = VALID_DOCKERFILE + tail
+    check_dockerfile(dockerfile)  # 붙이기 전에는 규약 안이다 — 문제는 붙인 뒤의 해석이다
+
     with pytest.raises(AaestroError) as exc_info:
-        images.with_requirements(VALID_DOCKERFILE + "RUN true \\\n")
+        images.with_requirements(dockerfile)
 
     assert exc_info.value.code == ErrorCode.VAL_002
+
+
+def test_a_dockerfile_ending_in_a_comment_takes_the_install_step():
+    result = images.with_requirements(VALID_DOCKERFILE + "RUN true\n# trailing comment\n")
+
+    check_dockerfile(result)
+    assert result.endswith(images._INSTALL_REQUIREMENTS)

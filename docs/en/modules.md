@@ -131,8 +131,13 @@ the build fails instead. Nothing is installed at runtime.
 - The file is untrusted input with a closed grammar: one `name[extras] specifiers` per line
   (`six==1.16.0`, `requests>=2,<3`), blank lines and `#` comments allowed. pip options (lines
   starting with `-`, e.g. `--index-url`), URLs, paths and environment markers (`;`) are refused with
-  `VAL_002`; the error names the skillset and the line number, never the line. Up to
-  `MAX_YAML_BYTES` (1 MiB), UTF-8, a regular file — otherwise `MOD_003`.
+  `VAL_002`; the error names the skillset and the line number, never the line. Whitespace is ASCII
+  space and tab only, and specifiers pip would refuse are refused too (`~=` with a single release
+  segment such as `~=1`, `.*` outside `==` / `!=`, local versions in ordering comparisons, versions
+  that are not PEP 440). Up to `MAX_YAML_BYTES` (1 MiB), UTF-8, a regular file — otherwise `MOD_003`.
+  Keeping the line out applies to validation errors: the build record's log tail does carry package
+  names and versions from the install step's pip output — a diagnostic record behind the operator
+  token.
 - Deploy validation (`skillset_requirements`, `MOD_002`) refuses a **declarative** agent (no build
   materials) that declares a skillset with requirements — it runs on the base image and nothing
   would install them; push materials and build. It also refuses two skillsets of one agent that pin

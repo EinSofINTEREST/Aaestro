@@ -332,15 +332,20 @@ def check_dockerfile(text: str) -> None:
 def with_requirements(dockerfile: str) -> str:
     """Append the skillset requirements install step to a Dockerfile (#436).
 
-    스킬셋 requirements 설치 단계를 마지막 스테이지 끝에 붙입니다. 이어 쓰기 (``\\``) 로
-    끝나는 Dockerfile 에 붙이면 설치 단계가 앞 지시문의 인자가 되므로 거절합니다.
+    스킬셋 requirements 설치 단계를 마지막 스테이지 끝에 붙입니다. 붙인 결과를 `check_dockerfile` 과
+    같은 지시문 파서로 다시 읽어 끝의 지시문들이 설치 단계 그대로인지 봅니다 — 열린 이어 쓰기
+    (뒤에 주석 · 빈 줄만 있어도) 는 설치 단계를 앞 지시문의 인자로 흡수하므로 거절합니다.
 
     Raises:
-        AaestroError: VALIDATION/``VAL_002`` if the Dockerfile ends with a line continuation.
+        AaestroError: VALIDATION/``VAL_002`` if the install step would not parse as its own
+            instructions.
     """
-    if dockerfile.rstrip().endswith("\\"):
-        raise _invalid("Dockerfile must not end with a line continuation")
-    return dockerfile.rstrip("\n") + "\n" + _INSTALL_REQUIREMENTS
+    result = dockerfile.rstrip("\n") + "\n" + _INSTALL_REQUIREMENTS
+    block = [(keyword, rest) for _, keyword, rest in _instructions(_INSTALL_REQUIREMENTS)]
+    tail = [(keyword, rest) for _, keyword, rest in _instructions(result)[-len(block) :]]
+    if tail != block:
+        raise _invalid("Dockerfile must not end with an open line continuation")
+    return result
 
 
 def _from_parts(rest: str) -> tuple[str, str]:
