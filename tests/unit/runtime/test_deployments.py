@@ -243,6 +243,23 @@ async def test_a_graph_that_fails_validation_launches_nothing(manager, docker, w
     assert manager.deployments() == []
 
 
+async def test_deploy_validation_checks_build_materials(manager, docker, monkeypatch):
+    """배포 검증만 재료 유무를 본다 (#436) — 저장 · 초안 검증은 보지 않는다."""
+    seen: list[bool] = []
+    real = Author.validate
+
+    def spy(self, **kwargs):
+        seen.append(kwargs.get("deploying", False))
+        return real(self, **kwargs)
+
+    monkeypatch.setattr(Author, "validate", spy)
+
+    await manager.deploy("twice")
+
+    assert seen == [True]
+    await manager.launcher.stop_all()
+
+
 async def test_an_unknown_graph_is_not_found(manager):
     with pytest.raises(AaestroError) as excinfo:
         await manager.deploy("nope")

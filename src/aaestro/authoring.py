@@ -195,6 +195,7 @@ class Author:
         agents: Sequence[AgentManifest] = (),
         replacing: Path | Sequence[Path] | None = None,
         with_saved_graphs: bool = True,
+        deploying: bool = False,
     ) -> ValidationReport:
         """Validate drafts together with everything already saved.
 
@@ -209,6 +210,9 @@ class Author:
         읽지 못한 선언은 검증에서 빠진 것이지 통과한 것이 아니다 — finding 으로 합친다.
         단 ``replacing`` 경로의 문제는 뺀다: 그 파일은 이번 저장이 덮어쓰는 것이라,
         깨진 파일을 고치는 저장이 그 파일 때문에 거절되면 고칠 길이 없다.
+
+        ``deploying=True`` 일 때만 빌드 재료 유무를 본다 (#436) — 재료는 저장된 선언 버전에만
+        올릴 수 있어서, 저장 · 초안 검증이 재료를 요구하면 새 에이전트를 저장할 길이 없다.
         """
         saved_agents, saved_groups = self.catalog.agents(), self.catalog.groups()
         manifests = {**saved_agents.items, **{m.name: m for m in agents}}
@@ -249,7 +253,7 @@ class Author:
             decisionsets=decisionsets,
             decision_providers=self.decision_providers,
             skillset_requirements=requirements,
-            built_agents=self._built_agents(manifests),
+            built_agents=self._built_agents(manifests) if deploying else None,
             secrets=self.secrets,
             secrets_lenient=self.secrets_lenient,
             a2a_port_range=self.a2a_port_range,

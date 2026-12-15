@@ -926,7 +926,9 @@ class DeploymentManager:
         async with self._declarations_held(graph_name):
             overrides = dict(model_overrides or {})
             topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
-            report = self.author.validate(graphs=[topology], with_saved_graphs=False)
+            report = self.author.validate(
+                graphs=[topology], with_saved_graphs=False, deploying=True
+            )
             if not report.ok:
                 raise AaestroError(
                     category=ErrorCategory.VALIDATION,

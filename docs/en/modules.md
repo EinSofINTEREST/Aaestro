@@ -140,7 +140,7 @@ the build fails instead. Nothing is installed at runtime.
   token.
 - Deploy validation (`skillset_requirements`, `MOD_002`) refuses a **declarative** agent (no build
   materials) that declares a skillset with requirements — it runs on the base image and nothing
-  would install them; push materials and build. It also refuses two skillsets of one agent that pin
+  would install them; push materials and build. Saving a declaration and draft validation (`POST /v1/validate`) do not refuse it — materials can only be pushed to a saved declaration version — so a draft check does not warn about this ahead of time. It also refuses two skillsets of one agent that pin
   the same package (`name==version`, names compared after PEP 503 normalization) to different
   versions. The builder runs the same checks again before baking.
 

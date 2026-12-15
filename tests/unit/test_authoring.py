@@ -1302,14 +1302,33 @@ def _requirement_findings(report):
     return [f for f in report.findings if f.check == "skillset_requirements"]
 
 
-def test_a_declarative_agent_with_skillset_requirements_is_refused(workspace):
+def test_a_declarative_agent_with_skillset_requirements_is_refused_on_deploy(workspace):
     _skillset_with_requirements(workspace, "six==1.16.0\n")
     author = Author(catalog=Catalog.under(workspace), materials=InMemoryMaterialStore())
 
-    (finding,) = _requirement_findings(author.validate(agents=[_agent_with_skillset()]))
+    report = author.validate(agents=[_agent_with_skillset()], deploying=True)
+    (finding,) = _requirement_findings(report)
 
     assert finding.code == ErrorCode.MOD_002
     assert finding.details == {"agent": "solo", "skillsets": [NEEDS_SIX]}
+
+
+def test_saving_and_draft_validation_do_not_ask_for_materials(workspace):
+    _skillset_with_requirements(workspace, "six==1.16.0\n")
+    author = Author(catalog=Catalog.under(workspace), materials=InMemoryMaterialStore())
+
+    assert _requirement_findings(author.validate(agents=[_agent_with_skillset()])) == []
+
+
+def test_a_new_agent_with_requirements_is_saved_then_gets_materials_then_deploys(workspace):
+    _skillset_with_requirements(workspace, "six==1.16.0\n")
+    author = Author(catalog=Catalog.under(workspace), materials=InMemoryMaterialStore())
+
+    author.save_agent("solo", _agent_with_skillset())
+    assert _requirement_findings(author.validate(deploying=True)) != []
+
+    author.save_materials("solo", {"src/agent.py": "MARK = 1"})
+    assert _requirement_findings(author.validate(deploying=True)) == []
 
 
 def test_an_agent_with_materials_may_declare_skillset_requirements(workspace):
