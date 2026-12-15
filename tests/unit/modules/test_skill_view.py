@@ -169,6 +169,36 @@ def test_run_skill_view_directory_swapped_for_a_link_after_load_is_mod_003(pack,
     assert error.code == "MOD_003"
 
 
+def _swap_for_outside_copy(root: Path, tmp_path: Path, target: Path) -> None:
+    """로드 뒤 ``target`` (팩 안의 조상) 을 같은 이름의 skill 이 든 바깥 디렉토리 링크로 바꾼다."""
+    outside = tmp_path / "outside"
+    skill = outside / "notes" if target.name == "skills" else outside
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text(skill_md("notes"), encoding="utf-8")
+    (skill / "guide.md").write_text("outside", encoding="utf-8")
+    target.rename(root / "moved")
+    target.symlink_to(outside)
+
+
+@pytest.mark.parametrize("swapped", ["skills", "notes"])
+# absent.md 는 바깥에도 없다 — 사전 검사가 빠지면 VAL_002 로 바깥 파일의 존재가 샌다
+@pytest.mark.parametrize("path", [None, "guide.md", "absent.md"])
+def test_run_skill_view_ancestor_swapped_for_a_link_after_load_is_mod_003(
+    pack, tmp_path, swapped, path
+):
+    """팩의 ``skills/`` 나 skill 디렉토리가 로드 뒤 링크로 바뀌면 본문 · 부속 파일 모두 거절한다."""
+    skill, packs = pack
+    root = skill.parent.parent
+    target = root / "skills" if swapped == "skills" else skill
+    _swap_for_outside_copy(root, tmp_path, target)
+    arguments = {"name": "notes"} if path is None else {"name": "notes", "path": path}
+
+    error = refused(packs, arguments)
+
+    assert error.code == "MOD_003"
+    assert error.__cause__ is None
+
+
 def test_run_skill_view_skill_md_swapped_for_a_link_is_mod_003(pack, tmp_path):
     skill, packs = pack
     outside = tmp_path / "outside.md"

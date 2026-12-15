@@ -21,7 +21,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.markers import defang
 from aaestro.core.skill import SkillSpec
 from aaestro.modules.boundary import SKILLS_HEADER
-from aaestro.modules.skillpack import parse_skill_md
+from aaestro.modules.skillpack import SKILLS_DIR, parse_skill_md
 from aaestro.modules.skilltree import (
     FILE_FLAGS,
     MAX_SKILL_FILE_BYTES,
@@ -196,7 +196,7 @@ def run_skill_view(packs: Sequence[LoadedSkillpack], arguments: dict[str, Any]) 
 
 def _read_document(skill: PackedSkill) -> SkillDocument:
     try:
-        fd = open_directory(skill.root)
+        fd = _open_skill(skill)
         try:
             raw = read_skill_file(fd)
         finally:
@@ -244,6 +244,9 @@ def _parts(path: object) -> tuple[str, ...]:
 def _read_file(skill: PackedSkill, parts: tuple[str, ...]) -> bytes:
     """읽을 때마다 다시 본다 — 링크는 구성 요소마다 루트 안에서 풀고, 링크 없는 사슬로 연다."""
     try:
+        # 팩 안의 조상 (skills/ · skill 디렉토리) 이 로드 뒤 링크가 되면 realpath 가 따라간다 —
+        # 기준 경로를 잡기 전에 링크 없이 열려는지 먼저 본다
+        os.close(_open_skill(skill))
         base = Path(os.path.realpath(skill.root))
         current = base
         for part in parts:
@@ -259,7 +262,7 @@ def _read_file(skill: PackedSkill, parts: tuple[str, ...]) -> bytes:
         relative = current.relative_to(base).parts
         if not relative:
             raise _missing()
-        return _open_chain(skill.root, relative)
+        return _open_chain(skill, relative)
     except SkillViolation:
         # 사유 글에는 링크의 상대 경로가 실린다 — 받은 경로와 같을 수 있어 종류만 남긴다
         raise _unreadable("violates skill containment") from None
@@ -273,9 +276,26 @@ def _missing() -> AaestroError:
     )
 
 
-def _open_chain(root: Path, relative: tuple[str, ...]) -> bytes:
+def _open_skill(skill: PackedSkill) -> int:
+    """팩 루트부터 ``skills/`` · skill 디렉토리를 링크 없이 한 단계씩 연다 (로드 뒤 바꿔치기 방어).
+
+    팩 루트 위의 경로는 운영자 소유라 따라간다. 호출자가 fd 를 닫는다.
+    """
+    fd = open_directory(skill.root.parent.parent)
+    try:
+        for part in (SKILLS_DIR, skill.root.name):
+            child = open_directory(part, dir_fd=fd)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _open_chain(skill: PackedSkill, relative: tuple[str, ...]) -> bytes:
     """skill 디렉토리부터 링크를 따라가지 않고 한 단계씩 연다 — 검사 뒤 바꿔치기한 링크가 걸린다."""
-    fd = open_directory(root)
+    fd = _open_skill(skill)
     try:
         for part in relative[:-1]:
             child = open_directory(part, dir_fd=fd)
