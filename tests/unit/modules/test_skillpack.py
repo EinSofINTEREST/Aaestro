@@ -16,6 +16,7 @@ from aaestro.modules.skillpack import (
     SKILL_MD_RECOMMENDED_LINES,
     SkillpackLoader,
     parse_skill_md,
+    reject_skill_name_conflicts,
 )
 from aaestro.modules.skilltree import SkillViolation
 
@@ -1331,3 +1332,34 @@ def test_catalog_reads_the_skillpack_declaration_once_per_listing(pack, tmp_path
     Catalog.under(tmp_path).modules("skillpacks")
 
     assert reads == [REF]
+
+
+# --- 팩 사이 skill 이름 충돌 -------------------------------------------------------------
+
+
+def test_reject_skill_name_conflicts_same_name_in_two_packs_raises_mod_002(tmp_path):
+    make_pack(tmp_path)
+    first = load(tmp_path)
+    second = first.model_copy(update={"ref": "skillpacks/other@1.0.0"})
+
+    with pytest.raises(AaestroError) as exc_info:
+        reject_skill_name_conflicts([first, second])
+
+    assert exc_info.value.code == "MOD_002"
+    assert exc_info.value.details == {
+        "skill": "demo",
+        "refs": [REF, "skillpacks/other@1.0.0"],
+    }
+
+
+def test_reject_skill_name_conflicts_distinct_names_pass(tmp_path):
+    make_pack(tmp_path)
+    first = load(tmp_path)
+    other = first.model_copy(update={"ref": "skillpacks/other@1.0.0", "skills": ()})
+
+    reject_skill_name_conflicts([first, other])
+
+
+def test_reject_skill_name_conflicts_single_pack_passes(tmp_path):
+    make_pack(tmp_path)
+    reject_skill_name_conflicts([load(tmp_path)])

@@ -14,6 +14,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -446,6 +447,28 @@ def _invalid(ref: str, skill: str | None, problems: list[tuple[str, str]]) -> Aa
     )
 
 
+def reject_skill_name_conflicts(packs: Sequence[LoadedSkillpack]) -> None:
+    """Reject two different skillpacks that carry a skill of the same name.
+
+    서로 다른 팩의 같은 skill 이름은 모델이 하나를 고를 근거가 없다 — ``MOD_002`` 로 거절한다.
+    한 팩 안의 이름은 디렉토리 이름이라 이미 유일하다.
+
+    Raises:
+        AaestroError: MODULE/``MOD_002`` naming the skill and both pack refs.
+    """
+    owner: dict[str, str] = {}
+    for pack in packs:
+        for name in pack.skill_names:
+            first = owner.setdefault(name, pack.ref)
+            if first != pack.ref:
+                raise AaestroError(
+                    category=ErrorCategory.MODULE,
+                    code=ErrorCode.MOD_002,
+                    message="skillpacks carry a skill of the same name",
+                    details={"skill": name, "refs": [first, pack.ref]},
+                )
+
+
 __all__ = [
     "MAX_FRONTMATTER_BYTES",
     "MAX_METADATA_ENTRIES",
@@ -459,4 +482,5 @@ __all__ = [
     "SkillpackLoader",
     "SkillpackManifest",
     "parse_skill_md",
+    "reject_skill_name_conflicts",
 ]

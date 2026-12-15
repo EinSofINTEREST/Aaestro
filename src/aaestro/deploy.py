@@ -34,6 +34,7 @@ from aaestro.modules.compatibility import (
 )
 from aaestro.modules.memoryset import LoadedMemoryset, MemoryScope, check_attachment_scope
 from aaestro.modules.promptset import LoadedPromptset
+from aaestro.modules.skillpack import LoadedSkillpack, reject_skill_name_conflicts
 from aaestro.orchestrator.compaction import (
     SUMMARIZE_INPUT_KEY,
     SUMMARIZE_OUTPUT_KEY,
@@ -202,6 +203,11 @@ class DeployValidator:
 
     비어 있으면 그 검사는 질문을 보지 못한다 — `Author.validate` 가 채운다.
     """
+    skillpacks: Mapping[str, LoadedSkillpack] = field(default_factory=dict)
+    """skillpack ref → 로드된 팩. 팩 사이 skill 이름 충돌과 `scripts/` 경고를 본다 (#1025).
+
+    비어 있으면 그 검사는 아무 것도 보지 못한다 — `Author.validate` 가 채운다.
+    """
     skillset_requirements: Mapping[str, tuple[SkillsetRequirement, ...]] = field(
         default_factory=dict
     )
@@ -282,9 +288,11 @@ class DeployValidator:
             warnings.extend(self._warn_unbounded_state(topology))
             warnings.extend(self._warn_decision_state_lists(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
+        warnings.extend(self._warn_skillpack_scripts())
 
         findings.extend(self._check_channels())
         findings.extend(self._check_module_refs())
+        findings.extend(self._check_skillpack_conflicts())
         findings.extend(self._check_skillset_requirements())
         findings.extend(self._check_memory_attachments(topologies))
         findings.extend(self._check_decisions())
@@ -688,6 +696,56 @@ class DeployValidator:
                         details={"graph": graph, "node_id": node.id, "fields": unbounded},
                     )
                 )
+        return findings
+
+    def _declared_skillpacks(self, manifest: AgentManifest) -> list[LoadedSkillpack]:
+        """에이전트가 선언한 팩 중 로드된 것 — 해석 실패는 module_refs 가 보고한다."""
+        return [p for s in manifest.spec.skillpacks if (p := self.skillpacks.get(s.ref))]
+
+    def _check_skillpack_conflicts(self) -> list[Finding]:
+        """한 에이전트가 선언한 skillpack 들 사이의 skill 이름 충돌 (04 Skillpack Rules, #1025)."""
+        findings = []
+        for name, manifest in self.manifests.items():
+            try:
+                reject_skill_name_conflicts(self._declared_skillpacks(manifest))
+            except AaestroError as err:
+                findings.append(
+                    Finding(
+                        check="skillpack_conflicts",
+                        code=ErrorCode(err.code),
+                        message=err.message,
+                        details={"agent": name, **err.details},
+                    )
+                )
+        return findings
+
+    def _warn_skillpack_scripts(self) -> list[Finding]:
+        """`scripts/` 가 든 skill 의 팩을 기본 루프 에이전트에 붙이면 경고한다 (#1025).
+
+        기본 루프는 skill 의 코드를 실행하지 않는다 — 모델이 scripts 를 쓰려 해도 닿을 길이 없다.
+        """
+        findings = []
+        for name, manifest in self.manifests.items():
+            if manifest.spec.entrypoint is not None:
+                continue
+            for pack in self._declared_skillpacks(manifest):
+                skills = sorted(
+                    skill.name
+                    for skill in pack.skills
+                    if any(f.split("/", 1)[0] == "scripts" for f in skill.files)
+                )
+                if skills:
+                    findings.append(
+                        Finding(
+                            check="skillpack_scripts",
+                            code=ErrorCode.MOD_002,
+                            message=(
+                                "skillpack skills carry scripts the default loop cannot run: "
+                                f"{', '.join(skills)}"
+                            ),
+                            details={"agent": name, "module_ref": pack.ref, "skills": skills},
+                        )
+                    )
         return findings
 
     # --- 2. 모듈 ref 해석 -------------------------------------------------
@@ -1443,6 +1501,7 @@ def validate_deployment(
     promptsets: Mapping[str, PromptsetManifest] | None = None,
     memorysets: Mapping[str, LoadedMemoryset] | None = None,
     decisionsets: Mapping[str, LoadedDecisionset] | None = None,
+    skillpacks: Mapping[str, LoadedSkillpack] | None = None,
     decision_providers: Mapping[str, frozenset[str]] | None = None,
     skillset_requirements: Mapping[str, tuple[SkillsetRequirement, ...]] | None = None,
     built_agents: Iterable[str] | None = None,
@@ -1469,6 +1528,7 @@ def validate_deployment(
         promptsets: Promptset ref to its declaration — 노드 id 템플릿 검사 입력.
         memorysets: Memoryset ref to its loaded policy — memory 부착 검사 입력.
         decisionsets: Decisionset ref to its loaded questions — 결정 선언 검사 입력.
+        skillpacks: Skillpack ref to its loaded pack — skill 이름 충돌 · scripts 경고 입력.
         decision_providers: Configured decision provider name to its locales.
         skillset_requirements: Skillset ref to its validated requirements lines (#436).
         built_agents: Agents with build materials — None when the material store is unknown.
@@ -1493,6 +1553,7 @@ def validate_deployment(
         promptsets=dict(promptsets or {}),
         memorysets=dict(memorysets or {}),
         decisionsets=dict(decisionsets or {}),
+        skillpacks=dict(skillpacks or {}),
         decision_providers=dict(decision_providers or {}),
         skillset_requirements=dict(skillset_requirements or {}),
         built_agents=None if built_agents is None else frozenset(built_agents),

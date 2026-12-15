@@ -36,6 +36,7 @@ from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
 from aaestro.modules.memoryset import LoadedMemoryset, MemorysetLoader
 from aaestro.modules.promptset import PromptsetManifest
 from aaestro.modules.registry import ModuleRegistry
+from aaestro.modules.skillpack import LoadedSkillpack, SkillpackLoader
 from aaestro.modules.skillset import SkillsetRequirement, read_requirements
 from aaestro.runtime.secret_source import SecretSource
 
@@ -228,6 +229,8 @@ class Author:
         unloadable.extend(unreadable)
         decisionsets, unreadable = self._decisionsets(manifests.values(), published)
         unloadable.extend(unreadable)
+        skillpacks, unreadable = self._skillpacks(manifests.values(), published)
+        unloadable.extend(unreadable)
         requirements, unreadable = self._skillset_requirements(manifests.values(), published)
         unloadable.extend(unreadable)
 
@@ -251,6 +254,7 @@ class Author:
             promptsets=promptsets,
             memorysets=memorysets,
             decisionsets=decisionsets,
+            skillpacks=skillpacks,
             decision_providers=self.decision_providers,
             skillset_requirements=requirements,
             built_agents=self._built_agents(manifests) if deploying else None,
@@ -434,6 +438,31 @@ class Author:
                             check="decision",
                             code=ErrorCode(err.code),
                             message=f"decisionset could not be loaded: {err.message}",
+                            details={"agent": manifest.name, "module_ref": ref},
+                        )
+                    )
+        return found, problems
+
+    def _skillpacks(
+        self, manifests: Iterable[AgentManifest], published: frozenset[str]
+    ) -> tuple[dict[str, LoadedSkillpack], list[Finding]]:
+        """에이전트가 붙인 skillpack 을 ref 로 모은다 (#1025) — `_decisionsets` 와 같은 규칙."""
+        loader = SkillpackLoader(ModuleRegistry(self.catalog.roots))
+        found: dict[str, LoadedSkillpack] = {}
+        problems: list[Finding] = []
+        for manifest in manifests:
+            for item in manifest.spec.skillpacks:
+                ref = item.ref
+                if ref in found or ref not in published:
+                    continue
+                try:
+                    found[ref] = loader.load(ref)
+                except AaestroError as err:
+                    problems.append(
+                        Finding(
+                            check="module_refs",
+                            code=ErrorCode(err.code),
+                            message=f"skillpack could not be loaded: {err.message}",
                             details={"agent": manifest.name, "module_ref": ref},
                         )
                     )
