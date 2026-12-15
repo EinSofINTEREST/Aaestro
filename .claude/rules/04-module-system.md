@@ -495,7 +495,7 @@ skill 을 수정 없이 담을 수 없고 두 목록이 어긋난다.
    - 제어·서식 문자, 백슬래시, 디코딩되지 않는 바이트가 든 파일 이름은 거부
    - **보장의 한계**: 검증은 로드 시점의 트리에 대한 것이다. 내용을 읽는 유일한 파일(`SKILL.md`)은
      링크를 따라가지 않는 디스크립터로 열어 검사와 읽기가 같은 파일을 본다. 검증 뒤에 트리를
-     바꿀 수 있는 주체로부터는 지키지 않는다 — 팩을 복사·마운트하는 쪽(#374)이 다시 검증한다
+     바꿀 수 있는 주체로부터는 지키지 않는다 — 팩을 복사·마운트하는 쪽이 다시 검증하고, `skill_view` 는 읽을 때마다 경로를 다시 검증한다
 5. **상한 — 비싼 일보다 먼저**: skill 당 항목 200개 · 파일 하나 1 MiB · 총 8 MiB · 디렉토리 8단계 ·
    frontmatter 16 KiB · `metadata` 64개, `skills/` 아래 항목 50개. 값은 `modules/skilltree.py` ·
    `modules/skillpack.py` 의 모듈 상수다 (재료 스토어 상한과 같은 결). 디렉토리는 상한보다 하나
@@ -526,11 +526,32 @@ spec:
 
 한 에이전트는 같은 팩을 한 번만 선언한다 — 같은 ref 의 중복과 같은 팩의 다른 버전
 (`[docs@1.0.0, docs@1.1.0]`) 은 manifest 검증에서 거부된다. 서로 다른 팩 사이의 skill 이름 충돌은
-#374 에서 다룬다.
+agentd 기동과 배포 검증 모두 `MOD_002` 다 (`reject_skill_name_conflicts`, 검사 `skillpack_conflicts`).
 
-**v0.1 의 범위는 선언과 검증까지다.** agentd 는 `spec.skillpacks` 를 아직 쓰지 않는다 — skill 을
-모델에 노출하고 컨테이너에 마운트하는 것은 #374 다. 선언이 조용히 무시되지 않도록 agentd 는 기동 시
-`skillpacks declared but not loaded by this executor` 를 WARN 으로 남긴다.
+### 점진 로딩 — skill 목록과 `skill_view` (#1025)
+
+기본 실행기는 skill 을 두 단계로 모델에 보인다.
+
+1. **목록**: 선언된 팩의 skill 마다 `name: description` 한 줄을 시스템 자리 **끝** 에 싣는다 —
+   프레임워크 지시 + 빈 줄 + `system` 렌더 + 빈 줄 + 목록 (머리말은 고정 상수 `SKILLS_HEADER`).
+   name · description 은 제어 · 서식 · 줄 구분 문자를 공백으로 접어 한 줄로 만들고 `defang` 을 지난다.
+   목록은 바인딩 시점에 고정되고 리로드 때 다시 만든다. skillpack 이 없으면 시스템 자리와 도구 목록은 그대로다.
+2. **`skill_view(name, path=None, offset=0)`**: 노출할 skill 이 있을 때만 광고하는 프레임워크 도구다. 이름은 늘 예약돼
+   같은 이름의 도구는 기동이 `MOD_002` 로 거절한다. `path` 가 없으면 `SKILL.md` 본문 (frontmatter 제외) 전체를
+   돌려주고, 이 결과는 Tool Result Cap (`MAX_TOOL_RESULT_CHARS`) 에서 면제된다 — 본문이 100,000자
+   (`MAX_SKILL_BODY_CHARS`) 로 묶여 있다 (`defang` · surrogate 치환은 그대로). 더 긴 본문은 기동 · 리로드가 `MOD_003` 으로
+   거절하고, 로드 뒤 상한을 넘게 바뀐 본문은 읽을 때 tool 실패 `MOD_003` 이다 (`details` 는 skill · 길이 · 상한만). `path` 는 skill 루트 기준 상대 경로이고 `offset` 으로 조각을 읽는다
+   (조각 16000자 시작, 직렬화 19000자 상한, 결과에 `next_offset` · `total_chars`). 읽을 때마다 경로를 다시 검증한다 —
+   링크는 구성 요소마다 `skilltree.follow_link`, 마지막은 `O_NOFOLLOW` fd 사슬, 하드링크 · 1 MiB 초과는 거절.
+   인자 · 모르는 skill · 루트 밖 경로 · 없는 파일은 `VAL_001` / `VAL_002`, 트리 규칙 위반 · 읽기 실패는 `MOD_003` 이고
+   받은 값은 싣지 않는다. 실패는 tool 실패로 모델에 돌아간다 (02 Loop Rules 8). 호출은 메트릭
+   `aaestro_skill_views_total{agent, skill}` 로 센다 (05).
+
+컨테이너: declarative 에이전트는 `/app/modules/skillpacks` 에 팩을 ro 로 마운트하고, 커스텀 이미지는 빌드 컨텍스트로
+복사한다 (링크 검사 포함). ref 단위로 좁히는 것은 #435 다. 팩의 `scripts/` 는 실행되지 않는다 — `spec.entrypoint`
+없는 에이전트에 `scripts/` 가 든 skill 의 팩을 붙이면 배포 검증이 **경고** 한다 (검사 `skillpack_scripts`).
+커스텀 entrypoint · echo 실행기는 skill 을 노출하지 않으므로 기동 때 WARN `skillpacks declared but not loaded by this
+executor` 를 남긴다. claude-code 에이전트 쪽 표준 경로 배치 · 자격증명 볼륨 · 실 스택 확인은 #374 에 남는다.
 
 ## Graph Modules — Modular Agent Wiring
 
