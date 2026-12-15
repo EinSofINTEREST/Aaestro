@@ -1350,3 +1350,50 @@ async def test_release_during_a_replacement_cancels_it_and_keeps_the_original_st
     # 취소된 교체가 만든 컨테이너는 정리되고, 놓은 원래 컨테이너는 그대로다 (#648)
     assert SECOND_CONTAINER in client.removed, "교체가 만든 컨테이너가 남았다"
     await agents.stop_all()
+
+
+async def _failed_task() -> asyncio.Task[None]:
+    async def boom() -> None:
+        raise RuntimeError("boom")
+
+    task = asyncio.create_task(boom(), name="restart-failed-echo")
+    await asyncio.wait([task])
+    return task
+
+
+@pytest.mark.parametrize(
+    ("registry", "cleanup"), [("_restarts", "_cancel_restart"), ("_monitors", "_unwatch")]
+)
+async def test_cleanup_reports_the_error_of_an_already_failed_task(registry, cleanup):
+    """이미 예외로 끝난 재시작 · 감시 태스크의 예외가 조용히 사라지지 않는다 (#499)."""
+    from structlog.testing import capture_logs
+
+    agents = launcher(FakeDockerClient(), Recorder())
+    launched, _ = await start_sick(agents)
+    await agents._unwatch(launched)
+    key = (TEST_DEPLOYMENT, "echo", 0)
+    getattr(agents, registry)[key] = await _failed_task()
+
+    with capture_logs() as logs:
+        arg = key if cleanup == "_cancel_restart" else launched
+        await getattr(agents, cleanup)(arg)
+
+    warnings = [e for e in logs if e["event"] == "task had already failed"]
+    assert len(warnings) == 1 and warnings[0]["task"] == "restart-failed-echo"
+    assert warnings[0]["log_level"] == "warning"
+    assert isinstance(warnings[0]["exc_info"], RuntimeError)
+    assert key not in getattr(agents, registry)
+    await agents.stop_all()
+
+
+async def test_the_tasks_the_launcher_creates_carry_the_agent_and_replica_in_their_names():
+    """WARN `task had already failed` 의 `task=` 로 어느 에이전트의 태스크인지 읽힌다 (#499)."""
+    waits = HangingSleep()
+    agents = launcher(FakeDockerClient(), waits)
+    await start_sick(agents)
+    await until(lambda: bool(waits.waits))
+    key = (TEST_DEPLOYMENT, "echo", 0)
+
+    assert agents._monitors[key].get_name() == f"health-{TEST_DEPLOYMENT}-echo-0"
+    assert agents._restarts[key].get_name() == f"restart-{TEST_DEPLOYMENT}-echo-0"
+    await agents.stop_all()

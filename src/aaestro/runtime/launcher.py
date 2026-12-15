@@ -22,6 +22,7 @@ from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCategory, Erro
 from aaestro.core.manifest import ResourceSpec
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
+from aaestro.resilience import cancel_and_wait
 from aaestro.runtime.control import ControlClient
 from aaestro.runtime.docker.engine import DEFAULT_DRAIN_TIMEOUT_S, ContainerHandle, limits_of
 from aaestro.runtime.docker.errors import previous_not_removed
@@ -128,25 +129,6 @@ class _Orphan:
     """이 자리가 쥔 포트 — 컨테이너가 지워질 때, 그 자리를 쥔 다른 것이 없으면 놓는다 (#676)."""
     held: tuple[float, int] | None = None
     """재부착 때 읽은 실제 (CPU 코어, 메모리 바이트) 한도 — 선언보다 큰 만큼 더 센다 (#649)."""
-
-
-async def cancel_and_wait(task: asyncio.Task[Any]) -> None:
-    """Cancel a task and wait for it, re-raising a cancellation aimed at the waiter.
-
-    다른 태스크를 끊고 끝날 때까지 기다린다. 삼키는 것은 **끊은 태스크의** `CancelledError`
-    뿐이다 — 기다리는 쪽이 받은 취소까지 삼키면 `wait_for(stop(...))` 의 timeout 이 사라지고,
-    정지는 끊은 태스크가 끝날 때까지 조용히 묶인다 (#482). 그 밖의 예외는 그대로 올린다.
-    """
-    if task.done():
-        return
-    task.cancel()
-    current = asyncio.current_task()
-    before = current.cancelling() if current is not None else 0
-    try:
-        await task
-    except asyncio.CancelledError:
-        if current is not None and current.cancelling() > before:
-            raise
 
 
 @dataclass(frozen=True)
@@ -824,7 +806,8 @@ class AgentLauncher:
             on_state=lambda state, healthy: self._promote(launched, state, healthy=healthy),
         )
         self._monitors[launched.deployment, launched.agent, launched.replica] = asyncio.create_task(
-            self._poll(launched, monitor)
+            self._poll(launched, monitor),
+            name=f"health-{launched.deployment}-{launched.agent}-{launched.replica}",
         )
 
     async def _poll(self, launched: LaunchedAgent, monitor: Any) -> None:
@@ -858,7 +841,10 @@ class AgentLauncher:
         running = self._restarts.get(key)
         if running is not None and not running.done():
             return
-        self._restarts[key] = asyncio.create_task(self._restart(launched))
+        self._restarts[key] = asyncio.create_task(
+            self._restart(launched),
+            name=f"restart-{launched.deployment}-{launched.agent}-{launched.replica}",
+        )
 
     async def _restart(self, launched: LaunchedAgent) -> None:
         """Replace an unhealthy replica's container after a backoff, until it stands.
