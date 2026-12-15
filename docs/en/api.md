@@ -284,8 +284,8 @@ would run in parallel, and the run would fail because shared state (including th
 counter `_iterations`) has no rule for merging two branches. Beside conditional edges, only
 the first would ever be taken as the fallback. Parallel branches are not supported yet.
 A run whose graph got two branches past this check anyway (one validated before the check
-existed, or a graph file edited on disk after the run started — resume reads the catalog's
-current graph without checking its version or validating it again) fails with `GRAPH_003` when
+existed, or a graph file edited on disk after the run started without a version bump — resume
+refuses a changed graph version but does not validate the graph again) fails with `GRAPH_003` when
 both write the same state key, and so do its resume and its checkpoint listing.
 
 Findings are `200`, not an error status — an invalid draft is a normal answer to "is this
@@ -886,6 +886,13 @@ record keeps it. If that deployment was torn down, the resume is accepted and it
 (`GRAPH_002`). A record without a deployment (stored before this was recorded) continues on the only
 `ready` deployment of its graph: `409` (`RT_010`, `details.deployments`) if several are ready,
 `409` (`GRAPH_006`) if none is.
+
+A run records the `metadata.version` of the graph it started with (a fork records the version it
+forks onto). A resume whose catalog graph now has another version is `409` (`GRAPH_006`,
+`details.recorded` and `details.current`) before it takes the lease or touches the record — the
+checkpoint would continue on a different topology. Submit a new run on the new version instead.
+A record from before versions were recorded is not checked. A graph edited without a version bump
+is not caught.
 
 - **Service runs** resume from their last iteration, and only from two states. `halted` — the
   state a service graph reaches after too many consecutive failures (`GRAPH_005`) — continues

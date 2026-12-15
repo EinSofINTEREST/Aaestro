@@ -52,7 +52,8 @@ CREATE TABLE IF NOT EXISTS runs (
     deployment_id  TEXT NOT NULL DEFAULT '',
     forked_from    TEXT NOT NULL DEFAULT '{}',
     pending_gate   TEXT NOT NULL DEFAULT '',
-    pending        TEXT NOT NULL DEFAULT '{}'
+    pending        TEXT NOT NULL DEFAULT '{}',
+    graph_version  TEXT NOT NULL DEFAULT ''
 );
 """
 
@@ -116,6 +117,8 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     # 승인 게이트가 없던 시절의 run 은 결정을 기다리지 않는다 (#1000)
     "pending_gate": ("TEXT NOT NULL DEFAULT ''", ""),
     "pending": ("TEXT NOT NULL DEFAULT '{}'", "{}"),
+    # 그래프 버전을 남기지 않던 시절의 run — 재개가 버전을 대조하지 않는다 (#975)
+    "graph_version": ("TEXT NOT NULL DEFAULT ''", ""),
 }
 """첫 스키마 이후 더해진 컬럼 — 이름 → (선언, 그 기본값). `_migrate` 가 옛 DB 에 선언을 채우고,
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
@@ -274,6 +277,10 @@ class RunRecord:
     """이 run 이 분기된 곳 — ``{"run_id", "checkpoint"}`` (#365), 분기된 run 이 아니면 빈 값.
 
     ``memory_spaces`` 와 같이 처음 기록에서만 정해지고 그 뒤의 갱신은 바꾸지 않는다."""
+    graph_version: str = ""
+    """run 이 시작할 때 쓴 그래프의 ``metadata.version`` (#975) — 재개는 카탈로그의 현재 버전과
+    다르면 거절한다. ``memory_spaces`` 와 같이 처음 기록에서만 정해진다.
+    빈 값은 옛 기록 (대조 없음)."""
     gate: Gate | None = None
     """기다리는 승인 게이트 — ``park`` 가 정하고 ``decide`` 가 비운다 (#1000).
     갱신 (upsert) 은 바꾸지 않는다."""
@@ -333,13 +340,32 @@ UNFINISHED_STATUSES = LIVE_STATUSES | {WAITING_HUMAN}
 def participation(topology: GraphTopology) -> dict[str, Any]:
     """The run-start snapshot a record keeps — run scope spaces and node agents (#608).
 
-    run 시작 시점의 참여 스냅샷 — ``RunRecord`` 의 ``memory_spaces`` · ``agents`` 인자.
+    run 시작 시점의 참여 스냅샷 — ``RunRecord`` 의 ``memory_spaces`` · ``agents`` ·
+    ``graph_version`` 인자.
     서브그래프 노드는 에이전트가 아니라 들어가지 않는다.
     """
     return {
         "memory_spaces": {s.alias: s.ref for s in topology.spec.memory.spaces},
         "agents": tuple(sorted({agent_name(n.agent) for n in topology.spec.nodes if n.agent})),
+        "graph_version": topology.metadata.version,
     }
+
+
+def refuse_version_drift(record: RunRecord, topology: GraphTopology) -> None:
+    """Refuse to resume a run on a graph version other than the one it started with (#975).
+
+    run 이 시작한 그래프 버전과 카탈로그의 현재 버전이 다르면 ``GRAPH_006`` — 재개는 같은
+    checkpoint 를 이어 쓰므로 다른 토폴로지로 잇지 않는다. 버전을 남기지 않은 옛 기록은 대조하지
+    않는다. 버전을 올리지 않고 내용만 바꾼 그래프는 잡지 못한다.
+    """
+    current = topology.metadata.version
+    if record.graph_version and record.graph_version != current:
+        raise AaestroError(
+            category=ErrorCategory.GRAPH,
+            code=ErrorCode.GRAPH_006,
+            message="graph version differs from the one the run started with",
+            details={"recorded": record.graph_version, "current": current},
+        )
 
 
 @runtime_checkable
@@ -499,6 +525,7 @@ class InMemoryRunStore:
                 "memory_spaces": snapshot.memory_spaces,
                 "agents": snapshot.agents,
                 "forked_from": snapshot.forked_from,
+                "graph_version": snapshot.graph_version,
                 # 게이트는 park · decide 만 바꾼다
                 "gate": snapshot.gate,
                 "transitions": transitions,
@@ -737,8 +764,9 @@ class SqliteRunStore:
                                   failure_streak, drain, updated_at, model_overrides,
                                   memory_spaces, agents, transitions, owner, lease_until,
                                   epoch, origin_iteration, origin_attempt, nonce,
-                                  deployment_id, forked_from, pending_gate, pending)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  deployment_id, forked_from, pending_gate, pending,
+                                  graph_version)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     -- 오른쪽은 갱신 전 행을 읽는다 — status 가 바뀐 갱신만 센다
                     transitions = runs.transitions + (runs.status <> excluded.status),
@@ -760,7 +788,8 @@ class SqliteRunStore:
                     -- resume 이 다른 모델로 이어진다
                     model_overrides = CASE WHEN excluded.model_overrides = '{}'
                         THEN runs.model_overrides ELSE excluded.model_overrides END,
-                    -- memory_spaces · agents · forked_from 은 갱신하지 않는다 — 시작 스냅샷이다.
+                    -- memory_spaces · agents · forked_from · graph_version 은 갱신하지 않는다 —
+                    -- 시작 스냅샷이다.
                     -- pending_gate · pending 도 갱신하지 않는다 — park · decide 만 바꾼다 (#1000).
                     -- owner · lease_until 은 소유자 없는 기록만 넘겨받는다 (그 뒤는 claim · renew)
                     owner = CASE WHEN runs.owner = ''
@@ -798,8 +827,9 @@ class SqliteRunStore:
                                       failure_streak, drain, updated_at, model_overrides,
                                       memory_spaces, agents, transitions, owner, lease_until,
                                       epoch, origin_iteration, origin_attempt, nonce,
-                                      deployment_id, forked_from, pending_gate, pending)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                      deployment_id, forked_from, pending_gate, pending,
+                                  graph_version)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(run_id) DO NOTHING
                     """,
                         _row(record),
@@ -1135,6 +1165,7 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
         json.dumps(dict(record.forked_from)),
         record.gate.gate_id if record.gate is not None else "",
         json.dumps(record.gate.pending() if record.gate is not None else {}),
+        record.graph_version,
     )
 
 
@@ -1195,6 +1226,7 @@ def _record(row: sqlite3.Row) -> RunRecord:
         nonce=_expect(column("nonce"), str),
         deployment_id=_expect(column("deployment_id"), str),
         forked_from=forked_from,
+        graph_version=_expect(column("graph_version"), str),
         gate=_gate(gate_id, column("pending")) if gate_id else None,
     )
 

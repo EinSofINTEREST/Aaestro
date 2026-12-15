@@ -59,6 +59,7 @@ from aaestro.http_errors import (
 from aaestro.materials import Materials
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
+from aaestro.orchestrator.runstore import refuse_version_drift
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
@@ -404,7 +405,8 @@ def create_app(
         재개는 **구동 프로세스만** 할 수 있습니다 — 이어갈 state 가 그 프로세스의
         핸들에 있기 때문입니다.
         """
-        if store.get(run_id) is None:
+        record = store.get(run_id)
+        if record is None:
             raise unknown_run(run_id)
         if runs is not None:
             resumed = await runs.resume(run_id)
@@ -415,6 +417,9 @@ def create_app(
                 run_id, "this control plane does not drive the run"
             )
 
+        if catalog is not None:
+            # RunService.resume 과 같은 대조 — 시작 버전과 다른 그래프로 잇지 않는다 (#975)
+            refuse_version_drift(record, catalog.graph(record.graph))
         handle = await resume(run_id)
         return {"run_id": getattr(handle, "run_id", run_id), "status": "resumed"}
 

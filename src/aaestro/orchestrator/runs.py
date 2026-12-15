@@ -26,7 +26,12 @@ from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.checkpoint import durable_checkpointer
 from aaestro.orchestrator.models import with_recorded_overrides
 from aaestro.orchestrator.run import RunStatus, run_refused
-from aaestro.orchestrator.runstore import InheritedSpace, RunRecord, participation
+from aaestro.orchestrator.runstore import (
+    InheritedSpace,
+    RunRecord,
+    participation,
+    refuse_version_drift,
+)
 from aaestro.resilience import cancel_all_and_wait
 from aaestro.runtime.deployments import DeploymentStatus
 
@@ -241,7 +246,11 @@ class RunService:
                 message="unknown run",
             )
         # 제출 때 복사해 둔 override 로 잇는다 — 배포가 사라졌어도 시작할 때의 모델이다
-        topology = with_recorded_overrides(self.catalog.graph(record.graph), record.model_overrides)
+        current = self.catalog.graph(record.graph)
+        # 임대를 가져가거나 상태를 바꾸기 전에 — 거절이 기록을 건드리지 않게. override 보다 먼저:
+        # 버전이 바뀌어 없어진 노드를 가리키는 override 가 VAL_002 로 먼저 터지지 않게
+        refuse_version_drift(record, current)
+        topology = with_recorded_overrides(current, record.model_overrides)
         # 기록의 배포로 잇는다 — 기록의 배포가 해체됐어도 여기서 거절하지 않는다 (노드가 GRAPH_002)
         # shortcut: 옛 기록의 유일한 READY 배포 판정과 임대 획득 사이에 배포가 바뀔 수 있다 —
         # 옛 기록에만 있는 좁은 창이라 감수한다

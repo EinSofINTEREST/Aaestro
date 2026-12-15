@@ -218,6 +218,37 @@ def test_the_sqlite_store_opens_a_database_from_before_forks(tmp_path):
         store.close()
 
 
+# --- 시작 그래프 버전 (#975) ------------------------------------------------------
+
+
+def test_the_graph_version_is_fixed_at_the_first_record(store):
+    store.create(record(graph_version="1.0.0"))
+
+    # 핸들만 아는 갱신 (빈 값) 도, 다른 버전을 실은 갱신도 시작 버전을 바꾸지 않는다
+    store.upsert(record(iteration=3))
+    store.upsert(record(graph_version="2.0.0"))
+
+    assert store.get("run-1").graph_version == "1.0.0"
+    assert [found.graph_version for found in store.list()] == ["1.0.0"]
+
+
+def test_the_sqlite_store_opens_a_database_from_before_graph_versions(tmp_path):
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path=path).close()
+    with sqlite3.connect(path) as old:
+        old.execute(
+            "INSERT INTO runs (run_id, graph, mode, status, updated_at) VALUES "
+            "('run-old', 'g', 'mission', 'failed', 't')"
+        )
+        old.execute("ALTER TABLE runs DROP COLUMN graph_version")
+
+    store = SqliteRunStore(path=path)
+    try:
+        assert store.get("run-old").graph_version == ""
+    finally:
+        store.close()
+
+
 # --- fork 의 run space 상속 (#365) ----------------------------------------------
 
 
@@ -484,6 +515,7 @@ def test_participation_takes_run_spaces_and_node_agents():
     assert participation(topology) == {
         "memory_spaces": {"s": "memorysets/run-scratch@0.1.0"},
         "agents": ("planner", "researcher"),
+        "graph_version": topology.metadata.version,
     }
 
 
@@ -857,6 +889,7 @@ def test_a_malformed_run_column_reads_as_permanent_stor_003(tmp_path, read, colu
         ("owner", ""),
         ("origin_iteration", -1),
         ("forked_from", "{}"),
+        ("graph_version", ""),
     ],
 )
 def test_boundary_run_rows_still_read(tmp_path, column, good):

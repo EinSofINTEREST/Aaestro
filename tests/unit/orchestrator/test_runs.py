@@ -637,6 +637,7 @@ async def test_a_submitted_mission_records_the_participation_snapshot_first(part
     assert found.status == "completed", "드라이버의 뒤 기록까지 지난 뒤에도"
     assert dict(found.memory_spaces) == {"scratch": "memorysets/run-scratch@0.1.0"}
     assert found.agents == ("planner", "researcher")
+    assert found.graph_version == mission.metadata.version
 
 
 async def test_a_service_submission_pins_overrides_on_the_record_it_owns(parts):
@@ -880,3 +881,146 @@ async def _launched_in(*deployments: str):
     for deployment in deployments:
         await launcher.start(manifest(), replica=0, deployment=deployment)
     return launcher
+
+
+# --- 시작 그래프 버전과 다른 재개 (#975) ----------------------------------------------
+
+
+def _bumped(topology, version: str = "1.1.0"):
+    return topology.model_copy(
+        update={"metadata": topology.metadata.model_copy(update={"version": version})}
+    )
+
+
+# 새 버전에서 사라진 노드를 가리키는 override 도 VAL_002 가 아니라 버전 거절이 먼저다
+@pytest.mark.parametrize("overrides", [{}, {"ghost-node": {"name": "claude-haiku-4-5"}}])
+@pytest.mark.parametrize(
+    ("which", "status"),
+    [("mission", "failed"), ("mission", "running"), ("service", "halted"), ("service", "running")],
+)
+async def test_resume_on_another_graph_version_is_graph_006_before_taking_the_lease(
+    parts, which, status, overrides
+):
+    store, _, submitter, mission, service = parts
+    topology = mission if which == "mission" else service
+    runs = RunService(
+        catalog=FakeCatalog({topology.metadata.name: _bumped(topology)}),
+        deployments=FakeDeployments({"dep-1": _ready("dep-1", topology)}),
+        submitter=submitter,
+        store=store,
+    )
+    # running 은 소유자의 임대가 만료된 기록 — 버전이 같았다면 재개가 가져갔을 것이다
+    store.upsert(
+        RunRecord(
+            run_id="r-1",
+            graph=topology.metadata.name,
+            mode=which,
+            status=status,
+            owner="dead-owner",
+            lease_until=1.0,
+            deployment_id="dep-1",
+            graph_version="1.0.0",
+            model_overrides=overrides,
+        )
+    )
+    before = store.get("r-1")
+
+    with pytest.raises(AaestroError) as caught:
+        await runs.resume("r-1")
+
+    assert caught.value.code == ErrorCode.GRAPH_006
+    assert caught.value.details == {"recorded": "1.0.0", "current": "1.1.0"}
+    assert submitter.calls == []
+    assert store.get("r-1") == before
+    assert (before.status, before.owner, before.lease_until) == (status, "dead-owner", 1.0)
+
+
+@pytest.mark.parametrize("recorded", ["1.0.0", ""])
+@pytest.mark.parametrize(("which", "status"), [("mission", "failed"), ("service", "halted")])
+async def test_resume_on_the_same_version_or_an_unversioned_record_goes_on(
+    parts, which, status, recorded
+):
+    # 빈 버전은 버전을 남기지 않던 시절의 기록이다 — 대조하지 않고 잇는다
+    store, _, submitter, mission, service = parts
+    topology = mission if which == "mission" else service
+    runs = service_for(parts, deployed(topology.metadata.name))
+    store.upsert(
+        RunRecord(
+            run_id="r-1",
+            graph=topology.metadata.name,
+            mode=which,
+            status=status,
+            deployment_id="dep-1",
+            graph_version=recorded,
+        )
+    )
+
+    await runs.resume("r-1")
+    await asyncio.gather(*runs.drivers.values())
+
+    assert submitter.calls == [("resume" if which == "mission" else "resume_service", "r-1")]
+
+
+async def test_an_unversioned_record_resumes_even_after_the_graph_version_changed(parts):
+    store, _, submitter, mission, _ = parts
+    runs = RunService(
+        catalog=FakeCatalog({mission.metadata.name: _bumped(mission)}),
+        deployments=FakeDeployments({"dep-1": _ready("dep-1", mission)}),
+        submitter=submitter,
+        store=store,
+    )
+    store.upsert(_old_record("old", mission, "mission", "failed"))
+
+    await runs.resume("old")
+    await asyncio.gather(*runs.drivers.values())
+
+    assert submitter.calls == [("resume", "old")]
+
+
+async def test_a_real_resume_of_a_mission_after_a_graph_version_bump_is_refused(parts):
+    """실제 submitter 로 낸 run 이 버전을 남기고, 버전이 오른 뒤의 재개는 노드를 돌리지 않는다."""
+    store, _, _, mission, _ = parts
+    runtime = FailOnceRuntime()
+    catalog = FakeCatalog({mission.metadata.name: mission})
+    runs = RunService(
+        catalog=catalog,
+        deployments=FakeDeployments({"dep-1": deployed(mission.metadata.name)}),
+        submitter=RunSubmitter(
+            runtime=runtime, manager=RunManager(store=store), checkpointer=MemorySaver()
+        ),
+        store=store,
+    )
+    await runs.submit("dep-1", {"query": "q"}, run_id="m-1")
+    await asyncio.gather(*runs.drivers.values())
+    assert store.get("m-1").graph_version == "1.0.0"
+    catalog._graphs[mission.metadata.name] = _bumped(mission)  # noqa: SLF001
+    before = store.get("m-1")
+
+    with pytest.raises(AaestroError) as caught:
+        await runs.resume("m-1")
+
+    assert caught.value.code == ErrorCode.GRAPH_006
+    assert store.get("m-1") == before
+    assert runtime.invoked == ["planner", "researcher"]
+
+
+async def test_a_real_service_start_records_its_graph_version(parts):
+    store, catalog, _, _, service = parts
+
+    class Idle:
+        async def invoke(self, node, task) -> TaskResult:
+            return TaskResult.completed(task, output={})
+
+    runs = RunService(
+        catalog=catalog,
+        deployments=FakeDeployments({"dep-1": _ready("dep-1", service)}),
+        submitter=RunSubmitter(
+            runtime=Idle(), manager=RunManager(store=store), checkpointer=MemorySaver()
+        ),
+        store=store,
+    )
+
+    await runs.submit("dep-1", {}, run_id="svc-1")
+    await runs.close()
+
+    assert store.get("svc-1").graph_version == service.metadata.version
