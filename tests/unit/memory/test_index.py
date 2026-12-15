@@ -163,6 +163,31 @@ def test_lexical_search_finds_an_exact_identifier():
     assert [h.entry_id for h in hits] == [target.entry_id]
 
 
+def test_vector_search_excludes_before_choosing_k():
+    """제외는 k 를 고르기 전이다 — 빠진 1위 자리를 2위가 채운다 (#1031)."""
+    top = entry("sidecar port sidecar port")
+    second = entry("the sidecar port is 9100")
+    index = index_with(top, second)
+    assert index.search_vector("sidecar port", k=1)[0].entry_id == top.entry_id
+
+    hits = index.search_vector("sidecar port", k=1, exclude=frozenset({top.entry_id}))
+
+    assert [h.entry_id for h in hits] == [second.entry_id]
+
+
+def test_lexical_search_excludes_before_choosing_k():
+    # 어휘 점수는 맞은 토큰의 종류로 센다 — 1위는 질의 토큰을 더 많이 맞힌다
+    top = entry("MCP_004 transport disconnect")
+    second = entry("MCP_004 is reported")
+    index = index_with(top, second)
+    query = "MCP_004 transport disconnect"
+    assert index.search_lexical(query, k=1)[0].entry_id == top.entry_id
+
+    hits = index.search_lexical(query, k=1, exclude=frozenset({top.entry_id}))
+
+    assert [h.entry_id for h in hits] == [second.entry_id]
+
+
 def test_lexical_search_prefers_rare_tokens():
     """흔한 토큰이 이기면 식별자 검색이 묻힌다."""
     rare = entry("문서 문서 문서 mcp__fs__read_file")

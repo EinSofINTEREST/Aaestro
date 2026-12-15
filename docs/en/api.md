@@ -1963,6 +1963,44 @@ tokens; a Memory Service still in token mode does not know them and refuses ever
 reverse — a registry-mode Memory Service with a control plane that has no registry — refuses
 every agent too, because nothing issues identities.
 
+### Operator actions on memory entries
+
+The Memory Service serves three operator routes (#1031). They take the operator credential set in
+the service's environment as `AAESTRO_MEMORY_ADMIN_TOKEN` (`Authorization: Bearer …`), not an agent
+identity — an agent's token (token mode) or identity (registry mode) is refused with `401`
+`MEM_001`. Without that variable the routes are closed to everyone with the same `401`. The
+credential is checked before the body is read.
+
+| Route | Body | Effect |
+|---|---|---|
+| `POST /v1/admin/entries/{entry_id}/deactivate` | `{"reason"}` | hides the entry |
+| `POST /v1/admin/entries/{entry_id}/restore` | `{"reason"}` | shows it again |
+| `DELETE /v1/admin/entries/{entry_id}` | — | removes it for good, from the store and the space index |
+
+- **Deactivation is a record, not an edit.** The entry stays stored; an append-only table records
+  `deactivate` / `restore` with the reason, `decided_by: operator` and the time, and the entry's last
+  record is its state. Repeating an action adds a record.
+- **A deactivated entry is hidden from every read**: `/v1/search`, auto-recall and `memory_search`
+  (the index drops deactivated entries before it picks the top `k`, so they take no result slot —
+  unlike corrections, which are filtered after the hits are materialised), `/v1/read`, and
+  `/v1/latest` (a chain whose newest entry is deactivated answers `null`; it does not fall back to an
+  older one).
+- **A deactivated correction still hides its original.** Correction resolution ignores
+  deactivation; restoring the correction brings the chain back unchanged.
+- **Delete** also removes the entry's records and any copy still waiting in the index queue. It cannot
+  be undone.
+- **Delete refuses an entry that still replaces a stored entry** (its `supersedes` target is still
+  stored in the same space — corrections only replace within one space): `400` `VAL_002` with `details` `{"field": "entry_id", "reason": "supersedes_stored_entry"}`,
+  nothing changes. Deleting it would bring the older content back. Delete the oldest first, or deactivate.
+- `reason` is required, 1–500 characters (`MAX_REASON_CHARS`), and is never logged. An `entry_id`
+  that is not an identifier is `400` `VAL_002` (`details` names the field and the reason, not the
+  value); an unknown entry is `404` `NF_001`. Each action that reaches the service logs
+  `memory operator action` (or `memory operator action failed` with `error_code`) with `memory_space`,
+  `op`, `entry_id` and `decided_by`; a refused `entry_id` logs the failure with an empty
+  `memory_space` and no `entry_id`. A `reason` refused by body validation is answered before the
+  service and is not logged. Operator actions are not counted in the memory metrics.
+- There is no CLI for these routes yet.
+
 ### Egress enforcement
 
 The egress proxy (`python -m aaestro.egress`, image `aaestro/egress-proxy`) is the path agents take

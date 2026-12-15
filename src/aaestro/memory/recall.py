@@ -226,10 +226,15 @@ class Recall:
             for space in searched:
                 index = self.indexes[space]
                 started = time.perf_counter()
+                # 비활성 항목은 k 를 고르기 전에 뺀다 (#1031) — 뒤에서 거르면 숨긴 항목이 상위 k
+                # 자리를 차지해 결과가 줄어든다 (kinds · tags 필터와 같은 성질).
+                # shortcut: 색인된 id 전부를 묻는다 (sqlite 는 500개 묶음마다 쿼리) — 검색 지연이
+                # 문제되면 space 의 비활성 id 만 돌려주는 저장소 쿼리로 바꾼다
+                hidden = frozenset(self.store.deactivated(space, list(index.entry_ids)))
                 fused = reciprocal_rank_fusion(
                     [
-                        index.search_vector(query, k=k, kinds=kinds, tags=tags),
-                        index.search_lexical(query, k=k, kinds=kinds, tags=tags),
+                        index.search_vector(query, k=k, kinds=kinds, tags=tags, exclude=hidden),
+                        index.search_lexical(query, k=k, kinds=kinds, tags=tags, exclude=hidden),
                     ],
                     weights=[vector_weight, lexical_weight],
                 )
@@ -258,6 +263,7 @@ class Recall:
         stored = self.store.get_many(list(scores))
         # 정정으로 대체된 항목은 여기서 거른다 — 서비스·HTTP·tool 세 경로가 같은 규칙을 쓰고,
         # 원본과 정정이 모두 최근 scan 밖이어도 대체된 기억이 주입되지 않는다 (09 Context 4)
+        # 정정 판정은 비활성화를 보지 않는다 — 비활성화된 정정도 원본을 계속 가린다 (#1031 D6)
         replaced = self.store.superseded(space, list(stored))
         found: list[ScoredEntry] = []
         for entry_id, score in scores.items():

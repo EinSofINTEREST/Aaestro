@@ -12,7 +12,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Coroutine
 from dataclasses import dataclass, field
-from secrets import token_urlsafe
+from secrets import compare_digest, token_urlsafe
 from typing import TYPE_CHECKING, Annotated, Any
 
 import structlog
@@ -37,6 +37,8 @@ from aaestro.http_errors import (
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
+from aaestro.memory.service import OP_DELETE
+from aaestro.memory.store import TombstoneOp
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
 if TYPE_CHECKING:
@@ -172,6 +174,18 @@ class LatestRequest(BaseModel):
     entry_id: Annotated[str, AfterValidator(_entry_id_shape)]
 
 
+MAX_REASON_CHARS = 500
+"""운영자 조작 사유의 상한 — 기록에만 남고 로그 · 에러에는 싣지 않는다."""
+
+
+class TombstoneRequest(BaseModel):
+    """운영자의 비활성화 · 복원 요청 — 왜 했는지만 싣는다."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    reason: Annotated[EncodableText, Field(min_length=1, max_length=MAX_REASON_CHARS)]
+
+
 RECORDED_OPS = frozenset({"append", "read", "latest", "search"})
 """감사 · 메트릭을 남기는 경로의 끝 조각 — 09 의 ``op`` 어휘 (``recall`` 은 경로가 아니다)."""
 
@@ -191,6 +205,7 @@ def create_app(
     indexer: IndexRegistry | None = None,
     chunk: ChunkSpec | None = None,
     gate: Gate | None = None,
+    admin_token: str | None = None,
 ) -> FastAPI:
     """Build the Memory Service HTTP app.
 
@@ -204,6 +219,8 @@ def create_app(
             색인하지 않습니다 (읽기 전용 배치용).
         chunk: Chunking policy for indexed entries.
         gate: 입구 — 레지스트리 판정을 쓰려면 ``RegistryGate`` 를 넘긴다.
+        admin_token: 운영자 관리 라우트 (``/v1/admin``) 의 자격 — 에이전트 신원과 따로다.
+            없으면 관리 라우트는 누구에게도 열리지 않는다.
 
     Returns:
         The FastAPI application.
@@ -237,6 +254,75 @@ def create_app(
     async def health() -> dict[str, str]:
         """Liveness only — no token, no store or registry state."""
         return {"status": "ok"}
+
+    class OperatorFirstRoute(APIRoute):
+        """본문을 읽기 전에 운영자 자격을 확인하는 라우트 (#1031).
+
+        에이전트 신원 (``entrance``) 은 보지 않는다 — 에이전트 토큰은 레지스트리 모드에서도 토큰
+        모드에서도 운영자 자격이 아니다. 자격이 설정되지 않았거나 다르면 같은 ``MEM_001`` 이다.
+        """
+
+        def get_route_handler(self) -> Callable[[Request], Coroutine[Any, Any, Response]]:
+            parse_and_run = super().get_route_handler()
+
+            async def operator_then_run(request: Request) -> Response:
+                presented = _bearer(request)
+                if not presented:
+                    raise unauthorized("operator credential is required")
+                # 자격이 없는 서비스도 같은 거절 — 관리 라우트가 닫혔는지 드러내지 않는다
+                if not admin_token or not compare_digest(presented.encode(), admin_token.encode()):
+                    raise unauthorized("operator credential is not recognised")
+                return await parse_and_run(request)
+
+            return operator_then_run
+
+    def operator_target(entry_id: str, *, op: str) -> str:
+        """경로의 항목 id 를 식별자 규칙으로 거른다 — 받은 값은 싣지 않는다."""
+        problem = identifier_problem(entry_id)
+        if problem is not None:
+            refused = AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="entry id is not a valid identifier",
+                details={"field": "entry_id", "reason": str(problem)},
+            )
+            service.refuse_operator(op=op, error=refused)
+            raise refused
+        return entry_id
+
+    def forget(space: str, entry_id: str) -> None:
+        """지운 항목을 색인 · 색인 큐에서도 뺀다 — 남으면 hit 이 되어 돌아온다."""
+        if indexer is None:
+            return
+        index = indexer.indexes.get(space)
+        if index is not None:
+            index.remove(entry_id)
+        indexer.queue.pending = [
+            item for item in indexer.queue.pending if item[0].entry_id != entry_id
+        ]
+
+    # 관리 라우트는 에이전트 신원 확인을 타지 않는다 — route_class 를 잠시 운영자 쪽으로 둔다
+    app.router.route_class = OperatorFirstRoute
+
+    @app.post("/v1/admin/entries/{entry_id}/deactivate")
+    async def deactivate(entry_id: str, request: TombstoneRequest) -> dict[str, str]:
+        """Hide one entry from search, recall, read and latest until restored."""
+        op = TombstoneOp.DEACTIVATE
+        space = service.tombstone(operator_target(entry_id, op=op), op=op, reason=request.reason)
+        return {"entry_id": entry_id, "space": space, "state": str(TombstoneOp.DEACTIVATE)}
+
+    @app.post("/v1/admin/entries/{entry_id}/restore")
+    async def restore(entry_id: str, request: TombstoneRequest) -> dict[str, str]:
+        """Make a deactivated entry visible again."""
+        op = TombstoneOp.RESTORE
+        space = service.tombstone(operator_target(entry_id, op=op), op=op, reason=request.reason)
+        return {"entry_id": entry_id, "space": space, "state": str(TombstoneOp.RESTORE)}
+
+    @app.delete("/v1/admin/entries/{entry_id}")
+    async def delete(entry_id: str) -> dict[str, str]:
+        """Remove one entry for good — from the store and from its space index."""
+        space = service.delete(operator_target(entry_id, op=OP_DELETE), forget=forget)
+        return {"entry_id": entry_id, "space": space, "state": "deleted"}
 
     class AdmitFirstRoute(APIRoute):
         """본문을 읽기 전에 신원부터 확인하는 라우트 (#450).
@@ -422,6 +508,7 @@ def create_app(
 
 
 __all__ = [
+    "MAX_REASON_CHARS",
     "MEMORY_TOKEN_ENV",
     "MEMORY_URL_ENV",
     "AppendRequest",
@@ -429,5 +516,6 @@ __all__ = [
     "ReadRequest",
     "SearchRequest",
     "TokenRegistry",
+    "TombstoneRequest",
     "create_app",
 ]

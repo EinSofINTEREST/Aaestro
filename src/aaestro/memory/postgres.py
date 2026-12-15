@@ -16,14 +16,22 @@ import psycopg
 from psycopg.rows import dict_row
 
 from aaestro.memory.entry import MemoryEntry
-from aaestro.memory.store import DriverErrors, converts_driver_errors, validate_entry
+from aaestro.memory.store import (
+    ACTIVE_ONLY_SQL,
+    DriverErrors,
+    TombstoneOp,
+    converts_driver_errors,
+    validate_entry,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
+    from datetime import datetime
 
     from aaestro.modules.memoryset import MemoryKind
 
 APPEND_ONLY_MESSAGE = "memory entries are append-only"
+TOMBSTONES_APPEND_ONLY_MESSAGE = "memory tombstones are append-only"
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS memory_entries (
@@ -55,6 +63,29 @@ DROP TRIGGER IF EXISTS memory_entries_no_update ON memory_entries;
 CREATE TRIGGER memory_entries_no_update
 BEFORE UPDATE ON memory_entries
 FOR EACH ROW EXECUTE FUNCTION memory_entries_reject_update();
+
+-- 운영자의 비활성화 · 복원 기록 (#1031) — 항목의 현재 상태는 그 항목의 마지막 행이다
+CREATE TABLE IF NOT EXISTS memory_tombstones (
+    seq        BIGSERIAL PRIMARY KEY,
+    entry_id   TEXT NOT NULL,
+    space      TEXT NOT NULL,
+    op         TEXT NOT NULL CHECK (op IN ('deactivate', 'restore')),
+    reason     TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_tombstones_entry ON memory_tombstones(space, entry_id, seq);
+
+CREATE OR REPLACE FUNCTION memory_tombstones_reject_update() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION '{TOMBSTONES_APPEND_ONLY_MESSAGE}';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS memory_tombstones_no_update ON memory_tombstones;
+CREATE TRIGGER memory_tombstones_no_update
+BEFORE UPDATE ON memory_tombstones
+FOR EACH ROW EXECUTE FUNCTION memory_tombstones_reject_update();
 """
 
 _INSERT = (
@@ -172,8 +203,46 @@ class PostgresMemoryStore:
             rows = cursor.fetchall()
         return {str(row["supersedes"]) for row in rows}
 
+    def deactivated(self, space: str, entry_ids: Sequence[str]) -> set[str]:
+        """같은 space 안에서 마지막 기록이 비활성화인 id — 쿼리 한 번."""
+        if not entry_ids:
+            return set()
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT t.entry_id FROM memory_tombstones t "
+                "WHERE t.space = %s AND t.entry_id = ANY(%s) AND t.op = 'deactivate' "
+                "AND t.seq = (SELECT MAX(u.seq) FROM memory_tombstones u "
+                "WHERE u.space = t.space AND u.entry_id = t.entry_id)",
+                (space, list(entry_ids)),
+            )
+            rows = cursor.fetchall()
+        return {str(row["entry_id"]) for row in rows}
+
+    def tombstone(
+        self,
+        space: str,
+        entry_id: str,
+        *,
+        op: TombstoneOp,
+        reason: str,
+        decided_by: str,
+        at: datetime,
+    ) -> None:
+        """비활성화 · 복원 기록 한 줄을 쌓는다."""
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO memory_tombstones (entry_id, space, op, reason, decided_by, at) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                (entry_id, space, str(op), reason, decided_by, at.isoformat()),
+            )
+
     def list_space(
-        self, space: str, *, kinds: Sequence[MemoryKind] | None = None, limit: int | None = 100
+        self,
+        space: str,
+        *,
+        kinds: Sequence[MemoryKind] | None = None,
+        limit: int | None = 100,
+        active_only: bool = False,
     ) -> tuple[MemoryEntry, ...]:
         """Read a space's entries, newest first.
 
@@ -181,6 +250,8 @@ class PostgresMemoryStore:
         """
         query = "SELECT * FROM memory_entries WHERE space = %s"
         params: list[Any] = [space]
+        if active_only:
+            query += ACTIVE_ONLY_SQL
         # kinds=[] 는 "아무 종류도 원하지 않는다" 지 "필터 없음" 이 아니다
         if kinds is not None:
             if not kinds:
@@ -251,8 +322,8 @@ class PostgresMemoryStore:
     def purge(self, entry_ids: Sequence[str]) -> int:
         """Delete entries under the retention policy.
 
-        보존 정책에 따라 항목을 삭제합니다 — **retention 전용 경로**이며
-        일반 코드에서 호출하지 않습니다.
+        항목과 그 비활성화 기록을 삭제합니다 — retention 정리와 운영자 delete (#1031) 전용
+        경로이며 일반 코드에서 호출하지 않습니다.
 
         Args:
             entry_ids: The entries to remove.
@@ -262,9 +333,13 @@ class PostgresMemoryStore:
         """
         if not entry_ids:
             return 0
+        ids = list(entry_ids)
+        # 한 문장이라 autocommit 에서도 함께 지워지거나 함께 남는다 — 기록만 고아로 남지 않는다
         with self._conn.cursor() as cursor:
             cursor.execute(
-                "DELETE FROM memory_entries WHERE entry_id = ANY(%s)", (list(entry_ids),)
+                "WITH gone AS (DELETE FROM memory_tombstones WHERE entry_id = ANY(%s)) "
+                "DELETE FROM memory_entries WHERE entry_id = ANY(%s)",
+                (ids, ids),
             )
             return cursor.rowcount
 
@@ -273,4 +348,4 @@ class PostgresMemoryStore:
         self._conn.close()
 
 
-__all__ = ["APPEND_ONLY_MESSAGE", "PostgresMemoryStore"]
+__all__ = ["APPEND_ONLY_MESSAGE", "TOMBSTONES_APPEND_ONLY_MESSAGE", "PostgresMemoryStore"]

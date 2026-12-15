@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass, field
+from enum import StrEnum
 from functools import wraps
 from itertools import batched
 from typing import TYPE_CHECKING, Any, Final, Protocol, runtime_checkable
@@ -20,6 +21,7 @@ from aaestro.memory.entry import MAX_CONTENT_BYTES, MemoryEntry
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
+    from datetime import datetime
 
     from aaestro.modules.memoryset import MemoryKind
 
@@ -50,7 +52,43 @@ BEFORE UPDATE ON memory_entries
 BEGIN
     SELECT RAISE(ABORT, 'memory entries are append-only');
 END;
+
+-- 운영자의 비활성화 · 복원 기록 (#1031). 항목의 현재 상태는 그 항목의 마지막 행이다 —
+-- 행을 고치지 않고 쌓아 누가 언제 왜 바꿨는지가 남는다. 항목과 함께 지우는 길은 purge 뿐이다
+CREATE TABLE IF NOT EXISTS memory_tombstones (
+    seq        INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id   TEXT NOT NULL,
+    space      TEXT NOT NULL,
+    op         TEXT NOT NULL CHECK (op IN ('deactivate', 'restore')),
+    reason     TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    at         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_tombstones_entry ON memory_tombstones(space, entry_id, seq);
+
+CREATE TRIGGER IF NOT EXISTS memory_tombstones_no_update
+BEFORE UPDATE ON memory_tombstones
+BEGIN
+    SELECT RAISE(ABORT, 'memory tombstones are append-only');
+END;
 """
+
+
+class TombstoneOp(StrEnum):
+    """What an operator did to an entry — the last recorded op is its state."""
+
+    DEACTIVATE = "deactivate"
+    RESTORE = "restore"
+
+
+LAST_TOMBSTONE_OP: Final = (
+    "(SELECT t.op FROM memory_tombstones t WHERE t.space = memory_entries.space "
+    "AND t.entry_id = memory_entries.entry_id ORDER BY t.seq DESC LIMIT 1)"
+)
+"""``memory_entries`` 행의 마지막 기록 op (없으면 NULL) — 두 백엔드가 같은 SQL 을 쓴다."""
+
+ACTIVE_ONLY_SQL: Final = f" AND COALESCE({LAST_TOMBSTONE_OP}, 'restore') <> 'deactivate'"
+"""``list_space(active_only=True)`` 가 붙이는 조건 — 마지막 기록이 비활성화인 항목을 뺀다."""
 
 
 def storage_error(message: str, *, space: str, agent: str, **details: Any) -> AaestroError:
@@ -102,10 +140,39 @@ class MemoryStore(Protocol):
         """
         ...
 
+    def deactivated(self, space: str, entry_ids: Sequence[str]) -> set[str]:
+        """``space`` 안에서 마지막 기록이 비활성화인 id — 운영자가 숨긴 항목이다 (#1031).
+
+        ``superseded`` 와 같은 결이다: 같은 space 의 기록만 보고, 쿼리 한 번 (sqlite 는 바인드
+        변수 상한 때문에 묶음마다) 이며, 빈 입력은 빈 set.
+        """
+        ...
+
+    def tombstone(
+        self,
+        space: str,
+        entry_id: str,
+        *,
+        op: TombstoneOp,
+        reason: str,
+        decided_by: str,
+        at: datetime,
+    ) -> None:
+        """운영자의 비활성화 · 복원을 기록한다 — 행을 고치지 않고 쌓는다 (마지막 행이 상태다)."""
+        ...
+
     def list_space(
-        self, space: str, *, kinds: Sequence[MemoryKind] | None = None, limit: int | None = 100
+        self,
+        space: str,
+        *,
+        kinds: Sequence[MemoryKind] | None = None,
+        limit: int | None = 100,
+        active_only: bool = False,
     ) -> tuple[MemoryEntry, ...]:
-        """space 의 항목을 최신순으로 조회한다 — ``limit=None`` 이면 전부."""
+        """space 의 항목을 최신순으로 조회한다 — ``limit=None`` 이면 전부.
+
+        ``active_only`` 면 비활성화된 항목을 빼고 센다 (``limit`` 이 빈자리 없이 채워진다).
+        """
         ...
 
     def spaces(self) -> tuple[str, ...]:
@@ -122,7 +189,7 @@ class MemoryStore(Protocol):
         ...
 
     def purge(self, entry_ids: Sequence[str]) -> int:
-        """retention 정책 전용 삭제 — 일반 경로에서 호출 금지."""
+        """항목과 그 비활성화 기록을 지운다 — retention 정리와 운영자 delete 전용이다."""
         ...
 
     def close(self) -> None:
@@ -160,10 +227,12 @@ def validate_entry(entry: MemoryEntry) -> None:
 UNCONVERTED_METHODS: Final = frozenset({"close"})
 """변환하지 않는 계약 메서드 — 연결 정리는 쿼리가 아니고, 실패해도 호출자가 할 일이 없다."""
 
-WRITE_METHODS: Final = frozenset({"append", "purge"})
+WRITE_METHODS: Final = frozenset({"append", "purge", "tombstone"})
 """저장소를 바꾸는 메서드 — 실패는 ``MEM_002``. 나머지 쿼리 메서드의 실패는 ``MEM_004``."""
 
-SPACE_SCOPED_METHODS: Final = frozenset({"superseded", "list_space", "latest_of_chain"})
+SPACE_SCOPED_METHODS: Final = frozenset(
+    {"superseded", "deactivated", "tombstone", "list_space", "latest_of_chain"}
+)
 """첫 인자가 space id 인 메서드 — 실패 사유에 어느 space 였는지 싣는다."""
 
 
@@ -316,6 +385,17 @@ def superseded_sql(count: int) -> str:
     )
 
 
+def deactivated_sql(count: int) -> str:
+    """``deactivated`` 의 쿼리 — 각 id 의 (같은 space 안) 마지막 기록이 비활성화인지 본다."""
+    placeholders = ", ".join("?" for _ in range(count))
+    return (
+        "SELECT t.entry_id FROM memory_tombstones t "  # noqa: S608
+        f"WHERE t.space = ? AND t.entry_id IN ({placeholders}) AND t.op = 'deactivate' "
+        "AND t.seq = (SELECT MAX(u.seq) FROM memory_tombstones u "
+        "WHERE u.space = t.space AND u.entry_id = t.entry_id)"
+    )
+
+
 def successor_sql() -> str:
     """정정 체인의 후속 한 건 — 구현과 색인 plan 테스트가 같은 문자열을 쓴다.
 
@@ -415,16 +495,52 @@ class SqliteMemoryStore:
             result.update(str(row["supersedes"]) for row in rows)
         return result
 
+    def deactivated(self, space: str, entry_ids: Sequence[str]) -> set[str]:
+        """같은 space 안에서 마지막 기록이 비활성화인 id — 묶음마다 쿼리 한 번."""
+        if not entry_ids:
+            return set()
+        result: set[str] = set()
+        for batch in batched(entry_ids, SQLITE_BATCH_SIZE):
+            rows = self._conn.execute(deactivated_sql(len(batch)), [space, *batch]).fetchall()
+            result.update(str(row["entry_id"]) for row in rows)
+        return result
+
+    def tombstone(
+        self,
+        space: str,
+        entry_id: str,
+        *,
+        op: TombstoneOp,
+        reason: str,
+        decided_by: str,
+        at: datetime,
+    ) -> None:
+        """비활성화 · 복원 기록 한 줄을 쌓는다."""
+        self._conn.execute(
+            "INSERT INTO memory_tombstones (entry_id, space, op, reason, decided_by, at) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (entry_id, space, str(op), reason, decided_by, at.isoformat()),
+        )
+        self._conn.commit()
+
     def list_space(
-        self, space: str, *, kinds: Sequence[MemoryKind] | None = None, limit: int | None = 100
+        self,
+        space: str,
+        *,
+        kinds: Sequence[MemoryKind] | None = None,
+        limit: int | None = 100,
+        active_only: bool = False,
     ) -> tuple[MemoryEntry, ...]:
         """Read a space's entries, newest first.
 
         space 의 항목을 최신순으로 읽습니다 — 검색이 space 경계를 넘지 않습니다.
-        ``limit=None`` 이면 전부 — 인덱스 warm-up 용입니다.
+        ``limit=None`` 이면 전부 — 인덱스 warm-up 용입니다 (warm-up 은 비활성 항목도 색인해야
+        복원 뒤 다시 검색된다).
         """
         query = "SELECT * FROM memory_entries WHERE space = ?"
         params: list[Any] = [space]
+        if active_only:
+            query += ACTIVE_ONLY_SQL
         # kinds=[] 는 "아무 종류도 원하지 않는다" 지 "필터 없음" 이 아니다.
         # 빈 목록을 falsy 로 흘려보내면 필터링 결과가 전체 조회로 뒤집힌다
         if kinds is not None:
@@ -484,8 +600,8 @@ class SqliteMemoryStore:
     def purge(self, entry_ids: Sequence[str]) -> int:
         """Delete entries under the retention policy.
 
-        보존 정책에 따라 항목을 삭제합니다 — **retention 전용 경로**이며
-        일반 코드에서 호출하지 않습니다.
+        항목과 그 비활성화 기록을 삭제합니다 — retention 정리와 운영자 delete (#1031) 전용
+        경로이며 일반 코드에서 호출하지 않습니다.
 
         Args:
             entry_ids: The entries to remove.
@@ -498,6 +614,11 @@ class SqliteMemoryStore:
         removed = 0
         for batch in batched(entry_ids, SQLITE_BATCH_SIZE):
             placeholders = ", ".join("?" for _ in batch)
+            # 기록을 남기면 같은 id 의 옛 상태가 고아로 남는다 — 항목과 한 트랜잭션에서 지운다
+            self._conn.execute(
+                f"DELETE FROM memory_tombstones WHERE entry_id IN ({placeholders})",  # noqa: S608
+                list(batch),
+            )
             cursor = self._conn.execute(
                 f"DELETE FROM memory_entries WHERE entry_id IN ({placeholders})",  # noqa: S608
                 list(batch),
@@ -513,9 +634,12 @@ class SqliteMemoryStore:
 
 
 __all__ = [
+    "ACTIVE_ONLY_SQL",
+    "LAST_TOMBSTONE_OP",
     "DriverErrors",
     "MemoryStore",
     "SqliteMemoryStore",
+    "TombstoneOp",
     "converts_driver_errors",
     "query_failure",
     "query_methods",

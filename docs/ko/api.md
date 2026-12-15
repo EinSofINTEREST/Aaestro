@@ -1783,6 +1783,38 @@ Memory Service 는 그 space 를 조용히 뺀 채 뜨지 않고 기동에서 �
 남은 Memory Service 는 그 신원을 몰라 모든 에이전트를 거부한다. 반대로 레지스트리 모드 Memory Service
 와 레지스트리 없는 control plane 도 신원을 발급하는 곳이 없어 모든 에이전트를 거부한다.
 
+### 메모리 항목의 운영자 조작
+
+Memory Service 는 운영자 라우트 셋을 연다 (#1031). 자격은 에이전트 신원이 아니라 서비스 환경의
+`AAESTRO_MEMORY_ADMIN_TOKEN` 에 둔 운영자 자격이다 (`Authorization: Bearer …`) — 에이전트의 토큰
+(토큰 모드) · 신원 (레지스트리 모드) 은 `401` `MEM_001` 로 거절된다. 이 변수가 없으면 라우트는 누구에게나
+같은 `401` 로 닫혀 있다. 자격은 본문을 읽기 전에 확인한다.
+
+| 라우트 | 본문 | 효과 |
+|---|---|---|
+| `POST /v1/admin/entries/{entry_id}/deactivate` | `{"reason"}` | 항목을 숨긴다 |
+| `POST /v1/admin/entries/{entry_id}/restore` | `{"reason"}` | 다시 보이게 한다 |
+| `DELETE /v1/admin/entries/{entry_id}` | — | 저장소와 space 색인에서 영구히 지운다 |
+
+- **비활성화는 수정이 아니라 기록이다.** 항목은 저장된 그대로이고, append-only 표가 `deactivate` /
+  `restore` 를 사유 · `decided_by: operator` · 시각과 함께 적으며, 항목의 마지막 기록이 그 상태다. 같은
+  조작을 반복하면 기록이 한 줄 더 쌓인다.
+- **비활성 항목은 모든 읽기에서 숨는다**: `/v1/search` · auto-recall · `memory_search` (색인이 상위 `k`
+  를 고르기 전에 비활성 항목을 빼므로 결과 자리를 차지하지 않는다 — 정정은 hit 을 구체화한 뒤에 걸러진다),
+  `/v1/read`, `/v1/latest` (체인의 최신이 비활성이면 `null` — 앞 항목으로 물러나지 않는다).
+- **비활성화된 정정도 원본을 계속 가린다.** 정정 해석은 비활성화를 보지 않는다 — 정정을 복원하면
+  체인이 그대로 돌아온다.
+- **삭제** 는 그 항목의 기록과 색인 큐에 남은 사본도 지운다. 되돌릴 수 없다.
+- **아직 저장된 항목을 대체하고 있는 항목 (`supersedes` 대상이 같은 space 에 남아 있는 항목 — 정정은 같은 space 안에서만 대체한다) 의 삭제는 거절한다**:
+  `400` `VAL_002` (`details` 는 `{"field": "entry_id", "reason": "supersedes_stored_entry"}`), 아무것도 바뀌지
+  않는다. 지우면 가려 두던 옛 내용이 되살아난다. 오래된 쪽부터 지우거나 비활성화를 쓴다.
+- `reason` 은 필수이고 1–500자 (`MAX_REASON_CHARS`) 이며 로그에 남지 않는다. 식별자가 아닌 `entry_id` 는
+  `400` `VAL_002` (`details` 는 필드와 사유만, 값은 싣지 않는다), 없는 항목은 `404` `NF_001` 이다. 서비스에 닿은
+  조작마다 `memory operator action` (실패는 `error_code` 를 실은 `memory operator action failed`) 이
+  `memory_space` · `op` · `entry_id` · `decided_by` 와 함께 남는다. 형식이 틀린 `entry_id` 의 거절도 빈
+  `memory_space` 와 `entry_id` 없이 실패로 남는다. 본문 검증 (`reason`) 의 거절은 서비스 전에 답하므로 남지 않는다. 운영자 조작은 메모리 메트릭에 세지 않는다.
+- 이 라우트의 CLI 는 아직 없다.
+
 ### 이그레스 강제
 
 이그레스 프록시(`python -m aaestro.egress`, 이미지 `aaestro/egress-proxy`)는 에이전트가 바깥으로 나가는

@@ -1,0 +1,453 @@
+"""Operator deactivate · restore · delete routes on the Memory Service (#1031).
+
+운영자 관리 라우트는 에이전트 신원과 다른 자격으로만 열리고, 비활성화는 검색 · 회상 ·
+`memory_search` · read · latest 전부에서 항목을 숨긴다. 테스트는 HTTP 앱 → 서비스 → 검색 → 저장소의
+실제 경로를 지난다 — 필터를 빼면 실패해야 한다.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import httpx
+import pytest
+from structlog.testing import capture_logs
+
+from aaestro.memory.client import HttpMemoryAccess
+from aaestro.memory.entry import MemoryEntry, MemorySource
+from aaestro.memory.http import MAX_REASON_CHARS, TokenRegistry, create_app
+from aaestro.memory.index import IndexRegistry
+from aaestro.memory.recall import Recall
+from aaestro.memory.service import MemoryService, build_token
+from aaestro.memory.store import SqliteMemoryStore
+from aaestro.memory.tool import run_memory_search
+from aaestro.modules.memoryset import MemoryKind, RecallSpec
+
+BASE_URL = "http://memory.test"
+ADMIN = "operator-secret-for-tests"  # noqa: S105 — 테스트 대역 값
+OPERATOR = {"authorization": f"Bearer {ADMIN}"}
+REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _stack(*, admin_token: str | None = ADMIN, gate=None):
+    store = SqliteMemoryStore()
+    indexer = IndexRegistry()
+    tokens = TokenRegistry()
+    token = build_token(agent="researcher", group=None, local=[("longterm", "researcher")])
+    secret = tokens.issue(token)
+    app = create_app(
+        MemoryService(store=store),
+        Recall(indexes=indexer.indexes, store=store),
+        None if gate else tokens,
+        indexer=indexer,
+        gate=gate,
+        admin_token=admin_token,
+    )
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
+    access = HttpMemoryAccess(base_url=BASE_URL, token=secret, client=client)
+    return access, store, indexer
+
+
+@pytest.fixture
+def stack():
+    access, store, indexer = _stack()
+    try:
+        yield access, store, indexer
+    finally:
+        store.close()
+
+
+async def _remember(access, indexer, content: str, **extra):
+    stored = await access.append("longterm", kind=MemoryKind.FACT, content=content, **extra)
+    indexer.drain()
+    return stored
+
+
+async def _operate(access, op: str, entry_id: str, **kwargs):
+    if op == "delete":
+        return await access.client.delete(f"/v1/admin/entries/{entry_id}", **kwargs)
+    kwargs.setdefault("json", {"reason": "operator cleanup"})
+    return await access.client.post(f"/v1/admin/entries/{entry_id}/{op}", **kwargs)
+
+
+async def _visible(access, entry_id: str) -> dict[str, bool]:
+    """다섯 읽기 경로 각각에 그 항목이 보이는지."""
+    found = await access.search("sidecar port", k=10)
+    tool = await run_memory_search(access, {"query": "sidecar port", "k": 10})
+    recalled = await access.recall_for_task(
+        "sidecar port", policy=RecallSpec(auto=True, k=10, min_score=0.0)
+    )
+    listed = await access.read("longterm")
+    latest = await access.latest("longterm", entry_id)
+    return {
+        "search": entry_id in {s.entry.entry_id for s in found},
+        "memory_search": any("port is 9100" in r["content"] for r in tool),
+        "recall": "port is 9100" in recalled,
+        "read": entry_id in {e.entry_id for e in listed},
+        "latest": latest is not None and latest.entry_id == entry_id,
+    }
+
+
+# --- 비활성화 · 복원 ----------------------------------------------------------
+
+
+async def test_deactivated_entry_leaves_every_read_path_and_restore_brings_it_back(stack):
+    access, store, indexer = stack
+    entry = await _remember(access, indexer, "the port is 9100 for the sidecar")
+    assert set((await _visible(access, entry.entry_id)).values()) == {True}
+
+    response = await _operate(access, "deactivate", entry.entry_id, headers=OPERATOR)
+    assert response.status_code == 200, response.text
+    assert response.json()["state"] == "deactivate"
+    assert set((await _visible(access, entry.entry_id)).values()) == {False}
+    # 저장소에서 지우지 않는다 — 기록이 숨길 뿐이다
+    assert store.get(entry.entry_id) == entry
+
+    response = await _operate(access, "restore", entry.entry_id, headers=OPERATOR)
+    assert response.status_code == 200, response.text
+    assert set((await _visible(access, entry.entry_id)).values()) == {True}
+
+
+async def test_a_deactivated_correction_still_hides_the_original(stack):
+    """D6 — 정정 판정은 비활성화를 보지 않는다. 정정을 숨겨도 원본이 되살아나지 않는다."""
+    access, _store, indexer = stack
+    old = await _remember(access, indexer, "the port is 9000 for the sidecar")
+    new = await _remember(
+        access, indexer, "the port is 9100 for the sidecar", supersedes=old.entry_id
+    )
+
+    await _operate(access, "deactivate", new.entry_id, headers=OPERATOR)
+
+    ids = {s.entry.entry_id for s in await access.search("sidecar port", k=10)}
+    assert ids.isdisjoint({old.entry_id, new.entry_id})
+    assert await access.latest("longterm", old.entry_id) is None
+
+    await _operate(access, "restore", new.entry_id, headers=OPERATOR)
+
+    ids = {s.entry.entry_id for s in await access.search("sidecar port", k=10)}
+    assert new.entry_id in ids
+    assert old.entry_id not in ids
+    restored = await access.latest("longterm", old.entry_id)
+    assert restored is not None
+    assert restored.entry_id == new.entry_id
+
+
+async def test_a_deactivated_original_does_not_change_the_correction_chain(stack):
+    access, _store, indexer = stack
+    old = await _remember(access, indexer, "the port is 9000 for the sidecar")
+    new = await _remember(
+        access, indexer, "the port is 9100 for the sidecar", supersedes=old.entry_id
+    )
+    await _operate(access, "deactivate", old.entry_id, headers=OPERATOR)
+    await _operate(access, "restore", old.entry_id, headers=OPERATOR)
+
+    latest = await access.latest("longterm", old.entry_id)
+    assert latest is not None
+    assert latest.entry_id == new.entry_id
+    assert old.entry_id not in {s.entry.entry_id for s in await access.search("sidecar port")}
+
+
+# --- 삭제 --------------------------------------------------------------------
+
+
+async def test_delete_removes_the_entry_from_the_store_and_the_index(stack):
+    access, store, indexer = stack
+    entry = await _remember(access, indexer, "the port is 9100 for the sidecar")
+    await _operate(access, "deactivate", entry.entry_id, headers=OPERATOR)
+
+    response = await _operate(access, "delete", entry.entry_id, headers=OPERATOR)
+
+    assert response.status_code == 200, response.text
+    assert store.get(entry.entry_id) is None
+    assert entry.entry_id not in indexer.indexes[entry.space].entry_ids
+    assert store.deactivated(entry.space, [entry.entry_id]) == set()
+
+
+async def test_delete_drops_an_entry_still_waiting_in_the_index_queue(stack):
+    """색인 전에 지운 항목이 나중에 색인돼 hit 으로 돌아오지 않는다."""
+    access, store, indexer = stack
+    entry = await access.append("longterm", kind=MemoryKind.FACT, content="pending sidecar note")
+
+    await _operate(access, "delete", entry.entry_id, headers=OPERATOR)
+    indexer.drain()
+
+    assert entry.entry_id not in indexer.indexes.get(entry.space, _Empty()).entry_ids
+    assert store.get(entry.entry_id) is None
+
+
+class _Empty:
+    entry_ids = frozenset()
+
+
+# --- 자격 --------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op", ["deactivate", "restore", "delete"])
+async def test_an_agent_token_cannot_reach_operator_routes(stack, op):
+    access, store, indexer = stack
+    entry = await _remember(access, indexer, "the port is 9100 for the sidecar")
+
+    response = await _operate(
+        access, op, entry.entry_id, headers={"authorization": f"Bearer {access.token}"}
+    )
+
+    assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+    assert store.get(entry.entry_id) == entry
+    assert store.deactivated(entry.space, [entry.entry_id]) == set()
+
+
+@pytest.mark.parametrize("op", ["deactivate", "delete"])
+async def test_a_registry_mode_agent_identity_cannot_reach_operator_routes(op):
+    from aaestro.access.client import DecisionSource, Verdict
+    from aaestro.catalog import Catalog
+    from aaestro.memory.gate import RegistryGate
+
+    class Everyone:
+        """어떤 자격이든 researcher 로 확인하는 레지스트리 대역."""
+
+        async def identify(self, credential):
+            return "researcher", DecisionSource.FRESH
+
+        async def decide(self, credential, kind, target, mode=None):
+            return Verdict("researcher", True, "operator", DecisionSource.FRESH)
+
+    gate = RegistryGate(client=Everyone(), catalog=Catalog.under(REPO_ROOT))  # type: ignore[arg-type]
+    access, store, _indexer = _stack(gate=gate)
+    try:
+        entry = store.append(
+            MemoryEntry(
+                space="local:researcher:longterm",
+                kind=MemoryKind.FACT,
+                content="seeded",
+                source=MemorySource(agent="researcher"),
+            )
+        )
+        response = await _operate(
+            access, op, entry.entry_id, headers={"authorization": "Bearer agent-identity"}
+        )
+        assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+        assert store.get(entry.entry_id) is not None
+        assert store.deactivated(entry.space, [entry.entry_id]) == set()
+    finally:
+        store.close()
+
+
+async def test_operator_routes_are_closed_without_a_configured_credential():
+    access, store, indexer = _stack(admin_token=None)
+    try:
+        entry = await _remember(access, indexer, "the port is 9100 for the sidecar")
+        for headers in ({}, OPERATOR, {"authorization": "Bearer "}):
+            response = await _operate(access, "deactivate", entry.entry_id, headers=headers)
+            assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+        assert store.deactivated(entry.space, [entry.entry_id]) == set()
+    finally:
+        store.close()
+
+
+async def test_the_operator_credential_is_checked_before_the_body(stack):
+    access, *_ = stack
+
+    response = await access.client.post(
+        "/v1/admin/entries/e/deactivate",
+        content=b"{not json",
+        headers={"content-type": "application/json", "authorization": "Bearer wrong"},
+    )
+
+    assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+    assert response.json()["details"] == {}
+
+
+# --- 입력 거절 -----------------------------------------------------------------
+
+
+@pytest.mark.parametrize("op", ["deactivate", "restore", "delete"])
+async def test_a_malformed_entry_id_is_val_002_without_the_value(stack, op):
+    access, *_ = stack
+    malformed = "zzmarker" * 20  # 식별자 상한 (128자) 을 넘는다
+
+    response = await _operate(access, op, malformed, headers=OPERATOR)
+
+    body = response.json()
+    assert (response.status_code, body["code"]) == (400, "VAL_002")
+    assert body["details"]["field"] == "entry_id"
+    assert "zzmarker" not in response.text
+
+
+@pytest.mark.parametrize("op", ["deactivate", "restore", "delete"])
+async def test_an_unknown_entry_is_nf_001(stack, op):
+    access, *_ = stack
+
+    response = await _operate(access, op, "no-such-entry", headers=OPERATOR)
+
+    assert (response.status_code, response.json()["code"]) == (404, "NF_001")
+
+
+@pytest.mark.parametrize(
+    "body",
+    [{}, {"reason": ""}, {"reason": "x" * (MAX_REASON_CHARS + 1)}, {"reason": "r", "extra": 1}],
+)
+async def test_a_bad_reason_is_refused_and_changes_nothing(stack, body):
+    access, store, indexer = stack
+    entry = await _remember(access, indexer, "the port is 9100 for the sidecar")
+
+    response = await _operate(access, "deactivate", entry.entry_id, headers=OPERATOR, json=body)
+
+    assert response.status_code == 400, response.text
+    assert store.deactivated(entry.space, [entry.entry_id]) == set()
+
+
+# --- 감사 --------------------------------------------------------------------
+
+
+async def test_operator_actions_are_audited_without_the_reason(stack):
+    access, _store, indexer = stack
+    entry = await _remember(access, indexer, "the port is 9100 for the sidecar")
+
+    with capture_logs() as logs:
+        await _operate(
+            access,
+            "deactivate",
+            entry.entry_id,
+            headers=OPERATOR,
+            json={"reason": "zzreason-secret"},
+        )
+        await _operate(access, "delete", entry.entry_id, headers=OPERATOR)
+
+    audited = [line for line in logs if line["event"] == "memory operator action"]
+    assert [(line["op"], line["decided_by"]) for line in audited] == [
+        ("deactivate", "operator"),
+        ("delete", "operator"),
+    ]
+    assert all(line["memory_space"] == entry.space for line in audited)
+    assert all(line["entry_id"] == entry.entry_id for line in audited)
+    assert "zzreason-secret" not in str(logs)
+    assert ADMIN not in str(logs)
+
+
+async def test_a_refused_entry_id_is_audited_without_the_value(stack):
+    access, *_ = stack
+
+    with capture_logs() as logs:
+        await _operate(access, "deactivate", "zzmarker" * 20, headers=OPERATOR)
+
+    failed = [line for line in logs if line["event"] == "memory operator action failed"]
+    assert len(failed) == 1
+    assert failed[0]["error_code"] == "VAL_002"
+    assert (failed[0]["op"], failed[0]["decided_by"]) == ("deactivate", "operator")
+    assert failed[0]["memory_space"] == ""
+    assert "entry_id" not in failed[0]
+    assert "zzmarker" not in str(logs)
+
+
+async def test_a_failed_index_cleanup_is_audited_as_failed(stack):
+    """색인 정리가 실패하면 성공 감사가 먼저 남지 않는다 — 실패 줄 하나와 에러."""
+    _access, store, _indexer = stack
+    entry = store.append(
+        MemoryEntry(
+            space="local:researcher:longterm",
+            kind=MemoryKind.FACT,
+            content="seeded",
+            source=MemorySource(agent="researcher"),
+        )
+    )
+
+    def broken(space: str, entry_id: str) -> None:
+        raise RuntimeError("index gone")
+
+    with capture_logs() as logs, pytest.raises(RuntimeError):
+        MemoryService(store=store).delete(entry.entry_id, forget=broken)
+
+    events = [line["event"] for line in logs]
+    assert "memory operator action" not in events
+    failed = [line for line in logs if line["event"] == "memory operator action failed"]
+    assert len(failed) == 1
+    assert failed[0]["exception_type"] == "RuntimeError"
+    assert failed[0]["entry_id"] == entry.entry_id
+
+
+# --- 검색 자리 (k) -------------------------------------------------------------
+
+
+async def test_a_deactivated_entry_does_not_take_a_result_slot(stack):
+    """k=1 에서 비활성 1위 · 정상 2위면 정상 항목이 나온다 — 색인이 k 를 고르기 전에 뺀다."""
+    access, _store, indexer = stack
+    top = await _remember(access, indexer, "sidecar port sidecar port")
+    other = await _remember(access, indexer, "the port is 9100 for the sidecar")
+    assert [s.entry.entry_id for s in await access.search("sidecar port", k=1)] == [top.entry_id]
+
+    await _operate(access, "deactivate", top.entry_id, headers=OPERATOR)
+
+    assert [s.entry.entry_id for s in await access.search("sidecar port", k=1)] == [other.entry_id]
+
+
+# --- 정정 체인 삭제 -------------------------------------------------------------
+
+
+async def _chain(access, indexer):
+    a = await _remember(access, indexer, "the port is 9000 for the sidecar")
+    b = await _remember(access, indexer, "the port is 9050 for the sidecar", supersedes=a.entry_id)
+    c = await _remember(access, indexer, "the port is 9100 for the sidecar", supersedes=b.entry_id)
+    return a, b, c
+
+
+@pytest.mark.parametrize("which", ["middle", "end"])
+async def test_delete_refuses_an_entry_that_still_replaces_a_stored_one(stack, which):
+    access, store, indexer = stack
+    a, b, c = await _chain(access, indexer)
+    target = b if which == "middle" else c
+
+    with capture_logs() as logs:
+        response = await _operate(access, "delete", target.entry_id, headers=OPERATOR)
+
+    body = response.json()
+    assert (response.status_code, body["code"]) == (400, "VAL_002")
+    assert body["details"] == {"field": "entry_id", "reason": "supersedes_stored_entry"}
+    assert all(store.get(e.entry_id) == e for e in (a, b, c))
+    assert target.entry_id in indexer.indexes[target.space].entry_ids
+    failed = [line for line in logs if line["event"] == "memory operator action failed"]
+    assert [(line["op"], line["status"]) for line in failed] == [("delete", "failed")]
+    # 거절 뒤에도 옛 내용은 가려져 있다
+    ids = {s.entry.entry_id for s in await access.search("sidecar port", k=10)}
+    assert ids == {c.entry_id}
+    latest = await access.latest("longterm", a.entry_id)
+    assert latest is not None
+    assert latest.entry_id == c.entry_id
+
+
+async def test_delete_succeeds_oldest_first(stack):
+    access, store, indexer = stack
+    chain = await _chain(access, indexer)
+
+    for entry in chain:
+        response = await _operate(access, "delete", entry.entry_id, headers=OPERATOR)
+        assert response.status_code == 200, response.text
+
+    assert all(store.get(e.entry_id) is None for e in chain)
+
+
+async def test_delete_ignores_a_supersedes_target_in_another_space(stack):
+    """정정은 같은 space 안에서만 대체하므로 거절도 같은 space 의 대상만 본다."""
+    access, store, indexer = stack
+    other = store.append(
+        MemoryEntry(
+            space="local:other:longterm",
+            kind=MemoryKind.FACT,
+            content="elsewhere",
+            source=MemorySource(agent="other"),
+        )
+    )
+    pointing = store.append(
+        MemoryEntry(
+            space="local:researcher:longterm",
+            kind=MemoryKind.FACT,
+            content="points across spaces",
+            source=MemorySource(agent="researcher"),
+            supersedes=other.entry_id,
+        )
+    )
+
+    response = await _operate(access, "delete", pointing.entry_id, headers=OPERATOR)
+
+    assert response.status_code == 200, response.text
+    assert store.get(pointing.entry_id) is None
+    assert store.get(other.entry_id) is not None

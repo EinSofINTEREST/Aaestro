@@ -558,6 +558,9 @@ WELL_FORMED = {
     "/v1/read": b'{"space": "longterm"}',
     "/v1/latest": b'{"space": "longterm", "entry_id": "e"}',
     "/v1/spaces": b"",
+    "/v1/admin/entries/{entry_id}/deactivate": b'{"reason": "r"}',
+    "/v1/admin/entries/{entry_id}/restore": b'{"reason": "r"}',
+    "/v1/admin/entries/{entry_id}": b"",
 }
 BAD_CREDENTIALS = {"no_token": {}, "wrong_token": {"authorization": "Bearer not-issued"}}
 

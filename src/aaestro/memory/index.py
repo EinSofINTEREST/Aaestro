@@ -180,6 +180,7 @@ class SpaceIndex:
         k: int,
         kinds: Sequence[MemoryKind] | None = None,
         tags: Sequence[str] | None = None,
+        exclude: frozenset[str] = frozenset(),
     ) -> tuple[Hit, ...]:
         """Semantic search over the vector layer.
 
@@ -188,7 +189,7 @@ class SpaceIndex:
         Returns:
             Hits ranked best-first, deduplicated to one per entry.
         """
-        candidates = self._candidates(kinds, tags)
+        candidates = self._candidates(kinds, tags) - exclude
         (query_vector,) = self.embedder.embed([query])
 
         best: dict[str, float] = {}
@@ -208,6 +209,7 @@ class SpaceIndex:
         k: int,
         kinds: Sequence[MemoryKind] | None = None,
         tags: Sequence[str] | None = None,
+        exclude: frozenset[str] = frozenset(),
     ) -> tuple[Hit, ...]:
         """Keyword search over the lexical layer.
 
@@ -217,7 +219,7 @@ class SpaceIndex:
         Returns:
             Hits ranked best-first, deduplicated to one per entry.
         """
-        candidates = self._candidates(kinds, tags)
+        candidates = self._candidates(kinds, tags) - exclude
         query_tokens = set(tokenize(query))
         if not query_tokens:
             return ()
