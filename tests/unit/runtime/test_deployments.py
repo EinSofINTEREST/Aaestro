@@ -1051,6 +1051,42 @@ async def test_deploy_validates_off_the_event_loop_thread(workspace, docker, hea
     await manager.launcher.stop_all()
 
 
+async def test_deploy_validation_runs_even_when_the_default_executor_is_saturated(
+    workspace, docker, healthy, monkeypatch
+):
+    """기본 executor 의 worker 가 다 막혀도 선언 잠금 안의 검증은 배포 전용 스레드에서 돈다."""
+    import concurrent.futures
+    import threading
+
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+    validated = asyncio.Event()
+    original = Author.validate
+
+    def recording(self, *args, **kwargs):
+        report = original(self, *args, **kwargs)
+        loop.call_soon_threadsafe(validated.set)
+        release.set()  # 검증이 끝나야 기본 executor 를 푼다 — 뒤의 단계는 그것을 쓴다
+        return report
+
+    monkeypatch.setattr(Author, "validate", recording)
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+    loop.set_default_executor(pool)
+    blocker = loop.run_in_executor(pool, release.wait)  # 유일한 worker 를 쥔다
+    wired_workspace(workspace)
+    manager = wired_manager(workspace, docker)
+    deploying = asyncio.create_task(manager.deploy("wired"))
+    try:
+        # 상한은 실패 감지용이다 — 통과 경로는 기다리지 않는다
+        await asyncio.wait_for(validated.wait(), timeout=5)
+    finally:
+        release.set()
+        await blocker
+        await deploying
+        await manager.launcher.stop_all()
+        pool.shutdown(wait=True)
+
+
 async def test_decisionsets_root_is_mounted_read_only_when_it_exists(workspace, docker, healthy):
     """#992 — decisionset 선언 에이전트의 agentd 가 모듈을 찾으려면 루트가 실려야 한다."""
     wired_workspace(workspace)

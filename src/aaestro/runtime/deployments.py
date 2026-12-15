@@ -932,8 +932,12 @@ class DeploymentManager:
             overrides = dict(model_overrides or {})
             topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
             # 모듈 로드가 파일을 훑는다 — 취소돼도 끝까지 기다려 선언 잠금이 먼저 풀리지 않게 한다
-            report = await _settle(
-                self.author.validate, graphs=[topology], with_saved_graphs=False, deploying=True
+            report = await _settle_on(
+                held,
+                self.author.validate,
+                graphs=[topology],
+                with_saved_graphs=False,
+                deploying=True,
             )
             if not report.ok:
                 raise AaestroError(
