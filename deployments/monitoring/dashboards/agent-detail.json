@@ -11,6 +11,8 @@
      ]},
     {"title": "Tool calls by source", "type": "timeseries",
      "targets": [{"expr": "sum by (source, status) (rate(aaestro_tool_calls_total{agent=\"$agent\"}[5m]))"}]},
+    {"title": "Skill views by skill", "type": "timeseries",
+     "targets": [{"expr": "sum by (skill) (rate(aaestro_skill_views_total{agent=\"$agent\"}[5m]))"}]},
     {"title": "Model requests", "type": "timeseries",
      "targets": [{"expr": "sum by (model, status) (rate(aaestro_model_requests_total{agent=\"$agent\"}[5m]))"}]},
     {"title": "Tokens", "type": "timeseries",

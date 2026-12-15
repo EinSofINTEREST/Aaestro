@@ -122,6 +122,12 @@ class ExecutorTelemetry:
             if count:
                 tokens.labels(agent=self._agent, model=model, direction=direction).inc(count)
 
+    def skill_viewed(self, *, skill: str) -> None:
+        """``skill_view`` 호출 — 선언된 skill 이름이거나 ``unknown`` (호출자가 가른다, #1025)."""
+        self._metrics.counter("aaestro_skill_views_total").labels(
+            agent=self._agent, skill=skill
+        ).inc()
+
     def tool_called(self, *, tool: str, status: str, registered: bool = True) -> None:
         """tool 호출 — skillset/mcp 를 source 라벨로 구분한다.
 

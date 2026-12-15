@@ -24,6 +24,7 @@ from aaestro.core.markers import defang
 from aaestro.core.skill import SkillSpec
 from aaestro.core.tools import namespaced
 from aaestro.memory.tool import MEMORY_SEARCH_SPEC, MEMORY_SEARCH_TOOL
+from aaestro.modules.skill_view import SKILL_VIEW_SPEC, SKILL_VIEW_TOOL
 from aaestro.protocols.a2a.tool import ASK_PEER_SPEC, ASK_PEER_TOOL
 
 if TYPE_CHECKING:
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from aaestro.decision.client import DecisionClient
     from aaestro.decision.uses import DecisionUses
     from aaestro.modules.promptset import LoadedPromptset
+    from aaestro.modules.skillpack import LoadedSkillpack
     from aaestro.modules.skillset import LoadedSkillset
     from aaestro.observability.metrics import Metrics
 
@@ -73,6 +75,8 @@ class BootstrapResult:
 
     promptset: LoadedPromptset | None = None
     skillsets: tuple[LoadedSkillset, ...] = ()
+    skillpacks: tuple[LoadedSkillpack, ...] = ()
+    """모델에 노출하는 skillpack — 목록은 시스템 자리, 본문은 ``skill_view`` (#1025)."""
     tools: dict[str, SkillSpec] = field(default_factory=dict)
     """tool 이름 → 스키마. MCP tool 도 spec 이다 — 문자열을 담으면 provider 가
     to_tool_schema() 를 부르다 터진다."""
@@ -258,6 +262,7 @@ def build_tool_registry(
     with_memory: bool = False,
     with_peers: bool = False,
     with_artifacts: bool = False,
+    with_skills: bool = False,
     mcp_schemas: Mapping[str, Mapping[str, Any]] | None = None,
     mcp_descriptions: Mapping[str, str] | None = None,
     model_chain: ModelConfig | None = None,
@@ -277,6 +282,8 @@ def build_tool_registry(
             붙지 않았는데 노출하면 모델이 부를 수 없는 tool 을 본다.
         with_artifacts: Register the framework ``artifact_read`` tool — 전달 예산이 치환한
             원문을 읽는 창구. 광고는 태스크마다 executor 가 고른다 (#372).
+        with_skills: Register the framework ``skill_view`` tool — 노출할 skill 이 있을 때만.
+            이름은 이것과 무관하게 예약이다 (#1025).
         mcp_schemas: Namespaced tool name to its input schema — 이름만 담으면
             모델이 인자를 채울 수 없다.
         mcp_descriptions: Namespaced tool name to the server's own description —
@@ -378,6 +385,17 @@ def build_tool_registry(
                 tool=ARTIFACT_READ_TOOL,
             )
         registry[ARTIFACT_READ_TOOL] = ARTIFACT_READ_SPEC
+
+    # 늘 예약한다 — skillpack 을 나중에 붙일 때 같은 이름의 도구와 부딪히지 않게 미리 거절한다
+    if SKILL_VIEW_TOOL in registry:
+        raise _module_error(
+            ErrorCode.MOD_002,
+            f"tool name is reserved by the framework: {SKILL_VIEW_TOOL}",
+            agent,
+            tool=SKILL_VIEW_TOOL,
+        )
+    if with_skills:
+        registry[SKILL_VIEW_TOOL] = SKILL_VIEW_SPEC
 
     return registry
 
@@ -647,12 +665,14 @@ class Bootstrap:
         *,
         promptset_loader: Any,
         skillset_loader: Any,
+        skillpack_loader: Any = None,
         mcp_launcher: McpLauncher | None = None,
         mcp_timeout_s: float = MCP_STARTUP_TIMEOUT_S,
     ) -> None:
         self._manifest = manifest
         self._promptsets = promptset_loader
         self._skillsets = skillset_loader
+        self._skillpacks = skillpack_loader
         self._mcp = mcp_launcher
         self._mcp_timeout_s = mcp_timeout_s
 
@@ -677,6 +697,12 @@ class Bootstrap:
         # 2. promptset / skillset 로드 — 실패는 로더가 MOD_* 로 보고한다
         promptset = self._promptsets.load(self._manifest.spec.promptset.ref)
         skillsets = tuple(self._skillsets.load(ref.ref) for ref in self._manifest.spec.skillsets)
+        # 로더가 없으면 skillpack 을 노출하지 않는 실행기다 — 로드 실패 (MOD_003) 는 기동 실패다
+        skillpacks = (
+            tuple(self._skillpacks.load(ref.ref) for ref in self._manifest.spec.skillpacks)
+            if self._skillpacks is not None
+            else ()
+        )
 
         # 3. MCP 서버 기동
         mcp_servers, degraded = await self._start_mcp_servers(agent)
@@ -692,6 +718,7 @@ class Bootstrap:
             with_peers=self._manifest.spec.a2a.enabled,
             # 치환된 입력은 어느 에이전트에게나 올 수 있다 — 광고 여부는 태스크마다 정한다
             with_artifacts=True,
+            with_skills=any(pack.skills for pack in skillpacks),
             # 스키마를 흘리지 않으면 모델이 MCP tool 의 인자를 채울 수 없다
             mcp_schemas=self._mcp.schemas() if self._mcp is not None else None,
             mcp_descriptions=self._mcp.descriptions() if self._mcp is not None else None,
@@ -701,6 +728,7 @@ class Bootstrap:
         return BootstrapResult(
             promptset=promptset,
             skillsets=skillsets,
+            skillpacks=skillpacks,
             tools=tools,
             mcp_servers=mcp_servers,
             degraded=degraded,

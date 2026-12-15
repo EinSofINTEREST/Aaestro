@@ -297,19 +297,11 @@ async def build_executor(
     Raises:
         AaestroError: CONFIG/``CFG_001`` if the declared executor is unknown.
     """
-    if manifest.spec.skillpacks:
-        # 선언과 배포 검증까지만 있다 (#373) — skill 을 모델에 노출하는 것은 #374 다.
-        # 말없이 넘어가면 운영자는 선언한 skill 이 왜 쓰이지 않는지 알 길이 없다
-        log.warning(
-            "skillpacks declared but not loaded by this executor",
-            agent=manifest.name,
-            skillpacks=[item.ref for item in manifest.spec.skillpacks],
-        )
-
     # manifest 가 커스텀 실행기를 선언했으면 그것이 이 이미지의 실행기다.
     # truthiness 로 보면 `entrypoint: ""` 가 **미선언과 같아져** 조용히 표준
     # 실행기로 떨어진다 — 선언한 이상 해석 실패로 거부해야 한다
     if manifest.spec.entrypoint is not None:
+        _warn_skillpacks_unused(manifest)
         return await initialize_entrypoint(manifest, load_entrypoint(manifest), memory=memory)
 
     declared = os.environ.get(EXECUTOR_ENV, "").strip().lower()
@@ -317,6 +309,7 @@ async def build_executor(
     if declared == ECHO_EXECUTOR:
         from aaestro.agentd.echo import EchoExecutor
 
+        _warn_skillpacks_unused(manifest)
         return EchoExecutor()
 
     if declared:
@@ -349,6 +342,19 @@ async def build_executor(
         if mcp is not None:
             await mcp.shutdown()
         raise
+
+
+def _warn_skillpacks_unused(manifest: AgentManifest) -> None:
+    """skill 을 모델에 노출하는 것은 기본 실행기뿐이다 (#1025) — 커스텀 · echo 에서는 알린다.
+
+    말없이 넘어가면 운영자는 선언한 skill 이 왜 쓰이지 않는지 알 길이 없다.
+    """
+    if manifest.spec.skillpacks:
+        log.warning(
+            "skillpacks declared but not loaded by this executor",
+            agent=manifest.name,
+            skillpacks=[item.ref for item in manifest.spec.skillpacks],
+        )
 
 
 async def _standard_executor(
@@ -423,22 +429,36 @@ async def load_modules(
     from aaestro.agentd.executor import ModuleBinding
     from aaestro.agentd.render import RenderSandbox
     from aaestro.modules.promptset import PromptsetLoader
+    from aaestro.modules.skill_view import check_skill_bodies, skill_listing, skill_names
+    from aaestro.modules.skillpack import SkillpackLoader, reject_skill_name_conflicts
     from aaestro.modules.skillset import SkillsetLoader
 
     result = await Bootstrap(
         manifest,
         promptset_loader=PromptsetLoader(registry),
         skillset_loader=SkillsetLoader(registry, generation=generation),
+        skillpack_loader=SkillpackLoader(registry),
         # 리로드도 같은 클라이언트를 넘긴다 — 떠 있는 세션은 다시 띄우지 않고 그 도구를 보고한다
         mcp_launcher=mcp,
     ).run()
+    reject_skill_name_conflicts(result.skillpacks)
+    await asyncio.to_thread(check_skill_bodies, result.skillpacks)
     # 렌더는 자식 프로세스에서 — 템플릿 하나가 이벤트 루프와 데몬의 메모리를 쥐지 못하게 (#715)
     renderer = sandbox or RenderSandbox()
     # forkserver 기동은 첫 렌더 (system) 의 마감 밖에서 — 기동이 그 2초를 먹지 않게
     await renderer.warm()
     system = await _system(manifest, result, renderer)
+    # skill 목록은 시스템 자리 끝 — 바인딩에 고정돼 태스크마다 바이트가 같다 (캐시 prefix)
+    listing = skill_listing(result.skillpacks)
+    if listing:
+        system = f"{system}\n\n{listing}"
     tools = AgentToolRegistry(
-        agent=manifest.name, skillsets=result.skillsets, memory=memory, peers=peers, mcp=mcp
+        agent=manifest.name,
+        skillsets=result.skillsets,
+        skillpacks=result.skillpacks,
+        memory=memory,
+        peers=peers,
+        mcp=mcp,
     )
     return ModuleBinding(
         tools=tools,
@@ -449,6 +469,7 @@ async def load_modules(
         degraded=result.degraded,
         # decisionset 도 모듈이다 — 리로드가 질문 · 구간을 다시 읽는다 (02 Hot Reload)
         decision_uses=decision_uses(manifest, registry),
+        skills=skill_names(result.skillpacks),
     )
 
 
