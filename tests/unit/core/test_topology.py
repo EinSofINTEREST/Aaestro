@@ -1108,8 +1108,9 @@ def test_decision_node_approval_is_rejected():
         )
 
 
-def test_service_graph_approval_is_rejected():
+def test_service_graph_approval_is_accepted():
     raw = service_dict(nodes=[_approval_node(approval="before")])
 
-    with pytest.raises(ValidationError, match="service graph must not declare node 'approval'"):
-        GraphTopology.model_validate(raw)
+    topology = GraphTopology.model_validate(raw)
+
+    assert topology.spec.nodes[0].approval == "before"

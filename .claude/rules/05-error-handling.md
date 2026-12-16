@@ -239,7 +239,7 @@ MEM_004: 조회 · 검색 실패 / 인덱스 손상 — 저장소의 읽기 쿼�
 
 VAL_001: 필수 필드 누락
 VAL_002: 필드 형식 오류 / 노드 `approval` 선언 위반 (`after` 노드의 게이트 이름 `<id>.approval` 과 겹치는 노드 id, `approval_timeout_s` 가
-         양수 · 유한이 아니거나 `approval` 없이 선언, 서브그래프 · decision 노드 · service 그래프의 `approval`, 04 Node
+         양수 · 유한이 아니거나 `approval` 없이 선언, 서브그래프 · decision 노드의 `approval`, 04 Node
          Approval) / 승인 결정 본문 위반 (`by` 규칙 위반, `reason` 1000자 초과 · 제어 문자, 게이트 id 형식, edit 의
          `state_patch` 가 fork 와 같은 검증을 어김) / 렌더할 수 없는 태스크 입력 — 너무 깊은 중첩, 출력할 수 없는 수,
          결과가 상한을 넘을 연산 (`details.kind: operation`), 템플릿의 글이 반복문으로 부풀어 렌더

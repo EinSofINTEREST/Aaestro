@@ -377,6 +377,16 @@ class RunService:
                     self._pin(run_id, topology, {}, deployment_id)
                 self.results.pop(run_id, None)
                 answer = {"verdict": verdict, "patch": patch}
+                if topology.spec.mode is GraphMode.SERVICE:
+                    # service 는 대기한 iteration 을 잇고 루프로 돌아간다 — 슬롯은 핸들이 이어받는다
+                    await self.submitter.continue_service(
+                        topology,
+                        run_id,
+                        lease_until=until,
+                        command=Command(resume=answer),
+                        reservation=reservation,
+                    )
+                    return decision
                 self._drive(
                     run_id,
                     lambda: self.submitter.resume(
@@ -403,6 +413,13 @@ class RunService:
         Raises:
             AaestroError: ``NF_001`` if the run is unknown.
         """
+        if not self.store.request_drain(run_id):
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown run"
+            )
+        # 플래그를 **먼저** 쓴다 (이미 대기 중이어도) — 그 뒤의 park 는 플래그를 보고 스스로
+        # 닫히므로 (`RunStore.park`) 그 뒤에 읽은 대기 게이트만 닫으면 된다. 닫기가 지면 남이 그
+        # 게이트를 결정한 것이고, 이어간 구동의 다음 park 는 플래그를 보고 닫힌다 — 재시도는 없다
         record = self._known(run_id)
         if record.status == WAITING_HUMAN and record.gate is not None:
             lease = self.submitter.manager.lease
@@ -413,12 +430,6 @@ class RunService:
                 run_id, record.gate.gate_id, decision, owner=lease.owner, lease_until=0.0
             ):
                 self._decided(record, record.gate.node_id, record.gate.gate_id, decision)
-                return self._known(run_id)
-            # 그 사이 결정이 이겼다 — 이제 구동 중이면 아래의 요청 플래그로 멈춘다
-        if not self.store.request_drain(run_id):  # pragma: no cover - 방금 읽었다
-            raise AaestroError(
-                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown run"
-            )
         return self._known(run_id)
 
     def _decided(

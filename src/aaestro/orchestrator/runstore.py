@@ -199,6 +199,11 @@ class GateDecision:
         object.__setattr__(self, "patched_fields", tuple(self.patched_fields))
 
 
+def drained_at(gate: Gate) -> GateDecision:
+    """park 하는 순간 drain 요청이 있던 게이트의 닫기 — 대기 중 drain 과 같은 결정 (#1003)."""
+    return GateDecision(verdict="drained", decided_by="operator", decided_at=gate.requested_at)
+
+
 @dataclass(frozen=True)
 class DecisionEntry:
     """One line of a run's gate decision history."""
@@ -421,14 +426,21 @@ class RunStore(Protocol):
         """임대를 미룬다 — ``owner`` 가 아직 소유자일 때만. False 면 임대를 잃었다."""
         ...
 
-    def park(self, run_id: str, owner: str, gate: Gate) -> bool:
+    def park(self, run_id: str, owner: str, gate: Gate) -> str | None:
         """run 을 사람의 결정 대기로 둔다 — 원자적 조건부 갱신 (#1000).
 
         ``owner`` 가 소유자이고 run 이 진행 중 (running · draining) 일 때만 ``waiting_human`` 으로
-        바꾸고 임대를 놓으며 (만료 0) 게이트를 남긴다. 아니면 아무것도 바꾸지 않고 False.
-        게이트 id 는 run 안에서 한 번만 쓴다 — 결정 이력에 같은 id 가 있으면 False 다 (앞선 대기를
+        바꾸고 임대를 놓으며 (만료 0) 게이트를 남긴다. 아니면 아무것도 바꾸지 않고 None.
+        게이트 id 는 run 안에서 한 번만 쓴다 — 결정 이력에 같은 id 가 있으면 None 이다 (앞선 대기를
         겨냥한 늦은 결정이 다음 대기를 결정하지 못하게). 다음 조각의 호출자가 대기마다
         새 id 를 만든다.
+
+        기록에 drain 요청이 있으면 같은 연산 안에서 그 게이트를 ``drained`` 로 닫고 ``stopped`` 로
+        끝낸다 (#1003) — 대기 중 drain 과 같은 결과다. 요청은 플래그를 쓴 **뒤에** 상태를 읽으므로
+        (``RunService.drain``) 어느 순서로 겹쳐도 대기에 갇히지 않는다.
+
+        Returns:
+            바뀐 상태 (``waiting_human`` 또는 ``stopped``) — 바꾸지 못했으면 None.
         """
         ...
 
@@ -609,16 +621,16 @@ class InMemoryRunStore:
         if existing is not None and existing.lease_until == lease_until:
             self.renew(run_id, owner, 0.0)
 
-    def park(self, run_id: str, owner: str, gate: Gate) -> bool:
+    def park(self, run_id: str, owner: str, gate: Gate) -> str | None:
         """결정 대기로 둔다 — 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다.
 
         게이트 id 는 run 안에서 한 번만 쓴다 — 다음 조각의 호출자가 대기마다 새 id 를 만든다.
         """
         existing = self._records.get(run_id)
         if existing is None or existing.owner != owner or not existing.live:
-            return False
+            return None
         if any(e.gate.gate_id == gate.gate_id for e in self._decisions.get(run_id, ())):
-            return False
+            return None
         self._records[run_id] = RunRecord(
             **{
                 **existing.__dict__,
@@ -629,7 +641,10 @@ class InMemoryRunStore:
                 "updated_at": _now(),
             }
         )
-        return True
+        if existing.drain:
+            self.decide(run_id, gate.gate_id, drained_at(gate), owner=owner, lease_until=0.0)
+            return "stopped"
+        return WAITING_HUMAN
 
     def decide(
         self,
@@ -956,8 +971,9 @@ class SqliteRunStore:
         except sqlite3.Error as err:
             raise _storage_error("run lease could not be released", err, run_id=run_id) from err
 
-    def park(self, run_id: str, owner: str, gate: Gate) -> bool:
-        """결정 대기로 둔다 — 조건과 쓰기가 한 UPDATE 라 프로세스 사이에도 원자적.
+    def park(self, run_id: str, owner: str, gate: Gate) -> str | None:
+        """결정 대기로 둔다 — 대기와 (drain 요청이 있으면) 그 닫기가 한 트랜잭션이라 프로세스
+        사이에도 원자적.
 
         게이트 id 는 run 안에서 한 번만 쓴다 — 다음 조각의 호출자가 대기마다 새 id 를 만든다.
         """
@@ -965,30 +981,52 @@ class SqliteRunStore:
         marks = ", ".join("?" for _ in live)
         try:
             with self._lock:
-                cursor = self._conn.execute(
-                    f"""
-                UPDATE runs SET status = ?, lease_until = 0, pending_gate = ?, pending = ?,
-                                transitions = transitions + 1, updated_at = ?
-                WHERE run_id = ? AND owner = ? AND status IN ({marks})
-                    AND NOT EXISTS (
-                        SELECT 1 FROM run_decisions WHERE run_id = ? AND gate_id = ?
-                    )
-                """,  # noqa: S608 — 자리표시자 개수만 만든다, 값은 바인딩
-                    (
-                        WAITING_HUMAN,
-                        gate.gate_id,
-                        json.dumps(gate.pending()),
-                        _now(),
-                        run_id,
-                        owner,
-                        *live,
-                        run_id,
-                        gate.gate_id,
-                    ),
-                )
+                self._conn.execute("BEGIN IMMEDIATE")
+                try:
+                    status = self._park_locked(run_id, owner, gate, live, marks)
+                    self._conn.execute("COMMIT")
+                except BaseException:
+                    with contextlib.suppress(sqlite3.Error):
+                        self._conn.execute("ROLLBACK")
+                    raise
         except sqlite3.Error as err:
             raise _storage_error("run could not be parked", err, run_id=run_id) from err
-        return cursor.rowcount > 0
+        except (ValueError, TypeError, RecursionError) as err:
+            raise _storage_error("run gate could not be decoded", run_id=run_id) from err
+        return status
+
+    def _park_locked(
+        self, run_id: str, owner: str, gate: Gate, live: list[str], marks: str
+    ) -> str | None:
+        """`park` 의 본문 — 열린 트랜잭션 안에서 부른다."""
+        cursor = self._conn.execute(
+            f"""
+            UPDATE runs SET status = ?, lease_until = 0, pending_gate = ?, pending = ?,
+                            transitions = transitions + 1, updated_at = ?
+            WHERE run_id = ? AND owner = ? AND status IN ({marks})
+                AND NOT EXISTS (
+                    SELECT 1 FROM run_decisions WHERE run_id = ? AND gate_id = ?
+                )
+            """,  # noqa: S608 — 자리표시자 개수만 만든다, 값은 바인딩
+            (
+                WAITING_HUMAN,
+                gate.gate_id,
+                json.dumps(gate.pending()),
+                _now(),
+                run_id,
+                owner,
+                *live,
+                run_id,
+                gate.gate_id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            return None
+        row = self._conn.execute("SELECT drain FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        if not row["drain"]:
+            return WAITING_HUMAN
+        self._decide_locked(run_id, gate.gate_id, drained_at(gate), owner=owner, lease_until=0.0)
+        return "stopped"
 
     def decide(
         self,
@@ -1001,56 +1039,13 @@ class SqliteRunStore:
     ) -> bool:
         """결정을 내린다 — run 갱신과 이력 삽입이 한 트랜잭션이라 프로세스 사이에도 하나만
         이긴다."""
-        resumed = decision.verdict in RESUMING_VERDICTS
         try:
             with self._lock:
                 self._conn.execute("BEGIN IMMEDIATE")
                 try:
-                    row = self._conn.execute(
-                        "SELECT pending_gate, pending FROM runs WHERE run_id = ?", (run_id,)
-                    ).fetchone()
-                    cursor = self._conn.execute(
-                        """
-                    UPDATE runs SET status = ?, owner = ?, lease_until = ?,
-                                    pending_gate = '', pending = '{}',
-                                    transitions = transitions + 1, updated_at = ?
-                    WHERE run_id = ? AND status = ? AND pending_gate = ?
-                    """,
-                        (
-                            "running" if resumed else "stopped",
-                            # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 못 살리게
-                            owner,
-                            lease_until if resumed else 0.0,
-                            _now(),
-                            run_id,
-                            WAITING_HUMAN,
-                            gate_id,
-                        ),
+                    decided = self._decide_locked(
+                        run_id, gate_id, decision, owner=owner, lease_until=lease_until
                     )
-                    decided = cursor.rowcount > 0
-                    if decided:
-                        gate = _gate(row["pending_gate"], row["pending"])
-                        self._conn.execute(
-                            """
-                        INSERT INTO run_decisions (run_id, gate_id, node_id, gate, iteration,
-                                                   requested_at, verdict, decided_by, reason,
-                                                   patched_fields, decided_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                            (
-                                run_id,
-                                gate.gate_id,
-                                gate.node_id,
-                                gate.kind,
-                                gate.iteration,
-                                gate.requested_at,
-                                decision.verdict,
-                                decision.decided_by,
-                                decision.reason,
-                                json.dumps(list(decision.patched_fields)),
-                                decision.decided_at,
-                            ),
-                        )
                     self._conn.execute("COMMIT")
                 except BaseException:
                     with contextlib.suppress(sqlite3.Error):
@@ -1061,6 +1056,64 @@ class SqliteRunStore:
         except (ValueError, TypeError, RecursionError) as err:
             raise _storage_error("run gate could not be decoded", run_id=run_id) from err
         return decided
+
+    def _decide_locked(
+        self,
+        run_id: str,
+        gate_id: str,
+        decision: GateDecision,
+        *,
+        owner: str,
+        lease_until: float,
+    ) -> bool:
+        """`decide` 의 본문 — 열린 트랜잭션 안에서 부른다 (`park` 의 drain 닫기도 쓴다)."""
+        resumed = decision.verdict in RESUMING_VERDICTS
+        row = self._conn.execute(
+            "SELECT pending_gate, pending FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        cursor = self._conn.execute(
+            """
+            UPDATE runs SET status = ?, owner = ?, lease_until = ?,
+                            pending_gate = '', pending = '{}',
+                            transitions = transitions + 1, updated_at = ?
+            WHERE run_id = ? AND status = ? AND pending_gate = ?
+            """,
+            (
+                "running" if resumed else "stopped",
+                # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 못 살리게
+                owner,
+                lease_until if resumed else 0.0,
+                _now(),
+                run_id,
+                WAITING_HUMAN,
+                gate_id,
+            ),
+        )
+        if cursor.rowcount == 0:
+            return False
+        gate = _gate(row["pending_gate"], row["pending"])
+        self._conn.execute(
+            """
+            INSERT INTO run_decisions (run_id, gate_id, node_id, gate, iteration,
+                                       requested_at, verdict, decided_by, reason,
+                                       patched_fields, decided_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                run_id,
+                gate.gate_id,
+                gate.node_id,
+                gate.kind,
+                gate.iteration,
+                gate.requested_at,
+                decision.verdict,
+                decision.decided_by,
+                decision.reason,
+                json.dumps(list(decision.patched_fields)),
+                decision.decided_at,
+            ),
+        )
+        return True
 
     def decisions(self, run_id: str) -> tuple[DecisionEntry, ...]:
         """결정 이력 — 표 없는 옛 DB (읽기 전용) 는 빈 값."""

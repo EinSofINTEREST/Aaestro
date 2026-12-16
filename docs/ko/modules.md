@@ -775,8 +775,8 @@ nodes:
 ```
 
 - **스키마.** `approval` 은 `before` · `after` 를 받는다. `approval_timeout_s` 는
-  양수이고 유한한 수여야 하며 `approval` 이 있어야 한다. 서브그래프 노드 · decision 노드 · service 그래프의 `approval`
-  은 `VAL_002` 다. 아직 게이트를 만료시키는 것은 없다 — timeout 은 게이트의 `deadline` 에 적힐 뿐이다.
+  양수이고 유한한 수여야 하며 `approval` 이 있어야 한다. 서브그래프 노드 · decision 노드의 `approval`
+  은 `VAL_002` 다. service 그래프는 선언할 수 있다 (아래 **service 그래프**). 아직 게이트를 만료시키는 것은 없다 — timeout 은 게이트의 `deadline` 에 적힐 뿐이다.
 - **영속 checkpointer 가 필요하다.** 대기는 checkpoint 에서 이어 가므로 `approval` 노드가 있는 그래프는
   `orchestrator.checkpointer` 가 `memory` 면 `GRAPH_001` 이다 — 배포 검증에서, 그리고 run 제출 · 재개 · fork 에서 다시
   (run 저장소가 없을 때도). 로컬 `aaestro run` · `deploy` · `validate` 도 설정의 같은 값을 읽고, 설정 디렉토리가 없으면
@@ -792,6 +792,15 @@ nodes:
   병합 뒤 state 를 읽는다). `edit` 은 patch 를 보류된 출력 위에 얹는다 (patch 검증도 그 state 로 한다). `reject` 는 run 을
   멈춘다 — 보류된 출력은 state 에 병합되지 않고, run 을 재개하면 같은 게이트를 다시 묻는다. 에이전트를 다시 부르지 않는다 — 결정은 게이트 노드만 돌린다. 노드의 통과 수 · task id · 시간 측정 ·
   재진입 압축은 에이전트 노드에 그대로다.
+- **service 그래프.** 게이트는 iteration 안에서 멈춘다. 기다리는 동안 회차 · 실패 연속 · idle backoff ·
+  `aaestro_service_iterations_total` 은 움직이지 않고, run 은 슬롯을 쥐지 않아 `aaestro_runs_active` 에 세지 않으므로
+  `ServiceRunStalled` 가 울리지 않는다. `approve` · `edit` 는 같은 iteration 을 게이트 노드부터 마치고 다음 iteration 으로
+  간다 — 실패 연속은 이어진다. `reject` 는 run 을 멈춘다 (`stopped`). 기다리는 중의 drain 은 게이트를 `drained` 로 닫고
+  run 을 멈춘다. 게이트에 닿기 전에 들어온 drain 도 (어느 control plane 의 것이든) 같다 — 대기로 들어가는 순간 요청을 보고
+  같은 단계에서 게이트를 닫는다. drain 은 요청을 먼저 남기므로 다른 control plane 의 결정과 겹쳐 run 이 다음 게이트에서
+  다시 멈춰도 그 게이트가 닫힌다. 결정이 기록된 뒤에 들어온 drain 은 승인된 iteration 을 취소하지 않는다 — 그 iteration 은 끝까지 돌고 drain 은 다음 iteration 경계에서 따른다. 대기를 기록하지 못하면 (run 저장소 오류) run 은 `failed` 가 되지 않는다 — 기록은 임대를 놓은 `running` 으로 남고, 재개하면 같은 게이트를 다시 묻는다. 결정이 기록된 뒤 iteration 이 다시 시작하기 전에 끊긴 run 을 재개하면 다음 iteration 으로
+  넘어가지 않고 같은 iteration 의 같은 게이트를 다시 묻는다 (`edit` patch 는 다시 낸다) — 실패 연속은 이어진다. 게이트의 `iteration` 은 노드
+  통과 수이지 service 회차가 아니다.
 - `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
 
 ## 에이전트 — 모델 회복력

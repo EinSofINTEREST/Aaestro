@@ -211,7 +211,9 @@
      > `approval: after` 도 구현됐다 (#1002) — 에이전트 노드 뒤의 게이트 노드 (`builder.py` `_held_until_approved`) 가
      > 노드 출력을 예약 채널 `_approval_pending` 에 보류한 채 멈추고, approve · edit 면 병합해 노드의 out-edge 로 간다
      > (에이전트를 다시 부르지 않는다). 04 Node Approval.
-     > 남은 것: service 그래프 (#1003), 만료 처리 (#1004 — `approval_timeout_s` 는
+     > service 그래프의 게이트도 구현됐다 (#1003) — 기다리는 iteration 은 실패 연속 · idle · iteration 메트릭을
+     > 움직이지 않고, approve · edit 는 그 iteration 을 마친 뒤 다음 iteration 으로, reject 는 `stopped` 다 (04 Node Approval 7).
+     > 남은 것: 만료 처리 (#1004 — `approval_timeout_s` 는
      > `Gate.deadline` 에 기록만 한다), UI (#1005)
    - 누적하는 리스트 state 는 그래프의 `state.compaction` 선언으로 **iteration 사이에서만**
      압축한다 — 끝난 iteration 의 state 를 압축한 것이 다음 iteration 의 입력이고, 끝난

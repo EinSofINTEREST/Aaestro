@@ -83,6 +83,26 @@ def test_a_parked_run_waits_without_a_lease_and_keeps_the_gate(store):
     assert not record.live and record.unfinished
 
 
+def test_a_park_after_a_drain_request_closes_the_gate_as_drained(store):
+    running(store)
+    assert store.request_drain("run-1")
+
+    assert store.park("run-1", OWNER, gate()) == "stopped"
+
+    record = store.get("run-1")
+    assert record.status == "stopped" and record.gate is None and record.lease_until == 0.0
+    [entry] = store.decisions("run-1")
+    assert (entry.gate.gate_id, entry.gate.node_id) == ("g1", "writer")
+    assert (entry.decision.verdict, entry.decision.decided_by) == ("drained", "operator")
+
+
+def test_a_park_without_a_drain_request_waits(store):
+    running(store)
+
+    assert store.park("run-1", OWNER, gate()) == "waiting_human"
+    assert store.decisions("run-1") == ()
+
+
 def test_a_draining_run_can_be_parked(store):
     store.create(RunRecord(run_id="d", graph="g", mode="mission", status="draining", owner=OWNER))
 
