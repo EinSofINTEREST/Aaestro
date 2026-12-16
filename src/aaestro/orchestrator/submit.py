@@ -394,7 +394,7 @@ class RunSubmitter:
             )
         except BaseException as err:
             # 가져온 임대를 쥔 채 실패하면 다음 재개가 임대 기간 내내 409 다
-            self._let_go(topology, held)
+            self._let_go(topology, held.run_id, held.lease_until)
             refused = isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006
             if held.lease_lost and isinstance(err, Exception) and not refused:
                 # 임대를 잃은 뒤의 실패는 이 시도의 것이 아니다 — 상태 충돌로 올려야 드라이버가
@@ -658,15 +658,15 @@ class RunSubmitter:
         finally:
             await stop_holder(holder, handle)
 
-    def _let_go(self, topology: GraphTopology, handle: RunHandle) -> None:
+    def _let_go(self, topology: GraphTopology, run_id: str, lease_until: float) -> None:
         """가져온 임대를 놓는다 — 놓지 못해도 실패의 원인을 가리지 않는다 (만료로 풀린다)."""
         try:
-            self.manager.let_go(handle.run_id, handle.lease_until)
+            self.manager.let_go(run_id, lease_until)
         except AaestroError as err:
             log.warning(
                 "claimed run lease not released",
                 graph=topology.metadata.name,
-                run_id=handle.run_id,
+                run_id=run_id,
                 error_code=err.code,
             )
 
@@ -843,7 +843,12 @@ class RunSubmitter:
         Raises:
             AaestroError: GRAPH/``GRAPH_006`` if the record is gone or the lease was lost meanwhile.
         """
-        previous = self.manager.recorded(run_id)
+        try:
+            previous = self.manager.recorded(run_id)
+        except BaseException:
+            # decide 가 넘긴 임대다 — 쥔 채 남으면 구동기 없는 run 이 임대 만료까지 재개되지 않는다
+            self._let_go(topology, run_id, lease_until)
+            raise
         if previous is None:
             raise run_refused(run_id, topology.metadata.name)
         previous.lease_until = lease_until
@@ -868,7 +873,7 @@ class RunSubmitter:
                 reservation=reservation,
             )
         except BaseException:
-            self._let_go(topology, previous)
+            self._let_go(topology, previous.run_id, previous.lease_until)
             raise
 
     async def resume_service(
@@ -953,7 +958,7 @@ class RunSubmitter:
                 )
             except BaseException:
                 # 가져온 임대를 쥔 채 실패하면 다음 재개가 임대 기간 내내 409 다
-                self._let_go(topology, previous)
+                self._let_go(topology, previous.run_id, previous.lease_until)
                 raise
         else:
             resumed = await self._continue(

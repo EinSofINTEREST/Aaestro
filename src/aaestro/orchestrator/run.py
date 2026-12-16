@@ -1031,10 +1031,14 @@ class ServiceRunner:
                 details={"graph": handle.graph},
             )
         gate = approval_gate(self._topology, self.parked_on, self._lease.clock())
-        if handle.drain_requested:
-            # 이 프로세스에서만 든 drain (`drain_service`) 도 park 가 보게 기록에 올린다
-            self._store.request_drain(handle.run_id)
-        parked = self._store.park(handle.run_id, self._lease.owner, gate)
+        try:
+            if handle.drain_requested:
+                # 이 프로세스에서만 든 drain (`drain_service`) 도 park 가 보게 기록에 올린다
+                self._store.request_drain(handle.run_id)
+            parked = self._store.park(handle.run_id, self._lease.owner, gate)
+        except AaestroError as err:
+            self._let_go_unparked(handle, err)
+            return
         if parked is None:
             # 기록이 이제 남의 것이다 — 결정 대기로 두지 못한다
             _mark_lost(handle)
@@ -1066,6 +1070,34 @@ class ServiceRunner:
             node_id=gate.node_id,
             gate_id=gate.gate_id,
         )
+
+    def _let_go_unparked(self, handle: RunHandle, err: AaestroError) -> None:
+        """대기를 기록하지 못한 run — 기록을 ``running`` 으로 두고 임대만 놓는다.
+
+        ``failed`` 로 끝내면 decide · 재개 어느 쪽도 그 게이트에 닿지 못한다. 임대를 놓은
+        ``running`` 기록은 재개가 가져가 게이트에서 멈춘 회차를 이어 같은 게이트를 다시 묻는다.
+        """
+        log.error(
+            "approval gate not recorded, run left for resume",
+            graph=handle.graph,
+            run_id=handle.run_id,
+            iteration=handle.iteration,
+            error_code=err.code,
+            exc_info=err,
+        )
+        assert self._store is not None and self._lease is not None  # noqa: S101 — `_park` 가 확인했다
+        try:
+            self._store.release(handle.run_id, self._lease.owner, handle.lease_until)
+        except AaestroError as release_err:
+            # 놓지 못해도 임대가 만료되면 같은 길로 되살아난다
+            log.warning(
+                "unparked run lease not released",
+                graph=handle.graph,
+                run_id=handle.run_id,
+                error_code=release_err.code,
+            )
+        # 이 프로세스는 더 쥐지 않는다 — 반납이 기록을 끝난 상태로 덮지 않고, 재개가 기록을 읽는다
+        handle.lease_lost = True
 
     async def _loop(
         self,

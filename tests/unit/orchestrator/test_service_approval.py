@@ -331,6 +331,97 @@ async def test_a_resume_at_the_gate_keeps_the_failure_streak(tmp_path, monkeypat
     assert runs.submitter.manager.get(run_id).failure_streak == 1
 
 
+def store_outage() -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="store unavailable"
+    )
+
+
+def fails_once(target: Any, name: str, monkeypatch: Any) -> None:
+    """``target.name`` 의 첫 호출만 저장소 장애로 던진다."""
+    original = getattr(target, name)
+
+    def broken(*args: Any, **kwargs: Any) -> Any:
+        monkeypatch.setattr(target, name, original)
+        raise store_outage()
+
+    monkeypatch.setattr(target, name, broken)
+
+
+async def resumed_at_the_same_gate(runs: RunService, runtime: FeedRuntime, run_id: str) -> None:
+    record = runs.store.get(run_id)
+    # failed 가 아니다 — running 인 채 임대를 놓아 재개가 곧바로 가져간다
+    assert record.status == "running" and record.gate is None
+
+    await runs.resume(run_id)
+    await settle(runs)
+
+    record = runs.store.get(run_id)
+    assert record.status == WAITING_HUMAN and record.iteration == 0
+    assert record.gate is not None and record.gate.node_id == "notifier"
+    assert runtime.calls == ["watcher"]
+
+    await approve(runs, run_id)
+
+    # 승인으로 회차 0 이 끝나고 회차 1 이 다시 멈춘다
+    assert runtime.calls == ["watcher", "notifier", "watcher"]
+    record = runs.store.get(run_id)
+    assert record.status == WAITING_HUMAN and record.iteration == 1
+
+
+async def test_a_park_that_hits_a_store_outage_leaves_the_run_resumable(tmp_path, monkeypatch):
+    registry = metrics()
+    runtime = FeedRuntime()
+    runs = process(str(tmp_path / "runs.db"), runtime, registry)
+    fails_once(runs.submitter.manager.store, "park", monkeypatch)
+
+    handle = await runs.submitter.start_service(gated_service(), {"feeds": ["f"]}, run_id="svc-1")
+    await settle(runs)
+
+    assert sample(registry, "aaestro_runs_active", graph=GRAPH, mode="service") == 0.0
+    await resumed_at_the_same_gate(runs, runtime, handle.run_id)
+
+
+async def test_a_drain_record_that_hits_a_store_outage_leaves_the_run_resumable(
+    tmp_path, monkeypatch
+):
+    runtime = FeedRuntime()
+    runs = process(str(tmp_path / "runs.db"), runtime, metrics())
+    fails_once(runs.submitter.manager.store, "request_drain", monkeypatch)
+    invoke = runtime.invoke
+
+    async def drained_locally(node: Any, task: Any) -> TaskResult:
+        if not runtime.calls:
+            # 이 프로세스에서만 든 drain — park 전에 기록에 올리다 저장소 장애를 만난다
+            runs.submitter.manager.get("svc-1").request_drain()
+        return await invoke(node, task)
+
+    runtime.invoke = drained_locally  # type: ignore[method-assign]
+    handle = await runs.submitter.start_service(gated_service(), {"feeds": ["f"]}, run_id="svc-1")
+    await settle(runs)
+    runtime.invoke = invoke  # type: ignore[method-assign]
+
+    await resumed_at_the_same_gate(runs, runtime, handle.run_id)
+
+
+async def test_a_continuation_that_cannot_read_the_record_lets_go_of_the_lease(
+    tmp_path, monkeypatch
+):
+    runtime = FeedRuntime()
+    runs, run_id = await parked(tmp_path, runtime, metrics())
+    fails_once(runs.submitter.manager, "recorded", monkeypatch)
+
+    with pytest.raises(AaestroError):
+        await runs.decide(run_id, runs.store.get(run_id).gate.gate_id, "approve", by="alice")
+
+    # decide 가 넘긴 임대가 놓였다 — 곧바로 재개가 가져가 같은 게이트를 다시 묻는다
+    await runs.resume(run_id)
+    await settle(runs)
+    record = runs.store.get(run_id)
+    assert record.status == WAITING_HUMAN and record.iteration == 0
+    assert record.gate is not None and record.gate.node_id == "notifier"
+
+
 # --- park 와 drain 이 겹친 경우 ------------------------------------------------------------
 
 
