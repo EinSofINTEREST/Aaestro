@@ -348,7 +348,7 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
 5. 판정 캐시·변경 알림·레지스트리 장애 시 동작은 01 Access Control 을 따른다 — 캐시에 없는
    판정은 `MEM_001` 로 거부, 이미 허용된 캐시는 유지
 6. 모든 접근 감사 로그: `agent`, `group`, `memory_space`, `op`, `status`, `decision_source` —
-   거부 (`denied`) 와 실패 (`failed` — 저장소 장애, 검증 거절) 도 한 줄씩 남는다 (검색 · 회상 포함). 검색 · 회상이 본 별칭이 하나도 없이 실패하면 (space 가 없는 토큰) `memory_space` 를 고정값 `undeclared` 로 한 줄 남기고 메트릭도 `undeclared` · `failed` 로 한 번 센다 (#1043). `decision_source` 는
+   거부 (`denied`) 와 실패 (`failed` — 저장소 장애, 검증 거절) 도 한 줄씩 남는다 (검색 · 회상 포함). 검색 · 회상이 본 별칭이 하나도 없이 실패하면 (space 가 없는 토큰) `memory_space` 를 고정값 `undeclared` 로 한 줄 남기고 메트릭도 `undeclared` · `failed` 로 한 번 센다 (#1043). 인덱스에 닿기 전의 검증 거절 (HTTP 본문 · in-process 의 알 수 없는 인자 · 잘못된 `filters`) 은 예외다 — 감사 줄의 `memory_space` 가 빈 문자열이고 메트릭만 `undeclared` 다 (통일은 #1047). `decision_source` 는
    그 접근을 허용 · 거부한 레지스트리 판정의 출처이고, space 판정을 묻지 않은 거부 (미선언 별칭) 는
    신원 확인의 출처다. 레지스트리가 없는 토큰 모드는 `token`
 7. **신원 확인이 본문 파싱보다 먼저다**: 토큰이 없거나 통하지 않으면 본문이 어떻든 같은 `MEM_001` (401) 이다 —
