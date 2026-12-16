@@ -1478,7 +1478,12 @@ class DeploymentManager:
                 # 기다리는 사이 해체 · 되감기가 기록을 바꿨다 — 사이드카를 다시 세우지 않는다 (#995)
                 await self._undo_reattach(record, adopted=(), sidecars=False)
                 continue
-            unready = await self._resume_sidecars(restart_args)
+            # 기록된 이름만 — 배포 뒤 그래프에 더해진 에이전트는 이 배포가 띄우지 않았고 해체도
+            # 치우지 않는다. 그 사이드카를 세우거나 예약하면 영영 남는다 (#1041 리뷰)
+            declared = _agents_declared(record)
+            unready = await self._resume_sidecars(
+                {name: args for name, args in restart_args.items() if name in declared}
+            )
             if unready:
                 await self._reattach_lost(
                     record,
@@ -1899,7 +1904,23 @@ class DeploymentManager:
 
         Docker 의 재시작 상한을 넘겨 멈춘 사이드카도 여기서 다시 선다. 세울 수 없으면 그 에이전트
         이름을 돌려준다 — 배포는 lost 로 드러난다.
+
+        세우는 await 동안 다른 배포의 기동이 그 몫을 세도록 먼저 선언 기준으로 예약하고, 떠 있는
+        사이드카의 실제 한도를 읽어 큰 쪽으로 넓힌다 — quota 로 거절하지 않는다 (#1041).
+        넘겨받으면 `adopt` 가 실제 몫 (`sidecars_held`) 으로 바꾸고, 넘겨받지 못하면 해체가
+        사이드카를 지울 때까지 예약이 남는다 (`release_sidecars`).
         """
+        for args in restart_args.values():
+            self.launcher.reserve_sidecars(args["manifest"], deployment=args["deployment"])
+        for args in restart_args.values():
+            # 떠 있는 사이드카는 만들 때의 한도를 쥔다 (#649) — 읽지 못하면 선언 예약을 둔다
+            held = await self.launcher.read_sidecars_held(
+                args["deployment"], args["manifest"].name, args["manifest"], missing_ok=True
+            )
+            if held is not None:
+                self.launcher.reserve_sidecars(
+                    args["manifest"], deployment=args["deployment"], held=held
+                )
         unready = []
         for name, args in restart_args.items():
             try:

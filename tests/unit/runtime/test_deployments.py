@@ -666,6 +666,205 @@ async def test_a_launch_that_fits_exactly_is_not_refused_by_its_own_reservation(
     await manager.launcher.stop_all()
 
 
+async def reattach_while_sidecars_restart(
+    workspace: Path,
+    docker: FakeDockerClient,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    remove_agent: bool = False,
+) -> tuple[DeploymentManager, DeploymentRecord, asyncio.Task, asyncio.Event]:
+    """alpha (0.5 + 사이드카 1.0) 를 띄운 뒤 사이드카가 사라진 채 재부착하다 멈춘 manager (#1041).
+
+    멈춘 사이 선언은 줄여 둔다 (사이드카 0.1, beta 1.25) — 배포 검증 (0.6 + 1.25) 은 통과하고
+    기동 시점의 quota 검사만 남는다. ``remove_agent`` 면 alpha 컨테이너도 지워 재부착이 LOST 로
+    끝난다. (manager, 배포, 재부착 태스크, 풀어 줌) 을 돌려준다.
+    """
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")
+    store = InMemoryDeploymentStore()
+    record = await sidecar_manager(workspace, docker, store).deploy("first")
+    docker.remove(docker.find(sidecar_name(record)))
+    if remove_agent:
+        docker.remove(docker.find(created_name(docker, "alpha")))
+    held, release = hold_sidecars(monkeypatch)
+    second = sidecar_manager(workspace, docker, store)
+    reattaching = asyncio.create_task(second.reattach())
+    await held.wait()
+    with_sized_sidecar(workspace, "0.1")
+    sized(workspace, "beta", "1.25")
+    return second, record, reattaching, release
+
+
+async def test_a_launch_during_reattach_counts_the_sidecars_being_restored(
+    workspace, docker, healthy, monkeypatch
+):
+    """재부착이 사이드카를 다시 세우는 동안의 기동도 그 몫을 센다 (#1041).
+
+    사이드카 1.0 + beta 1.25 = 2.25 > 2.0 — 세지 않으면 beta 만 세어 통과한다.
+    """
+    second, _, reattaching, release = await reattach_while_sidecars_restart(
+        workspace, docker, monkeypatch
+    )
+    try:
+        with pytest.raises(AaestroError) as excinfo:
+            await second.deploy("second")
+        assert excinfo.value.code == ErrorCode.RT_006
+    finally:
+        release.set()
+        touched = await reattaching
+    assert [r.status for r in touched] == [DeploymentStatus.READY]
+    await second.launcher.stop_all()
+
+
+async def test_a_finished_reattach_counts_the_sidecars_once(
+    workspace, docker, healthy, monkeypatch
+):
+    """넘겨받은 뒤에는 예약이 풀리고 실제 몫 하나만 남는다 — 딱 맞는 quota 는 통과한다 (#1041).
+
+    alpha 0.5 + 사이드카 1.0 + beta 0.5 = 2.0 = quota.
+    """
+    second, record, reattaching, release = await reattach_while_sidecars_restart(
+        workspace, docker, monkeypatch
+    )
+    release.set()
+    await reattaching
+    key = (record.deployment_id, "alpha")
+    assert key not in second.launcher.sidecars_reserved, "넘겨받은 뒤에도 예약이 남았다"
+    assert second.launcher.sidecars_held[key].cpu_cores == 1.0
+    sized(workspace, "beta", "0.5")
+
+    await second.deploy("second")
+    await second.launcher.stop_all()
+
+
+async def test_a_reattach_is_not_refused_by_the_quota(workspace, docker, healthy, monkeypatch):
+    """재부착은 quota 로 거절하지 않는다 — 한도가 줄어도 떠 있던 배포는 그대로 붙는다 (#1041)."""
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
+    store = InMemoryDeploymentStore()
+    record = await sidecar_manager(workspace, docker, store).deploy("first")
+    docker.remove(docker.find(sidecar_name(record)))
+    global_group = yaml.safe_load((workspace / "groups" / "global.yaml").read_text("utf-8"))
+    global_group["spec"]["quotas"] = {"cpu": "1.0"}  # alpha 0.5 + 사이드카 1.0 = 1.5 > 1.0
+    write(workspace / "groups" / "global.yaml", global_group)
+
+    second = sidecar_manager(workspace, docker, store)
+    touched = await second.reattach()
+
+    assert [r.status for r in touched] == [DeploymentStatus.READY]
+    await second.launcher.stop_all()
+
+
+async def test_a_lost_reattach_counts_its_restored_sidecars_until_teardown(
+    workspace, docker, healthy, monkeypatch
+):
+    """다시 세운 뒤 레플리카가 없어 LOST 면 해체가 사이드카를 지울 때까지 그 몫을 센다 (#1041)."""
+    second, record, reattaching, release = await reattach_while_sidecars_restart(
+        workspace, docker, monkeypatch, remove_agent=True
+    )
+    release.set()
+    touched = await reattaching
+    assert [r.status for r in touched] == [DeploymentStatus.LOST]
+    assert docker.find(sidecar_name(record)) is not None, "다시 세운 사이드카가 없다"
+
+    with pytest.raises(AaestroError) as excinfo:
+        await second.deploy("second")
+    assert excinfo.value.code == ErrorCode.RT_006
+
+    await second.teardown(record.deployment_id)
+    await second.deploy("second")  # 해체가 사이드카를 지운 뒤에는 예약이 풀렸다
+    await second.launcher.stop_all()
+
+
+async def test_a_canceled_reattach_keeps_the_reservation_until_teardown(
+    workspace, docker, healthy, monkeypatch
+):
+    """사이드카를 세우다 취소된 재부착의 예약은 해체가 사이드카를 치우면 풀린다 — 누수 없음 (#1041).
+
+    취소된 사이드카 기동은 컨테이너를 남겼을 수 있어 그때까지는 센다.
+    """
+    second, record, reattaching, _ = await reattach_while_sidecars_restart(
+        workspace, docker, monkeypatch
+    )
+    reattaching.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reattaching
+    with pytest.raises(AaestroError) as excinfo:
+        await second.deploy("second")
+    assert excinfo.value.code == ErrorCode.RT_006
+
+    await second.teardown(record.deployment_id)
+    assert not [k for k in second.launcher.sidecars_reserved if k[0] == record.deployment_id]
+    await second.deploy("second")
+    await second.launcher.stop_all()
+
+
+async def test_a_reattach_reserves_the_limits_a_reused_sidecar_was_started_with(
+    workspace, docker, healthy, monkeypatch
+):
+    """다시 세우는 동안에도 떠 있는 사이드카는 만들 때의 한도로 센다 (#1041 리뷰).
+
+    search 는 1.0 으로 떠 있고 선언만 0.1 로 줄었다, fetch 는 사라져 다시 선다. 선언으로 세면
+    0.2 + beta 1.25 = 1.45 라 통과, 실제 1.0 + 0.1 + 1.25 = 2.35 > 2.0 은 RT_006.
+    """
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0", ("fetch", "0.1", "64Mi"))
+    sized(workspace, "beta", "0.25")
+    store = InMemoryDeploymentStore()
+    record = await sidecar_manager(workspace, docker, store).deploy("first")
+    docker.remove(
+        docker.find(hashed_name(NameKind.SIDECAR, record.deployment_id, "alpha", "fetch"))
+    )
+    with_sized_sidecar(workspace, "0.1", ("fetch", "0.1", "64Mi"))
+    held, release = hold_sidecars(monkeypatch)
+    second = sidecar_manager(workspace, docker, store)
+    with structlog.testing.capture_logs() as logs:
+        reattaching = asyncio.create_task(second.reattach())
+        await held.wait()
+    sized(workspace, "beta", "1.25")
+    try:
+        with pytest.raises(AaestroError) as excinfo:
+            await second.deploy("second")
+        assert excinfo.value.code == ErrorCode.RT_006
+    finally:
+        release.set()
+        touched = await reattaching
+    assert [r.status for r in touched] == [DeploymentStatus.READY]
+    # 사라진 fetch 는 다시 세울 대상이지 확인 실패가 아니다
+    assert not [e for e in logs if e["log_level"] == "error"], logs
+    await second.launcher.stop_all()
+
+
+async def test_a_reattach_does_not_reserve_sidecars_of_an_agent_added_after_deploy(
+    workspace, docker, healthy
+):
+    """배포 뒤 그래프에 더해진 에이전트의 사이드카는 재부착이 예약하지 않는다 (#1041 리뷰).
+
+    해체는 기록된 이름만 치운다 — 예약이 남으면 해체 뒤에도 1.0 + beta 1.4 = 2.4 > 2.0 이다.
+    """
+    quota_workspace(workspace)
+    sized(workspace, "beta", "0.25")
+    write(workspace / "graphs" / "first.yaml", graph_doc("first", ["beta"]))
+    store = InMemoryDeploymentStore()
+    record = await sidecar_manager(workspace, docker, store).deploy("first")
+    write(workspace / "graphs" / "first.yaml", graph_doc("first", ["beta", "alpha"]))
+    with_sized_sidecar(workspace, "1.0")
+    second = sidecar_manager(workspace, docker, store)
+    await second.reattach()
+    assert (
+        docker.find(hashed_name(NameKind.SIDECAR, record.deployment_id, "alpha", "search")) is None
+    )
+
+    await second.teardown(record.deployment_id)
+    assert not [k for k in second.launcher.sidecars_reserved if k[0] == record.deployment_id]
+    with_sized_sidecar(workspace, "0.1")  # 배포 검증 (0.6 + 1.4) 은 통과시킨다
+    sized(workspace, "beta", "1.4")
+    await second.deploy("second")
+    await second.launcher.stop_all()
+
+
 async def test_a_sidecar_lookup_failure_loses_only_its_deployment(workspace, docker, healthy):
     """사이드카를 찾다 날 SDK 예외가 나도 그 배포만 lost — 뒤의 배포는 재부착된다 (#649 리뷰)."""
     with_sidecar(workspace)

@@ -1227,9 +1227,7 @@ class AgentLauncher:
         held = await self._held_by(container_id, agent, image, deployment)
         manifest = (restart_args or {}).get("manifest")
         sidecars = (
-            None
-            if manifest is None
-            else await self._read_sidecars_held(deployment, agent, manifest)
+            None if manifest is None else await self.read_sidecars_held(deployment, agent, manifest)
         )
         if held is None or (manifest is not None and sidecars is None):
             return False
@@ -1263,6 +1261,8 @@ class AgentLauncher:
         self.launched[deployment, agent, replica] = launched
         if sidecars is not None:
             self.sidecars_held[deployment, agent] = sidecars
+            # 재부착이 사이드카를 세우는 동안 잡은 선언 몫 (#1041) — 실제 몫이 이어받는다
+            self.sidecars_reserved.pop((deployment, agent), None)
         # 이미 Ready 였던 기록만 붙인다 — control plane 재시작이 떠 있던 에이전트에게 기동 유예를
         # 다시 주면, 그 사이의 고장이 임계만큼 늦게 드러난다 (#297 리뷰)
         self._watch(launched, ready_once=True)
@@ -1277,7 +1277,7 @@ class AgentLauncher:
         return True
 
     async def _held_by(
-        self, container_id: str, agent: str, image: str, deployment: str
+        self, container_id: str, agent: str, image: str, deployment: str, *, report: bool = True
     ) -> tuple[float, int] | None:
         """컨테이너에 걸린 (CPU 코어, 메모리 바이트) 한도 — 읽지 못했거나 한도가 없으면 None.
 
@@ -1286,6 +1286,8 @@ class AgentLauncher:
         try:
             found = await asyncio.to_thread(self.engine.client.hardening_of, container_id)
         except Exception as err:  # noqa: BLE001 — 확인하지 못한 한도는 붙이지 않는 쪽으로 닫는다
+            if not report:
+                return None
             log.error(
                 "container limits not confirmed",
                 deployment_id=deployment,
@@ -1297,6 +1299,8 @@ class AgentLauncher:
             return None
         limits = limits_of(found)
         if limits is None:
+            if not report:
+                return None
             log.error(
                 "container has no resource limits",
                 deployment_id=deployment,
@@ -1307,13 +1311,16 @@ class AgentLauncher:
             return None
         return limits[0] / NANO_CPUS_PER_CORE, limits[1]
 
-    async def _read_sidecars_held(
-        self, deployment: str, agent: str, manifest: AgentManifest
+    async def read_sidecars_held(
+        self, deployment: str, agent: str, manifest: AgentManifest, *, missing_ok: bool = False
     ) -> ResourceTotals | None:
         """재부착한 사이드카 몫 — 서버마다 max(지금 선언, 실제 한도) 의 합. 확인하지 못하면 None.
 
         재사용한 사이드카는 줄어든 선언이 아니라 만들 때의 한도를 쥔다 (#649).
+        ``missing_ok`` 는 사이드카를 다시 세우기 전의 예약용이다 (#1041) — 없는 서버는 선언으로
+        세고, 확인하지 못한 것은 ERROR 없이 None 이다 (넘겨받는 `adopt` 가 같은 실패를 남긴다).
         """
+        report = not missing_ok
         total = ResourceTotals()
         for server in manifest.spec.mcp.servers:
             if server.sidecar is None:
@@ -1330,12 +1337,17 @@ class AgentLauncher:
             except Exception:  # noqa: BLE001 — 찾지 못한 사이드카는 아래에서 붙이지 않는 쪽으로 닫는다
                 container_id = None
             image = server.sidecar.image
-            held = (
-                None
-                if container_id is None
-                else await self._held_by(container_id, agent, image, deployment)
-            )
+            if container_id is None and missing_ok:
+                held: tuple[float, int] | None = (declared.cpu_cores, declared.memory_bytes)
+            else:
+                held = (
+                    None
+                    if container_id is None
+                    else await self._held_by(container_id, agent, image, deployment, report=report)
+                )
             if held is None:
+                if not report:
+                    return None
                 found = {} if container_id is None else {"container_id": container_id[:12]}
                 log.error(
                     "mcp sidecar limits not confirmed",
@@ -1354,7 +1366,7 @@ class AgentLauncher:
             )
             # 전환기: 옛 이름 (#476 이전) 사이드카는 새 것이 선 뒤에도 해체까지 돈다 — 같이 센다
             legacy = await self._legacy_sidecar_held(
-                deployment, agent, server.name, image, declared, current=container_id
+                deployment, agent, server.name, image, declared, current=container_id, report=report
             )
             if legacy is None:
                 return None
@@ -1370,6 +1382,7 @@ class AgentLauncher:
         declared: ResourceSpec,
         *,
         current: str | None,
+        report: bool = True,
     ) -> ResourceTotals | None:
         """이 배포의 옛 이름 사이드카 몫 — max(선언, 실제 한도). 없으면 0, 확인하지 못하면 None.
 
@@ -1387,6 +1400,8 @@ class AgentLauncher:
                 DEPLOYMENT_LABEL
             )
         except Exception as err:  # noqa: BLE001 — 세지 못한 몫은 붙이지 않는 쪽으로 닫는다
+            if not report:
+                return None
             log.error(
                 "legacy mcp sidecar not confirmed",
                 deployment_id=deployment,
@@ -1398,7 +1413,7 @@ class AgentLauncher:
             return None
         if owner not in (None, deployment):
             return ResourceTotals()
-        held = await self._held_by(container_id, agent, image, deployment)
+        held = await self._held_by(container_id, agent, image, deployment, report=report)
         if held is None:
             return None
         return ResourceTotals(

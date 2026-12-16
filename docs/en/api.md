@@ -2398,7 +2398,14 @@ takes the addresses from the registry's answer (see
   resources default to the agent default (1 CPU, 1Gi), and each sidecar counts toward the group quota
   once, whatever the replica count. A deploy reserves the agent's and its sidecars' share before it
   starts the sidecars, so another launch during sidecar startup counts them; a failed or canceled
-  launch keeps counting its sidecars until the rollback removes them (#908).
+  launch keeps counting its sidecars until the rollback removes them (#908). A reattach after a
+  control plane restart that restarts a missing sidecar reserves the deployment's sidecar share
+  first, without refusing on the quota — the declared share, widened to the larger of declared and
+  actual limits for sidecars still running (declared only if the limits cannot be read); adopting
+  the replica swaps it for the share read back, and if the deployment ends up lost the share stays
+  counted until a teardown removes the sidecar. Only agents in the deployment record get their
+  sidecars restored and reserved — an agent added to the graph after the deploy is not run by that
+  deployment, and its teardown would not remove them (#1041).
 - **Environment.** Only the server's `env_allowlist`, plus the owning agent's `HTTPS_PROXY` when the
   proxy is on, so the sidecar's outside calls are decided per destination under the agent's identity.
   Without the proxy a sidecar has no way out.
