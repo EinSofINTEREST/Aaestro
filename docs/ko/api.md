@@ -1791,6 +1791,7 @@ Memory Service 는 환경에 아래 둘이 **모두** 있으면 **레지스트�
 - **요청 본문의 모르는 키는 거절한다** (`400` + `VAL_002`, 받은 값은 싣지 않는다). `spaces` · `kinds` 같은
   좁히는 필드의 오타가 조용히 빠져 더 넓게 읽는 일이 없다. **배포 순서:** Memory Service 를 에이전트보다
   먼저 (또는 같이) 올린다 — 새 agentd 가 보내는 필드를 옛 Memory Service 가 거절한다.
+- **`content` 와 검색 `query` 의 NUL 문자는 거절한다** (`400` + `VAL_002`, 받은 값은 싣지 않는다. 검색 `query` 의 거절은 space 판정 뒤에 오므로 판정에서 거부된 요청은 `MEM_001` 그대로) — PostgreSQL text 는 NUL 을 담지 못해, 거절하지 않으면 같은 입력이 SQLite 에서는 저장되고 PostgreSQL 에서는 저장 장애가 된다. 태그 · 출처 id · `supersedes` 는 출력 불가 문자라 이미 거절된다.
 - **레지스트리에 닿지 않는 동안** 이미 캐시된 판정은 계속 동작하고, 아직 판정하지 않은 것은
   거부된다. 캐시된 판정도 `valid_until` 이 지나면 버린다.
 - **run scope space 는 `X-Aaestro-Run` 헤더로 고른다** (#609) — 모든 라우트 (search · append · read ·

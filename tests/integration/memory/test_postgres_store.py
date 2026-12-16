@@ -80,6 +80,20 @@ def test_purge_still_removes_entries(store):
     assert store.get(entry.entry_id) is None
 
 
+def test_a_nul_in_content_fails_the_store_as_mem_002(store):
+    """서비스 검증을 우회해 저장소에 직접 넣으면 text 컬럼이 NUL 을 거절한다 (#1036).
+
+    기대값은 추정이다 — 서비스가 입구에서 NUL 을 `VAL_002` 로 거르는 이유.
+    """
+    with pytest.raises(AaestroError) as exc_info:
+        store.append(make_entry(content="before\x00after"))
+
+    err = exc_info.value
+    assert (err.category, err.code) == (ErrorCategory.MEMORY, "MEM_002")
+    assert isinstance(err.__cause__, psycopg.Error)
+    assert store.list_space(make_entry().space) == ()
+
+
 # --- 드라이버 예외 변환 (#447) --------------------------------------------------
 
 

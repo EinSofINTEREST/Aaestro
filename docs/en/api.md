@@ -1964,6 +1964,7 @@ In registry mode:
   narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** start the
   Memory Service before (or together with) the agents — a newer agentd may send a field an older Memory
   Service refuses.
+- **A NUL character in `content` or in a search `query` is refused** (`400` with `VAL_002`, the value is not echoed; the check comes after the space decision, so a request denied there stays `MEM_001`) — PostgreSQL text cannot hold it, so the same input would otherwise store on SQLite and fail as a storage error on PostgreSQL. Tags, source ids and `supersedes` already refuse it as unprintable.
 - **While the registry is unreachable**, decisions already cached keep working and anything not
   yet decided is denied. A cached decision is still dropped at its `valid_until`.
 - **Run scope spaces are selected by the `X-Aaestro-Run` header** (#609) — on every route

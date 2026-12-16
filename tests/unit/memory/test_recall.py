@@ -10,7 +10,9 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from prometheus_client import CollectorRegistry
 
+from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.memory.entry import MemoryEntry, MemorySource
 from aaestro.memory.index import Hit, SpaceIndex
 from aaestro.memory.recall import (
@@ -26,6 +28,7 @@ from aaestro.memory.recall import (
 )
 from aaestro.memory.store import SqliteMemoryStore
 from aaestro.modules.memoryset import ChunkSpec, HybridSpec, MemoryKind, RecallSpec
+from aaestro.observability.metrics import Metrics
 
 SPACE = "local:researcher:longterm"
 
@@ -126,6 +129,26 @@ def test_normalize_handles_empty_and_zero():
 
 
 # --- 하이브리드 검색 -----------------------------------------------------------
+
+
+def test_search_refuses_a_nul_query_as_val_002_without_the_value():
+    """in-process 검색도 이 자리를 지난다 — HTTP 모델이 아니라 Recall 이 거른다 (#1036)."""
+    item = entry("sidecar 재기동")
+    metrics = Metrics(registry=CollectorRegistry())
+    recall = Recall(indexes={SPACE: index_with(item)}, store=store_of(item), metrics=metrics)
+
+    with pytest.raises(AaestroError) as exc_info:
+        recall.search("zzmark\x00", spaces=[SPACE])
+
+    assert (exc_info.value.code, exc_info.value.retryable) == (ErrorCode.VAL_002, False)
+    assert "zzmark" not in repr(exc_info.value.details) + str(exc_info.value)
+    # 한 호출은 한 결과다 — 다른 검색 실패와 같이 그 space 의 search · failed 로 센다
+    assert (
+        metrics.registry.get_sample_value(
+            "aaestro_memory_operations_total", {"space": SPACE, "op": "search", "status": "failed"}
+        )
+        == 1.0
+    )
 
 
 def test_search_merges_both_layers():
