@@ -388,6 +388,20 @@ async def test_http_search_returns_only_the_correction(served):
     assert old.entry_id not in ids
 
 
+async def test_http_search_superseded_top_hit_does_not_take_the_slot(served):
+    access, service, token, space_id, indexer, _tokens = served
+    old = await access.append("longterm", **fact("the port is 9000 for the sidecar"))
+    new = await access.append(
+        "longterm", **fact("the port is 9100 for the sidecar", supersedes=old.entry_id)
+    )
+    indexer.drain()
+
+    # 질의가 대체된 항목에 가장 가깝다 — k=1 이라도 정정이 결과를 채워야 한다
+    found = await access.search("the port is 9000 for the sidecar", k=1)
+
+    assert [scored.entry.entry_id for scored in found] == [new.entry_id]
+
+
 async def test_memory_search_tool_returns_only_the_correction(served):
     from aaestro.memory.tool import run_memory_search
 
