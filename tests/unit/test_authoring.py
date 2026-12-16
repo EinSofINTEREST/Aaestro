@@ -1306,7 +1306,9 @@ def test_a_declarative_agent_with_skillset_requirements_is_refused_on_deploy(wor
     _skillset_with_requirements(workspace, "six==1.16.0\n")
     author = Author(catalog=Catalog.under(workspace), materials=InMemoryMaterialStore())
 
-    report = author.validate(agents=[_agent_with_skillset()], deploying=True)
+    report = author.validate(
+        agents=[_agent_with_skillset()], graphs=[graph("g", agent_name="solo")], deploying=True
+    )
     (finding,) = _requirement_findings(report)
 
     assert finding.code == ErrorCode.MOD_002
@@ -1325,10 +1327,20 @@ def test_a_new_agent_with_requirements_is_saved_then_gets_materials_then_deploys
     author = Author(catalog=Catalog.under(workspace), materials=InMemoryMaterialStore())
 
     author.save_agent("solo", _agent_with_skillset())
-    assert _requirement_findings(author.validate(deploying=True)) != []
+    assert (
+        _requirement_findings(
+            author.validate(graphs=[graph("g", agent_name="solo")], deploying=True)
+        )
+        != []
+    )
 
     author.save_materials("solo", {"src/agent.py": "MARK = 1"})
-    assert _requirement_findings(author.validate(deploying=True)) == []
+    assert (
+        _requirement_findings(
+            author.validate(graphs=[graph("g", agent_name="solo")], deploying=True)
+        )
+        == []
+    )
 
 
 def test_an_agent_with_materials_may_declare_skillset_requirements(workspace):
@@ -1340,11 +1352,16 @@ def test_an_agent_with_materials_may_declare_skillset_requirements(workspace):
     assert _requirement_findings(author.validate(agents=[_agent_with_skillset()])) == []
 
 
-def test_without_a_material_store_the_declarative_check_is_skipped(workspace):
+def test_without_a_material_store_requirements_are_refused_on_deploy_only(workspace):
+    """굽지 못하는 구성 (#1019) — 저장 · 초안은 통과하고 배포 검증만 거절한다."""
     _skillset_with_requirements(workspace, "six==1.16.0\n")
     author = Author(catalog=Catalog.under(workspace))
 
     assert _requirement_findings(author.validate(agents=[_agent_with_skillset()])) == []
+    report = author.validate(
+        agents=[_agent_with_skillset()], graphs=[graph("g", agent_name="solo")], deploying=True
+    )
+    assert [f.code for f in _requirement_findings(report)] == [ErrorCode.MOD_002]
 
 
 def test_unreadable_requirements_are_a_finding_not_a_crash(workspace):

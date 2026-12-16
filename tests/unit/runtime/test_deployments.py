@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import itertools
+import shutil
 import socket
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -23,6 +24,7 @@ from aaestro.catalog import Catalog
 from aaestro.core.agent import HealthState, HealthStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import ModelOverride
+from aaestro.materials import InMemoryMaterialStore, Materials
 from aaestro.orchestrator.__main__ import server_options
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
@@ -6854,3 +6856,72 @@ async def test_refresh_after_a_finished_deploy_follows_the_replaced_container(wo
     assert "replaced-1028" in [a.container_id for a in seen.agents]
     assert "replaced-1028" in [a.container_id for a in store.get(record.deployment_id).agents]
     await launcher.stop_all()
+
+
+# --- 굽지 못하는 구성의 배포 (#1019) ------------------------------------------------------
+
+
+async def test_requirements_without_a_material_store_refuse_the_deploy(manager, docker, workspace):
+    """재료 저장소가 없으면 requirements 가 설치될 길이 없다 — 기동 전에 거절한다."""
+    root = workspace / "modules" / "skillsets" / "needs-six" / "0.1.0"
+    shutil.copytree(REPO_ROOT / "modules" / "skillsets" / "run-notes" / "0.1.0", root)
+    document = yaml.safe_load((root / "skillset.yaml").read_text(encoding="utf-8"))
+    document["metadata"]["name"] = "needs-six"
+    write(root / "skillset.yaml", document)
+    (root / "requirements.txt").write_text("six==1.16.0\n", encoding="utf-8")
+    manifest_path = workspace / "agents" / "alpha" / "manifest.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["spec"]["skillsets"] = [{"ref": "skillsets/needs-six@0.1.0"}]
+    write(manifest_path, manifest)
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.deploy("two")
+
+    assert excinfo.value.code == ErrorCode.VAL_001
+    assert any("skillset requirements" in f for f in excinfo.value.details["findings"])
+    assert docker.created == [], "거절된 배포가 컨테이너를 띄웠다"
+    assert manager.deployments() == [], "거절된 배포의 기록이 남았다"
+
+
+async def test_materials_without_an_image_builder_refuse_the_deploy(manager, docker):
+    """재료는 있는데 빌더가 없으면 굽지 않은 base 이미지로 뜨지 않는다."""
+    materials = InMemoryMaterialStore()
+    materials.put(Materials(agent="alpha", version="0.1.0", files={"src/agent.py": "MARK = 1"}))
+    manager.author = Author(catalog=manager.catalog, materials=materials)
+    assert manager.images is None
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.deploy("two")
+
+    assert excinfo.value.code == ErrorCode.RT_012
+    assert excinfo.value.agent == "alpha"
+    assert docker.created == [], "거절된 배포가 컨테이너를 띄웠다"
+    assert manager.deployments() == [], "거절된 배포의 기록이 남았다"
+
+
+def _needs_six_on_alpha(workspace) -> None:
+    root = workspace / "modules" / "skillsets" / "needs-six" / "0.1.0"
+    shutil.copytree(REPO_ROOT / "modules" / "skillsets" / "run-notes" / "0.1.0", root)
+    document = yaml.safe_load((root / "skillset.yaml").read_text(encoding="utf-8"))
+    document["metadata"]["name"] = "needs-six"
+    write(root / "skillset.yaml", document)
+    (root / "requirements.txt").write_text("six==1.16.0\n", encoding="utf-8")
+    manifest_path = workspace / "agents" / "alpha" / "manifest.yaml"
+    manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
+    manifest["spec"]["skillsets"] = [{"ref": "skillsets/needs-six@0.1.0"}]
+    write(manifest_path, manifest)
+    write(workspace / "graphs" / "solo-beta.yaml", graph_doc("solo-beta", ["beta"]))
+
+
+@pytest.mark.parametrize("with_store", [False, True])
+async def test_requirements_of_an_unused_agent_do_not_block_another_graph(
+    manager, workspace, with_store
+):
+    """저장만 된 requirements 에이전트가 그 에이전트를 쓰지 않는 그래프의 배포를 막지 않는다."""
+    _needs_six_on_alpha(workspace)
+    if with_store:
+        manager.author = Author(catalog=manager.catalog, materials=InMemoryMaterialStore())
+
+    deployment = await manager.deploy("solo-beta")
+
+    assert deployment is not None
