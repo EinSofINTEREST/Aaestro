@@ -208,7 +208,10 @@
      > `state_patch` 는 fork 와 같은 검증을 기록 전에 지난다 (`VAL_002`). 대기 중인 run 을 drain 하면 게이트가
      > `drained` 로 닫히고 run 은 `stopped` 다. 결정 대기는 영속 checkpointer 가 있어야 하므로 `approval` 노드가 있는
      > 그래프는 `orchestrator.checkpointer: memory` 에서 `GRAPH_001` 로 거절된다 (배포 검증 · run 제출 · 재개 · fork).
-     > 남은 것: `approval: after` (#1002), service 그래프 (#1003), 만료 처리 (#1004 — `approval_timeout_s` 는
+     > `approval: after` 도 구현됐다 (#1002) — 에이전트 노드 뒤의 게이트 노드 (`builder.py` `_held_until_approved`) 가
+     > 노드 출력을 예약 채널 `_approval_pending` 에 보류한 채 멈추고, approve · edit 면 병합해 노드의 out-edge 로 간다
+     > (에이전트를 다시 부르지 않는다). 04 Node Approval.
+     > 남은 것: service 그래프 (#1003), 만료 처리 (#1004 — `approval_timeout_s` 는
      > `Gate.deadline` 에 기록만 한다), UI (#1005)
    - 누적하는 리스트 state 는 그래프의 `state.compaction` 선언으로 **iteration 사이에서만**
      압축한다 — 끝난 iteration 의 state 를 압축한 것이 다음 iteration 의 입력이고, 끝난

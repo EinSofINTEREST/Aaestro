@@ -448,6 +448,11 @@ class RunService:
         """checkpoint 가 프로세스를 넘어 남는가 — 설정된 checkpointer 종류로 판정한다 (#365)."""
         return durable_checkpointer(self.submitter.checkpointer)
 
+    async def gate_values(self, run_id: str) -> dict[str, Any]:
+        """The state a parked run's approval gate decides on (``RunSubmitter.gate_values``)."""
+        record = self._known(run_id)
+        return await self.submitter.gate_values(self.catalog.graph(record.graph), run_id)
+
     async def checkpoints(
         self, run_id: str, *, iteration: int | None = None
     ) -> list[tuple[StateSnapshot, int | None]]:

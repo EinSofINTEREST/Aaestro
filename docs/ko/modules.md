@@ -763,8 +763,8 @@ connections:
 
 ### 노드 승인
 
-노드가 `approval: before` 를 선언하면 그 노드는 실행되기 **전에** 멈추고 사람이 결정한다 (#362, #1001). mission 그래프의
-에이전트 노드만 선언할 수 있고, 이번 단계는 `before` 만 구현한다.
+노드가 `approval: before` 를 선언하면 그 노드는 실행되기 **전에** 멈추고 사람이 결정한다 (#362, #1001). `approval: after`
+를 선언하면 노드는 돌고, 그 출력이 결정을 기다린 뒤에 state 에 들어간다 (#1002). mission 그래프의 에이전트 노드만 선언할 수 있다.
 
 ```yaml
 nodes:
@@ -774,7 +774,7 @@ nodes:
     approval_timeout_s: 3600    # 선택 — 게이트의 deadline 에 기록만 한다
 ```
 
-- **스키마.** `approval` 은 `before` 만 받는다. `approval: after` 는 `VAL_002` 다 (아직 구현 전). `approval_timeout_s` 는
+- **스키마.** `approval` 은 `before` · `after` 를 받는다. `approval_timeout_s` 는
   양수이고 유한한 수여야 하며 `approval` 이 있어야 한다. 서브그래프 노드 · decision 노드 · service 그래프의 `approval`
   은 `VAL_002` 다. 아직 게이트를 만료시키는 것은 없다 — timeout 은 게이트의 `deadline` 에 적힐 뿐이다.
 - **영속 checkpointer 가 필요하다.** 대기는 checkpoint 에서 이어 가므로 `approval` 노드가 있는 그래프는
@@ -786,6 +786,12 @@ nodes:
 - **결정** (`approve` · `reject` · `edit` — [API](api.md#post-v1runsrun_iddecisions), CLI `run-decide`) 은 같은 thread 를
   게이트 노드부터 잇는다. 앞 노드는 다시 돌지 않는다. `reject` 는 run 을 `stopped` 로 끝낸다. 대기 중인 run 을 drain 하면
   게이트를 닫고 정지한다.
+- **`after`.** 빌더가 에이전트 노드 바로 뒤에 게이트 노드 `<id>.approval` 을 세우고 노드의 out-edge 를 그리로 옮긴다 —
+  그 이름을 쓰는 노드 id 는 `VAL_002` 다. 에이전트의 출력은 병합하지 않고 checkpoint 에 보류한다: 결정 전에는 state 에
+  없고, `GET …/gate` 는 그 출력을 얹은 state 를 미리 보여 준다. `approve` 는 병합하고 노드의 out-edge 를 따른다 (조건은
+  병합 뒤 state 를 읽는다). `edit` 은 patch 를 보류된 출력 위에 얹는다 (patch 검증도 그 state 로 한다). `reject` 는 run 을
+  멈춘다 — 보류된 출력은 state 에 병합되지 않고, run 을 재개하면 같은 게이트를 다시 묻는다. 에이전트를 다시 부르지 않는다 — 결정은 게이트 노드만 돌린다. 노드의 통과 수 · task id · 시간 측정 ·
+  재진입 압축은 에이전트 노드에 그대로다.
 - `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
 
 ## 에이전트 — 모델 회복력

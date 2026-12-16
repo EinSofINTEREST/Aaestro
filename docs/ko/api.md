@@ -998,6 +998,7 @@ patch 하는 것은 state 이지 세상이 아니다: fork 지점 앞의 노드�
 
 run 이 기다리는 승인 게이트와 결정할 state 의 미리보기를 보여 준다. 노드가 `approval: before`
 ([modules.md](modules.md#노드-승인)) 를 선언하면 그 노드는 실행되기 전에 멈추고 run 은 `waiting_human` 이 된다.
+`approval: after` 를 선언한 노드는 실행된 뒤 멈추고 그 출력을 결정까지 보류한다.
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/gate
@@ -1006,7 +1007,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e
 응답은 `run_id`, `gate_id`, `node_id`, `kind`, `iteration`, `requested_at`, `deadline` (노드가
 `approval_timeout_s` 를 선언했을 때만 값이 있고 기록만 한다 — 아직 게이트를 만료시키는 것은 없다), `state` 를 싣는다.
 `state` 는 state 필드마다 `{preview, truncated, tokens}` 이고 `preview` 는 필드 JSON 의 앞 2000 자다. 예약 채널
-(이름이 `_` 로 시작) 은 뺀다. 값은 이 응답에만 실리고 로그에 남지 않는다. checkpointer 가 영속이 아니면
+(이름이 `_` 로 시작) 은 뺀다. `after` 게이트의 미리보기에는 보류된 출력이 들어 있다 — `approve` 가 병합할 state 다.
+값은 이 응답에만 실리고 로그에 남지 않는다. checkpointer 가 영속이 아니면
 미리보기는 비어 있다. 없는 run 이거나 대기 중이 아니면 `404` (`NF_001`) 다. 다른 run 라우트처럼
 `orchestrator.deployment_store` 가 없으면 이 라우트도 없다.
 

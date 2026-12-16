@@ -716,7 +716,8 @@ spec:
 
 ### Node Approval — 노드 실행 전 사람의 결정
 
-노드가 `approval` 을 선언하면 그 노드는 실행되기 **전에** 멈추고 사람의 결정을 기다린다 (#362, #1001).
+노드가 `approval: before` 를 선언하면 그 노드는 실행되기 **전에** 멈추고 사람의 결정을 기다린다 (#362, #1001).
+`approval: after` 면 노드가 돈 뒤 그 출력을 state 에 병합하기 **전에** 멈춘다 (#1002).
 
 ```yaml
 nodes:
@@ -726,7 +727,8 @@ nodes:
     approval_timeout_s: 3600    # 선택 — Gate.deadline 에 기록만 한다
 ```
 
-1. **스키마** (`core/topology.py` `NodeSpec`): `approval` 은 `before` 만 받는다 — `after` 는 `VAL_002` 다 (#1002 에서 구현).
+1. **스키마** (`core/topology.py` `NodeSpec`): `approval` 은 `before` · `after` 를 받는다. `after` 노드 id 뒤에
+   `.approval` 을 붙인 id (`approval_gate_id`) 를 다른 노드가 쓰면 `VAL_002` 다 — 빌더가 세우는 게이트 노드의 이름이다.
    `approval_timeout_s` 는 양수 · 유한한 수이고 `approval` 이 있을 때만 쓸 수 있다. 서브그래프 노드 · decision 노드의
    `approval` 과 service 그래프의 `approval` 도 `VAL_002` 다 (service 는 #1003).
 2. **영속 checkpointer 필수**: 대기는 checkpoint 에서 이어 가므로 `orchestrator.checkpointer` 가 `memory` 면
@@ -741,7 +743,16 @@ nodes:
    기록 전에 fork 와 같은 검증을 지난다. reject 는 run 을 `stopped` 로 끝낸다. 대기 중인 run 의 drain 은 게이트를
    `drained` 로 닫고 run 을 `stopped` 로 만든다. 값 (`state_patch` · `reason`) 은 응답 · 로그에 싣지 않고 감사 로그
    `approval decision recorded` 에는 필드 이름만 싣는다. 대기 중인 게이트와 state 미리보기는 `GET /v1/runs/{run_id}/gate`.
-5. **만료는 아직 없다**: `approval_timeout_s` 는 `Gate.deadline` 에 기록될 뿐 만료 처리는 하지 않는다 (#1004).
+5. **`after`**: 빌더가 에이전트 노드 바로 뒤에 LangGraph 노드 `<id>.approval` (`_held_until_approved`, 토폴로지에는 없다) 을
+   세우고 노드의 out-edge (조건부 포함) 를 그 노드에서 나가게 옮긴다. 에이전트 노드는 `output_map` 결과를 state 키가 아니라
+   예약 채널 `_approval_pending` 에 쓰고 (통과 수는 그대로 올린다 — task_id · `max_iterations` · 재진입 압축 · 노드 시간은
+   에이전트 노드의 것), 게이트 노드가 interrupt (`kind: after`, `iteration` 은 방금 끝난 통과) 로 멈춘다. 재개는 게이트
+   노드만 다시 돌리므로 에이전트를 다시 부르지 않는다. approve 는 보류된 출력을, edit 는 그 위에 patch 를 얹어 병합하고
+   보류 채널을 비운다 — out-edge 조건은 병합 뒤 state 를 읽는다. edit 의 patch 검증과 `GET …/gate` 의 미리보기는 보류된
+   출력을 얹은 state 로 한다 (`RunSubmitter.gate_values`). reject 는 run 을 `stopped` 로 멈춘다 — 보류된 출력은 state 에
+   병합되지 않고, 재개하면 같은 게이트를 다시 묻는다 (`before` 와 같다). 보류 채널은 끝난 run 의 결과 state 에 싣지 않는다.
+   게이트에 멈춘 checkpoint 는 다음 노드가 토폴로지 노드가 아니라 fork 지점 목록에 나오지 않는다
+6. **만료는 아직 없다**: `approval_timeout_s` 는 `Gate.deadline` 에 기록될 뿐 만료 처리는 하지 않는다 (#1004).
    `state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
 
 ### State Compaction — 필드별 압축 정책
@@ -890,7 +901,7 @@ connections:
    - `connections` 의 caller/callee 가 모두 그래프 노드
    - decision 노드: 질문 참조가 그 노드 에이전트의 decisionset alias 로 해석되고, `state` 가
      질문의 조각과 일치하며, `output_map` 이 `decision.` 만 읽고, 조건 없는 out-edge 가 하나 있다
-   - `approval` 노드: `approval: before` 만, `approval_timeout_s` 는 `approval` 과 함께, 서브그래프 · decision 노드 · service
+   - `approval` 노드: `before` · `after` (`after` 게이트 이름 `<id>.approval` 은 다른 노드 id 와 겹치지 않는다), `approval_timeout_s` 는 `approval` 과 함께, 서브그래프 · decision 노드 · service
      그래프에는 없다 (`VAL_002`). `orchestrator.checkpointer` 는 영속이어야 한다 (`GRAPH_001`, Node Approval)
    - `input_budget` · `response_budget`: `reference` 가 있으면 `orchestrator.state_artifact_root` 가 설정돼 있다
      (`GRAPH_001`). 토큰 모드 (레지스트리 없는 배포) 의 `response_budget` 은 `VAL_002`

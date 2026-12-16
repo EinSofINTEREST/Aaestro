@@ -529,3 +529,211 @@ async def test_a_gated_graph_is_refused_without_a_run_store(tmp_path):
     with pytest.raises(AaestroError) as caught:
         await submitter.submit(gated_mission(), {"query": "q"}, run_id="r1")
     assert caught.value.code == ErrorCode.GRAPH_001
+
+
+# --- approval: after (#1002) ---------------------------------------------------------
+
+
+def held_mission(**spec: Any) -> GraphTopology:
+    """planner 의 출력을 결정까지 보류하는 mission."""
+    return make_mission(nodes=[{**NODES[0], "approval": "after"}, NODES[1]], **spec)
+
+
+async def parked_after(
+    tmp_path, topology: GraphTopology | None = None, runtime: RecordingRuntime | None = None
+) -> tuple[RunService, RecordingRuntime, str]:
+    runtime = runtime or RecordingRuntime()
+    runs = process(str(tmp_path / "runs.db"), durable_saver(), topology or held_mission(), runtime)
+    record = await runs.submit("dep-1", {"query": "q"})
+    await settle(runs)
+    return runs, runtime, record.run_id
+
+
+async def checkpoint_values(runs: RunService, run_id: str) -> dict[str, Any]:
+    graph = build_graph(
+        runs.catalog.topology, RecordingRuntime(), checkpointer=runs.submitter.checkpointer
+    )
+    snapshot = await graph.aget_state({"configurable": {"thread_id": run_id}})
+    return dict(snapshot.values)
+
+
+async def test_an_after_gate_holds_the_output_until_the_decision(tmp_path):
+    runs, runtime, run_id = await parked_after(tmp_path)
+
+    record = runs.store.get(run_id)
+    assert record.status == WAITING_HUMAN
+    assert record.gate.node_id == "planner" and record.gate.kind == "after"
+    assert record.gate.iteration == 0
+    # 에이전트는 돌았지만 그 출력은 state 에 없다 — 결정할 대상으로만 보인다
+    assert runtime.nodes() == ["planner"]
+    assert (await checkpoint_values(runs, run_id)).get("plan") is None
+    assert "plan" in record.gate.summary
+    assert (await runs.gate_values(run_id))["plan"] == "p1"
+
+
+async def test_approving_an_after_gate_merges_the_output_without_rerunning_the_agent(tmp_path):
+    runs, runtime, run_id = await parked_after(tmp_path)
+    record = runs.store.get(run_id)
+
+    await runs.decide(run_id, record.gate.gate_id, "approve", by="alice")
+    await settle(runs)
+
+    assert runtime.nodes() == ["planner", "researcher"]
+    # 결정은 에이전트 태스크를 다시 만들지 않는다 — 대기 없는 run 과 같은 task_id
+    scope = task_scope(record.nonce, record.epoch)
+    assert runtime.calls[0][1] == node_task_id(run_id, scope, "planner", 0)
+    assert runtime.calls[1][2] == {"plan": "p1"}
+    state = runs.result_of(run_id).state
+    assert state["plan"] == "p1" and state["report"] == "r:p1"
+    assert "_approval_pending" not in state
+    assert runs.store.get(run_id).status == "completed"
+
+
+async def test_edit_on_an_after_gate_patches_the_held_output(tmp_path):
+    runs, runtime, run_id = await parked_after(tmp_path)
+    gate_id = runs.store.get(run_id).gate.gate_id
+
+    decision = await runs.decide(run_id, gate_id, "edit", by="alice", state_patch={"plan": "fixed"})
+    await settle(runs)
+
+    assert decision.patched_fields == ("plan",)
+    assert runtime.nodes() == ["planner", "researcher"]
+    assert runtime.calls[1][2] == {"plan": "fixed"}
+    state = runs.result_of(run_id).state
+    assert state["plan"] == "fixed" and state["report"] == "r:fixed"
+
+
+async def test_a_bad_edit_on_an_after_gate_is_checked_against_the_held_output(tmp_path):
+    runs, _, run_id = await parked_after(tmp_path)
+    gate_id = runs.store.get(run_id).gate.gate_id
+
+    with pytest.raises(AaestroError) as caught:
+        await runs.decide(run_id, gate_id, "edit", by="alice", state_patch={"report": 1})
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert runs.store.get(run_id).status == WAITING_HUMAN
+
+
+async def test_reject_on_an_after_gate_stops_the_run_without_merging_the_output(tmp_path):
+    runs, runtime, run_id = await parked_after(tmp_path)
+    gate_id = runs.store.get(run_id).gate.gate_id
+
+    await runs.decide(run_id, gate_id, "reject", by="alice")
+    await settle(runs)
+
+    assert runs.store.get(run_id).status == "stopped"
+    assert runtime.nodes() == ["planner"]
+    assert (await checkpoint_values(runs, run_id)).get("plan") is None
+
+
+@pytest.mark.parametrize(
+    ("kind", "node"), [("after", "planner"), ("before", "researcher")], ids=["after", "before"]
+)
+async def test_resuming_a_rejected_run_asks_the_same_gate_again(tmp_path, kind, node):
+    """reject 는 run 을 멈출 뿐 — 재개하면 같은 게이트를 다시 묻고 에이전트는 다시 돌지 않는다."""
+    runs, runtime, run_id = await (parked_after(tmp_path) if kind == "after" else parked(tmp_path))
+    gate_id = runs.store.get(run_id).gate.gate_id
+    await runs.decide(run_id, gate_id, "reject", by="alice")
+    await settle(runs)
+
+    await runs.resume(run_id)
+    await settle(runs)
+
+    record = runs.store.get(run_id)
+    assert record.status == WAITING_HUMAN
+    assert (record.gate.node_id, record.gate.kind) == (node, kind)
+    assert record.gate.gate_id != gate_id
+    assert runtime.nodes() == ["planner"]
+    assert (await checkpoint_values(runs, run_id)).get("report") is None
+
+
+class CountingRuntime(RecordingRuntime):
+    """planner 가 부를 때마다 다른 plan (p1, p2, …) 을 낸다 — 순환을 한 번만 돌게."""
+
+    async def invoke(self, node: Any, task: Any) -> TaskResult:
+        result = await super().invoke(node, task)
+        if node.id != "planner":
+            return result
+        return result.model_copy(update={"output": {"plan": f"p{self.nodes().count('planner')}"}})
+
+
+def looping_mission(max_iterations: int) -> GraphTopology:
+    edges = [
+        {"from": "START", "to": "planner"},
+        {
+            "from": "planner",
+            "to": "planner",
+            "condition": 'state.plan == "p1"',
+            "max_iterations": max_iterations,
+        },
+        {"from": "planner", "to": "researcher"},
+        {"from": "researcher", "to": "END"},
+    ]
+    return held_mission(edges=edges)
+
+
+async def approve_gate(runs: RunService, run_id: str) -> None:
+    await runs.decide(run_id, runs.store.get(run_id).gate.gate_id, "approve", by="alice")
+    await settle(runs)
+
+
+async def test_an_after_gate_on_a_cycle_opens_on_every_pass(tmp_path):
+    runtime = CountingRuntime()
+    runs, _, run_id = await parked_after(tmp_path, looping_mission(2), runtime)
+
+    iterations = []
+    while (record := runs.store.get(run_id)).status == WAITING_HUMAN:
+        iterations.append(record.gate.iteration)
+        await approve_gate(runs, run_id)
+
+    assert iterations == [0, 1]
+    assert runtime.nodes() == ["planner", "planner", "researcher"]
+    state = runs.result_of(run_id).state
+    assert state["plan"] == "p2" and state["report"] == "r:p2"
+    # 게이트 노드는 통과 수를 올리지 않는다 — 에이전트 노드의 통과만 센다
+    assert state["_iterations"]["planner"] == 2
+
+
+async def test_the_gate_does_not_eat_into_max_iterations(tmp_path):
+    runs, runtime, run_id = await parked_after(tmp_path, looping_mission(1), CountingRuntime())
+
+    await approve_gate(runs, run_id)
+
+    # 첫 통과 뒤 순환 edge 가 상한 1 에 닿는다 — 게이트가 통과를 더 셌다면 같은 실패가 아니다
+    result = runs.result_of(run_id)
+    assert result.error is not None and result.error.code == ErrorCode.GRAPH_004
+    assert runtime.nodes() == ["planner"]
+
+
+async def test_a_before_gate_then_an_after_gate_open_in_turn(tmp_path):
+    nodes = [{**NODES[0], "approval": "before"}, {**NODES[1], "approval": "after"}]
+    runs, runtime, run_id = await parked_after(tmp_path, make_mission(nodes=nodes))
+
+    opened = []
+    while (record := runs.store.get(run_id)).status == WAITING_HUMAN:
+        opened.append((record.gate.node_id, record.gate.kind, list(runtime.nodes())))
+        await approve_gate(runs, run_id)
+
+    assert opened == [
+        ("planner", "before", []),
+        ("researcher", "after", ["planner", "researcher"]),
+    ]
+    assert runs.store.get(run_id).status == "completed"
+    assert runs.result_of(run_id).state["report"] == "r:p1"
+
+
+async def test_conditions_after_the_gate_read_the_merged_state(tmp_path):
+    edges = [
+        {"from": "START", "to": "planner"},
+        {"from": "planner", "to": "researcher", "condition": 'state.plan == "p1"'},
+        {"from": "planner", "to": "END"},
+        {"from": "researcher", "to": "END"},
+    ]
+    runs, runtime, run_id = await parked_after(tmp_path, held_mission(edges=edges))
+    gate_id = runs.store.get(run_id).gate.gate_id
+
+    await runs.decide(run_id, gate_id, "approve", by="alice")
+    await settle(runs)
+
+    # 조건이 병합 전 state (plan 없음) 를 읽었다면 END 로 갔다
+    assert runtime.nodes() == ["planner", "researcher"]

@@ -21,6 +21,7 @@ from langgraph.checkpoint.base import copy_checkpoint
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.builder import (
+    APPROVAL_PENDING_KEY,
     DEFAULT_DECISION_TIMEOUT_S,
     TASK_SCOPE_KEY,
     build_graph,
@@ -411,10 +412,20 @@ class RunSubmitter:
         Raises:
             AaestroError: VALIDATION/``VAL_002`` if the patch does not fit — 값은 싣지 않습니다.
         """
+        return _check_patch(topology, await self.gate_values(topology, run_id), state_patch)
+
+    async def gate_values(self, topology: GraphTopology, run_id: str) -> dict[str, Any]:
+        """The state an approval gate decides on — 결정 대기 중인 run 의 최신 checkpoint state.
+
+        ``approval: after`` 게이트는 보류된 노드 출력을 얹어 돌려줍니다 — 승인하면 병합될 state 다
+        (#1002). 보류 채널 자체는 뺍니다.
+        """
         graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
         with _reading_checkpoints(topology, run_id):
             snapshot = await graph.aget_state(_thread_config(run_id))
-        return _check_patch(topology, snapshot.values, state_patch)
+        values = dict(snapshot.values)
+        pending = values.pop(APPROVAL_PENDING_KEY, None) or {}
+        return {**values, **pending}
 
     async def checkpoints(
         self,
@@ -1144,7 +1155,8 @@ class RunSubmitter:
                 graph=topology.metadata.name,
                 mode=topology.spec.mode,
                 status=RunStatus.COMPLETED,
-                state=dict(final),
+                # 보류 채널은 승인 게이트의 내부 상태다 — 끝난 run 의 결과 state 로 내보내지 않는다
+                state={k: v for k, v in final.items() if k != APPROVAL_PENDING_KEY},
             )
         finally:
             # 슬롯 반납을 finally 로 보장한다 — 예외 경로에서 놓치면 슬롯이

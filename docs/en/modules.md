@@ -844,8 +844,9 @@ connections:
 
 ### Node approval
 
-A node that declares `approval: before` stops **before** it runs, and a person decides (#362, #1001). Only mission
-graphs and agent nodes can; the first slice implements `before`.
+A node that declares `approval: before` stops **before** it runs, and a person decides (#362, #1001). A node that
+declares `approval: after` runs, and its output waits for the decision before it reaches the state (#1002). Only
+mission graphs and agent nodes can.
 
 ```yaml
 nodes:
@@ -855,8 +856,7 @@ nodes:
     approval_timeout_s: 3600    # optional — recorded as the gate's deadline only
 ```
 
-- **Schema.** `approval` takes only `before`; `approval: after` is `VAL_002` (not implemented yet).
-  `approval_timeout_s` is a positive finite number and needs `approval`. A subgraph node, a decision node or a
+- **Schema.** `approval` takes `before` or `after`. `approval_timeout_s` is a positive finite number and needs `approval`. A subgraph node, a decision node or a
   service graph that declares `approval` is `VAL_002`. Nothing expires a gate yet — the timeout is only written to
   the gate's `deadline`.
 - **A durable checkpointer is required.** The wait continues from a checkpoint, so a graph with an `approval` node is
@@ -868,6 +868,14 @@ nodes:
 - **The decision** (`approve`, `reject`, `edit` — [API](api.md#post-v1runsrun_iddecisions), CLI `run-decide`) continues
   the same thread from the gate node; earlier nodes do not run again. `reject` ends the run as `stopped`. Draining
   a waiting run closes its gate and stops it.
+- **`after`.** The builder puts a gate node `<id>.approval` right after the agent node and moves the node's
+  out-edges onto it — a node id that takes that name is `VAL_002`. The agent's output is held in the checkpoint, not
+  merged: until the decision the state does not have it, and `GET …/gate` previews the state with it. `approve` merges
+  it and follows the node's out-edges, whose conditions read the merged state; `edit` puts its patch on top of the
+  held output (the patch is checked against that state); `reject` stops the run — the held output is not merged into the state, and resuming the run asks the same
+  gate again. The agent is not
+  called again — the decision only runs the gate node. The node's pass count, task id, timing and re-entry
+  compaction stay with the agent node.
 - `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.
 
 ## Agents — model resilience

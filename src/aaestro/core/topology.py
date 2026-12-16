@@ -41,6 +41,8 @@ if TYPE_CHECKING:
 START = "START"
 END = "END"
 RESERVED_NODE_IDS = frozenset({START, END})
+APPROVAL_GATE_SUFFIX = ".approval"
+"""``approval: after`` 노드 뒤에 빌더가 세우는 게이트 노드 id 의 접미사 (#1002)."""
 
 DEFAULT_MAX_FAILURE_STREAK = 5
 DEFAULT_IDLE_MIN_DELAY_S = 30.0
@@ -49,6 +51,14 @@ DEFAULT_IDLE_MAX_DELAY_S = 600.0
 _IMPORT_REF_SEPARATOR = ":"
 
 log = structlog.get_logger(__name__)
+
+
+def approval_gate_id(node_id: str) -> str:
+    """The id of the gate node that holds an ``approval: after`` node's output (#1002).
+
+    ``approval: after`` 노드의 출력을 결정까지 보류하는 게이트 노드 id.
+    """
+    return f"{node_id}{APPROVAL_GATE_SUFFIX}"
 
 
 class GraphMode(StrEnum):
@@ -125,17 +135,9 @@ class NodeSpec(BaseModel):
     input_budget: DeliveryBudget | None = None
     """있으면 이 노드로 전달되는 입력의 토큰 예산 — 생략하면 제한 없음."""
     approval: Literal["before", "after"] | None = None
-    """있으면 노드 실행 전 (``before``) 사람의 결정을 기다린다 (#362)."""
+    """있으면 실행 전 (``before``) 또는 출력 병합 전 (``after``) 사람의 결정을 기다린다 (#362)."""
     approval_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
     """결정 대기 만료 — 스키마만 받는다. 만료 처리는 아직 없다."""
-
-    @field_validator("approval")
-    @classmethod
-    def _approval_before_only(cls, value: str | None) -> str | None:
-        """``after`` 는 #1002 가 열 때까지 거절한다."""
-        if value == "after":
-            raise ValueError("approval: after is not supported yet")
-        return value
 
     @field_validator("retry")
     @classmethod
@@ -438,6 +440,17 @@ class GraphSpec(BaseModel):
         if self.mode is GraphMode.SERVICE and any(n.approval for n in self.nodes):
             # service 의 승인 대기는 #1003 범위
             raise ValueError("service graph must not declare node 'approval'")
+        ids = {node.id for node in self.nodes}
+        taken = [
+            index
+            for index, node in enumerate(self.nodes)
+            if node.approval == "after" and approval_gate_id(node.id) in ids
+        ]
+        if taken:
+            # 빌더가 세울 게이트 노드 id 를 다른 노드가 쓰고 있다
+            raise ValueError(
+                f"node id collides with the approval gate of the node at index {taken}"
+            )
         return self
 
 
