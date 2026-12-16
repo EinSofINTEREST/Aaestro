@@ -359,3 +359,26 @@ async def test_a_failed_sweep_is_retried_on_the_next_period(tmp_path, monkeypatc
     assert slept == [APPROVAL_SWEEP_INTERVAL_S, APPROVAL_SWEEP_INTERVAL_S]
     failed = [e for e in logs if e["event"] == "approval gate sweep failed"]
     assert [(e["error_code"], e["log_level"]) for e in failed] == [(ErrorCode.STOR_003, "warning")]
+
+
+async def test_a_close_canceled_while_stopping_the_sweeper_still_cancels_the_drivers(tmp_path):
+    runs, run_id = await parked_mission(tmp_path, mission.metrics(), approval_timeout_s=TIMEOUT_S)
+    parked = asyncio.Event()
+
+    async def sleep(delay: float) -> None:  # noqa: ARG001
+        await parked.wait()
+
+    use_clock(runs, Clock(deadline_of(runs, run_id) - 1), sleep)
+    runs.checkpointer = None
+    await runs.open()
+    driver = asyncio.create_task(asyncio.Event().wait(), name="driver-left-behind")
+    runs.drivers["driver-left-behind"] = driver
+    await asyncio.sleep(0)
+
+    closing = asyncio.create_task(runs.close())
+    await asyncio.sleep(0)  # close 가 첫 기다림에 들어간 직후 종료 timeout 이 닿는다
+    closing.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await closing
+
+    assert driver.cancelled()

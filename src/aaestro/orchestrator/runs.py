@@ -686,11 +686,19 @@ class RunService:
         """
         try:
             sweeper, self._sweeper = self._sweeper, None
-            if sweeper is not None:
-                for err in (await cancel_all_and_wait([sweeper])).values():
-                    log.warning("approval gate sweeper ended with an error", exc_info=err)
-            failures = await cancel_all_and_wait([*self.drivers.values(), *self.superseded])
+            # sweeper 와 드라이버를 한 번에 끊는다 — 따로 기다리면 sweeper 를 기다리다 받은 바깥
+            # 취소가 드라이버를 끊기 전에 빠져나가 드라이버가 닫힌 checkpointer 위에 남는다
+            failures = await cancel_all_and_wait(
+                [
+                    *([sweeper] if sweeper is not None else []),
+                    *self.drivers.values(),
+                    *self.superseded,
+                ]
+            )
             for task, err in failures.items():
+                if task is sweeper:
+                    log.warning("approval gate sweeper ended with an error", exc_info=err)
+                    continue
                 run_id = task.get_name()
                 record = self._lookup_for_log(run_id)
                 # 드라이버가 이미 ERROR 로 남긴 실패다 — 종료 경로의 반복이라 WARN
