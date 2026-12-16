@@ -2722,20 +2722,31 @@ class DeploymentManager:
     ) -> LaunchedAgent:
         env = self._env_for(manifest, provision, deployment_id)
         sidecars = self.sidecars
-        # quota 에 걸리는 기동은 사이드카도 세우지 않는다 — launcher.start 가 직전에 다시 본다
-        self.launcher.admit(manifest, deployment=deployment_id)
-        # 에이전트보다 먼저 — agentd 가 기동하며 사이드카 세션을 연다 (03 Startup Sequence 3)
-        await sidecars.start(manifest, env, deployment=deployment_id)
-        return await self.launcher.start(
-            manifest,
-            secrets=env,
-            memory=self._memory_for(manifest, provision),
-            mounts=provision.mounts,
-            a2a_port=provision.a2a_port,
-            image=provision.image,
-            networks=sidecars.agent_networks(manifest, deployment=deployment_id),
-            deployment=deployment_id,
-        )
+        # quota 에 걸리는 기동은 사이드카도 세우지 않는다 — 통과하면 그 몫을 잡아 사이드카를
+        # 세우는 await 동안의 다른 기동이 센다 (#908). launcher.start 가 직전에 다시 본다
+        self.launcher.reserve_launch(manifest, deployment=deployment_id)
+        launched = False
+        try:
+            # 에이전트보다 먼저 — agentd 가 기동하며 사이드카 세션을 연다 (03 Startup Sequence 3)
+            await sidecars.start(manifest, env, deployment=deployment_id)
+            started = await self.launcher.start(
+                manifest,
+                secrets=env,
+                memory=self._memory_for(manifest, provision),
+                mounts=provision.mounts,
+                a2a_port=provision.a2a_port,
+                image=provision.image,
+                networks=sidecars.agent_networks(manifest, deployment=deployment_id),
+                deployment=deployment_id,
+            )
+            launched = True
+            return started
+        finally:
+            if not launched:
+                # 선 사이드카가 남았을 수 있다 — 되감기 (`_unwind`) 가 지울 때까지 남은 사이드카
+                # 장부로 넘겨 센다. 예약을 놓기 전에 await 없이 옮긴다 (#908)
+                self.launcher.reserve_sidecars(manifest, deployment=deployment_id)
+            self.launcher.release_launch(manifest.name, deployment=deployment_id)
 
     def _release_ports(self, deployment_id: str, provisions: Mapping[str, Provision]) -> None:
         """되감기 뒤 미리 잡아 둔 포트를 돌려준다 — 기동 전에 실패하면 stop 이 안 돌려준다."""

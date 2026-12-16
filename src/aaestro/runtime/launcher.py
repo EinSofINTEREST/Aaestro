@@ -213,6 +213,11 @@ class AgentLauncher:
     않는다. 재부착이 레플리카 없는 배포의 사이드카를 읽게 되면 거기서 다시 잡는다."""
     _admitted: dict[tuple[str, str, int], AgentManifest] = field(default_factory=dict, init=False)
     """quota 를 통과했지만 아직 `launched` 에 오르지 않은 기동 — 동시 기동이 서로를 세게 한다."""
+    _reserved: dict[tuple[str, str, int], AgentManifest] = field(default_factory=dict, init=False)
+    """배포가 `reserve_launch` 로 잡은 기동 — 사이드카를 세우는 await 동안 그 에이전트 ·
+    사이드카 몫을 센다 (#908). `_admitted` 와 따로 둔다: 그 표는 `start` 의 중복 기동 거절
+    (RT_010) 과 실패 정리가 읽는다. 같은 키가 `_admitted` · `launched` 에 오르면 한 자리로
+    센다."""
     _settling: dict[asyncio.Future[Any], tuple[str, list[AgentManifest]]] = field(
         default_factory=dict, init=False
     )
@@ -701,7 +706,7 @@ class AgentLauncher:
             AaestroError: RUNTIME/``RT_006`` if the group or host quota would be exceeded.
         """
         group = None if self.groups is None else self.groups(manifest.group)
-        live: dict[tuple[str, str, int], AgentManifest] = dict(self._admitted)
+        live: dict[tuple[str, str, int], AgentManifest] = {**self._reserved, **self._admitted}
         excess: dict[tuple[str, str], ResourceTotals] = {}
         for key, launched in self.launched.items():
             held = launched.restart_args.get("manifest")
@@ -775,6 +780,33 @@ class AgentLauncher:
                 error_code=err.code,
             )
             raise
+
+    def reserve_launch(self, manifest: AgentManifest, *, deployment: str, replica: int = 0) -> None:
+        """Admit one replica and hold its share until `release_launch` (#908).
+
+        `admit` 하고 그 자리를 잡는다 — 검사와 예약 사이에 await 가 없어 동시 기동이 둘 다
+        통과하지 못한다. 배포가 사이드카를 세우기 전에 부르고 `start` 가 끝나면 놓는다.
+
+        Raises:
+            AaestroError: RUNTIME/``RT_006`` if the group or host quota would be exceeded,
+                ``RT_010`` if the replica is already reserved.
+        """
+        key = (deployment, manifest.name, replica)
+        if key in self._reserved:
+            # 덮어쓰면 먼저 끝난 쪽의 release 가 나중 기동의 몫까지 푼다 — start 의 중복 기동과 같다
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_010,
+                message="agent replica is already launched",
+                agent=manifest.name,
+                details={"replica": replica},
+            )
+        self.admit(manifest, deployment=deployment, replica=replica)
+        self._reserved[key] = manifest
+
+    def release_launch(self, agent: str, *, deployment: str, replica: int = 0) -> None:
+        """Drop the share held by `reserve_launch` — 기동이 끝났거나 실패 · 취소됐다."""
+        self._reserved.pop((deployment, agent, replica), None)
 
     def _watch(self, launched: LaunchedAgent, *, ready_once: bool = False) -> None:
         """Start this replica's health loop, when supervision is on.

@@ -834,6 +834,22 @@ def test_admit_accepts_fractional_cpu_that_exactly_fits_the_quota():
     agents.admit(worker, replica=2, deployment=TEST_DEPLOYMENT)
 
 
+def test_reserve_launch_refuses_a_replica_that_is_already_reserved():
+    """#908 qa — 덮어쓰면 먼저 끝난 쪽의 release 가 나중 기동의 몫까지 푼다."""
+    agents = launcher()
+    agents.reserve_launch(manifest(), deployment=TEST_DEPLOYMENT)
+
+    with pytest.raises(AaestroError) as excinfo:
+        agents.reserve_launch(manifest(), deployment=TEST_DEPLOYMENT)
+
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert excinfo.value.category is ErrorCategory.RUNTIME
+    # 거절된 쪽은 첫 예약을 건드리지 않는다 — 첫 기동의 release 만 놓는다
+    assert (TEST_DEPLOYMENT, manifest().name, 0) in agents._reserved
+    agents.release_launch(manifest().name, deployment=TEST_DEPLOYMENT)
+    agents.reserve_launch(manifest(), deployment=TEST_DEPLOYMENT)
+
+
 # --- 재부착이 세는 한도 (#649) ----------------------------------------------------
 
 
