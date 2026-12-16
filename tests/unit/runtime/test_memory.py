@@ -468,3 +468,59 @@ async def test_task_memory_refuses_unknown_arguments_itself():
 
     assert exc_info.value.code == ErrorCode.VAL_002
     assert inner.calls == []
+
+
+async def test_a_nul_search_with_no_declared_space_is_audited_as_undeclared():
+    """#1043 — space 가 없는 토큰의 검색 거절도 감사에 한 줄 (값 없음) 남는다."""
+    store = SqliteMemoryStore()
+    try:
+        service = MemoryService(store=store)
+        token = issue_token(manifest())
+        recall = Recall(indexes=IndexRegistry().indexes, store=store)
+        bare = ServiceMemoryAccess(service=service, recall=recall, token=token)
+
+        with pytest.raises(AaestroError) as exc_info:
+            await bare.search("zzmark\x00")
+
+        assert exc_info.value.code == ErrorCode.VAL_002
+        assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
+            ("search", "failed", "undeclared")
+        ]
+        assert "zzmark" not in repr(service.audit_log)
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["no_space", "with_space"])
+@pytest.mark.parametrize(
+    "kwargs",
+    [{"zzmark": 1}, {"filters": {"kinds": ["zzmark"]}}],
+    ids=["unknown_argument", "bad_filters"],
+)
+async def test_a_search_refused_before_the_index_is_audited_like_http(declared, kwargs):
+    """#1043 — 사전 검증 거절도 HTTP 의 본문 검증 거절과 같은 한 줄 · 같은 메트릭이다."""
+    from prometheus_client import CollectorRegistry
+
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics(registry=CollectorRegistry())
+    store = SqliteMemoryStore()
+    try:
+        service = MemoryService(store=store, metrics=metrics)
+        token = issue_token(manifest(**LOCAL) if declared else manifest())
+        recall = Recall(indexes={}, store=store, metrics=metrics)
+        adapter = ServiceMemoryAccess(service=service, recall=recall, token=token)
+
+        with pytest.raises(AaestroError) as exc_info:
+            await adapter.search("q", **kwargs)
+
+        assert exc_info.value.code == ErrorCode.VAL_002
+        # HTTP 의 record_malformed 와 같은 줄 — memory_space 는 비어 있다 (#1047 이 따로 다룬다)
+        assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
+            ("search", "failed", "")
+        ]
+        assert "zzmark" not in repr(service.audit_log)
+        labels = {"space": "undeclared", "op": "search", "status": "failed"}
+        assert metrics.registry.get_sample_value("aaestro_memory_operations_total", labels) == 1.0
+    finally:
+        store.close()
