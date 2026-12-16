@@ -51,7 +51,7 @@ _LABEL_LIMIT = 120
 _READ_CHUNK = 64 * 1024
 # O_NOFOLLOW: 마지막 구성 요소가 링크면 열지 않는다. O_NONBLOCK: 검사와 열기 사이에 FIFO 로
 # 바뀌어도 멈추지 않는다 (일반 파일에는 효과가 없다)
-_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
 
@@ -169,7 +169,7 @@ def read_skill_file(skill_fd: int) -> bytes:
         OSError: the file cannot be opened or read (the loader boundary converts it).
     """
     try:
-        fd = os.open(SKILL_FILE, _FILE_FLAGS, dir_fd=skill_fd)
+        fd = os.open(SKILL_FILE, FILE_FLAGS, dir_fd=skill_fd)
     except FileNotFoundError:
         raise SkillViolation(SKILL_FILE, "is missing") from None
     except OSError as err:
@@ -358,6 +358,7 @@ def _regular_size(info: os.stat_result, relative: str) -> int:
 
 
 __all__ = [
+    "FILE_FLAGS",
     "MAX_LINK_HOPS",
     "MAX_MODULE_DIRECTORY_LINKS",
     "MAX_SKILL_DEPTH",

@@ -842,7 +842,9 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
         draft = _parsed(body, Draft)
         """초안을 저장된 것과 함께 검증만 한다 — 아무것도 쓰지 않는다."""
         return _report(
-            author.validate(
+            # 모듈 해석 · 로드가 파일을 훑는다 — 서빙 루프를 세우지 않게 스레드에서
+            await asyncio.to_thread(
+                author.validate,
                 graphs=[_parsed(g, GraphTopology) for g in draft.graphs],
                 agents=[_parsed(a, AgentManifest) for a in draft.agents],
             )

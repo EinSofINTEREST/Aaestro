@@ -12,6 +12,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -20,6 +21,7 @@ from aaestro.core.agent import TaskMemory
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.tools import is_mcp_tool
 from aaestro.memory.tool import MEMORY_SEARCH_TOOL, run_memory_search
+from aaestro.modules.skill_view import SKILL_VIEW_TOOL, run_skill_view
 from aaestro.protocols.a2a.tool import ASK_PEER_TOOL, run_ask_peer
 
 if TYPE_CHECKING:
@@ -27,6 +29,7 @@ if TYPE_CHECKING:
 
     from aaestro.core.agent import MemoryAccess
     from aaestro.core.skill import SkillContext
+    from aaestro.modules.skillpack import LoadedSkillpack
     from aaestro.modules.skillset import LoadedSkillset
     from aaestro.protocols.a2a.client import A2AClient
     from aaestro.protocols.mcp.client import McpClient
@@ -53,6 +56,8 @@ class AgentToolRegistry:
 
     agent: str
     skillsets: Sequence[LoadedSkillset] = ()
+    skillpacks: Sequence[LoadedSkillpack] = ()
+    """모델에 노출하는 skill — 없으면 `skill_view` 는 등록되지 않은 tool 이다 (#1025)."""
     mcp: McpClient | None = None
     memory: MemoryAccess | None = None
     peers: A2AClient | None = None
@@ -102,6 +107,12 @@ class AgentToolRegistry:
         if name == ARTIFACT_READ_TOOL:
             # 원문 저장소가 없어도 등록된다 — 거절은 run_artifact_read 가 한다 (ART_001)
             return await run_artifact_read(ctx.artifacts, dict(arguments))
+
+        if name == SKILL_VIEW_TOOL:
+            if not any(pack.skills for pack in self.skillpacks):
+                raise unknown_tool(name, self.agent)
+            # 파일을 읽을 때마다 경로를 다시 검증하는 블로킹 I/O 다 — 이벤트 루프를 쥐지 않게
+            return await asyncio.to_thread(run_skill_view, self.skillpacks, dict(arguments))
 
         if is_mcp_tool(name):
             if self.mcp is None:

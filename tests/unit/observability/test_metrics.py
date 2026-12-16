@@ -111,6 +111,7 @@ def test_metric_contract_snapshot():
             "kind": "counter",
             "labels": ["agent", "source", "tool", "status"],
         },
+        "aaestro_skill_views_total": {"kind": "counter", "labels": ["agent", "skill"]},
         "aaestro_mcp_tool_calls_total": {
             "kind": "counter",
             "labels": ["agent", "server", "tool", "status"],

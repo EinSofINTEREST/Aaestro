@@ -107,6 +107,12 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         "Tool calls by source and status",
     ),
     MetricSpec(
+        "aaestro_skill_views_total",
+        "counter",
+        ("agent", "skill"),
+        "skill_view calls by skill (declared name or unknown)",
+    ),
+    MetricSpec(
         "aaestro_mcp_tool_calls_total",
         "counter",
         ("agent", "server", "tool", "status"),

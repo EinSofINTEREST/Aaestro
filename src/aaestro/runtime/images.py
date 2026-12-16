@@ -64,7 +64,7 @@ BASE_IMAGE_PREFIX = "aaestro/agent-base:"
 IMAGE_PREFIX = "aaestro/agent-"
 MANIFEST_NAME = "manifest.yaml"
 MODULES_NAME = "modules"
-MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "decisionsets")
+MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "skillpacks", "decisionsets")
 
 SKELETON_DOCKERFILE = f"""\
 # 스켈레톤 기본 — 재료에 Dockerfile 이 없을 때 쓴다 (#265).
@@ -1023,7 +1023,9 @@ class ImageBuilder:
         roots = [
             (module_type, root)
             for module_type in MODULE_TYPES
-            if (root := self.catalog.roots.for_type(module_type)).is_dir()
+            # 루트를 설정하지 않은 종류 (skillpacks · decisionsets 는 선택) 는 건너뛴다
+            if getattr(self.catalog.roots, module_type) is not None
+            and (root := self.catalog.roots.for_type(module_type)).is_dir()
         ]
         # 복사는 링크를 따라가므로 루트 밖 링크는 호스트 파일을 이미지에 싣는다 (#994).
         # 복사 단위인 종류 루트를 containment 루트로 삼아 복사하기 전에 전부 검사한다
@@ -1035,10 +1037,30 @@ class ImageBuilder:
             shutil.copytree(root, modules / module_type, dirs_exist_ok=True)
 
 
+def _reject_hard_links(root: Path) -> None:
+    """루트 아래 여러 번 링크된 일반 파일과 특수 파일을 거절한다 (Skillpack Rules 4)."""
+    for directory, _, filenames in os.walk(root, onerror=_raise):
+        for name in filenames:
+            path = Path(directory) / name
+            info = path.lstat()
+            # 파일 이름은 신뢰하지 않는 입력이라 싣지 않는다 (Skillpack Rules 7)
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                raise SkillViolation("files", "hard-linked file is not allowed")
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                raise SkillViolation("files", "special file is not allowed")
+
+
+def _raise(err: OSError) -> None:
+    raise err
+
+
 def _check_root_links(root: Path, module_type: str) -> None:
     """종류 루트의 링크가 루트 밖에 닿으면 ``MOD_003`` — 레지스트리 Containment 와 같은 규칙."""
     try:
         check_links(root, scope="module")
+        if module_type == "skillpacks":
+            # copytree 는 하드링크를 새 파일로 복사한다 — 호스트 파일 내용이 이미지에 실린다
+            _reject_hard_links(root)
     except SkillViolation as violation:
         # safe_label 은 범주 C* 만 바꾼다 — 줄 구분자 (U+2028 등) 가 남아 한 번 더 거른다
         problem = printable_label(violation.problem)

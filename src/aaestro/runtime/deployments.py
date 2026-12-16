@@ -596,7 +596,7 @@ MANIFEST_MOUNT_PATH = f"{DECLARATION_MOUNT_PATH}/manifest.yaml"
 MODULES_MOUNT_PATH = "/app/modules"
 """agentd 의 기본 `AAESTRO_ROOT` 아래 모듈 자리 — base 이미지 계약."""
 
-MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "decisionsets")
+MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "skillpacks", "decisionsets")
 
 IMAGE_CODE_PATH = "/app"
 """base 이미지의 WORKDIR — agentd 매니페스트 · 커스텀 에이전트 코드가 이미지에 실리는 자리."""
@@ -931,8 +931,13 @@ class DeploymentManager:
         async with self._declarations_held(graph_name):
             overrides = dict(model_overrides or {})
             topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
-            report = self.author.validate(
-                graphs=[topology], with_saved_graphs=False, deploying=True
+            # 모듈 로드가 파일을 훑는다 — 취소돼도 끝까지 기다려 선언 잠금이 먼저 풀리지 않게 한다
+            report = await _settle_on(
+                held,
+                self.author.validate,
+                graphs=[topology],
+                with_saved_graphs=False,
+                deploying=True,
             )
             if not report.ok:
                 raise AaestroError(
@@ -2533,6 +2538,9 @@ class DeploymentManager:
             }
         ]
         for module_type in MODULE_TYPES:
+            # 루트를 설정하지 않은 종류는 건너뛴다 — for_type 은 MOD_001 을 던진다
+            if getattr(roots, module_type) is None:
+                continue
             root = roots.for_type(module_type).resolve()
             if root.is_dir():
                 mounts.append(

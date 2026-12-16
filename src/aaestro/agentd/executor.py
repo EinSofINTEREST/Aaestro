@@ -72,7 +72,7 @@ from aaestro.core.markers import (
     defang,
 )
 from aaestro.core.skill import SkillContext
-from aaestro.core.tools import UNREGISTERED_TOOL_CODES, is_mcp_tool
+from aaestro.core.tools import UNKNOWN_TOOL, UNREGISTERED_TOOL_CODES, is_mcp_tool
 from aaestro.decision.uses import (
     NODE,
     TOOL_GATE,
@@ -83,6 +83,7 @@ from aaestro.decision.uses import (
     screen_memories,
 )
 from aaestro.modules.boundary import DELIVERY_NOTICE, PEER_DELIVERY_NOTICE, TASK_CONTEXT
+from aaestro.modules.skill_view import SKILL_VIEW_TOOL, SkillDocument
 from aaestro.observability.logging import mask_secrets
 from aaestro.protocols.a2a.tool import ASK_PEER_TOOL
 
@@ -420,6 +421,8 @@ class ModuleBinding:
     """기동(또는 리로드) 때 뜨지 못한 optional MCP 서버 — health 가 degraded 로 보고한다."""
     decision_uses: DecisionUses | None = None
     """decisionset 으로 해석한 결정 모델 쓰임 — 모듈이라 리로드가 다시 만든다 (#596)."""
+    skills: frozenset[str] = frozenset()
+    """선언된 skillpack 의 skill 이름 — ``skill_view`` 메트릭 라벨은 이 안의 이름만 쓴다 (#1025)."""
 
 
 class Executor:
@@ -1210,6 +1213,8 @@ class Executor:
         if reason is not None:
             content = f"gated: {reason}"
             return content, ToolOutcome(call_id=call.id, content=content, is_error=True), (0, 0)
+        if call.name == SKILL_VIEW_TOOL:
+            self._record_skill_view(call, binding)
         timeout = self._tool_timeout(call.name, task, binding)
         try:
             result = await asyncio.wait_for(
@@ -1276,6 +1281,14 @@ class Executor:
         """tool 호출을 메트릭에 남긴다 — telemetry 미주입 시 무동작."""
         if self._services.telemetry is not None:
             self._services.telemetry.tool_called(tool=tool, status=status, registered=registered)
+
+    def _record_skill_view(self, call: ToolCall, binding: ModuleBinding) -> None:
+        """skill_view 호출을 skill 별로 센다 — 선언 밖 이름은 모델이 고른 값이라 unknown (#336)."""
+        if self._services.telemetry is None:
+            return
+        name = call.arguments.get("name")
+        skill = name if isinstance(name, str) and name in binding.skills else UNKNOWN_TOOL
+        self._services.telemetry.skill_viewed(skill=skill)
 
     def _cleanup(self) -> None:
         """취소 시 진행 중 자원을 정리한다."""
@@ -1996,7 +2009,10 @@ def _serialize_result(call: ToolCall, result: Any) -> tuple[ToolOutcome, Any, in
         content = _encodable(json.dumps(payload, ensure_ascii=False, default=str))
         value = json.loads(content)
     original_chars: int | None = None
-    if len(content) > MAX_TOOL_RESULT_CHARS:
+    # SKILL.md 본문은 MAX_SKILL_BODY_CHARS 로 묶였고 잘리면 지시가 반쪽이 된다 —
+    # skill_view 만 면제 (#1025)
+    exempt = call.name == SKILL_VIEW_TOOL and isinstance(payload, SkillDocument)
+    if len(content) > MAX_TOOL_RESULT_CHARS and not exempt:
         original_chars = len(content)
         notice = TOOL_RESULT_TRUNCATED.format(total=original_chars, limit=MAX_TOOL_RESULT_CHARS)
         # 잘린 본문은 JSON 이 아니므로 이벤트 값도 같은 글(문자열)로 맞춘다

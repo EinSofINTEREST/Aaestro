@@ -16,6 +16,7 @@ from aaestro.modules.skillpack import (
     SKILL_MD_RECOMMENDED_LINES,
     SkillpackLoader,
     parse_skill_md,
+    reject_skill_name_conflicts,
 )
 from aaestro.modules.skilltree import SkillViolation
 
@@ -1042,7 +1043,10 @@ def test_load_skill_directory_swapped_for_a_link_after_its_check_is_not_followed
     monkeypatch.setattr(
         skillpack,
         "bounded_scandir",
-        lambda directory, limit: [SwappedAfterStat(e) for e in real_listing(directory, limit)],
+        lambda directory, limit: [
+            SwappedAfterStat(e) if isinstance(directory, int) else e
+            for e in real_listing(directory, limit)
+        ],
     )
 
     error = rejected(tmp_path)
@@ -1141,7 +1145,11 @@ def test_scan_reads_only_one_entry_past_the_file_limit(tmp_path, monkeypatch):
 def test_load_reads_only_one_entry_past_the_skill_limit(tmp_path, monkeypatch):
     make_pack(tmp_path)
     directory = EndlessDirectory()
-    monkeypatch.setattr(skilltree.os, "scandir", directory)
+    real = os.scandir
+    # skills/ 는 디스크립터로 열린다 — 팩 루트 (경로) 스캔은 진짜를 쓴다
+    monkeypatch.setattr(
+        skilltree.os, "scandir", lambda d: directory if isinstance(d, int) else real(d)
+    )
 
     assert "more than 50 entries" in rejected(tmp_path).message
     assert directory.consumed == skillpack.MAX_SKILLS_PER_PACK + 1
@@ -1331,3 +1339,101 @@ def test_catalog_reads_the_skillpack_declaration_once_per_listing(pack, tmp_path
     Catalog.under(tmp_path).modules("skillpacks")
 
     assert reads == [REF]
+
+
+# --- 팩 사이 skill 이름 충돌 -------------------------------------------------------------
+
+
+def test_reject_skill_name_conflicts_same_name_in_two_packs_raises_mod_002(tmp_path):
+    make_pack(tmp_path)
+    first = load(tmp_path)
+    second = first.model_copy(update={"ref": "skillpacks/other@1.0.0"})
+
+    with pytest.raises(AaestroError) as exc_info:
+        reject_skill_name_conflicts([first, second])
+
+    assert exc_info.value.code == "MOD_002"
+    assert exc_info.value.details == {
+        "skill": "demo",
+        "refs": [REF, "skillpacks/other@1.0.0"],
+    }
+
+
+def test_reject_skill_name_conflicts_distinct_names_pass(tmp_path):
+    make_pack(tmp_path)
+    first = load(tmp_path)
+    other = first.model_copy(update={"ref": "skillpacks/other@1.0.0", "skills": ()})
+
+    reject_skill_name_conflicts([first, other])
+
+
+def test_reject_skill_name_conflicts_single_pack_passes(tmp_path):
+    make_pack(tmp_path)
+    reject_skill_name_conflicts([load(tmp_path)])
+
+
+@pytest.mark.parametrize("where", ["", "skills"])
+def test_a_hard_linked_file_outside_the_skill_directories_is_rejected(tmp_path, where):
+    """팩 루트 직속과 skills/ 직속의 파일도 호스트 파일의 다른 이름일 수 있다."""
+    root = make_pack(tmp_path)
+    outside = tmp_path / "host-secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    os.link(outside, root / where / "leaked-name.md")
+
+    error = rejected(tmp_path)
+
+    assert "hard-linked" in str(error.details)
+    assert "leaked-name" not in str(error.details) + error.message
+    assert str(outside) not in str(error.details)
+
+
+@pytest.mark.parametrize("where", ["", "skills"])
+def test_a_single_link_file_outside_the_skill_directories_is_accepted(tmp_path, where):
+    root = make_pack(tmp_path)
+    (root / where / "README.md").write_text("notes", encoding="utf-8")
+
+    assert load(tmp_path).skills
+
+
+def test_a_special_file_in_the_pack_root_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    os.mkfifo(root / "pipe-name")
+
+    error = rejected(tmp_path)
+
+    assert "special file" in str(error.details)
+    assert "pipe-name" not in str(error.details) + error.message
+
+
+def test_the_pack_root_accepts_exactly_the_entry_limit(tmp_path):
+    root = make_pack(tmp_path)  # skillpack.yaml + skills/ = 2 항목
+    for index in range(skillpack.MAX_PACK_ROOT_ENTRIES - 2):
+        (root / f"note-{index:03d}.txt").write_text("x", encoding="utf-8")
+
+    assert load(tmp_path).skills
+
+
+def test_the_pack_root_rejects_one_entry_past_the_limit(tmp_path):
+    root = make_pack(tmp_path)
+    for index in range(skillpack.MAX_PACK_ROOT_ENTRIES - 1):
+        (root / f"note-{index:03d}.txt").write_text("x", encoding="utf-8")
+
+    error = rejected(tmp_path)
+
+    assert (
+        f"more than {skillpack.MAX_PACK_ROOT_ENTRIES} entries"
+        in error.details["errors"][0]["problem"]
+    )
+
+
+def test_the_pack_root_scan_reads_only_one_entry_past_the_limit(tmp_path, monkeypatch):
+    make_pack(tmp_path)
+    directory = EndlessDirectory()
+    real = os.scandir
+    # 경로로 여는 스캔 (팩 루트) 만 끝없는 대역으로 바꾼다
+    monkeypatch.setattr(
+        skilltree.os, "scandir", lambda d: directory if not isinstance(d, int) else real(d)
+    )
+
+    assert "more than 200 entries" in rejected(tmp_path).message
+    assert directory.consumed == skillpack.MAX_PACK_ROOT_ENTRIES + 1

@@ -149,7 +149,7 @@ spec:
     - ref: skillsets/summarize@0.1.0
 
   skillpacks:                   # Agent Skills 표준 디렉토리 묶음 — 04 Skillpack Modules. 선택.
-    - ref: skillpacks/docs@1.0.0  # 선언·배포 검증까지 — agentd 는 아직 쓰지 않고 기동 시 WARN 을 남긴다 (#374)
+    - ref: skillpacks/docs@1.0.0  # 기본 실행기가 skill 목록 + skill_view 로 노출 (04 점진 로딩) — 커스텀 entrypoint · echo 는 기동 WARN
 
   memory:                       # 컨텍스트 메모리 space — 09 참조
     spaces:

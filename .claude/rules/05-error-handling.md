@@ -553,6 +553,8 @@ aaestro_decision_unavailable_total{agent, provider, reason}         # reason: ti
 aaestro_tool_calls_total{agent, source, tool, status}    # source: skillset|mcp
                                                          #   tool: 이름 | "unknown" — 미등록 tool 은 모델이 고른 값이라 라벨로 쓰지 않는다 (#336).
                                                          #   에러 코드 (MOD_001 · MCP_002) 로 판별하므로 등록된 skill 이 직접 던진 MOD_001 도 unknown 으로 센다
+aaestro_skill_views_total{agent, skill}                  # skill_view 호출 (#1025) — skill: 선언된 skillpack skill 이름 | "unknown"
+                                                         #   (모델이 고른 이름이라 선언 밖은 라벨로 쓰지 않는다, #336). 결과와 무관하게 호출마다 센다 (실패한 호출도 센다 — 도구 게이트가 막아 실행되지 않은 호출은 세지 않는다, tool 메트릭과 같다)
 aaestro_mcp_tool_calls_total{agent, server, tool, status}
                                                          # tool: 이름 | "unknown" — 세션에 없는 tool (MCP_002) 은 모델이 고른 값이라 라벨로 쓰지 않는다 (#336).
                                                          #   재연결 뒤 목록에서 빠진 tool 의 MCP_002 도 unknown 으로 센다
