@@ -410,7 +410,7 @@ Memoryset 은 memory space 의 정책을 고정합니다: scope (`run | local | 
 | 무엇인가 | 프레임워크가 import 해 등록하는 Python tool | 모델이 읽는 지시문과 그것이 가리키는 파일 |
 | 형식 | Aaestro 전용 (`skillset.yaml` + `@skill` 함수) | 공개된 Agent Skills 표준 그대로 |
 | 로드 | 소유 에이전트의 컨테이너 안에서 코드를 import | 파일을 읽고 검증 — **아무것도 import 하거나 실행하지 않음** |
-| 모델이 보는 것 | 시그니처에서 생성된 tool 스키마 | 먼저 `name` + `description`, 활성화되면 본문 (#374) |
+| 모델이 보는 것 | 시그니처에서 생성된 tool 스키마 | 먼저 `name` + `description`, 필요할 때 `skill_view` 로 본문 |
 | Manifest 필드 | `spec.skillsets` | `spec.skillpacks` |
 
 ```
@@ -480,7 +480,7 @@ manifest 검증에서 거절됩니다.
 | YAML 리스트로 적은 `allowed-tools` | 표준은 공백으로 구분한 문자열로 정의합니다 |
 | `---` 로 시작하지 않는 `SKILL.md` | 표준은 frontmatter 를 요구합니다. `name` 과 `description` 이 없으면 skill 을 고를 근거가 없습니다 |
 | 심볼릭 링크인 `SKILL.md` | 검사한 것과 읽는 것이 같도록 파일 디스크립터로 읽습니다 (아래) |
-| 하드링크된 파일 | 그것이 다른 무엇의 이름인지 알 방법이 없습니다 |
+| 하드링크된 파일 (skill 디렉토리 밖의 팩 루트 · `skills/` 직속 파일 포함) | 그것이 다른 무엇의 이름인지 알 방법이 없습니다 |
 | 어느 에이전트도 참조하지 않는 깨진 팩 | 게시된 팩은 다른 모듈 타입과 같이 통째로 검증합니다 — 아니면 누군가 참조하는 날 드러납니다 |
 
 ### 경로 격리와 상한
@@ -507,8 +507,8 @@ skill 디렉토리는 밖에서 온 것일 수 있으므로 파일 이름과 링
 유일한 파일인 `SKILL.md` 는 링크를 따라가지 않는 디렉토리 디스크립터를 거쳐 엽니다 — 검사와
 읽기 사이에 파일이 링크로 바뀌면 따라가지 않고 거절합니다. 나머지는 `lstat` 만 합니다. 검증
 **뒤에** 모듈 트리를 고칠 수 있는 주체로부터는 지키지 않습니다. 게시된 버전 디렉토리의 불변성은
-규칙이지 강제가 아닙니다. 나중에 팩을 컨테이너로 복사 · 마운트하는 쪽 (#374) 은 실제로 복사하는
-트리를 다시 검증해야 합니다.
+규칙이지 강제가 아닙니다. 나중에 팩을 컨테이너로 복사 · 마운트하는 쪽은 실제로 복사하는
+트리를 다시 검증해야 합니다 (`skill_view` 는 읽을 때마다 경로를 다시 검증합니다).
 
 ### `scripts/` 는 신뢰 경계 안의 코드가 아니다
 
@@ -518,13 +518,33 @@ skill 디렉토리 안의 것을 **실행하거나 import 하지 않습니다**.
 취급하세요: 실행된다면 프레임워크가 아니라 에이전트가, 자기 컨테이너 안에서, 그 에이전트의
 권한으로 실행합니다.
 
-### 상태 — 선언과 검증까지
+### 점진 로딩 — skill 목록과 `skill_view`
 
-이번 릴리스는 선언까지입니다: 모듈 타입, 레지스트리, 카탈로그, manifest 필드, 배포 검증.
-**agentd 는 아직 스킬팩을 로드하지 않습니다** — `spec.skillpacks` 를 선언한 에이전트는
-배포되고 기동되지만 skill 이 모델에 노출되지 않고, 선언이 조용히 무시되지 않도록 agentd 가
-기동 시 `skillpacks declared but not loaded by this executor` 를 WARN 으로 남깁니다. 모델
-노출과 컨테이너 마운트는 #374 에서 다룹니다.
+기본 실행기는 skill 을 두 단계로 모델에 보입니다.
+
+1. **목록**: 선언된 모든 팩의 skill 마다 `name: description` 한 줄을 시스템 자리 **끝** 에 싣습니다
+   (프레임워크 지시, 빈 줄, 렌더된 `system`, 빈 줄, 목록 — 고정 머리말 `SKILLS_HEADER`).
+   제어 · 서식 · 줄 구분 문자는 공백으로 접어 한 줄로 만들고 `defang` 을 지납니다. 목록은 바인딩
+   시점에 고정되고 리로드 때 다시 만듭니다. skillpack 이 없으면 시스템 자리와 도구 목록은 그대로입니다.
+2. **`skill_view(name, path=None, offset=0)`**: 노출할 skill 이 있을 때만 광고하는 프레임워크 도구입니다.
+   이름은 늘 예약돼 같은 이름의 도구가 있으면 기동이 `MOD_002` 로 실패합니다. `path` 가 없으면 `SKILL.md`
+   본문 (frontmatter 제외) 전체를 돌려주며, 본문이 100,000자 (`MAX_SKILL_BODY_CHARS`) 로 묶여 있어 tool 결과 상한
+   (`MAX_TOOL_RESULT_CHARS`) 에서 면제됩니다 (`defang` · surrogate 치환은 그대로).
+   더 긴 본문은 기동 · 리로드가 `MOD_003` 으로 거절하고, 로드 뒤 상한을 넘게 바뀐 본문은 읽을 때 tool 실패가
+   됩니다 (`details` 는 skill · 길이 · 상한만, 본문은 싣지 않습니다). `path` 는 skill 루트
+   기준 상대 경로이고 `offset` 으로 조각을 읽습니다 (조각 16000자 시작, 직렬화 19000자 상한,
+   `next_offset` · `total_chars`). 읽을 때마다 경로를 다시 검증합니다 — 링크는 구성 요소마다
+   `skilltree.follow_link`, 마지막 파일은 `O_NOFOLLOW` fd 사슬, 하드링크와 1 MiB 초과는 거절합니다.
+   잘못된 인자 · 모르는 skill · 루트 밖 경로 · 없는 파일은 `VAL_001` / `VAL_002`, 트리 규칙 위반 · 읽기
+   실패는 `MOD_003` 이며 받은 값은 싣지 않습니다. 실패는 tool 실패로 모델에 돌아갑니다. 호출은
+   `aaestro_skill_views_total{agent, skill}` 로 셉니다.
+
+팩 사이의 skill 이름 충돌은 agentd 기동과 배포 검증 모두 `MOD_002` 로 거절합니다. declarative 에이전트는 팩을
+`/app/modules/skillpacks` 에 읽기 전용으로 마운트하고, 커스텀 이미지는 빌드 컨텍스트로 복사합니다 (링크 검사
+포함). ref 단위로 좁히는 것은 #435 입니다. 프레임워크는 `scripts/` 를 실행하지 않습니다 — `spec.entrypoint` 없는
+에이전트에 `scripts/` 가 든 skill 의 팩을 붙이면 배포 검증이 **경고** 합니다. 커스텀 entrypoint · echo 실행기는
+skill 을 노출하지 않으므로 기동 시 `skillpacks declared but not loaded by this executor` 를 WARN 으로 남깁니다.
+claude-code 에이전트 쪽 표준 경로 배치 · 자격증명 볼륨 · 실 스택 확인은 #374 에 남습니다.
 
 ## 그래프
 
@@ -642,7 +662,7 @@ spec:
   따라가는 참조다. 설정이 없으면 `summarize` 를 선언한 그래프는 배포 검증과
   run 시작에서 거절된다 (`GRAPH_001`, 메시지가 설정 키를 말한다). **정리**: 자동 정리는 없다 — 운영자가
   `aaestro state-artifacts-prune` 을 (cron 등으로) 돌려 `orchestrator.state_artifact_retention_days`
-  (기본 30) 가 지난 원문을 지운다. 진행 중 (running · draining) run 의 원문은 남기고, run 저장소
+  (기본 30) 가 지난 원문을 지운다. 끝나지 않은 (running · draining · 승인 결정 대기) run 의 원문은 남기고, run 저장소
   (`orchestrator.run_store`) 를 읽지 못하면 아무것도 지우지 않고 실패한다. orchestrator 가 그 run 을 재개 · 압축하는 중에는 실행하지 않는다 (cron 시각을 피한다).
 - **요약 호출**: 오케스트레이터가 `compactor` 에이전트를 runtime 으로 한 번 부르고, 템플릿은
   이름으로 고른다 (태스크의 `node_id` 로 보낸다). 에이전트는 같은 그래프의 노드 에이전트여야
@@ -740,6 +760,33 @@ connections:
   `within_budget=false` 가 남는다.
 - `reference` 는 `orchestrator.state_artifact_root` 가 필요하다 — 없으면 배포 검증과 run 시작에서 `GRAPH_001` 이다.
   `response_budget` 은 접근 레지스트리가 필요하다 (토큰 모드는 `VAL_002`).
+
+### 노드 승인
+
+노드가 `approval: before` 를 선언하면 그 노드는 실행되기 **전에** 멈추고 사람이 결정한다 (#362, #1001). mission 그래프의
+에이전트 노드만 선언할 수 있고, 이번 단계는 `before` 만 구현한다.
+
+```yaml
+nodes:
+  - id: publisher
+    agent: agents/writer@0.4.0
+    approval: before
+    approval_timeout_s: 3600    # 선택 — 게이트의 deadline 에 기록만 한다
+```
+
+- **스키마.** `approval` 은 `before` 만 받는다. `approval: after` 는 `VAL_002` 다 (아직 구현 전). `approval_timeout_s` 는
+  양수이고 유한한 수여야 하며 `approval` 이 있어야 한다. 서브그래프 노드 · decision 노드 · service 그래프의 `approval`
+  은 `VAL_002` 다. 아직 게이트를 만료시키는 것은 없다 — timeout 은 게이트의 `deadline` 에 적힐 뿐이다.
+- **영속 checkpointer 가 필요하다.** 대기는 checkpoint 에서 이어 가므로 `approval` 노드가 있는 그래프는
+  `orchestrator.checkpointer` 가 `memory` 면 `GRAPH_001` 이다 — 배포 검증에서, 그리고 run 제출 · 재개 · fork 에서 다시
+  (run 저장소가 없을 때도). 로컬 `aaestro run` · `deploy` · `validate` 도 설정의 같은 값을 읽고, 설정 디렉토리가 없으면
+  `memory` 로 보아 거절한다.
+- **대기.** run 은 `waiting_human` 이 되어 게이트 (id 는 대기마다 새것) 를 기록하고 임대와 슬롯을 놓는다. 게이트는
+  state 필드별 추정 토큰만 싣고 값은 싣지 않는다.
+- **결정** (`approve` · `reject` · `edit` — [API](api.md#post-v1runsrun_iddecisions), CLI `run-decide`) 은 같은 thread 를
+  게이트 노드부터 잇는다. 앞 노드는 다시 돌지 않는다. `reject` 는 run 을 `stopped` 로 끝낸다. 대기 중인 run 을 drain 하면
+  게이트를 닫고 정지한다.
+- `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
 
 ## 에이전트 — 모델 회복력
 

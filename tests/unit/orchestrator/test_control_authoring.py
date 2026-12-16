@@ -468,3 +468,20 @@ async def test_a_route_waiting_on_the_declaration_lock_does_not_stall_other_requ
         await asyncio.gather(request, reached, return_exceptions=True)  # 끝난 것의 예외도 회수한다
     assert request.done(), f"{route} did not finish after the lock was released"
     assert request.result().status_code == expected
+
+
+async def test_validate_runs_the_author_off_the_event_loop_thread(api, monkeypatch):
+    """모듈 로드가 파일을 훑는다 — 서빙 루프에서 부르면 그동안 다른 요청이 선다."""
+    seen: list[int] = []
+    original = Author.validate
+
+    def recording(self, *args, **kwargs):
+        seen.append(threading.get_ident())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Author, "validate", recording)
+
+    response = await api.post("/v1/validate", json={"graphs": [graph_doc("draft")]})
+
+    assert response.status_code == 200
+    assert seen and threading.get_ident() not in seen

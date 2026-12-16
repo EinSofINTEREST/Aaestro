@@ -638,10 +638,11 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
 - Deployments do not hold agent names. The same graph — or another graph that shares an agent — can
   be deployed again while the first deployment is live: each deployment gets its own id, containers,
   MCP sidecars, sidecar networks, A2A ports and tokens. The group quota counts each deployment's
-  real resources. `409` (`RT_010`) is left for four cases: the same replica launched twice **inside one
+  real resources. `409` (`RT_010`) is left for five cases: the same replica launched twice **inside one
   deployment** (`details.replica`), a request that names no deployment when several run the agent
   (direct requests, resuming an old run record), a deploy whose start a teardown cancelled
-  (`details.deployment_id`, see `DELETE` below), and a container name the name table already holds for another key (a hash collision or an adopted former name). A deployment id is created in the deployment store only if it is
+  (`details.deployment_id`, see `DELETE` below), a deploy that another control plane sharing the store
+  tore down while it was starting (`details.deployment_id`, see `DELETE` below), and a container name the name table already holds for another key (a hash collision or an adopted former name). A deployment id is created in the deployment store only if it is
   not there yet; on a collision the deploy fails with a retryable `STOR_003` and nothing was started —
   send it again for a new id.
 - `503` (`RT_002`) — an agent never became healthy before the deadline. Marked retryable:
@@ -669,7 +670,11 @@ off, `409` (`RT_010`) instead of a late `ready`; if it was already rolling back 
 the teardown does not cut that rollback but waits for it, and the deploy gets that failure's own code;
 if it had just written `ready`, the deploy gets `ready` and the record still ends `stopped`. A `starting`
 deployment driven by another process, or left by one that died, has no start here to cancel: the
-teardown runs as before.
+teardown runs as before. A start in another control plane sharing the store writes `ready` (and its
+rollback writes `failed` or `lost`) only over the record it wrote itself, so it never overwrites the
+`stopped` or `lost` this teardown recorded: it rolls back what it started instead, and its deploy request
+gets `409` (`RT_010`). If that rollback cannot remove what it started, it writes `lost` over this
+teardown's `stopped` so the next teardown removes the rest. Until then its containers can run — at most until its health deadline.
 Stopping the control plane also waits for teardowns in progress before it exits — shutdown
 waits, without a limit, for every request still being served, a teardown included. If the
 process is killed before they finish, the deployment is not recorded as `stopped`: after the
@@ -866,7 +871,9 @@ with the same id, exactly one wins and the other gets `409`.
 ### `GET /v1/runs`, `GET /v1/runs/{run_id}`
 
 The listing takes `?mode=mission|service`. Each run carries `deployment_id` — the deployment it runs
-on, `null` for a record stored before deployments were recorded. A single run adds two fields once it has finished
+on, `null` for a record stored before deployments were recorded. A run waiting on an approval gate
+(`waiting_human`) carries `pending` — the gate's id, node and request time, without any values; it is `null`
+otherwise. A single run adds two fields once it has finished
 **in this process**: `state` (the final graph state) and `error`. After a control plane
 restart the record survives but that final state does not — durable state lives in the
 checkpointer.
@@ -875,7 +882,8 @@ checkpointer.
 
 Asks a run to stop after its current iteration and returns immediately with
 `drain_requested: true`. The run reaches `stopped` on its own; poll `GET` to see it. Draining
-is how a service run is stopped — there is no kill.
+is how a service run is stopped — there is no kill. A run waiting on an approval gate has no process
+driving it: draining it closes the gate as `drained` and the run goes straight to `stopped`.
 
 ### `POST /v1/runs/{run_id}/resume`
 
@@ -1081,6 +1089,57 @@ did stays done:
 
 Patch the state, not the world: if a node before the fork point sent something it should not have,
 the fork does not retract it.
+
+### `GET /v1/runs/{run_id}/gate`
+
+Shows the approval gate a run waits on, with a preview of the state to decide on. A node that declares
+`approval: before` ([modules.md](modules.md#node-approval)) stops before it runs and the run becomes
+`waiting_human`.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/gate
+```
+
+The answer carries `run_id`, `gate_id`, `node_id`, `kind`, `iteration`, `requested_at`, `deadline` (set only
+when the node declares `approval_timeout_s`, and recorded only — nothing expires it yet) and `state`: for every state
+field `{preview, truncated, tokens}`, where `preview` is the first 2000 characters of the field's JSON. Reserved
+channels (names starting with `_`) are left out. The values are in this response only — they are not logged.
+When the checkpointer is not durable the preview is empty. A run that is unknown or not waiting is `404`
+(`NF_001`). Like the other run routes it is absent without `orchestrator.deployment_store`.
+
+### `POST /v1/runs/{run_id}/decisions`
+
+Records a human decision on the gate a run waits on, and returns at once.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"gate_id": "…", "verdict": "edit", "by": "alice", "state_patch": {"plan": "use 2024"}}' \
+  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/decisions
+```
+
+| Field | |
+|---|---|
+| `gate_id` | The gate being decided — from `GET …/gate`. Required, a well-formed identifier. A gate id is new for every wait. |
+| `verdict` | `approve`, `reject` or `edit`. |
+| `by` | Who decides, for the audit trail. Required; the same rule and the same caveat as the `by` of a [steer](#post-v1runsrun_idsteer) (the caller's claim). |
+| `reason` | Optional, at most 1000 characters, no control characters. |
+| `state_patch` | Optional object, for `edit`. It goes through the same checks as a [fork](#post-v1runsrun_idfork) patch **before** the decision is recorded. |
+
+`202`: `{"run_id", "gate_id", "verdict", "decided_at", "status"}`. `status` is `running` for `approve` and `edit`
+(the same thread continues from the gate node — the nodes before it do not run again, and node task ids stay the
+same) and `stopped` for `reject`. Only one decision wins per gate. The audit log line `approval decision recorded`
+carries field names, never the patch or the reason.
+
+| Status | Code | When |
+|---|---|---|
+| `404` | `NF_001` | The run is unknown. |
+| `409` | `GRAPH_006` | The run is not waiting, the gate id is not the one it waits on, the gate was already decided, or this decision lost a race with another. |
+| `409` | `GRAPH_001` | No run slot is free to continue the run. The decision is **not** recorded — try again. |
+| `400` | `VAL_002` | The body is malformed or has an unknown key, `by` or `gate_id` breaks its rule, `reason` is too long, or the `state_patch` fails the fork checks. |
+
+While a run waits it holds no lease and no slot. A [resume](#post-v1runsrun_idresume) does not take a waiting run
+(`409`, `GRAPH_006`) — only a decision continues it. `aaestro_approval_decisions_total{graph, verdict}` counts
+decisions (`approve`, `reject`, `edit`, and `drained` for a drained wait).
 
 ### `POST /v1/runs/{run_id}/steer`
 
@@ -2562,12 +2621,18 @@ applies the budget of the `caller → callee` connection in the caller's graph a
 | `GET /v1/runs/{id}/checkpoints` | `aaestro run-checkpoints <id> [--iteration N]` |
 | `POST /v1/runs/{id}/fork` | `aaestro run-fork <id> --checkpoint <id> [--patch '<json object>'] [--run-id <new id>] [--iteration N] [--inherit-run-memory]` |
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
+| `GET /v1/runs/{id}/gate` | `aaestro run-gate <id>` |
+| `POST /v1/runs/{id}/decisions` | `aaestro run-decide <id> --verdict approve\|reject\|edit [--by <who>] [--gate <id>] [--reason <text>] [--patch '<json object>']` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
 | `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L] [--deployment <id>]` |
 | `GET /v1/tasks` · `GET /v1/agents/{name}/tasks` | `aaestro agent-tasks [<name>] [--deployment <id>]` |
 | `POST /v1/agents/{name}/steer` | `aaestro agent-steer <name> "<text>" [--task <ref>] [--by <who>] [--deployment <id>]` |
 | `GET /v1/agents/{name}/steers/{id}` | `aaestro agent-steer-status <name> <steer id> [--deployment <id>]` |
+
+`run-decide` without `--gate` first reads the gate the run waits on and decides that one; `--by` defaults to
+`operator`. `aaestro run --deployment …` that is waiting for the run stops when the run becomes
+`waiting_human` and exits with code `3`, neither a success nor a failure — decide with `run-gate` and `run-decide`.
 
 These commands take `--control-url` and `--control-token` (or `AAESTRO_CONTROL_TOKEN`).
 `agent-push` reads a directory, skips cache directories such as `__pycache__`, and refuses

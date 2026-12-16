@@ -75,6 +75,9 @@ EXIT_FAILED = 1
 
 EXIT_USAGE = 2
 
+EXIT_WAITING = 3
+"""승인 게이트에서 사람의 결정을 기다린다 — 실패도 완료도 아니라 스크립트가 따로 분기한다 (#362)."""
+
 BUILD_POLL_S = 2.0
 """`agent-build --wait` 의 조회 간격 — 빌드는 분 단위라 촘촘히 물을 이유가 없다."""
 
@@ -93,6 +96,7 @@ def validate_root(
     a2a_port_range: tuple[int, int] | None = None,
     providers: frozenset[str] | None = None,
     state_artifacts: bool = False,
+    durable_checkpointer: bool = True,
     catalog: Catalog | None = None,
     host_cpu_cores: float | None = None,
     host_memory_bytes: int | None = None,
@@ -114,6 +118,7 @@ def validate_root(
         providers=providers,
         # state 압축(summarize)의 원문 저장소가 있는지 — 없으면 그런 그래프는 거절된다 (#371)
         state_artifacts=state_artifacts,
+        durable_checkpointer=durable_checkpointer,
         # 호스트 총량 상한 — 서버와 같은 설정을 읽어 "로컬은 통과, 배포는 거절" 을 막는다 (#646)
         host_cpu_cores=host_cpu_cores,
         host_memory_bytes=host_memory_bytes,
@@ -224,6 +229,7 @@ def cmd_deploy(args: argparse.Namespace) -> int:
         a2a_port_range=args.a2a_port_range,
         providers=args.providers,
         state_artifacts=state_artifact_root_for(args) is not None,
+        durable_checkpointer=durable_checkpointer_for(args),
         catalog=catalog,
         **host_limits_for(args),
         **decision_providers_for(args),
@@ -295,6 +301,7 @@ def cmd_validate(args: argparse.Namespace) -> int:
         a2a_port_range=args.a2a_port_range,
         providers=args.providers,
         state_artifacts=state_artifact_root_for(args) is not None,
+        durable_checkpointer=durable_checkpointer_for(args),
         catalog=catalog,
         **host_limits_for(args),
         **decision_providers_for(args),
@@ -445,6 +452,18 @@ def state_artifact_root_for(args: argparse.Namespace) -> str | None:
         return None
     root: str | None = orchestrator_config(args).state_artifact_root
     return root
+
+
+def durable_checkpointer_for(args: argparse.Namespace) -> bool:
+    """Whether the configured checkpointer outlives the process (#1001).
+
+    설정의 ``orchestrator.checkpointer`` 가 memory 가 아닌지 — 서버가 열 checkpointer 의 종류와
+    같은 설정 키다. 설정 디렉토리가 없으면 기본값 (memory) 이다.
+    """
+    if not Path(getattr(args, "config_dir", DEFAULT_CONFIG_DIR)).is_dir():
+        return False
+    kind: str = orchestrator_config(args).checkpointer
+    return kind != "memory"
 
 
 def host_limits_for(args: argparse.Namespace) -> dict[str, Any]:
@@ -629,7 +648,7 @@ def cmd_state_artifacts_prune(args: argparse.Namespace) -> int:
         return [
             (record.graph, generation)
             for record in run_store.list()
-            if record.live
+            if record.unfinished
             for generation in run_generations(record.run_id)
         ]
 
@@ -689,6 +708,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         [topology],
         providers=args.providers,
         state_artifacts=state_artifact_root is not None,
+        durable_checkpointer=durable_checkpointer_for(args),
         catalog=catalog,
         **host_limits_for(args),
         **decision_providers_for(args),
@@ -825,7 +845,8 @@ def _finished_statuses() -> frozenset[str]:
     """서버 계약에서 끌어온다 — 여기 따로 적으면 `RunStatus` 와 어긋난 채 남는다."""
     from aaestro.orchestrator.run import RunStatus
 
-    live = (RunStatus.RUNNING, RunStatus.DRAINING)
+    # 결정 대기는 끝난 것이 아니다 — 기다림 루프가 따로 갈라 EXIT_WAITING 으로 돌려준다
+    live = (RunStatus.RUNNING, RunStatus.DRAINING, RunStatus.WAITING_HUMAN)
     return frozenset(str(s) for s in RunStatus if s not in live)
 
 
@@ -836,6 +857,8 @@ def _run_on_deployment(args: argparse.Namespace, payload: dict[str, Any]) -> int
     ``GET /v1/runs/{id}`` 로 본다. service run 은 끝이 없으므로 기다리지 않는다.
     """
     import time
+
+    from aaestro.orchestrator.run import RunStatus
 
     try:
         client = _control_client(args)
@@ -850,6 +873,9 @@ def _run_on_deployment(args: argparse.Namespace, payload: dict[str, Any]) -> int
         finished = _finished_statuses()
         current = submitted
         while current.get("status") not in finished:
+            if current.get("status") == str(RunStatus.WAITING_HUMAN):
+                emit(current, as_json=args.json)
+                return EXIT_WAITING
             if time.monotonic() >= deadline:
                 emit({**current, "error": "timed out waiting for the run"}, as_json=args.json)
                 return EXIT_FAILED
@@ -1057,6 +1083,40 @@ def cmd_run_fork(args: argparse.Namespace) -> int:
         },
         as_json=args.json,
     )
+    return EXIT_OK
+
+
+def cmd_run_gate(args: argparse.Namespace) -> int:
+    """Show the approval gate a run waits on, with a preview of the state to decide on (#362)."""
+    try:
+        gate = _control_client(args).gate(args.run_id)
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    emit(gate, as_json=args.json)
+    return EXIT_OK
+
+
+def cmd_run_decide(args: argparse.Namespace) -> int:
+    """Record a decision on a waiting run's approval gate (#362).
+
+    ``--gate`` 를 생략하면 지금 기다리는 게이트를 먼저 조회해 그 id 로 결정합니다.
+    """
+    try:
+        client = _control_client(args)
+        gate_id = args.gate or client.gate(args.run_id)["gate_id"]
+        result = client.decide(
+            args.run_id,
+            gate_id,
+            args.verdict,
+            by=args.by,
+            reason=args.reason,
+            state_patch=args.patch,
+        )
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    emit(result, as_json=args.json)
     return EXIT_OK
 
 
@@ -1608,6 +1668,8 @@ def build_parser() -> argparse.ArgumentParser:
             "list the checkpoints a run can fork from",
         ),
         ("run-fork", cmd_run_fork, "start a new run from a checkpoint, with a state patch"),
+        ("run-gate", cmd_run_gate, "show the approval gate a run is waiting on"),
+        ("run-decide", cmd_run_decide, "approve, reject or edit a run's waiting approval gate"),
     ):
         command = subcommands.add_parser(name, help=helptext)
         if name != "run-list":
@@ -1623,6 +1685,27 @@ def build_parser() -> argparse.ArgumentParser:
             )
             command.add_argument(
                 "--by", default=None, help="who issues it, for the audit trail (default: operator)"
+            )
+        if name == "run-decide":
+            command.add_argument(
+                "--verdict",
+                required=True,
+                choices=["approve", "reject", "edit"],
+                help="the decision to record",
+            )
+            # 서버의 DecisionRequest.by 가 필수라 클라이언트가 기본값을 채운다
+            command.add_argument(
+                "--by", default="operator", help="who decides, for the audit trail"
+            )
+            command.add_argument(
+                "--gate", default=None, help="gate id (default: the gate the run waits on now)"
+            )
+            command.add_argument("--reason", default="", help="why, for the audit trail")
+            command.add_argument(
+                "--patch",
+                type=json_object,
+                default=None,
+                help="state patch as a json object (edit only)",
             )
         if name in ("run-checkpoints", "run-fork"):
             command.add_argument(

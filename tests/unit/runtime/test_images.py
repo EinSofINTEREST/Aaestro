@@ -315,6 +315,18 @@ async def test_a_build_carries_the_decisionsets_root(builder, workspace, docker)
     assert "modules/decisionsets/triage/0.1.0/decisionset.yaml" in docker.contexts[0]
 
 
+async def test_a_build_carries_the_skillpacks_root(builder, workspace, docker):
+    """#1025 — 빌드 컨텍스트에 skillpacks 가 실려야 구운 이미지의 agentd 가 팩을 읽는다."""
+    write(
+        workspace / "modules" / "skillpacks" / "docs" / "1.0.0" / "skillpack.yaml",
+        {"kind": "Skillpack"},
+    )
+
+    await builder.build("custom")
+
+    assert "modules/skillpacks/docs/1.0.0/skillpack.yaml" in docker.contexts[0]
+
+
 async def test_the_baked_manifest_is_the_declared_file_byte_for_byte(builder, workspace, docker):
     """재직렬화는 flow 스타일과 주석을 잃고 크기가 부푼다 (#795)."""
     raw = (
@@ -1956,7 +1968,7 @@ async def test_two_starts_waiting_on_the_previous_build_claim_once(gated):
 
 # --- 빌드 컨텍스트의 링크 containment (#994) ----------------------------------------------
 
-LINK_KINDS = ("skillsets", "promptsets", "memorysets", "decisionsets")
+LINK_KINDS = ("skillsets", "promptsets", "memorysets", "skillpacks", "decisionsets")
 SECRET = "host-secret-content"
 
 
@@ -2167,3 +2179,52 @@ def test_a_dockerfile_ending_in_a_comment_takes_the_install_step():
 
     check_dockerfile(result)
     assert result.endswith(images._INSTALL_REQUIREMENTS)
+
+
+def test_module_types_match_the_deployment_mounts():
+    """두 상수가 갈리면 마운트하는 종류와 굽는 종류가 어긋난다 (#1025)."""
+    from aaestro.runtime import deployments, images
+
+    assert images.MODULE_TYPES == deployments.MODULE_TYPES
+
+
+async def test_a_hard_linked_skillpack_file_fails_the_build_before_docker(
+    builder, workspace, docker, tmp_path_factory
+):
+    """copytree 는 하드링크를 새 파일로 복사한다 — 루트 밖 호스트 파일이 이미지에 실린다."""
+    outside = tmp_path_factory.mktemp("outside")
+    secret = outside / "secret.txt"
+    secret.write_text(SECRET, encoding="utf-8")
+    pack = workspace / "modules" / "skillpacks" / "pack" / "0.1.0"
+    pack.mkdir(parents=True)
+    os.link(secret, pack / "leak-name.txt")
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert docker.contexts == []
+    assert "MOD_003" in record.error and SECRET not in record.error
+    assert "leak-name" not in record.error
+
+
+async def test_a_special_skillpack_file_fails_the_build_before_docker(builder, workspace, docker):
+    pack = workspace / "modules" / "skillpacks" / "pack" / "0.1.0"
+    pack.mkdir(parents=True)
+    os.mkfifo(pack / "pipe-name")
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.FAILED
+    assert docker.contexts == []
+    assert "MOD_003" in record.error and "pipe-name" not in record.error
+
+
+async def test_a_build_without_a_skillpacks_root_skips_it(builder, workspace, docker):
+    import dataclasses
+
+    roots = dataclasses.replace(builder.catalog.roots, skillpacks=None)
+    object.__setattr__(builder.catalog, "roots", roots)
+
+    record = await builder.build("custom")
+
+    assert record.status == BuildStatus.BUILT

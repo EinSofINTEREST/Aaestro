@@ -491,13 +491,13 @@ skill 을 수정 없이 담을 수 없고 두 목록이 어긋난다.
    - 자기에게 되돌아오는 디렉토리 링크(조상을 가리키는 `self -> .`·`up -> ..`, 서로를 거치는
      순환)는 루트 안에 머물러도 거부 — 링크를 따라 복사·마운트하는 쪽이 끝나지 않는다
    - `SKILL.md` 는 링크일 수 없다. `skills/` 와 skill 디렉토리 자체도 링크가 아닌 실제 디렉토리다
-   - 하드링크된 파일(`st_nlink > 1`)과 특수 파일(FIFO·소켓·디바이스)은 거부
+   - 하드링크된 파일(`st_nlink > 1` — skill 디렉토리 밖의 팩 파일 (버전 디렉토리 · `skills/` 직속) 포함)과 특수 파일(FIFO·소켓·디바이스)은 거부 (팩 루트 직속 포함 — 에러는 위치만 싣고 파일 이름은 싣지 않는다)
    - 제어·서식 문자, 백슬래시, 디코딩되지 않는 바이트가 든 파일 이름은 거부
    - **보장의 한계**: 검증은 로드 시점의 트리에 대한 것이다. 내용을 읽는 유일한 파일(`SKILL.md`)은
      링크를 따라가지 않는 디스크립터로 열어 검사와 읽기가 같은 파일을 본다. 검증 뒤에 트리를
-     바꿀 수 있는 주체로부터는 지키지 않는다 — 팩을 복사·마운트하는 쪽(#374)이 다시 검증한다
+     바꿀 수 있는 주체로부터는 지키지 않는다 — 팩을 복사·마운트하는 쪽이 다시 검증하고, `skill_view` 는 읽을 때마다 경로를 다시 검증한다
 5. **상한 — 비싼 일보다 먼저**: skill 당 항목 200개 · 파일 하나 1 MiB · 총 8 MiB · 디렉토리 8단계 ·
-   frontmatter 16 KiB · `metadata` 64개, `skills/` 아래 항목 50개. 값은 `modules/skilltree.py` ·
+   frontmatter 16 KiB · `metadata` 64개, `skills/` 아래 항목 50개, 팩 버전 디렉토리 직속 항목 200개 (`MAX_PACK_ROOT_ENTRIES` — skill 로드보다 먼저 센다). 값은 `modules/skilltree.py` ·
    `modules/skillpack.py` 의 모듈 상수다 (재료 스토어 상한과 같은 결). 디렉토리는 상한보다 하나
    더까지만 읽고, frontmatter 는 파싱 전에 잰다 — 상한 검사가 비싼 작업 뒤에 오면 상한이 아니다
 6. **실행하지 않는다**: 로드·검증·카탈로그·배포 검증 어디서도 skill 디렉토리 안의 코드를 실행하거나
@@ -526,11 +526,32 @@ spec:
 
 한 에이전트는 같은 팩을 한 번만 선언한다 — 같은 ref 의 중복과 같은 팩의 다른 버전
 (`[docs@1.0.0, docs@1.1.0]`) 은 manifest 검증에서 거부된다. 서로 다른 팩 사이의 skill 이름 충돌은
-#374 에서 다룬다.
+agentd 기동과 배포 검증 모두 `MOD_002` 다 (`reject_skill_name_conflicts`, 검사 `skillpack_conflicts`).
 
-**v0.1 의 범위는 선언과 검증까지다.** agentd 는 `spec.skillpacks` 를 아직 쓰지 않는다 — skill 을
-모델에 노출하고 컨테이너에 마운트하는 것은 #374 다. 선언이 조용히 무시되지 않도록 agentd 는 기동 시
-`skillpacks declared but not loaded by this executor` 를 WARN 으로 남긴다.
+### 점진 로딩 — skill 목록과 `skill_view` (#1025)
+
+기본 실행기는 skill 을 두 단계로 모델에 보인다.
+
+1. **목록**: 선언된 팩의 skill 마다 `name: description` 한 줄을 시스템 자리 **끝** 에 싣는다 —
+   프레임워크 지시 + 빈 줄 + `system` 렌더 + 빈 줄 + 목록 (머리말은 고정 상수 `SKILLS_HEADER`).
+   name · description 은 제어 · 서식 · 줄 구분 문자를 공백으로 접어 한 줄로 만들고 `defang` 을 지난다.
+   목록은 바인딩 시점에 고정되고 리로드 때 다시 만든다. skillpack 이 없으면 시스템 자리와 도구 목록은 그대로다.
+2. **`skill_view(name, path=None, offset=0)`**: 노출할 skill 이 있을 때만 광고하는 프레임워크 도구다. 이름은 늘 예약돼
+   같은 이름의 도구는 기동이 `MOD_002` 로 거절한다. `path` 가 없으면 `SKILL.md` 본문 (frontmatter 제외) 전체를
+   돌려주고, 이 결과는 Tool Result Cap (`MAX_TOOL_RESULT_CHARS`) 에서 면제된다 — 본문이 100,000자
+   (`MAX_SKILL_BODY_CHARS`) 로 묶여 있다 (`defang` · surrogate 치환은 그대로). 더 긴 본문은 기동 · 리로드가 `MOD_003` 으로
+   거절하고, 로드 뒤 상한을 넘게 바뀐 본문은 읽을 때 tool 실패 `MOD_003` 이다 (`details` 는 skill · 길이 · 상한만). `path` 는 skill 루트 기준 상대 경로이고 `offset` 으로 조각을 읽는다
+   (조각 16000자 시작, 직렬화 19000자 상한, 결과에 `next_offset` · `total_chars`). 읽을 때마다 경로를 다시 검증한다 —
+   링크는 구성 요소마다 `skilltree.follow_link`, 마지막은 `O_NOFOLLOW` fd 사슬, 하드링크 · 1 MiB 초과는 거절.
+   인자 · 모르는 skill · 루트 밖 경로 · 없는 파일은 `VAL_001` / `VAL_002`, 트리 규칙 위반 · 읽기 실패는 `MOD_003` 이고
+   받은 값은 싣지 않는다. 실패는 tool 실패로 모델에 돌아간다 (02 Loop Rules 8). 호출은 메트릭
+   `aaestro_skill_views_total{agent, skill}` 로 센다 (05).
+
+컨테이너: declarative 에이전트는 `/app/modules/skillpacks` 에 팩을 ro 로 마운트하고, 커스텀 이미지는 빌드 컨텍스트로
+복사한다 (링크 검사 포함). ref 단위로 좁히는 것은 #435 다. 팩의 `scripts/` 는 실행되지 않는다 — `spec.entrypoint`
+없는 에이전트에 `scripts/` 가 든 skill 의 팩을 붙이면 배포 검증이 **경고** 한다 (검사 `skillpack_scripts`).
+커스텀 entrypoint · echo 실행기는 skill 을 노출하지 않으므로 기동 때 WARN `skillpacks declared but not loaded by this
+executor` 를 남긴다. claude-code 에이전트 쪽 표준 경로 배치 · 자격증명 볼륨 · 실 스택 확인은 #374 에 남는다.
 
 ## Graph Modules — Modular Agent Wiring
 
@@ -693,6 +714,36 @@ spec:
    앞부분만 보내고 WARN `decision state truncated` (`truncated_slots` · `original_chars` ·
    `limit`, 값은 싣지 않는다) 를 남긴다. 배포 검증은 압축 선언 없는 리스트 필드를 읽는 노드를 경고한다
 
+### Node Approval — 노드 실행 전 사람의 결정
+
+노드가 `approval` 을 선언하면 그 노드는 실행되기 **전에** 멈추고 사람의 결정을 기다린다 (#362, #1001).
+
+```yaml
+nodes:
+  - id: publisher
+    agent: agents/writer@0.4.0
+    approval: before
+    approval_timeout_s: 3600    # 선택 — Gate.deadline 에 기록만 한다
+```
+
+1. **스키마** (`core/topology.py` `NodeSpec`): `approval` 은 `before` 만 받는다 — `after` 는 `VAL_002` 다 (#1002 에서 구현).
+   `approval_timeout_s` 는 양수 · 유한한 수이고 `approval` 이 있을 때만 쓸 수 있다. 서브그래프 노드 · decision 노드의
+   `approval` 과 service 그래프의 `approval` 도 `VAL_002` 다 (service 는 #1003).
+2. **영속 checkpointer 필수**: 대기는 checkpoint 에서 이어 가므로 `orchestrator.checkpointer` 가 `memory` 면
+   배포 검증 (`deploy.py` `_check_approval`) 과 run 제출 · 재개 · fork (`submit.py` `_reject_volatile_approval`) 가 같은
+   `GRAPH_001` 로 거절한다. run 저장소가 없어도 `GRAPH_001` 이다. 로컬 CLI (`aaestro run` · `deploy` · `validate`) 는
+   설정 `orchestrator.checkpointer` 가 `memory` 가 아닐 때만 영속으로 본다 — 설정 디렉토리가 없으면 `memory` 로 보고 거절한다.
+3. **대기**: 노드 러너의 가장 바깥에서 LangGraph `interrupt()` 를 건다 (`orchestrator/builder.py` `_gated`). interrupt
+   payload 에는 필드별 추정 토큰만 싣고 값은 싣지 않는다. 구동기가 interrupt 를 받으면 게이트 (`gate_id` 는 대기마다
+   새것) 를 기록하고 임대와 슬롯을 놓는다 — run 은 `waiting_human` 이다 (01 Mode Rules 2).
+4. **결정**: `POST /v1/runs/{run_id}/decisions` (`approve` · `reject` · `edit`). approve · edit 는 같은 thread 를
+   `Command(resume=…)` 로 잇는다 — 게이트 노드부터 실행하고 앞 노드는 다시 돌지 않는다. edit 의 `state_patch` 는
+   기록 전에 fork 와 같은 검증을 지난다. reject 는 run 을 `stopped` 로 끝낸다. 대기 중인 run 의 drain 은 게이트를
+   `drained` 로 닫고 run 을 `stopped` 로 만든다. 값 (`state_patch` · `reason`) 은 응답 · 로그에 싣지 않고 감사 로그
+   `approval decision recorded` 에는 필드 이름만 싣는다. 대기 중인 게이트와 state 미리보기는 `GET /v1/runs/{run_id}/gate`.
+5. **만료는 아직 없다**: `approval_timeout_s` 는 `Gate.deadline` 에 기록될 뿐 만료 처리는 하지 않는다 (#1004).
+   `state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
+
 ### State Compaction — 필드별 압축 정책
 
 상주 그래프의 리스트 필드는 iteration 마다 자라고, 그 state 가 매 노드의 프롬프트와 checkpoint 로
@@ -839,6 +890,8 @@ connections:
    - `connections` 의 caller/callee 가 모두 그래프 노드
    - decision 노드: 질문 참조가 그 노드 에이전트의 decisionset alias 로 해석되고, `state` 가
      질문의 조각과 일치하며, `output_map` 이 `decision.` 만 읽고, 조건 없는 out-edge 가 하나 있다
+   - `approval` 노드: `approval: before` 만, `approval_timeout_s` 는 `approval` 과 함께, 서브그래프 · decision 노드 · service
+     그래프에는 없다 (`VAL_002`). `orchestrator.checkpointer` 는 영속이어야 한다 (`GRAPH_001`, Node Approval)
    - `input_budget` · `response_budget`: `reference` 가 있으면 `orchestrator.state_artifact_root` 가 설정돼 있다
      (`GRAPH_001`). 토큰 모드 (레지스트리 없는 배포) 의 `response_budget` 은 `VAL_002`
    - `state.compaction`: 대상이 state schema 의 리스트 필드이고, `summarize` 는 원문 저장소
@@ -909,7 +962,7 @@ graphs/{name}.yaml
      안, 대상 없음 · 순환 · 특수 파일 거절) 으로 본다. 위반은 `MOD_003` 이고, import · 템플릿 읽기
      **전에** 거절한다. 커스텀 에이전트 이미지의 빌드 컨텍스트 복사 (`runtime/images.py` `_copy_modules`) 도
      같은 검사를 지난다 — 복사 단위인 종류 루트 (`modules/<종류>/`) 를 루트로 삼아 복사하기 전에 `MOD_003` 으로 거절하고 (#994),
-     굽기는 Docker 를 부르지 않고 실패 기록을 남긴다. 루트 안의 상대 링크는 허용한다. 모듈 트리의 디렉토리 링크는 64개까지 (`MAX_MODULE_DIRECTORY_LINKS` — 순환 검사의 재귀 깊이와 표 크기를 묶는다), 넘으면 `MOD_003` 이다. 크기 · 개수 · 하드링크 · 이름 규칙은 skillpack
+     굽기는 Docker 를 부르지 않고 실패 기록을 남긴다 (skillpacks 루트는 복사 전에 하드링크된 파일도 `MOD_003` 으로 거절한다). 루트 안의 상대 링크는 허용한다. 모듈 트리의 디렉토리 링크는 64개까지 (`MAX_MODULE_DIRECTORY_LINKS` — 순환 검사의 재귀 깊이와 표 크기를 묶는다), 넘으면 `MOD_003` 이다. 크기 · 개수 · 하드링크 · 이름 규칙은 skillpack
      에만 있다. skillpack 은 로더가 skill 마다 본다. 경로 문자열도 같다 — promptset 템플릿 `file` 은
      절대 경로 · 루트 위로 정규화되는 상대 경로를, skillset `entrypoint` 는 점으로 이은 Python 식별자가
      아닌 모듈 부분 (`/abs`, `..`) 을 스키마 검증 (`MOD_003`) 에서 거절한다. 값은 싣지 않는다

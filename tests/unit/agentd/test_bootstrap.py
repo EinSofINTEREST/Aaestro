@@ -773,3 +773,28 @@ def test_registry_skips_names_over_the_anthropic_limit_too():
     )
 
     assert set(registry) == {"mcp__fs__ok"}
+
+
+async def test_skillpacks_load_off_the_event_loop_thread():
+    """리로드가 팩 디렉토리를 훑는 동안 서빙 루프가 서지 않는다 (07 Async 2)."""
+    import threading
+    from types import SimpleNamespace
+
+    seen: list[int] = []
+
+    class ThreadRecorder(FakeLoader):
+        def load(self, ref: str) -> object:
+            seen.append(threading.get_ident())
+            return SimpleNamespace(ref=ref, skills=())
+
+    manifest = manifest_with(skillpacks=[{"ref": "skillpacks/docs@1.0.0"}])
+
+    await Bootstrap(
+        manifest,
+        promptset_loader=FakeLoader(),
+        skillset_loader=FakeLoader(),
+        skillpack_loader=ThreadRecorder(),
+    ).run()
+
+    assert seen
+    assert threading.get_ident() not in seen

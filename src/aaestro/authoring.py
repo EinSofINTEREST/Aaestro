@@ -36,6 +36,7 @@ from aaestro.modules.decisionset import DecisionsetLoader, LoadedDecisionset
 from aaestro.modules.memoryset import LoadedMemoryset, MemorysetLoader
 from aaestro.modules.promptset import PromptsetManifest
 from aaestro.modules.registry import ModuleRegistry
+from aaestro.modules.skillpack import LoadedSkillpack, SkillpackLoader
 from aaestro.modules.skillset import SkillsetRequirement, read_requirements
 from aaestro.runtime.secret_source import SecretSource
 
@@ -163,6 +164,8 @@ class Author:
             모델 provider 는 알려진 논리 호스트인지만 본다.
         state_artifacts: Whether a state-compaction artifact store is configured (#371).
             없으면 `summarize` 압축을 선언한 그래프가 검증에서 거절된다.
+        durable_checkpointer: Whether `orchestrator.checkpointer` outlives the process (#1001).
+            아니면 `approval` 노드를 선언한 그래프가 검증에서 거절된다.
         host_cpu_cores: Host CPU ceiling (#646). None 이면 호스트 합계를 검사하지 않는다.
         host_memory_bytes: Host memory ceiling (#646).
         decision_providers: Configured decision provider name to its locales (#593). 비어 있으면
@@ -180,6 +183,7 @@ class Author:
     materials: MaterialStore | None = None
     providers: frozenset[str] | None = None
     state_artifacts: bool = False
+    durable_checkpointer: bool = True
     host_cpu_cores: float | None = None
     host_memory_bytes: int | None = None
     decision_providers: Mapping[str, frozenset[str]] = field(default_factory=dict)
@@ -228,6 +232,8 @@ class Author:
         unloadable.extend(unreadable)
         decisionsets, unreadable = self._decisionsets(manifests.values(), published)
         unloadable.extend(unreadable)
+        skillpacks, unreadable = self._skillpacks(manifests.values(), published)
+        unloadable.extend(unreadable)
         requirements, unreadable = self._skillset_requirements(manifests.values(), published)
         unloadable.extend(unreadable)
 
@@ -251,6 +257,7 @@ class Author:
             promptsets=promptsets,
             memorysets=memorysets,
             decisionsets=decisionsets,
+            skillpacks=skillpacks,
             decision_providers=self.decision_providers,
             skillset_requirements=requirements,
             built_agents=self._built_agents(manifests) if deploying else None,
@@ -259,6 +266,7 @@ class Author:
             a2a_port_range=self.a2a_port_range,
             providers=self.providers,
             state_artifacts=self.state_artifacts,
+            durable_checkpointer=self.durable_checkpointer,
             host_cpu_cores=self.host_cpu_cores,
             host_memory_bytes=self.host_memory_bytes,
         )
@@ -434,6 +442,31 @@ class Author:
                             check="decision",
                             code=ErrorCode(err.code),
                             message=f"decisionset could not be loaded: {err.message}",
+                            details={"agent": manifest.name, "module_ref": ref},
+                        )
+                    )
+        return found, problems
+
+    def _skillpacks(
+        self, manifests: Iterable[AgentManifest], published: frozenset[str]
+    ) -> tuple[dict[str, LoadedSkillpack], list[Finding]]:
+        """에이전트가 붙인 skillpack 을 ref 로 모은다 (#1025) — `_decisionsets` 와 같은 규칙."""
+        loader = SkillpackLoader(ModuleRegistry(self.catalog.roots))
+        found: dict[str, LoadedSkillpack] = {}
+        problems: list[Finding] = []
+        for manifest in manifests:
+            for item in manifest.spec.skillpacks:
+                ref = item.ref
+                if ref in found or ref not in published:
+                    continue
+                try:
+                    found[ref] = loader.load(ref)
+                except AaestroError as err:
+                    problems.append(
+                        Finding(
+                            check="module_refs",
+                            code=ErrorCode(err.code),
+                            message=f"skillpack could not be loaded: {err.message}",
                             details={"agent": manifest.name, "module_ref": ref},
                         )
                     )

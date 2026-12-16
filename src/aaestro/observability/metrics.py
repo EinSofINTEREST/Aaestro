@@ -107,6 +107,12 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         "Tool calls by source and status",
     ),
     MetricSpec(
+        "aaestro_skill_views_total",
+        "counter",
+        ("agent", "skill"),
+        "skill_view calls by skill (declared name or unknown)",
+    ),
+    MetricSpec(
         "aaestro_mcp_tool_calls_total",
         "counter",
         ("agent", "server", "tool", "status"),
@@ -142,6 +148,12 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
     MetricSpec("aaestro_runs_active", "gauge", ("graph", "mode"), "Active graph runs"),
     MetricSpec(
         "aaestro_runs_total", "counter", ("graph", "mode", "status"), "Graph runs by status"
+    ),
+    MetricSpec(
+        "aaestro_approval_decisions_total",
+        "counter",
+        ("graph", "verdict"),
+        "Approval gate decisions by verdict",
     ),
     MetricSpec(
         "aaestro_node_duration_seconds", "histogram", ("graph", "node_id"), "Node execution time"

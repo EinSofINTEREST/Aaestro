@@ -475,3 +475,49 @@ def test_a_response_budget_that_needs_no_store_or_has_one_passes(overflow, state
     report = validate(budget_connection(overflow), state_artifacts=state_artifacts)
 
     assert [f for f in report.findings if f.check == "delivery_budget"] == []
+
+
+# --- approval 노드의 checkpointer (#1001) --------------------------------------
+
+
+def approval_graph() -> GraphTopology:
+    return GraphTopology.model_validate(
+        mission_dict(
+            nodes=[{"id": "writer", "agent": "agents/writer@0.1.0", "approval": "before"}],
+            edges=[{"from": "START", "to": "writer"}, {"from": "writer", "to": "END"}],
+        )
+    )
+
+
+def run_approval(*, durable: bool, topology: GraphTopology | None = None):
+    return validate_deployment(
+        [topology or approval_graph()],
+        manifests={"writer": agent("writer")},
+        resolvable_refs=frozenset({PROMPTSET_REF}),
+        promptsets={PROMPTSET_REF: promptset({"writer": {"file": "w.j2"}})},
+        durable_checkpointer=durable,
+    )
+
+
+def test_validate_deployment_approval_without_durable_checkpointer_is_graph_001():
+    report = run_approval(durable=False)
+
+    finding = next(f for f in report.findings if f.check == "approval")
+    assert finding.code == ErrorCode.GRAPH_001
+
+
+def test_validate_deployment_approval_with_durable_checkpointer_passes():
+    assert not [f for f in run_approval(durable=True).findings if f.check == "approval"]
+
+
+def test_validate_deployment_without_approval_ignores_checkpointer():
+    plain = GraphTopology.model_validate(
+        mission_dict(
+            nodes=[{"id": "writer", "agent": "agents/writer@0.1.0"}],
+            edges=[{"from": "START", "to": "writer"}, {"from": "writer", "to": "END"}],
+        )
+    )
+
+    assert not [
+        f for f in run_approval(durable=False, topology=plain).findings if f.check == "approval"
+    ]

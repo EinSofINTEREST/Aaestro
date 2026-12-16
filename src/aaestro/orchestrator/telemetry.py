@@ -50,6 +50,18 @@ class OrchestratorTelemetry:
             graph=self._graph, mode=self._mode, status=status
         ).inc()
 
+    def run_closed(self, *, status: str) -> None:
+        """결정 대기에서 끝난 run — 슬롯 (active 게이지) 은 대기에 들 때 이미 돌려줬다 (#362)."""
+        self._metrics.counter("aaestro_runs_total").labels(
+            graph=self._graph, mode=self._mode, status=status
+        ).inc()
+
+    def approval_decided(self, *, verdict: str) -> None:
+        """승인 게이트 결정 한 건 (#362)."""
+        self._metrics.counter("aaestro_approval_decisions_total").labels(
+            graph=self._graph, verdict=verdict
+        ).inc()
+
     def node_finished(self, *, node_id: str, duration_s: float) -> None:
         """노드 실행 시간 — 실패한 노드도 관측 대상이다."""
         self._metrics.histogram("aaestro_node_duration_seconds").labels(

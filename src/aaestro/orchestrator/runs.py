@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
+from langgraph.types import Command
 
 from aaestro.access.model import target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -27,11 +28,15 @@ from aaestro.orchestrator.checkpoint import durable_checkpointer
 from aaestro.orchestrator.models import with_recorded_overrides
 from aaestro.orchestrator.run import RunStatus, run_refused
 from aaestro.orchestrator.runstore import (
+    RESUMING_VERDICTS,
+    WAITING_HUMAN,
+    GateDecision,
     InheritedSpace,
     RunRecord,
     participation,
     refuse_version_drift,
 )
+from aaestro.orchestrator.telemetry import OrchestratorTelemetry
 from aaestro.resilience import cancel_all_and_wait
 from aaestro.runtime.deployments import DeploymentStatus
 
@@ -53,6 +58,9 @@ log = structlog.get_logger(__name__)
 DEFAULT_MAX_RESULTS = 256
 """프로세스 메모리에 쥐는 완주 결과 수 — 넘치면 오래된 것부터 버린다."""
 
+
+DECIDABLE_VERDICTS = frozenset({"approve", "reject", "edit"})
+"""사람이 내리는 승인 게이트 결정 — ``timeout`` · ``drained`` 는 프레임워크가 낸다 (#362)."""
 
 INHERITED_PREFIX = "origin."
 """fork 가 이어받은 run space 의 별칭 머리 — 원본 별칭 앞에 붙는다 (#365)."""
@@ -150,6 +158,26 @@ class SteerableRuntime(Protocol):
     ) -> SteerReceipt:
         """run 이 지금 실행 중인 노드 태스크에 지시를 대기시킨다."""
         ...
+
+
+def _decision_refused(message: str, *, field: str) -> AaestroError:
+    """결정 요청의 형식 거절 — 받은 값은 싣지 않는다."""
+    return AaestroError(
+        category=ErrorCategory.VALIDATION,
+        code=ErrorCode.VAL_002,
+        message=message,
+        details={"field": field},
+    )
+
+
+def _not_waiting(record: RunRecord) -> AaestroError:
+    """결정할 대기가 없다 — 대기가 아니거나 게이트가 다르거나 다른 결정이 먼저 이겼다."""
+    return AaestroError(
+        category=ErrorCategory.GRAPH,
+        code=ErrorCode.GRAPH_006,
+        message="run is not waiting on this approval gate",
+        details={"run_id": record.run_id, "graph": record.graph},
+    )
 
 
 def not_deployed_for_runs(deployment_id: str, *, status: str | None = None) -> AaestroError:
@@ -280,6 +308,140 @@ class RunService:
             self._drive(run_id, lambda: self.submitter.resume(topology, run_id, lease_until=until))
         log.info("run resumed", graph=record.graph, run_id=run_id, mode=record.mode)
         return self._record(run_id, topology)
+
+    async def decide(
+        self,
+        run_id: str,
+        gate_id: str,
+        verdict: str,
+        *,
+        by: str,
+        reason: str = "",
+        state_patch: Mapping[str, Any] | None = None,
+    ) -> GateDecision:
+        """Record a human decision on a parked run's approval gate and act on it (#362).
+
+        결정 대기 (``waiting_human``) 중인 run 의 게이트에 결정을 내립니다. ``approve`` ·
+        ``edit`` 는 같은 checkpoint thread 를 이어 그 노드부터 돌리고 (앞 노드는 다시 돌지
+        않는다), ``reject`` 는 run 을 ``stopped`` 로 끝냅니다. ``edit`` 의 patch 는 결정을
+        기록하기 **전에** 검증합니다.
+        결정은 저장소의 조건부 갱신이라 같은 게이트의 동시 결정은 하나만 이깁니다.
+
+        Raises:
+            AaestroError: ``NF_001`` (run 없음), ``VAL_002`` (모르는 verdict · patch 가 verdict 와
+                맞지 않거나 state 스키마를 어김), ``GRAPH_006`` (대기가 아니거나 게이트가 다르거나
+                다른 결정이 먼저 이김 · 그래프 버전이 바뀜), ``GRAPH_001`` (재개할 슬롯이 없음 —
+                결정을 기록하지 않는다).
+        """
+        record = self._known(run_id)
+        patch = dict(state_patch or {})
+        if verdict not in DECIDABLE_VERDICTS:
+            raise _decision_refused("unknown verdict", field="verdict")
+        if (verdict == "edit") != bool(patch):
+            raise _decision_refused(
+                "edit needs a state patch and only edit takes one", field="state_patch"
+            )
+        if record.status != WAITING_HUMAN or record.gate is None or record.gate.gate_id != gate_id:
+            raise _not_waiting(record)
+        node_id = record.gate.node_id
+        # 재개와 같은 순서 — 버전 대조가 override 보다 먼저 (`resume`)
+        current = self.catalog.graph(record.graph)
+        refuse_version_drift(record, current)
+        topology = with_recorded_overrides(current, record.model_overrides)
+        resumed = verdict in RESUMING_VERDICTS
+        if resumed:
+            deployment_id = record.deployment_id or self._sole_ready_deployment(record)
+            if patch:
+                patch = await self.submitter.gate_patch(topology, run_id, patch)
+        lease = self.submitter.manager.lease
+        until = lease.until()
+        decision = GateDecision(
+            verdict=verdict,
+            decided_by=by,
+            decided_at=lease.clock(),
+            reason=reason,
+            patched_fields=tuple(sorted(patch)),
+        )
+        # 결정을 쓰기 전에 슬롯을 잡는다 — 확인만 하면 결정 뒤 재개가 잡기 전에 다른 결정 · 제출이
+        # 가져가 기록된 결정이 실패로 끝난다. 재개의 핸들이 이어받고, 그 전에 끝나면 (결정 패배 ·
+        # 예외 · 드라이버 실패 · 시작 전 취소) 놓는다 (넘어간 뒤의 release 는 무시)
+        reservation = self.submitter.manager.reserve(topology) if resumed else None
+        try:
+            if not self.store.decide(
+                run_id, gate_id, decision, owner=lease.owner, lease_until=until
+            ):
+                raise _not_waiting(record)
+            self._decided(record, node_id, gate_id, decision)
+            if reservation is not None:
+                if not record.deployment_id:
+                    self._pin(run_id, topology, {}, deployment_id)
+                self.results.pop(run_id, None)
+                answer = {"verdict": verdict, "patch": patch}
+                self._drive(
+                    run_id,
+                    lambda: self.submitter.resume(
+                        topology,
+                        run_id,
+                        lease_until=until,
+                        command=Command(resume=answer),
+                        reservation=reservation,
+                    ),
+                )
+                self.drivers[run_id].add_done_callback(lambda _: reservation.release())
+        except BaseException:
+            if reservation is not None:
+                reservation.release()
+            raise
+        return decision
+
+    async def drain(self, run_id: str) -> RunRecord:
+        """Ask a run to stop — a run parked on an approval gate stops right away (#362).
+
+        결정 대기 중인 run 은 구동하는 프로세스가 없으므로 게이트를 ``drained`` 로 닫고 ``stopped``
+        로 끝냅니다. 그 밖의 run 은 drain 요청 플래그만 남깁니다 (구동기가 경계에서 멈춘다).
+
+        Raises:
+            AaestroError: ``NF_001`` if the run is unknown.
+        """
+        record = self._known(run_id)
+        if record.status == WAITING_HUMAN and record.gate is not None:
+            lease = self.submitter.manager.lease
+            decision = GateDecision(
+                verdict="drained", decided_by="operator", decided_at=lease.clock()
+            )
+            if self.store.decide(
+                run_id, record.gate.gate_id, decision, owner=lease.owner, lease_until=0.0
+            ):
+                self._decided(record, record.gate.node_id, record.gate.gate_id, decision)
+                return self._known(run_id)
+            # 그 사이 결정이 이겼다 — 이제 구동 중이면 아래의 요청 플래그로 멈춘다
+        if not self.store.request_drain(run_id):  # pragma: no cover - 방금 읽었다
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown run"
+            )
+        return self._known(run_id)
+
+    def _decided(
+        self, record: RunRecord, node_id: str, gate_id: str, decision: GateDecision
+    ) -> None:
+        """기록된 결정의 감사 로그 · 메트릭 — 끝나는 결정은 run 종료로도 센다. 값은 싣지 않는다."""
+        log.info(
+            "approval decision recorded",
+            graph=record.graph,
+            run_id=record.run_id,
+            node_id=node_id,
+            gate_id=gate_id,
+            verdict=decision.verdict,
+            decided_by=decision.decided_by,
+            patched_fields=list(decision.patched_fields),
+        )
+        metrics = self.submitter.metrics
+        if metrics is None:
+            return
+        telemetry = OrchestratorTelemetry(metrics, graph=record.graph, mode=GraphMode(record.mode))
+        telemetry.approval_decided(verdict=decision.verdict)
+        if decision.verdict not in RESUMING_VERDICTS:
+            telemetry.run_closed(status=str(RunStatus.STOPPED))
 
     @property
     def durable(self) -> bool:

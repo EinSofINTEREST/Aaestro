@@ -124,6 +124,18 @@ class NodeSpec(BaseModel):
     """있으면 LLM 루프 대신 결정 한 번으로 답한다 — ``agent`` 의 ``spec.decision`` 이 답한다."""
     input_budget: DeliveryBudget | None = None
     """있으면 이 노드로 전달되는 입력의 토큰 예산 — 생략하면 제한 없음."""
+    approval: Literal["before", "after"] | None = None
+    """있으면 노드 실행 전 (``before``) 사람의 결정을 기다린다 (#362)."""
+    approval_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
+    """결정 대기 만료 — 스키마만 받는다. 만료 처리는 아직 없다."""
+
+    @field_validator("approval")
+    @classmethod
+    def _approval_before_only(cls, value: str | None) -> str | None:
+        """``after`` 는 #1002 가 열 때까지 거절한다."""
+        if value == "after":
+            raise ValueError("approval: after is not supported yet")
+        return value
 
     @field_validator("retry")
     @classmethod
@@ -161,6 +173,10 @@ class NodeSpec(BaseModel):
             raise ValueError("subgraph node must not declare 'model'")
         if self.input_budget is not None and (self.graph is not None or self.decision is not None):
             raise ValueError("subgraph or decision node must not declare 'input_budget'")
+        if self.approval_timeout_s is not None and self.approval is None:
+            raise ValueError("'approval_timeout_s' requires 'approval'")
+        if self.approval is not None and (self.graph is not None or self.decision is not None):
+            raise ValueError("subgraph or decision node must not declare 'approval'")
         if self.decision is not None:
             if self.graph is not None:
                 raise ValueError("subgraph node must not declare 'decision'")
@@ -419,6 +435,9 @@ class GraphSpec(BaseModel):
             raise ValueError("service mode requires 'service.idle' policy")
         if self.mode is GraphMode.MISSION and self.service is not None:
             raise ValueError("'service' settings are only valid in service mode")
+        if self.mode is GraphMode.SERVICE and any(n.approval for n in self.nodes):
+            # service 의 승인 대기는 #1003 범위
+            raise ValueError("service graph must not declare node 'approval'")
         return self
 
 

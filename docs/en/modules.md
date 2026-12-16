@@ -458,7 +458,7 @@ a skillset — they are different things:
 | What it is | Python tools the framework imports and registers | Instructions a model reads, plus the files they point to |
 | Format | Aaestro-specific (`skillset.yaml` + `@skill` functions) | The Agent Skills standard, as published |
 | Loading | Code is imported inside the owning agent's container | Files are read and validated — **nothing is imported or run** |
-| What the model sees | A tool schema generated from the signature | `name` + `description` up front, the body on activation (#374) |
+| What the model sees | A tool schema generated from the signature | `name` + `description` up front, the body through `skill_view` on demand |
 | Manifest field | `spec.skillsets` | `spec.skillpacks` |
 
 ```
@@ -529,7 +529,7 @@ the skill and the field
 | `allowed-tools` as a YAML list | the standard defines a space-separated string |
 | a `SKILL.md` that does not start with `---` | the standard requires frontmatter; without `name` and `description` nothing can select the skill |
 | a `SKILL.md` that is a symbolic link | it is read through a file descriptor so that what is checked is what is read (see below) |
-| hard-linked files | there is no way to tell what else they are a name for |
+| hard-linked files (also files beside the skill directories: the pack root and directly under `skills/`) | there is no way to tell what else they are a name for |
 | a broken pack no agent references | published packs are validated as a whole, like every other module type — otherwise the breakage surfaces the day someone references it |
 
 ### Containment and limits
@@ -561,7 +561,7 @@ descriptors without following links, so a file swapped for a link between the ch
 read is refused, not followed. Everything else is only `lstat`ed. Nothing here protects against
 someone who can modify the module tree **after** validation; published version directories are
 immutable by rule, not by enforcement. Whatever later copies or mounts a pack into a container
-(#374) must validate the tree it actually copies.
+must validate the tree it actually copies (`skill_view` re-validates the path on every read).
 
 ### `scripts/` is not code inside the trust boundary
 
@@ -571,13 +571,39 @@ per skill, `SKILL.md`, and only `lstat`s the rest. Treat `scripts/` as what it i
 came with instructions, to be run (if ever) by an agent inside its own container under that
 agent's permissions, not by the framework.
 
-### Status — declaration and validation only
+### Progressive loading — skill list and `skill_view`
 
-This release covers the declaration: the module type, the registry, the catalog, the manifest
-field, and deploy validation. **agentd does not load skillpacks yet** — an agent that declares
-`spec.skillpacks` deploys and starts, the skills are not exposed to the model, and agentd logs
-`skillpacks declared but not loaded by this executor` at WARN on startup so the declaration is
-not silently ignored. Exposure to the model and mounting into the container are tracked in #374.
+The default executor shows skills to the model in two steps.
+
+1. **The list**: one `name: description` line per skill of every declared pack, at the **end** of
+   the system slot (framework instructions, blank line, rendered `system`, blank line, list;
+   fixed header `SKILLS_HEADER`). Control, format and line-separator characters are folded to
+   spaces so each entry is one line, and the text passes `defang`. The list is fixed at binding
+   time and rebuilt on reload. Without a skillpack the system slot and tool list are unchanged.
+2. **`skill_view(name, path=None, offset=0)`**: a framework tool, advertised only when there is
+   a skill to show. The name is always reserved — a tool with the same name makes startup fail
+   with `MOD_002`. Without `path` it returns the whole `SKILL.md` body (frontmatter excluded),
+   exempt from the tool result cap (`MAX_TOOL_RESULT_CHARS`) because the body is bounded at
+   100,000 characters (`MAX_SKILL_BODY_CHARS`; `defang` and surrogate replacement still apply).
+   A longer body refuses startup and reload with `MOD_003`, and one that grows past the limit
+   after loading fails the read as a tool failure (`details` carry the skill, length and limit,
+   never the body). `path` is relative to the skill root;
+   `offset` reads a chunk (16000 characters to start, 19000 serialized at most, with
+   `next_offset` and `total_chars`). The path is re-validated on every read: links per component
+   with `skilltree.follow_link`, the final file through an `O_NOFOLLOW` descriptor chain,
+   hard links and files over 1 MiB refused. Bad arguments, unknown skills, paths outside the
+   root and missing files are `VAL_001` / `VAL_002`; tree-rule violations and read failures are
+   `MOD_003`; the received value is never echoed. A failure goes back to the model as a tool
+   failure. Calls are counted by `aaestro_skill_views_total{agent, skill}`.
+
+Skill names that collide across packs are rejected with `MOD_002` at agentd startup and in deploy
+validation. Declarative agents get the packs mounted read-only at `/app/modules/skillpacks`;
+custom images copy them into the build context (with the link check). Narrowing the mount per ref
+is #435. `scripts/` is never run by the framework: attaching a pack whose skill has `scripts/` to
+an agent without `spec.entrypoint` produces a deploy-validation **warning**. Custom entrypoint
+and echo executors do not expose skills, so they log `skillpacks declared but not loaded by this
+executor` at WARN on startup. Placing skills at the claude-code agent's standard path,
+credential volumes and real-stack verification remain in #374.
 
 ## Graphs
 
@@ -706,8 +732,8 @@ spec:
   declares `summarize` is rejected at deploy validation and again when a run starts
   (`GRAPH_001`; the message names the setting). **Cleanup**: nothing prunes these automatically —
   run `aaestro state-artifacts-prune` (e.g. from cron) to delete originals older than
-  `orchestrator.state_artifact_retention_days` (default 30). Originals of live (running or
-  draining) runs are kept, and if the run store (`orchestrator.run_store`) cannot be read nothing
+  `orchestrator.state_artifact_retention_days` (default 30). Originals of unfinished (running, draining or
+  waiting for an approval decision) runs are kept, and if the run store (`orchestrator.run_store`) cannot be read nothing
   is deleted and the command fails. Do not run it while the orchestrator is resuming or compacting
   those runs (avoid the cron time).
 - **The summary call**: the orchestrator calls the `compactor` agent once through the runtime,
@@ -815,6 +841,34 @@ connections:
   log says `within_budget=false`.
 - `reference` needs `orchestrator.state_artifact_root`; otherwise `GRAPH_001` at deploy validation and
   run start. A `response_budget` needs the access registry (token mode: `VAL_002`).
+
+### Node approval
+
+A node that declares `approval: before` stops **before** it runs, and a person decides (#362, #1001). Only mission
+graphs and agent nodes can; the first slice implements `before`.
+
+```yaml
+nodes:
+  - id: publisher
+    agent: agents/writer@0.4.0
+    approval: before
+    approval_timeout_s: 3600    # optional — recorded as the gate's deadline only
+```
+
+- **Schema.** `approval` takes only `before`; `approval: after` is `VAL_002` (not implemented yet).
+  `approval_timeout_s` is a positive finite number and needs `approval`. A subgraph node, a decision node or a
+  service graph that declares `approval` is `VAL_002`. Nothing expires a gate yet — the timeout is only written to
+  the gate's `deadline`.
+- **A durable checkpointer is required.** The wait continues from a checkpoint, so a graph with an `approval` node is
+  `GRAPH_001` when `orchestrator.checkpointer` is `memory` — at deploy validation, and again at run submit,
+  resume and fork (also when there is no run store). The local `aaestro run`, `deploy` and `validate` read the same
+  setting from the config; a missing config directory counts as `memory` and is rejected.
+- **The wait.** The run becomes `waiting_human`, records a gate (a new id every wait) and gives up its lease and
+  slot. The gate carries the estimated tokens of each state field, never the values.
+- **The decision** (`approve`, `reject`, `edit` — [API](api.md#post-v1runsrun_iddecisions), CLI `run-decide`) continues
+  the same thread from the gate node; earlier nodes do not run again. `reject` ends the run as `stopped`. Draining
+  a waiting run closes its gate and stops it.
+- `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.
 
 ## Agents — model resilience
 
