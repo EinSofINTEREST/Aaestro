@@ -16,6 +16,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import MemoryMode
+from aaestro.memory.store import TombstoneOp
 from aaestro.memory.telemetry import UNDECLARED_SPACE_LABEL, space_label
 from aaestro.modules.memoryset import MemoryScope
 
@@ -43,6 +44,12 @@ TOKEN_DECISION_SOURCE: Final = "token"  # noqa: S105 — 판정 출처의 이름
 """판정 출처 — 레지스트리에 묻지 않고, 기동 시 발급한 토큰의 선언으로 정한 접근이다.
 
 05 의 ``decision_source`` 어휘에 있다."""
+
+OPERATOR_DECIDED_BY: Final = "operator"
+"""운영자 조작의 결정 주체 — 05 의 ``decided_by`` 어휘. 관리 자격은 사람마다 갈리지 않는다."""
+
+OP_DELETE: Final = "delete"
+"""운영자 delete 의 감사 ``op`` — 비활성화 · 복원은 ``TombstoneOp`` 값을 그대로 쓴다."""
 
 log = structlog.get_logger(__name__)
 
@@ -441,7 +448,10 @@ class MemoryService:
         """
         space = self._admitted(token, alias, op="read", write=False)
         with self._failing(token, alias, op="read"):
-            entries = self.store.list_space(space.space_id, kinds=kinds, limit=limit)
+            # 비활성화된 항목은 에이전트에게 보이지 않는다 (D7) — 저장소가 빼고 세야 limit 이 찬다
+            entries = self.store.list_space(
+                space.space_id, kinds=kinds, limit=limit, active_only=True
+            )
         self._record(token, alias, op="read", status="ok")
         return entries
 
@@ -473,10 +483,137 @@ class MemoryService:
             origin = self.store.space_of(entry_id)
             foreign = origin is not None and origin != space.space_id
             entry = None if foreign else self.store.latest_of_chain(space.space_id, entry_id)
+            # 체인의 최신이 비활성화돼 있으면 답이 없다 (D7) — 앞 항목으로 물러나지 않는다:
+            # 비활성화된 정정도 원본을 계속 가린다 (D6)
+            if entry is not None and self.store.deactivated(space.space_id, [entry.entry_id]):
+                entry = None
         # 다른 space 의 id 로 물은 것은 경계를 두드린 것이다 — 응답은 없는 id 와 같고
         # 감사에만 남는다
         self._record(token, alias, op="latest", status="denied" if foreign else "ok")
         return entry
+
+    def tombstone(self, entry_id: str, *, op: TombstoneOp, reason: str) -> str:
+        """Deactivate or restore one entry on an operator's behalf.
+
+        운영자 조작으로 항목 하나를 비활성화 · 복원합니다 (#1031). 기록은 쌓기만 하고 마지막 기록이
+        상태입니다 — 이미 그 상태여도 기록 한 줄이 더해집니다 (누가 언제 다시 했는지가 남는다).
+
+        Args:
+            entry_id: The entry, already shape-checked by the caller.
+            op: Deactivate or restore.
+            reason: Why — stored with the record, never logged.
+
+        Returns:
+            The space id the entry lives in.
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if the entry does not exist,
+                MEMORY/``MEM_002`` · ``MEM_004`` on storage failure.
+        """
+        space = self._operator_target(entry_id, op=str(op))
+        with self._operating(entry_id, space, op=str(op)):
+            self.store.tombstone(
+                space,
+                entry_id,
+                op=op,
+                reason=reason,
+                decided_by=OPERATOR_DECIDED_BY,
+                at=self._now(),
+            )
+        return space
+
+    def delete(self, entry_id: str, *, forget: Callable[[str, str], None] | None = None) -> str:
+        """Remove one entry and its tombstones for good, on an operator's behalf.
+
+        항목과 그 비활성화 기록을 지웁니다 (#1031) — 되돌릴 수 없습니다. 아직 저장된 항목을
+        ``supersedes`` 로 대체하고 있는 항목은 지우지 않습니다 — 지우면 그것이 가리던 옛 내용이
+        검색 · latest 에 되살아납니다 (오래된 쪽부터 지우거나 비활성화를 씁니다).
+
+        Args:
+            entry_id: The entry, already shape-checked by the caller.
+            forget: 저장소에서 지운 뒤 색인 쪽 정리 — ``(space, entry_id)`` 로 부른다. 실패하면
+                감사가 failed 로 남고 에러가 올라간다.
+
+        Returns:
+            The space id the entry lived in.
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if the entry does not exist,
+                VALIDATION/``VAL_002`` if it still replaces a stored entry of its space,
+                MEMORY/``MEM_002`` · ``MEM_004`` on storage failure.
+        """
+        space = self._operator_target(entry_id, op=OP_DELETE)
+        with self._operating(entry_id, space, op=OP_DELETE):
+            entry = self.store.get(entry_id)
+            replaced = entry.supersedes if entry is not None else None
+            if replaced is not None and self.store.space_of(replaced) == space:
+                raise AaestroError(
+                    category=ErrorCategory.VALIDATION,
+                    code=ErrorCode.VAL_002,
+                    message="entry still replaces a stored entry",
+                    details={"field": "entry_id", "reason": "supersedes_stored_entry"},
+                )
+            self.store.purge([entry_id])
+            if forget is not None:
+                forget(space, entry_id)
+        return space
+
+    def _operator_target(self, entry_id: str, *, op: str) -> str:
+        """조작 대상 항목의 space — 없으면 ``NF_001`` (운영자에게는 숨길 space 경계가 없다)."""
+        with self._operating(entry_id, "", op=op, record_ok=False):
+            found = self.store.space_of(entry_id)
+            if found is None:
+                raise AaestroError(
+                    category=ErrorCategory.NOT_FOUND,
+                    code=ErrorCode.NF_001,
+                    message="memory entry not found",
+                    details={"field": "entry_id"},
+                )
+        return found
+
+    @contextmanager
+    def _operating(
+        self, entry_id: str, space: str, *, op: str, record_ok: bool = True
+    ) -> Iterator[None]:
+        """운영자 조작의 감사 줄 — 성공 · 실패 모두 남긴다. 사유 본문은 싣지 않는다."""
+        fields = {
+            "memory_space": space,
+            "op": op,
+            "entry_id": entry_id,
+            "decided_by": OPERATOR_DECIDED_BY,
+        }
+        try:
+            yield
+        except AaestroError as err:
+            log.warning(
+                "memory operator action failed", status="failed", error_code=err.code, **fields
+            )
+            raise
+        except Exception as err:
+            # 색인 정리 같은 저장소 밖 단계의 실패도 감사에서 빠지지 않게 — 종류 이름만 싣는다
+            log.warning(
+                "memory operator action failed",
+                status="failed",
+                exception_type=type(err).__name__,
+                **fields,
+            )
+            raise
+        if record_ok:
+            log.info("memory operator action", status="ok", **fields)
+
+    def refuse_operator(self, *, op: str, error: AaestroError) -> None:
+        """Audit an operator request refused before it reached the store.
+
+        경로 id 형식 거절처럼 서비스에 닿기 전의 거절도 감사에 남깁니다 — 받은 id 는 싣지 않습니다.
+        """
+        log.warning(
+            "memory operator action failed",
+            status="failed",
+            error_code=error.code,
+            memory_space="",
+            op=op,
+            decided_by=OPERATOR_DECIDED_BY,
+        )
 
 
 def build_token(
@@ -559,6 +696,8 @@ def build_token(
 
 
 __all__ = [
+    "OPERATOR_DECIDED_BY",
+    "OP_DELETE",
     "SCOPE_PRECEDENCE",
     "TOKEN_DECISION_SOURCE",
     "UNDECLARED_SPACE_LABEL",

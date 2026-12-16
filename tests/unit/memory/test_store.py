@@ -110,6 +110,7 @@ def dropped(tmp_path):
     opened = SqliteMemoryStore(path=str(path))
     outside = sqlite3.connect(path)
     outside.execute("DROP TABLE memory_entries")
+    outside.execute("DROP TABLE memory_tombstones")
     outside.commit()
     outside.close()
     try:
@@ -128,6 +129,8 @@ CODE_BY_METHOD = {
     "list_space": "MEM_004",
     "spaces": "MEM_004",
     "latest_of_chain": "MEM_004",
+    "deactivated": "MEM_004",
+    "tombstone": "MEM_002",
 }
 """메서드 → 실패 코드. 구현의 분류 상수에서 뽑지 않고 **여기 적는다**.
 

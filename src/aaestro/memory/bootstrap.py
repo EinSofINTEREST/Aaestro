@@ -149,6 +149,7 @@ def build_deployment(
     root: Path,
     metrics: Metrics | None = None,
     access: AccessClient | None = None,
+    admin_token: str | None = None,
 ) -> MemoryDeployment:
     """Assemble the Memory Service for a repository.
 
@@ -161,6 +162,7 @@ def build_deployment(
         access: Registry decision client. 있으면 토큰을 발급하지 않는다 — 에이전트는 control
             plane 이 발급한 신원을 내밀고, 권한은 요청마다 레지스트리가 판정한다 (09 Access
             Enforcement). 정적 토큰을 함께 발급하면 회수가 닿지 않는 뒷문이 된다.
+        admin_token: 운영자 관리 라우트의 자격 — 없으면 관리 라우트는 닫혀 있다 (#1031).
 
     Returns:
         The app plus one token per declared agent (none in registry mode).
@@ -211,6 +213,7 @@ def build_deployment(
                 indexer=indexer,
                 chunk=chunk,
                 gate=RegistryGate(client=access, catalog=catalog),
+                admin_token=admin_token,
             ),
             indexer=indexer,
             access=access,
@@ -230,7 +233,9 @@ def build_deployment(
 
     log.info("memory service assembled", agent="", **{"agents": len(issued)})
     return MemoryDeployment(
-        app=create_app(service, recall, tokens, indexer=indexer, chunk=chunk),
+        app=create_app(
+            service, recall, tokens, indexer=indexer, chunk=chunk, admin_token=admin_token
+        ),
         tokens=issued,
         indexer=indexer,
     )

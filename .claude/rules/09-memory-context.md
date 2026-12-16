@@ -103,7 +103,16 @@ class MemoryEntry(BaseModel):
 ### Entry Rules
 
 1. **Append-only**: 항목 수정/삭제 금지 — 정정은 `supersedes` 로 새 항목 작성.
-   삭제는 retention 정책(시스템)만 수행
+   삭제는 retention 정책(시스템)의 정리 (`purge`) 와 운영자 delete 만 수행한다.
+   운영자의 비활성화 · 복원 (#1031) 은 항목을 고치지 않고 append-only 표 (`memory_tombstones` —
+   `entry_id` · `space` · `op` (`deactivate` | `restore`) · `reason` · `decided_by` · `at`) 에 기록을 더하며,
+   항목의 마지막 기록이 그 상태다. 운영자 조작은 Memory Service 관리 라우트
+   (`/v1/admin/entries/{entry_id}/…`) 로만 하고, 자격은 에이전트 신원과 분리된 운영자 비밀
+   (`AAESTRO_MEMORY_ADMIN_TOKEN`) 이다 — 없으면 닫혀 있고 에이전트 토큰은 거절된다 (`MEM_001`).
+   경로 id 는 식별자 규칙으로 거르고 (`VAL_002`, 값 없음), `reason` 은 기록에만 남고 로그에 싣지 않는다.
+   같은 space 에 아직 저장된 항목을 `supersedes` 로 대체하고 있는 항목의 delete 는 거절한다 (`VAL_002`,
+   `reason: supersedes_stored_entry`) — 지우면 그것이 가리던 옛 내용이 되살아난다. 오래된 쪽부터 지우거나 비활성화를 쓴다.
+   운영자 delete 와 정리는 그 항목의 기록도 함께 지운다
 2. **Kind 는 고정 enum**: 자유 문자열 금지 — 검색 필터의 일관성 보장
 3. **대용량 금지**: `content` 상한 (8KB, UTF-8 바이트 — `MAX_CONTENT_BYTES`) — 초과분은 artifact
    저장소에 두고 `artifact_ref` 항목으로 참조. 넘는 append 는 초안 단계의 `VAL_002` 다 (저장 장애가 아니다).
@@ -259,6 +268,11 @@ Memory Space ──┬── Vector index    (embedding — 의미 검색)
    원본과 정정이 모두 최근 N건 밖이어도 대체된 기억이 주입되지 않는다
    (정정은 **같은 space 안에서만** 대체한다 — `superseded(space, ids)` 가 space 로 좁히고,
    `MemoryService.append` 는 다른 space 의 항목을 가리키는 `supersedes` 를 `VAL_002` 로 거절한다)
+   **비활성화 필터는 그보다 앞이다** (#1031): `MemoryStore.deactivated(space, ids)` (쿼리 한 번 — sqlite 는
+   묶음마다) 로 마지막 기록이 `deactivate` 인 id 를 구해 색인이 k 를 고르기 **전에** 후보에서 뺀다 —
+   kinds · tags 필터처럼 숨긴 항목이 결과 자리를 차지하지 않는다. 검색 · auto-recall · `memory_search` 가 모두 따르고, `read` ·
+   `latest` 도 숨긴다 (체인의 최신이 비활성이면 `latest` 는 없음이다 — 앞 항목으로 물러나지 않는다).
+   정정 판정 (`superseded`) 은 비활성화를 보지 않는다 — 비활성화된 정정도 원본을 계속 가린다
 5. **식별자 정확 검색**: 에러 코드/함수명/URL 같은 식별자는 lexical index 가 담당 —
    vector 만으로 매칭 실패하는 케이스의 보완 (하이브리드가 기본인 이유)
 

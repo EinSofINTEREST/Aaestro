@@ -7,13 +7,13 @@
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from aaestro.core.errors import AaestroError, ErrorCategory
 from aaestro.memory.entry import MAX_CONTENT_BYTES, MemoryEntry, MemorySource
-from aaestro.memory.store import MemoryStore
+from aaestro.memory.store import MemoryStore, TombstoneOp
 from aaestro.modules.memoryset import MemoryKind
 
 
@@ -40,8 +40,17 @@ QUERY_CALLS = {
     "spaces": lambda store: store.spaces(),
     "latest_of_chain": lambda store: store.latest_of_chain("local:researcher:longterm", "a"),
     "purge": lambda store: store.purge(["a"]),
+    "deactivated": lambda store: store.deactivated("local:researcher:longterm", ["a"]),
+    "tombstone": lambda store: mark(store, "a", TombstoneOp.DEACTIVATE),
 }
 """계약의 쿼리 메서드마다 드라이버에 닿는 호출 하나 — 빈 입력은 쿼리 없이 돌아오므로 쓰지 않는다."""
+
+
+def mark(store, entry_id: str, op: TombstoneOp, *, space: str = "local:researcher:longterm"):
+    """운영자 기록 한 줄 — 계약 테스트가 쓰는 고정 사유 · 주체."""
+    store.tombstone(
+        space, entry_id, op=op, reason="test", decided_by="operator", at=datetime.now(UTC)
+    )
 
 
 def contract_methods() -> list[str]:
@@ -354,3 +363,63 @@ def test_list_space_without_a_limit_returns_everything(store):
 
     assert len(store.list_space("local:researcher:longterm")) == 100
     assert len(store.list_space("local:researcher:longterm", limit=None)) == 105
+
+
+# --- 운영자 비활성화 (#1031) --------------------------------------------------
+
+
+def test_deactivated_reports_entries_whose_last_record_deactivates(store):
+    hidden = store.append(make_entry(content="숨길 항목"))
+    shown = store.append(make_entry(content="그대로 둘 항목"))
+
+    mark(store, hidden.entry_id, TombstoneOp.DEACTIVATE)
+
+    assert store.deactivated(hidden.space, [hidden.entry_id, shown.entry_id]) == {hidden.entry_id}
+
+
+def test_the_last_record_wins(store):
+    """기록은 쌓이고 마지막 행이 상태다 — 복원 뒤 다시 비활성화하면 다시 숨는다."""
+    entry = store.append(make_entry())
+
+    mark(store, entry.entry_id, TombstoneOp.DEACTIVATE)
+    mark(store, entry.entry_id, TombstoneOp.RESTORE)
+    assert store.deactivated(entry.space, [entry.entry_id]) == set()
+
+    mark(store, entry.entry_id, TombstoneOp.DEACTIVATE)
+    assert store.deactivated(entry.space, [entry.entry_id]) == {entry.entry_id}
+
+
+def test_deactivated_stays_inside_the_space(store):
+    """다른 space 로 적힌 기록은 이 space 의 항목을 숨기지 않는다 (``superseded`` 와 같은 결)."""
+    entry = store.append(make_entry())
+
+    mark(store, entry.entry_id, TombstoneOp.DEACTIVATE, space="local:writer:longterm")
+
+    assert store.deactivated(entry.space, [entry.entry_id]) == set()
+
+
+def test_deactivated_of_nothing_is_empty(store):
+    assert store.deactivated("local:researcher:longterm", []) == set()
+
+
+def test_active_listing_leaves_out_deactivated_entries_and_still_fills_the_limit(store):
+    older = store.append(make_entry(content="오래된 항목"))
+    newer = store.append(
+        make_entry(content="새 항목", created_at=older.created_at + timedelta(seconds=1))
+    )
+    mark(store, newer.entry_id, TombstoneOp.DEACTIVATE)
+
+    assert store.list_space(older.space, limit=1, active_only=True) == (older,)
+    assert store.list_space(older.space, limit=None) == (newer, older)
+
+
+def test_purge_drops_the_tombstones_with_the_entry(store):
+    """지운 id 의 옛 기록이 남지 않는다 — 같은 id 가 다시 쓰여도 숨지 않는다."""
+    entry = store.append(make_entry())
+    mark(store, entry.entry_id, TombstoneOp.DEACTIVATE)
+
+    assert store.purge([entry.entry_id]) == 1
+
+    assert store.get(entry.entry_id) is None
+    store.append(entry)
+    assert store.deactivated(entry.space, [entry.entry_id]) == set()

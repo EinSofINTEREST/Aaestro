@@ -36,6 +36,8 @@ DEFAULT_PORT = 8090
 DEFAULT_ROOT = "/repo"
 
 PORT_ENV = "AAESTRO_MEMORY_PORT"
+ADMIN_TOKEN_ENV = "AAESTRO_MEMORY_ADMIN_TOKEN"  # noqa: S105 — env 이름이지 값이 아니다
+"""운영자 관리 라우트의 자격 (#1031) — 비어 있거나 없으면 관리 라우트는 닫혀 있다."""
 
 
 def _setup_observability() -> Metrics:
@@ -113,7 +115,13 @@ def _start(metrics: Metrics) -> None:
         )
     root = Path(os.environ.get(REPO_ROOT_ENV, DEFAULT_ROOT))
 
-    deployment = build_deployment(config, root=root, metrics=metrics, access=_access(metrics))
+    deployment = build_deployment(
+        config,
+        root=root,
+        metrics=metrics,
+        access=_access(metrics),
+        admin_token=os.environ.get(ADMIN_TOKEN_ENV) or None,
+    )
 
     tokens_path = os.environ.get(MEMORY_TOKENS_PATH_ENV)
     if tokens_path and deployment.access is None:
