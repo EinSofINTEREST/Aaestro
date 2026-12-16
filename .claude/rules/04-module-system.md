@@ -724,7 +724,7 @@ nodes:
   - id: publisher
     agent: agents/writer@0.4.0
     approval: before
-    approval_timeout_s: 3600    # 선택 — Gate.deadline 에 기록만 한다
+    approval_timeout_s: 3600    # 선택 — Gate.deadline 이 되고, 지나면 만료된다 (6)
 ```
 
 1. **스키마** (`core/topology.py` `NodeSpec`): `approval` 은 `before` · `after` 를 받는다. `after` 노드 id 뒤에
@@ -752,7 +752,15 @@ nodes:
    출력을 얹은 state 로 한다 (`RunSubmitter.gate_values`). reject 는 run 을 `stopped` 로 멈춘다 — 보류된 출력은 state 에
    병합되지 않고, 재개하면 같은 게이트를 다시 묻는다 (`before` 와 같다). 보류 채널은 끝난 run 의 결과 state 에 싣지 않는다.
    게이트에 멈춘 checkpoint 는 다음 노드가 토폴로지 노드가 아니라 fork 지점 목록에 나오지 않는다
-6. **만료는 아직 없다**: `approval_timeout_s` 는 `Gate.deadline` 에 기록될 뿐 만료 처리는 하지 않는다 (#1004).
+6. **만료** (#1004): `approval_timeout_s` 는 `Gate.deadline` (게이트에 닿은 시각 + timeout) 이 된다. control plane 의
+   주기 태스크 (`RunService` 가 `open()` 에서 띄우고 `close()` 에서 끊는다, 주기는 모듈 상수
+   `APPROVAL_SWEEP_INTERVAL_S` 15초 — 설정 키 없음) 가 마감이 지난 대기 게이트를 `timeout` 결정 (`decided_by:
+   system:timeout`) 으로 닫고 run 을 `stopped` 로 끝낸다 — mission · service 같다. 닫기는 저장소의 조건부 갱신
+   (`RunStore.decide`) 이라 사람의 결정 · 저장소를 함께 쓰는 다른 control plane 의 훑기와 겹쳐도 하나만 이긴다 — 진
+   sweeper 는 조용히 넘어가고 진 사람은 `GRAPH_006` 이다. 감사 로그 · `aaestro_approval_decisions_total{verdict="timeout"}` ·
+   run 종료 (`stopped`) 는 이긴 쪽만 남긴다. 한 run 의 기록 실패는 WARN `approval gate expiry not recorded` (`run_id` ·
+   `error_code`) 로 남기고 다른 run 을 계속 훑으며, run 목록 읽기 실패는 WARN `approval gate sweep failed` 로 남기고 다음
+   주기에 다시 훑는다. 게이트는 마감보다 훑는 주기 (15초) 만큼, 훑기가 실패하면 그 이상 늦게 닫힐 수 있다. `deadline` 이 없는 게이트는 만료되지 않는다.
    `state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
 7. **service** (#1003): 게이트는 iteration 안에 선다 — 그 iteration 의 thread (`<run_id>:<N>`) 가 게이트에서 멈추고
    (`ServiceRunner` 가 `park`), 기다리는 동안 회차 · 실패 연속 (`failure_streak`) · idle backoff ·

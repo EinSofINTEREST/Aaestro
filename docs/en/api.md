@@ -1102,7 +1102,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e
 ```
 
 The answer carries `run_id`, `gate_id`, `node_id`, `kind`, `iteration`, `requested_at`, `deadline` (set only
-when the node declares `approval_timeout_s`, and recorded only — nothing expires it yet) and `state`: for every state
+when the node declares `approval_timeout_s` — once it passes, the control plane closes the gate as `timeout`, see
+below) and `state`: for every state
 field `{preview, truncated, tokens}`, where `preview` is the first 2000 characters of the field's JSON. Reserved
 channels (names starting with `_`) are left out. For an `after` gate the preview includes the held output — the
 state that `approve` would merge. The values are in this response only — they are not logged.
@@ -1141,7 +1142,13 @@ carries field names, never the patch or the reason.
 
 While a run waits it holds no lease and no slot. A [resume](#post-v1runsrun_idresume) does not take a waiting run
 (`409`, `GRAPH_006`) — only a decision continues it. `aaestro_approval_decisions_total{graph, verdict}` counts
-decisions (`approve`, `reject`, `edit`, and `drained` for a drained wait).
+decisions (`approve`, `reject`, `edit`, `drained` for a drained wait, and `timeout` for an expired one).
+
+A gate whose `deadline` has passed is closed by the control plane: a sweep every 15 seconds records a `timeout`
+decision (`decided_by: system:timeout`) and the run goes to `stopped` — mission and service alike. The close is the
+same conditional update as a human decision, so when a person decides at the same moment, or several control planes
+share the run store, only one decision is recorded; a person who loses gets `409` `GRAPH_006`. A gate can close about
+one sweep period (15 seconds) after its deadline, and later than that when a sweep fails. A gate without `approval_timeout_s` never expires.
 
 ### `POST /v1/runs/{run_id}/steer`
 

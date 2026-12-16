@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 
 import httpx
@@ -13,7 +14,7 @@ from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.run import RunStatus
 from aaestro.orchestrator.runs import RunService
-from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
+from aaestro.orchestrator.runstore import WAITING_HUMAN, Gate, InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunResult, RunSubmitter
 
 
@@ -180,6 +181,28 @@ async def test_the_lifespan_opens_the_checkpointer_and_closes_it_after_the_runs(
         assert events == ["open"]
 
     assert events == ["open", "close"]
+
+
+async def test_the_lifespan_runs_the_approval_sweeper_and_stops_it_on_shutdown(store):
+    """#1004 — 앱이 뜨면 만료된 게이트를 닫고, 내려가면 주기 태스크가 남지 않는다."""
+    gate = Gate(
+        gate_id="g-1", node_id="n", kind="before", iteration=1, requested_at=0.0, deadline=1.0
+    )
+    store.upsert(
+        RunRecord(run_id="parked", graph="g", mode="mission", status=WAITING_HUMAN, gate=gate)
+    )
+    runs = _served_runs(store, None)
+    app = create_app(store, runs=runs)
+
+    async with app.router.lifespan_context(app):
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert store.get("parked").status == "stopped"
+        sweeper = runs._sweeper
+        assert sweeper is not None and not sweeper.done()
+
+    assert sweeper.cancelled()
+    assert runs._sweeper is None
 
 
 async def test_an_unreachable_checkpointer_fails_the_startup_with_one_line(store):
