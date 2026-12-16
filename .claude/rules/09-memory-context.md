@@ -118,6 +118,7 @@ class MemoryEntry(BaseModel):
    저장소에 두고 `artifact_ref` 항목으로 참조. 넘는 append 는 초안 단계의 `VAL_002` 다 (저장 장애가 아니다).
    태그는 식별자와 같은 성질 (비어 있지 않음 · 출력 가능 · 앞뒤 공백 없음) 에 64자 · 32개 상한
    (`MAX_TAG_CHARS` · `MAX_TAGS`), `importance` 는 0.0~1.0 의 수 (문자열 · 불리언 거절) — 어기면 `VAL_002`
+   `content` 와 검색 `query` 의 NUL (`\x00`) 은 `VAL_002` (검색은 space 판정 뒤 — 거부된 요청은 `MEM_001` 그대로) — postgres text 가 받지 않아 백엔드마다 결과가 갈린다 (#1036). 다른 문자열 필드는 식별자 규칙의 출력 가능 검사가 이미 거른다
 4. **Provenance 필수**: `source` 없는 항목 저장 불가 — 모든 기억은 출처 추적 가능.
    출처의 신원 (`source.agent`) 은 **서비스가 토큰에서 채운다** — 호출자가 고르면 다른 에이전트의
    기억으로 위조된다. `source.run_id` 도 **토큰이 아는 run** 이다: run 에 속한 토큰
@@ -266,6 +267,9 @@ Memory Space ──┬── Vector index    (embedding — 의미 검색)
    **정정 해석도 같은 점조회다**: `Recall.search` 가 hit id 들 중 다른 항목이 `supersedes` 로 가리키는 것
    (`MemoryStore.superseded`, 쿼리 한 번) 을 거른다 — 서비스·HTTP·`memory_search` tool 이 같은 규칙을 쓰고,
    원본과 정정이 모두 최근 N건 밖이어도 대체된 기억이 주입되지 않는다
+   색인이 k 를 고르기 **전에** 도 색인된 id 로 같은 조회를 한 번 해 대체된 id 를 후보에서 뺀다 (#1035, 아래 비활성화
+   필터와 같은 `exclude`) — 뒤에서만 거르면 대체된 항목이 상위 k 자리를 차지해 결과가 k 보다 줄거나 빈다. hit 에 대한
+   뒤의 조회는 그 사이에 저장된 정정을 잡는 안전망으로 남는다 (space 당 조회는 둘이다)
    (정정은 **같은 space 안에서만** 대체한다 — `superseded(space, ids)` 가 space 로 좁히고,
    `MemoryService.append` 는 다른 space 의 항목을 가리키는 `supersedes` 를 `VAL_002` 로 거절한다)
    **비활성화 필터는 그보다 앞이다** (#1031): `MemoryStore.deactivated(space, ids)` (쿼리 한 번 — sqlite 는

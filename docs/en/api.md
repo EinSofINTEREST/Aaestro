@@ -1964,6 +1964,7 @@ In registry mode:
   narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** start the
   Memory Service before (or together with) the agents — a newer agentd may send a field an older Memory
   Service refuses.
+- **A NUL character in `content` or in a search `query` is refused** (`400` with `VAL_002`, the value is not echoed; the check comes after the space decision, so a request denied there stays `MEM_001`) — PostgreSQL text cannot hold it, so the same input would otherwise store on SQLite and fail as a storage error on PostgreSQL. Tags, source ids and `supersedes` already refuse it as unprintable.
 - **While the registry is unreachable**, decisions already cached keep working and anything not
   yet decided is denied. A cached decision is still dropped at its `valid_until`.
 - **Run scope spaces are selected by the `X-Aaestro-Run` header** (#609) — on every route
@@ -2388,7 +2389,9 @@ takes the addresses from the registry's answer (see
   own control and optional A2A ports bind to loopback, while a sidecar has no port mapping at all.
   Undeclared
   resources default to the agent default (1 CPU, 1Gi), and each sidecar counts toward the group quota
-  once, whatever the replica count.
+  once, whatever the replica count. A deploy reserves the agent's and its sidecars' share before it
+  starts the sidecars, so another launch during sidecar startup counts them; a failed or canceled
+  launch keeps counting its sidecars until the rollback removes them (#908).
 - **Environment.** Only the server's `env_allowlist`, plus the owning agent's `HTTPS_PROXY` when the
   proxy is on, so the sidecar's outside calls are decided per destination under the agent's identity.
   Without the proxy a sidecar has no way out.

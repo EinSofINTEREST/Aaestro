@@ -388,6 +388,20 @@ async def test_http_search_returns_only_the_correction(served):
     assert old.entry_id not in ids
 
 
+async def test_http_search_superseded_top_hit_does_not_take_the_slot(served):
+    access, service, token, space_id, indexer, _tokens = served
+    old = await access.append("longterm", **fact("the port is 9000 for the sidecar"))
+    new = await access.append(
+        "longterm", **fact("the port is 9100 for the sidecar", supersedes=old.entry_id)
+    )
+    indexer.drain()
+
+    # 질의가 대체된 항목에 가장 가깝다 — k=1 이라도 정정이 결과를 채워야 한다
+    found = await access.search("the port is 9000 for the sidecar", k=1)
+
+    assert [scored.entry.entry_id for scored in found] == [new.entry_id]
+
+
 async def test_memory_search_tool_returns_only_the_correction(served):
     from aaestro.memory.tool import run_memory_search
 
@@ -925,6 +939,47 @@ async def test_a_lone_surrogate_in_a_text_field_is_refused_as_val_002_without_th
         assert "zzmark" not in seen
         assert "ud800" not in seen.lower()
     assert [e["status"] for e in service.audit_log[before:]] == ["failed"]
+
+
+# --- NUL 은 content · query 에서 받은 값 없이 VAL_002 — postgres text 가 못 받는다 (#1036) ---
+
+_NUL_BODIES = {
+    "append_content": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "zzmark\\u0000"}}',
+    ),
+    "search_query": ("search", '{"query": "zzmark\\u0000", "spaces": ["longterm"]}'),
+    # 식별자 규칙이 이미 거르는 필드 — 회귀 방지
+    "append_tags": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "tags": ["zzmark\\u0000"]}}',
+    ),
+    "append_task_id": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "source": {"task_id": "zzmark\\u0000"}}}',
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_NUL_BODIES))
+async def test_a_nul_in_a_text_field_is_refused_as_val_002_without_the_value(served, name):
+    access, service, _token, space_id, *_ = served
+    op, body = _NUL_BODIES[name]
+    before = len(service.audit_log)
+    with capture_logs() as logs:
+        response = await access.client.post(
+            f"{BASE_URL}/v1/{op}",
+            headers={"authorization": f"Bearer {access.token}", "content-type": "application/json"},
+            content=body,
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "VAL_002"
+    for seen in (response.text, repr(service.audit_log[before:]), repr(logs)):
+        assert "zzmark" not in seen
+    assert service.store.list_space(space_id) == ()
 
 
 async def test_an_uncaught_exception_becomes_internal_001_without_its_text(

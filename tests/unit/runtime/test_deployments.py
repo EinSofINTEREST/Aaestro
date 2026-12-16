@@ -486,6 +486,186 @@ async def test_a_reused_sidecar_counts_the_memory_it_was_started_with(
     await second.launcher.stop_all()
 
 
+def hold_sidecars(
+    monkeypatch: pytest.MonkeyPatch, agent: str = "alpha", *, fail: bool = False
+) -> tuple[asyncio.Event, asyncio.Event]:
+    """``agent`` 의 사이드카 기동을 세운다 — (멈췄음, 풀어 줌) 이벤트 (#908).
+
+    ``fail`` 이면 풀린 뒤 기동이 RT_001 로 실패한다.
+    """
+    from aaestro.runtime.sidecars import McpSidecars
+
+    held, release = asyncio.Event(), asyncio.Event()
+    original = McpSidecars.start
+
+    async def start(self, manifest, *args, **kwargs):
+        if manifest.name == agent:
+            held.set()
+            await release.wait()
+            if fail:
+                raise AaestroError(
+                    category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="sidecar failed"
+                )
+        return await original(self, manifest, *args, **kwargs)
+
+    monkeypatch.setattr(McpSidecars, "start", start)
+    return held, release
+
+
+async def deploy_while_sidecars_start(
+    workspace: Path, manager: DeploymentManager, held: asyncio.Event
+) -> asyncio.Task[DeploymentRecord]:
+    """alpha (0.5 + 사이드카 1.0) 를 띄우다 사이드카 기동에서 멈춘 배포 — 그 사이 선언은 줄여 둔다.
+
+    선언을 줄여 배포 검증 (선언 합계) 은 beta 1.0 을 통과시킨다 — 기동 시점의 quota 검사만 남는다.
+    """
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
+    first = asyncio.create_task(manager.deploy("first"))
+    await held.wait()
+    with_sized_sidecar(workspace, "0.1")
+    sized(workspace, "beta", "1.0")
+    return first
+
+
+async def test_a_launch_during_sidecar_startup_counts_the_starting_sidecars(
+    workspace, docker, healthy, monkeypatch
+):
+    """사이드카를 세우는 await 사이의 기동도 그 몫을 센다 (#908).
+
+    실제 alpha 0.5 + 사이드카 1.0 + beta 1.0 = 2.5 > 2.0 — 사이드카 기동 중에 세지 않으면 통과한다.
+    """
+    held, release = hold_sidecars(monkeypatch)
+    manager = sidecar_manager(workspace, docker)
+    first = await deploy_while_sidecars_start(workspace, manager, held)
+    try:
+        with pytest.raises(AaestroError) as excinfo:
+            await manager.deploy("second")
+        assert excinfo.value.code == ErrorCode.RT_006
+    finally:
+        release.set()
+        await first
+    await manager.launcher.stop_all()
+
+
+async def test_a_failed_sidecar_startup_releases_its_reservation(
+    workspace, docker, healthy, monkeypatch
+):
+    """사이드카 기동이 실패하면 기동 중 예약이 풀린다 — 다음 기동이 그 몫에 막히지 않는다 (#908)."""
+    held, release = hold_sidecars(monkeypatch, fail=True)
+    manager = sidecar_manager(workspace, docker)
+    first = await deploy_while_sidecars_start(workspace, manager, held)
+    release.set()
+    with pytest.raises(AaestroError):
+        await first
+
+    await manager.deploy("second")  # beta 1.0 — 남은 예약이 있으면 RT_006
+    await manager.launcher.stop_all()
+
+
+async def test_a_canceled_sidecar_startup_releases_its_reservation(
+    workspace, docker, healthy, monkeypatch
+):
+    """사이드카 기동 중에 취소돼도 예약이 풀린다 (#908)."""
+    held, _ = hold_sidecars(monkeypatch)
+    manager = sidecar_manager(workspace, docker)
+    first = await deploy_while_sidecars_start(workspace, manager, held)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+
+    await manager.deploy("second")
+    await manager.launcher.stop_all()
+
+
+def two_sidecars(workspace: Path, agent_cpu: str, sidecar_cpu: str) -> None:
+    """alpha (``agent_cpu``) 와 사이드카 `search` · `fetch` (각 ``sidecar_cpu``)."""
+    doc = agent_doc("alpha")
+    doc["spec"]["runtime"]["resources"] = {"cpu": agent_cpu, "memory": "256Mi"}
+    sidecar = {"image": "mcp/search:0.3.0", "resources": {"cpu": sidecar_cpu, "memory": "64Mi"}}
+    doc["spec"]["mcp"] = {
+        "servers": [
+            {"name": name, "transport": "streamable-http", "sidecar": sidecar}
+            for name in ("search", "fetch")
+        ]
+    }
+    write(workspace / "agents" / "alpha" / "manifest.yaml", doc)
+
+
+async def test_a_half_started_sidecar_set_is_counted_until_the_unwind_removes_it(
+    workspace, docker, healthy, monkeypatch
+):
+    """사이드카 하나가 선 뒤 다음이 실패하면, 되감기가 지울 때까지 그 몫을 센다 (#908 qa).
+
+    되감기의 사이드카 제거가 멈춘 동안: 남은 search 0.5 + beta 1.6 = 2.1 > 2.0. 제거 뒤에는 통과.
+    """
+    from aaestro.runtime.sidecars import McpSidecars
+
+    ensure, stop = McpSidecars._ensure, McpSidecars.stop
+    stopping, removed = asyncio.Event(), asyncio.Event()
+
+    async def failing_ensure(self, deployment, agent, server, *args, **kwargs):
+        if server.name == "fetch":
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="sidecar failed"
+            )
+        return await ensure(self, deployment, agent, server, *args, **kwargs)
+
+    async def held_stop(self, agent, **kwargs):
+        if agent == "alpha":
+            stopping.set()
+            await removed.wait()
+        return await stop(self, agent, **kwargs)
+
+    monkeypatch.setattr(McpSidecars, "_ensure", failing_ensure)
+    monkeypatch.setattr(McpSidecars, "stop", held_stop)
+    quota_workspace(workspace)
+    two_sidecars(workspace, "0.5", "0.5")
+    sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
+    manager = sidecar_manager(workspace, docker)
+    first = asyncio.create_task(manager.deploy("first"))
+    await stopping.wait()
+    assert docker.find(hashed_name(NameKind.SIDECAR, _deploying(manager), "alpha", "search"))
+    # 선언만 줄여 배포 검증 (0.3 + 1.6) 을 통과시킨다 — 남은 사이드카는 만들 때의 0.5 를 쥔다
+    two_sidecars(workspace, "0.1", "0.1")
+    sized(workspace, "beta", "1.6")
+    try:
+        with pytest.raises(AaestroError) as excinfo:
+            await manager.deploy("second")
+        assert excinfo.value.code == ErrorCode.RT_006
+    finally:
+        removed.set()
+        with pytest.raises(AaestroError):
+            await first
+
+    await manager.deploy("second")  # 되감기가 지운 뒤에는 예약이 풀렸다
+    await manager.launcher.stop_all()
+
+
+def _deploying(manager: DeploymentManager) -> str:
+    """기동 중인 배포 하나의 id."""
+    (deployment_id,) = manager._starts  # noqa: SLF001
+    return deployment_id
+
+
+async def test_a_launch_that_fits_exactly_is_not_refused_by_its_own_reservation(
+    workspace, docker, healthy
+):
+    """기동 중 예약은 launcher.start 의 등록과 겹쳐 세지 않는다 — 딱 맞는 quota 는 통과한다 (#908).
+
+    alpha 0.5 + 사이드카 1.25 + beta 0.25 = 2.0 = quota.
+    """
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.25")
+    sized(workspace, "beta", "0.25")
+    manager = sidecar_manager(workspace, docker)
+
+    await manager.deploy("first")
+    await manager.deploy("second")
+    await manager.launcher.stop_all()
+
+
 async def test_a_sidecar_lookup_failure_loses_only_its_deployment(workspace, docker, healthy):
     """사이드카를 찾다 날 SDK 예외가 나도 그 배포만 lost — 뒤의 배포는 재부착된다 (#649 리뷰)."""
     with_sidecar(workspace)
