@@ -1005,7 +1005,7 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e
 ```
 
 응답은 `run_id`, `gate_id`, `node_id`, `kind`, `iteration`, `requested_at`, `deadline` (노드가
-`approval_timeout_s` 를 선언했을 때만 값이 있고 기록만 한다 — 아직 게이트를 만료시키는 것은 없다), `state` 를 싣는다.
+`approval_timeout_s` 를 선언했을 때만 값이 있다 — 지나면 control plane 이 게이트를 `timeout` 으로 닫는다, 아래), `state` 를 싣는다.
 `state` 는 state 필드마다 `{preview, truncated, tokens}` 이고 `preview` 는 필드 JSON 의 앞 2000 자다. 예약 채널
 (이름이 `_` 로 시작) 은 뺀다. `after` 게이트의 미리보기에는 보류된 출력이 들어 있다 — `approve` 가 병합할 state 다.
 값은 이 응답에만 실리고 로그에 남지 않는다. checkpointer 가 영속이 아니면
@@ -1043,7 +1043,12 @@ thread 가 게이트 노드부터 이어진다 — 앞 노드는 다시 돌지 �
 
 대기 중인 run 은 임대도 슬롯도 쥐지 않는다. [재개](#post-v1runsrun_idresume) 는 대기 중인 run 을 가져가지 않는다
 (`409`, `GRAPH_006`) — 결정만 이어 준다. `aaestro_approval_decisions_total{graph, verdict}` 가 결정 수를 센다
-(`approve` · `reject` · `edit`, drain 된 대기는 `drained`).
+(`approve` · `reject` · `edit`, drain 된 대기는 `drained`, 만료된 대기는 `timeout`).
+
+`deadline` 이 지난 게이트는 control plane 이 닫는다: 15초마다 훑어 `timeout` 결정 (`decided_by: system:timeout`) 을
+기록하고 run 은 `stopped` 가 된다 — mission · service 모두. 닫기는 사람의 결정과 같은 조건부 갱신이라 사람이 같은 때
+결정하거나 control plane 여럿이 run 저장소를 함께 써도 결정은 하나만 기록되고, 진 사람은 `409` `GRAPH_006` 을 받는다.
+게이트는 마감보다 훑기 주기 (15초) 만큼, 훑기가 실패하면 그 이상 늦게 닫힐 수 있다. `approval_timeout_s` 가 없는 게이트는 만료되지 않는다.
 
 ### `POST /v1/runs/{run_id}/steer`
 

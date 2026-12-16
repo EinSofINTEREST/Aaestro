@@ -62,6 +62,15 @@ DEFAULT_MAX_RESULTS = 256
 DECIDABLE_VERDICTS = frozenset({"approve", "reject", "edit"})
 """사람이 내리는 승인 게이트 결정 — ``timeout`` · ``drained`` 는 프레임워크가 낸다 (#362)."""
 
+APPROVAL_SWEEP_INTERVAL_S = 15.0
+"""만료된 승인 게이트를 훑는 주기 (#1004).
+
+게이트는 마감보다 이 주기만큼, 훑기가 실패하면 그 이상 늦게 닫힐 수 있다 — 상한이 아니다.
+"""
+
+TIMEOUT_DECIDER = "system:timeout"
+"""만료로 닫은 결정의 ``decided_by`` (#1004)."""
+
 INHERITED_PREFIX = "origin."
 """fork 가 이어받은 run space 의 별칭 머리 — 원본 별칭 앞에 붙는다 (#365)."""
 
@@ -213,12 +222,21 @@ class RunService:
     """`open()` 이 열어 submitter 에 붙이고 `close()` 가 닫는 checkpointer — 커넥션은 연 이벤트
     루프에 묶이므로 서버의 lifespan 이 연다. 없으면 submitter 가 가진 것을 그대로 쓴다."""
     _resources: AsyncExitStack = field(default_factory=AsyncExitStack, init=False, repr=False)
+    _sweeper: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    """만료된 승인 게이트를 닫는 주기 태스크 (#1004) — `open()` 이 띄우고 `close()` 가 끊는다."""
 
     async def open(self) -> None:
-        """Open the checkpointer this service owns and attach it to the submitter."""
+        """Open the checkpointer this service owns and start the approval timeout sweeper.
+
+        checkpointer 를 열어 submitter 에 붙이고, 만료된 승인 게이트를 닫는 주기 태스크를 띄웁니다.
+        """
         if self.checkpointer is not None:
             saver = await self._resources.enter_async_context(self.checkpointer)
             self.submitter.use_checkpointer(saver)
+        if self._sweeper is None or self._sweeper.done():
+            self._sweeper = asyncio.create_task(
+                self._sweep_gates(), name="approval-timeout-sweeper"
+            )
 
     async def submit(
         self,
@@ -432,6 +450,66 @@ class RunService:
                 self._decided(record, record.gate.node_id, record.gate.gate_id, decision)
         return self._known(run_id)
 
+    def expire_gates(self) -> int:
+        """Close every approval gate whose ``approval_timeout_s`` has passed (#1004).
+
+        마감 (``Gate.deadline``) 이 지난 대기 게이트를 ``timeout`` 결정 (``decided_by:
+        system:timeout``) 으로 닫고 run 을 ``stopped`` 로 끝냅니다. 닫기는 저장소의 조건부 갱신
+        (``decide``) 이라 사람의 결정 · 다른 control plane 의 훑기와 겹쳐도 하나만 이기고, 진 쪽은
+        조용히 넘어갑니다. 한 run 의 기록 실패는 WARN 으로 남기고 나머지 run 을 계속 훑습니다.
+
+        Returns:
+            이번 훑기가 닫은 게이트 수.
+
+        Raises:
+            AaestroError: ``STOR_003`` — run 목록을 읽지 못했다 (다음 주기에 다시 훑는다).
+        """
+        lease = self.submitter.manager.lease
+        now = lease.clock()
+        closed = 0
+        for record in self.store.waiting():
+            gate = record.gate
+            if record.status != WAITING_HUMAN or gate is None or gate.deadline is None:
+                continue
+            if gate.deadline > now:
+                continue
+            decision = GateDecision(verdict="timeout", decided_by=TIMEOUT_DECIDER, decided_at=now)
+            try:
+                won = self.store.decide(
+                    record.run_id, gate.gate_id, decision, owner=lease.owner, lease_until=0.0
+                )
+            except AaestroError as err:
+                log.warning(
+                    "approval gate expiry not recorded",
+                    graph=record.graph,
+                    run_id=record.run_id,
+                    node_id=gate.node_id,
+                    gate_id=gate.gate_id,
+                    error_code=err.code,
+                )
+                continue
+            if won:
+                self._decided(record, gate.node_id, gate.gate_id, decision)
+                closed += 1
+        return closed
+
+    async def _sweep_gates(self) -> None:
+        """`expire_gates` 를 주기마다 돌린다 — 한 번의 실패가 태스크를 끝내지 않는다."""
+        lease = self.submitter.manager.lease
+        while True:
+            try:
+                self.expire_gates()
+            except Exception as err:  # 기록하고 다음 주기에 다시 훑는다 — 태스크를 끝내지 않는다
+                log.warning(
+                    "approval gate sweep failed",
+                    error_code=(
+                        err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001
+                    ),
+                    exc_info=err,
+                )
+            # 갱신 루프와 같은 주입된 sleep — 테스트가 실제로 기다리지 않게
+            await lease.sleep(APPROVAL_SWEEP_INTERVAL_S)
+
     def _decided(
         self, record: RunRecord, node_id: str, gate_id: str, decision: GateDecision
     ) -> None:
@@ -607,8 +685,20 @@ class RunService:
         더 걸릴 수 있다.
         """
         try:
-            failures = await cancel_all_and_wait([*self.drivers.values(), *self.superseded])
+            sweeper, self._sweeper = self._sweeper, None
+            # sweeper 와 드라이버를 한 번에 끊는다 — 따로 기다리면 sweeper 를 기다리다 받은 바깥
+            # 취소가 드라이버를 끊기 전에 빠져나가 드라이버가 닫힌 checkpointer 위에 남는다
+            failures = await cancel_all_and_wait(
+                [
+                    *([sweeper] if sweeper is not None else []),
+                    *self.drivers.values(),
+                    *self.superseded,
+                ]
+            )
             for task, err in failures.items():
+                if task is sweeper:
+                    log.warning("approval gate sweeper ended with an error", exc_info=err)
+                    continue
                 run_id = task.get_name()
                 record = self._lookup_for_log(run_id)
                 # 드라이버가 이미 ERROR 로 남긴 실패다 — 종료 경로의 반복이라 WARN

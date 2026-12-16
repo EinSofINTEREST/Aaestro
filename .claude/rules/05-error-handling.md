@@ -576,7 +576,7 @@ aaestro_agent_health{agent, replica, deployment}        # Gauge: 1 healthy / 0 u
 # Orchestrator metrics
 aaestro_runs_active{graph, mode}                         # Gauge — mode: mission|service
 aaestro_runs_total{graph, mode, status}
-aaestro_approval_decisions_total{graph, verdict}         # verdict: approve|reject|edit|drained — 승인 게이트 결정 (#362). 기동 때 0 으로 노출하지 않는다
+aaestro_approval_decisions_total{graph, verdict}         # verdict: approve|reject|edit|drained|timeout — 승인 게이트 결정 (#362, 만료 timeout 은 #1004). 기동 때 0 으로 노출하지 않는다
 aaestro_node_duration_seconds{graph, node_id}
 aaestro_checkpoint_operations_total{operation, status}   # save = aput · aput_writes, load = aget_tuple (orchestrator/checkpoint.py instrument_checkpointer). operation × failed 는 기동 때 0 으로 먼저 노출 — CheckpointFailures 의 rate() 가 첫 실패를 놓치지 않게 (#858)
 

@@ -482,6 +482,10 @@ class RunStore(Protocol):
         """기록된 run 목록 — mode 로 좁힐 수 있다."""
         ...
 
+    def waiting(self) -> Sequence[RunRecord]:
+        """사람의 결정을 기다리는 (``waiting_human``) run 만 — 게이트 만료 훑기가 쓴다 (#1004)."""
+        ...
+
     def request_drain(self, run_id: str) -> bool:
         """drain 요청을 남긴다 — 미지의 run 이면 False."""
         ...
@@ -693,6 +697,10 @@ class InMemoryRunStore:
         """기록 목록."""
         found = list(self._records.values())
         return [record for record in found if mode is None or record.mode == mode]
+
+    def waiting(self) -> Sequence[RunRecord]:
+        """결정 대기 중인 기록."""
+        return [record for record in self._records.values() if record.status == WAITING_HUMAN]
 
     def request_drain(self, run_id: str) -> bool:
         """drain 요청 플래그를 세운다."""
@@ -1162,6 +1170,19 @@ class SqliteRunStore:
             raise _storage_error("run records could not be listed", err) from err
         except (ValueError, TypeError, RecursionError) as err:
             raise _storage_error("run records could not be decoded") from err
+
+    def waiting(self) -> Sequence[RunRecord]:
+        """결정 대기 중인 기록 — status 로 SQL 에서 거른다."""
+        try:
+            with self._lock:
+                rows = self._conn.execute(
+                    "SELECT * FROM runs WHERE status = ?", (WAITING_HUMAN,)
+                ).fetchall()
+            return [_record(row) for row in rows]
+        except sqlite3.Error as err:
+            raise _storage_error("waiting run records could not be listed", err) from err
+        except (ValueError, TypeError, RecursionError) as err:
+            raise _storage_error("waiting run records could not be decoded") from err
 
     def request_drain(self, run_id: str) -> bool:
         """drain 요청을 남긴다 — 구동 프로세스가 iteration 경계에서 읽는다."""

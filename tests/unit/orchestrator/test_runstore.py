@@ -89,6 +89,15 @@ def test_listing_can_be_narrowed_by_mode(store):
     assert len(store.list()) == 2
 
 
+def test_waiting_returns_only_runs_waiting_for_a_human(store):
+    """게이트 만료 훑기 (#1004) 는 대기 중인 기록만 읽는다 — 끝난 run 은 읽지 않는다."""
+    store.upsert(record("run-w", status="waiting_human"))
+    for status in ("running", "draining", "completed", "failed", "stopped", "halted"):
+        store.upsert(record(f"run-{status}", status=status))
+
+    assert [r.run_id for r in store.waiting()] == ["run-w"]
+
+
 def test_drain_can_be_requested_on_a_stored_run(store):
     store.upsert(record())
 

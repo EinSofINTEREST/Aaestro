@@ -853,12 +853,11 @@ nodes:
   - id: publisher
     agent: agents/writer@0.4.0
     approval: before
-    approval_timeout_s: 3600    # optional — recorded as the gate's deadline only
+    approval_timeout_s: 3600    # optional — the gate expires this long after it is reached
 ```
 
 - **Schema.** `approval` takes `before` or `after`. `approval_timeout_s` is a positive finite number and needs `approval`. A subgraph node or a decision node
-  that declares `approval` is `VAL_002`; a service graph may declare it (see **Service graphs** below). Nothing expires a gate yet — the timeout is only written to
-  the gate's `deadline`.
+  that declares `approval` is `VAL_002`; a service graph may declare it (see **Service graphs** below). The timeout becomes the gate's `deadline`; see **Expiry** below.
 - **A durable checkpointer is required.** The wait continues from a checkpoint, so a graph with an `approval` node is
   `GRAPH_001` when `orchestrator.checkpointer` is `memory` — at deploy validation, and again at run submit,
   resume and fork (also when there is no run store). The local `aaestro run`, `deploy` and `validate` read the same
@@ -886,6 +885,11 @@ nodes:
   run parks at the next gate, that gate is closed too. A drain that arrives after a decision is recorded never cancels the approved iteration: that iteration finishes and the drain takes effect at the next iteration boundary. If recording the wait fails (a run store error), the run is not marked `failed`: its record stays `running` with the lease released, and resuming it asks the same gate again. If the run is resumed after a decision was recorded but before the iteration restarted, it asks the
   same gate again in the same iteration instead of skipping to the next one (an `edit` patch must be given again); the failure streak carries over.
   The gate's `iteration` is the node's pass count, not the service iteration.
+- **Expiry.** Once a gate's `deadline` passes, the control plane closes it with a `timeout` decision
+  (`decided_by: system:timeout`) and the run stops (`stopped`) — mission and service alike. A sweep runs every
+  15 seconds, so a gate can close about that long after its deadline, and later when a sweep fails. Closing is the same conditional update as a
+  decision: a person deciding at the same moment, or several control planes sharing the run store, still leave one
+  decision. A gate without `approval_timeout_s` never expires.
 - `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.
 
 ## Agents — model resilience
