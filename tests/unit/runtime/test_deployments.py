@@ -1570,9 +1570,14 @@ async def test_reattach_revokes_identities_only_when_it_wrote_lost(workspace, he
     class RefreshedMeanwhile(TrackingDocker):
         def hardening_of(self, container_id: str) -> dict:
             if refreshed:
-                # 대조가 기다리는 사이 다른 매니저가 같은 배포를 READY 로 맞춰 적는다
+                # 대조가 기다리는 사이 다른 매니저가 같은 배포를 READY 로 맞춰 적는다 — 실제 갱신
+                # (`_refreshed`) 처럼 updated_at 을 새로 찍는다 (저장소의 대조 값, #1015)
                 stored = store.get(record.deployment_id)
-                store.upsert(dataclasses.replace(stored, error="refreshed elsewhere"))
+                store.upsert(
+                    dataclasses.replace(
+                        stored, error="refreshed elsewhere", updated_at=stored.updated_at + "+1"
+                    )
+                )
             found = super().hardening_of(container_id)
             found["Privileged"] = True
             return found
@@ -5091,9 +5096,53 @@ async def test_a_container_without_the_artifact_mounts_is_not_reattached(workspa
 _DEPLOYMENT = DeploymentRecord(deployment_id="d1", graph="g", version="1.0.0", status="ready")
 _DEPLOYMENT_STORE_CALLS = {
     "upsert": lambda s: s.upsert(_DEPLOYMENT),
+    "replace": lambda s: s.replace(_DEPLOYMENT, _DEPLOYMENT),
     "get": lambda s: s.get("d1"),
     "list": lambda s: s.list(),
 }
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_deployment_store_replace_writes_only_over_the_record_it_was_given(tmp_path, kind):
+    """상태 · updated_at 이 읽은 기록과 같을 때만 덮는다 — 사이에 다른 쓰기가 있으면 False
+    (#1015)."""
+    store = (
+        InMemoryDeploymentStore()
+        if kind == "memory"
+        else SqliteDeploymentStore(path=tmp_path / "deployments.db")
+    )
+    starting = dataclasses.replace(_DEPLOYMENT, status="starting", updated_at="t1")
+    ready = dataclasses.replace(starting, status="ready", updated_at="t2", error=None)
+    stopped = dataclasses.replace(starting, status="stopped", updated_at="t3")
+
+    assert store.replace(starting, ready) is False  # 기록이 없다
+    store.create(starting)
+    store.upsert(stopped)  # 다른 control plane 의 해체
+    assert store.replace(starting, ready) is False
+    assert store.get("d1") == stopped
+    assert store.replace(stopped, ready) is True
+    assert store.get("d1") == ready
+
+
+def test_sqlite_deployment_store_replace_is_one_statement_not_get_then_upsert(
+    tmp_path, monkeypatch
+):
+    """sqlite `replace` 는 다른 공개 메서드를 거치지 않는다 — 읽고 쓰는 사이에 다른 프로세스가 끼면
+    대조가 무의미해진다 (#1015)."""
+    store = SqliteDeploymentStore(path=tmp_path / "deployments.db")
+    starting = dataclasses.replace(_DEPLOYMENT, status="starting", updated_at="t1")
+    ready = dataclasses.replace(starting, status="ready", updated_at="t2", error=None)
+    store.create(starting)
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("replace must not go through another store method")
+
+    for method in ("get", "upsert", "create", "list"):
+        monkeypatch.setattr(store, method, refuse)
+    assert store.replace(starting, ready) is True
+    assert store.replace(starting, ready) is False
+    monkeypatch.undo()
+    assert store.get("d1") == ready
 
 
 def _opened_deployment_store(tmp_path):
@@ -6534,3 +6583,274 @@ async def test_a_teardown_right_after_the_start_is_created_ends_stopped(workspac
     dep = manager.deployments()[0].deployment_id
     assert (await tearing[0]).status == DeploymentStatus.STOPPED
     assert_nothing_left(manager, docker, dep)
+
+
+class GatedSleep:
+    """기동의 health 대기 (`_wait_ready`) 첫 폴링에서 멈춘다 — 그 사이 다른 매니저가 끼어든다."""
+
+    def __init__(self) -> None:
+        self.entered, self.go = asyncio.Event(), asyncio.Event()
+
+    async def __call__(self, _delay: float) -> None:
+        if not self.go.is_set():
+            self.entered.set()
+            await self.go.wait()
+        await asyncio.sleep(0)
+
+
+class FailingGatedSleep(GatedSleep):
+    """`GatedSleep` 과 같이 멈췄다가, 풀리면 health 마감 실패로 기동을 끝낸다 — 되감기 경로."""
+
+    async def __call__(self, delay: float) -> None:
+        await super().__call__(delay)
+        raise AaestroError(
+            ErrorCategory.RUNTIME, ErrorCode.RT_002, "agents did not become healthy", retryable=True
+        )
+
+
+async def _race_a_start_with_another_managers_teardown(
+    workspace: Path, monkeypatch, terminal: DeploymentStatus, gate: GatedSleep
+) -> tuple[dict, AaestroError | None]:
+    """A 가 health 를 기다리는 사이 저장소를 함께 쓰는 B 가 해체한다 — 끝난 기록과 자원을 돌려준다.
+
+    #907 의 장치 (`_starts` · `_teardowns`) 는 한 프로세스 안에서만 보인다 — B 는 A 의 기동을
+    모른다.
+    """
+    store, docker = InMemoryDeploymentStore(), TrackingDocker()
+    starter, stopper = _manager_on(workspace, docker, store), _manager_on(workspace, docker, store)
+    starter.sleep = gate
+    if terminal is DeploymentStatus.LOST:
+        # B 의 해체가 사이드카를 지우지 못해 LOST 로 닫는다 — 실제 해체 경로의 한 갈래
+        # (`sidecars` 는 부를 때마다 새로 만드는 프로퍼티라 B 의 `_stop_sidecars` 에 고장을 넣는다)
+        async def left_behind(agent: str, deployment_id: str) -> bool:
+            return True
+
+        monkeypatch.setattr(stopper, "_stop_sidecars", left_behind)
+
+    deploying = asyncio.create_task(starter.deploy("two"))
+    error: AaestroError | None = None
+    try:
+        await asyncio.wait_for(gate.entered.wait(), timeout=10)
+        (starting,) = store.list()
+        assert starting.status == DeploymentStatus.STARTING
+
+        # B 는 A 의 기동을 모른다 — 저장소의 STARTING 기록을 보고 해체한다
+        ended = await stopper.teardown(starting.deployment_id)
+        assert ended.status == terminal
+        assert store.get(starting.deployment_id).status == terminal
+
+        gate.go.set()
+        try:
+            await asyncio.wait_for(deploying, timeout=10)
+        except AaestroError as err:
+            error = err
+    finally:
+        gate.go.set()
+        if not deploying.done():
+            deploying.cancel()
+
+    # 기록과 남은 자원을 한 번에 본다 — 하나가 먼저 실패해 다른 쪽을 가리지 않게
+    observed = {
+        "status": store.get(starting.deployment_id).status,
+        "launched": sorted(map(str, starter.launcher.launched)),
+        "running": running(docker),
+        "names": len(store.names_of(starting.deployment_id)),
+    }
+    await starter.launcher.stop_all()
+    return observed, error
+
+
+@pytest.mark.parametrize("terminal", [DeploymentStatus.STOPPED, DeploymentStatus.LOST])
+async def test_deploy_raced_by_another_managers_teardown_keeps_the_terminal_record(
+    workspace, healthy, monkeypatch, terminal
+):
+    """저장소를 함께 쓰는 다른 control plane 이 기동 중인 배포를 해체하면, 늦게 끝난 기동이 그
+    종결 기록을 READY 로 덮지 않고 자기가 세운 컨테이너를 남기지 않는다 (#1015)."""
+    observed, error = await _race_a_start_with_another_managers_teardown(
+        workspace, monkeypatch, terminal, GatedSleep()
+    )
+
+    # 끝난 배포 (STOPPED) 의 이름 표는 비고, LOST 는 다음 해체가 쓰도록 남는다
+    names = 0 if terminal is DeploymentStatus.STOPPED else observed["names"]
+    assert observed == {"status": terminal, "launched": [], "running": [], "names": names}, (
+        f"늦게 끝난 기동이 다른 매니저의 {terminal} 기록을 덮었거나 자원을 남겼다"
+    )
+    assert error is not None and error.code == ErrorCode.RT_010
+
+
+@pytest.mark.parametrize("terminal", [DeploymentStatus.STOPPED, DeploymentStatus.LOST])
+async def test_a_failed_start_raced_by_another_managers_teardown_keeps_the_terminal_record(
+    workspace, healthy, monkeypatch, terminal
+):
+    """기동이 다른 이유로 실패해 되감아도 그 FAILED 가 다른 매니저의 종결 기록을 덮지 않는다
+    (#1015)."""
+    observed, error = await _race_a_start_with_another_managers_teardown(
+        workspace, monkeypatch, terminal, FailingGatedSleep()
+    )
+
+    names = 0 if terminal is DeploymentStatus.STOPPED else observed["names"]
+    assert observed == {"status": terminal, "launched": [], "running": [], "names": names}, (
+        f"되감기가 다른 매니저의 {terminal} 기록을 FAILED 로 덮었거나 자원을 남겼다"
+    )
+    assert error is not None and error.code == ErrorCode.RT_002
+
+
+async def test_a_start_leaving_resources_after_another_managers_teardown_marks_it_lost(
+    workspace, healthy, monkeypatch
+):
+    """다른 매니저가 STOPPED 를 적은 뒤 이 기동의 되감기가 사이드카를 지우지 못하면, 끝난 기록 위에
+    LOST 를 쓴다 — STOPPED 로 두면 teardown 이 바로 반환해 남은 것을 다시 지울 쪽이 없다 (#1015)."""
+    store, docker = InMemoryDeploymentStore(), TrackingDocker()
+    starter, stopper = _manager_on(workspace, docker, store), _manager_on(workspace, docker, store)
+    gate = GatedSleep()
+    starter.sleep = gate
+    deploying = asyncio.create_task(starter.deploy("two"))
+    try:
+        await asyncio.wait_for(gate.entered.wait(), timeout=10)
+        (starting,) = store.list()
+        assert (await stopper.teardown(starting.deployment_id)).status == DeploymentStatus.STOPPED
+
+        # A 의 되감기만 사이드카를 지우지 못한다 — B 의 해체는 이미 끝났다
+        async def left_behind(agent: str, deployment_id: str) -> bool:
+            return True
+
+        monkeypatch.setattr(starter, "_stop_sidecars", left_behind)
+        gate.go.set()
+        with pytest.raises(AaestroError) as excinfo:
+            await asyncio.wait_for(deploying, timeout=10)
+    finally:
+        gate.go.set()
+        if not deploying.done():
+            deploying.cancel()
+
+    assert excinfo.value.code == ErrorCode.RT_010
+    assert store.get(starting.deployment_id).status == DeploymentStatus.LOST
+    # 고장이 풀리면 다음 해체가 남은 것을 지우고 STOPPED 로 끝낸다
+    monkeypatch.undo()
+    ended = await stopper.teardown(starting.deployment_id)
+    assert ended.status == DeploymentStatus.STOPPED
+    assert running(docker) == []
+    await starter.launcher.stop_all()
+
+
+async def test_a_start_launching_after_another_managers_teardown_drops_its_names(
+    workspace, healthy, monkeypatch
+):
+    """다른 매니저가 컨테이너를 세우기 전에 해체해 이름 표를 비웠으면, 그 뒤 이 기동이 적은
+    이름도 되감기가 지운다 — 끝난 배포 (STOPPED) 의 표에 행이 남지 않는다 (#1015)."""
+    store, docker = InMemoryDeploymentStore(), TrackingDocker()
+    starter, stopper = _manager_on(workspace, docker, store), _manager_on(workspace, docker, store)
+    entered, go = asyncio.Event(), asyncio.Event()
+    launch = starter._launch
+
+    async def gated_launch(*args, **kwargs):
+        entered.set()
+        await go.wait()
+        return await launch(*args, **kwargs)
+
+    monkeypatch.setattr(starter, "_launch", gated_launch)
+    deploying = asyncio.create_task(starter.deploy("two"))
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=10)
+        (starting,) = store.list()
+        assert (await stopper.teardown(starting.deployment_id)).status == DeploymentStatus.STOPPED
+        go.set()
+        with pytest.raises(AaestroError) as excinfo:
+            await asyncio.wait_for(deploying, timeout=10)
+    finally:
+        go.set()
+        if not deploying.done():
+            deploying.cancel()
+
+    observed = {
+        "status": store.get(starting.deployment_id).status,
+        "running": running(docker),
+        "names": list(store.names_of(starting.deployment_id)),
+    }
+    await starter.launcher.stop_all()
+    assert observed == {"status": DeploymentStatus.STOPPED, "running": [], "names": []}
+    assert excinfo.value.code == ErrorCode.RT_010
+
+
+class _CancelAfterReady(InMemoryDeploymentStore):
+    """READY 를 쓴 직후 deploy 태스크에 취소를 건다 — 요청이 끊긴 것과 같다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop: asyncio.AbstractEventLoop | None = None
+        self.task: asyncio.Task | None = None
+
+    def replace(self, seen, record) -> bool:
+        written = super().replace(seen, record)
+        ready = record.status == DeploymentStatus.READY
+        if written and ready and seen.status == DeploymentStatus.STARTING:
+            self.loop.call_soon_threadsafe(self.task.cancel)
+        return written
+
+
+@pytest.mark.parametrize("left", [False, True])
+async def test_rollback_after_ready_is_not_lost_to_a_refresh_meanwhile(
+    workspace, healthy, monkeypatch, left
+):
+    """READY 를 쓴 뒤 취소돼 되감는 동안 다른 레플리카가 갈아 끼워지고 조회가 들어와도, 되감기가
+    FAILED (남은 것이 있으면 LOST) 를 쓴다 — 조회 갱신이 READY 를 새로 써서 되감기의 조건부 쓰기가
+    빗나가면 컨테이너 없는 READY 가 남는다 (#1028)."""
+    store, docker = _CancelAfterReady(), TrackingDocker()
+    manager = _manager_on(workspace, docker, store)
+    launcher = manager.launcher
+    real_stop = launcher.stop
+    refreshed: list[DeploymentStatus] = []
+
+    async def stop(agent, *, deployment, replica):
+        if not refreshed:
+            # 다른 레플리카가 health 재시작으로 갈아 끼워졌다 (launcher 교체와 같은 결과)
+            other = next(k for k in launcher.launched if k[1] != agent)
+            old = launcher.launched[other]
+            launcher.launched[other] = dataclasses.replace(
+                old,
+                handle=dataclasses.replace(
+                    old.handle, container_id="replaced-" + old.handle.container_id
+                ),
+            )
+            refreshed.append(manager.get(deployment).status)
+        return await real_stop(agent, deployment=deployment, replica=replica)
+
+    async def left_behind(agent: str, deployment_id: str) -> bool:
+        return True
+
+    launcher.stop = stop
+    if left:
+        monkeypatch.setattr(manager, "_stop_sidecars", left_behind)
+    store.loop = asyncio.get_running_loop()
+    store.task = asyncio.create_task(manager.deploy("two"))
+    with pytest.raises(asyncio.CancelledError):
+        await store.task
+
+    (record,) = store.list()
+    expected = DeploymentStatus.LOST if left else DeploymentStatus.FAILED
+    assert refreshed == [DeploymentStatus.READY]
+    assert record.status == expected, f"rolled back but stored {record.status}"
+    assert launcher.launched == {}
+    if not left:
+        assert list(store.names_of(record.deployment_id)) == []
+    await launcher.stop_all()
+
+
+async def test_refresh_after_a_finished_deploy_follows_the_replaced_container(workspace, healthy):
+    """기동이 끝난 배포의 조회는 바뀐 컨테이너로 기록을 맞춘다 — 기동 중 갱신을 막는 가드가 끝난
+    배포까지 막지 않는다 (#1028)."""
+    store, docker = InMemoryDeploymentStore(), TrackingDocker()
+    manager = _manager_on(workspace, docker, store)
+    record = await manager.deploy("two")
+    launcher = manager.launcher
+    key = next(iter(launcher.launched))
+    old = launcher.launched[key]
+    launcher.launched[key] = dataclasses.replace(
+        old, handle=dataclasses.replace(old.handle, container_id="replaced-1028")
+    )
+
+    seen = manager.get(record.deployment_id)
+
+    assert "replaced-1028" in [a.container_id for a in seen.agents]
+    assert "replaced-1028" in [a.container_id for a in store.get(record.deployment_id).agents]
+    await launcher.stop_all()
