@@ -202,6 +202,9 @@ class MemoryDraft(BaseModel):
             raise ValueError("content is not encodable") from None
         if size > MAX_CONTENT_BYTES:
             raise ValueError("content exceeds the size cap")
+        # postgres text 는 NUL 을 받지 않는다 — 백엔드마다 결과가 갈리지 않게 거절 (#1036)
+        if "\x00" in value:
+            raise ValueError("content contains a NUL character")
         return value
 
     @field_validator("tags")

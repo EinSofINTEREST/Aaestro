@@ -124,7 +124,7 @@ EncodableText = Annotated[str, AfterValidator(_encodable)]
 
 
 def _no_nul(value: str) -> str:
-    """NUL 이 든 사유 거절 — postgres text 가 받지 않아 저장에서 500 이 되지 않게 거른다."""
+    """NUL 이 든 문자열 거절 — postgres text 가 받지 않아 저장이 500 이 되지 않게 거른다."""
     if "\x00" in value:
         raise ValueError("text contains a NUL character")
     return value

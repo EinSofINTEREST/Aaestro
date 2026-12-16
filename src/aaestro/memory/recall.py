@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from aaestro.core.errors import AaestroError
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.markers import MEMORY_PROVENANCE, UNTRUSTED_INSTRUCTIONS, defang
 from aaestro.memory.telemetry import (
     OP_RECALL,
@@ -223,6 +223,14 @@ class Recall:
         results: list[ScoredEntry] = []
         durations: dict[str, float] = {}
         try:
+            # postgres text 는 NUL 을 받지 않는다 — HTTP · in-process 검색이 지나는 자리 (#1036)
+            if "\x00" in query:
+                raise AaestroError(
+                    category=ErrorCategory.VALIDATION,
+                    code=ErrorCode.VAL_002,
+                    message="search query contains a NUL character",
+                    details={"field": "query"},
+                )
             for space in searched:
                 index = self.indexes[space]
                 started = time.perf_counter()

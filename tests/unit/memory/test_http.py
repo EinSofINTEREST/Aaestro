@@ -941,6 +941,47 @@ async def test_a_lone_surrogate_in_a_text_field_is_refused_as_val_002_without_th
     assert [e["status"] for e in service.audit_log[before:]] == ["failed"]
 
 
+# --- NUL 은 content · query 에서 받은 값 없이 VAL_002 — postgres text 가 못 받는다 (#1036) ---
+
+_NUL_BODIES = {
+    "append_content": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "zzmark\\u0000"}}',
+    ),
+    "search_query": ("search", '{"query": "zzmark\\u0000", "spaces": ["longterm"]}'),
+    # 식별자 규칙이 이미 거르는 필드 — 회귀 방지
+    "append_tags": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "tags": ["zzmark\\u0000"]}}',
+    ),
+    "append_task_id": (
+        "append",
+        '{"space": "longterm", "entry": {"kind": "fact", "content": "c",'
+        ' "source": {"task_id": "zzmark\\u0000"}}}',
+    ),
+}
+
+
+@pytest.mark.parametrize("name", list(_NUL_BODIES))
+async def test_a_nul_in_a_text_field_is_refused_as_val_002_without_the_value(served, name):
+    access, service, _token, space_id, *_ = served
+    op, body = _NUL_BODIES[name]
+    before = len(service.audit_log)
+    with capture_logs() as logs:
+        response = await access.client.post(
+            f"{BASE_URL}/v1/{op}",
+            headers={"authorization": f"Bearer {access.token}", "content-type": "application/json"},
+            content=body,
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json()["code"] == "VAL_002"
+    for seen in (response.text, repr(service.audit_log[before:]), repr(logs)):
+        assert "zzmark" not in seen
+    assert service.store.list_space(space_id) == ()
+
+
 async def test_an_uncaught_exception_becomes_internal_001_without_its_text(
     served, monkeypatch, caplog
 ):
