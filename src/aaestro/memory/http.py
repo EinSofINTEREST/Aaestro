@@ -123,6 +123,13 @@ def _encodable(value: str) -> str:
 EncodableText = Annotated[str, AfterValidator(_encodable)]
 
 
+def _no_nul(value: str) -> str:
+    """NUL 이 든 사유 거절 — postgres text 가 받지 않아 저장에서 500 이 되지 않게 거른다."""
+    if "\x00" in value:
+        raise ValueError("text contains a NUL character")
+    return value
+
+
 def _entry_id_shape(value: str) -> str:
     """항목 id 가 식별자 규칙 안인지 — 받은 값은 싣지 않는다 (``supersedes`` 와 같은 규칙)."""
     problem = identifier_problem(value)
@@ -183,7 +190,9 @@ class TombstoneRequest(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    reason: Annotated[EncodableText, Field(min_length=1, max_length=MAX_REASON_CHARS)]
+    reason: Annotated[
+        EncodableText, AfterValidator(_no_nul), Field(min_length=1, max_length=MAX_REASON_CHARS)
+    ]
 
 
 RECORDED_OPS = frozenset({"append", "read", "latest", "search"})
@@ -292,11 +301,15 @@ def create_app(
 
     def forget(space: str, entry_id: str) -> None:
         """지운 항목을 색인 · 색인 큐에서도 뺀다 — 남으면 hit 이 되어 돌아온다."""
+        targets = [recall.indexes]
+        if indexer is not None and indexer.indexes is not recall.indexes:
+            targets.append(indexer.indexes)
+        for indexes in targets:
+            index = indexes.get(space)
+            if index is not None:
+                index.remove(entry_id)
         if indexer is None:
             return
-        index = indexer.indexes.get(space)
-        if index is not None:
-            index.remove(entry_id)
         indexer.queue.pending = [
             item for item in indexer.queue.pending if item[0].entry_id != entry_id
         ]

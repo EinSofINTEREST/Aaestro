@@ -2032,8 +2032,8 @@ credential is checked before the body is read.
 
 | Route | Body | Effect |
 |---|---|---|
-| `POST /v1/admin/entries/{entry_id}/deactivate` | `{"reason"}` | hides the entry |
-| `POST /v1/admin/entries/{entry_id}/restore` | `{"reason"}` | shows it again |
+| `POST /v1/admin/entries/{entry_id}/deactivate` | `{"reason": "duplicate fact"}` | hides the entry |
+| `POST /v1/admin/entries/{entry_id}/restore` | `{"reason": "duplicate fact"}` | shows it again |
 | `DELETE /v1/admin/entries/{entry_id}` | — | removes it for good, from the store and the space index |
 
 - **Deactivation is a record, not an edit.** The entry stays stored; an append-only table records
@@ -2047,14 +2047,19 @@ credential is checked before the body is read.
 - **A deactivated correction still hides its original.** Correction resolution ignores
   deactivation; restoring the correction brings the chain back unchanged.
 - **Delete** also removes the entry's records and any copy still waiting in the index queue. It cannot
-  be undone.
+  be undone. The store goes first: if cleaning the index then fails, the entry is already gone from the
+  store and a copy may stay in the index. Searches drop hits that are not in the store, so its content
+  does not come back; a second delete answers `404` `NF_001`, and a service restart rebuilds the indexes
+  from the store.
 - **Delete refuses an entry that still replaces a stored entry** (its `supersedes` target is still
   stored in the same space — corrections only replace within one space): `400` `VAL_002` with `details` `{"field": "entry_id", "reason": "supersedes_stored_entry"}`,
   nothing changes. Deleting it would bring the older content back. Delete the oldest first, or deactivate.
-- `reason` is required, 1–500 characters (`MAX_REASON_CHARS`), and is never logged. An `entry_id`
+- `reason` is required, 1–500 characters (`MAX_REASON_CHARS`), must not contain NUL (`400` `VAL_002`,
+  nothing recorded), and is never logged. An `entry_id`
   that is not an identifier is `400` `VAL_002` (`details` names the field and the reason, not the
   value); an unknown entry is `404` `NF_001`. Each action that reaches the service logs
-  `memory operator action` (or `memory operator action failed` with `error_code`) with `memory_space`,
+  `memory operator action` (or `memory operator action failed` with `error_code`, or with
+  `exception_type` when a step outside the store — index cleanup — fails) with `memory_space`,
   `op`, `entry_id` and `decided_by`; a refused `entry_id` logs the failure with an empty
   `memory_space` and no `entry_id`. A `reason` refused by body validation is answered before the
   service and is not logged. Operator actions are not counted in the memory metrics.

@@ -1848,8 +1848,8 @@ Memory Service 는 운영자 라우트 셋을 연다 (#1031). 자격은 에이�
 
 | 라우트 | 본문 | 효과 |
 |---|---|---|
-| `POST /v1/admin/entries/{entry_id}/deactivate` | `{"reason"}` | 항목을 숨긴다 |
-| `POST /v1/admin/entries/{entry_id}/restore` | `{"reason"}` | 다시 보이게 한다 |
+| `POST /v1/admin/entries/{entry_id}/deactivate` | `{"reason": "중복된 사실"}` | 항목을 숨긴다 |
+| `POST /v1/admin/entries/{entry_id}/restore` | `{"reason": "중복된 사실"}` | 다시 보이게 한다 |
 | `DELETE /v1/admin/entries/{entry_id}` | — | 저장소와 space 색인에서 영구히 지운다 |
 
 - **비활성화는 수정이 아니라 기록이다.** 항목은 저장된 그대로이고, append-only 표가 `deactivate` /
@@ -1860,13 +1860,18 @@ Memory Service 는 운영자 라우트 셋을 연다 (#1031). 자격은 에이�
   `/v1/read`, `/v1/latest` (체인의 최신이 비활성이면 `null` — 앞 항목으로 물러나지 않는다).
 - **비활성화된 정정도 원본을 계속 가린다.** 정정 해석은 비활성화를 보지 않는다 — 정정을 복원하면
   체인이 그대로 돌아온다.
-- **삭제** 는 그 항목의 기록과 색인 큐에 남은 사본도 지운다. 되돌릴 수 없다.
+- **삭제** 는 그 항목의 기록과 색인 큐에 남은 사본도 지운다. 되돌릴 수 없다. 저장소에서 먼저 지우므로
+  뒤이은 색인 정리가 실패하면 저장소에서는 이미 지워졌고 색인에 사본이 남을 수 있다. 검색은 저장소에 없는
+  hit 을 버리므로 내용은 나오지 않고, 다시 delete 하면 `404` `NF_001` 이며, 서비스를 재시작하면 색인을
+  저장소 기준으로 다시 만든다.
 - **아직 저장된 항목을 대체하고 있는 항목 (`supersedes` 대상이 같은 space 에 남아 있는 항목 — 정정은 같은 space 안에서만 대체한다) 의 삭제는 거절한다**:
   `400` `VAL_002` (`details` 는 `{"field": "entry_id", "reason": "supersedes_stored_entry"}`), 아무것도 바뀌지
   않는다. 지우면 가려 두던 옛 내용이 되살아난다. 오래된 쪽부터 지우거나 비활성화를 쓴다.
-- `reason` 은 필수이고 1–500자 (`MAX_REASON_CHARS`) 이며 로그에 남지 않는다. 식별자가 아닌 `entry_id` 는
+- `reason` 은 필수이고 1–500자 (`MAX_REASON_CHARS`) 이며 NUL 을 담을 수 없고 (`400` `VAL_002`, 기록 없음)
+  로그에 남지 않는다. 식별자가 아닌 `entry_id` 는
   `400` `VAL_002` (`details` 는 필드와 사유만, 값은 싣지 않는다), 없는 항목은 `404` `NF_001` 이다. 서비스에 닿은
-  조작마다 `memory operator action` (실패는 `error_code` 를 실은 `memory operator action failed`) 이
+  조작마다 `memory operator action` (실패는 `error_code` 를 실은 `memory operator action failed` — 저장소 밖 단계 (색인 정리) 의 실패는
+  `error_code` 대신 `exception_type` 을 싣는다) 이
   `memory_space` · `op` · `entry_id` · `decided_by` 와 함께 남는다. 형식이 틀린 `entry_id` 의 거절도 빈
   `memory_space` 와 `entry_id` 없이 실패로 남는다. 본문 검증 (`reason`) 의 거절은 서비스 전에 답하므로 남지 않는다. 운영자 조작은 메모리 메트릭에 세지 않는다.
 - 이 라우트의 CLI 는 아직 없다.

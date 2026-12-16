@@ -21,7 +21,7 @@ from aaestro.memory.recall import Recall
 from aaestro.memory.service import MemoryService, build_token
 from aaestro.memory.store import SqliteMemoryStore
 from aaestro.memory.tool import run_memory_search
-from aaestro.modules.memoryset import MemoryKind, RecallSpec
+from aaestro.modules.memoryset import ChunkSpec, MemoryKind, RecallSpec
 
 BASE_URL = "http://memory.test"
 ADMIN = "operator-secret-for-tests"  # noqa: S105 — 테스트 대역 값
@@ -451,3 +451,69 @@ async def test_delete_ignores_a_supersedes_target_in_another_space(stack):
     assert response.status_code == 200, response.text
     assert store.get(pointing.entry_id) is None
     assert store.get(other.entry_id) is not None
+
+
+def _tombstone_count(store) -> int:
+    return store._conn.execute("SELECT COUNT(*) FROM memory_tombstones").fetchone()[0]
+
+
+@pytest.mark.parametrize("op", ["deactivate", "restore"])
+async def test_a_reason_with_nul_is_refused_and_records_nothing(stack, op):
+    """NUL 은 postgres text 가 받지 않는다 — 저장에서 500 이 되기 전에 입구에서 400 이다."""
+    access, store, indexer = stack
+    entry = await _remember(access, indexer, "sidecar port is 9100")
+
+    response = await _operate(
+        access, op, entry.entry_id, headers=OPERATOR, json={"reason": "bad\x00reason"}
+    )
+
+    assert (response.status_code, response.json()["code"]) == (400, "VAL_002")
+    assert _tombstone_count(store) == 0
+
+
+@pytest.mark.parametrize("op", ["deactivate", "restore"])
+async def test_a_unicode_reason_is_accepted(stack, op):
+    access, store, indexer = stack
+    entry = await _remember(access, indexer, "sidecar port is 9100")
+
+    response = await _operate(
+        access, op, entry.entry_id, headers=OPERATOR, json={"reason": "중복된 사실 — ✓"}
+    )
+
+    assert response.status_code == 200, response.text
+    assert _tombstone_count(store) == 1
+
+
+async def test_delete_without_an_indexer_clears_the_recall_index():
+    """indexer 없이 만든 앱도 delete 가 검색 색인에서 항목을 뺀다."""
+    store = SqliteMemoryStore()
+    indexes = IndexRegistry()
+    tokens = TokenRegistry()
+    secret = tokens.issue(
+        build_token(agent="researcher", group=None, local=[("longterm", "researcher")])
+    )
+    app = create_app(
+        MemoryService(store=store),
+        Recall(indexes=indexes.indexes, store=store),
+        tokens,
+        admin_token=ADMIN,
+    )
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
+    access = HttpMemoryAccess(base_url=BASE_URL, token=secret, client=client)
+    try:
+        first = await access.append("longterm", kind=MemoryKind.FACT, content="same words")
+        second = await access.append("longterm", kind=MemoryKind.FACT, content="same words")
+        index = indexes.index_for("local:researcher:longterm")
+        for stored in (first, second):
+            index.add(stored, ChunkSpec())
+        top = (await access.search("same words", k=1))[0].entry.entry_id
+
+        response = await _operate(access, "delete", top, headers=OPERATOR)
+
+        assert response.status_code == 200, response.text
+        remaining = await access.search("same words", k=1)
+        assert [hit.entry.entry_id for hit in remaining] == [
+            ({first.entry_id, second.entry_id} - {top}).pop()
+        ]
+    finally:
+        store.close()
