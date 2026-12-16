@@ -2388,7 +2388,9 @@ takes the addresses from the registry's answer (see
   own control and optional A2A ports bind to loopback, while a sidecar has no port mapping at all.
   Undeclared
   resources default to the agent default (1 CPU, 1Gi), and each sidecar counts toward the group quota
-  once, whatever the replica count.
+  once, whatever the replica count. A deploy reserves the agent's and its sidecars' share before it
+  starts the sidecars, so another launch during sidecar startup counts them; a failed or canceled
+  launch keeps counting its sidecars until the rollback removes them (#908).
 - **Environment.** Only the server's `env_allowlist`, plus the owning agent's `HTTPS_PROXY` when the
   proxy is on, so the sidecar's outside calls are decided per destination under the agent's identity.
   Without the proxy a sidecar has no way out.
