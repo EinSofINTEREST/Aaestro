@@ -329,6 +329,31 @@ async def stop_holder(holder: asyncio.Task[None], handle: RunHandle) -> None:
         raise asyncio.CancelledError
 
 
+@dataclass
+class SlotReservation:
+    """A run slot held before its run starts — 결정 대기의 재개가 결정을 쓰기 전에 잡는다 (#362).
+
+    ``acquire`` 가 이 예약으로 핸들을 만들면 예약은 핸들로 넘어가고, 그 전에 실패 · 취소되면
+    ``release`` 로 놓는다. 둘 다 한 번만 센다 — 늦은 ``release`` 는 아무것도 하지 않는다.
+    """
+
+    mode: GraphMode
+    _held: dict[GraphMode, int]
+    _done: bool = field(default=False, init=False)
+
+    @property
+    def held(self) -> bool:
+        """아직 슬롯을 쥐고 있는가 (핸들로 넘어가지도 놓이지도 않았다)."""
+        return not self._done
+
+    def release(self) -> None:
+        """예약한 슬롯을 놓는다 — 이미 넘어갔거나 놓였으면 아무것도 하지 않는다."""
+        if self._done:
+            return
+        self._done = True
+        self._held[self.mode] -= 1
+
+
 class RunManager:
     """Tracks run slots for mission and service graphs.
 
@@ -348,6 +373,7 @@ class RunManager:
         self._max_mission = max_concurrent_runs
         self._max_service = max_service_runs
         self._runs: dict[str, RunHandle] = {}
+        self._reserved: dict[GraphMode, int] = dict.fromkeys(GraphMode, 0)
         self._metrics = metrics
         self._store = store
         self.lease = lease or RunLease()
@@ -450,8 +476,36 @@ class RunManager:
             self._metrics = metrics
 
     def active(self, mode: GraphMode) -> int:
-        """해당 모드로 진행 중인 run 수."""
-        return sum(1 for run in self._runs.values() if run.mode is mode and self._is_live(run))
+        """해당 모드로 진행 중인 run 수 — 아직 run 이 되지 않은 슬롯 예약도 센다."""
+        live = sum(1 for run in self._runs.values() if run.mode is mode and self._is_live(run))
+        return live + self._reserved[mode]
+
+    def reserve(self, topology: GraphTopology) -> SlotReservation:
+        """Hold a run slot before the run starts (#362).
+
+        결정 대기의 재개가 결정을 기록하기 **전에** 슬롯을 잡는다 — 확인만 하면 결정을 쓴 뒤 재개가
+        슬롯을 잡기 전에 다른 결정 · 제출이 가져가 기록된 결정이 실패로 끝난다. 호출자는 예약을
+        ``acquire`` 에 넘기거나 ``release`` 한다.
+
+        Raises:
+            AaestroError: GRAPH/``GRAPH_001`` if the slot ceiling is reached.
+        """
+        self._check_slot(topology, reserved=0)
+        self._reserved[topology.mode] += 1
+        return SlotReservation(mode=topology.mode, _held=self._reserved)
+
+    def _check_slot(self, topology: GraphTopology, *, reserved: int) -> None:
+        """슬롯 상한 — ``reserved`` 는 이 호출자 자신이 쥔 예약 수 (자기 몫은 세지 않는다)."""
+        mode = topology.mode
+        limit = self._max_service if mode is GraphMode.SERVICE else self._max_mission
+        if self.active(mode) - reserved >= limit:
+            raise AaestroError(
+                category=ErrorCategory.GRAPH,
+                code=ErrorCode.GRAPH_001,
+                message=f"{mode} run slots exhausted",
+                retryable=True,
+                details={"graph": topology.name, "mode": str(mode), "limit": limit},
+            )
 
     @staticmethod
     def _is_live(run: RunHandle) -> bool:
@@ -468,6 +522,7 @@ class RunManager:
         lease_until: float = 0.0,
         iteration: int = 0,
         origin: tuple[int, int] | None = None,
+        reservation: SlotReservation | None = None,
     ) -> RunHandle:
         """Reserve a run slot for a graph.
 
@@ -488,6 +543,8 @@ class RunManager:
                 찾지 못한다 (#662).
             origin: service 첫 iteration 의 (입력 출처, 시도) — 임대 만료로 가져간 재개가 기록의
                 값을 넘긴다 (#743). 없으면 새 입력 ``(iteration - 1, 0)`` 이다.
+            reservation: 미리 잡은 슬롯 (``reserve``) — 성공하면 핸들로 넘어가고, 실패하면 호출자의
+                것으로 남는다.
 
         Returns:
             The run handle.
@@ -497,16 +554,8 @@ class RunManager:
             AaestroError: GRAPH/``GRAPH_006`` if the id is in use or already has a run record.
         """
         mode = topology.mode
-        limit = self._max_service if mode is GraphMode.SERVICE else self._max_mission
-
-        if self.active(mode) >= limit:
-            raise AaestroError(
-                category=ErrorCategory.GRAPH,
-                code=ErrorCode.GRAPH_001,
-                message=f"{mode} run slots exhausted",
-                retryable=True,
-                details={"graph": topology.name, "mode": str(mode), "limit": limit},
-            )
+        held = reservation is not None and reservation.held
+        self._check_slot(topology, reserved=1 if held else 0)
 
         resolved_id = run_id or f"run-{uuid.uuid4()}"
         existing = self._runs.get(resolved_id)
@@ -547,6 +596,9 @@ class RunManager:
             # 반납되지 않은 채 덮이는 끝난 핸들 — 그 done callback 은 이제 새 핸들을 보고 물러나므로
             # 여기서 게이지를 내린다. 임대 · 기록은 이미 새 핸들의 것이라 건드리지 않는다 (#764)
             self._settle(existing)
+        if reservation is not None:
+            # 예약이 핸들로 넘어간다 — 같은 슬롯을 두 번 세지 않게
+            reservation.release()
         self._runs[handle.run_id] = handle
         telemetry = self._telemetry(handle)
         if telemetry is not None:

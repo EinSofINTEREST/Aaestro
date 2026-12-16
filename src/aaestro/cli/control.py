@@ -285,6 +285,40 @@ class ControlClient:
         )
         return result
 
+    def gate(self, run_id: str) -> dict[str, Any]:
+        """결정을 기다리는 게이트와 state 미리보기 (#362)."""
+        # 404 는 "run 이 없다" 만이 아니라 "기다리는 게이트가 없다" 도 뜻한다 — 서버의 사유를 옮긴다
+        result: dict[str, Any] = self._request(
+            "GET", f"/v1/runs/{run_id}/gate", run_scoped=False, server_details=True
+        )
+        return result
+
+    def decide(
+        self,
+        run_id: str,
+        gate_id: str,
+        verdict: str,
+        *,
+        by: str,
+        reason: str = "",
+        state_patch: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """게이트에 결정을 기록한다 — 접수이고 run 은 이어서 구동된다 (#362)."""
+        body: dict[str, Any] = {"gate_id": gate_id, "verdict": verdict, "by": by}
+        # 생략한 값은 싣지 않는다 — 서버가 빈 사유 · patch 없음으로 읽는다
+        if reason:
+            body["reason"] = reason
+        if state_patch is not None:
+            body["state_patch"] = dict(state_patch)
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/runs/{run_id}/decisions",
+            run_scoped=False,
+            body=body,
+            server_details=True,
+        )
+        return result
+
     def invoke_agent(
         self,
         agent: str,

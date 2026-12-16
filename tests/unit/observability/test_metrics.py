@@ -129,6 +129,7 @@ def test_metric_contract_snapshot():
         "aaestro_agent_health": {"kind": "gauge", "labels": ["agent", "replica", "deployment"]},
         "aaestro_runs_active": {"kind": "gauge", "labels": ["graph", "mode"]},
         "aaestro_runs_total": {"kind": "counter", "labels": ["graph", "mode", "status"]},
+        "aaestro_approval_decisions_total": {"kind": "counter", "labels": ["graph", "verdict"]},
         "aaestro_node_duration_seconds": {
             "kind": "histogram",
             "labels": ["graph", "node_id"],

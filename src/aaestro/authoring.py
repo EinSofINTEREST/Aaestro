@@ -164,6 +164,8 @@ class Author:
             모델 provider 는 알려진 논리 호스트인지만 본다.
         state_artifacts: Whether a state-compaction artifact store is configured (#371).
             없으면 `summarize` 압축을 선언한 그래프가 검증에서 거절된다.
+        durable_checkpointer: Whether `orchestrator.checkpointer` outlives the process (#1001).
+            아니면 `approval` 노드를 선언한 그래프가 검증에서 거절된다.
         host_cpu_cores: Host CPU ceiling (#646). None 이면 호스트 합계를 검사하지 않는다.
         host_memory_bytes: Host memory ceiling (#646).
         decision_providers: Configured decision provider name to its locales (#593). 비어 있으면
@@ -181,6 +183,7 @@ class Author:
     materials: MaterialStore | None = None
     providers: frozenset[str] | None = None
     state_artifacts: bool = False
+    durable_checkpointer: bool = True
     host_cpu_cores: float | None = None
     host_memory_bytes: int | None = None
     decision_providers: Mapping[str, frozenset[str]] = field(default_factory=dict)
@@ -263,6 +266,7 @@ class Author:
             a2a_port_range=self.a2a_port_range,
             providers=self.providers,
             state_artifacts=self.state_artifacts,
+            durable_checkpointer=self.durable_checkpointer,
             host_cpu_cores=self.host_cpu_cores,
             host_memory_bytes=self.host_memory_bytes,
         )

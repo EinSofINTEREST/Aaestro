@@ -1051,3 +1051,52 @@ def test_non_finite_idle_policy_is_rejected(field, value):
         IdlePolicy(**kwargs)
 
     assert {e["type"] for e in exc_info.value.errors()} == {"finite_number"}
+
+
+# --- approval (#1001) ----------------------------------------------------------
+
+
+def _approval_node(**extra):
+    return {"id": "n", "agent": "agents/a@0.1.0", **extra}
+
+
+def test_node_approval_before_is_accepted():
+    node = NodeSpec.model_validate(_approval_node(approval="before", approval_timeout_s=60))
+
+    assert node.approval == "before"
+
+
+def test_node_approval_after_is_rejected():
+    with pytest.raises(ValidationError, match="approval: after is not supported yet"):
+        NodeSpec.model_validate(_approval_node(approval="after"))
+
+
+def test_node_approval_timeout_without_approval_is_rejected():
+    with pytest.raises(ValidationError, match="requires 'approval'"):
+        NodeSpec.model_validate(_approval_node(approval_timeout_s=5))
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan")])
+def test_node_approval_timeout_must_be_positive_and_finite(value):
+    with pytest.raises(ValidationError):
+        NodeSpec.model_validate(_approval_node(approval="before", approval_timeout_s=value))
+
+
+def test_subgraph_node_approval_is_rejected():
+    with pytest.raises(ValidationError, match="must not declare 'approval'"):
+        NodeSpec.model_validate({"id": "n", "graph": "graphs/sub@1.0.0", "approval": "before"})
+
+
+def test_decision_node_approval_is_rejected():
+    decision = {"question": "triage.q", "state": {"text": "state.query"}}
+    with pytest.raises(ValidationError, match="must not declare 'approval'"):
+        NodeSpec.model_validate(
+            _approval_node(decision=decision, approval="before"),
+        )
+
+
+def test_service_graph_approval_is_rejected():
+    raw = service_dict(nodes=[_approval_node(approval="before")])
+
+    with pytest.raises(ValidationError, match="service graph must not declare node 'approval'"):
+        GraphTopology.model_validate(raw)

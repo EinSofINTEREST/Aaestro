@@ -805,7 +805,8 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
 ### `GET /v1/runs`, `GET /v1/runs/{run_id}`
 
 목록은 `?mode=mission|service` 를 받는다. 각 run 은 `deployment_id` 를 싣는다 — run 이 도는 배포이고, 배포를
-기록하기 전에 저장된 기록은 `null` 이다. 단건 조회는 **이 프로세스에서** 완주한 run 에
+기록하기 전에 저장된 기록은 `null` 이다. 승인 게이트의 결정을 기다리는 run (`waiting_human`) 은 `pending` 을
+싣는다 — 게이트 id · 노드 · 요청 시각이고 값은 없다. 대기 중이 아니면 `null` 이다. 단건 조회는 **이 프로세스에서** 완주한 run 에
 한해 두 필드를 더 싣는다 — `state` (최종 그래프 state) 와 `error`. Control plane 이
 재시작하면 기록은 남지만 그 최종 state 는 남지 않는다. 지속되는 상태는 checkpointer 에 있다.
 
@@ -813,7 +814,8 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
 
 현재 iteration 을 마친 뒤 정지하도록 요청하고 `drain_requested: true` 와 함께 즉시
 돌아온다. run 은 스스로 `stopped` 에 도달하므로 `GET` 으로 확인한다. service run 을
-멈추는 방법은 drain 이다 — 강제 종료는 없다.
+멈추는 방법은 drain 이다 — 강제 종료는 없다. 승인 게이트에서 기다리는 run 은 구동하는 프로세스가 없다 —
+drain 하면 게이트를 `drained` 로 닫고 run 은 바로 `stopped` 가 된다.
 
 ### `POST /v1/runs/{run_id}/resume`
 
@@ -990,6 +992,55 @@ fork 는 **graph state** 만 되돌리고 그 밖에는 아무것도 되돌리�
 
 patch 하는 것은 state 이지 세상이 아니다: fork 지점 앞의 노드가 보내지 말아야 할 것을 보냈더라도 fork 가
 그것을 거두지는 않는다.
+
+### `GET /v1/runs/{run_id}/gate`
+
+run 이 기다리는 승인 게이트와 결정할 state 의 미리보기를 보여 준다. 노드가 `approval: before`
+([modules.md](modules.md#노드-승인)) 를 선언하면 그 노드는 실행되기 전에 멈추고 run 은 `waiting_human` 이 된다.
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/gate
+```
+
+응답은 `run_id`, `gate_id`, `node_id`, `kind`, `iteration`, `requested_at`, `deadline` (노드가
+`approval_timeout_s` 를 선언했을 때만 값이 있고 기록만 한다 — 아직 게이트를 만료시키는 것은 없다), `state` 를 싣는다.
+`state` 는 state 필드마다 `{preview, truncated, tokens}` 이고 `preview` 는 필드 JSON 의 앞 2000 자다. 예약 채널
+(이름이 `_` 로 시작) 은 뺀다. 값은 이 응답에만 실리고 로그에 남지 않는다. checkpointer 가 영속이 아니면
+미리보기는 비어 있다. 없는 run 이거나 대기 중이 아니면 `404` (`NF_001`) 다. 다른 run 라우트처럼
+`orchestrator.deployment_store` 가 없으면 이 라우트도 없다.
+
+### `POST /v1/runs/{run_id}/decisions`
+
+run 이 기다리는 게이트에 사람의 결정을 기록하고 즉시 돌아온다.
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"gate_id": "…", "verdict": "edit", "by": "alice", "state_patch": {"plan": "use 2024"}}' \
+  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/decisions
+```
+
+| 필드 | |
+|---|---|
+| `gate_id` | 결정할 게이트 — `GET …/gate` 에서 얻는다. 필수이고 올바른 식별자여야 한다. 게이트 id 는 대기마다 새것이다. |
+| `verdict` | `approve`, `reject`, `edit`. |
+| `by` | 감사용으로 누가 결정하는지. 필수이고, [steer](#post-v1runsrun_idsteer) 의 `by` 와 같은 규칙 · 같은 한계 (호출자의 주장) 다. |
+| `reason` | 선택, 1000 자 이하, 제어 문자 없음. |
+| `state_patch` | 선택 객체, `edit` 용. 결정을 기록하기 **전에** [fork](#post-v1runsrun_idfork) 의 patch 와 같은 검증을 지난다. |
+
+`202`: `{"run_id", "gate_id", "verdict", "decided_at", "status"}`. `status` 는 `approve` · `edit` 면 `running` (같은
+thread 가 게이트 노드부터 이어진다 — 앞 노드는 다시 돌지 않고 노드 task id 도 그대로다), `reject` 면 `stopped` 다.
+게이트마다 결정은 하나만 이긴다. 감사 로그 `approval decision recorded` 에는 필드 이름만 싣고 patch · 사유는 싣지 않는다.
+
+| 상태 | 코드 | 언제 |
+|---|---|---|
+| `404` | `NF_001` | 없는 run. |
+| `409` | `GRAPH_006` | run 이 대기 중이 아니거나, 기다리는 것과 다른 게이트이거나, 이미 결정된 게이트이거나, 동시에 낸 다른 결정에 졌다. |
+| `409` | `GRAPH_001` | run 을 이을 슬롯이 없다. 결정은 기록되지 **않는다** — 다시 시도한다. |
+| `400` | `VAL_002` | 본문이 틀렸거나 모르는 키가 있다, `by` · `gate_id` 가 규칙을 어긴다, `reason` 이 길다, `state_patch` 가 fork 검증을 통과하지 못한다. |
+
+대기 중인 run 은 임대도 슬롯도 쥐지 않는다. [재개](#post-v1runsrun_idresume) 는 대기 중인 run 을 가져가지 않는다
+(`409`, `GRAPH_006`) — 결정만 이어 준다. `aaestro_approval_decisions_total{graph, verdict}` 가 결정 수를 센다
+(`approve` · `reject` · `edit`, drain 된 대기는 `drained`).
 
 ### `POST /v1/runs/{run_id}/steer`
 
@@ -2288,12 +2339,18 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
 | `GET /v1/runs/{id}/checkpoints` | `aaestro run-checkpoints <id> [--iteration N]` |
 | `POST /v1/runs/{id}/fork` | `aaestro run-fork <id> --checkpoint <id> [--patch '<json object>'] [--run-id <new id>] [--iteration N] [--inherit-run-memory]` |
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
+| `GET /v1/runs/{id}/gate` | `aaestro run-gate <id>` |
+| `POST /v1/runs/{id}/decisions` | `aaestro run-decide <id> --verdict approve\|reject\|edit [--by <who>] [--gate <id>] [--reason <text>] [--patch '<json object>']` |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
 | `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L] [--deployment <id>]` |
 | `GET /v1/tasks` · `GET /v1/agents/{name}/tasks` | `aaestro agent-tasks [<name>] [--deployment <id>]` |
 | `POST /v1/agents/{name}/steer` | `aaestro agent-steer <name> "<text>" [--task <ref>] [--by <who>] [--deployment <id>]` |
 | `GET /v1/agents/{name}/steers/{id}` | `aaestro agent-steer-status <name> <steer id> [--deployment <id>]` |
+
+`run-decide` 는 `--gate` 를 생략하면 run 이 기다리는 게이트를 먼저 조회해 그 게이트를 결정하고, `--by` 의 기본값은
+`operator` 다. `aaestro run --deployment …` 로 run 을 기다리다 run 이 `waiting_human` 이 되면 멈추고 종료 코드 `3` 으로
+끝난다 — 성공도 실패도 아니다. `run-gate` 와 `run-decide` 로 결정한다.
 
 이 명령들은 `--control-url` 과 `--control-token` (또는 `AAESTRO_CONTROL_TOKEN`) 을 받는다.
 `agent-push` 는 디렉토리를 읽되 `__pycache__` 같은 캐시 디렉토리는 건너뛰고 심볼릭 링크는

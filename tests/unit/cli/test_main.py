@@ -1215,6 +1215,20 @@ def test_prune_protects_every_generation_of_a_resumed_live_run(tmp_path):
     assert root_key in list(store.stored_keys())
 
 
+def test_prune_keeps_the_originals_of_a_run_waiting_on_a_gate(tmp_path):
+    from aaestro.orchestrator.runstore import RunRecord, SqliteRunStore
+
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    # 결정 대기는 live 가 아니지만 끝나지 않았다 — 결정이 오면 같은 원문을 읽는다
+    SqliteRunStore(path=str(tmp_path / "runs.db")).upsert(
+        RunRecord(run_id="r-old", graph="g", mode="service", status="waiting_human")
+    )
+
+    assert main(["state-artifacts-prune", "--config-dir", config_dir]) == EXIT_OK
+
+    assert sorted(store.stored_keys()) == sorted([old, live])
+
+
 def test_prune_does_not_create_a_missing_run_store(tmp_path, capsys):
     config_dir, store, old, live = _prune_setup(tmp_path)
     (tmp_path / "runs.db").unlink()

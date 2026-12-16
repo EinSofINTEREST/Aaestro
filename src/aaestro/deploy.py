@@ -253,6 +253,8 @@ class DeployValidator:
 
     읽지 못한 선언은 카탈로그 finding 이 이미 보고하므로 여기서 "없음" 으로 다시 내지 않는다 (#472).
     """
+    durable_checkpointer: bool = True
+    """checkpointer 가 프로세스를 넘어 남는지 — 아니면 `approval` 노드를 거절한다 (#1001)."""
     state_artifacts: bool = False
     """state 압축 원문을 둘 저장소 (`orchestrator.state_artifact_root`) 가 설정됐는지.
 
@@ -285,6 +287,7 @@ class DeployValidator:
             findings.extend(self._check_decision_outputs(topology))
             findings.extend(self._check_state_compaction(topology))
             findings.extend(self._check_delivery_budget(topology))
+            findings.extend(self._check_approval(topology))
             warnings.extend(self._warn_unbounded_state(topology))
             warnings.extend(self._warn_decision_state_lists(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
@@ -471,6 +474,20 @@ class DeployValidator:
         return findings
 
     # --- 11a. 전달 예산 원문 저장소 ------------------------------------------
+
+    def _check_approval(self, topology: GraphTopology) -> list[Finding]:
+        """`approval` 노드는 재시작 뒤에도 남는 checkpointer 가 있어야 한다 (#1001)."""
+        gated = [n.id for n in topology.spec.nodes if n.approval]
+        if not gated or self.durable_checkpointer:
+            return []
+        return [
+            Finding(
+                check="approval",
+                code=ErrorCode.GRAPH_001,
+                message="approval nodes need a durable checkpointer, set orchestrator.checkpointer",
+                details={"graph": topology.name, "nodes": gated},
+            )
+        ]
 
     def _check_delivery_budget(self, topology: GraphTopology) -> list[Finding]:
         """``overflow: reference`` 노드 · 연결은 원문을 둘 저장소가 있어야 한다 (#372)."""
@@ -1512,6 +1529,7 @@ def validate_deployment(
     a2a_port_range: tuple[int, int] | None = None,
     providers: frozenset[str] | None = None,
     state_artifacts: bool = False,
+    durable_checkpointer: bool = True,
     channels: Mapping[str, ChannelManifest] | None = None,
     graph_names: Iterable[str] = (),
     agent_names: Iterable[str] = (),
@@ -1564,6 +1582,7 @@ def validate_deployment(
         a2a_port_range=a2a_port_range,
         providers=providers,
         state_artifacts=state_artifacts,
+        durable_checkpointer=durable_checkpointer,
         channels=dict(channels or {}),
         graph_names=frozenset(graph_names),
         agent_names=frozenset(agent_names),

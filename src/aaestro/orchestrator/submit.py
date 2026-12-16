@@ -28,7 +28,7 @@ from aaestro.orchestrator.builder import (
     task_scope,
     without_iteration_counts,
 )
-from aaestro.orchestrator.checkpoint import instrument_checkpointer
+from aaestro.orchestrator.checkpoint import durable_checkpointer, instrument_checkpointer
 from aaestro.orchestrator.compactor import build_state_compactor
 from aaestro.orchestrator.run import (
     RESUMED_SUFFIX,
@@ -36,6 +36,7 @@ from aaestro.orchestrator.run import (
     RunManager,
     RunStatus,
     ServiceRunner,
+    SlotReservation,
     hold_lease,
     iteration_thread,
     leased,
@@ -43,6 +44,7 @@ from aaestro.orchestrator.run import (
     run_refused,
     stop_holder,
 )
+from aaestro.orchestrator.runstore import Gate
 from aaestro.orchestrator.state import (
     delivery_needs_root,
     resolve_graph_state,
@@ -54,7 +56,7 @@ if TYPE_CHECKING:
 
     from langchain_core.runnables import RunnableConfig
     from langgraph.checkpoint.base import BaseCheckpointSaver, CheckpointTuple
-    from langgraph.types import StateSnapshot
+    from langgraph.types import Command, StateSnapshot
 
     from aaestro.core.skill import ArtifactStore
     from aaestro.core.topology import GraphTopology
@@ -238,6 +240,7 @@ class RunSubmitter:
         """이 그래프의 state 압축기 — 선언이 없으면 None 이라 압축 경로 자체가 생기지 않는다."""
         # 실행하는 모든 경로 (제출 · 재개 · fork · service) 가 지나는 자리라 전달 선언도 여기서 본다
         self._reject_undeliverable(topology)
+        self._reject_volatile_approval(topology)
         return build_state_compactor(
             topology,
             runtime=self.runtime,
@@ -256,6 +259,26 @@ class RunSubmitter:
                 message=(
                     "reference delivery needs somewhere to keep the originals — "
                     "set orchestrator.state_artifact_root"
+                ),
+                details={"graph": topology.metadata.name, "nodes": nodes},
+            )
+
+    def _reject_volatile_approval(self, topology: GraphTopology) -> None:
+        """승인 게이트는 프로세스를 넘는 checkpoint 와 run 저장소가 있어야 한다 (#362).
+
+        결정은 몇 시간 · 며칠 뒤 다른 프로세스에서 올 수 있다 — 메모리 checkpoint 나 저장소 없는
+        구동기에서 멈추면 그 run 은 이을 길 없이 사라진다. 노드가 돌기 전에 거절한다.
+        """
+        nodes = [node.id for node in topology.spec.nodes if node.approval]
+        if not nodes:
+            return
+        if self.manager.store is None or not durable_checkpointer(self.checkpointer):
+            raise AaestroError(
+                category=ErrorCategory.GRAPH,
+                code=ErrorCode.GRAPH_001,
+                message=(
+                    "approval gates need a durable checkpointer and a run store — "
+                    "a parked run must survive the process"
                 ),
                 details={"graph": topology.metadata.name, "nodes": nodes},
             )
@@ -287,7 +310,13 @@ class RunSubmitter:
         validate_state(schema, dict(initial_state))
 
     async def resume(
-        self, topology: GraphTopology, run_id: str, *, lease_until: float = 0.0
+        self,
+        topology: GraphTopology,
+        run_id: str,
+        *,
+        lease_until: float = 0.0,
+        command: Command[Any] | None = None,
+        reservation: SlotReservation | None = None,
     ) -> RunResult:
         """Continue a run from its last checkpoint.
 
@@ -305,6 +334,9 @@ class RunSubmitter:
             topology: The mission topology.
             run_id: The run to continue.
             lease_until: The lease expiry ``reopen`` already wrote — 핸들이 같은 값을 잰다.
+            command: 승인 게이트의 결정 (``Command(resume=...)``) — 대기한 노드에 답을 넘겨 잇는다
+                (#362). 없으면 입력 없이 잇는다.
+            reservation: 결정이 기록 전에 잡은 슬롯 — 핸들이 이어받는다. 놓는 것은 호출자 몫이다.
 
         Raises:
             AaestroError: STORAGE/``STOR_002`` when no checkpointer is attached or
@@ -351,7 +383,11 @@ class RunSubmitter:
             # 이 프로세스가 끝까지 지켜본 run(실패한 run 을 UI 에서 재개)도 이어갈 수 있어야 한다 —
             # 재시작한 프로세스만 재개할 수 있으면 재개 버튼이 같은 프로세스에서 409 로 막힌다
             handle = self.manager.acquire(
-                topology, run_id=run_id, resuming=True, lease_until=held.lease_until
+                topology,
+                run_id=run_id,
+                resuming=True,
+                lease_until=held.lease_until,
+                reservation=reservation,
             )
         except BaseException as err:
             # 가져온 임대를 쥔 채 실패하면 다음 재개가 임대 기간 내내 409 다
@@ -362,7 +398,23 @@ class RunSubmitter:
                 # 다시 가져간 나중 시도의 기록을 failed 로 덮지 않는다 (`resume_service` 와 같다)
                 raise run_refused(run_id, topology.metadata.name) from err
             raise
-        return await self._drive(topology, handle, None, compactor)
+        return await self._drive(topology, handle, None, compactor, command=command)
+
+    async def gate_patch(
+        self, topology: GraphTopology, run_id: str, state_patch: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        """Check an approval ``edit`` patch against the parked run's state (#362).
+
+        결정 대기 중인 run 의 checkpoint state 에 patch 를 얹은 결과가 state 스키마를 지키는지
+        봅니다 — 결정을 기록하기 전에. 스키마가 변환한 patch 값을 돌려줍니다.
+
+        Raises:
+            AaestroError: VALIDATION/``VAL_002`` if the patch does not fit — 값은 싣지 않습니다.
+        """
+        graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
+        with _reading_checkpoints(topology, run_id):
+            snapshot = await graph.aget_state(_thread_config(run_id))
+        return _check_patch(topology, snapshot.values, state_patch)
 
     async def checkpoints(
         self,
@@ -983,10 +1035,14 @@ class RunSubmitter:
         handle: RunHandle,
         initial_state: Mapping[str, Any] | None,
         compactor: StateCompactor | None = None,
+        *,
+        command: Command[Any] | None = None,
     ) -> RunResult:
         """그래프를 실행하고 슬롯을 반드시 반납한다.
 
-        ``initial_state`` 가 None 이면 새 실행이 아니라 checkpoint 에서 잇는다.
+        ``initial_state`` 가 None 이면 새 실행이 아니라 checkpoint 에서 잇는다. ``command`` 는 승인
+        게이트의 결정이다 — 그 노드에 답을 넘겨 잇는다. 그래프가 게이트에서 멈추면 run 을 결정
+        대기로 두고 (``park``) 슬롯을 돌려준다 (#362).
         """
         graph = build_graph(
             topology,
@@ -1003,8 +1059,12 @@ class RunSubmitter:
         outcome = RunStatus.FAILED
 
         try:
-            payload = (
-                None if initial_state is None else seed_state(initial_state, run_id=handle.run_id)
+            payload: Any = (
+                command
+                if command is not None
+                else None
+                if initial_state is None
+                else seed_state(initial_state, run_id=handle.run_id)
             )
             # 노드 task_id 범위 — 재개도 같은 nonce · epoch 라 죽은 소유자의 실행에 합류한다 (#743)
             config: RunnableConfig = {
@@ -1035,6 +1095,9 @@ class RunSubmitter:
                     # 임대를 잃었다 — 기록은 새 소유자의 것이라 쓰지 않는다 (release 가 거절한다)
                     raise run_refused(handle.run_id, topology.metadata.name)
                 final = held
+            interrupts = final.get("__interrupt__") if isinstance(final, dict) else None
+            if interrupts:
+                return self._park(topology, handle, interrupts[0].value)
         except AaestroError as err:
             # GRAPH_003 은 어느 edge 의 조건인지가 원인 추적의 전부다 (#412) — 값은 노드 id 다
             edge = (
@@ -1088,6 +1151,57 @@ class RunSubmitter:
             # 영원히 점유된 채 남는다. handle.status 는 RUNNING 그대로이므로
             # 실제 결과(outcome)로 반납해야 상태가 거짓말하지 않는다
             self.manager.release(handle.run_id, outcome)
+
+    def _park(self, topology: GraphTopology, handle: RunHandle, asked: Any) -> RunResult:
+        """그래프가 승인 게이트에서 멈췄다 — run 을 결정 대기로 두고 슬롯을 돌려준다 (#362).
+
+        임대가 아직 이 프로세스의 것일 때 (구동이 막 끝났다) 저장소의 ``park`` 가 기록을
+        ``waiting_human`` 으로 바꾸고 임대를 놓는다. 게이트 id 는 대기마다 새로 만든다 — 앞선
+        대기를 겨냥한 늦은 결정이 이 대기를 결정하지 못하게.
+
+        Raises:
+            AaestroError: GRAPH/``GRAPH_006`` when the record is no longer this process's.
+        """
+        store = self.manager.store
+        # 시작 관문 (`_reject_volatile_approval`) 이 저장소 없는 게이트 그래프를 막아 닿지 않는다 —
+        # 타입을 좁히고, 관문이 빠지면 조용히 넘어가지 않게 내부 오류로 남긴다 (상태 충돌이 아니다)
+        if store is None:
+            raise AaestroError(
+                category=ErrorCategory.INTERNAL,
+                code=ErrorCode.INTERNAL_001,
+                message="approval gate reached without a run store",
+                details={"graph": topology.metadata.name},
+            )
+        node_id = str(asked["node_id"])
+        node = next(n for n in topology.spec.nodes if n.id == node_id)
+        timeout_s = node.approval_timeout_s
+        now = self.manager.lease.clock()
+        gate = Gate(
+            gate_id=uuid4().hex,
+            node_id=node_id,
+            kind=str(asked["kind"]),
+            iteration=int(asked["iteration"]),
+            requested_at=now,
+            deadline=None if timeout_s is None else now + timeout_s,
+            summary=asked["summary"],
+        )
+        if not store.park(handle.run_id, self.manager.lease.owner, gate):
+            raise run_refused(handle.run_id, topology.metadata.name)
+        # 기록 · 임대는 park 가 바꿨다 — 핸들은 슬롯만 돌려주고 finally 의 release 가 덮지 않는다
+        self.manager.suspend(handle.run_id)
+        log.info(
+            "run waiting for approval",
+            graph=topology.metadata.name,
+            run_id=handle.run_id,
+            node_id=node_id,
+            gate_id=gate.gate_id,
+        )
+        return RunResult(
+            run_id=handle.run_id,
+            graph=topology.metadata.name,
+            mode=topology.spec.mode,
+            status=RunStatus.WAITING_HUMAN,
+        )
 
 
 def _checkpoint_config(run_id: str, checkpoint_id: str) -> RunnableConfig:

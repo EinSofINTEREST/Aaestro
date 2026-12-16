@@ -662,7 +662,7 @@ spec:
   따라가는 참조다. 설정이 없으면 `summarize` 를 선언한 그래프는 배포 검증과
   run 시작에서 거절된다 (`GRAPH_001`, 메시지가 설정 키를 말한다). **정리**: 자동 정리는 없다 — 운영자가
   `aaestro state-artifacts-prune` 을 (cron 등으로) 돌려 `orchestrator.state_artifact_retention_days`
-  (기본 30) 가 지난 원문을 지운다. 진행 중 (running · draining) run 의 원문은 남기고, run 저장소
+  (기본 30) 가 지난 원문을 지운다. 끝나지 않은 (running · draining · 승인 결정 대기) run 의 원문은 남기고, run 저장소
   (`orchestrator.run_store`) 를 읽지 못하면 아무것도 지우지 않고 실패한다. orchestrator 가 그 run 을 재개 · 압축하는 중에는 실행하지 않는다 (cron 시각을 피한다).
 - **요약 호출**: 오케스트레이터가 `compactor` 에이전트를 runtime 으로 한 번 부르고, 템플릿은
   이름으로 고른다 (태스크의 `node_id` 로 보낸다). 에이전트는 같은 그래프의 노드 에이전트여야
@@ -760,6 +760,33 @@ connections:
   `within_budget=false` 가 남는다.
 - `reference` 는 `orchestrator.state_artifact_root` 가 필요하다 — 없으면 배포 검증과 run 시작에서 `GRAPH_001` 이다.
   `response_budget` 은 접근 레지스트리가 필요하다 (토큰 모드는 `VAL_002`).
+
+### 노드 승인
+
+노드가 `approval: before` 를 선언하면 그 노드는 실행되기 **전에** 멈추고 사람이 결정한다 (#362, #1001). mission 그래프의
+에이전트 노드만 선언할 수 있고, 이번 단계는 `before` 만 구현한다.
+
+```yaml
+nodes:
+  - id: publisher
+    agent: agents/writer@0.4.0
+    approval: before
+    approval_timeout_s: 3600    # 선택 — 게이트의 deadline 에 기록만 한다
+```
+
+- **스키마.** `approval` 은 `before` 만 받는다. `approval: after` 는 `VAL_002` 다 (아직 구현 전). `approval_timeout_s` 는
+  양수이고 유한한 수여야 하며 `approval` 이 있어야 한다. 서브그래프 노드 · decision 노드 · service 그래프의 `approval`
+  은 `VAL_002` 다. 아직 게이트를 만료시키는 것은 없다 — timeout 은 게이트의 `deadline` 에 적힐 뿐이다.
+- **영속 checkpointer 가 필요하다.** 대기는 checkpoint 에서 이어 가므로 `approval` 노드가 있는 그래프는
+  `orchestrator.checkpointer` 가 `memory` 면 `GRAPH_001` 이다 — 배포 검증에서, 그리고 run 제출 · 재개 · fork 에서 다시
+  (run 저장소가 없을 때도). 로컬 `aaestro run` · `deploy` · `validate` 도 설정의 같은 값을 읽고, 설정 디렉토리가 없으면
+  `memory` 로 보아 거절한다.
+- **대기.** run 은 `waiting_human` 이 되어 게이트 (id 는 대기마다 새것) 를 기록하고 임대와 슬롯을 놓는다. 게이트는
+  state 필드별 추정 토큰만 싣고 값은 싣지 않는다.
+- **결정** (`approve` · `reject` · `edit` — [API](api.md#post-v1runsrun_iddecisions), CLI `run-decide`) 은 같은 thread 를
+  게이트 노드부터 잇는다. 앞 노드는 다시 돌지 않는다. `reject` 는 run 을 `stopped` 로 끝낸다. 대기 중인 run 을 drain 하면
+  게이트를 닫고 정지한다.
+- `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
 
 ## 에이전트 — 모델 회복력
 

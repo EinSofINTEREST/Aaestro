@@ -200,8 +200,16 @@
      조건부 갱신 (`RunStore.decide` — 같은 게이트의 결정은 하나만 이기고 이력 한 줄과 한 트랜잭션) 이 임대를
      가져와 checkpoint 에서 잇는다. 한 대기에 결정은 하나이고 게이트 id 는 대기마다 새것이다 — `park` 가
      이미 결정된 id 를 거절해 앞선 대기를 겨냥한 늦은 결정이 다음 대기를 결정하지 못한다. 재개 (`claim` · `reopen`) 는 대기 중인 run 을 가져가지 않는다 (`GRAPH_006`).
-     > **구현 상태**: 승인 게이트는 아직 구현 전이다 (#362) — run 저장소의 상태 · 원자 연산 (`park` · `decide` ·
-     > 결정 이력) 만 있고 (#1000), 대기 상태를 만드는 노드 선언 · interrupt 감지 · API 는 없다
+     > **구현 상태**: mission 그래프의 `approval: before` 와 결정 API 가 구현됐다 (#1001) — 노드가 실행되기 전
+     > interrupt 로 멈추고 (`orchestrator/builder.py` `_gated`), 구동기 (`submit.py` `_drive`) 가 게이트를 기록하고
+     > (`park`) 임대 · 슬롯을 놓으며, `POST /v1/runs/{run_id}/decisions` 가 approve · edit 면 같은 thread 를
+     > `Command(resume=…)` 로 잇고 (게이트 노드부터 — 앞 노드는 다시 돌지 않고 #743 task_id 는 그대로) reject 면 run 을
+     > `stopped` 로 끝낸다. 결정은 슬롯을 먼저 잡고 (없으면 `GRAPH_001`, 결정은 기록하지 않는다), edit 의
+     > `state_patch` 는 fork 와 같은 검증을 기록 전에 지난다 (`VAL_002`). 대기 중인 run 을 drain 하면 게이트가
+     > `drained` 로 닫히고 run 은 `stopped` 다. 결정 대기는 영속 checkpointer 가 있어야 하므로 `approval` 노드가 있는
+     > 그래프는 `orchestrator.checkpointer: memory` 에서 `GRAPH_001` 로 거절된다 (배포 검증 · run 제출 · 재개 · fork).
+     > 남은 것: `approval: after` (#1002), service 그래프 (#1003), 만료 처리 (#1004 — `approval_timeout_s` 는
+     > `Gate.deadline` 에 기록만 한다), UI (#1005)
    - 누적하는 리스트 state 는 그래프의 `state.compaction` 선언으로 **iteration 사이에서만**
      압축한다 — 끝난 iteration 의 state 를 압축한 것이 다음 iteration 의 입력이고, 끝난
      iteration 의 checkpoint 는 고치지 않는다
