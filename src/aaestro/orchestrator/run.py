@@ -27,7 +27,7 @@ from aaestro.orchestrator.builder import (
     task_scope,
     without_iteration_counts,
 )
-from aaestro.orchestrator.runstore import RunRecord, participation
+from aaestro.orchestrator.runstore import Gate, RunRecord, participation
 from aaestro.orchestrator.telemetry import (
     STATUS_COMPLETED,
     STATUS_FAILED,
@@ -169,6 +169,25 @@ def run_refused(run_id: str, graph: str) -> AaestroError:
         code=ErrorCode.GRAPH_006,
         message="run record already exists for another owner or run",
         details={"run_id": run_id, "graph": graph},
+    )
+
+
+def approval_gate(topology: GraphTopology, asked: Any, now: float) -> Gate:
+    """The gate a run parks on — 그래프의 ``interrupt`` 값으로 만든다 (#362).
+
+    게이트 id 는 대기마다 새로 만든다 — 앞선 대기를 겨냥한 늦은 결정이 이 대기를 결정하지 못하게.
+    mission (`RunSubmitter._park`) 과 service (`ServiceRunner`) 가 같이 쓴다.
+    """
+    node_id = str(asked["node_id"])
+    timeout_s = next(n for n in topology.spec.nodes if n.id == node_id).approval_timeout_s
+    return Gate(
+        gate_id=uuid.uuid4().hex,
+        node_id=node_id,
+        kind=str(asked["kind"]),
+        iteration=int(asked["iteration"]),
+        requested_at=now,
+        deadline=None if timeout_s is None else now + timeout_s,
+        summary=asked["summary"],
     )
 
 
@@ -523,6 +542,7 @@ class RunManager:
         iteration: int = 0,
         origin: tuple[int, int] | None = None,
         reservation: SlotReservation | None = None,
+        failure_streak: int = 0,
     ) -> RunHandle:
         """Reserve a run slot for a graph.
 
@@ -545,6 +565,8 @@ class RunManager:
                 값을 넘긴다 (#743). 없으면 새 입력 ``(iteration - 1, 0)`` 이다.
             reservation: 미리 잡은 슬롯 (``reserve``) — 성공하면 핸들로 넘어가고, 실패하면 호출자의
                 것으로 남는다.
+            failure_streak: 이어받는 service iteration 연속 실패 수 — 승인 결정 뒤 재개 전용
+                (#1003).
 
         Returns:
             The run handle.
@@ -570,6 +592,7 @@ class RunManager:
             mode=mode,
             lease_until=lease_until,
             iteration=iteration,
+            failure_streak=failure_streak,
         )
         handle.origin_iteration, handle.origin_attempt = origin or (iteration - 1, 0)
         if resuming and existing is not None and self._store is None:
@@ -809,6 +832,8 @@ class ServiceRunner:
         # 선언이 없는 그래프는 None 이다 — 그 그래프의 루프는 압축 경로에 들어가지 않는다
         self._compactor = compactor
         self.delays: list[float] = []
+        # 승인 게이트의 interrupt 값 — 그 iteration 이 결정을 기다린다 (#1003)
+        self.parked_on: Any = None
         self._telemetry = (
             None
             if metrics is None
@@ -945,8 +970,9 @@ class ServiceRunner:
         is_idle: Callable[[dict[str, Any]], bool] | None = None,
         pending_boundary: int | None = None,
         from_checkpoint: bool = False,
+        command: Any = None,
     ) -> RunHandle:
-        """Run the service loop until drained, halted, or bounded.
+        """Run the service loop until drained, halted, parked, or bounded.
 
         Service 루프를 실행합니다. 정지 조건은 drain 요청, 연속 실패 임계 초과
         (``GRAPH_005``), 또는 테스트용 ``max_iterations`` 입니다.
@@ -962,20 +988,84 @@ class ServiceRunner:
             from_checkpoint: The first iteration continues the checkpoint already in its
                 thread, without input — fork 전용 (#365). ``initial_state`` 는 그 iteration 이
                 실패하면 재시도할 입력이다.
+            command: 첫 iteration 에 넘길 승인 결정 (``Command(resume=...)``) — 대기한 iteration 의
+                thread 를 게이트 노드부터 잇는다 (#1003). ``initial_state`` 는 그 iteration 이
+                실패하면 재시도할 입력이다.
 
         Returns:
-            The same handle, with terminal status recorded.
+            The same handle, with terminal status recorded — 승인 게이트에서 멈췄으면
+            ``waiting_human`` 이다 (기록 · 임대는 저장소의 ``park`` 가 바꿨다).
         """
 
         def work() -> Awaitable[RunHandle]:
             return self._loop(
-                handle, initial_state, max_iterations, is_idle, pending_boundary, from_checkpoint
+                handle,
+                initial_state,
+                max_iterations,
+                is_idle,
+                pending_boundary,
+                from_checkpoint,
+                command,
             )
 
         if self._lease is None or self._store is None:
-            return await work()
-        await leased(self._store, self._lease, handle, work)
+            await work()
+        else:
+            await leased(self._store, self._lease, handle, work)
+        if self.parked_on is not None and not handle.lease_lost:
+            # 임대를 놓은 뒤에 park 한다 — 갱신 태스크가 park 뒤의 기록을 다시 미루지 않게
+            self._park(handle)
         return handle
+
+    def _park(self, handle: RunHandle) -> None:
+        """승인 게이트에서 멈춘 iteration — run 을 결정 대기로 둔다 (#1003, mission 은 ``_drive``).
+
+        같은 iteration 이 결정 뒤 이어지므로 회차 · 실패 연속 · 메트릭 · idle 을 건드리지 않는다.
+        """
+        if self._store is None or self._lease is None:
+            # 시작 관문 (`_reject_volatile_approval`) 이 저장소 없는 게이트 그래프를 막는다
+            raise AaestroError(
+                category=ErrorCategory.INTERNAL,
+                code=ErrorCode.INTERNAL_001,
+                message="approval gate reached without a run store",
+                details={"graph": handle.graph},
+            )
+        gate = approval_gate(self._topology, self.parked_on, self._lease.clock())
+        if handle.drain_requested:
+            # 이 프로세스에서만 든 drain (`drain_service`) 도 park 가 보게 기록에 올린다
+            self._store.request_drain(handle.run_id)
+        parked = self._store.park(handle.run_id, self._lease.owner, gate)
+        if parked is None:
+            # 기록이 이제 남의 것이다 — 결정 대기로 두지 못한다
+            _mark_lost(handle)
+            handle.status = RunStatus.STOPPED
+            return
+        if parked != RunStatus.WAITING_HUMAN:
+            # drain 요청이 먼저 있었다 — park 가 게이트를 drained 로 닫고 run 을 끝냈다
+            handle.status = RunStatus.STOPPED
+            log.info(
+                "approval decision recorded",
+                graph=handle.graph,
+                run_id=handle.run_id,
+                iteration=handle.iteration,
+                node_id=gate.node_id,
+                gate_id=gate.gate_id,
+                verdict="drained",
+                decided_by="operator",
+                patched_fields=[],
+            )
+            if self._telemetry is not None:
+                self._telemetry.approval_decided(verdict="drained")
+            return
+        handle.status = RunStatus.WAITING_HUMAN
+        log.info(
+            "run waiting for approval",
+            graph=handle.graph,
+            run_id=handle.run_id,
+            iteration=handle.iteration,
+            node_id=gate.node_id,
+            gate_id=gate.gate_id,
+        )
 
     async def _loop(
         self,
@@ -985,6 +1075,7 @@ class ServiceRunner:
         is_idle: Callable[[dict[str, Any]], bool] | None,
         pending_boundary: int | None,
         from_checkpoint: bool = False,
+        command: Any = None,
     ) -> RunHandle:
         """`run` 의 iteration 루프 — 임대 갱신과 분리해 그 취소를 한 곳에서 가른다."""
         # 첫 입력도 회차 출력 · 재개와 같은 함수로 거른다 — 카운트가 실린 입력이 첫 회차와
@@ -1021,8 +1112,14 @@ class ServiceRunner:
                 # 노드별 통과 수는 iteration 마다 0 에서 센다 — 이월하면 순환 edge 의
                 # max_iterations 가 run 전체의 상한이 된다 (#782)
                 # fork 한 iteration 은 복사된 checkpoint 를 입력 없이 한 번 잇는다
-                given, from_checkpoint = (None if from_checkpoint else state), False
-                state = without_iteration_counts(await self._iterate(handle, given))
+                given = command if command is not None else None if from_checkpoint else state
+                from_checkpoint, command = False, None
+                finished = await self._iterate(handle, given)
+                if self.parked_on is not None:
+                    # 결정을 기다린다 — 같은 iteration 이 결정 뒤 이어지므로 실패 연속 · 메트릭 ·
+                    # idle 을 건드리지 않는다. drain 요청은 park 가 본다 (`_park`)
+                    return handle
+                state = without_iteration_counts(finished)
             except asyncio.CancelledError:
                 # 협조적 취소는 그대로 전파한다 (drain/shutdown 경로)
                 handle.status = RunStatus.STOPPED
@@ -1068,11 +1165,18 @@ class ServiceRunner:
                 TASK_SCOPE_KEY: scope,
             }
         }
+        interrupted = None
         try:
             with merging_state(handle.graph, handle.run_id):
                 result = await self._graph.ainvoke(state, config)
+            interrupted = result.get("__interrupt__") if isinstance(result, dict) else None
         finally:
-            handle.iteration += 1
+            # 승인 게이트에서 멈춘 iteration 은 끝나지 않았다 — 결정 뒤 같은 thread 를 잇는다
+            if not interrupted:
+                handle.iteration += 1
+        if interrupted:
+            self.parked_on = interrupted[0].value
+            return dict(result)
         handle.state = dict(result)
         return dict(result)
 

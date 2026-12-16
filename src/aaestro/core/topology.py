@@ -437,9 +437,6 @@ class GraphSpec(BaseModel):
             raise ValueError("service mode requires 'service.idle' policy")
         if self.mode is GraphMode.MISSION and self.service is not None:
             raise ValueError("'service' settings are only valid in service mode")
-        if self.mode is GraphMode.SERVICE and any(n.approval for n in self.nodes):
-            # service 의 승인 대기는 #1003 범위
-            raise ValueError("service graph must not declare node 'approval'")
         ids = {node.id for node in self.nodes}
         taken = [
             index

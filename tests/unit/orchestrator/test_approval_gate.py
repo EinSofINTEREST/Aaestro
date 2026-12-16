@@ -451,6 +451,30 @@ async def test_drain_closes_a_waiting_gate_and_stops_the_run(tmp_path):
     )
 
 
+async def test_a_drain_recorded_just_before_the_park_closes_the_gate(tmp_path, monkeypatch):
+    # #1003 — 게이트에 닿은 뒤 park 직전에 다른 control plane 이 drain 을 요청했다
+    registry = metrics()
+    runs = process(str(tmp_path / "runs.db"), durable_saver(), gated_mission(), metrics=registry)
+    store = runs.submitter.manager.store
+    park = store.park
+
+    def drained_first(run_id: str, owner: str, gate: Any) -> str | None:
+        store.request_drain(run_id)
+        return park(run_id, owner, gate)
+
+    monkeypatch.setattr(store, "park", drained_first)
+    record = await runs.submit("dep-1", {"query": "q"})
+    await settle(runs)
+
+    assert runs.store.get(record.run_id).status == "stopped"
+    assert runs.store.get(record.run_id).gate is None
+    assert [e.decision.verdict for e in runs.store.decisions(record.run_id)] == ["drained"]
+    sample = registry.registry.get_sample_value
+    labels = {"graph": "research-pipeline", "mode": "mission"}
+    assert sample("aaestro_runs_total", {**labels, "status": "stopped"}) == 1.0
+    assert sample("aaestro_runs_active", labels) == 0.0
+
+
 async def test_drain_of_an_unknown_run_is_not_found(tmp_path):
     runs = process(str(tmp_path / "runs.db"), durable_saver(), gated_mission())
 

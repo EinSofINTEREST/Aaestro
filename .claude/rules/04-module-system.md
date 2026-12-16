@@ -730,7 +730,7 @@ nodes:
 1. **스키마** (`core/topology.py` `NodeSpec`): `approval` 은 `before` · `after` 를 받는다. `after` 노드 id 뒤에
    `.approval` 을 붙인 id (`approval_gate_id`) 를 다른 노드가 쓰면 `VAL_002` 다 — 빌더가 세우는 게이트 노드의 이름이다.
    `approval_timeout_s` 는 양수 · 유한한 수이고 `approval` 이 있을 때만 쓸 수 있다. 서브그래프 노드 · decision 노드의
-   `approval` 과 service 그래프의 `approval` 도 `VAL_002` 다 (service 는 #1003).
+   `approval` 도 `VAL_002` 다. service 그래프도 `approval` 을 선언할 수 있다 (7).
 2. **영속 checkpointer 필수**: 대기는 checkpoint 에서 이어 가므로 `orchestrator.checkpointer` 가 `memory` 면
    배포 검증 (`deploy.py` `_check_approval`) 과 run 제출 · 재개 · fork (`submit.py` `_reject_volatile_approval`) 가 같은
    `GRAPH_001` 로 거절한다. run 저장소가 없어도 `GRAPH_001` 이다. 로컬 CLI (`aaestro run` · `deploy` · `validate`) 는
@@ -754,6 +754,20 @@ nodes:
    게이트에 멈춘 checkpoint 는 다음 노드가 토폴로지 노드가 아니라 fork 지점 목록에 나오지 않는다
 6. **만료는 아직 없다**: `approval_timeout_s` 는 `Gate.deadline` 에 기록될 뿐 만료 처리는 하지 않는다 (#1004).
    `state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
+7. **service** (#1003): 게이트는 iteration 안에 선다 — 그 iteration 의 thread (`<run_id>:<N>`) 가 게이트에서 멈추고
+   (`ServiceRunner` 가 `park`), 기다리는 동안 회차 · 실패 연속 (`failure_streak`) · idle backoff ·
+   `aaestro_service_iterations_total` 은 움직이지 않는다. 기다리는 run 은 슬롯을 놓아 `aaestro_runs_active` 에서 빠지므로
+   `ServiceRunStalled` 가 울리지 않는다. approve · edit 는 같은 iteration 을 게이트 노드부터 잇고 (`RunSubmitter.continue_service`,
+   실패 연속 · 입력 출처는 기록의 값을 잇는다) 그 iteration 이 끝나면 다음 iteration 으로 간다 — 이어간 iteration 이 실패하면
+   그 입력으로 다음 회차를 다시 돈다. reject 는 run 을 `stopped` 로 끝낸다 (그 iteration 만 건너뛰기는 #998). 대기 중 drain 은
+   mission 과 같이 게이트를 `drained` 로 닫고 `stopped` 다. 게이트에 닿기 전에 들어온 drain (다른 control plane 의 요청 포함)
+   도 같다 — `park` 가 기록의 drain 요청을 보고 같은 트랜잭션에서 게이트를 `drained` 로 닫는다 (mission 도 같다). drain 은
+   대기 중이어도 요청을 **먼저** 쓰고 그 뒤에 읽은 대기 게이트를 닫는다 — 닫기가 다른 결정에 지면 이어간 구동의 다음 park 가
+   요청을 보고 스스로 닫으므로, 어느 순서든 요청이 켜진 채 대기에 남지 않는다. 결정이
+   기록된 뒤 이어가기가 시작 전에 끊긴 run (기록은 `running`) 을 재개하면 다음 회차로 넘어가지 않고 게이트에서 멈춘 그
+   회차의 thread 를 이어 같은 게이트를 다시 묻는다 — mission 재개와 같다 (그 결정의 edit patch 는 다시 내야 한다). 실패
+   연속은 기록의 값을 잇는다 (게이트와 무관한 재개는 0 부터다).
+   `Gate.iteration` 은 노드 통과 수다 (service 회차가 아니다 — 회차는 기록의 `iteration`)
 
 ### State Compaction — 필드별 압축 정책
 
@@ -901,8 +915,8 @@ connections:
    - `connections` 의 caller/callee 가 모두 그래프 노드
    - decision 노드: 질문 참조가 그 노드 에이전트의 decisionset alias 로 해석되고, `state` 가
      질문의 조각과 일치하며, `output_map` 이 `decision.` 만 읽고, 조건 없는 out-edge 가 하나 있다
-   - `approval` 노드: `before` · `after` (`after` 게이트 이름 `<id>.approval` 은 다른 노드 id 와 겹치지 않는다), `approval_timeout_s` 는 `approval` 과 함께, 서브그래프 · decision 노드 · service
-     그래프에는 없다 (`VAL_002`). `orchestrator.checkpointer` 는 영속이어야 한다 (`GRAPH_001`, Node Approval)
+   - `approval` 노드: `before` · `after` (`after` 게이트 이름 `<id>.approval` 은 다른 노드 id 와 겹치지 않는다), `approval_timeout_s` 는 `approval` 과 함께, 서브그래프 · decision 노드에는
+     없다 (`VAL_002`). `orchestrator.checkpointer` 는 영속이어야 한다 (`GRAPH_001`, Node Approval)
    - `input_budget` · `response_budget`: `reference` 가 있으면 `orchestrator.state_artifact_root` 가 설정돼 있다
      (`GRAPH_001`). 토큰 모드 (레지스트리 없는 배포) 의 `response_budget` 은 `VAL_002`
    - `state.compaction`: 대상이 state schema 의 리스트 필드이고, `summarize` 는 원문 저장소

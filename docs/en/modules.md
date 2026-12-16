@@ -856,8 +856,8 @@ nodes:
     approval_timeout_s: 3600    # optional — recorded as the gate's deadline only
 ```
 
-- **Schema.** `approval` takes `before` or `after`. `approval_timeout_s` is a positive finite number and needs `approval`. A subgraph node, a decision node or a
-  service graph that declares `approval` is `VAL_002`. Nothing expires a gate yet — the timeout is only written to
+- **Schema.** `approval` takes `before` or `after`. `approval_timeout_s` is a positive finite number and needs `approval`. A subgraph node or a decision node
+  that declares `approval` is `VAL_002`; a service graph may declare it (see **Service graphs** below). Nothing expires a gate yet — the timeout is only written to
   the gate's `deadline`.
 - **A durable checkpointer is required.** The wait continues from a checkpoint, so a graph with an `approval` node is
   `GRAPH_001` when `orchestrator.checkpointer` is `memory` — at deploy validation, and again at run submit,
@@ -876,6 +876,16 @@ nodes:
   gate again. The agent is not
   called again — the decision only runs the gate node. The node's pass count, task id, timing and re-entry
   compaction stay with the agent node.
+- **Service graphs.** The gate stops inside an iteration. While it waits, the iteration counter, the failure
+  streak, idle backoff and `aaestro_service_iterations_total` do not move, and the run holds no slot, so it is not
+  counted in `aaestro_runs_active` and `ServiceRunStalled` does not fire. `approve` and `edit` finish the same
+  iteration from the gate node and the run goes on to the next iteration; the failure streak carries over. `reject`
+  stops the run (`stopped`). A drain while waiting closes the gate as `drained` and stops the run; so does a drain
+  that arrives before the gate is reached, from any control plane — parking sees the request and closes the gate in
+  the same step. A drain records its request first, so even when it races another control plane's decision and the
+  run parks at the next gate, that gate is closed too. If the run is resumed after a decision was recorded but before the iteration restarted, it asks the
+  same gate again in the same iteration instead of skipping to the next one (an `edit` patch must be given again); the failure streak carries over.
+  The gate's `iteration` is the node's pass count, not the service iteration.
 - `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.
 
 ## Agents — model resilience
