@@ -230,7 +230,12 @@ class Recall:
                 # 자리를 차지해 결과가 줄어든다 (kinds · tags 필터와 같은 성질).
                 # shortcut: 색인된 id 전부를 묻는다 (sqlite 는 500개 묶음마다 쿼리) — 검색 지연이
                 # 문제되면 space 의 비활성 id 만 돌려주는 저장소 쿼리로 바꾼다
-                hidden = frozenset(self.store.deactivated(space, list(index.entry_ids)))
+                # 정정으로 대체된 항목도 같은 이유로 여기서 뺀다 (#1035) — _materialise 의 거르기는
+                # 이 조회 뒤에 저장된 정정을 잡는 안전망으로 남긴다
+                indexed = list(index.entry_ids)
+                hidden = frozenset(self.store.deactivated(space, indexed)) | frozenset(
+                    self.store.superseded(space, indexed)
+                )
                 fused = reciprocal_rank_fusion(
                     [
                         index.search_vector(query, k=k, kinds=kinds, tags=tags, exclude=hidden),

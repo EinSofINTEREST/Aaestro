@@ -266,6 +266,9 @@ Memory Space ──┬── Vector index    (embedding — 의미 검색)
    **정정 해석도 같은 점조회다**: `Recall.search` 가 hit id 들 중 다른 항목이 `supersedes` 로 가리키는 것
    (`MemoryStore.superseded`, 쿼리 한 번) 을 거른다 — 서비스·HTTP·`memory_search` tool 이 같은 규칙을 쓰고,
    원본과 정정이 모두 최근 N건 밖이어도 대체된 기억이 주입되지 않는다
+   색인이 k 를 고르기 **전에** 도 색인된 id 로 같은 조회를 한 번 해 대체된 id 를 후보에서 뺀다 (#1035, 아래 비활성화
+   필터와 같은 `exclude`) — 뒤에서만 거르면 대체된 항목이 상위 k 자리를 차지해 결과가 k 보다 줄거나 빈다. hit 에 대한
+   뒤의 조회는 그 사이에 저장된 정정을 잡는 안전망으로 남는다 (space 당 조회는 둘이다)
    (정정은 **같은 space 안에서만** 대체한다 — `superseded(space, ids)` 가 space 로 좁히고,
    `MemoryService.append` 는 다른 space 의 항목을 가리키는 `supersedes` 를 `VAL_002` 로 거절한다)
    **비활성화 필터는 그보다 앞이다** (#1031): `MemoryStore.deactivated(space, ids)` (쿼리 한 번 — sqlite 는
