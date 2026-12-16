@@ -883,7 +883,7 @@ nodes:
   stops the run (`stopped`). A drain while waiting closes the gate as `drained` and stops the run; so does a drain
   that arrives before the gate is reached, from any control plane — parking sees the request and closes the gate in
   the same step. A drain records its request first, so even when it races another control plane's decision and the
-  run parks at the next gate, that gate is closed too. If the run is resumed after a decision was recorded but before the iteration restarted, it asks the
+  run parks at the next gate, that gate is closed too. A drain that arrives after a decision is recorded never cancels the approved iteration: that iteration finishes and the drain takes effect at the next iteration boundary. If the run is resumed after a decision was recorded but before the iteration restarted, it asks the
   same gate again in the same iteration instead of skipping to the next one (an `edit` patch must be given again); the failure streak carries over.
   The gate's `iteration` is the node's pass count, not the service iteration.
 - `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.

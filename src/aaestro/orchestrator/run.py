@@ -1091,8 +1091,14 @@ class ServiceRunner:
         # 임대 만료로 가져간 재개면 죽은 소유자가 쓰던 값이라 같은 task_id 로 그 실행에 합류한다
         origin = (handle.origin_iteration, handle.origin_attempt)
 
-        while not self._drain_wanted(handle):
-            if max_iterations is not None and handle.iteration >= max_iterations:
+        # 결정 뒤 이어가기 (command) 는 승인된 회차를 drain 과 무관하게 끝낸다 — 시작 전에
+        # drain 을 보고 빠지면 stopped service run 은 재개할 수 없어 그 결정이 사라진다
+        while command is not None or not self._drain_wanted(handle):
+            if (
+                command is None
+                and max_iterations is not None
+                and handle.iteration >= max_iterations
+            ):
                 break
 
             try:

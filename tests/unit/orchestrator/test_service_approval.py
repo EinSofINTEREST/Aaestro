@@ -14,7 +14,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphTopology
 from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator import submit as submit_module
-from aaestro.orchestrator.run import RunLease, RunManager, RunStatus
+from aaestro.orchestrator.run import RunHandle, RunLease, RunManager, RunStatus
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import WAITING_HUMAN, GateDecision, SqliteRunStore
 from aaestro.orchestrator.submit import RunSubmitter
@@ -385,6 +385,48 @@ async def test_a_drain_that_loses_to_a_decision_still_closes_the_next_gate(tmp_p
     assert record.status == "stopped" and record.gate is None
     verdicts = [e.decision.verdict for e in runs.store.decisions(run_id)]
     assert verdicts == ["approve", "drained"]
+
+
+def drain_before_the_continuation(runs: RunService, run_id: str, monkeypatch: Any) -> None:
+    """결정이 기록된 뒤 · 이어가기가 시작하기 전에 drain 요청이 들어오게 한다."""
+    proceed = runs.submitter.continue_service
+
+    async def drained_first(*args: Any, **kwargs: Any) -> RunHandle:
+        assert runs.store.request_drain(run_id)
+        return await proceed(*args, **kwargs)
+
+    monkeypatch.setattr(runs.submitter, "continue_service", drained_first)
+
+
+async def test_a_drain_after_the_decision_still_finishes_the_approved_iteration(
+    tmp_path, monkeypatch
+):
+    registry = metrics()
+    runtime = FeedRuntime()
+    runs, run_id = await parked(tmp_path, runtime, registry)
+    drain_before_the_continuation(runs, run_id, monkeypatch)
+
+    await approve(runs, run_id)
+
+    # 승인된 회차 0 의 notifier 는 돌고, drain 이 다음 경계에서 멈춰 회차 1 은 시작하지 않는다
+    assert runtime.calls == ["watcher", "notifier"]
+    record = runs.store.get(run_id)
+    assert record.status == "stopped" and record.gate is None
+    iterations = "aaestro_service_iterations_total"
+    assert sample(registry, iterations, graph=GRAPH, status="completed") == 1.0
+
+
+async def test_a_drain_after_an_after_decision_still_merges_the_held_output(tmp_path, monkeypatch):
+    runtime = FeedRuntime()
+    runs, run_id = await parked(tmp_path, runtime, metrics(), topology=gated_service("after"))
+    drain_before_the_continuation(runs, run_id, monkeypatch)
+
+    await approve(runs, run_id)
+
+    assert runtime.calls == ["watcher", "notifier"]
+    assert runs.store.get(run_id).status == "stopped"
+    # 보류됐던 notifier 출력이 결정대로 state 에 병합됐다
+    assert runs.submitter.manager.runs[run_id].state["notified"] == 1
 
 
 # --- 배선 ---------------------------------------------------------------------------

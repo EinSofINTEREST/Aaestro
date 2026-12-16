@@ -798,7 +798,7 @@ nodes:
   간다 — 실패 연속은 이어진다. `reject` 는 run 을 멈춘다 (`stopped`). 기다리는 중의 drain 은 게이트를 `drained` 로 닫고
   run 을 멈춘다. 게이트에 닿기 전에 들어온 drain 도 (어느 control plane 의 것이든) 같다 — 대기로 들어가는 순간 요청을 보고
   같은 단계에서 게이트를 닫는다. drain 은 요청을 먼저 남기므로 다른 control plane 의 결정과 겹쳐 run 이 다음 게이트에서
-  다시 멈춰도 그 게이트가 닫힌다. 결정이 기록된 뒤 iteration 이 다시 시작하기 전에 끊긴 run 을 재개하면 다음 iteration 으로
+  다시 멈춰도 그 게이트가 닫힌다. 결정이 기록된 뒤에 들어온 drain 은 승인된 iteration 을 취소하지 않는다 — 그 iteration 은 끝까지 돌고 drain 은 다음 iteration 경계에서 따른다. 결정이 기록된 뒤 iteration 이 다시 시작하기 전에 끊긴 run 을 재개하면 다음 iteration 으로
   넘어가지 않고 같은 iteration 의 같은 게이트를 다시 묻는다 (`edit` patch 는 다시 낸다) — 실패 연속은 이어진다. 게이트의 `iteration` 은 노드
   통과 수이지 service 회차가 아니다.
 - `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
