@@ -7,6 +7,7 @@ requirements 는 커스텀 이미지 빌드만 설치한다 — declarative 에�
 from __future__ import annotations
 
 from aaestro.core.errors import ErrorCode
+from aaestro.core.topology import GraphTopology
 from aaestro.deploy import validate_deployment
 from aaestro.modules.skillset import SkillsetRequirement
 from tests.fixtures.builders import make_manifest
@@ -31,9 +32,26 @@ def agent(name: str, *skillsets: str):
     )
 
 
-def run(manifest, *, built_agents=(), requirements=None):
+def solo_graph(agent_name: str) -> GraphTopology:
+    return GraphTopology.model_validate(
+        {
+            "apiVersion": "aaestro/v1",
+            "kind": "Graph",
+            "metadata": {"name": "g", "version": "1.0.0"},
+            "spec": {
+                "mode": "mission",
+                "goal": "test",
+                "state": {"schema": "aaestro.graphs.schemas:ResearchState"},
+                "nodes": [{"id": "step", "agent": f"agents/{agent_name}@0.1.0"}],
+                "edges": [{"from": "START", "to": "step"}, {"from": "step", "to": "END"}],
+            },
+        }
+    )
+
+
+def run(manifest, *, built_agents=(), requirements=None, graph_agent=None):
     return validate_deployment(
-        [],
+        [solo_graph(graph_agent or manifest.name)],
         manifests={manifest.name: manifest},
         resolvable_refs={"promptsets/test@0.1.0", WITH, OTHER, PLAIN},
         skillset_requirements=REQUIREMENTS if requirements is None else requirements,
@@ -51,6 +69,12 @@ def test_a_declarative_agent_with_requirements_is_refused_naming_agent_and_skill
     (finding,) = _findings(report)
     assert finding.code == ErrorCode.MOD_002
     assert finding.details == {"agent": "solo", "skillsets": [WITH]}
+
+
+def test_an_agent_outside_the_deployed_graph_is_not_refused_for_its_image():
+    report = run(agent("solo", WITH), graph_agent="other")
+
+    assert _findings(report) == []
 
 
 def test_a_custom_agent_with_requirements_passes():

@@ -120,7 +120,7 @@ from aaestro.core.skill import SkillContext, skill
 (선언하지 않은 스킬셋의 것은 넣지 않습니다) Dockerfile 의 마지막 스테이지 끝에 고정된 설치 단계를 붙입니다 —
 스켈레톤이든 운영자 Dockerfile 이든 같으므로, 재료의 Dockerfile 이 requirements 를 몰라도 설치가 빠지지
 않습니다. base 이미지에 이미 있는 패키지는 base 의 버전으로 묶여 (`pip install -c` 에 base 의 `pip freeze`)
-스킬셋이 agentd 의 의존성을 바꾸지 못하고, 그런 조합은 빌드가 실패합니다. 런타임에는 아무것도 설치하지 않습니다.
+스킬셋이 agentd 의 의존성을 바꾸지 못하고, 그런 조합은 빌드가 실패합니다. 런타임에는 아무것도 설치하지 않습니다. 재료 저장소가 없으면 구울 수 없으므로 그 구성에서도 그런 스킬셋을 선언한 declarative 에이전트의 배포는 `MOD_002` 로 거절됩니다 (#1019).
 
 - 이 파일은 신뢰하지 않는 입력이고 문법이 닫혀 있습니다: 한 줄에 `이름[extras] 버전지정자` 하나
   (`six==1.16.0`, `requests>=2,<3`), 빈 줄과 `#` 주석만 허용합니다. pip 옵션 (`-` 로 시작하는 줄 — 예:

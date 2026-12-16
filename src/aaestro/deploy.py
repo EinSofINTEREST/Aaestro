@@ -296,7 +296,7 @@ class DeployValidator:
         findings.extend(self._check_channels())
         findings.extend(self._check_module_refs())
         findings.extend(self._check_skillpack_conflicts())
-        findings.extend(self._check_skillset_requirements())
+        findings.extend(self._check_skillset_requirements(topologies))
         findings.extend(self._check_memory_attachments(topologies))
         findings.extend(self._check_decisions())
         findings.extend(self._check_system_templates())
@@ -1122,7 +1122,7 @@ class DeployValidator:
                     {**details, "slots": sorted(state), "expected": sorted(slots)},
                 )
 
-    def _check_skillset_requirements(self) -> list[Finding]:
+    def _check_skillset_requirements(self, topologies: Sequence[GraphTopology]) -> list[Finding]:
         """스킬셋 ``requirements.txt`` 가 설치될 수 있는 조합인지 (#436, 04 Loading Isolation).
 
         requirements 는 커스텀 이미지 빌드가 설치한다 — declarative 에이전트는 base 이미지에 선언만
@@ -1130,6 +1130,13 @@ class DeployValidator:
         않는다. 같은 패키지를 서로 다른 버전으로 고정한 스킬셋 조합도 거절한다.
         """
         findings = []
+        # 이미지 거절은 이 배포가 띄우는 에이전트만 — 저장만 된 에이전트가 다른 그래프를 막지 않는다
+        deployed = {
+            agent_ref_parts(node.agent)[0]
+            for topology in topologies
+            for node in topology.spec.nodes
+            if node.agent is not None
+        }
         for name, manifest in self.manifests.items():
             requirements = {
                 ref: self.skillset_requirements[ref]
@@ -1138,7 +1145,7 @@ class DeployValidator:
             }
             if not requirements:
                 continue
-            if self.built_agents is not None and name not in self.built_agents:
+            if self.built_agents is not None and name in deployed and name not in self.built_agents:
                 findings.append(
                     Finding(
                         check="skillset_requirements",
@@ -1549,7 +1556,7 @@ def validate_deployment(
         skillpacks: Skillpack ref to its loaded pack — skill 이름 충돌 · scripts 경고 입력.
         decision_providers: Configured decision provider name to its locales.
         skillset_requirements: Skillset ref to its validated requirements lines (#436).
-        built_agents: Agents with build materials — None when the material store is unknown.
+        built_agents: Agents with build materials — None skips the check (draft validation).
         secrets: The secret source launches read — None checks the group and global lists only.
         secrets_lenient: Turn an OS-level read failure or an owner check (``untrusted_owner``) of
             the source into a skipped check with a warning (CLI only). Owner failures stay

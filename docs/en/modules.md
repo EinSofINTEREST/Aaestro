@@ -126,7 +126,7 @@ skillsets the manifest declares (never the undeclared ones) and appends a fixed 
 last stage of the Dockerfile — the skeleton or yours, so a material Dockerfile that does not mention
 them still installs them. Packages already in the base image are held at their base version
 (`pip install -c` with the base's `pip freeze`), so a skillset cannot replace an agentd dependency;
-the build fails instead. Nothing is installed at runtime.
+the build fails instead. Nothing is installed at runtime. Without a material store nothing can be baked, so a declarative agent that declares such a skillset is refused at deploy time (`MOD_002`) in that configuration too (#1019).
 
 - The file is untrusted input with a closed grammar: one `name[extras] specifiers` per line
   (`six==1.16.0`, `requests>=2,<3`), blank lines and `#` comments allowed. pip options (lines

@@ -2522,7 +2522,24 @@ class DeploymentManager:
                 RUNTIME/``RT_012`` 그 버전이 아직 `built` 가 아니거나, 기록의 태그가
                 띄울 태그와 다름 (HTTP 409).
         """
+        materials = self.author.materials
         for manifest in manifests:
+            if self.images is None and materials is not None:
+                # 재료는 있는데 빌더가 없으면 굽지 못한다 — base 이미지로 뜬다 (#1019)
+                found = materials.get(manifest.name, manifest.metadata.version)
+                if found and found.files:
+                    raise AaestroError(
+                        category=ErrorCategory.RUNTIME,
+                        code=ErrorCode.RT_012,
+                        message="agent image is not built — image builds are disabled",
+                        agent=manifest.name,
+                        details={
+                            "image": image_tag(manifest.name, manifest.metadata.version),
+                            "version": manifest.metadata.version,
+                            "build_status": None,
+                            "build_error": None,
+                        },
+                    )
             tag = self._baked_image(manifest)
             if tag is None or self.images is None:
                 continue

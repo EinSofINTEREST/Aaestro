@@ -630,9 +630,10 @@ Failures leave no ghost containers. What you get back tells you which kind it wa
   body is malformed (provider without name, unknown key). Nothing was started.
 - `409` (`RT_012`) — an agent with build materials has no `built` image for its version: never
   built, the last build failed, a build is still running, or the record's tag differs from the
-  tag a deploy would run. `details` carries `image` (the expected tag), `build_status` and
+  tag a deploy would run — or the orchestrator has a material store but no image builder (no `orchestrator.build_store`), so nothing can be built (`build_status` is `null`). `details` carries `image` (the expected tag), `build_status` and
   `build_error`, plus `recorded_image` when the tag differs. Build it, then deploy again — a
-  deploy never builds for you. After the image tag rule changes, rebuild custom agents built
+  deploy never builds for you. When `build_status` is `null` because no image builder is configured, building
+  is impossible: set `orchestrator.build_store` first. After the image tag rule changes, rebuild custom agents built
   earlier. Nothing was started and no deployment was recorded. Agents without materials run on
   the base image and are never gated.
 - Deployments do not hold agent names. The same graph — or another graph that shares an agent — can

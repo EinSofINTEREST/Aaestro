@@ -370,10 +370,10 @@ class Author:
                     )
         return found, problems
 
-    def _built_agents(self, manifests: Mapping[str, AgentManifest]) -> frozenset[str] | None:
-        """빌드 재료가 있는 에이전트 (#436) — 재료 저장소가 없으면 None (declarative 판정 안 함)."""
+    def _built_agents(self, manifests: Mapping[str, AgentManifest]) -> frozenset[str]:
+        """빌드 재료가 있는 에이전트 (#436) — 재료 저장소가 없으면 굽지 못하니 없다 (#1019)."""
         if self.materials is None:
-            return None
+            return frozenset()
         return frozenset(
             name
             for name, manifest in manifests.items()
