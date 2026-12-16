@@ -1094,7 +1094,7 @@ the fork does not retract it.
 
 Shows the approval gate a run waits on, with a preview of the state to decide on. A node that declares
 `approval: before` ([modules.md](modules.md#node-approval)) stops before it runs and the run becomes
-`waiting_human`.
+`waiting_human`; a node that declares `approval: after` stops after it runs, its output held until the decision.
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/gate
@@ -1103,7 +1103,8 @@ curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e
 The answer carries `run_id`, `gate_id`, `node_id`, `kind`, `iteration`, `requested_at`, `deadline` (set only
 when the node declares `approval_timeout_s`, and recorded only — nothing expires it yet) and `state`: for every state
 field `{preview, truncated, tokens}`, where `preview` is the first 2000 characters of the field's JSON. Reserved
-channels (names starting with `_`) are left out. The values are in this response only — they are not logged.
+channels (names starting with `_`) are left out. For an `after` gate the preview includes the held output — the
+state that `approve` would merge. The values are in this response only — they are not logged.
 When the checkpointer is not durable the preview is empty. A run that is unknown or not waiting is `404`
 (`NF_001`). Like the other run routes it is absent without `orchestrator.deployment_store`.
 

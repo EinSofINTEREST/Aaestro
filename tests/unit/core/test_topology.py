@@ -1066,9 +1066,22 @@ def test_node_approval_before_is_accepted():
     assert node.approval == "before"
 
 
-def test_node_approval_after_is_rejected():
-    with pytest.raises(ValidationError, match="approval: after is not supported yet"):
-        NodeSpec.model_validate(_approval_node(approval="after"))
+def test_node_approval_after_is_accepted():
+    node = NodeSpec.model_validate(_approval_node(approval="after", approval_timeout_s=60))
+
+    assert node.approval == "after"
+
+
+def test_a_node_id_taking_an_after_gate_id_is_rejected():
+    raw = mission_dict(
+        nodes=[
+            _approval_node(approval="after"),
+            {"id": "n.approval", "agent": "agents/b@0.1.0"},
+        ]
+    )
+
+    with pytest.raises(ValidationError, match="collides with the approval gate"):
+        GraphTopology.model_validate(raw)
 
 
 def test_node_approval_timeout_without_approval_is_rejected():

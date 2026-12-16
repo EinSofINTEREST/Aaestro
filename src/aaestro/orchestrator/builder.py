@@ -49,6 +49,7 @@ from aaestro.core.topology import (
     GraphMode,
     GraphTopology,
     NodeSpec,
+    approval_gate_id,
     reentry_targets,
     resolve_condition,
 )
@@ -78,6 +79,8 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 _ITERATION_KEY = "_iterations"
+APPROVAL_PENDING_KEY = "_approval_pending"
+"""``approval: after`` 노드가 결정까지 보류한 갱신 — checkpoint 에 남아 재개가 읽는다 (#1002)."""
 TASK_SCOPE_KEY = "aaestro_task_scope"
 """그래프 config (``configurable``) 에서 노드 task_id 의 범위를 싣는 키 — 구동하는 쪽이 넣는다."""
 TASK_ID_NAMESPACE = uuid.UUID("6f1f2b6e-4f0a-5d3c-9a57-2a7e0d8c4b11")
@@ -124,6 +127,7 @@ class _ReservedChannels(TypedDict, total=False):
     """프레임워크 예약 채널 — 그래프 state 계약과 별개로 항상 존재한다."""
 
     _iterations: Annotated[dict[str, int], _merge_iterations]
+    _approval_pending: dict[str, Any] | None
     _run_id: str
     _trace_id: str
 
@@ -320,6 +324,10 @@ class GraphBuilder:
                 node.id,
                 self._gated(node, self._compacting_on_reentry(node, self._node_runner(node))),
             )
+            if node.approval == "after":
+                # 같은 노드 안에서 멈추면 재개가 에이전트를 다시 부른다 — 결정은 뒤 노드가 한다
+                graph.add_node(approval_gate_id(node.id), self._held_until_approved(node))
+                graph.add_edge(node.id, approval_gate_id(node.id))
 
         self._wire_edges(graph)
         return graph.compile(checkpointer=checkpointer)
@@ -327,15 +335,20 @@ class GraphBuilder:
     def _wire_edges(self, graph: StateGraph[Any, Any, Any, Any]) -> None:
         """토폴로지 edge 를 LangGraph edge 로 옮긴다."""
         conditional_sources = {e.source for e in self._topology.spec.edges if e.condition}
+        # `approval: after` 노드의 out-edge 는 게이트에서 나간다 — 조건이 병합 뒤 state 를 읽는다
+        held = {n.id for n in self._topology.spec.nodes if n.approval == "after"}
+
+        def origin(source: str) -> str:
+            return approval_gate_id(source) if source in held else _lg_endpoint(source)
 
         for edge in self._topology.spec.edges:
             if edge.source in conditional_sources:
                 continue
-            graph.add_edge(_lg_endpoint(edge.source), _lg_endpoint(edge.target))
+            graph.add_edge(origin(edge.source), _lg_endpoint(edge.target))
 
         for source in conditional_sources:
             graph.add_conditional_edges(
-                _lg_endpoint(source), self._router(source), self._route_map(source)
+                origin(source), self._router(source), self._route_map(source)
             )
 
     def _route_map(self, source: str) -> dict[Hashable, str]:
@@ -461,6 +474,9 @@ class GraphBuilder:
                 )
 
             update = merge_output(node, result.output, schema=self._schema)
+            if node.approval == "after":
+                # 결정 전에는 병합하지 않는다 — 게이트 노드가 승인 뒤 꺼내 병합한다
+                update = {APPROVAL_PENDING_KEY: update}
             return self._with_iteration(state, node.id, update)
 
         if self._telemetry is None:
@@ -480,39 +496,38 @@ class GraphBuilder:
         return timed
 
     def _gated(self, node: NodeSpec, inner: Any) -> Any:
-        """승인 게이트 — ``approval`` 노드 앞에서 사람의 결정을 기다린다 (#362). 아니면 그대로.
+        """승인 게이트 — ``approval: before`` 노드 앞에서 결정을 기다린다 (#362). 아니면 그대로.
 
         LangGraph ``interrupt`` 로 멈추고, 재개 (``Command(resume=...)``) 하면 노드 함수가 처음부터
         다시 돌아 답을 받는다 — 앞 노드는 다시 돌지 않는다. 게이트 id 는 구동기가 만든다.
         """
-        if node.approval is None:
+        if node.approval != "before":
             return inner
 
-        from langgraph.types import interrupt
-
-        from aaestro.memory.recall import estimate_tokens
-
         async def gated(state: dict[str, Any]) -> dict[str, Any]:
-            # 값은 싣지 않는다 — 필드마다 추정 토큰 수만 (예약 채널 제외)
-            summary = {
-                key: estimate_tokens(value)
-                for key, value in state.items()
-                if not key.startswith("_")
-            }
-            answer = interrupt(
-                {
-                    "node_id": node.id,
-                    "kind": "before",
-                    "iteration": (state.get(_ITERATION_KEY) or {}).get(node.id, 0),
-                    "summary": summary,
-                }
-            )
-            patch = dict((answer or {}).get("patch") or {})
+            passes = (state.get(_ITERATION_KEY) or {}).get(node.id, 0)
+            patch = _ask_approval(node.id, "before", passes, state)
             out: dict[str, Any] = await inner({**state, **patch})
             # patch 도 state 에 남겨야 다음 노드가 고친 값을 읽는다 — 노드 출력이 이긴다
             return {**patch, **(out or {})}
 
         return gated
+
+    def _held_until_approved(self, node: NodeSpec) -> Any:
+        """``approval: after`` 의 게이트 노드 — 보류된 출력을 결정까지 쥐고 승인 뒤 병합 (#1002).
+
+        에이전트 노드는 이미 checkpoint 에 남았으므로 재개는 이 노드만 다시 돌린다 — 에이전트를
+        다시 부르지 않는다. ``edit`` 의 patch 는 보류된 출력 위에 얹는다.
+        """
+
+        async def release(state: dict[str, Any]) -> dict[str, Any]:
+            pending = dict(state.get(APPROVAL_PENDING_KEY) or {})
+            # 에이전트 노드가 이미 통과 수를 올렸다 — 결정 대상은 방금 끝난 통과다
+            passes = (state.get(_ITERATION_KEY) or {}).get(node.id, 0) - 1
+            patch = _ask_approval(node.id, "after", passes, {**state, **pending})
+            return {**pending, **patch, APPROVAL_PENDING_KEY: None}
+
+        return release
 
     def _compacting_on_reentry(self, node: NodeSpec, runner: Any) -> Any:
         """순환 edge 로 다시 들어오는 노드의 러너 앞에 압축을 세운다 — 그런 노드가 아니면 그대로.
@@ -651,6 +666,22 @@ class GraphBuilder:
                     reason=field_problems(err)[0]["problem"],
                 )
             )
+
+
+def _ask_approval(node_id: str, kind: str, iteration: int, state: dict[str, Any]) -> dict[str, Any]:
+    """승인 게이트에서 멈추고, 재개 답의 patch 를 돌려준다 — 값은 싣지 않는다 (#362)."""
+    from langgraph.types import interrupt
+
+    from aaestro.memory.recall import estimate_tokens
+
+    # 필드마다 추정 토큰 수만 (예약 채널 제외)
+    summary = {
+        key: estimate_tokens(value) for key, value in state.items() if not key.startswith("_")
+    }
+    answer = interrupt(
+        {"node_id": node_id, "kind": kind, "iteration": iteration, "summary": summary}
+    )
+    return dict((answer or {}).get("patch") or {})
 
 
 def build_graph(

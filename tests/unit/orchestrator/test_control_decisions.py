@@ -16,6 +16,7 @@ from tests.unit.orchestrator.test_approval_gate import (
     durable_saver,
     gated_mission,
     parked,
+    parked_after,
     process,
     settle,
 )
@@ -56,6 +57,20 @@ async def test_gate_shows_the_waiting_gate_with_a_preview(tmp_path):
         "truncated": False,
         "tokens": gate.summary["plan"],
     }
+    assert not any(key.startswith("_") for key in body["state"])
+
+
+async def test_an_after_gate_previews_the_held_output(tmp_path):
+    runs, _runtime, run_id = await parked_after(tmp_path)
+    app = create_app(runs.store, runs=runs)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as client:
+        body = (await client.get(f"/v1/runs/{run_id}/gate")).json()
+
+    assert body["kind"] == "after" and body["node_id"] == "planner"
+    # 승인하면 병합될 출력을 보인다 — 보류 채널 자체는 싣지 않는다
+    assert body["state"]["plan"]["preview"] == '"p1"'
     assert not any(key.startswith("_") for key in body["state"])
 
 

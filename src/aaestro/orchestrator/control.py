@@ -1191,11 +1191,8 @@ def _mount_runs(api: APIRouter, runs: RunService, channel: APIRouter) -> None:
         if record is None or record.status != WAITING_HUMAN or record.gate is None:
             raise unknown_run(run_id)
         gate = record.gate
-        values: dict[str, Any] = {}
-        if runs.durable:
-            snapshots = await runs.checkpoints(run_id)
-            if snapshots:
-                values = dict(snapshots[0][0].values)
+        # after 게이트는 보류된 노드 출력까지 — 승인하면 병합될 state 를 보인다 (#1002)
+        values = await runs.gate_values(run_id) if runs.durable else {}
         return {
             "run_id": run_id,
             "gate_id": gate.gate_id,
