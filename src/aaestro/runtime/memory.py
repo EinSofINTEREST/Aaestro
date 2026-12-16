@@ -60,6 +60,7 @@ class ServiceMemoryAccess:
         unknown = set(kwargs) - {"spaces", "k", "filters", "run_id"}
         if unknown:
             # 경계 검사 (searchable) 전에 거절한다 — HTTP 클라이언트와 같은 허용 집합
+            self.service.record_malformed(self.token, op="search")
             raise AaestroError(
                 category=ErrorCategory.VALIDATION,
                 code=ErrorCode.VAL_002,
@@ -68,7 +69,12 @@ class ServiceMemoryAccess:
                 details={"unknown_count": len(unknown)},
             )
         raw = kwargs.get("filters")
-        filters = search_filter_from({} if raw is None else raw, agent=self.token.agent)
+        try:
+            filters = search_filter_from({} if raw is None else raw, agent=self.token.agent)
+        except AaestroError:
+            # HTTP 의 본문 검증 거절과 같은 감사 줄 · 메트릭 — 값은 싣지 않는다
+            self.service.record_malformed(self.token, op="search")
+            raise
         requested: Sequence[str] | None = kwargs.get("spaces")
         if requested is None:
             requested = [space.alias for space in self.token.spaces]

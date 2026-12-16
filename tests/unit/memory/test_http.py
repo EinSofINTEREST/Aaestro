@@ -12,7 +12,7 @@ import httpx
 import pytest
 from structlog.testing import capture_logs
 
-from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.memory.client import HttpMemoryAccess
 from aaestro.memory.entry import MemoryEntry, MemorySource
 from aaestro.memory.http import TokenRegistry, create_app
@@ -980,6 +980,85 @@ async def test_a_nul_in_a_text_field_is_refused_as_val_002_without_the_value(ser
     for seen in (response.text, repr(service.audit_log[before:]), repr(logs)):
         assert "zzmark" not in seen
     assert service.store.list_space(space_id) == ()
+
+
+async def _spaceless_stack():
+    """space 가 하나도 없는 유효한 토큰과 메트릭이 달린 서비스 (#1043)."""
+    from prometheus_client import CollectorRegistry
+
+    from aaestro.observability.metrics import Metrics
+
+    store = SqliteMemoryStore()
+    metrics = Metrics(registry=CollectorRegistry())
+    service = MemoryService(store=store, metrics=metrics)
+    token = build_token(agent="bare", group=None, local=[])
+    tokens = TokenRegistry()
+    secret = tokens.issue(token)
+    indexer = IndexRegistry()
+    recall = Recall(indexes=indexer.indexes, store=store)
+    app = create_app(service, recall, tokens, indexer=indexer)
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
+    return store, service, metrics, secret, client, recall
+
+
+def _undeclared_failed(metrics) -> float:
+    return (
+        metrics.registry.get_sample_value(
+            "aaestro_memory_operations_total",
+            {"space": "undeclared", "op": "search", "status": "failed"},
+        )
+        or 0.0
+    )
+
+
+@pytest.mark.parametrize("failure", ["nul_query", "storage_failure"])
+async def test_a_search_failure_without_any_space_leaves_one_audit_line(failure, monkeypatch):
+    """#1043 — 본 별칭이 없어도 실패한 검색은 감사에 한 줄, 메트릭에 한 번 남는다."""
+    store, service, metrics, secret, client, recall = await _spaceless_stack()
+    try:
+        query = "zzmark\x00"
+        if failure == "storage_failure":
+            query = "zzmark"
+
+            def boom(*_a, **_k):
+                raise AaestroError(
+                    category=ErrorCategory.MEMORY, code=ErrorCode.MEM_004, message="boom"
+                )
+
+            monkeypatch.setattr(recall, "search", boom)
+        with capture_logs() as logs:
+            response = await client.post(
+                f"{BASE_URL}/v1/search",
+                headers={"authorization": f"Bearer {secret}"},
+                json={"query": query},
+            )
+
+        assert response.status_code >= 400
+        assert len(service.audit_log) == 1
+        record = service.audit_log[0]
+        assert (record["op"], record["status"], record["memory_space"]) == (
+            "search",
+            "failed",
+            "undeclared",
+        )
+        assert _undeclared_failed(metrics) == 1.0
+        for seen in (repr(service.audit_log), repr(logs), response.text):
+            assert "zzmark" not in seen
+    finally:
+        await client.aclose()
+        store.close()
+
+
+async def test_a_search_failure_with_aliases_keeps_one_line_per_alias_only(served):
+    """별칭이 있는 실패는 이전과 같다 — `undeclared` 줄이 더해지지 않는다."""
+    access, service, *_ = served
+    before = len(service.audit_log)
+
+    with pytest.raises(AaestroError):
+        await access.search("zzmark\x00", spaces=["longterm"])
+
+    lines = service.audit_log[before:]
+    assert [(r["memory_space"], r["status"]) for r in lines] == [("longterm", "failed")]
 
 
 async def test_an_uncaught_exception_becomes_internal_001_without_its_text(

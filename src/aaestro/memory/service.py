@@ -224,6 +224,7 @@ class MemoryService:
         op: str,
         status: str,
         count_metric: bool = True,
+        audit_space: str | None = None,
     ) -> None:
         """감사 로그 — 모든 접근이 추적 가능해야 한다.
 
@@ -231,12 +232,12 @@ class MemoryService:
         별칭은 에이전트 관점의 이름이라 서로 다른 space 가 한 시계열로 합쳐진다.
 
         ``count_metric=False`` 는 연산 카운터를 다른 곳이 이미 세는 경우 (검색은 ``Recall`` 이 센다)
-        이중 집계를 피한다.
+        이중 집계를 피한다. ``audit_space`` 는 감사 줄 ``memory_space`` 에 별칭 대신 쓸 고정값이다.
         """
         entry = {
             "agent": token.agent,
             "group": token.group or "",
-            "memory_space": alias,
+            "memory_space": alias if audit_space is None else audit_space,
             "op": op,
             "status": status,
             "decision_source": token.source_of(alias),
@@ -315,7 +316,14 @@ class MemoryService:
 
         연산 카운터는 인덱스에 닿은 검색이면 ``Recall`` 이 센다. 거부는 인덱스에 닿지 않으므로
         여기서 센다 — 아니면 검색으로 경계를 두드리는 시도가 메트릭에서 빠진다.
+
+        본 별칭이 하나도 없는 실패 (space 가 없는 토큰) 도 한 줄이다 — 반복문이 비면 감사에서
+        사라진다 (#1043). 별칭이 없으므로 ``memory_space`` 와 메트릭 라벨은 고정값 ``undeclared`` 다
+        (``Recall`` 은 본 space 가 없으면 아무것도 세지 않아 여기서 센다).
         """
+        if not aliases and status == "failed":
+            self._record(token, "", op=op, status=status, audit_space=UNDECLARED_SPACE_LABEL)
+            return
         for alias in aliases:
             self._record(token, alias, op=op, status=status, count_metric=status == "denied")
 
