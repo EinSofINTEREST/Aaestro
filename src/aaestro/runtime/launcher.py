@@ -804,6 +804,18 @@ class AgentLauncher:
         self.admit(manifest, deployment=deployment, replica=replica)
         self._reserved[key] = manifest
 
+    def prereserve(self, manifest: AgentManifest, *, deployment: str, replica: int = 0) -> bool:
+        """재부착이 넘겨받기 전의 레플리카 몫을 거절 없이 잡는다 (#1050).
+
+        `release_launch` 로 놓는다. 재부착은 quota 로 거절하지 않는다 — 떠 있던 컨테이너는 이미
+        자원을 쥐고 있다. 이미 예약이 있으면 건드리지 않고 False 다 — 그 예약의 주인이 놓는다.
+        """
+        key = (deployment, manifest.name, replica)
+        if key in self._reserved:
+            return False
+        self._reserved[key] = manifest
+        return True
+
     def release_launch(self, agent: str, *, deployment: str, replica: int = 0) -> None:
         """Drop the share held by `reserve_launch` — 기동이 끝났거나 실패 · 취소됐다."""
         self._reserved.pop((deployment, agent, replica), None)

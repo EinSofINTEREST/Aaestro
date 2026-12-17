@@ -44,6 +44,7 @@ from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
 from aaestro.runtime.names import NameKind, NameRow, hashed_name
 from aaestro.runtime.ports import A2APortAllocator
+from aaestro.runtime.quota import ResourceTotals
 from aaestro.runtime.secret_source import EnvSecretSource
 from aaestro.runtime.sidecars import prehash_sidecar_network
 from aaestro.runtime.spec import (
@@ -863,6 +864,286 @@ async def test_a_reattach_does_not_reserve_sidecars_of_an_agent_added_after_depl
     sized(workspace, "beta", "1.4")
     await second.deploy("second")
     await second.launcher.stop_all()
+
+
+def sidecar_doc(name: str, cpu: str, sidecar_cpu: str) -> dict:
+    """``cpu`` 코어 · 256Mi 의 에이전트와 사이드카 `search` (``sidecar_cpu`` · 64Mi)."""
+    doc = agent_doc(name)
+    doc["spec"]["runtime"]["resources"] = {"cpu": cpu, "memory": "256Mi"}
+    sidecar = {"image": "mcp/search:0.3.0", "resources": {"cpu": sidecar_cpu, "memory": "64Mi"}}
+    doc["spec"]["mcp"] = {
+        "servers": [{"name": "search", "transport": "streamable-http", "sidecar": sidecar}]
+    }
+    return doc
+
+
+def limit_quota(workspace: Path, manager: DeploymentManager, kind: str) -> None:
+    """CPU 2.0 을 그룹 quota (``group``) 또는 호스트 한도 (``host``) 로 건다."""
+    if kind == "host":
+        global_group = yaml.safe_load((workspace / "groups" / "global.yaml").read_text("utf-8"))
+        global_group["spec"]["quotas"] = {"cpu": "100"}
+        write(workspace / "groups" / "global.yaml", global_group)
+        manager.launcher.host_cpu_cores = 2.0
+
+
+async def reattach_held_before_two_deployments(
+    workspace: Path, docker: FakeDockerClient, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> tuple[DeploymentManager, list[DeploymentRecord], asyncio.Task, asyncio.Event]:
+    """first (alpha 0.5 + 사이드카 0.1) · second (beta 0.6 + 사이드카 0.2) 를 띄운 뒤 재부착이
+    first 의 사이드카를 다시 세우다 멈춘 manager (#1050).
+
+    second 는 아직 차례가 오지 않았고 first 의 alpha 는 아직 넘겨받지 않았다. 멈춘 사이 선언은
+    줄여 둔다 (alpha 0.1, beta 0.6, 사이드카 없음) — 배포 검증은 통과하고 기동 시점의 quota 만
+    남는다.
+    """
+    quota_workspace(workspace)
+    write(workspace / "agents" / "alpha" / "manifest.yaml", sidecar_doc("alpha", "0.5", "0.1"))
+    write(workspace / "agents" / "beta" / "manifest.yaml", sidecar_doc("beta", "0.6", "0.2"))
+    store = InMemoryDeploymentStore()
+    first = sidecar_manager(workspace, docker, store)
+    records = [await first.deploy("first"), await first.deploy("second")]
+    docker.remove(docker.find(sidecar_name(records[0])))
+    held, release = hold_sidecars(monkeypatch)
+    second = sidecar_manager(workspace, docker, store)
+    limit_quota(workspace, second, kind)
+    reattaching = asyncio.create_task(second.reattach())
+    await held.wait()
+    sized(workspace, "alpha", "0.1")
+    sized(workspace, "beta", "0.6")
+    return second, records, reattaching, release
+
+
+async def refused_at_launch(manager: DeploymentManager, graph: str) -> None:
+    """기동 시점의 quota 검사 (`launcher.admit`) 가 거절하는지 — 배포 검증의 RT_006 과 가른다."""
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError) as excinfo:
+        await manager.deploy(graph)
+    assert excinfo.value.code == ErrorCode.RT_006
+    assert any(e["event"] == "agent launch refused by quota" for e in logs), logs
+
+
+@pytest.mark.parametrize("kind", ["group", "host"])
+async def test_a_launch_during_reattach_counts_replicas_not_yet_adopted(
+    workspace, docker, healthy, monkeypatch, kind
+):
+    """재부착이 기다리는 배포의 아직 넘겨받지 않은 레플리카 몫도 센다 (#1050).
+
+    alpha 0.5 (아직 넘겨받지 않음) + 사이드카 0.1 + second 의 beta 0.6 + 사이드카 0.2 + 새 beta 0.7
+    = 2.1 > 2.0. alpha 를 세지 않으면 1.6 이라 통과한다.
+    """
+    second, _, reattaching, release = await reattach_held_before_two_deployments(
+        workspace, docker, monkeypatch, kind
+    )
+    sized(workspace, "beta", "0.7")
+    try:
+        await refused_at_launch(second, "second")
+    finally:
+        release.set()
+        touched = await reattaching
+    assert [r.status for r in touched] == [DeploymentStatus.READY, DeploymentStatus.READY]
+    await second.launcher.stop_all()
+
+
+@pytest.mark.parametrize("kind", ["group", "host"])
+async def test_a_launch_during_reattach_counts_the_unreached_deployment(
+    workspace, docker, healthy, monkeypatch, kind
+):
+    """아직 차례가 오지 않은 배포의 에이전트 · 사이드카 몫도 센다 (#1050).
+
+    alpha 0.5 + 사이드카 0.1 + second 의 beta 0.6 + 사이드카 0.2 (아직 차례가 오지 않음) + 새 beta
+    0.7 = 2.1 > 2.0. second 를 세지 않으면 1.3 이라 통과한다.
+    """
+    second, records, reattaching, release = await reattach_held_before_two_deployments(
+        workspace, docker, monkeypatch, kind
+    )
+    sized(workspace, "beta", "0.7")
+    try:
+        assert (records[1].deployment_id, "beta") in second.launcher.sidecars_reserved
+        await refused_at_launch(second, "second")
+    finally:
+        release.set()
+        await reattaching
+    await second.launcher.stop_all()
+
+
+async def test_a_finished_reattach_leaves_no_prereservation(
+    workspace, docker, healthy, monkeypatch
+):
+    """재부착이 끝나면 선예약은 남지 않는다 — 넘겨받은 몫만 센다 (#1050).
+
+    alpha 0.5 + 0.1 + beta 0.6 + 0.2 = 1.4, 새 beta 0.6 은 딱 2.0 이라 통과한다.
+    """
+    second, records, reattaching, release = await reattach_held_before_two_deployments(
+        workspace, docker, monkeypatch, "group"
+    )
+    release.set()
+    await reattaching
+    assert second.launcher._reserved == {}, "넘겨받은 뒤에도 선예약이 남았다"
+    assert {(r.deployment_id, "alpha" if i == 0 else "beta") for i, r in enumerate(records)} == set(
+        second.launcher.sidecars_held
+    )
+    assert not second.launcher.sidecars_reserved
+    await second.deploy("second")
+    await second.launcher.stop_all()
+
+
+async def test_a_lost_reattach_leaves_no_replica_prereservation(
+    workspace, docker, healthy, monkeypatch
+):
+    """넘겨받지 못한 (lost) 배포의 레플리카 선예약은 풀린다 (#1050).
+
+    사이드카 몫은 #1041 대로 해체까지 남는다.
+    """
+    second, records, reattaching, release = await reattach_held_before_two_deployments(
+        workspace, docker, monkeypatch, "group"
+    )
+    docker.remove(docker.find(hashed_name(NameKind.AGENT, records[0].deployment_id, "alpha", "0")))
+    release.set()
+    touched = await reattaching
+    assert [r.status for r in touched] == [DeploymentStatus.LOST, DeploymentStatus.READY]
+    assert second.launcher._reserved == {}
+    assert (records[0].deployment_id, "alpha") in second.launcher.sidecars_reserved  # #1041
+    await second.launcher.stop_all()
+
+
+async def test_a_canceled_reattach_releases_the_prereservations(
+    workspace, docker, healthy, monkeypatch
+):
+    """취소된 재부착은 선예약을 남기지 않는다 — 다시 세우던 사이드카 몫만 해체까지 센다 (#1050)."""
+    second, records, reattaching, _ = await reattach_held_before_two_deployments(
+        workspace, docker, monkeypatch, "group"
+    )
+    reattaching.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reattaching
+    assert second.launcher._reserved == {}
+    assert set(second.launcher.sidecars_reserved) == {(records[0].deployment_id, "alpha")}
+
+
+async def test_a_failed_reattach_releases_the_prereservations(
+    workspace, docker, healthy, monkeypatch
+):
+    """재부착이 예외로 끊겨도 선예약을 남기지 않는다 (#1050)."""
+    quota_workspace(workspace)
+    write(workspace / "agents" / "beta" / "manifest.yaml", sidecar_doc("beta", "0.6", "0.2"))
+    sized(workspace, "alpha", "0.5")
+    store = InMemoryDeploymentStore()
+    first = sidecar_manager(workspace, docker, store)
+    records = [await first.deploy("first"), await first.deploy("second")]
+    second = sidecar_manager(workspace, docker, store)
+
+    async def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(second, "_adopt_names", broken)
+    with pytest.raises(RuntimeError):
+        await second.reattach()
+    assert second.launcher._reserved == {}
+    assert not [k for k in second.launcher.sidecars_reserved if k[0] == records[1].deployment_id]
+    await first.launcher.stop_all()
+
+
+async def test_a_reattach_keeps_a_sidecar_reservation_a_teardown_left(
+    workspace, docker, healthy, monkeypatch
+):
+    """재부착이 기다리는 동안 해체가 남긴 사이드카 예약은 재부착이 놓지 않는다 (#1050 리뷰).
+
+    해체가 second 의 beta 사이드카를 지우지 못해 실제 몫 (1.3) 으로 다시 잡았다. 취소된 재부착이
+    그것을 지우면 alpha 사이드카 0.1 + 새 beta 0.7 = 0.8 이라 통과한다 — 남으면 2.1 > 2.0 이다.
+    """
+    second, records, reattaching, _ = await reattach_held_before_two_deployments(
+        workspace, docker, monkeypatch, "group"
+    )
+    beta = second.catalog.agent("beta")
+    left = (records[1].deployment_id, "beta")
+    assert left in second.launcher.sidecars_reserved  # 선예약
+    second.launcher.reserve_sidecars(
+        beta, deployment=records[1].deployment_id, held=ResourceTotals(cpu_cores=1.3)
+    )
+    reattaching.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await reattaching
+    assert second.launcher.sidecars_reserved[left][0].cpu_cores == 1.3
+    sized(workspace, "beta", "0.7")
+    await refused_at_launch(second, "second")
+
+
+async def test_a_reattach_keeps_a_replica_reservation_it_did_not_make(
+    workspace, docker, healthy, monkeypatch
+):
+    """재부착 전에 있던 레플리카 예약은 재부착이 놓지 않는다 (#1050 리뷰)."""
+    quota_workspace(workspace)
+    sized(workspace, "alpha", "0.5")
+    store = InMemoryDeploymentStore()
+    first = sidecar_manager(workspace, docker, store)
+    record = await first.deploy("first")
+    second = sidecar_manager(workspace, docker, store)
+    key = (record.deployment_id, "alpha", 0)
+    second.launcher._reserved[key] = second.catalog.agent("alpha")
+
+    async def broken(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(second, "_adopt_names", broken)
+    with pytest.raises(RuntimeError):
+        await second.reattach()
+    assert key in second.launcher._reserved
+    await first.launcher.stop_all()
+
+
+async def test_a_reattach_failing_while_prereserving_leaves_nothing(
+    workspace, docker, healthy, monkeypatch
+):
+    """선예약을 채우는 도중의 예외에도 잡은 것은 놓인다 (#1050 리뷰)."""
+    quota_workspace(workspace)
+    write(workspace / "agents" / "alpha" / "manifest.yaml", sidecar_doc("alpha", "0.5", "0.1"))
+    write(workspace / "agents" / "beta" / "manifest.yaml", sidecar_doc("beta", "0.6", "0.2"))
+    store = InMemoryDeploymentStore()
+    first = sidecar_manager(workspace, docker, store)
+    await first.deploy("first")
+    await first.deploy("second")
+    second = sidecar_manager(workspace, docker, store)
+    original = second.launcher.reserve_sidecars
+    calls = itertools.count()
+
+    def flaky(*args: object, **kwargs: object) -> None:
+        if next(calls) == 1:
+            raise RuntimeError("ledger broke")
+        original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(second.launcher, "reserve_sidecars", flaky)
+    with pytest.raises(RuntimeError, match="ledger broke"):
+        await second.reattach()
+    assert second.launcher._reserved == {}
+    assert second.launcher.sidecars_reserved == {}
+    await first.launcher.stop_all()
+
+
+async def test_prereservation_skips_only_unreadable_declarations(workspace, docker, healthy):
+    """읽지 못한 매니페스트 · 그래프는 그 몫만 빠지고 WARN 을 남긴다 (#1050 리뷰)."""
+    quota_workspace(workspace)
+    sized(workspace, "alpha", "0.5")
+    sized(workspace, "beta", "0.5")
+    write(workspace / "graphs" / "both.yaml", graph_doc("both", ["alpha", "beta"]))
+    store = InMemoryDeploymentStore()
+    first = sidecar_manager(workspace, docker, store)
+    record = await first.deploy("both")
+    second = sidecar_manager(workspace, docker, store)
+    (workspace / "agents" / "beta" / "manifest.yaml").unlink()
+    with structlog.testing.capture_logs() as logs:
+        readable = second._prereservable(store.list())
+    assert [(r.deployment_id, sorted(m)) for r, m in readable] == [
+        (record.deployment_id, ["alpha"])
+    ]
+    warned = [e for e in logs if e["event"] == "agent not prereserved, manifest unreadable"]
+    assert [(e["agent"], e["deployment_id"]) for e in warned] == [("beta", record.deployment_id)]
+    assert warned[0]["error_code"]
+
+    (workspace / "graphs" / "both.yaml").unlink()
+    with structlog.testing.capture_logs() as logs:
+        assert second._prereservable(store.list()) == []
+    assert [e["event"] for e in logs] == ["deployment not prereserved, graph unreadable"]
+    assert logs[0]["deployment_id"] == record.deployment_id
+    await first.launcher.stop_all()
 
 
 async def test_a_sidecar_lookup_failure_loses_only_its_deployment(workspace, docker, healthy):
