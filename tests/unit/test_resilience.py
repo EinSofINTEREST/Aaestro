@@ -407,12 +407,15 @@ async def _canceled_during(call: Any, around: Any = outlast_thread) -> asyncio.F
         return call()
 
     running = asyncio.ensure_future(around(held))
-    await until(entered.is_set)
-    running.cancel()
-    await spin(5)
-    assert not running.done(), "스레드가 끝나기 전에 취소가 올라왔다"
-    release.set()
-    await asyncio.wait({running})
+    try:
+        await until(entered.is_set)
+        running.cancel()
+        await spin(5)
+        assert not running.done(), "스레드가 끝나기 전에 취소가 올라왔다"
+    finally:
+        # 단언이 실패해도 막힌 worker 를 30초 붙잡지 않고, 태스크를 끝까지 거둔다
+        release.set()
+        await asyncio.wait({running})
     return running
 
 
@@ -484,13 +487,16 @@ async def _settled_under_timeout(*, also_canceled: bool) -> asyncio.Future[str]:
             return await settle_thread(held)
 
     running = asyncio.ensure_future(bounded())
-    await until(entered.is_set)
-    if also_canceled:
-        running.cancel()
-    await spin(5)
-    assert not running.done(), "스레드가 끝나기 전에 올라왔다"
-    release.set()
-    await asyncio.wait({running})
+    try:
+        await until(entered.is_set)
+        if also_canceled:
+            running.cancel()
+        await spin(5)
+        assert not running.done(), "스레드가 끝나기 전에 올라왔다"
+    finally:
+        # 단언이 실패해도 막힌 worker 를 30초 붙잡지 않고, 태스크를 끝까지 거둔다
+        release.set()
+        await asyncio.wait({running})
     return running
 
 

@@ -363,3 +363,102 @@ async def test_a_decision_whose_pin_fails_still_reports_the_recorded_decision(tm
         )
         == 1.0
     )
+
+
+# --- 닫기를 쓴 뒤 로컬 상태를 맞추기 전에 run 이 다시 대기한다 (#996 리뷰) ----------------
+
+
+class ClosesThenHolds(Held):
+    """감싼 닫기는 먼저 쓰고 (`decide` 가 이긴다) 그 뒤 ``release`` 까지 스레드에서 선다."""
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        written = self.real(*args, **kwargs)
+        self.entered.set()
+        self.release.wait(30)
+        return written
+
+
+async def close_while_parked_again(runs: RunService, run_id: str, close: Awaitable[Any]) -> None:
+    """닫기가 기록된 뒤 · 로컬 상태를 맞추기 전에 같은 프로세스의 재개가 run 을 다시 세운다."""
+    held = ClosesThenHolds(runs.store.decide)
+    runs.store.decide = held  # type: ignore[method-assign]
+    closing = asyncio.ensure_future(close)
+    try:
+        await until(held.entered.is_set)
+        runs.store.decide = held.real  # type: ignore[method-assign]
+        await runs.resume(run_id)
+        await mission.settle(runs)
+        assert runs.store.get(run_id).status == "waiting_human"
+    finally:
+        held.release.set()
+    await closing
+
+
+def waiting_locally(runs: RunService, run_id: str) -> list[str]:
+    local = runs.submitter.manager.runs.get(run_id)
+    return [
+        str(status)
+        for status in (None if local is None else local.status, runs.results[run_id].status)
+        if status is not None
+    ]
+
+
+async def test_a_late_drain_close_leaves_the_next_wait_of_the_run_alone(tmp_path):
+    runs, _, run_id = await mission.parked(tmp_path)
+
+    await close_while_parked_again(runs, run_id, runs.drain(run_id))
+
+    assert set(waiting_locally(runs, run_id)) == {"waiting_human"}
+
+
+async def test_a_late_expiry_close_leaves_the_next_wait_of_the_run_alone(tmp_path):
+    runs, run_id = await parked_mission(tmp_path, mission.metrics(), approval_timeout_s=TIMEOUT_S)
+    use_clock(runs, Clock(deadline_of(runs, run_id)))
+
+    await close_while_parked_again(runs, run_id, runs.expire_gates())
+
+    assert set(waiting_locally(runs, run_id)) == {"waiting_human"}
+
+
+class ReleasesThenHolds:
+    """`_handover` 대역 — ``armed`` 뒤 처음 놓을 때 놓고 나서 ``release`` 까지 스레드에서 선다."""
+
+    def __init__(self) -> None:
+        self.inner = threading.Lock()
+        self.armed, self.entered = threading.Event(), threading.Event()
+        self.release = threading.Event()
+
+    def __enter__(self) -> None:
+        self.inner.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.inner.release()
+        if self.armed.is_set() and not self.entered.is_set():
+            self.entered.set()
+            self.release.wait(30)
+
+
+async def test_a_late_reject_close_leaves_the_next_wait_of_the_run_alone(tmp_path):
+    """반려는 기록을 `_handover` 안에서 쓴다 — 락을 놓은 뒤 · 로컬 상태를 맞추기 전이 창이다."""
+    runs, _, run_id = await mission.parked(tmp_path)
+    gate_id = runs.store.get(run_id).gate.gate_id
+    lock = runs._handover = ReleasesThenHolds()  # type: ignore[assignment]  # noqa: SLF001
+    real_decide = runs.store.decide
+
+    def decide(*args: Any, **kwargs: Any) -> bool:
+        won = real_decide(*args, **kwargs)
+        lock.armed.set()
+        return won
+
+    runs.store.decide = decide  # type: ignore[method-assign]
+    closing = asyncio.ensure_future(runs.decide(run_id, gate_id, "reject", by="alice"))
+    try:
+        await until(lock.entered.is_set)
+        await runs.resume(run_id)
+        await mission.settle(runs)
+        assert runs.store.get(run_id).status == "waiting_human"
+    finally:
+        lock.release.set()
+    await closing
+
+    assert set(waiting_locally(runs, run_id)) == {"waiting_human"}

@@ -342,7 +342,7 @@ class RunService:
                     attempt = self._attempts[run_id] = self._attempts.get(run_id, 0) + 1
                 if not record.deployment_id:
                     # 옛 기록 — 이제 소유자라 빈 배포를 채울 수 있다 (저장소는 빈 값만 채운다)
-                    self._pin(run_id, topology, {}, deployment_id)
+                    self._pin(run_id, topology, {}, deployment_id, attempt=attempt)
                 return attempt
 
             # 가져온 뒤 구동 전에 끊기면 구동기 없는 running 이 남는다 — 취소는 띄운 뒤에 올린다
@@ -442,9 +442,11 @@ class RunService:
                     raise asyncio.CancelledError
                 raise _not_waiting(record)
             # 기록된 결정은 되돌릴 수 없다 — 배포 채우기가 실패해도 감사 로그 · 메트릭은 먼저 남긴다
-            self._decided(record, node_id, gate_id, decision)
+            self._decided(record, node_id, gate_id, decision, attempt)
             if reservation is not None and not record.deployment_id:
-                _, late = await outlast_thread(self._pin, run_id, topology, {}, deployment_id)
+                _, late = await outlast_thread(
+                    self._pin, run_id, topology, {}, deployment_id, attempt=attempt
+                )
                 canceled = canceled or late
             if reservation is not None:
                 self.results.pop(run_id, None)
@@ -511,11 +513,13 @@ class RunService:
             )
             return record, decision if won else None
 
+        # 닫힌 run 은 다시 가져와야 또 대기한다 — 닫기 전에 재개 횟수를 잰다 (`_close_local`)
+        attempt = self._attempts.get(run_id, 0)
         # 대기 중인 run 에는 플래그를 읽을 구동기가 없다 — 끊기면 게이트가 열린 채 남으므로 닫고
         # 센 뒤에 취소를 올린다
         (record, decision), canceled = await outlast_thread(drained)
         if decision is not None and record.gate is not None:
-            self._decided(record, record.gate.node_id, record.gate.gate_id, decision)
+            self._decided(record, record.gate.node_id, record.gate.gate_id, decision, attempt)
         if canceled:
             raise asyncio.CancelledError
         return await asyncio.to_thread(self._known, run_id)
@@ -544,6 +548,7 @@ class RunService:
             if gate.deadline > now:
                 continue
             decision = GateDecision(verdict="timeout", decided_by=TIMEOUT_DECIDER, decided_at=now)
+            attempt = self._attempts.get(record.run_id, 0)  # 닫기 전에 잰다 (`_close_local`)
             try:
                 # 닫힌 뒤 끊기면 다음 훑기는 그 run 을 고르지 않는다 — 세고 나서 취소를 올린다
                 won, canceled = await outlast_thread(
@@ -565,7 +570,7 @@ class RunService:
                 )
                 continue
             if won:
-                self._decided(record, gate.node_id, gate.gate_id, decision)
+                self._decided(record, gate.node_id, gate.gate_id, decision, attempt)
                 closed += 1
             if canceled:
                 raise asyncio.CancelledError
@@ -589,7 +594,12 @@ class RunService:
             await lease.sleep(APPROVAL_SWEEP_INTERVAL_S)
 
     def _decided(
-        self, record: RunRecord, node_id: str, gate_id: str, decision: GateDecision
+        self,
+        record: RunRecord,
+        node_id: str,
+        gate_id: str,
+        decision: GateDecision,
+        attempt: int,
     ) -> None:
         """기록된 결정의 감사 로그 · 메트릭 — 끝나는 결정은 run 종료로도 센다. 값은 싣지 않는다."""
         log.info(
@@ -603,7 +613,7 @@ class RunService:
             patched_fields=list(decision.patched_fields),
         )
         if decision.verdict not in RESUMING_VERDICTS:
-            self._close_local(record.run_id)
+            self._close_local(record.run_id, attempt)
         metrics = self.submitter.metrics
         if metrics is None:
             return
@@ -612,11 +622,15 @@ class RunService:
         if decision.verdict not in RESUMING_VERDICTS:
             telemetry.run_closed(status=str(RunStatus.STOPPED))
 
-    def _close_local(self, run_id: str) -> None:
+    def _close_local(self, run_id: str, attempt: int) -> None:
         """닫기가 성공한 자리에서 이 프로세스의 대기 핸들 · 결과를 ``stopped`` 로 맞춘다 (#1052).
 
         저장소를 다시 읽지 않는다 — 닫혔다는 것을 이미 알고, 재조회가 실패해도 맞춰야 한다.
+        ``attempt`` 는 닫기 전에 잰 재개 횟수다 — 닫은 run 이 다시 대기하려면 재개가 가져와야 하므로
+        그 사이 바뀌었으면 지금의 대기 핸들 · 결과는 닫은 게이트의 것이 아니다 (#996 리뷰).
         """
+        if self._attempts.get(run_id, 0) != attempt:
+            return
         local = self.submitter.manager.runs.get(run_id)
         if local is not None and local.status is RunStatus.WAITING_HUMAN:
             # service 는 park 직후 done callback 전에는 슬롯을 아직 쥔다 — 먼저 돌려줘야 callback 이
@@ -1005,8 +1019,20 @@ class RunService:
         topology: GraphTopology,
         model_overrides: Mapping[str, Mapping[str, Any]],
         deployment_id: str,
+        *,
+        attempt: int | None = None,
     ) -> None:
-        """run 기록에 override · 배포를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다."""
+        """run 기록에 override · 배포를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다.
+
+        ``attempt`` 는 run 을 가져온 시도의 재개 횟수다 — 주면 읽기와 쓰기를 `_handover` 안에서 하고
+        그 사이 같은 프로세스의 다른 재개가 다시 가져갔으면 쓰지 않는다. 읽어 둔 기록을 그대로 다시
+        쓰므로, 나중 시도가 끝낸 run 을 옛 running 으로 되살리지 않게 (#996 리뷰).
+        """
+        if attempt is not None:
+            with self._handover:
+                if self._attempts.get(run_id, 0) == attempt:
+                    self._pin(run_id, topology, model_overrides, deployment_id)
+            return
         record = self.store.get(run_id)
         if record is None:
             # 슬롯이 다른 저장소를 보면 여기가 첫 기록이다 — 빠뜨리면 resume 이 manifest 모델로 돈다

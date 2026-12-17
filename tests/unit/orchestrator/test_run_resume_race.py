@@ -30,6 +30,7 @@ from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord, RunStore, SqliteRunStore
 from aaestro.orchestrator.submit import RunResult, RunSubmitter
 from tests.fixtures.topologies import make_mission, make_service
+from tests.fixtures.waiting import until
 from tests.unit.orchestrator.test_runs import FakeCatalog, FakeDeployments, FakeSubmitter, deployed
 
 MISSION = make_mission()
@@ -1035,3 +1036,59 @@ async def test_a_resume_dispatched_after_a_newer_resume_took_the_run_leaves_it_r
     assert found.status == "running"
     b.cancel()
     await asyncio.gather(b, return_exceptions=True)
+
+
+class WatchedLock:
+    """`_handover` 대역 — 다른 스레드가 쥔 동안 잡으려 하면 ``contended`` 가 선다."""
+
+    def __init__(self) -> None:
+        self.inner, self.contended = threading.Lock(), threading.Event()
+
+    def __enter__(self) -> None:
+        if not self.inner.acquire(blocking=False):
+            self.contended.set()
+            self.inner.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.inner.release()
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_a_late_pin_does_not_revive_a_run_a_newer_resume_finished(make_store):
+    """A 가 가져온 뒤 배포를 채우는 사이 (읽기와 쓰기 사이) 임대가 지나 같은 프로세스의 B 가 다시
+    가져가 끝낸다 — A 가 읽어 둔 running 기록을 그대로 쓰면 끝난 run 이 되살아난다 (#996 리뷰)."""
+    store = make_store()
+    store.upsert(_mission("failed"))  # 배포가 빈 옛 기록 — 재개가 가져온 뒤 배포를 채운다
+    runs, submitter = _service(store, owner="A")
+    clock = submitter.manager.lease.clock
+    lock = runs._handover = WatchedLock()  # type: ignore[assignment]  # noqa: SLF001
+    entered, held, finished = threading.Event(), threading.Event(), threading.Event()
+    real_upsert, real_reopen = store.upsert, store.reopen
+
+    def upsert(record: RunRecord) -> bool:
+        if record.deployment_id and not entered.is_set():  # A 의 배포 채우기 — 읽은 뒤 · 쓰기 전
+            entered.set()
+            held.wait(10)
+        return real_upsert(record)
+
+    def reopen(*args: Any, **kwargs: Any) -> bool:
+        took = real_reopen(*args, **kwargs)
+        if took and entered.is_set():  # B 가 가져가 끝까지 돈다 (구동은 대역이 줄인다)
+            assert real_upsert(RunRecord(**{**store.get("m-1").__dict__, "status": "completed"}))
+            finished.set()
+        return took
+
+    store.upsert, store.reopen = upsert, reopen  # type: ignore[method-assign]
+    a = asyncio.ensure_future(runs.resume("m-1"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        clock.now = T0 + DEFAULT_RUN_LEASE_S + 1
+        b = asyncio.ensure_future(runs.resume("m-1"))
+        # B 가 가져가 끝냈거나 (A 가 락 밖에서 쓴다) A 의 쓰기를 기다린다 (락 안에서 쓴다)
+        await until(lambda: finished.is_set() or lock.contended.is_set())
+    finally:
+        held.set()
+    await asyncio.gather(a, b)
+    await asyncio.gather(*runs.drivers.values())
+
+    assert store.get("m-1").status == "completed"
