@@ -699,6 +699,10 @@ _HOLDS_DECLARATIONS = (DeploymentStatus.STARTING, DeploymentStatus.READY, Deploy
 """컨테이너가 (아직/여전히) 선언을 쓰고 있을 수 있는 상태 — authoring 이 손대면 안 된다."""
 
 
+# 재부착 선예약 (#1050) — 배포마다 (잡은 레플리카, 사이드카 이름 → 넣은 예약 값)
+_Prereserved = tuple[list[tuple[str, int]], dict[str, object]]
+
+
 def _agents_declared(record: DeploymentRecord) -> frozenset[str]:
     return frozenset(record.declared) | frozenset(a.name for a in record.agents)
 
@@ -1460,121 +1464,221 @@ class DeploymentManager:
         사라진 컨테이너는 `lost` 로 표시한다 — 조용히 지우면 운영자가 모른다.
         """
         touched: list[DeploymentRecord] = []
-        for record in await asyncio.to_thread(self.store.list):
-            if record.status in (DeploymentStatus.READY, DeploymentStatus.LOST):
-                named = await self._adopt_names(record)
-                # 붙기 전에 쥔다 — lost 로 두는 어떤 경로든 컨테이너는 남아 포트를 쥔다 (#671)
-                conflict = await self._reserve_ports(record)
-                if conflict is not None and record.status == DeploymentStatus.READY:
-                    if await self._reattach_lost(
-                        record, f"a2a port already held: {conflict}", touched
-                    ):
-                        self._revoke_orphaned_identities(record)
-                    continue
-                if not named and record.status == DeploymentStatus.READY:
-                    # 뒤의 단계가 해시 이름을 표에 먼저 적으면 옛 이름을 다시는 넘겨받지 못한다 —
-                    # 여기서 닫고 다음 재부착 · 해체가 다시 넘겨받는다
-                    if await self._reattach_lost(
-                        record, "former container names not adopted", touched
-                    ):
-                        self._revoke_orphaned_identities(record)
-                    continue
-            if record.status == DeploymentStatus.STARTING:
-                # 기동 도중 죽은 배포다 — 붙일 기록(신원 포함)이 없으니 발급된 신원만 남는다
-                self._revoke_orphaned_identities(record)
-            if record.status == DeploymentStatus.STARTING or (
-                record.status == DeploymentStatus.LOST and not record.agents
-            ):
-                # 기록에 레플리카가 없다 — 남은 컨테이너는 이름 · 라벨로만 찾는다 (#676)
-                await self._keep_leftovers(record)
-            if record.status != DeploymentStatus.READY:
-                continue
-            try:
-                restart_args = self._restart_args_of(
-                    record, stewards=await self._running_stewards()
-                )
-            except AaestroError as err:
-                # 선언이나 secrets 가 사라졌으면 다시 세울 수 없다 — 붙지 않고
-                # 운영자에게 보인다. 조용히 붙이면 첫 재시작에서 넘어진다
-                if await self._reattach_lost(
-                    record, f"cannot rebuild from declarations: {err.message}", touched
-                ):
-                    # 격리를 대조하지 못한 컨테이너도 신원으로 메모리·peer·모델에 닿지 못하게 한다
-                    self._revoke_orphaned_identities(record)
-                continue
-            if not await self._isolated(record, restart_args, touched):
-                continue
-            if not await _settle(self._unchanged, record):
-                # 기다리는 사이 해체 · 되감기가 기록을 바꿨다 — 사이드카를 다시 세우지 않는다 (#995)
-                await self._undo_reattach(record, adopted=(), sidecars=False)
-                continue
-            # 기록된 이름만 — 배포 뒤 그래프에 더해진 에이전트는 이 배포가 띄우지 않았고 해체도
-            # 치우지 않는다. 그 사이드카를 세우거나 예약하면 영영 남는다 (#1041 리뷰)
-            declared = _agents_declared(record)
-            unready = await self._resume_sidecars(
-                {name: args for name, args in restart_args.items() if name in declared}
-            )
-            if unready:
-                await self._reattach_lost(
-                    record,
-                    f"mcp sidecars not restored: {', '.join(unready)}",
-                    touched,
-                    sidecars=True,
-                )
-                continue
-            missing = []
-            adopted: list[DeployedAgent] = []
-            for agent in record.agents:
-                # 이름으로 찾는다 — launcher 의 재시작이 컨테이너를 갈아 끼우면
-                # id 와 control 포트가 바뀌지만 이름은 같은 자리를 가리킨다
+        records = await asyncio.to_thread(self.store.list)
+        # 넘겨받기 전에 살아 있는 배포의 선언 몫을 먼저 센다 — 재부착이 한 배포를 기다리는
+        # 동안 들어온 기동이 아직 넘겨받지 않은 몫을 빼고 세지 않게 (#1050)
+        readable = await asyncio.to_thread(self._prereservable, records)
+        held: dict[str, _Prereserved] = {}
+        try:
+            self._prereserve(readable, held)
+            for record in records:
                 try:
-                    live = await self._live(record, agent)
-                except Exception as err:  # noqa: BLE001 — 조회 실패는 이 배포만 lost 로; 뒤의 배포는 계속 붙는다
-                    self._bind_log(record).warning(
-                        "container lookup failed during reattach",
-                        agent=agent.name,
-                        error=type(err).__name__,
-                    )
-                    missing.append(f"{agent.name} (lookup {type(err).__name__})")
-                    continue
-                if live is None or not await self.launcher.adopt(
-                    agent.name,
-                    deployment=record.deployment_id,
-                    replica=agent.replica,
-                    container_id=live[0],
-                    image=agent.image,
-                    control_host=live[1],
-                    control_port=live[2],
-                    token=agent.token,
-                    a2a_port=agent.a2a_port,
-                    restart_args=restart_args[agent.name],
-                ):
-                    missing.append(agent.name)
-                else:
-                    adopted.append(agent)
-            if missing:
-                # 이미 붙인 레플리카도 놓는다 — 신원 없는 컨테이너가 감시 · 라우팅에 남지 않게
-                for agent in adopted:
-                    await self.launcher.release(
-                        agent.name, deployment=record.deployment_id, replica=agent.replica
-                    )
-                if await self._reattach_lost(
-                    record,
-                    f"containers missing: {', '.join(missing)}",
-                    touched,
-                    adopted=adopted,
-                    sidecars=True,
-                ):
-                    # 붙지 못한 배포의 신원이 남지 않게 — 경화 불일치 lost 와 같다
-                    self._revoke_orphaned_identities(record)
-            elif not await _settle(self._unchanged, record):
-                # 붙이는 사이 해체 · 되감기가 끝났다 — 붙인 것을 되돌리고 그 결과를 둔다 (#995)
-                await self._undo_reattach(record, adopted=adopted, sidecars=True)
-            else:
-                touched.append(await self._refresh(record))
+                    await self._reattach_record(record, touched, held)
+                finally:
+                    prereserved = held.pop(record.deployment_id, None)
+                    self._release_prereserved(record.deployment_id, prereserved)
+        finally:
+            for deployment_id, prereserved in held.items():
+                self._release_prereserved(deployment_id, prereserved)
         # 되돌리기에 쓰이지 않은 기록은 재부착이 끝나면 쓸모가 없다
         self._reattach_reserved.clear()
         return touched
+
+    async def _reattach_record(
+        self,
+        record: DeploymentRecord,
+        touched: list[DeploymentRecord],
+        held: Mapping[str, _Prereserved],
+    ) -> None:
+        """한 배포를 재부착한다 — 붙이거나, lost 로 두거나, 이 재부착이 만든 것을 되돌린다."""
+        if record.status in (DeploymentStatus.READY, DeploymentStatus.LOST):
+            named = await self._adopt_names(record)
+            # 붙기 전에 쥔다 — lost 로 두는 어떤 경로든 컨테이너는 남아 포트를 쥔다 (#671)
+            conflict = await self._reserve_ports(record)
+            if conflict is not None and record.status == DeploymentStatus.READY:
+                if await self._reattach_lost(record, f"a2a port already held: {conflict}", touched):
+                    self._revoke_orphaned_identities(record)
+                return
+            if not named and record.status == DeploymentStatus.READY:
+                # 뒤의 단계가 해시 이름을 표에 먼저 적으면 옛 이름을 다시는 넘겨받지 못한다 —
+                # 여기서 닫고 다음 재부착 · 해체가 다시 넘겨받는다
+                if await self._reattach_lost(record, "former container names not adopted", touched):
+                    self._revoke_orphaned_identities(record)
+                return
+        if record.status == DeploymentStatus.STARTING:
+            # 기동 도중 죽은 배포다 — 붙일 기록(신원 포함)이 없으니 발급된 신원만 남는다
+            self._revoke_orphaned_identities(record)
+        if record.status == DeploymentStatus.STARTING or (
+            record.status == DeploymentStatus.LOST and not record.agents
+        ):
+            # 기록에 레플리카가 없다 — 남은 컨테이너는 이름 · 라벨로만 찾는다 (#676)
+            await self._keep_leftovers(record)
+        if record.status != DeploymentStatus.READY:
+            return
+        try:
+            restart_args = self._restart_args_of(record, stewards=await self._running_stewards())
+        except AaestroError as err:
+            # 선언이나 secrets 가 사라졌으면 다시 세울 수 없다 — 붙지 않고
+            # 운영자에게 보인다. 조용히 붙이면 첫 재시작에서 넘어진다
+            if await self._reattach_lost(
+                record, f"cannot rebuild from declarations: {err.message}", touched
+            ):
+                # 격리를 대조하지 못한 컨테이너도 신원으로 메모리·peer·모델에 닿지 못하게 한다
+                self._revoke_orphaned_identities(record)
+            return
+        if not await self._isolated(record, restart_args, touched):
+            return
+        if not await _settle(self._unchanged, record):
+            # 기다리는 사이 해체 · 되감기가 기록을 바꿨다 — 사이드카를 다시 세우지 않는다 (#995)
+            await self._undo_reattach(record, adopted=(), sidecars=False)
+            return
+        # 기록된 이름만 — 배포 뒤 그래프에 더해진 에이전트는 이 배포가 띄우지 않았고 해체도
+        # 치우지 않는다. 그 사이드카를 세우거나 예약하면 영영 남는다 (#1041 리뷰)
+        declared = _agents_declared(record)
+        if record.deployment_id in held:
+            # 이제 사이드카 예약은 `_resume_sidecars` 의 것이다 — lost 면 해체까지 남는다 (#1041)
+            held[record.deployment_id][1].clear()
+        unready = await self._resume_sidecars(
+            {name: args for name, args in restart_args.items() if name in declared}
+        )
+        if unready:
+            await self._reattach_lost(
+                record,
+                f"mcp sidecars not restored: {', '.join(unready)}",
+                touched,
+                sidecars=True,
+            )
+            return
+        missing = []
+        adopted: list[DeployedAgent] = []
+        for agent in record.agents:
+            # 이름으로 찾는다 — launcher 의 재시작이 컨테이너를 갈아 끼우면
+            # id 와 control 포트가 바뀌지만 이름은 같은 자리를 가리킨다
+            try:
+                live = await self._live(record, agent)
+            except Exception as err:  # noqa: BLE001 — 조회 실패는 이 배포만 lost 로; 뒤의 배포는 계속 붙는다
+                self._bind_log(record).warning(
+                    "container lookup failed during reattach",
+                    agent=agent.name,
+                    error=type(err).__name__,
+                )
+                missing.append(f"{agent.name} (lookup {type(err).__name__})")
+                continue
+            if live is None or not await self.launcher.adopt(
+                agent.name,
+                deployment=record.deployment_id,
+                replica=agent.replica,
+                container_id=live[0],
+                image=agent.image,
+                control_host=live[1],
+                control_port=live[2],
+                token=agent.token,
+                a2a_port=agent.a2a_port,
+                restart_args=restart_args[agent.name],
+            ):
+                missing.append(agent.name)
+            else:
+                adopted.append(agent)
+        if missing:
+            # 이미 붙인 레플리카도 놓는다 — 신원 없는 컨테이너가 감시 · 라우팅에 남지 않게
+            for agent in adopted:
+                await self.launcher.release(
+                    agent.name, deployment=record.deployment_id, replica=agent.replica
+                )
+            if await self._reattach_lost(
+                record,
+                f"containers missing: {', '.join(missing)}",
+                touched,
+                adopted=adopted,
+                sidecars=True,
+            ):
+                # 붙지 못한 배포의 신원이 남지 않게 — 경화 불일치 lost 와 같다
+                self._revoke_orphaned_identities(record)
+        elif not await _settle(self._unchanged, record):
+            # 붙이는 사이 해체 · 되감기가 끝났다 — 붙인 것을 되돌리고 그 결과를 둔다 (#995)
+            await self._undo_reattach(record, adopted=adopted, sidecars=True)
+        else:
+            touched.append(await self._refresh(record))
+
+    def _prereservable(
+        self, records: Sequence[DeploymentRecord]
+    ) -> list[tuple[DeploymentRecord, dict[str, AgentManifest]]]:
+        """선예약할 READY 배포와 읽히는 선언 — 파일을 읽으므로 루프 밖 (`to_thread`) 에서 돈다.
+
+        읽지 못한 그래프 · 매니페스트는 그 몫만 빠지고 WARN 을 남긴다 — 세지 못한 몫이 있다.
+        """
+        readable: list[tuple[DeploymentRecord, dict[str, AgentManifest]]] = []
+        for record in records:
+            if record.status != DeploymentStatus.READY:
+                continue
+            bound = self._bind_log(record)
+            try:
+                topology = self.catalog.graph(record.graph)
+            except AaestroError as err:
+                bound.warning("deployment not prereserved, graph unreadable", error_code=err.code)
+                continue
+            manifests: dict[str, AgentManifest] = {}
+            for node in topology.spec.nodes:
+                name = None if node.agent is None else agent_name(node.agent)
+                if name is None or name in manifests:
+                    continue
+                try:
+                    manifests[name] = self.catalog.agent(name)
+                except AaestroError as err:
+                    bound.warning(
+                        "agent not prereserved, manifest unreadable",
+                        agent=name,
+                        error_code=err.code,
+                    )
+            readable.append((record, manifests))
+        return readable
+
+    def _prereserve(
+        self,
+        readable: Sequence[tuple[DeploymentRecord, Mapping[str, AgentManifest]]],
+        held: dict[str, _Prereserved],
+    ) -> None:
+        """READY 배포마다 레플리카 · 사이드카의 선언 몫을 거절 없이 먼저 잡는다 (#1050).
+
+        대상은 재부착이 다시 붙이는 것과 같다 — 기록의 레플리카, 기록된 에이전트의 사이드카.
+        잡는 즉시 ``held`` 에 적는다 — 도중의 예외에도 호출자가 잡은 것을 놓는다. 이미 있던
+        예약은 잡지 않는다 — 그 예약의 주인이 따로 있다. await 없이 돈다.
+        """
+        launcher = self.launcher
+        for record, manifests in readable:
+            deployment_id = record.deployment_id
+            replicas: list[tuple[str, int]] = []
+            sidecars: dict[str, object] = {}
+            held[deployment_id] = (replicas, sidecars)
+            for agent in record.agents:
+                manifest = manifests.get(agent.name)
+                if manifest is not None and launcher.prereserve(
+                    manifest, deployment=deployment_id, replica=agent.replica
+                ):
+                    replicas.append((agent.name, agent.replica))
+            for name in _agents_declared(record) & manifests.keys():
+                key = (deployment_id, name)
+                if key in launcher.sidecars_reserved:
+                    continue
+                launcher.reserve_sidecars(manifests[name], deployment=deployment_id)
+                if key in launcher.sidecars_reserved:
+                    sidecars[name] = launcher.sidecars_reserved[key]
+
+    def _release_prereserved(self, deployment_id: str, prereserved: _Prereserved | None) -> None:
+        """`_prereserve` 가 잡은 것을 놓는다 — 넘겨받은 레플리카는 실제 몫이 이미 센다.
+
+        사이드카는 넣은 값이 그대로일 때만 놓는다 — 그 사이 해체가 남은 사이드카로 다시 잡았거나
+        넓혔으면 (`reserve_sidecars` 가 새 값을 쓴다) 그 예약은 해체의 것이다.
+        """
+        if prereserved is None:
+            return
+        replicas, sidecars = prereserved
+        for name, replica in replicas:
+            self.launcher.release_launch(name, deployment=deployment_id, replica=replica)
+        reserved = self.launcher.sidecars_reserved
+        for name, value in sidecars.items():
+            if reserved.get((deployment_id, name)) is value:
+                del reserved[(deployment_id, name)]
 
     async def _mine(self, container_id: str, deployment_id: str, *, agent: str) -> bool | None:
         """이 배포의 컨테이너인가 — 라벨이 없으면 다른 holder 가 없을 때만 True, 읽지 못하면 None.

@@ -2411,7 +2411,17 @@ takes the addresses from the registry's answer (see
   the replica swaps it for the share read back, and if the deployment ends up lost the share stays
   counted until a teardown removes the sidecar. Only agents in the deployment record get their
   sidecars restored and reserved — an agent added to the graph after the deploy is not run by that
-  deployment, and its teardown would not remove them (#1041).
+  deployment, and its teardown would not remove them (#1041). A reattach also reserves, when it
+  starts, the declared share of every replica and sidecar of the `ready` deployments it is about to
+  reattach whose declarations it can read, without refusing on the quota — a launch that arrives while the reattach waits on one
+  deployment counts the replicas not yet adopted and the deployments not yet reached. When a
+  deployment is done (reattached, lost, rolled back, or cut short by an error or a cancel) its
+  replica share is released (an adopted replica is counted by its actual share), and its sidecar
+  share either passes to the sidecar restore above, if that started, or is released. A reservation
+  it did not make (one already held, or one a teardown reserved again meanwhile) is left alone. An
+  unreadable graph or agent manifest is not counted — only that share is skipped, with a WARN
+  (`deployment not prereserved, graph unreadable` · `agent not prereserved, manifest unreadable`)
+  (#1050).
 - **Environment.** Only the server's `env_allowlist`, plus the owning agent's `HTTPS_PROXY` when the
   proxy is on, so the sidecar's outside calls are decided per destination under the agent's identity.
   Without the proxy a sidecar has no way out.
