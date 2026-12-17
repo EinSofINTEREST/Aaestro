@@ -61,6 +61,8 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     // run (#244)
     runs: () => call("GET", "/v1/runs"),
     run: (id) => call("GET", `/v1/runs/${encodeURIComponent(id)}`),
+    gate: (id) => call("GET", `/v1/runs/${encodeURIComponent(id)}/gate`),
+    decide: (id, body) => call("POST", `/v1/runs/${encodeURIComponent(id)}/decisions`, body),
     submit: (deploymentId, input, runId) =>
       call("POST", "/v1/runs", { deployment_id: deploymentId, input, run_id: runId || null }),
     drain: (id) => call("POST", `/v1/runs/${encodeURIComponent(id)}/drain`),
@@ -76,6 +78,21 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     steerRecord: (agent, deploymentId, steerId) =>
       call("GET", `/v1/agents/${encodeURIComponent(agent)}/steers/${encodeURIComponent(steerId)}?deployment=${encodeURIComponent(deploymentId)}`),
   };
+}
+
+export function decisionBody({ gateId, verdict, by, reason = "", patchText = "" }) {
+  const body = { gate_id: gateId, verdict, by };
+  if (reason.trim()) body.reason = reason.trim();
+  if (verdict === "edit") {
+    let patch;
+    try { patch = JSON.parse(patchText); }
+    catch { throw new Error("수정할 state_patch 는 JSON 객체여야 합니다."); }
+    if (patch === null || Array.isArray(patch) || typeof patch !== "object") {
+      throw new Error("수정할 state_patch 는 JSON 객체여야 합니다.");
+    }
+    body.state_patch = patch;
+  }
+  return body;
 }
 
 // TaskProgress.unsteerable → 화면 문구. 모르는 값은 그대로 보인다 (숨기지 않는다)

@@ -1,5 +1,5 @@
 // 페이지 글루 — DOM 만 다룬다. REST 는 client.js 가, 선언 문서의 모양도 client.js 가 안다.
-import { agentsOfGraph, ApiError, bumpPatch, createClient, formatPairs,
+import { agentsOfGraph, ApiError, bumpPatch, createClient, decisionBody, formatPairs,
   hiddenDeclarations, materialPathProblem, steerState, modelChangeNotices, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
   unbuiltAgents, UNLISTED_SUFFIX, UNSTEERABLE_REASONS, unsteerableReason, withSelected } from "./client.js";
 
@@ -695,6 +695,79 @@ async function loadRunTargets(items) {
 
 // --- run (#244) -----------------------------------------------------------------
 
+let selectedRunId = null;
+let selectedGate = null;
+let runViewSequence = 0;
+
+async function showRun(current, { keepGateError = false } = {}) {
+  const sequence = ++runViewSequence;
+  selectedRunId = current.run_id;
+  selectedGate = null;
+  $("#run-detail").textContent = JSON.stringify(current, null, 2);
+  $("#run-detail").className = "detail";
+  $("#gate").hidden = true;
+  if (!keepGateError) $("#gate-error").textContent = "";
+  if (current.status !== "waiting_human") return;
+  try {
+    const gate = await api.gate(current.run_id);
+    if (sequence !== runViewSequence) return;
+    selectedGate = gate;
+    $("#gate-summary").textContent = `노드: ${gate.node_id} · 종류: ${gate.kind === "before" ? "실행 전" : "실행 후"} · iteration: ${gate.iteration} · 요청: ${gate.requested_at}${gate.deadline ? ` · 마감: ${gate.deadline}` : ""}`;
+    const fields = Object.entries(gate.state || {});
+    $("#gate-state tbody").replaceChildren(...(fields.length ? fields.map(([name, value]) => el("tr", {}, [
+      el("td", { textContent: name }),
+      el("td", {}, [el("code", { className: "preview", textContent: value.preview }),
+        ...(value.truncated ? [el("span", { className: "truncated", textContent: " (잘림)" })] : [])]),
+      el("td", { textContent: String(value.tokens) }),
+    ])) : [el("tr", {}, [el("td", { colSpan: 3, textContent: "표시할 state 필드가 없습니다." })])]));
+    $("#gate").hidden = false;
+  } catch (err) {
+    if (sequence !== runViewSequence) return;
+    if (!(err instanceof ApiError && err.status === 404)) report(err);
+  }
+}
+
+async function refreshRun(runId, options) {
+  await showRun(await api.run(runId), options);
+}
+
+const gateButtons = ["#gate-approve", "#gate-edit", "#gate-reject"].map($);
+$("#gate-form").addEventListener("submit", (event) => event.preventDefault());
+async function submitGate(verdict) {
+  if (!selectedGate || !selectedRunId || !$("#gate-form").reportValidity()) return;
+  $("#gate-error").textContent = "";
+  let body;
+  try {
+    body = decisionBody({
+      gateId: selectedGate.gate_id, verdict, by: $("#gate-by").value,
+      reason: $("#gate-reason").value, patchText: $("#gate-patch").value,
+    });
+  } catch (err) { $("#gate-error").textContent = err.message; return; }
+  const runId = selectedRunId;
+  gateButtons.forEach((button) => { button.disabled = true; });
+  try {
+    await api.decide(runId, body);
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 409) {
+      try { await refreshRun(runId, { keepGateError: true }); }
+      catch (refreshError) { report(refreshError); }
+    }
+    $("#gate-error").textContent = err.message;
+    if ($("#gate").hidden) status(err.message, true);
+    return;
+  } finally {
+    gateButtons.forEach((button) => { button.disabled = false; });
+  }
+  $("#gate").hidden = true;
+  selectedGate = null;
+  status(`결정 접수: ${runId} (${verdict})`);
+  try { await refreshRun(runId); await loadRuns(); }
+  catch (err) { report(err); }
+}
+$("#gate-approve").addEventListener("click", () => submitGate("approve"));
+$("#gate-edit").addEventListener("click", () => submitGate("edit"));
+$("#gate-reject").addEventListener("click", () => submitGate("reject"));
+
 async function loadRuns() {
   const items = await api.runs();
   $("#runs tbody").replaceChildren(...items.map((r) => el("tr", {}, [
@@ -704,7 +777,7 @@ async function loadRuns() {
     el("td", { textContent: r.status, className: `status-${r.status}` }),
     el("td", { textContent: String(r.iteration) }),
     el("td", {}, [
-      el("button", { textContent: "보기", onclick: async () => { try { const full = await api.run(r.run_id); $("#run-detail").textContent = JSON.stringify(full, null, 2); $("#run-detail").className = "detail"; } catch (err) { report(err); } } }),
+      el("button", { textContent: "보기", onclick: async () => { try { await refreshRun(r.run_id); } catch (err) { report(err); } } }),
       ...(r.mode === "service" && r.status === "running" ? [el("button", { textContent: "drain", onclick: async () => { try { await api.drain(r.run_id); status(`drain 요청: ${r.run_id}`); await loadRuns(); } catch (err) { report(err); } } })] : []),
       ...(r.status === "halted" || r.status === "failed" ? [el("button", { textContent: "재개", onclick: async () => { try { await api.resume(r.run_id); status(`재개: ${r.run_id}`); await loadRuns(); } catch (err) { report(err); } } })] : []),
     ]),
@@ -727,7 +800,7 @@ function watch(runId) {
       const current = await api.run(runId);
       await loadRuns();
       if (current.status === "running") setTimeout(tick, 2000);
-      else { $("#run-detail").textContent = JSON.stringify(current, null, 2); $("#run-detail").className = "detail"; status(`${runId}: ${current.status}`); }
+      else { await showRun(current); status(`${runId}: ${current.status}`); }
     } catch (err) { report(err); }
   };
   setTimeout(tick, 1000);

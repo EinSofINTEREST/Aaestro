@@ -35,5 +35,20 @@ button.danger { color: #b00020; }
 td textarea { width: 100%; box-sizing: border-box; min-height: 5rem; font-family: ui-monospace, monospace; }
 .status-building { color: #b26a00; font-weight: 600; }
 .status-built { color: #0a7d32; font-weight: 600; }
+.status-waiting_human { color: #a75a00; font-weight: 700; }
+#gate { background: #fff; border: 1px solid #d9dee3; border-left: 4px solid #a75a00; padding: .8rem 1rem; margin: 1rem 0; }
+#gate h2 { margin-top: 0; }
+#gate-summary { line-height: 1.5; overflow-wrap: anywhere; }
+#gate-state { table-layout: fixed; }
+#gate-state th:first-child { width: 22%; }
+#gate-state th:last-child { width: 7rem; }
+#gate-state td { vertical-align: top; }
+#gate-state .preview { white-space: pre-wrap; overflow-wrap: anywhere; }
+#gate-state .truncated { color: #a75a00; font-weight: 600; }
+#gate-form { margin-top: 1rem; }
+#gate .hint { color: #52606d; }
+#gate-patch { display: block; width: 100%; box-sizing: border-box; padding: .4rem; font: inherit; resize: vertical; }
+#gate-error { color: #b00020; font-weight: 600; }
+#gate-error:empty { display: none; }
 .rule-active { color: #0a7d32; font-weight: 600; }
 .rule-lifted, .rule-expired { color: #7b8794; }
