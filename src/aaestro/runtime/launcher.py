@@ -24,7 +24,12 @@ from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
 from aaestro.resilience import cancel_and_wait
 from aaestro.runtime.control import ControlClient
-from aaestro.runtime.docker.engine import DEFAULT_DRAIN_TIMEOUT_S, ContainerHandle, limits_of
+from aaestro.runtime.docker.engine import (
+    AGENT_LABEL,
+    DEFAULT_DRAIN_TIMEOUT_S,
+    ContainerHandle,
+    limits_of,
+)
 from aaestro.runtime.docker.errors import previous_not_removed
 from aaestro.runtime.health import DEFAULT_STARTUP_GRACE_S
 from aaestro.runtime.lifecycle import AgentLifecycle, AgentState
@@ -36,6 +41,7 @@ from aaestro.runtime.quota import (
     check_host_totals,
     sidecar_demand,
 )
+from aaestro.runtime.sidecars import ROLE_LABEL, SIDECAR_ROLE
 from aaestro.runtime.spec import (
     ARTIFACT_QUOTA_ENV,
     DEPLOYMENT_LABEL,
@@ -201,16 +207,16 @@ class AgentLauncher:
     사이드카는 레플리카가 아니라 (배포, 에이전트) 에 붙고 레플리카 교체 (`_replace`) 로 다시 서지
     않는다 — 그래서 레플리카 수명과 떼어 두고, 그 (배포, 에이전트) 의 레플리카가 모두 정지로
     사라질 때 `sidecars_reserved` 로 옮긴다."""
-    sidecars_reserved: dict[tuple[str, str], tuple[ResourceTotals, str]] = field(
+    sidecars_reserved: dict[tuple[str, str], tuple[ResourceTotals, str | None]] = field(
         default_factory=dict
     )
     """레플리카가 없는데 사이드카가 남았을 수 있는 (배포, 에이전트) 의 (사이드카 몫, 그룹).
 
     몫은 max(재부착 때 읽은 실제 한도, 선언 몫) 이다. 레플리카가 모두 정지하면 잡고 (`_forget`),
     배포가 사이드카 제거를 확인하면 놓는다 (`release_sidecars`) — 해체가 사이드카를 치우는 동안과
-    제거에 실패해 LOST 로 남은 뒤에도 `admit` 이 센다 (#476 리뷰).
-    shortcut: 프로세스 메모리다 — control plane 재시작 뒤에는 LOST 배포에 남은 사이드카를 세지
-    않는다. 재부착이 레플리카 없는 배포의 사이드카를 읽게 되면 거기서 다시 잡는다."""
+    제거에 실패해 LOST 로 남은 뒤에도 `admit` 이 센다 (#476 리뷰). 프로세스 메모리라 control
+    plane 재시작 뒤에는 재부착이 LOST 배포에 남은 사이드카를 다시 세어 잡는다
+    (`restore_sidecars`, #910). 그룹이 None 이면 선언을 읽지 못해 호스트 합계에만 든다."""
     _admitted: dict[tuple[str, str, int], AgentManifest] = field(default_factory=dict, init=False)
     """quota 를 통과했지만 아직 `launched` 에 오르지 않은 기동 — 동시 기동이 서로를 세게 한다."""
     _reserved: dict[tuple[str, str, int], AgentManifest] = field(default_factory=dict, init=False)
@@ -1684,6 +1690,71 @@ class AgentLauncher:
         if (deployment, agent) in self._forget_deferred:
             # 기동이 끝나며 돌 미룬 정리가 이미 지운 사이드카를 다시 예약하지 않게
             self._sidecars_gone.add((deployment, agent))
+
+    async def restore_sidecars(
+        self, deployment: str, agent: str, manifest: AgentManifest | None
+    ) -> None:
+        """재시작 뒤 LOST 배포에 남은 사이드카를 다시 예약한다 (#910) — quota 로 거절하지 않는다.
+
+        해체 (`McpSidecars.stop`) 와 같이 에이전트 · 역할 라벨로 찾고, 배포 라벨이 이 배포인 것만
+        센다. 몫은 실제 한도의 합과 선언 (``manifest``) 중 성분별로 큰 쪽이다 — 한도를 읽지 못한
+        사이드카는 선언 몫으로만 들고, 선언도 없으면 세지 못한다. 이미 예약 · 넘겨받은 몫이 있으면
+        건드리지 않는다. 남은 사이드카가 없으면 잡지 않는다. 재부착이 요청을 받기 전에 끝나므로 같은
+        프로세스의 해체와 겹치지 않는다는 전제다.
+        shortcut: 배포 라벨이 없는 옛 사이드카 (#476 이전) 와 라벨 · 목록을 읽지 못한 사이드카는
+        세지 않는다 (WARN), 그런 배포가 남는 동안만의 과소 계산이다.
+        """
+        key = (deployment, agent)
+        if key in self.sidecars_reserved or key in self.sidecars_held:
+            return
+        client = self.engine.client
+        try:
+            labeled = await asyncio.to_thread(
+                client.labeled, {AGENT_LABEL: agent, ROLE_LABEL: SIDECAR_ROLE}
+            )
+        except Exception as err:  # noqa: BLE001 — 재부착은 계속한다; 세지 못한 것은 로그로 드러낸다
+            log.warning(
+                "left mcp sidecars could not be listed; not counted",
+                deployment_id=deployment,
+                agent=agent,
+                error=type(err).__name__,
+            )
+            return
+        total = ResourceTotals()
+        found = unlabeled = unlimited = False
+        for container_id in labeled:
+            try:
+                labels = await asyncio.to_thread(client.labels_of, container_id)
+            except Exception:  # noqa: BLE001 — 이 컨테이너만 세지 못한다; 아래 WARN 으로 드러낸다
+                unlabeled = True
+                continue
+            if labels.get(DEPLOYMENT_LABEL) != deployment:
+                continue
+            found = True
+            held = await self._held_by(container_id, agent, "unknown", deployment, report=False)
+            if held is None:
+                unlimited = True
+                continue
+            total = total.plus(ResourceTotals(cpu_cores=held[0], memory_bytes=held[1]))
+        if unlabeled:
+            log.warning(
+                "left mcp sidecar labels unreadable; not counted",
+                deployment_id=deployment,
+                agent=agent,
+            )
+        if unlimited:
+            log.warning(
+                "left mcp sidecar limits unreadable",
+                deployment_id=deployment,
+                agent=agent,
+                counted_by="declaration" if manifest is not None else "nothing",
+            )
+        if not found:
+            return
+        if manifest is not None:
+            self.reserve_sidecars(manifest, deployment=deployment, held=total)
+        elif total.cpu_cores or total.memory_bytes:
+            self.sidecars_reserved[key] = (total, None)
 
     async def _drain(self, launched: LaunchedAgent) -> None:
         """02 Lifecycle 4 — 진행 중 태스크가 끝나길 기다린 뒤에 정지한다.
