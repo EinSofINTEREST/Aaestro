@@ -212,10 +212,13 @@ authenticated identity) and an optional `reason` (up to 1000 characters) are sen
 decision. A value that is not a JSON object is refused before anything is sent.
 
 Once the decision is accepted the panel closes and the run detail and the table show the new
-state; after approve or edit the run keeps going. A failure shows as a line under the panel:
-`VAL_002` (400) for bad input, `GRAPH_006` (409) when the gate was already decided, is a
-different gate, or the run is no longer waiting — on a 409 the screen re-reads the run and
-the gate. A waiting run has no **재개** button: only a decision continues it. See
+state; after approve or edit the run keeps going. A failure shows as a line under the panel
+while it stays open: `VAL_002` (400) for bad input, `GRAPH_006` (409) when the gate was
+already decided, is a different gate, or the run is no longer waiting — on a 409 the screen
+re-reads the run and the gate. If the re-read shows the run is no longer waiting, the panel
+closes and the message moves to the status line at the top of the screen. If the gate closed
+before the panel opened (it expired, or another operator decided it), there is no panel: the
+status line says the gate is no longer open and the run is re-read. A waiting run has no **재개** button: only a decision continues it. See
 [`GET /v1/runs/{run_id}/gate`](api.md#get-v1runsrun_idgate) and
 [`POST /v1/runs/{run_id}/decisions`](api.md#post-v1runsrun_iddecisions) for the contract.
 
