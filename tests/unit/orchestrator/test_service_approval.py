@@ -221,7 +221,7 @@ async def test_drain_while_waiting_closes_the_gate_and_stops_the_run(tmp_path):
     assert record.status == "stopped" and record.gate is None
     assert [e.decision.verdict for e in runs.store.decisions(run_id)] == ["drained"]
     assert runtime.calls == ["watcher"]
-    assert runs.submitter.manager.runs[run_id].status is RunStatus.WAITING_HUMAN
+    assert runs.submitter.manager.runs[run_id].status is RunStatus.STOPPED  # #1052
 
 
 async def test_the_gate_preview_and_edit_read_the_waiting_iteration(tmp_path):
