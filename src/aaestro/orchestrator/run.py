@@ -228,6 +228,7 @@ async def hold_lease(
                 run_id=handle.run_id,
                 iteration=handle.iteration,
                 exception_type=type(err).__name__,
+                exc_info=err,
             )
             lost = True
         if lost:
