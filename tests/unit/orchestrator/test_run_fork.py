@@ -441,7 +441,9 @@ async def test_a_running_source_can_be_forked_and_keeps_its_owner_and_lease():
     assert before.status == "running"
 
     await runs.fork("src", checkpoint, {}, new_run_id="fork-1")
-    await asyncio.gather(runs.drivers["fork-1"])
+    # fork 는 기록을 스레드에서 다시 읽고 돌아온다 (#996) — 그 사이 끝났으면 이미 빠졌다
+    if (forked := runs.drivers.get("fork-1")) is not None:
+        await forked
 
     after = runs.store.get("src")
     assert (after.status, after.owner, after.lease_until) == (

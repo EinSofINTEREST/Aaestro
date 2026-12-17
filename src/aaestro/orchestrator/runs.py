@@ -278,6 +278,7 @@ class RunService:
             # 남기기 전이라도 **여기서** 먼저 쓴다 (read-your-writes). 기록이 이미 있으면
             # (끝난 run 포함) checkpoint thread 가 겹친다 — 없을 때만 만드는 한 연산이라
             # 다른 프로세스의 같은 id 제출과 경합해도 하나만 이긴다 (#711)
+            attempt = self._attempts.get(run_id, 0)
             # 쓰기와 구동 사이에서 끊기면 구동기 없는 running 이 남는다 — 취소는 띄운 뒤에 올린다
             until, canceled = await outlast_thread(
                 self._announce,
@@ -292,6 +293,7 @@ class RunService:
                 lambda: self.submitter.submit(
                     topology, initial_state, run_id=run_id, announced=True, lease_until=until
                 ),
+                attempt,
             )
             if canceled:
                 raise asyncio.CancelledError
@@ -331,19 +333,21 @@ class RunService:
             lease = self.submitter.manager.lease
             until = lease.until()
 
-            def reopened() -> bool:
+            def reopened() -> int | None:
+                """가져왔으면 이 시도의 재개 횟수 — 띄울 때 다시 읽으면 그 사이 가져간 나중 시도의
+                것일 수 있다."""
                 with self._handover:
                     if not self.store.reopen(run_id, lease.owner, until, now=lease.clock()):
-                        return False
-                    self._attempts[run_id] = self._attempts.get(run_id, 0) + 1
+                        return None
+                    attempt = self._attempts[run_id] = self._attempts.get(run_id, 0) + 1
                 if not record.deployment_id:
                     # 옛 기록 — 이제 소유자라 빈 배포를 채울 수 있다 (저장소는 빈 값만 채운다)
                     self._pin(run_id, topology, {}, deployment_id)
-                return True
+                return attempt
 
             # 가져온 뒤 구동 전에 끊기면 구동기 없는 running 이 남는다 — 취소는 띄운 뒤에 올린다
             took, canceled = await outlast_thread(reopened)
-            if not took:
+            if took is None:
                 if canceled:
                     raise asyncio.CancelledError
                 raise AaestroError(
@@ -353,7 +357,9 @@ class RunService:
                     details={"run_id": run_id, "graph": record.graph},
                 )
             self.results.pop(run_id, None)
-            self._drive(run_id, lambda: self.submitter.resume(topology, run_id, lease_until=until))
+            self._drive(
+                run_id, lambda: self.submitter.resume(topology, run_id, lease_until=until), took
+            )
             if canceled:
                 raise asyncio.CancelledError
             resumed_record = await asyncio.to_thread(self._record, run_id, topology)
@@ -418,24 +424,28 @@ class RunService:
         # 예외 · 드라이버 실패 · 시작 전 취소) 놓는다 (넘어간 뒤의 release 는 무시)
         reservation = self.submitter.manager.reserve(topology) if resumed else None
 
-        def recorded() -> bool:
-            if not self.store.decide(
-                run_id, gate_id, decision, owner=lease.owner, lease_until=until
-            ):
-                return False
-            if reservation is not None and not record.deployment_id:
-                self._pin(run_id, topology, {}, deployment_id)
-            return True
+        def recorded() -> int | None:
+            """이겼으면 이 시도의 재개 횟수 (`reopened` 와 같다)."""
+            with self._handover:
+                if not self.store.decide(
+                    run_id, gate_id, decision, owner=lease.owner, lease_until=until
+                ):
+                    return None
+                return self._attempts.get(run_id, 0)
 
         try:
             # 결정이 기록된 뒤 이어가기 전에 끊기면 게이트는 닫히고 구동은 뜨지 않는다 — 취소는
             # 이어가기를 띄운 뒤에 올린다
-            won, canceled = await outlast_thread(recorded)
-            if not won:
+            attempt, canceled = await outlast_thread(recorded)
+            if attempt is None:
                 if canceled:
                     raise asyncio.CancelledError
                 raise _not_waiting(record)
+            # 기록된 결정은 되돌릴 수 없다 — 배포 채우기가 실패해도 감사 로그 · 메트릭은 먼저 남긴다
             self._decided(record, node_id, gate_id, decision)
+            if reservation is not None and not record.deployment_id:
+                _, late = await outlast_thread(self._pin, run_id, topology, {}, deployment_id)
+                canceled = canceled or late
             if reservation is not None:
                 self.results.pop(run_id, None)
                 answer = {"verdict": verdict, "patch": patch}
@@ -458,6 +468,7 @@ class RunService:
                             command=Command(resume=answer),
                             reservation=reservation,
                         ),
+                        attempt,
                     )
                     self.drivers[run_id].add_done_callback(lambda _: reservation.release())
         except BaseException:
@@ -720,12 +731,14 @@ class RunService:
             if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
                 # 두 번째 취소가 와도 기록을 닫을 때까지 기다린다 — 올리는 것은 원래 예외다
                 await outlast_thread(self._fail, forked, attempt)
-                self.results.pop(forked, None)  # 루프의 상태라 스레드 밖에서 지운다
+                if self._attempts.get(forked, 0) == attempt:  # 나중 시도의 결과는 그 시도의 것이다
+                    self.results.pop(forked, None)  # 루프의 상태라 스레드 밖에서 지운다
             raise
         if point.iteration is None:
             self._drive(
                 forked,
                 lambda: self.submitter.fork(topology, point, run_id=forked, lease_until=until),
+                attempt,
             )
         forked_record = await asyncio.to_thread(self._record, forked, topology)
         # patch 값은 싣지 않는다 — 키 수만
@@ -1073,14 +1086,21 @@ class RunService:
                 error_code=ErrorCode.GRAPH_006,
             )
 
-    def _drive(self, run_id: str, driver: Callable[[], Awaitable[RunResult]]) -> None:
+    def _drive(
+        self,
+        run_id: str,
+        driver: Callable[[], Awaitable[RunResult]],
+        attempt: int | None = None,
+    ) -> None:
         """mission 드라이버를 이 서비스 소유의 태스크로 띄운다 — 결과는 끝나는 순간 기록된다.
 
         done-callback 은 `gather` 보다 늦게 돌 수 있어 결과가 잠시 비어 보인다 —
         결과 기록을 코루틴 안에 두면 태스크 완료가 곧 기록 완료다. 드라이버는
         **팩토리**로 받는다: 태스크가 시작 전에 취소되면 미리 만든 코루틴은 한 번도
-        await 되지 않은 채 버려진다.
+        await 되지 않은 채 버려진다. ``attempt`` 는 이 구동이 run 을 가져온 때의 재개 횟수다
+        (`_fail`) — 호출자가 가져온 그 자리에서 잰 값을 넘긴다. 생략하면 지금 값이다 (테스트용).
         """
+        taken = self._attempts.get(run_id, 0) if attempt is None else attempt
 
         async def run() -> RunResult:
             try:
@@ -1093,8 +1113,12 @@ class RunService:
                 # 아니라는 뜻이라 건드리지 않는다
                 if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
                     try:
-                        await asyncio.to_thread(self._fail, run_id, attempt)
-                        self.results.pop(run_id, None)  # 루프의 상태라 스레드 밖에서 지운다
+                        # 종료가 끊어도 기록이 끝날 때까지 기다린다 — 종료 뒤에 쓰지 않게
+                        _, canceled = await outlast_thread(self._fail, run_id, taken)
+                        if self._attempts.get(run_id, 0) == taken:  # 나중 시도의 결과는 남긴다
+                            self.results.pop(run_id, None)  # 루프의 상태라 스레드 밖에서 지운다
+                        if canceled:
+                            raise asyncio.CancelledError from err
                     except Exception as fail_err:  # noqa: BLE001 — 기록 실패가 구동 실패를 가리지 않는다 (#813)
                         # 예외 문자열은 싣지 않는다 — 저장소 오류에 값이 섞일 수 있다
                         log.warning(
@@ -1115,7 +1139,6 @@ class RunService:
             self._remember(run_id, result)
             return result
 
-        attempt = self._attempts.get(run_id, 0)
         previous = self.drivers.get(run_id)
         if previous is not None and not previous.done():
             # 같은 프로세스의 겹친 재개 — 덮어써도 앞선 드라이버의 소유는 놓지 않는다 (07 Async 5)

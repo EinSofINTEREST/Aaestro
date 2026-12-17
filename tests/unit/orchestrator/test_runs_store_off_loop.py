@@ -11,11 +11,13 @@ import asyncio
 import sys
 import threading
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator import runs as runs_module
 from aaestro.orchestrator.runs import RunService
 from tests.fixtures.waiting import spin, until
@@ -308,3 +310,56 @@ async def test_an_expiry_canceled_mid_write_still_counts_the_closed_gate(tmp_pat
 
     assert runs.store.get(run_id).status == "stopped"
     assert timeouts(registry, "research-pipeline") == 1.0
+
+
+async def test_close_waits_for_a_failure_write_in_flight(tmp_path):
+    """종료가 드라이버를 끊어도 스레드의 failed 기록이 끝난 뒤에 끝난다 — 종료 뒤에 쓰지 않게."""
+    runs = ungated(tmp_path)
+    held = Held(runs._fail)  # noqa: SLF001
+    runs._fail = held  # type: ignore[method-assign]  # noqa: SLF001
+
+    async def failing() -> Any:
+        raise ValueError("driver failed")
+
+    runs._drive("bad", failing)  # noqa: SLF001
+    closing = None
+    try:
+        await until(held.entered.is_set)
+        closing = asyncio.ensure_future(runs.close())
+        await spin(5)
+        assert not closing.done(), "실패 기록이 끝나기 전에 종료가 끝났다"
+    finally:
+        held.release.set()
+    await closing
+
+
+async def test_a_decision_whose_pin_fails_still_reports_the_recorded_decision(tmp_path):
+    """옛 기록 (배포 없음) 의 결정이 기록된 뒤 배포 채우기가 실패해도 감사 로그 · 메트릭은 남는다 —
+    게이트는 이미 닫혀 다시 결정해도 되살릴 수 없다."""
+    registry = mission.metrics()
+    runs, _, run_id = await mission.parked(tmp_path, metrics=registry)
+    gate_id = runs.store.get(run_id).gate.gate_id
+    real_get = runs.store.get
+
+    def legacy_get(wanted: str) -> Any:
+        found = real_get(wanted)
+        return None if found is None else replace(found, deployment_id="")
+
+    runs.store.get = legacy_get  # type: ignore[method-assign]
+
+    def broken_pin(*_args: Any, **_kwargs: Any) -> None:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="store down"
+        )
+
+    runs._pin = broken_pin  # type: ignore[method-assign]  # noqa: SLF001
+
+    with pytest.raises(AaestroError):
+        await runs.decide(run_id, gate_id, "approve", by="alice")
+
+    assert (
+        registry.registry.get_sample_value(
+            "aaestro_approval_decisions_total", {"graph": "research-pipeline", "verdict": "approve"}
+        )
+        == 1.0
+    )

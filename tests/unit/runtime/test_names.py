@@ -5,7 +5,12 @@ from __future__ import annotations
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.runtime.deployments import DeploymentRecord, InMemoryDeploymentStore
 from aaestro.runtime.names import InMemoryNames, NameKind, NameRow
-from tests.unit.orchestrator.test_runstore import MeetBeforeWrite, both_at_once
+from tests.unit.orchestrator.test_runstore import (
+    MeetBeforeWrite,
+    Rendezvous,
+    both_at_once,
+    meeting,
+)
 
 
 class MeetAfterTheOwnerScan(MeetBeforeWrite):
@@ -16,13 +21,15 @@ class MeetAfterTheOwnerScan(MeetBeforeWrite):
 
     def values(self):
         found = list(super().values())
-        self._meet()
+        self.rendezvous.read()
         return found
 
 
 def test_two_threads_recording_one_name_for_two_keys_record_it_once():
     names = InMemoryNames()
-    names._rows = MeetAfterTheOwnerScan({})  # noqa: SLF001
+    rendezvous = Rendezvous()
+    names._rows = MeetAfterTheOwnerScan({}, rendezvous)  # noqa: SLF001
+    names._lock = rendezvous.guard(names._lock)  # noqa: SLF001
     rows = iter(
         [
             NameRow("aaestro-same", "dep-1", "a", NameKind.AGENT, "0"),
@@ -46,7 +53,7 @@ def test_two_threads_recording_one_name_for_two_keys_record_it_once():
 def test_two_threads_creating_the_same_memory_deployment_create_it_once():
     """배포 기록도 worker 스레드에서 만든다 (#996) — 확인 (``in``) 과 쓰기가 갈리면 둘 다 이긴다."""
     store = InMemoryDeploymentStore()
-    store._records = MeetBeforeWrite({})  # noqa: SLF001
+    meeting(store, "_records", {})
 
     created = both_at_once(
         lambda: store.create(DeploymentRecord("dep-1", "g", "1.0.0", "starting"))
