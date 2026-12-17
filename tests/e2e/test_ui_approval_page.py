@@ -479,7 +479,10 @@ def test_decision_success_refreshes_the_still_shown_run_when_another_view_failed
 
     ui.fake.fail_get.add("run-2")
     ui.view(1)  # run-2 조회가 실패해 화면은 run-1 그대로다
-    ui.wait_until(lambda: "GET /v1/runs/run-2" in ui.fake.log, "run-2 읽기 시도")
+    # run-2 실패가 화면에 반영된 뒤에 결정을 푼다 (순서 확정)
+    ui.page.wait_for_function(
+        "() => document.querySelector('#status').textContent.includes('읽기 실패')"
+    )
     ui.fake.release(key)
 
     ui.page.wait_for_function(
