@@ -274,7 +274,9 @@ async def retry_input_after_failure(*, max_failure_streak: int) -> dict[str, Any
 
     await runs.fork("src", checkpoint, {"feeds": ["patched"]}, new_run_id="fork-1")
     if max_failure_streak == 1:
-        await asyncio.wait_for(runs.submitter.services["fork-1"], timeout=10)
+        # fork 가 응답 기록을 읽는 사이 루프가 이미 끝났을 수 있다 (#996) — 남아 있으면 기다린다
+        if (looping := runs.submitter.services.get("fork-1")) is not None:
+            await asyncio.wait_for(looping, timeout=10)
         assert runs.store.get("fork-1").status == "halted"
         resumed = await runs.submitter.resume_service(topology, "fork-1", max_iterations=3)
         await asyncio.wait_for(runs.submitter.services[resumed.run_id], timeout=10)

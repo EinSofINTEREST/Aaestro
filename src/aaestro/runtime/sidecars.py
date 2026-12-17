@@ -27,6 +27,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import ResourceSpec, sidecar_host
+from aaestro.resilience import settle_thread
 from aaestro.runtime.docker.engine import (
     AGENT_LABEL,
     hardening_gaps,
@@ -219,11 +220,12 @@ class McpSidecars:
         if not servers:
             return
         agent = manifest.name
-        network = self.names.network(deployment, agent)
+        # 이름 표는 루프 밖에서 읽고 쓴다 (#996)
+        network = await settle_thread(self.names.network, deployment, agent)
         await self._network(agent, servers[0], network)
         for server in servers:
             env = sidecar_env(server, agent_env)
-            name = self.names.sidecar(deployment, agent, server.name)
+            name = await settle_thread(self.names.sidecar, deployment, agent, server.name)
             await self._ensure(deployment, agent, server, env, network, name, reuse=reuse)
 
     async def adopt(
@@ -256,7 +258,7 @@ class McpSidecars:
         held: str | None = None
         try:
             if servers:
-                held = self.names.find(NameKind.NETWORK, deployment, agent)
+                held = await asyncio.to_thread(self.names.find, NameKind.NETWORK, deployment, agent)
             if servers and held is None:
                 attached: set[str] = set()
                 for container_id in agent_containers:
@@ -266,7 +268,9 @@ class McpSidecars:
                     legacy_sidecar_network(agent),
                 ):
                     if network in attached:
-                        held = self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
+                        held = await settle_thread(
+                            self.names.ensure, NameKind.NETWORK, deployment, agent, name=network
+                        )
                         break
         except Exception as err:  # noqa: BLE001 — 가르지 못하면 넘겨받지 않고 호출자가 닫는다
             self._adopt_failed(agent, deployment, servers[0].name, err)
@@ -291,7 +295,9 @@ class McpSidecars:
             # 에이전트가 계산하는 주소와 이름이 어긋난 채 READY 가 된다
             for old, network in (c for c in candidates if revive is None or c[0] == revive):
                 try:
-                    if self.names.find(NameKind.SIDECAR, deployment, agent, server.name):
+                    if await asyncio.to_thread(
+                        self.names.find, NameKind.SIDECAR, deployment, agent, server.name
+                    ):
                         break
                     found = await asyncio.to_thread(self.client.find, old)
                     if found is None:
@@ -308,10 +314,8 @@ class McpSidecars:
                         )
                     )
                     if mine:
-                        # 네트워크 먼저 — 사이드카 행만 남으면 다음 재부착이 해시 네트워크를 적는다
-                        self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
-                        self.names.ensure(
-                            NameKind.SIDECAR, deployment, agent, server.name, name=old
+                        await settle_thread(
+                            self._adopt_rows, deployment, agent, server.name, old, network
                         )
                 except Exception as err:  # noqa: BLE001 — 가르지 못하면 넘겨받지 않고 호출자가 닫는다
                     self._adopt_failed(agent, deployment, server.name, err)
@@ -338,11 +342,26 @@ class McpSidecars:
                     adopted = False
                     continue
                 try:
-                    self.names.ensure(NameKind.SIDECAR, deployment, agent, server.name, name=revive)
+                    await settle_thread(
+                        self.names.ensure,
+                        NameKind.SIDECAR,
+                        deployment,
+                        agent,
+                        server.name,
+                        name=revive,
+                    )
                 except Exception as err:  # noqa: BLE001 — 위와 같다
                     self._adopt_failed(agent, deployment, server.name, err)
                     adopted = False
         return adopted
+
+    def _adopt_rows(
+        self, deployment: str, agent: str, server: str, sidecar: str, network: str
+    ) -> None:
+        """넘겨받은 옛 사이드카와 그 네트워크를 표에 적는다 — 한 스레드에서 이 순서로."""
+        # 네트워크 먼저 — 사이드카 행만 남으면 다음 재부착이 해시 네트워크를 적는다
+        self.names.ensure(NameKind.NETWORK, deployment, agent, name=network)
+        self.names.ensure(NameKind.SIDECAR, deployment, agent, server, name=sidecar)
 
     @staticmethod
     def _adopt_failed(agent: str, deployment: str, server: str, err: Exception) -> None:
@@ -396,7 +415,7 @@ class McpSidecars:
         # 배포마다 따로인 네트워크라 남기면 다음 해체 말고는 지울 쪽이 없다 — 남은 것으로 센다.
         # 옛 네트워크는 세지 않는다: 옛 사이드카를 지운 뒤라 다음 해체가 다시 지우러 오지 않는다
         try:
-            recorded = self.names.find(NameKind.NETWORK, deployment, agent)
+            recorded = await asyncio.to_thread(self.names.find, NameKind.NETWORK, deployment, agent)
         except Exception as err:  # noqa: BLE001 — 이름을 모르면 네트워크를 남기고 다음 해체가 다시 본다
             log.warning(
                 "mcp sidecar network name could not be read", agent=agent, error=type(err).__name__
@@ -416,7 +435,9 @@ class McpSidecars:
             server = (await asyncio.to_thread(self.client.labels_of, container_id)).get(
                 SIDECAR_LABEL, ""
             )
-            name = self.names.find(NameKind.SIDECAR, deployment, agent, server)
+            name = await asyncio.to_thread(
+                self.names.find, NameKind.SIDECAR, deployment, agent, server
+            )
             current = await asyncio.to_thread(
                 self.client.find, name or sidecar_host(deployment, agent, server)
             )

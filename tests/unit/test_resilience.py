@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import threading
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -24,8 +25,8 @@ from aaestro.core.errors import (
     RetryPolicy,
 )
 from aaestro.observability.logging import LogField
-from aaestro.resilience import retrying
-from tests.fixtures.waiting import reached
+from aaestro.resilience import outlast_thread, retrying, settle_thread
+from tests.fixtures.waiting import reached, spin, until
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -395,3 +396,112 @@ async def test_cancel_all_and_wait_collects_every_failure_when_cancelled_from_ou
 
     logged = {e["task"] for e in logs if e["event"] == "task failed at shutdown"}
     assert logged == {"done-bad", "slow-bad"}
+
+
+async def _canceled_during(call: Any, around: Any = outlast_thread) -> asyncio.Future[Any]:
+    entered, release = threading.Event(), threading.Event()
+
+    def held() -> Any:
+        entered.set()
+        release.wait(30)
+        return call()
+
+    running = asyncio.ensure_future(around(held))
+    await until(entered.is_set)
+    running.cancel()
+    await spin(5)
+    assert not running.done(), "스레드가 끝나기 전에 취소가 올라왔다"
+    release.set()
+    await asyncio.wait({running})
+    return running
+
+
+async def test_outlast_thread_reports_a_cancellation_after_the_call_finished():
+    running = await _canceled_during(lambda: "written")
+
+    assert running.result() == ("written", True)
+
+
+async def test_outlast_thread_raises_the_cancellation_when_the_call_failed_too():
+    def broken() -> None:
+        raise RuntimeError("store down")
+
+    running = await _canceled_during(broken)
+
+    assert running.cancelled() or isinstance(running.exception(), asyncio.CancelledError)
+
+
+async def test_outlast_thread_raises_the_call_failure_without_a_cancellation():
+    def broken() -> None:
+        raise RuntimeError("store down")
+
+    with pytest.raises(RuntimeError):
+        await outlast_thread(broken)
+
+
+async def test_outlast_thread_gives_back_the_swallowed_cancellation():
+    """삼킨 취소가 계수에 남으면 그 뒤 단계가 (`stop_holder` 처럼) 취소로 읽고 멈춘다."""
+
+    async def counted(held: Any) -> tuple[Any, int]:
+        result = await outlast_thread(held)
+        current = asyncio.current_task()
+        assert current is not None
+        return result, current.cancelling()
+
+    running = await _canceled_during(lambda: "written", counted)
+
+    assert running.result() == (("written", True), 0)
+
+
+async def test_outlast_thread_keeps_the_call_failure_as_the_cause():
+    failure = RuntimeError("store down")
+
+    def broken() -> None:
+        raise failure
+
+    async def caught(held: Any) -> BaseException:
+        try:
+            await outlast_thread(held)
+        except asyncio.CancelledError as err:
+            return err
+        raise AssertionError("cancellation was not raised")
+
+    running = await _canceled_during(broken, caught)
+
+    assert running.result().__cause__ is failure
+
+
+async def _settled_under_timeout(*, also_canceled: bool) -> asyncio.Future[str]:
+    entered, release = threading.Event(), threading.Event()
+
+    def held() -> str:
+        entered.set()
+        release.wait(30)
+        return "written"
+
+    async def bounded() -> str:
+        async with asyncio.timeout(0):
+            return await settle_thread(held)
+
+    running = asyncio.ensure_future(bounded())
+    await until(entered.is_set)
+    if also_canceled:
+        running.cancel()
+    await spin(5)
+    assert not running.done(), "스레드가 끝나기 전에 올라왔다"
+    release.set()
+    await asyncio.wait({running})
+    return running
+
+
+async def test_settle_thread_under_a_timeout_still_raises_timeout_error():
+    running = await _settled_under_timeout(also_canceled=False)
+
+    assert isinstance(running.exception(), TimeoutError)
+
+
+async def test_settle_thread_keeps_an_outside_cancel_that_meets_a_timeout():
+    """받은 취소를 계수에서 되돌리지 않는다 — 되돌리면 timeout 이 바깥 취소를 시간 초과로 바꾼다."""
+    running = await _settled_under_timeout(also_canceled=True)
+
+    assert running.cancelled()

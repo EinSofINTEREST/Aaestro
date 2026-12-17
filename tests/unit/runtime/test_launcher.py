@@ -27,7 +27,7 @@ from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import container_name
 from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
-from tests.fixtures.waiting import until
+from tests.fixtures.waiting import spin, until
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -1874,3 +1874,33 @@ async def test_outer_cancel_is_not_swallowed_when_the_task_fails_in_cleanup(tabl
         await stopping
     assert task.done()
     assert key in getattr(agents, table)
+
+
+async def test_a_start_canceled_while_naming_its_replica_waits_for_the_name_write():
+    """이름 표 쓰기가 도는 사이 끊겨도 쓰기가 끝난 뒤에 끊긴다 (#996) — 되감기의 drop_names 가
+    늦은 쓰기보다 먼저 와 끝난 배포의 이름 행이 되살아나지 않게."""
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class HeldNames(InMemoryNames):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered, self.release = threading.Event(), threading.Event()
+
+        def ensure_name(self, row):
+            self.entered.set()
+            self.release.wait(30)
+            return super().ensure_name(row)
+
+    names = HeldNames()
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient()), names=ContainerNames(names)
+    )
+    starting = asyncio.create_task(agents.start(manifest(), deployment=TEST_DEPLOYMENT))
+    await until(names.entered.is_set)
+
+    starting.cancel()
+    await spin(5)
+    assert not starting.done(), "이름 쓰기가 끝나기 전에 취소가 올라왔다"
+    names.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await starting

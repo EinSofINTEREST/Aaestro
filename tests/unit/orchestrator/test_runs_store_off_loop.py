@@ -1,0 +1,268 @@
+"""run 서비스의 run 저장소 호출은 이벤트 루프 밖에서 돈다 (#996).
+
+SQLite 저장소는 잠금을 기다리며 수 초까지 설 수 있다 — 루프에서 부르면 그동안 control plane 의
+다른 요청과 run 임대 갱신이 선다. 여기서는 `RunService` (runs.py) 가 루프 스레드에서 **직접** 부른
+저장소 메서드를 모아 경로마다 비어 있는지 본다. submitter 가 부르는 것은 이 범위 밖이라 세지 않는다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+import threading
+from collections.abc import Awaitable, Callable
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from aaestro.orchestrator import runs as runs_module
+from aaestro.orchestrator.runs import RunService
+from tests.fixtures.waiting import spin, until
+from tests.unit.orchestrator import test_approval_gate as mission
+from tests.unit.orchestrator import test_run_fork as forking
+from tests.unit.orchestrator import test_service_approval as service
+from tests.unit.orchestrator.test_approval_timeout import (
+    TIMEOUT_S,
+    Clock,
+    deadline_of,
+    parked_mission,
+    use_clock,
+)
+
+GUARDED = ("get", "create", "upsert", "reopen", "decide", "request_drain", "waiting", "inherited")
+RUNS_FILE = Path(runs_module.__file__).resolve()
+
+
+def guard(runs: RunService) -> list[str]:
+    """runs.py 가 루프 스레드에서 직접 부른 저장소 메서드 (``부른 함수:메서드``) 를 모은다."""
+    loop_thread = threading.get_ident()  # pytest-asyncio 는 테스트 스레드에서 루프를 돌린다
+    on_loop: list[str] = []
+    store = runs.store
+    for name in GUARDED:
+        real = getattr(store, name)
+
+        def guarded(*args, _real=real, _name=name, **kwargs):
+            caller = sys._getframe(1).f_code  # noqa: SLF001 — 부른 쪽이 runs.py 인지 가른다
+            if threading.get_ident() == loop_thread and Path(caller.co_filename) == RUNS_FILE:
+                on_loop.append(f"{caller.co_name}:{_name}")
+            return _real(*args, **kwargs)
+
+        setattr(store, name, guarded)
+    return on_loop
+
+
+async def test_the_guard_sees_a_call_from_runs_on_the_loop(tmp_path):
+    """대역 자체의 확인 — runs.py 의 동기 조회를 루프에서 부르면 잡힌다 (아래가 헛돌지 않게)."""
+    runs, _, run_id = await mission.parked(tmp_path)
+    on_loop = guard(runs)
+
+    runs._known(run_id)  # noqa: SLF001
+
+    assert on_loop == ["_known:get"]
+
+
+async def test_submit_gate_and_decide_call_the_store_off_the_loop(tmp_path):
+    runs = mission.process(
+        str(tmp_path / "runs.db"), mission.durable_saver(), mission.gated_mission()
+    )
+    on_loop = guard(runs)
+
+    record = await runs.submit("dep-1", {"query": "q"})
+    await mission.settle(runs)
+    gate_id = runs.store.get(record.run_id).gate.gate_id
+    await runs.gate_values(record.run_id)
+    await runs.decide(record.run_id, gate_id, "approve", by="alice")
+    await mission.settle(runs)
+
+    assert runs.store.get(record.run_id).status == "completed"
+    assert on_loop == []
+
+
+async def test_drain_and_resume_call_the_store_off_the_loop(tmp_path):
+    runs, _, run_id = await mission.parked(tmp_path)
+    on_loop = guard(runs)
+
+    assert (await runs.drain(run_id)).status == "stopped"
+    resumed = await runs.resume(run_id)
+    await mission.settle(runs)
+
+    assert resumed.status == "running"
+    assert on_loop == []
+
+
+async def test_expired_gates_are_read_and_closed_off_the_loop(tmp_path):
+    runs, run_id = await parked_mission(tmp_path, mission.metrics(), approval_timeout_s=TIMEOUT_S)
+    use_clock(runs, Clock(deadline_of(runs, run_id)))
+    on_loop = guard(runs)
+
+    assert await runs.expire_gates() == 1
+
+    assert runs.store.get(run_id).status == "stopped"
+    assert on_loop == []
+
+
+async def test_checkpoints_and_fork_call_the_store_off_the_loop():
+    runs = forking.service_of(forking.three_node_mission(), forking.scripted())
+    await forking.finished_source(runs)
+    on_loop = guard(runs)
+
+    checkpoint = await forking.checkpoint_before(runs, "researcher")
+    forked = await runs.fork("src", checkpoint, {}, new_run_id="fork-1", inherit_run_memory=True)
+    await forking.settle(runs)
+
+    assert forked.run_id == "fork-1"
+    assert runs.store.get("fork-1").status == "completed"
+    assert on_loop == []
+
+
+# --- 쓰기와 구동 사이의 취소 창 (#996) -------------------------------------------
+# 쓰기 스레드가 도는 사이 요청이 끊겨도 기록을 쓴 쪽이 구동을 띄운 뒤에 끊긴다 — 아니면 구동기 없는
+# running 기록이 임대를 쥔 채 남는다.
+
+
+class Held:
+    """감싼 쓰기가 ``release`` 까지 스레드에서 선다."""
+
+    def __init__(self, real: Callable[..., Any]) -> None:
+        self.real = real
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        self.entered.set()
+        self.release.wait(30)
+        return self.real(*args, **kwargs)
+
+
+async def cancel_while_held(held: Held, call: Awaitable[Any]) -> None:
+    running = asyncio.ensure_future(call)
+    await until(held.entered.is_set)
+    running.cancel()
+    await spin(5)
+    assert not running.done(), "쓰기가 끝나기 전에 취소가 올라왔다"
+    held.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+
+def ungated(tmp_path) -> RunService:
+    return mission.process(
+        str(tmp_path / "runs.db"), mission.durable_saver(), mission.gated_mission(gated=False)
+    )
+
+
+async def test_a_submit_canceled_while_announcing_still_drives_the_run(tmp_path):
+    runs = ungated(tmp_path)
+    held = Held(runs._announce)  # noqa: SLF001
+    runs._announce = held  # type: ignore[method-assign]  # noqa: SLF001
+
+    await cancel_while_held(held, runs.submit("dep-1", {"query": "q"}, run_id="r-1"))
+    await mission.settle(runs)
+
+    assert runs.store.get("r-1").status == "completed"
+
+
+async def test_a_resume_canceled_while_reopening_still_drives_the_run(tmp_path):
+    runs = ungated(tmp_path)
+    await runs.submit("dep-1", {"query": "q"}, run_id="r-1")
+    await mission.settle(runs)
+    held = Held(runs.store.reopen)
+    runs.store.reopen = held  # type: ignore[method-assign]
+
+    await cancel_while_held(held, runs.resume("r-1"))
+    await mission.settle(runs)
+
+    assert runs.store.get("r-1").status == "completed"
+
+
+async def test_a_decision_canceled_while_recorded_still_resumes_the_run(tmp_path):
+    runs, _, run_id = await mission.parked(tmp_path)
+    gate_id = runs.store.get(run_id).gate.gate_id
+    held = Held(runs.store.decide)
+    runs.store.decide = held  # type: ignore[method-assign]
+
+    await cancel_while_held(held, runs.decide(run_id, gate_id, "approve", by="alice"))
+    await mission.settle(runs)
+
+    assert runs.store.get(run_id).status == "completed"
+
+
+async def test_a_fork_canceled_while_announcing_closes_its_record():
+    runs = forking.service_of(forking.three_node_mission(), forking.scripted())
+    await forking.finished_source(runs)
+    checkpoint = await forking.checkpoint_before(runs, "researcher")
+    held = Held(runs._announce)  # noqa: SLF001
+    runs._announce = held  # type: ignore[method-assign]  # noqa: SLF001
+
+    await cancel_while_held(held, runs.fork("src", checkpoint, {}, new_run_id="fork-1"))
+
+    assert runs.store.get("fork-1").status == "failed"
+
+
+def reservations_of(runs: RunService) -> list[Any]:
+    """결정이 잡은 슬롯 예약을 모은다 — 언제 놓였는지 본다."""
+    taken: list[Any] = []
+    manager = runs.submitter.manager
+    real = manager.reserve
+
+    def reserve(topology: Any) -> Any:
+        taken.append(real(topology))
+        return taken[-1]
+
+    manager.reserve = reserve  # type: ignore[method-assign]
+    return taken
+
+
+async def test_a_canceled_mission_decision_leaves_the_slot_to_the_driver(tmp_path):
+    """구동기가 넘겨받기 전에 예약을 놓으면 그 사이 다른 결정 · 제출이 슬롯을 가져간다."""
+    runs, _, run_id = await mission.parked(tmp_path)
+    gate_id = runs.store.get(run_id).gate.gate_id
+    taken = reservations_of(runs)
+    held = Held(runs.store.decide)
+    runs.store.decide = held  # type: ignore[method-assign]
+
+    await cancel_while_held(held, runs.decide(run_id, gate_id, "approve", by="alice"))
+
+    assert [reservation.held for reservation in taken] == [True]
+    await mission.settle(runs)
+    assert runs.store.get(run_id).status == "completed"
+
+
+async def test_a_canceled_service_decision_still_continues_the_iteration(tmp_path):
+    """삼킨 취소가 태스크에 남으면 이어가기의 임대 확인 (`stop_holder`) 이 시작 전에 멈춘다."""
+    runtime = service.FeedRuntime()
+    runs, run_id = await service.parked(tmp_path, runtime, service.metrics())
+    gate_id = runs.store.get(run_id).gate.gate_id
+    held = Held(runs.store.decide)
+    runs.store.decide = held  # type: ignore[method-assign]
+
+    await cancel_while_held(held, runs.decide(run_id, gate_id, "approve", by="alice"))
+    await service.settle(runs)
+
+    assert runtime.calls == ["watcher", "notifier", "watcher"]
+    assert runs.store.get(run_id).gate.gate_id != gate_id
+
+
+async def test_a_second_cancel_waits_for_the_fork_record_to_close():
+    runs = forking.service_of(forking.three_node_mission(), forking.scripted())
+    await forking.finished_source(runs)
+    checkpoint = await forking.checkpoint_before(runs, "researcher")
+    announcing = Held(runs._announce)  # noqa: SLF001
+    runs._announce = announcing  # type: ignore[method-assign]  # noqa: SLF001
+    closing = Held(runs._fail)  # noqa: SLF001
+    runs._fail = closing  # type: ignore[method-assign]  # noqa: SLF001
+
+    running = asyncio.ensure_future(runs.fork("src", checkpoint, {}, new_run_id="fork-1"))
+    await until(announcing.entered.is_set)
+    running.cancel()
+    announcing.release.set()
+    await until(closing.entered.is_set)
+    running.cancel()
+    await spin(5)
+    assert not running.done(), "기록을 닫기 전에 취소가 올라왔다"
+    closing.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await running
+
+    assert runs.store.get("fork-1").status == "failed"
+    assert "fork-1" not in runs.results

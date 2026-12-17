@@ -323,6 +323,19 @@ class Echo:
         return TaskResult.completed(task, output={})
 
 
+def started_drivers(runs: RunService) -> list[asyncio.Task[Any]]:
+    """`_drive` 가 띄운 태스크 — 응답 기록을 읽는 사이 끝나 ``drivers`` 에서 빠져도 남는다."""
+    started: list[asyncio.Task[Any]] = []
+    real = runs._drive  # noqa: SLF001
+
+    def drive(run_id: str, driver: Any) -> None:
+        real(run_id, driver)
+        started.append(runs.drivers[run_id])
+
+    runs._drive = drive  # type: ignore[method-assign]  # noqa: SLF001
+    return started
+
+
 def _driving(store: RunStore, owner: str, clock: Clock, checkpointer: Any) -> RunService:
     submitter = RunSubmitter(
         runtime=Echo(),
@@ -354,8 +367,9 @@ async def test_a_resume_that_lost_its_lease_while_reading_leaves_the_new_owner_a
         assert store.reopen("m-1", "B", clock.now + DEFAULT_RUN_LEASE_S, now=clock.now)
 
     a = _driving(store, "A", clock, SlowRead(b_takes_over, found=found))
+    started = started_drivers(a)
     await a.resume("m-1")
-    outcomes = await asyncio.gather(*a.drivers.values(), return_exceptions=True)
+    outcomes = await asyncio.gather(*started, return_exceptions=True)
 
     assert len(outcomes) == 1 and isinstance(outcomes[0], AaestroError)
     found_record = store.get("m-1")
@@ -690,15 +704,23 @@ async def test_resume_failing_after_a_renewal_lets_go_of_the_renewed_lease(make_
         store=store,
     )
 
+    reopened: list[float] = []
+    real_drive = runs._drive  # noqa: SLF001
+
+    def drive(run_id: str, driver: Any) -> None:
+        reopened.append(store.get(run_id).lease_until)  # 가져온 직후 · 구동 전의 임대
+        real_drive(run_id, driver)
+
+    runs._drive = drive  # type: ignore[method-assign]  # noqa: SLF001
+    started = started_drivers(runs)
     await runs.resume("m-1")
-    reopened = store.get("m-1").lease_until
-    (outcome,) = await asyncio.gather(*runs.drivers.values(), return_exceptions=True)
+    (outcome,) = await asyncio.gather(*started, return_exceptions=True)
 
     assert isinstance(outcome, AaestroError) and outcome.code == ErrorCode.STOR_002
     assert renewed.done.is_set()
     found = store.get("m-1")
     assert (found.owner, found.lease_until) == ("A", 0.0)
-    assert reopened != 0.0
+    assert reopened and reopened[0] != 0.0
 
 
 SERVICE = make_service(state={"schema": "aaestro.graphs.schemas:ResearchState"})
