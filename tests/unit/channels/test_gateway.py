@@ -15,7 +15,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from aaestro.channels.control_client import ControlClient
-from aaestro.channels.gateway import MAX_REPLY_CHARS, Gateway, channel_run_id
+from aaestro.channels.gateway import FAILURE_NOTICE, MAX_REPLY_CHARS, Gateway, channel_run_id
 from aaestro.channels.platforms.base import InboundMessage, OutboundMessage
 from aaestro.channels.platforms.fake import FakeAdapter
 from aaestro.channels.store import ChannelStore
@@ -633,7 +633,7 @@ async def test_run_cancel_during_inflight_handle_leaves_message_pending(
     with pytest.raises(asyncio.CancelledError):
         await task
     assert adapter.closed
-    assert [m.delivery_key for m in await store.pending("ops")] == ["dm:7"]
+    assert [m.delivery_key for m in await store.interrupted("ops")] == ["dm:7"]
 
 
 async def test_run_retry_warning_carries_channel_fields(store, plane, control, metrics):
@@ -663,3 +663,132 @@ async def test_run_reply_key_missing_from_output_warns_without_reply(
     assert adapter.sent == []
     (warning,) = [e for e in logs if e["event"] == "channel agent output has no reply key"]
     assert warning["reply_key"] == "answer"
+
+
+async def crashed_in_invoke(store: ChannelStore) -> None:
+    """호출 중 죽은 상태 — 표식만 있고 done 이 아니다."""
+    await store.record("ops", message("dm:7", chat="dm", direct=True))
+    await store.mark_invoking("ops", "dm:7")
+
+
+async def test_run_restart_after_invoke_started_notifies_once_without_recalling(
+    store, plane, control, metrics
+):
+    await crashed_in_invoke(store)
+    adapter = FakeAdapter()
+
+    async with running(gateway_for(adapter, store, control, metrics)):
+        await until(lambda: count(metrics, "inbound", "failed") == 1)
+
+    assert plane.paths("POST", "/v1/agents/helper/invoke") == []
+    notice = FAILURE_NOTICE.format(code="")
+    assert adapter.sent == [OutboundMessage(chat="dm", reply_to="7", text=notice)]
+    assert await store.interrupted("ops") == []
+    assert await store.pending("ops") == []
+
+    # 다시 재시작해도 안내가 반복되지 않는다
+    async with running(gateway_for(adapter, store, control, metrics)):
+        await asyncio.sleep(0.05)
+    assert len(adapter.sent) == 1
+
+
+async def test_run_restart_before_invoke_mark_processes_normally(store, plane, control, metrics):
+    await store.record("ops", message("dm:7", chat="dm", direct=True))
+    adapter = FakeAdapter()
+
+    async with running(gateway_for(adapter, store, control, metrics)):
+        await until(lambda: count(metrics, "inbound", "completed") == 1)
+
+    assert len(plane.paths("POST", "/v1/agents/helper/invoke")) == 1
+    assert adapter.sent == [OutboundMessage(chat="dm", reply_to="7", text="the answer")]
+
+
+async def test_run_restart_notice_send_failure_is_not_repeated(store, plane, control, metrics):
+    await crashed_in_invoke(store)
+
+    class SendFails(FakeAdapter):
+        async def send(self, outbound: OutboundMessage) -> None:
+            raise RuntimeError("down")
+
+    async with running(gateway_for(SendFails(), store, control, metrics)):
+        await until(lambda: count(metrics, "outbound", "failed") == 1)
+
+    assert await store.interrupted("ops") == []
+    assert plane.paths("POST", "/v1/agents/helper/invoke") == []
+
+
+class FailingStore(ChannelStore):
+    """지정한 메서드만 일시 실패하는 저장소 — 호출 순서도 ``events`` 에 남긴다."""
+
+    def __init__(self, path, fail: str, events: list[str] | None = None) -> None:
+        super().__init__(path)
+        self.fail = fail
+        self.events = events if events is not None else []
+
+    async def mark_invoking(self, channel, delivery_key):
+        if self.fail == "mark_invoking":
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x", retryable=True
+            )
+        await super().mark_invoking(channel, delivery_key)
+
+    async def mark_done(self, channel, delivery_key):
+        self.events.append("done")
+        if self.fail == "mark_done":
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x", retryable=True
+            )
+        await super().mark_done(channel, delivery_key)
+
+
+async def test_run_mark_invoking_failure_leaves_message_pending_and_restart_processes_it(
+    tmp_path, plane, control, metrics
+):
+    broken = FailingStore(tmp_path / "c.db", "mark_invoking")
+    await broken.record("ops", message("dm:7", chat="dm", direct=True))
+    adapter = FakeAdapter()
+    async with running(gateway_for(adapter, broken, control, metrics)):
+        await asyncio.sleep(0.1)
+    assert plane.paths("POST", "/v1/agents/helper/invoke") == []
+    assert [m.delivery_key for m in await broken.pending("ops")] == ["dm:7"]
+    assert adapter.sent == []
+    await broken.close()
+
+    healthy = ChannelStore(tmp_path / "c.db")
+    async with running(gateway_for(FakeAdapter(), healthy, control, Metrics())):
+        await until(lambda: len(plane.paths("POST", "/v1/agents/helper/invoke")) == 1)
+    await healthy.close()
+
+
+async def test_run_restart_close_failure_sends_no_notice_and_next_restart_sends_one(
+    tmp_path, plane, control, metrics
+):
+    broken = FailingStore(tmp_path / "c.db", "mark_done")
+    await crashed_in_invoke(broken)
+    adapter = FakeAdapter()
+    async with running(gateway_for(adapter, broken, control, metrics)):
+        await until(lambda: "done" in broken.events)
+        await asyncio.sleep(0.05)
+    assert adapter.sent == []
+    await broken.close()
+
+    healthy = ChannelStore(tmp_path / "c.db")
+    adapter2 = FakeAdapter()
+    async with running(gateway_for(adapter2, healthy, control, Metrics())):
+        await until(lambda: len(adapter2.sent) == 1)
+    await healthy.close()
+
+
+async def test_run_restart_closes_the_message_before_the_notice(tmp_path, plane, control, metrics):
+    store = FailingStore(tmp_path / "c.db", "none")
+    await crashed_in_invoke(store)
+
+    class Recording(FakeAdapter):
+        async def send(self, outbound: OutboundMessage) -> None:
+            store.events.append("notice")
+            await super().send(outbound)
+
+    async with running(gateway_for(Recording(), store, control, metrics)):
+        await until(lambda: "notice" in store.events)
+    assert store.events == ["done", "notice"]
+    await store.close()
