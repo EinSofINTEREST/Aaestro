@@ -39,6 +39,10 @@ class _Live:
     protocol_version: str
 
 
+TERMINATE_TIMEOUT_S = 5.0
+"""세션 종료를 기다리는 상한 — 넘으면 소유 태스크를 취소한다."""
+
+
 async def _open(opener: Any) -> _Live:
     """전송을 열고 그 수명을 전용 태스크에 맡긴다.
 
@@ -69,8 +73,10 @@ async def _open(opener: Any) -> _Live:
     except BaseException:
         # 부분 기동을 남기지 않는다 — 실패한 연결의 자식 프로세스를 회수할
         # 핸들이 사라지면 좀비가 된다
+        # 응답을 기다리며 멈춘 initialize 는 stop 을 보지 못한다 — 끊어야 정리가 끝난다 (#1070)
         stop.set()
-        await task
+        task.cancel()
+        await asyncio.wait({task})
         raise
     return _Live(session=session, owner=task, stop=stop, protocol_version=version)
 
@@ -133,7 +139,12 @@ async def _terminate(connection: Connection) -> None:
     if live is None:
         return
     live.stop.set()
-    await live.owner
+    # 서버가 세션 종료 (DELETE) 에 답하지 않으면 SDK 는 읽기 상한이 없어 영영 기다린다 —
+    # 상한을 넘으면 소유 태스크를 끊어 정리를 끝낸다 (#1070)
+    _, pending = await asyncio.wait({live.owner}, timeout=TERMINATE_TIMEOUT_S)
+    if pending:
+        live.owner.cancel()
+        await asyncio.wait({live.owner})
 
 
 @dataclass
@@ -173,6 +184,16 @@ class SdkStdioClient:
         await _terminate(connection)
 
 
+def _http_timeout(httpx2: Any) -> Any:
+    """연결 · 쓰기 · 풀 상한만 둔다 — 읽기는 끝을 두지 않는다.
+
+    응답 시간의 상한은 세션의 도구 timeout (``TO_002``) 이 쥔다. httpx2 기본 read 5초에 걸리면
+    느린 도구가 ``MCP_004`` 로 재연결 · 재시도돼 서버에서 두 번 실행된다 (#1070).
+    값은 이그레스 프록시 (``egress/mcp.py`` ``UPSTREAM_TIMEOUT``) 와 같다.
+    """
+    return httpx2.Timeout(connect=10.0, read=None, write=30.0, pool=10.0)
+
+
 def _open_streamable_http(*, url: str, headers: dict[str, str]) -> Any:
     """streamable-http 전송을 연다.
 
@@ -185,7 +206,8 @@ def _open_streamable_http(*, url: str, headers: dict[str, str]) -> Any:
     import httpx2
     from mcp.client.streamable_http import streamable_http_client
 
-    return streamable_http_client(url, http_client=httpx2.AsyncClient(headers=headers))
+    client = httpx2.AsyncClient(headers=headers, timeout=_http_timeout(httpx2))
+    return streamable_http_client(url, http_client=client)
 
 
 @dataclass
