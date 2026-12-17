@@ -155,6 +155,24 @@
       </form>
       <table id="runs"><thead><tr><th>run_id</th><th>그래프</th><th>모드</th><th>상태</th><th>iteration</th><th></th></tr></thead><tbody></tbody></table>
       <pre id="run-detail" class="detail muted">run 을 고르면 결과가 보입니다</pre>
+      <section id="gate" hidden>
+        <h2>승인 게이트</h2>
+        <p id="gate-summary"></p>
+        <table id="gate-state"><thead><tr><th>필드</th><th>미리보기</th><th>토큰</th></tr></thead><tbody></tbody></table>
+        <form id="gate-form">
+          <label>결정자 <input id="gate-by" value="operator" required /></label>
+          <label>사유 <input id="gate-reason" maxlength="1000" /></label>
+          <label for="gate-patch">수정할 state_patch (JSON 객체)</label>
+          <textarea id="gate-patch" rows="4" placeholder='{"field": "value"}'></textarea>
+          <p class="hint">수정 후 승인에만 사용합니다. 승인과 반려에는 반영하지 않습니다.</p>
+          <div class="actions">
+            <button type="button" id="gate-approve">승인</button>
+            <button type="button" id="gate-edit">수정 후 승인</button>
+            <button type="button" id="gate-reject" class="danger">반려</button>
+          </div>
+          <p id="gate-error" role="alert"></p>
+        </form>
+      </section>
 
       <h2>실행 중 작업</h2>
       <p id="tasks-note" class="muted"></p>

@@ -195,6 +195,34 @@ instruction — a decision-node task, a task at its turn limit, a full queue, a 
 waiting for a slot — or when its executor answered that it does not support steering. See
 [Agent task and steer routes](api.md#agent-task-and-steer-routes) for the contract.
 
+#### 승인 게이트 — deciding a paused run
+
+A run whose status is `waiting_human` is paused at an approval gate. Press **보기** on that
+row — or watch a run you just submitted until it stops there — and an **승인 게이트** panel
+opens under the run detail. It shows the gate's node id, its kind (`before` — the node has
+not run yet; `after` — the node has run and its output is held back from the state), the
+iteration, when it was requested and its deadline if it has one, and a per-field state
+preview (field, preview, estimated tokens; a value cut at 2000 characters is marked
+"(잘림)"). For an `after` gate the preview is the state with the held node output applied.
+
+Three actions decide the gate: **승인** (approve), **수정 후 승인** (edit — type a JSON object
+into the input and it is sent as the `state_patch`) and **반려** (reject — the run ends as
+`stopped`). The decider name `by` (default `operator`; a claim for the audit trail, not an
+authenticated identity) and an optional `reason` (up to 1000 characters) are sent with the
+decision. A value that is not a JSON object is refused before anything is sent.
+
+Once the decision is accepted the panel closes and the run detail and the table show the new
+state; after approve or edit the run keeps going and the screen follows it until it ends or
+reaches the next gate. A failure shows as a line under the panel
+while it stays open: `VAL_002` (400) for bad input, `GRAPH_006` (409) when the gate was
+already decided, is a different gate, or the run is no longer waiting — on a 409 the screen
+re-reads the run and the gate. If the re-read shows the run is no longer waiting, the panel
+closes and the message moves to the status line at the top of the screen. If the gate closed
+before the panel opened (it expired, or another operator decided it), there is no panel: the
+status line says the gate is no longer open and the run is re-read. A waiting run has no **재개** button: only a decision continues it. See
+[`GET /v1/runs/{run_id}/gate`](api.md#get-v1runsrun_idgate) and
+[`POST /v1/runs/{run_id}/decisions`](api.md#post-v1runsrun_iddecisions) for the contract.
+
 ### 권한 — who may do what
 
 Open only when the control plane runs the access registry (`orchestrator.access_store`); otherwise
