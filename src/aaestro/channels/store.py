@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 T = TypeVar("T")
 
 PENDING = "pending"
+INVOKING = "invoking"
 DONE = "done"
 DEFAULT_BUSY_TIMEOUT_S = 5.0
 """sqlite3 의 기본 잠금 대기와 같다 — 다른 저장소와 같은 값."""
@@ -72,6 +73,20 @@ def _add_missing_button_column(conn: sqlite3.Connection) -> None:
 
 def _utc_now() -> datetime:
     return datetime.now(UTC)
+
+
+def _message_of(row: sqlite3.Row) -> InboundMessage:
+    return InboundMessage(
+        platform=row["platform"],
+        delivery_key=row["delivery_key"],
+        conversation_key=row["conversation_key"],
+        chat=row["chat"],
+        user=row["user"],
+        is_direct=bool(row["is_direct"]),
+        text=row["text"],
+        reply_to=row["reply_to"],
+        button=row["button"],
+    )
 
 
 @contextlib.contextmanager
@@ -196,20 +211,37 @@ class ChannelStore:
                 (channel, PENDING),
             ).fetchall(),
         )
-        return [
-            InboundMessage(
-                platform=row["platform"],
-                delivery_key=row["delivery_key"],
-                conversation_key=row["conversation_key"],
-                chat=row["chat"],
-                user=row["user"],
-                is_direct=bool(row["is_direct"]),
-                text=row["text"],
-                reply_to=row["reply_to"],
-                button=row["button"],
-            )
-            for row in rows
-        ]
+        return [_message_of(row) for row in rows]
+
+    async def interrupted(self, channel: str) -> list[InboundMessage]:
+        """Messages whose agent call started but was never marked done.
+
+        호출을 시작했지만 done 이 되지 못한 메시지 — 에이전트가 이미 받았을 수 있어 다시 부르지
+        않는다 (at-most-once).
+        """
+        rows = await self._run(
+            "interrupted messages could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT * FROM inbox WHERE channel = ? AND status = ? ORDER BY seq",
+                (channel, INVOKING),
+            ).fetchall(),
+        )
+        return [_message_of(row) for row in rows]
+
+    async def mark_invoking(self, channel: str, delivery_key: str) -> None:
+        """Mark a message as about to call the agent — written before the call.
+
+        에이전트 호출 **전에** 쓴다. 이 표식이 있는 메시지는 재시작이 다시 호출하지 않는다.
+        """
+        await self._run(
+            "inbound message could not be marked invoking",
+            channel,
+            lambda conn: conn.execute(
+                "UPDATE inbox SET status = ? WHERE channel = ? AND delivery_key = ?",
+                (INVOKING, channel, delivery_key),
+            ),
+        )
 
     async def mark_done(self, channel: str, delivery_key: str) -> None:
         """Mark a recorded message as handled and drop its body.

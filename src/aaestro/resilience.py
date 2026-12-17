@@ -277,4 +277,58 @@ async def cancel_all_and_wait(
     return failures
 
 
-__all__ = ["cancel_all_and_wait", "cancel_and_wait", "retrying", "retrying_any"]
+__all__ = [
+    "cancel_all_and_wait",
+    "cancel_and_wait",
+    "outlast_thread",
+    "retrying",
+    "retrying_any",
+    "settle_thread",
+]
+
+
+async def outlast_thread[**P, T](
+    call: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> tuple[T, bool]:
+    """Run a blocking call in a thread and wait for it to finish, even across a cancellation.
+
+    스레드의 호출은 취소로 멈추지 않는다 — 쓰기가 끝나기 전에 취소를 올리면 부른 쪽의 다음 단계 ·
+    정리가 아직 끝나지 않은 쓰기보다 먼저 돈다 (#996). 그 사이 온 취소는 ``(결과, True)`` 로 알리고
+    태스크의 취소 계수에서도 되돌린다 (``uncancel``) — 남겨 두면 그 사이의 단계가 계수를 보고
+    (`stop_holder` 등) 일찍 멈춘다. 미룬 취소는 부른 쪽이 쓰기에 이어야 할 단계를 마친 뒤
+    ``canceled`` 를 보고 직접 올린다. 호출이 실패하면 그 예외를, 취소도 왔으면 그 예외를 원인으로
+    단 취소를 올린다.
+    """
+    running = asyncio.ensure_future(asyncio.to_thread(call, *args, **kwargs))
+    swallowed = await _wait_through(running)
+    current = asyncio.current_task()
+    if current is not None:
+        for _ in range(swallowed):
+            current.uncancel()
+    if swallowed and (failure := running.exception()) is not None:
+        raise asyncio.CancelledError from failure
+    return running.result(), bool(swallowed)
+
+
+async def settle_thread[**P, T](call: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
+    """`outlast_thread` 와 같되 그 사이 온 취소를 호출이 끝나자마자 올린다 (결과는 버린다).
+
+    올리는 취소는 받은 그대로라 취소 계수를 되돌리지 않는다 — ``asyncio.timeout`` 이 계수로
+    시간 초과와 바깥 취소를 가른다.
+    """
+    running = asyncio.ensure_future(asyncio.to_thread(call, *args, **kwargs))
+    if await _wait_through(running):
+        failure = running.exception()
+        raise asyncio.CancelledError from failure
+    return running.result()
+
+
+async def _wait_through(running: asyncio.Future[Any]) -> int:
+    """``running`` 이 끝날 때까지 기다리고, 그 사이 받아 삼킨 취소의 수를 돌려준다."""
+    swallowed = 0
+    while not running.done():
+        try:
+            await asyncio.wait({running})
+        except asyncio.CancelledError:
+            swallowed += 1
+    return swallowed

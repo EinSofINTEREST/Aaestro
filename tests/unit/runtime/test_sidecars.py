@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
 
 import pytest
@@ -17,6 +18,7 @@ from aaestro.runtime.sidecars import (
 )
 from tests.fixtures.builders import make_manifest
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.fixtures.waiting import spin, until
 
 PROXY = ProxyAttachment(container="aaestro-egress-1", alias="aaestro-egress")
 DEPLOYMENT = "dep-1"
@@ -978,3 +980,82 @@ async def test_adopt_without_agent_containers_leaves_the_network_to_be_hashed():
     await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
 
     assert sidecars.names.find(NameKind.NETWORK, DEPLOYMENT, "researcher") is None
+
+
+class LoopGuardedNames(InMemoryNames):
+    """이름 표가 이벤트 루프 스레드에서 불린 곳을 모은다 (#996) — 기록은 SQLite 저장소의 호출이다.
+
+    던지지 않고 모은다 — 해체 (`stop`) 는 이름 표 오류를 삼키고 남은 것으로 세므로 던지면 놓친다.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop_thread = threading.get_ident()
+        self.on_loop: list[str] = []
+
+    def _check(self, call: str) -> None:
+        if threading.get_ident() == self.loop_thread:
+            self.on_loop.append(call)
+
+    def ensure_name(self, row: NameRow) -> str:
+        self._check("ensure_name")
+        return super().ensure_name(row)
+
+    def names_of(self, deployment_id: str):
+        self._check("names_of")
+        return super().names_of(deployment_id)
+
+    def name_owner(self, name: str):
+        self._check("name_owner")
+        return super().name_owner(name)
+
+    def drop_names(self, deployment_id: str) -> None:
+        self._check("drop_names")
+        super().drop_names(deployment_id)
+
+
+async def test_start_adopt_and_stop_use_the_name_table_off_the_event_loop():
+    docker = FakeDockerClient()
+    prehash_sidecar(docker, DEPLOYMENT)
+    legacy_sidecar(docker, owner=DEPLOYMENT)
+    names = LoopGuardedNames()
+    sidecars = McpSidecars(docker, names=ContainerNames(names))
+
+    assert await sidecars.adopt(with_servers(SEARCH), deployment=DEPLOYMENT)
+    await sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT, reuse=True)
+    await sidecars.start(with_servers(SEARCH), {}, deployment="dep-2")
+    await sidecars.stop("researcher", deployment=DEPLOYMENT)
+    await sidecars.stop("researcher", deployment="dep-2")
+
+    assert names.on_loop == []
+    # 대역이 헛돌지 않았다 — 표에 이름이 적혔다 (스레드 검사를 거치지 않고 읽는다)
+    assert InMemoryNames.names_of(names, "dep-2")
+
+
+async def test_a_sidecar_start_canceled_while_naming_waits_for_the_name_write():
+    """이름 표 쓰기가 도는 사이 끊겨도 쓰기가 끝난 뒤에 끊긴다 (#996) — 해체의 drop_names 가
+    늦은 쓰기보다 먼저 와 끝난 배포의 이름 행이 되살아나지 않게."""
+
+    class HeldNames(InMemoryNames):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered, self.release = threading.Event(), threading.Event()
+
+        def ensure_name(self, row: NameRow) -> str:
+            self.entered.set()
+            self.release.wait(30)
+            return super().ensure_name(row)
+
+    names = HeldNames()
+    sidecars = McpSidecars(FakeDockerClient(), names=ContainerNames(names))
+    starting = asyncio.create_task(sidecars.start(with_servers(SEARCH), {}, deployment=DEPLOYMENT))
+    await until(names.entered.is_set)
+
+    try:
+        starting.cancel()
+        await spin(5)
+        assert not starting.done(), "이름 쓰기가 끝나기 전에 취소가 올라왔다"
+    finally:
+        names.release.set()  # 단언이 실패해도 막힌 worker 를 30초 붙잡지 않는다
+    with pytest.raises(asyncio.CancelledError):
+        await starting

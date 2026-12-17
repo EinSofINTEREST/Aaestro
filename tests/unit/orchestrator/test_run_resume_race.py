@@ -30,6 +30,7 @@ from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord, RunStore, SqliteRunStore
 from aaestro.orchestrator.submit import RunResult, RunSubmitter
 from tests.fixtures.topologies import make_mission, make_service
+from tests.fixtures.waiting import until
 from tests.unit.orchestrator.test_runs import FakeCatalog, FakeDeployments, FakeSubmitter, deployed
 
 MISSION = make_mission()
@@ -323,6 +324,19 @@ class Echo:
         return TaskResult.completed(task, output={})
 
 
+def started_drivers(runs: RunService) -> list[asyncio.Task[Any]]:
+    """`_drive` 가 띄운 태스크 — 응답 기록을 읽는 사이 끝나 ``drivers`` 에서 빠져도 남는다."""
+    started: list[asyncio.Task[Any]] = []
+    real = runs._drive  # noqa: SLF001
+
+    def drive(run_id: str, driver: Any, *args: Any) -> None:
+        real(run_id, driver, *args)
+        started.append(runs.drivers[run_id])
+
+    runs._drive = drive  # type: ignore[method-assign]  # noqa: SLF001
+    return started
+
+
 def _driving(store: RunStore, owner: str, clock: Clock, checkpointer: Any) -> RunService:
     submitter = RunSubmitter(
         runtime=Echo(),
@@ -354,8 +368,9 @@ async def test_a_resume_that_lost_its_lease_while_reading_leaves_the_new_owner_a
         assert store.reopen("m-1", "B", clock.now + DEFAULT_RUN_LEASE_S, now=clock.now)
 
     a = _driving(store, "A", clock, SlowRead(b_takes_over, found=found))
+    started = started_drivers(a)
     await a.resume("m-1")
-    outcomes = await asyncio.gather(*a.drivers.values(), return_exceptions=True)
+    outcomes = await asyncio.gather(*started, return_exceptions=True)
 
     assert len(outcomes) == 1 and isinstance(outcomes[0], AaestroError)
     found_record = store.get("m-1")
@@ -512,13 +527,16 @@ async def test_resume_overlapping_in_one_process_first_cleanup_keeps_the_newer_l
         store=store,
     )
     _renewals_fail(store)
+    # resume 은 기록을 스레드에서 다시 읽고 돌아온다 (#996) — 그 사이 드라이버가 끝나
+    # ``drivers`` 에서 빠질 수 있다 (임대가 곧바로 만료되는 대역)
+    started = started_drivers(runs)
 
     await runs.resume("m-1")
-    first = runs.drivers["m-1"]
+    first = started[0]
     await reads.arrived(1)
     await sleep.expired.wait()
     await runs.resume("m-1")  # 만료된 임대를 같은 프로세스가 다시 가져간다
-    second = runs.drivers["m-1"]
+    second = started[1]
     newer = store.get("m-1").lease_until
     await reads.arrived(2)
     del store.renew  # 저장소가 회복한다 — 메모리 저장소의 release 도 renew 를 거친다
@@ -690,15 +708,23 @@ async def test_resume_failing_after_a_renewal_lets_go_of_the_renewed_lease(make_
         store=store,
     )
 
+    reopened: list[float] = []
+    real_drive = runs._drive  # noqa: SLF001
+
+    def drive(run_id: str, driver: Any, *args: Any) -> None:
+        reopened.append(store.get(run_id).lease_until)  # 가져온 직후 · 구동 전의 임대
+        real_drive(run_id, driver, *args)
+
+    runs._drive = drive  # type: ignore[method-assign]  # noqa: SLF001
+    started = started_drivers(runs)
     await runs.resume("m-1")
-    reopened = store.get("m-1").lease_until
-    (outcome,) = await asyncio.gather(*runs.drivers.values(), return_exceptions=True)
+    (outcome,) = await asyncio.gather(*started, return_exceptions=True)
 
     assert isinstance(outcome, AaestroError) and outcome.code == ErrorCode.STOR_002
     assert renewed.done.is_set()
     found = store.get("m-1")
     assert (found.owner, found.lease_until) == ("A", 0.0)
-    assert reopened != 0.0
+    assert reopened and reopened[0] != 0.0
 
 
 SERVICE = make_service(state={"schema": "aaestro.graphs.schemas:ResearchState"})
@@ -870,13 +896,16 @@ async def test_resume_lost_lease_then_failing_read_leaves_the_newer_record_runni
         store=store,
     )
     _renewals_fail(store)
+    # resume 은 기록을 스레드에서 다시 읽고 돌아온다 (#996) — 그 사이 드라이버가 끝나
+    # ``drivers`` 에서 빠질 수 있다 (임대가 곧바로 만료되는 대역)
+    started = started_drivers(runs)
 
     await runs.resume("m-1")
-    first = runs.drivers["m-1"]
+    first = started[0]
     await reads.arrived(1)
     await sleep.expired.wait()
     await runs.resume("m-1")
-    second = runs.drivers["m-1"]
+    second = started[1]
     await reads.arrived(2)
     del store.renew
     reads.gates[0].set()
@@ -911,3 +940,155 @@ async def test_close_cancels_a_superseded_driver_still_running():
 
     assert first.cancelled() and second.cancelled()
     assert runs.superseded == set()
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_a_failed_resume_cleanup_held_off_the_loop_leaves_a_newer_resume_running(make_store):
+    """재개 준비가 실패해 임대를 놓은 뒤 failed 기록이 스레드에서 늦는 사이 (#996) 같은 프로세스의
+    새 재개가 그 run 을 다시 가져간다 — 늦은 정리가 새 재개의 running 기록을 failed 로 덮지
+    않는다."""
+    store, clock, reads = make_store(), Clock(), FailingFirstRead()
+    store.upsert(_mission("failed"))
+    runs = _driving(store, "A", clock, reads)
+    entered, held = threading.Event(), threading.Event()
+    real_fail = runs._fail  # noqa: SLF001
+
+    def late_fail(*args: Any) -> None:
+        entered.set()
+        held.wait(10)
+        real_fail(*args)
+
+    runs._fail = late_fail  # type: ignore[method-assign]  # noqa: SLF001
+    started = started_drivers(runs)
+
+    await runs.resume("m-1")
+    first = started[0]
+    await reads.arrived(1)
+    reads.gates[0].set()
+    assert await asyncio.to_thread(entered.wait, 10)
+    await runs.resume("m-1")  # 앞선 시도가 놓은 임대를 다시 가져간다
+    second = started[1]
+    await reads.arrived(2)
+    # 새 시도가 그 사이 끝나 결과를 남겼다 — 늦은 정리가 그 결과를 지우면 GET 이 state 를 잃는다
+    newer = RunResult(
+        run_id="m-1",
+        graph=MISSION.metadata.name,
+        mode=GraphMode.MISSION,
+        status=RunStatus.COMPLETED,
+    )
+    runs._remember("m-1", newer)  # noqa: SLF001
+    held.set()
+    (outcome,) = await asyncio.gather(first, return_exceptions=True)
+
+    assert isinstance(outcome, AaestroError) and outcome.code == ErrorCode.STOR_002
+    found = store.get("m-1")
+    assert (found.status, found.owner) == ("running", "A")
+    assert found.lease_until > 0.0
+    assert runs.results.get("m-1") is newer
+    second.cancel()
+    await asyncio.gather(second, return_exceptions=True)
+
+
+class LaterReadsFail(HeldReads):
+    """첫 읽기 (나중 재개 B) 는 선다 — 그 뒤의 읽기 (늦게 뜬 앞선 재개 A) 는 곧바로 오류다."""
+
+    async def aget_tuple(self, config: Any) -> Any:
+        if self.gates:
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_002, message="read failed"
+            )
+        return await super().aget_tuple(config)
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_a_resume_dispatched_after_a_newer_resume_took_the_run_leaves_it_running(make_store):
+    """A 가 가져온 뒤 구동을 띄우기 전에 멈춘 사이 (루프 정지) 임대가 지나 B 가 다시 가져간다 —
+    늦게 뜬 A 의 실패가 B 의 running 기록을 failed 로 덮지 않는다 (재개 횟수는 가져올 때 잰다)."""
+    store, clock, reads = make_store(), Clock(), LaterReadsFail()
+    store.upsert(_mission("failed"))  # 배포가 빈 옛 기록 — 재개가 가져온 뒤 배포를 채운다
+    runs = _driving(store, "A", clock, reads)
+    started = started_drivers(runs)
+    entered, held = threading.Event(), threading.Event()
+    real_pin = runs._pin  # noqa: SLF001
+
+    def pin(*args: Any, **kwargs: Any) -> None:
+        if not entered.is_set():  # A 의 것만 세운다 — 가져온 뒤 · 띄우기 전
+            entered.set()
+            held.wait(10)
+        real_pin(*args, **kwargs)
+
+    runs._pin = pin  # type: ignore[method-assign]  # noqa: SLF001
+
+    a = asyncio.ensure_future(runs.resume("m-1"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        clock.now = T0 + DEFAULT_RUN_LEASE_S + 1
+        await runs.resume("m-1")  # B
+        await reads.arrived(1)
+    finally:
+        held.set()
+    await a
+    b, late_a = started
+    (outcome,) = await asyncio.gather(late_a, return_exceptions=True)
+
+    assert isinstance(outcome, AaestroError) and outcome.code == ErrorCode.STOR_002
+    found = store.get("m-1")
+    assert found.status == "running"
+    b.cancel()
+    await asyncio.gather(b, return_exceptions=True)
+
+
+class WatchedLock:
+    """`_handover` 대역 — 다른 스레드가 쥔 동안 잡으려 하면 ``contended`` 가 선다."""
+
+    def __init__(self) -> None:
+        self.inner, self.contended = threading.Lock(), threading.Event()
+
+    def __enter__(self) -> None:
+        if not self.inner.acquire(blocking=False):
+            self.contended.set()
+            self.inner.acquire()
+
+    def __exit__(self, *_exc: object) -> None:
+        self.inner.release()
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_a_late_pin_does_not_revive_a_run_a_newer_resume_finished(make_store):
+    """A 가 가져온 뒤 배포를 채우는 사이 (읽기와 쓰기 사이) 임대가 지나 같은 프로세스의 B 가 다시
+    가져가 끝낸다 — A 가 읽어 둔 running 기록을 그대로 쓰면 끝난 run 이 되살아난다 (#996 리뷰)."""
+    store = make_store()
+    store.upsert(_mission("failed"))  # 배포가 빈 옛 기록 — 재개가 가져온 뒤 배포를 채운다
+    runs, submitter = _service(store, owner="A")
+    clock = submitter.manager.lease.clock
+    lock = runs._handover = WatchedLock()  # type: ignore[assignment]  # noqa: SLF001
+    entered, held, finished = threading.Event(), threading.Event(), threading.Event()
+    real_upsert, real_reopen = store.upsert, store.reopen
+
+    def upsert(record: RunRecord) -> bool:
+        if record.deployment_id and not entered.is_set():  # A 의 배포 채우기 — 읽은 뒤 · 쓰기 전
+            entered.set()
+            held.wait(10)
+        return real_upsert(record)
+
+    def reopen(*args: Any, **kwargs: Any) -> bool:
+        took = real_reopen(*args, **kwargs)
+        if took and entered.is_set():  # B 가 가져가 끝까지 돈다 (구동은 대역이 줄인다)
+            assert real_upsert(RunRecord(**{**store.get("m-1").__dict__, "status": "completed"}))
+            finished.set()
+        return took
+
+    store.upsert, store.reopen = upsert, reopen  # type: ignore[method-assign]
+    a = asyncio.ensure_future(runs.resume("m-1"))
+    try:
+        assert await asyncio.to_thread(entered.wait, 10)
+        clock.now = T0 + DEFAULT_RUN_LEASE_S + 1
+        b = asyncio.ensure_future(runs.resume("m-1"))
+        # B 가 가져가 끝냈거나 (A 가 락 밖에서 쓴다) A 의 쓰기를 기다린다 (락 안에서 쓴다)
+        await until(lambda: finished.is_set() or lock.contended.is_set())
+    finally:
+        held.set()
+    await asyncio.gather(a, b)
+    await asyncio.gather(*runs.drivers.values())
+
+    assert store.get("m-1").status == "completed"

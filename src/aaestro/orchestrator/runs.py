@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import threading
 import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -37,7 +38,7 @@ from aaestro.orchestrator.runstore import (
     refuse_version_drift,
 )
 from aaestro.orchestrator.telemetry import OrchestratorTelemetry
-from aaestro.resilience import cancel_all_and_wait
+from aaestro.resilience import cancel_all_and_wait, outlast_thread
 from aaestro.runtime.deployments import DeploymentStatus
 
 if TYPE_CHECKING:
@@ -224,6 +225,14 @@ class RunService:
     _resources: AsyncExitStack = field(default_factory=AsyncExitStack, init=False, repr=False)
     _sweeper: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     """만료된 승인 게이트를 닫는 주기 태스크 (#1004) — `open()` 이 띄우고 `close()` 가 끊는다."""
+    _handover: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    """재개의 가져오기 (`reopen`) 와 앞선 시도의 실패 기록 (`_fail`) 을 줄 세운다 — 생성은
+    서비스마다, 지키는 것은 `_attempts` 와 그 두 쓰기의 순서다. 둘 다 worker 스레드에서 돌아
+    (#996) 늦은 실패 기록이 같은 프로세스 (같은 소유자) 의 새 재개를 failed 로 덮을 수 있다."""
+    _attempts: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    """run 별 재개 횟수 — 드라이버가 뜰 때 읽어 두고 실패 기록이 더 나중 시도를 건드리지 않게 본다.
+    shortcut: 재개한 run 마다 정수 하나가 남는다 (지우지 않는다), 오래 사는 프로세스에서 커지면
+    정리한다."""
 
     async def open(self) -> None:
         """Open the checkpointer this service owns and start the approval timeout sweeper.
@@ -261,13 +270,18 @@ class RunService:
         bound = log.bind(graph=topology.metadata.name, run_id=run_id, mode=str(topology.spec.mode))
         if topology.spec.mode is GraphMode.SERVICE:
             await self.submitter.start_service(topology, initial_state, run_id=run_id)
+            # 루프 태스크가 첫 노드를 돌기 전에 배포를 남긴다 — await 를 두지 않는다 (#996 결정)
             self._pin(run_id, topology, overrides, deployment.deployment_id)
+            record = await asyncio.to_thread(self._record, run_id, topology)
         else:
             # 제출 응답이 돌아간 직후의 GET 이 404 면 안 된다 — 드라이버가 기록을
             # 남기기 전이라도 **여기서** 먼저 쓴다 (read-your-writes). 기록이 이미 있으면
             # (끝난 run 포함) checkpoint thread 가 겹친다 — 없을 때만 만드는 한 연산이라
             # 다른 프로세스의 같은 id 제출과 경합해도 하나만 이긴다 (#711)
-            until = self._announce(
+            attempt = self._attempts.get(run_id, 0)
+            # 쓰기와 구동 사이에서 끊기면 구동기 없는 running 이 남는다 — 취소는 띄운 뒤에 올린다
+            until, canceled = await outlast_thread(
+                self._announce,
                 run_id,
                 topology,
                 model_overrides=overrides,
@@ -279,12 +293,17 @@ class RunService:
                 lambda: self.submitter.submit(
                     topology, initial_state, run_id=run_id, announced=True, lease_until=until
                 ),
+                attempt,
             )
+            if canceled:
+                raise asyncio.CancelledError
+            # 응답은 구동이 조금 진행된 뒤의 기록일 수 있다
+            record = await asyncio.to_thread(self._record, run_id, topology)
         bound.info("run submitted", deployment_id=deployment.deployment_id)
-        return self._record(run_id, topology)
+        return record
 
     async def resume(self, run_id: str) -> RunRecord:
-        record = self.store.get(run_id)
+        record = await asyncio.to_thread(self.store.get, run_id)
         if record is None:
             raise AaestroError(
                 category=ErrorCategory.NOT_FOUND,
@@ -306,26 +325,46 @@ class RunService:
             # 재개된 run 은 새 id 일 수 있다 — 그것을 다시 재개할 때도 같은 모델 · 배포여야 한다.
             # 루프 태스크는 아직 돌지 않았다 (await 없이 여기 온다) — 첫 노드 전에 배포가 기록된다
             self._pin(resumed.run_id, topology, record.model_overrides, deployment_id)
+            resumed_record = await asyncio.to_thread(self._record, run_id, topology)
         else:
             # 재개 시작은 임대를 가져오는 조건부 갱신이다 — 끝난 run 이거나 소유자의 임대가 만료된
             # run 만 가져오고, 동시에 재개해도 가져온 쪽만 구동한다. 같은 checkpoint thread 를
             # 둘이 이어 쓰면 뒤엉킨다 (#723)
             lease = self.submitter.manager.lease
             until = lease.until()
-            if not self.store.reopen(run_id, lease.owner, until, now=lease.clock()):
+
+            def reopened() -> int | None:
+                """가져왔으면 이 시도의 재개 횟수 — 띄울 때 다시 읽으면 그 사이 가져간 나중 시도의
+                것일 수 있다."""
+                with self._handover:
+                    if not self.store.reopen(run_id, lease.owner, until, now=lease.clock()):
+                        return None
+                    attempt = self._attempts[run_id] = self._attempts.get(run_id, 0) + 1
+                if not record.deployment_id:
+                    # 옛 기록 — 이제 소유자라 빈 배포를 채울 수 있다 (저장소는 빈 값만 채운다)
+                    self._pin(run_id, topology, {}, deployment_id, attempt=attempt)
+                return attempt
+
+            # 가져온 뒤 구동 전에 끊기면 구동기 없는 running 이 남는다 — 취소는 띄운 뒤에 올린다
+            took, canceled = await outlast_thread(reopened)
+            if took is None:
+                if canceled:
+                    raise asyncio.CancelledError
                 raise AaestroError(
                     category=ErrorCategory.GRAPH,
                     code=ErrorCode.GRAPH_006,
                     message="run is still running under a live lease",
                     details={"run_id": run_id, "graph": record.graph},
                 )
-            if not record.deployment_id:
-                # 옛 기록 — 이제 소유자라 빈 배포를 채울 수 있다 (저장소는 빈 값만 채운다)
-                self._pin(run_id, topology, {}, deployment_id)
             self.results.pop(run_id, None)
-            self._drive(run_id, lambda: self.submitter.resume(topology, run_id, lease_until=until))
+            self._drive(
+                run_id, lambda: self.submitter.resume(topology, run_id, lease_until=until), took
+            )
+            if canceled:
+                raise asyncio.CancelledError
+            resumed_record = await asyncio.to_thread(self._record, run_id, topology)
         log.info("run resumed", graph=record.graph, run_id=run_id, mode=record.mode)
-        return self._record(run_id, topology)
+        return resumed_record
 
     async def decide(
         self,
@@ -351,7 +390,7 @@ class RunService:
                 다른 결정이 먼저 이김 · 그래프 버전이 바뀜), ``GRAPH_001`` (재개할 슬롯이 없음 —
                 결정을 기록하지 않는다).
         """
-        record = self._known(run_id)
+        record = await asyncio.to_thread(self._known, run_id)
         patch = dict(state_patch or {})
         if verdict not in DECIDABLE_VERDICTS:
             raise _decision_refused("unknown verdict", field="verdict")
@@ -384,15 +423,32 @@ class RunService:
         # 가져가 기록된 결정이 실패로 끝난다. 재개의 핸들이 이어받고, 그 전에 끝나면 (결정 패배 ·
         # 예외 · 드라이버 실패 · 시작 전 취소) 놓는다 (넘어간 뒤의 release 는 무시)
         reservation = self.submitter.manager.reserve(topology) if resumed else None
+
+        def recorded() -> int | None:
+            """이겼으면 이 시도의 재개 횟수 (`reopened` 와 같다)."""
+            with self._handover:
+                if not self.store.decide(
+                    run_id, gate_id, decision, owner=lease.owner, lease_until=until
+                ):
+                    return None
+                return self._attempts.get(run_id, 0)
+
         try:
-            if not self.store.decide(
-                run_id, gate_id, decision, owner=lease.owner, lease_until=until
-            ):
+            # 결정이 기록된 뒤 이어가기 전에 끊기면 게이트는 닫히고 구동은 뜨지 않는다 — 취소는
+            # 이어가기를 띄운 뒤에 올린다
+            attempt, canceled = await outlast_thread(recorded)
+            if attempt is None:
+                if canceled:
+                    raise asyncio.CancelledError
                 raise _not_waiting(record)
-            self._decided(record, node_id, gate_id, decision)
+            # 기록된 결정은 되돌릴 수 없다 — 배포 채우기가 실패해도 감사 로그 · 메트릭은 먼저 남긴다
+            self._decided(record, node_id, gate_id, decision, attempt)
+            if reservation is not None and not record.deployment_id:
+                _, late = await outlast_thread(
+                    self._pin, run_id, topology, {}, deployment_id, attempt=attempt
+                )
+                canceled = canceled or late
             if reservation is not None:
-                if not record.deployment_id:
-                    self._pin(run_id, topology, {}, deployment_id)
                 self.results.pop(run_id, None)
                 answer = {"verdict": verdict, "patch": patch}
                 if topology.spec.mode is GraphMode.SERVICE:
@@ -404,22 +460,26 @@ class RunService:
                         command=Command(resume=answer),
                         reservation=reservation,
                     )
-                    return decision
-                self._drive(
-                    run_id,
-                    lambda: self.submitter.resume(
-                        topology,
+                else:
+                    self._drive(
                         run_id,
-                        lease_until=until,
-                        command=Command(resume=answer),
-                        reservation=reservation,
-                    ),
-                )
-                self.drivers[run_id].add_done_callback(lambda _: reservation.release())
+                        lambda: self.submitter.resume(
+                            topology,
+                            run_id,
+                            lease_until=until,
+                            command=Command(resume=answer),
+                            reservation=reservation,
+                        ),
+                        attempt,
+                    )
+                    self.drivers[run_id].add_done_callback(lambda _: reservation.release())
         except BaseException:
             if reservation is not None:
                 reservation.release()
             raise
+        # 미룬 취소는 try 밖에서 올린다 — 안에서 올리면 구동기가 넘겨받기 전에 예약을 놓는다
+        if canceled:
+            raise asyncio.CancelledError
         return decision
 
     async def drain(self, run_id: str) -> RunRecord:
@@ -431,26 +491,40 @@ class RunService:
         Raises:
             AaestroError: ``NF_001`` if the run is unknown.
         """
-        if not self.store.request_drain(run_id):
-            raise AaestroError(
-                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown run"
-            )
-        # 플래그를 **먼저** 쓴다 (이미 대기 중이어도) — 그 뒤의 park 는 플래그를 보고 스스로
-        # 닫히므로 (`RunStore.park`) 그 뒤에 읽은 대기 게이트만 닫으면 된다. 닫기가 지면 남이 그
-        # 게이트를 결정한 것이고, 이어간 구동의 다음 park 는 플래그를 보고 닫힌다 — 재시도는 없다
-        record = self._known(run_id)
-        if record.status == WAITING_HUMAN and record.gate is not None:
-            lease = self.submitter.manager.lease
+        lease = self.submitter.manager.lease
+
+        def drained() -> tuple[RunRecord, GateDecision | None]:
+            if not self.store.request_drain(run_id):
+                raise AaestroError(
+                    category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown run"
+                )
+            # 플래그를 **먼저** 쓴다 (이미 대기 중이어도) — 그 뒤의 park 는 플래그를 보고 스스로
+            # 닫히므로 (`RunStore.park`) 그 뒤에 읽은 대기 게이트만 닫으면 된다. 닫기가 지면 남이
+            # 그 게이트를 결정한 것이고, 이어간 구동의 다음 park 는 플래그를 보고 닫힌다 — 재시도는
+            # 없다
+            record = self._known(run_id)
+            if record.status != WAITING_HUMAN or record.gate is None:
+                return record, None
             decision = GateDecision(
                 verdict="drained", decided_by="operator", decided_at=lease.clock()
             )
-            if self.store.decide(
+            won = self.store.decide(
                 run_id, record.gate.gate_id, decision, owner=lease.owner, lease_until=0.0
-            ):
-                self._decided(record, record.gate.node_id, record.gate.gate_id, decision)
-        return self._known(run_id)
+            )
+            return record, decision if won else None
 
-    def expire_gates(self) -> int:
+        # 닫힌 run 은 다시 가져와야 또 대기한다 — 닫기 전에 재개 횟수를 잰다 (`_close_local`)
+        attempt = self._attempts.get(run_id, 0)
+        # 대기 중인 run 에는 플래그를 읽을 구동기가 없다 — 끊기면 게이트가 열린 채 남으므로 닫고
+        # 센 뒤에 취소를 올린다
+        (record, decision), canceled = await outlast_thread(drained)
+        if decision is not None and record.gate is not None:
+            self._decided(record, record.gate.node_id, record.gate.gate_id, decision, attempt)
+        if canceled:
+            raise asyncio.CancelledError
+        return await asyncio.to_thread(self._known, run_id)
+
+    async def expire_gates(self) -> int:
         """Close every approval gate whose ``approval_timeout_s`` has passed (#1004).
 
         마감 (``Gate.deadline``) 이 지난 대기 게이트를 ``timeout`` 결정 (``decided_by:
@@ -467,16 +541,23 @@ class RunService:
         lease = self.submitter.manager.lease
         now = lease.clock()
         closed = 0
-        for record in self.store.waiting():
+        for record in await asyncio.to_thread(self.store.waiting):
             gate = record.gate
             if record.status != WAITING_HUMAN or gate is None or gate.deadline is None:
                 continue
             if gate.deadline > now:
                 continue
             decision = GateDecision(verdict="timeout", decided_by=TIMEOUT_DECIDER, decided_at=now)
+            attempt = self._attempts.get(record.run_id, 0)  # 닫기 전에 잰다 (`_close_local`)
             try:
-                won = self.store.decide(
-                    record.run_id, gate.gate_id, decision, owner=lease.owner, lease_until=0.0
+                # 닫힌 뒤 끊기면 다음 훑기는 그 run 을 고르지 않는다 — 세고 나서 취소를 올린다
+                won, canceled = await outlast_thread(
+                    self.store.decide,
+                    record.run_id,
+                    gate.gate_id,
+                    decision,
+                    owner=lease.owner,
+                    lease_until=0.0,
                 )
             except AaestroError as err:
                 log.warning(
@@ -489,8 +570,10 @@ class RunService:
                 )
                 continue
             if won:
-                self._decided(record, gate.node_id, gate.gate_id, decision)
+                self._decided(record, gate.node_id, gate.gate_id, decision, attempt)
                 closed += 1
+            if canceled:
+                raise asyncio.CancelledError
         return closed
 
     async def _sweep_gates(self) -> None:
@@ -498,7 +581,7 @@ class RunService:
         lease = self.submitter.manager.lease
         while True:
             try:
-                self.expire_gates()
+                await self.expire_gates()
             except Exception as err:  # 기록하고 다음 주기에 다시 훑는다 — 태스크를 끝내지 않는다
                 log.warning(
                     "approval gate sweep failed",
@@ -511,7 +594,12 @@ class RunService:
             await lease.sleep(APPROVAL_SWEEP_INTERVAL_S)
 
     def _decided(
-        self, record: RunRecord, node_id: str, gate_id: str, decision: GateDecision
+        self,
+        record: RunRecord,
+        node_id: str,
+        gate_id: str,
+        decision: GateDecision,
+        attempt: int,
     ) -> None:
         """기록된 결정의 감사 로그 · 메트릭 — 끝나는 결정은 run 종료로도 센다. 값은 싣지 않는다."""
         log.info(
@@ -525,7 +613,7 @@ class RunService:
             patched_fields=list(decision.patched_fields),
         )
         if decision.verdict not in RESUMING_VERDICTS:
-            self._close_local(record.run_id)
+            self._close_local(record.run_id, attempt)
         metrics = self.submitter.metrics
         if metrics is None:
             return
@@ -534,11 +622,15 @@ class RunService:
         if decision.verdict not in RESUMING_VERDICTS:
             telemetry.run_closed(status=str(RunStatus.STOPPED))
 
-    def _close_local(self, run_id: str) -> None:
+    def _close_local(self, run_id: str, attempt: int) -> None:
         """닫기가 성공한 자리에서 이 프로세스의 대기 핸들 · 결과를 ``stopped`` 로 맞춘다 (#1052).
 
         저장소를 다시 읽지 않는다 — 닫혔다는 것을 이미 알고, 재조회가 실패해도 맞춰야 한다.
+        ``attempt`` 는 닫기 전에 잰 재개 횟수다 — 닫은 run 이 다시 대기하려면 재개가 가져와야 하므로
+        그 사이 바뀌었으면 지금의 대기 핸들 · 결과는 닫은 게이트의 것이 아니다 (#996 리뷰).
         """
+        if self._attempts.get(run_id, 0) != attempt:
+            return
         local = self.submitter.manager.runs.get(run_id)
         if local is not None and local.status is RunStatus.WAITING_HUMAN:
             # service 는 park 직후 done callback 전에는 슬롯을 아직 쥔다 — 먼저 돌려줘야 callback 이
@@ -556,7 +648,7 @@ class RunService:
 
     async def gate_values(self, run_id: str) -> dict[str, Any]:
         """The state a parked run's approval gate decides on (``RunSubmitter.gate_values``)."""
-        record = self._known(run_id)
+        record = await asyncio.to_thread(self._known, run_id)
         return await self.submitter.gate_values(self.catalog.graph(record.graph), run_id)
 
     async def checkpoints(
@@ -569,7 +661,7 @@ class RunService:
 
         **전제**: 호출자가 fork 할 수 있는 run 인지 먼저 거른다 — durable checkpointer.
         """
-        record = self._known(run_id)
+        record = await asyncio.to_thread(self._known, run_id)
         return await self.submitter.checkpoints(
             self.catalog.graph(record.graph), run_id, iteration=record.iteration, only=iteration
         )
@@ -605,7 +697,7 @@ class RunService:
                 checkpoint · 상속 별칭이 겹치거나 형식이 틀림), ``GRAPH_006`` (새 run id 에 기록이
                 있음).
         """
-        record = self._known(run_id)
+        record = await asyncio.to_thread(self._known, run_id)
         topology = with_recorded_overrides(self.catalog.graph(record.graph), record.model_overrides)
         # 기록을 만들기 전에 거른다 — 틀린 요청이 failed run 기록을 남기지 않게
         point = await self.submitter.fork_point(
@@ -618,8 +710,15 @@ class RunService:
         )
         deployment_id = record.deployment_id or self._sole_ready_deployment(record)
         forked = new_run_id or f"run-{uuid.uuid4().hex[:12]}"
-        inherited = self._inheritance(record, forked, topology) if inherit_run_memory else ()
-        until = self._announce(
+        inherited = (
+            await asyncio.to_thread(self._inheritance, record, forked, topology)
+            if inherit_run_memory
+            else ()
+        )
+        attempt = self._attempts.get(forked, 0)
+        # 기록 뒤에 끊기면 아래 정리 경로가 그 running 기록을 닫는다 — 쓰기가 끝난 뒤에
+        until, canceled = await outlast_thread(
+            self._announce,
             forked,
             topology,
             model_overrides=record.model_overrides,
@@ -632,6 +731,8 @@ class RunService:
             iteration=point.iteration or 0,
         )
         try:
+            if canceled:
+                raise asyncio.CancelledError
             until = await self.submitter.prepare_fork(
                 topology, point, run_id=forked, lease_until=until
             )
@@ -642,13 +743,18 @@ class RunService:
             # 방금 만든 running 기록을 닫는다. GRAPH_006 (준비 중 임대를 잃었다) 은
             # 그 기록이 이제 남의 것이라는 뜻이다
             if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
-                self._fail(forked)
+                # 두 번째 취소가 와도 기록을 닫을 때까지 기다린다 — 올리는 것은 원래 예외다
+                await outlast_thread(self._fail, forked, attempt)
+                if self._attempts.get(forked, 0) == attempt:  # 나중 시도의 결과는 그 시도의 것이다
+                    self.results.pop(forked, None)  # 루프의 상태라 스레드 밖에서 지운다
             raise
         if point.iteration is None:
             self._drive(
                 forked,
                 lambda: self.submitter.fork(topology, point, run_id=forked, lease_until=until),
+                attempt,
             )
+        forked_record = await asyncio.to_thread(self._record, forked, topology)
         # patch 값은 싣지 않는다 — 키 수만
         log.info(
             "run forked",
@@ -661,7 +767,7 @@ class RunService:
             # service run 로그는 iteration 을 싣는다 (05 Per-Component Required Fields)
             **({} if point.iteration is None else {"iteration": point.iteration}),
         )
-        return self._record(forked, topology)
+        return forked_record
 
     async def steer(
         self,
@@ -744,7 +850,7 @@ class RunService:
                     log.warning("approval gate sweeper ended with an error", exc_info=err)
                     continue
                 run_id = task.get_name()
-                record = self._lookup_for_log(run_id)
+                record = await asyncio.to_thread(self._lookup_for_log, run_id)
                 # 드라이버가 이미 ERROR 로 남긴 실패다 — 종료 경로의 반복이라 WARN
                 log.warning(
                     "run driver failed while closing",
@@ -913,8 +1019,20 @@ class RunService:
         topology: GraphTopology,
         model_overrides: Mapping[str, Mapping[str, Any]],
         deployment_id: str,
+        *,
+        attempt: int | None = None,
     ) -> None:
-        """run 기록에 override · 배포를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다."""
+        """run 기록에 override · 배포를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다.
+
+        ``attempt`` 는 run 을 가져온 시도의 재개 횟수다 — 주면 읽기와 쓰기를 `_handover` 안에서 하고
+        그 사이 같은 프로세스의 다른 재개가 다시 가져갔으면 쓰지 않는다. 읽어 둔 기록을 그대로 다시
+        쓰므로, 나중 시도가 끝낸 run 을 옛 running 으로 되살리지 않게 (#996 리뷰).
+        """
+        if attempt is not None:
+            with self._handover:
+                if self._attempts.get(run_id, 0) == attempt:
+                    self._pin(run_id, topology, model_overrides, deployment_id)
+            return
         record = self.store.get(run_id)
         if record is None:
             # 슬롯이 다른 저장소를 보면 여기가 첫 기록이다 — 빠뜨리면 resume 이 manifest 모델로 돈다
@@ -960,7 +1078,15 @@ class RunService:
         while len(self.results) > self.max_results:
             self.results.popitem(last=False)
 
-    def _fail(self, run_id: str) -> None:
+    def _fail(self, run_id: str, attempt: int) -> None:
+        """``attempt`` (드라이버가 뜰 때의 재개 횟수) 의 running 기록을 failed 로 닫는다."""
+        with self._handover:
+            # 그 사이 같은 프로세스의 재개가 다시 가져갔다 — 기록은 그 시도의 것이다
+            if self._attempts.get(run_id, 0) != attempt:
+                return
+            self._fail_record(run_id)
+
+    def _fail_record(self, run_id: str) -> None:
         record = self.store.get(run_id)
         if record is None or record.status != str(RunStatus.RUNNING):
             return
@@ -985,16 +1111,22 @@ class RunService:
                 run_id=run_id,
                 error_code=ErrorCode.GRAPH_006,
             )
-        self.results.pop(run_id, None)
 
-    def _drive(self, run_id: str, driver: Callable[[], Awaitable[RunResult]]) -> None:
+    def _drive(
+        self,
+        run_id: str,
+        driver: Callable[[], Awaitable[RunResult]],
+        attempt: int | None = None,
+    ) -> None:
         """mission 드라이버를 이 서비스 소유의 태스크로 띄운다 — 결과는 끝나는 순간 기록된다.
 
         done-callback 은 `gather` 보다 늦게 돌 수 있어 결과가 잠시 비어 보인다 —
         결과 기록을 코루틴 안에 두면 태스크 완료가 곧 기록 완료다. 드라이버는
         **팩토리**로 받는다: 태스크가 시작 전에 취소되면 미리 만든 코루틴은 한 번도
-        await 되지 않은 채 버려진다.
+        await 되지 않은 채 버려진다. ``attempt`` 는 이 구동이 run 을 가져온 때의 재개 횟수다
+        (`_fail`) — 호출자가 가져온 그 자리에서 잰 값을 넘긴다. 생략하면 지금 값이다 (테스트용).
         """
+        taken = self._attempts.get(run_id, 0) if attempt is None else attempt
 
         async def run() -> RunResult:
             try:
@@ -1007,7 +1139,12 @@ class RunService:
                 # 아니라는 뜻이라 건드리지 않는다
                 if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
                     try:
-                        self._fail(run_id)
+                        # 종료가 끊어도 기록이 끝날 때까지 기다린다 — 종료 뒤에 쓰지 않게
+                        _, canceled = await outlast_thread(self._fail, run_id, taken)
+                        if self._attempts.get(run_id, 0) == taken:  # 나중 시도의 결과는 남긴다
+                            self.results.pop(run_id, None)  # 루프의 상태라 스레드 밖에서 지운다
+                        if canceled:
+                            raise asyncio.CancelledError from err
                     except Exception as fail_err:  # noqa: BLE001 — 기록 실패가 구동 실패를 가리지 않는다 (#813)
                         # 예외 문자열은 싣지 않는다 — 저장소 오류에 값이 섞일 수 있다
                         log.warning(

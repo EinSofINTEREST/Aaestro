@@ -22,7 +22,7 @@ from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCategory, Erro
 from aaestro.core.manifest import ResourceSpec
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
-from aaestro.resilience import cancel_and_wait
+from aaestro.resilience import cancel_and_wait, settle_thread
 from aaestro.runtime.control import ControlClient
 from aaestro.runtime.docker.engine import (
     AGENT_LABEL,
@@ -368,13 +368,11 @@ class AgentLauncher:
             # 그룹 선언은 컨테이너가 못 본다 — 읽는 쪽이 바이트 값만 넘긴다. 재시작이 이 start 를
             # 다시 지나므로 지금의 선언을 따른다
             quotas = None if self.groups is None else artifact_quota_env(manifest, self.groups)
-            chosen = self.names.agent(deployment, agent, replica)
-            # 사이드카 주소는 표의 이름이다 — 프록시 없는 agentd 가 이것으로 부른다 (#889)
-            sidecar_hosts = {
-                s.name: self.names.sidecar(deployment, agent, s.name)
-                for s in manifest.spec.mcp.servers
-                if s.sidecar is not None
-            }
+            # 이름 표는 루프 밖에서 읽고 쓴다 (#996). 끊겨도 쓰기가 끝난 뒤에 취소를 올린다 —
+            # 되감기의 drop_names 가 늦은 쓰기보다 먼저 와 끝난 배포의 행이 되살아나지 않게
+            chosen, sidecar_hosts = await settle_thread(
+                self._names_for, manifest, deployment, replica
+            )
             spec = build_container_spec(
                 manifest,
                 env={
@@ -479,6 +477,17 @@ class AgentLauncher:
                     elif not started and not replacing and self._token_unheld(deployment, agent):
                         # 첫 기동이 취소 · 실패했고 되감기가 멈출 레플리카도 없다 — 발급만 남은 토큰
                         self.issuer.forget(deployment, agent)
+
+    def _names_for(
+        self, manifest: AgentManifest, deployment: str, replica: int
+    ) -> tuple[str, dict[str, str]]:
+        """레플리카의 컨테이너 이름과 사이드카 주소 (서버 → 표의 이름, #889) — 표를 읽고 쓴다."""
+        agent = manifest.name
+        return self.names.agent(deployment, agent, replica), {
+            s.name: self.names.sidecar(deployment, agent, s.name)
+            for s in manifest.spec.mcp.servers
+            if s.sidecar is not None
+        }
 
     def _token_unheld(self, deployment: str, agent: str) -> bool:
         """이 (배포, 에이전트) 의 토큰을 쥘 것이 없다 (레플리카 · 넘겨받은 컨테이너 · 정리 중 기동).
@@ -1346,7 +1355,9 @@ class AgentLauncher:
             declared = server.sidecar.resources or ResourceSpec()
             try:
                 # 표 조회도 안에 둔다 — 읽지 못하면 이 레플리카만 붙이지 않는다 (재부착은 계속)
-                recorded = self.names.find(NameKind.SIDECAR, deployment, agent, server.name)
+                recorded = await asyncio.to_thread(
+                    self.names.find, NameKind.SIDECAR, deployment, agent, server.name
+                )
                 container_id = (
                     None
                     if recorded is None

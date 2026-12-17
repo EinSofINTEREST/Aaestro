@@ -3339,29 +3339,29 @@ async def test_a_rolled_back_start_still_settling_keeps_its_port_until_the_clean
     assert port_of(ports, "alpha") is None
 
 
-async def test_provision_out_of_ports_releases_only_what_it_allocated(workspace, healthy, docker):
+async def test_provision_out_of_ports_releases_only_what_it_allocated(
+    workspace, healthy, docker, monkeypatch
+):
     """범위가 마르면 이번에 새로 잡은 포트만 돌려준다 — 같은 키가 이미 쥐던 포트는 주인의 것.
 
-    #686 의 이웃 결함.
+    #686 의 이웃 결함. 할당은 배포 (`_start`) 가 루프에서 한다 (#996).
     """
+    import uuid
+
     wired_workspace(workspace)
     manager = wired_manager(workspace, docker)
     ports = manager.launcher.ports
     assert ports is not None
-    owned = ports.allocate("dep-probe", "alpha")  # 정리 중인 기동 · 넘겨받은 컨테이너가 쥔 자리
+    fixed = uuid.UUID(int=0xABC)
+    monkeypatch.setattr(uuid, "uuid4", lambda: fixed)
+    deployment_id = f"dep-{fixed.hex[:12]}"
+    owned = ports.allocate(deployment_id, "alpha")  # 정리 중인 기동 · 넘겨받은 컨테이너가 쥔 자리
     low, high = ports.port_range
     for i in range(high - low):  # beta 몫이 남지 않게 채운다
-        ports.allocate("dep-probe", f"filler{i}")
-    topology = manager.catalog.graph("wired")
+        ports.allocate(deployment_id, f"filler{i}")
 
     with pytest.raises(AaestroError) as excinfo:
-        manager._provision(  # noqa: SLF001
-            topology,
-            manager._agents_of(topology),
-            deployment_id="dep-probe",
-            a2a_secret="s",  # noqa: SLF001
-            stewards={},
-        )
+        await manager.deploy("wired")
 
     assert excinfo.value.code == ErrorCode.RT_001
     assert port_of(ports, "alpha") == owned, "되돌림이 이미 쥐던 포트를 놓았다"
@@ -5939,6 +5939,7 @@ def test_a_decision_declaring_agent_reaches_its_provider_through_the_proxy(manag
         deployment_id="dep-probe",
         a2a_secret="s",
         stewards={},
+        ports={},
         credentials={"alpha": "c-a", "beta": "c-b"},
     )
 

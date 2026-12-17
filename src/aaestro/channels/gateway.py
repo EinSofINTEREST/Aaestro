@@ -111,6 +111,8 @@ class Gateway:
         try:
             await self._adapter.connect()
             queue: asyncio.Queue[InboundMessage] = asyncio.Queue()
+            for message in await self._store.interrupted(self._channel.name):
+                await self._abandon(message)
             for message in await self._store.pending(self._channel.name):
                 queue.put_nowait(message)
             try:
@@ -128,6 +130,23 @@ class Gateway:
                 await self._adapter.close()
             except Exception as err:  # noqa: BLE001 — close 실패가 원 예외 · 취소를 가리지 않게
                 self._log.warning("channel adapter close failed", cause=type(err).__name__)
+
+    async def _abandon(self, message: InboundMessage) -> None:
+        """Close a message whose agent call was interrupted by a crash — notice once, no re-call.
+
+        호출 중에 죽은 메시지는 에이전트가 받았는지 알 수 없어 다시 부르지 않는다. 안내 전송이
+        실패해도 done 으로 닫는다 — 재시작마다 안내를 반복하지 않는다.
+        """
+        log = self._log.bind(chat=message.chat, platform_user=message.user)
+        log.error("channel agent call interrupted by restart, not retried")
+        # 먼저 닫고 안내한다 — 닫기 실패는 다음 재시작에 맡기고, 안내는 많아야 한 번이다
+        try:
+            await self._store.mark_done(self._channel.name, message.delivery_key)
+        except AaestroError as err:
+            log.error("channel message could not be marked done", error_code=err.code)
+            return
+        await self._notify_failure(message, None, log)
+        self._counters[INBOUND, FAILED].inc()
 
     async def _receive(self, queue: asyncio.Queue[InboundMessage]) -> None:
         while True:
@@ -168,6 +187,8 @@ class Gateway:
         log = self._log.bind(chat=message.chat, platform_user=message.user)
         try:
             status = await self._dispatch(message, log)
+            if status is None:
+                return
         except AaestroError as err:
             http_status = err.details.get("http_status")
             extra = {} if http_status is None else {"http_status": http_status}
@@ -187,8 +208,8 @@ class Gateway:
             log.error("channel message could not be marked done", error_code=err.code)
         self._counters[INBOUND, status].inc()
 
-    async def _dispatch(self, message: InboundMessage, log: Any) -> str:
-        """The inbound status to count."""
+    async def _dispatch(self, message: InboundMessage, log: Any) -> str | None:
+        """The inbound status to count; None leaves the message pending (nothing was called)."""
         if message.user not in self._allow:
             log.warning(
                 "channel message from a user outside the allow list",
@@ -263,7 +284,7 @@ class Gateway:
             return None
         return str(ready[0])
 
-    async def _invoke(self, message: InboundMessage, target: BindingTarget, log: Any) -> str:
+    async def _invoke(self, message: InboundMessage, target: BindingTarget, log: Any) -> str | None:
         log = log.bind(agent=str(target.agent))
         try:
             return await self._invoke_agent(message, target, log)
@@ -277,10 +298,17 @@ class Gateway:
         shown = f" ({code})" if isinstance(code, str) and code in ErrorCode else ""
         await self._reply(message, FAILURE_NOTICE.format(code=shown), log)
 
-    async def _invoke_agent(self, message: InboundMessage, target: BindingTarget, log: Any) -> str:
+    async def _invoke_agent(
+        self, message: InboundMessage, target: BindingTarget, log: Any
+    ) -> str | None:
         agent = str(target.agent)
-        # shortcut: direct invoke 는 멱등 키가 없다 — invoke 뒤 mark_done 전에 죽으면 재시작 때
-        # 다시 호출된다, #367 의 전달 기록이 들어올 때 닫는다
+        # 호출 전에 표식을 남긴다 — 호출 뒤 done 전에 죽으면 재시작이 다시 부르지 않고 안내한다
+        try:
+            await self._store.mark_invoking(self._channel.name, message.delivery_key)
+        except AaestroError as err:
+            # 아무것도 부르지 않았다 — 닫지 않고 pending 으로 남겨 재시작이 정상 처리하게 한다
+            log.error("channel message could not be marked invoking", error_code=err.code)
+            return None
         result = await self._control.invoke_agent(
             agent, {target.input_key: message.text}, deployment=target.deployment
         )

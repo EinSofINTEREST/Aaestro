@@ -55,6 +55,7 @@ from aaestro.decision import (
 from aaestro.protocols.a2a.allowlist import ALLOW_TOKEN_MODE_ENV, admit_token_mode
 from aaestro.protocols.mcp.transport import MCP_PROXY_URL_ENV
 from aaestro.resilience import retrying
+from aaestro.resilience import settle_thread as _settle
 from aaestro.runtime.docker.engine import AGENT_LABEL, ContainerHandle
 from aaestro.runtime.images import image_tag
 from aaestro.runtime.launcher import LaunchedAgent, MemoryEndpoint
@@ -275,34 +276,44 @@ def _now() -> str:
 
 
 class InMemoryDeploymentStore(InMemoryNames):
-    """테스트/단일 프로세스용."""
+    """테스트/단일 프로세스용.
+
+    배포 기록도 상속받은 ``_lock`` (이름 표와 같은 RLock) 이 지킨다 — worker 스레드에서
+    불리므로 (#996) 확인과 쓰기 · 순회가 겹치지 않게. 재진입은 ``create`` · ``replace`` →
+    ``upsert`` 때문이다.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self._records: dict[str, DeploymentRecord] = {}
 
     def upsert(self, record: DeploymentRecord) -> None:
-        self._records[record.deployment_id] = record
+        with self._lock:
+            self._records[record.deployment_id] = record
 
     def get(self, deployment_id: str) -> DeploymentRecord | None:
-        return self._records.get(deployment_id)
+        with self._lock:
+            return self._records.get(deployment_id)
 
     def create(self, record: DeploymentRecord) -> bool:
-        """한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
-        if record.deployment_id in self._records:
-            return False
-        self.upsert(record)
-        return True
+        """잠금 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
+        with self._lock:
+            if record.deployment_id in self._records:
+                return False
+            self.upsert(record)
+            return True
 
     def replace(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
-        stored = self._records.get(seen.deployment_id)
-        if stored is None or _version(stored) != _version(seen):
-            return False
-        self.upsert(record)
-        return True
+        with self._lock:
+            stored = self._records.get(seen.deployment_id)
+            if stored is None or _version(stored) != _version(seen):
+                return False
+            self.upsert(record)
+            return True
 
     def list(self) -> Sequence[DeploymentRecord]:
-        return sorted(self._records.values(), key=lambda r: r.updated_at)
+        with self._lock:
+            return sorted(self._records.values(), key=lambda r: r.updated_at)
 
 
 _SCHEMA = """
@@ -991,7 +1002,9 @@ class DeploymentManager:
         """선언 잠금 안에서 검증하고 STARTING 기록을 만든다 — 저장소 호출은 ``held`` 스레드로."""
         async with self._declarations_held(graph_name):
             overrides = dict(model_overrides or {})
-            topology = self.catalog.graph(graph_name).with_model_overrides(overrides)
+            # 선언 파일을 읽는다 — 아래 검증과 같이 이 배포의 스레드에서 끝까지 (#996)
+            graph = await _settle_on(held, self.catalog.graph, graph_name)
+            topology = graph.with_model_overrides(overrides)
             # 모듈 로드가 파일을 훑는다 — 취소돼도 끝까지 기다려 선언 잠금이 먼저 풀리지 않게 한다
             report = await _settle_on(
                 held,
@@ -1008,7 +1021,7 @@ class DeploymentManager:
                     details={"graph": graph_name, "findings": [f.message for f in report.findings]},
                 )
 
-            manifests = self._agents_of(topology)
+            manifests = await _settle_on(held, self._agents_of, topology)
             # 기록을 남기기 전에 — 거절된 배포는 실패한 배포가 아니라 시작되지 않은 배포다
             await _settle_on(held, self._check_images, manifests)
             _check_volume_paths(manifests)
@@ -1110,14 +1123,38 @@ class DeploymentManager:
         try:
             credentials = self._issue_identities(manifests, deployment_id, graph_name)
             stewards = await self._running_stewards()
-            provisions = self._provision(
-                topology,
-                manifests,
-                deployment_id=deployment_id,
-                a2a_secret=record.a2a_secret,
-                stewards=stewards,
-                credentials=credentials,
-            )
+            # 포트는 루프에서 잡는다 — 할당기는 루프의 상태다. 이름 표 · 마운트 · 빌드 기록을 읽는
+            # 배선은 스레드에서 (#996)
+            ports: dict[str, int] = {}
+            fresh: list[str] = []
+            try:
+                if self.launcher.ports is not None:
+                    for manifest in manifests:
+                        if manifest.spec.a2a.enabled:
+                            if self.launcher.ports.held(deployment_id, manifest.name) is None:
+                                fresh.append(manifest.name)
+                            ports[manifest.name] = self.launcher.ports.allocate(
+                                deployment_id, manifest.name
+                            )
+                provisions = await _settle(
+                    self._provision,
+                    topology,
+                    manifests,
+                    deployment_id=deployment_id,
+                    a2a_secret=record.a2a_secret,
+                    stewards=stewards,
+                    ports=ports,
+                    credentials=credentials,
+                )
+            except BaseException:
+                # 범위가 말랐거나 배선 (권한 에이전트 조회 등) 이 실패했다 — 여기서 새로 잡은 것만
+                # 돌려준다. 되감기는 provision 을 받지 못해 놓을 포트를 모른다. 같은 키가
+                # 이미 쥐던 포트는 그 주인 (정리 중인 기동 · 넘겨받은 컨테이너) 의 것이다 (#686)
+                if self.launcher.ports is not None:
+                    for name in fresh:
+                        if name in ports:
+                            self.launcher.ports.release(deployment_id, name, port=ports[name])
+                raise
             for manifest in manifests:
                 # 사이드카부터 선다 — 반쯤 선 사이드카도 되감기가 치우도록 먼저 적는다
                 attempted.append(manifest.name)
@@ -1518,7 +1555,9 @@ class DeploymentManager:
         if record.status != DeploymentStatus.READY:
             return
         try:
-            restart_args = self._restart_args_of(record, stewards=await self._running_stewards())
+            stewards = await self._running_stewards()
+            # 선언 · secrets 파일과 이름 표를 읽는다 — 포트를 넘기므로 할당은 하지 않는다 (#996)
+            restart_args = await _settle(self._restart_args_of, record, stewards=stewards)
         except AaestroError as err:
             # 선언이나 secrets 가 사라졌으면 다시 세울 수 없다 — 붙지 않고
             # 운영자에게 보인다. 조용히 붙이면 첫 재시작에서 넘어진다
@@ -1996,7 +2035,9 @@ class DeploymentManager:
         """
         client = self.launcher.engine.client
         names = self.launcher.names
-        recorded = names.find(NameKind.AGENT, record.deployment_id, name, str(replica))
+        recorded = await _settle(
+            names.find, NameKind.AGENT, record.deployment_id, name, str(replica)
+        )
         if recorded is not None:
             return await asyncio.to_thread(client.find, recorded)
         for old in (
@@ -2008,7 +2049,9 @@ class DeploymentManager:
                 continue
             labels = await asyncio.to_thread(client.labels_of, found)
             if await self._labels_match(labels, record.deployment_id, name, replica):
-                names.ensure(NameKind.AGENT, record.deployment_id, name, str(replica), name=old)
+                await _settle(
+                    names.ensure, NameKind.AGENT, record.deployment_id, name, str(replica), name=old
+                )
                 return found
             self._bind_log(record).warning(
                 "container with a former name not adopted; labels do not match",
@@ -2501,14 +2544,15 @@ class DeploymentManager:
         deployment_id: str,
         a2a_secret: str,
         stewards: Mapping[str, str],
-        ports: Mapping[str, int] | None = None,
+        ports: Mapping[str, int],
         credentials: Mapping[str, str] | None = None,
     ) -> dict[str, Provision]:
         """그래프 하나의 에이전트 전부에 대한 선언 마운트와 A2A 배선.
 
-        peer 주소에 상대의 포트가 들어가므로 포트는 **기동 전에 전부** 정한다.
-        `ports` 를 주면(재부착) 할당하지 않고 그 값을 쓴다 — 컨테이너 안의 env 는
-        이미 그 포트로 굳어 있다. ``stewards`` 는 부르는 쪽이 `_running_stewards` 로 미리 읽는다 —
+        peer 주소에 상대의 포트가 들어가므로 포트는 **기동 전에 전부** 정한다 — ``ports`` 는
+        부르는 쪽이 정한다 (배포는 루프에서 할당하고, 재부착은 기록의 포트 — 컨테이너 안의 env 는
+        이미 그 포트로 굳어 있다). 할당하지 않으므로 루프 밖에서 부를 수 있다 (#996).
+        ``stewards`` 는 부르는 쪽이 `_running_stewards` 로 미리 읽는다 —
         저장소 목록을 루프 밖에서 읽게 (#825).
 
         Raises:
@@ -2523,98 +2567,76 @@ class DeploymentManager:
             for c in topology.spec.connections
             if c.caller in agent_of_node and c.callee in agent_of_node
         ]
-        assigned: dict[str, int] = dict(ports or {})
-        fresh: list[str] = []
-        try:
-            if ports is None and self.launcher.ports is not None:
-                for manifest in manifests:
-                    if manifest.spec.a2a.enabled:
-                        if self.launcher.ports.held(deployment_id, manifest.name) is None:
-                            fresh.append(manifest.name)
-                        assigned[manifest.name] = self.launcher.ports.allocate(
-                            deployment_id, manifest.name
+        assigned = dict(ports)
+        provisions: dict[str, Provision] = {}
+        for manifest in manifests:
+            # base 이미지 기본값(/app/manifest.yaml)이 아니라 디렉토리 마운트 안을 읽게 한다
+            env: dict[str, str] = {MANIFEST_ENV: MANIFEST_MOUNT_PATH}
+            credential = (credentials or {}).get(manifest.name)
+            if credential:
+                # 강제 지점에 내미는 에이전트 신원 (01 Access Control 6) — 배선이라 provision 에
+                env[ACCESS_CREDENTIAL_ENV] = credential
+                if self.access_url:
+                    env[ACCESS_URL_ENV] = self.access_url
+                if self.egress is not None:
+                    env.update(self.egress.env_for(manifest.name, credential))
+                    env.update(self.egress.decision_env(manifest))
+            # 권한 에이전트는 그래프 배선이 아니라 설정이 정한다 — 떠 있으면 모두가 요청할 수
+            # 있다. 호출은 표로만 증명되므로 레지스트리 모드에서만 잇는다
+            reachable = (
+                {s: a for s, a in stewards.items() if s != manifest.name}
+                if credential and self.access_url
+                else {}
+            )
+            own_edges = [*edges, *((manifest.name, s) for s in reachable)]
+            if own_edges:
+                env[A2A_EDGES_ENV] = ",".join(f"{caller}>{callee}" for caller, callee in own_edges)
+                if not (credential and self.access_url):
+                    # 레지스트리 모드에서는 공유 서명 키를 넣지 않는다 — 그래프의 모든
+                    # 에이전트가 쥐는 키로는 누구든 다른 에이전트 행세의 토큰을 만든다 (#281)
+                    env[A2A_SECRET_ENV] = a2a_secret
+                    if self.allow_token_mode:
+                        env[ALLOW_TOKEN_MODE_ENV] = "1"
+                    else:
+                        # 게이트를 거치지 않는 재부착 · 재시작 경로다 (예: 레지스트리를 끄고
+                        # 재시작한 control plane). opt-in 을 넘기지 않으므로 agentd 가 거절한다
+                        log.warning(
+                            "a2a token mode is not allowed — the agent will refuse to start",
+                            deployment_id=deployment_id,
+                            graph=topology.metadata.name,
+                            agent=manifest.name,
+                            setting=ALLOW_TOKEN_MODE_ENV,
                         )
-            provisions: dict[str, Provision] = {}
-            for manifest in manifests:
-                # base 이미지 기본값(/app/manifest.yaml)이 아니라 디렉토리 마운트 안을 읽게 한다
-                env: dict[str, str] = {MANIFEST_ENV: MANIFEST_MOUNT_PATH}
-                credential = (credentials or {}).get(manifest.name)
-                if credential:
-                    # 강제 지점에 내미는 에이전트 신원 (01 Access Control 6) — 배선이라 provision 에
-                    env[ACCESS_CREDENTIAL_ENV] = credential
-                    if self.access_url:
-                        env[ACCESS_URL_ENV] = self.access_url
-                    if self.egress is not None:
-                        env.update(self.egress.env_for(manifest.name, credential))
-                        env.update(self.egress.decision_env(manifest))
-                # 권한 에이전트는 그래프 배선이 아니라 설정이 정한다 — 떠 있으면 모두가 요청할 수
-                # 있다. 호출은 표로만 증명되므로 레지스트리 모드에서만 잇는다
-                reachable = (
-                    {s: a for s, a in stewards.items() if s != manifest.name}
-                    if credential and self.access_url
-                    else {}
-                )
-                own_edges = [*edges, *((manifest.name, s) for s in reachable)]
-                if own_edges:
-                    env[A2A_EDGES_ENV] = ",".join(
-                        f"{caller}>{callee}" for caller, callee in own_edges
-                    )
-                    if not (credential and self.access_url):
-                        # 레지스트리 모드에서는 공유 서명 키를 넣지 않는다 — 그래프의 모든
-                        # 에이전트가 쥐는 키로는 누구든 다른 에이전트 행세의 토큰을 만든다 (#281)
-                        env[A2A_SECRET_ENV] = a2a_secret
-                        if self.allow_token_mode:
-                            env[ALLOW_TOKEN_MODE_ENV] = "1"
-                        else:
-                            # 게이트를 거치지 않는 재부착 · 재시작 경로다 (예: 레지스트리를 끄고
-                            # 재시작한 control plane). opt-in 을 넘기지 않으므로 agentd 가 거절한다
-                            log.warning(
-                                "a2a token mode is not allowed — the agent will refuse to start",
-                                deployment_id=deployment_id,
-                                graph=topology.metadata.name,
-                                agent=manifest.name,
-                                setting=ALLOW_TOKEN_MODE_ENV,
-                            )
-                # 피호출자 배포 그래프로 충분하다 — 배포 간 직접 A2A 는 거절된다 (#933)
-                # 권한 에이전트는 연결 예산이 없다 (#933)
-                budgeted = sorted(
-                    {
-                        agent_of_node[c.caller]
-                        for c in topology.spec.connections
-                        if c.response_budget is not None
-                        and c.caller in agent_of_node
-                        and agent_of_node.get(c.callee) == manifest.name
-                    }
-                )
-                if budgeted and credential and self.access_url:
-                    # 표식만 — 예산을 적용하는 것은 control plane 이다. 레지스트리 모드에서만
-                    # (토큰 모드의 response_budget 은 배포가 거절한다)
-                    env[A2A_BUDGETED_ENV] = ",".join(budgeted)
-                peers = [
-                    f"{callee}={self.launcher.names.agent(deployment_id, callee, 0)}:"
-                    f"{assigned[callee]}"
-                    for caller, callee in edges
-                    if caller == manifest.name and callee in assigned
-                ]
-                peers += [f"{s}={address}" for s, address in reachable.items() if s not in assigned]
-                if peers:
-                    env[A2A_PEERS_ENV] = ",".join(peers)
-                provisions[manifest.name] = Provision(
-                    env=env,
-                    mounts=self._mounts(manifest.name, deployment_id),
-                    a2a_port=assigned.get(manifest.name),
-                    image=self._baked_image(manifest),
-                )
-            return provisions
-        except BaseException:
-            # 범위가 말랐거나 배선 (권한 에이전트 조회 등) 이 실패했다 — 여기서 새로 잡은 것만
-            # 돌려준다. 부른 쪽의 되감기는 provision 을 받지 못해 놓을 포트를 모른다. 같은 키가
-            # 이미 쥐던 포트는 그 주인 (정리 중인 기동 · 넘겨받은 컨테이너) 의 것이다 (#686)
-            if self.launcher.ports is not None:
-                for name in fresh:
-                    if name in assigned:
-                        self.launcher.ports.release(deployment_id, name, port=assigned[name])
-            raise
+            # 피호출자 배포 그래프로 충분하다 — 배포 간 직접 A2A 는 거절된다 (#933)
+            # 권한 에이전트는 연결 예산이 없다 (#933)
+            budgeted = sorted(
+                {
+                    agent_of_node[c.caller]
+                    for c in topology.spec.connections
+                    if c.response_budget is not None
+                    and c.caller in agent_of_node
+                    and agent_of_node.get(c.callee) == manifest.name
+                }
+            )
+            if budgeted and credential and self.access_url:
+                # 표식만 — 예산을 적용하는 것은 control plane 이다. 레지스트리 모드에서만
+                # (토큰 모드의 response_budget 은 배포가 거절한다)
+                env[A2A_BUDGETED_ENV] = ",".join(budgeted)
+            peers = [
+                f"{callee}={self.launcher.names.agent(deployment_id, callee, 0)}:{assigned[callee]}"
+                for caller, callee in edges
+                if caller == manifest.name and callee in assigned
+            ]
+            peers += [f"{s}={address}" for s, address in reachable.items() if s not in assigned]
+            if peers:
+                env[A2A_PEERS_ENV] = ",".join(peers)
+            provisions[manifest.name] = Provision(
+                env=env,
+                mounts=self._mounts(manifest.name, deployment_id),
+                a2a_port=assigned.get(manifest.name),
+                image=self._baked_image(manifest),
+            )
+        return provisions
 
     @property
     def sidecars(self) -> McpSidecars:
@@ -2685,8 +2707,8 @@ class DeploymentManager:
                     and launched.deployment in ready
                     and launched.lifecycle.state is not AgentState.STOPPED
                 ):
-                    name = self.launcher.names.find(
-                        NameKind.AGENT, launched.deployment, steward, "0"
+                    name = await _settle(
+                        self.launcher.names.find, NameKind.AGENT, launched.deployment, steward, "0"
                     )
                     if name is None:
                         continue  # 기동된 레플리카는 이름이 표에 있다 — 없으면 고를 수 없다
@@ -2930,7 +2952,8 @@ class DeploymentManager:
     async def _launch(
         self, manifest: AgentManifest, provision: Provision, deployment_id: str
     ) -> LaunchedAgent:
-        env = self._env_for(manifest, provision, deployment_id)
+        # secrets 원천과 그룹 선언을 읽는다 (#996)
+        env = await _settle(self._env_for, manifest, provision, deployment_id)
         sidecars = self.sidecars
         # quota 에 걸리는 기동은 사이드카도 세우지 않는다 — 통과하면 그 몫을 잡아 사이드카를
         # 세우는 await 동안의 다른 기동이 센다 (#908). launcher.start 가 직전에 다시 본다
@@ -2939,6 +2962,7 @@ class DeploymentManager:
         try:
             # 에이전트보다 먼저 — agentd 가 기동하며 사이드카 세션을 연다 (03 Startup Sequence 3)
             await sidecars.start(manifest, env, deployment=deployment_id)
+            networks = await _settle(sidecars.agent_networks, manifest, deployment=deployment_id)
             started = await self.launcher.start(
                 manifest,
                 secrets=env,
@@ -2946,7 +2970,7 @@ class DeploymentManager:
                 mounts=provision.mounts,
                 a2a_port=provision.a2a_port,
                 image=provision.image,
-                networks=sidecars.agent_networks(manifest, deployment=deployment_id),
+                networks=networks,
                 deployment=deployment_id,
             )
             launched = True
@@ -3276,16 +3300,6 @@ def _malformed(details: dict[str, Any]) -> AaestroError:
     return _proxy_error(
         ErrorCode.NET_001, "egress proxy provider list is malformed", details, retryable=False
     )
-
-
-async def _settle[**P, T](call: Callable[P, T], *args: P.args, **kwargs: P.kwargs) -> T:
-    """저장소 호출을 루프 밖 스레드에서 돌리고 끝까지 기다린다 (#825).
-
-    기다리는 동안 취소가 와도 스레드의 호출은 멈추지 않는다 — 쓰기가 끝나기 전에 취소를 올리면
-    부른 쪽의 정리 (되감기 · 해체) 가 아직 끝나지 않은 쓰기보다 먼저 읽고 쓴다. 그래서 호출이
-    끝날 때까지 기다린 뒤 취소를 다시 올린다 (결과 · 실패는 버린다 — 부른 쪽은 끊겼다).
-    """
-    return await _finish(asyncio.ensure_future(asyncio.to_thread(call, *args, **kwargs)))
 
 
 async def _settle_on[**P, T](

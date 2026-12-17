@@ -54,6 +54,25 @@
 - 넓혀진 권한의 출처. 권한 에이전트가 준 것이면 여기서 회수하고, 그 요청들은
   [AccessGrantRefusalsSpike](incident-response.md#accessgrantrefusalsspike) 로 살핀다.
 
+## 호출 전에 묻기
+
+에이전트가 쓸 수 있지만 호출마다 사람이 승인해야 하는 원격 MCP 도구나 외부 호스트 (#1071). **ask** 로
+지정한다 — 본문과 자격은 회수와 같다:
+
+```bash
+curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type: application/json' \
+  -d '{"agent": "researcher", "kind": "mcp_tool", "target": "mail/send", "reason": "review outgoing mail"}' \
+  http://127.0.0.1:8700/v1/access/asks
+```
+
+- `mcp_tool` 과 `egress` 만 지정할 수 있다. 그 밖의 종류는 `400` (`VAL_002`) 이다.
+- 그 대상의 다음 판정은 `ask` 다. 회수가 여전히 이기고, 에이전트가 허용받지 않은 대상은 그대로 `deny` 다 —
+  ask 는 좁히기만 한다.
+- **호출을 승인 대기로 붙잡는 것은 아직 없다** (#1072 · #1073). 그때까지 이그레스 프록시는 `ask` 를 거부와
+  똑같이 거절하고 (`403`, `ACC_001`), 로그에는 `decision: ask` 로 남으며
+  `aaestro_access_decisions_total{decision="ask"}` 가 센다. 기록 모드에서는 거부와 같이 기록만 하고 통과시킨다.
+- 해제는 회수와 같다: `DELETE /v1/access/rules/{rule_id}`. 다음 판정은 `allow` 다.
+
 ## 레지스트리에 닿지 않을 때
 
 알림: [AccessRegistryUnreachable](incident-response.md#accessregistryunreachable).

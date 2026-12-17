@@ -5,7 +5,7 @@
 
 | 호출자 | 자격 | 라우트 |
 |---|---|---|
-| 운영자 | control plane 토큰 | 조회 · 회수 · 기록 종료 |
+| 운영자 | control plane 토큰 | 조회 · 회수 · 물어보기 · 기록 종료 |
 | 권한 에이전트 | 자기 에이전트 신원 | 부여 |
 | 에이전트 (A2A) | 자기 에이전트 신원 | 호출 표 발급 · 받은 표 확인 · 변경 알림 |
 | 강제 지점 | enforcer 토큰 | 판정 · 신원 · 변경 알림 |
@@ -550,6 +550,19 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
             asked.kind,
             asked.target,
             mode=asked.mode,
+            reason=asked.reason,
+            expires_in_s=asked.expires_in_s,
+        )
+        return rule_view(rule)
+
+    @api.post("/v1/access/asks", status_code=status.HTTP_201_CREATED)
+    async def ask(body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """허용된 대상을 "사람의 승인이 필요" 로 좁힌다 (#1071) — 해제는 rules 라우트."""
+        asked = parsed(body, RevocationRequest)
+        rule = registry.ask(
+            asked.agent,
+            asked.kind,
+            asked.target,
             reason=asked.reason,
             expires_in_s=asked.expires_in_s,
         )

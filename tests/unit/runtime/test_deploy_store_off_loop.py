@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -41,7 +42,7 @@ from tests.unit.runtime.test_deployments import (  # noqa: F401 — pytest fixtu
 
 HANG_GUARD_S = 30  # 정상 경로는 기다리지 않는다 — 막힌 스레드가 테스트를 붙잡지 않게 하는 상한
 GUARDED = ("create", "get", "list", "upsert", "drop_names")
-"""배포 기록을 읽고 쓰는 메서드 — 이름 표 (`ensure_name` · `names_of`) 는 이 이슈의 범위 밖이다."""
+"""배포 기록을 읽고 쓰는 메서드 — 이름 표는 `LoopTracedNames` 가 본다."""
 
 
 class LoopGuardedStore(InMemoryDeploymentStore):
@@ -247,17 +248,20 @@ async def test_a_refresh_does_not_overwrite_a_record_written_while_it_waited(
 
 
 class HeldReadyStore(InMemoryDeploymentStore):
-    """READY 쓰기가 풀릴 때까지 스레드에서 선다."""
+    """READY 쓰기 (조건부 ``replace``) 가 풀릴 때까지 스레드에서 선다.
+
+    저장소 잠금을 잡기 **전에** 선다 — 잠금 안에서 서면 그동안의 조회 · 생성까지 함께 막힌다.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.entered, self.release = threading.Event(), threading.Event()
 
-    def upsert(self, record: DeploymentRecord) -> None:
+    def replace(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
         if record.status == DeploymentStatus.READY:
             self.entered.set()
             self.release.wait(HANG_GUARD_S)
-        super().upsert(record)
+        return super().replace(seen, record)
 
 
 async def test_a_start_canceled_during_its_ready_write_waits_for_the_write(
@@ -600,3 +604,97 @@ async def test_a_colliding_deploy_does_not_untrack_the_start_it_collided_with(
     assert stopped.status == DeploymentStatus.STOPPED
     assert store.get(starting.deployment_id).status == DeploymentStatus.STOPPED
     assert manager.launcher.launched == {}
+
+
+# --- 이름 표 · 선언 읽기도 루프 밖 (#996) -----------------------------------------
+
+NAMES_FILE = Path(__file__).resolve().parents[3] / "src/aaestro/runtime/names.py"
+
+
+class LoopTracedNames(InMemoryDeploymentStore):
+    """이름 표를 루프 스레드에서 읽고 쓴 aaestro 함수 이름을 모은다 — 터뜨리지 않는다.
+
+    정리 · 해체 경로 일부 (`finally` · 완료 콜백) 는 await 를 둘 수 없어 루프에서 부른다 — 그 이름만
+    허용 집합으로 본다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.loop_thread = threading.get_ident()
+        self.on_loop: set[str] = set()
+
+    def _trace(self) -> None:
+        if threading.get_ident() != self.loop_thread:
+            return
+        frame = sys._getframe(2)  # noqa: SLF001 — 이 메서드와 저장소 메서드를 건너뛴다
+        while frame is not None and Path(frame.f_code.co_filename).resolve() == NAMES_FILE:
+            frame = frame.f_back
+        self.on_loop.add(frame.f_code.co_name if frame is not None else "?")
+
+    def ensure_name(self, row):
+        self._trace()
+        return super().ensure_name(row)
+
+    def names_of(self, deployment_id: str):
+        self._trace()
+        return super().names_of(deployment_id)
+
+
+LOOP_NAME_CALLERS = {"_settling", "_left_behind", "_settle", "release_if_unowned", "sidecar_hosts"}
+"""루프에서 이름 표를 만져도 되는 자리 — 정리 · 해체 · 레지스트리의 동기 조회."""
+
+
+async def test_the_name_table_is_read_and_written_off_the_loop(workspace, docker, healthy):  # noqa: F811
+    """사이드카가 있는 배포 · 해체 · 재부착 — 기동 경로의 이름 표 호출이 모두 루프 밖이다."""
+    from tests.unit.runtime.test_deployments import with_sidecar
+
+    with_sidecar(workspace)
+    store = LoopTracedNames()
+    first = manager_on(workspace, docker, store)
+    kept = await first.deploy("two")
+    gone = await first.deploy("two")
+    await first.teardown(gone.deployment_id)
+
+    second = manager_on(workspace, docker, store)
+    await second.reattach()
+
+    on_loop = set(store.on_loop)
+    assert store.names_of(kept.deployment_id), "이름 표에 행이 없다 — 대역이 헛돌았다"
+    assert on_loop <= LOOP_NAME_CALLERS, on_loop - LOOP_NAME_CALLERS
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
+
+
+def threads_of(monkeypatch, owner: object, name: str, seen: list[tuple[str, int]]) -> None:
+    real = getattr(owner, name)
+
+    def recorded(*args, **kwargs):
+        seen.append((name, threading.get_ident()))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(owner, name, recorded)
+
+
+async def test_deploy_reads_declarations_secrets_and_builds_off_the_loop(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """카탈로그 · secrets 원천 · 빌드 기록 읽기는 파일 · SQLite I/O 다 — 루프를 세우지 않는다."""
+    from tests.unit.runtime.test_deployments import FakeImages
+
+    manager = manager_on(workspace, docker, InMemoryDeploymentStore())
+    manager.images = FakeImages(set())
+    seen: list[tuple[str, int]] = []
+    threads_of(monkeypatch, Catalog, "graph", seen)
+    threads_of(monkeypatch, Catalog, "agent", seen)
+    threads_of(monkeypatch, DeploymentManager, "_env_for", seen)
+    threads_of(monkeypatch, FakeImages, "needs_build", seen)
+
+    record = await manager.deploy("two")
+
+    assert record.status == DeploymentStatus.READY
+    assert {name for name, _ in seen} == {"graph", "agent", "_env_for", "needs_build"}
+    loop_thread = threading.get_ident()
+    assert [name for name, thread in seen if thread == loop_thread] == []
+    await manager.launcher.stop_all()

@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import hashlib
+import threading
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import TYPE_CHECKING, Final, Protocol
@@ -90,25 +91,32 @@ class InMemoryNames:
 
     def __init__(self) -> None:
         self._rows: dict[tuple[str, str, str, str], NameRow] = {}
+        # 표를 지킨다 — 런타임이 worker 스레드에서 부르므로 (#996) 확인과 쓰기 · 순회가 겹치지
+        # 않게 잠근다. 재진입은 `ensure_name` → `name_owner` 때문이다
+        self._lock = threading.RLock()
 
     def ensure_name(self, row: NameRow) -> str:
-        found = self._rows.get(row.key)
-        if found is not None:
-            return found.name
-        if self.name_owner(row.name) is not None:
-            raise name_taken(row)
-        self._rows[row.key] = row
-        return row.name
+        with self._lock:
+            found = self._rows.get(row.key)
+            if found is not None:
+                return found.name
+            if self.name_owner(row.name) is not None:
+                raise name_taken(row)
+            self._rows[row.key] = row
+            return row.name
 
     def names_of(self, deployment_id: str) -> Sequence[NameRow]:
-        return [r for r in self._rows.values() if r.deployment_id == deployment_id]
+        with self._lock:
+            return [r for r in self._rows.values() if r.deployment_id == deployment_id]
 
     def name_owner(self, name: str) -> NameRow | None:
-        return next((r for r in self._rows.values() if r.name == name), None)
+        with self._lock:
+            return next((r for r in self._rows.values() if r.name == name), None)
 
     def drop_names(self, deployment_id: str) -> None:
-        for key in [k for k, r in self._rows.items() if r.deployment_id == deployment_id]:
-            del self._rows[key]
+        with self._lock:
+            for key in [k for k, r in self._rows.items() if r.deployment_id == deployment_id]:
+                del self._rows[key]
 
 
 @dataclass

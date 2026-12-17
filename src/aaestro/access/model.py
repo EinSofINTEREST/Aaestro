@@ -5,6 +5,8 @@
 
 - **회수** (``deny``) — 운영자가 선언된 권한까지 좁힌다. 권한 에이전트의 부여보다 강하다
 - **부여** (``allow``) — 권한 에이전트가 확장 상한 안에서, 만료와 함께 넓힌다
+- **물어보기** (``ask``) — 운영자가 이미 허용된 대상을 "사람의 승인이 필요" 로 좁힌다 (#1071).
+  판정 순서는 회수 > 물어보기 > 허용이고, 허용되지 않은 대상에는 효과가 없다
 """
 
 from __future__ import annotations
@@ -48,11 +50,18 @@ class Mode(StrEnum):
 class Effect(StrEnum):
     ALLOW = "allow"
     DENY = "deny"
+    ASK = "ask"
 
 
 class Outcome(StrEnum):
     ALLOW = "allow"
     DENY = "deny"
+    ASK = "ask"
+    """허용된 대상이지만 사람의 승인이 필요하다 — 보류가 생기기 전까지 강제 지점은 거부로 다룬다."""
+
+
+ASKABLE_KINDS = frozenset({ResourceKind.MCP_TOOL, ResourceKind.EGRESS})
+"""운영자가 ``ask`` 로 지정할 수 있는 자원 종류 (#1071) — 붙잡아 둘 수 있는 외부 호출만."""
 
 
 def mode_problem(kind: ResourceKind, mode: Mode | None, *, memory_needs_mode: bool) -> str | None:
@@ -84,7 +93,7 @@ class Rule:
         agent: 대상 에이전트.
         kind / target / mode: 무엇에 대한 것인가. ``mode`` 는 memory 만 쓴다.
             회수에서 ``mode=rw`` 는 "쓰기만 회수"(ro 로 강등), ``None``/``ro`` 는 전부 회수다.
-        effect: 부여(allow) 또는 회수(deny).
+        effect: 부여(allow), 회수(deny), 물어보기(ask).
         reason / requested_by / decided_by: 출처 — 모든 기록은 누가 왜 결정했는지 남긴다.
         created_at / expires_at / lifted_at: epoch 초. 부여는 만료가 필수다.
     """
@@ -144,6 +153,7 @@ class Decision:
 
 __all__ = [
     "ACCESS_CREDENTIAL_ENV",
+    "ASKABLE_KINDS",
     "DECLARATION",
     "mode_problem",
     "OPERATOR",

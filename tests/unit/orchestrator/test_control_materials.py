@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 
 import httpx
@@ -74,6 +75,23 @@ async def test_materials_round_trip_through_the_api(api):
     assert put.status_code == 200
     assert got.json()["files"] == files
     assert got.json()["version"] == "0.1.0"
+
+
+async def test_materials_are_read_off_the_event_loop_thread(api, monkeypatch):
+    """재료 읽기는 SQLite · 카탈로그 파일 I/O 다 — 서빙 루프를 세우지 않는다 (#996)."""
+    seen: list[int] = []
+    original = Author.read_materials
+
+    def recording(self, *args, **kwargs):
+        seen.append(threading.get_ident())
+        return original(self, *args, **kwargs)
+
+    monkeypatch.setattr(Author, "read_materials", recording)
+
+    response = await api.get("/v1/agents/custom/materials")
+
+    assert response.status_code == 200
+    assert seen and threading.get_ident() not in seen
 
 
 async def test_an_agent_without_materials_reports_an_empty_set(api):

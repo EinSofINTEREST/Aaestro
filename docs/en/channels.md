@@ -155,9 +155,13 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   adapter acknowledges a message to the platform only on the *next* receive call, after the gateway
   recorded it; if recording fails the gateway stops instead of receiving again.
 - **Restart recovery.** Messages still `pending` in the store are processed again after a restart. A
-  graph submit is idempotent (same run id). A **direct invoke has no idempotency key**: a crash
-  between the call and marking the message done can call the agent twice. This is a known limit,
-  tracked with #367.
+  graph submit is idempotent (same run id). A direct invoke is **at-most-once**: the gateway marks
+  the message `invoking` before the call, and a restart that finds such a message does not call the
+  agent again — it closes the message and then sends a failure notice to the conversation (at most once). The cost: a
+  crash after the mark but before the call also loses that message (the user gets the notice). If
+  the message cannot be closed the notice is not sent (the next restart tries again); a crash
+  after closing but before the notice, or a failed notice send, loses the notice. If the mark
+  cannot be written, nothing is called and the message stays `pending` for the next restart.
 - **Retries.** Listing deployments and submitting a run retry transient network failures (three
   attempts). A direct invoke and reply sends are not retried. A reply failure is logged and counted
   (`outbound`/`failed`) and does not undo the handled message.
@@ -304,7 +308,6 @@ is disabled for the app, startup fails with `CFG_002`.
 ## 9. Known limits and follow-ups
 
 - Graph run results are not replied, and thread follow-ups do not steer a running run (#367).
-- A direct invoke can run twice across a crash between the call and marking the message done (#367).
 - The store never prunes finished inbox rows (they hold no body, one small row per message).
 - `aaestro validate` does not check channel declarations yet; the gateway reads and rejects bad
   declarations at startup.

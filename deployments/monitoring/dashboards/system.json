@@ -58,7 +58,7 @@
       ]
     },
     {
-      "title": "Access decisions by outcome and source",
+      "title": "Access decisions by outcome (allow, deny, ask) and source",
       "type": "timeseries",
       "targets": [
         {
@@ -67,7 +67,7 @@
       ]
     },
     {
-      "title": "Grants, revocations and refusals",
+      "title": "Grants, revocations, asks and refusals",
       "type": "timeseries",
       "targets": [
         {

@@ -320,6 +320,10 @@ Network). 외부로 나가는 호출은 전부 **egress proxy** 를 거치고, �
 | 원격 MCP (sidecar / external) | base URL 로 **종단** | **도구 이름** (`mcp_tool`), 자격증명 주입 |
 | 그 밖의 외부 HTTPS | CONNECT 터널 | 목적지 호스트 (`egress`) |
 
+판정 `ask` (#1071): 원격 MCP 도구 (`mcp_tool`) 와 CONNECT 목적지 (`egress`) 는 운영자가 물어보기로 지정할 수
+있다 (01 Access Control 권한 모델 2). 프록시는 `ask` 를 거부와 같이 다룬다 — `403` `ACC_001` (record 모드에서는
+거부처럼 기록만 하고 통과), 로그의 `decision` 이 `ask` 로 가른다. 승인 대기는 아직 없다 (#1072 · #1073).
+
 0. **중계 목록**: provider 창구의 `GET /v1/providers` (무인증) 는 upstream (키) 이 있는 provider 이름만
    정렬해 `providers` 로 답하고, 결정 provider 의 실제 upstream 은 별도 키 `decision_providers` 로 더한다
    (하위 호환 — #713; 이 키가 없는 옛 프록시는 결정 provider 를 중계하지 않는 것으로 보고 거절하되 문구가 옛 프록시를 가리킨다) — 배포가 기동 전에 한 번 묻고 둘 다 대조한다 (01 Contract Validation 9 · 10, #644).
