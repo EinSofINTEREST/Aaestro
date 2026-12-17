@@ -676,6 +676,12 @@ rollback writes `failed` or `lost`) only over the record it wrote itself, so it 
 `stopped` or `lost` this teardown recorded: it rolls back what it started instead, and its deploy request
 gets `409` (`RT_010`). If that rollback cannot remove what it started, it writes `lost` over this
 teardown's `stopped` so the next teardown removes the rest. Until then its containers can run — at most until its health deadline.
+A failed start's rollback writes `failed` (or `lost`) with up to 3 attempts when the store fails transiently
+(`STOR_003`, retryable). If every attempt fails, the caller still gets the original start failure (not the
+write error) and an ERROR `deployment record not settled after rollback` is logged; the containers the rollback could remove are already
+gone (when it could not remove some and the `lost` write fails too, those containers stay until the next
+teardown finds them by label). A record left `ready` becomes `lost` on the next reattach (containers missing); one left `starting`
+keeps holding its declarations until the deployment is torn down (#1023).
 Stopping the control plane also waits for teardowns in progress before it exits — shutdown
 waits, without a limit, for every request still being served, a teardown included. If the
 process is killed before they finish, the deployment is not recorded as `stopped`: after the
