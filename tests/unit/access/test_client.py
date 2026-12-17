@@ -24,6 +24,7 @@ class FakeRegistry:
     def __init__(self) -> None:
         self.version = 1
         self.allowed = True
+        self.answer: str | None = None  # 설정하면 decision 을 이 값으로 답한다 (ask, 모르는 값)
         self.valid_until: float | None = None
         self.agent: str | None = "worker"
         self.deployment: str | None = "dep-1"
@@ -73,7 +74,7 @@ class FakeRegistry:
             200,
             json={
                 "agent": self.agent,
-                "decision": "allow" if self.allowed else "deny",
+                "decision": self.answer or ("allow" if self.allowed else "deny"),
                 "decided_by": "declaration",
                 "version": self.version,
                 "valid_until": self.valid_until,
@@ -928,3 +929,70 @@ def test_the_ticket_hash_is_the_registrys_key():
     from aaestro.access.registry import credential_hash
 
     assert ticket_hash("some-ticket") == credential_hash("some-ticket")
+
+
+# --- ask (#1071) -------------------------------------------------------------------
+
+
+def decisions_counted(client: AccessClient, decision: str, source: str) -> float:
+    return (
+        client.metrics.counter("aaestro_access_decisions_total")
+        .labels(resource="memory", decision=decision, source=source)
+        ._value.get()
+    )
+
+
+async def test_an_ask_answer_is_not_allowed_and_says_ask(client, registry):
+    registry.answer = "ask"
+
+    verdict = await decide(client)
+
+    assert (verdict.allowed, verdict.asked, verdict.decision) == (False, True, "ask")
+
+
+async def test_an_unknown_answer_is_neither_allowed_nor_ask(client, registry):
+    """레지스트리가 모르는 값을 내도 허용으로 새지 않는다 (fail closed)."""
+    registry.answer = "maybe"
+
+    verdict = await decide(client)
+
+    assert (verdict.allowed, verdict.decision) == (False, "deny")
+
+
+async def test_a_cached_ask_stays_ask_and_is_counted_from_the_cache(client, registry):
+    registry.answer = "ask"
+    await decide(client)
+
+    cached = await decide(client)
+
+    assert (cached.source, cached.decision) == (DecisionSource.CACHE, "ask")
+    assert registry.decisions() == 1
+    assert decisions_counted(client, "ask", "cache") == 1
+
+
+async def test_while_the_registry_is_down_a_cached_ask_is_kept_and_nothing_new_is_allowed(
+    client, registry
+):
+    """장애 중에도 ask 는 허용으로 바뀌지 않는다 — 캐시된 ask 는 그대로, 처음 묻는 것은 거부다."""
+    registry.answer = "ask"
+    await decide(client)
+    registry.down = True
+
+    kept = await decide(client)
+    fresh = await client.decide("cred", ResourceKind.MEMORY, "group:research:other", Mode.RO)
+
+    assert (kept.allowed, kept.decision) == (False, "ask")
+    assert (fresh.allowed, fresh.source) == (False, DecisionSource.UNREACHABLE)
+
+
+async def test_after_a_change_notification_a_lifted_ask_is_decided_again(client, registry, clock):
+    async with watching(client, registry):
+        registry.answer = "ask"
+        assert (await decide(client)).decision == "ask"
+
+        registry.answer = None  # 운영자가 ask 를 해제했다
+        registry.move()
+        await until(lambda: client._version == registry.version)  # noqa: SLF001
+
+        after = await decide(client)
+    assert (after.allowed, after.source) == (True, DecisionSource.FRESH)

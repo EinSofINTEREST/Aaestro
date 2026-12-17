@@ -131,6 +131,173 @@ def test_a_revocation_can_expire_on_its_own(registry, clock):
     assert registry.decide("worker", ResourceKind.EGRESS, "api.x").allowed
 
 
+# --- 운영자의 ask 지정 (#1071) ----------------------------------------------------
+
+
+TOOL = "mail/send"
+
+
+def test_an_asked_declared_tool_answers_ask_and_names_the_operator(registry):
+    registry.baselines = {ResourceKind.MCP_TOOL: Declared({"worker": {(TOOL, None)}})}
+
+    rule = registry.ask("worker", ResourceKind.MCP_TOOL, TOOL, reason="review outgoing mail")
+
+    decision = registry.decide("worker", ResourceKind.MCP_TOOL, TOOL)
+    assert decision.outcome is Outcome.ASK and decision.decided_by == OPERATOR
+    assert not decision.allowed, "ask 는 허용이 아니다"
+    assert rule.effect.value == "ask"
+
+
+def test_an_asked_granted_destination_answers_ask(registry, steward):
+    registry.grant(
+        steward, "worker", ResourceKind.EGRESS, "api.search.example.com",
+        ttl_s=300, reason="r", requested_by="worker",
+    )  # fmt: skip
+    registry.ask("worker", ResourceKind.EGRESS, "api.search.example.com", reason="watch")
+
+    assert (
+        registry.decide("worker", ResourceKind.EGRESS, "api.search.example.com").outcome
+        is Outcome.ASK
+    )
+
+
+def test_a_revocation_beats_an_ask(registry):
+    registry.baselines = {ResourceKind.MCP_TOOL: Declared({"worker": {(TOOL, None)}})}
+    registry.ask("worker", ResourceKind.MCP_TOOL, TOOL, reason="review")
+    registry.revoke("worker", ResourceKind.MCP_TOOL, TOOL, reason="incident")
+
+    assert registry.decide("worker", ResourceKind.MCP_TOOL, TOOL).outcome is Outcome.DENY
+
+
+def test_an_ask_does_not_open_an_undeclared_target(registry):
+    """ask 는 허용된 것만 좁힌다 — 선언 · 부여가 없으면 그대로 거부다."""
+    registry.ask("worker", ResourceKind.MCP_TOOL, TOOL, reason="review")
+
+    decision = registry.decide("worker", ResourceKind.MCP_TOOL, TOOL)
+    assert decision.outcome is Outcome.DENY and decision.decided_by == "default"
+
+
+def test_lifting_an_ask_allows_again_and_moves_the_version(registry):
+    registry.baselines = {ResourceKind.MCP_TOOL: Declared({"worker": {(TOOL, None)}})}
+    rule = registry.ask("worker", ResourceKind.MCP_TOOL, TOOL, reason="review")
+    before = registry.version()
+
+    registry.lift(rule.rule_id)
+
+    assert registry.version() > before, "해제가 강제 지점의 캐시를 버리게 하지 않는다"
+    assert registry.decide("worker", ResourceKind.MCP_TOOL, TOOL).allowed
+
+
+def test_an_ask_decision_is_counted_as_ask(registry):
+    from aaestro.observability.metrics import Metrics
+
+    registry.metrics = Metrics()
+    registry.baselines = {ResourceKind.MCP_TOOL: Declared({"worker": {(TOOL, None)}})}
+    registry.ask("worker", ResourceKind.MCP_TOOL, TOOL, reason="review")
+
+    registry.decide("worker", ResourceKind.MCP_TOOL, TOOL)
+
+    assert (
+        registry.metrics.registry.get_sample_value(
+            "aaestro_access_decisions_total",
+            {"resource": "mcp_tool", "decision": "ask", "source": "fresh"},
+        )
+        == 1.0
+    )
+    assert (
+        registry.metrics.registry.get_sample_value(
+            "aaestro_access_grants_total",
+            {"resource": "mcp_tool", "op": "ask", "decided_by": "operator"},
+        )
+        == 1.0
+    )
+
+
+def test_an_ask_moves_the_version(registry):
+    before = registry.version()
+
+    registry.ask("worker", ResourceKind.EGRESS, "api.x", reason="watch")
+
+    assert registry.version() > before
+
+
+HOSTS = {"worker": {("api.x", None), ("api.x:8443", None)}}
+
+
+@pytest.mark.parametrize("record", ["ask", "revoke"])
+def test_an_egress_rule_written_with_port_443_covers_the_default_https_target(registry, record):
+    """CONNECT 판정 대상은 ``:443`` 을 뗀다 — 규칙도 같은 이름으로 기록돼야 걸린다."""
+    registry.baselines = {ResourceKind.EGRESS: Declared(HOSTS)}
+
+    rule = getattr(registry, record)("worker", ResourceKind.EGRESS, "API.X:443", reason="r")
+
+    assert rule.target == "api.x"
+    assert registry.decide("worker", ResourceKind.EGRESS, "api.x").outcome is not Outcome.ALLOW
+
+
+@pytest.mark.parametrize("record", ["ask", "revoke"])
+def test_an_egress_rule_on_another_port_stays_a_different_target(registry, record):
+    registry.baselines = {ResourceKind.EGRESS: Declared(HOSTS)}
+
+    getattr(registry, record)("worker", ResourceKind.EGRESS, "api.x:8443", reason="r")
+
+    assert registry.decide("worker", ResourceKind.EGRESS, "api.x").outcome is Outcome.ALLOW
+    assert registry.decide("worker", ResourceKind.EGRESS, "api.x:8443").outcome is not (
+        Outcome.ALLOW
+    )
+
+
+def test_a_grant_written_with_port_443_opens_the_default_https_target(registry, steward):
+    rule = registry.grant(
+        steward, "worker", ResourceKind.EGRESS, "api.search.example.com:443",
+        ttl_s=300, reason="r", requested_by="worker",
+    )  # fmt: skip
+
+    assert rule.target == "api.search.example.com"
+    assert registry.decide("worker", ResourceKind.EGRESS, "api.search.example.com").allowed
+
+
+def test_an_egress_target_with_a_non_numeric_port_is_kept_as_given(registry):
+    rule = registry.revoke("worker", ResourceKind.EGRESS, "api.x:https", reason="r")
+
+    assert rule.target == "api.x:https"
+
+
+def test_an_ask_survives_reopening_the_sqlite_store(workspace, tmp_path, clock):
+    path = tmp_path / "access.db"
+
+    def opened() -> AccessRegistry:
+        reg = AccessRegistry(
+            store=SqliteAccessStore(path),
+            catalog=Catalog.under(workspace),
+            stewards=frozenset({STEWARD}),
+            clock=clock,
+        )
+        reg.baselines = {ResourceKind.MCP_TOOL: Declared({"worker": {(TOOL, None)}})}
+        return reg
+
+    opened().ask("worker", ResourceKind.MCP_TOOL, TOOL, reason="review")
+
+    assert opened().decide("worker", ResourceKind.MCP_TOOL, TOOL).outcome is Outcome.ASK
+
+
+@pytest.mark.parametrize(
+    ("kind", "target"),
+    [
+        (ResourceKind.MEMORY, KNOWLEDGE),
+        (ResourceKind.A2A, "planner"),
+        (ResourceKind.MODEL, "anthropic"),
+        (ResourceKind.DECISION, "jev"),
+    ],
+)
+def test_asking_a_kind_that_cannot_be_held_is_val_002(registry, kind, target):
+    err = refused(lambda: registry.ask("worker", kind, target, reason="r"))
+
+    assert err.code == ErrorCode.VAL_002
+    assert err.details == {"resource": kind.value}, "받은 대상 값을 싣지 않는다"
+    assert registry.rules("worker") == []
+
+
 # --- 권한 에이전트: 넓히기 -----------------------------------------------------
 
 

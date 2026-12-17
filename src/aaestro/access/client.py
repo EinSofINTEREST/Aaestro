@@ -70,6 +70,18 @@ class Verdict:
     ``source`` 는 도달 불가와 같은 ``UNREACHABLE`` 이지만 운영자 조치가 다르다.
     A2A 표 확인 (``verify_ticket``) 만 채운다. 401 · 403 (자격 거절) 에만 켜진다 — 그 밖의 4xx 는
     호출자가 고른 입력이 낳을 수 있어 판정 불가로 둔다."""
+    asked: bool = False
+    """허용된 대상이지만 레지스트리가 사람의 승인을 요구했다 (``ask``, #1071).
+
+    ``allowed`` 는 거짓이다 — 보류가 생기기 전까지 강제 지점은 거부와 같이 다루고,
+    로그의 ``decision`` 으로만 가른다."""
+
+    @property
+    def decision(self) -> str:
+        """로그 · 메트릭의 ``decision`` 값 — ``allow`` · ``ask`` · ``deny``."""
+        if self.allowed:
+            return "allow"
+        return "ask" if self.asked else "deny"
 
 
 @dataclass(frozen=True)
@@ -186,14 +198,17 @@ def _sidecars(body: dict[str, Any]) -> dict[str, str] | None:
     return hosts
 
 
-def _answer(body: dict[str, Any]) -> tuple[tuple[Any, bool, str], int, float | None]:
-    """결정 응답의 형태를 확인한다 — 어긋나면 ``_MalformedAnswerError``."""
+def _answer(body: dict[str, Any]) -> tuple[tuple[Any, bool, str, bool], int, float | None]:
+    """결정 응답의 형태를 확인한다 — 어긋나면 ``_MalformedAnswerError``.
+
+    ``allow`` 만 허용이다 — ``ask`` 와 모르는 값은 허용으로 읽히지 않는다 (fail closed)."""
     decided_by = _need(body, "decided_by")
     if not isinstance(decided_by, str):
         raise _MalformedAnswerError("decided_by")
     until = body.get("valid_until")
     valid_until = None if until is None else _finite(until)
-    answer = (_agent(body), _need(body, "decision") == "allow", decided_by)
+    decision = _need(body, "decision")
+    answer = (_agent(body), decision == "allow", decided_by, decision == "ask")
     return answer, _version(body), valid_until
 
 
@@ -313,7 +328,7 @@ class AccessClient:
         if answer is None:
             verdict = Verdict(None, False, "unreachable", source)
         else:
-            verdict = Verdict(answer[0], answer[1], answer[2], source)
+            verdict = Verdict(answer[0], answer[1], answer[2], source, asked=answer[3])
         self._count(kind, verdict)
         if source is DecisionSource.UNREACHABLE:
             log.warning(
@@ -608,7 +623,7 @@ class AccessClient:
             return
         self.metrics.counter("aaestro_access_decisions_total").labels(
             resource=kind.value,
-            decision="allow" if verdict.allowed else "deny",
+            decision=verdict.decision,
             source=verdict.source.value,
         ).inc()
 

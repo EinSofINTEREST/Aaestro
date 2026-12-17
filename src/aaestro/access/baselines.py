@@ -367,7 +367,8 @@ def egress_target(host: str, port: int = HTTPS_PORT) -> str:
     return host if port == HTTPS_PORT else f"{host}:{port}"
 
 
-def _declared_target(value: str) -> str:
+def declared_egress_target(value: str) -> str:
+    """``host[:port]`` 선언 · 운영자 규칙을 판정 대상 이름으로 — ``:443`` 을 뗀다."""
     host, _, port = value.rpartition(":") if ":" in value else (value, "", "")
     return egress_target(host, int(port)) if port else egress_target(value)
 
@@ -405,7 +406,7 @@ class EgressBaseline:
 
     @staticmethod
     def declared(manifest: AgentManifest) -> frozenset[str]:
-        targets = {_declared_target(entry) for entry in manifest.spec.runtime.egress}
+        targets = {declared_egress_target(entry) for entry in manifest.spec.runtime.egress}
         for server in manifest.spec.mcp.servers:
             target = url_target(server.url) if server.url is not None else None
             if target is not None:
@@ -537,6 +538,7 @@ __all__ = [
     "RunParticipation",
     "InheritedRunSpace",
     "RunRecords",
+    "declared_egress_target",
     "egress_target",
     "legacy_egress_target",
     "url_target",

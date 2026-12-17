@@ -1811,6 +1811,13 @@ Expiry does not move the registry version, so an enforcement point must not use 
 decision past `valid_until` — its own clock tells it when, even while the registry is
 unreachable. Memory decisions require `mode`.
 
+`decision` is `allow`, `deny` or `ask` (#1071). `ask` means the target is allowed but an operator
+wants a human to approve each call (`POST /v1/access/asks`); a revocation still wins, and a target
+that is not allowed stays `deny` whatever the ask says. In enforcing mode only `allow` lets a call through: until
+calls can be held for approval, an enforcing point refuses an `ask` like a denial (`ACC_001`)
+and logs it with `decision: ask`; an egress proxy in record-only mode records it and lets it
+through, as it does a denial. An `ask` is cached like a denial.
+
 `credential` is 1–512 characters here and in `POST /v1/access/identities` and
 `POST /v1/access/runs`. The enforcement points (the egress proxy, the Memory Service) do not ask
 the registry about a longer credential — they refuse it like a request with no credential
@@ -1886,7 +1893,7 @@ identifier rule (`VAL_002`).
 ### `GET /v1/access/changes?after=<version>&wait_s=<seconds>` — enforcement point or agent
 
 Long-poll. Answers `{"version": N}` as soon as the registry version moves past `after`, or when
-`wait_s` (at most 30) passes. Every grant, revocation and lift moves the version, and so does
+`wait_s` (at most 30) passes. Every grant, revocation, ask and lift moves the version, and so does
 tearing down a deployment (its identities stop working); an enforcement point drops its cache
 when it sees a new one. The bearer is `access_enforcer_token` or a live agent identity — a callee
 follows the feed to drop cached A2A decisions, and the feed carries only version numbers.
@@ -1947,9 +1954,21 @@ Everything the operator needs to narrow one agent's permissions, in one answer �
 `201` with the record, `effect: "deny"`, `decided_by: "operator"`. `expires_in_s` is optional;
 without it the revocation lasts until lifted.
 
+### `POST /v1/access/asks` — operator
+
+```json
+{"agent": "researcher", "kind": "mcp_tool", "target": "mail/send", "reason": "review outgoing mail",
+ "expires_in_s": 3600}
+```
+
+Marks an allowed target as needing a human approval (#1071): its decisions become `ask` from the
+next request, with no redeploy. Same body, credential and record as a revocation — `201` with
+`effect: "ask"`, `decided_by: "operator"`. Only `mcp_tool` and `egress` can be asked; any other
+kind is `400` (`VAL_002`). Lift it with `DELETE /v1/access/rules/{rule_id}`.
+
 ### `DELETE /v1/access/rules/{rule_id}` — operator
 
-Lifts a revocation or ends a grant early. The record stays, with `lifted_at` set. `404`
+Lifts a revocation or an ask, or ends a grant early. The record stays, with `lifted_at` set. `404`
 (`NF_001`) for an unknown id.
 
 ### Memory enforcement

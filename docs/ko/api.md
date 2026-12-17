@@ -1648,6 +1648,13 @@ Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는
 레지스트리 버전을 올리지 않으므로, 강제 지점은 `valid_until` 이 지난 캐시 판정을 쓰면 안 된다 —
 레지스트리에 닿지 않는 동안에도 자기 시계로 알 수 있다. 메모리 판정에는 `mode` 가 필요하다.
 
+`decision` 은 `allow` · `deny` · `ask` 다 (#1071). `ask` 는 허용된 대상이지만 운영자가 호출마다 사람의
+승인을 요구한 것이다 (`POST /v1/access/asks`). 회수가 여전히 이기고, 허용되지 않은 대상은 ask 지정이
+있어도 `deny` 다. 강제 모드에서 호출을 통과시키는 것은 `allow` 뿐이다 — 호출을 승인 대기로 붙잡아 두기 전까지 강제
+지점은 `ask` 를 거부와 같이 거절하고 (`ACC_001`) 로그에 `decision: ask` 로 남긴다.
+기록만 하는 모드의 이그레스 프록시는 거부와 같이 기록만 하고 통과시킨다. `ask` 는 거부와 같이
+캐시된다.
+
 `credential` 은 여기와 `POST /v1/access/identities` · `POST /v1/access/runs` 에서 1–512자다. 강제
 지점 (이그레스 프록시 · Memory Service) 은 그보다 긴 자격을 레지스트리에 묻지 않고 자격이 없는 요청과
 같이 거절한다 (407 / 401, #775).
@@ -1714,7 +1721,7 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
 ### `GET /v1/access/changes?after=<version>&wait_s=<seconds>` — 강제 지점 또는 에이전트
 
 긴 폴링. 레지스트리 버전이 `after` 를 넘는 즉시, 또는 `wait_s`(최대 30)가 지나면
-`{"version": N}` 으로 답한다. 부여·회수·기록 종료와 배포 해체(그 신원이 통하지 않게 된다)는 모두
+`{"version": N}` 으로 답한다. 부여·회수·물어보기·기록 종료와 배포 해체(그 신원이 통하지 않게 된다)는 모두
 버전을 올리며, 강제 지점은 새 버전을 보면 캐시를 버린다. bearer 는 `access_enforcer_token` 또는 살아
 있는 에이전트 신원이다 — 피호출자가 캐시한 A2A 판정을 버리려고 따라오며, 알림에는 버전 번호뿐이다.
 
@@ -1772,9 +1779,21 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
 `201` 로 `effect: "deny"`, `decided_by: "operator"` 인 기록을 돌려준다. `expires_in_s` 는
 선택이며, 없으면 종료할 때까지 유지된다.
 
+### `POST /v1/access/asks` — 운영자
+
+```json
+{"agent": "researcher", "kind": "mcp_tool", "target": "mail/send", "reason": "review outgoing mail",
+ "expires_in_s": 3600}
+```
+
+허용된 대상을 "사람의 승인이 필요" 로 지정한다 (#1071) — 다음 요청부터 판정이 `ask` 가 되고 재배포는
+없다. 본문 · 자격 · 기록은 회수와 같다 — `201` 로 `effect: "ask"`, `decided_by: "operator"` 인 기록을
+돌려준다. `mcp_tool` · `egress` 만 지정할 수 있고 그 밖의 종류는 `400` (`VAL_002`) 이다. 해제는
+`DELETE /v1/access/rules/{rule_id}` 다.
+
 ### `DELETE /v1/access/rules/{rule_id}` — 운영자
 
-회수를 되돌리거나 부여를 일찍 끝낸다. 기록은 `lifted_at` 이 채워진 채 남는다. 없는 id 는 `404`
+회수 · 물어보기를 되돌리거나 부여를 일찍 끝낸다. 기록은 `lifted_at` 이 채워진 채 남는다. 없는 id 는 `404`
 (`NF_001`).
 
 ### 메모리 강제

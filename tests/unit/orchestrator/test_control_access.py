@@ -6,12 +6,15 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 from pathlib import Path
 
 import httpx
 import pytest
 
+from aaestro.access.client import AccessClient
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
@@ -19,6 +22,8 @@ from aaestro.core.errors import ErrorCode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import KNOWLEDGE, STEWARD, access_workspace, agent, write
+from tests.fixtures.waiting import until
+from tests.unit.egress.test_connect import basic, connect, echo_upstream, proxy_for, running
 
 CONTROL = "control-token"
 ENFORCER = "enforcer-token"
@@ -340,6 +345,126 @@ async def test_an_enforcer_learns_the_sidecar_hosts_of_the_identitys_deployment(
     assert known.json()["sidecars"] == {"browser": "aaestro-0123456789abcdef0123"}
     assert unknown.json()["sidecars"] == {}
     assert asked == [("dep-1", "worker")]
+
+
+EGRESS_GRANT = GRANT | {"kind": "egress", "target": "api.search.example.com"}
+EGRESS_GRANT.pop("mode")
+ASK = {"agent": "worker", "kind": "egress", "target": "api.search.example.com", "reason": "watch"}
+
+
+async def egress_decision(api, credential: str) -> dict:
+    response = await api.post(
+        "/v1/access/decisions",
+        json={"credential": credential, "kind": "egress", "target": "api.search.example.com"},
+        headers=bearer(ENFORCER),
+    )
+    return response.json()
+
+
+async def test_an_operator_ask_turns_an_allowed_target_into_ask_and_lifting_restores_it(
+    api, registry
+):
+    """#1071 — 운영자 ask 는 decisions 를 "ask" 로 만들고, 해제하면 다음 판정부터 allow 다."""
+    worker = registry.issue_identity("worker", "dep-1")
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    await api.post("/v1/access/grants", json=EGRESS_GRANT, headers=bearer(steward))
+    assert (await egress_decision(api, worker))["decision"] == "allow"
+
+    created = await api.post("/v1/access/asks", json=ASK, headers=bearer(CONTROL))
+    asked = await egress_decision(api, worker)
+    await api.delete(f"/v1/access/rules/{created.json()['rule_id']}", headers=bearer(CONTROL))
+    lifted = await egress_decision(api, worker)
+
+    assert created.status_code == 201
+    assert created.json()["effect"] == "ask" and created.json()["decided_by"] == "operator"
+    assert (asked["decision"], asked["decided_by"]) == ("ask", "operator")
+    assert lifted["decision"] == "allow"
+
+
+async def test_an_operator_ask_reaches_the_egress_proxy_and_lifting_reopens_it(api, registry):
+    """#1071 — 운영자 라우트 · 레지스트리 · 판정 클라이언트 · CONNECT 프록시를 가짜 없이 잇는다."""
+    worker = registry.issue_identity("worker", "dep-1")
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    await api.post("/v1/access/grants", json=EGRESS_GRANT, headers=bearer(steward))
+    access = AccessClient(
+        base_url="http://cp",
+        enforcer_token=ENFORCER,
+        component="egress",
+        http=httpx.AsyncClient(transport=api._transport, base_url="http://cp"),  # noqa: SLF001
+        feed_wait_s=0.2,
+    )
+    watching = asyncio.create_task(access.watch())
+
+    async def call(port: int) -> tuple[int, str]:
+        status, head, _, writer = await connect(
+            port, "api.search.example.com:443", basic("worker", worker)
+        )
+        writer.close()
+        return status, head
+
+    try:
+        async with echo_upstream() as upstream:
+            proxy, opened = proxy_for(access, upstream)
+            async with running(proxy) as port:
+                allowed, _ = await call(port)
+                # 운영자는 :443 을 붙여 적어도 CONNECT 판정 대상 (:443 없음) 에 걸려야 한다
+                created = await api.post(
+                    "/v1/access/asks",
+                    json=ASK | {"target": "api.search.example.com:443"},
+                    headers=bearer(CONTROL),
+                )
+                await until(lambda: access._version == registry.version())  # noqa: SLF001
+                opened_before = len(opened)
+                asked, head = await call(port)
+                refused_opened = len(opened) - opened_before
+                await api.delete(
+                    f"/v1/access/rules/{created.json()['rule_id']}", headers=bearer(CONTROL)
+                )
+                await until(lambda: access._version == registry.version())  # noqa: SLF001
+                lifted, _ = await call(port)
+    finally:
+        watching.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watching
+        await access.aclose()
+
+    assert created.status_code == 201
+    assert allowed == 200
+    assert asked == 403
+    assert json.loads(head.split("\r\n\r\n", 1)[1])["error"]["code"] == "ACC_001"
+    assert refused_opened == 0, "ask 인 목적지의 upstream 에 닿았다"
+    assert lifted == 200
+    assert len(opened) == 2
+
+
+async def test_an_ask_on_an_unallowed_target_still_answers_deny(api, registry):
+    worker = registry.issue_identity("worker", "dep-1")
+
+    await api.post("/v1/access/asks", json=ASK, headers=bearer(CONTROL))
+
+    assert (await egress_decision(api, worker))["decision"] == "deny"
+
+
+@pytest.mark.parametrize(
+    ("kind", "target"),
+    [("memory", KNOWLEDGE), ("a2a", "loner"), ("model", "anthropic"), ("decision", "jev")],
+)
+async def test_asking_a_kind_that_cannot_be_held_is_400(api, registry, kind, target):
+    response = await api.post(
+        "/v1/access/asks", json=ASK | {"kind": kind, "target": target}, headers=bearer(CONTROL)
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.VAL_002
+    assert registry.rules("worker") == []
+
+
+@pytest.mark.parametrize("token", [None, ENFORCER, "wrong"])
+async def test_the_ask_route_refuses_other_credentials(api, registry, token):
+    headers = bearer(token) if token else {}
+
+    assert (await api.post("/v1/access/asks", json=ASK, headers=headers)).status_code == 401
+    assert registry.rules("worker") == []
 
 
 async def test_an_unknown_credential_is_a_cacheable_deny(api):
