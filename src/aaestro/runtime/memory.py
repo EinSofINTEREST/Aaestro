@@ -126,6 +126,8 @@ class ServiceMemoryAccess:
         # 중복 히트로 예산이 낭비된다 (해석은 토큰이 하므로 결과는 같다)
         aliases = list(dict.fromkeys(space.alias for space in self.token.spaces))
         if not aliases:
+            # space 가 없어도 회상 시도는 감사에 한 줄 남긴다 (#1048)
+            self.service.record_search(self.token, aliases, op="recall")
             return ""
 
         auto = AutoRecall(recall=self.recall, policy=policy)
