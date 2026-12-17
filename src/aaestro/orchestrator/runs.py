@@ -541,6 +541,9 @@ class RunService:
         """
         local = self.submitter.manager.runs.get(run_id)
         if local is not None and local.status is RunStatus.WAITING_HUMAN:
+            # service 는 park 직후 done callback 전에는 슬롯을 아직 쥔다 — 먼저 돌려줘야 callback 이
+            # release 로 가서 ``aaestro_runs_total`` 을 또 세지 않는다 (이미 돌려줬으면 no-op)
+            self.submitter.manager.suspend(run_id)
             local.status = RunStatus.STOPPED
         result = self.results.get(run_id)
         if result is not None and result.status is RunStatus.WAITING_HUMAN:

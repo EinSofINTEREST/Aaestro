@@ -673,8 +673,11 @@ class RunManager:
             and (recorded.status is RunStatus.WAITING_HUMAN or self._is_live(recorded))
         ):
             return None
-        # 게이트가 닫혀 ``stopped`` 로 맞춰 둔 핸들도 이 프로세스가 구동 중이 아니라 다른 프로세스의
-        # 재개를 모른다 — 기록이 정본이다 (기록이 없으면 None)
+        # 닫혀 ``stopped`` 로 맞춰 둔 핸들은 다른 프로세스의 재개를 모른다 — 기록이 정본이다. 다만
+        # 기록도 ``stopped`` 면 바뀐 것이 없다: 로컬 핸들이 최종 state 를 쥐고 있으므로 (기록 핸들은
+        # state 를 싣지 않는다) 그대로 돌려준다. 기록이 없으면 None
+        if run.status is RunStatus.STOPPED and recorded and recorded.status is RunStatus.STOPPED:
+            return None
         return recorded
 
     def recorded(self, run_id: str) -> RunHandle | None:

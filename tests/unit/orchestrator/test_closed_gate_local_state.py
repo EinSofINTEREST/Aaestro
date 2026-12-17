@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sqlite3
 
 import pytest
@@ -9,6 +10,7 @@ import pytest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.run import RunStatus
 from aaestro.orchestrator.runs import RunService
+from tests.fixtures.topologies import make_service
 from tests.unit.orchestrator import test_approval_gate as mission
 from tests.unit.orchestrator import test_approval_timeout as timeout
 from tests.unit.orchestrator import test_service_approval as service
@@ -237,3 +239,52 @@ async def test_a_closed_run_keeps_its_local_value_when_the_record_is_unreadable(
 
     assert runs.submitter.manager.get(run_id).status is STOPPED
     assert runs.result_of(run_id).status is STOPPED
+
+
+async def test_a_plainly_stopped_service_run_keeps_its_local_final_state(tmp_path):
+    runs = service.process(
+        str(tmp_path / "runs.db"), service.FeedRuntime(), mission.metrics(), topology=make_service()
+    )
+    sub = runs.submitter
+
+    async def no_sleep(_: float) -> None:
+        return None
+
+    handle = await sub.start_service(make_service(), {"feeds": []}, run_id="svc-1", sleep=no_sleep)
+    stopped = await sub.drain_service(handle.run_id)
+    assert stopped.status is STOPPED and stopped.state
+
+    # 승인 게이트 없이 멈췄다 — 기록과 로컬 핸들이 같은 stopped 라 기록 핸들로 바꾸지 않는다
+    assert sub.manager.get(handle.run_id) is handle
+    assert (await sub.drain_service(handle.run_id)).state == stopped.state
+
+
+async def test_closing_a_gate_before_the_service_done_callback_counts_the_run_once(tmp_path):
+    registry = mission.metrics()
+    runs = service.process(
+        str(tmp_path / "runs.db"),
+        service.FeedRuntime(),
+        registry,
+        topology=timeout.timed_service(),
+    )
+    sub = runs.submitter
+    handle = await sub.start_service(
+        timeout.timed_service(),
+        {"feeds": ["f"]},
+        run_id="svc-1",
+        is_idle=lambda _: True,
+        sleep=lambda _: asyncio.sleep(0),
+    )
+    # park 가 끝나 핸들이 대기로 바뀌었지만 태스크의 done callback 은 아직 돌지 않은 틈
+    while handle.status is not RunStatus.WAITING_HUMAN:  # noqa: ASYNC110 — 한 틱씩 본다
+        await asyncio.sleep(0)
+    assert not handle._released
+
+    await runs.drain("svc-1")
+    # 끝난 태스크의 done callback 이 돌 때까지 양보한다 (settle 의 gather 는 양보하지 않는다)
+    while sub.services:  # noqa: ASYNC110
+        await asyncio.sleep(0)
+
+    labels = {"graph": "feed-monitor", "mode": "service", "status": "stopped"}
+    assert sample(registry, "aaestro_runs_total", **labels) == 1.0
+    assert sample(registry, "aaestro_runs_active", graph="feed-monitor", mode="service") == 0.0
