@@ -699,11 +699,11 @@ let selectedRunId = null;
 let selectedGate = null;
 let runViewSequence = 0;
 let displayedGateId = null;
-let pendingDecisionSequence = null;
+let decisionPending = false;
 
 const isCurrentRun = (runId, sequence) => runViewSequence === sequence && selectedRunId === runId;
 const syncGateButtons = () => gateButtons.forEach((button) => {
-  button.disabled = pendingDecisionSequence === runViewSequence;
+  button.disabled = decisionPending;
 });
 
 async function showRun(current, { sequence, keepGateError = false, retryGate404 = true } = {}) {
@@ -757,7 +757,7 @@ async function refreshRun(runId, { sequence = ++runViewSequence, ...options } = 
 const gateButtons = ["#gate-approve", "#gate-edit", "#gate-reject"].map($);
 $("#gate-form").addEventListener("submit", (event) => event.preventDefault());
 async function submitGate(verdict) {
-  if (!selectedGate || !selectedRunId || !$("#gate-form").reportValidity()) return;
+  if (decisionPending || !selectedGate || !selectedRunId || !$("#gate-form").reportValidity()) return;
   $("#gate-error").textContent = "";
   let body;
   try {
@@ -769,7 +769,7 @@ async function submitGate(verdict) {
   const runId = selectedRunId;
   const sequence = runViewSequence;
   let currentSequence = sequence;
-  pendingDecisionSequence = sequence;
+  decisionPending = true;
   syncGateButtons();
   try {
     await api.decide(runId, body);
@@ -786,8 +786,8 @@ async function submitGate(verdict) {
     }
     return;
   } finally {
-    if (pendingDecisionSequence === sequence) pendingDecisionSequence = null;
-    if (isCurrentRun(runId, currentSequence)) syncGateButtons();
+    decisionPending = false;
+    syncGateButtons();
   }
   status(`결정 접수: ${runId} (${verdict})`);
   if (!isCurrentRun(runId, sequence)) {
