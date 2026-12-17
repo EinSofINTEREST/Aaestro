@@ -698,19 +698,31 @@ async function loadRunTargets(items) {
 let selectedRunId = null;
 let selectedGate = null;
 let runViewSequence = 0;
+let displayedGateId = null;
+let pendingDecisionSequence = null;
 
-async function showRun(current, { keepGateError = false } = {}) {
-  const sequence = ++runViewSequence;
+const isCurrentRun = (runId, sequence) => runViewSequence === sequence && selectedRunId === runId;
+const syncGateButtons = () => gateButtons.forEach((button) => {
+  button.disabled = pendingDecisionSequence === runViewSequence;
+});
+
+async function showRun(current, { sequence, keepGateError = false, retryGate404 = true } = {}) {
+  if (sequence !== runViewSequence) return false;
   selectedRunId = current.run_id;
   selectedGate = null;
   $("#run-detail").textContent = JSON.stringify(current, null, 2);
   $("#run-detail").className = "detail";
   $("#gate").hidden = true;
   if (!keepGateError) $("#gate-error").textContent = "";
-  if (current.status !== "waiting_human") return;
+  if (current.status !== "waiting_human") return true;
   try {
     const gate = await api.gate(current.run_id);
-    if (sequence !== runViewSequence) return;
+    if (!isCurrentRun(current.run_id, sequence)) return false;
+    if (gate.gate_id !== displayedGateId) {
+      $("#gate-patch").value = "";
+      $("#gate-reason").value = "";
+    }
+    displayedGateId = gate.gate_id;
     selectedGate = gate;
     $("#gate-summary").textContent = `노드: ${gate.node_id} · 종류: ${gate.kind === "before" ? "실행 전" : "실행 후"} · iteration: ${gate.iteration} · 요청: ${gate.requested_at}${gate.deadline ? ` · 마감: ${gate.deadline}` : ""}`;
     const fields = Object.entries(gate.state || {});
@@ -721,14 +733,25 @@ async function showRun(current, { keepGateError = false } = {}) {
       el("td", { textContent: String(value.tokens) }),
     ])) : [el("tr", {}, [el("td", { colSpan: 3, textContent: "표시할 state 필드가 없습니다." })])]));
     $("#gate").hidden = false;
+    syncGateButtons();
   } catch (err) {
-    if (sequence !== runViewSequence) return;
-    if (!(err instanceof ApiError && err.status === 404)) report(err);
+    if (!isCurrentRun(current.run_id, sequence)) return false;
+    if (err instanceof ApiError && err.status === 404) {
+      status("게이트가 더는 열려 있지 않습니다 — run 을 다시 읽었습니다");
+      if (retryGate404) {
+        try { await refreshRun(current.run_id, { sequence, keepGateError, retryGate404: false }); }
+        catch (refreshError) { if (isCurrentRun(current.run_id, sequence)) report(refreshError); }
+      }
+      return false;
+    } else report(err);
   }
+  return true;
 }
 
-async function refreshRun(runId, options) {
-  await showRun(await api.run(runId), options);
+async function refreshRun(runId, { sequence = ++runViewSequence, ...options } = {}) {
+  const current = await api.run(runId);
+  if (sequence !== runViewSequence) return false;
+  return showRun(current, { ...options, sequence });
 }
 
 const gateButtons = ["#gate-approve", "#gate-edit", "#gate-reject"].map($);
@@ -744,23 +767,35 @@ async function submitGate(verdict) {
     });
   } catch (err) { $("#gate-error").textContent = err.message; return; }
   const runId = selectedRunId;
-  gateButtons.forEach((button) => { button.disabled = true; });
+  const sequence = runViewSequence;
+  let currentSequence = sequence;
+  pendingDecisionSequence = sequence;
+  syncGateButtons();
   try {
     await api.decide(runId, body);
   } catch (err) {
+    if (!isCurrentRun(runId, sequence)) { status(err.message, true); return; }
     if (err instanceof ApiError && err.status === 409) {
-      try { await refreshRun(runId, { keepGateError: true }); }
-      catch (refreshError) { report(refreshError); }
+      currentSequence = ++runViewSequence;
+      try { await refreshRun(runId, { sequence: currentSequence, keepGateError: true }); }
+      catch (refreshError) { if (isCurrentRun(runId, currentSequence)) report(refreshError); }
     }
-    $("#gate-error").textContent = err.message;
-    if ($("#gate").hidden) status(err.message, true);
+    if (isCurrentRun(runId, currentSequence)) {
+      $("#gate-error").textContent = err.message;
+      if ($("#gate").hidden) status(err.message, true);
+    }
     return;
   } finally {
-    gateButtons.forEach((button) => { button.disabled = false; });
+    if (pendingDecisionSequence === sequence) pendingDecisionSequence = null;
+    if (isCurrentRun(runId, currentSequence)) syncGateButtons();
+  }
+  status(`결정 접수: ${runId} (${verdict})`);
+  if (!isCurrentRun(runId, sequence)) {
+    try { await loadRuns(); } catch (err) { report(err); }
+    return;
   }
   $("#gate").hidden = true;
   selectedGate = null;
-  status(`결정 접수: ${runId} (${verdict})`);
   try { await refreshRun(runId); await loadRuns(); }
   catch (err) { report(err); }
 }
@@ -795,12 +830,19 @@ $("#run-form").addEventListener("submit", async (event) => {
   } catch (err) { report(err); }
 });
 function watch(runId) {
+  const sequence = ++runViewSequence;
   const tick = async () => {
+    if (sequence !== runViewSequence) return;
     try {
       const current = await api.run(runId);
+      if (sequence !== runViewSequence) return;
       await loadRuns();
+      if (sequence !== runViewSequence) return;
       if (current.status === "running") setTimeout(tick, 2000);
-      else { await showRun(current); status(`${runId}: ${current.status}`); }
+      else {
+        const shown = await showRun(current, { sequence });
+        if (shown && isCurrentRun(runId, sequence)) status(`${runId}: ${current.status}`);
+      }
     } catch (err) { report(err); }
   };
   setTimeout(tick, 1000);
