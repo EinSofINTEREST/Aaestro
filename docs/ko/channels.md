@@ -254,8 +254,9 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 4. 응답은 평문이고 (마크업 끔, `&` `<` `>` 이스케이프) 원래 스레드에 달린다.
 5. 버튼 입력을 받으려면 앱 설정에서 **Interactivity & Shortcuts** 를 켠다 (Socket Mode 에서는 Request
    URL 이 필요 없다). 눌림은 `interactive` envelope 으로 오고 메시지와 같이 확인되며, 보낸 사용자가
-   허용 목록에 있어야 한다 (아니면 `CHAN_001`). 버튼 라벨은 64자, 값은 64바이트 이하이고 넘으면
-   보내기 전에 거절한다 (`VAL_002`).
+   허용 목록에 있어야 한다 (아니면 `CHAN_001`). 버튼 라벨은 64자 (Slack 이스케이프 `&` `<` `>` 뒤에는
+   75자) 이하, 값은 64바이트 이하이고 넘으면 자르지 않고 보내기 전에 거절한다 (`VAL_002`). 허용 목록
+   사용자의 버튼 눌림은 아직 처리하지 않는다 (9절).
 
 저장소에 흔적 없이 건너뛰는 Slack 메시지: 편집 · 삭제 · 입장 등 subtype 이 있는 것, 봇이 쓴 글
 (게이트웨이 자신의 응답 포함), 빈 본문. 앱에서 Socket Mode 가 꺼져 있으면 `CFG_002` 로 기동이 실패한다.
@@ -295,6 +296,10 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 ## 9. 알려진 한계와 후속
 
 - 그래프 run 의 결과는 응답하지 않고, 스레드 후속 메시지는 진행 중 run 을 steer 하지 않는다 (#367).
+- 허용 목록 사용자의 버튼 눌림은 아직 처리하지 않는다 (#1083). 게이트웨이는 기록하고 완료로만
+  표시하며 run 제출 · 에이전트 호출 · 응답을 하지 않는다
+  (`tests/unit/channels/test_slack.py` 의
+  `test_gateway_drops_allowed_users_button_press_without_run_or_reply`).
 - 저장소는 끝난 inbox 행을 지우지 않는다 (본문 없는 작은 행이 메시지당 하나).
 - `aaestro validate` 는 아직 채널 선언을 검사하지 않는다. 잘못된 선언은 게이트웨이가 기동 때 읽고
   거절한다.
