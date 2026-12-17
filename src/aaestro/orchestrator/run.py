@@ -565,8 +565,8 @@ class RunManager:
                 값을 넘긴다 (#743). 없으면 새 입력 ``(iteration - 1, 0)`` 이다.
             reservation: 미리 잡은 슬롯 (``reserve``) — 성공하면 핸들로 넘어가고, 실패하면 호출자의
                 것으로 남는다.
-            failure_streak: 이어받는 service iteration 연속 실패 수 — 승인 결정 뒤 재개 전용
-                (#1003).
+            failure_streak: 이어받는 service iteration 연속 실패 수 — 임대 만료로 가져간 재개와
+                승인 결정 뒤 재개 (#1003 · #1045) 가 기록의 값을 넘긴다.
 
         Returns:
             The run handle.

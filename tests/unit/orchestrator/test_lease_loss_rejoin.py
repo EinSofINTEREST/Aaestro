@@ -317,6 +317,65 @@ async def test_a_retry_lost_before_its_iteration_starts_is_resumed_with_a_new_ta
     assert (resumed.iteration, resumed.failure_streak) == (2, 0)
 
 
+class AlwaysFails(Executor):
+    """모든 실행이 영구 실패한다 — 실패 연속이 쌓이는 것을 본다."""
+
+    async def execute(self, task: TaskRequest) -> TaskResult:
+        assert task.node_id is not None
+        self.executions.append((task.node_id, task.task_id))
+        return TaskResult.failed(
+            task, AaestroError(category=ErrorCategory.MODEL, code=ErrorCode.LLM_004, message="bad")
+        )
+
+
+async def test_a_claimed_service_run_keeps_the_failure_streak_of_its_dead_owner():
+    """A 가 실패 하나를 쌓고 임대를 잃으면 B 는 그 연속을 잇는다 (#1045)."""
+    clock, checkpointer = Clock(), MemorySaver()
+    executor = AlwaysFails()
+    agentd = Agentd(executor)
+    store = TakenAfterFailure(lambda: executor.ran("watcher") == 1, clock)
+    a = process(store, agentd, checkpointer, "A", clock, never)
+    b = process(store, agentd, checkpointer, "B", clock, never)
+
+    await a.start_service(SERVICE, {"query": "q"}, run_id="svc", sleep=no_sleep)
+    async with asyncio.timeout(10):
+        await asyncio.gather(*a.services.values())
+    assert store.get("svc").failure_streak == 1
+
+    resumed = await b.resume_service(SERVICE, "svc", sleep=no_sleep)
+    async with asyncio.timeout(10):
+        await asyncio.gather(*b.services.values())
+
+    limit = SERVICE.spec.service.max_failure_streak
+    assert resumed.status.value == "halted"
+    # A 의 실패 하나 + B 의 (limit − 1) 번 — 0 부터 셌다면 limit 번이다
+    assert executor.ran("watcher") == limit
+    assert resumed.failure_streak == limit
+
+
+async def test_a_resumed_halted_run_counts_failures_from_zero():
+    """halted 뒤의 명시적 재개는 실패 연속을 0 부터 센다."""
+    clock, checkpointer = Clock(), MemorySaver()
+    executor = AlwaysFails()
+    sub = RunSubmitter(
+        runtime=Agentd(executor),
+        manager=RunManager(store=InMemoryRunStore(), lease=RunLease(owner="A", clock=clock)),
+        checkpointer=checkpointer,
+    )
+    halted = await sub.start_service(SERVICE, {"query": "q"}, run_id="svc", sleep=no_sleep)
+    async with asyncio.timeout(10):
+        await asyncio.gather(*sub.services.values())
+    limit = SERVICE.spec.service.max_failure_streak
+    assert halted.status.value == "halted" and executor.ran("watcher") == limit
+
+    resumed = await sub.resume_service(SERVICE, "svc", sleep=no_sleep)
+    async with asyncio.timeout(10):
+        await asyncio.gather(*sub.services.values())
+
+    assert executor.ran("watcher") == 2 * limit
+    assert resumed.failure_streak == limit
+
+
 # --- 키 유도 ---------------------------------------------------------------------------
 
 
