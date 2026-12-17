@@ -892,6 +892,35 @@ nodes:
   decision. A gate without `approval_timeout_s` never expires.
 - `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.
 
+### Feedback collection
+
+A mission graph can declare which feedback signals it collects (#1088):
+
+```yaml
+spec:
+  feedback:
+    signals: [retries, errors]    # human_rating | retries | revision_count | errors | decisions
+    retention_days: 90            # optional — a positive integer, default 90
+```
+
+- **Schema.** `signals` is a non-empty list of distinct names from the five above; unknown keys and signals are
+  rejected, and `retention_days` takes only a positive integer (not a boolean or a string). A service graph cannot
+  declare `feedback` (`VAL_002`).
+- **What is recorded.** With the declaration the orchestrator keeps a reserved state channel `_feedback`:
+  `{node_id: {"attempts": int, "error_codes": [str, ...]}}`. Each pass of a node that succeeds adds its attempt
+  count (the first try plus node retries) and the codes of the attempts that failed before it, in order. Only error
+  codes are kept — never messages or details. A pass that fails for good (retries exhausted, a permanent error) is
+  not recorded: LangGraph writes no update for a failed node.
+- **Where it lives.** `_feedback` is part of the checkpoint, so resuming a run on the same thread keeps the counts
+  of the nodes that already finished. It is not part of a finished run's result state (like `_approval_pending`), is
+  never sent to agents as node input, and edge conditions do not see it (it reads like a missing key) — the signals
+  are for observation and never change routing. A graph without `feedback` has no `_feedback` key at all. A state field
+  cannot be named `_feedback` (field names starting with `_` are reserved).
+- **Iteration limits.** A run that stops with `GRAPH_004` already keeps its per-node pass counts in `_iterations`
+  in the checkpoint; the pass count of the node on the cyclic edge equals that edge's `max_iterations`.
+- Storing feedback outside the checkpoint, an API for it and pruning by `retention_days` are not part of this
+  declaration yet.
+
 ## Agents — model resilience
 
 An agent's `spec.model` may declare what to do when the primary model fails. Every field below is

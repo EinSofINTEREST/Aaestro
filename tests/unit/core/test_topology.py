@@ -1114,3 +1114,45 @@ def test_service_graph_approval_is_accepted():
     topology = GraphTopology.model_validate(raw)
 
     assert topology.spec.nodes[0].approval == "before"
+
+
+# --- 피드백 수집 선언 (#1088) ---------------------------------------------------
+
+
+def test_feedback_declaration_defaults_retention_to_90_days():
+    topology = GraphTopology.model_validate(mission_dict(feedback={"signals": ["retries"]}))
+
+    assert topology.spec.feedback is not None
+    assert topology.spec.feedback.signals == ("retries",)
+    assert topology.spec.feedback.retention_days == 90
+
+
+def test_feedback_declaration_in_service_mode_is_rejected():
+    with pytest.raises(ValidationError, match="'feedback' is only valid in mission mode"):
+        GraphTopology.model_validate(service_dict(feedback={"signals": ["retries"]}))
+
+
+@pytest.mark.parametrize(
+    "feedback",
+    [
+        {"signals": ["retries"], "keep": True},  # 모르는 키
+        {"signals": ["likes"]},  # 모르는 신호
+        {"signals": ["retries", "retries"]},  # 중복 신호
+        {"signals": []},  # 빈 신호
+        {"signals": ["retries"], "retention_days": 0},
+        {"signals": ["retries"], "retention_days": True},
+        {"signals": ["retries"], "retention_days": "90"},
+    ],
+)
+def test_feedback_declaration_schema_violation_is_rejected(feedback):
+    with pytest.raises(ValidationError):
+        GraphTopology.model_validate(mission_dict(feedback=feedback))
+
+
+def test_inline_state_field_named_feedback_channel_is_rejected():
+    """예약 채널 ``_feedback`` 과 겹치는 state 필드는 ``_iterations`` 와 같이 막힌다."""
+    fields = {"query": {"type": "string"}, "_feedback": {"type": "object"}}
+    raw = mission_dict(state={"fields": fields})
+
+    with pytest.raises(ValidationError, match="must be an identifier not starting with '_'"):
+        GraphTopology.model_validate(raw)

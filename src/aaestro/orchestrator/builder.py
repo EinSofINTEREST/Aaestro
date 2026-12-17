@@ -81,6 +81,13 @@ log = structlog.get_logger(__name__)
 _ITERATION_KEY = "_iterations"
 APPROVAL_PENDING_KEY = "_approval_pending"
 """``approval: after`` 노드가 결정까지 보류한 갱신 — checkpoint 에 남아 재개가 읽는다 (#1002)."""
+FEEDBACK_KEY = "_feedback"
+"""그래프가 ``feedback`` 을 선언했을 때만 생기는 노드 신호 채널 (#1088).
+
+모양은 ``{node_id: {"attempts": int, "error_codes": [str, ...]}}`` — 노드가 성공한 통과마다
+그 통과의 시도 수와 재시도된 실패의 코드 (시도 순서) 를 더한다.
+에러 message · details 는 싣지 않는다.
+"""
 TASK_SCOPE_KEY = "aaestro_task_scope"
 """그래프 config (``configurable``) 에서 노드 task_id 의 범위를 싣는 키 — 구동하는 쪽이 넣는다."""
 TASK_ID_NAMESPACE = uuid.UUID("6f1f2b6e-4f0a-5d3c-9a57-2a7e0d8c4b11")
@@ -123,6 +130,24 @@ def _merge_iterations(
     return merged
 
 
+def _merge_feedback(
+    current: dict[str, dict[str, Any]] | None, update: dict[str, dict[str, Any]] | None
+) -> dict[str, dict[str, Any]]:
+    """노드 신호 채널의 reducer — 노드별로 시도 수는 더하고 실패 코드는 잇는다.
+
+    노드는 이번 통과의 몫만 쓴다. 순환으로 다시 들어온 통과 · 재개 뒤의 통과가 앞선 몫에 더해지고,
+    checkpoint 에 남은 통과는 재개가 다시 돌리지 않으므로 두 번 세지 않는다.
+    """
+    merged = {node_id: dict(signals) for node_id, signals in (current or {}).items()}
+    for node_id, signals in (update or {}).items():
+        before = merged.get(node_id, {"attempts": 0, "error_codes": []})
+        merged[node_id] = {
+            "attempts": before["attempts"] + signals["attempts"],
+            "error_codes": [*before["error_codes"], *signals["error_codes"]],
+        }
+    return merged
+
+
 class _ReservedChannels(TypedDict, total=False):
     """프레임워크 예약 채널 — 그래프 state 계약과 별개로 항상 존재한다."""
 
@@ -143,7 +168,7 @@ def without_iteration_counts(state: Mapping[str, Any]) -> dict[str, Any]:
     return {key: value for key, value in state.items() if key != _ITERATION_KEY}
 
 
-def build_channel_schema(schema: type[BaseModel]) -> type:
+def build_channel_schema(schema: type[BaseModel], *, feedback: bool = False) -> type:
     """Build the LangGraph channel schema for a graph state model.
 
     그래프 state 모델로부터 LangGraph 채널 스키마를 만듭니다.
@@ -153,12 +178,16 @@ def build_channel_schema(schema: type[BaseModel]) -> type:
 
     Args:
         schema: The graph state model declared by the topology.
+        feedback: Whether the graph declared ``feedback`` — 선언한 그래프만 ``_feedback``
+            채널을 갖는다 (선언하지 않은 그래프의 state 에는 그 키가 없다).
 
     Returns:
         A TypedDict type usable as a LangGraph state schema.
     """
     annotations: dict[str, Any] = dict.fromkeys(schema.model_fields, Any)
     annotations.update(_ReservedChannels.__annotations__)
+    if feedback:
+        annotations[FEEDBACK_KEY] = Annotated[dict[str, dict[str, Any]], _merge_feedback]
     return type(
         "GraphState",
         (dict,),
@@ -317,7 +346,9 @@ class GraphBuilder:
         Returns:
             The compiled graph.
         """
-        graph: StateGraph[Any, Any, Any, Any] = StateGraph(build_channel_schema(self._schema))
+        graph: StateGraph[Any, Any, Any, Any] = StateGraph(
+            build_channel_schema(self._schema, feedback=self._topology.spec.feedback is not None)
+        )
 
         for node in self._topology.spec.nodes:
             graph.add_node(
@@ -394,6 +425,9 @@ class GraphBuilder:
         self, edge: EdgeSpec, condition: Callable[[dict[str, Any]], bool], state: dict[str, Any]
     ) -> bool:
         """조건을 평가한다 — 평가 실패는 어느 edge 인지 싣는다 (식은 싣지 않는다, #412)."""
+        # 피드백 신호는 관측용이다 — 조건이 읽으면 재시도 횟수가 경로를 바꾼다
+        if FEEDBACK_KEY in state:
+            state = {k: v for k, v in state.items() if k != FEEDBACK_KEY}
         try:
             return bool(condition(state))
         except AaestroError as err:
@@ -445,20 +479,31 @@ class GraphBuilder:
             # 강제는 agentd 가 timeout_s 에 한다 — 같은 값으로 끊으면 왕복만큼 먼저 끊어
             # agentd 가 보낸 TO_001 결과를 버린다 (#314). 여기는 그 결과가 올 틈까지 기다린다
             wait_s = task.config.timeout_s + self._control_overhead_s
+            # 이번 통과의 시도 수와 실패 코드 — 재시도기는 시도를 알리지 않아 여기서 센다
+            attempts = 0
+            error_codes: list[str] = []
 
             async def attempt() -> TaskResult:
+                nonlocal attempts
+                attempts += 1
                 try:
-                    return await asyncio.wait_for(self._runtime.invoke(node, task), timeout=wait_s)
-                except TimeoutError as err:
-                    await self._cancel_quietly(node, task)
-                    raise _graph_error(
-                        ErrorCode.TO_003,
-                        f"node timed out: {node.id}",
-                        retryable=True,
-                        graph=self._topology.name,
-                        node_id=node.id,
-                        task_id=task.task_id,
-                    ) from err
+                    try:
+                        return await asyncio.wait_for(
+                            self._runtime.invoke(node, task), timeout=wait_s
+                        )
+                    except TimeoutError as err:
+                        await self._cancel_quietly(node, task)
+                        raise _graph_error(
+                            ErrorCode.TO_003,
+                            f"node timed out: {node.id}",
+                            retryable=True,
+                            graph=self._topology.name,
+                            node_id=node.id,
+                            task_id=task.task_id,
+                        ) from err
+                except AaestroError as err:
+                    error_codes.append(str(err.code))
+                    raise
 
             result = await self._attempt_node(node, attempt, task_id=task.task_id)
 
@@ -477,7 +522,11 @@ class GraphBuilder:
             if node.approval == "after":
                 # 결정 전에는 병합하지 않는다 — 게이트 노드가 승인 뒤 꺼내 병합한다
                 update = {APPROVAL_PENDING_KEY: update}
-            return self._with_iteration(state, node.id, update)
+            update = self._with_iteration(state, node.id, update)
+            if self._topology.spec.feedback is not None:
+                # 보류 (`approval: after`) 와 무관하게 최상위에 쓴다 — 시도는 이미 일어났다
+                update[FEEDBACK_KEY] = {node.id: {"attempts": attempts, "error_codes": error_codes}}
+            return update
 
         if self._telemetry is None:
             # 계측이 없으면 래퍼도 두지 않는다 — 선택적 경로가 상시 비용을 내면 안 된다

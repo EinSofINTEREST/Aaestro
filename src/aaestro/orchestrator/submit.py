@@ -23,6 +23,7 @@ from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.builder import (
     APPROVAL_PENDING_KEY,
     DEFAULT_DECISION_TIMEOUT_S,
+    FEEDBACK_KEY,
     TASK_SCOPE_KEY,
     build_graph,
     merging_state,
@@ -119,6 +120,9 @@ def seed_state(
     """
     return {**dict(initial_state), "_run_id": run_id, "_trace_id": trace_id or run_id}
 
+
+_HIDDEN_RESULT_KEYS = frozenset({APPROVAL_PENDING_KEY, FEEDBACK_KEY})
+"""끝난 run 의 결과 state 에서 빼는 예약 채널 — checkpoint 에는 남는다."""
 
 RECENT_CHECKPOINT_ITERATIONS = 10
 """iteration 을 지정하지 않은 service run 의 checkpoint 목록이 보는 최근 iteration 수 (#365)."""
@@ -1285,8 +1289,8 @@ class RunSubmitter:
                 graph=topology.metadata.name,
                 mode=topology.spec.mode,
                 status=RunStatus.COMPLETED,
-                # 보류 채널은 승인 게이트의 내부 상태다 — 끝난 run 의 결과 state 로 내보내지 않는다
-                state={k: v for k, v in final.items() if k != APPROVAL_PENDING_KEY},
+                # 보류 채널 · 노드 신호는 내부 상태다 — 끝난 run 의 결과 state 로 내보내지 않는다
+                state={k: v for k, v in final.items() if k not in _HIDDEN_RESULT_KEYS},
             )
         finally:
             # 슬롯 반납을 finally 로 보장한다 — 예외 경로에서 놓치면 슬롯이
