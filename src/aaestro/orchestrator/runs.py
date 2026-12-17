@@ -1006,7 +1006,18 @@ class RunService:
                 # (GRAPH_006 — 임대를 잃었거나 여기서 아직 도는 run) 은 그 기록이 이 드라이버의 것이
                 # 아니라는 뜻이라 건드리지 않는다
                 if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
-                    self._fail(run_id)
+                    try:
+                        self._fail(run_id)
+                    except Exception as fail_err:  # noqa: BLE001 — 기록 실패가 구동 실패를 가리지 않는다 (#813)
+                        # 예외 문자열은 싣지 않는다 — 저장소 오류에 값이 섞일 수 있다
+                        log.warning(
+                            "run failure not recorded",
+                            run_id=run_id,
+                            error_code=(
+                                fail_err.code if isinstance(fail_err, AaestroError) else None
+                            ),
+                            exception_type=type(fail_err).__name__,
+                        )
                 log.error("run driver failed", run_id=run_id, exc_info=err)
                 raise
             finally:

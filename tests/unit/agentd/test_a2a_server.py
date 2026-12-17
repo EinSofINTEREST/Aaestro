@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -1216,3 +1217,133 @@ async def test_a_caller_hang_up_outside_the_sdk_is_not_an_error(injected):
         await app(scope, receive, send)  # 앱 밖으로 올라가면 여기서 터진다
 
     assert [line for line in logs if line["log_level"] == "error"] == []
+
+
+def _failing_lifespan(failing: str, closed: list[str], started: Any) -> Any:
+    """``failing`` 단계 (watcher · verifier · delivery) 만 정리에 실패하는 lifespan."""
+    import asyncio
+
+    from aaestro.agentd.a2a_server import _following
+
+    class Verifier:
+        async def watch(self) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if failing == "watcher":
+                    raise RuntimeError("watch cleanup failed") from None
+                raise
+
+        async def aclose(self) -> None:
+            closed.append("verifier")
+            if failing == "verifier":
+                raise RuntimeError("close failed")
+
+    class Delivery:
+        async def aclose(self) -> None:
+            closed.append("delivery")
+            if failing == "delivery":
+                raise RuntimeError("close failed")
+
+    return _following(Verifier(), Delivery(), agent="planner")
+
+
+@pytest.mark.parametrize("failing", ["watcher", "verifier", "delivery"])
+async def test_lifespan_cleanup_error_does_not_hide_the_body_error(failing, monkeypatch):
+    """정리 단계 하나가 실패해도 본문의 예외가 올라오고 나머지 닫기가 돈다 (#813)."""
+    import asyncio
+
+    import structlog
+    from structlog.testing import capture_logs
+
+    from aaestro.agentd import a2a_server
+
+    monkeypatch.setattr(a2a_server, "log", structlog.get_logger("test"))
+    closed: list[str] = []
+    started = asyncio.Event()
+
+    with capture_logs() as logs, pytest.raises(ValueError, match="body failed"):
+        async with _failing_lifespan(failing, closed, started)(None):
+            await started.wait()
+            raise ValueError("body failed")
+
+    assert closed == ["verifier", "delivery"]
+    [warning] = [e for e in logs if e["event"] == "a2a server cleanup step failed"]
+    assert warning["log_level"] == "warning"
+    assert warning["step"] == failing
+    assert warning["exception_type"] == "RuntimeError"
+    assert warning["agent"] == "planner"
+
+
+async def test_lifespan_cleanup_error_after_a_clean_body_ends_quietly(monkeypatch):
+    """본문이 정상 종료했으면 정리 실패는 WARN 으로 끝난다 — 서버 종료를 실패시키지 않는다."""
+    import asyncio
+
+    import structlog
+    from structlog.testing import capture_logs
+
+    from aaestro.agentd import a2a_server
+
+    monkeypatch.setattr(a2a_server, "log", structlog.get_logger("test"))
+    closed: list[str] = []
+    started = asyncio.Event()
+
+    with capture_logs() as logs:
+        async with _failing_lifespan("verifier", closed, started)(None):
+            await started.wait()
+
+    assert closed == ["verifier", "delivery"]
+    assert [e["step"] for e in logs if e["event"] == "a2a server cleanup step failed"] == [
+        "verifier"
+    ]
+
+
+@pytest.mark.parametrize("cut", ["watcher", "verifier", "delivery"])
+async def test_lifespan_keeps_an_outer_cancel_when_a_cut_step_fails(cut):
+    """정리 단계가 바깥 취소로 잘려 일반 예외로 끝나도 나머지 단계 뒤에 취소가 올라온다."""
+    import asyncio
+
+    from aaestro.agentd.a2a_server import _following
+
+    started, cleaning = asyncio.Event(), asyncio.Event()
+    closed: list[str] = []
+
+    async def cut_short(step: str) -> None:
+        if step != cut:
+            return
+        cleaning.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup interrupted") from None
+
+    class Verifier:
+        async def watch(self) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await cut_short("watcher")
+                raise
+
+        async def aclose(self) -> None:
+            closed.append("verifier")
+            await cut_short("verifier")
+
+    class Delivery:
+        async def aclose(self) -> None:
+            closed.append("delivery")
+            await cut_short("delivery")
+
+    async def serve() -> None:
+        async with _following(Verifier(), Delivery(), agent="planner")(None):
+            await started.wait()
+
+    serving = asyncio.create_task(serve())
+    await cleaning.wait()
+    serving.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await serving
+    assert closed == ["verifier", "delivery"]

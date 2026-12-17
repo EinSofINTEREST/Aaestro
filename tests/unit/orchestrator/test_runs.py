@@ -1024,3 +1024,32 @@ async def test_a_real_service_start_records_its_graph_version(parts):
     await runs.close()
 
     assert store.get("svc-1").graph_version == service.metadata.version
+
+
+async def test_a_failing_failure_record_does_not_hide_why_the_driver_failed(parts, monkeypatch):
+    """`_fail` 의 저장소 쓰기가 실패해도 구동의 원래 예외와 ERROR 로그가 남는다 (#813)."""
+    from structlog.testing import capture_logs
+
+    _, _, _, mission, _ = parts
+    runs = service_for(parts, deployed(mission.metadata.name))
+
+    def broken_get(_run_id: str) -> RunRecord:
+        raise RuntimeError("store down")
+
+    monkeypatch.setattr(runs.store, "get", broken_get)
+
+    async def failing() -> RunResult:
+        raise ValueError("driver failed")
+
+    with capture_logs() as logs:
+        runs._drive("bad", failing)  # noqa: SLF001
+        task = runs.drivers["bad"]
+        with pytest.raises(ValueError, match="driver failed"):
+            await task
+
+    [error] = [e for e in logs if e["event"] == "run driver failed"]
+    assert error["log_level"] == "error"
+    assert isinstance(error["exc_info"], ValueError)
+    [warning] = [e for e in logs if e["event"] == "run failure not recorded"]
+    assert warning["log_level"] == "warning"
+    assert warning["exception_type"] == "RuntimeError"

@@ -1181,7 +1181,7 @@ class AgentLauncher:
         """
         task = self._restarts.get(key)
         if task is not None:
-            await cancel_and_wait(task)
+            await _stop_quietly(task, key, "restart")
         self._restarts.pop(key, None)
 
     async def _unwatch(self, launched: LaunchedAgent) -> None:
@@ -1189,7 +1189,7 @@ class AgentLauncher:
         key = (launched.deployment, launched.agent, launched.replica)
         task = self._monitors.get(key)
         if task is not None:
-            await cancel_and_wait(task)
+            await _stop_quietly(task, key, "health monitor")
         self._monitors.pop(key, None)
 
     def _promote(self, launched: LaunchedAgent, state: AgentState, *, healthy: bool) -> None:
@@ -1841,3 +1841,27 @@ class AgentLauncher:
 
 
 __all__ = ["AgentLauncher", "LaunchedAgent"]
+
+
+async def _stop_quietly(task: asyncio.Task[Any], key: tuple[str, str, int], role: str) -> None:
+    """태스크를 끊고 기다린다 — 끊는 중 다른 예외로 끝나도 WARN 만 남겨 뒤 정리가 돈다 (#813).
+
+    바깥 취소는 그대로 올린다 — 태스크가 아직 돌 수 있으니 호출자가 목록에 남긴다.
+    """
+    current = asyncio.current_task()
+    before = current.cancelling() if current is not None else 0
+    try:
+        await cancel_and_wait(task)
+    except Exception as err:  # noqa: BLE001 — 정리 경로의 예외가 목록 정리를 건너뛰게 하지 않는다
+        log.warning(
+            "agent task failed while stopping",
+            deployment_id=key[0],
+            agent=key[1],
+            replica=key[2],
+            task_role=role,
+            exception_type=type(err).__name__,
+        )
+        # 태스크의 예외가 기다리는 쪽이 받은 바깥 취소를 삼키지 않게 한다 — cancel_and_wait 는
+        # 일반 예외면 취소 수 확인을 건너뛴다
+        if current is not None and current.cancelling() > before:
+            raise asyncio.CancelledError from None

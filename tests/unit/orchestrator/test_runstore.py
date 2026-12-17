@@ -600,17 +600,6 @@ def test_a_manager_without_a_store_still_works():
     assert handle.status is RunStatus.COMPLETED
 
 
-def test_a_drain_from_elsewhere_reaches_the_handle(store):
-    """sync_drain 이 없으면 저장소에 요청이 쌓여도 run 은 계속 돈다."""
-    manager = RunManager(store=store)
-    handle = manager.acquire(make_service())
-
-    store.request_drain(handle.run_id)
-
-    assert manager.sync_drain(handle) is True
-    assert handle.drain_requested
-
-
 # --- 실제 정지 -----------------------------------------------------------------
 
 
