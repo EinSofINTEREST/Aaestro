@@ -696,9 +696,15 @@ read a sidecar's label (a label-less old sidecar whose owner cannot be checked i
 deployment `lost` rather than `stopped`, and tearing it down again looks again. A leftover sidecar
 keeps counting toward the host and group quota until it is removed, even after every replica has
 stopped and while the deployment is `lost`: the launcher reserves its share per (deployment, agent), the
-larger of the limit read at reattach and the declared share. The reservation lives in memory only, so
-after a control plane restart a sidecar left behind by a `lost` deployment is no longer counted (an
-accepted limit). A sidecar from before
+larger of the limit read at reattach and the declared share. The reservation lives in memory, so after
+a control plane restart the reattach counts again the sidecars a `lost` deployment left behind (found by
+agent and role label, carrying this deployment's label), until a teardown removes them. This holds
+whether the deployment was already `lost` or this reattach marked it `lost`; a record without agent
+names takes them from its graph. A leftover sidecar whose limit cannot be read counts by its declared
+share (with a warning). An agent whose manifest cannot be read counts by its sidecars' limits, toward
+the host total only (with a warning); if neither can be read, that sidecar is not counted. A sidecar
+with no deployment label (before #476) or whose label cannot be read is not counted (a warning is
+logged). A sidecar from before
 deployment ids (`aaestro-<agent>--mcp-<server>`, before #476 names) is removed, with its network, only if its label
 names this deployment, or it has no label and this deployment is the only live one that declares the
 agent. Failing to remove that old shared network is not counted as a leftover: the next teardown would

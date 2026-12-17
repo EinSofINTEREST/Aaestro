@@ -52,6 +52,7 @@ from aaestro.runtime.spec import (
     A2A_PEERS_ENV,
     A2A_SECRET_ENV,
     DEFAULT_BASE_IMAGE,
+    DEPLOYMENT_LABEL,
     container_name,
     prehash_container_name,
 )
@@ -1144,6 +1145,230 @@ async def test_prereservation_skips_only_unreadable_declarations(workspace, dock
     assert [e["event"] for e in logs] == ["deployment not prereserved, graph unreadable"]
     assert logs[0]["deployment_id"] == record.deployment_id
     await first.launcher.stop_all()
+
+
+async def restarted_beside_a_lost_deployment(
+    workspace: Path, docker: FakeDockerClient, kind: str
+) -> tuple[DeploymentManager, DeploymentRecord]:
+    """first (alpha 0.5 + 사이드카 1.0) 가 레플리카를 잃어 LOST 로 남고 사이드카만 남은 뒤 다시 뜬
+    manager — 아직 재부착하지 않았다 (#910).
+
+    선언은 줄여 둔다 (사이드카 0.1) — 남은 사이드카는 만들 때의 1.0 을 쥔다.
+    """
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")  # 배포 검증은 그룹의 선언 전부를 센다
+    store = InMemoryDeploymentStore()
+    record = await sidecar_manager(workspace, docker, store).deploy("first")
+    docker.remove(docker.find(created_name(docker, "alpha")))
+    touched = await sidecar_manager(workspace, docker, store).reattach()
+    assert [r.status for r in touched] == [DeploymentStatus.LOST]
+    assert docker.find(sidecar_name(record)) is not None, "사이드카가 남지 않았다 — 검사가 공허하다"
+    with_sized_sidecar(workspace, "0.1")
+    restarted = sidecar_manager(workspace, docker, store)
+    limit_quota(workspace, restarted, kind)
+    return restarted, record
+
+
+@pytest.mark.parametrize("kind", ["group", "host"])
+async def test_a_restart_counts_the_sidecars_left_by_a_lost_deployment(
+    workspace, docker, healthy, kind
+):
+    """재시작 뒤 재부착이 LOST 배포에 남은 사이드카를 해체까지 다시 센다 (#910).
+
+    남은 사이드카 1.0 + beta 1.25 = 2.25 > 2.0 — 세지 않으면 beta 만 세어 통과한다. 해체가
+    사이드카를 지우면 예약이 풀려 통과한다.
+    """
+    restarted, record = await restarted_beside_a_lost_deployment(workspace, docker, kind)
+    await restarted.reattach()
+    sized(workspace, "beta", "1.25")
+
+    await refused_at_launch(restarted, "second")
+
+    await restarted.teardown(record.deployment_id)
+    assert docker.find(sidecar_name(record)) is None
+    assert not restarted.launcher.sidecars_reserved
+    await restarted.deploy("second")
+    await restarted.launcher.stop_all()
+
+
+async def test_a_restart_beside_a_lost_deployment_admits_a_launch_that_fits_exactly(
+    workspace, docker, healthy
+):
+    """남은 사이드카 1.0 + beta 1.0 = 2.0 = quota — 과대 계산하지 않는다 (#910)."""
+    restarted, _ = await restarted_beside_a_lost_deployment(workspace, docker, "group")
+    await restarted.reattach()
+    sized(workspace, "beta", "1.0")
+
+    await restarted.deploy("second")
+    await restarted.launcher.stop_all()
+
+
+async def test_a_restart_does_not_count_a_lost_deployment_without_sidecars(
+    workspace, docker, healthy
+):
+    """사이드카가 이미 없는 LOST 배포는 아무것도 예약하지 않는다 (#910)."""
+    restarted, record = await restarted_beside_a_lost_deployment(workspace, docker, "group")
+    docker.remove(docker.find(sidecar_name(record)))
+    await restarted.reattach()
+
+    assert not restarted.launcher.sidecars_reserved
+    sized(workspace, "beta", "1.25")
+    await restarted.deploy("second")
+    await restarted.launcher.stop_all()
+
+
+async def test_a_restart_does_not_count_a_sidecar_labeled_for_another_deployment(
+    workspace, docker, healthy
+):
+    """배포 라벨이 다른 사이드카는 그 LOST 배포의 몫으로 세지 않는다 (#910)."""
+    restarted, record = await restarted_beside_a_lost_deployment(workspace, docker, "group")
+    (created,) = [c for c in docker.created if c["name"] == sidecar_name(record)]
+    created["labels"] = {**created["labels"], DEPLOYMENT_LABEL: "dep-someone-else"}
+    await restarted.reattach()
+
+    assert not restarted.launcher.sidecars_reserved
+    await restarted.launcher.stop_all()
+
+
+async def test_a_restart_keeps_a_sidecar_reservation_that_already_exists(
+    workspace, docker, healthy
+):
+    """이미 예약된 키는 덮어쓰지도 더하지도 않는다 — 두 번 세지 않는다 (#910)."""
+    restarted, record = await restarted_beside_a_lost_deployment(workspace, docker, "group")
+    key = (record.deployment_id, "alpha")
+    existing = (ResourceTotals(cpu_cores=0.3), "global")
+    restarted.launcher.sidecars_reserved[key] = existing
+    await restarted.reattach()
+    assert restarted.launcher.sidecars_reserved[key] is existing
+
+    del restarted.launcher.sidecars_reserved[key]
+    await restarted.reattach()
+    restored = restarted.launcher.sidecars_reserved[key]
+    await restarted.reattach()  # 다시 돌아도 같은 예약 그대로
+    assert restarted.launcher.sidecars_reserved[key] is restored
+    assert restored[0].cpu_cores == 1.0
+    await restarted.launcher.stop_all()
+
+
+async def test_a_restart_counts_left_sidecars_by_their_limits_without_declarations(
+    workspace, docker, healthy
+):
+    """선언을 읽지 못한 에이전트만 실제 한도로 호스트 합계에 센다 — 그룹은 모른다 (#910)."""
+    restarted, record = await restarted_beside_a_lost_deployment(workspace, docker, "host")
+    (workspace / "agents" / "alpha" / "manifest.yaml").unlink()
+    with structlog.testing.capture_logs() as logs:
+        await restarted.reattach()
+
+    totals, group = restarted.launcher.sidecars_reserved[(record.deployment_id, "alpha")]
+    assert (totals.cpu_cores, group) == (1.0, None)
+    warned = [e for e in logs if e["event"].startswith("lost deployment manifest unreadable")]
+    assert [e["agent"] for e in warned] == ["alpha"]
+    sized(workspace, "beta", "1.25")
+    await refused_at_launch(restarted, "second")
+    await restarted.launcher.stop_all()
+
+
+async def test_restore_reads_each_declaration_on_its_own(workspace, docker, healthy):
+    """한 매니페스트를 읽지 못해도 다른 에이전트는 선언으로 센다 — WARN 은 그 에이전트만 (#910)."""
+    write(workspace / "agents" / "gamma" / "manifest.yaml", agent_doc("gamma"))
+    write(workspace / "graphs" / "both.yaml", graph_doc("both", ["alpha", "gamma"]))
+    manager = sidecar_manager(workspace, docker)
+    record = await manager.deploy("both")
+    (workspace / "agents" / "gamma" / "manifest.yaml").unlink()
+    with structlog.testing.capture_logs() as logs:
+        found = manager._restore_declarations(record)
+    assert found["alpha"] is not None and found["alpha"].name == "alpha"
+    assert found["gamma"] is None
+    warned = [e for e in logs if e["log_level"] == "warning"]
+    assert [(e["agent"], e["deployment_id"]) for e in warned] == [("gamma", record.deployment_id)]
+    await manager.launcher.stop_all()
+
+
+async def test_a_restart_counts_the_declared_share_of_a_sidecar_whose_limits_are_unreadable(
+    workspace, docker, healthy
+):
+    """한도를 읽지 못한 남은 사이드카는 선언 몫으로 세고 WARN 을 남긴다 (#910)."""
+    restarted, record = await restarted_beside_a_lost_deployment(workspace, docker, "group")
+    docker._hardening_error = RuntimeError("inspect failed")
+    with structlog.testing.capture_logs() as logs:
+        await restarted.reattach()
+
+    totals, _ = restarted.launcher.sidecars_reserved[(record.deployment_id, "alpha")]
+    assert totals.cpu_cores == 0.1  # 줄인 선언 — 실제 1.0 은 읽지 못했다
+    warned = [e for e in logs if e["event"] == "left mcp sidecar limits unreadable"]
+    assert [(e["agent"], e["counted_by"]) for e in warned] == [("alpha", "declaration")]
+    await restarted.launcher.stop_all()
+
+
+async def test_a_restart_keeps_counting_sidecars_after_one_label_lookup_fails(
+    workspace, docker, healthy, monkeypatch
+):
+    """한 사이드카의 라벨을 읽지 못해도 나머지는 센다 (#910)."""
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "0.5", ("fetch", "0.5", "64Mi"))
+    sized(workspace, "beta", "0.25")
+    store = InMemoryDeploymentStore()
+    record = await sidecar_manager(workspace, docker, store).deploy("first")
+    docker.remove(docker.find(created_name(docker, "alpha")))
+    await sidecar_manager(workspace, docker, store).reattach()
+    with_sized_sidecar(workspace, "0.1", ("fetch", "0.1", "64Mi"))
+    search = docker.find(hashed_name(NameKind.SIDECAR, record.deployment_id, "alpha", "search"))
+    labels_of = docker.labels_of
+
+    def flaky(container_id: str) -> dict[str, str]:
+        if container_id == search:
+            raise RuntimeError("labels unreadable")
+        return labels_of(container_id)
+
+    monkeypatch.setattr(docker, "labels_of", flaky)
+    restarted = sidecar_manager(workspace, docker, store)
+    with structlog.testing.capture_logs() as logs:
+        await restarted.reattach()
+
+    totals, _ = restarted.launcher.sidecars_reserved[(record.deployment_id, "alpha")]
+    assert totals.cpu_cores == 0.5  # fetch 의 실제 한도 — search 는 세지 못했다
+    warned = [e for e in logs if e["event"].startswith("left mcp sidecar labels unreadable")]
+    assert [e["agent"] for e in warned] == ["alpha"]
+    await restarted.launcher.stop_all()
+
+
+async def test_a_restart_restores_an_old_lost_record_without_names_from_its_graph(
+    workspace, docker, healthy
+):
+    """이름이 빈 옛 LOST 기록은 그래프의 노드 에이전트로 남은 사이드카를 센다 (#910)."""
+    restarted, record = await restarted_beside_a_lost_deployment(workspace, docker, "group")
+    stored = restarted.store.get(record.deployment_id)
+    restarted.store.upsert(dataclasses.replace(stored, declared=(), agents=()))
+    await restarted.reattach()
+
+    totals, _ = restarted.launcher.sidecars_reserved[(record.deployment_id, "alpha")]
+    assert totals.cpu_cores == 1.0
+    await restarted.launcher.stop_all()
+
+
+async def test_a_reattach_that_loses_a_ready_deployment_counts_its_left_sidecars(
+    workspace, docker, healthy
+):
+    """READY 기록이 이번 재부착에서 사이드카를 되살리기 전에 LOST 가 돼도 그 사이드카를 센다 (#910).
+
+    secrets 를 해석하지 못해 선언 재구성에서 LOST — 남은 사이드카 1.0 + beta 1.25 = 2.25 > 2.0.
+    """
+    quota_workspace(workspace)
+    with_sized_sidecar(workspace, "1.0")
+    sized(workspace, "beta", "0.25")
+    store = InMemoryDeploymentStore()
+    await sidecar_manager(workspace, docker, store).deploy("first")
+    with_sized_sidecar(workspace, "0.1")
+    restarted = sidecar_manager(workspace, docker, store)
+    secrets, restarted.secrets = restarted.secrets, EnvSecretSource({})
+    touched = await restarted.reattach()
+    restarted.secrets = secrets
+
+    assert [r.status for r in touched] == [DeploymentStatus.LOST]
+    sized(workspace, "beta", "1.25")
+    await refused_at_launch(restarted, "second")
+    await restarted.launcher.stop_all()
 
 
 async def test_a_sidecar_lookup_failure_loses_only_its_deployment(workspace, docker, healthy):

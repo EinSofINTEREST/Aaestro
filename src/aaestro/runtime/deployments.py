@@ -1477,6 +1477,8 @@ class DeploymentManager:
                 finally:
                     prereserved = held.pop(record.deployment_id, None)
                     self._release_prereserved(record.deployment_id, prereserved)
+                # 선예약을 놓은 뒤에 — 어느 경로로 LOST 가 됐든 남은 사이드카를 센다 (#910)
+                await self._restore_if_lost(record)
         finally:
             for deployment_id, prereserved in held.items():
                 self._release_prereserved(deployment_id, prereserved)
@@ -1599,6 +1601,59 @@ class DeploymentManager:
             await self._undo_reattach(record, adopted=adopted, sidecars=True)
         else:
             touched.append(await self._refresh(record))
+
+    async def _restore_if_lost(self, record: DeploymentRecord) -> None:
+        """이 배포의 재부착이 끝난 뒤 기록이 LOST 면 남은 사이드카를 quota 에 다시 센다 (#910).
+
+        재시작으로 사라진 예약 (`sidecars_reserved`) 을 되살린다 — 처음부터 LOST 였든, 이번
+        재부착이 LOST 로 닫았든. #1041 이 이미 잡은 키는 launcher 가 건드리지 않는다. 해체가
+        사이드카를 지우면 놓는다 (`release_sidecars`).
+        """
+        try:
+            stored = await _settle(self.store.get, record.deployment_id)
+        except Exception as err:  # noqa: BLE001 — 다른 배포의 재부착은 계속한다; 로그로 드러낸다
+            self._bind_log(record).warning(
+                "lost deployment not checked for left sidecars",
+                error_code=_code(err),
+                error=type(err).__name__,
+            )
+            return
+        if stored is None or stored.status != DeploymentStatus.LOST:
+            return
+        declarations = await asyncio.to_thread(self._restore_declarations, stored)
+        for name, manifest in declarations.items():
+            await self.launcher.restore_sidecars(stored.deployment_id, name, manifest)
+
+    def _restore_declarations(self, record: DeploymentRecord) -> dict[str, AgentManifest | None]:
+        """복원할 에이전트와 읽히는 선언 — 파일을 읽으므로 루프 밖 (`to_thread`) 에서 돈다.
+
+        이름은 기록의 것이고, 비어 있으면 (옛 기록) 그래프의 노드 에이전트다. 읽지 못한 선언은
+        None — 그 에이전트의 사이드카는 실제 한도로만 센다 (WARN).
+        """
+        bound = self._bind_log(record)
+        names = set(_agents_declared(record))
+        if not names:
+            try:
+                topology = self.catalog.graph(record.graph)
+            except AaestroError as err:
+                bound.warning(
+                    "lost deployment names unknown, graph unreadable; left sidecars not counted",
+                    error_code=err.code,
+                )
+                return {}
+            names = {agent_name(n.agent) for n in topology.spec.nodes if n.agent is not None}
+        found: dict[str, AgentManifest | None] = {}
+        for name in sorted(names):
+            try:
+                found[name] = self.catalog.agent(name)
+            except AaestroError as err:
+                bound.warning(
+                    "lost deployment manifest unreadable; left sidecars counted by their limits",
+                    agent=name,
+                    error_code=err.code,
+                )
+                found[name] = None
+        return found
 
     def _prereservable(
         self, records: Sequence[DeploymentRecord]
