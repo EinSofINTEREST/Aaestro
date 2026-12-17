@@ -693,7 +693,7 @@ class RunService:
         프로세스가 이어갔으면 버리고 None (조회 API 는 기록으로 답한다).
         """
         result = self.results.get(run_id)
-        if result is None or result.status is not RunStatus.WAITING_HUMAN:
+        if result is None or result.status not in (RunStatus.WAITING_HUMAN, RunStatus.STOPPED):
             return result
         try:
             recorded = self.store.get(run_id)
@@ -705,15 +705,15 @@ class RunService:
                 exception_type=type(err).__name__,
             )
             return result
-        if recorded is None or recorded.status == WAITING_HUMAN:
+        if recorded is None or recorded.status == str(result.status):
             return result
-        if recorded.status == str(RunStatus.STOPPED):
+        if result.status is RunStatus.WAITING_HUMAN and recorded.status == str(RunStatus.STOPPED):
             # 다른 control plane 이 게이트를 닫아 끝났다
             result = replace(result, status=RunStatus.STOPPED)
             self.results[run_id] = result
             return result
         # 다른 프로세스가 이어가 진행 중이거나 끝냈다 — 그 결과는 이 프로세스가 모르므로 낡은
-        # 대기 결과를 버리고 조회가 기록으로 답하게 한다
+        # 대기 · 정지 결과를 버리고 조회가 기록으로 답하게 한다
         self.results.pop(run_id, None)
         return None
 

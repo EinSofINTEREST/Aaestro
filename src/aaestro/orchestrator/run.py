@@ -637,7 +637,7 @@ class RunManager:
             AaestroError: NOT_FOUND/``VAL_001`` if the run is unknown.
         """
         run = self._runs.get(run_id)
-        if run is not None and run.status is RunStatus.WAITING_HUMAN:
+        if run is not None and run.status in (RunStatus.WAITING_HUMAN, RunStatus.STOPPED):
             run = self._closed_record(run) or run
         run = run or self._restore(run_id)
         if run is None:
@@ -650,7 +650,7 @@ class RunManager:
         return run
 
     def _closed_record(self, run: RunHandle) -> RunHandle | None:
-        """결정 대기 핸들의 run 이 기록에서는 끝났으면 그 기록 핸들 — 아니면 None (#1052).
+        """결정 대기 · 게이트가 닫혀 멈춘 핸들의 run 에 대한 기록 핸들 — 없으면 None (#1052).
 
         대기 중에는 임대 · 슬롯을 쥐지 않아 다른 control plane 이 게이트를 닫거나 이어가 끝내도
         로컬 핸들은 모른다. 끝 상태의 필드는 기록이 정본이라 핸들을 고치지 않고
@@ -668,12 +668,13 @@ class RunManager:
                 exception_type=type(err).__name__,
             )
             return None
-        if (
-            recorded is None
-            or recorded.status is RunStatus.WAITING_HUMAN
-            or self._is_live(recorded)
+        if run.status is RunStatus.WAITING_HUMAN and (
+            recorded is not None
+            and (recorded.status is RunStatus.WAITING_HUMAN or self._is_live(recorded))
         ):
             return None
+        # 게이트가 닫혀 ``stopped`` 로 맞춰 둔 핸들도 이 프로세스가 구동 중이 아니라 다른 프로세스의
+        # 재개를 모른다 — 기록이 정본이다 (기록이 없으면 None)
         return recorded
 
     def recorded(self, run_id: str) -> RunHandle | None:

@@ -204,3 +204,36 @@ async def test_a_still_waiting_run_keeps_its_local_state(tmp_path):
     assert runs.result_of(run_id).status is RunStatus.WAITING_HUMAN
     with pytest.raises(AaestroError):
         runs.submitter.manager.get("nope")
+
+
+# 기록의 drain 요청 표시가 남아 있어 복원 핸들은 running 을 draining 으로 읽는다
+@pytest.mark.parametrize(
+    ("later", "seen"),
+    [("running", "draining"), ("waiting_human", "waiting_human"), ("completed", "completed")],
+)
+async def test_a_closed_run_resumed_elsewhere_follows_the_record(tmp_path, later, seen):
+    runs, _, run_id = await mission.parked(tmp_path)
+    await runs.drain(run_id)
+    assert local_state(runs, run_id) == (STOPPED, STOPPED)
+    # 다른 control plane 이 반려된 run 을 재개해 기록만 바뀐 상태
+    with sqlite3.connect(tmp_path / "runs.db") as db:
+        db.execute("UPDATE runs SET status = ? WHERE run_id = ?", (later, run_id))
+
+    assert runs.submitter.manager.get(run_id).status.value == seen
+    assert runs.result_of(run_id) is None
+
+
+async def test_a_closed_run_keeps_its_local_value_when_the_record_is_unreadable(
+    tmp_path, monkeypatch
+):
+    runs, _, run_id = await mission.parked(tmp_path)
+    await runs.drain(run_id)
+
+    def broken(_run_id: str):
+        raise OSError("disk")
+
+    monkeypatch.setattr(runs.store, "get", broken)
+    monkeypatch.setattr(runs.submitter.manager._store, "get", broken)
+
+    assert runs.submitter.manager.get(run_id).status is STOPPED
+    assert runs.result_of(run_id).status is STOPPED
