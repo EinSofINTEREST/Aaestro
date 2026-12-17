@@ -515,13 +515,115 @@ async def test_a_search_refused_before_the_index_is_audited_like_http(declared, 
             await adapter.search("q", **kwargs)
 
         assert exc_info.value.code == ErrorCode.VAL_002
-        # HTTP 의 record_malformed 와 같은 줄 — memory_space 는 비어 있다 (#1047 이 따로 다룬다)
+        # HTTP 의 record_malformed 와 같은 줄 — memory_space 는 undeclared 다 (#1047)
         assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
-            ("search", "failed", "")
+            ("search", "failed", "undeclared")
         ]
         assert "zzmark" not in repr(service.audit_log)
         labels = {"space": "undeclared", "op": "search", "status": "failed"}
         assert metrics.registry.get_sample_value("aaestro_memory_operations_total", labels) == 1.0
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("spaces", ["longterm", 5, [1], [["longterm"]], {"longterm": 1}])
+async def test_a_search_with_malformed_spaces_is_refused_and_audited(spaces):
+    """#1051 — 형태가 틀린 spaces 는 VAL_002 + 감사 한 줄 + 실패 메트릭 한 번이다."""
+    from prometheus_client import CollectorRegistry
+
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics(registry=CollectorRegistry())
+    store = SqliteMemoryStore()
+    try:
+        service = MemoryService(store=store, metrics=metrics)
+        recall = Recall(indexes={}, store=store, metrics=metrics)
+        adapter = ServiceMemoryAccess(
+            service=service, recall=recall, token=issue_token(manifest(**LOCAL))
+        )
+
+        with pytest.raises(AaestroError) as exc_info:
+            await adapter.search("q", spaces=spaces)
+
+        assert exc_info.value.code == ErrorCode.VAL_002
+        assert "longterm" not in repr(exc_info.value.details) + exc_info.value.message
+        assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
+            ("search", "failed", "undeclared")
+        ]
+        labels = {"space": "undeclared", "op": "search", "status": "failed"}
+        assert metrics.registry.get_sample_value("aaestro_memory_operations_total", labels) == 1.0
+    finally:
+        store.close()
+
+
+async def test_a_failed_search_over_a_space_without_an_index_counts_once():
+    """#1049 — 별칭은 있고 인덱스가 없는 space 의 검색 실패도 실패 메트릭에 한 번 센다."""
+    from prometheus_client import CollectorRegistry
+
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics(registry=CollectorRegistry())
+    store = SqliteMemoryStore()
+    try:
+        service = MemoryService(store=store, metrics=metrics)
+        token = issue_token(manifest(**LOCAL))
+        space_id = token.resolve("longterm").space_id  # type: ignore[union-attr]
+        recall = Recall(indexes={}, store=store, metrics=metrics)
+        adapter = ServiceMemoryAccess(service=service, recall=recall, token=token)
+
+        with pytest.raises(AaestroError):
+            await adapter.search("zz\x00")
+
+        assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
+            ("search", "failed", "longterm")
+        ]
+        samples = [
+            (s.labels, s.value)
+            for m in metrics.registry.collect()
+            for s in m.samples
+            if s.name == "aaestro_memory_operations_total"
+        ]
+        assert samples == [({"space": space_id, "op": "search", "status": "failed"}, 1.0)]
+    finally:
+        store.close()
+
+
+def _operation_samples(metrics):
+    return sorted(
+        (s.labels["space"], s.labels["status"], s.value)
+        for m in metrics.registry.collect()
+        for s in m.samples
+        if s.name == "aaestro_memory_operations_total"
+    )
+
+
+def test_recall_counts_failure_once_per_space_and_never_counts_an_unindexed_success():
+    """#1049 — 실패는 space 마다 한 번, 인덱스 없는 space 의 성공은 세지 않는다."""
+    from prometheus_client import CollectorRegistry
+
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics(registry=CollectorRegistry())
+    store = SqliteMemoryStore()
+    try:
+        recall = Recall(
+            indexes={"local:a:indexed": SpaceIndex(space="local:a:indexed")},
+            store=store,
+            metrics=metrics,
+        )
+        both = ["local:a:indexed", "local:a:bare"]
+
+        # (a) 인덱스 없는 space 만 본 성공 검색 — 아무것도 세지 않는다
+        recall.search("q", spaces=["local:a:bare"])
+        assert _operation_samples(metrics) == []
+
+        # (b) 둘을 함께 본 검색이 실패 — 각 space 가 failed 로 정확히 한 번
+        with pytest.raises(AaestroError):
+            recall.search("zz\x00", spaces=both)
+        assert _operation_samples(metrics) == [
+            ("local:a:bare", "failed", 1.0),
+            ("local:a:indexed", "failed", 1.0),
+        ]
     finally:
         store.close()
 

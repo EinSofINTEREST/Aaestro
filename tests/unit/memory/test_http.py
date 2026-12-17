@@ -806,7 +806,9 @@ async def test_malformed_body_leaves_one_failed_audit_line(served, op, body):
 
     assert response.status_code == 400
     added = service.audit_log[before:]
-    assert [(e["op"], e["status"], e["memory_space"]) for e in added] == [(op, "failed", "")]
+    assert [(e["op"], e["status"], e["memory_space"]) for e in added] == [
+        (op, "failed", "undeclared")
+    ]
     counted = metrics.registry.get_sample_value(
         "aaestro_memory_operations_total", {"space": "undeclared", "op": op, "status": "failed"}
     )
@@ -853,7 +855,9 @@ async def test_a_malformed_alias_is_refused_as_val_002_without_the_value(served,
     assert "zzmark" not in response.text
     assert "zzmark" not in repr(logs)
     added = service.audit_log[before:]
-    assert [(e["op"], e["status"], e["memory_space"]) for e in added] == [(op, "failed", "")]
+    assert [(e["op"], e["status"], e["memory_space"]) for e in added] == [
+        (op, "failed", "undeclared")
+    ]
     assert "zzmark" not in repr(added)
 
 

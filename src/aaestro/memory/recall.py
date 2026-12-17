@@ -256,7 +256,8 @@ class Recall:
         except AaestroError:
             # 한 호출은 한 결과다 — 호출자는 결과를 하나도 받지 못하므로, 앞서 끝난 space 를
             # ok 로 세면 감사 줄 (전부 failed) 과 어긋난다
-            for space in searched:
+            # 인덱스가 없는 space 도 센다 — searched 만 세면 그 실패가 메트릭에서 빠진다
+            for space in spaces:
                 self._record_failure(space)
             raise
         for space in searched:
