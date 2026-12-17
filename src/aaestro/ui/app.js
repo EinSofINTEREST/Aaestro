@@ -700,6 +700,7 @@ let selectedGate = null;
 let runViewSequence = 0;
 let displayedGateId = null;
 let decisionPending = false;
+let viewing = null; // 읽는 중인 보기 {runId, sequence} — 끝나면 (실패 포함) 비운다
 
 const isCurrentRun = (runId, sequence) => runViewSequence === sequence && selectedRunId === runId;
 const syncGateButtons = () => gateButtons.forEach((button) => {
@@ -724,7 +725,7 @@ async function showRun(current, { sequence, keepGateError = false, retryGate404 
     }
     displayedGateId = gate.gate_id;
     selectedGate = gate;
-    $("#gate-summary").textContent = `노드: ${gate.node_id} · 종류: ${gate.kind === "before" ? "실행 전" : "실행 후"} · iteration: ${gate.iteration} · 요청: ${gate.requested_at}${gate.deadline ? ` · 마감: ${gate.deadline}` : ""}`;
+    $("#gate-summary").textContent = `노드: ${gate.node_id} · 종류: ${gate.kind === "before" ? "실행 전" : "실행 후"} · iteration: ${gate.iteration} · 요청: ${when(gate.requested_at)}${gate.deadline != null ? ` · 마감: ${when(gate.deadline)}` : ""}`;
     const fields = Object.entries(gate.state || {});
     $("#gate-state tbody").replaceChildren(...(fields.length ? fields.map(([name, value]) => el("tr", {}, [
       el("td", { textContent: name }),
@@ -744,14 +745,23 @@ async function showRun(current, { sequence, keepGateError = false, retryGate404 
       }
       return false;
     } else report(err);
+    return false; // 오류를 보였으니 호출자가 정상 문구로 덮지 않게 한다
   }
   return true;
 }
 
 async function refreshRun(runId, { sequence = ++runViewSequence, ...options } = {}) {
-  const current = await api.run(runId);
-  if (sequence !== runViewSequence) return false;
-  return showRun(current, { ...options, sequence });
+  viewing = { runId, sequence };
+  try {
+    const current = await api.run(runId);
+    if (sequence !== runViewSequence) return false;
+    const shown = await showRun(current, { ...options, sequence });
+    // 도는 run 은 끝나거나 다음 게이트에 닿을 때까지 이 보기를 따라간다 (순번이 다른 앞선 watcher 는 스스로 멈춘다)
+    if (current.status === "running" && isCurrentRun(runId, sequence)) watch(runId, sequence);
+    return shown;
+  } finally {
+    if (viewing?.sequence === sequence) viewing = null;
+  }
 }
 
 const gateButtons = ["#gate-approve", "#gate-edit", "#gate-reject"].map($);
@@ -790,8 +800,9 @@ async function submitGate(verdict) {
     syncGateButtons();
   }
   status(`결정 접수: ${runId} (${verdict})`);
-  // 다른 run 조회가 실패해 화면이 그대로면 (순번만 바뀜) 이 run 이 아직 표시 중이므로 갱신한다
-  if (selectedRunId !== runId) {
+  // 다른 run 의 보기가 읽는 중이거나 이미 표시됐으면 그 보기를 두고 표만 갱신한다.
+  // 보기가 실패해 화면이 그대로면 이 run 이 아직 표시 중이므로 갱신한다
+  if (selectedRunId !== runId || (viewing && viewing.runId !== runId)) {
     try { await loadRuns(); } catch (err) { report(err); }
     return;
   }
@@ -830,8 +841,7 @@ $("#run-form").addEventListener("submit", async (event) => {
     watch(submitted.run_id);
   } catch (err) { report(err); }
 });
-function watch(runId) {
-  const sequence = ++runViewSequence;
+function watch(runId, sequence = ++runViewSequence) {
   const tick = async () => {
     if (sequence !== runViewSequence) return;
     try {

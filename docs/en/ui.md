@@ -212,7 +212,8 @@ authenticated identity) and an optional `reason` (up to 1000 characters) are sen
 decision. A value that is not a JSON object is refused before anything is sent.
 
 Once the decision is accepted the panel closes and the run detail and the table show the new
-state; after approve or edit the run keeps going. A failure shows as a line under the panel
+state; after approve or edit the run keeps going and the screen follows it until it ends or
+reaches the next gate. A failure shows as a line under the panel
 while it stays open: `VAL_002` (400) for bad input, `GRAPH_006` (409) when the gate was
 already decided, is a different gate, or the run is no longer waiting — on a 409 the screen
 re-reads the run and the gate. If the re-read shows the run is no longer waiting, the panel

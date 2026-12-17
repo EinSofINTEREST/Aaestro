@@ -21,6 +21,8 @@ from tests.e2e.test_ui_browser import browser  # noqa: F401 — 같은 브라우
 pytestmark = [pytest.mark.e2e, requires_docker]
 ORIGIN = "http://ui.test"
 RUN = "run-1"
+REQUESTED = 1781913600.5
+DEADLINE = 1781917200
 
 
 def shot(page, name: str) -> None:
@@ -44,7 +46,7 @@ class Fake:
             "node_id": "publisher",
             "kind": "before",
             "iteration": 2,
-            "requested_at": "2026-12-17T00:00:00Z",
+            "requested_at": REQUESTED,  # 실제 API 는 epoch 초 (숫자) 를 준다
             "deadline": None,
             "state": {
                 "draft": {"preview": '"hello"', "truncated": False, "tokens": 3},
@@ -58,6 +60,7 @@ class Fake:
         self.gate_missing = False  # 참이면 게이트 조회가 404 (run 은 대기 상태 그대로)
         self.hold: set[str] = set()  # "METHOD path" — 응답을 붙잡아 둘 요청
         self.parked: dict[str, list] = {}  # 붙잡힌 요청의 나중 응답
+        self.gate_error = False  # 참이면 게이트 조회가 500
         self.fail_get: set[str] = set()  # 읽기 (GET /v1/runs/{id}) 가 500 으로 실패할 run
 
     def release(self, key):
@@ -125,6 +128,8 @@ class Fake:
             run = self.runs[m.group(1)]
             if run["status"] != "waiting_human" or self.gate_missing:
                 return err(404, "NF_001", "gate not found")
+            if self.gate_error:
+                return err(500, "INTERNAL_001", "게이트 읽기 실패")
             return ok(self.gate)
         m = re.fullmatch(r"/v1/runs/([^/]+)/decisions", path)
         if m and method == "POST":
@@ -523,3 +528,119 @@ def test_gate_404_on_waiting_run_hides_panel_rereads_run_once_and_stops(ui):
     # 보기 읽기 1 + 재조회 1 = 2, 게이트 조회도 2 에서 멈춘다 (계속 404 여도 반복 없음)
     assert ui.fake.log.count(run_get) == 2
     assert ui.fake.log.count(f"{run_get}/gate") == 2
+
+
+def formatted(ui, seconds):
+    """화면의 `when` 과 같은 지역 표기"""
+    return ui.page.evaluate("(s) => new Date(s * 1000).toLocaleString()", seconds)
+
+
+@pytest.mark.parametrize("deadline", [None, DEADLINE, 0])
+def test_gate_summary_formats_epoch_times_and_marks_the_deadline_only_when_present(ui, deadline):
+    ui.fake.gate["deadline"] = deadline
+
+    ui.open_gate()
+
+    summary = ui.page.text_content("#gate-summary")
+    assert f"요청: {formatted(ui, REQUESTED)}" in summary
+    assert str(REQUESTED) not in summary
+    if deadline is None:
+        assert "마감" not in summary
+    else:  # 0 (epoch) 도 마감이다 — 없음으로 읽지 않는다
+        assert f"마감: {formatted(ui, deadline)}" in summary
+        assert summary.endswith(formatted(ui, deadline))  # 날 숫자가 아니다
+
+
+def test_gate_read_failure_while_watching_keeps_the_error_on_the_status_line(ui):
+    ui.open_gate()
+    ui.decide("approve")  # run 은 running, 화면이 따라간다
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('\"running\"')"
+    )
+    ui.fake.gate_error = True
+    ui.fake.set_status("waiting_human")  # 다음 게이트에 닿았는데 게이트 읽기가 실패한다
+
+    ui.page.wait_for_function(
+        "() => document.querySelector('#status').textContent.includes('게이트 읽기 실패')"
+    )
+    ui.page.evaluate("() => new Promise((r) => setTimeout(r, 300))")
+
+    # watch 가 정상 상태 문구로 덮어쓰지 않는다
+    assert "게이트 읽기 실패" in ui.page.text_content("#status")
+    assert "status-failed" in ui.page.get_attribute("#status", "class")
+
+
+def test_decision_then_run_ends_and_the_screen_follows_it(ui):
+    ui.open_gate()
+    ui.decide("approve")
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('\"running\"')"
+    )
+
+    ui.fake.set_status("completed")
+
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('\"completed\"')"
+    )
+
+
+def test_decision_then_next_gate_opens_the_panel_again(ui):
+    ui.open_gate()
+    ui.decide("approve")
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('\"running\"')"
+    )
+
+    ui.fake.gate = {**ui.fake.gate, "gate_id": "g2", "node_id": "publisher-b"}
+    ui.fake.set_status("waiting_human")
+
+    ui.page.wait_for_function(
+        "() => !document.querySelector('#gate').hidden"
+        " && document.querySelector('#gate-summary').textContent.includes('publisher-b')"
+    )
+
+
+def test_viewing_a_running_run_follows_it_with_a_single_watcher(ui):
+    ui.fake.set_status("running", "run-3")
+    run_get = "GET /v1/runs/run-3"
+
+    ui.view(2)
+    ui.view(2)  # 다시 눌러도 watcher 는 하나다
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('\"running\"')"
+    )
+    ui.fake.set_status("completed", "run-3")
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('\"completed\"')"
+    )
+
+    # 끝난 뒤에는 더 읽지 않고, 지켜보는 동안에도 두 watcher 가 번갈아 읽지 않았다
+    done = ui.fake.log.count(run_get)
+    ui.page.evaluate("() => new Promise((r) => setTimeout(r, 2500))")
+    assert ui.fake.log.count(run_get) == done
+    assert done <= 5  # 보기 2 + watcher 한 개의 틱 (1s 뒤 · 이후 2s 마다)
+
+
+def test_decision_success_leaves_another_run_view_in_flight_alone(ui):
+    ui.open_gate(0)
+    decision = f"POST /v1/runs/{RUN}/decisions"
+    other = "GET /v1/runs/run-2"
+    ui.fake.hold.add(decision)
+    ui.page.click("#gate-approve")
+    ui.wait_until(lambda: decision in ui.fake.parked, "결정 요청이 붙잡힘")
+    ui.fake.hold.add(other)
+    ui.view(1)  # run-2 읽기가 진행 중이다
+    ui.wait_until(lambda: other in ui.fake.parked, "run-2 읽기가 붙잡힘")
+
+    ui.fake.release(decision)  # 결정은 성공한다 — 화면은 아직 run-1
+    ui.page.wait_for_function(
+        "() => document.querySelector('#status').textContent.includes('결정 접수')"
+    )
+    ui.page.evaluate("() => new Promise((r) => setTimeout(r, 200))")
+    ui.fake.release(other)
+
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('run-2')"
+    )
+    assert '"run_id": "run-2"' in ui.page.text_content("#run-detail")
+    assert ui.page.is_hidden("#gate")
