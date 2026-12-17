@@ -17,11 +17,13 @@ from pathlib import Path
 
 import pytest
 
+from aaestro.access.baselines import declared_egress_target, egress_target
 from aaestro.access.model import DECLARATION, OPERATOR, Mode, Outcome, ResourceKind
 from aaestro.access.registry import AccessRegistry, credential_hash
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.egress.connect import _split_authority
 from tests.fixtures.access import KNOWLEDGE, STEWARD, access_workspace, agent, group, write
 
 
@@ -233,6 +235,41 @@ def test_an_egress_rule_written_with_port_443_covers_the_default_https_target(re
 
     assert rule.target == "api.x"
     assert registry.decide("worker", ResourceKind.EGRESS, "api.x").outcome is not Outcome.ALLOW
+
+
+@pytest.mark.parametrize("record", ["ask", "revoke"])
+def test_an_ipv6_egress_rule_keeps_its_address(registry, record):
+    """대괄호 없는 IPv6 주소의 끝 ``::443`` 을 포트로 읽어 떼지 않는다."""
+    hosts = {"worker": {("2001:4860:4860::443", None)}}
+    registry.baselines = {ResourceKind.EGRESS: Declared(hosts)}
+
+    rule = getattr(registry, record)(
+        "worker", ResourceKind.EGRESS, "2001:4860:4860::443", reason="r"
+    )
+
+    assert rule.target == "2001:4860:4860::443"
+    decision = registry.decide("worker", ResourceKind.EGRESS, "2001:4860:4860::443")
+    assert decision.outcome is not Outcome.ALLOW
+
+
+@pytest.mark.parametrize("record", ["ask", "revoke"])
+@pytest.mark.parametrize("written", ["[2001:db8::1]:443", "[2001:db8::1]"])
+def test_a_bracketed_ipv6_egress_rule_matches_the_connect_target(registry, record, written):
+    hosts = {"worker": {("2001:db8::1", None)}}
+    registry.baselines = {ResourceKind.EGRESS: Declared(hosts)}
+
+    rule = getattr(registry, record)("worker", ResourceKind.EGRESS, written, reason="r")
+
+    assert rule.target == "2001:db8::1"
+    assert registry.decide("worker", ResourceKind.EGRESS, "2001:db8::1").outcome is not (
+        Outcome.ALLOW
+    )
+
+
+def test_a_bracketed_ipv6_target_with_a_port_is_what_connect_names():
+    authority = "[2001:db8::1]:8443"
+
+    assert declared_egress_target(authority) == egress_target(*_split_authority(authority))
 
 
 @pytest.mark.parametrize("record", ["ask", "revoke"])

@@ -369,6 +369,13 @@ def egress_target(host: str, port: int = HTTPS_PORT) -> str:
 
 def declared_egress_target(value: str) -> str:
     """``host[:port]`` 선언 · 운영자 규칙을 판정 대상 이름으로 — ``:443`` 을 뗀다."""
+    # CONNECT 의 _split_authority 와 같게 대괄호를 벗긴다 — 닫는 대괄호가 없는 깨진 값은 아래로 둔다
+    if value.startswith("[") and "]" in value:
+        host, _, port = value[1:].partition("]")
+        port = port.removeprefix(":")
+        return egress_target(host, int(port)) if port else egress_target(host)
+    if value.count(":") > 1 and not value.startswith("["):
+        return egress_target(value)  # 대괄호 없는 IPv6 — 끝 조각은 포트가 아니다
     host, _, port = value.rpartition(":") if ":" in value else (value, "", "")
     return egress_target(host, int(port)) if port else egress_target(value)
 
