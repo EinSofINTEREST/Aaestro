@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import contextlib
 
 import httpx
@@ -16,6 +15,7 @@ from aaestro.orchestrator.run import RunStatus
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import WAITING_HUMAN, Gate, InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunResult, RunSubmitter
+from tests.fixtures.waiting import until
 
 
 class FakeRuns:
@@ -195,9 +195,8 @@ async def test_the_lifespan_runs_the_approval_sweeper_and_stops_it_on_shutdown(s
     app = create_app(store, runs=runs)
 
     async with app.router.lifespan_context(app):
-        for _ in range(5):
-            await asyncio.sleep(0)
-        assert store.get("parked").status == "stopped"
+        # 훑기의 저장소 호출은 루프 밖이다 (#996) — 회차를 세지 않고 닫힐 때까지 기다린다
+        await until(lambda: store.get("parked").status == "stopped")
         sweeper = runs._sweeper
         assert sweeper is not None and not sweeper.done()
 

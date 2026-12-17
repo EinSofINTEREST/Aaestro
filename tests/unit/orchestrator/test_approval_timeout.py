@@ -15,6 +15,7 @@ from aaestro.orchestrator.run import RunLease
 from aaestro.orchestrator.runs import APPROVAL_SWEEP_INTERVAL_S, TIMEOUT_DECIDER, RunService
 from aaestro.orchestrator.runstore import WAITING_HUMAN, RunRecord
 from tests.fixtures.topologies import make_service
+from tests.fixtures.waiting import until
 from tests.unit.orchestrator import test_approval_gate as mission
 from tests.unit.orchestrator import test_service_approval as service
 
@@ -99,11 +100,11 @@ async def test_an_expired_mission_gate_closes_with_timeout_and_stops_the_run(tmp
     clock = Clock(deadline_of(runs, run_id) - 1)
     use_clock(runs, clock)
 
-    assert runs.expire_gates() == 0
+    assert await runs.expire_gates() == 0
     assert runs.store.get(run_id).status == WAITING_HUMAN
 
     clock.now += 1
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
 
     record = runs.store.get(run_id)
     assert record.status == "stopped" and record.gate is None
@@ -123,9 +124,9 @@ async def test_an_expired_service_gate_closes_with_timeout_and_stops_the_run(tmp
     clock = Clock(deadline_of(runs, run_id) - 1)
     use_clock(runs, clock)
 
-    assert runs.expire_gates() == 0
+    assert await runs.expire_gates() == 0
     clock.now += 1
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
 
     record = runs.store.get(run_id)
     assert record.status == "stopped" and record.gate is None
@@ -142,7 +143,7 @@ async def test_a_gate_without_a_timeout_never_expires(tmp_path):
     assert runs.store.get(run_id).gate.deadline is None
     use_clock(runs, Clock(1e18))
 
-    assert runs.expire_gates() == 0
+    assert await runs.expire_gates() == 0
     assert runs.store.get(run_id).status == WAITING_HUMAN
     assert verdicts(runs, run_id) == []
 
@@ -157,7 +158,7 @@ async def test_a_human_decision_first_leaves_the_sweeper_nothing_to_close(tmp_pa
 
     await runs.decide(run_id, runs.store.get(run_id).gate.gate_id, "reject", by="alice")
 
-    assert runs.expire_gates() == 0
+    assert await runs.expire_gates() == 0
     assert verdicts(runs, run_id) == [("reject", "alice")]
     assert not timeouts(registry, "research-pipeline")
 
@@ -167,7 +168,7 @@ async def test_the_sweeper_first_turns_the_human_decision_into_graph_006(tmp_pat
     gate_id = runs.store.get(run_id).gate.gate_id
     use_clock(runs, Clock(deadline_of(runs, run_id)))
 
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
     with pytest.raises(AaestroError) as caught:
         await runs.decide(run_id, gate_id, "approve", by="alice")
 
@@ -185,7 +186,7 @@ async def test_a_human_decision_between_the_sweep_read_and_write_wins(tmp_path, 
     monkeypatch.setattr(runs.store, "waiting", lambda: stale)
 
     with capture_logs() as logs:
-        assert runs.expire_gates() == 0
+        assert await runs.expire_gates() == 0
 
     assert verdicts(runs, run_id) == [("reject", "alice")]
     assert not timeouts(registry, "research-pipeline")
@@ -209,8 +210,8 @@ async def test_two_sweepers_sharing_a_store_close_a_gate_once(tmp_path, monkeypa
     stale = list(other.store.waiting())
     monkeypatch.setattr(other.store, "waiting", lambda: stale)
 
-    assert runs.expire_gates() == 1
-    assert other.expire_gates() == 0
+    assert await runs.expire_gates() == 1
+    assert await other.expire_gates() == 0
 
     assert verdicts(runs, run_id) == [("timeout", TIMEOUT_DECIDER)]
     assert timeouts(registry, "research-pipeline") == 1.0
@@ -237,7 +238,7 @@ async def test_a_failed_close_of_one_run_still_closes_the_others(tmp_path, monke
 
     monkeypatch.setattr(runs.store, "decide", broken_first)
     with capture_logs() as logs:
-        assert runs.expire_gates() == 1
+        assert await runs.expire_gates() == 1
 
     assert runs.store.get(first).status == WAITING_HUMAN
     assert runs.store.get(second).status == "stopped"
@@ -266,7 +267,7 @@ async def test_the_sweep_reads_only_waiting_runs_not_the_whole_store(tmp_path, m
 
     monkeypatch.setattr(runs.store, "list", counted)
 
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
     assert listed == []
 
 
@@ -309,8 +310,7 @@ async def test_open_starts_the_sweeper_and_close_stops_it(tmp_path):
 
     await runs.open()
     try:
-        for _ in range(3):
-            await asyncio.sleep(0)
+        await until(lambda: slept)  # 첫 훑기 뒤에 잔다 — 훑기의 저장소 호출은 루프 밖이다
         assert runs.store.get(run_id).status == "stopped"
         assert slept == [APPROVAL_SWEEP_INTERVAL_S]
         sweeper = runs._sweeper
@@ -349,8 +349,7 @@ async def test_a_failed_sweep_is_retried_on_the_next_period(tmp_path, monkeypatc
     with capture_logs() as logs:
         await runs.open()
         try:
-            for _ in range(5):
-                await asyncio.sleep(0)
+            await until(lambda: len(slept) > 1)  # 실패한 훑기와 다시 한 훑기 뒤
         finally:
             await runs.close()
 

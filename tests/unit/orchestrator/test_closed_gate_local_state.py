@@ -53,7 +53,7 @@ async def test_mission_expiry_updates_the_local_handle_and_result(tmp_path):
     )
     timeout.use_clock(runs, timeout.Clock(timeout.deadline_of(runs, run_id)))
 
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
 
     assert_stopped(runs, run_id)
     assert runs.result_of(run_id).status is STOPPED
@@ -65,7 +65,7 @@ async def test_service_expiry_updates_the_local_handle(tmp_path):
     )
     timeout.use_clock(runs, timeout.Clock(timeout.deadline_of(runs, run_id)))
 
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
 
     assert_stopped(runs, run_id)
 
@@ -102,7 +102,7 @@ async def test_expiry_settles_local_state_without_any_lookup(tmp_path):
     )
     timeout.use_clock(runs, timeout.Clock(timeout.deadline_of(runs, run_id)))
 
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
 
     assert local_state(runs, run_id) == (STOPPED, STOPPED)
 
@@ -113,7 +113,7 @@ async def test_service_expiry_settles_the_handle_without_any_lookup(tmp_path):
     )
     timeout.use_clock(runs, timeout.Clock(timeout.deadline_of(runs, run_id)))
 
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
 
     assert runs.submitter.manager.runs[run_id].status is STOPPED
 
@@ -129,7 +129,7 @@ async def test_closing_does_not_depend_on_rereading_the_record(tmp_path, monkeyp
 
     monkeypatch.setattr(runs.store, "get", broken)
 
-    assert runs.expire_gates() == 1
+    assert await runs.expire_gates() == 1
     assert local_state(runs, run_id) == (STOPPED, STOPPED)
 
 

@@ -915,7 +915,7 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
 
     @api.get("/v1/agents/{name}/materials")
     async def get_materials(name: str) -> dict[str, Any]:
-        return _materials_view(author.read_materials(name))
+        return _materials_view(await asyncio.to_thread(author.read_materials, name))
 
     @api.put("/v1/agents/{name}/materials")
     async def put_materials(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:

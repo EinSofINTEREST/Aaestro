@@ -511,144 +511,158 @@ class InMemoryRunStore:
     _records: dict[str, RunRecord] = field(default_factory=dict, init=False)
     _inherited: dict[str, tuple[InheritedSpace, ...]] = field(default_factory=dict, init=False)
     _decisions: dict[str, tuple[DecisionEntry, ...]] = field(default_factory=dict, init=False)
+    _lock: threading.RLock = field(default_factory=threading.RLock, init=False, repr=False)
+    """세 표를 지킨다 — 생성은 인스턴스마다. `RunService` 가 worker 스레드에서 부르므로 (#996)
+    확인과 쓰기가 한 연산이려면 잠가야 한다. 재진입은 `park` → `decide` · `create` → `upsert` ·
+    `release` → `renew` 때문이다."""
 
     def upsert(self, record: RunRecord) -> bool:
         """기록을 남긴다 — drain 요청은 보존한다."""
-        existing = self._records.get(record.run_id)
-        if existing is not None and (
-            existing.owner not in ("", record.owner)
-            or existing.mode != record.mode
-            # 결정 대기에서 나가는 길은 decide 뿐이다
-            or existing.status == WAITING_HUMAN
-        ):
-            return False
-        owner, lease_until = record.owner, record.lease_until
-        if existing is not None and existing.owner:
-            owner, lease_until = existing.owner, existing.lease_until
-        # 구동 프로세스의 갱신이 다른 프로세스의 drain 요청을 지우면
-        # 그 요청은 영원히 전달되지 않는다
-        drain = record.drain or (existing.drain if existing else False)
-        overrides = record.model_overrides or (existing.model_overrides if existing else {})
-        snapshot = existing if existing is not None else record
-        transitions = (
-            0 if existing is None else existing.transitions + (existing.status != record.status)
-        )
-        self._records[record.run_id] = RunRecord(
-            **{
-                **record.__dict__,
-                "drain": drain,
-                "model_overrides": overrides,
-                "memory_spaces": snapshot.memory_spaces,
-                "agents": snapshot.agents,
-                "forked_from": snapshot.forked_from,
-                "graph_version": snapshot.graph_version,
-                # 게이트는 park · decide 만 바꾼다
-                "gate": snapshot.gate,
-                "transitions": transitions,
-                # 소유자 없는 기록만 처음 온 소유자가 넘겨받는다 — 그 뒤는 claim · reopen 만
-                "owner": owner,
-                "lease_until": lease_until,
-                "epoch": existing.epoch if existing is not None else record.epoch,
-                "nonce": (existing.nonce if existing is not None else "") or record.nonce,
-                "deployment_id": (existing.deployment_id if existing is not None else "")
-                or record.deployment_id,
-                "updated_at": _now(),
-            }
-        )
-        return True
+        with self._lock:
+            existing = self._records.get(record.run_id)
+            if existing is not None and (
+                existing.owner not in ("", record.owner)
+                or existing.mode != record.mode
+                # 결정 대기에서 나가는 길은 decide 뿐이다
+                or existing.status == WAITING_HUMAN
+            ):
+                return False
+            owner, lease_until = record.owner, record.lease_until
+            if existing is not None and existing.owner:
+                owner, lease_until = existing.owner, existing.lease_until
+            # 구동 프로세스의 갱신이 다른 프로세스의 drain 요청을 지우면
+            # 그 요청은 영원히 전달되지 않는다
+            drain = record.drain or (existing.drain if existing else False)
+            overrides = record.model_overrides or (existing.model_overrides if existing else {})
+            snapshot = existing if existing is not None else record
+            transitions = (
+                0 if existing is None else existing.transitions + (existing.status != record.status)
+            )
+            self._records[record.run_id] = RunRecord(
+                **{
+                    **record.__dict__,
+                    "drain": drain,
+                    "model_overrides": overrides,
+                    "memory_spaces": snapshot.memory_spaces,
+                    "agents": snapshot.agents,
+                    "forked_from": snapshot.forked_from,
+                    "graph_version": snapshot.graph_version,
+                    # 게이트는 park · decide 만 바꾼다
+                    "gate": snapshot.gate,
+                    "transitions": transitions,
+                    # 소유자 없는 기록만 처음 온 소유자가 넘겨받는다 — 그 뒤는 claim · reopen 만
+                    "owner": owner,
+                    "lease_until": lease_until,
+                    "epoch": existing.epoch if existing is not None else record.epoch,
+                    "nonce": (existing.nonce if existing is not None else "") or record.nonce,
+                    "deployment_id": (existing.deployment_id if existing is not None else "")
+                    or record.deployment_id,
+                    "updated_at": _now(),
+                }
+            )
+            return True
 
     def create(self, record: RunRecord, *, inherited: Sequence[InheritedSpace] = ()) -> bool:
         """없을 때만 기록을 만든다."""
-        if record.run_id in self._records:
-            return False
-        if inherited:
-            self._inherited[record.run_id] = tuple(inherited)
-        return self.upsert(record)
+        with self._lock:
+            if record.run_id in self._records:
+                return False
+            if inherited:
+                self._inherited[record.run_id] = tuple(inherited)
+            return self.upsert(record)
 
     def inherited(self, run_id: str) -> tuple[InheritedSpace, ...]:
         """이 run 이 이어받은 run space."""
-        return self._inherited.get(run_id, ())
+        with self._lock:
+            return self._inherited.get(run_id, ())
 
     def inheritors(self, space_id: str) -> tuple[str, ...]:
         """이 space 를 이어받은 run id 들."""
-        return tuple(
-            run
-            for run, rows in self._inherited.items()
-            if any(r.space_id == space_id for r in rows)
-        )
+        with self._lock:
+            return tuple(
+                run
+                for run, rows in self._inherited.items()
+                if any(r.space_id == space_id for r in rows)
+            )
 
     def claim(self, run_id: str, owner: str, lease_until: float, *, now: float) -> bool:
-        """소유자가 죽은 run 을 가져온다 — 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
-        existing = self._records.get(run_id)
-        if existing is None or not existing.orphaned(now):
-            return False
-        self._records[run_id] = RunRecord(
-            **{**existing.__dict__, "owner": owner, "lease_until": lease_until}
-        )
-        return True
+        """소유자가 죽은 run 을 가져온다 — 잠금 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
+        with self._lock:
+            existing = self._records.get(run_id)
+            if existing is None or not existing.orphaned(now):
+                return False
+            self._records[run_id] = RunRecord(
+                **{**existing.__dict__, "owner": owner, "lease_until": lease_until}
+            )
+            return True
 
     def reopen(self, run_id: str, owner: str, lease_until: float, *, now: float) -> bool:
-        """mission 을 가져온다 — 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
-        existing = self._records.get(run_id)
-        if existing is None or existing.mode != "mission" or existing.status == WAITING_HUMAN:
-            return False
-        if existing.live and existing.lease_until > now:
-            return False
-        self._records[run_id] = RunRecord(
-            **{
-                **existing.__dict__,
-                "status": "running",
-                # 앞선 drain 요청은 끝난 (또는 죽은) 구동의 것이다 — 이어받으면 재개가 곧바로 멈춘다
-                "drain": False,
-                "transitions": existing.transitions + (existing.status != "running"),
-                # 끝난 run 을 다시 열 때만 — 죽은 소유자의 run 은 같은 task_id 로 잇는다 (#743)
-                "epoch": existing.epoch + (not existing.live),
-                "owner": owner,
-                "lease_until": lease_until,
-                "updated_at": _now(),
-            }
-        )
-        return True
+        """mission 을 가져온다 — 잠금 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
+        with self._lock:
+            existing = self._records.get(run_id)
+            if existing is None or existing.mode != "mission" or existing.status == WAITING_HUMAN:
+                return False
+            if existing.live and existing.lease_until > now:
+                return False
+            self._records[run_id] = RunRecord(
+                **{
+                    **existing.__dict__,
+                    "status": "running",
+                    # 앞선 drain 요청은 끝난 (또는 죽은) 구동의 것이다 — 이어받으면 재개가 곧바로
+                    # 멈춘다
+                    "drain": False,
+                    "transitions": existing.transitions + (existing.status != "running"),
+                    # 끝난 run 을 다시 열 때만 — 죽은 소유자의 run 은 같은 task_id 로 잇는다 (#743)
+                    "epoch": existing.epoch + (not existing.live),
+                    "owner": owner,
+                    "lease_until": lease_until,
+                    "updated_at": _now(),
+                }
+            )
+            return True
 
     def renew(self, run_id: str, owner: str, lease_until: float) -> bool:
         """임대를 미룬다 — 소유자일 때만."""
-        existing = self._records.get(run_id)
-        # 결정 대기는 임대를 쥐지 않는다 — 옛 소유자의 갱신이 임대를 되살리지 않게
-        if existing is None or existing.owner != owner or existing.status == WAITING_HUMAN:
-            return False
-        self._records[run_id] = RunRecord(**{**existing.__dict__, "lease_until": lease_until})
-        return True
+        with self._lock:
+            existing = self._records.get(run_id)
+            # 결정 대기는 임대를 쥐지 않는다 — 옛 소유자의 갱신이 임대를 되살리지 않게
+            if existing is None or existing.owner != owner or existing.status == WAITING_HUMAN:
+                return False
+            self._records[run_id] = RunRecord(**{**existing.__dict__, "lease_until": lease_until})
+            return True
 
     def release(self, run_id: str, owner: str, lease_until: float) -> None:
         """임대를 놓는다 — 소유자이고 만료가 같을 때만."""
-        existing = self._records.get(run_id)
-        if existing is not None and existing.lease_until == lease_until:
-            self.renew(run_id, owner, 0.0)
+        with self._lock:
+            existing = self._records.get(run_id)
+            if existing is not None and existing.lease_until == lease_until:
+                self.renew(run_id, owner, 0.0)
 
     def park(self, run_id: str, owner: str, gate: Gate) -> str | None:
-        """결정 대기로 둔다 — 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다.
+        """결정 대기로 둔다 — 잠금 안이라 검사와 쓰기 사이에 끼어들 수 없다.
 
         게이트 id 는 run 안에서 한 번만 쓴다 — 다음 조각의 호출자가 대기마다 새 id 를 만든다.
         """
-        existing = self._records.get(run_id)
-        if existing is None or existing.owner != owner or not existing.live:
-            return None
-        if any(e.gate.gate_id == gate.gate_id for e in self._decisions.get(run_id, ())):
-            return None
-        self._records[run_id] = RunRecord(
-            **{
-                **existing.__dict__,
-                "status": WAITING_HUMAN,
-                "lease_until": 0.0,
-                "gate": gate,
-                "transitions": existing.transitions + 1,
-                "updated_at": _now(),
-            }
-        )
-        if existing.drain:
-            self.decide(run_id, gate.gate_id, drained_at(gate), owner=owner, lease_until=0.0)
-            return "stopped"
-        return WAITING_HUMAN
+        with self._lock:
+            existing = self._records.get(run_id)
+            if existing is None or existing.owner != owner or not existing.live:
+                return None
+            if any(e.gate.gate_id == gate.gate_id for e in self._decisions.get(run_id, ())):
+                return None
+            self._records[run_id] = RunRecord(
+                **{
+                    **existing.__dict__,
+                    "status": WAITING_HUMAN,
+                    "lease_until": 0.0,
+                    "gate": gate,
+                    "transitions": existing.transitions + 1,
+                    "updated_at": _now(),
+                }
+            )
+            if existing.drain:
+                self.decide(run_id, gate.gate_id, drained_at(gate), owner=owner, lease_until=0.0)
+                return "stopped"
+            return WAITING_HUMAN
 
     def decide(
         self,
@@ -659,62 +673,69 @@ class InMemoryRunStore:
         owner: str,
         lease_until: float,
     ) -> bool:
-        """결정을 내린다 — 한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
-        existing = self._records.get(run_id)
-        if (
-            existing is None
-            or existing.status != WAITING_HUMAN
-            or existing.gate is None
-            or existing.gate.gate_id != gate_id
-        ):
-            return False
-        resumed = decision.verdict in RESUMING_VERDICTS
-        self._records[run_id] = RunRecord(
-            **{
-                **existing.__dict__,
-                "status": "running" if resumed else "stopped",
-                # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 되살리지 않게
-                "owner": owner,
-                "lease_until": lease_until if resumed else 0.0,
-                "gate": None,
-                "transitions": existing.transitions + 1,
-                "updated_at": _now(),
-            }
-        )
-        entry = DecisionEntry(run_id=run_id, gate=existing.gate, decision=decision)
-        self._decisions[run_id] = (*self._decisions.get(run_id, ()), entry)
-        return True
+        """결정을 내린다 — 잠금 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
+        with self._lock:
+            existing = self._records.get(run_id)
+            if (
+                existing is None
+                or existing.status != WAITING_HUMAN
+                or existing.gate is None
+                or existing.gate.gate_id != gate_id
+            ):
+                return False
+            resumed = decision.verdict in RESUMING_VERDICTS
+            self._records[run_id] = RunRecord(
+                **{
+                    **existing.__dict__,
+                    "status": "running" if resumed else "stopped",
+                    # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 되살리지 않게
+                    "owner": owner,
+                    "lease_until": lease_until if resumed else 0.0,
+                    "gate": None,
+                    "transitions": existing.transitions + 1,
+                    "updated_at": _now(),
+                }
+            )
+            entry = DecisionEntry(run_id=run_id, gate=existing.gate, decision=decision)
+            self._decisions[run_id] = (*self._decisions.get(run_id, ()), entry)
+            return True
 
     def decisions(self, run_id: str) -> tuple[DecisionEntry, ...]:
         """결정 이력."""
-        return self._decisions.get(run_id, ())
+        with self._lock:
+            return self._decisions.get(run_id, ())
 
     def get(self, run_id: str) -> RunRecord | None:
         """기록 조회."""
-        return self._records.get(run_id)
+        with self._lock:
+            return self._records.get(run_id)
 
     def list(self, *, mode: str | None = None) -> Sequence[RunRecord]:
         """기록 목록."""
-        found = list(self._records.values())
-        return [record for record in found if mode is None or record.mode == mode]
+        with self._lock:
+            found = list(self._records.values())
+            return [record for record in found if mode is None or record.mode == mode]
 
     def waiting(self) -> Sequence[RunRecord]:
         """결정 대기 중인 기록."""
-        return [record for record in self._records.values() if record.status == WAITING_HUMAN]
+        with self._lock:
+            return [record for record in self._records.values() if record.status == WAITING_HUMAN]
 
     def request_drain(self, run_id: str) -> bool:
         """drain 요청 플래그를 세운다."""
-        existing = self._records.get(run_id)
-        if existing is None:
-            return False
-        self._records[run_id] = RunRecord(
-            **{**existing.__dict__, "drain": True, "updated_at": _now()}
-        )
-        return True
+        with self._lock:
+            existing = self._records.get(run_id)
+            if existing is None:
+                return False
+            self._records[run_id] = RunRecord(
+                **{**existing.__dict__, "drain": True, "updated_at": _now()}
+            )
+            return True
 
     def liveness(self) -> tuple[int, int]:
         """기록 수와 상태 전이 수의 합."""
-        return len(self._records), sum(r.transitions for r in self._records.values())
+        with self._lock:
+            return len(self._records), sum(r.transitions for r in self._records.values())
 
 
 @dataclass

@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -15,6 +17,8 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.run import RunManager, RunStatus, ServiceRunner
 from aaestro.orchestrator.runstore import (
     LIVE_STATUSES,
+    Gate,
+    GateDecision,
     InheritedSpace,
     InMemoryRunStore,
     RunRecord,
@@ -937,3 +941,116 @@ def test_deeply_nested_json_in_a_run_row_is_permanent_stor_003(tmp_path, read, c
 
     assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
     assert isinstance(caught.value.__cause__, RecursionError)
+
+
+# --- 메모리 저장소의 스레드 안전 (#996) ------------------------------------------
+
+
+HANG_GUARD_S = 10.0
+"""둘째 worker 가 끝내 오지 않을 때만 닿는 상한 — 닿으면 테스트가 실패한다."""
+
+
+class Rendezvous:
+    """첫 worker 가 확인을 읽은 뒤, 둘째가 확인을 읽었거나 잠금 앞에 섰다는 신호를 기다린다.
+
+    잠금이 없으면 둘째도 같은 낡은 확인을 읽어 둘 다 쓴다. 잠금이 있으면 둘째는 잠금 앞에서 신호를
+    내고 기다린다. 어느 쪽 신호도 없으면 실패한다 — 둘째가 늦게 와 첫째가 이미 쓴 뒤에 읽어 잠금
+    없이도 통과하는 일이 없게.
+    """
+
+    def __init__(self) -> None:
+        self._count = threading.Lock()
+        self._reads = 0
+        self.second_here = threading.Event()
+
+    def read(self) -> None:
+        with self._count:
+            self._reads += 1
+            first = self._reads == 1
+        if not first:
+            self.second_here.set()
+        elif not self.second_here.wait(HANG_GUARD_S):
+            raise AssertionError("the second worker never reached the check or the lock")
+
+    def guard(self, lock):
+        """저장소의 잠금을 감싼다 — 다른 worker 가 쥐고 있어 기다리게 되면 신호를 낸다."""
+        rendezvous = self
+
+        class Contended:
+            def __enter__(self):
+                if not lock.acquire(blocking=False):
+                    rendezvous.second_here.set()
+                    lock.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                lock.release()
+
+        return Contended()
+
+
+class MeetBeforeWrite(dict):
+    """확인 (``get`` · ``in``) 을 읽은 **뒤에** `Rendezvous` 에서 만난다.
+
+    앞에서 만나면 먼저 깬 쪽이 쓰고 나서야 둘째가 읽는다.
+    """
+
+    def __init__(self, data: dict, rendezvous: Rendezvous) -> None:
+        super().__init__(data)
+        self.rendezvous = rendezvous
+
+    def get(self, key, default=None):
+        found = super().get(key, default)
+        self.rendezvous.read()
+        return found
+
+    def __contains__(self, key) -> bool:
+        found = super().__contains__(key)
+        self.rendezvous.read()
+        return found
+
+
+def meeting(holder, table: str, data: dict | None = None) -> None:
+    """``holder`` 의 표 ``table`` 과 잠금 ``_lock`` 을 같은 `Rendezvous` 로 계측한다."""
+    rendezvous = Rendezvous()
+    current = getattr(holder, table) if data is None else data
+    setattr(holder, table, MeetBeforeWrite(current, rendezvous))
+    holder._lock = rendezvous.guard(holder._lock)  # noqa: SLF001
+
+
+def both_at_once(call) -> list:
+    """RunService 가 저장소를 worker 스레드에서 부른다 — 두 요청이 겹친 것과 같다."""
+    with ThreadPoolExecutor(2) as pool:
+        return [f.result() for f in [pool.submit(call) for _ in range(2)]]
+
+
+def test_two_threads_reopening_the_memory_store_take_the_run_once():
+    store = InMemoryRunStore()
+    store.upsert(record(status="failed"))
+    meeting(store, "_records")
+
+    taken = both_at_once(lambda: store.reopen("run-1", "me", 100.0, now=1.0))
+
+    assert sorted(taken) == [False, True]
+
+
+def test_two_threads_deciding_the_memory_store_gate_win_once():
+    store = InMemoryRunStore()
+    store.upsert(record())
+    store.park("run-1", "", Gate("g1", "writer", "before", 1, 0.0))
+    meeting(store, "_records")
+    decision = GateDecision(verdict="approve", decided_by="alice", decided_at=1.0)
+
+    won = both_at_once(lambda: store.decide("run-1", "g1", decision, owner="me", lease_until=9.0))
+
+    assert sorted(won) == [False, True]
+    assert len(store.decisions("run-1")) == 1
+
+
+def test_two_threads_creating_the_same_memory_run_create_it_once():
+    store = InMemoryRunStore()
+    meeting(store, "_records", {})
+
+    created = both_at_once(lambda: store.create(record()))
+
+    assert sorted(created) == [False, True]
