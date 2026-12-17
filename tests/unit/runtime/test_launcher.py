@@ -1797,3 +1797,43 @@ async def test_a_failed_start_clears_its_starting_record_even_if_port_cleanup_ra
         await agents.start(worker, a2a_port=9105, deployment=TEST_DEPLOYMENT)
 
     assert not agents._starting
+
+
+async def _fails_when_cancelled(started: asyncio.Event) -> None:
+    started.set()
+    try:
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        raise RuntimeError("cleanup failed") from None
+
+
+@pytest.mark.parametrize("table", ["_restarts", "_monitors"])
+async def test_stopping_a_task_that_fails_while_cancelled_still_drops_it(table, monkeypatch):
+    """끊는 중 다른 예외로 끝난 태스크도 표에서 빠진다 — 정리가 그 예외로 건너뛰지 않는다 (#813)."""
+    from types import SimpleNamespace
+
+    import structlog
+
+    from aaestro.runtime import launcher as launcher_module
+
+    monkeypatch.setattr(launcher_module, "log", structlog.get_logger("test"))
+    agents = launcher()
+    key = (TEST_DEPLOYMENT, "echo", 0)
+    started = asyncio.Event()
+    task = asyncio.create_task(_fails_when_cancelled(started))
+    await started.wait()
+    getattr(agents, table)[key] = task
+
+    with structlog.testing.capture_logs() as logs:
+        if table == "_restarts":
+            await agents._cancel_restart(key)  # noqa: SLF001
+        else:
+            launched = SimpleNamespace(deployment=key[0], agent=key[1], replica=key[2])
+            await agents._unwatch(launched)  # noqa: SLF001
+
+    assert key not in getattr(agents, table)
+    assert task.done()
+    [warning] = [e for e in logs if e["event"] == "agent task failed while stopping"]
+    assert warning["log_level"] == "warning"
+    assert (warning["agent"], warning["replica"]) == ("echo", 0)
+    assert warning["exception_type"] == "RuntimeError"

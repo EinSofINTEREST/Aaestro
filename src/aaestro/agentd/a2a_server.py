@@ -286,7 +286,7 @@ def build_a2a_app(
     )
     # 이 포트에는 카드와 JSON-RPC 만 연다 — FastAPI 의 문서 라우트는 자격 없이 닿는 창구다
     app = FastAPI(
-        lifespan=_following(verifier, delivery),
+        lifespan=_following(verifier, delivery, agent=manifest.name),
         docs_url=None,
         redoc_url=None,
         openapi_url=None,
@@ -316,7 +316,7 @@ def build_a2a_app(
     return app
 
 
-def _following(verifier: Any, delivery: Any = None) -> Any:
+def _following(verifier: Any, delivery: Any = None, *, agent: str = "") -> Any:
     """판정 캐시가 회수를 놓치지 않도록 서버가 도는 동안 변경 알림을 따라간다."""
 
     @contextlib.asynccontextmanager
@@ -328,15 +328,29 @@ def _following(verifier: Any, delivery: Any = None) -> Any:
         try:
             yield
         finally:
-            # 바깥 취소가 와도 연결은 닫는다 — 취소는 닫은 뒤에 마저 전파된다
-            try:
-                await cancel_and_wait(watching)
-            finally:
+            # 바깥 취소가 와도 연결은 닫는다 — 취소는 닫은 뒤에 마저 전파된다. 한 단계의 실패는
+            # WARN 으로 남기고 다음 단계로 간다 — 정리 예외가 본문의 예외를 가리지 않는다 (#813)
+            steps: list[tuple[str, Callable[[], Awaitable[object]]]] = [
+                ("watcher", lambda: cancel_and_wait(watching)),
+                ("verifier", verifier.aclose),
+            ]
+            if delivery is not None:
+                steps.append(("delivery", delivery.aclose))
+            cancelled: asyncio.CancelledError | None = None
+            for step, close in steps:
                 try:
-                    await verifier.aclose()
-                finally:
-                    if delivery is not None:
-                        await delivery.aclose()
+                    await close()
+                except asyncio.CancelledError as err:
+                    cancelled = err
+                except Exception as err:  # noqa: BLE001 — 정리 예외는 기록만 한다 (#813)
+                    log.warning(
+                        "a2a server cleanup step failed",
+                        agent=agent,
+                        step=step,
+                        exception_type=type(err).__name__,
+                    )
+            if cancelled is not None:
+                raise cancelled
 
     return lifespan
 

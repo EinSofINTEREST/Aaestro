@@ -746,7 +746,7 @@ async def test_an_orphan_taken_over_and_killed_again_still_resumes(path):
 
 
 class Broken(InMemoryRunStore):
-    """갱신이 취소가 아닌 예외로 터진다 — 임대 갱신 태스크가 그 예외로 끝난다 (#755)."""
+    """갱신이 예상 밖 예외로 터진다 — ``hold_lease`` 는 그것을 임대 상실로 처리한다 (#813)."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -758,7 +758,22 @@ class Broken(InMemoryRunStore):
         raise RuntimeError("store exploded")
 
 
-def _broken_holder() -> tuple[Broken, RunLease, run_module.RunHandle]:
+def _broken_holder(
+    monkeypatch: pytest.MonkeyPatch | None = None,
+    error: Exception | None = None,
+) -> tuple[Broken, RunLease, run_module.RunHandle]:
+    """holder 가 취소가 아닌 예외로 끝나게 한다 (#755).
+
+    #813 뒤로 hold_lease 의 루프 본문 예외는 임대 상실이 되므로, holder 가 예외로 끝나는 남은
+    경로는 상실 처리 자신의 실패다 — ``_mark_lost`` 가 ``error`` 로 터지게 한다.
+    """
+    if monkeypatch is not None:
+        failure = error or RuntimeError("lost handling failed")
+
+        def failing_mark_lost(_handle: run_module.RunHandle) -> None:
+            raise failure
+
+        monkeypatch.setattr(run_module, "_mark_lost", failing_mark_lost)
     store = Broken()
     store.upsert(owned(owner="a", lease_until=T0 + DEFAULT_RUN_LEASE_S))
     handle = run_module.RunHandle(
@@ -774,8 +789,8 @@ def _holder_warnings(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return [e for e in logs if e["event"] == "run lease holder failed"]
 
 
-async def test_leased_returns_the_work_result_when_the_holder_fails():
-    store, lease, handle = _broken_holder()
+async def test_leased_returns_the_work_result_when_the_holder_fails(monkeypatch):
+    store, lease, handle = _broken_holder(monkeypatch)
 
     async def work() -> str:
         await store.exploded.wait()
@@ -792,8 +807,8 @@ async def test_leased_returns_the_work_result_when_the_holder_fails():
     assert warning["error_code"] == ErrorCode.INTERNAL_001
 
 
-async def test_leased_raises_the_work_error_when_the_holder_fails():
-    store, lease, handle = _broken_holder()
+async def test_leased_raises_the_work_error_when_the_holder_fails(monkeypatch):
+    store, lease, handle = _broken_holder(monkeypatch)
 
     async def work() -> str:
         await store.exploded.wait()
@@ -808,8 +823,8 @@ async def test_leased_raises_the_work_error_when_the_holder_fails():
     assert len(_holder_warnings(logs)) == 1
 
 
-async def test_lease_held_lets_the_result_through_when_the_holder_fails():
-    store, lease, handle = _broken_holder()
+async def test_lease_held_lets_the_result_through_when_the_holder_fails(monkeypatch):
+    store, lease, handle = _broken_holder(monkeypatch)
     submitter = RunSubmitter(
         runtime=Watcher(),
         manager=RunManager(store=store, lease=lease),
@@ -825,8 +840,8 @@ async def test_lease_held_lets_the_result_through_when_the_holder_fails():
     assert len(_holder_warnings(logs)) == 1
 
 
-async def test_lease_held_raises_the_body_error_when_the_holder_fails():
-    store, lease, handle = _broken_holder()
+async def test_lease_held_raises_the_body_error_when_the_holder_fails(monkeypatch):
+    store, lease, handle = _broken_holder(monkeypatch)
     submitter = RunSubmitter(
         runtime=Watcher(),
         manager=RunManager(store=store, lease=lease),
@@ -849,7 +864,7 @@ class HolderAborted(BaseException):
 
 
 class ExplodingClock:
-    """첫 시각 조회에서 던진다 — ``hold_lease`` 가 잡지 않는 자리라 holder 가 그 예외로 끝난다."""
+    """첫 시각 조회에서 던진다 — Exception 은 임대 상실 (#813), 그 밖은 holder 를 끝낸다."""
 
     def __init__(self, error: BaseException) -> None:
         self.error = error
@@ -867,17 +882,19 @@ def _exploding(error: BaseException) -> tuple[ExplodingClock, RunLease, run_modu
     return clock, RunLease(owner="a", clock=clock), handle
 
 
-async def test_leased_logs_the_holder_aaestro_error_with_its_code():
-    clock, lease, handle = _exploding(
-        AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked")
+async def test_leased_logs_the_holder_aaestro_error_with_its_code(monkeypatch):
+    store, lease, handle = _broken_holder(
+        monkeypatch,
+        AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="locked"),
     )
+    handle.iteration = 3
 
     async def work() -> str:
-        await clock.exploded.wait()
+        await store.exploded.wait()
         return "done"
 
     with structlog.testing.capture_logs() as logs:
-        result = await run_module.leased(InMemoryRunStore(), lease, handle, work)
+        result = await run_module.leased(store, lease, handle, work)
 
     assert result == "done"
     [warning] = _holder_warnings(logs)
@@ -1020,3 +1037,86 @@ async def test_leased_lets_an_outer_cancel_win_over_the_converted_lease_cancel()
 
     with pytest.raises(asyncio.CancelledError):
         await driving
+
+
+class Crashing(InMemoryRunStore):
+    """갱신이 AaestroError 가 아닌 예외를 던지는 저장소 — 구현의 예상 밖 결함 (#813)."""
+
+    def __init__(self, error: BaseException) -> None:
+        super().__init__()
+        self.error = error
+
+    def renew(self, run_id: str, owner: str, lease_until: float) -> bool:
+        raise self.error
+
+
+def _crashing(error: BaseException) -> tuple[Crashing, RunLease, run_module.RunHandle]:
+    store = Crashing(error)
+    store.upsert(owned(owner="a", lease_until=T0 + DEFAULT_RUN_LEASE_S))
+    handle = run_module.RunHandle(
+        run_id="svc",
+        graph="feed-monitor",
+        mode=topology().mode,
+        lease_until=T0 + DEFAULT_RUN_LEASE_S,
+    )
+    return store, RunLease(owner="a", clock=Clock(), sleep=never), handle
+
+
+async def test_hold_lease_treats_an_unexpected_renewal_error_as_a_lost_lease():
+    """예상 밖 예외로 끝난 갱신은 임대 상실이다 — 구동을 계속 두지 않는다 (fail-closed)."""
+    store, lease, handle = _crashing(RuntimeError("bug"))
+    stopped: list[bool] = []
+
+    with structlog.testing.capture_logs() as logs:
+        await run_module.hold_lease(store, lease, handle, lambda: stopped.append(True))
+
+    assert handle.lease_lost
+    assert stopped == [True]
+    [error] = [e for e in logs if e["event"] == "run lease renewal failed unexpectedly, stopping"]
+    assert error["exception_type"] == "RuntimeError"
+    assert error["run_id"] == "svc"
+
+
+async def test_leased_cancels_the_work_when_renewal_fails_unexpectedly():
+    store, lease, handle = _crashing(RuntimeError("bug"))
+    cancelled = asyncio.Event()
+
+    async def work() -> str:
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return "done"
+
+    # 수정이 빠지면 work 가 영원히 기다린다 — 멈춤이 아니라 실패로 드러나게 상한을 둔다
+    result = await asyncio.wait_for(run_module.leased(store, lease, handle, work), 5)
+
+    assert result is None
+    assert cancelled.is_set()
+    assert handle.lease_lost
+
+
+async def test_hold_lease_propagates_a_cancellation_raised_by_renewal():
+    store, lease, handle = _crashing(asyncio.CancelledError())
+    stopped: list[bool] = []
+
+    with pytest.raises(asyncio.CancelledError):
+        await run_module.hold_lease(store, lease, handle, lambda: stopped.append(True))
+
+    assert stopped == []
+    assert not handle.lease_lost
+
+
+async def test_hold_lease_treats_an_unexpected_error_outside_renewal_as_a_lost_lease():
+    """갱신 호출 밖 (시각 조회) 의 예상 밖 예외도 임대 상실이다 — 구동이 계속되지 않게."""
+    clock, lease, handle = _exploding(RuntimeError("clock bug"))
+    stopped: list[bool] = []
+
+    with structlog.testing.capture_logs() as logs:
+        await run_module.hold_lease(InMemoryRunStore(), lease, handle, lambda: stopped.append(True))
+
+    assert handle.lease_lost
+    assert stopped == [True]
+    [error] = [e for e in logs if e["event"] == "run lease renewal failed unexpectedly, stopping"]
+    assert error["exception_type"] == "RuntimeError"

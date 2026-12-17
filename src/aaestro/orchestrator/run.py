@@ -214,38 +214,55 @@ async def hold_lease(
     끝난 뒤 다시 잰다 — 저장소 호출이 동기라 그 지연 (sqlite 잠금 대기 등) 이 여유를 먹는다.
     정지 시각 직전에 시작한 호출이 늦으면 그만큼 늦게 멈추므로, 여유는 시계 차이 + 저장소 호출
     지연을 덮어야 한다. 재개 준비 (`resume_service`) 와 구동 (`leased`) 이 같이 쓴다.
+    AaestroError 갱신 실패는 다음 주기에 다시 미루고, 루프 안의 그 밖의 예외는 원인을 모르므로
+    잃은 것으로 보고 멈춘다 (fail-closed, #813). ``on_lost`` 자신의 예외는 그대로 올라간다.
     """
     while True:
-        started = lease.clock()
-        # 정지 시각을 이미 지났으면 갱신을 부르지 않는다 — 그 호출이 다시 늦어질 수 있다
-        if handle.lease_until and started >= handle.lease_until - lease.margin_s:
-            _mark_lost(handle)
-            on_lost()
-            return
         try:
-            renewed: bool | None = store.renew(
-                handle.run_id, lease.owner, started + lease.duration_s
-            )
-        except AaestroError as err:
-            # 일시 장애일 수 있다 — 정지 시각 전까지는 다음 주기에 다시 미룬다
-            log.warning(
-                "run lease renewal failed",
+            lost = await _renew_once(store, lease, handle)
+        except Exception as err:  # noqa: BLE001 — 예상 밖 실패는 임대 상실로 본다 (fail-closed, #813)
+            # 재시도하지 않는다 — 원인을 모르는 실패로 갱신이 멈춘 채 구동이 계속되지 않게 한다
+            log.error(
+                "run lease renewal failed unexpectedly, stopping",
                 graph=handle.graph,
                 run_id=handle.run_id,
                 iteration=handle.iteration,
-                error_code=err.code,
+                exception_type=type(err).__name__,
             )
-            renewed = None
-        if renewed:
-            handle.lease_until = started + lease.duration_s
-        # 저장소 호출은 동기라 그 지연이 여유를 먹는다 — 호출이 끝난 뒤의 시각으로 판정한다
-        now = lease.clock()
-        stop_at = handle.lease_until - lease.margin_s
-        if renewed is False or now >= stop_at:
+            lost = True
+        if lost:
             _mark_lost(handle)
             on_lost()
             return
-        await lease.sleep(min(lease.margin_s, stop_at - now))
+
+
+async def _renew_once(store: RunStore, lease: RunLease, handle: RunHandle) -> bool:
+    """임대를 한 번 미루고 다음 주기까지 잔다 — 잃었으면 자지 않고 True."""
+    started = lease.clock()
+    # 정지 시각을 이미 지났으면 갱신을 부르지 않는다 — 그 호출이 다시 늦어질 수 있다
+    if handle.lease_until and started >= handle.lease_until - lease.margin_s:
+        return True
+    try:
+        renewed: bool | None = store.renew(handle.run_id, lease.owner, started + lease.duration_s)
+    except AaestroError as err:
+        # 일시 장애일 수 있다 — 정지 시각 전까지는 다음 주기에 다시 미룬다
+        log.warning(
+            "run lease renewal failed",
+            graph=handle.graph,
+            run_id=handle.run_id,
+            iteration=handle.iteration,
+            error_code=err.code,
+        )
+        renewed = None
+    if renewed:
+        handle.lease_until = started + lease.duration_s
+    # 저장소 호출은 동기라 그 지연이 여유를 먹는다 — 호출이 끝난 뒤의 시각으로 판정한다
+    now = lease.clock()
+    stop_at = handle.lease_until - lease.margin_s
+    if renewed is False or now >= stop_at:
+        return True
+    await lease.sleep(min(lease.margin_s, stop_at - now))
+    return False
 
 
 async def leased[T](
@@ -463,21 +480,6 @@ class RunManager:
         임대는 놓지 않는다 (`RunStore.release`)."""
         if self._store is not None:
             self._store.release(run_id, self.lease.owner, lease_until)
-
-    def sync_drain(self, handle: RunHandle) -> bool:
-        """Pick up a drain requested by another process.
-
-        다른 프로세스가 남긴 drain 요청을 읽어 핸들에 반영합니다 — 이것이
-        없으면 저장소에 요청이 쌓여도 run 은 계속 돕니다.
-
-        Returns:
-            Whether a drain is now requested.
-        """
-        if self._store is not None and not handle.drain_requested:
-            record = self._store.get(handle.run_id)
-            if record is not None and record.drain:
-                handle.request_drain()
-        return handle.drain_requested
 
     @property
     def runs(self) -> dict[str, RunHandle]:
