@@ -7,8 +7,9 @@ import dataclasses
 
 import pytest
 
-from aaestro.channels.platforms.base import InboundMessage, OutboundMessage
+from aaestro.channels.platforms.base import Button, InboundMessage, OutboundMessage
 from aaestro.channels.platforms.fake import FakeAdapter
+from aaestro.core.errors import AaestroError, ErrorCode
 
 
 def message(key: str) -> InboundMessage:
@@ -92,3 +93,28 @@ def test_message_repr_omits_text():
 
     assert "secret body" not in repr(inbound)
     assert "secret body" not in repr(outbound)
+
+
+async def test_button_press_flows_through_receive_and_send_records_buttons():
+    press = dataclasses.replace(message("p"), text="", button="approve")
+    adapter = FakeAdapter([press])
+
+    assert (await adapter.receive()).button == "approve"
+    await adapter.send(
+        OutboundMessage(chat="c1", reply_to=None, text="t", buttons=(Button("L", "v"),))
+    )
+
+    assert adapter.sent[0].buttons == (Button("L", "v"),)
+    assert "approve" not in repr(press)
+
+
+async def test_send_buttons_over_limits_refused_like_real_adapters():
+    adapter = FakeAdapter()
+
+    with pytest.raises(AaestroError) as caught:
+        await adapter.send(
+            OutboundMessage(chat="c1", reply_to=None, text="t", buttons=(Button("", "v"),))
+        )
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert adapter.sent == []

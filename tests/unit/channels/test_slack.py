@@ -11,12 +11,13 @@ from typing import Any
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 from websockets.asyncio.server import ServerConnection, serve
 
 from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import Gateway
 from aaestro.channels.platforms import slack
-from aaestro.channels.platforms.base import OutboundMessage
+from aaestro.channels.platforms.base import Button, OutboundMessage
 from aaestro.channels.platforms.slack import (
     MAX_IDLE_RECONNECTS,
     RECONNECT_PAUSE_S,
@@ -651,3 +652,160 @@ async def test_cancel_during_reconnect_pause_propagates_and_stops_opening(server
 
     assert opens(api) == 1
     assert server.connections == 1
+
+
+# 8. 버튼 (#1082)
+
+
+def press(**overrides: object) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "type": "block_actions", "user": {"id": "U1"}, "team": {"id": "T1"},
+        "channel": {"id": "C1"}, "container": {"message_ts": "5.5"},
+        "message": {"ts": "5.5", "thread_ts": "4.4"},
+        "actions": [{"type": "button", "action_id": "b0", "value": "approve", "action_ts": "9.9"}],
+    }  # fmt: skip
+    return {"envelope_id": "p1", "type": "interactive", "payload": payload | overrides}
+
+
+async def test_receive_interactive_press_maps_to_button_inbound_and_acks_next(server, adapter):
+    server.scripts.append([press(), envelope("e2")])
+    await adapter.connect()
+
+    message = await adapter.receive()
+
+    assert (message.button, message.text, message.user, message.chat) == ("approve", "", "U1", "C1")
+    assert message.delivery_key == "T1:C1:5.5:9.9"
+    assert message.reply_to == "4.4"
+    await spin(20)
+    assert server.acks == []
+    await adapter.receive()
+    await until(lambda: server.acks == ["p1"])
+
+
+async def test_receive_interactive_malformed_press_is_skipped_and_acked(server, adapter):
+    server.scripts.append([press(actions=[]), envelope("e2")])
+    await adapter.connect()
+
+    await adapter.receive()
+
+    await until(lambda: server.acks == ["p1"])
+
+
+async def test_send_buttons_posts_blocks_with_escaped_labels(api, adapter):
+    buttons = (Button("<Yes> & go", "approve"), Button("No", "reject"))
+    await adapter.send(OutboundMessage(chat="C1", reply_to=None, text="ok?", buttons=buttons))
+
+    (post,) = api.posted()
+    blocks = json.loads(post.content)["blocks"]
+    assert blocks[0]["text"]["text"] == "ok?"
+    assert [(e["text"]["text"], e["value"]) for e in blocks[1]["elements"]] == [
+        ("&lt;Yes&gt; &amp; go", "approve"), ("No", "reject"),
+    ]  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "button",
+    [
+        Button("", "v"),
+        Button("x" * 65, "v"),
+        Button("l", ""),
+        Button("l", "é" * 33),
+        Button("&" * 20, "v"),
+    ],  # fmt: skip
+)
+async def test_send_buttons_over_limits_refused_before_post(api, adapter, button):
+    with pytest.raises(AaestroError) as caught:
+        await adapter.send(OutboundMessage(chat="C1", reply_to=None, text="t", buttons=(button,)))
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert api.posted() == []
+
+
+async def test_press_from_user_outside_allow_list_is_denied_with_chan_001(tmp_path, server, api):
+    # 게이트웨이의 기존 허용 목록 검사를 그대로 타는지 — 버튼 입력도 CHAN_001
+    store = ChannelStore(tmp_path / "c.db")
+    plane = ControlPlane()
+    control = ControlClient("http://cp.test", "tok", transport=httpx.MockTransport(plane))
+    gateway = Gateway(
+        slack_manifest(), make_adapter(api), store, control, Metrics(), sleep=no_sleep
+    )
+    message, _ = slack._message(press(user={"id": "UX"}))
+    try:
+        with capture_logs() as logs:
+            await gateway.handle(message)
+    finally:
+        await control.aclose()
+        await store.close()
+
+    assert any(log.get("error_code") == ErrorCode.CHAN_001 for log in logs)
+    assert plane.paths("POST", "/v1/runs") == []
+
+
+async def test_receive_press_with_null_team_uses_user_team_id(server, adapter):
+    server.scripts.append([press(team=None, user={"id": "U1", "team_id": "TORG"})])
+    await adapter.connect()
+
+    message = await adapter.receive()
+
+    assert message.button == "approve"
+    assert message.delivery_key == "TORG:C1:5.5:9.9"
+
+
+async def test_receive_press_with_null_team_and_no_user_team_still_arrives(server, adapter):
+    server.scripts.append([press(team=None)])
+    await adapter.connect()
+
+    assert (await adapter.receive()).button == "approve"
+
+
+async def test_receive_non_button_action_is_skipped_and_acked(server, adapter):
+    overflow = [{"type": "overflow", "action_id": "o", "value": "x", "action_ts": "9.9"}]
+    server.scripts.append([press(actions=overflow), envelope("e2")])
+    await adapter.connect()
+
+    await adapter.receive()
+
+    await until(lambda: server.acks == ["p1"])
+
+
+async def test_send_buttons_with_empty_text_omits_section(api, adapter):
+    await adapter.send(
+        OutboundMessage(chat="C1", reply_to=None, text="", buttons=(Button("Yes", "approve"),))
+    )
+
+    (post,) = api.posted()
+    assert [block["type"] for block in json.loads(post.content)["blocks"]] == ["actions"]
+
+
+async def test_gateway_drops_allowed_users_button_press_without_run_or_reply(tmp_path, server, api):
+    store = ChannelStore(tmp_path / "c.db")
+    plane = ControlPlane()
+    control = ControlClient("http://cp.test", "tok", transport=httpx.MockTransport(plane))
+    adapter = make_adapter(api)
+    gateway = Gateway(slack_manifest(), adapter, store, control, Metrics(), sleep=no_sleep)
+    message, _ = slack._message(press())
+    try:
+        assert await store.record("ops", message)
+        await gateway.handle(message)
+        store_pending = store.pending("ops")
+        pending = await store_pending
+    finally:
+        await control.aclose()
+        await store.close()
+
+    assert plane.requests == []
+    assert api.posted() == []
+    assert pending == []
+
+
+async def test_send_buttons_section_text_never_ends_in_half_an_entity(api, adapter):
+    # '&' 가 3000 자 경계에 걸리면 '&amp;' 가 반쪽으로 잘리기 쉽다
+    text = "a" * 2998 + "&&"
+    await adapter.send(
+        OutboundMessage(chat="C1", reply_to=None, text=text, buttons=(Button("Yes", "approve"),))
+    )
+
+    (post,) = api.posted()
+    section = json.loads(post.content)["blocks"][0]["text"]["text"]
+    assert len(section) <= 3000
+    assert not (section.rfind("&") != -1 and ";" not in section[section.rfind("&") :])

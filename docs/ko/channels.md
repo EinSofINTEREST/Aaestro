@@ -249,6 +249,10 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 3. 봇 이벤트 `message.channels`, `message.groups`, `message.im`, `message.mpim` 을 구독하고, 봇을
    들을 채널에 초대한다.
 4. 응답은 평문이고 (마크업 끔, `&` `<` `>` 이스케이프) 원래 스레드에 달린다.
+5. 버튼 입력을 받으려면 앱 설정에서 **Interactivity & Shortcuts** 를 켠다 (Socket Mode 에서는 Request
+   URL 이 필요 없다). 눌림은 `interactive` envelope 으로 오고 메시지와 같이 확인되며, 보낸 사용자가
+   허용 목록에 있어야 한다 (아니면 `CHAN_001`). 버튼 라벨은 64자, 값은 64바이트 이하이고 넘으면
+   보내기 전에 거절한다 (`VAL_002`).
 
 저장소에 흔적 없이 건너뛰는 Slack 메시지: 편집 · 삭제 · 입장 등 subtype 이 있는 것, 봇이 쓴 글
 (게이트웨이 자신의 응답 포함), 빈 본문. 앱에서 Socket Mode 가 꺼져 있으면 `CFG_002` 로 기동이 실패한다.

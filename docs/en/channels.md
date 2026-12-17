@@ -258,6 +258,10 @@ Rules:
 3. Subscribe to the bot events `message.channels`, `message.groups`, `message.im` and
    `message.mpim`, and invite the bot to the channels it should listen in.
 4. Replies are plain text (markup disabled, `&`, `<`, `>` escaped) in the original thread.
+5. To receive button presses, turn on **Interactivity & Shortcuts** in the app settings (with Socket
+   Mode no Request URL is needed). Presses arrive as `interactive` envelopes, are acknowledged like
+   messages, and the sender must be on the allow list (`CHAN_001` otherwise). Button labels are at most
+   64 characters and values at most 64 bytes; longer ones are refused before sending (`VAL_002`).
 
 Slack messages that are skipped without a trace in the store: edits, deletions, joins and other
 subtypes, messages from bots (including the gateway's own replies), and empty text. If Socket Mode

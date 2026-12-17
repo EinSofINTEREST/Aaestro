@@ -16,7 +16,7 @@ from urllib.parse import quote
 import httpx
 import structlog
 
-from aaestro.channels.platforms.base import InboundMessage
+from aaestro.channels.platforms.base import InboundMessage, check_buttons
 from aaestro.core.errors import (
     NETWORK_RETRY,
     RATE_LIMIT_RETRY,
@@ -117,6 +117,9 @@ class TelegramAdapter:
                 if isinstance(update_id, int) and not isinstance(update_id, bool):
                     self._offset = max(self._offset or 0, update_id + 1)
                 parsed = _parse(update)
+                # 건너뛰는 콜백도 응답해야 클라이언트의 진행 표시가 끝난다
+                if isinstance(update, dict) and isinstance(update.get("callback_query"), dict):
+                    await self._answer_press(update["callback_query"])
                 if isinstance(parsed, InboundMessage):
                     return parsed
                 self._log.debug("telegram update skipped", reason=parsed)
@@ -137,18 +140,39 @@ class TelegramAdapter:
             body["reply_parameters"] = {"message_id": int(parts[-1])}
             if len(parts) == 2:
                 body["message_thread_id"] = int(parts[0])
+        if message.buttons:
+            check_buttons(message.buttons)
+            # 눌림 하나가 한 줄 — 라벨은 JSON 문자열이고 parse_mode 가 없어 마크업으로 읽히지 않는다
+            body["reply_markup"] = {
+                "inline_keyboard": [
+                    [{"text": b.label, "callback_data": b.value}] for b in message.buttons
+                ]
+            }
         result = await self._call("sendMessage", body)
         message_id = result.get("message_id") if isinstance(result, dict) else None
         if not _is_int(message_id):
             raise _malformed("sendMessage")
         return str(message_id)
 
+    async def _answer_press(self, query: dict[str, Any]) -> None:
+        """Stop the client's loading spinner; best effort — the press is recorded either way."""
+        query_id = query.get("id")
+        if not isinstance(query_id, str):
+            return
+        try:
+            await self._call("answerCallbackQuery", {"callback_query_id": query_id})
+        except AaestroError as err:
+            self._log.warning("telegram callback answer failed", error_code=err.code)
+
     async def close(self) -> None:
         """Close the HTTP client; acknowledges nothing. 멱등. 확인하지 않는다."""
         await self._client.aclose()
 
     async def _poll(self) -> list[Any]:
-        body: dict[str, Any] = {"timeout": POLL_TIMEOUT_S, "allowed_updates": ["message"]}
+        body: dict[str, Any] = {
+            "timeout": POLL_TIMEOUT_S,
+            "allowed_updates": ["message", "callback_query"],
+        }
         if self._offset is not None:
             body["offset"] = self._offset
         result = await retrying_any(
@@ -225,6 +249,8 @@ def _parse(update: Any) -> InboundMessage | str:
     """The message, or the closed name of why the update is skipped (no values)."""
     if not isinstance(update, dict) or not _is_int(update.get("update_id")):
         return "malformed_update"
+    if "callback_query" in update:
+        return _parse_press(update["callback_query"])
     message = update.get("message")
     if not isinstance(message, dict):
         return "not_a_message"
@@ -252,6 +278,40 @@ def _parse(update: Any) -> InboundMessage | str:
         is_direct=chat.get("type") == "private",
         text=text,
         reply_to=f"{thread}:{message_id}" if topic else message_id,
+    )
+
+
+def _parse_press(query: Any) -> InboundMessage | str:
+    """A ``callback_query`` as a button press, or the closed name of why it is skipped."""
+    if not isinstance(query, dict):
+        return "malformed_update"
+    sender, message, data = query.get("from"), query.get("message"), query.get("data")
+    if not isinstance(sender, dict) or sender.get("is_bot") is not False:
+        return "from_bot"
+    if not isinstance(data, str) or not data or not isinstance(query.get("id"), str):
+        return "no_data"
+    # message 가 없는 (오래된) 콜백은 회신할 곳이 없다
+    if not isinstance(message, dict) or not isinstance(message.get("chat"), dict):
+        return "malformed_ids"
+    chat = message["chat"]
+    if not all(
+        _is_int(value) for value in (chat.get("id"), sender.get("id"), message.get("message_id"))
+    ):
+        return "malformed_ids"
+    chat_id, message_id = str(chat["id"]), str(message["message_id"])
+    thread = message.get("message_thread_id")
+    topic = message.get("is_topic_message") is True and _is_int(thread)
+    return InboundMessage(
+        platform="telegram",
+        # 콜백 id 는 눌림마다 유일하다 — 재전달된 update 는 같은 키
+        delivery_key=f"{chat_id}:{message_id}:cb:{query['id']}",
+        conversation_key=f"{chat_id}:{thread}" if topic else f"{chat_id}:{message_id}",
+        chat=chat_id,
+        user=str(sender["id"]),
+        is_direct=chat.get("type") == "private",
+        text="",
+        reply_to=f"{thread}:{message_id}" if topic else message_id,
+        button=data,
     )
 
 
