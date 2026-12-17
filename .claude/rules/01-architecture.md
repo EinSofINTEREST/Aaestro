@@ -223,7 +223,8 @@
    - **Idle 정책 필수**: 처리할 작업이 없으면 exponential backoff —
      busy-loop 로 모델 호출을 낭비하는 것 금지
    - 중단은 drain 방식 — 진행 중 iteration 완료 후 정지
-   - 연속 실패 임계(`max_failure_streak`) 초과 시 run 정지 + 알림 (crash loop 방지)
+   - 연속 실패 임계(`max_failure_streak`) 초과 시 run 정지 + 알림 (crash loop 방지). 임대 만료로
+     가져온 재개는 기록의 실패 연속을 잇고, halted 뒤의 명시적 재개는 0 부터 센다 (#1045)
 3. **Recurring mission** (스케줄 반복): iteration 간 state 연속성이 **불필요**하면 service
    대신 control plane 스케줄러로 mission run 을 반복 실행한다.
    연속성 필요(누적 상태, 중복 방지 등) → **service** / 매회 독립 → **recurring mission**

@@ -717,7 +717,9 @@ class RunSubmitter:
                 (``RunManager.acquire``).
             from_checkpoint: 첫 iteration 이 thread 에 이미 있는 checkpoint 를 입력 없이 잇는다 —
                 fork 전용. ``initial_state`` 는 그 iteration 이 실패했을 때의 재시도 입력이다.
-            failure_streak · command · reservation: 승인 결정 뒤 재개 전용 (``continue_service``).
+            failure_streak: 이어받는 실패 연속 — 임대 만료로 가져간 재개와 승인 결정 뒤 재개가
+                기록의 값을 넘긴다 (#1045). command · reservation: 승인 결정 뒤 재개 전용
+                (``continue_service``).
 
         Returns:
             The run handle — drain 요청과 상태 조회 창구입니다.
@@ -898,7 +900,7 @@ class RunSubmitter:
           소유자가 기록하지 못한 회차 (진행 중이던 것 · 실패한 것) 는 실패한 회차로 보고 그
           다음부터 엽니다. 옛 소유자는 만료보다 ``RunLease.margin_s`` 먼저 스스로 멈추므로, 같은
           회차가 두 벌 돌지 않는 것은 **호스트 간 시계 차이 < margin** 일 때다 — checkpoint
-          쓰기에는 소유자 확인이 없다 (`RunLease`). 실패 연속 횟수는 0 부터 다시 센다.
+          쓰기에는 소유자 확인이 없다 (`RunLease`). 실패 연속 횟수는 기록의 값을 잇는다 (#1045).
           가져온 뒤 재개가 실패하면 임대를 놓는다 (다음 재개가 임대 기간을 기다리지 않게).
 
         Args:
@@ -951,6 +953,9 @@ class RunSubmitter:
             )
 
         if claimed is not None:
+            # 위 읽기는 claim 전 값이다 — 소유자가 그 사이 기록을 더 썼을 수 있다 (성공한 회차의
+            # 실패 연속 0 · 회차 번호). claim 은 조건부 갱신이라 이 뒤의 기록은 이 프로세스만 쓴다
+            previous = self.manager.recorded(run_id) or previous
             previous.lease_until = claimed
             try:
                 resumed = await self._continue(
@@ -1011,9 +1016,9 @@ class RunSubmitter:
             pending_boundary=pending_boundary,
             resuming=orphaned,
             from_checkpoint=parked is not None,
-            # 멈춘 회차를 잇는 것은 결정 뒤 이어가기와 같다 — 실패 연속을 이어받는다
-            # (게이트와 무관한 재개는 지금처럼 0 부터다)
-            failure_streak=previous.failure_streak if parked is not None else 0,
+            # 임대 만료로 가져온 run 은 죽은 소유자의 실패 연속을 잇는다 (#1045) — 0 부터 다시 세면
+            # 소유자가 바뀔 때마다 GRAPH_005 정지가 미뤄진다. halted 뒤의 명시적 재개는 0 부터다
+            failure_streak=previous.failure_streak if orphaned else 0,
             lease_until=previous.lease_until if orphaned else 0.0,
             # 죽은 소유자가 진행 중이던 iteration 을 잇는다면 그 (출처, 시도) 로 — 같은 task_id 라
             # 그 실행에 합류한다 (#743). 끝난 iteration 의 출력에서 잇는 것은 새 입력이다

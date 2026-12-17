@@ -912,7 +912,7 @@ is not caught.
   10), so a `running` run whose lease is past is one nobody is driving. The resume takes the run
   over with a single conditional update — two resumes racing for it get one winner — and the
   iteration the dead owner was in the middle of counts as a failed one, and the failure streak
-  starts again from zero. Any other state is `409` (`GRAPH_006`): a run whose lease is still
+  continues from the value on the record (a resumed `halted` run counts from zero). Any other state is `409` (`GRAPH_006`): a run whose lease is still
   alive (in any process), a draining run, or a run you drained on purpose, which is submitted
   again rather than resumed. If the resume fails after taking the run over, it lets the lease
   go, so the next attempt does not wait out the 30 seconds. A run recorded before leases existed

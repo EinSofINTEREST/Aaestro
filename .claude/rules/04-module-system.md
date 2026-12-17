@@ -777,7 +777,7 @@ nodes:
    (ERROR `approval gate not recorded, run left for resume`) — 재개가 아래처럼 같은 게이트를 다시 묻는다. 결정이
    기록된 뒤 이어가기가 시작 전에 끊긴 run (기록은 `running`) 을 재개하면 다음 회차로 넘어가지 않고 게이트에서 멈춘 그
    회차의 thread 를 이어 같은 게이트를 다시 묻는다 — mission 재개와 같다 (그 결정의 edit patch 는 다시 내야 한다). 실패
-   연속은 기록의 값을 잇는다 (게이트와 무관한 재개는 0 부터다).
+   연속은 기록의 값을 잇는다 (임대 만료로 가져온 재개도 같다, #1045 — halted 뒤의 재개는 0 부터다).
    `Gate.iteration` 은 노드 통과 수다 (service 회차가 아니다 — 회차는 기록의 `iteration`)
 
 ### State Compaction — 필드별 압축 정책
