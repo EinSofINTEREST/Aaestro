@@ -58,6 +58,7 @@ class Fake:
         self.gate_missing = False  # 참이면 게이트 조회가 404 (run 은 대기 상태 그대로)
         self.hold: set[str] = set()  # "METHOD path" — 응답을 붙잡아 둘 요청
         self.parked: dict[str, list] = {}  # 붙잡힌 요청의 나중 응답
+        self.fail_get: set[str] = set()  # 읽기 (GET /v1/runs/{id}) 가 500 으로 실패할 run
 
     def release(self, key):
         """붙잡아 둔 요청에 지금 응답한다 (그 시점의 가짜 상태로)"""
@@ -116,6 +117,8 @@ class Fake:
             return ok(list(self.runs.values()))
         m = re.fullmatch(r"/v1/runs/([^/]+)", path)
         if m and method == "GET":
+            if m.group(1) in self.fail_get:
+                return err(500, "INTERNAL_001", "읽기 실패")
             return ok(self.runs[m.group(1)])
         m = re.fullmatch(r"/v1/runs/([^/]+)/gate", path)
         if m:
@@ -465,6 +468,24 @@ def test_late_decision_response_does_not_touch_the_newly_shown_run(ui, late):
     assert '"run_id": "run-3"' in detail and '"status": "completed"' in detail
     assert ui.page.is_hidden("#gate")
     assert ui.error() == ""
+
+
+def test_decision_success_refreshes_the_still_shown_run_when_another_view_failed(ui):
+    ui.open_gate(0)
+    key = f"POST /v1/runs/{RUN}/decisions"
+    ui.fake.hold.add(key)
+    ui.page.click("#gate-approve")
+    ui.wait_until(lambda: key in ui.fake.parked, "결정 요청이 붙잡힘")
+
+    ui.fake.fail_get.add("run-2")
+    ui.view(1)  # run-2 조회가 실패해 화면은 run-1 그대로다
+    ui.wait_until(lambda: "GET /v1/runs/run-2" in ui.fake.log, "run-2 읽기 시도")
+    ui.fake.release(key)
+
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('\"running\"')"
+    )
+    assert ui.page.is_hidden("#gate")
 
 
 def test_slow_earlier_run_read_does_not_overwrite_the_later_one(ui):

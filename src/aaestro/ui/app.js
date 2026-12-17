@@ -790,7 +790,8 @@ async function submitGate(verdict) {
     syncGateButtons();
   }
   status(`결정 접수: ${runId} (${verdict})`);
-  if (!isCurrentRun(runId, sequence)) {
+  // 다른 run 조회가 실패해 화면이 그대로면 (순번만 바뀜) 이 run 이 아직 표시 중이므로 갱신한다
+  if (selectedRunId !== runId) {
     try { await loadRuns(); } catch (err) { report(err); }
     return;
   }
