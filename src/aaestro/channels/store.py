@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     is_direct        INTEGER NOT NULL,
     text             TEXT NOT NULL,
     reply_to         TEXT NOT NULL,
+    button           TEXT,
     status           TEXT NOT NULL,
     received_at      TEXT NOT NULL,
     UNIQUE (channel, delivery_key)
@@ -55,6 +56,18 @@ CREATE TABLE IF NOT EXISTS conversations (
 );
 """
 # shortcut: done 행을 지우지 않는다 — 메시지 수만큼 자란다, 보존 정책이 필요해지면 prune 추가
+
+
+def _add_missing_button_column(conn: sqlite3.Connection) -> None:
+    """button 컬럼이 없던 옛 파일에 더한다 — `CREATE TABLE IF NOT EXISTS` 는 그러지 않는다."""
+    if any(row["name"] == "button" for row in conn.execute("PRAGMA table_info(inbox)")):
+        return
+    try:
+        conn.execute("ALTER TABLE inbox ADD COLUMN button TEXT")
+    except sqlite3.OperationalError:
+        # 같은 옛 파일을 연 다른 프로세스가 먼저 더했으면 성공이다
+        if not any(r["name"] == "button" for r in conn.execute("PRAGMA table_info(inbox)")):
+            raise
 
 
 def _utc_now() -> datetime:
@@ -112,6 +125,7 @@ class ChannelStore:
                 )
                 conn.row_factory = sqlite3.Row
                 conn.executescript(_SCHEMA)
+                _add_missing_button_column(conn)
             except (sqlite3.Error, OSError) as err:
                 # 반쯤 초기화된 연결을 남기면 재시도가 스키마 없는 연결을 받는다
                 if conn is not None:
@@ -150,6 +164,7 @@ class ChannelStore:
             int(message.is_direct),
             message.text,
             message.reply_to,
+            message.button,
             PENDING,
             self.clock().isoformat(),
         )
@@ -159,8 +174,8 @@ class ChannelStore:
             lambda conn: (
                 conn.execute(
                     "INSERT INTO inbox (channel, delivery_key, platform, conversation_key, "
-                    "chat, user, is_direct, text, reply_to, status, received_at) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                    "chat, user, is_direct, text, reply_to, button, status, received_at) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
                     "ON CONFLICT(channel, delivery_key) DO NOTHING",
                     row,
                 ).rowcount
@@ -191,6 +206,7 @@ class ChannelStore:
                 is_direct=bool(row["is_direct"]),
                 text=row["text"],
                 reply_to=row["reply_to"],
+                button=row["button"],
             )
             for row in rows
         ]

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import sqlite3
 import stat
 from datetime import UTC, datetime
@@ -179,3 +180,40 @@ async def test_mark_done_drops_the_body_but_keeps_dedup(store, tmp_path):
         conn.close()
     assert text == ""
     assert await store.record("ops", message()) is False
+
+
+async def test_pending_button_press_round_trips_and_plain_message_stays_none(store):
+    press = dataclasses.replace(message("c1:2"), text="", button="approve")
+    await store.record("ops", message("c1:1"))
+    await store.record("ops", press)
+
+    plain, restored = await store.pending("ops")
+
+    assert plain.button is None
+    assert restored.button == "approve"
+
+
+async def test_open_old_file_without_button_column_adds_it(tmp_path):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "CREATE TABLE inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, "
+        "delivery_key TEXT NOT NULL, platform TEXT NOT NULL, conversation_key TEXT NOT NULL, "
+        "chat TEXT NOT NULL, user TEXT NOT NULL, is_direct INTEGER NOT NULL, text TEXT NOT NULL, "
+        "reply_to TEXT NOT NULL, status TEXT NOT NULL, received_at TEXT NOT NULL, "
+        "UNIQUE (channel, delivery_key))"
+    )
+    conn.execute(
+        "INSERT INTO inbox (channel, delivery_key, platform, conversation_key, chat, user, "
+        "is_direct, text, reply_to, status, received_at) "
+        "VALUES ('ops','k','fake','k','c1','u1',0,'old','1','pending','t')"
+    )
+    conn.commit()
+    conn.close()
+    store = ChannelStore(path)
+    try:
+        (old,) = await store.pending("ops")
+        assert (old.text, old.button) == ("old", None)
+        assert await store.record("ops", dataclasses.replace(message("c1:9"), button="x"))
+    finally:
+        await store.close()
