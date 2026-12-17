@@ -43,7 +43,7 @@ import structlog
 from aaestro.access.client import ACCESS_URL_ENV
 from aaestro.access.model import ACCESS_CREDENTIAL_ENV
 from aaestro.artifacts.delivery import DELIVERED_DIR_MODE, delivered_root
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, RetryPolicy
 from aaestro.core.manifest import MANIFEST_ENV, agent_name
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.decision import (
@@ -54,6 +54,7 @@ from aaestro.decision import (
 )
 from aaestro.protocols.a2a.allowlist import ALLOW_TOKEN_MODE_ENV, admit_token_mode
 from aaestro.protocols.mcp.transport import MCP_PROXY_URL_ENV
+from aaestro.resilience import retrying
 from aaestro.runtime.docker.engine import AGENT_LABEL, ContainerHandle
 from aaestro.runtime.images import image_tag
 from aaestro.runtime.launcher import LaunchedAgent, MemoryEndpoint
@@ -86,6 +87,14 @@ if TYPE_CHECKING:
     from aaestro.runtime.sidecars import ProxyAttachment
 
 log = structlog.get_logger(__name__)
+
+UNWIND_WRITE_RETRY = RetryPolicy(
+    max_attempts=3,
+    initial_delay_s=0.5,
+    max_delay_s=2.0,
+    retryable_categories=(ErrorCategory.STORAGE,),
+)
+"""되감기가 적는 FAILED · LOST 기록의 쓰기 재시도 — 일시 저장소 오류 (`STOR_003` retryable) 만."""
 
 DEFAULT_READY_TIMEOUT_S = 60.0
 DEFAULT_READY_POLL_S = 0.5
@@ -1221,32 +1230,53 @@ class DeploymentManager:
         # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
         self._revoke_identities(deployment_id)
         left = list(dict.fromkeys([*self._left_behind(deployment_id, attempted), *survivors]))
-        if left:
-            # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
-            # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
-            reason = f"agent containers not removed: {', '.join(left)} (deploy failed: {err})"
-            if not await self._mark_lost(record, reason, [], over=own):
-                await self._mark_lost_over_ended(record, reason)
-        else:
-            failed = DeploymentRecord(
-                **{
-                    **record.__dict__,
-                    "status": DeploymentStatus.FAILED,
-                    "error": str(err),
-                    "updated_at": _now(),
-                }
+
+        async def settle_record() -> None:
+            if left:
+                # 되감기가 지우지 못한 레플리카가 남았다 — FAILED 면 teardown 이 바로 반환해 다시
+                # 지울 길이 없다. 다시 해체할 수 있게 LOST 로 남긴다 (#623)
+                reason = f"agent containers not removed: {', '.join(left)} (deploy failed: {err})"
+                if not await self._mark_lost(record, reason, [], over=own):
+                    await self._mark_lost_over_ended(record, reason)
+            else:
+                failed = DeploymentRecord(
+                    **{
+                        **record.__dict__,
+                        "status": DeploymentStatus.FAILED,
+                        "error": str(err),
+                        "updated_at": _now(),
+                    }
+                )
+                written = await _settle(self._put_if_unchanged, own, failed)
+                if not written:
+                    bound.debug("deployment not marked failed; record changed meanwhile")
+                # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다.
+                # 남이 끝낸 배포도 이 기동이 그 뒤에 적은 이름이 남을 수 있다 — 끝났으면 지운다.
+                # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
+                try:
+                    if written or await self._ended(deployment_id):
+                        await _settle(self.store.drop_names, deployment_id)
+                except AaestroError as drop_err:
+                    bound.warning("container names not dropped", error_code=drop_err.code)
+
+        # 기록 쓰기가 일시 저장소 오류로 실패하면 짧게 다시 시도한다. 끝내 실패해도 호출자가
+        # 받을 것은 쓰기 오류가 아니라 원래의 배포 실패다 — 남은 READY 는 재부착이 LOST 로 닫고,
+        # STARTING 은 해체가 치울 때까지 선언을 붙잡는다 (#1023)
+        try:
+            await retrying(
+                UNWIND_WRITE_RETRY, settle_record, sleep=self.sleep, deployment_id=deployment_id
             )
-            written = await _settle(self._put_if_unchanged, own, failed)
-            if not written:
-                bound.debug("deployment not marked failed; record changed meanwhile")
-            # 끝난 배포의 이름은 다시 쓰이지 않는다 — LOST 는 다음 해체가 이름으로 지워 남긴다.
-            # 남이 끝낸 배포도 이 기동이 그 뒤에 적은 이름이 남을 수 있다 — 끝났으면 지운다.
-            # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
-            try:
-                if written or await self._ended(deployment_id):
-                    await _settle(self.store.drop_names, deployment_id)
-            except AaestroError as drop_err:
-                bound.warning("container names not dropped", error_code=drop_err.code)
+        except Exception as write_err:  # noqa: BLE001 — 저장소 구현의 어떤 오류도 원래 실패를 가리지 않는다
+            # 예외 문자열은 싣지 않는다 — 저장소 오류에 값이 섞일 수 있다
+            bound.error(
+                "deployment record not settled after rollback",
+                status=record.status,
+                **(
+                    {"error_code": write_err.code}
+                    if isinstance(write_err, AaestroError)
+                    else {"exception_type": type(write_err).__name__}
+                ),
+            )
         bound.error(
             "deployment failed and was rolled back", agents=len(launched), error_code=_code(err)
         )

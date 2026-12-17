@@ -1070,19 +1070,33 @@ async def test_agents_that_never_get_healthy_time_out_and_roll_back(workspace, d
 
 
 class RefusingStore(InMemoryDeploymentStore):
-    """지정한 상태의 쓰기를 저장소 오류로 거절한다 — ``commit`` 이면 쓴 뒤에 거절한다."""
+    """지정한 상태의 쓰기를 저장소 오류로 거절한다 — ``commit`` 이면 READY 는 쓴 뒤에 거절한다."""
 
-    def __init__(self, *refused: DeploymentStatus, commit: bool = False) -> None:
+    def __init__(
+        self,
+        *refused: DeploymentStatus,
+        commit: bool = False,
+        commit_failed: bool = False,
+        times: int | None = None,
+        raises: type[Exception] | None = None,
+    ) -> None:
         super().__init__()
-        self.refused, self.commit = set(refused), commit
+        self.refused, self.commit, self.times = set(refused), commit, times
+        self.commit_failed, self.raises = commit_failed, raises
         self.errors: list[AaestroError] = []
 
     def upsert(self, record: DeploymentRecord) -> None:
-        if record.status not in self.refused:
+        if record.status not in self.refused or self.times == 0:
             super().upsert(record)
             return
-        if self.commit:
+        if self.times is not None:
+            self.times -= 1
+        if (self.commit and record.status == DeploymentStatus.READY) or (
+            self.commit_failed and record.status == DeploymentStatus.FAILED
+        ):
             super().upsert(record)
+        if self.raises is not None:
+            raise self.raises("store down")
         error = AaestroError(
             ErrorCategory.STORAGE, ErrorCode.STOR_003, "store down", retryable=True
         )
@@ -1137,25 +1151,55 @@ async def test_a_failed_ready_write_rolls_back_like_a_failed_start(
     _assert_rolled_back(manager, docker)
 
 
-async def test_a_failed_ready_write_whose_rollback_write_also_fails_ends_like_a_failed_start(
+async def test_a_transient_failed_write_is_retried_and_the_record_ends_failed(
     workspace, docker, healthy, monkeypatch
 ):
-    """되감기의 FAILED 쓰기도 실패하면 기동 중 실패의 되감기와 같은 결말이다 — 컨테이너 · 포트 ·
-    신원은 정리되고, 기록은 STARTING 으로 남아 선언을 붙잡으며,
-    올라가는 것은 FAILED 쓰기의 오류다."""
-    ready_store = RefusingStore(DeploymentStatus.READY, DeploymentStatus.FAILED)
+    """되감기의 FAILED 쓰기가 일시 오류로 한 번 실패해도 다시 시도해 FAILED 로 끝난다 (#1023)."""
+
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    monkeypatch.setattr(ControlClient, "health", sick)
+    store = RefusingStore(DeploymentStatus.FAILED, times=1)
+    manager = _manager_on(workspace, docker, store)
+    manager.ready_timeout_s = 0.0
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("two")
+
+    assert len(store.errors) == 1
+    assert caught.value not in store.errors
+    assert store.list()[0].status == DeploymentStatus.FAILED
+    assert not manager.in_use("graph", "two")
+    _assert_rolled_back(manager, docker)
+
+
+async def test_a_failed_write_that_never_succeeds_raises_the_original_failure_and_logs_error(
+    workspace, docker, healthy, monkeypatch
+):
+    """FAILED 쓰기가 끝내 실패하면 호출자가 받는 것은 원래 배포 실패다 — 쓰기 오류가 아니다 (#1023).
+    컨테이너 · 포트 · 신원은 정리되고 ERROR 가 남으며, 남은 READY 는 재부착이 LOST 로 닫는다."""
+    ready_store = RefusingStore(DeploymentStatus.READY, DeploymentStatus.FAILED, commit=True)
     on_ready = _manager_on(workspace, docker, ready_store)
 
-    with pytest.raises(AaestroError) as from_ready:
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError) as from_ready:
         await on_ready.deploy("two")
 
-    _, failed_write = ready_store.errors
-    assert from_ready.value is failed_write
-    assert ready_store.list()[0].status == DeploymentStatus.STARTING
-    assert on_ready.in_use("graph", "two")
+    ready_write, *failed_writes = ready_store.errors
+    assert from_ready.value is ready_write
+    assert len(failed_writes) == 3, "재시도 횟수"
+    assert [e for e in logs if e["event"] == "deployment record not settled after rollback"] != []
+    (stuck,) = ready_store.list()
+    assert stuck.status == DeploymentStatus.READY
     _assert_rolled_back(on_ready, docker)
 
-    # 비교 기준 — 기동 중 실패 (health 시간 초과) 의 되감기에서 FAILED 쓰기가 실패한 결말
+    second = _manager_on(workspace, docker, ready_store)
+    ready_store.refused = set()
+    touched = await second.reattach()
+    assert [r.status for r in touched] == [DeploymentStatus.LOST]
+    assert ready_store.list()[0].status == DeploymentStatus.LOST
+
+    # 기동 중 실패의 되감기에서 FAILED 쓰기가 끝내 실패하면 원래 실패 (health 시간 초과) 가 올라온다
     async def sick(self: ControlClient) -> HealthStatus:
         return HealthStatus(status=HealthState.UNHEALTHY)
 
@@ -1167,11 +1211,74 @@ async def test_a_failed_ready_write_whose_rollback_write_also_fails_ends_like_a_
     with pytest.raises(AaestroError) as from_start:
         await on_start.deploy("two")
 
-    (failed_write,) = start_store.errors
-    assert from_start.value is failed_write
+    assert from_start.value not in start_store.errors
+    assert from_start.value.code == ErrorCode.RT_002
     assert start_store.list()[0].status == DeploymentStatus.STARTING
     assert on_start.in_use("graph", "two")
     _assert_rolled_back(on_start, docker)
+
+
+async def test_a_store_raising_a_non_aaestro_error_still_ends_in_the_original_failure(
+    workspace, docker, healthy, monkeypatch
+):
+    """`AaestroError` 가 아닌 저장소 예외에도 호출자는 원래 기동 실패를 받는다 (#1023)."""
+
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    monkeypatch.setattr(ControlClient, "health", sick)
+    store = RefusingStore(DeploymentStatus.FAILED, raises=OSError)
+    manager = _manager_on(workspace, docker, store)
+    manager.ready_timeout_s = 0.0
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError) as caught:
+        await manager.deploy("two")
+
+    assert caught.value.code == ErrorCode.RT_002
+    [unsettled] = [e for e in logs if e["event"] == "deployment record not settled after rollback"]
+    assert unsettled["exception_type"] == "OSError"
+    assert "store down" not in str(logs)
+    _assert_rolled_back(manager, docker)
+
+
+async def test_a_transient_lost_write_is_retried_and_keeps_the_name_rows(workspace, healthy):
+    """남은 레플리카의 `lost` 쓰기도 일시 오류면 다시 시도하고 이름 표 행은 남는다 (#1023)."""
+    wired_workspace(workspace)
+    docker = TrackingDocker(start_error=RuntimeError("daemon hiccup"), remove_failures=1)
+    store = RefusingStore(DeploymentStatus.LOST, times=1)
+    manager = wired_manager(workspace, docker, store)
+
+    with pytest.raises(AaestroError):
+        await manager.deploy("wired")
+
+    assert len(store.errors) == 1
+    [record] = store.list()
+    assert record.status == DeploymentStatus.LOST
+    assert store.names_of(record.deployment_id), "남은 컨테이너의 이름 표 행을 지웠다"
+
+
+async def test_a_failed_write_committed_before_the_error_is_not_clobbered_by_the_retry(
+    workspace, docker, healthy, monkeypatch
+):
+    """`failed` 가 쓰인 뒤 오류로 보고돼도 재시도가 기록을 덮지 않고 이름 표는 정리된다 (#1023)."""
+
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    monkeypatch.setattr(ControlClient, "health", sick)
+    store = RefusingStore(DeploymentStatus.FAILED, commit_failed=True, times=1)
+    manager = _manager_on(workspace, docker, store)
+    manager.ready_timeout_s = 0.0
+
+    with pytest.raises(AaestroError) as caught:
+        await manager.deploy("two")
+
+    assert caught.value.code == ErrorCode.RT_002
+    assert len(store.errors) == 1
+    [record] = store.list()
+    assert record.status == DeploymentStatus.FAILED
+    assert store.names_of(record.deployment_id) == []
+    _assert_rolled_back(manager, docker)
 
 
 # --- 해체 / in_use ---------------------------------------------------------------
