@@ -1049,6 +1049,31 @@ async def test_a_search_failure_without_any_space_leaves_one_audit_line(failure,
         store.close()
 
 
+async def test_a_successful_search_without_any_space_leaves_one_audit_line():
+    """#1048 — 성공한 빈 검색도 `undeclared` · `ok` 한 줄이고 메트릭은 세지 않는다."""
+    store, service, metrics, secret, client, _recall = await _spaceless_stack()
+    try:
+        response = await client.post(
+            f"{BASE_URL}/v1/search",
+            headers={"authorization": f"Bearer {secret}"},
+            json={"query": "q"},
+        )
+
+        assert response.status_code == 200
+        assert [(r["op"], r["status"], r["memory_space"]) for r in service.audit_log] == [
+            ("search", "ok", "undeclared")
+        ]
+        assert not [
+            s
+            for m in metrics.registry.collect()
+            for s in m.samples
+            if s.name == "aaestro_memory_operations_total"
+        ]
+    finally:
+        await client.aclose()
+        store.close()
+
+
 async def test_a_search_failure_with_aliases_keeps_one_line_per_alias_only(served):
     """별칭이 있는 실패는 이전과 같다 — `undeclared` 줄이 더해지지 않는다."""
     access, service, *_ = served

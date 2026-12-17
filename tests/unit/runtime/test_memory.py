@@ -524,3 +524,37 @@ async def test_a_search_refused_before_the_index_is_audited_like_http(declared, 
         assert metrics.registry.get_sample_value("aaestro_memory_operations_total", labels) == 1.0
     finally:
         store.close()
+
+
+@pytest.mark.parametrize("op", ["search", "recall"])
+async def test_a_successful_spaceless_search_or_recall_leaves_one_audit_line(op):
+    """#1048 — space 없는 토큰의 성공한 검색 · 회상도 `undeclared` · `ok` 한 줄, 메트릭 없음."""
+    from prometheus_client import CollectorRegistry
+
+    from aaestro.modules.memoryset import RecallSpec
+    from aaestro.observability.metrics import Metrics
+
+    metrics = Metrics(registry=CollectorRegistry())
+    store = SqliteMemoryStore()
+    try:
+        service = MemoryService(store=store, metrics=metrics)
+        recall = Recall(indexes=IndexRegistry().indexes, store=store, metrics=metrics)
+        bare = ServiceMemoryAccess(service=service, recall=recall, token=issue_token(manifest()))
+
+        if op == "search":
+            assert await bare.search("q") == []
+        else:
+            assert await bare.recall_for_task("q", policy=RecallSpec(auto=True)) == ""
+
+        assert len(service.audit_log) == 1
+        record = service.audit_log[0]
+        assert (record["op"], record["status"], record["memory_space"]) == (op, "ok", "undeclared")
+        assert record["agent"] and record["decision_source"]
+        assert not [
+            s
+            for m in metrics.registry.collect()
+            for s in m.samples
+            if s.name == "aaestro_memory_operations_total"
+        ]
+    finally:
+        store.close()

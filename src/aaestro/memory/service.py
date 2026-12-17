@@ -317,12 +317,21 @@ class MemoryService:
         연산 카운터는 인덱스에 닿은 검색이면 ``Recall`` 이 센다. 거부는 인덱스에 닿지 않으므로
         여기서 센다 — 아니면 검색으로 경계를 두드리는 시도가 메트릭에서 빠진다.
 
-        본 별칭이 하나도 없는 실패 (space 가 없는 토큰) 도 한 줄이다 — 반복문이 비면 감사에서
-        사라진다 (#1043). 별칭이 없으므로 ``memory_space`` 와 메트릭 라벨은 고정값 ``undeclared`` 다
-        (``Recall`` 은 본 space 가 없으면 아무것도 세지 않아 여기서 센다).
+        본 별칭이 하나도 없는 호출 (space 가 없는 토큰) 은 성공이든 실패든 한 줄이다 — 반복문이
+        비면 감사에서 사라진다 (#1043 · #1048). 별칭이 없으므로 ``memory_space`` 는 고정값
+        ``undeclared`` 다. ``Recall`` 은 본 space 가 없으면 아무것도 세지 않아 실패만 여기서 세고,
+        성공은 감사 줄만 남기고 메트릭을 세지 않는다.
         """
-        if not aliases and status == "failed":
-            self._record(token, "", op=op, status=status, audit_space=UNDECLARED_SPACE_LABEL)
+        if not aliases:
+            # 성공한 빈 검색은 Recall 이 세지 않는다 — 메트릭은 올리지 않는다 (#1048)
+            self._record(
+                token,
+                "",
+                op=op,
+                status=status,
+                count_metric=status != "ok",
+                audit_space=UNDECLARED_SPACE_LABEL,
+            )
             return
         for alias in aliases:
             self._record(token, alias, op=op, status=status, count_metric=status == "denied")
