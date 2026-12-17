@@ -55,6 +55,15 @@ class Fake:
         self.decisions: list[dict] = []
         self.reply = None  # (status, error 본문) — 지정하면 다음 결정에 이 오류로 답한다
         self.after_reply = None  # 오류 응답 직후 실행할 훅 (가짜 상태 변경)
+        self.gate_missing = False  # 참이면 게이트 조회가 404 (run 은 대기 상태 그대로)
+        self.hold: set[str] = set()  # "METHOD path" — 응답을 붙잡아 둘 요청
+        self.parked: dict[str, list] = {}  # 붙잡힌 요청의 나중 응답
+
+    def release(self, key):
+        """붙잡아 둔 요청에 지금 응답한다 (그 시점의 가짜 상태로)"""
+        self.hold.discard(key)
+        for answer in self.parked.pop(key, []):
+            answer()
 
     @staticmethod
     def make_run(run_id, status):
@@ -77,9 +86,17 @@ class Fake:
 
     def handle(self, route):
         req = route.request
+        key = f"{req.method} {req.url.split(ORIGIN, 1)[1].split('?', 1)[0]}"
+        self.log.append(key)
+        if key in self.hold:
+            self.parked.setdefault(key, []).append(lambda: self.answer(route))
+            return
+        self.answer(route)
+
+    def answer(self, route):
+        req = route.request
         path = req.url.split(ORIGIN, 1)[1].split("?", 1)[0]
         method = req.method
-        self.log.append(f"{method} {path}")
 
         def ok(payload, status=200):
             route.fulfill(status=status, body=json.dumps(payload), content_type="application/json")
@@ -103,7 +120,7 @@ class Fake:
         m = re.fullmatch(r"/v1/runs/([^/]+)/gate", path)
         if m:
             run = self.runs[m.group(1)]
-            if run["status"] != "waiting_human":
+            if run["status"] != "waiting_human" or self.gate_missing:
                 return err(404, "NF_001", "gate not found")
             return ok(self.gate)
         m = re.fullmatch(r"/v1/runs/([^/]+)/decisions", path)
@@ -175,6 +192,16 @@ class Ui:
 
     def posts(self):
         return [line for line in self.fake.log if line.startswith("POST")]
+
+    def wait_until(self, condition, what):
+        for _ in range(200):
+            if condition():
+                return
+            self.page.wait_for_timeout(25)
+        raise AssertionError(f"조건이 되지 않았다: {what}")
+
+    def view(self, row):
+        self.page.locator("#runs tbody tr").nth(row).get_by_role("button", name="보기").click()
 
     def decide(self, button):
         """결정 버튼을 누르고 가짜가 요청을 받을 때까지 기다린다"""
@@ -386,3 +413,89 @@ def test_opening_a_non_waiting_run_hides_the_gate_panel(ui):
     assert ui.error() == ""
     assert f"GET /v1/runs/{RUN}/gate" in ui.fake.log
     assert "GET /v1/runs/run-3/gate" not in ui.fake.log
+
+
+def test_gate_change_clears_patch_and_reason_but_keeps_by_and_same_gate_keeps_all(ui):
+    ui.open_gate()
+    ui.page.fill("#gate-by", "alice")
+    ui.page.fill("#gate-reason", "메모")
+    ui.page.fill("#gate-patch", '{"a": 1}')
+
+    # 같은 게이트 (409 뒤 여전히 g1) 를 다시 읽으면 입력이 남는다
+    ui.fake.reply = (409, ("GRAPH_006", "동시 결정에서 졌습니다"))
+    ui.decide("approve")
+    ui.page.wait_for_function(
+        "() => document.querySelector('#gate-error').textContent.includes('GRAPH_006')"
+    )
+    ui.page.wait_for_function("() => !document.querySelector('#gate').hidden")
+    assert ui.page.input_value("#gate-reason") == "메모"
+    assert ui.page.input_value("#gate-patch") == '{"a": 1}'
+
+    # 다른 게이트 (g2) 가 표시되면 사유 · patch 는 비고 결정자는 남는다
+    ui.fake.gate = {**ui.fake.gate, "gate_id": "g2", "node_id": "publisher-b"}
+    ui.view(0)
+    ui.page.wait_for_function(
+        "() => document.querySelector('#gate-summary').textContent.includes('publisher-b')"
+    )
+    assert ui.page.input_value("#gate-reason") == ""
+    assert ui.page.input_value("#gate-patch") == ""
+    assert ui.page.input_value("#gate-by") == "alice"
+
+
+@pytest.mark.parametrize("late", ["success", "conflict"])
+def test_late_decision_response_does_not_touch_the_newly_shown_run(ui, late):
+    ui.open_gate(0)
+    key = f"POST /v1/runs/{RUN}/decisions"
+    ui.fake.hold.add(key)
+    if late == "conflict":
+        ui.fake.reply = (409, ("GRAPH_006", "늦은 충돌"))
+    ui.page.click("#gate-approve")
+    ui.wait_until(lambda: key in ui.fake.parked, "결정 요청이 붙잡힘")
+
+    ui.view(2)  # 완료 run 을 본다 — 패널이 숨는다
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('run-3')"
+    )
+    ui.gate_hidden()
+    ui.fake.release(key)
+    # 늦은 응답이 처리되도록 왕복을 한 번 더 한다 (로그가 아니라 화면 상태로 확인)
+    ui.page.evaluate("() => new Promise((r) => setTimeout(r, 200))")
+
+    detail = ui.page.text_content("#run-detail")
+    assert '"run_id": "run-3"' in detail and '"status": "completed"' in detail
+    assert ui.page.is_hidden("#gate")
+    assert ui.error() == ""
+
+
+def test_slow_earlier_run_read_does_not_overwrite_the_later_one(ui):
+    key = f"GET /v1/runs/{RUN}"
+    ui.fake.hold.add(key)
+    ui.view(0)  # run-1 읽기가 붙잡힌다
+    ui.wait_until(lambda: key in ui.fake.parked, "run-1 읽기가 붙잡힘")
+    ui.view(1)  # run-2 는 바로 답한다
+    ui.page.wait_for_function(
+        "() => document.querySelector('#run-detail').textContent.includes('run-2')"
+    )
+
+    ui.fake.release(key)  # run-1 의 늦은 응답
+    ui.page.evaluate("() => new Promise((r) => setTimeout(r, 200))")
+
+    assert '"run_id": "run-2"' in ui.page.text_content("#run-detail")
+    assert ui.page.is_hidden("#gate")
+
+
+def test_gate_404_on_waiting_run_hides_panel_rereads_run_once_and_stops(ui):
+    ui.fake.gate_missing = True
+    run_get = f"GET /v1/runs/{RUN}"
+
+    ui.view(0)
+    ui.page.wait_for_function(
+        "() => document.querySelector('#status').textContent.includes('게이트가 더는 열려')"
+    )
+    ui.wait_until(lambda: ui.fake.log.count(f"{run_get}/gate") >= 2, "재조회 뒤 게이트 재확인")
+    ui.page.evaluate("() => new Promise((r) => setTimeout(r, 300))")  # 더 도는지 지켜본다
+
+    assert ui.page.is_hidden("#gate")
+    # 보기 읽기 1 + 재조회 1 = 2, 게이트 조회도 2 에서 멈춘다 (계속 404 여도 반복 없음)
+    assert ui.fake.log.count(run_get) == 2
+    assert ui.fake.log.count(f"{run_get}/gate") == 2
