@@ -215,7 +215,7 @@
      > 움직이지 않고, approve · edit 는 그 iteration 을 마친 뒤 다음 iteration 으로, reject 는 `stopped` 다 (04 Node Approval 7).
      > `approval_timeout_s` 의 만료도 구현됐다 (#1004) — control plane 의 주기 태스크가 마감이 지난 게이트를 `timeout`
      > (`decided_by: system:timeout`) 으로 닫고 run 은 `stopped` 다 (조건부 갱신이라 사람의 결정과 겹쳐도 하나만 이긴다,
-     > 04 Node Approval 6). 남은 것: UI (#1005)
+     > 04 Node Approval 6). Web UI 의 승인 · 수정 · 반려도 구현됐다 (#1005 — Run 탭의 승인 게이트 패널)
    - 누적하는 리스트 state 는 그래프의 `state.compaction` 선언으로 **iteration 사이에서만**
      압축한다 — 끝난 iteration 의 state 를 압축한 것이 다음 iteration 의 입력이고, 끝난
      iteration 의 checkpoint 는 고치지 않는다
