@@ -647,16 +647,46 @@ class RunSubmitter:
 
     @contextlib.asynccontextmanager
     async def _lease_held(self, handle: RunHandle) -> AsyncIterator[None]:
-        """구동을 띄우기 전의 준비 동안 임대를 미룬다 — 잃으면 ``handle.lease_lost`` 가 선다."""
+        """구동을 띄우기 전의 준비 동안 임대를 미룬다 — 잃으면 준비를 취소하고 ``GRAPH_006`` 이다.
+
+        `leased` 와 같은 방식이다 (#1065): 임대를 잃으면 준비 태스크를 취소해 다음 쓰기 (checkpoint
+        복사 등) 전에 멈추고, 그 취소만 ``run_refused`` 로 바꾼다. 바깥 취소가 겹치면 그대로 올린다.
+        """
         store = self.manager.store
         if store is None:
             yield
             return
-        holder = asyncio.create_task(hold_lease(store, self.manager.lease, handle, lambda: None))
+        task = asyncio.current_task()
+        assert task is not None  # noqa: S101 — async context manager 는 태스크 안에서만 돈다
+        # 호출자가 앞선 취소를 거두지 않고 들어올 수 있다 — 임대 취소는 진입 계수 + 1 로 가른다
+        entered = task.cancelling()
+        stopped_by_lease = False
+
+        def stop() -> None:
+            nonlocal stopped_by_lease
+            stopped_by_lease = True
+            task.cancel()
+
+        holder = asyncio.create_task(hold_lease(store, self.manager.lease, handle, stop))
+        failure: BaseException | None = None
         try:
-            yield
-        finally:
-            await stop_holder(holder, handle)
+            try:
+                yield
+            except BaseException as err:
+                failure = err
+                raise
+            finally:
+                # 본문이 끝난 뒤 건 임대 취소도 여기서 CancelledError 로 나온다
+                await stop_holder(holder, handle)
+        except BaseException:
+            # 임대 취소가 아니거나 바깥 취소가 겹쳤으면 그대로 — 준비가 임대 취소를 다른 예외로 바꿔
+            # 올렸어도 걸린 취소는 stop_holder 가 CancelledError 로 꺼낸다
+            if not stopped_by_lease or task.cancelling() != entered + 1:
+                raise
+            task.uncancel()
+            # 준비가 낸 오류는 원인으로 남긴다 — 왜 멈췄는지 보이게
+            cause = failure if isinstance(failure, Exception) else None
+            raise run_refused(handle.run_id, handle.graph) from cause
 
     def _let_go(self, topology: GraphTopology, run_id: str, lease_until: float) -> None:
         """가져온 임대를 놓는다 — 놓지 못해도 실패의 원인을 가리지 않는다 (만료로 풀린다)."""

@@ -857,12 +857,19 @@ async def test_service_task_ending_after_a_same_id_restart_leaves_the_new_run_al
 
 
 class FailingFirstRead(HeldReads):
-    """첫 읽기만 저장소 오류로 끝난다 — 임대를 잃은 앞선 시도 A 의 읽기."""
+    """첫 읽기만 저장소 오류로 끝난다 — 임대를 잃은 앞선 시도 A 의 읽기.
+
+    임대를 잃으면 준비가 취소되므로 (#1065) A 의 읽기는 그 취소를 저장소 오류로 바꿔 올린다
+    (드라이버가 취소를 자기 오류로 바꾸는 경우)."""
 
     async def aget_tuple(self, config: Any) -> Any:
         gate = asyncio.Event()
         self.gates.append(gate)
-        await gate.wait()
+        try:
+            await gate.wait()
+        except asyncio.CancelledError:
+            if gate is not self.gates[0]:
+                raise
         if gate is self.gates[0]:
             raise AaestroError(
                 category=ErrorCategory.STORAGE, code=ErrorCode.STOR_002, message="read failed"
