@@ -8,6 +8,7 @@ import contextlib
 import json
 
 import pytest
+import structlog.testing
 
 from aaestro.access.client import DecisionSource, Verdict
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS
@@ -23,6 +24,7 @@ class Registry:
         self.allowed: set[str] = {"api.search.example.com"}
         self.identities = {"cred-researcher": "researcher"}
         self.down = False
+        self.asking: set[str] = set()  # 운영자가 ask 로 지정한 허용 대상 (#1071)
         self.asked: list[tuple[str, str]] = []
         self.kinds: list[str] = []
 
@@ -34,6 +36,8 @@ class Registry:
         agent = self.identities.get(credential)
         if agent is None:
             return Verdict(None, False, "unknown-identity", DecisionSource.FRESH)
+        if target in self.asking:
+            return Verdict(agent, False, "operator", DecisionSource.FRESH, asked=True)
         return Verdict(agent, target in self.allowed, "declaration", DecisionSource.FRESH)
 
 
@@ -131,6 +135,25 @@ async def test_a_denied_destination_is_refused_with_acc_001():
     assert opened == [], "거부했는데 목적지에 연결했다"
 
 
+async def test_an_asked_destination_is_refused_like_a_denial_and_logged_as_ask():
+    """승인 대기가 생기기 전까지 ask 는 거부다 (#1071) — 로그만 ask 로 가른다."""
+    registry = Registry()
+    registry.asking.add("api.search.example.com")
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            with structlog.testing.capture_logs() as logs:
+                status, head, _, writer = await connect(
+                    port, "api.search.example.com:443", basic("researcher", "cred-researcher")
+                )
+            writer.close()
+
+    assert status == 403 and json.loads(head.split("\r\n\r\n", 1)[1])["error"]["code"] == "ACC_001"
+    assert opened == [], "ask 인 목적지에 연결했다"
+    [denied] = [entry for entry in logs if entry["event"] == "egress denied"]
+    assert denied["decision"] == "ask"
+
+
 async def test_record_mode_lets_a_denied_destination_through():
     registry = Registry()
     async with echo_upstream() as upstream:
@@ -143,6 +166,24 @@ async def test_record_mode_lets_a_denied_destination_through():
 
     assert status == 200 and opened == [(PUBLIC, 8443)]
     assert registry.asked[-1][1] == "evil.example.com:8443"
+
+
+async def test_record_mode_lets_an_asked_destination_through_and_logs_ask():
+    """기록 모드는 거부도 통과시킨다 — ask 도 거부와 같이 기록만 한다 (#1071)."""
+    registry = Registry()
+    registry.asking.add("api.search.example.com")
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream, mode=EgressMode.RECORD)
+        async with running(proxy) as port:
+            with structlog.testing.capture_logs() as logs:
+                status, _, _, writer = await connect(
+                    port, "api.search.example.com:443", basic("researcher", "cred-researcher")
+                )
+            writer.close()
+
+    assert status == 200 and opened == [(PUBLIC, 443)]
+    [recorded] = [entry for entry in logs if entry["event"] == "egress denied but recorded only"]
+    assert recorded["decision"] == "ask"
 
 
 @pytest.mark.parametrize("mode", list(EgressMode))

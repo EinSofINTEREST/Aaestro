@@ -58,6 +58,26 @@ tool, a connection to another agent.
   [AccessGrantRefusalsSpike](incident-response.md#accessgrantrefusalsspike) for the requests that
   led there.
 
+## Asking Before a Call
+
+A remote MCP tool or an outside host the agent may use, but that a person should approve call by
+call (#1071). Mark it **ask** — same body and credential as a revocation:
+
+```bash
+curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type: application/json' \
+  -d '{"agent": "researcher", "kind": "mcp_tool", "target": "mail/send", "reason": "review outgoing mail"}' \
+  http://127.0.0.1:8700/v1/access/asks
+```
+
+- Only `mcp_tool` and `egress` can be asked; any other kind is `400` (`VAL_002`).
+- The next decision for that target is `ask`. A revocation still wins, and a target the agent is
+  not allowed stays `deny` — an ask only narrows.
+- **Calls are not held for approval yet** (#1072 · #1073). Until then the egress proxy refuses an
+  `ask` exactly like a denial (`403`, `ACC_001`); its log line says `decision: ask`, and
+  `aaestro_access_decisions_total{decision="ask"}` counts it. In record mode it is recorded and
+  passed, like a denial.
+- Lift it like a revocation: `DELETE /v1/access/rules/{rule_id}`. The next decision is `allow`.
+
 ## When the Registry Is Unreachable
 
 Alert: [AccessRegistryUnreachable](incident-response.md#accessregistryunreachable).

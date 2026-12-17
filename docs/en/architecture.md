@@ -109,8 +109,10 @@ controlled container, on every request**:
 | a caller's A2A calls | the callee's A2A server | `a2a` on the callee |
 
 - **Declarations are the baseline.** Manifests, groups and deployed graphs give the default
-  permissions. Operators narrow them at any time (revoke, `rw`→`ro`); a dedicated permission agent
-  widens them, only within the expansion ceiling the registry enforces.
+  permissions. Operators narrow them at any time (revoke, `rw`→`ro`, or mark a remote MCP tool or
+  outside host `ask` — a decision that needs a person, refused like a denial (recorded only in record-only mode) until calls can be held,
+  #1071); a dedicated permission agent widens them, only within the expansion ceiling the registry
+  enforces.
 - **Next request, no restart.** Enforcement points cache decisions briefly and drop them when the
   registry's version moves.
 - **An agent's A2A server only takes new tasks.** Reading, listing, subscribing to or cancelling a

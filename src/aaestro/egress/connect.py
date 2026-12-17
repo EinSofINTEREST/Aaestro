@@ -167,7 +167,7 @@ class ConnectProxy:
             "agent": verdict.agent or "",
             "resource": ResourceKind.EGRESS.value,
             "target": target,
-            "decision": "allow" if verdict.allowed else "deny",
+            "decision": verdict.decision,
             "decision_source": verdict.source.value,
             "decided_by": verdict.decided_by,
         }

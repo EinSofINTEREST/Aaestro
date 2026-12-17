@@ -26,8 +26,14 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 import structlog
 
-from aaestro.access.baselines import A2ABaseline, MemoryBaseline, legacy_egress_target
+from aaestro.access.baselines import (
+    A2ABaseline,
+    MemoryBaseline,
+    declared_egress_target,
+    legacy_egress_target,
+)
 from aaestro.access.model import (
+    ASKABLE_KINDS,
     DECLARATION,
     OPERATOR,
     Decision,
@@ -291,7 +297,7 @@ class AccessRegistry:
         *,
         identity: Identity | None = None,
     ) -> Decision:
-        """Decide one request — revocation, then declaration, then grant.
+        """Decide one request — revocation, then declaration or grant, then ask.
 
         ``identity`` 가 있으면 그래프 쪽 선언 (A2A ``connections``, run space) 이 그 신원의 배포
         그래프를 본다 — 같은 이름이 다른 그래프로 배포된 신원의 연결 · run 을 빌려 쓰지 않는다.
@@ -329,11 +335,17 @@ class AccessRegistry:
             return answer(Outcome.DENY, denial.decided_by)
         baseline = self.baselines.get(kind)
         if baseline is not None and baseline.allows(agent, target, mode, identity):
-            return answer(Outcome.ALLOW, DECLARATION)
-        grant = next((r for r in active if r.effect is Effect.ALLOW), None)
-        if grant is not None:
-            return answer(Outcome.ALLOW, grant.decided_by)
-        return answer(Outcome.DENY, DEFAULT_OUTCOME_SOURCE)
+            allowed_by = DECLARATION
+        else:
+            grant = next((r for r in active if r.effect is Effect.ALLOW), None)
+            if grant is None:
+                return answer(Outcome.DENY, DEFAULT_OUTCOME_SOURCE)
+            allowed_by = grant.decided_by
+        # 물어보기는 허용된 것만 좁힌다 — 허용이 없는 대상은 위에서 이미 거부다 (#1071)
+        ask = next((r for r in active if r.effect is Effect.ASK), None)
+        if ask is not None:
+            return answer(Outcome.ASK, ask.decided_by)
+        return answer(Outcome.ALLOW, allowed_by)
 
     def run_participation(self, credential: str, run_id: str) -> RunView:
         """Whether this identity is a node of a run, and that run's run-scope spaces (#609).
@@ -569,7 +581,7 @@ class AccessRegistry:
             rule_id=f"rule-{uuid.uuid4().hex[:16]}",
             agent=agent,
             kind=kind,
-            target=target,
+            target=_rule_target(kind, target),
             mode=mode,
             effect=Effect.DENY,
             decided_by=OPERATOR,
@@ -578,6 +590,45 @@ class AccessRegistry:
             expires_at=None if expires_in_s is None else now + expires_in_s,
         )
         return self._record(rule, op="revoke")
+
+    def ask(
+        self,
+        agent: str,
+        kind: ResourceKind,
+        target: str,
+        *,
+        reason: str,
+        expires_in_s: float | None = None,
+    ) -> Rule:
+        """Require a human approval for an allowed target (operator only, #1071).
+
+        회수의 형제다 — 같은 기록 · 같은 해제 (``lift``) · 같은 변경 알림. 허용되지 않은 대상에는
+        효과가 없다 (판정은 여전히 거부).
+
+        Raises:
+            AaestroError: VALIDATION/``VAL_002`` if the kind cannot be asked.
+        """
+        if kind not in ASKABLE_KINDS:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="ask applies to mcp_tool and egress only",
+                details={"resource": kind.value},
+            )
+        self.catalog.agent(agent)
+        now = self.clock()
+        rule = Rule(
+            rule_id=f"rule-{uuid.uuid4().hex[:16]}",
+            agent=agent,
+            kind=kind,
+            target=_rule_target(kind, target),
+            effect=Effect.ASK,
+            decided_by=OPERATOR,
+            reason=reason,
+            created_at=now,
+            expires_at=None if expires_in_s is None else now + expires_in_s,
+        )
+        return self._record(rule, op="ask")
 
     def lift(self, rule_id: str) -> Rule:
         """End a rule early — restores a revocation, or cuts a grant short (operator only).
@@ -656,6 +707,7 @@ class AccessRegistry:
         """
         steward = self.identify(steward_credential)
         _check_mode(kind, mode, memory_needs_mode=True)
+        target = _rule_target(kind, target)
         try:
             self._check_grant(steward, agent, kind, target, mode, ttl_s)
         except AaestroError as err:
@@ -902,6 +954,16 @@ def _legacy_revocation(rule: Rule, kind: ResourceKind, target: str) -> bool:
         and rule.effect is Effect.DENY
         and rule.covers(ResourceKind.EGRESS, host, None)
     )
+
+
+def _rule_target(kind: ResourceKind, target: str) -> str:
+    """규칙의 egress 대상을 판정과 같은 이름으로 — ``host:443`` 이 ``host`` 에 걸리게 (#1071)."""
+    if kind is not ResourceKind.EGRESS:
+        return target
+    try:
+        return declared_egress_target(target)
+    except ValueError:
+        return target  # 포트가 수가 아닌 대상은 어떤 판정과도 맞지 않는다 — 그대로 둔다
 
 
 def _ceiling_covers(

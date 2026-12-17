@@ -415,7 +415,7 @@ def _refusal(verdict: Any, upstream: Upstream, mode: EgressMode) -> Response | N
         "agent": verdict.agent or "",
         "resource": upstream.resource.value,
         "target": upstream.target,
-        "decision": "allow" if verdict.allowed else "deny",
+        "decision": verdict.decision,
         "decision_source": verdict.source.value,
         "decided_by": verdict.decided_by,
     }
