@@ -348,7 +348,7 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
 5. 판정 캐시·변경 알림·레지스트리 장애 시 동작은 01 Access Control 을 따른다 — 캐시에 없는
    판정은 `MEM_001` 로 거부, 이미 허용된 캐시는 유지
 6. 모든 접근 감사 로그: `agent`, `group`, `memory_space`, `op`, `status`, `decision_source` —
-   거부 (`denied`) 와 실패 (`failed` — 저장소 장애, 검증 거절) 도 한 줄씩 남는다 (검색 · 회상 포함). 검색 · 회상이 본 별칭이 하나도 없이 실패하면 (space 가 없는 토큰) `memory_space` 를 고정값 `undeclared` 로 한 줄 남기고 메트릭도 `undeclared` · `failed` 로 한 번 센다 (#1043). 성공한 검색 · 회상도 본 space 가 없으면 `undeclared` · `ok` 한 줄을 남기지만 메트릭은 세지 않는다 (#1048). 인덱스에 닿기 전의 검증 거절 (HTTP 본문 · in-process 의 알 수 없는 인자 · 잘못된 `filters`) 은 예외다 — 감사 줄의 `memory_space` 가 빈 문자열이고 메트릭만 `undeclared` 다 (통일은 #1047). `decision_source` 는
+   거부 (`denied`) 와 실패 (`failed` — 저장소 장애, 검증 거절) 도 한 줄씩 남는다 (검색 · 회상 포함). 검색 · 회상이 본 별칭이 하나도 없이 실패하면 (space 가 없는 토큰) `memory_space` 를 고정값 `undeclared` 로 한 줄 남기고 메트릭도 `undeclared` · `failed` 로 한 번 센다 (#1043). 성공한 검색 · 회상도 본 space 가 없으면 `undeclared` · `ok` 한 줄을 남기지만 메트릭은 세지 않는다 (#1048). 인덱스에 닿기 전의 검증 거절 (HTTP 본문 · in-process 의 알 수 없는 인자 · 잘못된 `filters`) 은 예외다 — 별칭을 모르므로 감사 줄의 `memory_space` 도 `undeclared` 다 (#1047). 형태가 틀린 `spaces` (문자열 목록이 아닌 값) 도 같은 거절 (`VAL_002`, 값은 싣지 않는다) 이다 (#1051). `decision_source` 는
    그 접근을 허용 · 거부한 레지스트리 판정의 출처이고, space 판정을 묻지 않은 거부 (미선언 별칭) 는
    신원 확인의 출처다. 레지스트리가 없는 토큰 모드는 `token`
 7. **신원 확인이 본문 파싱보다 먼저다**: 토큰이 없거나 통하지 않으면 본문이 어떻든 같은 `MEM_001` (401) 이다 —
@@ -513,7 +513,7 @@ space (`run:<run_id>:<alias>`) 다: run 마다 새 시계열이 생기지 않게
 검색 · 회상은 **한 호출을 한 결과로** 센다: 여러 space 를 보는 검색이 도중에 실패하면 그 호출이 본
 space 전부가 `failed` 다 (호출자는 결과를 하나도 받지 못한다 — 감사 줄도 같다). `recall` 은 검색이 끝난
 뒤에 그 결과로 센다. 검색에서 해석되지 않은 별칭을 지정한 거부는 별칭마다 `denied` 로 센다. 본 space 가 하나도 없는 성공 호출은 감사 줄 (`undeclared` · `ok`) 만
-남기고 메트릭은 세지 않는다 (#1048).
+남기고 메트릭은 세지 않는다 (#1048). 인덱스가 없는 space 를 본 검색의 실패도 그 space 의 `failed` 로 한 번 센다 (#1049 — 성공은 세지 않는다).
 
 로그 필드: `memory_space`, `op`, `entry_id`, `k`, `min_score` — 표준 필드 규칙
 ([05-error-handling.md](05-error-handling.md)) 준수.

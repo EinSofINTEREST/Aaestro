@@ -76,6 +76,19 @@ class ServiceMemoryAccess:
             self.service.record_malformed(self.token, op="search")
             raise
         requested: Sequence[str] | None = kwargs.get("spaces")
+        if requested is not None and (
+            not isinstance(requested, (list, tuple))
+            or not all(isinstance(a, str) for a in requested)
+        ):
+            # 받은 값은 싣지 않는다 — 형태가 틀린 인자도 본문 검증 거절과 같은 기록
+            self.service.record_malformed(self.token, op="search")
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="memory search spaces must be a list of strings",
+                agent=self.token.agent,
+                details={"field": "spaces"},
+            )
         if requested is None:
             requested = [space.alias for space in self.token.spaces]
         # 같은 별칭을 두 번 넘겨도 한 번만 본다 — 중복 검색은 비용만 늘린다
