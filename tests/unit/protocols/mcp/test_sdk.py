@@ -85,6 +85,9 @@ async def test_auth_headers_ride_on_the_client_the_sdk_receives(monkeypatch):
         assert opened == "opened"
         assert isinstance(client, httpx2.AsyncClient)
         assert client.headers["authorization"] == "Bearer t"
+        # 느린 도구가 httpx2 기본 read 5초에 끊겨 재시도되지 않는다 (#1070)
+        assert client.timeout.read is None
+        assert client.timeout.connect == 10.0
     finally:
         await client.aclose()
 
