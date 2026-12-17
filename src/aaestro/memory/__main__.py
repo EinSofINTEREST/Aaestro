@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,7 @@ from aaestro.config import CONFIG_DIR_ENV, ENVIRONMENT_ENV, REPO_ROOT_ENV, load_
 from aaestro.core.startup import startup_guard
 from aaestro.memory.bootstrap import MemoryDeployment, build_deployment
 from aaestro.memory.client import MEMORY_TOKENS_PATH_ENV
+from aaestro.memory.http import on_worker
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import (
     METRICS_PORT_ENV,
@@ -150,7 +152,7 @@ async def _run(deployment: MemoryDeployment, port: int, *, interval_s: float) ->
         uvicorn.Config(deployment.app, host="0.0.0.0", port=port, log_config=None)  # noqa: S104
     )
     indexing = asyncio.create_task(
-        _index_loop(deployment.indexer, interval_s), name="memory-indexer"
+        _index_loop(deployment.indexer, interval_s, deployment.worker), name="memory-indexer"
     )
     # 변경 알림을 따라가지 않으면 회수가 캐시 뒤에 묻힌다
     access = deployment.access
@@ -176,17 +178,24 @@ async def _run(deployment: MemoryDeployment, port: int, *, interval_s: float) ->
                 if access is not None:
                     await access.aclose()
             finally:
-                # 종료 직전 한 번 더 비운다 — 버리면 그 항목은 영원히 검색되지 않는다
-                _drain_once(deployment.indexer)
+                # 종료 직전 한 번 더 비운다 — 버리면 그 항목은 영원히 검색되지 않는다.
+                # 같은 worker 에 넣고 닫기를 기다린다: 진행 중이던 drain 이 끝난 뒤에 돈다.
+                # 서빙이 끝난 뒤라 루프를 막아도 되고, 막아야 바깥 취소가 마지막 drain 을
+                # 건너뛰지 못한다
+                deployment.worker.submit(_drain_once, deployment.indexer)
+                deployment.worker.shutdown(wait=True)
 
 
-async def _index_loop(indexer: Any, interval_s: float) -> None:
-    """주기적으로 큐를 비운다 — 목표 지연은 설정이 정한다."""
+async def _index_loop(indexer: Any, interval_s: float, worker: ThreadPoolExecutor) -> None:
+    """주기적으로 큐를 비운다 — 목표 지연은 설정이 정한다.
+
+    drain 은 저장소 worker 에서 돈다 (#1032) — 임베딩 호출 동안 이벤트 루프가 서면 health 도 선다.
+    """
     if indexer is None:
         return
     while True:
         await asyncio.sleep(interval_s)
-        _drain_once(indexer)
+        await on_worker(worker, _drain_once, indexer)
 
 
 def _drain_once(indexer: Any) -> None:

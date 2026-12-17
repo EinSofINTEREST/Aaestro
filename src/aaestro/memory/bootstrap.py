@@ -30,6 +30,7 @@ from aaestro.modules.registry import ModuleRegistry
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+    from concurrent.futures import ThreadPoolExecutor
 
     from fastapi import FastAPI
 
@@ -64,6 +65,12 @@ class MemoryDeployment:
     """색인 큐 — **누군가 비워야** 저장한 기억이 검색된다 (09 Write Path)."""
     access: AccessClient | None = None
     """레지스트리 판정 클라이언트 — 있으면 **누군가 변경 알림을 따라가야** 캐시가 무효화된다."""
+
+    @property
+    def worker(self) -> ThreadPoolExecutor:
+        """앱의 저장소 · 색인 단일 스레드 — 색인 루프도 이것을 쓴다 (출처가 앱 하나라 직렬이다)."""
+        worker: ThreadPoolExecutor = self.app.state.memory_worker
+        return worker
 
 
 def _embedding_source(
@@ -234,7 +241,12 @@ def build_deployment(
     log.info("memory service assembled", agent="", **{"agents": len(issued)})
     return MemoryDeployment(
         app=create_app(
-            service, recall, tokens, indexer=indexer, chunk=chunk, admin_token=admin_token
+            service,
+            recall,
+            tokens,
+            indexer=indexer,
+            chunk=chunk,
+            admin_token=admin_token,
         ),
         tokens=issued,
         indexer=indexer,

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,7 +11,13 @@ from aaestro.access.client import ACCESS_URL_ENV, ENFORCER_TOKEN_ENV, AccessClie
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.memory import __main__ as entry
 from aaestro.memory.bootstrap import MemoryDeployment
+from aaestro.memory.http import store_worker
 from aaestro.observability.metrics import Metrics
+
+
+def _app() -> SimpleNamespace:
+    """색인 루프가 앱의 worker 를 쓰므로 worker 만 실은 앱 대역."""
+    return SimpleNamespace(state=SimpleNamespace(memory_worker=store_worker()))
 
 
 def test_registry_mode_is_off_without_settings(monkeypatch):
@@ -64,7 +71,7 @@ async def test_the_process_follows_the_change_feed_while_serving(monkeypatch):
         await asyncio.wait_for(watched.wait(), 1)
 
     monkeypatch.setattr(entry.uvicorn.Server, "serve", serve)
-    deployment = MemoryDeployment(app=object(), access=Client())  # type: ignore[arg-type]
+    deployment = MemoryDeployment(app=_app(), access=Client())  # type: ignore[arg-type]
 
     await entry._run(deployment, 0, interval_s=60)  # noqa: SLF001
 
@@ -92,7 +99,7 @@ async def test_shutdown_yields_to_an_outer_cancellation(monkeypatch):
         await asyncio.sleep(0)
 
     monkeypatch.setattr(entry.uvicorn.Server, "serve", serve)
-    deployment = MemoryDeployment(app=object(), access=Client())  # type: ignore[arg-type]
+    deployment = MemoryDeployment(app=_app(), access=Client())  # type: ignore[arg-type]
 
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(entry._run(deployment, 0, interval_s=60), 0.2)  # noqa: SLF001
@@ -125,7 +132,7 @@ async def test_shutdown_still_closes_and_drains_when_cancelled_from_outside(monk
 
     monkeypatch.setattr(entry.uvicorn.Server, "serve", serve)
     monkeypatch.setattr(entry, "_drain_once", lambda indexer: drained.append(True))
-    deployment = MemoryDeployment(app=object(), access=Client(), indexer=object())  # type: ignore[arg-type]
+    deployment = MemoryDeployment(app=_app(), access=Client(), indexer=object())  # type: ignore[arg-type]
 
     with pytest.raises(TimeoutError):
         await asyncio.wait_for(entry._run(deployment, 0, interval_s=60), 0.2)  # noqa: SLF001
