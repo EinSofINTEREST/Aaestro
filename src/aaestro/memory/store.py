@@ -424,7 +424,8 @@ class SqliteMemoryStore:
     _conn: sqlite3.Connection = field(init=False)
 
     def __post_init__(self) -> None:
-        self._conn = sqlite3.connect(self.path, uri=True)
+        # 기동 (warm) 은 메인 스레드, 서빙은 저장소 worker 스레드다 — 겹치지 않고 직렬이다 (#1039)
+        self._conn = sqlite3.connect(self.path, uri=True, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._conn.commit()

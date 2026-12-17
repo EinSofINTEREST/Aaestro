@@ -292,6 +292,11 @@ append() ──▶ 저장 (즉시 commit) ──▶ 인덱싱 큐 ──▶ embe
    같은 태스크 안에서 self-read 가 필요한 데이터는 memory 가 아니라 작업 컨텍스트로
 3. 인덱싱 실패는 재시도 (retry policy) — 누적 실패 시 `MEM_003` + 메트릭 경보
 4. `aaestro memory reindex <space>` — embedding 모델 교체/장애 복구용 전체 재인덱싱
+5. **저장소 · 색인 · 색인 큐는 단일 worker 스레드에서 직렬로 만진다** (#1039 · #1032, `memory/http.py`
+   `on_worker`): 라우트의 저장소 호출과 색인 루프의 drain 이 같은 스레드 하나를 쓰고 이벤트 루프는
+   기다리기만 한다 — 저장소나 임베딩이 막혀도 `/v1/health` 가 답하고, drain 도중의 append 가 큐 교체에
+   덮이지 않는다. 기다리는 핸들러가 취소돼도 worker 작업은 끝까지 돈다. 감수한 한계: 긴 drain 뒤에
+   검색 · append 가 줄을 선다. 종료는 진행 중인 drain 을 기다린 뒤 마지막 drain 을 한 번 더 돌리고 닫는다
 
 ### Embedding Model Pinning
 
@@ -476,6 +481,8 @@ agentd 가 태스크 프롬프트를 구성할 때:
 | prod | PostgreSQL | pgvector (vector) + tsvector/pg_trgm (lexical) |
 
 1. 백엔드는 `MemoryStore` 추상 계약 뒤에 — 교체 시 계약 변경 없음
+   — 구현은 단일 worker 스레드에서 직렬로 불린다는 전제만 한다 (스레드 안전을 요구하지 않는다, Write Path 5).
+   SQLite 연결은 기동 스레드에서 열어 worker 가 쓰므로 `check_same_thread=False` 다
 2. v0.1 은 단일 저장소 + 논리적 space 분리. 전용 vector DB (Qdrant 등) 는
    store 구현 추가로 대응 (future)
 3. 백업/보존은 [05-error-handling.md](05-error-handling.md) Data Integrity 정책 준수

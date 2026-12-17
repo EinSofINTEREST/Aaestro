@@ -10,7 +10,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextvars
+import functools
 from collections.abc import Callable, Coroutine
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from secrets import compare_digest, token_urlsafe
 from typing import TYPE_CHECKING, Annotated, Any
@@ -42,8 +46,9 @@ from aaestro.memory.store import TombstoneOp
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
 if TYPE_CHECKING:
+    from aaestro.memory.entry import MemoryEntry
     from aaestro.memory.index import IndexRegistry
-    from aaestro.memory.recall import Recall
+    from aaestro.memory.recall import Recall, ScoredEntry
     from aaestro.memory.service import AccessToken, MemoryService
 
 
@@ -199,6 +204,30 @@ RECORDED_OPS = frozenset({"append", "read", "latest", "search"})
 """감사 · 메트릭을 남기는 경로의 끝 조각 — 09 의 ``op`` 어휘 (``recall`` 은 경로가 아니다)."""
 
 
+def store_worker() -> ThreadPoolExecutor:
+    """저장소 · 색인 · 색인 큐를 만지는 단 하나의 스레드 (#1039).
+
+    셋은 프로세스 메모리 · 연결 하나를 함께 쓰므로 직렬로만 만진다 — 락을 두지 않고 스레드를 하나로
+    둔다. 이벤트 루프는 기다리기만 해서, 저장소가 막혀도 ``/v1/health`` 가 답한다.
+    """
+    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="memory-store")
+
+
+async def on_worker[T](
+    worker: ThreadPoolExecutor, fn: Callable[..., T], /, *args: Any, **kwargs: Any
+) -> T:
+    """Run ``fn`` on the store worker and wait for it.
+
+    저장소 worker 에서 ``fn`` 을 돌리고 기다린다. 기다리는 쪽이 취소돼도 작업은 끝까지 돈다
+    (``shield`` — 저장소 쓰기가 중간에 버려지지 않는다) 그리고 그때의 예외는 여기서 거둔다
+    ("never retrieved" 경고가 새지 않게). contextvars (structlog 바인딩) 는 복사해 넘긴다.
+    """
+    call = functools.partial(contextvars.copy_context().run, fn, *args, **kwargs)
+    job = asyncio.get_running_loop().run_in_executor(worker, call)
+    job.add_done_callback(lambda done: done.cancelled() or done.exception())
+    return await asyncio.shield(job)
+
+
 def _bearer(request: Request) -> str | None:
     """Authorization 헤더의 Bearer 토큰 — 없거나 형식이 다르면 None."""
     header = request.headers.get("authorization", "")
@@ -215,6 +244,7 @@ def create_app(
     chunk: ChunkSpec | None = None,
     gate: Gate | None = None,
     admin_token: str | None = None,
+    worker: ThreadPoolExecutor | None = None,
 ) -> FastAPI:
     """Build the Memory Service HTTP app.
 
@@ -230,11 +260,17 @@ def create_app(
         gate: 입구 — 레지스트리 판정을 쓰려면 ``RegistryGate`` 를 넘긴다.
         admin_token: 운영자 관리 라우트 (``/v1/admin``) 의 자격 — 에이전트 신원과 따로다.
             없으면 관리 라우트는 누구에게도 열리지 않는다.
+        worker: 저장소 · 색인 호출을 돌릴 단일 스레드 (``store_worker``). 없으면 앱이 하나 만든다 —
+            어느 쪽이든 ``app.state.memory_worker`` 에 실려 색인 루프가 같은 것을 쓴다. 앱이 만든
+            worker 는 앱이 닫지 않는다 (``_run`` 밖의 테스트용 앱은 유휴 스레드 하나가 남는다).
 
     Returns:
         The FastAPI application.
     """
     spec = chunk or ChunkSpec()
+    # shortcut: 긴 drain (임베딩 호출) 뒤에 검색 · append 가 줄을 선다,
+    # 색인 지연이 응답 지연으로 보이면 drain 만 저장소와 나눈다
+    pool = worker or store_worker()
     if gate is None:
         if tokens is None:
             raise ValueError("memory service needs either issued tokens or a gate")
@@ -250,6 +286,8 @@ def create_app(
         openapi_url=None,
         redirect_slashes=False,
     )
+    # 색인 루프 (``__main__._run``) 도 이 worker 를 쓴다 — 출처가 하나라야 drain 이 직렬이다
+    app.state.memory_worker = pool
     # 처리하지 못한 예외의 최상위 경계 — 끊김은 조용히, 나머지는 INTERNAL_001 (#874 · #980)
     app.add_middleware(
         ErrorBoundary,
@@ -314,6 +352,10 @@ def create_app(
             item for item in indexer.queue.pending if item[0].entry_id != entry_id
         ]
 
+    def tombstone(entry_id: str, op: TombstoneOp, reason: str) -> str:
+        """비활성화 · 복원 — 거른 id 와 기록을 worker 작업 하나로 (감사 줄 순서가 그대로다)."""
+        return service.tombstone(operator_target(entry_id, op=op), op=op, reason=reason)
+
     # 관리 라우트는 에이전트 신원 확인을 타지 않는다 — route_class 를 잠시 운영자 쪽으로 둔다
     app.router.route_class = OperatorFirstRoute
 
@@ -321,20 +363,22 @@ def create_app(
     async def deactivate(entry_id: str, request: TombstoneRequest) -> dict[str, str]:
         """Hide one entry from search, recall, read and latest until restored."""
         op = TombstoneOp.DEACTIVATE
-        space = service.tombstone(operator_target(entry_id, op=op), op=op, reason=request.reason)
+        space = await on_worker(pool, tombstone, entry_id, op, request.reason)
         return {"entry_id": entry_id, "space": space, "state": str(TombstoneOp.DEACTIVATE)}
 
     @app.post("/v1/admin/entries/{entry_id}/restore")
     async def restore(entry_id: str, request: TombstoneRequest) -> dict[str, str]:
         """Make a deactivated entry visible again."""
         op = TombstoneOp.RESTORE
-        space = service.tombstone(operator_target(entry_id, op=op), op=op, reason=request.reason)
+        space = await on_worker(pool, tombstone, entry_id, op, request.reason)
         return {"entry_id": entry_id, "space": space, "state": str(TombstoneOp.RESTORE)}
 
     @app.delete("/v1/admin/entries/{entry_id}")
     async def delete(entry_id: str) -> dict[str, str]:
         """Remove one entry for good — from the store and from its space index."""
-        space = service.delete(operator_target(entry_id, op=OP_DELETE), forget=forget)
+        space = await on_worker(
+            pool, lambda: service.delete(operator_target(entry_id, op=OP_DELETE), forget=forget)
+        )
         return {"entry_id": entry_id, "space": space, "state": "deleted"}
 
     class AdmitFirstRoute(APIRoute):
@@ -360,7 +404,7 @@ def create_app(
                     # 연산 어휘 (09 메트릭 op) 밖의 경로 (``GET /v1/spaces``) 는 원래 감사 ·
                     # 메트릭을 남기지 않는다 — 거절도 같다
                     if op in RECORDED_OPS:
-                        service.record_malformed(declared, op=op)
+                        await on_worker(pool, service.record_malformed, declared, op=op)
                     raise AaestroError(
                         category=ErrorCategory.VALIDATION,
                         code=ErrorCode.VAL_002,
@@ -385,7 +429,8 @@ def create_app(
         """
         declared: AccessToken | None = getattr(request.state, "declared", None)
         if declared is not None:
-            service.record_malformed(declared, op=request.url.path.rsplit("/", 1)[-1])
+            op = request.url.path.rsplit("/", 1)[-1]
+            await on_worker(pool, service.record_malformed, declared, op=op)
         problem = request_validation_error(err)
         return JSONResponse(
             status_code=status_for(problem), content=problem.payload().model_dump(mode="json")
@@ -446,19 +491,24 @@ def create_app(
         token, aliases = await granted(
             http_request, list(request.spaces) if request.spaces else None, write=False
         )
-        resolved = service.searchable(token, aliases)
-        try:
-            found = recall.search(
-                request.query,
-                spaces=resolved,
-                k=request.k,
-                kinds=request.filters.kinds if request.filters else None,
-                tags=request.filters.tags if request.filters else None,
-            )
-        except AaestroError:
-            service.record_search(token, aliases, status="failed")
-            raise
-        service.record_search(token, aliases)
+
+        def run() -> tuple[ScoredEntry, ...]:
+            resolved = service.searchable(token, aliases)
+            try:
+                found = recall.search(
+                    request.query,
+                    spaces=resolved,
+                    k=request.k,
+                    kinds=request.filters.kinds if request.filters else None,
+                    tags=request.filters.tags if request.filters else None,
+                )
+            except AaestroError:
+                service.record_search(token, aliases, status="failed")
+                raise
+            service.record_search(token, aliases)
+            return found
+
+        found = await on_worker(pool, run)
         return [
             {
                 "entry": scored.entry.model_dump(mode="json"),
@@ -476,24 +526,31 @@ def create_app(
         embedding 을 기다리면 append 지연이 모델 호출만큼 길어집니다.
         """
         token, _ = await granted(http_request, [request.space], write=True)
-        stored = service.append(token, request.space, request.entry)
-        if indexer is not None:
-            # 저장만 하고 색인하지 않으면 그 기억은 검색에서 영원히 사라진다
-            indexer.submit(stored, spec)
+
+        def run() -> MemoryEntry:
+            stored = service.append(token, request.space, request.entry)
+            if indexer is not None:
+                # 저장만 하고 색인하지 않으면 그 기억은 검색에서 영원히 사라진다
+                indexer.submit(stored, spec)
+            return stored
+
+        stored = await on_worker(pool, run)
         return stored.model_dump(mode="json")
 
     @app.post("/v1/read")
     async def read(request: ReadRequest, http_request: Request) -> list[dict[str, Any]]:
         """선언된 space 를 최신순으로 읽습니다 — 검색 없이 훑는 창구."""
         token, _ = await granted(http_request, [request.space], write=False)
-        found = service.read(token, request.space, limit=request.limit, kinds=request.kinds)
+        found = await on_worker(
+            pool, service.read, token, request.space, limit=request.limit, kinds=request.kinds
+        )
         return [entry.model_dump(mode="json") for entry in found]
 
     @app.post("/v1/latest")
     async def latest(request: LatestRequest, http_request: Request) -> dict[str, Any] | None:
         """``supersedes`` 체인의 최신 항목 — 정정된 기억을 그대로 읽지 않기 위해서."""
         token, _ = await granted(http_request, [request.space], write=False)
-        found = service.latest(token, request.space, request.entry_id)
+        found = await on_worker(pool, service.latest, token, request.space, request.entry_id)
         return found.model_dump(mode="json") if found is not None else None
 
     @app.get("/v1/spaces")
@@ -531,4 +588,6 @@ __all__ = [
     "TokenRegistry",
     "TombstoneRequest",
     "create_app",
+    "on_worker",
+    "store_worker",
 ]

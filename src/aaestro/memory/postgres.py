@@ -117,8 +117,9 @@ def _reconnect(store: PostgresMemoryStore) -> None:
     실패 직후의 다시 열기가 실패하면 그 예외는 뒷정리 실패로 기록되고 원래 실패가 그대로
     올라간다. 그 다음 호출은 쿼리 앞에서 다시 연다 — 닫힌 연결로 한 번 더 실패하지 않는다.
 
-    겹침: 저장소는 Memory Service 의 이벤트 루프 스레드에서만 동기로 불린다 (``async`` 라우트가
-    직접 부르고, 스레드풀 · 백그라운드 스레드가 없다) — 재연결 도중 다른 호출이 끼어들 수 없다.
+    겹침: 저장소는 Memory Service 의 단일 저장소 worker 스레드에서 직렬로 불린다
+    (``http.on_worker``, #1039 — 라우트와 색인 루프가 같은 worker 하나를 쓴다) — 재연결 도중 다른
+    호출이 끼어들 수 없다.
     """
     conn = store._conn  # noqa: SLF001 — 같은 모듈의 구현 내부다
     if not (conn.closed or conn.broken):
