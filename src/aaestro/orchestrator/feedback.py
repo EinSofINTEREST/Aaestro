@@ -241,11 +241,15 @@ class SqliteFeedbackStore:
             raise _storage_error("feedback store could not be opened", err) from err
 
     @contextmanager
-    def _tx(self) -> Iterator[sqlite3.Connection]:
-        """Serialize threads, take the write lock up front (other connections), map errors."""
+    def _tx(self, *, write: bool = True) -> Iterator[sqlite3.Connection]:
+        """Serialize threads, open a transaction (write: lock up front), map errors.
+
+        읽기는 deferred BEGIN — 쓰기 락 없이 행과 평가를 한 스냅샷 (rollback journal 에서는
+        읽기 락이 끝날 때까지 다른 연결의 쓰기 커밋이 대기) 으로 읽는다.
+        """
         with self._lock:
             try:
-                self._conn.execute("BEGIN IMMEDIATE")
+                self._conn.execute("BEGIN IMMEDIATE" if write else "BEGIN")
                 try:
                     yield self._conn
                     self._conn.execute("COMMIT")
@@ -301,14 +305,9 @@ class SqliteFeedbackStore:
             return True
 
     def get(self, run_id: str) -> FeedbackRecord | None:
-        with self._lock:
-            try:
-                rows = self._conn.execute(
-                    "SELECT * FROM run_feedback WHERE run_id = ?", (run_id,)
-                ).fetchall()
-                return self._load(rows)[0] if rows else None
-            except sqlite3.Error as err:
-                raise _storage_error("feedback store operation failed", err) from err
+        with self._tx(write=False) as conn:
+            rows = conn.execute("SELECT * FROM run_feedback WHERE run_id = ?", (run_id,)).fetchall()
+            return self._load(rows)[0] if rows else None
 
     def list(
         self,
@@ -326,16 +325,13 @@ class SqliteFeedbackStore:
         if rating is not None:
             where.append("run_id IN (SELECT run_id FROM run_ratings WHERE rating = ?)")
             args.append(rating)
-        with self._lock:
-            try:
-                rows = self._conn.execute(
-                    f"SELECT * FROM run_feedback WHERE {' AND '.join(where)}"  # noqa: S608
-                    " ORDER BY seq LIMIT ?",
-                    (*args, limit),
-                ).fetchall()
-                return self._load(rows)
-            except sqlite3.Error as err:
-                raise _storage_error("feedback store operation failed", err) from err
+        with self._tx(write=False) as conn:
+            rows = conn.execute(
+                f"SELECT * FROM run_feedback WHERE {' AND '.join(where)}"  # noqa: S608
+                " ORDER BY seq LIMIT ?",
+                (*args, limit),
+            ).fetchall()
+            return self._load(rows)
 
     def _load(self, rows: _Rows) -> _Records:
         ratings: dict[str, _Ratings] = {row["run_id"]: [] for row in rows}

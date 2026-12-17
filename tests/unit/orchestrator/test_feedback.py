@@ -280,3 +280,42 @@ def test_sqlite_open_failure_is_storage_error(tmp_path):
         SqliteFeedbackStore(path=tmp_path / "missing-dir" / "x.db")
     assert caught.value.code == ErrorCode.STOR_003
     assert isinstance(caught.value.__cause__, sqlite3.Error)
+
+
+@pytest.mark.parametrize("read", ["get", "list"])
+def test_sqlite_read_is_consistent_when_another_connection_rates_mid_read(tmp_path, read):
+    path = tmp_path / "runs.db"
+    a, b = SqliteFeedbackStore(path=path), SqliteFeedbackStore(path=path)
+    b._conn.execute("PRAGMA busy_timeout = 0")  # noqa: SLF001  # 대기 없이 즉시 결과를 본다
+    a.create("r1", "g", 100.0, 1.0)
+    old_seq = a.get("r1").seq
+    real = a._conn  # noqa: SLF001
+    raced: list[object] = []
+
+    class RateAfterRowsRead:
+        """run_ratings 를 읽기 직전, 다른 연결이 평가를 더한다."""
+
+        def execute(self, sql, *args):
+            if "FROM run_ratings" in sql and not raced:
+                try:
+                    raced.append(b.add_rating("r1", _rating()))
+                except AaestroError as err:  # 읽기 락이 쓰기 커밋을 미룬 경우
+                    raced.append(err)
+            return real.execute(sql, *args)
+
+        def close(self):
+            real.close()
+
+    a._conn = RateAfterRowsRead()  # type: ignore[assignment]  # noqa: SLF001
+    try:
+        got = a.get("r1") if read == "get" else a.list(limit=10)[0]
+        a._conn = real  # noqa: SLF001
+        # 읽은 기록은 옛 seq 와 옛 평가의 한 스냅샷이다 — 새 평가가 옛 seq 에 붙으면 안 된다
+        assert (got.seq, got.ratings) == (old_seq, ())
+        assert raced
+        b.add_rating("r1", _rating())
+        assert a.get("r1").seq > old_seq
+    finally:
+        a._conn = real  # noqa: SLF001
+        a.close()
+        b.close()
