@@ -1837,3 +1837,40 @@ async def test_stopping_a_task_that_fails_while_cancelled_still_drops_it(table, 
     assert warning["log_level"] == "warning"
     assert (warning["agent"], warning["replica"]) == ("echo", 0)
     assert warning["exception_type"] == "RuntimeError"
+
+
+async def _fails_when_cleanup_is_cut(cleaning: asyncio.Event) -> None:
+    try:
+        await asyncio.Event().wait()
+    except asyncio.CancelledError:
+        cleaning.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup interrupted") from None
+
+
+@pytest.mark.parametrize("table", ["_restarts", "_monitors"])
+async def test_outer_cancel_is_not_swallowed_when_the_task_fails_in_cleanup(table):
+    """기다리는 중 바깥 취소가 오고 태스크가 일반 예외로 끝나도 취소가 올라오고 표에 남는다."""
+    from types import SimpleNamespace
+
+    agents = launcher()
+    key = (TEST_DEPLOYMENT, "echo", 0)
+    cleaning = asyncio.Event()
+    task = asyncio.create_task(_fails_when_cleanup_is_cut(cleaning))
+    await asyncio.sleep(0)
+    getattr(agents, table)[key] = task
+
+    if table == "_restarts":
+        stopping = asyncio.create_task(agents._cancel_restart(key))  # noqa: SLF001
+    else:
+        launched = SimpleNamespace(deployment=key[0], agent=key[1], replica=key[2])
+        stopping = asyncio.create_task(agents._unwatch(launched))  # noqa: SLF001
+    await cleaning.wait()
+    stopping.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await stopping
+    assert task.done()
+    assert key in getattr(agents, table)

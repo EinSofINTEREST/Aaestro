@@ -337,6 +337,8 @@ def _following(verifier: Any, delivery: Any = None, *, agent: str = "") -> Any:
             if delivery is not None:
                 steps.append(("delivery", delivery.aclose))
             cancelled: asyncio.CancelledError | None = None
+            current = asyncio.current_task()
+            before = current.cancelling() if current is not None else 0
             for step, close in steps:
                 try:
                     await close()
@@ -351,6 +353,10 @@ def _following(verifier: Any, delivery: Any = None, *, agent: str = "") -> Any:
                     )
             if cancelled is not None:
                 raise cancelled
+            # 단계가 바깥 취소를 일반 예외로 바꿔 끝나도 (cancel_and_wait 는 그때 취소 수를
+            # 확인하지 않는다) 취소는 잃지 않는다
+            if current is not None and current.cancelling() > before:
+                raise asyncio.CancelledError
 
     return lifespan
 

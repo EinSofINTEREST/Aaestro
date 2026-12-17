@@ -1297,3 +1297,53 @@ async def test_lifespan_cleanup_error_after_a_clean_body_ends_quietly(monkeypatc
     assert [e["step"] for e in logs if e["event"] == "a2a server cleanup step failed"] == [
         "verifier"
     ]
+
+
+@pytest.mark.parametrize("cut", ["watcher", "verifier", "delivery"])
+async def test_lifespan_keeps_an_outer_cancel_when_a_cut_step_fails(cut):
+    """정리 단계가 바깥 취소로 잘려 일반 예외로 끝나도 나머지 단계 뒤에 취소가 올라온다."""
+    import asyncio
+
+    from aaestro.agentd.a2a_server import _following
+
+    started, cleaning = asyncio.Event(), asyncio.Event()
+    closed: list[str] = []
+
+    async def cut_short(step: str) -> None:
+        if step != cut:
+            return
+        cleaning.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            raise RuntimeError("cleanup interrupted") from None
+
+    class Verifier:
+        async def watch(self) -> None:
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                await cut_short("watcher")
+                raise
+
+        async def aclose(self) -> None:
+            closed.append("verifier")
+            await cut_short("verifier")
+
+    class Delivery:
+        async def aclose(self) -> None:
+            closed.append("delivery")
+            await cut_short("delivery")
+
+    async def serve() -> None:
+        async with _following(Verifier(), Delivery(), agent="planner")(None):
+            await started.wait()
+
+    serving = asyncio.create_task(serve())
+    await cleaning.wait()
+    serving.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await serving
+    assert closed == ["verifier", "delivery"]
