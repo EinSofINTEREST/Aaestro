@@ -273,6 +273,7 @@ RICH_MISSION_GRAPH: dict[str, Any] = {
             }
         ],
         "edges": [{"from": "START", "to": "publisher"}, {"from": "publisher", "to": "END"}],
+        "feedback": {"signals": ["retries", "errors"], "retention_days": 30},
     },
 }
 

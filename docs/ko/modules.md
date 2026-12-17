@@ -807,6 +807,32 @@ nodes:
   `approval_timeout_s` 가 없는 게이트는 만료되지 않는다.
 - `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
 
+### 피드백 수집
+
+mission 그래프는 모을 피드백 신호를 선언할 수 있다 (#1088):
+
+```yaml
+spec:
+  feedback:
+    signals: [retries, errors]    # human_rating | retries | revision_count | errors | decisions
+    retention_days: 90            # 선택 — 양의 정수, 기본 90
+```
+
+- **스키마.** `signals` 는 위 다섯 이름 중 서로 다른 것의 비어 있지 않은 목록이다. 모르는 키 · 신호는 거절하고,
+  `retention_days` 는 양의 정수만 받는다 (불리언 · 문자열 거절). service 그래프는 `feedback` 을 선언할 수 없다 (`VAL_002`).
+- **남는 것.** 선언하면 오케스트레이터가 예약 state 채널 `_feedback` 을 둔다:
+  `{node_id: {"attempts": int, "error_codes": [str, ...]}}`. 노드가 성공한 통과마다 그 통과의 시도 수 (첫 시도 +
+  노드 재시도) 와 그 앞에 실패한 시도의 코드를 순서대로 더한다. 에러 코드만 남기고 message · details 는 싣지 않는다.
+  끝내 실패한 통과 (재시도 소진 · 영구 오류) 는 남지 않는다 — LangGraph 는 실패한 노드의 갱신을 쓰지 않는다.
+- **어디에 있나.** `_feedback` 은 checkpoint 에 있으므로 같은 thread 로 재개한 run 은 이미 끝난 노드의 수를 잇는다.
+  끝난 run 의 결과 state 에는 실리지 않고 (`_approval_pending` 과 같다), 노드 입력으로 에이전트에 가지 않으며,
+  edge 조건도 보지 못한다 (없는 키처럼 읽힌다) — 신호는 관측용이라 라우팅을 바꾸지 않는다.
+  `feedback` 이 없는 그래프에는 `_feedback` 키가 없다. state 필드 이름으로 `_feedback` 을 쓸 수 없다 (`_` 로 시작하는
+  필드 이름은 예약이다).
+- **반복 상한.** `GRAPH_004` 로 끝난 run 은 노드별 통과 수를 이미 checkpoint 의 `_iterations` 에 남긴다 — 순환 edge
+  노드의 통과 수가 그 edge 의 `max_iterations` 와 같다.
+- checkpoint 밖의 피드백 저장 · 조회 API · `retention_days` 에 따른 정리는 아직 이 선언에 없다.
+
 ## 에이전트 — 모델 회복력
 
 에이전트의 `spec.model` 은 primary 모델이 실패했을 때의 동작을 선언할 수 있습니다. 아래 필드는

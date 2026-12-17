@@ -780,6 +780,31 @@ nodes:
    연속은 기록의 값을 잇는다 (임대 만료로 가져온 재개도 같다, #1045 — halted 뒤의 재개는 0 부터다).
    `Gate.iteration` 은 노드 통과 수다 (service 회차가 아니다 — 회차는 기록의 `iteration`)
 
+### Feedback Collection — 노드 신호 수집
+
+mission 그래프가 `spec.feedback` 을 선언하면 (#1088) 오케스트레이터가 노드 단위 신호를 예약 state 채널 `_feedback`
+에 쌓는다.
+
+```yaml
+spec:
+  feedback:
+    signals: [retries, errors]    # human_rating | retries | revision_count | errors | decisions
+    retention_days: 90            # 선택 — 양의 정수, 기본 90
+```
+
+1. **스키마** (`core/topology.py` `FeedbackSpec`): `signals` 는 비어 있지 않고 중복 없는 다섯 이름 중에서,
+   모르는 키 · 신호는 거절, `retention_days` 는 양의 정수 (불리언 · 문자열 거절). service 그래프의 선언은 `VAL_002`
+2. **모양**: `{node_id: {"attempts", "error_codes"}}` — 노드가 성공한 통과마다 그 통과의 시도 수와 앞서 실패한 시도의
+   에러 코드 (시도 순서) 를 reducer 가 더한다 (`builder.py` `_merge_feedback`). 코드만 싣고 message · details 는 싣지
+   않는다. 끝내 실패한 통과는 남지 않는다 (실패한 노드는 갱신을 쓰지 않는다). 시도 수는 재시도기가 아니라 노드 러너의
+   시도 클로저가 센다
+3. **가리기**: checkpoint 에는 남고 (재개는 끝난 노드의 수를 잇는다) 끝난 run 의 결과 state 에는 싣지 않는다
+   (`_approval_pending` 과 같다). 노드 입력 · edge 조건이 보는 state (`builder.py` `_holds` — 없는 키처럼 읽힌다) ·
+   선언 없는 그래프의 state 에는 없다. 신호는 관측용이라 라우팅을 바꾸지 않는다. `_` 로 시작하는 state 필드 이름은
+   이미 예약이라 `_feedback` 필드를 선언할 수 없다
+4. `GRAPH_004` 로 끝난 run 의 반복 수 · 한도 도달은 `_iterations` 로 읽는다 (순환 edge 노드의 통과 수 = `max_iterations`)
+5. checkpoint 밖 저장 · API · `retention_days` 정리는 이 선언 밖이다 (후속 이슈)
+
 ### State Compaction — 필드별 압축 정책
 
 상주 그래프의 리스트 필드는 iteration 마다 자라고, 그 state 가 매 노드의 프롬프트와 checkpoint 로

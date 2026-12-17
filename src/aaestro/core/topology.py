@@ -312,6 +312,32 @@ class ServiceSpec(BaseModel):
         return value
 
 
+FeedbackSignal = Literal["human_rating", "retries", "revision_count", "errors", "decisions"]
+DEFAULT_FEEDBACK_RETENTION_DAYS = 90
+
+
+class FeedbackSpec(BaseModel):
+    """Feedback collection declared by a mission graph (#1088).
+
+    그래프가 모으겠다고 선언한 피드백 신호. 선언하면 오케스트레이터가 노드 단위 신호를 예약
+    state 채널 ``_feedback`` 에 쌓는다. 저장 · 보존 집행은 이 선언을 읽는 다른 층의 몫이다.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    signals: tuple[FeedbackSignal, ...] = Field(min_length=1)
+    retention_days: int = Field(default=DEFAULT_FEEDBACK_RETENTION_DAYS, gt=0, strict=True)
+
+    @field_validator("signals")
+    @classmethod
+    def _unique_signals(cls, value: tuple[FeedbackSignal, ...]) -> tuple[FeedbackSignal, ...]:
+        """같은 신호를 두 번 적으면 거절한다 — 선언이 모호해진다."""
+        repeated = repeated_positions(list(value))
+        if repeated:
+            raise ValueError(f"duplicate feedback signal at index {repeated}")
+        return value
+
+
 StateFieldType = Literal["string", "integer", "number", "boolean", "array", "object"]
 
 
@@ -418,6 +444,7 @@ class GraphSpec(BaseModel):
     connections: tuple[ConnectionSpec, ...] = ()
     service: ServiceSpec | None = None
     memory: MemorySpec = Field(default_factory=MemorySpec)
+    feedback: FeedbackSpec | None = None
 
     @field_validator("nodes")
     @classmethod
@@ -437,6 +464,9 @@ class GraphSpec(BaseModel):
             raise ValueError("service mode requires 'service.idle' policy")
         if self.mode is GraphMode.MISSION and self.service is not None:
             raise ValueError("'service' settings are only valid in service mode")
+        if self.mode is GraphMode.SERVICE and self.feedback is not None:
+            # 첫 단계는 mission 전용 — service iteration 경계의 신호 자리는 정하지 않았다
+            raise ValueError("'feedback' is only valid in mission mode")
         ids = {node.id for node in self.nodes}
         taken = [
             index
