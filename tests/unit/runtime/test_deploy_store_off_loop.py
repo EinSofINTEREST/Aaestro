@@ -248,17 +248,20 @@ async def test_a_refresh_does_not_overwrite_a_record_written_while_it_waited(
 
 
 class HeldReadyStore(InMemoryDeploymentStore):
-    """READY 쓰기가 풀릴 때까지 스레드에서 선다."""
+    """READY 쓰기 (조건부 ``replace``) 가 풀릴 때까지 스레드에서 선다.
+
+    저장소 잠금을 잡기 **전에** 선다 — 잠금 안에서 서면 그동안의 조회 · 생성까지 함께 막힌다.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.entered, self.release = threading.Event(), threading.Event()
 
-    def upsert(self, record: DeploymentRecord) -> None:
+    def replace(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
         if record.status == DeploymentStatus.READY:
             self.entered.set()
             self.release.wait(HANG_GUARD_S)
-        super().upsert(record)
+        return super().replace(seen, record)
 
 
 async def test_a_start_canceled_during_its_ready_write_waits_for_the_write(

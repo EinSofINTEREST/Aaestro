@@ -27,6 +27,7 @@ from tests.unit.orchestrator.test_approval_timeout import (
     Clock,
     deadline_of,
     parked_mission,
+    timeouts,
     use_clock,
 )
 
@@ -87,7 +88,8 @@ async def test_drain_and_resume_call_the_store_off_the_loop(tmp_path):
     resumed = await runs.resume(run_id)
     await mission.settle(runs)
 
-    assert resumed.status == "running"
+    # 응답은 기록을 다시 읽은 것이라 구동이 그새 게이트에 닿았으면 대기 중이다
+    assert resumed.status in {"running", "waiting_human"}
     assert on_loop == []
 
 
@@ -136,11 +138,13 @@ class Held:
 
 async def cancel_while_held(held: Held, call: Awaitable[Any]) -> None:
     running = asyncio.ensure_future(call)
-    await until(held.entered.is_set)
-    running.cancel()
-    await spin(5)
-    assert not running.done(), "쓰기가 끝나기 전에 취소가 올라왔다"
-    held.release.set()
+    try:
+        await until(held.entered.is_set)
+        running.cancel()
+        await spin(5)
+        assert not running.done(), "쓰기가 끝나기 전에 취소가 올라왔다"
+    finally:
+        held.release.set()  # 단언이 실패해도 막힌 worker 를 30초 붙잡지 않는다
     with pytest.raises(asyncio.CancelledError):
         await running
 
@@ -253,16 +257,54 @@ async def test_a_second_cancel_waits_for_the_fork_record_to_close():
     runs._fail = closing  # type: ignore[method-assign]  # noqa: SLF001
 
     running = asyncio.ensure_future(runs.fork("src", checkpoint, {}, new_run_id="fork-1"))
-    await until(announcing.entered.is_set)
-    running.cancel()
-    announcing.release.set()
-    await until(closing.entered.is_set)
-    running.cancel()
-    await spin(5)
-    assert not running.done(), "기록을 닫기 전에 취소가 올라왔다"
-    closing.release.set()
+    try:
+        await until(announcing.entered.is_set)
+        running.cancel()
+        announcing.release.set()
+        await until(closing.entered.is_set)
+        running.cancel()
+        await spin(5)
+        assert not running.done(), "기록을 닫기 전에 취소가 올라왔다"
+    finally:
+        announcing.release.set()
+        closing.release.set()
     with pytest.raises(asyncio.CancelledError):
         await running
 
     assert runs.store.get("fork-1").status == "failed"
     assert "fork-1" not in runs.results
+
+
+def drained_count(registry: Any) -> float | None:
+    return registry.registry.get_sample_value(
+        "aaestro_approval_decisions_total", {"graph": "research-pipeline", "verdict": "drained"}
+    )
+
+
+@pytest.mark.parametrize("write", ["request_drain", "decide"])
+async def test_a_drain_canceled_mid_write_still_closes_the_waiting_gate(tmp_path, write):
+    """대기 중인 run 에는 플래그를 읽을 구동기가 없다 — 끊겨도 게이트를 닫고 세고 나서 끊긴다."""
+    registry = mission.metrics()
+    runs, _, run_id = await mission.parked(tmp_path, metrics=registry)
+    held = Held(getattr(runs.store, write))
+    setattr(runs.store, write, held)
+
+    await cancel_while_held(held, runs.drain(run_id))
+
+    assert runs.store.get(run_id).status == "stopped"
+    assert drained_count(registry) == 1.0
+
+
+async def test_an_expiry_canceled_mid_write_still_counts_the_closed_gate(tmp_path):
+    """닫기가 기록된 뒤 끊겨도 로컬 상태 · 메트릭을 맞추고 끊긴다 — 다음 훑기는 그 run 을
+    고르지 않는다."""
+    registry = mission.metrics()
+    runs, run_id = await parked_mission(tmp_path, registry, approval_timeout_s=TIMEOUT_S)
+    use_clock(runs, Clock(deadline_of(runs, run_id)))
+    held = Held(runs.store.decide)
+    runs.store.decide = held  # type: ignore[method-assign]
+
+    await cancel_while_held(held, runs.expire_gates())
+
+    assert runs.store.get(run_id).status == "stopped"
+    assert timeouts(registry, "research-pipeline") == 1.0

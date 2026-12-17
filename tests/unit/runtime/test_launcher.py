@@ -1898,9 +1898,11 @@ async def test_a_start_canceled_while_naming_its_replica_waits_for_the_name_writ
     starting = asyncio.create_task(agents.start(manifest(), deployment=TEST_DEPLOYMENT))
     await until(names.entered.is_set)
 
-    starting.cancel()
-    await spin(5)
-    assert not starting.done(), "이름 쓰기가 끝나기 전에 취소가 올라왔다"
-    names.release.set()
+    try:
+        starting.cancel()
+        await spin(5)
+        assert not starting.done(), "이름 쓰기가 끝나기 전에 취소가 올라왔다"
+    finally:
+        names.release.set()  # 단언이 실패해도 막힌 worker 를 30초 붙잡지 않는다
     with pytest.raises(asyncio.CancelledError):
         await starting

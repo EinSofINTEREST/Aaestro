@@ -7,7 +7,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -15,6 +18,8 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.run import RunManager, RunStatus, ServiceRunner
 from aaestro.orchestrator.runstore import (
     LIVE_STATUSES,
+    Gate,
+    GateDecision,
     InheritedSpace,
     InMemoryRunStore,
     RunRecord,
@@ -937,3 +942,70 @@ def test_deeply_nested_json_in_a_run_row_is_permanent_stor_003(tmp_path, read, c
 
     assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
     assert isinstance(caught.value.__cause__, RecursionError)
+
+
+# --- 메모리 저장소의 스레드 안전 (#996) ------------------------------------------
+
+
+class MeetBeforeWrite(dict):
+    """두 스레드가 확인 (``get`` · ``in``) 을 함께 지나게 한다 — 잠금이 없으면 둘 다 확인을
+    지나 쓴다.
+
+    잠금이 있으면 둘째는 첫째가 끝날 때까지 들어오지 못해 기다림이 끊기고 (``timeout``) 그대로 간다.
+    """
+
+    def __init__(self, data: dict) -> None:
+        super().__init__(data)
+        self.barrier = threading.Barrier(2, timeout=0.5)
+
+    def _meet(self) -> None:
+        with contextlib.suppress(threading.BrokenBarrierError):
+            self.barrier.wait()
+
+    def get(self, key, default=None):
+        found = super().get(key, default)
+        self._meet()  # 읽은 **뒤에** 만난다 — 앞에서 만나면 먼저 깬 쪽이 쓰고 나서야 둘째가 읽는다
+        return found
+
+    def __contains__(self, key) -> bool:
+        found = super().__contains__(key)
+        self._meet()
+        return found
+
+
+def both_at_once(call) -> list:
+    """RunService 가 저장소를 worker 스레드에서 부른다 — 두 요청이 겹친 것과 같다."""
+    with ThreadPoolExecutor(2) as pool:
+        return [f.result() for f in [pool.submit(call) for _ in range(2)]]
+
+
+def test_two_threads_reopening_the_memory_store_take_the_run_once():
+    store = InMemoryRunStore()
+    store.upsert(record(status="failed"))
+    store._records = MeetBeforeWrite(store._records)  # noqa: SLF001
+
+    taken = both_at_once(lambda: store.reopen("run-1", "me", 100.0, now=1.0))
+
+    assert sorted(taken) == [False, True]
+
+
+def test_two_threads_deciding_the_memory_store_gate_win_once():
+    store = InMemoryRunStore()
+    store.upsert(record())
+    store.park("run-1", "", Gate("g1", "writer", "before", 1, 0.0))
+    store._records = MeetBeforeWrite(store._records)  # noqa: SLF001
+    decision = GateDecision(verdict="approve", decided_by="alice", decided_at=1.0)
+
+    won = both_at_once(lambda: store.decide("run-1", "g1", decision, owner="me", lease_until=9.0))
+
+    assert sorted(won) == [False, True]
+    assert len(store.decisions("run-1")) == 1
+
+
+def test_two_threads_creating_the_same_memory_run_create_it_once():
+    store = InMemoryRunStore()
+    store._records = MeetBeforeWrite({})  # noqa: SLF001
+
+    created = both_at_once(lambda: store.create(record()))
+
+    assert sorted(created) == [False, True]

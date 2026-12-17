@@ -926,3 +926,40 @@ async def test_close_cancels_a_superseded_driver_still_running():
 
     assert first.cancelled() and second.cancelled()
     assert runs.superseded == set()
+
+
+@pytest.mark.parametrize("make_store", STORES)
+async def test_a_failed_resume_cleanup_held_off_the_loop_leaves_a_newer_resume_running(make_store):
+    """재개 준비가 실패해 임대를 놓은 뒤 failed 기록이 스레드에서 늦는 사이 (#996) 같은 프로세스의
+    새 재개가 그 run 을 다시 가져간다 — 늦은 정리가 새 재개의 running 기록을 failed 로 덮지
+    않는다."""
+    store, clock, reads = make_store(), Clock(), FailingFirstRead()
+    store.upsert(_mission("failed"))
+    runs = _driving(store, "A", clock, reads)
+    entered, held = threading.Event(), threading.Event()
+    real_fail = runs._fail  # noqa: SLF001
+
+    def late_fail(*args: Any) -> None:
+        entered.set()
+        held.wait(10)
+        real_fail(*args)
+
+    runs._fail = late_fail  # type: ignore[method-assign]  # noqa: SLF001
+
+    await runs.resume("m-1")
+    first = runs.drivers["m-1"]
+    await reads.arrived(1)
+    reads.gates[0].set()
+    assert await asyncio.to_thread(entered.wait, 10)
+    await runs.resume("m-1")  # 앞선 시도가 놓은 임대를 다시 가져간다
+    second = runs.drivers["m-1"]
+    await reads.arrived(2)
+    held.set()
+    (outcome,) = await asyncio.gather(first, return_exceptions=True)
+
+    assert isinstance(outcome, AaestroError) and outcome.code == ErrorCode.STOR_002
+    found = store.get("m-1")
+    assert (found.status, found.owner) == ("running", "A")
+    assert found.lease_until > 0.0
+    second.cancel()
+    await asyncio.gather(second, return_exceptions=True)

@@ -276,34 +276,44 @@ def _now() -> str:
 
 
 class InMemoryDeploymentStore(InMemoryNames):
-    """테스트/단일 프로세스용."""
+    """테스트/단일 프로세스용.
+
+    배포 기록도 상속받은 ``_lock`` (이름 표와 같은 RLock) 이 지킨다 — worker 스레드에서
+    불리므로 (#996) 확인과 쓰기 · 순회가 겹치지 않게. 재진입은 ``create`` · ``replace`` →
+    ``upsert`` 때문이다.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self._records: dict[str, DeploymentRecord] = {}
 
     def upsert(self, record: DeploymentRecord) -> None:
-        self._records[record.deployment_id] = record
+        with self._lock:
+            self._records[record.deployment_id] = record
 
     def get(self, deployment_id: str) -> DeploymentRecord | None:
-        return self._records.get(deployment_id)
+        with self._lock:
+            return self._records.get(deployment_id)
 
     def create(self, record: DeploymentRecord) -> bool:
-        """한 프로세스 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
-        if record.deployment_id in self._records:
-            return False
-        self.upsert(record)
-        return True
+        """잠금 안이라 검사와 쓰기 사이에 끼어들 수 없다."""
+        with self._lock:
+            if record.deployment_id in self._records:
+                return False
+            self.upsert(record)
+            return True
 
     def replace(self, seen: DeploymentRecord, record: DeploymentRecord) -> bool:
-        stored = self._records.get(seen.deployment_id)
-        if stored is None or _version(stored) != _version(seen):
-            return False
-        self.upsert(record)
-        return True
+        with self._lock:
+            stored = self._records.get(seen.deployment_id)
+            if stored is None or _version(stored) != _version(seen):
+                return False
+            self.upsert(record)
+            return True
 
     def list(self) -> Sequence[DeploymentRecord]:
-        return sorted(self._records.values(), key=lambda r: r.updated_at)
+        with self._lock:
+            return sorted(self._records.values(), key=lambda r: r.updated_at)
 
 
 _SCHEMA = """
