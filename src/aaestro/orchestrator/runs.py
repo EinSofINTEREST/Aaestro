@@ -13,7 +13,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -524,6 +524,8 @@ class RunService:
             decided_by=decision.decided_by,
             patched_fields=list(decision.patched_fields),
         )
+        if decision.verdict not in RESUMING_VERDICTS:
+            self._close_local(record.run_id)
         metrics = self.submitter.metrics
         if metrics is None:
             return
@@ -531,6 +533,18 @@ class RunService:
         telemetry.approval_decided(verdict=decision.verdict)
         if decision.verdict not in RESUMING_VERDICTS:
             telemetry.run_closed(status=str(RunStatus.STOPPED))
+
+    def _close_local(self, run_id: str) -> None:
+        """닫기가 성공한 자리에서 이 프로세스의 대기 핸들 · 결과를 ``stopped`` 로 맞춘다 (#1052).
+
+        저장소를 다시 읽지 않는다 — 닫혔다는 것을 이미 알고, 재조회가 실패해도 맞춰야 한다.
+        """
+        local = self.submitter.manager.runs.get(run_id)
+        if local is not None and local.status is RunStatus.WAITING_HUMAN:
+            local.status = RunStatus.STOPPED
+        result = self.results.get(run_id)
+        if result is not None and result.status is RunStatus.WAITING_HUMAN:
+            self.results[run_id] = replace(result, status=RunStatus.STOPPED)
 
     @property
     def durable(self) -> bool:
@@ -673,8 +687,35 @@ class RunService:
         return await runtime.steer(run_id, text, by=by, node=node, steer_id=steer_id)
 
     def result_of(self, run_id: str) -> RunResult | None:
-        """완주한 mission 의 결과 — 이 프로세스가 구동한 것만 안다."""
-        return self.results.get(run_id)
+        """완주한 mission 의 결과 — 이 프로세스가 구동한 것만 안다.
+
+        결정 대기로 멈춘 결과는 낡을 수 있다 (#1052) — 게이트가 닫혀 끝났으면 ``stopped`` 로, 다른
+        프로세스가 이어갔으면 버리고 None (조회 API 는 기록으로 답한다).
+        """
+        result = self.results.get(run_id)
+        if result is None or result.status is not RunStatus.WAITING_HUMAN:
+            return result
+        try:
+            recorded = self.store.get(run_id)
+        except Exception as err:  # noqa: BLE001 — 조회는 로컬 값으로 물러난다 (취소는 삼키지 않는다)
+            log.warning(
+                "run record unreadable, keeping local result",
+                run_id=run_id,
+                error_code=err.code if isinstance(err, AaestroError) else None,
+                exception_type=type(err).__name__,
+            )
+            return result
+        if recorded is None or recorded.status == WAITING_HUMAN:
+            return result
+        if recorded.status == str(RunStatus.STOPPED):
+            # 다른 control plane 이 게이트를 닫아 끝났다
+            result = replace(result, status=RunStatus.STOPPED)
+            self.results[run_id] = result
+            return result
+        # 다른 프로세스가 이어가 진행 중이거나 끝냈다 — 그 결과는 이 프로세스가 모르므로 낡은
+        # 대기 결과를 버리고 조회가 기록으로 답하게 한다
+        self.results.pop(run_id, None)
+        return None
 
     async def close(self) -> None:
         """Cancel every driver, wait for their cleanup, then stop the services.

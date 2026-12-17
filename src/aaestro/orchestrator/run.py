@@ -636,7 +636,10 @@ class RunManager:
         Raises:
             AaestroError: NOT_FOUND/``VAL_001`` if the run is unknown.
         """
-        run = self._runs.get(run_id) or self._restore(run_id)
+        run = self._runs.get(run_id)
+        if run is not None and run.status is RunStatus.WAITING_HUMAN:
+            run = self._closed_record(run) or run
+        run = run or self._restore(run_id)
         if run is None:
             raise AaestroError(
                 category=ErrorCategory.NOT_FOUND,
@@ -645,6 +648,33 @@ class RunManager:
                 message="unknown run",
             )
         return run
+
+    def _closed_record(self, run: RunHandle) -> RunHandle | None:
+        """결정 대기 핸들의 run 이 기록에서는 끝났으면 그 기록 핸들 — 아니면 None (#1052).
+
+        대기 중에는 임대 · 슬롯을 쥐지 않아 다른 control plane 이 게이트를 닫거나 이어가 끝내도
+        로컬 핸들은 모른다. 끝 상태의 필드는 기록이 정본이라 핸들을 고치지 않고
+        기록 핸들을 돌려준다.
+        여전히 대기 · 진행 중이면 None. 저장소를 어떤 이유로든 읽지 못하면 None — 조회를 실패시키지
+        않는다 (취소는 삼키지 않는다).
+        """
+        try:
+            recorded = self._restore(run.run_id)
+        except Exception as err:  # noqa: BLE001 — 조회는 로컬 값으로 물러난다
+            log.warning(
+                "run record unreadable, keeping local state",
+                run_id=run.run_id,
+                error_code=err.code if isinstance(err, AaestroError) else None,
+                exception_type=type(err).__name__,
+            )
+            return None
+        if (
+            recorded is None
+            or recorded.status is RunStatus.WAITING_HUMAN
+            or self._is_live(recorded)
+        ):
+            return None
+        return recorded
 
     def recorded(self, run_id: str) -> RunHandle | None:
         """저장소 기록으로 만든 핸들 — 이 프로세스의 핸들을 보지 않는다 (없으면 None)."""
