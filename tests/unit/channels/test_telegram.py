@@ -15,7 +15,7 @@ from structlog.testing import capture_logs
 
 from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import Gateway
-from aaestro.channels.platforms.base import InboundMessage, OutboundMessage
+from aaestro.channels.platforms.base import Button, InboundMessage, OutboundMessage
 from aaestro.channels.platforms.telegram import (
     MAX_RETRY_AFTER_S,
     MAX_TEXT_UNITS,
@@ -89,6 +89,8 @@ class Bot:
             return answer
         if method == "getMe":
             return ok({"id": 1, "is_bot": True})
+        if method == "answerCallbackQuery":
+            return ok(True)
         if method == "sendMessage":
             return ok({"message_id": 777})
         if self.batches:
@@ -191,8 +193,12 @@ async def test_receive_batch_polls_once_then_acknowledges_with_next_offset(bot, 
     assert (await adapter.receive()).delivery_key == "10:13"
 
     first, second = bot.bodies("getUpdates")
-    assert first == {"timeout": POLL_TIMEOUT_S, "allowed_updates": ["message"]}
-    assert second == {"timeout": POLL_TIMEOUT_S, "allowed_updates": ["message"], "offset": 13}
+    assert first == {"timeout": POLL_TIMEOUT_S, "allowed_updates": ["message", "callback_query"]}
+    assert second == {
+        "timeout": POLL_TIMEOUT_S,
+        "allowed_updates": ["message", "callback_query"],
+        "offset": 13,
+    }
 
 
 async def test_close_mid_batch_does_not_acknowledge(bot, adapter):
@@ -646,3 +652,75 @@ async def test_gateway_dm_reaches_agent_and_reply_goes_back_through_send_message
         {"chat_id": 42, "text": "the answer", "reply_parameters": {"message_id": 5}}
     ]
     assert recorded_at_ack == [True]
+
+
+# --- buttons (#1082) -------------------------------------------------------------------------
+
+
+def callback(update_id: int = 1, *, data: object = "approve", query_id: object = "cq1",
+             user_id: object = 42, is_bot: object = False) -> dict[str, object]:  # fmt: skip
+    return {
+        "update_id": update_id,
+        "callback_query": {
+            "id": query_id,
+            "from": {"id": user_id, "is_bot": is_bot},
+            "data": data,
+            "message": {"message_id": 5, "chat": {"id": 10, "type": "private"}},
+        },
+    }
+
+
+async def test_receive_callback_query_maps_to_button_and_answers_it(bot, adapter):
+    bot.batches = [[callback(7)]]
+
+    message = await adapter.receive()
+
+    assert (message.button, message.text, message.user, message.chat) == ("approve", "", "42", "10")
+    assert message.delivery_key == "10:5:cb:cq1"
+    assert message.reply_to == "5"
+    assert bot.bodies("answerCallbackQuery") == [{"callback_query_id": "cq1"}]
+
+
+async def test_callback_query_is_confirmed_by_next_poll_offset(bot, adapter):
+    bot.batches = [[callback(7)], [update(9)]]
+
+    await adapter.receive()
+    await adapter.receive()
+
+    assert bot.bodies("getUpdates")[1]["offset"] == 8
+
+
+@pytest.mark.parametrize(
+    ("bad", "answered"),
+    [(callback(data=""), 1), (callback(data=5), 1), (callback(is_bot=True), 1),
+     (callback(query_id=5), 0), ({"update_id": 3, "callback_query": "x"}, 0)],
+)  # fmt: skip
+async def test_receive_skips_malformed_callback_queries_but_answers_readable_ones(
+    bot, adapter, bad, answered
+):
+    bot.batches = [[bad, update(4, text="next")]]
+
+    message = await adapter.receive()
+
+    assert message.text == "next"
+    assert len(bot.bodies("answerCallbackQuery")) == answered
+
+
+async def test_send_buttons_builds_inline_keyboard(bot, adapter):
+    buttons = (Button("<Yes>", "approve"), Button("No", "reject"))
+    await adapter.send(OutboundMessage(chat="10", reply_to=None, text="ok?", buttons=buttons))
+
+    (body,) = bot.bodies("sendMessage")
+    assert body["reply_markup"] == {"inline_keyboard": [
+        [{"text": "<Yes>", "callback_data": "approve"}],
+        [{"text": "No", "callback_data": "reject"}],
+    ]}  # fmt: skip
+
+
+@pytest.mark.parametrize("button", [Button("", "v"), Button("l", "é" * 33), Button("l", "")])
+async def test_send_buttons_over_limits_refused_before_request(bot, adapter, button):
+    with pytest.raises(AaestroError) as caught:
+        await adapter.send(OutboundMessage(chat="10", reply_to=None, text="t", buttons=(button,)))
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert bot.bodies("sendMessage") == []

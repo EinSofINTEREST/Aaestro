@@ -262,6 +262,12 @@ Rules:
 3. Subscribe to the bot events `message.channels`, `message.groups`, `message.im` and
    `message.mpim`, and invite the bot to the channels it should listen in.
 4. Replies are plain text (markup disabled, `&`, `<`, `>` escaped) in the original thread.
+5. To receive button presses, turn on **Interactivity & Shortcuts** in the app settings (with Socket
+   Mode no Request URL is needed). Presses arrive as `interactive` envelopes, are acknowledged like
+   messages, and the sender must be on the allow list (`CHAN_001` otherwise). Button labels are at most
+   64 characters (and at most 75 after Slack escaping of `&`, `<`, `>`) and values at most 64 bytes;
+   longer ones are refused, not cut, before sending (`VAL_002`). A press by an allow-listed user is
+   not handled yet (section 9).
 
 Slack messages that are skipped without a trace in the store: edits, deletions, joins and other
 subtypes, messages from bots (including the gateway's own replies), and empty text. If Socket Mode
@@ -304,6 +310,10 @@ is disabled for the app, startup fails with `CFG_002`.
 ## 9. Known limits and follow-ups
 
 - Graph run results are not replied, and thread follow-ups do not steer a running run (#367).
+- A button press by an allow-listed user is not handled yet (#1083): the gateway only records it and
+  marks it done, without submitting a run, calling an agent or replying
+  (`test_gateway_drops_allowed_users_button_press_without_run_or_reply` in
+  `tests/unit/channels/test_slack.py`).
 - The store never prunes finished inbox rows (they hold no body, one small row per message).
 - `aaestro validate` does not check channel declarations yet; the gateway reads and rejects bad
   declarations at startup.

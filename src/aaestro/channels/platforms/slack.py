@@ -16,7 +16,11 @@ import structlog
 from websockets.asyncio.client import ClientConnection, connect
 from websockets.exceptions import WebSocketException
 
-from aaestro.channels.platforms.base import InboundMessage, OutboundMessage
+from aaestro.channels.platforms.base import (
+    InboundMessage,
+    OutboundMessage,
+    check_buttons,
+)
 from aaestro.core.errors import (
     NETWORK_RETRY,
     AaestroError,
@@ -36,6 +40,10 @@ API_BASE = "https://slack.com/api"
 HTTP_TIMEOUT_S = 10.0
 MAX_TEXT_CHARS = 4000
 """``chat.postMessage`` 의 권장 상한 — 이스케이프로 늘어난 본문도 이 안으로 자른다."""
+MAX_LABEL_UNITS = 75
+"""Block Kit 버튼 텍스트 상한."""
+MAX_SECTION_CHARS = 3000
+"""Block Kit section 텍스트 상한 — 전체 본문은 최상위 ``text`` (알림 · 접근성 대체) 에 남는다."""
 AUTH_ERRORS = frozenset(
     {"invalid_auth", "not_authed", "token_revoked", "token_expired", "account_inactive",
      "missing_scope", "not_allowed_token_type"}
@@ -170,6 +178,9 @@ class SlackAdapter:
             "mrkdwn": False,
             "parse": "none",
         }
+        if message.buttons:
+            check_buttons(message.buttons)
+            body["blocks"] = _blocks(message.text, message.buttons)
         if message.reply_to is not None:
             body["thread_ts"] = message.reply_to
         answer = await self._call("chat.postMessage", self._bot_token, body)
@@ -321,6 +332,8 @@ def _frame(raw: str | bytes) -> dict[str, Any] | None:
 
 def _message(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
     """The human message in an envelope, or ``None`` and a closed-set skip reason."""
+    if frame.get("type") == "interactive":
+        return _press(frame)
     if frame.get("type") != "events_api":
         return None, "not_events_api"
     payload = frame.get("payload")
@@ -360,11 +373,87 @@ def _message(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
     ), ""
 
 
-def _escaped(text: str) -> str:
+def _press(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
+    """The button press in an ``interactive`` envelope (``block_actions``), or a skip reason."""
+    payload = frame.get("payload")
+    if not isinstance(payload, dict) or payload.get("type") != "block_actions":
+        return None, "not_block_actions"
+    user, team, channel = payload.get("user"), payload.get("team"), payload.get("channel")
+    container, message = payload.get("container"), payload.get("message")
+    actions = payload.get("actions")
+    # 조직 설치 앱은 team 이 null — user.team_id 로 물러나고 없으면 빈 값 (키는 채널 · ts 가 가른다)
+    if not (isinstance(user, dict) and isinstance(channel, dict)
+            and isinstance(container, dict) and isinstance(actions, list) and actions
+            and isinstance(actions[0], dict)):  # fmt: skip
+        return None, "malformed"
+    thread = message.get("thread_ts") if isinstance(message, dict) else None
+    action = actions[0]
+    if action.get("type") != "button":  # overflow · select 등은 버튼 입력이 아니다
+        return None, "not_button"
+    team_id = (team if isinstance(team, dict) else user).get(
+        "id" if isinstance(team, dict) else "team_id"
+    )
+    team_id = team_id if isinstance(team_id, str) else ""
+    values = (channel.get("id"), user.get("id"), container.get("message_ts"),
+              action.get("value"), action.get("action_ts"))  # fmt: skip
+    strings = [value for value in values if isinstance(value, str) and value]
+    if len(strings) != len(values):
+        return None, "malformed"
+    chat, user_id, message_ts, value, action_ts = strings
+    anchor = thread if isinstance(thread, str) else message_ts
+    return InboundMessage(
+        platform="slack",
+        # 같은 눌림의 재전달은 새 envelope 이어도 같은 키 — action_ts 가 눌림마다 다르다
+        delivery_key=f"{team_id}:{chat}:{message_ts}:{action_ts}",
+        conversation_key=f"{chat}:{anchor}",
+        chat=chat,
+        user=user_id,
+        is_direct=chat.startswith(
+            "D"
+        ),  # block_actions 에는 channel_type 이 없다 — DM id 는 D 로 시작
+        text="",
+        reply_to=anchor,
+        button=value,
+    ), ""
+
+
+def _blocks(text: str, buttons: tuple[Any, ...]) -> list[dict[str, Any]]:
+    """Section + one actions block; ``action_id`` is the index, the value is opaque."""
+    labels = [button.label.translate(_ESCAPES) for button in buttons]
+    if any(
+        len(label) > MAX_LABEL_UNITS for label in labels
+    ):  # 이스케이프로 늘어난 라벨도 자르지 않는다
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="channel buttons exceed the platform limits",
+        )
+    elements = [
+        {
+            "type": "button",
+            "action_id": f"b{index}",
+            "text": {"type": "plain_text", "text": label},
+            "value": button.value,
+        }
+        for index, (button, label) in enumerate(zip(buttons, labels, strict=True))
+    ]
+    actions = {"type": "actions", "elements": elements}
+    if not text:  # section 텍스트는 최소 1자 — 본문이 없으면 버튼만 보낸다
+        return [actions]
+    return [
+        {
+            "type": "section",
+            "text": {"type": "plain_text", "text": _escaped(text, MAX_SECTION_CHARS)},
+        },
+        actions,
+    ]
+
+
+def _escaped(text: str, limit: int = MAX_TEXT_CHARS) -> str:
     escaped = text.translate(_ESCAPES)
-    if len(escaped) <= MAX_TEXT_CHARS:
+    if len(escaped) <= limit:
         return escaped
-    cut = escaped[:MAX_TEXT_CHARS]
+    cut = escaped[:limit]
     amp = cut.rfind("&")
     # 엔티티 (&amp; 등) 가 반쪽으로 잘리지 않게 — 닫는 ';' 없는 꼬리 '&…' 를 떼어 낸다
     return cut[:amp] if amp != -1 and ";" not in cut[amp:] else cut

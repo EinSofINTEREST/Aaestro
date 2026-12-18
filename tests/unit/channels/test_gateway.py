@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import json
 import sqlite3
 
@@ -278,6 +279,21 @@ async def test_run_restart_replays_pending_message(store, plane, control, metric
 
     (submit,) = plane.paths("POST", "/v1/runs")
     assert json.loads(submit.content)["run_id"] == channel_run_id("ops", "c1:1")
+    assert await store.pending("ops") == []
+
+
+async def test_run_restart_replayed_button_press_is_dropped_not_submitted(
+    store, plane, control, metrics
+):
+    # 눌림을 기록한 뒤 done 전에 죽은 게이트웨이 — 재시작이 눌림을 빈 글의 메시지로 보면 안 된다
+    await store.record("ops", dataclasses.replace(message(), text="", button="approve"))
+    adapter = FakeAdapter()
+
+    async with running(gateway_for(adapter, store, control, metrics)):
+        await until(lambda: count(metrics, "inbound", "completed") == 1)
+
+    assert plane.requests == []
+    assert adapter.sent == []
     assert await store.pending("ops") == []
 
 

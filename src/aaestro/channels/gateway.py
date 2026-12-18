@@ -217,6 +217,10 @@ class Gateway:
                 text_chars=len(message.text),
             )
             return DENIED
+        if message.button is not None:
+            # #1083 이 눌림을 처리할 때 이 가드를 바꾼다 — 그때까지 빈 입력의 run 으로 흘리지 않는다
+            log.info("channel button press dropped, not handled yet")
+            return COMPLETED
         binding = self._channel.spec.binding_for(message.chat, message.is_direct)
         if binding is None:
             log.info("channel message matches no binding", text_chars=len(message.text))

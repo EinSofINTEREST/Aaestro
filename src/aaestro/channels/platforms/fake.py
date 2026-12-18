@@ -8,6 +8,8 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
+from aaestro.channels.platforms.base import check_buttons
+
 if TYPE_CHECKING:
     from collections.abc import Iterable
 
@@ -50,6 +52,7 @@ class FakeAdapter:
         return message
 
     async def send(self, message: OutboundMessage) -> str:
+        check_buttons(message.buttons)  # 실제 어댑터와 같이 상한을 넘는 버튼은 거절한다
         if self.fail_send is not None:
             raise self.fail_send
         self.sent.append(message)

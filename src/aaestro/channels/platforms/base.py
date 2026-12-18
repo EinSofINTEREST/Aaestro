@@ -8,6 +8,13 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+
+MAX_BUTTONS = 8
+MAX_BUTTON_LABEL_CHARS = 64
+MAX_BUTTON_VALUE_BYTES = 64
+"""Telegram ``callback_data`` 상한 (64 바이트) — 두 플랫폼이 같은 값을 쓴다."""
+
 
 @dataclass(frozen=True)
 class InboundMessage:
@@ -27,6 +34,8 @@ class InboundMessage:
         text: Message body (untrusted).
         reply_to: Reply anchor (slack ``thread_ts``, telegram ``message_id`` — in a topic
             ``{message_thread_id}:{message_id}``).
+        button: Set when this is a button press, not a typed message — the pressed
+            ``Button.value`` (untrusted); ``text`` is empty then.
     """
 
     platform: str
@@ -37,6 +46,36 @@ class InboundMessage:
     is_direct: bool
     text: str = field(repr=False)
     reply_to: str
+    button: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True)
+class Button:
+    """One selectable button — ``label`` is shown, ``value`` comes back when it is pressed.
+
+    선택 버튼 하나. 라벨 · 값은 신뢰하지 않는 입력과 같이 다룬다 (이스케이프 · 길이 상한).
+    """
+
+    label: str = field(repr=False)
+    value: str = field(repr=False)
+
+
+def check_buttons(buttons: tuple[Button, ...]) -> None:
+    """Refuse buttons over the platform-safe limits — nothing is silently cut.
+
+    상한을 넘으면 보내기 전에 ``VAL_002`` 로 거절한다. 값 · 라벨은 에러에 싣지 않는다.
+    """
+    valid = len(buttons) <= MAX_BUTTONS and all(
+        0 < len(b.label) <= MAX_BUTTON_LABEL_CHARS
+        and 0 < len(b.value.encode("utf-8", "surrogatepass")) <= MAX_BUTTON_VALUE_BYTES
+        for b in buttons
+    )
+    if not valid:
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="channel buttons exceed the platform limits",
+        )
 
 
 @dataclass(frozen=True)
@@ -49,6 +88,7 @@ class OutboundMessage:
     chat: str
     reply_to: str | None
     text: str = field(repr=False)
+    buttons: tuple[Button, ...] = ()
 
 
 class Adapter(Protocol):
@@ -66,6 +106,7 @@ class Adapter(Protocol):
       기록되지 않은 메시지가 확인돼 유실된다.
     - 확인 전에 프로세스가 죽으면 플랫폼이 같은 메시지를 다시 줄 수 있다 — 호출자는
       ``delivery_key`` 로 걸러낸다.
+    - 버튼 입력은 ``button`` 이 채워진 ``InboundMessage`` 로 같은 확인 · 중복 제거 계약을 탄다.
     - ``close()`` 는 멱등이고 직전 메시지를 확인하지 않는다. ``close()`` 뒤의 ``receive()`` ·
       ``send()`` 는 계약 밖이다 (정의되지 않음).
     """
