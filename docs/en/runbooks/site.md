@@ -11,8 +11,10 @@ Files: [`deployments/docker/compose.site.yaml`](../../../deployments/docker/comp
 [`deployments/nginx/aaestro.conf`](../../../deployments/nginx/aaestro.conf).
 
 Steps marked **(sudo — not run during review)** need root on the host and were not executed when
-this runbook was written. Every other command below was run against a copy of the stack named
-`aaestro-site-check` with a fake model provider (see [Checking without a real model](#checking-without-a-real-model)).
+this runbook was written. The other commands were not run against the production site: the same
+commands were run against a separate project named `aaestro-site-check` (its own site directory,
+host port 18700, a fake model provider — see [Checking without a real model](#checking-without-a-real-model)).
+The examples below carry the production values instead (`~/.config/aaestro-site`, port 8700).
 
 ## What runs
 
@@ -114,6 +116,27 @@ site() { docker compose --env-file ~/.config/aaestro-site/site.env -f deployment
 Do not run `docker compose config` without `-q` — it prints the values from the env files.
 `site config -q` only checks the file.
 
+Check that the site directory is **outside** the checkout. Inside the containers the secret source
+cannot see host paths, so nothing else stops a site directory under `AAESTRO_SITE_REPO`. Run this
+before every `site up`; it stops with exit 1 when `AAESTRO_SITE_SECRETS` is the checkout or below it
+(symlinks and `..` are resolved first):
+
+```bash
+check_site_dirs() {
+  ( set -a; . "$1"; set +a
+    repo=$(realpath -m -- "$AAESTRO_SITE_REPO"); secrets=$(realpath -m -- "$AAESTRO_SITE_SECRETS")
+    case "$secrets/" in
+      "$repo/"*) echo "refused: AAESTRO_SITE_SECRETS is inside AAESTRO_SITE_REPO" >&2; exit 1 ;;
+    esac
+    echo "ok: secrets directory is outside the repository" )
+}
+check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
+```
+
+Checked: it refused a secrets directory equal to the checkout, below it, reached through `..`, and
+reached through a symlink, and passed one outside it (including a sibling whose name starts with
+the checkout's name).
+
 ## 3. Build the images
 
 ```bash
@@ -126,7 +149,7 @@ Builds `runtime-common` and `agent-base` (agents run on it), then `control-plane
 ## 4. Start
 
 ```bash
-site up -d --wait
+check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
 ```
 
 Check it locally:
@@ -134,21 +157,28 @@ Check it locally:
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/ui/              # 200
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments   # 401
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' ~/.config/aaestro-site/control-plane.env)" \
-  http://127.0.0.1:8700/v1/deployments                                          # 200
+# the token is read from the file and handed to curl on stdin — not in an argument, not in history
+TOKEN=$(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' ~/.config/aaestro-site/control-plane.env)
+api() { curl -s -K- "$@" <<< "header = \"Authorization: Bearer $TOKEN\""; }
+api -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments     # 200
 docker inspect -f '{{.Config.User}}' aaestro-site-control-plane-1               # 1000:1000
 ```
 
 Deploy a graph and run it (this calls the real model):
 
 ```bash
-TOKEN=...   # the control token
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+# api() and TOKEN from above — never type the token on the command line
+api -X POST -H 'content-type: application/json' \
   -d '{"graph":"research-pipeline"}' http://127.0.0.1:8700/v1/deployments
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+api -X POST -H 'content-type: application/json' \
   -d '{"deployment_id":"<id>","input":{"query":"..."}}' http://127.0.0.1:8700/v1/runs
-curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/<run_id>
+api http://127.0.0.1:8700/v1/runs/<run_id>
 ```
+
+`curl -K-` reads its configuration, here the header, from stdin; a here-string is not a process
+argument, and the history keeps `$TOKEN`, not its value. During review the deploy and run calls
+were made against `aaestro-site-check` with the token as a `-H` argument (the form this replaces);
+the `api` wrapper was only checked for syntax, with curl 8.5.0 against a closed local port.
 
 The web UI at `/ui/` loads without a token; paste the control token into its **토큰** field
 and press **연결** ([Web UI](../ui.md)).

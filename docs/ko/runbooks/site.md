@@ -11,8 +11,9 @@ Docker 가 다시 띄운다.
 [`deployments/nginx/aaestro.conf`](../../../deployments/nginx/aaestro.conf).
 
 **(sudo — 검토 중 실행 안 함)** 으로 표시한 단계는 호스트 root 가 필요해 이 runbook 을 쓸 때 실행하지 않았다.
-나머지 명령은 전부 대역 모델 provider 를 끼운 `aaestro-site-check` 라는 이름의 스택 사본으로 실행했다
-([실 모델 없이 확인하기](#실-모델-없이-확인하기)).
+나머지 명령은 운영 사이트에서 돌리지 않았다 — 같은 명령을 별도 프로젝트 `aaestro-site-check` (자기 사이트 디렉토리,
+호스트 포트 18700, 대역 모델 provider — [실 모델 없이 확인하기](#실-모델-없이-확인하기)) 에서 돌렸다. 아래 예시는
+그 명령을 운영 값 (`~/.config/aaestro-site`, 포트 8700) 으로 옮긴 것이다.
 
 ## 무엇이 도는가
 
@@ -109,6 +110,25 @@ site() { docker compose --env-file ~/.config/aaestro-site/site.env -f deployment
 
 `docker compose config` 를 `-q` 없이 돌리지 않는다 — env 파일의 값을 출력한다. `site config -q` 는 파일만 검사한다.
 
+사이트 디렉토리가 checkout **밖** 에 있는지 확인한다. 컨테이너 안의 secret 원천은 호스트 경로를 보지 못하므로,
+`AAESTRO_SITE_REPO` 아래의 사이트 디렉토리를 막는 것은 이 검사뿐이다. `site up` 마다 먼저 돌린다 —
+`AAESTRO_SITE_SECRETS` 가 checkout 과 같거나 그 아래면 exit 1 로 멈춘다 (심볼릭 링크와 `..` 는 먼저 푼다):
+
+```bash
+check_site_dirs() {
+  ( set -a; . "$1"; set +a
+    repo=$(realpath -m -- "$AAESTRO_SITE_REPO"); secrets=$(realpath -m -- "$AAESTRO_SITE_SECRETS")
+    case "$secrets/" in
+      "$repo/"*) echo "refused: AAESTRO_SITE_SECRETS is inside AAESTRO_SITE_REPO" >&2; exit 1 ;;
+    esac
+    echo "ok: secrets directory is outside the repository" )
+}
+check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
+```
+
+확인함: checkout 과 같은 경로, 그 아래, `..` 로 닿는 경로, 심볼릭 링크로 닿는 경로는 거절했고, 밖의 경로
+(checkout 이름으로 시작하는 형제 디렉토리 포함) 는 통과시켰다.
+
 ## 3. 이미지 빌드
 
 ```bash
@@ -121,7 +141,7 @@ make build-site
 ## 4. 기동
 
 ```bash
-site up -d --wait
+check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
 ```
 
 로컬에서 확인:
@@ -129,21 +149,27 @@ site up -d --wait
 ```bash
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/ui/              # 200
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments   # 401
-curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' ~/.config/aaestro-site/control-plane.env)" \
-  http://127.0.0.1:8700/v1/deployments                                          # 200
+# 토큰은 파일에서 읽어 stdin 으로 curl 에 넘긴다 — 인자에도 셸 기록에도 남지 않는다
+TOKEN=$(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' ~/.config/aaestro-site/control-plane.env)
+api() { curl -s -K- "$@" <<< "header = \"Authorization: Bearer $TOKEN\""; }
+api -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments     # 200
 docker inspect -f '{{.Config.User}}' aaestro-site-control-plane-1               # 1000:1000
 ```
 
 그래프를 배포하고 돌린다 (실 모델을 부른다):
 
 ```bash
-TOKEN=...   # control token
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+# 위의 api() 와 TOKEN — 토큰을 명령줄에 치지 않는다
+api -X POST -H 'content-type: application/json' \
   -d '{"graph":"research-pipeline"}' http://127.0.0.1:8700/v1/deployments
-curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+api -X POST -H 'content-type: application/json' \
   -d '{"deployment_id":"<id>","input":{"query":"..."}}' http://127.0.0.1:8700/v1/runs
-curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/<run_id>
+api http://127.0.0.1:8700/v1/runs/<run_id>
 ```
+
+`curl -K-` 는 설정 (여기서는 헤더) 을 stdin 에서 읽는다. here-string 은 프로세스 인자가 아니고, 셸 기록에는 값이
+아니라 `$TOKEN` 이 남는다. 검토 중의 배포 · run 호출은 `aaestro-site-check` 에 토큰을 `-H` 인자로 넘겨 (이것이
+대체하는 형태) 했고, `api` 래퍼는 curl 8.5.0 으로 닫힌 로컬 포트에 대해 문법만 확인했다.
 
 `/ui/` 의 웹 UI 는 토큰 없이 열린다 — **토큰** 칸에 control token 을 넣고 **연결** 을 누른다
 ([Web UI](../ui.md)).

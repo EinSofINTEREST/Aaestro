@@ -71,9 +71,35 @@ def test_no_service_reaches_the_host(path: Path):
         assert service.get("network_mode") != "host", f"{path.name}:{name} 이 host 네트워크를 쓴다"
         if (path.name, name) in SOCKET_HOLDERS:
             continue
-        mounts = service.get("volumes") or []
-        sock = [m for m in mounts if isinstance(m, str) and "docker.sock" in m]
-        assert not sock, f"{path.name}:{name} 이 docker.sock 을 마운트한다"
+        assert not mounts_docker_socket(service), f"{path.name}:{name} 이 docker.sock 을 마운트한다"
+
+
+def mounts_docker_socket(service: dict[str, Any]) -> bool:
+    """짧은 문법 문자열과 긴 문법 매핑 (`source` · `target`) 을 함께 본다."""
+    for mount in service.get("volumes") or []:
+        if isinstance(mount, dict):
+            ends = (str(mount.get("source") or ""), str(mount.get("target") or ""))
+        else:
+            ends = (str(mount),)
+        if any("docker.sock" in end for end in ends):
+            return True
+    return False
+
+
+@pytest.mark.parametrize(
+    "volume",
+    [
+        '"/var/run/docker.sock:/var/run/docker.sock"',
+        "{type: bind, source: /var/run/docker.sock, target: /var/run/docker.sock}",
+        "{type: bind, source: /run/docker.sock, target: /sock}",
+    ],
+)
+def test_socket_guard_catches_both_mount_syntaxes(tmp_path: Path, volume: str):
+    """검출력 — 긴 문법 매핑으로 적은 소켓 마운트도 걸린다."""
+    broken = tmp_path / "compose.yaml"
+    broken.write_text(f"services:\n  a:\n    volumes: [{volume}]\n", "utf-8")
+
+    assert mounts_docker_socket(services(broken)["a"])
 
 
 TOKEN_REF = re.compile(r"^\$\{(?P<var>[A-Z0-9_]+):-(?P<default>[^}]*)\}$")
@@ -126,7 +152,8 @@ def test_shared_token_variable_with_distinct_defaults_is_caught(tmp_path: Path):
 # --- 상시 사이트 (#1096) -------------------------------------------------------
 
 SECRET_NAME = re.compile(r"PASSWORD|TOKEN|SECRET|KEY|DSN|CHECKPOINTER_URL")
-VARIABLE_ONLY = re.compile(r"^\$\{[A-Z0-9_]+(:?[-?][^}]*)?\}$")
+# `${NAME}` · `${NAME:?msg}` · `${NAME?msg}` 만 — `:-` · `-` 기본값은 파일에 적힌 비밀값이다
+VARIABLE_ONLY = re.compile(r"^\$\{[A-Z0-9_]+(:?\?[^}]*)?\}$")
 
 
 def published_hosts(service: dict[str, Any]) -> list[str]:
@@ -180,6 +207,14 @@ def test_site_compose_is_local_only_restarting_and_secret_free():
         ('ports: ["8700:8700"]', "port published on all interfaces"),
         ("ports: [{target: 8700, published: 8700}]", "port published on all interfaces"),
         ("environment: {POSTGRES_PASSWORD: hunter2}", "POSTGRES_PASSWORD has a literal value"),
+        (
+            "environment: {POSTGRES_PASSWORD: '${DB_PASSWORD:-hunter2}'}",
+            "POSTGRES_PASSWORD has a literal value",
+        ),
+        (
+            "environment: {POSTGRES_PASSWORD: '${DB_PASSWORD-hunter2}'}",
+            "POSTGRES_PASSWORD has a literal value",
+        ),
         ('environment: ["AAESTRO_CONTROL_TOKEN=abc"]', "AAESTRO_CONTROL_TOKEN has a literal value"),
     ],
 )
