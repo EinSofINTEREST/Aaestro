@@ -2,13 +2,16 @@ apiVersion: aaestro/v1
 kind: Agent
 metadata:
   name: claude-code
-  version: 0.1.0
+  version: 0.2.0
   description: Claude Code CLI 를 실행기로 쓰는 에이전트
 
 spec:
   model:
     provider: anthropic
     name: claude-opus-5
+    # 운영자 자신의 Claude 구독 토큰으로 Anthropic 에 직결한다 (#1099) — 프록시는 모델 호출을
+    # 종단하지 않고 아래 runtime.egress 의 호스트만 판정한다. 키 · base URL 은 env 에 넣지 않는다
+    credential: subscription
 
   promptset:
     ref: promptsets/claude-code@0.1.0
@@ -22,24 +25,15 @@ spec:
   runtime:
     # 빌드 단계가 굽는 태그와 **같아야** 한다 — 다르면 배포가 거절한다 (#266).
     # 재료는 저장소가 아니라 스토어에 있다: examples/materials/claude-code 를 시드로 올린다
-    image: aaestro/agent-claude-code:0.1.0
+    image: aaestro/agent-claude-code:0.2.0
     resources:
       cpu: "1.0"
       memory: 2Gi
+    # claude setup-token 이 만드는 구독 토큰 — 사이트 비밀값 디렉토리에서 env 로 들어간다.
+    # env 라 회수하려면 재배포한다. 운영자 자신의 구독만 넣는다 (docs/en/api.md)
     env_allowlist:
-      - ANTHROPIC_API_KEY
-
-    volumes:
-      # Claude Code 는 API 키 대신 구독 자격증명으로도 인증한다. 그 경우
-      # 이 경로가 필요하다 — **읽기 전용**이며, 02 Volumes 규칙대로 명시
-      # 선언한다. 에이전트 간 공유 금지 대상이다.
-      # 실제로 마운트되는 볼륨은 `aaestro-claude-code.claude-credentials` 다
-      # (runtime 이 `aaestro-<agent>.<name>` 으로 가른다). 이 이름으로 미리 채운다 —
-      # `claude-credentials` 를 채우면 빈 새 볼륨이 붙어 인증이 에러 없이 실패한다:
-      #   docker volume create aaestro-claude-code.claude-credentials
-      #   docker run --rm --user 0 --entrypoint sh \
-      #     -v aaestro-claude-code.claude-credentials:/dst -v "$HOME/.claude:/src:ro" \
-      #     aaestro/agent-base:0.1.0 -c 'cp -a /src/. /dst/ && chown -R 1000:1000 /dst'
-      - name: claude-credentials
-        mount_path: /tmp/.claude
-        read_only: true
+      - CLAUDE_CODE_OAUTH_TOKEN
+    # 모델 호출 (api.anthropic.com) · 토큰 교환 (platform.claude.com) — CONNECT 호스트 판정
+    egress:
+      - api.anthropic.com
+      - platform.claude.com

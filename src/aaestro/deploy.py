@@ -1450,8 +1450,9 @@ class DeployValidator:
         """
         findings = []
         for name, manifest in self.manifests.items():
+            direct = manifest.spec.model.credential == "subscription"
             for provider in sorted(manifest.spec.model.providers()):
-                problem = self._provider_problem(provider)
+                problem = self._provider_problem(provider, direct=direct)
                 if problem is not None:
                     findings.append(
                         Finding(
@@ -1465,11 +1466,14 @@ class DeployValidator:
             findings.extend(self._check_node_models(topology))
         return findings
 
-    def _provider_problem(self, provider: str) -> str | None:
-        """provider 하나가 배포 가능한지 — 문제가 있으면 그 메시지."""
+    def _provider_problem(self, provider: str, *, direct: bool = False) -> str | None:
+        """provider 하나가 배포 가능한지 — 문제가 있으면 그 메시지.
+
+        ``direct`` (구독 직결, #1099) 는 프록시가 모델 호출을 종단하지 않아 upstream 을 묻지 않는다.
+        """
         if provider not in MODEL_PROVIDERS:
             return f"unknown model provider: {provider}"
-        if self.providers is not None and provider not in self.providers:
+        if not direct and self.providers is not None and provider not in self.providers:
             return f"model provider is not an egress proxy upstream: {provider}"
         return None
 

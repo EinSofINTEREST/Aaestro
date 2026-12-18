@@ -544,7 +544,7 @@ skill 디렉토리 안의 것을 **실행하거나 import 하지 않습니다**.
 포함). ref 단위로 좁히는 것은 #435 입니다. 프레임워크는 `scripts/` 를 실행하지 않습니다 — `spec.entrypoint` 없는
 에이전트에 `scripts/` 가 든 skill 의 팩을 붙이면 배포 검증이 **경고** 합니다. 커스텀 entrypoint · echo 실행기는
 skill 을 노출하지 않으므로 기동 시 `skillpacks declared but not loaded by this executor` 를 WARN 으로 남깁니다.
-claude-code 에이전트 쪽 표준 경로 배치 · 자격증명 볼륨 · 실 스택 확인은 #374 에 남습니다.
+claude-code 에이전트 쪽 표준 경로 배치 · 실 스택 확인은 #374 에 남습니다 (자격증명은 볼륨이 아니라 구독 토큰 env 입니다, #1099).
 
 ## 그래프
 
@@ -875,6 +875,11 @@ spec:
     fallbacks:
       - {provider: anthropic, name: claude-haiku-4-5, on: [rate_limit, server_error]}
 ```
+
+`credential: subscription` (기본 `proxy`) 은 운영자 자신의 Claude 구독 토큰으로 로그인하는 커스텀
+entrypoint `anthropic` 에이전트용입니다: 프록시가 모델 호출을 종단하지 않고, runtime 이 `ANTHROPIC_*`
+키 · base URL 을 넣지 않으며, 에이전트는 `runtime.egress` 에 선언한 호스트로 CONNECT 해 Anthropic 에
+닿습니다. fallback 을 받지 않고 override 로 바꿀 수 없습니다 ([api.md](api.md) 참조).
 
 fallback 은 어느 방향으로든 provider 를 넘을 수 있습니다. 다른 provider 의 모델이 시작한 턴(결과를
 기다리는 도구 호출)도 fallback 이 이어받습니다: 대화를 fallback 의 메시지 형식으로 다시 짓습니다.

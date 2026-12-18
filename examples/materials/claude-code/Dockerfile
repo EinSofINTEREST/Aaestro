@@ -32,5 +32,7 @@ ENV PYTHONPATH=/app/src \
 
 # read-only rootfs 전제 — Claude Code 가 쓰는 홈 경로도 tmpfs 로 받는다
 ENV HOME=/tmp
+# 이그레스가 허용한 호스트 (모델 · 토큰 교환) 밖의 텔레메트리 · 업데이트 확인을 끈다 (#1099)
+ENV CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
 
 USER 1000:1000

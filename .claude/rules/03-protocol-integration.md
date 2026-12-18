@@ -319,6 +319,7 @@ Network). 외부로 나가는 호출은 전부 **egress proxy** 를 거치고, �
 | 결정 모델 API | **HTTPS** base URL 로 종단 — 모델 API 와 같은 규칙 ([01](01-architecture.md) Decision Models). HTTP 는 명시된 private 목적지와 명시적 plaintext opt-in(테스트 대역·내부망)에서만 — 둘 다 있어야 하고 루프백도 예외가 아니다 (#595) | 요청 — 결정 provider 이름 (`decision`, #740 — `model` 과 같은 규칙: 선언은 `spec.decision.provider` 뿐, `runtime.egress` · 확장 상한으로 열리지 않는다), 자격증명 주입 |
 | 원격 MCP (sidecar / external) | base URL 로 **종단** | **도구 이름** (`mcp_tool`), 자격증명 주입 |
 | 그 밖의 외부 HTTPS | CONNECT 터널 | 목적지 호스트 (`egress`) |
+| 구독 직결 모델 호출 (`spec.model.credential: subscription`, #1099) | CONNECT 터널 — 종단 · 키 주입 없음 | 목적지 호스트 (`egress` — `runtime.egress` 선언). `model` 판정은 없다 — 운영자 구독 토큰이 에이전트 env 에 있다 (02 Secrets Injection) |
 
 판정 `ask` (#1071): 원격 MCP 도구 (`mcp_tool`) 와 CONNECT 목적지 (`egress`) 는 운영자가 물어보기로 지정할 수
 있다 (01 Access Control 권한 모델 2). 프록시는 `ask` 를 거부와 같이 다룬다 — `403` `ACC_001` (record 모드에서는

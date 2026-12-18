@@ -1176,3 +1176,59 @@ def test_non_finite_resilience_times_are_rejected(extra, value):
         ModelConfig.model_validate({**PRIMARY, **extra(value)})
 
     assert {e["type"] for e in exc_info.value.errors()} == {"finite_number"}
+
+
+# --- 구독 직결 (#1099) ---------------------------------------------------------------
+
+SUBSCRIPTION = {**PRIMARY, "credential": "subscription"}
+
+
+def subscription_manifest(**spec):
+    return manifest_dict(spec={"model": SUBSCRIPTION, "entrypoint": "agent:Custom", **spec})
+
+
+def test_the_model_credential_defaults_to_the_proxy():
+    assert ModelConfig.model_validate(PRIMARY).credential == "proxy"
+
+
+def test_a_subscription_custom_agent_is_accepted():
+    manifest = AgentManifest.model_validate(subscription_manifest())
+
+    assert manifest.spec.model.credential == "subscription"
+
+
+@pytest.mark.parametrize(
+    "model",
+    [
+        {"provider": "openai-compat", "name": "gpt-5", "credential": "subscription"},
+        {**SUBSCRIPTION, "fallbacks": [HAIKU]},
+        {**PRIMARY, "credential": "operator"},
+    ],
+)
+def test_an_invalid_subscription_model_is_rejected(model):
+    with pytest.raises(ValidationError):
+        ModelConfig.model_validate(model)
+
+
+def test_a_subscription_without_an_entrypoint_is_rejected():
+    """기본 루프는 Messages API 키로 부른다 — 구독 토큰을 쓰지 못한다."""
+    doc = manifest_dict(spec={"model": SUBSCRIPTION})
+
+    with pytest.raises(ValidationError, match="requires spec.entrypoint"):
+        AgentManifest.model_validate(doc)
+
+
+def test_an_override_cannot_change_the_credential():
+    with pytest.raises(ValidationError):
+        ModelOverride.model_validate({"credential": "proxy"})
+
+
+@pytest.mark.parametrize(
+    "override",
+    [{"provider": "openai-compat", "name": "gpt-5"}, {"fallbacks": [HAIKU]}],
+)
+def test_an_override_cannot_move_a_subscription_off_its_single_anthropic_model(override):
+    base = ModelConfig.model_validate(SUBSCRIPTION)
+
+    with pytest.raises(ValidationError):
+        base.overridden(ModelOverride.model_validate(override))

@@ -4928,6 +4928,80 @@ def test_agent_env_cannot_smuggle_a_proxy_held_credential(manager):
     assert "CORP_SEARCH_BEARER" not in sidecar_env(manifest.spec.mcp.servers[1], env)
 
 
+# --- 구독 직결 (#1099) ---------------------------------------------------------------
+
+OVERRIDING_KEYS = {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}
+
+
+def subscription_manifest(*, credential: str = "subscription"):
+    from aaestro.core.manifest import AgentManifest
+
+    doc = agent_doc("alpha")
+    doc["spec"]["model"]["credential"] = credential
+    doc["spec"]["entrypoint"] = "agent:Custom"
+    doc["spec"]["runtime"] = {
+        "env_allowlist": ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"]
+    }
+    return AgentManifest.model_validate(doc)
+
+
+def subscription_env(manager, manifest, *, proxied: bool) -> dict[str, str]:
+    from aaestro.runtime.deployments import EgressEndpoints, Provision
+
+    manager.agent_env = {"ANTHROPIC_BASE_URL": "https://api.anthropic.com", "OTHER_URL": "x"}
+    manager.secrets = FakeSecretSource(
+        local={
+            "alpha": {
+                "CLAUDE_CODE_OAUTH_TOKEN": "oauth",
+                "ANTHROPIC_AUTH_TOKEN": "bearer",
+                "ANTHROPIC_API_KEY": "k",
+            }
+        }
+    )
+    wiring: dict[str, str] = {}
+    if proxied:
+        manager.egress = EgressEndpoints(
+            connect_url="http://aaestro-egress:8080", providers_url="http://aaestro-egress:8081"
+        )
+        wiring = manager.egress.env_for("alpha", "cred")
+    provision = Provision(env=wiring, mounts=(), a2a_port=None, image=None)
+    return manager._env_for(manifest, provision, "dep")  # noqa: SLF001
+
+
+@pytest.mark.parametrize("proxied", [True, False])
+def test_a_subscription_agent_gets_its_token_and_no_key_that_overrides_it(manager, proxied):
+    """키 · base URL 이 하나라도 남으면 Claude Code 가 구독 대신 그것을 쓴다."""
+    env = subscription_env(manager, subscription_manifest(), proxied=proxied)
+
+    assert not OVERRIDING_KEYS & set(env)
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "oauth"
+    assert env["OTHER_URL"] == "x"
+    if proxied:
+        assert env["HTTPS_PROXY"].endswith("@aaestro-egress:8080"), "CONNECT 판정은 그대로다"
+
+
+def test_an_agent_without_the_subscription_keeps_its_wiring(manager):
+    env = subscription_env(manager, subscription_manifest(credential="proxy"), proxied=True)
+
+    assert env["ANTHROPIC_API_KEY"] == "cred", "키 자리에는 신원을 싣는다"
+    assert env["ANTHROPIC_BASE_URL"] == "http://aaestro-egress:8081/anthropic"
+    assert env["ANTHROPIC_AUTH_TOKEN"] == "bearer"
+
+
+def test_a_subscription_agent_is_not_checked_against_the_proxy_upstreams(manager):
+    """프록시가 anthropic 을 중계하지 않아도 구독 에이전트는 배포된다 — 선언 안 한 쪽은 거절."""
+    from aaestro.runtime.deployments import _check_proxy_upstreams
+
+    topology = manager.catalog.graph("two")
+    relayed = (frozenset({"openai-compat"}), frozenset())
+
+    _check_proxy_upstreams(topology, [subscription_manifest()], relayed)
+    with pytest.raises(AaestroError) as caught:
+        _check_proxy_upstreams(topology, [subscription_manifest(credential="proxy")], relayed)
+
+    assert caught.value.code == ErrorCode.VAL_002
+
+
 def test_the_proxy_wiring_points_remote_mcp_at_the_termination():
     from aaestro.protocols.mcp.transport import MCP_PROXY_URL_ENV
     from aaestro.runtime.deployments import EgressEndpoints

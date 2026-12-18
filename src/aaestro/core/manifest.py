@@ -316,6 +316,24 @@ class ModelConfig(BaseModel):
     fallbacks: tuple[FallbackModel, ...] = ()
     retry: ModelRetry | None = None
     circuit: CircuitDeclaration | None = None
+    credential: Literal["proxy", "subscription"] = "proxy"
+    """모델 자격이 어디서 오는가 (#1099).
+
+    ``proxy`` (기본) 는 이그레스 프록시가 provider 를 종단하고 운영자 키를 주입한다.
+    ``subscription`` 은 에이전트가 운영자 자신의 구독 토큰 (env) 으로 provider 에 직결한다 —
+    프록시는 모델 호출을 종단하지 않고 호스트 판정 (CONNECT, ``runtime.egress``) 만 한다.
+    노드 · 배포 override 로는 바꾸지 못한다 (``ModelOverride`` 에 이 키가 없다).
+    """
+
+    @model_validator(mode="after")
+    def _subscription_is_single_anthropic(self) -> ModelConfig:
+        """구독 직결은 Anthropic 단일 모델만 — fallback 은 자격이 다른 길이 섞인다."""
+        if self.credential == "subscription":
+            if self.provider != "anthropic":
+                raise ValueError("credential subscription requires provider anthropic")
+            if self.fallbacks:
+                raise ValueError("credential subscription does not take fallbacks")
+        return self
 
     @model_validator(mode="after")
     def _distinct_models(self) -> ModelConfig:
@@ -1003,6 +1021,13 @@ class AgentSpec(BaseModel):
     a2a: A2ASpec = Field(default_factory=A2ASpec)
     runtime: RuntimeSpec = Field(default_factory=RuntimeSpec)
     entrypoint: str | None = None
+
+    @model_validator(mode="after")
+    def _subscription_needs_entrypoint(self) -> AgentSpec:
+        """기본 루프는 Messages API 키로 부른다 — 구독 토큰을 쓰는 것은 커스텀 실행기뿐이다."""
+        if self.model.credential == "subscription" and self.entrypoint is None:
+            raise ValueError("model credential subscription requires spec.entrypoint")
+        return self
 
     @field_validator("promptset")
     @classmethod

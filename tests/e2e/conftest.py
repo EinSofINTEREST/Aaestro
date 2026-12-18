@@ -65,6 +65,8 @@ def write_secrets(directory: Path) -> Path:
     for scope, key, value in (
         ("global", "ANTHROPIC_API_KEY", "e2e-fake-key"),
         ("groups/research", "SEARCH_API_KEY", "e2e-search-key"),
+        # claude-code 는 구독 토큰을 local 스코프로 받는다 (#1099) — 대역 값이다
+        ("agents/claude-code", "CLAUDE_CODE_OAUTH_TOKEN", "e2e-fake-oauth-token"),
     ):
         folder = root / scope
         folder.mkdir(parents=True, exist_ok=True)

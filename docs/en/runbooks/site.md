@@ -273,6 +273,30 @@ Checked: `DELETE`, `site down`, `site up -d --wait` kept a completed run's recor
   out, so their model calls fail. `site start egress-proxy` resumes. (Not exercised during review.)
 - Set a spending limit on the provider's side; the stack has no budget of its own.
 
+## Claude subscription instead of an API key
+
+The reference `claude-code` agent does not use the model key above. Its manifest declares
+`spec.model.credential: subscription` (#1099): it calls Anthropic directly with **your own** Claude
+subscription, and those calls are billed to that subscription, not to the key in
+`egress-proxy.env`. The egress proxy still decides each destination host (`runtime.egress`:
+`api.anthropic.com`, `platform.claude.com`) but holds no key for it.
+
+1. On your own machine, run `claude setup-token` and copy the printed token.
+2. Put it in `$SITE/agents/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN` with an editor
+   (directory `0700`, file `0600`, owner uid 1000 — the same rules as in section 2). Never put it
+   under `global/` or `groups/`: every agent that lists the key in its allowlist would receive it.
+3. Build and push the agent (`agent-push`, `agent-build`, see the README) and deploy its graph.
+
+To rotate or revoke, change or delete the file and redeploy the graph — the token lives in the
+container environment, so a running agent keeps the old one until then. Without the file the
+deploy fails with `CFG_002`.
+
+Anthropic's terms apply: use your own subscription with the unmodified Claude Code, and do not
+serve other people's requests with it
+([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)). A public site that
+lets other users submit runs to this agent does exactly that — keep the agent's graph to your own
+use.
+
 ## Checking without a real model
 
 To check a change without spending, run a separate project with a fake provider. Put this
