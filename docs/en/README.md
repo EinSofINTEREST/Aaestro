@@ -26,6 +26,7 @@ framework built on LangGraph.
 | [runbooks/recovery.md](runbooks/recovery.md) | Restoring runs, reindexing memory, backups |
 | [runbooks/access-control.md](runbooks/access-control.md) | Emergency revocation and registry outages |
 | [runbooks/secrets.md](runbooks/secrets.md) | Rotating a secret, moving off the legacy env source, file permissions |
+| [runbooks/site.md](runbooks/site.md) | Running the always-on site: compose stack, secrets directory, nginx, token rotation, cost |
 
 ## Commands
 

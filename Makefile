@@ -1,5 +1,5 @@
 .PHONY: help install lint fmt typecheck test bench test-integration test-e2e check build build-base up down \
-	e2e-up e2e-down clean
+	e2e-up e2e-down build-site clean
 
 UV ?= uv
 RUN := $(UV) run
@@ -70,6 +70,17 @@ build: build-base ## runtime-common · 에이전트 base image + 테스트 echo 
 	docker build -t aaestro/channel-gateway:$(IMAGE_TAG) \
 		--build-arg BASE_TAG=$(IMAGE_TAG) \
 		-f $(DOCKER_DIR)/channel-gateway.Dockerfile .
+
+build-site: build-base ## 상시 사이트 이미지 빌드 (control plane · memory-service · egress-proxy, docs/en/runbooks/site.md)
+	docker build -t aaestro/control-plane:$(IMAGE_TAG) \
+		--build-arg BASE_TAG=$(IMAGE_TAG) \
+		-f $(DOCKER_DIR)/control-plane.Dockerfile .
+	docker build -t aaestro/memory-service:$(IMAGE_TAG) \
+		--build-arg BASE_TAG=$(IMAGE_TAG) \
+		-f $(DOCKER_DIR)/memory-service.Dockerfile .
+	docker build -t aaestro/egress-proxy:$(IMAGE_TAG) \
+		--build-arg BASE_TAG=$(IMAGE_TAG) \
+		-f $(DOCKER_DIR)/egress-proxy.Dockerfile .
 
 up: build-base ## 개발 스택 기동
 	IMAGE_TAG=$(IMAGE_TAG) docker compose -f $(DOCKER_DIR)/compose.yaml up -d --build

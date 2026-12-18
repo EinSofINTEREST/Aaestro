@@ -18,6 +18,10 @@ import yaml
 
 DOCKER_DIR = Path(__file__).resolve().parents[2] / "deployments" / "docker"
 COMPOSE_FILES = sorted(DOCKER_DIR.glob("compose*.yaml"))
+# 상시 사이트 (#1096) — 에이전트는 control plane 이 띄우므로 compose 에 에이전트 서비스가 없다
+SITE_COMPOSE = DOCKER_DIR / "compose.site.yaml"
+# 컨테이너를 띄우는 것이 일이라 소켓을 받는 유일한 서비스 — 호스트 root 상당 (runbooks/site.md)
+SOCKET_HOLDERS = {(SITE_COMPOSE.name, "control-plane")}
 
 
 def services(path: Path) -> dict[str, dict[str, Any]]:
@@ -65,9 +69,37 @@ def test_no_service_reaches_the_host(path: Path):
     """02 Network/Volumes — 호스트 네트워크와 docker.sock 은 격리를 무효로 만든다."""
     for name, service in services(path).items():
         assert service.get("network_mode") != "host", f"{path.name}:{name} 이 host 네트워크를 쓴다"
-        mounts = service.get("volumes") or []
-        sock = [m for m in mounts if isinstance(m, str) and "docker.sock" in m]
-        assert not sock, f"{path.name}:{name} 이 docker.sock 을 마운트한다"
+        if (path.name, name) in SOCKET_HOLDERS:
+            continue
+        assert not mounts_docker_socket(service), f"{path.name}:{name} 이 docker.sock 을 마운트한다"
+
+
+def mounts_docker_socket(service: dict[str, Any]) -> bool:
+    """짧은 문법 문자열과 긴 문법 매핑 (`source` · `target`) 을 함께 본다."""
+    for mount in service.get("volumes") or []:
+        if isinstance(mount, dict):
+            ends = (str(mount.get("source") or ""), str(mount.get("target") or ""))
+        else:
+            ends = (str(mount),)
+        if any("docker.sock" in end for end in ends):
+            return True
+    return False
+
+
+@pytest.mark.parametrize(
+    "volume",
+    [
+        '"/var/run/docker.sock:/var/run/docker.sock"',
+        "{type: bind, source: /var/run/docker.sock, target: /var/run/docker.sock}",
+        "{type: bind, source: /run/docker.sock, target: /sock}",
+    ],
+)
+def test_socket_guard_catches_both_mount_syntaxes(tmp_path: Path, volume: str):
+    """검출력 — 긴 문법 매핑으로 적은 소켓 마운트도 걸린다."""
+    broken = tmp_path / "compose.yaml"
+    broken.write_text(f"services:\n  a:\n    volumes: [{volume}]\n", "utf-8")
+
+    assert mounts_docker_socket(services(broken)["a"])
 
 
 TOKEN_REF = re.compile(r"^\$\{(?P<var>[A-Z0-9_]+):-(?P<default>[^}]*)\}$")
@@ -95,7 +127,9 @@ def assert_tokens_are_per_agent(path: Path) -> None:
     assert len(set(defaults)) == len(defaults), f"{path.name}: 토큰 default 가 겹친다 {refs}"
 
 
-@pytest.mark.parametrize("path", COMPOSE_FILES, ids=lambda p: p.name)
+@pytest.mark.parametrize(
+    "path", [p for p in COMPOSE_FILES if p != SITE_COMPOSE], ids=lambda p: p.name
+)
 def test_agent_services_do_not_share_a_control_token(path: Path):
     """#413 — 토큰이 하나면 한 에이전트의 토큰으로 다른 에이전트의 Control API 가 열린다."""
     assert_tokens_are_per_agent(path)
@@ -113,3 +147,87 @@ def test_shared_token_variable_with_distinct_defaults_is_caught(tmp_path: Path):
 
     with pytest.raises(AssertionError, match="변수가 겹친다"):
         assert_tokens_are_per_agent(broken)
+
+
+# --- 상시 사이트 (#1096) -------------------------------------------------------
+
+SECRET_NAME = re.compile(r"PASSWORD|TOKEN|SECRET|KEY|DSN|CHECKPOINTER_URL")
+# `${NAME}` · `${NAME:?msg}` · `${NAME?msg}` 만 — `:-` · `-` 기본값은 파일에 적힌 비밀값이다
+VARIABLE_ONLY = re.compile(r"^\$\{[A-Z0-9_]+(:?\?[^}]*)?\}$")
+
+
+def published_hosts(service: dict[str, Any]) -> list[str]:
+    """서비스가 호스트에 게시하는 포트마다 바인드 주소 (없으면 빈 문자열 — 모든 인터페이스)."""
+    hosts = []
+    for port in service.get("ports") or []:
+        if isinstance(port, dict):
+            hosts.append(str(port.get("host_ip") or ""))
+            continue
+        # "127.0.0.1:8700:8700" · "8700:8700" · "8700" — 마지막 두 조각이 호스트 · 컨테이너 포트.
+        # 보간 (`${PORT:-8700}`) 안의 ':' 는 구분자가 아니다
+        parts = re.sub(r"\$\{[^}]*\}", "0", str(port)).rsplit(":", 2)
+        hosts.append(parts[0] if len(parts) == 3 else "")
+    return hosts
+
+
+def environment_items(service: dict[str, Any]) -> list[tuple[str, str]]:
+    raw = service.get("environment") or {}
+    if isinstance(raw, list):
+        return [(item.partition("=")[0], item.partition("=")[2]) for item in raw]
+    return [(str(key), "" if value is None else str(value)) for key, value in raw.items()]
+
+
+def site_problems(path: Path) -> list[str]:
+    """사이트 compose 가 어긴 규칙 — 밖으로 열린 포트, 재시작 정책 누락, 적어 넣은 비밀값."""
+    problems = []
+    for name, service in services(path).items():
+        for host in published_hosts(service):
+            if host != "127.0.0.1":
+                problems.append(f"{name}: port published on {host or 'all interfaces'}")
+        if service.get("restart") != "unless-stopped":
+            problems.append(f"{name}: restart is not unless-stopped")
+        for key, value in environment_items(service):
+            # 비밀값은 env_file 로만 — 변수 참조가 아닌 값은 파일에 적힌 비밀값이다
+            if SECRET_NAME.search(key) and not VARIABLE_ONLY.match(value):
+                problems.append(f"{name}: {key} has a literal value")
+    return problems
+
+
+def test_site_compose_is_local_only_restarting_and_secret_free():
+    """#1096 — 호스트 포트는 127.0.0.1, 모든 서비스가 재부팅을 넘기고, 비밀값은 파일에 없다."""
+    assert services(SITE_COMPOSE), "사이트 compose 에 서비스가 없다"
+
+    assert site_problems(SITE_COMPOSE) == []
+
+
+@pytest.mark.parametrize(
+    ("snippet", "problem"),
+    [
+        ('ports: ["0.0.0.0:8700:8700"]', "port published on 0.0.0.0"),
+        ('ports: ["8700:8700"]', "port published on all interfaces"),
+        ("ports: [{target: 8700, published: 8700}]", "port published on all interfaces"),
+        ("environment: {POSTGRES_PASSWORD: hunter2}", "POSTGRES_PASSWORD has a literal value"),
+        (
+            "environment: {POSTGRES_PASSWORD: '${DB_PASSWORD:-hunter2}'}",
+            "POSTGRES_PASSWORD has a literal value",
+        ),
+        (
+            "environment: {POSTGRES_PASSWORD: '${DB_PASSWORD-hunter2}'}",
+            "POSTGRES_PASSWORD has a literal value",
+        ),
+        ('environment: ["AAESTRO_CONTROL_TOKEN=abc"]', "AAESTRO_CONTROL_TOKEN has a literal value"),
+    ],
+)
+def test_site_guard_catches_each_violation(tmp_path: Path, snippet: str, problem: str):
+    """검출력 — 규칙을 하나씩 어긴 compose 는 그 사유로 걸린다."""
+    broken = tmp_path / "compose.yaml"
+    broken.write_text(f"services:\n  a:\n    restart: unless-stopped\n    {snippet}\n", "utf-8")
+
+    assert site_problems(broken) == [f"a: {problem}"]
+
+
+def test_site_guard_catches_a_missing_restart_policy(tmp_path: Path):
+    broken = tmp_path / "compose.yaml"
+    broken.write_text("services:\n  a:\n    image: x\n", "utf-8")
+
+    assert site_problems(broken) == ["a: restart is not unless-stopped"]

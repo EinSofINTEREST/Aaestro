@@ -1,0 +1,74 @@
+# 상시 사이트 (#1096) — deployments/docker/compose.site.yaml 이 control plane · memory-service 에 싣는다.
+# 경로는 컨테이너 안의 것이다. 호스트마다 다른 값 (에이전트 네트워크 이름, 프록시 컨테이너 이름) 과
+# 비밀값 (토큰 · checkpoint DSN) 은 compose 가 AAESTRO_<SECTION>__<KEY> 로 덮는다 — 이 파일에 적지 않는다.
+# 절차: docs/en/runbooks/site.md
+runtime:
+  backend: docker
+  network: aaestro-site-agents      # compose 가 AAESTRO_RUNTIME__NETWORK 로 덮는다
+  agent_base_image: aaestro/agent-base:0.1.0
+  default_resources:
+    cpu: "1.0"
+    memory: 1Gi
+  health_check:
+    interval_s: 10
+    timeout_s: 3
+    unhealthy_threshold: 3
+    startup_grace_s: 45
+  # 에이전트의 외부 호출은 전부 이 프록시를 지난다 — 모델 키는 프록시만 쥔다 (02 Secrets Injection)
+  egress_proxy:
+    connect_url: http://aaestro-egress:8080
+    providers_url: http://aaestro-egress:8081
+    providers: [anthropic]
+  # 에이전트 secret 원천 — 저장소 밖 디렉토리를 compose 가 이 경로에 ro 로 마운트한다
+  secrets:
+    source: files
+    dir: /run/aaestro/agent-secrets
+
+orchestrator:
+  checkpointer: postgres            # DSN 은 비밀값 — AAESTRO_ORCHESTRATOR__CHECKPOINTER_URL
+  run_store: /var/lib/aaestro/runs.db
+  deployment_store: /var/lib/aaestro/deployments.db
+  material_store: /var/lib/aaestro/materials.db
+  build_store: /var/lib/aaestro/builds.db
+  access_store: /var/lib/aaestro/access.db
+  # 컨테이너 안에서 모든 인터페이스에 바인드한다 — 호스트에는 compose 가 127.0.0.1 로만 게시한다.
+  # control_token · access_enforcer_token 은 비밀값이라 env 로 넣는다
+  control_host: 0.0.0.0
+  control_port: 8700
+  access_agent_url: http://control-plane:8700
+  max_concurrent_runs: 10
+  max_service_runs: 5
+  node_timeout_s: 300
+  service_defaults:
+    idle_min_delay_s: 30
+    idle_max_delay_s: 600
+    max_failure_streak: 5
+
+protocols:
+  a2a:
+    port_range: [9100, 9199]
+  mcp:
+    startup_timeout_s: 15
+
+registry:
+  backend: filesystem
+  roots:
+    skillsets: ./modules/skillsets
+    promptsets: ./modules/promptsets
+    memorysets: ./modules/memorysets
+    skillpacks: ./modules/skillpacks
+    decisionsets: ./modules/decisionsets
+    agents: ./agents
+    graphs: ./graphs
+    groups: ./groups
+    channels: ./channels
+
+memory:
+  # postgres 백엔드는 pgvector 가 필요하다 — 사이트의 checkpoint DB (postgres:16-alpine) 에는 없다
+  backend: sqlite
+  index_lag_target_s: 5
+
+observability:
+  log_level: INFO
+  log_format: json
+  metrics_port: 9090
