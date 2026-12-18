@@ -22,6 +22,8 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     const response = await fetchImpl(`${baseUrl}${path}`, {
       method,
       headers: headers(),
+      // 로그인 세션 쿠키 (#1101) — 같은 출처에만 싣는다. 토큰이 있으면 헤더가 이긴다
+      credentials: "same-origin",
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await response.text();
@@ -32,6 +34,13 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
 
   return {
     health: () => call("GET", "/v1/health"),
+    // 로그인 (#1101) — 로그인을 끈 control plane 에는 라우트가 없다 (401 · 404 → 꺼짐)
+    loginStatus: () => call("GET", "/v1/login").catch((err) => {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 404)) return { enabled: false, user: null };
+      throw err;
+    }),
+    login: (username, password) => call("POST", "/v1/login", { username, password }),
+    logout: () => call("POST", "/v1/logout"),
     // 카탈로그 (#240)
     agents: () => call("GET", "/v1/agents"),
     agent: (name) => call("GET", `/v1/agents/${encodeURIComponent(name)}`),

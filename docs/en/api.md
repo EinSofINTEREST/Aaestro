@@ -97,6 +97,37 @@ above whatever the path or method: a route that exists, one that does not, a wro
 trailing slash all answer alike, so the route table cannot be enumerated. The refusal text is
 the same for every audience. Each route then narrows further to its own caller.
 
+### Login sessions (web UI)
+
+When `orchestrator.login_users_file` is set (#1101), the control plane also accepts a **session
+cookie** wherever it accepts the control token, with the same rights. Without that setting the
+routes below do not exist — they answer like any other unknown path — and nothing else changes.
+
+| Route | Credential | Answer |
+|---|---|---|
+| `GET /v1/login` | none | `{"enabled": true, "user": <name or null>}` — `user` is the owner of the cookie this request carried |
+| `POST /v1/login` | none | body `{"username", "password"}`; `204` with `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
+| `POST /v1/logout` | none | `204`; forgets the session and expires the cookie |
+
+- A wrong password and an unknown name get the same `401` `{"detail": "invalid username or password"}`,
+  and both pay for one scrypt hash.
+- After five failures for a name within 15 minutes, that name gets `429` with `Retry-After: 900`
+  until the 15 minutes are over. Unknown names share one counter.
+- The body is capped like every other route (1 MiB). Over-long fields are `VAL_002`.
+- A request that sends `Authorization` is judged by its token alone; the cookie is not consulted.
+- A cookie-authenticated request that changes state (not `GET`, `HEAD`, `OPTIONS`) must send
+  `Content-Type: application/json` or no body. Anything else is `400` `VAL_002` with details
+  `{"field": "content-type", "reason": "not_json"}`. This is the cross-site request guard, on top of
+  `SameSite=Strict`.
+- The account file holds one `name:scrypt$n$r$p$salt$hash` line per account (`aaestro login-hash
+  <name>` prints one). It must be a regular file that group and others cannot write, owned by
+  root or the control plane's user. A malformed line, a repeated name, an empty file or a wrong
+  mode stops the start with `CFG_001`; the error names the line number only.
+- Sessions and failure counts live in process memory: a restart logs everybody out, and two
+  control plane processes do not share them. Logs (`login succeeded` · `login failed` ·
+  `login throttled`) carry `username` only for names in the account file, otherwise `unknown`;
+  never a password, token or cookie. Agent, Memory Service and egress proxy APIs do not accept the cookie.
+
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
 `{"detail": "Not Found"}` with **no** code — unchanged, and on purpose: a codeless `404` means
 "this surface is absent" (the UI and the CLI read it that way), while `NF_001` means "that run or

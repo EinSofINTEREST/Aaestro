@@ -35,6 +35,49 @@ $("#auth").addEventListener("submit", async (event) => {
   await connect();
 });
 
+// 로그인 (#1101) — control plane 이 로그인을 켰을 때만 양식을 보인다. 토큰 연결은 "토큰으로 연결" 에 남는다
+let loginEnabled = false;
+const showSession = (user) => {
+  $("#login").hidden = Boolean(user) || !loginEnabled;
+  $("#session").hidden = !user;
+  $("#session-user").textContent = user || "";
+};
+
+$("#login").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const username = $("#login-username").value.trim();
+  try {
+    await api.login(username, $("#login-password").value);
+  } catch (err) {
+    const tooMany = err instanceof ApiError && err.status === 429;
+    status(tooMany ? "로그인 시도가 너무 많습니다 — 잠시 뒤 다시 시도하세요" : "아이디 또는 비밀번호가 틀렸습니다", true);
+    return;
+  } finally {
+    $("#login-password").value = "";
+  }
+  showSession(username);
+  status("");
+  await connect();
+});
+
+$("#logout").addEventListener("click", async () => {
+  try { await api.logout(); } catch (err) { report(err); return; }
+  showSession(null);
+  $("#health").textContent = "로그아웃됨";
+  $("#health").className = "muted";
+});
+
+async function startSession() {
+  try {
+    const login = await api.loginStatus();
+    loginEnabled = login.enabled === true;
+    showSession(login.user || null);
+  } catch (err) { report(err); }
+  // 로그인을 끈 control plane 은 토큰 연결이 유일한 길이다 — 접어 두지 않는다
+  $("#token-auth").open = !loginEnabled || Boolean($("#token").value);
+  await connect();
+}
+
 async function connect() {
   try {
     await api.health();
@@ -43,9 +86,11 @@ async function connect() {
     $("#health").className = "status-ready";
     await Promise.all([loadCatalog(), loadDeployments(), loadRuns()]);
   } catch (err) {
-    $("#health").textContent = err instanceof ApiError && err.status === 401 ? "토큰 거부" : "연결 실패";
+    const refused = err instanceof ApiError && err.status === 401;
+    if (refused && loginEnabled) showSession(null); // 세션이 끝났거나 없다 — 로그인 양식을 다시 보인다
+    $("#health").textContent = refused ? (loginEnabled ? "로그인 필요" : "토큰 거부") : "연결 실패";
     $("#health").className = "status-failed";
-    report(err);
+    if (!(refused && loginEnabled)) report(err);
   }
 }
 
@@ -1078,4 +1123,4 @@ document.querySelector("#tabs button[data-tab=access]").addEventListener("click"
 
 $("#token").value = sessionStorage.getItem("aaestro.token") || "";
 addRow("edge", ["START", ""]);
-connect();
+startSession();

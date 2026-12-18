@@ -118,6 +118,33 @@ Agent secrets follow [Secrets](secrets.md): `agents/global/<KEY>`, `agents/group
 `agents/agents/<agent>/<KEY>` under the site directory (the control plane sees
 `$SITE/agents` as `/run/aaestro/agent-secrets`).
 
+### Web UI accounts
+
+The control plane mounts `$SITE/login-users` read-only and **will not start without it** — compose
+does not create it, and an empty file is refused (`CFG_001`). Make at least one account before
+`site up`. `aaestro login-hash` asks for the password twice on the terminal (never as an argument)
+and prints one `name:scrypt$…` line:
+
+```bash
+cd "$REPO"
+( umask 077; uv run aaestro login-hash alice >> "$SITE/login-users" )
+chmod 600 "$SITE/login-users"
+sudo chown 1000:1000 "$SITE/login-users"   # only if you are not uid 1000
+```
+
+The file must be a regular file that group and others cannot write, owned by root or uid 1000
+(the container's user); the control plane checks it at start and stops with `CFG_001` (the error
+names the line number only). It is read once, at start:
+
+| To | Do |
+|---|---|
+| Add an account | append a line as above, then `site restart control-plane` |
+| Change a password | delete the name's line, append a new one, then `site restart control-plane` |
+| Revoke an account | delete the name's line, then `site restart control-plane` |
+
+A restart logs every session out. Not run against the live site while writing this; the unit
+tests exercise the file rules and a `login-hash` line logging in.
+
 `site.env` holds no secrets; it tells compose where everything is. Every command below passes it
 with `--env-file`. To shorten them (the shell's `SITE` must be set — set it again in every new shell):
 
@@ -202,8 +229,8 @@ argument, and the history keeps `$TOKEN`, not its value. During review the deplo
 were made against `aaestro-site-check` with the token as a `-H` argument (the form this replaces);
 the `api` wrapper was only checked for syntax, with curl 8.5.0 against a closed local port.
 
-The web UI at `/ui/` loads without a token; paste the control token into its **토큰** field
-and press **연결** ([Web UI](../ui.md)).
+The web UI at `/ui/` loads without a token; log in with an account from `$SITE/login-users`, or
+open **토큰으로 연결**, paste the control token and press **연결** ([Web UI](../ui.md)).
 
 ## 5. Certificate — (sudo — not run during review)
 

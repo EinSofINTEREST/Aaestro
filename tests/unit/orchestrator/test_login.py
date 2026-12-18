@@ -1,0 +1,345 @@
+"""Web UI login: account file, session cookie and throttle (#1101)."""
+
+from __future__ import annotations
+
+import os
+from typing import TYPE_CHECKING
+
+import httpx
+import pytest
+import structlog
+from fastapi.testclient import TestClient
+from structlog.testing import capture_logs
+
+from aaestro.agentd.server import AgentRuntime
+from aaestro.agentd.server import create_app as create_agent_app
+from aaestro.core.agent import TaskResult
+from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.orchestrator import login as login_module
+from aaestro.orchestrator.control import create_app
+from aaestro.orchestrator.login import (
+    MAX_FAILURES,
+    SESSION_COOKIE,
+    THROTTLE_WINDOW_S,
+    LoginOutcome,
+    Logins,
+    hash_password,
+    load_users,
+)
+from aaestro.orchestrator.runstore import InMemoryRunStore
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+TOKEN = "control-secret"  # noqa: S105 — 테스트 토큰
+PASSWORD = "fake-pass-1101"  # noqa: S105 — 가짜 비밀번호
+OWNER = "operator"
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+@pytest.fixture(autouse=True)
+def fresh_logger(monkeypatch):
+    """앞선 테스트가 굳힌 모듈 로거를 바꿔 `capture_logs` 가 이 파일의 로그를 보게 한다."""
+    monkeypatch.setattr(login_module, "log", structlog.get_logger("test"))
+
+
+@pytest.fixture(scope="module")
+def users() -> dict[str, str]:
+    return {OWNER: hash_password(PASSWORD)}
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def logins(users, clock) -> Logins:
+    return Logins(users, ttl_s=60, clock=clock)
+
+
+def client(logins: Logins | None) -> httpx.AsyncClient:
+    app = create_app(InMemoryRunStore(), token=TOKEN, logins=logins)
+    # Secure 쿠키라 https 로 — ASGI 전송은 스킴을 따지지 않는다
+    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://cp")
+
+
+async def logged_in(api: httpx.AsyncClient) -> str:
+    response = await api.post("/v1/login", json={"username": OWNER, "password": PASSWORD})
+    assert response.status_code == 204
+    return response.cookies[SESSION_COOKIE]
+
+
+# --- 계정 파일 ---------------------------------------------------------------------
+
+
+def write_users(path: Path, text: str, mode: int = 0o600) -> str:
+    path.write_text(text, encoding="utf-8")
+    path.chmod(mode)
+    return str(path)
+
+
+def test_load_users_reads_one_account_per_line(tmp_path, users):
+    path = write_users(tmp_path / "users", f"\n{OWNER}:{users[OWNER]}\n")
+
+    assert load_users(path) == users
+
+
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        pytest.param("no-colon-here\n", 1, id="no-separator"),
+        pytest.param("Upper:scrypt$16384$8$1$AAAA$AAAAAAAAAAAAAAAAAAAAAA==\n", 1, id="bad-name"),
+        pytest.param("\nok:md5$abc\n", 2, id="bad-hash"),
+        pytest.param("ok:scrypt$16384$8$1$!!$AAAA\n", 1, id="bad-base64"),
+    ],
+)
+def test_load_users_rejects_a_malformed_line_by_its_number_only(tmp_path, text, line):
+    with pytest.raises(AaestroError) as caught:
+        load_users(write_users(tmp_path / "users", text))
+
+    assert caught.value.code == ErrorCode.CFG_001
+    assert caught.value.details == {"line": line}
+    assert "md5" not in str(caught.value) and "no-colon" not in str(caught.value)
+
+
+def test_load_users_rejects_a_repeated_name_and_an_empty_file(tmp_path, users):
+    line = f"{OWNER}:{users[OWNER]}\n"
+    with pytest.raises(AaestroError) as repeated:
+        load_users(write_users(tmp_path / "a", line + line))
+    with pytest.raises(AaestroError) as empty:
+        load_users(write_users(tmp_path / "b", "\n"))
+
+    assert repeated.value.code == empty.value.code == ErrorCode.CFG_001
+    assert repeated.value.details == {"line": 2}
+
+
+@pytest.mark.parametrize("mode", [0o620, 0o602], ids=["group-writable", "other-writable"])
+def test_load_users_rejects_a_file_others_can_write(tmp_path, users, mode):
+    path = write_users(tmp_path / "users", f"{OWNER}:{users[OWNER]}\n", mode)
+
+    with pytest.raises(AaestroError) as caught:
+        load_users(path)
+
+    assert caught.value.code == ErrorCode.CFG_001
+
+
+def test_load_users_refuses_links_and_missing_files(tmp_path, users):
+    real = write_users(tmp_path / "users", f"{OWNER}:{users[OWNER]}\n")
+    link = tmp_path / "link"
+    link.symlink_to(real)
+
+    for path in (str(link), str(tmp_path / "missing")):
+        with pytest.raises(AaestroError) as caught:
+            load_users(path)
+        assert caught.value.code == ErrorCode.CFG_001
+
+
+def test_load_users_rejects_a_foreign_owner(tmp_path, users, monkeypatch):
+    path = write_users(tmp_path / "users", f"{OWNER}:{users[OWNER]}\n")
+    # 다른 사용자 소유를 흉내 낸다 — 실제 chown 은 root 가 필요하다
+    monkeypatch.setattr(login_module.os, "geteuid", lambda: os.getuid() + 1)
+    if (tmp_path / "users").stat().st_uid == 0:  # pragma: no cover - root 소유는 허용된다
+        pytest.skip("root owns the file")
+
+    with pytest.raises(AaestroError) as caught:
+        load_users(path)
+
+    assert caught.value.code == ErrorCode.CFG_001
+
+
+# --- 로그인 · 세션 -----------------------------------------------------------------
+
+
+async def test_without_the_feature_login_is_a_nonexistent_route():
+    async with client(None) as api:
+        anonymous = await api.post("/v1/login", json={"username": OWNER, "password": PASSWORD})
+        unknown = await api.post("/v1/nowhere", json={})
+        authed = await api.get("/v1/login", headers={"authorization": f"Bearer {TOKEN}"})
+        missing = await api.get("/v1/nowhere", headers={"authorization": f"Bearer {TOKEN}"})
+
+    assert (anonymous.status_code, anonymous.content) == (unknown.status_code, unknown.content)
+    assert anonymous.status_code == 401
+    assert (authed.status_code, authed.content) == (missing.status_code, missing.content)
+    assert authed.status_code == 404
+
+
+async def test_a_login_cookie_reaches_protected_routes(logins):
+    async with client(logins) as api:
+        status_before = (await api.get("/v1/login")).json()
+        response = await api.post("/v1/login", json={"username": OWNER, "password": PASSWORD})
+        runs = await api.get("/v1/runs")
+        status_after = (await api.get("/v1/login")).json()
+
+    assert response.status_code == 204
+    assert runs.status_code == 200
+    assert status_before == {"enabled": True, "user": None}
+    assert status_after == {"enabled": True, "user": OWNER}
+
+
+async def test_the_session_cookie_is_httponly_secure_strict_with_max_age(logins):
+    async with client(logins) as api:
+        response = await api.post("/v1/login", json={"username": OWNER, "password": PASSWORD})
+
+    cookie = response.headers["set-cookie"]
+    parts = {p.strip().split("=")[0].lower(): p.strip() for p in cookie.split(";")}
+    assert cookie.startswith(f"{SESSION_COOKIE}=")
+    assert "httponly" in parts and "secure" in parts
+    assert parts["samesite"].lower() == "samesite=strict"
+    assert parts["path"] == "Path=/"
+    assert parts["max-age"] == "Max-Age=60"
+    assert len(response.cookies[SESSION_COOKIE]) >= 43  # 32 바이트 urlsafe
+
+
+async def test_wrong_password_and_unknown_name_get_the_same_401(logins):
+    async with client(logins) as api:
+        wrong = await api.post("/v1/login", json={"username": OWNER, "password": "nope"})
+        unknown = await api.post("/v1/login", json={"username": "ghost", "password": PASSWORD})
+
+    assert wrong.status_code == unknown.status_code == 401
+    assert wrong.content == unknown.content
+    assert dict(wrong.headers) == dict(unknown.headers)
+    assert SESSION_COOKIE not in wrong.cookies
+
+
+async def test_no_cookie_expired_and_logged_out_sessions_are_401(logins, clock):
+    async with client(logins) as api:
+        assert (await api.get("/v1/runs")).status_code == 401
+
+        await logged_in(api)
+        clock.now += 61
+        expired = await api.get("/v1/runs")
+
+        await logged_in(api)
+        out = await api.post("/v1/logout")
+        after_logout = await api.get("/v1/runs")
+
+    assert expired.status_code == 401
+    assert out.status_code == 204
+    assert (
+        'aaestro_session=""' in out.headers["set-cookie"]
+        or "Max-Age=0" in (out.headers["set-cookie"])
+    )
+    assert after_logout.status_code == 401
+
+
+async def test_a_logged_out_cookie_replayed_is_rejected(logins):
+    async with client(logins) as api:
+        session = await logged_in(api)
+        await api.post("/v1/logout")
+        api.cookies.set(SESSION_COOKIE, session)
+        replayed = await api.get("/v1/runs")
+
+    assert replayed.status_code == 401
+
+
+async def test_a_wrong_bearer_is_not_rescued_by_a_valid_cookie(logins):
+    async with client(logins) as api:
+        await logged_in(api)
+        response = await api.get("/v1/runs", headers={"authorization": "Bearer wrong"})
+
+    assert response.status_code == 401
+
+
+async def test_the_sixth_failure_is_throttled_until_the_window_ends(logins, clock):
+    async with client(logins) as api:
+        for _ in range(MAX_FAILURES):
+            failed = await api.post("/v1/login", json={"username": OWNER, "password": "x"})
+            assert failed.status_code == 401
+        throttled = await api.post("/v1/login", json={"username": OWNER, "password": PASSWORD})
+        clock.now += THROTTLE_WINDOW_S
+        lifted = await api.post("/v1/login", json={"username": OWNER, "password": PASSWORD})
+
+    assert throttled.status_code == 429
+    assert throttled.headers["retry-after"] == str(THROTTLE_WINDOW_S)
+    assert lifted.status_code == 204
+
+
+async def test_unknown_names_share_one_throttle_key(users, clock):
+    logins = Logins(users, clock=clock)
+    for index in range(MAX_FAILURES):
+        result = await logins.login(f"ghost{index}", PASSWORD)
+        assert result.outcome is LoginOutcome.FAILED
+
+    assert (await logins.login("another", PASSWORD)).outcome is LoginOutcome.THROTTLED
+    assert (await logins.login(OWNER, PASSWORD)).outcome is LoginOutcome.SUCCEEDED
+
+
+async def test_logs_carry_no_password_or_cookie_and_only_known_names(logins):
+    with capture_logs() as logs:
+        async with client(logins) as api:
+            session = await logged_in(api)
+            await api.post("/v1/login", json={"username": OWNER, "password": "wrong-secret"})
+            await api.post("/v1/login", json={"username": "ghost-name", "password": PASSWORD})
+
+    text = repr(logs)
+    for secret in (PASSWORD, "wrong-secret", session, "ghost-name"):
+        assert secret not in text
+    events = [(entry["event"], entry.get("username")) for entry in logs]
+    assert ("login succeeded", OWNER) in events
+    assert ("login failed", OWNER) in events
+    assert ("login failed", "unknown") in events
+
+
+async def test_a_cookie_state_change_without_json_is_rejected(logins):
+    async with client(logins) as api:
+        await logged_in(api)
+        form = await api.post(
+            "/v1/runs",
+            content=b"a=b",
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+        typeless = await api.post("/v1/runs", content=b"{}")
+        as_json = await api.post("/v1/runs", json={})
+
+    assert form.status_code == typeless.status_code == 400
+    assert form.json()["error"]["code"] == "VAL_002"
+    assert form.json()["error"]["details"] == {"field": "content-type", "reason": "not_json"}
+    # JSON 이면 CSRF 검사를 지난다 — 그 뒤의 거절은 다른 사유다
+    assert as_json.json().get("error", {}).get("details") != form.json()["error"]["details"]
+
+
+async def test_a_login_body_that_is_not_json_is_a_validation_error(logins):
+    async with client(logins) as api:
+        response = await api.post(
+            "/v1/login", content=b"{not", headers={"content-type": "application/json"}
+        )
+
+    assert response.status_code == 400
+    assert PASSWORD not in response.text
+
+
+def test_agentd_does_not_accept_a_session_cookie(users):
+    """세션은 control plane 의 것이다 — 에이전트의 Control API 는 토큰만 받는다."""
+
+    class Executor:
+        async def execute(self, task):  # pragma: no cover - 인증 거절 경로
+            return TaskResult.completed(task, output={})
+
+    runtime = AgentRuntime(agent="researcher", executor=Executor())
+    api = TestClient(
+        create_agent_app(runtime, token="agent-token"),
+        base_url="https://agent",
+        cookies={SESSION_COOKIE: "any-session"},
+    )
+
+    response = api.get("/v1/tasks")
+
+    assert response.status_code == 401
+
+
+def test_the_account_file_setting_must_be_an_absolute_path():
+    from pydantic import ValidationError
+
+    from aaestro.config import OrchestratorConfig
+
+    with pytest.raises(ValidationError):
+        OrchestratorConfig(login_users_file="login-users")
+    assert OrchestratorConfig(login_users_file="/etc/login-users").login_session_ttl_s == 12 * 3600

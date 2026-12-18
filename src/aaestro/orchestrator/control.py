@@ -59,6 +59,14 @@ from aaestro.http_errors import (
 from aaestro.materials import Materials
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
+from aaestro.orchestrator.login import (
+    LOGIN_PATH,
+    LOGOUT_PATH,
+    SESSION_COOKIE,
+    THROTTLE_WINDOW_S,
+    LoginOutcome,
+    Logins,
+)
 from aaestro.orchestrator.runstore import RESUMING_VERDICTS, WAITING_HUMAN, refuse_version_drift
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
@@ -90,6 +98,11 @@ ChannelRoute = tuple[frozenset[str], re.Pattern[str]]
 """채널 토큰이 닿는 라우트 하나 — 선언한 메서드와 경로 정규식 (전체 일치로 본다)."""
 OPEN_PREFIXES: tuple[OpenRoute, ...] = (("GET", "/ui/"),)
 """화면의 정적 파일 — 인증은 화면이 부르는 `/v1/*` 에 있다."""
+LOGIN_ROUTES: frozenset[OpenRoute] = frozenset(
+    {("GET", LOGIN_PATH), ("POST", LOGIN_PATH), ("POST", LOGOUT_PATH)}
+)
+"""로그인을 켰을 때만 자격 없이 닿는 라우트 (#1101) — 끄면 없는 라우트와 같다."""
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 SSE_MEDIA_TYPE = "text/event-stream"
 RUN_HEADER = "x-aaestro-run"
@@ -266,6 +279,7 @@ def create_app(
     direct: DirectDispatcher | None = None,
     channel_token: str | None = None,
     tasks: ReplicaTasks | None = None,
+    logins: Logins | None = None,
 ) -> FastAPI:
     """Build the Control Plane app.
 
@@ -295,6 +309,8 @@ def create_app(
         token: Bearer token every request must present (#241). None 이면 검사하지
             않는다 — 그것이 안전한지(loopback 인지)는 진입점이 판단한다.
             ``/v1/health`` 만 예외다 (02 API Rules 4 와 같은 이유).
+        logins: Operator accounts for the web UI (#1101). 있으면 `/v1/login` · `/v1/logout` 을 열고
+            유효한 세션 쿠키를 운영자 토큰과 같게 받는다. 없으면 두 라우트는 없는 라우트다.
 
     Returns:
         The FastAPI application.
@@ -331,12 +347,16 @@ def create_app(
     # 전에 본다 — `Depends` 는 본문 파싱보다 늦어 깨진 본문이 인증보다 먼저 거절된다 (#462)
     api = APIRouter(
         route_class=admit_first(
-            _guard_except_cancel(require_token(token, realm="control plane token"))
+            _guard_except_cancel(
+                _or_session(require_token(token, realm="control plane token"), logins)
+            )
         )
     )
     # 채널 게이트웨이가 닿는 라우트만 — 라우팅 전 검사의 허용 패턴도 이 라우터에서 뽑는다
     channel_api = APIRouter(
-        route_class=admit_first(_guard_except_cancel(_operator_or_channel(token, channel_token)))
+        route_class=admit_first(
+            _guard_except_cancel(_or_session(_operator_or_channel(token, channel_token), logins))
+        )
     )
     if token is None and channel_token is not None:
         log.warning(
@@ -583,12 +603,13 @@ def create_app(
         token, access, audiences, enforcer_token, channel_token, _patterns(channel_api)
     )
     if before_routing is not None:
+        before_routing = _or_session(before_routing, logins)
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.
         # 여기서는 청중을 가리고 그 청중이 닿는 경로인지만 본다. 라우트별 검사가 다시 좁힌다
         app.add_middleware(
             AdmitBeforeRouting,
             admit=before_routing,
-            open_routes=OPEN_ROUTES,
+            open_routes=OPEN_ROUTES if logins is None else OPEN_ROUTES | LOGIN_ROUTES,
             open_prefixes=OPEN_PREFIXES,
             render_error=_error_response,
         )
@@ -602,8 +623,114 @@ def create_app(
     )
     app.include_router(api)
     app.include_router(channel_api)
+    if logins is not None:
+        app.include_router(_login_router(logins))
     _mount_ui(app)
     return app
+
+
+class LoginBody(BaseModel):
+    """`POST /v1/login` 본문 — 비밀번호는 응답 · 로그에 싣지 않는다."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    username: str = Field(min_length=1, max_length=256)
+    password: str = Field(min_length=1, max_length=1024)
+
+
+def _login_router(logins: Logins) -> APIRouter:
+    """로그인 · 로그아웃 — 자격 없이 닿고 본문 상한만 본다 (`guard_body`)."""
+    router = APIRouter(route_class=admit_first(guard_body))
+
+    @router.get(LOGIN_PATH)
+    async def login_status(request: Request) -> dict[str, Any]:
+        # 화면이 로그인 양식을 보일지 가르는 신호 — 로그인을 끄면 이 라우트가 없다. `user` 는 이
+        # 요청이 낸 쿠키의 주인뿐이다 (다시 열린 탭이 이름을 보이게)
+        return {"enabled": True, "user": logins.user_of(request.cookies.get(SESSION_COOKIE))}
+
+    @router.post(LOGIN_PATH, status_code=status.HTTP_204_NO_CONTENT)
+    async def login(body: Annotated[Any, Body()]) -> Response:
+        credentials = _parsed(body, LoginBody)
+        result = await logins.login(credentials.username, credentials.password)
+        if result.outcome is LoginOutcome.THROTTLED:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="too many failed logins",
+                headers={"Retry-After": str(THROTTLE_WINDOW_S)},
+            )
+        if result.session is None:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid username or password"
+            )
+        response = Response(status_code=status.HTTP_204_NO_CONTENT)
+        response.set_cookie(
+            SESSION_COOKIE,
+            result.session,
+            max_age=logins.ttl_s,
+            path="/",
+            secure=True,
+            httponly=True,
+            samesite="strict",
+        )
+        return response
+
+    @router.post(LOGOUT_PATH, status_code=status.HTTP_204_NO_CONTENT)
+    async def logout(request: Request) -> Response:
+        logins.logout(request.cookies.get(SESSION_COOKIE))
+        response = Response(status_code=status.HTTP_204_NO_CONTENT)
+        response.delete_cookie(
+            SESSION_COOKIE, path="/", secure=True, httponly=True, samesite="strict"
+        )
+        return response
+
+    return router
+
+
+def _or_session(
+    check: Callable[[Request], None], logins: Logins | None
+) -> Callable[[Request], None]:
+    """``check`` 를 지나거나, Bearer 없이 유효한 세션 쿠키를 낸 요청을 운영자로 받는다 (#1101).
+
+    세션은 control plane 토큰과 같은 권한이다. Bearer 를 냈으면 쿠키를 보지 않는다 — 틀린 토큰을
+    쿠키가 덮지 않게.
+    """
+    if logins is None:
+        return check
+
+    def admit(request: Request) -> None:
+        if "authorization" not in request.headers and (
+            logins.user_of(request.cookies.get(SESSION_COOKIE)) is not None
+        ):
+            _reject_cross_site(request)
+            request.state.submitted_by = "operator"
+            return
+        check(request)
+
+    return admit
+
+
+def _reject_cross_site(request: Request) -> None:
+    """쿠키로 인증한 상태 변경 요청은 JSON 이거나 본문이 없어야 한다 — CSRF 방어.
+
+    다른 출처의 폼 · 단순 요청은 `application/json` 을 보낼 수 없다 (preflight 를 거치는데 CORS 를
+    열지 않았다). SameSite=Strict 쿠키와 겹쳐 두는 두 번째 방어선이다.
+    """
+    if request.method in SAFE_METHODS:
+        return
+    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if media_type == "application/json":
+        return
+    bodiless = request.headers.get("content-length", "0") == "0" and (
+        "transfer-encoding" not in request.headers
+    )
+    if not media_type and bodiless:
+        return
+    raise AaestroError(
+        category=ErrorCategory.VALIDATION,
+        code=ErrorCode.VAL_002,
+        message="cookie-authenticated requests must send json",
+        details={"field": "content-type", "reason": "not_json"},
+    )
 
 
 def _error_response(err: AaestroError) -> JSONResponse:

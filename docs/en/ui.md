@@ -17,20 +17,35 @@ Open `http://127.0.0.1:8700/` — `/` redirects to `/ui/`.
 ## Connecting
 
 The page loads without a token. Whether it can read anything without one depends on the
-control plane: when `orchestrator.control_token` is set, paste it into the **토큰** field and
-press **연결**; when no token is configured (allowed only on a loopback bind) the API is open
-and the page loads its data straight away. The indicator next to the field reports the
-result:
+control plane.
+
+**Log in** (#1101). When the control plane has an account file (`orchestrator.login_users_file`),
+the header shows **아이디** and **비밀번호** fields and a **로그인** button. A correct login sets a
+session cookie; the header then shows your account name and a **로그아웃** button, and the page
+loads its data. The session has the same rights as the control token and lasts
+`orchestrator.login_session_ttl_s` (12 hours by default). When it ends — expiry, logout, or a
+control plane restart — the next call gets `401` and the login form comes back. Five wrong
+attempts for one name within 15 minutes lock that name until the 15 minutes are over. Accounts
+are made with `aaestro login-hash` (see the [site runbook](runbooks/site.md)).
+
+**Connect with the token.** Under **토큰으로 연결**, paste the control token into the **토큰**
+field and press **연결**. When the control plane has no account file this is the only way in, and
+the section is open from the start. A token, when set, is sent instead of the session. When no
+token is configured at all (allowed only on a loopback bind) the API is open and the page loads
+its data straight away. The indicator reports the result:
 
 | Indicator | Meaning |
 |---|---|
-| 미연결 | no token has been submitted yet |
-| 연결됨 | the token works; catalog, deployments, and runs have loaded |
-| 토큰 거부 | the token is missing or wrong (`401`) |
+| 미연결 | nothing has been submitted yet |
+| 연결됨 | the session or the token works; catalog, deployments, and runs have loaded |
+| 로그인 필요 | login is on and there is no valid session or token (`401`) |
+| 로그아웃됨 | you pressed **로그아웃** |
+| 토큰 거부 | login is off and the token is missing or wrong (`401`) |
 | 연결 실패 | the control plane is unreachable |
 
 The token is kept in `sessionStorage`, so it survives a reload and disappears when the tab
-closes. It is never written to disk.
+closes. It is never written to disk. The session cookie is `HttpOnly`, so the page's scripts
+cannot read it.
 
 ## The six tabs
 
@@ -278,6 +293,8 @@ agent (deletion is refused while anything still references it).
 | Symptom | Cause |
 |---|---|
 | 토큰 거부 after entering a token | it does not match `orchestrator.control_token` |
+| Login answers "아이디 또는 비밀번호가 틀렸습니다" for a right password | the line for that name is not in the account file the control plane read at start — it reads the file only once (restart it) |
+| Login answers "로그인 시도가 너무 많습니다" | five failures for that name in 15 minutes — wait for the window to end |
 | 배포 tab shows nothing and deploy fails | `orchestrator.deployment_store` is not configured, so the deployment surface is closed |
 | Save refused with a version message | the content changed but the version did not — bump it |
 | Save refused with "currently deployed" | tear the deployment down first |

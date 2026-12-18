@@ -88,6 +88,35 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 위의 `401` 을 받는다: 있는 라우트, 없는 라우트, 틀린 메서드, 끝에 붙은 `/` 가 모두 같은 답이라 라우트
 표를 열거할 수 없다. 거절 문구는 청중과 무관하게 하나다. 그 뒤 라우트마다 자기 호출자로 더 좁힌다.
 
+### 로그인 세션 (웹 UI)
+
+`orchestrator.login_users_file` 을 설정하면 (#1101) control plane 은 control token 을 받는 모든 곳에서
+**세션 쿠키** 도 같은 권한으로 받는다. 설정이 없으면 아래 라우트는 없다 — 다른 없는 경로와 같이 답하고,
+그 밖에 바뀌는 것은 없다.
+
+| 라우트 | 자격 | 답 |
+|---|---|---|
+| `GET /v1/login` | 없음 | `{"enabled": true, "user": <이름 또는 null>}` — `user` 는 이 요청이 낸 쿠키의 주인 |
+| `POST /v1/login` | 없음 | 본문 `{"username", "password"}`, `204` 와 `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
+| `POST /v1/logout` | 없음 | `204` — 세션을 잊고 쿠키를 만료시킨다 |
+
+- 틀린 비밀번호와 모르는 이름은 같은 `401` `{"detail": "invalid username or password"}` 이고, 둘 다
+  scrypt 해시 한 번의 비용을 치른다.
+- 한 이름으로 15분 안에 다섯 번 실패하면 그 15분이 끝날 때까지 그 이름은 `429` (`Retry-After: 900`) 다.
+  모르는 이름들은 카운터 하나를 같이 쓴다.
+- 본문 상한은 다른 라우트와 같다 (1 MiB). 너무 긴 필드는 `VAL_002` 다.
+- `Authorization` 을 보낸 요청은 토큰으로만 판정한다 — 쿠키를 보지 않는다.
+- 쿠키로 인증한 상태 변경 요청 (`GET` · `HEAD` · `OPTIONS` 가 아닌 것) 은 `Content-Type: application/json`
+  이거나 본문이 없어야 한다. 아니면 `400` `VAL_002` (details `{"field": "content-type", "reason":
+  "not_json"}`) 다. `SameSite=Strict` 위에 두는 교차 사이트 요청 방어다.
+- 계정 파일은 계정마다 `이름:scrypt$n$r$p$salt$hash` 한 줄이다 (`aaestro login-hash <이름>` 이 한 줄을
+  낸다). 일반 파일이고 group · other 가 쓸 수 없어야 하며 소유자는 root 거나 control plane 사용자다.
+  형식이 틀린 줄 · 겹친 이름 · 빈 파일 · 틀린 권한은 기동을 `CFG_001` 로 멈추고, 에러는 줄 번호만 싣는다.
+- 세션과 실패 수는 프로세스 메모리에 있다 — 재시작하면 모두 로그아웃되고, control plane 프로세스 둘은
+  나누지 않는다. 로그 (`login succeeded` · `login failed` · `login throttled`) 의 `username` 은 계정 파일에
+  있는 이름일 때만 그 이름이고 아니면 `unknown` 이다. 비밀번호 · 토큰 · 쿠키는 싣지 않는다. 에이전트 ·
+  Memory Service · 이그레스 프록시 API 는 쿠키를 받지 않는다.
+
 유효한 자격이 있으면 어떤 라우트에도 맞지 않는 경로는 FastAPI 기본 `404`
 `{"detail": "Not Found"}` 이고 코드가 **없다** — 기존 동작이며 의도다: 코드 없는 `404` 는 "그
 표면이 없다" (UI · CLI 가 그렇게 읽는다), `NF_001` 은 "그 run · 리소스가 없다" 를 뜻한다. 틀린
