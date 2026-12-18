@@ -666,6 +666,11 @@ MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "skillpacks", "decision
 IMAGE_CODE_PATH = "/app"
 """base 이미지의 WORKDIR — agentd 매니페스트 · 커스텀 에이전트 코드가 이미지에 실리는 자리."""
 
+SUBSCRIPTION_OVERRIDING_ENV = frozenset(
+    {"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL"}
+)
+"""``credential: subscription`` 에이전트의 env 에서 빼는 키 — 있으면 구독 토큰을 덮는다 (#1099)."""
+
 RUNTIME_OWNED_PATHS: Final[tuple[tuple[str, str], ...]] = (
     # 구체적인 것부터 — /app 아래의 선언 마운트는 image 보다 먼저 맞아야 종류가 정확하다
     (DECLARATION_MOUNT_PATH, "declaration"),
@@ -2931,7 +2936,20 @@ class DeploymentManager:
                     keys=dropped,
                 )
                 infra = {k: v for k, v in infra.items() if k not in terminated}
-        return {**infra, **scoped, **provision.env}
+        env = {**infra, **scoped, **provision.env}
+        if manifest.spec.model.credential == "subscription":
+            # Claude Code 는 API 키 · base URL 이 있으면 구독 토큰 대신 그쪽을 쓴다 — 하나라도
+            # 남으면 구독이 조용히 무시되고 운영자 키 (프록시 종단) 로 돈다 (#1099)
+            dropped = sorted(k for k in SUBSCRIPTION_OVERRIDING_ENV if k in env)
+            if any(k in infra or k in scoped for k in dropped):
+                log.warning(
+                    "model provider keys were not injected into a subscription agent",
+                    deployment_id=deployment_id,
+                    agent=manifest.name,
+                    keys=dropped,
+                )
+            env = {k: v for k, v in env.items() if k not in SUBSCRIPTION_OVERRIDING_ENV}
+        return env
 
     def _memory_for(self, manifest: AgentManifest, provision: Provision) -> MemoryEndpoint | None:
         """Memory Service 주소와 내밀 자격.
@@ -3179,7 +3197,7 @@ def _owned_overlap(mount_path: str) -> str | None:
     """정규화된 ``mount_path`` 가 런타임 소유 경로와 같거나 · 상위 · 하위면 그 종류.
 
     tmpfs 의 **하위** 는 허용한다 — tmpfs 위에 걸린 볼륨은 런타임이 쓰는 내용을 가리지 않고
-    (Docker 는 얕은 마운트부터 건다), 참조 claude-code 의 ``/tmp/.claude`` 가 이 모양이다.
+    (Docker 는 얕은 마운트부터 건다) — ``/tmp/.claude`` 같은 경로다.
     """
     path = PurePosixPath(mount_path)
     for owned, kind in RUNTIME_OWNED_PATHS:
@@ -3228,8 +3246,9 @@ def _providers_of(
     manifest 의 primary · fallback 에, 노드 ``model`` (배포 ``model_overrides`` 가 이미 입혀진 것)
     으로 해석된 모델의 provider 를 더한다. 검증을 지난 뒤라 override 는 해석된다.
     """
-    by_name = {m.name: m for m in manifests}
-    pairs = {(m.name, p) for m in manifests for p in m.spec.model.providers()}
+    # 구독 직결 (#1099) 은 프록시가 모델을 종단하지 않는다 — override 도 credential 을 못 바꾼다
+    by_name = {m.name: m for m in manifests if m.spec.model.credential == "proxy"}
+    pairs = {(m.name, p) for m in by_name.values() for p in m.spec.model.providers()}
     for node in topology.spec.nodes:
         if node.agent is None or node.model is None:
             continue

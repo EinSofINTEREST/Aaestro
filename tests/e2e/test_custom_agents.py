@@ -116,8 +116,11 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
         (REPO_ROOT / "agents" / "claude-code" / "manifest.yaml").read_text(encoding="utf-8")
     )
     manifest["metadata"]["name"] = "e2e-broken"
+    # 시드의 버전 (0.2.0) 을 물려받지 않는다 — 아래 이미지 태그 · 그래프 ref 가 0.1.0 이다
+    manifest["metadata"]["version"] = "0.1.0"
     manifest["spec"]["runtime"]["image"] = "aaestro/agent-e2e-broken:0.1.0"
-    manifest["spec"]["runtime"]["volumes"] = []
+    # 시드의 구독 토큰은 claude-code 의 local 비밀값이라 이름을 바꾼 사본에서는 풀리지 않는다
+    manifest["spec"]["runtime"]["env_allowlist"] = []
     try:
         status, saved = api("PUT", "/v1/agents/e2e-broken", manifest)
         assert status == 200, saved
@@ -185,7 +188,7 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
     deployment_id = None
     try:
         status, saved = api(
-            "PUT", "/v1/graphs/e2e-code", single_node_graph("e2e-code", "agents/claude-code@0.1.0")
+            "PUT", "/v1/graphs/e2e-code", single_node_graph("e2e-code", "agents/claude-code@0.2.0")
         )
         assert status == 200, saved
 
@@ -197,7 +200,7 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
 
         built = cli("agent-build", "claude-code", "--wait", "--timeout-s", str(BUILD_DEADLINE_S))
         assert built.returncode == 0, built.stdout + built.stderr
-        assert json.loads(built.stdout)["image"] == "aaestro/agent-claude-code:0.1.0"
+        assert json.loads(built.stdout)["image"] == "aaestro/agent-claude-code:0.2.0"
 
         # --- 구운 뒤에는 배포되고, 구운 이미지로 돈다
         status, deployment = api("POST", "/v1/deployments", {"graph": "e2e-code"})
@@ -206,7 +209,7 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
         assert deployment["status"] == "ready", deployment
         assert {a["state"] for a in deployment["agents"]} == {"ready"}, deployment
         claude_code = agent_container("claude-code", deployment=deployment_id)
-        assert image_of(claude_code) == "aaestro/agent-claude-code:0.1.0"
+        assert image_of(claude_code) == "aaestro/agent-claude-code:0.2.0"
         loaded = docker(
             "exec",
             claude_code,
@@ -234,4 +237,4 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
             api("DELETE", f"/v1/deployments/{deployment_id}")
         api("DELETE", "/v1/graphs/e2e-code")
         # 구운 이미지를 남기면 다음 실행이 **굽지 않고도** 태그를 찾는다 — 매번 시드에서 굽는다
-        docker("rmi", "-f", "aaestro/agent-claude-code:0.1.0", check=False)
+        docker("rmi", "-f", "aaestro/agent-claude-code:0.2.0", check=False)

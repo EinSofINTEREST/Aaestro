@@ -312,6 +312,8 @@ def test_runbooks_reference_real_cli_commands():
         "aaestro replay",
         "aaestro memory reindex",
         "aaestro decision calibrate",
+        "aaestro agent-push",
+        "aaestro agent-build",
     }
     text = "\n".join(
         p.read_text(encoding="utf-8")
@@ -321,7 +323,7 @@ def test_runbooks_reference_real_cli_commands():
         " ".join(m.split()[:3])
         if m.split()[1] in {"agent", "run", "memory", "decision"}
         else " ".join(m.split()[:2])
-        for m in re.findall(r"aaestro [a-z]+(?: [a-z]+)?", text)
+        for m in re.findall(r"aaestro [a-z][a-z-]*(?: [a-z]+)?", text)
     }
 
     assert referenced <= documented, f"undocumented commands: {sorted(referenced - documented)}"

@@ -445,6 +445,9 @@ class ModelBaseline:
 
     @staticmethod
     def declared(manifest: AgentManifest) -> frozenset[str]:
+        # 구독 직결 (#1099) 은 프록시 종단을 쓰지 않는다 — 열어 두면 신원으로 운영자 키를 쓴다
+        if manifest.spec.model.credential == "subscription":
+            return frozenset()
         # fallback provider 도 선언이다 — 빠지면 전환한 호출을 프록시가 거부한다
         return manifest.spec.model.providers() & MODEL_PROVIDERS
 

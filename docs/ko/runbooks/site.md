@@ -259,6 +259,45 @@ curl -s -o /dev/null -w '%{http_code}\n' https://aaestro.einsof.shop/ui/   # 200
   실패한다. `site start egress-proxy` 로 되돌린다. (검토 중 실행 안 함.)
 - provider 쪽에 지출 상한을 건다 — 스택에는 자체 예산이 없다.
 
+## API 키 대신 Claude 구독
+
+참조 에이전트 `claude-code` 는 위의 모델 키를 쓰지 않는다. 매니페스트가 `spec.model.credential:
+subscription` 을 선언한다 (#1099): **운영자 자신의** Claude 구독으로 Anthropic 에 직접 닿고, 그 호출은
+`egress-proxy.env` 의 키가 아니라 그 구독에 청구된다. 이그레스 프록시는 목적지 호스트를 그대로 판정하지만
+(`runtime.egress`: `api.anthropic.com`, `platform.claude.com`) 키는 쥐지 않는다.
+
+1. 자기 머신에서 `claude setup-token` 을 실행하고 출력된 토큰을 복사한다.
+2. 편집기로 `$SITE/agents/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN` 에 넣는다
+   (디렉토리 `0700`, 파일 `0600`, 소유자 uid 1000 — 2절과 같은 규칙). `global/` · `groups/` 아래에는
+   두지 않는다 — 그 키를 allowlist 에 넣은 모든 에이전트가 받게 된다.
+3. 저장소 체크아웃에서 에이전트를 올려 굽고 그래프를 배포한다. CLI 는 control token 을
+   `AAESTRO_CONTROL_TOKEN` 에서 읽는다 — 값이 셸 기록에 남지 않게 4절의 `TOKEN` 을 재사용한다
+   (`AAESTRO_SITE_PORT` 가 8700 이 아니면 `--control-url` 도 준다):
+
+   ```bash
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-push claude-code examples/materials/claude-code
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-build claude-code --wait
+   ```
+
+파일이 없으면 배포가 `CFG_002` 로 실패한다. 토큰은 컨테이너 env 에 있으므로 떠 있는 에이전트는 시작할 때의
+값을 계속 쓴다.
+
+- **교체:** [secret 회전](secrets.md#secret-회전) 절차를 따른다 — 새 값을 쓰고, 다시 배포하고, 옛 배포가
+  해체됐는지 확인한다.
+- **회수:** 그 에이전트를 띄운 배포를 모두 해체하고 (`DELETE /v1/deployments/<id>`), `stopped` 인지 확인한
+  뒤 (`GET /v1/deployments/<id>`), 발급처 (자기 Claude 계정) 에서 토큰을 무효화하고, 마지막으로 파일을
+  지운다. 파일만 지우면 이미 떠 있는 것은 멈추지 않는다 — 다음 배포만 막힌다.
+
+Anthropic 약관이 적용된다: 자기 구독으로 수정하지 않은 Claude Code 를 쓰고, 다른 사람의 요청을 자기
+구독으로 대신 처리하지 않는다 ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+다른 사용자가 이 에이전트에 run 을 제출할 수 있는 공개 사이트가 바로 그 경우다 — 이 에이전트의 그래프는
+자기 용도로만 둔다.
+
+이 그래프에 run 을 제출할 수 있는 사람 — control token 보유자, 채널 바인딩의 사용자 — 은 에이전트 출력으로
+토큰을 빼내려 할 수 있다 (CLI 는 `bypassPermissions` 로 돌아 자기 env 를 출력할 수 있다). 구독 에이전트는
+운영자 본인만 쓰고 채널 바인딩에 다른 사용자를 넣지 않는다. 실행기는 결과 · 이벤트 · 오류의 토큰을
+`[redacted]` 로 바꾸지만 정확히 같은 문자열만 가린다 — 인코딩하거나 나눠 쓴 출력은 막지 못한다.
+
 ## 실 모델 없이 확인하기
 
 비용 없이 변경을 확인하려면 대역 provider 를 끼운 별도 프로젝트를 띄운다. 이 override 와 두 번째 사이트

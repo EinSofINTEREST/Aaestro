@@ -359,6 +359,16 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   `OPENAI_COMPAT_API_KEY` — 그 자리에는 에이전트 신원이 들어간다), 결정 모델 API 키,
   원격 MCP 서버 자격증명은 egress proxy 가 요청에 주입한다. 에이전트 컨테이너는 그 값을 갖지 않으므로
   회수가 재배포 없이 반영된다
+- **예외 — 구독 직결** (`spec.model.credential: subscription`, #1099): 운영자 자신의 Claude 구독 토큰
+  (`CLAUDE_CODE_OAUTH_TOKEN`, `env_allowlist` 의 local 비밀값) 이 env 로 들어가고, 회수는 재배포로만 된다.
+  provider 는 `anthropic` 하나 (fallback 없음) 이고 `spec.entrypoint` 가 있어야 한다 (기본 루프는 Messages API
+  키로 부른다 — 어기면 `VAL_002`). 노드 · 배포 override 는 `credential` 을 바꾸지 못한다. runtime 은 그 에이전트의
+  env 에서 `ANTHROPIC_API_KEY` · `ANTHROPIC_AUTH_TOKEN` · `ANTHROPIC_BASE_URL` 을 뺀다 (배선 · 비밀값 ·
+  `runtime.agent_env` 어디서 왔든 — Claude Code 가 토큰 대신 그것을 쓴다, `runtime/deployments.py`
+  `SUBSCRIPTION_OVERRIDING_ENV`) — 이미지의 `ENV` 는 지우지 못하므로 구독 에이전트의 커스텀 이미지에는 그 세 키를 넣지 않는다. 모델 판정 (`model`) 은 선언되지 않고 프록시 upstream 대조도 하지 않는다 —
+  프록시가 있는 배포에서 `runtime.egress` 의 호스트 판정 (CONNECT) 만 적용된다 (03 Egress) — 프록시 없는 배포에는 판정이 없어 배포 검증이 경고한다 (`model_credential`). Anthropic 정책: 자기 구독으로 수정하지 않은
+  Claude Code 를 쓴다. 다른 사람의 요청을 자기 구독으로 대신 처리하지 않는다
+  (code.claude.com/docs/en/legal-and-compliance)
 - 그 밖의 secrets 는 runtime 이 기동 시점에 env 로 주입 — `env_allowlist` 에 있는 키만.
   env 로 넣은 값은 실시간 회수가 되지 않는다 (재배포 필요)
 - **원천** (`runtime.secrets`, #892): `source: env` (기본, 레거시) 는 local 이 비어 있고 group · global 은 `AAESTRO_*` 를

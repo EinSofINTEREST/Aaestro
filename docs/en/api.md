@@ -798,17 +798,44 @@ all go through the same spec builder; a container started before these mounts ex
 reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.
 
 - **Fill a pre-populated volume under the mounted name.** Docker creates a missing named volume
-  empty at start, and a `read_only` mount of an empty volume fails quietly inside the agent. For
-  the reference `claude-code` agent's subscription credentials:
+  empty at start, and a `read_only` mount of an empty volume fails quietly inside the agent. For a
+  volume `<name>` declared by agent `<agent>`:
 
   ```bash
-  docker volume create aaestro-claude-code.claude-credentials
+  docker volume create aaestro-<agent>.<name>
   docker run --rm --user 0 --entrypoint sh \
-    -v aaestro-claude-code.claude-credentials:/dst -v "$HOME/.claude:/src:ro" \
+    -v aaestro-<agent>.<name>:/dst -v "/path/to/files:/src:ro" \
     aaestro/agent-base:0.1.0 -c 'cp -a /src/. /dst/ && chown -R 1000:1000 /dst'
   ```
 
   The `chown` matters: agents run as `1000:1000`.
+- **The reference `claude-code` agent uses a subscription token, not a volume** (#1099). Its
+  manifest declares `spec.model.credential: subscription`, so it reaches Anthropic directly with
+  your own Claude subscription instead of the operator key the egress proxy injects. Create the
+  token on your machine with `claude setup-token`, put the printed value in the agent's local secret
+  file, and redeploy:
+
+  ```bash
+  # $SECRETS is runtime.secrets.dir (the site directory's agents/ — see the site runbook)
+  install -d -m 700 "$SECRETS/agents/claude-code"
+  ( umask 077; $EDITOR "$SECRETS/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN" )   # paste the token
+  # owner: the uid the control plane runs as (1000 in the site stack) — skip if that is you
+  sudo chown -R 1000:1000 "$SECRETS/agents/claude-code"
+  ```
+
+  Keep the file under `agents/claude-code/` only — never under `global/` or `groups/`, where every
+  agent that lists the key in its allowlist would receive it.
+  The file is mode `0600` and owned by the control plane process's uid (or root) — 1000 in the site
+  stack — like every secret file. The token
+  reaches the container as `CLAUDE_CODE_OAUTH_TOKEN`; the runtime removes `ANTHROPIC_API_KEY`,
+  `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` from that agent's environment (from secrets and
+  `runtime.agent_env` too), because Claude Code would use them instead of the token. In a deployment
+  with the egress proxy, calls leave through its CONNECT tunnel and are decided per host (`runtime.egress`:
+  `api.anthropic.com`, `platform.claude.com`); there is no `model` decision and no proxy key. Without the proxy nothing decides the hosts, and
+  deploy validation warns (`model_credential`).
+  The token is in the container environment, so revoking it takes a redeploy. Anthropic's terms:
+  use your own subscription with the unmodified Claude Code, and do not serve other people's
+  requests with it ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
 - **Upgrading from unprefixed names.** Earlier versions mounted the declared name as is. Existing
   volumes are not moved or deleted; copy their contents into the new name as above (mount the old
   volume as `/src`) if you need them. A `ready` deployment of an agent that declares a volume

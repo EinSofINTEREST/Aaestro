@@ -551,7 +551,7 @@ agentd 기동과 배포 검증 모두 `MOD_002` 다 (`reject_skill_name_conflict
 복사한다 (링크 검사 포함). ref 단위로 좁히는 것은 #435 다. 팩의 `scripts/` 는 실행되지 않는다 — `spec.entrypoint`
 없는 에이전트에 `scripts/` 가 든 skill 의 팩을 붙이면 배포 검증이 **경고** 한다 (검사 `skillpack_scripts`).
 커스텀 entrypoint · echo 실행기는 skill 을 노출하지 않으므로 기동 때 WARN `skillpacks declared but not loaded by this
-executor` 를 남긴다. claude-code 에이전트 쪽 표준 경로 배치 · 자격증명 볼륨 · 실 스택 확인은 #374 에 남는다.
+executor` 를 남긴다. claude-code 에이전트 쪽 표준 경로 배치 · 실 스택 확인은 #374 에 남는다 (자격증명은 볼륨이 아니라 구독 토큰 env 다, #1099).
 
 ## Graph Modules — Modular Agent Wiring
 

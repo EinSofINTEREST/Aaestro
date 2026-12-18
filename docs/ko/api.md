@@ -733,17 +733,40 @@ artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는
 생기기 전에 뜬 컨테이너는 재부착 대조 (`Mounts`) 에서 걸려 배포가 `lost` 가 된다 — 다시 배포한다.
 
 - **미리 채우는 볼륨은 마운트되는 이름으로 채운다.** 없는 이름 있는 볼륨은 Docker 가 기동 때 빈 채로
-  만들고, 빈 볼륨을 `read_only` 로 붙이면 에이전트 안에서 에러 없이 실패한다. 참조 에이전트
-  `claude-code` 의 구독 자격증명은 이렇게 채운다:
+  만들고, 빈 볼륨을 `read_only` 로 붙이면 에이전트 안에서 에러 없이 실패한다. 에이전트 `<agent>` 가
+  선언한 볼륨 `<name>` 은 이렇게 채운다:
 
   ```bash
-  docker volume create aaestro-claude-code.claude-credentials
+  docker volume create aaestro-<agent>.<name>
   docker run --rm --user 0 --entrypoint sh \
-    -v aaestro-claude-code.claude-credentials:/dst -v "$HOME/.claude:/src:ro" \
+    -v aaestro-<agent>.<name>:/dst -v "/path/to/files:/src:ro" \
     aaestro/agent-base:0.1.0 -c 'cp -a /src/. /dst/ && chown -R 1000:1000 /dst'
   ```
 
   `chown` 이 필요하다 — 에이전트는 `1000:1000` 으로 돈다.
+- **참조 에이전트 `claude-code` 는 볼륨이 아니라 구독 토큰을 쓴다** (#1099). 매니페스트가
+  `spec.model.credential: subscription` 을 선언하므로, 이그레스 프록시가 넣는 운영자 키 대신 운영자 자신의
+  Claude 구독으로 Anthropic 에 직접 닿는다. 자기 머신에서 `claude setup-token` 으로 토큰을 만들고, 출력된 값을
+  에이전트의 local 비밀값 파일에 넣은 뒤 다시 배포한다:
+
+  ```bash
+  # $SECRETS 는 runtime.secrets.dir (사이트 디렉토리의 agents/ — 사이트 runbook 참고)
+  install -d -m 700 "$SECRETS/agents/claude-code"
+  ( umask 077; $EDITOR "$SECRETS/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN" )   # 토큰을 붙여 넣는다
+  # 소유자: control plane 프로세스의 uid (사이트 스택은 1000) — 자기가 그 uid 면 건너뛴다
+  sudo chown -R 1000:1000 "$SECRETS/agents/claude-code"
+  ```
+
+  파일은 `agents/claude-code/` 아래에만 둔다 — `global/` · `groups/` 아래에 두면 그 키를 allowlist 에
+  넣은 모든 에이전트가 받게 된다.
+  파일은 다른 비밀값 파일처럼 모드 `0600` 이고 소유자는 control plane 프로세스의 uid (또는 root) 다 — 사이트 스택은 1000. 토큰은 컨테이너에
+  `CLAUDE_CODE_OAUTH_TOKEN` 으로 들어가고, runtime 은 그 에이전트의 env 에서 `ANTHROPIC_API_KEY` ·
+  `ANTHROPIC_AUTH_TOKEN` · `ANTHROPIC_BASE_URL` 을 뺀다 (비밀값 · `runtime.agent_env` 에서 온 것도) —
+  있으면 Claude Code 가 토큰 대신 그것을 쓰기 때문이다. 이그레스 프록시가 있는 배포에서 호출은 프록시의
+  CONNECT 터널로 나가고 호스트 단위로 판정된다 (`runtime.egress`: `api.anthropic.com`, `platform.claude.com`). `model` 판정과 프록시
+  키는 없다. 프록시가 없으면 호스트를 판정하는 곳이 없고 배포 검증이 경고한다 (`model_credential`). 토큰이 컨테이너 env 에 있으므로 회수하려면 다시 배포한다. Anthropic 약관: 자기 구독으로
+  수정하지 않은 Claude Code 를 쓰고, 다른 사람의 요청을 자기 구독으로 대신 처리하지 않는다
+  ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
 - **접두사 없던 이름에서 올라올 때.** 이전 버전은 선언한 이름을 그대로 마운트했다. 기존 볼륨은 옮기지도
   지우지도 않는다 — 내용이 필요하면 위와 같이 새 이름으로 복사한다 (옛 볼륨을 `/src` 로 마운트).
   볼륨을 선언한 에이전트의 `ready` 배포는 업그레이드 뒤 첫 재부착에서 `lost` 가 된다 (`Mounts` 가

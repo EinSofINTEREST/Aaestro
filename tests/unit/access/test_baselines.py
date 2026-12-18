@@ -375,6 +375,21 @@ def test_runtime_egress_does_not_declare_a_model_provider(tmp_path):
     assert baseline.allows("ghost", "anthropic", None) is False
 
 
+def test_a_subscription_agent_declares_no_model_termination_but_keeps_its_hosts(tmp_path):
+    """구독 직결 (#1099) 은 프록시 종단을 쓰지 않는다 — 열어 두면 신원으로 운영자 키를 쓴다."""
+    from aaestro.access.baselines import EgressBaseline, ModelBaseline
+
+    direct = agent("direct")
+    direct["spec"]["model"]["credential"] = "subscription"
+    direct["spec"]["entrypoint"] = "agent:Custom"
+    direct["spec"]["runtime"] = {"egress": ["api.anthropic.com"]}
+    write(tmp_path / "agents" / "direct" / "manifest.yaml", direct)
+    catalog = Catalog.under(tmp_path)
+
+    assert ModelBaseline(catalog).allows("direct", "anthropic", None) is False
+    assert EgressBaseline(catalog).allows("direct", "api.anthropic.com", None) is True
+
+
 def test_an_unknown_fallback_provider_is_silently_left_out_of_the_declaration(tmp_path):
     """프록시가 종단하지 않는 provider 는 선언에서 빠질 뿐 판정이 터지지 않는다 (검증은 배포가)."""
     from aaestro.access.baselines import ModelBaseline
