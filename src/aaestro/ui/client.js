@@ -13,7 +13,8 @@ export class ApiError extends Error {
 
 export function createClient({ baseUrl = "", token = null, fetchImpl = globalThis.fetch } = {}) {
   const headers = () => {
-    const h = { "content-type": "application/json" };
+    // x-aaestro-request — 쿠키로 인증한 상태 변경 · 로그인의 CSRF 방어 (#1101). 다른 출처는 보내지 못한다
+    const h = { "content-type": "application/json", "x-aaestro-request": "1" };
     if (token) h.authorization = `Bearer ${token}`;
     return h;
   };

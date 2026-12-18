@@ -97,18 +97,22 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 | 라우트 | 자격 | 답 |
 |---|---|---|
 | `GET /v1/login` | 없음 | `{"enabled": true, "user": <이름 또는 null>}` — `user` 는 이 요청이 낸 쿠키의 주인 |
-| `POST /v1/login` | 없음 | 본문 `{"username", "password"}`, `204` 와 `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
-| `POST /v1/logout` | 없음 | `204` — 세션을 잊고 쿠키를 만료시킨다 |
+| `POST /v1/login` | 없음 (헤더 `X-Aaestro-Request: 1`) | 본문 `{"username", "password"}`, `204` 와 `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
+| `POST /v1/logout` | 없음 (헤더 `X-Aaestro-Request: 1`) | `204` — 세션을 잊고 쿠키를 만료시킨다 |
 
 - 틀린 비밀번호와 모르는 이름은 같은 `401` `{"detail": "invalid username or password"}` 이고, 둘 다
   scrypt 해시 한 번의 비용을 치른다.
-- 한 이름으로 15분 안에 다섯 번 실패하면 그 15분이 끝날 때까지 그 이름은 `429` (`Retry-After: 900`) 다.
-  모르는 이름들은 카운터 하나를 같이 쓴다.
+- 실패는 제출된 이름마다 센다 — 아는 이름이든 아니든 같은 규칙이라 답으로 계정의 존재를 가를 수 없다.
+  한 이름으로 15분 안에 다섯 번 실패하면 그 15분이 끝날 때까지 그 이름은 `429` (`Retry-After: 900`) 다.
+  시도는 해시를 시작하기 전에 실패로 먼저 세므로 동시 시도로 상한을 넘을 수 없다. 세는 이름은 4096개까지이고
+  넘치면 가장 오래 쓰지 않은 이름을 버린다. 해시는 동시에 넷까지 돌고, 넘는 시도는 기다리지 않고 같은 `429` 다.
 - 본문 상한은 다른 라우트와 같다 (1 MiB). 너무 긴 필드는 `VAL_002` 다.
 - `Authorization` 을 보낸 요청은 토큰으로만 판정한다 — 쿠키를 보지 않는다.
-- 쿠키로 인증한 상태 변경 요청 (`GET` · `HEAD` · `OPTIONS` 가 아닌 것) 은 `Content-Type: application/json`
-  이거나 본문이 없어야 한다. 아니면 `400` `VAL_002` (details `{"field": "content-type", "reason":
-  "not_json"}`) 다. `SameSite=Strict` 위에 두는 교차 사이트 요청 방어다.
+- 쿠키로 인증한 상태 변경 요청 (`GET` · `HEAD` · `OPTIONS` 가 아닌 것) 은 본문 유무와 무관하게 헤더
+  `X-Aaestro-Request: 1` 을 보내야 하고, `POST /v1/login` · `POST /v1/logout` 도 같다. 없으면 `400`
+  `VAL_002` (details `{"field": "x-aaestro-request", "reason": "missing"}`) 다. 교차 사이트 요청 방어다 —
+  CORS 를 열지 않았으므로 다른 출처 (`SameSite=Strict` 가 막지 못하는 같은 사이트의 하위 도메인 포함) 는
+  이 헤더를 보낼 수 없다. 웹 UI 는 모든 호출에 싣는다.
 - 계정 파일은 계정마다 `이름:scrypt$n$r$p$salt$hash` 한 줄이다 (`aaestro login-hash <이름>` 이 한 줄을
   낸다). 일반 파일이고 group · other 가 쓸 수 없어야 하며 소유자는 root 거나 control plane 사용자다.
   형식이 틀린 줄 · 겹친 이름 · 빈 파일 · 틀린 권한은 기동을 `CFG_001` 로 멈추고, 에러는 줄 번호만 싣는다.

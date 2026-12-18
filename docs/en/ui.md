@@ -24,8 +24,9 @@ the header shows **아이디** and **비밀번호** fields and a **로그인** b
 session cookie; the header then shows your account name and a **로그아웃** button, and the page
 loads its data. The session has the same rights as the control token and lasts
 `orchestrator.login_session_ttl_s` (12 hours by default). When it ends — expiry, logout, or a
-control plane restart — the next call gets `401` and the login form comes back. Five wrong
-attempts for one name within 15 minutes lock that name until the 15 minutes are over. Accounts
+control plane restart — the next call gets `401` and the login form comes back. **로그아웃** also
+forgets a token entered under **토큰으로 연결**, so nothing stays signed in. Five wrong attempts
+for one name within 15 minutes lock that name until the 15 minutes are over. Accounts
 are made with `aaestro login-hash` (see the [site runbook](runbooks/site.md)).
 
 **Connect with the token.** Under **토큰으로 연결**, paste the control token into the **토큰**

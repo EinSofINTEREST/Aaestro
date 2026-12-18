@@ -19,6 +19,7 @@ import re
 import secrets
 import stat
 import time
+from collections import OrderedDict
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import StrEnum
@@ -34,11 +35,15 @@ DEFAULT_SESSION_TTL_S = 12 * 3600
 
 USERNAME_PATTERN = re.compile(r"[a-z0-9_.-]{1,64}")
 UNKNOWN_USER = "unknown"
-"""모르는 이름의 로그 값이자 실패 집계의 공용 키 — 호출자가 고른 이름을 싣지도 세지도 않는다."""
+"""모르는 이름의 로그 값 — 호출자가 고른 이름을 로그에 싣지 않는다."""
 
 MAX_FAILURES = 5
 """창 안에서 이만큼 실패하면 그 이름의 다음 시도부터 창이 끝날 때까지 429 다."""
 THROTTLE_WINDOW_S = 15 * 60
+MAX_TRACKED_NAMES = 4096
+"""실패를 세는 제출 이름의 상한 — 넘치면 가장 오래 건드리지 않은 이름을 버린다 (LRU)."""
+MAX_CONCURRENT_HASHES = 4
+"""동시에 도는 비밀번호 해시의 상한 — 넘는 시도는 기다리지 않고 바로 거절한다 (대기열 없음)."""
 
 SCRYPT_N = 2**14
 SCRYPT_R = 8
@@ -196,26 +201,32 @@ class Logins:
         self._clock = clock
         # 토큰의 sha256 → (사용자, 만료). 원문 토큰은 쥐지 않는다
         self._sessions: dict[bytes, tuple[str, float]] = {}
-        # 실패 집계 키는 계정 이름과 UNKNOWN_USER 뿐이라 크기는 계정 수 + 1 로 묶인다
-        self._failures: dict[str, tuple[float, int]] = {}
+        # 제출된 이름 그대로 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이 존재를 가르지 않는다
+        self._failures: OrderedDict[str, tuple[float, int]] = OrderedDict()
+        self._hashing = 0
         # 모르는 이름도 같은 비용을 치르게 — 아무 비밀번호와도 맞지 않는 해시
         self._dummy = _must_parse(hash_password(secrets.token_urlsafe(16)))
 
     async def login(self, username: str, password: str) -> LoginResult:
         """Check one attempt — the hash runs off the event loop."""
         parsed = self._users.get(username)
-        key = username if parsed is not None else UNKNOWN_USER
+        shown = username if parsed is not None else UNKNOWN_USER
         now = self._clock()
-        if self._throttled(key, now):
-            log.warning("login throttled", username=key)
+        # 첫 await 전까지가 원자적이다 — 동시 시도가 검사를 함께 지나 상한을 넘지 못하게 예약한다
+        if self._throttled(username, now) or self._hashing >= MAX_CONCURRENT_HASHES:
+            log.warning("login throttled", username=shown)
             return LoginResult(LoginOutcome.THROTTLED)
-        target = parsed if parsed is not None else self._dummy
-        matched = await asyncio.to_thread(_verify, target, password)
+        self._record_failure(username, now)  # 진행 중인 시도를 실패로 먼저 센다
+        self._hashing += 1
+        try:
+            target = parsed if parsed is not None else self._dummy
+            matched = await asyncio.to_thread(_verify, target, password)
+        finally:
+            self._hashing -= 1
         if not matched or parsed is None:
-            self._record_failure(key, now)
-            log.warning("login failed", username=key)
+            log.warning("login failed", username=shown)
             return LoginResult(LoginOutcome.FAILED)
-        self._failures.pop(key, None)
+        self._failures.pop(username, None)
         session = secrets.token_urlsafe(32)
         self._purge(now)
         self._sessions[_digest(session)] = (username, now + self.ttl_s)
@@ -251,6 +262,9 @@ class Logins:
         if now - started >= THROTTLE_WINDOW_S:
             started, count = now, 0
         self._failures[key] = (started, count + 1)
+        self._failures.move_to_end(key)
+        while len(self._failures) > MAX_TRACKED_NAMES:
+            self._failures.popitem(last=False)
 
     def _purge(self, now: float) -> None:
         # 버려진 세션이 쌓이지 않게 — 로그인할 때만 돈다 (계정 수만큼의 사람이 만드는 양)
@@ -266,7 +280,9 @@ __all__ = [
     "DEFAULT_SESSION_TTL_S",
     "LOGIN_PATH",
     "LOGOUT_PATH",
+    "MAX_CONCURRENT_HASHES",
     "MAX_FAILURES",
+    "MAX_TRACKED_NAMES",
     "SESSION_COOKIE",
     "THROTTLE_WINDOW_S",
     "LoginOutcome",

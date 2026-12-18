@@ -106,19 +106,25 @@ routes below do not exist — they answer like any other unknown path — and no
 | Route | Credential | Answer |
 |---|---|---|
 | `GET /v1/login` | none | `{"enabled": true, "user": <name or null>}` — `user` is the owner of the cookie this request carried |
-| `POST /v1/login` | none | body `{"username", "password"}`; `204` with `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
-| `POST /v1/logout` | none | `204`; forgets the session and expires the cookie |
+| `POST /v1/login` | none (header `X-Aaestro-Request: 1`) | body `{"username", "password"}`; `204` with `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
+| `POST /v1/logout` | none (header `X-Aaestro-Request: 1`) | `204`; forgets the session and expires the cookie |
 
 - A wrong password and an unknown name get the same `401` `{"detail": "invalid username or password"}`,
   and both pay for one scrypt hash.
-- After five failures for a name within 15 minutes, that name gets `429` with `Retry-After: 900`
-  until the 15 minutes are over. Unknown names share one counter.
+- Failures are counted per submitted name, known or not, so the answers never tell an account
+  from a non-account. After five failures for a name within 15 minutes, that name gets `429` with
+  `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
+  hash starts, so concurrent attempts cannot get past the limit. At most 4096 names are tracked;
+  past that the least recently used name is dropped. At most four hashes run at once; an attempt
+  beyond that gets the same `429` at once instead of waiting.
 - The body is capped like every other route (1 MiB). Over-long fields are `VAL_002`.
 - A request that sends `Authorization` is judged by its token alone; the cookie is not consulted.
-- A cookie-authenticated request that changes state (not `GET`, `HEAD`, `OPTIONS`) must send
-  `Content-Type: application/json` or no body. Anything else is `400` `VAL_002` with details
-  `{"field": "content-type", "reason": "not_json"}`. This is the cross-site request guard, on top of
-  `SameSite=Strict`.
+- A cookie-authenticated request that changes state (not `GET`, `HEAD`, `OPTIONS`) — with or
+  without a body — must send the header `X-Aaestro-Request: 1`, and so must `POST /v1/login` and
+  `POST /v1/logout`. Without it the answer is `400` `VAL_002` with details
+  `{"field": "x-aaestro-request", "reason": "missing"}`. This is the cross-site request guard: CORS
+  is not enabled, so another origin — including a sibling subdomain that `SameSite=Strict` does
+  not stop — cannot send the header. The web UI sends it on every call.
 - The account file holds one `name:scrypt$n$r$p$salt$hash` line per account (`aaestro login-hash
   <name>` prints one). It must be a regular file that group and others cannot write, owned by
   root or the control plane's user. A malformed line, a repeated name, an empty file or a wrong

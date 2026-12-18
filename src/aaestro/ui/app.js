@@ -62,6 +62,10 @@ $("#login").addEventListener("submit", async (event) => {
 
 $("#logout").addEventListener("click", async () => {
   try { await api.logout(); } catch (err) { report(err); return; }
+  // 토큰으로도 연결했다면 그 자격도 버린다 — 로그아웃 뒤에 권한이 남지 않게
+  sessionStorage.removeItem("aaestro.token");
+  $("#token").value = "";
+  api = createClient({ token: null });
   showSession(null);
   $("#health").textContent = "로그아웃됨";
   $("#health").className = "muted";

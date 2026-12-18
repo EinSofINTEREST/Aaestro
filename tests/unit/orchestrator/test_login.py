@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import os
 from typing import TYPE_CHECKING
 
@@ -18,6 +19,7 @@ from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator import login as login_module
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.login import (
+    MAX_CONCURRENT_HASHES,
     MAX_FAILURES,
     SESSION_COOKIE,
     THROTTLE_WINDOW_S,
@@ -65,10 +67,17 @@ def logins(users, clock) -> Logins:
     return Logins(users, ttl_s=60, clock=clock)
 
 
-def client(logins: Logins | None) -> httpx.AsyncClient:
-    app = create_app(InMemoryRunStore(), token=TOKEN, logins=logins)
-    # Secure 쿠키라 https 로 — ASGI 전송은 스킴을 따지지 않는다
-    return httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="https://cp")
+SAME_ORIGIN = {"x-aaestro-request": "1"}
+NO_HEADER = {"x-aaestro-request": ""}  # 다른 출처가 보낼 수 있는 모양 — 헤더 값 없음
+JSON_ONLY = {"content-type": "application/json"}
+
+
+def client(logins: Logins | None, **apps: object) -> httpx.AsyncClient:
+    app = create_app(InMemoryRunStore(), token=TOKEN, logins=logins, **apps)  # type: ignore[arg-type]
+    # Secure 쿠키라 https 로 — ASGI 전송은 스킴을 따지지 않는다. 화면처럼 요청 헤더를 늘 싣는다
+    return httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="https://cp", headers=SAME_ORIGIN
+    )
 
 
 async def logged_in(api: httpx.AsyncClient) -> str:
@@ -262,14 +271,71 @@ async def test_the_sixth_failure_is_throttled_until_the_window_ends(logins, cloc
     assert lifted.status_code == 204
 
 
-async def test_unknown_names_share_one_throttle_key(users, clock):
-    logins = Logins(users, clock=clock)
-    for index in range(MAX_FAILURES):
-        result = await logins.login(f"ghost{index}", PASSWORD)
-        assert result.outcome is LoginOutcome.FAILED
+async def test_known_and_unknown_names_are_throttled_alike(logins):
+    """집계는 제출된 이름마다 — 아는 이름과 모르는 이름의 응답 순서가 같아 존재가 드러나지 않음."""
+    answers: dict[str, list[tuple[int, bytes]]] = {OWNER: [], "ghost": []}
+    async with client(logins) as api:
+        for name in answers:
+            for _ in range(MAX_FAILURES + 1):
+                response = await api.post("/v1/login", json={"username": name, "password": "x"})
+                answers[name].append((response.status_code, response.content))
 
-    assert (await logins.login("another", PASSWORD)).outcome is LoginOutcome.THROTTLED
+    assert answers[OWNER] == answers["ghost"]
+    assert [status for status, _ in answers[OWNER]] == [401] * MAX_FAILURES + [429]
+
+
+async def test_another_names_failures_do_not_tell_known_from_unknown(logins):
+    """모르는 이름 하나가 잠겨도 다음 모르는 이름은 아는 이름과 같은 401 이다 (공용 키라면 429)."""
+    async with client(logins) as api:
+        for _ in range(MAX_FAILURES):
+            await api.post("/v1/login", json={"username": "ghost-a", "password": "x"})
+        unknown = await api.post("/v1/login", json={"username": "ghost-b", "password": "x"})
+        known = await api.post("/v1/login", json={"username": OWNER, "password": "x"})
+
+    assert (unknown.status_code, unknown.content) == (known.status_code, known.content)
+    assert unknown.status_code == 401
+
+
+async def test_other_names_are_not_locked_by_one_names_failures(users, clock):
+    logins = Logins(users, clock=clock)
+    for _ in range(MAX_FAILURES):
+        assert (await logins.login("ghost", PASSWORD)).outcome is LoginOutcome.FAILED
+
+    assert (await logins.login("ghost", PASSWORD)).outcome is LoginOutcome.THROTTLED
     assert (await logins.login(OWNER, PASSWORD)).outcome is LoginOutcome.SUCCEEDED
+
+
+async def test_concurrent_attempts_cannot_pass_the_failure_limit(users, clock, monkeypatch):
+    """해시 전에 시도를 예약한다 — 동시 시도가 검사를 함께 지나 상한을 넘지 못한다."""
+    logins = Logins(users, clock=clock)
+    monkeypatch.setattr(login_module, "MAX_CONCURRENT_HASHES", 100)
+
+    results = await asyncio.gather(*(logins.login(OWNER, "x") for _ in range(20)))
+
+    outcomes = [r.outcome for r in results]
+    assert outcomes.count(LoginOutcome.FAILED) == MAX_FAILURES
+    assert outcomes.count(LoginOutcome.THROTTLED) == 20 - MAX_FAILURES
+
+
+async def test_hashes_over_the_concurrency_cap_are_refused_without_waiting(users, clock):
+    logins = Logins(users, clock=clock)
+
+    results = await asyncio.gather(
+        *(logins.login(f"name{i}", "x") for i in range(MAX_CONCURRENT_HASHES + 3))
+    )
+
+    outcomes = [r.outcome for r in results]
+    assert outcomes.count(LoginOutcome.THROTTLED) == 3
+    assert outcomes.count(LoginOutcome.FAILED) == MAX_CONCURRENT_HASHES
+
+
+async def test_tracked_names_are_bounded_oldest_first(users, clock, monkeypatch):
+    monkeypatch.setattr(login_module, "MAX_TRACKED_NAMES", 3)
+    logins = Logins(users, clock=clock)
+    for name in ("a", "b", "c", "d"):
+        await logins.login(name, "x")
+
+    assert list(logins._failures) == ["b", "c", "d"]
 
 
 async def test_logs_carry_no_password_or_cookie_and_only_known_names(logins):
@@ -288,29 +354,59 @@ async def test_logs_carry_no_password_or_cookie_and_only_known_names(logins):
     assert ("login failed", "unknown") in events
 
 
-async def test_a_cookie_state_change_without_json_is_rejected(logins):
+MISSING = {"field": "x-aaestro-request", "reason": "missing"}
+
+
+async def test_a_cookie_state_change_without_the_request_header_is_rejected(logins):
     async with client(logins) as api:
         await logged_in(api)
         form = await api.post(
             "/v1/runs",
             content=b"a=b",
-            headers={"content-type": "application/x-www-form-urlencoded"},
+            headers={**NO_HEADER, "content-type": "application/x-www-form-urlencoded"},
         )
-        typeless = await api.post("/v1/runs", content=b"{}")
-        as_json = await api.post("/v1/runs", json={})
+        json_only = await api.post("/v1/runs", json={}, headers=NO_HEADER)
+        bodiless_drain = await api.post("/v1/runs/r1/drain", headers=NO_HEADER)
+        delete = await api.delete("/v1/graphs/g1", headers=NO_HEADER)
+        with_header = await api.post("/v1/runs", json={})
+        read = await api.get("/v1/runs", headers=NO_HEADER)
 
-    assert form.status_code == typeless.status_code == 400
-    assert form.json()["error"]["code"] == "VAL_002"
-    assert form.json()["error"]["details"] == {"field": "content-type", "reason": "not_json"}
-    # JSON 이면 CSRF 검사를 지난다 — 그 뒤의 거절은 다른 사유다
-    assert as_json.json().get("error", {}).get("details") != form.json()["error"]["details"]
+    for refused in (form, json_only, bodiless_drain, delete):
+        assert refused.status_code == 400
+        assert refused.json()["error"]["code"] == "VAL_002"
+        assert refused.json()["error"]["details"] == MISSING
+    # 헤더가 있으면 CSRF 검사를 지난다 — 그 뒤의 거절은 다른 사유다. 읽기는 헤더가 필요 없다
+    assert with_header.json().get("error", {}).get("details") != MISSING
+    assert read.status_code == 200
+
+
+async def test_login_and_logout_require_the_request_header(logins):
+    async with client(logins) as api:
+        login = await api.post(
+            "/v1/login", json={"username": OWNER, "password": PASSWORD}, headers=NO_HEADER
+        )
+        await logged_in(api)
+        logout = await api.post("/v1/logout", headers=NO_HEADER)
+        still_in = await api.get("/v1/runs")
+
+    assert login.status_code == logout.status_code == 400
+    assert login.json()["error"]["details"] == MISSING
+    assert SESSION_COOKIE not in login.cookies
+    assert still_in.status_code == 200
+
+
+async def test_a_bearer_request_needs_no_request_header(logins):
+    async with client(logins) as api:
+        response = await api.post(
+            "/v1/runs/r1/drain", headers={**NO_HEADER, "authorization": f"Bearer {TOKEN}"}
+        )
+
+    assert response.json().get("error", {}).get("details") != MISSING
 
 
 async def test_a_login_body_that_is_not_json_is_a_validation_error(logins):
     async with client(logins) as api:
-        response = await api.post(
-            "/v1/login", content=b"{not", headers={"content-type": "application/json"}
-        )
+        response = await api.post("/v1/login", content=b"{not", headers=JSON_ONLY)
 
     assert response.status_code == 400
     assert PASSWORD not in response.text
@@ -343,3 +439,49 @@ def test_the_account_file_setting_must_be_an_absolute_path():
     with pytest.raises(ValidationError):
         OrchestratorConfig(login_users_file="login-users")
     assert OrchestratorConfig(login_users_file="/etc/login-users").login_session_ttl_s == 12 * 3600
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "/v1/access/decisions",
+        "/v1/access/identities",
+        "/v1/access/runs",
+        "/v1/access/a2a/tickets",
+        "/v1/access/a2a/verify",
+        "/v1/access/a2a/runs",
+        "/v1/access/a2a/deliver",
+        "/v1/access/grants",
+    ],
+)
+async def test_a_session_does_not_reach_enforcer_or_agent_routes(logins, tmp_path, path):
+    """세션은 운영자 토큰과 같은 권한이다 — 강제 지점 · 에이전트 청중의 라우트는 열지 않는다."""
+    from aaestro.access.registry import AccessRegistry
+    from aaestro.access.store import InMemoryAccessStore
+    from aaestro.catalog import Catalog
+    from tests.fixtures.access import STEWARD, access_workspace
+
+    registry = AccessRegistry(
+        store=InMemoryAccessStore(),
+        catalog=Catalog.under(access_workspace(tmp_path)),
+        stewards=frozenset({STEWARD}),
+    )
+    async with client(
+        logins, catalog=registry.catalog, access=registry, enforcer_token="enforcer-token"
+    ) as api:
+        await logged_in(api)
+        response = await api.post(path, json={})
+        operator = await api.post(path, json={}, headers={"authorization": f"Bearer {TOKEN}"})
+
+    # 세션은 운영자 토큰과 같은 답을 받는다 — 운영자 토큰도 이 라우트의 청중이 아니다
+    assert (response.status_code, response.content) == (operator.status_code, operator.content)
+    assert response.status_code in (401, 403)
+
+
+async def test_a_session_reaches_channel_routes_as_the_operator(logins):
+    """채널 라우트는 운영자도 닿는다 — 세션은 운영자로 기록된다 (넓어진 곳 없음)."""
+    async with client(logins, channel_token="channel-token") as api:
+        await logged_in(api)
+        listing = await api.get("/v1/deployments")
+
+    assert listing.status_code != 401

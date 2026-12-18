@@ -103,6 +103,8 @@ LOGIN_ROUTES: frozenset[OpenRoute] = frozenset(
 )
 """로그인을 켰을 때만 자격 없이 닿는 라우트 (#1101) — 끄면 없는 라우트와 같다."""
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+REQUEST_HEADER = "x-aaestro-request"
+"""쿠키 인증 상태 변경 · 로그인 · 로그아웃이 내야 하는 헤더 (값 `1`) — 다른 출처는 못 보낸다."""
 
 SSE_MEDIA_TYPE = "text/event-stream"
 RUN_HEADER = "x-aaestro-run"
@@ -639,8 +641,14 @@ class LoginBody(BaseModel):
 
 
 def _login_router(logins: Logins) -> APIRouter:
-    """로그인 · 로그아웃 — 자격 없이 닿고 본문 상한만 본다 (`guard_body`)."""
-    router = APIRouter(route_class=admit_first(guard_body))
+    """로그인 · 로그아웃 — 자격 없이 닿고, 상태를 바꾸는 둘은 요청 헤더와 본문 상한을 본다."""
+
+    async def same_origin_then_guard(request: Request) -> None:
+        # 로그인 CSRF — 다른 출처가 운영자 브라우저를 자기 계정으로 로그인시키지 못하게
+        _reject_cross_site(request)
+        await guard_body(request)
+
+    router = APIRouter(route_class=admit_first(same_origin_then_guard))
 
     @router.get(LOGIN_PATH)
     async def login_status(request: Request) -> dict[str, Any]:
@@ -710,26 +718,18 @@ def _or_session(
 
 
 def _reject_cross_site(request: Request) -> None:
-    """쿠키로 인증한 상태 변경 요청은 JSON 이거나 본문이 없어야 한다 — CSRF 방어.
+    """쿠키로 인증한 상태 변경 요청은 커스텀 헤더 `X-Aaestro-Request` 가 있어야 한다 — CSRF 방어.
 
-    다른 출처의 폼 · 단순 요청은 `application/json` 을 보낼 수 없다 (preflight 를 거치는데 CORS 를
-    열지 않았다). SameSite=Strict 쿠키와 겹쳐 두는 두 번째 방어선이다.
+    CORS 를 열지 않았으므로 다른 출처 (SameSite 가 막지 못하는 같은 사이트의 다른 하위 도메인
+    포함) 는 preflight 때문에 이 헤더를 보낼 수 없다. 본문 없는 요청 · 형식과 무관하게 본다.
     """
-    if request.method in SAFE_METHODS:
-        return
-    media_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
-    if media_type == "application/json":
-        return
-    bodiless = request.headers.get("content-length", "0") == "0" and (
-        "transfer-encoding" not in request.headers
-    )
-    if not media_type and bodiless:
+    if request.method in SAFE_METHODS or request.headers.get(REQUEST_HEADER) == "1":
         return
     raise AaestroError(
         category=ErrorCategory.VALIDATION,
         code=ErrorCode.VAL_002,
-        message="cookie-authenticated requests must send json",
-        details={"field": "content-type", "reason": "not_json"},
+        message="this request must send the x-aaestro-request header",
+        details={"field": REQUEST_HEADER, "reason": "missing"},
     )
 
 
