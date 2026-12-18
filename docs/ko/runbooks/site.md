@@ -270,10 +270,23 @@ subscription` 을 선언한다 (#1099): **운영자 자신의** Claude 구독으
 2. 편집기로 `$SITE/agents/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN` 에 넣는다
    (디렉토리 `0700`, 파일 `0600`, 소유자 uid 1000 — 2절과 같은 규칙). `global/` · `groups/` 아래에는
    두지 않는다 — 그 키를 allowlist 에 넣은 모든 에이전트가 받게 된다.
-3. 에이전트를 올려 굽고 (`agent-push`, `agent-build` — README 참고) 그래프를 배포한다.
+3. 저장소 체크아웃에서 에이전트를 올려 굽고 그래프를 배포한다. CLI 는 control token 을
+   `AAESTRO_CONTROL_TOKEN` 에서 읽는다 — 값이 셸 기록에 남지 않게 4절의 `TOKEN` 을 재사용한다
+   (`AAESTRO_SITE_PORT` 가 8700 이 아니면 `--control-url` 도 준다):
 
-회전 · 회수는 파일을 바꾸거나 지우고 그래프를 다시 배포한다 — 토큰은 컨테이너 env 에 있으므로 그때까지
-떠 있는 에이전트는 옛 토큰을 쓴다. 파일이 없으면 배포가 `CFG_002` 로 실패한다.
+   ```bash
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-push claude-code examples/materials/claude-code
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-build claude-code --wait
+   ```
+
+파일이 없으면 배포가 `CFG_002` 로 실패한다. 토큰은 컨테이너 env 에 있으므로 떠 있는 에이전트는 시작할 때의
+값을 계속 쓴다.
+
+- **교체:** [secret 회전](secrets.md#secret-회전) 절차를 따른다 — 새 값을 쓰고, 다시 배포하고, 옛 배포가
+  해체됐는지 확인한다.
+- **회수:** 그 에이전트를 띄운 배포를 모두 해체하고 (`DELETE /v1/deployments/<id>`), `stopped` 인지 확인한
+  뒤 (`GET /v1/deployments/<id>`), 발급처 (자기 Claude 계정) 에서 토큰을 무효화하고, 마지막으로 파일을
+  지운다. 파일만 지우면 이미 떠 있는 것은 멈추지 않는다 — 다음 배포만 막힌다.
 
 Anthropic 약관이 적용된다: 자기 구독으로 수정하지 않은 Claude Code 를 쓰고, 다른 사람의 요청을 자기
 구독으로 대신 처리하지 않는다 ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).

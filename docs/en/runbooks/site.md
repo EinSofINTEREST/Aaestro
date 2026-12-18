@@ -285,11 +285,24 @@ subscription, and those calls are billed to that subscription, not to the key in
 2. Put it in `$SITE/agents/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN` with an editor
    (directory `0700`, file `0600`, owner uid 1000 — the same rules as in section 2). Never put it
    under `global/` or `groups/`: every agent that lists the key in its allowlist would receive it.
-3. Build and push the agent (`agent-push`, `agent-build`, see the README) and deploy its graph.
+3. Push and build the agent from the repository checkout, then deploy its graph. The CLI reads the
+   control token from `AAESTRO_CONTROL_TOKEN`; reuse `TOKEN` from section 4 so the value stays out
+   of your shell history (`--control-url` only if `AAESTRO_SITE_PORT` is not 8700):
 
-To rotate or revoke, change or delete the file and redeploy the graph — the token lives in the
-container environment, so a running agent keeps the old one until then. Without the file the
-deploy fails with `CFG_002`.
+   ```bash
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-push claude-code examples/materials/claude-code
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-build claude-code --wait
+   ```
+
+Without the file the deploy fails with `CFG_002`. The token lives in the container environment, so
+a running agent keeps the value it started with.
+
+- **Rotate:** follow [Rotating a secret](secrets.md#rotating-a-secret) — write the new value,
+  redeploy, and check that the old deployment is torn down.
+- **Revoke:** tear down every deployment that runs the agent (`DELETE /v1/deployments/<id>`), check
+  that it is `stopped` (`GET /v1/deployments/<id>`), invalidate the token where it was issued (your
+  Claude account), and only then delete the file. Deleting the file alone stops nothing that is
+  already running — it only blocks the next deploy.
 
 Anthropic's terms apply: use your own subscription with the unmodified Claude Code, and do not
 serve other people's requests with it

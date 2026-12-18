@@ -753,12 +753,13 @@ artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는
   # $SECRETS 는 runtime.secrets.dir (사이트 디렉토리의 agents/ — 사이트 runbook 참고)
   install -d -m 700 "$SECRETS/agents/claude-code"
   ( umask 077; $EDITOR "$SECRETS/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN" )   # 토큰을 붙여 넣는다
-  sudo chown -R 1000:1000 "$SECRETS/agents/claude-code"   # uid 1000 이 아닐 때만
+  # 소유자: control plane 프로세스의 uid (사이트 스택은 1000) — 자기가 그 uid 면 건너뛴다
+  sudo chown -R 1000:1000 "$SECRETS/agents/claude-code"
   ```
 
   파일은 `agents/claude-code/` 아래에만 둔다 — `global/` · `groups/` 아래에 두면 그 키를 allowlist 에
   넣은 모든 에이전트가 받게 된다.
-  파일은 다른 비밀값 파일처럼 모드 `0600` 이고 소유자는 uid 1000 (또는 root) 이다. 토큰은 컨테이너에
+  파일은 다른 비밀값 파일처럼 모드 `0600` 이고 소유자는 control plane 프로세스의 uid (또는 root) 다 — 사이트 스택은 1000. 토큰은 컨테이너에
   `CLAUDE_CODE_OAUTH_TOKEN` 으로 들어가고, runtime 은 그 에이전트의 env 에서 `ANTHROPIC_API_KEY` ·
   `ANTHROPIC_AUTH_TOKEN` · `ANTHROPIC_BASE_URL` 을 뺀다 (비밀값 · `runtime.agent_env` 에서 온 것도) —
   있으면 Claude Code 가 토큰 대신 그것을 쓰기 때문이다. 이그레스 프록시가 있는 배포에서 호출은 프록시의

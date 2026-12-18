@@ -116,6 +116,8 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
         (REPO_ROOT / "agents" / "claude-code" / "manifest.yaml").read_text(encoding="utf-8")
     )
     manifest["metadata"]["name"] = "e2e-broken"
+    # 시드의 버전 (0.2.0) 을 물려받지 않는다 — 아래 이미지 태그 · 그래프 ref 가 0.1.0 이다
+    manifest["metadata"]["version"] = "0.1.0"
     manifest["spec"]["runtime"]["image"] = "aaestro/agent-e2e-broken:0.1.0"
     # 시드의 구독 토큰은 claude-code 의 local 비밀값이라 이름을 바꾼 사본에서는 풀리지 않는다
     manifest["spec"]["runtime"]["env_allowlist"] = []

@@ -819,12 +819,14 @@ reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.
   # $SECRETS is runtime.secrets.dir (the site directory's agents/ — see the site runbook)
   install -d -m 700 "$SECRETS/agents/claude-code"
   ( umask 077; $EDITOR "$SECRETS/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN" )   # paste the token
-  sudo chown -R 1000:1000 "$SECRETS/agents/claude-code"   # only if you are not uid 1000
+  # owner: the uid the control plane runs as (1000 in the site stack) — skip if that is you
+  sudo chown -R 1000:1000 "$SECRETS/agents/claude-code"
   ```
 
   Keep the file under `agents/claude-code/` only — never under `global/` or `groups/`, where every
   agent that lists the key in its allowlist would receive it.
-  The file is mode `0600` and owned by uid 1000 (or root), like every secret file. The token
+  The file is mode `0600` and owned by the control plane process's uid (or root) — 1000 in the site
+  stack — like every secret file. The token
   reaches the container as `CLAUDE_CODE_OAUTH_TOKEN`; the runtime removes `ANTHROPIC_API_KEY`,
   `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` from that agent's environment (from secrets and
   `runtime.agent_env` too), because Claude Code would use them instead of the token. In a deployment
