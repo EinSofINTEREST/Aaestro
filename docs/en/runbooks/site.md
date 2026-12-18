@@ -61,6 +61,19 @@ Keep everything secret in one directory **outside the repository**, readable onl
 compose file only names files in it. Values never go into the repository, the compose file, or the
 config file.
 
+Run the commands in this section as a user whose uid is 1000 (check with `id -u`). The control
+plane container runs as `1000:1000` and mounts `$SITE/agents` read-only. The secret source accepts
+only files owned by root or by that uid, and the directories are `0700` / files `0600`, so any
+other owner makes the deploy fail. If you created the directory as another uid, hand only the agent
+secrets to uid 1000 and keep the modes:
+
+```bash
+sudo chown -R 1000:1000 "$SITE/agents"
+```
+
+The `*.env` files are read by compose on the host, so their owner does not need to change.
+(Not run on a uid-1000 host while writing this.)
+
 ```bash
 SITE=~/.config/aaestro-site        # any absolute path outside the repository
 REPO=/path/to/aaestro              # the checkout the site runs from

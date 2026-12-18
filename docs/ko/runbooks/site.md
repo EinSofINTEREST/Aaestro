@@ -56,6 +56,18 @@ dig +short aaestro.einsof.shop
 비밀값은 전부 **저장소 밖** 디렉토리 하나에 두고 나만 읽게 한다. compose 파일은 그 안의 파일 이름만 적는다.
 값은 저장소 · compose 파일 · 설정 파일 어디에도 들어가지 않는다.
 
+이 절의 명령은 uid 가 1000 인 사용자로 실행한다 (`id -u` 로 확인). control plane 컨테이너는
+`1000:1000` 으로 돌고 `$SITE/agents` 를 읽기 전용으로 마운트한다. 비밀값 원천은 소유자가 root 이거나
+그 uid 인 파일만 받고, 디렉토리는 `0700` · 파일은 `0600` 이라 소유자가 다르면 배포가 실패한다.
+다른 uid 로 만들었다면 에이전트 비밀값 디렉토리만 uid 1000 에 넘기고 권한은 그대로 둔다:
+
+```bash
+sudo chown -R 1000:1000 "$SITE/agents"
+```
+
+`*.env` 파일은 compose 가 호스트에서 읽으므로 소유자를 바꿀 필요가 없다.
+(이 문서를 쓰는 동안 uid 1000 호스트에서 따로 실행해 확인하지 않았다.)
+
 ```bash
 SITE=~/.config/aaestro-site        # 저장소 밖의 아무 절대 경로
 REPO=/path/to/aaestro              # 사이트가 도는 checkout
