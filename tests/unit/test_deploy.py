@@ -783,6 +783,25 @@ def test_a_subscription_agent_does_not_need_a_proxy_upstream():
     assert "not an egress proxy upstream" in finding.message
 
 
+def test_a_subscription_agent_without_a_proxy_is_warned_not_refused():
+    """프록시가 없으면 호스트 판정이 없다 — 거절하지 않고 경고한다 (#1099)."""
+    coder = agent(
+        "coder",
+        model={"provider": "anthropic", "name": "claude-opus-5", "credential": "subscription"},
+        entrypoint="agent:Custom",
+    )
+
+    unproxied = run(manifests={"coder": coder})
+    proxied = run(manifests={"coder": coder}, providers=frozenset({"anthropic"}))
+
+    assert unproxied.ok
+    [warning] = [w for w in unproxied.warnings if w.check == "model_credential"]
+    assert warning.details == {"agent": "coder"}
+    assert proxied.ok
+    assert not [w for w in proxied.warnings if w.check == "model_credential"]
+    assert not [w for w in run().warnings if w.check == "model_credential"]
+
+
 def with_fallback(name: str, fallback: dict) -> object:
     return agent(
         name,

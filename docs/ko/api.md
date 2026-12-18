@@ -761,9 +761,9 @@ artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는
   파일은 다른 비밀값 파일처럼 모드 `0600` 이고 소유자는 uid 1000 (또는 root) 이다. 토큰은 컨테이너에
   `CLAUDE_CODE_OAUTH_TOKEN` 으로 들어가고, runtime 은 그 에이전트의 env 에서 `ANTHROPIC_API_KEY` ·
   `ANTHROPIC_AUTH_TOKEN` · `ANTHROPIC_BASE_URL` 을 뺀다 (비밀값 · `runtime.agent_env` 에서 온 것도) —
-  있으면 Claude Code 가 토큰 대신 그것을 쓰기 때문이다. 호출은 프록시의 CONNECT 터널로 나가고 호스트
-  단위로 판정된다 (`runtime.egress`: `api.anthropic.com`, `platform.claude.com`). `model` 판정과 프록시
-  키는 없다. 토큰이 컨테이너 env 에 있으므로 회수하려면 다시 배포한다. Anthropic 약관: 자기 구독으로
+  있으면 Claude Code 가 토큰 대신 그것을 쓰기 때문이다. 이그레스 프록시가 있는 배포에서 호출은 프록시의
+  CONNECT 터널로 나가고 호스트 단위로 판정된다 (`runtime.egress`: `api.anthropic.com`, `platform.claude.com`). `model` 판정과 프록시
+  키는 없다. 프록시가 없으면 호스트를 판정하는 곳이 없고 배포 검증이 경고한다 (`model_credential`). 토큰이 컨테이너 env 에 있으므로 회수하려면 다시 배포한다. Anthropic 약관: 자기 구독으로
   수정하지 않은 Claude Code 를 쓰고, 다른 사람의 요청을 자기 구독으로 대신 처리하지 않는다
   ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).
 - **접두사 없던 이름에서 올라올 때.** 이전 버전은 선언한 이름을 그대로 마운트했다. 기존 볼륨은 옮기지도

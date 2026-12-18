@@ -827,9 +827,10 @@ reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.
   The file is mode `0600` and owned by uid 1000 (or root), like every secret file. The token
   reaches the container as `CLAUDE_CODE_OAUTH_TOKEN`; the runtime removes `ANTHROPIC_API_KEY`,
   `ANTHROPIC_AUTH_TOKEN` and `ANTHROPIC_BASE_URL` from that agent's environment (from secrets and
-  `runtime.agent_env` too), because Claude Code would use them instead of the token. Calls leave
-  through the proxy's CONNECT tunnel and are decided per host (`runtime.egress`:
-  `api.anthropic.com`, `platform.claude.com`); there is no `model` decision and no proxy key.
+  `runtime.agent_env` too), because Claude Code would use them instead of the token. In a deployment
+  with the egress proxy, calls leave through its CONNECT tunnel and are decided per host (`runtime.egress`:
+  `api.anthropic.com`, `platform.claude.com`); there is no `model` decision and no proxy key. Without the proxy nothing decides the hosts, and
+  deploy validation warns (`model_credential`).
   The token is in the container environment, so revoking it takes a redeploy. Anthropic's terms:
   use your own subscription with the unmodified Claude Code, and do not serve other people's
   requests with it ([legal and compliance](https://code.claude.com/docs/en/legal-and-compliance)).

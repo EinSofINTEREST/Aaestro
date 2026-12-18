@@ -297,6 +297,12 @@ serve other people's requests with it
 lets other users submit runs to this agent does exactly that — keep the agent's graph to your own
 use.
 
+Anyone who can submit a run to this graph — a control token holder, or a user on a channel
+binding — can try to get the token out through the agent's output (the CLI runs with
+`bypassPermissions` and can print its environment). Keep the subscription agent for yourself and
+put no other user on its channel bindings. The executor replaces the token in results, events and
+errors with `[redacted]`, but only the exact string: an encoded or split copy gets through.
+
 ## Checking without a real model
 
 To check a change without spending, run a separate project with a fake provider. Put this

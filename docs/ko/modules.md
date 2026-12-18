@@ -878,8 +878,8 @@ spec:
 
 `credential: subscription` (기본 `proxy`) 은 운영자 자신의 Claude 구독 토큰으로 로그인하는 커스텀
 entrypoint `anthropic` 에이전트용입니다: 프록시가 모델 호출을 종단하지 않고, runtime 이 `ANTHROPIC_*`
-키 · base URL 을 넣지 않으며, 에이전트는 `runtime.egress` 에 선언한 호스트로 CONNECT 해 Anthropic 에
-닿습니다. fallback 을 받지 않고 override 로 바꿀 수 없습니다 ([api.md](api.md) 참조).
+키 · base URL 을 넣지 않으며, 이그레스 프록시가 있는 배포에서 에이전트는 `runtime.egress` 에 선언한 호스트로
+CONNECT 해 Anthropic 에 닿습니다 (프록시가 없으면 호스트를 판정하는 곳이 없어 배포 검증이 경고합니다). fallback 을 받지 않고 override 로 바꿀 수 없습니다 ([api.md](api.md) 참조).
 
 fallback 은 어느 방향으로든 provider 를 넘을 수 있습니다. 다른 provider 의 모델이 시작한 턴(결과를
 기다리는 도구 호출)도 fallback 이 이어받습니다: 대화를 fallback 의 메시지 형식으로 다시 짓습니다.

@@ -967,8 +967,9 @@ spec:
 
 `credential: subscription` (default `proxy`) is for a custom-entrypoint `anthropic` agent that
 signs in with the operator's own Claude subscription token: the proxy does not terminate its model
-calls, the runtime injects no `ANTHROPIC_*` key or base URL, and the agent reaches Anthropic by
-CONNECT to hosts it declares in `runtime.egress`. It takes no fallbacks, and overrides cannot change
+calls, the runtime injects no `ANTHROPIC_*` key or base URL, and in a deployment with the egress proxy
+the agent reaches Anthropic by CONNECT to hosts it declares in `runtime.egress` (without the proxy
+nothing decides the hosts — deploy validation warns). It takes no fallbacks, and overrides cannot change
 it (see [api.md](api.md)).
 
 Fallbacks may cross providers in either direction. A turn that another provider's model started

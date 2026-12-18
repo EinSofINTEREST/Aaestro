@@ -365,8 +365,8 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   키로 부른다 — 어기면 `VAL_002`). 노드 · 배포 override 는 `credential` 을 바꾸지 못한다. runtime 은 그 에이전트의
   env 에서 `ANTHROPIC_API_KEY` · `ANTHROPIC_AUTH_TOKEN` · `ANTHROPIC_BASE_URL` 을 뺀다 (배선 · 비밀값 ·
   `runtime.agent_env` 어디서 왔든 — Claude Code 가 토큰 대신 그것을 쓴다, `runtime/deployments.py`
-  `SUBSCRIPTION_OVERRIDING_ENV`). 모델 판정 (`model`) 은 선언되지 않고 프록시 upstream 대조도 하지 않는다 —
-  `runtime.egress` 의 호스트 판정 (CONNECT) 만 적용된다 (03 Egress). Anthropic 정책: 자기 구독으로 수정하지 않은
+  `SUBSCRIPTION_OVERRIDING_ENV`) — 이미지의 `ENV` 는 지우지 못하므로 구독 에이전트의 커스텀 이미지에는 그 세 키를 넣지 않는다. 모델 판정 (`model`) 은 선언되지 않고 프록시 upstream 대조도 하지 않는다 —
+  프록시가 있는 배포에서 `runtime.egress` 의 호스트 판정 (CONNECT) 만 적용된다 (03 Egress) — 프록시 없는 배포에는 판정이 없어 배포 검증이 경고한다 (`model_credential`). Anthropic 정책: 자기 구독으로 수정하지 않은
   Claude Code 를 쓴다. 다른 사람의 요청을 자기 구독으로 대신 처리하지 않는다
   (code.claude.com/docs/en/legal-and-compliance)
 - 그 밖의 secrets 는 runtime 이 기동 시점에 env 로 주입 — `env_allowlist` 에 있는 키만.

@@ -291,6 +291,7 @@ class DeployValidator:
             warnings.extend(self._warn_unbounded_state(topology))
             warnings.extend(self._warn_decision_state_lists(topology))
         warnings.extend(self._warn_decision_without_proxy(topologies))
+        warnings.extend(self._warn_subscription_without_proxy(topologies))
         warnings.extend(self._warn_skillpack_scripts())
 
         findings.extend(self._check_channels())
@@ -643,6 +644,30 @@ class DeployValidator:
             )
             for name, m in self.manifests.items()
             if m.spec.decision is not None and (not topologies or name in scope)
+        ]
+
+    def _warn_subscription_without_proxy(
+        self, topologies: Sequence[GraphTopology]
+    ) -> list[Finding]:
+        """프록시 없이 구독 직결 에이전트를 배포하면 경고한다 (#1099).
+
+        프록시가 없으면 ``runtime.egress`` 의 호스트 판정이 없다 — 그 에이전트는 어디로든 나간다.
+        거절하지 않는다: 프록시 없는 배포는 원래 모든 에이전트의 외부 호출을 통제하지 않는다.
+        범위는 형제 ``_warn_decision_without_proxy`` 와 같다.
+        """
+        if self.providers is not None:
+            return []
+        scope = {agent_name(node.agent) for t in topologies for node in t.spec.nodes if node.agent}
+        return [
+            Finding(
+                check="model_credential",
+                code=ErrorCode.VAL_002,
+                message="subscription agent deployed without an egress proxy; "
+                "its outbound hosts are not decided",
+                details={"agent": name},
+            )
+            for name, m in self.manifests.items()
+            if m.spec.model.credential == "subscription" and (not topologies or name in scope)
         ]
 
     def _warn_unbounded_state(self, topology: GraphTopology) -> list[Finding]:

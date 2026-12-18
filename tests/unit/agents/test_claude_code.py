@@ -383,3 +383,61 @@ def test_the_permission_mode_is_still_overridable(monkeypatch):
     monkeypatch.setenv(COMMAND_ENV, "claude -p --output-format json --permission-mode plan")
 
     assert resolve_command()[-1] == "plan"
+
+
+# --- 구독 토큰 가림 (#1099) ------------------------------------------------------
+
+FAKE_TOKEN = "sk-ant-oat01-fake-token-for-tests"
+
+
+@pytest.fixture
+def token(monkeypatch):
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", FAKE_TOKEN)
+
+
+def leaks(value) -> bool:
+    return FAKE_TOKEN in json.dumps(value, ensure_ascii=False, default=str)
+
+
+async def test_the_token_does_not_leave_through_the_result(monkeypatch, token):
+    """bypassPermissions 라 모델이 env 를 출력할 수 있다 — 결과에 원문 토큰이 없어야 한다."""
+    fake_cli(monkeypatch, stdout=json.dumps({"result": f"env: {FAKE_TOKEN}"}))
+
+    result = await executor().execute(make_task())
+
+    assert result.status is TaskStatus.COMPLETED
+    assert not leaks(result.output)
+    assert "[redacted]" in result.output["result"]
+
+
+async def test_the_token_does_not_leave_through_stream_events(monkeypatch, token):
+    fake_cli(monkeypatch, stdout=f"plain {FAKE_TOKEN}")
+
+    events = [event async for event in executor().stream(make_task())]
+
+    assert events[0].type == "token"
+    assert not leaks([event.model_dump() for event in events])
+
+
+async def test_the_token_does_not_leave_through_a_failure(monkeypatch, token):
+    fake_cli(
+        monkeypatch,
+        stdout=json.dumps({"is_error": True, "result": f"bad {FAKE_TOKEN}"}),
+        stderr=f"trace {FAKE_TOKEN}",
+        code=1,
+    )
+
+    result = await executor().execute(make_task())
+
+    assert result.status is TaskStatus.FAILED
+    assert not leaks(result.error.model_dump())
+    assert "[redacted]" in result.error.details["stderr"]
+
+
+async def test_output_is_untouched_without_a_token(monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    fake_cli(monkeypatch, stdout=json.dumps({"result": "[redacted] stays as written"}))
+
+    result = await executor().execute(make_task())
+
+    assert result.output["result"] == "[redacted] stays as written"

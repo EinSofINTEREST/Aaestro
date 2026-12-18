@@ -44,6 +44,11 @@ non-root, ``cap_drop: ALL``, read-only rootfs, 선언된 tmpfs·볼륨만 쓰기
 CLI 내부 승인 프롬프트는 그 통제의 수단이 아니다.
 """
 
+TOKEN_ENV = "CLAUDE_CODE_OAUTH_TOKEN"  # noqa: S105 — 키 이름이지 값이 아니다
+"""운영자의 구독 토큰 (#1099) — CLI 출력에 나타나면 가린다."""
+
+REDACTED = "[redacted]"
+
 PROMPT_KEY = "prompt"
 """태스크 입력에서 프롬프트로 쓰는 키."""
 
@@ -72,6 +77,16 @@ def build_prompt(task: TaskRequest) -> str:
     else:
         text = json.dumps(task.input, ensure_ascii=False)
     return fence_input("claude-code", task.input, text)
+
+
+def redact(text: str) -> str:
+    """구독 토큰의 값을 고정 문자열로 바꾼다 — CLI 출력이 나가는 모든 출구가 지난다.
+
+    ``bypassPermissions`` 라 모델이 env 를 출력할 수 있다. 정확히 같은 문자열만 가린다 —
+    인코딩하거나 나눠 쓴 출력은 막지 못한다.
+    """
+    token = os.environ.get(TOKEN_ENV)
+    return text.replace(token, REDACTED) if token else text
 
 
 def decode_prefix(raw: str) -> Any | None:
@@ -223,7 +238,9 @@ class ClaudeCodeExecutor:
             await self._terminate(process)
             raise
 
-        raw = stdout.decode(errors="replace")
+        # 결과 · 이벤트 · 오류는 모두 이 두 글에서 나온다 — 여기서 한 번 가린다
+        raw = redact(stdout.decode(errors="replace"))
+        errors = redact(stderr.decode(errors="replace"))
         reported = cli_error(raw)
 
         if process.returncode != 0 or reported is not None:
@@ -235,7 +252,7 @@ class ClaudeCodeExecutor:
                 reported or "claude code exited with a failure",
                 task,
                 returncode=str(process.returncode),
-                stderr=stderr.decode(errors="replace")[-500:],
+                stderr=errors[-500:],
             )
 
         return read_result(raw)
