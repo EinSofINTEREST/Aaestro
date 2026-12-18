@@ -26,6 +26,7 @@ LangGraph 기반 모듈형 멀티 에이전트 오케스트레이션 프레임�
 | [runbooks/recovery.md](runbooks/recovery.md) | run 복구, 메모리 재인덱싱, 백업 |
 | [runbooks/access-control.md](runbooks/access-control.md) | 긴급 회수와 레지스트리 장애 |
 | [runbooks/secrets.md](runbooks/secrets.md) | 시크릿 회전, 레거시 env 원천에서 이전, 파일 권한 |
+| [runbooks/site.md](runbooks/site.md) | 상시 사이트 운영: compose 스택, 비밀값 디렉토리, nginx, 토큰 회전, 비용 |
 
 ## 요구사항
 

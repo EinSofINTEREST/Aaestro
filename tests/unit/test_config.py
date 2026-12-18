@@ -32,7 +32,7 @@ def write(tmp_path: Path, body: str, environment: str = "dev") -> Path:
 # --- 배포되는 설정 파일 ---------------------------------------------------------
 
 
-@pytest.mark.parametrize("environment", ["dev", "staging", "prod"])
+@pytest.mark.parametrize("environment", ["dev", "staging", "prod", "site"])
 def test_shipped_configs_are_valid(environment):
     """저장소에 실린 설정이 스키마를 통과해야 한다."""
     config = load_config(environment, config_dir=REPO_CONFIGS, environ={})

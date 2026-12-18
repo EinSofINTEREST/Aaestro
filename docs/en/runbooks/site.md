@@ -1,0 +1,270 @@
+# Always-on site
+
+**[한국어](../../ko/runbooks/site.md)** | English
+
+How to run Aaestro permanently on one host behind nginx at `https://aaestro.einsof.shop`: the
+control plane with the web UI, the Memory Service, the egress proxy, and the checkpoint database,
+started by one `docker compose` command and restarted by Docker after a reboot.
+
+Files: [`deployments/docker/compose.site.yaml`](../../../deployments/docker/compose.site.yaml),
+[`configs/site.yaml`](../../../configs/site.yaml),
+[`deployments/nginx/aaestro.conf`](../../../deployments/nginx/aaestro.conf).
+
+Steps marked **(sudo — not run during review)** need root on the host and were not executed when
+this runbook was written. Every other command below was run against a copy of the stack named
+`aaestro-site-check` with a fake model provider (see [Checking without a real model](#checking-without-a-real-model)).
+
+## What runs
+
+| Service | Image | Networks | Host port |
+|---|---|---|---|
+| `control-plane` | `aaestro/control-plane` | agents, site | `127.0.0.1:${AAESTRO_SITE_PORT:-8700}` |
+| `memory-service` | `aaestro/memory-service` | agents, site | none |
+| `egress-proxy` | `aaestro/egress-proxy` | agents, site | none |
+| `checkpoint-db` | `postgres:16-alpine` | site | none |
+
+- `agents` is an internal network (no route out). Agent containers started by the control plane
+  join it; their only way out is the egress proxy. `site` is a normal bridge network.
+- Every service has `restart: unless-stopped`. Agent containers are started by the control plane,
+  not by compose, and have no Docker restart policy: a recreated control plane reattaches to the
+  ones still running (checked in step 7). After a host reboot they do not start by themselves;
+  what the control plane then records for their deployments was not checked. If a deployment
+  shows `lost`, see [Recovery](recovery.md#deployment-stuck-in-lost) and redeploy.
+- Nothing is published outside `127.0.0.1`. nginx is the only public entry point.
+
+### Risks to accept before you start
+
+- **The control plane mounts the Docker socket. That is root on the host.** Anyone holding the
+  control token can start containers. Keep the token as secret as a root password. Agent
+  containers never get the socket.
+- **The control plane is reachable from agent containers.** Agents need it for their identity
+  (`access_agent_url`), so it sits on the agent network. Its API still needs the control token;
+  the startup log says so with `control plane is reachable from isolated agents through the network gateway`.
+- The checkout you point the site at (`AAESTRO_SITE_REPO`) is mounted read-write: declarations you
+  save from the web UI are written there, and agent containers mount their declarations from it.
+  Use a checkout you do not edit by hand while the site runs.
+- Real model calls cost money. See [Cost](#cost).
+
+## 1. DNS — (not run during review)
+
+Point an `A` (and `AAAA` if you serve IPv6) record for `aaestro.einsof.shop` at this host. Check:
+
+```bash
+dig +short aaestro.einsof.shop
+```
+
+## 2. The site directory (secrets)
+
+Keep everything secret in one directory **outside the repository**, readable only by you. The
+compose file only names files in it. Values never go into the repository, the compose file, or the
+config file.
+
+```bash
+SITE=~/.config/aaestro-site        # any absolute path outside the repository
+REPO=/path/to/aaestro              # the checkout the site runs from
+umask 077
+mkdir -p "$SITE/agents/global" "$SITE/agents/groups/research"
+gen() { openssl rand -hex 32; }
+CONTROL_TOKEN=$(gen); ENFORCER_TOKEN=$(gen); DB_PASSWORD=$(gen); MEMORY_ADMIN_TOKEN=$(gen)
+
+cat > "$SITE/site.env" <<EOF
+AAESTRO_SITE_NAME=aaestro-site
+AAESTRO_SITE_PORT=8700
+AAESTRO_SITE_REPO=$REPO
+AAESTRO_SITE_SECRETS=$SITE
+AAESTRO_SITE_DOCKER_GID=$(getent group docker | cut -d: -f3)
+EOF
+cat > "$SITE/control-plane.env" <<EOF
+AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=$CONTROL_TOKEN
+AAESTRO_ORCHESTRATOR__ACCESS_ENFORCER_TOKEN=$ENFORCER_TOKEN
+AAESTRO_ORCHESTRATOR__CHECKPOINTER_URL=postgresql://aaestro:$DB_PASSWORD@checkpoint-db:5432/aaestro
+EOF
+cat > "$SITE/memory-service.env" <<EOF
+AAESTRO_ACCESS_ENFORCER_TOKEN=$ENFORCER_TOKEN
+AAESTRO_MEMORY_ADMIN_TOKEN=$MEMORY_ADMIN_TOKEN
+EOF
+cat > "$SITE/egress-proxy.env" <<EOF
+AAESTRO_ACCESS_ENFORCER_TOKEN=$ENFORCER_TOKEN
+EOF
+echo "POSTGRES_PASSWORD=$DB_PASSWORD" > "$SITE/checkpoint-db.env"
+chmod 700 "$SITE" "$SITE/agents" "$SITE/agents/global" "$SITE/agents/groups" "$SITE/agents/groups/research"
+chmod 600 "$SITE"/*.env
+```
+
+Then add the values only you have, with an editor (so they do not land in your shell history):
+
+| File | Line | What |
+|---|---|---|
+| `egress-proxy.env` | `ANTHROPIC_API_KEY=...` | The model key. Only the egress proxy holds it — agents never see it. |
+| `memory-service.env` | `AAESTRO_EMBEDDING_BASE_URL=...`, `AAESTRO_EMBEDDING_API_KEY=...` | Optional. Without them the Memory Service uses a hash embedder and logs a warning. |
+| `agents/groups/research/SEARCH_API_KEY` | file content | Required by the `research` group's agents (`researcher`). One key per file, mode `0600`. |
+
+Agent secrets follow [Secrets](secrets.md): `agents/global/<KEY>`, `agents/groups/<group>/<KEY>`,
+`agents/agents/<agent>/<KEY>` under the site directory (the control plane sees
+`$SITE/agents` as `/run/aaestro/agent-secrets`).
+
+`site.env` holds no secrets; it tells compose where everything is. Every command below passes it
+with `--env-file`. To shorten them:
+
+```bash
+cd "$REPO"
+site() { docker compose --env-file ~/.config/aaestro-site/site.env -f deployments/docker/compose.site.yaml "$@"; }
+```
+
+Do not run `docker compose config` without `-q` — it prints the values from the env files.
+`site config -q` only checks the file.
+
+## 3. Build the images
+
+```bash
+make build-site
+```
+
+Builds `runtime-common` and `agent-base` (agents run on it), then `control-plane`,
+`memory-service`, and `egress-proxy`, all tagged `IMAGE_TAG` (default `0.1.0`).
+
+## 4. Start
+
+```bash
+site up -d --wait
+```
+
+Check it locally:
+
+```bash
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/ui/              # 200
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments   # 401
+curl -s -o /dev/null -w '%{http_code}\n' -H "Authorization: Bearer $(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' ~/.config/aaestro-site/control-plane.env)" \
+  http://127.0.0.1:8700/v1/deployments                                          # 200
+docker inspect -f '{{.Config.User}}' aaestro-site-control-plane-1               # 1000:1000
+```
+
+Deploy a graph and run it (this calls the real model):
+
+```bash
+TOKEN=...   # the control token
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"graph":"research-pipeline"}' http://127.0.0.1:8700/v1/deployments
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
+  -d '{"deployment_id":"<id>","input":{"query":"..."}}' http://127.0.0.1:8700/v1/runs
+curl -s -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/<run_id>
+```
+
+The web UI at `/ui/` loads without a token; paste the control token into its **토큰** field
+and press **연결** ([Web UI](../ui.md)).
+
+## 5. Certificate — (sudo — not run during review)
+
+Issue the certificate before installing the nginx example: `nginx -t` fails while the
+certificate files it names are missing. Until then, a port-80 request for this name is answered by
+another site's port-80 block, and those serve `/.well-known/acme-challenge/` from `/var/www/html`.
+Check that first, then issue:
+
+```bash
+echo ok | sudo tee /var/www/html/.well-known/acme-challenge/aaestro-check
+curl -s http://aaestro.einsof.shop/.well-known/acme-challenge/aaestro-check   # ok
+sudo rm /var/www/html/.well-known/acme-challenge/aaestro-check
+sudo certbot certonly --webroot -w /var/www/html -d aaestro.einsof.shop
+```
+
+The certificate lands in `/etc/letsencrypt/live/aaestro.einsof.shop/`, which the example expects.
+
+## 6. nginx — (sudo — not run during review)
+
+Port 443 on this host is taken by the stream block, which reads the SNI and forwards every TLS
+connection to `127.0.0.1:8443` with a PROXY header. The example listens there, like the other
+sites; the stream block needs no change.
+
+```bash
+sudo cp deployments/nginx/aaestro.conf /etc/nginx/sites-available/aaestro.conf
+sudo ln -s /etc/nginx/sites-available/aaestro.conf /etc/nginx/sites-enabled/aaestro.conf
+sudo nginx -t && sudo systemctl reload nginx
+curl -s -o /dev/null -w '%{http_code}\n' https://aaestro.einsof.shop/ui/   # 200
+```
+
+The example limits requests per client address (20 per second, burst 60), caps bodies at 1 MiB
+(the control plane's own limit), keeps SSE unbuffered with a 600 s read timeout for direct
+streams, and sends HSTS. Do not add `$http_authorization` to a log format.
+
+## 7. Rotate a token
+
+Edit the value in the site directory, then let compose recreate only the services whose env file
+changed:
+
+| Token | Edit | Then |
+|---|---|---|
+| Control token | `control-plane.env` | `site up -d --wait` — recreates `control-plane` only; clients and the web UI need the new value |
+| Enforcer token | the same value in `control-plane.env`, `memory-service.env`, `egress-proxy.env` | `site up -d --wait` — recreates all three |
+| Model key | `egress-proxy.env` | `site up -d --wait` — recreates `egress-proxy`; running agents keep working (they never held the key) |
+| Agent secret | the file under `agents/` | redeploy the graph — see [Secrets](secrets.md#rotating-a-secret) |
+
+Checked: after changing the control token and running `site up -d --wait`, the old token got 401,
+the new one 200, the running deployment stayed `ready`, and a new run completed.
+The other three rows were not exercised.
+
+## 8. Stop, start, update
+
+| What | Command |
+|---|---|
+| Stop everything, keep data | Tear down deployments first (`DELETE /v1/deployments/<id>`), then `site down`. Agent containers are not compose services; while one is attached, compose cannot remove the agent network. |
+| Start again | `site up -d --wait` — runs and deployment records survive in the volumes. |
+| Update | `git pull` in the checkout, `make build-site`, `site up -d --wait`. Running agents keep their old image until you redeploy the graph. |
+| Remove everything, **including data** | `site down -v` — deletes runs, deployments, grants, memory, and checkpoints. |
+
+Checked: `DELETE`, `site down`, `site up -d --wait` kept a completed run's record.
+
+## Cost
+
+- Every model call goes through the egress proxy with the key from `egress-proxy.env` and is
+  billed to that key. A `service` graph runs until you stop it; its idle backoff is the only brake.
+- To stop spending at once, stop the proxy: `site stop egress-proxy` — agents have no other way
+  out, so their model calls fail. `site start egress-proxy` resumes. (Not exercised during review.)
+- Set a spending limit on the provider's side; the stack has no budget of its own.
+
+## Checking without a real model
+
+To check a change without spending, run a separate project with a fake provider. Put this
+override and a second site directory (different `AAESTRO_SITE_NAME`, for example
+`aaestro-site-check`, and a different `AAESTRO_SITE_PORT`) outside the repository:
+
+```yaml
+services:
+  fake-provider:
+    image: aaestro/fake-provider:0.1.0
+    build: {context: /path/to/aaestro, dockerfile: deployments/docker/fake-provider.Dockerfile}
+    restart: unless-stopped
+    read_only: true
+    user: "1000:1000"
+    cap_drop: [ALL]
+    environment: {FAKE_EMBEDDING_DIMENSIONS: "1536"}
+    networks: [site]
+    tmpfs: ["/tmp:size=16m"]
+  egress-proxy:
+    environment:
+      AAESTRO_EGRESS_ANTHROPIC_UPSTREAM: http://fake-provider:8000
+      AAESTRO_EGRESS_ALLOW_PLAINTEXT_UPSTREAM: "true"
+      AAESTRO_EGRESS_PRIVATE_DESTINATIONS: fake-provider:8000
+    depends_on: {fake-provider: {condition: service_healthy}}
+  memory-service:
+    environment: {AAESTRO_EMBEDDING_BASE_URL: http://fake-provider:8000}
+```
+
+```bash
+docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
+  -f deployments/docker/compose.site.yaml -f <override> up -d --build --wait
+# ... deploy, run, DELETE the deployment ...
+docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
+  -f deployments/docker/compose.site.yaml -f <override> down -v
+```
+
+## Limits
+
+- `orchestrator.state_artifact_root` is not set: graphs that use `summarize` state compaction or a
+  `reference` delivery budget are refused (`GRAPH_001`). None of the shipped graphs do.
+- Memory uses SQLite in a volume. The `postgres` memory backend needs pgvector, which
+  `postgres:16-alpine` does not have.
+- One host only ([architecture](../../../.claude/rules/01-architecture.md) Horizontal Scaling 3).
+- Agent artifact volumes are named after the agent, not the site (`aaestro-<agent>.artifacts`):
+  another control plane on the same Docker daemon (an E2E run, for example) shares them.
+- Back up the volumes as in [Recovery](recovery.md): `aaestro-site_checkpoint-data`,
+  `aaestro-site_control-data`, `aaestro-site_memory-data`.

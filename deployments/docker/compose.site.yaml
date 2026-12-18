@@ -1,0 +1,133 @@
+# 상시 사이트 스택 (#1096) — control plane + 웹 UI · memory-service · egress-proxy · checkpoint DB.
+#
+# 실 LLM 을 부른다 (모델 키는 egress-proxy 만 쥔다). 절차 · 비밀값 파일 · nginx 는 docs/en/runbooks/site.md.
+# 이 파일에는 비밀값을 적지 않는다 — 파일 경로와 변수 이름만. 값은 저장소 밖 디렉토리의 env 파일에 있다:
+#   docker compose --env-file <site-dir>/site.env -f deployments/docker/compose.site.yaml up -d
+#
+# 호스트에 게시하는 포트는 127.0.0.1 하나뿐이다 (밖으로는 nginx 가 내보낸다).
+# control plane 은 Docker 소켓을 마운트한다 — **호스트 root 와 같은 권한이다.** 에이전트 컨테이너에는 넘기지 않는다.
+name: ${AAESTRO_SITE_NAME:-aaestro-site}
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  user: "1000:1000"
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+
+services:
+  control-plane:
+    <<: *hardened
+    image: aaestro/control-plane:${IMAGE_TAG:-0.1.0}
+    # 소켓 접근 — 호스트 docker 그룹의 gid (`getent group docker | cut -d: -f3`)
+    group_add:
+      - "${AAESTRO_SITE_DOCKER_GID:?set AAESTRO_SITE_DOCKER_GID in site.env}"
+    pids_limit: 512
+    # 선언 마운트는 이 프로세스가 보는 경로가 그대로 에이전트 컨테이너의 bind 소스가 된다 —
+    # 저장소를 호스트와 같은 경로에 둔다. 웹 UI 의 선언 작성이 저장소에 쓰므로 rw 다
+    working_dir: ${AAESTRO_SITE_REPO:?set AAESTRO_SITE_REPO in site.env}
+    environment:
+      AAESTRO_ENV: site
+      AAESTRO_CONFIG_DIR: ${AAESTRO_SITE_REPO}/configs
+      AAESTRO_REPO_ROOT: ${AAESTRO_SITE_REPO}
+      AAESTRO_MEMORY_URL: http://memory-service:8090
+      AAESTRO_RUNTIME__NETWORK: ${AAESTRO_SITE_NAME:-aaestro-site}-agents
+      AAESTRO_RUNTIME__EGRESS_PROXY__CONTAINER: ${AAESTRO_SITE_NAME:-aaestro-site}-egress
+    # control token · enforcer token · checkpoint DSN
+    env_file:
+      - ${AAESTRO_SITE_SECRETS:?set AAESTRO_SITE_SECRETS in site.env}/control-plane.env
+    ports:
+      - "127.0.0.1:${AAESTRO_SITE_PORT:-8700}:8700"
+    networks:
+      agents:
+        aliases: [control-plane]
+      site: {}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ${AAESTRO_SITE_REPO}:${AAESTRO_SITE_REPO}
+      - ${AAESTRO_SITE_SECRETS}/agents:/run/aaestro/agent-secrets:ro
+      - control-data:/var/lib/aaestro
+    tmpfs:
+      # 커스텀 이미지 굽기가 빌드 컨텍스트를 여기 조립한다
+      - /tmp:size=512m
+    depends_on:
+      checkpoint-db:
+        condition: service_healthy
+
+  # 09 Access Enforcement 1 — 기억 저장소는 이 컨테이너만 갖는다. 에이전트는 신원 토큰으로 HTTP 만
+  memory-service:
+    <<: *hardened
+    image: aaestro/memory-service:${IMAGE_TAG:-0.1.0}
+    pids_limit: 64
+    environment:
+      AAESTRO_ENV: site
+      AAESTRO_ACCESS_URL: http://control-plane:8700
+    # enforcer token (+ 선택: 운영자 관리 토큰, 임베딩 provider)
+    env_file:
+      - ${AAESTRO_SITE_SECRETS}/memory-service.env
+    networks:
+      agents:
+        aliases: [memory-service]
+      # 실 임베딩 provider 로 나가는 길 — 에이전트 네트워크는 외부 경로가 없다
+      site: {}
+    volumes:
+      - ${AAESTRO_SITE_REPO}:/repo:ro
+      - memory-data:/var/lib/aaestro
+    tmpfs:
+      - /tmp:size=16m
+
+  # 에이전트의 유일한 출구 (02 Network) — 모델 키를 주입한다
+  egress-proxy:
+    <<: *hardened
+    image: aaestro/egress-proxy:${IMAGE_TAG:-0.1.0}
+    # runtime 이 사이드카 네트워크에 이 이름으로 붙인다 (configs/site.yaml egress_proxy.container)
+    container_name: ${AAESTRO_SITE_NAME:-aaestro-site}-egress
+    pids_limit: 128
+    environment:
+      AAESTRO_ACCESS_URL: http://control-plane:8700
+      AAESTRO_REPO_ROOT: /repo
+    # enforcer token · ANTHROPIC_API_KEY
+    env_file:
+      - ${AAESTRO_SITE_SECRETS}/egress-proxy.env
+    networks:
+      agents:
+        aliases: [aaestro-egress]
+      site: {}
+    volumes:
+      - ${AAESTRO_SITE_REPO}:/repo:ro
+    tmpfs:
+      - /tmp:size=16m
+
+  # 외부 checkpointer — run 이 재시작을 넘어 이어지게 (01 Mode Rules 2)
+  checkpoint-db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: aaestro
+      POSTGRES_DB: aaestro
+    # POSTGRES_PASSWORD
+    env_file:
+      - ${AAESTRO_SITE_SECRETS}/checkpoint-db.env
+    networks: [site]
+    volumes:
+      - checkpoint-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aaestro -d aaestro"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+networks:
+  # 에이전트 네트워크 — 외부 경로가 없다. control plane 이 같은 이름으로 에이전트를 붙인다
+  agents:
+    name: ${AAESTRO_SITE_NAME:-aaestro-site}-agents
+    internal: true
+  site: {}
+
+volumes:
+  control-data: {}
+  memory-data: {}
+  checkpoint-data: {}
