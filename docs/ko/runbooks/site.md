@@ -113,12 +113,19 @@ chmod 600 "$SITE"/*.env
 `/run/aaestro/agent-secrets` 로 본다).
 
 `site.env` 에는 비밀값이 없다 — compose 에 위치를 알려 줄 뿐이다. 아래 명령은 모두 `--env-file` 로 넘긴다.
-줄이려면:
+줄이려면 (셸에 `SITE` 가 설정돼 있어야 한다 — 새 셸에서는 다시 설정한다):
 
 ```bash
 cd "$REPO"
-site() { docker compose --env-file ~/.config/aaestro-site/site.env -f deployments/docker/compose.site.yaml "$@"; }
+site() {
+  env -u AAESTRO_SITE_NAME -u AAESTRO_SITE_PORT -u AAESTRO_SITE_REPO -u AAESTRO_SITE_SECRETS -u AAESTRO_SITE_DOCKER_GID \
+    docker compose --env-file "$SITE/site.env" -f deployments/docker/compose.site.yaml "$@"
+}
 ```
+
+compose 는 `--env-file` 의 값보다 셸에 export 된 값을 우선한다. 그래서 `site()` 가 셸의 `AAESTRO_SITE_*` 를
+지우고 부른다 — compose 와 (파일을 읽는) `check_site_dirs` 가 같은 경로를 보게 하려는 것이다. 이후의 모든
+명령은 고정 경로가 아니라 `$SITE` 를 쓴다.
 
 `docker compose config` 를 `-q` 없이 돌리지 않는다 — env 파일의 값을 출력한다. `site config -q` 는 파일만 검사한다.
 
@@ -135,7 +142,7 @@ check_site_dirs() {
     esac
     echo "ok: secrets directory is outside the repository" )
 }
-check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
+check_site_dirs "$SITE/site.env"
 ```
 
 확인함: checkout 과 같은 경로, 그 아래, `..` 로 닿는 경로, 심볼릭 링크로 닿는 경로는 거절했고, 밖의 경로
@@ -148,12 +155,14 @@ make build-site
 ```
 
 `runtime-common` 과 `agent-base` (에이전트가 그 위에서 돈다) 를 굽고, 이어서 `control-plane`,
-`memory-service`, `egress-proxy` 를 굽는다. 태그는 모두 `IMAGE_TAG` (기본 `0.1.0`).
+`memory-service`, `egress-proxy` 를 굽는다. 태그는 모두 `IMAGE_TAG` (기본 `0.1.0`). 기본값을 유지한다: 에이전트 컨테이너는 늘
+`aaestro/agent-base:0.1.0` 을 쓰므로 (`src/aaestro/runtime/spec.py` 의 `DEFAULT_BASE_IMAGE`, 설정 키
+`runtime.agent_base_image` 를 읽는 코드는 없다) 다른 태그는 control plane 만 바꾼다.
 
 ## 4. 기동
 
 ```bash
-check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
+check_site_dirs "$SITE/site.env" && site up -d --wait
 ```
 
 로컬에서 확인:
@@ -162,7 +171,7 @@ check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/ui/              # 200
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments   # 401
 # 토큰은 파일에서 읽어 stdin 으로 curl 에 넘긴다 — 인자에도 셸 기록에도 남지 않는다
-TOKEN=$(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' ~/.config/aaestro-site/control-plane.env)
+TOKEN=$(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' "$SITE/control-plane.env")
 api() { curl -s -K- "$@" <<< "header = \"Authorization: Bearer $TOKEN\""; }
 api -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments     # 200
 docker inspect -f '{{.Config.User}}' aaestro-site-control-plane-1               # 1000:1000
@@ -223,9 +232,9 @@ curl -s -o /dev/null -w '%{http_code}\n' https://aaestro.einsof.shop/ui/   # 200
 
 | 토큰 | 고칠 곳 | 그다음 |
 |---|---|---|
-| control token | `control-plane.env` | `site up -d --wait` — `control-plane` 만 다시 만든다. 클라이언트와 웹 UI 는 새 값을 넣는다 |
-| enforcer token | `control-plane.env` · `memory-service.env` · `egress-proxy.env` 에 같은 값 | `site up -d --wait` — 셋을 다시 만든다 |
-| 모델 키 | `egress-proxy.env` | `site up -d --wait` — `egress-proxy` 를 다시 만든다. 도는 에이전트는 키를 쥔 적이 없어 그대로 일한다 |
+| control token | `control-plane.env` | `check_site_dirs "$SITE/site.env" && site up -d --wait` — `control-plane` 만 다시 만든다. 클라이언트와 웹 UI 는 새 값을 넣는다 |
+| enforcer token | `control-plane.env` · `memory-service.env` · `egress-proxy.env` 에 같은 값 | `check_site_dirs "$SITE/site.env" && site up -d --wait` — 셋을 다시 만든다 |
+| 모델 키 | `egress-proxy.env` | `check_site_dirs "$SITE/site.env" && site up -d --wait` — `egress-proxy` 를 다시 만든다. 도는 에이전트는 키를 쥔 적이 없어 그대로 일한다 |
 | 에이전트 secret | `agents/` 아래 파일 | 그래프를 다시 배포한다 — [Secrets](secrets.md#secret-회전) |
 
 확인함: control token 을 바꾸고 `site up -d --wait` 를 돌리자 옛 토큰은 401, 새 토큰은 200 이었고, 도는 배포는
@@ -236,9 +245,9 @@ curl -s -o /dev/null -w '%{http_code}\n' https://aaestro.einsof.shop/ui/   # 200
 | 무엇 | 명령 |
 |---|---|
 | 모두 멈추되 데이터는 남긴다 | 먼저 배포를 해체 (`DELETE /v1/deployments/<id>`) 하고 `site down`. 에이전트 컨테이너는 compose 서비스가 아니라, 하나라도 붙어 있으면 compose 가 에이전트 네트워크를 지우지 못한다. |
-| 다시 띄운다 | `site up -d --wait` — run · 배포 기록은 볼륨에 남아 있다. |
-| 갱신 | checkout 에서 `git pull`, `make build-site`, `site up -d --wait`. 도는 에이전트는 그래프를 다시 배포할 때까지 옛 이미지 그대로다. |
-| **데이터까지** 모두 지운다 | `site down -v` — run · 배포 · 부여 · 기억 · checkpoint 를 지운다. |
+| 다시 띄운다 | `check_site_dirs "$SITE/site.env" && site up -d --wait` — run · 배포 기록은 볼륨에 남아 있다. |
+| 갱신 | checkout 에서 `git pull`, `make build-site` (`IMAGE_TAG` 는 기본값 유지), `check_site_dirs "$SITE/site.env" && site up -d --wait`. 도는 에이전트는 그래프를 다시 배포할 때까지 옛 이미지 그대로다. |
+| **데이터까지** 모두 지운다 | 먼저 배포를 해체 (`DELETE /v1/deployments/<id>`) 하고 `site down -v` — 이유는 위와 같다. run · 배포 · 부여 · 기억 · checkpoint 를 지운다. |
 
 확인함: `DELETE`, `site down`, `site up -d --wait` 뒤에도 완료된 run 의 기록이 남았다.
 
@@ -253,7 +262,9 @@ curl -s -o /dev/null -w '%{http_code}\n' https://aaestro.einsof.shop/ui/   # 200
 ## 실 모델 없이 확인하기
 
 비용 없이 변경을 확인하려면 대역 provider 를 끼운 별도 프로젝트를 띄운다. 이 override 와 두 번째 사이트
-디렉토리 (다른 `AAESTRO_SITE_NAME` — 예: `aaestro-site-check` — 와 다른 `AAESTRO_SITE_PORT`) 를 저장소 밖에 둔다:
+디렉토리 (다른 `AAESTRO_SITE_NAME` — 예: `aaestro-site-check` — 와 다른 `AAESTRO_SITE_PORT`) 를 저장소 밖에 둔다. 그 `egress-proxy.env` 에는 진짜 키가 아니라
+`ANTHROPIC_API_KEY=fake-key-for-check` 같은 대역 값을 넣는다 — 대역 provider 가 받은 키를 저장하고 인증 없이
+돌려준다.
 
 ```yaml
 services:
@@ -293,5 +304,6 @@ docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
 - 호스트 하나뿐이다 ([아키텍처](../../../.claude/rules/01-architecture.md) Horizontal Scaling 3).
 - 에이전트 artifact 볼륨은 사이트가 아니라 에이전트 이름으로 정해진다 (`aaestro-<agent>.artifacts`) — 같은
   Docker daemon 의 다른 control plane (예: E2E 실행) 이 같이 쓴다.
+- `IMAGE_TAG` 는 `0.1.0` 이어야 한다: 에이전트 컨테이너는 이 값을 무시한다 (3절).
 - 볼륨은 [복구](recovery.md) 처럼 백업한다: `aaestro-site_checkpoint-data`, `aaestro-site_control-data`,
   `aaestro-site_memory-data`.

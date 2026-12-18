@@ -119,12 +119,19 @@ Agent secrets follow [Secrets](secrets.md): `agents/global/<KEY>`, `agents/group
 `$SITE/agents` as `/run/aaestro/agent-secrets`).
 
 `site.env` holds no secrets; it tells compose where everything is. Every command below passes it
-with `--env-file`. To shorten them:
+with `--env-file`. To shorten them (the shell's `SITE` must be set — set it again in every new shell):
 
 ```bash
 cd "$REPO"
-site() { docker compose --env-file ~/.config/aaestro-site/site.env -f deployments/docker/compose.site.yaml "$@"; }
+site() {
+  env -u AAESTRO_SITE_NAME -u AAESTRO_SITE_PORT -u AAESTRO_SITE_REPO -u AAESTRO_SITE_SECRETS -u AAESTRO_SITE_DOCKER_GID \
+    docker compose --env-file "$SITE/site.env" -f deployments/docker/compose.site.yaml "$@"
+}
 ```
+
+compose prefers a value exported in your shell over the one in `--env-file`. `site()` clears the
+shell's `AAESTRO_SITE_*` for that reason, so compose and `check_site_dirs` (which reads the file)
+see the same paths. Every later command uses `$SITE`, never a fixed path.
 
 Do not run `docker compose config` without `-q` — it prints the values from the env files.
 `site config -q` only checks the file.
@@ -143,7 +150,7 @@ check_site_dirs() {
     esac
     echo "ok: secrets directory is outside the repository" )
 }
-check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
+check_site_dirs "$SITE/site.env"
 ```
 
 Checked: it refused a secrets directory equal to the checkout, below it, reached through `..`, and
@@ -157,12 +164,14 @@ make build-site
 ```
 
 Builds `runtime-common` and `agent-base` (agents run on it), then `control-plane`,
-`memory-service`, and `egress-proxy`, all tagged `IMAGE_TAG` (default `0.1.0`).
+`memory-service`, and `egress-proxy`, all tagged `IMAGE_TAG` (default `0.1.0`). Keep the default: agent containers always use
+`aaestro/agent-base:0.1.0` (`DEFAULT_BASE_IMAGE` in `src/aaestro/runtime/spec.py`; the config key
+`runtime.agent_base_image` is not read by any code), so another tag changes the control plane only.
 
 ## 4. Start
 
 ```bash
-check_site_dirs ~/.config/aaestro-site/site.env && site up -d --wait
+check_site_dirs "$SITE/site.env" && site up -d --wait
 ```
 
 Check it locally:
@@ -171,7 +180,7 @@ Check it locally:
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/ui/              # 200
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments   # 401
 # the token is read from the file and handed to curl on stdin — not in an argument, not in history
-TOKEN=$(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' ~/.config/aaestro-site/control-plane.env)
+TOKEN=$(sed -n 's/^AAESTRO_ORCHESTRATOR__CONTROL_TOKEN=//p' "$SITE/control-plane.env")
 api() { curl -s -K- "$@" <<< "header = \"Authorization: Bearer $TOKEN\""; }
 api -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8700/v1/deployments     # 200
 docker inspect -f '{{.Config.User}}' aaestro-site-control-plane-1               # 1000:1000
@@ -236,9 +245,9 @@ changed:
 
 | Token | Edit | Then |
 |---|---|---|
-| Control token | `control-plane.env` | `site up -d --wait` — recreates `control-plane` only; clients and the web UI need the new value |
-| Enforcer token | the same value in `control-plane.env`, `memory-service.env`, `egress-proxy.env` | `site up -d --wait` — recreates all three |
-| Model key | `egress-proxy.env` | `site up -d --wait` — recreates `egress-proxy`; running agents keep working (they never held the key) |
+| Control token | `control-plane.env` | `check_site_dirs "$SITE/site.env" && site up -d --wait` — recreates `control-plane` only; clients and the web UI need the new value |
+| Enforcer token | the same value in `control-plane.env`, `memory-service.env`, `egress-proxy.env` | `check_site_dirs "$SITE/site.env" && site up -d --wait` — recreates all three |
+| Model key | `egress-proxy.env` | `check_site_dirs "$SITE/site.env" && site up -d --wait` — recreates `egress-proxy`; running agents keep working (they never held the key) |
 | Agent secret | the file under `agents/` | redeploy the graph — see [Secrets](secrets.md#rotating-a-secret) |
 
 Checked: after changing the control token and running `site up -d --wait`, the old token got 401,
@@ -250,9 +259,9 @@ The other three rows were not exercised.
 | What | Command |
 |---|---|
 | Stop everything, keep data | Tear down deployments first (`DELETE /v1/deployments/<id>`), then `site down`. Agent containers are not compose services; while one is attached, compose cannot remove the agent network. |
-| Start again | `site up -d --wait` — runs and deployment records survive in the volumes. |
-| Update | `git pull` in the checkout, `make build-site`, `site up -d --wait`. Running agents keep their old image until you redeploy the graph. |
-| Remove everything, **including data** | `site down -v` — deletes runs, deployments, grants, memory, and checkpoints. |
+| Start again | `check_site_dirs "$SITE/site.env" && site up -d --wait` — runs and deployment records survive in the volumes. |
+| Update | `git pull` in the checkout, `make build-site` (keep `IMAGE_TAG` at its default), `check_site_dirs "$SITE/site.env" && site up -d --wait`. Running agents keep their old image until you redeploy the graph. |
+| Remove everything, **including data** | Tear down deployments first (`DELETE /v1/deployments/<id>`), then `site down -v` — same reason as above. Deletes runs, deployments, grants, memory, and checkpoints. |
 
 Checked: `DELETE`, `site down`, `site up -d --wait` kept a completed run's record.
 
@@ -268,7 +277,9 @@ Checked: `DELETE`, `site down`, `site up -d --wait` kept a completed run's recor
 
 To check a change without spending, run a separate project with a fake provider. Put this
 override and a second site directory (different `AAESTRO_SITE_NAME`, for example
-`aaestro-site-check`, and a different `AAESTRO_SITE_PORT`) outside the repository:
+`aaestro-site-check`, and a different `AAESTRO_SITE_PORT`) outside the repository. Its
+`egress-proxy.env` gets a stand-in value such as `ANTHROPIC_API_KEY=fake-key-for-check`, never a
+real key: the fake provider stores the keys it receives and returns them without authentication.
 
 ```yaml
 services:
@@ -309,5 +320,6 @@ docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
 - One host only ([architecture](../../../.claude/rules/01-architecture.md) Horizontal Scaling 3).
 - Agent artifact volumes are named after the agent, not the site (`aaestro-<agent>.artifacts`):
   another control plane on the same Docker daemon (an E2E run, for example) shares them.
+- `IMAGE_TAG` must stay `0.1.0`: agent containers ignore it (see step 3).
 - Back up the volumes as in [Recovery](recovery.md): `aaestro-site_checkpoint-data`,
   `aaestro-site_control-data`, `aaestro-site_memory-data`.
