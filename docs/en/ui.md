@@ -24,7 +24,9 @@ the header shows **아이디** and **비밀번호** fields and a **로그인** b
 session cookie; the header then shows your account name and a **로그아웃** button, and the page
 loads its data. The session has the same rights as the control token and lasts
 `orchestrator.login_session_ttl_s` (12 hours by default). When it ends — expiry, logout, or a
-control plane restart — the next call gets `401` and the login form comes back. **로그아웃** also
+control plane restart — the next protected call gets `401`, whichever part of the page made it (the
+running-tasks refresh included), and the login form comes back with 로그인 필요. A successful login
+drops any token saved under **토큰으로 연결**, so a stale token cannot shadow the new session. **로그아웃** also
 forgets a token entered under **토큰으로 연결**, so nothing stays signed in. Five wrong attempts
 for one name within 15 minutes lock that name until the 15 minutes are over. Accounts
 are made with `aaestro login-hash` (see the [site runbook](runbooks/site.md)).
@@ -295,7 +297,8 @@ agent (deletion is refused while anything still references it).
 |---|---|
 | 토큰 거부 after entering a token | it does not match `orchestrator.control_token` |
 | Login answers "아이디 또는 비밀번호가 틀렸습니다" for a right password | the line for that name is not in the account file the control plane read at start — it reads the file only once (restart it) |
-| Login answers "로그인 시도가 너무 많습니다" | five failures for that name in 15 minutes — wait for the window to end |
+| Login answers "로그인 시도가 너무 많습니다 — 15분 뒤 다시 시도하세요" | five failures for that name in 15 minutes — wait for the window to end |
+| Login answers "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" | four logins are being checked at once — try again in a second |
 | 배포 tab shows nothing and deploy fails | `orchestrator.deployment_store` is not configured, so the deployment surface is closed |
 | Save refused with a version message | the content changed but the version did not — bump it |
 | Save refused with "currently deployed" | tear the deployment down first |

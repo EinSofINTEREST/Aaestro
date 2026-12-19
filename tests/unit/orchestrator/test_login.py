@@ -325,8 +325,101 @@ async def test_hashes_over_the_concurrency_cap_are_refused_without_waiting(users
     )
 
     outcomes = [r.outcome for r in results]
-    assert outcomes.count(LoginOutcome.THROTTLED) == 3
+    assert outcomes.count(LoginOutcome.BUSY) == 3
     assert outcomes.count(LoginOutcome.FAILED) == MAX_CONCURRENT_HASHES
+
+
+async def test_busy_and_locked_answers_differ_over_http(logins, monkeypatch):
+    """동시 해시 상한 (곧 풀린다) 과 이름별 잠금 (15분) 은 다른 429 다."""
+    monkeypatch.setattr(login_module, "MAX_CONCURRENT_HASHES", 0)
+    async with client(logins) as api:
+        busy = await api.post("/v1/login", json={"username": OWNER, "password": PASSWORD})
+    monkeypatch.setattr(login_module, "MAX_CONCURRENT_HASHES", 4)
+    async with client(logins) as api:
+        for _ in range(MAX_FAILURES):
+            await api.post("/v1/login", json={"username": OWNER, "password": "x"})
+        locked = await api.post("/v1/login", json={"username": OWNER, "password": PASSWORD})
+
+    assert busy.status_code == locked.status_code == 429
+    assert (busy.json(), busy.headers["retry-after"]) == (
+        {"detail": "login busy, retry shortly"},
+        "1",
+    )
+    assert (locked.json(), locked.headers["retry-after"]) == (
+        {"detail": "too many failed logins"},
+        str(THROTTLE_WINDOW_S),
+    )
+
+
+async def test_a_busy_refusal_is_not_counted_as_a_failure(users, clock, monkeypatch):
+    logins = Logins(users, clock=clock)
+    monkeypatch.setattr(login_module, "MAX_CONCURRENT_HASHES", 0)
+    for _ in range(MAX_FAILURES + 2):
+        assert (await logins.login(OWNER, "x")).outcome is LoginOutcome.BUSY
+    monkeypatch.setattr(login_module, "MAX_CONCURRENT_HASHES", 4)
+
+    assert (await logins.login(OWNER, PASSWORD)).outcome is LoginOutcome.SUCCEEDED
+
+
+async def test_flooding_other_names_does_not_unlock_an_account(users, clock, monkeypatch):
+    # 4096 은 실제 해시로 몇 분이다 — 같은 규칙을 작은 상한으로 넘친다
+    monkeypatch.setattr(login_module, "MAX_TRACKED_NAMES", 4)
+    logins = Logins(users, clock=clock)
+    for _ in range(MAX_FAILURES):
+        await logins.login(OWNER, "x")
+    for index in range(login_module.MAX_TRACKED_NAMES + 10):
+        await logins.login(f"flood{index}", "x")
+
+    assert (await logins.login(OWNER, PASSWORD)).outcome is LoginOutcome.THROTTLED
+
+
+def test_the_login_body_limits_are_the_shared_constants():
+    from aaestro.orchestrator.control import LoginBody
+
+    fields = LoginBody.model_fields
+    assert fields["username"].metadata[-1].max_length == login_module.MAX_USERNAME_CHARS
+    assert fields["password"].metadata[-1].max_length == login_module.MAX_PASSWORD_CHARS
+
+
+async def test_an_over_long_password_is_a_validation_error(logins):
+    async with client(logins) as api:
+        response = await api.post(
+            "/v1/login",
+            json={"username": OWNER, "password": "p" * (login_module.MAX_PASSWORD_CHARS + 1)},
+        )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VAL_002"
+
+
+UNRUNNABLE = "scrypt$65536$1$1$AAAAAAAAAAAAAAAAAAAAAA==$" + "A" * 43 + "="
+
+
+def test_load_users_refuses_a_hash_this_host_cannot_run(tmp_path, users):
+    path = write_users(tmp_path / "users", f"{OWNER}:{users[OWNER]}\nother:{UNRUNNABLE}\n")
+
+    with pytest.raises(AaestroError) as caught:
+        load_users(path)
+
+    assert caught.value.code == ErrorCode.CFG_001
+    assert caught.value.details == {"line": 2}
+    # OpenSSL 의 사유는 체인에 남지 않는다
+    assert caught.value.__cause__ is None and caught.value.__context__ is None
+
+
+async def test_an_unexpected_hash_error_is_a_failed_login_not_a_500(users, clock):
+    logins = Logins(users, clock=clock)
+    # 기동 시험을 우회한 매개변수 — 로그인 때 OpenSSL 이 거절한다
+    logins._users[OWNER] = login_module._parse_hash(UNRUNNABLE)
+
+    with capture_logs() as logs:
+        result = await logins.login(OWNER, PASSWORD)
+
+    assert result.outcome is LoginOutcome.FAILED
+    hash_failures = [e for e in logs if e["event"] == "login hash failed"]
+    assert hash_failures == [
+        {"event": "login hash failed", "error_code": "CFG_001", "log_level": "warning"}
+    ]
 
 
 async def test_tracked_names_are_bounded_oldest_first(users, clock, monkeypatch):

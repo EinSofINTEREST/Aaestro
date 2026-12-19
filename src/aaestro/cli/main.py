@@ -624,13 +624,16 @@ def cmd_login_hash(args: argparse.Namespace) -> int:
     """
     import getpass
 
-    from aaestro.orchestrator.login import USERNAME_PATTERN, hash_password
+    from aaestro.orchestrator.login import MAX_PASSWORD_CHARS, USERNAME_PATTERN, hash_password
 
     if not USERNAME_PATTERN.fullmatch(args.username):
         raise _login_hash_error("username must match [a-z0-9_.-]{1,64}")
     password = getpass.getpass("password: ")
     if not password:
         raise _login_hash_error("password must not be empty")
+    if len(password) > MAX_PASSWORD_CHARS:
+        # 로그인 본문이 받지 못하는 비밀번호로 계정을 만들지 않는다
+        raise _login_hash_error(f"password must be at most {MAX_PASSWORD_CHARS} characters")
     if password != getpass.getpass("repeat password: "):
         raise _login_hash_error("passwords do not match")
     print(f"{args.username}:{hash_password(password)}")

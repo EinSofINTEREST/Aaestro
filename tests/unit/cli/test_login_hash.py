@@ -41,3 +41,15 @@ def test_a_bad_username_is_refused_before_asking(monkeypatch, capsys):
 
     assert main(["login-hash", "Bad Name"]) != 0
     assert capsys.readouterr().out == ""
+
+
+def test_an_over_long_password_prints_nothing(monkeypatch, capsys):
+    from aaestro.orchestrator.login import MAX_PASSWORD_CHARS
+
+    long = "p" * (MAX_PASSWORD_CHARS + 1)
+    answers(monkeypatch, long, long)
+
+    assert main(["login-hash", "operator"]) != 0
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert long not in captured.err

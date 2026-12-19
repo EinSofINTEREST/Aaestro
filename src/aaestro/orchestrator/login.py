@@ -27,6 +27,7 @@ from enum import StrEnum
 import structlog
 
 from aaestro.config import config_error
+from aaestro.core.errors import ErrorCode
 
 SESSION_COOKIE = "aaestro_session"
 LOGIN_PATH = "/v1/login"
@@ -40,6 +41,10 @@ UNKNOWN_USER = "unknown"
 MAX_FAILURES = 5
 """창 안에서 이만큼 실패하면 그 이름의 다음 시도부터 창이 끝날 때까지 429 다."""
 THROTTLE_WINDOW_S = 15 * 60
+MAX_USERNAME_CHARS = 256
+"""로그인 본문 · `login-hash` 가 받는 이름 길이 상한."""
+MAX_PASSWORD_CHARS = 1024
+"""로그인 본문 · `login-hash` 가 받는 비밀번호 길이 상한 — 해시 입력을 묶는다."""
 MAX_TRACKED_NAMES = 4096
 """실패를 세는 제출 이름의 상한 — 넘치면 가장 오래 건드리지 않은 이름을 버린다 (LRU)."""
 MAX_CONCURRENT_HASHES = 4
@@ -119,8 +124,22 @@ def _must_parse(encoded: str) -> _Hash:
 
 
 def _verify(parsed: _Hash, password: str) -> bool:
-    got = _scrypt(password, parsed.salt, parsed.n, parsed.r, parsed.p, len(parsed.digest))
+    try:
+        got = _scrypt(password, parsed.salt, parsed.n, parsed.r, parsed.p, len(parsed.digest))
+    except ValueError:
+        # 기동 시험을 지난 매개변수라 예상 밖이다 — 500 이 아니라 틀린 비밀번호로 끝낸다
+        log.warning("login hash failed", error_code=str(ErrorCode.CFG_001))
+        return False
     return hmac.compare_digest(got, parsed.digest)
+
+
+def _runnable(parsed: _Hash) -> bool:
+    """그 매개변수로 scrypt 가 실제로 돈다 — OpenSSL 은 형식이 맞아도 거절할 수 있다."""
+    try:
+        _scrypt("probe", parsed.salt, parsed.n, parsed.r, parsed.p, len(parsed.digest))
+    except ValueError:
+        return False
+    return True
 
 
 def load_users(path: str) -> dict[str, str]:
@@ -158,8 +177,12 @@ def load_users(path: str) -> dict[str, str]:
         if not line.strip():
             continue
         name, sep, encoded = line.partition(":")
-        if not sep or not USERNAME_PATTERN.fullmatch(name) or _parse_hash(encoded) is None:
+        parsed = _parse_hash(encoded) if sep else None
+        if parsed is None or not USERNAME_PATTERN.fullmatch(name):
             raise config_error("login users file has a malformed line", line=number)
+        if not _runnable(parsed):
+            # 원인 (OpenSSL 메시지) 은 싣지 않는다 — 위치만
+            raise config_error("login users file has a hash this host cannot run", line=number)
         if name in users:
             raise config_error("login users file repeats a username", line=number)
         users[name] = encoded
@@ -173,6 +196,8 @@ class LoginOutcome(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     THROTTLED = "throttled"
+    BUSY = "busy"
+    """동시 해시 상한 — 이름과 무관한 일시 거절이라 계정 존재를 가르지 않는다."""
 
 
 @dataclass(frozen=True)
@@ -201,7 +226,12 @@ class Logins:
         self._clock = clock
         # 토큰의 sha256 → (사용자, 만료). 원문 토큰은 쥐지 않는다
         self._sessions: dict[bytes, tuple[str, float]] = {}
-        # 제출된 이름 그대로 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이 존재를 가르지 않는다
+        # 제출된 이름 그대로 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이 존재를 가르지 않는다.
+        # 계정의 기록은 밀려나지 않는 dict (크기는 계정 수), 모르는 이름만 LRU 로 묶는다.
+        # shortcut: 모르는 이름의 기록만 밀려나므로, 한 이름을 5회 실패시킨 뒤 4096개의 이름을 채워
+        # 잠금이 풀리는지 보면 그 이름이 계정인지 알 수 있다, 막으려면 이름 수와 무관한
+        # 공유 저장소로 옮긴다
+        self._account_failures: dict[str, tuple[float, int]] = {}
         self._failures: OrderedDict[str, tuple[float, int]] = OrderedDict()
         self._hashing = 0
         # 모르는 이름도 같은 비용을 치르게 — 아무 비밀번호와도 맞지 않는 해시
@@ -213,9 +243,12 @@ class Logins:
         shown = username if parsed is not None else UNKNOWN_USER
         now = self._clock()
         # 첫 await 전까지가 원자적이다 — 동시 시도가 검사를 함께 지나 상한을 넘지 못하게 예약한다
-        if self._throttled(username, now) or self._hashing >= MAX_CONCURRENT_HASHES:
+        if self._throttled(username, now):
             log.warning("login throttled", username=shown)
             return LoginResult(LoginOutcome.THROTTLED)
+        if self._hashing >= MAX_CONCURRENT_HASHES:
+            log.warning("login busy", username=shown)
+            return LoginResult(LoginOutcome.BUSY)
         self._record_failure(username, now)  # 진행 중인 시도를 실패로 먼저 센다
         self._hashing += 1
         try:
@@ -226,7 +259,7 @@ class Logins:
         if not matched or parsed is None:
             log.warning("login failed", username=shown)
             return LoginResult(LoginOutcome.FAILED)
-        self._failures.pop(username, None)
+        self._ledger(username).pop(username, None)
         session = secrets.token_urlsafe(32)
         self._purge(now)
         self._sessions[_digest(session)] = (username, now + self.ttl_s)
@@ -250,21 +283,27 @@ class Logins:
         if session:
             self._sessions.pop(_digest(session), None)
 
+    def _ledger(self, key: str) -> dict[str, tuple[float, int]]:
+        return self._account_failures if key in self._users else self._failures
+
     def _throttled(self, key: str, now: float) -> bool:
-        started, count = self._failures.get(key, (now, 0))
+        ledger = self._ledger(key)
+        started, count = ledger.get(key, (now, 0))
         if now - started >= THROTTLE_WINDOW_S:
-            self._failures.pop(key, None)
+            ledger.pop(key, None)
             return False
         return count >= MAX_FAILURES
 
     def _record_failure(self, key: str, now: float) -> None:
-        started, count = self._failures.get(key, (now, 0))
+        ledger = self._ledger(key)
+        started, count = ledger.get(key, (now, 0))
         if now - started >= THROTTLE_WINDOW_S:
             started, count = now, 0
-        self._failures[key] = (started, count + 1)
-        self._failures.move_to_end(key)
-        while len(self._failures) > MAX_TRACKED_NAMES:
-            self._failures.popitem(last=False)
+        ledger[key] = (started, count + 1)
+        if ledger is self._failures:
+            self._failures.move_to_end(key)
+            while len(self._failures) > MAX_TRACKED_NAMES:
+                self._failures.popitem(last=False)
 
     def _purge(self, now: float) -> None:
         # 버려진 세션이 쌓이지 않게 — 로그인할 때만 돈다 (계정 수만큼의 사람이 만드는 양)
@@ -282,6 +321,8 @@ __all__ = [
     "LOGOUT_PATH",
     "MAX_CONCURRENT_HASHES",
     "MAX_FAILURES",
+    "MAX_PASSWORD_CHARS",
+    "MAX_USERNAME_CHARS",
     "MAX_TRACKED_NAMES",
     "SESSION_COOKIE",
     "THROTTLE_WINDOW_S",

@@ -62,6 +62,8 @@ from aaestro.orchestrator.bodies import parsed as _parsed
 from aaestro.orchestrator.login import (
     LOGIN_PATH,
     LOGOUT_PATH,
+    MAX_PASSWORD_CHARS,
+    MAX_USERNAME_CHARS,
     SESSION_COOKIE,
     THROTTLE_WINDOW_S,
     LoginOutcome,
@@ -103,6 +105,8 @@ LOGIN_ROUTES: frozenset[OpenRoute] = frozenset(
 )
 """로그인을 켰을 때만 자격 없이 닿는 라우트 (#1101) — 끄면 없는 라우트와 같다."""
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
+BUSY_RETRY_AFTER_S = 1
+"""동시 해시 상한에 걸린 로그인의 `Retry-After` — 이름별 잠금 (15분) 과 다른 일시 거절이다."""
 REQUEST_HEADER = "x-aaestro-request"
 """쿠키 인증 상태 변경 · 로그인 · 로그아웃이 내야 하는 헤더 (값 `1`) — 다른 출처는 못 보낸다."""
 
@@ -636,8 +640,8 @@ class LoginBody(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    username: str = Field(min_length=1, max_length=256)
-    password: str = Field(min_length=1, max_length=1024)
+    username: str = Field(min_length=1, max_length=MAX_USERNAME_CHARS)
+    password: str = Field(min_length=1, max_length=MAX_PASSWORD_CHARS)
 
 
 def _login_router(logins: Logins) -> APIRouter:
@@ -660,6 +664,12 @@ def _login_router(logins: Logins) -> APIRouter:
     async def login(body: Annotated[Any, Body()]) -> Response:
         credentials = _parsed(body, LoginBody)
         result = await logins.login(credentials.username, credentials.password)
+        if result.outcome is LoginOutcome.BUSY:
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="login busy, retry shortly",
+                headers={"Retry-After": str(BUSY_RETRY_AFTER_S)},
+            )
         if result.outcome is LoginOutcome.THROTTLED:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,

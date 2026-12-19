@@ -116,7 +116,17 @@ routes below do not exist — they answer like any other unknown path — and no
   `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
   hash starts, so concurrent attempts cannot get past the limit. At most 4096 names are tracked;
   past that the least recently used name is dropped. At most four hashes run at once; an attempt
-  beyond that gets the same `429` at once instead of waiting.
+  beyond that gets `429` at once instead of waiting — with detail `login busy, retry shortly` and
+  `Retry-After: 1`, unlike the per-name lock (detail `too many failed logins`, `Retry-After: 900`).
+  The busy answer does not depend on the name, so it tells nothing about accounts. Failures of
+  names in the account file are kept apart and never dropped, so flooding other names cannot
+  unlock an account; only unknown names share the 4096-name LRU. Limit left: failing a name five
+  times and then filling the LRU shows whether that name's lock survives, that is, whether it is
+  an account.
+- The password is at most 1024 characters and the name at most 256 (`VAL_002` beyond);
+  `aaestro login-hash` refuses the same over-long password.
+- The account file is test-run at start: a hash whose scrypt parameters this host cannot run
+  (OpenSSL refuses them) stops the start with `CFG_001` naming the line only.
 - The body is capped like every other route (1 MiB). Over-long fields are `VAL_002`.
 - A request that sends `Authorization` is judged by its token alone; the cookie is not consulted.
 - A cookie-authenticated request that changes state (not `GET`, `HEAD`, `OPTIONS`) — with or

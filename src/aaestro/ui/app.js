@@ -14,7 +14,9 @@ const el = (tag, props = {}, children = []) => {
 const problemItem = (p) => el("li", { textContent: `${p.path}: ${p.code} ${p.message}${p.reason ? ` (${p.reason})` : ""}` },
   (p.errors || []).length ? [el("ul", {}, p.errors.map((e) => el("li", { textContent: `${e.field}: ${e.problem}` })))] : []);
 
-let api = createClient({ token: sessionStorage.getItem("aaestro.token") });
+// 모든 클라이언트가 같은 401 처리를 쓴다 — 세션이 끝나면 어느 호출이든 로그인 양식을 되살린다
+const clientWith = (token) => createClient({ token: token || null, onUnauthorized: sessionLost });
+let api = clientWith(sessionStorage.getItem("aaestro.token"));
 const status = (text, failed = false) => {
   const line = $("#status");
   line.textContent = text;
@@ -31,7 +33,7 @@ $("#auth").addEventListener("submit", async (event) => {
   event.preventDefault();
   const token = $("#token").value.trim();
   sessionStorage.setItem("aaestro.token", token);
-  api = createClient({ token: token || null });
+  api = clientWith(token);
   await connect();
 });
 
@@ -42,6 +44,25 @@ const showSession = (user) => {
   $("#session").hidden = !user;
   $("#session-user").textContent = user || "";
 };
+// 보호 호출의 401 — 로그인이 켜져 있으면 세션이 끝난 것이다. client.js 의 onUnauthorized 하나로만 온다
+function sessionLost() {
+  if (!loginEnabled) return;
+  showSession(null);
+  $("#health").textContent = "로그인 필요";
+  $("#health").className = "status-failed";
+}
+const forgetToken = () => {
+  sessionStorage.removeItem("aaestro.token");
+  $("#token").value = "";
+  api = clientWith(null);
+};
+
+const LOGIN_BUSY = "login busy, retry shortly";
+const loginRefusal = (err) => {
+  if (!(err instanceof ApiError) || err.status !== 429) return "아이디 또는 비밀번호가 틀렸습니다";
+  // 서버 detail 로 가른다 — 동시 해시 상한은 곧 풀리고, 이름별 잠금은 15분이다
+  return err.detail === LOGIN_BUSY ? "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" : "로그인 시도가 너무 많습니다 — 15분 뒤 다시 시도하세요";
+};
 
 $("#login").addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -49,12 +70,13 @@ $("#login").addEventListener("submit", async (event) => {
   try {
     await api.login(username, $("#login-password").value);
   } catch (err) {
-    const tooMany = err instanceof ApiError && err.status === 429;
-    status(tooMany ? "로그인 시도가 너무 많습니다 — 잠시 뒤 다시 시도하세요" : "아이디 또는 비밀번호가 틀렸습니다", true);
+    status(loginRefusal(err), true);
     return;
   } finally {
     $("#login-password").value = "";
   }
+  // 계정 세션이 이긴다 — 남은 (틀렸거나 회전된) 토큰이 Authorization 으로 실리면 쿠키를 보지 않는다
+  forgetToken();
   showSession(username);
   status("");
   await connect();
@@ -63,9 +85,7 @@ $("#login").addEventListener("submit", async (event) => {
 $("#logout").addEventListener("click", async () => {
   try { await api.logout(); } catch (err) { report(err); return; }
   // 토큰으로도 연결했다면 그 자격도 버린다 — 로그아웃 뒤에 권한이 남지 않게
-  sessionStorage.removeItem("aaestro.token");
-  $("#token").value = "";
-  api = createClient({ token: null });
+  forgetToken();
   showSession(null);
   $("#health").textContent = "로그아웃됨";
   $("#health").className = "muted";
@@ -90,11 +110,11 @@ async function connect() {
     $("#health").className = "status-ready";
     await Promise.all([loadCatalog(), loadDeployments(), loadRuns()]);
   } catch (err) {
-    const refused = err instanceof ApiError && err.status === 401;
-    if (refused && loginEnabled) showSession(null); // 세션이 끝났거나 없다 — 로그인 양식을 다시 보인다
-    $("#health").textContent = refused ? (loginEnabled ? "로그인 필요" : "토큰 거부") : "연결 실패";
+    // 로그인이 켜진 401 은 clientWith 의 sessionLost 가 이미 양식을 되살리고 표시를 바꿨다
+    if (err instanceof ApiError && err.status === 401 && loginEnabled) return;
+    $("#health").textContent = err instanceof ApiError && err.status === 401 ? "토큰 거부" : "연결 실패";
     $("#health").className = "status-failed";
-    if (!(refused && loginEnabled)) report(err);
+    report(err);
   }
 }
 

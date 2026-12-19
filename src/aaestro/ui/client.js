@@ -8,10 +8,13 @@ export class ApiError extends Error {
     this.status = status;
     this.code = error ? error.code : null;
     this.details = error ? error.details || {} : {};
+    // 프레임워크 거절 ({"detail": "..."}) 의 문구 — 401 · 429 를 사유로 가를 때 쓴다
+    this.detail = payload && typeof payload.detail === "string" ? payload.detail : null;
   }
 }
 
-export function createClient({ baseUrl = "", token = null, fetchImpl = globalThis.fetch } = {}) {
+// onUnauthorized — 보호 호출의 401 을 한 곳에서 알린다 (#1101, 세션 만료 · 로그아웃). 로그인 라우트 자체의 401 은 틀린 비밀번호라 빼고
+export function createClient({ baseUrl = "", token = null, fetchImpl = globalThis.fetch, onUnauthorized = null } = {}) {
   const headers = () => {
     // x-aaestro-request — 쿠키로 인증한 상태 변경 · 로그인의 CSRF 방어 (#1101). 다른 출처는 보내지 못한다
     const h = { "content-type": "application/json", "x-aaestro-request": "1" };
@@ -29,7 +32,11 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     });
     const text = await response.text();
     const payload = text ? JSON.parse(text) : null;
-    if (!response.ok) throw new ApiError(response.status, payload);
+    if (!response.ok) {
+      const error = new ApiError(response.status, payload);
+      if (error.status === 401 && onUnauthorized && !path.startsWith("/v1/login")) onUnauthorized(error);
+      throw error;
+    }
     return payload;
   }
 
