@@ -43,6 +43,7 @@ from aaestro.observability.metrics import (
 )
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.inuse import any_of, run_backed
+from aaestro.orchestrator.login import Logins, load_users
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.protocols.a2a.allowlist import token_mode_allowed
 from aaestro.runtime.direct import DirectDispatcher
@@ -52,6 +53,7 @@ from aaestro.runtime.tasks import ReplicaTasks
 if TYPE_CHECKING:
     from aaestro.authoring import InUse
     from aaestro.catalog import Catalog
+    from aaestro.config import OrchestratorConfig
     from aaestro.materials import MaterialStore
     from aaestro.orchestrator.runs import RunService
     from aaestro.runtime.deployments import DeploymentManager
@@ -209,9 +211,17 @@ def _start(metrics: Metrics) -> None:
             channel_token=orchestrator.channel_token,
             direct=None if deployments is None else DirectDispatcher(deployments.launcher),
             tasks=None if deployments is None else ReplicaTasks(deployments.launcher),
+            logins=_logins(orchestrator),
         ),
         **server_options(orchestrator.control_host, orchestrator.control_port),
     )
+
+
+def _logins(orchestrator: OrchestratorConfig) -> Logins | None:
+    """웹 UI 로그인 계정 (#1101) — 설정이 없으면 끈다. 파일 규칙 위반은 기동 `CFG_001`."""
+    if orchestrator.login_users_file is None:
+        return None
+    return Logins(load_users(orchestrator.login_users_file), ttl_s=orchestrator.login_session_ttl_s)
 
 
 def server_options(host: str, port: int) -> dict[str, Any]:

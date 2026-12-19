@@ -8,12 +8,16 @@ export class ApiError extends Error {
     this.status = status;
     this.code = error ? error.code : null;
     this.details = error ? error.details || {} : {};
+    // 프레임워크 거절 ({"detail": "..."}) 의 문구 — 401 · 429 를 사유로 가를 때 쓴다
+    this.detail = payload && typeof payload.detail === "string" ? payload.detail : null;
   }
 }
 
-export function createClient({ baseUrl = "", token = null, fetchImpl = globalThis.fetch } = {}) {
+// onUnauthorized — 보호 호출의 401 을 한 곳에서 알린다 (#1101, 세션 만료 · 로그아웃). 로그인 라우트 자체의 401 은 틀린 비밀번호라 빼고
+export function createClient({ baseUrl = "", token = null, fetchImpl = globalThis.fetch, onUnauthorized = null } = {}) {
   const headers = () => {
-    const h = { "content-type": "application/json" };
+    // x-aaestro-request — 쿠키로 인증한 상태 변경 · 로그인의 CSRF 방어 (#1101). 다른 출처는 보내지 못한다
+    const h = { "content-type": "application/json", "x-aaestro-request": "1" };
     if (token) h.authorization = `Bearer ${token}`;
     return h;
   };
@@ -22,16 +26,29 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     const response = await fetchImpl(`${baseUrl}${path}`, {
       method,
       headers: headers(),
+      // 로그인 세션 쿠키 (#1101) — 같은 출처에만 싣는다. 토큰이 있으면 헤더가 이긴다
+      credentials: "same-origin",
       body: body === undefined ? undefined : JSON.stringify(body),
     });
     const text = await response.text();
     const payload = text ? JSON.parse(text) : null;
-    if (!response.ok) throw new ApiError(response.status, payload);
+    if (!response.ok) {
+      const error = new ApiError(response.status, payload);
+      if (error.status === 401 && onUnauthorized && !path.startsWith("/v1/login")) onUnauthorized(error);
+      throw error;
+    }
     return payload;
   }
 
   return {
     health: () => call("GET", "/v1/health"),
+    // 로그인 (#1101) — 로그인을 끈 control plane 에는 라우트가 없다 (401 · 404 → 꺼짐)
+    loginStatus: () => call("GET", "/v1/login").catch((err) => {
+      if (err instanceof ApiError && (err.status === 401 || err.status === 404)) return { enabled: false, user: null };
+      throw err;
+    }),
+    login: (username, password) => call("POST", "/v1/login", { username, password }),
+    logout: () => call("POST", "/v1/logout"),
     // 카탈로그 (#240)
     agents: () => call("GET", "/v1/agents"),
     agent: (name) => call("GET", `/v1/agents/${encodeURIComponent(name)}`),

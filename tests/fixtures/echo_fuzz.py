@@ -316,6 +316,8 @@ RICH_CONFIG: dict[str, Any] = {
         "access_store": "/var/lib/aaestro/access.db",
         "access_enforcer_token": "enforcer-token-value",
         "channel_token": "channel-token-value",
+        "login_users_file": "/etc/aaestro/login-users",
+        "login_session_ttl_s": 3600,
         "access_agent_url": "http://control-plane:8090",
         "access_stewards": ["steward"],
         "max_concurrent_runs": 10,

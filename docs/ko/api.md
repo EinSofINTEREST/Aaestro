@@ -88,6 +88,48 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 위의 `401` 을 받는다: 있는 라우트, 없는 라우트, 틀린 메서드, 끝에 붙은 `/` 가 모두 같은 답이라 라우트
 표를 열거할 수 없다. 거절 문구는 청중과 무관하게 하나다. 그 뒤 라우트마다 자기 호출자로 더 좁힌다.
 
+### 로그인 세션 (웹 UI)
+
+`orchestrator.login_users_file` 을 설정하면 (#1101) control plane 은 control token 을 받는 모든 곳에서
+**세션 쿠키** 도 같은 권한으로 받는다. 설정이 없으면 아래 라우트는 없다 — 다른 없는 경로와 같이 답하고,
+그 밖에 바뀌는 것은 없다.
+
+| 라우트 | 자격 | 답 |
+|---|---|---|
+| `GET /v1/login` | 없음 | `{"enabled": true, "user": <이름 또는 null>}` — `user` 는 이 요청이 낸 쿠키의 주인 |
+| `POST /v1/login` | 없음 (헤더 `X-Aaestro-Request: 1`) | 본문 `{"username", "password"}`, `204` 와 `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
+| `POST /v1/logout` | 없음 (헤더 `X-Aaestro-Request: 1`) | `204` — 세션을 잊고 쿠키를 만료시킨다 |
+
+- 틀린 비밀번호와 모르는 이름은 같은 `401` `{"detail": "invalid username or password"}` 이고, 둘 다
+  scrypt 해시 한 번의 비용을 치른다.
+- 실패는 제출된 이름마다 센다 — 아는 이름이든 아니든 같은 규칙이라 답으로 계정의 존재를 가를 수 없다.
+  한 이름으로 15분 안에 다섯 번 실패하면 그 15분이 끝날 때까지 그 이름은 `429` (`Retry-After: 900`) 다.
+  시도는 해시를 시작하기 전에 실패로 먼저 세므로 동시 시도로 상한을 넘을 수 없다. 세는 이름은 아는 · 모르는 이름을 한 장부에
+  4096개까지이고, 가득 차면 창이 지난 이름을 먼저 지운 뒤 **잠기지 않은** 가장 오래 쓰지 않은 이름을 버린다 — 잠긴
+  이름은 밀려나지 않으므로 계정이든 아니든 다른 이름을 쏟아부어도 잠금이 풀리지 않는다. 해시는 동시에 넷까지 돌고, 넘는 시도는 기다리지 않고 바로 `429` 다 —
+  detail `login busy, retry shortly` 와 `Retry-After: 1` 로, 이름별 잠금 (detail `too many failed logins`,
+  `Retry-After: 900`) 과 갈린다. 장부가 잠긴 이름으로 가득 차면 새 이름 (아는 이름이든 아니든) 도 기록하지 않고
+  이 busy `429` 로 답한다. 이 거절은 이름과 무관해 계정에 대해 아무것도 알려 주지 않는다. 남는 한계: 잠긴 이름
+  4096개를 만들면 (약 2만 번의 해시) 새 이름의 로그인이 최대 15분 busy 다 — 이미 장부에 있는 이름 (잠긴 계정 포함)
+  은 영향이 없다.
+- 비밀번호는 1024자, 이름은 256자까지다 (넘으면 `VAL_002`). `aaestro login-hash` 도 같은 길이의 비밀번호를 거절한다.
+- 계정 파일은 기동 때 시험 실행한다 — 이 호스트가 돌리지 못하는 scrypt 매개변수 (OpenSSL 이 거절) 의 해시는
+  기동을 `CFG_001` 로 멈추고 줄 번호만 싣는다.
+- 본문 상한은 다른 라우트와 같다 (1 MiB). 너무 긴 필드는 `VAL_002` 다.
+- `Authorization` 을 보낸 요청은 토큰으로만 판정한다 — 쿠키를 보지 않는다.
+- 쿠키로 인증한 상태 변경 요청 (`GET` · `HEAD` · `OPTIONS` 가 아닌 것) 은 본문 유무와 무관하게 헤더
+  `X-Aaestro-Request: 1` 을 보내야 하고, `POST /v1/login` · `POST /v1/logout` 도 같다. 없으면 `400`
+  `VAL_002` (details `{"field": "x-aaestro-request", "reason": "missing"}`) 다. 교차 사이트 요청 방어다 —
+  CORS 를 열지 않았으므로 다른 출처 (`SameSite=Strict` 가 막지 못하는 같은 사이트의 하위 도메인 포함) 는
+  이 헤더를 보낼 수 없다. 웹 UI 는 모든 호출에 싣는다.
+- 계정 파일은 계정마다 `이름:scrypt$n$r$p$salt$hash` 한 줄이다 (`aaestro login-hash <이름>` 이 한 줄을
+  낸다). 일반 파일이고 group · other 가 쓸 수 없어야 하며 소유자는 root 거나 control plane 사용자다.
+  형식이 틀린 줄 · 겹친 이름 · 빈 파일 · 틀린 권한은 기동을 `CFG_001` 로 멈추고, 에러는 줄 번호만 싣는다.
+- 세션과 실패 수는 프로세스 메모리에 있다 — 재시작하면 모두 로그아웃되고, control plane 프로세스 둘은
+  나누지 않는다. 로그 (`login succeeded` · `login failed` · `login throttled`) 의 `username` 은 계정 파일에
+  있는 이름일 때만 그 이름이고 아니면 `unknown` 이다. 비밀번호 · 토큰 · 쿠키는 싣지 않는다. 에이전트 ·
+  Memory Service · 이그레스 프록시 API 는 쿠키를 받지 않는다.
+
 유효한 자격이 있으면 어떤 라우트에도 맞지 않는 경로는 FastAPI 기본 `404`
 `{"detail": "Not Found"}` 이고 코드가 **없다** — 기존 동작이며 의도다: 코드 없는 `404` 는 "그
 표면이 없다" (UI · CLI 가 그렇게 읽는다), `NF_001` 은 "그 run · 리소스가 없다" 를 뜻한다. 틀린
