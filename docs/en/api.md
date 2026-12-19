@@ -114,15 +114,16 @@ routes below do not exist — they answer like any other unknown path — and no
 - Failures are counted per submitted name, known or not, so the answers never tell an account
   from a non-account. After five failures for a name within 15 minutes, that name gets `429` with
   `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
-  hash starts, so concurrent attempts cannot get past the limit. At most 4096 names are tracked;
-  past that the least recently used name is dropped. At most four hashes run at once; an attempt
+  hash starts, so concurrent attempts cannot get past the limit. At most 4096 names are tracked,
+  known and unknown in one ledger; when it is full, names whose window has passed are cleared and
+  then the least recently used name that is **not locked** is dropped — a locked name is never
+  dropped, so flooding other names cannot unlock it, account or not. At most four hashes run at once; an attempt
   beyond that gets `429` at once instead of waiting — with detail `login busy, retry shortly` and
   `Retry-After: 1`, unlike the per-name lock (detail `too many failed logins`, `Retry-After: 900`).
-  The busy answer does not depend on the name, so it tells nothing about accounts. Failures of
-  names in the account file are kept apart and never dropped, so flooding other names cannot
-  unlock an account; only unknown names share the 4096-name LRU. Limit left: failing a name five
-  times and then filling the LRU shows whether that name's lock survives, that is, whether it is
-  an account.
+  A ledger full of locked names also answers a new name — known or unknown — with this busy `429`,
+  and does not record it. The busy answer does not depend on the name, so it tells nothing about
+  accounts. Limit left: making 4096 locked names (about 20,000 hashes) keeps new names busy for up
+  to 15 minutes; names already in the ledger, locked accounts included, are not affected.
 - The password is at most 1024 characters and the name at most 256 (`VAL_002` beyond);
   `aaestro login-hash` refuses the same over-long password.
 - The account file is test-run at start: a hash whose scrypt parameters this host cannot run

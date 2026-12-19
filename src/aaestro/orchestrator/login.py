@@ -226,12 +226,11 @@ class Logins:
         self._clock = clock
         # 토큰의 sha256 → (사용자, 만료). 원문 토큰은 쥐지 않는다
         self._sessions: dict[bytes, tuple[str, float]] = {}
-        # 제출된 이름 그대로 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이 존재를 가르지 않는다.
-        # 계정의 기록은 밀려나지 않는 dict (크기는 계정 수), 모르는 이름만 LRU 로 묶는다.
-        # shortcut: 모르는 이름의 기록만 밀려나므로, 한 이름을 5회 실패시킨 뒤 4096개의 이름을 채워
-        # 잠금이 풀리는지 보면 그 이름이 계정인지 알 수 있다, 막으려면 이름 수와 무관한
+        # 제출된 이름 그대로 한 장부에 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이
+        # 존재를 가르지 않는다. 넘치면 잠기지 않은 가장 오래된 이름만 버린다 (잠긴 이름은 남는다).
+        # shortcut: 잠긴 이름 MAX_TRACKED_NAMES 개 (약 2만 번의 해시) 로 장부를 채우면 새 이름의
+        # 로그인이 창 (최대 15분) 동안 BUSY 다 (기록된 이름은 영향 없음), 막으려면 이름 수와 무관한
         # 공유 저장소로 옮긴다
-        self._account_failures: dict[str, tuple[float, int]] = {}
         self._failures: OrderedDict[str, tuple[float, int]] = OrderedDict()
         self._hashing = 0
         # 모르는 이름도 같은 비용을 치르게 — 아무 비밀번호와도 맞지 않는 해시
@@ -249,7 +248,10 @@ class Logins:
         if self._hashing >= MAX_CONCURRENT_HASHES:
             log.warning("login busy", username=shown)
             return LoginResult(LoginOutcome.BUSY)
-        self._record_failure(username, now)  # 진행 중인 시도를 실패로 먼저 센다
+        if not self._record_failure(username, now):  # 진행 중인 시도를 실패로 먼저 센다
+            # 장부가 잠긴 이름으로 가득 찼다 — 이름과 무관한 거절이라 계정을 가르지 않는다
+            log.warning("login busy", username=shown)
+            return LoginResult(LoginOutcome.BUSY)
         self._hashing += 1
         try:
             target = parsed if parsed is not None else self._dummy
@@ -259,7 +261,7 @@ class Logins:
         if not matched or parsed is None:
             log.warning("login failed", username=shown)
             return LoginResult(LoginOutcome.FAILED)
-        self._ledger(username).pop(username, None)
+        self._failures.pop(username, None)
         session = secrets.token_urlsafe(32)
         self._purge(now)
         self._sessions[_digest(session)] = (username, now + self.ttl_s)
@@ -283,27 +285,40 @@ class Logins:
         if session:
             self._sessions.pop(_digest(session), None)
 
-    def _ledger(self, key: str) -> dict[str, tuple[float, int]]:
-        return self._account_failures if key in self._users else self._failures
-
     def _throttled(self, key: str, now: float) -> bool:
-        ledger = self._ledger(key)
-        started, count = ledger.get(key, (now, 0))
+        started, count = self._failures.get(key, (now, 0))
         if now - started >= THROTTLE_WINDOW_S:
-            ledger.pop(key, None)
+            self._failures.pop(key, None)
             return False
         return count >= MAX_FAILURES
 
-    def _record_failure(self, key: str, now: float) -> None:
-        ledger = self._ledger(key)
-        started, count = ledger.get(key, (now, 0))
+    def _record_failure(self, key: str, now: float) -> bool:
+        """시도 하나를 센다 — 자리가 없어 세지 못하면 False (잠긴 이름은 밀어내지 않는다)."""
+        full = key not in self._failures and len(self._failures) >= MAX_TRACKED_NAMES
+        if full and not self._make_room(now):
+            return False
+        started, count = self._failures.get(key, (now, 0))
         if now - started >= THROTTLE_WINDOW_S:
             started, count = now, 0
-        ledger[key] = (started, count + 1)
-        if ledger is self._failures:
-            self._failures.move_to_end(key)
-            while len(self._failures) > MAX_TRACKED_NAMES:
-                self._failures.popitem(last=False)
+        self._failures[key] = (started, count + 1)
+        self._failures.move_to_end(key)
+        return True
+
+    def _make_room(self, now: float) -> bool:
+        # 창이 지난 기록을 먼저 지운다 — 풀린 잠금이 자리를 쥐고 있지 않게
+        for name in [
+            n for n, (started, _) in self._failures.items() if now - started >= THROTTLE_WINDOW_S
+        ]:
+            del self._failures[name]
+        if len(self._failures) < MAX_TRACKED_NAMES:
+            return True
+        oldest_unlocked = next(
+            (n for n, (_, count) in self._failures.items() if count < MAX_FAILURES), None
+        )
+        if oldest_unlocked is None:
+            return False
+        del self._failures[oldest_unlocked]
+        return True
 
     def _purge(self, now: float) -> None:
         # 버려진 세션이 쌓이지 않게 — 로그인할 때만 돈다 (계정 수만큼의 사람이 만드는 양)

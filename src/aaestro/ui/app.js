@@ -15,7 +15,11 @@ const problemItem = (p) => el("li", { textContent: `${p.path}: ${p.code} ${p.mes
   (p.errors || []).length ? [el("ul", {}, p.errors.map((e) => el("li", { textContent: `${e.field}: ${e.problem}` })))] : []);
 
 // 모든 클라이언트가 같은 401 처리를 쓴다 — 세션이 끝나면 어느 호출이든 로그인 양식을 되살린다
-const clientWith = (token) => createClient({ token: token || null, onUnauthorized: sessionLost });
+// 교체된 옛 클라이언트의 늦은 401 은 무시한다 — 새로 로그인한 세션 화면을 지우지 않게
+const clientWith = (token) => {
+  const client = createClient({ token: token || null, onUnauthorized: () => { if (client === api) sessionLost(); } });
+  return client;
+};
 let api = clientWith(sessionStorage.getItem("aaestro.token"));
 const status = (text, failed = false) => {
   const line = $("#status");
@@ -59,9 +63,12 @@ const forgetToken = () => {
 
 const LOGIN_BUSY = "login busy, retry shortly";
 const loginRefusal = (err) => {
-  if (!(err instanceof ApiError) || err.status !== 429) return "아이디 또는 비밀번호가 틀렸습니다";
-  // 서버 detail 로 가른다 — 동시 해시 상한은 곧 풀리고, 이름별 잠금은 15분이다
-  return err.detail === LOGIN_BUSY ? "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" : "로그인 시도가 너무 많습니다 — 15분 뒤 다시 시도하세요";
+  const status = err instanceof ApiError ? err.status : null;
+  if (status === 401) return "아이디 또는 비밀번호가 틀렸습니다";
+  // 서버 detail 로 가른다 — 동시 해시 상한 · 장부 가득 참은 곧 풀리고, 이름별 잠금은 15분이다
+  if (status === 429) return err.detail === LOGIN_BUSY ? "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" : "로그인 시도가 너무 많습니다 — 15분 뒤 다시 시도하세요";
+  // fetch · JSON 해석 실패, 5xx, 400 (요청 헤더 · 본문 거절) — 비밀번호 탓이 아니다
+  return "로그인 서버에 연결하지 못했습니다 — 잠시 뒤 다시 시도하세요";
 };
 
 $("#login").addEventListener("submit", async (event) => {

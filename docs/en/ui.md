@@ -298,7 +298,8 @@ agent (deletion is refused while anything still references it).
 | 토큰 거부 after entering a token | it does not match `orchestrator.control_token` |
 | Login answers "아이디 또는 비밀번호가 틀렸습니다" for a right password | the line for that name is not in the account file the control plane read at start — it reads the file only once (restart it) |
 | Login answers "로그인 시도가 너무 많습니다 — 15분 뒤 다시 시도하세요" | five failures for that name in 15 minutes — wait for the window to end |
-| Login answers "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" | four logins are being checked at once — try again in a second |
+| Login answers "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" | four logins are being checked at once, or the failure ledger is full of locked names — try again shortly |
+| Login answers "로그인 서버에 연결하지 못했습니다" | the request failed for a reason other than the password — unreachable, a server error, or a refused request (`400`) |
 | 배포 tab shows nothing and deploy fails | `orchestrator.deployment_store` is not configured, so the deployment surface is closed |
 | Save refused with a version message | the content changed but the version did not — bump it |
 | Save refused with "currently deployed" | tear the deployment down first |

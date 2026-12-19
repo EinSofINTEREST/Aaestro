@@ -578,3 +578,38 @@ async def test_a_session_reaches_channel_routes_as_the_operator(logins):
         listing = await api.get("/v1/deployments")
 
     assert listing.status_code != 401
+
+
+async def test_a_lock_and_flood_probe_answers_alike_for_known_and_unknown(logins, monkeypatch):
+    """후보로 5회 실패 → 다른 이름으로 장부를 채움 → 후보 재시도: 계정이든 아니든 같은 429 다."""
+    monkeypatch.setattr(login_module, "MAX_TRACKED_NAMES", 3)
+    answers = {}
+    async with client(logins) as api:
+        for candidate in (OWNER, "ghost"):
+            for _ in range(MAX_FAILURES):
+                await api.post("/v1/login", json={"username": candidate, "password": "x"})
+            for index in range(10):
+                await api.post(
+                    "/v1/login", json={"username": f"fill-{candidate}-{index}", "password": "x"}
+                )
+            response = await api.post("/v1/login", json={"username": candidate, "password": "x"})
+            answers[candidate] = (response.status_code, response.content)
+
+    assert answers[OWNER] == answers["ghost"]
+    assert answers[OWNER][0] == 429
+
+
+async def test_a_ledger_full_of_locked_names_refuses_new_names_as_busy(users, clock, monkeypatch):
+    monkeypatch.setattr(login_module, "MAX_TRACKED_NAMES", 2)
+    logins = Logins(users, clock=clock)
+    for name in ("ghost-a", "ghost-b"):
+        for _ in range(MAX_FAILURES):
+            await logins.login(name, "x")
+
+    assert (await logins.login(OWNER, PASSWORD)).outcome is LoginOutcome.BUSY
+    assert (await logins.login("ghost-c", "x")).outcome is LoginOutcome.BUSY
+    assert (await logins.login("ghost-a", "x")).outcome is LoginOutcome.THROTTLED
+    assert list(logins._failures) == ["ghost-a", "ghost-b"]  # 거절된 이름은 기록하지 않았다
+
+    clock.now += THROTTLE_WINDOW_S  # 창이 지난 잠금은 자리를 내준다
+    assert (await logins.login(OWNER, PASSWORD)).outcome is LoginOutcome.SUCCEEDED
