@@ -43,7 +43,7 @@ its data straight away. The indicator reports the result:
 | 연결됨 | the session or the token works; catalog, deployments, and runs have loaded |
 | 로그인 필요 | login is on and there is no valid session or token (`401`) |
 | 로그아웃됨 | you pressed **로그아웃** |
-| 토큰 거부 | login is off and the token is missing or wrong (`401`) |
+| 토큰 거부 | the token is missing or wrong (`401`). When login is on and a session is active, that rejection does not sign the session out — its name and 로그아웃 stay shown |
 | 연결 실패 | the control plane is unreachable |
 
 The token is kept in `sessionStorage`, so it survives a reload and disappears when the tab
@@ -295,10 +295,10 @@ agent (deletion is refused while anything still references it).
 
 | Symptom | Cause |
 |---|---|
-| 토큰 거부 after entering a token | it does not match `orchestrator.control_token` |
+| 토큰 거부 after entering a token | it does not match `orchestrator.control_token`; a session active at the time stays signed in |
 | Login answers "아이디 또는 비밀번호가 틀렸습니다" for a right password | the line for that name is not in the account file the control plane read at start — it reads the file only once (restart it) |
 | Login answers "로그인 시도가 너무 많습니다 — 15분 뒤 다시 시도하세요" | five failures for that name in 15 minutes — wait for the window to end |
-| Login answers "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" | four logins are being checked at once, or the failure ledger is full of locked names — try again shortly |
+| Login answers "로그인 요청이 몰렸습니다 — 잠시 뒤 다시 시도하세요" | four logins are being checked at once, or the failure ledger is full (locked names or not) — try again shortly |
 | Login answers "로그인 서버에 연결하지 못했습니다" | the request failed for a reason other than the password — unreachable, a server error, or a refused request (`400`) |
 | 배포 tab shows nothing and deploy fails | `orchestrator.deployment_store` is not configured, so the deployment surface is closed |
 | Save refused with a version message | the content changed but the version did not — bump it |

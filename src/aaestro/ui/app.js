@@ -15,9 +15,17 @@ const problemItem = (p) => el("li", { textContent: `${p.path}: ${p.code} ${p.mes
   (p.errors || []).length ? [el("ul", {}, p.errors.map((e) => el("li", { textContent: `${e.field}: ${e.problem}` })))] : []);
 
 // 모든 클라이언트가 같은 401 처리를 쓴다 — 세션이 끝나면 어느 호출이든 로그인 양식을 되살린다
-// 교체된 옛 클라이언트의 늦은 401 은 무시한다 — 새로 로그인한 세션 화면을 지우지 않게
+// 교체된 옛 클라이언트의 늦은 401 은 무시한다 — 새로 로그인한 세션 화면을 지우지 않게.
+// Bearer 토큰 거부는 세션 만료가 아니다 — 토큰이 있으면 서버가 쿠키를 보지 않으므로 (control.py
+// `_or_session`) 유효한 쿠키 세션이 있어도 토큰 쪽 401 이 난다. 그 401 로 세션 표시를 지우지 않는다 —
+// connect() 의 catch 가 "토큰 거부" 로 따로 알린다
+let apiUsesToken = false;
 const clientWith = (token) => {
-  const client = createClient({ token: token || null, onUnauthorized: () => { if (client === api) sessionLost(); } });
+  const client = createClient({ token: token || null, onUnauthorized: () => {
+    if (client !== api || token) return;
+    sessionLost();
+  } });
+  apiUsesToken = Boolean(token);
   return client;
 };
 let api = clientWith(sessionStorage.getItem("aaestro.token"));
@@ -117,8 +125,10 @@ async function connect() {
     $("#health").className = "status-ready";
     await Promise.all([loadCatalog(), loadDeployments(), loadRuns()]);
   } catch (err) {
-    // 로그인이 켜진 401 은 clientWith 의 sessionLost 가 이미 양식을 되살리고 표시를 바꿨다
-    if (err instanceof ApiError && err.status === 401 && loginEnabled) return;
+    // 쿠키 세션의 401 은 clientWith 의 sessionLost 가 이미 양식을 되살리고 표시를 바꿨다 —
+    // Bearer 토큰 거부는 세션 만료가 아니라 (clientWith 가 그 401 로는 sessionLost 를 부르지
+    // 않는다) 여기서 "토큰 거부" 로 알린다. 유효한 세션의 표시는 그대로 둔다
+    if (err instanceof ApiError && err.status === 401 && loginEnabled && !apiUsesToken) return;
     $("#health").textContent = err instanceof ApiError && err.status === 401 ? "토큰 거부" : "연결 실패";
     $("#health").className = "status-failed";
     report(err);
