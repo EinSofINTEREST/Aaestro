@@ -227,9 +227,10 @@ class Logins:
         # 토큰의 sha256 → (사용자, 만료). 원문 토큰은 쥐지 않는다
         self._sessions: dict[bytes, tuple[str, float]] = {}
         # 제출된 이름 그대로 한 장부에 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이
-        # 존재를 가르지 않는다. 넘치면 잠기지 않은 가장 오래된 이름만 버린다 (잠긴 이름은 남는다).
-        # shortcut: 잠긴 이름 MAX_TRACKED_NAMES 개 (약 2만 번의 해시) 로 장부를 채우면 새 이름의
-        # 로그인이 창 (최대 15분) 동안 BUSY 다 (기록된 이름은 영향 없음), 막으려면 이름 수와 무관한
+        # 존재를 가르지 않는다. 자리가 없으면 어떤 이름도 밀어내지 않는다 — 실패 횟수가 1이어도
+        # 유효한 예산이라, 밀어내면 그 이름을 범람으로 다시 깨끗하게 만들 수 있다 (잠금 우회).
+        # shortcut: MAX_TRACKED_NAMES 개 (약 2만 번의 해시) 로 장부를 채우면 새 이름의 로그인이
+        # 창 (최대 15분) 동안 BUSY 다 (기록된 이름은 영향 없음), 막으려면 이름 수와 무관한
         # 공유 저장소로 옮긴다
         self._failures: OrderedDict[str, tuple[float, int]] = OrderedDict()
         self._hashing = 0
@@ -310,15 +311,10 @@ class Logins:
             n for n, (started, _) in self._failures.items() if now - started >= THROTTLE_WINDOW_S
         ]:
             del self._failures[name]
-        if len(self._failures) < MAX_TRACKED_NAMES:
-            return True
-        oldest_unlocked = next(
-            (n for n, (_, count) in self._failures.items() if count < MAX_FAILURES), None
-        )
-        if oldest_unlocked is None:
-            return False
-        del self._failures[oldest_unlocked]
-        return True
+        # 남은 자리는 전부 유효한 (창이 지나지 않은) 실패 예산이다 — 잠겼든 아니든 밀어내지
+        # 않는다. 범람으로 아무 이름이나 밀어낼 수 있으면 그 자리를 비워 둔 이름의 진행이
+        # 사라져 계정 잠금을 우회하는 통로가 된다. 자리가 없으면 새 이름은 거절한다
+        return len(self._failures) < MAX_TRACKED_NAMES
 
     def _purge(self, now: float) -> None:
         # 버려진 세션이 쌓이지 않게 — 로그인할 때만 돈다 (계정 수만큼의 사람이 만드는 양)

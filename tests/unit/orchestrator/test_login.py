@@ -422,13 +422,28 @@ async def test_an_unexpected_hash_error_is_a_failed_login_not_a_500(users, clock
     ]
 
 
-async def test_tracked_names_are_bounded_oldest_first(users, clock, monkeypatch):
+async def test_a_full_ledger_refuses_new_names_without_evicting_anyone(users, clock, monkeypatch):
     monkeypatch.setattr(login_module, "MAX_TRACKED_NAMES", 3)
     logins = Logins(users, clock=clock)
-    for name in ("a", "b", "c", "d"):
+    for name in ("a", "b", "c"):
         await logins.login(name, "x")
 
-    assert list(logins._failures) == ["b", "c", "d"]
+    result = await logins.login("d", "x")
+
+    assert result.outcome is LoginOutcome.BUSY
+    assert list(logins._failures) == ["a", "b", "c"]
+
+
+async def test_flooding_does_not_reset_an_unlocked_names_failure_count(users, clock, monkeypatch):
+    # 범람으로 자리를 비워 count<MAX_FAILURES 인 이름의 진행을 지울 수 있으면
+    # 그 이름은 영영 잠기지 않는다 (잠금 우회) — 어떤 이름도 밀려나지 않아야 한다
+    monkeypatch.setattr(login_module, "MAX_TRACKED_NAMES", 4)
+    logins = Logins(users, clock=clock)
+    await logins.login(OWNER, "x")
+    for index in range(login_module.MAX_TRACKED_NAMES + 10):
+        await logins.login(f"flood{index}", "x")
+
+    assert logins._failures[OWNER] == (clock.now, 1)
 
 
 async def test_logs_carry_no_password_or_cookie_and_only_known_names(logins):
@@ -580,12 +595,20 @@ async def test_a_session_reaches_channel_routes_as_the_operator(logins):
     assert listing.status_code != 401
 
 
-async def test_a_lock_and_flood_probe_answers_alike_for_known_and_unknown(logins, monkeypatch):
-    """후보로 5회 실패 → 다른 이름으로 장부를 채움 → 후보 재시도: 계정이든 아니든 같은 429 다."""
+async def test_a_lock_and_flood_probe_answers_alike_for_known_and_unknown(
+    users, clock, monkeypatch
+):
+    """후보로 5회 실패 → 다른 이름으로 장부를 채움 → 후보 재시도: 계정이든 아니든 같은 429 다.
+
+    장부는 후보마다 새로 만든다 — 장부가 비어 있지 않으면 (이전 후보의 잠긴 항목이 자리를 쥔 채)
+    다음 후보 자신의 실패가 기록될 자리를 얻지 못해 비교 자체가 성립하지 않는다
+    (어떤 이름도 밀어내지 않는 `_make_room` 수정 뒤 — 장부는 공유하지 않는다).
+    """
     monkeypatch.setattr(login_module, "MAX_TRACKED_NAMES", 3)
     answers = {}
-    async with client(logins) as api:
-        for candidate in (OWNER, "ghost"):
+    for candidate in (OWNER, "ghost"):
+        logins = Logins(users, clock=clock)
+        async with client(logins) as api:
             for _ in range(MAX_FAILURES):
                 await api.post("/v1/login", json={"username": candidate, "password": "x"})
             for index in range(10):
