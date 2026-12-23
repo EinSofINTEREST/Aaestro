@@ -1130,8 +1130,7 @@ class DeploymentManager:
             stewards = await self._running_stewards()
             # 포트는 루프에서 잡는다 — 할당기는 루프의 상태다. 이름 표 · 마운트 · 빌드 기록을 읽는
             # 배선은 스레드에서 (#996)
-            # 레플리카마다 포트 하나 (#853). provision · peers 는 레플리카 0 의 것을 쓴다
-            ports: dict[str, int] = {}
+            # 레플리카마다 포트 하나 (#853). peers 에는 레플리카 전부가 레플리카 순서로 든다
             replica_ports: dict[str, list[int]] = {}
             fresh: list[tuple[str, int, int]] = []
             try:
@@ -1150,7 +1149,6 @@ class DeploymentManager:
                             if was_held is None:
                                 fresh.append((manifest.name, replica, port))
                             mine.append(port)
-                        ports[manifest.name] = mine[0]
                 provisions = await _settle(
                     self._provision,
                     topology,
@@ -1158,7 +1156,7 @@ class DeploymentManager:
                     deployment_id=deployment_id,
                     a2a_secret=record.a2a_secret,
                     stewards=stewards,
-                    ports=ports,
+                    ports=replica_ports,
                     credentials=credentials,
                 )
             except BaseException:
@@ -2562,15 +2560,16 @@ class DeploymentManager:
         *,
         deployment_id: str,
         a2a_secret: str,
-        stewards: Mapping[str, str],
-        ports: Mapping[str, int],
+        stewards: Mapping[str, Sequence[str]],
+        ports: Mapping[str, Sequence[int]],
         credentials: Mapping[str, str] | None = None,
     ) -> dict[str, Provision]:
         """그래프 하나의 에이전트 전부에 대한 선언 마운트와 A2A 배선.
 
-        peer 주소에 상대의 포트가 들어가므로 포트는 **기동 전에 전부** 정한다 — ``ports`` 는
-        부르는 쪽이 정한다 (배포는 루프에서 할당하고, 재부착은 기록의 포트 — 컨테이너 안의 env 는
-        이미 그 포트로 굳어 있다). 할당하지 않으므로 루프 밖에서 부를 수 있다 (#996).
+        peer 주소에 상대의 포트가 들어가므로 포트는 **기동 전에 전부** 정한다 — ``ports`` (에이전트
+        → 레플리카 순서의 포트) 는 부르는 쪽이 정한다 (배포는 루프에서 할당하고, 재부착은 기록의
+        포트 — 컨테이너 안의 env 는 이미 그 포트로 굳어 있다). 할당하지 않으므로 루프 밖에서
+        부를 수 있다 (#996).
         ``stewards`` 는 부르는 쪽이 `_running_stewards` 로 미리 읽는다 —
         저장소 목록을 루프 밖에서 읽게 (#825).
 
@@ -2641,18 +2640,33 @@ class DeploymentManager:
                 # 표식만 — 예산을 적용하는 것은 control plane 이다. 레지스트리 모드에서만
                 # (토큰 모드의 response_budget 은 배포가 거절한다)
                 env[A2A_BUDGETED_ENV] = ",".join(budgeted)
-            peers = [
-                f"{callee}={self.launcher.names.agent(deployment_id, callee, 0)}:{assigned[callee]}"
+            # 피호출자 레플리카 전부를 레플리카 순서로 — 호출자가 위임 task_id 로 고른다 (#853).
+            # 같은 에이전트 쌍을 잇는 연결이 여럿이어도 (노드 id 만 다르다) 피호출자는 한 번만
+            callees = dict.fromkeys(
+                callee
                 for caller, callee in edges
-                if caller == manifest.name and callee in assigned
+                if caller == manifest.name and assigned.get(callee)
+            )
+            peers = [
+                f"{callee}="
+                + "|".join(
+                    f"{self.launcher.names.agent(deployment_id, callee, replica)}:{port}"
+                    for replica, port in enumerate(assigned[callee])
+                )
+                for callee in callees
             ]
-            peers += [f"{s}={address}" for s, address in reachable.items() if s not in assigned]
+            peers += [
+                f"{s}={'|'.join(addresses)}"
+                for s, addresses in reachable.items()
+                if s not in assigned
+            ]
             if peers:
                 env[A2A_PEERS_ENV] = ",".join(peers)
             provisions[manifest.name] = Provision(
                 env=env,
                 mounts=self._mounts(manifest.name, deployment_id),
-                a2a_port=assigned.get(manifest.name),
+                # 레플리카 0 의 포트 — 되감기가 놓을 포트를 이것으로 안다
+                a2a_port=next(iter(assigned.get(manifest.name, ())), None),
                 image=self._baked_image(manifest),
             )
         return provisions
@@ -2705,8 +2719,10 @@ class DeploymentManager:
                 details={"agents": declaring, "setting": "runtime.egress_proxy.container"},
             )
 
-    async def _running_stewards(self) -> dict[str, str]:
-        """지금 떠 있는 권한 에이전트의 A2A 주소 — 이름 → ``container:port``.
+    async def _running_stewards(self) -> dict[str, list[str]]:
+        """지금 떠 있는 권한 에이전트의 A2A 주소 — 이름 → 레플리카 순서의 ``container:port`` (#853).
+
+        처음 찾은 READY 배포의 정지되지 않은 레플리카 전부다 — 요청이 레플리카로 퍼진다.
 
         다른 배포에 속한 컨테이너다. 권한 에이전트를 나중에 세우면 이미 떠 있던 에이전트의 env 에는
         없다 — env 는 기동 시 고정되므로 그 에이전트를 다시 배포해야 한다 (운영 문서에 적는다).
@@ -2717,22 +2733,29 @@ class DeploymentManager:
         # 해체 중 · 실패한 배포와 제거에 실패해 Stopped 로 남은 레플리카의 포트는 닿지 않는다
         records = await asyncio.to_thread(self.store.list)  # 루프 밖에서 읽는다 (#825)
         ready = {r.deployment_id for r in records if r.status == DeploymentStatus.READY}
-        found: dict[str, str] = {}
+        found: dict[str, list[str]] = {}
         for steward in sorted(self.access.stewards):
+            chosen: str | None = None
             for launched in self.launcher.replicas_of(steward):  # (배포, replica) 순 — 결정적
+                if chosen is not None and launched.deployment != chosen:
+                    break  # 처음 고른 배포의 레플리카만
                 if (
-                    launched.replica == 0
-                    and launched.a2a_port is not None
-                    and launched.deployment in ready
-                    and launched.lifecycle.state is not AgentState.STOPPED
+                    launched.a2a_port is None
+                    or launched.deployment not in ready
+                    or launched.lifecycle.state is AgentState.STOPPED
                 ):
-                    name = await _settle(
-                        self.launcher.names.find, NameKind.AGENT, launched.deployment, steward, "0"
-                    )
-                    if name is None:
-                        continue  # 기동된 레플리카는 이름이 표에 있다 — 없으면 고를 수 없다
-                    found[steward] = f"{name}:{launched.a2a_port}"
-                    break
+                    continue
+                name = await _settle(
+                    self.launcher.names.find,
+                    NameKind.AGENT,
+                    launched.deployment,
+                    steward,
+                    str(launched.replica),
+                )
+                if name is None:
+                    continue  # 기동된 레플리카는 이름이 표에 있다 — 없으면 고를 수 없다
+                found.setdefault(steward, []).append(f"{name}:{launched.a2a_port}")
+                chosen = launched.deployment
         return found
 
     def _issue_identities(
@@ -2853,7 +2876,7 @@ class DeploymentManager:
         return spec.hardening_kwargs()
 
     def _restart_args_of(
-        self, record: DeploymentRecord, *, stewards: Mapping[str, str]
+        self, record: DeploymentRecord, *, stewards: Mapping[str, Sequence[str]]
     ) -> dict[str, dict[str, Any]]:
         """기록된 배포의 컨테이너를 같은 선언으로 다시 세우는 데 필요한 것 전부.
 
@@ -2861,10 +2884,11 @@ class DeploymentManager:
         """
         topology = self.catalog.graph(record.graph)
         manifests = self._agents_of(topology)
-        # peers 는 피호출자 레플리카 0 의 주소다 (#853)
-        ports = {
-            a.name: a.a2a_port for a in record.agents if a.a2a_port is not None and a.replica == 0
-        }
+        # peers 는 피호출자 레플리카 전부의 주소다 — 기동 때와 같은 레플리카 순서로 (#853)
+        ports: dict[str, list[int]] = {}
+        for a in sorted(record.agents, key=lambda a: (a.name, a.replica)):
+            if a.a2a_port is not None:
+                ports.setdefault(a.name, []).append(a.a2a_port)
         credentials = {a.name: a.access_credential for a in record.agents if a.access_credential}
         provisions = self._provision(
             topology,

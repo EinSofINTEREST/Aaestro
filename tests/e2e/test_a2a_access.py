@@ -98,7 +98,8 @@ from aaestro.protocols.a2a.sdk import SdkPeerTransport
 async def main():
     peers = dict(entry.split("=", 1) for entry in os.environ["AAESTRO_A2A_PEERS"].split(","))
     transport = SdkPeerTransport(agent="researcher",
-                                 addresses={"planner": "http://" + peers["planner"]})
+                                 addresses={"planner": tuple(
+                                     "http://" + a for a in peers["planner"].split("|"))})
     task = TaskRequest(task_id="e2e-bypass", run_id="e2e", node_id=None, input={},
                        config=TaskConfig(), trace=TraceContext(trace_id="tr"))
     token = issue_token(b"guessed-or-leaked", Edge("researcher", "planner"))

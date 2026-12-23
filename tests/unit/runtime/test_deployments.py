@@ -2970,7 +2970,7 @@ def test_token_mode_env_without_the_opt_in_carries_no_opt_in(workspace, docker):
             deployment_id="dep-probe",
             a2a_secret="s",
             stewards={},
-            ports={"alpha": 9100},
+            ports={"alpha": [9100]},
         )
 
     for agent in ("alpha", "beta"):
@@ -4712,7 +4712,7 @@ async def test_a_stopped_or_unready_permission_agent_is_not_wired(workspace, doc
 
     port = manager.launcher.launched[live.deployment_id, "permission-agent", 0].a2a_port
     steward = container_name(live.deployment_id, "permission-agent", 0)
-    assert peers == {"permission-agent": f"{steward}:{port}"}
+    assert peers == {"permission-agent": [f"{steward}:{port}"]}
     await manager.launcher.stop_all()
 
 

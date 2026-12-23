@@ -263,8 +263,8 @@ def build_container_spec(
         # 알려줘야 agentd 가 그 자리에 서버를 띄운다 (#166 / 03 Rule 2)
         resolved_env[A2A_PORT_ENV] = str(a2a_port)
         # 광고 주소는 **컨테이너가 실제로 응답하는 이름**이어야 한다.
-        # 컨테이너 이름은 해시라 manifest.name 으로는 해석되지 않는다 — 별칭을 달아 두 이름 모두
-        # 닿게 한다
+        # 컨테이너 이름은 해시라 manifest.name 으로는 해석되지 않는다 — 레플리카마다 자기 이름을
+        # 싣고, 호출자는 peers env 의 같은 이름으로 레플리카마다 닿는다 (#853)
         resolved_env[A2A_HOST_ENV] = name
 
     volumes = tuple(

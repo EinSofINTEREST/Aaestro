@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 import httpx
+import structlog
 from a2a.client import ClientConfig, ClientFactory
 from a2a.client.errors import A2AClientError
 from a2a.types import a2a_pb2 as pb
@@ -23,6 +24,7 @@ from a2a.utils.errors import A2AError
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.routing import rendezvous
 from aaestro.protocols.a2a.errors import (
     a2a_error,
     peer_failure,
@@ -32,11 +34,13 @@ from aaestro.protocols.a2a.errors import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Mapping, Sequence
 
     from a2a.client import Client
 
     from aaestro.core.agent import TaskRequest
+
+log = structlog.get_logger(__name__)
 
 _CALL_HEADERS: ContextVar[dict[str, str]] = ContextVar("aaestro_a2a_call_headers")
 """이 호출에 실을 헤더 — 태스크마다 따로다. peer 클라이언트는 공유하지만 표는 호출마다 다르다."""
@@ -168,16 +172,24 @@ class SdkPeerTransport:
     """The ``PeerTransport`` implementation backed by ``a2a-sdk``.
 
     peer 주소는 **runtime 이 주입**합니다 — 에이전트는 자신이 부를 수 있는
-    peer 의 주소를 스스로 알아내지 않습니다 (03 Discovery).
+    peer 의 주소를 스스로 알아내지 않습니다 (03 Discovery). peer 마다 레플리카 주소 전부가
+    오고, 위임 task_id 의 rendezvous 로 레플리카를 고릅니다 (#853) — 같은 위임은 같은
+    레플리카로 가서 피호출자의 (호출자, task_id) 합류 · 완료 캐시가 재시도를 합칩니다.
     """
 
     agent: str
     """이 transport 를 소유한 caller — 에러의 출처 표시에 쓰인다."""
 
-    addresses: Mapping[str, str]
+    addresses: Mapping[str, Sequence[str]]
+    """peer 이름 → 레플리카 주소들 (레플리카 순서)."""
     timeout_s: float = 120.0
-    _clients: dict[str, Client] = field(default_factory=dict, init=False)
-    _creating: dict[str, asyncio.Lock] = field(default_factory=dict, init=False)
+    _clients: dict[tuple[str, str], Client] = field(default_factory=dict, init=False)
+    _creating: dict[tuple[str, str], asyncio.Lock] = field(default_factory=dict, init=False)
+
+    def __post_init__(self) -> None:
+        # 문자열도 Sequence[str] 라 글자마다 주소로 읽힌다 — 조용히 틀리지 않게 막는다
+        if any(isinstance(found, str) for found in self.addresses.values()):
+            raise TypeError("peer addresses must be sequences of addresses, not strings")
 
     def call_headers(self, token: str, headers: Mapping[str, str]) -> dict[str, str]:
         """peer 호출에 실을 헤더.
@@ -208,8 +220,45 @@ class SdkPeerTransport:
                 ``A2A_003`` if the peer reports failure or the stream ends with no
                 terminal state (``details.cutoff`` — whether it started is unknown).
         """
+        # 집 레플리카부터 점수 순 — 연결 전 도달 불가 (A2A_002) 일 때만 다음으로 넘어간다.
+        # 그 밖의 실패 (끊김 · 거절 · ACC_002) 는 태스크가 이미 닿았을 수 있어 넘어가지 않는다.
+        # shortcut: 집에서 끊긴 (cutoff) 위임을 다시 부를 때 집이 A2A_002 면 다음 레플리카가
+        # 그 위임을 다시 실행해 겹칠 수 있다 (합류 · 완료 캐시는 레플리카마다다),
+        # 겹침이 실제로 보이면 레플리카를 넘는 멱등 키 저장소를 둔다
+        candidates = sorted(
+            self.addresses.get(callee, ()),
+            key=lambda found: rendezvous(task.task_id, found),
+            reverse=True,
+        )
+        if not candidates:
+            raise unreachable(self.agent, callee, reason="peer address was not injected")
+        for address in candidates[:-1]:
+            try:
+                return await self._send_to(callee, address, task, token=token, headers=headers)
+            except AaestroError as err:
+                if err.code != ErrorCode.A2A_002:
+                    raise
+                log.warning(
+                    "a2a peer replica unreachable, trying the next replica",
+                    a2a_caller=self.agent,
+                    a2a_callee=callee,
+                    a2a_task_id=task.task_id,
+                    error_code=err.code,
+                )
+        return await self._send_to(callee, candidates[-1], task, token=token, headers=headers)
+
+    async def _send_to(
+        self,
+        callee: str,
+        address: str,
+        task: TaskRequest,
+        *,
+        token: str,
+        headers: Mapping[str, str],
+    ) -> TaskResult:
+        """레플리카 하나에 보낸다."""
         try:
-            client = await self._client(callee, token=token, headers=headers)
+            client = await self._client(callee, address, token=token, headers=headers)
         except (A2AClientError, httpx.HTTPError) as err:
             # AgentCard 를 얻지 못했다 — 태스크를 보내기 전이라 일시 장애는 재시도해도 안전하다.
             # 영구 오류 (404 등 · 해석할 수 없는 카드) 는 다시 받아도 같다 — 비재시도 (#776)
@@ -299,20 +348,20 @@ class SdkPeerTransport:
             raise peer_failure(self.agent, callee, peer_error, state=name)
         raise task_rejected(self.agent, callee, state=name)
 
-    async def _client(self, callee: str, *, token: str, headers: Mapping[str, str]) -> Client:
-        """peer 별 클라이언트 — 토큰을 헤더에 실어 둔다."""
-        if callee in self._clients:
-            return self._clients[callee]
-        # 동시에 처음 부르면 둘이 따로 만들어 하나를 덮어쓴다 — peer 마다 한 번만 만든다
-        async with self._creating.setdefault(callee, asyncio.Lock()):
-            if callee in self._clients:
-                return self._clients[callee]
-            address = self.addresses.get(callee)
-            if address is None:
-                raise unreachable(self.agent, callee, reason="peer address was not injected")
+    async def _client(
+        self, callee: str, address: str, *, token: str, headers: Mapping[str, str]
+    ) -> Client:
+        """레플리카 (peer, 주소) 별 클라이언트 — SDK 는 그 레플리카 카드의 URL 로 보낸다."""
+        key = (callee, address)
+        if key in self._clients:
+            return self._clients[key]
+        # 동시에 처음 부르면 둘이 따로 만들어 하나를 덮어쓴다 — 레플리카마다 한 번만 만든다
+        async with self._creating.setdefault(key, asyncio.Lock()):
+            if key in self._clients:
+                return self._clients[key]
             factory = ClientFactory(ClientConfig(httpx_client=self._new_http(), streaming=True))
-            self._clients[callee] = await factory.create_from_url(address)
-            return self._clients[callee]
+            self._clients[key] = await factory.create_from_url(address)
+            return self._clients[key]
 
     def _new_http(self) -> httpx.AsyncClient:
         """peer 하나의 HTTP 클라이언트.

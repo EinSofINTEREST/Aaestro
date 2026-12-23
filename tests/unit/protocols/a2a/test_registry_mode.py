@@ -567,3 +567,21 @@ async def test_token_mode_never_trusts_the_run():
     guard = InboundGuard(server=A2AServer(agent="planner", allowlist=_allowlist()))
 
     assert not await guard.caller_in_run({}, make_task(run_id=IN_RUN), "researcher")
+
+
+# --- 수신 완료 로그 (#853) ----------------------------------------------------------
+
+
+async def test_execute_registry_mode_logs_completion_with_the_verified_caller(stack):
+    """어느 레플리카가 위임을 받았는지 a2a_task_id 로 센다 — 확인된 호출자는 함께 싣는다."""
+    from structlog.testing import capture_logs
+
+    task = make_task(run_id=IN_RUN)
+    with capture_logs() as logs:
+        await stack.caller().call("planner", task)
+
+    (line,) = [e for e in logs if e["event"] == "a2a inbound task completed"]
+    assert line["log_level"] == "info"
+    assert (line["a2a_caller"], line["a2a_callee"]) == ("researcher", "planner")
+    assert (line["a2a_task_id"], line["status"]) == (task.task_id, "completed")
+    assert isinstance(line["duration_ms"], int)

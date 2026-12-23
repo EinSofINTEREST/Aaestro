@@ -20,6 +20,7 @@ from tests.unit.runtime.test_deployments import (  # noqa: F401 — fixture
     agent_doc,
     docker,
     env_of,
+    graph_doc,
     healthy,
     manager,
     quota_workspace,
@@ -28,6 +29,7 @@ from tests.unit.runtime.test_deployments import (  # noqa: F401 — fixture
     spy_sidecars,
     wired_manager,
     wired_workspace,
+    with_access,
     workspace,
     write,
 )
@@ -117,13 +119,47 @@ async def test_replicas_ports_and_peers(workspace, docker, healthy):  # noqa: F8
     assert len(set(ports.values())) == 3, ports
     recorded = {a.replica: a.a2a_port for a in record.agents if a.name == "alpha"}
     assert recorded == ports
-    peers = env_of(docker, "beta")[A2A_PEERS_ENV]
-    assert str(ports[0]) in peers
-    assert all(str(ports[r]) not in peers for r in (1, 2))
+    # 호출자는 레플리카 전부를 레플리카 순서로 받는다 (#853) — 재시작도 같은 값을 다시 만든다
+    expected = "alpha=" + "|".join(
+        f"{container_name(record.deployment_id, 'alpha', r)}:{ports[r]}" for r in range(3)
+    )
+    assert env_of(docker, "beta")[A2A_PEERS_ENV] == expected
     restart = deployer._restart_args_of(record, stewards={})  # noqa: SLF001
-    restarted = restart["beta"]["secrets"][A2A_PEERS_ENV]
-    assert str(ports[0]) in restarted
-    assert all(str(ports[r]) not in restarted for r in (1, 2))
+    assert restart["beta"]["secrets"][A2A_PEERS_ENV] == expected
+    await deployer.launcher.stop_all()
+
+
+async def test_duplicate_connections_to_one_callee_list_it_once(workspace, docker, healthy):  # noqa: F811
+    """같은 에이전트 쌍을 노드 id 만 달리 두 번 이어도 (03 Rule 9) 피호출자는 peers 에 한 번이다.
+
+    agentd 의 parse_peers 는 중복 이름을 CFG_001 로 거절한다 — 두 번 실리면 유효한 그래프의
+    호출자가 뜨지 않는다.
+    """
+    from aaestro.agentd.a2a_server import parse_peers
+
+    wired_workspace(workspace)
+    replicated(workspace, "alpha", 2)
+    graph = graph_doc("wired", ["alpha", "beta", "alpha"])
+    # 노드 id 는 promptset 템플릿 이름이다 — 세 번째 노드는 default 템플릿을 쓴다
+    graph["spec"]["nodes"][2]["id"] = "default"
+    graph["spec"]["edges"][2:] = [
+        {"from": "n1", "to": "default"},
+        {"from": "default", "to": "END"},
+    ]
+    graph["spec"]["connections"] = [
+        {"caller": "n1", "callee": "n0"},
+        {"caller": "n1", "callee": "default"},
+    ]
+    write(workspace / "graphs" / "wired.yaml", graph)
+    deployer = wired_manager(workspace, docker)
+
+    record = await deployer.deploy("wired")
+
+    declared = env_of(docker, "beta")[A2A_PEERS_ENV]
+    assert [entry.partition("=")[0] for entry in declared.split(",")] == ["alpha"]
+    assert len(parse_peers(declared)["alpha"]) == 2
+    restart = deployer._restart_args_of(record, stewards={})  # noqa: SLF001
+    assert restart["beta"]["secrets"][A2A_PEERS_ENV] == declared
     await deployer.launcher.stop_all()
 
 
@@ -265,3 +301,34 @@ async def test_replicas_health_timeout_names_each_agent_once(manager, workspace,
     assert excinfo.value.code == ErrorCode.RT_002
     assert excinfo.value.details["pending"] == ["alpha", "beta"]
     await manager.launcher.stop_all()
+
+
+async def test_running_stewards_replicated_permission_agent_lists_every_replica(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """권한 에이전트를 레플리카 둘로 띄우면 요청도 퍼진다 — 레플리카 0 만 잇지 않는다 (#853)."""
+    wired_workspace(workspace)
+    steward_doc = agent_doc("permission-agent")
+    steward_doc["spec"]["a2a"] = {"enabled": True}
+    steward_doc["spec"]["runtime"]["replicas"] = 2
+    write(workspace / "agents" / "permission-agent" / "manifest.yaml", steward_doc)
+    write(workspace / "graphs" / "permissions.yaml", graph_doc("permissions", ["permission-agent"]))
+    deployer = wired_manager(workspace, docker)
+    with_access(deployer).stewards = frozenset({"permission-agent"})
+    deployer.access_url = "http://control-plane:8700"
+
+    permissions = await deployer.deploy("permissions")
+    peers = await deployer._running_stewards()  # noqa: SLF001
+    await deployer.deploy("wired")
+
+    addresses = [
+        f"{container_name(permissions.deployment_id, 'permission-agent', r)}:"
+        f"{deployer.launcher.launched[permissions.deployment_id, 'permission-agent', r].a2a_port}"
+        for r in (0, 1)
+    ]
+    assert peers == {"permission-agent": addresses}
+    entry = "permission-agent=" + "|".join(addresses)
+    assert entry in env_of(docker, "alpha")[A2A_PEERS_ENV].split(",")
+    await deployer.launcher.stop_all()
