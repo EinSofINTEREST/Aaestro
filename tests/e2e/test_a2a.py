@@ -47,8 +47,8 @@ from aaestro.protocols.a2a.sdk import SdkPeerTransport
 async def main():
     transport = SdkPeerTransport(
         agent={caller!r},
-        addresses={{"planner": "http://agent-planner:19102",
-                    "researcher": "http://agent-researcher:19103"}},
+        addresses={{"planner": ("http://agent-planner:19102",),
+                    "researcher": ("http://agent-researcher:19103",)}},
         timeout_s=30.0,
     )
     task = TaskRequest(

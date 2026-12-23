@@ -538,6 +538,17 @@ class GuardedExecutor(AgentExecutor):
             # 태스크가 본문을 든 채 ActiveTaskRegistry 에 남고 호출자는 답을 못 받는다 (#420)
             result = TaskResult.canceled(task)
         result = await self._delivered(task, result, started, _verified_ticket(call))
+        fields: dict[str, Any] = {
+            "a2a_callee": self._guard.server.agent,
+            "a2a_task_id": task.task_id,
+            "status": result.status.value,
+            "duration_ms": int((asyncio.get_running_loop().time() - started) * 1000),
+        }
+        if self._guard.verifier is not None:
+            # 레지스트리가 확인한 표의 주인만 — 토큰 모드의 이름은 사칭될 수 있다 (03 Rule 1)
+            fields["a2a_caller"] = caller
+        # 어느 레플리카가 위임을 받았는지 운영자가 센다 (#853) — 03 Observability
+        log.info("a2a inbound task completed", **fields)
         await event_queue.enqueue_event(
             pb.Task(
                 # id 는 **서버가 정한 것**을 쓴다 — 우리 내부 id 로 답하면

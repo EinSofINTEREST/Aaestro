@@ -19,6 +19,7 @@ from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 import structlog
 
@@ -30,16 +31,22 @@ MAX_INVITE_TTL_S = 30 * 24 * 3600
 INVITE_CODE_BYTES = 32
 """초대 코드의 난수 바이트 — 256비트."""
 ACTIVE = "active"
+INACTIVE = "inactive"
+INVITE_ID_BYTES = 8
+"""초대 id 의 난수 바이트 — 16 hex. 관리 라우트가 코드 대신 이 id 로 가리킨다 (#1105)."""
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS accounts (
     name TEXT PRIMARY KEY,
     password_hash TEXT NOT NULL,
     status TEXT NOT NULL,
+    session_epoch INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS invites (
     code_hash TEXT PRIMARY KEY,
+    id TEXT NOT NULL UNIQUE,
+    revoked_at REAL,
     expires_at REAL NOT NULL,
     used_at REAL,
     used_by TEXT,
@@ -53,9 +60,25 @@ log = structlog.get_logger(__name__)
 class SignupOutcome(StrEnum):
     CREATED = "created"
     INVALID_CODE = "invalid_code"
-    """모르는 · 이미 쓴 · 만료된 코드 — 셋을 가르지 않는다."""
+    """모르는 · 이미 쓴 · 만료된 · 폐기된 코드 — 넷을 가르지 않는다."""
     NAME_TAKEN = "name_taken"
     LIMIT = "limit"
+
+
+class InviteState(StrEnum):
+    UNUSED = "unused"
+    USED = "used"
+    EXPIRED = "expired"
+    REVOKED = "revoked"
+
+
+@dataclass(frozen=True)
+class IssuedInvite:
+    """A freshly issued invite — the only place its plain code ever appears."""
+
+    id: str
+    code: str
+    expires_at: float
 
 
 def _code_hash(code: str) -> str:
@@ -74,26 +97,103 @@ class SqliteAccountStore:
     _conn: sqlite3.Connection | None = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
-    def issue_invite(self, *, ttl_s: float = DEFAULT_INVITE_TTL_S) -> str:
+    def issue_invite(self, *, ttl_s: float = DEFAULT_INVITE_TTL_S) -> IssuedInvite:
         """Issue a one-use invite code and return it in plain text — only its hash is stored."""
         if not 0 < ttl_s <= MAX_INVITE_TTL_S:
             raise ValueError("invite ttl must be positive and at most 30 days")
         code = secrets.token_urlsafe(INVITE_CODE_BYTES)
+        invite_id = secrets.token_hex(INVITE_ID_BYTES)
         with self._transaction() as conn:
             now = self.clock()  # 잠금을 기다린 뒤의 시각 — 만료는 기록 시각부터 센다
             conn.execute(
-                "INSERT INTO invites (code_hash, expires_at, created_at) VALUES (?,?,?)",
-                (_code_hash(code), now + ttl_s, now),
+                "INSERT INTO invites (code_hash, id, expires_at, created_at) VALUES (?,?,?,?)",
+                (_code_hash(code), invite_id, now + ttl_s, now),
             )
-        return code
+        return IssuedInvite(invite_id, code, now + ttl_s)
 
-    def password_hash(self, name: str) -> str | None:
-        """The stored hash of an active account, or None."""
+    def list_invites(self) -> list[dict[str, Any]]:
+        """Every invite with its state — never the code or its hash."""
+        with self._reading() as conn:
+            now = self.clock()
+            rows = conn.execute(
+                "SELECT id, created_at, expires_at, used_by, used_at, revoked_at "
+                "FROM invites ORDER BY created_at"
+            ).fetchall()
+        return [
+            {
+                "id": invite_id,
+                "created_at": created_at,
+                "expires_at": expires_at,
+                "state": str(_state(expires_at, used_at, revoked_at, now)),
+                "used_by": used_by,
+                "used_at": used_at,
+            }
+            for invite_id, created_at, expires_at, used_by, used_at, revoked_at in rows
+        ]
+
+    def revoke_invite(self, invite_id: str) -> InviteState | None:
+        """Mark an unused invite revoked; return its state before, or None when unknown.
+
+        쓴 코드는 폐기하지 않는다 (``USED`` 를 돌려준다). 폐기 · 만료된 코드는 그대로 둔다 (멱등).
+        """
+        with self._transaction() as conn:
+            now = self.clock()
+            row = conn.execute(
+                "SELECT expires_at, used_at, revoked_at FROM invites WHERE id = ?", (invite_id,)
+            ).fetchone()
+            if row is None:
+                return None
+            expires_at, used_at, revoked_at = row
+            state = _state(expires_at, used_at, revoked_at, now)
+            if state is InviteState.UNUSED:
+                conn.execute("UPDATE invites SET revoked_at = ? WHERE id = ?", (now, invite_id))
+        return state
+
+    def list_accounts(self) -> list[dict[str, Any]]:
+        """Every signed-up account — never the password hash."""
+        with self._reading() as conn:
+            rows = conn.execute(
+                "SELECT name, status, created_at FROM accounts ORDER BY created_at"
+            ).fetchall()
+        return [{"name": n, "status": s, "created_at": c} for n, s, c in rows]
+
+    def set_status(self, name: str, status: str) -> int | None:
+        """Set an account active or inactive; the session generation after it, None when missing.
+
+        비활성화는 세션 세대 (``session_epoch``) 를 올린다 — 어느 프로세스든 그 전에 발급한 세션은
+        다시 활성화해도 세대가 달라 통하지 않는다.
+        """
+        if status not in (ACTIVE, INACTIVE):
+            raise ValueError("unknown account status")
+        bump = 1 if status == INACTIVE else 0
+        with self._transaction() as conn:
+            changed = conn.execute(
+                "UPDATE accounts SET status = ?, session_epoch = session_epoch + ? WHERE name = ?",
+                (status, bump, name),
+            ).rowcount
+            if changed == 0:
+                return None
+            row = conn.execute(
+                "SELECT session_epoch FROM accounts WHERE name = ?", (name,)
+            ).fetchone()
+        return int(row[0])
+
+    def session_epoch(self, name: str) -> int | None:
+        """The session generation of an active account, or None when inactive or missing."""
         with self._reading() as conn:
             row = conn.execute(
-                "SELECT password_hash FROM accounts WHERE name = ? AND status = ?", (name, ACTIVE)
+                "SELECT session_epoch FROM accounts WHERE name = ? AND status = ?", (name, ACTIVE)
             ).fetchone()
-        return None if row is None else str(row[0])
+        return None if row is None else int(row[0])
+
+    def credentials(self, name: str) -> tuple[str, int] | None:
+        """The stored hash and session generation of an active account, or None."""
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT password_hash, session_epoch FROM accounts WHERE name = ? AND status = ?",
+                (name, ACTIVE),
+            ).fetchone()
+        return None if row is None else (str(row[0]), int(row[1]))
 
     def count(self) -> int:
         with self._reading() as conn:
@@ -119,7 +219,9 @@ class SqliteAccountStore:
             # 잠금 · BEGIN IMMEDIATE 를 기다리는 동안 만료된 코드가 통과하지 않게 안에서 읽는다
             now = self.clock()
             invite = conn.execute(
-                "SELECT expires_at FROM invites WHERE code_hash = ? AND used_at IS NULL", (digest,)
+                "SELECT expires_at FROM invites "
+                "WHERE code_hash = ? AND used_at IS NULL AND revoked_at IS NULL",
+                (digest,),
             ).fetchone()
             if invite is None or invite[0] <= now:
                 return SignupOutcome.INVALID_CODE
@@ -208,8 +310,22 @@ class SqliteAccountStore:
         )
 
 
+def _state(
+    expires_at: float, used_at: float | None, revoked_at: float | None, now: float
+) -> InviteState:
+    if revoked_at is not None:
+        return InviteState.REVOKED
+    if used_at is not None:
+        return InviteState.USED
+    return InviteState.EXPIRED if expires_at <= now else InviteState.UNUSED
+
+
 __all__ = [
+    "ACTIVE",
     "DEFAULT_INVITE_TTL_S",
+    "INACTIVE",
+    "InviteState",
+    "IssuedInvite",
     "MAX_INVITE_TTL_S",
     "SignupOutcome",
     "SqliteAccountStore",

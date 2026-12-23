@@ -417,7 +417,8 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
 control plane 토큰과 같은 권한이다. 계정 저장소 (`orchestrator.account_store`, 초대 코드 가입) 의 계정은 `user` 세션이고
 `GET /v1/login` · `POST /v1/logout` 말고는 어떤 운영자 라우트에도 닿지 않는다 — 자격 없는 요청과 같은 401 이다. 강제 지점은
 control plane 의 인증 경계 (라우팅 전 · 라우트 검사) 다 — 라우트 검사는 control token 과 무관하게 user 세션을 거절한다
-(토큰 없는 구성에는 라우팅 전 검사가 없다)
+(토큰 없는 구성에는 라우팅 전 검사가 없다). 운영자는 계정을 비활성화할 수 있고 (#1105) user 세션은 요청마다 저장소의 계정 상태 (세션 세대) 로 확인한다 —
+비활성화하면 어느 프로세스의 세션이든 즉시 거절되고 다시 활성화해도 옛 세션은 살아나지 않으며, 저장소를 읽지 못하면 거절한다
 
 ### 판정 캐시와 장애 시 동작
 
@@ -838,7 +839,7 @@ orchestrator:
 
 protocols:
   a2a:
-    port_range: [9100, 9199]  # 에이전트별 A2A 포트 할당 범위
+    port_range: [9100, 9199]  # 레플리카별 A2A 포트 할당 범위 (#853)
   mcp:
     startup_timeout_s: 15
 
@@ -883,7 +884,7 @@ observability:
 4. `env_allowlist` 의 각 키가 스코프 체인 (local > group > global) 에서 해석되는가
 5. `connections` 의 caller/callee 가 모두 그래프 노드인가
 6. Mode 별 토폴로지 규칙 충족 (mission: END 도달 / service: idle 정책 선언)
-7. A2A 포트 충돌이 없는가
+7. A2A 포트 충돌이 없는가 — 수용량 검사는 노출 에이전트 수가 아니라 그 레플리카 합 (`runtime.replicas`) 을 센다 (#853)
 8. 그룹별 리소스 합계가 quota 이내인가, 전체 합계가 호스트 한도 내인가 (`runtime.host_limits` 를 설정했을 때, 초과 시 경고/거부)
 9. 결정 모델 선언이 닫혀 있는가 — manifest·memoryset·그래프가 참조하는 decisionset ref 와
    질문이 해석되고, 그 질문을 쓰는 에이전트가 `spec.decision.provider` 를 선언했으며, provider 가
@@ -909,7 +910,8 @@ observability:
 ### Horizontal Scaling
 
 1. **Agent Layer**
-   - 동일 manifest 의 에이전트를 N개 replica 로 기동 가능 (stateless 계약 전제)
+   - 동일 manifest 의 에이전트를 N개 replica 로 기동 가능 (stateless 계약 전제) — 배포는 `runtime.replicas` (기본 1) 만큼
+     레플리카 0..N-1 을 차례로 띄우고, 하나라도 기동 · health 실패면 배포 전체를 되감고 FAILED 다 (#853 · #816)
    - Runtime 이 replica 간 round-robin 라우팅 — 그래프 노드 태스크만 task_id 의 rendezvous 해시로
      레플리카를 고정한다 (같은 id 가 같은 레플리카로 가야 agentd 합류가 재개의 겹친 실행을 합친다, #743)
    - 에이전트 내부 상태 저장 금지 — 상태는 graph state 또는 외부 저장소로

@@ -567,3 +567,18 @@ def test_only_run_steer_takes_a_node_and_an_issuer(command):
         main(arguments)
 
     assert exc_info.value.code == 2
+
+
+@pytest.mark.parametrize("bad", [".", ".."])
+def test_account_and_invite_routes_refuse_dot_segments_before_sending(bad):
+    # 닿지 않는 주소 — 요청이 나갔다면 NET_001 이다. VAL_002 면 보내기 전에 거절한 것
+    client = ControlClient("http://127.0.0.1:1", timeout_s=0.2)
+    for call in (
+        lambda: client.set_account_active(bad, active=False),
+        lambda: client.set_account_active(bad, active=True),
+        lambda: client.revoke_invite(bad),
+    ):
+        with pytest.raises(AaestroError) as exc_info:
+            call()
+        assert exc_info.value.code == ErrorCode.VAL_002
+        assert exc_info.value.details["reason"] == "not_a_segment"

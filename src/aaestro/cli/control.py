@@ -8,12 +8,13 @@ CLI 가 다른 프로세스의 run 을 조작하는 창구 (#102). 연결 실패
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
 from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -395,6 +396,53 @@ class ControlClient:
             server_details=True,
         )
         return result
+
+    def create_invite(self, *, ttl_s: int) -> dict[str, Any]:
+        """초대 코드 하나를 발급한다 (#1105) — 코드 원문은 이 응답에만 있다."""
+        result: dict[str, Any] = self._request(
+            "POST", "/v1/invites", run_scoped=False, body={"ttl_s": ttl_s}, server_details=True
+        )
+        return result
+
+    def list_invites(self) -> dict[str, Any]:
+        result: dict[str, Any] = self._request("GET", "/v1/invites", run_scoped=False)
+        return result
+
+    def revoke_invite(self, invite_id: str) -> dict[str, Any]:
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/invites/{_segment(invite_id, field='invite_id')}/revoke",
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
+    def list_accounts(self) -> dict[str, Any]:
+        result: dict[str, Any] = self._request("GET", "/v1/accounts", run_scoped=False)
+        return result
+
+    def set_account_active(self, name: str, *, active: bool) -> dict[str, Any]:
+        """가입 계정을 활성 · 비활성으로 — 비활성화는 그 사용자의 세션을 끝낸다 (#1105)."""
+        action = "activate" if active else "deactivate"
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/accounts/{_segment(name, field='name')}/{action}",
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
+
+def _segment(value: str, *, field: str) -> str:
+    """경로 segment 하나로 인코딩한다 — `.` · `..` 는 httpx 가 접으므로 보내지 않는다."""
+    if not is_path_segment(value):
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="path identifier is not a single segment",
+            details={"field": field, "reason": NOT_A_SEGMENT},
+        )
+    return quote(value, safe="")
 
 
 def _deployment_query(deployment: str | None) -> str:

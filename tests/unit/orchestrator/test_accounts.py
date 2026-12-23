@@ -42,17 +42,17 @@ def store(tmp_path: Path, clock: Clock) -> SqliteAccountStore:
 
 
 def test_create_with_a_fresh_code_returns_created_and_stores_the_account(store):
-    code = store.issue_invite()
+    code = store.issue_invite().code
 
     assert store.create("alice", HASH, code, max_accounts=10) is SignupOutcome.CREATED
-    assert store.password_hash("alice") == HASH
+    assert store.credentials("alice") == (HASH, 0)
     assert store.count() == 1
 
 
 def test_create_used_expired_and_unknown_codes_return_the_same_invalid_code(store, clock):
-    used = store.issue_invite()
+    used = store.issue_invite().code
     store.create("alice", HASH, used, max_accounts=10)
-    expired = store.issue_invite(ttl_s=60)
+    expired = store.issue_invite(ttl_s=60).code
     clock.now += 61
 
     outcomes = {
@@ -62,19 +62,19 @@ def test_create_used_expired_and_unknown_codes_return_the_same_invalid_code(stor
     }
 
     assert outcomes == {SignupOutcome.INVALID_CODE}
-    assert store.password_hash("bob") is None
+    assert store.credentials("bob") is None
 
 
 def test_create_taken_name_does_not_spend_the_code(store):
-    store.create("alice", HASH, store.issue_invite(), max_accounts=10)
-    code = store.issue_invite()
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=10)
+    code = store.issue_invite().code
 
     assert store.create("alice", HASH, code, max_accounts=10) is SignupOutcome.NAME_TAKEN
     assert store.create("bob", HASH, code, max_accounts=10) is SignupOutcome.CREATED
 
 
 def test_create_reserved_name_is_taken_only_after_the_code_is_valid(store):
-    code = store.issue_invite()
+    code = store.issue_invite().code
 
     assert (
         store.create("root", HASH, "never-issued", max_accounts=10, reserved={"root"})
@@ -88,8 +88,8 @@ def test_create_reserved_name_is_taken_only_after_the_code_is_valid(store):
 
 
 def test_create_at_the_account_limit_returns_limit_and_keeps_the_code(store):
-    store.create("alice", HASH, store.issue_invite(), max_accounts=1)
-    code = store.issue_invite()
+    store.create("alice", HASH, store.issue_invite().code, max_accounts=1)
+    code = store.issue_invite().code
 
     assert store.create("bob", HASH, code, max_accounts=1) is SignupOutcome.LIMIT
     assert store.count() == 1
@@ -98,7 +98,7 @@ def test_create_at_the_account_limit_returns_limit_and_keeps_the_code(store):
 
 def test_create_same_code_from_two_connections_creates_only_one(tmp_path, clock):
     path = tmp_path / "accounts.db"
-    code = SqliteAccountStore(path, clock=clock).issue_invite()
+    code = SqliteAccountStore(path, clock=clock).issue_invite().code
     stores = [SqliteAccountStore(path, clock=clock) for _ in range(2)]
     barrier = threading.Barrier(2)
     outcomes: list[SignupOutcome] = []
@@ -134,7 +134,7 @@ def slow_lock(store: SqliteAccountStore, clock: Clock, waited_s: float) -> None:
 
 
 def test_create_code_expiring_while_waiting_for_the_lock_returns_invalid_code(store, clock):
-    code = store.issue_invite(ttl_s=60)
+    code = store.issue_invite(ttl_s=60).code
     slow_lock(store, clock, 61)
 
     assert store.create("alice", HASH, code, max_accounts=10) is SignupOutcome.INVALID_CODE
@@ -163,7 +163,7 @@ def test_issue_invite_ttl_outside_thirty_days_raises(store, ttl_s):
 
 
 def test_issue_invite_stores_only_the_hash(tmp_path, store):
-    code = store.issue_invite()
+    code = store.issue_invite().code
 
     raw = (tmp_path / "accounts.db").read_bytes()
     assert code.encode() not in raw
