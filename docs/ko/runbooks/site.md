@@ -182,9 +182,13 @@ make build-site
 ```
 
 `runtime-common` 과 `agent-base` (에이전트가 그 위에서 돈다) 를 굽고, 이어서 `control-plane`,
-`memory-service`, `egress-proxy` 를 굽는다. 태그는 모두 `IMAGE_TAG` (기본 `0.1.0`). 기본값을 유지한다: 에이전트 컨테이너는 늘
-`aaestro/agent-base:0.1.0` 을 쓰므로 (`src/aaestro/runtime/spec.py` 의 `DEFAULT_BASE_IMAGE`, 설정 키
-`runtime.agent_base_image` 를 읽는 코드는 없다) 다른 태그는 control plane 만 바꾼다.
+`memory-service`, `egress-proxy` 를 굽는다. 태그는 모두 `IMAGE_TAG` (기본 `0.1.0`). 빌드 재료가 없는 에이전트는
+`aaestro/agent-base:<IMAGE_TAG>` 로 뜬다: compose 가 같은 `IMAGE_TAG` 로 control plane 의
+`AAESTRO_RUNTIME__AGENT_BASE_IMAGE` (설정 키 `runtime.agent_base_image`) 를 채운다.
+다른 태그를 쓰려면 `make build-site IMAGE_TAG=<태그>` 와 컨테이너를 만드는 모든 `site` 명령 (`site up`) 에 **같은 값** 을
+넘긴다 — 거기서 `IMAGE_TAG` 가 빠지면 compose 는 `0.1.0` 으로 물러나 에이전트가 엉뚱한 이미지로 뜬다. 사이트에 붙여 두려면
+`site.env` 에 `IMAGE_TAG=<태그>` 를 둔다 (셸에 export 한 `IMAGE_TAG` 가 파일보다 먼저고 `site()` 는 지우지 않는다).
+빌드 재료가 있는 커스텀 에이전트는 자기 이미지 (`aaestro/agent-<name>:<version>`) 로 뜨므로 영향 없다.
 
 ## 4. 기동
 
@@ -273,7 +277,7 @@ curl -s -o /dev/null -w '%{http_code}\n' https://aaestro.einsof.shop/ui/   # 200
 |---|---|
 | 모두 멈추되 데이터는 남긴다 | 먼저 배포를 해체 (`DELETE /v1/deployments/<id>`) 하고 `site down`. 에이전트 컨테이너는 compose 서비스가 아니라, 하나라도 붙어 있으면 compose 가 에이전트 네트워크를 지우지 못한다. |
 | 다시 띄운다 | `check_site_dirs "$SITE/site.env" && site up -d --wait` — run · 배포 기록은 볼륨에 남아 있다. |
-| 갱신 | checkout 에서 `git pull`, `make build-site` (`IMAGE_TAG` 는 기본값 유지), `check_site_dirs "$SITE/site.env" && site up -d --wait`. 도는 에이전트는 그래프를 다시 배포할 때까지 옛 이미지 그대로다. |
+| 갱신 | checkout 에서 `git pull`, `make build-site` (사이트에 `IMAGE_TAG` 를 정했다면 그 값으로), `check_site_dirs "$SITE/site.env" && site up -d --wait`. 도는 에이전트는 그래프를 다시 배포할 때까지 옛 이미지 그대로다 (재시작 · control plane 재시작 뒤 재부착은 배포 기록의 이미지를 잇는다). |
 | **데이터까지** 모두 지운다 | 먼저 배포를 해체 (`DELETE /v1/deployments/<id>`) 하고 `site down -v` — 이유는 위와 같다. run · 배포 · 부여 · 기억 · checkpoint 를 지운다. |
 
 확인함: `DELETE`, `site down`, `site up -d --wait` 뒤에도 완료된 run 의 기록이 남았다.
@@ -370,6 +374,5 @@ docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
 - 호스트 하나뿐이다 ([아키텍처](../../../.claude/rules/01-architecture.md) Horizontal Scaling 3).
 - 에이전트 artifact 볼륨은 사이트가 아니라 에이전트 이름으로 정해진다 (`aaestro-<agent>.artifacts`) — 같은
   Docker daemon 의 다른 control plane (예: E2E 실행) 이 같이 쓴다.
-- `IMAGE_TAG` 는 `0.1.0` 이어야 한다: 에이전트 컨테이너는 이 값을 무시한다 (3절).
 - 볼륨은 [복구](recovery.md) 처럼 백업한다: `aaestro-site_checkpoint-data`, `aaestro-site_control-data`,
   `aaestro-site_memory-data`.
