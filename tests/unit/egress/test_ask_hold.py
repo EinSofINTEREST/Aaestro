@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 
 import pytest
 import structlog.testing
@@ -71,6 +72,27 @@ async def test_a_key_cut_at_the_summary_limit_is_masked_before_it_is_cut(tmp_pat
     assert "sk-ant-" not in sent, "키 조각이 보류 요약에 남았다"
     # 레지스트리가 다시 가려도 (같은 함수) 조각은 되살아나지 않는다
     assert "sk-ant-" not in ask_summary(sent)
+
+
+async def test_held_summary_secret_with_spaces_is_masked_by_key_and_body_is_unchanged(tmp_path):
+    """문자열 마스커는 공백에서 멈춘다 — 구조에서 키 이름으로 가린 뒤 직렬화해야 다 가려진다."""
+    registry = Identities()
+    registry.asking.add("corp/search")
+    body = asked_call(
+        "search",
+        password="a b c",
+        nested={"auth": {"api_key": "k1 k2"}},
+        items=[{"token": "t1 t2"}, "plain"],
+    )
+    response, server, _logs = await held(tmp_path, registry, body)
+
+    [(_agent, _kind, _target, sent)] = registry.held
+    for leaked in ("a b c", "b c", "k1 k2", "k2", "t1 t2", "t2"):
+        assert leaked not in sent, f"비밀값 조각이 보류 요약에 남았다: {leaked!r}"
+    assert '"plain"' in sent, "비밀이 아닌 값까지 가렸다"
+    assert response.status_code == 200
+    [forwarded] = server.seen
+    assert json.loads(forwarded.content)["params"]["arguments"] == body["params"]["arguments"]
 
 
 async def test_an_asked_host_and_an_asked_tool_are_held_together(tmp_path):

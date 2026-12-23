@@ -37,7 +37,12 @@ from fastapi.responses import JSONResponse, Response, StreamingResponse
 
 from aaestro.access.baselines import url_target
 from aaestro.access.client import DEPLOYMENT_UNREPORTED, DecisionSource
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind, target_is_valid
+from aaestro.access.model import (
+    MAX_CREDENTIAL_CHARS,
+    ResourceKind,
+    ask_summary_of,
+    target_is_valid,
+)
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
 from aaestro.egress.connect import (
@@ -361,7 +366,8 @@ class McpTermination:
                     error_code="VAL_002",
                 )
                 return _http_error(400, "tools/call tool name is not acceptable", code="VAL_002")
-            summary = json.dumps(params.get("arguments"), ensure_ascii=False)
+            # 구조 상태에서 가린 사본으로 요약한다 — 보내는 본문은 그대로다
+            summary = ask_summary_of(params.get("arguments"))
             calls.append((parsed, target, summary))
         return calls
 

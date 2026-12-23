@@ -11,8 +11,10 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from enum import StrEnum
+from typing import Any
 
 # 정의는 core/identifiers (manifest 도 쓴다) — 옛 import 경로를 위해 다시 내보낸다
 from aaestro.core.identifiers import MAX_TARGET_CHARS as MAX_TARGET_CHARS
@@ -37,6 +39,16 @@ def ask_summary(text: str) -> str:
     """
     masked = str(mask_secrets(None, "", {"text": text})["text"])[:MAX_ASK_SUMMARY_CHARS]
     return masked.encode("utf-8", "replace").decode()
+
+
+def ask_summary_of(value: Any) -> str:
+    """구조 (dict · list) 를 키 이름으로 가린 뒤 직렬화해 :func:`ask_summary` 에 넘긴다.
+
+    직렬화한 뒤의 문자열 마스커는 공백에서 멈춰 ``{"password": "a b c"}`` 의 ``b c`` 를 남긴다.
+    ``value`` 는 고치지 않는다 — 가린 사본만 만든다.
+    """
+    masked = mask_secrets(None, "", {"value": value})["value"]
+    return ask_summary(json.dumps(masked, ensure_ascii=False))
 
 
 class ResourceKind(StrEnum):
