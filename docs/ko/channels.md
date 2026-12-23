@@ -139,7 +139,7 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    보내고 본문은 3500자에서 자른다. `reply_key` 가 없거나 출력에 그 키가 없으면 응답이 없다 (키가
    없는 경우는 경고 로그).
 6. **대상 없음.** 대상 배포의 존재는 기동 때가 아니라 메시지를 넘기는 시점에 확인한다 (배포는 나중에 뜰
-   수 있다). 없으면 — 그래프 대상은 control plane 의 `NF_001` 이거나 배포 목록의 일치가 0개 또는 여럿,
+   수 있다). 없으면 — 그래프 대상은 제출에 대한 control plane 의 `NF_001` · `RT_010` 이거나 배포 목록의 일치가 0개 또는 여럿,
    에이전트 대상은 direct invoke 의 `NF_001` · `RT_010` — 게이트웨이는 그 대화에 고정 문구
    `The target of this channel is not deployed right now.` 만 보내고 (control plane 의 것은 싣지 않고,
    재전송 없음), 경고 로그 `channel target is not deployed` (`target_kind`: `graph` | `agent`,

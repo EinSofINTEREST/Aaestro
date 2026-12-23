@@ -148,7 +148,7 @@ connection permission. A binding may target a graph or agent of any group.
    logged as a warning).
 6. **Missing target.** The existence of the target deployment is checked when a message is handed
    over, not at startup (a deployment may come up later). When there is none — for a graph target
-   the control plane answers `NF_001` or the deployment list has zero or several matches; for an
+   the control plane answers `NF_001` or `RT_010` to the submission, or the deployment list has zero or several matches; for an
    agent target direct invoke answers `NF_001` or `RT_010` — the gateway sends the conversation the
    fixed text `The target of this channel is not deployed right now.` (nothing from the control
    plane, no retry), logs the warning `channel target is not deployed` (`target_kind`:
