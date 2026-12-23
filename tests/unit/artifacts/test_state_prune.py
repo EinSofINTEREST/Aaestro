@@ -280,3 +280,15 @@ async def test_prune_delivered_skips_a_directory_swapped_for_a_link_after_listin
         )
     )
     assert survivor.exists()
+
+
+async def test_prune_delivered_treats_a_mount_without_its_namespace_as_empty(tmp_path):
+    from aaestro.orchestrator.state_artifacts import prune_delivered
+
+    mount = tmp_path / "orchestrator--delivered" / "d" / "a"
+    mount.mkdir(parents=True)  # 원문을 한 번도 받지 않은 에이전트의 마운트 디렉토리
+
+    result = await prune_delivered(tmp_path, retention_days=30, now=NOW, read_live_runs=list)
+
+    assert (result.deleted, result.failed) == (0, 0)
+    assert list(mount.iterdir()) == []  # 만들지도 않는다

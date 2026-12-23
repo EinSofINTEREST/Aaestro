@@ -1302,6 +1302,18 @@ def test_prune_keeps_delivered_originals_of_resumed_and_gate_waiting_runs(tmp_pa
     assert resumed.exists() and waiting.exists() and not gone.exists()
 
 
+def test_prune_succeeds_when_a_delivered_mount_was_never_written(tmp_path, capsys):
+    import json
+
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    (store.root / "orchestrator--delivered" / "d1" / "a1").mkdir(parents=True)
+
+    code = main(["--json", "state-artifacts-prune", "--config-dir", config_dir])
+
+    assert code == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["delivered"]["failed"] == 0
+
+
 # --- decision providers (#593) ------------------------------------------------------
 
 DECISION_CONFIG = (

@@ -332,9 +332,14 @@ def _is_plain_chain(state_root: Path, deployment: str, agent: str) -> bool:
     """
     base = state_root.resolve()
     path = state_root
-    for name in (DELIVERED_SCOPE, deployment, agent, DELIVERED_SCOPE):
+    chain = (DELIVERED_SCOPE, deployment, agent, DELIVERED_SCOPE)
+    for position, name in enumerate(chain):
         path = path / name
         base = base / name
+        # 안쪽 네임스페이스는 첫 저장 때 생기므로 없으면 빈 저장소다. 앞 단계는 해체가 지우는
+        # 경로가 없어 사라졌다면 이상 상태라 실패로 둔다
+        if position == len(chain) - 1 and not path.exists() and not path.is_symlink():
+            return True
         try:
             if path.is_symlink() or not path.is_dir() or path.resolve() != base:
                 return False
