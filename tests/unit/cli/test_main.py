@@ -249,6 +249,25 @@ def test_a_node_whose_manifest_is_missing_is_left_to_the_findings(workspace, cap
     assert "solo-graph/solo:" not in out
 
 
+def test_run_without_a_run_id_prints_a_ulid(workspace, capsys):
+    from aaestro.core.agent import TaskResult
+    from aaestro.core.identifiers import is_ulid
+
+    graph = with_model_layers(workspace)
+
+    async def invoke(self, node, task):
+        return TaskResult.completed(task, output={})
+
+    with pytest.MonkeyPatch.context() as patch:
+        from aaestro.runtime.nodes import ControlNodeRuntime
+
+        patch.setattr(ControlNodeRuntime, "invoke", invoke)
+        run_cli(["--root", str(workspace), "run", graph, "--input", '{"query": "q"}'])
+
+    first_line = capsys.readouterr().out.splitlines()[0]
+    assert is_ulid(first_line.removeprefix("run_id: "))
+
+
 def test_run_hands_each_node_task_its_resolved_model(workspace, monkeypatch):
     from aaestro.core.agent import TaskResult
     from aaestro.runtime.nodes import ControlNodeRuntime

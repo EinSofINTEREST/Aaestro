@@ -10,7 +10,6 @@ from __future__ import annotations
 import asyncio
 import re
 import threading
-import uuid
 from collections import OrderedDict
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, AsyncExitStack
@@ -23,6 +22,7 @@ from langgraph.types import Command
 
 from aaestro.access.model import target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import new_ulid
 from aaestro.core.manifest import MEMORY_ALIAS_CHARS
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.checkpoint import durable_checkpointer
@@ -263,7 +263,7 @@ class RunService:
                 message="requested mode differs from the graph's declared mode",
                 details={"requested": mode, "declared": str(topology.spec.mode)},
             )
-        run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
+        run_id = run_id or new_ulid()
         # 배포 기록에서 **복사**한다 — resume 은 배포를 다시 찾지 않고 이 값으로 잇는다
         overrides = dict(deployment.model_overrides)
         topology = with_recorded_overrides(topology, overrides)
@@ -709,7 +709,7 @@ class RunService:
             only=iteration,
         )
         deployment_id = record.deployment_id or self._sole_ready_deployment(record)
-        forked = new_run_id or f"run-{uuid.uuid4().hex[:12]}"
+        forked = new_run_id or new_ulid()
         inherited = (
             await asyncio.to_thread(self._inheritance, record, forked, topology)
             if inherit_run_memory

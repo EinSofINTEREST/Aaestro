@@ -14,6 +14,7 @@ from structlog.testing import capture_logs
 from aaestro.core.agent import DIRECT_RUN_PREFIX, ModelUsage, TaskConfig, TaskResult, TaskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.events import DoneEvent, ErrorEvent, TokenEvent
+from aaestro.core.identifiers import is_ulid
 from aaestro.runtime.direct import DirectDispatcher
 from tests.fixtures.waiting import reached
 
@@ -92,6 +93,7 @@ def test_prepare_issues_a_direct_run_with_no_node_and_no_graph():
 
     request = first.request
     assert request.run_id.startswith(DIRECT_RUN_PREFIX)
+    assert is_ulid(request.run_id.removeprefix(DIRECT_RUN_PREFIX))
     assert request.node_id is None
     assert request.trace.graph is None
     assert request.trace.trace_id == request.run_id

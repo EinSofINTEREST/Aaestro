@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import new_ulid
 from aaestro.core.topology import GraphMode, GraphTopology
 from aaestro.orchestrator.builder import (
     TASK_SCOPE_KEY,
@@ -582,7 +583,7 @@ class RunManager:
         held = reservation is not None and reservation.held
         self._check_slot(topology, reserved=1 if held else 0)
 
-        resolved_id = run_id or f"run-{uuid.uuid4()}"
+        resolved_id = run_id or new_ulid()
         existing = self._runs.get(resolved_id)
         if existing is not None and not (resuming and not self._is_live(existing)):
             # 덮어쓰면 앞선 run 의 추적이 사라지고 슬롯 회계가 어긋난다 — 형식이 아니라

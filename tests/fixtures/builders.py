@@ -12,7 +12,7 @@ from aaestro.core.agent import TaskConfig, TaskRequest, TraceContext
 from aaestro.core.manifest import AgentManifest
 
 TEST_DEPLOYMENT = "dep-000000000000"
-"""단위 테스트가 launcher · spec 에 쓰는 배포 id — 형식은 실제 id (`dep-` + 12 hex) 와 같다."""
+"""단위 테스트가 launcher · spec 에 쓰는 배포 id — 실제 id (ULID) 와 형식은 다른 자리표시 값이다."""
 
 
 def _merge_mapping(base: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:

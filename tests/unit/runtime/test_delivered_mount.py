@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import os
 import stat
-import uuid
 from pathlib import Path
 
 import pytest
@@ -139,13 +138,12 @@ async def test_a_linked_agent_directory_is_rt_001_and_leaves_the_target_alone(
     workspace, docker, healthy, tmp_path, monkeypatch
 ):
     """링크를 따라가면 state 원문 디렉토리가 0755 로 열리고 컨테이너에 보인다."""
-    fixed = uuid.UUID(int=1)
-    monkeypatch.setattr(uuid, "uuid4", lambda: fixed)
+    dep = "00000000000000000000000001"
+    monkeypatch.setattr("aaestro.runtime.deployments.new_ulid", lambda: dep)
     state_root = tmp_path / "state"
     target = state_root / "orchestrator--state"
     target.mkdir(parents=True)
     target.chmod(0o700)
-    dep = f"dep-{fixed.hex[:12]}"
     for agent in ("alpha", "beta"):
         link = delivered_root(state_root.resolve(), dep, agent)
         link.parent.mkdir(parents=True, exist_ok=True)

@@ -13,6 +13,7 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import is_ulid
 from aaestro.core.manifest import ModelConfig
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.run import RunStatus
@@ -66,6 +67,23 @@ async def test_service_run_iterates_and_stops_at_the_bound():
     assert handle.iteration == 3
     assert handle.status is RunStatus.STOPPED
     assert runtime.invoked == ["watcher", "watcher", "watcher"]
+
+
+async def test_a_service_started_without_a_run_id_gets_a_ulid():
+    sub = submitter()
+
+    handle = await sub.start_service(
+        make_service(), {"feeds": []}, max_iterations=1, sleep=no_sleep
+    )
+    await asyncio.wait_for(sub.services[handle.run_id], timeout=10)
+
+    assert is_ulid(handle.run_id)
+
+
+async def test_a_mission_submitted_without_a_run_id_gets_a_ulid():
+    result = await submitter().submit(make_mission(), {"query": "q"})
+
+    assert is_ulid(result.run_id)
 
 
 async def test_every_iteration_task_carries_the_resolved_model():
