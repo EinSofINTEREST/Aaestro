@@ -13,7 +13,7 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
 from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
 if TYPE_CHECKING:
@@ -58,7 +58,23 @@ def _failed(
     if server_details:
         # 서버 세부를 먼저 — 같은 키(`url`)를 서버가 덮지 못하게
         details = {**_server_details(response), **details}
-    return AaestroError(category=category, code=code, message=_detail(response), details=details)
+    return AaestroError(
+        category=category,
+        code=code,
+        message=_detail(response),
+        details=details,
+        retryable=_server_retryable(response),
+    )
+
+
+def _server_retryable(response: httpx.Response) -> bool:
+    """서버가 에러 봉투에 실은 불리언 retryable — 없거나 불리언이 아니면 False."""
+    try:
+        body = response.json()
+    except ValueError:
+        return False
+    error = body.get("error") if isinstance(body, dict) else None
+    return isinstance(error, dict) and error.get("retryable") is True
 
 
 def _server_details(response: httpx.Response) -> dict[str, Any]:
@@ -156,6 +172,11 @@ class ControlClient:
         """
         url = f"{self._base}{path}"
         timeout = self._timeout_s if timeout_s is None else timeout_s
+        if body is not None:
+            # YAML 의 날짜 · .nan 같은 값은 httpx 에서 traceback 이 된다 — 보내기 전에 구조화한다
+            require_encodable(
+                body, message="request body cannot be sent as json", details={"url": url}
+            )
         try:
             # 본문이 없는 요청에 `json=None` 을 넘기면 httpx 가 리터럴 null 을 싣는다
             if body is None:

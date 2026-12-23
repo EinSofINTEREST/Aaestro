@@ -309,3 +309,24 @@ def test_agent_create_with_a_chosen_name_fails_with_val_002(served, tmp_path, ca
 
     assert code != 0
     assert out_json(capsys)["error_code"] == "VAL_002"
+
+
+@pytest.mark.parametrize(
+    ("line", "field"), [("description: 2026-12-23", "date"), ("description: .nan", "nan")]
+)
+def test_agent_create_with_a_value_json_cannot_carry_fails_before_sending(
+    served, tmp_path, capsys, line, field
+):
+    """YAML 의 날짜 · .nan 은 JSON 으로 못 싣는다 — traceback 이 아니라 VAL_002 (값 없음)."""
+    _, url = served
+    body = yaml.safe_dump(_unnamed_agent(), sort_keys=False)
+    body = body.replace("metadata:\n", f"metadata:\n  {line}\n", 1)
+    (tmp_path / "odd.yaml").write_text(body, encoding="utf-8")
+
+    code = main(["--json", "agent-create", str(tmp_path / "odd.yaml"), "--control-url", url])
+
+    assert code != 0
+    report = out_json(capsys)
+    assert report["error_code"] == "VAL_002"
+    assert report["kind"] == "not_encodable"
+    assert "2026" not in json.dumps(report) and "nan" not in json.dumps(report).lower()
