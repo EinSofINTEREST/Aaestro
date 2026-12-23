@@ -1,5 +1,5 @@
 // 페이지 글루 — DOM 만 다룬다. REST 는 client.js 가, 선언 문서의 모양도 client.js 가 안다.
-import { agentsOfGraph, ApiError, bumpPatch, createClient, decisionBody, formatPairs,
+import { agentsOfGraph, ApiError, bumpPatch, shownNames, createClient, decisionBody, formatPairs,
   hiddenDeclarations, materialPathProblem, steerState, modelChangeNotices, moduleRef, normalizeGraph, pairsEditable, patchAgent, patchGraph, revocationsFor, ruleState, suggestInputMap,
   unbuiltAgents, UNLISTED_SUFFIX, UNSTEERABLE_REASONS, unsteerableReason, withSelected } from "./client.js";
 
@@ -176,7 +176,10 @@ async function connect() {
     $("#health").textContent = "연결됨";
     $("#health").className = "status-ready";
     showAccountsTab(true);
-    await Promise.all([loadCatalog(), loadDeployments(), loadRuns()]);
+    // 표시 이름이 카탈로그에서 오므로 표보다 먼저 — 카탈로그가 실패해도 배포 · run 표는 뜬다
+    const catalogFailure = await loadCatalog().then(() => null, (err) => err);
+    await Promise.all([loadDeployments(), loadRuns()]);
+    if (catalogFailure) throw catalogFailure;
   } catch (err) {
     if (client !== api) return;
     // 쿠키 세션의 401 은 clientWith 의 sessionLost 가 이미 양식을 되살리고 표시를 바꿨다 —
@@ -200,7 +203,10 @@ for (const button of document.querySelectorAll("#tabs button")) {
 
 // --- 카탈로그 (#240) ------------------------------------------------------------
 
-const catalog = { agents: [], graphs: [], groups: [], modules: {} };
+const catalog = { agents: [], graphs: [], groups: [], modules: {}, agentNames: new Map(), graphNames: new Map() };
+// 키 → 화면 이름 (표시 이름 또는 키). 카탈로그에 없는 키는 키 그대로 보인다
+const agentShown = (key) => catalog.agentNames.get(key) ?? key;
+const graphShown = (key) => catalog.graphNames.get(key) ?? key;
 
 async function loadCatalog() {
   const [agents, graphs, groups, skillsets, promptsets, memorysets] = await Promise.all([
@@ -208,10 +214,11 @@ async function loadCatalog() {
     api.modules("skillsets"), api.modules("promptsets"), api.modules("memorysets"),
   ]);
   catalog.agents = agents.items; catalog.graphs = graphs.items; catalog.groups = groups.items;
+  catalog.agentNames = shownNames(agents.items); catalog.graphNames = shownNames(graphs.items);
   catalog.modules = { skillsets: skillsets.items, promptsets: promptsets.items, memorysets: memorysets.items };
 
-  fill("#catalog-agents", agents.items, (a) => `${a.name}@${a.version} — ${a.model.provider}/${a.model.name}`, (a) => api.agent(a.name));
-  fill("#catalog-graphs", graphs.items, (g) => `${g.name}@${g.version} (${g.mode}, ${g.nodes} nodes)`, (g) => api.graph(g.name));
+  fill("#catalog-agents", agents.items, (a) => `${agentShown(a.name)}@${a.version} — ${a.model.provider}/${a.model.name}`, (a) => api.agent(a.name));
+  fill("#catalog-graphs", graphs.items, (g) => `${graphShown(g.name)}@${g.version} (${g.mode}, ${g.nodes} nodes)`, (g) => api.graph(g.name));
   fill("#catalog-groups", groups.items, (g) => g.name, (g) => Promise.resolve(g));
   const modules = Object.entries(catalog.modules).flatMap(([type, items]) => items.map((m) => ({ type, ...m })));
   fill("#catalog-modules", modules, (m) => `${m.type}/${m.name} @ ${m.versions.join(", ")}`, (m) => Promise.resolve(m));
@@ -219,8 +226,10 @@ async function loadCatalog() {
   const problems = [...agents.problems, ...graphs.problems, ...groups.problems, ...skillsets.problems, ...promptsets.problems, ...memorysets.problems];
   $("#catalog-problems").replaceChildren(...problems.map(problemItem));
 
-  fillSelect("#access-agent", agents.items.map((a) => [a.name, a.name]));
-  fillSelect("#deploy-graph", graphs.items.map((g) => [g.name, `${g.name}@${g.version}`]));
+  fillSelect("#access-agent", agents.items.map((a) => [a.name, `${agentShown(a.name)}@${a.version}`]));
+  fillSelect("#agent-load-select", agents.items.map((a) => [a.name, `${agentShown(a.name)}@${a.version}`]));
+  fillSelect("#graph-load-select", graphs.items.map((g) => [g.name, `${graphShown(g.name)}@${g.version}`]));
+  fillSelect("#deploy-graph", graphs.items.map((g) => [g.name, `${graphShown(g.name)}@${g.version}`]));
   checkDeployable();
   fillSelect("select[name=group]", [["", "(없음)"], ...groups.items.map((g) => [g.name, g.name])], true, true);
   fillSelect("select[name=promptset]", versionsOf("promptsets"), true, true);
@@ -284,7 +293,7 @@ function addRow(kind, values = []) {
   const cells = rowFactories[kind]();
   cells.forEach((cell, i) => {
     if (cell.tagName === "SELECT") {
-      const pairs = catalog.agents.map((a) => [`agents/${a.name}@${a.version}`, `${a.name}@${a.version}`]);
+      const pairs = catalog.agents.map((a) => [`agents/${a.name}@${a.version}`, `${agentShown(a.name)}@${a.version}`]);
       // 카탈로그에 없는 에이전트도 옵션으로 올린다 — 안 그러면 첫 옵션이 저장 본문에 조용히 실린다 (#385)
       cell.replaceChildren(...withSelected(pairs, [values[i]]).map(([value, text]) => el("option", { value, textContent: text })));
     }
@@ -379,6 +388,7 @@ function graphDocument(base) {
     name: f.name.value.trim(),
     version: f.version.value.trim(),
     description: f.description.value.trim(),
+    displayName: f.display_name.value.trim(),
     mode: f.mode.value,
     goal: f.goal.value.trim(),
     state: stateDeclaration(f),
@@ -435,7 +445,7 @@ function showGraph(doc) {
   const f = graphForm;
   loadedGraph = structuredClone(doc);
   graphMapSource = structuredClone(doc);
-  f.name.value = doc.metadata.name; f.version.value = doc.metadata.version; f.description.value = doc.metadata.description || "";
+  f.name.value = doc.metadata.name; f.display_name.value = doc.metadata.display_name || ""; f.version.value = doc.metadata.version; f.description.value = doc.metadata.description || "";
   f.mode.value = doc.spec.mode; f.goal.value = doc.spec.goal || ""; f.state_schema.value = doc.spec.state?.schema || "";
   f.state_fields.value = doc.spec.state?.fields ? JSON.stringify(doc.spec.state.fields, null, 2) : "";
   syncServiceFields(doc.spec.mode === "service");
@@ -482,10 +492,18 @@ function showApiFindings(selector, err) {
 
 $("#graph-validate").addEventListener("click", () => validateGraph());
 $("#graph-load").addEventListener("click", async () => {
-  const name = prompt("불러올 그래프 이름", catalog.graphs[0]?.name || "");
+  const name = $("#graph-load-select").value;
   if (!name) return;
   try { const doc = normalizeGraph(await api.graph(name)); doc.metadata.version = bumpPatch(doc.metadata.version); showGraph(doc); status(`${name} 불러옴 — 저장하려면 버전이 올라가야 하므로 patch 를 올려 두었습니다`); }
   catch (err) { report(err); }
+});
+$("#graph-new").addEventListener("click", () => {
+  loadedGraph = null; graphMapSource = null;
+  graphForm.reset();
+  for (const kind of Object.keys(tables)) $(`${tables[kind]} tbody`).replaceChildren();
+  addRow("edge", ["START", ""]);
+  syncServiceFields(false);
+  $("#graph-findings").replaceChildren();
 });
 graphForm.addEventListener("submit", once(async (event) => {
   event.preventDefault();
@@ -523,6 +541,7 @@ function agentDocument(base) {
     name: f.name.value.trim(),
     version: f.version.value.trim(),
     description: f.description.value.trim(),
+    displayName: f.display_name.value.trim(),
     group: f.group.value,
     provider: f.provider.value.trim(),
     model: f.model.value.trim(),
@@ -572,7 +591,7 @@ function selectValues(select, values) {
 function showAgent(doc) {
   const f = agentForm;
   loadedAgent = structuredClone(doc);
-  f.name.value = doc.metadata.name; f.version.value = doc.metadata.version; f.description.value = doc.metadata.description || "";
+  f.name.value = doc.metadata.name; f.display_name.value = doc.metadata.display_name || ""; f.version.value = doc.metadata.version; f.description.value = doc.metadata.description || "";
   selectValues(f.group, [doc.metadata.group || ""]);
   f.provider.value = doc.spec.model.provider; f.model.value = doc.spec.model.name;
   selectValues(f.promptset, [doc.spec.promptset?.ref || ""]);
@@ -615,10 +634,25 @@ async function validateAgent(doc) {
 }
 $("#agent-validate").addEventListener("click", () => validateAgent());
 $("#agent-load").addEventListener("click", async () => {
-  const name = prompt("불러올 에이전트 이름", catalog.agents[0]?.name || "");
+  const name = $("#agent-load-select").value;
   if (!name) return;
   try { const doc = await api.agent(name); doc.metadata.version = bumpPatch(doc.metadata.version); showAgent(doc); status(`${name} 불러옴 (patch 버전 올림)`); }
   catch (err) { report(err); }
+});
+$("#agent-new").addEventListener("click", () => {
+  loadedAgent = null;
+  // 재료 폼은 저장된 에이전트에 묶인다 — 이전 에이전트의 행이 새 키로 제출되지 않게 비운다
+  $("#agent-materials tbody").replaceChildren();
+  $("#material-findings").replaceChildren();
+  $("#image-status").textContent = "빌드 상태를 보려면 재료를 불러오세요";
+  $("#image-status").className = "muted";
+  $("#image-log").hidden = true;
+  agentForm.reset();
+  selectValues(agentForm.group, [""]);
+  selectValues(agentForm.promptset, [versionsOf("promptsets")[0]?.[0] ?? ""]); // 처음 열었을 때처럼 첫 옵션
+  for (const s of [agentForm.skillsets, agentForm.memorysets]) selectValues(s, []);
+  refreshAgentHidden();
+  $("#agent-findings").replaceChildren();
 });
 agentForm.addEventListener("submit", once(async (event) => {
   event.preventDefault();
@@ -821,7 +855,7 @@ async function checkDeployable() {
     if (!current()) return; // 조회하는 동안 다른 그래프를 골랐거나 더 새 확인이 시작됐다
     const blocked = unbuiltAgents(images);
     $("#deploy-warnings").replaceChildren(...blocked.map((img) => el("li", {
-      textContent: `${img.agent}@${img.version}: 이미지를 굽지 않았습니다 (${img.status || "아직 안 구움"}) — 에이전트 편집기에서 빌드하세요`,
+      textContent: `${agentShown(img.agent)}@${img.version}: 이미지를 굽지 않았습니다 (${img.status || "아직 안 구움"}) — 에이전트 편집기에서 빌드하세요`,
     })));
     button.disabled = blocked.length > 0;
   } catch (err) {
@@ -840,9 +874,9 @@ async function loadDeployments() {
   const { items } = await api.deployments();
   $("#deployments tbody").replaceChildren(...items.map((d) => el("tr", {}, [
     el("td", { textContent: d.deployment_id }),
-    el("td", { textContent: `${d.graph}@${d.version}` }),
+    el("td", { textContent: `${graphShown(d.graph)}@${d.version}` }),
     el("td", { textContent: d.status, className: `status-${d.status}` }),
-    el("td", { textContent: d.agents.map((a) => `${a.name}#${a.replica} (${a.container_id})${a.state ? ` ${a.state}` : ""}`).join(", ") || (d.error || "") }),
+    el("td", { textContent: d.agents.map((a) => `${agentShown(a.name)}#${a.replica} (${a.container_id})${a.state ? ` ${a.state}` : ""}`).join(", ") || (d.error || "") }),
     el("td", {}, LIVE_DEPLOYMENT.has(d.status) ? [el("button", { textContent: "해체", className: "danger", onclick: async () => {
       try { await api.teardown(d.deployment_id); status(`해체됨: ${d.deployment_id}`); await Promise.all([loadDeployments(), loadRunTargets()]); } catch (err) { report(err); }
     } })] : []),
@@ -859,7 +893,7 @@ $("#deploy-form").addEventListener("submit", async (event) => {
 
 async function loadRunTargets(items) {
   const ready = (items || (await api.deployments()).items).filter((d) => RUNNABLE_DEPLOYMENT.has(d.status));
-  fillSelect("#run-deployment", ready.map((d) => [d.deployment_id, `${d.deployment_id} — ${d.graph}@${d.version}`]));
+  fillSelect("#run-deployment", ready.map((d) => [d.deployment_id, `${d.deployment_id} — ${graphShown(d.graph)}@${d.version}`]));
 }
 
 // --- run (#244) -----------------------------------------------------------------
@@ -988,7 +1022,7 @@ async function loadRuns() {
   const items = await api.runs();
   $("#runs tbody").replaceChildren(...items.map((r) => el("tr", {}, [
     el("td", { textContent: r.run_id }),
-    el("td", { textContent: r.graph }),
+    el("td", { textContent: graphShown(r.graph) }),
     el("td", { textContent: r.mode }),
     el("td", { textContent: r.status, className: `status-${r.status}` }),
     el("td", { textContent: String(r.iteration) }),
@@ -1049,7 +1083,7 @@ const UNSUPPORTED_REASON = UNSTEERABLE_REASONS.executor_unsupported;
 const STEER_CLASS = { queued: "status-running", applied: "status-completed", dropped: "status-failed" };
 // 같은 task_id 라도 배포 · 레플리카 · peer 호출자 · ref 가 다르면 다른 실행이다 (02 Steering 9)
 const taskSource = (t) => (t.source === "peer" ? `peer ← ${t.a2a_caller}` : t.source);
-const taskLabel = (t) => `${t.agent} · ${t.deployment_id} #${t.replica} · ${taskSource(t)} · ${t.run_id}${t.node_id ? ` · ${t.node_id}` : ""} · ${t.task_id} · ref ${t.ref}`;
+const taskLabel = (t) => `${agentShown(t.agent)} · ${t.deployment_id} #${t.replica} · ${taskSource(t)} · ${t.run_id}${t.node_id ? ` · ${t.node_id}` : ""} · ${t.task_id} · ref ${t.ref}`;
 
 // 대상은 운영자가 명시적으로 고른다 — 빈 placeholder 로 두고, 사라진 선택을 다른 실행으로 옮기지 않는다
 function fillSteerTargets(tasks) {
@@ -1074,7 +1108,7 @@ function syncSteerForm() {
 function renderSteers() {
   $("#steers tbody").replaceChildren(...[...sentSteers].map(([id, s]) => el("tr", {}, [
     el("td", { textContent: id }),
-    el("td", { textContent: s.agent }),
+    el("td", { textContent: agentShown(s.agent) }),
     el("td", { textContent: s.task_id }),
     el("td", { textContent: s.state, className: STEER_CLASS[s.state.split(" ")[0]] || "muted" }),
   ])));
@@ -1098,7 +1132,7 @@ async function loadTasks() {
     .filter(([, list]) => (list || []).length).map(([label, list]) => `${label} ${list.length}`);
   $("#tasks-note").textContent = gaps.length ? `일부 레플리카를 보지 못했습니다 — ${gaps.join(", ")}` : "";
   $("#tasks tbody").replaceChildren(...view.tasks.map((t) => el("tr", {}, [
-    el("td", { textContent: t.agent }),
+    el("td", { textContent: agentShown(t.agent) }),
     el("td", { textContent: `${t.deployment_id} #${t.replica}` }),
     el("td", { textContent: taskSource(t) }),
     el("td", { textContent: `${t.run_id}${t.node_id ? ` · ${t.node_id}` : ""}` }),
@@ -1153,7 +1187,7 @@ $("#steer-form").addEventListener("submit", async (event) => {
     const sent = await api.steer(task.agent, task.deployment_id, task.ref, text);
     sentSteers.set(sent.steer_id, { agent: task.agent, deployment_id: task.deployment_id, task_id: task.task_id, state: "queued", done: false });
     $("#steer-text").value = "";
-    status(`개입 접수: ${sent.steer_id} → ${task.agent} (${task.task_id})`);
+    status(`개입 접수: ${sent.steer_id} → ${agentShown(task.agent)} (${task.task_id})`);
     renderSteers();
   } catch (err) {
     if (!(err instanceof ApiError && err.status === 501)) return report(err);

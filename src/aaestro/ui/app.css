@@ -61,3 +61,4 @@ td textarea { width: 100%; box-sizing: border-box; min-height: 5rem; font-family
 #accounts-error:empty { display: none; }
 #signup-error { color: #ffb4b4; font-weight: 600; }
 #signup-error:empty { display: none; }
+input[readonly] { background: #eee; color: #555; }

@@ -97,13 +97,24 @@ validation requires `min_delay_s > 0` and `max_delay_s >= min_delay_s`.
 **검증** sends the draft to `POST /v1/validate` and lists every finding with its check name
 and code. **저장** validates first and refuses to write if anything fails, so an invalid
 graph never reaches disk through the UI. A new declaration is created through `POST /v1/agents` /
-`POST /v1/graphs` and the editor keeps the key the server issues (leave the key field empty — there is no name to type, #1133);
-an existing one is updated with `PUT`.
+`POST /v1/graphs` and the editor keeps the key the server issues (the key field is read-only — there is no name to type, #1133, #1136;
+it shows the issued key after the first save); an existing one is updated with `PUT`. The
+human-readable **표시 이름** (`metadata.display_name`, up to 64 characters) is a separate
+field that can be edited at any time.
 Validation (validate) warnings appear in amber and do not block saving or deploying; they are separate from the build warnings on the deploy tab, which do lock deployment.
 
-**카탈로그에서 불러오기** loads an existing graph and bumps its patch version, because saving
-changed content under the same version is refused — the version is how a deployment stays
-reproducible.
+**카탈로그에서 불러오기** loads the graph picked in the dropdown beside the button (no name
+prompt) and bumps its patch version, because saving changed content under the same version is
+refused — the version is how a deployment stays reproducible. **새로 만들기** clears the form
+so that the next save creates a new declaration with a new key.
+
+Wherever the UI lets you pick or lists an agent or graph — the catalog lists, the node agent
+dropdown, the load dropdowns, the deploy graph, the deployment and run tables, the run
+deployment dropdown, the permissions agent, the steer target and running-task tables, and the
+unbuilt-image warning — it shows `표시 이름@버전`; the option's value stays the key. Without a
+display name the key is shown. When names collide within one list, ` · ` and the leading part
+of the key is appended; its length is the shortest that tells the colliding keys apart (at
+least 8 characters).
 
 Saving keeps what the form has no field for, as declared and without cleaning it up: a node's
 `model` override (explicit `null`s included), `retry`, `timeout_s`, or subgraph target (`graph:`),
@@ -117,15 +128,14 @@ values are displayed as JSON after `key=`. A map that cannot round-trip exactly 
 the original map even if the field's text changes. This includes non-string values, keys or
 values containing `,` or `=`, empty string values, and whitespace that the text parser would
 remove. Maps that round-trip exactly remain editable; edited fields are parsed as `key=value`
-string pairs. Map fields retain the source loaded into them even when saving under another
-graph name; this does not copy hidden declarations to a new graph.
+string pairs. Map fields retain the source loaded into them; **새로 만들기** drops that source,
+so a new graph starts from the form alone and copies no hidden declarations or maps.
 
 Hidden node declarations are matched by id: renaming a node's id in the form
 makes it a new node, and its hidden declarations (`model`, `retry`, `timeout_s`) do not follow.
-The base for hidden declarations is the loaded declaration while the name is unchanged;
-under a different name it is the server's graph of that name, if one exists, otherwise nothing
-(the graph is built from the form alone, so hidden declarations are not copied and a subgraph node
-must be re-bound there). After a successful save the saved document becomes the base for the next one.
+The base for hidden declarations is the loaded declaration; **새로 만들기** starts without a
+base, so the new graph is built from the form alone (hidden declarations are not copied and a
+subgraph node must be bound there again). After a successful save the saved document becomes the base for the next one.
 
 ### 에이전트 편집기 — manifests
 
@@ -136,13 +146,15 @@ Declarations the form does not cover (`model.fallbacks` · `retry` · `circuit` 
 `max_tokens`, `mcp`, `runtime.resources` · `egress` · `volumes`, `a2a.capabilities`, …) are kept
 on save, so the editor lists them in a read-only **declarations not in the form** block (JSON) under
 the form (including a memory space's `as` and `mode`). The block shows the declaration a save
-would start from: the loaded agent's, or — if the name field is changed to another existing
-agent — that agent's. It is hidden for a name that does not exist yet.
+would start from: the loaded agent's. It is hidden after **새로 만들기**, which starts without a base.
 Because they are kept, changing the model leaves the hidden `fallbacks` in place: when the declaration has hidden `fallbacks`, a warning
 appears as soon as the model changes, and a second one when the new primary equals a hidden fallback (the
 server would refuse it as `fallback repeats the primary`) — remove that entry from
 `model.fallbacks` through the API or CLI. Top-level schema defaults the server fills in for a block the agent does not declare (`runtime.resources`, `replicas`, `a2a.capabilities`, a memory space's default `mode`, …) are not listed, so an agent with nothing outside the form shows no block; a memory space deselected in the form is dropped too, since saving removes it. Defaults inside a block the agent does declare (volumes, MCP servers, `decision`, …) are still shown as they are. The block is display only and shows no secret values (a
 manifest holds key names only).
+
+The key field is read-only here too, and **표시 이름** and the load dropdown with **새로 만들기**
+work as in the graph editor (the load dropdown lists agents).
 
 The description also uses a vertically resizable multiline field; saving preserves internal
 line breaks and trims leading and trailing whitespace.
