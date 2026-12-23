@@ -364,6 +364,33 @@ def test_a_new_name_does_not_copy_the_hidden_declarations(ui):
     assert "checkpointer" not in body["spec"]["state"]
 
 
+def test_validating_with_an_empty_name_sends_a_named_draft(ui):
+    ui.load("rich")
+    ui.page.fill("#graph-form [name=name]", "")
+    ui.set_agent("sub", PLANNER)
+    ui.page.click("#graph-validate")
+    ui.page.wait_for_selector("#graph-findings li")
+
+    assert ui.fake.validates[-1]["graphs"][0]["metadata"].get("name")
+    assert ui.page.inner_text("#graph-findings") == "검증 통과"
+
+
+def test_a_double_submit_on_a_new_declaration_posts_once(ui):
+    ui.load("rich")
+    ui.page.fill("#graph-form [name=name]", "")
+    ui.set_agent("sub", PLANNER)
+    ui.page.evaluate(
+        "() => { const f = document.querySelector('#graph-form');"
+        " f.requestSubmit(); f.requestSubmit(); }"
+    )
+    ui.page.wait_for_function(
+        "() => document.querySelector('#status').textContent.startsWith('저장됨')"
+    )
+    ui.page.wait_for_timeout(500)
+
+    assert len(ui.fake.posts) == 1
+
+
 def test_an_empty_name_creates_with_a_server_issued_key_and_the_next_save_updates(ui):
     ui.load("rich")
     ui.page.fill("#graph-form [name=name]", "")

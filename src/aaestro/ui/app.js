@@ -404,6 +404,16 @@ async function graphBase(name) {
 
 // 새 선언의 키는 서버가 발급한다 (#1133) — 검증은 자리 표시 키로 하고 저장 본문에는 키를 싣지 않는다
 const NEW_KEY = "new-declaration";
+// 저장을 빠르게 두 번 눌러도 새 선언이 둘 생기지 않게 — 진행 중이면 두 번째는 버린다
+const once = (handler) => {
+  let busy = false;
+  return async (event) => {
+    event.preventDefault();
+    if (busy) return;
+    busy = true;
+    try { await handler(event); } finally { busy = false; }
+  };
+};
 async function persist(form, doc, isNew, create, update) {
   if (!isNew) return update(doc.metadata.name, doc);
   const { name, ...meta } = doc.metadata;
@@ -412,8 +422,11 @@ async function persist(form, doc, isNew, create, update) {
   return saved;
 }
 
+// 검증 버튼 · 저장이 같은 초안을 쓰도록 키 칸이 비면 자리 표시 키를 넣는다
 async function currentGraphDocument() {
-  return graphDocument(await graphBase(graphForm.name.value.trim()));
+  const doc = graphDocument(await graphBase(graphForm.name.value.trim()));
+  if (!doc.metadata.name) doc.metadata.name = NEW_KEY;
+  return doc;
 }
 
 let mapHintId = 0;
@@ -474,14 +487,13 @@ $("#graph-load").addEventListener("click", async () => {
   try { const doc = normalizeGraph(await api.graph(name)); doc.metadata.version = bumpPatch(doc.metadata.version); showGraph(doc); status(`${name} 불러옴 — 저장하려면 버전이 올라가야 하므로 patch 를 올려 두었습니다`); }
   catch (err) { report(err); }
 });
-graphForm.addEventListener("submit", async (event) => {
+graphForm.addEventListener("submit", once(async (event) => {
   event.preventDefault();
   // 검증한 문서와 저장하는 문서가 같아야 한다 — 한 번만 조립한다
   let doc;
   const isNew = !graphForm.name.value.trim();
   try { doc = await currentGraphDocument(); }
   catch (err) { showApiFindings("#graph-findings", err); report(err); return; }
-  if (isNew) doc.metadata.name = NEW_KEY;
   if (!(await validateGraph(doc))) return; // 저장 전에 검증 실패가 화면에 보인다
   try {
     const saved = await persist(graphForm, doc, isNew, api.createGraph, api.saveGraph);
@@ -490,7 +502,7 @@ graphForm.addEventListener("submit", async (event) => {
     status(`저장됨: ${saved.path}`);
     await loadCatalog();
   } catch (err) { showApiFindings("#graph-findings", err); report(err); }
-});
+}));
 $("#graph-delete").addEventListener("click", async () => {
   const name = graphForm.name.value.trim();
   if (!name || !confirm(`${name} 을 삭제할까요?`)) return;
@@ -538,7 +550,9 @@ async function agentBase(name) {
 }
 
 async function currentAgentDocument() {
-  return agentDocument(await agentBase(agentForm.name.value.trim()));
+  const doc = agentDocument(await agentBase(agentForm.name.value.trim()));
+  if (!doc.metadata.name) doc.metadata.name = NEW_KEY;
+  return doc;
 }
 
 // 카탈로그에 없는 값도 옵션으로 올려 선택 상태로 보여 준다 — 안 그러면 폼 값이 비어 읽혀 저장이 지운다 (#377)
@@ -606,13 +620,12 @@ $("#agent-load").addEventListener("click", async () => {
   try { const doc = await api.agent(name); doc.metadata.version = bumpPatch(doc.metadata.version); showAgent(doc); status(`${name} 불러옴 (patch 버전 올림)`); }
   catch (err) { report(err); }
 });
-agentForm.addEventListener("submit", async (event) => {
+agentForm.addEventListener("submit", once(async (event) => {
   event.preventDefault();
   let doc;
   const isNew = !agentForm.name.value.trim();
   try { doc = await currentAgentDocument(); }
   catch (err) { showApiFindings("#agent-findings", err); report(err); return; }
-  if (isNew) doc.metadata.name = NEW_KEY;
   if (!(await validateAgent(doc))) return;
   try {
     const saved = await persist(agentForm, doc, isNew, api.createAgent, api.saveAgent);
@@ -622,7 +635,7 @@ agentForm.addEventListener("submit", async (event) => {
     status(`저장됨: ${saved.path}`);
     await loadCatalog();
   } catch (err) { showApiFindings("#agent-findings", err); report(err); }
-});
+}));
 $("#agent-delete").addEventListener("click", async () => {
   const name = agentForm.name.value.trim();
   if (!name || !confirm(`${name} 을 삭제할까요?`)) return;
