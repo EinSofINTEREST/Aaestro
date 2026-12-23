@@ -282,6 +282,7 @@ problem 하나는 `{path, code, message, errors, reason}` 이다. `path` 는 파
       "version": "0.4.0",
       "group": "research",
       "description": "질의를 실행 가능한 리서치 계획으로 나누는 에이전트",
+      "display_name": null,
       "model": {"provider": "anthropic", "name": "claude-sonnet-5"}
     }
   ],
@@ -289,7 +290,8 @@ problem 하나는 `{path, code, message, errors, reason}` 이다. `path` 는 파
 }
 ```
 
-그래프 요약은 `model` 대신 `mode`, `goal`, `nodes` 를 싣고, 그룹 요약은 `quotas` 를 싣는다.
+에이전트 · 그래프 요약은 `display_name` (선택 필드 `metadata.display_name`, 선언하지 않으면 `null`) 을 싣는다.
+단건 `GET` 은 `metadata` 를 선언 그대로 돌려준다. 그래프 요약은 `model` 대신 `mode`, `goal`, `nodes` 를 싣고, 그룹 요약은 `quotas` 를 싣는다.
 `problem` 은 `path` 와 `code`, 메시지를 담는다. 선언(에이전트·그래프·그룹)은 두 종류의
 실패 — 스키마 위반과 이름·위치 불일치 — 를 모두 `VAL_002` 로 보고한다. 모듈 목록은
 레지스트리가 낸 코드를 그대로 싣는다 (`MOD_001`, `MOD_003`).

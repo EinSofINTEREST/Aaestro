@@ -315,6 +315,7 @@ expected name (`located`), not the declared one.
       "version": "0.4.0",
       "group": "research",
       "description": "질의를 실행 가능한 리서치 계획으로 나누는 에이전트",
+      "display_name": null,
       "model": {"provider": "anthropic", "name": "claude-sonnet-5"}
     }
   ],
@@ -322,7 +323,8 @@ expected name (`located`), not the declared one.
 }
 ```
 
-Graph summaries carry `mode`, `goal`, and `nodes` instead of `model`; group summaries carry
+Agent and graph summaries carry `display_name` (the optional `metadata.display_name`, `null` when
+not declared; a single `GET` returns `metadata` as declared). Graph summaries carry `mode`, `goal`, and `nodes` instead of `model`; group summaries carry
 `quotas`. A `problem` names the `path`, a `code`, and the message. Declarations (agents,
 graphs, groups) report `VAL_002` for both kinds of failure — a schema violation and a name
 that does not match its location. Module listings report what the registry raised instead

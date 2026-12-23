@@ -29,6 +29,7 @@ from aaestro.core.errors import (
 from aaestro.core.manifest import (
     QUESTION_REF_PATTERN,
     AgentName,
+    DisplayName,
     MemorySpec,
     ModelOverride,
     SemVer,
@@ -426,6 +427,7 @@ class GraphMetadata(BaseModel):
     name: AgentName
     version: SemVer
     description: str | None = None
+    display_name: DisplayName | None = None
 
 
 class GraphSpec(BaseModel):

@@ -943,6 +943,23 @@ spec:
 - Storing feedback outside the checkpoint, an API for it and pruning by `retention_days` are not part of this
   declaration yet.
 
+## Display names
+
+Agent and graph declarations may carry an optional `metadata.display_name`, a label for people
+(`name` stays the id). It is not unique — several declarations may share one — and changing only
+the display name is a **patch** bump.
+
+- 1 to 64 characters, no leading or trailing space; letters and digits of any language, the space
+  (U+0020), `-`, `_` and `.` only. Combining marks are accepted only after a letter, digit, or
+  another combining mark; invisible letters (variation selectors, the Hangul filler, …) are rejected.
+- The value must already be NFC-normalized; it is rejected, not rewritten.
+- The value later lands in a line the model reads, so the allow list keeps framework markers
+  (angle brackets, square brackets) and line breaks out.
+- A violation is reported like any other declaration error (`VAL_002`, same path); the rejected
+  value is not echoed.
+- `GET /v1/agents` and `GET /v1/graphs` list it as `display_name` (`null` when absent), and
+  `aaestro status` adds `agent_display_names` / `graph_display_names` when any declaration has one.
+
 ## Agents — model resilience
 
 An agent's `spec.model` may declare what to do when the primary model fails. Every field below is
@@ -1331,6 +1348,7 @@ each other. Resource lookup resolves **local > group > global**.
   graph state schema changes → major; embedding model changes → minor+ with full reindex;
   skillpack: removing or renaming a skill → **major**, adding a skill or changing a
   `description` → minor, body/reference/script edits → patch
+- Changing only `metadata.display_name` of an agent or graph → patch
 - Graph state compaction: adding or removing `summarize` on a field → **major** (the list gains
   or loses summary objects); adding, removing or switching `keep_last` / `keep_first` /
   `dedupe` → minor; tuning `n` / `over_tokens` / `keep_last` or changing the `compactor` /
