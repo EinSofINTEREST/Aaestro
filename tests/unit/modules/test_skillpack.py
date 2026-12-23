@@ -50,11 +50,29 @@ def load(base: Path):
     return SkillpackLoader(ModuleRegistry.under(base)).load(REF)
 
 
-def rejected(base: Path) -> AaestroError:
+def chain_text(error: BaseException) -> str:
+    """``__cause__`` · ``__context__`` 사슬 전체의 문자열과 args — 이름이 남았는지 본다."""
+    parts: list[str] = []
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        parts += [str(current), repr(current.args)]
+        pending += [current.__cause__, current.__context__]
+    return "\n".join(parts)
+
+
+def rejected(base: Path, *hidden: str) -> AaestroError:
     with pytest.raises(AaestroError) as exc_info:
         load(base)
     assert exc_info.value.code == "MOD_003"
     assert exc_info.value.details["module_ref"] == REF
+    chain = chain_text(exc_info.value)
+    for name in hidden:
+        assert name not in chain
     return exc_info.value
 
 
@@ -1399,14 +1417,14 @@ def test_a_special_file_in_the_pack_root_is_rejected(tmp_path):
     root = make_pack(tmp_path)
     os.mkfifo(root / "pipe-name")
 
-    error = rejected(tmp_path)
+    error = rejected(tmp_path, "pipe-name")
 
     assert "special file" in str(error.details)
     assert "pipe-name" not in str(error.details) + error.message
 
 
 def _beside_skills_rejected(tmp_path, reason):
-    error = rejected(tmp_path)
+    error = rejected(tmp_path, "references", "leaked-name", "pipe-name", "note-")
 
     blob = str(error.details) + error.message
     assert f"{reason} in a directory beside skills/" in blob
@@ -1454,7 +1472,7 @@ def test_a_directory_beside_skills_with_a_control_character_name_is_rejected(tmp
     root = make_pack(tmp_path)
     (root / "note-\x1b[31m").mkdir()
 
-    error = rejected(tmp_path)
+    error = rejected(tmp_path, "note-")
 
     assert "file name has control characters or a backslash in a pack root entry" in str(
         error.details
@@ -1470,7 +1488,7 @@ def test_a_directory_link_in_the_pack_root_to_skills_is_accepted(tmp_path):
 
 
 def _root_link_rejected(tmp_path, reason):
-    error = rejected(tmp_path)
+    error = rejected(tmp_path, "refs", "leaked-name", "selfie")
 
     blob = str(error.details) + error.message
     assert f"{reason} in a pack root link" in blob
@@ -1538,7 +1556,7 @@ def test_a_pack_root_file_with_a_control_character_name_is_rejected(tmp_path):
     root = make_pack(tmp_path)
     (root / "note-\x1b[31m.md").write_text("x", encoding="utf-8")
 
-    error = rejected(tmp_path)
+    error = rejected(tmp_path, "note-")
 
     assert "file name has control characters or a backslash in a pack root entry" in str(
         error.details
@@ -1618,7 +1636,7 @@ def test_load_declaration_link_leaving_the_pack_is_rejected_before_it_is_read(
     reads: list[Path] = []
     monkeypatch.setattr(ModuleRegistry, "load_document", lambda self, ref: reads.append(ref))
 
-    error = rejected(tmp_path)
+    error = rejected(tmp_path, "outside")
 
     assert reads == []
     assert "link leaves the pack root in a pack root link" in str(error.details)
@@ -1651,7 +1669,22 @@ def test_load_skills_entry_file_name_tricks_are_rejected_without_the_name(tmp_pa
     root = make_pack(tmp_path)
     (root / "skills" / name).write_text("x")
 
-    error = rejected(tmp_path)
+    error = rejected(tmp_path, "bad")
 
     assert "in a skills/ entry" in str(error.details)
     assert "bad" not in error.message and "bad" not in str(error.details)
+
+
+@pytest.mark.parametrize("where", ["skills", "root", "beside"])
+def test_load_unique_file_name_is_absent_from_the_whole_exception_chain(tmp_path, where):
+    root = make_pack(tmp_path)
+    name = "zzuniq\x01name.md"
+    if where == "skills":
+        (root / "skills" / name).write_text("x")
+    elif where == "root":
+        (root / name).write_text("x")
+    else:
+        (root / "zzuniqdir").mkdir()
+        (root / "zzuniqdir" / name).write_text("x")
+
+    rejected(tmp_path, "zzuniq")
