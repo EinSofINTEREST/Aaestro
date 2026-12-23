@@ -340,9 +340,15 @@ frontmatter 키, `skills/` 아래의 낱개 파일). 스킬팩은
 
 ## 저작
 
-검증을 통과한 선언을 디스크에 쓴다. 위치가 곧 식별자다: `docs-demo` 라는 그래프는
+검증을 통과한 선언을 디스크에 쓴다. 위치가 곧 식별자다: 키가 `docs-demo` 인 그래프는
 `graphs/docs-demo.yaml` 에 있으므로 경로 세그먼트와 선언된 이름이 일치해야 한다 (아니면
 `VAL_002`).
+
+**선언 키 (#1133).** 에이전트 · 그래프 선언의 키는 서버가 발급하는 ULID (소문자 Crockford base32 26자) 이고
+`metadata.name` 자리에 놓인다. 모든 자원은 그 키로만 선언을 가리킨다 (그래프의 `agents/<키>@<버전>`, 채널 binding,
+API 경로, CLI 인자). `metadata.display_name` 은 겹쳐도 되는 표시 이름이다. 새 선언은 `POST /v1/agents` ·
+`POST /v1/graphs` 로 만들고 `PUT` 은 갱신만 한다. 이름으로 저장된 기존 선언은 그대로 로드 · 저장 · 배포된다
+(ULID 모양이 아닌 키의 거절은 후속 #1137). 아래 예시는 읽기 쉽게 짧은 이름을 쓴다.
 
 이름이 곧 파일 경로가 되므로, 에이전트·그래프·그룹 이름을 받는 모든 라우트가 먼저 이름을
 검사한다: 소문자·숫자·단일 하이픈만 허용한다. `..`, 슬래시, 대문자 같은 것은 `400`
@@ -376,9 +382,19 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" 에 대한 정상적인 답이기
 때문이다. 초안 형식 자체가 아니면 `400` (`VAL_002`).
 
-### `PUT /v1/graphs/{name}`, `PUT /v1/agents/{name}`
+### `POST /v1/agents`, `POST /v1/graphs`
 
-선언 하나를 검증 후 저장한다. `{"name": ..., "path": ...}` 를 돌려준다.
+선언을 만든다. 본문은 `PUT` 이 받는 선언과 같되 `metadata.name` 이 **없어야** 한다 (있으면 `400`, `VAL_002`,
+값은 싣지 않는다). 서버가 키를 발급해 `PUT` 과 같은 검증 · 저장 경로로 쓰고 `201` +
+`{"name": <키>, "path": ...}` 를 돌려준다. 파일은 없을 때만 만든다 — 발급한 키의 파일이 이미 있으면 덮어쓰지
+않고 `STOR_003` (retryable — 다시 부르면 새 키). 운영자 토큰만, 다른 저작 라우트와 같은 본문 상한 · 인증이다.
+에이전트를 먼저, 그것을 가리키는 그래프를 나중에 만든다.
+
+### `PUT /v1/graphs/{key}`, `PUT /v1/agents/{key}`
+
+**이미 있는** 선언 하나를 검증 후 저장한다. `{"name": ..., "path": ...}` 를 돌려준다. 카탈로그에 없는 키는 `404`
+(`NF_001`) 이고 아무것도 쓰지 않는다. 검사 순서: 본문 파싱 (`400`) → 경로 · 본문 이름 불일치 → 존재 (`404`) →
+나머지 (버전 bump · 사용 중 · 검증).
 
 편집기가 기대는 두 가지 규칙:
 
@@ -409,15 +425,16 @@ finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" �
 
 ### `PUT /v1/declarations`
 
-여러 선언을 **한 단위로** 저장한다 — 함께 검증하고, 하나라도 실패하면 함께 되돌린다.
-노드와 그 노드가 가리키는 에이전트를 같이 추가할 때처럼 변경이 파일을 넘나들 때 쓴다:
+**이미 있는** 여러 선언을 **한 단위로** 갱신한다 — 함께 검증하고, 하나라도 실패하면 함께 되돌린다.
+묶음의 모든 키가 이미 있어야 한다 (아니면 `NF_001`). 노드와 그 노드가 가리키는 에이전트를 같이 고칠 때처럼
+변경이 파일을 넘나들 때 쓴다. 새 선언은 만들기 라우트를 먼저 (에이전트 → 그래프) 부른다:
 
 ```json
-{"graphs": {"docs-bundle": { ... }}, "agents": {"echo": { ... }}}
+{"graphs": {"<그래프 키>": { ... }}, "agents": {"<에이전트 키>": { ... }}}
 ```
 
 ```json
-{"written": ["/repo/graphs/docs-bundle.yaml", "/repo/agents/echo/manifest.yaml"]}
+{"written": ["/repo/graphs/<그래프 키>.yaml", "/repo/agents/<에이전트 키>/manifest.yaml"]}
 ```
 
 ### `DELETE /v1/graphs/{name}`, `DELETE /v1/agents/{name}`
@@ -2620,6 +2637,8 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `GET /v1/runs/{id}/gate` | `aaestro run-gate <id>` |
 | `POST /v1/runs/{id}/decisions` | `aaestro run-decide <id> --verdict approve\|reject\|edit [--by <who>] [--gate <id>] [--reason <text>] [--patch '<json object>']` |
+| `POST /v1/agents` | `aaestro agent-create <file>` (발급된 키를 출력, `--json`) |
+| `POST /v1/graphs` | `aaestro graph-create <file>` (발급된 키를 출력, `--json`) |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
 | `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L] [--deployment <id>]` |

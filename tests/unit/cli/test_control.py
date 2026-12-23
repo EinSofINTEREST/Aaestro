@@ -9,6 +9,7 @@ from __future__ import annotations
 import contextlib
 import time
 
+import httpx
 import pytest
 
 from aaestro.cli.control import DEFAULT_CONTROL_URL, ControlClient
@@ -582,3 +583,22 @@ def test_account_and_invite_routes_refuse_dot_segments_before_sending(bad):
             call()
         assert exc_info.value.code == ErrorCode.VAL_002
         assert exc_info.value.details["reason"] == "not_a_segment"
+
+
+@pytest.mark.parametrize(
+    ("sent", "kept"), [(True, True), (False, False), ("yes", False), (None, False)]
+)
+def test_a_server_failure_keeps_its_boolean_retryable(monkeypatch, sent, kept):
+    """발급 키 충돌 (STOR_003, retryable) 이 CLI 에서 재시도 불가로 바뀌지 않는다 (#1133)."""
+    error = {"category": "storage", "code": "STOR_003", "message": "taken"}
+    if sent is not None:
+        error["retryable"] = sent
+    monkeypatch.setattr(
+        httpx, "request", lambda *a, **k: httpx.Response(503, json={"error": error})
+    )
+
+    with pytest.raises(AaestroError) as exc_info:
+        ControlClient("http://cp").create_agent({"kind": "Agent"})
+
+    assert exc_info.value.code == "STOR_003"
+    assert exc_info.value.retryable is kept

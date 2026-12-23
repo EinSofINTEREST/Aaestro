@@ -96,7 +96,9 @@ validation requires `min_delay_s > 0` and `max_delay_s >= min_delay_s`.
 
 **검증** sends the draft to `POST /v1/validate` and lists every finding with its check name
 and code. **저장** validates first and refuses to write if anything fails, so an invalid
-graph never reaches disk through the UI.
+graph never reaches disk through the UI. A new declaration is created through `POST /v1/agents` /
+`POST /v1/graphs` and the editor keeps the key the server issues (leave the key field empty — there is no name to type, #1133);
+an existing one is updated with `PUT`.
 Validation (validate) warnings appear in amber and do not block saving or deploying; they are separate from the build warnings on the deploy tab, which do lock deployment.
 
 **카탈로그에서 불러오기** loads an existing graph and bumps its patch version, because saving
@@ -173,7 +175,7 @@ form, at its current version, so save the agent first.
 
 A version's materials cannot change once saved. To fix a failed build, bump the version, save
 the agent, then save and build the new materials. When a graph already references the agent,
-change both together through `PUT /v1/declarations`, because saving either one alone breaks
+change both together through `PUT /v1/declarations` (both already exist), because saving either one alone breaks
 the reference.
 
 ### 배포 — containers

@@ -7,6 +7,10 @@ Aaestro 에서 배포 가능한 모든 것은 모듈입니다: 솔루션은 버�
 [04-module-system.md](../../.claude/rules/04-module-system.md),
 [09-memory-context.md](../../.claude/rules/09-memory-context.md).
 
+**선언 키.** 에이전트 · 그래프는 서버가 발급한 키 (ULID, #1133) 로만 참조합니다: 에이전트는 `agents/<키>@<버전>`, 그래프는 `graphs/<키>@<버전>`.
+새 선언은 `POST /v1/agents` / `POST /v1/graphs` 로 만들고 ([api.md](api.md) 저작 참고),
+`metadata.display_name` 은 표시 이름일 뿐입니다.
+
 **모르는 키는 거절됩니다.** 모든 선언(에이전트 manifest, 그룹, 그래프, 스킬셋, 프롬프트셋,
 메모리셋)은 엄격하게 검증됩니다: 스키마가 모르는 키는 로드 · 배포 검증(`aaestro validate`,
 `POST /v1/validate`, 배포) · `PUT` 을 실패시키고, 에러는 문제의 키마다 `{field, problem}` —

@@ -33,6 +33,7 @@ from tests.e2e.conftest import (
     plane_url,
     start_plane,
     stop,
+    unnamed,
     until,
     write_config,
 )
@@ -115,26 +116,29 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
     manifest = yaml.safe_load(
         (REPO_ROOT / "agents" / "claude-code" / "manifest.yaml").read_text(encoding="utf-8")
     )
-    manifest["metadata"]["name"] = "e2e-broken"
-    # 시드의 버전 (0.2.0) 을 물려받지 않는다 — 아래 이미지 태그 · 그래프 ref 가 0.1.0 이다
+    # 시드의 버전 (0.2.0) 을 물려받지 않는다 — 아래 그래프 ref 가 0.1.0 이다
     manifest["metadata"]["version"] = "0.1.0"
-    manifest["spec"]["runtime"]["image"] = "aaestro/agent-e2e-broken:0.1.0"
-    # 시드의 구독 토큰은 claude-code 의 local 비밀값이라 이름을 바꾼 사본에서는 풀리지 않는다
+    # 키는 서버가 발급한다 (#1133) — 이미지 태그를 미리 알 수 없으니 선언하지 않는다 (키로 굽힌다)
+    del manifest["spec"]["runtime"]["image"]
+    # 시드의 구독 토큰은 claude-code 의 local 비밀값이라 새 키의 사본에서는 풀리지 않는다
     manifest["spec"]["runtime"]["env_allowlist"] = []
+    status, saved = api("POST", "/v1/agents", unnamed(manifest))
+    assert status == 201, saved
+    agent = saved["name"]
+    graph = None
     try:
-        status, saved = api("PUT", "/v1/agents/e2e-broken", manifest)
-        assert status == 200, saved
         status, saved = api(
-            "PUT",
-            "/v1/graphs/e2e-broken",
-            single_node_graph("e2e-broken", "agents/e2e-broken@0.1.0"),
+            "POST",
+            "/v1/graphs",
+            unnamed(single_node_graph("e2e-broken", f"agents/{agent}@0.1.0")),
         )
-        assert status == 200, saved
+        assert status == 201, saved
+        graph = saved["name"]
 
         # --- 규약은 지키지만 굽는 도중 실패하는 재료
         status, stored = api(
             "PUT",
-            "/v1/agents/e2e-broken/materials",
+            f"/v1/agents/{agent}/materials",
             {
                 "files": {
                     "Dockerfile": "FROM aaestro/agent-base:0.1.0\nRUN exit 3\n",
@@ -143,16 +147,16 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
             },
         )
         assert status == 200, stored
-        status, started = api("POST", "/v1/agents/e2e-broken/image")
+        status, started = api("POST", f"/v1/agents/{agent}/image")
         assert status == 202 and started["status"] == "building", started
-        record = wait_for_build("e2e-broken")
+        record = wait_for_build(agent)
         assert record["status"] == "failed", record
 
-        status, refused = api("POST", "/v1/deployments", {"graph": "e2e-broken"})
+        status, refused = api("POST", "/v1/deployments", {"graph": graph})
         assert status == 409, refused
         assert refused["error"]["code"] == "RT_012"
         assert refused["error"]["details"]["build_status"] == "failed"
-        assert not agent_containers("e2e-broken")
+        assert not agent_containers(agent)
 
         # --- 레퍼런스 planner 는 base 이미지를 선언한다 — 재료를 주면 두 이미지가 된다
         status, stored = api(
@@ -169,10 +173,11 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
         assert not agent_containers("planner")
     finally:
         api("DELETE", "/v1/agents/planner/materials")
-        api("DELETE", "/v1/graphs/e2e-broken")
-        api("DELETE", "/v1/agents/e2e-broken")
+        if graph is not None:
+            api("DELETE", f"/v1/graphs/{graph}")
+        api("DELETE", f"/v1/agents/{agent}")
         # 삭제는 매니페스트만 지운다 (#258) — 테스트가 만든 빈 디렉토리는 테스트가 치운다
-        leftover = REPO_ROOT / "agents" / "e2e-broken"
+        leftover = REPO_ROOT / "agents" / agent
         if leftover.is_dir() and not any(leftover.iterdir()):
             leftover.rmdir()
 
@@ -186,14 +191,16 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
     assert json.loads(pushed.stdout)["files"] == ["Dockerfile", "src/agent.py"]
 
     deployment_id = None
+    status, saved = api(
+        "POST",
+        "/v1/graphs",
+        unnamed(single_node_graph("e2e-code", "agents/claude-code@0.2.0")),
+    )
+    assert status == 201, saved
+    graph = saved["name"]
     try:
-        status, saved = api(
-            "PUT", "/v1/graphs/e2e-code", single_node_graph("e2e-code", "agents/claude-code@0.2.0")
-        )
-        assert status == 200, saved
-
         # --- 재료만 있고 굽지 않았다 — 배포가 대신 굽지 않는다
-        status, refused = api("POST", "/v1/deployments", {"graph": "e2e-code"})
+        status, refused = api("POST", "/v1/deployments", {"graph": graph})
         assert status == 409, refused
         assert refused["error"]["code"] == "RT_012"
         assert refused["error"]["details"]["build_status"] is None
@@ -203,7 +210,7 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
         assert json.loads(built.stdout)["image"] == "aaestro/agent-claude-code:0.2.0"
 
         # --- 구운 뒤에는 배포되고, 구운 이미지로 돈다
-        status, deployment = api("POST", "/v1/deployments", {"graph": "e2e-code"})
+        status, deployment = api("POST", "/v1/deployments", {"graph": graph})
         assert status == 201, deployment
         deployment_id = deployment["deployment_id"]
         assert deployment["status"] == "ready", deployment
@@ -235,6 +242,6 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
     finally:
         if deployment_id is not None:
             api("DELETE", f"/v1/deployments/{deployment_id}")
-        api("DELETE", "/v1/graphs/e2e-code")
+        api("DELETE", f"/v1/graphs/{graph}")
         # 구운 이미지를 남기면 다음 실행이 **굽지 않고도** 태그를 찾는다 — 매번 시드에서 굽는다
         docker("rmi", "-f", "aaestro/agent-claude-code:0.2.0", check=False)

@@ -136,6 +136,16 @@ def _serialized[**P, R](
     return locked
 
 
+def _key_taken() -> AaestroError:
+    """발급한 키가 이미 쓰였다 — 다시 부르면 새 키다. 키 값은 싣지 않는다."""
+    return AaestroError(
+        category=ErrorCategory.STORAGE,
+        code=ErrorCode.STOR_003,
+        message="issued declaration key is already taken",
+        retryable=True,
+    )
+
+
 def _lock_failed(err: OSError) -> AaestroError:
     """잠금을 못 얻으면 잠금 없이 쓰지 않고 선언 저장소 오류로 — 종류 이름만 싣는다 (경로 없음)."""
     return AaestroError(
@@ -485,6 +495,7 @@ class Author:
                 path_name=name,
                 declared=topology.metadata.name,
             )
+        self._require_saved("graph", name, self._graph_path(name))
         existing = self._existing(name, self.catalog.graph)
         if existing == topology:
             return self._graph_path(name)  # 멱등 — 같은 것을 다시 쓰지 않는다
@@ -528,6 +539,11 @@ class Author:
                     path_name=name,
                     declared=manifest.name,
                 )
+        # 갱신 전용 — 새 키는 만들기 라우트가 발급한다 (#1133). 쓰기 전에 전부 본다
+        for name in graphs:
+            self._require_saved("graph", name, self._graph_path(name))
+        for name in agents:
+            self._require_saved("agent", name, self._agent_path(name))
 
         targets: dict[Path, BaseModel] = {}
         for name, topology in graphs.items():
@@ -585,7 +601,28 @@ class Author:
         self._refuse_if_in_use("graph", name)
         path.unlink()
 
+    @_serialized
+    def create_graph(self, topology: GraphTopology) -> Path:
+        """Validate and write a graph under a fresh server-issued key (#1133).
+
+        키는 만들기 라우트가 발급해 ``metadata.name`` 에 넣어 온다. 이미 있는 키면 덮지 않는다.
+        """
+        path = self._graph_path(topology.metadata.name)
+        self._refuse_if_saved(path)
+        self._require_ok(self.validate(graphs=[topology]))
+        _round_trips(topology, GraphTopology)
+        return self._write(path, topology, exclusive=True)
+
     # --- 에이전트 -----------------------------------------------------------
+
+    @_serialized
+    def create_agent(self, manifest: AgentManifest) -> Path:
+        """Validate and write an agent manifest under a fresh server-issued key (#1133)."""
+        path = self._agent_path(manifest.name)
+        self._refuse_if_saved(path)
+        self._require_ok(self.validate(agents=[manifest]))
+        _round_trips(manifest, AgentManifest)
+        return self._write(path, manifest, exclusive=True)
 
     @_serialized
     def save_agent(self, name: str, manifest: AgentManifest) -> Path:
@@ -600,6 +637,7 @@ class Author:
                 path_name=name,
                 declared=manifest.name,
             )
+        self._require_saved("agent", name, self._agent_path(name))
         existing = self._existing(name, self.catalog.agent)
         if existing == manifest:
             return self._agent_path(name)
@@ -726,6 +764,17 @@ class Author:
             return None
 
     @staticmethod
+    def _require_saved(kind: str, name: str, path: Path) -> None:
+        # 깨진 파일도 "있는" 키다 — 고치는 길은 PUT 에 남는다
+        if not path.is_file():
+            raise not_found(kind, name)
+
+    @staticmethod
+    def _refuse_if_saved(path: Path) -> None:
+        if path.exists():
+            raise _key_taken()
+
+    @staticmethod
     def _require_bump(kind: str, name: str, existing: str, proposed: str) -> None:
         if _version_tuple(proposed) <= _version_tuple(existing):
             raise _version_conflict(kind, name, existing=existing, proposed=proposed)
@@ -850,7 +899,7 @@ class Author:
         )
 
     @staticmethod
-    def _write(path: Path, model: BaseModel) -> Path:
+    def _write(path: Path, model: BaseModel, *, exclusive: bool = False) -> Path:
         """같은 디렉토리의 임시 파일에 쓰고 ``os.replace`` 로 바꿔 넣는다.
 
         ``write_text`` 는 먼저 비우고 쓴다 — 중간에 죽으면 잘린 파일이 남고 마지막
@@ -859,6 +908,8 @@ class Author:
         ``mkstemp`` 는 0600 으로 만든다 — 그대로 바꿔 넣으면 다른 uid 로 도는 에이전트
         컨테이너가 읽기 전용 마운트로 보던 선언을 더는 읽지 못한다. 교체되는 파일의 권한을
         잇고, 새 파일은 ``DECLARATION_MODE`` 로 둔다. 선언에는 secret 이 없다 (env 로 주입).
+
+        ``exclusive`` 면 ``os.link`` 로 넣는다 — 이미 있으면 덮지 않고 ``STOR_003`` (#1133).
         """
         text = _serialize(model)  # 디렉토리 · 임시 파일을 만들기 전에 상한을 본다
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -871,7 +922,16 @@ class Author:
             os.fchmod(fd, mode)
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
                 handle.write(text)
-            Path(tmp).replace(path)
+            if exclusive:
+                try:
+                    os.link(tmp, path)
+                except FileExistsError as err:
+                    raise _key_taken() from err
+                # 선언은 이미 생겼다 — 남는 점 임시 파일 때문에 요청을 실패시키지 않는다
+                with contextlib.suppress(OSError):
+                    Path(tmp).unlink()
+            else:
+                Path(tmp).replace(path)
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
                 Path(tmp).unlink()
