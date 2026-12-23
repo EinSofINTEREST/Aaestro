@@ -91,7 +91,7 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 ### 로그인 세션 (웹 UI)
 
 `orchestrator.login_users_file` 을 설정하면 (#1101) control plane 은 control token 을 받는 모든 곳에서
-**세션 쿠키** 도 같은 권한으로 받는다. 설정이 없으면 아래 라우트는 없다 — 다른 없는 경로와 같이 답하고,
+`operator` **세션 쿠키** 도 같은 권한으로 받는다 (`user` 세션은 훨씬 좁다 — 아래 가입 계정). 설정이 없으면 아래 라우트는 없다 — 다른 없는 경로와 같이 답하고,
 그 밖에 바뀌는 것은 없다.
 
 | 라우트 | 자격 | 답 |
@@ -136,14 +136,14 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 `orchestrator.account_store` (sqlite 파일, `run_store` 와 같은 파일 경로 규칙) 를 설정하면 거기에 초대
 코드로 만든 계정도 로그인하고 `user` 를 받는다. `user` 세션은 `GET /v1/login` 과 `POST /v1/logout` 말고는
 운영자 라우트 (자격이 필요한 모든 라우트) 에 닿지 않는다 — 그 라우트들은 자격 없는 요청과 똑같이 (`401`)
-답하므로 답이 역할을 드러내지 않는다. 자격 없이 열린 경로 (`GET /v1/health`, UI 경로, 켜진
+답하므로 (토큰 없는 control plane 에서도) 답이 역할을 드러내지 않는다. 자격 없이 열린 경로 (`GET /v1/health`, UI 경로, 켜진
 `POST /v1/signup`) 는 전처럼 누구에게나 열려 있다.
 로그인은 계정 파일을 먼저, 저장소를 다음에 본다.
 
 - `orchestrator.signup_enabled: true` (기본 `false`) 가 `POST /v1/signup` 을 연다. 없으면 그 라우트는
   없다 — 계정 파일 없는 로그인과 같다. 기동은 `login_users_file` · `account_store` 없는 `signup_enabled`,
   `login_users_file` 이나 `control_token` 없는 `account_store` 를 거절한다 (`CFG_001` — 토큰 없는
-  control plane 은 라우트를 검사하지 않는다).
+  control plane 은 자격 없는 요청에도 운영자 라우트를 연다).
 - 초대 코드는 한 번 쓰고, 발급할 때 정한 시각에 만료된다 (기본 7일, 최대 30일). 이름에 묶이지 않는다.
   sha256 만 저장하고 코드는 256비트 난수다. 코드를 발급하는 API · CLI 는 아직 없다 — 저장소 메서드
   `issue_invite` 뿐이다.

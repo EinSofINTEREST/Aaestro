@@ -99,8 +99,9 @@ the same for every audience. Each route then narrows further to its own caller.
 
 ### Login sessions (web UI)
 
-When `orchestrator.login_users_file` is set (#1101), the control plane also accepts a **session
-cookie** wherever it accepts the control token, with the same rights. Without that setting the
+When `orchestrator.login_users_file` is set (#1101), the control plane also accepts an `operator`
+**session cookie** wherever it accepts the control token, with the same rights (`user` sessions get
+far less — see Signed-up accounts below). Without that setting the
 routes below do not exist — they answer like any other unknown path — and nothing else changes.
 
 | Route | Credential | Answer |
@@ -153,13 +154,13 @@ routes below do not exist — they answer like any other unknown path — and no
 same file-path rule as `run_store`), accounts created there with an invite code can log in too and
 get `user`. A `user` session reaches no operator route (every route that needs a credential) other
 than `GET /v1/login` and `POST /v1/logout`: those routes answer it exactly like a request with no
-credential (`401`), so the answer does not reveal the role. Open routes (`GET /v1/health`, the UI
+credential (`401`) — even on a control plane without a token — so the answer does not reveal the role. Open routes (`GET /v1/health`, the UI
 paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login looks at the account file first, then the store.
 
 - `orchestrator.signup_enabled: true` (default `false`) opens `POST /v1/signup`; without it the
   route does not exist, like login without the account file. Starting refuses (`CFG_001`)
   `signup_enabled` without `login_users_file` and `account_store`, and `account_store` without
-  `login_users_file` or without `control_token` (a control plane without a token checks no route).
+  `login_users_file` or without `control_token` (a control plane without a token opens every operator route to callers with no credential).
 - An invite code is used once and expires at the time set when it was issued (default 7 days, at
   most 30). It is not tied to a name. Only its sha256 is stored; the code is 256 random bits. There
   is no API or CLI to issue codes yet — the store method `issue_invite` is the only way.

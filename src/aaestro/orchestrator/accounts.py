@@ -79,8 +79,8 @@ class SqliteAccountStore:
         if not 0 < ttl_s <= MAX_INVITE_TTL_S:
             raise ValueError("invite ttl must be positive and at most 30 days")
         code = secrets.token_urlsafe(INVITE_CODE_BYTES)
-        now = self.clock()
         with self._transaction() as conn:
+            now = self.clock()  # 잠금을 기다린 뒤의 시각 — 만료는 기록 시각부터 센다
             conn.execute(
                 "INSERT INTO invites (code_hash, expires_at, created_at) VALUES (?,?,?)",
                 (_code_hash(code), now + ttl_s, now),
@@ -115,8 +115,9 @@ class SqliteAccountStore:
         코드의 동시 가입은 하나만 이긴다.
         """
         digest = _code_hash(code)
-        now = self.clock()
         with self._transaction() as conn:
+            # 잠금 · BEGIN IMMEDIATE 를 기다리는 동안 만료된 코드가 통과하지 않게 안에서 읽는다
+            now = self.clock()
             invite = conn.execute(
                 "SELECT expires_at FROM invites WHERE code_hash = ? AND used_at IS NULL", (digest,)
             ).fetchone()

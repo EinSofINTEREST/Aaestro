@@ -767,9 +767,10 @@ def _or_session(
 ) -> Callable[[Request], None]:
     """``check`` 를 지나거나, Bearer 없이 유효한 operator 세션 쿠키를 낸 요청을 운영자로 받는다.
 
-    operator 세션은 control plane 토큰과 같은 권한이다 (#1101). user 세션 (#1104) 은 받지 않고
-    ``check`` 로 넘긴다 — 자격 없는 요청과 같은 401 이다. Bearer 를 냈으면 쿠키를 보지 않는다 —
-    틀린 토큰을 쿠키가 덮지 않게.
+    operator 세션은 control plane 토큰과 같은 권한이다 (#1101). user 세션 (#1104) 은 ``check`` 와
+    무관하게 거절한다 — 토큰 없는 구성에서는 ``check`` 가 누구나 통과시키므로 넘기면 운영자 라우트에
+    닿는다. 응답은 자격 없는 요청과 같은 401 이다. Bearer 를 냈으면 쿠키를 보지 않는다 — 틀린 토큰을
+    쿠키가 덮지 않게.
     """
     if logins is None:
         return check
@@ -782,9 +783,20 @@ def _or_session(
             _reject_cross_site(request)
             request.state.submitted_by = "operator"
             return
+        if held is not None:
+            raise _invalid_control_token()
         check(request)
 
     return admit
+
+
+def _invalid_control_token() -> HTTPException:
+    """자격 없는 요청의 401 — 모든 운영자 라우트 검사가 같은 본문 · 헤더를 낸다."""
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="invalid control plane token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _reject_cross_site(request: Request) -> None:
@@ -860,11 +872,7 @@ def _any_audience(
         )
         if is_agent and path in agent_paths:
             return
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="invalid control plane token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise _invalid_control_token()
 
     return check
 
@@ -888,11 +896,7 @@ def _operator_or_channel(token: str | None, channel_token: str | None) -> Callab
             presented.encode(), channel_token.encode()
         )
         if not (is_operator or is_channel):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="invalid control plane token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+            raise _invalid_control_token()
         request.state.submitted_by = "channel" if is_channel else "operator"
 
     return check

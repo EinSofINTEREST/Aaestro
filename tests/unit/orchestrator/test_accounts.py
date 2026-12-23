@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import sqlite3
 import threading
 from typing import TYPE_CHECKING
@@ -16,6 +17,7 @@ from aaestro.orchestrator.accounts import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
     from pathlib import Path
 
 HASH = "scrypt$16384$8$1$c2FsdA==$ZGlnZXN0ZGlnZXN0ZGlnZXN0"
@@ -116,6 +118,42 @@ def test_create_same_code_from_two_connections_creates_only_one(tmp_path, clock)
 
     assert sorted(outcomes) == sorted([SignupOutcome.CREATED, SignupOutcome.INVALID_CODE])
     assert stores[0].count() == 1
+
+
+def slow_lock(store: SqliteAccountStore, clock: Clock, waited_s: float) -> None:
+    """잠금 · BEGIN IMMEDIATE 를 기다리는 동안 ``waited_s`` 가 흐른 것으로 만든다."""
+    transaction = store._transaction
+
+    @contextlib.contextmanager
+    def after_waiting() -> Iterator[sqlite3.Connection]:
+        clock.now += waited_s
+        with transaction() as conn:
+            yield conn
+
+    store._transaction = after_waiting  # type: ignore[method-assign]
+
+
+def test_create_code_expiring_while_waiting_for_the_lock_returns_invalid_code(store, clock):
+    code = store.issue_invite(ttl_s=60)
+    slow_lock(store, clock, 61)
+
+    assert store.create("alice", HASH, code, max_accounts=10) is SignupOutcome.INVALID_CODE
+    # 거절은 아무것도 쓰지 않는다 — 계정도, 코드 소모도
+    assert store.count() == 0
+    with store._reading() as conn:
+        assert conn.execute("SELECT used_at FROM invites").fetchall() == [(None,)]
+
+
+def test_issue_invite_expiry_counts_from_the_recorded_time(store, clock):
+    start = clock.now
+    slow_lock(store, clock, 30)
+
+    store.issue_invite(ttl_s=60)
+
+    with store._reading() as conn:
+        assert conn.execute("SELECT created_at, expires_at FROM invites").fetchall() == [
+            (start + 30, start + 90)
+        ]
 
 
 @pytest.mark.parametrize("ttl_s", [0, -1, MAX_INVITE_TTL_S + 1])

@@ -257,6 +257,25 @@ async def test_a_wrong_bearer_is_not_rescued_by_a_valid_cookie(logins):
     assert response.status_code == 401
 
 
+async def test_login_session_lifetime_counts_from_issue_not_from_the_attempt(
+    logins, clock, monkeypatch
+):
+    verify = login_module._verify
+
+    def slow_verify(parsed, password):  # 해시가 ttl 대부분을 먹는다
+        clock.now += 50
+        return verify(parsed, password)
+
+    monkeypatch.setattr(login_module, "_verify", slow_verify)
+    result = await logins.login(OWNER, PASSWORD)
+    assert result.outcome is LoginOutcome.SUCCEEDED
+
+    clock.now += 59
+    assert logins.session_of(result.session) is not None
+    clock.now += 1
+    assert logins.session_of(result.session) is None
+
+
 async def test_the_sixth_failure_is_throttled_until_the_window_ends(logins, clock):
     async with client(logins) as api:
         for _ in range(MAX_FAILURES):

@@ -298,7 +298,7 @@ class Logins:
             log.warning("login failed", username=shown)
             return LoginResult(LoginOutcome.FAILED)
         self._failures.pop(username, None)
-        session = self._issue(username, role, now)
+        session = self._issue(username, role)
         log.info("login succeeded", username=username, role=str(role))
         return LoginResult(LoginOutcome.SUCCEEDED, session)
 
@@ -335,7 +335,7 @@ class Logins:
             log.warning("signup refused", reason=str(outcome), username=UNKNOWN_USER)
             return SignupResult(outcome)
         self._failures.pop(username, None)
-        session = self._issue(username, Role.USER, now)
+        session = self._issue(username, Role.USER)
         log.info("signup succeeded", username=username)
         return SignupResult(outcome, session)
 
@@ -353,7 +353,9 @@ class Logins:
             return None
         return name, role
 
-    def _issue(self, name: str, role: Role, now: float) -> str:
+    def _issue(self, name: str, role: Role) -> str:
+        # 수명은 발급 시점부터 — 해시 · 저장소 대기가 ttl 을 먹으면 발급 직후 만료된 쿠키가 나간다
+        now = self._clock()
         session = secrets.token_urlsafe(32)
         self._purge(now)
         self._sessions[_digest(session)] = (name, role, now + self.ttl_s)

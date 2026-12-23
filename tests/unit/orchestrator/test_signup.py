@@ -113,6 +113,29 @@ async def test_signup_used_expired_and_unknown_codes_get_the_same_401(logins, ac
     }
 
 
+async def test_signup_session_lifetime_counts_from_issue_not_from_the_attempt(
+    users, accounts, monkeypatch
+):
+    clock = SimpleNamespace(now=1_000.0)
+    logins = Logins(
+        users, ttl_s=60, clock=lambda: clock.now, accounts=accounts, signup_max_accounts=10
+    )
+    real_hash = login_module.hash_password
+
+    def slow_hash(password: str) -> str:  # 해시가 ttl 대부분을 먹는다
+        clock.now += 50
+        return real_hash(password)
+
+    monkeypatch.setattr(login_module, "hash_password", slow_hash)
+    result = await logins.signup(accounts.issue_invite(), "alice", PASSWORD)
+    assert result.session is not None
+
+    clock.now += 59
+    assert logins.session_of(result.session) == ("alice", Role.USER)
+    clock.now += 1
+    assert logins.session_of(result.session) is None
+
+
 async def test_signup_name_in_the_account_file_is_refused(logins, accounts):
     form = {"code": accounts.issue_invite(), "username": OWNER, "password": PASSWORD}
     async with client(plain(logins)) as api:
@@ -249,7 +272,7 @@ def declared_routes(app: FastAPI) -> list[tuple[str, str]]:
     return walk(app.router.routes)
 
 
-def full_app(tmp_path: Path, logins: Logins) -> FastAPI:
+def full_app(tmp_path: Path, logins: Logins, *, token: str | None = TOKEN) -> FastAPI:
     registry = AccessRegistry(
         store=InMemoryAccessStore(),
         catalog=Catalog.under(access_workspace(tmp_path)),
@@ -259,7 +282,7 @@ def full_app(tmp_path: Path, logins: Logins) -> FastAPI:
         InMemoryRunStore(),
         resume=lambda _run: None,
         catalog=registry.catalog,
-        token=TOKEN,
+        token=token,
         author=SimpleNamespace(),  # type: ignore[arg-type]
         builder=SimpleNamespace(),  # type: ignore[arg-type]
         deployments=SimpleNamespace(sidecar_hosts=lambda d, a: {}),  # type: ignore[arg-type]
@@ -281,19 +304,73 @@ def is_open(method: str, path: str) -> bool:
 
 async def test_user_session_every_protected_route_returns_401(tmp_path, logins, accounts):
     app = full_app(tmp_path, logins)
-    routes = [(m, p) for m, p in declared_routes(app) if not is_open(m, p)]
-    assert len(routes) > 50  # 앱이 선택 구성 요소를 다 실었다 — 빈 목록으로 통과하지 않게
-    async with client(app) as api:
-        await signed_up(api, accounts, "alice")
-        answers = {
-            (method, path): (await api.request(method, re.sub(r"\{[^}]+\}", "x", path), json={}))
-            for method, path in routes
-        }
+    answers = await _user_session_answers(app, accounts)
 
     reached = {key: r.status_code for key, r in answers.items() if r.status_code != 401}
     assert reached == {}
     # 자격 없는 요청과 같은 401 이다 — 역할을 드러내지 않는다
-    assert {r.content for r in answers.values()} == {(await _anonymous(app, *routes[0])).content}
+    assert {r.content for r in answers.values()} == {
+        (await _anonymous(app, *next(iter(answers)))).content
+    }
+
+
+async def test_user_session_without_a_control_token_still_returns_401(tmp_path, logins, accounts):
+    """토큰 없는 구성에서도 user 세션은 운영자 라우트에 닿지 않는다 — 설정 검증에 기대지 않는다."""
+    app = full_app(tmp_path, logins, token=None)
+    answers = await _user_session_answers(app, accounts)
+
+    # 401 이 아닌 것은 에이전트 신원을 스스로 보는 access 라우트뿐이다 — 자격 없는 요청과 같은 거절
+    others = {key: r for key, r in answers.items() if r.status_code != 401}
+    assert all(path.startswith("/v1/access/") for _, path in others)
+    for (method, path), response in others.items():
+        anonymous = await _anonymous(app, method, path)
+        assert (response.status_code, response.content) == (403, anonymous.content)
+    # 운영자 라우트의 401 은 토큰이 있을 때 자격 없는 요청이 받는 것과 같다
+    with_token = full_app(tmp_path / "with-token", logins)
+    refused = (await _anonymous(with_token, "GET", "/v1/runs")).content
+    assert answers[("GET", "/v1/runs")].content == refused
+    assert answers[("POST", "/v1/runs/{run_id}/steer")].content == refused
+
+
+async def test_no_control_token_anonymous_and_operator_session_still_reach_routes(tmp_path, logins):
+    """대조군 — 토큰 없는 구성의 자격 없는 요청 · operator 세션 동작은 그대로다."""
+    app = full_app(tmp_path, logins, token=None)
+    probes = [("GET", "/v1/runs"), ("GET", "/v1/catalog"), ("POST", "/v1/runs/x/steer")]
+    async with client(app) as api:
+        anonymous = [(await api.request(m, p, json={})).status_code for m, p in probes]
+        login = await api.post("/v1/login", json={"username": OWNER, "password": OWNER_PASSWORD})
+        assert login.status_code == 204
+        by_session = [(await api.request(m, p, json={})).status_code for m, p in probes]
+
+    assert 401 not in anonymous
+    assert by_session == anonymous
+
+
+async def test_user_session_without_a_control_token_keeps_open_routes(logins, accounts):
+    app = create_app(InMemoryRunStore(), token=None, logins=logins)
+    async with client(app) as api:
+        await signed_up(api, accounts, "alice")
+        status = await api.get("/v1/login")
+        ui = await api.get("/ui")
+        logout = await api.post("/v1/logout")
+
+    assert status.status_code == 200
+    assert status.json()["role"] == "user"
+    assert ui.status_code != 401
+    assert logout.status_code == 204
+
+
+async def _user_session_answers(
+    app: FastAPI, accounts: SqliteAccountStore
+) -> dict[tuple[str, str], httpx.Response]:
+    routes = [(m, p) for m, p in declared_routes(app) if not is_open(m, p)]
+    assert len(routes) > 50  # 앱이 선택 구성 요소를 다 실었다 — 빈 목록으로 통과하지 않게
+    async with client(app) as api:
+        await signed_up(api, accounts, "alice")
+        return {
+            (method, path): (await api.request(method, re.sub(r"\{[^}]+\}", "x", path), json={}))
+            for method, path in routes
+        }
 
 
 async def _anonymous(app: FastAPI, method: str, path: str) -> httpx.Response:
