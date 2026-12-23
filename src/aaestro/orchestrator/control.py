@@ -44,6 +44,7 @@ from aaestro.core.manifest import NAME_PATTERN, AgentManifest, ModelOverride
 from aaestro.core.startup import startup_guard
 from aaestro.core.topology import GraphTopology
 from aaestro.http_auth import (
+    Admission,
     AdmitBeforeRouting,
     OpenRoute,
     admit_first,
@@ -57,7 +58,15 @@ from aaestro.http_errors import (
     unroutable_problem,
 )
 from aaestro.materials import Materials
-from aaestro.orchestrator.accounts import SignupOutcome
+from aaestro.orchestrator.accounts import (
+    ACTIVE,
+    DEFAULT_INVITE_TTL_S,
+    INACTIVE,
+    MAX_INVITE_TTL_S,
+    InviteState,
+    SignupOutcome,
+    SqliteAccountStore,
+)
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
 from aaestro.orchestrator.login import (
@@ -610,6 +619,8 @@ def create_app(
         _mount_direct(api, direct, channel_api)
     if tasks is not None:
         _mount_agent_tasks(api, tasks)
+    if logins is not None and logins.accounts is not None:
+        _mount_account_admin(api, logins, logins.accounts)
     audiences = None
     if access is not None:
         from aaestro.orchestrator.access_api import mount_access
@@ -625,12 +636,11 @@ def create_app(
         token, access, audiences, enforcer_token, channel_token, _patterns(channel_api)
     )
     if before_routing is not None:
-        before_routing = _or_session(before_routing, logins)
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.
         # 여기서는 청중을 가리고 그 청중이 닿는 경로인지만 본다. 라우트별 검사가 다시 좁힌다
         app.add_middleware(
             AdmitBeforeRouting,
-            admit=before_routing,
+            admit=_or_session(before_routing, logins),
             open_routes=_open_routes(logins),
             open_prefixes=OPEN_PREFIXES,
             render_error=_error_response,
@@ -676,6 +686,14 @@ class SignupBody(BaseModel):
     username: str = Field(pattern=f"^{USERNAME_PATTERN.pattern}$")
     password: str = Field(min_length=MIN_SIGNUP_PASSWORD_CHARS, max_length=MAX_PASSWORD_CHARS)
 
+    @field_validator("username")
+    @classmethod
+    def _routable_name(cls, value: str) -> str:
+        # `.` · `..` 는 관리 라우트 경로에서 클라이언트가 접어 다른 경로가 된다
+        if value in (".", ".."):
+            raise ValueError("username is not a single path segment")
+        return value
+
 
 def _login_router(logins: Logins) -> APIRouter:
     """로그인 · 로그아웃 — 자격 없이 닿고, 상태를 바꾸는 둘은 요청 헤더와 본문 상한을 본다."""
@@ -691,7 +709,7 @@ def _login_router(logins: Logins) -> APIRouter:
     async def login_status(request: Request) -> dict[str, Any]:
         # 화면이 로그인 양식을 보일지 가르는 신호 — 로그인을 끄면 이 라우트가 없다. `user` 는 이
         # 요청이 낸 쿠키의 주인뿐이다 (다시 열린 탭이 이름을 보이게)
-        held = logins.session_of(request.cookies.get(SESSION_COOKIE))
+        held = await logins.session_of(request.cookies.get(SESSION_COOKIE))
         if held is None:
             return {"enabled": True, "user": None, "role": None}
         return {"enabled": True, "user": held[0], "role": str(held[1])}
@@ -762,9 +780,7 @@ def _with_session(session: str, ttl_s: int) -> Response:
     return response
 
 
-def _or_session(
-    check: Callable[[Request], None], logins: Logins | None
-) -> Callable[[Request], None]:
+def _or_session(check: Admission, logins: Logins | None) -> Admission:
     """``check`` 를 지나거나, Bearer 없이 유효한 operator 세션 쿠키를 낸 요청을 운영자로 받는다.
 
     operator 세션은 control plane 토큰과 같은 권한이다 (#1101). user 세션 (#1104) 은 ``check`` 와
@@ -775,19 +791,99 @@ def _or_session(
     if logins is None:
         return check
 
-    def admit(request: Request) -> None:
+    async def admit(request: Request) -> None:
         held = None
         if "authorization" not in request.headers:
-            held = logins.session_of(request.cookies.get(SESSION_COOKIE))
+            held = await logins.session_of(request.cookies.get(SESSION_COOKIE))
         if held is not None and held[1] is Role.OPERATOR:
             _reject_cross_site(request)
             request.state.submitted_by = "operator"
             return
         if held is not None:
             raise _invalid_control_token()
-        check(request)
+        outcome = check(request)
+        if inspect.isawaitable(outcome):
+            await outcome
 
     return admit
+
+
+INVITE_ID_PATTERN = re.compile(r"[0-9a-f]{16}")
+
+
+class InviteBody(BaseModel):
+    """`POST /v1/invites` 본문 — 만료까지의 초. 불리언 · 문자열은 받지 않는다."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    ttl_s: int = Field(default=DEFAULT_INVITE_TTL_S, gt=0, le=MAX_INVITE_TTL_S, strict=True)
+
+
+def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccountStore) -> None:
+    """초대 코드 · 가입 계정 관리 (#1105) — 운영자 라우터에만 있다. 코드 원문은 발급 응답에만.
+
+    감사 줄에는 초대 id 와 저장소에 있는 계정 이름만 싣는다 — 코드 · 해시는 싣지 않는다.
+    """
+
+    @api.post("/v1/invites", status_code=status.HTTP_201_CREATED)
+    async def issue_invite(body: Annotated[Any, Body()] = None) -> dict[str, Any]:
+        form = _parsed({} if body is None else body, InviteBody)
+        issued = await asyncio.to_thread(accounts.issue_invite, ttl_s=form.ttl_s)
+        log.info("invite issued", invite_id=issued.id, expires_at=issued.expires_at)
+        return {"id": issued.id, "code": issued.code, "expires_at": issued.expires_at}
+
+    @api.get("/v1/invites")
+    async def list_invites() -> dict[str, Any]:
+        return {"invites": await asyncio.to_thread(accounts.list_invites)}
+
+    @api.post("/v1/invites/{invite_id}/revoke")
+    async def revoke_invite(invite_id: str) -> dict[str, Any]:
+        if not INVITE_ID_PATTERN.fullmatch(invite_id):
+            # 값은 싣지 않는다 — 호출자가 고른 문자열이다
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="invite id is malformed",
+                details={"field": "invite_id", "reason": "malformed"},
+            )
+        before = await asyncio.to_thread(accounts.revoke_invite, invite_id)
+        if before is None:
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown invite"
+            )
+        if before is InviteState.USED:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="invite was already used",
+                details={"field": "invite_id", "reason": "already_used"},
+            )
+        # 만료된 코드는 폐기 표시 없이 만료로 남는다 (멱등 — 이미 쓸 수 없다)
+        now = InviteState.REVOKED if before is InviteState.UNUSED else before
+        log.info("invite revoked", invite_id=invite_id, previous_state=str(before))
+        return {"id": invite_id, "state": str(now)}
+
+    @api.get("/v1/accounts")
+    async def list_accounts() -> dict[str, Any]:
+        return {"accounts": await asyncio.to_thread(accounts.list_accounts)}
+
+    async def set_active(name: str, *, active: bool) -> dict[str, Any]:
+        # 계정 파일의 운영자 이름도 저장소에 없으므로 NF_001 이다
+        if not await logins.set_active(name, active=active):
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown account"
+            )
+        state = ACTIVE if active else INACTIVE
+        log.info("account status changed", username=name, status=state)
+        return {"name": name, "status": state}
+
+    @api.post("/v1/accounts/{name}/deactivate")
+    async def deactivate_account(name: str) -> dict[str, Any]:
+        return await set_active(name, active=False)
+
+    @api.post("/v1/accounts/{name}/activate")
+    async def activate_account(name: str) -> dict[str, Any]:
+        return await set_active(name, active=True)
 
 
 def _invalid_control_token() -> HTTPException:

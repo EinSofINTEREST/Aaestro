@@ -83,6 +83,9 @@ BUILD_POLL_S = 2.0
 
 DEFAULT_BUILD_TIMEOUT_S = 1800.0
 MAX_INVOKE_TIMEOUT_S = 7 * 24 * 3600.0
+DEFAULT_INVITE_DAYS = 7
+MAX_INVITE_DAYS = 30
+"""초대 수명 — 서버 상한 (`orchestrator/accounts.py` MAX_INVITE_TTL_S, 30일) 과 같다."""
 """`agent-invoke --timeout-s` 상한 — 서버 (`TaskConfig`) 에는 상한이 없지만 너무 큰 값은 요청 대기
 상한 계산 (소켓 timeout) 에서 터진다. 일주일을 넘는 동기 호출은 stream 으로 보낸다."""
 
@@ -1309,6 +1312,50 @@ def positive_int(raw: str) -> int:
     return value
 
 
+def invite_days(raw: str) -> int:
+    """Parse ``--days`` — an integer from 1 to 30 (the server's invite lifetime cap)."""
+    value = positive_int(raw)
+    if value > MAX_INVITE_DAYS:
+        raise argparse.ArgumentTypeError(f"value must be at most {MAX_INVITE_DAYS}")
+    return value
+
+
+def _account_admin(args: argparse.Namespace, call: Callable[[Any], dict[str, Any]]) -> int:
+    """초대 · 계정 관리 명령 하나 (#1105) — 결과를 그대로 낸다. 목록에는 코드가 없다."""
+    try:
+        result = call(_control_client(args))
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+    emit(result, as_json=args.json)
+    return EXIT_OK
+
+
+def cmd_invite_create(args: argparse.Namespace) -> int:
+    """Issue an invite code — printed once; the control plane keeps only its hash."""
+    return _account_admin(args, lambda c: c.create_invite(ttl_s=args.days * 86_400))
+
+
+def cmd_invite_list(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.list_invites())
+
+
+def cmd_invite_revoke(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.revoke_invite(args.invite_id))
+
+
+def cmd_account_list(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.list_accounts())
+
+
+def cmd_account_deactivate(args: argparse.Namespace) -> int:
+    """Deactivate a signed-up account — its sessions end and its logins are refused."""
+    return _account_admin(args, lambda c: c.set_account_active(args.name, active=False))
+
+
+def cmd_account_activate(args: argparse.Namespace) -> int:
+    return _account_admin(args, lambda c: c.set_account_active(args.name, active=True))
+
+
 def cmd_agent_invoke(args: argparse.Namespace) -> int:
     """Send a direct task to a deployed agent through the control plane and wait for its result.
 
@@ -1837,6 +1884,44 @@ def build_parser() -> argparse.ArgumentParser:
             dest="control_token",
             help=f"control plane token (defaults to ${CONTROL_TOKEN_ENV})",
         )
+
+    invite_create = subcommands.add_parser(
+        "invite-create", help="issue a one-use signup invite code (printed once)"
+    )
+    invite_create.add_argument(
+        "--days", type=invite_days, default=DEFAULT_INVITE_DAYS, help="lifetime in days (1-30)"
+    )
+    invite_list = subcommands.add_parser("invite-list", help="list invites (codes are not shown)")
+    invite_revoke = subcommands.add_parser("invite-revoke", help="revoke an unused invite")
+    invite_revoke.add_argument("invite_id", help="invite id from invite-list")
+    account_list = subcommands.add_parser("account-list", help="list signed-up accounts")
+    deactivate = subcommands.add_parser(
+        "account-deactivate", help="deactivate a signed-up account and end its sessions"
+    )
+    deactivate.add_argument("name")
+    activate = subcommands.add_parser("account-activate", help="activate a signed-up account")
+    activate.add_argument("name")
+    for command, handler in (
+        (invite_create, cmd_invite_create),
+        (invite_list, cmd_invite_list),
+        (invite_revoke, cmd_invite_revoke),
+        (account_list, cmd_account_list),
+        (deactivate, cmd_account_deactivate),
+        (activate, cmd_account_activate),
+    ):
+        command.add_argument(
+            "--control-url",
+            default=None,
+            dest="control_url",
+            help=f"control plane address (default: {DEFAULT_CONTROL_URL})",
+        )
+        command.add_argument(
+            "--control-token",
+            default=None,
+            dest="control_token",
+            help=f"control plane token (defaults to ${CONTROL_TOKEN_ENV})",
+        )
+        command.set_defaults(handler=handler)
 
     prune = subcommands.add_parser(
         "state-artifacts-prune",

@@ -30,8 +30,13 @@ from enum import StrEnum
 import structlog
 
 from aaestro.config import config_error
-from aaestro.core.errors import ErrorCode
-from aaestro.orchestrator.accounts import SignupOutcome, SqliteAccountStore
+from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.orchestrator.accounts import (
+    ACTIVE,
+    INACTIVE,
+    SignupOutcome,
+    SqliteAccountStore,
+)
 
 SESSION_COOKIE = "aaestro_session"
 LOGIN_PATH = "/v1/login"
@@ -248,8 +253,9 @@ class Logins:
         self._clock = clock
         self._accounts = accounts
         self._signup_max_accounts = signup_max_accounts
-        # 토큰의 sha256 → (사용자, 역할, 만료). 원문 토큰은 쥐지 않는다
-        self._sessions: dict[bytes, tuple[str, Role, float]] = {}
+        # 토큰의 sha256 → (사용자, 역할, 만료, 세션 세대). 원문 토큰은 쥐지 않는다.
+        # 세대는 발급 때 읽은 저장소의 ``session_epoch`` — operator 세션은 0 (보지 않는다)
+        self._sessions: dict[bytes, tuple[str, Role, float, int]] = {}
         # 제출된 이름 그대로 한 장부에 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이
         # 존재를 가르지 않는다. 자리가 없으면 어떤 이름도 밀어내지 않는다 — 실패 횟수가 1이어도
         # 유효한 예산이라, 밀어내면 그 이름을 범람으로 다시 깨끗하게 만들 수 있다 (잠금 우회).
@@ -269,6 +275,7 @@ class Logins:
         """Check one attempt — the account file first, then the account store, off the loop."""
         parsed = self._users.get(username)
         role = Role.OPERATOR
+        epoch = 0
         shown = username if parsed is not None else UNKNOWN_USER
         now = self._clock()
         # 첫 await 전까지가 원자적이다 — 동시 시도가 검사를 함께 지나 상한을 넘지 못하게 예약한다
@@ -285,11 +292,11 @@ class Logins:
         self._hashing += 1
         try:
             if parsed is None and self._accounts is not None:
-                stored = await asyncio.to_thread(self._accounts.password_hash, username)
+                stored = await asyncio.to_thread(self._accounts.credentials, username)
                 # 깨진 저장 해시는 모르는 이름과 같다 — 더미 비용을 치르고 실패한다
-                parsed = _parse_hash(stored) if stored is not None else None
+                parsed = _parse_hash(stored[0]) if stored is not None else None
                 if stored is not None:
-                    role, shown = Role.USER, username
+                    role, shown, epoch = Role.USER, username, stored[1]
             target = parsed if parsed is not None else self._dummy
             matched = await asyncio.to_thread(_verify, target, password)
         finally:
@@ -297,8 +304,17 @@ class Logins:
         if not matched or parsed is None:
             log.warning("login failed", username=shown)
             return LoginResult(LoginOutcome.FAILED)
+        # 검증을 기다리는 사이 비활성화된 계정에는 발급하지 않는다 — 모르는 계정과 같은 실패.
+        # 저장소 오류는 credentials 읽기와 같이 그대로 올라간다
+        if (
+            role is Role.USER
+            and self._accounts is not None
+            and await asyncio.to_thread(self._accounts.session_epoch, username) != epoch
+        ):
+            log.warning("login failed", username=UNKNOWN_USER)
+            return LoginResult(LoginOutcome.FAILED)
         self._failures.pop(username, None)
-        session = self._issue(username, role)
+        session = self._issue(username, role, epoch)
         log.info("login succeeded", username=username, role=str(role))
         return LoginResult(LoginOutcome.SUCCEEDED, session)
 
@@ -335,30 +351,80 @@ class Logins:
             log.warning("signup refused", reason=str(outcome), username=UNKNOWN_USER)
             return SignupResult(outcome)
         self._failures.pop(username, None)
-        session = self._issue(username, Role.USER)
+        session = self._issue(username, Role.USER, 0)  # 새 계정의 첫 세대
         log.info("signup succeeded", username=username)
         return SignupResult(outcome, session)
 
-    def session_of(self, session: str | None) -> tuple[str, Role] | None:
-        """The account and role a session cookie belongs to, or None when absent or expired."""
+    @property
+    def accounts(self) -> SqliteAccountStore | None:
+        """The signed-up account store, or None when this control plane has none (#1105)."""
+        return self._accounts
+
+    async def session_of(self, session: str | None) -> tuple[str, Role] | None:
+        """The account and role a session cookie belongs to, or None when absent or expired.
+
+        user 세션은 조회마다 저장소에서 계정이 활성이고 세션 세대가 발급 때와 같은지 본다 (#1105) —
+        다른 프로세스가 비활성화한 계정의 세션은 그 사이 재활성화됐어도 거절된다 (비활성화가 세대를
+        올린다). 비활성 · 없는 계정 · 세대가 다른 세션은 지운다. 저장소를 읽지
+        못하면 거절하되 (fail closed) 세션은 남긴다 — 일시 장애가 모든 사용자를 로그아웃시키지 않게.
+        operator 세션은 저장소를 읽지 않는다.
+        """
         if not session:
             return None
         key = _digest(session)
         held = self._sessions.get(key)
         if held is None:
             return None
-        name, role, expires = held
+        name, role, expires, epoch = held
         if expires <= self._clock():
             del self._sessions[key]
             return None
+        if role is Role.OPERATOR or self._accounts is None:
+            return name, role
+        try:
+            current = await asyncio.to_thread(self._accounts.session_epoch, name)
+        except AaestroError as err:
+            log.warning("session account check failed", error_code=str(err.code))
+            return None
+        # 조회가 만료 직전에 시작해 만료 뒤에 끝날 수 있다 — 기다린 뒤에 다시 본다
+        if expires <= self._clock():
+            self._sessions.pop(key, None)
+            return None
+        # 저장소를 기다리는 사이 이 프로세스의 비활성화 · 로그아웃이 세션을 지웠을 수 있다
+        if self._sessions.get(key) != held:
+            return None
+        if current != epoch:
+            self._sessions.pop(key, None)
+            return None
         return name, role
 
-    def _issue(self, name: str, role: Role) -> str:
+    async def set_active(self, name: str, *, active: bool) -> bool:
+        """Activate or deactivate a signed-up account; False when it does not exist.
+
+        비활성화는 이 프로세스가 쥔 그 사용자의 세션을 즉시 모두 지운다 — 다시 활성화해도
+        살아나지 않는다. 다른 프로세스의 세션은 ``session_of`` 의 저장소 확인이 거절한다.
+        """
+        if self._accounts is None:
+            raise RuntimeError("no account store")
+        epoch = await asyncio.to_thread(
+            self._accounts.set_status, name, ACTIVE if active else INACTIVE
+        )
+        if epoch is not None and not active:
+            # 기다리는 사이 재활성화 + 새 로그인이 있었을 수 있다 — 올린 세대보다 앞선 것만
+            for key in [
+                k
+                for k, (n, r, _, e) in self._sessions.items()
+                if n == name and r is Role.USER and e < epoch
+            ]:
+                del self._sessions[key]
+        return epoch is not None
+
+    def _issue(self, name: str, role: Role, epoch: int) -> str:
         # 수명은 발급 시점부터 — 해시 · 저장소 대기가 ttl 을 먹으면 발급 직후 만료된 쿠키가 나간다
         now = self._clock()
         session = secrets.token_urlsafe(32)
         self._purge(now)
-        self._sessions[_digest(session)] = (name, role, now + self.ttl_s)
+        self._sessions[_digest(session)] = (name, role, now + self.ttl_s, epoch)
         return session
 
     def logout(self, session: str | None) -> None:
@@ -397,7 +463,7 @@ class Logins:
 
     def _purge(self, now: float) -> None:
         # 버려진 세션이 쌓이지 않게 — 로그인할 때만 돈다 (계정 수만큼의 사람이 만드는 양)
-        for key in [k for k, (_, _, expires) in self._sessions.items() if expires <= now]:
+        for key in [k for k, (_, _, expires, _) in self._sessions.items() if expires <= now]:
             del self._sessions[key]
 
 

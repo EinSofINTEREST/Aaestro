@@ -162,21 +162,61 @@ paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login 
   `signup_enabled` without `login_users_file` and `account_store`, and `account_store` without
   `login_users_file` or without `control_token` (a control plane without a token opens every operator route to callers with no credential).
 - An invite code is used once and expires at the time set when it was issued (default 7 days, at
-  most 30). It is not tied to a name. Only its sha256 is stored; the code is 256 random bits. There
-  is no API or CLI to issue codes yet — the store method `issue_invite` is the only way.
-- Answers: an unknown, used or expired code is one `401` `{"detail": "invalid invite code"}`; a
+  most 30). It is not tied to a name. Only its sha256 is stored; the code is 256 random bits.
+  Operators issue and revoke codes through the admin routes below (#1105).
+- Answers: an unknown, used, expired or revoked code is one `401` `{"detail": "invalid invite code"}`; a
   name already taken — in the store or in the account file — is `409` `{"detail": "username is
   taken"}`, checked only after the code is valid, so a caller without a code cannot learn operator
   names; more than `orchestrator.signup_max_accounts` (default 100) accounts is `403`
   `{"detail": "signup limit reached"}`. A refused signup does not spend the code; of two signups
   with the same code only one succeeds.
-- The name follows the account-file rule (`[a-z0-9_.-]{1,64}`), the password is 12 to 1024
+- The name follows the account-file rule (`[a-z0-9_.-]{1,64}`) except that `.` and `..` are refused
+  (they become a path segment of the account routes), the password is 12 to 1024
   characters, the code at most 128; anything else is `VAL_002`. Signup shares login's guards: the
   request header, the per-name failure count (a signup counts as a failure until it succeeds) and
   the cap of four concurrent hashes, with the same two `429` answers. The password is hashed before
   the code is checked, so the time taken does not tell a valid code from an invalid one.
 - Logs are `signup succeeded` (`username`) and `signup refused` (`reason`, `username` is
   `unknown`); never the password, the code or the cookie.
+
+**Invite and account admin (#1105).** These routes are operator routes (the control plane token or an
+`operator` session). A `user` session and a request with no credential get the same `401`. They exist
+only when `orchestrator.account_store` is set; without it they answer the codeless `404` like any
+other absent route.
+
+| Route | Body → answer |
+|---|---|
+| `POST /v1/invites` | `{ttl_s?}` → `201` `{id, code, expires_at}`. `ttl_s` is an integer, default 7 days, at most 30 days; anything else is `VAL_002`. |
+| `GET /v1/invites` | → `{invites: [{id, created_at, expires_at, state, used_by, used_at}]}`. `state` is `unused`, `used`, `expired` or `revoked`; the code and its hash are never listed. |
+| `POST /v1/invites/{id}/revoke` | → `200` `{id, state}`. |
+| `GET /v1/accounts` | → `{accounts: [{name, status, created_at}]}`. |
+| `POST /v1/accounts/{name}/deactivate` · `/activate` | → `200` `{name, status}`. |
+
+- The code appears only in the `POST /v1/invites` answer; the server keeps its hash. The `id` (16 hex)
+  is what the other routes use to point at an invite.
+- Revoking marks the row instead of deleting it. An already used invite is `VAL_002`
+  (`reason: already_used`); one already revoked or expired answers `200` (an expired one stays
+  `expired`); an unknown id is `NF_001`; an id that is not 16 hex characters is `VAL_002`. A revoked
+  code signs up exactly like an unknown one (`401`).
+- Deactivating ends that user's sessions at once, on this control plane process and on any other
+  one: a `user` session checks the account's status in the store on every request. Activating again
+  does not revive old sessions — the user logs in anew. Login for a deactivated account is refused
+  like an unknown account. If the store cannot be read, `user` sessions are refused (fail closed);
+  `operator` sessions and the token are not affected.
+- A deactivated account still counts toward `signup_max_accounts` and keeps its name. Both
+  transitions answer `200` even when the status does not change; a name not in the store — an
+  operator in the account file included — is `NF_001`.
+- Deactivating does not drain runs or tear down deployments; what the user submitted stays
+  (cleanup is #1115).
+- Logs: `invite issued` and `invite revoked` carry the invite `id`, `account status changed` carries
+  `username` and `status`; never a code or its hash.
+- CLI: `aaestro invite-create [--days N]` (default 7, 1 to 30), `invite-list`, `invite-revoke ID`,
+  `account-list`, `account-deactivate NAME`, `account-activate NAME`; all take `--control-url` and
+  `--control-token`. `invite-create` prints the code once — there is no way to see it again, so hand
+  it over right away.
+- Upgrading: an account store file made under #1104 lacks the invite `id` and revocation columns and
+  the account session generation column, so the admin routes, signup and user login fail on it. There is no migration at this
+  stage; start with a new file.
 
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
 `{"detail": "Not Found"}` with **no** code — unchanged, and on purpose: a codeless `404` means
