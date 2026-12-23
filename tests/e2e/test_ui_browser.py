@@ -216,7 +216,7 @@ def _compose_graph(page) -> None:
     page.click("[data-add=node]")
     row = page.locator("#graph-nodes tbody tr").first
     row.locator("[name=node_id]").fill("planner")
-    row.locator("[name=node_agent]").select_option(label="planner@0.4.0")
+    row.locator("[name=node_agent]").select_option(label=f"{PLANNER}@0.4.0")
 
     # 편집기가 템플릿의 필수 변수를 채워 준다 (#260) — 사람이 외우지 않는다
     page.wait_for_function(
