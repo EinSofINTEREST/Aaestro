@@ -357,6 +357,12 @@ class OrchestratorConfig(BaseModel):
     그래프의 모든 에이전트가 쥐어 경계가 되지 못한다."""
     access_stewards: tuple[str, ...] = ()
     """권한 에이전트로 지정된 에이전트 이름 — 운영자 설정이다. 에이전트가 스스로 지정할 수 없다."""
+    login_users_file: str | None = Field(default=None, min_length=1)
+    """웹 UI 로그인 계정 파일의 절대 경로 (#1101) — 한 줄에 `사용자이름:scrypt$…`
+    (`aaestro login-hash`). 없으면 로그인을 열지 않는다 (`/v1/login` 은 없는 라우트).
+    파일 규칙 위반은 기동 `CFG_001`."""
+    login_session_ttl_s: int = Field(default=12 * 3600, gt=0)
+    """로그인 세션 쿠키의 수명 (초) — 세션은 control plane 토큰과 같은 권한이다."""
     state_artifact_root: str | None = Field(default=None, min_length=1)
     """그래프 state 압축 (`summarize`) 이 접은 원문을 두는 디렉토리 (#371). 오케스트레이터
     전용 저장소다 — 에이전트의 artifact 스코프 (local/group/global) 와 별개이고 에이전트는
@@ -469,6 +475,13 @@ class OrchestratorConfig(BaseModel):
                 "orchestrator.deployment_store must be a file path — "
                 "an in-memory database is private to each connection"
             )
+        return self
+
+    @model_validator(mode="after")
+    def _login_users_file_is_absolute(self) -> OrchestratorConfig:
+        # 상대 경로는 작업 디렉토리에 따라 다른 파일을 읽는다 — 계정 파일은 그러면 안 된다
+        if self.login_users_file is not None and not Path(self.login_users_file).is_absolute():
+            raise ValueError("orchestrator.login_users_file must be an absolute path")
         return self
 
     @model_validator(mode="after")

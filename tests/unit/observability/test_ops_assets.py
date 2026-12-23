@@ -314,6 +314,7 @@ def test_runbooks_reference_real_cli_commands():
         "aaestro decision calibrate",
         "aaestro agent-push",
         "aaestro agent-build",
+        "aaestro login-hash",
     }
     text = "\n".join(
         p.read_text(encoding="utf-8")

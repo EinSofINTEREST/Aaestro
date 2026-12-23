@@ -34,6 +34,8 @@ services:
       AAESTRO_MEMORY_URL: http://memory-service:8090
       AAESTRO_RUNTIME__NETWORK: ${AAESTRO_SITE_NAME:-aaestro-site}-agents
       AAESTRO_RUNTIME__EGRESS_PROXY__CONTAINER: ${AAESTRO_SITE_NAME:-aaestro-site}-egress
+      # 웹 UI 로그인 계정 (#1101) — 아래 마운트의 대상. 만드는 법은 docs/en/runbooks/site.md
+      AAESTRO_ORCHESTRATOR__LOGIN_USERS_FILE: /run/aaestro/login-users
     # control token · enforcer token · checkpoint DSN
     env_file:
       - ${AAESTRO_SITE_SECRETS:?set AAESTRO_SITE_SECRETS in site.env}/control-plane.env
@@ -47,6 +49,13 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - ${AAESTRO_SITE_REPO}:${AAESTRO_SITE_REPO}
       - ${AAESTRO_SITE_SECRETS}/agents:/run/aaestro/agent-secrets:ro
+      # 긴 문법 — 짧은 문법은 없는 파일 자리에 디렉토리를 만들어 띄운다. 파일이 없으면 기동이 실패한다
+      - type: bind
+        source: ${AAESTRO_SITE_SECRETS}/login-users
+        target: /run/aaestro/login-users
+        read_only: true
+        bind:
+          create_host_path: false
       - control-data:/var/lib/aaestro
     tmpfs:
       # 커스텀 이미지 굽기가 빌드 컨텍스트를 여기 조립한다

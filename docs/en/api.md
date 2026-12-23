@@ -97,6 +97,56 @@ above whatever the path or method: a route that exists, one that does not, a wro
 trailing slash all answer alike, so the route table cannot be enumerated. The refusal text is
 the same for every audience. Each route then narrows further to its own caller.
 
+### Login sessions (web UI)
+
+When `orchestrator.login_users_file` is set (#1101), the control plane also accepts a **session
+cookie** wherever it accepts the control token, with the same rights. Without that setting the
+routes below do not exist — they answer like any other unknown path — and nothing else changes.
+
+| Route | Credential | Answer |
+|---|---|---|
+| `GET /v1/login` | none | `{"enabled": true, "user": <name or null>}` — `user` is the owner of the cookie this request carried |
+| `POST /v1/login` | none (header `X-Aaestro-Request: 1`) | body `{"username", "password"}`; `204` with `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
+| `POST /v1/logout` | none (header `X-Aaestro-Request: 1`) | `204`; forgets the session and expires the cookie |
+
+- A wrong password and an unknown name get the same `401` `{"detail": "invalid username or password"}`,
+  and both pay for one scrypt hash.
+- Failures are counted per submitted name, known or not, so the answers never tell an account
+  from a non-account. After five failures for a name within 15 minutes, that name gets `429` with
+  `Retry-After: 900` until the 15 minutes are over. An attempt is counted as a failure before its
+  hash starts, so concurrent attempts cannot get past the limit. At most 4096 names are tracked,
+  known and unknown in one ledger; when it is full, names whose window has passed are cleared first,
+  and no name already in the ledger is dropped otherwise — not even one with fewer than five
+  failures — so flooding other names can neither unlock a locked name nor reset an account's partial
+  failure count, account or not. At most four hashes run at once; an attempt
+  beyond that gets `429` at once instead of waiting — with detail `login busy, retry shortly` and
+  `Retry-After: 1`, unlike the per-name lock (detail `too many failed logins`, `Retry-After: 900`).
+  A ledger that stays full after clearing expired names also answers a new name — known or
+  unknown — with this busy `429`, and does not record it. The busy answer does not depend on the
+  name, so it tells nothing about accounts. Limit left: 4096 different names failing once each
+  (4096 hashes) fill the ledger and keep new names busy for up to 15 minutes; names already in the
+  ledger, locked accounts included, are not affected.
+- The password is at most 1024 characters and the name at most 256 (`VAL_002` beyond);
+  `aaestro login-hash` refuses the same over-long password.
+- The account file is test-run at start: a hash whose scrypt parameters this host cannot run
+  (OpenSSL refuses them) stops the start with `CFG_001` naming the line only.
+- The body is capped like every other route (1 MiB). Over-long fields are `VAL_002`.
+- A request that sends `Authorization` is judged by its token alone; the cookie is not consulted.
+- A cookie-authenticated request that changes state (not `GET`, `HEAD`, `OPTIONS`) — with or
+  without a body — must send the header `X-Aaestro-Request: 1`, and so must `POST /v1/login` and
+  `POST /v1/logout`. Without it the answer is `400` `VAL_002` with details
+  `{"field": "x-aaestro-request", "reason": "missing"}`. This is the cross-site request guard: CORS
+  is not enabled, so another origin — including a sibling subdomain that `SameSite=Strict` does
+  not stop — cannot send the header. The web UI sends it on every call.
+- The account file holds one `name:scrypt$n$r$p$salt$hash` line per account (`aaestro login-hash
+  <name>` prints one). It must be a regular file that group and others cannot write, owned by
+  root or the control plane's user. A malformed line, a repeated name, an empty file or a wrong
+  mode stops the start with `CFG_001`; the error names the line number only.
+- Sessions and failure counts live in process memory: a restart logs everybody out, and two
+  control plane processes do not share them. Logs (`login succeeded` · `login failed` ·
+  `login throttled`) carry `username` only for names in the account file, otherwise `unknown`;
+  never a password, token or cookie. Agent, Memory Service and egress proxy APIs do not accept the cookie.
+
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
 `{"detail": "Not Found"}` with **no** code — unchanged, and on purpose: a codeless `404` means
 "this surface is absent" (the UI and the CLI read it that way), while `NF_001` means "that run or
