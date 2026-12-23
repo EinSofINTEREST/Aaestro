@@ -921,11 +921,11 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
 
 ```
 agents/                     # 선언만 — 빌드 입력은 두지 않는다
-├── planner/
+├── 01mahhb0e8wr7ksc8j61hcqqw0/   # display_name: planner (디렉토리 이름 = 선언 키)
 │   └── manifest.yaml
-├── researcher/
+├── 01mahhb0eaer0t736vv14ktctf/   # display_name: researcher
 │   └── manifest.yaml       # spec.entrypoint: agent:ResearchAgent
-└── writer/
+└── 01mahhb0ec1fe7jhz6v2hb62sg/   # display_name: writer
     └── manifest.yaml
 
 Material store (agent, version) → files      # 커스텀 에이전트의 빌드 재료

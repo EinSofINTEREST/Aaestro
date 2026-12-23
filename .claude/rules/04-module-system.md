@@ -576,11 +576,12 @@ executor` 를 남긴다. claude-code 에이전트 쪽 표준 경로 배치 · �
 ### Graph Topology Specification
 
 ```yaml
-# graphs/research-pipeline.yaml
+# graphs/01mahhb0eqs7775ke3eyh7cr37.yaml
 apiVersion: aaestro/v1
 kind: Graph
 metadata:
-  name: research-pipeline
+  name: 01mahhb0eqs7775ke3eyh7cr37
+  display_name: research-pipeline
   version: 1.0.0
   description: 질의 → 계획 → 리서치 → 작성 파이프라인
   display_name: 리서치 파이프라인   # 표시 이름 (선택) — 고유하지 않다, 규칙은 02 Manifest Rules 2
@@ -595,19 +596,19 @@ spec:
 
   nodes:
     - id: planner
-      agent: agents/planner@0.1.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.1.0
       input_map:                  # state → TaskRequest.input 매핑
         query: state.query
       output_map:                 # TaskResult.output → state 병합 매핑
         plan: output.plan
 
     - id: researcher
-      agent: agents/researcher@0.1.0
+      agent: agents/01mahhb0eaer0t736vv14ktctf@0.1.0
       input_map: {plan: state.plan}
       output_map: {findings: output.findings}
 
     - id: writer
-      agent: agents/writer@0.1.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.1.0
       input_map: {findings: state.findings}
       output_map: {report: output.report}
 
@@ -627,11 +628,12 @@ spec:
 ### Service Mode Example — 무한 반복 과업
 
 ```yaml
-# graphs/feed-monitor.yaml
+# graphs/01mahhb0ehs2zmpt23xmn5c2r1.yaml
 apiVersion: aaestro/v1
 kind: Graph
 metadata:
-  name: feed-monitor
+  name: 01mahhb0ehs2zmpt23xmn5c2r1
+  display_name: feed-monitor
   version: 1.0.0
   description: 피드 상시 감시 → 신규 항목 분류/알림
 
@@ -672,7 +674,7 @@ spec:
 여기서 나온다 ([01-architecture.md](01-architecture.md) Decision Models 쓰임 3·4).
 
 ```yaml
-# graphs/draft-review.yaml (발췌) — 초안 → 1차 판정 → (통과) END / (아니면) LLM 리뷰 → 재작성
+# graphs/01mahhb0ef2m7fx1gfzbye4drh.yaml (발췌) — 초안 → 1차 판정 → (통과) END / (아니면) LLM 리뷰 → 재작성
 spec:
   state:
     fields:
@@ -684,19 +686,19 @@ spec:
 
   nodes:
     - id: writer
-      agent: agents/writer@0.4.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
       input_map: {query: state.query, notes: state.notes}
       output_map: {draft: output.draft}
 
     - id: screen                      # 결정 노드 — LLM 루프 없이 결정 한 번
-      agent: agents/planner@0.4.0     # 결정을 내리는 에이전트: provider·decisionset 은 그 manifest
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0     # 결정을 내리는 에이전트: provider·decisionset 은 그 manifest
       decision:
         question: review.draft_meets_goal          # alias.question — planner 의 spec.decision.sets
         state: {query: state.query, draft: state.draft}   # 질문의 state 조각 ← graph state
       output_map: {screen: decision.band}          # decision.value | band | probability | distribution
 
     - id: reviewer                    # LLM 리뷰어 — notes 는 생성이라 결정 모델이 못 한다
-      agent: agents/planner@0.4.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0
       input_map: {query: state.query, draft: state.draft}
       output_map: {approved: output.approved, notes: output.notes}
 
@@ -738,7 +740,7 @@ spec:
 ```yaml
 nodes:
   - id: publisher
-    agent: agents/writer@0.4.0
+    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
     approval: before
     approval_timeout_s: 3600    # 선택 — Gate.deadline 이 되고, 지나면 만료된다 (6)
 ```
@@ -838,7 +840,7 @@ spec:
         strategy: summarize
         over_tokens: 4000        # 필드의 추정 토큰이 이 값을 넘으면
         keep_last: 3             # 최근 3건은 원문으로 두고 나머지를 요약 1건으로 접는다
-        compactor: agents/writer@0.4.0   # 요약을 쓰는 에이전트 — 이 그래프의 노드 에이전트여야 한다
+        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0   # 요약을 쓰는 에이전트 — 이 그래프의 노드 에이전트여야 한다
         template: summarize_state        # 그 에이전트 promptset 의 템플릿 이름
 ```
 

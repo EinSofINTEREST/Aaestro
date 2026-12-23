@@ -136,7 +136,10 @@ compose 명령은 [site.md](site.md) 2절의 `site()` 함수로 돌린다. `SITE
    설정 파일의 `access_stewards: [permission-agent]` 도 권한 에이전트의 새 키로 바꾼다. 확인:
    `SELECT count(*) FROM rules WHERE agent = '<옛 이름>'` 가 0.
 
-7. **재료와 빌드.** 재료 · 빌드 기록은 옛 이름이 키라 이름이 바뀌지 않는다 — 새 키로 새 디렉토리를 올리고 다시
+7. **control plane · Memory Service 기동.** `site start control-plane memory-service`. 다음 단계는 2단계에서 세운
+   control API 를 부른다. 확인: `curl -s http://127.0.0.1:8700/v1/health` 가 답하고 5단계의 기억 검색이 옛 항목을 찾는다.
+
+8. **재료와 빌드.** 재료 · 빌드 기록은 옛 이름이 키라 이름이 바뀌지 않는다 — 새 키로 새 디렉토리를 올리고 다시
    굽는다 (옛 이미지 태그는 재사용하지 않는다):
 
    ```bash
@@ -147,17 +150,17 @@ compose 명령은 [site.md](site.md) 2절의 `site()` 함수로 돌린다. `SITE
 
    확인: 빌드 기록이 `built` 이고 `docker image ls aaestro/agent-01mahhb0e23cht4wvny9h03mfe` 에 태그가 있다.
 
-8. **환경 변수 · 채널.** export 해 둔 `AAESTRO_AGENT_TOKEN_<NAME>` 을 키를 대문자로 한 이름으로 바꾼다
+9. **환경 변수 · 채널.** export 해 둔 `AAESTRO_AGENT_TOKEN_<NAME>` 을 키를 대문자로 한 이름으로 바꾼다
    (planner 는 `AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0`). 모든 `channels/*.yaml` 의 대상 그래프를 새
    그래프 키로 고친다. 확인: `uv run aaestro validate` 가 0 으로 끝난다.
 
-9. **새 키로 기동 · 배포.** `site start control-plane memory-service` 뒤 그래프를 키로 배포한다
+10. **새 키로 배포.** 그래프를 키로 배포한다
    (`POST /v1/deployments`). 옛 그래프 이름으로 시작한 run 은 이력으로
    run 저장소에 남는다 — 옛 그래프 키가 카탈로그에 없으므로 재개할 수 없다 (예상이고 확인하지 않았다). 새
    run 은 새 키로 제출한다. 확인: 모든 배포가 `ready` 가 되고, 에이전트를 키로 direct invoke 하면 답하며, 5단계의
    기억 검색이 옛 항목을 찾는다.
 
-10. **정리 — 충분히 확인한 뒤.** destructive 라 운영자가 정한다: 옛 볼륨 (`docker volume rm
+11. **정리 — 충분히 확인한 뒤.** destructive 라 운영자가 정한다: 옛 볼륨 (`docker volume rm
     aaestro-<옛 이름>.<name>`), 옛 이미지 (`docker image rm aaestro/agent-<옛 이름>:<version>`), 옛 재료 ·
     빌드 행, 옛 `agents/<옛 이름>` secret 디렉토리 (3단계가 옮겼다), 5단계의 데이터베이스 복사본. 옛 `rules`
     행은 6단계 뒤 남지 않는다.

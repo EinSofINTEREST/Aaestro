@@ -1427,7 +1427,7 @@ run 이 아니라 **에이전트** 로 실행 중인 태스크를 지목하는 �
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"text": "2024 수치를 쓴다.", "by": "alice", "task": "<ref>"}' \
-  "http://127.0.0.1:8700/v1/agents/researcher/steer?deployment=<id>"
+  "http://127.0.0.1:8700/v1/agents/01mahhb0eaer0t736vv14ktctf/steer?deployment=<id>"
 ```
 
 본문 `{"text", "by"?, "task"?}` — `text` · `by` 는 run steer 와 같은 상한이고, `task` 는 에이전트가
@@ -1538,7 +1538,7 @@ control plane 자신의 본문 상한 1 MiB 보다 클 수 있다. 선언한 `Co
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"input": {"query": "What changed in 2024?"}, "config": {"max_turns": 5}}' \
-  http://127.0.0.1:8700/v1/agents/researcher/invoke
+  http://127.0.0.1:8700/v1/agents/01mahhb0eaer0t736vv14ktctf/invoke
 ```
 
 | 필드 | |

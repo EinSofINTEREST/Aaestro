@@ -698,7 +698,7 @@ spec:
         strategy: summarize
         over_tokens: 4000
         keep_last: 3
-        compactor: agents/writer@0.4.0
+        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
         template: summarize_state
 ```
 
@@ -881,7 +881,7 @@ mission graphs and agent nodes can.
 ```yaml
 nodes:
   - id: publisher
-    agent: agents/writer@0.4.0
+    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
     approval: before
     approval_timeout_s: 3600    # optional — the gate expires this long after it is reached
 ```
@@ -1113,10 +1113,10 @@ also needs `fallbacks` adjusted — a fallback equal to the primary is refused. 
 `model`.
 
 ```yaml
-# graphs/research-pipeline.yaml (excerpt)
+# graphs/01mahhb0eqs7775ke3eyh7cr37.yaml (excerpt)
 nodes:
   - id: researcher
-    agent: agents/researcher@0.1.0
+    agent: agents/01mahhb0eaer0t736vv14ktctf@0.1.0
     model:
       name: claude-opus-5
       fallbacks: []                # no fallback on this node

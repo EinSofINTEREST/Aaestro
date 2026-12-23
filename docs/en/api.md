@@ -1596,7 +1596,7 @@ not run the agent is `404` (`NF_001`). The per-task and per-record fields are th
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"text": "Use the 2024 figures.", "by": "alice", "task": "<ref>"}' \
-  "http://127.0.0.1:8700/v1/agents/researcher/steer?deployment=<id>"
+  "http://127.0.0.1:8700/v1/agents/01mahhb0eaer0t736vv14ktctf/steer?deployment=<id>"
 ```
 
 Body `{"text", "by"?, "task"?}` — `text` and `by` follow the run steer limits; `task` is the `ref`
@@ -1716,7 +1716,7 @@ its body is read gets `400` (`VAL_002`).
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"input": {"query": "What changed in 2024?"}, "config": {"max_turns": 5}}' \
-  http://127.0.0.1:8700/v1/agents/researcher/invoke
+  http://127.0.0.1:8700/v1/agents/01mahhb0eaer0t736vv14ktctf/invoke
 ```
 
 | Field | |

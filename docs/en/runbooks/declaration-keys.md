@@ -146,7 +146,11 @@ Run the compose commands through the `site()` function from [site.md](site.md) s
    Also change `access_stewards: [permission-agent]` in the settings file to the new key of the
    permission agent. Check: `SELECT count(*) FROM rules WHERE agent = '<old>'` is 0.
 
-7. **Materials and build.** Materials and build records are keyed by the old name and are not
+7. **Start the control plane and Memory Service.** `site start control-plane memory-service`. The
+   next step calls the control API, which was stopped in step 2. Check: `curl -s http://127.0.0.1:8700/v1/health`
+   answers and the memory search from step 5 finds the old entries.
+
+8. **Materials and build.** Materials and build records are keyed by the old name and are not
    renamed; push the new directory under the new key and build again (the old image tag is not
    reused):
 
@@ -159,19 +163,19 @@ Run the compose commands through the `site()` function from [site.md](site.md) s
    Check: the build record says `built` and `docker image ls aaestro/agent-01mahhb0e23cht4wvny9h03mfe`
    shows the tag.
 
-8. **Environment and channels.** Rename every exported `AAESTRO_AGENT_TOKEN_<NAME>` to the
+9. **Environment and channels.** Rename every exported `AAESTRO_AGENT_TOKEN_<NAME>` to the
    upper-cased key (`AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0` for the planner). In every
    `channels/*.yaml` change the bound graph to the new graph key. Check:
    `uv run aaestro validate` exits 0.
 
-9. **Start and deploy under the new keys.** `site start control-plane memory-service`, then deploy
+10. **Deploy under the new keys.** Deploy
    each graph by its key (`POST /v1/deployments`). Runs
    started under an old graph name stay in the run store as history; they cannot be resumed
    because the old graph key is no longer in the catalog (expected, not exercised). Submit new
    runs by the new key. Check: every deployment reaches `ready`, a direct invoke of an agent by its
    key answers, and the memory search from step 5 finds old entries.
 
-10. **Clean up — after you are satisfied.** Destructive, so the operator decides: delete the old
+11. **Clean up — after you are satisfied.** Destructive, so the operator decides: delete the old
     volumes (`docker volume rm aaestro-<old>.<name>`), old images (`docker image rm
     aaestro/agent-<old>:<version>`), the old `rules` rows (none are left after step 6), the old
     materials and build rows, the old `agents/<old>` secret directories (step 3 moved them), and
