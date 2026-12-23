@@ -1317,3 +1317,22 @@ def test_group_manifest_display_name_rejected_as_unknown_key():
     with pytest.raises(ValidationError) as caught:
         GroupManifest.model_validate(doc)
     assert [p["field"] for p in field_problems(caught.value)] == ["metadata.display_name"]
+
+
+@pytest.mark.parametrize("char", ["(", ")", "[", "]", "<", ">", "\n", "\r"])
+def test_check_display_name_refuses_notation_and_line_characters(char):
+    """#1134 — 표시 이름은 모델이 읽는 안내 줄에 ``표시 (키)`` 로 들어간다.
+
+    괄호 · 대괄호 · 꺾쇠 · 개행을 받으면 다른 키나 프레임워크 표기를 흉내 낼 수 있다.
+    """
+    from aaestro.core.manifest import check_display_name
+
+    for value in (char, f"a{char}b", f"Lead{char}"):
+        with pytest.raises(ValueError):
+            check_display_name(value)
+
+
+def test_env_allowlist_refuses_the_peer_names_wiring_key():
+    """#1134 — ``AAESTRO_A2A_PEER_NAMES`` 는 runtime 이 넣는다. allowlist 로 들일 수 없다."""
+    with pytest.raises(ValidationError, match="env_allowlist"):
+        make_manifest(spec=_spec_with(runtime={"env_allowlist": ["AAESTRO_A2A_PEER_NAMES"]}))

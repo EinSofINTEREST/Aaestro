@@ -41,6 +41,8 @@ class AgentCard(BaseModel):
 
     name: str
     version: str
+    # 사람이 읽는 이름 (#1134) — 없으면 필드 자체가 직렬화에 나타나지 않는다 (카드가 바이트 동일)
+    display_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     description: str = ""
     capabilities: dict[str, bool] = Field(default_factory=dict)
     skills: tuple[SkillCard, ...] = ()
@@ -76,6 +78,7 @@ def build_card(
     return AgentCard(
         name=manifest.name,
         version=manifest.metadata.version,
+        display_name=manifest.metadata.display_name,
         description=manifest.metadata.description or "",
         capabilities={
             "streaming": manifest.spec.a2a.capabilities.streaming,

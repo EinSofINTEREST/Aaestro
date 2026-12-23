@@ -66,6 +66,7 @@ from aaestro.runtime.secret_source import EnvSecretSource, SecretSource
 from aaestro.runtime.sidecars import ROLE_LABEL, SIDECAR_ROLE, McpSidecars, sidecars_of
 from aaestro.runtime.spec import (
     A2A_EDGES_ENV,
+    A2A_PEER_NAMES_ENV,
     A2A_PEERS_ENV,
     A2A_PORT_LABEL,
     A2A_SECRET_ENV,
@@ -2586,6 +2587,7 @@ class DeploymentManager:
             if c.caller in agent_of_node and c.callee in agent_of_node
         ]
         assigned = dict(ports)
+        display_names = {m.name: m.metadata.display_name for m in manifests}
         provisions: dict[str, Provision] = {}
         for manifest in manifests:
             # base 이미지 기본값(/app/manifest.yaml)이 아니라 디렉토리 마운트 안을 읽게 한다
@@ -2662,6 +2664,10 @@ class DeploymentManager:
             ]
             if peers:
                 env[A2A_PEERS_ENV] = ",".join(peers)
+            # 모델이 읽는 ask_peer 설명용 — 권한 에이전트는 이 배포의 매니페스트가 없어 키만 보인다
+            peer_names = {c: n for c in callees if (n := display_names.get(c))}
+            if peer_names:
+                env[A2A_PEER_NAMES_ENV] = json.dumps(peer_names, sort_keys=True)
             provisions[manifest.name] = Provision(
                 env=env,
                 mounts=self._mounts(manifest.name, deployment_id),

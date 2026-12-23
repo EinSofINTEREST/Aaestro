@@ -675,6 +675,8 @@ def test_ask_peer_description_lists_the_reachable_peers():
         tools = {"ask_peer": ASK_PEER_SPEC}
 
     class Peers:
+        display_names: dict[str, str] = {}
+
         def peers(self):
             return ("planner", "writer")
 

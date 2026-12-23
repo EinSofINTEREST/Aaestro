@@ -387,6 +387,7 @@ async def _standard_executor(
         render=binding.render,
         tool_schemas=binding.tool_schemas,
         system=binding.system,
+        display_name=manifest.metadata.display_name,
         services=ExecutorServices(
             telemetry=_telemetry_for(manifest, metrics),
             artifacts=_artifact_store(manifest),
@@ -711,7 +712,7 @@ def _executable_schemas(result: Any, tools: AgentToolRegistry) -> list[SkillSpec
             if tools.peers is None:
                 continue
             # 부를 수 있는 peer 를 설명에 싣는다 — 없는 peer 를 지어내면 A2A_004 로 한 턴이 낭비된다
-            spec = peer_spec(tools.peers.peers())
+            spec = peer_spec(tools.peers.peers(), tools.peers.display_names)
         if is_mcp_tool(name) and tools.mcp is None:
             # 세션이 없으면 부를 수 없다 — 실행할 수 없는 tool 을 광고하면
             # 모델이 고를 때마다 거부되어 루프에 빠진다
