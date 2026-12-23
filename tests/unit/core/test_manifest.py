@@ -1252,8 +1252,12 @@ DISPLAY_NAME_REJECTED = [
     " lead",
     "trail ",
     "[aaestro]",
+    "a[b",  # 여는 · 닫는 기호를 하나씩 — 다른 글자가 대신 거절하지 않게
+    "a]b",
     "(x)",
+    "a)b",
     "<x>",
+    "a>b",
     "a;b",
     "a:b",
     "a\nb",
