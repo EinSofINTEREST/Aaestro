@@ -483,11 +483,12 @@ class Author:
         return found, problems
 
     @_serialized
-    def save_graph(self, name: str, topology: GraphTopology) -> Path:
+    def save_graph(self, name: str, topology: GraphTopology, *, revive: bool = False) -> Path:
         """Validate and write one graph.
 
         검증을 통과한 그래프만 씁니다. 경로의 이름과 선언의 이름이 같아야 합니다 —
-        카탈로그에서 **위치가 정체성**이기 때문입니다.
+        카탈로그에서 **위치가 정체성**이기 때문입니다. ``revive`` 는 지운 키를 다시 써도 된다는
+        허가입니다 — 판정 (소유자) 은 라우트가 하고, 그 사이 파일이 생겼으면 일반 갱신입니다.
         """
         if topology.metadata.name != name:
             raise _rejected(
@@ -495,7 +496,8 @@ class Author:
                 path_name=name,
                 declared=topology.metadata.name,
             )
-        self._require_saved("graph", name, self._graph_path(name))
+        if not revive:
+            self._require_saved("graph", name, self._graph_path(name))
         existing = self._existing(name, self.catalog.graph)
         if existing == topology:
             return self._graph_path(name)  # 멱등 — 같은 것을 다시 쓰지 않는다
@@ -539,7 +541,7 @@ class Author:
                     path_name=name,
                     declared=manifest.name,
                 )
-        # 갱신 전용 — 새 키는 만들기 라우트가 발급한다 (#1133). 쓰기 전에 전부 본다
+        # 갱신 전용 — 새 키는 만들기 라우트가 발급하고 (#1133) 지운 키도 되살리지 않는다 (#1107)
         for name in graphs:
             self._require_saved("graph", name, self._graph_path(name))
         for name in agents:
@@ -625,11 +627,12 @@ class Author:
         return self._write(path, manifest, exclusive=True)
 
     @_serialized
-    def save_agent(self, name: str, manifest: AgentManifest) -> Path:
+    def save_agent(self, name: str, manifest: AgentManifest, *, revive: bool = False) -> Path:
         """Validate and write one agent manifest.
 
         에이전트 자체의 계약(모듈 ref / 그룹 / env_allowlist / quota)과, 이 에이전트를
         참조하는 **모든 저장된 그래프**가 여전히 통과하는지를 함께 봅니다.
+        ``revive`` 는 ``save_graph`` 와 같습니다.
         """
         if manifest.name != name:
             raise _rejected(
@@ -637,7 +640,8 @@ class Author:
                 path_name=name,
                 declared=manifest.name,
             )
-        self._require_saved("agent", name, self._agent_path(name))
+        if not revive:
+            self._require_saved("agent", name, self._agent_path(name))
         existing = self._existing(name, self.catalog.agent)
         if existing == manifest:
             return self._agent_path(name)

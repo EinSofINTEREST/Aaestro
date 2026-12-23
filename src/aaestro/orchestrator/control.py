@@ -83,6 +83,7 @@ from aaestro.orchestrator.login import (
     Logins,
     Role,
 )
+from aaestro.orchestrator.owners import OPERATOR
 from aaestro.orchestrator.runstore import (
     RESUMING_VERDICTS,
     UNFINISHED_STATUSES,
@@ -95,6 +96,7 @@ from aaestro.ui import UI_ROOT
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from pathlib import Path
 
     from langgraph.types import StateSnapshot
     from starlette.types import Receive, Scope, Send
@@ -646,7 +648,7 @@ def create_app(
     if catalog is not None:
         _mount_catalog(api, catalog)
     if author is not None:
-        _mount_authoring(api, author)
+        _mount_authoring(api, author, None if logins is None else logins.accounts)
     if builder is not None:
         _mount_images(api, builder)
     if deployments is not None:
@@ -683,7 +685,7 @@ def create_app(
         # 여기서는 청중을 가리고 그 청중이 닿는 경로인지만 본다. 라우트별 검사가 다시 좁힌다
         app.add_middleware(
             AdmitBeforeRouting,
-            admit=_or_session(before_routing, logins),
+            admit=_or_session(before_routing, logins, sets_principal=False),
             open_routes=_open_routes(logins),
             open_prefixes=OPEN_PREFIXES,
             render_error=_error_response,
@@ -826,30 +828,37 @@ def _with_session(session: str, ttl_s: int) -> Response:
     return response
 
 
-def _or_session(check: Admission, logins: Logins | None) -> Admission:
+def _or_session(
+    check: Admission, logins: Logins | None, *, sets_principal: bool = True
+) -> Admission:
     """``check`` 를 지나거나, Bearer 없이 유효한 operator 세션 쿠키를 낸 요청을 운영자로 받는다.
 
     operator 세션은 control plane 토큰과 같은 권한이다 (#1101). user 세션 (#1104) 은 ``check`` 와
     무관하게 거절한다 — 토큰 없는 구성에서는 ``check`` 가 누구나 통과시키므로 넘기면 운영자 라우트에
     닿는다. 응답은 자격 없는 요청과 같은 401 이다. Bearer 를 냈으면 쿠키를 보지 않는다 — 틀린 토큰을
-    쿠키가 덮지 않게.
+    쿠키가 덮지 않게. 받아들인 요청에는 주체 ``request.state.principal`` 을 남긴다 (#1107) —
+    지금은 운영자 하나뿐이라 ``logins`` 가 없어도 감싼다. 라우팅 전 검사 (``sets_principal=False``)
+    는 enforcer · 에이전트 신원도 통과시키므로 주체를 남기지 않는다 — 라우트별 검사가 남긴다.
     """
-    if logins is None:
-        return check
 
     async def admit(request: Request) -> None:
         held = None
-        if "authorization" not in request.headers:
+        if logins is not None and "authorization" not in request.headers:
             held = await logins.session_of(request.cookies.get(SESSION_COOKIE))
         if held is not None and held[1] is Role.OPERATOR:
             _reject_cross_site(request)
             request.state.submitted_by = "operator"
+            if sets_principal:
+                request.state.principal = OPERATOR
             return
         if held is not None:
             raise _invalid_control_token()
         outcome = check(request)
         if inspect.isawaitable(outcome):
             await outcome
+        # 통과한 자격 (운영자 · 채널 토큰, 토큰 없는 구성) 은 모두 운영자 주체다 — user 세션은 #1108
+        if sets_principal:
+            request.state.principal = OPERATOR
 
     return admit
 
@@ -1264,7 +1273,44 @@ def _with_issued_key(body: Any) -> Any:
     return {**body, "metadata": {**body["metadata"], "name": new_ulid()}}
 
 
-def _mount_authoring(api: APIRouter, author: Author) -> None:
+async def _record_owner(
+    owners: SqliteAccountStore | None, kind: str, key: str, request: Request
+) -> None:
+    """선언을 쓰기 전에 주인을 남긴다 (#1107) — 계정 저장소가 없는 구성은 기록하지 않는다.
+
+    검증 실패로 선언이 쓰이지 않아도 남는 행은 무해하다 — 키가 새로 발급한 ULID 라
+    다시 쓰이지 않는다.
+    """
+    if owners is not None:
+        await asyncio.to_thread(owners.record_owner, kind, key, request.state.principal)
+
+
+async def _saved_or_revived(
+    owners: SqliteAccountStore | None,
+    kind: str,
+    key: str,
+    request: Request,
+    save: Callable[[bool], Path],
+) -> Path:
+    """선언을 갱신하고, 지운 키면 그 키의 주인일 때만 되살린다 (#1107).
+
+    먼저 갱신으로 써 보고 ``NF_001`` (파일 없음) 일 때만 소유자 행을 본다 — 있는 키의 갱신은
+    계정 저장소를 읽지 않는다. 행이 없거나 (옛 선언 · 계정 저장소 없이 만든 선언 · 발급된 적
+    없는 키) 다른 주인이거나 계정 저장소가 없으면 같은 ``NF_001`` 이다. 되살리기는 Author 잠금
+    안에서 다시 쓰므로 그 사이 파일이 생겼으면 일반 갱신이 된다. 일괄 PUT 은 되살리지 않는다.
+    """
+    try:
+        return await asyncio.to_thread(save, False)
+    except AaestroError as err:
+        if err.code != ErrorCode.NF_001 or owners is None:
+            raise
+        recorded = await asyncio.to_thread(owners.recorded_owner, kind, key)
+        if recorded is None or recorded != request.state.principal:
+            raise
+    return await asyncio.to_thread(save, True)
+
+
+def _mount_authoring(api: APIRouter, author: Author, owners: SqliteAccountStore | None) -> None:
     """검증 후 저장 — 검증 없이 쓰는 경로는 없다 (01 Contract Validation)."""
 
     @api.post("/v1/validate")
@@ -1283,7 +1329,8 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
     @api.put("/v1/declarations")
     async def put_declarations(body: Annotated[Any, Body()]) -> dict[str, Any]:
         """그래프와 에이전트를 **함께** 검증하고 함께 쓴다 — 에이전트 버전을 올리면서
-        그것을 참조하는 그래프를 같이 올릴 때 따로는 어느 순서로도 통과하지 못한다."""
+        그것을 참조하는 그래프를 같이 올릴 때 따로는 어느 순서로도 통과하지 못한다.
+        있는 키의 갱신 전용이다 — 지운 키는 되살리지 않는다 (#1107)."""
         draft = _parsed(body, Declarations)
         written = await asyncio.to_thread(
             author.save_all,
@@ -1293,21 +1340,32 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
         return {"written": [str(p) for p in written]}
 
     @api.post("/v1/graphs", status_code=status.HTTP_201_CREATED)
-    async def create_graph(body: Annotated[Any, Body()]) -> dict[str, Any]:
+    async def create_graph(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """새 그래프 — 키는 서버가 발급한다 (#1133). PUT 은 있는 키의 갱신뿐이다."""
         topology = _parsed(_with_issued_key(body), GraphTopology)
+        await _record_owner(owners, "graph", topology.metadata.name, request)
         path = await asyncio.to_thread(author.create_graph, topology)
         return {"name": topology.metadata.name, "path": str(path)}
 
     @api.post("/v1/agents", status_code=status.HTTP_201_CREATED)
-    async def create_agent(body: Annotated[Any, Body()]) -> dict[str, Any]:
+    async def create_agent(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         manifest = _parsed(_with_issued_key(body), AgentManifest)
+        await _record_owner(owners, "agent", manifest.name, request)
         path = await asyncio.to_thread(author.create_agent, manifest)
         return {"name": manifest.name, "path": str(path)}
 
     @api.put("/v1/graphs/{name}")
-    async def put_graph(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        path = await asyncio.to_thread(author.save_graph, name, _parsed(body, GraphTopology))
+    async def put_graph(
+        request: Request, name: str, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        topology = _parsed(body, GraphTopology)
+        path = await _saved_or_revived(
+            owners,
+            "graph",
+            name,
+            request,
+            lambda revive: author.save_graph(name, topology, revive=revive),
+        )
         return {"name": name, "path": str(path)}
 
     @api.delete("/v1/graphs/{name}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1315,8 +1373,17 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
         await asyncio.to_thread(author.delete_graph, name)
 
     @api.put("/v1/agents/{name}")
-    async def put_agent(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        path = await asyncio.to_thread(author.save_agent, name, _parsed(body, AgentManifest))
+    async def put_agent(
+        request: Request, name: str, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        manifest = _parsed(body, AgentManifest)
+        path = await _saved_or_revived(
+            owners,
+            "agent",
+            name,
+            request,
+            lambda revive: author.save_agent(name, manifest, revive=revive),
+        )
         return {"name": name, "path": str(path)}
 
     @api.get("/v1/agents/{name}/materials")

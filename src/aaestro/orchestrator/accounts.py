@@ -25,6 +25,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.sqlite import sqlite_transient
+from aaestro.orchestrator.owners import OPERATOR
 
 DEFAULT_INVITE_TTL_S = 7 * 24 * 3600
 MAX_INVITE_TTL_S = 30 * 24 * 3600
@@ -52,7 +53,16 @@ CREATE TABLE IF NOT EXISTS invites (
     used_by TEXT,
     created_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS owners (
+    kind TEXT NOT NULL,
+    key TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (kind, key)
+);
 """
+OWNER_KINDS = frozenset({"agent", "graph"})
+"""소유자를 기록하는 선언 종류 (#1107) — run · 배포는 그래프의 주인을 따른다."""
 
 log = structlog.get_logger(__name__)
 
@@ -241,6 +251,38 @@ class SqliteAccountStore:
             )
         return SignupOutcome.CREATED
 
+    def record_owner(self, kind: str, key: str, owner: str) -> None:
+        """Record who created a declaration key; the first record wins (#1107).
+
+        같은 키의 두 번째 기록은 주인을 바꾸지 않는다. 선언을 지워도 행은 남는다.
+        """
+        _check_owner_kind(kind)
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO owners (kind, key, owner, created_at) VALUES (?,?,?,?)",
+                (kind, key, owner, self.clock()),
+            )
+
+    def owner(self, kind: str, key: str) -> str:
+        """The owner of a declaration key — the operator when nothing was recorded.
+
+        행이 없는 키 (기록 전에 만든 선언 · 계정 저장소 없이 만든 선언) 는 운영자 것이다.
+        """
+        recorded = self.recorded_owner(kind, key)
+        return OPERATOR if recorded is None else recorded
+
+    def recorded_owner(self, kind: str, key: str) -> str | None:
+        """The recorded owner of a declaration key, or None when there is no row (#1107).
+
+        지운 키의 되살리기는 행이 있을 때만 열리므로 "행 없음" 을 운영자와 가른다.
+        """
+        _check_owner_kind(kind)
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT owner FROM owners WHERE kind = ? AND key = ?", (kind, key)
+            ).fetchone()
+        return None if row is None else str(row[0])
+
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
             conn: sqlite3.Connection | None = None
@@ -308,6 +350,11 @@ class SqliteAccountStore:
             retryable=sqlite_transient(err),
             details={"path": str(self.path)},
         )
+
+
+def _check_owner_kind(kind: str) -> None:
+    if kind not in OWNER_KINDS:
+        raise ValueError("unknown owner kind")
 
 
 def _state(

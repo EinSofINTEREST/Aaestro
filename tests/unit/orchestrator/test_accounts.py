@@ -15,6 +15,7 @@ from aaestro.orchestrator.accounts import (
     SignupOutcome,
     SqliteAccountStore,
 )
+from aaestro.orchestrator.owners import OPERATOR
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
@@ -180,3 +181,41 @@ def test_store_errors_are_stor_003_without_values(tmp_path):
     assert caught.value.code == ErrorCode.STOR_003
     assert caught.value.details == {"path": str(tmp_path / "dir.db")}
     assert isinstance(caught.value.__cause__, sqlite3.Error)
+
+
+def test_record_owner_keeps_the_first_owner(store):
+    store.record_owner("agent", "01k", "alice")
+    store.record_owner("agent", "01k", "bob")
+
+    assert store.owner("agent", "01k") == "alice"
+
+
+def test_record_owner_kinds_are_separate_keys(store):
+    store.record_owner("agent", "01k", "alice")
+
+    assert store.owner("graph", "01k") == OPERATOR
+
+
+def test_owner_of_an_unrecorded_key_is_the_operator(store):
+    assert store.owner("graph", "01never") == OPERATOR
+
+
+@pytest.mark.parametrize("kind", ["run", "deployment", ""])
+def test_owner_unknown_kind_raises_value_error(store, kind):
+    with pytest.raises(ValueError, match="unknown owner kind"):
+        store.record_owner(kind, "01k", "alice")
+    with pytest.raises(ValueError, match="unknown owner kind"):
+        store.owner(kind, "01k")
+
+
+def test_owner_store_errors_are_stor_003(tmp_path):
+    (tmp_path / "dir.db").mkdir()
+    store = SqliteAccountStore(tmp_path / "dir.db")
+
+    for call in (
+        lambda: store.record_owner("agent", "01k", "alice"),
+        lambda: store.owner("agent", "01k"),
+    ):
+        with pytest.raises(AaestroError) as caught:
+            call()
+        assert caught.value.code == ErrorCode.STOR_003

@@ -683,3 +683,38 @@ async def test_the_operator_view_shows_declarations_ceilings_and_recent_denials(
         "evil.example.com",
         "default",
     )
+
+
+# --- 요청 주체 (#1107) ----------------------------------------------------------
+
+
+async def test_enforcer_and_agent_requests_leave_no_principal(registry):
+    """라우팅 전 검사는 enforcer · 에이전트 신원도 들이므로 주체 (운영자) 를 남기지 않는다."""
+    app = create_app(
+        InMemoryRunStore(),
+        catalog=registry.catalog,
+        token=CONTROL,
+        access=registry,
+        enforcer_token=ENFORCER,
+    )
+    states: list[dict] = []
+
+    async def capture(scope, receive, send):
+        # scope 의 state 가 라우트 처리까지 남으므로 요청이 끝난 뒤 본다
+        state: dict = {}
+        states.append(state)
+        await app({**scope, "state": state}, receive, send)
+
+    worker = registry.issue_identity(WORKER, "dep-1")
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=capture), base_url="http://cp"
+    ) as api:
+        enforcer = await api.post(
+            "/v1/access/identities", json={"credential": worker}, headers=bearer(ENFORCER)
+        )
+        agent_call = await api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
+
+    assert enforcer.status_code == 200
+    assert agent_call.status_code == 201
+    assert ["principal" in s for s in states] == [False, False]
