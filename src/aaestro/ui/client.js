@@ -232,6 +232,7 @@ export function patchAgent(original, form) {
   put(metadata, "version", form.version);
   put(metadata, "description", form.description);
   put(metadata, "group", form.group);
+  put(metadata, "display_name", form.displayName);
 
   spec.model = { ...spec.model };
   put(spec.model, "provider", form.provider);
@@ -290,7 +291,7 @@ export function hiddenDeclarations(original, form) {
   if (!original || original.metadata?.name !== form.name) return null;
   const doc = structuredClone(original);
   delete doc.apiVersion; delete doc.kind;
-  for (const key of ["name", "version", "description", "group"]) delete doc.metadata?.[key];
+  for (const key of ["name", "version", "description", "group", "display_name"]) delete doc.metadata?.[key];
   const { spec = {} } = doc;
   delete spec.model?.provider; delete spec.model?.name;
   delete spec.promptset?.ref;
@@ -368,6 +369,7 @@ export function patchGraph(original, form, mapOriginal = original) {
   put(metadata, "name", form.name);
   put(metadata, "version", form.version);
   put(metadata, "description", form.description);
+  put(metadata, "display_name", form.displayName);
 
   spec.mode = form.mode;
   put(spec, "goal", form.goal);
@@ -517,6 +519,21 @@ export function unbuiltAgents(images) {
 
 export function moduleRef(type, name, version) {
   return `${type}/${name}@${version}`;
+}
+
+// 목록의 키 → 화면에 보일 이름. 표시 이름이 없으면 키, 같은 이름이 겹치면 키 앞부분을 붙여 가른다.
+// 키는 ULID 라 앞부분이 시각이다 — 겹친 무리 안에서 서로 달라지는 가장 짧은 길이 (최소 8자) 를 쓴다.
+export function shownNames(items) {
+  const base = (i) => i.display_name || i.name;
+  const groups = new Map();
+  for (const i of items) groups.set(base(i), [...(groups.get(base(i)) || []), i.name]);
+  const shown = new Map();
+  for (const [label, keys] of groups) {
+    let n = 8;
+    if (keys.length > 1) while (n < Math.max(...keys.map((k) => k.length)) && new Set(keys.map((k) => k.slice(0, n))).size < keys.length) n += 1;
+    for (const k of keys) shown.set(k, keys.length > 1 ? `${label} · ${k.slice(0, n)}` : label);
+  }
+  return shown;
 }
 
 export function bumpPatch(version) {

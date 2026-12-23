@@ -62,7 +62,8 @@
       <form id="graph-form">
         <fieldset>
           <legend>메타</legend>
-          <label>키 <input name="name" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="비워 두면 새 선언 — 저장하면 서버가 키를 발급" /></label>
+          <label>키 <input name="name" readonly pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="저장하면 서버가 키를 발급" /></label>
+          <label>표시 이름 <input name="display_name" maxlength="64" /></label>
           <label>버전 <input name="version" required /></label>
           <label>설명 <textarea name="description" rows="3"></textarea></label>
           <label>모드
@@ -93,7 +94,9 @@
           <table id="graph-connections"><thead><tr><th>caller</th><th>callee</th><th></th></tr></thead><tbody></tbody></table>
         </fieldset>
         <div class="actions">
+          <select id="graph-load-select" aria-label="불러올 그래프"></select>
           <button type="button" id="graph-load">카탈로그에서 불러오기</button>
+          <button type="button" id="graph-new">새로 만들기</button>
           <button type="button" id="graph-validate">검증</button>
           <button type="submit">저장</button>
           <button type="button" id="graph-delete" class="danger">삭제</button>
@@ -106,7 +109,8 @@
       <form id="agent-form">
         <fieldset>
           <legend>메타</legend>
-          <label>키 <input name="name" pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="비워 두면 새 선언 — 저장하면 서버가 키를 발급" /></label>
+          <label>키 <input name="name" readonly pattern="[a-z0-9]+(-[a-z0-9]+)*" placeholder="저장하면 서버가 키를 발급" /></label>
+          <label>표시 이름 <input name="display_name" maxlength="64" /></label>
           <label>버전 <input name="version" required /></label>
           <label>설명 <textarea name="description" rows="3"></textarea></label>
           <label>그룹 <select name="group"><option value="">(없음)</option></select></label>
@@ -130,7 +134,9 @@
           <label><input name="a2a" type="checkbox" /> A2A 노출</label>
         </fieldset>
         <div class="actions">
+          <select id="agent-load-select" aria-label="불러올 에이전트"></select>
           <button type="button" id="agent-load">카탈로그에서 불러오기</button>
+          <button type="button" id="agent-new">새로 만들기</button>
           <button type="button" id="agent-validate">검증</button>
           <button type="submit">저장</button>
           <button type="button" id="agent-delete" class="danger">삭제</button>

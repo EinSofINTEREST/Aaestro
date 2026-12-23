@@ -167,6 +167,15 @@ def static(src, ctype):
     return lambda route: route.fulfill(body=src, content_type=ctype)
 
 
+def set_key(page, form, value):
+    """키 칸은 readonly 라 칠 수 없다 — 저장이 다른 키를 만나는 경로를 값 주입으로 시험한다."""
+    page.evaluate(
+        "([form, v]) => { const i = document.querySelector(form + ' [name=name]');"
+        " i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); }",
+        [form, value],
+    )
+
+
 class Ui:
     def __init__(self, browser, problems=()):  # noqa: F811
         self.fake = Fake()
@@ -204,8 +213,14 @@ class Ui:
         self.context.close()
 
     def load(self, name):
-        self.answer = name
         self.page.evaluate("() => { document.querySelector('#status').textContent = ''; }")
+        # 목록에 없는 (원본 그대로 서빙하는) 선언은 옵션으로 얹어 고른다
+        self.page.evaluate(
+            "(n) => { const s = document.querySelector('#graph-load-select');"
+            " if (![...s.options].some((o) => o.value === n)) s.add(new Option(n, n)); }",
+            name,
+        )
+        self.page.select_option("#graph-load-select", name)
         self.page.click("#graph-load")
         self.page.wait_for_function("() => document.querySelector('#status').textContent !== ''")
         return self.page.text_content("#status")
@@ -351,7 +366,7 @@ def test_saving_a_loaded_graph_keeps_what_the_form_does_not_show(ui):
 
 def test_a_new_name_does_not_copy_the_hidden_declarations(ui):
     ui.load("rich")
-    ui.page.fill("#graph-form [name=name]", "copy")
+    set_key(ui.page, "#graph-form", "copy")
     ui.set_agent("sub", PLANNER)
 
     text = ui.save()
@@ -368,7 +383,7 @@ def test_a_new_name_does_not_copy_the_hidden_declarations(ui):
 
 def test_validating_with_an_empty_name_sends_a_named_draft(ui):
     ui.load("rich")
-    ui.page.fill("#graph-form [name=name]", "")
+    set_key(ui.page, "#graph-form", "")
     ui.set_agent("sub", PLANNER)
     ui.page.click("#graph-validate")
     ui.page.wait_for_selector("#graph-findings li")
@@ -379,7 +394,7 @@ def test_validating_with_an_empty_name_sends_a_named_draft(ui):
 
 def test_a_double_submit_on_a_new_declaration_posts_once(ui):
     ui.load("rich")
-    ui.page.fill("#graph-form [name=name]", "")
+    set_key(ui.page, "#graph-form", "")
     ui.set_agent("sub", PLANNER)
     ui.page.evaluate(
         "() => { const f = document.querySelector('#graph-form');"
@@ -395,7 +410,7 @@ def test_a_double_submit_on_a_new_declaration_posts_once(ui):
 
 def test_an_empty_name_creates_with_a_server_issued_key_and_the_next_save_updates(ui):
     ui.load("rich")
-    ui.page.fill("#graph-form [name=name]", "")
+    set_key(ui.page, "#graph-form", "")
     ui.set_agent("sub", PLANNER)
 
     text = ui.save()
@@ -411,7 +426,7 @@ def test_an_empty_name_creates_with_a_server_issued_key_and_the_next_save_update
 
 def test_an_existing_name_is_patched_over_its_own_server_declaration(ui):
     ui.load("rich")
-    ui.page.fill("#graph-form [name=name]", "other")
+    set_key(ui.page, "#graph-form", "other")
     ui.set_agent("sub", PLANNER)
 
     ui.save()
@@ -419,6 +434,17 @@ def test_an_existing_name_is_patched_over_its_own_server_declaration(ui):
     body = last_put(ui)[1]
     # 불러온 rich 의 writer(retry 2)가 아니라 서버의 other 의 writer(retry 9)가 원본이다
     assert node_of(body, "writer")["retry"] == 9
+
+
+def test_new_button_empties_the_form_including_the_key(ui):
+    ui.load("rich")
+    assert ui.nodes()
+
+    ui.page.click("#graph-new")
+
+    assert ui.page.input_value("#graph-form [name=name]") == ""
+    assert ui.nodes() == []
+    assert ui.page.locator("#graph-edges tbody tr").count() == 1  # 처음처럼 START 행만
 
 
 def test_an_agent_outside_the_catalog_stays_selected_and_saved(ui):
@@ -449,7 +475,7 @@ def test_deleting_the_loaded_graph_drops_the_remembered_declaration(ui):
 
 def test_a_failed_lookup_other_than_not_found_stops_the_save(ui):
     ui.fake.fail_get = 1
-    ui.page.fill("#graph-form [name=name]", "flaky")
+    set_key(ui.page, "#graph-form", "flaky")
     ui.page.fill("#graph-form [name=version]", "0.1.0")
     ui.page.fill("#graph-form [name=goal]", "g")
     ui.add_node("only", WRITER)
@@ -635,7 +661,7 @@ def test_maps_follow_the_loaded_fields_under_another_name_without_copying_hidden
     other["state"].pop("checkpointer")
     other["service"]["idle"]["multiplier"] = 4
     ui.load("literals")
-    ui.page.fill("#graph-form [name=name]", name)
+    set_key(ui.page, "#graph-form", name)
     ui.set_agent("sub", PLANNER)
 
     assert ui.save().startswith("저장됨"), ui.findings()

@@ -263,6 +263,15 @@ def static(src, ctype):
     return lambda route: route.fulfill(body=src, content_type=ctype)
 
 
+def set_key(page, form, value):
+    """키 칸은 readonly 라 칠 수 없다 — 저장이 다른 키를 만나는 경로를 값 주입으로 시험한다."""
+    page.evaluate(
+        "([form, v]) => { const i = document.querySelector(form + ' [name=name]');"
+        " i.value = v; i.dispatchEvent(new Event('input', { bubbles: true })); }",
+        [form, value],
+    )
+
+
 class Ui:
     def __init__(self, browser):  # noqa: F811
         self.fake = Fake()
@@ -319,8 +328,14 @@ class Ui:
         )
 
     def load(self, name):
-        self.answer = name
         self.page.evaluate("() => { document.querySelector('#status').textContent = ''; }")
+        # 목록에 없는 (원본 그대로 서빙하는) 선언은 옵션으로 얹어 고른다
+        self.page.evaluate(
+            "(n) => { const s = document.querySelector('#agent-load-select');"
+            " if (![...s.options].some((o) => o.value === n)) s.add(new Option(n, n)); }",
+            name,
+        )
+        self.page.select_option("#agent-load-select", name)
         self.page.click("#agent-load")
         self.page.wait_for_function("() => document.querySelector('#status').textContent !== ''")
         return self.page.text_content("#status")
@@ -478,7 +493,7 @@ def test_loading_b_after_a_leaves_nothing_of_a(ui):
 
 def test_a_new_name_does_not_copy_the_hidden_declaration(ui):
     ui.load("rich")
-    ui.page.fill("#agent-form [name=name]", "brand-new")
+    set_key(ui.page, "#agent-form", "brand-new")
 
     ui.save()
 
@@ -490,7 +505,7 @@ def test_a_new_name_does_not_copy_the_hidden_declaration(ui):
 
 def test_validating_with_an_empty_name_sends_a_named_draft(ui):
     ui.load("rich")
-    ui.page.fill("#agent-form [name=name]", "")
+    set_key(ui.page, "#agent-form", "")
     ui.page.click("#agent-validate")
     ui.page.wait_for_selector("#agent-findings li")
 
@@ -500,7 +515,7 @@ def test_validating_with_an_empty_name_sends_a_named_draft(ui):
 
 def test_a_double_submit_on_a_new_declaration_posts_once(ui):
     ui.load("rich")
-    ui.page.fill("#agent-form [name=name]", "")
+    set_key(ui.page, "#agent-form", "")
     ui.page.evaluate(
         "() => { const f = document.querySelector('#agent-form');"
         " f.requestSubmit(); f.requestSubmit(); }"
@@ -515,7 +530,7 @@ def test_a_double_submit_on_a_new_declaration_posts_once(ui):
 
 def test_an_empty_name_creates_with_a_server_issued_key_and_the_next_save_updates(ui):
     ui.load("rich")
-    ui.page.fill("#agent-form [name=name]", "")
+    set_key(ui.page, "#agent-form", "")
 
     ui.save()
 
@@ -528,12 +543,48 @@ def test_an_empty_name_creates_with_a_server_issued_key_and_the_next_save_update
     assert [n for n, _ in ui.fake.puts] == [key] and len(ui.fake.posts) == 1
 
 
+def test_new_button_clears_the_key_so_the_next_save_creates_with_a_display_name(ui):
+    ui.load("rich")
+    ui.page.click("#agent-new")
+    assert ui.page.input_value("#agent-form [name=name]") == ""
+    ui.page.fill("#agent-form [name=display_name]", "Twin One")
+    ui.page.fill("#agent-form [name=version]", "0.1.0")
+
+    ui.save()
+
+    assert len(ui.fake.posts) == 1, ui.page.inner_text("#agent-findings")
+    assert ui.fake.puts == []
+    assert ui.fake.posts[0]["metadata"]["display_name"] == "Twin One"
+
+
+def test_new_button_also_empties_the_materials_form_and_image_status(ui):
+    ui.load("rich")
+    ui.page.click("#material-add")
+    ui.page.fill("#agent-materials [name=material_path]", "src/agent.py")
+    ui.page.evaluate("() => { document.querySelector('#image-status').textContent = 'built — x'; }")
+
+    ui.page.click("#agent-new")
+
+    assert ui.page.locator("#agent-materials tbody tr").count() == 0
+    assert "built" not in ui.page.inner_text("#image-status")
+    assert not ui.page.is_visible("#image-log")
+
+
+def test_the_display_name_is_a_form_field_not_a_hidden_declaration(ui):
+    ui.fake.agents["min"]["metadata"]["display_name"] = "Min Agent"
+
+    ui.load("min")
+
+    assert ui.page.input_value("#agent-form [name=display_name]") == "Min Agent"
+    assert ui.page.evaluate("() => document.querySelector('#agent-hidden').hidden")
+
+
 def test_deleting_another_name_keeps_the_loaded_declaration(ui):
     original = ui.fake.agents["rich"]
     ui.load("rich")
-    ui.page.fill("#agent-form [name=name]", "plain")
+    set_key(ui.page, "#agent-form", "plain")
     ui.delete()
-    ui.page.fill("#agent-form [name=name]", "rich")
+    set_key(ui.page, "#agent-form", "rich")
 
     ui.save()
 
@@ -553,7 +604,7 @@ def test_deleting_the_loaded_name_drops_it(ui):
 
 def test_saving_an_existing_name_without_loading_patches_the_server_declaration(ui):
     original = ui.fake.agents["rich"]
-    ui.page.fill("#agent-form [name=name]", "rich")
+    set_key(ui.page, "#agent-form", "rich")
     ui.page.fill("#agent-form [name=version]", "0.2.1")
     ui.page.evaluate("() => { document.querySelector('#agent-form').group.value = 'research'; }")
 
@@ -571,7 +622,7 @@ def test_saving_an_existing_name_without_loading_patches_the_server_declaration(
 def test_another_loaded_agent_does_not_become_the_base_of_an_existing_name(ui):
     original = ui.fake.agents["rich"]
     ui.load("plain")
-    ui.page.fill("#agent-form [name=name]", "rich")
+    set_key(ui.page, "#agent-form", "rich")
 
     ui.save()
 
@@ -659,18 +710,18 @@ def test_hidden_declarations_and_model_notices_are_shown_before_saving(ui):
     assert len(notices) == 2 and "model.fallbacks" in notices[1]
 
     # 이름을 다른 기존 에이전트로 바꾸면 저장이 그 선언을 원본으로 쓴다 — 영역도 따른다
-    page.fill("#agent-form [name=name]", "ghost")
+    set_key(page, "#agent-form", "ghost")
     page.wait_for_function(
         "() => !document.querySelector('#agent-hidden').hidden &&"
         " document.querySelector('#agent-notices li')"
     )
     assert page.is_visible(region)
     assert len(page.locator("#agent-notices li").all_text_contents()) == 2
-    page.fill("#agent-form [name=name]", "min")  # 숨은 fallbacks 가 없는 기존 에이전트
+    set_key(page, "#agent-form", "min")  # 숨은 fallbacks 가 없는 기존 에이전트
     page.wait_for_function("() => document.querySelector('#agent-notices li') === null")
 
     # 없는 이름은 새 에이전트다 — 원본이 쓰이지 않으니 영역도 경고도 사라진다
-    page.fill("#agent-form [name=name]", "renamed")
+    set_key(page, "#agent-form", "renamed")
     page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
     assert page.is_hidden(region)
     assert page.locator("#agent-notices li").count() == 0
@@ -681,7 +732,7 @@ def test_a_name_that_breaks_the_pattern_is_not_looked_up_and_hides_the_block(ui)
     assert ui.page.is_visible("#agent-hidden")
     gets = [e for e in ui.fake.log if e.startswith("GET /v1/agents/")]
 
-    ui.page.fill("#agent-form [name=name]", "research-")
+    set_key(ui.page, "#agent-form", "research-")
     ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
 
     assert [e for e in ui.fake.log if e.startswith("GET /v1/agents/")] == gets
@@ -690,7 +741,7 @@ def test_a_name_that_breaks_the_pattern_is_not_looked_up_and_hides_the_block(ui)
 
 def test_deleting_the_agent_the_name_field_points_at_clears_its_block(ui):
     ui.load("rich")
-    ui.page.fill("#agent-form [name=name]", "ghost")
+    set_key(ui.page, "#agent-form", "ghost")
     ui.page.wait_for_function("() => !document.querySelector('#agent-hidden').hidden")
 
     ui.delete()
