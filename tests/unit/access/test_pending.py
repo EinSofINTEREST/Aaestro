@@ -384,6 +384,21 @@ def test_an_old_sqlite_file_gains_the_remember_columns(tmp_path: Path):
 
     assert store.pending("old") is not None and store.pending("old").claimed_task_id is None
     assert store.pending("new").claimed_task_id == "t1"
+    assert "pending_asks_remembered" in indexes(path), "이전한 파일에 기억 조회 인덱스가 없다"
+
+
+def indexes(path: Path) -> set[str]:
+    import sqlite3
+
+    with sqlite3.connect(path) as conn:
+        return {row[1] for row in conn.execute("PRAGMA index_list(pending_asks)")}
+
+
+def test_a_new_sqlite_file_has_the_remembered_lookup_index(tmp_path: Path):
+    path = tmp_path / "access.db"
+    SqliteAccessStore(path=path).put_pending(ask())
+
+    assert "pending_asks_remembered" in indexes(path)
 
 
 def test_a_remembered_approval_settles_the_next_hold_of_the_same_task(registry, clock):

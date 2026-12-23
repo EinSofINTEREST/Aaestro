@@ -349,8 +349,12 @@ CREATE TABLE IF NOT EXISTS pending_asks (
     remember       TEXT
 );
 CREATE INDEX IF NOT EXISTS pending_asks_by_status ON pending_asks (status, deadline);
+CREATE INDEX IF NOT EXISTS pending_asks_remembered
+    ON pending_asks (claimed_task_id, agent, kind, target, status, remember, decided_at);
 """
-"""붙잡힌 호출 (#1072)."""
+"""붙잡힌 호출 (#1072). ``pending_asks_remembered`` 는 승인 기억 조회 (#1074) 용이다 — 승인
+행은 지워지지 않고 기억이 맞을 때마다 늘어나므로 같은 값 열로 좁히고 ``decided_at`` 범위 · 정렬까지
+인덱스로 한다. 옛 파일은 ``_migrate`` 가 열을 더한 뒤 이 스크립트가 만든다."""
 
 _SCHEMA = (
     """
