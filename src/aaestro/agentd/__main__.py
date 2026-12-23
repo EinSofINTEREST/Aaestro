@@ -829,20 +829,25 @@ def _setup_observability() -> Metrics:
     return metrics
 
 
-def _announce_identity(manifest: AgentManifest, metrics: Metrics) -> None:
-    """표시 이름을 로그 컨텍스트와 ``aaestro_agent_info`` 에 싣는다 (#1135).
-
-    표시 이름은 사용자가 지은 값이라 다른 메트릭의 라벨이 아니라 이 정보 메트릭에만 둔다.
-    """
+def _bind_identity(manifest: AgentManifest) -> None:
+    """표시 이름을 로그 컨텍스트에 싣는다 (#1135) — 메트릭 설정 전이라 그 거절 로그에도 실린다."""
     display_name = manifest.metadata.display_name
     if display_name is not None:
         # asyncio.run 이 컨텍스트를 복사하므로 이후 모든 태스크의 로그가 물려받는다
         structlog.contextvars.bind_contextvars(**{LogField.AGENT_DISPLAY_NAME: display_name})
     else:
         structlog.contextvars.unbind_contextvars(LogField.AGENT_DISPLAY_NAME)
-    metrics.gauge("aaestro_agent_info").labels(
-        agent=manifest.name, display_name=display_name or manifest.name
-    ).set(1)
+
+
+def _publish_identity(manifest: AgentManifest, metrics: Metrics) -> None:
+    """``aaestro_agent_info`` 를 세운다 (#1135).
+
+    표시 이름은 사용자가 지은 값이라 다른 메트릭의 라벨이 아니라 이 정보 메트릭에만 둔다.
+    """
+    display_name = manifest.metadata.display_name or manifest.name
+    metrics.gauge("aaestro_agent_info").labels(agent=manifest.name, display_name=display_name).set(
+        1
+    )
 
 
 def main() -> None:
@@ -861,9 +866,10 @@ def main() -> None:
         admit_a2a_mode()
     with startup_guard(log, "agent manifest rejected"):
         manifest = load_manifest(Path(os.environ.get(MANIFEST_ENV, DEFAULT_MANIFEST_PATH)))
+    _bind_identity(manifest)
     with startup_guard(log, "agent startup rejected"):
         metrics = _setup_observability()
-        _announce_identity(manifest, metrics)
+        _publish_identity(manifest, metrics)
     # 가드는 manifest 로드에서 끝나지 않는다 — 모듈 선언 위반 (MOD_003) 은 실행기 조립에서
     # 올라온다. 가드 밖이면 traceback 만 남고 ``details.errors`` (어느 키인지) 가 사라진다
     with startup_guard(log, "agent startup failed"):
