@@ -381,8 +381,14 @@ async def test_an_operator_ask_turns_an_allowed_target_into_ask_and_lifting_rest
     assert lifted["decision"] == "allow"
 
 
-async def test_an_operator_ask_reaches_the_egress_proxy_and_lifting_reopens_it(api, registry):
-    """#1071 — 운영자 라우트 · 레지스트리 · 판정 클라이언트 · CONNECT 프록시를 가짜 없이 잇는다."""
+async def test_an_operator_ask_holds_the_connect_until_denied_and_lifting_reopens_it(api, registry):
+    """#1071 · #1073 — 운영자 라우트 · 레지스트리 · 판정 클라이언트 · CONNECT 프록시를 잇는다.
+
+    ask 인 목적지는 응답 없이 보류되고, 운영자 반려가 403 ``ACC_001`` 로 끝낸다.
+    해제하면 보류 없이 열린다.
+    """
+    # 기본 마감 (300초) 은 부여 ttl (60초) 보다 길다 — 매달리면 부여가 먼저 만료되므로 짧게 묶는다
+    registry.ask_timeout_s = 10.0
     worker = registry.issue_identity("worker", "dep-1")
     steward = registry.issue_identity(STEWARD, "dep-1")
     await api.post("/v1/access/grants", json=EGRESS_GRANT, headers=bearer(steward))
@@ -415,13 +421,22 @@ async def test_an_operator_ask_reaches_the_egress_proxy_and_lifting_reopens_it(a
                 )
                 await until(lambda: access._version == registry.version())  # noqa: SLF001
                 opened_before = len(opened)
-                asked, head = await call(port)
+                asking = asyncio.create_task(call(port))
+                await until(lambda: bool(registry.pendings()))
+                pending = (await api.get("/v1/access/pending", headers=bearer(CONTROL))).json()
+                held_without_answer = not asking.done()
+                decided = await api.post(
+                    f"/v1/access/pending/{pending['pending'][0]['pending_id']}/decisions",
+                    json={"verdict": "deny", "reason": "not now"},
+                    headers=bearer(CONTROL),
+                )
+                asked, head = await asyncio.wait_for(asking, timeout=5)
                 refused_opened = len(opened) - opened_before
                 await api.delete(
                     f"/v1/access/rules/{created.json()['rule_id']}", headers=bearer(CONTROL)
                 )
                 await until(lambda: access._version == registry.version())  # noqa: SLF001
-                lifted, _ = await call(port)
+                lifted, _ = await asyncio.wait_for(call(port), timeout=5)
     finally:
         watching.cancel()
         with contextlib.suppress(asyncio.CancelledError):
@@ -430,11 +445,19 @@ async def test_an_operator_ask_reaches_the_egress_proxy_and_lifting_reopens_it(a
 
     assert created.status_code == 201
     assert allowed == 200
+    assert [(p["agent"], p["kind"], p["target"]) for p in pending["pending"]] == [
+        ("worker", "egress", "api.search.example.com")
+    ]
+    assert held_without_answer, "ask 인 목적지가 보류되지 않고 바로 답했다"
+    assert decided.status_code == 200 and decided.json()["status"] == "denied"
     assert asked == 403
-    assert json.loads(head.split("\r\n\r\n", 1)[1])["error"]["code"] == "ACC_001"
+    error = json.loads(head.split("\r\n\r\n", 1)[1])["error"]
+    assert error["code"] == "ACC_001"
+    assert "denied by an operator" in error["message"] and "not now" in error["message"]
     assert refused_opened == 0, "ask 인 목적지의 upstream 에 닿았다"
     assert lifted == 200
     assert len(opened) == 2
+    assert registry.pendings() == []
 
 
 async def test_an_ask_on_an_unallowed_target_still_answers_deny(api, registry):
