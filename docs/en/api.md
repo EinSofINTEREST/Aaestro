@@ -994,8 +994,11 @@ substituted value, optional `offset`); any other scope is `ART_001`. The setting
 directory that state compaction uses (the namespaces differ: `orchestrator--state` vs
 `orchestrator--delivered`). Without it, a graph that declares `overflow: reference` is refused
 (`GRAPH_001`) at deploy validation and when a run starts, and local `aaestro run` cannot run such a
-node (it has no deployment to keep the original for). Delivered originals are not pruned
-automatically yet (#924). A container started before the setting existed has no such mount — redeploy.
+node (it has no deployment to keep the original for). Delivered originals are pruned by `aaestro state-artifacts-prune` after
+`orchestrator.state_artifact_retention_days` (default 30), like state compaction originals: originals of unfinished
+runs are kept, files without a run record (e.g. `direct-` runs) are deleted once old enough, the per-(deployment,
+agent) directories stay (they are the read-only mount source), and an `artifact_read` of a pruned original fails
+with `NF_001`. Do not run it while the orchestrator resumes runs. A container started before the setting existed has no such mount — redeploy.
 
 ## Runs
 

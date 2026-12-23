@@ -653,16 +653,23 @@ def _login_hash_error(message: str) -> AaestroError:
 
 
 def cmd_state_artifacts_prune(args: argparse.Namespace) -> int:
-    """Delete state-compaction originals past the retention period.
+    """Delete state-compaction and delivered originals past the retention period.
 
-    보존 기간이 지난 state 압축 원문을 지웁니다. 진행 중 run 의 원문은 남기고, run 저장소를
-    읽지 못하면 (진행 중 여부를 모르므로) 아무것도 지우지 않고 실패합니다.
+    보존 기간이 지난 state 압축 원문과 전달 원문 (전달 예산이 치환한 값) 을 지웁니다. 진행 중
+    run 의 원문은 남기고, run 저장소를 읽지 못하면 (진행 중 여부를 모르므로) 아무것도 지우지
+    않고 실패합니다. 전달 원문의 (배포, 에이전트) 디렉토리는 runtime 이 마운트하므로 남깁니다.
+    삭제 도중 재조회가 실패하면 앞선 삭제는 성공한 조회에 근거한 것이라 그대로 두고 실패합니다.
     """
     import asyncio
 
     from aaestro.orchestrator.run import run_generations
     from aaestro.orchestrator.runstore import SqliteRunStore
-    from aaestro.orchestrator.state_artifacts import prune_originals, state_artifact_store
+    from aaestro.orchestrator.state_artifacts import (
+        PruneResult,
+        prune_delivered,
+        prune_originals,
+        state_artifact_store,
+    )
 
     store = state_artifact_store(state_artifact_root_for(args))
     if store is None:
@@ -688,24 +695,36 @@ def cmd_state_artifacts_prune(args: argparse.Namespace) -> int:
             for generation in run_generations(record.run_id)
         ]
 
-    result = asyncio.run(
-        prune_originals(
-            store,
-            retention_days=orchestrator.state_artifact_retention_days,
-            now=time.time(),
-            read_live_runs=read_live,
+    async def prune() -> tuple[PruneResult, PruneResult]:
+        read_live()  # 어떤 삭제보다 먼저 — 읽지 못하면 아무것도 지우지 않고 실패한다
+        retention_days = orchestrator.state_artifact_retention_days
+        now = time.time()
+        return (
+            await prune_originals(
+                store, retention_days=retention_days, now=now, read_live_runs=read_live
+            ),
+            await prune_delivered(
+                store.root, retention_days=retention_days, now=now, read_live_runs=read_live
+            ),
         )
-    )
+
+    result, delivered = asyncio.run(prune())
     emit(
         {
             "deleted": result.deleted,
             "skipped_live": result.skipped_live,
             "skipped_young": result.skipped_young,
             "failed": result.failed,
+            "delivered": {
+                "deleted": delivered.deleted,
+                "skipped_live": delivered.skipped_live,
+                "skipped_young": delivered.skipped_young,
+                "failed": delivered.failed,
+            },
         },
         as_json=args.json,
     )
-    return EXIT_FAILED if result.failed else EXIT_OK
+    return EXIT_FAILED if result.failed or delivered.failed else EXIT_OK
 
 
 def cmd_run(args: argparse.Namespace) -> int:
