@@ -279,7 +279,10 @@ Rules:
   `operator` | `channel`) from its first write; resume does not overwrite it. A fork run is the
   operator's (fork is operator-only), and a record without the field is the operator's.
 - Decision and steer audit lines carry `submitted_by` (who submitted the run) and `requested_by`
-  (`channel` | `operator`, the token that asked). The values (`reason`, steer text) are not logged. For a decision,
+  (`channel` | `operator`, the token that asked). This includes the lines for refused request bodies
+  (body that is not JSON or has duplicate keys, a bad `by` or `gate_id`). When the run has no record
+  (an operator request for an unknown run), only `requested_by` is logged. The values (`reason`,
+  steer text) are not logged. For a decision,
   `requested_by` is `system` when the gate was closed by expiry (`approval_timeout_s`) and `operator`
   when a drain of the waiting run closed it. A steer also logs an INFO line `run steer queued` on
   acceptance, with the same fields as the refusal line.

@@ -265,7 +265,9 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
   남기고 재개가 덮지 않는다. fork run 은 운영자 것 (fork 는 운영자 전용) 이고, 필드가 없던 옛 기록도
   운영자 것이다.
 - 결정 · steer 감사 로그 줄에는 `submitted_by` (run 의 제출 주체) 와 `requested_by` (`channel` |
-  `operator`, 요청한 토큰) 가 실린다. 값 (`reason` · steer 본문) 은 싣지 않는다. 결정의
+  `operator`, 요청한 토큰) 가 실린다. 본문을 거절한 줄 (JSON 이 아니거나 키가 중복된 본문, 잘못된
+  `by` · `gate_id`) 도 같다. run 의 기록이 없으면 (운영자가 모르는 run 에 보낸 요청) `requested_by` 만
+  싣는다. 값 (`reason` · steer 본문) 은 싣지 않는다. 결정의
   `requested_by` 는 만료 (`approval_timeout_s`) 로 닫힌 게이트면 `system`, 대기 중 run 의 drain 이 닫은
   게이트면 `operator` 다. steer 는 접수 때 INFO `run steer queued` 줄도 남기고 거절 줄과 같은 필드를 싣는다.
 - 채널 토큰이 운영자의 run · 모르는 run 에 네 라우트를 불러 `401` 로 거절되면 control plane 이 WARN

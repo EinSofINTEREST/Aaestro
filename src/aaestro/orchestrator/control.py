@@ -199,14 +199,15 @@ def _audit_early_steer_refusal(request: Request, problem: AaestroError) -> None:
 def _requesters(request: Request) -> dict[str, str]:
     """run 라우트 거절 줄의 ``requested_by`` (요청 토큰) · ``submitted_by`` (run 제출 주체, #1080).
 
-    범위 검사를 지난 채널 요청이면 run 은 채널 것으로 확정이다. 운영자 요청은 기록을 다시 읽지
-    않으므로 ``submitted_by`` 를 싣지 않는다. 검사 전 (state 없음) 이거나 run 라우트가 아니면 빈 값.
+    ``submitted_by`` 는 범위 검사 (`_run_scope`) 가 읽어 둔 기록의 값이고, 기록이 없으면 (운영자가
+    모르는 run) 싣지 않는다. 검사 전 (state 없음) 이거나 run 라우트가 아니면 빈 값.
     """
     route = getattr(request.scope.get("route"), "path", None)
     requested = getattr(request.state, "submitted_by", None)
     if requested is None or route not in (STEER_ROUTE, DECISIONS_ROUTE):
         return {}
-    owner = {"submitted_by": "channel"} if requested == "channel" else {}
+    submitter = getattr(request.state, "run_submitted_by", None)
+    owner = {"submitted_by": submitter} if submitter is not None else {}
     return {**owner, "requested_by": requested}
 
 
@@ -414,7 +415,7 @@ def create_app(
     channel_runs = APIRouter(
         route_class=admit_first(
             _guard_except_cancel(
-                _or_session(_operator_or_channel_run(token, channel_token, store), logins)
+                _run_scope(_or_session(_operator_or_channel(token, channel_token), logins), store)
             )
         )
     )
@@ -566,7 +567,7 @@ def create_app(
             log.warning("run steer refused", error_code=str(ErrorCode.NF_001), reason="unknown run")
             raise unknown_run(run_id)
         # 누가 낸 run 에 누가 넣었는지 (#1080) — 채널 토큰은 채널 run 에만 여기 닿는다
-        owners = {"submitted_by": record.submitted_by, "requested_by": http.state.submitted_by}
+        owners = _requesters(http)
         request = _steer_request(body, graph=record.graph, run_id=run_id, audit=owners)
         # 레코드 조회 (`GET /v1/agents/{name}/steers/{id}`) 의 키 — control plane 은 저장하지 않는다
         steer_id = uuid4().hex
@@ -1043,22 +1044,25 @@ def _operator_or_channel(token: str | None, channel_token: str | None) -> Callab
     return check
 
 
-def _operator_or_channel_run(
-    token: str | None, channel_token: str | None, store: RunStore
-) -> Callable[[Request], None]:
-    """운영자 토큰, 또는 경로의 run 을 채널이 제출했을 때만 채널 토큰 (#1080).
+def _run_scope(admit: Admission, store: RunStore) -> Callable[[Request], Awaitable[None]]:
+    """자격 확인 뒤, 경로의 run 을 채널이 제출했을 때만 채널 토큰을 들인다 (#1080).
 
     채널 토큰이 유출돼도 운영자 run 은 보지도 결정하지도 못한다. 모르는 run · ``direct-`` id ·
     형식이 틀린 id 도 남의 run 과 같은 401 이다 — 응답으로 run 의 존재가 갈리지 않게. 본문을 읽기
-    전이다.
+    전이다. 읽은 기록의 제출 주체는 감사 줄 (`_requesters`) 이 쓰게 ``request.state`` 에 남긴다 —
+    운영자 요청 (세션 포함) 도 한 번 읽는다.
     """
-    identify = _operator_or_channel(token, channel_token)
 
-    def check(request: Request) -> None:
-        identify(request)
+    async def check(request: Request) -> None:
+        outcome = admit(request)
+        if inspect.isawaitable(outcome):
+            await outcome
+        # sqlite 잠금 · I/O 가 이벤트 루프를 막지 않게 (07 Async Conventions 2)
+        record = await asyncio.to_thread(store.get, request.path_params["run_id"])
+        if record is not None:
+            request.state.run_submitted_by = record.submitted_by
         if request.state.submitted_by != "channel":
             return
-        record = store.get(request.path_params["run_id"])
         if record is None or record.submitted_by != "channel":
             # 경로 run_id 는 확인되지 않은 호출자 문자열이다 — 싣지 않는다
             log.warning(

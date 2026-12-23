@@ -724,6 +724,7 @@ class RunManager:
             origin_iteration=record.origin_iteration,
             origin_attempt=record.origin_attempt,
             nonce=record.nonce or secrets.token_hex(16),
+            submitted_by=record.submitted_by,
         )
         if record.drain:
             handle.request_drain()

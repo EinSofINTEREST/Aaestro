@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -560,5 +561,63 @@ async def test_body_refusals_on_a_channel_run_say_who_submitted_and_requested(
         for line in lines:
             assert line["requested_by"] == requester
             seen.append(line.get("submitted_by"))
-    # 채널 요청이면 기록이 채널 것임이 확정이다
-    assert seen[0] == "channel"
+    # 운영자 요청도 범위 검사가 읽은 기록의 제출 주체를 싣는다
+    assert seen and set(seen) == {"channel"}
+
+
+@pytest.mark.parametrize(
+    ("route", "content", "event"),
+    [
+        pytest.param("steer", b'{"text": "a", "text": "b"}', "run steer refused", id="steer"),
+        pytest.param(
+            "decisions",
+            b'{"gate_id": "gate-1", "verdict": "approve", "by": "a\\nb"}',
+            "run decision refused",
+            id="decision",
+        ),
+    ],
+)
+async def test_an_operator_body_refusal_on_an_unknown_run_carries_only_the_requester(
+    scoped, route, content, event
+):
+    """기록이 없으면 제출 주체를 지어내지 않는다 — ``requested_by`` 만."""
+    api, _ = scoped
+    with capture_logs() as logs:
+        response = await api.post(
+            f"/v1/runs/no-such-run/{route}",
+            content=content,
+            headers={**bearer(CONTROL), "content-type": "application/json"},
+        )
+
+    assert response.status_code == 400
+    lines = [line for line in logs if line["event"] == event]
+    assert lines
+    assert all(line["requested_by"] == "operator" for line in lines)
+    assert all("submitted_by" not in line for line in lines)
+
+
+async def test_the_run_scope_check_reads_the_store_off_the_event_loop():
+    """범위 검사의 저장소 읽기는 worker 스레드에서 — sqlite 잠금이 루프를 막지 않게 (07)."""
+
+    class Watched(InMemoryRunStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_loop: list[bool] = []
+
+        def get(self, run_id: str) -> RunRecord | None:
+            self.on_loop.append(threading.current_thread() is threading.main_thread())
+            return super().get(run_id)
+
+    store = Watched()
+    store.create(
+        RunRecord(
+            run_id=CHANNEL_RUN, graph="g", mode="mission", status="running", submitted_by="channel"
+        )
+    )
+    app = create_app(store, token=CONTROL, channel_token=CHANNEL)
+    async with client(app) as c:
+        response = await c.get(f"/v1/runs/{CHANNEL_RUN}", headers=bearer(CHANNEL))
+
+    assert response.status_code == 200
+    # 첫 읽기가 범위 검사다 (라우트의 읽기는 그 뒤)
+    assert store.on_loop and store.on_loop[0] is False

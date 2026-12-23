@@ -380,8 +380,9 @@ async def test_direct_tasks_never_touch_the_run_store(agent):
         await streaming
 
     assert steered.status_code == 202
-    # invoke · stream 은 저장소를 보지 않는다 — steer 가 그래프 run 인지 보려는 조회 1회뿐이다
-    assert store.calls == ["get"]
+    # invoke · stream 은 저장소를 보지 않는다 — steer 의 조회뿐이다: run 라우트의 범위 검사 (감사
+    # 줄의 제출 주체, #1080) 와 그래프 run 인지 보려는 라우트의 조회
+    assert store.calls == ["get", "get"]
     assert store.list() == before
 
 
