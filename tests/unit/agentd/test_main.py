@@ -832,3 +832,13 @@ def test_main_announces_the_display_name_to_the_serving_task(entry, clean_contex
         )
         == 1.0
     )
+
+
+def test_announce_identity_without_display_name_drops_a_previously_bound_field(
+    clean_contextvars,
+):
+    _announce_identity(_identity_manifest("First"), Metrics())
+
+    _announce_identity(_identity_manifest(None), Metrics())
+
+    assert structlog.contextvars.get_contextvars() == {}

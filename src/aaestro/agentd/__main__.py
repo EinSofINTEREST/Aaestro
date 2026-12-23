@@ -838,6 +838,8 @@ def _announce_identity(manifest: AgentManifest, metrics: Metrics) -> None:
     if display_name is not None:
         # asyncio.run 이 컨텍스트를 복사하므로 이후 모든 태스크의 로그가 물려받는다
         structlog.contextvars.bind_contextvars(**{LogField.AGENT_DISPLAY_NAME: display_name})
+    else:
+        structlog.contextvars.unbind_contextvars(LogField.AGENT_DISPLAY_NAME)
     metrics.gauge("aaestro_agent_info").labels(
         agent=manifest.name, display_name=display_name or manifest.name
     ).set(1)
