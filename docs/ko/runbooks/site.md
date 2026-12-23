@@ -112,6 +112,33 @@ chmod 600 "$SITE"/*.env
 `agents/groups/<group>/<KEY>`, `agents/agents/<agent>/<KEY>` (control plane 은 `$SITE/agents` 를
 `/run/aaestro/agent-secrets` 로 본다).
 
+### 웹 UI 계정
+
+control plane 은 `$SITE/login-users` 를 읽기 전용으로 마운트하고 **그 파일 없이는 뜨지 않는다** — compose
+가 만들어 주지 않고, 빈 파일은 거절된다 (`CFG_001`). `site up` 전에 계정을 하나 이상 만든다.
+`aaestro login-hash` 는 비밀번호를 터미널에서 두 번 묻고 (인자로 받지 않는다) `이름:scrypt$…` 한 줄을
+낸다:
+
+```bash
+cd "$REPO"
+( umask 077; uv run aaestro login-hash alice >> "$SITE/login-users" )
+chmod 600 "$SITE/login-users"
+sudo chown 1000:1000 "$SITE/login-users"   # uid 1000 이 아닐 때만
+```
+
+파일은 group · other 가 쓸 수 없는 일반 파일이고 소유자는 root 거나 uid 1000 (컨테이너 사용자) 이어야 한다 —
+control plane 이 기동 때 보고 어기면 `CFG_001` 로 멈춘다 (에러는 줄 번호만 싣는다). 파일은 기동 때 한 번
+읽는다:
+
+| 하려는 것 | 할 일 |
+|---|---|
+| 계정 추가 | 위처럼 줄을 덧붙이고 `site restart control-plane` |
+| 비밀번호 변경 | 그 이름의 줄을 지우고 새 줄을 덧붙인 뒤 `site restart control-plane` |
+| 계정 회수 | 그 이름의 줄을 지우고 `site restart control-plane` |
+
+재시작하면 모든 세션이 로그아웃된다. 쓰는 동안 실 사이트에서는 실행하지 않았다 — 파일 규칙과
+`login-hash` 줄의 로그인은 유닛 테스트가 확인한다.
+
 `site.env` 에는 비밀값이 없다 — compose 에 위치를 알려 줄 뿐이다. 아래 명령은 모두 `--env-file` 로 넘긴다.
 줄이려면 (셸에 `SITE` 가 설정돼 있어야 한다 — 새 셸에서는 다시 설정한다):
 
@@ -192,8 +219,8 @@ api http://127.0.0.1:8700/v1/runs/<run_id>
 아니라 `$TOKEN` 이 남는다. 검토 중의 배포 · run 호출은 `aaestro-site-check` 에 토큰을 `-H` 인자로 넘겨 (이것이
 대체하는 형태) 했고, `api` 래퍼는 curl 8.5.0 으로 닫힌 로컬 포트에 대해 문법만 확인했다.
 
-`/ui/` 의 웹 UI 는 토큰 없이 열린다 — **토큰** 칸에 control token 을 넣고 **연결** 을 누른다
-([Web UI](../ui.md)).
+`/ui/` 의 웹 UI 는 토큰 없이 열린다 — `$SITE/login-users` 의 계정으로 로그인하거나, **토큰으로 연결** 을
+펼쳐 control token 을 넣고 **연결** 을 누른다 ([Web UI](../ui.md)).
 
 ## 5. 인증서 — (sudo — 검토 중 실행 안 함)
 

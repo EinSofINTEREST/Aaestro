@@ -17,11 +17,22 @@
       <button data-tab="runs">Run</button>
       <button data-tab="access">권한</button>
     </nav>
-    <form id="auth">
-      <label>토큰 <input id="token" type="password" placeholder="AAESTRO_CONTROL_TOKEN" /></label>
-      <button type="submit">연결</button>
+    <div id="auth-area">
+      <form id="login" hidden>
+        <label>아이디 <input id="login-username" autocomplete="username" required /></label>
+        <label>비밀번호 <input id="login-password" type="password" autocomplete="current-password" required /></label>
+        <button type="submit">로그인</button>
+      </form>
+      <span id="session" hidden><span id="session-user"></span> <button id="logout" type="button">로그아웃</button></span>
+      <details id="token-auth">
+        <summary>토큰으로 연결</summary>
+        <form id="auth">
+          <label>토큰 <input id="token" type="password" placeholder="AAESTRO_CONTROL_TOKEN" /></label>
+          <button type="submit">연결</button>
+        </form>
+      </details>
       <span id="health" class="muted">미연결</span>
-    </form>
+    </div>
   </header>
 
   <main>

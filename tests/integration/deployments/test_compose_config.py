@@ -58,6 +58,8 @@ def site_env(tmp_path: Path) -> Path:
     secrets.mkdir()
     for name in SITE_ENV_FILES:
         (secrets / f"{name}.env").write_text("", "utf-8")
+    # 웹 UI 로그인 계정 (#1101) — 사이트 compose 가 필수 파일로 마운트한다
+    (secrets / "login-users").write_text("", "utf-8")
     env_file = secrets / "site.env"
     env_file.write_text(
         f"AAESTRO_SITE_REPO={DOCKER_DIR.parents[1]}\n"
