@@ -44,6 +44,7 @@ from aaestro.runtime.quota import (
 from aaestro.runtime.sidecars import ROLE_LABEL, SIDECAR_ROLE
 from aaestro.runtime.spec import (
     ARTIFACT_QUOTA_ENV,
+    DEFAULT_BASE_IMAGE,
     DEPLOYMENT_LABEL,
     LOOPBACK,
     artifact_quota_env,
@@ -171,6 +172,8 @@ class AgentLauncher:
     ports: A2APortAllocator | None = None
     names: ContainerNames = field(default_factory=ContainerNames)
     """컨테이너 · 사이드카 이름 표 (#889) — `DeploymentManager` 가 배포 저장소로 바꿔 끼운다."""
+    base_image: str = DEFAULT_BASE_IMAGE
+    """이미지 선언이 없을 때의 이미지 — 설정 `runtime.agent_base_image` (#1098)."""
     metrics: Metrics | None = None
     """`aaestro_agent_health` 를 채울 registry — 미주입 시 계측하지 않는다."""
     health_interval_s: float | None = None
@@ -382,6 +385,7 @@ class AgentLauncher:
                 network=self.engine.network,
                 mounts=mounts,
                 image=image,
+                base_image=self.base_image,
                 extra_networks=networks,
                 deployment=deployment,
                 name=chosen,

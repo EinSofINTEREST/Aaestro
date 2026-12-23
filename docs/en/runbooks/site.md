@@ -191,9 +191,15 @@ make build-site
 ```
 
 Builds `runtime-common` and `agent-base` (agents run on it), then `control-plane`,
-`memory-service`, and `egress-proxy`, all tagged `IMAGE_TAG` (default `0.1.0`). Keep the default: agent containers always use
-`aaestro/agent-base:0.1.0` (`DEFAULT_BASE_IMAGE` in `src/aaestro/runtime/spec.py`; the config key
-`runtime.agent_base_image` is not read by any code), so another tag changes the control plane only.
+`memory-service`, and `egress-proxy`, all tagged `IMAGE_TAG` (default `0.1.0`). Agents without build
+materials run on `aaestro/agent-base:<IMAGE_TAG>`: compose sets the control plane's
+`AAESTRO_RUNTIME__AGENT_BASE_IMAGE` (config key `runtime.agent_base_image`) from the same `IMAGE_TAG`.
+To use another tag, pass the same value to `make build-site IMAGE_TAG=<tag>` **and** to every
+`site` command that creates containers (`site up`) — compose falls back to `0.1.0` when `IMAGE_TAG`
+is missing there, and then agents start on the wrong image. Put `IMAGE_TAG=<tag>` in `site.env` to
+keep it with the site (an `IMAGE_TAG` exported in your shell wins over the file; `site()` does not
+clear it). Custom agents with build materials run on their own image (`aaestro/agent-<name>:<version>`)
+and ignore it.
 
 ## 4. Start
 
@@ -287,7 +293,7 @@ The other three rows were not exercised.
 |---|---|
 | Stop everything, keep data | Tear down deployments first (`DELETE /v1/deployments/<id>`), then `site down`. Agent containers are not compose services; while one is attached, compose cannot remove the agent network. |
 | Start again | `check_site_dirs "$SITE/site.env" && site up -d --wait` — runs and deployment records survive in the volumes. |
-| Update | `git pull` in the checkout, `make build-site` (keep `IMAGE_TAG` at its default), `check_site_dirs "$SITE/site.env" && site up -d --wait`. Running agents keep their old image until you redeploy the graph. |
+| Update | `git pull` in the checkout, `make build-site` (with the site's `IMAGE_TAG`, if you set one), `check_site_dirs "$SITE/site.env" && site up -d --wait`. Running agents keep their old image until you redeploy the graph (a restart, or a control plane restart with re-attach, keeps the image recorded for the deployment). |
 | Remove everything, **including data** | Tear down deployments first (`DELETE /v1/deployments/<id>`), then `site down -v` — same reason as above. Deletes runs, deployments, grants, memory, and checkpoints. |
 
 Checked: `DELETE`, `site down`, `site up -d --wait` kept a completed run's record.
@@ -390,6 +396,5 @@ docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
 - One host only ([architecture](../../../.claude/rules/01-architecture.md) Horizontal Scaling 3).
 - Agent artifact volumes are named after the agent, not the site (`aaestro-<agent>.artifacts`):
   another control plane on the same Docker daemon (an E2E run, for example) shares them.
-- `IMAGE_TAG` must stay `0.1.0`: agent containers ignore it (see step 3).
 - Back up the volumes as in [Recovery](recovery.md): `aaestro-site_checkpoint-data`,
   `aaestro-site_control-data`, `aaestro-site_memory-data`.
