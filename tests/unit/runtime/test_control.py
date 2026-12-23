@@ -1459,3 +1459,110 @@ async def test_tasks_broken_last_tool_is_nulled_not_refused(value):
         running = await client.tasks()
 
     assert [(t.ref, t.last_tool) for t in running] == [("r-1", None), ("r-2", "search")]
+
+
+# --- 태스크 신호 (#1093) ------------------------------------------------------
+
+_OK_SIGNALS = {
+    "tool_failures": {"SKILL_001": 2},
+    "model_switches": [{"provider": "a", "name": "b"}],
+}
+_ABSENT = object()
+_ERROR = {"category": "model", "code": "LLM_003", "message": "provider failed"}
+
+
+def _codes(n: int) -> dict[str, int]:
+    return {f"SKILL_{i:03d}": 1 for i in range(n)}
+
+
+def _switches(n: int) -> list[dict[str, str]]:
+    return [{"provider": "anthropic", "name": f"m{i}"} for i in range(n)]
+
+
+_ACCEPTED_SIGNALS = [
+    pytest.param({"tool_failures": _codes(64)}, id="64-codes"),
+    pytest.param({"model_switches": _switches(32)}, id="32-switches"),
+    pytest.param({"model_switches": [{"provider": "p" * 128, "name": "n" * 128}]}, id="128-chars"),
+    pytest.param({"tool_failures": {"MCP_003": 1_000_000}}, id="max-count"),
+]
+_REFUSED_SIGNALS = [
+    pytest.param({"tool_failures": _codes(65)}, id="65-codes"),
+    pytest.param({"model_switches": _switches(33)}, id="33-switches"),
+    pytest.param({"model_switches": [{"provider": "p" * 129, "name": "n"}]}, id="129-provider"),
+    pytest.param({"model_switches": [{"provider": "p", "name": "n" * 129}]}, id="129-name"),
+    pytest.param({"model_switches": [{"provider": "", "name": "n"}]}, id="empty-provider"),
+    pytest.param({"tool_failures": {"MCP_003": 1_000_001}}, id="over-max-count"),
+    pytest.param({"tool_failures": {"MCP_003": 0}}, id="zero-count"),
+    pytest.param({"tool_failures": {"MCP_003": True}}, id="bool-count"),
+    pytest.param({"tool_failures": {"skill_001": 1}}, id="lowercase-code"),
+    pytest.param({"tool_failures": {"SKILL_01": 1}}, id="short-code"),
+    pytest.param({"tool_failures": {"SKILL_001\n": 1}}, id="trailing-newline"),
+    pytest.param({"unknown": 1}, id="unknown-key"),
+]
+
+
+def _result_payload(signals: object) -> dict:
+    payload: dict = {"task_id": "t1", "status": "completed", "output": {}}
+    if signals is not _ABSENT:
+        payload["signals"] = signals
+    return payload
+
+
+@pytest.mark.parametrize("signals", [_ABSENT, None, _OK_SIGNALS])
+async def test_invoke_accepts_absent_null_or_valid_signals(signals):
+    async with client_with(json_response(_result_payload(signals))) as client:
+        result = await client.invoke(make_task())
+
+    expected = None if signals in (_ABSENT, None) else _OK_SIGNALS["tool_failures"]
+    assert (result.signals.tool_failures if result.signals else None) == expected
+
+
+@pytest.mark.parametrize("signals", _ACCEPTED_SIGNALS)
+async def test_invoke_accepts_signals_at_their_limits(signals):
+    async with client_with(json_response(_result_payload(signals))) as client:
+        result = await client.invoke(make_task())
+
+    assert result.signals is not None
+
+
+@pytest.mark.parametrize("signals", _REFUSED_SIGNALS)
+async def test_invoke_malformed_signals_become_rt_002_without_the_value(signals):
+    body = json.dumps({**_result_payload(signals), "output": {"note": _SECRET}}).encode()
+    async with client_with(_raw(200, body)) as client:
+        with pytest.raises(AaestroError) as exc_info:
+            await client.invoke(make_task())
+
+    _assert_scrubbed(exc_info.value)
+
+
+def _frame(kind: str, signals: object) -> str:
+    frame: dict = {"task_id": "t1", "type": kind}
+    if kind == "done":
+        frame["output"] = {"note": _SECRET}
+    else:
+        frame["error"] = {**_ERROR, "message": _SECRET}
+    if signals is not _ABSENT:
+        frame["signals"] = signals
+    return f"data: {json.dumps(frame)}"
+
+
+@pytest.mark.parametrize("kind", ["done", "error"])
+@pytest.mark.parametrize("signals", [_ABSENT, None, _OK_SIGNALS])
+async def test_stream_terminal_frames_accept_absent_null_or_valid_signals(kind, signals):
+    async with client_with(sse_handler([_frame(kind, signals)])) as client:
+        [event] = [event async for event in client.stream(make_task())]
+
+    assert event.type.value == kind
+    expected = None if signals in (_ABSENT, None) else _OK_SIGNALS["tool_failures"]
+    assert (event.signals.tool_failures if event.signals else None) == expected
+
+
+@pytest.mark.parametrize("kind", ["done", "error"])
+@pytest.mark.parametrize("signals", _REFUSED_SIGNALS)
+async def test_stream_terminal_frames_with_malformed_signals_become_rt_002(kind, signals):
+    with pytest.raises(AaestroError) as exc_info:
+        async with client_with(sse_handler([_frame(kind, signals)])) as client:
+            async for _event in client.stream(make_task()):
+                pass
+
+    _assert_scrubbed(exc_info.value)

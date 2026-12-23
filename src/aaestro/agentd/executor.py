@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 from collections import Counter, OrderedDict
 from contextlib import aclosing
@@ -36,9 +37,15 @@ from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
 from aaestro.core.agent import (
     DEFAULT_MAX_TURNS,
     DEFAULT_TOOL_TIMEOUT_S,
+    MAX_MODEL_SWITCHES,
     MAX_PENDING_STEERS,
+    MAX_SIGNAL_COUNT,
+    MAX_SIGNAL_NAME_CHARS,
     MAX_STEER_BY_CHARS,
     MAX_STEER_CHARS,
+    MAX_TOOL_FAILURE_CODES,
+    SIGNAL_CODE_PATTERN,
+    ModelSwitch,
     ModelUsage,
     SteerDropReason,
     SteerProblem,
@@ -46,6 +53,7 @@ from aaestro.core.agent import (
     TaskPhase,
     TaskRequest,
     TaskResult,
+    TaskSignals,
     check_steer,
     is_delivered_value,
 )
@@ -389,14 +397,40 @@ class _ModelWatch:
     cut: bool = False
 
 
+# 도구가 직접 던진 AaestroError 의 코드는 무엇이든 될 수 있다 — 신호 계약 밖의 코드는 세지 않는다
+_ERROR_CODE = re.compile(SIGNAL_CODE_PATTERN)
+
+
 @dataclass
 class _UsageTally:
-    """태스크 하나가 지금까지 쓴 토큰 — 취소 · 예외로 루프가 끊겨도 바깥이 읽는다.
+    """태스크 하나가 지금까지 쓴 토큰과 신호 — 취소 · 예외로 루프가 끊겨도 바깥이 읽는다.
 
     루프의 지역 변수는 TO_001 (wait_for 취소) 처럼 반환 없이 끝나는 경로에서 사라진다.
+    신호는 상한에서 멈춘다 — 상한 때문에 태스크를 실패시키지 않는다 (#1093).
     """
 
     usage: ModelUsage = field(default_factory=ModelUsage)
+    tool_failures: dict[str, int] = field(default_factory=dict)
+    model_switches: list[ModelSwitch] = field(default_factory=list)
+
+    def tool_failed(self, code: str) -> None:
+        if code in self.tool_failures:
+            self.tool_failures[code] = min(self.tool_failures[code] + 1, MAX_SIGNAL_COUNT)
+        elif len(self.tool_failures) < MAX_TOOL_FAILURE_CODES and _ERROR_CODE.fullmatch(code):
+            self.tool_failures[code] = 1
+
+    def switched(self, link: ModelLink) -> None:
+        if len(self.model_switches) >= MAX_MODEL_SWITCHES or not (link.provider and link.name):
+            return
+        # 매니페스트는 이름 길이를 묶지 않는다 — 자르면 실제와 다른 이름이 남으므로 버린다
+        if max(len(link.provider), len(link.name)) > MAX_SIGNAL_NAME_CHARS:
+            return
+        self.model_switches.append(ModelSwitch(provider=link.provider, name=link.name))
+
+    def signals(self) -> TaskSignals:
+        return TaskSignals(
+            tool_failures=dict(self.tool_failures), model_switches=tuple(self.model_switches)
+        )
 
 
 _MODEL_WATCH: ContextVar[_ModelWatch | None] = ContextVar("aaestro_model_watch", default=None)
@@ -770,7 +804,10 @@ class Executor:
         except TimeoutError as err:
             if not deadline.expired():
                 result = TaskResult.failed(
-                    task, self._unexpected_failure(task, err), usage=tally.usage
+                    task,
+                    self._unexpected_failure(task, err),
+                    usage=tally.usage,
+                    signals=tally.signals(),
                 )
             elif task.decision is not None:
                 result = self._undecided(task)
@@ -779,16 +816,23 @@ class Executor:
                 if watch.cut:
                     # 모델이 태스크 마감까지 답하지 않았다 — health 가 그것을 봐야 한다
                     self.model_health.failed(ErrorCode.TO_001)
-                result = TaskResult.failed(task, self._timeout_error(task), usage=tally.usage)
+                result = TaskResult.failed(
+                    task, self._timeout_error(task), usage=tally.usage, signals=tally.signals()
+                )
         except asyncio.CancelledError:
             # 취소는 협조적 종료다 — 결과로 삼키지 않고 전파한다 (정리는 루프가 한 번 한다)
             raise
         except AaestroError as err:
-            result = TaskResult.failed(task, err, usage=tally.usage)
+            result = TaskResult.failed(task, err, usage=tally.usage, signals=tally.signals())
         except Exception as err:
             # 모델 provider 예외가 새어나가면 데몬이 죽는다 — tool 쪽은 이미
             # _tool_error 가 변환하는데 모델 쪽만 빠져 있었다
-            result = TaskResult.failed(task, self._unexpected_failure(task, err), usage=tally.usage)
+            result = TaskResult.failed(
+                task,
+                self._unexpected_failure(task, err),
+                usage=tally.usage,
+                signals=tally.signals(),
+            )
         finally:
             _MODEL_WATCH.reset(watching)
 
@@ -1119,7 +1163,9 @@ class Executor:
         """
         async for event in self._events(task, tally):
             if isinstance(event, DoneEvent):
-                return TaskResult.completed(task, output=event.output, usage=event.usage)
+                return TaskResult.completed(
+                    task, output=event.output, usage=event.usage, signals=event.signals
+                )
         raise AssertionError("event loop ended without a terminal event")  # pragma: no cover
 
     async def _call_model(
@@ -1154,7 +1200,11 @@ class Executor:
         return response
 
     async def _model_turn(
-        self, messages: Sequence[Message], binding: ModuleBinding, chain: ModelChain
+        self,
+        messages: Sequence[Message],
+        binding: ModuleBinding,
+        chain: ModelChain,
+        tally: _UsageTally,
     ) -> ModelResponse:
         """모델 한 턴 — 정책이 허용하는 실패는 재시도하고, 소진되면 fallback 으로 넘어간다.
 
@@ -1163,7 +1213,13 @@ class Executor:
         재시도의 일부라 같은 곳이 맡는다 (#359).
         """
 
+        switched: set[int] = set()
+
         async def call(link: ModelLink) -> ModelResponse:
+            # fallback 을 처음 부르려 할 때 한 번 — 같은 턴의 재시도는 다시 세지 않는다
+            if link.index > 0 and link.index not in switched:
+                switched.add(link.index)
+                tally.switched(link)
             return await self._call_model(link, messages, binding)
 
         return await chain.turn(call, sleep=self._config.retry_sleep, agent=self._agent)
@@ -1437,6 +1493,7 @@ class Executor:
                 retryable=True,
             ).payload(),
             usage=tally.usage,
+            signals=tally.signals(),
         )
 
     async def _stream(self, task: TaskRequest, tally: _UsageTally) -> AsyncGenerator[TaskEvent]:
@@ -1455,12 +1512,18 @@ class Executor:
         except asyncio.CancelledError:
             raise
         except AaestroError as err:
-            yield ErrorEvent(task_id=task.task_id, error=err.payload(), usage=tally.usage)
+            yield ErrorEvent(
+                task_id=task.task_id,
+                error=err.payload(),
+                usage=tally.usage,
+                signals=tally.signals(),
+            )
         except Exception as err:
             yield ErrorEvent(
                 task_id=task.task_id,
                 error=self._unexpected_failure(task, err).payload(),
                 usage=tally.usage,
+                signals=tally.signals(),
             )
 
     async def _events(self, task: TaskRequest, tally: _UsageTally) -> AsyncGenerator[TaskEvent]:
@@ -1620,7 +1683,7 @@ class Executor:
             messages: list[Message] = [await self._opening(task, binding)]
             for turn in range(max_turns):
                 queue.turn, queue.phase = turn, TaskPhase.MODEL
-                response = await self._model_turn(messages, binding, chain)
+                response = await self._model_turn(messages, binding, chain, tally)
                 tally.usage = tally.usage.merge(response.usage)
                 if response.truncated:
                     raise self._truncated_error(task, response)
@@ -1643,6 +1706,7 @@ class Executor:
                         task_id=task.task_id,
                         output=self._shape_output(response.content, task, binding),
                         usage=tally.usage,
+                        signals=tally.signals(),
                     )
                     return
 
@@ -1662,6 +1726,10 @@ class Executor:
                 for event, outcome, (count, with_ref) in await self._invoke_tools(
                     response.tool_calls, task, ctx, turn, binding, gate_blocks
                 ):
+                    if event.error is not None:
+                        # yield 앞에 센다 — 소비자가 이벤트를 받고 멈춰도 마감 이벤트에 실리게.
+                        # 실패한 호출만 error 를 싣는다 — tool 메트릭의 failed 와 같은 집합
+                        tally.tool_failed(event.error.code)
                     yield event
                     outcomes.append(outcome)
                     substituted += count
@@ -1904,18 +1972,28 @@ def _peer_substitutions(tool: str, result: Any, visible: str | None = None) -> t
 def _terminal_event(result: TaskResult) -> TaskEvent:
     """기억 · 합류한 결과를 스트림의 종료 이벤트 하나로 바꾼다."""
     if result.error is not None:
-        return ErrorEvent(task_id=result.task_id, error=result.error, usage=result.usage)
+        return ErrorEvent(
+            task_id=result.task_id, error=result.error, usage=result.usage, signals=result.signals
+        )
     return DoneEvent(
-        task_id=result.task_id, status=result.status, output=result.output, usage=result.usage
+        task_id=result.task_id,
+        status=result.status,
+        output=result.output,
+        usage=result.usage,
+        signals=result.signals,
     )
 
 
 def _event_result(task: TaskRequest, event: DoneEvent | ErrorEvent) -> TaskResult:
     """소유자 스트림의 종료 이벤트를 합류한 쪽이 받을 결과로 바꾼다."""
     if isinstance(event, ErrorEvent):
-        return TaskResult.failed(task, event.error, usage=event.usage)
+        return TaskResult.failed(task, event.error, usage=event.usage, signals=event.signals)
     return TaskResult(
-        task_id=task.task_id, status=event.status, output=event.output, usage=event.usage
+        task_id=task.task_id,
+        status=event.status,
+        output=event.output,
+        usage=event.usage,
+        signals=event.signals,
     )
 
 

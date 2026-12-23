@@ -12,7 +12,7 @@ from typing import Any
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 
-from aaestro.core.agent import TaskResult
+from aaestro.core.agent import ModelSwitch, TaskResult, TaskSignals
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphTopology
 from aaestro.orchestrator import builder as builder_module
@@ -79,6 +79,20 @@ def _permanent_error() -> AaestroError:
     )
 
 
+def _entry(
+    attempts: int,
+    error_codes: list[str],
+    tool_failures: dict[str, int] | None = None,
+    model_switches: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    return {
+        "attempts": attempts,
+        "error_codes": error_codes,
+        "tool_failures": tool_failures or {},
+        "model_switches": model_switches or [],
+    }
+
+
 def _submitter(runtime: Any, checkpointer: MemorySaver) -> RunSubmitter:
     return RunSubmitter(runtime=runtime, checkpointer=checkpointer)
 
@@ -101,8 +115,8 @@ async def test_node_runner_retried_node_records_attempts_and_first_failure_code(
     assert result.ok
     values = await _checkpoint_values(checkpointer, "r1")
     assert values[FEEDBACK_KEY] == {
-        "planner": {"attempts": 2, "error_codes": ["NET_001"]},
-        "researcher": {"attempts": 1, "error_codes": []},
+        "planner": _entry(2, ["NET_001"]),
+        "researcher": _entry(1, []),
     }
 
 
@@ -119,8 +133,8 @@ async def test_resume_same_thread_keeps_attempts_from_before_the_interruption():
     assert resumed.ok
     values = await _checkpoint_values(checkpointer, "r2")
     # planner 는 재개가 다시 돌리지 않는다 — 재개 전 시도 수 2 가 그대로 남는다
-    assert values[FEEDBACK_KEY]["planner"] == {"attempts": 2, "error_codes": ["NET_001"]}
-    assert values[FEEDBACK_KEY]["researcher"] == {"attempts": 1, "error_codes": []}
+    assert values[FEEDBACK_KEY]["planner"] == _entry(2, ["NET_001"])
+    assert values[FEEDBACK_KEY]["researcher"] == _entry(1, [])
 
 
 async def test_submit_completed_run_result_state_hides_feedback_channel():
@@ -204,7 +218,7 @@ async def test_max_iterations_exceeded_checkpoint_keeps_pass_counts_at_the_limit
     assert exc_info.value.code == ErrorCode.GRAPH_004
     values = (await graph.aget_state(config)).values
     assert values["_iterations"]["researcher"] == limit
-    assert values[FEEDBACK_KEY]["researcher"] == {"attempts": limit, "error_codes": []}
+    assert values[FEEDBACK_KEY]["researcher"] == _entry(limit, [])
 
 
 async def test_edge_condition_does_not_see_feedback_channel():
@@ -226,6 +240,107 @@ async def test_edge_condition_does_not_see_feedback_channel():
 
     # 신호를 읽었다면 planner 뒤 채널이 차 있어 researcher 로 갔다
     assert [node for node, _ in runtime.inputs] == ["planner"]
+
+
+# --- 결과의 태스크 신호 (#1093) ----------------------------------------------------
+
+SIGNALS = TaskSignals(
+    tool_failures={"SKILL_001": 2, "MCP_003": 1},
+    model_switches=(ModelSwitch(provider="anthropic", name="backup"),),
+)
+
+
+class SignalingRuntime(FlakyRuntime):
+    """완료 결과에 정해진 신호를 싣는다 — 노드별로 ``None`` (옛 agentd) 도 고른다."""
+
+    def __init__(self, signals: dict[str, TaskSignals | None], **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self._signals = signals
+
+    async def invoke(self, node: Any, task: Any) -> TaskResult:
+        result = await super().invoke(node, task)
+        return result.model_copy(update={"signals": self._signals.get(node.id, SIGNALS)})
+
+
+async def test_node_runner_merges_result_signals_into_feedback():
+    """신호 없는 결과 (``None``) 는 빈 값으로 합쳐진다."""
+    checkpointer = MemorySaver()
+    runtime = SignalingRuntime({"researcher": None})
+
+    await _submitter(runtime, checkpointer).submit(_topology(), {"query": "q"}, run_id="s1")
+
+    values = await _checkpoint_values(checkpointer, "s1")
+    assert values[FEEDBACK_KEY] == {
+        "planner": _entry(
+            1, [], {"SKILL_001": 2, "MCP_003": 1}, [{"provider": "anthropic", "name": "backup"}]
+        ),
+        "researcher": _entry(1, []),
+    }
+
+
+async def test_node_runner_without_feedback_declaration_ignores_signals():
+    checkpointer = MemorySaver()
+
+    await _submitter(SignalingRuntime({}), checkpointer).submit(
+        _topology(feedback=None), {"query": "q"}, run_id="s2"
+    )
+
+    assert FEEDBACK_KEY not in await _checkpoint_values(checkpointer, "s2")
+
+
+async def test_merge_feedback_cycle_sums_counts_and_concatenates_switches():
+    """순환으로 같은 노드를 두 번 돌면 수는 더하고 전환 목록은 잇는다."""
+    topology = make_mission(
+        nodes=[
+            {
+                "id": "planner",
+                "agent": "agents/planner@0.1.0",
+                "output_map": {"needs_research": "output.needs_research"},
+            },
+            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+        ],
+        edges=[
+            {"from": "START", "to": "planner"},
+            {"from": "planner", "to": "researcher"},
+            {
+                "from": "researcher",
+                "to": "planner",
+                "condition": "aaestro.graphs.conditions:needs_research",
+                "max_iterations": 2,
+            },
+            {"from": "researcher", "to": "END", "condition": "aaestro.graphs.conditions:plan_only"},
+        ],
+        feedback=FEEDBACK,
+    )
+
+    class OnceAroundRuntime(SignalingRuntime):
+        async def invoke(self, node: Any, task: Any) -> TaskResult:
+            result = await super().invoke(node, task)
+            # planner 의 두 번째 통과에서 순환을 끝낸다
+            again = sum(1 for seen, _ in self.inputs if seen == "planner") < 2
+            return result.model_copy(update={"output": {"needs_research": again}})
+
+    checkpointer = MemorySaver()
+    config = {"configurable": {"thread_id": "cycle"}}
+    graph = build_graph(topology, OnceAroundRuntime({}), checkpointer=checkpointer)
+
+    await graph.ainvoke({"query": "q", "_run_id": "cycle"}, config)
+
+    planner = (await graph.aget_state(config)).values[FEEDBACK_KEY]["planner"]
+    switch = {"provider": "anthropic", "name": "backup"}
+    assert planner == _entry(2, [], {"SKILL_001": 4, "MCP_003": 2}, [switch, switch])
+
+
+def test_merge_feedback_entry_without_signal_keys_reads_as_empty():
+    """#1093 이전 checkpoint 의 항목 (키 없음) 은 빈 값으로 본다."""
+    old = {"planner": {"attempts": 1, "error_codes": ["NET_001"]}}
+    new = {"planner": _entry(1, [], {"SKILL_001": 1}, [{"provider": "p", "name": "n"}])}
+
+    merged = builder_module._merge_feedback(old, new)
+
+    assert merged["planner"] == _entry(
+        2, ["NET_001"], {"SKILL_001": 1}, [{"provider": "p", "name": "n"}]
+    )
 
 
 # --- 승인 게이트와 함께 (#1001 · #1002) -----------------------------------------------
@@ -270,4 +385,4 @@ async def test_approval_gate_resume_counts_attempts_exactly_once(tmp_path, kind,
 
     assert runs.store.get(record.run_id).status == "completed"
     values = await _checkpoint_values(saver, record.run_id)
-    assert values[FEEDBACK_KEY][node_id] == {"attempts": 2, "error_codes": ["NET_001"]}
+    assert values[FEEDBACK_KEY][node_id] == _entry(2, ["NET_001"])

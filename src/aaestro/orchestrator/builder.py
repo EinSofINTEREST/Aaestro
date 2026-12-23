@@ -84,8 +84,10 @@ APPROVAL_PENDING_KEY = "_approval_pending"
 FEEDBACK_KEY = "_feedback"
 """그래프가 ``feedback`` 을 선언했을 때만 생기는 노드 신호 채널 (#1088).
 
-모양은 ``{node_id: {"attempts": int, "error_codes": [str, ...]}}`` — 노드가 성공한 통과마다
-그 통과의 시도 수와 재시도된 실패의 코드 (시도 순서) 를 더한다.
+모양은 ``{node_id: {"attempts": int, "error_codes": [str, ...], "tool_failures": {code: int},
+"model_switches": [{"provider": str, "name": str}, ...]}}`` — 노드가 성공한 통과마다
+그 통과의 시도 수와 재시도된 실패의 코드 (시도 순서) 를 더하고, 완료 결과의 ``signals``
+(#1093) 에서 도구 실패 수는 코드별로 더하고 모델 전환은 잇는다 (신호 없는 결과는 빈 값).
 에러 message · details 는 싣지 않는다.
 """
 TASK_SCOPE_KEY = "aaestro_task_scope"
@@ -133,7 +135,7 @@ def _merge_iterations(
 def _merge_feedback(
     current: dict[str, dict[str, Any]] | None, update: dict[str, dict[str, Any]] | None
 ) -> dict[str, dict[str, Any]]:
-    """노드 신호 채널의 reducer — 노드별로 시도 수는 더하고 실패 코드는 잇는다.
+    """노드 신호 채널의 reducer — 노드별로 시도 · 도구 실패 수는 더하고 코드 · 전환은 잇는다.
 
     노드는 이번 통과의 몫만 쓴다. 순환으로 다시 들어온 통과 · 재개 뒤의 통과가 앞선 몫에 더해지고,
     checkpoint 에 남은 통과는 재개가 다시 돌리지 않으므로 두 번 세지 않는다.
@@ -141,9 +143,18 @@ def _merge_feedback(
     merged = {node_id: dict(signals) for node_id, signals in (current or {}).items()}
     for node_id, signals in (update or {}).items():
         before = merged.get(node_id, {"attempts": 0, "error_codes": []})
+        # #1093 이전 checkpoint 의 항목에는 신호 키가 없다 — 빈 값으로 본다
+        failures = dict(before.get("tool_failures", {}))
+        for code, count in signals.get("tool_failures", {}).items():
+            failures[code] = failures.get(code, 0) + count
         merged[node_id] = {
             "attempts": before["attempts"] + signals["attempts"],
             "error_codes": [*before["error_codes"], *signals["error_codes"]],
+            "tool_failures": failures,
+            "model_switches": [
+                *before.get("model_switches", []),
+                *signals.get("model_switches", []),
+            ],
         }
     return merged
 
@@ -525,7 +536,19 @@ class GraphBuilder:
             update = self._with_iteration(state, node.id, update)
             if self._topology.spec.feedback is not None:
                 # 보류 (`approval: after`) 와 무관하게 최상위에 쓴다 — 시도는 이미 일어났다
-                update[FEEDBACK_KEY] = {node.id: {"attempts": attempts, "error_codes": error_codes}}
+                task_signals = result.signals
+                update[FEEDBACK_KEY] = {
+                    node.id: {
+                        "attempts": attempts,
+                        "error_codes": error_codes,
+                        "tool_failures": dict(task_signals.tool_failures) if task_signals else {},
+                        "model_switches": (
+                            [s.model_dump() for s in task_signals.model_switches]
+                            if task_signals
+                            else []
+                        ),
+                    }
+                }
             return update
 
         if self._telemetry is None:
