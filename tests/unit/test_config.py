@@ -794,3 +794,18 @@ def test_load_config_refuses_wiring_keys_in_agent_env_without_echoing_the_value(
     assert exc_info.value.code == "CFG_001"
     assert "SECRETVAL" not in str(exc_info.value)
     assert "SECRETVAL" not in repr(exc_info.value.details)
+
+
+def test_the_ask_timeout_defaults_to_five_minutes():
+    assert AaestroConfig().access.ask_timeout_s == 300.0
+
+
+@pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), "soon"])
+def test_a_bad_ask_timeout_is_refused(value):
+    with pytest.raises(ValueError):
+        AaestroConfig.model_validate({"access": {"ask_timeout_s": value}})
+
+
+def test_an_unknown_access_key_is_refused():
+    with pytest.raises(ValueError):
+        AaestroConfig.model_validate({"access": {"ask_timeout": 5}})

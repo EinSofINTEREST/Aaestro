@@ -238,6 +238,12 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         "Grant, revoke, and refused-grant operations",
     ),
     MetricSpec(
+        "aaestro_access_asks_total",
+        "counter",
+        ("resource", "outcome"),
+        "Held calls by resource and how they ended: approved, denied, expired",
+    ),
+    MetricSpec(
         "aaestro_access_registry_reachable",
         "gauge",
         ("component",),

@@ -286,6 +286,8 @@ ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모
 ACC_002: 권한 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (category: network, retryable, HTTP 503)
 ACC_003: 부여 거절 — 확장 상한 초과, 권한 에이전트의 자기 부여·자기 상한 변경, 작업 에이전트의
          부여 API 호출 (category: forbidden, HTTP 403)
+ACC_004: 보류 (pending ask, #1072) 가 결정할 수 있는 상태가 아님 — 이미 결정됨 · 마감이 지나 만료됨 ·
+         동시 결정에서 짐 (category: forbidden, 상태 충돌 HTTP 409)
 
 CHAN_001: 채널 허용 목록 (`spec.users.allow`) 밖 사용자의 메시지 — 응답 없이 기록만 한다 (category: forbidden).
           던지지 않는다 — 채널 게이트웨이의 WARN 로그 `error_code` 로만 남는다 (#366)
@@ -605,6 +607,8 @@ aaestro_access_grants_total{resource, op, decided_by}       # op: grant|revoke|a
                                                             #   거절. 고정값이다 (09 의 memory `undeclared` 와 같은 결 — 호출자가 고른
                                                             #   값을 라벨로 쓰지 않는다). AccessGrantRefusalsSpike 는 `sum without (op)`
                                                             #   라 이 시계열도 그대로 잡는다
+aaestro_access_asks_total{resource, outcome}                # 물어보기로 붙잡힌 호출의 결말 (#1072) — outcome: approved|denied|expired.
+                                                            #   조건부 갱신을 이긴 쪽만 센다 (한 보류당 한 번). 만료는 목록 · 결정 · 대기 조회가 게으르게 매긴다
 aaestro_access_registry_reachable{component}                # Gauge: 1 / 0 — 강제 지점별. 레지스트리가 답하지 못했거나 답의 형태가 틀리면 0
 aaestro_access_registry_rejections_total{component}         # Counter — 레지스트리가 강제 지점의 자격을 거절 (401 · 403). 설정 오류라
                                                             #   reachable 을 0 으로 만들지 않는다 (답은 왔다). 강제 지점이 뜰 때 0 으로 먼저 노출한다 — 첫 거절이 첫 샘플이면

@@ -18,7 +18,15 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
 import structlog
 
-from aaestro.access.model import Effect, Mode, ResourceKind, Rule
+from aaestro.access.model import (
+    SYSTEM_TIMEOUT,
+    AskStatus,
+    Effect,
+    Mode,
+    PendingAsk,
+    ResourceKind,
+    Rule,
+)
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.sqlite import sqlite_transient
 
@@ -115,6 +123,32 @@ class AccessStore(Protocol):
 
     def verified(self, callee_hash: str, ticket_hash: str) -> VerifiedTicket | None: ...
 
+    def put_pending(self, ask: PendingAsk) -> None:
+        """Keep a held call (#1072) — 버전은 올리지 않는다 (판정이 아니다)."""
+        ...
+
+    def pending(self, pending_id: str) -> PendingAsk | None: ...
+    def pendings(self, status: AskStatus | None = None) -> Sequence[PendingAsk]:
+        """Held calls, oldest first — ``status`` 가 있으면 그 상태만."""
+        ...
+
+    def decide_pending(
+        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+    ) -> PendingAsk | None:
+        """Settle a held call **only if** it is still pending and before its deadline.
+
+        조건부 갱신이다 — 동시 결정 (다른 프로세스 포함) 중 이긴 쪽만 기록을 돌려받고, 진 쪽 ·
+        이미 결정된 것 · 마감이 지난 것은 None 이다.
+        """
+        ...
+
+    def expire_pendings(self, now: float) -> list[PendingAsk]:
+        """Mark pending calls past their deadline ``expired`` — returns only the rows it changed.
+
+        바꾼 행만 돌려주므로 결말 (메트릭 · 감사 로그) 은 한 보류당 한 번이다.
+        """
+        ...
+
     def touch(self) -> int:
         """Bump the version for a change that has no record — a declaration file changed."""
         ...
@@ -130,6 +164,7 @@ class InMemoryAccessStore:
     _rules: dict[str, Rule] = field(default_factory=dict)
     _tickets: dict[str, Ticket] = field(default_factory=dict)
     _verified: dict[tuple[str, str], VerifiedTicket] = field(default_factory=dict)
+    _pendings: dict[str, PendingAsk] = field(default_factory=dict)
     _version: int = 0
 
     def put_identity(self, identity: Identity) -> None:
@@ -200,6 +235,40 @@ class InMemoryAccessStore:
     def verified(self, callee_hash: str, ticket_hash: str) -> VerifiedTicket | None:
         return self._verified.get((callee_hash, ticket_hash))
 
+    def put_pending(self, ask: PendingAsk) -> None:
+        self._pendings[ask.pending_id] = ask
+
+    def pending(self, pending_id: str) -> PendingAsk | None:
+        return self._pendings.get(pending_id)
+
+    def pendings(self, status: AskStatus | None = None) -> Sequence[PendingAsk]:
+        return sorted(
+            (a for a in self._pendings.values() if status is None or a.status is status),
+            key=lambda a: (a.created_at, a.pending_id),
+        )
+
+    def decide_pending(
+        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+    ) -> PendingAsk | None:
+        found = self._pendings.get(pending_id)
+        if found is None or found.status is not AskStatus.PENDING or found.deadline <= now:
+            return None
+        settled = replace(
+            found, status=status, decided_by=decided_by, decided_at=now, reason=reason
+        )
+        self._pendings[pending_id] = settled
+        return settled
+
+    def expire_pendings(self, now: float) -> list[PendingAsk]:
+        expired = []
+        for key, found in list(self._pendings.items()):
+            if found.status is AskStatus.PENDING and found.deadline <= now:
+                self._pendings[key] = replace(
+                    found, status=AskStatus.EXPIRED, decided_by=SYSTEM_TIMEOUT, decided_at=now
+                )
+                expired.append(self._pendings[key])
+        return expired
+
     def touch(self) -> int:
         self._version += 1
         return self._version
@@ -223,6 +292,25 @@ CREATE TABLE IF NOT EXISTS verified_tickets (
 CREATE INDEX IF NOT EXISTS verified_tickets_by_expiry ON verified_tickets (expires_at);
 """
 """표 확인 기록 (#372) — ``IF NOT EXISTS`` 라 이 표가 없는 옛 파일도 열 때 만들어진다."""
+
+_PENDING_TABLE = """
+CREATE TABLE IF NOT EXISTS pending_asks (
+    pending_id     TEXT PRIMARY KEY,
+    agent          TEXT NOT NULL,
+    kind           TEXT NOT NULL,
+    target         TEXT NOT NULL,
+    summary        TEXT NOT NULL,
+    claimed_run_id TEXT,
+    created_at     REAL NOT NULL,
+    deadline       REAL NOT NULL,
+    status         TEXT NOT NULL,
+    decided_by     TEXT,
+    decided_at     REAL,
+    reason         TEXT
+);
+CREATE INDEX IF NOT EXISTS pending_asks_by_status ON pending_asks (status, deadline);
+"""
+"""붙잡힌 호출 (#1072)."""
 
 _SCHEMA = (
     """
@@ -267,6 +355,7 @@ CREATE TABLE IF NOT EXISTS registry_version (
 INSERT OR IGNORE INTO registry_version (id, version) VALUES (1, 0);
 """
     + _VERIFIED_TABLE
+    + _PENDING_TABLE
 )
 
 
@@ -491,6 +580,63 @@ class SqliteAccessStore:
             ).fetchone()
         return VerifiedTicket(**dict(row)) if row else None
 
+    def put_pending(self, ask: PendingAsk) -> None:
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT INTO pending_asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    ask.pending_id,
+                    ask.agent,
+                    ask.kind.value,
+                    ask.target,
+                    ask.summary,
+                    ask.claimed_run_id,
+                    ask.created_at,
+                    ask.deadline,
+                    ask.status.value,
+                    ask.decided_by,
+                    ask.decided_at,
+                    ask.reason,
+                ),
+            )
+
+    def pending(self, pending_id: str) -> PendingAsk | None:
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT * FROM pending_asks WHERE pending_id = ?", (pending_id,)
+            ).fetchone()
+        return _pending(row) if row else None
+
+    def pendings(self, status: AskStatus | None = None) -> Sequence[PendingAsk]:
+        with self._reading() as conn:
+            rows = conn.execute(
+                "SELECT * FROM pending_asks WHERE ? IS NULL OR status = ? "
+                "ORDER BY created_at, pending_id",
+                (status.value if status else None,) * 2,
+            ).fetchall()
+        return [_pending(row) for row in rows]
+
+    def decide_pending(
+        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+    ) -> PendingAsk | None:
+        with self._transaction() as conn:
+            # 행은 커밋 전에 다 읽는다 — 진행 중인 RETURNING 문이 남으면 COMMIT 이 거절된다
+            rows = conn.execute(
+                "UPDATE pending_asks SET status = ?, decided_by = ?, decided_at = ?, reason = ? "
+                "WHERE pending_id = ? AND status = 'pending' AND deadline > ? RETURNING *",
+                (status.value, decided_by, now, reason, pending_id, now),
+            ).fetchall()
+        return _pending(rows[0]) if rows else None
+
+    def expire_pendings(self, now: float) -> list[PendingAsk]:
+        with self._transaction() as conn:
+            rows = conn.execute(
+                "UPDATE pending_asks SET status = 'expired', decided_by = ?, decided_at = ? "
+                "WHERE status = 'pending' AND deadline <= ? RETURNING *",
+                (SYSTEM_TIMEOUT, now, now),
+            ).fetchall()
+        return sorted((_pending(row) for row in rows), key=lambda a: (a.created_at, a.pending_id))
+
     def touch(self) -> int:
         with self._transaction() as conn:
             return _bump(conn)
@@ -514,6 +660,13 @@ def _bump(conn: sqlite3.Connection) -> int:
         raise sqlite3.DatabaseError("registry version row is missing")
     row = conn.execute("SELECT version FROM registry_version WHERE id = 1").fetchone()
     return int(row["version"])
+
+
+def _pending(row: sqlite3.Row) -> PendingAsk:
+    found = dict(row)
+    return PendingAsk(
+        **found | {"kind": ResourceKind(found["kind"]), "status": AskStatus(found["status"])}
+    )
 
 
 def _rule(row: sqlite3.Row) -> Rule:

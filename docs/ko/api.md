@@ -1928,6 +1928,50 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
 돌려준다. `mcp_tool` · `egress` 만 지정할 수 있고 그 밖의 종류는 `400` (`VAL_002`) 이다. 해제는
 `DELETE /v1/access/rules/{rule_id}` 다.
 
+### `POST /v1/access/pending` — 강제 지점
+
+```json
+{"agent": "researcher", "kind": "mcp_tool", "target": "mail/send",
+ "summary": "to: ops@example.com, subject: weekly report", "claimed_run_id": "run-42"}
+```
+
+판정이 `ask` 라 강제 지점이 붙잡은 호출을 기록한다 (#1072). `201` 로 붙잡힌 호출을 돌려준다:
+`pending_id` (레지스트리가 발급), `agent`, `kind`, `target`, `summary`, `claimed_run_id`, `created_at`,
+`deadline`, `status: "pending"` 과 빈 `decided_by` · `decided_at` · `reason`. 마감은 `created_at` 에
+레지스트리 설정 `access.ask_timeout_s` (기본 300) 를 더한 것이고 호출자가 고르지 않는다. `mcp_tool` ·
+`egress` 만 붙잡을 수 있다 (`400` `VAL_002`). `summary` 는 신뢰하지 않는 글이다 — 레지스트리가 비밀값으로
+보이는 값을 가리고 1000자로 자르며 로그에 싣지 않는다. `claimed_run_id` 는 agentd 가 **주장한** 값이다 —
+인증되지 않았고 run 저장소와 대조하지 않는다. 운영자가 보는 단서다. 식별자는 평소 규칙을 따르고 틀리면
+값 없이 `400` (`VAL_002`) 이다.
+
+### `POST /v1/access/pending/wait` — 강제 지점
+
+```json
+{"pending_id": "8c1e…", "wait_s": 25}
+```
+
+긴 폴링이다: 결정되면, 마감이 지나면 (그때는 `expired`, `decided_by: "system:timeout"`), 또는 `wait_s`
+(양수, 30 이하) 가 지나면 (아직 `pending`) 붙잡힌 호출로 답한다. 경로가 고정이도록 id 는 본문에 싣는다.
+없는 id 는 `404` (`NF_001`).
+
+### `GET /v1/access/pending` — 운영자
+
+결정을 기다리는 호출 (`status: "pending"`) 만 오래된 순으로 `{"pending": [...]}` 에 싣는다. 마감이 지난
+호출은 목록을 읽기 전에 `expired` 가 되어 빠지고, 결정된 호출도 싣지 않는다 — 주기 태스크는 없고, 목록 ·
+결정 · 대기가 게으르게 만료시킨다.
+
+### `POST /v1/access/pending/{pending_id}/decisions` — 운영자
+
+```json
+{"verdict": "approve", "reason": "expected weekly mail"}
+```
+
+붙잡힌 호출을 승인 · 거부한다 (`verdict`: `approve` | `deny`; `reason` 은 선택, 1000자 이하, 제어 문자
+없음, 로그에 싣지 않음). `200` 으로 결정된 호출을 돌려준다 (`decided_by: "operator"`). 조건부 갱신이다 —
+두 결정 중 하나만 이기고, 진 쪽은 이미 결정되거나 만료된 호출에 대한 결정과 같이 `409` (`ACC_004`) 다. 없는
+id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outcome}` 을 한 번 세고
+`access ask decided` 를 남긴다.
+
 ### `DELETE /v1/access/rules/{rule_id}` — 운영자
 
 회수 · 물어보기를 되돌리거나 부여를 일찍 끝낸다. 기록은 `lifted_at` 이 채워진 채 남는다. 없는 id 는 `404`

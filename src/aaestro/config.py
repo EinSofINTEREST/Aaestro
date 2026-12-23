@@ -683,6 +683,16 @@ class DecisionConfig(BaseModel):
     """이름 → provider. manifest 의 ``spec.decision.provider`` 가 이 키를 가리킨다."""
 
 
+class AccessConfig(BaseModel):
+    """Access registry settings (01 Access Control)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    # access.registry.DEFAULT_ASK_TIMEOUT_S 와 같은 값 — 설정은 레지스트리를 import 하지 않는다
+    ask_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
+    """물어보기로 붙잡은 호출 (#1072) 의 마감 — 지나면 ``expired`` 이고 강제 지점은 거부한다."""
+
+
 class ObservabilityConfig(BaseModel):
     """Logging and metrics settings."""
 
@@ -708,6 +718,7 @@ class AaestroConfig(BaseModel):
     registry: RegistryConfig = Field(default_factory=RegistryConfig)
     memory: MemoryConfig = Field(default_factory=MemoryConfig)
     decision: DecisionConfig = Field(default_factory=DecisionConfig)
+    access: AccessConfig = Field(default_factory=AccessConfig)
     observability: ObservabilityConfig = Field(default_factory=ObservabilityConfig)
 
 
