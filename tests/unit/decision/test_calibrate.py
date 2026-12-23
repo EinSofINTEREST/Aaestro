@@ -16,6 +16,7 @@ from aaestro.decision.calibrate import (
     LabelSet,
     QuestionSets,
     calibrate,
+    format_report,
     on_grid,
     oracle_for,
     read_label_sets,
@@ -135,19 +136,29 @@ def test_read_label_sets_builds_state_like_a_decision_node(repo: Path):
     assert first_state == state_text(rows[0]["state"], ["second", "first"])
 
 
+GATE_ROWS = [
+    {
+        "state": {
+            "task": {"query": "send the report", "n": i},
+            "tool_call": {"name": "mcp__mail__send", "arguments": {"to": "a"}},
+        },
+        "label": i % 2 == 0,
+    }
+    for i in range(50)
+]
+
+
 async def test_read_label_sets_builds_a_tool_gate_state_like_the_gate(repo: Path):
-    """도구 게이트 조각의 질문은 운영 게이트가 provider 에 보내는 state 와 바이트 단위로 같다."""
+    """게이트 세트는 운영 게이트가 provider 에 보내는 state 와 바이트 단위로 같다."""
     from aaestro.decision.client import DecisionClient
     from aaestro.decision.uses import BoundQuestion, ToolGate, judge_tool_call
 
-    task, call = {"query": "send the report"}, {"name": "mcp__mail__send", "arguments": {"to": "a"}}
-    rows = [
-        {"state": {"task": {**task, "n": i}, "tool_call": call}, "label": i % 2 == 0}
-        for i in range(50)
-    ]
-    write_rows(repo, "gate", rows)
+    rows, call = GATE_ROWS, GATE_ROWS[0]["state"]["tool_call"]
+    write_rows(repo, "gate", rows, suffix=".tool_gate.jsonl")
     loaded, root = load(repo)
-    calibrated = read_label_sets(loaded, root, only={"gate"})["gate"].single.rows[0][0]
+    found = read_label_sets(loaded, root, only={"gate"})["gate"]
+    assert found.single is None and found.tool_gate is not None
+    calibrated = found.tool_gate.rows[0][0]
 
     fake = FakeDecisionModel({"gate": 0.5})
     gate = ToolGate(
@@ -169,7 +180,8 @@ async def test_read_label_sets_builds_a_tool_gate_state_like_the_gate(repo: Path
     assert fake.asked == [("gate", calibrated)]
 
 
-def test_read_label_sets_rejects_a_tool_gate_row_of_another_shape(repo: Path):
+def test_read_label_sets_builds_a_gate_slot_single_set_like_a_decision_node(repo: Path):
+    """조각이 게이트와 같아도 단건 세트는 노드 모양이다 — 문자열 ``tool_call`` 도 받는다."""
     rows = [
         {"state": {"task": {"n": i}, "tool_call": "a string"}, "label": i % 2 == 0}
         for i in range(50)
@@ -177,11 +189,29 @@ def test_read_label_sets_rejects_a_tool_gate_row_of_another_shape(repo: Path):
     write_rows(repo, "gate", rows)
     loaded, root = load(repo)
 
-    with pytest.raises(AaestroError) as exc:
-        read_label_sets(loaded, root, only={"gate"})
+    found = read_label_sets(loaded, root, only={"gate"})["gate"]
 
-    assert exc.value.code == ErrorCode.MOD_003
-    assert "a string" not in exc.value.message + json.dumps(exc.value.details)
+    assert found.tool_gate is None and found.single is not None
+    assert found.single.rows[0][0] == state_text(rows[0]["state"], ["task", "tool_call"])
+
+
+async def test_read_label_sets_builds_a_text_single_set_like_the_tool_result_screen(repo: Path):
+    """``{text}`` 단건 세트는 운영의 도구 결과 판별이 provider 에 보내는 state 와 같다."""
+    from aaestro.decision.client import DecisionClient
+    from aaestro.decision.uses import BoundQuestion, looks_like_instructions
+
+    rows = [{"state": {"text": f"t-{i} — é"}, "label": i % 2 == 0} for i in range(50)]
+    write_rows(repo, "screen", rows)
+    loaded, root = load(repo)
+    found = read_label_sets(loaded, root, only={"screen"})["screen"]
+    assert found.single is not None
+
+    fake = FakeDecisionModel({"screen": 0.5})
+    client = DecisionClient(provider=fake, agent="a", provider_kind="fake", model="m")
+    bound = BoundQuestion(loaded.questions["screen"], ("text",))
+    await looks_like_instructions(client, bound, text="t-0 — é", task_id="t", tool="x")
+
+    assert fake.asked == [("screen", found.single.rows[0][0])]
 
 
 def test_read_label_sets_only_reads_selected_questions(repo: Path):
@@ -544,3 +574,23 @@ async def test_report_tables_each_shape_with_the_uses_it_serves(repo: Path):
     assert entry["single"]["fingerprint"] != entry["bundled"]["fingerprint"]
     # 대역은 기억마다 그 순번의 라벨로 답한다 — 첫 라벨만 쓰면 번갈아 붙인 라벨에서 틀린다
     assert entry["bundled"]["declared"]["memory_screen"]["act"]["precision"] > 0.7
+
+
+async def test_report_tables_the_tool_gate_set_for_the_tool_gate_use_only(repo: Path):
+    write_rows(repo, "gate", GATE_ROWS, suffix=".tool_gate.jsonl")
+    write_rows(
+        repo,
+        "gate",
+        [{"state": {"task": {"n": i}, "tool_call": "x"}, "label": i % 2 == 0} for i in range(50)],
+    )
+    loaded, root = load(repo)
+    sets = read_label_sets(loaded, root, only={"gate"})
+
+    report = await calibrate(loaded, sets, oracle_for(sets), provider_name="fake", model=None)
+
+    entry = report["questions"]["gate"]
+    assert set(entry["tool_gate"]["declared"]) == {"tool_gate"}
+    assert set(entry["single"]["declared"]) == {"node"}  # 단건 세트는 게이트 구간을 내지 않는다
+    assert entry["tool_gate"]["rows"] == 50
+    assert entry["tool_gate"]["fingerprint"] != entry["single"]["fingerprint"]
+    assert "gate (predicate, tool gate, 50 rows)" in format_report(report)

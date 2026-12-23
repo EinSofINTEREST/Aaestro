@@ -1044,6 +1044,7 @@ modules/decisionsets/research-triage/0.1.0/
 └── calibration/
     ├── <question>.jsonl              # 선택 — 한 줄이 {"state": {...}, "label": ...} 인 라벨 세트
     ├── <question>.bundled.jsonl      # 선택 — 묶음 모양 세트 (회상 필터 · 회상 기억 판별), 아래 참고
+    ├── <question>.tool_gate.jsonl    # 선택 — 도구 게이트 모양 세트, 아래 참고
     └── report.json                   # `aaestro decision calibrate` 가 쓴다
 ```
 
@@ -1057,7 +1058,7 @@ modules/decisionsets/research-triage/0.1.0/
   [--target-precision 0.9] [--env] [--config-dir] [--json]` 는 질문마다 라벨 세트를 단건으로 돌려
   임계값별 (0.05 격자) 정밀도와 선언 구간을 표로 찍고 `calibration/report.json` 을 쓴다 (건수 ·
   정밀도 · 선언 구간 · 질문 선언과 라벨 파일의 `fingerprint` — state 원문은 없다. 질문마다 모양별 칸 `single` ·
-  `bundled` 와 쓰임별 선언 구간을 둔다). 라벨 세트도 검사한다
+  `bundled` · `tool_gate` 와 쓰임별 선언 구간을 둔다). 라벨 세트도 검사한다
   (`MOD_003`: 50건 이상, state 중복 없음, `predicate` 는 양쪽 라벨, `rating` / `choice` 는 모든 등급 · 보기).
   기본은 라벨을 아는 결정적 대역이라 파이프라인 검사이지 실측이 아니다 (보고서에 `provider: "fake"`,
   저장소의 예시 `report.json` 도 그 산출물이다). `--live` 만 설정의 provider 를 부르고, 비용이 들며 이그레스
@@ -1070,8 +1071,11 @@ modules/decisionsets/research-triage/0.1.0/
   위반은 `MOD_003`, 50건 최소는 라벨 붙은 기억 단위로 세고, 같은 묶음 state 의 중복은 거절하며, 참 · 거짓
   라벨이 모두 있어야 한다. 운영과 같은 조립 (질문을 기억마다 복제, ` (memory i)`) 으로 묻고, 묶음 크기가
   provider `max_questions` 를 넘거나 자르지 않은 state 가 `max_state_chars` 를 넘으면 첫 호출 전에 `DEC_003`
-  이다. 도구 게이트 질문의 보정 state 는 운영 게이트와 같은 함수로 짓는다 (`task` 객체, `tool_call:
-  {"name": 문자열, "arguments": 객체}`). 유닛 테스트는 provider 호출 없이 보고서를 읽어, 그 질문이 쓰일 수 있는
+  이다. 도구 게이트 모양은 `calibration/<question>.tool_gate.jsonl` 로 보정한다 (#989): 한 줄이
+  `{"state": {"task": <객체>, "tool_call": {"name": 문자열, "arguments": 객체}}, "label": bool}` 이고 운영
+  게이트와 같은 함수로 짓는다. 조각이 `{task, tool_call}` 인 predicate 질문만 둘 수 있다 (모양 위반은
+  `MOD_003`, 행 번호만). 단건 세트 `<question>.jsonl` 은 그 조각이어도 decision 노드 모양으로 짓는다 —
+  `tool_gate` 구간은 게이트 세트로만 보정한다. 유닛 테스트는 provider 호출 없이 보고서를 읽어, 그 질문이 쓰일 수 있는
   쓰임마다 그 모양의 세트가 있으면 실효 구간이 0.05 격자 위이고 정밀도가 0.9 (테스트 상수) 이상인지, 보고서의
   지문 · 구간이 현재 파일과 같은지 본다 — 다르면 재보정한다. `use_bands.<쓰임>` 을 적었는데 그 모양의 세트가
   없으면 실패한다.

@@ -161,7 +161,7 @@ def test_calibration_directory_entry_limit(repo: Path):
 
 
 def _full_pack(repo: Path) -> Path:
-    """질문 50개 · 라벨 세트 50개 · report.json 과 그 밖의 파일 50개로 항목 상한 (101) 을 채운다."""
+    """질문 50개 · 라벨 세트 50개 · report.json · 그 밖의 파일 100개로 항목 상한 (151) 을 채운다."""
     edit(
         repo,
         lambda q: [
@@ -180,7 +180,7 @@ def _full_pack(repo: Path) -> Path:
             json.dumps({"state": state, "label": label}) + "\n"
         )
     (directory / "report.json").write_text("{}")
-    for i in range(50):  # 묶음 세트 자리 — 이름만 세므로 .jsonl 이 아닌 파일로 채운다
+    for i in range(100):  # 묶음 · 게이트 세트 자리 — 이름만 세므로 .jsonl 이 아닌 파일로 채운다
         (directory / f"pad{i}.txt").write_text("")
     return directory
 
@@ -337,3 +337,111 @@ def test_bad_bundled_set_rejected_without_values(repo: Path, question: str, row:
     assert exc.value.code == ErrorCode.MOD_003
     assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)
     assert exc.value.details["question"] == question
+
+
+# --- 게이트 라벨 세트 (#989) · 세 스캐너 공통 경로 ------------------------------------------
+
+
+def write_gate(repo: Path, question: str, rows: list) -> None:
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    (pack_dir(repo) / "calibration" / f"{question}.tool_gate.jsonl").write_text(text)
+
+
+GATE_ROW = {
+    "state": {"task": {"q": "SECRET"}, "tool_call": {"name": "send", "arguments": {"to": "x"}}},
+    "label": True,
+}
+
+
+def test_tool_gate_set_loads_for_the_tool_gate_question(repo: Path):
+    write_gate(repo, "tool_call_fits_task", [GATE_ROW])
+
+    assert "tool_call_fits_task" in load(repo).questions
+
+
+@pytest.mark.parametrize(
+    ("question", "row"),
+    [
+        ("tool_call_fits_task", {**GATE_ROW, "label": "SECRET"}),
+        (
+            "tool_call_fits_task",
+            {
+                "state": {"task": "SECRET", "tool_call": GATE_ROW["state"]["tool_call"]},
+                "label": True,
+            },
+        ),
+        ("tool_call_fits_task", {"state": {"task": {}, "tool_call": "SECRET"}, "label": True}),
+        (
+            "tool_call_fits_task",
+            {"state": {"task": {}, "tool_call": {"name": "SECRET"}}, "label": True},
+        ),
+        (
+            "tool_call_fits_task",
+            {"state": {"task": {}, "tool_call": {"name": 1, "arguments": {}}}, "label": True},
+        ),
+        (
+            "tool_call_fits_task",
+            {
+                "state": {"task": {}, "tool_call": {"name": "n", "arguments": "SECRET"}},
+                "label": True,
+            },
+        ),
+        ("tool_call_fits_task", {**GATE_ROW, "labels": [True]}),
+        ("contains_instructions", {"state": {"text": "SECRET"}, "label": True}),  # 게이트 쓰임 없음
+    ],
+    ids=[
+        "label-not-bool",
+        "task-not-object",
+        "call-not-object",
+        "call-missing-arguments",
+        "name-not-string",
+        "arguments-not-object",
+        "extra-key",
+        "no-gate-use",
+    ],
+)
+def test_bad_tool_gate_set_rejected_without_values(repo: Path, question: str, row: dict):
+    write_gate(repo, question, [row])
+
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)
+    assert exc.value.details["question"] == question
+
+
+SHAPED_SETS = [
+    ("memory_is_relevant.bundled.jsonl", RECALL_ROW),
+    ("tool_call_fits_task.tool_gate.jsonl", GATE_ROW),
+]
+
+
+@pytest.mark.parametrize(("file", "row"), SHAPED_SETS, ids=["bundled", "tool_gate"])
+def test_shaped_set_broken_json_row_is_mod_003_without_values(repo: Path, file: str, row: dict):
+    text = json.dumps(row) + "\n" + '{"state": "SECRET", \n'
+    (pack_dir(repo) / "calibration" / file).write_text(text)
+
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "row 2 is not JSON" in exc.value.message
+    assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)
+    assert exc.value.__cause__ is None
+
+
+@pytest.mark.parametrize(("file", "row"), SHAPED_SETS, ids=["bundled", "tool_gate"])
+def test_shaped_set_over_the_row_limit_is_mod_003_without_values(repo: Path, file: str, row: dict):
+    from aaestro.modules.decisionset import MAX_CALIBRATION_ROWS
+
+    # 빈 줄도 행 수에 센다 — 크기 상한 안에서 행 수 상한을 넘긴다
+    text = json.dumps(row) + "\n" + "\n" * MAX_CALIBRATION_ROWS
+    (pack_dir(repo) / "calibration" / file).write_text(text)
+
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "too many rows" in exc.value.message
+    assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)

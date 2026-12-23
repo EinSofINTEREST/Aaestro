@@ -83,9 +83,12 @@ def label_rows(question: str, count: int = ROWS) -> list[dict[str, Any]]:
     ]
 
 
-def write_rows(repo: Path, question: str, rows: list[dict[str, Any]]) -> None:
+def write_rows(
+    repo: Path, question: str, rows: list[dict[str, Any]], *, suffix: str = ".jsonl"
+) -> None:
+    """Write a label set — ``suffix`` picks its shape (``.tool_gate.jsonl`` for the gate set)."""
     text = "".join(json.dumps(row) + "\n" for row in rows)
-    (calibration_dir(repo) / f"{question}.jsonl").write_text(text, encoding="utf-8")
+    (calibration_dir(repo) / f"{question}{suffix}").write_text(text, encoding="utf-8")
 
 
 def make_decisionset(repo: Path) -> Path:

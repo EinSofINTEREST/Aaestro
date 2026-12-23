@@ -16,10 +16,22 @@ from typing import Any
 import pytest
 import yaml
 
-from aaestro.core.decision import USE_SHAPES, Bands, Question, QuestionKind
+from aaestro.core.decision import (
+    SET_SHAPES,
+    USE_SHAPES,
+    Bands,
+    Question,
+    QuestionKind,
+    SetShape,
+)
 from aaestro.decision.calibrate import REPORT_FILE, fingerprint, on_grid
 from aaestro.decision.uses import per_memory
-from aaestro.modules.decisionset import BUNDLED_SUFFIX, DecisionsetLoader, LoadedDecisionset
+from aaestro.modules.decisionset import (
+    SET_SUFFIXES,
+    DecisionsetLoader,
+    LoadedDecisionset,
+    set_shape_of,
+)
 from aaestro.modules.registry import ModuleRegistry
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -32,8 +44,8 @@ def module_ref(report_path: Path) -> str:
     return f"decisionsets/{version_dir.parent.name}@{version_dir.name}"
 
 
-def _file(name: str, shape: str) -> str:
-    return f"{name}{BUNDLED_SUFFIX}" if shape == "bundled" else f"{name}.jsonl"
+def _file(name: str, shape: SetShape) -> str:
+    return f"{name}{SET_SUFFIXES[shape]}"
 
 
 def band_problems(
@@ -41,14 +53,14 @@ def band_problems(
 ) -> list[str]:
     """Where the declared bands are not backed by the report — empty when they are.
 
-    ``label_files`` 는 라벨 파일 이름 (``<질문>.jsonl`` · ``<질문>.bundled.jsonl``) → 바이트.
+    ``label_files`` 는 라벨 파일 이름 (``<질문>.jsonl`` · ``.bundled.jsonl`` · ``.tool_gate.jsonl``)
+    → 바이트.
     질문이 쓰일 수 있는 쓰임마다, 그 쓰임 모양의 세트가 있으면 실효 구간을 본다. 세트가 없는
     모양의 기본 구간은 보지 않지만, ``use_bands`` 로 선언한 쓰임의 세트가 없으면 실패다.
     """
     problems: list[str] = []
     for file in label_files:
-        shape = "bundled" if file.endswith(BUNDLED_SUFFIX) else "single"
-        name = file.removesuffix(BUNDLED_SUFFIX if shape == "bundled" else ".jsonl")
+        name, shape = set_shape_of(file)
         if shape not in report["questions"].get(name, {}):
             problems.append(f"{name} ({shape}): label set not in report")
     target = report["target_precision"]
@@ -58,13 +70,13 @@ def band_problems(
         problems.append(f"report target precision {target} is below {TARGET_PRECISION}")
     for name, decl in loaded.manifest.spec.questions.items():
         for use in decl.use_bands:
-            shape = "bundled" if USE_SHAPES[use].bundled else "single"
+            shape = USE_SHAPES[use].label_set
             if _file(name, shape) not in label_files:
                 problems.append(f"{name} ({use}): use_bands declared without a {shape} label set")
     for name, entry in report["questions"].items():
         question = loaded.questions[name]
         decl = loaded.manifest.spec.questions[name]
-        for shape in ("single", "bundled"):
+        for shape in SET_SHAPES:
             table = entry.get(shape)
             if table is None:
                 continue
@@ -75,7 +87,7 @@ def band_problems(
                     f"{name} ({shape}): label set or question changed since the report"
                     " — recalibrate"
                 )
-            for use in decl.usable_uses(bundled=shape == "bundled"):
+            for use in decl.usable_uses(shape=shape):
                 problems += _use_problems(
                     f"{name} ({use})", question, loaded.question(name, use).bands, table, use
                 )
@@ -276,3 +288,15 @@ def test_check_changed_use_bands_ask_for_recalibration_of_that_use(repo: Path, r
 
     assert f"{name} ({use}): declared bands changed since the report — recalibrate" in problems
     assert not about(problems, name, "single")  # 다른 쓰임 · 모양은 그대로다
+
+
+@pytest.mark.parametrize("report_path", REPORTS[:1], ids=module_ref)
+def test_check_tool_gate_use_bands_without_a_gate_set_fails(repo: Path, report_path: Path):
+    """도구 게이트 구간은 게이트 세트 (``.tool_gate.jsonl``) 로만 보정된다 — 단건 세트는 아니다."""
+    target = copied(repo, report_path)
+    set_use_bands(target, "tool_call_fits_task", {"tool_gate": {"act_at": 0.85}})
+
+    assert (
+        "tool_call_fits_task (tool_gate): use_bands declared without a tool_gate label set"
+        in check(repo, target)
+    )

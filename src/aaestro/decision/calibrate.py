@@ -1,8 +1,10 @@
 """Decisionset calibration — precision tables from labelled sets.
 
 decisionset 의 라벨 세트를 provider 로 돌려 구간별 정밀도 표를 만든다 (06 Calibration).
-단건 세트 (``<질문>.jsonl``) 는 행마다 질문 하나로, 묶음 세트 (``<질문>.bundled.jsonl``) 는
-운영의 회상 필터 · 회상 기억 판별과 같은 모양 (질문을 기억마다 복제해 한 요청) 으로 묻는다.
+단건 세트 (``<질문>.jsonl``) 는 decision 노드와 같은 모양으로, 묶음 세트
+(``<질문>.bundled.jsonl``) 는 운영의 회상 필터 · 회상 기억 판별과 같은 모양 (질문을 기억마다
+복제해 한 요청) 으로, 게이트 세트 (``<질문>.tool_gate.jsonl``) 는 운영의 도구 게이트와 같은
+모양으로 묻는다.
 report 에는 집계만 싣는다 — state 원문 · 행별 확률은 싣지 않는다.
 """
 
@@ -18,12 +20,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
-from aaestro.core.decision import Band, QuestionKind
+from aaestro.core.decision import SET_SHAPES, Band, QuestionKind, SetShape
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
 from aaestro.decision.bands import band_for
 from aaestro.decision.providers.fake import LabelOracleDecisionModel
 from aaestro.decision.uses import (
-    TOOL_GATE_SLOTS,
     memory_screen_state,
     per_memory,
     recall_state,
@@ -31,10 +32,10 @@ from aaestro.decision.uses import (
     state_text,
     tool_gate_state,
 )
-from aaestro.modules.decisionset import BUNDLED_SUFFIX, CALIBRATION_DIR
+from aaestro.modules.decisionset import CALIBRATION_DIR, SET_SUFFIXES
 
 if TYPE_CHECKING:
-    from collections.abc import Collection, Sequence
+    from collections.abc import Callable, Collection, Sequence
 
     from aaestro.core.decision import Bands, Decision, Question
     from aaestro.decision.providers.registry import DecisionProvider
@@ -74,10 +75,11 @@ class BundledSet:
 
 @dataclass(frozen=True)
 class QuestionSets:
-    """A question's label sets — single (one question per row) and bundled; either may be absent."""
+    """A question's label sets — single (node shape), bundled and tool gate; any may be absent."""
 
     single: LabelSet | None = None
     bundled: BundledSet | None = None
+    tool_gate: LabelSet | None = None
 
 
 def grid_key(threshold: float) -> str:
@@ -119,9 +121,9 @@ def read_label_sets(
     """Read the label sets, checking the calibration requirements.
 
     로더가 행 형태 · 라벨 값을 이미 검증했다 — 여기서는 보정 요건 (행 수 · 라벨 분포 · 중복)
-    만 본다. 단건 state 는 decision 노드와 같은 규칙으로 (``uses.state_text``), 도구 게이트 조각의
-    질문은 게이트와 같은 규칙으로 (``uses.tool_gate_state``) 짓는다. 묶음 state 는 회상 필터 ·
-    회상 기억 판별과 같은 함수로 짓는다 (자르지 않는다). ``only`` 가 없으면 라벨 세트가 없는
+    만 본다. 단건 state 는 decision 노드와 같은 규칙으로 (``uses.state_text``), 게이트 세트는
+    도구 게이트와 같은 함수로 (``uses.tool_gate_state``), 묶음 state 는 회상 필터 · 회상 기억
+    판별과 같은 함수로 짓는다 (자르지 않는다). ``only`` 가 없으면 라벨 세트가 없는
     질문은 건너뛰고, 있으면 그 질문들만 읽는다 (세트가 하나도 없으면 거절).
 
     Raises:
@@ -135,23 +137,26 @@ def read_label_sets(
         if only is not None and name not in only:
             continue
         decl = loaded.manifest.spec.questions[name]
-        single_path, bundled_path = (
-            directory / f"{name}.jsonl",
-            directory / f"{name}{BUNDLED_SUFFIX}",
-        )
+        paths = {shape: directory / f"{name}{suffix}" for shape, suffix in SET_SUFFIXES.items()}
+        data = {shape: path.read_bytes() for shape, path in paths.items() if path.is_file()}
         found = QuestionSets(
             single=(
-                _single_set(loaded.ref, name, question, decl, single_path.read_bytes())
-                if single_path.is_file()
+                _row_set(loaded.ref, question, decl, data["single"], _node_state)
+                if "single" in data
                 else None
             ),
             bundled=(
-                _bundled_set(loaded.ref, name, question, decl, bundled_path.read_bytes())
-                if bundled_path.is_file()
+                _bundled_set(loaded.ref, question, decl, data["bundled"])
+                if "bundled" in data
+                else None
+            ),
+            tool_gate=(
+                _row_set(loaded.ref, question, decl, data["tool_gate"], _tool_gate_state)
+                if "tool_gate" in data
                 else None
             ),
         )
-        if found.single is None and found.bundled is None:
+        if not data:
             if only is not None:
                 raise _rejected(loaded.ref, name, "no label set")
             continue
@@ -161,23 +166,23 @@ def read_label_sets(
     return sets
 
 
-def _single_set(
-    ref: str, name: str, question: Question, decl: QuestionDecl, data: bytes
+def _row_set(
+    ref: str,
+    question: Question,
+    decl: QuestionDecl,
+    data: bytes,
+    build: Callable[[dict[str, Any], Sequence[str]], str],
 ) -> LabelSet:
-    rows = [
-        (_state(ref, name, row["state"], decl.state), row["label"])
-        for row in _rows(ref, name, data)
-    ]
+    """One question per row — the single set (node shape) or the tool gate set."""
+    rows = [(build(row["state"], decl.state), row["label"]) for row in _rows(ref, question, data)]
     _check_set(ref, question, [state for state, _ in rows], [label for _, label in rows])
     return LabelSet(rows, fingerprint(question, decl.state, data))
 
 
-def _bundled_set(
-    ref: str, name: str, question: Question, decl: QuestionDecl, data: bytes
-) -> BundledSet:
+def _bundled_set(ref: str, question: Question, decl: QuestionDecl, data: bytes) -> BundledSet:
     bundles = [
         (_bundled_state(row["state"], decl.state), tuple(row["labels"]))
-        for row in _rows(ref, name, data)
+        for row in _rows(ref, question, data)
     ]
     _check_set(
         ref,
@@ -198,29 +203,20 @@ def _bundled_state(state: dict[str, Any], slots: Sequence[str]) -> str:
     return build(sys.maxsize)
 
 
-def _state(ref: str, question: str, state: dict[str, Any], slots: Sequence[str]) -> str:
-    """A row's state as the use sends it — the tool gate's shape for its slots, else the node's.
+def _node_state(state: dict[str, Any], slots: Sequence[str]) -> str:
+    """A single row's state as a decision node (and the tool-result screen) sends it."""
+    return state_text(state, slots)
 
-    도구 게이트 조각 (``task`` · ``tool_call``) 의 질문은 운영의 ``judge_tool_call`` 과 같은 함수로
-    짓는다 — 행은 ``task`` 객체와 ``tool_call: {"name": 문자열, "arguments": 객체}`` 여야 한다.
-    """
-    if frozenset(slots) != TOOL_GATE_SLOTS:
-        return state_text(state, slots)
-    task, call = state["task"], state["tool_call"]
-    if not (
-        isinstance(task, dict)
-        and isinstance(call, dict)
-        and set(call) == {"name", "arguments"}
-        and isinstance(call["name"], str)
-        and isinstance(call["arguments"], dict)
-    ):
-        raise _rejected(ref, question, "tool call row has the wrong shape")
+
+def _tool_gate_state(state: dict[str, Any], _slots: Sequence[str]) -> str:
+    """A tool gate row's state as ``judge_tool_call`` sends it — the loader checked its shape."""
+    call = state["tool_call"]
     # 자르지 않은 state — 운영도 한도 안이면 자르지 않는다
-    return tool_gate_state(task, call["name"], call["arguments"])(sys.maxsize)
+    return tool_gate_state(state["task"], call["name"], call["arguments"])(sys.maxsize)
 
 
-def _rows(ref: str, question: str, data: bytes) -> list[dict[str, Any]]:
-    """Rows split and skipped like the loader (``_scan_rows``) — what it accepts, we accept.
+def _rows(ref: str, question: Question, data: bytes) -> list[dict[str, Any]]:
+    """Rows split and skipped like the loader — what it accepts, we accept.
 
     파일 핸들과 같은 줄 나누기 (``\\n`` · ``\\r``) 다 — ``str.splitlines`` 는 문자열 안의
     U+2028 에서도 잘라 로더가 받은 행을 깬다. 로드 뒤 파일이 바뀌어도 원시 예외를 올리지 않는다.
@@ -229,7 +225,7 @@ def _rows(ref: str, question: str, data: bytes) -> list[dict[str, Any]]:
         lines = io.StringIO(data.decode("utf-8"), newline=None).readlines()
         return [json.loads(line) for line in lines if line.strip()]
     except (ValueError, RecursionError):  # UnicodeDecodeError · JSONDecodeError 포함
-        raise _rejected(ref, question, "unreadable label set") from None
+        raise _rejected(ref, question.name, "unreadable label set") from None
 
 
 def oracle_for(sets: dict[str, QuestionSets]) -> LabelOracleDecisionModel:
@@ -237,8 +233,9 @@ def oracle_for(sets: dict[str, QuestionSets]) -> LabelOracleDecisionModel:
     truth: dict[str, dict[str, bool | str | tuple[bool, ...]]] = {}
     for name, found in sets.items():
         known = truth.setdefault(name, {})
-        if found.single is not None:
-            known.update(found.single.rows)
+        for rows in (found.single, found.tool_gate):
+            if rows is not None:
+                known.update(rows.rows)
         if found.bundled is not None:
             known.update(found.bundled.bundles)
     return LabelOracleDecisionModel(truth)
@@ -259,7 +256,7 @@ def check_provider(
     """
     for name, found in sets.items():
         details = {"module_ref": loaded.ref, "question": name}
-        rows = found.single.rows if found.single is not None else []
+        rows = [row for rows in (found.single, found.tool_gate) if rows for row in rows.rows]
         bundles = found.bundled.bundles if found.bundled is not None else []
         states = [state for state, _ in rows] + [state for state, _ in bundles]
         # provider 가 보낼 수 없어 전송 전에 VAL_002 로 거절할 본문 (짝 없는 surrogate 등) 도 먼저
@@ -298,22 +295,24 @@ async def calibrate(
         question = loaded.questions[name]
         decl = loaded.manifest.spec.questions[name]
         entry: dict[str, Any] = {"kind": question.kind.value}
-        if found.single is not None:
+        row_sets: tuple[tuple[SetShape, LabelSet | None], ...] = (
+            ("single", found.single),
+            ("tool_gate", found.tool_gate),
+        )
+        for shape, rows in row_sets:
+            if rows is None:
+                continue
             answered = [
-                ((await provider.decide(state, [question]))[0], label)
-                for state, label in found.single.rows
+                ((await provider.decide(state, [question]))[0], label) for state, label in rows.rows
             ]
-            uses = {u: loaded.question(name, u).bands for u in decl.usable_uses(bundled=False)}
-            entry["single"] = {
-                **_tabulate(question, answered, uses),
-                "fingerprint": found.single.fingerprint,
-            }
+            uses = {u: loaded.question(name, u).bands for u in decl.usable_uses(shape=shape)}
+            entry[shape] = {**_tabulate(question, answered, uses), "fingerprint": rows.fingerprint}
         if found.bundled is not None:
             answered = []
             for state, labels in found.bundled.bundles:
                 decisions = await provider.decide(state, per_memory(question, len(labels)))
                 answered += zip(decisions, labels, strict=True)
-            uses = {u: loaded.question(name, u).bands for u in decl.usable_uses(bundled=True)}
+            uses = {u: loaded.question(name, u).bands for u in decl.usable_uses(shape="bundled")}
             entry["bundled"] = {
                 **_tabulate(question, answered, uses),
                 "bundles": len(found.bundled.bundles),
@@ -354,15 +353,15 @@ def format_report(report: dict[str, Any]) -> str:
     """A plain-text precision table for the terminal."""
     lines = [f"{report['module_ref']}  provider={report['provider']}  model={report['model']}"]
     for name, entry in sorted(report["questions"].items()):
-        for shape in ("single", "bundled"):
+        for shape in SET_SHAPES:
             table = entry.get(shape)
             if table is None:
                 continue
-            size = (
-                f"{table['rows']} rows"
-                if shape == "single"
-                else f"bundled, {table['rows']} memories in {table['bundles']} bundles"
-            )
+            size = f"{table['rows']} rows"
+            if shape == "tool_gate":
+                size = f"tool gate, {size}"
+            elif shape == "bundled":
+                size = f"bundled, {table['rows']} memories in {table['bundles']} bundles"
             lines += ["", f"{name} ({entry['kind']}, {size})"]
             for use, declared in sorted(table["declared"].items()):
                 lines.append(

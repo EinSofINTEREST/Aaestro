@@ -11,7 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Final, Protocol, Self
+from typing import Final, Literal, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -96,25 +96,32 @@ class Question(BaseModel):
         return self
 
 
+SetShape = Literal["single", "bundled", "tool_gate"]
+"""보정 라벨 세트의 모양 — 쓰임이 provider 에 보내는 요청 모양과 같다 (06 Calibration)."""
+
+SET_SHAPES: Final[tuple[SetShape, ...]] = ("single", "bundled", "tool_gate")
+
+
 @dataclass(frozen=True)
 class UseShape:
-    """What a decision use asks — the question kind and the state slots it fills.
+    """What a decision use asks — the question kind, the state slots and the request shape.
 
-    ``None`` 은 제한 없음 (그래프 decision 노드는 어떤 질문이든 고른다). ``bundled`` 는 질문을
-    항목마다 복제해 한 요청에 묻는 모양이다 (회상 필터 · 회상 기억 판별).
+    ``None`` 은 제한 없음 (그래프 decision 노드는 어떤 질문이든 고른다). ``label_set`` 은 그 쓰임의
+    구간을 보정하는 라벨 세트 모양이다 — ``bundled`` 는 질문을 항목마다 복제해 한 요청에 묻고
+    (회상 필터 · 회상 기억 판별), ``tool_gate`` 는 호출 이름 · 인자를 게이트 모양으로 싣는다.
     """
 
     kind: QuestionKind | None
     slots: frozenset[str] | None
-    bundled: bool
+    label_set: SetShape
 
 
 USE_SHAPES: Final[Mapping[str, UseShape]] = {
-    "recall_filter": UseShape(QuestionKind.PREDICATE, frozenset({"task", "memory"}), bundled=True),
-    "memory_screen": UseShape(QuestionKind.PREDICATE, frozenset({"text"}), bundled=True),
-    "input_screen": UseShape(QuestionKind.PREDICATE, frozenset({"text"}), bundled=False),
-    "tool_gate": UseShape(QuestionKind.PREDICATE, frozenset({"task", "tool_call"}), bundled=False),
-    "node": UseShape(None, None, bundled=False),
+    "recall_filter": UseShape(QuestionKind.PREDICATE, frozenset({"task", "memory"}), "bundled"),
+    "memory_screen": UseShape(QuestionKind.PREDICATE, frozenset({"text"}), "bundled"),
+    "input_screen": UseShape(QuestionKind.PREDICATE, frozenset({"text"}), "single"),
+    "tool_gate": UseShape(QuestionKind.PREDICATE, frozenset({"task", "tool_call"}), "tool_gate"),
+    "node": UseShape(None, None, "single"),
 }
 """쓰임 이름 (05 ``decision_use``) → 계약. decisionset 의 ``use_bands`` 키가 이 이름이다."""
 

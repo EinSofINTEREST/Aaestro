@@ -339,7 +339,8 @@ modules/decisionsets/research-triage/
     ├── decisionset.yaml       # 질문 선언 (필수)
     └── calibration/           # 구간을 정한 라벨 데이터 (권장 — 06 Calibration)
         ├── memory_is_relevant.bundled.jsonl   # 묶음 모양 라벨 세트 — 회상 필터 · 회상 기억 판별
-        ├── contains_instructions.jsonl        # 단건 모양 라벨 세트 — 도구 결과 판별 · 노드 · 도구 게이트
+        ├── contains_instructions.jsonl        # 단건 모양 라벨 세트 — 도구 결과 판별 · 노드
+        ├── tool_call_fits_task.tool_gate.jsonl # 선택 — 게이트 모양 라벨 세트 — 도구 게이트
         └── report.json        # `aaestro decision calibrate` 산출 — 구간별 정밀도 · 지문
 ```
 

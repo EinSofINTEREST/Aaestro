@@ -1150,6 +1150,7 @@ modules/decisionsets/research-triage/0.1.0/
 └── calibration/
     ├── <question>.jsonl              # optional labeled sets, one {"state": {...}, "label": ...} per line
     ├── <question>.bundled.jsonl      # optional batched sets (recall filter / recalled-memory screen), see below
+    ├── <question>.tool_gate.jsonl    # optional tool-gate sets, see below
     └── report.json                   # written by `aaestro decision calibrate`
 ```
 
@@ -1165,8 +1166,8 @@ modules/decisionsets/research-triage/0.1.0/
   [--target-precision 0.9] [--env] [--config-dir] [--json]` runs each question's labeled set one
   item at a time and prints precision per threshold (0.05 grid) plus the declared bands, then
   writes `calibration/report.json` (counts, precision, declared bands and a per-question
-  `fingerprint` of the declaration and the label file — no state text; per question a `single` and a
-  `bundled` section, and the declared bands per use). It also checks the label
+  `fingerprint` of the declaration and the label file — no state text; per question a `single`, a
+  `bundled` and a `tool_gate` section, and the declared bands per use). It also checks the label
   sets (`MOD_003`: at least 50 rows, no duplicate state, both labels for `predicate`, every level /
   option for `rating` / `choice`). By default it uses a deterministic stand-in that knows the labels —
   a pipeline check, not a measurement (the report says `provider: "fake"`, and the example
@@ -1182,8 +1183,12 @@ modules/decisionsets/research-triage/0.1.0/
   minimum counts labeled memories, a repeated batched state is rejected, and both labels must occur.
   It is asked the way production asks (the question repeated per memory, ` (memory i)` appended); a
   batch larger than the provider's `max_questions`, or an uncut state longer than `max_state_chars`,
-  is `DEC_003` before the first call. A tool-gate question's calibration state is built by the same
-  function as the live gate: `task` an object, `tool_call: {"name": string, "arguments": object}`.
+  is `DEC_003` before the first call. The tool gate's shape is calibrated from
+  `calibration/<question>.tool_gate.jsonl` (#989): one row is `{"state": {"task": <object>,
+  "tool_call": {"name": string, "arguments": object}}, "label": bool}`, built by the same function as
+  the live gate, and only a predicate question with slots `{task, tool_call}` may have one (a bad row is
+  `MOD_003`, row number only). The single set `<question>.jsonl` is always built the way a decision node
+  sends it, even for those slots — the `tool_gate` bands are calibrated only from the tool-gate set.
   A unit test reads the report with no provider call: for every use the question can serve, if a set of
   that use's shape exists the effective bands must sit on the 0.05 grid with precision at or above 0.9
   (a test constant), and the report's fingerprints and bands must match the current files — otherwise

@@ -17,7 +17,14 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aaestro.core.decision import LOCALE_PATTERN, USE_SHAPES, Bands, Question, QuestionKind
+from aaestro.core.decision import (
+    LOCALE_PATTERN,
+    USE_SHAPES,
+    Bands,
+    Question,
+    QuestionKind,
+    SetShape,
+)
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -32,10 +39,18 @@ CALIBRATION_DIR = "calibration"
 MAX_QUESTIONS = 50
 MAX_CALIBRATION_BYTES = 1024 * 1024
 MAX_CALIBRATION_ROWS = 10_000
-MAX_CALIBRATION_FILES = 2 * MAX_QUESTIONS + 1
-"""질문마다 단건 · 묶음 세트가 하나씩이고 `calibrate` 가 쓰는 report.json 하나가 더 있다."""
+MAX_CALIBRATION_FILES = 3 * MAX_QUESTIONS + 1
+"""질문마다 단건 · 묶음 · 게이트 세트가 하나씩이고 `calibrate` 가 쓰는 report.json 하나가 더."""
 BUNDLED_SUFFIX = ".bundled.jsonl"
 """묶음 모양 (질문을 항목마다 복제해 한 요청에 묻는다) 의 라벨 세트 — ``<질문>.bundled.jsonl``."""
+TOOL_GATE_SUFFIX = ".tool_gate.jsonl"
+"""도구 게이트 모양 (태스크 입력 + 호출 이름 · 인자) 의 라벨 세트 — ``<질문>.tool_gate.jsonl``."""
+SET_SUFFIXES: dict[SetShape, str] = {
+    "single": ".jsonl",
+    "bundled": BUNDLED_SUFFIX,
+    "tool_gate": TOOL_GATE_SUFFIX,
+}
+"""세트 모양 → 파일 접미사 (``<질문><접미사>``)."""
 
 _IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -98,17 +113,17 @@ class QuestionDecl(BaseModel):
                 raise ValueError("use_bands names a use that fills other state slots")
         return self
 
-    def usable_uses(self, *, bundled: bool) -> tuple[str, ...]:
-        """Uses that can ask this question in the given shape (kind and state slots match).
+    def usable_uses(self, *, shape: SetShape) -> tuple[str, ...]:
+        """Uses calibrated by a label set of ``shape`` that can ask this question.
 
-        단건 (``bundled=False``) 이면 그래프 decision 노드 (``node``) 는 늘 든다.
+        종류 · state 조각이 쓰임 계약과 맞는 것만. 단건이면 decision 노드 (``node``) 는 늘 든다.
         """
         return tuple(
             use
-            for use, shape in USE_SHAPES.items()
-            if shape.bundled is bundled
-            and (shape.kind is None or shape.kind is self.kind)
-            and (shape.slots is None or shape.slots == set(self.state))
+            for use, contract in USE_SHAPES.items()
+            if contract.label_set == shape
+            and (contract.kind is None or contract.kind is self.kind)
+            and (contract.slots is None or contract.slots == set(self.state))
         )
 
     def to_question(self, name: str, default_bands: Bands, use: str | None = None) -> Question:
@@ -217,47 +232,58 @@ def _label_ok(decl: QuestionDecl, label: Any) -> bool:
     return isinstance(label, str) and label in (decl.levels or decl.options)
 
 
-def _check_calibration_file(
-    ref: str,
-    path: Path,
-    question: str,
-    decl: QuestionDecl,
-    scan: Callable[[str, Path, str, QuestionDecl], None],
-) -> None:
+def set_shape_of(file_name: str) -> tuple[str, SetShape]:
+    """The question name and set shape of a ``.jsonl`` label file name."""
+    for shape in ("bundled", "tool_gate"):
+        suffix = SET_SUFFIXES[shape]
+        if file_name.endswith(suffix):
+            return file_name.removesuffix(suffix), shape
+    return file_name.removesuffix(SET_SUFFIXES["single"]), "single"
+
+
+RowCheck = Callable[[Any], str | None]
+"""한 행 (해석한 JSON) 의 모양 검사 — 위반이면 사유 (값 없이), 맞으면 ``None``."""
+
+
+def _check_calibration_file(ref: str, path: Path, question: str, check: RowCheck) -> None:
+    """파일 검사 · 행 수 · JSON 해석은 세 모양이 같고, 행 모양만 ``check`` 가 가른다."""
     try:
-        scan(ref, path, question, decl)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CALIBRATION_BYTES:
+            raise _bad_calibration(ref, question, "not a regular file within the size limit")
+        with path.open(encoding="utf-8") as handle:
+            for number, line in enumerate(handle, start=1):
+                if number > MAX_CALIBRATION_ROWS:
+                    raise _bad_calibration(ref, question, "too many rows")
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError):
+                    raise_detached(_bad_calibration(ref, question, f"row {number} is not JSON"))
+                problem = check(row)
+                if problem is not None:
+                    raise _bad_calibration(ref, question, f"row {number} {problem}")
     except OSError:
         raise_detached(_bad_calibration(ref, question, "unreadable file"))
     except UnicodeDecodeError:
         raise_detached(_bad_calibration(ref, question, "not valid UTF-8"))
 
 
-def _scan_rows(ref: str, path: Path, question: str, decl: QuestionDecl) -> None:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CALIBRATION_BYTES:
-        raise _bad_calibration(ref, question, "not a regular file within the size limit")
+def _single_row(decl: QuestionDecl) -> RowCheck:
     wanted = set(decl.state)
-    with path.open(encoding="utf-8") as handle:
-        for number, line in enumerate(handle, start=1):
-            if number > MAX_CALIBRATION_ROWS:
-                raise _bad_calibration(ref, question, "too many rows")
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except (ValueError, RecursionError):
-                raise_detached(_bad_calibration(ref, question, f"row {number} is not JSON"))
-            if not (
-                isinstance(row, dict)
-                and set(row) == {"state", "label"}
-                and isinstance(row["state"], dict)
-                and set(row["state"]) == wanted
-            ):
-                raise _bad_calibration(ref, question, f"row {number} has the wrong shape")
-            if not _label_ok(decl, row["label"]):
-                raise _bad_calibration(
-                    ref, question, f"row {number} label is outside the declaration"
-                )
+
+    def check(row: Any) -> str | None:
+        if not (
+            isinstance(row, dict)
+            and set(row) == {"state", "label"}
+            and isinstance(row["state"], dict)
+            and set(row["state"]) == wanted
+        ):
+            return "has the wrong shape"
+        return None if _label_ok(decl, row["label"]) else "label is outside the declaration"
+
+    return check
 
 
 def _strings(value: Any) -> bool:
@@ -279,27 +305,49 @@ def _bundle_ok(slots: set[str], state: Any, labels: Any) -> bool:
     )
 
 
-def _scan_bundles(ref: str, path: Path, question: str, decl: QuestionDecl) -> None:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CALIBRATION_BYTES:
-        raise _bad_calibration(ref, question, "not a regular file within the size limit")
+def _bundled_row(decl: QuestionDecl) -> RowCheck:
     slots = set(decl.state)
-    with path.open(encoding="utf-8") as handle:
-        for number, line in enumerate(handle, start=1):
-            if number > MAX_CALIBRATION_ROWS:
-                raise _bad_calibration(ref, question, "too many rows")
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except (ValueError, RecursionError):
-                raise_detached(_bad_calibration(ref, question, f"row {number} is not JSON"))
-            if not (
-                isinstance(row, dict)
-                and set(row) == {"state", "labels"}
-                and _bundle_ok(slots, row["state"], row["labels"])
-            ):
-                raise _bad_calibration(ref, question, f"bundled row {number} has the wrong shape")
+
+    def check(row: Any) -> str | None:
+        if (
+            isinstance(row, dict)
+            and set(row) == {"state", "labels"}
+            and _bundle_ok(slots, row["state"], row["labels"])
+        ):
+            return None
+        return "is not a well-formed bundle"
+
+    return check
+
+
+def _tool_gate_row(decl: QuestionDecl) -> RowCheck:
+    """``{state: {task: 객체, tool_call: {name: 문자열, arguments: 객체}}, label: bool}``."""
+
+    def check(row: Any) -> str | None:
+        if not (isinstance(row, dict) and set(row) == {"state", "label"}):
+            return "is not a well-formed tool call"
+        state = row["state"]
+        call = state.get("tool_call") if isinstance(state, dict) else None
+        if not (
+            isinstance(state, dict)
+            and set(state) == {"task", "tool_call"}
+            and isinstance(state["task"], dict)
+            and isinstance(call, dict)
+            and set(call) == {"name", "arguments"}
+            and isinstance(call["name"], str)
+            and isinstance(call["arguments"], dict)
+        ):
+            return "is not a well-formed tool call"
+        return None if _label_ok(decl, row["label"]) else "label is outside the declaration"
+
+    return check
+
+
+_ROW_CHECKS: dict[SetShape, Callable[[QuestionDecl], RowCheck]] = {
+    "single": _single_row,
+    "bundled": _bundled_row,
+    "tool_gate": _tool_gate_row,
+}
 
 
 def _bounded_listing(ref: str, directory: Path) -> list[Path]:
@@ -343,13 +391,11 @@ class DecisionsetLoader:
             for entry in _bounded_listing(ref, directory):
                 if entry.suffix != ".jsonl":
                     continue  # report.json 등 다른 산출물은 이 검증의 대상이 아니다
-                bundled = entry.name.endswith(BUNDLED_SUFFIX)
-                name = entry.name[: -len(BUNDLED_SUFFIX)] if bundled else entry.stem
+                name, shape = set_shape_of(entry.name)
                 decl = spec.questions.get(name)
                 if decl is None:
                     raise _bad_calibration(ref, name, "set for an undeclared question")
-                if bundled and not decl.usable_uses(bundled=True):
-                    raise _bad_calibration(ref, name, "bundled set for a question no use bundles")
-                scan = _scan_bundles if bundled else _scan_rows
-                _check_calibration_file(ref, entry, name, decl, scan)
+                if not decl.usable_uses(shape=shape):
+                    raise _bad_calibration(ref, name, f"{shape} set for a question no use asks")
+                _check_calibration_file(ref, entry, name, _ROW_CHECKS[shape](decl))
         return LoadedDecisionset(ref=ref, manifest=manifest, questions=questions)
