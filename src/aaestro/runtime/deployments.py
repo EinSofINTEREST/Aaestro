@@ -53,7 +53,7 @@ from aaestro.decision import (
     DECISION_URL_ENV,
 )
 from aaestro.protocols.a2a.allowlist import ALLOW_TOKEN_MODE_ENV, admit_token_mode
-from aaestro.protocols.mcp.transport import MCP_PROXY_URL_ENV
+from aaestro.protocols.mcp.transport import ACCESS_ASK_TIMEOUT_ENV, MCP_PROXY_URL_ENV
 from aaestro.resilience import retrying
 from aaestro.resilience import settle_thread as _settle
 from aaestro.runtime.docker.engine import AGENT_LABEL, ContainerHandle
@@ -3248,6 +3248,8 @@ class EgressEndpoints:
     """설정 ``decision.providers`` 의 이름 → 어댑터 kind (#595) — 결정 provider 도 프록시가 종단."""
     decision_timeout_s: float = 5.0
     """설정 ``decision.timeout_s`` — agentd 는 설정 파일을 읽지 않는다."""
+    ask_timeout_s: float = 300.0
+    """설정 ``access.ask_timeout_s`` — 프록시의 `ask` 보류 상한 (agentd 원격 MCP 상한이 따른다)."""
 
     def env_for(self, agent: str, credential: str) -> dict[str, str]:
         """이 에이전트의 외부 호출 배선 — 프록시 자격은 **그 에이전트의 신원**이다."""
@@ -3264,6 +3266,7 @@ class EgressEndpoints:
             "ANTHROPIC_BASE_URL": f"{self.providers_url.rstrip('/')}/anthropic",
             # 원격 MCP 서버도 프록시가 종단한다 — 도구 단위 판정과 자격 주입 (#282)
             MCP_PROXY_URL_ENV: f"{self.providers_url.rstrip('/')}/mcp",
+            ACCESS_ASK_TIMEOUT_ENV: str(self.ask_timeout_s),
             # 키 자리에 신원을 싣는다 — 프록시가 떼고 진짜 키를 붙인다
             "ANTHROPIC_API_KEY": credential,
             # OpenAI 호환 provider 도 같은 방식이다 — 주소는 프록시 종단 창구, 키 자리는 신원

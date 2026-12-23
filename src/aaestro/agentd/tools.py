@@ -72,7 +72,10 @@ class AgentToolRegistry:
     def timeout_for(self, name: str) -> float:
         """선언된 tool 상한 — 미선언이면 0 이고 호출자가 기본값을 고른다."""
         skill = self._skills.get(name)
-        return skill.timeout_s if skill is not None else 0.0
+        if skill is not None:
+            return float(skill.timeout_s)
+        # 프록시가 ask 판정을 붙잡는 원격 MCP 도구 — 보류가 TO_002 로 끊기지 않게 (#1073)
+        return self.mcp.held_timeout_for(name) if self.mcp is not None else 0.0
 
     async def call(self, name: str, arguments: Mapping[str, Any], ctx: SkillContext) -> Any:
         """Execute one tool.

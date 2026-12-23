@@ -61,6 +61,8 @@ def build_mcp_client(
             agent=agent,
             details={"setting": DEPLOYMENT_ID_ENV},
         )
+    # 프록시가 없어도 값은 검증한다 — 적용만 프록시 배포로 한정
+    ask_hold = _ask_hold(env, agent)
     return McpClient(
         agent=agent,
         transports=TransportSelector(
@@ -77,7 +79,31 @@ def build_mcp_client(
             ),
         ),
         metrics=metrics,
+        ask_hold_s=ask_hold if env.get(MCP_PROXY_URL_ENV) else None,
     )
+
+
+def _ask_hold(env: Mapping[str, str], agent: str) -> float | None:
+    """`ACCESS_ASK_TIMEOUT_ENV` — 없으면 None, 수가 아니거나 양의 유한수가 아니면 ``CFG_001``."""
+    from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+    from aaestro.protocols.mcp.transport import ACCESS_ASK_TIMEOUT_ENV
+
+    raw = env.get(ACCESS_ASK_TIMEOUT_ENV)
+    if raw is None:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        value = 0.0
+    if not 0 < value < float("inf"):
+        raise AaestroError(
+            category=ErrorCategory.CONFIG,
+            code=ErrorCode.CFG_001,
+            message="access ask timeout from the runtime is malformed",
+            agent=agent,
+            details={"setting": ACCESS_ASK_TIMEOUT_ENV},
+        )
+    return value
 
 
 def _sidecar_hosts(raw: str | None, agent: str) -> dict[str, str] | None:

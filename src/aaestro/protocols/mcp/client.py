@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from aaestro.core.errors import AaestroError
+from aaestro.core.manifest import McpTransport
 from aaestro.core.tools import (
     MCP_TOOL_PREFIX,
     UNREGISTERED_TOOL_CODES,
@@ -22,6 +23,7 @@ from aaestro.core.tools import (
 from aaestro.protocols.mcp.errors import unknown_tool
 from aaestro.protocols.mcp.session import (
     DEFAULT_STARTUP_TIMEOUT_S,
+    DEFAULT_TOOL_TIMEOUT_S,
     McpSession,
     ToolResult,
 )
@@ -36,6 +38,9 @@ if TYPE_CHECKING:
     from aaestro.protocols.mcp.transport import TransportSelector
 
 log = structlog.get_logger(__name__)
+
+ASK_HOLD_MARGIN_S = 30.0
+"""보류 상한에 더하는 여유 — 프록시의 결정 롱폴링 한 번 (25초) 과 요청 지연을 덮는다 (#1073)."""
 
 
 @dataclass
@@ -52,6 +57,8 @@ class McpClient:
     # 주입 지점은 하나다 — telemetry 와 metrics 를 따로 받으면 한쪽만 주입됐을 때
     # 계측이 조용히 반쪽이 되거나 서로 다른 registry 로 흩어진다
     metrics: Metrics | None = None
+    ask_hold_s: float | None = None
+    """프록시가 `ask` 호출을 붙잡는 상한 — 프록시를 거치는 (원격) 서버의 도구 상한이 이를 견딘다."""
     _telemetry: McpTelemetry | None = field(default=None, init=False)
 
     def __post_init__(self) -> None:
@@ -85,11 +92,24 @@ class McpClient:
             transport=self.transports.for_spec(spec),
             agent=self.agent,
             startup_timeout_s=timeout_s,
+            tool_timeout_s=self.tool_timeout_for(spec) or DEFAULT_TOOL_TIMEOUT_S,
             metrics=self.metrics,
         )
         tools = await session.initialize()
         self.sessions[spec.name] = session
         return tools
+
+    def tool_timeout_for(self, spec: McpServerSpec) -> float:
+        """보류를 견뎌야 하는 서버의 도구 상한 — 아니면 0 (stdio 는 프록시를 거치지 않는다)."""
+        if self.ask_hold_s is None or spec.transport is McpTransport.STDIO:
+            return 0.0
+        return max(DEFAULT_TOOL_TIMEOUT_S, self.ask_hold_s + ASK_HOLD_MARGIN_S)
+
+    def held_timeout_for(self, name: str) -> float:
+        """네임스페이스 tool 이름의 보류 견디는 상한 — 해당 없으면 0."""
+        parts = split_namespaced(name)
+        session = self.sessions.get(parts[0]) if parts else None
+        return 0.0 if session is None else self.tool_timeout_for(session.spec)
 
     def schemas(self) -> dict[str, dict[str, Any]]:
         """Namespaced tool name to its input schema.
