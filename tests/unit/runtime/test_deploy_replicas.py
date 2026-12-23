@@ -244,3 +244,24 @@ async def test_replicas_wiring_failure_returns_ports(workspace, docker, healthy,
     assert deployer.launcher.sidecars_reserved == {}
     assert docker.created == []
     await deployer.launcher.stop_all()
+
+
+async def test_replicas_health_timeout_names_each_agent_once(manager, workspace, monkeypatch):  # noqa: F811
+    """준비되지 않은 레플리카 셋은 RT_002 의 ``pending`` 에 에이전트 이름 한 번이다."""
+    from aaestro.core.agent import HealthState, HealthStatus
+    from aaestro.core.errors import ErrorCode
+    from aaestro.runtime.control import ControlClient
+
+    async def sick(self: ControlClient) -> HealthStatus:
+        return HealthStatus(status=HealthState.UNHEALTHY)
+
+    monkeypatch.setattr(ControlClient, "health", sick)
+    replicated(workspace, "alpha", 3)
+    manager.ready_timeout_s = 0.0  # 첫 확인에서 기한이 지난다
+
+    with pytest.raises(AaestroError) as excinfo:
+        await manager.deploy("two")
+
+    assert excinfo.value.code == ErrorCode.RT_002
+    assert excinfo.value.details["pending"] == ["alpha", "beta"]
+    await manager.launcher.stop_all()

@@ -3097,7 +3097,10 @@ class DeploymentManager:
     async def _wait_ready(self, launched: Sequence[LaunchedAgent]) -> None:
         deadline = self.clock() + self.ready_timeout_s
         while True:
-            pending = [a.agent for a in launched if not a.lifecycle.accepts_tasks]
+            # 레플리카마다 같은 이름이 나온다 — 이름 목록 모양은 지키고 순서 유지로 한 번씩 (#853)
+            pending = list(
+                dict.fromkeys(a.agent for a in launched if not a.lifecycle.accepts_tasks)
+            )
             if not pending:
                 return
             if self.clock() >= deadline:
