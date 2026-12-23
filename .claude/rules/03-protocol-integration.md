@@ -102,9 +102,10 @@ spec:
      카드 둘 (Control `/v1/card` ·
      A2A well-known) 은 push 를 광고하지 않는다 — push 설정 요청을 전부 거절하므로
 2. **Discovery**: 에이전트는 peer 의 주소를 직접 알지 못한다 —
-   `AgentContext.peers` 로 주입된 (allowlist 기반) 목록만 조회 가능. 주입하는 주소 (`AAESTRO_A2A_PEERS`) 는 피호출자 **레플리카 0** 의
-   이름 · 포트다 — A2A 수신은 레플리카 0 에 몰리고 레플리카 0 이 Unhealthy 인 동안 그 호출은 실패한다 (알려진 한계,
-   레플리카 분산은 후속). 권한 에이전트 조회도 레플리카 0 기준이다 (#853)
+   `AgentContext.peers` 로 주입된 (allowlist 기반) 목록만 조회 가능. 주입하는 주소 (`AAESTRO_A2A_PEERS`) 는
+   `name=host:port|host:port,...` — 피호출자 **레플리카 전부** 를 레플리카 순서로 싣는다 (레플리카 1 이면 이전 형식과 같다).
+   빈 항목 · 깨진 항목 · 중복 이름은 agentd 기동이 `CFG_001` 로 거절한다 (위치만 싣는다). 권한 에이전트 조회도
+   처음 찾은 READY 배포의 정지되지 않은 레플리카 전부다 (#853)
 3. **No Transitive Calls**: A 가 B 를 호출하고 B 가 C 를 호출하는 것은 각각의 선언이 있을 때만
    가능 — caller 의 권한이 전파되지 않는다
 4. **Timeout & Retry**: A2A 호출은 timeout 필수 (기본 120s), 재시도는 caller 의
@@ -112,6 +113,12 @@ spec:
    위임 태스크의 마감 (`config.timeout_s`) 은 호출 timeout 이하로 실려 가고, 피호출자는 본문의
    `config` 중 그 값 하나만 읽어 자기 상한을 **줄이기만** 한다 — 호출자가 포기한 태스크가 피호출자에서
    끝까지 돌지 않게 (#395). 양수가 아니면 `VAL_002`
+   - **레플리카 선택과 넘어가기** (#853): 호출자는 위임 `task_id` 의 rendezvous 해시 (`core.routing.rendezvous`,
+     노드 태스크와 같은 함수) 로 집 레플리카부터 순위를 매기고, 고른 레플리카가 **전송 전 도달 불가** (`A2A_002`) 일 때만
+     다음 순위로 넘어간다 (최대 레플리카 수, 넘어갈 때마다 WARN). `A2A_003` (cutoff 포함) · 4xx · `A2A_004` · `A2A_005` ·
+     `ACC_002` 는 넘어가지 않는다. circuit breaker 는 edge 별 그대로 — 모든 후보가 실패할 때만 센다.
+     알려진 한계: 집에서 끊긴 (cutoff) 위임을 다시 부를 때 집이 `A2A_002` 면 다음 레플리카에서 겹쳐 실행될 수 있다
+     (합류 · 완료 캐시는 레플리카마다)
 5. **Depth Limit**: A2A 호출 체인 깊이 상한 (기본 3) — `TraceContext.depth` 로 전파/검증,
    초과 시 `A2A_005` (순환 위임 방지)
 6. **Peer Symmetry (우열 없음)**: A2A 연결에 상위/하위 개념이 없다 — 호출 방향은
@@ -122,6 +129,7 @@ spec:
    `A2A_004`. 그룹은 리소스 스코프, 연결은 그래프 배선 — 두 축은 직교한다
 8. **Task Id Is Caller-Chosen**: A2A 태스크의 `task_id` 는 보낸 쪽이 고른다. 프레임워크는 그 값이
    다른 호출자에게 추측 불가능하다고 가정하지 않는다. 그래서 피호출자는
+   (레플리카를 `task_id` 로 고정하는 이유도 이것이다 — 같은 위임이 같은 레플리카로 가야 (호출자, `task_id`) 합류 · 완료 캐시가 성립한다. AgentCard · SDK 클라이언트는 레플리카마다 둔다 — 카드 URL 이 레플리카 자기 주소다)
    - **본문을 형식으로 거른다**: peer 본문의 식별자 (`task_id`, `run_id`, `node_id`, `trace` 의
      `trace_id` · `span_id` · `graph`) 는 문자열 · 비어 있지 않음 · 128자 이하 · 출력 가능한 문자만 ·
      앞뒤 공백 없음. 본문이 JSON 객체가 아니거나 필드 형태가 틀리면 `VAL_002`, 필수 필드가 없으면
@@ -430,6 +438,9 @@ log.info(
 ```
 
 - **A2A**: caller, callee, a2a_task_id, duration_ms, status
+- **A2A 수신**: 피호출자 서버는 받은 태스크가 끝날 때 INFO `a2a inbound task completed`
+  (`a2a_callee`, `a2a_task_id`, `status`, `duration_ms`; `a2a_caller` 는 레지스트리가 확인한 호출자일 때만) 를 남긴다 —
+  어느 레플리카가 받았는지 운영자가 센다 (#853)
 - **MCP**: mcp_server, tool, duration_ms, status
 - 메트릭: `aaestro_a2a_calls_total{caller,callee,status}`,
   `aaestro_mcp_tool_calls_total{agent,server,tool,status}`

@@ -637,9 +637,12 @@ other; `agents` has one entry per replica. If any replica fails to start or to b
 whole deployment is rolled back and ends `failed` (#853 · #816). The group quota counts N replicas'
 resources plus one sidecar set (replicas of an agent share its sidecars), and each replica of an
 agent that exposes A2A takes its own port from `protocols.a2a.port_range` — the validation's port
-capacity check sums the replicas, not the agents. The peer address a caller is given for an A2A callee
-is that callee's **replica 0**, so inbound A2A calls all land on replica 0 and fail while it is
-unhealthy (known limitation). Control API routing (direct requests, graph node tasks) considers every
+capacity check sums the replicas, not the agents. The peer addresses a caller is given for an A2A callee
+(`AAESTRO_A2A_PEERS`, `name=host:port|host:port,...`) cover **all** of that callee's replicas. The caller
+picks a replica by rendezvous hash of the delegation `task_id`, so the same delegation reaches the same
+replica, and moves to the next-ranked replica only when the chosen one is unreachable before sending
+(`A2A_002`) (#853). A delegation cut off mid-flight and retried may run twice if its home replica is then
+unreachable (known limitation). The callee logs INFO `a2a inbound task completed` per received task. Control API routing (direct requests, graph node tasks) considers every
 ready replica.
 
 `status` is one of:
