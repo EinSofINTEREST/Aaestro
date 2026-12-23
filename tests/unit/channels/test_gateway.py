@@ -297,7 +297,7 @@ async def test_run_restart_replayed_button_press_is_dropped_not_submitted(
     adapter = FakeAdapter()
 
     async with running(gateway_for(adapter, store, control, metrics)):
-        await until(lambda: count(metrics, "inbound", "completed") == 1)
+        await until(lambda: count(metrics, "inbound", "denied") == 1)
 
     assert plane.requests == []
     assert adapter.sent == []

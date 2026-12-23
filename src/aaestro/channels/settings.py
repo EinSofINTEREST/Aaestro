@@ -26,7 +26,11 @@ REGISTRY_ROOT_ENV_PREFIX = "AAESTRO_REGISTRY_ROOT_"
 """이그레스 프록시와 같은 이름 — 배포가 같은 루트를 실어 준다.
 
 ``egress.__main__`` 은 import 하지 않는다 (경계 밖 패키지)."""
-KNOWN_CHANNEL_ENV = frozenset({CONTROL_URL_ENV, TOKEN_ENV, STORE_ENV, TELEGRAM_API_BASE_ENV})
+UI_URL_ENV = "AAESTRO_CHANNEL_UI_URL"
+"""선택 — 승인 게이트 알림에 싣는 UI 첫 화면 주소 (run 딥링크는 없다)."""
+KNOWN_CHANNEL_ENV = frozenset(
+    {CONTROL_URL_ENV, TOKEN_ENV, STORE_ENV, TELEGRAM_API_BASE_ENV, UI_URL_ENV}
+)
 
 
 @dataclass(frozen=True)
@@ -39,6 +43,7 @@ class ChannelSettings:
     repo_root: str
     registry_roots: dict[str, str]
     telegram_api_base: str | None = None
+    ui_url: str | None = None
 
 
 def channel_settings(environ: Mapping[str, str]) -> ChannelSettings:
@@ -60,6 +65,9 @@ def channel_settings(environ: Mapping[str, str]) -> ChannelSettings:
     api_base = environ.get(TELEGRAM_API_BASE_ENV, "").strip() or None
     if api_base is not None and not _is_http_url(api_base):
         raise config_error("telegram api base must be an http(s) url", [TELEGRAM_API_BASE_ENV])
+    ui_url = environ.get(UI_URL_ENV, "").strip() or None
+    if ui_url is not None and not _is_http_url(ui_url):
+        raise config_error("ui url must be an http(s) url", [UI_URL_ENV])
     return ChannelSettings(
         control_url=environ[CONTROL_URL_ENV].strip(),
         token=environ[TOKEN_ENV].strip(),
@@ -67,6 +75,7 @@ def channel_settings(environ: Mapping[str, str]) -> ChannelSettings:
         repo_root=environ[REPO_ROOT_ENV].strip(),
         registry_roots=_registry_roots(environ),
         telegram_api_base=api_base,
+        ui_url=ui_url,
     )
 
 

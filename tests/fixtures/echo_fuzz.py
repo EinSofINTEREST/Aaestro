@@ -153,7 +153,7 @@ RICH_CHANNEL: dict[str, Any] = {
     "spec": {
         "platform": "slack",
         "secrets": {"app": "SLACK_APP_TOKEN", "bot": "SLACK_BOT_TOKEN"},
-        "users": {"allow": ["U001", "U002"]},
+        "users": {"allow": ["U001", "U002"], "approvers": ["U001"]},
         "bindings": [
             {
                 "match": {"chat": "C001"},
@@ -162,7 +162,7 @@ RICH_CHANNEL: dict[str, Any] = {
                     "input_key": "query",
                     "result_key": "report",
                 },
-                "deliver": ["run_result", "run_failed"],
+                "deliver": ["run_result", "run_failed", "approval_request"],
             },
             {
                 "match": {"direct": True},

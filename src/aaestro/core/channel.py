@@ -100,7 +100,7 @@ class BindingTarget(BaseModel):
         return self
 
 
-DeliverKind = Literal["run_result", "run_failed"]
+DeliverKind = Literal["run_result", "run_failed", "approval_request"]
 """채널이 대화로 보내는 run 결말의 종류 — 선언한 것만 보낸다."""
 
 
@@ -128,6 +128,16 @@ class ChannelUsers(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
 
     allow: tuple[Identifier, ...]
+    approvers: tuple[Identifier, ...] = ()
+    """Who may press approve / reject on a gate notice — a subset of ``allow``; empty = none."""
+
+    @model_validator(mode="after")
+    def _approvers_allowed(self) -> ChannelUsers:
+        if len(set(self.approvers)) != len(self.approvers):
+            raise ValueError("approvers repeats a user")
+        if not set(self.approvers) <= set(self.allow):
+            raise ValueError("approvers must be a subset of allow")
+        return self
 
 
 class ChannelSpec(BaseModel):

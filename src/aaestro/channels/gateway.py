@@ -9,16 +9,19 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
 import structlog
 
-from aaestro.channels.platforms.base import OutboundMessage
+from aaestro.channels.platforms.base import Button, OutboundMessage
 from aaestro.channels.store import CLOSED, RETRY, SEND_FAILED, SENT
 from aaestro.core.agent import TaskStatus
 from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCode, require_encodable
+from aaestro.core.identifiers import identifier_problem
 from aaestro.resilience import retrying
 
 if TYPE_CHECKING:
@@ -52,6 +55,11 @@ RUN_ENDED = frozenset({"completed", "failed", "stopped", "halted"})
 """감시를 끝내는 run 상태 — completed · failed 만 보낼 수 있고 나머지는 보내지 않고 닫는다."""
 UNSENT_CAUSES = frozenset({"ConnectError", "ConnectTimeout"})
 """adapter 전송 실패의 ``details.cause`` 중 요청이 나가지 않은 것 (연결 수립 전 실패)."""
+WAITING = "waiting_human"
+APPROVAL_REQUEST = "approval_request"
+VERDICTS = frozenset({"approve", "reject"})
+DECISION_ACCEPTED = "Decision recorded: {verdict}."
+ALREADY_DECIDED_NOTICE = "This approval has already been decided."
 RUN_ID_PREFIX = "ch-"
 SUBMITTABLE = frozenset({"ready", "degraded"})
 """저장된 READY 의 관측값 둘 — ``/v1/deployments`` 는 레플리카 하나가 unhealthy 면 ``degraded`` 를
@@ -83,6 +91,12 @@ def channel_run_id(channel: str, delivery_key: str) -> str:
     return RUN_ID_PREFIX + digest[:32]
 
 
+def _signature(gate: dict[str, Any]) -> str:
+    """Identity of one wait from a run view's ``pending`` or a ``/gate`` answer (no gate id in the
+    former) — the node, the pass and the moment it started waiting."""
+    return f"{gate.get('node_id')}|{gate.get('iteration')}|{gate.get('requested_at')}"
+
+
 class Gateway:
     """Runs one channel declaration over one adapter.
 
@@ -98,6 +112,7 @@ class Gateway:
         sleep: Retry wait — tests pass a no-op.
         rng: Retry jitter randomness.
         poll_sleep: Wait between run polls.
+        ui_url: UI address put in approval notices (``None`` leaves the link out).
     """
 
     def __init__(
@@ -111,6 +126,7 @@ class Gateway:
         sleep: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
         poll_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        ui_url: str | None = None,
     ) -> None:
         self._channel = channel
         self._adapter = adapter
@@ -120,6 +136,8 @@ class Gateway:
         self._rng = rng
         self._poll_sleep = poll_sleep
         self._allow = frozenset(channel.spec.users.allow)
+        self._approvers = frozenset(channel.spec.users.approvers)
+        self._ui_url = ui_url
         platform = channel.spec.platform
         self._log = structlog.get_logger(__name__).bind(channel=channel.name, platform=platform)
         counter = metrics.counter(METRIC)
@@ -249,9 +267,8 @@ class Gateway:
             )
             return DENIED
         if message.button is not None:
-            # #1083 이 눌림을 처리할 때 이 가드를 바꾼다 — 그때까지 빈 입력의 run 으로 흘리지 않는다
-            log.info("channel button press dropped, not handled yet")
-            return COMPLETED
+            # 눌림은 빈 입력의 run 이 아니라 승인 결정이다
+            return await self._decide(message, log)
         binding = self._channel.spec.binding_for(message.chat, message.is_direct)
         if binding is None:
             log.info("channel message matches no binding", text_chars=len(message.text))
@@ -358,6 +375,9 @@ class Gateway:
             log.warning("channel run is unknown to the control plane", error_code=err.code)
             return
         status = view.get("status")
+        if status == WAITING:
+            await self._notify_gate(watch, view, log)
+            return
         if status not in RUN_ENDED:
             return
         binding = self._channel.spec.binding_for(watch.chat, watch.is_direct)
@@ -384,6 +404,129 @@ class Gateway:
         self._counters[OUTBOUND, COMPLETED].inc()
         log.info("channel run delivered", kind=kind)
         await self._store.settle(name, watch.run_id, SENT)
+
+    async def _notify_gate(self, watch: RunWatch, view: dict[str, Any], log: Any) -> None:
+        """Tell the conversation once that the run waits for a decision (#1083).
+
+        run 조회의 ``pending`` 이 이미 알린 게이트의 것이면 ``/gate`` 를 부르지 않는다 — 대기 중인
+        run 마다 5초 주기로 부르지 않게. 값 (state) 은 읽지 않고 id · 노드 · 종류 · 마감만 쓴다.
+        """
+        name = self._channel.name
+        binding = self._channel.spec.binding_for(watch.chat, watch.is_direct)
+        pending = view.get("pending")
+        if (
+            binding is None
+            or APPROVAL_REQUEST not in binding.deliver
+            or not isinstance(pending, dict)
+        ):
+            return
+        known = await self._store.gate_notice_for(name, watch.run_id, _signature(pending))
+        if known is None:
+            try:
+                gate = await self._control.get_gate(watch.run_id)
+            except AaestroError as err:
+                if err.code != ErrorCode.NF_001:
+                    raise
+                return  # 그 사이 결정됐다
+            gate_id = gate.get("gate_id")
+            if not isinstance(gate_id, str):
+                return
+            fresh = await self._store.claim_gate_notice(
+                name, gate_id, watch.run_id, _signature(gate), watch.chat, watch.reply_to
+            )
+            if not fresh:
+                return
+            shown = gate
+        else:
+            # 확실한 미수신으로 남은 알림만 다시 보낸다 — 다시 보내기 전에도 sending 으로 옮긴다
+            if known.state != RETRY or not await self._store.resend_gate_notice(
+                name, known.gate_id
+            ):
+                return
+            gate_id, shown = known.gate_id, pending
+        log = log.bind(gate_id=gate_id)
+        buttons = (
+            (Button("Approve", f"approve:{gate_id}"), Button("Reject", f"reject:{gate_id}"))
+            if self._approvers
+            else ()
+        )
+        outbound = OutboundMessage(
+            chat=watch.chat, reply_to=watch.reply_to, text=self._gate_text(shown), buttons=buttons
+        )
+        try:
+            await self._adapter.send(outbound)
+        except Exception as err:  # noqa: BLE001 — 플랫폼마다 예외가 다르다
+            retry = surely_not_received(err)
+            code = err.code if isinstance(err, AaestroError) else None
+            log.warning("channel gate notice failed", error_code=code,
+                        cause=type(err).__name__, retried=retry)  # fmt: skip
+            self._counters[OUTBOUND, FAILED].inc()
+            await self._store.settle_gate_notice(name, gate_id, RETRY if retry else SEND_FAILED)
+            return
+        self._counters[OUTBOUND, COMPLETED].inc()
+        log.info("channel gate notice delivered")
+        await self._store.settle_gate_notice(name, gate_id, SENT)
+
+    def _gate_text(self, gate: dict[str, Any]) -> str:
+        lines = [f"Approval requested for node {gate.get('node_id')} ({gate.get('kind')})."]
+        deadline = gate.get("deadline")
+        if isinstance(deadline, int | float) and not isinstance(deadline, bool):
+            # 읽을 수 없는 마감은 싣지 않는다
+            with contextlib.suppress(OverflowError, OSError, ValueError):
+                lines.append(f"Decide by: {datetime.fromtimestamp(deadline, UTC).isoformat()}")
+        base = "\n".join(lines)
+        if self._ui_url is None:
+            return base
+        linked = f"{base}\nUI: {self._ui_url}"
+        return linked if self._adapter.fits(linked) else base  # 한도를 넘으면 링크를 뺀다
+
+    async def _decide(self, message: InboundMessage, log: Any) -> str:
+        """Turn an approver's button press into a gate decision (#1083).
+
+        버튼 값은 신뢰하지 않는 입력이다 — 이 채널이 이 대화에 알린 게이트만 결정한다. 결정 호출은
+        재시도하지 않는다 (접수 뒤 재시도는 ``GRAPH_006`` 이라 "이미 결정" 안내가 잘못 나간다).
+        """
+        name = self._channel.name
+        if message.user not in self._approvers:
+            log.warning(
+                "channel decision from a user outside the approvers",
+                error_code=ErrorCode.CHAN_001,
+            )
+            return DENIED
+        verdict, _, gate_id = (message.button or "").partition(":")
+        if verdict not in VERDICTS or identifier_problem(gate_id) is not None:
+            log.warning("channel decision button is malformed")
+            return FAILED
+        notice = await self._store.gate_notice(name, gate_id)
+        # retry 는 플랫폼이 확실히 받지 못한 알림 — 그 버튼은 정상적으로 존재할 수 없다
+        if notice is None or notice.chat != message.chat or notice.state == RETRY:
+            log.warning("channel decision names a gate this chat was not told about")
+            return FAILED
+        log = log.bind(run_id=notice.run_id, gate_id=gate_id)
+        by = f"channel:{name}:{message.user}"
+        try:
+            await self._control.decide(notice.run_id, gate_id, verdict, by)
+        except AaestroError as err:
+            if err.code != ErrorCode.GRAPH_006:
+                log.error("channel decision failed", error_code=err.code)
+                return FAILED
+            reply = ALREADY_DECIDED_NOTICE
+            log.info("channel decision arrived after the gate was decided")
+            status = COMPLETED
+        else:
+            reply = DECISION_ACCEPTED.format(verdict=verdict)
+            log.info("channel decision recorded", verdict=verdict)
+            status = COMPLETED
+        try:
+            await self._adapter.send(
+                OutboundMessage(chat=message.chat, reply_to=notice.reply_to, text=reply)
+            )
+        except Exception as err:  # noqa: BLE001 — 확인 전송 실패는 이미 접수된 결정을 되돌리지 않는다
+            log.warning("channel decision reply failed", cause=type(err).__name__)
+            self._counters[OUTBOUND, FAILED].inc()
+        else:
+            self._counters[OUTBOUND, COMPLETED].inc()
+        return status
 
     def _run_text(self, view: dict[str, Any], binding: Binding, kind: str) -> str:
         if kind == "run_failed":
