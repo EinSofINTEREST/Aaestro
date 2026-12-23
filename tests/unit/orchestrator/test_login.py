@@ -189,8 +189,8 @@ async def test_a_login_cookie_reaches_protected_routes(logins):
 
     assert response.status_code == 204
     assert runs.status_code == 200
-    assert status_before == {"enabled": True, "user": None}
-    assert status_after == {"enabled": True, "user": OWNER}
+    assert status_before == {"enabled": True, "user": None, "role": None}
+    assert status_after == {"enabled": True, "user": OWNER, "role": "operator"}
 
 
 async def test_the_session_cookie_is_httponly_secure_strict_with_max_age(logins):
@@ -255,6 +255,25 @@ async def test_a_wrong_bearer_is_not_rescued_by_a_valid_cookie(logins):
         response = await api.get("/v1/runs", headers={"authorization": "Bearer wrong"})
 
     assert response.status_code == 401
+
+
+async def test_login_session_lifetime_counts_from_issue_not_from_the_attempt(
+    logins, clock, monkeypatch
+):
+    verify = login_module._verify
+
+    def slow_verify(parsed, password):  # 해시가 ttl 대부분을 먹는다
+        clock.now += 50
+        return verify(parsed, password)
+
+    monkeypatch.setattr(login_module, "_verify", slow_verify)
+    result = await logins.login(OWNER, PASSWORD)
+    assert result.outcome is LoginOutcome.SUCCEEDED
+
+    clock.now += 59
+    assert logins.session_of(result.session) is not None
+    clock.now += 1
+    assert logins.session_of(result.session) is None
 
 
 async def test_the_sixth_failure_is_throttled_until_the_window_ends(logins, clock):

@@ -413,6 +413,12 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
    fork run 의 노드에게 원본 space id 를 **읽기 전용** 으로 열 뿐이고, 판정은 그 표의 행만 읽는다 (09 Access
    Enforcement 9). 원본 space 를 보는 창이지 사본이 아니다
 
+**웹 UI 로그인 세션의 역할** (#1101 · #1104): 계정 파일 (`orchestrator.login_users_file`) 의 계정은 `operator` 세션 —
+control plane 토큰과 같은 권한이다. 계정 저장소 (`orchestrator.account_store`, 초대 코드 가입) 의 계정은 `user` 세션이고
+`GET /v1/login` · `POST /v1/logout` 말고는 어떤 운영자 라우트에도 닿지 않는다 — 자격 없는 요청과 같은 401 이다. 강제 지점은
+control plane 의 인증 경계 (라우팅 전 · 라우트 검사) 다 — 라우트 검사는 control token 과 무관하게 user 세션을 거절한다
+(토큰 없는 구성에는 라우팅 전 검사가 없다)
+
 ### 판정 캐시와 장애 시 동작
 
 1. **캐시 + 변경 알림**: 강제 지점은 판정을 짧게 캐시하고, 레지스트리의 변경 알림을 받으면
