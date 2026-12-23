@@ -870,7 +870,7 @@ spec:
    artifact 스코프 (local / group / global, 01) 가 **아니다** — 이름부터 에이전트 · 그룹 이름
    규칙이 받지 않는 모양이라 같은 루트를 써도 겹치지 않는다. 에이전트는 이 원문에 닿지 못하고,
    `artifact_ref` 는 운영자와 오케스트레이터가 따라가는 참조다. 설정이 없으면 `summarize` 그래프는 배포 검증과 run 시작 양쪽에서 거절한다
-   (`GRAPH_001`). 자동 정리는 없다 — 운영자가 `aaestro state-artifacts-prune` 을 (cron 등으로) 돌려 `orchestrator.state_artifact_retention_days` (기본 30) 가 지난 원문을 지운다. 진행 중 (running · draining) run 의 원문은 남기고, run 저장소를 읽지 못하면 아무것도 지우지 않고 실패한다. orchestrator 가 그 run 을 재개 · 압축하는 중에는 실행하지 않는다 (cron 시각을 피한다)
+   (`GRAPH_001`). 자동 정리는 없다 — 운영자가 `aaestro state-artifacts-prune` 을 (cron 등으로) 돌려 `orchestrator.state_artifact_retention_days` (기본 30) 가 지난 원문을 지운다. 같은 명령이 전달 원문 (`orchestrator--delivered`, Delivery Budget 9) 도 같은 보존 기간으로 지운다 (출력은 `deleted` · `skipped_live` · `skipped_young` · `failed` 가 state 압축 원문, `delivered` 아래 같은 네 키가 전달 원문 몫이고 어느 쪽이든 삭제 실패면 실패 종료). 끝나지 않은 (running · draining · waiting_human) run 의 원문은 남기고, run 저장소를 읽지 못하면 아무것도 지우지 않고 실패한다. orchestrator 가 그 run 을 재개 · 압축하는 중에는 실행하지 않는다 (cron 시각을 피한다)
 6. **요약 호출의 계약**: 요약 에이전트는 runtime 으로 한 번 부른다 — `TaskRequest.node_id` 는
    `template` 이름이다 (agentd 가 `node_id` 로 템플릿을 고른다). 에이전트는 이 그래프의 노드
    에이전트여야 한다 (배포는 노드 에이전트만 띄운다). 템플릿은 변수 `items` (array, 유일한 필수
@@ -946,8 +946,8 @@ connections:
    원문은 같은 루트의 네임스페이스 `orchestrator--delivered` (state 압축의 `orchestrator--state` 와 따로) 에 (배포,
    에이전트) 단위로 놓이고 (02 Volumes), 에이전트 artifact 스코프 (local / group / global) 가 **아니다**.
    노드 입력의 배포는 run 기록의 배포 (라우팅과 같은 값) 이고 알 수 없으면 `GRAPH_001` 이다. A2A 응답의 원문은 호출자
-   신원 배포의 디렉토리에 놓인다 (03 Rule 9 — 호출자 배포는 레지스트리의 확인된 표 기록에서 정한다). 전달 원문의 자동
-   정리는 아직 없다 (후속 #924)
+   신원 배포의 디렉토리에 놓인다 (03 Rule 9 — 호출자 배포는 레지스트리의 확인된 표 기록에서 정한다). 전달 원문의
+   수명은 state 압축 원문과 같다 (State Compaction 5): `aaestro state-artifacts-prune` 이 `orchestrator.state_artifact_retention_days` (기본 30) 가 지난 원문을 지우되 끝나지 않은 run (running · draining · waiting_human) 의 것은 남긴다 — 원문 key 의 그래프 · run 으로 판정하고, A2A 응답 원문의 run id 는 호출자가 보낸 값이라 보호 판정에만 쓴다. 기록이 없는 run (`direct-` run · 지워진 기록) 의 원문은 기간이 지나면 지워진다. (배포, 에이전트) 디렉토리는 runtime 이 ro 마운트하는 소스라 지우지 않고 파일만 지운다 (해체된 배포의 디렉토리는 비어서 남는다). 링크와 전달 원문 key 모양 (`delivery/<그래프>/<run>/<출처>/<내용 해시>`) 이 아닌 파일은 건너뛴다. 재시도 · 재개가 같은 내용 주소를 다시 쓸 수 있어 orchestrator 가 run 을 재개 · 실행하는 중에는 돌리지 않는다. 지운 원문을 가리키는 치환 객체가 state 에 남아 있으면 `artifact_read` 는 `NF_001` 로 실패한다 — 보존 기간이 그 창이다
 
 ### Graph Rules
 

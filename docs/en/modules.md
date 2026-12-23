@@ -754,7 +754,10 @@ spec:
   declares `summarize` is rejected at deploy validation and again when a run starts
   (`GRAPH_001`; the message names the setting). **Cleanup**: nothing prunes these automatically —
   run `aaestro state-artifacts-prune` (e.g. from cron) to delete originals older than
-  `orchestrator.state_artifact_retention_days` (default 30). Originals of unfinished (running, draining or
+  `orchestrator.state_artifact_retention_days` (default 30); the same command also prunes delivered originals
+  (`orchestrator--delivered`, see the delivery budget section) — the output's top-level counts are the state
+  originals and `delivered` holds the same four counts, and a failed deletion on either side fails the command.
+  Originals of unfinished (running, draining or
   waiting for an approval decision) runs are kept, and if the run store (`orchestrator.run_store`) cannot be read nothing
   is deleted and the command fails. Do not run it while the orchestrator is resuming or compacting
   those runs (avoid the cron time).
@@ -912,7 +915,7 @@ nodes:
   15 seconds, so a gate can close about that long after its deadline, and later when a sweep fails. Closing is the same conditional update as a
   decision: a person deciding at the same moment, or several control planes sharing the run store, still leave one
   decision. A gate without `approval_timeout_s` never expires.
-- `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.
+- `aaestro state-artifacts-prune` keeps the originals (state and delivered) of every unfinished run, `waiting_human` included.
 
 ### Feedback collection
 

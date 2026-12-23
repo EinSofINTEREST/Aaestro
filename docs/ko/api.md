@@ -900,7 +900,7 @@ artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는
 참조, 선택 `offset`) 로 읽고, 다른 스코프는 `ART_001` 이다. 설정은 state 압축이 쓰는 디렉토리와 같다
 (네임스페이스가 `orchestrator--state` 와 `orchestrator--delivered` 로 다르다). 설정이 없으면
 `overflow: reference` 를 선언한 그래프는 배포 검증과 run 시작에서 `GRAPH_001` 로 거절되고, 로컬
-`aaestro run` 은 그런 노드를 실행하지 못한다 (원문을 둘 배포가 없다). 전달 원문의 자동 정리는 아직 없다 (#924).
+`aaestro run` 은 그런 노드를 실행하지 못한다 (원문을 둘 배포가 없다). 전달 원문은 `aaestro state-artifacts-prune` 이 `orchestrator.state_artifact_retention_days` (기본 30) 가 지난 것부터 지운다 — state 압축 원문과 같다: 끝나지 않은 run 의 원문은 남고, run 기록이 없는 (예: `direct-` run) 원문은 기간이 지나면 지워지며, (배포, 에이전트) 디렉토리는 ro 마운트 소스라 남는다. 지워진 원문의 `artifact_read` 는 `NF_001` 로 실패한다. orchestrator 가 run 을 재개하는 중에는 돌리지 않는다.
 설정이 생기기 전에 띄운 컨테이너에는 이 마운트가 없다 — 다시 배포한다.
 
 ## Run

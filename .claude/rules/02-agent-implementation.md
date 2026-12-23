@@ -332,7 +332,7 @@ spec:
      치환한 값의 원문을 오케스트레이터가 `orchestrator.state_artifact_root` 아래 (배포, 에이전트) 단위
      디렉토리에 쓰고, runtime 이 그 디렉토리 하나를 받는 에이전트에 **ro** 로 마운트한다 (`orchestrator.state_artifact_root`
      가 설정됐을 때만). 레플리카는 같은 디렉토리를 보고 다른 에이전트 · 다른 배포의 것은 마운트되지 않는다.
-     쓰는 쪽은 오케스트레이터뿐이라 에이전트 사이의 사이드채널이 아니다. 전달 원문만 0755 / 0644 이고
+     쓰는 쪽은 오케스트레이터뿐이라 에이전트 사이의 사이드채널이 아니다. 원문은 `aaestro state-artifacts-prune` 이 보존 기간 (`orchestrator.state_artifact_retention_days`) 이 지난 것부터 지운다 (끝나지 않은 run 의 것은 남김, 디렉토리는 지우지 않는다 — 04 Delivery Budget 9). 전달 원문만 0755 / 0644 이고
      (state 압축 원문은 0700 / 0600 그대로) 심볼릭 링크는 거절한다. 읽는 길은 프레임워크 도구 `artifact_read`
      (agentd 가 등록한다 — 이 이름은 예약돼 같은 이름의 도구는 기동이 거절한다. 모델에 광고하는 시점은 04 Delivery Budget 8) 하나다:
      `ref` (`artifact://orchestrator--delivered/…`) 와 `offset` 으로 한 조각씩 읽고, 그 밖의 스코프는 `ART_001` 이다
