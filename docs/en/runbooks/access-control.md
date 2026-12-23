@@ -83,7 +83,9 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
 - Limits: the task deadline (`config.timeout_s`, default 300 s) is not raised — a task with a shorter deadline ends
   with `TO_001` while its call waits. Skill code making external HTTPS calls may be cut by its own timeouts
   (httpx connect default 5 s) while held. An `ask` on an MCP server's host holds every request to it, `initialize`
-  and `tools/list` included. Held calls left by a rejected batch stay in the list until their deadline.
+  and `tools/list` included — unsupported: startup limits (deployment ready wait 60 s, health startup grace 45 s,
+  image healthcheck start-period, MCP startup 15 s) are shorter than the hold (300 s default), so startup can end in
+  `MCP_001`, a rollback, or a restart loop. Put `ask` on the server's tools (`mcp_tool`), not its host. Held calls left by a rejected batch stay in the list until their deadline.
 - Lift it like a revocation: `DELETE /v1/access/rules/{rule_id}`. The next decision is `allow`.
 
 ## When the Registry Is Unreachable

@@ -77,7 +77,9 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
   `aaestro_access_decisions_total{decision="ask"}` 가 센다. 기록 모드에서는 붙잡지 않고 기록만 하고 통과시킨다.
 - 한계: 태스크 마감 (`config.timeout_s`, 기본 300초) 은 늘리지 않는다 — 마감이 더 짧은 태스크는 호출이 기다리는 동안
   `TO_001` 로 끝난다. 스킬 코드의 외부 HTTPS 호출은 붙잡힌 동안 자체 timeout (httpx connect 기본 5초) 에 끊길 수
-  있다. MCP 서버 호스트에 건 `ask` 는 그 서버로 가는 모든 요청 (`initialize` · `tools/list` 포함) 을 붙잡는다.
+  있다. MCP 서버 호스트에 건 `ask` 는 그 서버로 가는 모든 요청 (`initialize` · `tools/list` 포함) 을 붙잡는다 — 지원하지 않는 구성이다. 기동 상한 (배포 Ready 대기 60초 ·
+  health 기동 유예 45초 · 이미지 healthcheck start-period · MCP 기동 15초) 이 붙잡기 (기본 300초) 보다 짧아 기동이
+  `MCP_001` · 롤백 · 재시작 루프로 끝날 수 있다. 호스트가 아니라 도구 (`mcp_tool`) 에 건다.
   거부된 batch 가 남긴 보류 기록은 마감까지 목록에 남는다.
 - 해제는 회수와 같다: `DELETE /v1/access/rules/{rule_id}`. 다음 판정은 `allow` 다.
 

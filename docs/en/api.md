@@ -2025,7 +2025,11 @@ Limits of holding: the agent-side tool timeout of a remote MCP server behind the
 deadline (`config.timeout_s`, default 300 s) is not raised, so a task whose deadline is shorter than the hold
 ends with `TO_001`. Other tools reaching out over CONNECT (skill code making external HTTPS calls) may be cut
 by the skill tool timeout or the HTTP client's connect timeout (httpx default 5 s) while held. If the MCP
-server host itself is `ask`, every request to it (`initialize`, `tools/list` included) is held. In a batch,
+server host itself is `ask`, every request to it (`initialize`, `tools/list` included) is held. This is an unsupported configuration: the
+startup limits are all shorter than the hold (`access.ask_timeout_s`, default 300 s) — deployment ready wait
+`orchestrator.deployment_ready_timeout_s` (60 s), health startup grace `runtime.health_check.startup_grace_s` (45 s),
+the image healthcheck start-period, the MCP startup limit (15 s) — so startup can end in `MCP_001`, a deployment
+rollback, or a restart loop. Put `ask` on a remote MCP server's tools (`mcp_tool`), not on its host. In a batch,
 one rejection sends nothing and ends the other waits; their held calls stay in the operator list until
 their deadline.
 

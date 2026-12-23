@@ -1826,6 +1826,10 @@ MCP `tools/call`, MCP 서버 호스트의 `egress` 판정, CONNECT 목적지) �
 않으므로 마감이 붙잡기보다 짧으면 태스크가 `TO_001` 로 끝난다. CONNECT 로 나가는 그 밖의 도구 (스킬 코드의 외부
 HTTPS) 는 붙잡힌 동안 skill tool timeout 이나 HTTP 클라이언트의 connect timeout (httpx 기본 5초) 이 먼저 끊을 수
 있다. MCP 서버 호스트 자체가 `ask` 면 그 서버로 가는 모든 요청 (`initialize` · `tools/list` 포함) 이 각각 붙잡힌다.
+지원하지 않는 구성이다 — 기동 상한이 모두 붙잡기 (`access.ask_timeout_s`, 기본 300초) 보다 짧아서
+(배포 Ready 대기 `orchestrator.deployment_ready_timeout_s` 60초 · health 기동 유예 `runtime.health_check.startup_grace_s`
+45초 · 이미지 healthcheck start-period · MCP 기동 상한 15초) 기동이 `MCP_001` · 배포 롤백 · 재시작 루프 중 하나로
+끝날 수 있다. 원격 MCP 서버에는 `ask` 를 호스트가 아니라 도구 (`mcp_tool`) 단위로 건다.
 batch 에서 하나라도 거부되면 아무것도 보내지 않고 나머지 대기를 끝낸다 — 그 보류 기록은 마감까지 운영자 목록에 남는다.
 
 `credential` 은 여기와 `POST /v1/access/identities` · `POST /v1/access/runs` 에서 1–512자다. 강제

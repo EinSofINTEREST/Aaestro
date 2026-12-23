@@ -372,6 +372,10 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
    짧으면 태스크가 `TO_001` 로 끝난다. CONNECT 로 가는 그 밖의 도구 (스킬 코드의 외부 HTTPS) 는 skill tool
    timeout 이나 HTTP 클라이언트의 connect timeout (httpx 기본 5초) 이 보류보다 먼저 끊을 수 있다 — 늘리지 않는다.
    MCP 서버 호스트 자체가 `ask` 면 그 서버로 가는 모든 요청 (initialize · tools/list 포함) 이 각각 보류된다
+   — 지원하지 않는 구성이다. 기동 상한이 모두 보류 상한 (`access.ask_timeout_s`, 기본 300초) 보다 짧아서
+   (배포 Ready 대기 `orchestrator.deployment_ready_timeout_s` 60초 · health 기동 유예 `runtime.health_check.startup_grace_s`
+   45초 · 이미지 healthcheck start-period · MCP 기동 상한 15초) 기동이 `MCP_001` · 배포 롤백 · 재시작 루프 중 하나로
+   끝날 수 있다. 원격 MCP 서버에는 `ask` 를 호스트 (`egress`) 가 아니라 도구 (`mcp_tool`) 단위로 건다
 
 0. **중계 목록**: provider 창구의 `GET /v1/providers` (무인증) 는 upstream (키) 이 있는 provider 이름만
    정렬해 `providers` 로 답하고, 결정 provider 의 실제 upstream 은 별도 키 `decision_providers` 로 더한다
