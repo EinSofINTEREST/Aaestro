@@ -8,7 +8,7 @@ modules, never by editing framework code. Normative rules:
 [09-memory-context.md](../../.claude/rules/09-memory-context.md).
 
 **Declaration keys.** An agent or graph is referenced by its server-issued key (a ULID, #1133):
-`agents/<key>@<version>`. New declarations come from `POST /v1/agents` / `POST /v1/graphs`
+`agents/<key>@<version>` for an agent, `graphs/<key>@<version>` for a graph. New declarations come from `POST /v1/agents` / `POST /v1/graphs`
 (see [api.md](api.md) Authoring); `metadata.display_name` is only a label.
 
 **Unknown keys are rejected.** Every declaration (agent manifest, group, graph, skillset,

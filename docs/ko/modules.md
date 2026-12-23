@@ -7,7 +7,7 @@ Aaestro 에서 배포 가능한 모든 것은 모듈입니다: 솔루션은 버�
 [04-module-system.md](../../.claude/rules/04-module-system.md),
 [09-memory-context.md](../../.claude/rules/09-memory-context.md).
 
-**선언 키.** 에이전트 · 그래프는 서버가 발급한 키 (ULID, #1133) 로만 참조합니다: `agents/<키>@<버전>`.
+**선언 키.** 에이전트 · 그래프는 서버가 발급한 키 (ULID, #1133) 로만 참조합니다: 에이전트는 `agents/<키>@<버전>`, 그래프는 `graphs/<키>@<버전>`.
 새 선언은 `POST /v1/agents` / `POST /v1/graphs` 로 만들고 ([api.md](api.md) 저작 참고),
 `metadata.display_name` 은 표시 이름일 뿐입니다.
 
