@@ -468,7 +468,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `port`          | int    | 포트 |
 | `resource`      | str    | 권한 자원 종류 (`memory`/`egress`/`mcp_tool`/`a2a`/`model`/`decision`, 부여 거절만 `unknown` — 아래 메트릭) |
 | `target`        | str    | 권한 대상 (space id, 목적지 host, `server/tool`, 피호출자, 모델 · 결정 provider 이름, 본문을 읽기 전의 부여 거절은 `unknown` — `resource` 와 같다) |
-| `decision`      | str    | 판정 결과 (`allow`/`deny`/`ask` — `ask` 는 운영자가 승인을 요구한 허용 대상, 강제 모드의 강제 지점은 거부로 다룬다, #1071) |
+| `decision`      | str    | 판정 결과 (`allow`/`deny`/`ask` — `ask` 는 운영자가 승인을 요구한 허용 대상, 강제 모드의 이그레스 프록시는 호출을 보류해 운영자 결정을 기다린다, #1071 · #1073) |
 | `decision_source` | str  | 판정 출처 (`fresh`/`cache`/`unreachable`, 레지스트리에 묻지 않는 토큰 모드의 메모리 접근은 `token`) |
 | `grant_id`      | str    | 부여 기록 id |
 | `decided_by`    | str    | 결정 주체 (`declaration`/`operator`/권한 에이전트 이름) |

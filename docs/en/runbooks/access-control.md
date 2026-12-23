@@ -72,10 +72,18 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
 - Only `mcp_tool` and `egress` can be asked; any other kind is `400` (`VAL_002`).
 - The next decision for that target is `ask`. A revocation still wins, and a target the agent is
   not allowed stays `deny` — an ask only narrows.
-- **Calls are not held for approval yet** (#1072 · #1073). Until then the egress proxy refuses an
-  `ask` exactly like a denial (`403`, `ACC_001`); its log line says `decision: ask`, and
-  `aaestro_access_decisions_total{decision="ask"}` counts it. In record mode it is recorded and
-  passed, like a denial.
+- **The egress proxy holds the call until an operator decides** (#1073). It records a held call
+  (`POST /v1/access/pending`) and waits up to `access.ask_timeout_s` (default 300 s). Approved: the call is
+  sent unchanged. Rejected, expired, or no decision obtainable (registry unreachable while holding): nothing is sent;
+  the agent gets `403` `ACC_001` (a held-call record that cannot be made is `503` `ACC_002`) and your reason, if
+  any, as untrusted tool-failure text. Proxy log lines `access ask held` / `access ask settled` carry
+  `pending_id`, `status`, `decided`, `duration_ms` (never arguments or reason); outcomes are counted by
+  `aaestro_access_asks_total`, and `aaestro_access_decisions_total{decision="ask"}` counts the decisions. In
+  record mode the call is recorded and passed, not held.
+- Limits: the task deadline (`config.timeout_s`, default 300 s) is not raised — a task with a shorter deadline ends
+  with `TO_001` while its call waits. Skill code making external HTTPS calls may be cut by its own timeouts
+  (httpx connect default 5 s) while held. An `ask` on an MCP server's host holds every request to it, `initialize`
+  and `tools/list` included. Held calls left by a rejected batch stay in the list until their deadline.
 - Lift it like a revocation: `DELETE /v1/access/rules/{rule_id}`. The next decision is `allow`.
 
 ## When the Registry Is Unreachable

@@ -1791,10 +1791,20 @@ Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는
 
 `decision` 은 `allow` · `deny` · `ask` 다 (#1071). `ask` 는 허용된 대상이지만 운영자가 호출마다 사람의
 승인을 요구한 것이다 (`POST /v1/access/asks`). 회수가 여전히 이기고, 허용되지 않은 대상은 ask 지정이
-있어도 `deny` 다. 강제 모드에서 호출을 통과시키는 것은 `allow` 뿐이다 — 호출을 승인 대기로 붙잡아 두기 전까지 강제
-지점은 `ask` 를 거부와 같이 거절하고 (`ACC_001`) 로그에 `decision: ask` 로 남긴다.
-기록만 하는 모드의 이그레스 프록시는 거부와 같이 기록만 하고 통과시킨다. `ask` 는 거부와 같이
-캐시된다.
+있어도 `deny` 다. 강제 모드에서 호출을 통과시키는 것은 `allow` 뿐이다. 이그레스 프록시는 `ask` 를 거절하지 않고 호출 (원격
+MCP `tools/call`, MCP 서버 호스트의 `egress` 판정, CONNECT 목적지) 을 **붙잡는다** — `POST /v1/access/pending`
+으로 기록하고 결정을 기다린다 (#1073). 승인이면 upstream 으로 그대로 보낸다. 반려 · 만료 · 붙잡는 동안 레지스트리에
+닿지 못해 결정을 얻지 못한 경우는 보내지 않고 `403` `ACC_001` 이다 (MCP 요청 하나는 JSON-RPC 오류 `-32001` — MCP 서버 호스트의 `egress` 거절도 본문이 id 있는 JSON-RPC 요청 하나면 같다. 알림 · batch · GET 은 HTTP 오류 본문).
+붙잡은 호출을 기록하지 못하면 `503` `ACC_002` 다. 메시지는 고정 문구에 운영자 reason 이 있으면 `(reason: …)` 를
+더한 것이고, reason 은 신뢰하지 않는 글로 모델에 tool 실패 본문으로 닿는다. 기록만 하는 모드의 이그레스 프록시는
+거부와 같이 기록만 하고 통과시킨다. `ask` 판정은 거부와 같이 캐시된다.
+
+붙잡기의 한계: 프록시를 거치는 원격 MCP 서버의 도구 상한 (에이전트 쪽) 은 `max(60초, access.ask_timeout_s + 30초)`
+다 (agentd 가 `AAESTRO_ACCESS_ASK_TIMEOUT_S` 로 받는다). 태스크 마감 (`config.timeout_s`, 기본 300초) 은 늘리지
+않으므로 마감이 붙잡기보다 짧으면 태스크가 `TO_001` 로 끝난다. CONNECT 로 나가는 그 밖의 도구 (스킬 코드의 외부
+HTTPS) 는 붙잡힌 동안 skill tool timeout 이나 HTTP 클라이언트의 connect timeout (httpx 기본 5초) 이 먼저 끊을 수
+있다. MCP 서버 호스트 자체가 `ask` 면 그 서버로 가는 모든 요청 (`initialize` · `tools/list` 포함) 이 각각 붙잡힌다.
+batch 에서 하나라도 거부되면 아무것도 보내지 않고 나머지 대기를 끝낸다 — 그 보류 기록은 마감까지 운영자 목록에 남는다.
 
 `credential` 은 여기와 `POST /v1/access/identities` · `POST /v1/access/runs` 에서 1–512자다. 강제
 지점 (이그레스 프록시 · Memory Service) 은 그보다 긴 자격을 레지스트리에 묻지 않고 자격이 없는 요청과
