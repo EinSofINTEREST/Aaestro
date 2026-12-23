@@ -304,6 +304,15 @@ class Logins:
         if not matched or parsed is None:
             log.warning("login failed", username=shown)
             return LoginResult(LoginOutcome.FAILED)
+        # 검증을 기다리는 사이 비활성화된 계정에는 발급하지 않는다 — 모르는 계정과 같은 실패.
+        # 저장소 오류는 credentials 읽기와 같이 그대로 올라간다
+        if (
+            role is Role.USER
+            and self._accounts is not None
+            and await asyncio.to_thread(self._accounts.session_epoch, username) != epoch
+        ):
+            log.warning("login failed", username=UNKNOWN_USER)
+            return LoginResult(LoginOutcome.FAILED)
         self._failures.pop(username, None)
         session = self._issue(username, role, epoch)
         log.info("login succeeded", username=username, role=str(role))
@@ -376,6 +385,9 @@ class Logins:
             current = await asyncio.to_thread(self._accounts.session_epoch, name)
         except AaestroError as err:
             log.warning("session account check failed", error_code=str(err.code))
+            return None
+        # 저장소를 기다리는 사이 이 프로세스의 비활성화 · 로그아웃이 세션을 지웠을 수 있다
+        if self._sessions.get(key) != held:
             return None
         if current != epoch:
             self._sessions.pop(key, None)

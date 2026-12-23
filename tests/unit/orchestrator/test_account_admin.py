@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
-from typing import TYPE_CHECKING
+import threading
+from typing import TYPE_CHECKING, Any
 
 import httpx
 import pytest
@@ -299,6 +301,56 @@ async def test_deactivate_and_reactivate_elsewhere_refuses_an_unread_session(use
 
     assert await there.session_of(signed.session) is None
     assert await there.session_of(fresh.session) == ("alice", Role.USER)
+
+
+def paused_after(monkeypatch, store: SqliteAccountStore, method: str) -> tuple[Any, Any]:
+    """Make ``store.method`` read, then wait until released — a deterministic race window."""
+    read, release = threading.Event(), threading.Event()
+    original = getattr(store, method)
+
+    def paused(name: str) -> Any:
+        value = original(name)
+        read.set()
+        release.wait(5)
+        return value
+
+    monkeypatch.setattr(store, method, paused)
+    return read, release
+
+
+async def test_session_of_deactivated_while_reading_the_store_returns_none(
+    logins, accounts, monkeypatch
+):
+    session = (await logins.signup(accounts.issue_invite().code, "alice", PASSWORD)).session
+    read, release = paused_after(monkeypatch, accounts, "session_epoch")
+
+    pending = asyncio.create_task(logins.session_of(session))
+    await asyncio.to_thread(read.wait, 5)
+    assert await logins.set_active("alice", active=False)
+    release.set()
+
+    assert await pending is None
+
+
+async def test_login_deactivated_while_verifying_answers_like_an_unknown_account(
+    logins, accounts, monkeypatch
+):
+    await logins.signup(accounts.issue_invite().code, "alice", PASSWORD)
+    read, release = paused_after(monkeypatch, accounts, "credentials")
+
+    with capture_logs() as logs:
+        pending = asyncio.create_task(logins.login("alice", PASSWORD))
+        await asyncio.to_thread(read.wait, 5)
+        assert await logins.set_active("alice", active=False)
+        release.set()
+        result = await pending
+        unknown = await logins.login("nobody", PASSWORD)
+
+    assert (result.outcome, result.session) == (unknown.outcome, None)
+    assert [e["username"] for e in logs if e["event"] == "login failed"] == [
+        login_module.UNKNOWN_USER,
+        login_module.UNKNOWN_USER,
+    ]
 
 
 async def test_session_of_store_failure_refuses_user_but_not_operator(users, accounts, monkeypatch):
