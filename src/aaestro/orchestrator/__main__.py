@@ -268,6 +268,7 @@ def _deployment_manager(
     launcher = AgentLauncher(
         engine=agent_engine(config.runtime, SdkDockerClient()),
         ports=A2APortAllocator(port_range=config.protocols.a2a.port_range),
+        base_image=config.runtime.agent_base_image,
         health_interval_s=config.runtime.health_check.interval_s,
         startup_grace_s=config.runtime.health_check.startup_grace_s,
         **_host_limits(config),
