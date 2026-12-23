@@ -16,6 +16,7 @@
       <button data-tab="deployments">배포</button>
       <button data-tab="runs">Run</button>
       <button data-tab="access">권한</button>
+      <button data-tab="accounts" hidden>계정</button>
     </nav>
     <div id="auth-area">
       <form id="login" hidden>
@@ -23,6 +24,16 @@
         <label>비밀번호 <input id="login-password" type="password" autocomplete="current-password" required /></label>
         <button type="submit">로그인</button>
       </form>
+      <details id="signup-auth" hidden>
+        <summary>초대 코드로 가입</summary>
+        <form id="signup">
+          <label>초대 코드 <input id="signup-code" autocomplete="off" required /></label>
+          <label>아이디 <input id="signup-username" autocomplete="username" required maxlength="64" pattern="[a-z0-9_.\-]{1,64}" title="소문자 · 숫자 · _ . - 1~64자" /></label>
+          <label>비밀번호 <input id="signup-password" type="password" autocomplete="new-password" required minlength="12" maxlength="1024" /></label>
+          <button type="submit">가입</button>
+          <span id="signup-error" role="alert"></span>
+        </form>
+      </details>
       <span id="session" hidden><span id="session-user"></span> <button id="logout" type="button">로그아웃</button></span>
       <details id="token-auth">
         <summary>토큰으로 연결</summary>
@@ -213,6 +224,23 @@
       <pre id="access-ceilings" class="detail muted">상한이 없으면 확장도 없습니다</pre>
       <h2>최근 거부 <span class="hint">레지스트리가 내린 판정만 — 강제 지점의 캐시 적중은 보이지 않습니다</span></h2>
       <table id="access-denials"><thead><tr><th>시각</th><th>종류</th><th>대상</th><th>모드</th><th>결정</th></tr></thead><tbody></tbody></table>
+    </section>
+
+    <section id="tab-accounts" class="tab">
+      <p id="accounts-off" class="muted" hidden>계정 저장소가 꺼져 있습니다 — control plane 설정의 orchestrator.account_store 를 켜세요</p>
+      <div id="accounts-on">
+        <h2>초대 코드 발급 <span class="hint">코드를 받은 사람만 가입할 수 있습니다 — 한 코드에 한 계정</span></h2>
+        <form id="invite-form">
+          <label>만료 (일) <input id="invite-days" type="number" min="1" max="30" step="1" value="7" required /></label>
+          <button type="submit">발급</button>
+        </form>
+        <p id="invite-issued" hidden>새 초대 코드: <code id="invite-code"></code> <span class="hint">이 코드는 다시 볼 수 없습니다 — 지금 전달하세요</span></p>
+        <h2>초대 목록</h2>
+        <table id="invites"><thead><tr><th>id</th><th>상태</th><th>발급</th><th>만료</th><th>사용자</th><th>사용 시각</th><th></th></tr></thead><tbody></tbody></table>
+        <h2>가입 계정 <span class="hint">비활성화하면 그 계정의 세션이 곧바로 끝납니다</span></h2>
+        <table id="accounts"><thead><tr><th>이름</th><th>상태</th><th>가입</th><th></th></tr></thead><tbody></tbody></table>
+      </div>
+      <p id="accounts-error" role="alert"></p>
     </section>
   </main>
   <footer><span id="status" class="muted"></span></footer>
