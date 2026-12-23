@@ -226,6 +226,19 @@ def test_site_guard_catches_each_violation(tmp_path: Path, snippet: str, problem
     assert site_problems(broken) == [f"a: {problem}"]
 
 
+def test_site_control_plane_reads_login_users_from_a_required_read_only_file():
+    """#1101 — 계정 파일은 ro 로 붙고, 없으면 디렉토리를 만들지 않고 기동이 실패한다."""
+    plane = services(SITE_COMPOSE)["control-plane"]
+    env = dict(environment_items(plane))
+    mounts = [m for m in plane.get("volumes") or [] if isinstance(m, dict)]
+    login = [m for m in mounts if str(m.get("source", "")).endswith("/login-users")]
+
+    assert len(login) == 1
+    assert login[0]["read_only"] is True
+    assert login[0]["bind"]["create_host_path"] is False
+    assert env["AAESTRO_ORCHESTRATOR__LOGIN_USERS_FILE"] == login[0]["target"]
+
+
 def test_site_guard_catches_a_missing_restart_policy(tmp_path: Path):
     broken = tmp_path / "compose.yaml"
     broken.write_text("services:\n  a:\n    image: x\n", "utf-8")

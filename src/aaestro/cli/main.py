@@ -616,6 +616,34 @@ def run_manager_for(args: argparse.Namespace) -> Any:
     )
 
 
+def cmd_login_hash(args: argparse.Namespace) -> int:
+    """Print one account line for the control plane's login users file (#1101).
+
+    로그인 계정 파일의 한 줄 (`사용자이름:scrypt$…`) 을 stdout 에 냅니다. 비밀번호는 명령
+    인자가 아니라 터미널에서 두 번 읽습니다 — 셸 기록 · 프로세스 목록에 남지 않게.
+    """
+    import getpass
+
+    from aaestro.orchestrator.login import MAX_PASSWORD_CHARS, USERNAME_PATTERN, hash_password
+
+    if not USERNAME_PATTERN.fullmatch(args.username):
+        raise _login_hash_error("username must match [a-z0-9_.-]{1,64}")
+    password = getpass.getpass("password: ")
+    if not password:
+        raise _login_hash_error("password must not be empty")
+    if len(password) > MAX_PASSWORD_CHARS:
+        # 로그인 본문이 받지 못하는 비밀번호로 계정을 만들지 않는다
+        raise _login_hash_error(f"password must be at most {MAX_PASSWORD_CHARS} characters")
+    if password != getpass.getpass("repeat password: "):
+        raise _login_hash_error("passwords do not match")
+    print(f"{args.username}:{hash_password(password)}")
+    return 0
+
+
+def _login_hash_error(message: str) -> AaestroError:
+    return AaestroError(category=ErrorCategory.VALIDATION, code=ErrorCode.VAL_002, message=message)
+
+
 def cmd_state_artifacts_prune(args: argparse.Namespace) -> int:
     """Delete state-compaction originals past the retention period.
 
@@ -1816,6 +1844,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_state_artifacts(prune, with_config=True)
     prune.set_defaults(handler=cmd_state_artifacts_prune)
+
+    login_hash = subcommands.add_parser(
+        "login-hash", help="print a login users file line, reading the password from the terminal"
+    )
+    login_hash.add_argument("username", help="account name ([a-z0-9_.-]{1,64})")
+    login_hash.set_defaults(handler=cmd_login_hash)
 
     decision = subcommands.add_parser("decision", help="decision model tooling")
     decision_commands = decision.add_subparsers(dest="decision_command", required=True)

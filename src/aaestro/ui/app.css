@@ -4,7 +4,11 @@ header { display: flex; gap: 1.5rem; align-items: center; padding: .6rem 1rem; b
 header h1 { font-size: 1.1rem; margin: 0; }
 nav button { background: transparent; color: #cbd2d9; border: 0; padding: .4rem .7rem; cursor: pointer; }
 nav button.active { color: #fff; border-bottom: 2px solid #7cc4ff; }
-#auth { margin-left: auto; display: flex; gap: .5rem; align-items: center; }
+#auth-area { margin-left: auto; display: flex; gap: .8rem; align-items: center; flex-wrap: wrap; }
+#auth, #login { display: inline-flex; gap: .5rem; align-items: center; }
+#auth label, #login label { margin: 0; }
+#token-auth summary { display: inline; cursor: pointer; color: #cbd2d9; margin-right: .5rem; }
+[hidden] { display: none !important; }
 main { padding: 1rem; max-width: 1200px; margin: 0 auto; }
 .tab { display: none; } .tab.active { display: block; }
 .columns { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1rem; }
