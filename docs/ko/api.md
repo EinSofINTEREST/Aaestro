@@ -96,9 +96,10 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 
 | 라우트 | 자격 | 답 |
 |---|---|---|
-| `GET /v1/login` | 없음 | `{"enabled": true, "user": <이름 또는 null>}` — `user` 는 이 요청이 낸 쿠키의 주인 |
+| `GET /v1/login` | 없음 | `{"enabled": true, "user": <이름 또는 null>, "role": "operator" \| "user" \| null}` — `user` · `role` 은 이 요청이 낸 쿠키의 것 |
 | `POST /v1/login` | 없음 (헤더 `X-Aaestro-Request: 1`) | 본문 `{"username", "password"}`, `204` 와 `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
 | `POST /v1/logout` | 없음 (헤더 `X-Aaestro-Request: 1`) | `204` — 세션을 잊고 쿠키를 만료시킨다 |
+| `POST /v1/signup` | 없음 (헤더 `X-Aaestro-Request: 1`) | 가입을 켰을 때만 (아래). 본문 `{"code", "username", "password"}`, `204` 와 로그인과 같은 `Set-Cookie` — `user` 세션 |
 
 - 틀린 비밀번호와 모르는 이름은 같은 `401` `{"detail": "invalid username or password"}` 이고, 둘 다
   scrypt 해시 한 번의 비용을 치른다.
@@ -127,9 +128,36 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
   낸다). 일반 파일이고 group · other 가 쓸 수 없어야 하며 소유자는 root 거나 control plane 사용자다.
   형식이 틀린 줄 · 겹친 이름 · 빈 파일 · 틀린 권한은 기동을 `CFG_001` 로 멈추고, 에러는 줄 번호만 싣는다.
 - 세션과 실패 수는 프로세스 메모리에 있다 — 재시작하면 모두 로그아웃되고, control plane 프로세스 둘은
-  나누지 않는다. 로그 (`login succeeded` · `login failed` · `login throttled`) 의 `username` 은 계정 파일에
-  있는 이름일 때만 그 이름이고 아니면 `unknown` 이다. 비밀번호 · 토큰 · 쿠키는 싣지 않는다. 에이전트 ·
+  나누지 않는다. 로그 (`login succeeded` · `login failed` · `login throttled`) 의 `username` 은 계정 파일
+  (`login failed` · `login succeeded` 는 계정 저장소도) 에 있는 이름일 때만 그 이름이고 아니면 `unknown` 이다. 비밀번호 · 토큰 · 쿠키는 싣지 않는다. 에이전트 ·
   Memory Service · 이그레스 프록시 API 는 쿠키를 받지 않는다.
+
+**가입 계정 (#1104).** 세션에는 역할이 실린다. 계정 파일의 계정은 `operator` — 위에 적은 권한이다.
+`orchestrator.account_store` (sqlite 파일, `run_store` 와 같은 파일 경로 규칙) 를 설정하면 거기에 초대
+코드로 만든 계정도 로그인하고 `user` 를 받는다. `user` 세션은 `GET /v1/login` 과 `POST /v1/logout` 말고는
+운영자 라우트 (자격이 필요한 모든 라우트) 에 닿지 않는다 — 그 라우트들은 자격 없는 요청과 똑같이 (`401`)
+답하므로 답이 역할을 드러내지 않는다. 자격 없이 열린 경로 (`GET /v1/health`, UI 경로, 켜진
+`POST /v1/signup`) 는 전처럼 누구에게나 열려 있다.
+로그인은 계정 파일을 먼저, 저장소를 다음에 본다.
+
+- `orchestrator.signup_enabled: true` (기본 `false`) 가 `POST /v1/signup` 을 연다. 없으면 그 라우트는
+  없다 — 계정 파일 없는 로그인과 같다. 기동은 `login_users_file` · `account_store` 없는 `signup_enabled`,
+  `login_users_file` 이나 `control_token` 없는 `account_store` 를 거절한다 (`CFG_001` — 토큰 없는
+  control plane 은 라우트를 검사하지 않는다).
+- 초대 코드는 한 번 쓰고, 발급할 때 정한 시각에 만료된다 (기본 7일, 최대 30일). 이름에 묶이지 않는다.
+  sha256 만 저장하고 코드는 256비트 난수다. 코드를 발급하는 API · CLI 는 아직 없다 — 저장소 메서드
+  `issue_invite` 뿐이다.
+- 답: 모르는 · 쓴 · 만료된 코드는 한 가지 `401` `{"detail": "invalid invite code"}` 이고, 이미 있는 이름
+  (저장소든 계정 파일이든) 은 `409` `{"detail": "username is taken"}` 이다 — 코드가 유효할 때만 보므로
+  코드 없는 호출자는 운영자 이름을 알아내지 못한다. `orchestrator.signup_max_accounts` (기본 100) 를 넘는
+  가입은 `403` `{"detail": "signup limit reached"}` 다. 거절된 가입은 코드를 쓰지 않고, 같은 코드의 가입
+  둘 중 하나만 성공한다.
+- 이름은 계정 파일 규칙 (`[a-z0-9_.-]{1,64}`), 비밀번호는 12 ~ 1024자, 코드는 128자까지이고 그 밖은
+  `VAL_002` 다. 가입은 로그인의 방어를 함께 쓴다 — 요청 헤더, 이름별 실패 수 (가입은 성공할 때까지 실패로
+  센다), 동시 해시 네 개 상한과 같은 두 `429`. 비밀번호를 코드 검사보다 먼저 해시하므로 걸린 시간이 코드의
+  유효 여부를 가르지 않는다.
+- 로그는 `signup succeeded` (`username`) 와 `signup refused` (`reason`, `username` 은 `unknown`) 다.
+  비밀번호 · 코드 · 쿠키는 싣지 않는다.
 
 유효한 자격이 있으면 어떤 라우트에도 맞지 않는 경로는 FastAPI 기본 `404`
 `{"detail": "Not Found"}` 이고 코드가 **없다** — 기존 동작이며 의도다: 코드 없는 `404` 는 "그

@@ -105,9 +105,10 @@ routes below do not exist — they answer like any other unknown path — and no
 
 | Route | Credential | Answer |
 |---|---|---|
-| `GET /v1/login` | none | `{"enabled": true, "user": <name or null>}` — `user` is the owner of the cookie this request carried |
+| `GET /v1/login` | none | `{"enabled": true, "user": <name or null>, "role": "operator" \| "user" \| null}` — `user` and `role` belong to the cookie this request carried |
 | `POST /v1/login` | none (header `X-Aaestro-Request: 1`) | body `{"username", "password"}`; `204` with `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
 | `POST /v1/logout` | none (header `X-Aaestro-Request: 1`) | `204`; forgets the session and expires the cookie |
+| `POST /v1/signup` | none (header `X-Aaestro-Request: 1`) | only when signup is on (below); body `{"code", "username", "password"}`; `204` with the same `Set-Cookie` as login, for a `user` session |
 
 - A wrong password and an unknown name get the same `401` `{"detail": "invalid username or password"}`,
   and both pay for one scrypt hash.
@@ -144,8 +145,37 @@ routes below do not exist — they answer like any other unknown path — and no
   mode stops the start with `CFG_001`; the error names the line number only.
 - Sessions and failure counts live in process memory: a restart logs everybody out, and two
   control plane processes do not share them. Logs (`login succeeded` · `login failed` ·
-  `login throttled`) carry `username` only for names in the account file, otherwise `unknown`;
+  `login throttled`) carry `username` only for names in the account file (and, for `login failed` · `login succeeded`, the account store), otherwise `unknown`;
   never a password, token or cookie. Agent, Memory Service and egress proxy APIs do not accept the cookie.
+
+**Signed-up accounts (#1104).** A session carries a role. Accounts in the account file get
+`operator` — the rights described above. With `orchestrator.account_store` set (an sqlite file,
+same file-path rule as `run_store`), accounts created there with an invite code can log in too and
+get `user`. A `user` session reaches no operator route (every route that needs a credential) other
+than `GET /v1/login` and `POST /v1/logout`: those routes answer it exactly like a request with no
+credential (`401`), so the answer does not reveal the role. Open routes (`GET /v1/health`, the UI
+paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login looks at the account file first, then the store.
+
+- `orchestrator.signup_enabled: true` (default `false`) opens `POST /v1/signup`; without it the
+  route does not exist, like login without the account file. Starting refuses (`CFG_001`)
+  `signup_enabled` without `login_users_file` and `account_store`, and `account_store` without
+  `login_users_file` or without `control_token` (a control plane without a token checks no route).
+- An invite code is used once and expires at the time set when it was issued (default 7 days, at
+  most 30). It is not tied to a name. Only its sha256 is stored; the code is 256 random bits. There
+  is no API or CLI to issue codes yet — the store method `issue_invite` is the only way.
+- Answers: an unknown, used or expired code is one `401` `{"detail": "invalid invite code"}`; a
+  name already taken — in the store or in the account file — is `409` `{"detail": "username is
+  taken"}`, checked only after the code is valid, so a caller without a code cannot learn operator
+  names; more than `orchestrator.signup_max_accounts` (default 100) accounts is `403`
+  `{"detail": "signup limit reached"}`. A refused signup does not spend the code; of two signups
+  with the same code only one succeeds.
+- The name follows the account-file rule (`[a-z0-9_.-]{1,64}`), the password is 12 to 1024
+  characters, the code at most 128; anything else is `VAL_002`. Signup shares login's guards: the
+  request header, the per-name failure count (a signup counts as a failure until it succeeds) and
+  the cap of four concurrent hashes, with the same two `429` answers. The password is hashed before
+  the code is checked, so the time taken does not tell a valid code from an invalid one.
+- Logs are `signup succeeded` (`username`) and `signup refused` (`reason`, `username` is
+  `unknown`); never the password, the code or the cookie.
 
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
 `{"detail": "Not Found"}` with **no** code — unchanged, and on purpose: a codeless `404` means

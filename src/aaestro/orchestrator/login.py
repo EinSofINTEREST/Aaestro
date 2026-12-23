@@ -1,10 +1,13 @@
-"""Operator accounts and session cookies for the web UI (#1101).
+"""Operator accounts, signed-up accounts and session cookies for the web UI (#1101, #1104).
 
-웹 UI 의 아이디 · 비밀번호 로그인. 계정은 운영자가 선언한 파일 (`사용자이름:해시` 한 줄씩)
-에서 읽고, 로그인에 성공하면 세션 쿠키를 준다. 세션은 control plane 토큰과 같은 권한이다 —
-인증 경계 (control plane 의 라우팅 전 · 라우트 검사) 가 Bearer 토큰과 함께 이 쿠키를 받는다.
+웹 UI 의 아이디 · 비밀번호 로그인. 운영자 계정은 운영자가 선언한 파일 (`사용자이름:해시` 한 줄씩)
+에서 읽고, 초대 코드로 가입한 계정은 계정 저장소 (`accounts.py`) 에 있다. 로그인에 성공하면 역할
+(operator | user) 이 실린 세션 쿠키를 준다. operator 세션은 control plane 토큰과 같은 권한이고 —
+인증 경계 (control plane 의 라우팅 전 · 라우트 검사) 가 Bearer 토큰과 함께 이 쿠키를 받는다 —
+user 세션은 어떤 운영자 라우트에도 닿지 않는다.
 
-비밀번호 · 토큰 · 쿠키 값은 로그 · 에러에 싣지 않는다. 사용자 이름은 계정 파일에 있을 때만 싣는다.
+비밀번호 · 토큰 · 쿠키 · 초대 코드 값은 로그 · 에러에 싣지 않는다. 사용자 이름은 계정 파일이나
+저장소에 있을 때만 싣는다.
 """
 
 from __future__ import annotations
@@ -28,10 +31,12 @@ import structlog
 
 from aaestro.config import config_error
 from aaestro.core.errors import ErrorCode
+from aaestro.orchestrator.accounts import SignupOutcome, SqliteAccountStore
 
 SESSION_COOKIE = "aaestro_session"
 LOGIN_PATH = "/v1/login"
 LOGOUT_PATH = "/v1/logout"
+SIGNUP_PATH = "/v1/signup"
 DEFAULT_SESSION_TTL_S = 12 * 3600
 
 USERNAME_PATTERN = re.compile(r"[a-z0-9_.-]{1,64}")
@@ -45,6 +50,8 @@ MAX_USERNAME_CHARS = 256
 """로그인 본문 · `login-hash` 가 받는 이름 길이 상한."""
 MAX_PASSWORD_CHARS = 1024
 """로그인 본문 · `login-hash` 가 받는 비밀번호 길이 상한 — 해시 입력을 묶는다."""
+MIN_SIGNUP_PASSWORD_CHARS = 12
+"""가입 본문이 받는 비밀번호 최소 길이 (#1104)."""
 MAX_TRACKED_NAMES = 4096
 """실패를 세는 제출 이름의 상한 — 넘치면 가장 오래 건드리지 않은 이름을 버린다 (LRU)."""
 MAX_CONCURRENT_HASHES = 4
@@ -200,9 +207,22 @@ class LoginOutcome(StrEnum):
     """동시 해시 상한 — 이름과 무관한 일시 거절이라 계정 존재를 가르지 않는다."""
 
 
+class Role(StrEnum):
+    OPERATOR = "operator"
+    USER = "user"
+    """초대 코드로 가입한 계정 — 운영자 라우트에 닿지 않는다."""
+
+
 @dataclass(frozen=True)
 class LoginResult:
     outcome: LoginOutcome
+    session: str | None = None
+
+
+@dataclass(frozen=True)
+class SignupResult:
+    outcome: SignupOutcome | LoginOutcome
+    """``LoginOutcome`` 은 THROTTLED · BUSY 만 — 로그인과 같은 거절이다."""
     session: str | None = None
 
 
@@ -220,12 +240,16 @@ class Logins:
         *,
         ttl_s: int = DEFAULT_SESSION_TTL_S,
         clock: Callable[[], float] = time.monotonic,
+        accounts: SqliteAccountStore | None = None,
+        signup_max_accounts: int | None = None,
     ) -> None:
         self._users = {name: _must_parse(encoded) for name, encoded in users.items()}
         self.ttl_s = ttl_s
         self._clock = clock
-        # 토큰의 sha256 → (사용자, 만료). 원문 토큰은 쥐지 않는다
-        self._sessions: dict[bytes, tuple[str, float]] = {}
+        self._accounts = accounts
+        self._signup_max_accounts = signup_max_accounts
+        # 토큰의 sha256 → (사용자, 역할, 만료). 원문 토큰은 쥐지 않는다
+        self._sessions: dict[bytes, tuple[str, Role, float]] = {}
         # 제출된 이름 그대로 한 장부에 센다 — 아는 · 모르는 이름이 같은 규칙이라 응답이
         # 존재를 가르지 않는다. 자리가 없으면 어떤 이름도 밀어내지 않는다 — 실패 횟수가 1이어도
         # 유효한 예산이라, 밀어내면 그 이름을 범람으로 다시 깨끗하게 만들 수 있다 (잠금 우회).
@@ -237,9 +261,14 @@ class Logins:
         # 모르는 이름도 같은 비용을 치르게 — 아무 비밀번호와도 맞지 않는 해시
         self._dummy = _must_parse(hash_password(secrets.token_urlsafe(16)))
 
+    @property
+    def signup_enabled(self) -> bool:
+        return self._accounts is not None and self._signup_max_accounts is not None
+
     async def login(self, username: str, password: str) -> LoginResult:
-        """Check one attempt — the hash runs off the event loop."""
+        """Check one attempt — the account file first, then the account store, off the loop."""
         parsed = self._users.get(username)
+        role = Role.OPERATOR
         shown = username if parsed is not None else UNKNOWN_USER
         now = self._clock()
         # 첫 await 전까지가 원자적이다 — 동시 시도가 검사를 함께 지나 상한을 넘지 못하게 예약한다
@@ -255,6 +284,12 @@ class Logins:
             return LoginResult(LoginOutcome.BUSY)
         self._hashing += 1
         try:
+            if parsed is None and self._accounts is not None:
+                stored = await asyncio.to_thread(self._accounts.password_hash, username)
+                # 깨진 저장 해시는 모르는 이름과 같다 — 더미 비용을 치르고 실패한다
+                parsed = _parse_hash(stored) if stored is not None else None
+                if stored is not None:
+                    role, shown = Role.USER, username
             target = parsed if parsed is not None else self._dummy
             matched = await asyncio.to_thread(_verify, target, password)
         finally:
@@ -263,24 +298,66 @@ class Logins:
             log.warning("login failed", username=shown)
             return LoginResult(LoginOutcome.FAILED)
         self._failures.pop(username, None)
-        session = secrets.token_urlsafe(32)
-        self._purge(now)
-        self._sessions[_digest(session)] = (username, now + self.ttl_s)
-        log.info("login succeeded", username=username)
+        session = self._issue(username, role, now)
+        log.info("login succeeded", username=username, role=str(role))
         return LoginResult(LoginOutcome.SUCCEEDED, session)
 
-    def user_of(self, session: str | None) -> str | None:
-        """The account a session cookie belongs to, or None when absent or expired."""
+    async def signup(self, code: str, username: str, password: str) -> SignupResult:
+        """Create a ``user`` account with a one-use invite code.
+
+        초대 코드로 ``user`` 계정을 만든다. 해시는 코드 검사보다 먼저 돈다 — 응답 시간이 코드의
+        유효 여부를 가르지 않게. 로그인과 같은 실패 장부 · 동시 해시 상한을 쓴다.
+        """
+        if self._accounts is None or self._signup_max_accounts is None:
+            raise RuntimeError("signup is not enabled")
+        now = self._clock()
+        if self._throttled(username, now):
+            log.warning("signup refused", reason="throttled", username=UNKNOWN_USER)
+            return SignupResult(LoginOutcome.THROTTLED)
+        if self._hashing >= MAX_CONCURRENT_HASHES or not self._record_failure(username, now):
+            log.warning("signup refused", reason="busy", username=UNKNOWN_USER)
+            return SignupResult(LoginOutcome.BUSY)
+        self._hashing += 1
+        try:
+            encoded = await asyncio.to_thread(hash_password, password)
+        finally:
+            self._hashing -= 1
+        # 운영자 이름 충돌은 저장소가 코드 검사 뒤에 본다 — 코드 없이 운영자 이름을 알아내지 못하게
+        outcome = await asyncio.to_thread(
+            self._accounts.create,
+            username,
+            encoded,
+            code,
+            max_accounts=self._signup_max_accounts,
+            reserved=frozenset(self._users),
+        )
+        if outcome is not SignupOutcome.CREATED:
+            log.warning("signup refused", reason=str(outcome), username=UNKNOWN_USER)
+            return SignupResult(outcome)
+        self._failures.pop(username, None)
+        session = self._issue(username, Role.USER, now)
+        log.info("signup succeeded", username=username)
+        return SignupResult(outcome, session)
+
+    def session_of(self, session: str | None) -> tuple[str, Role] | None:
+        """The account and role a session cookie belongs to, or None when absent or expired."""
         if not session:
             return None
         key = _digest(session)
         held = self._sessions.get(key)
         if held is None:
             return None
-        if held[1] <= self._clock():
+        name, role, expires = held
+        if expires <= self._clock():
             del self._sessions[key]
             return None
-        return held[0]
+        return name, role
+
+    def _issue(self, name: str, role: Role, now: float) -> str:
+        session = secrets.token_urlsafe(32)
+        self._purge(now)
+        self._sessions[_digest(session)] = (name, role, now + self.ttl_s)
+        return session
 
     def logout(self, session: str | None) -> None:
         if session:
@@ -318,7 +395,7 @@ class Logins:
 
     def _purge(self, now: float) -> None:
         # 버려진 세션이 쌓이지 않게 — 로그인할 때만 돈다 (계정 수만큼의 사람이 만드는 양)
-        for key in [k for k, (_, expires) in self._sessions.items() if expires <= now]:
+        for key in [k for k, (_, _, expires) in self._sessions.items() if expires <= now]:
             del self._sessions[key]
 
 
@@ -333,13 +410,17 @@ __all__ = [
     "MAX_CONCURRENT_HASHES",
     "MAX_FAILURES",
     "MAX_PASSWORD_CHARS",
+    "MIN_SIGNUP_PASSWORD_CHARS",
     "MAX_USERNAME_CHARS",
     "MAX_TRACKED_NAMES",
     "SESSION_COOKIE",
+    "SIGNUP_PATH",
     "THROTTLE_WINDOW_S",
     "LoginOutcome",
     "LoginResult",
     "Logins",
+    "Role",
+    "SignupResult",
     "hash_password",
     "load_users",
 ]
