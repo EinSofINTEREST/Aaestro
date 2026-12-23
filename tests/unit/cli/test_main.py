@@ -1240,6 +1240,40 @@ def test_prune_does_not_create_a_missing_run_store(tmp_path, capsys):
     assert sorted(store.stored_keys()) == sorted([old, live])
 
 
+def _delivered_original(root: Path, graph: str, run_id: str, origin: str = "n") -> Path:
+    from aaestro.orchestrator.state_artifacts import delivered_key
+
+    key = delivered_key(graph, run_id, origin, run_id.encode())
+    path = root / "orchestrator--delivered" / "d1" / "a1" / "orchestrator--delivered" / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+    os.utime(path, (1.0, 1.0))
+    return path
+
+
+def test_prune_also_deletes_old_delivered_originals_and_spares_live_runs(tmp_path, capsys):
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    gone = _delivered_original(store.root, "g", "r-old")
+    kept = _delivered_original(store.root, "g", "r-live", "a2a.caller")
+
+    code = main(["--json", "state-artifacts-prune", "--config-dir", config_dir])
+
+    assert code == EXIT_OK
+    import json
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivered"] == {"deleted": 1, "skipped_live": 1, "skipped_young": 0, "failed": 0}
+    assert not gone.exists() and kept.exists()
+
+
+def test_prune_leaves_delivered_originals_when_run_store_is_unreadable(tmp_path):
+    config_dir, store, old, live = _prune_setup(tmp_path, with_run_store=False)
+    kept = _delivered_original(store.root, "g", "r-old")
+
+    assert main(["state-artifacts-prune", "--config-dir", config_dir]) == EXIT_FAILED
+    assert kept.exists()
+
+
 # --- decision providers (#593) ------------------------------------------------------
 
 DECISION_CONFIG = (

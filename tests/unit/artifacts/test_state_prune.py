@@ -141,3 +141,85 @@ async def test_prune_ignores_files_outside_the_original_key_shape_and_links(stor
     assert link.is_symlink()
     await store.delete("state-compaction/link")  # 링크를 따라가 지우지 않는다
     assert (scope / "keep.db").exists() and link.is_symlink()
+
+
+# --- delivered originals (#924) -----------------------------------------------------
+
+
+async def _delivered_put(tmp_path, dep, agent, key, age_days):
+    from aaestro.artifacts.delivery import delivered_store
+
+    store = delivered_store(tmp_path, dep, agent)
+    await store.put(key, b"x")
+    path = store.inner.root / store.inner.scope / key
+    stamp = NOW - age_days * DAY
+    os.utime(path, (stamp, stamp))
+    return path
+
+
+async def test_prune_delivered_deletes_old_across_deployments_and_keeps_directories(tmp_path):
+    from aaestro.orchestrator.state_artifacts import delivered_key, prune_delivered
+
+    old = [
+        await _delivered_put(tmp_path, dep, agent, delivered_key("g", "r", "n", dep.encode()), 31)
+        for dep, agent in (("d1", "a1"), ("d1", "a2"), ("d2", "a1"))
+    ]
+    young = await _delivered_put(tmp_path, "d2", "a2", delivered_key("g", "r", "n", b"y"), 29)
+
+    result = await prune_delivered(tmp_path, retention_days=30, now=NOW, read_live_runs=list)
+
+    assert (result.deleted, result.skipped_young, result.failed) == (3, 1, 0)
+    assert not any(path.exists() for path in old)
+    assert young.exists()
+    assert all(path.parent.is_dir() for path in old)
+
+
+async def test_prune_delivered_spares_live_runs_for_node_and_a2a_origins(tmp_path):
+    from aaestro.orchestrator.state_artifacts import delivered_key, prune_delivered
+
+    node = await _delivered_put(tmp_path, "d", "a", delivered_key("g", "live", "n", b"1"), 99)
+    peer = await _delivered_put(tmp_path, "d", "a", delivered_key("g", "live", "a2a.c", b"2"), 99)
+    other = await _delivered_put(tmp_path, "d", "a", delivered_key("g", "dead", "n", b"3"), 99)
+
+    result = await prune_delivered(
+        tmp_path, retention_days=30, now=NOW, read_live_runs=lambda: [("g", "live")]
+    )
+
+    assert (result.deleted, result.skipped_live) == (1, 2)
+    assert node.exists() and peer.exists() and not other.exists()
+
+
+async def test_prune_delivered_skips_links_and_foreign_files(tmp_path):
+    from aaestro.orchestrator.state_artifacts import delivered_key, prune_delivered
+
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    victim = outside / "x"
+    victim.write_bytes(b"x")
+    os.utime(victim, (1.0, 1.0))
+    ns = tmp_path / "orchestrator--delivered"
+    ns.mkdir()
+    (ns / "linked").symlink_to(outside)  # 링크된 배포 디렉토리
+    real = await _delivered_put(tmp_path, "d", "a", delivered_key("g", "r", "n", b"1"), 99)
+    dir_ = real.parents[len(real.relative_to(ns).parts) - 2]  # 배포/에이전트 디렉토리
+    assert dir_.is_dir()
+    inner = ns / "d" / "a" / "orchestrator--delivered"
+    link_file = inner / "delivery" / "link"
+    link_file.symlink_to(victim)
+    foreign = inner / "not-delivery" / "f"
+    foreign.parent.mkdir()
+    foreign.write_bytes(b"x")
+    os.utime(foreign, (1.0, 1.0))
+
+    result = await prune_delivered(tmp_path, retention_days=30, now=NOW, read_live_runs=list)
+
+    assert result.deleted == 1
+    assert victim.exists() and foreign.exists() and link_file.is_symlink()
+
+
+async def test_prune_delivered_without_namespace_is_a_noop(tmp_path):
+    from aaestro.orchestrator.state_artifacts import prune_delivered
+
+    result = await prune_delivered(tmp_path, retention_days=30, now=NOW, read_live_runs=list)
+
+    assert result.deleted == 0

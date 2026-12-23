@@ -17,7 +17,14 @@ from typing import TYPE_CHECKING, Any, Final
 
 import structlog
 
-from aaestro.artifacts.store import FilesystemArtifactStore, digest_key, parse_ref
+from aaestro.artifacts.delivery import delivered_root
+from aaestro.artifacts.scope import DELIVERED_SCOPE
+from aaestro.artifacts.store import (
+    FilesystemArtifactStore,
+    digest_key,
+    parse_ref,
+    storage_error,
+)
 from aaestro.core.errors import AaestroError
 
 if TYPE_CHECKING:
@@ -65,6 +72,11 @@ def run_key_prefix(graph: str, run_id: str) -> str:
     return f"{ARTIFACT_KEY_PREFIX}/{_slug(graph)}/{_slug(run_id)}/"
 
 
+def delivered_run_key_prefix(graph: str, run_id: str) -> str:
+    """한 run 의 전달 원문이 모두 쓰는 key 접두 — ``delivered_key`` 와 같은 구성이다."""
+    return f"{DELIVERY_KEY_PREFIX}/{_slug(graph)}/{_slug(run_id)}/"
+
+
 def field_key_prefix(graph: str, run_id: str, field: str) -> str:
     """한 run 의 한 필드가 쓰는 key 접두 — 그래프가 달라지면 같은 run id 여도 겹치지 않는다."""
     return f"{run_key_prefix(graph, run_id)}{_slug(field)}"
@@ -85,8 +97,7 @@ def delivered_key(graph: str, run_id: str, origin: str, data: bytes) -> str:
     전달 원문의 key. 내용 주소라 같은 run · 출처 · 값이면 같은 key 다. ``origin`` 은 노드 id
     또는 ``a2a.<caller>`` 이다.
     """
-    prefix = f"{DELIVERY_KEY_PREFIX}/{_slug(graph)}/{_slug(run_id)}/{_slug(origin)}"
-    return digest_key(prefix, data)
+    return digest_key(f"{delivered_run_key_prefix(graph, run_id)}{_slug(origin)}", data)
 
 
 def is_own_reference(ref: Any, *, graph: str, run_id: str, field: str) -> bool:
@@ -199,15 +210,18 @@ async def prune_originals(
     retention_days: int,
     now: float,
     read_live_runs: Callable[[], Iterable[tuple[str, str]]],
+    key_root: str = _KEY_ROOT,
+    live_prefix: Callable[[str, str], str] = run_key_prefix,
 ) -> PruneResult:
     """Delete originals older than the retention period, except those of live runs.
 
     보존 기간이 지난 원문만 지운다. ``live_runs`` ((graph, run_id)) 의 원문은 기간과 무관하게
     남긴다 — 진행 중인 run 이 접은 원문은 아직 쓰일 수 있다. 개별 삭제가 실패해도 나머지는 계속한다.
+    ``key_root`` · ``live_prefix`` 로 전달 원문 (``delivery/``) 도 같은 규칙으로 정리한다.
     """
 
     def prefixes() -> tuple[str, ...]:
-        return tuple(run_key_prefix(graph, run_id) for graph, run_id in read_live_runs())
+        return tuple(live_prefix(graph, run_id) for graph, run_id in read_live_runs())
 
     live_prefixes = prefixes()
     cutoff = now - retention_days * _SECONDS_PER_DAY
@@ -216,7 +230,7 @@ async def prune_originals(
     # 목록을 읽는 사이 시작된 run 도 보호한다 — 두 번 읽은 결과를 합친다
     live_prefixes += prefixes()
     for key, modified in entries:
-        if not key.startswith(_KEY_ROOT):
+        if not key.startswith(key_root):
             continue  # 원문 key 모양이 아닌 파일은 이 정리의 몫이 아니다
         if key.startswith(live_prefixes):
             skipped_live += 1
@@ -242,6 +256,71 @@ async def prune_originals(
     return PruneResult(deleted, skipped_live, skipped_young, failed)
 
 
+async def prune_delivered(
+    state_root: Path,
+    *,
+    retention_days: int,
+    now: float,
+    read_live_runs: Callable[[], Iterable[tuple[str, str]]],
+) -> PruneResult:
+    """Prune delivered originals under every (deployment, agent) directory.
+
+    전달 원문을 (배포, 에이전트) 디렉토리마다 같은 규칙으로 정리한다. 디렉토리는 지우지 않는다 —
+    runtime 이 그 디렉토리를 컨테이너에 bind-mount 하므로 소스가 사라지면 안 된다.
+
+    Raises:
+        AaestroError: STORAGE/``STOR_003`` if a directory cannot be listed.
+    """
+    namespace = state_root / DELIVERED_SCOPE
+    try:
+        pairs = await asyncio.to_thread(_delivered_dirs, namespace)
+    except OSError as err:
+        raise storage_error(
+            "delivered originals could not be listed", cause=type(err).__name__
+        ) from err
+    total = PruneResult()
+    for deployment, agent in pairs:
+        store = PrivateArtifactStore(
+            FilesystemArtifactStore(
+                root=delivered_root(state_root, deployment, agent), scope=DELIVERED_SCOPE
+            )
+        )
+        part = await prune_originals(
+            store,
+            retention_days=retention_days,
+            now=now,
+            read_live_runs=read_live_runs,
+            key_root=f"{DELIVERY_KEY_PREFIX}/",
+            live_prefix=delivered_run_key_prefix,
+        )
+        total = PruneResult(
+            total.deleted + part.deleted,
+            total.skipped_live + part.skipped_live,
+            total.skipped_young + part.skipped_young,
+            total.failed + part.failed,
+        )
+    return total
+
+
+def _real_dirs(path: Path) -> list[Path]:
+    """링크 · 일반 파일을 뺀 하위 디렉토리 — 없으면 빈 목록."""
+    if not path.is_dir() or path.is_symlink():
+        return []
+    return [child for child in sorted(path.iterdir()) if child.is_dir() and not child.is_symlink()]
+
+
+def _delivered_dirs(namespace: Path) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for deployment in _real_dirs(namespace):
+        for agent in _real_dirs(deployment):
+            try:
+                delivered_root(namespace.parent, deployment.name, agent.name)
+            except AaestroError:
+                continue
+            found.append((deployment.name, agent.name))
+    return found
+
+
 def state_artifact_store(root: str | Path | None) -> PrivateArtifactStore | None:
     """Open the store that keeps the originals replaced by state compaction.
 
@@ -262,9 +341,11 @@ __all__ = [
     "PruneResult",
     "artifact_key",
     "decode_originals",
+    "delivered_run_key_prefix",
     "encode_originals",
     "field_key_prefix",
     "is_own_reference",
+    "prune_delivered",
     "prune_originals",
     "run_key_prefix",
     "state_artifact_store",
