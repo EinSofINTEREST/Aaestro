@@ -596,10 +596,11 @@ def test_load_missing_skill_md_is_rejected(pack, tmp_path):
     assert error.details["errors"][0] == {"field": "SKILL.md", "problem": "is missing"}
 
 
-def test_load_skills_directory_link_is_rejected(tmp_path):
-    """`skills/` 자체가 링크면 받지 않는다 (루트 안의 대상은 루트 디렉토리 규칙이 먼저 거절한다)."""
+@pytest.mark.parametrize("inside", [False, True])
+def test_load_skills_directory_link_is_rejected(tmp_path, inside):
+    """`skills/` 자체가 링크면 팩 밖이든 안이든 받지 않는다."""
     root = make_pack(tmp_path)
-    real = tmp_path / "elsewhere"
+    real = (root / "real-skills") if inside else (tmp_path / "elsewhere")
     (root / "skills").rename(real)
     (root / "skills").symlink_to(real, target_is_directory=True)
 
@@ -609,9 +610,10 @@ def test_load_skills_directory_link_is_rejected(tmp_path):
     assert "real directory" in error.details["errors"][0]["problem"]
 
 
-def test_load_skill_directory_link_is_rejected(tmp_path):
+@pytest.mark.parametrize("inside", [False, True])
+def test_load_skill_directory_link_is_rejected(tmp_path, inside):
     root = make_pack(tmp_path)
-    real = tmp_path / "elsewhere"
+    real = (root / "kept") if inside else (tmp_path / "elsewhere")
     (root / "skills" / "demo").rename(real)
     (root / "skills" / "demo").symlink_to(real, target_is_directory=True)
 
@@ -1403,29 +1405,65 @@ def test_a_special_file_in_the_pack_root_is_rejected(tmp_path):
     assert "pipe-name" not in str(error.details) + error.message
 
 
-def test_a_directory_beside_skills_in_the_pack_root_is_rejected(tmp_path):
-    """skills/ 밖의 하위 디렉토리는 검사 대상이 아니므로 아예 두지 못한다."""
+def _beside_skills_rejected(tmp_path, reason):
+    error = rejected(tmp_path)
+
+    blob = str(error.details) + error.message
+    assert f"{reason} in a directory beside skills/" in blob
+    for name in ("references", "leaked-name", "pipe-name", "note-"):
+        assert name not in blob
+    return error
+
+
+def test_a_hard_link_in_a_directory_beside_skills_is_rejected(tmp_path):
     root = make_pack(tmp_path)
     (root / "references").mkdir()
     outside = tmp_path / "host-secret.txt"
     outside.write_text("secret", encoding="utf-8")
     os.link(outside, root / "references" / "leaked-name.md")
 
-    error = rejected(tmp_path)
-
-    assert "directory other than" in str(error.details)
-    assert "references" not in str(error.details) + error.message
-    assert "leaked-name" not in str(error.details) + error.message
+    _beside_skills_rejected(tmp_path, "hard-linked file is not allowed")
 
 
-def test_an_empty_directory_beside_skills_in_the_pack_root_is_rejected(tmp_path):
+def test_a_special_file_in_a_directory_beside_skills_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references").mkdir()
+    os.mkfifo(root / "references" / "pipe-name")
+
+    _beside_skills_rejected(tmp_path, "special file is not allowed")
+
+
+def test_a_link_leaving_a_directory_beside_skills_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references").mkdir()
+    (root / "references" / "leaked-name.md").symlink_to("../skills/demo/SKILL.md")
+
+    _beside_skills_rejected(tmp_path, "link leaves the skill root")
+
+
+def test_a_directory_beside_skills_over_the_entry_limit_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references").mkdir()
+    for index in range(skilltree.MAX_SKILL_FILES + 1):
+        (root / "references" / f"note-{index:03d}.md").write_text("x", encoding="utf-8")
+
+    _beside_skills_rejected(tmp_path, f"more than {skilltree.MAX_SKILL_FILES} entries")
+
+
+def test_a_plain_directory_beside_skills_is_accepted(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references" / "deeper").mkdir(parents=True)
+    (root / "references" / "doc.md").write_text("doc", encoding="utf-8")
+    (root / "references" / "deeper" / "more.md").write_text("more", encoding="utf-8")
+
+    assert load(tmp_path).skills
+
+
+def test_an_empty_directory_beside_skills_is_accepted(tmp_path):
     root = make_pack(tmp_path)
     (root / "empty-dir").mkdir()
 
-    error = rejected(tmp_path)
-
-    assert "directory other than" in str(error.details)
-    assert "empty-dir" not in str(error.details) + error.message
+    assert load(tmp_path).skills
 
 
 def test_the_pack_root_accepts_exactly_the_entry_limit(tmp_path):

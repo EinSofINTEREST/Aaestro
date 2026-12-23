@@ -530,7 +530,6 @@ the skill and the field
 | a `SKILL.md` that does not start with `---` | the standard requires frontmatter; without `name` and `description` nothing can select the skill |
 | a `SKILL.md` that is a symbolic link | it is read through a file descriptor so that what is checked is what is read (see below) |
 | hard-linked files (also files beside the skill directories: the pack root and directly under `skills/`) | there is no way to tell what else they are a name for |
-| a directory in the pack root other than `skills/` | nothing checks what is inside it (hard links, special files, limits), so it is not allowed at all; the error names the location only |
 | a broken pack no agent references | published packs are validated as a whole, like every other module type — otherwise the breakage surfaces the day someone references it |
 
 ### Containment and limits
@@ -555,6 +554,13 @@ input. Nothing inside a skill may point outside that skill's directory:
   16 KiB of frontmatter, 64 `metadata` entries. At most 50 entries under `skills/`. Limits are
   checked before the expensive step: a directory is read one entry past its limit, never in
   full, and frontmatter is measured before it is parsed.
+
+Directories in the pack root other than `skills/` (for example `references/`) are allowed.
+Each one is checked with the same rules and limits as a skill directory, per directory: links
+only inside that directory, no hard-linked or special files, the same file-name rules and
+limits. A violation is rejected with the kind of reason only (for example `hard-linked file is
+not allowed in a directory beside skills/`) — no directory or file name. File contents are not
+read.
 
 **What this guarantees, exactly.** Validation describes the tree **as it was when it was
 loaded**. `SKILL.md` — the one file whose content is read — is opened through directory

@@ -382,9 +382,8 @@ def _reject_hard_link(info: os.stat_result, where: str) -> None:
 
 
 def _check_pack_root(pack_root: Path) -> None:
-    """팩 버전 디렉토리 직속 항목만 본다 — 하위 디렉토리는 ``skills/`` 만 둘 수 있다.
+    """팩 버전 디렉토리 직속 항목을 본다 — ``skills/`` 밖의 하위 디렉토리도 skill 규칙으로 훑는다.
 
-    ``skills/`` 밖의 디렉토리는 어떤 검사도 닿지 않는 자리라 (하드링크 · 특수 파일 · 상한) 거절한다.
     상한 검사가 skill 로드보다 먼저다. 링크 (symlink) 는 containment 검사 소관이라 건드리지 않는다.
     """
     entries = bounded_scandir(pack_root, MAX_PACK_ROOT_ENTRIES)
@@ -394,11 +393,25 @@ def _check_pack_root(pack_root: Path) -> None:
         info = entry.stat(follow_symlinks=False)
         _reject_hard_link(info, PACK_ROOT)
         if stat.S_ISDIR(info.st_mode) and entry.name != SKILLS_DIR:
-            raise SkillViolation(PACK_ROOT, "holds a directory other than skills/")
+            _scan_beside_skills(pack_root / entry.name)
         if not (
             stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
         ):
             raise SkillViolation(PACK_ROOT, "entry is a special file")
+
+
+def _scan_beside_skills(directory: Path) -> None:
+    """``skills/`` 밖의 팩 루트 하위 디렉토리를 skill 디렉토리와 같은 규칙 · 상한으로 훑는다.
+
+    scan 의 메시지는 상대 경로 (파일 · 디렉토리 이름) 를 싣는다 — 신뢰하지 않는 이름이라
+    (Skillpack Rules 7) 사유 (`reason`) 만 남기고 이름은 싣지 않는다.
+    """
+    try:
+        scan_skill_tree(directory)
+    except SkillViolation as violation:
+        raise SkillViolation(
+            PACK_ROOT, f"{violation.reason} in a directory beside skills/"
+        ) from None
 
 
 def _require_directory(path: Path, label: str) -> None:

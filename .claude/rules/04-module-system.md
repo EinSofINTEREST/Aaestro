@@ -438,6 +438,7 @@ modules/skillpacks/docs/
 └── 1.0.0/
     ├── skillpack.yaml         # 스킬팩 선언 (필수) — skill 목록은 적지 않는다
     ├── README.md              # 사용법 (권장)
+    ├── references/            # 선택: skills/ 밖 디렉토리 — skill 디렉토리와 같은 규칙 · 상한으로 검사 (Rules 4 · 5)
     └── skills/
         ├── changelog-entry/   # 표준 skill 디렉토리 — 디렉토리 이름 == frontmatter name
         │   ├── SKILL.md       # 필수: YAML frontmatter + Markdown 지시문
@@ -492,12 +493,12 @@ skill 을 수정 없이 담을 수 없고 두 목록이 어긋난다.
      순환)는 루트 안에 머물러도 거부 — 링크를 따라 복사·마운트하는 쪽이 끝나지 않는다
    - `SKILL.md` 는 링크일 수 없다. `skills/` 와 skill 디렉토리 자체도 링크가 아닌 실제 디렉토리다
    - 하드링크된 파일(`st_nlink > 1` — skill 디렉토리 밖의 팩 파일 (버전 디렉토리 · `skills/` 직속) 포함)과 특수 파일(FIFO·소켓·디바이스)은 거부 (팩 루트 직속 포함 — 에러는 위치만 싣고 파일 이름은 싣지 않는다)
-   - 팩 루트에는 `skills/` 밖의 디렉토리를 둘 수 없다 (`MOD_003`, 위치만 싣는다) — 안을 검사하는 곳이 없다
+   - 팩 루트의 `skills/` 밖 디렉토리 (`references/` 등) 는 둘 수 있고, 디렉토리마다 skill 디렉토리와 같은 규칙 · 상한으로 훑는다 (`skilltree.scan_skill_tree` — 링크는 그 디렉토리 안에서만, 하드링크 · 특수 파일 · 이름 규칙 · 상한). 위반은 `MOD_003` 이고 사유 종류만 싣는다 (`<사유> in a directory beside skills/` — 디렉토리 · 파일 이름은 싣지 않는다). 파일 내용은 읽지 않는다
    - 제어·서식 문자, 백슬래시, 디코딩되지 않는 바이트가 든 파일 이름은 거부
    - **보장의 한계**: 검증은 로드 시점의 트리에 대한 것이다. 내용을 읽는 유일한 파일(`SKILL.md`)은
      링크를 따라가지 않는 디스크립터로 열어 검사와 읽기가 같은 파일을 본다. 검증 뒤에 트리를
      바꿀 수 있는 주체로부터는 지키지 않는다 — 팩을 복사·마운트하는 쪽이 다시 검증하고, `skill_view` 는 읽을 때마다 경로를 다시 검증한다
-5. **상한 — 비싼 일보다 먼저**: skill 당 항목 200개 · 파일 하나 1 MiB · 총 8 MiB · 디렉토리 8단계 ·
+5. **상한 — 비싼 일보다 먼저**: skill 당 (팩 루트의 `skills/` 밖 디렉토리도 디렉토리당 같은 상한) 항목 200개 · 파일 하나 1 MiB · 총 8 MiB · 디렉토리 8단계 ·
    frontmatter 16 KiB · `metadata` 64개, `skills/` 아래 항목 50개, 팩 버전 디렉토리 직속 항목 200개 (`MAX_PACK_ROOT_ENTRIES` — skill 로드보다 먼저 센다). 값은 `modules/skilltree.py` ·
    `modules/skillpack.py` 의 모듈 상수다 (재료 스토어 상한과 같은 결). 디렉토리는 상한보다 하나
    더까지만 읽고, frontmatter 는 파싱 전에 잰다 — 상한 검사가 비싼 작업 뒤에 오면 상한이 아니다
