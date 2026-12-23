@@ -1405,6 +1405,163 @@ def test_a_special_file_in_the_pack_root_is_rejected(tmp_path):
     assert "pipe-name" not in str(error.details) + error.message
 
 
+def _beside_skills_rejected(tmp_path, reason):
+    error = rejected(tmp_path)
+
+    blob = str(error.details) + error.message
+    assert f"{reason} in a directory beside skills/" in blob
+    for name in ("references", "leaked-name", "pipe-name", "note-"):
+        assert name not in blob
+    return error
+
+
+def test_a_hard_link_in_a_directory_beside_skills_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references").mkdir()
+    outside = tmp_path / "host-secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    os.link(outside, root / "references" / "leaked-name.md")
+
+    _beside_skills_rejected(tmp_path, "hard-linked file is not allowed")
+
+
+def test_a_special_file_in_a_directory_beside_skills_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references").mkdir()
+    os.mkfifo(root / "references" / "pipe-name")
+
+    _beside_skills_rejected(tmp_path, "special file is not allowed")
+
+
+def test_a_link_leaving_a_directory_beside_skills_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references").mkdir()
+    (root / "references" / "leaked-name.md").symlink_to("../skills/demo/SKILL.md")
+
+    _beside_skills_rejected(tmp_path, "link leaves the skill root")
+
+
+def test_a_directory_beside_skills_over_the_entry_limit_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references").mkdir()
+    for index in range(skilltree.MAX_SKILL_FILES + 1):
+        (root / "references" / f"note-{index:03d}.md").write_text("x", encoding="utf-8")
+
+    _beside_skills_rejected(tmp_path, f"more than {skilltree.MAX_SKILL_FILES} entries")
+
+
+def test_a_directory_beside_skills_with_a_control_character_name_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "note-\x1b[31m").mkdir()
+
+    error = rejected(tmp_path)
+
+    assert "file name has control characters or a backslash in a pack root entry" in str(
+        error.details
+    )
+    assert "note-" not in str(error.details) + error.message
+
+
+def test_a_directory_link_in_the_pack_root_to_skills_is_accepted(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "refs").symlink_to("skills", target_is_directory=True)
+
+    assert load(tmp_path).skills
+
+
+def _root_link_rejected(tmp_path, reason):
+    error = rejected(tmp_path)
+
+    blob = str(error.details) + error.message
+    assert f"{reason} in a pack root link" in blob
+    for name in ("refs", "leaked-name", "selfie"):
+        assert name not in blob
+    return error
+
+
+def test_a_pack_root_link_leaving_the_pack_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (tmp_path / "other").mkdir()
+    (root / "refs").symlink_to(os.path.relpath(tmp_path / "other", root), target_is_directory=True)
+
+    _root_link_rejected(tmp_path, "link leaves the pack root")
+
+
+def test_an_absolute_pack_root_link_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (tmp_path / "other").mkdir()
+    (root / "refs").symlink_to(tmp_path / "other", target_is_directory=True)
+
+    _root_link_rejected(tmp_path, "link target is absolute")
+
+
+def test_a_dangling_pack_root_link_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "refs").symlink_to("nowhere")
+
+    _root_link_rejected(tmp_path, "link target does not exist")
+
+
+def test_a_pack_root_link_to_the_root_itself_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "selfie").symlink_to(".", target_is_directory=True)
+
+    _root_link_rejected(tmp_path, "directory link leads back to its own ancestor")
+
+
+def test_a_pack_root_link_to_a_special_file_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    os.mkfifo(root / "skills" / "pipe-name")
+    (root / "refs").symlink_to("skills/pipe-name")
+
+    _root_link_rejected(tmp_path, "link names a special file")
+
+
+def test_pack_root_links_pointing_at_each_other_are_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "refs").symlink_to("selfie")
+    (root / "selfie").symlink_to("refs")
+
+    _root_link_rejected(tmp_path, "link chain is too long or loops")
+
+
+def test_a_pack_root_link_to_a_plain_directory_beside_skills_is_accepted(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "docs-dir").mkdir()
+    (root / "docs-dir" / "doc.md").write_text("doc", encoding="utf-8")
+    (root / "refs").symlink_to("docs-dir", target_is_directory=True)
+
+    assert load(tmp_path).skills
+
+
+def test_a_pack_root_file_with_a_control_character_name_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "note-\x1b[31m.md").write_text("x", encoding="utf-8")
+
+    error = rejected(tmp_path)
+
+    assert "file name has control characters or a backslash in a pack root entry" in str(
+        error.details
+    )
+    assert "note-" not in str(error.details) + error.message
+
+
+def test_a_plain_directory_beside_skills_is_accepted(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "references" / "deeper").mkdir(parents=True)
+    (root / "references" / "doc.md").write_text("doc", encoding="utf-8")
+    (root / "references" / "deeper" / "more.md").write_text("more", encoding="utf-8")
+
+    assert load(tmp_path).skills
+
+
+def test_an_empty_directory_beside_skills_is_accepted(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "empty-dir").mkdir()
+
+    assert load(tmp_path).skills
+
+
 def test_the_pack_root_accepts_exactly_the_entry_limit(tmp_path):
     root = make_pack(tmp_path)  # skillpack.yaml + skills/ = 2 항목
     for index in range(skillpack.MAX_PACK_ROOT_ENTRIES - 2):

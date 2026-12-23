@@ -62,10 +62,13 @@ class SkillViolation(Exception):  # noqa: N818 — 경계에서 MOD_003 으로 �
     ``problem`` 에는 신뢰하지 않는 값을 통째로 싣지 않는다 (정제한 이름 · 숫자만).
     """
 
-    def __init__(self, field: str, problem: str) -> None:
+    def __init__(self, field: str, reason: str, *, label: str | None = None) -> None:
+        problem = reason if label is None else f"{reason}: {label}"
         super().__init__(f"{field}: {problem}")
         self.field = field
         self.problem = problem
+        # 이름 · 경로 없는 사유 — 팩 루트 하위 디렉토리처럼 이름을 싣지 못하는 곳이 쓴다
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -128,7 +131,7 @@ def scan_skill_tree(root: Path) -> SkillTree:
         for entry in entries:
             path = directory / entry.name
             relative = path.relative_to(base).as_posix()
-            _check_name(entry.name, relative)
+            check_name(entry.name, relative)
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
                 if depth + 1 > MAX_SKILL_DEPTH:
@@ -232,32 +235,32 @@ def follow_link(
         # OS 는 디렉토리가 아닌 것을 지나가지 못한다 (`f.txt/../x` 는 ENOTDIR) — ".." 를 글자로만
         # 처리하면 OS 에서는 깨진 링크가 통과한다
         if not stat.S_ISDIR(current.lstat().st_mode):
-            raise SkillViolation("files", f"link target does not exist: {label}")
+            raise SkillViolation("files", "link target does not exist", label=label)
         if visit is not None:
             visit(current)
         part = parts.pop(0)
         if part == "..":
             current = current.parent
             if not current.is_relative_to(base):
-                raise SkillViolation("files", f"link leaves the {scope} root: {label}")
+                raise SkillViolation("files", f"link leaves the {scope} root", label=label)
             continue
         candidate = current / part
         if candidate.is_symlink():
             hops += 1
             if hops > MAX_LINK_HOPS:
-                raise SkillViolation("files", f"link chain is too long or loops: {label}")
+                raise SkillViolation("files", "link chain is too long or loops", label=label)
             target = candidate.readlink()
             if target.is_absolute():
-                raise SkillViolation("files", f"link target is absolute: {label}")
+                raise SkillViolation("files", "link target is absolute", label=label)
             # Path.parts 는 "." 과 빈 구간을 이미 걷어낸다 — ".." 은 남는다
             parts = [*target.parts, *parts]
             continue
         if not candidate.exists(follow_symlinks=False):
-            raise SkillViolation("files", f"link target does not exist: {label}")
+            raise SkillViolation("files", "link target does not exist", label=label)
         current = candidate
     mode = current.lstat().st_mode
     if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-        raise SkillViolation("files", f"link names a special file: {label}")
+        raise SkillViolation("files", "link names a special file", label=label)
     return current
 
 
@@ -315,7 +318,7 @@ def _reject_link_cycles(base: Path, links: list[tuple[Path, Path]]) -> None:
             if finished.get(following) is False:
                 label = safe_label(following.relative_to(base).as_posix())
                 raise SkillViolation(
-                    "files", f"directory link leads back to its own ancestor: {label}"
+                    "files", "directory link leads back to its own ancestor", label=label
                 )
             if following not in finished:
                 visit(following)
@@ -330,7 +333,7 @@ def _is_deceptive(ch: str) -> bool:
     return ch == "\\" or unicodedata.category(ch).startswith("C")
 
 
-def _check_name(name: str, relative: str) -> None:
+def check_name(name: str, relative: str) -> None:
     """파일 이름의 트릭을 막는다 — 제어 · 서식 문자 (RTL override 등), 백슬래시, 깨진 인코딩.
 
     유니코드 범주 ``C*`` 전체를 본다: 값 목록이 아니라 "보이는 이름과 실제 이름이 달라지는
@@ -338,7 +341,7 @@ def _check_name(name: str, relative: str) -> None:
     """
     if any(_is_deceptive(ch) for ch in name):
         raise SkillViolation(
-            "files", f"file name has control characters or a backslash: {safe_label(relative)}"
+            "files", "file name has control characters or a backslash", label=safe_label(relative)
         )
 
 
@@ -346,13 +349,13 @@ def _regular_size(info: os.stat_result, relative: str) -> int:
     label = safe_label(relative)
     if not stat.S_ISREG(info.st_mode):
         # FIFO · 소켓 · 디바이스 — 읽는 쪽이 멈추거나 호스트 자원에 닿는다
-        raise SkillViolation("files", f"special file is not allowed: {label}")
+        raise SkillViolation("files", "special file is not allowed", label=label)
     if info.st_nlink > 1:
         # 하드링크는 어디와 이어졌는지 알 수 없다 — 루트 밖 파일의 다른 이름일 수 있다
-        raise SkillViolation("files", f"hard-linked file is not allowed: {label}")
+        raise SkillViolation("files", "hard-linked file is not allowed", label=label)
     if info.st_size > MAX_SKILL_FILE_BYTES:
         raise SkillViolation(
-            "files", f"file is {info.st_size} bytes (limit {MAX_SKILL_FILE_BYTES}): {label}"
+            "files", f"file is {info.st_size} bytes (limit {MAX_SKILL_FILE_BYTES})", label=label
         )
     return info.st_size
 
@@ -373,6 +376,7 @@ __all__ = [
     "follow_link",
     "open_directory",
     "read_skill_file",
+    "check_name",
     "safe_label",
     "scan_skill_tree",
 ]

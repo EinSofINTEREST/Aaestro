@@ -57,6 +57,7 @@ from aaestro.http_errors import (
     unroutable_problem,
 )
 from aaestro.materials import Materials
+from aaestro.orchestrator.accounts import SignupOutcome
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT, guard_body
 from aaestro.orchestrator.bodies import parsed as _parsed
 from aaestro.orchestrator.login import (
@@ -64,10 +65,14 @@ from aaestro.orchestrator.login import (
     LOGOUT_PATH,
     MAX_PASSWORD_CHARS,
     MAX_USERNAME_CHARS,
+    MIN_SIGNUP_PASSWORD_CHARS,
     SESSION_COOKIE,
+    SIGNUP_PATH,
     THROTTLE_WINDOW_S,
+    USERNAME_PATTERN,
     LoginOutcome,
     Logins,
+    Role,
 )
 from aaestro.orchestrator.runstore import RESUMING_VERDICTS, WAITING_HUMAN, refuse_version_drift
 from aaestro.runtime.direct import DIRECT_GRAPH
@@ -104,6 +109,15 @@ LOGIN_ROUTES: frozenset[OpenRoute] = frozenset(
     {("GET", LOGIN_PATH), ("POST", LOGIN_PATH), ("POST", LOGOUT_PATH)}
 )
 """로그인을 켰을 때만 자격 없이 닿는 라우트 (#1101) — 끄면 없는 라우트와 같다."""
+SIGNUP_ROUTES: frozenset[OpenRoute] = frozenset({("POST", SIGNUP_PATH)})
+"""가입을 켰을 때만 자격 없이 닿는 라우트 (#1104) — 끄면 없는 라우트와 같다."""
+MAX_INVITE_CODE_CHARS = 128
+SIGNUP_REFUSALS: dict[SignupOutcome, tuple[int, str]] = {
+    SignupOutcome.INVALID_CODE: (status.HTTP_401_UNAUTHORIZED, "invalid invite code"),
+    SignupOutcome.NAME_TAKEN: (status.HTTP_409_CONFLICT, "username is taken"),
+    SignupOutcome.LIMIT: (status.HTTP_403_FORBIDDEN, "signup limit reached"),
+}
+"""가입 거절의 응답 — 모르는 · 쓴 · 만료된 코드는 한 응답이다 (코드의 상태를 가르지 않는다)."""
 SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 BUSY_RETRY_AFTER_S = 1
 """동시 해시 상한에 걸린 로그인의 `Retry-After` — 이름별 잠금 (15분) 과 다른 일시 거절이다."""
@@ -316,7 +330,9 @@ def create_app(
             않는다 — 그것이 안전한지(loopback 인지)는 진입점이 판단한다.
             ``/v1/health`` 만 예외다 (02 API Rules 4 와 같은 이유).
         logins: Operator accounts for the web UI (#1101). 있으면 `/v1/login` · `/v1/logout` 을 열고
-            유효한 세션 쿠키를 운영자 토큰과 같게 받는다. 없으면 두 라우트는 없는 라우트다.
+            유효한 operator 세션 쿠키를 운영자 토큰과 같게 받는다. 없으면 두 라우트는 없는 라우트다.
+            가입을 켠 것이면 (#1104) `/v1/signup` 도 연다 — 가입 계정의 user 세션은 운영자
+            라우트에 닿지 않는다 (자격 없는 요청과 같은 401).
 
     Returns:
         The FastAPI application.
@@ -615,7 +631,7 @@ def create_app(
         app.add_middleware(
             AdmitBeforeRouting,
             admit=before_routing,
-            open_routes=OPEN_ROUTES if logins is None else OPEN_ROUTES | LOGIN_ROUTES,
+            open_routes=_open_routes(logins),
             open_prefixes=OPEN_PREFIXES,
             render_error=_error_response,
         )
@@ -635,6 +651,12 @@ def create_app(
     return app
 
 
+def _open_routes(logins: Logins | None) -> frozenset[OpenRoute]:
+    if logins is None:
+        return OPEN_ROUTES
+    return OPEN_ROUTES | LOGIN_ROUTES | (SIGNUP_ROUTES if logins.signup_enabled else frozenset())
+
+
 class LoginBody(BaseModel):
     """`POST /v1/login` 본문 — 비밀번호는 응답 · 로그에 싣지 않는다."""
 
@@ -642,6 +664,17 @@ class LoginBody(BaseModel):
 
     username: str = Field(min_length=1, max_length=MAX_USERNAME_CHARS)
     password: str = Field(min_length=1, max_length=MAX_PASSWORD_CHARS)
+
+
+class SignupBody(BaseModel):
+    """`POST /v1/signup` 본문 — 코드 · 비밀번호는 응답 · 로그에 싣지 않는다."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    code: str = Field(min_length=1, max_length=MAX_INVITE_CODE_CHARS)
+    # 고정 문법 — 위반 사유에 받은 값이 실리지 않는다
+    username: str = Field(pattern=f"^{USERNAME_PATTERN.pattern}$")
+    password: str = Field(min_length=MIN_SIGNUP_PASSWORD_CHARS, max_length=MAX_PASSWORD_CHARS)
 
 
 def _login_router(logins: Logins) -> APIRouter:
@@ -658,39 +691,34 @@ def _login_router(logins: Logins) -> APIRouter:
     async def login_status(request: Request) -> dict[str, Any]:
         # 화면이 로그인 양식을 보일지 가르는 신호 — 로그인을 끄면 이 라우트가 없다. `user` 는 이
         # 요청이 낸 쿠키의 주인뿐이다 (다시 열린 탭이 이름을 보이게)
-        return {"enabled": True, "user": logins.user_of(request.cookies.get(SESSION_COOKIE))}
+        held = logins.session_of(request.cookies.get(SESSION_COOKIE))
+        if held is None:
+            return {"enabled": True, "user": None, "role": None}
+        return {"enabled": True, "user": held[0], "role": str(held[1])}
 
     @router.post(LOGIN_PATH, status_code=status.HTTP_204_NO_CONTENT)
     async def login(body: Annotated[Any, Body()]) -> Response:
         credentials = _parsed(body, LoginBody)
         result = await logins.login(credentials.username, credentials.password)
-        if result.outcome is LoginOutcome.BUSY:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="login busy, retry shortly",
-                headers={"Retry-After": str(BUSY_RETRY_AFTER_S)},
-            )
-        if result.outcome is LoginOutcome.THROTTLED:
-            raise HTTPException(
-                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
-                detail="too many failed logins",
-                headers={"Retry-After": str(THROTTLE_WINDOW_S)},
-            )
+        _refuse_if_limited(result.outcome)
         if result.session is None:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED, detail="invalid username or password"
             )
-        response = Response(status_code=status.HTTP_204_NO_CONTENT)
-        response.set_cookie(
-            SESSION_COOKIE,
-            result.session,
-            max_age=logins.ttl_s,
-            path="/",
-            secure=True,
-            httponly=True,
-            samesite="strict",
-        )
-        return response
+        return _with_session(result.session, logins.ttl_s)
+
+    if logins.signup_enabled:
+
+        @router.post(SIGNUP_PATH, status_code=status.HTTP_204_NO_CONTENT)
+        async def signup(body: Annotated[Any, Body()]) -> Response:
+            form = _parsed(body, SignupBody)
+            result = await logins.signup(form.code, form.username, form.password)
+            if isinstance(result.outcome, LoginOutcome):
+                _refuse_if_limited(result.outcome)
+            if result.session is None:
+                code, detail = SIGNUP_REFUSALS[SignupOutcome(result.outcome)]
+                raise HTTPException(status_code=code, detail=detail)
+            return _with_session(result.session, logins.ttl_s)
 
     @router.post(LOGOUT_PATH, status_code=status.HTTP_204_NO_CONTENT)
     async def logout(request: Request) -> Response:
@@ -704,27 +732,71 @@ def _login_router(logins: Logins) -> APIRouter:
     return router
 
 
+def _refuse_if_limited(outcome: LoginOutcome | SignupOutcome) -> None:
+    """동시 해시 상한 · 이름별 잠금의 429 — 로그인과 가입이 같은 응답이다."""
+    if outcome is LoginOutcome.BUSY:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="login busy, retry shortly",
+            headers={"Retry-After": str(BUSY_RETRY_AFTER_S)},
+        )
+    if outcome is LoginOutcome.THROTTLED:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="too many failed logins",
+            headers={"Retry-After": str(THROTTLE_WINDOW_S)},
+        )
+
+
+def _with_session(session: str, ttl_s: int) -> Response:
+    response = Response(status_code=status.HTTP_204_NO_CONTENT)
+    response.set_cookie(
+        SESSION_COOKIE,
+        session,
+        max_age=ttl_s,
+        path="/",
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+    return response
+
+
 def _or_session(
     check: Callable[[Request], None], logins: Logins | None
 ) -> Callable[[Request], None]:
-    """``check`` 를 지나거나, Bearer 없이 유효한 세션 쿠키를 낸 요청을 운영자로 받는다 (#1101).
+    """``check`` 를 지나거나, Bearer 없이 유효한 operator 세션 쿠키를 낸 요청을 운영자로 받는다.
 
-    세션은 control plane 토큰과 같은 권한이다. Bearer 를 냈으면 쿠키를 보지 않는다 — 틀린 토큰을
+    operator 세션은 control plane 토큰과 같은 권한이다 (#1101). user 세션 (#1104) 은 ``check`` 와
+    무관하게 거절한다 — 토큰 없는 구성에서는 ``check`` 가 누구나 통과시키므로 넘기면 운영자 라우트에
+    닿는다. 응답은 자격 없는 요청과 같은 401 이다. Bearer 를 냈으면 쿠키를 보지 않는다 — 틀린 토큰을
     쿠키가 덮지 않게.
     """
     if logins is None:
         return check
 
     def admit(request: Request) -> None:
-        if "authorization" not in request.headers and (
-            logins.user_of(request.cookies.get(SESSION_COOKIE)) is not None
-        ):
+        held = None
+        if "authorization" not in request.headers:
+            held = logins.session_of(request.cookies.get(SESSION_COOKIE))
+        if held is not None and held[1] is Role.OPERATOR:
             _reject_cross_site(request)
             request.state.submitted_by = "operator"
             return
+        if held is not None:
+            raise _invalid_control_token()
         check(request)
 
     return admit
+
+
+def _invalid_control_token() -> HTTPException:
+    """자격 없는 요청의 401 — 모든 운영자 라우트 검사가 같은 본문 · 헤더를 낸다."""
+    return HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="invalid control plane token",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
 
 
 def _reject_cross_site(request: Request) -> None:
@@ -800,11 +872,7 @@ def _any_audience(
         )
         if is_agent and path in agent_paths:
             return
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail="invalid control plane token",
-            headers={"WWW-Authenticate": "Bearer"},
-        )
+        raise _invalid_control_token()
 
     return check
 
@@ -828,11 +896,7 @@ def _operator_or_channel(token: str | None, channel_token: str | None) -> Callab
             presented.encode(), channel_token.encode()
         )
         if not (is_operator or is_channel):
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="invalid control plane token",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
+            raise _invalid_control_token()
         request.state.submitted_by = "channel" if is_channel else "operator"
 
     return check

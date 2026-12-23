@@ -41,6 +41,7 @@ from aaestro.observability.metrics import (
     metrics_port_from_env,
     start_metrics_server,
 )
+from aaestro.orchestrator.accounts import SqliteAccountStore
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.inuse import any_of, run_backed
 from aaestro.orchestrator.login import Logins, load_users
@@ -221,7 +222,19 @@ def _logins(orchestrator: OrchestratorConfig) -> Logins | None:
     """웹 UI 로그인 계정 (#1101) — 설정이 없으면 끈다. 파일 규칙 위반은 기동 `CFG_001`."""
     if orchestrator.login_users_file is None:
         return None
-    return Logins(load_users(orchestrator.login_users_file), ttl_s=orchestrator.login_session_ttl_s)
+    accounts = (
+        None
+        if orchestrator.account_store is None
+        else SqliteAccountStore(orchestrator.account_store.strip())
+    )
+    return Logins(
+        load_users(orchestrator.login_users_file),
+        ttl_s=orchestrator.login_session_ttl_s,
+        accounts=accounts,
+        signup_max_accounts=orchestrator.signup_max_accounts
+        if orchestrator.signup_enabled
+        else None,
+    )
 
 
 def server_options(host: str, port: int) -> dict[str, Any]:
