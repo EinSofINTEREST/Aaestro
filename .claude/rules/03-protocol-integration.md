@@ -42,6 +42,8 @@
    - manifest 로부터 자동 생성이 기본 (`name`, `description`, `capabilities`, skills 요약)
    - Card 의 skill 목록은 실제 로드된 skillset 과 일치해야 함 — 수동 작성 금지
    - `GET /v1/card` (Control API) 와 A2A well-known 경로 양쪽에서 동일 내용 제공
+   - 표시 이름 (`metadata.display_name`, #1134): Control 카드는 `name` = 키 그대로에 선택 필드 `display_name` (없으면 필드 자체가 없다),
+     well-known 카드 (a2a-sdk protobuf — 사람이 읽는 이름 자리가 `name` 하나뿐) 는 `name` = 표시 이름 (없으면 키). 두 카드가 같은 표시 이름을 싣는다
 
 2. **Port Assignment**
    - Runtime 이 `protocols.a2a.port_range` 에서 **레플리카마다** 포트 하나씩 할당 (#853 — 에이전트당 하나가 아니다)
@@ -275,7 +277,9 @@ spec:
      정리한 inputSchema 의 JSON 직렬화가 32 KiB (`MCP_SCHEMA_MAX_BYTES`) 를 넘는 tool 은 모델에
      광고하지 않고 WARN (`agent` · `mcp_server` · `tool` · `schema_bytes` · `max_bytes`) 을 남긴다 —
      기동은 막지 않는다.
-     `ask_peer` 는 부를 수 있는 peer (연결이 선언되고 주소가 주입된 것) 이름을 설명에 싣는다 (`peer_spec`)
+     `ask_peer` 는 부를 수 있는 peer (연결이 선언되고 주소가 주입된 것) 이름을 설명에 싣는다 (`peer_spec`).
+     표시 이름이 있는 peer 는 `표시 이름 (키)`, 없으면 키 (#1134). 호출 인자는 키이고 표시 이름으로는 부를 수 없다
+     (겹칠 수 있다 — 부르면 모르는 peer 와 같은 `A2A_004`)
 
 4. **Tool Filtering**
    - 서버가 노출하는 tool 전체를 무조건 바인딩하지 않는다 —
