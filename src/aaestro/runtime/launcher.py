@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -20,6 +19,7 @@ import structlog
 
 from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import ResourceSpec
+from aaestro.core.routing import rendezvous
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
 from aaestro.resilience import cancel_and_wait, settle_thread
@@ -77,11 +77,6 @@ def _excess(held: tuple[float, int], manifest: AgentManifest) -> ResourceTotals:
         cpu_cores=max(0.0, held[0] - declared.cpu_cores),
         memory_bytes=max(0, held[1] - declared.memory_bytes),
     )
-
-
-def _rendezvous(key: str, replica: int) -> bytes:
-    """키 · 레플리카 쌍의 점수 — 가장 큰 레플리카가 키를 받는다 (프로세스를 넘어 같다)."""
-    return hashlib.blake2b(f"{key}|{replica}".encode(), digest_size=8).digest()
 
 
 @dataclass
@@ -1510,7 +1505,7 @@ class AgentLauncher:
         if key is not None:
             # shortcut: 고른 레플리카가 준비 상태를 잃으면 다른 레플리카로 간다 — 그 사이 겹친
             # 실행은 합쳐지지 않는다. 실패시키는 쪽이 필요해지면 후보를 거르기 전에 고른다
-            return max(replicas, key=lambda r: _rendezvous(key, r.replica)).client
+            return max(replicas, key=lambda r: rendezvous(key, r.replica)).client
         slot = (replicas[0].deployment, agent)
         cursor = self._cursors.get(slot, 0)
         self._cursors[slot] = cursor + 1

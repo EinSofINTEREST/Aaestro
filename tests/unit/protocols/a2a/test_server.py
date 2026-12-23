@@ -479,7 +479,7 @@ def transport_of(caller: str, app) -> SdkPeerTransport:
     import httpx
 
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
-    return _WiredTransport(agent=caller, addresses={CALLEE: BASE_URL}, http=http)
+    return _WiredTransport(agent=caller, addresses={CALLEE: (BASE_URL,)}, http=http)
 
 
 async def send(transport: SdkPeerTransport, caller: str, task: TaskRequest):

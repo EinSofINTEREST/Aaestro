@@ -232,12 +232,85 @@ def test_peer_addresses_are_parsed_from_the_runtime_injection():
     """03 Discovery — 에이전트가 주소를 스스로 알아내지 않는다."""
     from aaestro.agentd.a2a_server import parse_peers
 
-    parsed = parse_peers("planner=agent-planner:19102, writer=http://agent-writer:19104, bad")
+    parsed = parse_peers("planner=agent-planner:19102, writer=agent-writer:19104")
 
     assert parsed == {
-        "planner": "http://agent-planner:19102",
-        "writer": "http://agent-writer:19104",
+        "planner": ("http://agent-planner:19102",),
+        "writer": ("http://agent-writer:19104",),
     }
+
+
+def test_parse_peers_every_replica_address_kept_in_order():
+    """#853 — 레플리카 주소 전부가 레플리카 순서로 온다."""
+    from aaestro.agentd.a2a_server import parse_peers
+
+    parsed = parse_peers("planner=p-0:19102|p-1:19103|p-2:19104")
+
+    assert parsed == {
+        "planner": ("http://p-0:19102", "http://p-1:19103", "http://p-2:19104"),
+    }
+
+
+def test_parse_peers_unset_returns_no_peers():
+    """키가 없으면 peer 가 없다 — runtime 은 peer 가 있을 때만 키를 넣는다."""
+    from aaestro.agentd.a2a_server import parse_peers
+
+    assert parse_peers(None) == {}
+
+
+def test_parse_peers_port_bounds_accepted():
+    from aaestro.agentd.a2a_server import parse_peers
+
+    assert parse_peers("planner=p:1|p:65535") == {"planner": ("http://p:1", "http://p:65535")}
+
+
+async def test_build_peer_client_empty_peers_value_refuses_cfg_001(monkeypatch):
+    """#853 — 키는 있는데 값이 비었으면 배선 결함이다 (없는 것과 가른다)."""
+    from aaestro.agentd.__main__ import load_manifest
+    from aaestro.agentd.a2a_server import EDGES_ENV, PEERS_ENV, SECRET_ENV, build_peer_client
+
+    monkeypatch.setenv(PEERS_ENV, " ")
+    monkeypatch.setenv(EDGES_ENV, "researcher>planner")
+    monkeypatch.setenv(SECRET_ENV, "unit-secret")
+
+    with pytest.raises(AaestroError) as exc_info:
+        build_peer_client(load_manifest(REPO_ROOT / "agents/researcher/manifest.yaml"))
+
+    assert exc_info.value.code == ErrorCode.CFG_001
+
+
+@pytest.mark.parametrize(
+    ("declared", "entry"),
+    [
+        ("planner=p:1, bad", 1),
+        ("planner=p:1,", 1),
+        ("=p:1", 0),
+        ("planner=", 0),
+        ("planner=p:1||p:2", 0),
+        ("planner=p:1|", 0),
+        ("planner=p:1, planner=p:2", 1),
+        ("", 0),
+        ("  ", 0),
+        ("planner=host", 0),
+        ("planner=host:not-a-port", 0),
+        ("planner=:9100", 0),
+        ("planner=host:0", 0),
+        ("planner=host:65536", 0),
+        ("planner=host:+1", 0),
+        ("planner=http://host:9100", 0),
+        ("planner=p:1|host:９１００", 0),
+    ],
+)
+def test_parse_peers_malformed_entry_raises_cfg_001_without_the_value(declared, entry):
+    """#853 — 깨진 주입은 조용히 버리지 않는다 (레플리카 하나가 빠지면 부하가 기운다)."""
+    from aaestro.agentd.a2a_server import PEERS_ENV, parse_peers
+
+    with pytest.raises(AaestroError) as exc_info:
+        parse_peers(declared)
+
+    assert exc_info.value.code == ErrorCode.CFG_001
+    assert exc_info.value.details == {"setting": PEERS_ENV, "entry": entry}
+    assert exc_info.value.__cause__ is None
 
 
 # --- 리뷰 반영 --------------------------------------------------------------

@@ -408,6 +408,23 @@ def test_sufficient_port_range_passes():
     assert report.ok
 
 
+def test_check_a2a_ports_replicas_each_take_a_port_reports_required_total():
+    """레플리카마다 포트를 하나씩 받는다 (#853) — 에이전트 수가 아니라 레플리카 합을 센다."""
+    manifests = {
+        "planner": agent("planner", a2a={"enabled": True}, runtime={"replicas": 2}),
+        "researcher": agent("researcher", a2a={"enabled": True}),
+    }
+
+    report = run(
+        [make_topology(["planner", "researcher"])],
+        manifests=manifests,
+        a2a_port_range=(9100, 9101),
+    )
+
+    (finding,) = [f for f in report.findings if f.check == "a2a_ports"]
+    assert finding.details["required"] == 3
+
+
 def test_agents_without_a2a_do_not_consume_ports():
     manifests = {name: agent(name) for name in ("planner", "researcher")}
 

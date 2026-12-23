@@ -60,7 +60,7 @@ BUDGETED_ENV = "AAESTRO_A2A_BUDGETED"
 """
 
 PEERS_ENV = "AAESTRO_A2A_PEERS"
-"""peer 주소 — ``name=host:port`` 를 쉼표로. **runtime 이 주입한다.**
+"""peer 주소 — ``name=host:port|host:port`` (레플리카 순서) 를 쉼표로. **runtime 이 주입한다.**
 
 03 Discovery: 에이전트는 peer 의 주소를 스스로 알아내지 않는다. 이 값이 없으면
 받을 수는 있어도 걸 수는 없다 — 그것이 #193 의 상태였다.
@@ -113,23 +113,46 @@ def parse_edges(declared: str) -> frozenset[Edge]:
     return frozenset(edges)
 
 
-def parse_peers(declared: str) -> dict[str, str]:
-    """``name=host:port`` 목록을 주소 매핑으로.
+def parse_peers(declared: str | None) -> dict[str, tuple[str, ...]]:
+    """``name=host:port|host:port,...`` 목록을 레플리카 주소 매핑으로 (#853).
 
-    빈 항목은 버린다 — 배선 실수 하나로 에이전트를 통째로 못 뜨게 하지 않는다.
-    선언되지 않은 peer 는 어차피 allowlist 가 거부한다.
+    runtime 이 만든 값이라 깨진 항목은 배선 결함이다 — 조용히 버리면 레플리카나 peer 하나가
+    빠진 채 떠서 부하가 기운다. 기동을 ``CFG_001`` 로 거절하고, 값 대신 항목 순번만 싣는다.
+    키가 없으면 (``None``) peer 가 없는 것이고, runtime 은 peer 가 있을 때만 키를 넣으므로
+    빈 값은 결함이다.
+
+    Raises:
+        AaestroError: CONFIG/``CFG_001`` if the value is empty, an entry or name is empty, a
+            name repeats, or an address piece is not ``host:port`` (port 1..65535).
     """
-    peers: dict[str, str] = {}
-    for entry in declared.split(","):
-        name, _, address = entry.strip().partition("=")
-        if name and address:
-            peers[name] = address if "://" in address else f"http://{address}"
+    from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+
+    peers: dict[str, tuple[str, ...]] = {}
+    if declared is None:
+        return peers
+    for index, entry in enumerate(declared.split(",")):
+        name, _, joined = entry.strip().partition("=")
+        addresses = tuple(piece.strip() for piece in joined.split("|"))
+        if not name or name in peers or not all(map(_is_host_port, addresses)):
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_001,
+                message="a2a peer addresses from the runtime are malformed",
+                details={"setting": PEERS_ENV, "entry": index},
+            ) from None
+        peers[name] = tuple(f"http://{a}" for a in addresses)
     return peers
 
 
+def _is_host_port(piece: str) -> bool:
+    """runtime 이 넣는 모양 ``host:port`` 만 — 스킴 · 빠진 포트 · 숫자가 아닌 포트는 결함이다."""
+    host, _, port = piece.partition(":")
+    return bool(host) and port.isascii() and port.isdigit() and 1 <= int(port) <= 65535
+
+
 def reachable_peers(
-    agent: str, edges: frozenset[Edge], addresses: dict[str, str]
-) -> dict[str, str]:
+    agent: str, edges: frozenset[Edge], addresses: dict[str, tuple[str, ...]]
+) -> dict[str, tuple[str, ...]]:
     """Narrow the injected addresses to peers this agent may actually call.
 
     주입된 주소를 **이 에이전트가 실제로 부를 수 있는** peer 로 좁힙니다.
@@ -139,7 +162,7 @@ def reachable_peers(
     한 턴이 낭비됩니다 — 광고는 실제 권한과 맞아야 합니다.
     """
     outbound = {edge.callee for edge in edges if edge.caller == agent}
-    return {name: url for name, url in addresses.items() if name in outbound}
+    return {name: urls for name, urls in addresses.items() if name in outbound}
 
 
 def build_peer_client(manifest: AgentManifest) -> Any:
@@ -160,7 +183,7 @@ def build_peer_client(manifest: AgentManifest) -> Any:
     secret = os.environ.get(SECRET_ENV, "")
     registry = registry_identity()
     edges = parse_edges(os.environ.get(EDGES_ENV, ""))
-    reachable = reachable_peers(manifest.name, edges, parse_peers(os.environ.get(PEERS_ENV, "")))
+    reachable = reachable_peers(manifest.name, edges, parse_peers(os.environ.get(PEERS_ENV)))
     if not reachable or not (secret or registry):
         # 부를 수 있는 peer 가 없으면 창구를 열지 않는다: A2A 를 켜도 **나가는**
         # 방향이 없는 에이전트가 있고(받기만 하는 노드), 그런 에이전트에게

@@ -6,15 +6,13 @@
 을 "죽인" 뒤 (감시만 끄고 컨테이너는 둔다) 같은 배포 저장소 파일로 새 control plane 을 세워
 재부착하고, 키마다 고른 컨테이너를 앞뒤로 비교한다.
 
-배포는 레플리카 0 만 띄운다 (`DeploymentManager._settling` 주석). 해시가 실제로 고르게 하려고 같은
-선언 · 같은 배포 라벨로 레플리카 1 · 2 를 더 띄우고 배포 기록에 적는다 — 다중 레플리카 배포가 남길
-기록 그대로다. 재부착은 그 기록을 실제 코드 (`DeploymentManager.reattach`) 로 읽는다.
+해시가 실제로 고르게 하려고 매니페스트 `runtime.replicas` 를 3 으로 두고 배포 경로로 레플리카
+0..2 를 띄운다 (#853). 재부착은 그 기록을 실제 코드 (`DeploymentManager.reattach`) 로 읽는다.
 """
 
 from __future__ import annotations
 
 import contextlib
-import dataclasses
 import shutil
 import subprocess
 import uuid
@@ -27,7 +25,6 @@ import yaml
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.runtime.deployments import (
-    DeployedAgent,
     DeploymentManager,
     DeploymentStatus,
     SqliteDeploymentStore,
@@ -77,6 +74,7 @@ def workspace(tmp_path: Path, echo_image: str) -> Iterator[Path]:
     agent = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text())
     agent["metadata"]["name"] = AGENT
     agent["spec"]["runtime"]["image"] = echo_image
+    agent["spec"]["runtime"]["replicas"] = REPLICAS
     (root / "agents" / AGENT).mkdir()
     (root / "agents" / AGENT / "manifest.yaml").write_text(yaml.safe_dump(agent, sort_keys=False))
     graph = {
@@ -147,26 +145,7 @@ async def test_reattach_after_restart_routes_each_node_task_to_the_same_containe
     try:
         record = await first.deploy(GRAPH)
         assert record.status == DeploymentStatus.READY, record.error
-        (deployed,) = record.agents
-        assert deployed.replica == 0
-
-        # 다중 레플리카 배포가 남길 기록을 만든다 — 같은 선언 · 같은 배포 라벨로
-        launch_args = first.launcher.launched[record.deployment_id, AGENT, 0].restart_args
-        extra = []
-        for replica in range(1, REPLICAS):
-            launched = await first.launcher.start(**launch_args, replica=replica)
-            extra.append(
-                DeployedAgent(
-                    name=AGENT,
-                    replica=replica,
-                    container_id=launched.handle.container_id,
-                    image=launched.handle.image,
-                    control_port=launched.handle.control_port,
-                    token=deployed.token,
-                )
-            )
-        record = dataclasses.replace(record, agents=(*record.agents, *extra))
-        first.store.upsert(record)
+        assert sorted(a.replica for a in record.agents) == list(range(REPLICAS))
         await all_ready(first)
         before = routing(first)
         numbers_before = {

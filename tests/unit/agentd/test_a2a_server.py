@@ -707,7 +707,7 @@ async def test_a_refused_send_still_tells_the_caller_why(registry_mode):
             return Verdict(None, False, "unreachable", DecisionSource.UNREACHABLE, False)
 
     app = build_a2a_app(manifest("planner"), invoke)
-    caller = SdkPeerTransport(agent="researcher", addresses={"planner": "http://planner.test"})
+    caller = SdkPeerTransport(agent="researcher", addresses={"planner": ("http://planner.test",)})
 
     denied = await _ask(app, "SendStreamingMessage", _new_task())
     app.state.guard.verifier = Unreachable()
@@ -973,7 +973,7 @@ async def test_a_refusal_after_admission_is_typed_quiet_and_counted_once(
         if sample.name.endswith("_total") and sample.value  # 0 시계열은 센 것이 아니다
     }
     assert counted == {reason: 1.0}, "한 번만, 그 사유로 센다"
-    caller = SdkPeerTransport(agent="researcher", addresses={"planner": "http://planner.test"})
+    caller = SdkPeerTransport(agent="researcher", addresses={"planner": ("http://planner.test",)})
     error = caller._refusal("planner", A2AError(message=answer["error"]["message"]))
     assert error.code == restored
     assert marker in error.message + str(error.details)

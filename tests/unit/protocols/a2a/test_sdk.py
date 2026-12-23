@@ -48,8 +48,8 @@ def allowlist(*edges: tuple[str, str]) -> Allowlist:
     )
 
 
-def peer_card() -> pb.AgentCard:
-    """수신 에이전트의 카드 — SDK 가 라우팅에 쓴다."""
+def peer_card(url: str = BASE_URL) -> pb.AgentCard:
+    """수신 에이전트의 카드 — SDK 가 라우팅에 쓴다. 레플리카마다 자기 주소를 싣는다."""
     return pb.AgentCard(
         name=CALLEE,
         description="테스트 peer",
@@ -59,7 +59,7 @@ def peer_card() -> pb.AgentCard:
         default_output_modes=["text/plain"],
         supported_interfaces=[
             pb.AgentInterface(
-                url=f"{BASE_URL}/",
+                url=f"{url}/",
                 protocol_binding=TransportProtocol.JSONRPC.value,
                 protocol_version="1.0",
             )
@@ -67,9 +67,9 @@ def peer_card() -> pb.AgentCard:
     )
 
 
-def serve(guard: InboundGuard, handler) -> FastAPI:
+def serve(guard: InboundGuard, handler, url: str = BASE_URL) -> FastAPI:
     """검증을 얹은 A2A 수신 앱 — **SDK 의 실제 라우트**를 쓴다."""
-    card = peer_card()
+    card = peer_card(url)
     request_handler = GuardedRequestHandler(
         guard=guard,
         agent_executor=GuardedExecutor(guard, handler),
@@ -87,7 +87,7 @@ def serve(guard: InboundGuard, handler) -> FastAPI:
 def transport_to(app: FastAPI) -> SdkPeerTransport:
     """인메모리로 그 앱에 말하는 transport — 네트워크 없이 SDK 경로가 돈다."""
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
-    return _WiredTransport(agent=CALLER, addresses={CALLEE: BASE_URL}, http=http)
+    return _WiredTransport(agent=CALLER, addresses={CALLEE: (BASE_URL,)}, http=http)
 
 
 class _WiredTransport(SdkPeerTransport):
@@ -467,7 +467,7 @@ def test_a_peer_refusal_text_becomes_the_cause():
     """SDK 는 원격 거부를 문자열로만 실어 온다 — details 에만 두면 모델이 사유를 받지 못한다."""
     from a2a.utils.errors import A2AError
 
-    transport = SdkPeerTransport(agent=CALLER, addresses={CALLEE: BASE_URL})
+    transport = SdkPeerTransport(agent=CALLER, addresses={CALLEE: (BASE_URL,)})
 
     error = transport._refusal(CALLEE, A2AError("request must name a goal"))
 
@@ -482,7 +482,7 @@ def test_a_callee_that_could_not_decide_reaches_the_caller_as_retryable_acc_002(
     from aaestro.core.errors import NETWORK_RETRY
     from aaestro.protocols.a2a.errors import undecidable
 
-    transport = SdkPeerTransport(agent=CALLER, addresses={CALLEE: BASE_URL})
+    transport = SdkPeerTransport(agent=CALLER, addresses={CALLEE: (BASE_URL,)})
     sent = undecidable(CALLER, CALLEE)
 
     error = transport._refusal(CALLEE, A2AError(message=str(sent)))
@@ -494,7 +494,7 @@ def test_a_callee_that_could_not_decide_reaches_the_caller_as_retryable_acc_002(
 class _CutOffTransport(SdkPeerTransport):
     """피호출자가 시작했다고 알리고 종결 상태 없이 스트림이 끊기는 SDK 클라이언트 대역."""
 
-    async def _client(self, callee, *, token, headers):
+    async def _client(self, callee, address, *, token, headers):
         class _Cut:
             async def send_message(self, request):
                 response = pb.StreamResponse()
@@ -508,7 +508,7 @@ class _CutOffTransport(SdkPeerTransport):
 class _EmptyStreamTransport(SdkPeerTransport):
     """task 페이로드를 하나도 내지 않고 끝나는 스트림 — `final` 이 None 인 경로."""
 
-    async def _client(self, callee, *, token, headers):
+    async def _client(self, callee, address, *, token, headers):
         class _Empty:
             async def send_message(self, request):
                 yield pb.StreamResponse()  # task 가 아닌 페이로드뿐
@@ -524,7 +524,7 @@ async def test_a_stream_with_no_task_payload_is_a2a_003_cutoff_through_the_clien
     client = A2AClient(
         agent=CALLER,
         allowlist=allowlist,
-        transport=_EmptyStreamTransport(agent=CALLER, addresses={CALLEE: BASE_URL}),
+        transport=_EmptyStreamTransport(agent=CALLER, addresses={CALLEE: (BASE_URL,)}),
     )
 
     with pytest.raises(AaestroError) as exc_info:
@@ -537,7 +537,7 @@ async def test_a_stream_with_no_task_payload_is_a2a_003_cutoff_through_the_clien
 
 async def test_a_stream_cut_off_without_a_terminal_state_is_a2a_003_not_retryable():
     """시작 여부를 알 수 없는 끊김은 다시 보내면 부수효과가 두 번 난다 (#729)."""
-    transport = _CutOffTransport(agent=CALLER, addresses={CALLEE: BASE_URL})
+    transport = _CutOffTransport(agent=CALLER, addresses={CALLEE: (BASE_URL,)})
 
     with pytest.raises(AaestroError) as exc_info:
         await transport.send(callee=CALLEE, task=make_task(), token="t", headers={})
@@ -555,7 +555,7 @@ async def test_a_cut_off_stream_counts_against_the_circuit_breaker():
     client = A2AClient(
         agent=CALLER,
         allowlist=allowlist,
-        transport=_CutOffTransport(agent=CALLER, addresses={CALLEE: BASE_URL}),
+        transport=_CutOffTransport(agent=CALLER, addresses={CALLEE: (BASE_URL,)}),
     )
 
     for _ in range(5):
@@ -608,7 +608,7 @@ def _mock_http_transport(post) -> SdkPeerTransport:
             http._transport = httpx.MockTransport(handler)  # noqa: SLF001
             return http
 
-    return _T(agent=CALLER, addresses={CALLEE: BASE_URL})
+    return _T(agent=CALLER, addresses={CALLEE: (BASE_URL,)})
 
 
 def _raises(make):
@@ -674,7 +674,7 @@ async def test_an_agent_card_connect_failure_is_retryable_before_the_task_is_sen
     client = A2AClient(
         agent=CALLER,
         allowlist=allowlist,
-        transport=_T(agent=CALLER, addresses={CALLEE: BASE_URL}),
+        transport=_T(agent=CALLER, addresses={CALLEE: (BASE_URL,)}),
     )
 
     with pytest.raises(AaestroError) as exc_info:
@@ -740,7 +740,7 @@ async def test_an_agent_card_failure_is_split_by_permanence(card_response, code,
     client = A2AClient(
         agent=CALLER,
         allowlist=allowlist,
-        transport=_T(agent=CALLER, addresses={CALLEE: BASE_URL}),
+        transport=_T(agent=CALLER, addresses={CALLEE: (BASE_URL,)}),
     )
 
     with pytest.raises(AaestroError) as exc_info:
@@ -771,7 +771,9 @@ async def test_a_permanent_card_failure_does_not_echo_the_card_url():
 
     allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
     client = A2AClient(
-        agent=CALLER, allowlist=allowlist, transport=_T(agent=CALLER, addresses={CALLEE: BASE_URL})
+        agent=CALLER,
+        allowlist=allowlist,
+        transport=_T(agent=CALLER, addresses={CALLEE: (BASE_URL,)}),
     )
 
     with pytest.raises(AaestroError) as exc_info:
@@ -791,7 +793,7 @@ def _card_via(handler) -> SdkPeerTransport:
             http._transport = httpx.MockTransport(handler)  # noqa: SLF001
             return http
 
-    return _T(agent=CALLER, addresses={CALLEE: BASE_URL})
+    return _T(agent=CALLER, addresses={CALLEE: (BASE_URL,)})
 
 
 def _refuse_card(request):
@@ -840,7 +842,7 @@ class _RecordingTransport(SdkPeerTransport):
         super().__init__(**kwargs)
         self.requests: list[pb.SendMessageRequest] = []
 
-    async def _client(self, callee, *, token, headers):
+    async def _client(self, callee, address, *, token, headers):
         requests = self.requests
 
         class _Recording:
@@ -859,7 +861,7 @@ async def test_call_unpaired_surrogate_input_through_sdk_is_val_002_not_a_breake
     from aaestro.protocols.a2a.client import A2AClient
 
     allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
-    transport = _RecordingTransport(agent=CALLER, addresses={CALLEE: BASE_URL})
+    transport = _RecordingTransport(agent=CALLER, addresses={CALLEE: (BASE_URL,)})
     client = A2AClient(agent=CALLER, allowlist=allowlist, transport=transport)
 
     with pytest.raises(AaestroError) as exc_info:
@@ -870,3 +872,214 @@ async def test_call_unpaired_surrogate_input_through_sdk_is_val_002_not_a_breake
     assert transport.requests == []
     assert exc_info.value.code == ErrorCode.VAL_002
     assert exc_info.value.retryable is False
+
+
+# --- 레플리카 분산 (#853) -------------------------------------------------------
+
+REPLICA_URLS = ("http://planner-0.test", "http://planner-1.test")
+
+
+class _ByHost(httpx.AsyncBaseTransport):
+    """호스트별로 다른 전송에 넘기고 (메서드, 호스트) 를 남기는 라우터 — 레플리카 둘을 흉내 낸다."""
+
+    def __init__(self, routes):
+        self.routes = routes
+        self.hits: list[tuple[str, str]] = []
+
+    async def handle_async_request(self, request):
+        self.hits.append((request.method, request.url.host))
+        return await self.routes[request.url.host].handle_async_request(request)
+
+
+class _Replicated(SdkPeerTransport):
+    def __init__(self, router):
+        super().__init__(agent=CALLER, addresses={CALLEE: REPLICA_URLS})
+        self._router = router
+
+    def _new_http(self):
+        http = super()._new_http()
+        http._transport = self._router  # noqa: SLF001
+        return http
+
+
+def _completing(url):
+    async def handler(task):
+        return TaskResult.completed(task, output={"served_by": url})
+
+    return httpx.ASGITransport(app=serve(guard_for((CALLER, CALLEE)), handler, url=url))
+
+
+def _home(task_id):
+    from aaestro.core.routing import rendezvous
+
+    return max(REPLICA_URLS, key=lambda url: rendezvous(task_id, url))
+
+
+def _other(url):
+    return next(u for u in REPLICA_URLS if u != url)
+
+
+def _host(url):
+    return httpx.URL(url).host
+
+
+def _replicated(routes=None):
+    routes = routes or {}
+    router = _ByHost({_host(u): routes.get(u) or _completing(u) for u in REPLICA_URLS})
+    return _Replicated(router), router
+
+
+async def _send(transport, task):
+    issued = issue_token(SECRET, Edge(caller=CALLER, callee=CALLEE))
+    return await transport.send(callee=CALLEE, task=task, token=issued, headers={})
+
+
+async def test_send_same_task_id_reaches_its_rendezvous_replica_every_time():
+    transport, router = _replicated()
+    task = make_task()
+
+    results = [await _send(transport, task) for _ in range(3)]
+
+    assert {r.output["served_by"] for r in results} == {_home(task.task_id)}
+    assert {host for method, host in router.hits if method == "POST"} == {
+        _host(_home(task.task_id))
+    }
+
+
+async def test_send_many_task_ids_spread_over_every_replica():
+    transport, _ = _replicated()
+
+    served = {
+        (await _send(transport, make_task(task_id=f"task-{n}"))).output["served_by"]
+        for n in range(32)
+    }
+
+    assert served == set(REPLICA_URLS)
+
+
+def _down(request):
+    raise httpx.ConnectError("refused", request=request)
+
+
+def _card_then(post):
+    """카드는 주되 태스크 POST 는 ``post`` 가 답하는 레플리카."""
+    from google.protobuf import json_format
+
+    def handler(request):
+        if request.method == "GET":
+            card = json_format.MessageToJson(peer_card(f"http://{request.url.host}"))
+            return httpx.Response(200, content=card, headers={"content-type": "application/json"})
+        return post(request)
+
+    return httpx.MockTransport(handler)
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(lambda: httpx.MockTransport(_down), id="card-connect-error"),
+        pytest.param(lambda: _card_then(_down), id="post-connect-error"),
+        pytest.param(lambda: _card_then(lambda r: httpx.Response(503)), id="post-503"),
+    ],
+)
+async def test_send_home_replica_unreachable_moves_to_the_next_replica(failure):
+    task = make_task()
+    home = _home(task.task_id)
+    transport, _ = _replicated({home: failure()})
+
+    result = await _send(transport, task)
+
+    assert result.output["served_by"] == _other(home)
+
+
+@pytest.mark.parametrize(
+    ("post", "code"),
+    [
+        pytest.param(_raises(lambda r: httpx.ReadError("cut", request=r)), "A2A_003", id="cutoff"),
+        pytest.param(lambda r: httpx.Response(404), "A2A_003", id="http-404"),
+    ],
+)
+async def test_send_home_replica_answered_does_not_move_to_the_next_replica(post, code):
+    task = make_task()
+    home = _home(task.task_id)
+    transport, router = _replicated({home: _card_then(post)})
+
+    with pytest.raises(AaestroError) as exc_info:
+        await _send(transport, task)
+
+    assert exc_info.value.code == code
+    assert _host(_other(home)) not in {host for _, host in router.hits}
+
+
+async def test_send_home_replica_undecidable_acc_002_does_not_move_to_the_next_replica():
+    from a2a.utils.errors import A2AError
+
+    from aaestro.protocols.a2a.errors import undecidable
+
+    task = make_task()
+    home = _home(task.task_id)
+    asked: list[str] = []
+
+    class _T(SdkPeerTransport):
+        async def _client(self, callee, address, *, token, headers):
+            asked.append(address)
+
+            class _Refusing:
+                async def send_message(self, request):
+                    raise A2AError(message=str(undecidable(CALLER, CALLEE)))
+                    yield  # pragma: no cover - async generator 로 만든다
+
+            return _Refusing()
+
+    with pytest.raises(AaestroError) as exc_info:
+        await _send(_T(agent=CALLER, addresses={CALLEE: REPLICA_URLS}), task)
+
+    assert exc_info.value.code == ErrorCode.ACC_002
+    assert asked == [home]
+
+
+async def test_call_one_replica_down_does_not_count_against_the_breaker():
+    from aaestro.protocols.a2a.client import A2AClient
+
+    tasks = [make_task(task_id=f"task-{n}") for n in range(8)]
+    victim = REPLICA_URLS[0]
+    transport, _ = _replicated({victim: httpx.MockTransport(_down)})
+    client = A2AClient(agent=CALLER, allowlist=allowlist((CALLER, CALLEE)), transport=transport)
+
+    for task in tasks:
+        result = await client.call(CALLEE, task)
+        assert result.output["served_by"] == REPLICA_URLS[1]
+
+    assert client._breaker(CALLEE)._failures == 0  # noqa: SLF001
+
+
+async def test_call_every_replica_down_is_one_a2a_002_per_call():
+    from aaestro.protocols.a2a.client import A2AClient
+
+    transport, router = _replicated({u: httpx.MockTransport(_down) for u in REPLICA_URLS})
+    client = A2AClient(agent=CALLER, allowlist=allowlist((CALLER, CALLEE)), transport=transport)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert (exc_info.value.code, exc_info.value.retryable) == (ErrorCode.A2A_002, True)
+    assert {host for _, host in router.hits} == {_host(u) for u in REPLICA_URLS}
+    assert client._breaker(CALLEE)._failures == 1  # noqa: SLF001
+
+
+async def test_execute_token_mode_logs_completion_without_the_caller_claim():
+    """토큰 모드의 호출자 이름은 공유 키로 사칭될 수 있다 — 수신 로그에 싣지 않는다 (03 Rule 1)."""
+    from structlog.testing import capture_logs
+
+    transport, _ = _replicated()
+    task = make_task(task_id="task-logged")
+    with capture_logs() as logs:
+        await _send(transport, task)
+
+    (line,) = [e for e in logs if e["event"] == "a2a inbound task completed"]
+    assert (line["a2a_callee"], line["a2a_task_id"], line["status"]) == (
+        CALLEE,
+        "task-logged",
+        "completed",
+    )
+    assert "a2a_caller" not in line
