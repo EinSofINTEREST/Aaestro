@@ -231,7 +231,12 @@ async def test_prune_delivered_ignores_files_that_are_not_delivered_key_shaped(t
 
     real = await _delivered_put(tmp_path, "d", "a", delivered_key("g", "r", "n", b"1"), 99)
     inner = tmp_path / "orchestrator--delivered" / "d" / "a" / "orchestrator--delivered"
-    strays = [inner / "delivery" / "notes.txt", inner / "delivery" / "a" / "b" / "c"]
+    long_segment = f"{'x' * 49}.{'0' * 16}"  # _slug 는 읽을 부분을 48자까지만 낸다
+    strays = [
+        inner / "delivery" / "notes.txt",
+        inner / "delivery" / "a" / "b" / "c",
+        inner / "delivery" / long_segment / long_segment / long_segment / ("0" * 32),
+    ]
     for stray in strays:
         stray.parent.mkdir(parents=True, exist_ok=True)
         stray.write_bytes(b"x")
@@ -266,7 +271,7 @@ async def test_prune_delivered_skips_a_directory_swapped_for_a_link_after_listin
 
     result = await prune_delivered(tmp_path, retention_days=30, now=NOW, read_live_runs=list)
 
-    assert result.deleted == 0
+    assert (result.deleted, result.failed) == (0, 1)
     survivor = (
         moved
         / "orchestrator--delivered"

@@ -57,7 +57,7 @@ _SLUG_MAX_CHARS: Final = 48
 _DIGEST_LENGTH: Final = 16
 # delivered_key 의 전체 모양 — 조각 셋 (`<읽을 수 있는 부분>.<해시>`) 과
 # digest_key 의 꼬리 (sha256 앞 32 hex)
-_SEGMENT = rf"[A-Za-z0-9.-]+\.[0-9a-f]{{{_DIGEST_LENGTH}}}"
+_SEGMENT = rf"[A-Za-z0-9.-]{{1,{_SLUG_MAX_CHARS}}}\.[0-9a-f]{{{_DIGEST_LENGTH}}}"
 _DELIVERED_KEY = re.compile(rf"{DELIVERY_KEY_PREFIX}/(?:{_SEGMENT}/){{3}}[0-9a-f]{{32}}")
 
 
@@ -291,6 +291,9 @@ async def prune_delivered(
         # 목록 뒤에 디렉토리가 링크로 바뀌었다면 그 아래를 지우지 않는다
         if not await asyncio.to_thread(_is_plain_chain, state_root, deployment, agent):
             log.warning("delivered directory changed since listing, skipped")
+            total = PruneResult(
+                total.deleted, total.skipped_live, total.skipped_young, total.failed + 1
+            )
             continue
         store = PrivateArtifactStore(
             FilesystemArtifactStore(
