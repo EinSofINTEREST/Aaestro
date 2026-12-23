@@ -712,7 +712,7 @@ capacity check sums the replicas, not the agents. The peer addresses a caller is
 (`AAESTRO_A2A_PEERS`, `name=host:port|host:port,...`) cover **all** of that callee's replicas. The caller
 picks a replica by rendezvous hash of the delegation `task_id`, so the same delegation reaches the same
 replica, and moves to the next-ranked replica only when the chosen one is unreachable before sending
-(`A2A_002`) (#853). A delegation cut off mid-flight and retried may run twice if its home replica is then
+(`A2A_002`) (#853). The caller retries a delegation that failed before it was sent (`A2A_001`, `A2A_002`, `ACC_002`) with `A2A_CALL_RETRY` (up to 3 attempts, 1 s start, 30 s cap, ×2, jitter): one attempt walks every replica in rank order, and only when all of them fail before connecting does it wait and try again. Retries stay inside the delegated task's deadline (call start + `min(task timeout_s, call timeout)`); a retry shortens the call timeout and the `config.timeout_s` it sends to the remaining time and reuses the same `task_id`. `A2A_003`, `A2A_004` and `A2A_005` are not retried. A delegation cut off mid-flight and retried may run twice if its home replica is then
 unreachable (known limitation). The callee logs INFO `a2a inbound task completed` per received task. Control API routing (direct requests, graph node tasks) considers every
 ready replica.
 

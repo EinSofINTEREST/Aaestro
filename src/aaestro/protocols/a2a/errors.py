@@ -107,8 +107,9 @@ def peer_failure(caller: str, callee: str, peer_error: Any, **details: Any) -> A
 
     실행을 시작하지 않은 재시도 가능 거절 (칸 대기 마감 · drain — ``details.started`` 가 false) 만
     제출 실패 (``A2A_001``, retryable) 다. 실행 뒤의 실패는 retryable 이어도 부수효과가 났을 수 있어
-    ``A2A_003`` 이다. ``started`` 는 피호출자가 정한 값이라 신뢰할 수 없다 — 자동 재시도 계층이 이
-    값으로 판단하게 되면 다시 따진다.
+    ``A2A_003`` 이다. ``started`` 는 피호출자가 정한 값이라 신뢰할 수 없다 — 호출자의 재시도
+    (``A2A_CALL_RETRY``, #1124) 가 이 값으로 같은 피호출자에 같은 ``task_id`` 를 다시 보낸다. 거짓
+    ``started: false`` 가 낳는 겹침은 그 피호출자 자신의 부수효과뿐이라 받아들인다.
     """
     if isinstance(peer_error, dict):
         retryable, extra = peer_error.get("retryable"), peer_error.get("details")

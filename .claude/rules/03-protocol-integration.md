@@ -109,7 +109,13 @@ spec:
 3. **No Transitive Calls**: A 가 B 를 호출하고 B 가 C 를 호출하는 것은 각각의 선언이 있을 때만
    가능 — caller 의 권한이 전파되지 않는다
 4. **Timeout & Retry**: A2A 호출은 timeout 필수 (기본 120s), 재시도는 caller 의
-   RetryPolicy 를 따름 — [05-error-handling.md](05-error-handling.md).
+   `A2A_CALL_RETRY` (`NETWORK_RETRY` 의 백오프 + 카테고리 `a2a`, 최대 3회) — [05-error-handling.md](05-error-handling.md).
+   전송 전 실패 (`A2A_001` · `A2A_002` — 호출 표 발급 실패 포함, 표는 시도마다 다시 받는다 · `ACC_002`) 만 다시 보내고
+   `A2A_003` (cutoff · 호출 timeout) · `A2A_004` · `A2A_005` · `VAL_*` 는 재시도하지 않는다. 레플리카 넘어가기 (#853) 는 한 시도
+   안에서 돌고, 전부 연결 전 실패일 때만 대기 뒤 다음 시도다. 재시도는 위임 태스크의 마감 (호출 시작 +
+   `min(태스크 timeout_s, 호출 timeout)`) 안에서만 — 다음 대기가 남은 시간 이상이면 기다리지 않고 마지막 실패를 올리며,
+   재시도한 시도는 호출 timeout 과 `config.timeout_s` 를 남은 시간으로 줄이고 같은 `task_id` 를 쓴다. circuit breaker 는
+   호출당 한 번만 센다 (표 발급 실패는 세지 않는다). 재시도마다 WARN `operation failed, retrying` (05 Retry Rules 4).
    위임 태스크의 마감 (`config.timeout_s`) 은 호출 timeout 이하로 실려 가고, 피호출자는 본문의
    `config` 중 그 값 하나만 읽어 자기 상한을 **줄이기만** 한다 — 호출자가 포기한 태스크가 피호출자에서
    끝까지 돌지 않게 (#395). 양수가 아니면 `VAL_002`

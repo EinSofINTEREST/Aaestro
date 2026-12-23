@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import errno
 import socket
 import time
@@ -18,6 +19,7 @@ import structlog
 
 from aaestro.core.agent import TaskStatus
 from aaestro.core.errors import (
+    NETWORK_RETRY,
     AaestroError,
     CircuitBreaker,
     ErrorCategory,
@@ -40,6 +42,13 @@ if TYPE_CHECKING:
     from aaestro.protocols.a2a.tickets import TicketSource
 
 DEFAULT_CALL_TIMEOUT_S = 120.0
+
+A2A_CALL_RETRY = dataclasses.replace(
+    NETWORK_RETRY,
+    retryable_categories=(*NETWORK_RETRY.retryable_categories, ErrorCategory.A2A),
+)
+"""peer 호출 재시도 정책 — 05 의 NETWORK_RETRY 백오프에 전송 전 실패 (A2A_001 · A2A_002) 의
+카테고리 ``a2a`` 만 더한다. 비재시도 코드 (A2A_003 · 004 · 005) 는 retryable=False 로 걸러진다."""
 
 A2A_TERMINAL_STATES = {
     "completed": TaskStatus.COMPLETED,
@@ -143,6 +152,8 @@ class A2AClient:
     미주입 시 재시도하지 않는다 — 조립하는 쪽이 켠다."""
     retry_sleep: Callable[[float], Awaitable[None]] | None = None
     """06 은 시간 의존 로직이 테스트에서 실제로 자는 것을 금지한다."""
+    clock: Callable[[], float] = time.monotonic
+    """재시도 마감을 재는 시계 — 테스트가 fake clock 을 넣는다."""
     breakers: dict[str, CircuitBreaker] = field(default_factory=dict)
     # 주입 지점은 하나다 — telemetry 와 metrics 를 따로 받으면 한쪽만 주입됐을 때
     # 계측이 조용히 반쪽이 되거나 서로 다른 registry 로 흩어진다
@@ -238,7 +249,6 @@ class A2AClient:
             self._record(callee, status=STATUS_FAILED)
             raise err
 
-        token, headers = await self._credentials(callee)
         # 위임 체인이 이어지도록 trace 를 자식으로 넘긴다 — run 전체가 단일 trace
         # 마감은 이 호출이 기다리는 시간을 넘지 않는다 — 넘으면 포기한 뒤에도 피호출자가 돈다 (#395)
         delegated = task.model_copy(
@@ -251,13 +261,16 @@ class A2AClient:
         )
 
         started = time.monotonic()
+        ticket_failures: list[AaestroError] = []
         try:
-            result = await self._attempt(callee, delegated, token, headers)
+            result = await self._attempt(callee, delegated, ticket_failures)
         except AaestroError as err:
             # A2A_003 은 peer 가 살아서 "그 태스크는 못 한다" 고 답한 것이다.
             # 이를 실패로 세면 멀쩡한 peer 가 도달 불가(A2A_002)로 차단된다
             # 단, 종결 상태 없이 끊긴 응답 (details.cutoff) 은 답이 아니라 끊김이라 센다 (#729)
-            if err.code != ErrorCode.A2A_003 or err.details.get("cutoff"):
+            # 표 발급 실패는 레지스트리 장애라 peer 의 breaker 에 세지 않는다
+            peer_fault = err.code != ErrorCode.A2A_003 or err.details.get("cutoff")
+            if peer_fault and not (ticket_failures and ticket_failures[-1] is err):
                 breaker.record_failure()
             log.error(
                 "a2a call failed",
@@ -304,15 +317,10 @@ class A2AClient:
             return self.allowlist.token_for(self.agent, callee), {}
         from aaestro.protocols.a2a.tickets import TICKET_HEADER
 
-        try:
-            ticket = await self.tickets.ticket_for(callee)
-        except AaestroError:
-            self._record(callee, status=STATUS_FAILED)
-            raise
-        return "", {TICKET_HEADER: ticket}
+        return "", {TICKET_HEADER: await self.tickets.ticket_for(callee)}
 
     async def _attempt(
-        self, callee: str, task: TaskRequest, token: str, headers: Mapping[str, str]
+        self, callee: str, task: TaskRequest, ticket_failures: list[AaestroError]
     ) -> TaskResult:
         """Send once, retrying only what the policy allows.
 
@@ -324,16 +332,60 @@ class A2AClient:
 
         `A2A_003` 은 재시도하지 않는다 — peer 가 **살아서** "그 태스크는 못
         한다" 고 답한 것이라, 다시 보내도 같은 답이 온다 (retryable=False).
+
+        재시도는 위임한 마감 (``task.config.timeout_s``) 안에서만 한다 — 재시도한 시도는 남은
+        시간으로 기다리고 그 마감을 피호출자에 싣는다. 표는 시도마다 다시 받는다 — 표 발급
+        실패도 전송 전 실패라 같은 정책으로 재시도한다 (``ticket_failures`` 에 남긴다).
         """
-        if self.retry is None:
-            return await self._send(callee, task, token, headers)
+        deadline = self.clock() + task.config.timeout_s
+        attempts = 0
+        last_failure: AaestroError | None = None
+
+        def remaining() -> float:
+            return deadline - self.clock()
 
         async def send() -> TaskResult:
-            return await self._send(callee, task, token, headers)
+            nonlocal last_failure
+            try:
+                return await send_once()
+            except AaestroError as err:
+                last_failure = err
+                raise
+
+        async def send_once() -> TaskResult:
+            nonlocal attempts
+            attempts += 1
+            try:
+                token, headers = await self._credentials(callee)
+            except AaestroError as err:
+                ticket_failures.append(err)
+                raise
+            if attempts == 1:
+                return await self._send(callee, task, token, headers, timeout_s=self.timeout_s)
+            left = remaining()
+            if left <= 0 and last_failure is not None:
+                # 대기 · 표 발급이 마감을 넘겼다 — timeout 0 으로 보내면 보내지 않은 실패가
+                # 시작 여부를 모르는 끊김 (A2A_003 cutoff) 으로 바뀐다. 직전 실패를 그대로 올린다
+                raise last_failure
+            # 재시도는 전송 전 실패 뒤라 피호출자가 시작하지 않았다 — 같은 task_id 로 마감만 줄인다
+            shortened = task.model_copy(
+                update={
+                    "config": task.config.model_copy(
+                        update={"timeout_s": min(task.config.timeout_s, left)}
+                    )
+                }
+            )
+            return await self._send(
+                callee, shortened, token, headers, timeout_s=min(self.timeout_s, left)
+            )
+
+        if self.retry is None:
+            return await send()
 
         return await retrying(
             self.retry,
             send,
+            remaining,
             sleep=self.retry_sleep,
             a2a_caller=self.agent,
             a2a_callee=callee,
@@ -346,19 +398,25 @@ class A2AClient:
             self._telemetry.call_finished(callee=callee, status=status)
 
     async def _send(
-        self, callee: str, task: TaskRequest, token: str, headers: Mapping[str, str]
+        self,
+        callee: str,
+        task: TaskRequest,
+        token: str,
+        headers: Mapping[str, str],
+        *,
+        timeout_s: float,
     ) -> TaskResult:
         """전송 예외를 A2A 코드로 변환한다."""
         try:
             result = await asyncio.wait_for(
                 self.transport.send(callee=callee, task=task, token=token, headers=headers),
-                timeout=self.timeout_s,
+                timeout=timeout_s,
             )
         except TimeoutError:
             # 전송 전 (연결) 인지 뒤인지 가를 수 없는 마감 — 이미 시작됐을 수 있어 재시도하지 않고
             # 끊김 (cutoff) 으로 센다 (#745)
             rejected = task_rejected(
-                self.agent, callee, reason="call timeout", timeout_s=self.timeout_s, cutoff=True
+                self.agent, callee, reason="call timeout", timeout_s=timeout_s, cutoff=True
             )
             raise rejected from rejected.__cause__
         except OSError as err:
@@ -419,6 +477,7 @@ class A2AServer:
 
 
 __all__ = [
+    "A2A_CALL_RETRY",
     "A2A_INFLIGHT_STATES",
     "A2A_TERMINAL_STATES",
     "DEFAULT_CALL_TIMEOUT_S",

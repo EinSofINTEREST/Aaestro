@@ -197,6 +197,41 @@ async def test_retry_warning_carries_the_standard_fields(slept: list[float]):
     assert logged[LogField.AGENT] == "researcher"
 
 
+async def test_retrying_remaining_shorter_than_next_wait_raises_without_waiting(
+    slept: list[float],
+):
+    """마감 안에 다음 시도를 할 수 없으면 기다리지 않고 마지막 실패를 올린다 (#1124)."""
+    op = failing(99)
+
+    with capture_logs() as logs, pytest.raises(AaestroError) as excinfo:
+        await retrying(NETWORK_RETRY, op, lambda: 0.1, rng=fixed_rng())
+
+    assert excinfo.value.code == ErrorCode.NET_001
+    assert op.calls["calls"] == 1
+    assert slept == []
+    assert [e for e in logs if e["log_level"] == "warning"] == []
+
+
+async def test_retrying_remaining_longer_than_waits_retries_as_without_it(slept: list[float]):
+    op = failing(2)
+
+    assert await retrying(NETWORK_RETRY, op, lambda: 1e9, rng=fixed_rng()) == "ok"
+    assert op.calls["calls"] == 3
+    assert len(slept) == 2
+
+
+async def test_retrying_remaining_is_read_again_before_each_wait(slept: list[float]):
+    """남은 시간은 시도마다 다시 잰다 — 첫 대기 뒤 마감이 줄면 거기서 멈춘다."""
+    left = iter([1e9, 0.0])
+    op = failing(99)
+
+    with pytest.raises(AaestroError):
+        await retrying(NETWORK_RETRY, op, lambda: next(left), rng=fixed_rng())
+
+    assert op.calls["calls"] == 2
+    assert len(slept) == 1
+
+
 async def test_success_on_the_first_try_does_not_wait(slept: list[float]):
     op = failing(0)
 

@@ -464,6 +464,39 @@ def test_peer_calls_lend_the_running_tasks_slot(registry_mode, monkeypatch):
     assert build_peer_client(manifest("researcher")).while_waiting is lend_slot
 
 
+async def test_build_peer_client_retries_a_pre_send_failure(registry_mode, monkeypatch):
+    """운영 조립이 재시도 정책을 넣지 않으면 전송 전 실패가 한 번에 죽는다 (#1124)."""
+    from aaestro.agentd.a2a_server import PEERS_ENV, build_peer_client
+    from aaestro.core.errors import NETWORK_RETRY, AaestroError
+    from tests.fixtures.builders import make_task
+
+    class Refused:
+        def __init__(self) -> None:
+            self.sent = 0
+
+        async def send(self, **kwargs: Any) -> Any:
+            self.sent += 1
+            raise ConnectionRefusedError("peer unreachable")
+
+    class Tickets:
+        async def ticket_for(self, callee: str) -> str:
+            return "ticket"
+
+    async def no_sleep(delay: float) -> None:
+        return
+
+    monkeypatch.setenv(PEERS_ENV, "planner=aaestro-planner-0:9101")
+    client = build_peer_client(manifest("researcher"))
+    transport = Refused()
+    client.transport, client.tickets, client.retry_sleep = transport, Tickets(), no_sleep
+
+    with pytest.raises(AaestroError) as excinfo:
+        await client.call("planner", make_task())
+
+    assert excinfo.value.code == ErrorCode.A2A_002
+    assert transport.sent == NETWORK_RETRY.max_attempts
+
+
 # --- 거절 메트릭 (#420) -----------------------------------------------------------
 
 
