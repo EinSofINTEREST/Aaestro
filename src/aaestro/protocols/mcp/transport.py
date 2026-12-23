@@ -29,6 +29,9 @@ log = structlog.get_logger(__name__)
 
 MCP_PROXY_URL_ENV = "AAESTRO_MCP_PROXY_URL"
 """runtime 이 이그레스 프록시를 켰을 때 넣는 원격 MCP 종단 주소."""
+ACCESS_ASK_TIMEOUT_ENV = "AAESTRO_ACCESS_ASK_TIMEOUT_S"
+"""프록시가 `ask` 판정 호출을 붙잡는 최대 시간 (초, 설정 ``access.ask_timeout_s``, #1073) —
+runtime 이 프록시를 쓰는 배포의 agentd 에 넣는다. 원격 MCP 도구 상한이 이 보류를 견디게 한다."""
 
 DEPLOYMENT_ID_ENV = "AAESTRO_DEPLOYMENT_ID"
 """runtime 이 컨테이너마다 넣는 배포 id — `MCP_SIDECARS_ENV` 를 주지 않는 옛 control plane 아래서
@@ -270,6 +273,7 @@ class TransportSelector:
 
 
 __all__ = [
+    "ACCESS_ASK_TIMEOUT_ENV",
     "DEPLOYMENT_ID_ENV",
     "MCP_PROXY_URL_ENV",
     "MCP_SIDECARS_ENV",

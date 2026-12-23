@@ -194,20 +194,6 @@ async def test_a_revoked_tool_is_refused_while_other_tools_of_the_server_still_w
     assert json.loads(sent.content)["params"]["name"] == "fetch", "거부된 호출이 서버로 갔다"
 
 
-async def test_an_asked_tool_is_refused_like_a_denial_and_logged_as_ask(tmp_path):
-    """승인 대기가 생기기 전까지 ask 는 거부다 (#1071) — 서버에 닿지 않는다."""
-    registry, server = Identities(), Server()
-    registry.asking.add("corp/search")
-    async with client_for(termination(tmp_path, registry, server)) as client:
-        with structlog.testing.capture_logs() as logs:
-            refused = await post(client, body=tool_call("search", 11))
-
-    assert refused.json()["id"] == 11 and refused.json()["error"]["message"].startswith("ACC_001")
-    assert server.seen == [], "ask 인 도구 호출이 서버로 갔다"
-    [denied] = [entry for entry in logs if entry["event"] == "mcp call denied"]
-    assert denied["decision"] == "ask"
-
-
 async def test_record_mode_forwards_a_denied_tool(tmp_path):
     registry, server = Identities(), Server()
     registry.allowed.discard("corp/search")

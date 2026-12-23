@@ -1336,3 +1336,9 @@ def test_env_allowlist_refuses_the_peer_names_wiring_key():
     """#1134 — ``AAESTRO_A2A_PEER_NAMES`` 는 runtime 이 넣는다. allowlist 로 들일 수 없다."""
     with pytest.raises(ValidationError, match="env_allowlist"):
         make_manifest(spec=_spec_with(runtime={"env_allowlist": ["AAESTRO_A2A_PEER_NAMES"]}))
+
+
+def test_env_allowlist_refuses_the_access_ask_timeout_wiring_key():
+    """#1073 — 회귀: 이 키는 runtime 이 넣는다. ``AAESTRO_`` 접두사로 이미 거절된다 (원래 통과)."""
+    with pytest.raises(ValidationError, match="env_allowlist"):
+        make_manifest(spec=_spec_with(runtime={"env_allowlist": ["AAESTRO_ACCESS_ASK_TIMEOUT_S"]}))

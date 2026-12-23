@@ -10,8 +10,9 @@ import json
 import pytest
 import structlog.testing
 
-from aaestro.access.client import DecisionSource, Verdict
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS
+from aaestro.access.client import AskOutcome, DecisionSource, Verdict
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.egress.connect import ConnectProxy, EgressMode, is_public
 
 PUBLIC = "93.184.216.34"
@@ -27,6 +28,30 @@ class Registry:
         self.asking: set[str] = set()  # 운영자가 ask 로 지정한 허용 대상 (#1071)
         self.asked: list[tuple[str, str]] = []
         self.kinds: list[str] = []
+        # 보류 (#1073) — 보류 id 는 대상 그대로다
+        self.held: list[tuple[str, str, str, str]] = []  # (agent, kind, target, summary)
+        self.hold_down = False  # 보류 기록을 만들지 못한다 (ACC_002)
+        self.outcomes: dict[str, AskOutcome] = {}  # 대상 → 결말, 없으면 승인
+        self.gates: dict[str, asyncio.Event] = {}  # 대상 → 결말을 내기 전에 기다릴 이벤트
+        self.cancelled: list[str] = []
+
+    async def create_pending(self, agent, kind, target, summary, claimed_run_id=None):
+        if self.hold_down:
+            raise AaestroError(
+                category=ErrorCategory.NETWORK, code=ErrorCode.ACC_002, message="down"
+            )
+        self.held.append((agent, kind.value, target, summary))
+        return target, 0.0
+
+    async def await_decision(self, pending_id) -> AskOutcome:
+        gate = self.gates.get(pending_id)
+        try:
+            if gate is not None:
+                await gate.wait()
+        except asyncio.CancelledError:
+            self.cancelled.append(pending_id)
+            raise
+        return self.outcomes.get(pending_id, AskOutcome(AskStatus.APPROVED))
 
     async def decide(self, credential, kind, target, mode=None) -> Verdict:
         self.asked.append((credential, target))
@@ -135,9 +160,8 @@ async def test_a_denied_destination_is_refused_with_acc_001():
     assert opened == [], "거부했는데 목적지에 연결했다"
 
 
-async def test_an_asked_destination_is_refused_like_a_denial_and_logged_as_ask():
-    """승인 대기가 생기기 전까지 ask 는 거부다 (#1071) — 로그만 ask 로 가른다."""
-    registry = Registry()
+async def held_connect(registry: Registry) -> tuple[int, str, list, list]:
+    """``api.search.example.com`` 을 ask 로 두고 CONNECT 한다 (#1073)."""
     registry.asking.add("api.search.example.com")
     async with echo_upstream() as upstream:
         proxy, opened = proxy_for(registry, upstream)
@@ -147,11 +171,139 @@ async def test_an_asked_destination_is_refused_like_a_denial_and_logged_as_ask()
                     port, "api.search.example.com:443", basic("researcher", "cred-researcher")
                 )
             writer.close()
+    return status, head, opened, logs
 
-    assert status == 403 and json.loads(head.split("\r\n\r\n", 1)[1])["error"]["code"] == "ACC_001"
-    assert opened == [], "ask 인 목적지에 연결했다"
-    [denied] = [entry for entry in logs if entry["event"] == "egress denied"]
-    assert denied["decision"] == "ask"
+
+async def test_an_approved_asked_destination_gets_its_tunnel():
+    registry = Registry()
+    status, _, opened, logs = await held_connect(registry)
+
+    assert status == 200 and opened == [(PUBLIC, 443)]
+    assert registry.held == [
+        ("researcher", "egress", "api.search.example.com", "api.search.example.com")
+    ]
+    [settled] = [entry for entry in logs if entry["event"] == "access ask settled"]
+    assert settled["status"] == "approved" and settled["decision"] == "ask"
+    assert settled["pending_id"] == "api.search.example.com" and "duration_ms" in settled
+
+
+@pytest.mark.parametrize(
+    ("outcome", "status", "code", "phrase"),
+    [
+        (AskOutcome(AskStatus.DENIED, "not today"), 403, "ACC_001", "denied by an operator"),
+        (AskOutcome(AskStatus.EXPIRED), 403, "ACC_001", "expired"),
+        (AskOutcome(AskStatus.DENIED, decided=False), 403, "ACC_001", "no decision"),
+        (None, 503, "ACC_002", "could not hold"),
+    ],
+)
+async def test_an_asked_destination_without_approval_gets_no_tunnel(outcome, status, code, phrase):
+    registry = Registry()
+    if outcome is None:
+        registry.hold_down = True
+    else:
+        registry.outcomes["api.search.example.com"] = outcome
+    got, head, opened, _ = await held_connect(registry)
+
+    error = json.loads(head.split("\r\n\r\n", 1)[1])["error"]
+    assert (got, error["code"]) == (status, code) and phrase in error["message"]
+    assert opened == [], "승인되지 않은 목적지에 연결했다"
+    if outcome is not None and outcome.reason:
+        assert outcome.reason in error["message"], "운영자 사유가 거절에 실리지 않았다"
+
+
+async def test_nothing_is_answered_while_the_destination_is_held():
+    registry = Registry()
+    registry.asking.add("api.search.example.com")
+    registry.gates["api.search.example.com"] = gate = asyncio.Event()
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            pending = asyncio.ensure_future(
+                connect(port, "api.search.example.com:443", basic("researcher", "cred-researcher"))
+            )
+            for _ in range(500):
+                if registry.held:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            assert not pending.done() and opened == [], "보류 중에 응답했다"
+            gate.set()
+            status, _, _, writer = await pending
+            writer.close()
+
+    assert status == 200 and opened == [(PUBLIC, 443)]
+
+
+async def test_a_client_that_leaves_while_held_ends_the_wait():
+    registry = Registry()
+    registry.asking.add("api.search.example.com")
+    registry.gates["api.search.example.com"] = gate = asyncio.Event()  # 결정이 오지 않는다
+    async with echo_upstream() as upstream:
+        proxy, opened = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            try:
+                reader, writer = await asyncio.open_connection("127.0.0.1", port)
+                auth = basic("researcher", "cred-researcher")
+                writer.write(
+                    f"CONNECT api.search.example.com:443 HTTP/1.1\r\nProxy-Authorization: {auth}"
+                    "\r\n\r\n".encode()
+                )
+                await writer.drain()
+                for _ in range(500):
+                    if registry.held:
+                        break
+                    await asyncio.sleep(0.01)
+                writer.close()
+                for _ in range(200):
+                    if registry.cancelled:
+                        break
+                    await asyncio.sleep(0.01)
+                assert registry.cancelled == ["api.search.example.com"], "끊긴 뒤에도 대기가 남았다"
+            finally:
+                gate.set()  # 고치기 전 코드에서도 서버 종료가 끝나게
+
+    assert opened == []
+    assert asyncio.all_tasks() == {asyncio.current_task()}, "대기 태스크가 남았다"
+
+
+async def test_a_client_gone_in_the_same_turn_as_the_approval_gets_no_tunnel():
+    registry = Registry()
+    registry.asking.add("api.search.example.com")
+    proxy, opened = proxy_for(registry, 0)
+    verdict = await registry.decide("cred-researcher", None, "api.search.example.com")
+    reader = asyncio.StreamReader()
+    reader.feed_eof()  # 승인 (게이트 없음) 과 EOF 가 같은 회차에 끝난다
+
+    early = await proxy._held(reader, None, verdict, "api.search.example.com")
+
+    assert early is None and opened == [], "끊긴 클라이언트에 터널을 열려 했다"
+
+
+async def test_bytes_sent_while_held_reach_the_destination_first():
+    registry = Registry()
+    registry.asking.add("api.search.example.com")
+    registry.gates["api.search.example.com"] = gate = asyncio.Event()
+    async with echo_upstream() as upstream:
+        proxy, _ = proxy_for(registry, upstream)
+        async with running(proxy) as port:
+            reader, writer = await asyncio.open_connection("127.0.0.1", port)
+            auth = basic("researcher", "cred-researcher")
+            writer.write(
+                f"CONNECT api.search.example.com:443 HTTP/1.1\r\nProxy-Authorization: {auth}"
+                "\r\n\r\nhello".encode()
+            )
+            await writer.drain()
+            for _ in range(500):
+                if registry.held:
+                    break
+                await asyncio.sleep(0.01)
+            await asyncio.sleep(0.05)
+            gate.set()
+            head = await reader.readuntil(b"\r\n\r\n")
+            echoed = await reader.readexactly(5)
+            writer.close()
+
+    assert head.startswith(b"HTTP/1.1 200") and echoed == b"HELLO"
 
 
 async def test_record_mode_lets_a_denied_destination_through():

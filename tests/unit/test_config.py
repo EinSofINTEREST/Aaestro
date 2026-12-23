@@ -809,3 +809,11 @@ def test_a_bad_ask_timeout_is_refused(value):
 def test_an_unknown_access_key_is_refused():
     with pytest.raises(ValueError):
         AaestroConfig.model_validate({"access": {"ask_timeout": 5}})
+
+
+def test_agent_env_refuses_the_access_ask_timeout_wiring_key():
+    """#1073 — 회귀: 이 키는 runtime 이 넣는다 (원래 ``AAESTRO_*`` 접두사로 거절된다)."""
+    from aaestro.config import RuntimeConfig
+
+    with pytest.raises(ValueError, match="AAESTRO_"):
+        RuntimeConfig(agent_env={"AAESTRO_ACCESS_ASK_TIMEOUT_S": "1"})

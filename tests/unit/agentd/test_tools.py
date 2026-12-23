@@ -41,6 +41,9 @@ class FakeMcp:
         self._known = known
         self.calls: list[tuple[str, dict]] = []
 
+    def held_timeout_for(self, name: str) -> float:
+        return 0.0
+
     async def call_tool(self, name: str, arguments):
         if name not in self._known:
             raise AaestroError(
@@ -194,3 +197,44 @@ async def test_artifact_read_returns_the_chunk_from_the_task_artifacts():
     assert result["content"] == "original"
     assert result["next_offset"] is None
     assert artifacts.refs == [ref]
+
+
+# --- 프록시 ask 보류 상한 (#1073) — executor 가 묻는 timeout_for ------------------
+
+
+async def test_timeout_for_a_held_remote_mcp_tool_covers_the_ask_hold_but_not_stdio():
+    from aaestro.core.manifest import McpServerSpec
+    from aaestro.protocols.mcp.client import ASK_HOLD_MARGIN_S, McpClient
+    from aaestro.protocols.mcp.transport import (
+        HttpTransport,
+        StdioTransport,
+        TransportSelector,
+    )
+    from tests.fixtures.fake_mcp import FakeHttpClient, FakeStdioClient
+
+    mcp = McpClient(
+        agent="researcher",
+        transports=TransportSelector(
+            stdio=StdioTransport(agent="researcher", client=FakeStdioClient(), environ={}),
+            http=HttpTransport(
+                agent="researcher", client=FakeHttpClient(["search"]), environ={}, deployment="d"
+            ),
+        ),
+        ask_hold_s=300.0,
+    )
+    await mcp.start(
+        McpServerSpec.model_validate(
+            {"name": "fs", "transport": "stdio", "command": ["mcp-server-fs"]}
+        )
+    )
+    await mcp.start(
+        McpServerSpec.model_validate(
+            {"name": "remote", "transport": "streamable-http", "url": "https://m.example.com/mcp"}
+        )
+    )
+    tools = registry(mcp=mcp)
+
+    assert tools.timeout_for("mcp__remote__search") == 300.0 + ASK_HOLD_MARGIN_S
+    assert tools.timeout_for("mcp__fs__read_file") == 0.0
+    assert tools.timeout_for("search") == 0.0  # skill 은 자기 선언 그대로 (여기선 미선언)
+    assert registry().timeout_for("mcp__remote__search") == 0.0  # mcp 없음

@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import asyncio
+
 import pytest
 from prometheus_client import CollectorRegistry
 
@@ -378,3 +380,53 @@ async def test_tool_missing_on_a_live_session_is_counted_as_unknown():
 
     assert count("unknown") == 1.0
     assert count("invented_by_model") == 0.0
+
+
+# --- 프록시 ask 보류를 견디는 도구 상한 (#1073) --------------------------------------
+
+
+class SlowHttp(FakeHttpClient):
+    async def call(self, connection, tool, arguments):
+        await asyncio.sleep(0.15)
+        return await super().call(connection, tool, arguments)
+
+
+@pytest.fixture
+def short_hold(monkeypatch):
+    """상수를 줄여 실제 sleep 없이 경계를 본다 — 기본 도구 상한 0.05, 여유 0.2."""
+    from aaestro.protocols.mcp import client as client_module
+    from aaestro.protocols.mcp import session as session_module
+
+    monkeypatch.setattr(client_module, "DEFAULT_TOOL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(session_module, "DEFAULT_TOOL_TIMEOUT_S", 0.05)
+    monkeypatch.setattr(client_module, "ASK_HOLD_MARGIN_S", 0.2)
+
+
+async def test_a_held_remote_call_outlives_the_plain_tool_timeout(short_hold):
+    mcp = make_client(http=SlowHttp(["search"]), environ={"CORP_TOKEN": "t"})
+    mcp.ask_hold_s = 0.1
+    await mcp.start(McpServerSpec.model_validate(REMOTE))
+
+    assert mcp.sessions["corp-search"].tool_timeout_s == pytest.approx(0.3)
+    assert mcp.held_timeout_for("mcp__corp-search__search") == pytest.approx(0.3)
+    result = await mcp.call_tool("mcp__corp-search__search", {})
+    assert result.content == "search"
+
+
+async def test_without_the_hold_the_same_slow_call_times_out(short_hold):
+    mcp = make_client(http=SlowHttp(["search"]), environ={"CORP_TOKEN": "t"})
+    await mcp.start(McpServerSpec.model_validate(REMOTE))
+
+    assert mcp.held_timeout_for("mcp__corp-search__search") == 0.0
+    with pytest.raises(AaestroError) as exc_info:
+        await mcp.call_tool("mcp__corp-search__search", {})
+    assert exc_info.value.code == "TO_002"
+
+
+async def test_a_stdio_server_keeps_the_plain_tool_timeout(short_hold):
+    mcp = make_client()
+    mcp.ask_hold_s = 300.0
+    await mcp.start(spec())
+
+    assert mcp.sessions["filesystem"].tool_timeout_s == 0.05
+    assert mcp.held_timeout_for("mcp__filesystem__read_file") == 0.0

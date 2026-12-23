@@ -617,6 +617,22 @@ async def test_malformed_peer_names_refuse_the_executor_before_serving(root, mon
     assert excinfo.value.code == ErrorCode.CFG_001
 
 
+async def test_build_executor_malformed_ask_hold_without_mcp_servers_raises_cfg_001(
+    root, monkeypatch
+):
+    """MCP 서버가 없는 표준 실행기도 깨진 보류 상한을 기동에서 거절한다."""
+    from aaestro.protocols.mcp.transport import ACCESS_ASK_TIMEOUT_ENV
+
+    assert not planner().spec.mcp.servers
+    monkeypatch.setenv(ACCESS_ASK_TIMEOUT_ENV, "-1")
+
+    with pytest.raises(AaestroError) as excinfo:
+        await agentd.build_executor(planner())
+
+    assert excinfo.value.code == ErrorCode.CFG_001
+    assert excinfo.value.details == {"setting": ACCESS_ASK_TIMEOUT_ENV}
+
+
 async def test_the_model_sees_peer_display_names_in_the_ask_peer_tool(
     root, fake_models, monkeypatch
 ):

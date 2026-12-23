@@ -333,3 +333,48 @@ async def test_shutdown_without_memory_wiring_is_quiet():
     )
 
     await agentd._close_wiring(executor)
+
+
+# --- 프록시 ask 보류 상한 env (#1073) ------------------------------------------------
+
+REMOTE = {"name": "corp", "transport": "streamable-http", "url": "https://m.example.com/mcp"}
+PROXY_ENV = {MCP_PROXY_URL_ENV: "http://egress:8081/mcp", "AAESTRO_ACCESS_ASK_TIMEOUT_S": "300.0"}
+
+
+def test_the_ask_hold_from_the_runtime_reaches_the_client_behind_the_proxy():
+    client = build_mcp_client(with_servers(REMOTE), environ=PROXY_ENV)
+
+    assert client is not None
+    assert client.ask_hold_s == 300.0
+
+
+@pytest.mark.parametrize(
+    "env",
+    [{MCP_PROXY_URL_ENV: "http://egress:8081/mcp"}, {"AAESTRO_ACCESS_ASK_TIMEOUT_S": "300"}],
+)
+def test_without_the_hold_or_without_the_proxy_the_limit_is_unchanged(env):
+    client = build_mcp_client(with_servers(REMOTE), environ=env)
+
+    assert client is not None
+    assert client.ask_hold_s is None
+
+
+@pytest.mark.parametrize("raw", ["", "abc", "0", "-5", "nan", "inf"])
+def test_a_malformed_ask_hold_fails_startup_naming_only_the_key(raw):
+    env = {**PROXY_ENV, "AAESTRO_ACCESS_ASK_TIMEOUT_S": raw}
+
+    with pytest.raises(AaestroError) as exc_info:
+        build_mcp_client(with_servers(REMOTE), environ=env)
+
+    assert exc_info.value.code == "CFG_001"
+    assert exc_info.value.details == {"setting": "AAESTRO_ACCESS_ASK_TIMEOUT_S"}
+
+
+def test_a_malformed_ask_hold_fails_startup_even_without_the_proxy_url():
+    """값은 늘 검증한다 — 프록시 URL 이 없다고 깨진 배선을 조용히 넘기지 않는다."""
+    env = {"AAESTRO_ACCESS_ASK_TIMEOUT_S": "abc"}
+
+    with pytest.raises(AaestroError) as exc_info:
+        build_mcp_client(with_servers(REMOTE), environ=env)
+
+    assert exc_info.value.code == "CFG_001"

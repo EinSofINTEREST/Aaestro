@@ -68,9 +68,24 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
 - `mcp_tool` 과 `egress` 만 지정할 수 있다. 그 밖의 종류는 `400` (`VAL_002`) 이다.
 - 그 대상의 다음 판정은 `ask` 다. 회수가 여전히 이기고, 에이전트가 허용받지 않은 대상은 그대로 `deny` 다 —
   ask 는 좁히기만 한다.
-- **호출을 승인 대기로 붙잡는 것은 아직 없다** (#1072 · #1073). 그때까지 이그레스 프록시는 `ask` 를 거부와
-  똑같이 거절하고 (`403`, `ACC_001`), 로그에는 `decision: ask` 로 남으며
-  `aaestro_access_decisions_total{decision="ask"}` 가 센다. 기록 모드에서는 거부와 같이 기록만 하고 통과시킨다.
+- **이그레스 프록시는 운영자가 결정할 때까지 호출을 붙잡는다** (#1073). 붙잡은 호출을 기록하고
+  (`POST /v1/access/pending`) 최대 `access.ask_timeout_s` (기본 300초) 까지 기다린다. 승인이면 호출을 그대로 보낸다.
+  반려 · 만료 · 결정을 얻지 못함 (붙잡는 동안 레지스트리 불가) 이면 보내지 않고, 에이전트는 `403` `ACC_001`
+  (붙잡은 호출을 기록하지 못하면 `503` `ACC_002`) 을 받는다 — id 있는 MCP JSON-RPC 요청 하나는 대신 HTTP `200` +
+  JSON-RPC 오류 `-32001` (메시지에 `ACC_001` / `ACC_002`) 이다. 운영자 reason 은 신뢰하지 않는 tool 실패 글로
+  받는다 (그 JSON-RPC 오류 경로에서만 — batch · 알림은 모델에 닿지 않는 HTTP 오류 본문).
+  프록시 로그 `access ask held` / `access ask settled` 는 `pending_id` · `status` · `decided` · `duration_ms` 를
+  싣고 (인자 · reason 은 싣지 않는다), 결말은 `aaestro_access_asks_total`, 판정은
+  `aaestro_access_decisions_total{decision="ask"}` 가 센다. 기록 모드에서는 붙잡지 않고 기록만 하고 통과시킨다.
+- 한계: `access.ask_timeout_s` 를 늘려도 이미 떠 있거나 control plane 재시작 뒤 재부착된 에이전트에는 닿지 않는다
+  (기동 때 받은 env 를 그대로 써서 원격 MCP 도구 상한이 `max(60초, 옛 값 + 30초)` 로 남고 승인된 호출이 `TO_002` 로
+  끝날 수 있다) — 영향받는 에이전트를 재배포한다. 줄이는 것은 무해하다. `AAESTRO_ACCESS_ASK_TIMEOUT_S` 를 읽지 않는
+  옛 agentd 이미지는 다시 구워 재배포한다. 태스크 마감 (`config.timeout_s`, 기본 300초) 은 늘리지 않는다 — 마감이 더 짧은 태스크는 호출이 기다리는 동안
+  `TO_001` 로 끝난다. 스킬 코드의 외부 HTTPS 호출은 붙잡힌 동안 자체 timeout (httpx connect 기본 5초) 에 끊길 수
+  있다. MCP 서버 호스트에 건 `ask` 는 그 서버로 가는 모든 요청 (`initialize` · `tools/list` 포함) 을 붙잡는다 — 지원하지 않는 구성이다. 기동 상한 (배포 Ready 대기 60초 ·
+  health 기동 유예 45초 · 이미지 healthcheck start-period · MCP 기동 15초) 이 붙잡기 (기본 300초) 보다 짧아 기동이
+  `MCP_001` · 롤백 · 재시작 루프로 끝날 수 있다. 호스트가 아니라 도구 (`mcp_tool`) 에 건다.
+  거부된 batch 가 남긴 보류 기록은 마감까지 목록에 남는다.
 - 해제는 회수와 같다: `DELETE /v1/access/rules/{rule_id}`. 다음 판정은 `allow` 다.
 
 ## 레지스트리에 닿지 않을 때

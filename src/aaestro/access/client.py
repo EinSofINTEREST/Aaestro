@@ -88,6 +88,21 @@ class Verdict:
 
 
 @dataclass(frozen=True)
+class AskOutcome:
+    """How a held call ended (#1073)."""
+
+    status: AskStatus
+    reason: str | None = None
+    """운영자가 결정에 적은 사유 — 없으면 None."""
+    decided: bool = True
+    """레지스트리가 결말을 알렸다. 거짓이면 닿지 않음 · 형태 오류 · 마감 뒤 미결로 거부한 것이다
+    (fail closed) — 강제 지점이 운영자 반려와 다른 문구로 알린다."""
+
+
+_UNDECIDED: Final = AskOutcome(AskStatus.DENIED, decided=False)
+
+
+@dataclass(frozen=True)
 class _Cached:
     value: Any
     version: int
@@ -231,6 +246,9 @@ class AccessClient:
     enforcer_token: str
     component: str
     http: httpx.AsyncClient | None = None
+    # 보류 대기의 긴 폴링 전용 — 판정과 같은 풀이면 보류가 많을 때
+    # 캐시에 없는 판정이 풀 대기 끝에 ACC_002 가 된다. 없고 ``http`` 를 주입했으면 그것을 쓴다
+    wait_http: httpx.AsyncClient | None = None
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     metrics: Metrics | None = None
@@ -238,6 +256,7 @@ class AccessClient:
     feed_wait_s: float = FEED_WAIT_S
     _version: int = field(default=-1, init=False)
     _feed_alive: bool = field(default=False, init=False)
+    _http_injected: bool = field(default=False, init=False)
     # 허용 · 거부를 따로 쥔다 — 호출자가 고르는 키로 거부가 범람해도 허용 캐시는 밀리지 않는다
     # (01 Access Control 2 — 이미 허용된 판정은 장애 중에도 그대로 쓴다). 각자 LRU 상한이 있다
     _identities: dict[str, _Cached] = field(default_factory=dict, init=False)
@@ -254,6 +273,8 @@ class AccessClient:
     )
 
     def __post_init__(self) -> None:
+        # 생성 시점에 기록한다 — ``_client()`` 가 나중에 채운 ``http`` 와 가른다
+        self._http_injected = self.http is not None
         # 시계열을 0 으로 먼저 노출한다 — 첫 거절이 첫 샘플이면 increase() 가 그것을 놓친다
         # (AccessRegistryRejected). component 는 기동 때 코드가 정한 고정 값이다
         if self.metrics is not None:
@@ -487,11 +508,11 @@ class AccessClient:
                 retryable=True,
             ) from err
 
-    async def await_decision(self, pending_id: str) -> AskStatus:
+    async def await_decision(self, pending_id: str) -> AskOutcome:
         """Wait for the operator's decision — 닿지 않거나 답이 틀리면 **거부** 다 (fail closed).
 
         결정 · 만료가 올 때까지 긴 폴링을 잇는다. 레지스트리가 마감이 지난 뒤에도 ``pending`` 이라
-        답하면 (시계 차이) 기다리지 않고 거부한다.
+        답하면 (시계 차이) 기다리지 않고 거부한다. 그런 거부는 ``decided`` 가 거짓이다.
         """
         while True:
             try:
@@ -499,6 +520,7 @@ class AccessClient:
                     "/v1/access/pending/wait",
                     {"pending_id": pending_id, "wait_s": PENDING_WAIT_S},
                     read_s=PENDING_WAIT_S + REQUEST_TIMEOUT_S,
+                    client=self._waiting_client(),
                 )
                 status = AskStatus(_need(body, "status"))
                 deadline = _finite(_need(body, "deadline"))
@@ -509,11 +531,12 @@ class AccessClient:
                 _MalformedAnswerError,
                 ValueError,
             ):
-                return AskStatus.DENIED
+                return _UNDECIDED
             if status is not AskStatus.PENDING:
-                return status
+                reason = body.get("reason")
+                return AskOutcome(status, reason if isinstance(reason, str) else None)
             if self.clock() >= deadline:
-                return AskStatus.DENIED
+                return _UNDECIDED
 
     # --- 변경 알림 ------------------------------------------------------------
 
@@ -561,7 +584,11 @@ class AccessClient:
                 self._invalidate(version)
 
     async def aclose(self) -> None:
-        await self._client().aclose()
+        # 만들지 않은 클라이언트를 닫으려고 새로 만들지 않는다
+        if self.http is not None:
+            await self.http.aclose()
+        if self.wait_http is not None and self.wait_http is not self.http:
+            await self.wait_http.aclose()
 
     # --- 내부 ---------------------------------------------------------------
 
@@ -646,10 +673,15 @@ class AccessClient:
             ).inc()
 
     async def _post(
-        self, path: str, body: dict[str, Any], *, read_s: float | None = None
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        read_s: float | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
         try:
-            response = await self._client().post(
+            response = await (client or self._client()).post(
                 path,
                 json=body,
                 headers=self._headers(),
@@ -677,6 +709,19 @@ class AccessClient:
         if self.http is None:
             self.http = httpx.AsyncClient(base_url=self.base_url, timeout=REQUEST_TIMEOUT_S)
         return self.http
+
+    def _waiting_client(self) -> httpx.AsyncClient:
+        if self.wait_http is None and self._http_injected:
+            # 주입한 클라이언트의 계약 — 모든 요청이 그것을 지난다 (풀 분리는 스스로 만들 때만)
+            return self._client()
+        if self.wait_http is None:
+            # 연결 수 상한 없음 — 보류 수는 에이전트가 붙잡힌 호출 수로 묶인다
+            self.wait_http = httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=REQUEST_TIMEOUT_S,
+                limits=httpx.Limits(max_connections=None),
+            )
+        return self.wait_http
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.enforcer_token}"}
@@ -728,6 +773,7 @@ __all__ = [
     "ACCESS_URL_ENV",
     "ENFORCER_TOKEN_ENV",
     "AccessClient",
+    "AskOutcome",
     "DecisionSource",
     "Verdict",
 ]

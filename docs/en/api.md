@@ -2016,10 +2016,34 @@ unreachable. Memory decisions require `mode`.
 
 `decision` is `allow`, `deny` or `ask` (#1071). `ask` means the target is allowed but an operator
 wants a human to approve each call (`POST /v1/access/asks`); a revocation still wins, and a target
-that is not allowed stays `deny` whatever the ask says. In enforcing mode only `allow` lets a call through: until
-calls can be held for approval, an enforcing point refuses an `ask` like a denial (`ACC_001`)
-and logs it with `decision: ask`; an egress proxy in record-only mode records it and lets it
-through, as it does a denial. An `ask` is cached like a denial.
+that is not allowed stays `deny` whatever the ask says. In enforcing mode only `allow` lets a call through. The egress proxy does not refuse an `ask`: it
+holds the call (a remote MCP `tools/call`, the MCP server host's `egress` decision, a CONNECT
+destination), records it with `POST /v1/access/pending` and waits for the decision (#1073). Approved: the
+call goes to the upstream unchanged. Rejected, expired, or no decision obtainable because the registry is
+unreachable while holding: nothing is sent and the answer is `403` `ACC_001`; if the held call cannot be recorded, `503` `ACC_002`.
+A single MCP JSON-RPC request with an id (also for a rejected `egress` decision on the MCP server host) is
+answered with HTTP `200` and JSON-RPC error `-32001` whose message starts with `ACC_001` (or `ACC_002`), so do not
+judge by the HTTP status alone; the `403` / `503` applies to CONNECT and to the HTTP error body that notifications,
+batches and GETs get. The message is fixed text plus the operator's reason, if any (`… (reason: …)`). The reason
+reaches the model as untrusted tool-failure text only through the single-request JSON-RPC error; a batch or a
+notification gets an HTTP error body, which the model does not see. A
+record-only egress proxy records an `ask` and lets it through, as it does a denial. An `ask` decision is
+cached like a denial.
+
+Limits of holding: the agent-side tool timeout of a remote MCP server behind the proxy is
+`max(60 s, access.ask_timeout_s + 30 s)` (agentd gets it as `AAESTRO_ACCESS_ASK_TIMEOUT_S` when the container starts, so raising `access.ask_timeout_s`
+does not reach a running or re-attached agent: it keeps the old limit and an approved call can end in `TO_002` —
+redeploy the affected agents; lowering it causes no such failure; an agentd image that does not read the key must be rebuilt and redeployed); the task
+deadline (`config.timeout_s`, default 300 s) is not raised, so a task whose deadline is shorter than the hold
+ends with `TO_001`. Other tools reaching out over CONNECT (skill code making external HTTPS calls) may be cut
+by the skill tool timeout or the HTTP client's connect timeout (httpx default 5 s) while held. If the MCP
+server host itself is `ask`, every request to it (`initialize`, `tools/list` included) is held. This is an unsupported configuration: the
+startup limits are all shorter than the hold (`access.ask_timeout_s`, default 300 s) — deployment ready wait
+`orchestrator.deployment_ready_timeout_s` (60 s), health startup grace `runtime.health_check.startup_grace_s` (45 s),
+the image healthcheck start-period, the MCP startup limit (15 s) — so startup can end in `MCP_001`, a deployment
+rollback, or a restart loop. Put `ask` on a remote MCP server's tools (`mcp_tool`), not on its host. In a batch,
+one rejection sends nothing and ends the other waits; their held calls stay in the operator list until
+their deadline.
 
 `credential` is 1–512 characters here and in `POST /v1/access/identities` and
 `POST /v1/access/runs`. The enforcement points (the egress proxy, the Memory Service) do not ask

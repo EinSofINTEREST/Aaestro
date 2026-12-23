@@ -162,3 +162,19 @@ async def test_malformed_peer_names_refuse_any_executor_at_startup(monkeypatch, 
 
     assert excinfo.value.code == ErrorCode.CFG_001
     assert excinfo.value.details == {"setting": PEER_NAMES_ENV}
+
+
+@pytest.mark.parametrize("executor", ["custom", "echo"])
+async def test_build_executor_malformed_ask_hold_any_executor_raises_cfg_001(monkeypatch, executor):
+    """runtime 은 실행기와 무관하게 보류 상한 env 를 넣는다 — MCP 를 조립하지 않는 실행기도 거절."""
+    from aaestro.protocols.mcp.transport import ACCESS_ASK_TIMEOUT_ENV
+
+    monkeypatch.setenv(ACCESS_ASK_TIMEOUT_ENV, "soon")
+    monkeypatch.setenv("AAESTRO_EXECUTOR", "echo")
+    entrypoint = f"{FIXTURES}:WithoutManifest" if executor == "custom" else None
+
+    with pytest.raises(AaestroError) as excinfo:
+        await build_executor(manifest_with(entrypoint))
+
+    assert excinfo.value.code == ErrorCode.CFG_001
+    assert excinfo.value.details == {"setting": ACCESS_ASK_TIMEOUT_ENV}

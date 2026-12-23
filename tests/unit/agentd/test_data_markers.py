@@ -117,6 +117,9 @@ async def _forging_skill(_ctx) -> str:
 
 
 class ForgingMcp:
+    def held_timeout_for(self, name):
+        return 0.0
+
     async def call_tool(self, name, arguments):
         return ToolResult(content=[{"type": "text", "text": FORGED}])
 

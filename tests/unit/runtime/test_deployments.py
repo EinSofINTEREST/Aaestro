@@ -8030,3 +8030,31 @@ async def test_requirements_of_an_unused_agent_do_not_block_another_graph(
     deployment = await manager.deploy("solo-beta")
 
     assert deployment is not None
+
+
+async def test_the_ask_hold_reaches_a_proxied_agent_and_a_restart_keeps_it(manager, docker):
+    """#1073 — agentd 의 원격 MCP 도구 상한이 프록시의 ask 보류를 견디도록 설정 값을 넘긴다."""
+    from aaestro.runtime.deployments import EgressEndpoints
+
+    with_access(manager)
+    manager.egress = EgressEndpoints(
+        connect_url="http://aaestro-egress:8080",
+        providers_url="http://aaestro-egress:8081",
+        ask_timeout_s=123.0,
+    )
+    manager.proxy_transport = proxy_answering("anthropic")
+
+    record = await manager.deploy("two")
+
+    key = "AAESTRO_ACCESS_ASK_TIMEOUT_S"
+    assert all(env_of(docker, a.name)[key] == "123.0" for a in record.agents)
+    restart = manager._restart_args_of(record, stewards={})  # noqa: SLF001
+    assert all(args["secrets"][key] == "123.0" for args in restart.values())
+    await manager.launcher.stop_all()
+
+
+async def test_without_an_egress_proxy_no_ask_hold_is_injected(manager, docker):
+    record = await manager.deploy("two")
+
+    assert all("AAESTRO_ACCESS_ASK_TIMEOUT_S" not in env_of(docker, a.name) for a in record.agents)
+    await manager.launcher.stop_all()

@@ -110,8 +110,8 @@ controlled container, on every request**:
 
 - **Declarations are the baseline.** Manifests, groups and deployed graphs give the default
   permissions. Operators narrow them at any time (revoke, `rw`→`ro`, or mark a remote MCP tool or
-  outside host `ask` — a decision that needs a person, refused like a denial (recorded only in record-only mode) until calls can be held,
-  #1071); a dedicated permission agent widens them, only within the expansion ceiling the registry
+  outside host `ask` — a decision that needs a person: an enforcing egress proxy holds the call until an operator decides, record-only mode
+  only records it, #1071 · #1073); a dedicated permission agent widens them, only within the expansion ceiling the registry
   enforces.
 - **Next request, no restart.** Enforcement points cache decisions briefly and drop them when the
   registry's version moves.
