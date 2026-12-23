@@ -277,12 +277,14 @@ def _check_module_links(module_root: Path, ref: str) -> None:
         ) from None
     except OSError:
         # OSError 문자열은 경로를 싣는다 — 모듈 안의 파일 이름은 신뢰하지 않는 입력이다
-        raise AaestroError(
-            category=ErrorCategory.MODULE,
-            code=ErrorCode.MOD_003,
-            message=f"module directory cannot be read: {ref}",
-            details={"module_ref": ref},
-        ) from None
+        raise_detached(
+            AaestroError(
+                category=ErrorCategory.MODULE,
+                code=ErrorCode.MOD_003,
+                message=f"module directory cannot be read: {ref}",
+                details={"module_ref": ref},
+            )
+        )
 
 
 def inside(root: Path, path: Path) -> Path | None:

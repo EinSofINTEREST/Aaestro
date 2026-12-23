@@ -17,7 +17,10 @@
 
 2. **Error Context**
    - 예외는 `raise ... from err` 로 원인 체인 보존 — 예외: 원인이 모델로 가는 경계 (A2A 호출자 쪽,
-     03 Protocol Error Mapping) 는 URL 이 든 SDK 클라이언트 예외를 두지 않고 정리된 사유만 남긴다 (#792)
+     03 Protocol Error Mapping) 는 URL 이 든 SDK 클라이언트 예외를 두지 않고 정리된 사유만 남긴다 (#792).
+     예외 둘: 원인 예외의 문자열이 거절된 입력 값 (파일 바이트 · 경로 · pydantic 입력 값 · 템플릿 본문) 을
+     되비추면 `core.errors.raise_detached` 로 `__cause__` 와 `__context__` 를 함께 끊는다 — `from None` 은
+     `__context__` 를 남긴다 (#1125). 사유는 code · message · details 에 옮긴다
    - 관련 정보 포함 (agent, task_id, run_id, tool, mcp_server 등)
 
 3. **Typed Errors**

@@ -314,6 +314,8 @@ class AgentLauncher:
         # 재시작 교체는 lifecycle 을 넘긴다 — 실패하면 `_replace` 가 원래 레플리카를 같은 포트로
         # 되돌리므로 그 포트는 이 기동이 놓을 것이 아니다 (#676)
         replacing = lifecycle is not None
+        # 이 start 가 새로 할당한 포트 — 이미 쥔 포트 (정리 중 기동 · 넘겨받은 컨테이너) 는 아니다
+        allocated: int | None = None
         # 같은 이름의 컨테이너가 남아 있으면 생성이 이름 충돌로 넘어진다 — 먼저 다시 지운다 (#654).
         # 아래 검사 · 등록보다 앞이라 그 사이에 await 가 끼지 않는다
         # 포트는 놓지 않는다 — 이 자리를 다시 세우는 기동이라 호출자가 같은 레플리카 몫으로 잡았다.
@@ -361,7 +363,10 @@ class AgentLauncher:
             # 03 Rule 2 — 포트는 runtime 이 준다. 호출자가 명시하면 그것을 존중하고,
             # 아니면 범위에서 할당한다. A2A 가 꺼진 에이전트는 범위를 소비하지 않는다
             if a2a_port is None and self.ports is not None and manifest.spec.a2a.enabled:
+                fresh = self.ports.held(deployment, agent, replica=replica) is None
                 a2a_port = self.ports.allocate(deployment, agent, replica=replica)
+                if fresh:
+                    allocated = a2a_port
 
             # 그룹 선언은 컨테이너가 못 본다 — 읽는 쪽이 바이트 값만 넘긴다. 재시작이 이 start 를
             # 다시 지나므로 지금의 선언을 따른다
@@ -456,7 +461,7 @@ class AgentLauncher:
                     )
             try:
                 if not started and not replacing:
-                    for port in cleared:
+                    for port in cleared if allocated is None else [*cleared, allocated]:
                         self.release_if_unowned(deployment, agent, replica, port)
                 if not replacing:
                     # 교체는 실패하면 원래 레플리카가 같은 포트로 돌아오므로 판정하지 않는다 (#676)

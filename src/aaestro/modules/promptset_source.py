@@ -10,7 +10,13 @@ from typing import Any
 
 from jinja2 import StrictUndefined, TemplateAssertionError, TemplateSyntaxError, meta, nodes
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    printable_label,
+    raise_detached,
+)
 from aaestro.modules.boundary import (
     DEFAULT_RENDER_LIMIT,
     MAX_TEMPLATE_BYTES,
@@ -89,7 +95,7 @@ def _check_source(source: str, ref: str, template: str, code: ErrorCode) -> None
     except MemoryError:
         raise
     except Exception as err:
-        raise _uncompilable(err, ref, template, code) from None
+        raise_detached(_uncompilable(err, ref, template, code))
 
 
 def _uncompilable_reason(err: Exception, label: str) -> tuple[str, str | None]:
@@ -162,12 +168,14 @@ def _vet_template(
             reason = f"template uses undeclared names: {label}"
     except AaestroError as err:
         # 구문 거절 — 다른 게시 거절과 같이 locale 을 싣고 원인 (파서 예외) 은 끊는다
-        raise AaestroError(
-            category=err.category,
-            code=err.code,
-            message=err.message,
-            details={**err.details, **locale_details},
-        ) from None
+        raise_detached(
+            AaestroError(
+                category=err.category,
+                code=err.code,
+                message=err.message,
+                details={**err.details, **locale_details},
+            )
+        )
     except MemoryError:
         raise
     except Exception as err:
