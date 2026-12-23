@@ -2014,14 +2014,20 @@ that is not allowed stays `deny` whatever the ask says. In enforcing mode only `
 holds the call (a remote MCP `tools/call`, the MCP server host's `egress` decision, a CONNECT
 destination), records it with `POST /v1/access/pending` and waits for the decision (#1073). Approved: the
 call goes to the upstream unchanged. Rejected, expired, or no decision obtainable because the registry is
-unreachable while holding: nothing is sent and the answer is `403` `ACC_001` (one MCP request gets JSON-RPC
-error `-32001`, also for a rejected `egress` decision on the MCP server host when the body is a single JSON-RPC request with an id; notifications, batches and GETs get an HTTP error body); if the held call cannot be recorded, `503` `ACC_002`. The message is fixed text plus the
-operator's reason, if any (`… (reason: …)`), which reaches the model as untrusted tool-failure text. A
+unreachable while holding: nothing is sent and the answer is `403` `ACC_001`; if the held call cannot be recorded, `503` `ACC_002`.
+A single MCP JSON-RPC request with an id (also for a rejected `egress` decision on the MCP server host) is
+answered with HTTP `200` and JSON-RPC error `-32001` whose message starts with `ACC_001` (or `ACC_002`), so do not
+judge by the HTTP status alone; the `403` / `503` applies to CONNECT and to the HTTP error body that notifications,
+batches and GETs get. The message is fixed text plus the operator's reason, if any (`… (reason: …)`). The reason
+reaches the model as untrusted tool-failure text only through the single-request JSON-RPC error; a batch or a
+notification gets an HTTP error body, which the model does not see. A
 record-only egress proxy records an `ask` and lets it through, as it does a denial. An `ask` decision is
 cached like a denial.
 
 Limits of holding: the agent-side tool timeout of a remote MCP server behind the proxy is
-`max(60 s, access.ask_timeout_s + 30 s)` (agentd gets it as `AAESTRO_ACCESS_ASK_TIMEOUT_S`); the task
+`max(60 s, access.ask_timeout_s + 30 s)` (agentd gets it as `AAESTRO_ACCESS_ASK_TIMEOUT_S` when the container starts, so raising `access.ask_timeout_s`
+does not reach a running or re-attached agent: it keeps the old limit and an approved call can end in `TO_002` —
+redeploy the affected agents; lowering it causes no such failure; an agentd image that does not read the key must be rebuilt and redeployed); the task
 deadline (`config.timeout_s`, default 300 s) is not raised, so a task whose deadline is shorter than the hold
 ends with `TO_001`. Other tools reaching out over CONNECT (skill code making external HTTPS calls) may be cut
 by the skill tool timeout or the HTTP client's connect timeout (httpx default 5 s) while held. If the MCP

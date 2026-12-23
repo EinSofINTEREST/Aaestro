@@ -352,12 +352,12 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
 요약은 `tools/call` 인자의 JSON 을 1000자까지, CONNECT 는 목적지. run id 는 싣지 않는다 — 프록시는 run 을
 모른다) 을 만들고 결정을 롱폴링으로 기다린다 (`egress/mcp.py`, `egress/connect.py` `hold`).
 - **승인**이면 upstream 으로 그대로 보낸다. **반려 · 만료 · 보류 중 레지스트리 불가**면 보내지 않고
-   `403` `ACC_001` 이다 (MCP 요청 하나는 JSON-RPC 오류 `-32001`, 메시지 `ACC_001: …`. MCP 서버 호스트의 `egress` 거절도 본문이 id 있는 JSON-RPC 요청 하나면 같은 오류로 답한다 — MCP SDK 가 비2xx 의 다른 본문을 일반 문구로 바꾸기 때문이다. 알림 · batch · GET 은 HTTP 오류 본문). 보류 기록을 만들지 못하면
+   `403` `ACC_001` 이다 (id 있는 MCP JSON-RPC 요청 하나는 HTTP `200` + JSON-RPC 오류 `-32001`, 메시지 `ACC_001: …` — 보류 기록 실패면 `ACC_002: …`. MCP 서버 호스트의 `egress` 거절도 같다 — MCP SDK 가 비2xx 의 다른 본문을 일반 문구로 바꾸기 때문이다. HTTP 상태만으로 판단하지 않는다. 403 · 503 은 CONNECT 와, 알림 · batch · GET 의 HTTP 오류 본문에만 해당한다). 보류 기록을 만들지 못하면
    `503` `ACC_002` 다. 메시지는 고정 문구 (`<kind> denied by an operator: <target>` · `<kind> held until it
    expired without a decision: <target>` · `<kind> held but no decision could be obtained: <target>`) 에
    운영자 reason 이 있으면 ` (reason: …)` 가 붙는다. 이 거절에는 모델 API 종단의 `x-aaestro-egress-error-code`
-   헤더가 없다. reason 은 에이전트의 tool 실패 본문 (`cause.message` — 마스킹 · 1000자 · defang) 으로 모델에
-   닿는다 — 신뢰하지 않는 글이다
+   헤더가 없다. reason 은 단일 요청의 JSON-RPC 오류 경로에서만 에이전트의 tool 실패 본문 (`cause.message` — 마스킹 · 1000자 · defang) 으로 모델에
+   닿는다 — 신뢰하지 않는 글이다. batch · 알림은 HTTP 오류 본문이라 모델에 닿지 않는다
 - 기록만 하는 모드는 `ask` 를 보류하지 않고 기존처럼 기록만 한다 (#1071). 같은 서버의 `allow` 도구는 보류하지 않는다
 - **batch** 는 하나라도 거부면 아무것도 보내지 않고, `ask` 여럿은 모두 승인돼야 보낸다 — 하나가 거부되면 나머지
    대기를 끊는다 (남은 보류 기록은 마감으로 만료된다 — 강제 지점이 닫는 API 는 없고 운영자 목록에는 마감까지 남는다).
@@ -368,7 +368,9 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
 - **한계**: 보류가 길어지므로 에이전트 쪽 상한이 따라와야 한다 — runtime 이 프록시를 쓰는 배포의 agentd 에
    배선 키 `AAESTRO_ACCESS_ASK_TIMEOUT_S` (설정 `access.ask_timeout_s`, 기본 300) 를 넣고, agentd 는 프록시를
    거치는 원격 (stdio 아닌) MCP 서버의 도구 상한을 `max(기본 도구 timeout 60초, ask 상한 + 30초)` 로 둔다
-   (02 Loop Rules 2). 태스크 마감 `TO_001` (`config.timeout_s`, 기본 300초) 은 늘리지 않으므로 마감이 보류보다
+   (02 Loop Rules 2). 이 상한은 컨테이너 기동 때 env 로 정해진다 — `access.ask_timeout_s` 를 늘려도 떠 있거나 재부착된
+   에이전트는 옛 값의 상한 (`max(60, 옛 값 + 30)`) 을 계속 쓰므로 승인된 호출이 `TO_002` 로 끝날 수 있다 — 영향받는 에이전트를
+   재배포한다 (줄이는 것은 이 실패를 만들지 않는다). 이 키를 읽지 않는 옛 agentd 이미지는 다시 구워 재배포한다. 태스크 마감 `TO_001` (`config.timeout_s`, 기본 300초) 은 늘리지 않으므로 마감이 보류보다
    짧으면 태스크가 `TO_001` 로 끝난다. CONNECT 로 가는 그 밖의 도구 (스킬 코드의 외부 HTTPS) 는 skill tool
    timeout 이나 HTTP 클라이언트의 connect timeout (httpx 기본 5초) 이 보류보다 먼저 끊을 수 있다 — 늘리지 않는다.
    MCP 서버 호스트 자체가 `ask` 면 그 서버로 가는 모든 요청 (initialize · tools/list 포함) 이 각각 보류된다

@@ -425,7 +425,8 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   운영자 공용 `runtime.agent_env` 도 같은 키를 받지 않는다 (설정 로드 `CFG_001`, #927).
   `AAESTRO_DEPLOYMENT_ID` (이 컨테이너를 세운 배포 id, #476) · `AAESTRO_MCP_SIDECARS` (사이드카 호스트, #889) 도 그런 배선 키다.
   `AAESTRO_ACCESS_ASK_TIMEOUT_S` (프록시가 `ask` 판정 호출을 보류하는 최대 시간, 설정 `access.ask_timeout_s`, #1073) 는 runtime 이
-  프록시를 쓰는 배포의 agentd 에만 넣는다 (재시작 경로도 같다) — 값은 프록시 URL 이 없어도 늘 검증하고 (적용만 프록시 배포), 잘못된 값은 기동 `CFG_001` 이다 (03 Egress).
+  프록시를 쓰는 배포의 agentd 에만 넣는다 (재시작 경로도 같다) — 값은 프록시 URL 이 없어도 늘 검증하고 (적용만 프록시 배포), 실행기 종류와 무관하게 잘못된 값은 기동 `CFG_001` 이다 (03 Egress).
+  컨테이너 env 라 기동 때 정해지므로 **`access.ask_timeout_s` 를 늘리면 영향받는 에이전트를 재배포한다** — 재부착된 에이전트는 옛 값의 원격 MCP 도구 상한 (`max(60, 옛 값 + 30)`) 을 계속 써 승인된 호출이 `TO_002` 로 끝날 수 있다 (줄이는 것은 무해). 이 키를 읽지 않는 옛 agentd 이미지는 다시 구워 재배포한다.
   `AAESTRO_A2A_BUDGETED` (#372) 는 연결에 `response_budget` 이 걸린 호출자 이름 (쉼표) 으로, runtime 이 그래프에서
   계산해 레지스트리 모드의 피호출자에게만 넣는다 — 예산 값은 싣지 않고 `agent_env` 로 덮어쓸 수 없다.
   이것은 컨테이너 env 라 기동 때 정해지므로 **예산 선언을 더하려면 재배포한다**.

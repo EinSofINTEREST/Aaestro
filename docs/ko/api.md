@@ -1816,13 +1816,18 @@ Memory Service 요청에 `{"space": "global:global:org"}` — Memory Service 는
 있어도 `deny` 다. 강제 모드에서 호출을 통과시키는 것은 `allow` 뿐이다. 이그레스 프록시는 `ask` 를 거절하지 않고 호출 (원격
 MCP `tools/call`, MCP 서버 호스트의 `egress` 판정, CONNECT 목적지) 을 **붙잡는다** — `POST /v1/access/pending`
 으로 기록하고 결정을 기다린다 (#1073). 승인이면 upstream 으로 그대로 보낸다. 반려 · 만료 · 붙잡는 동안 레지스트리에
-닿지 못해 결정을 얻지 못한 경우는 보내지 않고 `403` `ACC_001` 이다 (MCP 요청 하나는 JSON-RPC 오류 `-32001` — MCP 서버 호스트의 `egress` 거절도 본문이 id 있는 JSON-RPC 요청 하나면 같다. 알림 · batch · GET 은 HTTP 오류 본문).
-붙잡은 호출을 기록하지 못하면 `503` `ACC_002` 다. 메시지는 고정 문구에 운영자 reason 이 있으면 `(reason: …)` 를
-더한 것이고, reason 은 신뢰하지 않는 글로 모델에 tool 실패 본문으로 닿는다. 기록만 하는 모드의 이그레스 프록시는
+닿지 못해 결정을 얻지 못한 경우는 보내지 않고 `403` `ACC_001` 이다. 붙잡은 호출을 기록하지 못하면 `503` `ACC_002` 다.
+id 있는 MCP JSON-RPC 요청 하나 (MCP 서버 호스트의 `egress` 거절 포함) 는 HTTP `200` + JSON-RPC 오류 `-32001` 로
+답하고 메시지가 `ACC_001` (또는 `ACC_002`) 로 시작한다 — HTTP 상태만으로 판단하지 않는다. `403` · `503` 은 CONNECT 와
+알림 · batch · GET 의 HTTP 오류 본문에 해당한다. 메시지는 고정 문구에 운영자 reason 이 있으면 `(reason: …)` 를
+더한 것이다. reason 은 단일 요청의 JSON-RPC 오류 경로에서만 신뢰하지 않는 글로 모델에 tool 실패 본문으로 닿고,
+batch · 알림은 HTTP 오류 본문이라 모델에 닿지 않는다. 기록만 하는 모드의 이그레스 프록시는
 거부와 같이 기록만 하고 통과시킨다. `ask` 판정은 거부와 같이 캐시된다.
 
 붙잡기의 한계: 프록시를 거치는 원격 MCP 서버의 도구 상한 (에이전트 쪽) 은 `max(60초, access.ask_timeout_s + 30초)`
-다 (agentd 가 `AAESTRO_ACCESS_ASK_TIMEOUT_S` 로 받는다). 태스크 마감 (`config.timeout_s`, 기본 300초) 은 늘리지
+다 (agentd 가 컨테이너 기동 때 `AAESTRO_ACCESS_ASK_TIMEOUT_S` 로 받는다 — `access.ask_timeout_s` 를 늘려도 떠 있거나
+재부착된 에이전트는 옛 상한을 계속 써 승인된 호출이 `TO_002` 로 끝날 수 있으니 영향받는 에이전트를 재배포한다.
+줄이는 것은 무해하다. 이 키를 읽지 않는 옛 agentd 이미지는 다시 구워 재배포한다). 태스크 마감 (`config.timeout_s`, 기본 300초) 은 늘리지
 않으므로 마감이 붙잡기보다 짧으면 태스크가 `TO_001` 로 끝난다. CONNECT 로 나가는 그 밖의 도구 (스킬 코드의 외부
 HTTPS) 는 붙잡힌 동안 skill tool timeout 이나 HTTP 클라이언트의 connect timeout (httpx 기본 5초) 이 먼저 끊을 수
 있다. MCP 서버 호스트 자체가 `ask` 면 그 서버로 가는 모든 요청 (`initialize` · `tools/list` 포함) 이 각각 붙잡힌다.
