@@ -118,13 +118,17 @@ async function startSession() {
 }
 
 async function connect() {
+  // 기다리는 사이 클라이언트가 바뀌면 (토큰 교체 · 로그인) 이 연결의 결과는 새 연결의 표시를 덮지 않는다
+  const client = api;
   try {
-    await api.health();
-    await api.graphs(); // 인증이 걸린 첫 호출 — 토큰이 틀리면 여기서 401
+    await client.health();
+    await client.graphs(); // 인증이 걸린 첫 호출 — 토큰이 틀리면 여기서 401
+    if (client !== api) return;
     $("#health").textContent = "연결됨";
     $("#health").className = "status-ready";
     await Promise.all([loadCatalog(), loadDeployments(), loadRuns()]);
   } catch (err) {
+    if (client !== api) return;
     // 쿠키 세션의 401 은 clientWith 의 sessionLost 가 이미 양식을 되살리고 표시를 바꿨다 —
     // Bearer 토큰 거부는 세션 만료가 아니라 (clientWith 가 그 401 로는 sessionLost 를 부르지
     // 않는다) 여기서 "토큰 거부" 로 알린다. 유효한 세션의 표시는 그대로 둔다

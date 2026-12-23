@@ -123,8 +123,8 @@ routes below do not exist — they answer like any other unknown path — and no
   `Retry-After: 1`, unlike the per-name lock (detail `too many failed logins`, `Retry-After: 900`).
   A ledger that stays full after clearing expired names also answers a new name — known or
   unknown — with this busy `429`, and does not record it. The busy answer does not depend on the
-  name, so it tells nothing about accounts. Limit left: filling the ledger with 4096 names (about
-  20,000 hashes, locked or not) keeps new names busy for up to 15 minutes; names already in the
+  name, so it tells nothing about accounts. Limit left: 4096 different names failing once each
+  (4096 hashes) fill the ledger and keep new names busy for up to 15 minutes; names already in the
   ledger, locked accounts included, are not affected.
 - The password is at most 1024 characters and the name at most 256 (`VAL_002` beyond);
   `aaestro login-hash` refuses the same over-long password.
