@@ -562,6 +562,13 @@ limits. A violation is rejected with the kind of reason only (for example `hard-
 not allowed in a directory beside skills/`) — no directory or file name. File contents are not
 read.
 
+Links directly in the pack root (files or directories) are accepted only when they point inside
+the pack root: relative, and inside the root at every step. Absolute, outward, dangling, looping
+links, links to a special file, and links back to their own ancestor (`self -> .`) are rejected
+(`<reason> in a pack root link`). The target is inside the pack root, so the direct checks already
+cover it and it is not walked again (`refs -> skills` is accepted). The names of all entries directly in the pack root also
+follow the file-name rules (`<reason> in a pack root entry`, no name in the message).
+
 **What this guarantees, exactly.** Validation describes the tree **as it was when it was
 loaded**. `SKILL.md` — the one file whose content is read — is opened through directory
 descriptors without following links, so a file swapped for a link between the check and the

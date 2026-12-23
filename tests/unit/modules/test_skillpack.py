@@ -1454,7 +1454,80 @@ def test_a_directory_beside_skills_with_a_control_character_name_is_rejected(tmp
     root = make_pack(tmp_path)
     (root / "note-\x1b[31m").mkdir()
 
-    _beside_skills_rejected(tmp_path, "file name has control characters or a backslash")
+    error = rejected(tmp_path)
+
+    assert "file name has control characters or a backslash in a pack root entry" in str(
+        error.details
+    )
+    assert "note-" not in str(error.details) + error.message
+
+
+def test_a_directory_link_in_the_pack_root_to_skills_is_accepted(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "refs").symlink_to("skills", target_is_directory=True)
+
+    assert load(tmp_path).skills
+
+
+def _root_link_rejected(tmp_path, reason):
+    error = rejected(tmp_path)
+
+    blob = str(error.details) + error.message
+    assert f"{reason} in a pack root link" in blob
+    for name in ("refs", "leaked-name", "selfie"):
+        assert name not in blob
+    return error
+
+
+def test_a_pack_root_link_leaving_the_pack_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (tmp_path / "other").mkdir()
+    (root / "refs").symlink_to(os.path.relpath(tmp_path / "other", root), target_is_directory=True)
+
+    _root_link_rejected(tmp_path, "link leaves the pack root")
+
+
+def test_an_absolute_pack_root_link_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (tmp_path / "other").mkdir()
+    (root / "refs").symlink_to(tmp_path / "other", target_is_directory=True)
+
+    _root_link_rejected(tmp_path, "link target is absolute")
+
+
+def test_a_dangling_pack_root_link_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "refs").symlink_to("nowhere")
+
+    _root_link_rejected(tmp_path, "link target does not exist")
+
+
+def test_a_pack_root_link_to_the_root_itself_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "selfie").symlink_to(".", target_is_directory=True)
+
+    _root_link_rejected(tmp_path, "directory link leads back to its own ancestor")
+
+
+def test_a_pack_root_link_to_a_plain_directory_beside_skills_is_accepted(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "docs-dir").mkdir()
+    (root / "docs-dir" / "doc.md").write_text("doc", encoding="utf-8")
+    (root / "refs").symlink_to("docs-dir", target_is_directory=True)
+
+    assert load(tmp_path).skills
+
+
+def test_a_pack_root_file_with_a_control_character_name_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "note-\x1b[31m.md").write_text("x", encoding="utf-8")
+
+    error = rejected(tmp_path)
+
+    assert "file name has control characters or a backslash in a pack root entry" in str(
+        error.details
+    )
+    assert "note-" not in str(error.details) + error.message
 
 
 def test_a_plain_directory_beside_skills_is_accepted(tmp_path):

@@ -37,6 +37,7 @@ from aaestro.modules.skilltree import (
     SkillViolation,
     bounded_scandir,
     check_name,
+    follow_link,
     open_directory,
     read_skill_file,
     safe_label,
@@ -385,20 +386,48 @@ def _reject_hard_link(info: os.stat_result, where: str) -> None:
 def _check_pack_root(pack_root: Path) -> None:
     """팩 버전 디렉토리 직속 항목을 본다 — ``skills/`` 밖의 하위 디렉토리도 skill 규칙으로 훑는다.
 
-    상한 검사가 skill 로드보다 먼저다. 링크 (symlink) 는 containment 검사 소관이라 건드리지 않는다.
+    상한 검사가 skill 로드보다 먼저다. 직속 링크는 팩 루트 안을 가리킬 때만 받는다.
     """
     entries = bounded_scandir(pack_root, MAX_PACK_ROOT_ENTRIES)
     if len(entries) > MAX_PACK_ROOT_ENTRIES:
         raise SkillViolation(PACK_ROOT, f"more than {MAX_PACK_ROOT_ENTRIES} entries")
+    base = Path(os.path.realpath(pack_root))
     for entry in entries:
         info = entry.stat(follow_symlinks=False)
         _reject_hard_link(info, PACK_ROOT)
+        _check_root_entry_name(entry.name)
+        # skills/ 자체가 링크인 것은 아래 skills 로드의 "real directory" 규칙이 말한다
+        if stat.S_ISLNK(info.st_mode) and entry.name != SKILLS_DIR:
+            _check_root_link(base, entry.name)
         if stat.S_ISDIR(info.st_mode) and entry.name != SKILLS_DIR:
             _scan_beside_skills(pack_root / entry.name)
         if not (
             stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
         ):
             raise SkillViolation(PACK_ROOT, "entry is a special file")
+
+
+def _check_root_entry_name(name: str) -> None:
+    """직속 항목 이름의 트릭을 막는다 — 이름은 싣지 않고 사유만 남긴다."""
+    try:
+        check_name(name, name)
+    except SkillViolation as violation:
+        raise SkillViolation(PACK_ROOT, f"{violation.reason} in a pack root entry") from None
+
+
+def _check_root_link(base: Path, name: str) -> None:
+    """팩 루트 직속 링크를 따라간다 — 상대 경로 · 매 단계 팩 루트 안만 받는다.
+
+    자기 조상 (팩 루트 포함) 으로 돌아오는 링크는 거절한다.
+    대상 내용은 직속 스캔이 이미 덮으므로 다시 훑지 않는다.
+    """
+    link = base / name
+    try:
+        target = follow_link(base, link, scope="pack")
+        if target == base or target in link.parents:
+            raise SkillViolation("files", "directory link leads back to its own ancestor")
+    except SkillViolation as violation:
+        raise SkillViolation(PACK_ROOT, f"{violation.reason} in a pack root link") from None
 
 
 def _scan_beside_skills(directory: Path) -> None:
