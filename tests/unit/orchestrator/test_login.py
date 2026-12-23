@@ -29,6 +29,7 @@ from aaestro.orchestrator.login import (
     load_users,
 )
 from aaestro.orchestrator.runstore import InMemoryRunStore
+from tests.fixtures.error_chain import chain_text
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -655,3 +656,16 @@ async def test_a_ledger_full_of_locked_names_refuses_new_names_as_busy(users, cl
 
     clock.now += THROTTLE_WINDOW_S  # 창이 지난 잠금은 자리를 내준다
     assert (await logins.login(OWNER, PASSWORD)).outcome is LoginOutcome.SUCCEEDED
+
+
+def test_load_users_non_utf8_file_keeps_no_bytes_in_the_chain(tmp_path):
+    """UnicodeDecodeError 의 args 는 파일 바이트 (해시) 를 싣는다 — 문맥에 남지 않는다 (#1125)."""
+    path = tmp_path / "users"
+    path.write_bytes(b"owner:secret_marker_xyz\xff\n")
+    path.chmod(0o600)
+
+    with pytest.raises(AaestroError) as caught:
+        load_users(str(path))
+
+    assert caught.value.code == ErrorCode.CFG_001
+    assert "secret_marker_xyz" not in chain_text(caught.value)
