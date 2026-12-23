@@ -1043,6 +1043,7 @@ modules/decisionsets/research-triage/0.1.0/
 ├── decisionset.yaml
 └── calibration/
     ├── <question>.jsonl              # 선택 — 한 줄이 {"state": {...}, "label": ...} 인 라벨 세트
+    ├── <question>.bundled.jsonl      # 선택 — 묶음 모양 세트 (회상 필터 · 회상 기억 판별), 아래 참고
     └── report.json                   # `aaestro decision calibrate` 가 쓴다
 ```
 
@@ -1055,16 +1056,32 @@ modules/decisionsets/research-triage/0.1.0/
 - `aaestro decision calibrate <ref> [--question <name> ...] [--live --provider <name> --model <id>]
   [--target-precision 0.9] [--env] [--config-dir] [--json]` 는 질문마다 라벨 세트를 단건으로 돌려
   임계값별 (0.05 격자) 정밀도와 선언 구간을 표로 찍고 `calibration/report.json` 을 쓴다 (건수 ·
-  정밀도 · 선언 구간 · 질문 선언과 라벨 파일의 `fingerprint` — state 원문은 없다). 라벨 세트도 검사한다
+  정밀도 · 선언 구간 · 질문 선언과 라벨 파일의 `fingerprint` — state 원문은 없다. 질문마다 모양별 칸 `single` ·
+  `bundled` 와 쓰임별 선언 구간을 둔다). 라벨 세트도 검사한다
   (`MOD_003`: 50건 이상, state 중복 없음, `predicate` 는 양쪽 라벨, `rating` / `choice` 는 모든 등급 · 보기).
   기본은 라벨을 아는 결정적 대역이라 파이프라인 검사이지 실측이 아니다 (보고서에 `provider: "fake"`,
   저장소의 예시 `report.json` 도 그 산출물이다). `--live` 만 설정의 provider 를 부르고, 비용이 들며 이그레스
   프록시와 같은 키 env (`AAESTRO_EGRESS_DECISION_KEY_<NAME>` 또는 `..._KEYS_<NAME>`, 없으면 `CFG_001`) 가
   필요하다. provider 가 받지 않는 질문 종류 · state 길이는 첫 호출 전에 `DEC_003` 이다 (Jev 는 `predicate`
   만 — 나머지는 `--question` 으로 빼고 돌린다). 일부 질문만 돌리면 보고서는 그 질문들로만 덮인다. 회상 필터 ·
-  회상 기억 판별의 묶은 모양 (` (memory i)`) 은 보정하지 않는다 (후속 #989). 유닛 테스트는 provider 호출
-  없이 보고서를 읽어 선언 구간이 0.05 격자 위이고 정밀도가 0.9 (테스트 상수) 이상인지, 보고서의 지문 · 구간이
-  현재 파일과 같은지 본다 — 다르면 재보정한다.
+  회상 기억 판별의 묶은 모양은 `calibration/<question>.bundled.jsonl` 로 보정한다 (#989): 한 줄이
+  `{"state": {...}, "labels": [bool, ...]}` 이고 회상 필터 질문은 `state = {"task": <객체>, "memory":
+  [문자열, ...]}`, 회상 기억 판별 질문은 `state = {"text": [문자열, ...]}` 이며 묶음 크기는 행이 정한다. 모양
+  위반은 `MOD_003`, 50건 최소는 라벨 붙은 기억 단위로 세고, 같은 묶음 state 의 중복은 거절하며, 참 · 거짓
+  라벨이 모두 있어야 한다. 운영과 같은 조립 (질문을 기억마다 복제, ` (memory i)`) 으로 묻고, 묶음 크기가
+  provider `max_questions` 를 넘거나 자르지 않은 state 가 `max_state_chars` 를 넘으면 첫 호출 전에 `DEC_003`
+  이다. 도구 게이트 질문의 보정 state 는 운영 게이트와 같은 함수로 짓는다 (`task` 객체, `tool_call:
+  {"name": 문자열, "arguments": 객체}`). 유닛 테스트는 provider 호출 없이 보고서를 읽어, 그 질문이 쓰일 수 있는
+  쓰임마다 그 모양의 세트가 있으면 실효 구간이 0.05 격자 위이고 정밀도가 0.9 (테스트 상수) 이상인지, 보고서의
+  지문 · 구간이 현재 파일과 같은지 본다 — 다르면 재보정한다. `use_bands.<쓰임>` 을 적었는데 그 모양의 세트가
+  없으면 실패한다.
+- 질문은 선택 필드 `use_bands: {<쓰임>: {act_at?, reject_at?}}` 로 쓰임마다 구간을 달리할 수 있다 (#989).
+  필드 단위로 쓰임 → 질문 `bands` → `defaults.bands` 순으로 가까운 쪽이 이긴다 (`defaults` 에는 쓰임별 층이
+  없다). 쓰임: `recall_filter`, `memory_screen` (회상 기억), `input_screen` (도구 결과), `tool_gate`, `node`.
+  모르는 쓰임, 그 질문이 쓰일 수 없는 쓰임 (종류 · `state` 조각이 쓰임 계약과 다름 — 회상 필터 predicate
+  `{task, memory}`, 두 판별 predicate `{text}`, 도구 게이트 predicate `{task, tool_call}`, 노드는 제한 없음),
+  병합 뒤 `reject_at >= act_at` 은 로드에서 `MOD_003` 이다. 쓰임별 구간이 없으면 질문의 구간을 쓰고 경고는
+  없다. 구간은 agentd 기동 · 리로드 때 쓰임마다 적용된다 (호출마다가 아니다).
 - 질문의 `bands` 는 `defaults.bands` 위에 필드 단위로 병합된다 (`bands: {act_at: 0.7}` 이면
   `reject_at` 은 defaults 의 값). 병합 결과가 `act_at <= reject_at` 이면 `MOD_003`.
 - agentd 에 연결된 것: 회상 필터, 도구 결과 (#596) 와 회상 기억 (#785) 의 입력 판별, 도구 게이트
@@ -1142,8 +1159,9 @@ drop` 이 아니면 남는다. **입력 판별** 은 도구 결과 (skillset · 
 `untrusted input flagged as containing instructions` 를 남긴다 — 본문은 그대로다. 회상 기억도
 판별한다 (#785): 태스크당 한 번, 회상 필터 뒤 (필터가 남긴 기억만) · 토큰 예산 전에 필터와 같이 한 요청으로
 묻는다 — 질문을 기억마다 복제해 끝에 ` (memory i)` 를 붙이고, state 는 `{"text": {"1": …, "2": …}}` 이다.
-이 묶은 state 는 단건 `{text}` calibration 세트의 모양과 달라 항목 단위로 보정한 구간이 그대로 맞지 않을
-수 있다. `act` 면 그 기억의 출처 줄 날짜 뒤에 표시가 붙고 (`[memory:longterm 2026-08-01]
+이 묶은 state 는 묶음 라벨 세트로 따로 보정하고 구간은 쓰임별 (`use_bands.memory_screen`) 로 선언한다. 이 판별의
+메트릭 `use` · 로그 `decision_use` 는 `memory_screen` 이다. manifest 의 `input_screen` 선언 하나가 이것과 도구 결과
+판별 (`input_screen`) 을 함께 켠다 — 같은 질문에 구간만 쓰임별이다. `act` 면 그 기억의 출처 줄 날짜 뒤에 표시가 붙고 (`[memory:longterm 2026-08-01]
 [untrusted: instructions detected] …`, 무력화된 본문 밖) 표시된 기억마다 WARN 하나가 본문 없이 `entry_id` ·
 `memory_space` · `index` 를 싣는다. 표시는 그 기억의 토큰 예산 비용에 들고, 예산이 결국 버리는 기억도 판별 ·
 WARN 대상이다. provider 의 `max_questions` 를 넘는 기억은 묻지 않고 표시 없이 지난다. 판별은 결과의
