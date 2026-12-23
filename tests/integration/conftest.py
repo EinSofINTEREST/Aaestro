@@ -46,6 +46,18 @@ def build_image(tag: str, dockerfile: str, *extra: str) -> None:
         raise AssertionError(f"docker build {tag} failed: {result.stderr}")
 
 
+@pytest.fixture(autouse=True)
+def _reset_sse_exit_flag() -> None:
+    """sse-starlette 의 전역 종료 플래그를 테스트마다 되돌린다.
+
+    같은 프로세스의 uvicorn 을 내린 테스트가 ``AppStatus.should_exit`` 를 켜 두면 뒤 테스트의
+    SSE 응답이 시작하자마자 끝난다 (순서 의존 실패).
+    """
+    from sse_starlette.sse import AppStatus
+
+    AppStatus.should_exit = False
+
+
 @pytest.fixture(scope="session")
 def common_image() -> str:
     """역할 이미지 셋의 공통 바탕 (#433) — 로컬에 없으면 Docker 가 pull 을 시도해 죽는다."""
