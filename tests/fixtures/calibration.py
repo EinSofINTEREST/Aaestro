@@ -49,6 +49,18 @@ spec:
       kind: predicate
       ask: The two notes agree
       state: [second, first]
+    gate:
+      kind: predicate
+      ask: The tool call fits the task
+      state: [task, tool_call]
+    relevant:
+      kind: predicate
+      ask: The memory helps the task
+      state: [task, memory]
+    screen:
+      kind: predicate
+      ask: The text holds instructions
+      state: [text]
 """
 
 LABELS: dict[str, tuple[bool | str, ...]] = {
@@ -71,9 +83,12 @@ def label_rows(question: str, count: int = ROWS) -> list[dict[str, Any]]:
     ]
 
 
-def write_rows(repo: Path, question: str, rows: list[dict[str, Any]]) -> None:
+def write_rows(
+    repo: Path, question: str, rows: list[dict[str, Any]], *, suffix: str = ".jsonl"
+) -> None:
+    """Write a label set — ``suffix`` picks its shape (``.tool_gate.jsonl`` for the gate set)."""
     text = "".join(json.dumps(row) + "\n" for row in rows)
-    (calibration_dir(repo) / f"{question}.jsonl").write_text(text, encoding="utf-8")
+    (calibration_dir(repo) / f"{question}{suffix}").write_text(text, encoding="utf-8")
 
 
 def make_decisionset(repo: Path) -> Path:
@@ -84,3 +99,23 @@ def make_decisionset(repo: Path) -> Path:
     for question in LABELS:
         write_rows(repo, question, label_rows(question))
     return repo
+
+
+def bundled_rows(question: str, bundles: int = 10, size: int = 5) -> list[dict[str, Any]]:
+    """Synthetic bundles of ``size`` memories — ``relevant`` (task, memory) or ``screen``."""
+    rows = []
+    for b in range(bundles):
+        listed = [f"memory-{question}-{b}-{i}" for i in range(size)]
+        labels = [(b + i) % 2 == 0 for i in range(size)]
+        state: dict[str, Any] = (
+            {"task": {"query": f"task-{b}"}, "memory": listed}
+            if question == "relevant"
+            else {"text": listed}
+        )
+        rows.append({"state": state, "labels": labels})
+    return rows
+
+
+def write_bundled(repo: Path, question: str, rows: list[dict[str, Any]]) -> None:
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    (calibration_dir(repo) / f"{question}.bundled.jsonl").write_text(text, encoding="utf-8")

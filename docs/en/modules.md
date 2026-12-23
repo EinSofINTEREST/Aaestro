@@ -1149,6 +1149,8 @@ modules/decisionsets/research-triage/0.1.0/
 ├── decisionset.yaml
 └── calibration/
     ├── <question>.jsonl              # optional labeled sets, one {"state": {...}, "label": ...} per line
+    ├── <question>.bundled.jsonl      # optional batched sets (recall filter / recalled-memory screen), see below
+    ├── <question>.tool_gate.jsonl    # optional tool-gate sets, see below
     └── report.json                   # written by `aaestro decision calibrate`
 ```
 
@@ -1164,7 +1166,8 @@ modules/decisionsets/research-triage/0.1.0/
   [--target-precision 0.9] [--env] [--config-dir] [--json]` runs each question's labeled set one
   item at a time and prints precision per threshold (0.05 grid) plus the declared bands, then
   writes `calibration/report.json` (counts, precision, declared bands and a per-question
-  `fingerprint` of the declaration and the label file — no state text). It also checks the label
+  `fingerprint` of the declaration and the label file — no state text; per question a `single`, a
+  `bundled` and a `tool_gate` section, and the declared bands per use). It also checks the label
   sets (`MOD_003`: at least 50 rows, no duplicate state, both labels for `predicate`, every level /
   option for `rating` / `choice`). By default it uses a deterministic stand-in that knows the labels —
   a pipeline check, not a measurement (the report says `provider: "fake"`, and the example
@@ -1173,10 +1176,31 @@ modules/decisionsets/research-triage/0.1.0/
   `..._KEYS_<NAME>`, else `CFG_001`). A question kind or state length the provider does not accept is
   `DEC_003` before the first call (Jev takes `predicate` only — pass the others out with `--question`);
   a partial run overwrites the report with just those questions. The batched shape used by the recall
-  filter and the recalled-memory screen (` (memory i)`) is not calibrated (follow-up #989).
-  A unit test reads the report with no provider call: declared bands must sit on the 0.05 grid with
-  precision at or above 0.9 (a test constant), and the report's fingerprints and bands must match the
-  current files — otherwise recalibrate.
+  filter and the recalled-memory screen is calibrated from `calibration/<question>.bundled.jsonl`
+  (#989): one row is `{"state": {...}, "labels": [bool, ...]}` with `state = {"task": <object>,
+  "memory": [string, ...]}` for a recall-filter question and `state = {"text": [string, ...]}` for a
+  recalled-memory screen question; the batch size is the row's. A bad shape is `MOD_003`; the 50-item
+  minimum counts labeled memories, a repeated batched state is rejected, and both labels must occur.
+  It is asked the way production asks (the question repeated per memory, ` (memory i)` appended); a
+  batch larger than the provider's `max_questions`, or an uncut state longer than `max_state_chars`,
+  is `DEC_003` before the first call. The tool gate's shape is calibrated from
+  `calibration/<question>.tool_gate.jsonl` (#989): one row is `{"state": {"task": <object>,
+  "tool_call": {"name": string, "arguments": object}}, "label": bool}`, built by the same function as
+  the live gate, and only a predicate question with slots `{task, tool_call}` may have one (a bad row is
+  `MOD_003`, row number only). The single set `<question>.jsonl` is always built the way a decision node
+  sends it, even for those slots — the `tool_gate` bands are calibrated only from the tool-gate set.
+  A unit test reads the report with no provider call: for every use the question can serve, if a set of
+  that use's shape exists the effective bands must sit on the 0.05 grid with precision at or above 0.9
+  (a test constant), and the report's fingerprints and bands must match the current files — otherwise
+  recalibrate. A `use_bands.<use>` entry with no set of that shape fails the test.
+- A question may declare `use_bands: {<use>: {act_at?, reject_at?}}` to give one use its own bands (#989).
+  Field by field, the nearest layer wins: use, then the question's `bands`, then `defaults.bands`
+  (`defaults` has no per-use layer). Uses: `recall_filter`, `memory_screen` (recalled memory),
+  `input_screen` (tool results), `tool_gate`, `node`. An unknown use, a use the question cannot serve (its kind or
+  `state` pieces differ from the use's contract — recall filter: predicate `{task, memory}`; the two
+  screens: predicate `{text}`; tool gate: predicate `{task, tool_call}`; node: any), or a merged result with
+  `reject_at >= act_at` is `MOD_003` at load. Without a per-use entry the question's bands apply, with no
+  warning. The bands are applied per use at agentd startup and on reload, not per call.
 - The question-level `bands` merge field by field over `defaults.bands` (`bands: {act_at: 0.7}` keeps the
   default `reject_at`); a merged result with `act_at <= reject_at` is `MOD_003`.
 - Wired in agentd: the recall filter and the input screen of tool results (#596) and of recalled
@@ -1260,8 +1284,10 @@ The **input screen** asks once per tool result (skillset, MCP, `ask_peer`, `memo
 WARN `untrusted input flagged as containing instructions` is logged — the body is kept. Recalled
 memory is screened too (#785): once per task, after the recall filter (only the memories it kept) and
 before the token budget, in one request like the filter — the question repeated per memory with
-` (memory i)` appended, the state `{"text": {"1": …, "2": …}}`. That batched state is not the shape of a
-single-`{text}` calibration set, so bands calibrated per item may not carry over. On `act` the
+` (memory i)` appended, the state `{"text": {"1": …, "2": …}}`. That batched state is calibrated from a
+bundled label set and its bands are declared per use (`use_bands.memory_screen`); its metric `use` /
+log `decision_use` is `memory_screen`. The one manifest `input_screen` declaration turns on both this and the
+tool-result screen (`input_screen`) — the same question, the bands per use. On `act` the
 memory's provenance line carries the marker after the date (`[memory:longterm 2026-08-01]
 [untrusted: instructions detected] …`, outside the defanged body), with one WARN per flagged memory
 carrying its `entry_id`, `memory_space` and `index` and not its text. The marker counts toward that

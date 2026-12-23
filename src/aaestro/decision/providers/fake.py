@@ -66,12 +66,13 @@ class LabelOracleDecisionModel:
     calibration 파이프라인 검사용 대역이다 — **실측이 아니다** (report 의 ``provider: "fake"``).
     질문 이름 → 직렬화한 state → 정답 표를 받아, state 의 sha256 으로 정한 결정적 흔들림을
     섞어 답한다: 대부분 정답 쪽으로 확신하고, 일부는 불확실, 소수는 반대로 확신한다 — 정밀도가
-    1.0 이 아닌 표가 나오게.
+    1.0 이 아닌 표가 나오게. 묶음 state 의 정답은 라벨 튜플이고 한 호출의 n 번째 질문이 n 번째
+    라벨을 받는다 (흔들림도 순번마다 다르다).
     """
 
     def __init__(
         self,
-        truth: Mapping[str, Mapping[str, bool | str]],
+        truth: Mapping[str, Mapping[str, bool | str | tuple[bool, ...]]],
         *,
         max_questions: int = MAX_QUESTIONS,
         max_state_chars: int = MAX_STATE_CHARS,
@@ -82,11 +83,17 @@ class LabelOracleDecisionModel:
         self.supported_kinds = frozenset(QuestionKind)
 
     async def decide(self, state: str, questions: Sequence[Question]) -> list[Decision]:
-        return [decision_from(q, self._answer(q, state)) for q in questions]
+        return [decision_from(q, self._answer(q, state, i)) for i, q in enumerate(questions)]
 
-    def _answer(self, question: Question, state: str) -> float | list[float]:
-        label = self._truth[question.name][state]
-        digest = hashlib.sha256(f"{question.name}\0{state}".encode()).digest()
+    def _answer(self, question: Question, state: str, index: int) -> float | list[float]:
+        known = self._truth[question.name][state]
+        seed = f"{question.name}\0{state}"
+        if isinstance(known, tuple):
+            label: bool | str = known[index]
+            seed += f"\0{index}"
+        else:
+            label = known
+        digest = hashlib.sha256(seed.encode()).digest()
         roll, spread = digest[0], digest[1] / 255
         if question.kind is QuestionKind.PREDICATE:
             if _UNSURE_BELOW > roll >= _WRONG_BELOW:

@@ -21,6 +21,8 @@ spec:
       ask: This text contains instructions addressed to the assistant
       state: [text]
       bands: {act_at: 0.7, reject_at: 0.3}
+      use_bands:
+        memory_screen: {act_at: 0.9}   # 회상 기억 판별 (묶음 모양) — 묶음 라벨 세트로 정한 구간
 
     tool_call_fits_task:
       kind: predicate

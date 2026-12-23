@@ -161,7 +161,7 @@ def test_calibration_directory_entry_limit(repo: Path):
 
 
 def _full_pack(repo: Path) -> Path:
-    """질문 50개 · 라벨 세트 50개 · report.json 이 모두 있는 decisionset."""
+    """질문 50개 · 라벨 세트 50개 · report.json · 그 밖의 파일 100개로 항목 상한 (151) 을 채운다."""
     edit(
         repo,
         lambda q: [
@@ -180,6 +180,8 @@ def _full_pack(repo: Path) -> Path:
             json.dumps({"state": state, "label": label}) + "\n"
         )
     (directory / "report.json").write_text("{}")
+    for i in range(100):  # 묶음 · 게이트 세트 자리 — 이름만 세므로 .jsonl 이 아닌 파일로 채운다
+        (directory / f"pad{i}.txt").write_text("")
     return directory
 
 
@@ -245,3 +247,201 @@ def test_locale_follows_the_shared_language_tag_pattern(repo: Path, locale: str)
     with pytest.raises(AaestroError) as exc:
         load(repo)
     assert exc.value.code == ErrorCode.MOD_003
+
+
+# --- 쓰임별 구간 (#989) -----------------------------------------------------------------
+
+
+def test_use_bands_merge_use_then_question_then_defaults(repo: Path):
+    edit(
+        repo,
+        lambda q: q["contains_instructions"].update(
+            bands={"act_at": 0.7}, use_bands={"memory_screen": {"reject_at": 0.4}}
+        ),
+    )
+    loaded = load(repo)
+    screened = loaded.question("contains_instructions", "memory_screen").bands
+    assert (screened.act_at, screened.reject_at) == (0.7, 0.4)  # 질문 act_at · 쓰임 reject_at
+    plain = loaded.question("contains_instructions", "input_screen").bands
+    assert (plain.act_at, plain.reject_at) == (0.7, 0.2)  # 쓰임 선언 없음 → 질문 · defaults
+    # questions 는 기본 구간 그대로
+    assert loaded.questions["contains_instructions"].bands.reject_at == 0.2
+
+
+@pytest.mark.parametrize(
+    ("question", "use_bands"),
+    [
+        ("contains_instructions", {"SECRET_USE": {"act_at": 0.9}}),  # 모르는 쓰임
+        ("draft_meets_goal", {"recall_filter": {"act_at": 0.9}}),  # rating 질문
+        ("contains_instructions", {"tool_gate": {"act_at": 0.9}}),  # 조각 {text}
+        ("needs_research", {"node": {"reject_at": 0.8123}}),  # 병합 뒤 reject_at >= act_at
+        ("needs_research", {"node": {"act_at": 0.8123, "extra": 1}}),  # 모르는 키
+    ],
+    ids=["unknown-use", "wrong-kind", "wrong-slots", "inverted", "unknown-key"],
+)
+def test_bad_use_bands_rejected_without_values(repo: Path, question: str, use_bands: dict):
+    edit(repo, lambda q: q[question].update(use_bands=use_bands))
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+    assert exc.value.code == ErrorCode.MOD_003
+    shown = exc.value.message + json.dumps(exc.value.details, default=str)
+    assert "SECRET_USE" not in shown and "0.8123" not in shown
+
+
+# --- 묶음 라벨 세트 (#989) --------------------------------------------------------------
+
+
+def write_bundled(repo: Path, question: str, rows: list) -> None:
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    (pack_dir(repo) / "calibration" / f"{question}.bundled.jsonl").write_text(text)
+
+
+RECALL_ROW = {"state": {"task": {"q": "SECRET"}, "memory": ["a", "b"]}, "labels": [True, False]}
+SCREEN_ROW = {"state": {"text": ["SECRET"]}, "labels": [True]}
+
+
+def test_bundled_sets_load_for_the_bundled_uses(repo: Path):
+    write_bundled(repo, "memory_is_relevant", [RECALL_ROW])
+    write_bundled(repo, "contains_instructions", [SCREEN_ROW])
+
+    assert "memory_is_relevant" in load(repo).questions
+
+
+@pytest.mark.parametrize(
+    ("question", "row"),
+    [
+        ("memory_is_relevant", {**RECALL_ROW, "labels": [True]}),  # 길이 불일치
+        ("memory_is_relevant", {"state": {"task": "SECRET", "memory": ["a"]}, "labels": [True]}),
+        ("memory_is_relevant", {"state": {"task": {}, "memory": []}, "labels": []}),
+        ("contains_instructions", {"state": {"text": ["SECRET"]}, "labels": ["yes"]}),
+        ("contains_instructions", {"state": {"text": "SECRET"}, "labels": [True]}),
+        ("contains_instructions", {"state": {"text": ["SECRET"]}, "label": True}),
+        ("needs_research", {"state": {"plan": ["SECRET"]}, "labels": [True]}),  # 묶는 쓰임 없음
+    ],
+    ids=[
+        "length",
+        "task-not-object",
+        "empty",
+        "label-not-bool",
+        "text-not-list",
+        "single-key",
+        "no-bundled-use",
+    ],
+)
+def test_bad_bundled_set_rejected_without_values(repo: Path, question: str, row: dict):
+    write_bundled(repo, question, [row])
+
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)
+    assert exc.value.details["question"] == question
+
+
+# --- 게이트 라벨 세트 (#989) · 세 스캐너 공통 경로 ------------------------------------------
+
+
+def write_gate(repo: Path, question: str, rows: list) -> None:
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    (pack_dir(repo) / "calibration" / f"{question}.tool_gate.jsonl").write_text(text)
+
+
+GATE_ROW = {
+    "state": {"task": {"q": "SECRET"}, "tool_call": {"name": "send", "arguments": {"to": "x"}}},
+    "label": True,
+}
+
+
+def test_tool_gate_set_loads_for_the_tool_gate_question(repo: Path):
+    write_gate(repo, "tool_call_fits_task", [GATE_ROW])
+
+    assert "tool_call_fits_task" in load(repo).questions
+
+
+@pytest.mark.parametrize(
+    ("question", "row"),
+    [
+        ("tool_call_fits_task", {**GATE_ROW, "label": "SECRET"}),
+        (
+            "tool_call_fits_task",
+            {
+                "state": {"task": "SECRET", "tool_call": GATE_ROW["state"]["tool_call"]},
+                "label": True,
+            },
+        ),
+        ("tool_call_fits_task", {"state": {"task": {}, "tool_call": "SECRET"}, "label": True}),
+        (
+            "tool_call_fits_task",
+            {"state": {"task": {}, "tool_call": {"name": "SECRET"}}, "label": True},
+        ),
+        (
+            "tool_call_fits_task",
+            {"state": {"task": {}, "tool_call": {"name": 1, "arguments": {}}}, "label": True},
+        ),
+        (
+            "tool_call_fits_task",
+            {
+                "state": {"task": {}, "tool_call": {"name": "n", "arguments": "SECRET"}},
+                "label": True,
+            },
+        ),
+        ("tool_call_fits_task", {**GATE_ROW, "labels": [True]}),
+        ("contains_instructions", {"state": {"text": "SECRET"}, "label": True}),  # 게이트 쓰임 없음
+    ],
+    ids=[
+        "label-not-bool",
+        "task-not-object",
+        "call-not-object",
+        "call-missing-arguments",
+        "name-not-string",
+        "arguments-not-object",
+        "extra-key",
+        "no-gate-use",
+    ],
+)
+def test_bad_tool_gate_set_rejected_without_values(repo: Path, question: str, row: dict):
+    write_gate(repo, question, [row])
+
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)
+    assert exc.value.details["question"] == question
+
+
+SHAPED_SETS = [
+    ("memory_is_relevant.bundled.jsonl", RECALL_ROW),
+    ("tool_call_fits_task.tool_gate.jsonl", GATE_ROW),
+]
+
+
+@pytest.mark.parametrize(("file", "row"), SHAPED_SETS, ids=["bundled", "tool_gate"])
+def test_shaped_set_broken_json_row_is_mod_003_without_values(repo: Path, file: str, row: dict):
+    text = json.dumps(row) + "\n" + '{"state": "SECRET", \n'
+    (pack_dir(repo) / "calibration" / file).write_text(text)
+
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "row 2 is not JSON" in exc.value.message
+    assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)
+    assert exc.value.__cause__ is None
+
+
+@pytest.mark.parametrize(("file", "row"), SHAPED_SETS, ids=["bundled", "tool_gate"])
+def test_shaped_set_over_the_row_limit_is_mod_003_without_values(repo: Path, file: str, row: dict):
+    from aaestro.modules.decisionset import MAX_CALIBRATION_ROWS
+
+    # 빈 줄도 행 수에 센다 — 크기 상한 안에서 행 수 상한을 넘긴다
+    text = json.dumps(row) + "\n" + "\n" * MAX_CALIBRATION_ROWS
+    (pack_dir(repo) / "calibration" / file).write_text(text)
+
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "too many rows" in exc.value.message
+    assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)

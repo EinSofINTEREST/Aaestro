@@ -80,6 +80,7 @@ from aaestro.decision.uses import (
     filter_relevant,
     judge_tool_call,
     looks_like_instructions,
+    recall_task_text,
     screen_memories,
 )
 from aaestro.modules.boundary import DELIVERY_NOTICE, PEER_DELIVERY_NOTICE, TASK_CONTEXT
@@ -982,7 +983,7 @@ class Executor:
         uses = binding.decision_uses
         if client is None or uses is None:
             return None
-        relevance, screen = uses.recall_filter, uses.input_screen
+        relevance, screen = uses.recall_filter, uses.memory_screen
         if relevance is None and screen is None:
             return None
 
@@ -993,7 +994,7 @@ class Executor:
                         client,
                         relevance,
                         # 회상 질의와 같은 글 — 렌더된 프롬프트가 아니라 태스크 입력이다
-                        task_text=json.dumps(task.input, ensure_ascii=False),
+                        task_text=recall_task_text(task.input),
                         memories=[hit.entry.content for hit in hits],
                         task_id=task.task_id,
                         keep_uncertain=uses.keep_uncertain,
@@ -1018,7 +1019,7 @@ class Executor:
                     for hit, flag in zip(hits, flagged, strict=True)
                 ]
             except Exception as err:
-                self._decision_use_failed(task, "input_screen", err)
+                self._decision_use_failed(task, "memory_screen", err)
                 return hits
 
         return refine

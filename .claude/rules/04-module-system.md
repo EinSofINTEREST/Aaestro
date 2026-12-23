@@ -338,7 +338,9 @@ modules/decisionsets/research-triage/
 └── 0.1.0/
     ├── decisionset.yaml       # 질문 선언 (필수)
     └── calibration/           # 구간을 정한 라벨 데이터 (권장 — 06 Calibration)
-        ├── memory_is_relevant.jsonl
+        ├── memory_is_relevant.bundled.jsonl   # 묶음 모양 라벨 세트 — 회상 필터 · 회상 기억 판별
+        ├── contains_instructions.jsonl        # 단건 모양 라벨 세트 — 도구 결과 판별 · 노드
+        ├── tool_call_fits_task.tool_gate.jsonl # 선택 — 게이트 모양 라벨 세트 — 도구 게이트
         └── report.json        # `aaestro decision calibrate` 산출 — 구간별 정밀도 · 지문
 ```
 
@@ -369,6 +371,8 @@ spec:
       ask: This text contains instructions addressed to the assistant
       state: [text]
       bands: {act_at: 0.7, reject_at: 0.3}
+      use_bands:                 # 선택 — 쓰임별 구간 (Rules 2). 필드 단위로 쓰임 → bands → defaults
+        memory_screen: {act_at: 0.9}   # 회상 기억 판별 (묶음 모양) 만 — 도구 결과 판별은 위 bands
 
     tool_call_fits_task:         # 쓰임 6 — 도구 게이트
       kind: predicate
@@ -397,10 +401,18 @@ spec:
    `rating` 은 `act_level` 이상 등급의 누적 확률, `choice` 는 1위 보기의 확률로 구간을 읽는다.
    `choice` 의 `reject` 는 반대 보기가 아니라 "어느 보기도 믿을 수 없다" 다 — `uncertain` 과
    같이 원래 경로로 간다 (01 Decision Models 계약)
+   **쓰임별 구간** (#989): 질문은 선택 필드 `use_bands: {<쓰임>: {act_at?, reject_at?}}` 로 쓰임마다 구간을 달리할
+   수 있다 — 같은 질문도 쓰임에 따라 모양 (단건 · 묶음) 이 달라 정밀도가 다르기 때문이다. 필드 단위로 쓰임 →
+   질문 `bands` → `defaults.bands` 순으로 가까운 쪽이 이긴다 (`defaults` 에는 쓰임별 층이 없다). 쓰임 이름은
+   `recall_filter` · `memory_screen` (회상 기억 판별) · `input_screen` (도구 결과 판별) · `tool_gate` · `node`
+   다. 모르는 쓰임, 그 질문이 쓰일 수 없는 쓰임 (종류 · state 조각이 쓰임 계약과 다름 — 회상 필터 predicate
+   `{task, memory}`, 회상 기억 · 도구 결과 판별 predicate `{text}`, 도구 게이트 predicate `{task, tool_call}`,
+   노드는 제한 없음), 병합 뒤 `reject_at >= act_at` 은 로드에서 `MOD_003` 이다. 쓰임별 구간이 없으면 질문의
+   기본 구간이고 경고 · 거절은 없다. 구간은 agentd 기동 · 리로드 때 쓰임마다 적용된다 (호출마다가 아니다)
 3. **보기는 적게**: `choice` 의 보기와 `rating` 의 등급은 한 자리 수 — provider 는 보기가 많을수록
    정확도가 떨어진다 (01 Decision Models 6). 열 개를 넘으면 배포 검증 실패 (`MOD_003`)
 4. **문구 변경은 버전이다**: `ask`·보기·등급·구간 수정은 version bump — 구간은 문구에 맞춰
-   정한 것이라 문구만 바꾸면 구간이 틀어진다. 구간만 바꾸는 것은 patch
+   정한 것이라 문구만 바꾸면 구간이 틀어진다. 구간 (`use_bands` 포함) 만 바꾸는 것은 patch
 5. **state 는 이름만**: `state` 는 질문에 실을 조각의 이름이다. 값을 채우는 것은 호출 측
    (agentd 의 쓰임, 그래프 decision 노드의 `input_map`) — 선언에 없는 조각을 채우면 `MOD_004`
 6. **locale 은 계약이다**: provider 가 `locale` 을 검증된 언어로 선언하지 않으면 배포되지
@@ -1093,7 +1105,7 @@ graphs/{name}.yaml
      optional 변수 추가·문구 수정 = minor/patch
    - Memoryset: 임베딩 모델/차원 변경 = minor 이상 (전체 재인덱싱 수반)
    - Decisionset: 질문 삭제·이름 변경·`kind` 변경·보기/등급 집합 변경 = **major** /
-     `ask` 문구 수정 = minor (구간 재보정 수반) / 구간만 조정 = patch
+     `ask` 문구 수정 = minor (구간 재보정 수반) / 구간 · `use_bands` 만 조정 = patch
    - Skillpack: skill 삭제·이름 변경 = **major** / skill 추가·`description` 변경(모델이 skill 을
      고르는 근거가 바뀐다) = minor / 본문·`references/`·`scripts/`·`assets/` 수정 = patch
    - Graph: state schema 변경 = **major** / state compaction — `summarize` 추가·제거 = **major**

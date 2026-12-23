@@ -11,12 +11,20 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aaestro.core.decision import LOCALE_PATTERN, Bands, Question, QuestionKind
+from aaestro.core.decision import (
+    LOCALE_PATTERN,
+    USE_SHAPES,
+    Bands,
+    Question,
+    QuestionKind,
+    SetShape,
+)
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -31,8 +39,18 @@ CALIBRATION_DIR = "calibration"
 MAX_QUESTIONS = 50
 MAX_CALIBRATION_BYTES = 1024 * 1024
 MAX_CALIBRATION_ROWS = 10_000
-MAX_CALIBRATION_FILES = MAX_QUESTIONS + 1
-"""질문마다 세트 하나이고 `calibrate` 가 쓰는 report.json 하나가 더 있다."""
+MAX_CALIBRATION_FILES = 3 * MAX_QUESTIONS + 1
+"""질문마다 단건 · 묶음 · 게이트 세트가 하나씩이고 `calibrate` 가 쓰는 report.json 하나가 더."""
+BUNDLED_SUFFIX = ".bundled.jsonl"
+"""묶음 모양 (질문을 항목마다 복제해 한 요청에 묻는다) 의 라벨 세트 — ``<질문>.bundled.jsonl``."""
+TOOL_GATE_SUFFIX = ".tool_gate.jsonl"
+"""도구 게이트 모양 (태스크 입력 + 호출 이름 · 인자) 의 라벨 세트 — ``<질문>.tool_gate.jsonl``."""
+SET_SUFFIXES: dict[SetShape, str] = {
+    "single": ".jsonl",
+    "bundled": BUNDLED_SUFFIX,
+    "tool_gate": TOOL_GATE_SUFFIX,
+}
+"""세트 모양 → 파일 접미사 (``<질문><접미사>``)."""
 
 _IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -71,6 +89,8 @@ class QuestionDecl(BaseModel):
     options: tuple[str, ...] = ()
     act_level: str | None = None
     bands: BandsOverride | None = None
+    use_bands: dict[str, BandsOverride] = Field(default_factory=dict)
+    """쓰임 이름별 구간 — 필드 단위로 쓰임 → ``bands`` → ``defaults.bands`` 순으로 합쳐진다."""
 
     @model_validator(mode="after")
     def _shape(self) -> QuestionDecl:
@@ -82,18 +102,46 @@ class QuestionDecl(BaseModel):
             raise ValueError("levels is rating only")
         if self.options and self.kind is not QuestionKind.CHOICE:
             raise ValueError("options is choice only")
+        # 쓰임 이름은 값이라 메시지에 싣지 않는다 — 필드 경로가 위치를 말한다
+        for use in self.use_bands:
+            shape = USE_SHAPES.get(use)
+            if shape is None:
+                raise ValueError("use_bands names an unknown use")
+            if shape.kind is not None and self.kind is not shape.kind:
+                raise ValueError("use_bands names a use that cannot ask this question kind")
+            if shape.slots is not None and set(self.state) != shape.slots:
+                raise ValueError("use_bands names a use that fills other state slots")
         return self
 
-    def to_question(self, name: str, default_bands: Bands) -> Question:
-        """Build the contract ``Question``; shape violations surface as ``ValueError``."""
-        override = self.bands or BandsOverride()
+    def usable_uses(self, *, shape: SetShape) -> tuple[str, ...]:
+        """Uses calibrated by a label set of ``shape`` that can ask this question.
+
+        종류 · state 조각이 쓰임 계약과 맞는 것만. 단건이면 decision 노드 (``node``) 는 늘 든다.
+        """
+        return tuple(
+            use
+            for use, contract in USE_SHAPES.items()
+            if contract.label_set == shape
+            and (contract.kind is None or contract.kind is self.kind)
+            and (contract.slots is None or contract.slots == set(self.state))
+        )
+
+    def to_question(self, name: str, default_bands: Bands, use: str | None = None) -> Question:
+        """Build the contract ``Question`` with the bands ``use`` reads.
+
+        구간은 필드마다 쓰임 (``use_bands[use]``) → 질문 ``bands`` → ``default_bands`` 순으로
+        가까운 쪽이 이긴다. ``use`` 가 없으면 질문의 기본 구간이다.
+        형태 위반은 ``ValueError`` 로 드러난다.
+        """
+        if use is not None and use not in USE_SHAPES:
+            raise ValueError("unknown decision use")
+        act_at, reject_at = default_bands.act_at, default_bands.reject_at
+        for layer in (self.bands, self.use_bands.get(use) if use else None):
+            if layer is not None:
+                act_at = act_at if layer.act_at is None else layer.act_at
+                reject_at = reject_at if layer.reject_at is None else layer.reject_at
         try:
-            merged = Bands(
-                act_at=default_bands.act_at if override.act_at is None else override.act_at,
-                reject_at=(
-                    default_bands.reject_at if override.reject_at is None else override.reject_at
-                ),
-            )
+            merged = Bands(act_at=act_at, reject_at=reject_at)
             return Question(
                 name=name,
                 kind=self.kind,
@@ -132,6 +180,8 @@ class DecisionsetSpec(BaseModel):
             if not _IDENT.fullmatch(name):
                 raise ValueError("question names must be snake_case")
             decl.to_question(name, self.defaults.bands)
+            for use in decl.use_bands:
+                decl.to_question(name, self.defaults.bands, use)
         return self
 
 
@@ -154,6 +204,16 @@ class LoadedDecisionset(BaseModel):
     ref: str
     manifest: DecisionsetManifest
     questions: dict[str, Question]
+    """질문 기본 구간 그대로 — 쓰임의 구간은 ``question(name, use)``."""
+
+    def question(self, name: str, use: str) -> Question:
+        """The question ``name`` with the bands ``use`` reads (``use_bands`` merged).
+
+        Raises:
+            KeyError: if ``name`` is not declared.
+        """
+        spec = self.manifest.spec
+        return spec.questions[name].to_question(name, spec.defaults.bands, use)
 
 
 def _bad_calibration(ref: str, question: str, reason: str) -> AaestroError:
@@ -172,41 +232,122 @@ def _label_ok(decl: QuestionDecl, label: Any) -> bool:
     return isinstance(label, str) and label in (decl.levels or decl.options)
 
 
-def _check_calibration_file(ref: str, path: Path, question: str, decl: QuestionDecl) -> None:
+def set_shape_of(file_name: str) -> tuple[str, SetShape]:
+    """The question name and set shape of a ``.jsonl`` label file name."""
+    for shape in ("bundled", "tool_gate"):
+        suffix = SET_SUFFIXES[shape]
+        if file_name.endswith(suffix):
+            return file_name.removesuffix(suffix), shape
+    return file_name.removesuffix(SET_SUFFIXES["single"]), "single"
+
+
+RowCheck = Callable[[Any], str | None]
+"""한 행 (해석한 JSON) 의 모양 검사 — 위반이면 사유 (값 없이), 맞으면 ``None``."""
+
+
+def _check_calibration_file(ref: str, path: Path, question: str, check: RowCheck) -> None:
+    """파일 검사 · 행 수 · JSON 해석은 세 모양이 같고, 행 모양만 ``check`` 가 가른다."""
     try:
-        _scan_rows(ref, path, question, decl)
+        info = path.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CALIBRATION_BYTES:
+            raise _bad_calibration(ref, question, "not a regular file within the size limit")
+        with path.open(encoding="utf-8") as handle:
+            for number, line in enumerate(handle, start=1):
+                if number > MAX_CALIBRATION_ROWS:
+                    raise _bad_calibration(ref, question, "too many rows")
+                if not line.strip():
+                    continue
+                try:
+                    row = json.loads(line)
+                except (ValueError, RecursionError):
+                    raise_detached(_bad_calibration(ref, question, f"row {number} is not JSON"))
+                problem = check(row)
+                if problem is not None:
+                    raise _bad_calibration(ref, question, f"row {number} {problem}")
     except OSError:
         raise_detached(_bad_calibration(ref, question, "unreadable file"))
     except UnicodeDecodeError:
         raise_detached(_bad_calibration(ref, question, "not valid UTF-8"))
 
 
-def _scan_rows(ref: str, path: Path, question: str, decl: QuestionDecl) -> None:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CALIBRATION_BYTES:
-        raise _bad_calibration(ref, question, "not a regular file within the size limit")
+def _single_row(decl: QuestionDecl) -> RowCheck:
     wanted = set(decl.state)
-    with path.open(encoding="utf-8") as handle:
-        for number, line in enumerate(handle, start=1):
-            if number > MAX_CALIBRATION_ROWS:
-                raise _bad_calibration(ref, question, "too many rows")
-            if not line.strip():
-                continue
-            try:
-                row = json.loads(line)
-            except (ValueError, RecursionError):
-                raise_detached(_bad_calibration(ref, question, f"row {number} is not JSON"))
-            if not (
-                isinstance(row, dict)
-                and set(row) == {"state", "label"}
-                and isinstance(row["state"], dict)
-                and set(row["state"]) == wanted
-            ):
-                raise _bad_calibration(ref, question, f"row {number} has the wrong shape")
-            if not _label_ok(decl, row["label"]):
-                raise _bad_calibration(
-                    ref, question, f"row {number} label is outside the declaration"
-                )
+
+    def check(row: Any) -> str | None:
+        if not (
+            isinstance(row, dict)
+            and set(row) == {"state", "label"}
+            and isinstance(row["state"], dict)
+            and set(row["state"]) == wanted
+        ):
+            return "has the wrong shape"
+        return None if _label_ok(decl, row["label"]) else "label is outside the declaration"
+
+    return check
+
+
+def _strings(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(v, str) for v in value)
+
+
+def _bundle_ok(slots: set[str], state: Any, labels: Any) -> bool:
+    """회상 필터 ``{task: 객체, memory: [문자열]}`` · 회상 기억 판별 ``{text: [문자열]}`` + 라벨."""
+    if not (isinstance(state, dict) and set(state) == slots):
+        return False
+    listed = state["memory"] if "memory" in slots else state["text"]
+    if "task" in slots and not isinstance(state["task"], dict):
+        return False
+    return (
+        _strings(listed)
+        and isinstance(labels, list)
+        and len(labels) == len(listed)
+        and all(isinstance(label, bool) for label in labels)
+    )
+
+
+def _bundled_row(decl: QuestionDecl) -> RowCheck:
+    slots = set(decl.state)
+
+    def check(row: Any) -> str | None:
+        if (
+            isinstance(row, dict)
+            and set(row) == {"state", "labels"}
+            and _bundle_ok(slots, row["state"], row["labels"])
+        ):
+            return None
+        return "is not a well-formed bundle"
+
+    return check
+
+
+def _tool_gate_row(decl: QuestionDecl) -> RowCheck:
+    """``{state: {task: 객체, tool_call: {name: 문자열, arguments: 객체}}, label: bool}``."""
+
+    def check(row: Any) -> str | None:
+        if not (isinstance(row, dict) and set(row) == {"state", "label"}):
+            return "is not a well-formed tool call"
+        state = row["state"]
+        call = state.get("tool_call") if isinstance(state, dict) else None
+        if not (
+            isinstance(state, dict)
+            and set(state) == {"task", "tool_call"}
+            and isinstance(state["task"], dict)
+            and isinstance(call, dict)
+            and set(call) == {"name", "arguments"}
+            and isinstance(call["name"], str)
+            and isinstance(call["arguments"], dict)
+        ):
+            return "is not a well-formed tool call"
+        return None if _label_ok(decl, row["label"]) else "label is outside the declaration"
+
+    return check
+
+
+_ROW_CHECKS: dict[SetShape, Callable[[QuestionDecl], RowCheck]] = {
+    "single": _single_row,
+    "bundled": _bundled_row,
+    "tool_gate": _tool_gate_row,
+}
 
 
 def _bounded_listing(ref: str, directory: Path) -> list[Path]:
@@ -250,8 +391,11 @@ class DecisionsetLoader:
             for entry in _bounded_listing(ref, directory):
                 if entry.suffix != ".jsonl":
                     continue  # report.json 등 다른 산출물은 이 검증의 대상이 아니다
-                decl = spec.questions.get(entry.stem)
+                name, shape = set_shape_of(entry.name)
+                decl = spec.questions.get(name)
                 if decl is None:
-                    raise _bad_calibration(ref, entry.stem, "set for an undeclared question")
-                _check_calibration_file(ref, entry, entry.stem, decl)
+                    raise _bad_calibration(ref, name, "set for an undeclared question")
+                if not decl.usable_uses(shape=shape):
+                    raise _bad_calibration(ref, name, f"{shape} set for a question no use asks")
+                _check_calibration_file(ref, entry, name, _ROW_CHECKS[shape](decl))
         return LoadedDecisionset(ref=ref, manifest=manifest, questions=questions)

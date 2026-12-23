@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 import structlog
 
-from aaestro.core.decision import Band, Question
+from aaestro.core.decision import USE_SHAPES, Band, Question
 from aaestro.core.errors import AaestroError
 from aaestro.observability.logging import LogField
 
@@ -32,14 +32,17 @@ if TYPE_CHECKING:
 log = structlog.get_logger(__name__)
 
 RECALL_FILTER: Final = "recall_filter"
+MEMORY_SCREEN: Final = "memory_screen"
+"""회상 기억의 입력 판별 — manifest 키는 ``input_screen`` 하나, 묶음 모양이라 구간을 따로 읽는다."""
 INPUT_SCREEN: Final = "input_screen"
 TOOL_GATE: Final = "tool_gate"
 """05 의 ``decision_use`` 값 — manifest 키 ``tool_gates`` 와 다르다."""
 NODE: Final = "node"
 """그래프 decision 노드의 태스크 (02 Decision Tasks)."""
-RECALL_FILTER_SLOTS: Final = frozenset({"task", "memory"})
-INPUT_SCREEN_SLOTS: Final = frozenset({"text"})
-TOOL_GATE_SLOTS: Final = frozenset({"task", "tool_call"})
+RECALL_FILTER_SLOTS: Final = USE_SHAPES[RECALL_FILTER].slots or frozenset()
+MEMORY_SCREEN_SLOTS: Final = USE_SHAPES[MEMORY_SCREEN].slots or frozenset()
+INPUT_SCREEN_SLOTS: Final = USE_SHAPES[INPUT_SCREEN].slots or frozenset()
+TOOL_GATE_SLOTS: Final = USE_SHAPES[TOOL_GATE].slots or frozenset()
 """쓰임이 채우는 state 조각 — decisionset 의 선언과 같아야 한다 (04 Decisionset Rules 5)."""
 
 
@@ -75,6 +78,8 @@ class DecisionUses:
     recall_filter: BoundQuestion | None = None
     keep_uncertain: bool = True
     input_screen: BoundQuestion | None = None
+    memory_screen: BoundQuestion | None = None
+    """``input_screen`` 과 같은 질문 · 조각, 구간만 ``memory_screen`` 쓰임의 것."""
     tool_gates: tuple[ToolGate, ...] = ()
     node_questions: Mapping[str, BoundQuestion] = field(default_factory=dict)
     """sets 의 모든 질문 (``alias.question`` → 질문) — 그래프 decision 노드가 고른다."""
@@ -102,16 +107,11 @@ async def filter_relevant(
     if not memories:
         return []
     asked = list(memories[: client.provider.max_questions])
-    questions = _per_memory(bound, len(asked))
-
-    def state(share: int) -> str:
-        return _dumps({"task": task_text[:share], "memory": _numbered(asked, share)})
-
     started = time.monotonic()
     try:
         decisions = await client.decide(
-            _fit(state, client.provider.max_state_chars),
-            questions,
+            _fit(recall_state(task_text, asked), client.provider.max_state_chars),
+            per_memory(bound.question, len(asked)),
             task_id=task_id,
             use=RECALL_FILTER,
         )
@@ -198,19 +198,16 @@ async def screen_memories(
     started = time.monotonic()
     try:
         decisions = await client.decide(
-            _fit(
-                lambda share: _dumps({"text": _numbered(asked, share)}),
-                client.provider.max_state_chars,
-            ),
-            _per_memory(bound, len(asked)),
+            _fit(memory_screen_state(asked), client.provider.max_state_chars),
+            per_memory(bound.question, len(asked)),
             task_id=task_id,
-            use=INPUT_SCREEN,
+            use=MEMORY_SCREEN,
         )
     except AaestroError:
         return [False] * len(memories)
     flagged: list[bool] = []
     for index, d in enumerate(decisions, start=1):
-        _count_band(client, INPUT_SCREEN, bound, d)
+        _count_band(client, MEMORY_SCREEN, bound, d)
         flagged.append(d.band is Band.ACT)
         if d.band is not Band.ACT:
             continue
@@ -218,7 +215,7 @@ async def screen_memories(
         # 본문은 싣지 않는다 — 신호와 기억의 식별자만
         log.warning(
             "untrusted input flagged as containing instructions",
-            **_context(client, INPUT_SCREEN, bound, task_id),
+            **_context(client, MEMORY_SCREEN, bound, task_id),
             **{
                 LogField.BAND: d.band,
                 LogField.PROBABILITY: d.probability,
@@ -245,14 +242,8 @@ async def judge_tool_call(
     state 는 태스크 입력과 호출 (이름 · 인자) 뿐이다 — 렌더된 프롬프트 · 대화를 보내지 않는다
     (02 Decision Hooks 5). 구간을 어떻게 읽을지 (차단 · 실행) 는 호출자가 게이트 선언으로 정한다.
     """
-    task_text = _dumps(task_input)
-    args_text = _dumps(arguments)
     bound = gate.bound
-
-    def state(share: int) -> str:
-        call = {"name": tool, "arguments": args_text[:share]}
-        return _dumps({"task": task_text[:share], "tool_call": call})
-
+    state = tool_gate_state(task_input, tool, arguments)
     started = time.monotonic()
     try:
         [decision] = await client.decide(
@@ -328,6 +319,24 @@ async def decide_node(
     return decision
 
 
+def tool_gate_state(
+    task_input: Mapping[str, Any], tool: str, arguments: Mapping[str, Any]
+) -> Callable[[int], str]:
+    """The tool gate's state builder — ``build(share)`` cuts each text to ``share`` characters.
+
+    도구 게이트와 보정 (``decision calibrate``) 이 같은 함수로 짓는다 — ``tool_call`` 은 문자열이
+    아니라 ``{"name", "arguments"}`` 객체다 (``slot_texts`` 의 규칙과 다르다).
+    """
+    task_text = _dumps(task_input)
+    args_text = _dumps(arguments)
+
+    def build(share: int) -> str:
+        call = {"name": tool, "arguments": args_text[:share]}
+        return _dumps({"task": task_text[:share], "tool_call": call})
+
+    return build
+
+
 def slot_texts(values: Mapping[str, Any], slots: Sequence[str]) -> dict[str, str]:
     """The question's state slots as text, in declared order — strings as is, the rest as JSON.
 
@@ -346,12 +355,31 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else _dumps(value)
 
 
-def _per_memory(bound: BoundQuestion, count: int) -> list[Question]:
-    """같은 질문을 기억마다 복제한다 — 묶음 한 요청 안에서 기억 순번으로 가른다."""
+def per_memory(question: Question, count: int) -> list[Question]:
+    """The question copied once per memory — a bundle tells memories apart by their number.
+
+    같은 질문을 기억마다 복제한다 — 묶음 한 요청 안에서 기억 순번으로 가른다. 회상 필터 · 회상
+    기억 판별과 묶음 보정 (``decision calibrate``) 이 같은 함수를 쓴다.
+    """
     return [
-        bound.question.model_copy(update={"ask": f"{bound.question.ask} (memory {i})"})
+        question.model_copy(update={"ask": f"{question.ask} (memory {i})"})
         for i in range(1, count + 1)
     ]
+
+
+def recall_task_text(task_input: Mapping[str, Any]) -> str:
+    """The recall filter's task text — the task input as JSON, not the rendered prompt."""
+    return _dumps(task_input)
+
+
+def recall_state(task_text: str, memories: Sequence[str]) -> Callable[[int], str]:
+    """The recall filter's bundled state builder — ``build(share)`` cuts each text to ``share``."""
+    return lambda share: _dumps({"task": task_text[:share], "memory": _numbered(memories, share)})
+
+
+def memory_screen_state(memories: Sequence[str]) -> Callable[[int], str]:
+    """The recalled-memory screen's bundled state builder (``{"text": {"1": …}}``)."""
+    return lambda share: _dumps({"text": _numbered(memories, share)})
 
 
 def _numbered(memories: Sequence[str], share: int) -> dict[str, str]:
