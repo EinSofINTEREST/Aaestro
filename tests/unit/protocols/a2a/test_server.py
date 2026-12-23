@@ -23,8 +23,16 @@ import yaml
 from structlog.testing import capture_logs
 
 from aaestro.agentd.executor import Executor
-from aaestro.core.agent import TaskConfig, TaskKey, TaskRequest, TaskResult, TraceContext
+from aaestro.core.agent import (
+    DIRECT_RUN_PREFIX,
+    TaskConfig,
+    TaskKey,
+    TaskRequest,
+    TaskResult,
+    TraceContext,
+)
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import new_ulid
 from aaestro.core.skill import SkillContext
 from aaestro.orchestrator.run import RESUMED_SUFFIX
 from aaestro.protocols.a2a.allowlist import Allowlist, Edge, issue_token
@@ -146,12 +154,10 @@ def framework_ids() -> list[str]:
     return [
         str(uuid.uuid4()),  # orchestrator/builder.py: 노드 태스크 id
         delegation_id(ctx, CALLEE, "무엇부터?"),  # protocols/a2a/tool.py: 위임 id (uuid5)
-        f"run-{uuid.uuid4().hex[:12]}",  # orchestrator/submit.py · runs.py
-        f"run-{uuid.uuid4()}",  # orchestrator/run.py
-        f"svc-{uuid.uuid4().hex[:12]}",  # orchestrator/submit.py: service run
-        f"run-{uuid.uuid4().hex[:12]}{RESUMED_SUFFIX}",  # orchestrator/submit.py: 재개
+        new_ulid(),  # orchestrator/submit.py · runs.py · run.py: mission · service · fork run
+        f"{new_ulid()}{RESUMED_SUFFIX}",  # orchestrator/submit.py: 재개
         "run-unknown",  # orchestrator/builder.py: 예약 채널이 빈 state
-        f"direct-{uuid.uuid4().hex[:12]}",  # 02 Direct Requests 가 정한 접두사
+        f"{DIRECT_RUN_PREFIX}{new_ulid()}",  # runtime/direct.py: direct run
         "unknown",  # read_task 가 trace 없는 본문에 주는 trace id
     ]
 

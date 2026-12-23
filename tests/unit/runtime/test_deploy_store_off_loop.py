@@ -578,10 +578,9 @@ async def test_a_colliding_deploy_does_not_untrack_the_start_it_collided_with(
     """같은 id 의 두 번째 배포가 거절돼도 첫 배포의 기동은 추적표에 남는다 — 해체가 그것을 끊는다.
 
     덮어쓰면 두 번째 배포가 끝나며 항목을 지워, 해체가 기동을 모른 채 늦은 READY 가 남는다."""
-    import uuid
-
-    fixed = uuid.UUID("00000000-0000-4000-8000-000000000001")
-    monkeypatch.setattr("aaestro.runtime.deployments.uuid.uuid4", lambda: fixed)
+    monkeypatch.setattr(
+        "aaestro.runtime.deployments.new_ulid", lambda: "00000000000000000000000001"
+    )
     store = HeldReadyStore()
     manager = manager_on(workspace, docker, store)
     first = asyncio.create_task(manager.deploy("two"))

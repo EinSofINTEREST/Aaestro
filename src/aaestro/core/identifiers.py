@@ -7,15 +7,20 @@
 
 from __future__ import annotations
 
+import math
+import secrets
+import time
 import unicodedata
+from collections.abc import Callable
 from enum import StrEnum
 from typing import Final
 
 MAX_IDENTIFIER_CHARS: Final = 128
-"""식별자 길이의 기본 상한 — 프레임워크가 만드는 값은 UUID(36자)나 ``run-<uuid>`` 수준이다.
+"""식별자 길이의 기본 상한 — 프레임워크가 만드는 값은 UUID(36자)나
+ULID(26자, ``direct-`` 접두 포함 33자) 수준이다.
 
-식별자는 로그 · 메트릭 · 메모리 출처 · 멱등 캐시 키로 그대로 흘러가므로 상한이 없으면 호출자가 그
-크기를 정한다."""
+식별자는 로그 · 메트릭 · 메모리 출처 · 멱등 캐시 키로 그대로 흘러가므로 상한이 없으면
+호출자가 그 크기를 정한다."""
 
 
 class IdentifierProblem(StrEnum):
@@ -80,7 +85,44 @@ def target_is_valid(target: str) -> bool:
     )
 
 
+_ULID_ALPHABET: Final = "0123456789abcdefghjkmnpqrstvwxyz"
+ULID_CHARS: Final = 26
+_ULID_TIME_LIMIT: Final = 1 << 48
+
+
+def new_ulid(*, clock: Callable[[], float] | None = None) -> str:
+    """Issue a lowercase ULID: 48-bit millisecond time + 80 random bits, Crockford base32.
+
+    소문자 ULID 를 발급한다 — 배포 id · run id 가 시간순으로 정렬된다. 같은 밀리초 안의 단조
+    증가는 보장하지 않는다.
+
+    Raises:
+        ValueError: The clock value is outside the 48-bit millisecond range.
+    """
+    millis = math.floor((clock or time.time)() * 1000)
+    if not 0 <= millis < _ULID_TIME_LIMIT:
+        raise ValueError("ulid time out of range")
+    number = (millis << 80) | secrets.randbits(80)
+    return "".join(_ULID_ALPHABET[(number >> shift) & 31] for shift in range(125, -1, -5))
+
+
+def is_ulid(value: object) -> bool:
+    """Whether ``value`` is a lowercase 26-char ULID as ``new_ulid`` issues it.
+
+    ``new_ulid`` 가 발급하는 형식인가 (첫 글자 0~7 — 128비트에 들어가는 값).
+    """
+    return (
+        isinstance(value, str)
+        and len(value) == ULID_CHARS
+        and value[0] in "01234567"
+        and all(c in _ULID_ALPHABET for c in value)
+    )
+
+
 __all__ = [
+    "ULID_CHARS",
+    "is_ulid",
+    "new_ulid",
     "MAX_IDENTIFIER_CHARS",
     "MAX_TARGET_CHARS",
     "IdentifierProblem",

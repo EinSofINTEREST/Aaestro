@@ -13,12 +13,12 @@ import asyncio
 import contextlib
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from uuid import uuid4
 
 import structlog
 from langgraph.checkpoint.base import copy_checkpoint
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
+from aaestro.core.identifiers import new_ulid
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.builder import (
     APPROVAL_PENDING_KEY,
@@ -237,7 +237,7 @@ class RunSubmitter:
 
         handle = self.manager.acquire(
             topology,
-            run_id=run_id or f"run-{uuid4().hex[:12]}",
+            run_id=run_id or new_ulid(),
             announced=announced,
             lease_until=lease_until,
         )
@@ -776,7 +776,7 @@ class RunSubmitter:
 
         handle = self.manager.acquire(
             topology,
-            run_id=run_id or f"svc-{uuid4().hex[:12]}",
+            run_id=run_id or new_ulid(),
             resuming=resuming,
             lease_until=lease_until,
             # 태스크가 돌기 전, 첫 기록부터 세워야 한다 — checkpoint thread_id 와

@@ -16,6 +16,7 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.access.model import MAX_TARGET_CHARS
 from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.identifiers import is_ulid
 from aaestro.orchestrator.checkpoint import (
     CheckpointerKind,
     durable_checkpointer,
@@ -158,6 +159,26 @@ async def thread_dump(saver: MemorySaver, run_id: str) -> list[tuple[Any, ...]]:
         (found.config, found.checkpoint, found.metadata, found.pending_writes)
         async for found in saver.alist({"configurable": {"thread_id": run_id}})
     ]
+
+
+async def test_a_submit_without_a_run_id_generates_a_ulid():
+    runs = service_of(three_node_mission(), scripted())
+
+    record = await runs.submit("dep-1", {"query": "q"})
+    await settle(runs)
+
+    assert is_ulid(record.run_id)
+
+
+async def test_a_fork_without_a_run_id_generates_a_ulid():
+    runs = service_of(three_node_mission(), scripted())
+    await finished_source(runs)
+    checkpoint = await checkpoint_before(runs, "researcher")
+
+    forked = await runs.fork("src", checkpoint, {})
+    await settle(runs)
+
+    assert is_ulid(forked.run_id)
 
 
 # --- 완료 조건 a · b · c ----------------------------------------------------------
@@ -543,7 +564,7 @@ async def test_the_fork_route_generates_a_run_id(served_runs):
     response = await api.post("/v1/runs/src/fork", json={"checkpoint": checkpoint})
     await settle(runs)
 
-    assert response.status_code == 202 and response.json()["run_id"].startswith("run-")
+    assert response.status_code == 202 and is_ulid(response.json()["run_id"])
 
 
 @pytest.mark.parametrize(

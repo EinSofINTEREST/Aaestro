@@ -23,6 +23,7 @@ from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.core.agent import HealthState, HealthStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import is_ulid
 from aaestro.core.manifest import ModelOverride
 from aaestro.materials import InMemoryMaterialStore, Materials
 from aaestro.orchestrator.__main__ import server_options
@@ -222,6 +223,7 @@ async def test_deploy_launches_every_agent_and_becomes_ready(manager, docker):
     record = await manager.deploy("two")
 
     assert record.status == DeploymentStatus.READY
+    assert is_ulid(record.deployment_id)
     assert sorted(a.name for a in record.agents) == ["alpha", "beta"]
     assert len(docker.created) == 2
     assert all(a.container_id and a.token for a in record.agents)
@@ -3346,15 +3348,12 @@ async def test_provision_out_of_ports_releases_only_what_it_allocated(
 
     #686 의 이웃 결함. 할당은 배포 (`_start`) 가 루프에서 한다 (#996).
     """
-    import uuid
-
     wired_workspace(workspace)
     manager = wired_manager(workspace, docker)
     ports = manager.launcher.ports
     assert ports is not None
-    fixed = uuid.UUID(int=0xABC)
-    monkeypatch.setattr(uuid, "uuid4", lambda: fixed)
-    deployment_id = f"dep-{fixed.hex[:12]}"
+    deployment_id = "00000000000000000000000abc"
+    monkeypatch.setattr("aaestro.runtime.deployments.new_ulid", lambda: deployment_id)
     owned = ports.allocate(deployment_id, "alpha")  # 정리 중인 기동 · 넘겨받은 컨테이너가 쥔 자리
     low, high = ports.port_range
     for i in range(high - low):  # beta 몫이 남지 않게 채운다
@@ -3733,10 +3732,9 @@ def test_create_across_two_sqlite_stores_lets_only_one_win(tmp_path):
 
 async def test_deploy_refuses_a_colliding_deployment_id(manager, monkeypatch):
     """발급한 id 가 이미 기록돼 있으면 덮지 않고 retryable 로 거절한다 — 다시 보내면 새 id 다."""
-    import uuid
-
-    fixed = uuid.UUID("00000000-0000-4000-8000-000000000001")
-    monkeypatch.setattr("aaestro.runtime.deployments.uuid.uuid4", lambda: fixed)
+    monkeypatch.setattr(
+        "aaestro.runtime.deployments.new_ulid", lambda: "00000000000000000000000001"
+    )
     first = await manager.deploy("two")
 
     with pytest.raises(AaestroError) as caught:
@@ -3752,15 +3750,12 @@ async def test_deploy_fails_with_rt_010_when_its_container_name_is_taken(
     manager, monkeypatch, docker
 ):
     """이름 표에 다른 키로 적힌 이름은 상태 충돌이다 — 409, 컨테이너 없음 (#916)."""
-    import uuid
-
     from aaestro.http_errors import status_for
 
     monkeypatch.setattr(
-        "aaestro.runtime.deployments.uuid.uuid4",
-        lambda: uuid.UUID("00000000-0000-4000-8000-000000000001"),
+        "aaestro.runtime.deployments.new_ulid", lambda: "00000000000000000000000001"
     )
-    taken = hashed_name(NameKind.AGENT, "dep-000000000000", "alpha", "0")
+    taken = hashed_name(NameKind.AGENT, "00000000000000000000000001", "alpha", "0")
     manager.store.ensure_name(NameRow(taken, "dep-other", "alpha", NameKind.AGENT, "0"))
 
     with pytest.raises(AaestroError) as caught:

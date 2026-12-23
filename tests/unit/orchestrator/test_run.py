@@ -12,6 +12,7 @@ import pytest
 
 from aaestro.core.agent import TaskRequest, TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import is_ulid
 from aaestro.core.topology import GraphMode, NodeSpec
 from aaestro.orchestrator.builder import build_graph
 from aaestro.orchestrator.run import (
@@ -68,7 +69,7 @@ def test_acquire_assigns_run_id_and_tracks_run():
 
     handle = manager.acquire(make_mission())
 
-    assert handle.run_id.startswith("run-")
+    assert is_ulid(handle.run_id)
     assert handle.status is RunStatus.RUNNING
     assert manager.get(handle.run_id) is handle
 
