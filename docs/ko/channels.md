@@ -15,7 +15,7 @@
 - 도구를 호스팅하지 않고 에이전트 · 프로토콜 세션 (A2A, MCP) 을 갖지 않는다.
 - 플랫폼 자격 (Slack 토큰, Telegram 봇 토큰) 은 이 프로세스만 쥔다. 에이전트 · control plane ·
   선언 파일에는 값이 없다 — 선언은 환경 변수 키 이름만 적고, 프로세스가 그것을 읽는다.
-- control plane 에는 **채널 범위 토큰** 으로 딱 세 라우트만 닿는다 (5절). 에이전트 컨테이너와는
+- control plane 에는 **채널 범위 토큰** 으로 정해진 몇 라우트만 닿는다 (5절). 에이전트 컨테이너와는
   직접 통신하지 않고, 직접 호출도 control plane 의 direct invoke 라우트를 거친다.
 - 메시지 본문은 신뢰하지 않는 입력이다 (8절).
 
@@ -239,6 +239,19 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 - `POST /v1/runs`
 - `POST /v1/agents/{name}/invoke`
 
+그리고 **채널이 직접 제출한 run** (run 기록의 `submitted_by=channel`) 에 한해:
+
+- `GET /v1/runs/{run_id}`
+- `GET /v1/runs/{run_id}/gate`
+- `POST /v1/runs/{run_id}/decisions`
+- `POST /v1/runs/{run_id}/steer`
+
+운영자가 제출한 run · 모르는 run · 기록이 없는 `direct-` run 에 이 넷을 부르면 채널 토큰이 다른 운영자
+라우트에서 받는 것과 같은 `401` 이다 — run 이 있는지 드러나지 않으므로 채널 토큰이 유출돼도 운영자의
+run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resume · fork · checkpoints 는 여전히 채널
+토큰에 닫혀 있다. control plane 은 이 라우트를 지금 받지만 게이트웨이가 쓰는 것은 후속이다 (#1081 ·
+#1083 · #1084).
+
 이 범위로도 할 수 있는 것: **어느** 배포에든 run 을 제출하고, run id 를 고르고, **어느** 에이전트든
 직접 호출하고, 컨테이너 id · 이미지 · 포트가 든 배포 목록을 본다. 게이트웨이 프로세스의 자격으로
 다룬다.
@@ -248,7 +261,16 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 - `orchestrator.control_token` · `orchestrator.access_enforcer_token` 과 **달라야** 한다. 같으면 설정
   로드가 실패한다.
 - 게이트웨이가 낸 run · direct 호출은 control plane 로그에 `submitted_by=channel` 로 남는다 (운영자
-  토큰은 `operator`).
+  토큰은 `operator`). run 기록은 제출 주체 (`submitted_by`: `operator` | `channel`) 를 처음 기록 때
+  남기고 재개가 덮지 않는다. fork run 은 운영자 것 (fork 는 운영자 전용) 이고, 필드가 없던 옛 기록도
+  운영자 것이다.
+- 결정 · steer 감사 로그 줄에는 `submitted_by` (run 의 제출 주체) 와 `requested_by` (`channel` |
+  `operator`, 요청한 토큰) 가 실린다. 값 (`reason` · steer 본문) 은 싣지 않는다. 결정의
+  `requested_by` 는 만료 (`approval_timeout_s`) 로 닫힌 게이트면 `system`, 대기 중 run 의 drain 이 닫은
+  게이트면 `operator` 다. steer 는 접수 때 INFO `run steer queued` 줄도 남기고 거절 줄과 같은 필드를 싣는다.
+- 채널 토큰이 운영자의 run · 모르는 run 에 네 라우트를 불러 `401` 로 거절되면 control plane 이 WARN
+  `channel run access refused` (`requested_by=channel`, `reason`) 를 남긴다. 경로의 run id 는 확인되지 않은
+  호출자 문자열이라 싣지 않는다.
 - control token 이 없는 control plane 에 채널 토큰을 두면 경고를 남긴다: 모든 호출자가 모든 라우트에
   닿으므로 범위가 의미 없다.
 

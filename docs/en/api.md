@@ -97,6 +97,12 @@ above whatever the path or method: a route that exists, one that does not, a wro
 trailing slash all answer alike, so the route table cannot be enumerated. The refusal text is
 the same for every audience. Each route then narrows further to its own caller.
 
+The channel token ([channels.md](channels.md#the-channel-token)) reaches run submission, the
+deployment list and direct invoke, and — only for a run the channel submitted (the run record's
+`submitted_by`) — run lookup, gate lookup, gate decisions and steer. For any other run (an operator's,
+an unknown one, a `direct-` run with no record) those four answer the same `401` as any other route
+the token does not reach, so the run's existence is not revealed.
+
 ### Login sessions (web UI)
 
 When `orchestrator.login_users_file` is set (#1101), the control plane also accepts an `operator`
