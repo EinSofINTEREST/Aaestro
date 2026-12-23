@@ -937,7 +937,7 @@ observability:
 3. **Runtime Backend**
    - v0.1: 단일 호스트 Docker
    - v0.1 은 **SQLite 저장소를 함께 쓰는 단일 호스트** 구성이다 — control plane 의 저장소 다섯 (run · 배포 · 권한 · 빌드 · 재료)
-     은 SQLite 이고, `RunService.results` · 권한 레지스트리의 최근 거부 기록 · `TokenIssuer` · `A2APortAllocator` 는
+     은 SQLite 이고, `RunService.results` (최근 256건의 메모리 결과 — 끝난 mission 의 최종 state · 실패 코드는 run 기록과 영속 checkpointer 로도 조회된다, #1079) · 권한 레지스트리의 최근 거부 기록 · `TokenIssuer` · `A2APortAllocator` 는
      프로세스 메모리다. 그래서 control plane 을 여러 호스트로 나누는 구성은 지원하지 않는다 (run 임대 · 원자적 생성은
      저장소를 함께 쓰는 프로세스 사이의 안전이다). 여러 호스트로 나눌 계기가 생기면 저장소 Protocol 뒤의 Postgres 구현을
      만들고, 임대 · 판정 캐시처럼 공유 상태가 필요한 자리에는 Memcached · Redis 도 고려한다 (#327)
