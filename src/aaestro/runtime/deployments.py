@@ -2871,6 +2871,7 @@ class DeploymentManager:
             network=self.launcher.engine.network,
             mounts=args["mounts"],
             image=args["image"],
+            base_image=self.launcher.base_image,
             extra_networks=args["networks"],
         )
         return spec.hardening_kwargs()
