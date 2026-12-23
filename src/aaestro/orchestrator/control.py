@@ -684,7 +684,7 @@ def create_app(
         # 여기서는 청중을 가리고 그 청중이 닿는 경로인지만 본다. 라우트별 검사가 다시 좁힌다
         app.add_middleware(
             AdmitBeforeRouting,
-            admit=_or_session(before_routing, logins),
+            admit=_or_session(before_routing, logins, sets_principal=False),
             open_routes=_open_routes(logins),
             open_prefixes=OPEN_PREFIXES,
             render_error=_error_response,
@@ -827,14 +827,17 @@ def _with_session(session: str, ttl_s: int) -> Response:
     return response
 
 
-def _or_session(check: Admission, logins: Logins | None) -> Admission:
+def _or_session(
+    check: Admission, logins: Logins | None, *, sets_principal: bool = True
+) -> Admission:
     """``check`` 를 지나거나, Bearer 없이 유효한 operator 세션 쿠키를 낸 요청을 운영자로 받는다.
 
     operator 세션은 control plane 토큰과 같은 권한이다 (#1101). user 세션 (#1104) 은 ``check`` 와
     무관하게 거절한다 — 토큰 없는 구성에서는 ``check`` 가 누구나 통과시키므로 넘기면 운영자 라우트에
     닿는다. 응답은 자격 없는 요청과 같은 401 이다. Bearer 를 냈으면 쿠키를 보지 않는다 — 틀린 토큰을
     쿠키가 덮지 않게. 받아들인 요청에는 주체 ``request.state.principal`` 을 남긴다 (#1107) —
-    지금은 운영자 하나뿐이라 ``logins`` 가 없어도 감싼다.
+    지금은 운영자 하나뿐이라 ``logins`` 가 없어도 감싼다. 라우팅 전 검사 (``sets_principal=False``)
+    는 enforcer · 에이전트 신원도 통과시키므로 주체를 남기지 않는다 — 라우트별 검사가 남긴다.
     """
 
     async def admit(request: Request) -> None:
@@ -844,7 +847,8 @@ def _or_session(check: Admission, logins: Logins | None) -> Admission:
         if held is not None and held[1] is Role.OPERATOR:
             _reject_cross_site(request)
             request.state.submitted_by = "operator"
-            request.state.principal = OPERATOR
+            if sets_principal:
+                request.state.principal = OPERATOR
             return
         if held is not None:
             raise _invalid_control_token()
@@ -852,7 +856,8 @@ def _or_session(check: Admission, logins: Logins | None) -> Admission:
         if inspect.isawaitable(outcome):
             await outcome
         # 통과한 자격 (운영자 · 채널 토큰, 토큰 없는 구성) 은 모두 운영자 주체다 — user 세션은 #1108
-        request.state.principal = OPERATOR
+        if sets_principal:
+            request.state.principal = OPERATOR
 
     return admit
 
