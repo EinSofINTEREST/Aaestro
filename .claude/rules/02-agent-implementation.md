@@ -155,7 +155,7 @@ class TaskSignals(BaseModel):         # frozen, 모르는 키 거절 — core/ag
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: researcher              # 소문자 + 하이픈, 그래프에서 참조하는 id
+  name: researcher              # 선언 키 — 소문자 + 하이픈, 그래프에서 참조하는 id. 새 선언은 서버가 ULID 를 발급한다 (Registering Agents)
   version: 0.1.0                # semver — 계약 변경 시 반드시 bump
   group: research               # 소속 그룹 (선택, 최대 1개) — 미선언 시 global 만
   description: 웹 리서치 전담 에이전트
@@ -888,6 +888,21 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
    기본 — 에이전트가 세션 상태를 메모리에 쥐지 않는다
 
 ## Registering Agents
+
+### Declaration Keys (#1133)
+
+에이전트 선언의 식별자 (키) 는 서버가 발급하는 ULID (소문자 Crockford base32 26자, `core/identifiers.py`
+`new_ulid`) 다. 키는 선언 계보마다 하나이고 버전은 `metadata.version` 이다. 키는 `metadata.name` 자리에 그대로
+놓인다 (이름 정규식을 만족한다) — 볼륨 · 이미지 태그 · secret 경로 · 기억 · 권한 · 메트릭 라벨이 쓰는 값이 그 키다.
+자원은 키로만 가리킨다 (그래프의 `agents/<키>@<버전>`, 채널 binding, API 경로, CLI 인자). 표시 이름
+`metadata.display_name` (#1132) 은 겹쳐도 되는 표시용 값이다.
+
+- 만들기: `POST /v1/agents` · `POST /v1/graphs` — 본문은 `PUT` 과 같은 선언이되 `metadata.name` 이 없어야 한다
+  (있으면 `VAL_002`, 값은 싣지 않는다). 서버가 키를 발급해 같은 검증 · 저장 경로로 쓰고 `201` + `{"name", "path"}`.
+  파일은 없을 때만 만든다 — 이미 있으면 덮어쓰지 않고 `STOR_003` (retryable — 다시 부르면 새 키).
+- 갱신: `PUT /v1/{agents,graphs}/{키}` 와 `PUT /v1/declarations` 는 갱신 전용이다 — 카탈로그에 없는 키는 `NF_001` (404) 이고
+  아무것도 쓰지 않는다. 새 선언은 만들기 라우트를 에이전트 → 그래프 순으로 부른다 (원자적 일괄 생성은 없다).
+- 경과: 저장소에 이미 있는 이름 선언 (`agents/` · `graphs/`) 은 그대로 로드 · 갱신 · 배포된다 (ULID 모양이 아닌 키의 거절은 후속 #1137).
 
 ### Agent Registry
 

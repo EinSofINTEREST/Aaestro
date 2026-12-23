@@ -7,6 +7,10 @@ modules, never by editing framework code. Normative rules:
 [04-module-system.md](../../.claude/rules/04-module-system.md) and
 [09-memory-context.md](../../.claude/rules/09-memory-context.md).
 
+**Declaration keys.** An agent or graph is referenced by its server-issued key (a ULID, #1133):
+`agents/<key>@<version>`. New declarations come from `POST /v1/agents` / `POST /v1/graphs`
+(see [api.md](api.md) Authoring); `metadata.display_name` is only a label.
+
 **Unknown keys are rejected.** Every declaration (agent manifest, group, graph, skillset,
 promptset, memoryset) is validated strictly: a key the schema does not know fails the load,
 deploy validation (`aaestro validate`, `POST /v1/validate`, deployment) or `PUT`, and the error

@@ -20,7 +20,7 @@ Aaestro 에서 하나의 "솔루션"(특정 목표를 위한 기능 전체 오�
 
 ```
 Solution (= Graph, goal 단위, mode: mission | service)
-├── agents      ── agents/{name}@{ver}      (노드 배치 — 전부 동등한 peer)
+├── agents      ── agents/{key}@{ver}       (노드 배치 — 전부 동등한 peer. key = 서버가 발급한 선언 키 (ULID), #1133)
 ├── connections ── A2A allowlist            (에이전트 간 유기적 연결 선언)
 ├── skillsets   ── skillsets/{name}@{ver}   (에이전트 능력)
 ├── promptsets  ── promptsets/{name}@{ver}  (에이전트 페르소나/지시)
@@ -1019,6 +1019,10 @@ connections:
 - 그래프 버전도 semver — 토폴로지 변경 시 bump
 
 ## Module Registry
+
+> **선언 키 (#1133)**: `agents/{name}@{ver}` · `graphs/{name}@{ver}` 의 `name` 자리는 에이전트 · 그래프의 선언 키다 —
+> 새 선언은 서버가 발급한 ULID 를 받고 (`POST /v1/agents` · `POST /v1/graphs`, 02 Declaration Keys), 그래프는 에이전트를 키로만 참조한다.
+> 이름으로 저장된 기존 선언은 그대로 해석된다 (ULID 모양이 아닌 키의 거절은 후속 #1137).
 
 ### v0.1: Filesystem Registry
 
