@@ -11,6 +11,7 @@ import json
 import os
 import re
 import stat
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any, Literal
 
@@ -31,8 +32,10 @@ CALIBRATION_DIR = "calibration"
 MAX_QUESTIONS = 50
 MAX_CALIBRATION_BYTES = 1024 * 1024
 MAX_CALIBRATION_ROWS = 10_000
-MAX_CALIBRATION_FILES = MAX_QUESTIONS + 1
-"""질문마다 세트 하나이고 `calibrate` 가 쓰는 report.json 하나가 더 있다."""
+MAX_CALIBRATION_FILES = 2 * MAX_QUESTIONS + 1
+"""질문마다 단건 · 묶음 세트가 하나씩이고 `calibrate` 가 쓰는 report.json 하나가 더 있다."""
+BUNDLED_SUFFIX = ".bundled.jsonl"
+"""묶음 모양 (질문을 항목마다 복제해 한 요청에 묻는다) 의 라벨 세트 — ``<질문>.bundled.jsonl``."""
 
 _IDENT = re.compile(r"^[a-z][a-z0-9_]*$")
 
@@ -94,6 +97,19 @@ class QuestionDecl(BaseModel):
             if shape.slots is not None and set(self.state) != shape.slots:
                 raise ValueError("use_bands names a use that fills other state slots")
         return self
+
+    def usable_uses(self, *, bundled: bool) -> tuple[str, ...]:
+        """Uses that can ask this question in the given shape (kind and state slots match).
+
+        단건 (``bundled=False``) 이면 그래프 decision 노드 (``node``) 는 늘 든다.
+        """
+        return tuple(
+            use
+            for use, shape in USE_SHAPES.items()
+            if shape.bundled is bundled
+            and (shape.kind is None or shape.kind is self.kind)
+            and (shape.slots is None or shape.slots == set(self.state))
+        )
 
     def to_question(self, name: str, default_bands: Bands, use: str | None = None) -> Question:
         """Build the contract ``Question`` with the bands ``use`` reads.
@@ -201,9 +217,15 @@ def _label_ok(decl: QuestionDecl, label: Any) -> bool:
     return isinstance(label, str) and label in (decl.levels or decl.options)
 
 
-def _check_calibration_file(ref: str, path: Path, question: str, decl: QuestionDecl) -> None:
+def _check_calibration_file(
+    ref: str,
+    path: Path,
+    question: str,
+    decl: QuestionDecl,
+    scan: Callable[[str, Path, str, QuestionDecl], None],
+) -> None:
     try:
-        _scan_rows(ref, path, question, decl)
+        scan(ref, path, question, decl)
     except OSError:
         raise_detached(_bad_calibration(ref, question, "unreadable file"))
     except UnicodeDecodeError:
@@ -236,6 +258,48 @@ def _scan_rows(ref: str, path: Path, question: str, decl: QuestionDecl) -> None:
                 raise _bad_calibration(
                     ref, question, f"row {number} label is outside the declaration"
                 )
+
+
+def _strings(value: Any) -> bool:
+    return isinstance(value, list) and bool(value) and all(isinstance(v, str) for v in value)
+
+
+def _bundle_ok(slots: set[str], state: Any, labels: Any) -> bool:
+    """회상 필터 ``{task: 객체, memory: [문자열]}`` · 회상 기억 판별 ``{text: [문자열]}`` + 라벨."""
+    if not (isinstance(state, dict) and set(state) == slots):
+        return False
+    listed = state["memory"] if "memory" in slots else state["text"]
+    if "task" in slots and not isinstance(state["task"], dict):
+        return False
+    return (
+        _strings(listed)
+        and isinstance(labels, list)
+        and len(labels) == len(listed)
+        and all(isinstance(label, bool) for label in labels)
+    )
+
+
+def _scan_bundles(ref: str, path: Path, question: str, decl: QuestionDecl) -> None:
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_CALIBRATION_BYTES:
+        raise _bad_calibration(ref, question, "not a regular file within the size limit")
+    slots = set(decl.state)
+    with path.open(encoding="utf-8") as handle:
+        for number, line in enumerate(handle, start=1):
+            if number > MAX_CALIBRATION_ROWS:
+                raise _bad_calibration(ref, question, "too many rows")
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except (ValueError, RecursionError):
+                raise_detached(_bad_calibration(ref, question, f"row {number} is not JSON"))
+            if not (
+                isinstance(row, dict)
+                and set(row) == {"state", "labels"}
+                and _bundle_ok(slots, row["state"], row["labels"])
+            ):
+                raise _bad_calibration(ref, question, f"bundled row {number} has the wrong shape")
 
 
 def _bounded_listing(ref: str, directory: Path) -> list[Path]:
@@ -279,8 +343,13 @@ class DecisionsetLoader:
             for entry in _bounded_listing(ref, directory):
                 if entry.suffix != ".jsonl":
                     continue  # report.json 등 다른 산출물은 이 검증의 대상이 아니다
-                decl = spec.questions.get(entry.stem)
+                bundled = entry.name.endswith(BUNDLED_SUFFIX)
+                name = entry.name[: -len(BUNDLED_SUFFIX)] if bundled else entry.stem
+                decl = spec.questions.get(name)
                 if decl is None:
-                    raise _bad_calibration(ref, entry.stem, "set for an undeclared question")
-                _check_calibration_file(ref, entry, entry.stem, decl)
+                    raise _bad_calibration(ref, name, "set for an undeclared question")
+                if bundled and not decl.usable_uses(bundled=True):
+                    raise _bad_calibration(ref, name, "bundled set for a question no use bundles")
+                scan = _scan_bundles if bundled else _scan_rows
+                _check_calibration_file(ref, entry, name, decl, scan)
         return LoadedDecisionset(ref=ref, manifest=manifest, questions=questions)

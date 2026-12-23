@@ -80,6 +80,7 @@ from aaestro.decision.uses import (
     filter_relevant,
     judge_tool_call,
     looks_like_instructions,
+    recall_task_text,
     screen_memories,
 )
 from aaestro.modules.boundary import DELIVERY_NOTICE, PEER_DELIVERY_NOTICE, TASK_CONTEXT
@@ -993,7 +994,7 @@ class Executor:
                         client,
                         relevance,
                         # 회상 질의와 같은 글 — 렌더된 프롬프트가 아니라 태스크 입력이다
-                        task_text=json.dumps(task.input, ensure_ascii=False),
+                        task_text=recall_task_text(task.input),
                         memories=[hit.entry.content for hit in hits],
                         task_id=task.task_id,
                         keep_uncertain=uses.keep_uncertain,

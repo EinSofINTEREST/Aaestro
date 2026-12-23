@@ -107,16 +107,11 @@ async def filter_relevant(
     if not memories:
         return []
     asked = list(memories[: client.provider.max_questions])
-    questions = _per_memory(bound, len(asked))
-
-    def state(share: int) -> str:
-        return _dumps({"task": task_text[:share], "memory": _numbered(asked, share)})
-
     started = time.monotonic()
     try:
         decisions = await client.decide(
-            _fit(state, client.provider.max_state_chars),
-            questions,
+            _fit(recall_state(task_text, asked), client.provider.max_state_chars),
+            per_memory(bound.question, len(asked)),
             task_id=task_id,
             use=RECALL_FILTER,
         )
@@ -203,11 +198,8 @@ async def screen_memories(
     started = time.monotonic()
     try:
         decisions = await client.decide(
-            _fit(
-                lambda share: _dumps({"text": _numbered(asked, share)}),
-                client.provider.max_state_chars,
-            ),
-            _per_memory(bound, len(asked)),
+            _fit(memory_screen_state(asked), client.provider.max_state_chars),
+            per_memory(bound.question, len(asked)),
             task_id=task_id,
             use=MEMORY_SCREEN,
         )
@@ -363,12 +355,31 @@ def _text(value: object) -> str:
     return value if isinstance(value, str) else _dumps(value)
 
 
-def _per_memory(bound: BoundQuestion, count: int) -> list[Question]:
-    """같은 질문을 기억마다 복제한다 — 묶음 한 요청 안에서 기억 순번으로 가른다."""
+def per_memory(question: Question, count: int) -> list[Question]:
+    """The question copied once per memory — a bundle tells memories apart by their number.
+
+    같은 질문을 기억마다 복제한다 — 묶음 한 요청 안에서 기억 순번으로 가른다. 회상 필터 · 회상
+    기억 판별과 묶음 보정 (``decision calibrate``) 이 같은 함수를 쓴다.
+    """
     return [
-        bound.question.model_copy(update={"ask": f"{bound.question.ask} (memory {i})"})
+        question.model_copy(update={"ask": f"{question.ask} (memory {i})"})
         for i in range(1, count + 1)
     ]
+
+
+def recall_task_text(task_input: Mapping[str, Any]) -> str:
+    """The recall filter's task text — the task input as JSON, not the rendered prompt."""
+    return _dumps(task_input)
+
+
+def recall_state(task_text: str, memories: Sequence[str]) -> Callable[[int], str]:
+    """The recall filter's bundled state builder — ``build(share)`` cuts each text to ``share``."""
+    return lambda share: _dumps({"task": task_text[:share], "memory": _numbered(memories, share)})
+
+
+def memory_screen_state(memories: Sequence[str]) -> Callable[[int], str]:
+    """The recalled-memory screen's bundled state builder (``{"text": {"1": …}}``)."""
+    return lambda share: _dumps({"text": _numbered(memories, share)})
 
 
 def _numbered(memories: Sequence[str], share: int) -> dict[str, str]:

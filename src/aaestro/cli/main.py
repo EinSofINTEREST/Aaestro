@@ -65,7 +65,7 @@ from aaestro.runtime.secret_source import SecretSource, open_secret_source
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
 
-    from aaestro.decision.calibrate import LabelSet
+    from aaestro.decision.calibrate import QuestionSets
     from aaestro.decision.providers.registry import DecisionProvider
     from aaestro.modules.decisionset import LoadedDecisionset
 
@@ -1548,7 +1548,7 @@ def cmd_decision_calibrate(args: argparse.Namespace) -> int:
 
 async def _calibrate_and_close(
     loaded: LoadedDecisionset,
-    sets: dict[str, LabelSet],
+    sets: dict[str, QuestionSets],
     provider: DecisionProvider,
     args: argparse.Namespace,
 ) -> dict[str, Any]:

@@ -558,7 +558,7 @@ async def test_reload_rereads_use_bands(root):
     manifest = AgentManifest.model_validate(doc)
     executor = await agentd.build_executor(manifest)
     reload = agentd.build_reload(manifest, executor)
-    assert executor.binding.decision_uses.memory_screen.question.bands.act_at == 0.7
+    assert executor.binding.decision_uses.memory_screen.question.bands.act_at == 0.9
 
     path = root / "modules" / "decisionsets" / "research-triage" / "0.1.0" / "decisionset.yaml"
     document = yaml.safe_load(path.read_text(encoding="utf-8"))

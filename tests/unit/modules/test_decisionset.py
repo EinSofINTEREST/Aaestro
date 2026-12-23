@@ -161,7 +161,7 @@ def test_calibration_directory_entry_limit(repo: Path):
 
 
 def _full_pack(repo: Path) -> Path:
-    """질문 50개 · 라벨 세트 50개 · report.json 이 모두 있는 decisionset."""
+    """질문 50개 · 라벨 세트 50개 · report.json 과 그 밖의 파일 50개로 항목 상한 (101) 을 채운다."""
     edit(
         repo,
         lambda q: [
@@ -180,6 +180,8 @@ def _full_pack(repo: Path) -> Path:
             json.dumps({"state": state, "label": label}) + "\n"
         )
     (directory / "report.json").write_text("{}")
+    for i in range(50):  # 묶음 세트 자리 — 이름만 세므로 .jsonl 이 아닌 파일로 채운다
+        (directory / f"pad{i}.txt").write_text("")
     return directory
 
 
@@ -284,3 +286,54 @@ def test_bad_use_bands_rejected_without_values(repo: Path, question: str, use_ba
     assert exc.value.code == ErrorCode.MOD_003
     shown = exc.value.message + json.dumps(exc.value.details, default=str)
     assert "SECRET_USE" not in shown and "0.8123" not in shown
+
+
+# --- 묶음 라벨 세트 (#989) --------------------------------------------------------------
+
+
+def write_bundled(repo: Path, question: str, rows: list) -> None:
+    text = "".join(json.dumps(row) + "\n" for row in rows)
+    (pack_dir(repo) / "calibration" / f"{question}.bundled.jsonl").write_text(text)
+
+
+RECALL_ROW = {"state": {"task": {"q": "SECRET"}, "memory": ["a", "b"]}, "labels": [True, False]}
+SCREEN_ROW = {"state": {"text": ["SECRET"]}, "labels": [True]}
+
+
+def test_bundled_sets_load_for_the_bundled_uses(repo: Path):
+    write_bundled(repo, "memory_is_relevant", [RECALL_ROW])
+    write_bundled(repo, "contains_instructions", [SCREEN_ROW])
+
+    assert "memory_is_relevant" in load(repo).questions
+
+
+@pytest.mark.parametrize(
+    ("question", "row"),
+    [
+        ("memory_is_relevant", {**RECALL_ROW, "labels": [True]}),  # 길이 불일치
+        ("memory_is_relevant", {"state": {"task": "SECRET", "memory": ["a"]}, "labels": [True]}),
+        ("memory_is_relevant", {"state": {"task": {}, "memory": []}, "labels": []}),
+        ("contains_instructions", {"state": {"text": ["SECRET"]}, "labels": ["yes"]}),
+        ("contains_instructions", {"state": {"text": "SECRET"}, "labels": [True]}),
+        ("contains_instructions", {"state": {"text": ["SECRET"]}, "label": True}),
+        ("needs_research", {"state": {"plan": ["SECRET"]}, "labels": [True]}),  # 묶는 쓰임 없음
+    ],
+    ids=[
+        "length",
+        "task-not-object",
+        "empty",
+        "label-not-bool",
+        "text-not-list",
+        "single-key",
+        "no-bundled-use",
+    ],
+)
+def test_bad_bundled_set_rejected_without_values(repo: Path, question: str, row: dict):
+    write_bundled(repo, question, [row])
+
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "SECRET" not in exc.value.message + json.dumps(exc.value.details)
+    assert exc.value.details["question"] == question
