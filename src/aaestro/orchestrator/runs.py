@@ -60,6 +60,9 @@ DEFAULT_MAX_RESULTS = 256
 """프로세스 메모리에 쥐는 완주 결과 수 — 넘치면 오래된 것부터 버린다."""
 
 
+_ENDED = frozenset({str(RunStatus.COMPLETED), str(RunStatus.FAILED), str(RunStatus.STOPPED)})
+"""조회가 기록으로 결과를 채우는 끝난 mission 의 상태 (#1079)."""
+
 DECIDABLE_VERDICTS = frozenset({"approve", "reject", "edit"})
 """사람이 내리는 승인 게이트 결정 — ``timeout`` · ``drained`` 는 프레임워크가 낸다 (#362)."""
 
@@ -651,6 +654,39 @@ class RunService:
         record = await asyncio.to_thread(self._known, run_id)
         return await self.submitter.gate_values(self.catalog.graph(record.graph), run_id)
 
+    async def ended_result(self, record: RunRecord) -> dict[str, Any] | None:
+        """``state`` · ``error`` of a finished mission this process did not drive (#1079).
+
+        끝난 (completed · failed · stopped) mission 기록에만 답하고 그 밖은 None — 조회 응답에 키를
+        더하지 않는다. 메모리 결과와 같은 규칙이다: state 는 completed 일 때만 (checkpoint 가 휘발 ·
+        없음 · 그래프를 카탈로그에서 찾지 못함 · 시작 버전과 현재 버전이 다르면 None — #975 와 같은
+        판정), failed · stopped 는 ``{}``. error 는 기록에
+        남은 코드뿐이다 (message · details 는 남기지 않는다).
+        """
+        if record.mode != GraphMode.MISSION.value or record.status not in _ENDED:
+            return None
+        state: dict[str, Any] | None = {}
+        if record.status == str(RunStatus.COMPLETED):
+            try:
+                topology = self.catalog.graph(record.graph)
+                # 다른 버전의 선언으로 지은 채널은 없는 필드를 빼고 읽는다 — 잘린 state 대신 null
+                refuse_version_drift(record, topology)
+            except AaestroError:
+                # 그래프가 사라졌거나 버전이 바뀌었다 — state 를 읽을 수 없을 뿐 run 은 끝났다
+                state = None
+            else:
+                state = await self.submitter.ended_state(topology, record.run_id)
+        error = (
+            {
+                "code": record.error_code,
+                "category": record.error_category,
+                "retryable": record.error_retryable,
+            }
+            if record.status == str(RunStatus.FAILED) and record.error_code
+            else None
+        )
+        return {"state": state, "error": error}
+
     async def checkpoints(
         self, run_id: str, *, iteration: int | None = None
     ) -> list[tuple[StateSnapshot, int | None]]:
@@ -744,7 +780,7 @@ class RunService:
             # 그 기록이 이제 남의 것이라는 뜻이다
             if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
                 # 두 번째 취소가 와도 기록을 닫을 때까지 기다린다 — 올리는 것은 원래 예외다
-                await outlast_thread(self._fail, forked, attempt)
+                await outlast_thread(self._fail, forked, attempt, err)
                 if self._attempts.get(forked, 0) == attempt:  # 나중 시도의 결과는 그 시도의 것이다
                     self.results.pop(forked, None)  # 루프의 상태라 스레드 밖에서 지운다
             raise
@@ -1078,15 +1114,15 @@ class RunService:
         while len(self.results) > self.max_results:
             self.results.popitem(last=False)
 
-    def _fail(self, run_id: str, attempt: int) -> None:
+    def _fail(self, run_id: str, attempt: int, error: BaseException | None = None) -> None:
         """``attempt`` (드라이버가 뜰 때의 재개 횟수) 의 running 기록을 failed 로 닫는다."""
         with self._handover:
             # 그 사이 같은 프로세스의 재개가 다시 가져갔다 — 기록은 그 시도의 것이다
             if self._attempts.get(run_id, 0) != attempt:
                 return
-            self._fail_record(run_id)
+            self._fail_record(run_id, error)
 
-    def _fail_record(self, run_id: str) -> None:
+    def _fail_record(self, run_id: str, error: BaseException | None = None) -> None:
         record = self.store.get(run_id)
         if record is None or record.status != str(RunStatus.RUNNING):
             return
@@ -1110,6 +1146,29 @@ class RunService:
                 graph=record.graph,
                 run_id=run_id,
                 error_code=ErrorCode.GRAPH_006,
+            )
+            return
+        # 재시작 뒤 조회가 읽는 실패 코드 (#1079) — 구조화되지 않은 예외는 최상위 변환과 같은 코드
+        if isinstance(error, AaestroError):
+            code, category, retryable = str(error.code), str(error.category), error.retryable
+        else:
+            code, category, retryable = ErrorCode.INTERNAL_001, ErrorCategory.INTERNAL, False
+        try:
+            self.store.record_failure(
+                run_id,
+                self.submitter.manager.lease.owner,
+                record.lease_until,  # upsert 는 소유자의 만료를 그대로 둔다 — 같은 락에서 읽은 값
+                code=str(code),
+                category=str(category),
+                retryable=retryable,
+            )
+        except AaestroError as store_err:
+            # run 은 이미 failed 로 닫혔다 — 코드를 못 남겨도 원래 예외를 가리지 않는다
+            log.warning(
+                "run failure code not recorded",
+                graph=record.graph,
+                run_id=run_id,
+                error_code=store_err.code,
             )
 
     def _drive(
@@ -1140,7 +1199,7 @@ class RunService:
                 if not (isinstance(err, AaestroError) and err.code == ErrorCode.GRAPH_006):
                     try:
                         # 종료가 끊어도 기록이 끝날 때까지 기다린다 — 종료 뒤에 쓰지 않게
-                        _, canceled = await outlast_thread(self._fail, run_id, taken)
+                        _, canceled = await outlast_thread(self._fail, run_id, taken, err)
                         if self._attempts.get(run_id, 0) == taken:  # 나중 시도의 결과는 남긴다
                             self.results.pop(run_id, None)  # 루프의 상태라 스레드 밖에서 지운다
                         if canceled:

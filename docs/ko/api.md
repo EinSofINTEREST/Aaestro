@@ -52,7 +52,7 @@ plane 의 것이든, 같은 볼륨을 마운트한다. 저장소가 **다른** c
 
 **v0.1 은 단일 호스트 구성이다.** control plane 의 저장소 다섯 (run · 배포 · 권한 · 빌드 · 재료) 은 그 호스트의
 control plane 들이 함께 쓰는 SQLite 파일이고, 일부 상태는 프로세스 메모리에 있다: `RunService.results` (끝난 mission 의
-결과), 권한 레지스트리의 최근 거부 기록, `TokenIssuer`, `A2APortAllocator`. control plane 을 여러 호스트로 나누는 구성은
+최근 결과 — 끝난 run 은 run 기록과 checkpointer 로도 답한다, #1079), 권한 레지스트리의 최근 거부 기록, `TokenIssuer`, `A2APortAllocator`. control plane 을 여러 호스트로 나누는 구성은
 지원하지 않는다. run 임대와 원자적 생성은 저장소 하나를 함께 쓰는 프로세스끼리의 안전을 지킬 뿐, 저장소를 네트워크로
 공유하게 해 주지는 않는다. 여러 호스트로 나눌 계기가 생기면 구현한다: 저장소 Protocol 뒤의 Postgres 구현, 그리고 공유가
 필요한 상태 (임대 · 판정 캐시) 에는 Memcached · Redis 도 후보다.
@@ -955,9 +955,14 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
 
 목록은 `?mode=mission|service` 를 받는다. 각 run 은 `deployment_id` 를 싣는다 — run 이 도는 배포이고, 배포를
 기록하기 전에 저장된 기록은 `null` 이다. 승인 게이트의 결정을 기다리는 run (`waiting_human`) 은 `pending` 을
-싣는다 — 게이트 id · 노드 · 요청 시각이고 값은 없다. 대기 중이 아니면 `null` 이다. 단건 조회는 **이 프로세스에서** 완주한 run 에
-한해 두 필드를 더 싣는다 — `state` (최종 그래프 state) 와 `error`. Control plane 이
-재시작하면 기록은 남지만 그 최종 state 는 남지 않는다. 지속되는 상태는 checkpointer 에 있다.
+싣는다 — 게이트 id · 노드 · 요청 시각이고 값은 없다. 대기 중이 아니면 `null` 이다. 단건 조회는 끝난 (`completed` · `failed` · `stopped`)
+**mission** run 에 두 필드를 더 싣는다 — `state` (최종 그래프 state) 와 `error`. 이 프로세스가 구동한 run 은 메모리 (최근 256건)
+에서 답한다. 그 밖에는 — control plane 재시작 뒤, 저장소를 함께 쓰는 다른 프로세스가 구동한 run — run 기록과 영속
+checkpointer 로 답한다 (#1079). `state` 는 `completed` 면 마지막 checkpoint 의 최종 state (예약 채널 제외), `failed` ·
+`stopped` 면 `{}`, checkpointer 가 `memory` 면 `null` 이다. 기록에서 답할 때 run 이 시작한 그래프 버전과 카탈로그의 현재 버전이
+다르면 `state` 는 `null` 이다 (재개와 같은 대조, #975) — 버전을 올리지 않고 고친 그래프는 잡지 못한다. `error` 는 `failed` 일 때만 있다: 메모리에서는 전체 payload,
+기록에서는 `message` · `details` 없이 `{code, category, retryable}` 이고, 실패 코드를 기록하기 전의 기록은 `null` 이다.
+진행 중 · `waiting_human` run 과 service run 에는 두 키가 없다.
 
 ### `POST /v1/runs/{run_id}/drain`
 

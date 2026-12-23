@@ -55,7 +55,7 @@ The build that lost its claim cannot overwrite the new build's record.
 
 **v0.1 is a single-host setup.** The five control plane stores (run, deployment, access, build and
 material) are SQLite files that the control planes on that host share, and some state lives in
-process memory: `RunService.results` (finished mission results), the access registry's recent-denials
+process memory: `RunService.results` (the latest finished mission results — a finished run is also answered from the run record and the checkpointer, #1079), the access registry's recent-denials
 list, `TokenIssuer` and `A2APortAllocator`. Splitting control planes across several hosts is not
 supported. The run lease and the atomic create keep processes that share one store safe from each
 other; they do not make the stores network-shared. We will build this when there is a reason to
@@ -1052,10 +1052,17 @@ with the same id, exactly one wins and the other gets `409`.
 The listing takes `?mode=mission|service`. Each run carries `deployment_id` — the deployment it runs
 on, `null` for a record stored before deployments were recorded. A run waiting on an approval gate
 (`waiting_human`) carries `pending` — the gate's id, node and request time, without any values; it is `null`
-otherwise. A single run adds two fields once it has finished
-**in this process**: `state` (the final graph state) and `error`. After a control plane
-restart the record survives but that final state does not — durable state lives in the
-checkpointer.
+otherwise. A single **mission** run adds two fields once it has finished (`completed`, `failed` or `stopped`):
+`state` (the final graph state) and `error`. A run this process drove answers from memory (the latest
+256). Otherwise — after a control plane restart, or a run another process sharing the store drove —
+the run record and the persistent checkpointer answer (#1079). `state` is the last checkpoint's final
+state (reserved channels left out) for `completed`, `{}` for `failed` and `stopped`, and `null` when
+the checkpointer is `memory`. From the record, `state` is also `null` when the run's starting graph version
+differs from the catalog's current version (the same check as resume, #975) — a graph fixed without bumping
+its version is not caught. `error` is set only for `failed`: from memory it is the full payload; from
+the record it is `{code, category, retryable}` without `message` and `details`, and `null` for a
+record that predates the stored failure code. A running or `waiting_human` run and a service run carry
+neither key.
 
 ### `POST /v1/runs/{run_id}/drain`
 

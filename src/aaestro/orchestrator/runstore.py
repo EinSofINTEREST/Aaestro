@@ -119,9 +119,17 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     "pending": ("TEXT NOT NULL DEFAULT '{}'", "{}"),
     # 그래프 버전을 남기지 않던 시절의 run — 재개가 버전을 대조하지 않는다 (#975)
     "graph_version": ("TEXT NOT NULL DEFAULT ''", ""),
+    # 실패 코드를 남기지 않던 시절의 run — 끝난 failed run 의 조회가 error 없이 답한다 (#1079)
+    "error_code": ("TEXT NOT NULL DEFAULT ''", ""),
+    "error_category": ("TEXT NOT NULL DEFAULT ''", ""),
+    "error_retryable": ("INTEGER NOT NULL DEFAULT 0", 0),
 }
 """첫 스키마 이후 더해진 컬럼 — 이름 → (선언, 그 기본값). `_migrate` 가 옛 DB 에 선언을 채우고,
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
+
+
+_NO_FAILURE: dict[str, Any] = {"error_code": "", "error_category": "", "error_retryable": False}
+"""재개가 지우는 실패 코드 (#1079) — 끝난 뒤 남는 코드는 그 끝의 것이어야 한다."""
 
 
 def _storage_error(message: str, err: sqlite3.Error | None = None, **details: str) -> AaestroError:
@@ -289,6 +297,12 @@ class RunRecord:
     gate: Gate | None = None
     """기다리는 승인 게이트 — ``park`` 가 정하고 ``decide`` 가 비운다 (#1000).
     갱신 (upsert) 은 바꾸지 않는다."""
+    error_code: str = ""
+    """run 을 failed 로 끝낸 실패의 코드 (#1079) — 빈 값은 없음. ``record_failure`` 만 쓰고
+    ``reopen`` · ``claim`` 이 지운다 (갱신은 바꾸지 않는다). message · details 는 값이 섞여
+    남기지 않는다."""
+    error_category: str = ""
+    error_retryable: bool = False
 
     def __post_init__(self) -> None:
         # 스냅샷은 권한 판정의 근거다 — 넘겨준 dict 나 읽어 간 값을 바꿔 run space 가 늘면 안 된다
@@ -474,6 +488,22 @@ class RunStore(Protocol):
         그것을 놓지 못한다. 곧바로 다시 가져갈 수 있다."""
         ...
 
+    def record_failure(
+        self,
+        run_id: str,
+        owner: str,
+        lease_until: float,
+        *,
+        code: str,
+        category: str,
+        retryable: bool,
+    ) -> bool:
+        """run 을 끝낸 실패의 코드를 남긴다 (#1079) — ``owner`` 가 아직 소유자이고 만료가 같을 때만.
+
+        재개 (``reopen`` · ``claim``) 가 지운다 — 남은 코드는 마지막 끝의 것이다.
+        """
+        ...
+
     def get(self, run_id: str) -> RunRecord | None:
         """run 기록 — 없으면 None."""
         ...
@@ -549,6 +579,10 @@ class InMemoryRunStore:
                     "graph_version": snapshot.graph_version,
                     # 게이트는 park · decide 만 바꾼다
                     "gate": snapshot.gate,
+                    # 실패 코드는 record_failure · reopen · claim 만 바꾼다 (#1079)
+                    "error_code": snapshot.error_code,
+                    "error_category": snapshot.error_category,
+                    "error_retryable": snapshot.error_retryable,
                     "transitions": transitions,
                     # 소유자 없는 기록만 처음 온 소유자가 넘겨받는다 — 그 뒤는 claim · reopen 만
                     "owner": owner,
@@ -592,7 +626,12 @@ class InMemoryRunStore:
             if existing is None or not existing.orphaned(now):
                 return False
             self._records[run_id] = RunRecord(
-                **{**existing.__dict__, "owner": owner, "lease_until": lease_until}
+                **{
+                    **existing.__dict__,
+                    **_NO_FAILURE,
+                    "owner": owner,
+                    "lease_until": lease_until,
+                }
             )
             return True
 
@@ -614,6 +653,7 @@ class InMemoryRunStore:
                     "transitions": existing.transitions + (existing.status != "running"),
                     # 끝난 run 을 다시 열 때만 — 죽은 소유자의 run 은 같은 task_id 로 잇는다 (#743)
                     "epoch": existing.epoch + (not existing.live),
+                    **_NO_FAILURE,
                     "owner": owner,
                     "lease_until": lease_until,
                     "updated_at": _now(),
@@ -629,6 +669,34 @@ class InMemoryRunStore:
             if existing is None or existing.owner != owner or existing.status == WAITING_HUMAN:
                 return False
             self._records[run_id] = RunRecord(**{**existing.__dict__, "lease_until": lease_until})
+            return True
+
+    def record_failure(
+        self,
+        run_id: str,
+        owner: str,
+        lease_until: float,
+        *,
+        code: str,
+        category: str,
+        retryable: bool,
+    ) -> bool:
+        """실패 코드를 남긴다 — 소유자이고 만료가 같을 때만.
+
+        같은 소유자가 다시 연 새 시도는 만료가 달라 앞선 시도의 늦은 쓰기가 닿지 않는다.
+        """
+        with self._lock:
+            existing = self._records.get(run_id)
+            if existing is None or existing.owner != owner or existing.lease_until != lease_until:
+                return False
+            self._records[run_id] = RunRecord(
+                **{
+                    **existing.__dict__,
+                    "error_code": code,
+                    "error_category": category,
+                    "error_retryable": retryable,
+                }
+            )
             return True
 
     def release(self, run_id: str, owner: str, lease_until: float) -> None:
@@ -943,7 +1011,8 @@ class SqliteRunStore:
             with self._lock:
                 cursor = self._conn.execute(
                     """
-                UPDATE runs SET owner = ?, lease_until = ?, updated_at = ?
+                UPDATE runs SET owner = ?, lease_until = ?, updated_at = ?,
+                                error_code = '', error_category = '', error_retryable = 0
                 WHERE run_id = ? AND status = 'running' AND lease_until <= ?
                 """,
                     (owner, lease_until, _now(), run_id, now),
@@ -964,6 +1033,7 @@ class SqliteRunStore:
                                 -- 오른쪽은 갱신 전 행 — 끝난 run 을 다시 열 때만 오른다 (#743)
                                 epoch = epoch + (status NOT IN ({marks})),
                                 status = 'running', drain = 0,
+                                error_code = '', error_category = '', error_retryable = 0,
                                 owner = ?, lease_until = ?, updated_at = ?
                 WHERE run_id = ? AND mode = 'mission' AND status <> ?
                     AND (status NOT IN ({marks}) OR lease_until <= ?)
@@ -986,6 +1056,28 @@ class SqliteRunStore:
                 )
         except sqlite3.Error as err:
             raise _storage_error("run lease could not be renewed", err, run_id=run_id) from err
+        return cursor.rowcount > 0
+
+    def record_failure(
+        self,
+        run_id: str,
+        owner: str,
+        lease_until: float,
+        *,
+        code: str,
+        category: str,
+        retryable: bool,
+    ) -> bool:
+        """실패 코드를 남긴다 — 소유자이고 만료가 같을 때만 (한 UPDATE 라 원자적)."""
+        try:
+            with self._lock:
+                cursor = self._conn.execute(
+                    "UPDATE runs SET error_code = ?, error_category = ?, error_retryable = ?"
+                    " WHERE run_id = ? AND owner = ? AND lease_until = ?",
+                    (code, category, int(retryable), run_id, owner, lease_until),
+                )
+        except sqlite3.Error as err:
+            raise _storage_error("run failure could not be recorded", err, run_id=run_id) from err
         return cursor.rowcount > 0
 
     def release(self, run_id: str, owner: str, lease_until: float) -> None:
@@ -1323,6 +1415,9 @@ def _record(row: sqlite3.Row) -> RunRecord:
         forked_from=forked_from,
         graph_version=_expect(column("graph_version"), str),
         gate=_gate(gate_id, column("pending")) if gate_id else None,
+        error_code=_expect(column("error_code"), str),
+        error_category=_expect(column("error_category"), str),
+        error_retryable=bool(_expect(column("error_retryable"), int)),
     )
 
 

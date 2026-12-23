@@ -51,6 +51,9 @@ class FakeRuns:
     def result_of(self, run_id):
         return self.results.get(run_id)
 
+    async def ended_result(self, record):
+        return None  # 기록 · checkpoint 폴백 (#1079) 은 test_ended_run_results 가 본다
+
     async def open(self) -> None:
         pass
 
