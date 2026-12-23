@@ -1265,6 +1265,24 @@ def cmd_agent_push(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def cmd_declaration_create(args: argparse.Namespace) -> int:
+    """Create an agent or graph declaration from a YAML/JSON file; print the issued key.
+
+    선언 파일로 새 에이전트 · 그래프를 만들고 control plane 이 발급한 키를 출력합니다 (#1133).
+    파일에 ``metadata.name`` 이 있으면 거절됩니다 — 키는 서버가 고릅니다.
+    """
+    try:
+        document = load_yaml(Path(args.file))
+        client = _control_client(args)
+        create = client.create_agent if args.kind == "agent" else client.create_graph
+        created = create(document)
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    emit({"kind": args.kind, "name": created["name"]}, as_json=args.json)
+    return EXIT_OK
+
+
 def cmd_agent_build(args: argparse.Namespace) -> int:
     """Bake an agent's image; with ``--wait``, block until it is built or failed.
 
@@ -1846,6 +1864,15 @@ def build_parser() -> argparse.ArgumentParser:
     push.add_argument("directory", help="build context: Dockerfile (optional) and src/")
     push.set_defaults(handler=cmd_agent_push)
 
+    creators = []
+    for kind in ("agent", "graph"):
+        create = subcommands.add_parser(
+            f"{kind}-create", help=f"create a {kind} declaration — the control plane issues its key"
+        )
+        create.add_argument("file", help="the declaration (yaml or json) without metadata.name")
+        create.set_defaults(handler=cmd_declaration_create, kind=kind)
+        creators.append(create)
+
     bake = subcommands.add_parser("agent-build", help="bake an agent image from its materials")
     bake.add_argument("agent", help="the declared agent to build")
     bake.add_argument("--wait", action="store_true", help="block until built or failed")
@@ -1895,7 +1922,7 @@ def build_parser() -> argparse.ArgumentParser:
         )
         command.set_defaults(handler=handler)
 
-    for command in (push, bake, invoke, tasks, steer, steer_status):
+    for command in (push, *creators, bake, invoke, tasks, steer, steer_status):
         command.add_argument(
             "--control-url",
             default=None,

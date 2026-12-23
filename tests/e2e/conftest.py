@@ -168,6 +168,12 @@ def plane_healthy() -> bool:
         return False
 
 
+def unnamed(document: dict[str, Any]) -> dict[str, Any]:
+    """만들기 라우트 본문 — 선언 키는 서버가 발급하므로 metadata.name 을 뺀다 (#1133)."""
+    metadata = {k: v for k, v in document["metadata"].items() if k != "name"}
+    return {**document, "metadata": metadata}
+
+
 def api(method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
     """control plane 호출 — 4xx 도 본문과 함께 돌려준다 (거절 사유를 검증한다)."""
     data = json.dumps(body).encode() if body is not None else None

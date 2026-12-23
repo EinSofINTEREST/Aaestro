@@ -204,6 +204,20 @@ class ControlClient:
         found: dict[str, Any] = self._request("GET", f"/v1/runs/{run_id}")
         return found
 
+    def create_agent(self, document: Mapping[str, Any]) -> dict[str, Any]:
+        """새 에이전트 선언 — 키는 control plane 이 발급한다 (#1133). ``{"name", "path"}``."""
+        return self._create("agents", document)
+
+    def create_graph(self, document: Mapping[str, Any]) -> dict[str, Any]:
+        """새 그래프 선언 — 키는 control plane 이 발급한다 (#1133)."""
+        return self._create("graphs", document)
+
+    def _create(self, kind: str, document: Mapping[str, Any]) -> dict[str, Any]:
+        created: dict[str, Any] = self._request(
+            "POST", f"/v1/{kind}", run_scoped=False, body=dict(document)
+        )
+        return created
+
     def push_materials(self, agent: str, files: Mapping[str, str]) -> dict[str, Any]:
         """에이전트 현재 버전의 빌드 재료를 올린다 (#264). 같은 내용이면 그대로 돌아온다."""
         stored: dict[str, Any] = self._request(

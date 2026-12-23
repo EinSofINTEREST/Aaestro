@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from aaestro.ui import UI_ROOT
-from tests.e2e.conftest import agent_container, api
+from tests.e2e.conftest import agent_container, api, unnamed
 from tests.e2e.test_stack import docker, requires_docker
 from tests.e2e.test_ui_agent_page import static
 from tests.e2e.test_ui_browser import UI_TIMEOUT_MS, browser, page, tab  # noqa: F401
@@ -75,11 +75,12 @@ def planner_graph() -> dict:
 
 def test_a_steer_sent_from_the_ui_is_shown_applied_with_its_turn(page):  # noqa: F811
     """#939 완료 조건 1 — 실행 중 태스크에 화면에서 지시를 넣고 applied 와 반영 회차를 본다."""
-    status, saved = api("PUT", f"/v1/graphs/{GRAPH_NAME}", planner_graph())
-    assert status == 200, saved
+    status, saved = api("POST", "/v1/graphs", unnamed(planner_graph()))
+    assert status == 201, saved
+    graph = saved["name"]  # 키는 서버가 발급한다 (#1133)
     deployment_id = None
     try:
-        status, deployed = api("POST", "/v1/deployments", {"graph": GRAPH_NAME})
+        status, deployed = api("POST", "/v1/deployments", {"graph": graph})
         assert status in (200, 201), deployed
         deployment_id = deployed["deployment_id"]
 
@@ -117,7 +118,7 @@ def test_a_steer_sent_from_the_ui_is_shown_applied_with_its_turn(page):  # noqa:
     finally:
         if deployment_id:
             api("DELETE", f"/v1/deployments/{deployment_id}")
-        api("DELETE", f"/v1/graphs/{GRAPH_NAME}")
+        api("DELETE", f"/v1/graphs/{graph}")
 
 
 # --- 비활성 · 사유 — 가짜 control plane ------------------------------------------------
