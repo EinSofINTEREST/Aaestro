@@ -15,7 +15,7 @@ from aaestro.channels.gateway import Gateway, channel_run_id
 from aaestro.channels.platforms.base import Button, InboundMessage
 from aaestro.channels.platforms.fake import FakeAdapter
 from aaestro.channels.settings import channel_settings
-from aaestro.channels.store import ChannelStore
+from aaestro.channels.store import RETRY, ChannelStore
 from aaestro.core.channel import ChannelManifest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
@@ -372,3 +372,30 @@ def test_settings_ui_url_must_be_http():
     with pytest.raises(AaestroError) as err:
         channel_settings({**env, "AAESTRO_CHANNEL_UI_URL": "ui.test"})
     assert err.value.code == ErrorCode.CFG_001
+
+
+async def test_decide_press_for_unreceived_notice_never_reaches_the_decision_api(
+    store, plane, control, metrics
+):
+    await notify(store, plane, control, metrics)
+    lost = "d" * 32
+    await store.claim_gate_notice("ops", lost, RUN, "sig", "c1", "1")
+    await store.settle_gate_notice("ops", lost, RETRY)
+    adapter = FakeAdapter([press(f"approve:{lost}")])
+
+    async with running(gateway(adapter, store, control, metrics)):
+        await until(lambda: count(metrics, "inbound", "failed") == 1)
+
+    assert decisions(plane) == [] and adapter.sent == []
+
+
+async def test_poll_runs_known_gate_id_with_a_changed_pending_signature_is_not_renotified(
+    store, plane, control, metrics
+):
+    adapter = await notify(store, plane, control, metrics)
+    pending = plane.run["pending"]
+    plane.run = {**plane.run, "pending": {**pending, "requested_at": 999.0}}
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert len(adapter.sent) == 1

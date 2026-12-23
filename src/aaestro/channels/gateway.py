@@ -498,7 +498,8 @@ class Gateway:
             log.warning("channel decision button is malformed")
             return FAILED
         notice = await self._store.gate_notice(name, gate_id)
-        if notice is None or notice.chat != message.chat:
+        # retry 는 플랫폼이 확실히 받지 못한 알림 — 그 버튼은 정상적으로 존재할 수 없다
+        if notice is None or notice.chat != message.chat or notice.state == RETRY:
             log.warning("channel decision names a gate this chat was not told about")
             return FAILED
         log = log.bind(run_id=notice.run_id, gate_id=gate_id)
