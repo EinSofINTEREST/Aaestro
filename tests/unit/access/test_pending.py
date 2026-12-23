@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -332,3 +333,116 @@ async def test_a_wait_ending_on_the_deadline_returns_expired(registry):
 
     assert answered.status is AskStatus.EXPIRED
     assert registry.store.pending("p1").status is AskStatus.EXPIRED
+
+
+# --- 승인 기억 (#1074) -----------------------------------------------------------
+
+
+def remembered_task(registry: AccessRegistry, *, remember: str | None = "task") -> PendingAsk:
+    first = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id="t1")
+    registry.decide_pending(first.pending_id, approve=True, remember=remember)
+    return first
+
+
+def test_store_remembers_only_approved_task_scoped_rows_after_since(store):
+    store.put_pending(replace(ask("p1"), claimed_task_id="t1"))
+    store.put_pending(replace(ask("p2"), claimed_task_id="t1"))
+    store.put_pending(replace(ask("p3"), claimed_task_id="t1"))
+    store.decide_pending("p1", AskStatus.APPROVED, OPERATOR, None, 1_100.0, "task")
+    store.decide_pending("p2", AskStatus.APPROVED, OPERATOR, None, 1_200.0, None)
+    store.decide_pending("p3", AskStatus.DENIED, OPERATOR, None, 1_300.0, "task")
+
+    found = store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, "t1", 1_000.0)
+
+    assert found is not None and found.pending_id == "p1" and found.remember == "task"
+    assert store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, "t1", 1_100.0) is None
+    assert store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, "t2", 0.0) is None
+    assert store.remembered("other", ResourceKind.MCP_TOOL, TOOL, "t1", 0.0) is None
+    assert store.remembered("worker", ResourceKind.EGRESS, TOOL, "t1", 0.0) is None
+    assert store.remembered("worker", ResourceKind.MCP_TOOL, "mail/read", "t1", 0.0) is None
+
+
+def test_an_old_sqlite_file_gains_the_remember_columns(tmp_path: Path):
+    """#1072 에 만든 파일에는 열이 없다 — 열 때 더하고 옛 행은 그대로 읽힌다."""
+    import sqlite3
+
+    path = tmp_path / "access.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pending_asks (pending_id TEXT PRIMARY KEY, agent TEXT NOT NULL, "
+            "kind TEXT NOT NULL, target TEXT NOT NULL, summary TEXT NOT NULL, "
+            "claimed_run_id TEXT, created_at REAL NOT NULL, deadline REAL NOT NULL, "
+            "status TEXT NOT NULL, decided_by TEXT, decided_at REAL, reason TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO pending_asks VALUES "
+            "('old','worker','mcp_tool','mail/send','s',NULL,1,2,'pending',NULL,NULL,NULL)"
+        )
+    store = SqliteAccessStore(path=path)
+
+    store.put_pending(replace(ask("new"), claimed_task_id="t1"))
+
+    assert store.pending("old") is not None and store.pending("old").claimed_task_id is None
+    assert store.pending("new").claimed_task_id == "t1"
+
+
+def test_a_remembered_approval_settles_the_next_hold_of_the_same_task(registry, clock):
+    first = remembered_task(registry)
+    clock.now += 30
+    with structlog.testing.capture_logs() as logs:
+        again = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id="t1")
+
+    assert again.status is AskStatus.APPROVED and again.decided_by == "system:remembered"
+    assert again.pending_id != first.pending_id and again.remember is None
+    assert registry.store.pending(again.pending_id) == again, "감사 기록이 남지 않았다"
+    [line] = [entry for entry in logs if entry["event"] == "access ask remembered"]
+    assert line["remembered_pending_id"] == first.pending_id
+    assert outcomes(registry, "approved") == 2
+    assert registry.pendings() == []
+
+
+@pytest.mark.parametrize(
+    ("change", "task"),
+    [
+        pytest.param({"remember": None}, "t1", id="approved-without-remember"),
+        pytest.param({}, "t2", id="other-task"),
+        pytest.param({}, None, id="no-task"),
+    ],
+)
+def test_without_a_matching_remembered_approval_the_hold_waits(registry, change, task):
+    remembered_task(registry, **change)
+
+    again = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id=task)
+
+    assert again.status is AskStatus.PENDING
+
+
+def test_a_remembered_approval_lapses_after_ask_remember_s(registry, clock):
+    registry.ask_remember_s = 600.0
+    remembered_task(registry)
+    clock.now += 600.0
+
+    again = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id="t1")
+
+    assert again.status is AskStatus.PENDING
+
+
+def test_a_remembered_hold_does_not_extend_the_memory(registry, clock):
+    """곧바로 승인한 기록은 기억이 아니다 — 유효 시간은 운영자의 승인에서 잰다."""
+    registry.ask_remember_s = 600.0
+    remembered_task(registry)
+    clock.now += 500.0
+    registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id="t1")
+    clock.now += 100.0
+
+    again = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id="t1")
+
+    assert again.status is AskStatus.PENDING
+
+
+def test_remember_is_dropped_from_a_denial(registry):
+    first = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id="t1")
+
+    settled = registry.decide_pending(first.pending_id, approve=False, remember="task")
+
+    assert settled.remember is None

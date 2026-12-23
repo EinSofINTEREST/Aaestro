@@ -10,6 +10,7 @@ import structlog.testing
 
 from aaestro.access.client import AskOutcome
 from aaestro.access.model import AskStatus, ResourceKind, ask_summary
+from aaestro.core.tools import MCP_TASK_HEADER as TASK_HEADER
 from aaestro.egress.mcp import CLIENT_GONE
 from tests.fixtures.keys import RESEARCHER
 from tests.unit.egress.test_mcp import Identities, Server, client_for, post, termination
@@ -211,6 +212,7 @@ class GoneRequest:
 
     def __init__(self, gone: asyncio.Event) -> None:
         self.gone = gone
+        self.headers: dict[str, str] = {}
 
     async def receive(self) -> dict:
         await self.gone.wait()
@@ -253,3 +255,64 @@ async def test_cancelling_the_request_cancels_the_wait(tmp_path):
         await task
     assert registry.cancelled == ["corp/search"]
     assert asyncio.all_tasks() == {asyncio.current_task()}, "대기 태스크가 남았다"
+
+
+# --- 승인 기억 (#1074) -----------------------------------------------------------
+
+
+async def held_with(tmp_path, registry: Identities, body, **headers) -> tuple:
+    server = Server()
+    async with client_for(termination(tmp_path, registry, server)) as client:
+        with structlog.testing.capture_logs() as logs:
+            response = await post(client, body=body, **headers)
+    return response, server, logs
+
+
+async def test_the_task_header_reaches_every_hold_but_never_the_server(tmp_path):
+    """호스트 보류와 도구 보류 모두에 태스크 id 가 실리고, upstream 에는 헤더가 가지 않는다."""
+    registry = Identities()
+    registry.asking |= {"mcp.corp.example", "corp/search"}
+    response, server, _ = await held_with(
+        tmp_path, registry, asked_call("search"), **{TASK_HEADER: "task-1"}
+    )
+
+    assert response.status_code == 200
+    assert registry.task_ids == ["task-1", "task-1"]
+    [forwarded] = server.seen
+    assert TASK_HEADER not in forwarded.headers, "태스크 id 가 upstream MCP 서버로 나갔다"
+
+
+async def test_a_remembered_approval_does_not_wait_for_a_decision(tmp_path):
+    """레지스트리가 승인 기억으로 곧바로 승인하면 결정을 기다리지 않는다 (게이트는 닫힌 채)."""
+    registry = Identities()
+    registry.asking.add("corp/search")
+    registry.remembered.add("corp/search")
+    registry.gates["corp/search"] = asyncio.Event()  # 기다리면 끝나지 않는다
+    response, server, logs = await asyncio.wait_for(
+        held_with(tmp_path, registry, asked_call("search"), **{TASK_HEADER: "task-1"}), 5
+    )
+
+    assert response.status_code == 200 and len(server.seen) == 1
+    assert [entry["event"] for entry in logs if entry["event"].startswith("access ask")] == [
+        "access ask remembered"
+    ]
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({}, id="no-header"),
+        pytest.param({TASK_HEADER: " padded "}, id="surrounding-whitespace"),
+        pytest.param({TASK_HEADER: "x" * 129}, id="too-long"),
+    ],
+)
+async def test_a_missing_or_malformed_task_header_holds_without_a_task(tmp_path, headers):
+    registry = Identities()
+    registry.asking.add("corp/search")
+    registry.remembered.add("corp/search")
+    response, _server, logs = await held_with(tmp_path, registry, asked_call("search"), **headers)
+
+    assert response.status_code == 200
+    assert registry.task_ids == [None], "형식이 틀린 주장이 기억 조회에 쓰였다"
+    assert any(entry["event"] == "access ask held" for entry in logs)
+    assert all(" padded " not in str(entry) for entry in logs), "헤더 값이 로그에 실렸다"

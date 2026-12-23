@@ -477,10 +477,12 @@ class AccessClient:
         target: str,
         summary: str,
         claimed_run_id: str | None = None,
-    ) -> tuple[str, float]:
-        """Record a held call and return its id and deadline.
+        claimed_task_id: str | None = None,
+    ) -> tuple[str, float, AskStatus]:
+        """Record a held call and return its id, deadline and status.
 
-        캐시하지 않는다. ``claimed_run_id`` 는 agentd 의 주장 그대로 넘긴다 (인증된 값이 아니다).
+        캐시하지 않는다. ``claimed_run_id`` · ``claimed_task_id`` 는 agentd 의 주장 그대로 넘긴다
+        (인증된 값이 아니다). 상태가 ``approved`` 면 승인 기억 (#1074) 이 곧바로 승인한 것이다.
 
         Raises:
             AaestroError: NETWORK/``ACC_002`` if the registry is unreachable or refuses.
@@ -494,13 +496,20 @@ class AccessClient:
                     "target": target,
                     "summary": summary,
                     "claimed_run_id": claimed_run_id,
+                    "claimed_task_id": claimed_task_id,
                 },
             )
             pending_id = _need(body, "pending_id")
             if not isinstance(pending_id, str):
                 raise _MalformedAnswerError("pending_id")
-            return pending_id, _finite(_need(body, "deadline"))
-        except (_UnreachableError, _RejectedError, _RefusedError, _MalformedAnswerError) as err:
+            return pending_id, _finite(_need(body, "deadline")), AskStatus(_need(body, "status"))
+        except (
+            _UnreachableError,
+            _RejectedError,
+            _RefusedError,
+            _MalformedAnswerError,
+            ValueError,
+        ) as err:
             raise AaestroError(
                 category=ErrorCategory.NETWORK,
                 code=ErrorCode.ACC_002,

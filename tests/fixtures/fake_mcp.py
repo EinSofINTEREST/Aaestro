@@ -101,9 +101,13 @@ class FakeHttpClient:
         self._refusals = refusals
         self.connections: list[tuple[str, dict[str, str]]] = []
         self.disconnected = 0
+        self.stamped: list[bool] = []  # 연결마다 태스크 id 헤더를 싣게 했는가 (#1074)
 
-    async def connect(self, *, url: str, headers: dict[str, str]) -> Connection:
+    async def connect(
+        self, *, url: str, headers: dict[str, str], stamp_task: bool = False
+    ) -> Connection:
         self.connections.append((url, dict(headers)))
+        self.stamped.append(stamp_task)
         if self._refusals > 0:
             # 아직 듣지 않는 서버 — 막 뜬 사이드카
             self._refusals -= 1

@@ -188,7 +188,8 @@ PENDING_ROUTE = "/v1/access/pending"
 class PendingRequest(BaseModel):
     """강제 지점이 붙잡은 호출 (#1072).
 
-    ``claimed_run_id`` 는 agentd 의 주장이지 인증된 값이 아니다.
+    ``claimed_run_id`` · ``claimed_task_id`` 는 agentd 의 주장이지 인증된 값이 아니다 —
+    ``claimed_task_id`` 는 승인 기억 (#1074) 의 열쇠일 뿐이다.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -198,8 +199,9 @@ class PendingRequest(BaseModel):
     target: _Target = _TARGET
     summary: str
     claimed_run_id: str | None = None
+    claimed_task_id: str | None = None
 
-    @field_validator("agent", "claimed_run_id")
+    @field_validator("agent", "claimed_run_id", "claimed_task_id")
     @classmethod
     def _identifier(cls, value: str | None) -> str | None:
         return None if value is None else _run_identifier(value)
@@ -222,6 +224,8 @@ class PendingDecisionRequest(BaseModel):
 
     verdict: Literal["approve", "deny"]
     reason: str | None = Field(default=None, max_length=MAX_DECISION_REASON_CHARS)
+    remember: Literal["task"] | None = None
+    """승인 기억 (#1074) — 같은 태스크의 다음 보류를 ``access.ask_remember_s`` 동안 바로 승인."""
 
     @field_validator("reason")
     @classmethod
@@ -230,6 +234,12 @@ class PendingDecisionRequest(BaseModel):
         if value is not None and any(ord(char) < 32 or ord(char) == 127 for char in value):
             raise ValueError("reason must not contain control characters")
         return value
+
+    @model_validator(mode="after")
+    def _remember_approves(self) -> PendingDecisionRequest:
+        if self.remember is not None and self.verdict != "approve":
+            raise ValueError("remember applies to approve only")
+        return self
 
 
 def pending_view(ask: PendingAsk) -> dict[str, Any]:
@@ -246,6 +256,8 @@ def pending_view(ask: PendingAsk) -> dict[str, Any]:
         "decided_by": ask.decided_by,
         "decided_at": ask.decided_at,
         "reason": ask.reason,
+        "claimed_task_id": ask.claimed_task_id,
+        "remember": ask.remember,
     }
 
 
@@ -536,6 +548,7 @@ def mount_access(
             asked.target,
             asked.summary,
             claimed_run_id=asked.claimed_run_id,
+            claimed_task_id=asked.claimed_task_id,
         )
         return pending_view(ask)
 
@@ -680,7 +693,10 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
         _pending_identifier(pending_id)
         asked = parsed(body, PendingDecisionRequest)
         settled = registry.decide_pending(
-            pending_id, approve=asked.verdict == "approve", reason=asked.reason
+            pending_id,
+            approve=asked.verdict == "approve",
+            reason=asked.reason,
+            remember=asked.remember,
         )
         return pending_view(settled)
 

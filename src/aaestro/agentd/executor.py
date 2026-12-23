@@ -80,7 +80,12 @@ from aaestro.core.markers import (
     defang,
 )
 from aaestro.core.skill import SkillContext
-from aaestro.core.tools import UNKNOWN_TOOL, UNREGISTERED_TOOL_CODES, is_mcp_tool
+from aaestro.core.tools import (
+    MCP_TASK_ID,
+    UNKNOWN_TOOL,
+    UNREGISTERED_TOOL_CODES,
+    is_mcp_tool,
+)
 from aaestro.decision.uses import (
     NODE,
     TOOL_GATE,
@@ -1276,6 +1281,8 @@ class Executor:
         if call.name == SKILL_VIEW_TOOL:
             self._record_skill_view(call, binding)
         timeout = self._tool_timeout(call.name, task, binding)
+        # 원격 MCP 호출이 태스크 id 를 헤더로 싣는다 — 프록시의 ask 승인 기억 열쇠 (#1074)
+        task_scope = MCP_TASK_ID.set(task.task_id)
         try:
             result = await asyncio.wait_for(
                 binding.tools.call(call.name, call.arguments, ctx), timeout=timeout
@@ -1303,6 +1310,8 @@ class Executor:
         except Exception as err:
             self._record_tool(call.name, status=STATUS_FAILED)
             raise _tool_error(call.name, task, self._agent, err) from err
+        finally:
+            MCP_TASK_ID.reset(task_scope)
 
         try:
             outcome, event_value, original_chars = _serialize_result(call, result)

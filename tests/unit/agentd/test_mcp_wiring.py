@@ -167,7 +167,7 @@ async def test_a_failed_required_server_leaves_no_session_behind(root, monkeypat
     stdio = FakeStdioClient(tools=["read_file"])
 
     class Refusing(FakeHttpClient):
-        async def connect(self, *, url, headers):
+        async def connect(self, *, url, headers, stamp_task=False):
             raise ConnectionError("remote server down")
 
     launchers = Launchers(stdio, Refusing())
@@ -287,7 +287,7 @@ async def test_an_optional_server_that_failed_at_startup_shows_as_degraded(root,
     from aaestro.core.agent import HealthState
 
     class Refusing(FakeHttpClient):
-        async def connect(self, *, url, headers):
+        async def connect(self, *, url, headers, stamp_task=False):
             raise ConnectionError("remote server down")
 
     launchers = Launchers(FakeStdioClient(tools=["read_file"]), Refusing())

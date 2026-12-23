@@ -12,11 +12,13 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
+import structlog
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import MCPError
 from mcp_types import CONNECTION_CLOSED
 
+from aaestro.core.tools import MCP_TASK_HEADER, MCP_TASK_ID
 from aaestro.protocols.mcp.session import Connection, ToolResult
 
 if TYPE_CHECKING:
@@ -38,6 +40,8 @@ class _Live:
     stop: asyncio.Event
     protocol_version: str
 
+
+log = structlog.get_logger(__name__)
 
 TERMINATE_TIMEOUT_S = 5.0
 """세션 종료를 기다리는 상한 — 넘으면 소유 태스크를 취소한다."""
@@ -79,6 +83,29 @@ async def _open(opener: Any) -> _Live:
         await asyncio.wait({task})
         raise
     return _Live(session=session, owner=task, stop=stop, protocol_version=version)
+
+
+def _stamp_task_id(session: ClientSession) -> None:
+    """원격 세션의 요청마다 지금 태스크의 id 를 헤더로 싣는다 (#1074).
+
+    ``send_request`` 는 ``metadata.headers`` 를 전송에 넘기지 않는다 (mcp 2.1.0) — 메시지별 헤더는
+    세션의 ``_stamp`` 가 채우는 ``opts["headers"]`` 로만 나간다. 감싸지 못하면 헤더 없이 돈다 —
+    프록시가 늘 다시 묻는 쪽이라 안전하다.
+    """
+    # shortcut: SDK 비공개 속성 `_stamp` 를 감싼다 (lockfile 고정, initialize 뒤 재협상이 다시 쓰면
+    # 헤더가 빠진다), SDK 가 메시지별 헤더를 공개 인자로 받으면 그쪽으로 옮긴다
+    original = getattr(session, "_stamp", None)
+    if not callable(original):
+        log.warning("mcp task header not attached", reason="sdk_stamp_missing")
+        return
+
+    def stamp(data: dict[str, Any], opts: Any) -> None:
+        original(data, opts)
+        task_id = MCP_TASK_ID.get()
+        if task_id is not None:
+            opts.setdefault("headers", {})[MCP_TASK_HEADER] = task_id
+
+    session._stamp = stamp  # noqa: SLF001
 
 
 def _to_connection(live: _Live) -> Connection:
@@ -219,13 +246,17 @@ class SdkHttpClient:
 
     _connect: Any = field(default=None, repr=False)
 
-    async def connect(self, *, url: str, headers: dict[str, str]) -> Connection:
+    async def connect(
+        self, *, url: str, headers: dict[str, str], stamp_task: bool = False
+    ) -> Connection:
         """Connect to a remote server and initialize its session.
 
         원격 서버에 접속해 세션을 initialize 합니다.
         """
         opener = self._connect or _open_streamable_http
         live = await _open(lambda: opener(url=url, headers=headers))
+        if stamp_task:
+            _stamp_task_id(live.session)
         return await _load_tools(_to_connection(live))
 
     async def call(

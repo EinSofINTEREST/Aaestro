@@ -95,8 +95,13 @@ class HttpClient(Protocol):
     HTTP 계열 서버 접속 계약.
     """
 
-    async def connect(self, *, url: str, headers: dict[str, str]) -> Connection:
-        """원격 서버에 접속해 initialize 한다."""
+    async def connect(
+        self, *, url: str, headers: dict[str, str], stamp_task: bool = False
+    ) -> Connection:
+        """원격 서버에 접속해 initialize 한다.
+
+        ``stamp_task`` 면 요청마다 태스크 id 헤더를 싣는다 (#1074) — 프록시 종단으로 갈 때만 참이다.
+        """
         ...
 
     async def call(
@@ -212,8 +217,10 @@ class HttpTransport:
         if spec.transport is McpTransport.STDIO:
             raise startup_failed(self.agent, spec.name, reason="transport mismatch")
         url, headers = self.url_for(spec), self.headers_for(spec)
+        # 태스크 id 는 그것을 읽고 걷어 내는 프록시로 갈 때만 싣는다 — 직접 가면 MCP 서버에 닿는다
+        stamp_task = self.proxy_url is not None
         if spec.sidecar is None:
-            return await self.client.connect(url=url, headers=headers)
+            return await self.client.connect(url=url, headers=headers, stamp_task=stamp_task)
 
         def _warn(state: RetryCallState) -> None:
             outcome = state.outcome
@@ -240,7 +247,7 @@ class HttpTransport:
         )
         async for attempt in attempts:
             with attempt:
-                return await self.client.connect(url=url, headers=headers)
+                return await self.client.connect(url=url, headers=headers, stamp_task=stamp_task)
         raise AssertionError("unreachable: tenacity always resolves an attempt")
 
     async def call(

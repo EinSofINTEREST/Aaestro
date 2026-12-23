@@ -2340,3 +2340,51 @@ async def test_a_substitution_shaped_result_of_another_tool_is_not_a_peer_substi
 
     assert model.requests[1][2] == plain_model.requests[1][2]
     assert model.requests[1][1] == plain_model.requests[1][1]
+
+
+# --- 원격 MCP 호출의 태스크 id (#1074) ------------------------------------------------
+
+
+async def test_a_remote_mcp_call_carries_the_task_id_only_during_the_call():
+    """executor → 도구 레지스트리 → MCP 클라이언트 · 세션 · 전송까지 그 태스크의 id 가 보인다."""
+    from aaestro.agentd.tools import AgentToolRegistry
+    from aaestro.core.manifest import McpServerSpec
+    from aaestro.core.tools import MCP_TASK_ID
+    from aaestro.protocols.mcp.client import McpClient
+    from aaestro.protocols.mcp.transport import HttpTransport, StdioTransport, TransportSelector
+    from tests.fixtures.fake_mcp import FakeHttpClient, FakeStdioClient
+
+    seen: list[str | None] = []
+
+    class Recording(FakeHttpClient):
+        async def call(self, connection, tool, arguments):
+            seen.append(MCP_TASK_ID.get())
+            return await super().call(connection, tool, arguments)
+
+    mcp = McpClient(
+        agent="researcher",
+        transports=TransportSelector(
+            stdio=StdioTransport(agent="researcher", client=FakeStdioClient(), environ={}),
+            http=HttpTransport(
+                agent="researcher", client=Recording(["search"]), environ={}, deployment="d"
+            ),
+        ),
+    )
+    await mcp.start(
+        McpServerSpec.model_validate(
+            {"name": "remote", "transport": "streamable-http", "url": "https://m.example.com/mcp"}
+        )
+    )
+    executor = Executor(
+        agent="researcher",
+        model=FakeModel([calls("mcp__remote__search"), text("done")]),
+        tools=AgentToolRegistry(agent="researcher", mcp=mcp),
+        render=async_render(lambda task: "prompt"),
+    )
+    task = make_task()
+
+    result = await executor.execute(task)
+
+    assert result.status is TaskStatus.COMPLETED
+    assert seen == [task.task_id]
+    assert MCP_TASK_ID.get() is None, "도구 호출이 끝난 뒤에도 태스크 id 가 남았다"

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import structlog
 
 from aaestro.access.model import (
+    REMEMBER_TASK,
     SYSTEM_TIMEOUT,
     AskStatus,
     Effect,
@@ -133,13 +134,25 @@ class AccessStore(Protocol):
         ...
 
     def decide_pending(
-        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+        self,
+        pending_id: str,
+        status: AskStatus,
+        decided_by: str,
+        reason: str | None,
+        now: float,
+        remember: str | None = None,
     ) -> PendingAsk | None:
         """Settle a held call **only if** it is still pending and before its deadline.
 
         조건부 갱신이다 — 동시 결정 (다른 프로세스 포함) 중 이긴 쪽만 기록을 돌려받고, 진 쪽 ·
-        이미 결정된 것 · 마감이 지난 것은 None 이다.
+        이미 결정된 것 · 마감이 지난 것은 None 이다. ``remember`` 는 승인 기억 범위다 (#1074).
         """
+        ...
+
+    def remembered(
+        self, agent: str, kind: ResourceKind, target: str, task_id: str, since: float
+    ) -> PendingAsk | None:
+        """The latest approval remembered for this task decided after ``since`` (#1074), or None."""
         ...
 
     def expire_pendings(self, now: float) -> list[PendingAsk]:
@@ -248,16 +261,41 @@ class InMemoryAccessStore:
         )
 
     def decide_pending(
-        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+        self,
+        pending_id: str,
+        status: AskStatus,
+        decided_by: str,
+        reason: str | None,
+        now: float,
+        remember: str | None = None,
     ) -> PendingAsk | None:
         found = self._pendings.get(pending_id)
         if found is None or found.status is not AskStatus.PENDING or found.deadline <= now:
             return None
         settled = replace(
-            found, status=status, decided_by=decided_by, decided_at=now, reason=reason
+            found,
+            status=status,
+            decided_by=decided_by,
+            decided_at=now,
+            reason=reason,
+            remember=remember,
         )
         self._pendings[pending_id] = settled
         return settled
+
+    def remembered(
+        self, agent: str, kind: ResourceKind, target: str, task_id: str, since: float
+    ) -> PendingAsk | None:
+        found = [
+            a
+            for a in self._pendings.values()
+            if (a.agent, a.kind, a.target, a.claimed_task_id) == (agent, kind, target, task_id)
+            and a.status is AskStatus.APPROVED
+            and a.remember == REMEMBER_TASK
+            and a.decided_at is not None
+            and a.decided_at > since
+        ]
+        return max(found, key=lambda a: a.decided_at or 0.0, default=None)
 
     def expire_pendings(self, now: float) -> list[PendingAsk]:
         expired = []
@@ -306,7 +344,9 @@ CREATE TABLE IF NOT EXISTS pending_asks (
     status         TEXT NOT NULL,
     decided_by     TEXT,
     decided_at     REAL,
-    reason         TEXT
+    reason         TEXT,
+    claimed_task_id TEXT,
+    remember       TEXT
 );
 CREATE INDEX IF NOT EXISTS pending_asks_by_status ON pending_asks (status, deadline);
 """
@@ -583,7 +623,7 @@ class SqliteAccessStore:
     def put_pending(self, ask: PendingAsk) -> None:
         with self._transaction() as conn:
             conn.execute(
-                "INSERT INTO pending_asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pending_asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     ask.pending_id,
                     ask.agent,
@@ -597,6 +637,8 @@ class SqliteAccessStore:
                     ask.decided_by,
                     ask.decided_at,
                     ask.reason,
+                    ask.claimed_task_id,
+                    ask.remember,
                 ),
             )
 
@@ -617,16 +659,35 @@ class SqliteAccessStore:
         return [_pending(row) for row in rows]
 
     def decide_pending(
-        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+        self,
+        pending_id: str,
+        status: AskStatus,
+        decided_by: str,
+        reason: str | None,
+        now: float,
+        remember: str | None = None,
     ) -> PendingAsk | None:
         with self._transaction() as conn:
             # 행은 커밋 전에 다 읽는다 — 진행 중인 RETURNING 문이 남으면 COMMIT 이 거절된다
             rows = conn.execute(
-                "UPDATE pending_asks SET status = ?, decided_by = ?, decided_at = ?, reason = ? "
+                "UPDATE pending_asks SET status = ?, decided_by = ?, decided_at = ?, reason = ?, "
+                "remember = ? "
                 "WHERE pending_id = ? AND status = 'pending' AND deadline > ? RETURNING *",
-                (status.value, decided_by, now, reason, pending_id, now),
+                (status.value, decided_by, now, reason, remember, pending_id, now),
             ).fetchall()
         return _pending(rows[0]) if rows else None
+
+    def remembered(
+        self, agent: str, kind: ResourceKind, target: str, task_id: str, since: float
+    ) -> PendingAsk | None:
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT * FROM pending_asks WHERE agent = ? AND kind = ? AND target = ? "
+                "AND claimed_task_id = ? AND status = 'approved' AND remember = ? "
+                "AND decided_at > ? ORDER BY decided_at DESC LIMIT 1",
+                (agent, kind.value, target, task_id, REMEMBER_TASK, since),
+            ).fetchone()
+        return _pending(row) if row else None
 
     def expire_pendings(self, now: float) -> list[PendingAsk]:
         with self._transaction() as conn:
@@ -648,10 +709,15 @@ class SqliteAccessStore:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """#277 에 만든 파일에는 ``graph`` 열이 없다 — 스키마 스크립트 전에 열만 더한다."""
+    """#277 에 만든 파일에는 ``graph`` 열이, #1072 에 만든 파일에는 승인 기억 (#1074) 열이 없다 —
+    스키마 스크립트 전에 열만 더한다 (끝에 붙으므로 위치로 넣는 INSERT 와 순서가 맞는다)."""
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(identities)")}
     if columns and "graph" not in columns:
         conn.execute("ALTER TABLE identities ADD COLUMN graph TEXT NOT NULL DEFAULT ''")
+    pending = {row["name"] for row in conn.execute("PRAGMA table_info(pending_asks)")}
+    for column in ("claimed_task_id", "remember"):
+        if pending and column not in pending:
+            conn.execute(f"ALTER TABLE pending_asks ADD COLUMN {column} TEXT")  # noqa: S608
 
 
 def _bump(conn: sqlite3.Connection) -> int:

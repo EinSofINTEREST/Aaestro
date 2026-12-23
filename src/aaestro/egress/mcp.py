@@ -44,7 +44,9 @@ from aaestro.access.model import (
     target_is_valid,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.identifiers import identifier_problem
 from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
+from aaestro.core.tools import MCP_TASK_HEADER
 from aaestro.egress.connect import (
     UNKNOWN_IDENTITY,
     EgressMode,
@@ -401,7 +403,13 @@ class McpTermination:
         """
         if not held:
             return None
-        waiting = {asyncio.ensure_future(hold(self.access, *entry)) for entry in held}
+        task_id = request.headers.get(MCP_TASK_HEADER)
+        if task_id is not None and identifier_problem(task_id) is not None:
+            # 형식이 틀린 주장은 없는 것과 같다 — 거절하지 않고 늘 다시 묻는다. 값은 싣지 않는다
+            task_id = None
+        waiting = {
+            asyncio.ensure_future(hold(self.access, *entry, task_id=task_id)) for entry in held
+        }
         gone = asyncio.ensure_future(_disconnected(request))
         try:
             while waiting:

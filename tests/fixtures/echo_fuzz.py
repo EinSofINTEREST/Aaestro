@@ -338,7 +338,7 @@ RICH_CONFIG: dict[str, Any] = {
             "max_failure_streak": 5,
         },
     },
-    "access": {"ask_timeout_s": 300},
+    "access": {"ask_timeout_s": 300, "ask_remember_s": 600},
     "protocols": {"a2a": {"port_range": [9100, 9199]}, "mcp": {"startup_timeout_s": 15}},
     "registry": {
         "backend": "filesystem",

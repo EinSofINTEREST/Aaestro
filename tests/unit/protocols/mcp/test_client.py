@@ -260,6 +260,51 @@ async def test_behind_the_proxy_a_sidecar_also_goes_through_it_with_the_identity
     ]
 
 
+# --- 태스크 id 헤더는 프록시 종단으로만 (#1074) ---------------------------------------
+
+
+def direct(http: FakeHttpClient, **transport) -> McpClient:
+    return McpClient(
+        agent="researcher",
+        transports=TransportSelector(
+            stdio=StdioTransport(agent="researcher", client=FakeStdioClient(), environ={}),
+            http=HttpTransport(
+                agent="researcher",
+                client=http,
+                environ={"CORP_TOKEN": "s3cret"},
+                sleep=no_sleep,
+                **transport,
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    ("server", "transport"),
+    [
+        pytest.param(REMOTE, {}, id="external"),
+        pytest.param(BROWSER, {"sidecars": {"browser": "aaestro-0123"}}, id="sidecars"),
+        pytest.param(BROWSER, {"deployment": "dep-1"}, id="sidecar-by-deployment"),
+    ],
+)
+async def test_without_the_proxy_the_task_id_header_is_not_stamped(server, transport):
+    """직접 접속하면 헤더를 걷어 낼 프록시가 없다 — MCP 서버에 태스크 id 가 닿으면 안 된다."""
+    http = FakeHttpClient(["search", "screenshot"])
+
+    await direct(http, **transport).start(McpServerSpec.model_validate(server))
+
+    assert http.stamped == [False]
+
+
+@pytest.mark.parametrize("server", [REMOTE, BROWSER], ids=["external", "sidecar"])
+async def test_behind_the_proxy_the_task_id_header_is_stamped(server):
+    http = FakeHttpClient(["search", "navigate"])
+
+    await proxied(http).start(McpServerSpec.model_validate(server))
+
+    assert http.stamped == [True]
+
+
 # --- tool 라우팅 --------------------------------------------------------------
 
 

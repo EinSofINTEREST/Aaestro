@@ -10,11 +10,21 @@ Tool 이름의 네임스페이스 규약. MCP tool 은 접두사로 skillset too
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from typing import Final
 
 from aaestro.core.errors import ErrorCode
 
 MCP_TOOL_PREFIX: Final = "mcp__"
+
+MCP_TASK_HEADER: Final = "x-aaestro-task"
+"""agentd 가 원격 MCP 호출 메시지마다 싣는 태스크 id 헤더 (#1074) — 이그레스 프록시가 ``ask``
+승인 기억의 열쇠로 읽고 upstream 으로 넘기지 않는다. 컨테이너의 주장이라 인증된 값이 아니다."""
+
+MCP_TASK_ID: ContextVar[str | None] = ContextVar("aaestro_mcp_task_id", default=None)
+"""지금 원격 MCP 도구를 부르는 태스크의 id (#1074) — executor 가 tool 호출 동안 set 하고, HTTP
+전송이 메시지별 헤더 ``MCP_TASK_HEADER`` 로 싣는다. 세션은 여러 태스크가 함께 쓰므로 연결
+헤더로는 안 된다. MCP SDK 를 싣지 않는 agentd 경로도 import 하므로 여기 둔다."""
 
 UNKNOWN_TOOL: Final = "unknown"
 """미등록 tool 의 메트릭 ``tool`` 라벨 — 호출자(모델)가 고른 값을 라벨로 쓰지 않는다 (#336)."""
@@ -57,6 +67,8 @@ def split_namespaced(name: str) -> tuple[str, str] | None:
 
 
 __all__ = [
+    "MCP_TASK_HEADER",
+    "MCP_TASK_ID",
     "MCP_TOOL_PREFIX",
     "UNKNOWN_TOOL",
     "UNREGISTERED_TOOL_CODES",
