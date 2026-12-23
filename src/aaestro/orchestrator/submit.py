@@ -1316,13 +1316,13 @@ class RunSubmitter:
             # 실제 결과(outcome)로 반납해야 상태가 거짓말하지 않는다
             try:
                 if failure is not None:
-                    await self._record_failure(topology, handle.run_id, failure)
+                    await self._record_failure(topology, handle, failure)
             finally:
                 # 코드 쓰기를 기다리는 사이 취소돼도 슬롯은 돌려준다
                 self.manager.release(handle.run_id, outcome)
 
     async def _record_failure(
-        self, topology: GraphTopology, run_id: str, err: AaestroError
+        self, topology: GraphTopology, handle: RunHandle, err: AaestroError
     ) -> None:
         """failed 로 닫기 전에 실패 코드를 기록에 남긴다 — 재시작 뒤 조회가 읽는다 (#1079).
 
@@ -1335,8 +1335,9 @@ class RunSubmitter:
         try:
             await asyncio.to_thread(
                 store.record_failure,
-                run_id,
+                handle.run_id,
                 self.manager.lease.owner,
+                handle.lease_until,  # release 와 같은 값 — 재개한 새 시도의 기록에는 쓰지 않는다
                 code=str(err.code),
                 category=str(err.category),
                 retryable=err.retryable,
@@ -1345,7 +1346,7 @@ class RunSubmitter:
             log.warning(
                 "run failure code not recorded",
                 graph=topology.metadata.name,
-                run_id=run_id,
+                run_id=handle.run_id,
                 error_code=store_err.code,
             )
 

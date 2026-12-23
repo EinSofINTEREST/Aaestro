@@ -1155,6 +1155,7 @@ class RunService:
             self.store.record_failure(
                 run_id,
                 self.submitter.manager.lease.owner,
+                record.lease_until,  # upsert 는 소유자의 만료를 그대로 둔다 — 같은 락에서 읽은 값
                 code=str(code),
                 category=str(category),
                 retryable=retryable,

@@ -489,9 +489,16 @@ class RunStore(Protocol):
         ...
 
     def record_failure(
-        self, run_id: str, owner: str, *, code: str, category: str, retryable: bool
+        self,
+        run_id: str,
+        owner: str,
+        lease_until: float,
+        *,
+        code: str,
+        category: str,
+        retryable: bool,
     ) -> bool:
-        """run 을 끝낸 실패의 코드를 남긴다 (#1079) — ``owner`` 가 아직 소유자일 때만.
+        """run 을 끝낸 실패의 코드를 남긴다 (#1079) — ``owner`` 가 아직 소유자이고 만료가 같을 때만.
 
         재개 (``reopen`` · ``claim``) 가 지운다 — 남은 코드는 마지막 끝의 것이다.
         """
@@ -665,12 +672,22 @@ class InMemoryRunStore:
             return True
 
     def record_failure(
-        self, run_id: str, owner: str, *, code: str, category: str, retryable: bool
+        self,
+        run_id: str,
+        owner: str,
+        lease_until: float,
+        *,
+        code: str,
+        category: str,
+        retryable: bool,
     ) -> bool:
-        """실패 코드를 남긴다 — 소유자일 때만."""
+        """실패 코드를 남긴다 — 소유자이고 만료가 같을 때만.
+
+        같은 소유자가 다시 연 새 시도는 만료가 달라 앞선 시도의 늦은 쓰기가 닿지 않는다.
+        """
         with self._lock:
             existing = self._records.get(run_id)
-            if existing is None or existing.owner != owner:
+            if existing is None or existing.owner != owner or existing.lease_until != lease_until:
                 return False
             self._records[run_id] = RunRecord(
                 **{
@@ -1042,15 +1059,22 @@ class SqliteRunStore:
         return cursor.rowcount > 0
 
     def record_failure(
-        self, run_id: str, owner: str, *, code: str, category: str, retryable: bool
+        self,
+        run_id: str,
+        owner: str,
+        lease_until: float,
+        *,
+        code: str,
+        category: str,
+        retryable: bool,
     ) -> bool:
-        """실패 코드를 남긴다 — 소유자일 때만, 한 UPDATE 라 프로세스 사이에도 원자적."""
+        """실패 코드를 남긴다 — 소유자이고 만료가 같을 때만 (한 UPDATE 라 원자적)."""
         try:
             with self._lock:
                 cursor = self._conn.execute(
                     "UPDATE runs SET error_code = ?, error_category = ?, error_retryable = ?"
-                    " WHERE run_id = ? AND owner = ?",
-                    (code, category, int(retryable), run_id, owner),
+                    " WHERE run_id = ? AND owner = ? AND lease_until = ?",
+                    (code, category, int(retryable), run_id, owner, lease_until),
                 )
         except sqlite3.Error as err:
             raise _storage_error("run failure could not be recorded", err, run_id=run_id) from err

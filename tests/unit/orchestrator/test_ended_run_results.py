@@ -195,15 +195,40 @@ async def test_a_driver_exception_records_internal_001(tmp_path):
 @pytest.mark.parametrize("make", [InMemoryRunStore, lambda: SqliteRunStore(path=":memory:")])
 def test_failure_code_is_owner_bound_kept_by_updates_and_cleared_on_reopen(make):
     store: RunStore = make()
-    store.upsert(RunRecord(run_id="r", graph="g", mode="mission", status="running", owner="a"))
+    store.upsert(
+        RunRecord(
+            run_id="r", graph="g", mode="mission", status="running", owner="a", lease_until=50.0
+        )
+    )
     kwargs = {"code": "LLM_003", "category": "model", "retryable": True}
 
-    assert not store.record_failure("r", "b", **kwargs)
-    assert store.record_failure("r", "a", **kwargs)
+    assert not store.record_failure("r", "b", 50.0, **kwargs)
+    assert store.record_failure("r", "a", 50.0, **kwargs)
     # 핸들만 아는 갱신 (실패 코드 없음) 이 지우지 않는다
-    store.upsert(RunRecord(run_id="r", graph="g", mode="mission", status="failed", owner="a"))
+    store.upsert(
+        RunRecord(
+            run_id="r", graph="g", mode="mission", status="failed", owner="a", lease_until=50.0
+        )
+    )
     assert store.get("r").error_code == "LLM_003"
     assert store.get("r").error_retryable is True
 
     assert store.reopen("r", "a", 100.0, now=0.0)
     assert (store.get("r").error_code, store.get("r").error_retryable) == ("", False)
+
+
+@pytest.mark.parametrize("make", [InMemoryRunStore, lambda: SqliteRunStore(path=":memory:")])
+def test_a_late_failure_write_does_not_land_on_a_reopened_attempt(make):
+    """같은 소유자가 다시 연 run 에 앞선 시도의 늦은 실패 코드가 얹히지 않는다."""
+    store: RunStore = make()
+    store.upsert(
+        RunRecord(
+            run_id="r", graph="g", mode="mission", status="failed", owner="a", lease_until=50.0
+        )
+    )
+    assert store.reopen("r", "a", 100.0, now=60.0)
+
+    late = store.record_failure("r", "a", 50.0, code="LLM_003", category="model", retryable=True)
+
+    assert not late
+    assert (store.get("r").status, store.get("r").error_code) == ("running", "")
