@@ -39,7 +39,7 @@
 | 선언 볼륨 | `aaestro-<agent>.<volume>`, artifact local 볼륨 `aaestro-<agent>.artifacts` | `src/aaestro/core/manifest.py:855` |
 | local 기억 | space id `local:<agent>:<alias>`, 그리고 `agent` 열 (출처) | `src/aaestro/access/baselines.py:209`, `src/aaestro/memory/store.py:31-43` |
 | 커스텀 이미지 재료 · 빌드 기록 | 기본키 `(agent, version)`, 이미지 태그 `aaestro/agent-<agent>:<version>` | `src/aaestro/materials.py:182-187`, `src/aaestro/runtime/images.py:211-213`, `:469-479` |
-| 권한 규칙 (부여) | `rules.agent` | `src/aaestro/access/store.py:336-350` |
+| 권한 규칙 (부여 · 회수 · 물어보기) | `rules.agent`, `a2a` · local `memory` 의 `rules.target`, `rules.decided_by` / `requested_by`, `pending_asks.agent` | `src/aaestro/access/store.py:297-350` |
 | 신원 | `identities.agent`, `identities.graph` (배포가 다시 발급) | `src/aaestro/access/store.py:317-324` |
 | 배포 | `deployments.graph`, `container_names.agent` | `src/aaestro/runtime/deployments.py:321-342` |
 | run | `runs.graph` | `src/aaestro/orchestrator/runstore.py:33-35` |
@@ -80,15 +80,17 @@ compose 명령은 [site.md](site.md) 2절의 `site()` 함수로 돌린다. `SITE
    확인: 이름만 본다 (값은 `cat` 하지 않는다). 모드 `drwx------` · `-rw-------`, 소유자 uid 1000.
 
 4. **볼륨.** 있는 옛 볼륨마다 (`docker volume ls --filter name=aaestro-<옛 이름>.`) 새 이름으로 복사한다.
-   소유권을 지키려면 `--user 0` 이 필요하다 (볼륨 내용은 uid 1000 소유). `claude-code` artifact 볼륨 예:
+   소유권을 지키려면 `--user 0` 이 필요하다 (볼륨 내용은 uid 1000 소유). 이미지의 entrypoint 는 에이전트 데몬
+   (`python -m aaestro.agentd`, `deployments/docker/agent-base.Dockerfile`) 이라 `--entrypoint sh` 로 바꾼다 — `sh` ·
+   `cp` · `find` · `md5sum` 은 `python:3.12-slim` base 에 있다. `claude-code` artifact 볼륨 예:
 
    ```bash
    OLD=aaestro-claude-code.artifacts; NEW=aaestro-01mahhb0e23cht4wvny9h03mfe.artifacts
    docker volume create "$NEW"
-   docker run --rm --user 0 -v "$OLD":/from:ro -v "$NEW":/to aaestro/agent-base:0.1.0 \
-     sh -c 'cp -a /from/. /to/'
-   docker run --rm -v "$OLD":/a:ro -v "$NEW":/b:ro aaestro/agent-base:0.1.0 \
-     sh -c 'cd /a && find . | sort | md5sum; cd /b && find . | sort | md5sum'
+   docker run --rm --user 0 --entrypoint sh -v "$OLD":/from:ro -v "$NEW":/to \
+     aaestro/agent-base:0.1.0 -c 'cp -a /from/. /to/'
+   docker run --rm --entrypoint sh -v "$OLD":/a:ro -v "$NEW":/b:ro aaestro/agent-base:0.1.0 \
+     -c 'cd /a && find . | sort | md5sum; cd /b && find . | sort | md5sum'
    ```
 
    확인: 두 체크섬이 같다. `aaestro-<옛 이름>.<name>` 볼륨마다 반복한다. 그룹 · global artifact 볼륨
@@ -124,17 +126,45 @@ compose 명령은 [site.md](site.md) 2절의 `site()` 함수로 돌린다. `SITE
    (서비스 안의 `SpaceIndex` 재구성뿐) — 그 명령을 적은 문서가 코드보다 앞서 있다.
 
 6. **권한 규칙 · 신원.** 접근 저장소 (`control-data` 볼륨의 `/var/lib/aaestro/access.db`,
-   `configs/site.yaml` 의 `access_store`) 가 부여와 만료 있는 결정을 에이전트 키로 쥔다. 신원 · 티켓은 새 배포가
-   다시 발급하므로 할 일이 없다. 부여 (`rules`) 는 기억과 같이, control plane 을 세운 채 옮긴다:
+   `configs/site.yaml` 의 `access_store`) 가 부여 · 회수 · 물어보기를 에이전트 키로 쥔다
+   (`src/aaestro/access/store.py:297-350`). 기록은 대상이 정확히 같은 요청에만 맞으므로 (`Rule.covers`,
+   `src/aaestro/access/model.py:145`) `rules.agent` 만이 아니라 대상 (target) 안의 키도 옮겨야 한다 — 아니면 회수가
+   조용히 풀린다. 키가 든 대상:
+
+   | 종류 | 대상 | 키가 드나 | 근거 |
+   |---|---|---|---|
+   | `a2a` | 피호출자 에이전트 | 예 — 대상 전체 | `src/aaestro/access/baselines.py:258-268` |
+   | `memory` | `local:<agent>:<alias>` | 예 — local space | `src/aaestro/access/baselines.py:209` |
+   | `memory` | `group:<group>:<alias>`, `global:global:<alias>`, `run:<run_id>:<alias>` | 아니오 | `src/aaestro/access/baselines.py:38-47` |
+   | `mcp_tool` | `server/tool` | 아니오 | `src/aaestro/access/baselines.py:527` |
+   | `egress` | `host[:port]` | 아니오 | |
+   | `model`, `decision` | provider 이름 | 아니오 | |
+
+   그 밖의 열: `rules.decided_by` / `rules.requested_by` 에 권한 에이전트의 키가 들 수 있고, `pending_asks.agent` 는
+   붙잡힌 호출의 에이전트다 (그 대상은 `mcp_tool` · `egress` 뿐이고 `decided_by` 는 `operator` · `system:timeout`).
+   신원 · 티켓은 새 배포가 다시 발급하고 `verified_tickets` 는 해시만 쥐므로 할 일이 없다. control plane 을 세운 채
+   에이전트마다 한 번씩 (이 저장소에는 `UPDATE` 트리거가 없다):
 
    ```sql
+   BEGIN;
    UPDATE rules SET agent = '<새 키>' WHERE agent = '<옛 이름>';
-   UPDATE rules SET decided_by = '<새 키>' WHERE decided_by = '<옛 이름>';  -- permission-agent
+   UPDATE rules SET target = '<새 키>' WHERE kind = 'a2a' AND target = '<옛 이름>';
+   UPDATE rules SET target = 'local:<새 키>:' || substr(target, length('local:<옛 이름>:') + 1)
+     WHERE kind = 'memory' AND target LIKE 'local:<옛 이름>:%';
+   UPDATE rules SET decided_by = '<새 키>' WHERE decided_by = '<옛 이름>';
    UPDATE rules SET requested_by = '<새 키>' WHERE requested_by = '<옛 이름>';
+   UPDATE pending_asks SET agent = '<새 키>' WHERE agent = '<옛 이름>';
+   COMMIT;
    ```
 
-   설정 파일의 `access_stewards: [permission-agent]` 도 권한 에이전트의 새 키로 바꾼다. 확인:
-   `SELECT count(*) FROM rules WHERE agent = '<옛 이름>'` 가 0.
+   설정 파일의 `access_stewards: [permission-agent]` 도 권한 에이전트의 새 키로 바꾼다. 확인 — 넷 다 0:
+
+   ```sql
+   SELECT count(*) FROM rules WHERE agent = '<옛 이름>' OR decided_by = '<옛 이름>' OR requested_by = '<옛 이름>';
+   SELECT count(*) FROM rules WHERE kind = 'a2a' AND target = '<옛 이름>';
+   SELECT count(*) FROM rules WHERE kind = 'memory' AND target LIKE 'local:<옛 이름>:%';
+   SELECT count(*) FROM pending_asks WHERE agent = '<옛 이름>';
+   ```
 
 7. **control plane · Memory Service 기동.** `site start control-plane memory-service`. 다음 단계는 2단계에서 세운
    control API 를 부른다. 확인: `curl -s http://127.0.0.1:8700/v1/health` 가 답하고 5단계의 기억 검색이 옛 항목을 찾는다.

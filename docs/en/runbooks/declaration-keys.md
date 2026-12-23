@@ -41,7 +41,7 @@ declaration keys and did not change. Group names did not change either.
 | Declared volumes | `aaestro-<agent>.<volume>`, artifact local volume `aaestro-<agent>.artifacts` | `src/aaestro/core/manifest.py:855` |
 | Local memory | space id `local:<agent>:<alias>`, and the `agent` column (provenance) | `src/aaestro/access/baselines.py:209`, `src/aaestro/memory/store.py:31-43` |
 | Custom image materials and build records | primary key `(agent, version)`, image tag `aaestro/agent-<agent>:<version>` | `src/aaestro/materials.py:182-187`, `src/aaestro/runtime/images.py:211-213`, `:469-479` |
-| Permission rules (grants) | `rules.agent` | `src/aaestro/access/store.py:336-350` |
+| Permission rules (grants, revocations, asks) | `rules.agent`, `rules.target` for `a2a` and local `memory`, `rules.decided_by` / `requested_by`; `pending_asks.agent` | `src/aaestro/access/store.py:297-350` |
 | Identities | `identities.agent`, `identities.graph` (re-issued by a deploy) | `src/aaestro/access/store.py:317-324` |
 | Deployments | `deployments.graph`, `container_names.agent` | `src/aaestro/runtime/deployments.py:321-342` |
 | Runs | `runs.graph` | `src/aaestro/orchestrator/runstore.py:33-35` |
@@ -85,15 +85,17 @@ Run the compose commands through the `site()` function from [site.md](site.md) s
 
 4. **Volumes.** For every old volume that exists (`docker volume ls --filter name=aaestro-<old>.`),
    copy it into the new name. `--user 0` is needed to keep the ownership (the volume content is
-   uid 1000). Example for the `claude-code` artifact volume:
+   uid 1000). The image's entrypoint is the agent daemon (`python -m aaestro.agentd`,
+   `deployments/docker/agent-base.Dockerfile`), so `--entrypoint sh` replaces it; `sh`, `cp`, `find`
+   and `md5sum` come from the `python:3.12-slim` base. Example for the `claude-code` artifact volume:
 
    ```bash
    OLD=aaestro-claude-code.artifacts; NEW=aaestro-01mahhb0e23cht4wvny9h03mfe.artifacts
    docker volume create "$NEW"
-   docker run --rm --user 0 -v "$OLD":/from:ro -v "$NEW":/to aaestro/agent-base:0.1.0 \
-     sh -c 'cp -a /from/. /to/'
-   docker run --rm -v "$OLD":/a:ro -v "$NEW":/b:ro aaestro/agent-base:0.1.0 \
-     sh -c 'cd /a && find . | sort | md5sum; cd /b && find . | sort | md5sum'
+   docker run --rm --user 0 --entrypoint sh -v "$OLD":/from:ro -v "$NEW":/to \
+     aaestro/agent-base:0.1.0 -c 'cp -a /from/. /to/'
+   docker run --rm --entrypoint sh -v "$OLD":/a:ro -v "$NEW":/b:ro aaestro/agent-base:0.1.0 \
+     -c 'cd /a && find . | sort | md5sum; cd /b && find . | sort | md5sum'
    ```
 
    Check: the two checksums are equal. Repeat for each `aaestro-<old>.<name>` volume. The group
@@ -133,18 +135,48 @@ Run the compose commands through the `site()` function from [site.md](site.md) s
    (only `SpaceIndex` rebuild inside the service); the documents that mention it are ahead of it.
 
 6. **Permission rules and identities.** The access store (`/var/lib/aaestro/access.db` in the
-   `control-data` volume, `access_store` in `configs/site.yaml`) holds grants and expiring
-   decisions by agent key. Identities and tickets are re-issued by the new deployment — nothing
-   to do. Move the grants (`rules`) the same way as memory, with the control plane stopped:
+   `control-data` volume, `access_store` in `configs/site.yaml`) holds grants, revocations and
+   asks by agent key (`src/aaestro/access/store.py:297-350`). A rule only matches a request whose
+   target is exactly its own (`Rule.covers`, `src/aaestro/access/model.py:145`), so the key has to
+   move in the target too, not only in `rules.agent` — otherwise a revocation silently stops
+   applying. Which targets carry a key:
+
+   | Kind | Target | Carries a key | Evidence |
+   |---|---|---|---|
+   | `a2a` | the callee agent | yes — the whole target | `src/aaestro/access/baselines.py:258-268` |
+   | `memory` | `local:<agent>:<alias>` | yes — local spaces | `src/aaestro/access/baselines.py:209` |
+   | `memory` | `group:<group>:<alias>`, `global:global:<alias>`, `run:<run_id>:<alias>` | no | `src/aaestro/access/baselines.py:38-47` |
+   | `mcp_tool` | `server/tool` | no | `src/aaestro/access/baselines.py:527` |
+   | `egress` | `host[:port]` | no | |
+   | `model`, `decision` | provider name | no | |
+
+   Other columns: `rules.decided_by` / `rules.requested_by` can hold the permission agent's key;
+   `pending_asks.agent` holds the agent of a held call (its target is only `mcp_tool` / `egress`,
+   its `decided_by` is `operator` or `system:timeout`). Identities and tickets are re-issued by
+   the new deployment, and `verified_tickets` holds hashes only — nothing to do there. With the
+   control plane stopped, once per agent (the store has no `UPDATE` trigger):
 
    ```sql
+   BEGIN;
    UPDATE rules SET agent = '<new>' WHERE agent = '<old>';
-   UPDATE rules SET decided_by = '<new>' WHERE decided_by = '<old>';  -- permission-agent
+   UPDATE rules SET target = '<new>' WHERE kind = 'a2a' AND target = '<old>';
+   UPDATE rules SET target = 'local:<new>:' || substr(target, length('local:<old>:') + 1)
+     WHERE kind = 'memory' AND target LIKE 'local:<old>:%';
+   UPDATE rules SET decided_by = '<new>' WHERE decided_by = '<old>';
    UPDATE rules SET requested_by = '<new>' WHERE requested_by = '<old>';
+   UPDATE pending_asks SET agent = '<new>' WHERE agent = '<old>';
+   COMMIT;
    ```
 
    Also change `access_stewards: [permission-agent]` in the settings file to the new key of the
-   permission agent. Check: `SELECT count(*) FROM rules WHERE agent = '<old>'` is 0.
+   permission agent. Check — all four are 0:
+
+   ```sql
+   SELECT count(*) FROM rules WHERE agent = '<old>' OR decided_by = '<old>' OR requested_by = '<old>';
+   SELECT count(*) FROM rules WHERE kind = 'a2a' AND target = '<old>';
+   SELECT count(*) FROM rules WHERE kind = 'memory' AND target LIKE 'local:<old>:%';
+   SELECT count(*) FROM pending_asks WHERE agent = '<old>';
+   ```
 
 7. **Start the control plane and Memory Service.** `site start control-plane memory-service`. The
    next step calls the control API, which was stopped in step 2. Check: `curl -s http://127.0.0.1:8700/v1/health`
