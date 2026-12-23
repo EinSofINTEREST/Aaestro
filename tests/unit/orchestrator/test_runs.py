@@ -18,6 +18,7 @@ from aaestro.orchestrator.runs import RoutedClients, RunService
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunResult, RunSubmitter
 from aaestro.runtime.deployments import DeploymentRecord, DeploymentStatus
+from tests.fixtures.keys import ECHO, PLANNER, RESEARCHER
 from tests.fixtures.topologies import make_mission, make_service
 
 
@@ -329,8 +330,8 @@ async def test_routed_clients_pin_a_node_task_to_one_replica_by_its_id():
     await launch_replicas(launcher, 2)
     clients = RoutedClients(launcher)
 
-    assert {id(clients.for_task("echo", "t-1")) for _ in range(4)} == {
-        id(launcher.route("echo", key="t-1"))
+    assert {id(clients.for_task(ECHO, "t-1")) for _ in range(4)} == {
+        id(launcher.route(ECHO, key="t-1"))
     }
     assert clients.for_task("planner", "t-1") is None
 
@@ -636,7 +637,7 @@ async def test_a_submitted_mission_records_the_participation_snapshot_first(part
     found = store.get(record.run_id)
     assert found.status == "completed", "드라이버의 뒤 기록까지 지난 뒤에도"
     assert dict(found.memory_spaces) == {"scratch": "memorysets/run-scratch@0.1.0"}
-    assert found.agents == ("planner", "researcher")
+    assert found.agents == (PLANNER, RESEARCHER)
     assert found.graph_version == mission.metadata.version
 
 
@@ -721,12 +722,12 @@ async def test_node_tasks_of_each_run_go_only_to_their_deployments_replicas():
     clients = RoutedClients(launcher, store=store)
 
     for run_id, deployment in (("r-a", "dep-a"), ("r-b", "dep-b")):
-        own = {id(r.client) for r in launcher.replicas_of("echo", deployment=deployment)}
-        picked = {id(clients.for_task("echo", f"t-{n}", run_id=run_id)) for n in range(16)}
+        own = {id(r.client) for r in launcher.replicas_of(ECHO, deployment=deployment)}
+        picked = {id(clients.for_task(ECHO, f"t-{n}", run_id=run_id)) for n in range(16)}
         assert picked <= own
     # 배포 안 레플리카 사이의 rendezvous 고정은 그대로다 (#743)
-    assert clients.for_task("echo", "t-1", run_id="r-a") is launcher.route(
-        "echo", key="t-1", deployment="dep-a"
+    assert clients.for_task(ECHO, "t-1", run_id="r-a") is launcher.route(
+        ECHO, key="t-1", deployment="dep-a"
     )
 
 
@@ -866,9 +867,9 @@ async def test_without_a_run_store_routing_keeps_the_launchers_name_rule():
     """테스트 · 단독 실행 배선 (store 없음) — 배포가 하나면 그 배포로 간다."""
     launcher = await _launched_in("dep-a")
 
-    client = RoutedClients(launcher).for_task("echo", "t-1", run_id="r-1")
+    client = RoutedClients(launcher).for_task(ECHO, "t-1", run_id="r-1")
 
-    assert client is launcher.route("echo", key="t-1", deployment="dep-a")
+    assert client is launcher.route(ECHO, key="t-1", deployment="dep-a")
 
 
 async def _launched_in(*deployments: str):

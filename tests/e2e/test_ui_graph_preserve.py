@@ -16,6 +16,7 @@ from aaestro.core.topology import GraphTopology
 from aaestro.ui import UI_ROOT
 from tests.e2e.test_stack import requires_docker
 from tests.e2e.test_ui_browser import browser  # noqa: F401 — 같은 브라우저 fixture 를 쓴다
+from tests.fixtures.keys import PLANNER, WRITER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -42,7 +43,7 @@ DECLARATION = {
         "nodes": [
             {
                 "id": "writer",
-                "agent": "agents/writer@0.4.0",
+                "agent": f"agents/{WRITER}@0.4.0",
                 "input_map": {"query": "state.query"},
                 "output_map": {"draft": "output.draft"},
                 "retry": 2,
@@ -52,7 +53,7 @@ DECLARATION = {
             {"id": "sub", "graph": "graphs/sub-review@1.0.0", "retry": 1},
             {
                 "id": "extra",
-                "agent": "agents/planner@0.4.0",
+                "agent": f"agents/{PLANNER}@0.4.0",
                 "retry": 4,
                 # 키의 유무가 의미다 — null 은 "아래 계층 값을 지운다" 이다
                 "model": {
@@ -88,12 +89,12 @@ UNTOUCHED_FORM = {
     "nodes": [
         {
             "id": "writer",
-            "agent": "agents/writer@0.4.0",
+            "agent": f"agents/{WRITER}@0.4.0",
             "inputText": "query=state.query",
             "outputText": "draft=output.draft",
         },
         {"id": "sub", "agent": "", "inputText": "", "outputText": ""},
-        {"id": "extra", "agent": "agents/planner@0.4.0", "inputText": "", "outputText": ""},
+        {"id": "extra", "agent": f"agents/{PLANNER}@0.4.0", "inputText": "", "outputText": ""},
     ],
     "edges": [
         {"from": "START", "to": "writer", "condition": "", "maxIterations": ""},
@@ -162,7 +163,7 @@ def test_form_values_win_over_the_original(page):
     form["mode"] = "mission"
     form["goal"] = "done"
     form["nodes"][0]["inputText"] = ""
-    form["nodes"][0]["agent"] = "agents/writer@0.5.0"
+    form["nodes"][0]["agent"] = f"agents/{WRITER}@0.5.0"
     form["edges"][1]["condition"] = ""
     form["edges"][1]["maxIterations"] = ""
     form["connections"] = []
@@ -172,7 +173,7 @@ def test_form_values_win_over_the_original(page):
     assert topology.spec.service is None
     assert topology.spec.goal == "done"
     writer = topology.spec.nodes[0]
-    assert (writer.agent, writer.input_map) == ("agents/writer@0.5.0", {})
+    assert (writer.agent, writer.input_map) == (f"agents/{WRITER}@0.5.0", {})
     assert (writer.retry, writer.timeout_s) == (2, 90)
     assert topology.spec.edges[1].condition is None
     assert topology.spec.edges[1].max_iterations is None
@@ -209,18 +210,18 @@ def test_a_node_renamed_in_the_form_does_not_inherit_the_old_declaration(page):
 
 def test_picking_an_agent_for_a_subgraph_node_replaces_the_subgraph(page):
     form = copy.deepcopy(UNTOUCHED_FORM)
-    form["nodes"][1]["agent"] = "agents/planner@0.4.0"
+    form["nodes"][1]["agent"] = f"agents/{PLANNER}@0.4.0"
 
     sub = {n.id: n for n in valid(patch(page, ORIGINAL, form)).spec.nodes}["sub"]
 
-    assert (sub.agent, sub.graph) == ("agents/planner@0.4.0", None)
+    assert (sub.agent, sub.graph) == (f"agents/{PLANNER}@0.4.0", None)
 
 
 def test_renaming_does_not_carry_the_hidden_declarations(page):
     """폼에 보이지 않는 선언이 다른 이름의 새 그래프로 복제되지 않는다."""
     # 서브그래프 노드의 대상(`graph`)도 숨은 선언이라 복제되지 않는다 — 에이전트를 고르게 한다
     nodes = [dict(n) for n in UNTOUCHED_FORM["nodes"]]
-    nodes[1]["agent"] = "agents/planner@0.4.0"
+    nodes[1]["agent"] = f"agents/{PLANNER}@0.4.0"
     form = {**UNTOUCHED_FORM, "name": "copy", "nodes": nodes}
 
     renamed = patch(page, ORIGINAL, form)
@@ -254,7 +255,7 @@ def test_a_new_graph_is_assembled_from_the_form_alone(page):
     assert set(patched["spec"]) == {"mode", "goal", "state", "nodes", "edges", "connections"}
     assert patched["spec"]["nodes"][0] == {
         "id": "writer",
-        "agent": "agents/writer@0.4.0",
+        "agent": f"agents/{WRITER}@0.4.0",
         "input_map": {"query": "state.query"},
         "output_map": {"draft": "output.draft"},
     }

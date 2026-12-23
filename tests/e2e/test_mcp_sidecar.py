@@ -42,6 +42,7 @@ from tests.e2e.test_egress import (
     succeeded,
 )
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import PLANNER, RESEARCHER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -53,7 +54,7 @@ def workspace(tmp_path: Path) -> Path:
         shutil.copytree(REPO_ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     for path in [root, *root.rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
-    manifest_path = root / "agents" / "researcher" / "manifest.yaml"
+    manifest_path = root / "agents" / RESEARCHER / "manifest.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     manifest["spec"]["mcp"] = {
         "servers": [
@@ -83,7 +84,7 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
 def test_without_the_proxy_only_the_owner_joins_its_sidecar_network(plane):
     status, record = api("POST", "/v1/deployments", {"graph": GRAPH})
     assert status == 201, record
-    researcher, planner = agent_container("researcher"), agent_container("planner")
+    researcher, planner = agent_container(RESEARCHER), agent_container(PLANNER)
     sidecar, sidecar_net = sidecar_names(record["deployment_id"])
 
     assert networks_of(sidecar) == {sidecar_net}
@@ -142,7 +143,7 @@ def test_a_session_that_cannot_reconnect_makes_the_agent_unhealthy_and_restarted
     """재연결을 소진한 필수 MCP 세션을 가진 에이전트가 Ready 로 남으면 안 된다 (#311)."""
     status, record = api("POST", "/v1/deployments", {"graph": GRAPH})
     assert status == 201, record
-    researcher = agent_container("researcher")
+    researcher = agent_container(RESEARCHER)
     sidecar, _ = sidecar_names(record["deployment_id"])
     assert run_in(researcher, HEALTH) == "healthy"
     before = container_id(researcher)

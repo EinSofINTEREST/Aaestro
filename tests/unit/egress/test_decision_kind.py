@@ -23,7 +23,10 @@ from aaestro.orchestrator.__main__ import _access_registry
 from aaestro.orchestrator.control import create_app as control_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import STEWARD, agent, group, write
+from tests.fixtures.keys import KEY_1, KEY_2, KEY_3
 from tests.unit.egress.test_decision import JEV, KEY, env
+
+SNEAKY, TRIAGER, PLAIN = KEY_1, KEY_2, KEY_3
 
 ENFORCER = "enforcer-token"
 LEGACY = "jev.decision.invalid"
@@ -43,12 +46,12 @@ def _deciding(name: str) -> dict:
 class Stack:
     def __init__(self, root: Path) -> None:
         # spec.decision 없이 egress 에 #595 의 논리 이름만 적은 에이전트 — 매니페스트 검증은 통과
-        sneaky = agent("sneaky")
+        sneaky = agent(SNEAKY)
         sneaky["spec"]["runtime"] = {"egress": [LEGACY]}
-        write(root / "agents" / "sneaky" / "manifest.yaml", sneaky)
-        write(root / "agents" / "triager" / "manifest.yaml", _deciding("triager"))
+        write(root / "agents" / SNEAKY / "manifest.yaml", sneaky)
+        write(root / "agents" / TRIAGER / "manifest.yaml", _deciding(TRIAGER))
         # spec.decision 없는 그룹 멤버 — 상한 egress 에 #595 의 논리 이름과 맨 provider 이름
-        write(root / "agents" / "plain" / "manifest.yaml", agent("plain", "research"))
+        write(root / "agents" / PLAIN / "manifest.yaml", agent(PLAIN, "research"))
         write(root / "agents" / STEWARD / "manifest.yaml", agent(STEWARD))
         # 맨 이름 jev 도 넣는다 — decision 이 상한 egress 를 읽으면 부여가 통과해 버리게
         ceiling = {"max_ttl_s": 600, "egress": [LEGACY, "jev"]}
@@ -117,11 +120,11 @@ def _refused(answer: httpx.Response, stack: Stack) -> None:
 
 
 async def test_an_egress_name_alone_does_not_open_the_decision_termination(stack):
-    _refused(await stack.call("sneaky"), stack)
+    _refused(await stack.call(SNEAKY), stack)
 
 
 async def test_a_declared_decision_provider_passes_and_gets_the_operator_key(stack):
-    answer = await stack.call("triager")
+    answer = await stack.call(TRIAGER)
 
     assert answer.status_code == 200
     [sent] = stack.upstream_seen
@@ -132,30 +135,30 @@ async def test_a_ceiling_egress_grant_does_not_open_the_decision_termination(sta
     """상한 egress 의 #595 이름으로 받은 부여는 egress 일 뿐 — 옛 부여는 잇지 않는다."""
     steward = stack.registry.issue_identity(STEWARD, "dep-steward")
     stack.registry.grant(
-        steward, "plain", ResourceKind.EGRESS, LEGACY,
-        ttl_s=60, reason="r", requested_by="plain",
+        steward, PLAIN, ResourceKind.EGRESS, LEGACY,
+        ttl_s=60, reason="r", requested_by=PLAIN,
     )  # fmt: skip
 
-    assert stack.registry.decide("plain", ResourceKind.EGRESS, LEGACY).allowed
-    assert not stack.registry.decide("plain", ResourceKind.DECISION, "jev").allowed
-    _refused(await stack.call("plain"), stack)
+    assert stack.registry.decide(PLAIN, ResourceKind.EGRESS, LEGACY).allowed
+    assert not stack.registry.decide(PLAIN, ResourceKind.DECISION, "jev").allowed
+    _refused(await stack.call(PLAIN), stack)
 
 
 async def test_a_revocation_left_on_the_old_egress_name_still_cuts_the_decision(stack):
     """업그레이드가 #595 시절의 회수를 조용히 풀지 않는다."""
-    rule = stack.registry.revoke("triager", ResourceKind.EGRESS, LEGACY, reason="before #740")
+    rule = stack.registry.revoke(TRIAGER, ResourceKind.EGRESS, LEGACY, reason="before #740")
 
-    _refused(await stack.call("triager"), stack)
+    _refused(await stack.call(TRIAGER), stack)
 
     stack.registry.lift(rule.rule_id)
-    assert (await stack.call("triager")).status_code == 200
+    assert (await stack.call(TRIAGER)).status_code == 200
 
 
 def test_the_operator_can_revoke_a_declared_decision_provider(stack):
-    assert stack.registry.decide("triager", ResourceKind.DECISION, "jev").allowed
-    stack.registry.revoke("triager", ResourceKind.DECISION, "jev", reason="test")
+    assert stack.registry.decide(TRIAGER, ResourceKind.DECISION, "jev").allowed
+    stack.registry.revoke(TRIAGER, ResourceKind.DECISION, "jev", reason="test")
 
-    assert not stack.registry.decide("triager", ResourceKind.DECISION, "jev").allowed
+    assert not stack.registry.decide(TRIAGER, ResourceKind.DECISION, "jev").allowed
 
 
 def test_the_permission_agent_cannot_grant_a_decision_provider(stack):
@@ -164,9 +167,9 @@ def test_the_permission_agent_cannot_grant_a_decision_provider(stack):
 
     with pytest.raises(AaestroError) as exc_info:
         stack.registry.grant(
-            steward, "plain", ResourceKind.DECISION, "jev",
-            ttl_s=60, reason="r", requested_by="plain",
+            steward, PLAIN, ResourceKind.DECISION, "jev",
+            ttl_s=60, reason="r", requested_by=PLAIN,
         )  # fmt: skip
 
     assert exc_info.value.code == ErrorCode.ACC_003
-    assert not stack.registry.decide("plain", ResourceKind.DECISION, "jev").allowed
+    assert not stack.registry.decide(PLAIN, ResourceKind.DECISION, "jev").allowed

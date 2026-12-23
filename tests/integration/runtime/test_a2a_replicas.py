@@ -21,21 +21,23 @@ import yaml
 
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
+from aaestro.core.identifiers import new_ulid
 from aaestro.runtime.deployments import DeploymentManager, SqliteDeploymentStore
 from aaestro.runtime.docker.client import SdkDockerClient
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.ports import A2APortAllocator
+from tests.fixtures.keys import ECHO
 
 pytestmark = pytest.mark.integration
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # 동시 실행 (CI 두 잡 · 로컬 두 세션) 이 서로의 컨테이너를 건드리지 않도록 이름마다 접미사
 RUN = uuid.uuid4().hex[:8]
-CALLER = f"rcaller-{RUN}"
-CALLEE = f"rcallee-{RUN}"
+CALLER = new_ulid()
+CALLEE = new_ulid()
 PROMPTSET = f"replicas-{RUN}"
-GRAPH = f"replicas-{RUN}"
+GRAPH = new_ulid()
 NETWORK = f"aaestro-net-replicas-{RUN}"
 READY_S = 90.0
 TASKS = 32
@@ -58,7 +60,7 @@ def docker(*args: str) -> str:
 
 
 def _agent(name: str, image: str, replicas: int) -> dict:
-    doc = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text())
+    doc = yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text())
     doc["metadata"]["name"] = name
     doc["spec"]["promptset"]["ref"] = f"promptsets/{PROMPTSET}@0.1.0"
     doc["spec"]["a2a"] = {"enabled": True}

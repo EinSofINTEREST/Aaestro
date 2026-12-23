@@ -23,6 +23,7 @@ from aaestro.orchestrator.state import DeliveryTarget, deliver_inputs
 from aaestro.orchestrator.state_artifacts import delivered_key
 from aaestro.orchestrator.submit import RunSubmitter
 from tests.fixtures.fake_runtime import FakeRuntime
+from tests.fixtures.keys import RESEARCH_PIPELINE
 from tests.fixtures.topologies import make_mission, make_service
 
 BIG = "x" * 4000  # 1000 토큰
@@ -62,7 +63,7 @@ def target(root, dep: str | None = "dep-1") -> DeliveryTarget:
 
 
 def original_path(root, *, run_id="run-1", dep="dep-1", agent="planner", data=BIG):
-    key = delivered_key("research-pipeline", run_id, "planner", data.encode())
+    key = delivered_key(RESEARCH_PIPELINE, run_id, "planner", data.encode())
     return delivered_root(root.resolve(), dep, agent) / DELIVERED_SCOPE / key
 
 
@@ -277,7 +278,7 @@ async def test_a_reference_that_would_not_shrink_the_value_writes_nothing(tmp_pa
     values = {"query": "x" * 300}
 
     out = await deliver_inputs(
-        node, values, graph="research-pipeline", run_id="run-1", delivery=target(tmp_path)
+        node, values, graph=RESEARCH_PIPELINE, run_id="run-1", delivery=target(tmp_path)
     )
 
     assert out == values

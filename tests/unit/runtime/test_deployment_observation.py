@@ -37,7 +37,7 @@ from tests.fixtures.builders import launched_key
 from tests.fixtures.waiting import until
 from tests.unit.orchestrator.test_runs import FakeSubmitter
 from tests.unit.runtime import test_deployments as shared
-from tests.unit.runtime.test_deployments import NoSleep, TrackingDocker, running
+from tests.unit.runtime.test_deployments import ALPHA, BETA, TWO, NoSleep, TrackingDocker, running
 
 workspace = shared.workspace  # 같은 선언 작업 공간 (그래프 two · twice)
 
@@ -162,25 +162,25 @@ async def view(api, deployment_id: str) -> dict:
 
 
 async def test_an_unhealthy_replica_degrades_the_view_but_not_the_record(api, manager, store):
-    record = await manager.deploy("two")
-    lifecycle(manager, "alpha").transition(AgentState.UNHEALTHY)
+    record = await manager.deploy(TWO)
+    lifecycle(manager, ALPHA).transition(AgentState.UNHEALTHY)
 
     body = await view(api, record.deployment_id)
 
     assert body["status"] == DEGRADED
-    assert states(body) == {"alpha": ReplicaState.UNHEALTHY, "beta": ReplicaState.READY}
+    assert states(body) == {ALPHA: ReplicaState.UNHEALTHY, BETA: ReplicaState.READY}
     assert store.get(record.deployment_id).status == DeploymentStatus.READY
     listed = (await api.get("/v1/deployments")).json()["items"]
     assert [d["status"] for d in listed] == [DEGRADED]
 
 
 async def test_recovery_turns_the_view_back_to_ready_without_writing(api, manager, store):
-    record = await manager.deploy("two")
-    lifecycle(manager, "alpha").transition(AgentState.UNHEALTHY)
+    record = await manager.deploy(TWO)
+    lifecycle(manager, ALPHA).transition(AgentState.UNHEALTHY)
     await view(api, record.deployment_id)
     writes = len(store.written)
 
-    lifecycle(manager, "alpha").transition(AgentState.READY)
+    lifecycle(manager, ALPHA).transition(AgentState.READY)
     body = await view(api, record.deployment_id)
 
     assert body["status"] == DeploymentStatus.READY
@@ -193,13 +193,13 @@ async def test_recovery_turns_the_view_back_to_ready_without_writing(api, manage
 
 
 async def test_a_replica_being_replaced_reads_absent_then_starting(api, manager):
-    record = await manager.deploy("two")
-    key = launched_key(manager.launcher, "alpha", 0)
+    record = await manager.deploy(TWO)
+    key = launched_key(manager.launcher, ALPHA, 0)
     launched = manager.launcher.launched.pop(key)  # `_replace` 가 자리를 비운 틈
     try:
         body = await view(api, record.deployment_id)
         assert body["status"] == DEGRADED
-        assert states(body)["alpha"] == ReplicaState.ABSENT
+        assert states(body)[ALPHA] == ReplicaState.ABSENT
     finally:
         manager.launcher.launched[key] = launched
 
@@ -208,22 +208,22 @@ async def test_a_replica_being_replaced_reads_absent_then_starting(api, manager)
     body = await view(api, record.deployment_id)
 
     assert body["status"] == DEGRADED
-    assert states(body)["alpha"] == ReplicaState.STARTING
+    assert states(body)[ALPHA] == ReplicaState.STARTING
 
 
 # --- 4 재시작 상한 -----------------------------------------------------------------------
 
 
 async def test_a_failed_replica_degrades_and_is_torn_down(api, manager, docker, workspace):
-    record = await manager.deploy("two")
-    lifecycle(manager, "alpha").transition(AgentState.UNHEALTHY)
-    lifecycle(manager, "alpha").transition(AgentState.FAILED)  # plan_restart 가 포기한 자리
+    record = await manager.deploy(TWO)
+    lifecycle(manager, ALPHA).transition(AgentState.UNHEALTHY)
+    lifecycle(manager, ALPHA).transition(AgentState.FAILED)  # plan_restart 가 포기한 자리
 
     body = await view(api, record.deployment_id)
     assert body["status"] == DEGRADED
-    assert states(body)["alpha"] == ReplicaState.FAILED
+    assert states(body)[ALPHA] == ReplicaState.FAILED
 
-    alpha = next(a.container_id for a in record.agents if a.name == "alpha")
+    alpha = next(a.container_id for a in record.agents if a.name == ALPHA)
     response = await api.delete(f"/v1/deployments/{record.deployment_id}")
     assert response.json()["status"] == DeploymentStatus.STOPPED
     # 저장된 상태가 ready 라 FAILED 단락을 타지 않는다 — 컨테이너가 실제로 멈춘다
@@ -237,7 +237,7 @@ async def test_a_failed_replica_degrades_and_is_torn_down(api, manager, docker, 
 async def test_a_reattached_replica_reads_starting_until_its_first_health(workspace, docker, gates):
     store = CountingStore()
     first = manager_for(workspace, docker, store)
-    record = await first.deploy("two")
+    record = await first.deploy(TWO)
     gates["health"].clear()  # 재부착한 감시의 첫 health 가 아직 돌아오지 않았다
     second = manager_for(workspace, docker, store)
     try:
@@ -248,8 +248,8 @@ async def test_a_reattached_replica_reads_starting_until_its_first_health(worksp
         assert set(observed.replicas) == {ReplicaState.STARTING}
 
         gates["health"].set()
-        await until(lambda: lifecycle(second, "alpha").accepts_tasks)
-        await until(lambda: lifecycle(second, "beta").accepts_tasks)
+        await until(lambda: lifecycle(second, ALPHA).accepts_tasks)
+        await until(lambda: lifecycle(second, BETA).accepts_tasks)
         observed = second.observe(second.get(record.deployment_id))
         assert observed.status == DeploymentStatus.READY
         assert set(observed.replicas) == {ReplicaState.READY}
@@ -262,8 +262,8 @@ async def test_a_reattached_replica_reads_starting_until_its_first_health(worksp
 async def test_a_lost_deployment_stays_lost_with_computed_replica_states(workspace, docker, gates):
     store = CountingStore()
     first = manager_for(workspace, docker, store)
-    record = await first.deploy("two")
-    alpha = next(a for a in record.agents if a.name == "alpha")
+    record = await first.deploy(TWO)
+    alpha = next(a for a in record.agents if a.name == ALPHA)
     docker.remove(alpha.container_id)
     gates["health"].clear()
     second = manager_for(workspace, docker, store)
@@ -274,7 +274,7 @@ async def test_a_lost_deployment_stays_lost_with_computed_replica_states(workspa
         assert observed.status == DeploymentStatus.LOST
         by_name = dict(zip((a.name for a in record.agents), observed.replicas, strict=True))
         # lost 배포의 레플리카는 붙었던 beta 도 놓였다 (#659) — 쥔 레플리카가 없다, 모른다가 아니다
-        assert by_name == {"alpha": ReplicaState.ABSENT, "beta": ReplicaState.ABSENT}
+        assert by_name == {ALPHA: ReplicaState.ABSENT, BETA: ReplicaState.ABSENT}
     finally:
         gates["health"].set()
         await second.launcher.stop_all()
@@ -289,7 +289,7 @@ async def test_without_supervision_the_replica_state_is_unknown_and_the_status_r
 ):
     store = CountingStore()
     first = manager_for(workspace, docker, store)
-    record = await first.deploy("two")
+    record = await first.deploy(TWO)
     unwatched = manager_for(workspace, docker, store, health_interval_s=None)
     try:
         await unwatched.reattach()  # 감시가 없으니 lifecycle 은 STARTING 에서 움직이지 않는다
@@ -306,11 +306,11 @@ async def test_without_supervision_the_replica_state_is_unknown_and_the_status_r
 
 
 async def test_draining_during_teardown_is_not_shown_as_degraded(api, manager, gates):
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
     gates["drain"].clear()
     teardown = asyncio.create_task(manager.teardown(record.deployment_id))
     try:
-        await until(lambda: lifecycle(manager, "alpha").state is AgentState.DRAINING)
+        await until(lambda: lifecycle(manager, ALPHA).state is AgentState.DRAINING)
 
         body = await view(api, record.deployment_id)
 
@@ -324,9 +324,9 @@ async def test_draining_during_teardown_is_not_shown_as_degraded(api, manager, g
 
 async def test_a_half_finished_teardown_shows_the_stopped_replica_absent(api, manager, monkeypatch):
     """두 번째 정지가 실패하면 기록은 lost 로 남고 (#623) 해체 표는 비워진다."""
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
     stop = manager.launcher.stop
-    broken = {"beta": True}
+    broken = {BETA: True}
 
     async def flaky(agent: str, *, deployment: str, replica: int | None = None) -> None:
         if broken.get(agent):
@@ -342,33 +342,33 @@ async def test_a_half_finished_teardown_shows_the_stopped_replica_absent(api, ma
         body = await view(api, record.deployment_id)
 
         assert body["status"] == "lost"
-        assert "beta" in body["error"]
-        assert states(body)["alpha"] == ReplicaState.ABSENT
+        assert BETA in body["error"]
+        assert states(body)[ALPHA] == ReplicaState.ABSENT
     finally:
-        broken["beta"] = False
+        broken[BETA] = False
 
 
 # --- 해체 밖의 정지 -----------------------------------------------------------------------
 
 
 async def test_draining_outside_a_teardown_is_named_and_degrades(api, manager):
-    record = await manager.deploy("two")
-    lifecycle(manager, "alpha").transition(AgentState.DRAINING)  # launcher.stop 을 직접 부른 자리
+    record = await manager.deploy(TWO)
+    lifecycle(manager, ALPHA).transition(AgentState.DRAINING)  # launcher.stop 을 직접 부른 자리
 
     body = await view(api, record.deployment_id)
 
     assert body["status"] == DEGRADED
-    assert states(body)["alpha"] == ReplicaState.DRAINING
+    assert states(body)[ALPHA] == ReplicaState.DRAINING
 
 
 async def test_a_stopped_replica_still_in_the_launcher_reads_absent(api, manager):
-    record = await manager.deploy("two")
-    lifecycle(manager, "alpha").transition(AgentState.STOPPED)
+    record = await manager.deploy(TWO)
+    lifecycle(manager, ALPHA).transition(AgentState.STOPPED)
 
     body = await view(api, record.deployment_id)
 
     assert body["status"] == DEGRADED
-    assert states(body)["alpha"] == ReplicaState.ABSENT
+    assert states(body)[ALPHA] == ReplicaState.ABSENT
 
 
 def test_every_state_a_launched_replica_can_be_in_has_a_name():
@@ -384,11 +384,11 @@ async def test_supervision_marking_a_replica_unhealthy_degrades_the_view(workspa
     manager = manager_for(workspace, docker, CountingStore(), health_sleep=pulse)
     app = create_app(InMemoryRunStore(), deployments=manager)
     try:
-        record = await manager.deploy("two")
+        record = await manager.deploy(TWO)
         gates["sick"].set()  # 이제부터 health 가 실패한다 — lifecycle 은 감시만 옮긴다
         pulse.go.set()
-        await until(lambda: lifecycle(manager, "alpha").state is AgentState.UNHEALTHY)
-        await until(lambda: lifecycle(manager, "beta").state is AgentState.UNHEALTHY)
+        await until(lambda: lifecycle(manager, ALPHA).state is AgentState.UNHEALTHY)
+        await until(lambda: lifecycle(manager, BETA).state is AgentState.UNHEALTHY)
         pulse.go.clear()
 
         async with httpx.AsyncClient(
@@ -407,7 +407,7 @@ async def test_supervision_marking_a_replica_unhealthy_degrades_the_view(workspa
 
 
 async def test_every_deployment_response_carries_replica_state_and_no_token(api, manager):
-    created = (await api.post("/v1/deployments", json={"graph": "two"})).json()
+    created = (await api.post("/v1/deployments", json={"graph": TWO})).json()
     deployment_id = created["deployment_id"]
     tokens = [a.token for a in manager.get(deployment_id).agents]
 
@@ -427,8 +427,8 @@ async def test_every_deployment_response_carries_replica_state_and_no_token(api,
 
 
 async def test_a_degraded_deployment_accepts_runs(manager):
-    record = await manager.deploy("two")
-    lifecycle(manager, "alpha").transition(AgentState.UNHEALTHY)
+    record = await manager.deploy(TWO)
+    lifecycle(manager, ALPHA).transition(AgentState.UNHEALTHY)
     assert manager.observe(manager.get(record.deployment_id)).status == DEGRADED
     run_store = InMemoryRunStore()
     submitter = FakeSubmitter(store=run_store)
@@ -438,6 +438,6 @@ async def test_a_degraded_deployment_accepts_runs(manager):
 
     submitted = await runs.submit(record.deployment_id, {"query": "q"})
 
-    assert submitted.graph == "two"
+    assert submitted.graph == TWO
     submitter.gate.set()
     await asyncio.gather(*runs.drivers.values())

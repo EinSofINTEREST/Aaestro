@@ -23,7 +23,7 @@ from aaestro.core.agent import TaskStatus
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from tests.fixtures.access import KNOWLEDGE, STEWARD, access_workspace
+from tests.fixtures.access import KNOWLEDGE, PEER, STEWARD, WORKER, access_workspace
 from tests.fixtures.builders import make_task
 
 
@@ -70,7 +70,7 @@ def steward_for(
     )
 
 
-def request(caller: str | None = "worker", task_id: str = "t-1", **body) -> object:
+def request(caller: str | None = WORKER, task_id: str = "t-1", **body) -> object:
     asked = {"kind": "egress", "target": "api.search.example.com", "ttl_s": 300, "reason": "fetch"}
     asked.update(body)
     return make_task(task_id=task_id, input={"request": json.dumps(asked)}, caller=caller)
@@ -84,20 +84,20 @@ async def test_a_request_within_the_ceiling_is_granted_to_the_verified_caller(re
     result = await steward_for(registry).execute(request())
 
     assert result.status is TaskStatus.COMPLETED, result.error
-    [rule] = allows(registry, "worker")
+    [rule] = allows(registry, WORKER)
     assert (rule.target, rule.decided_by, rule.requested_by) == (
         "api.search.example.com",
         STEWARD,
-        "worker",
+        WORKER,
     )
     assert result.output["rule_id"] == rule.rule_id
-    assert registry.decide("worker", ResourceKind.EGRESS, "api.search.example.com").allowed
+    assert registry.decide(WORKER, ResourceKind.EGRESS, "api.search.example.com").allowed
 
 
 async def test_a_structured_input_is_accepted_too(registry):
     task = make_task(
         input={"kind": "memory", "target": KNOWLEDGE, "mode": "ro", "ttl_s": 60, "reason": "r"},
-        caller="worker",
+        caller=WORKER,
     )
 
     result = await steward_for(registry).execute(task)
@@ -128,7 +128,7 @@ async def test_requests_beyond_the_ceiling_are_refused_by_the_registry(registry,
     assert result.status is TaskStatus.FAILED, why
     assert result.error.code == ErrorCode.ACC_003
     assert result.error.details["registry_code"] == "ACC_003"
-    assert allows(registry, "worker") == [], "거절된 요청이 기록으로 남았다"
+    assert allows(registry, WORKER) == [], "거절된 요청이 기록으로 남았다"
 
 
 async def test_a_request_that_did_not_come_over_a2a_is_refused(registry):
@@ -146,7 +146,7 @@ async def test_a_request_that_did_not_come_over_a2a_is_refused(registry):
         {
             "request": json.dumps(
                 {
-                    "agent": "peer",
+                    "agent": PEER,
                     "kind": "egress",
                     "target": "api.search.example.com",
                     "ttl_s": 60,
@@ -191,10 +191,10 @@ async def test_a_request_that_did_not_come_over_a2a_is_refused(registry):
 )
 async def test_a_malformed_request_is_refused_without_guessing(registry, raw):
     """다른 에이전트 이름을 적을 자리가 없다 — 문장을 해석해 요청을 지어내지도 않는다."""
-    result = await steward_for(registry).execute(make_task(input=raw, caller="worker"))
+    result = await steward_for(registry).execute(make_task(input=raw, caller=WORKER))
 
     assert result.error.code == ErrorCode.VAL_002
-    assert allows(registry, "worker") == [] and allows(registry, "peer") == []
+    assert allows(registry, WORKER) == [] and allows(registry, PEER) == []
 
 
 async def test_a_retried_request_is_granted_once(registry):
@@ -204,7 +204,7 @@ async def test_a_retried_request_is_granted_once(registry):
     second = await steward.execute(request(task_id="same"))
 
     assert first.output == second.output
-    assert len(allows(registry, "worker")) == 1
+    assert len(allows(registry, WORKER)) == 1
 
 
 async def test_concurrent_copies_of_one_request_are_granted_once(registry):
@@ -219,7 +219,7 @@ async def test_concurrent_copies_of_one_request_are_granted_once(registry):
     answers = await asyncio.gather(*racing)
 
     assert link.calls == 1
-    assert len(allows(registry, "worker")) == 1
+    assert len(allows(registry, WORKER)) == 1
     assert {answer.output["rule_id"] for answer in answers} == {answers[0].output["rule_id"]}
 
 
@@ -235,17 +235,17 @@ async def test_a_cancelled_waiter_does_not_abandon_the_grant(registry):
     retried = await steward.execute(request(task_id="once"))
 
     assert retried.status is TaskStatus.COMPLETED, retried.error
-    assert (link.calls, len(allows(registry, "worker"))) == (1, 1)
+    assert (link.calls, len(allows(registry, WORKER))) == (1, 1)
 
 
 async def test_another_caller_reusing_a_task_id_gets_its_own_answer(registry):
     steward = steward_for(registry)
 
-    mine = await steward.execute(request(caller="worker", task_id="same"))
-    theirs = await steward.execute(request(caller="peer", task_id="same"))
+    mine = await steward.execute(request(caller=WORKER, task_id="same"))
+    theirs = await steward.execute(request(caller=PEER, task_id="same"))
 
     assert theirs.output["rule_id"] != mine.output["rule_id"], "남의 task id 로 남의 답을 받았다"
-    assert len(allows(registry, "worker")) == len(allows(registry, "peer")) == 1
+    assert len(allows(registry, WORKER)) == len(allows(registry, PEER)) == 1
 
 
 async def test_remembered_answers_are_bounded(registry, monkeypatch):
@@ -255,9 +255,9 @@ async def test_remembered_answers_are_bounded(registry, monkeypatch):
     for task_id in ("a", "b", "c"):
         await steward.execute(request(task_id=task_id))
     await steward.execute(request(task_id="c"))
-    assert len(allows(registry, "worker")) == 3, "최근 답은 기억해야 한다"
+    assert len(allows(registry, WORKER)) == 3, "최근 답은 기억해야 한다"
     await steward.execute(request(task_id="a"))
-    assert len(allows(registry, "worker")) == 4, "상한을 넘긴 오래된 답을 계속 쥐고 있다"
+    assert len(allows(registry, WORKER)) == 4, "상한을 넘긴 오래된 답을 계속 쥐고 있다"
 
 
 async def test_an_unreachable_registry_is_a_retryable_failure_that_is_not_remembered(registry):
@@ -266,7 +266,7 @@ async def test_an_unreachable_registry_is_a_retryable_failure_that_is_not_rememb
     result = await steward.execute(request(task_id="later"))
 
     assert (result.error.code, result.error.retryable) == (ErrorCode.ACC_002, True)
-    assert allows(registry, "worker") == []
+    assert allows(registry, WORKER) == []
 
     link.down = False
     retried = await steward.execute(request(task_id="later"))
@@ -298,5 +298,5 @@ async def test_a_non_finite_ttl_is_refused_before_any_grant_call(registry, ttl):
     result = await steward_for(registry, link=link).execute(request(ttl_s=ttl))
 
     assert result.error.code == ErrorCode.VAL_002
-    assert link.calls == 0 and allows(registry, "worker") == []
+    assert link.calls == 0 and allows(registry, WORKER) == []
     assert "inf" not in str(result.error.details) and "nan" not in str(result.error.details)

@@ -21,14 +21,15 @@ import pytest
 import yaml
 
 from tests.e2e.test_stack import COMPOSE_FILE, compose_up, docker, fetch
+from tests.fixtures.keys import CLAUDE_CODE, PLANNER, RESEARCH_PIPELINE, RESEARCHER, WRITER
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CONTROL_PORT = 18702
 CONTROL_TOKEN = "e2e-control-token"  # noqa: S105
 METRICS_PORT = 19702
 NETWORK = "aaestro-e2e-net"
-GRAPH = "research-pipeline"
-AGENTS = ("planner", "researcher", "writer")
+GRAPH = RESEARCH_PIPELINE
+AGENTS = (PLANNER, RESEARCHER, WRITER)
 DEADLINE_S = 120.0
 # 레지스트리 모드 plane 과 Memory Service 가 공유하는 강제 지점 자격 (e2e 고정 값)
 ENFORCER_TOKEN = "e2e-enforcer-token"  # noqa: S105
@@ -66,7 +67,7 @@ def write_secrets(directory: Path) -> Path:
         ("global", "ANTHROPIC_API_KEY", "e2e-fake-key"),
         ("groups/research", "SEARCH_API_KEY", "e2e-search-key"),
         # claude-code 는 구독 토큰을 local 스코프로 받는다 (#1099) — 대역 값이다
-        ("agents/claude-code", "CLAUDE_CODE_OAUTH_TOKEN", "e2e-fake-oauth-token"),
+        (f"agents/{CLAUDE_CODE}", "CLAUDE_CODE_OAUTH_TOKEN", "e2e-fake-oauth-token"),
     ):
         folder = root / scope
         folder.mkdir(parents=True, exist_ok=True)

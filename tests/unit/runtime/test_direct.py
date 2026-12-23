@@ -16,6 +16,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.events import DoneEvent, ErrorEvent, TokenEvent
 from aaestro.core.identifiers import is_ulid
 from aaestro.runtime.direct import DirectDispatcher
+from tests.fixtures.keys import ECHO
 from tests.fixtures.waiting import reached
 
 
@@ -432,7 +433,7 @@ async def test_several_deployments_of_the_agent_need_a_selector():
     dispatcher = DirectDispatcher(await _echo_in("dep-a", "dep-b"))
 
     with pytest.raises(AaestroError) as caught:
-        dispatcher.prepare("echo", {}, TaskConfig())
+        dispatcher.prepare(ECHO, {}, TaskConfig())
 
     assert caught.value.code == ErrorCode.RT_010
     assert caught.value.details["deployments"] == ["dep-a", "dep-b"]
@@ -442,9 +443,9 @@ async def test_the_selector_picks_that_deployments_replica():
     launcher = await _echo_in("dep-a", "dep-b")
     dispatcher = DirectDispatcher(launcher)
 
-    task = dispatcher.prepare("echo", {}, TaskConfig(), deployment="dep-b")
+    task = dispatcher.prepare(ECHO, {}, TaskConfig(), deployment="dep-b")
 
-    [expected] = launcher.replicas_of("echo", deployment="dep-b")
+    [expected] = launcher.replicas_of(ECHO, deployment="dep-b")
     assert task.client is expected.client
 
 
@@ -452,7 +453,7 @@ async def test_a_selected_deployment_without_the_agent_is_nf_001():
     dispatcher = DirectDispatcher(await _echo_in("dep-a", "dep-b"))
 
     with pytest.raises(AaestroError) as caught:
-        dispatcher.prepare("echo", {}, TaskConfig(), deployment="dep-zzz")
+        dispatcher.prepare(ECHO, {}, TaskConfig(), deployment="dep-zzz")
 
     assert caught.value.code == ErrorCode.NF_001
     assert "dep-zzz" not in str(caught.value.payload())
@@ -461,6 +462,6 @@ async def test_a_selected_deployment_without_the_agent_is_nf_001():
 async def test_one_deployment_needs_no_selector():
     launcher = await _echo_in("dep-a")
 
-    task = DirectDispatcher(launcher).prepare("echo", {}, TaskConfig())
+    task = DirectDispatcher(launcher).prepare(ECHO, {}, TaskConfig())
 
-    assert task.client is launcher.replicas_of("echo")[0].client
+    assert task.client is launcher.replicas_of(ECHO)[0].client

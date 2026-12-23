@@ -24,7 +24,9 @@ from aaestro.runtime.tasks import (
     TaskListing,
     TaskSteerReceipt,
 )
+from tests.fixtures.access import PEER, WORKER
 from tests.fixtures.builders import make_task
+from tests.fixtures.keys import ECHO
 from tests.unit.orchestrator.test_control_channel import (  # noqa: F401 — registry 는 fixture
     CHANNEL,
     CONTROL,
@@ -109,15 +111,15 @@ def app_with(fake) -> Any:
 async def test_steer_agent_single_task_without_task_reaches_that_ref():
     fake = FakeTasks(listing=one(task("r-1")))
     async with app_with(fake) as api:
-        response = await api.post("/v1/agents/echo/steer", json={"text": "go", "by": "alice"})
+        response = await api.post(f"/v1/agents/{ECHO}/steer", json={"text": "go", "by": "alice"})
 
     assert response.status_code == 202
     body = response.json()
     sent = [c for c in fake.calls if c[0] == "steer"]
-    assert sent == [("steer", "echo", "r-1", "go", "alice", body["steer_id"], None)]
+    assert sent == [("steer", ECHO, "r-1", "go", "alice", body["steer_id"], None)]
     assert body == {
         "steer_id": body["steer_id"],
-        "agent": "echo",
+        "agent": ECHO,
         "deployment_id": "dep-a",
         "replica": 1,
         "ref": "r-1",
@@ -130,7 +132,7 @@ async def test_steer_agent_named_task_skips_listing():
     fake = FakeTasks(listing=one(task("r-1"), task("r-2")))
     async with app_with(fake) as api:
         response = await api.post(
-            "/v1/agents/echo/steer?deployment=dep-a", json={"text": "go", "task": "r-2"}
+            f"/v1/agents/{ECHO}/steer?deployment=dep-a", json={"text": "go", "task": "r-2"}
         )
 
     assert response.status_code == 202
@@ -142,7 +144,7 @@ async def test_steer_agent_many_tasks_returns_val_002_with_candidates():
     fake = FakeTasks(listing=one(task("r-1"), task("r-2", replica=1, node_id="bad\nnode")))
     with capture_logs() as logs:
         async with app_with(fake) as api:
-            response = await api.post("/v1/agents/echo/steer", json={"text": SECRET})
+            response = await api.post(f"/v1/agents/{ECHO}/steer", json={"text": SECRET})
 
     assert response.status_code == 400
     error = response.json()["error"]
@@ -171,7 +173,7 @@ async def test_steer_agent_many_tasks_returns_val_002_with_candidates():
     assert "bad\nnode" not in response.text
     assert not [c for c in fake.calls if c[0] == "steer"]
     refused = [e for e in logs if e["event"] == "agent steer refused"]
-    assert [(e["error_code"], e["agent"]) for e in refused] == [("VAL_002", "echo")]
+    assert [(e["error_code"], e["agent"]) for e in refused] == [("VAL_002", ECHO)]
     assert SECRET not in str(logs)
 
 
@@ -179,7 +181,7 @@ async def test_steer_agent_no_task_returns_nf_001():
     fake = FakeTasks(listing=one())
     with capture_logs() as logs:
         async with app_with(fake) as api:
-            response = await api.post("/v1/agents/echo/steer", json={"text": SECRET})
+            response = await api.post(f"/v1/agents/{ECHO}/steer", json={"text": SECRET})
 
     assert (response.status_code, response.json()["error"]["code"]) == (404, "NF_001")
     assert [e["error_code"] for e in logs if e["event"] == "agent steer refused"] == ["NF_001"]
@@ -192,7 +194,7 @@ async def test_steer_agent_silent_replica_returns_replicas_unanswered(silent, vi
     """보이는 태스크가 하나여도 답하지 않은 레플리카가 있으면 유일하다고 말할 수 없다."""
     fake = FakeTasks(listing=one(*(task(f"r-{i}") for i in range(visible)), **silent))
     async with app_with(fake) as api:
-        response = await api.post("/v1/agents/echo/steer", json={"text": "go"})
+        response = await api.post(f"/v1/agents/{ECHO}/steer", json={"text": "go"})
 
     assert (response.status_code, response.json()["error"]["code"]) == (400, "VAL_002")
     details = response.json()["error"]["details"]
@@ -205,7 +207,7 @@ async def test_steer_agent_executor_without_steer_returns_501_unsupported():
     fake = FakeTasks(listing=one(task("r-1")), supported=False)
     with capture_logs() as logs:
         async with app_with(fake) as api:
-            response = await api.post("/v1/agents/echo/steer", json={"text": "go"})
+            response = await api.post(f"/v1/agents/{ECHO}/steer", json={"text": "go"})
 
     assert (response.status_code, response.json()) == (501, {"status": "unsupported"})
     refused = [e for e in logs if e["event"] == "agent steer refused"]
@@ -220,14 +222,16 @@ async def test_steer_agent_queued_logs_validated_fields_without_text():
     fake = FakeTasks(listing=one(task("r-1")))
     with capture_logs() as logs:
         async with app_with(fake) as api:
-            response = await api.post("/v1/agents/echo/steer", json={"text": SECRET, "by": "alice"})
+            response = await api.post(
+                f"/v1/agents/{ECHO}/steer", json={"text": SECRET, "by": "alice"}
+            )
 
     queued = [e for e in logs if e["event"] == "agent steer queued"]
     assert len(queued) == 1
     line = queued[0]
     assert line["log_level"] == "info"
     assert {k: line[k] for k in ("agent", "deployment_id", "replica", "ref", "task_id")} == {
-        "agent": "echo",
+        "agent": ECHO,
         "deployment_id": "dep-a",
         "replica": 1,
         "ref": "r-1",
@@ -245,31 +249,31 @@ async def test_steer_agent_queued_logs_validated_fields_without_text():
     ("path", "content", "reason"),
     [
         pytest.param(
-            "/v1/agents/echo/steer",
+            f"/v1/agents/{ECHO}/steer",
             b'{"text": "' + SECRET.encode() + b'", "nodes": "x"}',
             "request body failed schema validation",
             id="schema",
         ),
         pytest.param(
-            "/v1/agents/echo/steer",
+            f"/v1/agents/{ECHO}/steer",
             b'{"text": "' + SECRET.encode() + b'"',
             "request body is not valid json",
             id="broken-json",
         ),
         pytest.param(
-            "/v1/agents/echo/steer",
+            f"/v1/agents/{ECHO}/steer",
             b'{"text": "' + SECRET.encode() + b'", "by": "eve\\nforged=1"}',
             None,
             id="bad-by",
         ),
         pytest.param(
-            "/v1/agents/echo/steer",
+            f"/v1/agents/{ECHO}/steer",
             b'{"text": "' + SECRET.encode() + b'", "task": " padded"}',
             None,
             id="bad-task",
         ),
         pytest.param(
-            "/v1/agents/echo/steer?deployment=bad%0Adep",
+            f"/v1/agents/{ECHO}/steer?deployment=bad%0Adep",
             b'{"text": "' + SECRET.encode() + b'"}',
             None,
             id="bad-deployment",
@@ -306,9 +310,9 @@ async def test_steer_agent_refusal_logs_one_line_without_received_values(path, c
 
 ROUTES = [
     pytest.param("GET", "/v1/tasks", None, id="all-tasks"),
-    pytest.param("GET", "/v1/agents/worker/tasks", None, id="agent-tasks"),
-    pytest.param("POST", "/v1/agents/worker/steer", {"text": "go"}, id="steer"),
-    pytest.param("GET", "/v1/agents/worker/steers/s-1", None, id="record"),
+    pytest.param("GET", f"/v1/agents/{WORKER}/tasks", None, id="agent-tasks"),
+    pytest.param("POST", f"/v1/agents/{WORKER}/steer", {"text": "go"}, id="steer"),
+    pytest.param("GET", f"/v1/agents/{WORKER}/steers/s-1", None, id="record"),
 ]
 
 
@@ -321,16 +325,16 @@ async def test_agent_task_routes_refuse_non_operator_credentials(
     body,
     who,
 ):
-    fake = FakeTasks({("dep-a", "worker"): one(task("r-1"))}, listing=one(task("r-1")))
+    fake = FakeTasks({("dep-a", WORKER): one(task("r-1"))}, listing=one(task("r-1")))
     app = build(registry, channel_token=CHANNEL, tasks=fake)
     async with api_for(app) as api:
-        identity = registry.issue_identity("worker", "dep-1")
+        identity = registry.issue_identity(WORKER, "dep-1")
         credential = {
             "none": None,
             "identity": identity,
             "ticket": (
                 await api.post(
-                    "/v1/access/a2a/tickets", json={"callee": "peer"}, headers=bearer(identity)
+                    "/v1/access/a2a/tickets", json={"callee": PEER}, headers=bearer(identity)
                 )
             ).json()["ticket"],
             "channel": CHANNEL,
@@ -353,8 +357,8 @@ async def test_agent_task_routes_refuse_non_operator_credentials(
 async def test_list_all_tasks_merges_deployments_and_agents_and_skips_a_failure():
     fake = FakeTasks(
         {
-            ("dep-a", "echo"): one(task("r-1")),
-            ("dep-b", "echo"): one(task("r-2", deployment="dep-b"), unreachable=1),
+            ("dep-a", ECHO): one(task("r-1")),
+            ("dep-b", ECHO): one(task("r-2", deployment="dep-b"), unreachable=1),
             ("dep-a", "writer"): one(task("r-3")),
             ("dep-b", "gone"): AaestroError(
                 category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="not deployed"
@@ -368,19 +372,19 @@ async def test_list_all_tasks_merges_deployments_and_agents_and_skips_a_failure(
     assert response.status_code == 200
     body = response.json()
     assert sorted((t["agent"], t["deployment_id"], t["ref"]) for t in body["tasks"]) == [
-        ("echo", "dep-a", "r-1"),
-        ("echo", "dep-b", "r-2"),
+        (ECHO, "dep-a", "r-1"),
+        (ECHO, "dep-b", "r-2"),
         ("writer", "dep-a", "r-3"),
     ]
     assert body["unreachable"] == [
-        {"deployment_id": "dep-a", "replica": 9, "error_code": "RT_002", "agent": "echo"}
+        {"deployment_id": "dep-a", "replica": 9, "error_code": "RT_002", "agent": ECHO}
     ]
     assert body["agentd_outdated"] == []
     # 묻지 못한 쌍은 응답에도 남는다 — 코드만
     assert body["skipped"] == [{"agent": "gone", "deployment_id": "dep-b", "error_code": "NF_001"}]
     # 배포마다 따로 묻는다 — RT_010 이 나지 않게
     assert sorted(c[1:] for c in fake.calls) == sorted(
-        [("echo", "dep-a"), ("echo", "dep-b"), ("writer", "dep-a"), ("gone", "dep-b")]
+        [(ECHO, "dep-a"), (ECHO, "dep-b"), ("writer", "dep-a"), ("gone", "dep-b")]
     )
     skipped = [e for e in logs if e["event"] == "agent task listing skipped"]
     assert [(e["agent"], e["error_code"]) for e in skipped] == [("gone", "NF_001")]
@@ -401,15 +405,15 @@ async def test_list_all_tasks_without_deployments_is_empty():
 async def test_list_agent_tasks_two_deployments_needs_selector():
     """실제 ReplicaTasks — 지목하지 않으면 RT_010 (409) 이 그대로, 지목하면 그 배포만."""
     launcher = await _echo("dep-a", "dep-b")
-    for launched in launcher.replicas_of("echo"):
+    for launched in launcher.replicas_of(ECHO):
         launched.client = FakeClient([progress(f"r-{launched.deployment}")])  # type: ignore[assignment]
     async with api_for(create_app(InMemoryRunStore(), tasks=ReplicaTasks(launcher))) as api:
-        ambiguous = await api.get("/v1/agents/echo/tasks")
-        chosen = await api.get("/v1/agents/echo/tasks?deployment=dep-b")
+        ambiguous = await api.get(f"/v1/agents/{ECHO}/tasks")
+        chosen = await api.get(f"/v1/agents/{ECHO}/tasks?deployment=dep-b")
 
     assert (ambiguous.status_code, ambiguous.json()["error"]["code"]) == (409, "RT_010")
     assert chosen.status_code == 200
-    assert chosen.json()["agent"] == "echo"
+    assert chosen.json()["agent"] == ECHO
     assert [(t["ref"], t["deployment_id"]) for t in chosen.json()["tasks"]] == [
         ("r-dep-b", "dep-b")
     ]
@@ -418,19 +422,19 @@ async def test_list_agent_tasks_two_deployments_needs_selector():
 async def test_steer_record_null_record_is_200():
     fake = FakeTasks()
     async with app_with(fake) as api:
-        response = await api.get("/v1/agents/echo/steers/s-1?deployment=dep-a")
+        response = await api.get(f"/v1/agents/{ECHO}/steers/s-1?deployment=dep-a")
 
     assert response.status_code == 200
-    assert response.json()["agent"] == "echo" and response.json()["record"] is None
-    assert fake.calls == [("record", "echo", "s-1", "dep-a")]
+    assert response.json()["agent"] == ECHO and response.json()["record"] is None
+    assert fake.calls == [("record", ECHO, "s-1", "dep-a")]
 
 
 async def test_steer_record_returns_replica_record():
     launcher = await _echo("dep-a")
-    (launched,) = launcher.replicas_of("echo")
+    (launched,) = launcher.replicas_of(ECHO)
     launched.client = FakeClient(records={"s-1": record("s-1")})  # type: ignore[assignment]
     async with api_for(create_app(InMemoryRunStore(), tasks=ReplicaTasks(launcher))) as api:
-        response = await api.get("/v1/agents/echo/steers/s-1")
+        response = await api.get(f"/v1/agents/{ECHO}/steers/s-1")
 
     assert response.status_code == 200
     assert response.json()["record"]["steer_id"] == "s-1"
@@ -446,7 +450,7 @@ async def test_run_steer_id_is_the_agentd_record_id():
     store.upsert(RunRecord(run_id="run-1", graph="g", mode="mission", status="running"))
     stack = Stack(store)
     launcher = await _echo("dep-a")
-    (launched,) = launcher.replicas_of("echo")
+    (launched,) = launcher.replicas_of(ECHO)
     launched.client = stack.runtime.clients["planner"]  # type: ignore[assignment]
     await stack.api.aclose()
     stack.api = api_for(
@@ -461,8 +465,8 @@ async def test_run_steer_id_is_the_agentd_record_id():
     stack.tools.hook = steer_the_run
     try:
         await stack.runtime.invoke(NODE, make_task(task_id="t-1", run_id="run-1"))
-        found = await stack.api.get(f"/v1/agents/echo/steers/{answers[0]['steer_id']}")
-        missing = await stack.api.get("/v1/agents/echo/steers/never-sent")
+        found = await stack.api.get(f"/v1/agents/{ECHO}/steers/{answers[0]['steer_id']}")
+        missing = await stack.api.get(f"/v1/agents/{ECHO}/steers/never-sent")
     finally:
         await stack.aclose()
 
@@ -487,7 +491,7 @@ async def test_direct_steer_id_is_the_agentd_record_id():
     store = InMemoryRunStore()
     stack = Stack(store)
     launcher = await _echo("dep-a")
-    (launched,) = launcher.replicas_of("echo")
+    (launched,) = launcher.replicas_of(ECHO)
     launched.client = stack.runtime.clients["planner"]  # type: ignore[assignment]
     await stack.api.aclose()
     stack.api = api_for(
@@ -497,7 +501,7 @@ async def test_direct_steer_id_is_the_agentd_record_id():
 
     async def steer_the_direct_task() -> None:
         # 진행 중 태스크 목록에서 direct run id 를 얻는다 — 스트림 헤더는 아직 손에 없다
-        (running,) = (await stack.api.get("/v1/agents/echo/tasks")).json()["tasks"]
+        (running,) = (await stack.api.get(f"/v1/agents/{ECHO}/tasks")).json()["tasks"]
         response = await stack.api.post(
             f"/v1/runs/{running['run_id']}/steer", json={"text": "look at 2024"}
         )
@@ -505,8 +509,8 @@ async def test_direct_steer_id_is_the_agentd_record_id():
 
     stack.tools.hook = steer_the_direct_task
     try:
-        streamed = await stack.api.post("/v1/agents/echo/stream", json={"input": {}})
-        found = await stack.api.get(f"/v1/agents/echo/steers/{answers[0]['steer_id']}")
+        streamed = await stack.api.post(f"/v1/agents/{ECHO}/stream", json={"input": {}})
+        found = await stack.api.get(f"/v1/agents/{ECHO}/steers/{answers[0]['steer_id']}")
     finally:
         await stack.aclose()
 
@@ -525,7 +529,7 @@ async def test_steer_agent_chosen_target_refused_by_runtime_logs_the_target():
     fake = FakeTasks(listing=one(task("r-1", replica=2)), steer_error=refusal)
     with capture_logs() as logs:
         async with app_with(fake) as api:
-            response = await api.post("/v1/agents/echo/steer", json={"text": SECRET})
+            response = await api.post(f"/v1/agents/{ECHO}/steer", json={"text": SECRET})
 
     assert (response.status_code, response.json()["error"]["code"]) == (400, "VAL_002")
     (refused,) = [e for e in logs if e["event"] == "agent steer refused"]
@@ -541,7 +545,7 @@ async def test_steer_agent_chosen_target_refused_by_runtime_logs_the_target():
 async def test_list_all_tasks_unexpected_exception_is_skipped_as_internal_001():
     fake = FakeTasks(
         {
-            ("dep-a", "echo"): one(task("r-1")),
+            ("dep-a", ECHO): one(task("r-1")),
             ("dep-b", "broken"): RuntimeError("secret detail"),
         }
     )
@@ -574,13 +578,13 @@ async def test_task_listings_null_a_last_tool_that_breaks_the_identifier_rule():
         )
     )
     launcher = await _echo("dep-a")
-    (launched,) = launcher.replicas_of("echo")
+    (launched,) = launcher.replicas_of(ECHO)
     launched.client = ControlClient(  # type: ignore[assignment]
-        "http://echo", agent="echo", token="t", client=transport
+        f"http://{ECHO}", agent=ECHO, token="t", client=transport
     )
     try:
         async with api_for(create_app(InMemoryRunStore(), tasks=ReplicaTasks(launcher))) as api:
-            per_agent = await api.get("/v1/agents/echo/tasks")
+            per_agent = await api.get(f"/v1/agents/{ECHO}/tasks")
             everything = await api.get("/v1/tasks")
     finally:
         await transport.aclose()

@@ -52,6 +52,7 @@ from tests.e2e.test_a2a_access import FORWARD, FORWARDER, run_in
 from tests.e2e.test_memory_access import CALL as MEMORY_CALL
 from tests.e2e.test_memory_access import MEMORY, MEMORY_ALIAS, memory_ready, start_memory
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE, RESEARCHER, WRITER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -209,7 +210,7 @@ def sidecar_names(deployment_id: str) -> tuple[str, str]:
     found = docker(
         "ps", "-a", "--format", "{{.Names}}",
         "--filter", f"label=aaestro.deployment={deployment_id}",
-        "--filter", "label=aaestro.agent=researcher",
+        "--filter", f"label=aaestro.agent={RESEARCHER}",
         "--filter", "label=aaestro.mcp_sidecar=tools",
     ).split()  # fmt: skip
     assert len(found) == 1, found
@@ -220,7 +221,7 @@ def sidecar_names(deployment_id: str) -> tuple[str, str]:
     # 사이드카 전용이어야 한다 — 공유 에이전트 네트워크도, 다른 에이전트가 붙은 네트워크도 아니다
     assert network != NETWORK, "사이드카가 공유 네트워크에 붙었다"
     assert network != AGENTS, "사이드카가 공유 네트워크에 붙었다"
-    for agent in ("planner", "writer"):
+    for agent in (PLANNER, WRITER):
         for other in agent_containers(agent, deployment=deployment_id):
             assert network not in networks_of(other), (agent, network)
     return found[0], network
@@ -233,7 +234,7 @@ def remove_sidecars() -> None:
     found = docker(
         "ps", "-a", "--format", '{{.ID}}\t{{.Label "aaestro.deployment"}}',
         "--filter", "label=aaestro.role=mcp-sidecar",
-        "--filter", "label=aaestro.agent=researcher", check=False,
+        "--filter", f"label=aaestro.agent={RESEARCHER}", check=False,
     )  # fmt: skip
     for line in found.splitlines():
         container, _, deployment = line.partition("\t")
@@ -340,7 +341,7 @@ def workspace(tmp_path: Path) -> Path:
         shutil.copytree(REPO_ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     for path in [root, *root.rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
-    manifest_path = root / "agents" / "researcher" / "manifest.yaml"
+    manifest_path = root / "agents" / RESEARCHER / "manifest.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     manifest["spec"]["runtime"]["egress"] = [TARGET]
     manifest["spec"]["runtime"]["env_allowlist"] = [
@@ -451,9 +452,9 @@ def started_at(container: str) -> str:
 
 
 def test_egress_is_decided_per_destination_through_the_proxy(plane):
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
-    researcher, planner = agent_container("researcher"), agent_container("planner")
+    researcher, planner = agent_container(RESEARCHER), agent_container(PLANNER)
     started = {name: started_at(name) for name in (researcher, planner)}
 
     # --- 모델 API: 키는 프록시에만, 호출은 성공
@@ -485,7 +486,7 @@ def test_egress_is_decided_per_destination_through_the_proxy(plane):
     status, revoked = api(
         "POST",
         "/v1/access/revocations",
-        {"agent": "researcher", "kind": "egress", "target": TARGET, "reason": "e2e"},
+        {"agent": RESEARCHER, "kind": "egress", "target": TARGET, "reason": "e2e"},
     )
     assert status == 201, revoked
     until(lambda: tunnel(researcher, TARGET) == "403", what="CONNECT refused after revocation")
@@ -558,9 +559,9 @@ def run_completes(deployment_id: str) -> dict:
 
 
 def test_isolated_agents_have_no_way_out_but_the_proxy(plane):
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
-    researcher, planner = agent_container("researcher"), agent_container("planner")
+    researcher, planner = agent_container(RESEARCHER), agent_container(PLANNER)
     assert record["status"] == "ready", record
     assert docker("port", researcher, check=False) == "", "내부 네트워크 에이전트가 포트를 게시했다"
     assert docker("network", "inspect", "-f", "{{.Internal}}", AGENTS) == "true"
@@ -577,7 +578,7 @@ def test_isolated_agents_have_no_way_out_but_the_proxy(plane):
     assert run_completes(record["deployment_id"])["status"] == "completed"
 
     # --- Memory Service 와 A2A peer 호출은 격리 뒤에도 동작한다
-    longterm = "local:researcher:longterm"
+    longterm = f"local:{RESEARCHER}:longterm"
     assert run_in(researcher, MEMORY_CALL, "append", "longterm", longterm) == "200"
     until(lambda: run_in(researcher, PEER_CALL, "iso") == "OK", what="A2A peer call", timeout_s=60)
 
@@ -672,9 +673,9 @@ def succeeded(answer: str, expected: str) -> bool:
 
 
 def test_remote_mcp_tools_are_decided_one_by_one_through_the_proxy(plane):
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
-    researcher = agent_container("researcher")
+    researcher = agent_container(RESEARCHER)
     started = started_at(researcher)
 
     # --- 자격은 프록시에만, 원격 서버는 프록시 종단으로
@@ -697,7 +698,7 @@ def test_remote_mcp_tools_are_decided_one_by_one_through_the_proxy(plane):
     status, revoked = api(
         "POST",
         "/v1/access/revocations",
-        {"agent": "researcher", "kind": "mcp_tool", "target": "corp/echo", "reason": "e2e"},
+        {"agent": RESEARCHER, "kind": "mcp_tool", "target": "corp/echo", "reason": "e2e"},
     )
     assert status == 201, revoked
     # 같은 세션의 다음 호출부터 — 세션을 다시 열지 않는다
@@ -735,9 +736,9 @@ def networks_of(container: str) -> set[str]:
 
 def test_an_agents_sidecar_is_reached_only_through_the_proxy_decided_per_tool(plane):
     """#304 — 사이드카를 배포·광고·실행, 도구 하나를 회수해도 나머지는 계속, 해체하면 사라진다."""
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
-    researcher = agent_container("researcher")
+    researcher = agent_container(RESEARCHER)
     started = started_at(researcher)
     sidecar, sidecar_net = sidecar_names(record["deployment_id"])
 
@@ -773,7 +774,7 @@ def test_an_agents_sidecar_is_reached_only_through_the_proxy_decided_per_tool(pl
     status, revoked = api(
         "POST",
         "/v1/access/revocations",
-        {"agent": "researcher", "kind": "mcp_tool", "target": "tools/echo", "reason": "e2e"},
+        {"agent": RESEARCHER, "kind": "mcp_tool", "target": "tools/echo", "reason": "e2e"},
     )
     assert status == 201, revoked
     until(

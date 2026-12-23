@@ -15,10 +15,11 @@ from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.builder import build_graph
 from aaestro.orchestrator.run import RunManager, RunStatus, ServiceRunner
 from tests.fixtures.builders import async_render
+from tests.fixtures.keys import FEED_MONITOR, RESEARCH_PIPELINE
 from tests.fixtures.topologies import make_mission, make_service
 
-GRAPH = "research-pipeline"
-SERVICE_GRAPH = "feed-monitor"
+GRAPH = RESEARCH_PIPELINE
+SERVICE_GRAPH = FEED_MONITOR
 
 
 def make_metrics() -> Metrics:

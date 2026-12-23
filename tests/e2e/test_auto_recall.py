@@ -20,6 +20,7 @@ import pytest
 
 from tests.e2e.conftest import agent_container, api, container_healthy, deployed_containers, until
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import RESEARCH_PIPELINE, RESEARCHER
 
 pytestmark = pytest.mark.e2e
 
@@ -42,14 +43,14 @@ def call(path: str, payload: dict[str, Any] | None = None, *, token: str, port: 
 
 def memory_token() -> str:
     """plane 이 배포한 에이전트가 받은 메모리 신원 — 컨테이너 env 에서 읽는다 (09)."""
-    return docker("exec", agent_container("researcher"), "printenv", "AAESTRO_MEMORY_TOKEN").strip()
+    return docker("exec", agent_container(RESEARCHER), "printenv", "AAESTRO_MEMORY_TOKEN").strip()
 
 
 def prompts_seen() -> list[str]:
     """대역이 받은 프롬프트 — 주입을 확인하는 유일한 창구다."""
     raw = docker(
         "exec",
-        agent_container("researcher"),
+        agent_container(RESEARCHER),
         "python",
         "-c",
         "import urllib.request,sys;"
@@ -87,7 +88,7 @@ def remember(content: str) -> None:
 def invoke(task: str, query: str) -> None:
     """control plane 의 direct 경로로 배포된 researcher 를 부른다."""
     status, result = api(
-        "POST", "/v1/agents/researcher/invoke", {"input": {"query": query}, "config": {}}
+        "POST", f"/v1/agents/{RESEARCHER}/invoke", {"input": {"query": query}, "config": {}}
     )
     assert status == 200, (task, result)
 
@@ -97,7 +98,7 @@ def deployed(plane) -> dict[str, Any]:
     """레지스트리 모드 plane 이 띄운 그래프 — 메모리 신원은 배포 경로가 주입한다."""
     # compose 는 memory-service 를 기다리지 않는다 — 호스트에서 바로 부르기 전에 건강을 본다
     until(lambda: container_healthy(MEMORY_SERVICE), what="memory service health")
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
     assert deployed_containers()
     return plane
@@ -114,7 +115,7 @@ def test_the_memory_service_is_reachable_over_http(deployed):
 @requires_docker
 def test_no_store_credentials_reach_the_agent(deployed):
     """자격증명이 에이전트에 들어가면 서비스를 우회할 수 있어 이 배치가 무의미해진다."""
-    env = docker("exec", agent_container("researcher"), "env")
+    env = docker("exec", agent_container(RESEARCHER), "env")
 
     assert "AAESTRO_MEMORY__DSN" not in env
     assert "POSTGRES_PASSWORD" not in env

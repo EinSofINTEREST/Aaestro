@@ -40,6 +40,8 @@ from tests.fixtures.fake_docker import FakeDockerClient
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 VALID_DOCKERFILE = "FROM aaestro/agent-base:0.1.0\nCOPY manifest.yaml /app/manifest.yaml\n"
+NOBODY = "01mahqvz0p4k0s2n8w6ztc3dxe"
+CUSTOM = "01mahr2hb4ygb2rykvd9aynvvc"
 
 
 def write(path: Path, document: dict) -> None:
@@ -62,11 +64,11 @@ def workspace(tmp_path: Path) -> Path:
         },
     )
     write(
-        tmp_path / "agents" / "custom" / "manifest.yaml",
+        tmp_path / "agents" / CUSTOM / "manifest.yaml",
         {
             "apiVersion": "aaestro/v1",
             "kind": "Agent",
-            "metadata": {"name": "custom", "version": "0.1.0"},
+            "metadata": {"name": CUSTOM, "version": "0.1.0"},
             "spec": {
                 "model": {"provider": "anthropic", "name": "claude-sonnet-5"},
                 "promptset": {"ref": "promptsets/solo@0.1.0"},
@@ -87,7 +89,7 @@ def docker() -> FakeDockerClient:
 def builder(workspace, docker) -> ImageBuilder:
     materials = InMemoryMaterialStore()
     materials.put(
-        Materials(agent="custom", version="0.1.0", files={"src/agent.py": "MARK = 'custom'"})
+        Materials(agent=CUSTOM, version="0.1.0", files={"src/agent.py": f"MARK = '{CUSTOM}'"})
     )
     return ImageBuilder(
         catalog=Catalog.under(workspace),
@@ -293,14 +295,14 @@ def test_the_shipped_material_dockerfiles_still_pass():
 
 
 async def test_a_build_assembles_the_declared_layout(builder, docker):
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.BUILT
-    assert record.image == image_tag("custom", "0.1.0") == "aaestro/agent-custom:0.1.0"
+    assert record.image == image_tag(CUSTOM, "0.1.0") == f"aaestro/agent-{CUSTOM}:0.1.0"
     context = docker.contexts[0]
     assert context["Dockerfile"] == SKELETON_DOCKERFILE
-    assert context["src/agent.py"] == "MARK = 'custom'"
-    assert yaml.safe_load(context["manifest.yaml"])["metadata"]["name"] == "custom"
+    assert context["src/agent.py"] == f"MARK = '{CUSTOM}'"
+    assert yaml.safe_load(context["manifest.yaml"])["metadata"]["name"] == CUSTOM
     assert "modules/promptsets/solo/0.1.0/promptset.yaml" in context
 
 
@@ -311,7 +313,7 @@ async def test_a_build_carries_the_decisionsets_root(builder, workspace, docker)
         {"kind": "Decisionset"},
     )
 
-    await builder.build("custom")
+    await builder.build(CUSTOM)
 
     assert "modules/decisionsets/triage/0.1.0/decisionset.yaml" in docker.contexts[0]
 
@@ -323,7 +325,7 @@ async def test_a_build_carries_the_skillpacks_root(builder, workspace, docker):
         {"kind": "Skillpack"},
     )
 
-    await builder.build("custom")
+    await builder.build(CUSTOM)
 
     assert "modules/skillpacks/docs/1.0.0/skillpack.yaml" in docker.contexts[0]
 
@@ -333,14 +335,14 @@ async def test_the_baked_manifest_is_the_declared_file_byte_for_byte(builder, wo
     raw = (
         "# 보존할 주석\r\n".encode() + b"# keep this comment\r\n"
         b"apiVersion: aaestro/v1\nkind: Agent\n"
-        b"metadata: {name: custom, version: 0.1.0}\n"
+        b"metadata: {name: 01mahr2hb4ygb2rykvd9aynvvc, version: 0.1.0}\n"
         b"spec:\n  model: {provider: anthropic, name: claude-sonnet-5}\n"
         b"  promptset: {ref: 'promptsets/solo@0.1.0'}\n"
         b"  skillsets: []\n"
     )
-    (workspace / "agents" / "custom" / "manifest.yaml").write_bytes(raw)
+    (workspace / "agents" / CUSTOM / "manifest.yaml").write_bytes(raw)
 
-    await builder.build("custom")
+    await builder.build(CUSTOM)
 
     assert docker.context_bytes[0]["manifest.yaml"] == raw
 
@@ -358,7 +360,7 @@ async def test_a_declaration_that_vanishes_before_assembly_fails_as_a_record(
 
     monkeypatch.setattr(Catalog, "agent_path", vanishing)
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert "could not be read" in record.error
@@ -380,7 +382,8 @@ def _changing_after_validation(monkeypatch, path: Path, change) -> None:
 
 CHANGED_DECLARATIONS = {
     "invalid": (
-        b"apiVersion: aaestro/v1\nkind: Agent\nmetadata: {name: custom, version: 0.1.0}\n"
+        b"apiVersion: aaestro/v1\nkind: Agent\n"
+        b"metadata: {name: 01mahr2hb4ygb2rykvd9aynvvc, version: 0.1.0}\n"
         b"spec:\n  model: {provider: anthropic, name: claude-sonnet-5}\n"
         b"  promptset: {ref: 'promptsets/solo@0.1.0'}\n  smuggled: s3cr3t-value\n"
     ),
@@ -390,7 +393,8 @@ CHANGED_DECLARATIONS = {
         b"  promptset: {ref: 'promptsets/solo@0.1.0'}\n"
     ),
     "other-version": (
-        b"apiVersion: aaestro/v1\nkind: Agent\nmetadata: {name: custom, version: 9.9.9}\n"
+        b"apiVersion: aaestro/v1\nkind: Agent\n"
+        b"metadata: {name: 01mahr2hb4ygb2rykvd9aynvvc, version: 9.9.9}\n"
         b"spec:\n  model: {provider: anthropic, name: s3cr3t-value}\n"
         b"  promptset: {ref: 'promptsets/solo@0.1.0'}\n"
     ),
@@ -402,13 +406,13 @@ CHANGED_DECLARATIONS = {
 async def test_a_declaration_changed_after_validation_is_not_baked(
     builder, workspace, docker, monkeypatch, raw
 ):
-    path = workspace / "agents" / "custom" / "manifest.yaml"
+    path = workspace / "agents" / CUSTOM / "manifest.yaml"
     _changing_after_validation(monkeypatch, path, lambda p: p.write_bytes(raw))
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
-    assert builder.record_of("custom", "0.1.0").status == BuildStatus.FAILED
+    assert builder.record_of(CUSTOM, "0.1.0").status == BuildStatus.FAILED
     assert "changed after validation" in record.error
     assert "s3cr3t-value" not in record.error
     assert docker.built == []
@@ -419,7 +423,7 @@ async def test_a_declaration_swapped_for_a_fifo_fails_instead_of_blocking(
     builder, workspace, docker, monkeypatch
 ):
     """쓰는 쪽이 없는 FIFO 를 읽으면 영원히 멈춘다 — 일반 파일이 아니면 읽지 않는다."""
-    path = workspace / "agents" / "custom" / "manifest.yaml"
+    path = workspace / "agents" / CUSTOM / "manifest.yaml"
 
     def to_fifo(p: Path) -> None:
         p.unlink()
@@ -434,7 +438,7 @@ async def test_a_declaration_swapped_for_a_fifo_fails_instead_of_blocking(
     rescue = threading.Timer(3, unblock)
     rescue.start()
     try:
-        record = await asyncio.wait_for(builder.build("custom"), timeout=1)
+        record = await asyncio.wait_for(builder.build(CUSTOM), timeout=1)
     finally:
         rescue.cancel()
 
@@ -445,18 +449,18 @@ async def test_a_declaration_swapped_for_a_fifo_fails_instead_of_blocking(
 
 def test_a_declaration_read_does_not_follow_a_final_symlink(workspace):
     """카탈로그가 해석한 경로가 그 뒤 링크로 바뀌어도 따라가지 않는다 (O_NOFOLLOW)."""
-    link = workspace / "agents" / "custom" / "link.yaml"
-    link.symlink_to(workspace / "agents" / "custom" / "manifest.yaml")
+    link = workspace / "agents" / CUSTOM / "link.yaml"
+    link.symlink_to(workspace / "agents" / CUSTOM / "manifest.yaml")
 
     with pytest.raises(AaestroError, match="could not be read"):
-        images._read_declaration(link, "custom")  # noqa: SLF001
+        images._read_declaration(link, CUSTOM)  # noqa: SLF001
 
 
 async def test_the_baked_manifest_is_the_bytes_that_were_revalidated(
     builder, workspace, docker, monkeypatch
 ):
     """재검증 뒤 파일이 바뀌어도 구워지는 것은 검증한 그 바이트다 — 다시 읽지 않는다."""
-    path = workspace / "agents" / "custom" / "manifest.yaml"
+    path = workspace / "agents" / CUSTOM / "manifest.yaml"
     validated = path.read_bytes()
     real = images._declares
 
@@ -467,7 +471,7 @@ async def test_the_baked_manifest_is_the_bytes_that_were_revalidated(
 
     monkeypatch.setattr(images, "_declares", declares_then_changed)
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.BUILT
     assert docker.context_bytes[0]["manifest.yaml"] == validated
@@ -478,9 +482,7 @@ class _HeldAssembly:
 
     def __init__(self, workspace: Path, docker: FakeDockerClient, monkeypatch) -> None:
         materials = InMemoryMaterialStore()
-        materials.put(
-            Materials(agent="custom", version="0.1.0", files={"src/pkg/x.py": "MARK = 1"})
-        )
+        materials.put(Materials(agent=CUSTOM, version="0.1.0", files={"src/pkg/x.py": "MARK = 1"}))
         self.work = workspace / "work"
         self.builder = ImageBuilder(
             catalog=Catalog.under(workspace),
@@ -519,7 +521,7 @@ class _HeldAssembly:
         monkeypatch.setattr(images.shutil, "rmtree", recorded_rmtree)
 
     async def start(self) -> asyncio.Task:
-        started = await self.builder.start("custom")
+        started = await self.builder.start(CUSTOM)
         task = self.builder.running[(started.agent, started.version)]
         assert await asyncio.to_thread(self.entered.wait, 5)
         return task
@@ -546,7 +548,7 @@ async def test_cancelling_during_assembly_leaves_nothing_behind(workspace, docke
     with pytest.raises(asyncio.CancelledError):
         await task
     await held.assert_nothing_left()
-    record = held.builder.record_of("custom", "0.1.0")
+    record = held.builder.record_of(CUSTOM, "0.1.0")
     assert record.status == BuildStatus.FAILED, "building 으로 남으면 폴링이 끝나지 않는다 (#832)"
     assert record.error == "build canceled"
 
@@ -606,7 +608,7 @@ async def test_assembly_runs_off_the_event_loop(builder, monkeypatch):
 
     monkeypatch.setattr(ImageBuilder, "_copy_modules", recording)
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.BUILT
     assert threads
@@ -615,7 +617,7 @@ async def test_assembly_runs_off_the_event_loop(builder, monkeypatch):
 
 async def test_the_temp_directory_does_not_survive_the_build(builder, workspace):
     """작업 트리에 재료를 남기지 않는 것이 이 단계의 존재 이유다."""
-    await builder.build("custom")
+    await builder.build(CUSTOM)
 
     assert list((workspace / "work").iterdir()) == []
 
@@ -623,7 +625,7 @@ async def test_the_temp_directory_does_not_survive_the_build(builder, workspace)
 async def test_the_temp_directory_does_not_survive_a_failure(builder, workspace, docker):
     docker._build_error = ImageBuildError("t", "step 2/3 failed", RuntimeError("boom"))  # noqa: SLF001
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert list((workspace / "work").iterdir()) == []
@@ -633,31 +635,31 @@ async def test_a_failure_keeps_the_log(builder, docker):
     """실패 원인은 로그에만 있다 — 없으면 운영자가 손으로 다시 굽는다."""
     docker._build_error = ImageBuildError("t", "step 2/3: package not found", RuntimeError("x"))  # noqa: SLF001
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert "package not found" in record.log
     assert record.error
-    assert builder.record_of("custom", "0.1.0").status == BuildStatus.FAILED
+    assert builder.record_of(CUSTOM, "0.1.0").status == BuildStatus.FAILED
 
 
 async def test_a_user_dockerfile_replaces_the_skeleton(builder, docker):
     builder.materials.put(
-        Materials(agent="custom", version="0.1.0", files={"Dockerfile": VALID_DOCKERFILE})
+        Materials(agent=CUSTOM, version="0.1.0", files={"Dockerfile": VALID_DOCKERFILE})
     )
 
-    await builder.build("custom")
+    await builder.build(CUSTOM)
 
     assert docker.contexts[0]["Dockerfile"] == VALID_DOCKERFILE
 
 
 async def test_a_violating_dockerfile_never_reaches_docker(builder, docker):
     builder.materials.put(
-        Materials(agent="custom", version="0.1.0", files={"Dockerfile": "FROM alpine\n"})
+        Materials(agent=CUSTOM, version="0.1.0", files={"Dockerfile": "FROM alpine\n"})
     )
 
     with pytest.raises(AaestroError) as exc_info:
-        await builder.build("custom")
+        await builder.build(CUSTOM)
 
     assert exc_info.value.code == ErrorCode.VAL_002
     assert docker.built == []
@@ -665,25 +667,25 @@ async def test_a_violating_dockerfile_never_reaches_docker(builder, docker):
 
 async def test_an_agent_without_materials_is_not_built(builder):
     """declarative agent 는 base 이미지로 돈다 — 굽게 만들면 모듈 시스템의 이점이 사라진다."""
-    builder.materials.put(Materials(agent="custom", version="0.1.0", files={}))
+    builder.materials.put(Materials(agent=CUSTOM, version="0.1.0", files={}))
 
     with pytest.raises(AaestroError) as exc_info:
-        await builder.build("custom")
+        await builder.build(CUSTOM)
 
     assert exc_info.value.code == ErrorCode.VAL_002
-    assert builder.needs_build("custom", "0.1.0") is False
+    assert builder.needs_build(CUSTOM, "0.1.0") is False
 
 
 async def test_an_unknown_agent_is_not_found(builder):
     with pytest.raises(AaestroError) as exc_info:
-        await builder.build("nobody")
+        await builder.build(NOBODY)
 
     assert exc_info.value.code == ErrorCode.NF_001
 
 
 def test_needs_build_follows_the_materials(builder):
-    assert builder.needs_build("custom", "0.1.0") is True
-    assert builder.needs_build("custom", "9.9.9") is False
+    assert builder.needs_build(CUSTOM, "0.1.0") is True
+    assert builder.needs_build(CUSTOM, "9.9.9") is False
 
 
 # --- 동시 빌드 (PR #269 리뷰) --------------------------------------------------------
@@ -706,7 +708,7 @@ class GatedDockerClient(FakeDockerClient):
 @pytest.fixture
 def gated(workspace) -> ImageBuilder:
     materials = InMemoryMaterialStore()
-    materials.put(Materials(agent="custom", version="0.1.0", files={"src/agent.py": "MARK = 1"}))
+    materials.put(Materials(agent=CUSTOM, version="0.1.0", files={"src/agent.py": "MARK = 1"}))
     return ImageBuilder(
         catalog=Catalog.under(workspace),
         materials=materials,
@@ -718,44 +720,44 @@ def gated(workspace) -> ImageBuilder:
 
 async def test_submitting_a_build_returns_before_it_finishes(gated):
     """제출은 굽기를 기다리지 않는다 — 진행 중 상태를 곧바로 돌려준다."""
-    record = await gated.start("custom")
+    record = await gated.start(CUSTOM)
 
     assert record.status == BuildStatus.BUILDING
-    assert gated.record_of("custom", "0.1.0").status == BuildStatus.BUILDING
+    assert gated.record_of(CUSTOM, "0.1.0").status == BuildStatus.BUILDING
 
     gated.client.release.set()
-    assert (await gated.running[("custom", "0.1.0")]).status == BuildStatus.BUILT
+    assert (await gated.running[(CUSTOM, "0.1.0")]).status == BuildStatus.BUILT
 
 
 async def test_a_second_build_of_the_same_version_is_refused(gated):
     """같은 태그를 두 번 구우면 결과가 늦게 끝난 쪽으로 뒤집힌다 — 겹치면 거절한다."""
-    await gated.start("custom")
+    await gated.start(CUSTOM)
     await asyncio.to_thread(gated.client.entered.wait, 5)
 
     with pytest.raises(AaestroError) as exc_info:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
 
     assert exc_info.value.code == ErrorCode.RT_011
     assert exc_info.value.category == ErrorCategory.RUNTIME
 
     gated.client.release.set()
-    await gated.running[("custom", "0.1.0")]
+    await gated.running[(CUSTOM, "0.1.0")]
     assert len(gated.client.built) == 1, "거절된 요청은 Docker 까지 가지 않는다"
 
 
 async def test_a_build_can_be_repeated_once_the_previous_one_ends(gated):
     """거절은 겹칠 때만이다 — 끝난 뒤에는 다시 구울 수 있어야 재빌드가 가능하다."""
     gated.client.release.set()
-    await gated.build("custom")
+    await gated.build(CUSTOM)
 
-    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    assert (await gated.build(CUSTOM)).status == BuildStatus.BUILT
     assert len(gated.client.built) == 2
 
 
 async def test_a_canceled_build_holds_the_version_until_docker_build_returns(gated):
     """취소는 대기만 끊는다 — 아직 도는 docker build 옆에서 같은 태그를 다시 굽지 않는다 (#832)."""
-    key = ("custom", "0.1.0")
-    await gated.start("custom")
+    key = (CUSTOM, "0.1.0")
+    await gated.start(CUSTOM)
     task = gated.running[key]
     assert await asyncio.to_thread(gated.client.entered.wait, 5)
 
@@ -766,21 +768,21 @@ async def test_a_canceled_build_holds_the_version_until_docker_build_returns(gat
 
     # 굽기 스레드는 아직 release 를 기다린다 — 그동안 같은 버전은 거절한다
     with pytest.raises(AaestroError) as exc_info:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
     assert exc_info.value.code == ErrorCode.RT_011
     assert gated.settling[key], "굽기 스레드가 점유를 쥐고 있어야 한다"
 
     gated.client.release.set()
     await asyncio.gather(*list(gated.settling[key]))
 
-    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    assert (await gated.build(CUSTOM)).status == BuildStatus.BUILT
     assert len(gated.client.built) == 2
 
 
 async def test_a_build_canceled_before_it_starts_is_recorded_as_failed(gated):
     """첫 실행 전의 취소도 building 으로 남지 않는다 — 본문이 돌지 않아도 FAILED 를 쓴다 (#832)."""
-    key = ("custom", "0.1.0")
-    await gated.start("custom")
+    key = (CUSTOM, "0.1.0")
+    await gated.start(CUSTOM)
     task = gated.running[key]
     task.cancel()  # 양보 없이 — 태스크는 `_bake` 에 들어가지 못한다
     with pytest.raises(asyncio.CancelledError):
@@ -794,15 +796,15 @@ async def test_a_build_canceled_before_it_starts_is_recorded_as_failed(gated):
     assert gated.client.built == []
 
     gated.client.release.set()
-    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    assert (await gated.build(CUSTOM)).status == BuildStatus.BUILT
 
 
 async def test_a_start_before_the_cancel_callback_keeps_the_new_build_record(gated):
     """취소 콜백보다 새 `start()` 가 먼저 돌아도 새 빌드의 기록과 점유는 그대로다 (#832)."""
-    key = ("custom", "0.1.0")
-    await gated.start("custom")
+    key = (CUSTOM, "0.1.0")
+    await gated.start(CUSTOM)
     first = gated.running[key]
-    second = asyncio.ensure_future(gated.start("custom"))
+    second = asyncio.ensure_future(gated.start(CUSTOM))
     first.cancel()  # 첫 태스크의 취소 콜백은 같은 틱의 `second` 뒤에 돈다
 
     record = await second
@@ -828,9 +830,9 @@ async def test_a_build_failing_after_cancel_is_logged(gated, monkeypatch):
     """취소된 뒤 스레드에서 늦게 실패한 굽기도 원인이 RT_004 로그로 남는다 (#832)."""
     monkeypatch.setattr(images, "log", structlog.get_logger("test"))
     gated.client = _FailingBuildClient()
-    key = ("custom", "0.1.0")
+    key = (CUSTOM, "0.1.0")
     with structlog.testing.capture_logs() as logs:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
         task = gated.running[key]
         assert await asyncio.to_thread(gated.client.entered.wait, 5)
         task.cancel()
@@ -868,7 +870,7 @@ class _ThreadRecordingStore(InMemoryBuildStore):
 async def _settled_record(builder: ImageBuilder, store: _ThreadRecordingStore) -> BuildRecord:
     """기록 스레드가 결과를 쓸 때까지 (상한 5초) 기다린 뒤의 기록."""
     assert await asyncio.to_thread(store.written.wait, 5), "result record never written"
-    record = builder.record_of("custom", "0.1.0")
+    record = builder.record_of(CUSTOM, "0.1.0")
     assert record is not None
     return record
 
@@ -905,7 +907,7 @@ async def test_bake_io_and_records_run_off_the_event_loop(workspace, docker, mon
         docker._build_error = ImageBuildError("t", "step 2/3 failed", RuntimeError("x"))  # noqa: SLF001
     store = _ThreadRecordingStore()
     materials = InMemoryMaterialStore()
-    materials.put(Materials(agent="custom", version="0.1.0", files={"src/agent.py": "MARK = 1"}))
+    materials.put(Materials(agent=CUSTOM, version="0.1.0", files={"src/agent.py": "MARK = 1"}))
     builder = ImageBuilder(
         catalog=Catalog.under(workspace),
         materials=materials,
@@ -916,7 +918,7 @@ async def test_bake_io_and_records_run_off_the_event_loop(workspace, docker, mon
     seen = _record_threads(monkeypatch)
     loop_thread = threading.get_ident()
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == (BuildStatus.FAILED if fails else BuildStatus.BUILT)
     assert [status for status, _ in store.writes] == [record.status]
@@ -940,7 +942,7 @@ async def test_cancelling_while_baking_records_failed_and_leaves_nothing(gated, 
             removed.set()
 
     monkeypatch.setattr(images.shutil, "rmtree", rmtree)
-    started = await gated.start("custom")
+    started = await gated.start(CUSTOM)
     task = gated.running[(started.agent, started.version)]
     assert await asyncio.to_thread(gated.client.entered.wait, 5)
 
@@ -949,7 +951,7 @@ async def test_cancelling_while_baking_records_failed_and_leaves_nothing(gated, 
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    record = gated.record_of("custom", "0.1.0")
+    record = gated.record_of(CUSTOM, "0.1.0")
     assert record.status == BuildStatus.FAILED
     assert record.error == "build canceled"
     assert record.log == ""
@@ -959,7 +961,7 @@ async def test_cancelling_while_baking_records_failed_and_leaves_nothing(gated, 
     assert list(gated.workspace.iterdir()) == []
 
     # 취소가 같은 버전을 막지 않는다 — 다시 구워 끝낼 수 있다
-    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    assert (await gated.build(CUSTOM)).status == BuildStatus.BUILT
     assert list(gated.workspace.iterdir()) == []
 
 
@@ -983,7 +985,7 @@ async def test_cancelling_while_the_context_is_created_records_failed_and_leaves
 
     monkeypatch.setattr(images.tempfile, "mkdtemp", held_mkdtemp)
     monkeypatch.setattr(images.shutil, "rmtree", rmtree)
-    started = await builder.start("custom")
+    started = await builder.start(CUSTOM)
     task = builder.running[(started.agent, started.version)]
     assert await asyncio.to_thread(entered.wait, 5)
 
@@ -992,7 +994,7 @@ async def test_cancelling_while_the_context_is_created_records_failed_and_leaves
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    record = builder.record_of("custom", "0.1.0")
+    record = builder.record_of(CUSTOM, "0.1.0")
     assert record.status == BuildStatus.FAILED
     assert record.error == "build canceled"
     assert await asyncio.to_thread(removed.wait, 5)
@@ -1015,7 +1017,7 @@ async def test_cancelling_while_a_built_context_is_removed_keeps_the_built_recor
             removed.set()
 
     monkeypatch.setattr(images.shutil, "rmtree", held_rmtree)
-    started = await builder.start("custom")
+    started = await builder.start(CUSTOM)
     task = builder.running[(started.agent, started.version)]
     assert await asyncio.to_thread(entered.wait, 5)
 
@@ -1024,7 +1026,7 @@ async def test_cancelling_while_a_built_context_is_removed_keeps_the_built_recor
     with pytest.raises(asyncio.CancelledError):
         await task
 
-    assert builder.record_of("custom", "0.1.0").status == BuildStatus.BUILT
+    assert builder.record_of(CUSTOM, "0.1.0").status == BuildStatus.BUILT
     assert await asyncio.to_thread(removed.wait, 5)
     assert list((workspace / "work").iterdir()) == []
 
@@ -1054,7 +1056,7 @@ async def test_cancelling_a_queued_built_record_still_writes_it(builder, workspa
 
     monkeypatch.setattr(builder.client, "build", build_then_occupy)
     try:
-        started = await builder.start("custom")
+        started = await builder.start(CUSTOM)
         task = builder.running[(started.agent, started.version)]
         assert await loop.run_in_executor(side, blocking.wait, 5)
         for _ in range(100):  # 루프 양보만 — BUILT upsert 가 큐에 설 때까지
@@ -1069,7 +1071,7 @@ async def test_cancelling_a_queued_built_record_still_writes_it(builder, workspa
             await task
 
         assert await loop.run_in_executor(side, store.written.wait, 5)
-        assert builder.record_of("custom", "0.1.0").status == BuildStatus.BUILT
+        assert builder.record_of(CUSTOM, "0.1.0").status == BuildStatus.BUILT
         # 정리도 같은 워커 뒤에 선다 — 끝날 때까지 기다린 뒤 본다
         await loop.run_in_executor(pool, lambda: None)
         assert list((workspace / "work").iterdir()) == []
@@ -1104,7 +1106,7 @@ async def test_a_queued_result_write_holds_the_version_until_it_lands(
 
     monkeypatch.setattr(builder.client, "build", build_then_occupy)
     try:
-        started = await builder.start("custom")
+        started = await builder.start(CUSTOM)
         task = builder.running[(started.agent, started.version)]
         assert await loop.run_in_executor(side, blocking.wait, 5)
         for _ in range(100):  # 루프 양보만 — BUILT upsert 가 큐에 설 때까지
@@ -1122,20 +1124,20 @@ async def test_a_queued_result_write_holds_the_version_until_it_lands(
         assert pool._work_queue.qsize() == 2  # noqa: SLF001
 
         with pytest.raises(AaestroError) as exc_info:
-            await builder.start("custom")
+            await builder.start(CUSTOM)
         assert exc_info.value.code == ErrorCode.RT_011
         assert store.writes == []
 
         unblock.set()
         await loop.run_in_executor(pool, lambda: None)
         for _ in range(100):  # 완료 콜백이 루프에 닿을 때까지
-            if not builder.settling.get(("custom", "0.1.0")):
+            if not builder.settling.get((CUSTOM, "0.1.0")):
                 break
             await asyncio.sleep(0)
         assert [status for status, _ in store.writes] == [BuildStatus.BUILT]
 
-        assert (await builder.start("custom")).status == BuildStatus.BUILDING
-        assert (await builder.running[("custom", "0.1.0")]).status == BuildStatus.BUILT
+        assert (await builder.start(CUSTOM)).status == BuildStatus.BUILDING
+        assert (await builder.running[(CUSTOM, "0.1.0")]).status == BuildStatus.BUILT
     finally:
         unblock.set()
         pool.shutdown(wait=True)
@@ -1166,7 +1168,7 @@ async def test_a_record_write_failing_after_cancel_is_logged_once(builder, monke
     loop.set_exception_handler(lambda _loop, context: unhandled.append(context))
     try:
         with structlog.testing.capture_logs() as logs:
-            started = await builder.start("custom")
+            started = await builder.start(CUSTOM)
             task = builder.running[(started.agent, started.version)]
             assert await loop.run_in_executor(side, store.entered.wait, 5)
 
@@ -1189,9 +1191,9 @@ async def test_a_record_write_failing_after_cancel_is_logged_once(builder, monke
     assert entry["log_level"] == "error"
     assert entry["error_code"] == ErrorCode.STOR_003
     assert (entry["agent"], entry["agent_version"], entry["image"]) == (
-        "custom",
+        CUSTOM,
         "0.1.0",
-        image_tag("custom", "0.1.0"),
+        image_tag(CUSTOM, "0.1.0"),
     )
     assert isinstance(entry["exc_info"], OSError)
     assert unhandled == [], "stdlib 의 'never retrieved' 로만 남으면 필드가 없다"
@@ -1204,7 +1206,7 @@ async def test_a_record_write_failing_without_cancel_propagates_unlogged(builder
     store.unblock.set()
 
     with structlog.testing.capture_logs() as logs, pytest.raises(OSError, match="disk full"):
-        await builder.build("custom")
+        await builder.build(CUSTOM)
 
     assert not [e for e in logs if e["event"] == "agent image build record write failed"]
 
@@ -1232,7 +1234,7 @@ async def test_loop_shutdown_still_runs_a_queued_built_record(builder, workspace
 
     async def main() -> None:
         asyncio.get_running_loop().set_default_executor(pool)
-        await builder.start("custom")
+        await builder.start(CUSTOM)
         assert await asyncio.get_running_loop().run_in_executor(side, blocking.wait, 5)
         for _ in range(1000):  # 루프 양보만 — BUILT upsert 가 큐에 설 때까지
             if pool._work_queue.qsize():  # noqa: SLF001
@@ -1257,7 +1259,7 @@ async def test_loop_shutdown_still_runs_a_queued_built_record(builder, workspace
         side.shutdown(wait=True)
 
     assert store.written.is_set(), "building 으로 남으면 폴링이 끝나지 않는다"
-    assert builder.record_of("custom", "0.1.0").status == BuildStatus.BUILT
+    assert builder.record_of(CUSTOM, "0.1.0").status == BuildStatus.BUILT
     assert list((workspace / "work").iterdir()) == []
 
 
@@ -1267,10 +1269,10 @@ async def test_loop_shutdown_still_runs_a_queued_built_record(builder, workspace
 def test_the_sqlite_store_survives_a_reopen(tmp_path):
     """기록이 프로세스를 넘지 못하면 재시작 후 모든 에이전트가 '빌드된 적 없음' 이 된다."""
     record = BuildRecord(
-        agent="custom",
+        agent=CUSTOM,
         version="0.1.0",
         status=BuildStatus.BUILT,
-        image="aaestro/agent-custom:0.1.0",
+        image=f"aaestro/agent-{CUSTOM}:0.1.0",
         log="Step 1/2",
         updated_at="2026-09-13T00:00:00+00:00",
     )
@@ -1278,7 +1280,7 @@ def test_the_sqlite_store_survives_a_reopen(tmp_path):
 
     reopened = SqliteBuildStore(path=tmp_path / "builds.db")
 
-    assert reopened.get("custom", "0.1.0") == record
+    assert reopened.get(CUSTOM, "0.1.0") == record
     assert list(reopened.list()) == [record]
 
 
@@ -1286,13 +1288,11 @@ def test_the_sqlite_store_overwrites_an_earlier_result(tmp_path):
     """실패한 뒤 성공하면 마지막 결과가 남아야 한다 — 배포 게이트가 이것을 본다 (#266)."""
     store = SqliteBuildStore(path=tmp_path / "builds.db")
     store.upsert(
-        BuildRecord(
-            agent="custom", version="0.1.0", status=BuildStatus.FAILED, image="i", error="x"
-        )
+        BuildRecord(agent=CUSTOM, version="0.1.0", status=BuildStatus.FAILED, image="i", error="x")
     )
-    store.upsert(BuildRecord(agent="custom", version="0.1.0", status=BuildStatus.BUILT, image="i"))
+    store.upsert(BuildRecord(agent=CUSTOM, version="0.1.0", status=BuildStatus.BUILT, image="i"))
 
-    found = SqliteBuildStore(path=tmp_path / "builds.db").get("custom", "0.1.0")
+    found = SqliteBuildStore(path=tmp_path / "builds.db").get(CUSTOM, "0.1.0")
 
     assert found.status == BuildStatus.BUILT
     assert found.error is None
@@ -1368,15 +1368,15 @@ def test_refusals_carry_the_exact_line_not_the_offending_fragment(text, line):
 
 # --- sqlite 실패는 모든 공개 메서드에서 STOR_003 이고 잠금류만 재시도 가능 (#850) ----------------
 
-_BUILD = BuildRecord(agent="custom", version="0.1.0", status="built", image="img:0.1.0")
+_BUILD = BuildRecord(agent=CUSTOM, version="0.1.0", status="built", image="img:0.1.0")
 _BUILD_STORE_CALLS = {
     "upsert": lambda s: s.upsert(_BUILD),
-    "get": lambda s: s.get("custom", "0.1.0"),
+    "get": lambda s: s.get(CUSTOM, "0.1.0"),
     "list": lambda s: s.list(),
     "claim": lambda s: s.claim(_BUILD, "a", 10.0, now=0.0),
-    "renew": lambda s: s.renew("custom", "0.1.0", "a", 10.0),
+    "renew": lambda s: s.renew(CUSTOM, "0.1.0", "a", 10.0),
     "finish": lambda s: s.finish(_BUILD, "a"),
-    "release": lambda s: s.release("custom", "0.1.0", "a"),
+    "release": lambda s: s.release(CUSTOM, "0.1.0", "a"),
 }
 
 
@@ -1432,13 +1432,13 @@ def test_a_lock_while_opening_the_build_store_is_retryable_and_leaves_no_connect
 
 # --- 프로세스 사이의 빌드 점유 (#850) -------------------------------------------------
 
-_KEY = ("custom", "0.1.0")
+_KEY = (CUSTOM, "0.1.0")
 
 
 def _sharing(workspace, path, **kwargs) -> ImageBuilder:
     """같은 기록 파일을 여는 다른 빌더 — 다른 프로세스와 같다 (연결 · 소유자 · 메모리가 따로)."""
     materials = InMemoryMaterialStore()
-    materials.put(Materials(agent="custom", version="0.1.0", files={"src/agent.py": "MARK = 1"}))
+    materials.put(Materials(agent=CUSTOM, version="0.1.0", files={"src/agent.py": "MARK = 1"}))
     return ImageBuilder(
         catalog=Catalog.under(workspace),
         materials=materials,
@@ -1474,11 +1474,11 @@ async def test_a_build_in_another_process_is_refused_until_it_ends(workspace, tm
     path = tmp_path / "builds.db"
     first, second = _sharing(workspace, path), _sharing(workspace, path)
     second.client.release.set()
-    await first.start("custom")
+    await first.start(CUSTOM)
     assert await asyncio.to_thread(first.client.entered.wait, 5)
 
     with pytest.raises(AaestroError) as exc_info:
-        await second.start("custom")
+        await second.start(CUSTOM)
 
     assert exc_info.value.code == ErrorCode.RT_011
     assert second.client.built == []
@@ -1486,7 +1486,7 @@ async def test_a_build_in_another_process_is_refused_until_it_ends(workspace, tm
 
     first.client.release.set()
     await _settled(first)
-    assert (await second.build("custom")).status == BuildStatus.BUILT
+    assert (await second.build(CUSTOM)).status == BuildStatus.BUILT
     assert len(second.client.built) == 1
 
 
@@ -1498,7 +1498,7 @@ async def test_a_stale_claim_is_taken_after_its_lease_expires(workspace, tmp_pat
     path = tmp_path / "builds.db"
     dead = _sharing(workspace, path, lease=BuildLease(clock=lambda: now[0], sleep=_never))
     taker = _sharing(workspace, path, lease=BuildLease(clock=lambda: now[0], sleep=_never))
-    await dead.start("custom")
+    await dead.start(CUSTOM)
     assert await asyncio.to_thread(dead.client.entered.wait, 5)
     holder = dead.holders[_KEY]
     holder.cancel()
@@ -1506,11 +1506,11 @@ async def test_a_stale_claim_is_taken_after_its_lease_expires(workspace, tmp_pat
     assert holder.done()
 
     with pytest.raises(AaestroError) as exc_info:
-        await taker.start("custom")
+        await taker.start(CUSTOM)
     assert exc_info.value.code == ErrorCode.RT_011
 
     now[0] += 30.0
-    assert (await taker.start("custom")).status == BuildStatus.BUILDING
+    assert (await taker.start(CUSTOM)).status == BuildStatus.BUILDING
 
     with structlog.testing.capture_logs() as logs:
         dead.client.release.set()
@@ -1529,7 +1529,7 @@ async def test_a_canceled_build_holds_the_claim_until_docker_build_returns(works
     path = tmp_path / "builds.db"
     first, second = _sharing(workspace, path), _sharing(workspace, path)
     second.client.release.set()
-    await first.start("custom")
+    await first.start(CUSTOM)
     task = first.running[_KEY]
     assert await asyncio.to_thread(first.client.entered.wait, 5)
 
@@ -1544,12 +1544,12 @@ async def test_a_canceled_build_holds_the_claim_until_docker_build_returns(works
     assert not holder.done(), "굽기 스레드가 도는 동안 점유를 놓았다"
 
     with pytest.raises(AaestroError) as exc_info:
-        await second.start("custom")
+        await second.start(CUSTOM)
     assert exc_info.value.code == ErrorCode.RT_011
 
     first.client.release.set()
     await _settled(first)
-    assert (await second.build("custom")).status == BuildStatus.BUILT
+    assert (await second.build(CUSTOM)).status == BuildStatus.BUILT
 
 
 def test_a_row_from_before_leases_can_be_claimed(tmp_path):
@@ -1564,14 +1564,14 @@ def test_a_row_from_before_leases_can_be_claimed(tmp_path):
             "error TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (agent, version))"
         )
         conn.execute(
-            "INSERT INTO builds VALUES ('custom', '0.1.0', 'building', 'img', '', NULL, 't')"
+            "INSERT INTO builds VALUES (?, '0.1.0', 'building', 'img', '', NULL, 't')", (CUSTOM,)
         )
     conn.close()
     store = SqliteBuildStore(path=path)
-    building = BuildRecord("custom", "0.1.0", BuildStatus.BUILDING, "img", updated_at="u")
+    building = BuildRecord(CUSTOM, "0.1.0", BuildStatus.BUILDING, "img", updated_at="u")
 
     assert store.claim(building, "new", 1030.0, now=1000.0)
-    assert store.get("custom", "0.1.0") == building
+    assert store.get(CUSTOM, "0.1.0") == building
     assert not store.claim(building, "other", 1060.0, now=1001.0)
 
 
@@ -1583,7 +1583,7 @@ def build_store(request, tmp_path):
 
 
 def _record(status: str) -> BuildRecord:
-    return BuildRecord("custom", "0.1.0", status, "img", updated_at="t")
+    return BuildRecord(CUSTOM, "0.1.0", status, "img", updated_at="t")
 
 
 def test_claim_holds_until_the_lease_ends_or_is_released(build_store):
@@ -1591,13 +1591,13 @@ def test_claim_holds_until_the_lease_ends_or_is_released(build_store):
     assert not build_store.claim(_record(BuildStatus.BUILDING), "b", 40.0, now=29.0)
     assert not build_store.claim(_record(BuildStatus.BUILDING), "a", 40.0, now=29.0)
 
-    assert not build_store.renew("custom", "0.1.0", "b", 60.0)
-    assert build_store.renew("custom", "0.1.0", "a", 60.0)
+    assert not build_store.renew(CUSTOM, "0.1.0", "b", 60.0)
+    assert build_store.renew(CUSTOM, "0.1.0", "a", 60.0)
     assert not build_store.claim(_record(BuildStatus.BUILDING), "b", 90.0, now=59.0)
 
-    build_store.release("custom", "0.1.0", "b")  # 남의 것은 놓지 못한다
+    build_store.release(CUSTOM, "0.1.0", "b")  # 남의 것은 놓지 못한다
     assert not build_store.claim(_record(BuildStatus.BUILDING), "b", 90.0, now=59.0)
-    build_store.release("custom", "0.1.0", "a")
+    build_store.release(CUSTOM, "0.1.0", "a")
     assert build_store.claim(_record(BuildStatus.BUILDING), "b", 90.0, now=59.0)
     assert build_store.claim(_record(BuildStatus.BUILDING), "a", 200.0, now=90.0), "만료 뒤"
 
@@ -1608,16 +1608,16 @@ def test_finish_by_a_lost_owner_does_not_overwrite(build_store):
     assert build_store.claim(_record(BuildStatus.BUILDING), "b", 60.0, now=30.0)
 
     assert not build_store.finish(_record(BuildStatus.BUILT), "a")
-    assert build_store.get("custom", "0.1.0").status == BuildStatus.BUILDING
+    assert build_store.get(CUSTOM, "0.1.0").status == BuildStatus.BUILDING
     assert build_store.finish(_record(BuildStatus.FAILED), "b")
-    assert build_store.get("custom", "0.1.0").status == BuildStatus.FAILED
+    assert build_store.get(CUSTOM, "0.1.0").status == BuildStatus.FAILED
     assert not build_store.claim(_record(BuildStatus.BUILDING), "a", 90.0, now=59.0)
 
 
 def test_a_missing_row_cannot_be_renewed_or_finished(build_store):
-    assert not build_store.renew("custom", "0.1.0", "a", 30.0)
+    assert not build_store.renew(CUSTOM, "0.1.0", "a", 30.0)
     assert not build_store.finish(_record(BuildStatus.BUILT), "a")
-    assert build_store.get("custom", "0.1.0") is None
+    assert build_store.get(CUSTOM, "0.1.0") is None
 
 
 async def test_the_holder_renews_while_baking_and_stops_when_the_claim_is_lost(gated, monkeypatch):
@@ -1637,7 +1637,7 @@ async def test_the_holder_renews_while_baking_and_stops_when_the_claim_is_lost(g
     gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
     store = gated.builds
     with structlog.testing.capture_logs() as logs:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
         await _eventually(lambda: store._leases[_KEY][1] > 30.0)  # noqa: SLF001
         paused[0] = True
         await asyncio.wait_for(parked.wait(), timeout=5)
@@ -1696,7 +1696,7 @@ async def test_a_holder_that_cannot_renew_gives_up_at_its_stop_time(gated, monke
     gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
     gated.builds = store = _BrokenLeaseStore(renew_fails=True, release_fails=False)
     with structlog.testing.capture_logs() as logs:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
         done, _ = await asyncio.wait({gated.holders[_KEY]}, timeout=5)
 
     assert done, "정지 시각을 지나도 점유 태스크가 끝나지 않았다"
@@ -1717,7 +1717,7 @@ async def test_a_release_failure_is_logged_and_the_lease_left_to_expire(gated, m
     gated.builds = store = _BrokenLeaseStore(renew_fails=False, release_fails=True)
     gated.client.release.set()
     with structlog.testing.capture_logs() as logs:
-        assert (await gated.build("custom")).status == BuildStatus.BUILT
+        assert (await gated.build(CUSTOM)).status == BuildStatus.BUILT
         done, _ = await asyncio.wait({gated.holders[_KEY]}, timeout=5)
         assert done
 
@@ -1762,7 +1762,7 @@ async def test_an_unexpected_renew_error_is_logged_and_the_lease_kept_while_baki
     gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
     gated.builds = store = _ExplodingLeaseStore(renew_explosions=1)
     with structlog.testing.capture_logs() as logs:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
         holder = gated.holders[_KEY]
         await _eventually(lambda: store.renew_explosions == 0)
         await _eventually(lambda: now[0] >= 20)  # 다음 주기에 다시 미뤘다
@@ -1778,7 +1778,7 @@ async def test_an_unexpected_renew_error_is_logged_and_the_lease_kept_while_baki
         e for e in logs if e["event"] == "agent image build lease renewal failed unexpectedly"
     ]
     assert [(e["agent"], e["image"], e["error_code"]) for e in errors] == [
-        ("custom", "aaestro/agent-custom:0.1.0", ErrorCode.INTERNAL_001)
+        (CUSTOM, f"aaestro/agent-{CUSTOM}:0.1.0", ErrorCode.INTERNAL_001)
     ]
     assert store.released == 1, "굽기가 끝난 뒤에 놓는다"
     assert gated.record_of(*_KEY).status == BuildStatus.BUILT
@@ -1800,7 +1800,7 @@ async def test_an_unexpected_clock_error_in_the_holder_is_logged_without_releasi
     gated.lease = BuildLease(clock=broken_clock, sleep=_never)
     gated.builds = store = _ExplodingLeaseStore()
     with structlog.testing.capture_logs() as logs:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
         holder = gated.holders[_KEY]
         done, _ = await asyncio.wait({holder}, timeout=5)
 
@@ -1808,7 +1808,7 @@ async def test_an_unexpected_clock_error_in_the_holder_is_logged_without_releasi
     assert holder.exception() is None
     errors = [e for e in logs if e["event"] == "agent image build lease holder failed unexpectedly"]
     assert [(e["agent"], e["image"], e["error_code"]) for e in errors] == [
-        ("custom", "aaestro/agent-custom:0.1.0", ErrorCode.INTERNAL_001)
+        (CUSTOM, f"aaestro/agent-{CUSTOM}:0.1.0", ErrorCode.INTERNAL_001)
     ]
     assert store.released == 0, "굽기 중일 수 있어 놓지 않는다"
     gated.client.release.set()
@@ -1820,7 +1820,7 @@ async def test_an_unexpected_release_error_is_logged_and_hides_no_result(gated, 
     gated.builds = _ExplodingLeaseStore(release_explodes=True)
     gated.client.release.set()
     with structlog.testing.capture_logs() as logs:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
         holder = gated.holders[_KEY]
         await gated.running[_KEY]
         assert gated.record_of(*_KEY).status == BuildStatus.BUILT
@@ -1832,7 +1832,7 @@ async def test_an_unexpected_release_error_is_logged_and_hides_no_result(gated, 
         e for e in logs if e["event"] == "agent image build lease release failed unexpectedly"
     ]
     assert [(e["agent"], e["image"], e["error_code"]) for e in errors] == [
-        ("custom", "aaestro/agent-custom:0.1.0", ErrorCode.INTERNAL_001)
+        (CUSTOM, f"aaestro/agent-{CUSTOM}:0.1.0", ErrorCode.INTERNAL_001)
     ]
 
 
@@ -1850,7 +1850,7 @@ async def test_the_holder_renews_while_baking_fills_the_default_executor(gated):
     gated.lease = BuildLease(clock=lambda: now[0], sleep=tick)
     gated.builds = store = _BrokenLeaseStore(renew_fails=False, release_fails=False)
     try:
-        await gated.start("custom")
+        await gated.start(CUSTOM)
         await _eventually(gated.client.entered.is_set)
         # 굽기 대역은 5초 뒤 스스로 풀린다 — 그보다 짧게 기다려야 줄 선 갱신과 갈린다
         await _eventually(lambda: store.renewals >= 3, timeout_s=2.0)
@@ -1880,19 +1880,19 @@ async def test_an_earlier_build_of_the_same_builder_cannot_touch_the_next_one(ga
     """빌더가 같아도 빌드마다 소유자가 달라 옛 빌드의 쓰기 · 갱신 · 놓기가 새 빌드에 닿지 않는다."""
     gated.builds = build_store
     gated.client.release.set()
-    assert (await gated.build("custom")).status == BuildStatus.BUILT
+    assert (await gated.build(CUSTOM)).status == BuildStatus.BUILT
     await _settled(gated)
     old_owner, _ = _holder_of(build_store)
 
     gated.client.release.clear()
-    await gated.start("custom")
+    await gated.start(CUSTOM)
     new_owner, lease_until = _holder_of(build_store)
     assert old_owner != new_owner
     assert old_owner.startswith(gated.lease.owner) and new_owner.startswith(gated.lease.owner)
 
     assert not build_store.finish(_failed_record(), old_owner)
-    assert not build_store.renew("custom", "0.1.0", old_owner, lease_until + 100.0)
-    build_store.release("custom", "0.1.0", old_owner)
+    assert not build_store.renew(CUSTOM, "0.1.0", old_owner, lease_until + 100.0)
+    build_store.release(CUSTOM, "0.1.0", old_owner)
     assert _holder_of(build_store) == (new_owner, lease_until)
     assert build_store.get(*_KEY).status == BuildStatus.BUILDING
 
@@ -1902,7 +1902,7 @@ async def test_an_earlier_build_of_the_same_builder_cannot_touch_the_next_one(ga
 
 
 def _failed_record() -> BuildRecord:
-    return BuildRecord("custom", "0.1.0", BuildStatus.FAILED, "img", error="x", updated_at="t")
+    return BuildRecord(CUSTOM, "0.1.0", BuildStatus.FAILED, "img", error="x", updated_at="t")
 
 
 class _HeldFailedStore(InMemoryBuildStore):
@@ -1922,9 +1922,9 @@ class _HeldFailedStore(InMemoryBuildStore):
 async def test_a_start_waits_for_the_previous_builds_late_write_before_claiming(gated):
     """앞선 빌드의 점유 태스크가 놓은 뒤 늦게 오는 취소 기록이 끝나야 새 빌드가 점유한다."""
     gated.builds = store = _HeldFailedStore()
-    await gated.start("custom")
+    await gated.start(CUSTOM)
     first = gated.running[_KEY]
-    second = asyncio.ensure_future(gated.start("custom"))
+    second = asyncio.ensure_future(gated.start(CUSTOM))
     first.cancel()  # 첫 태스크의 취소 콜백은 `second` 가 앞선 점유 태스크를 기다리는 동안 돈다
     try:
         assert await asyncio.to_thread(store.entered.wait, 5), "취소 기록이 시작되지 않았다"
@@ -1944,9 +1944,9 @@ async def test_a_start_waits_for_the_previous_builds_late_write_before_claiming(
 async def test_two_starts_waiting_on_the_previous_build_claim_once(gated):
     """앞선 빌드의 늦은 쓰기를 함께 기다린 두 `start` 중 하나만 잡고 다른 하나는 RT_011 이다."""
     gated.builds = store = _HeldFailedStore()
-    await gated.start("custom")
+    await gated.start(CUSTOM)
     first = gated.running[_KEY]
-    waiters = [asyncio.ensure_future(gated.start("custom")) for _ in range(2)]
+    waiters = [asyncio.ensure_future(gated.start(CUSTOM)) for _ in range(2)]
     first.cancel()
     try:
         assert await asyncio.to_thread(store.entered.wait, 5), "취소 기록이 시작되지 않았다"
@@ -2002,16 +2002,16 @@ async def test_a_link_leaving_a_module_root_fails_the_build_before_docker(
     outside = tmp_path_factory.mktemp("outside")
     link = _escaping_link(kind, workspace / "modules", shape, outside)
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert docker.contexts == [], "Docker 는 불리지 않는다"
-    assert builder.record_of("custom", "0.1.0").status == BuildStatus.FAILED
+    assert builder.record_of(CUSTOM, "0.1.0").status == BuildStatus.FAILED
     assert "MOD_003" in record.error
     assert str(outside) not in record.error and SECRET not in record.error
     # 링크를 치우면 점유가 풀려 있어 같은 버전을 다시 굽는다 (RT_011 이 아니다)
     link.unlink()
-    again = await builder.build("custom")
+    again = await builder.build(CUSTOM)
     assert again.status == BuildStatus.BUILT
     assert all(SECRET not in content for content in docker.contexts[0].values())
 
@@ -2083,7 +2083,7 @@ def _skillset(workspace: Path, name: str, requirements: str | None) -> str:
 
 
 def _declare_skillsets(workspace: Path, *refs: str) -> None:
-    path = workspace / "agents" / "custom" / "manifest.yaml"
+    path = workspace / "agents" / CUSTOM / "manifest.yaml"
     document = yaml.safe_load(path.read_text(encoding="utf-8"))
     document["spec"]["skillsets"] = [{"ref": ref} for ref in refs]
     write(path, document)
@@ -2097,7 +2097,7 @@ async def test_declared_skillset_requirements_are_installed_and_undeclared_ones_
     _skillset(workspace, "undeclared", "evilpkg==6.6.6\n")
     _declare_skillsets(workspace, declared, other)
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.BUILT
     context = docker.contexts[0]
@@ -2111,10 +2111,10 @@ async def test_requirements_are_installed_under_a_user_dockerfile_too(builder, w
     """운영자 Dockerfile 이 requirements 를 몰라도 설치가 조용히 빠지지 않는다."""
     _declare_skillsets(workspace, _skillset(workspace, "needs", "six==1.16.0\n"))
     builder.materials.put(
-        Materials(agent="custom", version="0.1.0", files={"Dockerfile": VALID_DOCKERFILE})
+        Materials(agent=CUSTOM, version="0.1.0", files={"Dockerfile": VALID_DOCKERFILE})
     )
 
-    await builder.build("custom")
+    await builder.build(CUSTOM)
 
     dockerfile = docker.contexts[0]["Dockerfile"]
     assert dockerfile.startswith(VALID_DOCKERFILE)
@@ -2125,7 +2125,7 @@ async def test_requirements_are_installed_under_a_user_dockerfile_too(builder, w
 async def test_without_requirements_the_dockerfile_is_unchanged(builder, workspace, docker):
     _declare_skillsets(workspace, _skillset(workspace, "plain", None))
 
-    await builder.build("custom")
+    await builder.build(CUSTOM)
 
     assert docker.contexts[0]["Dockerfile"] == SKELETON_DOCKERFILE
     assert "skillset-requirements.txt" not in docker.contexts[0]
@@ -2138,7 +2138,7 @@ async def test_conflicting_pins_fail_the_build_before_docker(builder, workspace,
         _skillset(workspace, "b", "Six==1.15.0\n"),
     )
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert "MOD_002" in record.error
@@ -2148,7 +2148,7 @@ async def test_conflicting_pins_fail_the_build_before_docker(builder, workspace,
 async def test_a_requirement_option_fails_the_build_before_docker(builder, workspace, docker):
     _declare_skillsets(workspace, _skillset(workspace, "a", "--index-url https://evil\n"))
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert "VAL_002" in record.error
@@ -2200,7 +2200,7 @@ async def test_a_hard_linked_skillpack_file_fails_the_build_before_docker(
     pack.mkdir(parents=True)
     os.link(secret, pack / "leak-name.txt")
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert docker.contexts == []
@@ -2213,7 +2213,7 @@ async def test_a_special_skillpack_file_fails_the_build_before_docker(builder, w
     pack.mkdir(parents=True)
     os.mkfifo(pack / "pipe-name")
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert docker.contexts == []
@@ -2226,7 +2226,7 @@ async def test_a_build_without_a_skillpacks_root_skips_it(builder, workspace, do
     roots = dataclasses.replace(builder.catalog.roots, skillpacks=None)
     object.__setattr__(builder.catalog, "roots", roots)
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.BUILT
 

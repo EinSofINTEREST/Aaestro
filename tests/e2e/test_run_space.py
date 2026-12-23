@@ -27,6 +27,7 @@ from tests.e2e.conftest import (
 )
 from tests.e2e.test_auto_recall import prompts_seen
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import FEED_MONITOR, RESEARCHER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -70,7 +71,7 @@ def call(
 ) -> tuple[int, object]:
     out = docker(
         "exec",
-        agent_container("researcher"),  # feed-monitor 의 watcher 노드
+        agent_container(RESEARCHER),  # feed-monitor 의 watcher 노드
         "python",
         "-c",
         CALL,
@@ -93,9 +94,9 @@ def assert_space_refused(op: str, run_id: str, what: str) -> None:
 
 
 def test_run_space_is_rw_while_running_and_ro_after_it_ends(plane):
-    status, record = api("POST", "/v1/deployments", {"graph": "feed-monitor"})
+    status, record = api("POST", "/v1/deployments", {"graph": FEED_MONITOR})
     assert status == 201, record
-    assert agent_containers("researcher", deployment=record["deployment_id"])
+    assert agent_containers(RESEARCHER, deployment=record["deployment_id"])
     status, run = api(
         "POST",
         "/v1/runs",
@@ -150,7 +151,7 @@ def test_node_task_recalls_the_run_space_of_its_own_run_only(plane):
     # 다른 run 의 입력과 같은 기억도 심는다 — run 이 경계가 아니면 그 run 이 회상할 것이다
     other_feeds = ["aurora borealis bulletin"]
     other_fact = json.dumps({"feeds": other_feeds}, ensure_ascii=False)
-    status, record = api("POST", "/v1/deployments", {"graph": "feed-monitor"})
+    status, record = api("POST", "/v1/deployments", {"graph": FEED_MONITOR})
     assert status == 201, record
     deployment_id = record["deployment_id"]
 
@@ -209,7 +210,7 @@ def remember_prompt(note: str, space: str | None = None) -> str:
 
 def remember_refusals(run_id_part: str) -> list[str]:
     """researcher 컨테이너 로그에서 `remember` 가 `MEM_001` 로 모델에 돌아간 줄 (run id 로 좁힘)."""
-    logs = docker("logs", agent_container("researcher"), check=False)
+    logs = docker("logs", agent_container(RESEARCHER), check=False)
     return [
         line
         for line in logs.splitlines()
@@ -232,7 +233,7 @@ def test_node_task_writes_its_run_space_through_the_skill_and_the_next_task_reca
     # 회상 질의는 태스크 입력 JSON 이다 — 메모의 단어가 충분히 겹치게 여러 단어로 쓴다
     note = f"glacier retreat survey note {suffix} alpha beta gamma"
     feed = remember_prompt(note)
-    status, record = api("POST", "/v1/deployments", {"graph": "feed-monitor"})
+    status, record = api("POST", "/v1/deployments", {"graph": FEED_MONITOR})
     assert status == 201, record
     status, run = api(
         "POST",
@@ -264,7 +265,7 @@ def test_node_task_writes_its_run_space_through_the_skill_and_the_next_task_reca
     # --- run 이 없는 direct 태스크는 같은 skill 로 쓰지 못한다 (실패는 WARN 으로 남는다)
     status, result = api(
         "POST",
-        "/v1/agents/researcher/invoke",
+        f"/v1/agents/{RESEARCHER}/invoke",
         {"input": {"query": remember_prompt(direct_note)}, "config": {}},
     )
     assert status == 200, result
@@ -283,7 +284,7 @@ def test_node_task_cannot_write_another_runs_space_through_the_skill(plane):
     suffix = uuid.uuid4().hex[:8]
     run_a, run_b = f"e2e-cross-a-{suffix}", f"e2e-cross-b-{suffix}"
     note = f"cross run note {suffix} alpha beta gamma"
-    status, record = api("POST", "/v1/deployments", {"graph": "feed-monitor"})
+    status, record = api("POST", "/v1/deployments", {"graph": FEED_MONITOR})
     assert status == 201, record
 
     def submit(run_id: str, feeds: list[str]) -> None:
@@ -346,7 +347,7 @@ def test_a_fork_inheriting_run_memory_reads_the_source_space_read_only(durable_p
     suffix = uuid.uuid4().hex[:8]
     source, inheriting, plain = f"e2e-src-{suffix}", f"e2e-fork-{suffix}", f"e2e-plain-{suffix}"
     content = f"source scratch note {suffix}"
-    status, record = api("POST", "/v1/deployments", {"graph": "feed-monitor"})
+    status, record = api("POST", "/v1/deployments", {"graph": FEED_MONITOR})
     assert status == 201, record
     status, run = api(
         "POST",

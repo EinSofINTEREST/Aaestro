@@ -24,12 +24,15 @@ from aaestro.core.topology import GraphTopology
 from tests.fixtures.keys import BY_NAME
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
+SOLO = "01mahr4507w8c21pwdv9b11jc4"  # 에이전트 키 — 프롬프트셋 · 노드 · 템플릿 이름은 solo 그대로
+SOLO_GRAPH = "01mahr4507th62d0v2zbqxy5tt"
+SOLO_SERVICE = "01mahr45073zjtfyb056xffqcd"
 
 
 @pytest.fixture
 def workspace(tmp_path: Path) -> Path:
     """유효한 최소 저장소 — 배포 검증을 통과하는 구성."""
-    (tmp_path / "agents" / "solo").mkdir(parents=True)
+    (tmp_path / "agents" / SOLO).mkdir(parents=True)
     (tmp_path / "groups").mkdir()
     (tmp_path / "graphs").mkdir()
     # 빈 디렉토리는 게시된 모듈이 아니다 — 문서까지 있어야 ref 가 해석된다 (#240 리뷰)
@@ -57,12 +60,12 @@ def workspace(tmp_path: Path) -> Path:
     )
 
     (solo / "t.j2").write_text("ok\n", encoding="utf-8")
-    (tmp_path / "agents" / "solo" / "manifest.yaml").write_text(
+    (tmp_path / "agents" / SOLO / "manifest.yaml").write_text(
         yaml.safe_dump(
             {
                 "apiVersion": "aaestro/v1",
                 "kind": "Agent",
-                "metadata": {"name": "solo", "version": "0.1.0"},
+                "metadata": {"name": SOLO, "version": "0.1.0"},
                 "spec": {
                     "model": {"provider": "anthropic", "name": "claude-sonnet-5"},
                     "promptset": {"ref": "promptsets/solo@0.1.0"},
@@ -82,17 +85,17 @@ def workspace(tmp_path: Path) -> Path:
         ),
         encoding="utf-8",
     )
-    (tmp_path / "graphs" / "solo-graph.yaml").write_text(
+    (tmp_path / "graphs" / f"{SOLO_GRAPH}.yaml").write_text(
         yaml.safe_dump(
             {
                 "apiVersion": "aaestro/v1",
                 "kind": "Graph",
-                "metadata": {"name": "solo-graph", "version": "1.0.0"},
+                "metadata": {"name": SOLO_GRAPH, "version": "1.0.0"},
                 "spec": {
                     "mode": "mission",
                     "goal": "단일 노드 실행",
                     "state": {"schema": "aaestro.graphs.schemas:ResearchState"},
-                    "nodes": [{"id": "solo", "agent": "agents/solo@0.1.0"}],
+                    "nodes": [{"id": "solo", "agent": f"agents/{SOLO}@0.1.0"}],
                     "edges": [
                         {"from": "START", "to": "solo"},
                         {"from": "solo", "to": "END"},
@@ -135,8 +138,8 @@ def test_status_lists_declared_artifacts(workspace, capsys):
     assert run_cli(["--root", str(workspace), "status"]) == EXIT_OK
 
     output = capsys.readouterr().out
-    assert "solo" in output
-    assert "solo-graph" in output
+    assert SOLO in output
+    assert SOLO_GRAPH in output
 
 
 def test_status_emits_json(workspace, capsys):
@@ -145,13 +148,13 @@ def test_status_emits_json(workspace, capsys):
     run_cli(["--root", str(workspace), "--json", "status"])
 
     payload = json.loads(capsys.readouterr().out)
-    assert payload["agents"] == ["solo"]
+    assert payload["agents"] == [SOLO]
 
 
 def test_status_display_name_shown_in_name_order_with_name_fallback(workspace, capsys):
     import json
 
-    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = workspace / "agents" / SOLO / "manifest.yaml"
     doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
     doc["metadata"]["display_name"] = "솔로 에이전트"
     manifest.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
@@ -159,7 +162,7 @@ def test_status_display_name_shown_in_name_order_with_name_fallback(workspace, c
     run_cli(["--root", str(workspace), "--json", "status"])
 
     payload = json.loads(capsys.readouterr().out)
-    assert payload["agents"] == ["solo"]
+    assert payload["agents"] == [SOLO]
     assert payload["agent_display_names"] == ["솔로 에이전트"]
     assert "graph_display_names" not in payload
 
@@ -174,7 +177,7 @@ def test_validate_passes_on_a_valid_workspace(workspace, capsys):
 
 def test_validate_fails_on_a_dangling_ref(workspace, capsys):
     """게시되지 않은 모듈을 참조하면 배포 전에 막혀야 한다."""
-    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = workspace / "agents" / SOLO / "manifest.yaml"
     document = yaml.safe_load(manifest.read_text())
     document["spec"]["promptset"]["ref"] = "promptsets/absent@9.9.9"
     manifest.write_text(yaml.safe_dump(document), encoding="utf-8")
@@ -184,18 +187,18 @@ def test_validate_fails_on_a_dangling_ref(workspace, capsys):
 
 
 def test_deploy_validates_a_single_graph(workspace, capsys):
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     assert run_cli(["--root", str(workspace), "deploy", graph]) == EXIT_OK
 
 
 def test_deploy_reports_failures_without_starting_anything(workspace, capsys):
     """검증 실패 시 아무것도 기동하지 않는다 — 이 명령의 요점이다."""
-    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = workspace / "agents" / SOLO / "manifest.yaml"
     document = yaml.safe_load(manifest.read_text())
     document["metadata"]["group"] = "absent"
     manifest.write_text(yaml.safe_dump(document), encoding="utf-8")
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     assert run_cli(["--root", str(workspace), "deploy", graph]) == EXIT_FAILED
     assert "groups" in capsys.readouterr().out
@@ -203,13 +206,13 @@ def test_deploy_reports_failures_without_starting_anything(workspace, capsys):
 
 def with_model_layers(workspace: Path) -> str:
     """manifest 에 fallback, 그래프 노드에 override — 해석 결과에 두 계층이 다 보이게."""
-    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = workspace / "agents" / SOLO / "manifest.yaml"
     document = yaml.safe_load(manifest.read_text())
     document["spec"]["model"]["fallbacks"] = [
         {"provider": "anthropic", "name": "claude-haiku-4-5", "on": ["rate_limit"]}
     ]
     manifest.write_text(yaml.safe_dump(document), encoding="utf-8")
-    graph = workspace / "graphs" / "solo-graph.yaml"
+    graph = workspace / "graphs" / f"{SOLO_GRAPH}.yaml"
     document = yaml.safe_load(graph.read_text())
     document["spec"]["nodes"][0]["model"] = {"name": "claude-opus-5"}
     graph.write_text(yaml.safe_dump(document), encoding="utf-8")
@@ -220,7 +223,7 @@ def test_validate_shows_each_node_model_from_the_manifest(workspace, capsys):
     assert run_cli(["--root", str(workspace), "validate"]) == EXIT_OK
 
     out = capsys.readouterr().out
-    assert "models:\n  - solo-graph/solo: anthropic/claude-sonnet-5 (manifest)" in out
+    assert f"models:\n  - {SOLO_GRAPH}/solo: anthropic/claude-sonnet-5 (manifest)" in out
 
 
 def test_deploy_shows_the_layered_model_and_its_fallbacks(workspace, capsys):
@@ -229,10 +232,8 @@ def test_deploy_shows_the_layered_model_and_its_fallbacks(workspace, capsys):
     assert run_cli(["--root", str(workspace), "deploy", graph]) == EXIT_OK
 
     out = capsys.readouterr().out
-    assert (
-        "  - solo-graph/solo: anthropic/claude-opus-5 → anthropic/claude-haiku-4-5 (node override)"
-        in out
-    )
+    layered = "anthropic/claude-opus-5 → anthropic/claude-haiku-4-5 (node override)"
+    assert f"  - {SOLO_GRAPH}/solo: {layered}" in out
 
 
 def test_validate_json_lists_models_as_structured_entries(workspace, capsys):
@@ -244,9 +245,9 @@ def test_validate_json_lists_models_as_structured_entries(workspace, capsys):
 
     assert json.loads(capsys.readouterr().out)["models"] == [
         {
-            "graph": "solo-graph",
+            "graph": SOLO_GRAPH,
             "node_id": "solo",
-            "agent": "agents/solo@0.1.0",
+            "agent": f"agents/{SOLO}@0.1.0",
             "provider": "anthropic",
             "name": "claude-opus-5",
             "fallbacks": [
@@ -258,12 +259,12 @@ def test_validate_json_lists_models_as_structured_entries(workspace, capsys):
 
 
 def test_a_node_whose_manifest_is_missing_is_left_to_the_findings(workspace, capsys):
-    (workspace / "agents" / "solo" / "manifest.yaml").unlink()
+    (workspace / "agents" / SOLO / "manifest.yaml").unlink()
 
     assert run_cli(["--root", str(workspace), "validate"]) == EXIT_FAILED
 
     out = capsys.readouterr().out
-    assert "solo-graph/solo:" not in out
+    assert f"{SOLO_GRAPH}/solo:" not in out
 
 
 def test_run_without_a_run_id_prints_a_ulid(workspace, capsys):
@@ -446,7 +447,7 @@ def test_repository_validates_end_to_end(capsys):
 @pytest.fixture
 def with_openai_fallback(workspace: Path) -> Path:
     """프록시 upstream 이 아닐 수 있는 provider 로 넘어가는 fallback 을 가진 저장소."""
-    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = workspace / "agents" / SOLO / "manifest.yaml"
     document = yaml.safe_load(manifest.read_text())
     document["spec"]["model"]["fallbacks"] = [
         {"provider": "openai-compat", "name": "gpt-5", "on": ["server_error"]}
@@ -460,7 +461,9 @@ def test_providers_rejects_a_fallback_the_proxy_does_not_terminate(
     with_openai_fallback, capsys, command
 ):
     extra = (
-        [] if command == "validate" else [str(with_openai_fallback / "graphs" / "solo-graph.yaml")]
+        []
+        if command == "validate"
+        else [str(with_openai_fallback / "graphs" / f"{SOLO_GRAPH}.yaml")]
     )
     argv = ["--root", str(with_openai_fallback), command, *extra]
 
@@ -472,7 +475,7 @@ def test_providers_rejects_a_fallback_the_proxy_does_not_terminate(
 
 
 def test_run_applies_the_same_providers_check(with_openai_fallback, capsys):
-    graph = str(with_openai_fallback / "graphs" / "solo-graph.yaml")
+    graph = str(with_openai_fallback / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     code = run_cli(["--root", str(with_openai_fallback), "run", graph, "--providers", "anthropic"])
 
@@ -496,11 +499,11 @@ def test_run_is_registered():
 
 def test_run_rejects_an_invalid_deployment(workspace, capsys):
     """검증에 실패한 그래프를 굴리면 노드 실행 중에야 실패한다."""
-    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = workspace / "agents" / SOLO / "manifest.yaml"
     document = yaml.safe_load(manifest.read_text())
     document["spec"]["promptset"]["ref"] = "promptsets/absent@9.9.9"
     manifest.write_text(yaml.safe_dump(document), encoding="utf-8")
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     assert run_cli(["--root", str(workspace), "run", graph]) == EXIT_FAILED
 
@@ -511,7 +514,7 @@ def test_run_rejects_an_invalid_deployment(workspace, capsys):
 
 def test_run_without_initial_state_is_rejected_before_the_node(workspace, capsys):
     """필수 state 가 없으면 노드 실행 전에 막힌다 — 어느 필드인지도 알려준다."""
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     assert run_cli(["--root", str(workspace), "run", graph]) == EXIT_FAILED
 
@@ -520,7 +523,7 @@ def test_run_without_initial_state_is_rejected_before_the_node(workspace, capsys
 
 def test_run_without_agent_addresses_fails_at_the_node(workspace, capsys):
     """state 가 유효하면 제출까지 가고, 에이전트가 없어 노드에서 실패한다."""
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     exit_code = run_cli(["--root", str(workspace), "run", graph, "--input", '{"query": "q"}'])
 
@@ -558,7 +561,7 @@ def test_run_opens_and_closes_the_checkpointer_inside_the_event_loop(
         return opened()
 
     monkeypatch.setattr(cli_main, "checkpointer_for", recording)
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
     argv = ["--root", str(workspace), "run", graph, "--input", '{"query": "q"}']
     if service:
         argv += ["--service", "--iterations", "1"]
@@ -609,7 +612,7 @@ def test_run_parses_agent_addresses():
 def test_run_and_validate_agree_on_the_same_repository(workspace):
     """세 명령이 같은 입력에 다른 판정을 내리면 한 명령만 통과하는 상태가 생긴다."""
     topology = GraphTopology.model_validate(
-        yaml.safe_load((workspace / "graphs" / "solo-graph.yaml").read_text())
+        yaml.safe_load((workspace / "graphs" / f"{SOLO_GRAPH}.yaml").read_text())
     )
 
     assert validate_root(workspace, [topology]).ok
@@ -645,7 +648,7 @@ def test_logs_do_not_pollute_stdout(workspace, capsys):
     """검증 실패 로그가 나가는 경로에서도 stdout 은 순수해야 한다."""
     import json
 
-    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = workspace / "agents" / SOLO / "manifest.yaml"
     document = yaml.safe_load(manifest.read_text())
     document["spec"]["promptset"]["ref"] = "promptsets/absent@9.9.9"
     manifest.write_text(yaml.safe_dump(document), encoding="utf-8")
@@ -798,13 +801,13 @@ def _service_graph(workspace: Path, compaction: dict) -> str:
     state: dict = {"fields": {"notes": {"type": "array"}}}
     if compaction:
         state["compaction"] = compaction
-    path = workspace / "graphs" / "solo-service.yaml"
+    path = workspace / "graphs" / f"{SOLO_SERVICE}.yaml"
     path.write_text(
         yaml.safe_dump(
             {
                 "apiVersion": "aaestro/v1",
                 "kind": "Graph",
-                "metadata": {"name": "solo-service", "version": "1.0.0"},
+                "metadata": {"name": SOLO_SERVICE, "version": "1.0.0"},
                 "spec": {
                     "mode": "service",
                     "goal": "의견을 쌓는다",
@@ -813,7 +816,7 @@ def _service_graph(workspace: Path, compaction: dict) -> str:
                     "nodes": [
                         {
                             "id": "solo",
-                            "agent": "agents/solo@0.1.0",
+                            "agent": f"agents/{SOLO}@0.1.0",
                             "input_map": {"notes": "state.notes"},
                             "output_map": {"notes": "output.notes"},
                         }
@@ -832,7 +835,7 @@ SUMMARIZE_NOTES = {
         "strategy": "summarize",
         "over_tokens": 4000,
         "keep_last": 3,
-        "compactor": "agents/solo@0.1.0",
+        "compactor": f"agents/{SOLO}@0.1.0",
         "template": "summarize_state",
     }
 }
@@ -988,7 +991,7 @@ def test_validate_reports_every_broken_graph_and_still_checks_the_rest(workspace
     graphs = workspace / "graphs"
     (graphs / "broken-a.yaml").write_text("kind: Graph\nspec: {unknown_key: 1}\n", encoding="utf-8")
     (graphs / "broken-b.yaml").write_text("a: 1\na: 2\n", encoding="utf-8")
-    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    manifest = workspace / "agents" / SOLO / "manifest.yaml"
     document = yaml.safe_load(manifest.read_text())
     document["spec"]["promptset"]["ref"] = "promptsets/absent@9.9.9"
     manifest.write_text(yaml.safe_dump(document), encoding="utf-8")
@@ -1071,7 +1074,7 @@ def test_status_reads_the_configured_roots(relocated, capsys):
 
     run_cli(["--root", str(workspace), "--json", "status", *config])
 
-    assert json.loads(capsys.readouterr().out)["agents"] == ["solo"]
+    assert json.loads(capsys.readouterr().out)["agents"] == [SOLO]
 
 
 def test_validate_reads_the_configured_roots(relocated, capsys):
@@ -1088,7 +1091,7 @@ def test_validate_reads_the_configured_roots(relocated, capsys):
 
 def test_deploy_reads_the_configured_roots(relocated):
     workspace, config = relocated
-    graph = str(workspace / "alt" / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "alt" / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     assert run_cli(["--root", str(workspace), "deploy", graph, *config]) == EXIT_OK
 
@@ -1105,7 +1108,7 @@ def test_run_reads_the_configured_roots(relocated, monkeypatch):
         return TaskResult.completed(task, output={})
 
     monkeypatch.setattr(ControlNodeRuntime, "invoke", invoke)
-    graph = str(workspace / "alt" / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "alt" / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     run_cli(["--root", str(workspace), "run", graph, "--input", '{"query": "q"}', *config])
 
@@ -1125,7 +1128,7 @@ def test_run_resolves_models_from_the_configured_roots(workspace, tmp_path, monk
         return TaskResult.completed(task, output={})
 
     monkeypatch.setattr(ControlNodeRuntime, "invoke", invoke)
-    graph = str(workspace / "alt" / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "alt" / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     run_cli(["--root", str(workspace), "run", graph, "--input", '{"query": "q"}', *config])
 
@@ -1142,7 +1145,7 @@ def test_local_validation_applies_the_configured_host_limits(workspace, tmp_path
 
     from tests.fixtures.subprocesses import run_process
 
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
     configured = _config_dir(tmp_path, f"runtime:\n  host_limits: {{{limits}}}\n")
     environment = {k: v for k, v in os.environ.items() if not k.startswith("AAESTRO_")}
     (tmp_path / "elsewhere").mkdir()
@@ -1167,7 +1170,7 @@ def test_local_validation_applies_the_configured_host_limits(workspace, tmp_path
 def test_run_applies_the_configured_host_limits_too(workspace, tmp_path):
     from aaestro.cli.main import cmd_run
 
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
     configured = _config_dir(tmp_path, "runtime:\n  host_limits: {cpu: '0.1'}\n")
     args = build_parser().parse_args(
         ["--root", str(workspace), "run", graph, "--config-dir", configured]
@@ -1372,7 +1375,7 @@ def test_local_validation_receives_the_configured_decision_providers(
         raise SystemExit(0)
 
     monkeypatch.setattr(cli, "validate_root", capture)
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
     argv = [
         "--root",
         str(workspace),
@@ -1391,7 +1394,7 @@ def test_local_validation_receives_the_configured_decision_providers(
 
 def _local_key_workspace(workspace: Path, tmp_path: Path, source_dir: Path) -> list[str]:
     """에이전트가 local 키 하나를 쓰고 files 원천을 설정한 저장소 — validate 인자를 돌려준다."""
-    path = workspace / "agents" / "solo" / "manifest.yaml"
+    path = workspace / "agents" / SOLO / "manifest.yaml"
     manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
     manifest["spec"]["runtime"] = {"env_allowlist": ["LOCAL_KEY"]}
     path.write_text(yaml.safe_dump(manifest), encoding="utf-8")
@@ -1410,8 +1413,8 @@ def test_validate_files_source_missing_dir_warns_and_passes(workspace, tmp_path,
 def test_validate_files_source_without_the_key_fails(workspace, tmp_path, tmp_path_factory, capsys):
     # 원천은 저장소 밖이어야 열린다 — workspace 는 tmp_path 자체다
     source = tmp_path_factory.mktemp("secrets")
-    (source / "agents" / "solo").mkdir(parents=True)
-    for path in (source, source / "agents", source / "agents" / "solo"):
+    (source / "agents" / SOLO).mkdir(parents=True)
+    for path in (source, source / "agents", source / "agents" / SOLO):
         path.chmod(0o700)
 
     assert run_cli(_local_key_workspace(workspace, tmp_path, source)) == EXIT_FAILED
@@ -1422,11 +1425,11 @@ def test_validate_files_source_without_the_key_fails(workspace, tmp_path, tmp_pa
 
 def test_validate_files_source_with_the_key_passes(workspace, tmp_path, tmp_path_factory, capsys):
     source = tmp_path_factory.mktemp("secrets")
-    (source / "agents" / "solo").mkdir(parents=True)
-    (source / "agents" / "solo" / "LOCAL_KEY").write_text("e2e-value", encoding="utf-8")
-    for path in (source, source / "agents", source / "agents" / "solo"):
+    (source / "agents" / SOLO).mkdir(parents=True)
+    (source / "agents" / SOLO / "LOCAL_KEY").write_text("e2e-value", encoding="utf-8")
+    for path in (source, source / "agents", source / "agents" / SOLO):
         path.chmod(0o700)
-    (source / "agents" / "solo" / "LOCAL_KEY").chmod(0o600)
+    (source / "agents" / SOLO / "LOCAL_KEY").chmod(0o600)
 
     assert run_cli(_local_key_workspace(workspace, tmp_path, source)) == EXIT_OK
     assert "skipped" not in capsys.readouterr().out
@@ -1438,9 +1441,9 @@ def test_validate_files_source_unreadable_by_the_user_warns_and_passes(
     workspace, tmp_path, tmp_path_factory, capsys, unreadable
 ):
     source = tmp_path_factory.mktemp("secrets")
-    (source / "agents" / "solo").mkdir(parents=True)
-    blocked = source if unreadable == "root" else source / "agents" / "solo"
-    for path in (source, source / "agents", source / "agents" / "solo"):
+    (source / "agents" / SOLO).mkdir(parents=True)
+    blocked = source if unreadable == "root" else source / "agents" / SOLO
+    for path in (source, source / "agents", source / "agents" / SOLO):
         path.chmod(0o700)
     blocked.chmod(0o000)
     try:
@@ -1476,7 +1479,7 @@ def test_local_validation_receives_the_configured_secret_source(
     monkeypatch.setattr(cli, "validate_root", capture)
     source = tmp_path_factory.mktemp("secrets")
     config = _config_dir(tmp_path, f"runtime:\n  secrets: {{source: files, dir: {source}}}\n")
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
     argv = ["--root", str(workspace), command]
     argv += [graph] if command != "validate" else []
     with pytest.raises(SystemExit):
@@ -1517,11 +1520,11 @@ def test_validate_files_source_inner_foreign_owner_under_own_root_fails(
     seen = iter([True])  # 첫 판정 (원천 루트) 만 내 소유, 안쪽 (디렉토리 · 파일) 은 남의 소유
     monkeypatch.setattr(source, "_trusted_owner", lambda uid: next(seen, False))
     root = _secret_dir(tmp_path_factory)
-    (root / "agents" / "solo").mkdir(parents=True)
-    for path in (root / "agents", root / "agents" / "solo"):
+    (root / "agents" / SOLO).mkdir(parents=True)
+    for path in (root / "agents", root / "agents" / SOLO):
         path.chmod(0o700)
-    (root / "agents" / "solo" / "LOCAL_KEY").write_text("v", encoding="utf-8")
-    (root / "agents" / "solo" / "LOCAL_KEY").chmod(0o600)
+    (root / "agents" / SOLO / "LOCAL_KEY").write_text("v", encoding="utf-8")
+    (root / "agents" / SOLO / "LOCAL_KEY").chmod(0o600)
 
     assert run_cli(_local_key_workspace(workspace, tmp_path, root)) == EXIT_FAILED
     out = capsys.readouterr().out
@@ -1550,11 +1553,11 @@ def _foreign_secret_files(monkeypatch) -> None:
 
 def _secret_dir_with_local_key(tmp_path_factory) -> Path:
     root = _secret_dir(tmp_path_factory)
-    (root / "agents" / "solo").mkdir(parents=True)
-    for path in (root / "agents", root / "agents" / "solo"):
+    (root / "agents" / SOLO).mkdir(parents=True)
+    for path in (root / "agents", root / "agents" / SOLO):
         path.chmod(0o700)
-    (root / "agents" / "solo" / "LOCAL_KEY").write_text("v", encoding="utf-8")
-    (root / "agents" / "solo" / "LOCAL_KEY").chmod(0o600)
+    (root / "agents" / SOLO / "LOCAL_KEY").write_text("v", encoding="utf-8")
+    (root / "agents" / SOLO / "LOCAL_KEY").chmod(0o600)
     return root
 
 
@@ -1592,7 +1595,7 @@ def test_validate_files_source_group_writable_file_fails(
     workspace, tmp_path, tmp_path_factory, capsys
 ):
     root = _secret_dir_with_local_key(tmp_path_factory)
-    (root / "agents" / "solo" / "LOCAL_KEY").chmod(0o620)
+    (root / "agents" / SOLO / "LOCAL_KEY").chmod(0o620)
 
     assert run_cli(_local_key_workspace(workspace, tmp_path, root)) == EXIT_FAILED
     assert "secret file is writable by group or others" in capsys.readouterr().out
@@ -1607,7 +1610,7 @@ def test_validate_files_source_ignores_broken_files_outside_the_plan(
     import aaestro.runtime.secret_source as source
 
     root = _secret_dir_with_local_key(tmp_path_factory)
-    other = root / "agents" / "solo" / "OTHER_KEY"
+    other = root / "agents" / SOLO / "OTHER_KEY"
     other.write_text("v", encoding="utf-8")
     other.chmod(0o620)
     real_lstat = os.lstat
@@ -1650,7 +1653,7 @@ def test_run_prints_validation_warnings(workspace, monkeypatch, capsys):
     monkeypatch.setattr(
         cli, "validate_root", lambda *a, **k: ValidationReport((failure,), (warning,))
     )
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{SOLO_GRAPH}.yaml")
 
     assert run_cli(["--root", str(workspace), "--json", "run", graph]) == EXIT_FAILED
     assert "skipped for test" in capsys.readouterr().out

@@ -21,6 +21,7 @@ from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import A2A_PORT_ENV
+from tests.fixtures.keys import ECHO
 from tests.integration.runtime.test_docker_lifecycle import (
     RUN,
     CliDockerClient,
@@ -38,7 +39,7 @@ PORT_RANGE = (9300, 9399)
 
 def a2a_manifest(name: str) -> AgentManifest:
     """A2A 를 켠 manifest — 포트를 받아야 하는 조건이다."""
-    raw = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+    raw = yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     raw["metadata"]["name"] = f"{name}-{RUN}"
     raw["spec"]["a2a"]["enabled"] = True
     return AgentManifest.model_validate(raw)
@@ -127,7 +128,7 @@ async def test_an_exhausted_range_fails_loudly(echo_image):
 @requires_docker
 async def test_an_agent_without_a2a_consumes_no_port(launcher):
     """A2A 를 안 쓰는 에이전트가 범위를 소비하면 수용량 검증이 어긋난다."""
-    raw = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+    raw = yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     raw["metadata"]["name"] = f"ports-quiet-{RUN}"
     manifest = AgentManifest.model_validate(raw)
 

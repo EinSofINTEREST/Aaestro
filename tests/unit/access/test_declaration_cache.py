@@ -16,7 +16,7 @@ from aaestro.access.model import Mode, Outcome, ResourceKind
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
-from tests.fixtures.access import KNOWLEDGE, access_workspace, age, agent, group, write
+from tests.fixtures.access import KNOWLEDGE, WORKER, access_workspace, age, agent, group, write
 
 
 @pytest.fixture
@@ -62,7 +62,7 @@ def reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
 
 
 def _decide(registry: AccessRegistry):
-    return registry.decide("worker", ResourceKind.MEMORY, KNOWLEDGE, Mode.RO)
+    return registry.decide(WORKER, ResourceKind.MEMORY, KNOWLEDGE, Mode.RO)
 
 
 def test_a_repeated_decision_does_not_parse_the_declarations_again(registry, reads):
@@ -77,7 +77,7 @@ def test_a_repeated_decision_does_not_parse_the_declarations_again(registry, rea
 
 def test_a_changed_declaration_reaches_the_next_decision(registry, reads, tmp_path):
     assert _decide(registry).outcome is Outcome.ALLOW
-    write(tmp_path / "agents" / "worker" / "manifest.yaml", agent("worker"))  # 그룹을 떠난다
+    write(tmp_path / "agents" / WORKER / "manifest.yaml", agent(WORKER))  # 그룹을 떠난다
 
     assert _decide(registry).outcome is Outcome.DENY
     assert [p.name for p in reads].count("manifest.yaml") == 2
@@ -88,4 +88,4 @@ def test_bench_cached_memory_decision(registry, benchmark):
 
     decision = benchmark(_decide, registry)
 
-    assert decision.agent == "worker"
+    assert decision.agent == WORKER

@@ -30,6 +30,7 @@ from tests.e2e.conftest import (
     until,
 )
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE
 
 playwright_api = pytest.importorskip("playwright.sync_api", reason="playwright is a dev extra")
 
@@ -177,8 +178,8 @@ def test_the_catalog_shows_what_the_repository_declares(page):
     graphs = page.locator("#catalog-graphs li")
 
     assert agents.count() > 0
-    assert any("planner" in agents.nth(i).inner_text() for i in range(agents.count()))
-    assert any("research-pipeline" in graphs.nth(i).inner_text() for i in range(graphs.count()))
+    assert any(PLANNER in agents.nth(i).inner_text() for i in range(agents.count()))
+    assert any(RESEARCH_PIPELINE in graphs.nth(i).inner_text() for i in range(graphs.count()))
     assert page.locator("#catalog-problems li").count() == 0
 
 
@@ -257,7 +258,7 @@ def _deploy(page) -> None:
     # 배포는 에이전트가 healthy 가 될 때까지 기다린다 — manager 의 상한(기본 60s)보다
     # 짧게 잡으면 느린 기동에서 화면이 아니라 테스트가 먼저 포기한다
     row.locator("td.status-ready").wait_for(timeout=DEPLOY_TIMEOUT_MS)
-    assert agent_containers("planner")
+    assert agent_containers(PLANNER)
 
 
 def _run(page) -> None:

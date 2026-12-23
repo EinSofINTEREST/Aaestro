@@ -15,6 +15,7 @@ from tests.e2e.conftest import CONTROL_TOKEN, api, plane_url, until
 from tests.e2e.test_memory_access import LONGTERM, call, plane, started_at  # noqa: F401
 from tests.e2e.test_stack import requires_docker
 from tests.e2e.test_ui_browser import UI_TIMEOUT_MS, browser  # noqa: F401 — fixture
+from tests.fixtures.keys import RESEARCH_PIPELINE, RESEARCHER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -41,14 +42,14 @@ def declared_row(page, target: str):
 
 
 def test_a_revocation_clicked_in_the_permissions_tab_refuses_the_next_request(page):
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
     started = started_at()
     assert call("append", "longterm", LONGTERM) == 200, "선언된 local space 에 쓰지 못했다"
 
     # --- 권한 탭: 선언 권한이 보이고, 그 줄에서 쓰기를 회수한다
     page.click("#tabs button[data-tab=access]")
-    page.select_option("#access-agent", "researcher")
+    page.select_option("#access-agent", RESEARCHER)
     row = declared_row(page, LONGTERM)
     row.wait_for()
     assert "rw" in row.inner_text()

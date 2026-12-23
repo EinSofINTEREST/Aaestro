@@ -32,6 +32,7 @@ from tests.e2e.conftest import (
 )
 from tests.e2e.test_memory_access import MEMORY, MEMORY_ALIAS, memory_ready, start_memory
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE, RESEARCHER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -74,11 +75,11 @@ async def main():
     with open(os.environ["AAESTRO_MANIFEST"], encoding="utf-8") as handle:
         manifest = AgentManifest.model_validate(yaml.safe_load(handle))
     client = build_peer_client(manifest)
-    task = TaskRequest(task_id="e2e-a2a-" + sys.argv[1], run_id="e2e", node_id="planner",
+    task = TaskRequest(task_id="e2e-a2a-" + sys.argv[1], run_id="e2e", node_id="__PLANNER__",
                        input={"query": "what first"}, config=TaskConfig(),
                        trace=TraceContext(trace_id="tr"))
     try:
-        await client.call("planner", task)
+        await client.call("__PLANNER__", task)
         print("OK")
     except AaestroError as err:
         print("DETAIL:" + str(err) + " " + str(err.details)[:400], file=sys.stderr)
@@ -97,14 +98,14 @@ from aaestro.protocols.a2a.sdk import SdkPeerTransport
 
 async def main():
     peers = dict(entry.split("=", 1) for entry in os.environ["AAESTRO_A2A_PEERS"].split(","))
-    transport = SdkPeerTransport(agent="researcher",
-                                 addresses={"planner": tuple(
-                                     "http://" + a for a in peers["planner"].split("|"))})
+    transport = SdkPeerTransport(agent="__RESEARCHER__",
+                                 addresses={"__PLANNER__": tuple(
+                                     "http://" + a for a in peers["__PLANNER__"].split("|"))})
     task = TaskRequest(task_id="e2e-bypass", run_id="e2e", node_id=None, input={},
                        config=TaskConfig(), trace=TraceContext(trace_id="tr"))
-    token = issue_token(b"guessed-or-leaked", Edge("researcher", "planner"))
+    token = issue_token(b"guessed-or-leaked", Edge("__RESEARCHER__", "__PLANNER__"))
     try:
-        await transport.send(callee="planner", task=task, token=token, headers={})
+        await transport.send(callee="__PLANNER__", task=task, token=token, headers={})
         print("OK")
     except AaestroError as err:
         print("ERR:" + str(err.code))
@@ -113,6 +114,12 @@ async def main():
 
 asyncio.run(main())
 """
+
+
+CALL, BYPASS = (
+    text.replace("__PLANNER__", PLANNER).replace("__RESEARCHER__", RESEARCHER)
+    for text in (CALL, BYPASS)
+)
 
 
 @pytest.fixture
@@ -172,11 +179,11 @@ def started_at(container: str) -> str:
 
 
 def test_a2a_connections_are_decided_by_the_callee_on_every_call(plane):
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
     dep = record["deployment_id"]
-    researcher = agent_container("researcher", deployment=dep)
-    planner = agent_container("planner", deployment=dep)
+    researcher = agent_container(RESEARCHER, deployment=dep)
+    planner = agent_container(PLANNER, deployment=dep)
     started = {name: started_at(name) for name in (researcher, planner)}
     env = docker("inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", researcher)
     assert "AAESTRO_A2A_SECRET=" not in env, "레지스트리 모드에 공유 서명 키가 들어갔다"
@@ -211,7 +218,7 @@ def test_a2a_connections_are_decided_by_the_callee_on_every_call(plane):
     status, revoked = api(
         "POST",
         "/v1/access/revocations",
-        {"agent": "researcher", "kind": "a2a", "target": "planner", "reason": "e2e"},
+        {"agent": RESEARCHER, "kind": "a2a", "target": PLANNER, "reason": "e2e"},
     )
     assert status == 201, revoked
     until(lambda: call() == "ERR:A2A_004", what="call refused after revocation", timeout_s=30)

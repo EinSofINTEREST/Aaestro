@@ -18,6 +18,7 @@ from aaestro.orchestrator.run import RunHandle, RunLease, RunManager, RunStatus
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import WAITING_HUMAN, GateDecision, SqliteRunStore
 from aaestro.orchestrator.submit import RunSubmitter
+from tests.fixtures.keys import FEED_MONITOR
 from tests.fixtures.topologies import make_service
 from tests.unit.orchestrator.test_approval_gate import (
     FakeCatalog,
@@ -26,7 +27,7 @@ from tests.unit.orchestrator.test_approval_gate import (
     metrics,
 )
 
-GRAPH = "feed-monitor"
+GRAPH = FEED_MONITOR
 
 
 def gated_service(kind: str = "before", *, watcher_gate: str | None = None) -> GraphTopology:

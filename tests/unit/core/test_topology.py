@@ -18,6 +18,7 @@ from aaestro.core.topology import (
     resolve_import_ref,
     validate_topology,
 )
+from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE
 from tests.fixtures.topologies import (
     condition_ref,
     make_mission,
@@ -530,7 +531,7 @@ def test_resolve_import_ref_rejects_missing_separator():
 def test_node_lookup():
     topology = make_mission()
 
-    assert topology.node("planner").ref == "agents/planner@0.1.0"
+    assert topology.node("planner").ref == f"agents/{PLANNER}@0.1.0"
     assert topology.node_ids == frozenset({"planner", "researcher"})
     assert topology.mode is GraphMode.MISSION
 
@@ -897,7 +898,7 @@ def test_validate_topology_nullable_decision_output_to_non_nullable_field_raises
 
     assert exc_info.value.code == "GRAPH_001"
     assert exc_info.value.details == {
-        "graph": "research-pipeline",
+        "graph": RESEARCH_PIPELINE,
         "node_id": "screen",
         "details_key": target,
     }
@@ -938,7 +939,7 @@ def test_validate_topology_decision_output_to_a_mistyped_field_raises_graph_001(
     assert exc_info.value.code == "GRAPH_001"
     assert f"needs a {expected} state field" in exc_info.value.message
     assert exc_info.value.details == {
-        "graph": "research-pipeline",
+        "graph": RESEARCH_PIPELINE,
         "node_id": "screen",
         "details_key": next(iter(output_map)),
     }
@@ -956,7 +957,7 @@ def test_with_model_overrides_on_a_decision_node_raises_val_002():
         )
 
     assert exc_info.value.code == "VAL_002"
-    assert exc_info.value.details == {"graph": "research-pipeline", "node_ids": ["screen"]}
+    assert exc_info.value.details == {"graph": RESEARCH_PIPELINE, "node_ids": ["screen"]}
 
 
 def test_validate_topology_decision_output_to_an_unknown_state_field_raises_graph_001():
@@ -967,7 +968,7 @@ def test_validate_topology_decision_output_to_an_unknown_state_field_raises_grap
 
     assert exc_info.value.code == "GRAPH_001"
     assert exc_info.value.details == {
-        "graph": "research-pipeline",
+        "graph": RESEARCH_PIPELINE,
         "node_id": "screen",
         "details_key": "ghost",
     }

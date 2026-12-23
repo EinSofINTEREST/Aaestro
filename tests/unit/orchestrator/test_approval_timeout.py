@@ -14,6 +14,7 @@ from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.run import RunLease
 from aaestro.orchestrator.runs import APPROVAL_SWEEP_INTERVAL_S, TIMEOUT_DECIDER, RunService
 from aaestro.orchestrator.runstore import WAITING_HUMAN, RunRecord
+from tests.fixtures.keys import RESEARCH_PIPELINE
 from tests.fixtures.topologies import make_service
 from tests.fixtures.waiting import until
 from tests.unit.orchestrator import test_approval_gate as mission
@@ -110,7 +111,7 @@ async def test_an_expired_mission_gate_closes_with_timeout_and_stops_the_run(tmp
     assert record.status == "stopped" and record.gate is None
     assert verdicts(runs, run_id) == [("timeout", TIMEOUT_DECIDER)]
     assert runs.store.decisions(run_id)[0].decision.decided_at == clock.now
-    graph = "research-pipeline"
+    graph = RESEARCH_PIPELINE
     assert timeouts(registry, graph) == 1.0
     sample = registry.registry.get_sample_value
     labels = {"graph": graph, "mode": "mission"}
@@ -160,7 +161,7 @@ async def test_a_human_decision_first_leaves_the_sweeper_nothing_to_close(tmp_pa
 
     assert await runs.expire_gates() == 0
     assert verdicts(runs, run_id) == [("reject", "alice")]
-    assert not timeouts(registry, "research-pipeline")
+    assert not timeouts(registry, RESEARCH_PIPELINE)
 
 
 async def test_the_sweeper_first_turns_the_human_decision_into_graph_006(tmp_path):
@@ -189,7 +190,7 @@ async def test_a_human_decision_between_the_sweep_read_and_write_wins(tmp_path, 
         assert await runs.expire_gates() == 0
 
     assert verdicts(runs, run_id) == [("reject", "alice")]
-    assert not timeouts(registry, "research-pipeline")
+    assert not timeouts(registry, RESEARCH_PIPELINE)
     assert not [e for e in logs if e.get("verdict") == "timeout"]
 
 
@@ -214,8 +215,8 @@ async def test_two_sweepers_sharing_a_store_close_a_gate_once(tmp_path, monkeypa
     assert await other.expire_gates() == 0
 
     assert verdicts(runs, run_id) == [("timeout", TIMEOUT_DECIDER)]
-    assert timeouts(registry, "research-pipeline") == 1.0
-    assert not timeouts(other_registry, "research-pipeline")
+    assert timeouts(registry, RESEARCH_PIPELINE) == 1.0
+    assert not timeouts(other_registry, RESEARCH_PIPELINE)
 
 
 # --- 실패 · 배선 ---------------------------------------------------------------------
@@ -254,7 +255,7 @@ async def test_the_sweep_reads_only_waiting_runs_not_the_whole_store(tmp_path, m
     for n in range(20):
         runs.store.upsert(
             RunRecord(
-                run_id=f"done-{n}", graph="research-pipeline", mode="mission", status="completed"
+                run_id=f"done-{n}", graph=RESEARCH_PIPELINE, mode="mission", status="completed"
             )
         )
     use_clock(runs, Clock(deadline_of(runs, run_id)))

@@ -22,6 +22,8 @@ from pathlib import Path
 import pytest
 import yaml
 
+from tests.fixtures.keys import RESEARCHER
+
 REPO_ROOT = Path(__file__).resolve().parents[3]
 TOKEN = "reload-test-token"  # noqa: S105 — 테스트 전용
 READY_TIMEOUT_S = 60.0
@@ -60,7 +62,7 @@ def app_dir(tmp_path: Path) -> Path:
         REPO_ROOT / "modules", app / "modules", ignore=shutil.ignore_patterns("__pycache__")
     )
     manifest = yaml.safe_load(
-        (REPO_ROOT / "agents" / "researcher" / "manifest.yaml").read_text("utf-8")
+        (REPO_ROOT / "agents" / RESEARCHER / "manifest.yaml").read_text("utf-8")
     )
     manifest["spec"].pop("memory", None)
     manifest["spec"]["a2a"] = {"enabled": False}

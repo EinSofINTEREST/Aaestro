@@ -21,6 +21,7 @@ from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import WAITING_HUMAN, RunRecord, SqliteRunStore
 from aaestro.orchestrator.submit import ForkPoint, RunSubmitter
 from aaestro.runtime.deployments import DeploymentRecord, DeploymentStatus
+from tests.fixtures.keys import RESEARCH_PIPELINE
 from tests.fixtures.topologies import make_mission
 
 NODES = [
@@ -160,7 +161,7 @@ async def test_a_gated_node_parks_the_run_before_calling_its_agent(tmp_path):
     assert manager.active(runs.catalog.topology.spec.mode) == 0
     assert manager.runs[run_id].status is RunStatus.WAITING_HUMAN
     sample = registry.registry.get_sample_value
-    labels = {"graph": "research-pipeline", "mode": "mission"}
+    labels = {"graph": RESEARCH_PIPELINE, "mode": "mission"}
     assert sample("aaestro_runs_active", labels) == 0.0
     assert not sample("aaestro_runs_total", {**labels, "status": "failed"})
 
@@ -212,7 +213,7 @@ async def test_approve_runs_the_gated_node_once_without_rerunning_earlier_ones(t
     assert runs.result_of(run_id).state["report"] == "r:p1"
     assert [e.decision.verdict for e in runs.store.decisions(run_id)] == ["approve"]
     sample = registry.registry.get_sample_value
-    labels = {"graph": "research-pipeline", "verdict": "approve"}
+    labels = {"graph": RESEARCH_PIPELINE, "verdict": "approve"}
     assert sample("aaestro_approval_decisions_total", labels) == 1.0
 
 
@@ -316,13 +317,13 @@ async def test_reject_stops_the_run_without_calling_the_gated_node(tmp_path):
     assert (
         sample(
             "aaestro_runs_total",
-            {"graph": "research-pipeline", "mode": "mission", "status": "stopped"},
+            {"graph": RESEARCH_PIPELINE, "mode": "mission", "status": "stopped"},
         )
         == 1.0
     )
     assert (
         sample(
-            "aaestro_approval_decisions_total", {"graph": "research-pipeline", "verdict": "reject"}
+            "aaestro_approval_decisions_total", {"graph": RESEARCH_PIPELINE, "verdict": "reject"}
         )
         == 1.0
     )
@@ -473,7 +474,7 @@ async def test_drain_closes_a_waiting_gate_and_stops_the_run(tmp_path):
     assert runtime.nodes() == ["planner"]
     assert (
         registry.registry.get_sample_value(
-            "aaestro_approval_decisions_total", {"graph": "research-pipeline", "verdict": "drained"}
+            "aaestro_approval_decisions_total", {"graph": RESEARCH_PIPELINE, "verdict": "drained"}
         )
         == 1.0
     )
@@ -498,7 +499,7 @@ async def test_a_drain_recorded_just_before_the_park_closes_the_gate(tmp_path, m
     assert runs.store.get(record.run_id).gate is None
     assert [e.decision.verdict for e in runs.store.decisions(record.run_id)] == ["drained"]
     sample = registry.registry.get_sample_value
-    labels = {"graph": "research-pipeline", "mode": "mission"}
+    labels = {"graph": RESEARCH_PIPELINE, "mode": "mission"}
     assert sample("aaestro_runs_total", {**labels, "status": "stopped"}) == 1.0
     assert sample("aaestro_runs_active", labels) == 0.0
 

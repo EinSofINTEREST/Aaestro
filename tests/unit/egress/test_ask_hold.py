@@ -11,6 +11,7 @@ import structlog.testing
 from aaestro.access.client import AskOutcome
 from aaestro.access.model import AskStatus, ResourceKind, ask_summary
 from aaestro.egress.mcp import CLIENT_GONE
+from tests.fixtures.keys import RESEARCHER
 from tests.unit.egress.test_mcp import Identities, Server, client_for, post, termination
 
 
@@ -33,7 +34,7 @@ async def test_an_approved_tool_goes_to_the_server_once(tmp_path):
     response, server, logs = await held(tmp_path, registry, asked_call("search", q="x"))
 
     assert response.status_code == 200 and len(server.seen) == 1
-    assert registry.held == [("researcher", "mcp_tool", "corp/search", '{"q": "x"}')]
+    assert registry.held == [(RESEARCHER, "mcp_tool", "corp/search", '{"q": "x"}')]
     [settled] = [entry for entry in logs if entry["event"] == "access ask settled"]
     assert settled["status"] == "approved" and "duration_ms" in settled
     assert all('"q"' not in str(entry) for entry in logs), "인자가 로그에 실렸다"

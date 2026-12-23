@@ -19,10 +19,11 @@ from aaestro.core.errors import ErrorCode
 from aaestro.protocols.a2a.allowlist import Edge, issue_token
 from tests.e2e.test_graph_run import graph_stack  # noqa: F401 — fixture 재사용
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import PLANNER, RESEARCHER, WRITER
 
 pytestmark = pytest.mark.e2e
 
-A2A_PORTS = {"planner": 19102, "researcher": 19103, "writer": 19104}
+A2A_PORTS = {PLANNER: 19102, RESEARCHER: 19103, WRITER: 19104}
 
 SECRET = os.environ.get("AAESTRO_A2A_SECRET", "e2e-a2a-secret")
 
@@ -47,8 +48,8 @@ from aaestro.protocols.a2a.sdk import SdkPeerTransport
 async def main():
     transport = SdkPeerTransport(
         agent={caller!r},
-        addresses={{"planner": ("http://agent-planner:19102",),
-                    "researcher": ("http://agent-researcher:19103",)}},
+        addresses={{{PLANNER!r}: ("http://agent-planner:19102",),
+                    {RESEARCHER!r}: ("http://agent-researcher:19103",)}},
         timeout_s=30.0,
     )
     task = TaskRequest(
@@ -78,7 +79,7 @@ def token_for(caller: str, callee: str) -> str:
 @requires_docker
 def test_a_declared_call_crosses_the_container_boundary(graph_stack):  # noqa: F811
     """#162 의 핵심 — 같은 프로세스가 아니라 **컨테이너 사이**를 건넌다."""
-    output = call_from_container("researcher", "planner", token=token_for("researcher", "planner"))
+    output = call_from_container(RESEARCHER, PLANNER, token=token_for(RESEARCHER, PLANNER))
 
     assert output.startswith("OK:"), output
 
@@ -89,7 +90,7 @@ def test_an_undeclared_direction_is_refused(graph_stack):  # noqa: F811
 
     03 Rule 6: 호출 방향은 순전히 선언의 문제다.
     """
-    output = call_from_container("planner", "researcher", token=token_for("planner", "researcher"))
+    output = call_from_container(PLANNER, RESEARCHER, token=token_for(PLANNER, RESEARCHER))
 
     assert output == f"ERR:{ErrorCode.A2A_004}", output
 
@@ -97,7 +98,7 @@ def test_an_undeclared_direction_is_refused(graph_stack):  # noqa: F811
 @requires_docker
 def test_a_forged_token_is_refused(graph_stack):  # noqa: F811
     """이름만 주장하는 호출을 막는 것이 per-edge token 의 존재 이유다."""
-    output = call_from_container("researcher", "planner", token="forged-token")
+    output = call_from_container(RESEARCHER, PLANNER, token="forged-token")
 
     assert output == f"ERR:{ErrorCode.A2A_004}", output
 
@@ -105,8 +106,6 @@ def test_a_forged_token_is_refused(graph_stack):  # noqa: F811
 @requires_docker
 def test_a_deep_chain_is_refused(graph_stack):  # noqa: F811
     """깊이 상한은 수신 측에서도 본다 — caller 의 정직함에 기대면 순환이 뚫린다."""
-    output = call_from_container(
-        "researcher", "planner", token=token_for("researcher", "planner"), depth=9
-    )
+    output = call_from_container(RESEARCHER, PLANNER, token=token_for(RESEARCHER, PLANNER), depth=9)
 
     assert output == f"ERR:{ErrorCode.A2A_005}", output

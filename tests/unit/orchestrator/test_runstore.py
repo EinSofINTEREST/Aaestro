@@ -25,10 +25,11 @@ from aaestro.orchestrator.runstore import (
     SqliteRunStore,
     participation,
 )
+from tests.fixtures.keys import FEED_MONITOR, PLANNER, RESEARCH_PIPELINE, RESEARCHER
 from tests.fixtures.topologies import make_mission, make_service
 
-GRAPH = "research-pipeline"
-SERVICE_GRAPH = "feed-monitor"
+GRAPH = RESEARCH_PIPELINE
+SERVICE_GRAPH = FEED_MONITOR
 
 
 def record(run_id: str = "run-1", **overrides) -> RunRecord:
@@ -573,7 +574,7 @@ def test_participation_takes_run_spaces_and_node_agents():
 
     assert participation(topology) == {
         "memory_spaces": {"s": "memorysets/run-scratch@0.1.0"},
-        "agents": ("planner", "researcher"),
+        "agents": (PLANNER, RESEARCHER),
         "graph_version": topology.metadata.version,
     }
 

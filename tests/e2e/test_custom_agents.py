@@ -38,6 +38,7 @@ from tests.e2e.conftest import (
     write_config,
 )
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import CLAUDE_CODE, PLANNER, RESEARCH_PIPELINE
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -58,7 +59,7 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
         yield {"process": process}
     finally:
         stop(process)
-        for agent in ("claude-code", "e2e-broken", "planner"):
+        for agent in (CLAUDE_CODE, "e2e-broken", PLANNER):
             for name in agent_containers(agent):
                 docker("rm", "-f", name, check=False)
 
@@ -114,7 +115,7 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
     """굽기가 실패했으면 409, 매니페스트가 다른 이미지를 가리키면 400 — 둘 다 컨테이너 0개."""
     # 시드 매니페스트를 파일에서 읽어 이름 · 이미지만 바꿔 쓴다
     manifest = yaml.safe_load(
-        (REPO_ROOT / "agents" / "claude-code" / "manifest.yaml").read_text(encoding="utf-8")
+        (REPO_ROOT / "agents" / CLAUDE_CODE / "manifest.yaml").read_text(encoding="utf-8")
     )
     # 시드의 버전 (0.2.0) 을 물려받지 않는다 — 아래 그래프 ref 가 0.1.0 이다
     manifest["metadata"]["version"] = "0.1.0"
@@ -160,19 +161,19 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
 
         # --- 레퍼런스 planner 는 base 이미지를 선언한다 — 재료를 주면 두 이미지가 된다
         status, stored = api(
-            "PUT", "/v1/agents/planner/materials", {"files": {"src/agent.py": "MARK = 2\n"}}
+            "PUT", f"/v1/agents/{PLANNER}/materials", {"files": {"src/agent.py": "MARK = 2\n"}}
         )
         assert status == 200, stored
-        status, refused = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+        status, refused = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
         assert status == 400, refused
         assert refused["error"]["code"] == "VAL_002"
         assert refused["error"]["details"] == {
             "declared": "aaestro/agent-base:0.1.0",
             "built": "aaestro/agent-planner:0.4.0",
         }
-        assert not agent_containers("planner")
+        assert not agent_containers(PLANNER)
     finally:
-        api("DELETE", "/v1/agents/planner/materials")
+        api("DELETE", f"/v1/agents/{PLANNER}/materials")
         if graph is not None:
             api("DELETE", f"/v1/graphs/{graph}")
         api("DELETE", f"/v1/agents/{agent}")
@@ -184,9 +185,9 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
 
 def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
     """#266 완료 조건 — 저장소에서 src/ 와 Dockerfile 이 사라져도 에이전트가 동작한다."""
-    assert not (REPO_ROOT / "agents" / "claude-code" / "src").exists()
+    assert not (REPO_ROOT / "agents" / CLAUDE_CODE / "src").exists()
 
-    pushed = cli("agent-push", "claude-code", str(SEED))
+    pushed = cli("agent-push", CLAUDE_CODE, str(SEED))
     assert pushed.returncode == 0, pushed.stdout + pushed.stderr
     assert json.loads(pushed.stdout)["files"] == ["Dockerfile", "src/agent.py"]
 
@@ -194,7 +195,7 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
     status, saved = api(
         "POST",
         "/v1/graphs",
-        unnamed(single_node_graph("e2e-code", "agents/claude-code@0.2.0")),
+        unnamed(single_node_graph("e2e-code", f"agents/{CLAUDE_CODE}@0.2.0")),
     )
     assert status == 201, saved
     graph = saved["name"]
@@ -205,9 +206,9 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
         assert refused["error"]["code"] == "RT_012"
         assert refused["error"]["details"]["build_status"] is None
 
-        built = cli("agent-build", "claude-code", "--wait", "--timeout-s", str(BUILD_DEADLINE_S))
+        built = cli("agent-build", CLAUDE_CODE, "--wait", "--timeout-s", str(BUILD_DEADLINE_S))
         assert built.returncode == 0, built.stdout + built.stderr
-        assert json.loads(built.stdout)["image"] == "aaestro/agent-claude-code:0.2.0"
+        assert json.loads(built.stdout)["image"] == f"aaestro/agent-{CLAUDE_CODE}:0.2.0"
 
         # --- 구운 뒤에는 배포되고, 구운 이미지로 돈다
         status, deployment = api("POST", "/v1/deployments", {"graph": graph})
@@ -215,8 +216,8 @@ def test_claude_code_bakes_from_its_seed_deploys_and_completes_a_run(plane):
         deployment_id = deployment["deployment_id"]
         assert deployment["status"] == "ready", deployment
         assert {a["state"] for a in deployment["agents"]} == {"ready"}, deployment
-        claude_code = agent_container("claude-code", deployment=deployment_id)
-        assert image_of(claude_code) == "aaestro/agent-claude-code:0.2.0"
+        claude_code = agent_container(CLAUDE_CODE, deployment=deployment_id)
+        assert image_of(claude_code) == f"aaestro/agent-{CLAUDE_CODE}:0.2.0"
         loaded = docker(
             "exec",
             claude_code,

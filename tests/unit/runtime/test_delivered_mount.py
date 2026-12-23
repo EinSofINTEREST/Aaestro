@@ -23,7 +23,7 @@ from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.secret_source import EnvSecretSource
 from tests.fixtures.builders import is_container
 from tests.unit.runtime import test_deployments as base
-from tests.unit.runtime.test_deployments import NoSleep, Tick, TrackingDocker
+from tests.unit.runtime.test_deployments import ALPHA, BETA, TWO, NoSleep, Tick, TrackingDocker
 
 # 배포 시험의 fixture 를 그대로 쓴다 — 작업 공간 · Docker 대역 · 건강한 Control 클라이언트
 workspace = base.workspace
@@ -66,9 +66,9 @@ async def test_the_delivered_directory_is_bound_read_only(workspace, docker, hea
     state_root = tmp_path / "state"
     manager = manager_with(workspace, docker, state_root=state_root)
 
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
 
-    for agent in ("alpha", "beta"):
+    for agent in (ALPHA, BETA):
         source = str(delivered_root(state_root.resolve(), record.deployment_id, agent))
         assert volumes_of(docker, agent)[source] == {"bind": DELIVERED_MOUNT_PATH, "mode": "ro"}
     await manager.launcher.stop_all()
@@ -77,9 +77,9 @@ async def test_the_delivered_directory_is_bound_read_only(workspace, docker, hea
 async def test_no_state_artifact_root_means_no_delivered_mount(workspace, docker, healthy):
     manager = manager_with(workspace, docker, state_root=None)
 
-    await manager.deploy("two")
+    await manager.deploy(TWO)
 
-    binds = [v["bind"] for v in volumes_of(docker, "alpha").values()]
+    binds = [v["bind"] for v in volumes_of(docker, ALPHA).values()]
     assert DELIVERED_MOUNT_PATH not in binds
     await manager.launcher.stop_all()
 
@@ -91,10 +91,10 @@ async def test_a_relative_state_root_is_bound_by_its_absolute_path(
     monkeypatch.chdir(tmp_path)
     manager = manager_with(workspace, docker, state_root=Path("state"))
 
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
 
-    source = delivered_root(tmp_path.resolve() / "state", record.deployment_id, "alpha")
-    assert str(source) in volumes_of(docker, "alpha")
+    source = delivered_root(tmp_path.resolve() / "state", record.deployment_id, ALPHA)
+    assert str(source) in volumes_of(docker, ALPHA)
     await manager.launcher.stop_all()
 
 
@@ -107,11 +107,11 @@ async def test_the_host_directory_is_world_readable_even_under_umask_077(
     previous = os.umask(0o077)
     try:
         manager = manager_with(workspace, docker, state_root=state_root)
-        record = await manager.deploy("two")
+        record = await manager.deploy(TWO)
     finally:
         os.umask(previous)
 
-    leaf = delivered_root(state_root, record.deployment_id, "alpha")
+    leaf = delivered_root(state_root, record.deployment_id, ALPHA)
     for part in (leaf, leaf.parent, leaf.parent.parent):
         assert stat.S_IMODE(part.stat().st_mode) == 0o755, part
     # 저장소 루트는 오케스트레이터의 것이다 — 건드리지 않는다
@@ -127,7 +127,7 @@ async def test_an_unpreparable_directory_is_rt_001_and_starts_nothing(
     manager = manager_with(workspace, docker, state_root=state_root)
 
     with pytest.raises(AaestroError) as caught:
-        await manager.deploy("two")
+        await manager.deploy(TWO)
 
     assert caught.value.code == ErrorCode.RT_001
     assert caught.value.details["error"] in {"FileExistsError", "NotADirectoryError"}
@@ -144,14 +144,14 @@ async def test_a_linked_agent_directory_is_rt_001_and_leaves_the_target_alone(
     target = state_root / "orchestrator--state"
     target.mkdir(parents=True)
     target.chmod(0o700)
-    for agent in ("alpha", "beta"):
+    for agent in (ALPHA, BETA):
         link = delivered_root(state_root.resolve(), dep, agent)
         link.parent.mkdir(parents=True, exist_ok=True)
         link.symlink_to(target)
     manager = manager_with(workspace, docker, state_root=state_root)
 
     with pytest.raises(AaestroError) as caught:
-        await manager.deploy("two")
+        await manager.deploy(TWO)
 
     assert caught.value.code == ErrorCode.RT_001
     assert caught.value.details == {"error": "symlink"}
@@ -165,7 +165,7 @@ async def test_a_state_root_link_loop_is_rt_001(workspace, docker, healthy, tmp_
     manager = manager_with(workspace, docker, state_root=state_root)
 
     with pytest.raises(AaestroError) as caught:
-        await manager.deploy("two")
+        await manager.deploy(TWO)
 
     assert caught.value.code == ErrorCode.RT_001
     assert docker.created == []
@@ -178,7 +178,7 @@ async def test_reattach_accepts_a_container_with_the_delivered_mount(workspace, 
     first = manager_with(
         workspace, first_docker, state_root=state_root, store=store, network="agents"
     )
-    record = await first.deploy("two")
+    record = await first.deploy(TWO)
     await first.launcher.stop_all()
 
     later = TrackingDocker(attached=("agents",))
@@ -198,7 +198,7 @@ async def test_reattach_of_a_container_without_the_delivered_mount_is_lost(
     store = InMemoryDeploymentStore()
     first_docker = TrackingDocker()
     first = manager_with(workspace, first_docker, state_root=None, store=store, network="agents")
-    record = await first.deploy("two")
+    record = await first.deploy(TWO)
     await first.launcher.stop_all()
 
     later = TrackingDocker(attached=("agents",))

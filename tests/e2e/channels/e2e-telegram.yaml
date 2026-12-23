@@ -14,6 +14,6 @@ spec:
     allow: ["7001"]
   bindings:
     - match: {chat: "-1001"}
-      target: {graph: research-pipeline, input_key: query}
+      target: {graph: 01mahhb0eqs7775ke3eyh7cr37, input_key: query}
     - match: {direct: true}
-      target: {agent: researcher, input_key: query, reply_key: content}
+      target: {agent: 01mahhb0eaer0t736vv14ktctf, input_key: query, reply_key: content}

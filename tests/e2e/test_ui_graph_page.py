@@ -22,11 +22,13 @@ from aaestro.ui import UI_ROOT
 from tests.e2e.test_stack import requires_docker
 from tests.e2e.test_ui_browser import browser  # noqa: F401 — 같은 브라우저 fixture
 from tests.e2e.test_ui_graph_preserve import DECLARATION
+from tests.fixtures.keys import PLANNER as PLANNER_KEY
+from tests.fixtures.keys import WRITER as WRITER_KEY
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 ORIGIN = "http://ui.test"
-WRITER = "agents/writer@0.4.0"
-PLANNER = "agents/planner@0.4.0"
+WRITER = f"agents/{WRITER_KEY}@0.4.0"
+PLANNER = f"agents/{PLANNER_KEY}@0.4.0"
 GONE = "agents/gone@9.9.9"
 
 
@@ -101,7 +103,7 @@ class Fake:
                     "description": "",
                     "model": {"provider": "anthropic", "name": "m"},
                 }
-                for n in ("writer", "planner")
+                for n in (WRITER_KEY, PLANNER_KEY)
             ]
             return ok({"items": items, "problems": []})
         if path == "/v1/groups":

@@ -14,6 +14,7 @@ from aaestro.access.client import AskOutcome, DecisionSource, Verdict
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, MAX_TARGET_CHARS, AskStatus
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.egress.connect import ConnectProxy, EgressMode, is_public
+from tests.fixtures.keys import RESEARCHER
 
 PUBLIC = "93.184.216.34"
 
@@ -23,7 +24,7 @@ class Registry:
 
     def __init__(self) -> None:
         self.allowed: set[str] = {"api.search.example.com"}
-        self.identities = {"cred-researcher": "researcher"}
+        self.identities = {"cred-researcher": RESEARCHER}
         self.down = False
         self.asking: set[str] = set()  # 운영자가 ask 로 지정한 허용 대상 (#1071)
         self.asked: list[tuple[str, str]] = []
@@ -180,7 +181,7 @@ async def test_an_approved_asked_destination_gets_its_tunnel():
 
     assert status == 200 and opened == [(PUBLIC, 443)]
     assert registry.held == [
-        ("researcher", "egress", "api.search.example.com", "api.search.example.com")
+        (RESEARCHER, "egress", "api.search.example.com", "api.search.example.com")
     ]
     [settled] = [entry for entry in logs if entry["event"] == "access ask settled"]
     assert settled["status"] == "approved" and settled["decision"] == "ask"

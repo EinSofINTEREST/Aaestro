@@ -28,9 +28,11 @@ from aaestro.modules.registry import ModuleRegistry, RegistryRoots
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.keys import KEY_1, KEY_2
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REF = "skillpacks/docs@1.0.0"
+AGENT_KEY, GRAPH_KEY = KEY_1, KEY_2
 SKILL_MD = "---\nname: {name}\ndescription: Does a thing. Use when needed.\n---\n\n# Body\n"
 WARNING = "skillpacks declared but not loaded by this executor"
 
@@ -39,7 +41,7 @@ def agent_doc(skillpacks: list[str]) -> dict:
     return {
         "apiVersion": "aaestro/v1",
         "kind": "Agent",
-        "metadata": {"name": "solo", "version": "0.1.0"},
+        "metadata": {"name": AGENT_KEY, "version": "0.1.0"},
         "spec": {
             "model": {"provider": "anthropic", "name": "claude-sonnet-5"},
             "promptset": {"ref": "promptsets/solo@0.1.0"},
@@ -63,7 +65,7 @@ def write_pack(base: Path, *, skill_name: str = "notes", extra_lines: int = 0) -
 @pytest.fixture
 def workspace(tmp_path: Path) -> Path:
     """에이전트 하나 · 그래프 하나 — 에이전트가 skillpack 을 선언한다."""
-    for directory in ("agents/solo", "graphs", "groups", "modules/promptsets/solo/0.1.0"):
+    for directory in (f"agents/{AGENT_KEY}", "graphs", "groups", "modules/promptsets/solo/0.1.0"):
         (tmp_path / directory).mkdir(parents=True)
     (tmp_path / "modules" / "promptsets" / "solo" / "0.1.0" / "promptset.yaml").write_text(
         yaml.safe_dump(
@@ -83,7 +85,7 @@ def workspace(tmp_path: Path) -> Path:
         )
     )
     (tmp_path / "modules" / "promptsets" / "solo" / "0.1.0" / "t.j2").write_text("ok\n")
-    (tmp_path / "agents" / "solo" / "manifest.yaml").write_text(yaml.safe_dump(agent_doc([REF])))
+    (tmp_path / "agents" / AGENT_KEY / "manifest.yaml").write_text(yaml.safe_dump(agent_doc([REF])))
     (tmp_path / "groups" / "global.yaml").write_text(
         yaml.safe_dump(
             {
@@ -94,17 +96,17 @@ def workspace(tmp_path: Path) -> Path:
             }
         )
     )
-    (tmp_path / "graphs" / "solo-graph.yaml").write_text(
+    (tmp_path / "graphs" / f"{GRAPH_KEY}.yaml").write_text(
         yaml.safe_dump(
             {
                 "apiVersion": "aaestro/v1",
                 "kind": "Graph",
-                "metadata": {"name": "solo-graph", "version": "1.0.0"},
+                "metadata": {"name": GRAPH_KEY, "version": "1.0.0"},
                 "spec": {
                     "mode": "mission",
                     "goal": "single node",
                     "state": {"schema": "aaestro.graphs.schemas:ResearchState"},
-                    "nodes": [{"id": "solo", "agent": "agents/solo@0.1.0"}],
+                    "nodes": [{"id": "solo", "agent": f"agents/{AGENT_KEY}@0.1.0"}],
                     "edges": [{"from": "START", "to": "solo"}, {"from": "solo", "to": "END"}],
                 },
             }
@@ -276,7 +278,7 @@ def test_validate_reports_a_long_skill_md_as_a_warning_not_a_failure(workspace, 
 
 def test_deploy_reports_warnings_like_validate(workspace, capsys):
     write_pack(workspace, extra_lines=500)
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{GRAPH_KEY}.yaml")
 
     assert main(["--root", str(workspace), "--json", "deploy", graph]) == EXIT_OK
 
@@ -287,7 +289,7 @@ def test_deploy_reports_warnings_like_validate(workspace, capsys):
 
 def test_deploy_omits_warnings_when_there_are_none(workspace, capsys):
     write_pack(workspace)
-    graph = str(workspace / "graphs" / "solo-graph.yaml")
+    graph = str(workspace / "graphs" / f"{GRAPH_KEY}.yaml")
 
     assert main(["--root", str(workspace), "--json", "deploy", graph]) == EXIT_OK
     assert "warnings" not in json.loads(capsys.readouterr().out)
@@ -401,7 +403,7 @@ async def test_agentd_warns_that_declared_skillpacks_are_not_loaded(monkeypatch,
     warned = [entry for entry in logs if entry["event"] == WARNING]
     assert len(warned) == 1
     assert warned[0]["log_level"] == "warning"
-    assert warned[0]["agent"] == "solo"
+    assert warned[0]["agent"] == AGENT_KEY
     assert warned[0]["skillpacks"] == [REF]
 
 

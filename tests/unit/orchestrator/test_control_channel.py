@@ -27,7 +27,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.http_auth import admit_first, require_token
 from aaestro.orchestrator.control import OPEN_ROUTES, create_app
 from aaestro.orchestrator.runstore import Gate, InMemoryRunStore, RunRecord
-from tests.fixtures.access import STEWARD, access_workspace
+from tests.fixtures.access import STEWARD, WORKER, access_workspace
 
 CONTROL = "control-token"
 ENFORCER = "enforcer-token"
@@ -301,7 +301,7 @@ async def test_without_a_channel_token_configured_no_other_token_reaches_the_rou
 async def test_enforcer_and_agent_credentials_still_miss_the_three_routes(
     api, registry, method, path, body
 ):
-    agent = registry.issue_identity("worker", "dep-1")
+    agent = registry.issue_identity(WORKER, "dep-1")
     nothing = await api.request(method, path, json=body)
 
     for credential in (ENFORCER, agent):

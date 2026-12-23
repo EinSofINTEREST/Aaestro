@@ -25,6 +25,7 @@ from aaestro.runtime.deployments import (
     InMemoryDeploymentStore,
 )
 from aaestro.runtime.spec import DEFAULT_BASE_IMAGE
+from tests.fixtures.keys import CLAUDE_CODE
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FOREIGN_UID = "4242:4242"
@@ -79,7 +80,7 @@ def container(workspace: Path, tmp_path: Path, image: str) -> Iterator[tuple[str
     )
     previous = os.umask(0o077)
     try:
-        mounts = manager._mounts("claude-code", DEPLOYMENT)  # noqa: SLF001 — 실제 마운트 계산
+        mounts = manager._mounts(CLAUDE_CODE, DEPLOYMENT)  # noqa: SLF001 — 실제 마운트 계산
     finally:
         os.umask(previous)
     flags: list[str] = []
@@ -103,7 +104,7 @@ def container(workspace: Path, tmp_path: Path, image: str) -> Iterator[tuple[str
         "infinity",
     )
     try:
-        yield name, delivered_root(state_root.resolve(), DEPLOYMENT, "claude-code")
+        yield name, delivered_root(state_root.resolve(), DEPLOYMENT, CLAUDE_CODE)
     finally:
         docker("rm", "-f", name, check=False)
 

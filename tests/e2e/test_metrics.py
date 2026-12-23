@@ -22,10 +22,11 @@ from tests.e2e.test_graph_run import (  # noqa: F401 — fixture 재사용
     topology,
 )
 from tests.e2e.test_stack import requires_docker
+from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE, RESEARCHER, WRITER
 
 pytestmark = pytest.mark.e2e
 
-METRIC_PORTS = {"planner": 19082, "researcher": 19083, "writer": 19084}
+METRIC_PORTS = {PLANNER: 19082, RESEARCHER: 19083, WRITER: 19084}
 
 
 def scraped(port: int) -> str:
@@ -50,7 +51,7 @@ def samples(text: str, name: str) -> list[tuple[str, float]]:
 async def after_a_mission(node_runtime):  # noqa: F811 — fixture 주입
     """mission run 을 한 번 돌린 뒤의 스택."""
     result = await submitter(node_runtime).submit(
-        topology("research-pipeline"), {"query": "왜 하늘은 파란가"}, run_id="e2e-metrics"
+        topology(RESEARCH_PIPELINE), {"query": "왜 하늘은 파란가"}, run_id="e2e-metrics"
     )
     assert result.status is RunStatus.COMPLETED, "메트릭을 보기 전에 run 이 성공해야 한다"
     return result
@@ -61,7 +62,7 @@ async def test_agent_task_counter_is_not_zero(after_a_mission):
     """run 이 돌았는데 카운터가 0 이면 알림이 영원히 침묵한다."""
     completed = [
         value
-        for labels, value in samples(scraped(METRIC_PORTS["planner"]), "aaestro_agent_tasks_total")
+        for labels, value in samples(scraped(METRIC_PORTS[PLANNER]), "aaestro_agent_tasks_total")
         if 'status="completed"' in labels
     ]
 
@@ -75,7 +76,7 @@ async def test_the_model_was_actually_called(after_a_mission):
     calls = [
         value
         for _labels, value in samples(
-            scraped(METRIC_PORTS["planner"]), "aaestro_model_requests_total"
+            scraped(METRIC_PORTS[PLANNER]), "aaestro_model_requests_total"
         )
     ]
 
@@ -87,11 +88,11 @@ async def test_the_graph_label_carries_the_real_name(after_a_mission):
     """빈 문자열이나 "direct" 면 대시보드의 그래프별 분해가 무의미해진다 (#113)."""
     labelled = [
         labels
-        for labels, _value in samples(scraped(METRIC_PORTS["planner"]), "aaestro_agent_tasks_total")
+        for labels, _value in samples(scraped(METRIC_PORTS[PLANNER]), "aaestro_agent_tasks_total")
     ]
 
     assert labelled
-    assert any('graph="research-pipeline"' in labels for labels in labelled)
+    assert any(f'graph="{RESEARCH_PIPELINE}"' in labels for labels in labelled)
     assert not any('graph=""' in labels for labels in labelled)
 
 

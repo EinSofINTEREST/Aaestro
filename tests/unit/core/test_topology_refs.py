@@ -7,7 +7,11 @@ import pytest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import GraphTopology, validate_topology
 from aaestro.modules.registry import ModuleRegistry
+from tests.fixtures.keys import PLANNER, RESEARCHER
 from tests.fixtures.topologies import make_mission
+
+PLANNER_REF = f"agents/{PLANNER}@0.1.0"
+RESEARCHER_REF = f"agents/{RESEARCHER}@0.1.0"
 
 
 class FakeRegistry:
@@ -29,15 +33,15 @@ class FakeRegistry:
 
 
 def test_resolvable_agent_refs_pass():
-    registry = FakeRegistry({"agents/planner@0.1.0", "agents/researcher@0.1.0"})
+    registry = FakeRegistry({PLANNER_REF, RESEARCHER_REF})
 
     validate_topology(make_mission(), registry=registry)  # type: ignore[arg-type]
 
-    assert registry.resolved == ["agents/planner@0.1.0", "agents/researcher@0.1.0"]
+    assert registry.resolved == [PLANNER_REF, RESEARCHER_REF]
 
 
 def test_unresolvable_agent_ref_is_rejected():
-    registry = FakeRegistry({"agents/planner@0.1.0"})
+    registry = FakeRegistry({PLANNER_REF})
 
     with pytest.raises(AaestroError) as exc_info:
         validate_topology(make_mission(), registry=registry)  # type: ignore[arg-type]

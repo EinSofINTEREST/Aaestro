@@ -33,11 +33,12 @@ from tests.e2e.test_stack import (
     requires_docker,
     wait_healthy,
 )
+from tests.fixtures.keys import PLANNER, RESEARCHER, WRITER
 from tests.unit.orchestrator.test_approval_gate import FakeCatalog, FakeDeployments
 
 pytestmark = pytest.mark.e2e
 
-AGENT_PORTS = {"planner": 18082, "researcher": 18083, "writer": 18084}
+AGENT_PORTS = {PLANNER: 18082, RESEARCHER: 18083, WRITER: 18084}
 DEADLINE_S = 60.0
 
 
@@ -55,20 +56,20 @@ def gated_topology() -> GraphTopology:
                 "nodes": [
                     {
                         "id": "planner",
-                        "agent": "agents/planner@0.4.0",
+                        "agent": f"agents/{PLANNER}@0.4.0",
                         "input_map": {"query": "state.query"},
                         "output_map": {"plan": "output.plan"},
                     },
                     {
                         "id": "researcher",
-                        "agent": "agents/researcher@0.4.0",
+                        "agent": f"agents/{RESEARCHER}@0.4.0",
                         "approval": "before",
                         "input_map": {"plan": "state.plan"},
                         "output_map": {"findings": "output.findings"},
                     },
                     {
                         "id": "writer",
-                        "agent": "agents/writer@0.4.0",
+                        "agent": f"agents/{WRITER}@0.4.0",
                         "input_map": {"findings": "state.findings"},
                         "output_map": {"report": "output.report"},
                     },

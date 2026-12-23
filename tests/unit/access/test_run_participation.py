@@ -22,12 +22,13 @@ from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.run import RunManager, RunStatus
 from aaestro.orchestrator.runstore import InheritedSpace, InMemoryRunStore, RunRecord
-from tests.fixtures.access import access_workspace
+from tests.fixtures.access import LONER, WORKER, access_workspace
+from tests.fixtures.keys import FEED_MONITOR, PLANNER, RESEARCH_PIPELINE, WRITER
 from tests.fixtures.topologies import make_mission
 
 SCRATCH = {"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}
-NODE = "planner"
-OUTSIDER = "loner"
+NODE = PLANNER
+OUTSIDER = LONER
 POLL_S = 2.0
 
 
@@ -159,7 +160,7 @@ def test_a_direct_run_has_no_run_space(registry, runs):
     runs.upsert(
         RunRecord(
             run_id="direct-1",
-            graph="research-pipeline",
+            graph=RESEARCH_PIPELINE,
             mode="mission",
             status="running",
             memory_spaces={"scratch": SCRATCH["ref"]},
@@ -174,8 +175,8 @@ def test_an_identity_deployed_for_another_graph_is_denied(registry, manager):
     """같은 에이전트가 다른 그래프로도 배포돼 있으면 그 신원은 이 run 의 참여자가 아니다."""
     run_id = start(manager)
     target = f"run:{run_id}:scratch"
-    own = registry.identity_of(registry.issue_identity(NODE, "dep-1", graph="research-pipeline"))
-    other = registry.identity_of(registry.issue_identity(NODE, "dep-2", graph="feed-monitor"))
+    own = registry.identity_of(registry.issue_identity(NODE, "dep-1", graph=RESEARCH_PIPELINE))
+    other = registry.identity_of(registry.issue_identity(NODE, "dep-2", graph=FEED_MONITOR))
 
     assert decide(registry, NODE, target, Mode.RW, identity=own) is Outcome.ALLOW
     assert decide(registry, NODE, target, Mode.RW, identity=other) is Outcome.DENY
@@ -219,7 +220,7 @@ SOURCE_SPACE = "run:src:scratch"
 def record_of(run_id: str, *agents: str, status: str = "running", spaces=None) -> RunRecord:
     return RunRecord(
         run_id=run_id,
-        graph="research-pipeline",
+        graph=RESEARCH_PIPELINE,
         mode="mission",
         status=status,
         memory_spaces={"scratch": SCRATCH["ref"]} if spaces is None else spaces,
@@ -253,14 +254,14 @@ def test_a_fork_node_cannot_write_a_live_source_space(registry, runs):
 
 def test_an_agent_that_is_not_a_fork_node_does_not_inherit(registry, runs):
     runs.create(record_of("src", OUTSIDER, status="completed"))
-    fork(runs, "writer")
+    fork(runs, WRITER)
 
     assert decide(registry, NODE, SOURCE_SPACE, Mode.RO) is Outcome.DENY
 
 
 def test_revoking_the_source_space_also_cuts_the_inherited_read(registry, runs):
     # revoke 는 카탈로그에 있는 에이전트만 받는다 — fixture 의 loner 가 fork 노드다
-    runs.create(record_of("src", "worker", status="completed"))
+    runs.create(record_of("src", WORKER, status="completed"))
     fork(runs, OUTSIDER)
     assert decide(registry, OUTSIDER, SOURCE_SPACE, Mode.RO) is Outcome.ALLOW
 
@@ -278,8 +279,8 @@ def test_the_inherited_read_needs_no_source_record(registry, runs):
 
 def test_run_participation_carries_the_inherited_rows_to_nodes_only(registry, runs):
     fork(runs, NODE)
-    node = registry.issue_identity(NODE, "dep-1", graph="research-pipeline")
-    outsider = registry.issue_identity(OUTSIDER, "dep-1", graph="research-pipeline")
+    node = registry.issue_identity(NODE, "dep-1", graph=RESEARCH_PIPELINE)
+    outsider = registry.issue_identity(OUTSIDER, "dep-1", graph=RESEARCH_PIPELINE)
 
     view = registry.run_participation(node, "fork-1")
     other = registry.run_participation(outsider, "fork-1")

@@ -20,6 +20,7 @@ import pytest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator import runs as runs_module
 from aaestro.orchestrator.runs import RunService
+from tests.fixtures.keys import RESEARCH_PIPELINE
 from tests.fixtures.waiting import spin, until
 from tests.unit.orchestrator import test_approval_gate as mission
 from tests.unit.orchestrator import test_run_fork as forking
@@ -279,7 +280,7 @@ async def test_a_second_cancel_waits_for_the_fork_record_to_close():
 
 def drained_count(registry: Any) -> float | None:
     return registry.registry.get_sample_value(
-        "aaestro_approval_decisions_total", {"graph": "research-pipeline", "verdict": "drained"}
+        "aaestro_approval_decisions_total", {"graph": RESEARCH_PIPELINE, "verdict": "drained"}
     )
 
 
@@ -309,7 +310,7 @@ async def test_an_expiry_canceled_mid_write_still_counts_the_closed_gate(tmp_pat
     await cancel_while_held(held, runs.expire_gates())
 
     assert runs.store.get(run_id).status == "stopped"
-    assert timeouts(registry, "research-pipeline") == 1.0
+    assert timeouts(registry, RESEARCH_PIPELINE) == 1.0
 
 
 async def test_close_waits_for_a_failure_write_in_flight(tmp_path):
@@ -359,7 +360,7 @@ async def test_a_decision_whose_pin_fails_still_reports_the_recorded_decision(tm
 
     assert (
         registry.registry.get_sample_value(
-            "aaestro_approval_decisions_total", {"graph": "research-pipeline", "verdict": "approve"}
+            "aaestro_approval_decisions_total", {"graph": RESEARCH_PIPELINE, "verdict": "approve"}
         )
         == 1.0
     )

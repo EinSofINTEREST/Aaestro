@@ -30,6 +30,7 @@ from tests.e2e.conftest import (
     write_config,
 )
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import PERMISSION_AGENT
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -44,7 +45,7 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
             "access_store": str(tmp_path / "access.db"),
             "access_enforcer_token": ENFORCER_TOKEN,
             "access_agent_url": f"http://host.docker.internal:{CONTROL_PORT}",
-            "access_stewards": ["permission-agent"],
+            "access_stewards": [PERMISSION_AGENT],
         },
     )
     state = {

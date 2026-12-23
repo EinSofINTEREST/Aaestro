@@ -17,13 +17,13 @@ from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from tests.fixtures.access import STEWARD, access_workspace
+from tests.fixtures.access import STEWARD, WORKER, access_workspace
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONTROL = "control-token"
 HEADING = re.compile(r"^### `(GET|POST|DELETE) (/v1/access/[^`?]+)[^`]*`", re.MULTILINE)
 SAMPLES = {
-    "{name}": "worker",
+    "{name}": WORKER,
     "{rule_id}": "rule-does-not-exist",
     "{pending_id}": "pending-does-not-exist",
 }
@@ -101,7 +101,7 @@ async def test_every_documented_endpoint_answers(api, method, path):
 async def test_both_pages_document_every_field_of_the_operator_view(api, language):
     """응답 필드가 문서에 없으면 운영자는 화면이 무엇을 보여 주는지 모른다 — 두 언어 모두 (#283)."""
     answered = await api.get(
-        "/v1/access/agents/worker", headers={"Authorization": f"Bearer {CONTROL}"}
+        f"/v1/access/agents/{WORKER}", headers={"Authorization": f"Bearer {CONTROL}"}
     )
     page = (REPO_ROOT / "docs" / language / "api.md").read_text(encoding="utf-8")
     section = page.split("/v1/access/agents/{name}")[1].split("/v1/access/revocations")[0]

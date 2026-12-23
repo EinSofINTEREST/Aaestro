@@ -29,6 +29,7 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.runtime.images import ImageBuilder, InMemoryBuildStore
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.unit.runtime.test_images import CUSTOM
 
 
 def write(path: Path, document: dict) -> None:
@@ -52,11 +53,11 @@ def workspace(tmp_path: Path) -> Path:
         },
     )
     write(
-        root / "agents" / "custom" / "manifest.yaml",
+        root / "agents" / CUSTOM / "manifest.yaml",
         {
             "apiVersion": "aaestro/v1",
             "kind": "Agent",
-            "metadata": {"name": "custom", "version": "0.1.0"},
+            "metadata": {"name": CUSTOM, "version": "0.1.0"},
             "spec": {
                 "model": {"provider": "anthropic", "name": "claude-sonnet-5"},
                 "promptset": {"ref": "promptsets/solo@0.1.0"},
@@ -160,17 +161,17 @@ def test_a_symbolic_link_is_refused_instead_of_followed(materials, tmp_path, tar
 def test_push_stores_the_materials(served, materials, capsys):
     author, url = served
 
-    code = main(["--json", "agent-push", "custom", str(materials), "--control-url", url])
+    code = main(["--json", "agent-push", CUSTOM, str(materials), "--control-url", url])
 
     assert code == 0, capsys.readouterr()
-    assert out_json(capsys) == {"agent": "custom", "version": "0.1.0", "files": ["src/agent.py"]}
-    assert dict(author.read_materials("custom").files) == {"src/agent.py": "MARK = 'seeded'\n"}
+    assert out_json(capsys) == {"agent": CUSTOM, "version": "0.1.0", "files": ["src/agent.py"]}
+    assert dict(author.read_materials(CUSTOM).files) == {"src/agent.py": "MARK = 'seeded'\n"}
 
 
 def test_pushing_the_same_materials_twice_succeeds(served, materials, capsys):
     """시드는 여러 번 돈다 — 두 번째가 실패하면 스크립트가 멈춘다."""
     _, url = served
-    argv = ["--json", "agent-push", "custom", str(materials), "--control-url", url]
+    argv = ["--json", "agent-push", CUSTOM, str(materials), "--control-url", url]
 
     assert main(argv) == 0
     assert main(argv) == 0
@@ -178,26 +179,26 @@ def test_pushing_the_same_materials_twice_succeeds(served, materials, capsys):
 
 def test_build_wait_reports_the_baked_image(served, materials, docker, capsys):
     _, url = served
-    main(["agent-push", "custom", str(materials), "--control-url", url])
+    main(["agent-push", CUSTOM, str(materials), "--control-url", url])
     capsys.readouterr()
 
-    code = main(["--json", "agent-build", "custom", "--wait", "--control-url", url])
+    code = main(["--json", "agent-build", CUSTOM, "--wait", "--control-url", url])
 
     assert code == 0
     body = out_json(capsys)
     assert body["status"] == "built"
-    assert body["image"] == "aaestro/agent-custom:0.1.0"
+    assert body["image"] == f"aaestro/agent-{CUSTOM}:0.1.0"
     assert docker.contexts[0]["src/agent.py"] == "MARK = 'seeded'\n"
 
 
 def test_a_failed_build_exits_nonzero_with_its_error(served, materials, capsys, monkeypatch):
     """배포 게이트가 막기 전에 여기서 알아야 한다 — 0 으로 끝나면 스크립트가 배포로 넘어간다."""
     _, url = served
-    main(["agent-push", "custom", str(materials), "--control-url", url])
+    main(["agent-push", CUSTOM, str(materials), "--control-url", url])
     capsys.readouterr()
     monkeypatch.setattr(FakeDockerClient, "build", _explode)
 
-    code = main(["--json", "agent-build", "custom", "--wait", "--control-url", url])
+    code = main(["--json", "agent-build", CUSTOM, "--wait", "--control-url", url])
 
     assert code == 1
     body = out_json(capsys)
@@ -208,7 +209,7 @@ def test_a_failed_build_exits_nonzero_with_its_error(served, materials, capsys, 
 def test_building_without_materials_exits_nonzero(served, capsys):
     _, url = served
 
-    code = main(["--json", "agent-build", "custom", "--control-url", url])
+    code = main(["--json", "agent-build", CUSTOM, "--control-url", url])
 
     assert code == 1
     assert out_json(capsys)["status"] == "failed"
@@ -226,7 +227,7 @@ def test_a_refusal_keeps_the_command_status_and_the_server_code(served, capsys):
     """
     _, url = served
 
-    main(["--json", "agent-build", "custom", "--control-url", url])
+    main(["--json", "agent-build", CUSTOM, "--control-url", url])
 
     body = out_json(capsys)
     assert body["status"] == "failed"
@@ -285,7 +286,7 @@ def test_graph_create_from_json_prints_the_issued_key(served, workspace, tmp_pat
             "mode": "mission",
             "goal": "test",
             "state": {"schema": "aaestro.graphs.schemas:ResearchState"},
-            "nodes": [{"id": "default", "agent": "agents/custom@0.1.0"}],
+            "nodes": [{"id": "default", "agent": f"agents/{CUSTOM}@0.1.0"}],
             "edges": [{"from": "START", "to": "default"}, {"from": "default", "to": "END"}],
         },
     }

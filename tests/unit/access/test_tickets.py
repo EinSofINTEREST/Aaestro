@@ -23,7 +23,25 @@ from aaestro.access.registry import (
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
-from tests.fixtures.keys import PERMISSION_AGENT, PLANNER, RESEARCH_PIPELINE, RESEARCHER, WRITER
+from tests.fixtures.keys import (
+    KEY_1,
+    KEY_2,
+    KEY_3,
+    KEY_4,
+    KEY_5,
+    KEY_6,
+    KEY_7,
+    KEY_8,
+    PERMISSION_AGENT,
+    PERMISSIONS,
+    PLANNER,
+    RESEARCH_PIPELINE,
+    RESEARCHER,
+    WRITER,
+)
+
+ALPHA, BETA, OTHER = KEY_1, KEY_2, KEY_3
+GRAPH_ONE, GRAPH_TWO, G1, G2 = KEY_4, KEY_5, KEY_6, KEY_7
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 GRAPH = RESEARCH_PIPELINE
@@ -168,7 +186,7 @@ def test_a_ticket_is_the_callers_own_identity_and_not_a_credential(registry, age
     ("call", "code"),
     [
         (lambda r, a: r.issue_ticket("made-up", PLANNER), ErrorCode.ACC_001),
-        (lambda r, a: r.issue_ticket(a[RESEARCHER], "ghost"), ErrorCode.NF_001),
+        (lambda r, a: r.issue_ticket(a[RESEARCHER], KEY_8), ErrorCode.NF_001),
         (lambda r, a: r.verify_ticket("made-up", "any"), ErrorCode.ACC_001),
     ],
 )
@@ -226,12 +244,12 @@ def id_workspace(tmp_path: Path) -> Catalog:
     from tests.fixtures.access import agent, write
     from tests.unit.runtime.test_deployments import graph_doc
 
-    for name in ("alpha", "beta"):
+    for name in (ALPHA, BETA):
         write(tmp_path / "agents" / name / "manifest.yaml", agent(name))
-    one = graph_doc("one", ["beta", "alpha"])  # n0=beta, n1=alpha
+    one = graph_doc(GRAPH_ONE, [BETA, ALPHA])  # n0=beta, n1=alpha
     one["spec"]["connections"] = [{"caller": "n1", "callee": "n0"}]
-    write(tmp_path / "graphs" / "one.yaml", one)
-    write(tmp_path / "graphs" / "two.yaml", graph_doc("two", ["beta", "alpha"]))
+    write(tmp_path / "graphs" / f"{GRAPH_ONE}.yaml", one)
+    write(tmp_path / "graphs" / f"{GRAPH_TWO}.yaml", graph_doc(GRAPH_TWO, [BETA, ALPHA]))
     return Catalog.under(tmp_path)
 
 
@@ -246,22 +264,22 @@ def id_registry(tmp_path: Path) -> AccessRegistry:
 def test_connections_between_node_ids_resolve_to_their_agents(tmp_path):
     """connections 는 노드 id 를 잇는다 — 이름으로 비교하면 id 를 쓰는 그래프가 전부 거부된다."""
     registry = id_registry(tmp_path)
-    caller = registry.issue_identity("alpha", "dep-1", graph="one")
-    callee = registry.issue_identity("beta", "dep-1", graph="one")
-    ticket, _ = registry.issue_ticket(caller, "beta")
+    caller = registry.issue_identity(ALPHA, "dep-1", graph=GRAPH_ONE)
+    callee = registry.issue_identity(BETA, "dep-1", graph=GRAPH_ONE)
+    ticket, _ = registry.issue_ticket(caller, BETA)
 
     assert registry.verify_ticket(callee, ticket).allowed
-    back, _ = registry.issue_ticket(callee, "alpha")
+    back, _ = registry.issue_ticket(callee, ALPHA)
     assert not registry.verify_ticket(caller, back).allowed, "역방향은 선언이 없다"
 
 
 def test_a_ticket_is_judged_by_the_graph_its_own_identity_was_deployed_in(tmp_path):
     """같은 이름의 신원이 다른 그래프에도 살아 있어도 그 그래프의 연결을 빌리지 못한다."""
     registry = id_registry(tmp_path)
-    registry.issue_identity("alpha", "dep-1", graph="one")  # 연결이 선언된 배포
-    caller = registry.issue_identity("alpha", "dep-2", graph="two")  # 연결이 없는 배포
-    callee = registry.issue_identity("beta", "dep-2", graph="two")
-    ticket, _ = registry.issue_ticket(caller, "beta")
+    registry.issue_identity(ALPHA, "dep-1", graph=GRAPH_ONE)  # 연결이 선언된 배포
+    caller = registry.issue_identity(ALPHA, "dep-2", graph=GRAPH_TWO)  # 연결이 없는 배포
+    callee = registry.issue_identity(BETA, "dep-2", graph=GRAPH_TWO)
+    ticket, _ = registry.issue_ticket(caller, BETA)
 
     assert not registry.verify_ticket(callee, ticket).allowed
 
@@ -310,7 +328,7 @@ def test_any_deployed_agent_may_ask_a_designated_permission_agent(tmp_path):
         },
     )
     writer = registry.issue_identity(WRITER, "dep-1", graph=GRAPH)
-    steward = registry.issue_identity(PERMISSION_AGENT, "dep-2", graph="permissions")
+    steward = registry.issue_identity(PERMISSION_AGENT, "dep-2", graph=PERMISSIONS)
     ticket, _ = registry.issue_ticket(writer, PERMISSION_AGENT)
 
     assert registry.verify_ticket(steward, ticket).allowed
@@ -329,12 +347,12 @@ def test_any_deployed_agent_may_ask_a_designated_permission_agent(tmp_path):
 def test_a_steward_called_across_deployments_has_no_connection_budget(tmp_path):
     """권한 에이전트는 배포 너머로도 불리지만 호출자 그래프에 연결이 없다 — 예산 없음 (#933)."""
     registry, _, caller, _, _ = _split_graph_world(tmp_path)
-    registry.stewards = frozenset({"other"})
+    registry.stewards = frozenset({OTHER})
     registry.baselines = {
         ResourceKind.A2A: A2ABaseline(registry.catalog, registry.store, stewards=registry.stewards)
     }
-    steward = registry.issue_identity("other", "dep-2", graph="g2")
-    ticket, _ = registry.issue_ticket(caller, "other")
+    steward = registry.issue_identity(OTHER, "dep-2", graph=G2)
+    ticket, _ = registry.issue_ticket(caller, OTHER)
 
     assert registry.verify_ticket(steward, ticket).allowed
     _, _, budget = registry.response_budget(steward, credential_hash(ticket))
@@ -345,12 +363,12 @@ def test_a_steward_called_across_deployments_has_no_connection_budget(tmp_path):
 def test_a_steward_call_with_a_revoked_caller_is_refused_at_delivery(tmp_path):
     """verify 뒤 호출자가 회수되면 권한 에이전트 예외도 ACC_001 이다 (#933)."""
     registry, _, caller, _, _ = _split_graph_world(tmp_path)
-    registry.stewards = frozenset({"other"})
+    registry.stewards = frozenset({OTHER})
     registry.baselines = {
         ResourceKind.A2A: A2ABaseline(registry.catalog, registry.store, stewards=registry.stewards)
     }
-    steward = registry.issue_identity("other", "dep-2", graph="g2")
-    ticket, _ = registry.issue_ticket(caller, "other")
+    steward = registry.issue_identity(OTHER, "dep-2", graph=G2)
+    ticket, _ = registry.issue_ticket(caller, OTHER)
     assert registry.verify_ticket(steward, ticket).allowed
     held = registry.store.identity(credential_hash(caller))
     registry.store.put_identity(dataclasses.replace(held, revoked_at=1.0))
@@ -366,24 +384,24 @@ def test_the_tightest_response_budget_wins_among_parallel_connections(tmp_path):
     from tests.fixtures.access import agent, write
     from tests.unit.runtime.test_deployments import graph_doc
 
-    for name in ("alpha", "beta"):
+    for name in (ALPHA, BETA):
         write(tmp_path / "agents" / name / "manifest.yaml", agent(name))
-    doc = graph_doc("one", ["beta", "alpha", "alpha"])  # n0=beta, n1 · n2=alpha
+    doc = graph_doc(GRAPH_ONE, [BETA, ALPHA, ALPHA])  # n0=beta, n1 · n2=alpha
     doc["spec"]["connections"] = [
         {"caller": "n1", "callee": "n0"},
         {"caller": "n2", "callee": "n0", "response_budget": {"tokens": 100}},
         {"caller": "n1", "callee": "n0", "response_budget": {"tokens": 30}},
     ]
-    write(tmp_path / "graphs" / "one.yaml", doc)
+    write(tmp_path / "graphs" / f"{GRAPH_ONE}.yaml", doc)
     catalog = Catalog.under(tmp_path)
     baseline = A2ABaseline(catalog, InMemoryAccessStore())
 
-    found = baseline.connection("one", "alpha", "beta")
+    found = baseline.connection(GRAPH_ONE, ALPHA, BETA)
 
     assert found is not None and found.response_budget is not None
     assert found.response_budget.tokens == 30
-    assert baseline.connection("one", "beta", "alpha") is None
-    assert baseline.connection("missing", "alpha", "beta") is None
+    assert baseline.connection(GRAPH_ONE, BETA, ALPHA) is None
+    assert baseline.connection(KEY_8, ALPHA, BETA) is None
 
 
 def _split_graph_world(tmp_path):
@@ -392,21 +410,21 @@ def _split_graph_world(tmp_path):
     from tests.fixtures.access import agent, write
     from tests.unit.runtime.test_deployments import graph_doc
 
-    for name in (PLANNER, WRITER, "other"):
+    for name in (PLANNER, WRITER, OTHER):
         write(tmp_path / "agents" / name / "manifest.yaml", agent(name))
-    g1 = graph_doc("g1", [PLANNER, WRITER])
+    g1 = graph_doc(G1, [PLANNER, WRITER])
     g1["spec"]["connections"] = [
         {"caller": "n0", "callee": "n1", "response_budget": {"tokens": 30}}
     ]
-    write(tmp_path / "graphs" / "g1.yaml", g1)
-    write(tmp_path / "graphs" / "g2.yaml", graph_doc("g2", [WRITER, "other"]))
+    write(tmp_path / "graphs" / f"{G1}.yaml", g1)
+    write(tmp_path / "graphs" / f"{G2}.yaml", graph_doc(G2, [WRITER, OTHER]))
     catalog = Catalog.under(tmp_path)
     store = InMemoryAccessStore()
     registry = AccessRegistry(
         store=store, catalog=catalog, baselines={ResourceKind.A2A: A2ABaseline(catalog, store)}
     )
-    caller = registry.issue_identity(PLANNER, "dep-1", graph="g1")
-    callee = registry.issue_identity(WRITER, "dep-2", graph="g2")
+    caller = registry.issue_identity(PLANNER, "dep-1", graph=G1)
+    callee = registry.issue_identity(WRITER, "dep-2", graph=G2)
     return registry, catalog, caller, callee, agent_name
 
 
@@ -424,7 +442,7 @@ def test_a_ticket_across_deployments_is_refused_even_for_the_same_agent_name(tmp
 
 def test_a_ticket_within_one_deployment_is_verified_and_gets_its_budget(tmp_path):
     registry, _, caller, _, _ = _split_graph_world(tmp_path)
-    same = registry.issue_identity(WRITER, "dep-1", graph="g1")
+    same = registry.issue_identity(WRITER, "dep-1", graph=G1)
     ticket, _ = registry.issue_ticket(caller, WRITER)
 
     assert registry.verify_ticket(same, ticket).allowed

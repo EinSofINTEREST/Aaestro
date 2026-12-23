@@ -18,13 +18,13 @@ from aaestro.catalog import Catalog
 from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from tests.fixtures.access import access_workspace
+from tests.fixtures.access import WORKER, access_workspace
 
 CONTROL = "control-token"
 ENFORCER = "enforcer-token"
 OPERATOR = {"authorization": f"Bearer {CONTROL}"}
 ENFORCING = {"authorization": f"Bearer {ENFORCER}"}
-HOLD = {"agent": "worker", "kind": "mcp_tool", "target": "mail/send", "summary": "send"}
+HOLD = {"agent": WORKER, "kind": "mcp_tool", "target": "mail/send", "summary": "send"}
 
 
 @pytest.fixture
@@ -115,7 +115,7 @@ async def test_each_audience_reaches_only_its_own_routes(api, method, path, head
 
 
 async def test_an_agent_credential_cannot_hold(api, registry):
-    credential = registry.issue_identity("worker", "dep-1")
+    credential = registry.issue_identity(WORKER, "dep-1")
 
     response = await api.post(
         "/v1/access/pending", json=HOLD, headers={"authorization": f"Bearer {credential}"}

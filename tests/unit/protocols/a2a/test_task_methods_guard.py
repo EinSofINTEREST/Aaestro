@@ -50,6 +50,7 @@ from aaestro.protocols.a2a.server import (
 )
 from aaestro.protocols.a2a.tickets import TICKET_HEADER, TicketSource
 from tests.fixtures.builders import make_task
+from tests.fixtures.keys import PLANNER, RESEARCHER, WRITER
 from tests.unit.protocols.a2a.test_registry_mode import Stack, _allowlist
 from tests.unit.protocols.a2a.test_sdk import (
     BASE_URL,
@@ -61,7 +62,7 @@ from tests.unit.protocols.a2a.test_sdk import (
     valid_headers,
 )
 
-OTHER_CALLER = "writer"
+OTHER_CALLER = WRITER
 MARKER = "the-plan-only-its-caller-may-read"
 """태스크 산출물에 심는 표식 — 응답 어디에도 나오면 안 된다."""
 
@@ -678,20 +679,20 @@ async def stack():
             await watching
 
 
-async def ticket_of(stack: Stack, agent: str = "researcher") -> dict[str, str]:
+async def ticket_of(stack: Stack, agent: str = RESEARCHER) -> dict[str, str]:
     source = TicketSource(
         agent=agent,
         base_url="http://cp",
         credential=stack.credentials[agent],
         http=stack._http(),  # noqa: SLF001
     )
-    return {CALLER_HEADER: agent, TICKET_HEADER: await source.ticket_for("planner")}
+    return {CALLER_HEADER: agent, TICKET_HEADER: await source.ticket_for(PLANNER)}
 
 
 async def registry_mode_task(stack: Stack) -> tuple[httpx.AsyncClient, str]:
     """실제 레지스트리가 표를 확인하는 planner 에 researcher 가 맡겨 끝난 태스크."""
     guard = InboundGuard(
-        server=A2AServer(agent="planner", allowlist=_allowlist()), verifier=stack.verifier
+        server=A2AServer(agent=PLANNER, allowlist=_allowlist()), verifier=stack.verifier
     )
     http = wire(serve_open(guard))
     made = await rpc(http, "SendMessage", new_task(), await ticket_of(stack))
@@ -708,7 +709,7 @@ async def test_registry_mode_refuses_every_task_request(method, credentials, sta
     http, task_id = await registry_mode_task(stack)
     headers = {
         "no headers": {},
-        "wrong ticket": {CALLER_HEADER: "researcher", TICKET_HEADER: "forged"},
+        "wrong ticket": {CALLER_HEADER: RESEARCHER, TICKET_HEADER: "forged"},
         "the caller that made the task": await ticket_of(stack),
     }[credentials]
 
