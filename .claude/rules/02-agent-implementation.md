@@ -428,7 +428,15 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   계산해 레지스트리 모드의 피호출자에게만 넣는다 — 예산 값은 싣지 않고 `agent_env` 로 덮어쓸 수 없다.
   이것은 컨테이너 env 라 기동 때 정해지므로 **예산 선언을 더하려면 재배포한다**.
   피호출자의 agentd 이미지도 이 버전 이상이어야 한다 — 옛 agentd 는 이 키를 읽지 않아 응답이 예산 없이 나간다
-  (커스텀 이미지는 새 base 로 다시 굽는다). 업그레이드는 control plane (deliver 라우트) 이 먼저다
+  (커스텀 이미지는 새 base 로 다시 굽는다). 업그레이드는 control plane (deliver 라우트) 이 먼저다.
+  `AAESTRO_A2A_PEER_NAMES` (#1134) 는 runtime 이 그래프 · 매니페스트에서 계산해 넣는 JSON `{peer 키: 표시 이름}` 이다 —
+  `metadata.display_name` 이 있는 peer 만 싣고 하나도 없으면 넣지 않는다 (`AAESTRO_A2A_PEERS` 의 주소 형식은 그대로).
+  `env_allowlist` · `runtime.agent_env` 로 넣을 수 없고 재부착 · 재시작도 같은 값을 넣는다. agentd 는 받은 값을 믿지 않는다 —
+  JSON 이 아니거나 객체가 아니거나 값이 표시 이름 규칙 위반이거나 `AAESTRO_A2A_PEERS` 에 없는 키면 기동 `CFG_001` (받은 값은
+  싣지 않는다), 프롬프트에 싣기 전 `defang` 을 지난다. 자기 표시 이름은 agentd 가 자기 매니페스트에서 읽는다.
+  (권한 에이전트 steward 는 다른 배포의 peer 라 이 배포에 매니페스트가 없어 싣지 않는다 — `ask_peer` 설명에 키만 보인다)
+  env 라 기동 때 정해지므로 **표시 이름을 바꾸면 재배포해야** 모델에 보인다. 업그레이드는 control plane 먼저, 그다음 agentd 이미지다 —
+  옛 agentd 는 이 키를 무시해 모델에 키만 보이고 (실패하지 않는다), 옛 control plane + 새 agentd 는 peer 표시 이름 없이 키만 보인다 (자기 표시 이름은 보인다)
 - 배포 검증: `env_allowlist` 의 각 키가 세 스코프 중 하나에서 해석 가능해야 함
   (실패 시 `CFG_002`)
 - 로그에 secret 값 출력 금지 (structlog processor 로 마스킹)
@@ -603,6 +611,8 @@ async def execute(self, task: TaskRequest) -> TaskResult:
    출력 형식 · 잘린 응답 (Rule 11)). 실패 반복의 상한은 turn 상한 (`LLM_005`) 이다
 9. **Task Context Block**: 첫 user 턴의 **첫 part** 는 한 줄 실행 맥락 블록이다 —
    `[aaestro] Task context: agent {name}; date {YYYY-MM-DD} (UTC); turn limit {N}.`
+   (표시 이름 `metadata.display_name` 이 있으면 `agent {표시 이름} ({name})` — 없으면 바이트 동일, #1134.
+   시스템 자리는 바뀌지 않는다 — 표시 이름은 이 블록에만 실린다)
    (`modules/boundary.py` `TASK_CONTEXT`, #550). 태스크마다 바뀌는 값이라 바이트 고정이어야 하는
    시스템 자리가 아니라 여기 둔다 (프롬프트 캐시 prefix). `date` 는 태스크 진입 때 주입된 시계
    (`ExecutorServices.clock`) 의 UTC 날짜, `N` 은 그 태스크에 실제 적용되는 turn 상한이다.

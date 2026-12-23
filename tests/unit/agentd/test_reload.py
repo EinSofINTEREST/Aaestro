@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 
 from aaestro.agentd import __main__ as agentd
 from aaestro.agentd.executor import Executor, ModuleBinding
-from aaestro.core.errors import AaestroError
+from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import AgentManifest
 from aaestro.core.skill import SkillContext
 from aaestro.modules.boundary import BOUNDARY_NOTICE, FRAMEWORK_INSTRUCTIONS
@@ -444,6 +444,22 @@ async def test_the_model_gets_the_framework_instructions_before_the_promptset(ro
     assert system == f"{FRAMEWORK_INSTRUCTIONS}\n\n{NO_BOUNDARY_WORDING.strip()}"
 
 
+async def test_the_built_executor_names_its_own_display_name_in_the_task_context(root, fake_models):
+    """#1134 — 자기 표시 이름은 agentd 가 매니페스트에서 읽어 실행기에 넘긴다 (조립 경로)."""
+    manifest = planner()
+    named = manifest.model_copy(
+        update={"metadata": manifest.metadata.model_copy(update={"display_name": "Plan Lead"})}
+    )
+    executor = await agentd.build_executor(named)
+
+    await executor.execute(make_task(**DIRECT))
+
+    [model] = fake_models
+    head = model.requests[0][1][0].parts[0]
+    assert head.startswith(f"[aaestro] Task context: agent Plan Lead ({manifest.name}); ")
+    assert "Plan Lead" not in model.requests[0][0]
+
+
 async def test_a_reloaded_binding_still_leads_with_the_framework_instructions(root, fake_models):
     manifest = planner()
     executor = await agentd.build_executor(manifest)
@@ -586,3 +602,39 @@ async def test_standard_executor_hands_metrics_to_the_task_recall(root, monkeypa
     await agentd.build_executor(planner(), metrics=metrics)
 
     assert seen == [metrics]
+
+
+async def test_malformed_peer_names_refuse_the_executor_before_serving(root, monkeypatch):
+    """#1134 — 깨진 ``AAESTRO_A2A_PEER_NAMES`` 는 실행기 조립에서 CFG_001 — 서빙 (Ready) 전이다."""
+    from aaestro.agentd.a2a_server import PEER_NAMES_ENV, PEERS_ENV
+
+    monkeypatch.delenv(PEERS_ENV, raising=False)
+    monkeypatch.setenv(PEER_NAMES_ENV, '{"planner": "Plan Lead"}')
+
+    with pytest.raises(AaestroError) as excinfo:
+        await agentd.build_executor(planner())
+
+    assert excinfo.value.code == ErrorCode.CFG_001
+
+
+async def test_the_model_sees_peer_display_names_in_the_ask_peer_tool(
+    root, fake_models, monkeypatch
+):
+    """#1134 — runtime 이 넣은 peer 표시 이름이 조립 경로를 지나 모델의 도구 목록에 닿는다."""
+    from aaestro.agentd.a2a_server import EDGES_ENV, PEER_NAMES_ENV, PEERS_ENV, SECRET_ENV
+    from aaestro.protocols.a2a.tool import ASK_PEER_TOOL
+
+    monkeypatch.setenv(EDGES_ENV, "planner>researcher,planner>writer")
+    monkeypatch.setenv(PEERS_ENV, "researcher=agent-researcher:19101,writer=agent-writer:19102")
+    monkeypatch.setenv(SECRET_ENV, "unit-secret")
+    monkeypatch.setenv(PEER_NAMES_ENV, '{"researcher": "Research Lead"}')
+    doc = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text("utf-8"))
+    doc["spec"].pop("memory", None)
+    doc["spec"]["a2a"] = {"enabled": True}
+    executor = await agentd.build_executor(AgentManifest.model_validate(doc))
+
+    await executor.execute(make_task(**DIRECT))
+
+    [model] = fake_models
+    [ask_peer] = [t for t in model.requests[0][2] if t.name == ASK_PEER_TOOL]
+    assert ask_peer.description.endswith("Reachable peers: Research Lead (researcher), writer.")

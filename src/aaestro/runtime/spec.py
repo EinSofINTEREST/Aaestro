@@ -61,12 +61,14 @@ ARTIFACT_ROOT_ENV: Final = "AAESTRO_ARTIFACT_ROOT"
 ARTIFACT_QUOTA_ENV: Final = "AAESTRO_ARTIFACT_QUOTAS"
 
 A2A_HOST_ENV: Final = "AAESTRO_A2A_ADVERTISED_HOST"
-# 아래 셋은 agentd.a2a_server 의 계약과 같은 값이어야 한다 — runtime 이 agentd 를
+# 아래 넷은 agentd.a2a_server 의 계약과 같은 값이어야 한다 — runtime 이 agentd 를
 # import 하지 않도록 여기 다시 적고, 단위 테스트가 두 쪽의 드리프트를 막는다
 A2A_EDGES_ENV: Final = "AAESTRO_A2A_EDGES"
 A2A_SECRET_ENV: Final = "AAESTRO_A2A_SECRET"  # noqa: S105 — 키 이름이지 값이 아니다
 A2A_PEERS_ENV: Final = "AAESTRO_A2A_PEERS"
 """카드에 실을 도달 주소 — peer 가 이 이름으로 접속한다."""
+A2A_PEER_NAMES_ENV: Final = "AAESTRO_A2A_PEER_NAMES"
+"""peer 키 → 표시 이름 JSON, 표시 이름이 있는 peer 만 (#1134) — ``a2a_server.PEER_NAMES_ENV``."""
 
 # 컨테이너가 쓸 수 있어야 하는 임시 경로 — read-only rootfs 위의 tmpfs.
 #

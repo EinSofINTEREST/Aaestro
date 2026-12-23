@@ -142,3 +142,23 @@ async def test_a_declared_entrypoint_wins_over_the_echo_env(monkeypatch):
     executor = await build_executor(manifest_with(f"{FIXTURES}:WithoutManifest"))
 
     assert type(executor).__name__ == "WithoutManifest"
+
+
+# --- peer 표시 이름 배선 (#1134) ----------------------------------------------------
+
+
+@pytest.mark.parametrize("executor", ["custom", "echo"])
+async def test_malformed_peer_names_refuse_any_executor_at_startup(monkeypatch, executor):
+    """runtime 은 실행기와 무관하게 env 를 넣는다 — 깨진 값은 어느 실행기든 기동 CFG_001."""
+    from aaestro.agentd.a2a_server import PEER_NAMES_ENV, PEERS_ENV
+
+    monkeypatch.setenv(PEERS_ENV, "planner=agent-planner:19101")
+    monkeypatch.setenv(PEER_NAMES_ENV, '{"planner": "Lead (other-key)"}')
+    monkeypatch.setenv("AAESTRO_EXECUTOR", "echo")
+    entrypoint = f"{FIXTURES}:WithoutManifest" if executor == "custom" else None
+
+    with pytest.raises(AaestroError) as excinfo:
+        await build_executor(manifest_with(entrypoint))
+
+    assert excinfo.value.code == ErrorCode.CFG_001
+    assert excinfo.value.details == {"setting": PEER_NAMES_ENV}
