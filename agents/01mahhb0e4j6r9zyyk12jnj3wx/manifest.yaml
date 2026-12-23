@@ -1,7 +1,8 @@
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: echo
+  name: 01mahhb0e4j6r9zyyk12jnj3wx
+  display_name: echo
   version: 0.1.0
   description: 입력을 그대로 돌려주는 테스트 전용 에이전트
 

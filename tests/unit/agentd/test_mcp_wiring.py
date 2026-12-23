@@ -29,6 +29,7 @@ from aaestro.protocols.mcp.transport import (
     TransportSelector,
 )
 from tests.fixtures.fake_mcp import FakeHttpClient, FakeStdioClient
+from tests.fixtures.keys import PLANNER
 from tests.unit.agentd.test_reload import planner, root  # noqa: F401 — fixture
 
 
@@ -114,7 +115,7 @@ def test_a_sidecar_is_addressed_by_the_deployment_id_from_an_older_runtime():
     client = build_mcp_client(manifest, environ={DEPLOYMENT_ID_ENV: "dep-1"})
 
     url = client.transports.http.url_for(manifest.spec.mcp.servers[0])
-    assert url == "http://aaestro-dep-1-planner--mcp-browser:8000/mcp"
+    assert url == f"http://aaestro-dep-1-{PLANNER}--mcp-browser:8000/mcp"
 
 
 def test_a_sidecar_without_a_deployment_id_is_refused_at_startup():

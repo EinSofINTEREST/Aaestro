@@ -8,8 +8,11 @@ from pathlib import Path
 
 import yaml
 
+from tests.fixtures.keys import KEY_1, KEY_2, KEY_3, PERMISSION_AGENT
+
 KNOWLEDGE = "group:research:knowledge"
-STEWARD = "permission-agent"
+STEWARD = PERMISSION_AGENT
+WORKER, PEER, LONER = KEY_1, KEY_2, KEY_3
 
 
 def write(path: Path, document: dict) -> None:
@@ -61,9 +64,9 @@ def access_workspace(tmp_path: Path) -> Path:
             },
         },
     )
-    write(tmp_path / "agents" / "worker" / "manifest.yaml", agent("worker", "research"))
-    write(tmp_path / "agents" / "peer" / "manifest.yaml", agent("peer", "research"))
-    write(tmp_path / "agents" / "loner" / "manifest.yaml", agent("loner"))
+    write(tmp_path / "agents" / WORKER / "manifest.yaml", agent(WORKER, "research"))
+    write(tmp_path / "agents" / PEER / "manifest.yaml", agent(PEER, "research"))
+    write(tmp_path / "agents" / LONER / "manifest.yaml", agent(LONER))
     write(tmp_path / "agents" / STEWARD / "manifest.yaml", agent(STEWARD, "research"))
     write(
         tmp_path / "groups" / "research.yaml",
@@ -75,7 +78,7 @@ def access_workspace(tmp_path: Path) -> Path:
                         "max_ttl_s": 600,
                         "memory": [{"space": KNOWLEDGE, "mode": "ro"}],
                         "egress": ["api.search.example.com"],
-                        "a2a": ["loner"],
+                        "a2a": [LONER],
                     }
                 }
             },

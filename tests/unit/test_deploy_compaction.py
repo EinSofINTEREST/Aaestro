@@ -18,6 +18,7 @@ from aaestro.core.topology import GraphTopology
 from aaestro.deploy import ValidationReport, validate_deployment
 from aaestro.modules.promptset import PromptsetLoader, PromptsetManifest
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.keys import BY_NAME, FEED_MONITOR
 from tests.fixtures.registry import fixture_registry
 from tests.fixtures.topologies import mission_dict, service_dict
 
@@ -124,7 +125,7 @@ def test_summarize_without_a_configured_store_is_rejected_at_deploy():
     finding = compaction_finding(report)
     assert finding.code == ErrorCode.GRAPH_001
     assert "orchestrator.state_artifact_root" in finding.message
-    assert finding.details == {"graph": "feed-monitor", "fields": ["notes"]}
+    assert finding.details == {"graph": FEED_MONITOR, "fields": ["notes"]}
 
 
 def test_the_store_is_assumed_missing_unless_the_caller_says_otherwise():
@@ -334,7 +335,7 @@ def test_a_list_field_a_node_reads_and_rewrites_warns_but_deploys():
     assert warning.check == "state_compaction"
     assert warning.code == ErrorCode.GRAPH_001
     # feeds 는 아무도 쓰지 않고 (run 입력), fresh 는 이전 값을 받지 않고 새로 만든다 — 쌓이지 않는다
-    assert warning.details == {"graph": "feed-monitor", "fields": ["notes", "seen"]}
+    assert warning.details == {"graph": FEED_MONITOR, "fields": ["notes", "seen"]}
 
 
 def test_only_the_uncovered_accumulating_fields_are_named():
@@ -355,7 +356,7 @@ def test_a_graph_whose_lists_do_not_carry_over_is_not_warned():
 def test_the_reference_service_graphs_raise_no_warning():
     """예시 그래프가 자기 경고를 내면 예시로 좋지 않다."""
     for name in ("feed-monitor", "memory-maintenance"):
-        document = yaml.safe_load(Path(f"graphs/{name}.yaml").read_text(encoding="utf-8"))
+        document = yaml.safe_load(Path(f"graphs/{BY_NAME[name]}.yaml").read_text(encoding="utf-8"))
         topology = GraphTopology.model_validate(document)
         report = validate_deployment([topology], manifests={}, state_artifacts=False)
 

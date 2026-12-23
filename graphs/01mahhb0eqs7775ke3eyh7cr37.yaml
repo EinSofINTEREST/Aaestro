@@ -1,7 +1,8 @@
 apiVersion: aaestro/v1
 kind: Graph
 metadata:
-  name: research-pipeline
+  name: 01mahhb0eqs7775ke3eyh7cr37
+  display_name: research-pipeline
   version: 1.0.1
   description: 질의 → 계획 → 리서치 → 작성 파이프라인
 
@@ -20,17 +21,17 @@ spec:
 
   nodes:
     - id: planner
-      agent: agents/planner@0.4.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0
       input_map: {query: state.query}
       output_map: {plan: output.plan, needs_research: output.needs_research}
 
     - id: researcher
-      agent: agents/researcher@0.4.0
+      agent: agents/01mahhb0eaer0t736vv14ktctf@0.4.0
       input_map: {plan: state.plan}
       output_map: {findings: output.findings}
 
     - id: writer
-      agent: agents/writer@0.4.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
       input_map: {findings: state.findings}
       output_map: {report: output.report}
 

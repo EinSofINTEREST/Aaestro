@@ -18,6 +18,7 @@ from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.manifest import AgentManifest
 from aaestro.core.skill import SkillContext
 from aaestro.protocols.a2a.tool import ASK_PEER_TOOL, peer_spec, run_ask_peer
+from tests.fixtures.keys import ECHO, PLANNER, RESEARCHER, WRITER
 
 REPO_ROOT = Path(__file__).resolve().parents[4]
 
@@ -147,8 +148,8 @@ def test_an_agent_without_a2a_is_not():
 
 def test_the_bootstrap_follows_the_manifest():
     """선언이 곧 배선이다 — a2a.enabled 가 창구를 연다."""
-    assert manifest("researcher").spec.a2a.enabled
-    assert not manifest("echo").spec.a2a.enabled
+    assert manifest(RESEARCHER).spec.a2a.enabled
+    assert not manifest(ECHO).spec.a2a.enabled
 
 
 async def test_the_registry_routes_the_tool_to_the_client():
@@ -185,11 +186,11 @@ async def test_the_production_assembly_wires_the_peer_client(monkeypatch):
     monkeypatch.delenv("AAESTRO_EXECUTOR", raising=False)
     monkeypatch.setenv("AAESTRO_ROOT", str(REPO_ROOT))
     # runtime 이 주입하는 것과 같은 값들 (03 Discovery)
-    monkeypatch.setenv(PEERS_ENV, "planner=agent-planner:19102")
-    monkeypatch.setenv(EDGES_ENV, "researcher>planner")
+    monkeypatch.setenv(PEERS_ENV, f"{PLANNER}=agent-planner:19102")
+    monkeypatch.setenv(EDGES_ENV, f"{RESEARCHER}>{PLANNER}")
     monkeypatch.setenv(SECRET_ENV, "unit-secret")
 
-    built = await build_executor(load_manifest(REPO_ROOT / "agents/researcher/manifest.yaml"))
+    built = await build_executor(load_manifest(REPO_ROOT / f"agents/{RESEARCHER}/manifest.yaml"))
 
     assert built.binding.tools.peers is not None
 
@@ -204,7 +205,7 @@ async def test_no_peer_addresses_means_no_client(monkeypatch):
     for name in (PEERS_ENV, EDGES_ENV, SECRET_ENV):
         monkeypatch.delenv(name, raising=False)
 
-    built = await build_executor(load_manifest(REPO_ROOT / "agents/researcher/manifest.yaml"))
+    built = await build_executor(load_manifest(REPO_ROOT / f"agents/{RESEARCHER}/manifest.yaml"))
 
     assert built.binding.tools.peers is None
 
@@ -220,10 +221,10 @@ async def test_a_signing_secret_alone_is_not_enough(monkeypatch):
     monkeypatch.delenv("AAESTRO_EXECUTOR", raising=False)
     monkeypatch.setenv("AAESTRO_ROOT", str(REPO_ROOT))
     monkeypatch.delenv(PEERS_ENV, raising=False)
-    monkeypatch.setenv(EDGES_ENV, "researcher>planner")
+    monkeypatch.setenv(EDGES_ENV, f"{RESEARCHER}>{PLANNER}")
     monkeypatch.setenv(SECRET_ENV, "unit-secret")
 
-    built = await build_executor(load_manifest(REPO_ROOT / "agents/researcher/manifest.yaml"))
+    built = await build_executor(load_manifest(REPO_ROOT / f"agents/{RESEARCHER}/manifest.yaml"))
 
     assert built.binding.tools.peers is None
 
@@ -270,11 +271,11 @@ async def test_build_peer_client_empty_peers_value_refuses_cfg_001(monkeypatch):
     from aaestro.agentd.a2a_server import EDGES_ENV, PEERS_ENV, SECRET_ENV, build_peer_client
 
     monkeypatch.setenv(PEERS_ENV, " ")
-    monkeypatch.setenv(EDGES_ENV, "researcher>planner")
+    monkeypatch.setenv(EDGES_ENV, f"{RESEARCHER}>{PLANNER}")
     monkeypatch.setenv(SECRET_ENV, "unit-secret")
 
     with pytest.raises(AaestroError) as exc_info:
-        build_peer_client(load_manifest(REPO_ROOT / "agents/researcher/manifest.yaml"))
+        build_peer_client(load_manifest(REPO_ROOT / f"agents/{RESEARCHER}/manifest.yaml"))
 
     assert exc_info.value.code == ErrorCode.CFG_001
 
@@ -391,11 +392,11 @@ def test_an_agent_without_outbound_edges_gets_no_client(monkeypatch):
     from aaestro.agentd.a2a_server import EDGES_ENV, PEERS_ENV, SECRET_ENV, build_peer_client
 
     # researcher>planner 만 선언 — planner 는 받기만 한다
-    monkeypatch.setenv(EDGES_ENV, "researcher>planner")
-    monkeypatch.setenv(PEERS_ENV, "researcher=agent-researcher:19103")
+    monkeypatch.setenv(EDGES_ENV, f"{RESEARCHER}>{PLANNER}")
+    monkeypatch.setenv(PEERS_ENV, f"{RESEARCHER}=agent-researcher:19103")
     monkeypatch.setenv(SECRET_ENV, "unit-secret")
 
-    assert build_peer_client(manifest("planner")) is None
+    assert build_peer_client(manifest(PLANNER)) is None
 
 
 def test_only_declared_directions_are_reachable():
@@ -415,13 +416,13 @@ def test_built_peer_client_advertises_only_peers_with_an_address(monkeypatch):
     """연결은 선언됐지만 주소가 주입되지 않은 peer 는 build_peer_client 경로에서 광고되지 않는다."""
     from aaestro.agentd.a2a_server import EDGES_ENV, PEERS_ENV, SECRET_ENV, build_peer_client
 
-    monkeypatch.setenv(EDGES_ENV, "researcher>planner,researcher>writer")
-    monkeypatch.setenv(PEERS_ENV, "planner=agent-planner:19101")
+    monkeypatch.setenv(EDGES_ENV, f"{RESEARCHER}>{PLANNER},{RESEARCHER}>{WRITER}")
+    monkeypatch.setenv(PEERS_ENV, f"{PLANNER}=agent-planner:19101")
     monkeypatch.setenv(SECRET_ENV, "unit-secret")
 
-    client = build_peer_client(manifest("researcher"))
+    client = build_peer_client(manifest(RESEARCHER))
 
-    assert client is not None and client.peers() == ("planner",)
+    assert client is not None and client.peers() == (PLANNER,)
 
 
 async def test_a_delegation_the_peer_ended_canceled_reaches_the_model_as_an_error():
@@ -487,13 +488,14 @@ def test_the_spec_without_display_names_is_byte_identical():
 def _wire_names(monkeypatch, names: str | None) -> None:
     from aaestro.agentd.a2a_server import EDGES_ENV, PEER_NAMES_ENV, PEERS_ENV, SECRET_ENV
 
-    monkeypatch.setenv(EDGES_ENV, "researcher>planner,researcher>writer")
-    monkeypatch.setenv(PEERS_ENV, "planner=agent-planner:19101,writer=agent-writer:19102")
+    monkeypatch.setenv(EDGES_ENV, f"{RESEARCHER}>{PLANNER},{RESEARCHER}>{WRITER}")
+    monkeypatch.setenv(PEERS_ENV, f"{PLANNER}=agent-planner:19101,{WRITER}=agent-writer:19102")
     monkeypatch.setenv(SECRET_ENV, "unit-secret")
     if names is None:
         monkeypatch.delenv(PEER_NAMES_ENV, raising=False)
     else:
-        monkeypatch.setenv(PEER_NAMES_ENV, names)
+        # 표 안의 키는 실제 에이전트 키 (ULID) 여야 한다 — 케이스는 읽기 쉽게 옛 이름으로 적는다
+        monkeypatch.setenv(PEER_NAMES_ENV, names.replace("planner", PLANNER))
 
 
 def test_the_built_client_advertises_peer_display_names(monkeypatch):
@@ -504,21 +506,21 @@ def test_the_built_client_advertises_peer_display_names(monkeypatch):
     from aaestro.protocols.a2a.tool import ASK_PEER_SPEC
 
     _wire_names(monkeypatch, '{"planner": "Plan Lead"}')
-    client = build_peer_client(manifest("researcher"))
+    client = build_peer_client(manifest(RESEARCHER))
 
     class Result:
         tools = {ASK_PEER_TOOL: ASK_PEER_SPEC}
 
     [spec] = _executable_schemas(Result(), AgentToolRegistry(agent="researcher", peers=client))
 
-    assert spec.description.endswith("Reachable peers: Plan Lead (planner), writer.")
+    assert spec.description.endswith(f"Reachable peers: Plan Lead ({PLANNER}), {WRITER}.")
 
 
 def test_the_built_client_without_names_has_none(monkeypatch):
     from aaestro.agentd.a2a_server import build_peer_client
 
     _wire_names(monkeypatch, None)
-    client = build_peer_client(manifest("researcher"))
+    client = build_peer_client(manifest(RESEARCHER))
 
     assert client is not None and client.display_names == {}
 
@@ -528,7 +530,7 @@ async def test_asking_a_peer_by_its_display_name_is_refused_like_an_unknown_peer
     from aaestro.agentd.a2a_server import build_peer_client
 
     _wire_names(monkeypatch, '{"planner": "Plan Lead"}')
-    client = build_peer_client(manifest("researcher"))
+    client = build_peer_client(manifest(RESEARCHER))
 
     with pytest.raises(AaestroError) as excinfo:
         await run_ask_peer(client, context(), {"peer": "Plan Lead", "request": "plan"})
@@ -563,7 +565,7 @@ def test_malformed_peer_names_refuse_startup_without_the_value(monkeypatch, name
     _wire_names(monkeypatch, names)
 
     with pytest.raises(AaestroError) as excinfo:
-        build_peer_client(manifest("researcher"))
+        build_peer_client(manifest(RESEARCHER))
 
     err = excinfo.value
     assert err.code == ErrorCode.CFG_001
@@ -581,6 +583,6 @@ def test_malformed_peer_names_refuse_startup_even_without_reachable_peers(monkey
     monkeypatch.setenv(EDGES_ENV, "")
 
     with pytest.raises(AaestroError) as excinfo:
-        build_peer_client(manifest("researcher"))
+        build_peer_client(manifest(RESEARCHER))
 
     assert excinfo.value.code == ErrorCode.CFG_001

@@ -44,6 +44,7 @@ from tests.fixtures.declarations import (
     _repo_copy,
     _with,
 )
+from tests.fixtures.keys import ECHO
 from tests.fixtures.topologies import mission_dict
 
 SKIPPED_MODULES = {
@@ -329,11 +330,11 @@ def test_module_loader_unknown_key_raises_mod_003(
 def test_catalog_problem_carries_the_field_list_without_values(tmp_path: Path):
     root = _repo_copy(tmp_path)
     _edit(
-        root / "agents/echo/manifest.yaml",
+        root / f"agents/{ECHO}/manifest.yaml",
         lambda d: d["spec"]["runtime"].update({"env": {"API_KEY": MARKER}}),
     )
 
-    problem = next(p for p in Catalog.under(root).agents().problems if "echo" in p.path)
+    problem = next(p for p in Catalog.under(root).agents().problems if ECHO in p.path)
 
     assert [e["field"] for e in problem.errors] == ["spec.runtime.env"]
     assert MARKER not in json.dumps([problem.message, *problem.errors])
@@ -407,7 +408,7 @@ def test_cli_validate_reports_the_file_and_the_offending_keys(
     root = _repo_copy(tmp_path)
     skillset = root / "modules/skillsets/web-search/0.2.0/skillset.yaml"
     _edit(skillset, lambda d: d["spec"].update({"bogus": MARKER}))
-    manifest = root / "agents/echo/manifest.yaml"
+    manifest = root / f"agents/{ECHO}/manifest.yaml"
     manifest.write_text(
         manifest.read_text(encoding="utf-8") + "metadata:\n  name: echo\n", encoding="utf-8"
     )
@@ -425,10 +426,10 @@ def test_cli_validate_reports_the_file_and_the_offending_keys(
 
 def test_catalog_problem_carries_the_read_failure_reason(tmp_path: Path):
     root = _repo_copy(tmp_path)
-    path = root / "agents/echo/manifest.yaml"
+    path = root / f"agents/{ECHO}/manifest.yaml"
     path.write_text(path.read_text(encoding="utf-8") + "kind: Agent\n", encoding="utf-8")
 
-    problem = next(p for p in Catalog.under(root).agents().problems if "echo" in p.path)
+    problem = next(p for p in Catalog.under(root).agents().problems if ECHO in p.path)
 
     line = len(path.read_text(encoding="utf-8").splitlines())
     assert problem.reason == f"duplicate key 'kind' at line {line}"

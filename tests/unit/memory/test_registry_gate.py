@@ -31,12 +31,13 @@ from aaestro.memory.service import AccessToken
 from aaestro.modules.memoryset import MemoryKind
 from aaestro.orchestrator.control import create_app as control_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
+from tests.fixtures.keys import PERMISSION_AGENT, PLANNER, RESEARCHER, WRITER
 from tests.fixtures.waiting import until
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # 기본 경로가 파일이라 (#329) 테스트끼리 저장소를 공유하지 않게 in-memory 로 명시한다
 IN_MEMORY = {"AAESTRO_MEMORY__PATH": '":memory:"'}  # 값은 YAML 로 읽혀 따옴표가 필요하다
-LONGTERM = "local:researcher:longterm"
+LONGTERM = f"local:{RESEARCHER}:longterm"
 KNOWLEDGE = "group:research:knowledge"
 ENFORCER = "enforcer-token"
 
@@ -120,7 +121,7 @@ async def settled(stack: Stack) -> None:
 
 
 async def test_declared_spaces_work_with_the_agent_identity_and_no_token_is_issued(stack):
-    researcher = stack.agent(stack.registry.issue_identity("researcher", "dep-1"))
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
 
     await researcher.append("longterm", **fact())
 
@@ -131,7 +132,7 @@ async def test_declared_spaces_work_with_the_agent_identity_and_no_token_is_issu
 
 
 async def test_an_unknown_or_revoked_identity_is_refused(stack):
-    credential = stack.registry.issue_identity("researcher", "dep-1")
+    credential = stack.registry.issue_identity(RESEARCHER, "dep-1")
     assert (await refused(stack.agent("made-up").spaces())).code == ErrorCode.MEM_001
 
     stack.registry.revoke_deployment("dep-1")
@@ -158,10 +159,10 @@ async def test_an_overlong_credential_is_refused_without_asking_the_registry(sta
 
 
 async def test_a_revoked_space_is_refused_on_the_next_request(stack):
-    researcher = stack.agent(stack.registry.issue_identity("researcher", "dep-1"))
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     await researcher.append("longterm", **fact())
 
-    rule = stack.registry.revoke("researcher", ResourceKind.MEMORY, LONGTERM, reason="incident")
+    rule = stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, LONGTERM, reason="incident")
     await settled(stack)
 
     assert (await refused(researcher.append("longterm", **fact("b")))).code == (ErrorCode.MEM_001)
@@ -173,10 +174,10 @@ async def test_a_revoked_space_is_refused_on_the_next_request(stack):
 
 
 async def test_demoting_to_read_only_stops_writes_and_keeps_reads(stack):
-    researcher = stack.agent(stack.registry.issue_identity("researcher", "dep-1"))
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     await researcher.append("knowledge", **fact())
 
-    stack.registry.revoke("researcher", ResourceKind.MEMORY, KNOWLEDGE, mode=Mode.RW, reason="ro")
+    stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, KNOWLEDGE, mode=Mode.RW, reason="ro")
     await settled(stack)
 
     assert (await refused(researcher.append("knowledge", **fact("b")))).code == (ErrorCode.MEM_001)
@@ -186,8 +187,8 @@ async def test_demoting_to_read_only_stops_writes_and_keeps_reads(stack):
 
 
 async def test_searching_everything_skips_a_revoked_space_instead_of_failing(stack):
-    researcher = stack.agent(stack.registry.issue_identity("researcher", "dep-1"))
-    stack.registry.revoke("researcher", ResourceKind.MEMORY, KNOWLEDGE, reason="incident")
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
+    stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, KNOWLEDGE, reason="incident")
     await settled(stack)
 
     listed = {s["alias"] for s in await researcher.spaces()}
@@ -202,7 +203,7 @@ async def test_searching_everything_skips_a_revoked_space_instead_of_failing(sta
 async def test_while_the_registry_is_down_known_spaces_keep_working_and_new_ones_are_refused(
     stack,
 ):
-    researcher = stack.agent(stack.registry.issue_identity("researcher", "dep-1"))
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     # 레지스트리는 선언을 처음 볼 때 버전을 올린다 — 그 알림이 방금 쌓은 캐시를 비우면 안 된다
     await settled(stack)
     await researcher.append("longterm", **fact())  # 쓰기 판정이 캐시된다
@@ -225,7 +226,7 @@ async def test_a_granted_undeclared_space_is_reachable_by_its_space_id(stack):
     from aaestro.access.model import Effect, Rule
 
     elsewhere = "group:ops:runbook"
-    researcher = stack.agent(stack.registry.issue_identity("researcher", "dep-1"))
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     await settled(stack)
     assert (await refused(researcher.read(elsewhere))).code == ErrorCode.MEM_001, "부여 전에 열렸다"
 
@@ -233,13 +234,13 @@ async def test_a_granted_undeclared_space_is_reachable_by_its_space_id(stack):
     stack.registry._record(  # noqa: SLF001 — 권한 에이전트 부여와 같은 기록 경로
         Rule(
             rule_id="rule-granted",
-            agent="researcher",
+            agent=RESEARCHER,
             kind=ResourceKind.MEMORY,
             target=elsewhere,
             mode=Mode.RW,
             effect=Effect.ALLOW,
-            decided_by="permission-agent",
-            requested_by="researcher",
+            decided_by=PERMISSION_AGENT,
+            requested_by=RESEARCHER,
             reason="needs the runbook",
             created_at=now,
             expires_at=now + 600,
@@ -250,7 +251,7 @@ async def test_a_granted_undeclared_space_is_reachable_by_its_space_id(stack):
 
     await researcher.append(elsewhere, **fact("runbook step"))
     assert [e.content for e in await researcher.read(elsewhere)] == ["runbook step"]
-    assert (await refused(researcher.read("local:writer:longterm"))).code == ErrorCode.MEM_001, (
+    assert (await refused(researcher.read(f"local:{WRITER}:longterm"))).code == ErrorCode.MEM_001, (
         "space id 로 부른다고 선언·부여 없는 space 가 열리면 안 된다"
     )
 
@@ -260,12 +261,12 @@ async def test_a_granted_undeclared_space_is_reachable_by_its_space_id(stack):
 
 async def test_search_refuses_a_revoked_space_by_alias_and_by_id(stack):
     """회수된 space 는 별칭으로도 id 로도 검색되지 않는다 — 검색은 저장소를 점조회로 읽는다."""
-    researcher = stack.agent(stack.registry.issue_identity("researcher", "dep-1"))
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     await researcher.append("longterm", **fact())
     stack.memory.indexer.drain()
     assert await researcher.search("sidecar", spaces=["longterm"]), "회수 전에는 검색돼야 한다"
 
-    stack.registry.revoke("researcher", ResourceKind.MEMORY, LONGTERM, reason="incident")
+    stack.registry.revoke(RESEARCHER, ResourceKind.MEMORY, LONGTERM, reason="incident")
     await settled(stack)
 
     for target in ("longterm", LONGTERM):
@@ -275,10 +276,10 @@ async def test_search_refuses_a_revoked_space_by_alias_and_by_id(stack):
 
 
 async def test_search_refuses_another_agents_space_id_and_undeclared_alias(stack):
-    researcher = stack.agent(stack.registry.issue_identity("researcher", "dep-1"))
+    researcher = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
     await settled(stack)
 
-    for target in ("local:writer:longterm", "no-such-alias"):
+    for target in (f"local:{WRITER}:longterm", "no-such-alias"):
         assert (await refused(researcher.search("sidecar", spaces=[target]))).code == (
             ErrorCode.MEM_001
         )
@@ -303,7 +304,7 @@ class _CountingClient:
 def _gate_and_token() -> tuple[RegistryGate, _CountingClient, AccessToken]:
     client = _CountingClient()
     gate = RegistryGate(client=client, catalog=Catalog.under(REPO_ROOT))  # type: ignore[arg-type]
-    return gate, client, gate._declared("researcher")  # noqa: SLF001
+    return gate, client, gate._declared(RESEARCHER)  # noqa: SLF001
 
 
 def _id_of_length(total: int) -> str:
@@ -364,7 +365,7 @@ async def test_narrow_asks_and_keeps_an_inherited_space_read_only_on_a_write() -
     client = _ModeRecordingClient()
     gate = RegistryGate(client=client, catalog=Catalog.under(REPO_ROOT))  # type: ignore[arg-type]
     token = gate._declared(  # noqa: SLF001
-        "planner",
+        PLANNER,
         "fork-1",
         None,
         {"origin.scratch": ("src", "scratch")},

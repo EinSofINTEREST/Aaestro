@@ -16,6 +16,7 @@ from aaestro.core.agent import TaskStatus
 from aaestro.core.errors import ErrorCode
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, text
+from tests.fixtures.keys import ECHO, PLANNER
 
 
 async def run_with(content: str, keys=(), *, node_id: str | None = "planner"):
@@ -204,7 +205,7 @@ def manifest_declaring_output():
 
     from aaestro.core.manifest import AgentManifest
 
-    declared = yaml.safe_load(Path("agents/echo/manifest.yaml").read_text(encoding="utf-8"))
+    declared = yaml.safe_load(Path(f"agents/{ECHO}/manifest.yaml").read_text(encoding="utf-8"))
     return AgentManifest.model_validate(declared)
 
 
@@ -235,7 +236,7 @@ def planner_manifest():
 
     from aaestro.core.manifest import AgentManifest
 
-    declared = Path("agents/planner/manifest.yaml").read_text(encoding="utf-8")
+    declared = Path(f"agents/{PLANNER}/manifest.yaml").read_text(encoding="utf-8")
     return AgentManifest.model_validate(yaml.safe_load(declared))
 
 

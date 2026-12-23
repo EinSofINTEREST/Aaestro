@@ -30,6 +30,7 @@ from aaestro.agentd.a2a_server import (
 from aaestro.core.errors import ErrorCode
 from aaestro.core.manifest import AgentManifest
 from aaestro.protocols.a2a.allowlist import Edge
+from tests.fixtures.keys import ECHO, PLANNER, RESEARCHER, WRITER
 
 
 async def invoke(task):  # pragma: no cover - 서버 구성만 검증한다
@@ -46,7 +47,7 @@ def injected(monkeypatch):
     """runtime 이 주입하는 값들 — 에이전트는 자기 배선을 알지 못한다."""
     monkeypatch.setenv(SECRET_ENV, "runtime-signing-secret")
     monkeypatch.setenv(PORT_ENV, "9100")
-    monkeypatch.setenv(EDGES_ENV, "researcher>planner,planner>writer")
+    monkeypatch.setenv(EDGES_ENV, f"{RESEARCHER}>{PLANNER},{PLANNER}>{WRITER}")
 
 
 # --- edge 파싱 -----------------------------------------------------------------
@@ -72,12 +73,12 @@ def test_malformed_entries_are_dropped_not_fatal(declared):
 
 def test_a_declaring_agent_gets_a_server(injected):
     """#166 의 핵심 — 선언했으면 실제로 서빙해야 한다."""
-    assert build_a2a_app(manifest("researcher"), invoke) is not None
+    assert build_a2a_app(manifest(RESEARCHER), invoke) is not None
 
 
 def test_an_agent_without_a2a_gets_no_server(injected):
     """선언하지 않았는데 포트를 열면 격리 표면이 넓어진다 (02 Network 5)."""
-    assert build_a2a_app(manifest("echo"), invoke) is None
+    assert build_a2a_app(manifest(ECHO), invoke) is None
 
 
 def test_without_a_signing_secret_the_server_stays_down(monkeypatch):
@@ -85,7 +86,7 @@ def test_without_a_signing_secret_the_server_stays_down(monkeypatch):
     monkeypatch.delenv(SECRET_ENV, raising=False)
     monkeypatch.setenv(PORT_ENV, "9100")
 
-    assert build_a2a_app(manifest("researcher"), invoke) is None
+    assert build_a2a_app(manifest(RESEARCHER), invoke) is None
 
 
 def test_the_port_comes_from_the_runtime(monkeypatch):
@@ -107,7 +108,7 @@ def test_the_depth_limit_is_injectable(monkeypatch, injected):
     monkeypatch.setenv(MAX_DEPTH_ENV, "1")
 
     # 구성이 성공하면 주입값이 반영된 것 — 실제 거부는 #118 이 검증한다
-    assert build_a2a_app(manifest("researcher"), invoke) is not None
+    assert build_a2a_app(manifest(RESEARCHER), invoke) is not None
 
 
 # --- 레지스트리 모드 (#281) -----------------------------------------------------------
@@ -121,7 +122,7 @@ def registry_mode(monkeypatch):
 
     monkeypatch.delenv(SECRET_ENV, raising=False)
     monkeypatch.setenv(PORT_ENV, "9100")
-    monkeypatch.setenv(EDGES_ENV, "researcher>planner")
+    monkeypatch.setenv(EDGES_ENV, f"{RESEARCHER}>{PLANNER}")
     monkeypatch.setenv(ACCESS_URL_ENV, "http://control-plane:8700")
     monkeypatch.setenv(ACCESS_CREDENTIAL_ENV, "researcher-identity")
 
@@ -129,7 +130,7 @@ def registry_mode(monkeypatch):
 def test_registry_mode_serves_without_a_shared_secret_and_verifies_with_the_registry(
     registry_mode,
 ):
-    app = build_a2a_app(manifest("researcher"), invoke)
+    app = build_a2a_app(manifest(RESEARCHER), invoke)
 
     assert app is not None
     guard = app.state.guard
@@ -138,7 +139,7 @@ def test_registry_mode_serves_without_a_shared_secret_and_verifies_with_the_regi
 
 
 def test_token_mode_has_no_registry_verifier(injected):
-    assert build_a2a_app(manifest("researcher"), invoke).state.guard.verifier is None
+    assert build_a2a_app(manifest(RESEARCHER), invoke).state.guard.verifier is None
 
 
 def _executor_kwargs(monkeypatch) -> list[dict]:
@@ -161,12 +162,12 @@ def test_registry_mode_hands_budgeted_callers_to_the_control_plane(registry_mode
     from aaestro.agentd.delivery import ResponseDelivery
 
     seen = _executor_kwargs(monkeypatch)
-    monkeypatch.setenv(BUDGETED_ENV, "researcher, writer,")
+    monkeypatch.setenv(BUDGETED_ENV, f"{RESEARCHER}, {WRITER},")
 
-    build_a2a_app(manifest("planner"), invoke)
+    build_a2a_app(manifest(PLANNER), invoke)
 
     (kwargs,) = seen
-    assert kwargs["budgeted"] == frozenset({"researcher", "writer"})
+    assert kwargs["budgeted"] == frozenset({RESEARCHER, WRITER})
     deliver = kwargs["deliver"]
     assert isinstance(deliver, ResponseDelivery)
     assert (deliver.base_url, deliver.credential) == (
@@ -179,7 +180,7 @@ def test_without_the_marker_nothing_is_delivered(registry_mode, monkeypatch):
     seen = _executor_kwargs(monkeypatch)
     monkeypatch.delenv(BUDGETED_ENV, raising=False)
 
-    build_a2a_app(manifest("planner"), invoke)
+    build_a2a_app(manifest(PLANNER), invoke)
 
     assert seen == [{"deliver": None, "budgeted": frozenset()}]
 
@@ -187,9 +188,9 @@ def test_without_the_marker_nothing_is_delivered(registry_mode, monkeypatch):
 def test_token_mode_never_delivers_even_with_the_marker(injected, monkeypatch):
     """토큰 모드의 호출자는 확인된 이름이 아니다 — 표식이 있어도 콜백을 만들지 않는다."""
     seen = _executor_kwargs(monkeypatch)
-    monkeypatch.setenv(BUDGETED_ENV, "researcher")
+    monkeypatch.setenv(BUDGETED_ENV, f"{RESEARCHER}")
 
-    build_a2a_app(manifest("planner"), invoke)
+    build_a2a_app(manifest(PLANNER), invoke)
 
     assert seen == [{"deliver": None, "budgeted": frozenset()}]
 
@@ -204,9 +205,9 @@ def test_registry_mode_calls_peers_with_tickets(registry_mode, monkeypatch):
     from aaestro.agentd.a2a_server import PEERS_ENV, build_peer_client
     from aaestro.protocols.a2a.tickets import TicketSource
 
-    monkeypatch.setenv(PEERS_ENV, "planner=aaestro-planner-0:9101")
+    monkeypatch.setenv(PEERS_ENV, f"{PLANNER}=aaestro-planner-0:9101")
 
-    client = build_peer_client(manifest("researcher"))
+    client = build_peer_client(manifest(RESEARCHER))
 
     assert client is not None and isinstance(client.tickets, TicketSource)
     assert (client.tickets.base_url, client.tickets.credential) == (
@@ -258,7 +259,7 @@ async def test_the_assembled_server_refuses_task_requests_in_both_modes(
     목록에는 결과로 답한다.
     """
     request.getfixturevalue(mode)
-    app = build_a2a_app(manifest("researcher"), invoke)
+    app = build_a2a_app(manifest(RESEARCHER), invoke)
 
     answer = await _ask(app, method, params)
 
@@ -278,7 +279,7 @@ METHOD_NOT_FOUND = -32601
 def test_the_assembled_server_opens_only_the_card_and_the_rpc_endpoint(mode, request):
     """문서 라우트 · REST 바인딩처럼 조립이 덧붙인 경로는 핸들러의 거절을 거치지 않거나 넓힌다."""
     request.getfixturevalue(mode)
-    app = build_a2a_app(manifest("researcher"), invoke)
+    app = build_a2a_app(manifest(RESEARCHER), invoke)
 
     opened = {
         (route.path, method)
@@ -292,7 +293,7 @@ def test_the_assembled_server_opens_only_the_card_and_the_rpc_endpoint(mode, req
 @pytest.mark.parametrize("method", ["tasks/get", "tasks/cancel", "message/send"])
 async def test_the_assembled_server_does_not_route_the_older_protocol_names(method, injected):
     """v0.3 호환을 켜면 같은 경로에 다른 이름의 요청이 열린다 — 라우트 표로는 보이지 않는다."""
-    app = build_a2a_app(manifest("researcher"), invoke)
+    app = build_a2a_app(manifest(RESEARCHER), invoke)
 
     answer = await _ask(app, method, {"id": "any-task"})
 
@@ -303,7 +304,7 @@ async def test_the_served_card_advertises_only_what_the_server_answers(injected)
     """push 설정과 확장 카드는 전부 거절한다 — 카드가 광고하면 광고와 동작이 어긋난다."""
     import httpx
 
-    app = build_a2a_app(manifest("researcher"), invoke)
+    app = build_a2a_app(manifest(RESEARCHER), invoke)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
@@ -346,7 +347,7 @@ def _saves(app) -> list[str]:
 async def test_an_uncredentialed_send_creates_no_task_in_either_mode(mode, method, request):
     """자격 없는 요청마다 태스크를 만들면 그 수와 본문 크기만큼 컨테이너 메모리를 쓴다."""
     request.getfixturevalue(mode)
-    app = build_a2a_app(manifest("researcher"), invoke)
+    app = build_a2a_app(manifest(RESEARCHER), invoke)
     saved = _saves(app)
 
     for _ in range(3):
@@ -367,10 +368,10 @@ async def test_valid_sends_leave_nothing_in_the_assembled_store(method, injected
     async def answer(task):
         return TaskResult.completed(task, output={"plan": "ok"})
 
-    app = build_a2a_app(manifest("planner"), answer)
+    app = build_a2a_app(manifest(PLANNER), answer)
     saved = _saves(app)
-    token = issue_token(b"runtime-signing-secret", Edge(caller="researcher", callee="planner"))
-    headers = {CALLER_HEADER: "researcher", TOKEN_HEADER: token}
+    token = issue_token(b"runtime-signing-secret", Edge(caller=RESEARCHER, callee=PLANNER))
+    headers = {CALLER_HEADER: RESEARCHER, TOKEN_HEADER: token}
 
     for _ in range(3):
         sent = await _post(app, method, _new_task(), headers)
@@ -447,7 +448,7 @@ async def test_the_assembled_server_does_not_redirect_or_serve_docs(path, inject
     """슬래시 리다이렉트 (307) 는 자격 없는 호출자에게 정식 경로를 알려 준다 (#495)."""
     import httpx
 
-    app = build_a2a_app(manifest("researcher"), invoke)
+    app = build_a2a_app(manifest(RESEARCHER), invoke)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
     ) as http:
@@ -459,9 +460,9 @@ def test_peer_calls_lend_the_running_tasks_slot(registry_mode, monkeypatch):
     from aaestro.agentd.a2a_server import PEERS_ENV, build_peer_client
     from aaestro.agentd.slots import lend_slot
 
-    monkeypatch.setenv(PEERS_ENV, "planner=aaestro-planner-0:9101")
+    monkeypatch.setenv(PEERS_ENV, f"{PLANNER}=aaestro-planner-0:9101")
 
-    assert build_peer_client(manifest("researcher")).while_waiting is lend_slot
+    assert build_peer_client(manifest(RESEARCHER)).while_waiting is lend_slot
 
 
 async def test_build_peer_client_retries_a_pre_send_failure(registry_mode, monkeypatch):
@@ -485,13 +486,13 @@ async def test_build_peer_client_retries_a_pre_send_failure(registry_mode, monke
     async def no_sleep(delay: float) -> None:
         return
 
-    monkeypatch.setenv(PEERS_ENV, "planner=aaestro-planner-0:9101")
-    client = build_peer_client(manifest("researcher"))
+    monkeypatch.setenv(PEERS_ENV, f"{PLANNER}=aaestro-planner-0:9101")
+    client = build_peer_client(manifest(RESEARCHER))
     transport = Refused()
     client.transport, client.tickets, client.retry_sleep = transport, Tickets(), no_sleep
 
     with pytest.raises(AaestroError) as excinfo:
-        await client.call("planner", make_task())
+        await client.call(PLANNER, make_task())
 
     assert excinfo.value.code == ErrorCode.A2A_002
     assert transport.sent == NETWORK_RETRY.max_attempts
@@ -529,9 +530,9 @@ async def test_the_assembled_server_counts_every_refusal_by_reason(injected):
     from tests.fixtures.builders import make_task
 
     metrics = Metrics()
-    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
-    token = issue_token(b"runtime-signing-secret", Edge(caller="researcher", callee="planner"))
-    valid = {CALLER_HEADER: "researcher", TOKEN_HEADER: token}
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
+    token = issue_token(b"runtime-signing-secret", Edge(caller=RESEARCHER, callee=PLANNER))
+    valid = {CALLER_HEADER: RESEARCHER, TOKEN_HEADER: token}
     deep = make_task().model_copy(update={"trace": TraceContext(trace_id="t", depth=99)})
 
     await _post(app, "SendMessage", _new_task())
@@ -542,7 +543,7 @@ async def test_the_assembled_server_counts_every_refusal_by_reason(injected):
 
     def counted(reason: str) -> float | None:
         return metrics.registry.get_sample_value(
-            "aaestro_a2a_refusals_total", {"callee": "planner", "reason": reason}
+            "aaestro_a2a_refusals_total", {"callee": PLANNER, "reason": reason}
         )
 
     assert {
@@ -612,7 +613,7 @@ async def test_sdk_refusal_counted_without_error_logs(
     from aaestro.observability.metrics import Metrics
 
     metrics = Metrics()
-    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
 
     with caplog.at_level(logging.DEBUG):
         answer = await _raw(app, body, headers)
@@ -620,7 +621,7 @@ async def test_sdk_refusal_counted_without_error_logs(
     assert answer.json()["error"]["code"] == code
     assert (
         metrics.registry.get_sample_value(
-            "aaestro_a2a_refusals_total", {"callee": "planner", "reason": reason}
+            "aaestro_a2a_refusals_total", {"callee": PLANNER, "reason": reason}
         )
         == 1.0
     )
@@ -633,7 +634,7 @@ async def test_sdk_internal_error_logs_still_reach_error(injected, caplog):
     """걸러 내는 것은 클라이언트 오류뿐이다 — SDK 의 진짜 내부 오류 ERROR 는 남는다."""
     import logging
 
-    build_a2a_app(manifest("planner"), invoke)
+    build_a2a_app(manifest(PLANNER), invoke)
     sdk = logging.getLogger("a2a.server.routes.jsonrpc_dispatcher")
 
     with caplog.at_level(logging.DEBUG):
@@ -652,7 +653,7 @@ async def test_sdk_refusal_counter_client_disconnect_answers_and_counts_nothing(
     from aaestro.protocols.a2a.server import SdkRefusalCounter
 
     metrics = Metrics()
-    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
     incoming = iter(
         [
             {"type": "http.request", "body": b'{"jsonrpc"', "more_body": True},
@@ -682,7 +683,7 @@ async def test_guard_refusal_is_not_counted_twice(injected):
     from aaestro.observability.metrics import Metrics
 
     metrics = Metrics()
-    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
 
     await _post(app, "GetTask", {"id": "any-task"})
 
@@ -713,7 +714,7 @@ async def test_a_refused_send_carries_no_claimed_caller_and_logs_no_error(
     from structlog.testing import capture_logs
 
     request.getfixturevalue(mode)
-    app = build_a2a_app(manifest("planner"), invoke)
+    app = build_a2a_app(manifest(PLANNER), invoke)
 
     with caplog.at_level(logging.DEBUG), capture_logs() as logs:
         answer = await _post(app, method, _new_task(), {"x-aaestro-a2a-caller": FORGED})
@@ -739,15 +740,15 @@ async def test_a_refused_send_still_tells_the_caller_why(registry_mode):
         async def verify_ticket(self, ticket):
             return Verdict(None, False, "unreachable", DecisionSource.UNREACHABLE, False)
 
-    app = build_a2a_app(manifest("planner"), invoke)
-    caller = SdkPeerTransport(agent="researcher", addresses={"planner": ("http://planner.test",)})
+    app = build_a2a_app(manifest(PLANNER), invoke)
+    caller = SdkPeerTransport(agent=RESEARCHER, addresses={PLANNER: ("http://planner.test",)})
 
     denied = await _ask(app, "SendStreamingMessage", _new_task())
     app.state.guard.verifier = Unreachable()
     undecided = await _ask(app, "SendStreamingMessage", _new_task(), {TICKET_HEADER: "t"})
 
     codes = [
-        caller._refusal("planner", A2AError(message=answer["error"]["message"])).code
+        caller._refusal(PLANNER, A2AError(message=answer["error"]["message"])).code
         for answer in (denied, undecided)
     ]
     assert codes == [ErrorCode.A2A_004, ErrorCode.ACC_002]
@@ -755,7 +756,7 @@ async def test_a_refused_send_still_tells_the_caller_why(registry_mode):
 
 def _refusals(metrics, reason: str) -> float | None:
     return metrics.registry.get_sample_value(
-        "aaestro_a2a_refusals_total", {"callee": "planner", "reason": reason}
+        "aaestro_a2a_refusals_total", {"callee": PLANNER, "reason": reason}
     )
 
 
@@ -765,7 +766,7 @@ async def test_an_oversized_body_is_refused_as_malformed(injected):
     from aaestro.protocols.a2a.server import MAX_BODY_BYTES
 
     metrics = Metrics()
-    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
 
     answer = await _raw(app, b" " * (MAX_BODY_BYTES + 1))
 
@@ -777,7 +778,7 @@ async def test_an_oversized_body_is_refused_as_malformed(injected):
 def _counter(metrics, downstream):
     from aaestro.protocols.a2a.server import SdkRefusalCounter
 
-    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
     return SdkRefusalCounter(downstream, guard=app.state.guard)
 
 
@@ -880,7 +881,7 @@ def test_both_cards_advertise_what_the_a2a_server_answers(push, streaming):
     from aaestro.agentd.a2a_server import _protobuf_card
     from aaestro.protocols.a2a.card import build_card
 
-    declared = manifest("researcher")
+    declared = manifest(RESEARCHER)
     capabilities = declared.spec.a2a.capabilities.model_copy(
         update={"push_notifications": push, "streaming": streaming}
     )
@@ -903,7 +904,7 @@ class _Admits:
     async def verify_ticket(self, ticket):
         from aaestro.access.client import DecisionSource, Verdict
 
-        return Verdict("researcher", True, "declaration", DecisionSource.FRESH)
+        return Verdict(RESEARCHER, True, "declaration", DecisionSource.FRESH)
 
 
 def _admitted_headers(mode: str, app) -> dict:
@@ -914,8 +915,8 @@ def _admitted_headers(mode: str, app) -> dict:
     if mode == "registry_mode":
         app.state.guard.verifier = _Admits()
         return {TICKET_HEADER: "ticket"}
-    token = issue_token(b"runtime-signing-secret", Edge(caller="researcher", callee="planner"))
-    return {CALLER_HEADER: "researcher", TOKEN_HEADER: token}
+    token = issue_token(b"runtime-signing-secret", Edge(caller=RESEARCHER, callee=PLANNER))
+    return {CALLER_HEADER: RESEARCHER, TOKEN_HEADER: token}
 
 
 def _deep_body() -> dict:
@@ -984,7 +985,7 @@ async def test_a_refusal_after_admission_is_typed_quiet_and_counted_once(
     request.getfixturevalue(mode)
     body, marker, reason, restored = ADMITTED_REFUSALS[kind]
     metrics = Metrics()
-    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
     headers = _admitted_headers(mode, app)
     saved = _saves(app)
 
@@ -1006,8 +1007,8 @@ async def test_a_refusal_after_admission_is_typed_quiet_and_counted_once(
         if sample.name.endswith("_total") and sample.value  # 0 시계열은 센 것이 아니다
     }
     assert counted == {reason: 1.0}, "한 번만, 그 사유로 센다"
-    caller = SdkPeerTransport(agent="researcher", addresses={"planner": ("http://planner.test",)})
-    error = caller._refusal("planner", A2AError(message=answer["error"]["message"]))
+    caller = SdkPeerTransport(agent=RESEARCHER, addresses={PLANNER: ("http://planner.test",)})
+    error = caller._refusal(PLANNER, A2AError(message=answer["error"]["message"]))
     assert error.code == restored
     assert marker in error.message + str(error.details)
 
@@ -1025,11 +1026,11 @@ async def test_a_misconfigured_callee_logs_error_once_per_state_change(registry_
 
         async def verify_ticket(self, ticket):
             if self.allowed is not None:
-                return Verdict("researcher", True, "declaration", self.allowed)
+                return Verdict(RESEARCHER, True, "declaration", self.allowed)
             return Verdict(None, False, "rejected", DecisionSource.UNREACHABLE, rejected=True)
 
     metrics = Metrics()
-    app = build_a2a_app(manifest("planner"), invoke, metrics=metrics)
+    app = build_a2a_app(manifest(PLANNER), invoke, metrics=metrics)
     registry = Flipping()
     app.state.guard.verifier = registry
 
@@ -1073,10 +1074,10 @@ def _guard(mode: str, verdict=None):
             return verdict
 
     allowlist = Allowlist(
-        edges=frozenset({Edge(caller="researcher", callee="planner")}), secret=b"secret"
+        edges=frozenset({Edge(caller=RESEARCHER, callee=PLANNER)}), secret=b"secret"
     )
     return InboundGuard(
-        server=A2AServer(agent="planner", allowlist=allowlist),
+        server=A2AServer(agent=PLANNER, allowlist=allowlist),
         verifier=Registry() if mode == "registry" else None,
     )
 
@@ -1088,7 +1089,7 @@ def _verdicts():
         "denied": Verdict(None, False, "declaration", DecisionSource.FRESH),
         "undecidable": Verdict(None, False, "unreachable", DecisionSource.UNREACHABLE),
         "misconfigured": Verdict(None, False, "rejected", DecisionSource.UNREACHABLE, True),
-        "mismatch": Verdict("researcher", True, "declaration", DecisionSource.FRESH),
+        "mismatch": Verdict(RESEARCHER, True, "declaration", DecisionSource.FRESH),
     }
 
 
@@ -1133,10 +1134,10 @@ def test_a_token_mismatch_from_a_declared_name_carries_no_claimed_caller():
     guard = _guard("token")
 
     with pytest.raises(AaestroError) as raised:
-        guard.check_task({CALLER_HEADER: "researcher", TOKEN_HEADER: "forged"}, None)  # type: ignore[arg-type]
+        guard.check_task({CALLER_HEADER: RESEARCHER, TOKEN_HEADER: "forged"}, None)  # type: ignore[arg-type]
 
     error = raised.value
-    assert "researcher" not in f"{error} {error.message} {error.details} {error.agent}"
+    assert RESEARCHER not in f"{error} {error.message} {error.details} {error.agent}"
 
 
 async def test_a_caller_mismatch_names_the_ticket_owner_not_the_claim(caplog):
@@ -1152,8 +1153,8 @@ async def test_a_caller_mismatch_names_the_ticket_owner_not_the_claim(caplog):
     with capture_logs() as logs, pytest.raises(AaestroError) as raised:
         await guard.admit({CALLER_HEADER: FORGED, TICKET_HEADER: "ticket"})
 
-    assert raised.value.details["ticket_agent"] == "researcher"
-    [entry] = [e for e in logs if e.get("ticket_agent") == "researcher"]
+    assert raised.value.details["ticket_agent"] == RESEARCHER
+    [entry] = [e for e in logs if e.get("ticket_agent") == RESEARCHER]
     assert FORGED not in str(entry)
 
 
@@ -1194,7 +1195,7 @@ async def test_an_uncaught_exception_outside_the_sdk_becomes_internal_001(inject
 
     JSON-RPC 요청 안의 예외는 SDK 가 먼저 -32603 으로 답한다 (그 계약은 그대로다).
     """
-    app = build_a2a_app(manifest("planner"), invoke)
+    app = build_a2a_app(manifest(PLANNER), invoke)
 
     response, errors = await _call_raising_route(
         app, RuntimeError("secret-value"), "/boom/caller-value", "/boom/{item}"
@@ -1203,12 +1204,12 @@ async def test_an_uncaught_exception_outside_the_sdk_becomes_internal_001(inject
     assert response.status_code == 500
     body = response.json()
     assert body["code"] == ErrorCode.INTERNAL_001
-    assert body["agent"] == "planner"
+    assert body["agent"] == PLANNER
     assert body["details"] == {"cause": "RuntimeError"}
     assert "secret-value" not in response.text
     assert len(errors) == 1
     assert errors[0]["path"] == "/boom/{item}"
-    assert errors[0]["agent"] == "planner"
+    assert errors[0]["agent"] == PLANNER
     assert "exc_info" not in errors[0]
     assert "secret-value" not in str(errors[0])
     assert "secret-value" not in caplog.text
@@ -1223,7 +1224,7 @@ async def test_a_caller_hang_up_outside_the_sdk_is_not_an_error(injected):
     async def boom() -> None:
         raise ClientDisconnect
 
-    app = build_a2a_app(manifest("planner"), invoke)
+    app = build_a2a_app(manifest(PLANNER), invoke)
     app.add_api_route("/boom", boom)
     scope = {
         "type": "http",
@@ -1279,7 +1280,7 @@ def _failing_lifespan(failing: str, closed: list[str], started: Any) -> Any:
             if failing == "delivery":
                 raise RuntimeError("close failed")
 
-    return _following(Verifier(), Delivery(), agent="planner")
+    return _following(Verifier(), Delivery(), agent=PLANNER)
 
 
 @pytest.mark.parametrize("failing", ["watcher", "verifier", "delivery"])
@@ -1306,7 +1307,7 @@ async def test_lifespan_cleanup_error_does_not_hide_the_body_error(failing, monk
     assert warning["log_level"] == "warning"
     assert warning["step"] == failing
     assert warning["exception_type"] == "RuntimeError"
-    assert warning["agent"] == "planner"
+    assert warning["agent"] == PLANNER
 
 
 async def test_lifespan_cleanup_error_after_a_clean_body_ends_quietly(monkeypatch):
@@ -1370,7 +1371,7 @@ async def test_lifespan_keeps_an_outer_cancel_when_a_cut_step_fails(cut):
             await cut_short("delivery")
 
     async def serve() -> None:
-        async with _following(Verifier(), Delivery(), agent="planner")(None):
+        async with _following(Verifier(), Delivery(), agent=PLANNER)(None):
             await started.wait()
 
     serving = asyncio.create_task(serve())
@@ -1411,10 +1412,10 @@ async def _served_cards(declared: AgentManifest) -> tuple[str, dict[str, Any]]:
 
 
 async def test_both_cards_carry_the_display_name(injected):
-    control, peer = await _served_cards(_named("researcher", "Research Lead"))
+    control, peer = await _served_cards(_named(RESEARCHER, "Research Lead"))
 
     body = json.loads(control)
-    assert (body["name"], body["display_name"]) == ("researcher", "Research Lead")
+    assert (body["name"], body["display_name"]) == (RESEARCHER, "Research Lead")
     assert peer["name"] == "Research Lead"
 
 
@@ -1422,16 +1423,16 @@ async def test_cards_without_a_display_name_are_unchanged(injected):
     """표시 이름이 없으면 Control 카드에 키가 아예 없고 A2A 카드 name 은 키다."""
     from aaestro.protocols.a2a.card import build_card
 
-    declared = _named("researcher", None)
+    declared = _named(RESEARCHER, None)
     control, peer = await _served_cards(declared)
 
     assert "display_name" not in control
     assert json.loads(control) == {
-        "name": "researcher",
+        "name": RESEARCHER,
         "version": declared.metadata.version,
         "description": declared.metadata.description or "",
         "capabilities": {"streaming": True, "push_notifications": False},
         "skills": [],
     }
     assert "display_name" not in build_card(declared).model_dump_json()
-    assert peer["name"] == "researcher"
+    assert peer["name"] == RESEARCHER

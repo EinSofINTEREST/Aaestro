@@ -8,4 +8,4 @@ FROM aaestro/agent-base:${BASE_TAG}
 # 이 이미지는 echo 대역을 쓴다 — base 는 manifest 의 실행기를 그대로 따른다
 ENV AAESTRO_EXECUTOR=echo
 
-COPY --chown=1000:1000 agents/echo/manifest.yaml /app/manifest.yaml
+COPY --chown=1000:1000 agents/01mahhb0e4j6r9zyyk12jnj3wx/manifest.yaml /app/manifest.yaml

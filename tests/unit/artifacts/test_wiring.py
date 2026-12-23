@@ -14,6 +14,7 @@ from aaestro.agentd.executor import Executor, ExecutorServices
 from aaestro.artifacts import FilesystemArtifactStore
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
+from tests.fixtures.keys import ECHO
 
 TOOL = "search"
 
@@ -147,7 +148,7 @@ def echo_manifest():
 
     from aaestro.core.manifest import AgentManifest
 
-    declared = Path("agents/echo/manifest.yaml").read_text(encoding="utf-8")
+    declared = Path(f"agents/{ECHO}/manifest.yaml").read_text(encoding="utf-8")
     return AgentManifest.model_validate(yaml.safe_load(declared))
 
 

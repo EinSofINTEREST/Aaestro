@@ -19,13 +19,14 @@ from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.topology import GraphTopology
 from aaestro.orchestrator.builder import build_graph
+from tests.fixtures.keys import DRAFT_REVIEW
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def topology() -> GraphTopology:
     return GraphTopology.model_validate(
-        yaml.safe_load((REPO_ROOT / "graphs" / "draft-review.yaml").read_text("utf-8"))
+        yaml.safe_load((REPO_ROOT / "graphs" / f"{DRAFT_REVIEW}.yaml").read_text("utf-8"))
     )
 
 

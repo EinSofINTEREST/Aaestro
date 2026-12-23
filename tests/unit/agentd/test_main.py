@@ -28,9 +28,10 @@ from aaestro.core.manifest import AgentManifest
 from aaestro.observability.metrics import Metrics
 from aaestro.protocols.telemetry import A2aRefusal
 from tests.fixtures.builders import make_task
+from tests.fixtures.keys import ECHO, RESEARCHER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-ECHO_MANIFEST = REPO_ROOT / "agents" / "echo" / "manifest.yaml"
+ECHO_MANIFEST = REPO_ROOT / "agents" / ECHO / "manifest.yaml"
 
 
 def write(tmp_path: Path, body: str) -> Path:
@@ -52,7 +53,7 @@ def test_shipped_echo_manifest_is_valid():
     """이미지에 실려 나가는 manifest 가 스키마를 통과해야 한다."""
     manifest = load_manifest(ECHO_MANIFEST)
 
-    assert manifest.name == "echo"
+    assert manifest.name == ECHO
     assert manifest.spec.runtime.image == "aaestro/agent-echo:0.1.0"
 
 
@@ -96,7 +97,7 @@ def test_card_is_derived_from_the_manifest():
 
     body = make_client(manifest).get("/v1/card").json()
 
-    assert body["name"] == "echo"
+    assert body["name"] == ECHO
     assert body["version"] == "0.1.0"
 
 
@@ -308,7 +309,7 @@ async def researcher_with_memory(monkeypatch):
 
     monkeypatch.delenv(EXECUTOR_ENV, raising=False)
     monkeypatch.setenv("AAESTRO_ROOT", str(REPO_ROOT))
-    doc = yaml.safe_load((REPO_ROOT / "agents" / "researcher" / "manifest.yaml").read_text("utf-8"))
+    doc = yaml.safe_load((REPO_ROOT / "agents" / RESEARCHER / "manifest.yaml").read_text("utf-8"))
     doc["spec"]["memory"] = {
         "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm"}]
     }
@@ -588,7 +589,7 @@ async def test_serve_counts_a2a_refusals_in_the_given_metrics(uvicorn_spy, monke
     monkeypatch.setenv("AAESTRO_A2A_SECRET", "runtime-signing-secret")
     monkeypatch.setenv("AAESTRO_A2A_PORT", "9100")
     monkeypatch.setenv("AAESTRO_A2A_EDGES", "planner>researcher")
-    declared = (REPO_ROOT / "agents" / "researcher" / "manifest.yaml").read_text(encoding="utf-8")
+    declared = (REPO_ROOT / "agents" / RESEARCHER / "manifest.yaml").read_text(encoding="utf-8")
     researcher = AgentManifest.model_validate(yaml.safe_load(declared))
     metrics = Metrics()
 
@@ -598,7 +599,7 @@ async def test_serve_counts_a2a_refusals_in_the_given_metrics(uvicorn_spy, monke
     peer.state.guard.refused(A2aRefusal.UNSUPPORTED)
     assert (
         metrics.registry.get_sample_value(
-            "aaestro_a2a_refusals_total", {"callee": "researcher", "reason": "unsupported"}
+            "aaestro_a2a_refusals_total", {"callee": RESEARCHER, "reason": "unsupported"}
         )
         == 1.0
     )

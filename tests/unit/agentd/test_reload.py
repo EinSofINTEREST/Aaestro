@@ -29,6 +29,7 @@ from aaestro.modules.boundary import BOUNDARY_NOTICE, FRAMEWORK_INSTRUCTIONS
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, calls, text
+from tests.fixtures.keys import PLANNER, RESEARCHER, WRITER
 from tests.fixtures.waiting import until
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -109,7 +110,7 @@ def declared(name: str) -> AgentManifest:
 
 
 def planner() -> AgentManifest:
-    return declared("planner")
+    return declared(PLANNER)
 
 
 DIRECT = {"node_id": None, "input": {"query": "q"}}
@@ -151,7 +152,7 @@ async def test_reload_picks_up_a_changed_declaration(root):
     card = await reload()
 
     assert FRESH_BODY.search(await executor.binding.render(make_task(**FRESH)))
-    assert card["name"] == "planner"
+    assert card["name"] == PLANNER
 
 
 async def test_a_failed_reload_keeps_the_previous_binding(root):
@@ -337,7 +338,7 @@ async def test_a_promptset_without_a_system_template_refuses_to_start(root):
 
     assert exc_info.value.code == "MOD_002"
     assert exc_info.value.message == "promptset must declare a system template"
-    assert exc_info.value.agent == "planner"
+    assert exc_info.value.agent == PLANNER
     assert exc_info.value.details["promptset"] == "promptsets/planner@0.3.0"
 
 
@@ -360,7 +361,7 @@ async def test_a_system_template_that_renders_empty_refuses_to_start(root, body)
 
     assert exc_info.value.code == "MOD_003"
     assert exc_info.value.message == "system template rendered empty"
-    assert exc_info.value.agent == "planner"
+    assert exc_info.value.agent == PLANNER
     assert exc_info.value.details["promptset"] == "promptsets/planner@0.3.0"
 
 
@@ -487,7 +488,7 @@ async def test_the_framework_instructions_do_not_rescue_an_empty_promptset_syste
 async def test_the_framework_instructions_are_the_same_for_every_agent_and_task(root, fake_models):
     """동적 값이 끼면 프롬프트 캐시 prefix 가 렌더마다 깨지고 감사 · 테스트가 흔들린다."""
     planner_executor = await agentd.build_executor(planner())
-    writer_executor = await agentd.build_executor(declared("writer"))
+    writer_executor = await agentd.build_executor(declared(WRITER))
 
     await planner_executor.execute(make_task(task_id="p-1", node_id=None, input={"query": "a"}))
     await planner_executor.execute(make_task(task_id="p-2", node_id=None, input={"query": "zz"}))
@@ -534,7 +535,7 @@ async def test_the_rendered_prompt_leads_the_user_turn_and_recall_follows(
 
 async def test_reload_rereads_the_decisionset(root):
     """decisionset 은 모듈이다 — 리로드가 질문 · 구간을 다시 읽는다 (02 Hot Reload, #596)."""
-    doc = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text("utf-8"))
+    doc = yaml.safe_load((REPO_ROOT / "agents" / PLANNER / "manifest.yaml").read_text("utf-8"))
     doc["spec"].pop("memory", None)
     doc["spec"]["a2a"] = {"enabled": False}
     doc["spec"]["decision"] = {
@@ -562,7 +563,7 @@ async def test_reload_rereads_the_decisionset(root):
 
 async def test_reload_rereads_use_bands(root):
     """쓰임별 구간 (#989) 도 모듈 선언이다 — 리로드 뒤 바뀐 ``use_bands`` 가 그 쓰임에만 실린다."""
-    doc = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text("utf-8"))
+    doc = yaml.safe_load((REPO_ROOT / "agents" / PLANNER / "manifest.yaml").read_text("utf-8"))
     doc["spec"].pop("memory", None)
     doc["spec"]["a2a"] = {"enabled": False}
     doc["spec"]["decision"] = {
@@ -640,11 +641,13 @@ async def test_the_model_sees_peer_display_names_in_the_ask_peer_tool(
     from aaestro.agentd.a2a_server import EDGES_ENV, PEER_NAMES_ENV, PEERS_ENV, SECRET_ENV
     from aaestro.protocols.a2a.tool import ASK_PEER_TOOL
 
-    monkeypatch.setenv(EDGES_ENV, "planner>researcher,planner>writer")
-    monkeypatch.setenv(PEERS_ENV, "researcher=agent-researcher:19101,writer=agent-writer:19102")
+    monkeypatch.setenv(EDGES_ENV, f"{PLANNER}>{RESEARCHER},{PLANNER}>{WRITER}")
+    monkeypatch.setenv(
+        PEERS_ENV, f"{RESEARCHER}=agent-researcher:19101,{WRITER}=agent-writer:19102"
+    )
     monkeypatch.setenv(SECRET_ENV, "unit-secret")
-    monkeypatch.setenv(PEER_NAMES_ENV, '{"researcher": "Research Lead"}')
-    doc = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text("utf-8"))
+    monkeypatch.setenv(PEER_NAMES_ENV, f'{{"{RESEARCHER}": "Research Lead"}}')
+    doc = yaml.safe_load((REPO_ROOT / "agents" / PLANNER / "manifest.yaml").read_text("utf-8"))
     doc["spec"].pop("memory", None)
     doc["spec"]["a2a"] = {"enabled": True}
     executor = await agentd.build_executor(AgentManifest.model_validate(doc))
@@ -653,4 +656,6 @@ async def test_the_model_sees_peer_display_names_in_the_ask_peer_tool(
 
     [model] = fake_models
     [ask_peer] = [t for t in model.requests[0][2] if t.name == ASK_PEER_TOOL]
-    assert ask_peer.description.endswith("Reachable peers: Research Lead (researcher), writer.")
+    assert ask_peer.description.endswith(
+        f"Reachable peers: Research Lead ({RESEARCHER}), {WRITER}."
+    )

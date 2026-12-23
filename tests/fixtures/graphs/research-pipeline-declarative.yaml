@@ -1,4 +1,4 @@
-# graphs/research-pipeline.yaml 을 src/ 없이 다시 쓴 것 (#316) — state 는 인라인 필드,
+# graphs/01mahhb0eqs7775ke3eyh7cr37.yaml 을 src/ 없이 다시 쓴 것 (#316) — state 는 인라인 필드,
 # 조건은 선언식이다. 레포 그래프와 같은 라우팅을 내는지 test_declarative_graphs 가 본다.
 apiVersion: aaestro/v1
 kind: Graph
@@ -21,17 +21,17 @@ spec:
 
   nodes:
     - id: planner
-      agent: agents/planner@0.4.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0
       input_map: {query: state.query}
       output_map: {plan: output.plan, needs_research: output.needs_research}
 
     - id: researcher
-      agent: agents/researcher@0.4.0
+      agent: agents/01mahhb0eaer0t736vv14ktctf@0.4.0
       input_map: {plan: state.plan}
       output_map: {findings: output.findings}
 
     - id: writer
-      agent: agents/writer@0.4.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
       input_map: {findings: state.findings}
       output_map: {report: output.report}
 

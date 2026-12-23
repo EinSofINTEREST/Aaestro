@@ -19,6 +19,7 @@ from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, field_problems
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.keys import RESEARCH_PIPELINE
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 PASSED = "graph and agent checks passed"
@@ -123,7 +124,7 @@ def test_a_module_ref_of_another_type_is_rejected_without_echoing_it(field, wron
 
 def test_a_failed_graph_check_logs_the_failure_exactly_once(tmp_path, monkeypatch):
     root = repo_copy(tmp_path)
-    path = root / "graphs" / "research-pipeline.yaml"
+    path = root / "graphs" / f"{RESEARCH_PIPELINE}.yaml"
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     doc["spec"]["nodes"][0]["agent"] = "agents/nobody@0.1.0"
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")

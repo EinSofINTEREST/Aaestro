@@ -13,9 +13,10 @@ import yaml
 from aaestro.cli.main import read_materials
 from aaestro.materials import DOCKERFILE, check_files
 from aaestro.runtime.images import check_dockerfile, image_tag
+from tests.fixtures.keys import CLAUDE_CODE
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-SEED = REPO_ROOT / "examples" / "materials" / "claude-code"
+SEED = REPO_ROOT / "examples" / "materials" / CLAUDE_CODE
 
 
 def test_the_seed_passes_the_material_rules():
@@ -33,7 +34,7 @@ def test_the_seed_dockerfile_follows_the_layout():
 def test_the_manifest_names_the_tag_the_build_produces():
     """다르면 배포 게이트가 VAL_002 로 거절한다 — 시드를 올려 구워도 배포되지 않는다."""
     manifest = yaml.safe_load(
-        (REPO_ROOT / "agents" / "claude-code" / "manifest.yaml").read_text(encoding="utf-8")
+        (REPO_ROOT / "agents" / CLAUDE_CODE / "manifest.yaml").read_text(encoding="utf-8")
     )
 
     assert manifest["spec"]["runtime"]["image"] == image_tag(
@@ -43,5 +44,5 @@ def test_the_manifest_names_the_tag_the_build_produces():
 
 def test_no_build_inputs_remain_in_the_declarations():
     """선언 트리와 인프라 이미지 디렉토리에 에이전트 재료가 다시 생기면 두 출처가 된다."""
-    assert not (REPO_ROOT / "agents" / "claude-code" / "src").exists()
+    assert not (REPO_ROOT / "agents" / CLAUDE_CODE / "src").exists()
     assert not (REPO_ROOT / "deployments" / "docker" / "agent-claude-code.Dockerfile").exists()

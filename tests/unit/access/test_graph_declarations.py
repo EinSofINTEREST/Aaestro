@@ -16,6 +16,7 @@ from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from tests.fixtures.access import access_workspace
+from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE, RESEARCHER
 from tests.fixtures.waiting import until
 from tests.unit.access.test_tickets import REPO_ROOT
 
@@ -33,8 +34,8 @@ class Clock:
 async def test_dropping_a_connection_from_the_graph_denies_the_next_a2a_decision(tmp_path: Path):
     """그래프 파일만 다시 쓴다 — 레지스트리 버전이 오르고 알림을 따르는 캐시가 거부로 바뀐다."""
     workspace = access_workspace(tmp_path)
-    graph = workspace / "graphs" / "research-pipeline.yaml"
-    original = (REPO_ROOT / "graphs" / "research-pipeline.yaml").read_text(encoding="utf-8")
+    graph = workspace / "graphs" / f"{RESEARCH_PIPELINE}.yaml"
+    original = (REPO_ROOT / "graphs" / f"{RESEARCH_PIPELINE}.yaml").read_text(encoding="utf-8")
     assert CONNECTION in original
     graph.write_text(original, encoding="utf-8")
 
@@ -48,7 +49,7 @@ async def test_dropping_a_connection_from_the_graph_denies_the_next_a2a_decision
         baselines={ResourceKind.A2A: A2ABaseline(catalog, store)},
         declarations_poll_s=0,
     )
-    credential = registry.issue_identity("researcher", "dep-1", graph="research-pipeline")
+    credential = registry.issue_identity(RESEARCHER, "dep-1", graph=RESEARCH_PIPELINE)
 
     async def handle(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/access/changes":
@@ -57,7 +58,7 @@ async def test_dropping_a_connection_from_the_graph_denies_the_next_a2a_decision
             return httpx.Response(200, json={"version": version})
         body = json.loads(request.content)
         decision = registry.decide(
-            "researcher",
+            RESEARCHER,
             ResourceKind.A2A,
             body["target"],
             identity=registry.identity_of(body["credential"]),
@@ -87,9 +88,9 @@ async def test_dropping_a_connection_from_the_graph_denies_the_next_a2a_decision
     watcher = asyncio.create_task(client.watch())
     try:
         await until(lambda: client._feed_alive)  # noqa: SLF001
-        assert (await client.decide(credential, ResourceKind.A2A, "planner")).allowed
+        assert (await client.decide(credential, ResourceKind.A2A, PLANNER)).allowed
         clock.now += 60  # 알림이 살아 있으면 시간은 캐시를 바꾸지 못한다
-        cached = await client.decide(credential, ResourceKind.A2A, "planner")
+        cached = await client.decide(credential, ResourceKind.A2A, PLANNER)
         assert cached.source is DecisionSource.CACHE and cached.allowed
 
         before = registry.version()
@@ -99,7 +100,7 @@ async def test_dropping_a_connection_from_the_graph_denies_the_next_a2a_decision
         assert registry.version() > before
         await until(lambda: client._version == registry.version())  # noqa: SLF001
 
-        revoked = await client.decide(credential, ResourceKind.A2A, "planner")
+        revoked = await client.decide(credential, ResourceKind.A2A, PLANNER)
         assert (revoked.allowed, revoked.source) == (False, DecisionSource.FRESH)
     finally:
         watcher.cancel()

@@ -24,6 +24,7 @@ from aaestro.materials import InMemoryMaterialStore
 from aaestro.modules.registry import inside
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
+from tests.fixtures.keys import KEY_1, PLANNER, RESEARCH_PIPELINE
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DECOY = "decoy: outside every declaration root\n"
@@ -78,8 +79,8 @@ def test_a_lookup_with_a_bad_name_is_refused_before_touching_disk(catalog, kind,
 
 
 def test_a_valid_name_still_resolves(catalog):
-    assert catalog.agent("planner").name == "planner"
-    assert catalog.graph("research-pipeline").metadata.name == "research-pipeline"
+    assert catalog.agent(PLANNER).name == PLANNER
+    assert catalog.graph(RESEARCH_PIPELINE).metadata.name == RESEARCH_PIPELINE
 
 
 def test_a_symlink_that_leaves_the_root_is_refused(catalog, workspace, tmp_path):
@@ -87,7 +88,7 @@ def test_a_symlink_that_leaves_the_root_is_refused(catalog, workspace, tmp_path)
     outside = tmp_path / "elsewhere" / "escape"
     outside.mkdir(parents=True)
     # 이름까지 맞춘 온전한 매니페스트 — 포함 확인이 없으면 그대로 읽힌다
-    document = yaml.safe_load((workspace / "agents" / "planner" / "manifest.yaml").read_text())
+    document = yaml.safe_load((workspace / "agents" / PLANNER / "manifest.yaml").read_text())
     document["metadata"]["name"] = "escape"
     (outside / "manifest.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")
     (workspace / "agents" / "escape").symlink_to(outside, target_is_directory=True)
@@ -183,7 +184,7 @@ async def test_a_dot_segment_request_is_a_400_and_leaves_the_decoy(
 def _outside_manifest(workspace: Path, tmp_path: Path, name: str) -> Path:
     outside = tmp_path / "elsewhere" / name
     outside.mkdir(parents=True)
-    document = yaml.safe_load((workspace / "agents" / "planner" / "manifest.yaml").read_text())
+    document = yaml.safe_load((workspace / "agents" / PLANNER / "manifest.yaml").read_text())
     document["metadata"]["name"] = name
     (outside / "manifest.yaml").write_text(yaml.safe_dump(document), encoding="utf-8")
     return outside
@@ -199,7 +200,7 @@ def test_a_listing_does_not_read_through_a_link_that_leaves_the_root(catalog, wo
 
     assert "escape" not in listing.items
     assert [p.code for p in listing.problems if "escape" in p.path] == [ErrorCode.VAL_002]
-    assert "planner" in listing.items, "정상 선언은 그대로 보인다"
+    assert PLANNER in listing.items, "정상 선언은 그대로 보인다"
 
 
 def test_a_symlink_loop_is_a_400_not_a_crash(catalog, workspace):
@@ -214,10 +215,10 @@ def test_a_symlink_loop_is_a_400_not_a_crash(catalog, workspace):
 
 def test_the_checked_path_is_the_canonical_one(catalog, workspace, tmp_path):
     """검사한 경로와 쓰는 경로가 같아야 한다 — 원래 경로를 돌려주면 검사 뒤 링크 교체를 따라간다."""
-    real = workspace / "agents" / "planner"
-    (workspace / "agents" / "alias").symlink_to(real, target_is_directory=True)
+    real = workspace / "agents" / PLANNER
+    (workspace / "agents" / KEY_1).symlink_to(real, target_is_directory=True)
 
-    assert catalog.agent_path("alias") == (real / "manifest.yaml").resolve()
+    assert catalog.agent_path(KEY_1) == (real / "manifest.yaml").resolve()
 
 
 def test_a_module_behind_a_link_that_leaves_the_root_is_not_loaded(workspace, tmp_path):

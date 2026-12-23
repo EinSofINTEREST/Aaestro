@@ -23,9 +23,10 @@ from aaestro.access.registry import (
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
+from tests.fixtures.keys import PERMISSION_AGENT, PLANNER, RESEARCH_PIPELINE, RESEARCHER, WRITER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-GRAPH = "research-pipeline"
+GRAPH = RESEARCH_PIPELINE
 
 
 class Clock:
@@ -57,11 +58,11 @@ def registry(clock) -> AccessRegistry:
 def agents(registry) -> dict[str, str]:
     return {
         name: registry.issue_identity(name, "dep-1", graph=GRAPH)
-        for name in ("planner", "researcher", "writer")
+        for name in (PLANNER, RESEARCHER, WRITER)
     }
 
 
-def verify(registry, agents, *, callee: str, caller: str = "researcher", ticket: str | None = None):
+def verify(registry, agents, *, callee: str, caller: str = RESEARCHER, ticket: str | None = None):
     if ticket is None:
         ticket, _ = registry.issue_ticket(agents[caller], callee)
     return registry.verify_ticket(agents[callee], ticket)
@@ -71,18 +72,18 @@ def verify(registry, agents, *, callee: str, caller: str = "researcher", ticket:
 
 
 def test_a_declared_connection_is_allowed_by_the_callee(registry, agents):
-    decision = verify(registry, agents, callee="planner")
+    decision = verify(registry, agents, callee=PLANNER)
 
     assert decision.allowed
-    assert (decision.agent, decision.decided_by) == ("researcher", "declaration")
+    assert (decision.agent, decision.decided_by) == (RESEARCHER, "declaration")
 
 
 def test_an_allowed_verification_is_recorded_for_response_delivery(registry):
     """응답 전달이 호출자를 정하는 기록 (#372) — 표의 주인 신원 (같은 이름의 다른 배포가 아니다)."""
-    registry.issue_identity("researcher", "dep-1", graph=GRAPH)
-    caller = registry.issue_identity("researcher", "dep-2", graph=GRAPH)
-    callee = registry.issue_identity("planner", "dep-2", graph=GRAPH)
-    ticket, expires_at = registry.issue_ticket(caller, "planner")
+    registry.issue_identity(RESEARCHER, "dep-1", graph=GRAPH)
+    caller = registry.issue_identity(RESEARCHER, "dep-2", graph=GRAPH)
+    callee = registry.issue_identity(PLANNER, "dep-2", graph=GRAPH)
+    ticket, expires_at = registry.issue_ticket(caller, PLANNER)
 
     assert registry.verify_ticket(callee, ticket).allowed
     record = registry.store.verified(credential_hash(callee), credential_hash(ticket))
@@ -94,26 +95,26 @@ def test_an_allowed_verification_is_recorded_for_response_delivery(registry):
 
 def test_the_reverse_direction_is_not_declared(registry, agents):
     """방향은 선언의 문제다 — planner → researcher 는 선언이 없다."""
-    assert not verify(registry, agents, caller="planner", callee="researcher").allowed
+    assert not verify(registry, agents, caller=PLANNER, callee=RESEARCHER).allowed
 
 
 def test_a_connection_in_a_graph_that_is_not_deployed_does_not_count(registry):
     """저장소에 그래프가 있어도 호출자가 그 그래프로 배포되지 않았으면 연결이 아니다."""
-    caller = registry.issue_identity("researcher", "dep-9", graph="")
-    callee = registry.issue_identity("planner", "dep-9", graph="")
-    ticket, _ = registry.issue_ticket(caller, "planner")
+    caller = registry.issue_identity(RESEARCHER, "dep-9", graph="")
+    callee = registry.issue_identity(PLANNER, "dep-9", graph="")
+    ticket, _ = registry.issue_ticket(caller, PLANNER)
 
     assert not registry.verify_ticket(callee, ticket).allowed
 
 
 def test_revoking_the_connection_denies_the_next_call_and_lifting_restores_it(registry, agents):
-    ticket, _ = registry.issue_ticket(agents["researcher"], "planner")
-    rule = registry.revoke("researcher", ResourceKind.A2A, "planner", reason="incident")
+    ticket, _ = registry.issue_ticket(agents[RESEARCHER], PLANNER)
+    rule = registry.revoke(RESEARCHER, ResourceKind.A2A, PLANNER, reason="incident")
 
-    assert not registry.verify_ticket(agents["planner"], ticket).allowed
+    assert not registry.verify_ticket(agents[PLANNER], ticket).allowed
 
     registry.lift(rule.rule_id)
-    assert registry.verify_ticket(agents["planner"], ticket).allowed
+    assert registry.verify_ticket(agents[PLANNER], ticket).allowed
 
 
 # --- 표가 증명하는 것 -------------------------------------------------------------
@@ -121,41 +122,41 @@ def test_revoking_the_connection_denies_the_next_call_and_lifting_restores_it(re
 
 def test_a_ticket_only_works_for_the_callee_it_was_issued_for(registry, agents):
     """표를 받은 피호출자가 그것을 들고 호출자 행세를 하지 못한다."""
-    ticket, _ = registry.issue_ticket(agents["researcher"], "planner")
+    ticket, _ = registry.issue_ticket(agents[RESEARCHER], PLANNER)
 
-    replayed = registry.verify_ticket(agents["writer"], ticket)
+    replayed = registry.verify_ticket(agents[WRITER], ticket)
 
     assert not replayed.allowed and replayed.decided_by == INVALID_TICKET
 
 
 def test_a_forged_or_expired_ticket_is_denied(registry, agents, clock):
-    assert verify(registry, agents, callee="planner", ticket="forged").decided_by == INVALID_TICKET
+    assert verify(registry, agents, callee=PLANNER, ticket="forged").decided_by == INVALID_TICKET
 
-    ticket, expires_at = registry.issue_ticket(agents["researcher"], "planner")
+    ticket, expires_at = registry.issue_ticket(agents[RESEARCHER], PLANNER)
     assert expires_at == clock.now + TICKET_TTL_S
     clock.now = expires_at
 
-    assert registry.verify_ticket(agents["planner"], ticket).decided_by == INVALID_TICKET
+    assert registry.verify_ticket(agents[PLANNER], ticket).decided_by == INVALID_TICKET
 
 
 def test_a_ticket_dies_with_the_callers_identity(registry, agents):
-    ticket, _ = registry.issue_ticket(agents["researcher"], "planner")
+    ticket, _ = registry.issue_ticket(agents[RESEARCHER], PLANNER)
 
     registry.revoke_deployment("dep-1")
-    live_planner = registry.issue_identity("planner", "dep-2", graph=GRAPH)
+    live_planner = registry.issue_identity(PLANNER, "dep-2", graph=GRAPH)
 
     assert registry.verify_ticket(live_planner, ticket).decided_by == INVALID_TICKET
 
 
 def test_a_decision_is_cached_no_longer_than_the_ticket_lives(registry, agents):
-    ticket, expires_at = registry.issue_ticket(agents["researcher"], "planner")
+    ticket, expires_at = registry.issue_ticket(agents[RESEARCHER], PLANNER)
 
-    assert registry.verify_ticket(agents["planner"], ticket).valid_until == expires_at
+    assert registry.verify_ticket(agents[PLANNER], ticket).valid_until == expires_at
 
 
 def test_a_ticket_is_the_callers_own_identity_and_not_a_credential(registry, agents):
     """표로는 신원이 되지 않는다 — Memory Service 같은 다른 강제 지점에서 쓸 수 없다."""
-    ticket, _ = registry.issue_ticket(agents["researcher"], "planner")
+    ticket, _ = registry.issue_ticket(agents[RESEARCHER], PLANNER)
 
     with pytest.raises(AaestroError) as exc_info:
         registry.identify(ticket)
@@ -166,8 +167,8 @@ def test_a_ticket_is_the_callers_own_identity_and_not_a_credential(registry, age
 @pytest.mark.parametrize(
     ("call", "code"),
     [
-        (lambda r, a: r.issue_ticket("made-up", "planner"), ErrorCode.ACC_001),
-        (lambda r, a: r.issue_ticket(a["researcher"], "ghost"), ErrorCode.NF_001),
+        (lambda r, a: r.issue_ticket("made-up", PLANNER), ErrorCode.ACC_001),
+        (lambda r, a: r.issue_ticket(a[RESEARCHER], "ghost"), ErrorCode.NF_001),
         (lambda r, a: r.verify_ticket("made-up", "any"), ErrorCode.ACC_001),
     ],
 )
@@ -185,9 +186,9 @@ def test_tickets_and_deployed_graphs_survive_a_restart(tmp_path):
     path = tmp_path / "access.db"
     catalog = Catalog.under(REPO_ROOT)
     first = AccessRegistry(store=SqliteAccessStore(path=path), catalog=catalog)
-    caller = first.issue_identity("researcher", "dep-1", graph=GRAPH)
-    callee = first.issue_identity("planner", "dep-1", graph=GRAPH)
-    ticket, _ = first.issue_ticket(caller, "planner")
+    caller = first.issue_identity(RESEARCHER, "dep-1", graph=GRAPH)
+    callee = first.issue_identity(PLANNER, "dep-1", graph=GRAPH)
+    ticket, _ = first.issue_ticket(caller, PLANNER)
 
     store = SqliteAccessStore(path=path)
     second = AccessRegistry(
@@ -206,13 +207,15 @@ def test_a_store_from_before_graphs_opens_and_keeps_its_identities(tmp_path):
             "CREATE TABLE identities (credential_hash TEXT PRIMARY KEY, agent TEXT NOT NULL, "
             "deployment_id TEXT NOT NULL, issued_at REAL NOT NULL, revoked_at REAL)"
         )
-        conn.execute("INSERT INTO identities VALUES ('h', 'planner', 'dep-0', 1.0, NULL)")
+        conn.execute(
+            "INSERT INTO identities VALUES ('h', '01mahhb0e8wr7ksc8j61hcqqw0', 'dep-0', 1.0, NULL)"
+        )
 
     store = SqliteAccessStore(path=path)
 
     found = store.identity("h")
-    assert found is not None and (found.agent, found.graph) == ("planner", "")
-    assert store.live_graphs("planner") == frozenset()
+    assert found is not None and (found.agent, found.graph) == (PLANNER, "")
+    assert store.live_graphs(PLANNER) == frozenset()
 
 
 # --- 리뷰 반영 (#291) ------------------------------------------------------------------
@@ -278,13 +281,13 @@ def test_expired_and_excess_tickets_are_pruned(tmp_path, clock, store_kind):
         clock=clock,
         baselines={ResourceKind.A2A: A2ABaseline(catalog, store)},
     )
-    caller = registry.issue_identity("researcher", "dep-1", graph=GRAPH)
-    callee = registry.issue_identity("planner", "dep-1", graph=GRAPH)
+    caller = registry.issue_identity(RESEARCHER, "dep-1", graph=GRAPH)
+    callee = registry.issue_identity(PLANNER, "dep-1", graph=GRAPH)
 
     # 다른 간선의 표 — 간선별 상한이 아니라 만료 정리만이 이것을 지운다
-    old, _ = registry.issue_ticket(caller, "writer")
+    old, _ = registry.issue_ticket(caller, WRITER)
     clock.now += TICKET_TTL_S + 1
-    fresh = [registry.issue_ticket(caller, "planner")[0] for _ in range(TICKETS_PER_EDGE + 3)]
+    fresh = [registry.issue_ticket(caller, PLANNER)[0] for _ in range(TICKETS_PER_EDGE + 3)]
 
     from aaestro.access.registry import credential_hash
 
@@ -301,25 +304,25 @@ def test_any_deployed_agent_may_ask_a_designated_permission_agent(tmp_path):
     registry = AccessRegistry(
         store=store,
         catalog=catalog,
-        stewards=frozenset({"permission-agent"}),
+        stewards=frozenset({PERMISSION_AGENT}),
         baselines={
-            ResourceKind.A2A: A2ABaseline(catalog, store, stewards=frozenset({"permission-agent"}))
+            ResourceKind.A2A: A2ABaseline(catalog, store, stewards=frozenset({PERMISSION_AGENT}))
         },
     )
-    writer = registry.issue_identity("writer", "dep-1", graph=GRAPH)
-    steward = registry.issue_identity("permission-agent", "dep-2", graph="permissions")
-    ticket, _ = registry.issue_ticket(writer, "permission-agent")
+    writer = registry.issue_identity(WRITER, "dep-1", graph=GRAPH)
+    steward = registry.issue_identity(PERMISSION_AGENT, "dep-2", graph="permissions")
+    ticket, _ = registry.issue_ticket(writer, PERMISSION_AGENT)
 
     assert registry.verify_ticket(steward, ticket).allowed
-    back, _ = registry.issue_ticket(steward, "writer")
+    back, _ = registry.issue_ticket(steward, WRITER)
     assert not registry.verify_ticket(writer, back).allowed, (
         "권한 에이전트가 아무나 부르게 되지 않는다"
     )
     # 배포 검사가 아니라 baseline 이 막는다 — 같은 배포의 writer 로도 거절된다
-    same_deployment = registry.issue_identity("writer", "dep-2", graph=GRAPH)
-    back_same, _ = registry.issue_ticket(steward, "writer")
+    same_deployment = registry.issue_identity(WRITER, "dep-2", graph=GRAPH)
+    back_same, _ = registry.issue_ticket(steward, WRITER)
     assert not registry.verify_ticket(same_deployment, back_same).allowed
-    selfish, _ = registry.issue_ticket(steward, "permission-agent")
+    selfish, _ = registry.issue_ticket(steward, PERMISSION_AGENT)
     assert not registry.verify_ticket(steward, selfish).allowed, "자기 자신은 요청 대상이 아니다"
 
 
@@ -389,28 +392,28 @@ def _split_graph_world(tmp_path):
     from tests.fixtures.access import agent, write
     from tests.unit.runtime.test_deployments import graph_doc
 
-    for name in ("planner", "writer", "other"):
+    for name in (PLANNER, WRITER, "other"):
         write(tmp_path / "agents" / name / "manifest.yaml", agent(name))
-    g1 = graph_doc("g1", ["planner", "writer"])
+    g1 = graph_doc("g1", [PLANNER, WRITER])
     g1["spec"]["connections"] = [
         {"caller": "n0", "callee": "n1", "response_budget": {"tokens": 30}}
     ]
     write(tmp_path / "graphs" / "g1.yaml", g1)
-    write(tmp_path / "graphs" / "g2.yaml", graph_doc("g2", ["writer", "other"]))
+    write(tmp_path / "graphs" / "g2.yaml", graph_doc("g2", [WRITER, "other"]))
     catalog = Catalog.under(tmp_path)
     store = InMemoryAccessStore()
     registry = AccessRegistry(
         store=store, catalog=catalog, baselines={ResourceKind.A2A: A2ABaseline(catalog, store)}
     )
-    caller = registry.issue_identity("planner", "dep-1", graph="g1")
-    callee = registry.issue_identity("writer", "dep-2", graph="g2")
+    caller = registry.issue_identity(PLANNER, "dep-1", graph="g1")
+    callee = registry.issue_identity(WRITER, "dep-2", graph="g2")
     return registry, catalog, caller, callee, agent_name
 
 
 def test_a_ticket_across_deployments_is_refused_even_for_the_same_agent_name(tmp_path):
     """D1 planner 의 표를 D2 writer 가 쓰지 못한다 — 배포 간 직접 호출은 거절 (#933)."""
     registry, _, caller, callee, _ = _split_graph_world(tmp_path)
-    ticket, _ = registry.issue_ticket(caller, "writer")
+    ticket, _ = registry.issue_ticket(caller, WRITER)
 
     assert not registry.verify_ticket(callee, ticket).allowed
     assert not registry.caller_in_run(callee, ticket, "run-1").node
@@ -421,8 +424,8 @@ def test_a_ticket_across_deployments_is_refused_even_for_the_same_agent_name(tmp
 
 def test_a_ticket_within_one_deployment_is_verified_and_gets_its_budget(tmp_path):
     registry, _, caller, _, _ = _split_graph_world(tmp_path)
-    same = registry.issue_identity("writer", "dep-1", graph="g1")
-    ticket, _ = registry.issue_ticket(caller, "writer")
+    same = registry.issue_identity(WRITER, "dep-1", graph="g1")
+    ticket, _ = registry.issue_ticket(caller, WRITER)
 
     assert registry.verify_ticket(same, ticket).allowed
     _, _, budget = registry.response_budget(same, credential_hash(ticket))
@@ -432,7 +435,7 @@ def test_a_ticket_within_one_deployment_is_verified_and_gets_its_budget(tmp_path
 
 def test_a_ticket_to_a_steward_crosses_deployments(tmp_path):
     registry, _, caller, callee, _ = _split_graph_world(tmp_path)
-    registry.stewards = frozenset({"writer"})
-    ticket, _ = registry.issue_ticket(caller, "writer")
+    registry.stewards = frozenset({WRITER})
+    ticket, _ = registry.issue_ticket(caller, WRITER)
 
     assert registry.verify_ticket(callee, ticket).allowed

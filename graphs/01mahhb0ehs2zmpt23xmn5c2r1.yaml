@@ -1,7 +1,8 @@
 apiVersion: aaestro/v1
 kind: Graph
 metadata:
-  name: feed-monitor
+  name: 01mahhb0ehs2zmpt23xmn5c2r1
+  display_name: feed-monitor
   version: 1.1.0
   description: 피드 상시 감시 → 신규 항목 분류/알림
 
@@ -27,17 +28,17 @@ spec:
 
   nodes:
     - id: watcher
-      agent: agents/researcher@0.4.0
+      agent: agents/01mahhb0eaer0t736vv14ktctf@0.4.0
       input_map: {feeds: state.feeds}
       output_map: {new_items: output.new_items}
 
     - id: classifier
-      agent: agents/planner@0.4.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0
       input_map: {new_items: state.new_items}
       output_map: {seen_ids: output.seen_ids}
 
     - id: notifier
-      agent: agents/writer@0.4.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
       input_map: {new_items: state.new_items}
       output_map: {notified: output.notified}
 

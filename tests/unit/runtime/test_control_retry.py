@@ -24,6 +24,7 @@ from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
 from tests.fixtures.builders import make_task
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.fixtures.keys import ECHO
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -131,7 +132,7 @@ async def test_the_production_assembly_turns_retry_on():
     있어도 부르는 곳이 없는 상태로 돌아간다.
     """
     manifest = AgentManifest.model_validate(
-        yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+        yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     )
 
     launched = await AgentLauncher(engine=DockerEngine(client=FakeDockerClient())).start(

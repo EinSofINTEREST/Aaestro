@@ -16,6 +16,7 @@ import pytest
 from aaestro.artifacts.scope import ArtifactScope, ScopedArtifacts
 from aaestro.artifacts.store import FilesystemArtifactStore
 from aaestro.core.errors import AaestroError, ErrorCode
+from tests.fixtures.keys import BY_NAME, RESEARCHER
 
 PAYLOAD = b"# a report too large for state\n" + b"x" * 4096
 
@@ -30,7 +31,7 @@ def load_manifest(name: str):
 
     from aaestro.core.manifest import AgentManifest
 
-    declared = Path(f"agents/{name}/manifest.yaml").read_text(encoding="utf-8")
+    declared = Path(f"agents/{BY_NAME[name]}/manifest.yaml").read_text(encoding="utf-8")
     return AgentManifest.model_validate(yaml.safe_load(declared))
 
 
@@ -146,7 +147,7 @@ def test_the_assembly_fills_scopes_from_membership(tmp_path, monkeypatch):
     built = _artifact_store(load_manifest("researcher"))
 
     scopes = {scope: store.scope for scope, store in built.stores.items()}
-    assert scopes[ArtifactScope.LOCAL] == "researcher"
+    assert scopes[ArtifactScope.LOCAL] == RESEARCHER
     assert scopes[ArtifactScope.GROUP] == "research"
     assert scopes[ArtifactScope.GLOBAL] == "global"
 
@@ -210,8 +211,8 @@ async def test_each_scope_lives_under_its_own_mount_directory(tmp_path, monkeypa
     group = await built.put("b", b"2", scope=ArtifactScope.GROUP)
 
     # 참조는 이름을 유지한다
-    assert (local, group) == ("artifact://researcher/a", "artifact://research/b")
-    assert (tmp_path / "local" / "researcher" / "a").read_bytes() == b"1"
+    assert (local, group) == (f"artifact://{RESEARCHER}/a", "artifact://research/b")
+    assert (tmp_path / "local" / RESEARCHER / "a").read_bytes() == b"1"
     assert (tmp_path / "group" / "research" / "b").read_bytes() == b"2"
     assert built.stores[ArtifactScope.GLOBAL].root == tmp_path / "global"
 
@@ -247,7 +248,7 @@ def test_an_unwritable_scope_warns_and_does_not_stop_the_agent(locked_root, monk
 
     assert built.unwritable == (ArtifactScope.LOCAL,)
     [warning] = [e for e in logs if e["event"] == "artifact scope not writable"]
-    assert warning["agent"] == "researcher"
+    assert warning["agent"] == RESEARCHER
     assert warning["scope"] == "local"
     assert warning["log_level"] == "warning"
     # 확인이 흔적을 남기지 않는다

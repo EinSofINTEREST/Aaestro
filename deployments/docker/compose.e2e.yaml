@@ -153,7 +153,7 @@ services:
       AAESTRO_EXECUTOR: echo
       # 인증을 켠 채 검증한다 — 무인증 E2E 는 인증 회귀를 통과시킨다
       # 에이전트마다 다른 토큰 — 한 에이전트의 토큰으로 다른 에이전트를 부르지 못한다 (#413)
-      AAESTRO_AGENT_TOKEN: ${AAESTRO_AGENT_TOKEN_ECHO:-e2e-token-echo}
+      AAESTRO_AGENT_TOKEN: ${AAESTRO_AGENT_TOKEN_01MAHHB0E4J6R9ZYYK12JNJ3WX:-e2e-token-01mahhb0e4j6r9zyyk12jnj3wx}
 
   # 레퍼런스 그래프의 세 노드. **표준 실행기**로 돈다 — promptset 을 렌더하고
   # 모델을 호출하며 출력을 정형한다. echo 로 두면 그 경로가 전혀 검증되지
@@ -166,7 +166,7 @@ services:
       dockerfile: deployments/docker/agent-reference.Dockerfile
       args:
         BASE_TAG: ${IMAGE_TAG:-0.1.0}
-        AGENT: planner
+        AGENT: 01mahhb0e8wr7ksc8j61hcqqw0
     ports:
       - "18082:8080"
       - "19102:19102"
@@ -179,13 +179,13 @@ services:
       AAESTRO_A2A_PORT: "19102"
       # peer 는 **컨테이너 네트워크에서** 이 이름으로 닿는다
       AAESTRO_A2A_ADVERTISED_HOST: agent-planner
-      AAESTRO_AGENT_TOKEN: ${AAESTRO_AGENT_TOKEN_PLANNER:-e2e-token-planner}
+      AAESTRO_AGENT_TOKEN: ${AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0:-e2e-token-01mahhb0e8wr7ksc8j61hcqqw0}
       # SDK 가 이 값을 읽는다 — 코드 변경 없이 대역으로 향한다
       ANTHROPIC_BASE_URL: http://fake-provider:8000
       ANTHROPIC_API_KEY: e2e-fake-key
-      # graphs/research-pipeline.yaml 의 connections 선언이 원본이다.
+      # graphs/01mahhb0eqs7775ke3eyh7cr37.yaml (research-pipeline) 의 connections 선언이 원본이다.
       # runtime 이 배포 시 주입하는 것을 여기서는 compose 가 대신한다
-      AAESTRO_A2A_EDGES: researcher>planner
+      AAESTRO_A2A_EDGES: 01mahhb0eaer0t736vv14ktctf>01mahhb0e8wr7ksc8j61hcqqw0
       AAESTRO_A2A_SECRET: ${AAESTRO_A2A_SECRET:-e2e-a2a-secret}
       # 레지스트리 없는 토큰 모드 — 개발 · 단일 신뢰 영역 전용이라 명시적으로 허용한다 (#415)
       AAESTRO_ALLOW_A2A_TOKEN_MODE: "1"
@@ -198,7 +198,7 @@ services:
       dockerfile: deployments/docker/agent-reference.Dockerfile
       args:
         BASE_TAG: ${IMAGE_TAG:-0.1.0}
-        AGENT: researcher
+        AGENT: 01mahhb0eaer0t736vv14ktctf
     ports:
       - "18083:8080"
       - "19103:19103"
@@ -209,7 +209,7 @@ services:
       AAESTRO_A2A_PORT: "19103"
       # peer 는 **컨테이너 네트워크에서** 이 이름으로 닿는다
       AAESTRO_A2A_ADVERTISED_HOST: agent-researcher
-      AAESTRO_AGENT_TOKEN: ${AAESTRO_AGENT_TOKEN_RESEARCHER:-e2e-token-researcher}
+      AAESTRO_AGENT_TOKEN: ${AAESTRO_AGENT_TOKEN_01MAHHB0EAER0T736VV14KTCTF:-e2e-token-01mahhb0eaer0t736vv14ktctf}
 
   agent-writer:
     <<: *agent-defaults
@@ -219,7 +219,7 @@ services:
       dockerfile: deployments/docker/agent-reference.Dockerfile
       args:
         BASE_TAG: ${IMAGE_TAG:-0.1.0}
-        AGENT: writer
+        AGENT: 01mahhb0ec1fe7jhz6v2hb62sg
     ports:
       - "18084:8080"
       - "19104:19104"
@@ -230,7 +230,7 @@ services:
       AAESTRO_A2A_PORT: "19104"
       # peer 는 **컨테이너 네트워크에서** 이 이름으로 닿는다
       AAESTRO_A2A_ADVERTISED_HOST: agent-writer
-      AAESTRO_AGENT_TOKEN: ${AAESTRO_AGENT_TOKEN_WRITER:-e2e-token-writer}
+      AAESTRO_AGENT_TOKEN: ${AAESTRO_AGENT_TOKEN_01MAHHB0EC1FE7JHZ6V2HB62SG:-e2e-token-01mahhb0ec1fe7jhz6v2hb62sg}
 
 volumes:
   memory-data:

@@ -1,7 +1,8 @@
 apiVersion: aaestro/v1
 kind: Graph
 metadata:
-  name: memory-maintenance
+  name: 01mahhb0ek27dddz746t5h572t
+  display_name: memory-maintenance
   version: 1.0.0
   description: memory space compaction 을 수행하는 시스템 유지보수 그래프
 
@@ -22,12 +23,12 @@ spec:
 
   nodes:
     - id: scanner
-      agent: agents/planner@0.4.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.4.0
       input_map: {spaces: state.spaces}
       output_map: {pending_spaces: output.pending_spaces}
 
     - id: compactor
-      agent: agents/writer@0.4.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
       input_map: {pending_spaces: state.pending_spaces}
       output_map: {compacted: output.compacted}
 

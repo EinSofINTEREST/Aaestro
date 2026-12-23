@@ -24,6 +24,7 @@ from aaestro.core.errors import (
 )
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, text
+from tests.fixtures.keys import RESEARCHER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -124,7 +125,7 @@ async def test_the_production_assembly_turns_retry_on(monkeypatch):
     monkeypatch.delenv("AAESTRO_EXECUTOR", raising=False)
     monkeypatch.setenv("AAESTRO_ROOT", str(REPO_ROOT))
 
-    built = await build_executor(load_manifest(REPO_ROOT / "agents/researcher/manifest.yaml"))
+    built = await build_executor(load_manifest(REPO_ROOT / f"agents/{RESEARCHER}/manifest.yaml"))
 
     # 재시도 정책은 모델 체인이 들고 온다 (#359) — 선언에 retry 가 없으면 기본 정책이다
     assert built._chain.retry_policies == MODEL_RETRY_POLICIES

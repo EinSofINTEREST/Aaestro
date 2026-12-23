@@ -8,6 +8,7 @@ from __future__ import annotations
 from typing import Any
 
 from aaestro.core.topology import GraphTopology
+from tests.fixtures.keys import FEED_MONITOR, KEY_1, KEY_2, PLANNER, RESEARCH_PIPELINE, RESEARCHER
 
 _STATE_REF = "aaestro.graphs.schemas:ResearchState"
 _CONDITION_REF = "aaestro.graphs.conditions:needs_research"
@@ -25,10 +26,10 @@ def mission_dict(**spec_overrides: Any) -> dict[str, Any]:
         "nodes": [
             {
                 "id": "planner",
-                "agent": "agents/planner@0.1.0",
+                "agent": f"agents/{PLANNER}@0.1.0",
                 "input_map": {"query": "state.query"},
             },
-            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+            {"id": "researcher", "agent": f"agents/{RESEARCHER}@0.1.0"},
         ],
         "edges": [
             {"from": "START", "to": "planner"},
@@ -40,7 +41,7 @@ def mission_dict(**spec_overrides: Any) -> dict[str, Any]:
     return {
         "apiVersion": "aaestro/v1",
         "kind": "Graph",
-        "metadata": {"name": "research-pipeline", "version": "1.0.0"},
+        "metadata": {"name": RESEARCH_PIPELINE, "version": "1.0.0"},
         "spec": spec,
     }
 
@@ -60,8 +61,8 @@ def service_dict(**spec_overrides: Any) -> dict[str, Any]:
             "max_failure_streak": 5,
         },
         "nodes": [
-            {"id": "watcher", "agent": "agents/feed-watcher@0.1.0"},
-            {"id": "notifier", "agent": "agents/notifier@0.1.0"},
+            {"id": "watcher", "agent": f"agents/{KEY_1}@0.1.0"},
+            {"id": "notifier", "agent": f"agents/{KEY_2}@0.1.0"},
         ],
         "edges": [
             {"from": "START", "to": "watcher"},
@@ -78,7 +79,7 @@ def service_dict(**spec_overrides: Any) -> dict[str, Any]:
     return {
         "apiVersion": "aaestro/v1",
         "kind": "Graph",
-        "metadata": {"name": "feed-monitor", "version": "1.0.0"},
+        "metadata": {"name": FEED_MONITOR, "version": "1.0.0"},
         "spec": spec,
     }
 

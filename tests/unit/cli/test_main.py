@@ -21,6 +21,7 @@ from aaestro.cli.main import (
     validate_root,
 )
 from aaestro.core.topology import GraphTopology
+from tests.fixtures.keys import BY_NAME
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -618,7 +619,7 @@ def test_global_list_keys_resolve_without_a_secret_source():
     """원천 없는 CLI 검증은 global.yaml 목록의 키를 해석된 것으로 본다 — 저장소 그래프 통과."""
     topologies = [
         GraphTopology.model_validate(
-            yaml.safe_load((REPO_ROOT / "graphs" / f"{name}.yaml").read_text())
+            yaml.safe_load((REPO_ROOT / "graphs" / f"{BY_NAME[name]}.yaml").read_text())
         )
         for name in ("research-pipeline",)
     ]

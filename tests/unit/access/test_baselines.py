@@ -10,6 +10,7 @@ from aaestro.access.baselines import MemoryBaseline
 from aaestro.access.model import Mode
 from aaestro.catalog import Catalog
 from tests.fixtures.access import agent, group, write
+from tests.fixtures.keys import PERMISSION_AGENT, PLANNER, RESEARCH_PIPELINE, RESEARCHER
 
 
 def with_spaces(document: dict, *aliases: str) -> dict:
@@ -314,19 +315,19 @@ def test_the_declared_callees_are_the_deployed_connections_and_the_stewards():
 
     catalog = Catalog.under(REPO_ROOT)
     store = InMemoryAccessStore()
-    declared = A2ABaseline(catalog, store, stewards=frozenset({"permission-agent"}))
-    assert declared.declared_for("researcher") == [("permission-agent", None)]
+    declared = A2ABaseline(catalog, store, stewards=frozenset({PERMISSION_AGENT}))
+    assert declared.declared_for(RESEARCHER) == [(PERMISSION_AGENT, None)]
 
     from aaestro.access.registry import AccessRegistry
 
     AccessRegistry(store=store, catalog=catalog).issue_identity(
-        "researcher", "dep-1", graph="research-pipeline"
+        RESEARCHER, "dep-1", graph=RESEARCH_PIPELINE
     )
-    listed = declared.declared_for("researcher")
+    listed = declared.declared_for(RESEARCHER)
 
-    assert listed == [("permission-agent", None), ("planner", None)]
-    assert all(declared.allows("researcher", callee, None) for callee, _ in listed)
-    assert declared.declared_for("permission-agent") == [], "권한 에이전트가 자신을 부른다"
+    assert listed == [(PERMISSION_AGENT, None), (PLANNER, None)]
+    assert all(declared.allows(RESEARCHER, callee, None) for callee, _ in listed)
+    assert declared.declared_for(PERMISSION_AGENT) == [], "권한 에이전트가 자신을 부른다"
 
 
 # --- fallback provider 의 이그레스 선언 (#358) ------------------------------------------

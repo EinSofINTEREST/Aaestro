@@ -34,6 +34,7 @@ from aaestro.core.manifest import (
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, FakeTools, text
+from tests.fixtures.keys import RESEARCHER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 AGENT = "researcher"
@@ -496,7 +497,7 @@ async def test_the_production_assembly_builds_the_declared_chain(monkeypatch):
 
     monkeypatch.delenv("AAESTRO_EXECUTOR", raising=False)
     monkeypatch.setenv("AAESTRO_ROOT", str(REPO_ROOT))
-    manifest = load_manifest(REPO_ROOT / "agents/researcher/manifest.yaml")
+    manifest = load_manifest(REPO_ROOT / f"agents/{RESEARCHER}/manifest.yaml")
     model = manifest.spec.model.model_copy(
         update={"fallbacks": (backup("rate_limit", name="claude-backup-1"),)}
     )

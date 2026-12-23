@@ -27,6 +27,7 @@ from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import container_name
 from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.fixtures.keys import ECHO
 from tests.fixtures.waiting import spin, until
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -34,7 +35,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 def manifest() -> AgentManifest:
     return AgentManifest.model_validate(
-        yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+        yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     )
 
 
@@ -90,9 +91,9 @@ async def test_stop_forgets_the_token():
     launch = launcher()
     await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
-    await launch.stop("echo", deployment=TEST_DEPLOYMENT)
+    await launch.stop(ECHO, deployment=TEST_DEPLOYMENT)
 
-    assert launch.issuer.known(TEST_DEPLOYMENT, "echo") is None
+    assert launch.issuer.known(TEST_DEPLOYMENT, ECHO) is None
     assert launch.launched == {}
 
 
@@ -120,7 +121,7 @@ async def test_clients_mapping_feeds_the_node_runtime():
 
     clients = launch.clients()
 
-    assert set(clients) == {"echo"}
+    assert set(clients) == {ECHO}
 
 
 async def test_stopped_container_is_removed():
@@ -128,7 +129,7 @@ async def test_stopped_container_is_removed():
     launch = launcher(client)
     launched = await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
-    await launch.stop("echo", deployment=TEST_DEPLOYMENT)
+    await launch.stop(ECHO, deployment=TEST_DEPLOYMENT)
 
     assert launched.handle.container_id in client.removed
 
@@ -139,7 +140,7 @@ async def test_replica_index_reaches_the_container_name(replica):
 
     await launcher(client).start(manifest(), replica=replica, deployment=TEST_DEPLOYMENT)
 
-    assert client.created[0]["name"] == container_name(TEST_DEPLOYMENT, "echo", replica)
+    assert client.created[0]["name"] == container_name(TEST_DEPLOYMENT, ECHO, replica)
 
 
 # --- lifecycle 상태의 무결성 -------------------------------------------------
@@ -165,9 +166,9 @@ async def test_route_without_a_selector_skips_a_deployment_with_only_stopped_rep
     agents = launcher(FakeDockerClient())
     await agents.start(manifest(), deployment="dep-aaaaaaaaaaaa")
     live = await agents.start(manifest(), deployment="dep-bbbbbbbbbbbb")
-    await agents.release("echo", deployment="dep-aaaaaaaaaaaa", replica=0)
+    await agents.release(ECHO, deployment="dep-aaaaaaaaaaaa", replica=0)
 
-    assert agents.route("echo") is live.client
+    assert agents.route(ECHO) is live.client
     await agents.stop_all()
 
 
@@ -177,7 +178,7 @@ async def test_route_without_a_selector_refuses_two_live_deployments():
     await agents.start(manifest(), deployment="dep-bbbbbbbbbbbb")
 
     with pytest.raises(AaestroError) as caught:
-        agents.route("echo")
+        agents.route(ECHO)
 
     assert caught.value.code == ErrorCode.RT_010
     await agents.stop_all()
@@ -199,11 +200,11 @@ async def test_failed_stop_keeps_the_handle_for_retry():
     launched.client.aclose = failing_aclose  # type: ignore[method-assign]
 
     with pytest.raises(RuntimeError):
-        await launch.stop("echo", deployment=TEST_DEPLOYMENT)
+        await launch.stop(ECHO, deployment=TEST_DEPLOYMENT)
 
     # 내부 키가 아니라 동작으로 본다: 핸들이 남아야 다시 정리할 수 있다
-    assert launch.replicas_of("echo")
-    assert launch.issuer.known(TEST_DEPLOYMENT, "echo")
+    assert launch.replicas_of(ECHO)
+    assert launch.issuer.known(TEST_DEPLOYMENT, ECHO)
 
 
 async def test_successful_stop_forgets_the_token():
@@ -211,10 +212,10 @@ async def test_successful_stop_forgets_the_token():
     launch = launcher(client)
     await launch.start(manifest(), deployment=TEST_DEPLOYMENT)
 
-    await launch.stop("echo", deployment=TEST_DEPLOYMENT)
+    await launch.stop(ECHO, deployment=TEST_DEPLOYMENT)
 
-    assert not launch.replicas_of("echo")
-    assert not launch.issuer.known(TEST_DEPLOYMENT, "echo")
+    assert not launch.replicas_of(ECHO)
+    assert not launch.issuer.known(TEST_DEPLOYMENT, ECHO)
 
 
 async def test_stop_all_cleans_every_agent_before_reporting_failure():
@@ -240,7 +241,7 @@ async def test_stop_all_cleans_every_agent_before_reporting_failure():
 
     assert exc_info.value.code == ErrorCode.RT_005
     # 실패한 쪽은 재시도용으로 남고, 멀쩡한 쪽은 끝까지 정리된다
-    assert launch.replicas_of("echo")
+    assert launch.replicas_of(ECHO)
     assert not launch.replicas_of("other")
     assert healthy.handle.container_id in client.removed
 
@@ -926,8 +927,8 @@ async def test_adopt_refuses_when_the_sidecar_name_table_cannot_be_read():
 
     assert await adopt_first(client, agents, with_sidecar_cpu("1.0")) is False
     assert agents.launched == {}
-    assert (TEST_DEPLOYMENT, "echo") not in agents.sidecars_held
-    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") != "remembered"
+    assert (TEST_DEPLOYMENT, ECHO) not in agents.sidecars_held
+    assert agents.issuer.known(TEST_DEPLOYMENT, ECHO) != "remembered"
 
 
 async def test_adopt_counts_a_sidecar_as_the_larger_of_declared_and_held():
@@ -950,7 +951,7 @@ async def test_adopt_counts_a_sidecar_as_the_larger_of_declared_and_held():
     )
 
     assert await adopt_first(client, agents, declared("0.25")) is True
-    held = agents.sidecars_held[TEST_DEPLOYMENT, "echo"]
+    held = agents.sidecars_held[TEST_DEPLOYMENT, ECHO]
     assert held.cpu_cores == 1.0
     assert held.memory_bytes == 64 * 1024**2
 
@@ -972,15 +973,15 @@ async def test_adopt_counts_a_live_legacy_sidecar_too(owner, expected_cpu):
     await McpSidecars(client, names=agents.names).start(
         with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT
     )
-    labels = {"aaestro.agent": "echo", "aaestro.role": "mcp-sidecar"}
+    labels = {"aaestro.agent": ECHO, "aaestro.role": "mcp-sidecar"}
     if owner is not None:
         labels["aaestro.deployment"] = owner
     client.create(
-        name="aaestro-echo--mcp-search", labels=labels, nano_cpus=1_000_000_000, mem_limit=1024
+        name=f"aaestro-{ECHO}--mcp-search", labels=labels, nano_cpus=1_000_000_000, mem_limit=1024
     )
 
     assert await adopt_first(client, agents, with_sidecar_cpu("0.25")) is True
-    assert agents.sidecars_held[TEST_DEPLOYMENT, "echo"].cpu_cores == expected_cpu
+    assert agents.sidecars_held[TEST_DEPLOYMENT, ECHO].cpu_cores == expected_cpu
 
 
 async def test_adopt_refuses_when_a_legacy_sidecar_limits_cannot_be_read():
@@ -993,7 +994,7 @@ async def test_adopt_refuses_when_a_legacy_sidecar_limits_cannot_be_read():
         with_sidecar_cpu("1.0"), {}, deployment=TEST_DEPLOYMENT
     )
     legacy = client.create(
-        name="aaestro-echo--mcp-search", labels={"aaestro.deployment": TEST_DEPLOYMENT}
+        name=f"aaestro-{ECHO}--mcp-search", labels={"aaestro.deployment": TEST_DEPLOYMENT}
     )
     client.hardening_by_id[legacy] = {"NanoCpus": None, "Memory": None}
 
@@ -1015,7 +1016,7 @@ async def test_adopt_refuses_when_a_declared_sidecar_is_missing():
     assert await adopt_first(client, agents, AgentManifest.model_validate(doc)) is False
 
 
-def with_sidecar_cpu(cpu: str, *, name: str = "echo") -> AgentManifest:
+def with_sidecar_cpu(cpu: str, *, name: str = ECHO) -> AgentManifest:
     """echo (0.5 코어) 에 CPU 만 정한 사이드카 하나를 단 선언."""
     doc = manifest().model_dump(by_alias=True, mode="json")
     doc["metadata"]["name"] = name
@@ -1030,7 +1031,7 @@ async def test_an_agent_with_sidecars_is_told_their_recorded_hosts():
     """#889 — 사이드카 이름은 해시라 agentd 가 계산하지 못한다. 표의 이름을 env 로 넣는다."""
     client = FakeDockerClient()
     agents = launcher(client)
-    agents.names.ensure(NameKind.SIDECAR, TEST_DEPLOYMENT, "echo", "search", name="aaestro-old")
+    agents.names.ensure(NameKind.SIDECAR, TEST_DEPLOYMENT, ECHO, "search", name="aaestro-old")
 
     await agents.start(with_sidecar_cpu("0.5"), deployment=TEST_DEPLOYMENT)
 
@@ -1079,9 +1080,9 @@ async def stop_the_adopted_replica_while_another_starts(
         agents.start(with_sidecar_cpu("0.25"), replica=1, deployment=TEST_DEPLOYMENT)
     )
     await entered.wait()
-    await agents.stop("echo", replica=0, deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, replica=0, deployment=TEST_DEPLOYMENT)
     if released:
-        agents.release_sidecars("echo", deployment=TEST_DEPLOYMENT)
+        agents.release_sidecars(ECHO, deployment=TEST_DEPLOYMENT)
     gate.set()
     if fail:
         with pytest.raises(AaestroError):
@@ -1098,8 +1099,8 @@ async def test_a_sidecar_share_outlives_a_stop_while_another_replica_starts():
     echo 0.5 + 사이드카 실제 1.0 + beta 0.5 = 2.0 > 1.75. 몫을 잊으면 1.25 로 통과한다.
     """
     agents = await stop_the_adopted_replica_while_another_starts(fail=False)
-    assert (TEST_DEPLOYMENT, "echo", 1) in agents.launched
-    assert (TEST_DEPLOYMENT, "echo") in agents.sidecars_held
+    assert (TEST_DEPLOYMENT, ECHO, 1) in agents.launched
+    assert (TEST_DEPLOYMENT, ECHO) in agents.sidecars_held
     agents.host_cpu_cores = 1.75
 
     beta = manifest().model_dump(by_alias=True, mode="json")
@@ -1121,8 +1122,8 @@ async def test_a_deferred_forget_reserves_the_sidecars_only_if_their_removal_was
     agents = await stop_the_adopted_replica_while_another_starts(fail=True, released=released)
 
     assert agents.launched == {}
-    assert ((TEST_DEPLOYMENT, "echo") in agents.sidecars_reserved) is not released
-    assert agents.issuer.known(TEST_DEPLOYMENT, "echo") is None
+    assert ((TEST_DEPLOYMENT, ECHO) in agents.sidecars_reserved) is not released
+    assert agents.issuer.known(TEST_DEPLOYMENT, ECHO) is None
 
 
 async def test_a_replica_started_after_its_sidecars_were_removed_reserves_nothing_on_stop():
@@ -1130,12 +1131,12 @@ async def test_a_replica_started_after_its_sidecars_were_removed_reserves_nothin
     사이드카를 예약하지 않는다 — 배포는 STOPPED 라 그 예약은 놓을 길이 없다. 표시는 그 정지의
     정리가 소비한다."""
     agents = await stop_the_adopted_replica_while_another_starts(fail=False, released=True)
-    assert (TEST_DEPLOYMENT, "echo", 1) in agents.launched
+    assert (TEST_DEPLOYMENT, ECHO, 1) in agents.launched
 
-    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, deployment=TEST_DEPLOYMENT)
 
-    assert (TEST_DEPLOYMENT, "echo") not in agents.sidecars_reserved
-    assert (TEST_DEPLOYMENT, "echo") not in agents._sidecars_gone  # noqa: SLF001 — 소비됐다
+    assert (TEST_DEPLOYMENT, ECHO) not in agents.sidecars_reserved
+    assert (TEST_DEPLOYMENT, ECHO) not in agents._sidecars_gone  # noqa: SLF001 — 소비됐다
 
 
 async def test_a_sidecar_share_is_dropped_when_the_pending_start_fails():
@@ -1143,7 +1144,7 @@ async def test_a_sidecar_share_is_dropped_when_the_pending_start_fails():
     agents = await stop_the_adopted_replica_while_another_starts(fail=True)
 
     assert agents.launched == {}
-    assert (TEST_DEPLOYMENT, "echo") not in agents.sidecars_held
+    assert (TEST_DEPLOYMENT, ECHO) not in agents.sidecars_held
 
 
 async def test_a_released_replica_keeps_its_container_and_quota_until_the_next_stop():
@@ -1818,7 +1819,7 @@ async def test_stopping_a_task_that_fails_while_cancelled_still_drops_it(table, 
 
     monkeypatch.setattr(launcher_module, "log", structlog.get_logger("test"))
     agents = launcher()
-    key = (TEST_DEPLOYMENT, "echo", 0)
+    key = (TEST_DEPLOYMENT, ECHO, 0)
     started = asyncio.Event()
     task = asyncio.create_task(_fails_when_cancelled(started))
     await started.wait()
@@ -1835,7 +1836,7 @@ async def test_stopping_a_task_that_fails_while_cancelled_still_drops_it(table, 
     assert task.done()
     [warning] = [e for e in logs if e["event"] == "agent task failed while stopping"]
     assert warning["log_level"] == "warning"
-    assert (warning["agent"], warning["replica"]) == ("echo", 0)
+    assert (warning["agent"], warning["replica"]) == (ECHO, 0)
     assert warning["exception_type"] == "RuntimeError"
 
 
@@ -1856,7 +1857,7 @@ async def test_outer_cancel_is_not_swallowed_when_the_task_fails_in_cleanup(tabl
     from types import SimpleNamespace
 
     agents = launcher()
-    key = (TEST_DEPLOYMENT, "echo", 0)
+    key = (TEST_DEPLOYMENT, ECHO, 0)
     cleaning = asyncio.Event()
     task = asyncio.create_task(_fails_when_cleanup_is_cut(cleaning))
     await asyncio.sleep(0)

@@ -19,6 +19,7 @@ from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import DEFAULT_CONTROL_PORT
 from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.fixtures.keys import ECHO, PLANNER, RESEARCHER, WRITER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -45,8 +46,8 @@ def a2a_ports(created: dict) -> list[int]:
 def test_allocate_hands_out_distinct_ports_within_range():
     allocator = A2APortAllocator(port_range=(9100, 9199))
 
-    first = allocator.allocate(TEST_DEPLOYMENT, "planner")
-    second = allocator.allocate(TEST_DEPLOYMENT, "researcher")
+    first = allocator.allocate(TEST_DEPLOYMENT, PLANNER)
+    second = allocator.allocate(TEST_DEPLOYMENT, RESEARCHER)
 
     assert first != second
     assert {first, second} <= set(range(9100, 9200))
@@ -56,8 +57,8 @@ def test_allocate_is_stable_for_the_same_replica():
     """재기동이 범위를 갉아먹으면 오래 도는 배포에서 포트가 마른다."""
     allocator = A2APortAllocator(port_range=(9100, 9199))
 
-    assert allocator.allocate(TEST_DEPLOYMENT, "planner") == allocator.allocate(
-        TEST_DEPLOYMENT, "planner"
+    assert allocator.allocate(TEST_DEPLOYMENT, PLANNER) == allocator.allocate(
+        TEST_DEPLOYMENT, PLANNER
     )
     assert len(allocator.assigned) == 1
 
@@ -66,20 +67,20 @@ def test_replicas_of_one_agent_get_distinct_ports():
     """02 는 동일 manifest 의 N replica 를 허용한다 — 이름만으로 잡으면 둘 다 깨진다."""
     allocator = A2APortAllocator(port_range=(9100, 9199))
 
-    assert allocator.allocate(TEST_DEPLOYMENT, "planner", replica=0) != allocator.allocate(
-        TEST_DEPLOYMENT, "planner", replica=1
+    assert allocator.allocate(TEST_DEPLOYMENT, PLANNER, replica=0) != allocator.allocate(
+        TEST_DEPLOYMENT, PLANNER, replica=1
     )
 
 
 def test_released_port_returns_to_the_range():
     allocator = A2APortAllocator(port_range=(9100, 9101))
-    first = allocator.allocate(TEST_DEPLOYMENT, "planner")
-    allocator.allocate(TEST_DEPLOYMENT, "researcher")
+    first = allocator.allocate(TEST_DEPLOYMENT, PLANNER)
+    allocator.allocate(TEST_DEPLOYMENT, RESEARCHER)
 
-    allocator.release(TEST_DEPLOYMENT, "planner")
+    allocator.release(TEST_DEPLOYMENT, PLANNER)
 
     # 회수하지 않으면 범위가 소진되어 아래가 실패한다
-    assert allocator.allocate(TEST_DEPLOYMENT, "writer") == first
+    assert allocator.allocate(TEST_DEPLOYMENT, WRITER) == first
 
 
 def test_exhausted_range_fails_loudly():
@@ -104,9 +105,9 @@ async def test_launcher_assigns_a_port_to_an_a2a_agent():
     client = FakeDockerClient()
     allocator = A2APortAllocator(port_range=(9100, 9199))
 
-    await launcher(client, allocator).start(manifest("planner"), deployment=TEST_DEPLOYMENT)
+    await launcher(client, allocator).start(manifest(PLANNER), deployment=TEST_DEPLOYMENT)
 
-    assert a2a_ports(client.created[0]) == [allocator.assigned[f"{TEST_DEPLOYMENT}/planner/0"]]
+    assert a2a_ports(client.created[0]) == [allocator.assigned[f"{TEST_DEPLOYMENT}/{PLANNER}/0"]]
 
 
 async def test_launcher_leaves_non_a2a_agents_without_a_port():
@@ -114,7 +115,7 @@ async def test_launcher_leaves_non_a2a_agents_without_a_port():
     client = FakeDockerClient()
     allocator = A2APortAllocator(port_range=(9100, 9199))
 
-    await launcher(client, allocator).start(manifest("echo"), deployment=TEST_DEPLOYMENT)
+    await launcher(client, allocator).start(manifest(ECHO), deployment=TEST_DEPLOYMENT)
 
     assert a2a_ports(client.created[0]) == []
     assert allocator.assigned == {}
@@ -126,7 +127,7 @@ async def test_launcher_respects_an_explicit_port():
     allocator = A2APortAllocator(port_range=(9100, 9199))
 
     await launcher(client, allocator).start(
-        manifest("planner"), a2a_port=19102, deployment=TEST_DEPLOYMENT
+        manifest(PLANNER), a2a_port=19102, deployment=TEST_DEPLOYMENT
     )
 
     assert a2a_ports(client.created[0]) == [19102]
@@ -138,8 +139,8 @@ async def test_stopping_an_agent_returns_its_port():
     allocator = A2APortAllocator(port_range=(9100, 9199))
     agents = launcher(client, allocator)
 
-    await agents.start(manifest("planner"), deployment=TEST_DEPLOYMENT)
-    await agents.stop("planner", deployment=TEST_DEPLOYMENT)
+    await agents.start(manifest(PLANNER), deployment=TEST_DEPLOYMENT)
+    await agents.stop(PLANNER, deployment=TEST_DEPLOYMENT)
 
     assert allocator.assigned == {}
 
@@ -150,8 +151,8 @@ async def test_two_a2a_agents_do_not_share_a_port():
     allocator = A2APortAllocator(port_range=(9100, 9199))
     agents = launcher(client, allocator)
 
-    await agents.start(manifest("planner"), deployment=TEST_DEPLOYMENT)
-    await agents.start(manifest("researcher"), deployment=TEST_DEPLOYMENT)
+    await agents.start(manifest(PLANNER), deployment=TEST_DEPLOYMENT)
+    await agents.start(manifest(RESEARCHER), deployment=TEST_DEPLOYMENT)
 
     assert a2a_ports(client.created[0]) != a2a_ports(client.created[1])
 

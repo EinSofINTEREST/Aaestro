@@ -30,6 +30,7 @@ from aaestro.core.yamlio import NOT_UTF8, UNCONSTRUCTIBLE
 from aaestro.modules.registry import ModuleRegistry
 from aaestro.modules.skillset import SkillsetLoader
 from tests.fixtures.declarations import MARKER, REPO_ROOT, _edit, _repo_copy, _secret_manifest
+from tests.fixtures.keys import ECHO
 from tests.fixtures.subprocesses import assert_returncode, describe, run_process
 
 NOT_TEXT = b"token: \xff" + MARKER.encode() + b"\n"
@@ -216,7 +217,7 @@ def test_catalog_lists_an_unconstructible_file_as_a_problem_and_keeps_the_rest(
     """깨진 파일 하나가 목록을 무너뜨리지 않는다 — 예외가 올라오면 목록 API 가 500 이다."""
     content, reason = UNCONSTRUCTIBLE_CONTENT[case]
     root = _repo_copy(tmp_path)
-    broken = root / "agents/echo/manifest.yaml"
+    broken = root / f"agents/{ECHO}/manifest.yaml"
     broken.write_bytes(content)
     (root / SKILLSET).write_bytes(content)
     catalog = Catalog.under(root)
@@ -249,7 +250,7 @@ def test_entrypoint_reports_unconstructible_yaml_without_a_traceback(
 def test_cli_reports_unconstructible_yaml_without_a_traceback(tmp_path: Path):
     root = _repo_copy(tmp_path)
     content, reason = UNCONSTRUCTIBLE_CONTENT["int-tag"]
-    (root / "agents/echo/manifest.yaml").write_bytes(content)
+    (root / f"agents/{ECHO}/manifest.yaml").write_bytes(content)
 
     status = _cli(root, "--json", "status")
     validate = _cli(root, "--json", "validate")
@@ -275,7 +276,7 @@ def test_agentd_reports_a_broken_module_declaration_with_its_field(tmp_path: Pat
 
     result = _entrypoint(
         "agentd",
-        **{MANIFEST_ENV: str(root / "agents/echo/manifest.yaml"), "AAESTRO_ROOT": str(root)},
+        **{MANIFEST_ENV: str(root / f"agents/{ECHO}/manifest.yaml"), "AAESTRO_ROOT": str(root)},
     )
 
     line = _critical_line(result)
@@ -346,7 +347,7 @@ def test_bad_metrics_port_is_one_critical_line_without_a_traceback(
         "AAESTRO_ACCESS_URL": "http://x",
         "AAESTRO_ACCESS_ENFORCER_TOKEN": "y",
         # agentd 는 manifest 를 먼저 읽는다 — 멀쩡한 선언을 줘야 포트에서 실패한다
-        MANIFEST_ENV: str(REPO_ROOT / "agents/echo/manifest.yaml"),
+        MANIFEST_ENV: str(REPO_ROOT / f"agents/{ECHO}/manifest.yaml"),
     }
     code = f"from {ENTRYPOINTS.get(name, 'aaestro.egress.__main__')} import main; main()"
 

@@ -16,6 +16,7 @@ from aaestro.core.topology import GraphTopology
 from aaestro.deploy import validate_deployment
 from aaestro.modules.promptset import PromptsetManifest
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.keys import BY_NAME
 from tests.fixtures.secrets import FakeSecretSource
 from tests.fixtures.topologies import mission_dict
 
@@ -23,9 +24,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # 이 테스트가 읽는 파일 전부 — 하나만 확인하면 나머지 부재 시 skip 대신
 # FileNotFoundError 로 실패한다
 REFERENCE_FILES = (
-    *(f"agents/{name}/manifest.yaml" for name in ("planner", "researcher", "writer")),
+    *(f"agents/{BY_NAME[name]}/manifest.yaml" for name in ("planner", "researcher", "writer")),
     *(
-        f"graphs/{name}.yaml"
+        f"graphs/{BY_NAME[name]}.yaml"
         for name in ("research-pipeline", "feed-monitor", "memory-maintenance")
     ),
     "groups/research.yaml",
@@ -537,11 +538,11 @@ def test_reference_deployment_passes_every_check():
         return document
 
     manifests = {
-        name: AgentManifest.model_validate(load(f"agents/{name}/manifest.yaml"))
+        BY_NAME[name]: AgentManifest.model_validate(load(f"agents/{BY_NAME[name]}/manifest.yaml"))
         for name in ("planner", "researcher", "writer")
     }
     topologies = [
-        GraphTopology.model_validate(load(f"graphs/{name}.yaml"))
+        GraphTopology.model_validate(load(f"graphs/{BY_NAME[name]}.yaml"))
         for name in ("research-pipeline", "feed-monitor", "memory-maintenance")
     ]
     refs = {m.spec.promptset.ref for m in manifests.values()}

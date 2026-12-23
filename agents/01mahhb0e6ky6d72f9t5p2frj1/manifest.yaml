@@ -1,7 +1,8 @@
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: permission-agent
+  name: 01mahhb0e6ky6d72f9t5p2frj1
+  display_name: permission-agent
   version: 0.1.0
   description: 작업 에이전트의 실행 중 권한 확장 요청을 확장 상한 안에서 부여하는 권한 에이전트
 

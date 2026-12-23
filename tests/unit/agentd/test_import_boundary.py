@@ -13,6 +13,7 @@ from tests.fixtures.import_contract import (
     assert_no_forbidden_imports,
     modules_of,
 )
+from tests.fixtures.keys import PLANNER, RESEARCHER
 
 # 서버 · control plane 쪽 모듈 — 새 import 가 생기면 이 상수를 고치는 것이 곧 결정이다
 FORBIDDEN_INTERNAL = (
@@ -115,7 +116,7 @@ def test_credential_env_users_load_no_registry() -> None:
         assert registry_identity() == ("http://registry:8080", "identity")
 
         # 클라이언트는 세션을 열지 않고 조립만 한다 — 네트워크도 프로세스 기동도 없다
-        planner = Path({str(REPO_ROOT / "agents/planner/manifest.yaml")!r})
+        planner = Path({str(REPO_ROOT / f"agents/{PLANNER}/manifest.yaml")!r})
         doc = yaml.safe_load(planner.read_text("utf-8"))
         doc["spec"].pop("memory", None)
         doc["spec"]["a2a"] = {{"enabled": False}}
@@ -138,7 +139,7 @@ def test_decision_uses_resolve_without_control_plane_modules() -> None:
         from aaestro.modules.registry import ModuleRegistry
 
         root = Path({str(REPO_ROOT)!r})
-        doc = yaml.safe_load((root / "agents/researcher/manifest.yaml").read_text("utf-8"))
+        doc = yaml.safe_load((root / f"agents/{RESEARCHER}/manifest.yaml").read_text("utf-8"))
         doc["spec"]["decision"] = {{
             "provider": "jev",
             "model": "jev-1.13",

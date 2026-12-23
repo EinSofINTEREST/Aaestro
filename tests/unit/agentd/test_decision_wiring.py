@@ -20,9 +20,10 @@ from aaestro.core.agent import HealthState
 from aaestro.core.errors import AaestroError
 from aaestro.core.manifest import AgentManifest
 from aaestro.decision import DECISION_KIND_ENV, DECISION_TIMEOUT_ENV, DECISION_URL_ENV
+from tests.fixtures.keys import RESEARCHER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RESEARCHER = REPO_ROOT / "agents" / "researcher" / "manifest.yaml"
+RESEARCHER_MANIFEST = REPO_ROOT / "agents" / RESEARCHER / "manifest.yaml"
 PROXY = "http://aaestro-egress:8081/decision/jev"
 WIRED = {
     DECISION_URL_ENV: PROXY,
@@ -33,7 +34,7 @@ WIRED = {
 
 
 def deciding() -> AgentManifest:
-    doc = yaml.safe_load(RESEARCHER.read_text("utf-8"))
+    doc = yaml.safe_load(RESEARCHER_MANIFEST.read_text("utf-8"))
     doc["spec"]["decision"] = {
         "provider": "jev",
         "model": "jev-1.13",
@@ -56,7 +57,7 @@ async def test_build_executor_with_spec_decision_builds_the_provider_on_the_prox
 
     client = executor.decision
     assert client is not None
-    assert (client.agent, client.provider_kind, client.model) == ("researcher", "jev", "jev-1.13")
+    assert (client.agent, client.provider_kind, client.model) == (RESEARCHER, "jev", "jev-1.13")
     assert client.timeout_s == 3.0
     assert client.provider._endpoint == f"{PROXY}/v1/systemone"
     # 키가 아니라 신원을 싣는다 — 프록시가 떼고 운영자 키를 붙인다
@@ -68,7 +69,7 @@ async def test_build_executor_without_spec_decision_has_no_provider(monkeypatch)
     for name, value in WIRED.items():
         monkeypatch.setenv(name, value)
 
-    plain = AgentManifest.model_validate(yaml.safe_load(RESEARCHER.read_text("utf-8")))
+    plain = AgentManifest.model_validate(yaml.safe_load(RESEARCHER_MANIFEST.read_text("utf-8")))
 
     executor = await build_executor(plain)
 
@@ -83,7 +84,7 @@ def test_decision_client_without_the_proxy_wiring_warns_and_takes_the_original_p
     [warned] = [e for e in logs if e["event"].startswith("decision provider not wired")]
     assert (warned["log_level"], warned["agent"], warned["provider"]) == (
         "warning",
-        "researcher",
+        RESEARCHER,
         "jev",
     )
 
@@ -143,7 +144,7 @@ def test_decision_health_is_degraded_while_the_circuit_is_open():
 
 
 def with_uses(**uses) -> AgentManifest:
-    doc = yaml.safe_load(RESEARCHER.read_text("utf-8"))
+    doc = yaml.safe_load(RESEARCHER_MANIFEST.read_text("utf-8"))
     doc["spec"]["decision"] = {
         "provider": "jev",
         "model": "jev-1.13",
@@ -178,7 +179,7 @@ def test_decision_uses_resolves_questions_under_their_alias_names():
 
 
 def test_decision_uses_without_spec_decision_is_none():
-    plain = AgentManifest.model_validate(yaml.safe_load(RESEARCHER.read_text("utf-8")))
+    plain = AgentManifest.model_validate(yaml.safe_load(RESEARCHER_MANIFEST.read_text("utf-8")))
 
     assert decision_uses(plain, registry()) is None
 
