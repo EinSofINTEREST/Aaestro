@@ -9,6 +9,7 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
+import structlog
 from fastapi.testclient import TestClient
 from structlog.testing import capture_logs
 
@@ -16,6 +17,9 @@ from aaestro.agentd.__main__ import (
     CONTROL_PORT,
     ECHO_EXECUTOR,
     EXECUTOR_ENV,
+    _bind_identity,
+    _publish_identity,
+    _setup_observability,
     build_app,
     build_executor,
     load_manifest,
@@ -762,3 +766,103 @@ async def test_run_drains_in_flight_tasks_before_closing_the_wiring(monkeypatch)
     await agentd._run(manifest, None, agentd.Serving(token=None, bind_host="127.0.0.1"))
 
     assert order == ["serve", "drain", "shutdown"]
+
+
+@pytest.fixture
+def clean_contextvars():
+    structlog.contextvars.clear_contextvars()
+    yield
+    structlog.contextvars.clear_contextvars()
+
+
+def _identity_manifest(display_name: str | None) -> AgentManifest:
+    manifest = load_manifest(ECHO_MANIFEST)
+    metadata = manifest.metadata.model_copy(update={"display_name": display_name})
+    return manifest.model_copy(update={"metadata": metadata})
+
+
+def test_identity_with_display_name_binds_log_field_and_sets_info(clean_contextvars):
+    manifest = _identity_manifest("Mail Helper")
+    metrics = Metrics()
+
+    _bind_identity(manifest)
+    _publish_identity(manifest, metrics)
+
+    assert structlog.contextvars.get_contextvars() == {"agent_display_name": "Mail Helper"}
+    sample = metrics.registry.get_sample_value(
+        "aaestro_agent_info", {"agent": manifest.name, "display_name": "Mail Helper"}
+    )
+    assert sample == 1.0
+
+
+def test_identity_without_display_name_omits_field_and_falls_back_to_key(
+    clean_contextvars,
+):
+    manifest = _identity_manifest(None)
+    metrics = Metrics()
+
+    _bind_identity(manifest)
+    _publish_identity(manifest, metrics)
+
+    assert structlog.contextvars.get_contextvars() == {}
+    sample = metrics.registry.get_sample_value(
+        "aaestro_agent_info", {"agent": manifest.name, "display_name": manifest.name}
+    )
+    assert sample == 1.0
+
+
+def test_main_announces_the_display_name_to_the_serving_task(entry, clean_contextvars):
+    agentd, monkeypatch, _ = entry
+    monkeypatch.setenv("AAESTRO_ALLOW_UNAUTHENTICATED", "1")
+    monkeypatch.setenv(agentd.BIND_HOST_ENV, "127.0.0.1")
+    manifest = _identity_manifest("Mail Helper")
+    metrics = Metrics()
+    seen: dict[str, object] = {}
+
+    async def fake_run(*_args, **_kwargs):
+        # asyncio.run 이 만든 태스크 안에서 본다 — 서빙 로그가 보는 컨텍스트다
+        seen["fields"] = structlog.contextvars.get_contextvars()
+
+    monkeypatch.setattr(agentd, "load_manifest", lambda _path: manifest)
+    monkeypatch.setattr(agentd, "_setup_observability", lambda: metrics)
+    monkeypatch.setattr(agentd, "_run", fake_run)
+
+    agentd.main()
+
+    assert seen["fields"] == {"agent_display_name": "Mail Helper"}
+    assert (
+        metrics.registry.get_sample_value(
+            "aaestro_agent_info", {"agent": manifest.name, "display_name": "Mail Helper"}
+        )
+        == 1.0
+    )
+
+
+def test_bind_identity_without_display_name_drops_a_previously_bound_field(
+    clean_contextvars,
+):
+    _bind_identity(_identity_manifest("First"))
+
+    _bind_identity(_identity_manifest(None))
+
+    assert structlog.contextvars.get_contextvars() == {}
+
+
+def test_main_metrics_setup_failure_rejection_log_carries_display_name(entry, clean_contextvars):
+    agentd, monkeypatch, _ = entry
+    monkeypatch.setenv("AAESTRO_ALLOW_UNAUTHENTICATED", "1")
+    monkeypatch.setenv(agentd.BIND_HOST_ENV, "127.0.0.1")
+    monkeypatch.setenv(agentd.METRICS_PORT_ENV, "not-a-port")
+    monkeypatch.setattr(agentd, "load_manifest", lambda _path: _identity_manifest("Mail Helper"))
+    # 실제 포트 판정을 지나게 — entry 가 바꿔 둔 가짜를 되돌린다
+    monkeypatch.setattr(agentd, "_setup_observability", _setup_observability)
+
+    with (
+        capture_logs(processors=[structlog.contextvars.merge_contextvars]) as logs,
+        pytest.raises(SystemExit),
+    ):
+        agentd.main()
+
+    (line,) = [e for e in logs if e["log_level"] == "critical"]
+    assert line["event"] == "agent startup rejected"
+    assert line["agent_display_name"] == "Mail Helper"
