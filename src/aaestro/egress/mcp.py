@@ -308,21 +308,23 @@ class McpTermination:
         calls = self._tool_calls(agent, server, body)
         if isinstance(calls, Response):
             return calls
+        # 호스트 판정과 도구 판정을 모두 모은 뒤 ask 를 한 번에 붙잡는다 — 차례로 기다리면 보류
+        # 예산이 둘이 되어 agentd 의 도구 상한 (ask 상한 + 30초) 을 넘긴다
+        held: list[tuple[Verdict, ResourceKind, str, str]] = []
         if not upstream.sidecar:
             verdict = await self.access.decide(credential, ResourceKind.EGRESS, upstream.target)
             refused = self._refusal(verdict, ResourceKind.EGRESS, upstream.target)
             if self._held(verdict):
-                refused = await self._hold_all(
-                    request, [(verdict, ResourceKind.EGRESS, upstream.target, upstream.target)]
-                )
-                if refused is not None:
-                    # 요청 하나면 JSON-RPC 오류로 — SDK 가 비2xx 의 다른 본문은 일반 문구로 바꾼다
-                    return _refused(_parsed_or_none(body), refused)
-            if refused is not None:
+                held.append((verdict, ResourceKind.EGRESS, upstream.target, upstream.target))
+            elif refused is not None:
                 return _http_error(*refused)
-        denied = await self._decide_tools(request, credential, calls)
+        denied = await self._decide_tools(credential, calls, held)
         if denied is not None:
             return denied
+        refused = await self._hold_all(request, held)
+        if refused is not None:
+            # 요청 하나면 JSON-RPC 오류로 — SDK 가 비2xx 의 다른 본문은 일반 문구로 바꾼다
+            return _refused(_parsed_or_none(body), refused)
         return await self._forward(request, (agent, server, deployment), upstream, body)
 
     def _tool_calls(
@@ -364,13 +366,16 @@ class McpTermination:
         return calls
 
     async def _decide_tools(
-        self, request: Request, credential: str, calls: list[tuple[Any, str, str]]
+        self,
+        credential: str,
+        calls: list[tuple[Any, str, str]],
+        held: list[tuple[Verdict, ResourceKind, str, str]],
     ) -> Response | None:
         """``tools/call`` 마다 판정한다 — 하나라도 막히면 아무것도 보내지 않는다.
 
-        ``ask`` 는 거부가 하나도 없을 때만 붙잡는다 — 보내지 않을 묶음을 운영자에게 묻지 않는다.
+        ``ask`` 는 ``held`` 에 모으기만 한다 — 거부가 하나도 없을 때만 호출자가 붙잡는다 (보내지
+        않을 묶음을 운영자에게 묻지 않는다).
         """
-        held: list[tuple[Verdict, ResourceKind, str, str]] = []
         for _parsed, target, summary in calls:
             verdict = await self.access.decide(credential, ResourceKind.MCP_TOOL, target)
             refused = self._refusal(verdict, ResourceKind.MCP_TOOL, target)
@@ -378,8 +383,7 @@ class McpTermination:
                 held.append((verdict, ResourceKind.MCP_TOOL, target, summary))
             elif refused is not None:
                 return _refused(calls[0][0], refused)
-        refused = await self._hold_all(request, held)
-        return None if refused is None else _refused(calls[0][0], refused)
+        return None
 
     async def _hold_all(
         self, request: Request, held: list[tuple[Verdict, ResourceKind, str, str]]

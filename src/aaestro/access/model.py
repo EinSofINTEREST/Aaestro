@@ -17,12 +17,26 @@ from enum import StrEnum
 # 정의는 core/identifiers (manifest 도 쓴다) — 옛 import 경로를 위해 다시 내보낸다
 from aaestro.core.identifiers import MAX_TARGET_CHARS as MAX_TARGET_CHARS
 from aaestro.core.identifiers import target_is_valid as target_is_valid
+from aaestro.observability.logging import mask_secrets
 
 ACCESS_CREDENTIAL_ENV = "AAESTRO_ACCESS_CREDENTIAL"  # noqa: S105 — 키 이름이지 값이 아니다
 """에이전트 컨테이너에 주입되는 신원 자격의 env 이름 — 클라이언트도 읽으므로 모델에 둔다."""
 MAX_CREDENTIAL_CHARS = 512
 """레지스트리가 받는 자격의 최대 길이 (글자 수) — 강제 지점은 넘는 자격을 묻기 전에 거른다 (#775).
 호출자가 고른 값이 레지스트리 왕복 · 400 · WARN 을 만들지 못하게."""
+
+
+MAX_ASK_SUMMARY_CHARS = 1000
+"""보류 요약의 상한 — 신뢰하지 않는 글이라 가린 뒤에 자른다."""
+
+
+def ask_summary(text: str) -> str:
+    """가린 뒤에 자르고 짝 없는 surrogate 를 바꾼다 — 강제 지점과 레지스트리가 같이 쓴다.
+
+    자르고 가리면 ``token=`` 머리만 남은 값을 패턴이 잡지 못한다.
+    """
+    masked = str(mask_secrets(None, "", {"text": text})["text"])[:MAX_ASK_SUMMARY_CHARS]
+    return masked.encode("utf-8", "replace").decode()
 
 
 class ResourceKind(StrEnum):

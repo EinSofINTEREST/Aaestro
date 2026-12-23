@@ -8,7 +8,7 @@ import pytest
 import structlog.testing
 
 from aaestro.access.client import AskOutcome
-from aaestro.access.model import AskStatus, ResourceKind
+from aaestro.access.model import AskStatus, ResourceKind, ask_summary
 from aaestro.egress.mcp import CLIENT_GONE
 from tests.unit.egress.test_mcp import Identities, Server, client_for, post, termination
 
@@ -58,6 +58,51 @@ async def test_a_tool_without_approval_never_reaches_the_server(tmp_path, outcom
     if outcome.reason:
         assert outcome.reason in message, "운영자 사유가 에이전트에 닿지 않는다"
         assert all(outcome.reason not in str(entry) for entry in logs), "사유가 로그에 실렸다"
+
+
+async def test_a_key_cut_at_the_summary_limit_is_masked_before_it_is_cut(tmp_path):
+    """먼저 자르면 경계에 걸친 키 조각이 패턴의 최소 길이에 못 미쳐 가려지지 않는다."""
+    registry = Identities()
+    registry.asking.add("corp/search")
+    # 직렬화한 인자에서 키가 990번째 글자에 시작해 1000자 경계에 걸린다
+    await held(tmp_path, registry, asked_call("search", q="x" * 983 + "sk-ant-" + "A" * 30))
+
+    [(_agent, _kind, _target, sent)] = registry.held
+    assert "sk-ant-" not in sent, "키 조각이 보류 요약에 남았다"
+    # 레지스트리가 다시 가려도 (같은 함수) 조각은 되살아나지 않는다
+    assert "sk-ant-" not in ask_summary(sent)
+
+
+async def test_an_asked_host_and_an_asked_tool_are_held_together(tmp_path):
+    """차례로 기다리면 보류 예산이 둘이 되어 agentd 의 도구 상한을 넘긴다."""
+    registry = Identities()
+    registry.asking |= {"mcp.corp.example", "corp/search"}
+    gates = {target: asyncio.Event() for target in registry.asking}
+    registry.gates.update(gates)
+    request = asyncio.ensure_future(held(tmp_path, registry, asked_call("search")))
+    for _ in range(200):
+        if len(registry.held) == 2 or request.done():
+            break
+        await asyncio.sleep(0.01)
+    both = sorted((kind, target) for _a, kind, target, _s in registry.held)
+    # 결정 순서와 무관하다 — 도구 먼저 결정해도 호스트 결정을 기다린다
+    gates["corp/search"].set()
+    await asyncio.sleep(0)
+    gates["mcp.corp.example"].set()
+    response, server, _ = await request
+
+    assert both == [("egress", "mcp.corp.example"), ("mcp_tool", "corp/search")]
+    assert response.status_code == 200 and len(server.seen) == 1
+
+
+async def test_a_denied_host_holds_no_tool(tmp_path):
+    registry = Identities()
+    registry.asking.add("corp/search")
+    registry.allowed.discard("mcp.corp.example")
+    response, server, _ = await held(tmp_path, registry, asked_call("search"))
+
+    assert response.status_code == 403 and server.seen == []
+    assert registry.held == [], "보내지 않을 호출을 운영자에게 물었다"
 
 
 async def test_a_call_that_cannot_be_held_is_acc_002(tmp_path):

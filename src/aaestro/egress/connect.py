@@ -27,7 +27,13 @@ import structlog
 
 from aaestro.access.baselines import egress_target
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, AskStatus, ResourceKind, target_is_valid
+from aaestro.access.model import (
+    MAX_CREDENTIAL_CHARS,
+    AskStatus,
+    ResourceKind,
+    ask_summary,
+    target_is_valid,
+)
 from aaestro.core.errors import AaestroError
 
 if TYPE_CHECKING:
@@ -41,8 +47,6 @@ HEADER_TIMEOUT_S = 10.0
 CONNECT_TIMEOUT_S = 10.0
 PIPE_CHUNK_BYTES = 64 * 1024
 UNKNOWN_IDENTITY = "unknown-identity"
-ASK_SUMMARY_MAX_CHARS = 1000
-"""보류 요약의 상한 — 레지스트리도 같은 길이로 자른다 (``MAX_ASK_SUMMARY_CHARS``)."""
 RESERVED_TLD = "invalid"
 """RFC 2606 예약 TLD — 정당한 목적지가 될 수 없다.
 
@@ -92,8 +96,9 @@ async def hold(
               "decision": verdict.decision, "decision_source": verdict.source.value}  # fmt: skip
     started = time.monotonic()
     try:
+        # 레지스트리와 같은 함수로 가린 뒤 자른다 — 먼저 자르면 경계에 걸친 키 조각이 남는다
         pending_id, _deadline = await access.create_pending(
-            verdict.agent or "", kind, target, summary[:ASK_SUMMARY_MAX_CHARS]
+            verdict.agent or "", kind, target, ask_summary(summary)
         )
     except AaestroError as err:
         log.warning("access ask not held", error_code=err.code, **fields)

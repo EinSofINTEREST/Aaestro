@@ -44,13 +44,13 @@ from aaestro.access.model import (
     PendingAsk,
     ResourceKind,
     Rule,
+    ask_summary,
     mode_problem,
 )
 from aaestro.access.store import Identity, Ticket, VerifiedTicket
 from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, AccessCeiling
-from aaestro.observability.logging import mask_secrets
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -72,9 +72,6 @@ UNKNOWN_TARGET = "unknown"
 
 DEFAULT_ASK_TIMEOUT_S = 300.0
 """보류 (#1072) 의 마감 기본값 — 설정 ``access.ask_timeout_s`` 가 덮는다."""
-
-MAX_ASK_SUMMARY_CHARS = 1000
-"""보류 요약의 상한 — 신뢰하지 않는 글이라 가린 뒤에 자른다."""
 
 PENDING_POLL_S = 1.0
 """보류 대기가 저장소를 다시 읽는 간격 — 다른 프로세스의 결정은 이벤트가 깨우지 않는다."""
@@ -696,7 +693,7 @@ class AccessRegistry:
             agent=agent,
             kind=kind,
             target=target,
-            summary=_untrusted_summary(summary),
+            summary=ask_summary(summary),
             claimed_run_id=claimed_run_id,
             created_at=now,
             deadline=now + self.ask_timeout_s,
@@ -1116,15 +1113,6 @@ def _not_decidable() -> AaestroError:
 ACC_004_CATEGORY = ErrorCategory.FORBIDDEN
 """``ACC_004`` 의 카테고리 — 접근 도메인의 비재시도 거절이라 ACC_003 과 같은 결. HTTP 409 는
 ``http_errors.CODE_STATUS`` 가 덮는다 (GRAPH_006 · RT_010 과 같은 방식)."""
-
-
-def _untrusted_summary(text: str) -> str:
-    """가린 뒤에 자르고 짝 없는 surrogate 를 바꾼다.
-
-    자르고 가리면 ``token=`` 머리만 남은 값을 패턴이 잡지 못한다.
-    """
-    masked = str(mask_secrets(None, "", {"text": text})["text"])[:MAX_ASK_SUMMARY_CHARS]
-    return masked.encode("utf-8", "replace").decode()
 
 
 def _legacy_revocation(rule: Rule, kind: ResourceKind, target: str) -> bool:
