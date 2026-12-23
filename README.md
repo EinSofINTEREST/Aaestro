@@ -121,6 +121,9 @@ uv run aaestro <command>          # or `aaestro` inside an activated venv
 | `aaestro agent-tasks [<agent>]` | list the tasks running on deployed agents |
 | `aaestro agent-steer <agent> "<text>" [--task <ref>]` | queue an instruction for one running task of an agent — prints a steer id |
 | `aaestro agent-steer-status <agent> <steer id>` | show whether that instruction was applied or dropped |
+| `aaestro invite-create [--days N]` | issue a signup invite code (default 7 days, 1 to 30) — the code is printed once |
+| `aaestro invite-list` / `invite-revoke <id>` | list invites (no codes) / revoke an unused invite |
+| `aaestro account-list` / `account-deactivate <name>` / `account-activate <name>` | list signed-up accounts / deactivate (ends sessions) / activate |
 
 `--json` (before the subcommand) switches to machine-readable output; `--root` points at a
 repository other than the working directory.

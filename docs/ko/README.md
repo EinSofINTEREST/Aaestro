@@ -113,6 +113,9 @@ uv run aaestro <command>          # venv 를 활성화했다면 그냥 `aaestro`
 | `aaestro agent-tasks [<agent>]` | 배포된 에이전트에서 진행 중인 태스크 목록 |
 | `aaestro agent-steer <agent> "<text>" [--task <ref>]` | 에이전트의 진행 중 태스크 하나에 지시 추가 — steer id 를 출력 |
 | `aaestro agent-steer-status <agent> <steer id>` | 그 지시가 반영됐는지 버려졌는지 확인 |
+| `aaestro invite-create [--days N]` | 가입 초대 코드 발급 (기본 7일, 1 ~ 30) — 코드는 한 번만 출력 |
+| `aaestro invite-list` / `invite-revoke <id>` | 초대 목록 (코드 없음) / 쓰지 않은 초대 폐기 |
+| `aaestro account-list` / `account-deactivate <name>` / `account-activate <name>` | 가입 계정 목록 / 비활성화 (세션 종료) / 활성화 |
 
 `--json` (서브커맨드 앞에) 은 기계 판독 출력으로, `--root` 는 작업 디렉토리가 아닌 다른
 저장소를 가리킬 때 씁니다.

@@ -145,19 +145,50 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
   `login_users_file` 이나 `control_token` 없는 `account_store` 를 거절한다 (`CFG_001` — 토큰 없는
   control plane 은 자격 없는 요청에도 운영자 라우트를 연다).
 - 초대 코드는 한 번 쓰고, 발급할 때 정한 시각에 만료된다 (기본 7일, 최대 30일). 이름에 묶이지 않는다.
-  sha256 만 저장하고 코드는 256비트 난수다. 코드를 발급하는 API · CLI 는 아직 없다 — 저장소 메서드
-  `issue_invite` 뿐이다.
-- 답: 모르는 · 쓴 · 만료된 코드는 한 가지 `401` `{"detail": "invalid invite code"}` 이고, 이미 있는 이름
+  sha256 만 저장하고 코드는 256비트 난수다. 운영자는 아래 관리 라우트로 코드를 발급 · 폐기한다 (#1105).
+- 답: 모르는 · 쓴 · 만료된 · 폐기된 코드는 한 가지 `401` `{"detail": "invalid invite code"}` 이고, 이미 있는 이름
   (저장소든 계정 파일이든) 은 `409` `{"detail": "username is taken"}` 이다 — 코드가 유효할 때만 보므로
   코드 없는 호출자는 운영자 이름을 알아내지 못한다. `orchestrator.signup_max_accounts` (기본 100) 를 넘는
   가입은 `403` `{"detail": "signup limit reached"}` 다. 거절된 가입은 코드를 쓰지 않고, 같은 코드의 가입
   둘 중 하나만 성공한다.
-- 이름은 계정 파일 규칙 (`[a-z0-9_.-]{1,64}`), 비밀번호는 12 ~ 1024자, 코드는 128자까지이고 그 밖은
+- 이름은 계정 파일 규칙 (`[a-z0-9_.-]{1,64}`) 이되 `.` 과 `..` 는 받지 않고 (계정 관리 라우트의 경로 segment 가 된다), 비밀번호는 12 ~ 1024자, 코드는 128자까지이고 그 밖은
   `VAL_002` 다. 가입은 로그인의 방어를 함께 쓴다 — 요청 헤더, 이름별 실패 수 (가입은 성공할 때까지 실패로
   센다), 동시 해시 네 개 상한과 같은 두 `429`. 비밀번호를 코드 검사보다 먼저 해시하므로 걸린 시간이 코드의
   유효 여부를 가르지 않는다.
 - 로그는 `signup succeeded` (`username`) 와 `signup refused` (`reason`, `username` 은 `unknown`) 다.
   비밀번호 · 코드 · 쿠키는 싣지 않는다.
+
+**초대 · 계정 관리 (#1105).** 운영자 라우트다 (control plane 토큰 또는 `operator` 세션). `user` 세션과 자격
+없는 요청은 같은 `401` 을 받는다. `orchestrator.account_store` 가 있을 때만 있고, 없으면 다른 없는 라우트와
+같이 코드 없는 `404` 다.
+
+| 라우트 | 본문 → 답 |
+|---|---|
+| `POST /v1/invites` | `{ttl_s?}` → `201` `{id, code, expires_at}`. `ttl_s` 는 정수, 기본 7일, 최대 30일이고 어기면 `VAL_002`. |
+| `GET /v1/invites` | → `{invites: [{id, created_at, expires_at, state, used_by, used_at}]}`. `state` 는 `unused` · `used` · `expired` · `revoked` 이고 코드와 해시는 나오지 않는다. |
+| `POST /v1/invites/{id}/revoke` | → `200` `{id, state}`. |
+| `GET /v1/accounts` | → `{accounts: [{name, status, created_at}]}`. |
+| `POST /v1/accounts/{name}/deactivate` · `/activate` | → `200` `{name, status}`. |
+
+- 코드 원문은 `POST /v1/invites` 의 답에만 나오고 서버는 해시만 저장한다. `id` (16 hex) 로 다른 라우트가
+  초대를 가리킨다.
+- 폐기는 행을 지우지 않고 표시를 남긴다. 이미 쓴 코드는 `VAL_002` (`reason: already_used`), 이미 폐기됐거나
+  만료된 코드는 `200` (만료된 코드는 `expired` 그대로), 모르는 id 는 `NF_001`, 16 hex 가 아닌 id 는 `VAL_002`
+  다. 폐기된 코드로 가입하면 모르는 코드와 같다 (`401`).
+- 비활성화하면 그 사용자의 세션이 즉시 거절된다 — 이 프로세스든 다른 control plane 프로세스든 같다. `user`
+  세션은 요청마다 저장소에서 계정 상태를 확인한다. 다시 활성화해도 옛 세션은 살아나지 않고 사용자는 새로
+  로그인한다. 비활성 계정의 로그인은 모르는 계정과 같은 응답으로 거절된다. 저장소를 읽지 못하면 `user` 세션을
+  거절한다 (fail closed) — `operator` 세션과 토큰은 영향이 없다.
+- 비활성 계정도 `signup_max_accounts` 에 계속 세고 이름도 계속 점유한다. 두 전환 모두 상태가 같아도 `200` 이고,
+  저장소에 없는 이름은 — 계정 파일의 운영자 이름도 — `NF_001` 이다.
+- 비활성화는 run 을 drain 하거나 배포를 해체하지 않는다 — 그 사용자가 제출한 것은 남는다 (정리는 #1115).
+- 로그: `invite issued` · `invite revoked` 는 초대 `id`, `account status changed` 는 `username` · `status` 를
+  싣는다. 코드 · 해시는 싣지 않는다.
+- CLI: `aaestro invite-create [--days N]` (기본 7, 1 ~ 30), `invite-list`, `invite-revoke ID`, `account-list`,
+  `account-deactivate NAME`, `account-activate NAME` — 모두 `--control-url` · `--control-token` 을 받는다.
+  `invite-create` 는 코드를 한 번만 출력한다. 다시 볼 방법이 없으니 바로 전달한다.
+- 업그레이드: #1104 로 만든 계정 저장소 파일에는 초대 `id` · 폐기 컬럼과 계정의 세션 세대 컬럼이 없어 관리
+  라우트 · 가입 · user 로그인이 실패한다. 이 단계에서는 이주가 없다 — 새 파일로 시작한다.
 
 유효한 자격이 있으면 어떤 라우트에도 맞지 않는 경로는 FastAPI 기본 `404`
 `{"detail": "Not Found"}` 이고 코드가 **없다** — 기존 동작이며 의도다: 코드 없는 `404` 는 "그
