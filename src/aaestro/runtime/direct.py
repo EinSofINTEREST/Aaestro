@@ -26,6 +26,7 @@ from aaestro.core.agent import (
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.events import DoneEvent, ErrorEvent
+from aaestro.core.identifiers import new_ulid
 from aaestro.core.manifest import NAME_PATTERN
 
 if TYPE_CHECKING:
@@ -177,7 +178,7 @@ class DirectDispatcher:
                 agent=agent,
             )
         client = self._launcher.route(agent, deployment=deployment)
-        run_id = f"{DIRECT_RUN_PREFIX}{uuid4().hex}"
+        run_id = f"{DIRECT_RUN_PREFIX}{new_ulid()}"
         request = TaskRequest(
             task_id=str(uuid4()),
             run_id=run_id,

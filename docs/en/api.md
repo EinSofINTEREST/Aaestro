@@ -687,7 +687,7 @@ a fallback equal to the primary is refused.
 
 ```json
 {
-  "deployment_id": "dep-2fc94a0b5f24",
+  "deployment_id": "01jfz6k8q3m9v2x7c4t5r8n0wd",
   "graph": "research-pipeline",
   "version": "1.0.0",
   "status": "ready",
@@ -1009,7 +1009,7 @@ a run takes a `deployment_id` — never an address.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-  -d '{"deployment_id": "dep-2fc94a0b5f24", "input": {"query": "..."}}' \
+  -d '{"deployment_id": "01jfz6k8q3m9v2x7c4t5r8n0wd", "input": {"query": "..."}}' \
   http://127.0.0.1:8700/v1/runs
 ```
 
@@ -1017,7 +1017,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 nobody:
 
 ```json
-{"run_id": "run-a2bce8e90f40", "graph": "research-pipeline", "mode": "mission",
+{"run_id": "01jfz6m2h5x8a4b9pe3dq7ysvr", "graph": "research-pipeline", "mode": "mission",
  "status": "running", "iteration": 0, "failure_streak": 0,
  "drain_requested": false, "updated_at": "..."}
 ```
@@ -1154,7 +1154,7 @@ run, the list also shows the copied input point of the iteration that was forked
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" \
-  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/checkpoints
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/checkpoints
 ```
 
 `200`, an array. Each item:
@@ -1182,14 +1182,14 @@ do not change, and it can be forked while it is still running.
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"checkpoint": "1ef4…", "state_patch": {"plan": "use the 2024 figures"}}' \
-  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/fork
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/fork
 ```
 
 | Field | |
 |---|---|
 | `checkpoint` | A checkpoint id from the list above. Required. |
 | `state_patch` | An object merged **shallowly** into the checkpoint's state — each key replaces that channel's value whole. The value stored is the one the state schema produced (a boolean field given `"no"` holds `false`). Defaults to `{}`. |
-| `run_id` | The new run's id. Omit it for `run-<12 hex>`. The same rules as run submission: a well-formed identifier, no `direct-` prefix (`VAL_002`), and a run id that already has a record is `409` (`GRAPH_006`). |
+| `run_id` | The new run's id. Omit it for a ULID. The same rules as run submission: a well-formed identifier, no `direct-` prefix (`VAL_002`), and a run id that already has a record is `409` (`GRAPH_006`). |
 | `iteration` | Service runs only: the iteration whose checkpoints to search (an integer ≥ 0). Given for a mission run it is `400` (`VAL_002`). Optional. |
 | `inherit_run_memory` | `true` lets the fork run read the original run's run-scope spaces **read-only**, as `origin.<original alias>` (see below). Defaults to `false`: no inheritance. |
 
@@ -1197,9 +1197,9 @@ An unknown key in the body is `400` (`VAL_002`). The answer is `202` and the run
 **new** run, plus `forked_from`:
 
 ```json
-{"run_id": "run-3c91d0a7b2e4", "status": "running", "…": "…",
- "forked_from": {"run_id": "run-a2bce8e90f40", "checkpoint": "1ef4…"},
- "inherited_memory": {"origin.scratch": "run:run-a2bce8e90f40:scratch"}}
+{"run_id": "01jfz7c0n4t6w1ke8gjr5mhzxa", "status": "running", "…": "…",
+ "forked_from": {"run_id": "01jfz6m2h5x8a4b9pe3dq7ysvr", "checkpoint": "1ef4…"},
+ "inherited_memory": {"origin.scratch": "run:01jfz6m2h5x8a4b9pe3dq7ysvr:scratch"}}
 ```
 
 `inherited_memory` maps each exposed alias to the original space id, and is `{}` when the fork
@@ -1276,7 +1276,7 @@ Shows the approval gate a run waits on, with a preview of the state to decide on
 `waiting_human`; a node that declares `approval: after` stops after it runs, its output held until the decision.
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/gate
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/gate
 ```
 
 The answer carries `run_id`, `gate_id`, `node_id`, `kind`, `iteration`, `requested_at`, `deadline` (set only
@@ -1295,7 +1295,7 @@ Records a human decision on the gate a run waits on, and returns at once.
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"gate_id": "…", "verdict": "edit", "by": "alice", "state_patch": {"plan": "use 2024"}}' \
-  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/decisions
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/decisions
 ```
 
 | Field | |
@@ -1337,7 +1337,7 @@ already in.
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"text": "Use the 2024 figures, not 2023.", "by": "alice"}' \
-  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/steer
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/steer
 ```
 
 | Field | |
@@ -1349,7 +1349,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 `202` — the instruction is **queued, not applied**:
 
 ```json
-{"run_id": "run-a2bce8e90f40", "node": "researcher", "task_id": "…",
+{"run_id": "01jfz6m2h5x8a4b9pe3dq7ysvr", "node": "researcher", "task_id": "…",
  "agent": "researcher", "steer_id": "…", "status": "queued"}
 ```
 
@@ -1696,7 +1696,7 @@ refused (`RT_010`, below) until it names one. It is a query parameter, not a bod
 rule below is unchanged.
 
 Any other key — `task_id`, `run_id`, `node_id`, `trace`, `caller`, a model or tool timeout — is
-`400` (`VAL_002`). The agent receives a task whose `run_id` is `direct-<hex>`, whose `task_id` is
+`400` (`VAL_002`). The agent receives a task whose `run_id` is `direct-<ulid>`, whose `task_id` is
 a fresh UUID, with `node_id` `null` (so the promptset's `default` template renders) and no graph in
 its trace (agent metrics label it `graph="direct"`). The agent's own failures — a missing
 `default` template, a model error — come back as a `failed` result, not as an HTTP error.
@@ -2016,7 +2016,7 @@ point can cache the refusal like any other answer.
 ```
 
 ```json
-{"agent": "researcher", "deployment_id": "dep-2fc94a0b5f24", "version": 42}
+{"agent": "researcher", "deployment_id": "01jfz6k8q3m9v2x7c4t5r8n0wd", "version": 42}
 ```
 
 An enforcement point that must resolve a name before it can ask for a decision — the Memory
@@ -2133,6 +2133,53 @@ Marks an allowed target as needing a human approval (#1071): its decisions becom
 next request, with no redeploy. Same body, credential and record as a revocation — `201` with
 `effect: "ask"`, `decided_by: "operator"`. Only `mcp_tool` and `egress` can be asked; any other
 kind is `400` (`VAL_002`). Lift it with `DELETE /v1/access/rules/{rule_id}`.
+
+### `POST /v1/access/pending` — enforcement point
+
+```json
+{"agent": "researcher", "kind": "mcp_tool", "target": "mail/send",
+ "summary": "to: ops@example.com, subject: weekly report", "claimed_run_id": "run-42"}
+```
+
+Records a call the enforcement point holds because its decision is `ask` (#1072). `201` with the
+held call: `pending_id` (issued by the registry), `agent`, `kind`, `target`, `summary`,
+`claimed_run_id`, `created_at`, `deadline`, `status: "pending"` and empty `decided_by` ·
+`decided_at` · `reason`. The deadline is `created_at` plus the registry setting
+`access.ask_timeout_s` (default 300) — the caller does not choose it. Only `mcp_tool` and `egress`
+can be held (`400` `VAL_002`). `summary` is untrusted text: the registry masks secret-looking
+values, cuts it to 1000 characters and never logs it. `claimed_run_id` is what agentd **claims** —
+it is not authenticated and not checked against the run store; it is a hint for the operator.
+Identifiers follow the usual rule and a bad one is `400` (`VAL_002`) without the value.
+
+### `POST /v1/access/pending/wait` — enforcement point
+
+```json
+{"pending_id": "8c1e…", "wait_s": 25}
+```
+
+Long poll: answers with the held call once it is decided, when its deadline passes (it is then
+`expired`, `decided_by: "system:timeout"`), or after `wait_s` (positive, at most 30) with the call
+still `pending`. The id is in the body so the path stays fixed. An unknown id is `404` (`NF_001`).
+
+### `GET /v1/access/pending` — operator
+
+The calls still waiting for a decision (`status: "pending"`), oldest first, as
+`{"pending": [...]}`. Calls past their deadline are marked `expired` before the list is read and
+drop out of it, as do decided calls — there is no background sweeper; listing, deciding and
+waiting expire lazily.
+
+### `POST /v1/access/pending/{pending_id}/decisions` — operator
+
+```json
+{"verdict": "approve", "reason": "expected weekly mail"}
+```
+
+Approves or denies a held call (`verdict`: `approve` | `deny`; `reason` optional, at most 1000
+characters, no control characters, never logged). `200` with the settled call (`decided_by:
+"operator"`). The update is conditional: of two decisions only one wins, and the other — like a
+decision on a call already decided or expired — is `409` (`ACC_004`). An unknown id is `404`
+(`NF_001`). Each outcome counts once in `aaestro_access_asks_total{resource, outcome}` and logs
+`access ask decided`.
 
 ### `DELETE /v1/access/rules/{rule_id}` — operator
 

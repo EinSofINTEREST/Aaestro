@@ -22,7 +22,11 @@ from tests.fixtures.access import STEWARD, access_workspace
 REPO_ROOT = Path(__file__).resolve().parents[3]
 CONTROL = "control-token"
 HEADING = re.compile(r"^### `(GET|POST|DELETE) (/v1/access/[^`?]+)[^`]*`", re.MULTILINE)
-SAMPLES = {"{name}": "worker", "{rule_id}": "rule-does-not-exist"}
+SAMPLES = {
+    "{name}": "worker",
+    "{rule_id}": "rule-does-not-exist",
+    "{pending_id}": "pending-does-not-exist",
+}
 
 
 def documented(page: Path) -> set[tuple[str, str]]:

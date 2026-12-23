@@ -27,7 +27,8 @@ from typing import TYPE_CHECKING, Any, Final
 import httpx
 import structlog
 
-from aaestro.access.model import Mode, ResourceKind
+from aaestro.access.model import AskStatus, Mode, ResourceKind
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 if TYPE_CHECKING:
     from aaestro.observability.metrics import Metrics
@@ -42,6 +43,8 @@ RECHECK_S = 2.0
 REQUEST_TIMEOUT_S = 2.0
 FEED_WAIT_S = 25.0
 """변경 알림 긴 폴링 한 번의 대기 — 레지스트리 상한(30초)보다 짧게."""
+PENDING_WAIT_S = 25.0
+"""보류 대기 (#1072) 한 번의 긴 폴링 — 레지스트리 상한 (30초) 보다 짧게."""
 MAX_CACHED_RUNS = 1024
 """run 참여 캐시의 상한 (LRU) — run id 는 요청 헤더가 고르므로 상한 없이는 요청 수만큼 자란다
 (#610). 값은 다른 기억 상한 (``REMEMBERED_RESULTS`` · ``REMEMBERED_ANSWERS``) 과 같다."""
@@ -444,6 +447,74 @@ class AccessClient:
         self._count(ResourceKind.A2A, verdict)
         return verdict
 
+    # --- 보류 (#1072) ------------------------------------------------------------
+
+    async def create_pending(
+        self,
+        agent: str,
+        kind: ResourceKind,
+        target: str,
+        summary: str,
+        claimed_run_id: str | None = None,
+    ) -> tuple[str, float]:
+        """Record a held call and return its id and deadline.
+
+        캐시하지 않는다. ``claimed_run_id`` 는 agentd 의 주장 그대로 넘긴다 (인증된 값이 아니다).
+
+        Raises:
+            AaestroError: NETWORK/``ACC_002`` if the registry is unreachable or refuses.
+        """
+        try:
+            body = await self._post(
+                "/v1/access/pending",
+                {
+                    "agent": agent,
+                    "kind": kind.value,
+                    "target": target,
+                    "summary": summary,
+                    "claimed_run_id": claimed_run_id,
+                },
+            )
+            pending_id = _need(body, "pending_id")
+            if not isinstance(pending_id, str):
+                raise _MalformedAnswerError("pending_id")
+            return pending_id, _finite(_need(body, "deadline"))
+        except (_UnreachableError, _RejectedError, _RefusedError, _MalformedAnswerError) as err:
+            raise AaestroError(
+                category=ErrorCategory.NETWORK,
+                code=ErrorCode.ACC_002,
+                message="access registry could not hold the call",
+                retryable=True,
+            ) from err
+
+    async def await_decision(self, pending_id: str) -> AskStatus:
+        """Wait for the operator's decision — 닿지 않거나 답이 틀리면 **거부** 다 (fail closed).
+
+        결정 · 만료가 올 때까지 긴 폴링을 잇는다. 레지스트리가 마감이 지난 뒤에도 ``pending`` 이라
+        답하면 (시계 차이) 기다리지 않고 거부한다.
+        """
+        while True:
+            try:
+                body = await self._post(
+                    "/v1/access/pending/wait",
+                    {"pending_id": pending_id, "wait_s": PENDING_WAIT_S},
+                    read_s=PENDING_WAIT_S + REQUEST_TIMEOUT_S,
+                )
+                status = AskStatus(_need(body, "status"))
+                deadline = _finite(_need(body, "deadline"))
+            except (
+                _UnreachableError,
+                _RejectedError,
+                _RefusedError,
+                _MalformedAnswerError,
+                ValueError,
+            ):
+                return AskStatus.DENIED
+            if status is not AskStatus.PENDING:
+                return status
+            if self.clock() >= deadline:
+                return AskStatus.DENIED
+
     # --- 변경 알림 ------------------------------------------------------------
 
     async def watch(self) -> None:
@@ -574,9 +645,16 @@ class AccessClient:
                 component=self.component
             ).inc()
 
-    async def _post(self, path: str, body: dict[str, Any]) -> dict[str, Any]:
+    async def _post(
+        self, path: str, body: dict[str, Any], *, read_s: float | None = None
+    ) -> dict[str, Any]:
         try:
-            response = await self._client().post(path, json=body, headers=self._headers())
+            response = await self._client().post(
+                path,
+                json=body,
+                headers=self._headers(),
+                timeout=httpx.USE_CLIENT_DEFAULT if read_s is None else read_s,
+            )
             response.raise_for_status()
             return _json(response)
         except (httpx.HTTPError, _MalformedAnswerError) as err:

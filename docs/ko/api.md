@@ -629,7 +629,7 @@ primary 와 같은 fallback 은 거절됩니다.
 
 ```json
 {
-  "deployment_id": "dep-2fc94a0b5f24",
+  "deployment_id": "01jfz6k8q3m9v2x7c4t5r8n0wd",
   "graph": "research-pipeline",
   "version": "1.0.0",
   "status": "ready",
@@ -914,7 +914,7 @@ Run 은 배포된 그래프를 구동한다. 배포가 에이전트의 위치를
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
-  -d '{"deployment_id": "dep-2fc94a0b5f24", "input": {"query": "..."}}' \
+  -d '{"deployment_id": "01jfz6k8q3m9v2x7c4t5r8n0wd", "input": {"query": "..."}}' \
   http://127.0.0.1:8700/v1/runs
 ```
 
@@ -922,7 +922,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 도움이 되지 않는다:
 
 ```json
-{"run_id": "run-a2bce8e90f40", "graph": "research-pipeline", "mode": "mission",
+{"run_id": "01jfz6m2h5x8a4b9pe3dq7ysvr", "graph": "research-pipeline", "mode": "mission",
  "status": "running", "iteration": 0, "failure_streak": 0,
  "drain_requested": false, "updated_at": "..."}
 ```
@@ -1042,7 +1042,7 @@ service run 전용) 을 주면 그 iteration 만 나열한다. service run 을 f
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" \
-  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/checkpoints
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/checkpoints
 ```
 
 `200`, 배열이다. 항목:
@@ -1068,23 +1068,23 @@ fork 는 원본을 건드리지 않는다 — 원본의 기록 · checkpoint 는
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"checkpoint": "1ef4…", "state_patch": {"plan": "use the 2024 figures"}}' \
-  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/fork
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/fork
 ```
 
 | 필드 | |
 |---|---|
 | `checkpoint` | 위 목록의 checkpoint id. 필수. |
 | `state_patch` | checkpoint 의 state 에 **얕게** 병합되는 객체 — 각 키가 그 채널의 값을 통째로 바꾼다. 저장되는 값은 state schema 가 변환한 값이다 (불리언 필드에 `"no"` 를 주면 `false` 가 저장된다). 기본 `{}`. |
-| `run_id` | 새 run 의 id. 생략하면 `run-<12 hex>`. run 제출과 같은 규칙이다: 올바른 식별자, `direct-` 접두사 금지 (`VAL_002`), 이미 기록이 있는 run id 는 `409` (`GRAPH_006`). |
+| `run_id` | 새 run 의 id. 생략하면 ULID. run 제출과 같은 규칙이다: 올바른 식별자, `direct-` 접두사 금지 (`VAL_002`), 이미 기록이 있는 run id 는 `409` (`GRAPH_006`). |
 | `iteration` | service run 전용: checkpoint 를 찾을 iteration (정수 ≥ 0). mission run 에 주면 `400` (`VAL_002`). 선택. |
 | `inherit_run_memory` | `true` 면 fork run 이 원본 run 의 run scope space 를 `origin.<원본 별칭>` 으로 **읽기 전용** 으로 읽는다 (아래). 기본 `false`: 상속 없음. |
 
 본문의 모르는 키는 `400` (`VAL_002`) 이다. 답은 `202` 와 **새** run 의 run view 에 `forked_from` 을 더한 것이다:
 
 ```json
-{"run_id": "run-3c91d0a7b2e4", "status": "running", "…": "…",
- "forked_from": {"run_id": "run-a2bce8e90f40", "checkpoint": "1ef4…"},
- "inherited_memory": {"origin.scratch": "run:run-a2bce8e90f40:scratch"}}
+{"run_id": "01jfz7c0n4t6w1ke8gjr5mhzxa", "status": "running", "…": "…",
+ "forked_from": {"run_id": "01jfz6m2h5x8a4b9pe3dq7ysvr", "checkpoint": "1ef4…"},
+ "inherited_memory": {"origin.scratch": "run:01jfz6m2h5x8a4b9pe3dq7ysvr:scratch"}}
 ```
 
 `inherited_memory` 는 노출 별칭 → 원본 space id 이고, 상속하지 않았으면 `{}` 다. fork 답에만 실린다.
@@ -1149,7 +1149,7 @@ run 이 기다리는 승인 게이트와 결정할 state 의 미리보기를 보
 `approval: after` 를 선언한 노드는 실행된 뒤 멈추고 그 출력을 결정까지 보류한다.
 
 ```bash
-curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/gate
+curl -H "Authorization: Bearer $TOKEN" http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/gate
 ```
 
 응답은 `run_id`, `gate_id`, `node_id`, `kind`, `iteration`, `requested_at`, `deadline` (노드가
@@ -1167,7 +1167,7 @@ run 이 기다리는 게이트에 사람의 결정을 기록하고 즉시 돌아
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"gate_id": "…", "verdict": "edit", "by": "alice", "state_patch": {"plan": "use 2024"}}' \
-  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/decisions
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/decisions
 ```
 
 | 필드 | |
@@ -1206,7 +1206,7 @@ run 이 실행 중인 태스크의 방향을 **지금까지의 작업을 버리�
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"text": "2023 이 아니라 2024 수치를 쓴다.", "by": "alice"}' \
-  http://127.0.0.1:8700/v1/runs/run-a2bce8e90f40/steer
+  http://127.0.0.1:8700/v1/runs/01jfz6m2h5x8a4b9pe3dq7ysvr/steer
 ```
 
 | 필드 | |
@@ -1218,7 +1218,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 `202` — 지시는 **접수된 것이지 반영된 것이 아니다**:
 
 ```json
-{"run_id": "run-a2bce8e90f40", "node": "researcher", "task_id": "…",
+{"run_id": "01jfz6m2h5x8a4b9pe3dq7ysvr", "node": "researcher", "task_id": "…",
  "agent": "researcher", "steer_id": "…", "status": "queued"}
 ```
 
@@ -1526,7 +1526,7 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 쿼리 파라미터이므로 아래 본문 규칙은 그대로다.
 
 그 밖의 키 — `task_id` · `run_id` · `node_id` · `trace` · `caller` · 모델 · 도구 timeout — 는 `400`
-(`VAL_002`) 이다. 에이전트가 받는 태스크는 `run_id` 가 `direct-<hex>`, `task_id` 가 새 UUID 이고,
+(`VAL_002`) 이다. 에이전트가 받는 태스크는 `run_id` 가 `direct-<ulid>`, `task_id` 가 새 UUID 이고,
 `node_id` 가 `null` (그래서 promptset 의 `default` 템플릿이 렌더된다), trace 에 그래프가 없다 (에이전트
 메트릭은 `graph="direct"` 로 센다). 에이전트 자신의 실패 — `default` 템플릿 부재, 모델 오류 — 는 HTTP
 에러가 아니라 `failed` 결과로 돌아온다.
@@ -1821,7 +1821,7 @@ run scope 대상 (`run:<run_id>:<alias>`, #608) 은 선언 파일이 아니라 r
 ```
 
 ```json
-{"agent": "researcher", "deployment_id": "dep-2fc94a0b5f24", "version": 42}
+{"agent": "researcher", "deployment_id": "01jfz6k8q3m9v2x7c4t5r8n0wd", "version": 42}
 ```
 
 판정을 묻기 전에 이름을 해석해야 하는 강제 지점이 먼저 누가 묻는지 알아낸다 — Memory Service 는
@@ -1931,6 +1931,50 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
 없다. 본문 · 자격 · 기록은 회수와 같다 — `201` 로 `effect: "ask"`, `decided_by: "operator"` 인 기록을
 돌려준다. `mcp_tool` · `egress` 만 지정할 수 있고 그 밖의 종류는 `400` (`VAL_002`) 이다. 해제는
 `DELETE /v1/access/rules/{rule_id}` 다.
+
+### `POST /v1/access/pending` — 강제 지점
+
+```json
+{"agent": "researcher", "kind": "mcp_tool", "target": "mail/send",
+ "summary": "to: ops@example.com, subject: weekly report", "claimed_run_id": "run-42"}
+```
+
+판정이 `ask` 라 강제 지점이 붙잡은 호출을 기록한다 (#1072). `201` 로 붙잡힌 호출을 돌려준다:
+`pending_id` (레지스트리가 발급), `agent`, `kind`, `target`, `summary`, `claimed_run_id`, `created_at`,
+`deadline`, `status: "pending"` 과 빈 `decided_by` · `decided_at` · `reason`. 마감은 `created_at` 에
+레지스트리 설정 `access.ask_timeout_s` (기본 300) 를 더한 것이고 호출자가 고르지 않는다. `mcp_tool` ·
+`egress` 만 붙잡을 수 있다 (`400` `VAL_002`). `summary` 는 신뢰하지 않는 글이다 — 레지스트리가 비밀값으로
+보이는 값을 가리고 1000자로 자르며 로그에 싣지 않는다. `claimed_run_id` 는 agentd 가 **주장한** 값이다 —
+인증되지 않았고 run 저장소와 대조하지 않는다. 운영자가 보는 단서다. 식별자는 평소 규칙을 따르고 틀리면
+값 없이 `400` (`VAL_002`) 이다.
+
+### `POST /v1/access/pending/wait` — 강제 지점
+
+```json
+{"pending_id": "8c1e…", "wait_s": 25}
+```
+
+긴 폴링이다: 결정되면, 마감이 지나면 (그때는 `expired`, `decided_by: "system:timeout"`), 또는 `wait_s`
+(양수, 30 이하) 가 지나면 (아직 `pending`) 붙잡힌 호출로 답한다. 경로가 고정이도록 id 는 본문에 싣는다.
+없는 id 는 `404` (`NF_001`).
+
+### `GET /v1/access/pending` — 운영자
+
+결정을 기다리는 호출 (`status: "pending"`) 만 오래된 순으로 `{"pending": [...]}` 에 싣는다. 마감이 지난
+호출은 목록을 읽기 전에 `expired` 가 되어 빠지고, 결정된 호출도 싣지 않는다 — 주기 태스크는 없고, 목록 ·
+결정 · 대기가 게으르게 만료시킨다.
+
+### `POST /v1/access/pending/{pending_id}/decisions` — 운영자
+
+```json
+{"verdict": "approve", "reason": "expected weekly mail"}
+```
+
+붙잡힌 호출을 승인 · 거부한다 (`verdict`: `approve` | `deny`; `reason` 은 선택, 1000자 이하, 제어 문자
+없음, 로그에 싣지 않음). `200` 으로 결정된 호출을 돌려준다 (`decided_by: "operator"`). 조건부 갱신이다 —
+두 결정 중 하나만 이기고, 진 쪽은 이미 결정되거나 만료된 호출에 대한 결정과 같이 `409` (`ACC_004`) 다. 없는
+id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outcome}` 을 한 번 세고
+`access ask decided` 를 남긴다.
 
 ### `DELETE /v1/access/rules/{rule_id}` — 운영자
 

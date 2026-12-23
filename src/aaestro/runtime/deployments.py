@@ -20,7 +20,6 @@ import secrets
 import sqlite3
 import threading
 import time
-import uuid
 from collections.abc import (
     AsyncIterator,
     Awaitable,
@@ -44,6 +43,7 @@ from aaestro.access.client import ACCESS_URL_ENV
 from aaestro.access.model import ACCESS_CREDENTIAL_ENV
 from aaestro.artifacts.delivery import DELIVERED_DIR_MODE, delivered_root
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, RetryPolicy
+from aaestro.core.identifiers import new_ulid
 from aaestro.core.manifest import MANIFEST_ENV, agent_name
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.decision import (
@@ -1040,7 +1040,7 @@ class DeploymentManager:
             # 사이드카와 포트 기록을 치운다 (#473). 첫 await 전에 잡아야 동시에 온 배포도 막힌다
             # 배포 id 를 점유 전에 정한다 — 기동 중에 막힌 배포가 무엇을 기다리는지 알 수 있게
             record = DeploymentRecord(
-                deployment_id=f"dep-{uuid.uuid4().hex[:12]}",
+                deployment_id=new_ulid(),
                 graph=graph_name,
                 version=topology.metadata.version,
                 status=DeploymentStatus.STARTING,

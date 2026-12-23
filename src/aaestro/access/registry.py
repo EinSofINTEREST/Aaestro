@@ -20,7 +20,7 @@ import secrets
 import time
 import uuid
 from collections import deque
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Awaitable, Callable, Hashable, Mapping
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -36,10 +36,12 @@ from aaestro.access.model import (
     ASKABLE_KINDS,
     DECLARATION,
     OPERATOR,
+    AskStatus,
     Decision,
     Effect,
     Mode,
     Outcome,
+    PendingAsk,
     ResourceKind,
     Rule,
     mode_problem,
@@ -48,6 +50,7 @@ from aaestro.access.store import Identity, Ticket, VerifiedTicket
 from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, AccessCeiling
+from aaestro.observability.logging import mask_secrets
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -66,6 +69,15 @@ UNKNOWN_RESOURCE = "unknown"
 
 UNKNOWN_TARGET = "unknown"
 """같은 거절의 ``target`` 로그 필드 — 대상도 본문에 있다 (05 의 access 필수 필드)."""
+
+DEFAULT_ASK_TIMEOUT_S = 300.0
+"""보류 (#1072) 의 마감 기본값 — 설정 ``access.ask_timeout_s`` 가 덮는다."""
+
+MAX_ASK_SUMMARY_CHARS = 1000
+"""보류 요약의 상한 — 신뢰하지 않는 글이라 가린 뒤에 자른다."""
+
+PENDING_POLL_S = 1.0
+"""보류 대기가 저장소를 다시 읽는 간격 — 다른 프로세스의 결정은 이벤트가 깨우지 않는다."""
 
 DEFAULT_OUTCOME_SOURCE = "default"
 """어느 규칙에도 해당하지 않아 거부된 판정의 출처."""
@@ -229,7 +241,12 @@ class AccessRegistry:
     delivery_root: Path | None = None
     """A2A 응답 원문 (``response_budget`` 의 ``reference``) 을 둘 루트 —
     ``orchestrator.state_artifact_root`` (#372). 레지스트리는 쓰지 않고 deliver 라우트에 건넨다."""
+    ask_timeout_s: float = DEFAULT_ASK_TIMEOUT_S
+    """보류의 마감 — 만든 시각 + 이 값 (#1072, 설정 ``access.ask_timeout_s``)."""
+    sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
+    """보류 대기의 폴링 대기 — 테스트는 실제로 자지 않게 주입한다."""
     _runs_seen: Hashable = field(default=None, init=False, repr=False)
+    _asks_changed: asyncio.Event | None = field(default=None, init=False, repr=False)
     _changed: asyncio.Event | None = field(default=None, init=False, repr=False)
     _declarations: tuple[tuple[str, int, int, int], ...] | None = field(
         default=None, init=False, repr=False
@@ -648,6 +665,126 @@ class AccessRegistry:
             return found
         return self._record(replace(found, lifted_at=self.clock()), op="lift")
 
+    # --- 보류: 물어보기로 붙잡힌 호출 (#1072) --------------------------------------
+
+    def hold(
+        self,
+        agent: str,
+        kind: ResourceKind,
+        target: str,
+        summary: str,
+        *,
+        claimed_run_id: str | None = None,
+    ) -> PendingAsk:
+        """Record a call an enforcement point holds for an operator decision.
+
+        강제 지점만 부른다. 마감은 레지스트리 설정이 정하고, 요약은 가리고 잘라 저장한다.
+
+        Raises:
+            AaestroError: VALIDATION/``VAL_002`` if the kind cannot be asked.
+        """
+        if kind not in ASKABLE_KINDS:
+            raise AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="ask applies to mcp_tool and egress only",
+                details={"resource": kind.value},
+            )
+        now = self.clock()
+        ask = PendingAsk(
+            pending_id=uuid.uuid4().hex,
+            agent=agent,
+            kind=kind,
+            target=target,
+            summary=_untrusted_summary(summary),
+            claimed_run_id=claimed_run_id,
+            created_at=now,
+            deadline=now + self.ask_timeout_s,
+        )
+        self.store.put_pending(ask)
+        log.info(
+            "access ask pending",
+            agent=agent,
+            resource=kind.value,
+            target=target,
+            pending_id=ask.pending_id,
+        )
+        return ask
+
+    def pendings(self) -> list[PendingAsk]:
+        """Calls still waiting for a decision, oldest first — 마감이 지난 것은 먼저 만료시킨다.
+
+        결말 난 기록은 싣지 않는다 — 정리 경로가 없어 함께 실으면 목록이 끝없이 커진다.
+        """
+        self._expire()
+        return list(self.store.pendings(AskStatus.PENDING))
+
+    def pending(self, pending_id: str) -> PendingAsk:
+        """One held call — 마감이 지났으면 만료시킨 뒤 돌려준다.
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if no such call.
+        """
+        return self._pending_at(pending_id, self.clock())
+
+    def _pending_at(self, pending_id: str, now: float) -> PendingAsk:
+        self._expire(now)
+        found = self.store.pending(pending_id)
+        if found is None:
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND,
+                code=ErrorCode.NF_001,
+                message="unknown pending ask",
+            )
+        return found
+
+    def decide_pending(
+        self, pending_id: str, *, approve: bool, reason: str | None = None
+    ) -> PendingAsk:
+        """Settle a held call (operator only) — 조건부 갱신이라 동시 결정 중 하나만 이긴다.
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if no such call, ``ACC_004`` if it is not pending
+                (already decided, expired, or lost a concurrent decision).
+        """
+        self.pending(pending_id)
+        status = AskStatus.APPROVED if approve else AskStatus.DENIED
+        settled = self.store.decide_pending(pending_id, status, OPERATOR, reason, self.clock())
+        if settled is None:
+            raise _not_decidable()
+        self._settled(settled)
+        return settled
+
+    async def wait_pending(self, pending_id: str, wait_s: float) -> PendingAsk:
+        """Return the held call once settled, at its deadline, or after ``wait_s`` (still pending).
+
+        같은 프로세스의 결정은 이벤트가 깨우고, 다른 프로세스의 결정은 ``PENDING_POLL_S`` 마다
+        저장소를 다시 읽어 본다. 시간은 주입된 ``clock`` · ``sleep`` 으로 잰다.
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if no such call.
+        """
+        until = self.clock() + wait_s
+        while True:
+            # 만료와 반환 판정을 같은 시각으로 — 마감과 wait_s 가 겹쳐도 pending 을 내지 않는다
+            now = self.clock()
+            found = self._pending_at(pending_id, now)
+            if found.status is not AskStatus.PENDING or now >= until:
+                return found
+            if self._asks_changed is None:
+                self._asks_changed = asyncio.Event()
+            event = self._asks_changed
+            nap = min(PENDING_POLL_S, until - now, max(found.deadline - now, 0.0))
+            napping = asyncio.ensure_future(self.sleep(nap))
+            woken = asyncio.ensure_future(event.wait())
+            try:
+                await asyncio.wait({napping, woken}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
+                for task in (napping, woken):
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
     # --- 권한 에이전트: 넓히기 ---------------------------------------------------
 
     def admit_grant_caller(self, credential: str) -> str:
@@ -918,6 +1055,29 @@ class AccessRegistry:
         )
         return rule
 
+    def _expire(self, now: float | None = None) -> None:
+        for expired in self.store.expire_pendings(self.clock() if now is None else now):
+            self._settled(expired)
+
+    def _settled(self, ask: PendingAsk) -> None:
+        """조건부 갱신을 이긴 쪽만 부른다 — 결말은 한 보류당 한 번이다."""
+        if self.metrics is not None:
+            self.metrics.counter("aaestro_access_asks_total").labels(
+                resource=ask.kind.value, outcome=ask.status.value
+            ).inc()
+        log.info(
+            "access ask decided",
+            agent=ask.agent,
+            resource=ask.kind.value,
+            target=ask.target,
+            pending_id=ask.pending_id,
+            decided_by=ask.decided_by,
+            outcome=ask.status.value,
+        )
+        if self._asks_changed is not None:
+            self._asks_changed.set()
+            self._asks_changed = None
+
     def _wake_waiters(self) -> None:
         """버전은 저장소가 기록과 함께 올렸다 — 여기서는 기다리는 쪽만 깨운다."""
         if self._changed is not None:
@@ -942,6 +1102,29 @@ class AccessRegistry:
             self.metrics.counter("aaestro_access_grants_total").labels(
                 resource=resource, op=op, decided_by=decided_by
             ).inc()
+
+
+def _not_decidable() -> AaestroError:
+    return AaestroError(
+        category=ACC_004_CATEGORY,
+        code=ErrorCode.ACC_004,
+        message="pending ask is not decidable",
+        retryable=False,
+    )
+
+
+ACC_004_CATEGORY = ErrorCategory.FORBIDDEN
+"""``ACC_004`` 의 카테고리 — 접근 도메인의 비재시도 거절이라 ACC_003 과 같은 결. HTTP 409 는
+``http_errors.CODE_STATUS`` 가 덮는다 (GRAPH_006 · RT_010 과 같은 방식)."""
+
+
+def _untrusted_summary(text: str) -> str:
+    """가린 뒤에 자르고 짝 없는 surrogate 를 바꾼다.
+
+    자르고 가리면 ``token=`` 머리만 남은 값을 패턴이 잡지 못한다.
+    """
+    masked = str(mask_secrets(None, "", {"text": text})["text"])[:MAX_ASK_SUMMARY_CHARS]
+    return masked.encode("utf-8", "replace").decode()
 
 
 def _legacy_revocation(rule: Rule, kind: ResourceKind, target: str) -> bool:

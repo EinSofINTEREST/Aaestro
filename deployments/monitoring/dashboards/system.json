@@ -76,6 +76,15 @@
       ]
     },
     {
+      "title": "Held calls by outcome",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (resource, outcome) (increase(aaestro_access_asks_total[1h]))"
+        }
+      ]
+    },
+    {
       "title": "Registry reachable per enforcement point",
       "type": "stat",
       "targets": [
