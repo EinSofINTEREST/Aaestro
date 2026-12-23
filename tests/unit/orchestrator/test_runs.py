@@ -1026,6 +1026,57 @@ async def test_a_real_service_start_records_its_graph_version(parts):
     assert store.get("svc-1").graph_version == service.metadata.version
 
 
+async def test_submit_records_who_submitted_the_run(parts):
+    """채널 범위 (#1080) 의 근거 — 제출 주체가 처음 기록에 남는다. 주지 않으면 운영자다."""
+    store, _, submitter, mission, _ = parts
+    runs = service_for(parts, deployed(mission.metadata.name))
+
+    await runs.submit("dep-1", {}, run_id="m-chan", submitted_by="channel")
+    await runs.submit("dep-1", {}, run_id="m-op")
+    submitter.gate.set()
+    await asyncio.gather(*runs.drivers.values())
+
+    assert store.get("m-chan").submitted_by == "channel"
+    assert store.get("m-op").submitted_by == "operator"
+
+
+async def test_a_service_first_recorded_by_pin_keeps_who_submitted_it(parts):
+    """슬롯이 다른 저장소를 보면 `_pin` 이 첫 기록을 쓴다 — 거기서도 제출 주체가 남는다 (#1080)."""
+    store, catalog, _, _, service = parts
+    runs = RunService(
+        catalog=catalog,
+        deployments=FakeDeployments({"dep-1": _ready("dep-1", service)}),
+        submitter=FakeSubmitter(store=InMemoryRunStore()),
+        store=store,
+    )
+
+    await runs.submit("dep-1", {}, run_id="svc-pin", submitted_by="channel")
+
+    assert store.get("svc-pin").submitted_by == "channel"
+
+
+async def test_a_real_service_start_records_who_submitted_it(parts):
+    store, catalog, _, _, service = parts
+
+    class Idle:
+        async def invoke(self, node, task) -> TaskResult:
+            return TaskResult.completed(task, output={})
+
+    runs = RunService(
+        catalog=catalog,
+        deployments=FakeDeployments({"dep-1": _ready("dep-1", service)}),
+        submitter=RunSubmitter(
+            runtime=Idle(), manager=RunManager(store=store), checkpointer=MemorySaver()
+        ),
+        store=store,
+    )
+
+    await runs.submit("dep-1", {}, run_id="svc-chan", submitted_by="channel")
+    await runs.close()
+
+    assert store.get("svc-chan").submitted_by == "channel"
+
+
 async def test_a_failing_failure_record_does_not_hide_why_the_driver_failed(parts, monkeypatch):
     """`_fail` 의 저장소 쓰기가 실패해도 구동의 원래 예외와 ERROR 로그가 남는다 (#813)."""
     from structlog.testing import capture_logs

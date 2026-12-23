@@ -97,6 +97,8 @@ class RunHandle:
     """service: 이번 (또는 다음) iteration 입력의 출처 iteration — ``RunRecord`` 와 같다 (#743)."""
     origin_attempt: int = 0
     """service: 같은 입력으로 다시 돈 횟수 (#743)."""
+    submitted_by: str = "operator"
+    """run 을 제출한 쪽 (#1080) — 저장소는 처음 기록에서만 받는다."""
 
     _drain: bool = field(default=False, init=False)
     _released: bool = field(default=False, init=False)
@@ -456,6 +458,7 @@ class RunManager:
             origin_iteration=handle.origin_iteration,
             origin_attempt=handle.origin_attempt,
             nonce=handle.nonce,
+            submitted_by=handle.submitted_by,
             **(participation(topology) if topology is not None else {}),
         )
 
@@ -547,6 +550,7 @@ class RunManager:
         origin: tuple[int, int] | None = None,
         reservation: SlotReservation | None = None,
         failure_streak: int = 0,
+        submitted_by: str = "operator",
     ) -> RunHandle:
         """Reserve a run slot for a graph.
 
@@ -571,6 +575,7 @@ class RunManager:
                 것으로 남는다.
             failure_streak: 이어받는 service iteration 연속 실패 수 — 임대 만료로 가져간 재개와
                 승인 결정 뒤 재개 (#1003 · #1045) 가 기록의 값을 넘긴다.
+            submitted_by: run 을 제출한 쪽 (``operator`` | ``channel``, #1080) — 새 기록에만 남는다.
 
         Returns:
             The run handle.
@@ -597,6 +602,7 @@ class RunManager:
             lease_until=lease_until,
             iteration=iteration,
             failure_streak=failure_streak,
+            submitted_by=submitted_by,
         )
         handle.origin_iteration, handle.origin_attempt = origin or (iteration - 1, 0)
         if resuming and existing is not None and self._store is None:

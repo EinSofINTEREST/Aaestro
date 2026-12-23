@@ -738,6 +738,7 @@ class RunSubmitter:
         failure_streak: int = 0,
         command: Command[Any] | None = None,
         reservation: SlotReservation | None = None,
+        submitted_by: str = "operator",
     ) -> RunHandle:
         """Start a service graph's perpetual loop.
 
@@ -769,6 +770,7 @@ class RunSubmitter:
             failure_streak: 이어받는 실패 연속 — 임대 만료로 가져간 재개와 승인 결정 뒤 재개가
                 기록의 값을 넘긴다 (#1045). command · reservation: 승인 결정 뒤 재개 전용
                 (``continue_service``).
+            submitted_by: run 을 제출한 쪽 (``operator`` | ``channel``, #1080) — 새 기록에만 남는다.
 
         Returns:
             The run handle — drain 요청과 상태 조회 창구입니다.
@@ -801,6 +803,7 @@ class RunSubmitter:
             announced=announced,
             reservation=reservation,
             failure_streak=failure_streak,
+            submitted_by=submitted_by,
         )
         runner = ServiceRunner(
             topology,
