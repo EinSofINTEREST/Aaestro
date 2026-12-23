@@ -224,6 +224,19 @@ other absent route.
   the account session generation column, so the admin routes, signup and user login fail on it. There is no migration at this
   stage; start with a new file.
 
+**Owner records (#1107).** With `orchestrator.account_store` set, `POST /v1/agents` and
+`POST /v1/graphs` record who created the issued key in the `owners` table of the same account store
+file, before the declaration is written. The first creator is the owner and a later record never
+changes it. Requests made with the control plane token, an `operator` session or the channel token
+are recorded as the operator (`@operator`, which no username can match). Deleting the declaration
+keeps the row. Runs and deployments have no row of their own; they belong to the owner of their
+graph. Without an account store nothing is recorded and creation works as before.
+
+- **Before enabling signup**, know that every declaration, run and deployment without a row — all of
+  those created before this change, and all of those created while no account store was set — is
+  treated as the operator's.
+- Routes do not check ownership yet (#1108); the records are only kept.
+
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
 `{"detail": "Not Found"}` with **no** code — unchanged, and on purpose: a codeless `404` means
 "this surface is absent" (the UI and the CLI read it that way), while `NF_001` means "that run or
