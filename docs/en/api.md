@@ -632,6 +632,16 @@ a fallback equal to the primary is refused.
 The call blocks until the agents are healthy or the deadline passes — a few seconds for the
 reference graph. Per-agent tokens are never in a response.
 
+Each agent starts `runtime.replicas` replicas (manifest, default 1), numbered `0..N-1`, one after the
+other; `agents` has one entry per replica. If any replica fails to start or to become healthy, the
+whole deployment is rolled back and ends `failed` (#853 · #816). The group quota counts N replicas'
+resources plus one sidecar set (replicas of an agent share its sidecars), and each replica of an
+agent that exposes A2A takes its own port from `protocols.a2a.port_range` — the validation's port
+capacity check sums the replicas, not the agents. The peer address a caller is given for an A2A callee
+is that callee's **replica 0**, so inbound A2A calls all land on replica 0 and fail while it is
+unhealthy (known limitation). Control API routing (direct requests, graph node tasks) considers every
+ready replica.
+
 `status` is one of:
 
 | Status | Meaning |
