@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 
@@ -16,11 +17,13 @@ Handler = Callable[[httpx.Request], httpx.Response]
 
 
 def client_with(handler: Handler, *, now: float = 1_000.0) -> AccessClient:
+    http = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://cp")
     return AccessClient(
         base_url="http://cp",
         enforcer_token="enforcer",
         component="egress",
-        http=httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://cp"),
+        http=http,
+        wait_http=http,
         clock=lambda: now,
     )
 
@@ -113,3 +116,68 @@ async def test_the_wait_denies_when_the_answer_cannot_be_trusted(handler):
 
     # 운영자 반려와 가를 수 있어야 한다 — 결정되지 않은 거부이고 사유가 없다
     assert outcome == AskOutcome(AskStatus.DENIED, None, decided=False)
+
+
+async def test_await_decision_long_poll_does_not_take_the_decision_pool_decide_passes():
+    """긴 폴링이 판정용 연결 풀을 쥐면 캐시에 없는 판정이 풀 대기 끝에 ACC_002 가 된다.
+
+    판정 풀을 연결 하나로 묶고, 그 동안 보류 대기가 진행 중이어도 판정이 바로 통과해야 한다.
+    """
+    release = asyncio.Event()
+    waiting = asyncio.Event()
+
+    async def serve(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            while head := await reader.readuntil(b"\r\n\r\n"):
+                lines = head.decode().split("\r\n")
+                length = next(
+                    int(line.split(":", 1)[1])
+                    for line in lines
+                    if line.lower().startswith("content-length:")
+                )
+                await reader.readexactly(length)
+                if " /v1/access/pending/wait " in lines[0]:
+                    waiting.set()
+                    await release.wait()
+                    body = {"status": "approved", "deadline": 2_000.0}
+                else:
+                    body = {"agent": "w", "decision": "allow", "decided_by": "declaration",
+                            "version": 1}  # fmt: skip
+                data = json.dumps(body).encode()
+                writer.write(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n"
+                    + f"content-length: {len(data)}\r\n\r\n".encode()
+                    + data
+                )
+                await writer.drain()
+        except asyncio.IncompleteReadError:
+            pass
+        finally:
+            writer.close()
+
+    server = await asyncio.start_server(serve, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    base_url = f"http://127.0.0.1:{port}"
+    client = AccessClient(
+        base_url=base_url,
+        enforcer_token="enforcer",
+        component="egress",
+        http=httpx.AsyncClient(base_url=base_url, limits=httpx.Limits(max_connections=1)),
+        clock=lambda: 1_000.0,
+    )
+    try:
+        wait = asyncio.create_task(client.await_decision("abc"))
+        try:
+            await asyncio.wait_for(waiting.wait(), 5)
+            verdict = await asyncio.wait_for(
+                client.decide("cred", ResourceKind.EGRESS, "api.example.com"), 1.5
+            )
+            assert verdict.allowed, "보류 대기가 판정 풀을 점유했다"
+        finally:
+            release.set()
+            outcome = await asyncio.wait_for(wait, 5)
+        assert outcome.status is AskStatus.APPROVED
+    finally:
+        await client.aclose()
+        server.close()
+        await server.wait_closed()

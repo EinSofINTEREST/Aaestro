@@ -246,6 +246,9 @@ class AccessClient:
     enforcer_token: str
     component: str
     http: httpx.AsyncClient | None = None
+    # 보류 대기의 긴 폴링 전용 — 판정과 같은 풀이면 보류가 많을 때
+    # 캐시에 없는 판정이 풀 대기 끝에 ACC_002 가 된다
+    wait_http: httpx.AsyncClient | None = None
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     metrics: Metrics | None = None
@@ -514,6 +517,7 @@ class AccessClient:
                     "/v1/access/pending/wait",
                     {"pending_id": pending_id, "wait_s": PENDING_WAIT_S},
                     read_s=PENDING_WAIT_S + REQUEST_TIMEOUT_S,
+                    client=self._waiting_client(),
                 )
                 status = AskStatus(_need(body, "status"))
                 deadline = _finite(_need(body, "deadline"))
@@ -577,7 +581,11 @@ class AccessClient:
                 self._invalidate(version)
 
     async def aclose(self) -> None:
-        await self._client().aclose()
+        # 만들지 않은 클라이언트를 닫으려고 새로 만들지 않는다
+        if self.http is not None:
+            await self.http.aclose()
+        if self.wait_http is not None and self.wait_http is not self.http:
+            await self.wait_http.aclose()
 
     # --- 내부 ---------------------------------------------------------------
 
@@ -662,10 +670,15 @@ class AccessClient:
             ).inc()
 
     async def _post(
-        self, path: str, body: dict[str, Any], *, read_s: float | None = None
+        self,
+        path: str,
+        body: dict[str, Any],
+        *,
+        read_s: float | None = None,
+        client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
         try:
-            response = await self._client().post(
+            response = await (client or self._client()).post(
                 path,
                 json=body,
                 headers=self._headers(),
@@ -693,6 +706,16 @@ class AccessClient:
         if self.http is None:
             self.http = httpx.AsyncClient(base_url=self.base_url, timeout=REQUEST_TIMEOUT_S)
         return self.http
+
+    def _waiting_client(self) -> httpx.AsyncClient:
+        if self.wait_http is None:
+            # 연결 수 상한 없음 — 보류 수는 에이전트가 붙잡힌 호출 수로 묶인다
+            self.wait_http = httpx.AsyncClient(
+                base_url=self.base_url,
+                timeout=REQUEST_TIMEOUT_S,
+                limits=httpx.Limits(max_connections=None),
+            )
+        return self.wait_http
 
     def _headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.enforcer_token}"}
