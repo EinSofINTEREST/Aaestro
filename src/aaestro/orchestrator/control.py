@@ -94,7 +94,7 @@ from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
+    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
 
     from langgraph.types import StateSnapshot
     from starlette.types import Receive, Scope, Send
@@ -146,6 +146,7 @@ TASK_HEADER = "x-aaestro-task"
 CANCEL_ROUTE = "/v1/runs/{run_id}/cancel"
 """본문을 읽지 않는 라우트 — 본문 가드의 JSON 검사 (중복 키 · 중첩) 를 건너뛴다 (#750)."""
 STEER_ROUTE = "/v1/runs/{run_id}/steer"
+DECISIONS_ROUTE = "/v1/runs/{run_id}/decisions"
 AGENT_STEER_ROUTE = "/v1/agents/{name}/steer"
 STEER_REFUSALS = {STEER_ROUTE: "run steer refused", AGENT_STEER_ROUTE: "agent steer refused"}
 """라우트에 닿기 전에 거절된 steer 의 감사 줄 이름 — 경로마다."""
@@ -192,7 +193,22 @@ def _audit_early_steer_refusal(request: Request, problem: AaestroError) -> None:
     event = STEER_REFUSALS.get(getattr(request.scope.get("route"), "path", None) or "")
     if event is None:
         return
-    log.warning(event, error_code=str(problem.code), reason=problem.message)
+    log.warning(event, error_code=str(problem.code), reason=problem.message, **_requesters(request))
+
+
+def _requesters(request: Request) -> dict[str, str]:
+    """run 라우트 거절 줄의 ``requested_by`` (요청 토큰) · ``submitted_by`` (run 제출 주체, #1080).
+
+    ``submitted_by`` 는 범위 검사 (`_run_scope`) 가 읽어 둔 기록의 값이고, 기록이 없으면 (운영자가
+    모르는 run) 싣지 않는다. 검사 전 (state 없음) 이거나 run 라우트가 아니면 빈 값.
+    """
+    route = getattr(request.scope.get("route"), "path", None)
+    requested = getattr(request.state, "submitted_by", None)
+    if requested is None or route not in (STEER_ROUTE, DECISIONS_ROUTE):
+        return {}
+    submitter = getattr(request.state, "run_submitted_by", None)
+    owner = {"submitted_by": submitter} if submitter is not None else {}
+    return {**owner, "requested_by": requested}
 
 
 def unknown_run(run_id: str) -> AaestroError:
@@ -394,6 +410,15 @@ def create_app(
             _guard_except_cancel(_or_session(_operator_or_channel(token, channel_token), logins))
         )
     )
+    # 채널이 제출한 run 에 한해 채널 토큰에도 열리는 라우트 (#1080) —
+    # 남의 run 은 닫힌 라우트와 같은 401
+    channel_runs = APIRouter(
+        route_class=admit_first(
+            _guard_except_cancel(
+                _run_scope(_or_session(_operator_or_channel(token, channel_token), logins), store)
+            )
+        )
+    )
     if token is None and channel_token is not None:
         log.warning(
             "channel token is set but the control plane has no token — "
@@ -420,6 +445,7 @@ def create_app(
                 event,
                 error_code=str(ErrorCode.VAL_002),
                 reason="request body is not valid json",
+                **_requesters(request),
             )
         return JSONResponse(
             status_code=status_for(problem), content={"error": problem.payload().model_dump()}
@@ -459,7 +485,7 @@ def create_app(
         """기록된 run 목록 — mode 로 좁힐 수 있습니다."""
         return [view_of(record).model_dump() for record in store.list(mode=mode)]
 
-    @api.get("/v1/runs/{run_id}")
+    @channel_runs.get("/v1/runs/{run_id}")
     async def get_run(run_id: str) -> dict[str, Any]:
         """run 하나의 상태."""
         record = store.get(run_id)
@@ -519,8 +545,8 @@ def create_app(
         handle = await resume(run_id)
         return {"run_id": getattr(handle, "run_id", run_id), "status": "resumed"}
 
-    @api.post(STEER_ROUTE, status_code=status.HTTP_202_ACCEPTED)
-    async def steer_run(run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
+    @channel_runs.post(STEER_ROUTE, status_code=status.HTTP_202_ACCEPTED)
+    async def steer_run(http: Request, run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """Queue an operator instruction for the task a run is executing right now.
 
         **접수만 하고 돌아옵니다** — 지시는 그 에이전트의 다음 턴 경계에서 대화에 들어가고,
@@ -540,7 +566,9 @@ def create_app(
             # 경로 run_id 는 기록 없는 호출자 문자열이다 — 사유만 남기고 값은 싣지 않는다
             log.warning("run steer refused", error_code=str(ErrorCode.NF_001), reason="unknown run")
             raise unknown_run(run_id)
-        request = _steer_request(body, graph=record.graph, run_id=run_id)
+        # 누가 낸 run 에 누가 넣었는지 (#1080) — 채널 토큰은 채널 run 에만 여기 닿는다
+        owners = _requesters(http)
+        request = _steer_request(body, graph=record.graph, run_id=run_id, audit=owners)
         # 레코드 조회 (`GET /v1/agents/{name}/steers/{id}`) 의 키 — control plane 은 저장하지 않는다
         steer_id = uuid4().hex
         # 거절도 남긴다 — 누가 어느 run 에 넣으려다 왜 막혔는지가 감사의 절반이다. 본문은 길이만
@@ -551,6 +579,7 @@ def create_app(
             "steered_by": request.by,
             "text_chars": len(request.text),
             **({"node_id": request.node} if request.node else {}),
+            **owners,
         }
         if runs is None:
             log.warning("run steer refused", reason="control plane does not drive runs", **audit)
@@ -579,6 +608,7 @@ def create_app(
             return not_driven_here(  # type: ignore[return-value]
                 run_id, f"agent executor does not support steer: {receipt.agent}"
             )
+        log.info("run steer queued", agent=receipt.agent, **audit)
         return {
             "run_id": run_id,
             "node": receipt.node_id,
@@ -622,7 +652,7 @@ def create_app(
     if deployments is not None:
         _mount_deployments(api, deployments, channel_api)
     if runs is not None:
-        _mount_runs(api, runs, channel_api)
+        _mount_runs(api, runs, channel_api, channel_runs)
     if direct is not None:
         _mount_direct(api, direct, channel_api)
     if tasks is not None:
@@ -641,7 +671,12 @@ def create_app(
             sidecar_hosts=None if deployments is None else deployments.sidecar_hosts,
         )
     before_routing = _any_audience(
-        token, access, audiences, enforcer_token, channel_token, _patterns(channel_api)
+        token,
+        access,
+        audiences,
+        enforcer_token,
+        channel_token,
+        _patterns(channel_api) + _patterns(channel_runs),
     )
     if before_routing is not None:
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.
@@ -663,6 +698,7 @@ def create_app(
     )
     app.include_router(api)
     app.include_router(channel_api)
+    app.include_router(channel_runs)
     if logins is not None:
         app.include_router(_login_router(logins))
     _mount_ui(app)
@@ -1004,6 +1040,37 @@ def _operator_or_channel(token: str | None, channel_token: str | None) -> Callab
         if not (is_operator or is_channel):
             raise _invalid_control_token()
         request.state.submitted_by = "channel" if is_channel else "operator"
+
+    return check
+
+
+def _run_scope(admit: Admission, store: RunStore) -> Callable[[Request], Awaitable[None]]:
+    """자격 확인 뒤, 경로의 run 을 채널이 제출했을 때만 채널 토큰을 들인다 (#1080).
+
+    채널 토큰이 유출돼도 운영자 run 은 보지도 결정하지도 못한다. 모르는 run · ``direct-`` id ·
+    형식이 틀린 id 도 남의 run 과 같은 401 이다 — 응답으로 run 의 존재가 갈리지 않게. 본문을 읽기
+    전이다. 읽은 기록의 제출 주체는 감사 줄 (`_requesters`) 이 쓰게 ``request.state`` 에 남긴다 —
+    운영자 요청 (세션 포함) 도 한 번 읽는다.
+    """
+
+    async def check(request: Request) -> None:
+        outcome = admit(request)
+        if inspect.isawaitable(outcome):
+            await outcome
+        # sqlite 잠금 · I/O 가 이벤트 루프를 막지 않게 (07 Async Conventions 2)
+        record = await asyncio.to_thread(store.get, request.path_params["run_id"])
+        if record is not None:
+            request.state.run_submitted_by = record.submitted_by
+        if request.state.submitted_by != "channel":
+            return
+        if record is None or record.submitted_by != "channel":
+            # 경로 run_id 는 확인되지 않은 호출자 문자열이다 — 싣지 않는다
+            log.warning(
+                "channel run access refused",
+                requested_by="channel",
+                reason="run was not submitted by the channel",
+            )
+            raise _invalid_control_token()
 
     return check
 
@@ -1466,7 +1533,7 @@ def _gate_state(values: dict[str, Any], summary: dict[str, int]) -> dict[str, An
     return shown
 
 
-def _decision_request(body: Any) -> DecisionRequest:
+def _decision_request(body: Any, audit: Mapping[str, str]) -> DecisionRequest:
     """결정 본문을 읽고 감사 줄에 실릴 호출자 문자열을 먼저 거른다 — 받은 값은 싣지 않는다.
 
     경로 `run_id` 는 아직 저장소로 확인하지 않은 호출자 문자열이라 거절 줄에도 싣지 않는다.
@@ -1478,6 +1545,7 @@ def _decision_request(body: Any) -> DecisionRequest:
             "run decision refused",
             error_code=str(ErrorCode.VAL_002),
             reason=str(issuer),
+            **audit,
         )
         raise AaestroError(
             category=ErrorCategory.VALIDATION,
@@ -1491,22 +1559,27 @@ def _decision_request(body: Any) -> DecisionRequest:
             "run decision refused",
             error_code=str(ErrorCode.VAL_002),
             reason=gate.value,
+            **audit,
         )
         raise _malformed_identifier("gate_id", gate, operation="decision")
     return request
 
 
-def _mount_runs(api: APIRouter, runs: RunService, channel: APIRouter) -> None:
+def _mount_runs(
+    api: APIRouter, runs: RunService, channel: APIRouter, channel_runs: APIRouter
+) -> None:
     """run 제출 — 주소는 배포가 안다 (#244). 제출은 즉시 돌아온다."""
 
-    @api.post("/v1/runs/{run_id}/decisions", status_code=status.HTTP_202_ACCEPTED)
-    async def decide_run(run_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
+    @channel_runs.post(DECISIONS_ROUTE, status_code=status.HTTP_202_ACCEPTED)
+    async def decide_run(
+        http: Request, run_id: str, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
         """Record a human decision on the approval gate a run waits on (#362).
 
         접수 즉시 돌아온다 — approve · edit 는 run 을 이어 구동하고 reject 는 끝낸다.
         `state_patch` · `reason` 은 응답 · 로그에 싣지 않는다.
         """
-        request = _decision_request(body)
+        request = _decision_request(body, _requesters(http))
         decision = await runs.decide(
             run_id,
             request.gate_id,
@@ -1514,6 +1587,7 @@ def _mount_runs(api: APIRouter, runs: RunService, channel: APIRouter) -> None:
             by=request.by,
             reason=request.reason,
             state_patch=request.state_patch,
+            requested_by=http.state.submitted_by,
         )
         return {
             "run_id": run_id,
@@ -1523,7 +1597,7 @@ def _mount_runs(api: APIRouter, runs: RunService, channel: APIRouter) -> None:
             "status": "running" if decision.verdict in RESUMING_VERDICTS else "stopped",
         }
 
-    @api.get("/v1/runs/{run_id}/gate")
+    @channel_runs.get("/v1/runs/{run_id}/gate")
     async def get_gate(run_id: str) -> Any:
         """The approval gate a run waits on, with a preview of the state to decide on (#362)."""
         record = runs.store.get(run_id)
@@ -1554,7 +1628,11 @@ def _mount_runs(api: APIRouter, runs: RunService, channel: APIRouter) -> None:
             **({"run_id": request.run_id} if request.run_id is not None else {}),
         )
         record = await runs.submit(
-            request.deployment_id, request.input, mode=request.mode, run_id=request.run_id
+            request.deployment_id,
+            request.input,
+            mode=request.mode,
+            run_id=request.run_id,
+            submitted_by=http.state.submitted_by,
         )
         return view_of(record).model_dump()
 
@@ -2029,7 +2107,12 @@ def _candidate(task: dict[str, Any]) -> dict[str, Any]:
 
 
 def _steer_request(
-    body: Any, *, graph: str, run_id: str, caller_run_id: bool = False
+    body: Any,
+    *,
+    graph: str,
+    run_id: str,
+    caller_run_id: bool = False,
+    audit: Mapping[str, str] | None = None,
 ) -> SteerRequest:
     """steer 본문을 읽고 감사 줄에 실릴 호출자 문자열을 먼저 거른다 — 로그 · 전달보다 먼저.
 
@@ -2050,6 +2133,7 @@ def _steer_request(
             run_id=run_id,
             error_code=str(err.code),
             reason="request body failed schema validation",
+            **(audit or {}),
         )
         raise
     issuer = steer_issuer_problem(request.by)
@@ -2077,6 +2161,7 @@ def _steer_request(
         text_chars=len(request.text),
         **({"steered_by": request.by} if issuer is None else {}),
         **({"node_id": request.node} if request.node and node is None else {}),
+        **(audit or {}),
     )
     raise error
 

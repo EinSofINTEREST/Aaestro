@@ -17,7 +17,7 @@ boundary**, like the egress proxy:
 - Platform credentials (Slack tokens, Telegram bot token) are held by this process only. Agents,
   the control plane and the declaration files never contain a value — the declaration names an
   environment key, the process reads it.
-- It reaches the control plane with a **channel-scoped token** for exactly three routes (section 5).
+- It reaches the control plane with a **channel-scoped token** for a short, fixed list of routes (section 5).
   It never talks to an agent container directly; direct calls go through the control plane's
   direct-invoke route.
 - The text of a message is untrusted input (section 8).
@@ -253,6 +253,19 @@ Set `orchestrator.channel_token` on the control plane (environment override
 - `POST /v1/runs`
 - `POST /v1/agents/{name}/invoke`
 
+and, **only for a run the channel itself submitted** (`submitted_by=channel` in the run record):
+
+- `GET /v1/runs/{run_id}`
+- `GET /v1/runs/{run_id}/gate`
+- `POST /v1/runs/{run_id}/decisions`
+- `POST /v1/runs/{run_id}/steer`
+
+For a run an operator submitted, an unknown run or a `direct-` run with no record, these four answer
+the same `401` the channel token gets on any other operator route — whether the run exists is not
+revealed, so a leaked channel token cannot read or decide an operator's run. Run listing, drain,
+cancel, resume, fork and checkpoints stay closed to the channel token. The control plane accepts
+these routes now; the gateway does not use them yet (#1081, #1083, #1084).
+
 What that scope still allows: it can submit a run to **any** deployment, choose the run id, call
 **any** agent directly, and read the deployment list, which includes container ids, images and
 ports. Treat it as a credential of the gateway process.
@@ -262,7 +275,20 @@ Rules:
 - It must differ from `orchestrator.control_token` and `orchestrator.access_enforcer_token`; equal
   values fail config loading.
 - Runs and direct calls it makes are logged by the control plane with `submitted_by=channel`
-  (`operator` for the operator token).
+  (`operator` for the operator token). The run record keeps the submitter (`submitted_by`:
+  `operator` | `channel`) from its first write; resume does not overwrite it. A fork run is the
+  operator's (fork is operator-only), and a record without the field is the operator's.
+- Decision and steer audit lines carry `submitted_by` (who submitted the run) and `requested_by`
+  (`channel` | `operator`, the token that asked). This includes the lines for refused request bodies
+  (body that is not JSON or has duplicate keys, a bad `by` or `gate_id`). When the run has no record
+  (an operator request for an unknown run), only `requested_by` is logged. The values (`reason`,
+  steer text) are not logged. For a decision,
+  `requested_by` is `system` when the gate was closed by expiry (`approval_timeout_s`) and `operator`
+  when a drain of the waiting run closed it. A steer also logs an INFO line `run steer queued` on
+  acceptance, with the same fields as the refusal line.
+- When the channel token is refused (`401`) on one of the four run routes for an operator's run or an
+  unknown run, the control plane logs WARN `channel run access refused` with `requested_by=channel`
+  and `reason`. The run id from the path is an unverified caller string and is not logged.
 - A control plane without a control token logs a warning when a channel token is set: every caller
   reaches every route, so the scope means nothing.
 

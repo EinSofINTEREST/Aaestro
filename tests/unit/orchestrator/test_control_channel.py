@@ -1,12 +1,15 @@
-"""The channel gateway token reaches three routes and nothing else (#366).
+"""The channel gateway token reaches three routes and its own runs, nothing else (#366 · #1080).
 
-채널 게이트웨이 토큰은 run 제출 · 배포 목록 · direct invoke 셋에만 닿는다. 그 밖의 경로 · 메서드는
-자격이 없을 때와 바이트 단위로 같은 401 이다 — 게이트웨이가 침해돼도 라우트 표를 열거하지 못하게.
+채널 게이트웨이 토큰은 run 제출 · 배포 목록 · direct invoke 셋과, **채널이 제출한 run 에
+한해** run 조회 · 게이트 조회 · 결정 · steer 넷에만 닿는다. 그 밖의 경로 · 메서드와 남의 run 은
+자격이 없을 때와 바이트 단위로 같은 401 이다 — 게이트웨이가 침해돼도 라우트 표도,
+운영자 run 의 존재도 알 수 없게.
 """
 
 from __future__ import annotations
 
 import re
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,7 +26,7 @@ from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.http_auth import admit_first, require_token
 from aaestro.orchestrator.control import OPEN_ROUTES, create_app
-from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
+from aaestro.orchestrator.runstore import Gate, InMemoryRunStore, RunRecord
 from tests.fixtures.access import STEWARD, access_workspace
 
 CONTROL = "control-token"
@@ -54,11 +57,60 @@ def raw(response: httpx.Response) -> tuple[int, bytes, dict[str, str]]:
     return response.status_code, response.content, dict(response.headers)
 
 
+RUN_SCOPED = {
+    ("GET", "/v1/runs/{run_id}"),
+    ("GET", "/v1/runs/{run_id}/gate"),
+    ("POST", "/v1/runs/{run_id}/decisions"),
+    ("POST", "/v1/runs/{run_id}/steer"),
+}
+"""채널이 제출한 run 에만 열리는 라우트 (#1080)."""
+
+CHANNEL_RUN = "chan-run"
+OPERATOR_RUN = "op-run"
+GATE = Gate(gate_id="gate-1", node_id="n", kind="before", iteration=0, requested_at=1.0)
+
+# 네 라우트에 실제로 닿는 요청 — 본문은 핸들러까지 가도록 맞춘다
+SCOPED_REACH = [
+    pytest.param("GET", "/v1/runs/{run}", None, id="get-run"),
+    pytest.param("GET", "/v1/runs/{run}/gate", None, id="get-gate"),
+    pytest.param(
+        "POST",
+        "/v1/runs/{run}/decisions",
+        {"gate_id": "gate-1", "verdict": "approve", "by": "alice"},
+        id="decide",
+    ),
+    pytest.param("POST", "/v1/runs/{run}/steer", {"text": "go"}, id="steer"),
+]
+
+
 class Runs:
-    async def submit(self, deployment_id: str, _input: Any, **_: Any) -> RunRecord:
+    def __init__(self, store: InMemoryRunStore) -> None:
+        self.store = store
+        self.durable = True
+        self.submitted: list[str] = []
+        self.decided: list[dict[str, Any]] = []
+
+    async def submit(self, deployment_id: str, _input: Any, **kw: Any) -> RunRecord:
+        self.submitted.append(kw.get("submitted_by", "operator"))
         if deployment_id == "missing":
             raise AaestroError(ErrorCategory.NOT_FOUND, ErrorCode.NF_001, "no such deployment")
         return RunRecord(run_id="run-1", graph="g", mode="mission", status="running")
+
+    def result_of(self, _run_id: str) -> None:
+        return None
+
+    async def ended_result(self, _record: RunRecord) -> None:
+        return None
+
+    async def gate_values(self, _run_id: str) -> dict[str, Any]:
+        return {}
+
+    async def decide(self, run_id: str, gate_id: str, verdict: str, **kw: Any) -> Any:
+        self.decided.append({"run_id": run_id, **kw})
+        return SimpleNamespace(verdict=verdict, decided_at=2.0)
+
+    async def steer(self, _run_id: str, _text: str, **_: Any) -> Any:
+        return SimpleNamespace(supported=True, node_id="n", task_id="t-1", agent="a")
 
 
 class Direct:
@@ -78,9 +130,33 @@ def registry(tmp_path: Path) -> AccessRegistry:
     )
 
 
-def build(registry: AccessRegistry | None, *, token: str | None = CONTROL, **kw: Any) -> FastAPI:
+def seeded() -> InMemoryRunStore:
+    store = InMemoryRunStore()
+    for run_id, submitter in ((CHANNEL_RUN, "channel"), (OPERATOR_RUN, "operator")):
+        store.create(
+            RunRecord(
+                run_id=run_id,
+                graph="g",
+                mode="mission",
+                status="running",
+                owner="o",
+                submitted_by=submitter,
+            )
+        )
+        assert store.park(run_id, "o", GATE) == "waiting_human"
+    return store
+
+
+def build(
+    registry: AccessRegistry | None,
+    *,
+    token: str | None = CONTROL,
+    store: InMemoryRunStore | None = None,
+    **kw: Any,
+) -> FastAPI:
+    store = store if store is not None else InMemoryRunStore()
     return create_app(
-        InMemoryRunStore(),
+        store,
         catalog=None if registry is None else registry.catalog,
         token=token,
         access=registry,
@@ -88,7 +164,7 @@ def build(registry: AccessRegistry | None, *, token: str | None = CONTROL, **kw:
         deployments=SimpleNamespace(  # type: ignore[arg-type]
             deployments=list, sidecar_hosts=lambda d, a: {}
         ),
-        runs=Runs(),  # type: ignore[arg-type]
+        runs=Runs(store),  # type: ignore[arg-type]
         direct=Direct(),  # type: ignore[arg-type]
         **kw,
     )
@@ -283,3 +359,265 @@ async def test_a_channel_token_without_a_control_token_warns_once():
     warnings = [line for line in logs if line["log_level"] == "warning"]
     assert len(warnings) == 1
     assert "channel token" in warnings[0]["event"]
+
+
+# --- 채널이 제출한 run 에 한한 네 라우트 (#1080) -----------------------------------------
+
+
+@pytest.fixture
+async def scoped(registry):
+    app = build(registry, channel_token=CHANNEL, store=seeded())
+    async with client(app) as c:
+        yield c, app
+
+
+@pytest.mark.parametrize(("method", "path", "body"), SCOPED_REACH)
+async def test_the_channel_token_reaches_the_runs_the_channel_submitted(scoped, method, path, body):
+    api, _ = scoped
+    response = await api.request(
+        method, path.format(run=CHANNEL_RUN), json=body, headers=bearer(CHANNEL)
+    )
+
+    assert response.status_code in (200, 202), response.text
+
+
+@pytest.mark.parametrize(("method", "path", "body"), SCOPED_REACH)
+async def test_the_operator_token_reaches_every_run_on_the_four_routes(scoped, method, path, body):
+    api, _ = scoped
+    for run_id in (CHANNEL_RUN, OPERATOR_RUN):
+        response = await api.request(
+            method, path.format(run=run_id), json=body, headers=bearer(CONTROL)
+        )
+        assert response.status_code in (200, 202), (run_id, response.text)
+
+
+OTHER_RUNS = [
+    pytest.param(OPERATOR_RUN, id="operator-run"),
+    pytest.param("no-such-run", id="unknown-run"),
+    pytest.param("direct-0123456789abcdef", id="direct-id"),
+    pytest.param("bad%20id", id="malformed-id"),
+    pytest.param("x" * 300, id="too-long-id"),
+]
+
+
+@pytest.mark.parametrize("run_id", OTHER_RUNS)
+@pytest.mark.parametrize(("method", "path", "body"), SCOPED_REACH)
+async def test_a_run_the_channel_did_not_submit_answers_like_a_closed_route(
+    scoped, run_id, method, path, body
+):
+    """남의 run · 모르는 run · direct id 가 응답으로 갈리지 않는다 — 닫힌 라우트의 401 과 같다."""
+    api, _ = scoped
+    closed = await api.get("/v1/runs", headers=bearer(CHANNEL))
+    response = await api.request(
+        method, path.format(run=run_id), json=body, headers=bearer(CHANNEL)
+    )
+
+    assert closed.status_code == 401
+    assert raw(response) == raw(closed)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        pytest.param(b"{not json", id="broken-json"),
+        pytest.param(b'{"text": "a", "text": "b"}', id="duplicate-key"),
+        pytest.param(b'{"unexpected": 1}', id="schema-violation"),
+        pytest.param(b'{"text": "\xff"}', id="broken-utf8"),
+    ],
+)
+@pytest.mark.parametrize("route", ["steer", "decisions"])
+async def test_the_scope_is_checked_before_the_body(scoped, content, route):
+    api, _ = scoped
+    closed = await api.get("/v1/runs", headers=bearer(CHANNEL))
+    response = await api.post(
+        f"/v1/runs/{OPERATOR_RUN}/{route}",
+        content=content,
+        headers={**bearer(CHANNEL), "content-type": "application/json"},
+    )
+
+    assert raw(response) == raw(closed)
+
+
+async def test_only_the_four_run_routes_open_for_a_channel_run(scoped):
+    """run 목록 · drain · cancel · resume · fork · checkpoints 는 채널 run 에도 닫혀 있다."""
+    api, app = scoped
+    run_routes = [r for r in declared_routes(app) if r[1].startswith("/v1/runs/{run_id}")]
+    assert set(run_routes) >= RUN_SCOPED
+    closed = await api.get("/v1/runs", headers=bearer(CHANNEL))
+
+    for method, template in run_routes:
+        if (method, template) in RUN_SCOPED:
+            continue
+        path = template.replace("{run_id}", CHANNEL_RUN)
+        response = await api.request(method, path, headers=bearer(CHANNEL))
+        assert raw(response) == raw(closed), (method, template)
+
+
+async def test_a_channel_submission_flows_into_the_run_service(registry):
+    store = InMemoryRunStore()
+    runs = Runs(store)
+    app = create_app(
+        store,
+        token=CONTROL,
+        channel_token=CHANNEL,
+        runs=runs,  # type: ignore[arg-type]
+    )
+    async with client(app) as c:
+        for credential in (CHANNEL, CONTROL):
+            await c.post("/v1/runs", json={"deployment_id": "dep-1"}, headers=bearer(credential))
+
+    assert runs.submitted == ["channel", "operator"]
+
+
+async def test_decisions_pass_the_requester_to_the_run_service():
+    store = seeded()
+    runs = Runs(store)
+    app = create_app(store, token=CONTROL, channel_token=CHANNEL, runs=runs)  # type: ignore[arg-type]
+    body = {"gate_id": "gate-1", "verdict": "approve", "by": "alice"}
+    async with client(app) as c:
+        await c.post(f"/v1/runs/{CHANNEL_RUN}/decisions", json=body, headers=bearer(CHANNEL))
+        await c.post(f"/v1/runs/{CHANNEL_RUN}/decisions", json=body, headers=bearer(CONTROL))
+
+    assert [d["requested_by"] for d in runs.decided] == ["channel", "operator"]
+
+
+async def test_the_steer_audit_line_names_the_run_submitter_and_the_requester(scoped):
+    api, _ = scoped
+    with capture_logs() as logs:
+        for credential in (CHANNEL, CONTROL):
+            await api.post(
+                f"/v1/runs/{CHANNEL_RUN}/steer",
+                json={"text": "secret words"},
+                headers=bearer(credential),
+            )
+        await api.post(
+            f"/v1/runs/{OPERATOR_RUN}/steer", json={"text": "x"}, headers=bearer(CONTROL)
+        )
+        # 거절 줄도 — 스키마를 어긴 본문
+        await api.post(
+            f"/v1/runs/{CHANNEL_RUN}/steer",
+            json={"text": "x", "by": "a\nb"},
+            headers=bearer(CHANNEL),
+        )
+
+    queued = [
+        (line["submitted_by"], line["requested_by"])
+        for line in logs
+        if line["event"] == "run steer queued"
+    ]
+    assert queued == [("channel", "channel"), ("channel", "operator"), ("operator", "operator")]
+    refused = [line for line in logs if line["event"] == "run steer refused"]
+    assert refused and all(
+        (line["submitted_by"], line["requested_by"]) == ("channel", "channel") for line in refused
+    )
+    assert "secret words" not in str(logs)
+
+
+async def test_a_refused_channel_run_access_leaves_an_audit_line_without_the_run_id(scoped):
+    api, _ = scoped
+    with capture_logs() as logs:
+        await api.get(f"/v1/runs/{OPERATOR_RUN}", headers=bearer(CHANNEL))
+
+    [line] = [line for line in logs if line["event"] == "channel run access refused"]
+    assert line["requested_by"] == "channel"
+    assert OPERATOR_RUN not in str(line)
+
+
+@pytest.mark.parametrize(
+    ("route", "content", "event"),
+    [
+        pytest.param("steer", b'{"text": "a", "text": "b"}', "run steer refused", id="steer-dup"),
+        pytest.param("steer", b"{not json", "run steer refused", id="steer-not-json"),
+        pytest.param("steer", b'{"text": "\xff"}', "run steer refused", id="steer-utf8"),
+        pytest.param(
+            "decisions",
+            b'{"gate_id": "gate-1", "verdict": "approve", "by": "a\\nb"}',
+            "run decision refused",
+            id="decision-by",
+        ),
+        pytest.param(
+            "decisions",
+            b'{"gate_id": "bad\\tid", "verdict": "approve", "by": "alice"}',
+            "run decision refused",
+            id="decision-gate-id",
+        ),
+    ],
+)
+async def test_body_refusals_on_a_channel_run_say_who_submitted_and_requested(
+    scoped, route, content, event
+):
+    api, _ = scoped
+    seen = []
+    for credential, requester in ((CHANNEL, "channel"), (CONTROL, "operator")):
+        with capture_logs() as logs:
+            response = await api.post(
+                f"/v1/runs/{CHANNEL_RUN}/{route}",
+                content=content,
+                headers={**bearer(credential), "content-type": "application/json"},
+            )
+        assert response.status_code == 400, response.text
+        lines = [line for line in logs if line["event"] == event]
+        assert lines, (credential == CHANNEL, logs)
+        for line in lines:
+            assert line["requested_by"] == requester
+            seen.append(line.get("submitted_by"))
+    # 운영자 요청도 범위 검사가 읽은 기록의 제출 주체를 싣는다
+    assert seen and set(seen) == {"channel"}
+
+
+@pytest.mark.parametrize(
+    ("route", "content", "event"),
+    [
+        pytest.param("steer", b'{"text": "a", "text": "b"}', "run steer refused", id="steer"),
+        pytest.param(
+            "decisions",
+            b'{"gate_id": "gate-1", "verdict": "approve", "by": "a\\nb"}',
+            "run decision refused",
+            id="decision",
+        ),
+    ],
+)
+async def test_an_operator_body_refusal_on_an_unknown_run_carries_only_the_requester(
+    scoped, route, content, event
+):
+    """기록이 없으면 제출 주체를 지어내지 않는다 — ``requested_by`` 만."""
+    api, _ = scoped
+    with capture_logs() as logs:
+        response = await api.post(
+            f"/v1/runs/no-such-run/{route}",
+            content=content,
+            headers={**bearer(CONTROL), "content-type": "application/json"},
+        )
+
+    assert response.status_code == 400
+    lines = [line for line in logs if line["event"] == event]
+    assert lines
+    assert all(line["requested_by"] == "operator" for line in lines)
+    assert all("submitted_by" not in line for line in lines)
+
+
+async def test_the_run_scope_check_reads_the_store_off_the_event_loop():
+    """범위 검사의 저장소 읽기는 worker 스레드에서 — sqlite 잠금이 루프를 막지 않게 (07)."""
+
+    class Watched(InMemoryRunStore):
+        def __init__(self) -> None:
+            super().__init__()
+            self.on_loop: list[bool] = []
+
+        def get(self, run_id: str) -> RunRecord | None:
+            self.on_loop.append(threading.current_thread() is threading.main_thread())
+            return super().get(run_id)
+
+    store = Watched()
+    store.create(
+        RunRecord(
+            run_id=CHANNEL_RUN, graph="g", mode="mission", status="running", submitted_by="channel"
+        )
+    )
+    app = create_app(store, token=CONTROL, channel_token=CHANNEL)
+    async with client(app) as c:
+        response = await c.get(f"/v1/runs/{CHANNEL_RUN}", headers=bearer(CHANNEL))
+
+    assert response.status_code == 200
+    # 첫 읽기가 범위 검사다 (라우트의 읽기는 그 뒤)
+    assert store.on_loop and store.on_loop[0] is False

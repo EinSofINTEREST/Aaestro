@@ -26,7 +26,9 @@ class TwoStepRuns:
         self.submissions: list[dict[str, Any]] = []
         self.results: dict[str, RunResult] = {}
 
-    async def submit(self, deployment_id, initial_state, *, mode=None, run_id=None) -> RunRecord:
+    async def submit(
+        self, deployment_id, initial_state, *, mode=None, run_id=None, submitted_by="operator"
+    ) -> RunRecord:
         self.submissions.append({"deployment_id": deployment_id, "input": dict(initial_state)})
         record = RunRecord(run_id=run_id or "run-d", graph="g", mode="mission", status="running")
         self.store.upsert(record)

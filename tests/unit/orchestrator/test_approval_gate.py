@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 from prometheus_client import CollectorRegistry
+from structlog.testing import capture_logs
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -272,6 +273,33 @@ async def test_a_verdict_that_does_not_fit_is_refused(tmp_path, verdict, patch):
 
     assert caught.value.code == ErrorCode.VAL_002
     assert runs.store.decisions(run_id) == ()
+
+
+async def test_the_decision_audit_line_names_the_run_submitter_and_the_requester(tmp_path):
+    """채널이 낸 run 은 대기 · 결정을 지나도 채널의 것이다 — 감사 줄이 둘을 가른다 (#1080)."""
+    runs = process(str(tmp_path / "runs.db"), durable_saver(), gated_mission())
+    record = await runs.submit("dep-1", {"query": "q"}, submitted_by="channel")
+    await settle(runs)
+    parked_record = runs.store.get(record.run_id)
+    assert parked_record.status == WAITING_HUMAN
+    assert parked_record.submitted_by == "channel"
+
+    with capture_logs() as logs:
+        await runs.decide(
+            record.run_id,
+            parked_record.gate.gate_id,
+            "approve",
+            by="alice",
+            reason="secret",
+            requested_by="channel",
+        )
+        await settle(runs)
+
+    [line] = [line for line in logs if line["event"] == "approval decision recorded"]
+    assert line["submitted_by"] == "channel"
+    assert line["requested_by"] == "channel"
+    assert "secret" not in str(line)
+    assert runs.store.get(record.run_id).submitted_by == "channel"
 
 
 async def test_reject_stops_the_run_without_calling_the_gated_node(tmp_path):

@@ -262,6 +262,52 @@ def test_the_sqlite_store_opens_a_database_from_before_graph_versions(tmp_path):
         store.close()
 
 
+# --- 제출 주체 (#1080) -----------------------------------------------------------
+
+
+def test_a_record_defaults_to_the_operator_as_its_submitter(store):
+    store.create(record())
+
+    assert store.get("run-1").submitted_by == "operator"
+
+
+def test_the_submitter_is_fixed_at_the_first_record(store):
+    """채널이 낸 run 의 범위 근거다 — 갱신 · 재개가 바꾸면 운영자 run 이 채널에 열린다."""
+    store.create(record(submitted_by="channel", status="completed"))
+
+    store.upsert(record(status="completed", submitted_by="operator"))
+    assert store.reopen("run-1", "me", 100.0, now=1.0)
+    store.upsert(record(owner="me", lease_until=100.0, iteration=2))
+
+    assert store.get("run-1").submitted_by == "channel"
+    assert [found.submitted_by for found in store.list()] == ["channel"]
+
+
+def test_an_operator_record_is_not_turned_into_a_channel_one(store):
+    store.create(record())
+
+    store.upsert(record(submitted_by="channel"))
+
+    assert store.get("run-1").submitted_by == "operator"
+
+
+def test_the_sqlite_store_reads_a_database_from_before_submitters_as_operator(tmp_path):
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path=path).close()
+    with sqlite3.connect(path) as old:
+        old.execute(
+            "INSERT INTO runs (run_id, graph, mode, status, updated_at) VALUES "
+            "('run-old', 'g', 'mission', 'failed', 't')"
+        )
+        old.execute("ALTER TABLE runs DROP COLUMN submitted_by")
+
+    store = SqliteRunStore(path=path)
+    try:
+        assert store.get("run-old").submitted_by == "operator"
+    finally:
+        store.close()
+
+
 # --- fork 의 run space 상속 (#365) ----------------------------------------------
 
 

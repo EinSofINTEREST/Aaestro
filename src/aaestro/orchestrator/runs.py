@@ -257,6 +257,7 @@ class RunService:
         *,
         mode: str | None = None,
         run_id: str | None = None,
+        submitted_by: str = "operator",
     ) -> RunRecord:
         deployment, topology = self._deployed(deployment_id)
         if mode is not None and GraphMode(mode) is not topology.spec.mode:
@@ -272,9 +273,13 @@ class RunService:
         topology = with_recorded_overrides(topology, overrides)
         bound = log.bind(graph=topology.metadata.name, run_id=run_id, mode=str(topology.spec.mode))
         if topology.spec.mode is GraphMode.SERVICE:
-            await self.submitter.start_service(topology, initial_state, run_id=run_id)
+            await self.submitter.start_service(
+                topology, initial_state, run_id=run_id, submitted_by=submitted_by
+            )
             # 루프 태스크가 첫 노드를 돌기 전에 배포를 남긴다 — await 를 두지 않는다 (#996 결정)
-            self._pin(run_id, topology, overrides, deployment.deployment_id)
+            self._pin(
+                run_id, topology, overrides, deployment.deployment_id, submitted_by=submitted_by
+            )
             record = await asyncio.to_thread(self._record, run_id, topology)
         else:
             # 제출 응답이 돌아간 직후의 GET 이 404 면 안 된다 — 드라이버가 기록을
@@ -290,6 +295,7 @@ class RunService:
                 model_overrides=overrides,
                 deployment_id=deployment.deployment_id,
                 create=True,
+                submitted_by=submitted_by,
             )
             self._drive(
                 run_id,
@@ -327,7 +333,13 @@ class RunService:
             resumed = await self.submitter.resume_service(topology, run_id)
             # 재개된 run 은 새 id 일 수 있다 — 그것을 다시 재개할 때도 같은 모델 · 배포여야 한다.
             # 루프 태스크는 아직 돌지 않았다 (await 없이 여기 온다) — 첫 노드 전에 배포가 기록된다
-            self._pin(resumed.run_id, topology, record.model_overrides, deployment_id)
+            self._pin(
+                resumed.run_id,
+                topology,
+                record.model_overrides,
+                deployment_id,
+                submitted_by=record.submitted_by,
+            )
             resumed_record = await asyncio.to_thread(self._record, run_id, topology)
         else:
             # 재개 시작은 임대를 가져오는 조건부 갱신이다 — 끝난 run 이거나 소유자의 임대가 만료된
@@ -378,6 +390,7 @@ class RunService:
         by: str,
         reason: str = "",
         state_patch: Mapping[str, Any] | None = None,
+        requested_by: str = "operator",
     ) -> GateDecision:
         """Record a human decision on a parked run's approval gate and act on it (#362).
 
@@ -445,7 +458,7 @@ class RunService:
                     raise asyncio.CancelledError
                 raise _not_waiting(record)
             # 기록된 결정은 되돌릴 수 없다 — 배포 채우기가 실패해도 감사 로그 · 메트릭은 먼저 남긴다
-            self._decided(record, node_id, gate_id, decision, attempt)
+            self._decided(record, node_id, gate_id, decision, attempt, requested_by=requested_by)
             if reservation is not None and not record.deployment_id:
                 _, late = await outlast_thread(
                     self._pin, run_id, topology, {}, deployment_id, attempt=attempt
@@ -522,7 +535,14 @@ class RunService:
         # 센 뒤에 취소를 올린다
         (record, decision), canceled = await outlast_thread(drained)
         if decision is not None and record.gate is not None:
-            self._decided(record, record.gate.node_id, record.gate.gate_id, decision, attempt)
+            self._decided(
+                record,
+                record.gate.node_id,
+                record.gate.gate_id,
+                decision,
+                attempt,
+                requested_by="operator",
+            )
         if canceled:
             raise asyncio.CancelledError
         return await asyncio.to_thread(self._known, run_id)
@@ -573,7 +593,9 @@ class RunService:
                 )
                 continue
             if won:
-                self._decided(record, gate.node_id, gate.gate_id, decision, attempt)
+                self._decided(
+                    record, gate.node_id, gate.gate_id, decision, attempt, requested_by="system"
+                )
                 closed += 1
             if canceled:
                 raise asyncio.CancelledError
@@ -603,8 +625,14 @@ class RunService:
         gate_id: str,
         decision: GateDecision,
         attempt: int,
+        *,
+        requested_by: str,
     ) -> None:
-        """기록된 결정의 감사 로그 · 메트릭 — 끝나는 결정은 run 종료로도 센다. 값은 싣지 않는다."""
+        """기록된 결정의 감사 로그 · 메트릭 — 끝나는 결정은 run 종료로도 센다. 값은 싣지 않는다.
+
+        ``requested_by`` 는 결정을 낸 토큰 (``operator`` | ``channel``, 만료는 ``system``) 이고
+        ``submitted_by`` 는 run 기록의 제출 주체다 (#1080).
+        """
         log.info(
             "approval decision recorded",
             graph=record.graph,
@@ -614,6 +642,8 @@ class RunService:
             verdict=decision.verdict,
             decided_by=decision.decided_by,
             patched_fields=list(decision.patched_fields),
+            submitted_by=record.submitted_by,
+            requested_by=requested_by,
         )
         if decision.verdict not in RESUMING_VERDICTS:
             self._close_local(record.run_id, attempt)
@@ -955,6 +985,7 @@ class RunService:
         forked_from: Mapping[str, str] | None = None,
         inherited: tuple[InheritedSpace, ...] = (),
         iteration: int = 0,
+        submitted_by: str = "operator",
     ) -> float:
         """run 기록을 이 프로세스의 소유 · 임대로 남기고, 쓴 임대 만료를 돌려준다."""
         # 새 기록은 처음부터 이 프로세스의 임대를 쥔다 — 소유자 없는 running 은 만료로 보여
@@ -973,6 +1004,7 @@ class RunService:
             lease_until=until,
             deployment_id=deployment_id,
             forked_from=forked_from or {},
+            submitted_by=submitted_by,
             # 저장소는 처음 기록에서만 받는다 — resume 의 재공지가 현재 그래프로 덮지 않는다
             **participation(topology),
         )
@@ -1057,6 +1089,7 @@ class RunService:
         deployment_id: str,
         *,
         attempt: int | None = None,
+        submitted_by: str = "operator",
     ) -> None:
         """run 기록에 override · 배포를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다.
 
@@ -1067,13 +1100,19 @@ class RunService:
         if attempt is not None:
             with self._handover:
                 if self._attempts.get(run_id, 0) == attempt:
-                    self._pin(run_id, topology, model_overrides, deployment_id)
+                    self._pin(
+                        run_id, topology, model_overrides, deployment_id, submitted_by=submitted_by
+                    )
             return
         record = self.store.get(run_id)
         if record is None:
             # 슬롯이 다른 저장소를 보면 여기가 첫 기록이다 — 빠뜨리면 resume 이 manifest 모델로 돈다
             self._announce(
-                run_id, topology, model_overrides=model_overrides, deployment_id=deployment_id
+                run_id,
+                topology,
+                model_overrides=model_overrides,
+                deployment_id=deployment_id,
+                submitted_by=submitted_by,
             )
             return
         if record.deployment_id and (

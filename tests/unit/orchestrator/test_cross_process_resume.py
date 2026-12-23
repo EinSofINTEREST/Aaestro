@@ -13,11 +13,13 @@ import asyncio
 import time
 from typing import Any
 
+import httpx
 import pytest
 from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.run import GraphMode, RunManager, RunStatus
 from aaestro.orchestrator.runstore import RunRecord, SqliteRunStore
 from aaestro.orchestrator.submit import RunSubmitter
@@ -443,3 +445,55 @@ async def test_resume_service_after_router_failure_feeds_the_iteration_input(sto
     await second.services[resumed.run_id]
 
     assert runtime.plans == ["P-old"]  # 실패한 회차의 부분 출력 (P-new) 이 아니라 그 입력
+
+
+# --- 제출 주체를 잇는 재개 (#1080) ------------------------------------------------
+
+
+async def channel_halted(store_path: str, checkpointer: Any) -> Any:
+    topology = accumulating_service()
+    first = process(store_path, PlansThenFails(succeed=2), checkpointer)
+    handle = await first.start_service(
+        topology, {"query": "q"}, run_id="svc", sleep=no_sleep, submitted_by="channel"
+    )
+    await first.services[handle.run_id]
+    assert handle.status is RunStatus.HALTED
+    return topology, first
+
+
+@pytest.mark.parametrize("where", ["restarted", "same-process"])
+async def test_a_halted_channel_service_resumes_as_a_channel_run(store_path, where):
+    """halted 재개는 새 id 의 첫 기록을 쓴다 — 거기에 원래 제출 주체가 실려야 채널이 잇는다."""
+    checkpointer = MemorySaver()
+    topology, first = await channel_halted(store_path, checkpointer)
+    resumer = first if where == "same-process" else process(store_path, EchoRuntime(), checkpointer)
+    if where == "same-process":
+        resumer.runtime = EchoRuntime()
+
+    handle = await resumer.resume_service(
+        topology, "svc", max_iterations=handle_limit(store_path), sleep=no_sleep
+    )
+    await resumer.services[handle.run_id]
+
+    assert handle.run_id != "svc"
+    store = SqliteRunStore(path=store_path)
+    try:
+        assert store.get(handle.run_id).submitted_by == "channel"
+        app = create_app(store, token="control", channel_token="channel")
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://cp"
+        ) as c:
+            response = await c.get(
+                f"/v1/runs/{handle.run_id}", headers={"authorization": "Bearer channel"}
+            )
+        assert response.status_code == 200, response.text
+    finally:
+        store.close()
+
+
+def handle_limit(store_path: str) -> int:
+    store = SqliteRunStore(path=store_path)
+    try:
+        return store.get("svc").iteration + 1
+    finally:
+        store.close()

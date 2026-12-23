@@ -25,7 +25,9 @@ class FakeRuns:
         self.results: dict[str, RunResult] = {}
         self.closed = False
 
-    async def submit(self, deployment_id, initial_state, *, mode=None, run_id=None) -> RunRecord:
+    async def submit(
+        self, deployment_id, initial_state, *, mode=None, run_id=None, submitted_by="operator"
+    ) -> RunRecord:
         if deployment_id == "dep-nope":
             raise AaestroError(
                 category=ErrorCategory.NOT_FOUND,
