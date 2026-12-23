@@ -88,8 +88,43 @@ def test_the_client_covers_every_ui_facing_route():
         "/v1/tasks",
         "/steer?",
         "/steers/",
+        "/v1/signup",
+        "/v1/invites",
+        "/v1/accounts",
     ):
         assert path in source, path
+
+
+def test_the_signup_form_asks_for_a_new_password_and_starts_hidden():
+    html = (UI_ROOT / "index.html").read_text(encoding="utf-8")
+    password = re.search(r'<input id="signup-password"[^>]*>', html)
+
+    assert password is not None
+    assert 'autocomplete="new-password"' in password.group(0)
+    assert 'minlength="12"' in password.group(0)
+    assert '<details id="signup-auth" hidden>' in html  # GET /v1/login 의 signup 이 켤 때만 보인다
+
+
+def test_an_issued_invite_code_is_never_written_to_storage():
+    source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+
+    assert "localStorage" not in source
+    assert re.findall(r"sessionStorage\.setItem\(([^,]*),", source) == ['"aaestro.token"']
+    assert re.findall(r".*invite\.code.*", source) == [
+        '    $("#invite-code").textContent = invite.code;'
+    ]
+
+
+def test_the_accounts_tab_appears_only_after_an_operator_connection():
+    html = (UI_ROOT / "index.html").read_text(encoding="utf-8")
+    source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+    connect = source.split("async function connect()")[1].split("\n}\n")[0]
+
+    assert '<button data-tab="accounts" hidden>' in html
+    # 운영자 라우트 (graphs) 가 통한 뒤에만 보이고, user 세션 · 로그아웃은 숨긴다
+    assert source.count("showAccountsTab(true)") == 1
+    assert connect.index("client.graphs()") < connect.index("showAccountsTab(true)")
+    assert 'if (!user || role === "user") showAccountsTab(false);' in source
 
 
 def test_the_agent_editor_saves_over_the_declaration_of_its_own_name():

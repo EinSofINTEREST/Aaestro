@@ -20,9 +20,11 @@ const problemItem = (p) => el("li", { textContent: `${p.path}: ${p.code} ${p.mes
 // `_or_session`) 유효한 쿠키 세션이 있어도 토큰 쪽 401 이 난다. 그 401 로 세션 표시를 지우지 않는다 —
 // connect() 의 catch 가 "토큰 거부" 로 따로 알린다
 let apiUsesToken = false;
+// 가입 계정 (user) 세션의 역할 (#1104) — 운영자 라우트는 전부 401 이 정상이라 그 401 로 세션을 지우지 않는다
+let sessionRole = null;
 const clientWith = (token) => {
   const client = createClient({ token: token || null, onUnauthorized: () => {
-    if (client !== api || token) return;
+    if (client !== api || token || sessionRole === "user") return;
     sessionLost();
   } });
   apiUsesToken = Boolean(token);
@@ -51,11 +53,30 @@ $("#auth").addEventListener("submit", async (event) => {
 
 // 로그인 (#1101) — control plane 이 로그인을 켰을 때만 양식을 보인다. 토큰 연결은 "토큰으로 연결" 에 남는다
 let loginEnabled = false;
-const showSession = (user) => {
+let signupEnabled = false;
+const showSession = (user, role = null) => {
+  sessionRole = user ? role : null;
   $("#login").hidden = Boolean(user) || !loginEnabled;
+  $("#signup-auth").hidden = Boolean(user) || !signupEnabled;
   $("#session").hidden = !user;
   $("#session-user").textContent = user || "";
+  // 계정 탭은 운영자 권한이 확인된 연결 (connect 성공) 에서만 보인다
+  if (!user || role === "user") showAccountsTab(false);
 };
+// 가입 계정은 운영자 데이터를 읽지 못한다 — 불러오지 않고 상태만 알린다 (일반 사용자 화면은 후속)
+const userSession = () => {
+  $("#health").textContent = "로그인됨 (일반 사용자)";
+  $("#health").className = "status-ready";
+};
+// 로그인 · 가입 직후 — 역할은 서버가 쿠키로 답한 것을 쓴다. 조회가 실패하면 대체 역할로 (가입은 언제나 user)
+async function enterSession(fallbackUser, fallbackRole = null) {
+  let login = { user: fallbackUser, role: fallbackRole };
+  try { login = await api.loginStatus(); } catch (err) { report(err); }
+  showSession(login.user || fallbackUser, login.role);
+  status("");
+  if (login.role === "user") userSession();
+  else await connect();
+}
 // 보호 호출의 401 — 로그인이 켜져 있으면 세션이 끝난 것이다. client.js 의 onUnauthorized 하나로만 온다
 function sessionLost() {
   if (!loginEnabled) return;
@@ -92,9 +113,35 @@ $("#login").addEventListener("submit", async (event) => {
   }
   // 계정 세션이 이긴다 — 남은 (틀렸거나 회전된) 토큰이 Authorization 으로 실리면 쿠키를 보지 않는다
   forgetToken();
-  showSession(username);
-  status("");
-  await connect();
+  await enterSession(username);
+});
+
+const signupRefusal = (err) => {
+  const code = err instanceof ApiError ? err.status : null;
+  // 모르는 · 쓴 · 만료된 코드는 서버가 가르지 않는다 (한 응답)
+  if (code === 401) return "초대 코드가 맞지 않습니다 — 없거나 이미 쓰였거나 만료된 코드입니다";
+  if (code === 409) return "이미 쓰이는 아이디입니다 — 다른 아이디를 고르세요";
+  if (code === 403) return "가입할 수 있는 계정 수가 다 찼습니다 — 운영자에게 문의하세요";
+  if (code === 429) return loginRefusal(err);
+  if (code === 400) return "형식이 맞지 않습니다 — 아이디는 소문자 · 숫자 · _ . - 1~64자 (. · .. 제외), 비밀번호는 12~1024자";
+  return "가입 서버에 연결하지 못했습니다 — 잠시 뒤 다시 시도하세요";
+};
+
+$("#signup").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const username = $("#signup-username").value.trim();
+  $("#signup-error").textContent = "";
+  try {
+    await api.signup($("#signup-code").value.trim(), username, $("#signup-password").value);
+  } catch (err) {
+    $("#signup-error").textContent = signupRefusal(err);
+    return;
+  } finally {
+    $("#signup-password").value = "";
+  }
+  $("#signup-code").value = "";
+  forgetToken();
+  await enterSession(username, "user");
 });
 
 $("#logout").addEventListener("click", async () => {
@@ -110,11 +157,13 @@ async function startSession() {
   try {
     const login = await api.loginStatus();
     loginEnabled = login.enabled === true;
-    showSession(login.user || null);
+    signupEnabled = login.signup === true;
+    showSession(login.user || null, login.role || null);
   } catch (err) { report(err); }
   // 로그인을 끈 control plane 은 토큰 연결이 유일한 길이다 — 접어 두지 않는다
   $("#token-auth").open = !loginEnabled || Boolean($("#token").value);
-  await connect();
+  if (sessionRole === "user" && !apiUsesToken) userSession();
+  else await connect();
 }
 
 async function connect() {
@@ -126,6 +175,7 @@ async function connect() {
     if (client !== api) return;
     $("#health").textContent = "연결됨";
     $("#health").className = "status-ready";
+    showAccountsTab(true);
     await Promise.all([loadCatalog(), loadDeployments(), loadRuns()]);
   } catch (err) {
     if (client !== api) return;
@@ -133,6 +183,8 @@ async function connect() {
     // Bearer 토큰 거부는 세션 만료가 아니라 (clientWith 가 그 401 로는 sessionLost 를 부르지
     // 않는다) 여기서 "토큰 거부" 로 알린다. 유효한 세션의 표시는 그대로 둔다
     if (err instanceof ApiError && err.status === 401 && loginEnabled && !apiUsesToken) return;
+    // 토큰 거부만 운영자 권한을 잃은 것이다 — graphs 가 통한 뒤의 다른 실패는 탭을 남긴다
+    if (err instanceof ApiError && err.status === 401) showAccountsTab(false);
     $("#health").textContent = err instanceof ApiError && err.status === 401 ? "토큰 거부" : "연결 실패";
     $("#health").className = "status-failed";
     report(err);
@@ -1163,6 +1215,77 @@ async function lift(rule) {
 $("#access-form").addEventListener("submit", (event) => { event.preventDefault(); loadAccess(); });
 $("#access-agent").addEventListener("change", loadAccess);
 document.querySelector("#tabs button[data-tab=access]").addEventListener("click", loadAccess);
+
+// --- 계정 (#1106) — 초대 코드와 가입 계정. 운영자 경로, 계정 저장소가 없으면 라우트가 없다 (404) -----
+
+const accountsTabButton = document.querySelector("#tabs button[data-tab=accounts]");
+// 발급한 코드 원문은 이 DOM 에만 둔다 — storage 에 쓰지 않고, 다음 발급 · 탭 재로드 · 로그아웃 때 지운다
+const hideIssuedCode = () => {
+  $("#invite-code").textContent = "";
+  $("#invite-issued").hidden = true;
+};
+function showAccountsTab(visible) {
+  accountsTabButton.hidden = !visible;
+  if (visible) return;
+  hideIssuedCode();
+  if (accountsTabButton.classList.contains("active")) document.querySelector("#tabs button[data-tab=catalog]").click();
+}
+const accountsError = (text) => { $("#accounts-error").textContent = text; };
+
+async function loadAccounts() {
+  accountsError("");
+  let invites, accounts;
+  try {
+    [{ invites }, { accounts }] = await Promise.all([api.invites(), api.accounts()]);
+  } catch (err) {
+    const off = accessOff(err);
+    $("#accounts-off").hidden = !off;
+    $("#accounts-on").hidden = off;
+    if (!off) accountsError(`계정 조회 실패: ${err.message}`);
+    return;
+  }
+  $("#accounts-off").hidden = true;
+  $("#accounts-on").hidden = false;
+  $("#invites tbody").replaceChildren(...invites.map((invite) => el("tr", {}, [
+    el("td", { textContent: invite.id }),
+    el("td", { textContent: invite.state, className: invite.state === "unused" ? "rule-active" : "rule-lifted" }),
+    el("td", { textContent: when(invite.created_at) }),
+    el("td", { textContent: when(invite.expires_at) }),
+    el("td", { textContent: invite.used_by || "" }),
+    el("td", { textContent: when(invite.used_at) }),
+    el("td", {}, invite.state === "unused" ? [el("button", { type: "button", className: "danger", textContent: "폐기",
+      onclick: () => accountAction(() => api.revokeInvite(invite.id), (r) => `초대 폐기: ${r.id}`) })] : []),
+  ])));
+  $("#accounts tbody").replaceChildren(...accounts.map((account) => {
+    const active = account.status === "active";
+    return el("tr", {}, [
+      el("td", { textContent: account.name }),
+      el("td", { textContent: account.status, className: active ? "rule-active" : "rule-lifted" }),
+      el("td", { textContent: when(account.created_at) }),
+      el("td", {}, [el("button", { type: "button", className: active ? "danger" : "", textContent: active ? "비활성화" : "활성화",
+        onclick: () => accountAction(() => api.setAccountActive(account.name, !active), (r) => `계정 ${r.name}: ${r.status}`) })]),
+    ]);
+  }));
+}
+
+async function accountAction(action, done) {
+  try { status(done(await action())); }
+  catch (err) { accountsError(err.message); return; }
+  await loadAccounts();
+}
+
+$("#invite-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  hideIssuedCode();
+  try {
+    const invite = await api.issueInvite(Number($("#invite-days").value) * 24 * 3600);
+    $("#invite-code").textContent = invite.code;
+    $("#invite-issued").hidden = false;
+    status(`초대 코드 발급: ${invite.id} — 만료 ${when(invite.expires_at)}`);
+  } catch (err) { accountsError(`발급 실패: ${err.message}`); return; }
+  await loadAccounts();
+});
+accountsTabButton.addEventListener("click", () => { hideIssuedCode(); loadAccounts(); });
 
 // --- 시작 ---------------------------------------------------------------------
 
