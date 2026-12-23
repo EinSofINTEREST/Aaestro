@@ -110,6 +110,10 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `target.reply_key` | Optional, agent targets only. The output key whose value is sent back |
 | `spec.users.allow` | Platform user ids allowed to use the channel. An empty list allows nobody |
 
+A channel belongs to no group: the declaration has no group field and there is no group
+reachability rule. It is an operator asset that only forwards; a group is a resource scope, not a
+connection permission. A binding may target a graph or agent of any group.
+
 ### Validation rules
 
 - Unknown keys are rejected everywhere. Ids (`chat`, user ids, `deployment`, keys) must be non-empty,
@@ -133,17 +137,28 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    counted as already submitted. The input is `{<input_key>: <message text>}`.
    - With `target.deployment` the run goes to that deployment.
    - Without it the gateway lists deployments and needs **exactly one** deployment of the graph
-     that is `ready` or `degraded`; zero or several are logged as a warning and the message fails.
+     that is `ready` or `degraded`. Zero or several, or a `target.deployment` that does not exist,
+     is a missing target (see step 6).
 5. **Agent target** — the gateway calls the agent through the control plane's direct invoke
-   (`?deployment=` when `target.deployment` is set). When the task completes and `reply_key` is set,
+   (`?deployment=` when `target.deployment` is set); `NF_001` or `RT_010` from it is a missing target
+   (step 6). When the task completes and `reply_key` is set,
    the output value under that key is sent back to the same conversation (Slack: in the original
    thread; Telegram: as a reply to the message). A non-string value is sent as JSON; text is cut at
    3500 characters. No `reply_key`, or a missing key in the output, means no reply (a missing key is
    logged as a warning).
-6. If an agent task fails (or the call itself fails) the gateway replies to the chat the message came from (the group, for a group binding) with a short notice
+6. **Missing target.** The existence of the target deployment is checked when a message is handed
+   over, not at startup (a deployment may come up later). When there is none — for a graph target
+   the control plane answers `NF_001` or the deployment list has zero or several matches; for an
+   agent target direct invoke answers `NF_001` or `RT_010` — the gateway sends the conversation the
+   fixed text `The target of this channel is not deployed right now.` (nothing from the control
+   plane, no retry), logs the warning `channel target is not deployed` (`target_kind`:
+   `graph` | `agent`, `error_code`) once, and counts the message as
+   `aaestro_channel_messages_total{direction="inbound", status="failed"}`. Graph targets get this
+   notice too.
+7. If an agent task fails (or the call itself fails) the gateway replies to the chat the message came from (the group, for a group binding) with a short notice
    `The request could not be completed (<error code>).`. The code appears only when it is a known
-   Aaestro code. Nothing else — no message, details or text — is sent. Graph targets send no notice.
-7. The message is marked done whatever the result, so a restart does not replay failures.
+   Aaestro code. Nothing else — no message, details or text — is sent. Any other graph failure sends no notice.
+8. The message is marked done whatever the result, so a restart does not replay failures.
 
 > **Not implemented yet (#367):** the **result of a graph run is not sent back** to the chat, and a
 > follow-up message in the same thread starts another run instead of steering the running one. Only

@@ -107,6 +107,9 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `target.reply_key` | 선택, 에이전트 대상만. 이 출력 키의 값을 대화로 돌려보낸다 |
 | `spec.users.allow` | 채널을 쓸 수 있는 플랫폼 사용자 id. 빈 목록은 아무도 허용하지 않는다 |
 
+채널은 그룹에 속하지 않는다: 선언에 그룹 필드가 없고 그룹 도달성 규칙도 없다. 채널은 전달만 하는 운영자
+자산이고, 그룹은 리소스 스코프이지 연결 권한이 아니다. 바인딩은 어느 그룹의 그래프 · 에이전트든 대상으로 삼는다.
+
 ### 검증 규칙
 
 - 모르는 키는 어디서든 거절한다. id (`chat`, 사용자 id, `deployment`, 키) 는 비어 있지 않고 128자
@@ -129,16 +132,23 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    거절하고, 이미 제출된 것으로 센다. 입력은 `{<input_key>: <메시지 본문>}` 이다.
    - `target.deployment` 가 있으면 그 배포로 간다.
    - 없으면 배포 목록을 읽어 그 그래프의 `ready` 또는 `degraded` 배포가 **정확히 하나** 여야 한다.
-     없거나 여럿이면 경고 로그를 남기고 그 메시지는 실패한다.
+     없거나 여럿이거나, `target.deployment` 가 없는 배포면 대상 없음이다 (6 참조).
 5. **에이전트 대상** — control plane 의 direct invoke 로 에이전트를 부른다 (`target.deployment` 가
-   있으면 `?deployment=`). 태스크가 완료되고 `reply_key` 가 있으면 그 키의 출력 값을 같은 대화로
+   있으면 `?deployment=`). 여기서 `NF_001` · `RT_010` 이 나면 대상 없음이다 (6 참조). 태스크가 완료되고 `reply_key` 가 있으면 그 키의 출력 값을 같은 대화로
    돌려보낸다 (Slack: 원래 스레드에, Telegram: 원 메시지에 대한 답장으로). 문자열이 아닌 값은 JSON 으로
    보내고 본문은 3500자에서 자른다. `reply_key` 가 없거나 출력에 그 키가 없으면 응답이 없다 (키가
    없는 경우는 경고 로그).
-6. 에이전트 태스크 (또는 호출 자체) 가 실패하면 그 메시지가 온 chat (그룹 바인딩이면 그룹) 으로 짧은 안내 `The request could not be completed
+6. **대상 없음.** 대상 배포의 존재는 기동 때가 아니라 메시지를 넘기는 시점에 확인한다 (배포는 나중에 뜰
+   수 있다). 없으면 — 그래프 대상은 control plane 의 `NF_001` 이거나 배포 목록의 일치가 0개 또는 여럿,
+   에이전트 대상은 direct invoke 의 `NF_001` · `RT_010` — 게이트웨이는 그 대화에 고정 문구
+   `The target of this channel is not deployed right now.` 만 보내고 (control plane 의 것은 싣지 않고,
+   재전송 없음), 경고 로그 `channel target is not deployed` (`target_kind`: `graph` | `agent`,
+   `error_code`) 를 한 번 남기며 `aaestro_channel_messages_total{direction="inbound", status="failed"}`
+   로 센다. 그래프 대상도 이 경우에는 안내를 보낸다.
+7. 에이전트 태스크 (또는 호출 자체) 가 실패하면 그 메시지가 온 chat (그룹 바인딩이면 그룹) 으로 짧은 안내 `The request could not be completed
    (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
-   details · 본문 — 은 보내지 않는다. 그래프 대상은 안내를 보내지 않는다.
-7. 결과와 무관하게 메시지는 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
+   details · 본문 — 은 보내지 않는다. 그 밖의 그래프 실패는 안내를 보내지 않는다.
+8. 결과와 무관하게 메시지는 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
 
 > **아직 구현되지 않음 (#367):** **그래프 run 의 결과는 채팅으로 돌아가지 않고**, 같은 스레드의 후속
 > 메시지는 진행 중인 run 을 steer 하지 않고 또 하나의 run 을 시작한다. 응답이 가는 것은 에이전트
