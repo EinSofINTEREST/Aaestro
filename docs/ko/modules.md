@@ -839,8 +839,13 @@ spec:
 - **스키마.** `signals` 는 위 다섯 이름 중 서로 다른 것의 비어 있지 않은 목록이다. 모르는 키 · 신호는 거절하고,
   `retention_days` 는 양의 정수만 받는다 (불리언 · 문자열 거절). service 그래프는 `feedback` 을 선언할 수 없다 (`VAL_002`).
 - **남는 것.** 선언하면 오케스트레이터가 예약 state 채널 `_feedback` 을 둔다:
-  `{node_id: {"attempts": int, "error_codes": [str, ...]}}`. 노드가 성공한 통과마다 그 통과의 시도 수 (첫 시도 +
+  `{node_id: {"attempts": int, "error_codes": [str, ...], "tool_failures": {code: n}, "model_switches": [{"provider", "name"}, ...]}}`.
+  노드가 성공한 통과마다 그 통과의 시도 수 (첫 시도 +
   노드 재시도) 와 그 앞에 실패한 시도의 코드를 순서대로 더한다. 에러 코드만 남기고 message · details 는 싣지 않는다.
+  `tool_failures` 와 `model_switches` 는 에이전트 `TaskResult` 의 선택 필드 `signals` 요약 (#1093) 에서 온다: 모델에
+  돌아간 도구 실패의 에러 코드별 횟수와, 호출이 넘어간 fallback 모델의 (provider, name) 을 순서대로 — 도구 이름 · 인자 ·
+  결과 본문은 싣지 않는다. 같은 노드의 통과마다 수는 더하고 목록은 잇는다. `signals` 가 없는 결과 (옛 agentd · 커스텀 ·
+  echo) 는 빈 값이다. 기본 실행기가 `signals` 를 채우며, 커스텀 이미지는 새 base 로 다시 구워야 싣는다.
   끝내 실패한 통과 (재시도 소진 · 영구 오류) 는 남지 않는다 — LangGraph 는 실패한 노드의 갱신을 쓰지 않는다.
 - **어디에 있나.** `_feedback` 은 checkpoint 에 있으므로 같은 thread 로 재개한 run 은 이미 끝난 노드의 수를 잇는다.
   끝난 run 의 결과 state 에는 실리지 않고 (`_approval_pending` 과 같다), 노드 입력으로 에이전트에 가지 않으며,

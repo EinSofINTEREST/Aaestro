@@ -809,9 +809,11 @@ spec:
 
 1. **스키마** (`core/topology.py` `FeedbackSpec`): `signals` 는 비어 있지 않고 중복 없는 다섯 이름 중에서,
    모르는 키 · 신호는 거절, `retention_days` 는 양의 정수 (불리언 · 문자열 거절). service 그래프의 선언은 `VAL_002`
-2. **모양**: `{node_id: {"attempts", "error_codes"}}` — 노드가 성공한 통과마다 그 통과의 시도 수와 앞서 실패한 시도의
+2. **모양**: `{node_id: {"attempts", "error_codes", "tool_failures", "model_switches"}}` — 노드가 성공한 통과마다 그 통과의 시도 수와 앞서 실패한 시도의
    에러 코드 (시도 순서) 를 reducer 가 더한다 (`builder.py` `_merge_feedback`). 코드만 싣고 message · details 는 싣지
-   않는다. 끝내 실패한 통과는 남지 않는다 (실패한 노드는 갱신을 쓰지 않는다). 시도 수는 재시도기가 아니라 노드 러너의
+   않는다. `tool_failures` (`{code: n}`) 와 `model_switches` (`[{"provider", "name"}, ...]`) 는 결과의 `TaskResult.signals`
+   (02 Task Signals, #1093) 에서 온다 — 같은 노드의 통과마다 수는 더하고 목록은 잇는다. 신호 없는 결과 (옛 agentd · 커스텀 ·
+   echo) 는 빈 값이다. 끝내 실패한 통과는 남지 않는다 (실패한 노드는 갱신을 쓰지 않는다). 시도 수는 재시도기가 아니라 노드 러너의
    시도 클로저가 센다
 3. **가리기**: checkpoint 에는 남고 (재개는 끝난 노드의 수를 잇는다) 끝난 run 의 결과 state 에는 싣지 않는다
    (`_approval_pending` 과 같다). 노드 입력 · edge 조건이 보는 state (`builder.py` `_holds` — 없는 키처럼 읽힌다) ·

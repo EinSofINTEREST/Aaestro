@@ -929,9 +929,15 @@ spec:
   rejected, and `retention_days` takes only a positive integer (not a boolean or a string). A service graph cannot
   declare `feedback` (`VAL_002`).
 - **What is recorded.** With the declaration the orchestrator keeps a reserved state channel `_feedback`:
-  `{node_id: {"attempts": int, "error_codes": [str, ...]}}`. Each pass of a node that succeeds adds its attempt
+  `{node_id: {"attempts": int, "error_codes": [str, ...], "tool_failures": {code: n}, "model_switches": [{"provider", "name"}, ...]}}`.
+  Each pass of a node that succeeds adds its attempt
   count (the first try plus node retries) and the codes of the attempts that failed before it, in order. Only error
-  codes are kept — never messages or details. A pass that fails for good (retries exhausted, a permanent error) is
+  codes are kept — never messages or details. `tool_failures` and `model_switches` come from the optional
+  `signals` summary of the agent's `TaskResult` (#1093): the count of tool calls that failed and returned to the
+  model, per error code, and the (provider, name) of each fallback model the call moved to, in order — never tool
+  names, arguments or result text. Counts add up and lists concatenate across passes of the same node; a result
+  without `signals` (an older agentd, a custom or echo executor) contributes empty values. The default executor
+  fills `signals`; a custom image must be rebuilt on the new base to report them. A pass that fails for good (retries exhausted, a permanent error) is
   not recorded: LangGraph writes no update for a failed node.
 - **Where it lives.** `_feedback` is part of the checkpoint, so resuming a run on the same thread keeps the counts
   of the nodes that already finished. It is not part of a finished run's result state (like `_approval_pending`), is

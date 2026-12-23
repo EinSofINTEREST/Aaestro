@@ -1546,7 +1546,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 보낸 것은 중계하지 않고, 계약 밖의 에이전트 이벤트 (파싱되지 않는 프레임, 모르는 이벤트 종류) 나 종료
 이벤트 없이 멈춘 에이전트 스트림은 `error` 이벤트 하나 (`RT_002`) 로 끝난다. 계약 밖 이벤트는
 `details.cause` 에 예외 종류 이름만 싣고 에이전트가 쓴 글은 싣지 않는다. 종료 이벤트 없이 멈춘 스트림은
-`details` 가 비어 있다. `TaskResult` 계약 밖의 `invoke` 응답도 같은 `RT_002` (`details.cause`) 이고, HTTP
+`details` 가 비어 있다. `TaskResult` (와 스트림의 `done` / `error` 이벤트) 는 선택 필드 `signals` 요약
+(`tool_failures`: 에러 코드 → 횟수, `model_switches`: provider · name 만, #1093) 을 실을 수 있다 — 없거나 null 이면 그대로
+받고, 모양 · 상한을 어기면 받은 값 없이 `RT_002` 다. `TaskResult` 계약 밖의 `invoke` 응답도 같은 `RT_002` (`details.cause`) 이고, HTTP
 에러로 나간다. 에이전트로의 연결을 닫다가 난 실패는 이미 받은 결과를 바꾸지 않는다 — `WARN`
 (`direct task upstream close failed`) 으로 남는다.
 클라이언트가 연결을 끊으면 중계가 끝나고 에이전트로의 연결도 닫는다.

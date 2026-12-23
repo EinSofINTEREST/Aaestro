@@ -1715,7 +1715,9 @@ error payload; it is not a status code. The stream always ends with exactly one 
 event outside the contract (an unparseable frame, an unknown event type) or an agent stream that
 stops without a terminal event ends it with one `error` event (`RT_002`). For an event outside the
 contract, `details.cause` names only the exception kind — never the agent's text; for a stream that
-stopped without a terminal event, `details` is empty. An `invoke` answer outside the `TaskResult`
+stopped without a terminal event, `details` is empty. `TaskResult` (and the `done` / `error` stream events) may carry an optional `signals` summary
+(`tool_failures`: error code → count, `model_switches`: provider and name only; #1093) — absent or null is accepted, one
+over its shape or caps is `RT_002` without the received value. An `invoke` answer outside the `TaskResult`
 contract is the same `RT_002` with `details.cause`, as an HTTP error. A failure while closing the
 connection to the agent does not change a result already received — it is logged as a `WARN`
 (`direct task upstream close failed`). A client that disconnects ends the relay and closes the
