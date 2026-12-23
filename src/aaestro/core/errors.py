@@ -164,7 +164,7 @@ class ErrorCode(StrEnum):
     ACC_004 = "ACC_004"
 
     # Channel gateway (#366) — CHAN_001 은 던지지 않고 로그의 error_code 로만 쓴다
-    CHAN_001 = "CHAN_001"  # 채널 허용 목록 밖 사용자 — 응답 없이 기록만 (forbidden)
+    CHAN_001 = "CHAN_001"  # 허용 목록 · 승인자 밖 사용자 — 응답 없이 기록만 (forbidden)
     CHAN_002 = "CHAN_002"  # 메신저 플랫폼 rate limited — HTTP 429 (rate_limit, retryable)
 
     # Internal — 분류되지 않은 프레임워크 내부 실패 (최상위 핸들러 변환 대상)

@@ -108,8 +108,9 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `target.input_key` | 필수. 메시지 본문이 이 입력 키의 값으로 간다 |
 | `target.reply_key` | 선택, 에이전트 대상만. 이 출력 키의 값을 대화로 돌려보낸다 |
 | `target.result_key` | 선택, 그래프 대상만. `deliver: [run_result]` 가 돌려보내는 최종 state 필드 |
-| `deliver` | 선택, 그래프 대상만, 기본 `[]`. 게이트웨이가 제출한 run 이 끝났을 때 돌려보낼 것: `run_result` (`target.result_key` 필요) · `run_failed` (3절 9) |
+| `deliver` | 선택, 그래프 대상만, 기본 `[]`. 게이트웨이가 제출한 run 이 끝났을 때 돌려보낼 것: `run_result` (`target.result_key` 필요) · `run_failed` (3절 9) · `approval_request` — 승인 게이트 알림 (10) |
 | `spec.users.allow` | 채널을 쓸 수 있는 플랫폼 사용자 id. 빈 목록은 아무도 허용하지 않는다 |
+| `spec.users.approvers` | 선택, 기본 `[]`. 게이트 알림의 승인 · 반려 버튼을 누를 수 있는 사용자. `allow` 의 부분집합이어야 하고 중복은 안 된다. 비어 있으면 알림에 버튼이 없다 |
 
 채널은 그룹에 속하지 않는다: 선언에 그룹 필드가 없고 그룹 도달성 규칙도 없다. 채널은 전달만 하는 운영자
 자산이고, 그룹은 리소스 스코프이지 연결 권한이 아니다. 바인딩은 어느 그룹의 그래프 · 에이전트든 대상으로 삼는다.
@@ -170,6 +171,25 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
      알려진 Aaestro 코드일 때만. message · details · trace 는 보내지 않는다.
    - 그 밖 (`deliver` 에 없는 종류, 더는 맞지 않는 바인딩, `stopped`, `halted`, control plane 이 모르는
      run — `NF_001`) 은 보내지 않고 지켜보기를 끝낸다.
+10. **승인 게이트** (#1083). 바인딩이 `deliver: [approval_request]` 를 선언하면 제출한 run 이
+    `waiting_human` 이 될 때 알림이 한 번 간다 (`approval_request` 만 선언해도 run 을 지켜본다 — 계속
+    지켜본다). 알림은 평문이고 노드 id · 게이트 종류 (`before` / `after`) · 마감 (있으면 UTC ISO) ·
+    `AAESTRO_CHANNEL_UI_URL` 이 있으면 UI 주소를 싣는다 (플랫폼 한도를 넘으면 링크를 뺀다). **state 값은
+    보내지도 로그에 남기지도 않는다.** run 조회의 `pending` 으로 이미 알린 대기인지 판단하므로
+    `GET /v1/runs/{run_id}/gate` 는 게이트마다 한 번만 부르고 (조회 주기마다 부르지 않는다), 그 사이
+    결정돼 `NF_001` 이면 조용히 넘어간다. 같은 run 의 다음 게이트 (다른 노드 · service 의 다음
+    iteration) 는 다시 알린다.
+    - `spec.users.approvers` 가 비어 있지 않으면 알림에 `Approve` · `Reject` 버튼 둘이 붙는다 (값
+      `approve:<gate_id>` · `reject:<gate_id>`).
+    - 눌림은 승인자만 처리한다. `allow` 에는 있지만 `approvers` 에 없는 사용자는 로그 (WARN `channel
+      decision from a user outside the approvers`, `error_code=CHAN_001`) 와 `denied` 계수만 남고 응답이
+      없다. 눌림은 이 채널이 그 대화에 알린 게이트여야 한다 — 아니면 로그와 `failed` 계수만 남고
+      control plane 에 닿지 않는다.
+    - 승인자의 눌림은 `POST /v1/runs/{run_id}/decisions` 를 한 번 부른다 (`gate_id`, `verdict`
+      `approve` | `reject`, `by` = `channel:<채널 이름>:<플랫폼 사용자 id>`). 재시도하지 않는다 — 접수된 뒤의
+      재시도는 `GRAPH_006` 이 된다. 성공하면 스레드에 `Decision recorded: <verdict>.`, `GRAPH_006` (이미
+      결정 · 대기 아님) 이면 `This approval has already been decided.` 를 보낸다. 그 밖의 실패는 로그
+      (코드만) 와 `failed` 계수만 남고 응답이 없다. 버튼은 `edit` 를 제공하지 않는다.
 
 > **아직 구현되지 않음 (#367):** 같은 스레드의 후속 메시지는 진행 중인 run 을 steer 하지 않고 또 하나의
 > run 을 시작한다.
@@ -188,6 +208,8 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 - **재시도.** 배포 목록 읽기와 run 제출은 일시적 네트워크 실패를 재시도한다 (세 번). direct invoke 와
   응답 전송은 재시도하지 않는다. 응답 실패는 로그와 지표 (`outbound`/`failed`) 로 남고, 처리한
   메시지를 되돌리지 않는다.
+- **게이트 알림도 at-most-once 다.** 보내기 전에 알림 행 (`gate_notices`) 을 쓴다. 플랫폼이 받지 않은 것이
+  확실한 실패만 다음 조회 주기에 다시 보내고, 그 게이트가 아직 run 의 대기 게이트일 때만이다.
 - **run 결과는 at-most-once 다.** 게이트웨이는 보내기 **전에** 그 run 을 저장소에 `sending` 으로 쓴다.
   쓰지 못하면 보내지 않고, 재시작은 `sending` 으로 남은 run 을 다시 보내지 않는다. 플랫폼이 받지 않은 것이
   확실한 실패 — `CHAN_002` (HTTP 429) 또는 연결 전 실패 (`details.cause` 가 `ConnectError` / `ConnectTimeout`)
@@ -251,6 +273,7 @@ volumes:
 | `AAESTRO_CHANNEL_CONTROL_URL` | 예 | control plane 기본 URL |
 | `AAESTRO_CHANNEL_TOKEN` | 예 | 채널 토큰 (아래) |
 | `AAESTRO_CHANNEL_STORE` | 예 | 게이트웨이 저장소 SQLite 파일 (`0600` 으로 만든다) |
+| `AAESTRO_CHANNEL_UI_URL` | 아니오 | 승인 게이트 알림에 싣는 UI 주소 (UI 첫 화면, run 별 링크 없음). `http://` · `https://` 만 받고 그 밖은 `CFG_001`. 없으면 링크를 뺀다 |
 | `AAESTRO_CHANNEL_TELEGRAM_API_BASE` | 아니오 | 자체 호스팅 Telegram Bot API 서버의 기본 URL. `http://` · `https://` 만 받고 그 밖은 `CFG_001`. 없으면 `https://api.telegram.org` |
 | `AAESTRO_REPO_ROOT` | 예 | 선언을 읽을 저장소 루트 |
 | `AAESTRO_REGISTRY_ROOT_<NAME>` | 아니오 | 레지스트리 루트 재지정. 예: `AAESTRO_REGISTRY_ROOT_CHANNELS`. 모르는 이름이나 빈 값은 `CFG_001` |
@@ -278,8 +301,8 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 운영자가 제출한 run · 모르는 run · 기록이 없는 `direct-` run 에 이 넷을 부르면 채널 토큰이 다른 운영자
 라우트에서 받는 것과 같은 `401` 이다 — run 이 있는지 드러나지 않으므로 채널 토큰이 유출돼도 운영자의
 run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resume · fork · checkpoints 는 여전히 채널
-토큰에 닫혀 있다. control plane 은 이 라우트를 지금 받지만 게이트웨이가 쓰는 것은 후속이다 (#1081 ·
-#1083 · #1084).
+토큰에 닫혀 있다. 게이트웨이는 run 결과 (#1081) · 게이트 알림 (#1083) 에 앞의 둘을, 승인자 버튼에
+결정 라우트를 쓴다. steer 는 아직 쓰지 않는다 (#1084).
 
 이 범위로도 할 수 있는 것: **어느** 배포에든 run 을 제출하고, run id 를 고르고, **어느** 에이전트든
 직접 호출하고, 컨테이너 id · 이미지 · 포트가 든 배포 목록을 본다. 게이트웨이 프로세스의 자격으로
@@ -318,8 +341,8 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 5. 버튼 입력을 받으려면 앱 설정에서 **Interactivity & Shortcuts** 를 켠다 (Socket Mode 에서는 Request
    URL 이 필요 없다). 눌림은 `interactive` envelope 으로 오고 메시지와 같이 확인되며, 보낸 사용자가
    허용 목록에 있어야 한다 (아니면 `CHAN_001`). 버튼 라벨은 64자 (Slack 이스케이프 `&` `<` `>` 뒤에는
-   75자) 이하, 값은 64바이트 이하이고 넘으면 자르지 않고 보내기 전에 거절한다 (`VAL_002`). 허용 목록
-   사용자의 버튼 눌림은 아직 처리하지 않는다 (9절).
+   75자) 이하, 값은 64바이트 이하이고 넘으면 자르지 않고 보내기 전에 거절한다 (`VAL_002`). 승인자
+   (`spec.users.approvers`) 의 눌림은 게이트를 결정하고 (3절 10), 그 밖의 눌림은 무시한다.
 
 저장소에 흔적 없이 건너뛰는 Slack 메시지: 편집 · 삭제 · 입장 등 subtype 이 있는 것, 봇이 쓴 글
 (게이트웨이 자신의 응답 포함), 빈 본문. 앱에서 Socket Mode 가 꺼져 있으면 `CFG_002` 로 기동이 실패한다.
@@ -362,10 +385,7 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 
 - 스레드 후속 메시지는 진행 중 run 을 steer 하지 않는다 (#367).
 - 지켜보는 service run 은 끝나지 않으므로 계속 지켜본다. run 전달 행은 지우지 않는다.
-- 허용 목록 사용자의 버튼 눌림은 아직 처리하지 않는다 (#1083). 게이트웨이는 기록하고 완료로만
-  표시하며 run 제출 · 에이전트 호출 · 응답을 하지 않는다
-  (`tests/unit/channels/test_slack.py` 의
-  `test_gateway_drops_allowed_users_button_press_without_run_or_reply`).
+- 승인 버튼은 승인 · 반려만 한다. 대화에서 state 를 고치는 `edit` 는 제공하지 않는다.
 - 저장소는 끝난 inbox 행을 지우지 않는다 (본문 없는 작은 행이 메시지당 하나).
 - `aaestro validate` 는 아직 채널 선언을 검사하지 않는다. 잘못된 선언은 게이트웨이가 기동 때 읽고
   거절한다.

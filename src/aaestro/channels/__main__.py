@@ -103,7 +103,7 @@ def build(
     control = ControlClient(settings.control_url, settings.token, transport=transport)
     gateways = [
         Gateway(listing.items[name], factory(listing.items[name], secrets), store, control,
-                metrics, sleep=sleep)
+                metrics, sleep=sleep, ui_url=settings.ui_url)
         for name, factory, secrets in planned
     ]  # fmt: skip
     return gateways, store, control

@@ -1,0 +1,374 @@
+"""Channel approval gate notices and decisions by button — #1083."""
+
+from __future__ import annotations
+
+import json
+from datetime import UTC, datetime
+
+import httpx
+import pytest
+from pydantic import ValidationError
+from structlog.testing import capture_logs
+
+from aaestro.channels.control_client import ControlClient
+from aaestro.channels.gateway import Gateway, channel_run_id
+from aaestro.channels.platforms.base import Button, InboundMessage
+from aaestro.channels.platforms.fake import FakeAdapter
+from aaestro.channels.settings import channel_settings
+from aaestro.channels.store import ChannelStore
+from aaestro.core.channel import ChannelManifest
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.observability.metrics import Metrics
+from tests.fixtures.waiting import until
+from tests.unit.channels.test_delivery import RunPlane, next_poll, submitted
+from tests.unit.channels.test_gateway import TOKEN, count, no_sleep, problem, running
+
+RUN = channel_run_id("ops", "c1:1")
+GATE = "a" * 32
+DEADLINE = 1_800_000_000.0
+STATE_SECRET = "secret-state-value"  # noqa: S105 — 테스트 값
+ALREADY = "This approval has already been decided."
+
+
+def manifest(*, approvers: list[str] | None = None, deliver: list[str] | None = None):
+    users: dict[str, object] = {"allow": ["u1", "u2"]}
+    if approvers is not None:
+        users["approvers"] = approvers
+    return ChannelManifest.model_validate(
+        {
+            "apiVersion": "aaestro/v1",
+            "kind": "Channel",
+            "metadata": {"name": "ops", "version": "0.1.0"},
+            "spec": {
+                "platform": "telegram",
+                "secrets": {"bot": "OPS_BOT_TOKEN"},
+                "bindings": [
+                    {
+                        "match": {"chat": "c1"},
+                        "target": {"graph": "triage", "input_key": "query"},
+                        "deliver": ["approval_request"] if deliver is None else deliver,
+                    },
+                ],
+                "users": users,
+            },
+        }
+    )
+
+
+class GatePlane(RunPlane):
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate: dict[str, object] = self.waiting(GATE)
+        self.gate_answer: httpx.Response | None = None
+        self.decision_answer: httpx.Response | None = None
+
+    @staticmethod
+    def waiting(gate_id: str, requested_at: float = 100.0) -> dict[str, object]:
+        return {"run_id": RUN, "gate_id": gate_id, "node_id": "publisher", "kind": "before",
+                "iteration": 1, "requested_at": requested_at, "deadline": DEADLINE,
+                "state": {"report": STATE_SECRET}}  # fmt: skip
+
+    def wait_on(self, gate_id: str, requested_at: float = 100.0) -> None:
+        self.gate = self.waiting(gate_id, requested_at)
+        pending = {k: v for k, v in self.gate.items() if k not in ("run_id", "gate_id", "state")}
+        self.run = {"status": "waiting_human", "pending": {**pending, "summary": {"report": 9}}}
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.url.path == f"/v1/runs/{RUN}/gate":
+            self.requests.append(request)
+            return self.gate_answer or httpx.Response(200, json=self.gate)
+        if request.url.path == f"/v1/runs/{RUN}/decisions":
+            self.requests.append(request)
+            return self.decision_answer or httpx.Response(202, json={"verdict": "approve"})
+        return await super().__call__(request)
+
+
+@pytest.fixture
+async def store(tmp_path):
+    store = ChannelStore(tmp_path / "channels.db")
+    yield store
+    await store.close()
+
+
+@pytest.fixture
+async def plane():
+    plane = GatePlane()
+    plane.wait_on(GATE)
+    return plane
+
+
+@pytest.fixture
+async def control(plane):
+    client = ControlClient("http://control", TOKEN, transport=httpx.MockTransport(plane))
+    yield client
+    await client.aclose()
+
+
+@pytest.fixture
+def metrics():
+    return Metrics()
+
+
+def gateway(adapter, store, control, metrics, channel=None, ui_url=None) -> Gateway:
+    return Gateway(
+        channel or manifest(approvers=["u1"]), adapter, store, control, metrics,
+        sleep=no_sleep, poll_sleep=next_poll, ui_url=ui_url,
+    )  # fmt: skip
+
+
+async def submit_run(store, plane, control, metrics, channel=None) -> None:
+    plane.run = {"status": "running"}
+    await submitted(store, plane, control, metrics, channel or manifest(approvers=["u1"]))
+    plane.wait_on(GATE)
+
+
+def press(value: str, *, user: str = "u1", chat: str = "c1", key: str = "c1:cb1") -> InboundMessage:
+    return InboundMessage(
+        platform="telegram", delivery_key=key, conversation_key=key, chat=chat, user=user,
+        is_direct=False, text="", reply_to="7", button=value,
+    )  # fmt: skip
+
+
+def decisions(plane: GatePlane) -> list[httpx.Request]:
+    return plane.paths("POST", f"/v1/runs/{RUN}/decisions")
+
+
+async def notify(store, plane, control, metrics, **kwargs) -> FakeAdapter:
+    await submit_run(store, plane, control, metrics)
+    adapter = FakeAdapter()
+    await gateway(adapter, store, control, metrics, **kwargs).poll_runs()
+    return adapter
+
+
+async def test_poll_runs_waiting_run_notifies_once_without_state(store, plane, control, metrics):
+    await submit_run(store, plane, control, metrics)
+    adapter = FakeAdapter()
+    ui = "https://ui.example"
+
+    await gateway(adapter, store, control, metrics, ui_url=ui).poll_runs()
+    await gateway(adapter, store, control, metrics, ui_url=ui).poll_runs()
+    restarted = FakeAdapter()
+    await gateway(restarted, ChannelStore(store.path), control, metrics, ui_url=ui).poll_runs()
+
+    (sent,) = adapter.sent
+    assert "publisher" in sent.text and "before" in sent.text and ui in sent.text
+    assert datetime.fromtimestamp(DEADLINE, UTC).isoformat() in sent.text
+    assert STATE_SECRET not in sent.text
+    assert sent.buttons == (
+        Button("Approve", f"approve:{GATE}"),
+        Button("Reject", f"reject:{GATE}"),
+    )
+    assert restarted.sent == []
+    assert len(plane.paths("GET", f"/v1/runs/{RUN}/gate")) == 1
+
+
+async def test_poll_runs_next_gate_of_the_same_run_notifies_again(store, plane, control, metrics):
+    adapter = await notify(store, plane, control, metrics)
+    plane.wait_on("b" * 32, requested_at=200.0)
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert [b.value for m in adapter.sent for b in m.buttons[:1]] == [
+        f"approve:{GATE}", f"approve:{'b' * 32}",
+    ]  # fmt: skip
+
+
+async def test_poll_runs_without_approvers_sends_notice_without_buttons(
+    store, plane, control, metrics
+):
+    channel = manifest()
+    await submit_run(store, plane, control, metrics, channel)
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics, channel).poll_runs()
+
+    (sent,) = adapter.sent
+    assert sent.buttons == ()
+
+
+async def test_poll_runs_binding_without_approval_request_skips_gate_lookup(
+    store, plane, control, metrics
+):
+    channel = manifest(approvers=["u1"], deliver=["run_failed"])
+    await submit_run(store, plane, control, metrics, channel)
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics, channel).poll_runs()
+
+    assert adapter.sent == []
+    assert plane.paths("GET", f"/v1/runs/{RUN}/gate") == []
+
+
+async def test_poll_runs_gate_decided_meanwhile_is_skipped_quietly(store, plane, control, metrics):
+    await submit_run(store, plane, control, metrics)
+    plane.gate_answer = problem(404, ErrorCode.NF_001, ErrorCategory.NOT_FOUND)
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert adapter.sent == []
+
+
+async def test_poll_runs_unreceived_notice_is_resent_but_unknown_failure_is_not(
+    store, plane, control, metrics
+):
+    await submit_run(store, plane, control, metrics)
+    adapter = FakeAdapter()
+    adapter.fail_send = AaestroError(
+        category=ErrorCategory.RATE_LIMIT, code=ErrorCode.CHAN_002, message="slow down"
+    )
+    await gateway(adapter, store, control, metrics).poll_runs()
+    adapter.fail_send = None
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert len(adapter.sent) == 1
+    assert count(metrics, "outbound", "failed") == 1
+
+
+async def test_poll_runs_notice_failure_with_unknown_outcome_is_not_resent(
+    store, plane, control, metrics
+):
+    await submit_run(store, plane, control, metrics)
+    adapter = FakeAdapter()
+    adapter.fail_send = RuntimeError("timed out after sending")
+    await gateway(adapter, store, control, metrics).poll_runs()
+    adapter.fail_send = None
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert adapter.sent == []
+
+
+async def test_decide_approver_press_posts_decision_and_confirms(store, plane, control, metrics):
+    await notify(store, plane, control, metrics)
+    adapter = FakeAdapter([press(f"approve:{GATE}")])
+
+    async with running(gateway(adapter, store, control, metrics)):
+        await until(lambda: count(metrics, "inbound", "completed") == 2)
+
+    (request,) = decisions(plane)
+    assert json.loads(request.content) == {
+        "gate_id": GATE, "verdict": "approve", "by": "channel:ops:u1",
+    }  # fmt: skip
+    assert adapter.sent[0].text == "Decision recorded: approve."
+    assert adapter.sent[0].reply_to == "1"
+    assert count(metrics, "inbound", "completed") == 2
+
+
+async def test_decide_reject_press_sends_reject(store, plane, control, metrics):
+    await notify(store, plane, control, metrics)
+    adapter = FakeAdapter([press(f"reject:{GATE}")])
+
+    async with running(gateway(adapter, store, control, metrics)):
+        await until(lambda: len(adapter.sent) == 1)
+
+    assert json.loads(decisions(plane)[0].content)["verdict"] == "reject"
+
+
+async def test_decide_press_by_user_outside_approvers_is_denied_silently(
+    store, plane, control, metrics
+):
+    await notify(store, plane, control, metrics)
+    adapter = FakeAdapter([press(f"approve:{GATE}", user="u2")])
+
+    with capture_logs() as logs:
+        async with running(gateway(adapter, store, control, metrics)):
+            await until(lambda: count(metrics, "inbound", "denied") == 1)
+
+    assert decisions(plane) == [] and adapter.sent == []
+    warned = [e for e in logs if e["event"] == "channel decision from a user outside the approvers"]
+    assert warned and warned[0]["error_code"] == ErrorCode.CHAN_001
+
+
+@pytest.mark.parametrize(
+    ("value", "chat"),
+    [
+        (f"approve:{'c' * 32}", "c1"),  # 알린 적 없는 게이트
+        (f"approve:{GATE}", "other"),  # 다른 대화
+        (f"edit:{GATE}", "c1"),  # 모르는 verdict
+        ("approve", "c1"),
+        (f"approve:{GATE} ", "c1"),
+    ],
+)
+async def test_decide_untrusted_button_value_never_reaches_the_decision_api(
+    store, plane, control, metrics, value, chat
+):
+    await notify(store, plane, control, metrics)
+    adapter = FakeAdapter([press(value, chat=chat)])
+    other = manifest(approvers=["u1"])
+    if chat != "c1":
+        other = ChannelManifest.model_validate(
+            {**other.model_dump(by_alias=True, mode="json"),
+             "spec": {**other.model_dump(mode="json")["spec"],
+                      "bindings": [{**other.model_dump(mode="json")["spec"]["bindings"][0],
+                                    "match": {"chat": chat}}]}}
+        )  # fmt: skip
+
+    async with running(gateway(adapter, store, control, metrics, other)):
+        await until(lambda: count(metrics, "inbound", "failed") == 1)
+
+    assert decisions(plane) == [] and adapter.sent == []
+
+
+async def test_decide_already_decided_gate_gets_one_fixed_notice(store, plane, control, metrics):
+    await notify(store, plane, control, metrics)
+    plane.decision_answer = problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH)
+    adapter = FakeAdapter([press(f"approve:{GATE}")])
+
+    async with running(gateway(adapter, store, control, metrics)):
+        await until(lambda: len(adapter.sent) == 1)
+
+    assert adapter.sent[0].text == ALREADY
+    assert len(decisions(plane)) == 1
+
+
+async def test_decide_other_failure_is_counted_without_reply_or_retry(
+    store, plane, control, metrics
+):
+    await notify(store, plane, control, metrics)
+    plane.decision_answer = problem(503, ErrorCode.NET_001, ErrorCategory.NETWORK)
+    adapter = FakeAdapter([press(f"approve:{GATE}")])
+
+    async with running(gateway(adapter, store, control, metrics)):
+        await until(lambda: count(metrics, "inbound", "failed") == 1)
+
+    assert adapter.sent == []
+    assert len(decisions(plane)) == 1
+
+
+async def test_decide_confirmation_send_failure_does_not_fail_the_decision(
+    store, plane, control, metrics
+):
+    await notify(store, plane, control, metrics)
+    adapter = FakeAdapter([press(f"approve:{GATE}")])
+    adapter.fail_send = RuntimeError("platform down")
+
+    async with running(gateway(adapter, store, control, metrics)):
+        await until(lambda: count(metrics, "inbound", "completed") == 2)
+
+    assert len(decisions(plane)) == 1
+
+
+def test_users_approvers_outside_allow_are_refused():
+    with pytest.raises(ValidationError) as err:
+        manifest(approvers=["u9"])
+    assert "subset of allow" in str(err.value)  # 오류 메시지 자체는 값을 싣지 않는다
+
+
+def test_users_approvers_repeat_is_refused():
+    with pytest.raises(ValidationError):
+        manifest(approvers=["u1", "u1"])
+
+
+def test_settings_ui_url_must_be_http():
+    env = {
+        "AAESTRO_CHANNEL_CONTROL_URL": "http://c", "AAESTRO_CHANNEL_TOKEN": "t",
+        "AAESTRO_CHANNEL_STORE": "/s", "AAESTRO_REPO_ROOT": "/r",
+    }  # fmt: skip
+    assert channel_settings({**env, "AAESTRO_CHANNEL_UI_URL": "https://ui.test"}).ui_url
+    assert channel_settings(env).ui_url is None
+    with pytest.raises(AaestroError) as err:
+        channel_settings({**env, "AAESTRO_CHANNEL_UI_URL": "ui.test"})
+    assert err.value.code == ErrorCode.CFG_001
