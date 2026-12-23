@@ -101,7 +101,8 @@ async def service_with_source(runtime: FakeRuntime, saver=None, source: str = "s
 
 
 async def checkpoint_in(runs: RunService, iteration: int, node: str, source: str = "src") -> str:
-    for snapshot, at in await runs.checkpoints(source):
+    # 회차를 지정한다 — 기본 창은 최근 iteration 만 봐서 fork run 이 앞서 달리면 1 회차가 창 밖이다
+    for snapshot, at in await runs.checkpoints(source, iteration=iteration):
         if at == iteration and list(snapshot.next) == [node]:
             return snapshot.config["configurable"]["checkpoint_id"]
     raise AssertionError(f"no checkpoint before {node} in iteration {iteration}")
@@ -295,18 +296,20 @@ async def test_a_resumed_fork_retries_with_the_same_input_as_the_live_loop():
     assert resumed_input == live_input == {"feeds": ["patched"]}
 
 
-async def test_a_fork_of_a_fork_reads_the_iteration_input():
+async def test_a_fork_of_a_fork_reads_the_iteration_input(monkeypatch):
     runtime = scripted()
     runs, _ = await service_with_source(runtime)
     checkpoint = await checkpoint_in(runs, 1, "classifier")
     await runs.fork("src", checkpoint, {"feeds": ["first"]}, new_run_id="fork-1")
     await run_until(runs, runtime, nodes=3)
+    # 기본 창을 최신 iteration 하나로 좁혀 fork-1 의 1 회차를 항상 창 밖에 둔다 — 힌트가 필요하다
+    monkeypatch.setattr("aaestro.orchestrator.submit.RECENT_CHECKPOINT_ITERATIONS", 1)
     again = await checkpoint_in(runs, 1, "classifier", source="fork-1")
 
     point = await runs.submitter.fork_point(
-        three_node_service(), "fork-1", again, {"new_items": ["second"]}, iteration=1
+        three_node_service(), "fork-1", again, {"new_items": ["second"]}, only=1
     )
-    await runs.fork("fork-1", again, {"new_items": ["second"]}, new_run_id="fork-2")
+    await runs.fork("fork-1", again, {"new_items": ["second"]}, new_run_id="fork-2", iteration=1)
     await run_until(runs, runtime, nodes=1, run_id="fork-2")
 
     # 재시도 입력은 첫 fork 가 복사한 입력 지점 (원본 입력 + 첫 patch) 에 둘째 patch 를 얹은 값
@@ -318,16 +321,18 @@ async def test_a_fork_of_a_fork_reads_the_iteration_input():
     assert runs.store.get("fork-2").forked_from["run_id"] == "fork-1"
 
 
-async def test_a_refused_fork_of_a_fork_leaves_no_record():
+async def test_a_refused_fork_of_a_fork_leaves_no_record(monkeypatch):
     runtime = scripted()
     runs, _ = await service_with_source(runtime)
     checkpoint = await checkpoint_in(runs, 1, "classifier")
     await runs.fork("src", checkpoint, {}, new_run_id="fork-1")
     await run_until(runs, runtime, nodes=3)
+    # 기본 창을 최신 iteration 하나로 좁혀 fork-1 의 1 회차를 항상 창 밖에 둔다 — 힌트가 필요하다
+    monkeypatch.setattr("aaestro.orchestrator.submit.RECENT_CHECKPOINT_ITERATIONS", 1)
     again = await checkpoint_in(runs, 1, "classifier", source="fork-1")
 
     with pytest.raises(AaestroError) as exc_info:
-        await runs.fork("fork-1", again, {"notified": "many"}, new_run_id="fork-2")
+        await runs.fork("fork-1", again, {"notified": "many"}, new_run_id="fork-2", iteration=1)
 
     assert exc_info.value.code == ErrorCode.VAL_002
     assert runs.store.get("fork-2") is None
