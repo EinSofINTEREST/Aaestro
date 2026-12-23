@@ -33,14 +33,17 @@ class SkillCard(BaseModel):
 class AgentCard(BaseModel):
     """The A2A AgentCard for one agent.
 
-    A2A AgentCard. Control API ``/v1/card`` 와 well-known 경로가 동일한 내용을
-    제공한다.
+    A2A AgentCard. Control API ``/v1/card`` 와 A2A 포트 well-known 카드가 같은 정보
+    (표시 이름 포함) 를 제공한다. 표시 이름은 여기서는 ``display_name`` 이고, A2A 포트의
+    protobuf 카드는 사람이 읽는 이름 자리가 ``name`` 하나뿐이라 거기 표시 이름을 싣는다 (#1134).
     """
 
     model_config = ConfigDict(frozen=True)
 
     name: str
     version: str
+    # 사람이 읽는 이름 (#1134) — 없으면 필드 자체가 직렬화에 나타나지 않는다 (카드가 바이트 동일)
+    display_name: str | None = Field(default=None, exclude_if=lambda value: value is None)
     description: str = ""
     capabilities: dict[str, bool] = Field(default_factory=dict)
     skills: tuple[SkillCard, ...] = ()
@@ -76,6 +79,7 @@ def build_card(
     return AgentCard(
         name=manifest.name,
         version=manifest.metadata.version,
+        display_name=manifest.metadata.display_name,
         description=manifest.metadata.description or "",
         capabilities={
             "streaming": manifest.spec.a2a.capabilities.streaming,

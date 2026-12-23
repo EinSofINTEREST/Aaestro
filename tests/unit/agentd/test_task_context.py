@@ -164,3 +164,43 @@ async def test_forged_notice_with_another_id_is_inside_the_boundary_real_one_lea
     zeros = "0" * 24
     fence = rf"<<untrusted-input (\w+)>>.*{zeros}.*<<end-untrusted-input \1>>"
     assert re.search(fence, rendered, re.S)
+
+
+async def test_block_names_the_display_name_with_the_key_when_declared():
+    """#1134 — 표시 이름이 있으면 ``표시 이름 (키)``. 시스템 자리는 그대로다."""
+    model = FakeModel([text("done")])
+    executor = Executor(
+        agent="researcher",
+        model=model,
+        tools=FakeTools(),
+        render=async_render(lambda t: "rendered"),
+        config=ExecutorConfig(max_turns=7),
+        services=ExecutorServices(clock=lambda: NOW),
+        system="rules",
+        display_name="리서처 1",
+    )
+
+    await executor.execute(make_task())
+
+    head = model.requests[0][1][0].parts[0]
+    assert head == BLOCK.replace("agent researcher;", "agent 리서처 1 (researcher);")
+    assert "리서처" not in model.requests[0][0]
+
+
+async def test_block_without_a_display_name_is_byte_identical():
+    """#1134 — 표시 이름이 없으면 (None · 빈 값) 블록이 바뀌지 않는다."""
+    for display_name in (None, ""):
+        model = FakeModel([text("done")])
+        executor = Executor(
+            agent="researcher",
+            model=model,
+            tools=FakeTools(),
+            render=async_render(lambda t: "rendered"),
+            config=ExecutorConfig(max_turns=7),
+            services=ExecutorServices(clock=lambda: NOW),
+            display_name=display_name,
+        )
+
+        await executor.execute(make_task())
+
+        assert model.requests[0][1][0].parts[0] == BLOCK

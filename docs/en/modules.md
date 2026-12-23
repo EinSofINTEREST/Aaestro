@@ -203,7 +203,8 @@ is tracked by the framework version.
 Values that change per task are not in the system slot (that would break the prompt-cache
 prefix). The first part of the first user turn is a one-line task context block:
 `[aaestro] Task context: agent <name>; date <YYYY-MM-DD> (UTC); turn limit <N>.` It never names
-the graph, node, run mode or run id — an agent does not assume its wiring. The rendered template
+the graph, node, run mode or run id — an agent does not assume its wiring. When the agent has a
+`metadata.display_name` the block reads `agent <display name> (<name>)`; the system slot never changes. The rendered template
 (with its boundary notice) and recalled memory follow it.
 
 ### Untrusted input boundary
@@ -968,6 +969,18 @@ the display name is a **patch** bump.
   value is not echoed.
 - `GET /v1/agents` and `GET /v1/graphs` list it as `display_name` (`null` when absent), and
   `aaestro status` adds `agent_display_names` / `graph_display_names` when any declaration has one.
+- The agent's own display name appears in the task context block. A peer with a display name is
+  listed in the `ask_peer` description as `<display name> (<name>)`; the call argument is always
+  the `name` (a display name is not unique, so calling by it fails like an unknown peer, `A2A_004`).
+- Both agent cards carry it: `GET /v1/card` keeps `name` and adds an optional `display_name` (absent
+  when there is none); the A2A well-known card has only one human-readable slot, so its `name` is the
+  display name (or the name when there is none).
+- The runtime hands peer display names to the caller in `AAESTRO_A2A_PEER_NAMES` (JSON
+  `{peer name: display name}`, only peers that have one; the permission agent is a peer of another
+  deployment with no manifest here, so it is listed by name only). It is a container env fixed at start, so
+  **changing a display name needs a redeploy** to reach the model. Upgrade the control plane first,
+  then the agentd image (rebuild custom images on the new base); an old agentd ignores the env and
+  the model sees names only.
 
 ## Agents — model resilience
 

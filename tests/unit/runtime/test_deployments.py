@@ -50,6 +50,7 @@ from aaestro.runtime.secret_source import EnvSecretSource
 from aaestro.runtime.sidecars import prehash_sidecar_network
 from aaestro.runtime.spec import (
     A2A_EDGES_ENV,
+    A2A_PEER_NAMES_ENV,
     A2A_PEERS_ENV,
     A2A_SECRET_ENV,
     DEFAULT_BASE_IMAGE,
@@ -2009,6 +2010,7 @@ async def test_the_sqlite_store_survives_a_reopen(tmp_path, manager):
         "AAESTRO_EGRESS_DECISION_KEY_JEV",
         "AAESTRO_EGRESS_MODE",
         "AAESTRO_A2A_PEERS",
+        "AAESTRO_A2A_PEER_NAMES",
         "AAESTRO_A2A_BUDGETED",
     ],
 )
@@ -2100,7 +2102,47 @@ async def test_the_graph_connections_become_a2a_env_in_the_containers(workspace,
         == f"alpha={container_name(record.deployment_id, 'alpha', 0)}:{alpha_port}"
     )
     assert A2A_PEERS_ENV not in alpha
+    # 표시 이름이 없으면 표시 이름 env 도 없다 (#1134)
+    assert A2A_PEER_NAMES_ENV not in alpha and A2A_PEER_NAMES_ENV not in beta
     await manager.launcher.stop_all()
+
+
+def name_alpha(workspace: Path, display_name: str) -> None:
+    doc = agent_doc("alpha")
+    doc["metadata"]["display_name"] = display_name
+    doc["spec"]["a2a"] = {"enabled": True}
+    write(workspace / "agents" / "alpha" / "manifest.yaml", doc)
+
+
+async def test_a_caller_gets_the_display_names_of_its_peers(workspace, docker, healthy):
+    """#1134 — 표시 이름이 있는 peer 만 JSON 으로. 피호출자 (peer 없음) 는 받지 않는다."""
+    wired_workspace(workspace)
+    name_alpha(workspace, "Alpha Lead")
+    manager = wired_manager(workspace, docker)
+
+    await manager.deploy("wired")
+
+    assert env_of(docker, "beta")[A2A_PEER_NAMES_ENV] == '{"alpha": "Alpha Lead"}'
+    assert A2A_PEER_NAMES_ENV not in env_of(docker, "alpha")
+    await manager.launcher.stop_all()
+
+
+async def test_the_restart_args_carry_the_same_peer_display_names(workspace, docker, healthy):
+    """#1134 — 재부착 · 재시작은 같은 _provision 을 거쳐 같은 값을 넣는다."""
+    wired_workspace(workspace)
+    name_alpha(workspace, "Alpha Lead")
+    store = InMemoryDeploymentStore()
+    first = wired_manager(workspace, docker, store)
+    await first.deploy("wired")
+    second = wired_manager(workspace, docker, store)
+    await second.reattach()
+
+    beta = second.launcher.launched[launched_key(second.launcher, "beta", 0)]
+    alpha = second.launcher.launched[launched_key(second.launcher, "alpha", 0)]
+    assert beta.restart_args["secrets"][A2A_PEER_NAMES_ENV] == '{"alpha": "Alpha Lead"}'
+    assert A2A_PEER_NAMES_ENV not in alpha.restart_args["secrets"]
+    await second.launcher.stop_all()
+    await first.launcher.stop_all()
 
 
 async def test_skillpacks_root_is_mounted_read_only_when_it_exists(workspace, docker, healthy):
@@ -2282,10 +2324,11 @@ def test_runtime_a2a_env_names_match_agentd():
     """runtime 이 agentd 를 import 하지 않으므로 상수를 두 벌 둔다 — 드리프트 방지."""
     from aaestro.agentd import a2a_server
 
-    assert (A2A_EDGES_ENV, A2A_SECRET_ENV, A2A_PEERS_ENV) == (
+    assert (A2A_EDGES_ENV, A2A_SECRET_ENV, A2A_PEERS_ENV, A2A_PEER_NAMES_ENV) == (
         a2a_server.EDGES_ENV,
         a2a_server.SECRET_ENV,
         a2a_server.PEERS_ENV,
+        a2a_server.PEER_NAMES_ENV,
     )
 
 
