@@ -55,6 +55,10 @@ _UNSAFE_KEY_CHARS = re.compile(r"[^A-Za-z0-9.-]")
 _SLUG_MAX_CHARS: Final = 48
 """key 조각에 남기는 읽을 수 있는 부분의 길이 — 긴 run id 가 파일 이름 한도를 넘지 않게 한다."""
 _DIGEST_LENGTH: Final = 16
+# delivered_key 의 전체 모양 — 조각 셋 (`<읽을 수 있는 부분>.<해시>`) 과
+# digest_key 의 꼬리 (sha256 앞 32 hex)
+_SEGMENT = rf"[A-Za-z0-9.-]+\.[0-9a-f]{{{_DIGEST_LENGTH}}}"
+_DELIVERED_KEY = re.compile(rf"{DELIVERY_KEY_PREFIX}/(?:{_SEGMENT}/){{3}}[0-9a-f]{{32}}")
 
 
 def _slug(value: str) -> str:
@@ -204,20 +208,24 @@ class PruneResult:
     failed: int = 0
 
 
+def _is_state_original(key: str) -> bool:
+    return key.startswith(_KEY_ROOT)
+
+
 async def prune_originals(
     store: PrivateArtifactStore,
     *,
     retention_days: int,
     now: float,
     read_live_runs: Callable[[], Iterable[tuple[str, str]]],
-    key_root: str = _KEY_ROOT,
+    is_original: Callable[[str], bool] = _is_state_original,
     live_prefix: Callable[[str, str], str] = run_key_prefix,
 ) -> PruneResult:
     """Delete originals older than the retention period, except those of live runs.
 
     보존 기간이 지난 원문만 지운다. ``live_runs`` ((graph, run_id)) 의 원문은 기간과 무관하게
     남긴다 — 진행 중인 run 이 접은 원문은 아직 쓰일 수 있다. 개별 삭제가 실패해도 나머지는 계속한다.
-    ``key_root`` · ``live_prefix`` 로 전달 원문 (``delivery/``) 도 같은 규칙으로 정리한다.
+    ``is_original`` · ``live_prefix`` 로 전달 원문 (``delivery/``) 도 같은 규칙으로 정리한다.
     """
 
     def prefixes() -> tuple[str, ...]:
@@ -230,7 +238,7 @@ async def prune_originals(
     # 목록을 읽는 사이 시작된 run 도 보호한다 — 두 번 읽은 결과를 합친다
     live_prefixes += prefixes()
     for key, modified in entries:
-        if not key.startswith(key_root):
+        if not is_original(key):
             continue  # 원문 key 모양이 아닌 파일은 이 정리의 몫이 아니다
         if key.startswith(live_prefixes):
             skipped_live += 1
@@ -280,6 +288,10 @@ async def prune_delivered(
         ) from err
     total = PruneResult()
     for deployment, agent in pairs:
+        # 목록 뒤에 디렉토리가 링크로 바뀌었다면 그 아래를 지우지 않는다
+        if not await asyncio.to_thread(_is_plain_chain, state_root, deployment, agent):
+            log.warning("delivered directory changed since listing, skipped")
+            continue
         store = PrivateArtifactStore(
             FilesystemArtifactStore(
                 root=delivered_root(state_root, deployment, agent), scope=DELIVERED_SCOPE
@@ -290,7 +302,7 @@ async def prune_delivered(
             retention_days=retention_days,
             now=now,
             read_live_runs=read_live_runs,
-            key_root=f"{DELIVERY_KEY_PREFIX}/",
+            is_original=lambda key: _DELIVERED_KEY.fullmatch(key) is not None,
             live_prefix=delivered_run_key_prefix,
         )
         total = PruneResult(
@@ -307,6 +319,25 @@ def _real_dirs(path: Path) -> list[Path]:
     if not path.is_dir() or path.is_symlink():
         return []
     return [child for child in sorted(path.iterdir()) if child.is_dir() and not child.is_symlink()]
+
+
+def _is_plain_chain(state_root: Path, deployment: str, agent: str) -> bool:
+    """state_root 아래 전달 원문 디렉토리까지 각 단계가 링크가 아닌 실제 디렉토리인가.
+
+    shortcut: 이 확인과 뒤따르는 삭제 사이의 교체는 못 막는다 (쓰기 주체는 orchestrator 사용자뿐 —
+    에이전트는 ro 마운트), 다른 주체가 이 트리를 쓰게 되면 디렉토리 fd 기반 삭제로 올린다
+    """
+    base = state_root.resolve()
+    path = state_root
+    for name in (DELIVERED_SCOPE, deployment, agent, DELIVERED_SCOPE):
+        path = path / name
+        base = base / name
+        try:
+            if path.is_symlink() or not path.is_dir() or path.resolve() != base:
+                return False
+        except OSError:
+            return False
+    return True
 
 
 def _delivered_dirs(namespace: Path) -> list[tuple[str, str]]:

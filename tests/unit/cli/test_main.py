@@ -1274,6 +1274,34 @@ def test_prune_leaves_delivered_originals_when_run_store_is_unreadable(tmp_path)
     assert kept.exists()
 
 
+def test_prune_leaves_state_and_delivered_originals_when_run_store_read_fails(tmp_path):
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    kept = _delivered_original(store.root, "g", "r-old")
+    (tmp_path / "runs.db").unlink()  # 설정은 있지만 읽을 수 없다
+
+    assert main(["state-artifacts-prune", "--config-dir", config_dir]) == EXIT_FAILED
+    assert kept.exists()
+    assert sorted(store.stored_keys()) == sorted([old, live])
+
+
+def test_prune_keeps_delivered_originals_of_resumed_and_gate_waiting_runs(tmp_path):
+    from aaestro.orchestrator.runstore import RunRecord, SqliteRunStore
+
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    runs = SqliteRunStore(path=str(tmp_path / "runs.db"))
+    # 원문은 최초 run id 로 놓이고, 진행 중인 것은 재개된 id 다
+    resumed = _delivered_original(store.root, "g", "r-root")
+    runs.upsert(RunRecord(run_id="r-root:resumed", graph="g", mode="service", status="running"))
+    # 결정 대기는 live 가 아니지만 끝나지 않았다
+    waiting = _delivered_original(store.root, "g", "r-wait", "a2a.caller")
+    runs.upsert(RunRecord(run_id="r-wait", graph="g", mode="service", status="waiting_human"))
+    gone = _delivered_original(store.root, "g", "r-old")
+
+    assert main(["state-artifacts-prune", "--config-dir", config_dir]) == EXIT_OK
+
+    assert resumed.exists() and waiting.exists() and not gone.exists()
+
+
 # --- decision providers (#593) ------------------------------------------------------
 
 DECISION_CONFIG = (

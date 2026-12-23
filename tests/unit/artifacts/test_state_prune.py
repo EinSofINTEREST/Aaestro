@@ -204,7 +204,8 @@ async def test_prune_delivered_skips_links_and_foreign_files(tmp_path):
     dir_ = real.parents[len(real.relative_to(ns).parts) - 2]  # 배포/에이전트 디렉토리
     assert dir_.is_dir()
     inner = ns / "d" / "a" / "orchestrator--delivered"
-    link_file = inner / "delivery" / "link"
+    link_file = inner / delivered_key("g", "r", "n", b"link")  # key 모양은 맞는 링크
+    link_file.parent.mkdir(parents=True, exist_ok=True)
     link_file.symlink_to(victim)
     foreign = inner / "not-delivery" / "f"
     foreign.parent.mkdir()
@@ -223,3 +224,54 @@ async def test_prune_delivered_without_namespace_is_a_noop(tmp_path):
     result = await prune_delivered(tmp_path, retention_days=30, now=NOW, read_live_runs=list)
 
     assert result.deleted == 0
+
+
+async def test_prune_delivered_ignores_files_that_are_not_delivered_key_shaped(tmp_path):
+    from aaestro.orchestrator.state_artifacts import delivered_key, prune_delivered
+
+    real = await _delivered_put(tmp_path, "d", "a", delivered_key("g", "r", "n", b"1"), 99)
+    inner = tmp_path / "orchestrator--delivered" / "d" / "a" / "orchestrator--delivered"
+    strays = [inner / "delivery" / "notes.txt", inner / "delivery" / "a" / "b" / "c"]
+    for stray in strays:
+        stray.parent.mkdir(parents=True, exist_ok=True)
+        stray.write_bytes(b"x")
+        os.utime(stray, (1.0, 1.0))
+
+    result = await prune_delivered(tmp_path, retention_days=30, now=NOW, read_live_runs=list)
+
+    assert result.deleted == 1 and not real.exists()
+    assert all(stray.exists() for stray in strays)
+
+
+async def test_prune_delivered_skips_a_directory_swapped_for_a_link_after_listing(
+    tmp_path, monkeypatch
+):
+    import shutil
+
+    from aaestro.orchestrator import state_artifacts
+    from aaestro.orchestrator.state_artifacts import delivered_key, prune_delivered
+
+    real = await _delivered_put(tmp_path, "d", "a", delivered_key("g", "r", "n", b"1"), 99)
+    moved = tmp_path / "elsewhere"
+    listed = state_artifacts._delivered_dirs
+
+    def swap_after_listing(namespace):
+        found = listed(namespace)
+        agent_dir = namespace / "d" / "a"
+        shutil.move(agent_dir, moved)  # 목록을 읽은 뒤 에이전트 디렉토리를 링크로 바꾼다
+        agent_dir.symlink_to(moved)
+        return found
+
+    monkeypatch.setattr(state_artifacts, "_delivered_dirs", swap_after_listing)
+
+    result = await prune_delivered(tmp_path, retention_days=30, now=NOW, read_live_runs=list)
+
+    assert result.deleted == 0
+    survivor = (
+        moved
+        / "orchestrator--delivered"
+        / real.relative_to(
+            tmp_path / "orchestrator--delivered" / "d" / "a" / "orchestrator--delivered"
+        )
+    )
+    assert survivor.exists()

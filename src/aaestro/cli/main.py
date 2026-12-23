@@ -653,6 +653,7 @@ def cmd_state_artifacts_prune(args: argparse.Namespace) -> int:
     보존 기간이 지난 state 압축 원문과 전달 원문 (전달 예산이 치환한 값) 을 지웁니다. 진행 중
     run 의 원문은 남기고, run 저장소를 읽지 못하면 (진행 중 여부를 모르므로) 아무것도 지우지
     않고 실패합니다. 전달 원문의 (배포, 에이전트) 디렉토리는 runtime 이 마운트하므로 남깁니다.
+    삭제 도중 재조회가 실패하면 앞선 삭제는 성공한 조회에 근거한 것이라 그대로 두고 실패합니다.
     """
     import asyncio
 
@@ -690,6 +691,7 @@ def cmd_state_artifacts_prune(args: argparse.Namespace) -> int:
         ]
 
     async def prune() -> tuple[PruneResult, PruneResult]:
+        read_live()  # 어떤 삭제보다 먼저 — 읽지 못하면 아무것도 지우지 않고 실패한다
         retention_days = orchestrator.state_artifact_retention_days
         now = time.time()
         return (
