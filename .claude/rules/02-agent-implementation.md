@@ -819,7 +819,8 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
      같은 에이전트를 둘 이상의 배포가 띄우면 쿼리 `?deployment=<id>` (CLI `agent-invoke --deployment`) 로 하나를
      지목해야 하고 (#476), 지목하지 않으면 `409` `RT_010` (`details.deployments`) 이다. 지목한 배포가 그 에이전트를
      띄우지 않으면 `NF_001`, 하나만 띄우면 선택자는 선택이다
-   - `run_id` (`direct-<hex>`) 와 `task_id` (UUID) 는 runtime 이 발급하고, `trace.graph` 는 `None` 이다 —
+   - 배포 id · run id 는 프레임워크가 발급하면 ULID (소문자 Crockford base32 26자, `core/identifiers.py`) 이고 direct run 은 `direct-` + ULID 다. 운영자가 지정한 run id 는 식별자 규칙만 지난다 (#1131)
+   - `run_id` (`direct-<ulid>`) 와 `task_id` (UUID) 는 runtime 이 발급하고, `trace.graph` 는 `None` 이다 —
      에이전트 메트릭은 `"direct"` 로 센다. 배포되지 않은 에이전트는 `NF_001`, 준비된 레플리카가 없으면 `RT_009`
    - run 저장소 · checkpointer 에 기록하지 않는다 (Rule 3). control plane 의 `max_concurrent_runs` 에도 세지 않는다
    - 실행 중 steer 는 `/stream` 이 본문보다 먼저 응답 헤더 `x-aaestro-run` · `x-aaestro-task` 로 알린 run id 로
