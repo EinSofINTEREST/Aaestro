@@ -1625,12 +1625,17 @@ def test_load_declaration_link_leaving_the_pack_is_rejected_before_it_is_read(
     assert "outside" not in str(error.details) and "outside" not in error.message
 
 
-def test_load_declaration_absolute_link_is_rejected_even_inside_the_pack(tmp_path):
+def test_load_declaration_absolute_link_is_rejected_before_it_is_read(tmp_path, monkeypatch):
     root = make_pack(tmp_path)
     (root / "real.yaml").write_text((root / "skillpack.yaml").read_text(encoding="utf-8"))
     _replace_declaration_with_link(root, root / "real.yaml")
+    reads: list[str] = []
+    monkeypatch.setattr(ModuleRegistry, "load_document", lambda self, ref: reads.append(ref))
 
-    rejected(tmp_path)
+    error = rejected(tmp_path)
+
+    assert reads == []
+    assert "absolute" in str(error.details)
 
 
 def test_load_declaration_relative_link_inside_the_pack_is_accepted(tmp_path):
