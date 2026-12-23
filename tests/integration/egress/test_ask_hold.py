@@ -19,7 +19,7 @@ import subprocess
 import textwrap
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Coroutine
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -142,6 +142,13 @@ class Stack:
     mcp_port: int
     echo_port: int
     control_server: uvicorn.Server
+    tasks: list[asyncio.Task[Any]] = field(default_factory=list)
+
+    def spawn(self, coro: Coroutine[Any, Any, Any]) -> asyncio.Task[Any]:
+        """테스트가 띄운 태스크 — 단언이 실패해도 ``running`` 이 끝낼 때 취소하고 거둔다."""
+        task = asyncio.create_task(coro)
+        self.tasks.append(task)
+        return task
 
     @property
     def proxy_url(self) -> str:
@@ -230,81 +237,92 @@ async def running(
     """control plane · 이그레스 프록시 · 대역 둘을 띄운다. ``proxy_host`` 는 창구 바인드."""
     upstream = Upstream()
     echo, echo_port = await tcp_echo()
-    async with serve(upstream.app()) as (mcp_port, _):
-        root = access_workspace(tmp_path)
-        write_agent(root, mcp_port, echo_port)
-        catalog = Catalog.under(root)
-        registry = AccessRegistry(
-            store=SqliteAccessStore(tmp_path / "access.db"),
-            catalog=catalog,
-            stewards=frozenset({STEWARD}),
-            baselines={
-                ResourceKind.EGRESS: EgressBaseline(catalog),
-                ResourceKind.MCP_TOOL: McpToolBaseline(catalog),
-            },
-            ask_timeout_s=ask_timeout_s,
-        )
-        identity = registry.issue_identity(AGENT, "dep-1")
-        app = create_app(
-            InMemoryRunStore(),
-            catalog=catalog,
-            token=CONTROL,
-            access=registry,
-            enforcer_token=ENFORCER,
-        )
-        async with serve(app) as (control_port, control_server):
-            config = settings(
-                {
-                    "AAESTRO_ACCESS_URL": f"http://127.0.0.1:{control_port}",
-                    "AAESTRO_ACCESS_ENFORCER_TOKEN": ENFORCER,
-                    PRIVATE_DESTINATIONS_ENV: f"127.0.0.1:{mcp_port},127.0.0.1:{echo_port}",
-                    PLAINTEXT_UPSTREAM_ENV: "true",
-                    REPO_ROOT_ENV: str(root),
-                }
+    try:
+        async with serve(upstream.app()) as (mcp_port, _):
+            root = access_workspace(tmp_path)
+            write_agent(root, mcp_port, echo_port)
+            catalog = Catalog.under(root)
+            registry = AccessRegistry(
+                store=SqliteAccessStore(tmp_path / "access.db"),
+                catalog=catalog,
+                stewards=frozenset({STEWARD}),
+                baselines={
+                    ResourceKind.EGRESS: EgressBaseline(catalog),
+                    ResourceKind.MCP_TOOL: McpToolBaseline(catalog),
+                },
+                ask_timeout_s=ask_timeout_s,
             )
-            access = AccessClient(
-                base_url=config["access_url"],
+            identity = registry.issue_identity(AGENT, "dep-1")
+            app = create_app(
+                InMemoryRunStore(),
+                catalog=catalog,
+                token=CONTROL,
+                access=registry,
                 enforcer_token=ENFORCER,
-                component="egress",
-                feed_wait_s=0.2,
             )
-            watching = asyncio.create_task(access.watch())
-            proxy = ConnectProxy(
-                access=access,
-                mode=config["mode"],
-                private_destinations=config["private_destinations"],
-            )
-            listener = await asyncio.start_server(proxy.handle, "127.0.0.1", 0)
-            operator = httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{control_port}",
-                headers={"authorization": f"Bearer {CONTROL}"},
-            )
-            try:
-                async with serve(provider_app(config, access, metrics=None), proxy_host) as (
-                    proxy_port,
-                    _,
-                ):
-                    yield Stack(
-                        registry=registry,
-                        operator=operator,
+            async with serve(app) as (control_port, control_server):
+                config = settings(
+                    {
+                        "AAESTRO_ACCESS_URL": f"http://127.0.0.1:{control_port}",
+                        "AAESTRO_ACCESS_ENFORCER_TOKEN": ENFORCER,
+                        PRIVATE_DESTINATIONS_ENV: f"127.0.0.1:{mcp_port},127.0.0.1:{echo_port}",
+                        PLAINTEXT_UPSTREAM_ENV: "true",
+                        REPO_ROOT_ENV: str(root),
+                    }
+                )
+                access = AccessClient(
+                    base_url=config["access_url"],
+                    enforcer_token=ENFORCER,
+                    component="egress",
+                    feed_wait_s=0.2,
+                )
+                operator = httpx.AsyncClient(
+                    base_url=f"http://127.0.0.1:{control_port}",
+                    headers={"authorization": f"Bearer {CONTROL}"},
+                )
+                watching = asyncio.create_task(access.watch())
+                listener: asyncio.Server | None = None
+                stack: Stack | None = None
+                try:
+                    proxy = ConnectProxy(
                         access=access,
-                        upstream=upstream,
-                        identity=identity,
-                        workspace=root,
-                        proxy_port=proxy_port,
-                        connect_port=listener.sockets[0].getsockname()[1],
-                        mcp_port=mcp_port,
-                        echo_port=echo_port,
-                        control_server=control_server,
+                        mode=config["mode"],
+                        private_destinations=config["private_destinations"],
                     )
-            finally:
-                listener.close()
-                watching.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await watching
-                await access.aclose()
-                await operator.aclose()
-    echo.close()
+                    listener = await asyncio.start_server(proxy.handle, "127.0.0.1", 0)
+                    async with serve(provider_app(config, access, metrics=None), proxy_host) as (
+                        proxy_port,
+                        _,
+                    ):
+                        stack = Stack(
+                            registry=registry,
+                            operator=operator,
+                            access=access,
+                            upstream=upstream,
+                            identity=identity,
+                            workspace=root,
+                            proxy_port=proxy_port,
+                            connect_port=listener.sockets[0].getsockname()[1],
+                            mcp_port=mcp_port,
+                            echo_port=echo_port,
+                            control_server=control_server,
+                        )
+                        yield stack
+                finally:
+                    if stack is not None:
+                        for task in stack.tasks:
+                            task.cancel()
+                        await asyncio.gather(*stack.tasks, return_exceptions=True)
+                    if listener is not None:
+                        listener.close()
+                    watching.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watching
+                    await access.aclose()
+                    await operator.aclose()
+    finally:
+        # wait_closed 는 쓰지 않는다 — 3.12 는 남은 연결이 끝날 때까지 기다린다
+        echo.close()
 
 
 def failure_text(err: BaseException) -> str:
@@ -328,7 +346,7 @@ async def test_asked_tool_is_held_until_approval_then_reaches_the_server(tmp_pat
     async with running(tmp_path) as stack, stack.agent_client() as client:
         await stack.ask("mcp_tool", "corp/search")
         started = time.monotonic()
-        call = asyncio.create_task(call_search(client, "held"))
+        call = stack.spawn(call_search(client, "held"))
         [pending] = await stack.held()
         await asyncio.sleep(HOLD_PROBE_S)
         runs_while_held = list(stack.upstream.runs)
@@ -352,7 +370,7 @@ async def test_asked_tool_is_held_until_approval_then_reaches_the_server(tmp_pat
 async def test_denied_held_tool_never_reaches_the_server_and_carries_the_reason(tmp_path):
     async with running(tmp_path) as stack, stack.agent_client() as client:
         await stack.ask("mcp_tool", "corp/search")
-        call = asyncio.create_task(call_search(client))
+        call = stack.spawn(call_search(client))
         [pending] = await stack.held()
         await stack.decide(pending["pending_id"], "deny", reason="too risky today")
         outcome = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), 10)
@@ -369,7 +387,7 @@ async def test_held_tool_without_a_decision_expires_and_is_refused(tmp_path):
     """레지스트리 ``ask_timeout_s`` 를 2초로 줄였다."""
     async with running(tmp_path, ask_timeout_s=2.0) as stack, stack.agent_client() as client:
         await stack.ask("mcp_tool", "corp/search")
-        call = asyncio.create_task(call_search(client))
+        call = stack.spawn(call_search(client))
         [pending] = await stack.held()
         outcome = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), 15)
         record = stack.registry.pending(pending["pending_id"])
@@ -384,7 +402,7 @@ async def test_held_tool_without_a_decision_expires_and_is_refused(tmp_path):
 async def test_registry_stopping_while_held_refuses_the_call(tmp_path):
     async with running(tmp_path) as stack, stack.agent_client() as client:
         await stack.ask("mcp_tool", "corp/search")
-        call = asyncio.create_task(call_search(client))
+        call = stack.spawn(call_search(client))
         await stack.held()
         stack.control_server.should_exit = True  # 레지스트리 (control plane) 를 멈춘다
         outcome = await asyncio.wait_for(asyncio.gather(call, return_exceptions=True), 15)
@@ -501,7 +519,7 @@ async def test_hold_longer_than_the_tool_timeout_is_not_cut_with_to_002(
     ):
         assert client.held_timeout_for("mcp__corp__search") == SHORT_ASK_HOLD_S + SHORT_MARGIN_S
         await stack.ask("mcp_tool", "corp/search")
-        call = asyncio.create_task(call_search(client, "late"))
+        call = stack.spawn(call_search(client, "late"))
         [pending] = await stack.held()
         await asyncio.sleep(LONG_HOLD_S)
         await stack.decide(pending["pending_id"], "approve")
