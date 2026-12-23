@@ -11,6 +11,7 @@ import hashlib
 import io
 import json
 import os
+import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +20,7 @@ from typing import TYPE_CHECKING, Any, Final
 from aaestro.core.decision import Band, QuestionKind
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
 from aaestro.decision.providers.fake import LabelOracleDecisionModel
-from aaestro.decision.uses import state_text
+from aaestro.decision.uses import TOOL_GATE_SLOTS, state_text, tool_gate_state
 from aaestro.modules.decisionset import CALIBRATION_DIR
 
 if TYPE_CHECKING:
@@ -88,7 +89,8 @@ def read_label_sets(
     """Read the label sets, checking the calibration requirements.
 
     로더가 행 형태 · 라벨 값을 이미 검증했다 — 여기서는 보정 요건 (행 수 · 라벨 분포 · 중복)
-    만 본다. state 는 decision 노드와 같은 규칙으로 짓는다 (``uses.state_text``). ``only`` 가
+    만 본다. state 는 decision 노드와 같은 규칙으로 (``uses.state_text``), 도구 게이트 조각의
+    질문은 게이트와 같은 규칙으로 (``uses.tool_gate_state``) 짓는다. ``only`` 가
     없으면 라벨 세트가 없는 질문은 건너뛰고, 있으면 그 질문들만 읽는다 (세트가 없으면 거절).
 
     Raises:
@@ -109,13 +111,35 @@ def read_label_sets(
         slots = loaded.manifest.spec.questions[name].state
         data = path.read_bytes()
         rows = [
-            (state_text(row["state"], slots), row["label"]) for row in _rows(loaded.ref, name, data)
+            (_state(loaded.ref, name, row["state"], slots), row["label"])
+            for row in _rows(loaded.ref, name, data)
         ]
         _check_set(loaded.ref, question, rows)
         sets[name] = LabelSet(rows, fingerprint(question, slots, data))
     if not sets:
         raise _rejected(loaded.ref, "-", "no label set")
     return sets
+
+
+def _state(ref: str, question: str, state: dict[str, Any], slots: Sequence[str]) -> str:
+    """A row's state as the use sends it — the tool gate's shape for its slots, else the node's.
+
+    도구 게이트 조각 (``task`` · ``tool_call``) 의 질문은 운영의 ``judge_tool_call`` 과 같은 함수로
+    짓는다 — 행은 ``task`` 객체와 ``tool_call: {"name": 문자열, "arguments": 객체}`` 여야 한다.
+    """
+    if frozenset(slots) != TOOL_GATE_SLOTS:
+        return state_text(state, slots)
+    task, call = state["task"], state["tool_call"]
+    if not (
+        isinstance(task, dict)
+        and isinstance(call, dict)
+        and set(call) == {"name", "arguments"}
+        and isinstance(call["name"], str)
+        and isinstance(call["arguments"], dict)
+    ):
+        raise _rejected(ref, question, "tool call row has the wrong shape")
+    # 자르지 않은 state — 운영도 한도 안이면 자르지 않는다
+    return tool_gate_state(task, call["name"], call["arguments"])(sys.maxsize)
 
 
 def _rows(ref: str, question: str, data: bytes) -> list[dict[str, Any]]:

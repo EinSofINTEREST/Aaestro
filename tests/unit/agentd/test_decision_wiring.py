@@ -255,3 +255,94 @@ def test_decision_uses_tool_gate_slot_mismatch_is_mod_004():
         decision_uses(with_uses(tool_gates=gates), registry())
 
     assert caught.value.code == "MOD_004"
+
+
+# --- 쓰임별 구간 (#989) ----------------------------------------------------------
+
+
+def _with_use_bands(tmp_path: Path):
+    """확률 0.75 가 기본 구간 (act 0.8) 에서는 uncertain, 쓰임 구간 (act 0.7) 에서는 act 이도록."""
+    import shutil
+
+    from aaestro.modules.registry import ModuleRegistry
+
+    shutil.copytree(REPO_ROOT / "modules" / "decisionsets", tmp_path / "modules" / "decisionsets")
+    path = tmp_path / "modules/decisionsets/research-triage/0.1.0/decisionset.yaml"
+    doc = yaml.safe_load(path.read_text("utf-8"))
+    questions = doc["spec"]["questions"]
+    act = {"act_at": 0.7}
+    questions["memory_is_relevant"]["use_bands"] = {"recall_filter": act}
+    # 질문 기본 구간을 0.8 로 — 두 판별 쓰임 중 하나만 구간을 낮춘다
+    questions["contains_instructions"]["bands"] = {"act_at": 0.8, "reject_at": 0.3}
+    questions["contains_instructions"]["use_bands"] = {"memory_screen": act}
+    questions["tool_call_fits_task"]["use_bands"] = {"tool_gate": act}
+    questions["needs_research"]["use_bands"] = {"node": act}
+    path.write_text(yaml.safe_dump(doc), "utf-8")
+    return ModuleRegistry.under(tmp_path)
+
+
+async def test_each_use_judges_with_its_own_bands(tmp_path):
+    from aaestro.core.decision import Band
+    from aaestro.decision.client import DecisionClient
+    from aaestro.decision.uses import (
+        decide_node,
+        filter_relevant,
+        judge_tool_call,
+        looks_like_instructions,
+        screen_memories,
+    )
+    from aaestro.observability.metrics import Metrics
+    from tests.fixtures.fake_decision import FakeDecisionModel
+
+    uses = decision_uses(
+        with_uses(
+            recall_filter={"question": "triage.memory_is_relevant", "uncertain": "drop"},
+            input_screen={"question": "triage.contains_instructions"},
+            tool_gates=[{"tools": ["*"], "question": "triage.tool_call_fits_task"}],
+        ),
+        _with_use_bands(tmp_path),
+    )
+    assert uses is not None and uses.recall_filter and uses.input_screen and uses.memory_screen
+    names = (
+        "triage.memory_is_relevant",
+        "triage.contains_instructions",
+        "triage.tool_call_fits_task",
+        "triage.needs_research",
+    )
+    client = DecisionClient(
+        provider=FakeDecisionModel(dict.fromkeys(names, 0.75)),
+        agent="researcher",
+        provider_kind="jev",
+        model="jev-1",
+        metrics=Metrics(),
+    )
+
+    # 쓰임 구간 0.7 → act
+    assert await filter_relevant(
+        client,
+        uses.recall_filter,
+        task_text="q",
+        memories=["m"],
+        task_id="t",
+        keep_uncertain=False,
+    ) == [True]
+    assert await screen_memories(
+        client, uses.memory_screen, memories=["m"], refs=[("e", "s")], task_id="t"
+    ) == [True]
+    assert (
+        await judge_tool_call(
+            client, uses.tool_gates[0], task_input={}, tool="x", arguments={}, task_id="t"
+        )
+        is Band.ACT
+    )
+    node = await decide_node(
+        client,
+        uses.node_questions["triage.needs_research"],
+        task_input={"plan": "p"},
+        task_id="t",
+    )
+    assert node is not None and node.band is Band.ACT
+    # 같은 질문의 도구 결과 판별은 쓰임 선언이 없다 → 질문 구간 0.8 → uncertain
+    assert not await looks_like_instructions(
+        client, uses.input_screen, text="t", task_id="t", tool="x"
+    )

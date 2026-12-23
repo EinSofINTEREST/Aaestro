@@ -361,7 +361,7 @@ async def test_screen_memories_warns_once_per_flagged_memory_without_its_text():
 
     [line] = [e for e in logs if e["event"] == "untrusted input flagged as containing instructions"]
     assert line["log_level"] == "warning"
-    assert (line["decision_use"], line["question"], line["index"]) == ("input_screen", SCREEN, 2)
+    assert (line["decision_use"], line["question"], line["index"]) == ("memory_screen", SCREEN, 2)
     assert (line["entry_id"], line["memory_space"]) == ("e-2", "longterm")
     assert line["band"] == "act"
     assert isinstance(line["duration_ms"], int)
@@ -377,7 +377,7 @@ async def test_screen_memories_counts_every_band():
             client,
             "aaestro_decision_bands_total",
             agent="researcher",
-            use="input_screen",
+            use="memory_screen",
             question=SCREEN,
             band=band,
         ) == pytest.approx(1.0)

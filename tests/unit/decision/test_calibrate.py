@@ -131,6 +131,55 @@ def test_read_label_sets_builds_state_like_a_decision_node(repo: Path):
     assert first_state == state_text(rows[0]["state"], ["second", "first"])
 
 
+async def test_read_label_sets_builds_a_tool_gate_state_like_the_gate(repo: Path):
+    """도구 게이트 조각의 질문은 운영 게이트가 provider 에 보내는 state 와 바이트 단위로 같다."""
+    from aaestro.decision.client import DecisionClient
+    from aaestro.decision.uses import BoundQuestion, ToolGate, judge_tool_call
+
+    task, call = {"query": "send the report"}, {"name": "mcp__mail__send", "arguments": {"to": "a"}}
+    rows = [
+        {"state": {"task": {**task, "n": i}, "tool_call": call}, "label": i % 2 == 0}
+        for i in range(50)
+    ]
+    write_rows(repo, "gate", rows)
+    loaded, root = load(repo)
+    calibrated = read_label_sets(loaded, root, only={"gate"})["gate"].rows[0][0]
+
+    fake = FakeDecisionModel({"gate": 0.5})
+    gate = ToolGate(
+        tools=("*",),
+        bound=BoundQuestion(loaded.questions["gate"], ("task", "tool_call")),
+        block_uncertain=True,
+        block_unavailable=False,
+    )
+    client = DecisionClient(provider=fake, agent="a", provider_kind="fake", model="m")
+    await judge_tool_call(
+        client,
+        gate,
+        task_input=rows[0]["state"]["task"],
+        tool=call["name"],
+        arguments=call["arguments"],
+        task_id="t",
+    )
+
+    assert fake.asked == [("gate", calibrated)]
+
+
+def test_read_label_sets_rejects_a_tool_gate_row_of_another_shape(repo: Path):
+    rows = [
+        {"state": {"task": {"n": i}, "tool_call": "a string"}, "label": i % 2 == 0}
+        for i in range(50)
+    ]
+    write_rows(repo, "gate", rows)
+    loaded, root = load(repo)
+
+    with pytest.raises(AaestroError) as exc:
+        read_label_sets(loaded, root, only={"gate"})
+
+    assert exc.value.code == ErrorCode.MOD_003
+    assert "a string" not in exc.value.message + json.dumps(exc.value.details)
+
+
 def test_read_label_sets_only_reads_selected_questions(repo: Path):
     loaded, root = load(repo)
 

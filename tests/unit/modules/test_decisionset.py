@@ -245,3 +245,42 @@ def test_locale_follows_the_shared_language_tag_pattern(repo: Path, locale: str)
     with pytest.raises(AaestroError) as exc:
         load(repo)
     assert exc.value.code == ErrorCode.MOD_003
+
+
+# --- 쓰임별 구간 (#989) -----------------------------------------------------------------
+
+
+def test_use_bands_merge_use_then_question_then_defaults(repo: Path):
+    edit(
+        repo,
+        lambda q: q["contains_instructions"].update(
+            bands={"act_at": 0.7}, use_bands={"memory_screen": {"reject_at": 0.4}}
+        ),
+    )
+    loaded = load(repo)
+    screened = loaded.question("contains_instructions", "memory_screen").bands
+    assert (screened.act_at, screened.reject_at) == (0.7, 0.4)  # 질문 act_at · 쓰임 reject_at
+    plain = loaded.question("contains_instructions", "input_screen").bands
+    assert (plain.act_at, plain.reject_at) == (0.7, 0.2)  # 쓰임 선언 없음 → 질문 · defaults
+    # questions 는 기본 구간 그대로
+    assert loaded.questions["contains_instructions"].bands.reject_at == 0.2
+
+
+@pytest.mark.parametrize(
+    ("question", "use_bands"),
+    [
+        ("contains_instructions", {"SECRET_USE": {"act_at": 0.9}}),  # 모르는 쓰임
+        ("draft_meets_goal", {"recall_filter": {"act_at": 0.9}}),  # rating 질문
+        ("contains_instructions", {"tool_gate": {"act_at": 0.9}}),  # 조각 {text}
+        ("needs_research", {"node": {"reject_at": 0.8123}}),  # 병합 뒤 reject_at >= act_at
+        ("needs_research", {"node": {"act_at": 0.8123, "extra": 1}}),  # 모르는 키
+    ],
+    ids=["unknown-use", "wrong-kind", "wrong-slots", "inverted", "unknown-key"],
+)
+def test_bad_use_bands_rejected_without_values(repo: Path, question: str, use_bands: dict):
+    edit(repo, lambda q: q[question].update(use_bands=use_bands))
+    with pytest.raises(AaestroError) as exc:
+        load(repo)
+    assert exc.value.code == ErrorCode.MOD_003
+    shown = exc.value.message + json.dumps(exc.value.details, default=str)
+    assert "SECRET_USE" not in shown and "0.8123" not in shown

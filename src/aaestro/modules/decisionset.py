@@ -16,7 +16,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from aaestro.core.decision import LOCALE_PATTERN, Bands, Question, QuestionKind
+from aaestro.core.decision import LOCALE_PATTERN, USE_SHAPES, Bands, Question, QuestionKind
 from aaestro.core.errors import (
     AaestroError,
     ErrorCategory,
@@ -71,6 +71,8 @@ class QuestionDecl(BaseModel):
     options: tuple[str, ...] = ()
     act_level: str | None = None
     bands: BandsOverride | None = None
+    use_bands: dict[str, BandsOverride] = Field(default_factory=dict)
+    """쓰임 이름별 구간 — 필드 단위로 쓰임 → ``bands`` → ``defaults.bands`` 순으로 합쳐진다."""
 
     @model_validator(mode="after")
     def _shape(self) -> QuestionDecl:
@@ -82,18 +84,33 @@ class QuestionDecl(BaseModel):
             raise ValueError("levels is rating only")
         if self.options and self.kind is not QuestionKind.CHOICE:
             raise ValueError("options is choice only")
+        # 쓰임 이름은 값이라 메시지에 싣지 않는다 — 필드 경로가 위치를 말한다
+        for use in self.use_bands:
+            shape = USE_SHAPES.get(use)
+            if shape is None:
+                raise ValueError("use_bands names an unknown use")
+            if shape.kind is not None and self.kind is not shape.kind:
+                raise ValueError("use_bands names a use that cannot ask this question kind")
+            if shape.slots is not None and set(self.state) != shape.slots:
+                raise ValueError("use_bands names a use that fills other state slots")
         return self
 
-    def to_question(self, name: str, default_bands: Bands) -> Question:
-        """Build the contract ``Question``; shape violations surface as ``ValueError``."""
-        override = self.bands or BandsOverride()
+    def to_question(self, name: str, default_bands: Bands, use: str | None = None) -> Question:
+        """Build the contract ``Question`` with the bands ``use`` reads.
+
+        구간은 필드마다 쓰임 (``use_bands[use]``) → 질문 ``bands`` → ``default_bands`` 순으로
+        가까운 쪽이 이긴다. ``use`` 가 없으면 질문의 기본 구간이다.
+        형태 위반은 ``ValueError`` 로 드러난다.
+        """
+        if use is not None and use not in USE_SHAPES:
+            raise ValueError("unknown decision use")
+        act_at, reject_at = default_bands.act_at, default_bands.reject_at
+        for layer in (self.bands, self.use_bands.get(use) if use else None):
+            if layer is not None:
+                act_at = act_at if layer.act_at is None else layer.act_at
+                reject_at = reject_at if layer.reject_at is None else layer.reject_at
         try:
-            merged = Bands(
-                act_at=default_bands.act_at if override.act_at is None else override.act_at,
-                reject_at=(
-                    default_bands.reject_at if override.reject_at is None else override.reject_at
-                ),
-            )
+            merged = Bands(act_at=act_at, reject_at=reject_at)
             return Question(
                 name=name,
                 kind=self.kind,
@@ -132,6 +149,8 @@ class DecisionsetSpec(BaseModel):
             if not _IDENT.fullmatch(name):
                 raise ValueError("question names must be snake_case")
             decl.to_question(name, self.defaults.bands)
+            for use in decl.use_bands:
+                decl.to_question(name, self.defaults.bands, use)
         return self
 
 
@@ -154,6 +173,16 @@ class LoadedDecisionset(BaseModel):
     ref: str
     manifest: DecisionsetManifest
     questions: dict[str, Question]
+    """질문 기본 구간 그대로 — 쓰임의 구간은 ``question(name, use)``."""
+
+    def question(self, name: str, use: str) -> Question:
+        """The question ``name`` with the bands ``use`` reads (``use_bands`` merged).
+
+        Raises:
+            KeyError: if ``name`` is not declared.
+        """
+        spec = self.manifest.spec
+        return spec.questions[name].to_question(name, spec.defaults.bands, use)
 
 
 def _bad_calibration(ref: str, question: str, reason: str) -> AaestroError:

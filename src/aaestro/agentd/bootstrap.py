@@ -564,6 +564,9 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
     from aaestro.decision.uses import (
         INPUT_SCREEN,
         INPUT_SCREEN_SLOTS,
+        MEMORY_SCREEN,
+        MEMORY_SCREEN_SLOTS,
+        NODE,
         RECALL_FILTER,
         RECALL_FILTER_SLOTS,
         TOOL_GATE,
@@ -593,8 +596,7 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
                 question=reference,
             )
         loaded = loaded_sets[alias]
-        question = loaded.questions.get(name)
-        if question is None:
+        if name not in loaded.questions:
             raise _module_error(
                 ErrorCode.MOD_001,
                 "question is not declared in the decisionset",
@@ -614,16 +616,18 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
                 slots=sorted(state),
                 expected=sorted(slots),
             )
+        # 쓰임의 구간 (use_bands) 을 기동 · 리로드 때 한 번 적용한다 — 호출마다 바꿔 끼우지 않는다
+        question = loaded.question(name, use)
         return BoundQuestion(question=question.model_copy(update={"name": reference}), slots=state)
 
     # 노드 질문은 쓰임이 아니라 그래프가 고른다 — 조각은 노드의 decision.state 가 채운다
     node_questions = {
         f"{alias}.{name}": BoundQuestion(
-            question=question.model_copy(update={"name": f"{alias}.{name}"}),
+            question=loaded.question(name, NODE).model_copy(update={"name": f"{alias}.{name}"}),
             slots=loaded.manifest.spec.questions[name].state,
         )
         for alias, loaded in loaded_sets.items()
-        for name, question in loaded.questions.items()
+        for name in loaded.questions
     }
     recall, screen = declared.recall_filter, declared.input_screen
     return DecisionUses(
@@ -633,6 +637,10 @@ def decision_uses(manifest: AgentManifest, registry: Any) -> DecisionUses | None
         ),
         keep_uncertain=recall is None or recall.uncertain == "keep",
         input_screen=(bind(INPUT_SCREEN, screen.question, INPUT_SCREEN_SLOTS) if screen else None),
+        # 같은 manifest 키가 회상 기억 판별도 켠다 — 질문 · 조각은 같고 구간만 그 쓰임의 것
+        memory_screen=(
+            bind(MEMORY_SCREEN, screen.question, MEMORY_SCREEN_SLOTS) if screen else None
+        ),
         tool_gates=tuple(
             ToolGate(
                 tools=gate.tools,

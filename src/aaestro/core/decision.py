@@ -8,9 +8,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol, Self
+from typing import Final, Protocol, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -93,6 +94,29 @@ class Question(BaseModel):
         elif self.act_level is not None:
             raise ValueError("act_level is rating only")
         return self
+
+
+@dataclass(frozen=True)
+class UseShape:
+    """What a decision use asks — the question kind and the state slots it fills.
+
+    ``None`` 은 제한 없음 (그래프 decision 노드는 어떤 질문이든 고른다). ``bundled`` 는 질문을
+    항목마다 복제해 한 요청에 묻는 모양이다 (회상 필터 · 회상 기억 판별).
+    """
+
+    kind: QuestionKind | None
+    slots: frozenset[str] | None
+    bundled: bool
+
+
+USE_SHAPES: Final[Mapping[str, UseShape]] = {
+    "recall_filter": UseShape(QuestionKind.PREDICATE, frozenset({"task", "memory"}), bundled=True),
+    "memory_screen": UseShape(QuestionKind.PREDICATE, frozenset({"text"}), bundled=True),
+    "input_screen": UseShape(QuestionKind.PREDICATE, frozenset({"text"}), bundled=False),
+    "tool_gate": UseShape(QuestionKind.PREDICATE, frozenset({"task", "tool_call"}), bundled=False),
+    "node": UseShape(None, None, bundled=False),
+}
+"""쓰임 이름 (05 ``decision_use``) → 계약. decisionset 의 ``use_bands`` 키가 이 이름이다."""
 
 
 class Decision(BaseModel):

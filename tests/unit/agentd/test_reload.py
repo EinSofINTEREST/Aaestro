@@ -544,6 +544,35 @@ async def test_reload_rereads_the_decisionset(root):
     assert executor.binding.decision_uses.input_screen.question.bands.act_at == 0.9
 
 
+async def test_reload_rereads_use_bands(root):
+    """쓰임별 구간 (#989) 도 모듈 선언이다 — 리로드 뒤 바뀐 ``use_bands`` 가 그 쓰임에만 실린다."""
+    doc = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text("utf-8"))
+    doc["spec"].pop("memory", None)
+    doc["spec"]["a2a"] = {"enabled": False}
+    doc["spec"]["decision"] = {
+        "provider": "jev",
+        "model": "jev-1.13",
+        "sets": [{"ref": "decisionsets/research-triage@0.1.0", "as": "triage"}],
+        "input_screen": {"question": "triage.contains_instructions"},
+    }
+    manifest = AgentManifest.model_validate(doc)
+    executor = await agentd.build_executor(manifest)
+    reload = agentd.build_reload(manifest, executor)
+    assert executor.binding.decision_uses.memory_screen.question.bands.act_at == 0.7
+
+    path = root / "modules" / "decisionsets" / "research-triage" / "0.1.0" / "decisionset.yaml"
+    document = yaml.safe_load(path.read_text(encoding="utf-8"))
+    document["spec"]["questions"]["contains_instructions"]["use_bands"] = {
+        "memory_screen": {"act_at": 0.85}
+    }
+    path.write_text(yaml.safe_dump(document), encoding="utf-8")
+    await reload()
+
+    uses = executor.binding.decision_uses
+    assert uses.memory_screen.question.bands.act_at == 0.85
+    assert uses.input_screen.question.bands.act_at == 0.7
+
+
 async def test_standard_executor_hands_metrics_to_the_task_recall(root, monkeypatch):
     """`metrics` 를 넘기지 않으면 aaestro_memory_recall_injected_tokens 는 영영 안 나온다."""
     seen: list[object] = []

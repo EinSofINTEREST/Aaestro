@@ -982,7 +982,7 @@ class Executor:
         uses = binding.decision_uses
         if client is None or uses is None:
             return None
-        relevance, screen = uses.recall_filter, uses.input_screen
+        relevance, screen = uses.recall_filter, uses.memory_screen
         if relevance is None and screen is None:
             return None
 
@@ -1018,7 +1018,7 @@ class Executor:
                     for hit, flag in zip(hits, flagged, strict=True)
                 ]
             except Exception as err:
-                self._decision_use_failed(task, "input_screen", err)
+                self._decision_use_failed(task, "memory_screen", err)
                 return hits
 
         return refine

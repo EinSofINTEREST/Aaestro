@@ -49,6 +49,10 @@ spec:
       kind: predicate
       ask: The two notes agree
       state: [second, first]
+    gate:
+      kind: predicate
+      ask: The tool call fits the task
+      state: [task, tool_call]
 """
 
 LABELS: dict[str, tuple[bool | str, ...]] = {
