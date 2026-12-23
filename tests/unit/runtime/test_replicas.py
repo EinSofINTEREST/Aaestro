@@ -26,12 +26,13 @@ from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import A2A_PORT_ENV
 from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.fixtures.keys import ECHO
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def manifest(*, a2a: bool = False) -> AgentManifest:
-    raw = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+    raw = yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     raw["spec"]["a2a"]["enabled"] = a2a
     return AgentManifest.model_validate(raw)
 
@@ -58,7 +59,7 @@ async def test_several_replicas_of_one_agent_launch():
 
     await launch_replicas(agents, 3)
 
-    assert len(agents.replicas_of("echo")) == 3
+    assert len(agents.replicas_of(ECHO)) == 3
     assert len(client.created) == 3
 
 
@@ -106,7 +107,7 @@ async def test_routing_spreads_across_replicas():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 3)
 
-    picked = [agents.route("echo") for _ in range(6)]
+    picked = [agents.route(ECHO) for _ in range(6)]
 
     # 세 레플리카가 각각 두 번씩 — 한쪽으로 쏠리면 분산이 아니다
     assert len({id(client) for client in picked}) == 3
@@ -117,7 +118,7 @@ async def test_routing_a_single_replica_always_returns_it():
     agents = launcher(FakeDockerClient())
     await agents.start(manifest(), deployment=TEST_DEPLOYMENT)
 
-    assert agents.route("echo") is agents.route("echo")
+    assert agents.route(ECHO) is agents.route(ECHO)
 
 
 async def test_routing_an_unlaunched_agent_fails_loudly():
@@ -139,9 +140,9 @@ async def test_stopping_one_replica_leaves_the_others():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 3)
 
-    await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, replica=1, deployment=TEST_DEPLOYMENT)
 
-    assert [item.replica for item in agents.replicas_of("echo")] == [0, 2]
+    assert [item.replica for item in agents.replicas_of(ECHO)] == [0, 2]
 
 
 async def test_stopping_a_replica_that_is_not_listed_stops_nothing():
@@ -153,11 +154,11 @@ async def test_stopping_a_replica_that_is_not_listed_stops_nothing():
     agents = launcher(client)
     await launch_replicas(agents, 2)
 
-    await agents.stop("echo", replica=5, deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, replica=5, deployment=TEST_DEPLOYMENT)
 
-    assert [item.replica for item in agents.replicas_of("echo")] == [0, 1]
+    assert [item.replica for item in agents.replicas_of(ECHO)] == [0, 1]
     assert client.removed == []
-    assert agents.issuer.known(TEST_DEPLOYMENT, "echo")
+    assert agents.issuer.known(TEST_DEPLOYMENT, ECHO)
 
 
 async def test_stopping_one_replica_keeps_the_token():
@@ -165,9 +166,9 @@ async def test_stopping_one_replica_keeps_the_token():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 2)
 
-    await agents.stop("echo", replica=0, deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, replica=0, deployment=TEST_DEPLOYMENT)
 
-    assert agents.issuer.known(TEST_DEPLOYMENT, "echo")
+    assert agents.issuer.known(TEST_DEPLOYMENT, ECHO)
 
 
 async def test_stopping_the_agent_stops_every_replica():
@@ -175,10 +176,10 @@ async def test_stopping_the_agent_stops_every_replica():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 3)
 
-    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, deployment=TEST_DEPLOYMENT)
 
-    assert not agents.replicas_of("echo")
-    assert not agents.issuer.known(TEST_DEPLOYMENT, "echo")
+    assert not agents.replicas_of(ECHO)
+    assert not agents.issuer.known(TEST_DEPLOYMENT, ECHO)
 
 
 async def test_a_stopped_replica_returns_its_port():
@@ -189,19 +190,19 @@ async def test_a_stopped_replica_returns_its_port():
     for replica in range(2):
         await agents.start(manifest(a2a=True), replica=replica, deployment=TEST_DEPLOYMENT)
 
-    await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, replica=1, deployment=TEST_DEPLOYMENT)
 
-    assert set(allocator.assigned) == {f"{TEST_DEPLOYMENT}/echo/0"}
+    assert set(allocator.assigned) == {f"{TEST_DEPLOYMENT}/{ECHO}/0"}
 
 
 async def test_routing_skips_a_stopped_replica():
     """정지한 레플리카로 계속 보내면 그 태스크가 전부 실패한다."""
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 2)
-    survivor = agents.replicas_of("echo")[0].client
-    await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
+    survivor = agents.replicas_of(ECHO)[0].client
+    await agents.stop(ECHO, replica=1, deployment=TEST_DEPLOYMENT)
 
-    assert [agents.route("echo") for _ in range(3)] == [survivor] * 3
+    assert [agents.route(ECHO) for _ in range(3)] == [survivor] * 3
 
 
 # --- task_id 로 고정하는 라우팅 (#743) ---------------------------------------------
@@ -212,7 +213,7 @@ async def test_routing_by_key_sends_the_same_task_to_the_same_replica():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 2)
 
-    picked = {agents.route("echo", key="task-1") for _ in range(4)}
+    picked = {agents.route(ECHO, key="task-1") for _ in range(4)}
 
     assert len(picked) == 1
 
@@ -221,7 +222,7 @@ async def test_routing_by_key_spreads_different_tasks():
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 2)
 
-    picked = {id(agents.route("echo", key=f"task-{i}")) for i in range(32)}
+    picked = {id(agents.route(ECHO, key=f"task-{i}")) for i in range(32)}
 
     assert len(picked) == 2
 
@@ -233,8 +234,8 @@ async def test_routing_by_key_is_the_same_in_another_process():
     await launch_replicas(second, 3)
 
     def replica(agents: AgentLauncher, key: str) -> int:
-        client = agents.route("echo", key=key)
-        return next(r.replica for r in agents.replicas_of("echo") if r.client is client)
+        client = agents.route(ECHO, key=key)
+        return next(r.replica for r in agents.replicas_of(ECHO) if r.client is client)
 
     assert [replica(first, f"t-{i}") for i in range(16)] == [
         replica(second, f"t-{i}") for i in range(16)
@@ -245,11 +246,11 @@ async def test_routing_by_key_moves_only_the_keys_of_a_gone_replica():
     """rendezvous — 레플리카 하나가 빠지면 다른 레플리카에 있던 키는 그대로다."""
     agents = launcher(FakeDockerClient())
     await launch_replicas(agents, 3)
-    before = {f"t-{i}": agents.route("echo", key=f"t-{i}") for i in range(32)}
-    gone = agents.replicas_of("echo")[2].client
-    await agents.stop("echo", replica=2, deployment=TEST_DEPLOYMENT)
+    before = {f"t-{i}": agents.route(ECHO, key=f"t-{i}") for i in range(32)}
+    gone = agents.replicas_of(ECHO)[2].client
+    await agents.stop(ECHO, replica=2, deployment=TEST_DEPLOYMENT)
 
-    after = {key: agents.route("echo", key=key) for key in before}
+    after = {key: agents.route(ECHO, key=key) for key in before}
 
     assert all(after[key] is client for key, client in before.items() if client is not gone)
     assert gone not in after.values()

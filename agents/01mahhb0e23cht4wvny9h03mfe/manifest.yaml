@@ -1,7 +1,8 @@
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: claude-code
+  name: 01mahhb0e23cht4wvny9h03mfe
+  display_name: claude-code
   version: 0.2.0
   description: Claude Code CLI 를 실행기로 쓰는 에이전트
 
@@ -24,8 +25,8 @@ spec:
 
   runtime:
     # 빌드 단계가 굽는 태그와 **같아야** 한다 — 다르면 배포가 거절한다 (#266).
-    # 재료는 저장소가 아니라 스토어에 있다: examples/materials/claude-code 를 시드로 올린다
-    image: aaestro/agent-claude-code:0.2.0
+    # 재료는 저장소가 아니라 스토어에 있다: examples/materials/01mahhb0e23cht4wvny9h03mfe 를 시드로 올린다
+    image: aaestro/agent-01mahhb0e23cht4wvny9h03mfe:0.2.0
     resources:
       cpu: "1.0"
       memory: 2Gi

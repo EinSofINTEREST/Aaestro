@@ -85,10 +85,10 @@ def serve(guard: InboundGuard, handler, url: str = BASE_URL) -> FastAPI:
     return app
 
 
-def transport_to(app: FastAPI) -> SdkPeerTransport:
+def transport_to(app: FastAPI, *, caller: str = CALLER, callee: str = CALLEE) -> SdkPeerTransport:
     """인메모리로 그 앱에 말하는 transport — 네트워크 없이 SDK 경로가 돈다."""
     http = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
-    return _WiredTransport(agent=CALLER, addresses={CALLEE: (BASE_URL,)}, http=http)
+    return _WiredTransport(agent=caller, addresses={callee: (BASE_URL,)}, http=http)
 
 
 class _WiredTransport(SdkPeerTransport):

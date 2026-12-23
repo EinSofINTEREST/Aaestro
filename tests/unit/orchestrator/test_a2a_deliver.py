@@ -29,25 +29,32 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.protocols.a2a.server import _config
 from tests.fixtures.access import agent, write
+from tests.fixtures.keys import KEY_1, KEY_2, KEY_3
 from tests.unit.runtime.test_deployments import graph_doc
 
+# 선언 키는 ULID 다 (#1137) — 에이전트 셋과 예산별 그래프 넷
+ALPHA, BETA, GAMMA = KEY_1, KEY_2, KEY_3
+REFS = "01mahqfhm0m6dx39cf9s01crsf"
+CUTS = "01mahqfhv3s20zfpm89ygf49an"
+FAILS = "01mahqfj261kv70jm0nn8x1ex1"
+PLAIN = "01mahqfj99b6a8xdvdsg4cbv75"
 CONTROL = "control-token"
 ENFORCER = "enforcer-token"
 BIG = {"report": "word " * 2000, "note": "ok"}
 BUDGETS = {
-    "refs": {"tokens": 50, "overflow": "reference"},
-    "cuts": {"tokens": 50, "overflow": "truncate"},
-    "fails": {"tokens": 50, "overflow": "fail"},
-    "plain": None,
+    REFS: {"tokens": 50, "overflow": "reference"},
+    CUTS: {"tokens": 50, "overflow": "truncate"},
+    FAILS: {"tokens": 50, "overflow": "fail"},
+    PLAIN: None,
 }
 
 
 def workspace(tmp_path: Path) -> Catalog:
     """그래프마다 alpha(n1) → beta(n0) 한 연결 — gamma 는 노드지만 연결이 없다."""
-    for name in ("alpha", "beta", "gamma"):
+    for name in (ALPHA, BETA, GAMMA):
         write(tmp_path / "agents" / name / "manifest.yaml", agent(name))
     for graph, budget in BUDGETS.items():
-        doc = graph_doc(graph, ["beta", "alpha", "gamma"])
+        doc = graph_doc(graph, [BETA, ALPHA, GAMMA])
         connection: dict = {"caller": "n1", "callee": "n0"}
         if budget is not None:
             connection["response_budget"] = budget
@@ -103,8 +110,8 @@ def call(
     registry: AccessRegistry,
     graph: str,
     *,
-    caller: str = "alpha",
-    callee: str = "beta",
+    caller: str = ALPHA,
+    callee: str = BETA,
     caller_deployment: str = "dep-1",
     callee_deployment: str = "dep-1",
     callee_graph: str | None = None,
@@ -129,7 +136,7 @@ def files_under(root: Path) -> list[Path]:
 async def test_a_large_reference_response_is_substituted_and_kept_for_the_caller_only(
     api, registry, state_root
 ):
-    callee, ticket = call(registry, "refs")
+    callee, ticket = call(registry, REFS)
 
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
 
@@ -138,17 +145,17 @@ async def test_a_large_reference_response_is_substituted_and_kept_for_the_caller
     assert output["note"] == "ok"
     assert set(output["report"]) == DELIVERED_KEYS
     written = files_under(state_root)
-    caller_dir = state_root / DELIVERED_SCOPE / "dep-1" / "alpha" / DELIVERED_SCOPE
+    caller_dir = state_root / DELIVERED_SCOPE / "dep-1" / ALPHA / DELIVERED_SCOPE
     assert written and all(caller_dir in path.parents for path in written)
     assert written[0].read_text(encoding="utf-8") == BIG["report"]
 
 
-@pytest.mark.parametrize("graph", ["refs", "plain"])
+@pytest.mark.parametrize("graph", [REFS, PLAIN])
 async def test_a_response_within_budget_or_without_one_is_unchanged(
     api, registry, graph, state_root
 ):
     callee, ticket = call(registry, graph)
-    output = BIG if graph == "plain" else {"report": "short"}
+    output = BIG if graph == PLAIN else {"report": "short"}
 
     answered = await api.post(DELIVER_ROUTE, json=body(output, ticket), headers=bearer(callee))
 
@@ -158,7 +165,7 @@ async def test_a_response_within_budget_or_without_one_is_unchanged(
 
 
 async def test_truncate_cuts_without_writing(api, registry, state_root):
-    callee, ticket = call(registry, "cuts")
+    callee, ticket = call(registry, CUTS)
 
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
 
@@ -168,7 +175,7 @@ async def test_truncate_cuts_without_writing(api, registry, state_root):
 
 
 async def test_fail_is_a_budget_val_002(api, registry):
-    callee, ticket = call(registry, "fails")
+    callee, ticket = call(registry, FAILS)
 
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
 
@@ -178,12 +185,12 @@ async def test_fail_is_a_budget_val_002(api, registry):
     assert "word" not in answered.text
 
 
-@pytest.mark.parametrize(("who", "caller"), [("gamma", "alpha"), ("beta", "gamma")])
+@pytest.mark.parametrize(("who", "caller"), [(GAMMA, ALPHA), (BETA, GAMMA)])
 async def test_an_identity_outside_the_connection_is_refused_and_writes_nothing(
     api, registry, state_root, who, caller
 ):
     """연결의 피호출자가 아닌 신원 · 선언되지 않은 호출자 — 남의 디렉토리에 쓰지 못한다."""
-    credential, ticket = call(registry, "refs", caller=caller, callee=who)
+    credential, ticket = call(registry, REFS, caller=caller, callee=who)
 
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(credential))
 
@@ -194,7 +201,7 @@ async def test_an_identity_outside_the_connection_is_refused_and_writes_nothing(
 
 async def test_a_ticket_across_deployments_is_never_delivered(api, registry, state_root):
     """배포 간 직접 호출은 verify 에서 거절돼 확인 기록이 없다 — 전달도 ACC_001 이다 (#933)."""
-    callee, ticket = call(registry, "refs", callee_deployment="dep-2")
+    callee, ticket = call(registry, REFS, callee_deployment="dep-2")
 
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
 
@@ -228,7 +235,7 @@ async def test_reference_without_a_root_is_graph_001(tmp_path):
     app = create_app(
         InMemoryRunStore(), catalog=catalog, token=CONTROL, access=registry, enforcer_token=ENFORCER
     )
-    callee, ticket = call(registry, "refs")
+    callee, ticket = call(registry, REFS)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://cp"
     ) as client:
@@ -239,7 +246,7 @@ async def test_reference_without_a_root_is_graph_001(tmp_path):
 
 @pytest.mark.parametrize("field", ["ticket_hash", "run_id", "a2a_task_id"])
 async def test_identifiers_are_checked_and_not_echoed(api, registry, field):
-    callee, ticket = call(registry, "refs")
+    callee, ticket = call(registry, REFS)
     sent = body({"a": "b"}, ticket) | {field: " evil\n"}
 
     answered = await api.post(DELIVER_ROUTE, json=sent, headers=bearer(callee))
@@ -252,7 +259,7 @@ async def test_identifiers_are_checked_and_not_echoed(api, registry, field):
 async def test_the_body_cap_is_4_mib_and_matches_agentd(api, registry):
     from aaestro.agentd.server import MAX_BODY_BYTES
 
-    callee, ticket = call(registry, "plain")
+    callee, ticket = call(registry, PLAIN)
     # 1 MiB (control plane 기본 상한) 를 넘어도 이 라우트는 받는다
     fits = await api.post(
         DELIVER_ROUTE,
@@ -275,7 +282,7 @@ async def test_the_body_cap_is_4_mib_and_matches_agentd(api, registry):
 async def test_a_missing_or_malformed_ticket_hash_is_refused_before_anything_is_written(
     api, registry, state_root, sent
 ):
-    callee, _ = call(registry, "refs")
+    callee, _ = call(registry, REFS)
     payload = body(BIG)
     if sent == "absent":
         del payload["ticket_hash"]
@@ -296,8 +303,8 @@ async def test_a_callee_cannot_claim_a_call_it_never_verified(api, registry, sta
     호출자 · 배포는 본문이 아니라 이 피호출자 신원이 확인한 표의 기록이 정한다 — 다른 신원이 확인한
     표 (같은 이름의 beta 라도) 와 지어낸 해시는 기록이 없다.
     """
-    _, others_ticket = call(registry, "refs", caller_deployment="dep-Y", callee_deployment="dep-Y")
-    rogue = registry.issue_identity("beta", "dep-X", graph="plain")
+    _, others_ticket = call(registry, REFS, caller_deployment="dep-Y", callee_deployment="dep-Y")
+    rogue = registry.issue_identity(BETA, "dep-X", graph=PLAIN)
 
     for ticket in (others_ticket, FORGED):
         answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(rogue))
@@ -309,9 +316,9 @@ async def test_a_callee_cannot_claim_a_call_it_never_verified(api, registry, sta
 
 async def test_a_ticket_that_was_never_allowed_leaves_no_record(api, registry, state_root):
     """확인했지만 거부된 표 (연결 없음) 는 기록되지 않는다."""
-    caller = registry.issue_identity("gamma", "dep-1", graph="refs")
-    callee = registry.issue_identity("beta", "dep-1", graph="refs")
-    ticket, _ = registry.issue_ticket(caller, "beta")
+    caller = registry.issue_identity(GAMMA, "dep-1", graph=REFS)
+    callee = registry.issue_identity(BETA, "dep-1", graph=REFS)
+    ticket, _ = registry.issue_ticket(caller, BETA)
     assert not registry.verify_ticket(callee, ticket).allowed
 
     answered = await api.post(
@@ -326,14 +333,14 @@ async def test_the_record_outlives_the_ticket_by_the_task_deadline_and_then_expi
     api, registry, state_root, monkeypatch
 ):
     """표가 만료되고 엣지당 정리로 지워져도 진행 중 태스크는 전달한다 — 기록의 만료까지만."""
-    caller = registry.issue_identity("alpha", "dep-1", graph="refs")
-    callee = registry.issue_identity("beta", "dep-1", graph="refs")
+    caller = registry.issue_identity(ALPHA, "dep-1", graph=REFS)
+    callee = registry.issue_identity(BETA, "dep-1", graph=REFS)
     issued = registry.clock()
-    first, _ = registry.issue_ticket(caller, "beta")
+    first, _ = registry.issue_ticket(caller, BETA)
     assert registry.verify_ticket(callee, first).allowed
     ticket = credential_hash(first)
     for _ in range(TICKETS_PER_EDGE):
-        registry.issue_ticket(caller, "beta")  # 같은 엣지의 새 표가 옛 표를 밀어낸다
+        registry.issue_ticket(caller, BETA)  # 같은 엣지의 새 표가 옛 표를 밀어낸다
     assert registry.store.ticket(ticket) is None
     # 받은 태스크의 마감 상한은 피호출자 입구가 정한다 — 기록은 그 끝까지 살아 있어야 한다
     deadline = _config({"timeout_s": 10.0**12}).timeout_s
@@ -350,7 +357,7 @@ async def test_the_record_outlives_the_ticket_by_the_task_deadline_and_then_expi
 
 
 async def test_a_revoked_caller_identity_cannot_be_delivered_to(api, registry, state_root):
-    callee, ticket = call(registry, "refs", caller_deployment="dep-gone")
+    callee, ticket = call(registry, REFS, caller_deployment="dep-gone")
     registry.revoke_deployment("dep-gone")
 
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
@@ -361,7 +368,7 @@ async def test_a_revoked_caller_identity_cannot_be_delivered_to(api, registry, s
 
 @pytest.mark.parametrize(
     ("caller_graph", "callee_graph", "substituted"),
-    [("plain", "refs", False), ("refs", "plain", True)],
+    [(PLAIN, REFS, False), (REFS, PLAIN, True)],
 )
 async def test_the_callers_graph_picks_the_budget_and_the_directory(
     api, registry, state_root, caller_graph, callee_graph, substituted
@@ -381,7 +388,7 @@ async def test_the_callers_graph_picks_the_budget_and_the_directory(
         return
     assert set(output["report"]) == DELIVERED_KEYS
     written = files_under(state_root)
-    caller_dir = state_root / DELIVERED_SCOPE / "dep-1" / "alpha"
+    caller_dir = state_root / DELIVERED_SCOPE / "dep-1" / ALPHA
     assert written and all(caller_dir in path.parents for path in written)
 
 
@@ -390,11 +397,11 @@ async def test_the_callers_graph_picks_the_budget_and_the_directory(
 
 async def own_original(state_root: Path, deployment: str = "dep-1") -> str:
     """피호출자 beta 가 앞서 받은 원문 — 자기 배포 · 자기 디렉토리에 있다."""
-    own = delivered_store(state_root, deployment, "beta")
-    return await own.put("delivery/g/run/a2a.beta/prior", b"the forwarded original")
+    own = delivered_store(state_root, deployment, BETA)
+    return await own.put(f"delivery/g/run/a2a.{BETA}/prior", b"the forwarded original")
 
 
-@pytest.mark.parametrize("graph", ["refs", "cuts", "plain"])
+@pytest.mark.parametrize("graph", [REFS, CUTS, PLAIN])
 async def test_a_forwarded_reference_is_copied_to_the_callers_directory(
     api, registry, state_root, graph
 ):
@@ -415,14 +422,14 @@ async def test_a_forwarded_reference_is_copied_to_the_callers_directory(
         "tokens": 6,
     }
     assert moved["artifact_ref"] != ref
-    mine = delivered_store(state_root, "dep-1", "alpha")
+    mine = delivered_store(state_root, "dep-1", ALPHA)
     assert await mine.get(moved["artifact_ref"]) == b"the forwarded original"
 
 
 async def test_one_original_behind_several_fields_is_copied_once(
     api, registry, state_root, monkeypatch
 ):
-    callee, ticket = call(registry, "refs")
+    callee, ticket = call(registry, REFS)
     ref = await own_original(state_root)
     puts: list[str] = []
     real_put = DeliveredArtifactStore.put
@@ -447,7 +454,7 @@ async def test_one_original_behind_several_fields_is_copied_once(
 @pytest.mark.parametrize(
     "ref",
     [
-        "artifact://orchestrator--delivered/delivery/g/run/a2a.beta/missing",
+        f"artifact://orchestrator--delivered/delivery/g/run/a2a.{BETA}/missing",
         "artifact://orchestrator--delivered/" + "x" * 4000,
     ],
     ids=["missing", "oversized"],
@@ -456,7 +463,7 @@ async def test_a_reference_without_the_callees_original_is_budgeted_as_a_raw_val
     api, registry, state_root, ref
 ):
     """원문이 없는 참조는 모양만 같은 값이다 — 면제받지 못하고 원시 값으로 예산을 받는다."""
-    callee, ticket = call(registry, "refs")
+    callee, ticket = call(registry, REFS)
     value = {"summary": "s", "artifact_ref": ref, "tokens": 1}
 
     answered = await api.post(
@@ -470,20 +477,20 @@ async def test_a_reference_without_the_callees_original_is_budgeted_as_a_raw_val
     if len(ref) > 1000:
         # 큰 가짜 참조는 치환된다 — 원문 (그 값의 글) 은 호출자 디렉토리에 남는다
         assert set(report) == DELIVERED_KEYS and report["artifact_ref"] != ref
-        mine = delivered_store(state_root, "dep-1", "alpha")
+        mine = delivered_store(state_root, "dep-1", ALPHA)
         assert ref in (await mine.get(report["artifact_ref"])).decode()
     else:
         # 작은 값은 치환해도 줄지 않는다 — 그대로 간다 (복사하지 않는다)
         assert report == value
-        assert files_under(state_root / DELIVERED_SCOPE / "dep-1" / "alpha") == []
+        assert files_under(state_root / DELIVERED_SCOPE / "dep-1" / ALPHA) == []
 
 
 async def test_several_references_without_originals_all_lose_the_exemption(
     api, registry, state_root
 ):
     """원문 없는 참조가 여럿이어도 각각 원시 값이다 — 치환 객체 모양이라고 면제받지 않는다."""
-    callee, ticket = call(registry, "cuts")
-    prefix = "artifact://orchestrator--delivered/delivery/g/run/a2a.beta/"
+    callee, ticket = call(registry, CUTS)
+    prefix = f"artifact://orchestrator--delivered/delivery/g/run/a2a.{BETA}/"
     output = {
         f"r{n}": {
             "summary": "s" * 200,
@@ -501,7 +508,7 @@ async def test_several_references_without_originals_all_lose_the_exemption(
     assert all(value["tokens"] < 10**6 for value in cut.values())
 
 
-@pytest.mark.parametrize("graph", ["refs", "cuts", "plain"])
+@pytest.mark.parametrize("graph", [REFS, CUTS, PLAIN])
 async def test_a_caller_without_a_deployment_has_no_directory(api, registry, state_root, graph):
     """배포 없는 호출자 — reference 만 원문을 둘 곳이 없어 GRAPH_001, 나머지는 전달된다."""
     callee, ticket = call(registry, graph, caller_deployment="", callee_deployment="")
@@ -509,12 +516,12 @@ async def test_a_caller_without_a_deployment_has_no_directory(api, registry, sta
     answered = await api.post(DELIVER_ROUTE, json=body(BIG, ticket), headers=bearer(callee))
 
     assert files_under(state_root) == []
-    if graph == "refs":
+    if graph == REFS:
         assert answered.json()["error"]["code"] == "GRAPH_001"
         return
     assert answered.status_code == 200, answered.text
     report = answered.json()["output"]["report"]
-    if graph == "plain":
+    if graph == PLAIN:
         assert report == BIG["report"]
     else:
         assert set(report) == TRUNCATED_KEYS

@@ -33,6 +33,7 @@ from tests.e2e.conftest import (
     write_config,
 )
 from tests.e2e.test_stack import COMPOSE_FILE, DOCKER_BIN, docker, requires_docker
+from tests.fixtures.keys import RESEARCH_PIPELINE
 
 pytestmark = pytest.mark.e2e
 
@@ -140,7 +141,7 @@ def gateway(stack, tmp_path_factory) -> Iterator[dict[str, Any]]:
     try:
         until(plane_healthy, what="control plane health")
         until(lambda: container_healthy(MEMORY_SERVICE), what="memory service health")
-        status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+        status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
         assert status == 201, record
         # --no-deps: 의존 서비스 (fake-provider) 를 다시 만들면 위에서 넣은 봇 토큰이 사라져
         # getMe 가 401 이고 게이트웨이가 CFG_002 로 끝난다

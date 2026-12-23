@@ -31,6 +31,7 @@ from tests.e2e.conftest import (
     write_config,
 )
 from tests.e2e.test_stack import docker, fetch, requires_docker
+from tests.fixtures.keys import PLANNER, RESEARCHER, WRITER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -55,7 +56,7 @@ def test_deploy_reattach_and_teardown(plane):
         assert health["status"] in ("healthy", "degraded"), (agent["name"], health)
 
     # --- 배선: compose 가 손으로 적던 A2A env 를 runtime 이 그래프에서 만든다
-    researcher = agent_container("researcher", deployment=record["deployment_id"])
+    researcher = agent_container(RESEARCHER, deployment=record["deployment_id"])
     env = dict(
         line.split("=", 1)
         for line in docker(
@@ -66,10 +67,10 @@ def test_deploy_reattach_and_teardown(plane):
         ).splitlines()
         if "=" in line
     )
-    assert env["AAESTRO_A2A_EDGES"] == "researcher>planner"
-    planner_port = next(a["a2a_port"] for a in record["agents"] if a["name"] == "planner")
-    planner = agent_container("planner", deployment=record["deployment_id"])
-    assert env["AAESTRO_A2A_PEERS"] == f"planner={planner}:{planner_port}"
+    assert env["AAESTRO_A2A_EDGES"] == f"{RESEARCHER}>{PLANNER}"
+    planner_port = next(a["a2a_port"] for a in record["agents"] if a["name"] == PLANNER)
+    planner = agent_container(PLANNER, deployment=record["deployment_id"])
+    assert env["AAESTRO_A2A_PEERS"] == f"{PLANNER}={planner}:{planner_port}"
     assert env["ANTHROPIC_BASE_URL"] == "http://fake-provider:8000"
     assert "SEARCH_API_KEY" in env and "ANTHROPIC_API_KEY" in env
     mounts = docker(
@@ -94,7 +95,7 @@ def test_deploy_reattach_and_teardown(plane):
             "nodes": [
                 {
                     "id": "planner",
-                    "agent": "agents/planner@0.4.0",
+                    "agent": f"agents/{PLANNER}@0.4.0",
                     # 템플릿의 필수 변수는 노드가 공급한다 — 없으면 검증이 거절한다 (#260)
                     "input_map": {"query": "state.query"},
                 }
@@ -134,9 +135,9 @@ def test_deploy_reattach_and_teardown(plane):
     assert status == 404, refused
 
     # --- 수정 보호: 배포 중인 에이전트는 덮어쓰지 못한다 (#242 in_use ↔ #243)
-    manifest = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text())
+    manifest = yaml.safe_load((REPO_ROOT / "agents" / PLANNER / "manifest.yaml").read_text())
     manifest["metadata"]["version"] = "99.0.0"
-    status, body = api("PUT", "/v1/agents/planner", manifest)
+    status, body = api("PUT", f"/v1/agents/{PLANNER}", manifest)
     # #242 의 authoring 은 사용 중 선언을 검증 실패(VAL_002)로 거절한다
     assert status == 400 and "deployed" in body["error"]["message"], body
 
@@ -157,13 +158,13 @@ def test_deploy_reattach_and_teardown(plane):
 
     # --- 감시/재시작: 죽은 컨테이너를 launcher 가 다시 세우고 기록이 그것을 따라간다
     #     (02 Lifecycle 6 — #213/#215 가 launcher 에 넣은 경로가 이 배포에서 실제로 돈다)
-    old_writer = next(a for a in again["agents"] if a["name"] == "writer")
-    writer_container = agent_container("writer", deployment=record["deployment_id"])
+    old_writer = next(a for a in again["agents"] if a["name"] == WRITER)
+    writer_container = agent_container(WRITER, deployment=record["deployment_id"])
     docker("kill", writer_container)
 
     def replaced() -> dict | None:
         status, current = api("GET", f"/v1/deployments/{record['deployment_id']}")
-        writer = next(a for a in current["agents"] if a["name"] == "writer")
+        writer = next(a for a in current["agents"] if a["name"] == WRITER)
         if writer["container_id"] == old_writer["container_id"]:
             return None
         try:
@@ -203,7 +204,7 @@ def test_a_graph_made_in_the_ui_can_be_deployed_run_and_destroyed(plane):
             "nodes": [
                 {
                     "id": "planner",
-                    "agent": "agents/planner@0.4.0",
+                    "agent": f"agents/{PLANNER}@0.4.0",
                     # 편집기의 노드 행이 만드는 매핑 — 없으면 템플릿의 필수 변수가 빈다
                     "input_map": {"query": "state.query"},
                     "output_map": {"plan": "output.plan"},
@@ -234,10 +235,8 @@ def test_a_graph_made_in_the_ui_can_be_deployed_run_and_destroyed(plane):
         deployment_id = deployment["deployment_id"]
         assert deployment["status"] == "ready", deployment
         assert [a["state"] for a in deployment["agents"]] == ["ready"], deployment
-        assert [a["name"] for a in deployment["agents"]] == ["planner"]
-        assert sorted(deployed_containers()) == [
-            agent_container("planner", deployment=deployment_id)
-        ]
+        assert [a["name"] for a in deployment["agents"]] == [PLANNER]
+        assert sorted(deployed_containers()) == [agent_container(PLANNER, deployment=deployment_id)]
 
         # --- 그 배포에 run 을 낸다
         status, submitted = api(
@@ -282,7 +281,7 @@ def test_token_mode_deployment_injects_the_shared_key_and_opt_in(token_plane):
     status, record = api("POST", "/v1/deployments", {"graph": GRAPH})
     assert status == 201, record
 
-    researcher = agent_container("researcher", deployment=record["deployment_id"])
+    researcher = agent_container(RESEARCHER, deployment=record["deployment_id"])
     env = dict(
         line.split("=", 1)
         for line in docker(
@@ -293,6 +292,6 @@ def test_token_mode_deployment_injects_the_shared_key_and_opt_in(token_plane):
         ).splitlines()
         if "=" in line
     )
-    assert env["AAESTRO_A2A_EDGES"] == "researcher>planner"
+    assert env["AAESTRO_A2A_EDGES"] == f"{RESEARCHER}>{PLANNER}"
     assert env["AAESTRO_A2A_SECRET"]
     assert env["AAESTRO_ALLOW_A2A_TOKEN_MODE"] == "1"

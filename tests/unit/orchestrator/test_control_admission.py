@@ -23,7 +23,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from tests.fixtures.access import STEWARD, access_workspace
+from tests.fixtures.access import STEWARD, WORKER, access_workspace
 from tests.fixtures.routes import unguarded_paths
 
 CONTROL = "control-token"
@@ -316,24 +316,24 @@ async def test_a_worker_grant_is_refused_and_counted_whatever_the_body(counted, 
 
     피하면 AccessGrantRefusalsSpike 가 울리지 않는다.
     """
-    worker = counted.issue_identity("worker", "dep-1")
+    worker = counted.issue_identity(WORKER, "dep-1")
 
     with structlog.testing.capture_logs() as logs:
         response = await grant_with(counted, worker, body)
 
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "ACC_003"
-    assert refusals(counted, resource="unknown", decided_by="worker") == 1
+    assert refusals(counted, resource="unknown", decided_by=WORKER) == 1
     warnings = [e for e in logs if e["event"] == "access grant refused before body"]
     assert len(warnings) == 1
     assert warnings[0]["log_level"] == "warning"
     assert warnings[0]["resource"] == "unknown"
     assert warnings[0]["target"] == "unknown"
-    assert (warnings[0]["agent"], warnings[0]["decided_by"]) == ("worker", "worker")
+    assert (warnings[0]["agent"], warnings[0]["decided_by"]) == (WORKER, WORKER)
     assert warnings[0]["error_code"] == "ACC_003"
     if body:
         assert body.decode("utf-8", "replace") not in repr(warnings)
-    assert counted.rules("worker") == []
+    assert counted.rules(WORKER) == []
 
 
 async def test_a_permission_agent_with_a_broken_body_passes_admission_then_fails_validation(
@@ -355,7 +355,7 @@ OPERATOR_PROBES = [
     pytest.param("GET", "/v1/agents", id="operator-route"),
     pytest.param("GET", "/v1/nope-xyz", id="no-route"),
     pytest.param("DELETE", "/v1/runs", id="wrong-method"),
-    pytest.param("GET", "/v1/access/agents/worker", id="operator-access-route"),
+    pytest.param("GET", f"/v1/access/agents/{WORKER}", id="operator-access-route"),
 ]
 
 
@@ -368,7 +368,7 @@ async def test_enforcer_and_agent_credentials_cannot_enumerate_operator_routes(
     api, registry, method, path
 ):
     """에이전트 컨테이너는 신뢰하지 않는다 (01) — 자기 청중 밖은 자격이 없을 때와 완전히 같다."""
-    agent = registry.issue_identity("worker", "dep-1")
+    agent = registry.issue_identity(WORKER, "dep-1")
     nothing = await api.request(method, path)
 
     for credential in (ENFORCER, agent):
@@ -381,7 +381,7 @@ async def test_enforcer_and_agent_credentials_cannot_enumerate_operator_routes(
 
 
 async def test_an_agent_cannot_reach_enforcer_routes_before_routing(api, registry):
-    agent = registry.issue_identity("worker", "dep-1")
+    agent = registry.issue_identity(WORKER, "dep-1")
     nothing = await api.post("/v1/access/decisions", content=b"{not", headers=JSON)
 
     response = await api.post(
@@ -398,7 +398,7 @@ async def test_each_audience_still_reaches_its_own_routes(api, registry):
 
     라우트 표에서 만든 집합이므로 라우트를 더해도 같이 늘어난다.
     """
-    agent = registry.issue_identity("worker", "dep-1")
+    agent = registry.issue_identity(WORKER, "dep-1")
 
     def bearer_of(token: str) -> dict[str, str]:
         return {"authorization": f"Bearer {token}"}
@@ -509,7 +509,7 @@ async def test_an_authenticated_wrong_method_on_health_is_still_405(api):
 @pytest.mark.parametrize("path", ["/v1/graphs", "/v1/agents"])
 async def test_create_routes_take_the_operator_token_only(api, registry, path):
     """만들기 라우트 (#1133) 는 다른 저장 라우트와 같이 운영자 청중이다."""
-    agent = registry.issue_identity("worker", "dep-1")
+    agent = registry.issue_identity(WORKER, "dep-1")
     nothing = await api.post(path, content=b"{}", headers=JSON)
 
     for credential in (ENFORCER, agent):

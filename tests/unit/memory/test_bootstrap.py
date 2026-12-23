@@ -19,6 +19,9 @@ from aaestro.config import load_config
 from aaestro.memory.bootstrap import build_deployment
 from aaestro.memory.entry import MemoryDraft
 from aaestro.modules.memoryset import MemoryKind
+from tests.fixtures.keys import ECHO, KEY_1, KEY_2, RESEARCHER
+
+WITH_SPACE, PLAIN = KEY_1, KEY_2
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # 기본 경로가 파일이라 (#329) 테스트끼리 저장소를 공유하지 않게 in-memory 로 명시한다
@@ -45,7 +48,7 @@ def test_tokens_are_opaque_and_distinct(deployment):
 
     assert len(set(issued)) == len(issued)
     for token in issued:
-        assert "researcher" not in token
+        assert RESEARCHER not in token
         assert "longterm" not in token
 
 
@@ -57,7 +60,7 @@ def test_the_app_refuses_an_unauthenticated_request(deployment):
 
 def test_an_agent_sees_exactly_its_declared_spaces(deployment):
     """선언되지 않은 space 가 보이면 그것은 이미 경계 밖이다."""
-    token = deployment.tokens["researcher"]
+    token = deployment.tokens[RESEARCHER]
 
     with TestClient(deployment.app) as client:
         spaces = client.get("/v1/spaces", headers={"Authorization": f"Bearer {token}"}).json()
@@ -71,7 +74,7 @@ def test_an_agent_sees_exactly_its_declared_spaces(deployment):
 
 def test_a_non_member_does_not_see_the_group_space(deployment):
     """그룹 소속이 곧 접근 경계다 (09 Scope Rules 3)."""
-    token = deployment.tokens["echo"]
+    token = deployment.tokens[ECHO]
 
     with TestClient(deployment.app) as client:
         spaces = client.get("/v1/spaces", headers={"Authorization": f"Bearer {token}"}).json()
@@ -81,7 +84,7 @@ def test_a_non_member_does_not_see_the_group_space(deployment):
 
 def test_a_global_space_rejects_a_write_from_a_non_writer(deployment):
     """`writers` 미지정이면 전 에이전트 read-only — 전사 지식은 아무나 쓰면 오염된다."""
-    token = deployment.tokens["researcher"]
+    token = deployment.tokens[RESEARCHER]
     payload = {
         "space": "org",
         "entry": {"kind": "fact", "content": "오염 시도"},
@@ -139,7 +142,7 @@ def _memory_on_disk(tmp_path: Path):
 
 
 def _as_researcher(deployment) -> dict[str, str]:
-    return {"Authorization": f"Bearer {deployment.tokens['researcher']}"}
+    return {"Authorization": f"Bearer {deployment.tokens[RESEARCHER]}"}
 
 
 async def test_a_restarted_service_finds_what_was_stored_before(tmp_path, token_root):
@@ -196,7 +199,7 @@ spec:
     spaces:
       - {ref: "memorysets/run-scratch@0.1.0", as: scratch}
   nodes:
-    - {id: a, agent: "agents/echo@0.1.0"}
+    - {id: a, agent: "agents/{echo}@0.1.0"}
   edges:
     - {from: START, to: a}
     - {from: a, to: END}
@@ -204,7 +207,7 @@ spec:
 
 
 def _graph_text(name: str, *, with_space: bool) -> str:
-    text = GRAPH_WITH_SPACE % name
+    text = GRAPH_WITH_SPACE.replace("{echo}", ECHO) % name
     if with_space:
         return text
     return text.replace(
@@ -220,23 +223,21 @@ def test_token_mode_refuses_a_graph_that_declares_run_scope_spaces(token_root):
     """토큰은 run 없이 발급돼 run space 가 조용히 빠진다 — 뜬 뒤에 알면 늦다."""
     from aaestro.core.errors import AaestroError, ErrorCode
 
-    (token_root / "graphs" / "with-space.yaml").write_text(
-        _graph_text("with-space", with_space=True), encoding="utf-8"
+    (token_root / "graphs" / f"{WITH_SPACE}.yaml").write_text(
+        _graph_text(WITH_SPACE, with_space=True), encoding="utf-8"
     )
 
     with pytest.raises(AaestroError) as excinfo:
         build_deployment(_config(), root=token_root)
 
     assert excinfo.value.code == ErrorCode.CFG_001
-    assert excinfo.value.details["run_scope_spaces"] == [
-        {"graph": "with-space", "alias": "scratch"}
-    ]
+    assert excinfo.value.details["run_scope_spaces"] == [{"graph": WITH_SPACE, "alias": "scratch"}]
 
 
 def test_token_mode_accepts_a_graph_without_spaces(token_root):
     """space 없는 그래프까지 거절하면 과잉이다."""
-    (token_root / "graphs" / "plain.yaml").write_text(
-        _graph_text("plain", with_space=False), encoding="utf-8"
+    (token_root / "graphs" / f"{PLAIN}.yaml").write_text(
+        _graph_text(PLAIN, with_space=False), encoding="utf-8"
     )
 
     deployment = build_deployment(_config(), root=token_root)
@@ -279,8 +280,8 @@ def test_token_mode_reads_graphs_from_the_configured_root(token_root):
 
     configured = token_root / "custom-graphs"
     configured.mkdir()
-    (configured / "with-space.yaml").write_text(
-        _graph_text("with-space", with_space=True), encoding="utf-8"
+    (configured / f"{WITH_SPACE}.yaml").write_text(
+        _graph_text(WITH_SPACE, with_space=True), encoding="utf-8"
     )
     (configured / "broken.yaml").write_text("kind: Graph\n", encoding="utf-8")
     config = _config()
@@ -298,7 +299,5 @@ def test_token_mode_reads_graphs_from_the_configured_root(token_root):
         build_deployment(config, root=token_root)
 
     assert excinfo.value.code == ErrorCode.CFG_001
-    assert excinfo.value.details["run_scope_spaces"] == [
-        {"graph": "with-space", "alias": "scratch"}
-    ]
+    assert excinfo.value.details["run_scope_spaces"] == [{"graph": WITH_SPACE, "alias": "scratch"}]
     assert excinfo.value.details["unreadable_graphs"] == ["custom-graphs/broken.yaml"]

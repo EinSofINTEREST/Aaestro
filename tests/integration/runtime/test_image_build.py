@@ -24,12 +24,14 @@ from aaestro.catalog import Catalog
 from aaestro.materials import InMemoryMaterialStore, Materials
 from aaestro.runtime.docker.client import SdkDockerClient
 from aaestro.runtime.images import BuildStatus, ImageBuilder, InMemoryBuildStore
+from tests.fixtures.keys import KEY_1, PLANNER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DOCKER_BIN = shutil.which("docker")
 READY_TIMEOUT_S = 90.0
 
 pytestmark = pytest.mark.integration
+CUSTOM = KEY_1
 
 
 def docker(*args: str, check: bool = True) -> str:
@@ -94,12 +96,12 @@ def wait_for_health(port: int) -> dict:
 def workspace(tmp_path: Path) -> Path:
     """실제 저장소의 선언을 빌려 쓴다 — 손으로 만든 최소 문서는 스키마와 어긋난다."""
     shutil.copytree(REPO_ROOT / "modules", tmp_path / "modules")
-    (tmp_path / "agents" / "custom").mkdir(parents=True)
-    manifest = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text())
-    manifest["metadata"]["name"] = "custom"
+    (tmp_path / "agents" / CUSTOM).mkdir(parents=True)
+    manifest = yaml.safe_load((REPO_ROOT / "agents" / PLANNER / "manifest.yaml").read_text())
+    manifest["metadata"]["name"] = CUSTOM
     manifest["metadata"]["version"] = "0.1.0"
     manifest["metadata"].pop("group", None)
-    (tmp_path / "agents" / "custom" / "manifest.yaml").write_text(
+    (tmp_path / "agents" / CUSTOM / "manifest.yaml").write_text(
         yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), encoding="utf-8"
     )
     for name in ("graphs", "groups"):
@@ -112,7 +114,7 @@ def builder(workspace: Path, base_image: str) -> ImageBuilder:
     materials = InMemoryMaterialStore()
     materials.put(
         Materials(
-            agent="custom",
+            agent=CUSTOM,
             version="0.1.0",
             files={"src/agent.py": 'MARK = "baked-from-the-store"\n'},
         )
@@ -128,7 +130,7 @@ def builder(workspace: Path, base_image: str) -> ImageBuilder:
 
 async def test_a_stored_agent_bakes_into_a_running_image(builder, workspace):
     """스토어의 재료만으로 이미지가 구워지고, 그 이미지가 실제로 뜬다."""
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
     try:
         assert record.status == BuildStatus.BUILT, record.error
         assert docker("images", "-q", record.image), "이미지가 만들어지지 않았다"
@@ -161,7 +163,7 @@ async def test_a_stored_agent_bakes_into_a_running_image(builder, workspace):
             record.image,
             "/app/manifest.yaml",
         )
-        assert yaml.safe_load(manifest_in_image)["metadata"]["name"] == "custom"
+        assert yaml.safe_load(manifest_in_image)["metadata"]["name"] == CUSTOM
     finally:
         docker("rmi", "-f", record.image, check=False)
 
@@ -172,7 +174,7 @@ async def test_the_baked_image_starts_agentd_and_answers_health(builder):
     재료가 제자리에 들어갔는지만 보면 agentd 가 뜨지 않는 조합도 초록이다. 스켈레톤이
     엔트리포인트나 `PYTHONPATH` 를 망가뜨리면 여기서만 드러난다.
     """
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
     assert record.status == BuildStatus.BUILT, record.error
     try:
         with serve(record.image) as port:
@@ -188,7 +190,7 @@ async def test_a_broken_dockerfile_fails_with_its_log(builder, workspace):
     """실패 원인은 로그에만 있다 — 없으면 운영자가 손으로 다시 굽는다."""
     builder.materials.put(
         Materials(
-            agent="custom",
+            agent=CUSTOM,
             version="0.1.0",
             files={
                 "Dockerfile": ("FROM aaestro/agent-base:0.1.0\nCOPY does-not-exist.txt /app/x\n"),
@@ -197,7 +199,7 @@ async def test_a_broken_dockerfile_fails_with_its_log(builder, workspace):
         )
     )
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
 
     assert record.status == BuildStatus.FAILED
     assert record.error
@@ -214,12 +216,12 @@ async def test_skillset_requirements_are_installed_into_the_baked_image(builder,
     skillset.mkdir(parents=True)
     (skillset / "skillset.yaml").write_text("kind: Skillset\n", encoding="utf-8")
     (skillset / "requirements.txt").write_text("iniconfig==2.0.0\n", encoding="utf-8")
-    path = workspace / "agents" / "custom" / "manifest.yaml"
+    path = workspace / "agents" / CUSTOM / "manifest.yaml"
     manifest = yaml.safe_load(path.read_text(encoding="utf-8"))
     manifest["spec"]["skillsets"] = [{"ref": "skillsets/needs-ini@0.1.0"}]
     path.write_text(yaml.safe_dump(manifest, sort_keys=False, allow_unicode=True), "utf-8")
 
-    record = await builder.build("custom")
+    record = await builder.build(CUSTOM)
     try:
         assert record.status == BuildStatus.BUILT, record.error
         version = docker(

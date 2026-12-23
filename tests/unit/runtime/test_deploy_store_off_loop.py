@@ -31,6 +31,7 @@ from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.secret_source import EnvSecretSource
 from tests.fixtures.waiting import spin, until
 from tests.unit.runtime.test_deployments import (  # noqa: F401 — pytest fixture
+    TWO,
     NoSleep,
     Tick,
     TrackingDocker,
@@ -117,7 +118,7 @@ def test_the_guard_trips_on_the_loop_thread(guarded):
 
 
 async def test_deploy_records_creation_and_ready_off_the_loop(manager, guarded):
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
 
     assert record.status == DeploymentStatus.READY
     assert guarded.on_loop == []
@@ -131,7 +132,7 @@ async def test_a_failed_deploy_records_failed_off_the_loop(manager, guarded, mon
     monkeypatch.setattr(AgentLauncher, "start", refused)
 
     with pytest.raises(AaestroError):
-        await manager.deploy("two")
+        await manager.deploy(TWO)
 
     (record,) = await manager.fetch_all()
     assert record.status == DeploymentStatus.FAILED
@@ -139,7 +140,7 @@ async def test_a_failed_deploy_records_failed_off_the_loop(manager, guarded, mon
 
 
 async def test_teardown_records_stopped_off_the_loop(manager, guarded):
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
 
     stopped = await manager.teardown(record.deployment_id)
     again = await manager.teardown(record.deployment_id)  # 종결된 배포의 이름 표 정리
@@ -149,7 +150,7 @@ async def test_teardown_records_stopped_off_the_loop(manager, guarded):
 
 
 async def test_fetch_and_fetch_all_read_off_the_loop(manager, guarded):
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
 
     assert (await manager.fetch(record.deployment_id)).deployment_id == record.deployment_id
     assert [r.deployment_id for r in await manager.fetch_all()] == [record.deployment_id]
@@ -163,8 +164,8 @@ async def test_fetch_and_fetch_all_read_off_the_loop(manager, guarded):
 async def test_reattach_reads_and_writes_off_the_loop(workspace, docker, healthy, guarded):  # noqa: F811
     """재시작 뒤 재부착 — 목록 읽기 · READY 갱신 · LOST 쓰기 모두 루프 밖이다."""
     first = manager_on(workspace, docker, guarded)
-    kept = await first.deploy("two")
-    lost = await first.deploy("two")
+    kept = await first.deploy(TWO)
+    lost = await first.deploy(TWO)
     docker.remove(lost.agents[0].container_id)  # 누가 밖에서 지웠다 — 그 배포는 LOST 로 적힌다
 
     second = manager_on(workspace, docker, guarded)
@@ -204,7 +205,7 @@ async def test_a_deploy_canceled_while_its_record_is_created_leaves_no_starting(
     닫지 않으면 기동하지 않은 배포가 STARTING 으로 남아 선언을 붙잡는다 (`in_use`)."""
     store = HeldCreateStore()
     manager = manager_on(workspace, docker, store)
-    deploying = asyncio.create_task(manager.deploy("two"))
+    deploying = asyncio.create_task(manager.deploy(TWO))
     await until(store.entered.is_set)
 
     deploying.cancel()
@@ -216,7 +217,7 @@ async def test_a_deploy_canceled_while_its_record_is_created_leaves_no_starting(
 
     (record,) = store.list()
     assert record.status == DeploymentStatus.FAILED
-    assert not manager.in_use("graph", "two")
+    assert not manager.in_use("graph", TWO)
     assert docker.created == []
 
 
@@ -229,7 +230,7 @@ async def test_a_refresh_does_not_overwrite_a_record_written_while_it_waited(
     """조회가 읽고 쓰는 사이에 해체가 STOPPED 를 적으면 그것이 이긴다 — 옛 READY 로 덮지 않는다."""
     store = InMemoryDeploymentStore()
     manager = manager_on(workspace, docker, store)
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
     real = manager._refreshed  # noqa: SLF001
 
     def racing(seen: DeploymentRecord) -> DeploymentRecord | None:
@@ -274,7 +275,7 @@ async def test_a_start_canceled_during_its_ready_write_waits_for_the_write(
     먼저 끊기면 해체가 STARTING 을 읽고 STOPPED 를 적은 뒤 늦은 READY 가 덮는다."""
     store = HeldReadyStore()
     manager = manager_on(workspace, docker, store)
-    deploying = asyncio.create_task(manager.deploy("two"))
+    deploying = asyncio.create_task(manager.deploy(TWO))
     await until(store.entered.is_set)
     (starting,) = store.list()
 
@@ -315,7 +316,7 @@ async def test_a_teardown_while_the_record_is_being_created_ends_stopped(
     막지 않으면 해체가 STARTING 을 STOPPED 로 적은 뒤 deploy 가 기동해 READY 로 덮는다."""
     store = CreatedThenHeldStore()
     manager = manager_on(workspace, docker, store)
-    deploying = asyncio.create_task(manager.deploy("two"))
+    deploying = asyncio.create_task(manager.deploy(TWO))
     await until(store.entered.is_set)
     (starting,) = store.list()
 
@@ -356,7 +357,7 @@ async def test_a_second_teardown_arriving_while_the_first_reads_joins_it(
     """두 해체가 함께 기록을 읽는 사이 먼저 선 해체가 있으면 늦은 쪽은 합류한다 — 정지는 한 번."""
     store = GatedReadStore()
     manager = manager_on(workspace, docker, store)
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
     stops: list[str] = []
     real_stop = manager._stop  # noqa: SLF001
 
@@ -406,7 +407,7 @@ async def test_a_teardown_reading_while_another_finished_does_not_stop_again(
     """늦은 해체가 READY 를 읽고 기다리는 사이 앞선 해체가 끝나면 다시 정지하지 않는다."""
     store = HoldNextReadStore()
     manager = manager_on(workspace, docker, store)
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
     stops: list[str] = []
     real_stop = manager.launcher.stop
 
@@ -452,7 +453,7 @@ async def test_a_teardown_seeing_a_finished_creation_also_cancels_the_start(
 
     monkeypatch.setattr(manager, "_create", create_then_teardown)
 
-    deploying = asyncio.create_task(manager.deploy("two"))
+    deploying = asyncio.create_task(manager.deploy(TWO))
     await until(lambda: bool(tearing))
     stopped = await tearing[0]
     outcome = (await asyncio.gather(deploying, return_exceptions=True))[0]
@@ -485,13 +486,13 @@ async def test_a_deploy_canceled_after_creation_before_it_resumes_leaves_no_star
 
     monkeypatch.setattr(manager, "_create", create_then_cancel)
 
-    deploying.append(asyncio.create_task(manager.deploy("two")))
+    deploying.append(asyncio.create_task(manager.deploy(TWO)))
     with pytest.raises(asyncio.CancelledError):
         await deploying[0]
 
     (record,) = store.list()
     assert record.status == DeploymentStatus.FAILED
-    assert not manager.in_use("graph", "two")
+    assert not manager.in_use("graph", TWO)
     assert docker.created == []
 
 
@@ -529,7 +530,7 @@ async def test_a_deploy_does_not_wait_on_executor_threads_held_by_declaration_sa
     monkeypatch.setattr(Author, "declarations_locked", locked_then_released)
     monkeypatch.setattr(Author, "validate", validate_while_a_save_waits)
 
-    deploying = asyncio.create_task(manager.deploy("two"))
+    deploying = asyncio.create_task(manager.deploy(TWO))
     try:
         done, _ = await asyncio.wait({deploying}, timeout=5)
     finally:
@@ -553,7 +554,7 @@ async def test_a_deploy_canceled_during_its_ready_write_rolls_back(
     다르다."""
     store = HeldReadyStore()
     manager = manager_on(workspace, docker, store)
-    deploying = asyncio.create_task(manager.deploy("two"))
+    deploying = asyncio.create_task(manager.deploy(TWO))
     await until(store.entered.is_set)
 
     deploying.cancel()
@@ -566,7 +567,7 @@ async def test_a_deploy_canceled_during_its_ready_write_rolls_back(
     assert record.status == DeploymentStatus.FAILED
     assert manager.launcher.launched == {}
     assert running(docker) == []
-    assert not manager.in_use("graph", "two")
+    assert not manager.in_use("graph", TWO)
 
 
 async def test_a_colliding_deploy_does_not_untrack_the_start_it_collided_with(
@@ -583,12 +584,12 @@ async def test_a_colliding_deploy_does_not_untrack_the_start_it_collided_with(
     )
     store = HeldReadyStore()
     manager = manager_on(workspace, docker, store)
-    first = asyncio.create_task(manager.deploy("two"))
+    first = asyncio.create_task(manager.deploy(TWO))
     await until(store.entered.is_set)
     (starting,) = store.list()
 
     with pytest.raises(AaestroError) as collided:
-        await manager.deploy("two")
+        await manager.deploy(TWO)
     assert (collided.value.code, collided.value.retryable) == (ErrorCode.STOR_003, True)
     assert store.get(starting.deployment_id) == starting
 
@@ -649,8 +650,8 @@ async def test_the_name_table_is_read_and_written_off_the_loop(workspace, docker
     with_sidecar(workspace)
     store = LoopTracedNames()
     first = manager_on(workspace, docker, store)
-    kept = await first.deploy("two")
-    gone = await first.deploy("two")
+    kept = await first.deploy(TWO)
+    gone = await first.deploy(TWO)
     await first.teardown(gone.deployment_id)
 
     second = manager_on(workspace, docker, store)
@@ -690,7 +691,7 @@ async def test_deploy_reads_declarations_secrets_and_builds_off_the_loop(
     threads_of(monkeypatch, DeploymentManager, "_env_for", seen)
     threads_of(monkeypatch, FakeImages, "needs_build", seen)
 
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
 
     assert record.status == DeploymentStatus.READY
     assert {name for name, _ in seen} == {"graph", "agent", "_env_for", "needs_build"}

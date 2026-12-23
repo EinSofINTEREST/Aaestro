@@ -31,6 +31,8 @@ from aaestro.runtime.images import BuildRecord
 from aaestro.runtime.spec import DEFAULT_BASE_IMAGE
 from tests.fixtures.waiting import until
 from tests.unit.runtime.test_deployments import (  # noqa: F401 — pytest fixture
+    ALPHA,
+    TWO,
     built,
     docker,
     healthy,
@@ -44,7 +46,7 @@ DOCKERFILE = "FROM aaestro/agent-base:0.1.0\n"
 
 
 def bumped(root: Path, version: str) -> GraphTopology:
-    topology = Catalog.under(root).graph("two")
+    topology = Catalog.under(root).graph(TWO)
     return topology.model_copy(
         update={"metadata": topology.metadata.model_copy(update={"version": version})}
     )
@@ -76,12 +78,12 @@ async def test_a_deploy_during_a_save_validates_the_saved_declaration(
     monkeypatch.setattr(Author, "declarations_locked", observed_try)
     saving = threading.Thread(
         target=Author(catalog=Catalog.under(workspace)).save_graph,
-        args=("two", bumped(workspace, "1.1.0")),
+        args=(TWO, bumped(workspace, "1.1.0")),
     )
     saving.start()
     try:
         assert in_write.wait(HANG_GUARD_S)
-        deploying = asyncio.create_task(manager.deploy("two"))
+        deploying = asyncio.create_task(manager.deploy(TWO))
         # 잠금이 없으면 배포가 먼저 끝난다 — 어느 쪽이든 판정은 아래 단언이 한다
         await until(lambda: deploying.done() or len(refused) >= 2)
     finally:
@@ -90,7 +92,7 @@ async def test_a_deploy_during_a_save_validates_the_saved_declaration(
 
     record = await deploying
     try:
-        assert Catalog.under(workspace).graph("two").metadata.version == "1.1.0"
+        assert Catalog.under(workspace).graph(TWO).metadata.version == "1.1.0"
         assert record.version == "1.1.0"  # 검증한 선언 == 디스크의 선언
     finally:
         await manager.launcher.stop_all()
@@ -120,16 +122,16 @@ async def test_a_save_after_the_deploy_read_the_declaration_is_refused(manager, 
     store = ProbingStore(manager.author)
     manager.store = store
 
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
     try:
         # 다른 스레드의 저장은 기록이 생기기 전에 끼어들 수 없다
         assert store.free_at_create == [False]
         with pytest.raises(AaestroError) as excinfo:
             Author(catalog=Catalog.under(workspace), in_use=manager.in_use).save_graph(
-                "two", bumped(workspace, "1.1.0")
+                TWO, bumped(workspace, "1.1.0")
             )
         assert excinfo.value.code == ErrorCode.VAL_002
-        assert Catalog.under(workspace).graph("two").metadata.version == record.version
+        assert Catalog.under(workspace).graph(TWO).metadata.version == record.version
     finally:
         await manager.launcher.stop_all()
 
@@ -151,7 +153,7 @@ class CuttingImages:
         self.progressed = threading.Event()  # 잠금에 닿았거나 · 연산이 끝났다
 
     def needs_build(self, agent: str, version: str) -> bool:
-        if agent == "alpha" and self.thread is None:
+        if agent == ALPHA and self.thread is None:
 
             def run() -> None:
                 try:
@@ -169,7 +171,7 @@ class CuttingImages:
         return bool(found and found.files)
 
     def record_of(self, agent: str, version: str) -> BuildRecord | None:
-        return built(agent) if agent == "alpha" else None
+        return built(agent) if agent == ALPHA else None
 
 
 async def deploy_with_cut_in(manager, materials, cut_in, monkeypatch):  # noqa: F811
@@ -183,7 +185,7 @@ async def deploy_with_cut_in(manager, materials, cut_in, monkeypatch):  # noqa: 
 
     monkeypatch.setattr(fcntl, "flock", observed_flock)
     manager.images = images
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
     assert images.thread is not None
     images.thread.join(HANG_GUARD_S)
     assert not images.thread.is_alive(), "끼어든 재료 요청이 끝나지 않았다"
@@ -198,16 +200,18 @@ async def test_a_materials_delete_cannot_cut_between_the_image_check_and_the_rec
 ):
     """(a) 검사가 본 재료를 삭제가 지우면 커스텀 에이전트가 base 이미지로 뜬다 — 삭제는 거절된다."""
     materials = InMemoryMaterialStore()
-    materials.put(Materials(agent="alpha", version="0.1.0", files={"Dockerfile": DOCKERFILE}))
+    materials.put(Materials(agent=ALPHA, version="0.1.0", files={"Dockerfile": DOCKERFILE}))
     author = Author(catalog=Catalog.under(workspace), materials=materials, in_use=manager.in_use)
 
     _, outcome = await deploy_with_cut_in(
-        manager, materials, lambda: author.delete_materials("alpha"), monkeypatch
+        manager, materials, lambda: author.delete_materials(ALPHA), monkeypatch
     )
     try:
-        assert image_of(docker, "alpha") == "aaestro/agent-alpha:0.1.0", "검사와 다른 이미지로 떴다"
+        assert image_of(docker, ALPHA) == f"aaestro/agent-{ALPHA}:0.1.0", (
+            "검사와 다른 이미지로 떴다"
+        )
         assert outcome == [ErrorCode.VAL_002]
-        kept = materials.get("alpha", "0.1.0")
+        kept = materials.get(ALPHA, "0.1.0")
         assert kept is not None and kept.files, "거절된 삭제가 재료를 지웠다"
     finally:
         await manager.launcher.stop_all()
@@ -226,15 +230,13 @@ async def test_a_first_materials_save_cannot_cut_between_the_image_check_and_the
     _, outcome = await deploy_with_cut_in(
         manager,
         materials,
-        lambda: author.save_materials("alpha", {"Dockerfile": DOCKERFILE}),
+        lambda: author.save_materials(ALPHA, {"Dockerfile": DOCKERFILE}),
         monkeypatch,
     )
     try:
-        assert image_of(docker, "alpha") == DEFAULT_BASE_IMAGE, (
-            "굽지 않은 태그로 떴다 (RT_012 우회)"
-        )
+        assert image_of(docker, ALPHA) == DEFAULT_BASE_IMAGE, "굽지 않은 태그로 떴다 (RT_012 우회)"
         assert outcome == [ErrorCode.VAL_002]
-        assert materials.get("alpha", "0.1.0") is None
+        assert materials.get(ALPHA, "0.1.0") is None
     finally:
         await manager.launcher.stop_all()
 
@@ -267,16 +269,16 @@ async def test_a_long_wait_for_the_declaration_lock_warns_once(manager):  # noqa
     manager.sleep = stepping_sleep
     manager.clock = lambda: now
     with capture_logs() as logs:
-        record = await asyncio.wait_for(manager.deploy("two"), HANG_GUARD_S)
+        record = await asyncio.wait_for(manager.deploy(TWO), HANG_GUARD_S)
     try:
         # 0초 · 4.9초에는 없고, 5.2초에 한 번, 60초에도 더 없다
         assert warned_at_each_poll == [0, 0, 1, 1]
         warned = [e for e in logs if e["event"] == event]
         assert len(warned) == 1
         assert warned[0]["log_level"] == "warning"
-        assert warned[0]["graph"] == "two"
+        assert warned[0]["graph"] == TWO
         assert warned[0]["waited_ms"] == round((DECLARATION_LOCK_WARN_S + 0.2) * 1000)
-        assert record.graph == "two"
+        assert record.graph == TWO
     finally:
         await manager.launcher.stop_all()
 
@@ -299,7 +301,7 @@ async def test_a_deploy_canceled_during_validation_keeps_the_declaration_lock_un
         return real_validate(self, *args, **kwargs)
 
     monkeypatch.setattr(Author, "validate", held_validate)
-    deploying = asyncio.create_task(manager.deploy("two"))
+    deploying = asyncio.create_task(manager.deploy(TWO))
     try:
         await until(entered.is_set)
         deploying.cancel()

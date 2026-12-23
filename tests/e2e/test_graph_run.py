@@ -30,11 +30,19 @@ from tests.e2e.test_stack import (
     requires_docker,
     wait_healthy,
 )
+from tests.fixtures.keys import (
+    DRAFT_REVIEW,
+    FEED_MONITOR,
+    PLANNER,
+    RESEARCH_PIPELINE,
+    RESEARCHER,
+    WRITER,
+)
 
 pytestmark = pytest.mark.e2e
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
-AGENT_PORTS = {"planner": 18082, "researcher": 18083, "writer": 18084}
+AGENT_PORTS = {PLANNER: 18082, RESEARCHER: 18083, WRITER: 18084}
 
 
 def topology(name: str) -> GraphTopology:
@@ -81,7 +89,7 @@ def submitter(runtime: ControlNodeRuntime) -> RunSubmitter:
 async def test_mission_run_reaches_the_end(node_runtime):
     """레퍼런스 mission 그래프가 실제 컨테이너를 거쳐 END 에 도달한다."""
     result = await submitter(node_runtime).submit(
-        topology("research-pipeline"), {"query": "왜 하늘은 파란가"}, run_id="e2e-mission"
+        topology(RESEARCH_PIPELINE), {"query": "왜 하늘은 파란가"}, run_id="e2e-mission"
     )
 
     assert result.ok, result.error.message if result.error else "run failed"
@@ -92,7 +100,7 @@ async def test_mission_run_reaches_the_end(node_runtime):
 async def test_mission_run_visits_every_node(node_runtime):
     """conditional edge 가 리서치 경로를 택해 세 노드를 모두 거친다."""
     await submitter(node_runtime).submit(
-        topology("research-pipeline"), {"query": "q", "needs_research": True}
+        topology(RESEARCH_PIPELINE), {"query": "q", "needs_research": True}
     )
 
     assert node_runtime.invoked == ["planner", "researcher", "writer"]
@@ -125,7 +133,7 @@ async def test_nodes_receive_the_run_id_over_the_wire(graph_stack):
 
     try:
         await submitter(Observing()).submit(  # type: ignore[arg-type]
-            topology("research-pipeline"), {"query": "q"}, run_id=run_id
+            topology(RESEARCH_PIPELINE), {"query": "q"}, run_id=run_id
         )
     finally:
         for client in clients.values():
@@ -139,7 +147,7 @@ async def test_nodes_receive_the_run_id_over_the_wire(graph_stack):
 async def test_mission_state_only_merges_declared_keys(node_runtime):
     """노드가 state 를 통째로 덮어쓰지 못한다 — output_map 선언 키만 병합된다."""
     result = await submitter(node_runtime).submit(
-        topology("research-pipeline"), {"query": "원본 질의"}
+        topology(RESEARCH_PIPELINE), {"query": "원본 질의"}
     )
 
     assert result.state["query"] == "원본 질의"
@@ -156,7 +164,7 @@ async def test_failed_node_frees_the_run_slot(graph_stack):
             )
 
     submit = submitter(Unreachable())  # type: ignore[arg-type]
-    result = await submit.submit(topology("research-pipeline"), {"query": "q"})
+    result = await submit.submit(topology(RESEARCH_PIPELINE), {"query": "q"})
 
     assert not result.ok
     assert submit.manager.active(result.mode) == 0
@@ -166,7 +174,7 @@ async def test_failed_node_frees_the_run_slot(graph_stack):
 async def test_service_graph_is_rejected_for_completion(node_runtime):
     """상주 그래프는 완주 개념이 없다 — 제출 경로에서 막힌다."""
     with pytest.raises(AaestroError) as exc_info:
-        await submitter(node_runtime).submit(topology("feed-monitor"), {})
+        await submitter(node_runtime).submit(topology(FEED_MONITOR), {})
 
     assert exc_info.value.code == "GRAPH_001"
 
@@ -191,10 +199,10 @@ async def test_resume_continues_from_the_failed_node(node_runtime):
 
     runtime = FailResearcherOnce()
     submit = submitter(runtime)  # type: ignore[arg-type]
-    failed = await submit.submit(topology("research-pipeline"), {"query": "q"}, run_id="e2e-resume")
+    failed = await submit.submit(topology(RESEARCH_PIPELINE), {"query": "q"}, run_id="e2e-resume")
     assert not failed.ok
 
-    result = await submit.resume(topology("research-pipeline"), "e2e-resume")
+    result = await submit.resume(topology(RESEARCH_PIPELINE), "e2e-resume")
 
     assert result.ok, result.error
     assert result.run_id == "e2e-resume"
@@ -217,7 +225,7 @@ async def test_the_refinement_graph_completes_over_the_live_stack(node_runtime):
     없었다 — 이 그래프가 그 규칙의 사례다.
     """
     result = await submitter(node_runtime).submit(
-        topology("draft-review"), {"query": "왜 하늘은 파란가"}, run_id="e2e-draft"
+        topology(DRAFT_REVIEW), {"query": "왜 하늘은 파란가"}, run_id="e2e-draft"
     )
 
     assert result.ok, result.error.message if result.error else "run failed"

@@ -21,6 +21,7 @@ from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.skill import SkillContext, SkillSpec
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, text
+from tests.fixtures.keys import PLANNER, RESEARCHER
 from tests.unit.agentd.test_run_memory import indexed
 from tests.unit.agentd.test_tools import LoadedSkill, Skillset
 from tests.unit.memory.test_run_header import REPO_ROOT, fact, watched
@@ -45,10 +46,10 @@ def executor_with(memory, model: FakeModel, stored: list) -> Executor:
         return entry.entry_id
 
     return Executor(
-        agent="planner",
+        agent=PLANNER,
         model=model,
         tools=AgentToolRegistry(
-            agent="planner", skillsets=[Skillset(LoadedSkill(REMEMBER, remember))], memory=memory
+            agent=PLANNER, skillsets=[Skillset(LoadedSkill(REMEMBER, remember))], memory=memory
         ),
         render=async_render(lambda task: f"prompt:{task.template_name}"),
     )
@@ -59,7 +60,7 @@ async def test_a_skill_appends_to_its_runs_space_and_local_space_with_the_tasks_
         run = stack.start()
         await stack.settled()
         # agentd 의 클라이언트는 run 을 쥐지 않는다 — 태스크가 싣는다
-        shared = stack.agent("planner", run_id=None).access
+        shared = stack.agent(PLANNER, run_id=None).access
         model = FakeModel(
             [remember_call("scratch", "c0"), remember_call("longterm", "c1"), text("done")]
         )
@@ -68,17 +69,20 @@ async def test_a_skill_appends_to_its_runs_space_and_local_space_with_the_tasks_
         result = await executor_with(shared, model, stored).execute(make_task(run_id=run))
 
         assert result.status.value == "completed"
-        assert [entry.space for entry in stored] == [f"run:{run}:scratch", "local:planner:longterm"]
+        assert [entry.space for entry in stored] == [
+            f"run:{run}:scratch",
+            f"local:{PLANNER}:longterm",
+        ]
         assert all(entry.source.run_id == run for entry in stored), stored
-        assert all(entry.source.agent == "planner" for entry in stored)
+        assert all(entry.source.agent == PLANNER for entry in stored)
 
 
 async def test_a_custom_executor_appends_through_its_agent_context_with_the_tasks_run():
     async with watched() as stack:
         run = stack.start()
         await stack.settled()
-        shared = stack.agent("planner", run_id=None).access
-        base = Catalog.under(REPO_ROOT).agent("planner")
+        shared = stack.agent(PLANNER, run_id=None).access
+        base = Catalog.under(REPO_ROOT).agent(PLANNER)
         manifest = base.model_copy(
             update={
                 "spec": base.spec.model_copy(
@@ -92,13 +96,16 @@ async def test_a_custom_executor_appends_through_its_agent_context_with_the_task
             make_task(run_id=run, input={"spaces": ["scratch", "longterm"]})
         )
 
-        assert executor.ctx.agent == "planner"
-        assert [entry.space for entry in stored] == [f"run:{run}:scratch", "local:planner:longterm"]
+        assert executor.ctx.agent == PLANNER
+        assert [entry.space for entry in stored] == [
+            f"run:{run}:scratch",
+            f"local:{PLANNER}:longterm",
+        ]
         assert all(entry.source.run_id == run for entry in stored), stored
 
 
 def custom_manifest(entrypoint: str):
-    base = Catalog.under(REPO_ROOT).agent("planner")
+    base = Catalog.under(REPO_ROOT).agent(PLANNER)
     return base.model_copy(
         update={
             "spec": base.spec.model_copy(
@@ -175,7 +182,7 @@ async def test_skills_see_no_memory_without_memory_access():
         seen.append(ctx.memory)
         return "ok"
 
-    registry = AgentToolRegistry(agent="planner", skillsets=[Skillset(LoadedSkill(REMEMBER, peek))])
+    registry = AgentToolRegistry(agent=PLANNER, skillsets=[Skillset(LoadedSkill(REMEMBER, peek))])
     await registry.call(
         "remember",
         {"space": "x"},
@@ -187,7 +194,7 @@ async def test_skills_see_no_memory_without_memory_access():
 
 async def test_memory_append_is_not_a_model_tool():
     """모델 도구 ``memory_append`` 는 열지 않는다 (사용자 결정 2026-11-26)."""
-    registry = AgentToolRegistry(agent="planner", memory=object())
+    registry = AgentToolRegistry(agent=PLANNER, memory=object())
 
     with pytest.raises(AaestroError) as exc_info:
         await registry.call(
@@ -213,14 +220,14 @@ async def test_concurrent_tasks_sharing_one_registry_each_append_with_their_own_
         return "ok"
 
     registry = AgentToolRegistry(
-        agent="planner", skillsets=[Skillset(LoadedSkill(REMEMBER, remember))], memory=access
+        agent=PLANNER, skillsets=[Skillset(LoadedSkill(REMEMBER, remember))], memory=access
     )
     await asyncio.gather(
         *(
             registry.call(
                 "remember",
                 {"space": "scratch"},
-                SkillContext(agent="planner", task_id=t, run_id=r, memory_run_id=r),
+                SkillContext(agent=PLANNER, task_id=t, run_id=r, memory_run_id=r),
             )
             for t, r in (("task-a", "run-a"), ("task-b", "run-b"))
         )
@@ -236,7 +243,7 @@ async def test_a_skills_search_sees_its_tasks_run_space():
     async with watched() as stack:
         run = stack.start()
         await stack.settled()
-        await stack.agent("planner", run_id=run).append("scratch", **fact("run 안의 관찰 하나"))
+        await stack.agent(PLANNER, run_id=run).append("scratch", **fact("run 안의 관찰 하나"))
         indexed(stack)
         found: list = []
 
@@ -245,12 +252,12 @@ async def test_a_skills_search_sees_its_tasks_run_space():
             found.extend(hits)
             return json.dumps([hit.space for hit in hits])
 
-        shared = stack.agent("planner", run_id=None).access
+        shared = stack.agent(PLANNER, run_id=None).access
         executor = Executor(
-            agent="planner",
+            agent=PLANNER,
             model=FakeModel([remember_call("scratch", "c0"), text("done")]),
             tools=AgentToolRegistry(
-                agent="planner",
+                agent=PLANNER,
                 skillsets=[Skillset(LoadedSkill(REMEMBER, recall))],
                 memory=shared,
             ),
@@ -281,26 +288,26 @@ async def test_an_a2a_tasks_skill_writes_without_the_run_the_peer_chose():
                 outcomes[space] = err
             return "ok"
 
-        shared = stack.agent("planner", run_id=None).access
+        shared = stack.agent(PLANNER, run_id=None).access
         model = FakeModel(
             [remember_call("longterm", "c0"), remember_call("scratch", "c1"), text("done")]
         )
         executor = Executor(
-            agent="planner",
+            agent=PLANNER,
             model=model,
             tools=AgentToolRegistry(
-                agent="planner",
+                agent=PLANNER,
                 skillsets=[Skillset(LoadedSkill(REMEMBER, remember))],
                 memory=shared,
             ),
             render=async_render(lambda task: f"prompt:{task.template_name}"),
         )
 
-        result = await executor.execute(make_task(run_id=run, caller="researcher"))
+        result = await executor.execute(make_task(run_id=run, caller=RESEARCHER))
 
         assert result.status.value == "completed"
         local = outcomes["longterm"]
-        assert local.space == "local:planner:longterm"
+        assert local.space == f"local:{PLANNER}:longterm"
         assert local.source.run_id is None
         refused = outcomes["scratch"]
         assert isinstance(refused, AaestroError), refused
@@ -311,8 +318,8 @@ async def test_an_a2a_tasks_skill_writes_without_the_run_the_peer_chose():
     ("caller", "caller_in_run", "carried"),
     [
         (None, False, "run-1"),  # 그래프 · direct 태스크
-        ("researcher", True, "run-1"),  # 레지스트리가 호출자의 run 참여를 확인한 위임 (#765)
-        ("researcher", False, None),  # 확인되지 않은 위임 — peer 가 고른 run 이다
+        (RESEARCHER, True, "run-1"),  # 레지스트리가 호출자의 run 참여를 확인한 위임 (#765)
+        (RESEARCHER, False, None),  # 확인되지 않은 위임 — peer 가 고른 run 이다
     ],
 )
 async def test_a_skill_and_memory_search_carry_the_run_only_when_it_is_trusted(
@@ -334,10 +341,10 @@ async def test_a_skill_and_memory_search_carry_the_run_only_when_it_is_trusted(
         ]
     )
     executor = Executor(
-        agent="planner",
+        agent=PLANNER,
         model=model,
         tools=AgentToolRegistry(
-            agent="planner", skillsets=[Skillset(LoadedSkill(REMEMBER, remember))], memory=access
+            agent=PLANNER, skillsets=[Skillset(LoadedSkill(REMEMBER, remember))], memory=access
         ),
         render=async_render(lambda task: f"prompt:{task.template_name}"),
     )
@@ -375,18 +382,18 @@ async def test_a_custom_executor_writes_an_a2a_task_without_the_peers_run():
     async with watched() as stack:
         run = stack.start()
         await stack.settled()
-        shared = stack.agent("planner", run_id=None).access
+        shared = stack.agent(PLANNER, run_id=None).access
         executor = await agentd_main.build_executor(custom_manifest("MemoryWriter"), memory=shared)
 
         [local] = await executor.execute(
-            make_task(run_id=run, caller="researcher", input={"spaces": ["longterm"]})
+            make_task(run_id=run, caller=RESEARCHER, input={"spaces": ["longterm"]})
         )
         with pytest.raises(AaestroError) as exc_info:
             await executor.execute(
-                make_task(run_id=run, caller="researcher", input={"spaces": ["scratch"]})
+                make_task(run_id=run, caller=RESEARCHER, input={"spaces": ["scratch"]})
             )
 
-        assert local.space == "local:planner:longterm"
+        assert local.space == f"local:{PLANNER}:longterm"
         assert local.source.run_id is None
         assert exc_info.value.code == ErrorCode.MEM_001
 
@@ -399,7 +406,7 @@ async def test_an_a2a_tasks_skill_search_does_not_see_the_peers_run_space():
     async with watched() as stack:
         run = stack.start()
         await stack.settled()
-        writer = stack.agent("planner", run_id=run)
+        writer = stack.agent(PLANNER, run_id=run)
         await writer.append("scratch", **fact("run 안의 관찰 하나"))
         await writer.append("longterm", **fact("local 의 관찰 하나"))
         indexed(stack)
@@ -414,9 +421,9 @@ async def test_an_a2a_tasks_skill_search_does_not_see_the_peers_run_space():
             seen[ctx.task_id] = ({(hit.space, hit.entry.content) for hit in hits}, scoped)
             return "ok"
 
-        shared = stack.agent("planner", run_id=None).access
+        shared = stack.agent(PLANNER, run_id=None).access
         executor = Executor(
-            agent="planner",
+            agent=PLANNER,
             model=FakeModel(
                 [
                     remember_call("scratch", "c0"),
@@ -426,7 +433,7 @@ async def test_an_a2a_tasks_skill_search_does_not_see_the_peers_run_space():
                 ]
             ),
             tools=AgentToolRegistry(
-                agent="planner",
+                agent=PLANNER,
                 skillsets=[Skillset(LoadedSkill(REMEMBER, recall))],
                 memory=shared,
             ),
@@ -434,10 +441,10 @@ async def test_an_a2a_tasks_skill_search_does_not_see_the_peers_run_space():
         )
 
         await executor.execute(make_task(task_id="graph-task", run_id=run))
-        await executor.execute(make_task(task_id="peer-task", run_id=run, caller="researcher"))
+        await executor.execute(make_task(task_id="peer-task", run_id=run, caller=RESEARCHER))
 
         run_hit = (f"run:{run}:scratch", "run 안의 관찰 하나")
-        local_hit = ("local:planner:longterm", "local 의 관찰 하나")
+        local_hit = (f"local:{PLANNER}:longterm", "local 의 관찰 하나")
         graph_hits, graph_scoped = seen["graph-task"]
         peer_hits, peer_scoped = seen["peer-task"]
         assert {run_hit, local_hit} <= graph_hits, graph_hits

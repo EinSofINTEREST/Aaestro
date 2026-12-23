@@ -2,8 +2,8 @@
 #
 # 이 디렉토리는 **시드**다. 프레임워크는 여기를 읽지 않는다 — 스토어에 올려야 굽힌다:
 #
-#   aaestro agent-push claude-code examples/materials/claude-code
-#   aaestro agent-build claude-code --wait
+#   aaestro agent-push 01mahhb0e23cht4wvny9h03mfe examples/materials/01mahhb0e23cht4wvny9h03mfe
+#   aaestro agent-build 01mahhb0e23cht4wvny9h03mfe --wait
 #
 # 컨텍스트 루트는 빌더가 조립하는 임시 디렉토리다 (#263 레이아웃):
 #   Dockerfile, manifest.yaml(카탈로그의 선언), modules/(모듈 루트), src/(이 재료)

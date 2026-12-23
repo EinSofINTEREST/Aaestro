@@ -352,8 +352,8 @@ frontmatter 키, `skills/` 아래의 낱개 파일). 스킬팩은
 **선언 키 (#1133).** 에이전트 · 그래프 선언의 키는 서버가 발급하는 ULID (소문자 Crockford base32 26자) 이고
 `metadata.name` 자리에 놓인다. 모든 자원은 그 키로만 선언을 가리킨다 (그래프의 `agents/<키>@<버전>`, 채널 binding,
 API 경로, CLI 인자). `metadata.display_name` 은 겹쳐도 되는 표시 이름이다. 새 선언은 `POST /v1/agents` ·
-`POST /v1/graphs` 로 만들고 `PUT` 은 갱신만 한다. 이름으로 저장된 기존 선언은 그대로 로드 · 저장 · 배포된다
-(ULID 모양이 아닌 키의 거절은 후속 #1137). 아래 예시는 읽기 쉽게 짧은 이름을 쓴다.
+`POST /v1/graphs` 로 만들고 `PUT` 은 갱신만 한다. ULID 가 아닌 키의 선언은 목록에서 빠지고 (`Problem`, `VAL_002`) 단건 조회 · 저장 · 삭제는
+`VAL_002` 로 거절된다 (#1137, 옛 사이트 이주: [선언 키 runbook](runbooks/declaration-keys.md)). 아래 예시는 읽기 쉽게 짧은 이름을 쓴다.
 
 이름이 곧 파일 경로가 되므로, 에이전트·그래프·그룹 이름을 받는 모든 라우트가 먼저 이름을
 검사한다: 소문자·숫자·단일 하이픈만 허용한다. `..`, 슬래시, 대문자 같은 것은 `400`
@@ -889,13 +889,13 @@ artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는
 
   ```bash
   # $SECRETS 는 runtime.secrets.dir (사이트 디렉토리의 agents/ — 사이트 runbook 참고)
-  install -d -m 700 "$SECRETS/agents/claude-code"
-  ( umask 077; $EDITOR "$SECRETS/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN" )   # 토큰을 붙여 넣는다
+  install -d -m 700 "$SECRETS/agents/01mahhb0e23cht4wvny9h03mfe"
+  ( umask 077; $EDITOR "$SECRETS/agents/01mahhb0e23cht4wvny9h03mfe/CLAUDE_CODE_OAUTH_TOKEN" )   # 토큰을 붙여 넣는다
   # 소유자: control plane 프로세스의 uid (사이트 스택은 1000) — 자기가 그 uid 면 건너뛴다
-  sudo chown -R 1000:1000 "$SECRETS/agents/claude-code"
+  sudo chown -R 1000:1000 "$SECRETS/agents/01mahhb0e23cht4wvny9h03mfe"
   ```
 
-  파일은 `agents/claude-code/` 아래에만 둔다 — `global/` · `groups/` 아래에 두면 그 키를 allowlist 에
+  파일은 `agents/01mahhb0e23cht4wvny9h03mfe/` 아래에만 둔다 — `global/` · `groups/` 아래에 두면 그 키를 allowlist 에
   넣은 모든 에이전트가 받게 된다.
   파일은 다른 비밀값 파일처럼 모드 `0600` 이고 소유자는 control plane 프로세스의 uid (또는 root) 다 — 사이트 스택은 1000. 토큰은 컨테이너에
   `CLAUDE_CODE_OAUTH_TOKEN` 으로 들어가고, runtime 은 그 에이전트의 env 에서 `ANTHROPIC_API_KEY` ·
@@ -1427,7 +1427,7 @@ run 이 아니라 **에이전트** 로 실행 중인 태스크를 지목하는 �
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"text": "2024 수치를 쓴다.", "by": "alice", "task": "<ref>"}' \
-  "http://127.0.0.1:8700/v1/agents/researcher/steer?deployment=<id>"
+  "http://127.0.0.1:8700/v1/agents/01mahhb0eaer0t736vv14ktctf/steer?deployment=<id>"
 ```
 
 본문 `{"text", "by"?, "task"?}` — `text` · `by` 는 run steer 와 같은 상한이고, `task` 는 에이전트가
@@ -1538,7 +1538,7 @@ control plane 자신의 본문 상한 1 MiB 보다 클 수 있다. 선언한 `Co
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"input": {"query": "What changed in 2024?"}, "config": {"max_turns": 5}}' \
-  http://127.0.0.1:8700/v1/agents/researcher/invoke
+  http://127.0.0.1:8700/v1/agents/01mahhb0eaer0t736vv14ktctf/invoke
 ```
 
 | 필드 | |
@@ -1613,7 +1613,7 @@ orchestrator:
   access_store: ./var/access.db          # 신원·부여·회수 — 재시작을 넘어 남는다
   access_enforcer_token: ${ENFORCER}     # control_token 과 달라야 한다
   access_agent_url: http://control-plane:8700   # 에이전트 컨테이너에서 닿는 control plane 주소
-  access_stewards: [permission-agent]    # 부여할 수 있는 에이전트는 이들뿐
+  access_stewards: [01mahhb0e6ky6d72f9t5p2frj1]    # 부여할 수 있는 에이전트는 이들뿐
 ```
 
 `access_store` 를 켜고 `access_enforcer_token` 없이 loopback 이 아닌 주소에 바인드하면 기동을
@@ -1753,8 +1753,8 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
 ### 권한 에이전트
 
 작업 에이전트는 부여 경로를 부르지 않는다. A2A 로 **권한 에이전트**에게 요청하고, 권한 에이전트가
-자기 신원으로 그 경로를 부른다. 참조 구현은 `agents/permission-agent`
-(`aaestro.access.steward:PermissionAgent`) 이고 `graphs/permissions.yaml` 로 배포한다. 규칙만으로
+자기 신원으로 그 경로를 부른다. 참조 구현은 `agents/01mahhb0e6ky6d72f9t5p2frj1`
+(`aaestro.access.steward:PermissionAgent`) 이고 `graphs/01mahhb0en79wdega0wggbks4p.yaml` 로 배포한다. 규칙만으로
 결정하며 매니페스트에 선언된 모델을 부르지 않는다 — 요청 문구로 무엇을 넘기도록 설득할 수 없다.
 어느 쪽이든 상한은 레지스트리가 강제한다.
 

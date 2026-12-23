@@ -24,6 +24,7 @@ from aaestro.runtime.launcher import AgentLauncher
 from aaestro.runtime.lifecycle import AgentState
 from tests.fixtures.builders import TEST_DEPLOYMENT
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.fixtures.keys import ECHO
 from tests.fixtures.waiting import spin, until
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -31,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parents[3]
 
 def manifest() -> AgentManifest:
     return AgentManifest.model_validate(
-        yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+        yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     )
 
 
@@ -254,7 +255,7 @@ async def test_a_restart_keeps_the_a2a_port_and_its_reservation():
     from aaestro.runtime.spec import A2A_PORT_ENV
 
     agents = launcher(StepSleep(0), ports=A2APortAllocator(port_range=(9100, 9105)))
-    document = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+    document = yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     document["spec"]["a2a"] = {"enabled": True}
     launched = await agents.start(
         AgentManifest.model_validate(document), deployment=TEST_DEPLOYMENT
@@ -298,7 +299,7 @@ async def test_the_health_gauge_is_filled():
     agents = launcher(StepSleep(0), metrics=metrics)
     await start_with(agents, [healthy()])
     gauge = metrics.gauge("aaestro_agent_health").labels(
-        agent="echo", replica="0", deployment=TEST_DEPLOYMENT
+        agent=ECHO, replica="0", deployment=TEST_DEPLOYMENT
     )
 
     await until(lambda: gauge._value.get() == 1.0)
@@ -319,19 +320,19 @@ async def test_health_series_is_per_replica_and_removed_on_stop():
     def value(replica: str) -> float | None:
         # labels() 는 없는 시계열을 만들어 버리므로 registry 를 직접 읽는다
         return reg.get_sample_value(
-            name, {"agent": "echo", "replica": replica, "deployment": TEST_DEPLOYMENT}
+            name, {"agent": ECHO, "replica": replica, "deployment": TEST_DEPLOYMENT}
         )
 
     await until(lambda: value("0") == 1.0 and value("1") == 0.0)
 
-    await agents.stop("echo", replica=1, deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, replica=1, deployment=TEST_DEPLOYMENT)
 
     text = generate_latest(metrics.registry).decode()
     assert (
-        f'aaestro_agent_health{{agent="echo",deployment="{TEST_DEPLOYMENT}",replica="0"}}' in text
+        f'aaestro_agent_health{{agent="{ECHO}",deployment="{TEST_DEPLOYMENT}",replica="0"}}' in text
     )
     assert (
-        f'aaestro_agent_health{{agent="echo",deployment="{TEST_DEPLOYMENT}",replica="1"}}'
+        f'aaestro_agent_health{{agent="{ECHO}",deployment="{TEST_DEPLOYMENT}",replica="1"}}'
         not in text
     )
     await agents.stop_all()
@@ -350,12 +351,12 @@ async def test_health_series_of_another_deployment_survives_a_stop():
 
     def value(dep: str) -> float | None:
         return metrics.registry.get_sample_value(
-            "aaestro_agent_health", {"agent": "echo", "replica": "0", "deployment": dep}
+            "aaestro_agent_health", {"agent": ECHO, "replica": "0", "deployment": dep}
         )
 
     await until(lambda: value("dep-aaaaaaaaaaaa") == 1.0 and value("dep-bbbbbbbbbbbb") == 1.0)
 
-    await agents.stop("echo", deployment="dep-aaaaaaaaaaaa")
+    await agents.stop(ECHO, deployment="dep-aaaaaaaaaaaa")
 
     assert value("dep-aaaaaaaaaaaa") is None
     assert value("dep-bbbbbbbbbbbb") == 1.0
@@ -370,7 +371,7 @@ async def test_stopping_moves_the_lifecycle_to_stopped():
     launched, _ = await start_with(agents, [healthy()])
     await until(lambda: launched.lifecycle.state is AgentState.READY)
 
-    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, deployment=TEST_DEPLOYMENT)
 
     assert launched.lifecycle.state is AgentState.STOPPED
 
@@ -382,7 +383,7 @@ async def test_stopping_cancels_the_health_loop():
     await until(lambda: probe.calls > 0)
     seen = probe.calls
 
-    await agents.stop("echo", deployment=TEST_DEPLOYMENT)
+    await agents.stop(ECHO, deployment=TEST_DEPLOYMENT)
     await spin(50)
 
     assert probe.calls == seen

@@ -60,7 +60,7 @@
 에이전트 간 A2A 호출은 **그래프 config 의 `connections` 에 선언된 쌍만** 허용된다.
 
 ```yaml
-# graphs/research-pipeline.yaml (발췌)
+# graphs/01mahhb0eqs7775ke3eyh7cr37.yaml (발췌)
 spec:
   connections:
     - caller: researcher

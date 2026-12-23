@@ -8,7 +8,7 @@
 ARG BASE_TAG=0.1.0
 FROM aaestro/agent-base:${BASE_TAG}
 
-ARG AGENT=planner
+ARG AGENT=01mahhb0e8wr7ksc8j61hcqqw0
 
 COPY --chown=1000:1000 agents/${AGENT}/manifest.yaml /app/manifest.yaml
 # promptset 은 registry 로 해석된다 — 루트를 /app 으로 두고 modules 를 담는다

@@ -20,6 +20,7 @@ from aaestro.orchestrator.builder import build_graph
 from aaestro.orchestrator.state import resolve_graph_state, state_fields
 from aaestro.orchestrator.submit import RunSubmitter
 from tests.fixtures.fake_runtime import FakeRuntime
+from tests.fixtures.keys import RESEARCH_PIPELINE
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 
@@ -33,7 +34,7 @@ def declarative() -> GraphTopology:
 
 
 def original() -> GraphTopology:
-    return load(REPO_ROOT / "graphs" / "research-pipeline.yaml")
+    return load(REPO_ROOT / "graphs" / f"{RESEARCH_PIPELINE}.yaml")
 
 
 def test_the_declarative_rewrite_passes_validation_without_imports():

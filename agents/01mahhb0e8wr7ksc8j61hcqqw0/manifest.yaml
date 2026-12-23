@@ -1,41 +1,37 @@
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: researcher
+  name: 01mahhb0e8wr7ksc8j61hcqqw0
+  display_name: planner
   version: 0.4.0
   group: research
-  description: 계획을 근거 수집으로 옮기는 에이전트
+  description: 질의를 실행 가능한 리서치 계획으로 나누는 에이전트
 
 spec:
   model:
     provider: anthropic
     name: claude-sonnet-5
-    max_tokens: 8192
+    max_tokens: 4096
     effort: high
 
   promptset:
-    ref: promptsets/researcher@0.2.0
-
-
-  skillsets:
-    - ref: skillsets/web-search@0.2.0
-    - ref: skillsets/run-notes@0.1.0
+    ref: promptsets/planner@0.3.0
 
   memory:
     spaces:
       - ref: memorysets/agent-longterm@0.1.0
         as: longterm
 
+
   a2a:
-    enabled: true
+    enabled: true      # researcher 가 계획을 되물을 수 있어야 한다
     capabilities:
       streaming: true
 
   runtime:
     image: aaestro/agent-base:0.1.0
     resources:
-      cpu: "1.0"
-      memory: 1Gi
+      cpu: "0.5"
+      memory: 512Mi
     env_allowlist:
       - ANTHROPIC_API_KEY
-      - SEARCH_API_KEY   # web-search 스킬셋이 requires.env 로 요구한다

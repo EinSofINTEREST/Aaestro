@@ -35,6 +35,7 @@ from tests.e2e.test_stack import (
     requires_docker,
     wait_healthy,
 )
+from tests.fixtures.keys import FEED_MONITOR, PLANNER, RESEARCHER, WRITER
 
 pytestmark = pytest.mark.e2e
 
@@ -42,14 +43,14 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # **에이전트 이름**이 키다 — 노드 id(watcher/classifier/notifier)로 키를 만들면 런타임이
 # `agent_name(node.agent)` 로 클라이언트를 못 찾아 모든 노드가 GRAPH_002 로 실패한다. 회차만 세는
 # 검증은 그래도 통과해서 이 파일이 오래 그렇게 돌았다 (#310 에서 state 를 보자 드러남)
-AGENT_PORTS = {"researcher": 18083, "planner": 18082, "writer": 18084}
+AGENT_PORTS = {RESEARCHER: 18083, PLANNER: 18082, WRITER: 18084}
 CHECKPOINT_URL = "postgresql://aaestro:aaestro@127.0.0.1:15433/aaestro"
 
 
 def topology() -> GraphTopology:
     """저장소의 레퍼런스 service 그래프."""
     return GraphTopology.model_validate(
-        yaml.safe_load((REPO_ROOT / "graphs" / "feed-monitor.yaml").read_text("utf-8"))
+        yaml.safe_load((REPO_ROOT / "graphs" / f"{FEED_MONITOR}.yaml").read_text("utf-8"))
     )
 
 

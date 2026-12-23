@@ -290,14 +290,14 @@ class ResearchAgent(BaseAgent):
 ### Graph Wiring (config, not code)
 
 ```yaml
-# graphs/research-pipeline.yaml — follow 04-module-system.md
+# graphs/01mahhb0eqs7775ke3eyh7cr37.yaml — follow 04-module-system.md
 spec:
   mode: mission                 # mission(달성형) | service(상주형)
   nodes:
     - id: planner
-      agent: agents/planner@0.1.0
+      agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.1.0
     - id: researcher
-      agent: agents/researcher@0.1.0
+      agent: agents/01mahhb0eaer0t736vv14ktctf@0.1.0
   edges:
     - {from: START, to: planner}
     - from: planner

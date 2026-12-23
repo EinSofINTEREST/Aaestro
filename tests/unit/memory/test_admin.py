@@ -22,6 +22,7 @@ from aaestro.memory.service import MemoryService, build_token
 from aaestro.memory.store import SqliteMemoryStore
 from aaestro.memory.tool import run_memory_search
 from aaestro.modules.memoryset import ChunkSpec, MemoryKind, RecallSpec
+from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
 
 BASE_URL = "http://memory.test"
 ADMIN = "operator-secret-for-tests"  # noqa: S105 — 테스트 대역 값
@@ -33,7 +34,7 @@ def _stack(*, admin_token: str | None = ADMIN, gate=None):
     store = SqliteMemoryStore()
     indexer = IndexRegistry()
     tokens = TokenRegistry()
-    token = build_token(agent="researcher", group=None, local=[("longterm", "researcher")])
+    token = build_token(agent=RESEARCHER_KEY, group=None, local=[("longterm", RESEARCHER_KEY)])
     secret = tokens.issue(token)
     app = create_app(
         MemoryService(store=store),
@@ -206,20 +207,20 @@ async def test_a_registry_mode_agent_identity_cannot_reach_operator_routes(op):
         """어떤 자격이든 researcher 로 확인하는 레지스트리 대역."""
 
         async def identify(self, credential):
-            return "researcher", DecisionSource.FRESH
+            return RESEARCHER_KEY, DecisionSource.FRESH
 
         async def decide(self, credential, kind, target, mode=None):
-            return Verdict("researcher", True, "operator", DecisionSource.FRESH)
+            return Verdict(RESEARCHER_KEY, True, "operator", DecisionSource.FRESH)
 
     gate = RegistryGate(client=Everyone(), catalog=Catalog.under(REPO_ROOT))  # type: ignore[arg-type]
     access, store, _indexer = _stack(gate=gate)
     try:
         entry = store.append(
             MemoryEntry(
-                space="local:researcher:longterm",
+                space=f"local:{RESEARCHER_KEY}:longterm",
                 kind=MemoryKind.FACT,
                 content="seeded",
-                source=MemorySource(agent="researcher"),
+                source=MemorySource(agent=RESEARCHER_KEY),
             )
         )
         response = await _operate(
@@ -344,10 +345,10 @@ async def test_a_failed_index_cleanup_is_audited_as_failed(stack):
     _access, store, _indexer = stack
     entry = store.append(
         MemoryEntry(
-            space="local:researcher:longterm",
+            space=f"local:{RESEARCHER_KEY}:longterm",
             kind=MemoryKind.FACT,
             content="seeded",
-            source=MemorySource(agent="researcher"),
+            source=MemorySource(agent=RESEARCHER_KEY),
         )
     )
 
@@ -438,10 +439,10 @@ async def test_delete_ignores_a_supersedes_target_in_another_space(stack):
     )
     pointing = store.append(
         MemoryEntry(
-            space="local:researcher:longterm",
+            space=f"local:{RESEARCHER_KEY}:longterm",
             kind=MemoryKind.FACT,
             content="points across spaces",
-            source=MemorySource(agent="researcher"),
+            source=MemorySource(agent=RESEARCHER_KEY),
             supersedes=other.entry_id,
         )
     )
@@ -490,7 +491,7 @@ async def test_delete_without_an_indexer_clears_the_recall_index():
     indexes = IndexRegistry()
     tokens = TokenRegistry()
     secret = tokens.issue(
-        build_token(agent="researcher", group=None, local=[("longterm", "researcher")])
+        build_token(agent=RESEARCHER_KEY, group=None, local=[("longterm", RESEARCHER_KEY)])
     )
     app = create_app(
         MemoryService(store=store),
@@ -503,7 +504,7 @@ async def test_delete_without_an_indexer_clears_the_recall_index():
     try:
         first = await access.append("longterm", kind=MemoryKind.FACT, content="same words")
         second = await access.append("longterm", kind=MemoryKind.FACT, content="same words")
-        index = indexes.index_for("local:researcher:longterm")
+        index = indexes.index_for(f"local:{RESEARCHER_KEY}:longterm")
         for stored in (first, second):
             index.add(stored, ChunkSpec())
         top = (await access.search("same words", k=1))[0].entry.entry_id

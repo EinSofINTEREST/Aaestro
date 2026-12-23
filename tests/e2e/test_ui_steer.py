@@ -21,6 +21,7 @@ from tests.e2e.conftest import agent_container, api, unnamed
 from tests.e2e.test_stack import docker, requires_docker
 from tests.e2e.test_ui_agent_page import static
 from tests.e2e.test_ui_browser import UI_TIMEOUT_MS, browser, page, tab  # noqa: F401
+from tests.fixtures.keys import PLANNER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -42,7 +43,7 @@ def prompts_seen() -> list[str]:
     """fake provider 가 받은 프롬프트 — 에이전트 네트워크 안에서만 닿는다."""
     raw = docker(
         "exec",
-        agent_container("planner"),
+        agent_container(PLANNER),
         "python",
         "-c",
         "import urllib.request,sys;"
@@ -63,7 +64,7 @@ def planner_graph() -> dict:
             "nodes": [
                 {
                     "id": "planner",
-                    "agent": "agents/planner@0.4.0",
+                    "agent": f"agents/{PLANNER}@0.4.0",
                     "input_map": {"query": "state.query"},
                     "output_map": {"plan": "output.plan"},
                 }

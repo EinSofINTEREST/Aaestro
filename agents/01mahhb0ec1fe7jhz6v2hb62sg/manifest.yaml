@@ -1,20 +1,21 @@
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: planner
+  name: 01mahhb0ec1fe7jhz6v2hb62sg
+  display_name: writer
   version: 0.4.0
   group: research
-  description: 질의를 실행 가능한 리서치 계획으로 나누는 에이전트
+  description: 수집된 근거를 보고서로 정리하는 에이전트
 
 spec:
   model:
     provider: anthropic
     name: claude-sonnet-5
-    max_tokens: 4096
-    effort: high
+    max_tokens: 8192
+    effort: medium
 
   promptset:
-    ref: promptsets/planner@0.3.0
+    ref: promptsets/writer@0.3.0
 
   memory:
     spaces:
@@ -23,9 +24,7 @@ spec:
 
 
   a2a:
-    enabled: true      # researcher 가 계획을 되물을 수 있어야 한다
-    capabilities:
-      streaming: true
+    enabled: false     # 위임을 받지 않는다 — 필요해지면 선언으로 열면 된다
 
   runtime:
     image: aaestro/agent-base:0.1.0

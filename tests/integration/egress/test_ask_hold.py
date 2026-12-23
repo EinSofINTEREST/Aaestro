@@ -50,14 +50,14 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.protocols.mcp import client as mcp_client
 from aaestro.protocols.mcp.transport import ACCESS_ASK_TIMEOUT_ENV, MCP_PROXY_URL_ENV
-from tests.fixtures.access import STEWARD, access_workspace, agent, write
+from tests.fixtures.access import STEWARD, WORKER, access_workspace, agent, write
 from tests.fixtures.waiting import until
 
 pytestmark = pytest.mark.integration
 
 CONTROL = "control-token"
 ENFORCER = "enforcer-token"
-AGENT = "worker"
+AGENT = WORKER
 SERVER_START_LIMIT_S = 10.0
 HOLD_PROBE_S = 0.5
 """보류 중임을 보는 창 — 이 동안 대역 서버가 불리지 않고 CONNECT 응답 줄이 오지 않아야 한다."""

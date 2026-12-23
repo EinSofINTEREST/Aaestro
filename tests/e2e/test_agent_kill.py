@@ -33,6 +33,7 @@ from tests.e2e.test_stack import (
     requires_docker,
     wait_healthy,
 )
+from tests.fixtures.keys import FEED_MONITOR, PLANNER, RESEARCHER, WRITER
 
 pytestmark = pytest.mark.e2e
 
@@ -41,7 +42,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 # 런타임은 `agent_name(node.agent)` 로 클라이언트를 찾으므로, 노드 id 로 키를
 # 만들면 모든 노드가 GRAPH_002 로 실패한다 (그래도 iteration 은 올라가서
 # 회차만 세는 검증은 통과한다 — 그래서 조용히 지나갔다)
-AGENT_PORTS = {"planner": 18082, "researcher": 18083, "writer": 18084}
+AGENT_PORTS = {PLANNER: 18082, RESEARCHER: 18083, WRITER: 18084}
 # feed-monitor 의 watcher 는 researcher 에이전트로 돈다 — 그 컨테이너를 죽인다
 WATCHER_SERVICE = "agent-researcher"
 CHECKPOINT_URL = "postgresql://aaestro:aaestro@127.0.0.1:15433/aaestro"
@@ -53,7 +54,7 @@ INITIAL_STATE = {"feeds": ["https://example.test/feed.xml"]}
 
 def topology(**service_overrides: Any) -> GraphTopology:
     """레퍼런스 service 그래프 — 임계를 좁혀 정지 경로를 빨리 본다."""
-    raw = yaml.safe_load((REPO_ROOT / "graphs" / "feed-monitor.yaml").read_text("utf-8"))
+    raw = yaml.safe_load((REPO_ROOT / "graphs" / f"{FEED_MONITOR}.yaml").read_text("utf-8"))
     raw["spec"]["service"].update(service_overrides)
     return GraphTopology.model_validate(raw)
 
@@ -94,7 +95,7 @@ def revive():
     """죽인 에이전트를 반드시 되살린다 — 다음 테스트가 스택을 그대로 쓴다."""
     yield
     docker("compose", "-f", str(COMPOSE_FILE), "start", WATCHER_SERVICE, check=False)
-    assert wait_healthy(f"http://127.0.0.1:{AGENT_PORTS['researcher']}"), "agent never came back"
+    assert wait_healthy(f"http://127.0.0.1:{AGENT_PORTS[RESEARCHER]}"), "agent never came back"
 
 
 async def no_sleep(_delay: float) -> None:
@@ -147,7 +148,7 @@ async def test_a_revived_agent_lets_the_run_resume(runs, revive):
 
     # 에이전트가 돌아온다 — 운영자가 원인을 해소한 상황
     docker("compose", "-f", str(COMPOSE_FILE), "start", WATCHER_SERVICE)
-    assert wait_healthy(f"http://127.0.0.1:{AGENT_PORTS['researcher']}")
+    assert wait_healthy(f"http://127.0.0.1:{AGENT_PORTS[RESEARCHER]}")
 
     # `max_iterations` 는 **절대 회차 상한**이다 (재개 지점부터 세는 것이
     # 아니다) — 정지 지점보다 크게 줘야 한 회차라도 더 돈다

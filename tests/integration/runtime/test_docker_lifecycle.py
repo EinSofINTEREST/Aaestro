@@ -32,11 +32,12 @@ from aaestro.runtime.health import HealthMonitor
 from aaestro.runtime.lifecycle import AgentLifecycle, AgentState
 from aaestro.runtime.spec import build_container_spec
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.keys import ECHO
 
 pytestmark = pytest.mark.integration
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-ECHO_MANIFEST = REPO_ROOT / "agents" / "echo" / "manifest.yaml"
+ECHO_MANIFEST = REPO_ROOT / "agents" / ECHO / "manifest.yaml"
 # 동시 실행 (CI 두 잡 · 로컬 두 프로세스) 이 서로의 리소스를 지우지 않도록 실행마다 다른 접미사
 RUN = f"{os.getpid()}-{uuid.uuid4().hex[:6]}"
 TEST_NETWORK = f"aaestro-net-lifecycle-{RUN}"

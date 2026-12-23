@@ -631,7 +631,7 @@ spec:
         strategy: summarize
         over_tokens: 4000
         keep_last: 3
-        compactor: agents/writer@0.4.0
+        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
         template: summarize_state
 ```
 
@@ -792,7 +792,7 @@ connections:
 ```yaml
 nodes:
   - id: publisher
-    agent: agents/writer@0.4.0
+    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
     approval: before
     approval_timeout_s: 3600    # 선택 — 게이트에 닿고 이만큼 지나면 만료된다
 ```
@@ -1003,10 +1003,10 @@ override 는 **부분 선언**입니다: 적은 키만 아래 계층을 덮습�
 합니다 — primary 와 같은 fallback 은 거절됩니다. 서브그래프 노드에는 `model` 을 둘 수 없습니다.
 
 ```yaml
-# graphs/research-pipeline.yaml (발췌)
+# graphs/01mahhb0eqs7775ke3eyh7cr37.yaml (발췌)
 nodes:
   - id: researcher
-    agent: agents/researcher@0.1.0
+    agent: agents/01mahhb0eaer0t736vv14ktctf@0.1.0
     model:
       name: claude-opus-5
       fallbacks: []                # 이 노드에서는 fallback 없이

@@ -33,6 +33,7 @@ from tests.e2e.conftest import (
     write_config,
 )
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import RESEARCH_PIPELINE, WRITER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -52,7 +53,7 @@ def workspace(tmp_path: Path) -> Path:
         shutil.copytree(REPO_ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     for path in [root, *root.rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
-    manifest_path = root / "agents" / "writer" / "manifest.yaml"
+    manifest_path = root / "agents" / WRITER / "manifest.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     manifest["spec"]["mcp"] = {"servers": [SLOW_SERVER]}
     manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
@@ -90,7 +91,7 @@ def impatient(stack, tmp_path) -> Iterator[dict[str, Any]]:
 def first_container() -> str:
     """배포가 도는 동안 **처음 선** writer 컨테이너의 id — 갈아 끼우면 id 가 바뀐다."""
     for _ in range(600):
-        if names := agent_containers("writer", running=True):
+        if names := agent_containers(WRITER, running=True):
             return docker("inspect", "-f", "{{.Id}}", names[0])
         time.sleep(0.2)
     raise AssertionError("writer container never appeared")
@@ -99,7 +100,7 @@ def first_container() -> str:
 def test_a_slow_starting_agent_becomes_ready_without_being_restarted(patient):
     with ThreadPoolExecutor(max_workers=1) as pool:
         watching = pool.submit(first_container)
-        status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+        status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
         started = watching.result(timeout=30)
 
     assert status == 201, record
@@ -107,16 +108,16 @@ def test_a_slow_starting_agent_becomes_ready_without_being_restarted(patient):
     # 배포 응답은 모든 레플리카가 Ready 가 된 순간의 관측이다 (#487)
     assert {a["state"] for a in record["agents"]} == {"ready"}, record
     # **처음 선 그 컨테이너**가 Ready 가 됐다 — 재시작이면 id 가 달라진다 (시간 비교로는 못 가른다)
-    assert docker("inspect", "-f", "{{.Id}}", agent_container("writer")) == started, (
+    assert docker("inspect", "-f", "{{.Id}}", agent_container(WRITER)) == started, (
         "기동 중에 컨테이너가 갈렸다"
     )
-    logs = docker("logs", "--tail", "60", agent_container("writer"), check=False)
+    logs = docker("logs", "--tail", "60", agent_container(WRITER), check=False)
     assert "agentd starting" in logs, logs[-600:]
 
 
 def test_without_the_grace_the_same_agent_never_deploys(impatient):
     """유예가 없으면 뜨는 중에 재시작돼 배포가 RT_002 로 끝난다 — 이것이 #297 의 증상이다."""
-    status, refused = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, refused = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
 
     assert status == 503, refused
     assert refused["error"]["code"] == "RT_002", refused

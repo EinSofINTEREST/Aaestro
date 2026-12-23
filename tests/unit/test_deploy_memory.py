@@ -24,6 +24,7 @@ from aaestro.core.topology import GraphTopology
 from aaestro.deploy import ValidationReport, validate_deployment
 from aaestro.modules.memoryset import LoadedMemoryset, MemorysetLoader, MemorysetManifest
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.keys import FEED_MONITOR, PLANNER, RESEARCH_PIPELINE
 from tests.fixtures.topologies import mission_dict, service_dict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -70,7 +71,7 @@ def agent(*names: str):
         "promptset": {"ref": PROMPTSET_REF},
         "memory": {"spaces": [space(n) for n in names]},
     }
-    return make_manifest(metadata={"name": "planner", "version": "0.1.0"}, spec=spec)
+    return make_manifest(metadata={"name": PLANNER, "version": "0.1.0"}, spec=spec)
 
 
 def group(name: str, *names: str) -> GroupManifest:
@@ -87,7 +88,7 @@ def group(name: str, *names: str) -> GroupManifest:
 def graph(*names: str, mode: str = "mission") -> GraphTopology:
     build = service_dict if mode == "service" else mission_dict
     raw = build(
-        nodes=[{"id": "planner", "agent": "agents/planner@0.1.0"}],
+        nodes=[{"id": "planner", "agent": f"agents/{PLANNER}@0.1.0"}],
         edges=[{"from": "START", "to": "planner"}, {"from": "planner", "to": "END"}],
         memory={"spaces": [space(n) for n in names]},
     )
@@ -105,7 +106,7 @@ def validate(
     refs = {PROMPTSET_REF, *(m.ref for m in sets if published)}
     return validate_deployment(
         topologies or [],
-        manifests={"planner": manifest or agent()},
+        manifests={PLANNER: manifest or agent()},
         groups=groups,
         resolvable_refs=refs,
         memorysets={m.ref: m for m in sets},
@@ -160,7 +161,7 @@ def test_a_graph_space_that_does_not_resolve_is_reported_once():
 
     found = memory_findings(report)
     assert [f.code for f in found] == [ErrorCode.MOD_001]
-    assert found[0].details == {"graph": "research-pipeline", "module_ref": ref_of("scratch")}
+    assert found[0].details == {"graph": RESEARCH_PIPELINE, "module_ref": ref_of("scratch")}
 
 
 def test_an_unresolved_agent_space_is_left_to_module_refs():
@@ -269,7 +270,7 @@ def test_authoring_rejects_a_graph_that_attaches_a_memoryset_of_another_scope(tm
     """검증기만 맞고 조립이 memorysets 를 안 넘기면 검사가 조용히 꺼진다."""
     root = repo_copy(tmp_path)
     edit(
-        root / "graphs" / "feed-monitor.yaml",
+        root / "graphs" / f"{FEED_MONITOR}.yaml",
         lambda doc: doc["spec"]["memory"]["spaces"][0].update(
             ref="memorysets/agent-longterm@0.1.0"
         ),
@@ -279,7 +280,7 @@ def test_authoring_rejects_a_graph_that_attaches_a_memoryset_of_another_scope(tm
 
     found = memory_findings(report)
     assert [f.code for f in found] == [ErrorCode.MOD_003]
-    assert found[0].details["graph"] == "feed-monitor"
+    assert found[0].details["graph"] == FEED_MONITOR
 
 
 def test_authoring_rejects_a_service_run_memoryset_that_lost_its_compaction(tmp_path):
@@ -290,7 +291,7 @@ def test_authoring_rejects_a_service_run_memoryset_that_lost_its_compaction(tmp_
     report = Author(Catalog.under(root)).validate()
 
     found = [f for f in memory_findings(report) if "without compaction" in f.message]
-    assert [f.details["graph"] for f in found] == ["feed-monitor"]
+    assert [f.details["graph"] for f in found] == [FEED_MONITOR]
 
 
 # --- 조립: 그 경로에만 부착된 ref 로 공급 줄을 하나씩 고정한다 ---------------------------------
@@ -359,12 +360,12 @@ def test_authoring_checks_a_space_attached_only_by_the_global_group(tmp_path):
 def test_authoring_checks_a_space_attached_only_by_a_manifest(tmp_path):
     root = repo_copy(tmp_path)
     ref = publish_memoryset(root, "only-agent", "group")
-    edit(root / "agents" / "planner" / "manifest.yaml", attach(ref, "only"))
+    edit(root / "agents" / PLANNER / "manifest.yaml", attach(ref, "only"))
 
     found = authored(root)
 
     assert [(f.code, f.details) for f in found] == [
-        (ErrorCode.MOD_003, {"agent": "planner", "module_ref": ref})
+        (ErrorCode.MOD_003, {"agent": PLANNER, "module_ref": ref})
     ]
 
 
@@ -372,7 +373,7 @@ def test_authoring_reports_a_published_memoryset_it_cannot_load(tmp_path, monkey
     """읽지 못한 선언은 검사에서 빠진 것이지 통과한 것이 아니다 — 주체와 함께 finding 으로."""
     root = repo_copy(tmp_path)
     ref = publish_memoryset(root, "unreadable", "local")
-    edit(root / "agents" / "planner" / "manifest.yaml", attach(ref, "only"))
+    edit(root / "agents" / PLANNER / "manifest.yaml", attach(ref, "only"))
     real_load = MemorysetLoader.load
 
     def load(self: MemorysetLoader, requested: str) -> LoadedMemoryset:
@@ -387,7 +388,7 @@ def test_authoring_reports_a_published_memoryset_it_cannot_load(tmp_path, monkey
     found = authored(root)
 
     assert [(f.code, f.details) for f in found] == [
-        (ErrorCode.MOD_003, {"agent": "planner", "module_ref": ref})
+        (ErrorCode.MOD_003, {"agent": PLANNER, "module_ref": ref})
     ]
     assert "could not be loaded" in found[0].message
 
@@ -430,4 +431,4 @@ def agent_with_ref(ref: str):
         "promptset": {"ref": PROMPTSET_REF},
         "memory": {"spaces": [{"ref": ref, "as": "x"}]},
     }
-    return make_manifest(metadata={"name": "planner", "version": "0.1.0"}, spec=spec)
+    return make_manifest(metadata={"name": PLANNER, "version": "0.1.0"}, spec=spec)

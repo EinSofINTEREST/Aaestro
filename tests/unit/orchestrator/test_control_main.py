@@ -21,6 +21,7 @@ from aaestro.orchestrator import __main__ as entrypoint
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.runtime.secret_source import EnvSecretSource
+from tests.fixtures.keys import ECHO, KEY_1, RESEARCH_PIPELINE
 
 
 def write_config(directory, orchestrator: dict) -> None:
@@ -134,7 +135,7 @@ def test_a_submitted_run_is_actually_recorded(tmp_path):
     """
     store_path = tmp_path / "runs.db"
     write_config(tmp_path, {"run_store": str(store_path)})
-    graph = Path(__file__).resolve().parents[3] / "graphs" / "research-pipeline.yaml"
+    graph = Path(__file__).resolve().parents[3] / "graphs" / f"{RESEARCH_PIPELINE}.yaml"
 
     parser = build_parser()
     args = parser.parse_args(
@@ -155,7 +156,7 @@ def test_a_submitted_run_is_actually_recorded(tmp_path):
 
     recorded = SqliteRunStore(path=str(store_path)).get("recorded-run")
     assert recorded is not None, "제출한 run 이 저장소에 남지 않았다"
-    assert recorded.graph == "research-pipeline"
+    assert recorded.graph == RESEARCH_PIPELINE
 
 
 @pytest.mark.parametrize("value", ["", ":memory:", " :memory: ", "file::memory:?cache=shared"])
@@ -404,7 +405,7 @@ async def test_the_served_app_drives_runs_when_deployments_are_configured(tmp_pa
     entrypoint.main()
 
     SqliteRunStore(path=str(store_path)).upsert(
-        RunRecord(run_id="halted", graph="no-such-graph", mode="service", status="halted")
+        RunRecord(run_id="halted", graph=KEY_1, mode="service", status="halted")
     )
     transport = httpx.ASGITransport(app=served["app"])
     async with httpx.AsyncClient(transport=transport, base_url="http://cp") as api:
@@ -977,7 +978,7 @@ def test_host_limits_reach_the_deployment_managers_author_and_the_launcher(tmp_p
     _, manager = _deployments_with_host_limits(tmp_path, monkeypatch, {"cpu": "0.1"})
     assert _quota_codes(manager.author) == [ErrorCode.RT_006]
     echo = AgentManifest.model_validate(
-        _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+        _yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     )
     with pytest.raises(AaestroError) as excinfo:
         manager.launcher.admit(echo, deployment="dep-test")
@@ -992,7 +993,7 @@ def test_without_host_limits_nothing_is_checked_against_the_host(tmp_path, monke
     _, manager = _deployments_with_host_limits(tmp_path, monkeypatch, None)
     assert ErrorCode.RT_006 not in _quota_codes(manager.author)
     echo = AgentManifest.model_validate(
-        _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+        _yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     )
     manager.launcher.admit(echo, deployment="dep-test")
 
@@ -1027,7 +1028,7 @@ def test_a_memory_only_host_limit_reaches_the_author_and_the_launcher(tmp_path, 
     _, manager = _deployments_with_host_limits(tmp_path, monkeypatch, {"memory": "1Ki"})
     assert _quota_codes(manager.author) == [ErrorCode.RT_006]
     echo = AgentManifest.model_validate(
-        _yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+        _yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     )
     with pytest.raises(AaestroError) as excinfo:
         manager.launcher.admit(echo, deployment="dep-test")

@@ -21,6 +21,8 @@ from aaestro.memory.recall import Recall
 from aaestro.memory.service import MemoryService, build_token
 from aaestro.memory.store import SqliteMemoryStore
 from aaestro.modules.memoryset import MemoryKind
+from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
+from tests.fixtures.keys import WRITER as WRITER_KEY
 
 BASE_URL = "http://memory.test"
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -31,7 +33,7 @@ def served():
     """서비스 앱과 그것을 통해 말하는 클라이언트."""
     store = SqliteMemoryStore()
     service = MemoryService(store=store)
-    token = build_token(agent="researcher", group=None, local=[("longterm", "researcher")])
+    token = build_token(agent=RESEARCHER_KEY, group=None, local=[("longterm", RESEARCHER_KEY)])
     space_id = token.resolve("longterm").space_id  # type: ignore[union-attr]
 
     indexer = IndexRegistry()
@@ -58,7 +60,7 @@ def entry(space: str, content: str) -> MemoryEntry:
         space=space,
         kind=MemoryKind.FACT,
         content=content,
-        source=MemorySource(agent="researcher"),
+        source=MemorySource(agent=RESEARCHER_KEY),
     )
 
 
@@ -273,7 +275,7 @@ def mode_of(spaces: list[dict[str, str]], alias: str) -> str:
 
 def test_a_global_space_is_advertised_read_only_without_writers():
     """`writers` 미지정이면 전 에이전트 read-only — rw 로 광고하면 거짓말이다."""
-    spaces = advertise("researcher", global_spaces=[("org", ())])
+    spaces = advertise(RESEARCHER_KEY, global_spaces=[("org", ())])
 
     assert mode_of(spaces, "org") == "ro"
 
@@ -287,7 +289,7 @@ def test_a_global_space_is_advertised_writable_to_a_declared_writer():
 
 def test_a_local_space_is_still_advertised_writable():
     """local 은 mode 가 정본이다 — global 수정이 나머지를 끌고 가면 안 된다."""
-    spaces = advertise("researcher", local=[("longterm", "researcher")])
+    spaces = advertise(RESEARCHER_KEY, local=[("longterm", RESEARCHER_KEY)])
 
     assert mode_of(spaces, "longterm") == "rw"
 
@@ -296,7 +298,7 @@ def test_a_read_only_group_space_is_advertised_read_only():
     """group 의 ro 선언도 그대로 보여야 한다."""
     from aaestro.core.manifest import MemoryMode as Mode
 
-    spaces = advertise("researcher", group="research", group_spaces=[("knowledge", Mode.RO)])
+    spaces = advertise(RESEARCHER_KEY, group="research", group_spaces=[("knowledge", Mode.RO)])
 
     assert mode_of(spaces, "knowledge") == "ro"
 
@@ -306,7 +308,9 @@ def test_the_advertised_mode_matches_what_append_actually_does():
     from fastapi.testclient import TestClient
 
     tokens = TokenRegistry()
-    secret = tokens.issue(build_token(agent="researcher", group=None, global_spaces=[("org", ())]))
+    secret = tokens.issue(
+        build_token(agent=RESEARCHER_KEY, group=None, global_spaces=[("org", ())])
+    )
     indexer = IndexRegistry()
     store = SqliteMemoryStore()
     try:
@@ -335,7 +339,7 @@ def test_the_advertised_mode_matches_what_append_actually_does():
 # get_many 는 service.read 를 거치지 않는다 — 별칭 해석이 유일한 경계이므로 부류로 지킨다
 
 
-OTHER_SPACE = "local:writer:longterm"
+OTHER_SPACE = f"local:{WRITER_KEY}:longterm"
 
 
 async def _index_foreign_memory(served):
@@ -443,7 +447,7 @@ async def test_a_successful_search_is_audited_per_space(served):
     assert record["op"] == "search"
     assert record["status"] == "ok"
     assert record["memory_space"] == "longterm"
-    assert record["agent"] == "researcher"
+    assert record["agent"] == RESEARCHER_KEY
 
 
 # --- 다른 space 의 정정은 기억을 숨기지 못한다 (#324) ---------------------------------
@@ -567,7 +571,7 @@ WELL_FORMED = {
     "/v1/search": b'{"query": "q"}',
     "/v1/append": (
         b'{"space": "longterm", "entry": {"space": "longterm", "kind": "fact", "content": "c",'
-        b' "source": {"agent": "researcher"}}}'
+        b' "source": {"agent": RESEARCHER_KEY}}}'
     ),
     "/v1/read": b'{"space": "longterm"}',
     "/v1/latest": b'{"space": "longterm", "entry_id": "e"}',
@@ -636,7 +640,7 @@ async def test_every_route_refuses_without_identity_before_reading_the_body(cred
 @pytest.mark.parametrize("body", ["malformed_shape", "broken_json", "broken_utf8", "empty"])
 async def test_a_valid_token_with_a_bad_body_still_gets_a_validation_refusal(body):
     app, tokens, store = _auth_first_app()
-    secret = tokens.issue(build_token(agent="researcher", group=None, local=[("longterm", "r")]))
+    secret = tokens.issue(build_token(agent=RESEARCHER_KEY, group=None, local=[("longterm", "r")]))
     client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
     try:
         response = await client.post(
@@ -689,10 +693,10 @@ async def test_identity_is_checked_once_per_request():
 
         async def identify(self, credential):
             self.identified += 1
-            return "researcher", DecisionSource.FRESH
+            return RESEARCHER_KEY, DecisionSource.FRESH
 
         async def decide(self, credential, kind, target, mode=None):
-            return Verdict("researcher", True, "operator", DecisionSource.FRESH)
+            return Verdict(RESEARCHER_KEY, True, "operator", DecisionSource.FRESH)
 
     counting = Counting()
     gate = RegistryGate(client=counting, catalog=Catalog.under(REPO_ROOT))  # type: ignore[arg-type]

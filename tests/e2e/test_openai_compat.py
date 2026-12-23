@@ -47,6 +47,7 @@ from tests.e2e.test_egress import (
 )
 from tests.e2e.test_memory_access import MEMORY, MEMORY_ALIAS, memory_ready, start_memory
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import RESEARCH_PIPELINE, RESEARCHER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -98,7 +99,7 @@ def workspace(tmp_path: Path) -> Path:
         shutil.copytree(REPO_ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
     for path in [root, *root.rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
-    manifest_path = root / "agents" / "researcher" / "manifest.yaml"
+    manifest_path = root / "agents" / RESEARCHER / "manifest.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     manifest["spec"]["model"] = {"provider": "openai-compat", "name": COMPAT_MODEL}
     manifest_path.write_text(yaml.safe_dump(manifest, sort_keys=False), encoding="utf-8")
@@ -153,9 +154,9 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
 
 
 def test_openai_compat_agent_round_trips_a_tool_call_through_the_proxy(plane):
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
-    researcher = agent_container("researcher")
+    researcher = agent_container(RESEARCHER)
 
     # --- 에이전트 컨테이너: 주소는 프록시, 키 자리는 신원 — 실 키는 없다
     env = container_env(researcher)

@@ -18,6 +18,7 @@ from aaestro.runtime.tokens import (
     generate_token,
 )
 from tests.fixtures.builders import TEST_DEPLOYMENT
+from tests.fixtures.keys import ECHO
 
 # --- 발급 ---------------------------------------------------------------------
 
@@ -150,7 +151,7 @@ def test_container_env_and_caller_token_match():
 
     issuer = TokenIssuer()
     manifest = AgentManifest.model_validate(
-        yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+        yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     )
 
     spec = build_container_spec(

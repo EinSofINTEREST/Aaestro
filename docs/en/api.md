@@ -391,8 +391,9 @@ issues (26 lowercase Crockford base32 characters); it sits where `metadata.name`
 resource points at a declaration by that key alone (graph `agents/<key>@<version>`, channel
 bindings, API paths, CLI arguments). `metadata.display_name` is the display label and may repeat.
 New declarations are created with `POST /v1/agents` and `POST /v1/graphs`; `PUT` only updates.
-Declarations already stored under a name keep loading, saving and deploying (rejecting keys that
-are not ULIDs is the follow-up #1137). The examples below use short names for readability.
+A declaration whose key is not a ULID is left out of the listings (a `Problem`, `VAL_002`) and a single
+read, write or delete of it is `VAL_002` (#1137; moving old sites: [declaration keys runbook](runbooks/declaration-keys.md)).
+The examples below use short names for readability.
 
 Because a name becomes a file path, every route that takes an agent, graph or group name
 checks it first: lowercase letters, digits and single hyphens only. Anything else, such as
@@ -981,13 +982,13 @@ reattach check (`Mounts`) and the deployment becomes `lost` — redeploy it.
 
   ```bash
   # $SECRETS is runtime.secrets.dir (the site directory's agents/ — see the site runbook)
-  install -d -m 700 "$SECRETS/agents/claude-code"
-  ( umask 077; $EDITOR "$SECRETS/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN" )   # paste the token
+  install -d -m 700 "$SECRETS/agents/01mahhb0e23cht4wvny9h03mfe"
+  ( umask 077; $EDITOR "$SECRETS/agents/01mahhb0e23cht4wvny9h03mfe/CLAUDE_CODE_OAUTH_TOKEN" )   # paste the token
   # owner: the uid the control plane runs as (1000 in the site stack) — skip if that is you
-  sudo chown -R 1000:1000 "$SECRETS/agents/claude-code"
+  sudo chown -R 1000:1000 "$SECRETS/agents/01mahhb0e23cht4wvny9h03mfe"
   ```
 
-  Keep the file under `agents/claude-code/` only — never under `global/` or `groups/`, where every
+  Keep the file under `agents/01mahhb0e23cht4wvny9h03mfe/` only — never under `global/` or `groups/`, where every
   agent that lists the key in its allowlist would receive it.
   The file is mode `0600` and owned by the control plane process's uid (or root) — 1000 in the site
   stack — like every secret file. The token
@@ -1595,7 +1596,7 @@ not run the agent is `404` (`NF_001`). The per-task and per-record fields are th
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"text": "Use the 2024 figures.", "by": "alice", "task": "<ref>"}' \
-  "http://127.0.0.1:8700/v1/agents/researcher/steer?deployment=<id>"
+  "http://127.0.0.1:8700/v1/agents/01mahhb0eaer0t736vv14ktctf/steer?deployment=<id>"
 ```
 
 Body `{"text", "by"?, "task"?}` — `text` and `by` follow the run steer limits; `task` is the `ref`
@@ -1715,7 +1716,7 @@ its body is read gets `400` (`VAL_002`).
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json' \
   -d '{"input": {"query": "What changed in 2024?"}, "config": {"max_turns": 5}}' \
-  http://127.0.0.1:8700/v1/agents/researcher/invoke
+  http://127.0.0.1:8700/v1/agents/01mahhb0eaer0t736vv14ktctf/invoke
 ```
 
 | Field | |
@@ -1796,7 +1797,7 @@ orchestrator:
   access_store: ./var/access.db          # identities, grants, revocations — survives restarts
   access_enforcer_token: ${ENFORCER}     # must differ from control_token
   access_agent_url: http://control-plane:8700   # the control plane as agent containers reach it
-  access_stewards: [permission-agent]    # the only agents that may grant
+  access_stewards: [01mahhb0e6ky6d72f9t5p2frj1]    # the only agents that may grant
 ```
 
 Binding a non-loopback address with `access_store` but no `access_enforcer_token` refuses to
@@ -1948,8 +1949,8 @@ is `ACC_003` whatever it sends, and the refusal is still logged and counted — 
 ### The permission agent
 
 Workers do not call the grant route; they ask the **permission agent** over A2A, and it calls the
-route with its own identity. The reference agent is `agents/permission-agent`
-(`aaestro.access.steward:PermissionAgent`), deployed by `graphs/permissions.yaml`. It decides by
+route with its own identity. The reference agent is `agents/01mahhb0e6ky6d72f9t5p2frj1`
+(`aaestro.access.steward:PermissionAgent`), deployed by `graphs/01mahhb0en79wdega0wggbks4p.yaml`. It decides by
 rules only — it never calls the model its manifest declares — so the text of a request cannot talk
 it past anything. The ceiling is enforced by the registry either way.
 

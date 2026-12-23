@@ -14,6 +14,7 @@ import yaml
 
 from aaestro.catalog import MODULE_TYPES, Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
+from tests.fixtures.keys import KEY_1, KEY_2, KEY_3, KEY_4, KEY_5, KEY_6, KEY_7, KEY_8
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -37,8 +38,8 @@ def agent(name: str, version: str = "0.1.0") -> dict:
 
 @pytest.fixture
 def workspace(tmp_path: Path) -> Path:
-    write(tmp_path / "agents" / "alpha" / "manifest.yaml", agent("alpha"))
-    write(tmp_path / "agents" / "beta" / "manifest.yaml", agent("beta", "0.2.0"))
+    write(tmp_path / "agents" / KEY_1 / "manifest.yaml", agent(KEY_1))
+    write(tmp_path / "agents" / KEY_2 / "manifest.yaml", agent(KEY_2, "0.2.0"))
     write(
         tmp_path / "modules" / "promptsets" / "solo" / "0.1.0" / "promptset.yaml",
         {
@@ -65,18 +66,18 @@ def workspace(tmp_path: Path) -> Path:
 def test_agents_are_keyed_by_name(workspace):
     found = Catalog.under(workspace).agents()
 
-    assert sorted(found.items) == ["alpha", "beta"]
-    assert found.items["beta"].metadata.version == "0.2.0"
+    assert sorted(found.items) == [KEY_1, KEY_2]
+    assert found.items[KEY_2].metadata.version == "0.2.0"
     assert found.problems == ()
 
 
 def test_a_single_agent_is_returned(workspace):
-    assert Catalog.under(workspace).agent("alpha").name == "alpha"
+    assert Catalog.under(workspace).agent(KEY_1).name == KEY_1
 
 
 def test_an_unknown_agent_is_not_found(workspace):
     with pytest.raises(AaestroError) as excinfo:
-        Catalog.under(workspace).agent("nope")
+        Catalog.under(workspace).agent(KEY_8)
 
     assert excinfo.value.code == ErrorCode.NF_001
 
@@ -87,43 +88,43 @@ def test_an_unknown_agent_is_not_found(workspace):
 def test_a_broken_declaration_is_reported_not_dropped(workspace):
     """조용히 빼면 운영자가 빠진 줄 모르고, 예외로 올리면 전체가 사라진다."""
     write(
-        workspace / "agents" / "gamma" / "manifest.yaml",
+        workspace / "agents" / KEY_3 / "manifest.yaml",
         {"apiVersion": "aaestro/v1", "kind": "Agent"},
     )
 
     found = Catalog.under(workspace).agents()
 
-    assert sorted(found.items) == ["alpha", "beta"], "멀쩡한 것은 그대로 나와야 한다"
+    assert sorted(found.items) == [KEY_1, KEY_2], "멀쩡한 것은 그대로 나와야 한다"
     assert len(found.problems) == 1
-    assert found.problems[0].path.endswith("agents/gamma/manifest.yaml")
+    assert found.problems[0].path.endswith(f"agents/{KEY_3}/manifest.yaml")
     assert found.problems[0].code == ErrorCode.VAL_002
 
 
 def test_a_broken_single_lookup_names_the_field(workspace):
     """어느 파일의 어느 필드가 왜 인지 — 500 하나로 뭉개지 않는다."""
     write(
-        workspace / "agents" / "gamma" / "manifest.yaml",
+        workspace / "agents" / KEY_3 / "manifest.yaml",
         {"apiVersion": "aaestro/v1", "kind": "Agent"},
     )
 
     with pytest.raises(AaestroError) as excinfo:
-        Catalog.under(workspace).agent("gamma")
+        Catalog.under(workspace).agent(KEY_3)
 
     details = excinfo.value.details
-    assert details["path"].endswith("agents/gamma/manifest.yaml")
+    assert details["path"].endswith(f"agents/{KEY_3}/manifest.yaml")
     assert any(e["field"] == "metadata" for e in details["errors"])
 
 
 def test_unreadable_yaml_is_a_problem_with_its_path(workspace):
-    (workspace / "agents" / "delta").mkdir()
-    (workspace / "agents" / "delta" / "manifest.yaml").write_text(
+    (workspace / "agents" / KEY_4).mkdir()
+    (workspace / "agents" / KEY_4 / "manifest.yaml").write_text(
         "- not: [a mapping", encoding="utf-8"
     )
 
     found = Catalog.under(workspace).agents()
 
     assert found.problems[0].code == ErrorCode.CFG_001
-    assert "delta" in found.problems[0].path
+    assert KEY_4 in found.problems[0].path
 
 
 # --- modules ------------------------------------------------------------------
@@ -265,38 +266,38 @@ def test_the_real_repository_has_no_broken_declarations():
 def test_the_listing_key_is_the_location_not_the_declared_name(workspace):
     """`agents/foo/manifest.yaml` 이 `name: bar` 를 선언하면 목록 키 `bar` 로는
     단건 조회가 안 된다 — 위치가 정체성이므로 그런 선언은 깨진 것이다."""
-    write(workspace / "agents" / "foo" / "manifest.yaml", agent("bar"))
+    write(workspace / "agents" / KEY_5 / "manifest.yaml", agent(KEY_6))
 
     found = Catalog.under(workspace).agents()
 
-    assert "bar" not in found.items and "foo" not in found.items
-    problem = next(p for p in found.problems if p.path.endswith("agents/foo/manifest.yaml"))
+    assert KEY_6 not in found.items and KEY_5 not in found.items
+    problem = next(p for p in found.problems if p.path.endswith(f"agents/{KEY_5}/manifest.yaml"))
     assert problem.code == ErrorCode.VAL_002
     assert "location" in problem.message
 
 
 def test_a_single_lookup_rejects_a_name_mismatch_too(workspace):
-    write(workspace / "agents" / "foo" / "manifest.yaml", agent("bar"))
+    write(workspace / "agents" / KEY_5 / "manifest.yaml", agent(KEY_6))
 
     with pytest.raises(AaestroError) as excinfo:
-        Catalog.under(workspace).agent("foo")
+        Catalog.under(workspace).agent(KEY_5)
 
     assert excinfo.value.details == {
-        "path": str(workspace / "agents" / "foo" / "manifest.yaml"),
-        "located": "foo",
+        "path": str(workspace / "agents" / KEY_5 / "manifest.yaml"),
+        "located": KEY_5,
     }
     # 선언에 적힌 이름은 싣지 않는다 — 기대 값 (위치) 만 말한다 (#386)
-    assert "bar" not in str(excinfo.value.details)
+    assert KEY_6 not in str(excinfo.value.details)
 
 
 def test_two_files_cannot_silently_overwrite_each_other(workspace):
     """같은 이름을 선언한 두 파일 — 위치 키를 쓰면 둘 다 살아남거나 둘 다 깨진다."""
-    write(workspace / "agents" / "alpha2" / "manifest.yaml", agent("alpha"))
+    write(workspace / "agents" / KEY_7 / "manifest.yaml", agent(KEY_1))
 
     found = Catalog.under(workspace).agents()
 
-    assert found.items["alpha"].metadata.version == "0.1.0", "원래 alpha 가 덮어써졌다"
-    assert any(p.path.endswith("alpha2/manifest.yaml") for p in found.problems)
+    assert found.items[KEY_1].metadata.version == "0.1.0", "원래 alpha 가 덮어써졌다"
+    assert any(p.path.endswith(f"{KEY_7}/manifest.yaml") for p in found.problems)
 
 
 def test_graphs_and_groups_use_the_filename_stem_as_identity(workspace):
@@ -317,13 +318,13 @@ def test_graphs_and_groups_use_the_filename_stem_as_identity(workspace):
 
 
 def test_non_utf8_is_a_problem_not_a_crash(workspace):
-    (workspace / "agents" / "latin").mkdir()
-    (workspace / "agents" / "latin" / "manifest.yaml").write_bytes(b"name: caf\xe9\n")
+    (workspace / "agents" / KEY_8).mkdir()
+    (workspace / "agents" / KEY_8 / "manifest.yaml").write_bytes(b"name: caf\xe9\n")
 
     found = Catalog.under(workspace).agents()
 
-    assert sorted(found.items) == ["alpha", "beta"]
-    assert any(p.code == ErrorCode.CFG_001 and "latin" in p.path for p in found.problems)
+    assert sorted(found.items) == [KEY_1, KEY_2]
+    assert any(p.code == ErrorCode.CFG_001 and KEY_8 in p.path for p in found.problems)
 
 
 def test_an_empty_module_directory_is_not_published(workspace):
@@ -499,3 +500,41 @@ def test_channel_not_found_has_the_groups_code(workspace):
         no_root.channel("nope")
 
     assert missing.value.code == unset.value.code == group_err.value.code
+
+
+# --- ULID keys (#1137) --------------------------------------------------------
+
+ULID_KEY = "01mahhb0e8wr7ksc8j61hcqqw0"
+
+
+@pytest.mark.parametrize("kind", ["agent", "graph"])
+def test_a_non_ulid_key_is_rejected_by_single_lookup_paths(workspace, kind):
+    catalog = Catalog.under(workspace)
+    path_of = catalog.agent_path if kind == "agent" else catalog.graph_path
+
+    with pytest.raises(AaestroError) as raised:
+        path_of("alpha")
+
+    assert raised.value.code == ErrorCode.VAL_002
+    assert path_of(ULID_KEY).name in {"manifest.yaml", f"{ULID_KEY}.yaml"}
+
+
+def test_the_agent_listing_reports_a_non_ulid_key_as_a_problem(workspace):
+    write(workspace / "agents" / ULID_KEY / "manifest.yaml", agent(ULID_KEY))
+    for name in ("alpha", "beta"):
+        write(workspace / "agents" / name / "manifest.yaml", agent(name))
+
+    listing = Catalog.under(workspace).agents()
+
+    assert set(listing.items) == {KEY_1, KEY_2, ULID_KEY}
+    assert {p.code for p in listing.problems} == {ErrorCode.VAL_002}
+    assert len(listing.problems) == 2  # alpha, beta
+
+
+def test_the_graph_listing_reports_a_non_ulid_key_as_a_problem(workspace):
+    (workspace / "graphs" / "alpha.yaml").write_text("x: 1\n", encoding="utf-8")
+
+    listing = Catalog.under(workspace).graphs()
+
+    assert listing.items == {}
+    assert [p.message for p in listing.problems] == ["declaration key must be a ULID"]

@@ -11,19 +11,20 @@ from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.core.topology import NodeSpec
 from aaestro.orchestrator.models import CatalogModels, resolve_node_model, with_recorded_overrides
+from tests.fixtures.keys import PLANNER, RESEARCHER
 from tests.fixtures.topologies import make_mission
 
 
 @pytest.fixture
 def catalog(tmp_path: Path) -> Catalog:
-    path = tmp_path / "agents" / "planner" / "manifest.yaml"
+    path = tmp_path / "agents" / PLANNER / "manifest.yaml"
     path.parent.mkdir(parents=True)
     path.write_text(
         yaml.safe_dump(
             {
                 "apiVersion": "aaestro/v1",
                 "kind": "Agent",
-                "metadata": {"name": "planner", "version": "0.1.0"},
+                "metadata": {"name": PLANNER, "version": "0.1.0"},
                 "spec": {
                     "model": {
                         "provider": "anthropic",
@@ -47,7 +48,7 @@ def catalog(tmp_path: Path) -> Catalog:
 
 
 def test_a_node_without_override_runs_the_manifest_model(catalog):
-    node = NodeSpec(id="p", agent="agents/planner@0.1.0")
+    node = NodeSpec(id="p", agent=f"agents/{PLANNER}@0.1.0")
 
     model = resolve_node_model(catalog, node)
 
@@ -57,7 +58,7 @@ def test_a_node_without_override_runs_the_manifest_model(catalog):
 
 def test_a_node_override_replaces_only_the_keys_it_names(catalog):
     node = NodeSpec.model_validate(
-        {"id": "p", "agent": "agents/planner@0.1.0", "model": {"name": "claude-opus-5"}}
+        {"id": "p", "agent": f"agents/{PLANNER}@0.1.0", "model": {"name": "claude-opus-5"}}
     )
 
     model = CatalogModels(catalog)(node)
@@ -78,11 +79,11 @@ def test_recorded_overrides_layer_over_the_node_and_keep_explicit_empties(catalo
         nodes=[
             {
                 "id": "planner",
-                "agent": "agents/planner@0.1.0",
+                "agent": f"agents/{PLANNER}@0.1.0",
                 "input_map": {"query": "state.query"},
                 "model": {"name": "claude-opus-5"},
             },
-            {"id": "researcher", "agent": "agents/researcher@0.1.0"},
+            {"id": "researcher", "agent": f"agents/{RESEARCHER}@0.1.0"},
         ]
     )
 

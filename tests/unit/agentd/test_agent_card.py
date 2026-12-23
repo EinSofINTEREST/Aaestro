@@ -15,9 +15,10 @@ from fastapi.testclient import TestClient
 
 from aaestro.agentd.__main__ import build_app, build_executor, load_manifest
 from aaestro.artifacts.tool import ARTIFACT_READ_TOOL
+from tests.fixtures.keys import RESEARCHER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RESEARCHER = REPO_ROOT / "agents" / "researcher" / "manifest.yaml"
+RESEARCHER_MANIFEST = REPO_ROOT / "agents" / RESEARCHER / "manifest.yaml"
 
 
 @pytest.fixture
@@ -25,7 +26,7 @@ async def served(monkeypatch):
     """표준 executor 로 세운 앱과 그 tool 목록."""
     monkeypatch.delenv("AAESTRO_EXECUTOR", raising=False)
     monkeypatch.setenv("AAESTRO_ROOT", str(REPO_ROOT))
-    manifest = load_manifest(RESEARCHER)
+    manifest = load_manifest(RESEARCHER_MANIFEST)
     executor = await build_executor(manifest)
     app = build_app(manifest, executor, tools=executor.tool_schemas)
     with TestClient(app) as client:

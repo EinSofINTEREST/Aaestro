@@ -30,13 +30,14 @@ from tests.e2e.test_stack import (
     requires_docker,
     wait_healthy,
 )
+from tests.fixtures.keys import FEED_MONITOR, PLANNER, RESEARCHER, WRITER
 
 pytestmark = pytest.mark.e2e
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # `--agent` 는 **에이전트 이름**으로 키를 잡는다 (노드 id 가 아니다) —
 # feed-monitor 의 watcher/classifier/notifier 노드가 각각 이들을 쓴다
-AGENT_PORTS = {"researcher": 18083, "planner": 18082, "writer": 18084}
+AGENT_PORTS = {RESEARCHER: 18083, PLANNER: 18082, WRITER: 18084}
 CONTROL_PORT = 18701
 CONTROL_TOKEN = "e2e-control-token"  # noqa: S105
 METRICS_PORT = 19701
@@ -114,7 +115,7 @@ def deployment(service_stack: dict[str, int], tmp_path) -> Iterator[dict]:
             "-m",
             "aaestro.cli",
             "run",
-            str(REPO_ROOT / "graphs" / "feed-monitor.yaml"),
+            str(REPO_ROOT / "graphs" / f"{FEED_MONITOR}.yaml"),
             "--service",
             "--run-id",
             run_id,
@@ -186,7 +187,7 @@ def test_a_running_service_is_visible_from_another_process(deployment):
         what="the service run appearing in the control plane",
     )
 
-    assert run["graph"] == "feed-monitor"
+    assert run["graph"] == FEED_MONITOR
     assert run["mode"] == "service"
 
 

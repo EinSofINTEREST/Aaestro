@@ -21,7 +21,16 @@ from aaestro.catalog import Catalog
 from aaestro.core.errors import ErrorCode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from tests.fixtures.access import KNOWLEDGE, STEWARD, access_workspace, agent, write
+from tests.fixtures.access import (
+    KNOWLEDGE,
+    LONER,
+    PEER,
+    STEWARD,
+    WORKER,
+    access_workspace,
+    agent,
+    write,
+)
 from tests.fixtures.waiting import until
 from tests.unit.egress.test_connect import basic, connect, echo_upstream, proxy_for, running
 
@@ -56,15 +65,15 @@ def bearer(token: str) -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
-REVOCATION = {"agent": "worker", "kind": "egress", "target": "api.x", "reason": "incident"}
+REVOCATION = {"agent": WORKER, "kind": "egress", "target": "api.x", "reason": "incident"}
 GRANT = {
-    "agent": "worker",
+    "agent": WORKER,
     "kind": "memory",
     "target": KNOWLEDGE,
     "mode": "ro",
     "ttl_s": 60,
     "reason": "needs facts",
-    "requested_by": "worker",
+    "requested_by": WORKER,
 }
 
 
@@ -73,7 +82,7 @@ GRANT = {
 
 async def test_the_operator_revokes_and_sees_the_record(api):
     created = await api.post("/v1/access/revocations", json=REVOCATION, headers=bearer(CONTROL))
-    view = await api.get("/v1/access/agents/worker", headers=bearer(CONTROL))
+    view = await api.get(f"/v1/access/agents/{WORKER}", headers=bearer(CONTROL))
 
     assert created.status_code == 201
     assert created.json()["effect"] == "deny" and created.json()["decided_by"] == "operator"
@@ -87,7 +96,7 @@ async def test_operator_routes_refuse_other_credentials(api, token):
     assert (
         await api.post("/v1/access/revocations", json=REVOCATION, headers=headers)
     ).status_code == 401
-    assert (await api.get("/v1/access/agents/worker", headers=headers)).status_code == 401
+    assert (await api.get(f"/v1/access/agents/{WORKER}", headers=headers)).status_code == 401
 
 
 async def test_lifting_ends_a_rule_without_deleting_it(api):
@@ -96,7 +105,7 @@ async def test_lifting_ends_a_rule_without_deleting_it(api):
     ).json()
 
     lifted = await api.delete(f"/v1/access/rules/{created['rule_id']}", headers=bearer(CONTROL))
-    view = (await api.get("/v1/access/agents/worker", headers=bearer(CONTROL))).json()
+    view = (await api.get(f"/v1/access/agents/{WORKER}", headers=bearer(CONTROL))).json()
 
     assert lifted.json()["lifted_at"] is not None
     assert view["rules"][0]["lifted_at"] is not None
@@ -133,7 +142,7 @@ async def test_a_non_finite_revocation_expiry_is_400_and_stores_nothing(api, reg
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == ErrorCode.VAL_002
-    assert registry.rules("worker") == []
+    assert registry.rules(WORKER) == []
 
 
 @pytest.mark.parametrize("literal", ["1e400", "Infinity", "NaN"])
@@ -149,7 +158,7 @@ async def test_a_non_finite_grant_ttl_is_400_and_grants_nothing(api, registry, l
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == ErrorCode.VAL_002
-    assert registry.rules("worker") == []
+    assert registry.rules(WORKER) == []
 
 
 # --- 권한 에이전트 --------------------------------------------------------------
@@ -164,13 +173,13 @@ async def test_the_permission_agent_grants_with_its_own_identity(api, registry):
     assert response.json()["decided_by"] == STEWARD
 
 
-@pytest.mark.parametrize("who", ["control", "enforcer", "worker", "none"])
+@pytest.mark.parametrize("who", ["control", "enforcer", WORKER, "none"])
 async def test_grants_refuse_anyone_but_a_permission_agent(api, registry, who):
     """운영자 토큰도 부여하지 못한다 — 넓히기는 권한 에이전트만 (01 Access Control 3)."""
     credentials = {
         "control": CONTROL,
         "enforcer": ENFORCER,
-        "worker": registry.issue_identity("worker", "dep-1"),
+        WORKER: registry.issue_identity(WORKER, "dep-1"),
         "none": None,
     }
     headers = bearer(credentials[who]) if credentials[who] else {}
@@ -183,14 +192,14 @@ async def test_grants_refuse_anyone_but_a_permission_agent(api, registry, who):
     else:
         assert response.status_code == 403
         assert response.json()["error"]["code"] in {ErrorCode.ACC_001, ErrorCode.ACC_003}
-    assert registry.rules("worker") == []
+    assert registry.rules(WORKER) == []
 
 
 # --- 강제 지점 ------------------------------------------------------------------
 
 
 async def test_an_enforcer_gets_a_decision_for_a_credential(api, registry):
-    worker = registry.issue_identity("worker", "dep-1")
+    worker = registry.issue_identity(WORKER, "dep-1")
     steward = registry.issue_identity(STEWARD, "dep-1")
     await api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
 
@@ -202,7 +211,7 @@ async def test_an_enforcer_gets_a_decision_for_a_credential(api, registry):
 
     body = response.json()
     assert body | {"version": 0, "valid_until": 0} == {
-        "agent": "worker",
+        "agent": WORKER,
         "decision": "allow",
         "decided_by": STEWARD,
         "version": 0,
@@ -240,12 +249,12 @@ async def test_a_mode_that_does_not_fit_the_kind_is_rejected(api, registry, path
 
     assert response.status_code == 400, response.text
     assert response.json()["error"]["code"] == "VAL_002"
-    assert not registry.rules("worker")
+    assert not registry.rules(WORKER)
 
 
 async def test_an_enforcer_asks_about_a_run_with_its_own_token_only(api, registry):
     """run 조회는 강제 지점 라우트다 — 모르는 신원 · 기록 없는 run 은 빈 답, 형식 오류는 VAL_002."""
-    worker = registry.issue_identity("worker", "dep-1")
+    worker = registry.issue_identity(WORKER, "dep-1")
 
     no_run = await api.post(
         "/v1/access/runs", json={"credential": worker, "run_id": "r-1"}, headers=bearer(ENFORCER)
@@ -262,7 +271,7 @@ async def test_an_enforcer_asks_about_a_run_with_its_own_token_only(api, registr
 
     assert no_run.status_code == 200
     assert (no_run.json()["agent"], no_run.json()["node"], no_run.json()["spaces"]) == (
-        "worker",
+        WORKER,
         False,
         {},
     )
@@ -273,7 +282,7 @@ async def test_an_enforcer_asks_about_a_run_with_its_own_token_only(api, registr
 
 
 async def test_an_enforcer_learns_who_a_credential_belongs_to(api, registry):
-    worker = registry.issue_identity("worker", "dep-1")
+    worker = registry.issue_identity(WORKER, "dep-1")
 
     known = await api.post(
         "/v1/access/identities", json={"credential": worker}, headers=bearer(ENFORCER)
@@ -285,7 +294,7 @@ async def test_an_enforcer_learns_who_a_credential_belongs_to(api, registry):
         "/v1/access/identities", json={"credential": worker}, headers=bearer(CONTROL)
     )
 
-    assert known.json()["agent"] == "worker"
+    assert known.json()["agent"] == WORKER
     assert known.json()["deployment_id"] == "dep-1", "강제 지점이 사이드카 주소를 계산한다 (#476)"
     assert unknown.status_code == 200 and unknown.json()["agent"] is None
     assert unknown.json()["deployment_id"] is None
@@ -306,7 +315,7 @@ async def test_the_control_plane_answers_sidecar_hosts_from_its_deployments(regi
         access=registry,
         enforcer_token=ENFORCER,
     )
-    worker = registry.issue_identity("worker", "dep-1")
+    worker = registry.issue_identity(WORKER, "dep-1")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://cp"
     ) as client:
@@ -314,7 +323,7 @@ async def test_the_control_plane_answers_sidecar_hosts_from_its_deployments(regi
             "/v1/access/identities", json={"credential": worker}, headers=bearer(ENFORCER)
         )
 
-    assert known.json()["sidecars"] == {"browser": "host-of-dep-1-worker"}
+    assert known.json()["sidecars"] == {"browser": f"host-of-dep-1-{WORKER}"}
 
 
 async def test_an_enforcer_learns_the_sidecar_hosts_of_the_identitys_deployment(registry):
@@ -331,7 +340,7 @@ async def test_an_enforcer_learns_the_sidecar_hosts_of_the_identitys_deployment(
 
     app = FastAPI()
     mount_access(app, APIRouter(), registry, enforcer_token=ENFORCER, sidecar_hosts=hosts)
-    worker = registry.issue_identity("worker", "dep-1")
+    worker = registry.issue_identity(WORKER, "dep-1")
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://cp"
     ) as client:
@@ -344,12 +353,12 @@ async def test_an_enforcer_learns_the_sidecar_hosts_of_the_identitys_deployment(
 
     assert known.json()["sidecars"] == {"browser": "aaestro-0123456789abcdef0123"}
     assert unknown.json()["sidecars"] == {}
-    assert asked == [("dep-1", "worker")]
+    assert asked == [("dep-1", WORKER)]
 
 
 EGRESS_GRANT = GRANT | {"kind": "egress", "target": "api.search.example.com"}
 EGRESS_GRANT.pop("mode")
-ASK = {"agent": "worker", "kind": "egress", "target": "api.search.example.com", "reason": "watch"}
+ASK = {"agent": WORKER, "kind": "egress", "target": "api.search.example.com", "reason": "watch"}
 
 
 async def egress_decision(api, credential: str) -> dict:
@@ -365,7 +374,7 @@ async def test_an_operator_ask_turns_an_allowed_target_into_ask_and_lifting_rest
     api, registry
 ):
     """#1071 — 운영자 ask 는 decisions 를 "ask" 로 만들고, 해제하면 다음 판정부터 allow 다."""
-    worker = registry.issue_identity("worker", "dep-1")
+    worker = registry.issue_identity(WORKER, "dep-1")
     steward = registry.issue_identity(STEWARD, "dep-1")
     await api.post("/v1/access/grants", json=EGRESS_GRANT, headers=bearer(steward))
     assert (await egress_decision(api, worker))["decision"] == "allow"
@@ -389,7 +398,7 @@ async def test_an_operator_ask_holds_the_connect_until_denied_and_lifting_reopen
     """
     # 기본 마감 (300초) 은 부여 ttl (60초) 보다 길다 — 매달리면 부여가 먼저 만료되므로 짧게 묶는다
     registry.ask_timeout_s = 10.0
-    worker = registry.issue_identity("worker", "dep-1")
+    worker = registry.issue_identity(WORKER, "dep-1")
     steward = registry.issue_identity(STEWARD, "dep-1")
     await api.post("/v1/access/grants", json=EGRESS_GRANT, headers=bearer(steward))
     access = AccessClient(
@@ -403,7 +412,7 @@ async def test_an_operator_ask_holds_the_connect_until_denied_and_lifting_reopen
 
     async def call(port: int) -> tuple[int, str]:
         status, head, _, writer = await connect(
-            port, "api.search.example.com:443", basic("worker", worker)
+            port, "api.search.example.com:443", basic(WORKER, worker)
         )
         writer.close()
         return status, head
@@ -446,7 +455,7 @@ async def test_an_operator_ask_holds_the_connect_until_denied_and_lifting_reopen
     assert created.status_code == 201
     assert allowed == 200
     assert [(p["agent"], p["kind"], p["target"]) for p in pending["pending"]] == [
-        ("worker", "egress", "api.search.example.com")
+        (WORKER, "egress", "api.search.example.com")
     ]
     assert held_without_answer, "ask 인 목적지가 보류되지 않고 바로 답했다"
     assert decided.status_code == 200 and decided.json()["status"] == "denied"
@@ -461,7 +470,7 @@ async def test_an_operator_ask_holds_the_connect_until_denied_and_lifting_reopen
 
 
 async def test_an_ask_on_an_unallowed_target_still_answers_deny(api, registry):
-    worker = registry.issue_identity("worker", "dep-1")
+    worker = registry.issue_identity(WORKER, "dep-1")
 
     await api.post("/v1/access/asks", json=ASK, headers=bearer(CONTROL))
 
@@ -470,7 +479,7 @@ async def test_an_ask_on_an_unallowed_target_still_answers_deny(api, registry):
 
 @pytest.mark.parametrize(
     ("kind", "target"),
-    [("memory", KNOWLEDGE), ("a2a", "loner"), ("model", "anthropic"), ("decision", "jev")],
+    [("memory", KNOWLEDGE), ("a2a", LONER), ("model", "anthropic"), ("decision", "jev")],
 )
 async def test_asking_a_kind_that_cannot_be_held_is_400(api, registry, kind, target):
     response = await api.post(
@@ -479,7 +488,7 @@ async def test_asking_a_kind_that_cannot_be_held_is_400(api, registry, kind, tar
 
     assert response.status_code == 400
     assert response.json()["error"]["code"] == ErrorCode.VAL_002
-    assert registry.rules("worker") == []
+    assert registry.rules(WORKER) == []
 
 
 @pytest.mark.parametrize("token", [None, ENFORCER, "wrong"])
@@ -487,7 +496,7 @@ async def test_the_ask_route_refuses_other_credentials(api, registry, token):
     headers = bearer(token) if token else {}
 
     assert (await api.post("/v1/access/asks", json=ASK, headers=headers)).status_code == 401
-    assert registry.rules("worker") == []
+    assert registry.rules(WORKER) == []
 
 
 async def test_an_unknown_credential_is_a_cacheable_deny(api):
@@ -544,29 +553,25 @@ async def test_without_a_registry_the_routes_do_not_exist():
 async def test_an_agent_gets_a_ticket_and_the_callee_verifies_it_with_its_own_identity(
     api, registry
 ):
-    caller = registry.issue_identity("worker", "dep-1")
-    callee = registry.issue_identity("peer", "dep-1")
+    caller = registry.issue_identity(WORKER, "dep-1")
+    callee = registry.issue_identity(PEER, "dep-1")
 
-    issued = await api.post(
-        "/v1/access/a2a/tickets", json={"callee": "peer"}, headers=bearer(caller)
-    )
+    issued = await api.post("/v1/access/a2a/tickets", json={"callee": PEER}, headers=bearer(caller))
     verified = await api.post(
         "/v1/access/a2a/verify", json={"ticket": issued.json()["ticket"]}, headers=bearer(callee)
     )
 
     assert issued.status_code == 201, issued.text
     body = verified.json()
-    assert body["agent"] == "worker"
+    assert body["agent"] == WORKER
     assert body["decision"] == "deny", "이 작업공간에는 연결 선언이 없다 — 표는 허가가 아니다"
 
 
 async def test_the_callee_asks_whether_the_ticket_holder_is_in_a_run(api, registry):
     """레지스트리에 run 기록이 없으면 노드도 없다 — 거절이 아니라 ``node: false`` (#765)."""
-    caller = registry.issue_identity("worker", "dep-1")
-    callee = registry.issue_identity("peer", "dep-1")
-    issued = await api.post(
-        "/v1/access/a2a/tickets", json={"callee": "peer"}, headers=bearer(caller)
-    )
+    caller = registry.issue_identity(WORKER, "dep-1")
+    callee = registry.issue_identity(PEER, "dep-1")
+    issued = await api.post("/v1/access/a2a/tickets", json={"callee": PEER}, headers=bearer(caller))
     ticket = issued.json()["ticket"]
 
     answered = await api.post(
@@ -580,7 +585,7 @@ async def test_the_callee_asks_whether_the_ticket_holder_is_in_a_run(api, regist
     )
 
     assert answered.status_code == 200, answered.text
-    assert answered.json()["agent"] == "worker"
+    assert answered.json()["agent"] == WORKER
     assert answered.json()["node"] is False
     assert answered.json()["valid_until"] == issued.json()["expires_at"]
     assert forged.json() == {
@@ -599,7 +604,7 @@ async def test_the_registry_accepts_exactly_the_ticket_length_the_callee_guard_l
     """피호출자 guard 의 상한 (MAX_TICKET_CHARS) 과 레지스트리의 상한이 같다 (#728)."""
     from aaestro.protocols.a2a.tickets import MAX_TICKET_CHARS
 
-    callee = registry.issue_identity("peer", "dep-1")
+    callee = registry.issue_identity(PEER, "dep-1")
 
     async def verify(size: int) -> int:
         response = await api.post(
@@ -614,7 +619,7 @@ async def test_the_registry_accepts_exactly_the_ticket_length_the_callee_guard_l
 @pytest.mark.parametrize(
     ("path", "body"),
     [
-        ("/v1/access/a2a/tickets", {"callee": "peer"}),
+        ("/v1/access/a2a/tickets", {"callee": PEER}),
         ("/v1/access/a2a/verify", {"ticket": "anything"}),
         ("/v1/access/a2a/runs", {"ticket": "anything", "run_id": "run-1"}),
     ],
@@ -633,7 +638,7 @@ async def test_ticket_routes_take_only_an_agent_identity(api, path, body, token)
 
 
 async def test_the_change_feed_takes_an_enforcer_token_or_a_live_agent_identity(api, registry):
-    agent = registry.issue_identity("worker", "dep-1")
+    agent = registry.issue_identity(WORKER, "dep-1")
     url = "/v1/access/changes?wait_s=0"
 
     assert (await api.get(url, headers=bearer(ENFORCER))).status_code == 200
@@ -650,22 +655,22 @@ async def test_the_operator_view_shows_declarations_ceilings_and_recent_denials(
     from aaestro.access.baselines import DecisionBaseline, EgressBaseline, ModelBaseline
     from aaestro.access.model import ResourceKind
 
-    worker = agent("worker", "research")
+    worker = agent(WORKER, "research")
     worker["spec"]["decision"] = {
         "provider": "jev",
         "model": "jev-1.13",
         "sets": [{"ref": "decisionsets/triage@0.1.0", "as": "triage"}],
     }
-    write(tmp_path / "agents" / "worker" / "manifest.yaml", worker)
+    write(tmp_path / "agents" / WORKER / "manifest.yaml", worker)
     registry.baselines = {
         ResourceKind.EGRESS: EgressBaseline(registry.catalog),
         ResourceKind.MODEL: ModelBaseline(registry.catalog),
         ResourceKind.DECISION: DecisionBaseline(registry.catalog),
     }
-    registry.decide("worker", ResourceKind.EGRESS, "evil.example.com")
-    registry.decide("worker", ResourceKind.MODEL, "anthropic")
+    registry.decide(WORKER, ResourceKind.EGRESS, "evil.example.com")
+    registry.decide(WORKER, ResourceKind.MODEL, "anthropic")
 
-    view = (await api.get("/v1/access/agents/worker", headers=bearer(CONTROL))).json()
+    view = (await api.get(f"/v1/access/agents/{WORKER}", headers=bearer(CONTROL))).json()
 
     assert {"kind": "model", "target": "anthropic", "mode": None} in view["declared"]
     assert {"kind": "decision", "target": "jev", "mode": None} in view["declared"]

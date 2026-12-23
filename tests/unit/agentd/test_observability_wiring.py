@@ -13,9 +13,10 @@ from prometheus_client import CollectorRegistry, generate_latest
 
 from aaestro.agentd.__main__ import build_executor, load_manifest
 from aaestro.observability.metrics import Metrics
+from tests.fixtures.keys import RESEARCHER
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-RESEARCHER = REPO_ROOT / "agents" / "researcher" / "manifest.yaml"
+RESEARCHER_MANIFEST = REPO_ROOT / "agents" / RESEARCHER / "manifest.yaml"
 
 
 @pytest.fixture(autouse=True)
@@ -28,7 +29,7 @@ def _standard_path(monkeypatch):
 async def test_executor_receives_the_registry():
     metrics = Metrics(registry=CollectorRegistry())
 
-    executor = await build_executor(load_manifest(RESEARCHER), metrics=metrics)
+    executor = await build_executor(load_manifest(RESEARCHER_MANIFEST), metrics=metrics)
 
     assert executor._services.telemetry is not None
 
@@ -37,17 +38,17 @@ async def test_labels_come_from_the_manifest():
     """빈 문자열로 남으면 그룹별·모델별 집계가 무의미해진다."""
     metrics = Metrics(registry=CollectorRegistry())
 
-    executor = await build_executor(load_manifest(RESEARCHER), metrics=metrics)
+    executor = await build_executor(load_manifest(RESEARCHER_MANIFEST), metrics=metrics)
 
     telemetry = executor._services.telemetry
-    assert telemetry._agent == "researcher"
+    assert telemetry._agent == RESEARCHER
     assert telemetry._group == "research"
     assert telemetry._provider == "anthropic"
     assert telemetry._model
 
 
 async def test_executor_works_without_metrics():
-    executor = await build_executor(load_manifest(RESEARCHER))
+    executor = await build_executor(load_manifest(RESEARCHER_MANIFEST))
 
     assert executor._services.telemetry is None
 
@@ -80,11 +81,11 @@ async def test_recorded_metrics_reach_the_exposed_registry():
     registry = CollectorRegistry()
     metrics = Metrics(registry=registry)
 
-    executor = await build_executor(load_manifest(RESEARCHER), metrics=metrics)
+    executor = await build_executor(load_manifest(RESEARCHER_MANIFEST), metrics=metrics)
     executor._services.telemetry.task_finished(status="completed", duration_s=0.01)
 
     scraped = generate_latest(registry).decode("utf-8")
-    assert 'aaestro_agent_tasks_total{agent="researcher"' in scraped
+    assert f'aaestro_agent_tasks_total{{agent="{RESEARCHER}"' in scraped
     assert 'group="research"' in scraped
 
 
@@ -98,7 +99,7 @@ async def test_injected_endpoint_becomes_memory_access(monkeypatch):
     monkeypatch.setenv(MEMORY_URL_ENV, "http://memory:8080")
     monkeypatch.setenv(MEMORY_TOKEN_ENV, "opaque")
 
-    executor = await build_executor(load_manifest(RESEARCHER))
+    executor = await build_executor(load_manifest(RESEARCHER_MANIFEST))
 
     assert isinstance(executor.binding.tools.memory, HttpMemoryAccess)
     assert executor.binding.tools.memory.token == "opaque"
@@ -111,7 +112,7 @@ async def test_without_an_endpoint_there_is_no_memory_access(monkeypatch):
     monkeypatch.delenv(MEMORY_URL_ENV, raising=False)
     monkeypatch.delenv(MEMORY_TOKEN_ENV, raising=False)
 
-    executor = await build_executor(load_manifest(RESEARCHER))
+    executor = await build_executor(load_manifest(RESEARCHER_MANIFEST))
 
     assert executor.binding.tools.memory is None
 
@@ -126,7 +127,7 @@ async def test_memory_search_is_advertised_once_access_exists(monkeypatch):
 
     monkeypatch.setenv(MEMORY_URL_ENV, "http://memory:8080")
     monkeypatch.setenv(MEMORY_TOKEN_ENV, "opaque")
-    doc = yaml.safe_load(RESEARCHER.read_text("utf-8"))
+    doc = yaml.safe_load(RESEARCHER_MANIFEST.read_text("utf-8"))
     doc["spec"]["memory"] = {
         "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm"}]
     }
@@ -155,7 +156,7 @@ async def test_the_assembly_fills_every_declared_collaborator(monkeypatch, tmp_p
     monkeypatch.setenv("AAESTRO_MEMORY_URL", "http://memory.test")
     monkeypatch.setenv("AAESTRO_MEMORY_TOKEN", "opaque-token")
 
-    executor = await build_executor(load_manifest(RESEARCHER), metrics=Metrics())
+    executor = await build_executor(load_manifest(RESEARCHER_MANIFEST), metrics=Metrics())
 
     services = executor._services
     assert services.telemetry is not None, "telemetry 미배선 — 집계가 조용히 멈춘다"
@@ -169,6 +170,6 @@ async def test_the_assembly_turns_on_model_retry(monkeypatch):
     monkeypatch.setenv("AAESTRO_ROOT", ".")
     monkeypatch.setenv("AAESTRO_EXECUTOR", "")
 
-    executor = await build_executor(load_manifest(RESEARCHER))
+    executor = await build_executor(load_manifest(RESEARCHER_MANIFEST))
 
     assert executor._chain.retry_policies, "재시도 정책이 정의만 되고 켜지지 않았다"

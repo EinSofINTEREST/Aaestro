@@ -15,6 +15,7 @@ from aaestro.deploy import ValidationReport, validate_deployment
 from aaestro.modules.registry import ModuleRegistry
 from aaestro.modules.skillpack import SkillpackLoader
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.keys import PLANNER
 
 PROMPTSET_REF = "promptsets/test@0.1.0"
 
@@ -108,7 +109,7 @@ def authored(root: Path, refs: list[str]) -> ValidationReport:
     for name in ("agents", "graphs", "groups"):
         shutil.copytree(REPO_ROOT / name, root / name)
     shutil.copytree(REPO_ROOT / "modules", root / "modules", dirs_exist_ok=True)
-    path = root / "agents" / "planner" / "manifest.yaml"
+    path = root / "agents" / PLANNER / "manifest.yaml"
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     doc["spec"]["skillpacks"] = [{"ref": r} for r in refs]
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")

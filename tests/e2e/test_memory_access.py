@@ -33,12 +33,13 @@ from tests.e2e.conftest import (
     write_config,
 )
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import RESEARCH_PIPELINE, RESEARCHER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
 MEMORY = "aaestro-e2e-memory-registry"
 MEMORY_ALIAS = "memory-registry"
-LONGTERM = "local:researcher:longterm"
+LONGTERM = f"local:{RESEARCHER}:longterm"
 KNOWLEDGE = "group:research:knowledge"
 ORG = "global:global:org"
 
@@ -115,13 +116,11 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
 
 
 def call(op: str, alias: str, space: str) -> int:
-    return int(
-        docker("exec", agent_container("researcher"), "python", "-c", CALL, op, alias, space)
-    )
+    return int(docker("exec", agent_container(RESEARCHER), "python", "-c", CALL, op, alias, space))
 
 
 def started_at() -> str:
-    return docker("inspect", "-f", "{{.State.StartedAt}}", agent_container("researcher"))
+    return docker("inspect", "-f", "{{.State.StartedAt}}", agent_container(RESEARCHER))
 
 
 def becomes(expected: int, op: str, alias: str, space: str, *, what: str) -> None:
@@ -129,7 +128,7 @@ def becomes(expected: int, op: str, alias: str, space: str, *, what: str) -> Non
 
 
 def test_memory_permissions_change_under_a_running_agent(plane):
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
     started = started_at()
     assert call("append", "longterm", LONGTERM) == 200, "선언된 local space 에 쓰지 못했다"
@@ -139,7 +138,7 @@ def test_memory_permissions_change_under_a_running_agent(plane):
     status, revoked = api(
         "POST",
         "/v1/access/revocations",
-        {"agent": "researcher", "kind": "memory", "target": LONGTERM, "reason": "e2e"},
+        {"agent": RESEARCHER, "kind": "memory", "target": LONGTERM, "reason": "e2e"},
     )
     assert status == 201, revoked
     becomes(401, "append", "longterm", LONGTERM, what="append refused after revocation")
@@ -152,7 +151,7 @@ def test_memory_permissions_change_under_a_running_agent(plane):
         "POST",
         "/v1/access/revocations",
         {
-            "agent": "researcher",
+            "agent": RESEARCHER,
             "kind": "memory",
             "target": KNOWLEDGE,
             "mode": "rw",

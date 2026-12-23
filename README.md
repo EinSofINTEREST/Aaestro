@@ -132,22 +132,22 @@ Running a graph needs the address of each agent's Control API — the orchestrat
 guesses where an agent lives. Against the E2E stack:
 
 ```bash
-export AAESTRO_AGENT_TOKEN_PLANNER=e2e-token-planner
-export AAESTRO_AGENT_TOKEN_RESEARCHER=e2e-token-researcher
-export AAESTRO_AGENT_TOKEN_WRITER=e2e-token-writer
+export AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0=e2e-token-01mahhb0e8wr7ksc8j61hcqqw0
+export AAESTRO_AGENT_TOKEN_01MAHHB0EAER0T736VV14KTCTF=e2e-token-01mahhb0eaer0t736vv14ktctf
+export AAESTRO_AGENT_TOKEN_01MAHHB0EC1FE7JHZ6V2HB62SG=e2e-token-01mahhb0ec1fe7jhz6v2hb62sg
 
 # mission run — terminates at END and prints the final state
-uv run aaestro run graphs/research-pipeline.yaml \
+uv run aaestro run graphs/01mahhb0eqs7775ke3eyh7cr37.yaml \
   --input '{"query": "aaestro architecture"}' \
-  --agent planner=http://127.0.0.1:18082 \
-  --agent researcher=http://127.0.0.1:18083 \
-  --agent writer=http://127.0.0.1:18084
+  --agent 01mahhb0e8wr7ksc8j61hcqqw0=http://127.0.0.1:18082 \
+  --agent 01mahhb0eaer0t736vv14ktctf=http://127.0.0.1:18083 \
+  --agent 01mahhb0ec1fe7jhz6v2hb62sg=http://127.0.0.1:18084
 
 # service run — perpetual loop, bounded here so it terminates
-uv run aaestro run graphs/feed-monitor.yaml --service --iterations 2 \
-  --agent researcher=http://127.0.0.1:18083 \
-  --agent planner=http://127.0.0.1:18082 \
-  --agent writer=http://127.0.0.1:18084
+uv run aaestro run graphs/01mahhb0ehs2zmpt23xmn5c2r1.yaml --service --iterations 2 \
+  --agent 01mahhb0eaer0t736vv14ktctf=http://127.0.0.1:18083 \
+  --agent 01mahhb0e8wr7ksc8j61hcqqw0=http://127.0.0.1:18082 \
+  --agent 01mahhb0ec1fe7jhz6v2hb62sg=http://127.0.0.1:18084
 ```
 
 A service run without `--iterations` runs until interrupted; `Ctrl-C` requests a drain, so
@@ -160,7 +160,7 @@ out of band so credentials never land in a file:
 ```bash
 AAESTRO_ENV=prod \
 AAESTRO_ORCHESTRATOR__CHECKPOINTER_URL=postgresql://user:pass@host:5432/aaestro \
-  uv run aaestro run graphs/research-pipeline.yaml --agent ...
+  uv run aaestro run graphs/01mahhb0eqs7775ke3eyh7cr37.yaml --agent ...
 ```
 
 With a durable backend, re-running the same `--run-id` resumes that run from its last

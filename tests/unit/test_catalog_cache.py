@@ -16,7 +16,8 @@ import yaml
 from aaestro import catalog as catalog_module
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
-from tests.fixtures.access import access_workspace, age, agent, write
+from tests.fixtures.access import LONER, PEER, WORKER, access_workspace, age, agent, write
+from tests.fixtures.keys import KEY_4, RESEARCH_PIPELINE
 from tests.fixtures.topologies import mission_dict
 
 
@@ -41,15 +42,15 @@ def reads(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     return seen
 
 
-def _manifest(workspace: Path, name: str = "worker") -> Path:
+def _manifest(workspace: Path, name: str = WORKER) -> Path:
     return workspace / "agents" / name / "manifest.yaml"
 
 
 def test_an_unchanged_declaration_is_parsed_once(workspace, reads):
     catalog = Catalog.under(workspace)
 
-    first = catalog.agent("worker")
-    second = catalog.agent("worker")
+    first = catalog.agent(WORKER)
+    second = catalog.agent(WORKER)
     catalog.group("research")
     catalog.group("research")
 
@@ -61,7 +62,7 @@ def test_an_unchanged_declaration_is_parsed_once(workspace, reads):
 def test_a_same_length_edit_with_only_mtime_ns_changed_is_seen(workspace, reads):
     catalog = Catalog.under(workspace)
     path = _manifest(workspace)
-    assert catalog.agent("worker").spec.model.name == "claude-sonnet-5"
+    assert catalog.agent(WORKER).spec.model.name == "claude-sonnet-5"
     before = path.stat()
 
     text = path.read_text(encoding="utf-8").replace("claude-sonnet-5", "claude-sonnet-6")
@@ -70,18 +71,18 @@ def test_a_same_length_edit_with_only_mtime_ns_changed_is_seen(workspace, reads)
     os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns + 1))
     assert path.stat().st_size == before.st_size
 
-    assert catalog.agent("worker").spec.model.name == "claude-sonnet-6"
+    assert catalog.agent(WORKER).spec.model.name == "claude-sonnet-6"
     assert len(reads) == 2
 
 
 def test_an_atomic_replace_is_seen(workspace, reads):
     catalog = Catalog.under(workspace)
     path = _manifest(workspace)
-    catalog.agent("worker")
+    catalog.agent(WORKER)
     before = path.stat()
 
     replacement = path.with_suffix(".tmp")
-    write(replacement, agent("worker", "analysts"))  # "research" 와 같은 길이
+    write(replacement, agent(WORKER, "analysts"))  # "research" 와 같은 길이
     os.utime(replacement, ns=(before.st_atime_ns, before.st_mtime_ns))
     replacement.replace(path)
 
@@ -94,7 +95,7 @@ def test_an_atomic_replace_is_seen(workspace, reads):
     assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns), (
         "inode 만 다르다"
     )
-    assert catalog.agent("worker").metadata.group == "analysts"
+    assert catalog.agent(WORKER).metadata.group == "analysts"
 
 
 def test_a_just_written_declaration_is_not_cached(workspace, reads):
@@ -103,8 +104,8 @@ def test_a_just_written_declaration_is_not_cached(workspace, reads):
     now = time.time_ns()
     os.utime(path, ns=(now, now))
 
-    catalog.agent("worker")
-    catalog.agent("worker")
+    catalog.agent(WORKER)
+    catalog.agent(WORKER)
 
     assert len(reads) == 2, "같은 tick 안의 같은 길이 편집을 놓치지 않게 매번 읽는다"
     assert catalog._parsed == {}
@@ -116,42 +117,42 @@ def test_a_declaration_older_than_the_window_is_cached(workspace, reads):
     then = time.time_ns() - int((catalog_module.RECENT_WRITE_WINDOW_S + 1) * 1e9)
     os.utime(path, ns=(then, then))
 
-    catalog.agent("worker")
-    catalog.agent("worker")
+    catalog.agent(WORKER)
+    catalog.agent(WORKER)
 
     assert len(reads) == 1
 
 
 @pytest.mark.parametrize("warm", [False, True], ids=["cold", "warm"])
 def test_a_linked_alias_fails_the_name_check_whatever_was_read_before(workspace, warm):
-    (workspace / "agents" / "alias").symlink_to("worker")
+    (workspace / "agents" / KEY_4).symlink_to(WORKER)
     (workspace / "groups" / "alias.yaml").symlink_to("research.yaml")
     catalog = Catalog.under(workspace)
     if warm:
-        catalog.agent("worker")
+        catalog.agent(WORKER)
         catalog.group("research")
 
-    for lookup in (catalog.agent, catalog.group):
+    for lookup, alias in ((catalog.agent, KEY_4), (catalog.group, "alias")):
         with pytest.raises(AaestroError) as exc_info:
-            lookup("alias")
+            lookup(alias)
         assert exc_info.value.code == ErrorCode.VAL_002
 
 
 def test_mutating_a_returned_graph_does_not_reach_the_next_lookup(tmp_path, reads):
-    write(tmp_path / "graphs" / "research-pipeline.yaml", mission_dict())
+    write(tmp_path / "graphs" / f"{RESEARCH_PIPELINE}.yaml", mission_dict())
     age(tmp_path)
     catalog = Catalog.under(tmp_path)
 
     for _ in range(2):  # 담을 때 돌려준 객체, 꺼낼 때 돌려준 객체 둘 다
-        returned = catalog.graph("research-pipeline")
+        returned = catalog.graph(RESEARCH_PIPELINE)
         returned.spec.nodes[0].input_map["query"] = "state.tampered"
         returned.spec.nodes[0].input_map["extra"] = "state.extra"
 
-    assert catalog.graph("research-pipeline").spec.nodes[0].input_map == {"query": "state.query"}
+    assert catalog.graph(RESEARCH_PIPELINE).spec.nodes[0].input_map == {"query": "state.query"}
     assert len(reads) == 1, "캐시는 그대로 쓰인다"
 
 
-@pytest.mark.parametrize(("lookup", "name"), [("agent", "worker"), ("group", "research")])
+@pytest.mark.parametrize(("lookup", "name"), [("agent", WORKER), ("group", "research")])
 def test_mutating_a_returned_declaration_does_not_reach_the_next_lookup(workspace, lookup, name):
     """매니페스트 · 그룹은 지금 중첩 dict · list 가 없다 — frozen 을 우회한 쓰기로 본다."""
     catalog = Catalog.under(workspace)
@@ -165,11 +166,11 @@ def test_mutating_a_returned_declaration_does_not_reach_the_next_lookup(workspac
 
 def test_a_deleted_declaration_is_not_found_and_leaves_no_entry(workspace):
     catalog = Catalog.under(workspace)
-    catalog.agent("worker")
+    catalog.agent(WORKER)
     _manifest(workspace).unlink()
 
     with pytest.raises(AaestroError) as exc_info:
-        catalog.agent("worker")
+        catalog.agent(WORKER)
 
     assert exc_info.value.code == ErrorCode.NF_001
     assert catalog._parsed == {}
@@ -192,13 +193,13 @@ def test_failures_are_not_cached(workspace, reads, content, code):
 
     for _ in range(2):
         with pytest.raises(AaestroError) as exc_info:
-            catalog.agent("worker")
+            catalog.agent(WORKER)
         assert exc_info.value.code == code
     assert len(reads) == 2, "실패는 매번 다시 읽는다"
     assert catalog._parsed == {}
 
     path.write_text(good, encoding="utf-8")
-    assert catalog.agent("worker").name == "worker"
+    assert catalog.agent(WORKER).name == WORKER
 
 
 def test_an_oversized_declaration_is_not_cached(workspace, reads, monkeypatch):
@@ -209,7 +210,7 @@ def test_an_oversized_declaration_is_not_cached(workspace, reads, monkeypatch):
 
     for _ in range(2):
         with pytest.raises(AaestroError) as exc_info:
-            catalog.agent("worker")
+            catalog.agent(WORKER)
         assert exc_info.value.code == ErrorCode.CFG_001
     assert len(reads) == 2
 
@@ -220,7 +221,7 @@ def test_a_name_mismatch_is_not_cached(workspace, reads):
 
     for _ in range(2):
         with pytest.raises(AaestroError):
-            catalog.agent("worker")
+            catalog.agent(WORKER)
     assert len(reads) == 2
 
 
@@ -228,7 +229,7 @@ def test_the_cache_is_bounded(workspace, monkeypatch):
     monkeypatch.setattr(catalog_module, "PARSED_CACHE_LIMIT", 2)
     catalog = Catalog.under(workspace)
 
-    for name in ("worker", "peer", "loner"):
+    for name in (WORKER, PEER, LONER):
         catalog.agent(name)
 
     assert len(catalog._parsed) <= 2
@@ -236,6 +237,6 @@ def test_the_cache_is_bounded(workspace, monkeypatch):
 
 def test_the_cache_does_not_change_equality(workspace):
     warm = Catalog.under(workspace)
-    warm.agent("worker")
+    warm.agent(WORKER)
 
     assert warm == Catalog.under(workspace)

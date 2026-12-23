@@ -22,6 +22,7 @@ from typing import Any
 import pytest
 
 from aaestro.cli.main import agent_token_env
+from tests.fixtures.keys import ECHO
 
 pytestmark = pytest.mark.e2e
 
@@ -39,7 +40,7 @@ def agent_token(name: str) -> str:
     return os.environ.get(agent_token_env(name)) or f"e2e-token-{name}"
 
 
-AGENT_TOKEN = agent_token("echo")
+AGENT_TOKEN = agent_token(ECHO)
 DOCKER_BIN = shutil.which("docker")
 
 
@@ -251,7 +252,7 @@ def test_card_is_served(stack):
 
     card = fetch(f"{ECHO_URL}/v1/card")
 
-    assert card["name"] == "echo"
+    assert card["name"] == ECHO
 
 
 @requires_docker
@@ -283,7 +284,7 @@ def test_another_agents_token_is_rejected(stack):
     assert wait_healthy(planner_url)
 
     with pytest.raises(urllib.error.HTTPError) as exc_info:
-        fetch(f"{planner_url}/v1/invoke", direct_task({"msg": "x"}), token=agent_token("echo"))
+        fetch(f"{planner_url}/v1/invoke", direct_task({"msg": "x"}), token=agent_token(ECHO))
 
     assert exc_info.value.code == 401
 

@@ -14,6 +14,7 @@ from aaestro.runtime import tasks as tasks_module
 from aaestro.runtime.control import NO_ROUTE
 from aaestro.runtime.lifecycle import AgentState
 from aaestro.runtime.tasks import ReplicaTasks
+from tests.fixtures.keys import ECHO
 
 NOW = datetime(2026, 12, 10, tzinfo=UTC)
 
@@ -119,7 +120,7 @@ async def _echo(*deployments: str, replicas: int = 1):
 async def _with_clients(*clients: FakeClient):
     """한 배포에 레플리카 len(clients) 개 — 차례로 대역 클라이언트를 끼운다."""
     launcher = await _echo("dep-a", replicas=len(clients))
-    for launched, client in zip(launcher.replicas_of("echo"), clients, strict=True):
+    for launched, client in zip(launcher.replicas_of(ECHO), clients, strict=True):
         launched.client = client  # type: ignore[assignment]
     return launcher
 
@@ -127,7 +128,7 @@ async def _with_clients(*clients: FakeClient):
 async def test_list_tasks_merges_both_replicas():
     first = FakeClient([progress("r-a", "t-1")])
     second = FakeClient([progress("r-b", "t-2"), progress("r-c", "t-3")])
-    listing = await ReplicaTasks(await _with_clients(first, second)).list_tasks("echo")
+    listing = await ReplicaTasks(await _with_clients(first, second)).list_tasks(ECHO)
 
     assert [(t.ref, t.deployment_id, t.replica) for t in listing.tasks] == [
         ("r-a", "dep-a", 0),
@@ -146,7 +147,7 @@ async def test_list_tasks_sorts_failures_and_keeps_the_rest(monkeypatch):
         FakeClient(failure=_not_found(codeless=True)),
         FakeClient(failure=_unhealthy()),
     )
-    listing = await ReplicaTasks(await _with_clients(*clients)).list_tasks("echo")
+    listing = await ReplicaTasks(await _with_clients(*clients)).list_tasks(ECHO)
 
     assert [t.ref for t in listing.tasks] == ["r-a"]
     assert [(r.replica, r.error_code) for r in listing.unreachable] == [
@@ -162,7 +163,7 @@ async def test_steer_posts_only_to_the_replica_running_the_ref():
     tasks = ReplicaTasks(await _with_clients(first, second))
 
     with capture_logs() as logs:
-        receipt = await tasks.steer("echo", "r-b", "turn left", by="ops", steer_id="s-1")
+        receipt = await tasks.steer(ECHO, "r-b", "turn left", by="ops", steer_id="s-1")
 
     assert (receipt.task_id, receipt.deployment_id, receipt.replica) == ("t-2", "dep-a", 1)
     assert receipt.supported is True
@@ -178,7 +179,7 @@ async def test_steer_unknown_ref_is_nf_001_with_counts():
     tasks = ReplicaTasks(await _with_clients(*clients))
 
     with pytest.raises(AaestroError) as caught:
-        await tasks.steer("echo", "r-zzz", "x", by="ops", steer_id="s-1")
+        await tasks.steer(ECHO, "r-zzz", "x", by="ops", steer_id="s-1")
 
     assert caught.value.code == ErrorCode.NF_001
     assert caught.value.details == {"unreachable": 1, "agentd_outdated": 0}
@@ -189,7 +190,7 @@ async def test_steer_malformed_steer_id_is_val_002_without_the_value():
     tasks = ReplicaTasks(await _with_clients(FakeClient()))
 
     with pytest.raises(AaestroError) as caught:
-        await tasks.steer("echo", "r-a", "x", by="ops", steer_id="bad\nid")
+        await tasks.steer(ECHO, "r-a", "x", by="ops", steer_id="bad\nid")
 
     assert caught.value.code == ErrorCode.VAL_002
     assert caught.value.details["field"] == "steer_id"
@@ -198,7 +199,7 @@ async def test_steer_malformed_steer_id_is_val_002_without_the_value():
 
 async def test_steer_record_finds_the_owning_replica():
     clients = (FakeClient(), FakeClient(records={"s-1": record("s-1")}))
-    lookup = await ReplicaTasks(await _with_clients(*clients)).steer_record("echo", "s-1")
+    lookup = await ReplicaTasks(await _with_clients(*clients)).steer_record(ECHO, "s-1")
 
     assert lookup.record is not None
     assert (lookup.deployment_id, lookup.replica) == ("dep-a", 1)
@@ -208,14 +209,14 @@ async def test_steer_record_missing_everywhere_is_nf_001():
     tasks = ReplicaTasks(await _with_clients(FakeClient(), FakeClient()))
 
     with pytest.raises(AaestroError) as caught:
-        await tasks.steer_record("echo", "s-1")
+        await tasks.steer_record(ECHO, "s-1")
 
     assert caught.value.code == ErrorCode.NF_001
 
 
 async def test_steer_record_unknown_when_a_replica_did_not_answer():
     clients = (FakeClient(), FakeClient(failure=_not_found(codeless=True)))
-    lookup = await ReplicaTasks(await _with_clients(*clients)).steer_record("echo", "s-1")
+    lookup = await ReplicaTasks(await _with_clients(*clients)).steer_record(ECHO, "s-1")
 
     assert lookup.record is None
     assert [r.replica for r in lookup.agentd_outdated] == [1]
@@ -225,7 +226,7 @@ async def test_several_deployments_need_a_selector():
     tasks = ReplicaTasks(await _echo("dep-a", "dep-b"))
 
     with pytest.raises(AaestroError) as caught:
-        await tasks.list_tasks("echo")
+        await tasks.list_tasks(ECHO)
 
     assert caught.value.code == ErrorCode.RT_010
     assert caught.value.details["deployments"] == ["dep-a", "dep-b"]
@@ -233,10 +234,10 @@ async def test_several_deployments_need_a_selector():
 
 async def test_selector_asks_only_that_deployment():
     launcher = await _echo("dep-a", "dep-b")
-    for launched in launcher.replicas_of("echo"):
+    for launched in launcher.replicas_of(ECHO):
         launched.client = FakeClient([progress(f"r-{launched.deployment}")])  # type: ignore[assignment]
 
-    listing = await ReplicaTasks(launcher).list_tasks("echo", deployment="dep-b")
+    listing = await ReplicaTasks(launcher).list_tasks(ECHO, deployment="dep-b")
 
     assert [(t.ref, t.deployment_id) for t in listing.tasks] == [("r-dep-b", "dep-b")]
 
@@ -246,7 +247,7 @@ async def test_undeployed_agent_is_nf_001(deployment):
     tasks = ReplicaTasks(await _echo("dep-a"))
 
     with pytest.raises(AaestroError) as caught:
-        await tasks.list_tasks("nobody" if deployment is None else "echo", deployment=deployment)
+        await tasks.list_tasks("nobody" if deployment is None else ECHO, deployment=deployment)
 
     assert caught.value.code == ErrorCode.NF_001
 
@@ -262,9 +263,9 @@ async def test_malformed_agent_name_is_val_002():
 async def test_stopped_replicas_are_not_asked():
     stopped, live = FakeClient(failure=_unhealthy()), FakeClient([progress("r-b")])
     launcher = await _with_clients(stopped, live)
-    launcher.replicas_of("echo")[0].lifecycle.state = AgentState.STOPPED
+    launcher.replicas_of(ECHO)[0].lifecycle.state = AgentState.STOPPED
 
-    listing = await ReplicaTasks(launcher).list_tasks("echo")
+    listing = await ReplicaTasks(launcher).list_tasks(ECHO)
 
     assert [t.ref for t in listing.tasks] == ["r-b"]
     assert listing.unreachable == []
@@ -274,7 +275,7 @@ async def test_unexpected_replica_failure_is_internal_001_and_the_rest_returns()
     clients = (FakeClient(crash=True), FakeClient([progress("r-b")]))
 
     with capture_logs() as logs:
-        listing = await ReplicaTasks(await _with_clients(*clients)).list_tasks("echo")
+        listing = await ReplicaTasks(await _with_clients(*clients)).list_tasks(ECHO)
 
     assert [t.ref for t in listing.tasks] == ["r-b"]
     assert [(r.replica, r.error_code) for r in listing.unreachable] == [(0, "INTERNAL_001")]
@@ -284,7 +285,7 @@ async def test_unexpected_replica_failure_is_internal_001_and_the_rest_returns()
 
 async def test_outer_cancellation_propagates():
     client = FakeClient(hang=True)
-    task = asyncio.create_task(ReplicaTasks(await _with_clients(client)).list_tasks("echo"))
+    task = asyncio.create_task(ReplicaTasks(await _with_clients(client)).list_tasks(ECHO))
     await client.entered.wait()
 
     with capture_logs() as logs:
@@ -314,7 +315,7 @@ async def test_replicas_are_asked_in_parallel(monkeypatch):
 
     async with asyncio.timeout(5), asyncio.TaskGroup() as group:
         group.create_task(open_when_both_entered())
-        listing = group.create_task(tasks.list_tasks("echo"))
+        listing = group.create_task(tasks.list_tasks(ECHO))
 
     assert [t.ref for t in listing.result().tasks] == ["r-a", "r-b"]
 
@@ -325,7 +326,7 @@ async def test_steer_task_nf_001_after_lookup_is_raised_as_is():
 
     with pytest.raises(AaestroError) as caught:
         await ReplicaTasks(await _with_clients(client)).steer(
-            "echo", "r-a", "x", by="ops", steer_id="s-1"
+            ECHO, "r-a", "x", by="ops", steer_id="s-1"
         )
 
     assert caught.value is gone
@@ -336,7 +337,7 @@ async def test_steer_untrusted_task_id_is_left_out_of_log_and_receipt():
 
     with capture_logs() as logs:
         receipt = await ReplicaTasks(await _with_clients(client)).steer(
-            "echo", "r-a", "x", by="ops", steer_id="s-1"
+            ECHO, "r-a", "x", by="ops", steer_id="s-1"
         )
 
     assert receipt.task_id is None
@@ -350,7 +351,7 @@ async def test_steer_malformed_issuer_is_val_002_before_post():
 
     with pytest.raises(AaestroError) as caught:
         await ReplicaTasks(await _with_clients(client)).steer(
-            "echo", "r-a", "x", by="ops\nforged", steer_id="s-1"
+            ECHO, "r-a", "x", by="ops\nforged", steer_id="s-1"
         )
 
     assert caught.value.code == ErrorCode.VAL_002
@@ -362,7 +363,7 @@ async def test_steer_malformed_issuer_is_val_002_before_post():
 async def test_steer_record_found_while_another_replica_hangs(monkeypatch):
     monkeypatch.setattr(tasks_module, "REPLICA_QUERY_TIMEOUT_S", 0.01)
     clients = (FakeClient(records={"s-1": record("s-1")}), FakeClient(hang=True))
-    lookup = await ReplicaTasks(await _with_clients(*clients)).steer_record("echo", "s-1")
+    lookup = await ReplicaTasks(await _with_clients(*clients)).steer_record(ECHO, "s-1")
 
     assert lookup.record is not None
     assert lookup.replica == 0
@@ -374,9 +375,9 @@ async def test_non_segment_ids_are_refused_before_any_replica_is_asked(value):
     tasks = ReplicaTasks(await _with_clients(client))
 
     for call in (
-        tasks.steer_record("echo", value),
-        tasks.steer("echo", value, "x", by="ops", steer_id="s-1"),
-        tasks.steer("echo", "r-a", "x", by="ops", steer_id=value),
+        tasks.steer_record(ECHO, value),
+        tasks.steer(ECHO, value, "x", by="ops", steer_id="s-1"),
+        tasks.steer(ECHO, "r-a", "x", by="ops", steer_id=value),
     ):
         with pytest.raises(AaestroError) as caught:
             await call
@@ -396,9 +397,9 @@ async def _real_client_replica(launcher, index: int, payload: dict) -> None:
     transport = httpx.AsyncClient(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, json=payload))
     )
-    launched = launcher.replicas_of("echo")[index]
+    launched = launcher.replicas_of(ECHO)[index]
     launched.client = ControlClient(  # type: ignore[assignment]
-        "http://agent:8080", agent="echo", token="t", client=transport
+        "http://agent:8080", agent=ECHO, token="t", client=transport
     )
 
 
@@ -416,7 +417,7 @@ async def test_list_tasks_replica_with_a_broken_identifier_is_unreachable():
     launcher = await _with_clients(FakeClient([progress("r-a")]), FakeClient())
     await _real_client_replica(launcher, 1, {"tasks": [_BROKEN_PROGRESS]})
 
-    listing = await ReplicaTasks(launcher).list_tasks("echo")
+    listing = await ReplicaTasks(launcher).list_tasks(ECHO)
 
     assert [t.ref for t in listing.tasks] == ["r-a"]
     assert [(r.replica, r.error_code) for r in listing.unreachable] == [(1, "RT_002")]
@@ -436,7 +437,7 @@ async def test_steer_record_replica_with_a_broken_identifier_is_unreachable():
         },
     )
 
-    lookup = await ReplicaTasks(launcher).steer_record("echo", "s-1")
+    lookup = await ReplicaTasks(launcher).steer_record(ECHO, "s-1")
 
     # 하나는 없다고 답하고 하나는 깨진 값을 냈다 — 모름 (record null) 이지 NF_001 이 아니다
     assert lookup.record is None
@@ -458,13 +459,13 @@ async def test_steer_agent_refusal_is_raised_as_is_and_logged_with_the_target():
     tasks = ReplicaTasks(await _with_clients(*clients))
 
     with capture_logs() as logs, pytest.raises(AaestroError) as caught:
-        await tasks.steer("echo", "r-b", "SECRET-TEXT", by="ops", steer_id="s-1")
+        await tasks.steer(ECHO, "r-b", "SECRET-TEXT", by="ops", steer_id="s-1")
 
     assert caught.value is refusal
     (line,) = [e for e in logs if e["event"] == "steer refused by agent"]
     assert line["log_level"] == "warning"
     assert {k: line[k] for k in ("agent", "deployment_id", "replica", "task_id", "ref")} == {
-        "agent": "echo",
+        "agent": ECHO,
         "deployment_id": "dep-a",
         "replica": 1,
         "task_id": "t-b",

@@ -23,10 +23,11 @@ from aaestro.orchestrator import submit as submit_module
 from aaestro.orchestrator.run import RunHandle, RunLease, RunManager, RunStatus
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunSubmitter
+from tests.fixtures.keys import FEED_MONITOR, RESEARCH_PIPELINE
 from tests.fixtures.topologies import make_mission, make_service
 
-MISSION = "research-pipeline"
-SERVICE = "feed-monitor"
+MISSION = RESEARCH_PIPELINE
+SERVICE = FEED_MONITOR
 
 
 @pytest.fixture(autouse=True)

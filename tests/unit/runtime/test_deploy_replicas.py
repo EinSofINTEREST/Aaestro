@@ -16,6 +16,15 @@ from aaestro.runtime.spec import A2A_PEERS_ENV, A2A_PORT_ENV, container_name
 from tests.fixtures.builders import is_container
 from tests.fixtures.waiting import until
 from tests.unit.runtime.test_deployments import (  # noqa: F401 — fixture
+    ALPHA,
+    BETA,
+    FIRST,
+    GAMMA,
+    PERMISSION_AGENT,
+    PERMISSIONS,
+    SECOND,
+    TWO,
+    WIRED,
     TrackingDocker,
     agent_doc,
     docker,
@@ -83,49 +92,47 @@ class FailingCreate(TrackingDocker):
 
 
 async def test_replicas_all_launch_with_one_sidecar(manager, docker, workspace, monkeypatch):  # noqa: F811
-    replicated(workspace, "alpha", 3)
-    with_sidecar(workspace, "alpha")
+    replicated(workspace, ALPHA, 3)
+    with_sidecar(workspace, ALPHA)
     sidecars = spy_sidecars(monkeypatch)
 
-    record = await manager.deploy("two")
+    record = await manager.deploy(TWO)
 
     assert record.status == DeploymentStatus.READY
-    assert sorted((a.name, a.replica) for a in record.agents) == [
-        ("alpha", 0),
-        ("alpha", 1),
-        ("alpha", 2),
-        ("beta", 0),
-    ]
+    assert sorted((a.name, a.replica) for a in record.agents) == sorted(
+        [(ALPHA, 0), (ALPHA, 1), (ALPHA, 2), (BETA, 0)]
+    )
     agents = [c for c in docker.created if "aaestro.replica" in c["labels"]]
     assert len(agents) == 4
-    assert all(is_container(c, "alpha", r) for c, r in zip(agents, (0, 1, 2), strict=False))
-    assert sidecars.count("alpha") == 1, "사이드카는 (배포, 에이전트) 당 하나다"
+    alphas = [c for c in agents if c["labels"]["aaestro.agent"] == ALPHA]
+    assert all(is_container(c, ALPHA, r) for c, r in zip(alphas, (0, 1, 2), strict=False))
+    assert sidecars.count(ALPHA) == 1, "사이드카는 (배포, 에이전트) 당 하나다"
     await manager.launcher.stop_all()
 
 
 async def test_replicas_ports_and_peers(workspace, docker, healthy):  # noqa: F811
     wired_workspace(workspace)
-    replicated(workspace, "alpha", 3)
+    replicated(workspace, ALPHA, 3)
     deployer = wired_manager(workspace, docker)
 
-    record = await deployer.deploy("wired")
+    record = await deployer.deploy(WIRED)
 
     ports = {
         r: int(c["environment"][A2A_PORT_ENV])
         for r in range(3)
         for c in docker.created
-        if is_container(c, "alpha", r)
+        if is_container(c, ALPHA, r)
     }
     assert len(set(ports.values())) == 3, ports
-    recorded = {a.replica: a.a2a_port for a in record.agents if a.name == "alpha"}
+    recorded = {a.replica: a.a2a_port for a in record.agents if a.name == ALPHA}
     assert recorded == ports
     # 호출자는 레플리카 전부를 레플리카 순서로 받는다 (#853) — 재시작도 같은 값을 다시 만든다
-    expected = "alpha=" + "|".join(
-        f"{container_name(record.deployment_id, 'alpha', r)}:{ports[r]}" for r in range(3)
+    expected = f"{ALPHA}=" + "|".join(
+        f"{container_name(record.deployment_id, ALPHA, r)}:{ports[r]}" for r in range(3)
     )
-    assert env_of(docker, "beta")[A2A_PEERS_ENV] == expected
+    assert env_of(docker, BETA)[A2A_PEERS_ENV] == expected
     restart = deployer._restart_args_of(record, stewards={})  # noqa: SLF001
-    assert restart["beta"]["secrets"][A2A_PEERS_ENV] == expected
+    assert restart[BETA]["secrets"][A2A_PEERS_ENV] == expected
     await deployer.launcher.stop_all()
 
 
@@ -138,8 +145,8 @@ async def test_duplicate_connections_to_one_callee_list_it_once(workspace, docke
     from aaestro.agentd.a2a_server import parse_peers
 
     wired_workspace(workspace)
-    replicated(workspace, "alpha", 2)
-    graph = graph_doc("wired", ["alpha", "beta", "alpha"])
+    replicated(workspace, ALPHA, 2)
+    graph = graph_doc(WIRED, [ALPHA, BETA, ALPHA])
     # 노드 id 는 promptset 템플릿 이름이다 — 세 번째 노드는 default 템플릿을 쓴다
     graph["spec"]["nodes"][2]["id"] = "default"
     graph["spec"]["edges"][2:] = [
@@ -150,46 +157,46 @@ async def test_duplicate_connections_to_one_callee_list_it_once(workspace, docke
         {"caller": "n1", "callee": "n0"},
         {"caller": "n1", "callee": "default"},
     ]
-    write(workspace / "graphs" / "wired.yaml", graph)
+    write(workspace / "graphs" / f"{WIRED}.yaml", graph)
     deployer = wired_manager(workspace, docker)
 
-    record = await deployer.deploy("wired")
+    record = await deployer.deploy(WIRED)
 
-    declared = env_of(docker, "beta")[A2A_PEERS_ENV]
-    assert [entry.partition("=")[0] for entry in declared.split(",")] == ["alpha"]
-    assert len(parse_peers(declared)["alpha"]) == 2
+    declared = env_of(docker, BETA)[A2A_PEERS_ENV]
+    assert [entry.partition("=")[0] for entry in declared.split(",")] == [ALPHA]
+    assert len(parse_peers(declared)[ALPHA]) == 2
     restart = deployer._restart_args_of(record, stewards={})  # noqa: SLF001
-    assert restart["beta"]["secrets"][A2A_PEERS_ENV] == declared
+    assert restart[BETA]["secrets"][A2A_PEERS_ENV] == declared
     await deployer.launcher.stop_all()
 
 
 async def test_replicas_over_quota_refused(manager, docker, workspace, monkeypatch):  # noqa: F811
     """한 몫 (0.4) 은 들어가고 세 몫 (1.2) 은 넘는다 — 떠 있는 alpha 1.0 + 1.2 > 2.0."""
     quota_workspace(workspace)
-    await manager.deploy("first")
-    replicated(workspace, "alpha", 1, resources={"cpu": "0.5", "memory": "256Mi"})
-    replicated(workspace, "beta", 3, resources={"cpu": "0.4", "memory": "256Mi"})
-    with_sidecar(workspace, "beta")
+    await manager.deploy(FIRST)
+    replicated(workspace, ALPHA, 1, resources={"cpu": "0.5", "memory": "256Mi"})
+    replicated(workspace, BETA, 3, resources={"cpu": "0.4", "memory": "256Mi"})
+    with_sidecar(workspace, BETA)
     sidecars = spy_sidecars(monkeypatch)
 
-    await refused_at_launch(manager, "second")
+    await refused_at_launch(manager, SECOND)
 
     assert len(docker.created) == 1, "quota 를 넘는 레플리카가 만들어졌다"
     assert sidecars == [], "quota 에 걸리는 기동의 사이드카를 세우려 했다"
-    held = [k for k in manager.launcher._reserved if k[1] == "beta"]  # noqa: SLF001
+    held = [k for k in manager.launcher._reserved if k[1] == BETA]  # noqa: SLF001
     assert held == [], "거절된 기동의 예약이 남았다"
-    assert not [k for k in manager.launcher.sidecars_reserved if k[1] == "beta"]
+    assert not [k for k in manager.launcher.sidecars_reserved if k[1] == BETA]
     await manager.launcher.stop_all()
 
 
 async def test_replicas_one_fails_rolls_back(workspace, healthy):  # noqa: F811
     wired_workspace(workspace)
-    replicated(workspace, "alpha", 3)
+    replicated(workspace, ALPHA, 3)
     client = FailingCreate(fail_at=3)  # 레플리카 0 · 1 은 뜨고 2 가 실패한다
     deployer = wired_manager(workspace, client)
 
     with pytest.raises(AaestroError):
-        await deployer.deploy("wired")
+        await deployer.deploy(WIRED)
 
     (record,) = deployer.deployments()
     assert record.status == DeploymentStatus.FAILED
@@ -204,11 +211,11 @@ async def test_replicas_one_fails_rolls_back(workspace, healthy):  # noqa: F811
 async def test_replicas_one_settling_is_lost(workspace, healthy):  # noqa: F811
     """레플리카 1 의 정리가 엔진에 남은 되감기는 FAILED 가 아니라 LOST 다 (#686)."""
     wired_workspace(workspace)
-    replicated(workspace, "alpha", 2)
+    replicated(workspace, ALPHA, 2)
     client = HeldClient("create")
     deployer = wired_manager(workspace, client)  # type: ignore[arg-type]
     deployer.launcher.engine.cancel_wait_s = 0.01
-    deploying = asyncio.create_task(deployer.deploy("wired"))
+    deploying = asyncio.create_task(deployer.deploy(WIRED))
     try:
         await until(lambda: len(client.held) >= 1)
         client.held[0].set()  # 레플리카 0 은 뜬다
@@ -217,7 +224,7 @@ async def test_replicas_one_settling_is_lost(workspace, healthy):  # noqa: F811
         await until(deploying.done, timeout_s=1.0)
         (record,) = deployer.deployments()
         assert deployer.launcher.engine.pending_cleanups(
-            container_name(record.deployment_id, "alpha", 1)
+            container_name(record.deployment_id, ALPHA, 1)
         )
         assert record.status == DeploymentStatus.LOST
     finally:
@@ -244,17 +251,17 @@ async def test_replicas_quota_refusal_returns_ports(workspace, docker, healthy):
     """포트를 다 잡고 레플리카 예약에서 RT_006 — 1..N-1 포트도 돌려준다 (`_release_ports`)."""
     quota_workspace(workspace)
     deployer = wired_manager(workspace, docker)
-    await deployer.deploy("first")
-    replicated(workspace, "alpha", 1, resources={"cpu": "0.5", "memory": "256Mi"})
-    replicated(workspace, "beta", 3, resources={"cpu": "0.4", "memory": "256Mi"})
-    a2a_on(workspace, "beta")
+    await deployer.deploy(FIRST)
+    replicated(workspace, ALPHA, 1, resources={"cpu": "0.5", "memory": "256Mi"})
+    replicated(workspace, BETA, 3, resources={"cpu": "0.4", "memory": "256Mi"})
+    a2a_on(workspace, BETA)
 
-    await refused_at_launch(deployer, "second")
+    await refused_at_launch(deployer, SECOND)
 
-    (second,) = [r for r in deployer.deployments() if r.graph == "second"]
+    (second,) = [r for r in deployer.deployments() if r.graph == SECOND]
     assert ports_of(deployer, second.deployment_id) == {}, "거절된 기동의 레플리카 포트가 남았다"
-    assert not [k for k in deployer.launcher._reserved if k[1] == "beta"]  # noqa: SLF001
-    assert not [k for k in deployer.launcher.sidecars_reserved if k[1] == "beta"]
+    assert not [k for k in deployer.launcher._reserved if k[1] == BETA]  # noqa: SLF001
+    assert not [k for k in deployer.launcher.sidecars_reserved if k[1] == BETA]
     await deployer.launcher.stop_all()
 
 
@@ -263,7 +270,7 @@ async def test_replicas_wiring_failure_returns_ports(workspace, docker, healthy,
     from aaestro.runtime.deployments import DeploymentManager
 
     wired_workspace(workspace)
-    replicated(workspace, "alpha", 3)
+    replicated(workspace, ALPHA, 3)
 
     def broken(self, *args, **kwargs):
         raise RuntimeError("wiring failed")
@@ -272,7 +279,7 @@ async def test_replicas_wiring_failure_returns_ports(workspace, docker, healthy,
     deployer = wired_manager(workspace, docker)
 
     with pytest.raises(RuntimeError):
-        await deployer.deploy("wired")
+        await deployer.deploy(WIRED)
 
     assert deployer.launcher.ports is not None
     assert deployer.launcher.ports.assigned == {}, "배선 실패 뒤 레플리카 포트가 남았다"
@@ -292,14 +299,14 @@ async def test_replicas_health_timeout_names_each_agent_once(manager, workspace,
         return HealthStatus(status=HealthState.UNHEALTHY)
 
     monkeypatch.setattr(ControlClient, "health", sick)
-    replicated(workspace, "alpha", 3)
+    replicated(workspace, ALPHA, 3)
     manager.ready_timeout_s = 0.0  # 첫 확인에서 기한이 지난다
 
     with pytest.raises(AaestroError) as excinfo:
-        await manager.deploy("two")
+        await manager.deploy(TWO)
 
     assert excinfo.value.code == ErrorCode.RT_002
-    assert excinfo.value.details["pending"] == ["alpha", "beta"]
+    assert excinfo.value.details["pending"] == [ALPHA, BETA]
     await manager.launcher.stop_all()
 
 
@@ -310,25 +317,25 @@ async def test_running_stewards_replicated_permission_agent_lists_every_replica(
 ):
     """권한 에이전트를 레플리카 둘로 띄우면 요청도 퍼진다 — 레플리카 0 만 잇지 않는다 (#853)."""
     wired_workspace(workspace)
-    steward_doc = agent_doc("permission-agent")
+    steward_doc = agent_doc(PERMISSION_AGENT)
     steward_doc["spec"]["a2a"] = {"enabled": True}
     steward_doc["spec"]["runtime"]["replicas"] = 2
-    write(workspace / "agents" / "permission-agent" / "manifest.yaml", steward_doc)
-    write(workspace / "graphs" / "permissions.yaml", graph_doc("permissions", ["permission-agent"]))
+    write(workspace / "agents" / PERMISSION_AGENT / "manifest.yaml", steward_doc)
+    write(workspace / "graphs" / f"{PERMISSIONS}.yaml", graph_doc(PERMISSIONS, [PERMISSION_AGENT]))
     deployer = wired_manager(workspace, docker)
-    with_access(deployer).stewards = frozenset({"permission-agent"})
+    with_access(deployer).stewards = frozenset({PERMISSION_AGENT})
     deployer.access_url = "http://control-plane:8700"
 
-    permissions = await deployer.deploy("permissions")
+    permissions = await deployer.deploy(PERMISSIONS)
     peers = await deployer._running_stewards()  # noqa: SLF001
-    await deployer.deploy("wired")
+    await deployer.deploy(WIRED)
 
     addresses = [
-        f"{container_name(permissions.deployment_id, 'permission-agent', r)}:"
-        f"{deployer.launcher.launched[permissions.deployment_id, 'permission-agent', r].a2a_port}"
+        f"{container_name(permissions.deployment_id, PERMISSION_AGENT, r)}:"
+        f"{deployer.launcher.launched[permissions.deployment_id, PERMISSION_AGENT, r].a2a_port}"
         for r in (0, 1)
     ]
-    assert peers == {"permission-agent": addresses}
-    entry = "permission-agent=" + "|".join(addresses)
-    assert entry in env_of(docker, "alpha")[A2A_PEERS_ENV].split(",")
+    assert peers == {PERMISSION_AGENT: addresses}
+    entry = f"{PERMISSION_AGENT}=" + "|".join(addresses)
+    assert entry in env_of(docker, ALPHA)[A2A_PEERS_ENV].split(",")
     await deployer.launcher.stop_all()

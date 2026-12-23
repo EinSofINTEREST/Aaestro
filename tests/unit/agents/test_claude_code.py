@@ -22,7 +22,7 @@ from aaestro.modules.boundary import boundary_id, fence_input
 from tests.fixtures.builders import make_manifest, make_task
 
 # 실행기는 저장소의 agents/ 가 아니라 시드 재료에 있다 — 스토어로 올려 굽는다 (#266)
-sys.path.insert(0, "examples/materials/claude-code/src")
+sys.path.insert(0, "examples/materials/01mahhb0e23cht4wvny9h03mfe/src")
 
 from agent import (  # noqa: E402 — 경로 삽입 뒤에야 import 가능
     COMMAND_ENV,

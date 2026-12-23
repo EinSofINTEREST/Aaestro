@@ -25,6 +25,7 @@ from aaestro.modules.decisionset import DecisionsetLoader
 from aaestro.modules.promptset import PromptsetManifest
 from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.builders import make_manifest
+from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE
 from tests.fixtures.topologies import mission_dict
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,7 +50,7 @@ def agent(decision_spec: dict[str, Any] | None):
     }
     if decision_spec is not None:
         spec["decision"] = decision_spec
-    return make_manifest(metadata={"name": "planner", "version": "0.1.0"}, spec=spec)
+    return make_manifest(metadata={"name": PLANNER, "version": "0.1.0"}, spec=spec)
 
 
 def validate(
@@ -61,7 +62,7 @@ def validate(
     loaded = DecisionsetLoader(ModuleRegistry.under(REPO_ROOT)).load(SET_REF)
     return validate_deployment(
         [],
-        manifests={"planner": agent(decision_spec)},
+        manifests={PLANNER: agent(decision_spec)},
         resolvable_refs={PROMPTSET_REF, *([SET_REF] if published else [])},
         decisionsets={SET_REF: loaded} if published else {},
         decision_providers=PROVIDERS if providers is None else providers,
@@ -146,7 +147,7 @@ def test_an_unresolved_set_is_reported_once_by_module_refs():
 def test_an_agent_without_decision_needs_no_provider():
     report = validate_deployment(
         [],
-        manifests={"planner": agent(None)},
+        manifests={PLANNER: agent(None)},
         resolvable_refs={PROMPTSET_REF},
     )
 
@@ -196,7 +197,7 @@ def test_required_decision_fields(missing):
 def repo_with_decision(tmp_path: Path, decision_spec: dict[str, Any]) -> Path:
     for name in ("agents", "graphs", "groups", "modules"):
         shutil.copytree(REPO_ROOT / name, tmp_path / name)
-    path = tmp_path / "agents" / "planner" / "manifest.yaml"
+    path = tmp_path / "agents" / PLANNER / "manifest.yaml"
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     doc["spec"]["decision"] = decision_spec
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")
@@ -239,14 +240,14 @@ def test_a_decision_without_a_proxy_warns_and_does_not_reject():
     assert report.ok, report.findings
     (warning,) = report.warnings
     assert warning.check == "decision"
-    assert warning.details == {"agent": "planner", "provider": "jev"}
+    assert warning.details == {"agent": PLANNER, "provider": "jev"}
 
 
 def test_no_decision_declaration_means_no_warning():
     loaded = DecisionsetLoader(ModuleRegistry.under(REPO_ROOT)).load(SET_REF)
     report = validate_deployment(
         [],
-        manifests={"planner": agent(None)},
+        manifests={PLANNER: agent(None)},
         resolvable_refs={PROMPTSET_REF},
         decisionsets={SET_REF: loaded},
         decision_providers=PROVIDERS,
@@ -275,7 +276,7 @@ def test_the_warning_covers_only_the_graph_being_validated():
     loaded = DecisionsetLoader(ModuleRegistry.under(REPO_ROOT)).load(SET_REF)
     report = validate_deployment(
         [topology],
-        manifests={"planner": agent(decision())},
+        manifests={PLANNER: agent(decision())},
         resolvable_refs={PROMPTSET_REF, SET_REF},
         decisionsets={SET_REF: loaded},
         decision_providers=PROVIDERS,
@@ -313,7 +314,7 @@ def decision_graph(
             nodes=[
                 {
                     "id": "screen",
-                    "agent": "agents/planner@0.1.0",
+                    "agent": f"agents/{PLANNER}@0.1.0",
                     "decision": node_decision,
                     "output_map": output_map or {"plan": "decision.band"},
                 }
@@ -343,7 +344,7 @@ def validate_node(
     )
     return validate_deployment(
         [topology or decision_graph(node_decision, output_map)],
-        manifests={"planner": manifest or agent(decision_spec)},
+        manifests={PLANNER: manifest or agent(decision_spec)},
         resolvable_refs={PROMPTSET_REF, SET_REF},
         promptsets={PROMPTSET_REF: promptset},
         decisionsets={SET_REF: loaded},
@@ -403,7 +404,7 @@ def test_validate_decision_node_nullable_output_to_non_optional_schema_field_is_
     found = [f for f in report.findings if f.check == "decision_outputs" and "null" in f.message]
     assert [f.code for f in found] == [ErrorCode.GRAPH_001]
     assert found[0].details == {
-        "graph": "research-pipeline",
+        "graph": RESEARCH_PIPELINE,
         "node_id": "screen",
         "details_key": target,
     }
@@ -455,7 +456,7 @@ def test_validate_decision_node_inline_non_nullable_target_is_rejected_by_deploy
             nodes=[
                 {
                     "id": "screen",
-                    "agent": "agents/planner@0.1.0",
+                    "agent": f"agents/{PLANNER}@0.1.0",
                     "decision": NEEDS_RESEARCH,
                     "output_map": {"flag": "decision.value"},
                 }
@@ -520,7 +521,7 @@ def inline_graph(node_decision: dict[str, Any], output_map: dict[str, str]) -> G
             nodes=[
                 {
                     "id": "screen",
-                    "agent": "agents/planner@0.1.0",
+                    "agent": f"agents/{PLANNER}@0.1.0",
                     "decision": node_decision,
                     "output_map": output_map,
                 }
@@ -626,7 +627,7 @@ def test_validate_decision_node_output_to_an_unknown_state_field_is_graph_001(in
     assert mode_rule_findings(report) == [
         (
             ErrorCode.GRAPH_001,
-            {"graph": "research-pipeline", "node_id": "screen", "details_key": "ghost"},
+            {"graph": RESEARCH_PIPELINE, "node_id": "screen", "details_key": "ghost"},
         )
     ]
 
@@ -636,7 +637,7 @@ def test_validate_plain_node_output_to_an_unknown_state_field_is_graph_001(inlin
     """일반 에이전트 노드의 output_map 대상도 배포 검증이 본다 — 아니면 실행에서 GRAPH_003."""
     node = {
         "id": "planner",
-        "agent": "agents/planner@0.1.0",
+        "agent": f"agents/{PLANNER}@0.1.0",
         "output_map": {"ghost": "output.plan"},
     }
     spec: dict[str, Any] = {
@@ -652,7 +653,7 @@ def test_validate_plain_node_output_to_an_unknown_state_field_is_graph_001(inlin
     assert mode_rule_findings(report) == [
         (
             ErrorCode.GRAPH_001,
-            {"graph": "research-pipeline", "node_id": "planner", "details_key": "ghost"},
+            {"graph": RESEARCH_PIPELINE, "node_id": "planner", "details_key": "ghost"},
         )
     ]
 
@@ -672,7 +673,7 @@ def list_read_graph(plan_type: str, compaction: dict[str, Any] | None) -> GraphT
             nodes=[
                 {
                     "id": "screen",
-                    "agent": "agents/planner@0.1.0",
+                    "agent": f"agents/{PLANNER}@0.1.0",
                     "decision": NEEDS_RESEARCH,
                     "output_map": {"band": "decision.band"},
                 }
@@ -695,7 +696,7 @@ def test_decision_node_reading_an_uncompacted_list_warns_without_blocking():
     assert not report.findings
     [warning] = state_warnings(report)
     assert warning.details == {
-        "graph": "research-pipeline",
+        "graph": RESEARCH_PIPELINE,
         "node_id": "screen",
         "fields": ["plan"],
     }
@@ -735,7 +736,7 @@ def test_decision_node_reading_a_nullable_list_from_a_schema_ref_warns(monkeypat
 
 def test_validate_decision_node_custom_entrypoint_agent_is_mod_002():
     custom = make_manifest(
-        metadata={"name": "planner", "version": "0.1.0"},
+        metadata={"name": PLANNER, "version": "0.1.0"},
         spec={
             "model": {"provider": "anthropic", "name": "claude-sonnet-5"},
             "promptset": {"ref": PROMPTSET_REF},
@@ -757,7 +758,7 @@ def custom_manifest(with_decision: bool):
     }
     if with_decision:
         spec["decision"] = decision()
-    return make_manifest(metadata={"name": "planner", "version": "0.1.0"}, spec=spec)
+    return make_manifest(metadata={"name": PLANNER, "version": "0.1.0"}, spec=spec)
 
 
 def test_validate_decision_node_custom_entrypoint_still_reports_a_bad_question():

@@ -26,7 +26,8 @@ from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
 from aaestro.orchestrator.submit import RunSubmitter
 from aaestro.runtime.control import BROKEN_EVENT, BROKEN_RESULT, ControlClient
 from aaestro.runtime.direct import DirectDispatcher
-from tests.fixtures.access import STEWARD, access_workspace
+from tests.fixtures.access import PEER, STEWARD, access_workspace
+from tests.fixtures.keys import ECHO
 from tests.fixtures.waiting import reached, until
 
 CONTROL = "control-token"
@@ -84,7 +85,7 @@ class Agent:
                 self.invoking.set()
                 await self.gate.wait()
             result = TaskResult(
-                task_id="agent-chose-this", status=self._ended(), output={"echo": True}
+                task_id="agent-chose-this", status=self._ended(), output={ECHO: True}
             )
             return httpx.Response(200, json=result.model_dump(mode="json"))
         if path == "/v1/stream":
@@ -227,7 +228,7 @@ async def test_invoke_sends_a_direct_task_and_returns_the_issued_ids(agent, disp
         "planner",
     )
     assert body["status"] == "completed"
-    assert body["output"] == {"echo": True}
+    assert body["output"] == {ECHO: True}
 
 
 async def test_the_config_subset_reaches_the_agent(agent, dispatcher):
@@ -254,7 +255,7 @@ async def test_the_config_subset_reaches_the_agent(agent, dispatcher):
         {"input": {}, "run_id": "direct-mine"},
         {"input": {}, "node_id": "planner"},
         {"input": {}, "trace": {"trace_id": "t"}},
-        {"input": {}, "caller": "peer"},
+        {"input": {}, "caller": PEER},
         {"input": {}, "decision": {"question": "triage.needs_research"}},
         {"input": {}, "config": {"model": {"provider": "anthropic", "name": "x"}}},
         {"input": {}, "config": {"tool_timeout_s": 5}},
@@ -1274,8 +1275,10 @@ async def test_an_agent_under_several_deployments_is_409_until_one_is_named(rout
     app = create_app(InMemoryRunStore(), direct=DirectDispatcher(await _echo_in("dep-a", "dep-b")))
 
     async with api_for(app) as api:
-        response = await api.post(f"/v1/agents/echo/{route}", json={"input": {}})
-        unknown = await api.post(f"/v1/agents/echo/{route}?deployment=dep-zzz", json={"input": {}})
+        response = await api.post(f"/v1/agents/{ECHO}/{route}", json={"input": {}})
+        unknown = await api.post(
+            f"/v1/agents/{ECHO}/{route}?deployment=dep-zzz", json={"input": {}}
+        )
 
     assert response.status_code == 409
     assert response.json()["error"]["code"] == "RT_010"

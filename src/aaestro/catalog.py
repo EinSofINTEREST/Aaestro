@@ -27,6 +27,7 @@ from aaestro.core.errors import (
     printable_label,
     raise_detached,
 )
+from aaestro.core.identifiers import is_ulid
 from aaestro.core.manifest import NAME_PATTERN, AgentManifest, GroupManifest
 from aaestro.core.topology import GraphTopology
 from aaestro.core.yamlio import YamlReadError, load_yaml_file
@@ -150,7 +151,17 @@ def invalid_name(kind: str, name: str) -> AaestroError:
     )
 
 
-def contained(root: Path, kind: str, name: str, *parts: str) -> Path:
+def invalid_key(kind: str, name: str) -> AaestroError:
+    """에이전트 · 그래프의 키가 ULID 가 아님 (#1137) — 이름 규칙과 같은 VAL_002."""
+    return AaestroError(
+        category=ErrorCategory.VALIDATION,
+        code=ErrorCode.VAL_002,
+        message=f"invalid {kind} key — must be a ULID",
+        details={"kind": kind, "name": printable_label(name)},
+    )
+
+
+def contained(root: Path, kind: str, name: str, *parts: str, ulid: bool = False) -> Path:
     """선언 파일의 경로 — 이름을 검증하고, 해석한 경로가 루트 안에 머무는지 확인한다.
 
     이름이 URL 에서 곧장 파일 경로가 된다. 검증 없이 이으면 ``..`` 가 루트 밖을 가리켜,
@@ -162,6 +173,8 @@ def contained(root: Path, kind: str, name: str, *parts: str) -> Path:
     """
     if not isinstance(name, str) or not NAME_PATTERN.fullmatch(name):
         raise invalid_name(kind, str(name))
+    if ulid and not is_ulid(name):
+        raise invalid_key(kind, name)
     path = root.joinpath(*parts) if parts else root / name
     resolved = inside(root, path)
     if resolved is None:
@@ -310,6 +323,7 @@ def _collect[T: BaseModel](
     *,
     located: Callable[[Path], str],
     root: Path | None = None,
+    ulid: bool = False,
 ) -> Listing[T]:
     """파싱해 이름으로 묶는다 — **위치가 곧 정체성**이다.
 
@@ -327,6 +341,15 @@ def _collect[T: BaseModel](
                     path=_label(path),
                     code=ErrorCode.VAL_002,
                     message="declaration resolves outside its root",
+                )
+            )
+            continue
+        if ulid and not is_ulid(located(path)):
+            problems.append(
+                Problem(
+                    path=_label(path),
+                    code=ErrorCode.VAL_002,
+                    message="declaration key must be a ULID",
                 )
             )
             continue
@@ -423,11 +446,12 @@ class Catalog:
             lambda m: m.name,
             located=lambda path: path.parent.name,
             root=self.roots.agents,
+            ulid=True,
         )
 
     def agent_path(self, name: str) -> Path:
         """에이전트 매니페스트 경로 — 이름 검증과 루트 포함 확인을 거친다."""
-        return contained(self.roots.agents, "agent", name, name, "manifest.yaml")
+        return contained(self.roots.agents, "agent", name, name, "manifest.yaml", ulid=True)
 
     def agent(self, name: str) -> AgentManifest:
         path = self.agent_path(name)
@@ -445,11 +469,12 @@ class Catalog:
             lambda g: g.metadata.name,
             located=lambda path: path.stem,
             root=self.roots.graphs,
+            ulid=True,
         )
 
     def graph_path(self, name: str) -> Path:
         """그래프 선언 경로 — 이름 검증과 루트 포함 확인을 거친다."""
-        return contained(self.roots.graphs, "graph", name, f"{name}.yaml")
+        return contained(self.roots.graphs, "graph", name, f"{name}.yaml", ulid=True)
 
     def graph(self, name: str) -> GraphTopology:
         path = self.graph_path(name)

@@ -37,18 +37,19 @@ from aaestro.protocols.a2a.server import GuardedExecutor, GuardedRequestHandler,
 from aaestro.protocols.a2a.tickets import TICKET_HEADER, TicketSource
 from tests.fixtures.access import agent, write
 from tests.fixtures.builders import make_task
+from tests.fixtures.keys import KEY_1, PLANNER, RESEARCHER, WRITER
 from tests.unit.protocols.a2a.test_sdk import peer_card, transport_to
 from tests.unit.runtime.test_deployments import graph_doc
 
-GRAPH = "budgeted"
+GRAPH = KEY_1
 ANSWER = {"report": "word " * 2000, "note": "ok"}
 
 
 def workspace(root: Path) -> Catalog:
     """researcher → planner 는 예산 (reference, 50 토큰), writer → planner 는 예산 없음."""
-    for name in ("planner", "researcher", "writer"):
+    for name in (PLANNER, RESEARCHER, WRITER):
         write(root / "agents" / name / "manifest.yaml", agent(name))
-    doc = graph_doc(GRAPH, ["planner", "researcher", "writer"])
+    doc = graph_doc(GRAPH, [PLANNER, RESEARCHER, WRITER])
     doc["spec"]["connections"] = [
         {"caller": "n1", "callee": "n0", "response_budget": {"tokens": 50}},
         {"caller": "n2", "callee": "n0"},
@@ -71,7 +72,7 @@ class Stack:
         # 배포 간 직접 호출은 거절되므로 (#933) 모두 같은 배포다
         self.credentials = {
             name: self.registry.issue_identity(name, "dep-1", graph=GRAPH)
-            for name in ("planner", "researcher", "writer")
+            for name in (PLANNER, RESEARCHER, WRITER)
         }
         control = control_app(
             InMemoryRunStore(),
@@ -83,19 +84,19 @@ class Stack:
         self.control = httpx.ASGITransport(app=control)
         verifier = AccessClient(
             base_url="http://cp",
-            enforcer_token=self.credentials["planner"],
+            enforcer_token=self.credentials[PLANNER],
             component="a2a",
             http=self._http(),
         )
         guard = InboundGuard(
-            server=A2AServer(agent="planner", allowlist=_allowlist()), verifier=verifier
+            server=A2AServer(agent=PLANNER, allowlist=_allowlist()), verifier=verifier
         )
         self.guard = guard
         self.delivered: list[str] = []
         delivery = ResponseDelivery(
-            agent="planner",
+            agent=PLANNER,
             base_url="http://cp",
-            credential=self.credentials["planner"],
+            credential=self.credentials[PLANNER],
             http=delivery_http or self._http(),
         )
 
@@ -109,7 +110,7 @@ class Stack:
         handler = GuardedRequestHandler(
             guard=guard,
             agent_executor=GuardedExecutor(
-                guard, handle, deliver=deliver, budgeted=frozenset({"researcher"})
+                guard, handle, deliver=deliver, budgeted=frozenset({RESEARCHER})
             ),
             agent_card=peer_card(),
         )
@@ -123,8 +124,8 @@ class Stack:
     def _http(self) -> httpx.AsyncClient:
         return httpx.AsyncClient(transport=self.control, base_url="http://cp")
 
-    def caller(self, name: str = "researcher", headers: dict | None = None) -> A2AClient:
-        transport = transport_to(self.planner)
+    def caller(self, name: str = RESEARCHER, headers: dict | None = None) -> A2AClient:
+        transport = transport_to(self.planner, callee=PLANNER)
         if headers:
             made = transport._new_http  # noqa: SLF001
 
@@ -150,7 +151,7 @@ class Stack:
 
 def _allowlist() -> Allowlist:
     return Allowlist(
-        edges=frozenset({Edge("researcher", "planner"), Edge("writer", "planner")}),
+        edges=frozenset({Edge(RESEARCHER, PLANNER), Edge(WRITER, PLANNER)}),
         secret=secrets.token_bytes(16),
     )
 
@@ -158,49 +159,49 @@ def _allowlist() -> Allowlist:
 async def test_a_budgeted_caller_receives_the_substituted_answer(tmp_path):
     stack = Stack(tmp_path)
 
-    result = await stack.caller().call("planner", make_task())
+    result = await stack.caller().call(PLANNER, make_task())
 
     assert len(stack.delivered) == 1
     assert result.output["note"] == "ok"
     assert set(result.output["report"]) == DELIVERED_KEYS
     kept = [p for p in stack.state_root.rglob("*") if p.is_file()]
-    caller_dir = stack.state_root / DELIVERED_SCOPE / "dep-1" / "researcher" / DELIVERED_SCOPE
+    caller_dir = stack.state_root / DELIVERED_SCOPE / "dep-1" / RESEARCHER / DELIVERED_SCOPE
     assert kept and all(caller_dir in path.parents for path in kept)
 
 
 async def test_a_deployment_claimed_by_the_caller_is_ignored(tmp_path):
     """호출자가 헤더로 다른 배포 (dep-2) 를 주장해도 — 레지스트리의 표 확인 기록 (dep-1) 만 쓴다."""
     stack = Stack(tmp_path)
-    stack.registry.issue_identity("researcher", "dep-2", graph=GRAPH)
+    stack.registry.issue_identity(RESEARCHER, "dep-2", graph=GRAPH)
 
     result = await stack.caller(
         headers={"x-aaestro-deployment": "dep-2", "x-aaestro-caller-deployment": "dep-2"}
-    ).call("planner", make_task())
+    ).call(PLANNER, make_task())
 
     assert set(result.output["report"]) == DELIVERED_KEYS
     kept = [p for p in stack.state_root.rglob("*") if p.is_file()]
-    caller_dir = stack.state_root / DELIVERED_SCOPE / "dep-1" / "researcher"
+    caller_dir = stack.state_root / DELIVERED_SCOPE / "dep-1" / RESEARCHER
     assert kept and all(caller_dir in path.parents for path in kept)
 
 
 async def test_the_guard_hands_the_verified_ticket_hash_to_delivery(tmp_path):
     stack = Stack(tmp_path)
-    stack.registry.issue_identity("researcher", "dep-2", graph=GRAPH)
+    stack.registry.issue_identity(RESEARCHER, "dep-2", graph=GRAPH)
     tickets = stack.caller().tickets
     assert tickets is not None
-    issued = await tickets.ticket_for("planner")
+    issued = await tickets.ticket_for(PLANNER)
 
     verified = await stack.guard.admit_verified(
-        {CALLER_HEADER: "researcher", TICKET_HEADER: issued, "x-aaestro-deployment": "dep-2"}
+        {CALLER_HEADER: RESEARCHER, TICKET_HEADER: issued, "x-aaestro-deployment": "dep-2"}
     )
 
-    assert verified == ("researcher", credential_hash(issued))
+    assert verified == (RESEARCHER, credential_hash(issued))
 
 
 async def test_a_caller_without_the_marker_never_round_trips(tmp_path):
     stack = Stack(tmp_path)
 
-    result = await stack.caller("writer").call("planner", make_task())
+    result = await stack.caller(WRITER).call(PLANNER, make_task())
 
     assert stack.delivered == []
     assert result.output == ANSWER
@@ -218,7 +219,7 @@ async def test_the_delivery_deadline_counts_the_inbound_checks(tmp_path, monkeyp
     monkeypatch.setattr(stack.guard, "caller_in_run", slow_check)
 
     with pytest.raises(AaestroError) as exc_info:
-        await stack.caller().call("planner", make_task(config=TaskConfig(timeout_s=0.3)))
+        await stack.caller().call(PLANNER, make_task(config=TaskConfig(timeout_s=0.3)))
 
     assert str(exc_info.value.__cause__).startswith(ErrorCode.TO_001)
 
@@ -252,7 +253,7 @@ async def test_a_failed_delivery_fails_the_task_and_never_sends_the_original(tmp
     stack = Stack(tmp_path, delivery_http=httpx.AsyncClient(transport=http, base_url="http://cp"))
 
     with pytest.raises(AaestroError) as exc_info:
-        await stack.caller().call("planner", make_task())
+        await stack.caller().call(PLANNER, make_task())
 
     assert exc_info.value.code == ErrorCode.A2A_003
     assert str(exc_info.value.__cause__).startswith(code)
@@ -290,13 +291,13 @@ def _executor(deliver, *, verifier: object | None = object()) -> GuardedExecutor
         guard,  # type: ignore[arg-type]
         lambda _t: None,  # type: ignore[arg-type,return-value]
         deliver=deliver,
-        budgeted=frozenset({"researcher"}),
+        budgeted=frozenset({RESEARCHER}),
     )
 
 
 def _task(timeout_s: float = 30.0):
     return make_task(config=TaskConfig(timeout_s=timeout_s)).model_copy(
-        update={"caller": "researcher"}
+        update={"caller": RESEARCHER}
     )
 
 

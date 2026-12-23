@@ -10,6 +10,7 @@ import pytest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.run import RunStatus
 from aaestro.orchestrator.runs import RunService
+from tests.fixtures.keys import FEED_MONITOR, RESEARCH_PIPELINE
 from tests.fixtures.topologies import make_service
 from tests.unit.orchestrator import test_approval_gate as mission
 from tests.unit.orchestrator import test_approval_timeout as timeout
@@ -194,7 +195,7 @@ async def test_closing_syncs_the_local_state_without_counting_twice(tmp_path):
     assert_stopped(runs, run_id)  # 조회가 메트릭을 다시 세지 않는다
     assert_stopped(runs, run_id)
 
-    labels = {"graph": "research-pipeline"}
+    labels = {"graph": RESEARCH_PIPELINE}
     assert sample(registry, "aaestro_approval_decisions_total", **labels, verdict="drained") == 1.0
     assert sample(registry, "aaestro_runs_total", **labels, mode="mission", status="stopped") == 1.0
 
@@ -285,6 +286,6 @@ async def test_closing_a_gate_before_the_service_done_callback_counts_the_run_on
     while sub.services:  # noqa: ASYNC110
         await asyncio.sleep(0)
 
-    labels = {"graph": "feed-monitor", "mode": "service", "status": "stopped"}
+    labels = {"graph": FEED_MONITOR, "mode": "service", "status": "stopped"}
     assert sample(registry, "aaestro_runs_total", **labels) == 1.0
-    assert sample(registry, "aaestro_runs_active", graph="feed-monitor", mode="service") == 0.0
+    assert sample(registry, "aaestro_runs_active", graph=FEED_MONITOR, mode="service") == 0.0

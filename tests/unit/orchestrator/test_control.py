@@ -16,6 +16,7 @@ from structlog.testing import capture_logs
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord, SqliteRunStore
+from tests.fixtures.keys import FEED_MONITOR, KEY_1, PLANNER, RESEARCH_PIPELINE, RESEARCHER, WRITER
 
 BASE_URL = "http://control.test"
 
@@ -23,7 +24,7 @@ BASE_URL = "http://control.test"
 def record(run_id: str = "run-1", **overrides) -> RunRecord:
     base = {
         "run_id": run_id,
-        "graph": "feed-monitor",
+        "graph": FEED_MONITOR,
         "mode": "service",
         "status": "running",
     }
@@ -54,7 +55,7 @@ async def test_a_recorded_run_is_listed(api, store):
     listed = (await api.get("/v1/runs")).json()
 
     assert [item["run_id"] for item in listed] == ["run-1"]
-    assert listed[0]["graph"] == "feed-monitor"
+    assert listed[0]["graph"] == FEED_MONITOR
 
 
 async def test_listing_distinguishes_mission_from_service(api, store):
@@ -335,21 +336,21 @@ async def test_agents_are_listed_with_a_summary(catalog_api):
     body = (await catalog_api.get("/v1/agents")).json()
 
     names = {item["name"] for item in body["items"]}
-    assert {"planner", "researcher", "writer"} <= names
-    planner = next(i for i in body["items"] if i["name"] == "planner")
+    assert {PLANNER, RESEARCHER, WRITER} <= names
+    planner = next(i for i in body["items"] if i["name"] == PLANNER)
     assert {"name", "version", "group", "model"} <= planner.keys()
     assert body["problems"] == []
 
 
 async def test_an_agent_is_returned_in_full(catalog_api):
-    body = (await catalog_api.get("/v1/agents/planner")).json()
+    body = (await catalog_api.get(f"/v1/agents/{PLANNER}")).json()
 
-    assert body["metadata"]["name"] == "planner"
+    assert body["metadata"]["name"] == PLANNER
     assert "promptset" in body["spec"]
 
 
 async def test_an_unknown_agent_is_404(catalog_api):
-    response = await catalog_api.get("/v1/agents/nope")
+    response = await catalog_api.get(f"/v1/agents/{KEY_1}")
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == ErrorCode.NF_001
@@ -358,13 +359,13 @@ async def test_an_unknown_agent_is_404(catalog_api):
 async def test_graphs_carry_mode_and_node_count(catalog_api):
     body = (await catalog_api.get("/v1/graphs")).json()
 
-    pipeline = next(i for i in body["items"] if i["name"] == "research-pipeline")
+    pipeline = next(i for i in body["items"] if i["name"] == RESEARCH_PIPELINE)
     assert pipeline["mode"] == "mission"
     assert pipeline["nodes"] == 3
 
 
 async def test_a_graph_is_returned_in_full(catalog_api):
-    body = (await catalog_api.get("/v1/graphs/feed-monitor")).json()
+    body = (await catalog_api.get(f"/v1/graphs/{FEED_MONITOR}")).json()
 
     assert body["spec"]["mode"] == "service"
     assert [n["id"] for n in body["spec"]["nodes"]]

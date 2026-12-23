@@ -28,12 +28,13 @@ from aaestro.catalog import Catalog
 from aaestro.egress.connect import EgressMode
 from aaestro.egress.mcp import McpTermination, McpUpstreams
 from aaestro.egress.providers import create_provider_app
+from tests.fixtures.keys import RESEARCHER, WRITER
 from tests.unit.egress.test_connect import Registry
 from tests.unit.egress.test_providers import BREAKS, TrackedStream, call_through_break
 
 TOKEN = "corp-mcp-token"  # noqa: S105 — 테스트 값
 PUBLIC = "93.184.216.34"
-SIDECAR_HOST = "aaestro-dep-1-researcher--mcp-browser"
+SIDECAR_HOST = f"aaestro-dep-1-{RESEARCHER}--mcp-browser"
 
 
 class Identities(Registry):
@@ -98,7 +99,7 @@ def workspace(tmp_path: Path, extra_agents: tuple[str, ...] = (), **corp) -> Cat
     doc = {
         "apiVersion": "aaestro/v1",
         "kind": "Agent",
-        "metadata": {"name": "researcher", "version": "0.1.0"},
+        "metadata": {"name": RESEARCHER, "version": "0.1.0"},
         "spec": {
             "model": {"provider": "anthropic", "name": "claude-sonnet-5"},
             "promptset": {"ref": "promptsets/researcher@0.1.0"},
@@ -106,7 +107,7 @@ def workspace(tmp_path: Path, extra_agents: tuple[str, ...] = (), **corp) -> Cat
             "runtime": {"env_allowlist": ["CORP_TOKEN"]},
         },
     }
-    for name in ("researcher", *extra_agents):
+    for name in (RESEARCHER, *extra_agents):
         doc["metadata"]["name"] = name
         path = tmp_path / "agents" / name / "manifest.yaml"
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -426,24 +427,24 @@ def test_a_seal_binds_agent_and_server():
     from aaestro.egress.mcp import SessionSeal
 
     seal = SessionSeal(key=b"k" * 32)
-    sealed = seal.seal("researcher", "corp", "abc")
+    sealed = seal.seal(RESEARCHER, "corp", "abc")
 
-    assert seal.open("researcher", "corp", sealed) == "abc"
-    assert seal.open("writer", "corp", sealed) is None
-    assert seal.open("researcher", "lab", sealed) is None
-    assert SessionSeal(key=b"x" * 32).open("researcher", "corp", sealed) is None
-    assert seal.open("researcher", "corp", "abc") is None
+    assert seal.open(RESEARCHER, "corp", sealed) == "abc"
+    assert seal.open(WRITER, "corp", sealed) is None
+    assert seal.open(RESEARCHER, "lab", sealed) is None
+    assert SessionSeal(key=b"x" * 32).open(RESEARCHER, "corp", sealed) is None
+    assert seal.open(RESEARCHER, "corp", "abc") is None
 
 
 def test_a_seal_binds_the_deployment():
     from aaestro.egress.mcp import SessionSeal
 
     seal = SessionSeal(key=b"k" * 32)
-    sealed = seal.seal("researcher", "browser", "abc", "dep-1")
+    sealed = seal.seal(RESEARCHER, "browser", "abc", "dep-1")
 
-    assert seal.open("researcher", "browser", sealed, "dep-1") == "abc"
-    assert seal.open("researcher", "browser", sealed, "dep-2") is None
-    assert seal.open("researcher", "browser", sealed) is None
+    assert seal.open(RESEARCHER, "browser", sealed, "dep-1") == "abc"
+    assert seal.open(RESEARCHER, "browser", sealed, "dep-2") is None
+    assert seal.open(RESEARCHER, "browser", sealed) is None
 
 
 async def test_a_listed_plaintext_server_that_resolves_publicly_is_refused(tmp_path):
@@ -488,9 +489,9 @@ async def test_a_sidecar_is_addressed_by_the_deployment_of_the_identity(tmp_path
     """같은 에이전트의 두 배포는 각자의 사이드카로 간다 — 주소는 신원의 배포에서 나온다 (#476)."""
     registry, server = Identities(), Server()
     registry.allowed.add("browser/navigate")
-    registry.identities["cred-second"] = "researcher"
+    registry.identities["cred-second"] = RESEARCHER
     registry.deployments["cred-second"] = "dep-2"
-    second = "aaestro-dep-2-researcher--mcp-browser"
+    second = f"aaestro-dep-2-{RESEARCHER}--mcp-browser"
     target = termination(
         tmp_path, registry, server, addresses={SIDECAR_HOST: "172.30.5.2", second: "172.30.6.2"}
     )
@@ -542,7 +543,7 @@ async def test_a_sidecar_goes_to_the_old_name_when_the_registry_does_not_say_the
     registry, server = Identities(), Server()
     registry.allowed.add("browser/navigate")
     registry.deployments["cred-researcher"] = DEPLOYMENT_UNREPORTED
-    old = "aaestro-researcher--mcp-browser"
+    old = f"aaestro-{RESEARCHER}--mcp-browser"
     target = termination(tmp_path, registry, server, addresses={old: "172.30.9.2"})
 
     with structlog.testing.capture_logs() as logs:
@@ -554,7 +555,7 @@ async def test_a_sidecar_goes_to_the_old_name_when_the_registry_does_not_say_the
     assert sent.headers["host"] == f"{old}:3000"
     [info] = [e for e in logs if e["event"] == "mcp sidecar addressed by its pre-deployment name"]
     assert info["log_level"] == "info"
-    assert (info["agent"], info["mcp_server"]) == ("researcher", "browser")
+    assert (info["agent"], info["mcp_server"]) == (RESEARCHER, "browser")
 
 
 async def test_a_sidecar_is_refused_when_the_registry_reports_a_null_deployment(tmp_path):
@@ -580,9 +581,9 @@ async def test_a_session_issued_to_one_deployment_is_refused_for_another_of_the_
     """봉인에 배포가 든다 — 같은 에이전트의 다른 배포 신원으로는 그 세션이 통하지 않는다 (#476)."""
     registry, server = Identities(), Server()
     registry.allowed.add("browser/navigate")
-    registry.identities["cred-second"] = "researcher"
+    registry.identities["cred-second"] = RESEARCHER
     registry.deployments["cred-second"] = "dep-2"
-    second = "aaestro-dep-2-researcher--mcp-browser"
+    second = f"aaestro-dep-2-{RESEARCHER}--mcp-browser"
     target = termination(
         tmp_path, registry, server, addresses={SIDECAR_HOST: "172.30.5.2", second: "172.30.6.2"}
     )
@@ -732,9 +733,9 @@ async def test_an_upstream_cookie_neither_crosses_agents_nor_returns_to_the_agen
 async def test_one_agents_upstream_cookie_does_not_reach_another_agents_call(tmp_path):
     """A 의 호출이 심은 쿠키가 같은 서버로 가는 B 의 upstream 요청에 실리지 않는다 (#403)."""
     registry = Identities()
-    registry.identities["cred-writer"] = "writer"
+    registry.identities["cred-writer"] = WRITER
     server = CookieServer()
-    target = termination(tmp_path, registry, server, extra_agents=("writer",))
+    target = termination(tmp_path, registry, server, extra_agents=(WRITER,))
     async with client_for(target) as client:
         first = await post(client, credential="cred-researcher")
         second = await post(client, credential="cred-writer")
@@ -749,9 +750,9 @@ async def test_one_agents_upstream_cookie_does_not_reach_another_agents_call(tmp
 async def test_an_upstream_error_response_carries_no_cookie_either_way(tmp_path, status):
     """에러 본문을 다시 쓰는 경로도 쿠키를 건너가게 하지 않는다 — 헤더 필터가 빠지면 잡는다."""
     registry = Identities()
-    registry.identities["cred-writer"] = "writer"
+    registry.identities["cred-writer"] = WRITER
     server = CookieServer(status)
-    target = termination(tmp_path, registry, server, extra_agents=("writer",))
+    target = termination(tmp_path, registry, server, extra_agents=(WRITER,))
     async with client_for(target) as client:
         responses = [await post(client, credential=c) for c in ("cred-researcher", "cred-writer")]
 
@@ -1016,5 +1017,5 @@ async def test_a_remote_mcp_server_that_breaks_mid_stream_is_logged_by_its_name(
     assert [e for e in logs if e["log_level"] == "error"] == []
     (interrupted,) = [e for e in logs if e["event"] == "upstream stream interrupted"]
     assert interrupted["mcp_server"] == "corp"
-    assert interrupted["agent"] == "researcher"
+    assert interrupted["agent"] == RESEARCHER
     assert TOKEN not in str(logs)

@@ -19,6 +19,7 @@ import yaml
 
 from aaestro.authoring import Author
 from aaestro.catalog import Catalog
+from aaestro.core.identifiers import new_ulid
 from aaestro.runtime.deployments import (
     DeploymentManager,
     DeploymentStatus,
@@ -27,6 +28,7 @@ from aaestro.runtime.deployments import (
 from aaestro.runtime.docker.client import SdkDockerClient
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
+from tests.fixtures.keys import ECHO
 from tests.fixtures.waiting import until
 
 pytestmark = pytest.mark.integration
@@ -34,8 +36,8 @@ pytestmark = pytest.mark.integration
 REPO_ROOT = Path(__file__).resolve().parents[3]
 # 동시 실행 (CI 두 잡 · 로컬 두 세션) 이 서로의 컨테이너를 건드리지 않도록 이름마다 접미사
 RUN = uuid.uuid4().hex[:8]
-AGENT = f"pair-{RUN}"
-GRAPH = f"pair-{RUN}"
+AGENT = new_ulid()
+GRAPH = new_ulid()
 NETWORK = f"aaestro-net-pair-{RUN}"
 READY_S = 90.0
 HEALTH_INTERVAL_S = 0.5
@@ -63,7 +65,7 @@ def workspace(tmp_path: Path, echo_image: str) -> Iterator[Path]:
     root = tmp_path / "repo"
     for name in ("agents", "graphs", "groups", "modules"):
         shutil.copytree(REPO_ROOT / name, root / name, ignore=shutil.ignore_patterns("__pycache__"))
-    agent = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text())
+    agent = yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text())
     agent["metadata"]["name"] = AGENT
     agent["spec"]["runtime"]["image"] = echo_image
     (root / "agents" / AGENT).mkdir()

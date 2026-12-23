@@ -30,6 +30,8 @@ from aaestro.memory.store import SqliteMemoryStore
 from aaestro.modules.memoryset import ChunkSpec, MemoryKind, RecallSpec
 from aaestro.observability.metrics import Metrics
 from aaestro.runtime.memory import ServiceMemoryAccess
+from tests.fixtures.keys import RESEARCHER as RESEARCHER_KEY
+from tests.fixtures.keys import WRITER as WRITER_KEY
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 BASE_URL = "http://memory.test"
@@ -40,7 +42,7 @@ T0 = datetime(2026, 1, 1, tzinfo=UTC)
 def fact(
     content: str,
     *,
-    agent: str = "researcher",
+    agent: str = RESEARCHER_KEY,
     space: str = "placeholder",
     supersedes: str | None = None,
     day: int = 0,
@@ -75,7 +77,7 @@ def org_token(agent: str, *, writers: tuple[str, ...] = ()) -> AccessToken:
 LIBRARIAN = org_token("librarian", writers=("librarian",))
 VICTIM = org_token("victim")
 ATTACKER = org_token("attacker")
-RESEARCHER = build_token(agent="researcher", group=None, local=[("longterm", "researcher")])
+RESEARCHER = build_token(agent=RESEARCHER_KEY, group=None, local=[("longterm", RESEARCHER_KEY)])
 
 
 @pytest.fixture
@@ -269,10 +271,10 @@ class CachedVerdicts:
     """레지스트리가 캐시에서 허용으로 답한 판정 클라이언트."""
 
     async def identify(self, credential: str) -> tuple[str | None, DecisionSource]:
-        return "researcher", DecisionSource.CACHE
+        return RESEARCHER_KEY, DecisionSource.CACHE
 
     async def decide(self, credential: str, kind, target: str, mode=None) -> Verdict:
-        return Verdict("researcher", True, "declaration", DecisionSource.CACHE)
+        return Verdict(RESEARCHER_KEY, True, "declaration", DecisionSource.CACHE)
 
 
 async def test_audit_record_reports_where_the_registry_decision_came_from(service, store):
@@ -465,7 +467,7 @@ def test_undeclared_aliases_share_one_space_label(store):
     metrics = Metrics(registry=CollectorRegistry())
     service = MemoryService(store=store, metrics=metrics)
 
-    for alias in ("secret", "another", "local:writer:longterm", "x" * 64):
+    for alias in ("secret", "another", f"local:{WRITER_KEY}:longterm", "x" * 64):
         with pytest.raises(AaestroError):
             service.read(RESEARCHER, alias)
 
@@ -481,10 +483,10 @@ class Verdicts:
         self.source = source
 
     async def identify(self, credential: str) -> tuple[str | None, DecisionSource]:
-        return "researcher", DecisionSource.FRESH
+        return RESEARCHER_KEY, DecisionSource.FRESH
 
     async def decide(self, credential: str, kind, target: str, mode=None) -> Verdict:
-        return Verdict("researcher", self.allowed, "operator", self.source)
+        return Verdict(RESEARCHER_KEY, self.allowed, "operator", self.source)
 
 
 def registry_client(service, store, verdicts) -> HttpMemoryAccess:
@@ -553,8 +555,8 @@ async def test_client_keeps_a_non_retryable_server_failure_non_retryable():
         category=ErrorCategory.MEMORY,
         code=ErrorCode.MEM_002,
         message="failed to store memory entry",
-        agent="researcher",
-        details={"memory_space": "local:researcher:longterm"},
+        agent=RESEARCHER_KEY,
+        details={"memory_space": f"local:{RESEARCHER_KEY}:longterm"},
     ).payload()
     access = answering(500, payload.model_dump(mode="json"))
 
@@ -564,7 +566,7 @@ async def test_client_keeps_a_non_retryable_server_failure_non_retryable():
     restored = exc_info.value
     assert (restored.category, restored.code) == (ErrorCategory.MEMORY, ErrorCode.MEM_002)
     assert not restored.retryable
-    assert restored.details == {"memory_space": "local:researcher:longterm"}
+    assert restored.details == {"memory_space": f"local:{RESEARCHER_KEY}:longterm"}
 
 
 @pytest.mark.parametrize(
@@ -668,7 +670,7 @@ async def test_client_does_not_restore_a_payload_with_an_unknown_category():
 async def test_client_bounds_the_message_and_details_it_restores():
     huge = "x" * 100_000
     details = {
-        "memory_space": "local:researcher:longterm",
+        "memory_space": f"local:{RESEARCHER_KEY}:longterm",
         "blob": huge,
         "nested": {"a": huge},
         "items": [huge],
@@ -680,7 +682,7 @@ async def test_client_bounds_the_message_and_details_it_restores():
     assert err.code == ErrorCode.MEM_002
     assert len(err.message) == 500
     assert len(err.details) == 16
-    assert err.details["memory_space"] == "local:researcher:longterm"
+    assert err.details["memory_space"] == f"local:{RESEARCHER_KEY}:longterm"
     assert err.details["count"] == 3
     assert not {"blob", "nested", "items", huge} & set(err.details)
     assert len(str(err.details)) < 2_000
@@ -692,12 +694,12 @@ async def test_client_ignores_the_agent_and_task_the_body_names():
         transport=httpx.MockTransport(lambda request: httpx.Response(500, json=body)),
         base_url=BASE_URL,
     )
-    named = HttpMemoryAccess(base_url=BASE_URL, token="t", client=http, agent="researcher")
+    named = HttpMemoryAccess(base_url=BASE_URL, token="t", client=http, agent=RESEARCHER_KEY)
 
     err = await refusal(named)
     anonymous = await refusal(answering(500, body))
 
-    assert (err.agent, err.task_id) == ("researcher", None)
+    assert (err.agent, err.task_id) == (RESEARCHER_KEY, None)
     assert (anonymous.agent, anonymous.task_id) == (None, None)
 
 
@@ -717,7 +719,7 @@ async def test_client_keeps_retryable_from_a_5xx_payload():
 
 # --- 리뷰 후속: 손상된 행 --------------------------------------------------------------
 
-LONGTERM = "local:researcher:longterm"
+LONGTERM = f"local:{RESEARCHER_KEY}:longterm"
 
 
 def insert_corrupt_row(store, entry: MemoryEntry) -> None:
@@ -921,7 +923,7 @@ def test_a_search_that_fails_on_a_later_space_counts_every_space_as_failed(broke
     _service, recall, stored = broken
     metrics = Metrics(registry=CollectorRegistry())
     recall.metrics = metrics
-    empty = "local:researcher:empty"
+    empty = f"local:{RESEARCHER_KEY}:empty"
     from aaestro.memory.index import SpaceIndex
 
     recall.indexes[empty] = SpaceIndex(space=empty)

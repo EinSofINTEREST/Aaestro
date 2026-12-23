@@ -50,6 +50,7 @@ from tests.e2e.test_egress import (
 )
 from tests.e2e.test_memory_access import MEMORY, MEMORY_ALIAS, memory_ready, start_memory
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import RESEARCH_PIPELINE, RESEARCHER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -182,7 +183,7 @@ def workspace(root: Path) -> Path:
     (skillset / "skills" / "probe.py").write_text(SKILLS, encoding="utf-8")
     for path in [root, *root.rglob("*")]:
         path.chmod(0o755 if path.is_dir() else 0o644)
-    manifest_path = root / "agents" / "researcher" / "manifest.yaml"
+    manifest_path = root / "agents" / RESEARCHER / "manifest.yaml"
     manifest = yaml.safe_load(manifest_path.read_text(encoding="utf-8"))
     manifest["spec"]["skillsets"].append({"ref": "skillsets/e2e-probe@0.1.0"})
     manifest["spec"]["decision"] = DECISION
@@ -234,9 +235,9 @@ def deployed(stack, tmp_path_factory) -> Iterator[str]:
         until(plane_healthy, what="control plane health")
         until(memory_ready, what="registry-mode memory service health")
         until(proxy_ready, what="egress proxy health")
-        status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+        status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
         assert status == 201, record
-        yield agent_container("researcher")
+        yield agent_container(RESEARCHER)
     finally:
         if process is not None:
             stop(process)
@@ -266,7 +267,7 @@ def relevance_answers(calls: list[Any]) -> list[float]:
 
 def invoke(query: str) -> dict[str, Any]:
     status, result = api(
-        "POST", "/v1/agents/researcher/invoke", {"input": {"query": query}, "config": {}}
+        "POST", f"/v1/agents/{RESEARCHER}/invoke", {"input": {"query": query}, "config": {}}
     )
     assert status == 200, result
     return result

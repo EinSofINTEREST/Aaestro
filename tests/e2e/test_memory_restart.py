@@ -17,6 +17,7 @@ import pytest
 
 from tests.e2e.conftest import NETWORK, REPO_ROOT, until
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import RESEARCHER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -61,7 +62,7 @@ def ready() -> bool:
 def token() -> str:
     """토큰은 기동마다 새로 발급된다 — 재시작 뒤에는 다시 읽는다."""
     tokens = json.loads(docker("exec", MEMORY, "cat", "/tokens/memory.json"))
-    return str(tokens["researcher"])
+    return str(tokens[RESEARCHER])
 
 
 def post(path: str, body: dict) -> list | dict:

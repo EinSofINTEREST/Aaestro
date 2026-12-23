@@ -27,6 +27,7 @@ framework built on LangGraph.
 | [runbooks/access-control.md](runbooks/access-control.md) | Emergency revocation and registry outages |
 | [runbooks/secrets.md](runbooks/secrets.md) | Rotating a secret, moving off the legacy env source, file permissions |
 | [runbooks/site.md](runbooks/site.md) | Running the always-on site: compose stack, secrets directory, nginx, token rotation, cost |
+| [runbooks/declaration-keys.md](runbooks/declaration-keys.md) | Moving a running site from name keys to ULID declaration keys |
 
 ## Commands
 

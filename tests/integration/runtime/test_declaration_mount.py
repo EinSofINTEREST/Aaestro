@@ -26,6 +26,7 @@ from aaestro.runtime.deployments import (
     DeploymentManager,
     InMemoryDeploymentStore,
 )
+from tests.fixtures.keys import CLAUDE_CODE
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 FOREIGN_UID = "4242:4242"
@@ -69,7 +70,7 @@ def container(workspace: Path, base_image: str) -> Iterator[str]:
         store=InMemoryDeploymentStore(),
     )
     flags: list[str] = []
-    for mount in manager._mounts("claude-code", "dep-mount"):  # noqa: SLF001 — 실제 마운트 계산
+    for mount in manager._mounts(CLAUDE_CODE, "dep-mount"):  # noqa: SLF001 — 실제 마운트 계산
         flags += ["--mount", f"type=bind,src={mount['name']},dst={mount['mount_path']},readonly"]
     name = f"aaestro-mount-{uuid.uuid4().hex[:8]}"
     docker(
@@ -98,12 +99,10 @@ def test_an_atomically_replaced_manifest_is_visible_in_the_running_container(wor
     before = yaml.safe_load(docker("exec", container, "cat", MANIFEST_MOUNT_PATH))
 
     # 실제 저작 경로 — 임시 파일에 쓰고 rename 으로 교체한다
-    document = catalog.agent("claude-code").model_dump(
-        mode="json", by_alias=True, exclude_none=True
-    )
+    document = catalog.agent(CLAUDE_CODE).model_dump(mode="json", by_alias=True, exclude_none=True)
     document["metadata"]["version"] = "9.9.9"
     document["metadata"]["description"] = "replaced while the container runs"
-    Author(catalog=catalog).save_agent("claude-code", AgentManifest.model_validate(document))
+    Author(catalog=catalog).save_agent(CLAUDE_CODE, AgentManifest.model_validate(document))
 
     after = yaml.safe_load(docker("exec", container, "cat", MANIFEST_MOUNT_PATH))
 

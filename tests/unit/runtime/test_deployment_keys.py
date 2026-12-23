@@ -19,13 +19,14 @@ from aaestro.runtime.ports import A2APortAllocator
 from aaestro.runtime.spec import container_name, legacy_container_name, prehash_container_name
 from aaestro.runtime.tokens import TokenIssuer
 from tests.fixtures.fake_docker import FakeDockerClient
+from tests.fixtures.keys import ECHO
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEP_A, DEP_B = "dep-aaaaaaaaaaaa", "dep-bbbbbbbbbbbb"
 
 
-def manifest(name: str = "echo", *, servers: list[dict] | None = None) -> AgentManifest:
-    raw = yaml.safe_load((REPO_ROOT / "agents" / "echo" / "manifest.yaml").read_text("utf-8"))
+def manifest(name: str = ECHO, *, servers: list[dict] | None = None) -> AgentManifest:
+    raw = yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
     raw["metadata"]["name"] = name
     raw["spec"]["a2a"]["enabled"] = True
     if servers:
@@ -41,7 +42,7 @@ def launcher() -> AgentLauncher:
 
 
 async def start(agents: AgentLauncher, deployment: str, *, replica: int = 0):
-    port = agents.ports.allocate(deployment, "echo", replica=replica)
+    port = agents.ports.allocate(deployment, ECHO, replica=replica)
     return await agents.start(manifest(), deployment=deployment, replica=replica, a2a_port=port)
 
 
@@ -49,12 +50,12 @@ async def start(agents: AgentLauncher, deployment: str, *, replica: int = 0):
 
 
 def test_container_name_is_a_fixed_length_hash_of_the_key():
-    assert len(container_name(DEP_A, "echo", 2)) == 28
-    assert container_name(DEP_A, "echo", 2).startswith("aaestro-")
-    assert container_name(DEP_A, "echo", 2) != container_name(DEP_B, "echo", 2)
-    assert container_name(DEP_A, "echo", 2) != container_name(DEP_A, "echo", 1)
-    assert prehash_container_name(DEP_A, "echo", 2) == f"aaestro-{DEP_A}-echo-2"
-    assert legacy_container_name("echo", 2) == "aaestro-echo-2"
+    assert len(container_name(DEP_A, ECHO, 2)) == 28
+    assert container_name(DEP_A, ECHO, 2).startswith("aaestro-")
+    assert container_name(DEP_A, ECHO, 2) != container_name(DEP_B, ECHO, 2)
+    assert container_name(DEP_A, ECHO, 2) != container_name(DEP_A, ECHO, 1)
+    assert prehash_container_name(DEP_A, ECHO, 2) == f"aaestro-{DEP_A}-{ECHO}-2"
+    assert legacy_container_name(ECHO, 2) == f"aaestro-{ECHO}-2"
 
 
 # --- 기동 · 정지 ----------------------------------------------------------------
@@ -68,9 +69,9 @@ async def test_two_deployments_start_the_same_agent_with_their_own_port_and_toke
 
     assert a.a2a_port != b.a2a_port
     assert a.handle.container_id != b.handle.container_id
-    assert agents.issuer.known(DEP_A, "echo") != agents.issuer.known(DEP_B, "echo")
-    assert len(agents.replicas_of("echo")) == 2
-    assert len(agents.replicas_of("echo", deployment=DEP_A)) == 1
+    assert agents.issuer.known(DEP_A, ECHO) != agents.issuer.known(DEP_B, ECHO)
+    assert len(agents.replicas_of(ECHO)) == 2
+    assert len(agents.replicas_of(ECHO, deployment=DEP_A)) == 1
 
 
 async def test_the_same_replica_twice_in_one_deployment_is_rt_010():
@@ -88,13 +89,13 @@ async def test_stopping_one_deployment_leaves_the_other_whole():
     await start(agents, DEP_A)
     b = await start(agents, DEP_B)
 
-    await agents.stop("echo", deployment=DEP_A)
+    await agents.stop(ECHO, deployment=DEP_A)
 
-    assert [x.deployment for x in agents.replicas_of("echo")] == [DEP_B]
-    assert agents.ports.held(DEP_B, "echo") == b.a2a_port
-    assert agents.ports.held(DEP_A, "echo") is None
-    assert agents.issuer.known(DEP_B, "echo") is not None
-    assert agents.issuer.known(DEP_A, "echo") is None
+    assert [x.deployment for x in agents.replicas_of(ECHO)] == [DEP_B]
+    assert agents.ports.held(DEP_B, ECHO) == b.a2a_port
+    assert agents.ports.held(DEP_A, ECHO) is None
+    assert agents.issuer.known(DEP_B, ECHO) is not None
+    assert agents.issuer.known(DEP_A, ECHO) is None
 
 
 async def test_route_without_a_deployment_is_rt_010_when_several_hold_the_agent():
@@ -103,10 +104,10 @@ async def test_route_without_a_deployment_is_rt_010_when_several_hold_the_agent(
     b = await start(agents, DEP_B)
 
     with pytest.raises(AaestroError) as excinfo:
-        agents.route("echo")
+        agents.route(ECHO)
 
     assert excinfo.value.code == ErrorCode.RT_010
-    assert agents.route("echo", deployment=DEP_B) is b.client
+    assert agents.route(ECHO, deployment=DEP_B) is b.client
 
 
 # --- 토큰 ---------------------------------------------------------------------
@@ -115,8 +116,8 @@ async def test_route_without_a_deployment_is_rt_010_when_several_hold_the_agent(
 def test_a_token_of_another_deployment_is_a_different_token():
     issuer = TokenIssuer()
 
-    assert issuer.issue(DEP_A, "echo") != issuer.issue(DEP_B, "echo")
-    assert issuer.issue(DEP_A, "echo") == issuer.issue(DEP_A, "echo")
+    assert issuer.issue(DEP_A, ECHO) != issuer.issue(DEP_B, ECHO)
+    assert issuer.issue(DEP_A, ECHO) == issuer.issue(DEP_A, ECHO)
 
 
 # --- 이름 표 (#889) -------------------------------------------------------------
@@ -139,9 +140,9 @@ async def test_container_name_is_28_characters_whatever_the_agent_name(name):
 async def test_a_restarted_replica_keeps_its_recorded_name():
     agents = launcher()
     # 재부착이 옛 이름을 적은 자리 — 다시 세워도 그 이름이다
-    agents.names.ensure(NameKind.AGENT, DEP_A, "echo", "0", name="aaestro-former-name")
+    agents.names.ensure(NameKind.AGENT, DEP_A, ECHO, "0", name="aaestro-former-name")
     await start(agents, DEP_A)
-    await agents.stop("echo", deployment=DEP_A)
+    await agents.stop(ECHO, deployment=DEP_A)
 
     again = await start(agents, DEP_A)
 

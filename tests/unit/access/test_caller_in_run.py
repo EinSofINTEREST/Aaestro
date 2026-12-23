@@ -23,7 +23,7 @@ from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator.runstore import InMemoryRunStore, RunRecord
-from tests.fixtures.access import access_workspace
+from tests.fixtures.access import LONER, PEER, WORKER, access_workspace
 
 GRAPH = "g"
 RUN = "run-1"
@@ -53,7 +53,7 @@ def runs() -> InMemoryRunStore:
                 mode="mission",
                 status="running",
                 memory_spaces={"scratch": "memorysets/run-scratch@0.1.0"},
-                agents=("worker", "peer"),
+                agents=(WORKER, PEER),
             )
         )
     return store
@@ -74,12 +74,11 @@ def registry(tmp_path: Path, clock: Clock, runs: InMemoryRunStore) -> AccessRegi
 @pytest.fixture
 def agents(registry: AccessRegistry) -> dict[str, str]:
     return {
-        name: registry.issue_identity(name, "dep-1", graph=GRAPH)
-        for name in ("worker", "peer", "loner")
+        name: registry.issue_identity(name, "dep-1", graph=GRAPH) for name in (WORKER, PEER, LONER)
     }
 
 
-def ask(registry, agents, *, caller="worker", callee="peer", run_id=RUN, ticket=None):
+def ask(registry, agents, *, caller=WORKER, callee=PEER, run_id=RUN, ticket=None):
     if ticket is None:
         ticket, _ = registry.issue_ticket(agents[caller], callee)
     return registry.caller_in_run(agents[callee], ticket, run_id)
@@ -88,22 +87,22 @@ def ask(registry, agents, *, caller="worker", callee="peer", run_id=RUN, ticket=
 def test_a_caller_that_is_a_node_of_the_run_is_in_it(registry, agents):
     view = ask(registry, agents)
 
-    assert (view.agent, view.node) == ("worker", True)
+    assert (view.agent, view.node) == (WORKER, True)
     assert view.spaces == {}
 
 
 def test_the_answer_carries_the_ticket_expiry(registry, agents):
     """답은 표에 기댄다 — 강제 지점의 캐시가 표보다 오래 살지 못하게 표의 만료를 싣는다."""
-    ticket, expires_at = registry.issue_ticket(agents["worker"], "peer")
+    ticket, expires_at = registry.issue_ticket(agents[WORKER], PEER)
 
-    view = registry.caller_in_run(agents["peer"], ticket, RUN)
+    view = registry.caller_in_run(agents[PEER], ticket, RUN)
 
     assert view.node
     assert view.valid_until == expires_at
 
 
 def test_a_caller_that_is_not_a_node_is_not_in_the_run(registry, agents):
-    assert not ask(registry, agents, caller="loner").node
+    assert not ask(registry, agents, caller=LONER).node
 
 
 @pytest.mark.parametrize("run_id", ["never-ran", "direct-1"])
@@ -113,32 +112,32 @@ def test_an_unknown_or_direct_run_is_not_joined(registry, agents, run_id):
 
 def test_a_caller_deployed_for_another_graph_is_not_in_the_run(registry, agents):
     """실제 발급에서는 나오지 않는 인위적 조합 — 그래프 검사만 떼어 본다."""
-    other = registry.issue_identity("worker", "dep-1", graph="elsewhere")
-    ticket, _ = registry.issue_ticket(other, "peer")
+    other = registry.issue_identity(WORKER, "dep-1", graph="elsewhere")
+    ticket, _ = registry.issue_ticket(other, PEER)
 
-    assert not registry.caller_in_run(agents["peer"], ticket, RUN).node
+    assert not registry.caller_in_run(agents[PEER], ticket, RUN).node
 
 
 def test_a_ticket_for_another_callee_is_not_accepted(registry, agents):
     """표를 받은 쪽이 그것을 들고 다른 피호출자로서 묻지 못한다."""
-    ticket, _ = registry.issue_ticket(agents["worker"], "loner")
+    ticket, _ = registry.issue_ticket(agents[WORKER], LONER)
 
-    view = registry.caller_in_run(agents["peer"], ticket, RUN)
+    view = registry.caller_in_run(agents[PEER], ticket, RUN)
 
     assert (view.agent, view.node) == ("", False)
 
 
 def test_an_expired_ticket_is_not_accepted(registry, agents, clock):
-    ticket, _ = registry.issue_ticket(agents["worker"], "peer")
+    ticket, _ = registry.issue_ticket(agents[WORKER], PEER)
     clock.now += TICKET_TTL_S
 
     assert not ask(registry, agents, ticket=ticket).node
 
 
 def test_a_revoked_caller_identity_is_not_accepted(registry, agents):
-    ticket, _ = registry.issue_ticket(agents["worker"], "peer")
+    ticket, _ = registry.issue_ticket(agents[WORKER], PEER)
     # 같은 배포의 피호출자는 살려 두려고 배포가 아니라 호출자 신원 하나만 회수한다
-    caller = registry.store.identity(credential_hash(agents["worker"]))
+    caller = registry.store.identity(credential_hash(agents[WORKER]))
     registry.store.put_identity(dataclasses.replace(caller, revoked_at=1.0))
 
     assert not ask(registry, agents, ticket=ticket).node
@@ -149,7 +148,7 @@ def test_a_forged_ticket_is_not_accepted(registry, agents):
 
 
 def test_an_unknown_callee_credential_is_refused(registry, agents):
-    ticket, _ = registry.issue_ticket(agents["worker"], "peer")
+    ticket, _ = registry.issue_ticket(agents[WORKER], PEER)
 
     with pytest.raises(AaestroError) as caught:
         registry.caller_in_run("not-a-credential", ticket, RUN)

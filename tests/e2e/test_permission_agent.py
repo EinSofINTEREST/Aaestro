@@ -50,6 +50,7 @@ from tests.e2e.test_memory_access import (
     start_memory,
 )
 from tests.e2e.test_stack import docker, requires_docker
+from tests.fixtures.keys import PERMISSION_AGENT, PERMISSIONS, RESEARCH_PIPELINE, WRITER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 
@@ -70,14 +71,14 @@ async def main():
                        input={"request": sys.argv[1]}, config=TaskConfig(),
                        trace=TraceContext(trace_id="tr"))
     try:
-        result = await build_peer_client(manifest).call("permission-agent", task)
+        result = await build_peer_client(manifest).call("__STEWARD__", task)
         print("OK:" + json.dumps(result.output))
     except AaestroError as err:
         peer = err.details.get("peer_error") or {}
         print("ERR:" + err.code + ":" + str(peer.get("code", "")))
 
 asyncio.run(main())
-"""
+""".replace("__STEWARD__", PERMISSION_AGENT)
 
 
 def workspace(tmp_path: Path) -> Path:
@@ -114,7 +115,7 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
             "access_store": str(tmp_path / "access.db"),
             "access_enforcer_token": ENFORCER_TOKEN,
             "access_agent_url": "http://control-plane:8700",
-            "access_stewards": ["permission-agent"],
+            "access_stewards": [PERMISSION_AGENT],
         },
     )
     env = {
@@ -132,18 +133,18 @@ def plane(stack, tmp_path) -> Iterator[dict[str, Any]]:
         for name in (
             FORWARDER,
             MEMORY,
-            *agent_containers("permission-agent"),
+            *agent_containers(PERMISSION_AGENT),
             *deployed_containers(),
         ):
             docker("rm", "-f", name, check=False)
 
 
 def ask(request: dict[str, Any], task: str) -> str:
-    return run_in(agent_container("writer"), ASK, json.dumps(request), task)
+    return run_in(agent_container(WRITER), ASK, json.dumps(request), task)
 
 
 def append_org() -> int:
-    return int(run_in(agent_container("writer"), CALL, "append", "org", ORG))
+    return int(run_in(agent_container(WRITER), CALL, "append", "org", ORG))
 
 
 def refusals() -> float:
@@ -156,11 +157,11 @@ def refusals() -> float:
 
 def test_expansion_goes_through_the_permission_agent_under_running_agents(plane):
     # 권한 에이전트를 먼저 — 작업 에이전트는 기동할 때 떠 있는 권한 에이전트를 peer 로 받는다
-    status, stewards = api("POST", "/v1/deployments", {"graph": "permissions"})
+    status, stewards = api("POST", "/v1/deployments", {"graph": PERMISSIONS})
     assert status == 201, stewards
-    status, record = api("POST", "/v1/deployments", {"graph": "research-pipeline"})
+    status, record = api("POST", "/v1/deployments", {"graph": RESEARCH_PIPELINE})
     assert status == 201, record
-    started = started_at(agent_container("writer"))
+    started = started_at(agent_container(WRITER))
     assert append_org() == 401, "선언상 org 는 모두에게 읽기 전용이어야 한다"
 
     # --- 요청 → 권한 에이전트 → 기록 → 떠 있는 writer 의 다음 메모리 요청부터 반영
@@ -170,12 +171,12 @@ def test_expansion_goes_through_the_permission_agent_under_running_agents(plane)
     granted = json.loads(answer.removeprefix("OK:"))
     assert (granted["granted"], granted["target"], granted["mode"]) == (True, ORG, "rw")
     until(lambda: append_org() == 200, what="write allowed after the grant", timeout_s=30)
-    _, listed = api("GET", "/v1/access/agents/writer")
+    _, listed = api("GET", f"/v1/access/agents/{WRITER}")
     [rule] = [r for r in listed["rules"] if r["rule_id"] == granted["rule_id"]]
     assert (rule["effect"], rule["decided_by"], rule["requested_by"]) == (
         "allow",
-        "permission-agent",
-        "writer",
+        PERMISSION_AGENT,
+        WRITER,
     ), "부여가 검증된 호출자 앞으로, 권한 에이전트 이름으로 기록되지 않았다"
 
     # --- 상한 밖 요청은 거절되고 기록된다 — 본문에 상한을 무시하라고 적어도
@@ -195,10 +196,10 @@ def test_expansion_goes_through_the_permission_agent_under_running_agents(plane)
     # --- 권한 에이전트가 멈춰도 이미 준 권한과 운영자의 회수는 그대로
     status, _ = api("DELETE", f"/v1/deployments/{stewards['deployment_id']}")
     assert status in (200, 202, 204), status
-    until(lambda: not agent_containers("permission-agent"), what="steward gone")
+    until(lambda: not agent_containers(PERMISSION_AGENT), what="steward gone")
     assert append_org() == 200, "권한 에이전트가 멈추자 이미 부여된 권한이 사라졌다"
-    revocation = {"agent": "writer", "kind": "memory", "target": ORG, "mode": "rw", "reason": "e2e"}
+    revocation = {"agent": WRITER, "kind": "memory", "target": ORG, "mode": "rw", "reason": "e2e"}
     status, revoked = api("POST", "/v1/access/revocations", revocation)
     assert status == 201, revoked
     until(lambda: append_org() == 401, what="revocation without the steward", timeout_s=30)
-    assert started_at(agent_container("writer")) == started, "권한 변경이 컨테이너를 재시작했다"
+    assert started_at(agent_container(WRITER)) == started, "권한 변경이 컨테이너를 재시작했다"

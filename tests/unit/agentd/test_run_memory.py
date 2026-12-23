@@ -24,6 +24,7 @@ from aaestro.modules.memoryset import RecallSpec
 from aaestro.modules.registry import ModuleRegistry
 from tests.fixtures.builders import async_render, make_task
 from tests.fixtures.fake_model import FakeModel, text
+from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE, RESEARCHER
 from tests.unit.memory.test_run_header import REPO_ROOT, fact, watched
 
 QUERY = "관찰"
@@ -37,9 +38,9 @@ def search_call(query: str = QUERY) -> ModelResponse:
 
 def executor_for(memory: HttpMemoryAccess, model: FakeModel) -> Executor:
     return Executor(
-        agent="planner",
+        agent=PLANNER,
         model=model,
-        tools=AgentToolRegistry(agent="planner", memory=memory),
+        tools=AgentToolRegistry(agent=PLANNER, memory=memory),
         render=async_render(lambda task: f"prompt:{task.template_name}"),
     )
 
@@ -59,14 +60,14 @@ async def test_a_node_tasks_memory_search_reaches_its_runs_scratch():
     async with watched() as stack:
         run = stack.start()
         await stack.settled()
-        writer = stack.agent("planner", run_id=run)
+        writer = stack.agent(PLANNER, run_id=run)
         stored = await writer.append("scratch", **fact("run 안의 관찰 하나"))
         assert stored.space == f"run:{run}:scratch"
         indexed(stack)
 
         # agentd 의 클라이언트는 run 을 쥐지 않는다 — 태스크가 싣는다
         model = FakeModel([search_call(), text("done")])
-        shared = stack.agent("planner", run_id=None).access
+        shared = stack.agent(PLANNER, run_id=None).access
         result = await executor_for(shared, model).execute(make_task(run_id=run))
 
         assert result.status.value == "completed"
@@ -81,13 +82,13 @@ async def test_task_recall_carries_the_tasks_run():
     async with watched() as stack:
         run = stack.start()
         await stack.settled()
-        writer = stack.agent("planner", run_id=run)
+        writer = stack.agent(PLANNER, run_id=run)
         await writer.append("scratch", **fact(QUERY))
         indexed(stack)
 
-        manifest = Catalog.under(REPO_ROOT).agent("planner")
+        manifest = Catalog.under(REPO_ROOT).agent(PLANNER)
         recall = _task_recall(
-            manifest, ModuleRegistry.under(REPO_ROOT), stack.agent("planner", run_id=None).access
+            manifest, ModuleRegistry.under(REPO_ROOT), stack.agent(PLANNER, run_id=None).access
         )
         assert recall is not None
 
@@ -102,7 +103,7 @@ async def test_concurrent_tasks_of_different_runs_each_carry_their_own_run():
         first, second = stack.start("run-a"), stack.start("run-b")
         await stack.settled()
         for run in (first, second):
-            writer = stack.agent("planner", run_id=run)
+            writer = stack.agent(PLANNER, run_id=run)
             await writer.append("scratch", **fact(f"{QUERY} {run}"))
             indexed(stack)
 
@@ -118,7 +119,7 @@ async def test_concurrent_tasks_of_different_runs_each_carry_their_own_run():
             return await app.handle_async_request(request)
 
         credential = stack.registry.issue_identity(
-            "planner", "dep-planner-shared", graph="research-pipeline"
+            PLANNER, "dep-planner-shared", graph=RESEARCH_PIPELINE
         )
         async with httpx.AsyncClient(transport=httpx.MockTransport(barrier)) as http:
             shared = HttpMemoryAccess(base_url="http://memory", token=credential, client=http)
@@ -162,7 +163,7 @@ async def test_task_recall_of_a2a_task_without_confirmed_participation_carries_n
     monkeypatch, refine
 ):
     """peer 가 고른 run id 는 레지스트리가 호출자 참여를 확인하기 전엔 회상에 싣지 않는다 (#765)."""
-    run = await recalled_run(monkeypatch, refine, caller="researcher", caller_in_run=False)
+    run = await recalled_run(monkeypatch, refine, caller=RESEARCHER, caller_in_run=False)
     assert run is None
 
 
@@ -170,7 +171,7 @@ async def test_task_recall_of_a2a_task_without_confirmed_participation_carries_n
 async def test_task_recall_of_a2a_task_with_confirmed_participation_carries_the_run(
     monkeypatch, refine
 ):
-    run = await recalled_run(monkeypatch, refine, caller="researcher", caller_in_run=True)
+    run = await recalled_run(monkeypatch, refine, caller=RESEARCHER, caller_in_run=True)
     assert run == "run-a"
 
 

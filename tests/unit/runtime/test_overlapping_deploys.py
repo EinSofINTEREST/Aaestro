@@ -22,6 +22,12 @@ from aaestro.runtime.docker.engine import AGENT_LABEL, DockerEngine
 from tests.fixtures.builders import is_container
 from tests.fixtures.waiting import until
 from tests.unit.runtime.test_deployments import (  # noqa: F401 — fixture
+    ALPHA,
+    BETA,
+    OVERLAP,
+    PAIR,
+    SOLO,
+    TWO,
     agent_doc,
     docker,
     graph_doc,
@@ -47,8 +53,8 @@ def pair(workspace, docker, healthy):  # noqa: F811
 async def test_two_deployments_of_a_sidecar_agent_both_become_ready(pair):
     manager, fake = pair
 
-    first = await manager.deploy("two")
-    second = await manager.deploy("two")
+    first = await manager.deploy(TWO)
+    second = await manager.deploy(TWO)
 
     assert {first.status, second.status} == {DeploymentStatus.READY}
     names = [sidecar_name(first), sidecar_name(second)]
@@ -59,8 +65,8 @@ async def test_two_deployments_of_a_sidecar_agent_both_become_ready(pair):
 
 async def test_tearing_one_deployment_down_keeps_the_other_sidecar_and_network(pair):
     manager, fake = pair
-    first = await manager.deploy("two")
-    second = await manager.deploy("two")
+    first = await manager.deploy(TWO)
+    second = await manager.deploy(TWO)
     survivor = fake.find(sidecar_name(second))
     assert survivor is not None
 
@@ -76,7 +82,7 @@ async def test_tearing_one_deployment_down_keeps_the_other_sidecar_and_network(p
 
 
 def overlap_workspace(root: Path) -> None:
-    alpha = agent_doc("alpha")
+    alpha = agent_doc(ALPHA)
     alpha["spec"]["a2a"] = {"enabled": True}
     alpha["spec"]["mcp"] = {
         "servers": [
@@ -87,13 +93,13 @@ def overlap_workspace(root: Path) -> None:
             }
         ]
     }
-    write(root / "agents" / "alpha" / "manifest.yaml", alpha)
-    beta = agent_doc("beta")
+    write(root / "agents" / ALPHA / "manifest.yaml", alpha)
+    beta = agent_doc(BETA)
     beta["spec"]["a2a"] = {"enabled": True}
-    write(root / "agents" / "beta" / "manifest.yaml", beta)
-    write(root / "graphs" / "solo.yaml", graph_doc("solo", ["alpha"]))
-    write(root / "graphs" / "overlap.yaml", graph_doc("overlap", ["beta", "alpha"]))
-    write(root / "graphs" / "pair.yaml", graph_doc("pair", ["alpha", "beta"]))
+    write(root / "agents" / BETA / "manifest.yaml", beta)
+    write(root / "graphs" / f"{SOLO}.yaml", graph_doc(SOLO, [ALPHA]))
+    write(root / "graphs" / f"{OVERLAP}.yaml", graph_doc(OVERLAP, [BETA, ALPHA]))
+    write(root / "graphs" / f"{PAIR}.yaml", graph_doc(PAIR, [ALPHA, BETA]))
 
 
 @pytest.fixture
@@ -115,12 +121,12 @@ def ports(m):
 def interrupted(dep="dep-interrupted"):
     return DeploymentRecord(
         deployment_id=dep,
-        graph="solo",
+        graph=SOLO,
         version="1.0.0",
         status=DeploymentStatus.STARTING,
         updated_at="2026-10-14T00:00:00+00:00",
         a2a_secret="s",
-        declared=("alpha",),
+        declared=(ALPHA,),
     )
 
 
@@ -130,29 +136,29 @@ async def test_rewinding_a_failed_overlapping_deploy_spares_the_running_deployme
     """#473: 되감겨도 떠 있는 첫 배포의 사이드카 · 네트워크 · 포트 · 신원은 그대로다."""
     manager, fake = overlap
     registry = with_access(manager)
-    first = await manager.deploy("solo")
+    first = await manager.deploy(SOLO)
     sc, p = fake.find(sidecar_name(first)), ports(manager)
     original = DockerEngine.start
     injected = []
 
     async def alpha_fails(self, spec):
-        if is_container(spec, "alpha") and spec.labels["aaestro.deployment"] != first.deployment_id:
+        if is_container(spec, ALPHA) and spec.labels["aaestro.deployment"] != first.deployment_id:
             injected.append(spec.name)
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
     monkeypatch.setattr(DockerEngine, "start", alpha_fails)
     with pytest.raises(AaestroError) as raised:
-        await manager.deploy("overlap")
+        await manager.deploy(OVERLAP)
     assert injected, "주입한 RT_001 에 닿지 않았다"
     assert raised.value.code == ErrorCode.RT_001
     assert fake.find(sidecar_name(first)) == sc and sc not in fake.removed
     assert sidecar_net(first) not in fake.removed_networks
     assert ports(manager) == p
     [alpha] = first.agents
-    assert registry.identify(alpha.access_credential) == "alpha"
+    assert registry.identify(alpha.access_credential) == ALPHA
     assert manager.get(first.deployment_id).status == DeploymentStatus.READY
-    assert manager.launcher.replicas_of("alpha", deployment=first.deployment_id)
+    assert manager.launcher.replicas_of(ALPHA, deployment=first.deployment_id)
     await manager.launcher.stop_all()
 
 
@@ -160,12 +166,12 @@ async def test_tearing_down_an_interrupted_deployment_removes_unadopted_sidecar_
     make, fake = planes
     store = InMemoryDeploymentStore()  # 이름 표는 배포 기록과 같은 저장소에 있다 (#889)
     first = make(store)
-    rec = await first.deploy("solo")
+    rec = await first.deploy(SOLO)
     dep = rec.deployment_id
     store.upsert(interrupted(dep))
     m = make(store)
     assert (await m.teardown(dep)).status == DeploymentStatus.STOPPED
-    assert fake.labeled({AGENT_LABEL: "alpha"}) == ()
+    assert fake.labeled({AGENT_LABEL: ALPHA}) == ()
     assert fake.find(sidecar_name(rec)) is None and sidecar_net(rec) in fake.removed_networks
     await first.launcher.stop_all()
 
@@ -174,11 +180,11 @@ async def test_tearing_down_a_lost_deployment_removes_its_sidecar_and_network(pl
     make, fake = planes
     store = InMemoryDeploymentStore()
     first = make(store)
-    rec = await first.deploy("solo")
+    rec = await first.deploy(SOLO)
     store.upsert(DeploymentRecord(**{**rec.__dict__, "status": DeploymentStatus.LOST}))
     r = make(store)
     assert (await r.teardown(rec.deployment_id)).status == DeploymentStatus.STOPPED
-    assert fake.labeled({AGENT_LABEL: "alpha"}) == ()
+    assert fake.labeled({AGENT_LABEL: ALPHA}) == ()
     assert fake.find(sidecar_name(rec)) is None and sidecar_net(rec) in fake.removed_networks
     await first.launcher.stop_all()
 
@@ -206,18 +212,18 @@ async def test_teardown_finishes_as_lost_when_the_orphan_lookup_fails(planes, mo
 
 async def test_overlapping_teardowns_stop_once_and_both_end_stopped(overlap, monkeypatch):
     manager, fake = overlap
-    pair = await manager.deploy("pair")
+    pair = await manager.deploy(PAIR)
     in_drain, gate = asyncio.Event(), asyncio.Event()
     stops = []
     orig_stop = DockerEngine.stop
 
     async def drain(self, *, timeout_s=None):
-        if self.agent == "beta" and not in_drain.is_set():
+        if self.agent == BETA and not in_drain.is_set():
             in_drain.set()
             await gate.wait()
 
     async def stop(self, handle, *, remove=True, on_removed=None):
-        if handle.agent == "beta":
+        if handle.agent == BETA:
             stops.append(handle)
         return await orig_stop(self, handle, remove=remove, on_removed=on_removed)
 
@@ -231,7 +237,7 @@ async def test_overlapping_teardowns_stop_once_and_both_end_stopped(overlap, mon
         for _ in range(20):
             await asyncio.sleep(0.01)
         # 해체 도중 같은 그래프의 새 배포 — 해체의 정리가 새 배포의 사이드카를 지우지 않는다
-        new = await manager.deploy("solo")
+        new = await manager.deploy(SOLO)
         gate.set()
         done = await asyncio.wait_for(asyncio.gather(a, b), 3)
         assert [r.status for r in done] == [DeploymentStatus.STOPPED] * 2
@@ -248,11 +254,11 @@ async def test_overlapping_teardowns_stop_once_and_both_end_stopped(overlap, mon
 
 async def test_teardown_continues_after_its_caller_is_cancelled(overlap, monkeypatch):
     manager, fake = overlap
-    pair = await manager.deploy("pair")
+    pair = await manager.deploy(PAIR)
     in_drain, gate = asyncio.Event(), asyncio.Event()
 
     async def drain(self, *, timeout_s=None):
-        if self.agent == "beta":
+        if self.agent == BETA:
             in_drain.set()
             await gate.wait()
 
@@ -274,13 +280,13 @@ async def test_a_cancelled_deploy_leaves_nothing_behind(overlap, monkeypatch):
     original = DockerEngine.start
 
     async def parks(self, spec):
-        if is_container(spec, "alpha") and not gate.is_set():
+        if is_container(spec, ALPHA) and not gate.is_set():
             entered.set()
             await gate.wait()
         return await original(self, spec)
 
     monkeypatch.setattr(DockerEngine, "start", parks)
-    t = asyncio.create_task(manager.deploy("overlap"))
+    t = asyncio.create_task(manager.deploy(OVERLAP))
     await asyncio.wait_for(entered.wait(), 3)
     t.cancel()
     with pytest.raises(asyncio.CancelledError):
@@ -292,14 +298,14 @@ async def test_a_cancelled_deploy_leaves_nothing_behind(overlap, monkeypatch):
     sidecar_nets = [n for n in fake.networks if n != manager.launcher.engine.network]
     assert sidecar_nets, "취소 전에 사이드카 네트워크가 만들어지지 않았다"
     assert set(sidecar_nets) <= set(fake.removed_networks), "사이드카 네트워크가 남았다"
-    assert (await manager.deploy("overlap")).status == DeploymentStatus.READY
+    assert (await manager.deploy(OVERLAP)).status == DeploymentStatus.READY
     await manager.launcher.stop_all()
 
 
 async def test_teardown_ends_lost_when_the_sidecar_cannot_be_removed(overlap, monkeypatch):
     """배포마다 이름이 달라 다음 배포가 대신 지우지 않는다 — LOST 로 두고 다음 해체가 지운다."""
     manager, fake = overlap
-    first = await manager.deploy("solo")
+    first = await manager.deploy(SOLO)
     leftover = fake.find(sidecar_name(first))
     real = fake.remove
 
@@ -319,7 +325,7 @@ async def test_teardown_ends_lost_when_the_sidecar_cannot_be_removed(overlap, mo
 async def test_teardown_ends_lost_when_the_sidecars_cannot_be_listed(overlap, monkeypatch):
     """남은 사이드카를 모르면 STOPPED 로 적지 않는다 — 다음 해체가 다시 찾는다."""
     manager, fake = overlap
-    first = await manager.deploy("solo")
+    first = await manager.deploy(SOLO)
     real = fake.labeled
 
     def unlisted(labels):
@@ -342,7 +348,7 @@ async def test_a_rewind_that_cannot_remove_the_sidecar_ends_lost(planes, monkeyp
     original = DockerEngine.start
 
     async def alpha_fails(self, spec):
-        if is_container(spec, "alpha"):
+        if is_container(spec, ALPHA):
             raise AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.RT_001, message="x")
         return await original(self, spec)
 
@@ -357,7 +363,7 @@ async def test_a_rewind_that_cannot_remove_the_sidecar_ends_lost(planes, monkeyp
     monkeypatch.setattr(DockerEngine, "start", alpha_fails)
     monkeypatch.setattr(fake, "remove", sticky)
     with pytest.raises(AaestroError):
-        await manager.deploy("solo")
+        await manager.deploy(SOLO)
     [record] = store.list()
     assert record.status == DeploymentStatus.LOST
 

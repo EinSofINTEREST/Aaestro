@@ -21,10 +21,18 @@ from aaestro.modules.memoryset import MemoryScope, MemorysetLoader
 from aaestro.modules.promptset import PromptsetLoader
 from aaestro.modules.registry import ModuleRegistry
 from aaestro.modules.skillset import SkillsetLoader
+from tests.fixtures.keys import (
+    FEED_MONITOR,
+    MEMORY_MAINTENANCE,
+    PLANNER,
+    RESEARCH_PIPELINE,
+    RESEARCHER,
+    WRITER,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
-AGENTS = ("planner", "researcher", "writer")
-GRAPHS = ("research-pipeline", "feed-monitor", "memory-maintenance")
+AGENTS = (PLANNER, RESEARCHER, WRITER)
+GRAPHS = (RESEARCH_PIPELINE, FEED_MONITOR, MEMORY_MAINTENANCE)
 
 
 @pytest.fixture(scope="module")
@@ -83,7 +91,7 @@ def test_skillset_env_requirements_are_declared_by_users(registry):
     skillset = SkillsetLoader(registry).load("skillsets/web-search@0.2.0")
     required = set(skillset.manifest.spec.requires.env)
 
-    researcher = manifest_of("researcher")
+    researcher = manifest_of(RESEARCHER)
 
     assert required <= set(researcher.spec.runtime.env_allowlist)
 
@@ -93,15 +101,17 @@ def test_skillset_env_requirements_are_declared_by_users(registry):
 
 @pytest.mark.parametrize("agent", AGENTS)
 def test_promptset_loads(registry, agent):
-    promptset = PromptsetLoader(registry).load(f"promptsets/{agent}@0.1.0")
+    ref = manifest_of(agent).spec.promptset.ref
+    promptset = PromptsetLoader(registry).load(ref)
 
-    assert promptset.manifest.metadata.name == agent
+    # promptset 모듈은 옛 에이전트 이름을 그대로 쓴다 — 에이전트 키와 무관하다
+    assert promptset.manifest.metadata.name == ref.split("/")[1].split("@")[0]
 
 
 @pytest.mark.parametrize("agent", AGENTS)
 def test_promptset_has_a_default_template(registry, agent):
     """direct 요청은 node_id 가 없어 default 를 쓴다 — 없으면 단독 호출이 불가능하다."""
-    promptset = PromptsetLoader(registry).load(f"promptsets/{agent}@0.1.0")
+    promptset = PromptsetLoader(registry).load(manifest_of(agent).spec.promptset.ref)
 
     assert "default" in promptset.manifest.spec.templates
 
@@ -118,9 +128,9 @@ def test_promptset_templates_cover_the_graph_node_ids(registry, graph):
         if node.agent is None:
             continue
         agent = node.agent.split("/")[1].split("@")[0]
-        promptset = loader.load(f"promptsets/{agent}@0.1.0")
+        promptset = loader.load(manifest_of(agent).spec.promptset.ref)
         assert node.id in promptset.manifest.spec.templates, (
-            f"{graph}: node '{node.id}' has no template in promptsets/{agent}"
+            f"{graph}: node '{node.id}' has no template in {manifest_of(agent).spec.promptset.ref}"
         )
 
 
@@ -299,7 +309,7 @@ def test_member_resources_fit_the_group_quota():
 def test_group_secret_is_declared_by_its_user():
     """그룹 스코프 secret 은 멤버의 env_allowlist 에도 있어야 해석된다."""
     group = GroupManifest.model_validate(load_yaml("groups/research.yaml"))
-    researcher = manifest_of("researcher")
+    researcher = manifest_of(RESEARCHER)
 
     assert set(group.spec.secrets) <= set(researcher.spec.runtime.env_allowlist)
 
@@ -329,12 +339,12 @@ def test_graph_agent_refs_resolve(graph):
 
 
 def test_mission_graph_reaches_end():
-    topology = topology_of("research-pipeline")
+    topology = topology_of(RESEARCH_PIPELINE)
 
     assert any(edge.target == "END" for edge in topology.spec.edges)
 
 
-@pytest.mark.parametrize("graph", ["feed-monitor", "memory-maintenance"])
+@pytest.mark.parametrize("graph", [FEED_MONITOR, MEMORY_MAINTENANCE])
 def test_service_graphs_declare_idle_policy(graph):
     """idle 정책이 없으면 busy-loop 로 모델 호출을 낭비한다."""
     service = topology_of(graph).spec.service
@@ -343,7 +353,7 @@ def test_service_graphs_declare_idle_policy(graph):
     assert service.idle.min_delay_s < service.idle.max_delay_s
 
 
-@pytest.mark.parametrize("graph", ["feed-monitor", "memory-maintenance"])
+@pytest.mark.parametrize("graph", [FEED_MONITOR, MEMORY_MAINTENANCE])
 def test_service_graphs_bound_the_failure_streak(graph):
     """연속 실패 상한이 없으면 crash loop 가 무한히 돈다."""
     service = topology_of(graph).spec.service
@@ -354,7 +364,7 @@ def test_service_graphs_bound_the_failure_streak(graph):
 
 def test_service_run_scope_declares_compaction(registry):
     """상주 그래프가 붙이는 run scope 는 compaction 선언이 필수다."""
-    topology = topology_of("feed-monitor")
+    topology = topology_of(FEED_MONITOR)
     loader = MemorysetLoader(registry)
 
     for space in topology.spec.memory.spaces:
@@ -362,7 +372,7 @@ def test_service_run_scope_declares_compaction(registry):
 
 
 def test_connections_reference_graph_nodes():
-    topology = topology_of("research-pipeline")
+    topology = topology_of(RESEARCH_PIPELINE)
     node_ids = {node.id for node in topology.spec.nodes}
 
     for connection in topology.spec.connections:
@@ -372,15 +382,17 @@ def test_connections_reference_graph_nodes():
 
 def test_connection_callee_enables_a2a():
     """peer 호출을 받으려면 callee 가 a2a.enabled 여야 한다."""
-    topology = topology_of("research-pipeline")
+    topology = topology_of(RESEARCH_PIPELINE)
+
+    agent_of = {node.id: node.agent.split("/")[1].split("@")[0] for node in topology.spec.nodes}
 
     for connection in topology.spec.connections:
-        assert manifest_of(connection.callee).spec.a2a.enabled is True
+        assert manifest_of(agent_of[connection.callee]).spec.a2a.enabled is True
 
 
 def test_reverse_direction_is_not_declared():
     """방향은 선언의 문제다 — 역방향이 자동으로 열리지 않는다."""
-    declared = {(c.caller, c.callee) for c in topology_of("research-pipeline").spec.connections}
+    declared = {(c.caller, c.callee) for c in topology_of(RESEARCH_PIPELINE).spec.connections}
 
     assert ("researcher", "planner") in declared
     assert ("planner", "researcher") not in declared

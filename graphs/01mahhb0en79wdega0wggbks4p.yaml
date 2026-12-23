@@ -1,7 +1,8 @@
 apiVersion: aaestro/v1
 kind: Graph
 metadata:
-  name: permissions
+  name: 01mahhb0en79wdega0wggbks4p
+  display_name: permissions
   version: 1.0.0
   description: 권한 에이전트를 세우는 그래프 — run 을 내지 않고 A2A 요청만 받는다
 
@@ -16,7 +17,7 @@ spec:
   # 지정되고 떠 있으면, runtime 이 다른 배포의 에이전트에게 이 에이전트를 peer 로 넣어 준다
   nodes:
     - id: permission-agent
-      agent: agents/permission-agent@0.1.0
+      agent: agents/01mahhb0e6ky6d72f9t5p2frj1@0.1.0
 
   edges:
     - {from: START, to: permission-agent}

@@ -38,11 +38,12 @@ graph instead of writing framework code.
 ### 1. Declare an agent
 
 ```yaml
-# agents/researcher/manifest.yaml
+# agents/01mahhb0eaer0t736vv14ktctf/manifest.yaml
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: researcher
+  name: 01mahhb0eaer0t736vv14ktctf   # declaration key: a ULID the server issues (#1133)
+  display_name: researcher
   version: 0.1.0
   group: research               # resource scope membership (optional)
 spec:
@@ -62,19 +63,19 @@ spec:
 ### 2. Wire a graph (the goal)
 
 ```yaml
-# graphs/research-pipeline.yaml
+# graphs/01mahhb0eqs7775ke3eyh7cr37.yaml
 apiVersion: aaestro/v1
 kind: Graph
-metadata: {name: research-pipeline, version: 1.0.0}
+metadata: {name: 01mahhb0eqs7775ke3eyh7cr37, display_name: research-pipeline, version: 1.0.0}
 spec:
   mode: mission                 # mission (terminating) | service (perpetual)
   goal: answer a query with a researched report
   state:
     schema: aaestro.graphs.schemas:ResearchState
   nodes:
-    - {id: planner, agent: agents/planner@0.1.0}
-    - {id: researcher, agent: agents/researcher@0.1.0}
-    - {id: writer, agent: agents/writer@0.1.0}
+    - {id: planner, agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.1.0}
+    - {id: researcher, agent: agents/01mahhb0eaer0t736vv14ktctf@0.1.0}
+    - {id: writer, agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.1.0}
   edges:
     - {from: START, to: planner}
     - {from: planner, to: researcher}
@@ -106,7 +107,7 @@ repository — the value is the file content, never put it in a declaration:
 ```
 <secrets dir>/global/<KEY>                 # keys listed in groups/global.yaml
 <secrets dir>/groups/research/SEARCH_API_KEY   # keys listed in groups/research.yaml
-<secrets dir>/agents/researcher/<KEY>      # local keys of one agent
+<secrets dir>/agents/01mahhb0eaer0t736vv14ktctf/<KEY>      # local keys of one agent
 ```
 
 ```text
@@ -125,7 +126,7 @@ fails, no container is started**:
 
 ```bash
 aaestro validate                                # every graph in the repository
-aaestro deploy graphs/research-pipeline.yaml    # one graph
+aaestro deploy graphs/01mahhb0eqs7775ke3eyh7cr37.yaml    # one graph
 aaestro status                                  # what is declared here
 aaestro config dev                              # resolved settings for an environment
 ```
@@ -159,14 +160,14 @@ before anything is submitted, and agent addresses are given explicitly — the C
 not guess container ports:
 
 ```bash
-AAESTRO_AGENT_TOKEN_PLANNER=e2e-token-planner \
-AAESTRO_AGENT_TOKEN_RESEARCHER=e2e-token-researcher \
-AAESTRO_AGENT_TOKEN_WRITER=e2e-token-writer \
-aaestro run graphs/research-pipeline.yaml \
+AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0=e2e-token-01mahhb0e8wr7ksc8j61hcqqw0 \
+AAESTRO_AGENT_TOKEN_01MAHHB0EAER0T736VV14KTCTF=e2e-token-01mahhb0eaer0t736vv14ktctf \
+AAESTRO_AGENT_TOKEN_01MAHHB0EC1FE7JHZ6V2HB62SG=e2e-token-01mahhb0ec1fe7jhz6v2hb62sg \
+aaestro run graphs/01mahhb0eqs7775ke3eyh7cr37.yaml \
   --input '{"query": "..."}' \
-  --agent planner=http://127.0.0.1:18082 \
-  --agent researcher=http://127.0.0.1:18083 \
-  --agent writer=http://127.0.0.1:18084
+  --agent 01mahhb0e8wr7ksc8j61hcqqw0=http://127.0.0.1:18082 \
+  --agent 01mahhb0eaer0t736vv14ktctf=http://127.0.0.1:18083 \
+  --agent 01mahhb0ec1fe7jhz6v2hb62sg=http://127.0.0.1:18084
 ```
 
 Bring the agents up first with `make e2e-up` (fake model provider, no real LLM calls).
@@ -174,13 +175,13 @@ Bring the agents up first with `make e2e-up` (fake model provider, no real LLM c
 Service graphs have no completion, so they are driven with `--service` instead:
 
 ```bash
-AAESTRO_AGENT_TOKEN_RESEARCHER=e2e-token-researcher \
-AAESTRO_AGENT_TOKEN_PLANNER=e2e-token-planner \
-AAESTRO_AGENT_TOKEN_WRITER=e2e-token-writer \
-aaestro run graphs/feed-monitor.yaml --service \
-  --agent researcher=http://127.0.0.1:18083 \
-  --agent planner=http://127.0.0.1:18082 \
-  --agent writer=http://127.0.0.1:18084
+AAESTRO_AGENT_TOKEN_01MAHHB0EAER0T736VV14KTCTF=e2e-token-01mahhb0eaer0t736vv14ktctf \
+AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0=e2e-token-01mahhb0e8wr7ksc8j61hcqqw0 \
+AAESTRO_AGENT_TOKEN_01MAHHB0EC1FE7JHZ6V2HB62SG=e2e-token-01mahhb0ec1fe7jhz6v2hb62sg \
+aaestro run graphs/01mahhb0ehs2zmpt23xmn5c2r1.yaml --service \
+  --agent 01mahhb0eaer0t736vv14ktctf=http://127.0.0.1:18083 \
+  --agent 01mahhb0e8wr7ksc8j61hcqqw0=http://127.0.0.1:18082 \
+  --agent 01mahhb0ec1fe7jhz6v2hb62sg=http://127.0.0.1:18084
 ```
 
 One iteration is a single `START → … → END` pass; the loop repeats until you
@@ -192,7 +193,7 @@ Direct requests reach any agent's Control API without a graph run:
 
 ```bash
 curl -X POST http://127.0.0.1:18081/v1/invoke \
-  -H "authorization: Bearer ${AAESTRO_AGENT_TOKEN_ECHO:-e2e-token-echo}" \
+  -H "authorization: Bearer ${AAESTRO_AGENT_TOKEN_01MAHHB0E4J6R9ZYYK12JNJ3WX:-e2e-token-01mahhb0e4j6r9zyyk12jnj3wx}" \
   -H 'content-type: application/json' \
   -d '{"task_id":"t1","run_id":"direct-1","node_id":null,
        "input":{"msg":"hello"},"trace":{"trace_id":"tr-1"}}'
@@ -218,11 +219,11 @@ registry and no opt-in. See the [API reference](api.md#access-registry).
 
 Every agent service has its own token, so one agent's token cannot call another agent's
 Control API (`401`). `make e2e-up` (`compose.e2e.yaml`) reads `AAESTRO_AGENT_TOKEN_<AGENT>`
-(`ECHO`, `PLANNER`, `RESEARCHER`, `WRITER`) and defaults to `e2e-token-<agent>`; the plain dev
-stack (`compose.yaml`) reads `AAESTRO_AGENT_TOKEN_ECHO` and defaults to `dev-local-token`.
+(the agent key upper-cased, e.g. `01MAHHB0E4J6R9ZYYK12JNJ3WX` for echo) and defaults to `e2e-token-<agent>`; the plain dev
+stack (`compose.yaml`) reads `AAESTRO_AGENT_TOKEN_01MAHHB0E4J6R9ZYYK12JNJ3WX` and defaults to `dev-local-token`.
 
 `aaestro run` takes the same per-agent variables, upper-cased with `-` as `_`
-(`AAESTRO_AGENT_TOKEN_FEED_WATCHER` for `feed-watcher`; the agent name, not the graph node id), so no token goes on the command
+(`AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0` for the planner agent; the agent key, not the graph node id), so no token goes on the command
 line. If one is unset it falls back to `--agent-token` or `AAESTRO_AGENT_TOKEN`, a single
 token for every agent. Export the same variables before bringing the stack up so both sides
 read the same value. A mismatched token surfaces as `401` on every node call.

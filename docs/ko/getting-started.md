@@ -38,11 +38,12 @@ make test-integration   # Docker 기반 통합 테스트
 ### 1. 에이전트 선언
 
 ```yaml
-# agents/researcher/manifest.yaml
+# agents/01mahhb0eaer0t736vv14ktctf/manifest.yaml
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: researcher
+  name: 01mahhb0eaer0t736vv14ktctf   # 선언 키: 서버가 발급하는 ULID (#1133)
+  display_name: researcher
   version: 0.1.0
   group: research               # 리소스 스코프 소속 (선택)
 spec:
@@ -62,19 +63,19 @@ spec:
 ### 2. 그래프 배선 (goal)
 
 ```yaml
-# graphs/research-pipeline.yaml
+# graphs/01mahhb0eqs7775ke3eyh7cr37.yaml
 apiVersion: aaestro/v1
 kind: Graph
-metadata: {name: research-pipeline, version: 1.0.0}
+metadata: {name: 01mahhb0eqs7775ke3eyh7cr37, display_name: research-pipeline, version: 1.0.0}
 spec:
   mode: mission                 # mission(달성형) | service(상주형)
   goal: 질의를 받아 리서치 보고서를 완성한다
   state:
     schema: aaestro.graphs.schemas:ResearchState
   nodes:
-    - {id: planner, agent: agents/planner@0.1.0}
-    - {id: researcher, agent: agents/researcher@0.1.0}
-    - {id: writer, agent: agents/writer@0.1.0}
+    - {id: planner, agent: agents/01mahhb0e8wr7ksc8j61hcqqw0@0.1.0}
+    - {id: researcher, agent: agents/01mahhb0eaer0t736vv14ktctf@0.1.0}
+    - {id: writer, agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.1.0}
   edges:
     - {from: START, to: planner}
     - {from: planner, to: researcher}
@@ -106,7 +107,7 @@ secret 값이 어디 있는지는 `runtime.secrets` 가 정합니다 (`source: f
 ```
 <secrets dir>/global/<KEY>                 # groups/global.yaml 에 적은 키
 <secrets dir>/groups/research/SEARCH_API_KEY   # groups/research.yaml 에 적은 키
-<secrets dir>/agents/researcher/<KEY>      # 한 에이전트의 local 키
+<secrets dir>/agents/01mahhb0eaer0t736vv14ktctf/<KEY>      # 한 에이전트의 local 키
 ```
 
 ```text
@@ -125,7 +126,7 @@ runtime:
 
 ```bash
 aaestro validate                                # 저장소의 모든 그래프
-aaestro deploy graphs/research-pipeline.yaml    # 그래프 하나
+aaestro deploy graphs/01mahhb0eqs7775ke3eyh7cr37.yaml    # 그래프 하나
 aaestro status                                  # 여기 선언된 것
 aaestro config dev                              # 환경별 해석된 설정
 ```
@@ -158,14 +159,14 @@ aaestro check observed-state.yaml
 추측하지 않습니다:
 
 ```bash
-AAESTRO_AGENT_TOKEN_PLANNER=e2e-token-planner \
-AAESTRO_AGENT_TOKEN_RESEARCHER=e2e-token-researcher \
-AAESTRO_AGENT_TOKEN_WRITER=e2e-token-writer \
-aaestro run graphs/research-pipeline.yaml \
+AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0=e2e-token-01mahhb0e8wr7ksc8j61hcqqw0 \
+AAESTRO_AGENT_TOKEN_01MAHHB0EAER0T736VV14KTCTF=e2e-token-01mahhb0eaer0t736vv14ktctf \
+AAESTRO_AGENT_TOKEN_01MAHHB0EC1FE7JHZ6V2HB62SG=e2e-token-01mahhb0ec1fe7jhz6v2hb62sg \
+aaestro run graphs/01mahhb0eqs7775ke3eyh7cr37.yaml \
   --input '{"query": "..."}' \
-  --agent planner=http://127.0.0.1:18082 \
-  --agent researcher=http://127.0.0.1:18083 \
-  --agent writer=http://127.0.0.1:18084
+  --agent 01mahhb0e8wr7ksc8j61hcqqw0=http://127.0.0.1:18082 \
+  --agent 01mahhb0eaer0t736vv14ktctf=http://127.0.0.1:18083 \
+  --agent 01mahhb0ec1fe7jhz6v2hb62sg=http://127.0.0.1:18084
 ```
 
 에이전트는 `make e2e-up` 으로 먼저 띄웁니다 (fake 모델 provider — 실 LLM 미호출).
@@ -173,13 +174,13 @@ aaestro run graphs/research-pipeline.yaml \
 Service 그래프는 완주 개념이 없으므로 `--service` 로 구동합니다:
 
 ```bash
-AAESTRO_AGENT_TOKEN_RESEARCHER=e2e-token-researcher \
-AAESTRO_AGENT_TOKEN_PLANNER=e2e-token-planner \
-AAESTRO_AGENT_TOKEN_WRITER=e2e-token-writer \
-aaestro run graphs/feed-monitor.yaml --service \
-  --agent researcher=http://127.0.0.1:18083 \
-  --agent planner=http://127.0.0.1:18082 \
-  --agent writer=http://127.0.0.1:18084
+AAESTRO_AGENT_TOKEN_01MAHHB0EAER0T736VV14KTCTF=e2e-token-01mahhb0eaer0t736vv14ktctf \
+AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0=e2e-token-01mahhb0e8wr7ksc8j61hcqqw0 \
+AAESTRO_AGENT_TOKEN_01MAHHB0EC1FE7JHZ6V2HB62SG=e2e-token-01mahhb0ec1fe7jhz6v2hb62sg \
+aaestro run graphs/01mahhb0ehs2zmpt23xmn5c2r1.yaml --service \
+  --agent 01mahhb0eaer0t736vv14ktctf=http://127.0.0.1:18083 \
+  --agent 01mahhb0e8wr7ksc8j61hcqqw0=http://127.0.0.1:18082 \
+  --agent 01mahhb0ec1fe7jhz6v2hb62sg=http://127.0.0.1:18084
 ```
 
 한 iteration 은 `START → … → END` 한 바퀴이고, 중단할 때까지 반복합니다.
@@ -191,7 +192,7 @@ Direct 요청은 그래프 run 없이 어느 에이전트의 Control API 에나 
 
 ```bash
 curl -X POST http://127.0.0.1:18081/v1/invoke \
-  -H "authorization: Bearer ${AAESTRO_AGENT_TOKEN_ECHO:-e2e-token-echo}" \
+  -H "authorization: Bearer ${AAESTRO_AGENT_TOKEN_01MAHHB0E4J6R9ZYYK12JNJ3WX:-e2e-token-01mahhb0e4j6r9zyyk12jnj3wx}" \
   -H 'content-type: application/json' \
   -d '{"task_id":"t1","run_id":"direct-1","node_id":null,
        "input":{"msg":"hello"},"trace":{"trace_id":"tr-1"}}'
@@ -217,12 +218,12 @@ agentd 는 `AAESTRO_AGENT_TOKEN` 이 없으면 (미설정 · 빈 값 · 공백�
 
 에이전트 서비스마다 토큰이 달라, 한 에이전트의 토큰으로 다른 에이전트의 Control API 를
 부르면 `401` 입니다. `make e2e-up` (`compose.e2e.yaml`) 은 `AAESTRO_AGENT_TOKEN_<AGENT>`
-(`ECHO` · `PLANNER` · `RESEARCHER` · `WRITER`) 를 읽고 기본값은 `e2e-token-<agent>` 입니다.
-일반 개발 스택 (`compose.yaml`) 은 `AAESTRO_AGENT_TOKEN_ECHO` 를 읽고 기본값은
+(에이전트 키를 대문자로 — echo 는 `01MAHHB0E4J6R9ZYYK12JNJ3WX`) 를 읽고 기본값은 `e2e-token-<agent>` 입니다.
+일반 개발 스택 (`compose.yaml`) 은 `AAESTRO_AGENT_TOKEN_01MAHHB0E4J6R9ZYYK12JNJ3WX` 를 읽고 기본값은
 `dev-local-token` 입니다.
 
 `aaestro run` 도 같은 에이전트별 변수를 읽습니다 (대문자, `-` 는 `_` — `feed-watcher` 는
-`AAESTRO_AGENT_TOKEN_FEED_WATCHER` — 노드 id 가 아니라 에이전트 이름). 토큰이 명령줄에 나타나지 않습니다. 없으면
+`AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0` — 노드 id 가 아니라 에이전트 키). 토큰이 명령줄에 나타나지 않습니다. 없으면
 `--agent-token` 또는 `AAESTRO_AGENT_TOKEN` (모든 에이전트 공통 토큰) 으로 돌아갑니다.
 스택을 띄우기 전에 같은 변수를 export 해 양쪽이 같은 값을 보게 하십시오. 토큰이 어긋나면
 모든 노드 호출이 `401` 이 됩니다.

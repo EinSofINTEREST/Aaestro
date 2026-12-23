@@ -24,6 +24,7 @@ from aaestro.orchestrator.runstore import (
     RunRecord,
     SqliteRunStore,
 )
+from tests.fixtures.keys import RESEARCH_PIPELINE
 from tests.fixtures.topologies import make_mission
 
 OWNER = "proc-a"
@@ -539,7 +540,7 @@ def test_suspending_a_run_frees_its_slot_without_counting_it_finished():
     manager.suspend("m")
 
     sample = metrics.registry.get_sample_value
-    labels = {"graph": "research-pipeline", "mode": "mission"}
+    labels = {"graph": RESEARCH_PIPELINE, "mode": "mission"}
     assert sample("aaestro_runs_active", labels) == 0.0
     for status in ("completed", "failed", "halted", "stopped", "waiting_human"):
         assert not sample("aaestro_runs_total", {**labels, "status": status})
