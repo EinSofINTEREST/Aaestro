@@ -84,15 +84,17 @@ async def test_held_summary_secret_with_spaces_is_masked_by_key_and_body_is_unch
         nested={"auth": {"api_key": "k1 k2"}},
         items=[{"token": "t1 t2"}, "plain"],
     )
-    response, server, _logs = await held(tmp_path, registry, body)
+    # 정규 직렬화와 다른 바이트 — 프록시가 본문을 다시 직렬화하면 아래 바이트 비교가 실패한다
+    sent = json.dumps(body, indent=1).encode()
+    response, server, _logs = await held(tmp_path, registry, sent)
 
-    [(_agent, _kind, _target, sent)] = registry.held
+    [(_agent, _kind, _target, summary)] = registry.held
     for leaked in ("a b c", "b c", "k1 k2", "k2", "t1 t2", "t2"):
-        assert leaked not in sent, f"비밀값 조각이 보류 요약에 남았다: {leaked!r}"
-    assert '"plain"' in sent, "비밀이 아닌 값까지 가렸다"
+        assert leaked not in summary, f"비밀값 조각이 보류 요약에 남았다: {leaked!r}"
+    assert '"plain"' in summary, "비밀이 아닌 값까지 가렸다"
     assert response.status_code == 200
     [forwarded] = server.seen
-    assert json.loads(forwarded.content)["params"]["arguments"] == body["params"]["arguments"]
+    assert forwarded.content == sent, "전달 본문이 보낸 바이트와 다르다"
 
 
 async def test_an_asked_host_and_an_asked_tool_are_held_together(tmp_path):

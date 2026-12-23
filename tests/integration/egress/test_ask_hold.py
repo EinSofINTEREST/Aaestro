@@ -83,8 +83,10 @@ async def serve(app: Any, host: str = "127.0.0.1") -> AsyncIterator[tuple[int, u
         yield port, server
     finally:
         server.should_exit = True
-        await asyncio.wait_for(task, timeout=10)
-        sock.close()
+        try:
+            await asyncio.wait_for(task, timeout=10)
+        finally:
+            sock.close()
 
 
 @dataclass
@@ -316,10 +318,12 @@ async def running(
                     if listener is not None:
                         listener.close()
                     watching.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await watching
-                    await access.aclose()
-                    await operator.aclose()
+                    try:
+                        with contextlib.suppress(asyncio.CancelledError):
+                            await watching
+                        await access.aclose()
+                    finally:
+                        await operator.aclose()
     finally:
         # wait_closed 는 쓰지 않는다 — 3.12 는 남은 연결이 끝날 때까지 기다린다
         echo.close()
