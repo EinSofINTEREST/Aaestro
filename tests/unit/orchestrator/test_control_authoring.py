@@ -16,8 +16,11 @@ import yaml
 from aaestro.authoring import DECLARATION_LOCK_NAME, Author
 from aaestro.catalog import Catalog
 from aaestro.core.errors import ErrorCode
+from aaestro.core.identifiers import is_ulid
 from aaestro.core.manifest import GroupManifest, ModelOverride
 from aaestro.materials import InMemoryMaterialStore
+from aaestro.orchestrator import control
+from aaestro.orchestrator.bodies import DEFAULT_BODY_LIMIT
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.declarations import publish_global_memorysets
@@ -56,6 +59,19 @@ def agent_doc(name: str, version: str = "0.1.0") -> dict:
             "promptset": {"ref": "promptsets/solo@0.1.0"},
         },
     }
+
+
+def unnamed(document: dict) -> dict:
+    """키 없는 선언 — 만들기 본문 (#1133)."""
+    metadata = {k: v for k, v in document["metadata"].items() if k != "name"}
+    return {**document, "metadata": metadata}
+
+
+async def create(api: httpx.AsyncClient, kind: str, document: dict) -> str:
+    """만들기 라우트로 저장하고 서버가 발급한 키를 돌려준다."""
+    response = await api.post(f"/v1/{kind}", json=unnamed(document))
+    assert response.status_code == 201, response.text
+    return response.json()["name"]
 
 
 @pytest.fixture
@@ -101,22 +117,22 @@ async def api(workspace):
 
 
 async def test_a_valid_graph_is_saved_and_then_listed(api, workspace):
-    response = await api.put("/v1/graphs/pipeline", json=graph_doc("pipeline"))
+    key = await create(api, "graphs", graph_doc("pipeline"))
 
-    assert response.status_code == 200
-    assert (workspace / "graphs" / "pipeline.yaml").exists()
+    assert is_ulid(key)
+    assert (workspace / "graphs" / f"{key}.yaml").exists()
     listed = (await api.get("/v1/graphs")).json()
-    assert [i["name"] for i in listed["items"]] == ["pipeline"]
+    assert [i["name"] for i in listed["items"]] == [key]
 
 
 async def test_an_invalid_graph_is_400_with_findings_and_no_file(api, workspace):
-    response = await api.put("/v1/graphs/bad", json=graph_doc("bad", agent="nobody"))
+    response = await api.post("/v1/graphs", json=unnamed(graph_doc("bad", agent="nobody")))
 
     assert response.status_code == 400
     body = response.json()["error"]
     assert body["code"] == ErrorCode.VAL_001
     assert any("nobody" in str(f) for f in body["details"]["findings"])
-    assert not (workspace / "graphs" / "bad.yaml").exists()
+    assert not list((workspace / "graphs").glob("*.yaml"))
 
 
 async def test_a_malformed_body_names_the_field(api):
@@ -162,8 +178,8 @@ async def test_validate_accepts_a_draft_agent_and_graph_together(api):
     assert response.json()["ok"] is True
 
 
-async def test_a_change_without_a_bump_is_rejected(api):
-    await api.put("/v1/graphs/pipeline", json=graph_doc("pipeline"))
+async def test_a_change_without_a_bump_is_rejected(api, workspace):
+    write(workspace / "graphs" / "pipeline.yaml", graph_doc("pipeline"))
     changed = graph_doc("pipeline")
     changed["spec"]["goal"] = "other"
 
@@ -174,7 +190,7 @@ async def test_a_change_without_a_bump_is_rejected(api):
 
 
 async def test_deleting_a_referenced_agent_is_refused(api, workspace):
-    await api.put("/v1/graphs/pipeline", json=graph_doc("pipeline"))
+    write(workspace / "graphs" / "pipeline.yaml", graph_doc("pipeline"))
 
     response = await api.delete("/v1/agents/alpha")
 
@@ -184,7 +200,7 @@ async def test_deleting_a_referenced_agent_is_refused(api, workspace):
 
 
 async def test_deleting_a_graph_is_204_and_gone(api, workspace):
-    await api.put("/v1/graphs/pipeline", json=graph_doc("pipeline"))
+    write(workspace / "graphs" / "pipeline.yaml", graph_doc("pipeline"))
 
     response = await api.delete("/v1/graphs/pipeline")
 
@@ -197,10 +213,9 @@ async def test_deleting_a_missing_graph_is_404(api):
 
 
 async def test_a_saved_agent_is_readable_back(api):
-    response = await api.put("/v1/agents/beta", json=agent_doc("beta"))
+    key = await create(api, "agents", agent_doc("beta"))
 
-    assert response.status_code == 200
-    assert (await api.get("/v1/agents/beta")).json()["metadata"]["name"] == "beta"
+    assert (await api.get(f"/v1/agents/{key}")).json()["metadata"]["name"] == key
 
 
 async def test_modules_have_no_write_route(api):
@@ -237,7 +252,7 @@ async def test_a_non_object_or_non_json_body_is_400_val_002(api, body):
 
 
 async def test_declarations_saves_an_agent_bump_with_its_graph(api, workspace):
-    await api.put("/v1/graphs/pipeline", json=graph_doc("pipeline"))
+    write(workspace / "graphs" / "pipeline.yaml", graph_doc("pipeline"))
     bumped = agent_doc("alpha", "0.2.0")
     g = graph_doc("pipeline", "1.1.0")
     g["spec"]["nodes"][0]["agent"] = "agents/alpha@0.2.0"
@@ -252,7 +267,7 @@ async def test_declarations_saves_an_agent_bump_with_its_graph(api, workspace):
 
 
 async def test_declarations_rejects_an_inconsistent_set_without_writing(api, workspace):
-    await api.put("/v1/graphs/pipeline", json=graph_doc("pipeline"))
+    write(workspace / "graphs" / "pipeline.yaml", graph_doc("pipeline"))
     g = graph_doc("pipeline", "1.1.0")
     g["spec"]["nodes"][0]["agent"] = "agents/alpha@9.9.9"
 
@@ -291,9 +306,9 @@ async def test_a_graph_read_back_carries_only_the_model_keys_it_set(api):
     """
     document = graph_doc("pipeline")
     document["spec"]["nodes"][0]["model"] = {"max_tokens": 1024, "circuit": None}
-    assert (await api.put("/v1/graphs/pipeline", json=document)).status_code == 200
+    key = await create(api, "graphs", document)
 
-    body = (await api.get("/v1/graphs/pipeline")).json()
+    body = (await api.get(f"/v1/graphs/{key}")).json()
 
     returned = body["spec"]["nodes"][0]["model"]
     assert returned == {"max_tokens": 1024, "circuit": None}
@@ -341,10 +356,10 @@ async def test_get_agent_is_a_round_trippable_declaration(workspace):
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://cp"
     ) as api:
-        assert (await api.put("/v1/agents/rich", json=doc)).status_code == 200
-        served = (await api.get("/v1/agents/rich")).json()
-        assert (await api.put("/v1/agents/rich", json=served)).status_code == 200
-        again = (await api.get("/v1/agents/rich")).json()
+        key = await create(api, "agents", doc)
+        served = (await api.get(f"/v1/agents/{key}")).json()
+        assert (await api.put(f"/v1/agents/{key}", json=served)).status_code == 200
+        again = (await api.get(f"/v1/agents/{key}")).json()
 
     assert served["apiVersion"] == "aaestro/v1" and "api_version" not in served
     assert served["spec"]["memory"]["spaces"][0]["as"] == "notes"
@@ -353,30 +368,30 @@ async def test_get_agent_is_a_round_trippable_declaration(workspace):
 
 
 async def test_get_graph_is_a_round_trippable_declaration(api, workspace):
-    assert (await api.put("/v1/graphs/pipeline", json=graph_doc("pipeline"))).status_code == 200
+    key = await create(api, "graphs", graph_doc("pipeline"))
 
-    served = (await api.get("/v1/graphs/pipeline")).json()
+    served = (await api.get(f"/v1/graphs/{key}")).json()
 
     assert served["apiVersion"] == "aaestro/v1" and "api_version" not in served
     assert (
         served["spec"]["edges"][0]["from"] == "START" and "source" not in served["spec"]["edges"][0]
     )
     assert served["spec"]["state"]["schema"] and "schema_ref" not in served["spec"]["state"]
-    assert (await api.put("/v1/graphs/pipeline", json=served)).status_code == 200
-    assert (await api.get("/v1/graphs/pipeline")).json() == served
+    assert (await api.put(f"/v1/graphs/{key}", json=served)).status_code == 200
+    assert (await api.get(f"/v1/graphs/{key}")).json() == served
 
 
 async def test_get_graph_with_declared_state_fields_round_trips(api, workspace):
     document = graph_doc("fielded")
     document["spec"]["state"] = {"fields": {"query": {"type": "string", "required": True}}}
-    assert (await api.put("/v1/graphs/fielded", json=document)).status_code == 200
+    key = await create(api, "graphs", document)
 
-    served = (await api.get("/v1/graphs/fielded")).json()
+    served = (await api.get(f"/v1/graphs/{key}")).json()
 
     state = served["spec"]["state"]
     assert "fields" in state and "declared_fields" not in state
-    assert (await api.put("/v1/graphs/fielded", json=served)).status_code == 200
-    assert (await api.get("/v1/graphs/fielded")).json() == served
+    assert (await api.put(f"/v1/graphs/{key}", json=served)).status_code == 200
+    assert (await api.get(f"/v1/graphs/{key}")).json() == served
 
 
 async def test_get_group_is_a_valid_declaration(api):
@@ -396,6 +411,8 @@ LOCKED_ROUTES = {
         ("DELETE", "/v1/graphs/p", None, 204),
     ),
     "put_agent": ([], ("PUT", "/v1/agents/beta", agent_doc("beta"), 200)),
+    "create_graph": ([], ("POST", "/v1/graphs", unnamed(graph_doc("q")), 201)),
+    "create_agent": ([], ("POST", "/v1/agents", unnamed(agent_doc("q")), 201)),
     "delete_agent": (
         [("PUT", "/v1/agents/beta", agent_doc("beta"))],
         ("DELETE", "/v1/agents/beta", None, 204),
@@ -431,6 +448,9 @@ async def test_a_route_waiting_on_the_declaration_lock_does_not_stall_other_requ
     """
     api = api_with_materials
     prepare, (method, url, body, expected) = LOCKED_ROUTES[route]
+    # 갱신 라우트는 있는 키만 받는다 (#1133) — 낮은 버전으로 먼저 둔다
+    write(workspace / "graphs" / "p.yaml", graph_doc("p", "0.9.0"))
+    write(workspace / "agents" / "beta" / "manifest.yaml", agent_doc("beta", "0.0.1"))
     for step_method, step_url, step_body in prepare:
         assert (await api.request(step_method, step_url, json=step_body)).status_code == 200
 
@@ -495,30 +515,25 @@ def _named(document: dict, display_name: str) -> dict:
 
 
 async def test_put_display_name_is_saved_listed_and_fetched(api, workspace):
-    assert (
-        await api.put("/v1/agents/beta", json=_named(agent_doc("beta"), "리서처"))
-    ).status_code == 200
-    graph = _named(graph_doc("pipeline", agent="beta"), "연구 파이프라인")
-    assert (await api.put("/v1/graphs/pipeline", json=graph)).status_code == 200
+    beta = await create(api, "agents", _named(agent_doc("beta"), "리서처"))
+    await create(api, "graphs", _named(graph_doc("pipeline", agent=beta), "연구 파이프라인"))
 
     agents = {i["name"]: i for i in (await api.get("/v1/agents")).json()["items"]}
-    assert agents["beta"]["display_name"] == "리서처"
+    assert agents[beta]["display_name"] == "리서처"
     assert agents["alpha"]["display_name"] is None
     graphs = (await api.get("/v1/graphs")).json()["items"]
     assert graphs[0]["display_name"] == "연구 파이프라인"
-    fetched = (await api.get("/v1/agents/beta")).json()
+    fetched = (await api.get(f"/v1/agents/{beta}")).json()
     assert fetched["metadata"]["display_name"] == "리서처"
     # 한글이 \uXXXX 로 이스케이프되지 않고 그대로 쓰인다
-    assert "리서처" in (workspace / "agents" / "beta" / "manifest.yaml").read_text(encoding="utf-8")
+    assert "리서처" in (workspace / "agents" / beta / "manifest.yaml").read_text(encoding="utf-8")
 
 
 async def test_put_same_display_name_on_two_declarations_both_saved(api):
-    for name in ("beta", "gamma"):
-        response = await api.put(f"/v1/agents/{name}", json=_named(agent_doc(name), "Writer"))
-        assert response.status_code == 200
+    keys = [await create(api, "agents", _named(agent_doc(n), "Writer")) for n in ("beta", "gamma")]
 
     items = (await api.get("/v1/agents")).json()["items"]
-    assert sorted(i["name"] for i in items if i["display_name"] == "Writer") == ["beta", "gamma"]
+    assert sorted(i["name"] for i in items if i["display_name"] == "Writer") == sorted(keys)
 
 
 async def test_put_display_name_with_marker_characters_is_400_without_echo(api, workspace):
@@ -531,17 +546,17 @@ async def test_put_display_name_with_marker_characters_is_400_without_echo(api, 
 
 
 async def test_get_graph_display_name_in_single_fetch(api):
-    graph = _named(graph_doc("pipeline"), "연구 파이프라인")
-    assert (await api.put("/v1/graphs/pipeline", json=graph)).status_code == 200
+    key = await create(api, "graphs", _named(graph_doc("pipeline"), "연구 파이프라인"))
 
-    fetched = (await api.get("/v1/graphs/pipeline")).json()
+    fetched = (await api.get(f"/v1/graphs/{key}")).json()
 
     assert fetched["metadata"]["display_name"] == "연구 파이프라인"
 
 
 async def test_declarations_display_name_saved_and_kept(api, workspace):
+    write(workspace / "graphs" / "pipeline.yaml", graph_doc("pipeline"))
     agent = _named(agent_doc("alpha", "0.2.0"), "리서처")
-    graph = _named(graph_doc("pipeline"), "파이프라인")
+    graph = _named(graph_doc("pipeline", "1.1.0"), "파이프라인")
     graph["spec"]["nodes"][0]["agent"] = "agents/alpha@0.2.0"
 
     response = await api.put(
@@ -573,3 +588,92 @@ async def test_put_graph_display_name_with_marker_characters_is_400_without_echo
     assert response.json()["error"]["code"] == ErrorCode.VAL_002
     assert "<x> y" not in response.text
     assert not (workspace / "graphs" / "bad.yaml").exists()
+
+
+# --- 선언 키는 서버가 발급한다 (#1133) ------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("kind", "document"), [("graphs", graph_doc("chosen")), ("agents", agent_doc("chosen"))]
+)
+async def test_create_with_a_caller_chosen_key_is_400_without_echo(api, workspace, kind, document):
+    response = await api.post(f"/v1/{kind}", json=document)
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.VAL_002
+    assert error["details"] == {"field": "metadata.name", "reason": "server_issued"}
+    assert "chosen" not in response.text
+    assert not list(workspace.rglob("chosen*"))
+
+
+@pytest.mark.parametrize(
+    ("url", "document", "path"),
+    [
+        ("/v1/graphs/pipeline", graph_doc("pipeline"), "graphs/pipeline.yaml"),
+        ("/v1/agents/beta", agent_doc("beta"), "agents/beta"),
+    ],
+)
+async def test_put_of_an_unknown_key_is_404_and_writes_nothing(api, workspace, url, document, path):
+    response = await api.put(url, json=document)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == ErrorCode.NF_001
+    assert not (workspace / path).exists()
+
+
+async def test_declarations_with_an_unknown_key_is_404_and_writes_nothing(api, workspace):
+    response = await api.put(
+        "/v1/declarations",
+        json={
+            "graphs": {"pipeline": graph_doc("pipeline")},
+            "agents": {"alpha": agent_doc("alpha", "0.2.0")},
+        },
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == ErrorCode.NF_001
+    assert not (workspace / "graphs" / "pipeline.yaml").exists()
+    assert (await api.get("/v1/agents/alpha")).json()["metadata"]["version"] == "0.1.0"
+
+
+async def test_two_concurrent_creates_both_succeed_with_different_keys(api, workspace):
+    responses = await asyncio.gather(
+        api.post("/v1/agents", json=unnamed(agent_doc("x"))),
+        api.post("/v1/agents", json=unnamed(agent_doc("y"))),
+    )
+
+    assert [r.status_code for r in responses] == [201, 201]
+    keys = {r.json()["name"] for r in responses}
+    assert len(keys) == 2 and all(is_ulid(k) for k in keys)
+    assert all((workspace / "agents" / k / "manifest.yaml").is_file() for k in keys)
+
+
+async def test_a_create_whose_key_is_already_taken_fails_without_overwriting(
+    api, workspace, monkeypatch
+):
+    key = "01jfz0000000000000000000aa"
+    monkeypatch.setattr(control, "new_ulid", lambda: key)
+    write(workspace / "graphs" / f"{key}.yaml", graph_doc(key))
+    before = (workspace / "graphs" / f"{key}.yaml").read_bytes()
+
+    response = await api.post("/v1/graphs", json=unnamed(graph_doc("pipeline", "2.0.0")))
+
+    assert response.status_code == 503  # retryable — 다시 부르면 새 키다
+    error = response.json()["error"]
+    assert error["code"] == ErrorCode.STOR_003 and error["retryable"] is True
+    assert key not in response.text
+    assert (workspace / "graphs" / f"{key}.yaml").read_bytes() == before
+
+
+@pytest.mark.parametrize("kind", ["graphs", "agents"])
+async def test_a_create_body_over_the_cap_is_413(api, workspace, kind):
+    head, tail = b'{"apiVersion": "', b'"}'
+    body = head + b"a" * (DEFAULT_BODY_LIMIT + 1 - len(head) - len(tail)) + tail
+
+    response = await api.post(
+        f"/v1/{kind}", content=body, headers={"content-type": "application/json"}
+    )
+
+    assert response.status_code == 413
+    assert not list(workspace.glob(f"{kind}/*.yaml"))

@@ -55,7 +55,7 @@ The build that lost its claim cannot overwrite the new build's record.
 
 **v0.1 is a single-host setup.** The five control plane stores (run, deployment, access, build and
 material) are SQLite files that the control planes on that host share, and some state lives in
-process memory: `RunService.results` (finished mission results), the access registry's recent-denials
+process memory: `RunService.results` (the latest finished mission results — a finished run is also answered from the run record and the checkpointer, #1079), the access registry's recent-denials
 list, `TokenIssuer` and `A2APortAllocator`. Splitting control planes across several hosts is not
 supported. The run lease and the atomic create keep processes that share one store safe from each
 other; they do not make the stores network-shared. We will build this when there is a reason to
@@ -376,9 +376,17 @@ content that came with the skill, and are not returned here.
 
 ## Authoring
 
-Writes declarations to disk after validating them. Location is identity: a graph named
+Writes declarations to disk after validating them. Location is identity: a graph keyed
 `docs-demo` lives at `graphs/docs-demo.yaml`, so the path segment and the declared name must
 agree (`VAL_002` otherwise).
+
+**Declaration keys (#1133).** The key of an agent or graph declaration is a ULID the server
+issues (26 lowercase Crockford base32 characters); it sits where `metadata.name` is, and every
+resource points at a declaration by that key alone (graph `agents/<key>@<version>`, channel
+bindings, API paths, CLI arguments). `metadata.display_name` is the display label and may repeat.
+New declarations are created with `POST /v1/agents` and `POST /v1/graphs`; `PUT` only updates.
+Declarations already stored under a name keep loading, saving and deploying (rejecting keys that
+are not ULIDs is the follow-up #1137). The examples below use short names for readability.
 
 Because a name becomes a file path, every route that takes an agent, graph or group name
 checks it first: lowercase letters, digits and single hyphens only. Anything else, such as
@@ -414,9 +422,22 @@ both write the same state key, and so do its resume and its checkpoint listing.
 Findings are `200`, not an error status — an invalid draft is a normal answer to "is this
 valid yet?". A body that is not a draft at all is `400` (`VAL_002`).
 
-### `PUT /v1/graphs/{name}`, `PUT /v1/agents/{name}`
+### `POST /v1/agents`, `POST /v1/graphs`
 
-Validates and saves one declaration. Returns `{"name": ..., "path": ...}`.
+Creates a declaration. The body is the same declaration `PUT` takes, **without** `metadata.name`
+(present → `400`, `VAL_002`, the value is not echoed). The server issues the key, validates and
+saves through the same path as `PUT`, and answers `201` with `{"name": <key>, "path": ...}`. The
+file is created only if absent: if the issued key's file already exists nothing is overwritten
+and the answer is `STOR_003` (retryable — calling again issues a new key). Operator token only,
+with the same body limit and authentication as the other authoring routes. Create agents before
+the graphs that reference them.
+
+### `PUT /v1/graphs/{key}`, `PUT /v1/agents/{key}`
+
+Validates and saves **an existing** declaration. Returns `{"name": ..., "path": ...}`. A key
+that is not in the catalog is `404` (`NF_001`) and nothing is written. Order of checks: body
+parse (`400`) → path / body name mismatch → existence (`404`) → the rest (version bump, in use,
+validation).
 
 Two rules the editor depends on:
 
@@ -452,16 +473,17 @@ If another holder keeps the lock for more than 5 seconds the deploy keeps waitin
 
 ### `PUT /v1/declarations`
 
-Saves several declarations **as one unit** — validated together, and rolled back together if
-any of them fails. Use it when a change spans files, such as adding a node and the agent it
-points at:
+Updates several **existing** declarations **as one unit** — validated together, and rolled back
+together if any of them fails. Every key in the bundle must already exist (`NF_001` otherwise).
+Use it when a change spans files, such as editing a node and the agent it points at. To add new
+declarations, call the create routes first (agents, then graphs), then bundle later changes:
 
 ```json
-{"graphs": {"docs-bundle": { ... }}, "agents": {"echo": { ... }}}
+{"graphs": {"<graph key>": { ... }}, "agents": {"<agent key>": { ... }}}
 ```
 
 ```json
-{"written": ["/repo/graphs/docs-bundle.yaml", "/repo/agents/echo/manifest.yaml"]}
+{"written": ["/repo/graphs/<graph key>.yaml", "/repo/agents/<agent key>/manifest.yaml"]}
 ```
 
 ### `DELETE /v1/graphs/{name}`, `DELETE /v1/agents/{name}`
@@ -1052,10 +1074,17 @@ with the same id, exactly one wins and the other gets `409`.
 The listing takes `?mode=mission|service`. Each run carries `deployment_id` — the deployment it runs
 on, `null` for a record stored before deployments were recorded. A run waiting on an approval gate
 (`waiting_human`) carries `pending` — the gate's id, node and request time, without any values; it is `null`
-otherwise. A single run adds two fields once it has finished
-**in this process**: `state` (the final graph state) and `error`. After a control plane
-restart the record survives but that final state does not — durable state lives in the
-checkpointer.
+otherwise. A single **mission** run adds two fields once it has finished (`completed`, `failed` or `stopped`):
+`state` (the final graph state) and `error`. A run this process drove answers from memory (the latest
+256). Otherwise — after a control plane restart, or a run another process sharing the store drove —
+the run record and the persistent checkpointer answer (#1079). `state` is the last checkpoint's final
+state (reserved channels left out) for `completed`, `{}` for `failed` and `stopped`, and `null` when
+the checkpointer is `memory`. From the record, `state` is also `null` when the run's starting graph version
+differs from the catalog's current version (the same check as resume, #975) — a graph fixed without bumping
+its version is not caught. `error` is set only for `failed`: from memory it is the full payload; from
+the record it is `{code, category, retryable}` without `message` and `details`, and `null` for a
+record that predates the stored failure code. A running or `waiting_human` run and a service run carry
+neither key.
 
 ### `POST /v1/runs/{run_id}/drain`
 
@@ -2917,6 +2946,8 @@ applies the budget of the `caller → callee` connection in the caller's graph a
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `GET /v1/runs/{id}/gate` | `aaestro run-gate <id>` |
 | `POST /v1/runs/{id}/decisions` | `aaestro run-decide <id> --verdict approve\|reject\|edit [--by <who>] [--gate <id>] [--reason <text>] [--patch '<json object>']` |
+| `POST /v1/agents` | `aaestro agent-create <file>` (prints the issued key; `--json`) |
+| `POST /v1/graphs` | `aaestro graph-create <file>` (prints the issued key; `--json`) |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
 | `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L] [--deployment <id>]` |

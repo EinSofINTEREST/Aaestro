@@ -17,6 +17,7 @@ from prometheus_client import CollectorRegistry
 
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
+from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
@@ -55,6 +56,7 @@ async def api(registry):
         token=CONTROL,
         access=registry,
         enforcer_token=ENFORCER,
+        author=Author(catalog=registry.catalog),
     )
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://cp"
@@ -79,6 +81,8 @@ AUDIENCES = [
     pytest.param("/v1/access/grants", id="steward"),
     pytest.param("/v1/access/a2a/tickets", id="agent-ticket"),
     pytest.param("/v1/access/a2a/verify", id="agent-verify"),
+    pytest.param("/v1/graphs", id="operator-create-graph"),
+    pytest.param("/v1/agents", id="operator-create-agent"),
 ]
 
 
@@ -188,6 +192,8 @@ PROBES = [
     pytest.param("GET", "/v1/runs/", id="trailing-slash"),
     pytest.param("GET", "/openapi.json", id="openapi"),
     pytest.param("GET", "/v1/health/", id="health-with-slash"),
+    pytest.param("POST", "/v1/graphs", id="create-graph"),
+    pytest.param("POST", "/v1/agents", id="create-agent"),
 ]
 
 
@@ -498,3 +504,19 @@ async def test_an_authenticated_wrong_method_on_health_is_still_405(api):
 
     assert response.status_code == 405
     assert response.headers["allow"] == "GET"
+
+
+@pytest.mark.parametrize("path", ["/v1/graphs", "/v1/agents"])
+async def test_create_routes_take_the_operator_token_only(api, registry, path):
+    """만들기 라우트 (#1133) 는 다른 저장 라우트와 같이 운영자 청중이다."""
+    agent = registry.issue_identity("worker", "dep-1")
+    nothing = await api.post(path, content=b"{}", headers=JSON)
+
+    for credential in (ENFORCER, agent):
+        response = await api.post(
+            path, content=b"{}", headers={**JSON, "authorization": f"Bearer {credential}"}
+        )
+        assert shape(response) == shape(nothing)
+    assert nothing.status_code == 401
+    with_token = await api.post(path, content=b"{}", headers={**JSON, **OPERATOR})
+    assert with_token.status_code == 400  # 라우트에 닿아 본문 검증에서 거절된다

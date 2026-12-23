@@ -26,6 +26,7 @@ from tests.e2e.conftest import (
     plane_url,
     start_plane,
     stop,
+    unnamed,
     until,
     write_config,
 )
@@ -104,13 +105,15 @@ def test_deploy_reattach_and_teardown(plane):
     }
     status, verdict = api("POST", "/v1/validate", {"graphs": [draft]})
     assert status == 200 and verdict["ok"], verdict
+    # 키는 서버가 발급한다 (#1133) — 만들기 본문에는 metadata.name 이 없다
+    status, saved = api("POST", "/v1/graphs", unnamed(draft))
+    assert status == 201, saved
+    key = saved["name"]
     try:
-        status, saved = api("PUT", "/v1/graphs/ui-e2e", draft)
-        assert status == 200, saved
         status, listed = api("GET", "/v1/graphs")
-        assert "ui-e2e" in [g["name"] for g in listed["items"]]
+        assert key in [g["name"] for g in listed["items"]]
     finally:
-        status, _ = api("DELETE", "/v1/graphs/ui-e2e")  # 실패해도 저장소에 남기지 않는다
+        status, _ = api("DELETE", f"/v1/graphs/{key}")  # 실패해도 저장소에 남기지 않는다
     assert status == 204
 
     # --- run 제출 (#244): 주소를 모르고도 배포에 run 을 내고, GET 으로 완주를 본다
@@ -221,12 +224,12 @@ def test_a_graph_made_in_the_ui_can_be_deployed_run_and_destroyed(plane):
     assert status == 200 and verdict["ok"], verdict
 
     deployment_id = None
+    status, saved = api("POST", "/v1/graphs", unnamed(made))
+    assert status == 201, saved
+    key = saved["name"]
     try:
-        status, saved = api("PUT", "/v1/graphs/ui-made", made)
-        assert status == 200, saved
-
         # --- 만든 그래프를 그대로 배포한다
-        status, deployment = api("POST", "/v1/deployments", {"graph": "ui-made"})
+        status, deployment = api("POST", "/v1/deployments", {"graph": key})
         assert status == 201, deployment
         deployment_id = deployment["deployment_id"]
         assert deployment["status"] == "ready", deployment
@@ -252,12 +255,12 @@ def test_a_graph_made_in_the_ui_can_be_deployed_run_and_destroyed(plane):
     finally:
         if deployment_id is not None:
             api("DELETE", f"/v1/deployments/{deployment_id}")
-        api("DELETE", "/v1/graphs/ui-made")
+        api("DELETE", f"/v1/graphs/{key}")
 
     # --- 해체하면 컨테이너도 선언도 남지 않는다
     until(lambda: not deployed_containers(), what="containers removed", timeout_s=60)
     status, listed = api("GET", "/v1/graphs")
-    assert "ui-made" not in [g["name"] for g in listed["items"]]
+    assert key not in [g["name"] for g in listed["items"]]
 
 
 @pytest.fixture

@@ -52,7 +52,7 @@ plane 의 것이든, 같은 볼륨을 마운트한다. 저장소가 **다른** c
 
 **v0.1 은 단일 호스트 구성이다.** control plane 의 저장소 다섯 (run · 배포 · 권한 · 빌드 · 재료) 은 그 호스트의
 control plane 들이 함께 쓰는 SQLite 파일이고, 일부 상태는 프로세스 메모리에 있다: `RunService.results` (끝난 mission 의
-결과), 권한 레지스트리의 최근 거부 기록, `TokenIssuer`, `A2APortAllocator`. control plane 을 여러 호스트로 나누는 구성은
+최근 결과 — 끝난 run 은 run 기록과 checkpointer 로도 답한다, #1079), 권한 레지스트리의 최근 거부 기록, `TokenIssuer`, `A2APortAllocator`. control plane 을 여러 호스트로 나누는 구성은
 지원하지 않는다. run 임대와 원자적 생성은 저장소 하나를 함께 쓰는 프로세스끼리의 안전을 지킬 뿐, 저장소를 네트워크로
 공유하게 해 주지는 않는다. 여러 호스트로 나눌 계기가 생기면 구현한다: 저장소 Protocol 뒤의 Postgres 구현, 그리고 공유가
 필요한 상태 (임대 · 판정 캐시) 에는 Memcached · Redis 도 후보다.
@@ -340,9 +340,15 @@ frontmatter 키, `skills/` 아래의 낱개 파일). 스킬팩은
 
 ## 저작
 
-검증을 통과한 선언을 디스크에 쓴다. 위치가 곧 식별자다: `docs-demo` 라는 그래프는
+검증을 통과한 선언을 디스크에 쓴다. 위치가 곧 식별자다: 키가 `docs-demo` 인 그래프는
 `graphs/docs-demo.yaml` 에 있으므로 경로 세그먼트와 선언된 이름이 일치해야 한다 (아니면
 `VAL_002`).
+
+**선언 키 (#1133).** 에이전트 · 그래프 선언의 키는 서버가 발급하는 ULID (소문자 Crockford base32 26자) 이고
+`metadata.name` 자리에 놓인다. 모든 자원은 그 키로만 선언을 가리킨다 (그래프의 `agents/<키>@<버전>`, 채널 binding,
+API 경로, CLI 인자). `metadata.display_name` 은 겹쳐도 되는 표시 이름이다. 새 선언은 `POST /v1/agents` ·
+`POST /v1/graphs` 로 만들고 `PUT` 은 갱신만 한다. 이름으로 저장된 기존 선언은 그대로 로드 · 저장 · 배포된다
+(ULID 모양이 아닌 키의 거절은 후속 #1137). 아래 예시는 읽기 쉽게 짧은 이름을 쓴다.
 
 이름이 곧 파일 경로가 되므로, 에이전트·그래프·그룹 이름을 받는 모든 라우트가 먼저 이름을
 검사한다: 소문자·숫자·단일 하이픈만 허용한다. `..`, 슬래시, 대문자 같은 것은 `400`
@@ -376,9 +382,19 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" 에 대한 정상적인 답이기
 때문이다. 초안 형식 자체가 아니면 `400` (`VAL_002`).
 
-### `PUT /v1/graphs/{name}`, `PUT /v1/agents/{name}`
+### `POST /v1/agents`, `POST /v1/graphs`
 
-선언 하나를 검증 후 저장한다. `{"name": ..., "path": ...}` 를 돌려준다.
+선언을 만든다. 본문은 `PUT` 이 받는 선언과 같되 `metadata.name` 이 **없어야** 한다 (있으면 `400`, `VAL_002`,
+값은 싣지 않는다). 서버가 키를 발급해 `PUT` 과 같은 검증 · 저장 경로로 쓰고 `201` +
+`{"name": <키>, "path": ...}` 를 돌려준다. 파일은 없을 때만 만든다 — 발급한 키의 파일이 이미 있으면 덮어쓰지
+않고 `STOR_003` (retryable — 다시 부르면 새 키). 운영자 토큰만, 다른 저작 라우트와 같은 본문 상한 · 인증이다.
+에이전트를 먼저, 그것을 가리키는 그래프를 나중에 만든다.
+
+### `PUT /v1/graphs/{key}`, `PUT /v1/agents/{key}`
+
+**이미 있는** 선언 하나를 검증 후 저장한다. `{"name": ..., "path": ...}` 를 돌려준다. 카탈로그에 없는 키는 `404`
+(`NF_001`) 이고 아무것도 쓰지 않는다. 검사 순서: 본문 파싱 (`400`) → 경로 · 본문 이름 불일치 → 존재 (`404`) →
+나머지 (버전 bump · 사용 중 · 검증).
 
 편집기가 기대는 두 가지 규칙:
 
@@ -409,15 +425,16 @@ finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" �
 
 ### `PUT /v1/declarations`
 
-여러 선언을 **한 단위로** 저장한다 — 함께 검증하고, 하나라도 실패하면 함께 되돌린다.
-노드와 그 노드가 가리키는 에이전트를 같이 추가할 때처럼 변경이 파일을 넘나들 때 쓴다:
+**이미 있는** 여러 선언을 **한 단위로** 갱신한다 — 함께 검증하고, 하나라도 실패하면 함께 되돌린다.
+묶음의 모든 키가 이미 있어야 한다 (아니면 `NF_001`). 노드와 그 노드가 가리키는 에이전트를 같이 고칠 때처럼
+변경이 파일을 넘나들 때 쓴다. 새 선언은 만들기 라우트를 먼저 (에이전트 → 그래프) 부른다:
 
 ```json
-{"graphs": {"docs-bundle": { ... }}, "agents": {"echo": { ... }}}
+{"graphs": {"<그래프 키>": { ... }}, "agents": {"<에이전트 키>": { ... }}}
 ```
 
 ```json
-{"written": ["/repo/graphs/docs-bundle.yaml", "/repo/agents/echo/manifest.yaml"]}
+{"written": ["/repo/graphs/<그래프 키>.yaml", "/repo/agents/<에이전트 키>/manifest.yaml"]}
 ```
 
 ### `DELETE /v1/graphs/{name}`, `DELETE /v1/agents/{name}`
@@ -955,9 +972,14 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
 
 목록은 `?mode=mission|service` 를 받는다. 각 run 은 `deployment_id` 를 싣는다 — run 이 도는 배포이고, 배포를
 기록하기 전에 저장된 기록은 `null` 이다. 승인 게이트의 결정을 기다리는 run (`waiting_human`) 은 `pending` 을
-싣는다 — 게이트 id · 노드 · 요청 시각이고 값은 없다. 대기 중이 아니면 `null` 이다. 단건 조회는 **이 프로세스에서** 완주한 run 에
-한해 두 필드를 더 싣는다 — `state` (최종 그래프 state) 와 `error`. Control plane 이
-재시작하면 기록은 남지만 그 최종 state 는 남지 않는다. 지속되는 상태는 checkpointer 에 있다.
+싣는다 — 게이트 id · 노드 · 요청 시각이고 값은 없다. 대기 중이 아니면 `null` 이다. 단건 조회는 끝난 (`completed` · `failed` · `stopped`)
+**mission** run 에 두 필드를 더 싣는다 — `state` (최종 그래프 state) 와 `error`. 이 프로세스가 구동한 run 은 메모리 (최근 256건)
+에서 답한다. 그 밖에는 — control plane 재시작 뒤, 저장소를 함께 쓰는 다른 프로세스가 구동한 run — run 기록과 영속
+checkpointer 로 답한다 (#1079). `state` 는 `completed` 면 마지막 checkpoint 의 최종 state (예약 채널 제외), `failed` ·
+`stopped` 면 `{}`, checkpointer 가 `memory` 면 `null` 이다. 기록에서 답할 때 run 이 시작한 그래프 버전과 카탈로그의 현재 버전이
+다르면 `state` 는 `null` 이다 (재개와 같은 대조, #975) — 버전을 올리지 않고 고친 그래프는 잡지 못한다. `error` 는 `failed` 일 때만 있다: 메모리에서는 전체 payload,
+기록에서는 `message` · `details` 없이 `{code, category, retryable}` 이고, 실패 코드를 기록하기 전의 기록은 `null` 이다.
+진행 중 · `waiting_human` run 과 service run 에는 두 키가 없다.
 
 ### `POST /v1/runs/{run_id}/drain`
 
@@ -2625,6 +2647,8 @@ control plane 만 안다). control plane 이 호출자 신원의 그래프에서
 | `POST /v1/runs/{id}/steer` | `aaestro run-steer <id> "<text>" [--node <node>] [--by <who>]` |
 | `GET /v1/runs/{id}/gate` | `aaestro run-gate <id>` |
 | `POST /v1/runs/{id}/decisions` | `aaestro run-decide <id> --verdict approve\|reject\|edit [--by <who>] [--gate <id>] [--reason <text>] [--patch '<json object>']` |
+| `POST /v1/agents` | `aaestro agent-create <file>` (발급된 키를 출력, `--json`) |
+| `POST /v1/graphs` | `aaestro graph-create <file>` (발급된 키를 출력, `--json`) |
 | `PUT /v1/agents/{name}/materials` | `aaestro agent-push <name> <directory>` |
 | `POST` + `GET /v1/agents/{name}/image` | `aaestro agent-build <name> [--wait]` |
 | `POST /v1/agents/{name}/invoke` | `aaestro agent-invoke <name> [--input '{...}'] [--timeout-s N] [--max-turns N] [--locale L] [--deployment <id>]` |

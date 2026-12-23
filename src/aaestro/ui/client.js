@@ -69,6 +69,8 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
       call("GET", `/v1/modules/${encodeURIComponent(type)}/${encodeURIComponent(name)}/${encodeURIComponent(version)}`),
     // 저작 (#242)
     validate: ({ graphs = [], agents = [] }) => call("POST", "/v1/validate", { graphs, agents }),
+    createGraph: (document) => call("POST", "/v1/graphs", document),
+    createAgent: (document) => call("POST", "/v1/agents", document),
     saveGraph: (name, document) => call("PUT", `/v1/graphs/${encodeURIComponent(name)}`, document),
     deleteGraph: (name) => call("DELETE", `/v1/graphs/${encodeURIComponent(name)}`),
     saveAgent: (name, document) => call("PUT", `/v1/agents/${encodeURIComponent(name)}`, document),

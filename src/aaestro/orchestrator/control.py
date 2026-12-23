@@ -39,7 +39,7 @@ from aaestro.core.agent import (
     steer_issuer_problem,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.identifiers import IdentifierProblem, identifier_problem
+from aaestro.core.identifiers import IdentifierProblem, identifier_problem, new_ulid
 from aaestro.core.manifest import NAME_PATTERN, AgentManifest, ModelOverride
 from aaestro.core.startup import startup_guard
 from aaestro.core.topology import GraphTopology
@@ -83,7 +83,12 @@ from aaestro.orchestrator.login import (
     Logins,
     Role,
 )
-from aaestro.orchestrator.runstore import RESUMING_VERDICTS, WAITING_HUMAN, refuse_version_drift
+from aaestro.orchestrator.runstore import (
+    RESUMING_VERDICTS,
+    UNFINISHED_STATUSES,
+    WAITING_HUMAN,
+    refuse_version_drift,
+)
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
@@ -466,6 +471,9 @@ def create_app(
             # 완주한 mission 의 최종 state — 이 프로세스가 구동한 것만 안다
             view["state"] = result.state
             view["error"] = result.error.payload().model_dump() if result.error else None
+        elif runs is not None and record.status not in UNFINISHED_STATUSES:
+            # 다른 프로세스가 구동했거나 재시작 전의 끝난 run — 기록 · checkpoint 로 (#1079)
+            view.update(await runs.ended_result(record) or {})
         return view
 
     @api.post("/v1/runs/{run_id}/drain")
@@ -1172,6 +1180,23 @@ class Draft(BaseModel):
     agents: list[dict[str, Any]] = []
 
 
+def _with_issued_key(body: Any) -> Any:
+    """만들기 본문에 서버가 발급한 키를 넣는다 — 호출자가 고른 키는 받지 않는다 (#1133).
+
+    모양이 틀린 본문은 그대로 넘겨 스키마 검증이 거절하게 둔다.
+    """
+    if not isinstance(body, dict) or not isinstance(body.get("metadata"), dict):
+        return body
+    if "name" in body["metadata"]:
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="declaration key is issued by the server — omit metadata.name",
+            details={"field": "metadata.name", "reason": "server_issued"},
+        )
+    return {**body, "metadata": {**body["metadata"], "name": new_ulid()}}
+
+
 def _mount_authoring(api: APIRouter, author: Author) -> None:
     """검증 후 저장 — 검증 없이 쓰는 경로는 없다 (01 Contract Validation)."""
 
@@ -1199,6 +1224,19 @@ def _mount_authoring(api: APIRouter, author: Author) -> None:
             agents={n: _parsed(a, AgentManifest) for n, a in draft.agents.items()},
         )
         return {"written": [str(p) for p in written]}
+
+    @api.post("/v1/graphs", status_code=status.HTTP_201_CREATED)
+    async def create_graph(body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """새 그래프 — 키는 서버가 발급한다 (#1133). PUT 은 있는 키의 갱신뿐이다."""
+        topology = _parsed(_with_issued_key(body), GraphTopology)
+        path = await asyncio.to_thread(author.create_graph, topology)
+        return {"name": topology.metadata.name, "path": str(path)}
+
+    @api.post("/v1/agents", status_code=status.HTTP_201_CREATED)
+    async def create_agent(body: Annotated[Any, Body()]) -> dict[str, Any]:
+        manifest = _parsed(_with_issued_key(body), AgentManifest)
+        path = await asyncio.to_thread(author.create_agent, manifest)
+        return {"name": manifest.name, "path": str(path)}
 
     @api.put("/v1/graphs/{name}")
     async def put_graph(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:

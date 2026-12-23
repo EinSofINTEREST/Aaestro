@@ -389,8 +389,10 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
    A2A 호출 표는 호출자와 피호출자의 배포가 같을 때만 통한다 — 배포 간 직접 호출은 거절하고
    권한 에이전트만 예외다 (#933).
    신원의 배포가 고르는 선언은 그래프 쪽 (A2A `connections`, run space) 뿐이고, egress · model ·
-   decision · mcp_tool · 영구 memory 선언은 이름당 하나인 매니페스트 (· 그룹 선언) 에서 나온다 (#757).
-   한 이름의 매니페스트는 카탈로그에 하나이고 배포 중에는 수정하지 못한다 (`in_use`) — 같은 에이전트를
+   decision · mcp_tool · 영구 memory 선언은 선언 키당 하나인 매니페스트 (· 그룹 선언) 에서 나온다 (#757).
+   에이전트 · 그래프 선언의 키는 서버가 발급하는 ULID 이고 `metadata.name` 자리에 놓인다 (#1133) —
+   표시 이름은 `metadata.display_name` 이다.
+   한 키의 매니페스트는 카탈로그에 하나이고 배포 중에는 수정하지 못한다 (`in_use`) — 같은 에이전트를
    여러 배포가 띄워도 그 선언은 같다. 배포가 이름을 쥐는 것은 아니다: 컨테이너 · 사이드카 · 포트 · 토큰은
    배포마다 따로다 (#476)
 7. **run 은 신원이 아니라 선택자다**: run space 를 고르는 run id 는 agentd 가 태스크의 `run_id` 를
@@ -937,7 +939,7 @@ observability:
 3. **Runtime Backend**
    - v0.1: 단일 호스트 Docker
    - v0.1 은 **SQLite 저장소를 함께 쓰는 단일 호스트** 구성이다 — control plane 의 저장소 다섯 (run · 배포 · 권한 · 빌드 · 재료)
-     은 SQLite 이고, `RunService.results` · 권한 레지스트리의 최근 거부 기록 · `TokenIssuer` · `A2APortAllocator` 는
+     은 SQLite 이고, `RunService.results` (최근 256건의 메모리 결과 — 끝난 mission 의 최종 state · 실패 코드는 run 기록과 영속 checkpointer 로도 조회된다, #1079) · 권한 레지스트리의 최근 거부 기록 · `TokenIssuer` · `A2APortAllocator` 는
      프로세스 메모리다. 그래서 control plane 을 여러 호스트로 나누는 구성은 지원하지 않는다 (run 임대 · 원자적 생성은
      저장소를 함께 쓰는 프로세스 사이의 안전이다). 여러 호스트로 나눌 계기가 생기면 저장소 Protocol 뒤의 Postgres 구현을
      만들고, 임대 · 판정 캐시처럼 공유 상태가 필요한 자리에는 Memcached · Redis 도 고려한다 (#327)

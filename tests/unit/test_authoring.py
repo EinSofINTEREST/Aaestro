@@ -114,7 +114,7 @@ def author(workspace: Path) -> Author:
 
 
 def test_a_valid_graph_is_written_as_readable_yaml(author, workspace):
-    path = author.save_graph("pipeline", graph("pipeline"))
+    path = author.create_graph(graph("pipeline"))
 
     assert path == workspace / "graphs" / "pipeline.yaml"
     text = path.read_text(encoding="utf-8")
@@ -125,7 +125,7 @@ def test_a_valid_graph_is_written_as_readable_yaml(author, workspace):
 def test_a_graph_that_fails_validation_never_touches_disk(author, workspace):
     """검증 실패한 초안은 파일이 생기지 않는다 — 이것이 이 API 의 요점이다."""
     with pytest.raises(AaestroError) as excinfo:
-        author.save_graph("bad", graph("bad", agent_name="nobody"))
+        author.create_graph(graph("bad", agent_name="nobody"))
 
     assert excinfo.value.code == ErrorCode.VAL_001
     assert not (workspace / "graphs" / "bad.yaml").exists()
@@ -152,7 +152,7 @@ def test_a_draft_agent_is_checked_even_when_no_graph_references_it(author):
 
 def test_a_draft_agent_that_breaks_a_saved_graph_is_rejected(author):
     """에이전트 초안이 기존 그래프를 깨뜨릴 수 있다 — 함께 본다."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
 
     report = author.validate(agents=[agent("alpha", "0.2.0")])
 
@@ -160,11 +160,110 @@ def test_a_draft_agent_that_breaks_a_saved_graph_is_rejected(author):
     assert not report.ok
 
 
+# --- 키는 만들기가 발급하고, 저장은 갱신뿐이다 (#1133) ----------------------------------
+
+
+def test_saving_an_unknown_graph_is_not_found_and_writes_nothing(author, workspace):
+    with pytest.raises(AaestroError) as excinfo:
+        author.save_graph("pipeline", graph("pipeline"))
+
+    assert excinfo.value.code == ErrorCode.NF_001
+    assert not (workspace / "graphs" / "pipeline.yaml").exists()
+
+
+def test_saving_an_unknown_agent_is_not_found_and_writes_nothing(author, workspace):
+    with pytest.raises(AaestroError) as excinfo:
+        author.save_agent("beta", agent("beta"))
+
+    assert excinfo.value.code == ErrorCode.NF_001
+    assert not (workspace / "agents" / "beta").exists()
+
+
+def test_save_all_with_one_unknown_key_writes_nothing(author, workspace):
+    author.create_graph(graph("pipeline"))
+    before = (workspace / "graphs" / "pipeline.yaml").read_bytes()
+
+    with pytest.raises(AaestroError) as excinfo:
+        author.save_all(
+            graphs={"pipeline": graph("pipeline", "1.1.0")}, agents={"beta": agent("beta")}
+        )
+
+    assert excinfo.value.code == ErrorCode.NF_001
+    assert (workspace / "graphs" / "pipeline.yaml").read_bytes() == before
+    assert not (workspace / "agents" / "beta").exists()
+
+
+def test_creating_over_a_saved_key_fails_and_keeps_the_file(author, workspace):
+    author.create_graph(graph("pipeline"))
+    before = (workspace / "graphs" / "pipeline.yaml").read_bytes()
+
+    with pytest.raises(AaestroError) as excinfo:
+        author.create_graph(graph("pipeline", "2.0.0"))
+
+    assert excinfo.value.code == ErrorCode.STOR_003 and excinfo.value.retryable
+    assert (workspace / "graphs" / "pipeline.yaml").read_bytes() == before
+
+
+def test_a_file_that_appears_after_the_check_is_not_overwritten(author, workspace, monkeypatch):
+    """확인을 지난 뒤 다른 쪽이 같은 키를 만들어도 배타 생성이 덮지 않는다."""
+    monkeypatch.setattr(Author, "_refuse_if_saved", staticmethod(lambda path: None))
+    for create, path, model, taken in (
+        (
+            author.create_graph,
+            workspace / "graphs" / "pipeline.yaml",
+            graph("pipeline"),
+            graph("pipeline", "9.0.0"),
+        ),
+        (
+            author.create_agent,
+            workspace / "agents" / "beta" / "manifest.yaml",
+            agent("beta"),
+            agent("beta", "9.0.0"),
+        ),
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(_serialize(taken), encoding="utf-8")
+
+        with pytest.raises(AaestroError) as excinfo:
+            create(model)
+
+        assert excinfo.value.code == ErrorCode.STOR_003
+        assert path.read_text(encoding="utf-8") == _serialize(taken)
+        assert not list(path.parent.glob(".*.tmp")), "임시 파일이 남았다"
+
+
+def test_a_temp_file_that_cannot_be_removed_after_the_link_does_not_fail_the_create(
+    author, workspace, monkeypatch
+):
+    """링크가 성공한 뒤의 임시 파일 정리 실패는 이미 생긴 선언을 반쪽 실패로 만들지 않는다."""
+    real_unlink = Path.unlink
+
+    def stuck(self: Path, missing_ok: bool = False) -> None:
+        if self.name.endswith(".tmp"):
+            raise PermissionError("cannot remove")
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", stuck)
+
+    author.create_graph(graph("pipeline"))
+
+    path = workspace / "graphs" / "pipeline.yaml"
+    assert path.read_text(encoding="utf-8") == _serialize(graph("pipeline"))
+
+
+def test_a_created_agent_can_be_updated(author, workspace):
+    author.create_agent(agent("beta"))
+
+    author.save_agent("beta", agent("beta", "0.2.0"))
+
+    assert Catalog.under(workspace).agent("beta").metadata.version == "0.2.0"
+
+
 # --- 버전 규칙 ---------------------------------------------------------------------
 
 
 def test_saving_the_same_content_again_is_idempotent(author):
-    first = author.save_graph("pipeline", graph("pipeline"))
+    first = author.create_graph(graph("pipeline"))
     before = first.read_text(encoding="utf-8")
 
     second = author.save_graph("pipeline", graph("pipeline"))
@@ -173,7 +272,7 @@ def test_saving_the_same_content_again_is_idempotent(author):
 
 
 def test_a_changed_graph_without_a_bump_is_rejected(author, workspace):
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     changed = graph("pipeline").model_copy(
         update={"spec": graph("pipeline").spec.model_copy(update={"goal": "other"})}
     )
@@ -189,7 +288,7 @@ def test_a_changed_graph_without_a_bump_is_rejected(author, workspace):
 
 
 def test_a_bumped_graph_is_written(author, workspace):
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
 
     author.save_graph("pipeline", graph("pipeline", "1.1.0"))
 
@@ -197,7 +296,7 @@ def test_a_bumped_graph_is_written(author, workspace):
 
 
 def test_a_downgrade_is_rejected(author):
-    author.save_graph("pipeline", graph("pipeline", "1.1.0"))
+    author.create_graph(graph("pipeline", "1.1.0"))
 
     with pytest.raises(AaestroError) as excinfo:
         author.save_graph("pipeline", graph("pipeline", "1.0.0"))
@@ -237,7 +336,7 @@ def test_the_path_name_must_match_the_declaration(author, workspace):
 
 
 def test_deleting_a_referenced_agent_is_refused(author, workspace):
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
 
     with pytest.raises(AaestroError) as excinfo:
         author.delete_agent("alpha")
@@ -282,9 +381,11 @@ def test_the_author_has_no_module_writer():
     빌드 재료(#264)는 모듈이 아니라 에이전트의 빌드 입력이라 여기에 속하지 않는다 —
     다만 같은 불변성 규칙을 따른다 (같은 버전에 다른 내용 금지).
     """
-    writers = sorted(n for n in dir(Author) if n.startswith(("save_", "delete_")))
+    writers = sorted(n for n in dir(Author) if n.startswith(("save_", "delete_", "create_")))
 
     assert writers == [
+        "create_agent",
+        "create_graph",
         "delete_agent",
         "delete_graph",
         "delete_materials",
@@ -315,7 +416,7 @@ def test_unrelated_broken_declarations_block_saving(author, workspace):
     (workspace / "agents" / "ghost" / "manifest.yaml").write_text("kind: Agent\n", encoding="utf-8")
 
     with pytest.raises(AaestroError) as excinfo:
-        author.save_graph("pipeline", graph("pipeline"))
+        author.create_graph(graph("pipeline"))
 
     assert any(f.get("check") == "catalog" for f in excinfo.value.details["findings"])
 
@@ -325,7 +426,7 @@ def test_unrelated_broken_declarations_block_saving(author, workspace):
 
 def test_writes_are_atomic_a_failure_leaves_the_old_file_intact(author, workspace, monkeypatch):
     """`write_text` 는 먼저 비운다 — 중간에 죽으면 마지막 정상 버전이 사라진다."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     before = (workspace / "graphs" / "pipeline.yaml").read_text(encoding="utf-8")
     import aaestro.authoring as authoring
 
@@ -343,7 +444,7 @@ def test_writes_are_atomic_a_failure_leaves_the_old_file_intact(author, workspac
 
 def test_an_agent_bump_and_its_graph_can_only_be_saved_together(author, workspace):
     """따로는 어느 순서로도 통과하지 못한다 — 함께 검증하면 통과한다."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     bumped_agent = agent("alpha", "0.2.0")
     bumped_graph = graph("pipeline", "1.1.0", agent_version="0.2.0")
 
@@ -360,7 +461,7 @@ def test_an_agent_bump_and_its_graph_can_only_be_saved_together(author, workspac
 
 
 def test_save_all_rolls_back_every_file_when_one_write_fails(author, workspace, monkeypatch):
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     before_graph = (workspace / "graphs" / "pipeline.yaml").read_bytes()
     before_agent = (workspace / "agents" / "alpha" / "manifest.yaml").read_bytes()
     real = Author._write
@@ -385,7 +486,7 @@ def test_save_all_rolls_back_every_file_when_one_write_fails(author, workspace, 
 
 
 def test_save_all_with_nothing_changed_writes_nothing(author):
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
 
     assert author.save_all(graphs={"pipeline": graph("pipeline")}) == []
 
@@ -416,7 +517,7 @@ def test_a_node_missing_its_template_is_refused_at_save(author, workspace):
     )
 
     with pytest.raises(AaestroError) as exc_info:
-        author.save_graph("pipeline", graph("pipeline"))
+        author.create_graph(graph("pipeline"))
 
     assert exc_info.value.code == ErrorCode.VAL_001
     assert not (workspace / "graphs" / "pipeline.yaml").exists()
@@ -693,14 +794,14 @@ def test_without_a_store_the_surface_is_refused(author):
 
 def test_a_new_declaration_is_readable_by_other_users(author, workspace):
     """``mkstemp`` 의 0600 을 그대로 두면 다른 uid 로 도는 에이전트 컨테이너가 선언을 못 읽는다."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
 
     assert (workspace / "graphs" / "pipeline.yaml").stat().st_mode & 0o777 == 0o644
 
 
 def test_replacing_a_declaration_keeps_its_permissions(author, workspace):
     """운영자가 정한 권한을 저장이 조용히 바꾸지 않는다 — 넓히지도, 좁히지도."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     path = workspace / "graphs" / "pipeline.yaml"
     path.chmod(0o640)
 
@@ -811,7 +912,7 @@ def test_a_node_override_that_clears_with_null_survives_saving(author, workspace
     document["spec"]["nodes"][0]["model"] = {"retry": None, "circuit": None, "max_tokens": None}
     declared = GraphTopology.model_validate(document)
 
-    author.save_graph("pipeline", declared)
+    author.create_graph(declared)
 
     saved = Catalog.under(workspace).graph("pipeline").node("step").model
     assert saved is not None
@@ -851,7 +952,7 @@ def test_a_serialization_that_drops_override_keys_is_caught_before_writing(
     document["spec"]["nodes"][0]["model"] = {"max_tokens": 1, "circuit": None}
 
     with pytest.raises(AaestroError) as exc_info:
-        author.save_graph("pipeline", GraphTopology.model_validate(document))
+        author.create_graph(GraphTopology.model_validate(document))
 
     assert exc_info.value.code == ErrorCode.INTERNAL_001
     assert not (workspace / "graphs" / "pipeline.yaml").exists()
@@ -879,7 +980,7 @@ def test_a_graph_that_is_small_as_json_but_over_the_cap_as_yaml_is_refused(autho
     assert len(topology.model_dump_json().encode()) < MAX_YAML_BYTES
 
     with pytest.raises(AaestroError) as excinfo:
-        author.save_graph("fat", topology)
+        author.create_graph(topology)
 
     assert excinfo.value.code == ErrorCode.VAL_002
     assert excinfo.value.retryable is False
@@ -895,9 +996,9 @@ def test_a_declaration_of_exactly_the_cap_is_saved_and_one_byte_more_is_refused(
     over = graph_with_default("over", "x" * (MAX_YAML_BYTES - base + 1), "string")
     assert len(_serialize(exact).encode()) == MAX_YAML_BYTES
 
-    assert load_yaml_file(author.save_graph("edge", exact))
+    assert load_yaml_file(author.create_graph(exact))
     with pytest.raises(AaestroError) as excinfo:
-        author.save_graph("over", over)
+        author.create_graph(over)
     assert excinfo.value.code == ErrorCode.VAL_002
 
 
@@ -908,20 +1009,22 @@ def test_an_oversized_agent_manifest_is_refused_with_nothing_on_disk(author, wor
     big = AgentManifest.model_validate(raw)
 
     with pytest.raises(AaestroError) as excinfo:
-        author.save_agent("beta", big)
+        author.create_agent(big)
 
     assert excinfo.value.code == ErrorCode.VAL_002
     assert not (workspace / "agents" / "beta").exists()
 
 
 def test_save_all_refuses_an_oversized_declaration_before_writing_any(author, workspace):
+    seeds = [author.create_graph(graph(name, "0.1.0")) for name in ("ok", "fat")]
+    before = [path.read_bytes() for path in seeds]
     fat = graph_with_default("fat", [nested(40) for _ in range(700)], "array")
 
     with pytest.raises(AaestroError) as excinfo:
         author.save_all(graphs={"ok": graph("ok"), "fat": fat})
 
     assert excinfo.value.code == ErrorCode.VAL_002
-    assert [p.name for p in (workspace / "graphs").iterdir()] == [DECLARATION_LOCK_NAME]
+    assert [path.read_bytes() for path in seeds] == before
 
 
 # --- 동시 저장은 직렬화된다 (#824) -----------------------------------------------------
@@ -946,7 +1049,7 @@ def _save_racing(workspace: str, start: Any, results: Any, goal: str) -> None:
 
 def test_processes_saving_the_same_version_with_different_content_only_one_wins(author, workspace):
     """확인과 쓰기 사이에 다른 프로세스가 끼지 못한다 — 진 쪽은 버전 bump 에러를 받는다."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     ctx = multiprocessing.get_context("spawn")
     start, results = ctx.Barrier(RACERS), ctx.Queue()
     procs = [
@@ -1006,7 +1109,7 @@ def _save_observing_the_lock(workspace: str, at_lock: Any, done: Any, results: A
 
 def test_a_second_process_waits_for_the_first_and_judges_its_result(author, workspace):
     """프로세스 A 가 쓰기 직전에 멈춘 동안 프로세스 B 는 잠금에서 기다리고, A 의 결과로 진다."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     ctx = multiprocessing.get_context("spawn")
     a_in_write, release_a, b_at_lock, b_done = (ctx.Event() for _ in range(4))
     results = ctx.Queue()
@@ -1043,15 +1146,15 @@ def test_a_second_save_waits_for_the_first_and_judges_its_result(author, workspa
 
     같은 프로세스의 두 스레드다 — 호출마다 잠금 파일을 새로 열므로 스레드끼리도 배타다.
     """
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     a_in_write, release_a, b_at_lock = threading.Event(), threading.Event(), threading.Event()
     real_write, real_flock = Author._write, fcntl.flock
 
-    def paused_write(path: Path, model: Any) -> Path:
+    def paused_write(path: Path, model: Any, **kwargs: Any) -> Path:
         if threading.current_thread().name == "A":
             a_in_write.set()
             release_a.wait(HANG_GUARD_S)
-        return real_write(path, model)
+        return real_write(path, model, **kwargs)
 
     def observed_flock(fd: int, operation: int) -> None:
         if threading.current_thread().name == "B":
@@ -1094,7 +1197,9 @@ CONTENDERS: dict[str, Callable[[Author], object]] = {
         graphs={"pipeline": _goal(graph("pipeline", "1.1.0"), "from B")}
     ),
     "delete_graph": lambda a: a.delete_graph("pipeline"),
-    "save_agent": lambda a: a.save_agent("beta", agent("beta")),
+    "save_agent": lambda a: a.save_agent("alpha", agent("alpha", "0.2.0")),
+    "create_graph": lambda a: a.create_graph(graph("other")),
+    "create_agent": lambda a: a.create_agent(agent("beta")),
     "delete_agent": lambda a: a.delete_agent("alpha"),
 }
 
@@ -1104,16 +1209,16 @@ def test_every_writing_method_waits_while_another_save_holds_the_lock(
     author, workspace, monkeypatch, method
 ):
     """A (save_graph) 가 잠금 안에서 멈춘 동안 각 쓰기 메서드는 잠금에서 기다린다."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     a_in_write, release_a, b_at_lock = threading.Event(), threading.Event(), threading.Event()
     b_done = threading.Event()
     real_write, real_flock = Author._write, fcntl.flock
 
-    def paused_write(path: Path, model: Any) -> Path:
+    def paused_write(path: Path, model: Any, **kwargs: Any) -> Path:
         if threading.current_thread().name == "A":
             a_in_write.set()
             release_a.wait(HANG_GUARD_S)
-        return real_write(path, model)
+        return real_write(path, model, **kwargs)
 
     def observed_flock(fd: int, operation: int) -> None:
         if threading.current_thread().name == "B":
@@ -1151,7 +1256,7 @@ def test_every_writing_method_waits_while_another_save_holds_the_lock(
 @pytest.mark.skipif(os.geteuid() == 0, reason="root ignores directory permissions")
 def test_a_lock_that_cannot_be_created_is_a_typed_storage_error(author, workspace):
     """잠금 파일을 못 만드는 루트 — 날 OSError (500) 가 아니라 STOR_003, 잠금 없이 쓰지 않는다."""
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     graphs = workspace / "graphs"
     (graphs / DECLARATION_LOCK_NAME).unlink()
     graphs.chmod(0o555)
@@ -1217,7 +1322,7 @@ def test_validate_flags_a_channel_binding_to_an_unknown_agent(author, workspace)
 
 
 def test_validate_passes_a_channel_binding_to_a_saved_graph(author, workspace):
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     write(workspace / "channels" / "ops.yaml", channel(graph="pipeline"))
 
     assert author.validate(with_saved_graphs=False).ok
@@ -1256,7 +1361,7 @@ def test_a_channel_target_that_cannot_be_read_is_not_reported_as_unknown(author,
 
 
 def test_a_channel_target_cannot_be_deleted(author, workspace):
-    author.save_graph("pipeline", graph("pipeline"))
+    author.create_graph(graph("pipeline"))
     write(workspace / "channels" / "ops.yaml", channel(graph="pipeline"))
 
     with pytest.raises(AaestroError) as excinfo:
@@ -1326,7 +1431,7 @@ def test_a_new_agent_with_requirements_is_saved_then_gets_materials_then_deploys
     _skillset_with_requirements(workspace, "six==1.16.0\n")
     author = Author(catalog=Catalog.under(workspace), materials=InMemoryMaterialStore())
 
-    author.save_agent("solo", _agent_with_skillset())
+    author.create_agent(_agent_with_skillset())
     assert (
         _requirement_findings(
             author.validate(graphs=[graph("g", agent_name="solo")], deploying=True)

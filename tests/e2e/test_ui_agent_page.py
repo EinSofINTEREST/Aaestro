@@ -108,7 +108,7 @@ class Fake:
     def __init__(self):
         self.agents = seed()
         self.raw = {}  # name → 서버 모델을 거치지 않은 원시 응답
-        self.validates, self.puts, self.log = [], [], []
+        self.validates, self.puts, self.posts, self.log = [], [], [], []
         self.fail_put = 0
         self.fail_validate = 0
         self.reloads = 0
@@ -210,6 +210,18 @@ class Fake:
                     },
                 )
             return ok({"ok": True, "findings": []})
+        if method == "POST" and path == "/v1/agents":
+            if "name" in body["metadata"]:  # 실제 서버와 같다 — 키는 서버가 발급한다 (#1133)
+                return err(400, "VAL_002", "declaration key is issued by the server")
+            self.posts.append(body)
+            key = f"01fakekey{len(self.posts):017d}"
+            doc = {**body, "metadata": {**body["metadata"], "name": key}}
+            try:
+                AgentManifest.model_validate(doc)
+            except ValidationError as e:
+                return err(400, "VAL_002", str(e)[:200])
+            self.agents[key] = doc
+            return ok({"name": key, "path": f"agents/{key}/manifest.yaml"}, 201)
         m = re.fullmatch(r"/v1/agents/([^/]+)", path)
         if m:
             name = m.group(1)
@@ -474,6 +486,46 @@ def test_a_new_name_does_not_copy_the_hidden_declaration(ui):
     assert name == "brand-new"
     assert hidden_blocks(body) == no_hidden_blocks()
     norm(body)
+
+
+def test_validating_with_an_empty_name_sends_a_named_draft(ui):
+    ui.load("rich")
+    ui.page.fill("#agent-form [name=name]", "")
+    ui.page.click("#agent-validate")
+    ui.page.wait_for_selector("#agent-findings li")
+
+    assert ui.fake.validates[-1]["agents"][0]["metadata"].get("name")
+    assert ui.page.inner_text("#agent-findings") == "검증 통과"
+
+
+def test_a_double_submit_on_a_new_declaration_posts_once(ui):
+    ui.load("rich")
+    ui.page.fill("#agent-form [name=name]", "")
+    ui.page.evaluate(
+        "() => { const f = document.querySelector('#agent-form');"
+        " f.requestSubmit(); f.requestSubmit(); }"
+    )
+    ui.page.wait_for_function(
+        "() => document.querySelector('#status').textContent.startsWith('저장됨')"
+    )
+    ui.page.wait_for_timeout(500)
+
+    assert len(ui.fake.posts) == 1
+
+
+def test_an_empty_name_creates_with_a_server_issued_key_and_the_next_save_updates(ui):
+    ui.load("rich")
+    ui.page.fill("#agent-form [name=name]", "")
+
+    ui.save()
+
+    assert len(ui.fake.posts) == 1 and "name" not in ui.fake.posts[0]["metadata"]
+    key = ui.page.input_value("#agent-form [name=name]")
+    assert key.startswith("01fakekey") and ui.fake.puts == []
+
+    ui.save()
+
+    assert [n for n, _ in ui.fake.puts] == [key] and len(ui.fake.posts) == 1
 
 
 def test_deleting_another_name_keeps_the_loaded_declaration(ui):
