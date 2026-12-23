@@ -188,3 +188,59 @@ async def test_replicas_one_settling_is_lost(workspace, healthy):  # noqa: F811
         client.release()
     await deployer.launcher.engine.settle_cleanups()
     await deployer.launcher.stop_all()
+
+
+def a2a_on(root: Path, name: str) -> None:
+    import yaml
+
+    path = root / "agents" / name / "manifest.yaml"
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["spec"]["a2a"] = {"enabled": True}
+    write(path, doc)
+
+
+def ports_of(deployer, deployment_id: str) -> dict[str, int]:
+    assert deployer.launcher.ports is not None
+    return {k: p for k, p in deployer.launcher.ports.assigned.items() if deployment_id in k}
+
+
+async def test_replicas_quota_refusal_returns_ports(workspace, docker, healthy):  # noqa: F811
+    """포트를 다 잡고 레플리카 예약에서 RT_006 — 1..N-1 포트도 돌려준다 (`_release_ports`)."""
+    quota_workspace(workspace)
+    deployer = wired_manager(workspace, docker)
+    await deployer.deploy("first")
+    replicated(workspace, "alpha", 1, resources={"cpu": "0.5", "memory": "256Mi"})
+    replicated(workspace, "beta", 3, resources={"cpu": "0.4", "memory": "256Mi"})
+    a2a_on(workspace, "beta")
+
+    await refused_at_launch(deployer, "second")
+
+    (second,) = [r for r in deployer.deployments() if r.graph == "second"]
+    assert ports_of(deployer, second.deployment_id) == {}, "거절된 기동의 레플리카 포트가 남았다"
+    assert not [k for k in deployer.launcher._reserved if k[1] == "beta"]  # noqa: SLF001
+    assert not [k for k in deployer.launcher.sidecars_reserved if k[1] == "beta"]
+    await deployer.launcher.stop_all()
+
+
+async def test_replicas_wiring_failure_returns_ports(workspace, docker, healthy, monkeypatch):  # noqa: F811
+    """포트를 다 잡은 뒤 배선 (`_provision`) 이 실패하면 새로 잡은 레플리카 포트를 전부 돌려준다."""
+    from aaestro.runtime.deployments import DeploymentManager
+
+    wired_workspace(workspace)
+    replicated(workspace, "alpha", 3)
+
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("wiring failed")
+
+    monkeypatch.setattr(DeploymentManager, "_provision", broken)
+    deployer = wired_manager(workspace, docker)
+
+    with pytest.raises(RuntimeError):
+        await deployer.deploy("wired")
+
+    assert deployer.launcher.ports is not None
+    assert deployer.launcher.ports.assigned == {}, "배선 실패 뒤 레플리카 포트가 남았다"
+    assert deployer.launcher._reserved == {}  # noqa: SLF001
+    assert deployer.launcher.sidecars_reserved == {}
+    assert docker.created == []
+    await deployer.launcher.stop_all()
