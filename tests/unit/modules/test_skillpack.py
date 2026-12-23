@@ -1594,3 +1594,59 @@ def test_the_pack_root_scan_reads_only_one_entry_past_the_limit(tmp_path, monkey
 
     assert "more than 200 entries" in rejected(tmp_path).message
     assert directory.consumed == skillpack.MAX_PACK_ROOT_ENTRIES + 1
+
+
+# --- skillpack.yaml 링크 · skills/ 직속 파일 이름 (#1117) --------------------------
+
+
+def _replace_declaration_with_link(root: Path, target: str | Path) -> None:
+    (root / "skillpack.yaml").unlink()
+    (root / "skillpack.yaml").symlink_to(target)
+
+
+def test_load_declaration_link_leaving_the_pack_is_rejected_before_it_is_read(
+    tmp_path, monkeypatch
+):
+    root = make_pack(tmp_path)
+    # 레지스트리 루트 안이지만 팩 밖 — 루트 밖은 resolve 가 먼저 MOD_001 로 거절한다
+    outside = root.parents[1] / "outside.yaml"
+    outside.write_text(
+        "apiVersion: aaestro/v1\nkind: Skillpack\nmetadata:\n  name: pack\n  version: 1.0.0\n",
+        encoding="utf-8",
+    )
+    _replace_declaration_with_link(root, "../../outside.yaml")
+    reads: list[Path] = []
+    monkeypatch.setattr(ModuleRegistry, "load_document", lambda self, ref: reads.append(ref))
+
+    error = rejected(tmp_path)
+
+    assert reads == []
+    assert "link leaves the pack root in a pack root link" in str(error.details)
+    assert "outside" not in str(error.details) and "outside" not in error.message
+
+
+def test_load_declaration_absolute_link_is_rejected_even_inside_the_pack(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "real.yaml").write_text((root / "skillpack.yaml").read_text(encoding="utf-8"))
+    _replace_declaration_with_link(root, root / "real.yaml")
+
+    rejected(tmp_path)
+
+
+def test_load_declaration_relative_link_inside_the_pack_is_accepted(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "real.yaml").write_text((root / "skillpack.yaml").read_text(encoding="utf-8"))
+    _replace_declaration_with_link(root, "real.yaml")
+
+    assert load(tmp_path).skills
+
+
+@pytest.mark.parametrize("name", ["bad\x01.md", "bad\\.md"])
+def test_load_skills_entry_file_name_tricks_are_rejected_without_the_name(tmp_path, name):
+    root = make_pack(tmp_path)
+    (root / "skills" / name).write_text("x")
+
+    error = rejected(tmp_path)
+
+    assert "in a skills/ entry" in str(error.details)
+    assert "bad" not in error.message and "bad" not in str(error.details)

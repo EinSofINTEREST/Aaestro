@@ -31,7 +31,7 @@ from pydantic import (
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import SemVer
-from aaestro.modules.registry import ModuleRegistry
+from aaestro.modules.registry import ModulePath, ModuleRegistry
 from aaestro.modules.skilltree import (
     SKILL_FILE,
     SkillViolation,
@@ -218,6 +218,8 @@ class SkillpackLoader:
             AaestroError: MODULE/``MOD_001`` if unresolved, ``MOD_003`` if the declaration
                 or any skill breaks a rule — the error names the skill and the field.
         """
+        # 선언 파일이 링크면 내용을 읽기 전에 거절한다 — 팩 밖 파일을 선언으로 읽지 않게
+        _check_manifest_link(ref, self._registry.resolve(ref))
         path, document = self._registry.load_document(ref)
         try:
             manifest = SkillpackManifest.model_validate(document)
@@ -245,6 +247,18 @@ class SkillpackLoader:
             skills=tuple(progress.skills),
             warnings=tuple(progress.warnings),
         )
+
+
+def _check_manifest_link(ref: str, path: ModulePath) -> None:
+    """``skillpack.yaml`` 이 링크면 팩 루트 직속 링크와 같은 규칙으로 읽기 전에 검사한다."""
+    if not path.manifest_file.is_symlink():
+        return
+    try:
+        _check_root_link(Path(os.path.realpath(path.root)), path.manifest_file.name)
+    except SkillViolation as violation:
+        raise _invalid(ref, None, [(violation.field, violation.problem)]) from None
+    except OSError:
+        raise _invalid(ref, None, [(PACK_ROOT, "cannot be read")]) from None
 
 
 def parse_skill_md(text: str) -> tuple[dict[Any, Any], str]:
@@ -353,6 +367,12 @@ def _load_skills(pack_root: Path, progress: _Progress) -> None:
             mode = entry.stat(follow_symlinks=False).st_mode
             if stat.S_ISREG(mode):
                 progress.skill = None  # 거절 사유에 신뢰하지 않는 파일 이름을 싣지 않는다
+                try:
+                    check_name(entry.name, entry.name)
+                except SkillViolation as violation:
+                    raise SkillViolation(
+                        SKILLS_DIR, f"{violation.reason} in a skills/ entry"
+                    ) from None
                 _reject_hard_link(entry.stat(follow_symlinks=False), SKILLS_DIR)
                 # README · .DS_Store · .gitkeep — 받아 온 묶음에 흔하다. 팩을 거절할 일이 아니다
                 progress.warnings.append(
