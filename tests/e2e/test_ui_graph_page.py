@@ -46,7 +46,7 @@ def seed() -> dict[str, dict]:
 class Fake:
     def __init__(self):
         self.graphs = seed()
-        self.puts, self.validates, self.log = [], [], []
+        self.puts, self.posts, self.validates, self.log = [], [], [], []
         self.fail_get = 0
         self.problems: list[dict] = []  # 카탈로그가 읽지 못한 선언 (#412)
         self.catalog_loads = 0
@@ -120,6 +120,18 @@ class Fake:
             except ValidationError as e:
                 return err(400, "VAL_002", "invalid", schema_errors(e))
             return ok(self.validate_reply or {"ok": True, "findings": []})
+        if method == "POST" and path == "/v1/graphs":
+            if "name" in body["metadata"]:  # 실제 서버와 같다 — 키는 서버가 발급한다 (#1133)
+                return err(400, "VAL_002", "declaration key is issued by the server")
+            self.posts.append(body)
+            key = f"01fakekey{len(self.posts):017d}"
+            doc = {**body, "metadata": {**body["metadata"], "name": key}}
+            try:
+                GraphTopology.model_validate(doc)
+            except ValidationError as e:
+                return err(400, "VAL_002", "invalid", schema_errors(e))
+            self.graphs[key] = doc
+            return ok({"name": key, "path": f"graphs/{key}.yaml"}, 201)
         m = re.fullmatch(r"/v1/graphs/([^/]+)", path)
         if m:
             name = m.group(1)
@@ -350,6 +362,22 @@ def test_a_new_name_does_not_copy_the_hidden_declarations(ui):
     assert "graph" not in node_of(body, "sub")
     assert "memory" not in body["spec"] or not body["spec"]["memory"].get("spaces")
     assert "checkpointer" not in body["spec"]["state"]
+
+
+def test_an_empty_name_creates_with_a_server_issued_key_and_the_next_save_updates(ui):
+    ui.load("rich")
+    ui.page.fill("#graph-form [name=name]", "")
+    ui.set_agent("sub", PLANNER)
+
+    text = ui.save()
+
+    assert text.startswith("저장됨"), ui.findings()
+    assert len(ui.fake.posts) == 1 and "name" not in ui.fake.posts[0]["metadata"]
+    key = ui.page.input_value("#graph-form [name=name]")
+    assert key.startswith("01fakekey") and ui.fake.puts == []
+
+    assert ui.save().startswith("저장됨"), ui.findings()
+    assert [n for n, _ in ui.fake.puts] == [key] and len(ui.fake.posts) == 1
 
 
 def test_an_existing_name_is_patched_over_its_own_server_declaration(ui):

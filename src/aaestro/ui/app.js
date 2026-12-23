@@ -402,6 +402,16 @@ async function graphBase(name) {
   }
 }
 
+// 새 선언의 키는 서버가 발급한다 (#1133) — 검증은 자리 표시 키로 하고 저장 본문에는 키를 싣지 않는다
+const NEW_KEY = "new-declaration";
+async function persist(form, doc, isNew, create, update) {
+  if (!isNew) return update(doc.metadata.name, doc);
+  const { name, ...meta } = doc.metadata;
+  const saved = await create({ ...doc, metadata: meta });
+  doc.metadata.name = form.name.value = saved.name;
+  return saved;
+}
+
 async function currentGraphDocument() {
   return graphDocument(await graphBase(graphForm.name.value.trim()));
 }
@@ -468,11 +478,13 @@ graphForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   // 검증한 문서와 저장하는 문서가 같아야 한다 — 한 번만 조립한다
   let doc;
+  const isNew = !graphForm.name.value.trim();
   try { doc = await currentGraphDocument(); }
   catch (err) { showApiFindings("#graph-findings", err); report(err); return; }
+  if (isNew) doc.metadata.name = NEW_KEY;
   if (!(await validateGraph(doc))) return; // 저장 전에 검증 실패가 화면에 보인다
   try {
-    const saved = await api.saveGraph(doc.metadata.name, doc);
+    const saved = await persist(graphForm, doc, isNew, api.createGraph, api.saveGraph);
     // 저장한 선언이 다음 저장의 원본이다 — 지운 노드의 숨은 선언이 되살아나지 않게 (에이전트와 같다)
     loadedGraph = structuredClone(doc);
     status(`저장됨: ${saved.path}`);
@@ -597,11 +609,13 @@ $("#agent-load").addEventListener("click", async () => {
 agentForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   let doc;
+  const isNew = !agentForm.name.value.trim();
   try { doc = await currentAgentDocument(); }
   catch (err) { showApiFindings("#agent-findings", err); report(err); return; }
+  if (isNew) doc.metadata.name = NEW_KEY;
   if (!(await validateAgent(doc))) return;
   try {
-    const saved = await api.saveAgent(doc.metadata.name, doc);
+    const saved = await persist(agentForm, doc, isNew, api.createAgent, api.saveAgent);
     // 저장한 선언이 다음 저장의 원본이다 — 연속 저장이 같은 숨은 블록 위에서 이어진다
     loadedAgent = structuredClone(doc);
     refreshAgentHidden();
