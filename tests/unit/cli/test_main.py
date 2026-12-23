@@ -147,6 +147,22 @@ def test_status_emits_json(workspace, capsys):
     assert payload["agents"] == ["solo"]
 
 
+def test_status_display_name_shown_in_name_order_with_name_fallback(workspace, capsys):
+    import json
+
+    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    doc["metadata"]["display_name"] = "솔로 에이전트"
+    manifest.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+
+    run_cli(["--root", str(workspace), "--json", "status"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["agents"] == ["solo"]
+    assert payload["agent_display_names"] == ["솔로 에이전트"]
+    assert "graph_display_names" not in payload
+
+
 # --- validate / deploy --------------------------------------------------------
 
 
@@ -1257,6 +1273,80 @@ def test_prune_does_not_create_a_missing_run_store(tmp_path, capsys):
     assert code == EXIT_FAILED
     assert not (tmp_path / "runs.db").exists()
     assert sorted(store.stored_keys()) == sorted([old, live])
+
+
+def _delivered_original(root: Path, graph: str, run_id: str, origin: str = "n") -> Path:
+    from aaestro.orchestrator.state_artifacts import delivered_key
+
+    key = delivered_key(graph, run_id, origin, run_id.encode())
+    path = root / "orchestrator--delivered" / "d1" / "a1" / "orchestrator--delivered" / key
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"x")
+    os.utime(path, (1.0, 1.0))
+    return path
+
+
+def test_prune_also_deletes_old_delivered_originals_and_spares_live_runs(tmp_path, capsys):
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    gone = _delivered_original(store.root, "g", "r-old")
+    kept = _delivered_original(store.root, "g", "r-live", "a2a.caller")
+
+    code = main(["--json", "state-artifacts-prune", "--config-dir", config_dir])
+
+    assert code == EXIT_OK
+    import json
+
+    out = json.loads(capsys.readouterr().out)
+    assert out["delivered"] == {"deleted": 1, "skipped_live": 1, "skipped_young": 0, "failed": 0}
+    assert not gone.exists() and kept.exists()
+
+
+def test_prune_leaves_delivered_originals_when_run_store_is_unreadable(tmp_path):
+    config_dir, store, old, live = _prune_setup(tmp_path, with_run_store=False)
+    kept = _delivered_original(store.root, "g", "r-old")
+
+    assert main(["state-artifacts-prune", "--config-dir", config_dir]) == EXIT_FAILED
+    assert kept.exists()
+
+
+def test_prune_leaves_state_and_delivered_originals_when_run_store_read_fails(tmp_path):
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    kept = _delivered_original(store.root, "g", "r-old")
+    (tmp_path / "runs.db").unlink()  # 설정은 있지만 읽을 수 없다
+
+    assert main(["state-artifacts-prune", "--config-dir", config_dir]) == EXIT_FAILED
+    assert kept.exists()
+    assert sorted(store.stored_keys()) == sorted([old, live])
+
+
+def test_prune_keeps_delivered_originals_of_resumed_and_gate_waiting_runs(tmp_path):
+    from aaestro.orchestrator.runstore import RunRecord, SqliteRunStore
+
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    runs = SqliteRunStore(path=str(tmp_path / "runs.db"))
+    # 원문은 최초 run id 로 놓이고, 진행 중인 것은 재개된 id 다
+    resumed = _delivered_original(store.root, "g", "r-root")
+    runs.upsert(RunRecord(run_id="r-root:resumed", graph="g", mode="service", status="running"))
+    # 결정 대기는 live 가 아니지만 끝나지 않았다
+    waiting = _delivered_original(store.root, "g", "r-wait", "a2a.caller")
+    runs.upsert(RunRecord(run_id="r-wait", graph="g", mode="service", status="waiting_human"))
+    gone = _delivered_original(store.root, "g", "r-old")
+
+    assert main(["state-artifacts-prune", "--config-dir", config_dir]) == EXIT_OK
+
+    assert resumed.exists() and waiting.exists() and not gone.exists()
+
+
+def test_prune_succeeds_when_a_delivered_mount_was_never_written(tmp_path, capsys):
+    import json
+
+    config_dir, store, old, live = _prune_setup(tmp_path)
+    (store.root / "orchestrator--delivered" / "d1" / "a1").mkdir(parents=True)
+
+    code = main(["--json", "state-artifacts-prune", "--config-dir", config_dir])
+
+    assert code == EXIT_OK
+    assert json.loads(capsys.readouterr().out)["delivered"]["failed"] == 0
 
 
 # --- decision providers (#593) ------------------------------------------------------

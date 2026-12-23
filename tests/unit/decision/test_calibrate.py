@@ -36,6 +36,7 @@ from tests.fixtures.calibration import (
     write_bundled,
     write_rows,
 )
+from tests.fixtures.error_chain import chain_text
 
 
 class ByState:
@@ -594,3 +595,15 @@ async def test_report_tables_the_tool_gate_set_for_the_tool_gate_use_only(repo: 
     assert entry["tool_gate"]["rows"] == 50
     assert entry["tool_gate"]["fingerprint"] != entry["single"]["fingerprint"]
     assert "gate (predicate, tool gate, 50 rows)" in format_report(report)
+
+
+def test_read_label_sets_label_file_broken_after_load_keeps_no_bytes_in_the_chain(repo: Path):
+    """로드 뒤 깨진 라벨 파일 — UnicodeDecodeError 의 바이트가 문맥에 남지 않는다 (#1125)."""
+    loaded, root = load(repo)
+    (calibration_dir(repo) / "p.jsonl").write_bytes(b'{"secret_marker_xyz": 1}\xff\n')
+
+    with pytest.raises(AaestroError) as exc_info:
+        read_label_sets(loaded, root, only={"p"})
+
+    assert exc_info.value.code == ErrorCode.MOD_003
+    assert "secret_marker_xyz" not in chain_text(exc_info.value)

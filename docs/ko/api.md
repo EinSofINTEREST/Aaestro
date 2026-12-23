@@ -282,6 +282,7 @@ problem 하나는 `{path, code, message, errors, reason}` 이다. `path` 는 파
       "version": "0.4.0",
       "group": "research",
       "description": "질의를 실행 가능한 리서치 계획으로 나누는 에이전트",
+      "display_name": null,
       "model": {"provider": "anthropic", "name": "claude-sonnet-5"}
     }
   ],
@@ -289,7 +290,8 @@ problem 하나는 `{path, code, message, errors, reason}` 이다. `path` 는 파
 }
 ```
 
-그래프 요약은 `model` 대신 `mode`, `goal`, `nodes` 를 싣고, 그룹 요약은 `quotas` 를 싣는다.
+에이전트 · 그래프 요약은 `display_name` (선택 필드 `metadata.display_name`, 선언하지 않으면 `null`) 을 싣는다.
+단건 `GET` 은 `metadata` 를 선언 그대로 돌려준다. 그래프 요약은 `model` 대신 `mode`, `goal`, `nodes` 를 싣고, 그룹 요약은 `quotas` 를 싣는다.
 `problem` 은 `path` 와 `code`, 메시지를 담는다. 선언(에이전트·그래프·그룹)은 두 종류의
 실패 — 스키마 위반과 이름·위치 불일치 — 를 모두 `VAL_002` 로 보고한다. 모듈 목록은
 레지스트리가 낸 코드를 그대로 싣는다 (`MOD_001`, `MOD_003`).
@@ -900,7 +902,7 @@ artifact 볼륨 이름도 선언 볼륨처럼 Docker 의 255자 상한을 받는
 참조, 선택 `offset`) 로 읽고, 다른 스코프는 `ART_001` 이다. 설정은 state 압축이 쓰는 디렉토리와 같다
 (네임스페이스가 `orchestrator--state` 와 `orchestrator--delivered` 로 다르다). 설정이 없으면
 `overflow: reference` 를 선언한 그래프는 배포 검증과 run 시작에서 `GRAPH_001` 로 거절되고, 로컬
-`aaestro run` 은 그런 노드를 실행하지 못한다 (원문을 둘 배포가 없다). 전달 원문의 자동 정리는 아직 없다 (#924).
+`aaestro run` 은 그런 노드를 실행하지 못한다 (원문을 둘 배포가 없다). 전달 원문은 `aaestro state-artifacts-prune` 이 `orchestrator.state_artifact_retention_days` (기본 30) 가 지난 것부터 지운다 — state 압축 원문과 같다: 끝나지 않은 run 의 원문은 남고, run 기록이 없는 (예: `direct-` run) 원문은 기간이 지나면 지워지며, (배포, 에이전트) 디렉토리는 ro 마운트 소스라 남는다. 지워진 원문의 `artifact_read` 는 `NF_001` 로 실패한다. orchestrator 가 run 을 재개하는 중에는 돌리지 않는다.
 설정이 생기기 전에 띄운 컨테이너에는 이 마운트가 없다 — 다시 배포한다.
 
 ## Run
@@ -1546,7 +1548,9 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 보낸 것은 중계하지 않고, 계약 밖의 에이전트 이벤트 (파싱되지 않는 프레임, 모르는 이벤트 종류) 나 종료
 이벤트 없이 멈춘 에이전트 스트림은 `error` 이벤트 하나 (`RT_002`) 로 끝난다. 계약 밖 이벤트는
 `details.cause` 에 예외 종류 이름만 싣고 에이전트가 쓴 글은 싣지 않는다. 종료 이벤트 없이 멈춘 스트림은
-`details` 가 비어 있다. `TaskResult` 계약 밖의 `invoke` 응답도 같은 `RT_002` (`details.cause`) 이고, HTTP
+`details` 가 비어 있다. `TaskResult` (와 스트림의 `done` / `error` 이벤트) 는 선택 필드 `signals` 요약
+(`tool_failures`: 에러 코드 → 횟수, `model_switches`: provider · name 만, #1093) 을 실을 수 있다 — 없거나 null 이면 그대로
+받고, 모양 · 상한을 어기면 받은 값 없이 `RT_002` 다. `TaskResult` 계약 밖의 `invoke` 응답도 같은 `RT_002` (`details.cause`) 이고, HTTP
 에러로 나간다. 에이전트로의 연결을 닫다가 난 실패는 이미 받은 결과를 바꾸지 않는다 — `WARN`
 (`direct task upstream close failed`) 으로 남는다.
 클라이언트가 연결을 끊으면 중계가 끝나고 에이전트로의 연결도 닫는다.

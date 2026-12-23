@@ -66,7 +66,37 @@ class TaskResult(BaseModel):
     output: dict[str, Any]                # state 로 병합될 출력
     usage: ModelUsage                     # 토큰/비용 집계
     error: AaestroErrorPayload | None
+    signals: TaskSignals | None = None    # 태스크 신호 요약 — 도구 실패 수 · 모델 전환 (Task Signals 절)
 ```
+
+### Task Signals — 결과에 싣는 신호 요약
+
+`TaskResult.signals` (스트림의 `DoneEvent.signals` · `ErrorEvent.signals` 도 같다) 는 태스크가 겪은 일을 **수와 이름만**
+으로 알리는 선택 필드다 (#1093). 모델에 돌아간 도구 실패는 태스크 결과에 흔적이 없으므로 (Loop Rules 8) 오케스트레이터의
+피드백 수집 (04 Feedback Collection) 이 읽을 자리를 둔다.
+
+```python
+class ModelSwitch(BaseModel):         # frozen, 모르는 키 거절
+    provider: str                     # 1..128자
+    name: str                         # 1..128자
+
+
+class TaskSignals(BaseModel):         # frozen, 모르는 키 거절 — core/agent.py
+    tool_failures: dict[str, int]     # 에러 코드 (^[A-Z]+_\d{3}$) → 횟수 (1..1,000,000), 키 최대 64개
+    model_switches: tuple[ModelSwitch, ...]   # 전환된 순서, 최대 32개
+```
+
+상한 상수: `MAX_TOOL_FAILURE_CODES` (64) · `MAX_MODEL_SWITCHES` (32) · `MAX_SIGNAL_COUNT` (1,000,000) · `MAX_SIGNAL_NAME_CHARS` (128).
+
+1. **싣는 것은 수와 이름뿐**: 도구 이름 · 에러 메시지 · 인자 · 결과 본문 · 원인 문자열은 싣지 않는다
+2. **도구 실패**: 기본 실행기가 tool 메트릭 `status="failed"` 와 같은 집합 (Loop Rules 8 — 결과를 실을 수 없는 경우 포함) 을
+   에러 코드별로 센다. 도구 게이트가 막은 호출은 세지 않는다 (tool 메트릭과 같다)
+3. **모델 전환**: 한 턴 안에서 체인이 fallback 모델로 넘어가 처음 호출할 때마다 (성공 여부 무관, 같은 턴의 재시도는 한 번)
+   그 (provider, name) 을 덧붙인다 (Loop Rules 6)
+4. **상한은 실패가 아니다**: 상한을 넘는 코드 · 전환은 버리고 (먼저 나온 것 유지) 수는 상한에서 멈춘다 — agentd 는 상한
+   때문에 태스크를 실패시키지 않는다. 실패 · 태스크 timeout (`TO_001`) 으로 끝난 결과에도 그때까지의 값이 실린다
+5. **채우는 쪽**: 기본 실행기. 커스텀 entrypoint · echo 는 채우지 않아도 되고, 커스텀 실행기는 `TaskSignals` 로 스스로 채울 수 있다
+6. **업그레이드**: 신호는 새 agentd 가 낸다 — 커스텀 이미지는 새 base 로 다시 구워야 실린다. 옛 agentd 는 필드를 싣지 않는다
 
 ### Rules for All Agents
 
@@ -129,6 +159,7 @@ metadata:
   version: 0.1.0                # semver — 계약 변경 시 반드시 bump
   group: research               # 소속 그룹 (선택, 최대 1개) — 미선언 시 global 만
   description: 웹 리서치 전담 에이전트
+  display_name: 웹 리서치  # 표시 이름 (선택) — 고유하지 않고, 식별은 name 이 한다 (Manifest Rules 2)
 
 spec:
   model:
@@ -201,6 +232,8 @@ spec:
    - 입력/출력 계약 변경 (minor/major)
    - promptset/skillset ref 변경 (patch 이상)
    - 모델 변경 (minor)
+   - `metadata.display_name` 만 변경 (patch) — 1~64자, 글자 · 숫자 · 공백 · `-` `_` `.` 만, NFC, 앞뒤 공백 없음.
+     뒤에 모델이 읽는 안내 줄에 들어가므로 프레임워크 표기나 줄을 만들 수 없게 허용 목록으로 거른다 (`VAL_002`, 받은 값은 싣지 않는다)
 3. **No Hidden Dependencies**: manifest 에 선언되지 않은 모듈/서버/자원 사용 금지
 4. **Reference Format**: 모듈 참조는 항상 `{type}/{name}@{version}` — latest 사용 금지
 5. **No Hierarchy Declaration**: manifest 에 에이전트 간 우열 관계 선언 금지 —
@@ -332,7 +365,7 @@ spec:
      치환한 값의 원문을 오케스트레이터가 `orchestrator.state_artifact_root` 아래 (배포, 에이전트) 단위
      디렉토리에 쓰고, runtime 이 그 디렉토리 하나를 받는 에이전트에 **ro** 로 마운트한다 (`orchestrator.state_artifact_root`
      가 설정됐을 때만). 레플리카는 같은 디렉토리를 보고 다른 에이전트 · 다른 배포의 것은 마운트되지 않는다.
-     쓰는 쪽은 오케스트레이터뿐이라 에이전트 사이의 사이드채널이 아니다. 전달 원문만 0755 / 0644 이고
+     쓰는 쪽은 오케스트레이터뿐이라 에이전트 사이의 사이드채널이 아니다. 원문은 `aaestro state-artifacts-prune` 이 보존 기간 (`orchestrator.state_artifact_retention_days`) 이 지난 것부터 지운다 (끝나지 않은 run 의 것은 남김, 디렉토리는 지우지 않는다 — 04 Delivery Budget 9). 전달 원문만 0755 / 0644 이고
      (state 압축 원문은 0700 / 0600 그대로) 심볼릭 링크는 거절한다. 읽는 길은 프레임워크 도구 `artifact_read`
      (agentd 가 등록한다 — 이 이름은 예약돼 같은 이름의 도구는 기동이 거절한다. 모델에 광고하는 시점은 04 Delivery Budget 8) 하나다:
      `ref` (`artifact://orchestrator--delivered/…`) 와 `offset` 으로 한 조각씩 읽고, 그 밖의 스코프는 `ART_001` 이다
@@ -512,7 +545,7 @@ POST /v1/drain           # graceful drain 개시
    (`RENDER_INPUT_MAX_BYTES`, 약 4 MB, 직렬화 크기) 과 단위가 다르다 (JSON 이스케이프로 최대 6배) —
    노드 입력은 크기 상한이 없는 graph state 에서 오므로 control plane 의 1 MiB (`DEFAULT_BODY_LIMIT`) 보다
    클 수 있다. `body_limit.read_capped` 가 control plane 의 `guard_body` 와 같은 구현이다
-8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽고, 그 밖의 경로는 비2xx 본문을 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`, 16 KiB) 까지만 읽는다 — 넘으면 복원 없이 `RT_002` 다. 해석할 수 없는 2xx 본문 · 스트림 프레임 (JSON · UTF-8 · 검증 · 깊은 중첩) 도 받은 값을 싣지 않는 비재시도 `RT_002` 이고, 결과를 쓰지 않는 `cancel` · `reload` · `drain` 은 2xx 본문을 해석하지 않는다 (#762). Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
+8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽고, 그 밖의 경로는 비2xx 본문을 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`, 16 KiB) 까지만 읽는다 — 넘으면 복원 없이 `RT_002` 다. 해석할 수 없는 2xx 본문 · 스트림 프레임 (JSON · UTF-8 · 검증 · 깊은 중첩, 모양 · 상한을 어긴 `signals` 포함 — 필드가 없거나 null 인 응답은 그대로 받는다, #1093) 도 받은 값을 싣지 않는 비재시도 `RT_002` 이고, 결과를 쓰지 않는 `cancel` · `reload` · `drain` 은 2xx 본문을 해석하지 않는다 (#762). Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
 
 ## Execution Loop (agentd internals)
 

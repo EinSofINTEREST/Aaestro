@@ -36,7 +36,13 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 import structlog
 from pydantic import ValidationError
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    printable_label,
+    raise_detached,
+)
 from aaestro.core.manifest import AgentManifest
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
@@ -1075,12 +1081,14 @@ def _check_root_links(root: Path, module_type: str) -> None:
         ) from None
     except OSError:
         # OSError 문자열은 경로를 싣는다 — 모듈 안의 파일 이름은 신뢰하지 않는 입력이다
-        raise AaestroError(
-            category=ErrorCategory.MODULE,
-            code=ErrorCode.MOD_003,
-            message=f"module directory cannot be read: {module_type}",
-            details={"module_type": module_type},
-        ) from None
+        raise_detached(
+            AaestroError(
+                category=ErrorCategory.MODULE,
+                code=ErrorCode.MOD_003,
+                message=f"module directory cannot be read: {module_type}",
+                details={"module_type": module_type},
+            )
+        )
 
 
 class _ContextHandoff:

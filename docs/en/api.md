@@ -315,6 +315,7 @@ expected name (`located`), not the declared one.
       "version": "0.4.0",
       "group": "research",
       "description": "질의를 실행 가능한 리서치 계획으로 나누는 에이전트",
+      "display_name": null,
       "model": {"provider": "anthropic", "name": "claude-sonnet-5"}
     }
   ],
@@ -322,7 +323,8 @@ expected name (`located`), not the declared one.
 }
 ```
 
-Graph summaries carry `mode`, `goal`, and `nodes` instead of `model`; group summaries carry
+Agent and graph summaries carry `display_name` (the optional `metadata.display_name`, `null` when
+not declared; a single `GET` returns `metadata` as declared). Graph summaries carry `mode`, `goal`, and `nodes` instead of `model`; group summaries carry
 `quotas`. A `problem` names the `path`, a `code`, and the message. Declarations (agents,
 graphs, groups) report `VAL_002` for both kinds of failure — a schema violation and a name
 that does not match its location. Module listings report what the registry raised instead
@@ -992,8 +994,11 @@ substituted value, optional `offset`); any other scope is `ART_001`. The setting
 directory that state compaction uses (the namespaces differ: `orchestrator--state` vs
 `orchestrator--delivered`). Without it, a graph that declares `overflow: reference` is refused
 (`GRAPH_001`) at deploy validation and when a run starts, and local `aaestro run` cannot run such a
-node (it has no deployment to keep the original for). Delivered originals are not pruned
-automatically yet (#924). A container started before the setting existed has no such mount — redeploy.
+node (it has no deployment to keep the original for). Delivered originals are pruned by `aaestro state-artifacts-prune` after
+`orchestrator.state_artifact_retention_days` (default 30), like state compaction originals: originals of unfinished
+runs are kept, files without a run record (e.g. `direct-` runs) are deleted once old enough, the per-(deployment,
+agent) directories stay (they are the read-only mount source), and an `artifact_read` of a pruned original fails
+with `NF_001`. Do not run it while the orchestrator resumes runs. A container started before the setting existed has no such mount — redeploy.
 
 ## Runs
 
@@ -1715,7 +1720,9 @@ error payload; it is not a status code. The stream always ends with exactly one 
 event outside the contract (an unparseable frame, an unknown event type) or an agent stream that
 stops without a terminal event ends it with one `error` event (`RT_002`). For an event outside the
 contract, `details.cause` names only the exception kind — never the agent's text; for a stream that
-stopped without a terminal event, `details` is empty. An `invoke` answer outside the `TaskResult`
+stopped without a terminal event, `details` is empty. `TaskResult` (and the `done` / `error` stream events) may carry an optional `signals` summary
+(`tool_failures`: error code → count, `model_switches`: provider and name only; #1093) — absent or null is accepted, one
+over its shape or caps is `RT_002` without the received value. An `invoke` answer outside the `TaskResult`
 contract is the same `RT_002` with `details.cause`, as an HTTP error. A failure while closing the
 connection to the agent does not change a result already received — it is logged as a `WARN`
 (`direct task upstream close failed`). A client that disconnects ends the relay and closes the

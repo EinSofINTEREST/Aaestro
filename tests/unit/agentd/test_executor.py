@@ -933,7 +933,7 @@ async def test_stream_joining_a_running_execute_runs_once_and_yields_only_the_en
     assert tools.calls == ["post"]
     assert model.turns == 2
     assert bare(*events) == bare(
-        DoneEvent(task_id="t-dup", output=result.output, usage=result.usage)
+        DoneEvent(task_id="t-dup", output=result.output, usage=result.usage, signals=result.signals)
     )
 
 
@@ -956,7 +956,7 @@ async def test_execute_joining_a_running_stream_runs_once():
     assert model.turns == 2
     assert isinstance(events[0], ToolCallEvent)
     assert bare(events[-1]) == bare(
-        DoneEvent(task_id="t-dup", output=result.output, usage=result.usage)
+        DoneEvent(task_id="t-dup", output=result.output, usage=result.usage, signals=result.signals)
     )
     assert result.status == TaskStatus.COMPLETED
 
@@ -1164,7 +1164,9 @@ async def test_stream_of_a_completed_key_yields_the_cached_end_without_running()
     events = await collect(executor.stream(task))
 
     assert model.turns == 1
-    assert bare(*events) == bare(DoneEvent(task_id="t1", output=result.output, usage=result.usage))
+    assert bare(*events) == bare(
+        DoneEvent(task_id="t1", output=result.output, usage=result.usage, signals=result.signals)
+    )
 
 
 async def test_stream_after_a_stream_of_the_same_key_does_not_run_again():
@@ -1191,7 +1193,9 @@ async def test_stream_of_a_permanently_failed_key_yields_the_cached_error():
 
     assert result.error.code == "LLM_005"
     assert model.turns == 1
-    assert bare(*events) == bare(ErrorEvent(task_id="t1", error=result.error, usage=result.usage))
+    assert bare(*events) == bare(
+        ErrorEvent(task_id="t1", error=result.error, usage=result.usage, signals=result.signals)
+    )
 
 
 async def test_stream_owner_ending_in_a_retryable_failure_is_not_remembered():

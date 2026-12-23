@@ -754,7 +754,10 @@ spec:
   declares `summarize` is rejected at deploy validation and again when a run starts
   (`GRAPH_001`; the message names the setting). **Cleanup**: nothing prunes these automatically —
   run `aaestro state-artifacts-prune` (e.g. from cron) to delete originals older than
-  `orchestrator.state_artifact_retention_days` (default 30). Originals of unfinished (running, draining or
+  `orchestrator.state_artifact_retention_days` (default 30); the same command also prunes delivered originals
+  (`orchestrator--delivered`, see the delivery budget section) — the output's top-level counts are the state
+  originals and `delivered` holds the same four counts, and a failed deletion on either side fails the command.
+  Originals of unfinished (running, draining or
   waiting for an approval decision) runs are kept, and if the run store (`orchestrator.run_store`) cannot be read nothing
   is deleted and the command fails. Do not run it while the orchestrator is resuming or compacting
   those runs (avoid the cron time).
@@ -912,7 +915,7 @@ nodes:
   15 seconds, so a gate can close about that long after its deadline, and later when a sweep fails. Closing is the same conditional update as a
   decision: a person deciding at the same moment, or several control planes sharing the run store, still leave one
   decision. A gate without `approval_timeout_s` never expires.
-- `aaestro state-artifacts-prune` keeps the originals of every unfinished run, `waiting_human` included.
+- `aaestro state-artifacts-prune` keeps the originals (state and delivered) of every unfinished run, `waiting_human` included.
 
 ### Feedback collection
 
@@ -929,9 +932,15 @@ spec:
   rejected, and `retention_days` takes only a positive integer (not a boolean or a string). A service graph cannot
   declare `feedback` (`VAL_002`).
 - **What is recorded.** With the declaration the orchestrator keeps a reserved state channel `_feedback`:
-  `{node_id: {"attempts": int, "error_codes": [str, ...]}}`. Each pass of a node that succeeds adds its attempt
+  `{node_id: {"attempts": int, "error_codes": [str, ...], "tool_failures": {code: n}, "model_switches": [{"provider", "name"}, ...]}}`.
+  Each pass of a node that succeeds adds its attempt
   count (the first try plus node retries) and the codes of the attempts that failed before it, in order. Only error
-  codes are kept — never messages or details. A pass that fails for good (retries exhausted, a permanent error) is
+  codes are kept — never messages or details. `tool_failures` and `model_switches` come from the optional
+  `signals` summary of the agent's `TaskResult` (#1093): the count of tool calls that failed and returned to the
+  model, per error code, and the (provider, name) of each fallback model the call moved to, in order — never tool
+  names, arguments or result text. Counts add up and lists concatenate across passes of the same node; a result
+  without `signals` (an older agentd, a custom or echo executor) contributes empty values. The default executor
+  fills `signals`; a custom image must be rebuilt on the new base to report them. A pass that fails for good (retries exhausted, a permanent error) is
   not recorded: LangGraph writes no update for a failed node.
 - **Where it lives.** `_feedback` is part of the checkpoint, so resuming a run on the same thread keeps the counts
   of the nodes that already finished. It is not part of a finished run's result state (like `_approval_pending`), is
@@ -942,6 +951,23 @@ spec:
   in the checkpoint; the pass count of the node on the cyclic edge equals that edge's `max_iterations`.
 - Storing feedback outside the checkpoint, an API for it and pruning by `retention_days` are not part of this
   declaration yet.
+
+## Display names
+
+Agent and graph declarations may carry an optional `metadata.display_name`, a label for people
+(`name` stays the id). It is not unique — several declarations may share one — and changing only
+the display name is a **patch** bump.
+
+- 1 to 64 characters, no leading or trailing space; letters and digits of any language, the space
+  (U+0020), `-`, `_` and `.` only. Combining marks are accepted only after a letter, digit, or
+  another combining mark; invisible letters (variation selectors, the Hangul filler, …) are rejected.
+- The value must already be NFC-normalized; it is rejected, not rewritten.
+- The value later lands in a line the model reads, so the allow list keeps framework markers
+  (angle brackets, square brackets) and line breaks out.
+- A violation is reported like any other declaration error (`VAL_002`, same path); the rejected
+  value is not echoed.
+- `GET /v1/agents` and `GET /v1/graphs` list it as `display_name` (`null` when absent), and
+  `aaestro status` adds `agent_display_names` / `graph_display_names` when any declaration has one.
 
 ## Agents — model resilience
 
@@ -1331,6 +1357,7 @@ each other. Resource lookup resolves **local > group > global**.
   graph state schema changes → major; embedding model changes → minor+ with full reindex;
   skillpack: removing or renaming a skill → **major**, adding a skill or changing a
   `description` → minor, body/reference/script edits → patch
+- Changing only `metadata.display_name` of an agent or graph → patch
 - Graph state compaction: adding or removing `summarize` on a field → **major** (the list gains
   or loses summary objects); adding, removing or switching `keep_last` / `keep_first` /
   `dedupe` → minor; tuning `n` / `over_tokens` / `keep_last` or changing the `compactor` /

@@ -10,12 +10,14 @@ from __future__ import annotations
 import math
 import posixpath
 import re
+import unicodedata
 from enum import StrEnum
 from pathlib import PurePosixPath
 from typing import Annotated, Any, Literal
 from urllib.parse import SplitResult, urlsplit
 
 from pydantic import (
+    AfterValidator,
     BaseModel,
     ConfigDict,
     Field,
@@ -135,6 +137,56 @@ ModuleRefStr = Annotated[str, Field(pattern=_MODULE_REF_PATTERN.pattern)]
 AgentName = Annotated[str, Field(pattern=_NAME_PATTERN.pattern)]
 SemVer = Annotated[str, Field(pattern=_SEMVER_PATTERN.pattern)]
 
+DISPLAY_NAME_MAX_CHARS = 64
+_DISPLAY_NAME_PUNCTUATION = frozenset(" -_.")
+# 유니코드 Default_Ignorable_Code_Point 중 L* · M* 범주인 것 — 폭 없이 보이지 않아
+# 범주 검사를 지나간다 (결합 자소 결합자 · 한글 채움 · 크메르 모음 · 몽골 · 변형 선택자).
+# C* 인 나머지는 범주 검사가 막는다
+_INVISIBLE_LETTERS = (
+    (0x034F, 0x034F),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFFA0, 0xFFA0),
+    (0xE0100, 0xE01EF),
+)
+
+
+def check_display_name(value: str) -> str:
+    """Accept a display name made of letters, digits, space, ``-`` ``_`` ``.`` only.
+
+    표시 이름은 뒤에 모델이 읽는 안내 줄에 들어간다 — 프레임워크 표기 (꺾쇠 · 대괄호) 나 줄을
+    만들 수 없게 허용 목록으로 거른다. 결합 표시 (Mn · Mc) 는 글자 · 숫자 뒤에서만 받는다 —
+    NFC 로 합쳐지지 않는 조합 (일본어 반탁점 등) 을 살리되 결합 표시만으로 된 값과 둘러싸는
+    표시 (Me) 는 막는다. NFC 가 아닌 값은 거절한다 — 같아 보이는 두 이름이 다른 바이트가 되지 않게.
+    메시지에 값을 싣지 않는다.
+    """
+    if value != value.strip(" "):
+        raise ValueError("display_name must not start or end with a space")
+    if unicodedata.normalize("NFC", value) != value:
+        raise ValueError("display_name must be NFC normalized")
+    previous = ""
+    for char in value:
+        category = unicodedata.category(char)
+        if any(low <= ord(char) <= high for low, high in _INVISIBLE_LETTERS):
+            raise ValueError("display_name allows only letters, digits, space, '-', '_' and '.'")
+        if category in {"Mn", "Mc"} and previous[:1] in {"L", "N", "M"}:
+            pass
+        elif category[0] not in {"L", "N"} and char not in _DISPLAY_NAME_PUNCTUATION:
+            raise ValueError("display_name allows only letters, digits, space, '-', '_' and '.'")
+        previous = category
+    return value
+
+
+DisplayName = Annotated[
+    str,
+    Field(min_length=1, max_length=DISPLAY_NAME_MAX_CHARS),
+    AfterValidator(check_display_name),
+]
+"""선언의 표시 이름 — 고유하지 않다 (#1132)."""
+
 
 def _require_pinned_image(value: str, subject: str) -> str:
     """Reject images that are not pinned to an explicit tag or digest.
@@ -215,6 +267,16 @@ class Metadata(BaseModel):
         if not _NAME_PATTERN.fullmatch(value):
             raise ValueError("group must be lowercase alphanumeric with hyphens")
         return value
+
+
+class AgentMetadata(Metadata):
+    """Agent manifest metadata with an optional display name.
+
+    표시 이름은 에이전트 · 그래프 선언에만 있다 — 그룹 · 채널은 ``Metadata`` 를 써서
+    모르는 키로 거절한다.
+    """
+
+    display_name: DisplayName | None = None
 
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
@@ -1073,7 +1135,7 @@ class AgentManifest(BaseModel):
 
     api_version: Literal["aaestro/v1"] = Field(alias="apiVersion")
     kind: Literal["Agent"]
-    metadata: Metadata
+    metadata: AgentMetadata
     spec: AgentSpec
 
     @model_validator(mode="after")

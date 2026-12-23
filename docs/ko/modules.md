@@ -680,7 +680,7 @@ spec:
   따라가는 참조다. 설정이 없으면 `summarize` 를 선언한 그래프는 배포 검증과
   run 시작에서 거절된다 (`GRAPH_001`, 메시지가 설정 키를 말한다). **정리**: 자동 정리는 없다 — 운영자가
   `aaestro state-artifacts-prune` 을 (cron 등으로) 돌려 `orchestrator.state_artifact_retention_days`
-  (기본 30) 가 지난 원문을 지운다. 끝나지 않은 (running · draining · 승인 결정 대기) run 의 원문은 남기고, run 저장소
+  (기본 30) 가 지난 원문을 지우고, 같은 명령이 전달 원문 (`orchestrator--delivered`, 전달 예산 절) 도 지운다 — 출력의 최상위 개수는 state 압축 원문 몫이고 `delivered` 아래 같은 네 개수가 전달 원문 몫이며, 어느 쪽이든 삭제에 실패하면 명령이 실패한다. 끝나지 않은 (running · draining · 승인 결정 대기) run 의 원문은 남기고, run 저장소
   (`orchestrator.run_store`) 를 읽지 못하면 아무것도 지우지 않고 실패한다. orchestrator 가 그 run 을 재개 · 압축하는 중에는 실행하지 않는다 (cron 시각을 피한다).
 - **요약 호출**: 오케스트레이터가 `compactor` 에이전트를 runtime 으로 한 번 부르고, 템플릿은
   이름으로 고른다 (태스크의 `node_id` 로 보낸다). 에이전트는 같은 그래프의 노드 에이전트여야
@@ -823,7 +823,7 @@ nodes:
   멈춘다 (`stopped`) — mission · service 모두. 15초마다 훑으므로 마감보다 그만큼, 훑기가 실패하면 그 이상 늦게 닫힐 수 있다. 닫기는 결정과 같은
   조건부 갱신이라 사람이 같은 때 결정하거나 control plane 여럿이 run 저장소를 함께 써도 결정은 하나다.
   `approval_timeout_s` 가 없는 게이트는 만료되지 않는다.
-- `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
+- `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문 (state 압축 · 전달) 을 남긴다.
 
 ### 피드백 수집
 
@@ -839,8 +839,13 @@ spec:
 - **스키마.** `signals` 는 위 다섯 이름 중 서로 다른 것의 비어 있지 않은 목록이다. 모르는 키 · 신호는 거절하고,
   `retention_days` 는 양의 정수만 받는다 (불리언 · 문자열 거절). service 그래프는 `feedback` 을 선언할 수 없다 (`VAL_002`).
 - **남는 것.** 선언하면 오케스트레이터가 예약 state 채널 `_feedback` 을 둔다:
-  `{node_id: {"attempts": int, "error_codes": [str, ...]}}`. 노드가 성공한 통과마다 그 통과의 시도 수 (첫 시도 +
+  `{node_id: {"attempts": int, "error_codes": [str, ...], "tool_failures": {code: n}, "model_switches": [{"provider", "name"}, ...]}}`.
+  노드가 성공한 통과마다 그 통과의 시도 수 (첫 시도 +
   노드 재시도) 와 그 앞에 실패한 시도의 코드를 순서대로 더한다. 에러 코드만 남기고 message · details 는 싣지 않는다.
+  `tool_failures` 와 `model_switches` 는 에이전트 `TaskResult` 의 선택 필드 `signals` 요약 (#1093) 에서 온다: 모델에
+  돌아간 도구 실패의 에러 코드별 횟수와, 호출이 넘어간 fallback 모델의 (provider, name) 을 순서대로 — 도구 이름 · 인자 ·
+  결과 본문은 싣지 않는다. 같은 노드의 통과마다 수는 더하고 목록은 잇는다. `signals` 가 없는 결과 (옛 agentd · 커스텀 ·
+  echo) 는 빈 값이다. 기본 실행기가 `signals` 를 채우며, 커스텀 이미지는 새 base 로 다시 구워야 싣는다.
   끝내 실패한 통과 (재시도 소진 · 영구 오류) 는 남지 않는다 — LangGraph 는 실패한 노드의 갱신을 쓰지 않는다.
 - **어디에 있나.** `_feedback` 은 checkpoint 에 있으므로 같은 thread 로 재개한 run 은 이미 끝난 노드의 수를 잇는다.
   끝난 run 의 결과 state 에는 실리지 않고 (`_approval_pending` 과 같다), 노드 입력으로 에이전트에 가지 않으며,
@@ -850,6 +855,19 @@ spec:
 - **반복 상한.** `GRAPH_004` 로 끝난 run 은 노드별 통과 수를 이미 checkpoint 의 `_iterations` 에 남긴다 — 순환 edge
   노드의 통과 수가 그 edge 의 `max_iterations` 와 같다.
 - checkpoint 밖의 피드백 저장 · 조회 API · `retention_days` 에 따른 정리는 아직 이 선언에 없다.
+
+## 표시 이름
+
+에이전트 · 그래프 선언은 사람이 읽는 라벨인 `metadata.display_name` 을 선택으로 둘 수 있다 (식별은 여전히
+`name`). 고유하지 않아 여러 선언이 같은 값을 가질 수 있고, 표시 이름만 바꾸는 것은 **patch** bump 다.
+
+- 1~64자, 앞뒤 공백 없음. 모든 언어의 글자 · 숫자, 공백 (U+0020), `-` `_` `.` 만 쓴다. 결합 표시는
+  글자 · 숫자 · 다른 결합 표시 뒤에서만 받고, 보이지 않는 글자 (변형 선택자 · 한글 채움 문자 등) 는 거절한다.
+- NFC 로 정규화된 값이어야 한다 — 바꿔 주지 않고 거절한다.
+- 값이 뒤에 모델이 읽는 줄에 들어가므로, 허용 목록으로 프레임워크 표기 (꺾쇠 · 대괄호) 와 줄바꿈을 막는다.
+- 위반은 다른 선언 오류와 같이 보고한다 (`VAL_002`, 같은 경로). 받은 값은 싣지 않는다.
+- `GET /v1/agents` · `GET /v1/graphs` 목록은 `display_name` 으로 싣고 (없으면 `null`), 표시 이름이 하나라도
+  있으면 `aaestro status` 가 `agent_display_names` / `graph_display_names` 를 더한다.
 
 ## 에이전트 — 모델 회복력
 
@@ -1202,6 +1220,7 @@ state 는 태스크 입력과 호출의 이름 · 인자뿐이고 provider 의 s
   임베딩 모델 변경 → minor 이상 + 전체 재인덱싱;
   스킬팩: skill 삭제 · 이름 변경 → **major**, skill 추가 · `description` 변경 → minor,
   본문 · 참조 · 스크립트 수정 → patch
+- 에이전트 · 그래프의 `metadata.display_name` 만 변경 → patch
 - 그래프 state 압축: 필드에 `summarize` 를 추가 · 제거 → **major** (리스트에 요약 객체가 생기거나
   사라진다); `keep_last` / `keep_first` / `dedupe` 의 추가 · 제거 · 전환 → minor; `n` /
   `over_tokens` / `keep_last` 조정이나 `compactor` / `template` 변경 → patch

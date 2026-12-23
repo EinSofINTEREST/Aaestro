@@ -19,6 +19,7 @@ from aaestro.modules.skillpack import (
     reject_skill_name_conflicts,
 )
 from aaestro.modules.skilltree import SkillViolation
+from tests.fixtures.error_chain import chain_text
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 REF = "skillpacks/pack@1.0.0"
@@ -48,21 +49,6 @@ def make_pack(base: Path, skills: dict[str, str] | None = None) -> Path:
 
 def load(base: Path):
     return SkillpackLoader(ModuleRegistry.under(base)).load(REF)
-
-
-def chain_text(error: BaseException) -> str:
-    """``__cause__`` · ``__context__`` 사슬 전체의 문자열과 args — 이름이 남았는지 본다."""
-    parts: list[str] = []
-    seen: set[int] = set()
-    pending: list[BaseException | None] = [error]
-    while pending:
-        current = pending.pop()
-        if current is None or id(current) in seen:
-            continue
-        seen.add(id(current))
-        parts += [str(current), repr(current.args)]
-        pending += [current.__cause__, current.__context__]
-    return "\n".join(parts)
 
 
 def rejected(base: Path, *hidden: str) -> AaestroError:
