@@ -8,7 +8,7 @@ from collections.abc import Callable
 import httpx
 import pytest
 
-from aaestro.access.client import AccessClient
+from aaestro.access.client import AccessClient, AskOutcome
 from aaestro.access.model import AskStatus, ResourceKind
 from aaestro.core.errors import AaestroError, ErrorCode
 
@@ -74,7 +74,25 @@ async def test_the_wait_follows_the_long_poll_until_decided():
     def handler(_request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, json={"status": next(answers), "deadline": 2_000.0})
 
-    assert await client_with(handler).await_decision("abc") is AskStatus.APPROVED
+    assert await client_with(handler).await_decision("abc") == AskOutcome(AskStatus.APPROVED)
+
+
+@pytest.mark.parametrize("status", [AskStatus.DENIED, AskStatus.EXPIRED])
+async def test_a_settled_wait_carries_the_operators_reason(status):
+    def handler(_request: httpx.Request) -> httpx.Response:
+        body = {"status": status.value, "deadline": 2_000.0, "reason": "not now"}
+        return httpx.Response(200, json=body)
+
+    outcome = await client_with(handler).await_decision("abc")
+
+    assert outcome == AskOutcome(status, "not now", decided=True)
+
+
+async def test_a_reason_that_is_not_text_is_dropped():
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"status": "denied", "deadline": 2_000.0, "reason": 3})
+
+    assert await client_with(handler).await_decision("abc") == AskOutcome(AskStatus.DENIED)
 
 
 @pytest.mark.parametrize(
@@ -91,4 +109,7 @@ async def test_the_wait_follows_the_long_poll_until_decided():
     ],
 )
 async def test_the_wait_denies_when_the_answer_cannot_be_trusted(handler):
-    assert await client_with(handler).await_decision("abc") is AskStatus.DENIED
+    outcome = await client_with(handler).await_decision("abc")
+
+    # 운영자 반려와 가를 수 있어야 한다 — 결정되지 않은 거부이고 사유가 없다
+    assert outcome == AskOutcome(AskStatus.DENIED, None, decided=False)

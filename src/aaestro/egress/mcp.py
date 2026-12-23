@@ -40,7 +40,14 @@ from aaestro.access.client import DEPLOYMENT_UNREPORTED, DecisionSource
 from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind, target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import McpTransport, sidecar_host, sidecar_url
-from aaestro.egress.connect import UNKNOWN_IDENTITY, EgressMode, is_public, resolve
+from aaestro.egress.connect import (
+    UNKNOWN_IDENTITY,
+    EgressMode,
+    Refusal,
+    hold,
+    is_public,
+    resolve,
+)
 from aaestro.egress.redact import error_body, redact
 
 if TYPE_CHECKING:
@@ -55,6 +62,8 @@ MCP_PREFIX = "/mcp"
 SESSION_HEADER = "mcp-session-id"
 SESSION_MAC_CHARS = 32
 TOOLS_CALL = "tools/call"
+CLIENT_GONE: Refusal = (499, "client closed the request while the call was held", None)
+"""보류 중 에이전트가 끊었다 — 받을 쪽이 없는 응답이다."""
 DENIED_RPC_CODE = -32001
 """JSON-RPC 서버 정의 에러 대역 — 도구 판정 거부. 메시지에 aaestro 코드를 싣는다."""
 
@@ -302,15 +311,24 @@ class McpTermination:
         if not upstream.sidecar:
             verdict = await self.access.decide(credential, ResourceKind.EGRESS, upstream.target)
             refused = self._refusal(verdict, ResourceKind.EGRESS, upstream.target)
+            if self._held(verdict):
+                refused = await self._hold_all(
+                    request, [(verdict, ResourceKind.EGRESS, upstream.target, upstream.target)]
+                )
+                if refused is not None:
+                    # 요청 하나면 JSON-RPC 오류로 — SDK 가 비2xx 의 다른 본문은 일반 문구로 바꾼다
+                    return _refused(_parsed_or_none(body), refused)
             if refused is not None:
                 return _http_error(*refused)
-        denied = await self._decide_tools(credential, calls)
+        denied = await self._decide_tools(request, credential, calls)
         if denied is not None:
             return denied
         return await self._forward(request, (agent, server, deployment), upstream, body)
 
-    def _tool_calls(self, agent: str, server: str, body: bytes) -> Response | list[tuple[Any, str]]:
-        """본문의 ``tools/call`` 을 (메시지 묶음의 JSON-RPC id 용 원본, ``server/tool``) 로 모은다.
+    def _tool_calls(
+        self, agent: str, server: str, body: bytes
+    ) -> Response | list[tuple[Any, str, str]]:
+        """본문의 ``tools/call`` 을 (JSON-RPC id 용 원본, ``server/tool``, 인자 요약) 으로 모은다.
 
         하나라도 형식이 틀리면 응답을 돌려준다 — 레지스트리가 400 으로 거절할 대상은 묻지 않는다.
         """
@@ -321,12 +339,13 @@ class McpTermination:
         except ValueError:
             return _http_error(400, "mcp request is not JSON")
         messages = parsed if isinstance(parsed, list) else [parsed]
-        calls: list[tuple[Any, str]] = []
+        calls: list[tuple[Any, str, str]] = []
         for message in messages:
             if not isinstance(message, dict) or message.get("method") != TOOLS_CALL:
                 continue
             params = message.get("params")
-            tool = params.get("name") if isinstance(params, dict) else None
+            params = params if isinstance(params, dict) else {}
+            tool = params.get("name")
             if not isinstance(tool, str) or not tool:
                 return _http_error(400, "tools/call without a tool name")
             target = f"{server}/{tool}"
@@ -340,21 +359,55 @@ class McpTermination:
                     error_code="VAL_002",
                 )
                 return _http_error(400, "tools/call tool name is not acceptable", code="VAL_002")
-            calls.append((parsed, target))
+            summary = json.dumps(params.get("arguments"), ensure_ascii=False)
+            calls.append((parsed, target, summary))
         return calls
 
-    async def _decide_tools(self, credential: str, calls: list[tuple[Any, str]]) -> Response | None:
-        """``tools/call`` 마다 판정한다 — 하나라도 막히면 아무것도 보내지 않는다."""
-        for parsed, target in calls:
+    async def _decide_tools(
+        self, request: Request, credential: str, calls: list[tuple[Any, str, str]]
+    ) -> Response | None:
+        """``tools/call`` 마다 판정한다 — 하나라도 막히면 아무것도 보내지 않는다.
+
+        ``ask`` 는 거부가 하나도 없을 때만 붙잡는다 — 보내지 않을 묶음을 운영자에게 묻지 않는다.
+        """
+        held: list[tuple[Verdict, ResourceKind, str, str]] = []
+        for _parsed, target, summary in calls:
             verdict = await self.access.decide(credential, ResourceKind.MCP_TOOL, target)
             refused = self._refusal(verdict, ResourceKind.MCP_TOOL, target)
-            if refused is None:
-                continue
-            if isinstance(parsed, dict) and "id" in parsed:
-                # 요청 하나에는 JSON-RPC 에러로 답한다 — MCP 클라이언트가 그 호출의 실패로 받는다
-                return _rpc_error(parsed["id"], refused)
-            return _http_error(*refused)
-        return None
+            if self._held(verdict):
+                held.append((verdict, ResourceKind.MCP_TOOL, target, summary))
+            elif refused is not None:
+                return _refused(calls[0][0], refused)
+        refused = await self._hold_all(request, held)
+        return None if refused is None else _refused(calls[0][0], refused)
+
+    async def _hold_all(
+        self, request: Request, held: list[tuple[Verdict, ResourceKind, str, str]]
+    ) -> Refusal | None:
+        """Hold every ``ask`` together — 모두 승인돼야 보낸다 (#1073).
+
+        하나가 거부되거나 에이전트가 끊으면 나머지 대기를 취소한다. 남은 보류 기록은 레지스트리의
+        마감으로 닫힌다 (강제 지점이 닫는 API 가 없다).
+        """
+        if not held:
+            return None
+        waiting = {asyncio.ensure_future(hold(self.access, *entry)) for entry in held}
+        gone = asyncio.ensure_future(_disconnected(request))
+        try:
+            while waiting:
+                done, _ = await asyncio.wait({*waiting, gone}, return_when=asyncio.FIRST_COMPLETED)
+                if gone in done:
+                    return CLIENT_GONE
+                for task in done:
+                    waiting.discard(task)
+                    refused = task.result()
+                    if refused is not None:
+                        return refused
+            return None
+        finally:
+            for task in (*waiting, gone):
+                task.cancel()
+            await asyncio.gather(*waiting, gone, return_exceptions=True)
 
     async def _forward(
         self,
@@ -485,9 +538,11 @@ class McpTermination:
             extensions=extensions,
         )
 
-    def _refusal(
-        self, verdict: Verdict, kind: ResourceKind, target: str
-    ) -> tuple[int, str, str | None] | None:
+    def _held(self, verdict: Verdict) -> bool:
+        # 기록 모드는 ask 도 거부와 같이 기록만 하고 보낸다 (#1071) — 붙잡는 것은 강제 모드뿐이다
+        return verdict.asked and self.mode is EgressMode.ENFORCE
+
+    def _refusal(self, verdict: Verdict, kind: ResourceKind, target: str) -> Refusal | None:
         fields = {
             "agent": verdict.agent or "",
             "resource": kind.value,
@@ -498,6 +553,9 @@ class McpTermination:
         }
         if verdict.allowed:
             log.info("mcp call allowed", **fields)
+            return None
+        if self._held(verdict):
+            log.info("mcp call held", **fields)
             return None
         if verdict.source is DecisionSource.UNREACHABLE:
             log.warning("mcp call undecidable", error_code="ACC_002", **fields)
@@ -520,11 +578,31 @@ def _bearer(request: Request) -> str:
     return token if len(token) <= MAX_CREDENTIAL_CHARS else ""
 
 
+async def _disconnected(request: Request) -> None:
+    """에이전트가 끊을 때 돌아온다 — 본문은 이미 읽었으므로 다음 메시지는 끊김뿐이다."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
+def _parsed_or_none(body: bytes) -> Any:
+    try:
+        return json.loads(body) if body else None
+    except ValueError:
+        return None
+
+
+def _refused(parsed: Any, refused: Refusal) -> JSONResponse:
+    if isinstance(parsed, dict) and "id" in parsed:
+        # 요청 하나에는 JSON-RPC 에러로 답한다 — MCP 클라이언트가 그 호출의 실패로 받는다
+        return _rpc_error(parsed["id"], refused)
+    return _http_error(*refused)
+
+
 def _http_error(status: int, message: str, code: str | None = None) -> JSONResponse:
     return JSONResponse(status_code=status, content={"error": {"code": code, "message": message}})
 
 
-def _rpc_error(request_id: Any, refused: tuple[int, str, str | None]) -> JSONResponse:
+def _rpc_error(request_id: Any, refused: Refusal) -> JSONResponse:
     _status, message, code = refused
     return JSONResponse(
         status_code=200,

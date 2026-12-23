@@ -88,6 +88,21 @@ class Verdict:
 
 
 @dataclass(frozen=True)
+class AskOutcome:
+    """How a held call ended (#1073)."""
+
+    status: AskStatus
+    reason: str | None = None
+    """운영자가 결정에 적은 사유 — 없으면 None."""
+    decided: bool = True
+    """레지스트리가 결말을 알렸다. 거짓이면 닿지 않음 · 형태 오류 · 마감 뒤 미결로 거부한 것이다
+    (fail closed) — 강제 지점이 운영자 반려와 다른 문구로 알린다."""
+
+
+_UNDECIDED: Final = AskOutcome(AskStatus.DENIED, decided=False)
+
+
+@dataclass(frozen=True)
 class _Cached:
     value: Any
     version: int
@@ -487,11 +502,11 @@ class AccessClient:
                 retryable=True,
             ) from err
 
-    async def await_decision(self, pending_id: str) -> AskStatus:
+    async def await_decision(self, pending_id: str) -> AskOutcome:
         """Wait for the operator's decision — 닿지 않거나 답이 틀리면 **거부** 다 (fail closed).
 
         결정 · 만료가 올 때까지 긴 폴링을 잇는다. 레지스트리가 마감이 지난 뒤에도 ``pending`` 이라
-        답하면 (시계 차이) 기다리지 않고 거부한다.
+        답하면 (시계 차이) 기다리지 않고 거부한다. 그런 거부는 ``decided`` 가 거짓이다.
         """
         while True:
             try:
@@ -509,11 +524,12 @@ class AccessClient:
                 _MalformedAnswerError,
                 ValueError,
             ):
-                return AskStatus.DENIED
+                return _UNDECIDED
             if status is not AskStatus.PENDING:
-                return status
+                reason = body.get("reason")
+                return AskOutcome(status, reason if isinstance(reason, str) else None)
             if self.clock() >= deadline:
-                return AskStatus.DENIED
+                return _UNDECIDED
 
     # --- 변경 알림 ------------------------------------------------------------
 
@@ -728,6 +744,7 @@ __all__ = [
     "ACCESS_URL_ENV",
     "ENFORCER_TOKEN_ENV",
     "AccessClient",
+    "AskOutcome",
     "DecisionSource",
     "Verdict",
 ]

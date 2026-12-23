@@ -17,6 +17,7 @@ import contextlib
 import ipaddress
 import json
 import socket
+import time
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass
 from enum import StrEnum
@@ -26,10 +27,11 @@ import structlog
 
 from aaestro.access.baselines import egress_target
 from aaestro.access.client import DecisionSource
-from aaestro.access.model import MAX_CREDENTIAL_CHARS, ResourceKind, target_is_valid
+from aaestro.access.model import MAX_CREDENTIAL_CHARS, AskStatus, ResourceKind, target_is_valid
+from aaestro.core.errors import AaestroError
 
 if TYPE_CHECKING:
-    from aaestro.access.client import Verdict
+    from aaestro.access.client import AskOutcome, Verdict
     from aaestro.access.model import Mode
 
 log = structlog.get_logger(__name__)
@@ -39,6 +41,8 @@ HEADER_TIMEOUT_S = 10.0
 CONNECT_TIMEOUT_S = 10.0
 PIPE_CHUNK_BYTES = 64 * 1024
 UNKNOWN_IDENTITY = "unknown-identity"
+ASK_SUMMARY_MAX_CHARS = 1000
+"""보류 요약의 상한 — 레지스트리도 같은 길이로 자른다 (``MAX_ASK_SUMMARY_CHARS``)."""
 RESERVED_TLD = "invalid"
 """RFC 2606 예약 TLD — 정당한 목적지가 될 수 없다.
 
@@ -63,6 +67,53 @@ class Decider(Protocol):
     async def decide(
         self, credential: str, kind: ResourceKind, target: str, mode: Mode | None = None
     ) -> Verdict: ...
+
+    async def create_pending(
+        self, agent: str, kind: ResourceKind, target: str, summary: str
+    ) -> tuple[str, float]: ...
+
+    async def await_decision(self, pending_id: str) -> AskOutcome: ...
+
+
+Refusal = tuple[int, str, str | None]
+"""거절 응답 — (상태 코드, 메시지, aaestro 코드)."""
+
+
+async def hold(
+    access: Decider, verdict: Verdict, kind: ResourceKind, target: str, summary: str
+) -> Refusal | None:
+    """Hold an ``ask`` call until the operator decides (#1073) — None means approved.
+
+    보류 기록을 만들지 못하면 판정 불가와 같은 ``ACC_002``, 보류 뒤 결말이 승인이 아니면 (반려 ·
+    만료 · 결정을 알 수 없음) ``ACC_001`` 이다. 운영자 사유는 거절 메시지에 실어 에이전트에
+    닿게 한다. 요약 · 사유는 로그에 싣지 않는다.
+    """
+    fields = {"agent": verdict.agent or "", "resource": kind.value, "target": target,
+              "decision": verdict.decision, "decision_source": verdict.source.value}  # fmt: skip
+    started = time.monotonic()
+    try:
+        pending_id, _deadline = await access.create_pending(
+            verdict.agent or "", kind, target, summary[:ASK_SUMMARY_MAX_CHARS]
+        )
+    except AaestroError as err:
+        log.warning("access ask not held", error_code=err.code, **fields)
+        return 503, "access registry could not hold the call", err.code
+    log.info("access ask held", pending_id=pending_id, **fields)
+    outcome = await access.await_decision(pending_id)
+    log.info("access ask settled", pending_id=pending_id, status=outcome.status.value,
+             decided=outcome.decided, duration_ms=int((time.monotonic() - started) * 1000),
+             **fields)  # fmt: skip
+    if outcome.status is AskStatus.APPROVED:
+        return None
+    if not outcome.decided:
+        message = f"{kind.value} held but no decision could be obtained: {target}"
+    elif outcome.status is AskStatus.EXPIRED:
+        message = f"{kind.value} held until it expired without a decision: {target}"
+    else:
+        message = f"{kind.value} denied by an operator: {target}"
+    if outcome.reason:
+        message += f" (reason: {outcome.reason})"
+    return 403, message, "ACC_001"
 
 
 Resolver = Callable[[str, int], Awaitable[list[str]]]
@@ -158,9 +209,56 @@ class ConnectProxy:
 
         target = egress_target(host, port)
         verdict = await self.access.decide(credential, ResourceKind.EGRESS, target)
+        if verdict.asked and self.mode is EgressMode.ENFORCE:
+            # 기록 모드는 ask 도 기록만 한다 (#1071). 보류 중에는 응답 줄을 쓰지 않는다
+            early = await self._held(reader, writer, verdict, target)
+            if early is not None:
+                await self._tunnel(reader, writer, verdict, host, port, target, early=early)
+            return
         if not await self._admitted(writer, verdict, target):
             return
         await self._tunnel(reader, writer, verdict, host, port, target)
+
+    async def _held(
+        self,
+        reader: asyncio.StreamReader,
+        writer: asyncio.StreamWriter,
+        verdict: Verdict,
+        target: str,
+    ) -> bytes | None:
+        """Hold an ``ask`` destination, watching the client (#1073) — 승인이면 그 사이 받은 바이트.
+
+        클라이언트가 끊거나 200 전에 상한을 넘게 보내면 대기를 취소하고 None 이다. 200 전에 온
+        바이트는 버리지 않는다 — 터널을 열면 목적지에 먼저 보낸다.
+        """
+        early = bytearray()
+
+        async def watch() -> None:
+            while data := await reader.read(PIPE_CHUNK_BYTES):
+                early.extend(data)
+                if len(early) > MAX_HEADER_BYTES:
+                    return
+
+        holding = asyncio.ensure_future(
+            hold(self.access, verdict, ResourceKind.EGRESS, target, target)
+        )
+        watching = asyncio.ensure_future(watch())
+        try:
+            await asyncio.wait({holding, watching}, return_when=asyncio.FIRST_COMPLETED)
+            # 이탈 · 초과가 승인과 같은 회차에 끝나도 이탈이다 — 터널을 열지 않는다
+            if watching.done() or not holding.done():
+                log.info("egress client left while held", agent=verdict.agent or "",
+                         resource=ResourceKind.EGRESS.value, target=target)  # fmt: skip
+                return None
+            refused = holding.result()
+        finally:
+            for task in (holding, watching):
+                task.cancel()
+            await asyncio.gather(holding, watching, return_exceptions=True)
+        if refused is not None:
+            await _respond(writer, refused[0], refused[1], code=refused[2])
+            return None
+        return bytes(early)
 
     async def _admitted(self, writer: asyncio.StreamWriter, verdict: Verdict, target: str) -> bool:
         fields = {
@@ -197,6 +295,8 @@ class ConnectProxy:
         host: str,
         port: int,
         target: str,
+        *,
+        early: bytes = b"",
     ) -> None:
         try:
             addresses = await asyncio.wait_for(self.resolver(host, port), self.connect_timeout_s)
@@ -224,6 +324,9 @@ class ConnectProxy:
         writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         await writer.drain()
         try:
+            if early:
+                upstream_writer.write(early)  # 보류 중 받은 바이트 (#1073)
+                await upstream_writer.drain()
             await asyncio.gather(_pipe(reader, upstream_writer), _pipe(upstream_reader, writer))
         finally:
             with contextlib.suppress(ConnectionError, OSError):
@@ -315,4 +418,4 @@ async def _pipe(source: asyncio.StreamReader, sink: asyncio.StreamWriter) -> Non
                 sink.write_eof()
 
 
-__all__ = ["ConnectProxy", "Decider", "EgressMode", "is_public", "resolve"]
+__all__ = ["ConnectProxy", "Decider", "EgressMode", "Refusal", "hold", "is_public", "resolve"]
