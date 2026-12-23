@@ -23,6 +23,7 @@ from aaestro.modules.skill_view import (
 )
 from aaestro.modules.skillpack import SkillpackLoader
 from aaestro.modules.skilltree import MAX_SKILL_FILE_BYTES
+from tests.fixtures.error_chain import chain_text
 
 BODY = "# Steps\n\nDo the thing.\n"
 
@@ -305,3 +306,29 @@ def test_skill_listing_keeps_pack_order_and_flattens_descriptions(tmp_path):
 
 def test_skill_listing_without_skills_is_empty():
     assert skill_listing(()) == ""
+
+
+def test_run_skill_view_non_utf8_skill_md_keeps_no_bytes_in_the_chain(pack):
+    """로드 뒤 깨진 SKILL.md — UnicodeDecodeError 의 바이트가 문맥에 남지 않는다 (#1125)."""
+    root, packs = pack
+    (root / "SKILL.md").write_bytes(b"---\nname: notes\nsecret_marker_xyz\xff\n---\n")
+
+    error = refused(packs, {"name": "notes"})
+
+    assert error.code == "MOD_003"
+    assert "secret_marker_xyz" not in chain_text(error)
+
+
+def test_run_skill_view_unreadable_file_keeps_no_path_in_the_chain(pack):
+    """OSError 문자열은 받은 경로를 싣는다 — 문맥에 남지 않는다 (#1125)."""
+    root, packs = pack
+    secret = root / "references" / "secret_marker_xyz.md"
+    secret.write_text("x", encoding="utf-8")
+    secret.chmod(0)
+    try:
+        error = refused(packs, {"name": "notes", "path": "references/secret_marker_xyz.md"})
+    finally:
+        secret.chmod(0o600)
+
+    assert error.code == "MOD_003"
+    assert "secret_marker_xyz" not in chain_text(error)

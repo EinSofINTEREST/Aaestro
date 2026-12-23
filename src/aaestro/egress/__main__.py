@@ -20,7 +20,7 @@ import uvicorn
 
 from aaestro.access.baselines import url_target
 from aaestro.config import REPO_ROOT_ENV
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.startup import startup_guard
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import (
@@ -229,8 +229,12 @@ def _decision_providers(
         declared = DecisionConfig.model_validate({"providers": json.loads(raw)}).providers
     except (ValueError, ValidationError):
         # 메시지가 받은 값 (URL) 을 되비출 수 있다 — 위치만 남기고 체인을 끊는다
-        raise _config("decision providers setting is not a valid providers mapping",
-                      [DECISION_PROVIDERS_ENV]) from None  # fmt: skip
+        raise_detached(
+            _config(
+                "decision providers setting is not a valid providers mapping",
+                [DECISION_PROVIDERS_ENV],
+            )
+        )
     _refuse_stray_decision_keys(environ, declared)
     resolved: dict[str, tuple[Any, tuple[str, ...]]] = {}
     for name, provider in declared.items():

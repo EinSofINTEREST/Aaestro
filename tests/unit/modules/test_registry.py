@@ -11,6 +11,7 @@ from aaestro.modules.promptset import PromptsetLoader
 from aaestro.modules.registry import ModuleRegistry, RegistryRoots
 from aaestro.modules.skillset import SkillsetLoader
 from aaestro.modules.skilltree import MAX_MODULE_DIRECTORY_LINKS
+from tests.fixtures.error_chain import chain_text
 from tests.fixtures.registry import FIXTURE_ROOT, fixture_registry
 
 
@@ -383,3 +384,18 @@ def test_parse_ref_with_trailing_newline_is_invalid(registry):
         registry.parse("skillsets/web-search@0.2.0\n")
 
     assert exc_info.value.code == "MOD_001"
+
+
+def test_resolve_unreadable_directory_keeps_no_path_in_the_chain(repo):
+    """OSError 문자열은 모듈 안의 이름을 싣는다 — 문맥에도 남지 않는다 (#1125)."""
+    hidden = _module(repo, "promptsets/researcher/0.1.0") / "templates" / "secret_marker_xyz"
+    hidden.mkdir()
+    hidden.chmod(0)
+    try:
+        with pytest.raises(AaestroError) as exc_info:
+            ModuleRegistry.under(repo).resolve("promptsets/researcher@0.1.0")
+    finally:
+        hidden.chmod(0o700)
+
+    assert exc_info.value.code == "MOD_003"
+    assert "secret_marker_xyz" not in chain_text(exc_info.value)
