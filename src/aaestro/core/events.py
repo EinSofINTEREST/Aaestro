@@ -12,7 +12,7 @@ from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from aaestro.core.agent import ModelUsage, TaskStatus
+from aaestro.core.agent import ModelUsage, TaskSignals, TaskStatus
 from aaestro.core.errors import AaestroErrorPayload
 
 
@@ -89,6 +89,7 @@ class DoneEvent(_BaseEvent):
     status: TaskStatus = TaskStatus.COMPLETED
     output: dict[str, Any] = Field(default_factory=dict)
     usage: ModelUsage = Field(default_factory=ModelUsage)
+    signals: TaskSignals | None = None
 
 
 class ErrorEvent(_BaseEvent):
@@ -101,6 +102,7 @@ class ErrorEvent(_BaseEvent):
     type: Literal[EventType.ERROR] = EventType.ERROR
     error: AaestroErrorPayload
     usage: ModelUsage | None = None
+    signals: TaskSignals | None = None
 
 
 TaskEvent = Annotated[

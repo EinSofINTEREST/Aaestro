@@ -27,6 +27,7 @@ from aaestro.core.agent import (
     ModelUsage,
     TaskConfig,
     TaskResult,
+    TaskSignals,
     TaskStatus,
 )
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -350,6 +351,17 @@ def test_sse_frame_replaces_a_non_tool_event_with_an_internal_error():
     assert body["type"] == "error"
     assert body["error"]["code"] == "INTERNAL_001"
     assert body["error"]["category"] == "internal"
+
+
+def test_sse_frame_terminal_replacement_keeps_the_signals():
+    """대체 ErrorEvent 도 신호를 싣는다 — 신호는 검증된 모델이라 직렬화된다 (#1093)."""
+    signals = TaskSignals(tool_failures={"SKILL_001": 1})
+    event = DoneEvent(task_id="t", output={"bad": object()}, signals=signals)
+
+    body = _frame_body(_sse_frame(event, "researcher"))
+
+    assert body["type"] == "error"
+    assert body["signals"] == {"tool_failures": {"SKILL_001": 1}, "model_switches": []}
 
 
 def _frame_body(frame: bytes) -> dict:

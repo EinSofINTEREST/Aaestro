@@ -12,9 +12,18 @@ from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from enum import StrEnum
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple, Protocol, runtime_checkable
+from typing import (
+    TYPE_CHECKING,
+    Annotated,
+    Any,
+    Final,
+    Literal,
+    NamedTuple,
+    Protocol,
+    runtime_checkable,
+)
 
-from pydantic import BaseModel, ConfigDict, Field, StrictInt
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import IdentifierProblem, identifier_problem
@@ -404,6 +413,45 @@ class TaskRequest(BaseModel):
         return self.node_id if self.node_id is not None else "default"
 
 
+MAX_TOOL_FAILURE_CODES: Final = 64
+MAX_MODEL_SWITCHES: Final = 32
+MAX_SIGNAL_COUNT: Final = 1_000_000
+MAX_SIGNAL_NAME_CHARS: Final = 128
+SIGNAL_CODE_PATTERN: Final = r"[A-Z]+_\d{3}"
+
+_SignalName = Annotated[str, StringConstraints(min_length=1, max_length=MAX_SIGNAL_NAME_CHARS)]
+# 에러 코드 모양만 — 받은 값은 수와 이름뿐이라 그 밖의 글이 끼지 못하게 키를 닫는다
+_ErrorCodeKey = Annotated[str, StringConstraints(pattern=f"^{SIGNAL_CODE_PATTERN}$")]
+_SignalCount = Annotated[StrictInt, Field(ge=1, le=MAX_SIGNAL_COUNT)]
+
+
+class ModelSwitch(BaseModel):
+    """A fallback model a task switched to.
+
+    태스크가 전환해 부른 fallback 모델 — provider 와 이름만 싣는다.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: _SignalName
+    name: _SignalName
+
+
+class TaskSignals(BaseModel):
+    """Counts and names describing what a task went through.
+
+    태스크가 겪은 일의 수와 이름 — 도구 실패 수 (에러 코드별) 와 모델 전환 목록.
+    도구 이름 · 메시지 · 인자 · 결과는 싣지 않는다.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    tool_failures: dict[_ErrorCodeKey, _SignalCount] = Field(
+        default_factory=dict, max_length=MAX_TOOL_FAILURE_CODES
+    )
+    model_switches: tuple[ModelSwitch, ...] = Field(default=(), max_length=MAX_MODEL_SWITCHES)
+
+
 class TaskResult(BaseModel):
     """The outcome of a task, merged back into graph state.
 
@@ -418,6 +466,7 @@ class TaskResult(BaseModel):
     usage: ModelUsage = Field(default_factory=ModelUsage)
     error: AaestroErrorPayload | None = None
     completed_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
+    signals: TaskSignals | None = None
 
     @classmethod
     def completed(
@@ -426,6 +475,7 @@ class TaskResult(BaseModel):
         *,
         output: dict[str, Any] | None = None,
         usage: ModelUsage | None = None,
+        signals: TaskSignals | None = None,
     ) -> TaskResult:
         """Build a successful result for a task.
 
@@ -436,6 +486,7 @@ class TaskResult(BaseModel):
             status=TaskStatus.COMPLETED,
             output=output or {},
             usage=usage or ModelUsage(),
+            signals=signals,
         )
 
     @classmethod
@@ -445,6 +496,7 @@ class TaskResult(BaseModel):
         error: AaestroError | AaestroErrorPayload,
         *,
         usage: ModelUsage | None = None,
+        signals: TaskSignals | None = None,
     ) -> TaskResult:
         """Build a failed result carrying a typed error payload.
 
@@ -457,6 +509,7 @@ class TaskResult(BaseModel):
             status=TaskStatus.FAILED,
             usage=usage or ModelUsage(),
             error=payload,
+            signals=signals,
         )
 
     @classmethod
