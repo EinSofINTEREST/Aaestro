@@ -32,6 +32,8 @@ services:
       AAESTRO_CONFIG_DIR: ${AAESTRO_SITE_REPO}/configs
       AAESTRO_REPO_ROOT: ${AAESTRO_SITE_REPO}
       AAESTRO_MEMORY_URL: http://memory-service:8090
+      # 다른 태그로 빌드한 사이트의 에이전트도 그 태그로 뜨게 (#1098)
+      AAESTRO_RUNTIME__AGENT_BASE_IMAGE: aaestro/agent-base:${IMAGE_TAG:-0.1.0}
       AAESTRO_RUNTIME__NETWORK: ${AAESTRO_SITE_NAME:-aaestro-site}-agents
       AAESTRO_RUNTIME__EGRESS_PROXY__CONTAINER: ${AAESTRO_SITE_NAME:-aaestro-site}-egress
       # 웹 UI 로그인 계정 (#1101) — 아래 마운트의 대상. 만드는 법은 docs/en/runbooks/site.md
