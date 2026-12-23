@@ -42,7 +42,7 @@
    - `GET /v1/card` (Control API) 와 A2A well-known 경로 양쪽에서 동일 내용 제공
 
 2. **Port Assignment**
-   - Runtime 이 `protocols.a2a.port_range` 에서 에이전트별 포트 할당
+   - Runtime 이 `protocols.a2a.port_range` 에서 **레플리카마다** 포트 하나씩 할당 (#853 — 에이전트당 하나가 아니다)
    - 에이전트 코드는 포트를 하드코딩하지 않고 `AgentContext.a2a_port` 사용
 
 3. **Task Lifecycle Mapping**
@@ -102,7 +102,9 @@ spec:
      카드 둘 (Control `/v1/card` ·
      A2A well-known) 은 push 를 광고하지 않는다 — push 설정 요청을 전부 거절하므로
 2. **Discovery**: 에이전트는 peer 의 주소를 직접 알지 못한다 —
-   `AgentContext.peers` 로 주입된 (allowlist 기반) 목록만 조회 가능
+   `AgentContext.peers` 로 주입된 (allowlist 기반) 목록만 조회 가능. 주입하는 주소 (`AAESTRO_A2A_PEERS`) 는 피호출자 **레플리카 0** 의
+   이름 · 포트다 — A2A 수신은 레플리카 0 에 몰리고 레플리카 0 이 Unhealthy 인 동안 그 호출은 실패한다 (알려진 한계,
+   레플리카 분산은 후속). 권한 에이전트 조회도 레플리카 0 기준이다 (#853)
 3. **No Transitive Calls**: A 가 B 를 호출하고 B 가 C 를 호출하는 것은 각각의 선언이 있을 때만
    가능 — caller 의 권한이 전파되지 않는다
 4. **Timeout & Retry**: A2A 호출은 timeout 필수 (기본 120s), 재시도는 caller 의
