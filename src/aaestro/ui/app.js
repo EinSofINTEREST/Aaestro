@@ -1228,16 +1228,25 @@ function showAccountsTab(visible) {
   accountsTabButton.hidden = !visible;
   if (visible) return;
   hideIssuedCode();
+  // 운영자 데이터를 숨긴 탭에 남기지 않는다
+  $("#invites tbody").replaceChildren();
+  $("#accounts tbody").replaceChildren();
   if (accountsTabButton.classList.contains("active")) document.querySelector("#tabs button[data-tab=catalog]").click();
 }
 const accountsError = (text) => { $("#accounts-error").textContent = text; };
+// 요청을 보낸 연결이 끝났으면 (로그아웃 · 자격 교체 · user 세션은 api 를 바꾸고, 세션 상실은 탭을 숨긴다)
+// 늦게 온 응답을 화면에 쓰지 않는다 — 로그아웃된 화면에 초대 코드 원문이 남지 않게
+const accountsStale = (client) => client !== api || accountsTabButton.hidden;
 
 async function loadAccounts() {
+  const client = api;
   accountsError("");
   let invites, accounts;
   try {
-    [{ invites }, { accounts }] = await Promise.all([api.invites(), api.accounts()]);
+    [{ invites }, { accounts }] = await Promise.all([client.invites(), client.accounts()]);
+    if (accountsStale(client)) return;
   } catch (err) {
+    if (accountsStale(client)) return;
     const off = accessOff(err);
     $("#accounts-off").hidden = !off;
     $("#accounts-on").hidden = off;
@@ -1254,7 +1263,7 @@ async function loadAccounts() {
     el("td", { textContent: invite.used_by || "" }),
     el("td", { textContent: when(invite.used_at) }),
     el("td", {}, invite.state === "unused" ? [el("button", { type: "button", className: "danger", textContent: "폐기",
-      onclick: () => accountAction(() => api.revokeInvite(invite.id), (r) => `초대 폐기: ${r.id}`) })] : []),
+      onclick: () => accountAction((client) => client.revokeInvite(invite.id), (r) => `초대 폐기: ${r.id}`) })] : []),
   ])));
   $("#accounts tbody").replaceChildren(...accounts.map((account) => {
     const active = account.status === "active";
@@ -1263,26 +1272,32 @@ async function loadAccounts() {
       el("td", { textContent: account.status, className: active ? "rule-active" : "rule-lifted" }),
       el("td", { textContent: when(account.created_at) }),
       el("td", {}, [el("button", { type: "button", className: active ? "danger" : "", textContent: active ? "비활성화" : "활성화",
-        onclick: () => accountAction(() => api.setAccountActive(account.name, !active), (r) => `계정 ${r.name}: ${r.status}`) })]),
+        onclick: () => accountAction((client) => client.setAccountActive(account.name, !active), (r) => `계정 ${r.name}: ${r.status}`) })]),
     ]);
   }));
 }
 
 async function accountAction(action, done) {
-  try { status(done(await action())); }
-  catch (err) { accountsError(err.message); return; }
+  const client = api;
+  let result;
+  try { result = await action(client); }
+  catch (err) { if (!accountsStale(client)) accountsError(err.message); return; }
+  if (accountsStale(client)) return;
+  status(done(result));
   await loadAccounts();
 }
 
 $("#invite-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   hideIssuedCode();
+  const client = api;
   try {
-    const invite = await api.issueInvite(Number($("#invite-days").value) * 24 * 3600);
+    const invite = await client.issueInvite(Number($("#invite-days").value) * 24 * 3600);
+    if (accountsStale(client)) return;
     $("#invite-code").textContent = invite.code;
     $("#invite-issued").hidden = false;
     status(`초대 코드 발급: ${invite.id} — 만료 ${when(invite.expires_at)}`);
-  } catch (err) { accountsError(`발급 실패: ${err.message}`); return; }
+  } catch (err) { if (!accountsStale(client)) accountsError(`발급 실패: ${err.message}`); return; }
   await loadAccounts();
 });
 accountsTabButton.addEventListener("click", () => { hideIssuedCode(); loadAccounts(); });
