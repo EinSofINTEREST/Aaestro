@@ -1,0 +1,493 @@
+"""Channel run delivery — a submitted run's end goes to its conversation at most once (#1081)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+from pathlib import Path
+
+import httpx
+import pytest
+from structlog.testing import capture_logs
+
+from aaestro.channels.control_client import ControlClient
+from aaestro.channels.gateway import (
+    MAX_REPLY_CHARS,
+    RESULT_MISSING_NOTICE,
+    TRUNCATED_MARK,
+    Gateway,
+    channel_run_id,
+    surely_not_received,
+)
+from aaestro.channels.platforms.base import OutboundMessage
+from aaestro.channels.platforms.fake import FakeAdapter
+from aaestro.channels.platforms.slack import SlackAdapter
+from aaestro.channels.platforms.telegram import TelegramAdapter
+from aaestro.channels.store import ChannelStore
+from aaestro.core.channel import ChannelManifest
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.observability.metrics import Metrics
+from tests.fixtures.waiting import until
+from tests.unit.channels.test_gateway import (
+    TOKEN,
+    ControlPlane,
+    count,
+    message,
+    no_sleep,
+    problem,
+    running,
+)
+
+RUN = channel_run_id("ops", "c1:1")
+FAILED_TEXT = "The request could not be completed{code}."
+
+
+def manifest(deliver: list[str] | None = None) -> ChannelManifest:
+    return ChannelManifest.model_validate(
+        {
+            "apiVersion": "aaestro/v1",
+            "kind": "Channel",
+            "metadata": {"name": "ops", "version": "0.1.0"},
+            "spec": {
+                "platform": "telegram",
+                "secrets": {"bot": "OPS_BOT_TOKEN"},
+                "bindings": [
+                    {
+                        "match": {"chat": "c1"},
+                        "target": {"graph": "triage", "input_key": "query",
+                                   "result_key": "report"},
+                        "deliver": ["run_result", "run_failed"] if deliver is None else deliver,
+                    },
+                ],
+                "users": {"allow": ["u1"]},
+            },
+        }
+    )  # fmt: skip
+
+
+class RunPlane(ControlPlane):
+    """Mock control plane that also answers ``GET /v1/runs/{id}``."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.run: dict[str, object] = {"status": "running"}
+        self.run_answer: httpx.Response | None = None
+        self.run_gate: asyncio.Event | None = None
+
+    async def __call__(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.startswith("/v1/runs/"):
+            self.requests.append(request)
+            if self.run_gate is not None:
+                await self.run_gate.wait()
+            return self.run_answer or httpx.Response(200, json=self.run)
+        return await super().__call__(request)
+
+
+@pytest.fixture
+async def store(tmp_path):
+    store = ChannelStore(tmp_path / "channels.db")
+    yield store
+    await store.close()
+
+
+@pytest.fixture
+async def plane():
+    return RunPlane()
+
+
+@pytest.fixture
+async def control(plane):
+    client = ControlClient("http://control", TOKEN, transport=httpx.MockTransport(plane))
+    yield client
+    await client.aclose()
+
+
+@pytest.fixture
+def metrics():
+    return Metrics()
+
+
+async def next_poll(_: float) -> None:
+    # 실제로 기다리지 않되 다른 태스크에 차례를 넘긴다
+    await asyncio.sleep(0)
+
+
+def gateway(adapter, store, control, metrics, channel=None) -> Gateway:
+    return Gateway(
+        channel or manifest(), adapter, store, control, metrics,
+        sleep=no_sleep, poll_sleep=next_poll,
+    )  # fmt: skip
+
+
+async def submitted(store, plane, control, metrics, channel=None) -> None:
+    """Submit ``c1:1`` through a running gateway, leaving its run watched."""
+    adapter = FakeAdapter([message()])
+    async with running(gateway(adapter, store, control, metrics, channel)):
+        await until(lambda: count(metrics, "inbound", "completed") == 1)
+
+
+def run_gets(plane: RunPlane) -> int:
+    return len(plane.paths("GET", f"/v1/runs/{RUN}"))
+
+
+async def test_completed_run_result_is_sent_once_and_not_after_restart(
+    store, plane, control, metrics
+):
+    await submitted(store, plane, control, metrics)
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+    await gateway(adapter, store, control, metrics).poll_runs()
+    restarted = FakeAdapter()
+    await gateway(restarted, ChannelStore(store.path), control, metrics).poll_runs()
+
+    assert adapter.sent == [OutboundMessage(chat="c1", reply_to="1", text="all good")]
+    assert restarted.sent == []
+    assert count(metrics, "outbound", "completed") == 1
+
+
+async def test_running_run_is_polled_without_sending(store, plane, control, metrics):
+    await submitted(store, plane, control, metrics)
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert adapter.sent == []
+    assert run_gets(plane) >= 2
+
+
+@pytest.mark.parametrize(
+    ("state", "text"),
+    [
+        ({"report": {"items": [1]}}, '{"items": [1]}'),
+        ({}, RESULT_MISSING_NOTICE),
+        (None, RESULT_MISSING_NOTICE),
+        ({"report": None}, RESULT_MISSING_NOTICE),
+    ],
+)
+async def test_completed_run_text_is_plain(store, plane, control, metrics, state, text):
+    await submitted(store, plane, control, metrics)
+    plane.run = {"status": "completed", "state": state}
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert [m.text for m in adapter.sent] == [text]
+
+
+async def test_long_result_is_cut_with_a_plain_mark(store, plane, control, metrics):
+    await submitted(store, plane, control, metrics)
+    plane.run = {"status": "completed", "state": {"report": "가" * (MAX_REPLY_CHARS + 10)}}
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    (sent,) = adapter.sent
+    assert len(sent.text) == MAX_REPLY_CHARS
+    assert sent.text.endswith(TRUNCATED_MARK)
+
+
+@pytest.mark.parametrize(
+    ("code", "shown"), [("GRAPH_002", " (GRAPH_002)"), ("EVIL<b>_9", ""), (None, "")]
+)
+async def test_failed_run_sends_only_known_error_code(store, plane, control, metrics, code, shown):
+    await submitted(store, plane, control, metrics)
+    error = {"code": code, "message": "secret detail", "details": {"x": "y"}}
+    plane.run = {"status": "failed", "state": {}, "error": error}
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert [m.text for m in adapter.sent] == [FAILED_TEXT.format(code=shown)]
+
+
+@pytest.mark.parametrize(
+    ("deliver", "status"),
+    [(["run_failed"], "completed"), (["run_result"], "failed")],
+)
+async def test_kind_not_in_deliver_is_not_sent_and_watch_ends(
+    store, plane, control, metrics, deliver, status
+):
+    channel = manifest(deliver)
+    await submitted(store, plane, control, metrics, channel)
+    plane.run = {"status": status, "state": {"report": "x"}, "error": {"code": "GRAPH_002"}}
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics, channel).poll_runs()
+    before = run_gets(plane)
+    await gateway(adapter, store, control, metrics, channel).poll_runs()
+
+    assert adapter.sent == []
+    assert run_gets(plane) == before
+
+
+async def test_binding_without_deliver_does_not_watch(store, plane, control, metrics):
+    channel = manifest([])
+    await submitted(store, plane, control, metrics, channel)
+
+    await gateway(FakeAdapter(), store, control, metrics, channel).poll_runs()
+
+    assert run_gets(plane) == 0
+
+
+@pytest.mark.parametrize("status", ["stopped", "halted"])
+async def test_stopped_run_is_not_sent(store, plane, control, metrics, status):
+    await submitted(store, plane, control, metrics)
+    plane.run = {"status": status}
+    adapter = FakeAdapter()
+    before = run_gets(plane)
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert adapter.sent == []
+    assert run_gets(plane) == before + 1
+
+
+async def test_sending_mark_failure_sends_nothing(store, plane, control, metrics, monkeypatch):
+    await submitted(store, plane, control, metrics)
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+
+    async def broken(*_: object) -> bool:
+        raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x")
+
+    monkeypatch.setattr(store, "mark_sending", broken)
+    adapter = FakeAdapter()
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert adapter.sent == []
+
+
+async def test_restart_does_not_resend_a_send_left_in_flight(store, plane, control, metrics):
+    await submitted(store, plane, control, metrics)
+    # 앞선 프로세스가 sending 을 쓰고 전송 도중 (또는 직후) 죽었다
+    assert await store.mark_sending("ops", RUN, "run_result")
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    adapter = FakeAdapter()
+
+    await gateway(adapter, ChannelStore(store.path), control, metrics).poll_runs()
+
+    assert adapter.sent == []
+
+
+def send_error(code: ErrorCode, cause: str | None = None) -> AaestroError:
+    details = {} if cause is None else {"cause": cause}
+    return AaestroError(category=ErrorCategory.NETWORK, code=code, message="x",
+                        retryable=True, details=details)  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("failure", "resent"),
+    [
+        (send_error(ErrorCode.CHAN_002), True),
+        (send_error(ErrorCode.NET_001, "ConnectError"), True),
+        (send_error(ErrorCode.NET_002, "ConnectTimeout"), True),
+        (send_error(ErrorCode.NET_002, "ReadTimeout"), False),
+        (send_error(ErrorCode.NET_001, "ReadError"), False),
+        (send_error(ErrorCode.NET_001), False),
+        (send_error(ErrorCode.VAL_002), False),
+        (RuntimeError("boom"), False),
+    ],
+)
+async def test_only_surely_unreceived_sends_are_resent_next_cycle(
+    store, plane, control, metrics, failure, resent
+):
+    await submitted(store, plane, control, metrics)
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    adapter = FakeAdapter()
+    adapter.fail_send = failure
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+    adapter.fail_send = None
+    await gateway(adapter, store, control, metrics).poll_runs()
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert len(adapter.sent) == (1 if resent else 0)
+    assert surely_not_received(failure) is resent
+    assert count(metrics, "outbound", "failed") == 1
+
+
+async def test_unknown_run_ends_the_watch(store, plane, control, metrics):
+    await submitted(store, plane, control, metrics)
+    plane.run_answer = problem(404, ErrorCode.NF_001, ErrorCategory.NOT_FOUND)
+    before = run_gets(plane)
+
+    await gateway(FakeAdapter(), store, control, metrics).poll_runs()
+    await gateway(FakeAdapter(), store, control, metrics).poll_runs()
+
+    assert run_gets(plane) == before + 1
+
+
+async def test_unavailable_control_plane_warns_and_retries_next_cycle(
+    store, plane, control, metrics
+):
+    await submitted(store, plane, control, metrics)
+    plane.run_answer = httpx.Response(503, text="bad gateway")
+    adapter = FakeAdapter()
+
+    with capture_logs() as logs:
+        await gateway(adapter, store, control, metrics).poll_runs()
+    plane.run_answer = None
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    (warning,) = [e for e in logs if e["event"] == "channel run delivery check failed"]
+    assert warning["log_level"] == "warning"
+    assert warning["error_code"] == ErrorCode.NET_001
+    assert [m.text for m in adapter.sent] == ["all good"]
+
+
+async def test_hanging_control_plane_does_not_stop_inbound(store, plane, control, metrics):
+    await submitted(store, plane, control, metrics)
+    plane.run_gate = asyncio.Event()  # run 조회가 답하지 않는다
+    adapter = FakeAdapter()
+    gw = gateway(adapter, store, control, metrics)
+
+    async with running(gw):
+        await until(lambda: run_gets(plane) >= 2)
+        adapter.push(message("c1:2"))
+        await until(lambda: count(metrics, "inbound", "completed") == 2)
+
+    assert len(plane.paths("POST", "/v1/runs")) == 2
+
+
+async def test_running_gateway_delivers_from_its_watch_task(store, plane, control, metrics):
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    adapter = FakeAdapter([message()])
+
+    async with running(gateway(adapter, store, control, metrics)):
+        await until(lambda: len(adapter.sent) == 1)
+
+    assert adapter.sent[0].text == "all good"
+    assert json.loads(plane.paths("POST", "/v1/runs")[0].content)["run_id"] == RUN
+
+
+def test_control_plane_never_imports_the_channel_gateway():
+    """The control plane does not call channels, so a dead gateway cannot stop a run.
+
+    control plane 은 채널을 부르지 않는다 — 채널 패키지를 import 하는 모듈이 채널 밖에 없다.
+    """
+    src = Path(__file__).resolve().parents[3] / "src" / "aaestro"
+    importers = [
+        path.relative_to(src).as_posix()
+        for path in src.rglob("*.py")
+        if "channels" not in path.relative_to(src).parts
+        and re.search(r"aaestro\.channels|from aaestro import channels", path.read_text())
+    ]
+
+    assert importers == []
+
+
+def raising(err: type[httpx.TransportError]):
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise err("boom", request=request)
+
+    return handler
+
+
+def answering(response: httpx.Response):
+    return lambda request: response
+
+
+SEND_OUTCOMES = [
+    (raising(httpx.ConnectError), True),
+    (raising(httpx.ConnectTimeout), True),
+    (raising(httpx.ReadTimeout), False),
+    (raising(httpx.ReadError), False),
+]
+
+
+@pytest.mark.parametrize(
+    ("handler", "resent"),
+    [
+        *SEND_OUTCOMES,
+        (answering(httpx.Response(429, json={"ok": False, "error": "ratelimited"})), True),
+    ],
+)
+async def test_slack_send_failure_classification_matches_surely_not_received(handler, resent):
+    """재전송 판정이 실제 adapter 의 cause · code 계약에 묶여 있다 — adapter 가 바꾸면 깨진다."""
+    adapter = SlackAdapter(
+        "xapp-1-x",
+        "xoxb-x",
+        transport=httpx.MockTransport(handler),
+        api_base="http://slack.test/api",
+    )
+    with pytest.raises(AaestroError) as caught:
+        await adapter.send(OutboundMessage(chat="C1", reply_to=None, text="hi"))
+    await adapter.close()
+
+    assert surely_not_received(caught.value) is resent
+
+
+@pytest.mark.parametrize(
+    ("handler", "resent"),
+    [
+        *SEND_OUTCOMES,
+        (
+            answering(
+                httpx.Response(
+                    429,
+                    json={
+                        "ok": False,
+                        "error_code": 429,
+                        "description": "too many",
+                        "parameters": {"retry_after": 3},
+                    },
+                )
+            ),  # fmt: skip
+            True,
+        ),
+    ],
+)
+async def test_telegram_send_failure_classification_matches_surely_not_received(handler, resent):
+    adapter = TelegramAdapter("123:TOKEN", channel="ops", transport=httpx.MockTransport(handler))
+    with pytest.raises(AaestroError) as caught:
+        await adapter.send(OutboundMessage(chat="123", reply_to=None, text="hi"))
+    await adapter.close()
+
+    assert surely_not_received(caught.value) is resent
+
+
+async def test_watch_failure_after_submit_leaves_message_pending_and_restart_delivers_once(
+    store, plane, control, metrics, monkeypatch
+):
+    real_watch = store.watch
+    calls = 0
+
+    async def flaky_watch(*args: object) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x", retryable=True
+            )
+        await real_watch(*args)
+
+    monkeypatch.setattr(store, "watch", flaky_watch)
+    adapter = FakeAdapter([message()])
+    with capture_logs() as logs:
+        async with running(gateway(adapter, store, control, metrics)):
+            await until(lambda: calls == 1)
+            await asyncio.sleep(0)
+
+    assert [m.delivery_key for m in await store.pending("ops")] == ["c1:1"]
+    assert adapter.sent == []
+    (error,) = [e for e in logs if e["event"] == "channel run not recorded, message left pending"]
+    assert error["log_level"] == "error"
+    assert error["error_code"] == ErrorCode.STOR_003
+    assert error["run_id"] == RUN
+
+    # 재시작 — 같은 run id 로 다시 제출해 GRAPH_006 을 받고 감시를 만든다
+    plane.submits.append(problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH))
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    restarted = FakeAdapter()
+    async with running(gateway(restarted, ChannelStore(store.path), control, metrics)):
+        await until(lambda: len(restarted.sent) == 1)
+    await gateway(restarted, ChannelStore(store.path), control, metrics).poll_runs()
+
+    assert [m.text for m in restarted.sent] == ["all good"]
+    assert len(plane.paths("POST", "/v1/runs")) == 2

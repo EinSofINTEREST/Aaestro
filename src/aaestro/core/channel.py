@@ -87,6 +87,7 @@ class BindingTarget(BaseModel):
     deployment: Identifier | None = None
     input_key: Identifier
     reply_key: Identifier | None = None
+    result_key: Identifier | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> BindingTarget:
@@ -94,7 +95,13 @@ class BindingTarget(BaseModel):
             raise ValueError("target needs exactly one of graph or agent")
         if self.reply_key is not None and self.agent is None:
             raise ValueError("reply_key is only valid with an agent target")
+        if self.result_key is not None and self.graph is None:
+            raise ValueError("result_key is only valid with a graph target")
         return self
+
+
+DeliverKind = Literal["run_result", "run_failed"]
+"""채널이 대화로 보내는 run 결말의 종류 — 선언한 것만 보낸다."""
 
 
 class Binding(BaseModel):
@@ -102,6 +109,17 @@ class Binding(BaseModel):
 
     match: BindingMatch
     target: BindingTarget
+    deliver: tuple[DeliverKind, ...] = ()
+
+    @model_validator(mode="after")
+    def _deliverable(self) -> Binding:
+        if len(set(self.deliver)) != len(self.deliver):
+            raise ValueError("deliver repeats a kind")
+        if self.deliver and self.target.graph is None:
+            raise ValueError("deliver is only valid with a graph target")
+        if "run_result" in self.deliver and self.target.result_key is None:
+            raise ValueError("deliver run_result needs target.result_key")
+        return self
 
 
 class ChannelUsers(BaseModel):

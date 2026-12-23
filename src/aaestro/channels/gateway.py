@@ -1,7 +1,8 @@
 """One channel's gateway loop — receive, record, then submit a run or invoke an agent.
 
 채널 하나의 게이트웨이. 받은 메시지를 기록한 뒤 곧바로 다음 메시지를 받고 (adapter 의 확인 계약),
-처리 (run 제출 · direct invoke) 는 receive 루프 밖의 작업자가 한다. 메시지 본문은 신뢰하지 않는
+처리 (run 제출 · direct invoke) 는 receive 루프 밖의 작업자가 한다. 제출한 run 의 결말은 별도
+감시 태스크가 control plane 을 폴링해 묶인 대화로 보낸다 (at-most-once). 메시지 본문은 신뢰하지 않는
 입력이다 — 바인딩의 ``input_key`` 값으로만 가고, 로그 · 에러 · 라벨에는 길이만 싣는다.
 """
 
@@ -15,6 +16,7 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from aaestro.channels.platforms.base import OutboundMessage
+from aaestro.channels.store import CLOSED, RETRY, SEND_FAILED, SENT
 from aaestro.core.agent import TaskStatus
 from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCode, require_encodable
 from aaestro.resilience import retrying
@@ -25,8 +27,8 @@ if TYPE_CHECKING:
 
     from aaestro.channels.control_client import ControlClient
     from aaestro.channels.platforms.base import Adapter, InboundMessage
-    from aaestro.channels.store import ChannelStore
-    from aaestro.core.channel import BindingTarget, ChannelManifest
+    from aaestro.channels.store import ChannelStore, RunWatch
+    from aaestro.core.channel import Binding, BindingTarget, ChannelManifest
     from aaestro.observability.metrics import Metrics
 
 MAX_CONCURRENT_MESSAGES = 4
@@ -40,6 +42,16 @@ NOT_DEPLOYED_NOTICE = "The target of this channel is not deployed right now."
 """대상 배포가 없을 때 대화에 보내는 고정 안내 — control plane 의 응답 내용은 싣지 않는다."""
 NOT_DEPLOYED_CODES = frozenset({ErrorCode.NF_001, ErrorCode.RT_010})
 """배포가 없거나 (``NF_001``) 하나로 정해지지 않는 (``RT_010``) 경우 — 안내 + WARN 한 번."""
+RUN_POLL_INTERVAL_S = 5.0
+"""감시 중인 run 의 상태를 묻는 주기 — 확실한 미수신 재전송도 이 주기를 따른다."""
+TRUNCATED_MARK = "\n(truncated)"
+"""run 결과가 ``MAX_REPLY_CHARS`` 를 넘어 잘렸다는 평문 표시."""
+RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
+"""완료된 run 의 state 에 ``result_key`` 값이 없을 때 (state 를 읽지 못함 · 키 없음 · null)."""
+RUN_ENDED = frozenset({"completed", "failed", "stopped", "halted"})
+"""감시를 끝내는 run 상태 — completed · failed 만 보낼 수 있고 나머지는 보내지 않고 닫는다."""
+UNSENT_CAUSES = frozenset({"ConnectError", "ConnectTimeout"})
+"""adapter 전송 실패의 ``details.cause`` 중 요청이 나가지 않은 것 (연결 수립 전 실패)."""
 RUN_ID_PREFIX = "ch-"
 SUBMITTABLE = frozenset({"ready", "degraded"})
 """저장된 READY 의 관측값 둘 — ``/v1/deployments`` 는 레플리카 하나가 unhealthy 면 ``degraded`` 를
@@ -49,6 +61,17 @@ INBOUND, OUTBOUND = "inbound", "outbound"
 COMPLETED, DENIED, FAILED = "completed", "denied", "failed"
 _EXPOSED = ((INBOUND, COMPLETED), (INBOUND, DENIED), (INBOUND, FAILED),
             (OUTBOUND, COMPLETED), (OUTBOUND, FAILED))  # fmt: skip
+
+
+def surely_not_received(err: BaseException) -> bool:
+    """Whether a failed send certainly never reached the platform — only those are resent.
+
+    429 (``CHAN_002``) 와 연결 수립 전 실패만 참이다. timeout · 응답 뒤 거절 등은 플랫폼이 받았을 수
+    있어 다시 보내지 않는다 (at-most-once).
+    """
+    return isinstance(err, AaestroError) and (
+        err.code == ErrorCode.CHAN_002 or err.details.get("cause") in UNSENT_CAUSES
+    )
 
 
 def channel_run_id(channel: str, delivery_key: str) -> str:
@@ -74,6 +97,7 @@ class Gateway:
         metrics: Metrics holder.
         sleep: Retry wait — tests pass a no-op.
         rng: Retry jitter randomness.
+        poll_sleep: Wait between run polls.
     """
 
     def __init__(
@@ -86,6 +110,7 @@ class Gateway:
         *,
         sleep: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
+        poll_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self._channel = channel
         self._adapter = adapter
@@ -93,6 +118,7 @@ class Gateway:
         self._control = control
         self._sleep = sleep
         self._rng = rng
+        self._poll_sleep = poll_sleep
         self._allow = frozenset(channel.spec.users.allow)
         platform = channel.spec.platform
         self._log = structlog.get_logger(__name__).bind(channel=channel.name, platform=platform)
@@ -123,6 +149,7 @@ class Gateway:
                 async with asyncio.TaskGroup() as group:
                     for _ in range(MAX_CONCURRENT_MESSAGES):
                         group.create_task(self._work(queue))
+                    group.create_task(self._watch_runs())
                     await self._receive(queue)
             except BaseExceptionGroup as failed:
                 if len(failed.exceptions) == 1:
@@ -231,12 +258,13 @@ class Gateway:
             return DENIED
         target = binding.target
         if target.graph is not None:
-            return await self._submit(message, target, target.graph, log)
+            return await self._submit(message, binding, target.graph, log)
         return await self._invoke(message, target, log)
 
     async def _submit(
-        self, message: InboundMessage, target: BindingTarget, graph: str, log: Any
-    ) -> str:
+        self, message: InboundMessage, binding: Binding, graph: str, log: Any
+    ) -> str | None:
+        target = binding.target
         deployment = target.deployment
         if deployment is None:
             ready = await self._ready_deployments(graph)
@@ -265,12 +293,113 @@ class Gateway:
                 raise
             # 앞선 시도가 접수됐다 (timeout 뒤 재시도 · 재시작 복구) — 완료로 센다. 재시작 복구는
             # 드물게 두 번 셀 수 있다 (감수)
-            await self._store.bind(self._channel.name, message.conversation_key, run_id)
+            if not await self._bind(message, binding, run_id, log):
+                return None
             log.info("channel run was already submitted")
             return COMPLETED
-        await self._store.bind(self._channel.name, message.conversation_key, run_id)
+        if not await self._bind(message, binding, run_id, log):
+            return None
         log.info("channel run submitted", text_chars=len(message.text))
         return COMPLETED
+
+    async def _bind(self, message: InboundMessage, binding: Binding, run_id: str, log: Any) -> bool:
+        """Record the run for the conversation; False leaves the message pending.
+
+        run 은 이미 접수됐다 — 여기서 실패해 done 으로 닫으면 감시 행이 영영 생기지 않는다.
+        pending 으로 두면 재시작 복구가 같은 run id 로 다시 제출해 GRAPH_006 → 여기로 온다.
+        """
+        try:
+            await self._store.bind(self._channel.name, message.conversation_key, run_id)
+            if binding.deliver:
+                await self._store.watch(
+                    self._channel.name, run_id, message.chat, message.is_direct, message.reply_to
+                )
+        except AaestroError as err:
+            log.error("channel run not recorded, message left pending", error_code=err.code)
+            return False
+        return True
+
+    async def _watch_runs(self) -> None:
+        while True:
+            await self.poll_runs()
+            await self._poll_sleep(RUN_POLL_INTERVAL_S)
+
+    async def poll_runs(self) -> None:
+        """Check every watched run once — a failure is logged and waits for the next cycle.
+
+        한 run 의 실패가 다른 run · inbound 처리를 멈추지 않는다.
+        """
+        try:
+            watched = await self._store.watched(self._channel.name)
+        except AaestroError as err:
+            self._log.warning("channel run watches could not be read", error_code=err.code)
+            return
+        for watch in watched:
+            log = self._log.bind(run_id=watch.run_id, chat=watch.chat)
+            try:
+                await self._check_run(watch, log)
+            except AaestroError as err:
+                log.warning("channel run delivery check failed", error_code=err.code)
+            except Exception as err:  # noqa: BLE001 — 한 run 의 결함이 감시 · 채널을 멈추지 않게
+                log.warning(
+                    "channel run delivery check failed",
+                    error_code=ErrorCode.INTERNAL_001,
+                    cause=type(err).__name__,
+                )
+
+    async def _check_run(self, watch: RunWatch, log: Any) -> None:
+        name = self._channel.name
+        try:
+            view = await self._control.get_run(watch.run_id)
+        except AaestroError as err:
+            if err.code != ErrorCode.NF_001:
+                raise
+            await self._store.settle(name, watch.run_id, CLOSED)
+            log.warning("channel run is unknown to the control plane", error_code=err.code)
+            return
+        status = view.get("status")
+        if status not in RUN_ENDED:
+            return
+        binding = self._channel.spec.binding_for(watch.chat, watch.is_direct)
+        kind = {"completed": "run_result", "failed": "run_failed"}.get(str(status))
+        if binding is None or kind not in binding.deliver:
+            await self._store.settle(name, watch.run_id, CLOSED)
+            log.info("channel run ended, nothing to deliver", status=status)
+            return
+        text = self._run_text(view, binding, kind)
+        # 보내기 전에 기록한다 — 기록하지 못하면 보내지 않는다 (예외가 그대로 올라간다)
+        if not await self._store.mark_sending(name, watch.run_id, kind):
+            return
+        outbound = OutboundMessage(chat=watch.chat, reply_to=watch.reply_to, text=text)
+        try:
+            await self._adapter.send(outbound)
+        except Exception as err:  # noqa: BLE001 — 플랫폼마다 예외가 다르다
+            retry = surely_not_received(err)
+            code = err.code if isinstance(err, AaestroError) else None
+            log.warning("channel run delivery failed", kind=kind, error_code=code,
+                        cause=type(err).__name__, retried=retry)  # fmt: skip
+            self._counters[OUTBOUND, FAILED].inc()
+            await self._store.settle(name, watch.run_id, RETRY if retry else SEND_FAILED)
+            return
+        self._counters[OUTBOUND, COMPLETED].inc()
+        log.info("channel run delivered", kind=kind)
+        await self._store.settle(name, watch.run_id, SENT)
+
+    @staticmethod
+    def _run_text(view: dict[str, Any], binding: Binding, kind: str) -> str:
+        if kind == "run_failed":
+            error = view.get("error")
+            code = error.get("code") if isinstance(error, dict) else None
+            shown = f" ({code})" if isinstance(code, str) and code in ErrorCode else ""
+            return FAILURE_NOTICE.format(code=shown)
+        state = view.get("state")
+        value = state.get(binding.target.result_key) if isinstance(state, dict) else None
+        if value is None:
+            return RESULT_MISSING_NOTICE
+        text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
+        if len(text) <= MAX_REPLY_CHARS:
+            return text
+        return text[: MAX_REPLY_CHARS - len(TRUNCATED_MARK)] + TRUNCATED_MARK
 
     async def _ready_deployments(self, graph: str) -> list[str]:
         items = await retrying(

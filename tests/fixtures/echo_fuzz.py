@@ -157,7 +157,12 @@ RICH_CHANNEL: dict[str, Any] = {
         "bindings": [
             {
                 "match": {"chat": "C001"},
-                "target": {"graph": "research-pipeline", "input_key": "query"},
+                "target": {
+                    "graph": "research-pipeline",
+                    "input_key": "query",
+                    "result_key": "report",
+                },
+                "deliver": ["run_result", "run_failed"],
             },
             {
                 "match": {"direct": True},

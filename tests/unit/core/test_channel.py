@@ -107,6 +107,11 @@ def test_validate_bad_spec_rejected(spec):
         {"match": {"chat": "C1"}, "target": {"agent": "a", "input_key": "q", "reply_key": " "}},
         {"match": {"chat": "C1"}, "target": {"graph": "g", "input_key": "q", "deployment": ""}},
         {"match": {"chat": "C1"}, "target": {"graph": "g"}},
+        {"match": {"chat": "C1"}, "target": {"agent": "a", "input_key": "q", "result_key": "r"}},
+        {**CHAT, "deliver": ["run_result"]},
+        {**CHAT, "deliver": ["run_failed", "run_failed"]},
+        {**CHAT, "deliver": ["run_stopped"]},
+        {**DIRECT, "deliver": ["run_failed"]},
     ],
 )
 def test_validate_bad_binding_rejected(binding):
@@ -148,3 +153,20 @@ def test_binding_for_direct_matches_only_direct():
 
 def test_binding_for_unknown_chat_is_none():
     assert make().spec.binding_for("C999", False) is None
+
+
+def test_validate_deliver_with_result_key_loads():
+    binding = {
+        "match": {"chat": "C1"},
+        "target": {"graph": "g", "input_key": "q", "result_key": "report"},
+        "deliver": ["run_result", "run_failed"],
+    }
+
+    loaded = make(bindings=[binding]).spec.bindings[0]
+
+    assert loaded.deliver == ("run_result", "run_failed")
+    assert loaded.target.result_key == "report"
+
+
+def test_validate_deliver_defaults_to_nothing():
+    assert make().spec.bindings[0].deliver == ()

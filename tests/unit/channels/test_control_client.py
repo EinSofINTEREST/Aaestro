@@ -115,3 +115,21 @@ async def test_unencodable_body_is_refused_before_sending():
 
     assert err.code == ErrorCode.VAL_002
     assert seen == []
+
+
+async def test_get_run_reads_the_run_view_with_the_channel_token():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json={"status": "completed", "state": {"r": 1}})
+
+    control = client(handler)
+    view = await control.get_run("ch-a/b")
+    await control.aclose()
+
+    (request,) = seen
+    assert request.method == "GET"
+    assert request.url.raw_path == b"/v1/runs/ch-a%2Fb"
+    assert request.headers["authorization"] == f"Bearer {TOKEN}"
+    assert view == {"status": "completed", "state": {"r": 1}}
