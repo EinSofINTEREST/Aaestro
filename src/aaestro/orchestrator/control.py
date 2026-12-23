@@ -1051,6 +1051,7 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
                 "version": m.metadata.version,
                 "group": m.metadata.group,
                 "description": m.metadata.description,
+                "display_name": m.metadata.display_name,
                 "model": {"provider": m.spec.model.provider, "name": m.spec.model.name},
             },
         )
@@ -1067,6 +1068,7 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
                 "name": g.metadata.name,
                 "version": g.metadata.version,
                 "description": g.metadata.description,
+                "display_name": g.metadata.display_name,
                 "mode": str(g.spec.mode),
                 "goal": g.spec.goal,
                 "nodes": len(g.spec.nodes),

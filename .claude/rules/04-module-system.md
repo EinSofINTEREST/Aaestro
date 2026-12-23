@@ -583,6 +583,7 @@ metadata:
   name: research-pipeline
   version: 1.0.0
   description: 질의 → 계획 → 리서치 → 작성 파이프라인
+  display_name: 리서치 파이프라인   # 표시 이름 (선택) — 고유하지 않다, 규칙은 02 Manifest Rules 2
 
 spec:
   mode: mission                 # mission(달성형, 기본) | service(상주형) — 01 참조
@@ -1108,7 +1109,7 @@ graphs/{name}.yaml
      `ask` 문구 수정 = minor (구간 재보정 수반) / 구간 · `use_bands` 만 조정 = patch
    - Skillpack: skill 삭제·이름 변경 = **major** / skill 추가·`description` 변경(모델이 skill 을
      고르는 근거가 바뀐다) = minor / 본문·`references/`·`scripts/`·`assets/` 수정 = patch
-   - Graph: state schema 변경 = **major** / state compaction — `summarize` 추가·제거 = **major**
+   - Graph: `metadata.display_name` 만 변경 = patch / state schema 변경 = **major** / state compaction — `summarize` 추가·제거 = **major**
      (리스트 항목에 요약 객체가 생기거나 사라진다), `keep_last` · `keep_first` · `dedupe` 의
      추가·제거·전환 = minor, 수치 · `compactor` · `template` 조정 = patch
 

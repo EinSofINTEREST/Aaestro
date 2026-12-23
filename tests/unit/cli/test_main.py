@@ -147,6 +147,22 @@ def test_status_emits_json(workspace, capsys):
     assert payload["agents"] == ["solo"]
 
 
+def test_status_display_name_shown_in_name_order_with_name_fallback(workspace, capsys):
+    import json
+
+    manifest = workspace / "agents" / "solo" / "manifest.yaml"
+    doc = yaml.safe_load(manifest.read_text(encoding="utf-8"))
+    doc["metadata"]["display_name"] = "솔로 에이전트"
+    manifest.write_text(yaml.safe_dump(doc, allow_unicode=True), encoding="utf-8")
+
+    run_cli(["--root", str(workspace), "--json", "status"])
+
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["agents"] == ["solo"]
+    assert payload["agent_display_names"] == ["솔로 에이전트"]
+    assert "graph_display_names" not in payload
+
+
 # --- validate / deploy --------------------------------------------------------
 
 
