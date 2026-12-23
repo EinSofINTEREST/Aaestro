@@ -332,6 +332,56 @@ async def test_session_of_deactivated_while_reading_the_store_returns_none(
     assert await pending is None
 
 
+async def test_session_of_expiring_while_reading_the_store_returns_none(users, accounts):
+    now = [0.0]
+    logins = Logins(
+        users, ttl_s=60, clock=lambda: now[0], accounts=accounts, signup_max_accounts=10
+    )
+    session = (await logins.signup(accounts.issue_invite().code, "alice", PASSWORD)).session
+    original = accounts.session_epoch
+
+    def slow(name: str) -> Any:
+        value = original(name)
+        now[0] = 61  # 조회가 끝나기 전에 만료를 넘는다
+        return value
+
+    accounts.session_epoch = slow  # type: ignore[method-assign]
+    now[0] = 59
+
+    assert await logins.session_of(session) is None
+    accounts.session_epoch = original  # type: ignore[method-assign]
+    now[0] = 0
+    assert await logins.session_of(session) is None  # 지워졌다
+
+
+async def test_deactivate_awaiting_the_store_keeps_a_session_issued_after_reactivation(
+    logins, accounts, monkeypatch
+):
+    old = (await logins.signup(accounts.issue_invite().code, "alice", PASSWORD)).session
+    original = accounts.set_status
+    read, release = threading.Event(), threading.Event()
+    calls: list[str] = []
+
+    def paused(name: str, status: str) -> Any:
+        value = original(name, status)
+        calls.append(status)
+        if len(calls) == 1:  # 첫 호출 (비활성화) 만 갱신 뒤에 붙잡는다
+            read.set()
+            release.wait(5)
+        return value
+
+    monkeypatch.setattr(accounts, "set_status", paused)
+    pending = asyncio.create_task(logins.set_active("alice", active=False))
+    assert await asyncio.to_thread(read.wait, 5)
+    assert await logins.set_active("alice", active=True)
+    fresh = (await logins.login("alice", PASSWORD)).session
+    release.set()
+
+    assert await pending
+    assert await logins.session_of(fresh) == ("alice", Role.USER)
+    assert await logins.session_of(old) is None
+
+
 async def test_login_deactivated_while_verifying_answers_like_an_unknown_account(
     logins, accounts, monkeypatch
 ):

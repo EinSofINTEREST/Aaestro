@@ -386,6 +386,10 @@ class Logins:
         except AaestroError as err:
             log.warning("session account check failed", error_code=str(err.code))
             return None
+        # 조회가 만료 직전에 시작해 만료 뒤에 끝날 수 있다 — 기다린 뒤에 다시 본다
+        if expires <= self._clock():
+            self._sessions.pop(key, None)
+            return None
         # 저장소를 기다리는 사이 이 프로세스의 비활성화 · 로그아웃이 세션을 지웠을 수 있다
         if self._sessions.get(key) != held:
             return None
@@ -402,15 +406,18 @@ class Logins:
         """
         if self._accounts is None:
             raise RuntimeError("no account store")
-        found = await asyncio.to_thread(
+        epoch = await asyncio.to_thread(
             self._accounts.set_status, name, ACTIVE if active else INACTIVE
         )
-        if found and not active:
+        if epoch is not None and not active:
+            # 기다리는 사이 재활성화 + 새 로그인이 있었을 수 있다 — 올린 세대보다 앞선 것만
             for key in [
-                k for k, (n, r, _, _) in self._sessions.items() if n == name and r is Role.USER
+                k
+                for k, (n, r, _, e) in self._sessions.items()
+                if n == name and r is Role.USER and e < epoch
             ]:
                 del self._sessions[key]
-        return found
+        return epoch is not None
 
     def _issue(self, name: str, role: Role, epoch: int) -> str:
         # 수명은 발급 시점부터 — 해시 · 저장소 대기가 ttl 을 먹으면 발급 직후 만료된 쿠키가 나간다

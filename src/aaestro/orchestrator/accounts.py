@@ -157,8 +157,8 @@ class SqliteAccountStore:
             ).fetchall()
         return [{"name": n, "status": s, "created_at": c} for n, s, c in rows]
 
-    def set_status(self, name: str, status: str) -> bool:
-        """Set an account active or inactive; False when the account does not exist.
+    def set_status(self, name: str, status: str) -> int | None:
+        """Set an account active or inactive; the session generation after it, None when missing.
 
         비활성화는 세션 세대 (``session_epoch``) 를 올린다 — 어느 프로세스든 그 전에 발급한 세션은
         다시 활성화해도 세대가 달라 통하지 않는다.
@@ -171,7 +171,12 @@ class SqliteAccountStore:
                 "UPDATE accounts SET status = ?, session_epoch = session_epoch + ? WHERE name = ?",
                 (status, bump, name),
             ).rowcount
-        return changed > 0
+            if changed == 0:
+                return None
+            row = conn.execute(
+                "SELECT session_epoch FROM accounts WHERE name = ?", (name,)
+            ).fetchone()
+        return int(row[0])
 
     def session_epoch(self, name: str) -> int | None:
         """The session generation of an active account, or None when inactive or missing."""
