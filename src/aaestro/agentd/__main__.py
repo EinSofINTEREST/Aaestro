@@ -28,7 +28,7 @@ from uvicorn.server import HANDLED_SIGNALS
 
 from aaestro.agentd.a2a_server import admit_a2a_mode, build_peer_client, peer_display_names
 from aaestro.agentd.health import agent_health
-from aaestro.agentd.mcp import build_mcp_client
+from aaestro.agentd.mcp import ask_hold_s, build_mcp_client
 from aaestro.agentd.server import AgentRuntime, create_app
 from aaestro.agentd.telemetry import ExecutorTelemetry
 from aaestro.agentd.tools import AgentToolRegistry
@@ -300,6 +300,7 @@ async def build_executor(
     """
     # runtime 은 실행기 종류와 무관하게 이 env 를 넣는다 — 깨진 값은 어느 실행기든 거절 (#1134)
     display_names = peer_display_names()
+    ask_hold_s(os.environ, manifest.name)
     # manifest 가 커스텀 실행기를 선언했으면 그것이 이 이미지의 실행기다.
     # truthiness 로 보면 `entrypoint: ""` 가 **미선언과 같아져** 조용히 표준
     # 실행기로 떨어진다 — 선언한 이상 해석 실패로 거부해야 한다

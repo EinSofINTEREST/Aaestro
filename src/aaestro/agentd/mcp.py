@@ -62,7 +62,7 @@ def build_mcp_client(
             details={"setting": DEPLOYMENT_ID_ENV},
         )
     # 프록시가 없어도 값은 검증한다 — 적용만 프록시 배포로 한정
-    ask_hold = _ask_hold(env, agent)
+    ask_hold = ask_hold_s(env, agent)
     return McpClient(
         agent=agent,
         transports=TransportSelector(
@@ -83,8 +83,12 @@ def build_mcp_client(
     )
 
 
-def _ask_hold(env: Mapping[str, str], agent: str) -> float | None:
-    """`ACCESS_ASK_TIMEOUT_ENV` — 없으면 None, 수가 아니거나 양의 유한수가 아니면 ``CFG_001``."""
+def ask_hold_s(env: Mapping[str, str], agent: str) -> float | None:
+    """`ACCESS_ASK_TIMEOUT_ENV` — 없으면 None, 수가 아니거나 양의 유한수가 아니면 ``CFG_001``.
+
+    agentd 기동 (``build_executor``) 이 실행기 종류와 무관하게 한 번 부른다 — MCP 를 조립하지
+    않는 실행기 (커스텀 entrypoint · echo · MCP 서버 없음) 도 runtime 은 같은 env 를 넣는다.
+    """
     from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
     from aaestro.protocols.mcp.transport import ACCESS_ASK_TIMEOUT_ENV
 
