@@ -23,7 +23,13 @@ from typing import Any, Literal
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, repeated_positions
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    raise_detached,
+    repeated_positions,
+)
 from aaestro.core.manifest import SemVer
 from aaestro.core.skill import SkillSpec, build_spec, get_spec
 from aaestro.core.yamlio import MAX_YAML_BYTES
@@ -186,7 +192,7 @@ def read_requirements(path: ModulePath, ref: str) -> tuple[SkillsetRequirement, 
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise _requirements_file_error("requirements.txt is not utf-8", ref) from None
+        raise_detached(_requirements_file_error("requirements.txt is not utf-8", ref))
     found: list[SkillsetRequirement] = []
     for number, raw_line in enumerate(text.splitlines(), start=1):
         line = _COMMENT.sub("", raw_line).strip(" \t")
@@ -254,7 +260,7 @@ def _read_requirements_file(file: Path, ref: str) -> bytes:
             raw = handle.read(MAX_YAML_BYTES + 1)
     except OSError:
         # OSError 문자열은 경로를 싣는다
-        raise _requirements_file_error("requirements.txt could not be read", ref) from None
+        raise_detached(_requirements_file_error("requirements.txt could not be read", ref))
     if len(raw) > MAX_YAML_BYTES:
         raise _requirements_file_error(
             f"requirements.txt is larger than {MAX_YAML_BYTES} bytes", ref

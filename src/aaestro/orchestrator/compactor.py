@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any
 from pydantic import ValidationError
 
 from aaestro.core.agent import CONTROL_OVERHEAD_S
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.topology import NodeSpec
 from aaestro.orchestrator.compaction import (
     SummarizePolicy,
@@ -101,13 +101,15 @@ class StateCompactor:
                 nodes[name] = NodeSpec(id=policy.template, agent=policy.compactor)
             except ValidationError as err:
                 # 선언 값은 싣지 않는다 — 어느 필드가 왜 틀렸는지만
-                raise _compaction_error(
-                    ErrorCode.GRAPH_001,
-                    "summarize compaction does not name a usable template",
-                    graph=topology.name,
-                    field=name,
-                    problem=err.errors()[0]["msg"],
-                ) from None
+                raise_detached(
+                    _compaction_error(
+                        ErrorCode.GRAPH_001,
+                        "summarize compaction does not name a usable template",
+                        graph=topology.name,
+                        field=name,
+                        problem=err.errors()[0]["msg"],
+                    )
+                )
         return nodes
 
     def _reject_unsound_declaration(self, topology: GraphTopology) -> None:

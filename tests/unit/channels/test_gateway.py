@@ -16,7 +16,12 @@ import pytest
 from structlog.testing import capture_logs
 
 from aaestro.channels.control_client import ControlClient
-from aaestro.channels.gateway import FAILURE_NOTICE, MAX_REPLY_CHARS, Gateway, channel_run_id
+from aaestro.channels.gateway import (
+    FAILURE_NOTICE,
+    MAX_REPLY_CHARS,
+    Gateway,
+    channel_run_id,
+)
 from aaestro.channels.platforms.base import InboundMessage, OutboundMessage
 from aaestro.channels.platforms.fake import FakeAdapter
 from aaestro.channels.store import ChannelStore
@@ -25,6 +30,8 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.waiting import spin, until
 
+# 문서에 적은 고정 문구 계약 — gateway 상수를 import 하지 않고 리터럴로 고정한다
+NOT_DEPLOYED_NOTICE = "The target of this channel is not deployed right now."
 TOKEN = "channel-token-secret"  # noqa: S105 — 테스트 값
 
 
@@ -327,7 +334,7 @@ async def test_run_graph_without_single_ready_deployment_fails(
 
     assert plane.paths("POST", "/v1/runs") == []
     assert await store.pending("ops") == []
-    assert adapter.sent == []
+    assert [m.text for m in adapter.sent] == [NOT_DEPLOYED_NOTICE]  # 대상 없음은 사용자에게 알린다
 
 
 async def test_run_fixed_deployment_skips_the_listing(store, plane, control, metrics):
@@ -808,3 +815,71 @@ async def test_run_restart_closes_the_message_before_the_notice(tmp_path, plane,
         await until(lambda: "notice" in store.events)
     assert store.events == ["done", "notice"]
     await store.close()
+
+
+LEAK = "LEAK-MARKER"
+
+
+def graph_none(plane: ControlPlane) -> None:
+    plane.deployments = []
+
+
+def graph_many(plane: ControlPlane) -> None:
+    plane.deployments = [
+        {"deployment_id": f"dep-{i}", "graph": "triage", "status": "ready"} for i in range(2)
+    ]
+
+
+def graph_submit_nf(plane: ControlPlane) -> None:
+    plane.submits = [problem(404, ErrorCode.NF_001, ErrorCategory.NOT_FOUND)]
+
+
+def agent_nf(plane: ControlPlane) -> None:
+    plane.invokes = [problem(404, ErrorCode.NF_001, ErrorCategory.NOT_FOUND)]
+
+
+def agent_ambiguous(plane: ControlPlane) -> None:
+    plane.invokes = [problem(409, ErrorCode.RT_010, ErrorCategory.RUNTIME)]
+
+
+@pytest.mark.parametrize(
+    ("setup", "direct", "fixed", "code"),
+    [
+        (graph_none, False, None, "NF_001"),
+        (graph_many, False, None, "RT_010"),
+        (graph_submit_nf, False, "dep-gone", "NF_001"),
+        (agent_nf, True, None, "NF_001"),
+        (agent_ambiguous, True, None, "RT_010"),
+    ],
+)
+async def test_run_target_not_deployed_notifies_once_without_leaking(
+    store, plane, control, metrics, setup, direct, fixed, code
+):
+    setup(plane)
+    # 표식은 control plane 응답의 message 에 넣는다 — 사용자 · 로그 어디에도 나오면 안 된다
+    plane.submits = [_leaky(r) for r in plane.submits]
+    plane.invokes = [_leaky(r) for r in plane.invokes]
+    adapter = FakeAdapter([message("dm:7", chat="dm", direct=True) if direct else message()])
+
+    with capture_logs() as logs:
+        async with running(
+            gateway_for(adapter, store, control, metrics, manifest(deployment=fixed))
+        ):
+            await until(lambda: count(metrics, "inbound", "failed") == 1)
+            await until(lambda: count(metrics, "outbound", "completed") == 1)
+
+    assert [m.text for m in adapter.sent] == [NOT_DEPLOYED_NOTICE]
+    warns = [e for e in logs if e["event"] == "channel target is not deployed"]
+    assert len(warns) == 1
+    assert warns[0]["error_code"] == code
+    assert warns[0]["target_kind"] == ("agent" if direct else "graph")
+    assert not [e for e in logs if e["event"] == "channel message failed"]
+    assert LEAK not in repr(logs) + repr(adapter.sent)
+    assert await store.pending("ops") == []
+
+
+def _leaky(response: httpx.Response) -> httpx.Response:
+    body = json.loads(response.content)
+    body["error"]["message"] = LEAK
+    body["error"]["details"] = {"x": LEAK}
+    return httpx.Response(response.status_code, json=body)

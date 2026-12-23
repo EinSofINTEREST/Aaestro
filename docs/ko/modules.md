@@ -856,6 +856,19 @@ spec:
   노드의 통과 수가 그 edge 의 `max_iterations` 와 같다.
 - checkpoint 밖의 피드백 저장 · 조회 API · `retention_days` 에 따른 정리는 아직 이 선언에 없다.
 
+## 표시 이름
+
+에이전트 · 그래프 선언은 사람이 읽는 라벨인 `metadata.display_name` 을 선택으로 둘 수 있다 (식별은 여전히
+`name`). 고유하지 않아 여러 선언이 같은 값을 가질 수 있고, 표시 이름만 바꾸는 것은 **patch** bump 다.
+
+- 1~64자, 앞뒤 공백 없음. 모든 언어의 글자 · 숫자, 공백 (U+0020), `-` `_` `.` 만 쓴다. 결합 표시는
+  글자 · 숫자 · 다른 결합 표시 뒤에서만 받고, 보이지 않는 글자 (변형 선택자 · 한글 채움 문자 등) 는 거절한다.
+- NFC 로 정규화된 값이어야 한다 — 바꿔 주지 않고 거절한다.
+- 값이 뒤에 모델이 읽는 줄에 들어가므로, 허용 목록으로 프레임워크 표기 (꺾쇠 · 대괄호) 와 줄바꿈을 막는다.
+- 위반은 다른 선언 오류와 같이 보고한다 (`VAL_002`, 같은 경로). 받은 값은 싣지 않는다.
+- `GET /v1/agents` · `GET /v1/graphs` 목록은 `display_name` 으로 싣고 (없으면 `null`), 표시 이름이 하나라도
+  있으면 `aaestro status` 가 `agent_display_names` / `graph_display_names` 를 더한다.
+
 ## 에이전트 — 모델 회복력
 
 에이전트의 `spec.model` 은 primary 모델이 실패했을 때의 동작을 선언할 수 있습니다. 아래 필드는
@@ -1207,6 +1220,7 @@ state 는 태스크 입력과 호출의 이름 · 인자뿐이고 provider 의 s
   임베딩 모델 변경 → minor 이상 + 전체 재인덱싱;
   스킬팩: skill 삭제 · 이름 변경 → **major**, skill 추가 · `description` 변경 → minor,
   본문 · 참조 · 스크립트 수정 → patch
+- 에이전트 · 그래프의 `metadata.display_name` 만 변경 → patch
 - 그래프 state 압축: 필드에 `summarize` 를 추가 · 제거 → **major** (리스트에 요약 객체가 생기거나
   사라진다); `keep_last` / `keep_first` / `dedupe` 의 추가 · 제거 · 전환 → minor; `n` /
   `over_tokens` / `keep_last` 조정이나 `compactor` / `template` 변경 → patch

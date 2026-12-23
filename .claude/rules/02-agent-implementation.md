@@ -159,6 +159,7 @@ metadata:
   version: 0.1.0                # semver — 계약 변경 시 반드시 bump
   group: research               # 소속 그룹 (선택, 최대 1개) — 미선언 시 global 만
   description: 웹 리서치 전담 에이전트
+  display_name: 웹 리서치  # 표시 이름 (선택) — 고유하지 않고, 식별은 name 이 한다 (Manifest Rules 2)
 
 spec:
   model:
@@ -231,6 +232,8 @@ spec:
    - 입력/출력 계약 변경 (minor/major)
    - promptset/skillset ref 변경 (patch 이상)
    - 모델 변경 (minor)
+   - `metadata.display_name` 만 변경 (patch) — 1~64자, 글자 · 숫자 · 공백 · `-` `_` `.` 만, NFC, 앞뒤 공백 없음.
+     뒤에 모델이 읽는 안내 줄에 들어가므로 프레임워크 표기나 줄을 만들 수 없게 허용 목록으로 거른다 (`VAL_002`, 받은 값은 싣지 않는다)
 3. **No Hidden Dependencies**: manifest 에 선언되지 않은 모듈/서버/자원 사용 금지
 4. **Reference Format**: 모듈 참조는 항상 `{type}/{name}@{version}` — latest 사용 금지
 5. **No Hierarchy Declaration**: manifest 에 에이전트 간 우열 관계 선언 금지 —

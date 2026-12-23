@@ -41,6 +41,7 @@ from aaestro.orchestrator.state_artifacts import (
 )
 from aaestro.orchestrator.submit import RunSubmitter
 from aaestro.orchestrator.summarizer import SUMMARY_TIMEOUT_S
+from tests.fixtures.error_chain import chain_text
 from tests.fixtures.topologies import make_mission, make_service
 
 COMPACTOR = "agents/writer@0.4.0"
@@ -1166,3 +1167,15 @@ def test_artifact_key_pieces_never_start_with_a_dot(slot, bad):
     key = artifact_key(parts["graph"], parts["run_id"], parts["field"], parts["boundary"])
 
     assert validate_key(key) == key
+
+
+def test_an_unusable_template_name_keeps_no_declared_value_in_the_chain(tmp_path):
+    """NodeSpec 검증 실패의 input_value 가 문맥에 남지 않는다 (#1125)."""
+    # 노드 id 로 쓸 수 없는 이름 — 노드 id 규칙은 예약어만 거절한다
+    topology = service_topology({"notes": {**SUMMARIZE, "template": "START"}})
+
+    with pytest.raises(AaestroError) as excinfo:
+        StateCompactor(topology, runtime=Runtime(), artifacts=artifact_store(tmp_path))
+
+    assert excinfo.value.code == ErrorCode.GRAPH_001
+    assert "input_value" not in chain_text(excinfo.value)

@@ -105,7 +105,10 @@ def _fields_set(value: Any, used: set[tuple[str, str]]) -> None:
     """검증된 문서가 **명시적으로** 채운 (모델, 필드) — 기본값으로 채워진 것은 세지 않는다."""
     if isinstance(value, BaseModel):
         for name in value.model_fields_set:
-            used.add((type(value).__name__, name))
+            # 상속한 필드는 부모 클래스의 validator 를 그대로 쓴다 — 부모 이름으로도 센다
+            for owner in type(value).__mro__:
+                if issubclass(owner, BaseModel) and name in owner.model_fields:
+                    used.add((owner.__name__, name))
             _fields_set(getattr(value, name), used)
     elif isinstance(value, dict):
         for item in value.values():

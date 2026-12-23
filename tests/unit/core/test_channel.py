@@ -41,6 +41,14 @@ def make(**spec):
     return ChannelManifest.model_validate(doc)
 
 
+def test_validate_display_name_rejected_as_unknown_key():
+    """표시 이름은 에이전트 · 그래프 선언에만 있다 (#1132)."""
+    doc = {**SLACK, "metadata": {**SLACK["metadata"], "display_name": "Slack"}}
+
+    with pytest.raises(ValidationError, match="display_name"):
+        ChannelManifest.model_validate(doc)
+
+
 def test_validate_slack_valid_loads():
     assert make().spec.platform == "slack"
 

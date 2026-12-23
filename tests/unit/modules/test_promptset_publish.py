@@ -14,6 +14,7 @@ import yaml
 
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCode
+from tests.fixtures.error_chain import chain_text
 
 REF = "promptsets/solo@0.1.0"
 
@@ -163,6 +164,7 @@ def test_a_non_utf8_template_only_drops_that_promptset(tmp_path, where):
     assert excinfo.value.code == ErrorCode.MOD_003
     assert excinfo.value.details["cause"] == "UnicodeDecodeError"
     assert excinfo.value.__cause__ is None
+    assert "secret_marker_xyz" not in chain_text(excinfo.value)
 
 
 def _loop_nest(depth: int) -> str:
@@ -307,3 +309,14 @@ def test_every_promptset_in_the_repository_is_published():
 
     assert listed.problems == ()
     assert listed.items
+
+
+def test_a_syntax_rejection_at_publish_keeps_no_template_text_in_the_chain(tmp_path):
+    """게시 검증의 구문 거절이 파서 예외 (토큰을 싣는다) 를 문맥에 남기지 않는다 (#1125)."""
+    catalog = publish(tmp_path, "{{ query secret_marker_xyz }}")
+
+    with pytest.raises(AaestroError) as excinfo:
+        catalog.module("promptsets", "solo", "0.1.0")
+
+    assert excinfo.value.code == ErrorCode.MOD_003
+    assert "secret_marker_xyz" not in chain_text(excinfo.value)

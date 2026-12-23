@@ -17,7 +17,7 @@ import unicodedata
 from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any, Final
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.markers import defang
 from aaestro.core.skill import SkillSpec
 from aaestro.modules.boundary import SKILLS_HEADER
@@ -203,11 +203,11 @@ def _read_document(skill: PackedSkill) -> SkillDocument:
             os.close(fd)
         _, body = parse_skill_md(raw.decode("utf-8"))
     except SkillViolation:
-        raise _unreadable("violates skill rules") from None
+        raise_detached(_unreadable("violates skill rules"))
     except UnicodeDecodeError:
-        raise _unreadable("not utf-8") from None
+        raise_detached(_unreadable("not utf-8"))
     except OSError:
-        raise _unreadable("unreadable") from None
+        raise_detached(_unreadable("unreadable"))
     if len(body) > MAX_SKILL_BODY_CHARS:
         # 로드 뒤 바뀐 파일도 여기서 걸린다 — 본문은 싣지 않고 이름 · 길이 · 상한만
         raise AaestroError(
@@ -265,9 +265,9 @@ def _read_file(skill: PackedSkill, parts: tuple[str, ...]) -> bytes:
         return _open_chain(skill, relative)
     except SkillViolation:
         # 사유 글에는 링크의 상대 경로가 실린다 — 받은 경로와 같을 수 있어 종류만 남긴다
-        raise _unreadable("violates skill containment") from None
+        raise_detached(_unreadable("violates skill containment"))
     except OSError:
-        raise _unreadable("unreadable") from None
+        raise_detached(_unreadable("unreadable"))
 
 
 def _missing() -> AaestroError:
@@ -304,7 +304,7 @@ def _open_chain(skill: PackedSkill, relative: tuple[str, ...]) -> bytes:
         try:
             file_fd = os.open(relative[-1], FILE_FLAGS, dir_fd=fd)
         except IsADirectoryError:
-            raise _missing() from None
+            raise_detached(_missing())
     finally:
         os.close(fd)
     try:

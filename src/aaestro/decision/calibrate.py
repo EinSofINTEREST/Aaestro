@@ -21,7 +21,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final
 
 from aaestro.core.decision import SET_SHAPES, Band, QuestionKind, SetShape
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    raise_detached,
+    require_encodable,
+)
 from aaestro.decision.bands import band_for
 from aaestro.decision.providers.fake import LabelOracleDecisionModel
 from aaestro.decision.uses import (
@@ -225,7 +231,7 @@ def _rows(ref: str, question: Question, data: bytes) -> list[dict[str, Any]]:
         lines = io.StringIO(data.decode("utf-8"), newline=None).readlines()
         return [json.loads(line) for line in lines if line.strip()]
     except (ValueError, RecursionError):  # UnicodeDecodeError · JSONDecodeError 포함
-        raise _rejected(ref, question.name, "unreadable label set") from None
+        raise_detached(_rejected(ref, question.name, "unreadable label set"))
 
 
 def oracle_for(sets: dict[str, QuestionSets]) -> LabelOracleDecisionModel:

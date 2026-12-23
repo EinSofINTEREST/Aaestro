@@ -1906,3 +1906,84 @@ async def test_a_start_canceled_while_naming_its_replica_waits_for_the_name_writ
         names.release.set()  # 단언이 실패해도 막힌 worker 를 30초 붙잡지 않는다
     with pytest.raises(asyncio.CancelledError):
         await starting
+
+
+def _a2a_worker(name: str = "worker") -> AgentManifest:
+    return grouped(name).model_copy(
+        update={
+            "spec": grouped(name).spec.model_copy(
+                update={"a2a": grouped(name).spec.a2a.model_copy(update={"enabled": True})}
+            )
+        }
+    )
+
+
+def _port_launcher(client: FakeDockerClient | None = None, **kwargs: object) -> AgentLauncher:
+    agents = AgentLauncher(engine=DockerEngine(client=client or FakeDockerClient()), **kwargs)  # type: ignore[arg-type]
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    return agents
+
+
+async def test_a_failed_start_returns_the_port_it_allocated_itself():
+    """#1125 — 스스로 할당한 포트는 엔진 기동이 실패하면 반납한다."""
+    agents = _port_launcher(FakeDockerClient(start_error=RuntimeError("daemon hiccup")))
+
+    with pytest.raises(AaestroError):
+        await agents.start(_a2a_worker(), deployment=TEST_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, "worker") is None, "스스로 할당한 포트가 남았다"
+
+
+async def test_a_quota_refused_start_holds_no_port():
+    groups = {"research": quota_group(max_agents=1)}
+    agents = _port_launcher(groups=groups.get)
+    await agents.start(_a2a_worker(), deployment=TEST_DEPLOYMENT)
+
+    with pytest.raises(AaestroError) as excinfo:
+        await agents.start(_a2a_worker(), replica=1, deployment=TEST_DEPLOYMENT)
+
+    assert excinfo.value.code == ErrorCode.RT_006
+    assert agents.ports.held(TEST_DEPLOYMENT, "worker", replica=1) is None
+    await agents.stop_all()
+
+
+async def test_a_cancelled_start_returns_the_port_it_allocated_itself():
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class HeldNames(InMemoryNames):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+
+        def ensure_name(self, row):
+            self.entered.set()
+            self.release.wait(30)
+            return super().ensure_name(row)
+
+    names = HeldNames()
+    agents = _port_launcher(names=ContainerNames(names))
+    starting = asyncio.create_task(agents.start(_a2a_worker(), deployment=TEST_DEPLOYMENT))
+    await until(names.entered.is_set)
+    assert agents.ports.held(TEST_DEPLOYMENT, "worker") is not None
+    try:
+        starting.cancel()
+        await spin(5)
+    finally:
+        names.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+
+    assert agents.ports.held(TEST_DEPLOYMENT, "worker") is None, "취소된 기동의 포트가 남았다"
+
+
+async def test_a_failed_start_keeps_a_port_the_slot_already_held():
+    """같은 자리가 미리 쥔 포트는 allocate 가 그대로 돌려줘도 놓지 않는다."""
+    worker = _a2a_worker()
+    agents = _port_launcher(FakeDockerClient(start_error=RuntimeError("daemon hiccup")))
+    agents.ports.reserve(TEST_DEPLOYMENT, worker.name, 9105)  # 호출자 · 재부착이 미리 잡은 몫
+
+    with pytest.raises(AaestroError):
+        await agents.start(worker, deployment=TEST_DEPLOYMENT)
+
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == 9105

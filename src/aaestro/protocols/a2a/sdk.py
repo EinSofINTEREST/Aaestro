@@ -163,6 +163,11 @@ def _card_failure_is_transient(err: Exception) -> bool:
     status = _status_of(err)
     if status is not None:
         return status in (408, 429) or status >= 500
+    # 스킴 거절은 연결 풀이 연결을 잡기 전에 낸다 — RequestError 계열이지만 다시 보내도 같다 (#1125)
+    if isinstance(err, httpx.UnsupportedProtocol) or isinstance(
+        err.__cause__, httpx.UnsupportedProtocol
+    ):
+        return False
     # 상태가 없으면 연결 · 전송 오류만 일시다 — 카드 본문 해석 실패는 다시 받아도 같다
     return isinstance(err, httpx.RequestError) or isinstance(err.__cause__, httpx.RequestError)
 
@@ -257,16 +262,21 @@ class SdkPeerTransport:
         headers: Mapping[str, str],
     ) -> TaskResult:
         """레플리카 하나에 보낸다."""
+        failure: AaestroError | None = None
         try:
             client = await self._client(callee, address, token=token, headers=headers)
-        except (A2AClientError, httpx.HTTPError) as err:
+        except (A2AClientError, httpx.HTTPError, httpx.InvalidURL) as err:
             # AgentCard 를 얻지 못했다 — 태스크를 보내기 전이라 일시 장애는 재시도해도 안전하다.
-            # 영구 오류 (404 등 · 해석할 수 없는 카드) 는 다시 받아도 같다 — 비재시도 (#776)
+            # 영구 오류 (404 등 · 해석할 수 없는 카드 · 요청을 만들기 전 거절된 주소 — InvalidURL 은
+            # HTTPError 계열이 아니다, #1125) 는 다시 받아도 같다 — 비재시도 (#776)
             if _card_failure_is_transient(err):
-                # 원인에 SDK 예외를 두지 않는다 — 카드 URL 이 들고 원인은 모델에 실린다 (#792)
-                raise unreachable(self.agent, callee, cause=type(err).__name__) from None
-            rejected = _client_rejection(self.agent, callee, err)
-            raise rejected from rejected.__cause__
+                failure = unreachable(self.agent, callee, cause=type(err).__name__)
+            else:
+                failure = _client_rejection(self.agent, callee, err)
+        if failure is not None:
+            # except 밖에서 올린다 — 안에서 올리면 SDK 예외가 __context__ 로 남는다. 그 예외는
+            # 카드 URL 을 들고 원인 사슬은 모델에 실린다 (#792)
+            raise failure from failure.__cause__
         # 표는 만료되어 새로 받는다 — 헤더는 이 호출의 것으로, 이 태스크 안에서만 싣는다
         scoped = _CALL_HEADERS.set(self.call_headers(token, headers))
         try:

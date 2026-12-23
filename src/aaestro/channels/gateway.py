@@ -36,6 +36,10 @@ MAX_REPLY_CHARS = 3500
 FAILURE_NOTICE = "The request could not be completed{code}."
 """agent 대상이 실패했을 때 대화에 보내는 안내 — 코드는 ``ErrorCode`` 멤버일 때만 싣는다 (태스크
 결과의 코드는 에이전트가 쓴 값일 수 있다). 에러 message · details · 본문은 싣지 않는다."""
+NOT_DEPLOYED_NOTICE = "The target of this channel is not deployed right now."
+"""대상 배포가 없을 때 대화에 보내는 고정 안내 — control plane 의 응답 내용은 싣지 않는다."""
+NOT_DEPLOYED_CODES = frozenset({ErrorCode.NF_001, ErrorCode.RT_010})
+"""배포가 없거나 (``NF_001``) 하나로 정해지지 않는 (``RT_010``) 경우 — 안내 + WARN 한 번."""
 RUN_ID_PREFIX = "ch-"
 SUBMITTABLE = frozenset({"ready", "degraded"})
 """저장된 READY 의 관측값 둘 — ``/v1/deployments`` 는 레플리카 하나가 unhealthy 면 ``degraded`` 를
@@ -233,9 +237,13 @@ class Gateway:
     async def _submit(
         self, message: InboundMessage, target: BindingTarget, graph: str, log: Any
     ) -> str:
-        deployment = target.deployment or await self._ready_deployment(graph, log)
+        deployment = target.deployment
         if deployment is None:
-            return FAILED
+            ready = await self._ready_deployments(graph)
+            if len(ready) != 1:
+                code = ErrorCode.NF_001 if not ready else ErrorCode.RT_010
+                return await self._not_deployed(message, "graph", graph, code, log)
+            deployment = ready[0]
         run_id = channel_run_id(self._channel.name, message.delivery_key)
         log = log.bind(run_id=run_id)
         payload = {target.input_key: message.text}
@@ -251,6 +259,8 @@ class Gateway:
                 run_id=run_id,
             )
         except AaestroError as err:
+            if err.code in NOT_DEPLOYED_CODES:
+                return await self._not_deployed(message, "graph", graph, err.code, log)
             if err.code != ErrorCode.GRAPH_006:
                 raise
             # 앞선 시도가 접수됐다 (timeout 뒤 재시도 · 재시작 복구) — 완료로 센다. 재시작 복구는
@@ -262,7 +272,7 @@ class Gateway:
         log.info("channel run submitted", text_chars=len(message.text))
         return COMPLETED
 
-    async def _ready_deployment(self, graph: str, log: Any) -> str | None:
+    async def _ready_deployments(self, graph: str) -> list[str]:
         items = await retrying(
             NETWORK_RETRY,
             self._control.list_deployments,
@@ -271,27 +281,34 @@ class Gateway:
             channel=self._channel.name,
             platform=self._channel.spec.platform,
         )
-        ready = [
+        return [
             item["deployment_id"]
             for item in items
             if item.get("graph") == graph
             and item.get("status") in SUBMITTABLE
             and isinstance(item.get("deployment_id"), str)
         ]
-        if len(ready) != 1:
-            log.warning("channel graph has no single ready deployment", graph=graph,
-                        ready_deployments=len(ready))  # fmt: skip
-            return None
-        return str(ready[0])
+
+    async def _not_deployed(
+        self, message: InboundMessage, kind: str, name: str, code: str, log: Any
+    ) -> str:
+        log.warning("channel target is not deployed", target_kind=kind, error_code=code,
+                    **{kind: name})  # fmt: skip
+        await self._reply(message, NOT_DEPLOYED_NOTICE, log)
+        return FAILED
 
     async def _invoke(self, message: InboundMessage, target: BindingTarget, log: Any) -> str | None:
         log = log.bind(agent=str(target.agent))
         try:
             return await self._invoke_agent(message, target, log)
-        except Exception as err:
+        except AaestroError as err:
+            if err.code not in NOT_DEPLOYED_CODES:
+                await self._notify_failure(message, err.code, log)
+                raise
+            return await self._not_deployed(message, "agent", str(target.agent), err.code, log)
+        except Exception:
             # 취소는 Exception 이 아니라 안내 없이 그대로 간다 — 실패 기록 · 계수는 handle 몫
-            code = err.code if isinstance(err, AaestroError) else ErrorCode.INTERNAL_001
-            await self._notify_failure(message, code, log)
+            await self._notify_failure(message, ErrorCode.INTERNAL_001, log)
             raise
 
     async def _notify_failure(self, message: InboundMessage, code: object, log: Any) -> None:
