@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 import asyncio
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -225,18 +227,40 @@ async def test_the_wait_wakes_on_a_decision_in_the_same_process(registry):
     assert answered.status is AskStatus.APPROVED
 
 
+DECIDE_ELSEWHERE = """
+import sys
+from aaestro.access.model import OPERATOR, AskStatus
+from aaestro.access.store import SqliteAccessStore
+
+store = SqliteAccessStore(path=sys.argv[1])
+assert store.decide_pending(sys.argv[2], AskStatus.APPROVED, OPERATOR, None, float(sys.argv[3]))
+"""
+
+
 async def test_the_wait_polls_a_decision_made_by_another_process(tmp_path, clock):
     catalog = Catalog.under(access_workspace(tmp_path))
     path = tmp_path / "access.db"
     waiter = AccessRegistry(store=SqliteAccessStore(path=path), catalog=catalog, clock=clock)
-    other = AccessRegistry(store=SqliteAccessStore(path=path), catalog=catalog, clock=clock)
     held = waiter.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send")
     naps: list[float] = []
 
     async def sleep(seconds: float) -> None:
         naps.append(seconds)
         if len(naps) == 1:
-            other.decide_pending(held.pending_id, approve=True)  # 다른 프로세스의 결정
+            # 실제 별도 프로세스가 같은 sqlite 파일에서 결정한다 — 이 프로세스의 이벤트는 모른다
+            await asyncio.to_thread(
+                subprocess.run,  # 고정 인자 · 테스트 인터프리터
+                [
+                    sys.executable,
+                    "-c",
+                    DECIDE_ELSEWHERE,
+                    str(path),
+                    held.pending_id,
+                    str(clock.now),
+                ],
+                check=True,
+                timeout=60,
+            )
         clock.now += seconds
 
     waiter.sleep = sleep
@@ -272,3 +296,31 @@ async def test_the_wait_returns_still_pending_when_wait_s_runs_out(registry, clo
 
     assert answered.status is AskStatus.PENDING
     assert clock.now == 1_002.5
+
+
+async def test_a_wait_ending_on_the_deadline_returns_expired(registry):
+    """만료 기준과 반환 판정이 다른 시각이면 마감에 깬 대기가 pending 을 돌려줬다 (qa 재현)."""
+    registry.store.put_pending(
+        PendingAsk(
+            pending_id="p1",
+            agent="worker",
+            kind=ResourceKind.MCP_TOOL,
+            target=TOOL,
+            summary="send",
+            claimed_run_id=None,
+            created_at=1.0,
+            deadline=1.5,
+        )
+    )
+    ticks = iter([1.0, 1.4, 1.5])
+    registry.clock = lambda: next(ticks, 1.5)
+
+    async def sleep(_seconds: float) -> None:
+        await asyncio.sleep(0)
+
+    registry.sleep = sleep
+
+    answered = await asyncio.wait_for(registry.wait_pending("p1", 0.5), timeout=5)
+
+    assert answered.status is AskStatus.EXPIRED
+    assert registry.store.pending("p1").status is AskStatus.EXPIRED

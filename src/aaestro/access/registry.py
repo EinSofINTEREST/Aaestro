@@ -725,7 +725,10 @@ class AccessRegistry:
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if no such call.
         """
-        self._expire()
+        return self._pending_at(pending_id, self.clock())
+
+    def _pending_at(self, pending_id: str, now: float) -> PendingAsk:
+        self._expire(now)
         found = self.store.pending(pending_id)
         if found is None:
             raise AaestroError(
@@ -763,8 +766,9 @@ class AccessRegistry:
         """
         until = self.clock() + wait_s
         while True:
-            found = self.pending(pending_id)
+            # 만료와 반환 판정을 같은 시각으로 — 마감과 wait_s 가 겹쳐도 pending 을 내지 않는다
             now = self.clock()
+            found = self._pending_at(pending_id, now)
             if found.status is not AskStatus.PENDING or now >= until:
                 return found
             if self._asks_changed is None:
@@ -1051,8 +1055,8 @@ class AccessRegistry:
         )
         return rule
 
-    def _expire(self) -> None:
-        for expired in self.store.expire_pendings(self.clock()):
+    def _expire(self, now: float | None = None) -> None:
+        for expired in self.store.expire_pendings(self.clock() if now is None else now):
             self._settled(expired)
 
     def _settled(self, ask: PendingAsk) -> None:
