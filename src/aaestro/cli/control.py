@@ -14,6 +14,7 @@ import httpx
 
 from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
 if TYPE_CHECKING:
     from collections.abc import Mapping, Sequence
@@ -410,7 +411,7 @@ class ControlClient:
     def revoke_invite(self, invite_id: str) -> dict[str, Any]:
         result: dict[str, Any] = self._request(
             "POST",
-            f"/v1/invites/{quote(invite_id, safe='')}/revoke",
+            f"/v1/invites/{_segment(invite_id, field='invite_id')}/revoke",
             run_scoped=False,
             server_details=True,
         )
@@ -425,11 +426,23 @@ class ControlClient:
         action = "activate" if active else "deactivate"
         result: dict[str, Any] = self._request(
             "POST",
-            f"/v1/accounts/{quote(name, safe='')}/{action}",
+            f"/v1/accounts/{_segment(name, field='name')}/{action}",
             run_scoped=False,
             server_details=True,
         )
         return result
+
+
+def _segment(value: str, *, field: str) -> str:
+    """경로 segment 하나로 인코딩한다 — `.` · `..` 는 httpx 가 접으므로 보내지 않는다."""
+    if not is_path_segment(value):
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="path identifier is not a single segment",
+            details={"field": field, "reason": NOT_A_SEGMENT},
+        )
+    return quote(value, safe="")
 
 
 def _deployment_query(deployment: str | None) -> str:

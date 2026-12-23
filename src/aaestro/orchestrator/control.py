@@ -686,6 +686,14 @@ class SignupBody(BaseModel):
     username: str = Field(pattern=f"^{USERNAME_PATTERN.pattern}$")
     password: str = Field(min_length=MIN_SIGNUP_PASSWORD_CHARS, max_length=MAX_PASSWORD_CHARS)
 
+    @field_validator("username")
+    @classmethod
+    def _routable_name(cls, value: str) -> str:
+        # `.` · `..` 는 관리 라우트 경로에서 클라이언트가 접어 다른 경로가 된다
+        if value in (".", ".."):
+            raise ValueError("username is not a single path segment")
+        return value
+
 
 def _login_router(logins: Logins) -> APIRouter:
     """로그인 · 로그아웃 — 자격 없이 닿고, 상태를 바꾸는 둘은 요청 헤더와 본문 상한을 본다."""

@@ -161,6 +161,8 @@ async def test_signup_over_the_limit_returns_403(users, accounts):
         pytest.param({"username": "alice", "password": "short-11ch"}, "password", id="short"),
         pytest.param({"username": "Alice!", "password": PASSWORD}, "username", id="pattern"),
         pytest.param({"username": "alice\n", "password": PASSWORD}, "username", id="newline"),
+        pytest.param({"username": ".", "password": PASSWORD}, "username", id="dot"),
+        pytest.param({"username": "..", "password": PASSWORD}, "username", id="dotdot"),
         pytest.param(
             {"username": "alice", "password": PASSWORD, "extra": 1}, "extra", id="unknown"
         ),
@@ -175,6 +177,26 @@ async def test_signup_malformed_body_returns_val_002(logins, accounts, form, fie
     assert body["code"] == ErrorCode.VAL_002
     assert field in {e["field"] for e in body["details"]["errors"]}
     assert "Alice!" not in response.text and "short-11ch" not in response.text
+
+
+@pytest.mark.parametrize("name", ["...", "a.b", ".a", "a."])
+async def test_signup_names_that_do_not_fold_in_a_path_are_accepted(logins, accounts, name):
+    async with client(plain(logins)) as api:
+        await signed_up(api, accounts, name)
+
+
+async def test_signup_dot_name_keeps_the_invite_unspent(logins, accounts):
+    code = accounts.issue_invite().code
+    async with client(plain(logins)) as api:
+        response = await api.post(
+            "/v1/signup", json={"code": code, "username": "..", "password": PASSWORD}
+        )
+        assert response.status_code == 400
+        retry = await api.post(
+            "/v1/signup", json={"code": code, "username": "alice", "password": PASSWORD}
+        )
+
+    assert retry.status_code == 204
 
 
 async def test_signup_without_the_request_header_returns_400(logins, accounts):

@@ -170,7 +170,8 @@ paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login 
   names; more than `orchestrator.signup_max_accounts` (default 100) accounts is `403`
   `{"detail": "signup limit reached"}`. A refused signup does not spend the code; of two signups
   with the same code only one succeeds.
-- The name follows the account-file rule (`[a-z0-9_.-]{1,64}`), the password is 12 to 1024
+- The name follows the account-file rule (`[a-z0-9_.-]{1,64}`) except that `.` and `..` are refused
+  (they become a path segment of the account routes), the password is 12 to 1024
   characters, the code at most 128; anything else is `VAL_002`. Signup shares login's guards: the
   request header, the per-name failure count (a signup counts as a failure until it succeeds) and
   the cap of four concurrent hashes, with the same two `429` answers. The password is hashed before
