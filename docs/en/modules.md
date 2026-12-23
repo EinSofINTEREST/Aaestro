@@ -530,6 +530,7 @@ the skill and the field
 | a `SKILL.md` that does not start with `---` | the standard requires frontmatter; without `name` and `description` nothing can select the skill |
 | a `SKILL.md` that is a symbolic link | it is read through a file descriptor so that what is checked is what is read (see below) |
 | hard-linked files (also files beside the skill directories: the pack root and directly under `skills/`) | there is no way to tell what else they are a name for |
+| a directory in the pack root other than `skills/` | nothing checks what is inside it (hard links, special files, limits), so it is not allowed at all; the error names the location only |
 | a broken pack no agent references | published packs are validated as a whole, like every other module type — otherwise the breakage surfaces the day someone references it |
 
 ### Containment and limits

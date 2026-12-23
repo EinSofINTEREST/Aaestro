@@ -382,8 +382,9 @@ def _reject_hard_link(info: os.stat_result, where: str) -> None:
 
 
 def _check_pack_root(pack_root: Path) -> None:
-    """팩 버전 디렉토리 직속 항목만 본다 — 하위 디렉토리는 ``skills/`` 만 읽는다.
+    """팩 버전 디렉토리 직속 항목만 본다 — 하위 디렉토리는 ``skills/`` 만 둘 수 있다.
 
+    ``skills/`` 밖의 디렉토리는 어떤 검사도 닿지 않는 자리라 (하드링크 · 특수 파일 · 상한) 거절한다.
     상한 검사가 skill 로드보다 먼저다. 링크 (symlink) 는 containment 검사 소관이라 건드리지 않는다.
     """
     entries = bounded_scandir(pack_root, MAX_PACK_ROOT_ENTRIES)
@@ -392,6 +393,8 @@ def _check_pack_root(pack_root: Path) -> None:
     for entry in entries:
         info = entry.stat(follow_symlinks=False)
         _reject_hard_link(info, PACK_ROOT)
+        if stat.S_ISDIR(info.st_mode) and entry.name != SKILLS_DIR:
+            raise SkillViolation(PACK_ROOT, "holds a directory other than skills/")
         if not (
             stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode)
         ):

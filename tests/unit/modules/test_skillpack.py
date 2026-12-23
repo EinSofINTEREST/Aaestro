@@ -596,11 +596,10 @@ def test_load_missing_skill_md_is_rejected(pack, tmp_path):
     assert error.details["errors"][0] == {"field": "SKILL.md", "problem": "is missing"}
 
 
-@pytest.mark.parametrize("inside", [False, True])
-def test_load_skills_directory_link_is_rejected(tmp_path, inside):
-    """`skills/` 자체가 링크면 팩 밖이든 안이든 받지 않는다."""
+def test_load_skills_directory_link_is_rejected(tmp_path):
+    """`skills/` 자체가 링크면 받지 않는다 (루트 안의 대상은 루트 디렉토리 규칙이 먼저 거절한다)."""
     root = make_pack(tmp_path)
-    real = (root / "real-skills") if inside else (tmp_path / "elsewhere")
+    real = tmp_path / "elsewhere"
     (root / "skills").rename(real)
     (root / "skills").symlink_to(real, target_is_directory=True)
 
@@ -610,10 +609,9 @@ def test_load_skills_directory_link_is_rejected(tmp_path, inside):
     assert "real directory" in error.details["errors"][0]["problem"]
 
 
-@pytest.mark.parametrize("inside", [False, True])
-def test_load_skill_directory_link_is_rejected(tmp_path, inside):
+def test_load_skill_directory_link_is_rejected(tmp_path):
     root = make_pack(tmp_path)
-    real = (root / "kept") if inside else (tmp_path / "elsewhere")
+    real = tmp_path / "elsewhere"
     (root / "skills" / "demo").rename(real)
     (root / "skills" / "demo").symlink_to(real, target_is_directory=True)
 
@@ -1403,6 +1401,31 @@ def test_a_special_file_in_the_pack_root_is_rejected(tmp_path):
 
     assert "special file" in str(error.details)
     assert "pipe-name" not in str(error.details) + error.message
+
+
+def test_a_directory_beside_skills_in_the_pack_root_is_rejected(tmp_path):
+    """skills/ 밖의 하위 디렉토리는 검사 대상이 아니므로 아예 두지 못한다."""
+    root = make_pack(tmp_path)
+    (root / "references").mkdir()
+    outside = tmp_path / "host-secret.txt"
+    outside.write_text("secret", encoding="utf-8")
+    os.link(outside, root / "references" / "leaked-name.md")
+
+    error = rejected(tmp_path)
+
+    assert "directory other than" in str(error.details)
+    assert "references" not in str(error.details) + error.message
+    assert "leaked-name" not in str(error.details) + error.message
+
+
+def test_an_empty_directory_beside_skills_in_the_pack_root_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "empty-dir").mkdir()
+
+    error = rejected(tmp_path)
+
+    assert "directory other than" in str(error.details)
+    assert "empty-dir" not in str(error.details) + error.message
 
 
 def test_the_pack_root_accepts_exactly_the_entry_limit(tmp_path):
