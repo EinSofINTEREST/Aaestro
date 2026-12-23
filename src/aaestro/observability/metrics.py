@@ -61,6 +61,12 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         ("agent", "group", "graph"),
         "Agent task duration",
     ),
+    MetricSpec(
+        "aaestro_agent_info",
+        "gauge",
+        ("agent", "display_name"),
+        "Agent key to display name (always 1)",
+    ),
     # Model
     MetricSpec(
         "aaestro_model_requests_total",

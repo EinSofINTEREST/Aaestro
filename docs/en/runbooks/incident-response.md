@@ -55,6 +55,8 @@ fail the task — each one goes back to the model as an error result — so this
 
 ### AgentDown
 
+> Looking up an agent by display name: `aaestro_agent_info{agent, display_name}` maps the agent key to its display name (Overview dashboard, "Agent keys and display names"). Logs of an agent that declares a display name carry `agent_display_name`.
+
 `aaestro_agent_health == 0` for 3 minutes. The gauge is per replica (`agent`, `replica`, `deployment` labels), so one unhealthy replica fires even when its siblings are healthy. Replica numbers restart at 0 in every deployment of the same agent; `deployment` tells them apart.
 
 1. `aaestro agent inspect <agent>` — compare the manifest against what actually loaded.

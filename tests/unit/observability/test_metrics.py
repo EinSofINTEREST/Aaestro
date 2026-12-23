@@ -121,6 +121,7 @@ def test_metric_contract_snapshot():
             "labels": ["caller", "callee", "status"],
         },
         "aaestro_a2a_refusals_total": {"kind": "counter", "labels": ["callee", "reason"]},
+        "aaestro_agent_info": {"kind": "gauge", "labels": ["agent", "display_name"]},
         "aaestro_containers_running": {"kind": "gauge", "labels": ["agent"]},
         "aaestro_container_restarts_total": {
             "kind": "counter",

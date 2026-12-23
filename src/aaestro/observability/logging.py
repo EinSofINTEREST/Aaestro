@@ -51,6 +51,7 @@ class LogField:
 
     AGENT: Final = "agent"
     AGENT_VERSION: Final = "agent_version"
+    AGENT_DISPLAY_NAME: Final = "agent_display_name"
     GROUP: Final = "group"
     GRAPH: Final = "graph"
     RUN_ID: Final = "run_id"

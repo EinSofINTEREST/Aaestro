@@ -435,6 +435,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 |-----------------|--------|------|
 | `agent`         | str    | 에이전트 이름 (manifest metadata.name) |
 | `agent_version` | str    | 에이전트 버전 |
+| `agent_display_name` | str | 에이전트 표시 이름 (manifest `metadata.display_name`, 선언했을 때만 — agentd 가 기동 때 로그 컨텍스트에 싣는다, #1135) |
 | `group`         | str    | 에이전트 소속 그룹 (미소속 시 생략) |
 | `graph`         | str    | 그래프 이름 |
 | `run_id`        | str    | Graph run UUID |
@@ -549,6 +550,8 @@ Prometheus (`prometheus-client`) 사용. 표준 메트릭:
 # Task metrics — 에이전트 단위 메트릭은 group 라벨 포함 (그룹별 집계/quota 감시용)
 aaestro_agent_tasks_total{agent, group, graph, status}   # Counter — graph: 그래프명 | "direct"
 aaestro_agent_task_duration_seconds{agent, group, graph} # Histogram
+aaestro_agent_info{agent, display_name}                  # Gauge (값 1) — agentd 가 기동 때 하나 세운다 (#1135). agent = 키, display_name = 표시 이름 (없으면 키).
+                                                         #   정보 메트릭: 사용자가 지은 표시 이름은 다른 메트릭의 라벨로 넣지 않고 이것과 join 한다
 
 # Model metrics
 aaestro_model_requests_total{agent, provider, model, status, fallback_index}

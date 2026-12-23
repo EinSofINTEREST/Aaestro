@@ -53,6 +53,8 @@ Aaestro 알림이 울렸을 때의 대응 절차. 규범 규칙:
 
 ### AgentDown
 
+> 표시 이름으로 에이전트 찾기: `aaestro_agent_info{agent, display_name}` 가 에이전트 키를 표시 이름에 잇는다 (Overview 대시보드의 "Agent keys and display names"). 표시 이름을 선언한 에이전트의 로그에는 `agent_display_name` 이 실린다.
+
 `aaestro_agent_health == 0` 이 3분간 지속. 게이지는 레플리카별 (`agent`, `replica`, `deployment` 라벨) 이라 다른 레플리카가 healthy 여도 unhealthy 한 레플리카 하나로 발화한다. 같은 에이전트의 배포마다 레플리카 번호가 0 부터 다시 시작하므로 `deployment` 로 가른다.
 
 1. `aaestro agent inspect <agent>` — manifest 와 실제 로드된 상태를 대조한다.
