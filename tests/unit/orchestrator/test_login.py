@@ -271,9 +271,9 @@ async def test_login_session_lifetime_counts_from_issue_not_from_the_attempt(
     assert result.outcome is LoginOutcome.SUCCEEDED
 
     clock.now += 59
-    assert logins.session_of(result.session) is not None
+    assert await logins.session_of(result.session) is not None
     clock.now += 1
-    assert logins.session_of(result.session) is None
+    assert await logins.session_of(result.session) is None
 
 
 async def test_the_sixth_failure_is_throttled_until_the_window_ends(logins, clock):

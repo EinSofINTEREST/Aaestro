@@ -8,7 +8,7 @@ CLI 가 다른 프로세스의 run 을 조작하는 창구 (#102). 연결 실패
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 import httpx
 
@@ -391,6 +391,41 @@ class ControlClient:
         result: dict[str, Any] = self._request(
             "GET",
             f"/v1/agents/{agent}/steers/{steer_id}" + _deployment_query(deployment),
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
+    def create_invite(self, *, ttl_s: int) -> dict[str, Any]:
+        """초대 코드 하나를 발급한다 (#1105) — 코드 원문은 이 응답에만 있다."""
+        result: dict[str, Any] = self._request(
+            "POST", "/v1/invites", run_scoped=False, body={"ttl_s": ttl_s}, server_details=True
+        )
+        return result
+
+    def list_invites(self) -> dict[str, Any]:
+        result: dict[str, Any] = self._request("GET", "/v1/invites", run_scoped=False)
+        return result
+
+    def revoke_invite(self, invite_id: str) -> dict[str, Any]:
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/invites/{quote(invite_id, safe='')}/revoke",
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
+    def list_accounts(self) -> dict[str, Any]:
+        result: dict[str, Any] = self._request("GET", "/v1/accounts", run_scoped=False)
+        return result
+
+    def set_account_active(self, name: str, *, active: bool) -> dict[str, Any]:
+        """가입 계정을 활성 · 비활성으로 — 비활성화는 그 사용자의 세션을 끝낸다 (#1105)."""
+        action = "activate" if active else "deactivate"
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/accounts/{quote(name, safe='')}/{action}",
             run_scoped=False,
             server_details=True,
         )

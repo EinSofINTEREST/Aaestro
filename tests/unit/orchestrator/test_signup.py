@@ -75,7 +75,7 @@ def plain(logins: Logins | None) -> FastAPI:
 
 
 async def signed_up(api: httpx.AsyncClient, accounts: SqliteAccountStore, name: str) -> str:
-    form = {"code": accounts.issue_invite(), "username": name, "password": PASSWORD}
+    form = {"code": accounts.issue_invite().code, "username": name, "password": PASSWORD}
     response = await api.post("/v1/signup", json=form)
     assert response.status_code == 204, response.text
     return response.cookies[SESSION_COOKIE]
@@ -93,9 +93,9 @@ async def test_signup_valid_code_returns_204_and_a_user_session(logins, accounts
 
 
 async def test_signup_used_expired_and_unknown_codes_get_the_same_401(logins, accounts):
-    used = accounts.issue_invite()
+    used = accounts.issue_invite().code
     accounts.create("bob", "x", used, max_accounts=10)
-    expired = accounts.issue_invite(ttl_s=1)
+    expired = accounts.issue_invite(ttl_s=1).code
 
     async def attempt(api: httpx.AsyncClient, code: str, name: str) -> httpx.Response:
         return await api.post(
@@ -127,29 +127,29 @@ async def test_signup_session_lifetime_counts_from_issue_not_from_the_attempt(
         return real_hash(password)
 
     monkeypatch.setattr(login_module, "hash_password", slow_hash)
-    result = await logins.signup(accounts.issue_invite(), "alice", PASSWORD)
+    result = await logins.signup(accounts.issue_invite().code, "alice", PASSWORD)
     assert result.session is not None
 
     clock.now += 59
-    assert logins.session_of(result.session) == ("alice", Role.USER)
+    assert await logins.session_of(result.session) == ("alice", Role.USER)
     clock.now += 1
-    assert logins.session_of(result.session) is None
+    assert await logins.session_of(result.session) is None
 
 
 async def test_signup_name_in_the_account_file_is_refused(logins, accounts):
-    form = {"code": accounts.issue_invite(), "username": OWNER, "password": PASSWORD}
+    form = {"code": accounts.issue_invite().code, "username": OWNER, "password": PASSWORD}
     async with client(plain(logins)) as api:
         response = await api.post("/v1/signup", json=form)
 
     assert (response.status_code, response.json()) == (409, {"detail": "username is taken"})
-    assert accounts.password_hash(OWNER) is None
+    assert accounts.credentials(OWNER) is None
 
 
 async def test_signup_over_the_limit_returns_403(users, accounts):
     logins = Logins(users, ttl_s=60, accounts=accounts, signup_max_accounts=1)
     async with client(plain(logins)) as api:
         await signed_up(api, accounts, "alice")
-        form = {"code": accounts.issue_invite(), "username": "bob", "password": PASSWORD}
+        form = {"code": accounts.issue_invite().code, "username": "bob", "password": PASSWORD}
         response = await api.post("/v1/signup", json=form)
 
     assert (response.status_code, response.json()) == (403, {"detail": "signup limit reached"})
@@ -168,7 +168,7 @@ async def test_signup_over_the_limit_returns_403(users, accounts):
 )
 async def test_signup_malformed_body_returns_val_002(logins, accounts, form, field):
     async with client(plain(logins)) as api:
-        response = await api.post("/v1/signup", json={"code": accounts.issue_invite(), **form})
+        response = await api.post("/v1/signup", json={"code": accounts.issue_invite().code, **form})
 
     body = response.json()["error"]
     assert response.status_code == 400
@@ -178,17 +178,17 @@ async def test_signup_malformed_body_returns_val_002(logins, accounts, form, fie
 
 
 async def test_signup_without_the_request_header_returns_400(logins, accounts):
-    form = {"code": accounts.issue_invite(), "username": "alice", "password": PASSWORD}
+    form = {"code": accounts.issue_invite().code, "username": "alice", "password": PASSWORD}
     async with client(plain(logins)) as api:
         response = await api.post("/v1/signup", json=form, headers={"x-aaestro-request": ""})
 
     assert response.status_code == 400
-    assert accounts.password_hash("alice") is None
+    assert accounts.credentials("alice") is None
 
 
 async def test_signup_disabled_answers_like_a_nonexistent_route(users, accounts):
     logins = Logins(users, ttl_s=60, accounts=accounts)  # 가입 상한 없음 = 가입 꺼짐
-    form = {"code": accounts.issue_invite(), "username": "alice", "password": PASSWORD}
+    form = {"code": accounts.issue_invite().code, "username": "alice", "password": PASSWORD}
     async with client(plain(logins)) as api:
         anonymous = await api.post("/v1/signup", json=form)
         unknown = await api.post("/v1/nowhere", json=form)
@@ -199,11 +199,11 @@ async def test_signup_disabled_answers_like_a_nonexistent_route(users, accounts)
     assert anonymous.status_code == 401
     assert (authed.status_code, authed.content) == (missing.status_code, missing.content)
     assert authed.status_code == 404
-    assert accounts.password_hash("alice") is None
+    assert accounts.credentials("alice") is None
 
 
 async def test_signup_logs_carry_no_password_code_or_cookie(logins, accounts):
-    code = accounts.issue_invite()
+    code = accounts.issue_invite().code
     async with client(plain(logins)) as api:
         with capture_logs() as logs:
             refused = await api.post(
@@ -232,7 +232,7 @@ async def test_login_store_account_gets_a_user_session(logins, accounts):
 
     assert response.status_code == 204
     assert status["role"] == "user"
-    assert logins.session_of(response.cookies[SESSION_COOKIE]) == ("alice", Role.USER)
+    assert await logins.session_of(response.cookies[SESSION_COOKIE]) == ("alice", Role.USER)
 
 
 async def test_login_file_account_session_stays_operator(logins):
@@ -240,7 +240,7 @@ async def test_login_file_account_session_stays_operator(logins):
         response = await api.post("/v1/login", json={"username": OWNER, "password": OWNER_PASSWORD})
         runs = await api.get("/v1/runs")
 
-    assert logins.session_of(response.cookies[SESSION_COOKIE]) == (OWNER, Role.OPERATOR)
+    assert await logins.session_of(response.cookies[SESSION_COOKIE]) == (OWNER, Role.OPERATOR)
     assert runs.status_code == 200
 
 
@@ -252,7 +252,7 @@ async def test_logout_user_session_ends_it(logins, accounts):
 
     assert response.status_code == 204
     assert status["user"] is None
-    assert logins.session_of(session) is None
+    assert await logins.session_of(session) is None
 
 
 # --- user 세션은 운영자 라우트에 닿지 않는다 ---------------------------------------------
