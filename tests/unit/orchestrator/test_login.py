@@ -189,8 +189,8 @@ async def test_a_login_cookie_reaches_protected_routes(logins):
 
     assert response.status_code == 204
     assert runs.status_code == 200
-    assert status_before == {"enabled": True, "user": None, "role": None}
-    assert status_after == {"enabled": True, "user": OWNER, "role": "operator"}
+    assert status_before == {"enabled": True, "signup": False, "user": None, "role": None}
+    assert status_after == {"enabled": True, "signup": False, "user": OWNER, "role": "operator"}
 
 
 async def test_the_session_cookie_is_httponly_secure_strict_with_max_age(logins):

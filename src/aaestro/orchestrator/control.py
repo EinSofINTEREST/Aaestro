@@ -708,11 +708,13 @@ def _login_router(logins: Logins) -> APIRouter:
     @router.get(LOGIN_PATH)
     async def login_status(request: Request) -> dict[str, Any]:
         # 화면이 로그인 양식을 보일지 가르는 신호 — 로그인을 끄면 이 라우트가 없다. `user` 는 이
-        # 요청이 낸 쿠키의 주인뿐이다 (다시 열린 탭이 이름을 보이게)
+        # 요청이 낸 쿠키의 주인뿐이다 (다시 열린 탭이 이름을 보이게). `signup` 은 가입 양식을
+        # 보일지다
         held = await logins.session_of(request.cookies.get(SESSION_COOKIE))
+        signup = logins.signup_enabled
         if held is None:
-            return {"enabled": True, "user": None, "role": None}
-        return {"enabled": True, "user": held[0], "role": str(held[1])}
+            return {"enabled": True, "signup": signup, "user": None, "role": None}
+        return {"enabled": True, "signup": signup, "user": held[0], "role": str(held[1])}
 
     @router.post(LOGIN_PATH, status_code=status.HTTP_204_NO_CONTENT)
     async def login(body: Annotated[Any, Body()]) -> Response:

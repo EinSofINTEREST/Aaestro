@@ -31,6 +31,16 @@ forgets a token entered under **토큰으로 연결**, so nothing stays signed i
 for one name within 15 minutes lock that name until the 15 minutes are over. Accounts
 are made with `aaestro login-hash` (see the [site runbook](runbooks/site.md)).
 
+**Sign up with an invite code** (#1106). When the control plane opens signup
+(`orchestrator.signup_enabled` with `orchestrator.account_store`), the header also shows
+**초대 코드로 가입** while nobody is logged in. Open it and fill **초대 코드**, **아이디**
+(lowercase letters, digits, `_` `.` `-`, 1–64 characters; not `.` or `..`) and **비밀번호** (12–1024
+characters), then press **가입**. A successful signup logs you in as a `user` account: the header
+shows the name and **로그아웃**, and the indicator reads 로그인됨 (일반 사용자). A `user` session
+cannot read operator data, so the page loads nothing else, and its `401`s from operator routes do
+not sign it out. A refusal shows its reason under the form (see Troubleshooting) and clears the
+password field. The invite code is not stored. Operators issue codes in the **계정** tab.
+
 **Connect with the token.** Under **토큰으로 연결**, paste the control token into the **토큰**
 field and press **연결**. When the control plane has no account file this is the only way in, and
 the section is open from the start. A token, when set, is sent instead of the session. When no
@@ -42,6 +52,7 @@ its data straight away. The indicator reports the result:
 | 미연결 | nothing has been submitted yet |
 | 연결됨 | the session or the token works; catalog, deployments, and runs have loaded |
 | 로그인 필요 | login is on and there is no valid session or token (`401`) |
+| 로그인됨 (일반 사용자) | a signed-up `user` account is logged in; operator data is not loaded |
 | 로그아웃됨 | you pressed **로그아웃** |
 | 토큰 거부 | the token is missing or wrong (`401`). When login is on and a session is active, that rejection does not sign the session out — its name and 로그아웃 stay shown |
 | 연결 실패 | the control plane is unreachable |
@@ -50,7 +61,7 @@ The token is kept in `sessionStorage`, so it survives a reload and disappears wh
 closes. It is never written to disk. The session cookie is `HttpOnly`, so the page's scripts
 cannot read it.
 
-## The six tabs
+## The seven tabs
 
 ### 카탈로그 — what you can build with
 
@@ -265,6 +276,25 @@ Widening is not here. Grants come from a permission agent within the ceiling, an
 changed in the group declaration. For an emergency, see the
 [access control runbook](runbooks/access-control.md).
 
+### 계정 — invite codes and signed-up accounts
+
+Shown only on an operator connection (an operator login or the control token); a `user` session
+and a logged-out page do not see the tab. It needs the account store
+(`orchestrator.account_store`); without it the tab says the account store is off.
+
+**Issuing a code.** Set **만료 (일)** (1–30, 7 by default) and press **발급**. The new code is shown
+once, right there — copy it and hand it over. It is never shown again: the page keeps it only on
+screen and forgets it on the next issue, when the tab is opened again, and on logout. One code
+makes one account.
+
+| Section | What it shows |
+|---|---|
+| 초대 목록 | every code by id — `unused`, `used`, `expired` or `revoked`, when it was issued and expires, who used it and when. An `unused` code has **폐기** |
+| 가입 계정 | every signed-up account with its status and signup time. **비활성화** ends the account's sessions at once and refuses its logins; **활성화** lets it log in again |
+
+Operator accounts from the account file are not listed and cannot be deactivated here. The API
+behind the tab is [invites and accounts](api.md#login-sessions-web-ui).
+
 ## The full loop
 
 Everything the main goal asks for is these tabs in order:
@@ -310,6 +340,12 @@ agent (deletion is refused while anything still references it).
 | Material save refused with a version message | that version's materials are immutable — bump the agent's version |
 | No build status and **빌드** fails with `404` | `orchestrator.material_store` or `orchestrator.build_store` is not configured |
 | 권한 says the registry is off | `orchestrator.access_store` is not configured |
+| No **초대 코드로 가입** in the header | `orchestrator.signup_enabled` is off, or someone is logged in |
+| Signup answers "초대 코드가 맞지 않습니다" | the code is unknown, already used, revoked or expired — they get the same answer; ask for a new one |
+| Signup answers "이미 쓰이는 아이디입니다" | that name already has an account (or is an operator name) — pick another |
+| Signup answers "가입할 수 있는 계정 수가 다 찼습니다" | `orchestrator.signup_max_accounts` accounts exist, deactivated ones included |
+| Signup answers "형식이 맞지 않습니다" | the name or password breaks the rule shown under Connecting (`400`) |
+| 계정 says the account store is off | `orchestrator.account_store` is not configured |
 | A revocation shows `active` but the agent still acts | the enforcement point cannot reach the registry and keeps its cached allow — see the [runbook](runbooks/access-control.md#when-the-registry-is-unreachable) |
 
 For the exact status codes and payloads behind each screen, see the

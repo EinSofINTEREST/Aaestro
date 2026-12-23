@@ -13,7 +13,7 @@ export class ApiError extends Error {
   }
 }
 
-// onUnauthorized — 보호 호출의 401 을 한 곳에서 알린다 (#1101, 세션 만료 · 로그아웃). 로그인 라우트 자체의 401 은 틀린 비밀번호라 빼고
+// onUnauthorized — 보호 호출의 401 을 한 곳에서 알린다 (#1101, 세션 만료 · 로그아웃). 로그인 · 가입 라우트 자체의 401 은 틀린 비밀번호 · 코드라 빼고
 export function createClient({ baseUrl = "", token = null, fetchImpl = globalThis.fetch, onUnauthorized = null } = {}) {
   const headers = () => {
     // x-aaestro-request — 쿠키로 인증한 상태 변경 · 로그인의 CSRF 방어 (#1101). 다른 출처는 보내지 못한다
@@ -34,7 +34,7 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     const payload = text ? JSON.parse(text) : null;
     if (!response.ok) {
       const error = new ApiError(response.status, payload);
-      if (error.status === 401 && onUnauthorized && !path.startsWith("/v1/login")) onUnauthorized(error);
+      if (error.status === 401 && onUnauthorized && !path.startsWith("/v1/login") && path !== "/v1/signup") onUnauthorized(error);
       throw error;
     }
     return payload;
@@ -49,6 +49,15 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     }),
     login: (username, password) => call("POST", "/v1/login", { username, password }),
     logout: () => call("POST", "/v1/logout"),
+    // 초대 코드 가입 (#1104) — 가입을 켰을 때만 라우트가 있다. 성공하면 user 세션 쿠키
+    signup: (code, username, password) => call("POST", "/v1/signup", { code, username, password }),
+    // 초대 · 계정 관리 (#1105) — 운영자 경로. 계정 저장소가 없으면 라우트가 없다 (404)
+    invites: () => call("GET", "/v1/invites"),
+    issueInvite: (ttlSeconds) => call("POST", "/v1/invites", { ttl_s: ttlSeconds }),
+    revokeInvite: (id) => call("POST", `/v1/invites/${encodeURIComponent(id)}/revoke`),
+    accounts: () => call("GET", "/v1/accounts"),
+    setAccountActive: (name, active) =>
+      call("POST", `/v1/accounts/${encodeURIComponent(name)}/${active ? "activate" : "deactivate"}`),
     // 카탈로그 (#240)
     agents: () => call("GET", "/v1/agents"),
     agent: (name) => call("GET", `/v1/agents/${encodeURIComponent(name)}`),

@@ -89,7 +89,14 @@ async def test_signup_valid_code_returns_204_and_a_user_session(logins, accounts
         await signed_up(api, accounts, "alice")
         status = (await api.get("/v1/login")).json()
 
-    assert status == {"enabled": True, "user": "alice", "role": "user"}
+    assert status == {"enabled": True, "signup": True, "user": "alice", "role": "user"}
+
+
+async def test_login_status_says_signup_is_on_before_any_session(logins):
+    async with client(plain(logins)) as api:
+        status = (await api.get("/v1/login")).json()
+
+    assert status == {"enabled": True, "signup": True, "user": None, "role": None}
 
 
 async def test_signup_used_expired_and_unknown_codes_get_the_same_401(logins, accounts):

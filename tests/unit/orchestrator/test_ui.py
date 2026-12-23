@@ -88,8 +88,71 @@ def test_the_client_covers_every_ui_facing_route():
         "/v1/tasks",
         "/steer?",
         "/steers/",
+        "/v1/signup",
+        "/v1/invites",
+        "/v1/accounts",
     ):
         assert path in source, path
+
+
+def test_the_signup_form_asks_for_a_new_password_and_starts_hidden():
+    html = (UI_ROOT / "index.html").read_text(encoding="utf-8")
+    password = re.search(r'<input id="signup-password"[^>]*>', html)
+
+    assert password is not None
+    assert 'autocomplete="new-password"' in password.group(0)
+    assert 'minlength="12"' in password.group(0)
+    assert '<details id="signup-auth" hidden>' in html  # GET /v1/login 의 signup 이 켤 때만 보인다
+
+
+def test_an_issued_invite_code_is_never_written_to_storage():
+    source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+
+    assert "localStorage" not in source
+    assert re.findall(r"sessionStorage\.setItem\(([^,]*),", source) == ['"aaestro.token"']
+    assert re.findall(r".*invite\.code.*", source) == [
+        '    $("#invite-code").textContent = invite.code;'
+    ]
+
+
+def test_late_account_responses_are_dropped_once_their_connection_ended():
+    """로그아웃 뒤 늦게 온 발급 응답이 초대 코드 원문을 다시 쓰지 않는다 (PR #1127 리뷰)."""
+    source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+    section = source.split("// --- 계정 (#1106)")[1].split("// --- 시작")[0]
+    issue = section.split('$("#invite-form").addEventListener("submit"')[1].split("\n});")[0]
+    load = section.split("async function loadAccounts()")[1].split("\n}\n")[0]
+    action = section.split("async function accountAction(")[1].split("\n}\n")[0]
+
+    guard = "if (accountsStale(client)) return;"
+    stale = "const accountsStale = (client) => client !== api || accountsTabButton.hidden;"
+    assert stale in section
+    # 요청은 잡아 둔 연결로 보내고, 화면에 쓰기 전에 그 연결이 아직 유효한지 본다
+    issued = issue.index("await client.issueInvite(")
+    assert issued < issue.index(guard) < issue.index("invite.code")
+    # 목록은 성공 · 실패 양쪽에서 본다
+    loaded = load.split("} catch (err) {")
+    assert loaded[0].index("client.invites()") < loaded[0].index(guard)
+    assert loaded[1].index(guard) < loaded[1].index("accessOff(err)")
+    acted = action.index("await action(client)")
+    assert acted < action.index(guard) < action.index("loadAccounts()")
+    # 실패 응답도 같다 — 늦게 온 오류 문구를 다시 쓰지 않는다
+    late_error = "catch (err) { if (!accountsStale(client)) accountsError("
+    assert f"}} {late_error}`발급 실패:" in issue
+    assert f"{late_error}err.message); return; }}" in action
+    direct = r"\bapi\.(invites|accounts|issueInvite|revokeInvite|setAccountActive)\("
+    assert re.search(direct, section) is None
+
+
+def test_the_accounts_tab_appears_only_after_an_operator_connection():
+    html = (UI_ROOT / "index.html").read_text(encoding="utf-8")
+    source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+    connect = source.split("async function connect()")[1].split("\n}\n")[0]
+
+    assert '<button data-tab="accounts" hidden>' in html
+    # 운영자 라우트 (graphs) 가 통한 뒤에만 보이고, user 세션 · 로그아웃은 숨긴다
+    assert source.count("showAccountsTab(true)") == 1
+    assert connect.index("client.graphs()") < connect.index("showAccountsTab(true)")
+    assert 'if (!user || role === "user") showAccountsTab(false);' in source
 
 
 def test_the_agent_editor_saves_over_the_declaration_of_its_own_name():
