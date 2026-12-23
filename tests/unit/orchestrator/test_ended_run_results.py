@@ -11,6 +11,7 @@ from langgraph.checkpoint.memory import MemorySaver
 
 from aaestro.core.agent import TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.topology import GraphTopology
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runs import RunService
 from aaestro.orchestrator.runstore import (
@@ -20,7 +21,9 @@ from aaestro.orchestrator.runstore import (
     RunStore,
     SqliteRunStore,
 )
+from tests.fixtures.topologies import mission_dict
 from tests.unit.orchestrator.test_approval_gate import (
+    NODES,
     RecordingRuntime,
     durable_saver,
     gated_mission,
@@ -232,3 +235,63 @@ def test_a_late_failure_write_does_not_land_on_a_reopened_attempt(make):
 
     assert not late
     assert (store.get("r").status, store.get("r").error_code) == ("running", "")
+
+
+def _versioned(version: str, *, with_report: bool) -> GraphTopology:
+    """인라인 state 의 같은 그래프 — 새 버전은 report 필드와 그 출력을 지웠다."""
+    fields: dict[str, Any] = {"query": {"type": "string"}, "plan": {"type": "string"}}
+    researcher: dict[str, Any] = {"id": "researcher", "agent": "agents/researcher@0.1.0"}
+    researcher["input_map"] = {"plan": "state.plan"}
+    if with_report:
+        fields["report"] = {"type": "string"}
+        researcher["output_map"] = {"report": "output.report"}
+    document = mission_dict(state={"fields": fields}, nodes=[NODES[0], researcher])
+    document["metadata"]["version"] = version
+    return GraphTopology.model_validate(document)
+
+
+async def test_a_run_of_an_older_graph_version_answers_a_null_state(tmp_path):
+    saver = durable_saver()
+    runs = process(str(tmp_path / "runs.db"), saver, _versioned("1.0.0", with_report=True))
+    record = await runs.submit("dep-1", {"query": "q"})
+    await settle(runs)
+    assert (await view(runs, record.run_id))["state"]["report"] == "r:p1"
+
+    restarted = process(str(tmp_path / "runs.db"), saver, _versioned("2.0.0", with_report=False))
+    body = await view(restarted, record.run_id)
+
+    # 다른 버전으로 지은 채널은 없는 필드를 빼고 돌려준다 — 잘린 state 대신 null
+    assert body["state"] is None
+
+
+async def test_a_failed_run_of_an_older_graph_version_keeps_its_error(tmp_path):
+    saver = durable_saver()
+    v1 = _versioned("1.0.0", with_report=True)
+    runs = process(str(tmp_path / "runs.db"), saver, v1, runtime=FailingRuntime())
+    record = await runs.submit("dep-1", {"query": "q"})
+    await settle(runs)
+
+    restarted = process(str(tmp_path / "runs.db"), saver, _versioned("2.0.0", with_report=False))
+    body = await view(restarted, record.run_id)
+
+    assert body["state"] == {}
+    assert body["error"]["code"] == "LLM_003"
+
+
+async def test_a_record_without_a_graph_version_is_not_compared(tmp_path):
+    saver = durable_saver()
+    path = str(tmp_path / "runs.db")
+    runs = process(path, saver, _versioned("1.0.0", with_report=True))
+    record = await runs.submit("dep-1", {"query": "q"})
+    await settle(runs)
+    assert runs.store.get(record.run_id).graph_version == "1.0.0"
+    conn = sqlite3.connect(path)  # 버전을 남기기 전의 옛 기록
+    conn.execute("UPDATE runs SET graph_version = '' WHERE run_id = ?", (record.run_id,))
+    conn.commit()
+    conn.close()
+
+    body = await view(process(path, saver, _versioned("2.0.0", with_report=False)), record.run_id)
+
+    assert body["state"]["plan"] == "p1"
+    # 대조하지 않으므로 지금 선언으로 읽힌다 (#975 와 같은 한계)
+    assert "report" not in body["state"]

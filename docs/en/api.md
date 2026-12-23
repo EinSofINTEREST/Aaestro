@@ -1057,7 +1057,9 @@ otherwise. A single **mission** run adds two fields once it has finished (`compl
 256). Otherwise — after a control plane restart, or a run another process sharing the store drove —
 the run record and the persistent checkpointer answer (#1079). `state` is the last checkpoint's final
 state (reserved channels left out) for `completed`, `{}` for `failed` and `stopped`, and `null` when
-the checkpointer is `memory`. `error` is set only for `failed`: from memory it is the full payload; from
+the checkpointer is `memory`. From the record, `state` is also `null` when the run's starting graph version
+differs from the catalog's current version (the same check as resume, #975) — a graph fixed without bumping
+its version is not caught. `error` is set only for `failed`: from memory it is the full payload; from
 the record it is `{code, category, retryable}` without `message` and `details`, and `null` for a
 record that predates the stored failure code. A running or `waiting_human` run and a service run carry
 neither key.

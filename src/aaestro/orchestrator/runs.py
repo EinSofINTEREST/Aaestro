@@ -659,7 +659,8 @@ class RunService:
 
         끝난 (completed · failed · stopped) mission 기록에만 답하고 그 밖은 None — 조회 응답에 키를
         더하지 않는다. 메모리 결과와 같은 규칙이다: state 는 completed 일 때만 (checkpoint 가 휘발 ·
-        없음 · 그래프를 카탈로그에서 찾지 못하면 None), failed · stopped 는 ``{}``. error 는 기록에
+        없음 · 그래프를 카탈로그에서 찾지 못함 · 시작 버전과 현재 버전이 다르면 None — #975 와 같은
+        판정), failed · stopped 는 ``{}``. error 는 기록에
         남은 코드뿐이다 (message · details 는 남기지 않는다).
         """
         if record.mode != GraphMode.MISSION.value or record.status not in _ENDED:
@@ -668,10 +669,11 @@ class RunService:
         if record.status == str(RunStatus.COMPLETED):
             try:
                 topology = self.catalog.graph(record.graph)
+                # 다른 버전의 선언으로 지은 채널은 없는 필드를 빼고 읽는다 — 잘린 state 대신 null
+                refuse_version_drift(record, topology)
             except AaestroError:
-                state = (
-                    None  # 그래프가 카탈로그에서 사라졌다 — state 를 읽을 수 없을 뿐 run 은 끝났다
-                )
+                # 그래프가 사라졌거나 버전이 바뀌었다 — state 를 읽을 수 없을 뿐 run 은 끝났다
+                state = None
             else:
                 state = await self.submitter.ended_state(topology, record.run_id)
         error = (

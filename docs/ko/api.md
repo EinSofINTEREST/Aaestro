@@ -959,7 +959,8 @@ run 을 재개한다 (`POST /v1/runs/{run_id}/resume`). 확인과 기록은 run 
 **mission** run 에 두 필드를 더 싣는다 — `state` (최종 그래프 state) 와 `error`. 이 프로세스가 구동한 run 은 메모리 (최근 256건)
 에서 답한다. 그 밖에는 — control plane 재시작 뒤, 저장소를 함께 쓰는 다른 프로세스가 구동한 run — run 기록과 영속
 checkpointer 로 답한다 (#1079). `state` 는 `completed` 면 마지막 checkpoint 의 최종 state (예약 채널 제외), `failed` ·
-`stopped` 면 `{}`, checkpointer 가 `memory` 면 `null` 이다. `error` 는 `failed` 일 때만 있다: 메모리에서는 전체 payload,
+`stopped` 면 `{}`, checkpointer 가 `memory` 면 `null` 이다. 기록에서 답할 때 run 이 시작한 그래프 버전과 카탈로그의 현재 버전이
+다르면 `state` 는 `null` 이다 (재개와 같은 대조, #975) — 버전을 올리지 않고 고친 그래프는 잡지 못한다. `error` 는 `failed` 일 때만 있다: 메모리에서는 전체 payload,
 기록에서는 `message` · `details` 없이 `{code, category, retryable}` 이고, 실패 코드를 기록하기 전의 기록은 `null` 이다.
 진행 중 · `waiting_human` run 과 service run 에는 두 키가 없다.
 
