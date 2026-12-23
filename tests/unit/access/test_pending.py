@@ -265,7 +265,8 @@ async def test_the_wait_polls_a_decision_made_by_another_process(tmp_path, clock
 
     waiter.sleep = sleep
 
-    answered = await asyncio.wait_for(waiter.wait_pending(held.pending_id, 30.0), timeout=5)
+    # 별도 프로세스 기동이 든다 — 부하 아래에서는 5초가 모자랐다
+    answered = await asyncio.wait_for(waiter.wait_pending(held.pending_id, 30.0), timeout=90)
 
     assert answered.status is AskStatus.APPROVED
     assert naps == [PENDING_POLL_S]
