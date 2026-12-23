@@ -34,6 +34,7 @@ from aaestro.protocols.a2a.server import (
     read_task,
 )
 from tests.fixtures.builders import make_task
+from tests.fixtures.error_chain import chain_text
 
 CALLER = "researcher"
 CALLEE = "planner"
@@ -1083,3 +1084,96 @@ async def test_execute_token_mode_logs_completion_without_the_caller_claim():
         "completed",
     )
     assert "a2a_caller" not in line
+
+
+# --- 카드 단계의 잘못된 주소 (#1125) -------------------------------------------
+
+# httpx 가 요청을 만들기 전에 InvalidURL 로 거절하는 주소 — HTTPError 계열이 아니다
+INVALID_HOST = "ÿ\x80.test"
+INVALID_ADDRESS = f"http://{INVALID_HOST}"
+
+
+def _invalid_address_transport() -> SdkPeerTransport:
+    return SdkPeerTransport(agent=CALLER, addresses={CALLEE: (INVALID_ADDRESS,)})
+
+
+async def test_send_invalid_card_url_is_permanent_a2a_003_without_cutoff_or_url():
+    with pytest.raises(AaestroError) as exc_info:
+        await _send(_invalid_address_transport(), make_task())
+
+    error = exc_info.value
+    assert (error.code, error.retryable) == (ErrorCode.A2A_003, False)
+    assert "cutoff" not in error.details
+    assert "InvalidURL" in str(error.__cause__)
+    text = chain_text(error)
+    assert INVALID_HOST not in text
+    assert INVALID_ADDRESS not in text
+    # str(InvalidURL) 은 호스트를 repr 로 싣는다 (\\x80) — 문자열 대조로는 못 잡아 예외 객체를 본다
+    assert _client_errors_in_chain(error) == []
+
+
+def _client_errors_in_chain(error: BaseException) -> list[str]:
+    """원인 사슬에 남은 SDK · httpx 예외 — 둘 다 peer URL 을 든다 (#792)."""
+    found: list[str] = []
+    seen: set[int] = set()
+    pending: list[BaseException | None] = [error]
+    while pending:
+        current = pending.pop()
+        if current is None or id(current) in seen:
+            continue
+        seen.add(id(current))
+        if type(current).__module__.split(".")[0] in {"httpx", "a2a"}:
+            found.append(type(current).__name__)
+        pending += [current.__cause__, current.__context__]
+    return found
+
+
+async def test_call_invalid_card_url_is_not_a_breaker_failure():
+    from aaestro.protocols.a2a.client import A2AClient
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    client = A2AClient(agent=CALLER, allowlist=allowlist, transport=_invalid_address_transport())
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert client._breaker(CALLEE)._failures == 0  # noqa: SLF001
+    assert exc_info.value.code == ErrorCode.A2A_003
+    assert "cutoff" not in exc_info.value.details
+
+
+# --- 카드 단계의 지원하지 않는 스킴 (#1125) ----------------------------------------
+
+# httpcore 연결 풀이 연결을 잡기 전에 스킴만 보고 UnsupportedProtocol 로 거절한다 — 다시 보내도 같다
+UNSUPPORTED_ADDRESSES = ("planner.test", "ftp://planner.test")
+
+
+@pytest.mark.parametrize("address", UNSUPPORTED_ADDRESSES)
+async def test_send_unsupported_card_scheme_is_permanent_a2a_003_without_cutoff(address):
+    transport = SdkPeerTransport(agent=CALLER, addresses={CALLEE: (address,)})
+
+    with pytest.raises(AaestroError) as exc_info:
+        await _send(transport, make_task())
+
+    error = exc_info.value
+    assert (error.code, error.retryable) == (ErrorCode.A2A_003, False)
+    assert "cutoff" not in error.details
+    assert "UnsupportedProtocol" in str(error.__cause__)
+    assert "planner.test" not in chain_text(error)
+    assert _client_errors_in_chain(error) == []
+
+
+@pytest.mark.parametrize("address", UNSUPPORTED_ADDRESSES)
+async def test_call_unsupported_card_scheme_is_not_a_breaker_failure(address):
+    from aaestro.protocols.a2a.client import A2AClient
+
+    allowlist = Allowlist(edges=frozenset({Edge(caller=CALLER, callee=CALLEE)}), secret=SECRET)
+    transport = SdkPeerTransport(agent=CALLER, addresses={CALLEE: (address,)})
+    client = A2AClient(agent=CALLER, allowlist=allowlist, transport=transport)
+
+    with pytest.raises(AaestroError) as exc_info:
+        await client.call(CALLEE, make_task())
+
+    assert client._breaker(CALLEE)._failures == 0  # noqa: SLF001
+    assert exc_info.value.code == ErrorCode.A2A_003
+    assert "cutoff" not in exc_info.value.details
