@@ -179,7 +179,7 @@ def promptset(registry: ModuleRegistry):
 
 
 async def test_a_memory_bomb_template_fails_the_task_with_val_002_memory(registry):
-    executor = await standard_executor(registry, RenderSandbox())
+    executor = await standard_executor(registry, RenderSandbox(timeout_s=UNTIMED_S))
 
     result = await executor.execute(make_task(node_id="center", input=MEMORY_BOMB))
 
@@ -209,7 +209,7 @@ LATE_BODIES = {
 @pytest.mark.parametrize("body", LATE_BODIES.values(), ids=LATE_BODIES)
 async def test_a_template_rewritten_after_load_is_mod_004_not_internal(registry, tmp_path, body):
     """본문은 렌더할 때마다 읽는다 — 로드를 통과한 뒤 깨진 본문이 자식을 crash 시키지 않는다."""
-    executor = await standard_executor(registry, RenderSandbox())
+    executor = await standard_executor(registry, RenderSandbox(timeout_s=UNTIMED_S))
     root = tmp_path / "modules" / "promptsets" / "test" / "0.1.0" / "templates"
     (root / "late.j2").write_text(body, encoding="utf-8")
 
@@ -449,11 +449,11 @@ async def test_render_warnings_survive_a_failed_render(registry):
     loaded = promptset(registry).model_copy(update={"render_limit": 2000})
 
     with capture_logs() as logs, pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox().render(
+        await RenderSandbox(timeout_s=UNTIMED_S).render(
             loaded, "spill", {"q": "y" * 5000, "n": 1000}, agent="a", task_id="t-2"
         )
 
-    assert exc_info.value.code == "VAL_002"
+    assert (exc_info.value.code, exc_info.value.details["kind"]) == ("VAL_002", "output")
     [warning] = [log for log in logs if log["event"] == "template variable truncated"]
     assert (warning["agent"], warning["task_id"], warning["variable"]) == ("a", "t-2", "q")
 
@@ -464,7 +464,7 @@ async def test_an_error_raised_in_the_render_comes_back_unchanged(registry):
         loaded.render("missing")
 
     with pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox().render(loaded, "missing", {}, agent="a")
+        await RenderSandbox(timeout_s=UNTIMED_S).render(loaded, "missing", {}, agent="a")
 
     assert exc_info.value.payload() == expected.value.payload()
     assert exc_info.value.code == "MOD_004"
@@ -498,7 +498,7 @@ def proc_exists(pid: int | None) -> bool:
 
 async def test_render_warnings_reach_the_parent_log_with_the_task(registry):
     with capture_logs() as logs:
-        text_ = await RenderSandbox().render(
+        text_ = await RenderSandbox(timeout_s=UNTIMED_S).render(
             promptset(registry), "default", {"q": "y" * 400_000}, agent="a", task_id="t-1"
         )
 
@@ -511,13 +511,15 @@ async def test_render_warnings_reach_the_parent_log_with_the_task(registry):
 async def test_a_render_returns_the_same_text_as_in_process(registry):
     loaded = promptset(registry)
 
-    rendered = await RenderSandbox().render(loaded, "default", {"q": "x"}, agent="a")
+    rendered = await RenderSandbox(timeout_s=UNTIMED_S).render(
+        loaded, "default", {"q": "x"}, agent="a"
+    )
 
     assert rendered == loaded.render("default", q="x")
 
 
 async def test_an_omitted_value_names_its_variable_in_the_child_render(registry):
-    rendered = await RenderSandbox().render(
+    rendered = await RenderSandbox(timeout_s=UNTIMED_S).render(
         promptset(registry), "omit", {"q": "Q" * 60_000}, agent="a"
     )
 
@@ -561,7 +563,7 @@ async def test_a_large_input_under_the_limit_renders_while_the_loop_keeps_runnin
 
     beat = asyncio.create_task(heartbeat())
     try:
-        rendered = await RenderSandbox().render(
+        rendered = await RenderSandbox(timeout_s=UNTIMED_S).render(
             promptset(registry), "default", {"q": "y" * (RENDER_INPUT_MAX_BYTES - 1024)}, agent="a"
         )
     finally:
@@ -642,7 +644,9 @@ async def test_the_input_is_serialized_off_the_event_loop_thread(registry, monke
 
     monkeypatch.setattr(render_module, "_encode_input", recording)
 
-    await RenderSandbox().render(promptset(registry), "default", {"q": "x"}, agent="a")
+    await RenderSandbox(timeout_s=UNTIMED_S).render(
+        promptset(registry), "default", {"q": "x"}, agent="a"
+    )
 
     assert seen
     assert seen[0] is not threading.main_thread()
@@ -663,7 +667,7 @@ def test_serializing_an_oversized_input_stops_near_the_limit():
 
 
 async def test_a_render_after_warm_reuses_the_running_fork_server(registry):
-    sandbox = RenderSandbox()
+    sandbox = RenderSandbox(timeout_s=UNTIMED_S)
     await sandbox.warm()
     server = forkserver._forkserver._forkserver_pid
 
@@ -844,7 +848,7 @@ async def test_a_string_longer_than_the_limit_is_refused_before_pickling(registr
     shared = "é" * (RENDER_INPUT_MAX_BYTES + 1)
 
     with pytest.raises(AaestroError) as exc_info:
-        await RenderSandbox().render(
+        await RenderSandbox(timeout_s=UNTIMED_S).render(
             promptset(registry), "default", {"q": [shared, shared], "r": {"s": shared}}, agent="a"
         )
 
@@ -855,7 +859,9 @@ async def test_a_string_longer_than_the_limit_is_refused_before_pickling(registr
 async def test_a_non_ascii_input_under_the_limit_renders_as_before(registry):
     loaded = promptset(registry)
 
-    rendered = await RenderSandbox().render(loaded, "default", {"q": "éü한글"}, agent="a")
+    rendered = await RenderSandbox(timeout_s=UNTIMED_S).render(
+        loaded, "default", {"q": "éü한글"}, agent="a"
+    )
 
     assert rendered == loaded.render("default", q="éü한글")
 
