@@ -36,6 +36,7 @@ from aaestro.modules.skilltree import (
     SKILL_FILE,
     SkillViolation,
     bounded_scandir,
+    check_name,
     open_directory,
     read_skill_file,
     safe_label,
@@ -407,6 +408,8 @@ def _scan_beside_skills(directory: Path) -> None:
     (Skillpack Rules 7) 사유 (`reason`) 만 남기고 이름은 싣지 않는다.
     """
     try:
+        # scan 은 루트 아래 항목만 보므로 디렉토리 자신의 이름은 여기서 거른다
+        check_name(directory.name, directory.name)
         scan_skill_tree(directory)
     except SkillViolation as violation:
         raise SkillViolation(

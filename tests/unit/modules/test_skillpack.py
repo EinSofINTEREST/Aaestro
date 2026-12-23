@@ -1450,6 +1450,13 @@ def test_a_directory_beside_skills_over_the_entry_limit_is_rejected(tmp_path):
     _beside_skills_rejected(tmp_path, f"more than {skilltree.MAX_SKILL_FILES} entries")
 
 
+def test_a_directory_beside_skills_with_a_control_character_name_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "note-\x1b[31m").mkdir()
+
+    _beside_skills_rejected(tmp_path, "file name has control characters or a backslash")
+
+
 def test_a_plain_directory_beside_skills_is_accepted(tmp_path):
     root = make_pack(tmp_path)
     (root / "references" / "deeper").mkdir(parents=True)

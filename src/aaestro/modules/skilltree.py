@@ -131,7 +131,7 @@ def scan_skill_tree(root: Path) -> SkillTree:
         for entry in entries:
             path = directory / entry.name
             relative = path.relative_to(base).as_posix()
-            _check_name(entry.name, relative)
+            check_name(entry.name, relative)
             info = entry.stat(follow_symlinks=False)
             if stat.S_ISDIR(info.st_mode):
                 if depth + 1 > MAX_SKILL_DEPTH:
@@ -333,7 +333,7 @@ def _is_deceptive(ch: str) -> bool:
     return ch == "\\" or unicodedata.category(ch).startswith("C")
 
 
-def _check_name(name: str, relative: str) -> None:
+def check_name(name: str, relative: str) -> None:
     """파일 이름의 트릭을 막는다 — 제어 · 서식 문자 (RTL override 등), 백슬래시, 깨진 인코딩.
 
     유니코드 범주 ``C*`` 전체를 본다: 값 목록이 아니라 "보이는 이름과 실제 이름이 달라지는
@@ -376,6 +376,7 @@ __all__ = [
     "follow_link",
     "open_directory",
     "read_skill_file",
+    "check_name",
     "safe_label",
     "scan_skill_tree",
 ]
