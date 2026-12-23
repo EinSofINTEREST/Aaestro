@@ -1400,7 +1400,7 @@ class DeployValidator:
 
         포트는 manifest 가 아니라 **runtime 이 범위에서 할당**하므로
         (03 Rule 2), 검증할 것은 선언 충돌이 아니라 **수용량**이다 —
-        범위가 모자라면 마지막 에이전트가 기동에 실패한다.
+        범위가 모자라면 마지막 에이전트가 기동에 실패한다. 레플리카마다 하나씩 센다.
         """
         exposed = sorted(
             name for name, manifest in self.manifests.items() if manifest.spec.a2a.enabled
@@ -1410,7 +1410,9 @@ class DeployValidator:
 
         low, high = self.a2a_port_range
         available = high - low + 1
-        if len(exposed) <= available:
+        # 레플리카마다 포트 하나 (#853)
+        required = sum(self.manifests[name].spec.runtime.replicas for name in exposed)
+        if required <= available:
             return []
 
         return [
@@ -1421,7 +1423,7 @@ class DeployValidator:
                 details={
                     "port_range": [low, high],
                     "available": available,
-                    "required": len(exposed),
+                    "required": required,
                     "agents": exposed,
                 },
             )

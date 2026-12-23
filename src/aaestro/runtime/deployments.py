@@ -1130,17 +1130,27 @@ class DeploymentManager:
             stewards = await self._running_stewards()
             # 포트는 루프에서 잡는다 — 할당기는 루프의 상태다. 이름 표 · 마운트 · 빌드 기록을 읽는
             # 배선은 스레드에서 (#996)
+            # 레플리카마다 포트 하나 (#853). provision · peers 는 레플리카 0 의 것을 쓴다
             ports: dict[str, int] = {}
-            fresh: list[str] = []
+            replica_ports: dict[str, list[int]] = {}
+            fresh: list[tuple[str, int, int]] = []
             try:
                 if self.launcher.ports is not None:
                     for manifest in manifests:
-                        if manifest.spec.a2a.enabled:
-                            if self.launcher.ports.held(deployment_id, manifest.name) is None:
-                                fresh.append(manifest.name)
-                            ports[manifest.name] = self.launcher.ports.allocate(
-                                deployment_id, manifest.name
+                        if not manifest.spec.a2a.enabled:
+                            continue
+                        mine = replica_ports.setdefault(manifest.name, [])
+                        for replica in range(manifest.spec.runtime.replicas):
+                            was_held = self.launcher.ports.held(
+                                deployment_id, manifest.name, replica=replica
                             )
+                            port = self.launcher.ports.allocate(
+                                deployment_id, manifest.name, replica=replica
+                            )
+                            if was_held is None:
+                                fresh.append((manifest.name, replica, port))
+                            mine.append(port)
+                        ports[manifest.name] = mine[0]
                 provisions = await _settle(
                     self._provision,
                     topology,
@@ -1156,15 +1166,19 @@ class DeploymentManager:
                 # 돌려준다. 되감기는 provision 을 받지 못해 놓을 포트를 모른다. 같은 키가
                 # 이미 쥐던 포트는 그 주인 (정리 중인 기동 · 넘겨받은 컨테이너) 의 것이다 (#686)
                 if self.launcher.ports is not None:
-                    for name in fresh:
-                        if name in ports:
-                            self.launcher.ports.release(deployment_id, name, port=ports[name])
+                    for name, replica, port in fresh:
+                        self.launcher.ports.release(deployment_id, name, replica=replica, port=port)
                 raise
             for manifest in manifests:
                 # 사이드카부터 선다 — 반쯤 선 사이드카도 되감기가 치우도록 먼저 적는다
                 attempted.append(manifest.name)
-                launched.append(
-                    await self._launch(manifest, provisions[manifest.name], deployment_id)
+                # 뜬 레플리카는 그 자리에서 launched 에 든다 — 뒤 레플리카가 실패해도 되감는다
+                await self._launch(
+                    manifest,
+                    provisions[manifest.name],
+                    deployment_id,
+                    ports=replica_ports.get(manifest.name, ()),
+                    launched=launched,
                 )
             await self._wait_ready(launched)
         except BaseException as err:
@@ -1272,7 +1286,7 @@ class DeploymentManager:
                 self.launcher.reserve_sidecars(manifest, deployment=deployment_id)
             else:
                 self.launcher.release_sidecars(manifest.name, deployment=deployment_id)
-        self._release_ports(deployment_id, provisions)
+        self._release_ports(deployment_id, provisions, manifests)
         # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
         self._revoke_identities(deployment_id)
         left = list(dict.fromkeys([*self._left_behind(deployment_id, attempted), *survivors]))
@@ -2847,7 +2861,10 @@ class DeploymentManager:
         """
         topology = self.catalog.graph(record.graph)
         manifests = self._agents_of(topology)
-        ports = {a.name: a.a2a_port for a in record.agents if a.a2a_port is not None}
+        # peers 는 피호출자 레플리카 0 의 주소다 (#853)
+        ports = {
+            a.name: a.a2a_port for a in record.agents if a.a2a_port is not None and a.replica == 0
+        }
         credentials = {a.name: a.access_credential for a in record.agents if a.access_credential}
         provisions = self._provision(
             topology,
@@ -2968,48 +2985,89 @@ class DeploymentManager:
         return None
 
     async def _launch(
-        self, manifest: AgentManifest, provision: Provision, deployment_id: str
-    ) -> LaunchedAgent:
+        self,
+        manifest: AgentManifest,
+        provision: Provision,
+        deployment_id: str,
+        *,
+        ports: Sequence[int],
+        launched: list[LaunchedAgent],
+    ) -> None:
+        """이 에이전트의 레플리카 0..N-1 을 차례로 띄워 ``launched`` 에 더한다 (#853).
+
+        ``ports`` 는 레플리카별 A2A 포트 (A2A 를 끈 에이전트는 비었다).
+        """
         # secrets 원천과 그룹 선언을 읽는다 (#996)
         env = await _settle(self._env_for, manifest, provision, deployment_id)
         sidecars = self.sidecars
+        replicas = range(manifest.spec.runtime.replicas)
         # quota 에 걸리는 기동은 사이드카도 세우지 않는다 — 통과하면 그 몫을 잡아 사이드카를
-        # 세우는 await 동안의 다른 기동이 센다 (#908). launcher.start 가 직전에 다시 본다
-        self.launcher.reserve_launch(manifest, deployment=deployment_id)
-        launched = False
+        # 세우는 await 동안의 다른 기동이 센다 (#908). 레플리카 전부를 await 없이 먼저 잡는다 —
+        # 한 몫은 들어가고 N 몫은 넘는 기동이 사이드카를 세우지 않게 (#853).
+        # launcher.start 가 직전에 다시 본다
+        reserved: list[int] = []
         try:
-            # 에이전트보다 먼저 — agentd 가 기동하며 사이드카 세션을 연다 (03 Startup Sequence 3)
+            for replica in replicas:
+                self.launcher.reserve_launch(manifest, deployment=deployment_id, replica=replica)
+                reserved.append(replica)
+        except BaseException:
+            for replica in reserved:
+                self.launcher.release_launch(
+                    manifest.name, deployment=deployment_id, replica=replica
+                )
+            raise
+        started = 0
+        try:
+            # 에이전트보다 먼저 — agentd 가 기동하며 사이드카 세션을 연다 (03 Startup Sequence 3).
+            # 사이드카는 (배포, 에이전트) 당 하나를 레플리카가 공유한다
             await sidecars.start(manifest, env, deployment=deployment_id)
             networks = await _settle(sidecars.agent_networks, manifest, deployment=deployment_id)
-            started = await self.launcher.start(
-                manifest,
-                secrets=env,
-                memory=self._memory_for(manifest, provision),
-                mounts=provision.mounts,
-                a2a_port=provision.a2a_port,
-                image=provision.image,
-                networks=networks,
-                deployment=deployment_id,
-            )
-            launched = True
-            return started
+            for replica in replicas:
+                launched.append(
+                    await self.launcher.start(
+                        manifest,
+                        secrets=env,
+                        replica=replica,
+                        memory=self._memory_for(manifest, provision),
+                        mounts=provision.mounts,
+                        a2a_port=ports[replica] if ports else None,
+                        image=provision.image,
+                        networks=networks,
+                        deployment=deployment_id,
+                    )
+                )
+                started += 1
         finally:
-            if not launched:
+            if started < len(replicas):
                 # 선 사이드카가 남았을 수 있다 — 되감기 (`_unwind`) 가 지울 때까지 남은 사이드카
                 # 장부로 넘겨 센다. 예약을 놓기 전에 await 없이 옮긴다 (#908)
                 self.launcher.reserve_sidecars(manifest, deployment=deployment_id)
-            self.launcher.release_launch(manifest.name, deployment=deployment_id)
+            for replica in replicas:
+                self.launcher.release_launch(
+                    manifest.name, deployment=deployment_id, replica=replica
+                )
 
-    def _release_ports(self, deployment_id: str, provisions: Mapping[str, Provision]) -> None:
+    def _release_ports(
+        self,
+        deployment_id: str,
+        provisions: Mapping[str, Provision],
+        manifests: Sequence[AgentManifest],
+    ) -> None:
         """되감기 뒤 미리 잡아 둔 포트를 돌려준다 — 기동 전에 실패하면 stop 이 안 돌려준다."""
         if self.launcher.ports is None:
             return
+        replicas = {m.name: m.spec.runtime.replicas for m in manifests}
         for agent, provision in provisions.items():
             # 제거에 실패해 남은 레플리카 · 넘겨받은 컨테이너 · 엔진이 아직 정리 중인 기동은 포트를
             # 쥔다 — 놓으면 다른 에이전트가 같은 번호를 받는다. 그 포트는 그것을 지우는 쪽 · 정리가
             # 끝나는 쪽이 놓는다 (#676 · #686)
-            if provision.a2a_port is not None:
-                self.launcher.release_if_unowned(deployment_id, agent, 0, provision.a2a_port)
+            if provision.a2a_port is None:
+                continue
+            self.launcher.release_if_unowned(deployment_id, agent, 0, provision.a2a_port)
+            for replica in range(1, replicas.get(agent, 1)):
+                port = self.launcher.ports.held(deployment_id, agent, replica=replica)
+                if port is not None:
+                    self.launcher.release_if_unowned(deployment_id, agent, replica, port)
 
     def _left_behind(self, deployment_id: str, names: Sequence[str]) -> list[str]:
         """정지 뒤에도 launcher 가 쥔 레플리카 · 컨테이너가 있는 이름 — 제거 실패 · 넘어진 정지.
@@ -3028,9 +3086,13 @@ class DeploymentManager:
     def _settling(self, deployment_id: str, name: str) -> bool:
         """엔진이 아직 정리 중인 이 에이전트의 기동이 있는가 — 그 컨테이너는 생기거나 남을 수 있고
         포트를 쥔다. 남은 것으로 세어 배포를 LOST 로 둔다 (#686). 이름이 배포마다 달라 새 배포는
-        막지 않는다 (#476). 배포는 레플리카 0 만 띄운다 (`_launch`)."""
-        recorded = self.launcher.names.find(NameKind.AGENT, deployment_id, name, "0")
-        return recorded is not None and bool(self.launcher.engine.pending_cleanups(recorded))
+        막지 않는다 (#476). 레플리카 하나라도 정리 중이면 참이다 (#853)."""
+        return any(
+            row.kind is NameKind.AGENT
+            and row.agent == name
+            and self.launcher.engine.pending_cleanups(row.name)
+            for row in self.launcher.names.store.names_of(deployment_id)
+        )
 
     async def _wait_ready(self, launched: Sequence[LaunchedAgent]) -> None:
         deadline = self.clock() + self.ready_timeout_s
