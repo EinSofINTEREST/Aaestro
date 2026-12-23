@@ -162,7 +162,8 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    plane 은 게이트웨이를 부르지 않는다 — 게이트웨이가 죽어 있어도 run 은 끝난다. run 이 끝났으면 그 대화에
    대한 **현재** 선언의 바인딩이 정한다:
    - `completed` 이고 `run_result` 를 선언했으면 — 최종 state 필드 `target.result_key` 의 값을 대화로
-     보낸다 (평문 — 이스케이프는 adapter 가 한다. 문자열이 아닌 값은 JSON). 3500자를 넘는 글은 잘리고
+     보낸다 (평문 — 이스케이프는 adapter 가 한다. 문자열이 아닌 값은 JSON). 플랫폼이 통째로 싣지 못하는
+     글 (Telegram: UTF-16 4096 단위, Slack: `&` `<` `>` 이스케이프 뒤 4000자) 은 표시까지 들어가게 잘리고
      `(truncated)` 로 끝난다. 필드가 없거나 null 이면 `The run completed, but its result is not available.`
      을 보낸다.
    - `failed` 이고 `run_failed` 를 선언했으면 — `The request could not be completed (<error code>).`. 코드는

@@ -174,8 +174,9 @@ connection permission. A binding may target a graph or agent of any group.
    **current** declaration's binding for that conversation decides:
    - `completed` with `run_result` declared — the value of the final state field `target.result_key`
      is sent to the conversation (as plain text — the adapter escapes it; a non-string value is sent
-     as JSON). Text longer than 3500 characters is cut and ends with `(truncated)`. A missing or null
-     field sends `The run completed, but its result is not available.`.
+     as JSON). Text the platform cannot carry whole (Telegram: 4096 UTF-16 units; Slack: 4000
+     characters after escaping `&` `<` `>`) is cut so that it still fits with the mark and ends with
+     `(truncated)`. A missing or null field sends `The run completed, but its result is not available.`.
    - `failed` with `run_failed` declared — `The request could not be completed (<error code>).`, the
      code only when it is a known Aaestro code. No message, details or trace.
    - Anything else (the kind not in `deliver`, a binding that no longer matches, `stopped`, `halted`,

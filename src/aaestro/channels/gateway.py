@@ -45,7 +45,7 @@ NOT_DEPLOYED_CODES = frozenset({ErrorCode.NF_001, ErrorCode.RT_010})
 RUN_POLL_INTERVAL_S = 5.0
 """감시 중인 run 의 상태를 묻는 주기 — 확실한 미수신 재전송도 이 주기를 따른다."""
 TRUNCATED_MARK = "\n(truncated)"
-"""run 결과가 ``MAX_REPLY_CHARS`` 를 넘어 잘렸다는 평문 표시."""
+"""run 결과가 플랫폼 한도 (``Adapter.fits``) 를 넘어 잘렸다는 평문 표시."""
 RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
 """완료된 run 의 state 에 ``result_key`` 값이 없을 때 (state 를 읽지 못함 · 키 없음 · null)."""
 RUN_ENDED = frozenset({"completed", "failed", "stopped", "halted"})
@@ -385,8 +385,7 @@ class Gateway:
         log.info("channel run delivered", kind=kind)
         await self._store.settle(name, watch.run_id, SENT)
 
-    @staticmethod
-    def _run_text(view: dict[str, Any], binding: Binding, kind: str) -> str:
+    def _run_text(self, view: dict[str, Any], binding: Binding, kind: str) -> str:
         if kind == "run_failed":
             error = view.get("error")
             code = error.get("code") if isinstance(error, dict) else None
@@ -397,9 +396,18 @@ class Gateway:
         if value is None:
             return RESULT_MISSING_NOTICE
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        if len(text) <= MAX_REPLY_CHARS:
+        fits = self._adapter.fits
+        if fits(text):
             return text
-        return text[: MAX_REPLY_CHARS - len(TRUNCATED_MARK)] + TRUNCATED_MARK
+        # 어댑터가 다시 자르면 표시가 사라진다 — 표시까지 들어가는 가장 긴 접두사 (이진 탐색)
+        low, high = 0, len(text)
+        while low < high:
+            mid = (low + high + 1) // 2
+            if fits(text[:mid] + TRUNCATED_MARK):
+                low = mid
+            else:
+                high = mid - 1
+        return text[:low] + TRUNCATED_MARK
 
     async def _ready_deployments(self, graph: str) -> list[str]:
         items = await retrying(

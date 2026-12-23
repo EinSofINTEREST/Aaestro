@@ -13,7 +13,7 @@ from structlog.testing import capture_logs
 
 from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import (
-    MAX_REPLY_CHARS,
+    FAILURE_NOTICE,
     RESULT_MISSING_NOTICE,
     TRUNCATED_MARK,
     Gateway,
@@ -22,8 +22,8 @@ from aaestro.channels.gateway import (
 )
 from aaestro.channels.platforms.base import OutboundMessage
 from aaestro.channels.platforms.fake import FakeAdapter
-from aaestro.channels.platforms.slack import SlackAdapter
-from aaestro.channels.platforms.telegram import TelegramAdapter
+from aaestro.channels.platforms.slack import MAX_TEXT_CHARS, SlackAdapter
+from aaestro.channels.platforms.telegram import MAX_TEXT_UNITS, TelegramAdapter
 from aaestro.channels.store import ChannelStore
 from aaestro.core.channel import ChannelManifest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
@@ -43,7 +43,7 @@ RUN = channel_run_id("ops", "c1:1")
 FAILED_TEXT = "The request could not be completed{code}."
 
 
-def manifest(deliver: list[str] | None = None) -> ChannelManifest:
+def manifest(deliver: list[str] | None = None, chat: str = "c1") -> ChannelManifest:
     return ChannelManifest.model_validate(
         {
             "apiVersion": "aaestro/v1",
@@ -54,7 +54,7 @@ def manifest(deliver: list[str] | None = None) -> ChannelManifest:
                 "secrets": {"bot": "OPS_BOT_TOKEN"},
                 "bindings": [
                     {
-                        "match": {"chat": "c1"},
+                        "match": {"chat": chat},
                         "target": {"graph": "triage", "input_key": "query",
                                    "result_key": "report"},
                         "deliver": ["run_result", "run_failed"] if deliver is None else deliver,
@@ -180,14 +180,13 @@ async def test_completed_run_text_is_plain(store, plane, control, metrics, state
 
 async def test_long_result_is_cut_with_a_plain_mark(store, plane, control, metrics):
     await submitted(store, plane, control, metrics)
-    plane.run = {"status": "completed", "state": {"report": "가" * (MAX_REPLY_CHARS + 10)}}
-    adapter = FakeAdapter()
+    plane.run = {"status": "completed", "state": {"report": "가" * 110}}
+    adapter = FakeAdapter(max_chars=100)
 
     await gateway(adapter, store, control, metrics).poll_runs()
 
     (sent,) = adapter.sent
-    assert len(sent.text) == MAX_REPLY_CHARS
-    assert sent.text.endswith(TRUNCATED_MARK)
+    assert sent.text == "가" * (100 - len(TRUNCATED_MARK)) + TRUNCATED_MARK
 
 
 @pytest.mark.parametrize(
@@ -491,3 +490,92 @@ async def test_watch_failure_after_submit_leaves_message_pending_and_restart_del
 
     assert [m.text for m in restarted.sent] == ["all good"]
     assert len(plane.paths("POST", "/v1/runs")) == 2
+
+
+class Recording:
+    """Platform API double that keeps the text each send carried."""
+
+    def __init__(self) -> None:
+        self.texts: list[str] = []
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        self.texts.append(json.loads(request.content)["text"])
+        return httpx.Response(200, json={"ok": True, "ts": "1.2", "result": {"message_id": 7}})
+
+
+def telegram_adapter(api: Recording) -> TelegramAdapter:
+    return TelegramAdapter("123:TOKEN", channel="ops", transport=httpx.MockTransport(api))
+
+
+def slack_adapter(api: Recording) -> SlackAdapter:
+    return SlackAdapter(
+        "xapp-1-x", "xoxb-x", transport=httpx.MockTransport(api), api_base="http://slack.test/api"
+    )
+
+
+def utf16_units(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+async def deliver_through(adapter, store, plane, control, metrics, result: str) -> None:
+    """결과 하나를 실제 adapter 로 보내고 플랫폼에 실린 본문을 돌려준다."""
+    # Telegram 은 정수 chat id 만 받는다 — 감시를 직접 적고 그 chat 에 맞는 선언으로 돈다
+    await store.watch("ops", RUN, "123", False, "1")
+    plane.run = {"status": "completed", "state": {"report": result}}
+    await gateway(adapter, store, control, metrics, manifest(chat="123")).poll_runs()
+    await adapter.close()
+    assert count(metrics, "outbound", "completed") == 1
+
+
+async def test_telegram_emoji_result_keeps_the_mark_within_utf16_limit(
+    store, plane, control, metrics
+):
+    api = Recording()
+    await deliver_through(telegram_adapter(api), store, plane, control, metrics, "😀" * 3000)
+
+    (text,) = api.texts
+    assert text.endswith(TRUNCATED_MARK)
+    assert utf16_units(text) <= MAX_TEXT_UNITS
+    assert (
+        utf16_units(text) > MAX_TEXT_UNITS - 2
+    )  # 가장 긴 접두사 — 이모지 하나 (2 단위) 미만만 남는다
+
+
+async def test_slack_markup_heavy_result_keeps_the_mark_after_escaping(
+    store, plane, control, metrics
+):
+    api = Recording()
+    await deliver_through(slack_adapter(api), store, plane, control, metrics, "&<>" * 1200)
+
+    (text,) = api.texts
+    assert text.endswith(TRUNCATED_MARK)
+    assert len(text) <= MAX_TEXT_CHARS
+
+
+@pytest.mark.parametrize(
+    ("make", "result", "cut"),
+    [
+        (telegram_adapter, "😀" * (MAX_TEXT_UNITS // 2), False),
+        (telegram_adapter, "😀" * (MAX_TEXT_UNITS // 2) + "a", True),
+        (slack_adapter, "&" + "a" * (MAX_TEXT_CHARS - 5), False),
+        (slack_adapter, "&" + "a" * (MAX_TEXT_CHARS - 4), True),
+    ],
+)
+async def test_result_at_the_platform_limit_is_sent_whole_and_one_more_is_marked(
+    store, plane, control, metrics, make, result, cut
+):
+    api = Recording()
+    await deliver_through(make(api), store, plane, control, metrics, result)
+
+    (text,) = api.texts
+    if cut:
+        assert text.endswith(TRUNCATED_MARK)
+    else:
+        assert text == result.replace("&", "&amp;")
+
+
+def test_fixed_notices_fit_every_platform():
+    """고정 문구는 어느 플랫폼 한도보다 짧다 — 자를 일이 없다."""
+    longest = max(RESULT_MISSING_NOTICE, FAILURE_NOTICE.format(code=" (INTERNAL_001)"), key=len)
+    for adapter in (telegram_adapter(Recording()), slack_adapter(Recording())):
+        assert adapter.fits(longest)

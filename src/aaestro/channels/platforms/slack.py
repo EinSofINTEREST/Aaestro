@@ -189,6 +189,9 @@ class SlackAdapter:
             raise _unexpected("chat.postMessage")
         return ts
 
+    def fits(self, text: str) -> bool:
+        return len(text.translate(_ESCAPES)) <= MAX_TEXT_CHARS
+
     async def close(self) -> None:
         """Close idempotently without acknowledging the last envelope."""
         if self._closed:
