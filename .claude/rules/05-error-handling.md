@@ -295,7 +295,8 @@ ACC_004: 보류 (pending ask, #1072) 가 결정할 수 있는 상태가 아님 �
 CHAN_001: 채널 허용 목록 (`spec.users.allow`) 밖 사용자의 메시지 — 응답 없이 기록만 한다 (category: forbidden).
           던지지 않는다 — 채널 게이트웨이의 WARN 로그 `error_code` 로만 남는다 (#366)
 CHAN_002: 메신저 플랫폼 rate limited — Slack · Telegram API 의 HTTP 429 (category: rate_limit, retryable).
-          회신 전송 (send) 은 재시도하지 않는다 (05 Retry Rules 5)
+          회신 전송 (send) 은 재시도하지 않는다 (05 Retry Rules 5). 채널 run 결과 전달 (#1081) 은 at-most-once 다 —
+          보내기 전에 `sending` 을 기록하고, 플랫폼이 받지 않은 것이 확실한 실패 (429 · 연결 전 오류) 만 다음 주기에 재전송한다
 
 INTERNAL_001: 예상치 못한 내부 오류 — 최상위 boundary 가 변환 (응답 시작 전만 — 시작 뒤 예외는 이 코드가 아니다)
 ```
@@ -342,7 +343,8 @@ DECISION_RETRY = RetryPolicy(
 2. `AaestroError.retryable == False` 면 즉시 중단 — 카테고리가 retryable 목록에 있어도
 3. 재시도 전 대기 중에도 cancellation 존중 (`asyncio.CancelledError` 즉시 전파)
 4. 재시도 시 WARN 로그: `attempt`, `max_attempts`, `delay_ms` 필드 필수
-5. **부수효과가 있는 호출**(external tool)은 멱등성이 확보된 경우에만 자동 재시도
+5. **부수효과가 있는 호출**(external tool)은 멱등성이 확보된 경우에만 자동 재시도 — 채널 run 결과 전달은
+   at-most-once 이고, 플랫폼이 받지 않은 것이 확실한 실패 (429 · 연결 전 오류) 만 다음 주기에 재전송한다 (#1081)
 
 ### Retry Layering — 이중 재시도 방지
 
@@ -627,7 +629,8 @@ aaestro_egress_key_cooldown{provider}                       # Gauge — 429 를 
 
 # Channel gateway (#366)
 aaestro_channel_messages_total{platform, direction, status}  # direction: inbound|outbound, status: completed|denied|failed —
-                                                            #   denied 는 허용 목록 밖 사용자 (CHAN_001) · 맞는 바인딩 없음. 조합 전부를 기동 때 0 으로 먼저 노출한다
+                                                            #   denied 는 허용 목록 밖 사용자 (CHAN_001) · 맞는 바인딩 없음. 조합 전부를 기동 때 0 으로 먼저 노출한다.
+                                                            #   run 결과 전달 (#1081) 도 outbound 로 센다
 ```
 
 ### Health Checks

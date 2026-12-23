@@ -217,3 +217,32 @@ async def test_open_old_file_without_button_column_adds_it(tmp_path):
         assert await store.record("ops", dataclasses.replace(message("c1:9"), button="x"))
     finally:
         await store.close()
+
+
+async def test_run_delivery_is_marked_sending_once_and_survives_reopen(tmp_path):
+    store = ChannelStore(tmp_path / "channels.db", clock=lambda: FIXED)
+    await store.watch("ops", "ch-1", "c1", False, "1")
+    await store.watch("ops", "ch-1", "c9", True, "9")  # 같은 run 은 처음 기록이 이긴다
+    (watch,) = await store.watched("ops")
+    assert (watch.run_id, watch.chat, watch.is_direct, watch.reply_to) == ("ch-1", "c1", False, "1")
+
+    assert await store.mark_sending("ops", "ch-1", "run_result")
+    assert not await store.mark_sending("ops", "ch-1", "run_result")
+    assert await store.watched("ops") == []
+    await store.close()
+
+    reopened = ChannelStore(tmp_path / "channels.db", clock=lambda: FIXED)
+    assert await reopened.watched("ops") == []
+    assert not await reopened.mark_sending("ops", "ch-1", "run_result")
+    await reopened.close()
+
+
+async def test_retry_returns_to_the_watch_and_other_states_leave_it(store):
+    for run in ("ch-r", "ch-s", "ch-c"):
+        await store.watch("ops", run, "c1", False, "1")
+    await store.settle("ops", "ch-r", "retry")
+    await store.settle("ops", "ch-s", "sent")
+    await store.settle("ops", "ch-c", "closed")
+
+    assert [w.run_id for w in await store.watched("ops")] == ["ch-r"]
+    assert await store.watched("other") == []

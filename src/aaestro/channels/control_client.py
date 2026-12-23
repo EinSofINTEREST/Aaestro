@@ -1,8 +1,8 @@
-"""The channel gateway's control plane client — three routes only.
+"""The channel gateway's control plane client — four routes only.
 
-채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 셋 (배포 목록 · run 제출 ·
-direct invoke) 만 부른다. CLI 클라이언트 (``aaestro.cli.control``) 와 같은 결로 실패를 옮기지만
-cli 는 이 프로세스가 import 하지 않는 패키지라 필요한 최소만 둔다.
+채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 넷 (배포 목록 · run 제출 ·
+run 조회 · direct invoke) 만 부른다. CLI 클라이언트 (``aaestro.cli.control``) 와 같은 결로
+실패를 옮기지만 cli 는 이 프로세스가 import 하지 않는 패키지라 필요한 최소만 둔다.
 """
 
 from __future__ import annotations
@@ -80,6 +80,10 @@ class ControlClient:
         """``POST /v1/runs`` — an existing ``run_id`` comes back as ``GRAPH_006``."""
         body = {"deployment_id": deployment_id, "input": dict(input), "run_id": run_id}
         return _mapping(await self._request("POST", "/v1/runs", body=body))
+
+    async def get_run(self, run_id: str) -> dict[str, Any]:
+        """``GET /v1/runs/{run_id}`` — the channel token reaches only the runs it submitted."""
+        return _mapping(await self._request("GET", f"/v1/runs/{quote(run_id, safe='')}"))
 
     async def invoke_agent(
         self, name: str, input: Mapping[str, Any], *, deployment: str | None = None

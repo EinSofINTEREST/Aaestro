@@ -1,4 +1,4 @@
-"""The channel process's own SQLite store — inbox and conversation → run map.
+"""The channel process's own SQLite store — inbox, conversation → run map and run deliveries.
 
 채널 프로세스의 저장소. 받은 메시지 (inbox) 는 확인 (다음 ``receive``) 전에 여기 durable 하게
 기록되고, 재전달은 ``(channel, delivery_key)`` 로 걸러진다. 대화 (스레드) 는 run 하나에 묶인다.
@@ -28,6 +28,14 @@ T = TypeVar("T")
 PENDING = "pending"
 INVOKING = "invoking"
 DONE = "done"
+WATCHING = "watching"
+SENDING = "sending"
+SENT = "sent"
+RETRY = "retry"
+SEND_FAILED = "failed"
+CLOSED = "closed"
+"""run 감시 · outbox 의 상태 — ``watching`` · ``retry`` 만 폴링한다. ``sending`` 은 보내기 **전에**
+쓰고, 재시작이 그 상태를 다시 보내지 않는다 (받았을 수 있다 — at-most-once)."""
 DEFAULT_BUSY_TIMEOUT_S = 5.0
 """sqlite3 의 기본 잠금 대기와 같다 — 다른 저장소와 같은 값."""
 
@@ -55,8 +63,20 @@ CREATE TABLE IF NOT EXISTS conversations (
     created_at       TEXT NOT NULL,
     PRIMARY KEY (channel, conversation_key)
 );
+CREATE TABLE IF NOT EXISTS run_deliveries (
+    channel          TEXT NOT NULL,
+    run_id           TEXT NOT NULL,
+    chat             TEXT NOT NULL,
+    is_direct        INTEGER NOT NULL,
+    reply_to         TEXT NOT NULL,
+    state            TEXT NOT NULL,
+    kind             TEXT,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (channel, run_id)
+);
 """
-# shortcut: done 행을 지우지 않는다 — 메시지 수만큼 자란다, 보존 정책이 필요해지면 prune 추가
+# shortcut: done 행 · 끝난 run_deliveries 행을 지우지 않는다 — 메시지 수만큼 자란다,
+# 보존 정책이 필요해지면 prune 추가
 
 
 def _add_missing_button_column(conn: sqlite3.Connection) -> None:
@@ -87,6 +107,16 @@ def _message_of(row: sqlite3.Row) -> InboundMessage:
         reply_to=row["reply_to"],
         button=row["button"],
     )
+
+
+@dataclass(frozen=True)
+class RunWatch:
+    """A submitted run whose end may be sent to the conversation it came from."""
+
+    run_id: str
+    chat: str
+    is_direct: bool
+    reply_to: str
 
 
 @contextlib.contextmanager
@@ -287,6 +317,72 @@ class ChannelStore:
             ).fetchone(),
         )
         return None if row is None else str(row["run_id"])
+
+    async def watch(
+        self, channel: str, run_id: str, chat: str, is_direct: bool, reply_to: str
+    ) -> None:
+        """Start watching a submitted run; an existing row is kept (its delivery state too).
+
+        제출한 run 을 감시 목록에 넣는다. 이미 있으면 덮지 않는다 — 재제출 (``GRAPH_006``) 이
+        보낸 기록을 되돌리지 않게.
+        """
+        row = (channel, run_id, chat, int(is_direct), reply_to, WATCHING, self.clock().isoformat())
+        await self._run(
+            "run watch could not be recorded",
+            channel,
+            lambda conn: conn.execute(
+                "INSERT INTO run_deliveries (channel, run_id, chat, is_direct, reply_to, state, "
+                "updated_at) VALUES (?,?,?,?,?,?,?) ON CONFLICT(channel, run_id) DO NOTHING",
+                row,
+            ),
+        )
+
+    async def watched(self, channel: str) -> list[RunWatch]:
+        """Runs still to check — watching, or a send the platform surely did not receive."""
+        rows = await self._run(
+            "run watches could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT run_id, chat, is_direct, reply_to FROM run_deliveries "
+                "WHERE channel = ? AND state IN (?, ?) ORDER BY rowid",
+                (channel, WATCHING, RETRY),
+            ).fetchall(),
+        )
+        return [
+            RunWatch(row["run_id"], row["chat"], bool(row["is_direct"]), row["reply_to"])
+            for row in rows
+        ]
+
+    async def mark_sending(self, channel: str, run_id: str, kind: str) -> bool:
+        """Mark a delivery as being sent — written before the send; False if not ours to send.
+
+        보내기 **전에** 쓴다. watching · retry 에서만 옮기므로 (조건부 갱신) 이미 보냈거나
+        보내는 중인 run 은 False 다.
+        """
+        rowcount = await self._run(
+            "run delivery could not be marked sending",
+            channel,
+            lambda conn: (
+                conn.execute(
+                    "UPDATE run_deliveries SET state = ?, kind = ?, updated_at = ? "
+                    "WHERE channel = ? AND run_id = ? AND state IN (?, ?)",
+                    (SENDING, kind, self.clock().isoformat(), channel, run_id, WATCHING, RETRY),
+                ).rowcount
+            ),
+        )
+        return rowcount > 0
+
+    async def settle(self, channel: str, run_id: str, state: str) -> None:
+        """Record where a watched run ended up — ``sent`` · ``retry`` · ``failed`` · ``closed``."""
+        await self._run(
+            "run delivery could not be recorded",
+            channel,
+            lambda conn: conn.execute(
+                "UPDATE run_deliveries SET state = ?, updated_at = ? "
+                "WHERE channel = ? AND run_id = ?",
+                (state, self.clock().isoformat(), channel, run_id),
+            ),
+        )
 
     async def close(self) -> None:
         """Close the connection; the next call reopens it. 연결을 닫는다 — 다음 호출이 다시 연다.

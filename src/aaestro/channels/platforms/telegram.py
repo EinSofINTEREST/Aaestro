@@ -164,6 +164,9 @@ class TelegramAdapter:
         except AaestroError as err:
             self._log.warning("telegram callback answer failed", error_code=err.code)
 
+    def fits(self, text: str) -> bool:
+        return _utf16_prefix(text) == text
+
     async def close(self) -> None:
         """Close the HTTP client; acknowledges nothing. 멱등. 확인하지 않는다."""
         await self._client.aclose()

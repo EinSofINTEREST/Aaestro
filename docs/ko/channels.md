@@ -51,6 +51,8 @@ spec:
       target:
         graph: research-pipeline
         input_key: query
+        result_key: report        # state field sent back when the run completes
+      deliver: [run_result, run_failed]
     - match: {direct: true}       # direct messages to the bot
       target:
         agent: researcher
@@ -105,6 +107,8 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `target.deployment` | 선택. 제출하거나 호출할 배포 id |
 | `target.input_key` | 필수. 메시지 본문이 이 입력 키의 값으로 간다 |
 | `target.reply_key` | 선택, 에이전트 대상만. 이 출력 키의 값을 대화로 돌려보낸다 |
+| `target.result_key` | 선택, 그래프 대상만. `deliver: [run_result]` 가 돌려보내는 최종 state 필드 |
+| `deliver` | 선택, 그래프 대상만, 기본 `[]`. 게이트웨이가 제출한 run 이 끝났을 때 돌려보낼 것: `run_result` (`target.result_key` 필요) · `run_failed` (3절 9) |
 | `spec.users.allow` | 채널을 쓸 수 있는 플랫폼 사용자 id. 빈 목록은 아무도 허용하지 않는다 |
 
 채널은 그룹에 속하지 않는다: 선언에 그룹 필드가 없고 그룹 도달성 규칙도 없다. 채널은 전달만 하는 운영자
@@ -119,6 +123,8 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 - 바인딩은 위에서부터 맞추고 첫 매치가 이긴다. 앞선 `match` 를 되풀이하면 닿지 않는 선언이라 거절한다.
   어느 바인딩에도 맞지 않는 메시지는 버려지고 `denied` 로 센다.
 - `direct` 는 다이렉트 대화만 맞춘다. Slack 그룹 DM 과 채널은 direct 가 아니다.
+- `deliver` 와 `result_key` 는 에이전트 대상에서 거절하고, `deliver` 는 같은 종류를 되풀이할 수 없으며,
+  `target.result_key` 없는 `run_result` 는 거절한다.
 
 ## 3. 메시지에 일어나는 일
 
@@ -149,10 +155,24 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
    details · 본문 — 은 보내지 않는다. 그 밖의 그래프 실패는 안내를 보내지 않는다.
 8. 결과와 무관하게 메시지는 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
+9. **run 결과** (#1081). 바인딩이 `deliver` 를 선언하면 제출한 run (control plane 에 이미 있던 run,
+   `GRAPH_006` 도) 을 지켜볼 목록에 기록한다. 별도 태스크가 지켜보는 run 마다 5초 주기로 control plane 에
+   `GET /v1/runs/{run_id}` 를 묻는다. 수신 · 기록 · 제출은 이 태스크와 따로 돌고, 조회 실패는 로그
+   (WARN `channel run delivery check failed`, `error_code`) 를 남기고 다음 주기에 다시 묻는다. control
+   plane 은 게이트웨이를 부르지 않는다 — 게이트웨이가 죽어 있어도 run 은 끝난다. run 이 끝났으면 그 대화에
+   대한 **현재** 선언의 바인딩이 정한다:
+   - `completed` 이고 `run_result` 를 선언했으면 — 최종 state 필드 `target.result_key` 의 값을 대화로
+     보낸다 (평문 — 이스케이프는 adapter 가 한다. 문자열이 아닌 값은 JSON). 플랫폼이 통째로 싣지 못하는
+     글 (Telegram: UTF-16 4096 단위, Slack: `&` `<` `>` 이스케이프 뒤 4000자) 은 표시까지 들어가게 잘리고
+     `(truncated)` 로 끝난다. 필드가 없거나 null 이면 `The run completed, but its result is not available.`
+     을 보낸다.
+   - `failed` 이고 `run_failed` 를 선언했으면 — `The request could not be completed (<error code>).`. 코드는
+     알려진 Aaestro 코드일 때만. message · details · trace 는 보내지 않는다.
+   - 그 밖 (`deliver` 에 없는 종류, 더는 맞지 않는 바인딩, `stopped`, `halted`, control plane 이 모르는
+     run — `NF_001`) 은 보내지 않고 지켜보기를 끝낸다.
 
-> **아직 구현되지 않음 (#367):** **그래프 run 의 결과는 채팅으로 돌아가지 않고**, 같은 스레드의 후속
-> 메시지는 진행 중인 run 을 steer 하지 않고 또 하나의 run 을 시작한다. 응답이 가는 것은 에이전트
-> (direct 요청) 의 답뿐이다.
+> **아직 구현되지 않음 (#367):** 같은 스레드의 후속 메시지는 진행 중인 run 을 steer 하지 않고 또 하나의
+> run 을 시작한다.
 
 ## 4. 전달 보장
 
@@ -168,8 +188,17 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 - **재시도.** 배포 목록 읽기와 run 제출은 일시적 네트워크 실패를 재시도한다 (세 번). direct invoke 와
   응답 전송은 재시도하지 않는다. 응답 실패는 로그와 지표 (`outbound`/`failed`) 로 남고, 처리한
   메시지를 되돌리지 않는다.
-- 저장소는 중복 제거용 delivery key 와 대화 → run 매핑을 계속 보관한다. 메시지 본문은 done 이 되면
-  지운다.
+- **run 결과는 at-most-once 다.** 게이트웨이는 보내기 **전에** 그 run 을 저장소에 `sending` 으로 쓴다.
+  쓰지 못하면 보내지 않고, 재시작은 `sending` 으로 남은 run 을 다시 보내지 않는다. 플랫폼이 받지 않은 것이
+  확실한 실패 — `CHAN_002` (HTTP 429) 또는 연결 전 실패 (`details.cause` 가 `ConnectError` / `ConnectTimeout`)
+  — 만 다음 조회 주기에 다시 보낸다. 그 밖의 실패 (timeout, 요청이 나간 뒤의 오류) 는 로그 (WARN
+  `channel run delivery failed`, `kind` · `error_code` · `cause` · `retried`) 와 지표 (`outbound`/`failed`)
+  로만 남고 다시 보내지 않는다.
+- 제출이 접수된 run 의 기록 (대화 → run 매핑이나 감시) 이 실패하면 메시지를 done 으로 닫지 않고 `pending`
+  으로 둔다 (ERROR `channel run not recorded, message left pending`, `run_id` · `error_code`). 다음 재시작이
+  같은 run id 로 다시 제출해 `GRAPH_006` 을 받고 그때 감시를 기록한다.
+- 저장소는 중복 제거용 delivery key, 대화 → run 매핑, run 전달 행을 계속 보관한다. 메시지 본문은 done 이
+  되면 지운다.
 
 ## 5. 실행
 
@@ -311,7 +340,9 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
   바인딩 없음). 시리즈는 기동 때 미리 노출한다.
 - 로그 필드: 모든 줄에 `channel`, `platform`. 메시지 줄은 `chat`, `platform_user` 를 더하고 run 제출은
   `run_id`, 에이전트 호출은 `agent` 를 더한다. 실패는 `error_code` 를 싣는다. 메시지 본문은 로그에
-  싣지 않고 길이 (`text_chars`) 만 싣는다.
+  싣지 않고 길이 (`text_chars`) 만 싣는다. run 결과 전송은 `outbound`/`completed` · `outbound`/`failed` 로
+  센다. 그 줄은 `channel run delivered` · `channel run delivery failed` · `channel run ended, nothing to
+  deliver` · `channel run delivery check failed` 이고 결과 값은 싣지 않는다.
 - 에러 코드: `CHAN_001` (허용 목록 밖 사용자 — 로그에만 남고 던지지 않는다), `CHAN_002` (플랫폼 rate
   limit, HTTP 429, retryable, 응답 전송은 재시도하지 않는다). 기동 거부: `CFG_001` (모르는 설정, 읽을
   수 없거나 없는 선언, 지원하지 않는 플랫폼, Telegram polling 충돌), `CFG_002` (자격 미설정 또는
@@ -329,7 +360,8 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 
 ## 9. 알려진 한계와 후속
 
-- 그래프 run 의 결과는 응답하지 않고, 스레드 후속 메시지는 진행 중 run 을 steer 하지 않는다 (#367).
+- 스레드 후속 메시지는 진행 중 run 을 steer 하지 않는다 (#367).
+- 지켜보는 service run 은 끝나지 않으므로 계속 지켜본다. run 전달 행은 지우지 않는다.
 - 허용 목록 사용자의 버튼 눌림은 아직 처리하지 않는다 (#1083). 게이트웨이는 기록하고 완료로만
   표시하며 run 제출 · 에이전트 호출 · 응답을 하지 않는다
   (`tests/unit/channels/test_slack.py` 의

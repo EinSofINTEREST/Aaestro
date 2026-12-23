@@ -54,6 +54,8 @@ spec:
       target:
         graph: research-pipeline
         input_key: query
+        result_key: report        # state field sent back when the run completes
+      deliver: [run_result, run_failed]
     - match: {direct: true}       # direct messages to the bot
       target:
         agent: researcher
@@ -108,6 +110,8 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `target.deployment` | Optional deployment id to submit to or invoke on |
 | `target.input_key` | Required. The message text is sent as the value of this input key |
 | `target.reply_key` | Optional, agent targets only. The output key whose value is sent back |
+| `target.result_key` | Optional, graph targets only. The final state field sent back by `deliver: [run_result]` |
+| `deliver` | Optional, graph targets only, default `[]`. What the gateway sends back when a run it submitted ends: `run_result` (needs `target.result_key`) and/or `run_failed` (section 3, step 9) |
 | `spec.users.allow` | Platform user ids allowed to use the channel. An empty list allows nobody |
 
 A channel belongs to no group: the declaration has no group field and there is no group
@@ -123,6 +127,8 @@ connection permission. A binding may target a graph or agent of any group.
 - Bindings are matched top to bottom, first match wins. Repeating an earlier `match` is rejected as
   unreachable. A message that matches no binding is dropped and counted as `denied`.
 - `direct` matches direct conversations only. Slack group DMs and channels are not direct.
+- `deliver` and `result_key` are refused on agent targets, `deliver` may not repeat a kind, and
+  `run_result` without `target.result_key` is refused.
 
 ## 3. What happens to a message
 
@@ -159,10 +165,25 @@ connection permission. A binding may target a graph or agent of any group.
    `The request could not be completed (<error code>).`. The code appears only when it is a known
    Aaestro code. Nothing else — no message, details or text — is sent. Any other graph failure sends no notice.
 8. The message is marked done whatever the result, so a restart does not replay failures.
+9. **Run results** (#1081). When the binding declares `deliver`, a submitted run (also one the control
+   plane already had, `GRAPH_006`) is recorded as watched. A separate task asks the control plane
+   `GET /v1/runs/{run_id}` for every watched run every 5 seconds; inbound messages are received,
+   recorded and submitted independently of it, and a failed poll is logged (WARN `channel run
+   delivery check failed`, `error_code`) and tried again on the next cycle. The control plane never
+   calls the gateway: a run completes whether the gateway is up or not. When the run has ended, the
+   **current** declaration's binding for that conversation decides:
+   - `completed` with `run_result` declared — the value of the final state field `target.result_key`
+     is sent to the conversation (as plain text — the adapter escapes it; a non-string value is sent
+     as JSON). Text the platform cannot carry whole (Telegram: 4096 UTF-16 units; Slack: 4000
+     characters after escaping `&` `<` `>`) is cut so that it still fits with the mark and ends with
+     `(truncated)`. A missing or null field sends `The run completed, but its result is not available.`.
+   - `failed` with `run_failed` declared — `The request could not be completed (<error code>).`, the
+     code only when it is a known Aaestro code. No message, details or trace.
+   - Anything else (the kind not in `deliver`, a binding that no longer matches, `stopped`, `halted`,
+     a run the control plane does not know — `NF_001`) ends the watch without sending.
 
-> **Not implemented yet (#367):** the **result of a graph run is not sent back** to the chat, and a
-> follow-up message in the same thread starts another run instead of steering the running one. Only
-> agent (direct-request) answers are replied.
+> **Not implemented yet (#367):** a follow-up message in the same thread starts another run instead
+> of steering the running one.
 
 ## 4. Delivery guarantees
 
@@ -180,8 +201,18 @@ connection permission. A binding may target a graph or agent of any group.
 - **Retries.** Listing deployments and submitting a run retry transient network failures (three
   attempts). A direct invoke and reply sends are not retried. A reply failure is logged and counted
   (`outbound`/`failed`) and does not undo the handled message.
-- The store keeps the delivery keys (to deduplicate) and the conversation → run map forever; message
-  bodies are deleted when the message is done.
+- **Run results are at-most-once.** The gateway writes `sending` for the run to its store **before**
+  the send; if that write fails nothing is sent, and a restart never resends a run left in
+  `sending`. Only a send the platform certainly did not receive — `CHAN_002` (HTTP 429) or a failure
+  before the connection was made (`details.cause` `ConnectError` / `ConnectTimeout`) — is sent again,
+  on the next poll cycle. Any other failure (a timeout, an error after the request left) is logged
+  (WARN `channel run delivery failed`, `kind`, `error_code`, `cause`, `retried`), counted
+  `outbound`/`failed` and not resent.
+- If recording a submitted run (the conversation → run map or the watch) fails, the message is left
+  `pending` instead of done (ERROR `channel run not recorded, message left pending`, `run_id`,
+  `error_code`); the next restart submits it again, gets `GRAPH_006` and records the watch then.
+- The store keeps the delivery keys (to deduplicate), the conversation → run map and the run
+  delivery rows forever; message bodies are deleted when the message is done.
 
 ## 5. Running it
 
@@ -331,7 +362,10 @@ is disabled for the app, startup fails with `CFG_002`.
   or no matching binding). Series are exposed at startup.
 - Log fields: `channel`, `platform` on every line; message lines add `chat` and `platform_user`;
   run submissions add `run_id`, agent calls add `agent`. Failures carry `error_code`. Message text
-  is never logged — only its length (`text_chars`).
+  is never logged — only its length (`text_chars`). Run result sends are counted as
+  `outbound`/`completed` or `outbound`/`failed`; their lines are `channel run delivered`,
+  `channel run delivery failed`, `channel run ended, nothing to deliver` and
+  `channel run delivery check failed` (no result text, never the value).
 - Error codes: `CHAN_001` (user outside the allow list — logged, never raised), `CHAN_002` (platform
   rate limit, HTTP 429, retryable; a reply send is not retried). Startup refusals: `CFG_001` (unknown
   setting, unreadable or missing declarations, unsupported platform, Telegram polling conflict),
@@ -350,7 +384,8 @@ is disabled for the app, startup fails with `CFG_002`.
 
 ## 9. Known limits and follow-ups
 
-- Graph run results are not replied, and thread follow-ups do not steer a running run (#367).
+- Thread follow-ups do not steer a running run (#367).
+- A watched service run never ends, so it stays watched; the run delivery rows are never pruned.
 - A button press by an allow-listed user is not handled yet (#1083): the gateway only records it and
   marks it done, without submitting a run, calling an agent or replying
   (`test_gateway_drops_allowed_users_button_press_without_run_or_reply` in

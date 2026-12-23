@@ -128,6 +128,13 @@ class Adapter(Protocol):
         """Send a message and return its platform id. 보낸 메시지의 플랫폼 id 를 돌려준다."""
         ...
 
+    def fits(self, text: str) -> bool:
+        """Whether ``send`` would carry the text whole — False means the adapter would cut it.
+
+        ``send`` 가 이 글을 자르지 않고 보내면 True. 호출자가 표시를 남기며 미리 자를 때 쓴다.
+        """
+        ...
+
     async def close(self) -> None:
         """Close idempotently without acknowledging the last message.
 
