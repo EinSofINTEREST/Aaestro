@@ -47,6 +47,8 @@ def _jittered(delay: float, *, rng: random.Random | None = None) -> float:
 async def retrying[T](
     policy: RetryPolicy,
     fn: Callable[[], Awaitable[T]],
+    remaining: Callable[[], float] | None = None,
+    /,
     *,
     rng: random.Random | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
@@ -63,6 +65,10 @@ async def retrying[T](
         rng: Injectable randomness for the jitter, for deterministic tests.
         sleep: Injectable wait — 06 은 시간 의존 로직이 테스트에서 실제로
             자는 것을 금지합니다. 생략하면 ``asyncio.sleep`` 입니다.
+        remaining: Seconds left before the caller's deadline — 다음 대기가 이 값과
+            같거나 길면 기다리지 않고 마지막 실패를 올립니다 (재시도 WARN 없음).
+            생략하면 마감 없이 정책의 시도 수만 봅니다. 위치 전용이다 — ``**context`` 로
+            로그 필드를 넘기는 호출자와 이름이 섞이지 않게.
         context: Standard log fields (``agent``, ``task_id`` 등) merged into
             the retry warning.
 
@@ -98,8 +104,15 @@ async def retrying[T](
 
     # `should_retry` 를 **그대로** 쓴다 — 조건을 여기 다시 쓰면 정책과
     # 실행이 어긋나고, retryable=False 즉시 중단(05 Rules 2)이 조용히 깨진다
+    out_of_attempts = stop_after_attempt(policy.max_attempts)
+
+    def _stop(state: RetryCallState) -> bool:
+        # tenacity 는 wait 를 stop 보다 먼저 돌려 upcoming_sleep 이 이미 채워져 있다
+        past_deadline = remaining is not None and state.upcoming_sleep >= remaining()
+        return out_of_attempts(state) or past_deadline
+
     attempts = AsyncRetrying(
-        stop=stop_after_attempt(policy.max_attempts),
+        stop=_stop,
         wait=_wait,
         retry=retry_if_exception(policy.should_retry),
         before_sleep=_warn,

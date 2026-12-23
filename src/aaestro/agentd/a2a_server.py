@@ -192,7 +192,7 @@ def build_peer_client(manifest: AgentManifest) -> Any:
         return None
 
     from aaestro.agentd.slots import lend_slot
-    from aaestro.protocols.a2a.client import A2AClient
+    from aaestro.protocols.a2a.client import A2A_CALL_RETRY, A2AClient
     from aaestro.protocols.a2a.sdk import SdkPeerTransport
     from aaestro.protocols.a2a.tickets import TicketSource
 
@@ -205,6 +205,8 @@ def build_peer_client(manifest: AgentManifest) -> Any:
         ),
         transport=SdkPeerTransport(agent=manifest.name, addresses=reachable),
         reachable=tuple(sorted(reachable)),
+        # 전송 전 실패 (A2A_001 · A2A_002 · ACC_002) 는 caller 가 재시도한다 (05, #1124)
+        retry=A2A_CALL_RETRY,
         # peer 를 기다리는 동안 칸을 놓는다 — 돌아오는 위임이 그 칸을 쓸 수 있게 (#416)
         while_waiting=lend_slot,
         tickets=(
