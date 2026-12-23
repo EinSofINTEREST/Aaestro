@@ -359,6 +359,15 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
    운영자 reason 이 있으면 ` (reason: …)` 가 붙는다. 이 거절에는 모델 API 종단의 `x-aaestro-egress-error-code`
    헤더가 없다. reason 은 단일 요청의 JSON-RPC 오류 경로에서만 에이전트의 tool 실패 본문 (`cause.message` — 마스킹 · 1000자 · defang) 으로 모델에
    닿는다 — 신뢰하지 않는 글이다. batch · 알림은 HTTP 오류 본문이라 모델에 닿지 않는다
+- **승인 기억** (#1074): 운영자가 `remember: "task"` 로 승인하면 (`POST /v1/access/pending/{id}/decisions`, 반려와 함께면
+   `VAL_002`) 같은 (에이전트, 종류, 대상, 주장한 태스크 id) 의 다음 보류는 그 승인 뒤 `access.ask_remember_s` (기본 600초)
+   동안 기다리지 않고 승인된다 — 레지스트리가 `approved` (`decided_by: system:remembered`) 인 보류 기록을 새로 남기고
+   (로그 `access ask remembered`) 프록시는 바로 보낸다. 태스크 id 는 agentd 가 원격 MCP 호출 메시지마다 싣는 헤더
+   `X-Aaestro-Task` 다 (프록시 종단 경로에서만 — 프록시 없는 배포의 직접 접속은 싣지 않는다) — 프록시는 그 요청의 모든 보류 (`mcp_tool` · upstream 호스트 `egress`) 에 넘기고, 식별자 규칙
+   (`core.identifiers`) 에 어긋나면 거절하지 않고 없는 것으로 본다 (값은 로그에 싣지 않는다). upstream 허용 목록
+   (`_FORWARDED`) 밖이라 MCP 서버로 나가지 않는다. CONNECT 터널 · 헤더 없음 · 다른 태스크 · 기간 경과 · `remember` 없는
+   승인은 다시 묻는다. **한계**: 태스크 id 는 컨테이너의 주장이라 강제가 아니라 편의다 (01 Access Control) — 위조로
+   얻는 것은 같은 에이전트의 같은 대상 재호출뿐이고 기간으로 묶인다
 - 기록만 하는 모드는 `ask` 를 보류하지 않고 기존처럼 기록만 한다 (#1071). 같은 서버의 `allow` 도구는 보류하지 않는다
 - **batch** 는 하나라도 거부면 아무것도 보내지 않고, `ask` 여럿은 모두 승인돼야 보낸다 — 하나가 거부되면 나머지
    대기를 끊는다 (남은 보류 기록은 마감으로 만료된다 — 강제 지점이 닫는 API 는 없고 운영자 목록에는 마감까지 남는다).

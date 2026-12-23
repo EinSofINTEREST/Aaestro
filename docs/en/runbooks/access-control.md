@@ -91,6 +91,15 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
   and `tools/list` included — unsupported: startup limits (deployment ready wait 60 s, health startup grace 45 s,
   image healthcheck start-period, MCP startup 15 s) are shorter than the hold (300 s default), so startup can end in
   `MCP_001`, a rollback, or a restart loop. Put `ask` on the server's tools (`mcp_tool`), not its host. Held calls left by a rejected batch stay in the list until their deadline.
+- **Remember an approval for one task** (#1074): approve with `"remember": "task"`
+  (`POST /v1/access/pending/{pending_id}/decisions`) and the next held call of the same agent, kind,
+  target and task is approved without asking for `access.ask_remember_s` (default 600 s) after your
+  decision. agentd sends the task id with each remote MCP call (`X-Aaestro-Task`) — only on the path the
+  proxy terminates (a deployment without the proxy sends none); the proxy never forwards it to the MCP server. A call without a task id, from another task, through a CONNECT tunnel,
+  after the window, or after an approval without `remember` is asked again. Each remembered call still
+  leaves its own approved record (`decided_by: "system:remembered"`). Limit: the task id is the
+  container's **claim** — a convenience, not enforcement. A container that forges it gains only another
+  call of the same agent to the same target, and only within the window.
 - Lift it like a revocation: `DELETE /v1/access/rules/{rule_id}`. The next decision is `allow`.
 
 ## When the Registry Is Unreachable
