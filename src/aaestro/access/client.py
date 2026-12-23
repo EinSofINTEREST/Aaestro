@@ -247,7 +247,7 @@ class AccessClient:
     component: str
     http: httpx.AsyncClient | None = None
     # 보류 대기의 긴 폴링 전용 — 판정과 같은 풀이면 보류가 많을 때
-    # 캐시에 없는 판정이 풀 대기 끝에 ACC_002 가 된다
+    # 캐시에 없는 판정이 풀 대기 끝에 ACC_002 가 된다. 없고 ``http`` 를 주입했으면 그것을 쓴다
     wait_http: httpx.AsyncClient | None = None
     clock: Callable[[], float] = time.time
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
@@ -256,6 +256,7 @@ class AccessClient:
     feed_wait_s: float = FEED_WAIT_S
     _version: int = field(default=-1, init=False)
     _feed_alive: bool = field(default=False, init=False)
+    _http_injected: bool = field(default=False, init=False)
     # 허용 · 거부를 따로 쥔다 — 호출자가 고르는 키로 거부가 범람해도 허용 캐시는 밀리지 않는다
     # (01 Access Control 2 — 이미 허용된 판정은 장애 중에도 그대로 쓴다). 각자 LRU 상한이 있다
     _identities: dict[str, _Cached] = field(default_factory=dict, init=False)
@@ -272,6 +273,8 @@ class AccessClient:
     )
 
     def __post_init__(self) -> None:
+        # 생성 시점에 기록한다 — ``_client()`` 가 나중에 채운 ``http`` 와 가른다
+        self._http_injected = self.http is not None
         # 시계열을 0 으로 먼저 노출한다 — 첫 거절이 첫 샘플이면 increase() 가 그것을 놓친다
         # (AccessRegistryRejected). component 는 기동 때 코드가 정한 고정 값이다
         if self.metrics is not None:
@@ -708,6 +711,9 @@ class AccessClient:
         return self.http
 
     def _waiting_client(self) -> httpx.AsyncClient:
+        if self.wait_http is None and self._http_injected:
+            # 주입한 클라이언트의 계약 — 모든 요청이 그것을 지난다 (풀 분리는 스스로 만들 때만)
+            return self._client()
         if self.wait_http is None:
             # 연결 수 상한 없음 — 보류 수는 에이전트가 붙잡힌 호출 수로 묶인다
             self.wait_http = httpx.AsyncClient(

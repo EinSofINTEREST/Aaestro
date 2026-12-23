@@ -17,13 +17,11 @@ Handler = Callable[[httpx.Request], httpx.Response]
 
 
 def client_with(handler: Handler, *, now: float = 1_000.0) -> AccessClient:
-    http = httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://cp")
     return AccessClient(
         base_url="http://cp",
         enforcer_token="enforcer",
         component="egress",
-        http=http,
-        wait_http=http,
+        http=httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://cp"),
         clock=lambda: now,
     )
 
@@ -118,11 +116,37 @@ async def test_the_wait_denies_when_the_answer_cannot_be_trusted(handler):
     assert outcome == AskOutcome(AskStatus.DENIED, None, decided=False)
 
 
-async def test_await_decision_long_poll_does_not_take_the_decision_pool_decide_passes():
+async def test_await_decision_injected_http_only_long_poll_uses_injected_transport():
+    """``http`` 만 주입하면 긴 폴링도 그것을 지난다 — base_url 로 새 연결을 열지 않는다."""
+    seen: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request.url.path)
+        return httpx.Response(200, json={"status": "approved", "deadline": 2_000.0})
+
+    client = client_with(handler)
+    try:
+        assert await client.await_decision("abc") == AskOutcome(AskStatus.APPROVED)
+    finally:
+        await client.aclose()
+    assert seen == ["/v1/access/pending/wait"]
+
+
+async def test_await_decision_long_poll_does_not_take_the_decision_pool_decide_passes(
+    monkeypatch,
+):
     """긴 폴링이 판정용 연결 풀을 쥐면 캐시에 없는 판정이 풀 대기 끝에 ACC_002 가 된다.
 
-    판정 풀을 연결 하나로 묶고, 그 동안 보류 대기가 진행 중이어도 판정이 바로 통과해야 한다.
+    클라이언트가 스스로 만드는 경로다 (주입하면 그 클라이언트를 같이 쓴다). 상한을 정하지 않은
+    클라이언트는 연결 하나로 묶어, 보류 대기가 진행 중이어도 판정이 바로 통과해야 한다.
     """
+    real_client = httpx.AsyncClient
+
+    def capped(*args, **kwargs):
+        kwargs.setdefault("limits", httpx.Limits(max_connections=1))
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(httpx, "AsyncClient", capped)
     release = asyncio.Event()
     waiting = asyncio.Event()
 
@@ -162,7 +186,6 @@ async def test_await_decision_long_poll_does_not_take_the_decision_pool_decide_p
         base_url=base_url,
         enforcer_token="enforcer",
         component="egress",
-        http=httpx.AsyncClient(base_url=base_url, limits=httpx.Limits(max_connections=1)),
         clock=lambda: 1_000.0,
     )
     try:
