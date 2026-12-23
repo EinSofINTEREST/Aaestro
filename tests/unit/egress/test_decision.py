@@ -25,6 +25,7 @@ from aaestro.egress.providers import (
     create_provider_app,
 )
 from aaestro.observability.metrics import Metrics
+from tests.fixtures.error_chain import chain_text
 from tests.unit.egress.test_connect import Registry
 
 REGISTRY = {"AAESTRO_ACCESS_URL": "http://control-plane:8700", "AAESTRO_ACCESS_ENFORCER_TOKEN": "e"}
@@ -231,6 +232,14 @@ def test_a_malformed_decision_providers_setting_does_not_echo_the_value():
         settings(env({"jev": {**JEV, "base_url": "https://user:secret@api.typesafe.ai"}}))
     assert exc.value.code == "CFG_001"
     assert "secret" not in str(exc.value) and exc.value.__cause__ is None
+
+
+def test_a_malformed_decision_providers_setting_keeps_no_value_in_the_chain():
+    """검증 에러의 input_value 가 문맥에 남지 않는다 (#1125, 짧은 값은 잘리지 않는다)."""
+    with pytest.raises(AaestroError) as exc:
+        settings(env({"jev": "secret_marker_xyz"}))
+    assert exc.value.code == "CFG_001"
+    assert "secret_marker_xyz" not in chain_text(exc.value)
 
 
 PLAIN = {"kind": "jev", "base_url": "http://posek.internal:8000", "locales": ["en"]}

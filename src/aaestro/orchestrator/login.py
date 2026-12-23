@@ -30,7 +30,7 @@ from enum import StrEnum
 import structlog
 
 from aaestro.config import config_error
-from aaestro.core.errors import AaestroError, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCode, raise_detached
 from aaestro.orchestrator.accounts import (
     ACTIVE,
     INACTIVE,
@@ -183,7 +183,7 @@ def load_users(path: str) -> dict[str, str]:
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise config_error("login users file is not UTF-8") from None
+        raise_detached(config_error("login users file is not UTF-8"))
     users: dict[str, str] = {}
     for number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():

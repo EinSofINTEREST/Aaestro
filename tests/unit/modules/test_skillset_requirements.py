@@ -16,6 +16,7 @@ from aaestro.core.yamlio import MAX_YAML_BYTES
 from aaestro.modules.compatibility import check_requirement_pins
 from aaestro.modules.registry import ModuleRegistry
 from aaestro.modules.skillset import SkillsetRequirement, normalize_package, read_requirements
+from tests.fixtures.error_chain import chain_text
 
 REF = "skillsets/custom@0.1.0"
 
@@ -139,9 +140,11 @@ def test_a_file_at_the_limit_is_read(tmp_path):
 
 def test_a_non_utf8_file_is_refused(tmp_path):
     with pytest.raises(AaestroError) as exc_info:
-        read_requirements(_module(tmp_path, b"\xff\xfe\n"), REF)
+        read_requirements(_module(tmp_path, b"secret_marker_xyz\xff\xfe\n"), REF)
 
     assert exc_info.value.code == ErrorCode.MOD_003
+    # UnicodeDecodeError 의 args 는 파일 바이트를 싣는다 — 문맥에도 남지 않는다 (#1125)
+    assert "secret_marker_xyz" not in chain_text(exc_info.value)
 
 
 def test_a_fifo_is_refused_instead_of_blocking(tmp_path):

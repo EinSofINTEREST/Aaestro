@@ -19,6 +19,7 @@ from aaestro.artifacts.tool import (
     run_artifact_read,
 )
 from aaestro.core.errors import AaestroError, ErrorCode
+from tests.fixtures.error_chain import chain_text
 
 REF = f"artifact://{DELIVERED_SCOPE}/run-1/doc"
 
@@ -231,3 +232,17 @@ async def test_a_ref_at_the_limit_with_an_escaped_original_stays_under_the_cap()
     assert store.gets == [ref]
     assert result["content"]
     assert serialized(result) <= ARTIFACT_READ_RESULT_MAX_CHARS
+
+
+async def test_an_unreadable_original_keeps_no_path_in_the_chain(tmp_path):
+    """저장소의 OSError (경로) 가 모델로 가는 거절의 문맥에 남지 않는다 (#1125)."""
+    artifacts = scoped(tmp_path, b"text")
+    original = tmp_path / "delivered" / DELIVERED_SCOPE / "run-1" / "doc"
+    original.chmod(0)
+    try:
+        with pytest.raises(AaestroError) as exc_info:
+            await run_artifact_read(artifacts, {"ref": REF})
+    finally:
+        original.chmod(0o600)
+
+    assert str(tmp_path) not in chain_text(exc_info.value)
