@@ -348,7 +348,7 @@ DECISION_RETRY = RetryPolicy(
 | 모델 API 호출 | agentd (provider SDK 재시도는 비활성화) — 재시도 소진 뒤 선언된 fallback 모델로의 전환도 agentd (02 Model Resilience Declaration) |
 | 결정 모델 호출 | agentd — `DECISION_RETRY` (network·timeout·rate limit·provider 실패 `DEC_001` 모두 1회 재시도, 총 대기 < `decision.timeout_s`). 소진하면 `unavailable` 로 원래 경로 — RATE_LIMIT_RETRY 의 수십 초 백오프는 판정에 맞지 않는다 |
 | MCP tool 호출 | agentd — 단 `MCP_004` (transport) 는 재연결 후 1회만 |
-| A2A 호출 | caller 에이전트 |
+| A2A 호출 | caller 에이전트 — `A2A_CALL_RETRY`, 전송 전 실패만 (`A2A_001` · `A2A_002` · `ACC_002`), 위임 마감 안, 레플리카를 다 돈 뒤 |
 | Node 실행 전체 | orchestrator — node 별 `retry` 설정 시에만, 에이전트 내부 재시도와 중복 주의 |
 | 컨테이너 재시작 | runtime (lifecycle 정책) |
 
