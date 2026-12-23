@@ -217,7 +217,18 @@ def reachable_peers(
     return {name: urls for name, urls in addresses.items() if name in outbound}
 
 
-def build_peer_client(manifest: AgentManifest) -> Any:
+def peer_display_names() -> dict[str, str]:
+    """runtime 이 넣은 peer 표시 이름 — 깨졌으면 ``CFG_001`` (#1134).
+
+    agentd 기동 (``build_executor``) 이 실행기 종류와 무관하게 한 번 부른다 — 커스텀 entrypoint ·
+    echo 도 runtime 이 같은 env 를 받으므로 배선 결함을 같은 자리에서 거절한다.
+    """
+    return parse_peer_names(os.environ.get(PEER_NAMES_ENV), parse_peers(os.environ.get(PEERS_ENV)))
+
+
+def build_peer_client(
+    manifest: AgentManifest, display_names: Mapping[str, str] | None = None
+) -> Any:
     """Assemble the client this agent calls its peers with.
 
     이 에이전트가 peer 를 부를 때 쓰는 클라이언트를 조립합니다.
@@ -228,6 +239,7 @@ def build_peer_client(manifest: AgentManifest) -> Any:
 
     Args:
         manifest: The agent manifest — 이름이 caller 신원이 된다.
+        display_names: ``peer_display_names`` 의 결과 — 기동이 이미 거른 값. 없으면 env 에서 거른다.
 
     Returns:
         The client, or None when nothing is wired (주소나 서명 키 부재).
@@ -236,8 +248,9 @@ def build_peer_client(manifest: AgentManifest) -> Any:
     registry = registry_identity()
     edges = parse_edges(os.environ.get(EDGES_ENV, ""))
     addresses = parse_peers(os.environ.get(PEERS_ENV))
-    # 부를 peer 가 없어도 먼저 거른다 — 깨진 값은 배선 결함이다 (기동 CFG_001)
-    display_names = parse_peer_names(os.environ.get(PEER_NAMES_ENV), addresses)
+    if display_names is None:
+        # 부를 peer 가 없어도 먼저 거른다 — 깨진 값은 배선 결함이다 (기동 CFG_001)
+        display_names = parse_peer_names(os.environ.get(PEER_NAMES_ENV), addresses)
     reachable = reachable_peers(manifest.name, edges, addresses)
     if not reachable or not (secret or registry):
         # 부를 수 있는 peer 가 없으면 창구를 열지 않는다: A2A 를 켜도 **나가는**
@@ -502,4 +515,5 @@ __all__ = [
     "build_a2a_app",
     "declared_edges",
     "parse_edges",
+    "peer_display_names",
 ]

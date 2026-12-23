@@ -41,7 +41,7 @@
 1. **AgentCard**
    - manifest 로부터 자동 생성이 기본 (`name`, `description`, `capabilities`, skills 요약)
    - Card 의 skill 목록은 실제 로드된 skillset 과 일치해야 함 — 수동 작성 금지
-   - `GET /v1/card` (Control API) 와 A2A well-known 경로 양쪽에서 동일 내용 제공
+   - `GET /v1/card` (Control API) 와 A2A well-known 경로 양쪽에서 같은 정보 제공 (표시 이름 포함 — 아래 줄의 `name` 자리 차이만 예외)
    - 표시 이름 (`metadata.display_name`, #1134): Control 카드는 `name` = 키 그대로에 선택 필드 `display_name` (없으면 필드 자체가 없다),
      well-known 카드 (a2a-sdk protobuf — 사람이 읽는 이름 자리가 `name` 하나뿐) 는 `name` = 표시 이름 (없으면 키). 두 카드가 같은 표시 이름을 싣는다
 

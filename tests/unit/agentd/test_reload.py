@@ -615,3 +615,26 @@ async def test_malformed_peer_names_refuse_the_executor_before_serving(root, mon
         await agentd.build_executor(planner())
 
     assert excinfo.value.code == ErrorCode.CFG_001
+
+
+async def test_the_model_sees_peer_display_names_in_the_ask_peer_tool(
+    root, fake_models, monkeypatch
+):
+    """#1134 — runtime 이 넣은 peer 표시 이름이 조립 경로를 지나 모델의 도구 목록에 닿는다."""
+    from aaestro.agentd.a2a_server import EDGES_ENV, PEER_NAMES_ENV, PEERS_ENV, SECRET_ENV
+    from aaestro.protocols.a2a.tool import ASK_PEER_TOOL
+
+    monkeypatch.setenv(EDGES_ENV, "planner>researcher,planner>writer")
+    monkeypatch.setenv(PEERS_ENV, "researcher=agent-researcher:19101,writer=agent-writer:19102")
+    monkeypatch.setenv(SECRET_ENV, "unit-secret")
+    monkeypatch.setenv(PEER_NAMES_ENV, '{"researcher": "Research Lead"}')
+    doc = yaml.safe_load((REPO_ROOT / "agents" / "planner" / "manifest.yaml").read_text("utf-8"))
+    doc["spec"].pop("memory", None)
+    doc["spec"]["a2a"] = {"enabled": True}
+    executor = await agentd.build_executor(AgentManifest.model_validate(doc))
+
+    await executor.execute(make_task(**DIRECT))
+
+    [model] = fake_models
+    [ask_peer] = [t for t in model.requests[0][2] if t.name == ASK_PEER_TOOL]
+    assert ask_peer.description.endswith("Reachable peers: Research Lead (researcher), writer.")

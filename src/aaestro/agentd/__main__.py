@@ -26,7 +26,7 @@ import uvicorn
 from pydantic import ValidationError
 from uvicorn.server import HANDLED_SIGNALS
 
-from aaestro.agentd.a2a_server import admit_a2a_mode, build_peer_client
+from aaestro.agentd.a2a_server import admit_a2a_mode, build_peer_client, peer_display_names
 from aaestro.agentd.health import agent_health
 from aaestro.agentd.mcp import build_mcp_client
 from aaestro.agentd.server import AgentRuntime, create_app
@@ -55,7 +55,7 @@ from aaestro.protocols.a2a.card import build_card
 from aaestro.protocols.a2a.tool import ASK_PEER_TOOL, peer_spec
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Generator, Sequence
+    from collections.abc import Awaitable, Callable, Generator, Mapping, Sequence
 
     from fastapi import FastAPI
 
@@ -295,8 +295,11 @@ async def build_executor(
         The executor serving invoke/stream.
 
     Raises:
-        AaestroError: CONFIG/``CFG_001`` if the declared executor is unknown.
+        AaestroError: CONFIG/``CFG_001`` if the declared executor is unknown, or the peer
+            display names from the runtime are malformed.
     """
+    # runtime 은 실행기 종류와 무관하게 이 env 를 넣는다 — 깨진 값은 어느 실행기든 거절 (#1134)
+    display_names = peer_display_names()
     # manifest 가 커스텀 실행기를 선언했으면 그것이 이 이미지의 실행기다.
     # truthiness 로 보면 `entrypoint: ""` 가 **미선언과 같아져** 조용히 표준
     # 실행기로 떨어진다 — 선언한 이상 해석 실패로 거부해야 한다
@@ -335,7 +338,9 @@ async def build_executor(
     # 선언한 MCP 서버의 세션 — 없으면 선언된 MCP 도구가 광고도 실행도 되지 않는다 (#282)
     mcp = build_mcp_client(manifest, metrics=metrics)
     try:
-        return await _standard_executor(manifest, registry, mcp, metrics=metrics)
+        return await _standard_executor(
+            manifest, registry, mcp, metrics=metrics, display_names=display_names
+        )
     except BaseException:
         # 조립이 어디서 실패하든 먼저 뜬 세션·자식 프로세스를 남기지 않는다 — 넘겨준 뒤에는
         # 실행기(binding.tools.mcp)를 받은 쪽이 정리한다
@@ -358,7 +363,12 @@ def _warn_skillpacks_unused(manifest: AgentManifest) -> None:
 
 
 async def _standard_executor(
-    manifest: AgentManifest, registry: Any, mcp: Any, *, metrics: Metrics | None
+    manifest: AgentManifest,
+    registry: Any,
+    mcp: Any,
+    *,
+    metrics: Metrics | None,
+    display_names: Mapping[str, str],
 ) -> Any:
     from aaestro.agentd.bootstrap import decision_client, model_factory
     from aaestro.agentd.executor import Executor, ExecutorServices
@@ -372,7 +382,7 @@ async def _standard_executor(
         memory=_memory_access(manifest.name),
         # 03 은 "실행 중 peer 에게 위임한다" 를 규정하는데, 이 조립이 없어
         # 에이전트는 **받을 수는 있고 걸 수는 없었다** (#193)
-        peers=build_peer_client(manifest),
+        peers=build_peer_client(manifest, display_names),
         mcp=mcp,
     )
     # 05 Retry Layering — 모델 호출의 재시도 주체는 agentd 다. 체인이 기본 정책
