@@ -5,17 +5,17 @@
 
 | 호출자 | 자격 | 라우트 |
 |---|---|---|
-| 운영자 | control plane 토큰 | 조회 · 회수 · 물어보기 · 기록 종료 |
+| 운영자 | control plane 토큰 | 조회 · 회수 · 물어보기 · 기록 종료 · 보류 목록 · 보류 결정 |
 | 권한 에이전트 | 자기 에이전트 신원 | 부여 |
 | 에이전트 (A2A) | 자기 에이전트 신원 | 호출 표 발급 · 받은 표 확인 · 변경 알림 |
-| 강제 지점 | enforcer 토큰 | 판정 · 신원 · 변경 알림 |
+| 강제 지점 | enforcer 토큰 | 판정 · 신원 · 변경 알림 · 보류 만들기 · 보류 대기 |
 """
 
 from __future__ import annotations
 
 import hmac
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Annotated, Any, ClassVar
+from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 import structlog
 from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, status
@@ -25,6 +25,7 @@ from aaestro.access.model import (
     MAX_CREDENTIAL_CHARS,
     MAX_TARGET_CHARS,
     Mode,
+    PendingAsk,
     ResourceKind,
     Rule,
     mode_problem,
@@ -161,11 +162,91 @@ class DeliverRequest(BaseModel):
         return _run_identifier(value)
 
 
+def _pending_identifier(value: str) -> None:
+    """경로 id — 형식이 틀리면 ``VAL_002`` (값은 싣지 않는다)."""
+    problem = identifier_problem(value)
+    if problem is not None:
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="invalid pending id",
+            details={"field": "pending_id", "reason": str(problem)},
+        )
+
+
 def _run_identifier(value: str) -> str:
     problem = identifier_problem(value)
     if problem is not None:
         raise ValueError(str(problem))
     return value
+
+
+MAX_DECISION_REASON_CHARS = 1000
+PENDING_ROUTE = "/v1/access/pending"
+
+
+class PendingRequest(BaseModel):
+    """강제 지점이 붙잡은 호출 (#1072).
+
+    ``claimed_run_id`` 는 agentd 의 주장이지 인증된 값이 아니다.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    agent: str
+    kind: ResourceKind
+    target: _Target = _TARGET
+    summary: str
+    claimed_run_id: str | None = None
+
+    @field_validator("agent", "claimed_run_id")
+    @classmethod
+    def _identifier(cls, value: str | None) -> str | None:
+        return None if value is None else _run_identifier(value)
+
+
+class PendingWaitRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    pending_id: str
+    wait_s: float = Field(gt=0, le=MAX_WAIT_S, allow_inf_nan=False)
+
+    @field_validator("pending_id")
+    @classmethod
+    def _identifier(cls, value: str) -> str:
+        return _run_identifier(value)
+
+
+class PendingDecisionRequest(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    verdict: Literal["approve", "deny"]
+    reason: str | None = Field(default=None, max_length=MAX_DECISION_REASON_CHARS)
+
+    @field_validator("reason")
+    @classmethod
+    def _printable(cls, value: str | None) -> str | None:
+        # 운영자 화면 · 감사 기록의 줄을 위조하지 못하게 (control.py DecisionRequest 와 같은 규칙)
+        if value is not None and any(ord(char) < 32 or ord(char) == 127 for char in value):
+            raise ValueError("reason must not contain control characters")
+        return value
+
+
+def pending_view(ask: PendingAsk) -> dict[str, Any]:
+    return {
+        "pending_id": ask.pending_id,
+        "agent": ask.agent,
+        "kind": ask.kind.value,
+        "target": ask.target,
+        "summary": ask.summary,
+        "claimed_run_id": ask.claimed_run_id,
+        "created_at": ask.created_at,
+        "deadline": ask.deadline,
+        "status": ask.status.value,
+        "decided_by": ask.decided_by,
+        "decided_at": ask.decided_at,
+        "reason": ask.reason,
+    }
 
 
 class DecisionRequest(_Request):
@@ -445,6 +526,26 @@ def mount_access(
             )
         return answer
 
+    @enforcer.post(PENDING_ROUTE, status_code=status.HTTP_201_CREATED)
+    async def hold(body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """물어보기 판정으로 붙잡은 호출을 기록한다 (#1072) — 마감은 레지스트리 설정이 정한다."""
+        asked = parsed(body, PendingRequest)
+        ask = registry.hold(
+            asked.agent,
+            asked.kind,
+            asked.target,
+            asked.summary,
+            claimed_run_id=asked.claimed_run_id,
+        )
+        return pending_view(ask)
+
+    @enforcer.post(f"{PENDING_ROUTE}/wait")
+    async def wait_pending(body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """결정 · 마감 · ``wait_s`` 중 먼저 오는 것까지 기다린다 — id 는 본문에 (경로가 고정이어야
+        라우팅 전 검사가 강제 지점 토큰을 이 경로에 허락한다)."""
+        asked = parsed(body, PendingWaitRequest)
+        return pending_view(await registry.wait_pending(asked.pending_id, asked.wait_s))
+
     feed = APIRouter(route_class=admit_first(_enforcer_or_agent(registry, enforcer_token)))
 
     @feed.get("/v1/access/changes")
@@ -567,6 +668,21 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
             expires_in_s=asked.expires_in_s,
         )
         return rule_view(rule)
+
+    @api.get(PENDING_ROUTE)
+    async def pendings() -> dict[str, Any]:
+        """결정을 기다리는 호출만 — 마감이 지난 것은 먼저 만료된다 (#1072)."""
+        return {"pending": [pending_view(ask) for ask in registry.pendings()]}
+
+    @api.post(f"{PENDING_ROUTE}/{{pending_id}}/decisions")
+    async def decide_pending(pending_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """승인 · 거부 — 결정할 수 없는 상태 (이미 결정 · 만료 · 동시 결정 패배) 는 ``ACC_004``."""
+        _pending_identifier(pending_id)
+        asked = parsed(body, PendingDecisionRequest)
+        settled = registry.decide_pending(
+            pending_id, approve=asked.verdict == "approve", reason=asked.reason
+        )
+        return pending_view(settled)
 
     @api.delete("/v1/access/rules/{rule_id}")
     async def lift(rule_id: str) -> dict[str, Any]:

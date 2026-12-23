@@ -49,6 +49,8 @@ CODE_STATUS: Mapping[str, int] = {
     ErrorCode.RT_010: HTTPStatus.CONFLICT,
     ErrorCode.RT_011: HTTPStatus.CONFLICT,
     ErrorCode.RT_012: HTTPStatus.CONFLICT,
+    # 보류는 이미 결정됐거나 만료됐다 — 운영자가 목록을 다시 보면 해소된다 (#1072)
+    ErrorCode.ACC_004: HTTPStatus.CONFLICT,
 }
 """코드 하나가 카테고리보다 정확한 경우 — 카테고리보다 먼저 본다."""
 

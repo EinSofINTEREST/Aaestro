@@ -2134,6 +2134,53 @@ next request, with no redeploy. Same body, credential and record as a revocation
 `effect: "ask"`, `decided_by: "operator"`. Only `mcp_tool` and `egress` can be asked; any other
 kind is `400` (`VAL_002`). Lift it with `DELETE /v1/access/rules/{rule_id}`.
 
+### `POST /v1/access/pending` — enforcement point
+
+```json
+{"agent": "researcher", "kind": "mcp_tool", "target": "mail/send",
+ "summary": "to: ops@example.com, subject: weekly report", "claimed_run_id": "run-42"}
+```
+
+Records a call the enforcement point holds because its decision is `ask` (#1072). `201` with the
+held call: `pending_id` (issued by the registry), `agent`, `kind`, `target`, `summary`,
+`claimed_run_id`, `created_at`, `deadline`, `status: "pending"` and empty `decided_by` ·
+`decided_at` · `reason`. The deadline is `created_at` plus the registry setting
+`access.ask_timeout_s` (default 300) — the caller does not choose it. Only `mcp_tool` and `egress`
+can be held (`400` `VAL_002`). `summary` is untrusted text: the registry masks secret-looking
+values, cuts it to 1000 characters and never logs it. `claimed_run_id` is what agentd **claims** —
+it is not authenticated and not checked against the run store; it is a hint for the operator.
+Identifiers follow the usual rule and a bad one is `400` (`VAL_002`) without the value.
+
+### `POST /v1/access/pending/wait` — enforcement point
+
+```json
+{"pending_id": "8c1e…", "wait_s": 25}
+```
+
+Long poll: answers with the held call once it is decided, when its deadline passes (it is then
+`expired`, `decided_by: "system:timeout"`), or after `wait_s` (positive, at most 30) with the call
+still `pending`. The id is in the body so the path stays fixed. An unknown id is `404` (`NF_001`).
+
+### `GET /v1/access/pending` — operator
+
+The calls still waiting for a decision (`status: "pending"`), oldest first, as
+`{"pending": [...]}`. Calls past their deadline are marked `expired` before the list is read and
+drop out of it, as do decided calls — there is no background sweeper; listing, deciding and
+waiting expire lazily.
+
+### `POST /v1/access/pending/{pending_id}/decisions` — operator
+
+```json
+{"verdict": "approve", "reason": "expected weekly mail"}
+```
+
+Approves or denies a held call (`verdict`: `approve` | `deny`; `reason` optional, at most 1000
+characters, no control characters, never logged). `200` with the settled call (`decided_by:
+"operator"`). The update is conditional: of two decisions only one wins, and the other — like a
+decision on a call already decided or expired — is `409` (`ACC_004`). An unknown id is `404`
+(`NF_001`). Each outcome counts once in `aaestro_access_asks_total{resource, outcome}` and logs
+`access ask decided`.
+
 ### `DELETE /v1/access/rules/{rule_id}` — operator
 
 Lifts a revocation or an ask, or ends a grant early. The record stays, with `lifted_at` set. `404`

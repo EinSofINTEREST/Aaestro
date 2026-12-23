@@ -505,6 +505,23 @@ async def test_the_registry_reaches_deployments_and_the_served_app(tmp_path, mon
     assert response.status_code == 200
 
 
+def test_the_ask_timeout_setting_reaches_the_registry(tmp_path, monkeypatch):
+    """설정만 있고 레지스트리에 닿지 않으면 보류 마감은 늘 기본값이다 (#1072)."""
+    monkeypatch.setenv("AAESTRO_ACCESS__ASK_TIMEOUT_S", "42")
+
+    _, deployments, _ = _serve_with(
+        tmp_path,
+        monkeypatch,
+        {
+            "access_store": str(tmp_path / "access.db"),
+            "access_enforcer_token": "enforcer",
+            "access_agent_url": "http://control-plane:8700",
+        },
+    )
+
+    assert deployments.access.ask_timeout_s == 42.0
+
+
 @pytest.mark.parametrize(("value", "allowed"), [(None, False), ("1", True), ("false", False)])
 def test_the_token_mode_opt_in_reaches_deployments(tmp_path, monkeypatch, value, allowed):
     """레지스트리 없는 A2A 는 env opt-in 이 배포까지 가야 허용된다 (#415)."""

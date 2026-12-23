@@ -160,6 +160,8 @@ class ErrorCode(StrEnum):
     ACC_001 = "ACC_001"  # 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구 (forbidden)
     ACC_002 = "ACC_002"  # 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (network, retryable)
     ACC_003 = "ACC_003"  # 부여 거절 — 상한 초과·자기 부여·작업 에이전트의 부여 호출 (forbidden)
+    # 보류 (#1072) 가 결정할 수 없는 상태 — 이미 결정 · 만료 · 동시 결정에서 짐 (409)
+    ACC_004 = "ACC_004"
 
     # Channel gateway (#366) — CHAN_001 은 던지지 않고 로그의 error_code 로만 쓴다
     CHAN_001 = "CHAN_001"  # 채널 허용 목록 밖 사용자 — 응답 없이 기록만 (forbidden)

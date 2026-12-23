@@ -129,6 +129,50 @@ class Rule:
         return self.mode is Mode.RW or mode is not Mode.RW
 
 
+class AskStatus(StrEnum):
+    """Where a held call stands (#1072) — ``pending`` 만 결정할 수 있다."""
+
+    PENDING = "pending"
+    APPROVED = "approved"
+    DENIED = "denied"
+    EXPIRED = "expired"
+
+
+SYSTEM_TIMEOUT = "system:timeout"
+"""마감이 지나 만료된 보류의 ``decided_by``."""
+
+
+@dataclass(frozen=True)
+class PendingAsk:
+    """One call an enforcement point holds until an operator decides it (#1072).
+
+    Attributes:
+        pending_id: 레지스트리가 발급한 id.
+        agent / kind / target: 붙잡힌 호출 — ``kind`` 는 ``ASKABLE_KINDS`` 만.
+        summary: 호출 인자의 요약 — 신뢰하지 않는 글이라 잘리고 비밀값이 가려진 채 저장된다.
+            로그 · 메트릭 · 에러에는 싣지 않는다.
+        claimed_run_id: agentd 가 **주장한** run id — 인증된 값이 아니다. run 기록과 대조하지 않고
+            운영자가 보는 단서로만 남긴다.
+        created_at / deadline: epoch 초. 마감은 레지스트리가 설정 (``access.ask_timeout_s``) 으로
+            정한다 — 호출자가 고르지 않는다.
+        status / decided_by / decided_at / reason: 결말. ``decided_by`` 는 ``operator`` 또는
+            ``system:timeout``, ``reason`` 은 운영자 선택이고 로그에 싣지 않는다.
+    """
+
+    pending_id: str
+    agent: str
+    kind: ResourceKind
+    target: str
+    summary: str
+    claimed_run_id: str | None
+    created_at: float
+    deadline: float
+    status: AskStatus = AskStatus.PENDING
+    decided_by: str | None = None
+    decided_at: float | None = None
+    reason: str | None = None
+
+
 @dataclass(frozen=True)
 class Decision:
     """The answer an enforcement point acts on."""
@@ -154,6 +198,8 @@ class Decision:
 __all__ = [
     "ACCESS_CREDENTIAL_ENV",
     "ASKABLE_KINDS",
+    "SYSTEM_TIMEOUT",
+    "AskStatus",
     "DECLARATION",
     "mode_problem",
     "OPERATOR",
@@ -161,6 +207,7 @@ __all__ = [
     "Effect",
     "Mode",
     "Outcome",
+    "PendingAsk",
     "ResourceKind",
     "Rule",
 ]
