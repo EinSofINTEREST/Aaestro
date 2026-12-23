@@ -19,6 +19,8 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.skill import SkillSpec
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from aaestro.core.skill import SkillContext
     from aaestro.protocols.a2a.client import A2AClient
 
@@ -52,15 +54,17 @@ ASK_PEER_SPEC: Final = SkillSpec(
 )
 
 
-def peer_spec(peers: tuple[str, ...]) -> SkillSpec:
+def peer_spec(peers: tuple[str, ...], display_names: Mapping[str, str] | None = None) -> SkillSpec:
     """Describe the tool with this agent's reachable peers named.
 
     부를 수 있는 peer 를 이름으로 열거해 설명합니다 — 모델이 없는 peer 를
-    지어내면 `A2A_004` 로 거부되고 한 턴이 낭비됩니다.
+    지어내면 `A2A_004` 로 거부되고 한 턴이 낭비됩니다. 표시 이름이 있는 peer 는
+    ``표시 이름 (키)`` 로 싣는다 (#1134) — 부를 때 쓰는 것은 키다. 값은 무력화된 것이어야 한다.
     """
     if not peers:
         return ASK_PEER_SPEC
-    listed = ", ".join(peers)
+    names = display_names or {}
+    listed = ", ".join(f"{names[p]} ({p})" if p in names else p for p in peers)
     return ASK_PEER_SPEC.model_copy(
         update={"description": f"{ASK_PEER_SPEC.description} Reachable peers: {listed}."}
     )

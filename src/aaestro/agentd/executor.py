@@ -480,8 +480,11 @@ class Executor:
         config: ExecutorConfig | None = None,
         services: ExecutorServices | None = None,
         system: str = "",
+        display_name: str | None = None,
     ) -> None:
         self._agent = agent
+        # 맥락 블록에만 싣는 이름 — 표시 이름이 없으면 키 그대로라 블록이 바이트 동일하다 (#1134)
+        self._label = f"{defang(display_name)} ({agent})" if display_name else agent
         self._config = config or ExecutorConfig()
         # 단일 Model 은 라벨 없는 링크 하나짜리 체인 — 텔레메트리는 생성자 기본 라벨을 쓴다
         self._chain = (
@@ -987,7 +990,7 @@ class Executor:
         추가 탐색은 모델이 ``memory_search`` 를 명시 호출합니다.
         """
         today = self._services.clock().astimezone(UTC).date().isoformat()
-        head = TASK_CONTEXT.format(agent=self._agent, date=today, turns=self._max_turns(task))
+        head = TASK_CONTEXT.format(agent=self._label, date=today, turns=self._max_turns(task))
         prompt = await binding.render(task)
         # 치환 안내는 렌더 뒤 · 회상 앞의 별도 part — 치환이 없으면 parts 가 바이트 단위로
         # 같다 (#372)

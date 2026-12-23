@@ -191,7 +191,8 @@ Keep large artifacts out of the response: store them through an available artifa
 태스크마다 바뀌는 값은 시스템 자리에 두지 않습니다 (프롬프트 캐시 prefix 가 깨집니다). 첫 user 턴의
 첫 part 가 한 줄짜리 실행 맥락 블록입니다:
 `[aaestro] Task context: agent <name>; date <YYYY-MM-DD> (UTC); turn limit <N>.` 그래프 · 노드 · run
-모드 · run id 는 싣지 않습니다 — 에이전트는 자신의 배선을 가정하지 않습니다. 렌더된 템플릿 (경계
+모드 · run id 는 싣지 않습니다 — 에이전트는 자신의 배선을 가정하지 않습니다. 에이전트에 `metadata.display_name` 이 있으면 블록은
+`agent <표시 이름> (<name>)` 으로 읽히며, 시스템 자리는 바뀌지 않습니다. 렌더된 템플릿 (경계
 안내 포함) 과 회상 기억이 그 뒤에 옵니다.
 
 ### 신뢰하지 않는 입력의 경계
@@ -868,6 +869,16 @@ spec:
 - 위반은 다른 선언 오류와 같이 보고한다 (`VAL_002`, 같은 경로). 받은 값은 싣지 않는다.
 - `GET /v1/agents` · `GET /v1/graphs` 목록은 `display_name` 으로 싣고 (없으면 `null`), 표시 이름이 하나라도
   있으면 `aaestro status` 가 `agent_display_names` / `graph_display_names` 를 더한다.
+- 에이전트 자신의 표시 이름은 실행 맥락 블록에 실린다. 표시 이름이 있는 peer 는 `ask_peer` 설명에
+  `<표시 이름> (<name>)` 으로 나오고, 호출 인자는 늘 `name` 이다 (표시 이름은 고유하지 않아 그 이름으로
+  부르면 모르는 peer 와 같이 `A2A_004` 로 실패한다).
+- 두 에이전트 카드가 모두 싣는다: `GET /v1/card` 는 `name` 을 그대로 두고 선택 필드 `display_name` 을 더하며
+  (없으면 필드 자체가 없다), A2A well-known 카드는 사람이 읽는 이름 자리가 하나뿐이라 `name` 이 표시 이름
+  (없으면 name) 이다.
+- runtime 이 호출자에게 peer 표시 이름을 `AAESTRO_A2A_PEER_NAMES` (JSON `{peer name: 표시 이름}`, 표시 이름이
+  있는 peer 만. 권한 에이전트는 다른 배포의 peer 라 이 배포에 매니페스트가 없어 name 만 보인다) 로 넘긴다. 기동 때 정해지는 컨테이너 env 라 **표시 이름을 바꾸면 재배포해야** 모델에 보인다.
+  업그레이드는 control plane 먼저, 그다음 agentd 이미지 (커스텀 이미지는 새 base 로 다시 굽는다) 다 — 옛
+  agentd 는 env 를 무시해 모델에 name 만 보인다.
 
 ## 에이전트 — 모델 회복력
 

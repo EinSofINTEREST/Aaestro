@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import secrets
 from typing import TYPE_CHECKING, Any
@@ -27,7 +28,7 @@ from aaestro.protocols.a2a.allowlist import (
 from aaestro.resilience import cancel_and_wait
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable
+    from collections.abc import Awaitable, Callable, Mapping
 
     from aaestro.core.agent import TaskRequest, TaskResult
     from aaestro.core.manifest import AgentManifest
@@ -64,6 +65,12 @@ PEERS_ENV = "AAESTRO_A2A_PEERS"
 
 03 Discovery: 에이전트는 peer 의 주소를 스스로 알아내지 않는다. 이 값이 없으면
 받을 수는 있어도 걸 수는 없다 — 그것이 #193 의 상태였다.
+"""
+
+PEER_NAMES_ENV = "AAESTRO_A2A_PEER_NAMES"
+"""peer 키 → 표시 이름 JSON (#1134). **runtime 이 주입한다** — 표시 이름이 있는 peer 만.
+
+``ask_peer`` 설명에만 쓴다. ``runtime.spec.A2A_PEER_NAMES_ENV`` 와 같다.
 """
 
 log = structlog.get_logger(__name__)
@@ -144,6 +151,51 @@ def parse_peers(declared: str | None) -> dict[str, tuple[str, ...]]:
     return peers
 
 
+def parse_peer_names(declared: str | None, peers: Mapping[str, object]) -> dict[str, str]:
+    """``PEER_NAMES_ENV`` 를 peer 키 → 무력화된 표시 이름으로 (#1134).
+
+    runtime 이 만든 값이지만 모델이 읽는 설명에 들어가므로 표시 이름 규칙으로 다시 거른다 — 꺾쇠 ·
+    대괄호 · 괄호 · 개행이 든 값은 기동을 막아 프롬프트에 닿지 않는다. 값은 싣지 않는다.
+
+    Raises:
+        AaestroError: CONFIG/``CFG_001`` if the value is not a JSON object of strings, a name
+            breaks the display name rule, or a key is not one of ``peers``.
+    """
+    from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+    from aaestro.core.markers import defang
+
+    if declared is None:
+        return {}
+    try:
+        names = json.loads(declared)
+    except ValueError:
+        names = None
+    valid = isinstance(names, dict) and all(
+        key in peers and isinstance(value, str) and _is_display_name(value)
+        for key, value in names.items()
+    )
+    if not valid:
+        raise AaestroError(
+            category=ErrorCategory.CONFIG,
+            code=ErrorCode.CFG_001,
+            message="a2a peer display names from the runtime are malformed",
+            details={"setting": PEER_NAMES_ENV},
+        ) from None
+    return {key: defang(value) for key, value in names.items()}
+
+
+def _is_display_name(value: str) -> bool:
+    from aaestro.core.manifest import DISPLAY_NAME_MAX_CHARS, check_display_name
+
+    if not 1 <= len(value) <= DISPLAY_NAME_MAX_CHARS:
+        return False
+    try:
+        check_display_name(value)
+    except ValueError:
+        return False
+    return True
+
+
 def _is_host_port(piece: str) -> bool:
     """runtime 이 넣는 모양 ``host:port`` 만 — 스킴 · 빠진 포트 · 숫자가 아닌 포트는 결함이다."""
     host, _, port = piece.partition(":")
@@ -165,7 +217,18 @@ def reachable_peers(
     return {name: urls for name, urls in addresses.items() if name in outbound}
 
 
-def build_peer_client(manifest: AgentManifest) -> Any:
+def peer_display_names() -> dict[str, str]:
+    """runtime 이 넣은 peer 표시 이름 — 깨졌으면 ``CFG_001`` (#1134).
+
+    agentd 기동 (``build_executor``) 이 실행기 종류와 무관하게 한 번 부른다 — 커스텀 entrypoint ·
+    echo 도 runtime 이 같은 env 를 받으므로 배선 결함을 같은 자리에서 거절한다.
+    """
+    return parse_peer_names(os.environ.get(PEER_NAMES_ENV), parse_peers(os.environ.get(PEERS_ENV)))
+
+
+def build_peer_client(
+    manifest: AgentManifest, display_names: Mapping[str, str] | None = None
+) -> Any:
     """Assemble the client this agent calls its peers with.
 
     이 에이전트가 peer 를 부를 때 쓰는 클라이언트를 조립합니다.
@@ -176,6 +239,7 @@ def build_peer_client(manifest: AgentManifest) -> Any:
 
     Args:
         manifest: The agent manifest — 이름이 caller 신원이 된다.
+        display_names: ``peer_display_names`` 의 결과 — 기동이 이미 거른 값. 없으면 env 에서 거른다.
 
     Returns:
         The client, or None when nothing is wired (주소나 서명 키 부재).
@@ -183,7 +247,11 @@ def build_peer_client(manifest: AgentManifest) -> Any:
     secret = os.environ.get(SECRET_ENV, "")
     registry = registry_identity()
     edges = parse_edges(os.environ.get(EDGES_ENV, ""))
-    reachable = reachable_peers(manifest.name, edges, parse_peers(os.environ.get(PEERS_ENV)))
+    addresses = parse_peers(os.environ.get(PEERS_ENV))
+    if display_names is None:
+        # 부를 peer 가 없어도 먼저 거른다 — 깨진 값은 배선 결함이다 (기동 CFG_001)
+        display_names = parse_peer_names(os.environ.get(PEER_NAMES_ENV), addresses)
+    reachable = reachable_peers(manifest.name, edges, addresses)
     if not reachable or not (secret or registry):
         # 부를 수 있는 peer 가 없으면 창구를 열지 않는다: A2A 를 켜도 **나가는**
         # 방향이 없는 에이전트가 있고(받기만 하는 노드), 그런 에이전트에게
@@ -205,6 +273,7 @@ def build_peer_client(manifest: AgentManifest) -> Any:
         ),
         transport=SdkPeerTransport(agent=manifest.name, addresses=reachable),
         reachable=tuple(sorted(reachable)),
+        display_names={p: n for p, n in display_names.items() if p in reachable},
         # 전송 전 실패 (A2A_001 · A2A_002 · ACC_002) 는 caller 가 재시도한다 (05, #1124)
         retry=A2A_CALL_RETRY,
         # peer 를 기다리는 동안 칸을 놓는다 — 돌아오는 위임이 그 칸을 쓸 수 있게 (#416)
@@ -399,7 +468,8 @@ def _protobuf_card(manifest: AgentManifest) -> Any:
 
     capabilities = manifest.spec.a2a.capabilities
     return pb.AgentCard(
-        name=manifest.name,
+        # protobuf 카드의 사람이 읽는 이름 자리는 name 하나뿐이다 — 식별은 interface URL (#1134)
+        name=manifest.metadata.display_name or manifest.name,
         description=manifest.metadata.description or manifest.name,
         version=manifest.metadata.version,
         capabilities=pb.AgentCapabilities(
@@ -437,6 +507,7 @@ __all__ = [
     "BUDGETED_ENV",
     "EDGES_ENV",
     "PEERS_ENV",
+    "PEER_NAMES_ENV",
     "MAX_DEPTH_ENV",
     "PORT_ENV",
     "SECRET_ENV",
@@ -444,4 +515,5 @@ __all__ = [
     "build_a2a_app",
     "declared_edges",
     "parse_edges",
+    "peer_display_names",
 ]

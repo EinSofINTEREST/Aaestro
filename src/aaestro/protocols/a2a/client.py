@@ -163,6 +163,8 @@ class A2AClient:
     reachable: tuple[str, ...] | None = None
     """실제로 보낼 수 있는 peer (연결이 선언되고 주소가 주입된 것) — 조립하는 쪽이 계산해 넘긴다.
     None 이면 연결 선언 전체다 (주소 표가 없는 대역용)."""
+    display_names: Mapping[str, str] = field(default_factory=dict)
+    """peer 키 → 무력화된 표시 이름 (#1134) — ``ask_peer`` 설명에만 쓴다. 호출은 키로만."""
     while_waiting: Callable[[], AbstractAsyncContextManager[None]] | None = None
     """peer 의 답을 기다리는 동안 감쌀 문맥 — agentd 는 여기서 실행 칸을 빌려준다 (#416).
     칸을 쥔 채 기다리면 양방향 위임 (A → B → A) 이 서로의 칸을 기다리다 교착한다."""

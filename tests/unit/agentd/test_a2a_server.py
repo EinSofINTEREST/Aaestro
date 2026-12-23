@@ -1380,3 +1380,58 @@ async def test_lifespan_keeps_an_outer_cancel_when_a_cut_step_fails(cut):
     with pytest.raises(asyncio.CancelledError):
         await serving
     assert closed == ["verifier", "delivery"]
+
+
+# --- 표시 이름 (#1134) ------------------------------------------------------------
+
+
+def _named(name: str, display_name: str | None) -> AgentManifest:
+    declared = manifest(name)
+    metadata = declared.metadata.model_copy(update={"display_name": display_name})
+    return declared.model_copy(update={"metadata": metadata})
+
+
+async def _served_cards(declared: AgentManifest) -> tuple[str, dict[str, Any]]:
+    """Control ``/v1/card`` 의 본문 바이트와 A2A 포트 well-known 카드."""
+    import httpx
+    from fastapi.testclient import TestClient
+
+    from aaestro.agentd.__main__ import build_app
+    from aaestro.agentd.echo import EchoExecutor
+
+    control = TestClient(build_app(declared, EchoExecutor(), token="t")).get(
+        "/v1/card", headers={"authorization": "Bearer t"}
+    )
+    app = build_a2a_app(declared, invoke)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://agent.test"
+    ) as http:
+        peer = (await http.get("/.well-known/agent-card.json")).json()
+    return control.text, peer
+
+
+async def test_both_cards_carry_the_display_name(injected):
+    control, peer = await _served_cards(_named("researcher", "Research Lead"))
+
+    body = json.loads(control)
+    assert (body["name"], body["display_name"]) == ("researcher", "Research Lead")
+    assert peer["name"] == "Research Lead"
+
+
+async def test_cards_without_a_display_name_are_unchanged(injected):
+    """표시 이름이 없으면 Control 카드에 키가 아예 없고 A2A 카드 name 은 키다."""
+    from aaestro.protocols.a2a.card import build_card
+
+    declared = _named("researcher", None)
+    control, peer = await _served_cards(declared)
+
+    assert "display_name" not in control
+    assert json.loads(control) == {
+        "name": "researcher",
+        "version": declared.metadata.version,
+        "description": declared.metadata.description or "",
+        "capabilities": {"streaming": True, "push_notifications": False},
+        "skills": [],
+    }
+    assert "display_name" not in build_card(declared).model_dump_json()
+    assert peer["name"] == "researcher"
