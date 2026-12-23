@@ -1509,6 +1509,22 @@ def test_a_pack_root_link_to_the_root_itself_is_rejected(tmp_path):
     _root_link_rejected(tmp_path, "directory link leads back to its own ancestor")
 
 
+def test_a_pack_root_link_to_a_special_file_is_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    os.mkfifo(root / "skills" / "pipe-name")
+    (root / "refs").symlink_to("skills/pipe-name")
+
+    _root_link_rejected(tmp_path, "link names a special file")
+
+
+def test_pack_root_links_pointing_at_each_other_are_rejected(tmp_path):
+    root = make_pack(tmp_path)
+    (root / "refs").symlink_to("selfie")
+    (root / "selfie").symlink_to("refs")
+
+    _root_link_rejected(tmp_path, "link chain is too long or loops")
+
+
 def test_a_pack_root_link_to_a_plain_directory_beside_skills_is_accepted(tmp_path):
     root = make_pack(tmp_path)
     (root / "docs-dir").mkdir()
