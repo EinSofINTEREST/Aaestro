@@ -83,7 +83,12 @@ from aaestro.orchestrator.login import (
     Logins,
     Role,
 )
-from aaestro.orchestrator.runstore import RESUMING_VERDICTS, WAITING_HUMAN, refuse_version_drift
+from aaestro.orchestrator.runstore import (
+    RESUMING_VERDICTS,
+    UNFINISHED_STATUSES,
+    WAITING_HUMAN,
+    refuse_version_drift,
+)
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
@@ -466,6 +471,9 @@ def create_app(
             # 완주한 mission 의 최종 state — 이 프로세스가 구동한 것만 안다
             view["state"] = result.state
             view["error"] = result.error.payload().model_dump() if result.error else None
+        elif runs is not None and record.status not in UNFINISHED_STATUSES:
+            # 다른 프로세스가 구동했거나 재시작 전의 끝난 run — 기록 · checkpoint 로 (#1079)
+            view.update(await runs.ended_result(record) or {})
         return view
 
     @api.post("/v1/runs/{run_id}/drain")

@@ -438,6 +438,21 @@ class RunSubmitter:
         pending = values.pop(APPROVAL_PENDING_KEY, None) or {}
         return {**values, **pending}
 
+    async def ended_state(self, topology: GraphTopology, run_id: str) -> dict[str, Any] | None:
+        """The final state of a completed mission from its checkpoint (#1079).
+
+        끝난 mission thread 의 마지막 checkpoint state 를 결과와 같은 규칙 (보류 채널 · 노드 신호를
+        뺀다) 으로 돌려줍니다. checkpoint 가 프로세스를 넘지 않거나 (memory) 없으면 None.
+        """
+        if not durable_checkpointer(self.checkpointer):
+            return None
+        graph = build_graph(topology, self.runtime, checkpointer=self.checkpointer)
+        with _reading_checkpoints(topology, run_id):
+            snapshot = await graph.aget_state(_thread_config(run_id))
+        if not snapshot.values:
+            return None
+        return {k: v for k, v in snapshot.values.items() if k not in _HIDDEN_RESULT_KEYS}
+
     async def checkpoints(
         self,
         topology: GraphTopology,
@@ -1202,6 +1217,7 @@ class RunSubmitter:
         )
         bound = log.bind(graph=topology.metadata.name, run_id=handle.run_id)
         outcome = RunStatus.FAILED
+        failure: AaestroError | None = None
 
         try:
             payload: Any = (
@@ -1253,6 +1269,7 @@ class RunSubmitter:
             bound.error(
                 "graph run failed", error_code=err.code, mode=str(topology.spec.mode), **edge
             )
+            failure = err
             return RunResult(
                 run_id=handle.run_id,
                 graph=topology.metadata.name,
@@ -1274,6 +1291,7 @@ class RunSubmitter:
                 mode=str(topology.spec.mode),
                 exc_info=err,
             )
+            failure = wrapped
             return RunResult(
                 run_id=handle.run_id,
                 graph=topology.metadata.name,
@@ -1296,7 +1314,40 @@ class RunSubmitter:
             # 슬롯 반납을 finally 로 보장한다 — 예외 경로에서 놓치면 슬롯이
             # 영원히 점유된 채 남는다. handle.status 는 RUNNING 그대로이므로
             # 실제 결과(outcome)로 반납해야 상태가 거짓말하지 않는다
-            self.manager.release(handle.run_id, outcome)
+            try:
+                if failure is not None:
+                    await self._record_failure(topology, handle.run_id, failure)
+            finally:
+                # 코드 쓰기를 기다리는 사이 취소돼도 슬롯은 돌려준다
+                self.manager.release(handle.run_id, outcome)
+
+    async def _record_failure(
+        self, topology: GraphTopology, run_id: str, err: AaestroError
+    ) -> None:
+        """failed 로 닫기 전에 실패 코드를 기록에 남긴다 — 재시작 뒤 조회가 읽는다 (#1079).
+
+        임대를 쥔 채 쓴다 (release 전) — 놓은 뒤에 쓰면 그 사이 재개가 가져간 기록에 낡은 코드가
+        얹힐 수 있다. 남기지 못해도 run 의 끝은 바뀌지 않는다 (조회의 error 가 null 일 뿐).
+        """
+        store = self.manager.store
+        if store is None:
+            return
+        try:
+            await asyncio.to_thread(
+                store.record_failure,
+                run_id,
+                self.manager.lease.owner,
+                code=str(err.code),
+                category=str(err.category),
+                retryable=err.retryable,
+            )
+        except AaestroError as store_err:
+            log.warning(
+                "run failure code not recorded",
+                graph=topology.metadata.name,
+                run_id=run_id,
+                error_code=store_err.code,
+            )
 
     def _park(self, topology: GraphTopology, handle: RunHandle, asked: Any) -> RunResult:
         """그래프가 승인 게이트에서 멈췄다 — run 을 결정 대기로 두고 슬롯을 돌려준다 (#362).
