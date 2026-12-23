@@ -298,7 +298,7 @@ subscription` 을 선언한다 (#1099): **운영자 자신의** Claude 구독으
 (`runtime.egress`: `api.anthropic.com`, `platform.claude.com`) 키는 쥐지 않는다.
 
 1. 자기 머신에서 `claude setup-token` 을 실행하고 출력된 토큰을 복사한다.
-2. 편집기로 `$SITE/agents/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN` 에 넣는다
+2. 편집기로 `$SITE/agents/agents/01mahhb0e23cht4wvny9h03mfe/CLAUDE_CODE_OAUTH_TOKEN` 에 넣는다
    (디렉토리 `0700`, 파일 `0600`, 소유자 uid 1000 — 2절과 같은 규칙). `global/` · `groups/` 아래에는
    두지 않는다 — 그 키를 allowlist 에 넣은 모든 에이전트가 받게 된다.
 3. 저장소 체크아웃에서 에이전트를 올려 굽고 그래프를 배포한다. CLI 는 control token 을
@@ -306,8 +306,8 @@ subscription` 을 선언한다 (#1099): **운영자 자신의** Claude 구독으
    (`AAESTRO_SITE_PORT` 가 8700 이 아니면 `--control-url` 도 준다):
 
    ```bash
-   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-push claude-code examples/materials/claude-code
-   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-build claude-code --wait
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-push 01mahhb0e23cht4wvny9h03mfe examples/materials/01mahhb0e23cht4wvny9h03mfe
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-build 01mahhb0e23cht4wvny9h03mfe --wait
    ```
 
 파일이 없으면 배포가 `CFG_002` 로 실패한다. 토큰은 컨테이너 env 에 있으므로 떠 있는 에이전트는 시작할 때의
@@ -376,3 +376,5 @@ docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
   Docker daemon 의 다른 control plane (예: E2E 실행) 이 같이 쓴다.
 - 볼륨은 [복구](recovery.md) 처럼 백업한다: `aaestro-site_checkpoint-data`, `aaestro-site_control-data`,
   `aaestro-site_memory-data`.
+- 에이전트 · 그래프 선언은 #1133 부터 ULID 키다. 옛 이름으로 배포된 사이트는
+  [선언 키](declaration-keys.md) 절차로 옮긴다.

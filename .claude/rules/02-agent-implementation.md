@@ -155,11 +155,11 @@ class TaskSignals(BaseModel):         # frozen, 모르는 키 거절 — core/ag
 apiVersion: aaestro/v1
 kind: Agent
 metadata:
-  name: researcher              # 선언 키 — 소문자 + 하이픈, 그래프에서 참조하는 id. 새 선언은 서버가 ULID 를 발급한다 (Registering Agents)
+  name: 01mahhb0eaer0t736vv14ktctf  # 선언 키 — 서버가 발급한 ULID, 그래프에서 참조하는 id (Registering Agents)
   version: 0.1.0                # semver — 계약 변경 시 반드시 bump
   group: research               # 소속 그룹 (선택, 최대 1개) — 미선언 시 global 만
   description: 웹 리서치 전담 에이전트
-  display_name: 웹 리서치  # 표시 이름 (선택) — 고유하지 않고, 식별은 name 이 한다 (Manifest Rules 2)
+  display_name: researcher  # 표시 이름 (선택) — 고유하지 않고, 식별은 name 이 한다 (Manifest Rules 2)
 
 spec:
   model:
@@ -915,7 +915,7 @@ Client → Control Plane → Runtime → 대상 에이전트 Control API (/invok
   파일은 없을 때만 만든다 — 이미 있으면 덮어쓰지 않고 `STOR_003` (retryable — 다시 부르면 새 키).
 - 갱신: `PUT /v1/{agents,graphs}/{키}` 와 `PUT /v1/declarations` 는 갱신 전용이다 — 카탈로그에 없는 키는 `NF_001` (404) 이고
   아무것도 쓰지 않는다. 새 선언은 만들기 라우트를 에이전트 → 그래프 순으로 부른다 (원자적 일괄 생성은 없다).
-- 경과: 저장소에 이미 있는 이름 선언 (`agents/` · `graphs/`) 은 그대로 로드 · 갱신 · 배포된다 (ULID 모양이 아닌 키의 거절은 후속 #1137).
+- ULID 만 받는다 (#1137): 카탈로그는 ULID 모양이 아닌 키의 에이전트 · 그래프 선언을 목록에서 빼고 (`Problem` `VAL_002`) 단건 조회 · 저장 · 삭제를 `VAL_002` 로 거절한다. 옛 이름 선언의 이주는 `docs/en/runbooks/declaration-keys.md`.
 
 ### Agent Registry
 

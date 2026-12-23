@@ -315,7 +315,7 @@ subscription, and those calls are billed to that subscription, not to the key in
 `api.anthropic.com`, `platform.claude.com`) but holds no key for it.
 
 1. On your own machine, run `claude setup-token` and copy the printed token.
-2. Put it in `$SITE/agents/agents/claude-code/CLAUDE_CODE_OAUTH_TOKEN` with an editor
+2. Put it in `$SITE/agents/agents/01mahhb0e23cht4wvny9h03mfe/CLAUDE_CODE_OAUTH_TOKEN` with an editor
    (directory `0700`, file `0600`, owner uid 1000 — the same rules as in section 2). Never put it
    under `global/` or `groups/`: every agent that lists the key in its allowlist would receive it.
 3. Push and build the agent from the repository checkout, then deploy its graph. The CLI reads the
@@ -323,8 +323,8 @@ subscription, and those calls are billed to that subscription, not to the key in
    of your shell history (`--control-url` only if `AAESTRO_SITE_PORT` is not 8700):
 
    ```bash
-   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-push claude-code examples/materials/claude-code
-   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-build claude-code --wait
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-push 01mahhb0e23cht4wvny9h03mfe examples/materials/01mahhb0e23cht4wvny9h03mfe
+   AAESTRO_CONTROL_TOKEN="$TOKEN" uv run aaestro agent-build 01mahhb0e23cht4wvny9h03mfe --wait
    ```
 
 Without the file the deploy fails with `CFG_002`. The token lives in the container environment, so
@@ -398,3 +398,5 @@ docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
   another control plane on the same Docker daemon (an E2E run, for example) shares them.
 - Back up the volumes as in [Recovery](recovery.md): `aaestro-site_checkpoint-data`,
   `aaestro-site_control-data`, `aaestro-site_memory-data`.
+- Agent and graph declarations are keyed by ULID since #1133; a site deployed under the old names
+  moves with [declaration keys](declaration-keys.md).

@@ -45,8 +45,8 @@ Solution (= Graph, goal 단위, mode: mission | service)
   memorysets/agent-longterm@0.1.0
   decisionsets/research-triage@0.1.0
   skillpacks/docs@1.0.0
-  agents/planner@0.1.0
-  graphs/research-pipeline@1.0.0
+  agents/01mahhb0e8wr7ksc8j61hcqqw0@0.1.0
+  graphs/01mahhb0eqs7775ke3eyh7cr37@1.0.0
 ```
 
 - `latest`, 브랜치명, 커밋 해시 참조 금지 — semver 만
@@ -1022,7 +1022,7 @@ connections:
 
 > **선언 키 (#1133)**: `agents/{name}@{ver}` · `graphs/{name}@{ver}` 의 `name` 자리는 에이전트 · 그래프의 선언 키다 —
 > 새 선언은 서버가 발급한 ULID 를 받고 (`POST /v1/agents` · `POST /v1/graphs`, 02 Declaration Keys), 그래프는 에이전트를 키로만 참조한다.
-> 이름으로 저장된 기존 선언은 그대로 해석된다 (ULID 모양이 아닌 키의 거절은 후속 #1137).
+> ULID 가 아닌 키의 에이전트 · 그래프 선언은 목록에서 빠지고 (`Problem` `VAL_002`) 단건 조회 · 저장 · 삭제가 `VAL_002` 로 거절된다 (#1137).
 
 ### v0.1: Filesystem Registry
 

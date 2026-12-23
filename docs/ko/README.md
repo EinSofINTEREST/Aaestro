@@ -27,6 +27,7 @@ LangGraph 기반 모듈형 멀티 에이전트 오케스트레이션 프레임�
 | [runbooks/access-control.md](runbooks/access-control.md) | 긴급 회수와 레지스트리 장애 |
 | [runbooks/secrets.md](runbooks/secrets.md) | 시크릿 회전, 레거시 env 원천에서 이전, 파일 권한 |
 | [runbooks/site.md](runbooks/site.md) | 상시 사이트 운영: compose 스택, 비밀값 디렉토리, nginx, 토큰 회전, 비용 |
+| [runbooks/declaration-keys.md](runbooks/declaration-keys.md) | 운영 중인 사이트를 이름 키에서 ULID 선언 키로 옮기기 |
 
 ## 요구사항
 
@@ -124,22 +125,22 @@ uv run aaestro <command>          # venv 를 활성화했다면 그냥 `aaestro`
 어디 있는지 추측하지 않습니다. E2E 스택 기준:
 
 ```bash
-export AAESTRO_AGENT_TOKEN_PLANNER=e2e-token-planner
-export AAESTRO_AGENT_TOKEN_RESEARCHER=e2e-token-researcher
-export AAESTRO_AGENT_TOKEN_WRITER=e2e-token-writer
+export AAESTRO_AGENT_TOKEN_01MAHHB0E8WR7KSC8J61HCQQW0=e2e-token-01mahhb0e8wr7ksc8j61hcqqw0
+export AAESTRO_AGENT_TOKEN_01MAHHB0EAER0T736VV14KTCTF=e2e-token-01mahhb0eaer0t736vv14ktctf
+export AAESTRO_AGENT_TOKEN_01MAHHB0EC1FE7JHZ6V2HB62SG=e2e-token-01mahhb0ec1fe7jhz6v2hb62sg
 
 # mission run — END 에 도달하면 종료하고 최종 state 를 출력
-uv run aaestro run graphs/research-pipeline.yaml \
+uv run aaestro run graphs/01mahhb0eqs7775ke3eyh7cr37.yaml \
   --input '{"query": "aaestro architecture"}' \
-  --agent planner=http://127.0.0.1:18082 \
-  --agent researcher=http://127.0.0.1:18083 \
-  --agent writer=http://127.0.0.1:18084
+  --agent 01mahhb0e8wr7ksc8j61hcqqw0=http://127.0.0.1:18082 \
+  --agent 01mahhb0eaer0t736vv14ktctf=http://127.0.0.1:18083 \
+  --agent 01mahhb0ec1fe7jhz6v2hb62sg=http://127.0.0.1:18084
 
 # service run — 상주 루프. 여기서는 종료되도록 횟수를 제한
-uv run aaestro run graphs/feed-monitor.yaml --service --iterations 2 \
-  --agent researcher=http://127.0.0.1:18083 \
-  --agent planner=http://127.0.0.1:18082 \
-  --agent writer=http://127.0.0.1:18084
+uv run aaestro run graphs/01mahhb0ehs2zmpt23xmn5c2r1.yaml --service --iterations 2 \
+  --agent 01mahhb0eaer0t736vv14ktctf=http://127.0.0.1:18083 \
+  --agent 01mahhb0e8wr7ksc8j61hcqqw0=http://127.0.0.1:18082 \
+  --agent 01mahhb0ec1fe7jhz6v2hb62sg=http://127.0.0.1:18084
 ```
 
 `--iterations` 없는 service run 은 중단할 때까지 돕니다. `Ctrl-C` 는 drain 요청이므로
@@ -152,7 +153,7 @@ checkpoint 백엔드는 설정이 정하고, `--checkpointer` 는 한 번의 실
 ```bash
 AAESTRO_ENV=prod \
 AAESTRO_ORCHESTRATOR__CHECKPOINTER_URL=postgresql://user:pass@host:5432/aaestro \
-  uv run aaestro run graphs/research-pipeline.yaml --agent ...
+  uv run aaestro run graphs/01mahhb0eqs7775ke3eyh7cr37.yaml --agent ...
 ```
 
 영속 백엔드에서는 같은 `--run-id` 로 다시 실행하면 마지막 checkpoint 에서 이어집니다 —
