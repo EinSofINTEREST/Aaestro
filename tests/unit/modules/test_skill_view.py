@@ -332,3 +332,21 @@ def test_run_skill_view_unreadable_file_keeps_no_path_in_the_chain(pack):
 
     assert error.code == "MOD_003"
     assert "secret_marker_xyz" not in chain_text(error)
+
+
+def test_run_skill_view_is_a_directory_open_keeps_no_path_in_the_chain(pack, monkeypatch):
+    """Linux 는 디렉토리를 열고 fstat 이 거르므로 이 분기는 `os.open` 대역으로 친다 (#1140)."""
+    root, packs = pack
+    (root / "references" / "secret_marker_xyz.md").write_text("x", encoding="utf-8")
+    real_open = os.open
+
+    def opens_a_directory(path, flags, *args, **kwargs):
+        if path == "secret_marker_xyz.md":
+            raise IsADirectoryError(21, "Is a directory", path)
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", opens_a_directory)
+    error = refused(packs, {"name": "notes", "path": "references/secret_marker_xyz.md"})
+
+    assert error.code == "VAL_002"
+    assert "secret_marker_xyz" not in chain_text(error)
