@@ -255,3 +255,97 @@ def test_require_deployment_owner_follows_the_graph_owner(owned):
         with pytest.raises(AaestroError) as caught:
             require_deployment_owner(owned, "alice", "dep-1", graph)
         assert caught.value.payload() == not_deployed("dep-1").payload()
+
+
+# --- 지운 키의 되살리기 (#1107) ---
+AUTH = {"authorization": f"Bearer {TOKEN}"}
+DECLARATIONS = [("agent", "/v1/agents", agent_doc("x")), ("graph", "/v1/graphs", graph_doc("x"))]
+
+
+def keyed(document: dict, key: str) -> dict:
+    return {**document, "metadata": {**document["metadata"], "name": key}}
+
+
+async def created_then_deleted(api: httpx.AsyncClient, path: str, document: dict) -> str:
+    created = await api.post(path, json=unnamed(document), headers=AUTH)
+    assert created.status_code == 201, created.text
+    key = created.json()["name"]
+    assert (await api.delete(f"{path}/{key}", headers=AUTH)).status_code == 204
+    return key
+
+
+@pytest.mark.parametrize(("kind", "path", "document"), DECLARATIONS)
+async def test_put_revives_a_deleted_key_for_its_owner(
+    workspace, users, accounts, kind, path, document
+):
+    async with client(workspace, Logins(users, accounts=accounts)) as api:
+        key = await created_then_deleted(api, path, document)
+        revived = await api.put(f"{path}/{key}", json=keyed(document, key), headers=AUTH)
+
+    assert revived.status_code == 200, revived.text
+    assert (workspace / revived.json()["path"]).is_file()
+    with accounts._reading() as conn:
+        assert conn.execute("SELECT kind, key, owner FROM owners").fetchall() == [
+            (kind, key, OPERATOR)
+        ]
+
+
+@pytest.mark.parametrize(("kind", "path", "document"), DECLARATIONS)
+async def test_put_on_a_key_without_an_owner_row_is_nf_001(
+    workspace, users, accounts, kind, path, document
+):
+    async with client(workspace, Logins(users, accounts=accounts)) as api:
+        response = await api.put(f"{path}/{NOBODY}", json=keyed(document, NOBODY), headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == ErrorCode.NF_001
+
+
+@pytest.mark.parametrize(("kind", "path", "document"), DECLARATIONS)
+async def test_put_on_someone_elses_deleted_key_is_nf_001(
+    workspace, users, accounts, kind, path, document
+):
+    accounts.record_owner(kind, THEIRS, "alice")
+    async with client(workspace, Logins(users, accounts=accounts)) as api:
+        response = await api.put(f"{path}/{THEIRS}", json=keyed(document, THEIRS), headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == ErrorCode.NF_001
+    assert not list(workspace.rglob(f"*{THEIRS}*"))
+    assert accounts.recorded_owner(kind, THEIRS) == "alice"
+
+
+@pytest.mark.parametrize("logins_kind", ["none", "without_accounts"])
+@pytest.mark.parametrize(("kind", "path", "document"), DECLARATIONS)
+async def test_put_on_a_deleted_key_without_an_account_store_is_nf_001(
+    workspace, users, logins_kind, kind, path, document
+):
+    logins = None if logins_kind == "none" else Logins(users)
+    async with client(workspace, logins) as api:
+        key = await created_then_deleted(api, path, document)
+        response = await api.put(f"{path}/{key}", json=keyed(document, key), headers=AUTH)
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == ErrorCode.NF_001
+
+
+@pytest.mark.parametrize(("kind", "path", "document"), DECLARATIONS)
+async def test_batch_put_never_revives_a_deleted_key(
+    workspace, users, accounts, kind, path, document
+):
+    async with client(workspace, Logins(users, accounts=accounts)) as api:
+        key = await created_then_deleted(api, path, document)
+        response = await api.put(
+            "/v1/declarations", json={f"{kind}s": {key: keyed(document, key)}}, headers=AUTH
+        )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["code"] == ErrorCode.NF_001
+
+
+def test_recorded_owner_tells_a_missing_row_from_the_operator(accounts):
+    accounts.record_owner("graph", MINE, OPERATOR)
+
+    assert accounts.recorded_owner("graph", MINE) == OPERATOR
+    assert accounts.recorded_owner("graph", NOBODY) is None
+    assert accounts.owner("graph", NOBODY) == OPERATOR

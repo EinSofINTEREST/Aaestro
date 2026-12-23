@@ -268,12 +268,20 @@ class SqliteAccountStore:
 
         행이 없는 키 (기록 전에 만든 선언 · 계정 저장소 없이 만든 선언) 는 운영자 것이다.
         """
+        recorded = self.recorded_owner(kind, key)
+        return OPERATOR if recorded is None else recorded
+
+    def recorded_owner(self, kind: str, key: str) -> str | None:
+        """The recorded owner of a declaration key, or None when there is no row (#1107).
+
+        지운 키의 되살리기는 행이 있을 때만 열리므로 "행 없음" 을 운영자와 가른다.
+        """
         _check_owner_kind(kind)
         with self._reading() as conn:
             row = conn.execute(
                 "SELECT owner FROM owners WHERE kind = ? AND key = ?", (kind, key)
             ).fetchone()
-        return OPERATOR if row is None else str(row[0])
+        return None if row is None else str(row[0])
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:

@@ -235,7 +235,13 @@ graph. Without an account store nothing is recorded and creation works as before
 - **Before enabling signup**, know that every declaration, run and deployment without a row — all of
   those created before this change, and all of those created while no account store was set — is
   treated as the operator's.
-- Routes do not check ownership yet (#1108); the records are only kept.
+- Reviving a deleted key: `PUT /v1/graphs/{name}` and `PUT /v1/agents/{name}` on a key whose
+  declaration file is gone write it again only when the key has an owner row and the caller is that
+  owner (the operator too needs its own row). A key without a row (an older declaration, one created
+  without an account store, a key never issued), a key owned by someone else, or a control plane
+  without an account store gets the same `NF_001` as before. The owner does not change. The batch
+  `PUT /v1/declarations` stays update-only and never revives a deleted key.
+- Apart from that revival check, routes do not check ownership yet (#1108); the records are only kept.
 
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
 `{"detail": "Not Found"}` with **no** code — unchanged, and on purpose: a codeless `404` means

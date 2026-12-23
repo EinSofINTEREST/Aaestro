@@ -96,6 +96,7 @@ from aaestro.ui import UI_ROOT
 
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from pathlib import Path
 
     from langgraph.types import StateSnapshot
     from starlette.types import Receive, Scope, Send
@@ -1284,6 +1285,31 @@ async def _record_owner(
         await asyncio.to_thread(owners.record_owner, kind, key, request.state.principal)
 
 
+async def _saved_or_revived(
+    owners: SqliteAccountStore | None,
+    kind: str,
+    key: str,
+    request: Request,
+    save: Callable[[bool], Path],
+) -> Path:
+    """선언을 갱신하고, 지운 키면 그 키의 주인일 때만 되살린다 (#1107).
+
+    먼저 갱신으로 써 보고 ``NF_001`` (파일 없음) 일 때만 소유자 행을 본다 — 있는 키의 갱신은
+    계정 저장소를 읽지 않는다. 행이 없거나 (옛 선언 · 계정 저장소 없이 만든 선언 · 발급된 적
+    없는 키) 다른 주인이거나 계정 저장소가 없으면 같은 ``NF_001`` 이다. 되살리기는 Author 잠금
+    안에서 다시 쓰므로 그 사이 파일이 생겼으면 일반 갱신이 된다. 일괄 PUT 은 되살리지 않는다.
+    """
+    try:
+        return await asyncio.to_thread(save, False)
+    except AaestroError as err:
+        if err.code != ErrorCode.NF_001 or owners is None:
+            raise
+        recorded = await asyncio.to_thread(owners.recorded_owner, kind, key)
+        if recorded is None or recorded != request.state.principal:
+            raise
+    return await asyncio.to_thread(save, True)
+
+
 def _mount_authoring(api: APIRouter, author: Author, owners: SqliteAccountStore | None) -> None:
     """검증 후 저장 — 검증 없이 쓰는 경로는 없다 (01 Contract Validation)."""
 
@@ -1303,7 +1329,8 @@ def _mount_authoring(api: APIRouter, author: Author, owners: SqliteAccountStore 
     @api.put("/v1/declarations")
     async def put_declarations(body: Annotated[Any, Body()]) -> dict[str, Any]:
         """그래프와 에이전트를 **함께** 검증하고 함께 쓴다 — 에이전트 버전을 올리면서
-        그것을 참조하는 그래프를 같이 올릴 때 따로는 어느 순서로도 통과하지 못한다."""
+        그것을 참조하는 그래프를 같이 올릴 때 따로는 어느 순서로도 통과하지 못한다.
+        있는 키의 갱신 전용이다 — 지운 키는 되살리지 않는다 (#1107)."""
         draft = _parsed(body, Declarations)
         written = await asyncio.to_thread(
             author.save_all,
@@ -1328,8 +1355,17 @@ def _mount_authoring(api: APIRouter, author: Author, owners: SqliteAccountStore 
         return {"name": manifest.name, "path": str(path)}
 
     @api.put("/v1/graphs/{name}")
-    async def put_graph(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        path = await asyncio.to_thread(author.save_graph, name, _parsed(body, GraphTopology))
+    async def put_graph(
+        request: Request, name: str, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        topology = _parsed(body, GraphTopology)
+        path = await _saved_or_revived(
+            owners,
+            "graph",
+            name,
+            request,
+            lambda revive: author.save_graph(name, topology, revive=revive),
+        )
         return {"name": name, "path": str(path)}
 
     @api.delete("/v1/graphs/{name}", status_code=status.HTTP_204_NO_CONTENT)
@@ -1337,8 +1373,17 @@ def _mount_authoring(api: APIRouter, author: Author, owners: SqliteAccountStore 
         await asyncio.to_thread(author.delete_graph, name)
 
     @api.put("/v1/agents/{name}")
-    async def put_agent(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        path = await asyncio.to_thread(author.save_agent, name, _parsed(body, AgentManifest))
+    async def put_agent(
+        request: Request, name: str, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        manifest = _parsed(body, AgentManifest)
+        path = await _saved_or_revived(
+            owners,
+            "agent",
+            name,
+            request,
+            lambda revive: author.save_agent(name, manifest, revive=revive),
+        )
         return {"name": name, "path": str(path)}
 
     @api.get("/v1/agents/{name}/materials")
