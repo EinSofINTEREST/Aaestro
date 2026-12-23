@@ -325,7 +325,7 @@ async def test_session_of_deactivated_while_reading_the_store_returns_none(
     read, release = paused_after(monkeypatch, accounts, "session_epoch")
 
     pending = asyncio.create_task(logins.session_of(session))
-    await asyncio.to_thread(read.wait, 5)
+    assert await asyncio.to_thread(read.wait, 5)  # 읽기가 시작된 뒤에 끼워 넣는다
     assert await logins.set_active("alice", active=False)
     release.set()
 
@@ -340,7 +340,7 @@ async def test_login_deactivated_while_verifying_answers_like_an_unknown_account
 
     with capture_logs() as logs:
         pending = asyncio.create_task(logins.login("alice", PASSWORD))
-        await asyncio.to_thread(read.wait, 5)
+        assert await asyncio.to_thread(read.wait, 5)  # 읽기가 시작된 뒤에 끼워 넣는다
         assert await logins.set_active("alice", active=False)
         release.set()
         result = await pending
