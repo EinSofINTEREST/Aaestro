@@ -20,7 +20,7 @@ import stat
 import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NoReturn
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -69,6 +69,20 @@ class SkillViolation(Exception):  # noqa: N818 — 경계에서 MOD_003 으로 �
         self.problem = problem
         # 이름 · 경로 없는 사유 — 팩 루트 하위 디렉토리처럼 이름을 싣지 못하는 곳이 쓴다
         self.reason = reason
+
+
+def raise_detached_violation(field: str, reason: str) -> NoReturn:
+    """Raise a ``SkillViolation`` that keeps no trace of the cause it replaces.
+
+    원인 (이름 · 경로를 실은 위반, OSError, YAML 에러) 을 가리려 새 위반을 던질 때 쓴다.
+    ``from None`` 은 출력만 억제하고 ``__context__`` 에는 원인이 남으므로 던진 직후 잡아 지운다
+    (``core.errors.raise_detached`` 와 같은 방식).
+    """
+    try:
+        raise SkillViolation(field, reason)
+    except SkillViolation as detached:
+        detached.__context__ = None
+        raise
 
 
 @dataclass(frozen=True)
@@ -174,10 +188,10 @@ def read_skill_file(skill_fd: int) -> bytes:
     try:
         fd = os.open(SKILL_FILE, FILE_FLAGS, dir_fd=skill_fd)
     except FileNotFoundError:
-        raise SkillViolation(SKILL_FILE, "is missing") from None
+        raise_detached_violation(SKILL_FILE, "is missing")
     except OSError as err:
         if err.errno in (errno.ELOOP, errno.EMLINK):
-            raise SkillViolation(SKILL_FILE, "must be a regular file, not a link") from None
+            raise_detached_violation(SKILL_FILE, "must be a regular file, not a link")
         raise
     try:
         info = os.fstat(fd)

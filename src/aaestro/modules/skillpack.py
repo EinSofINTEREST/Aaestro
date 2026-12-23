@@ -29,9 +29,9 @@ from pydantic import (
     field_validator,
 )
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.manifest import SemVer
-from aaestro.modules.registry import ModuleRegistry
+from aaestro.modules.registry import ModulePath, ModuleRegistry
 from aaestro.modules.skilltree import (
     SKILL_FILE,
     SkillViolation,
@@ -39,6 +39,7 @@ from aaestro.modules.skilltree import (
     check_name,
     follow_link,
     open_directory,
+    raise_detached_violation,
     read_skill_file,
     safe_label,
     scan_skill_tree,
@@ -218,12 +219,14 @@ class SkillpackLoader:
             AaestroError: MODULE/``MOD_001`` if unresolved, ``MOD_003`` if the declaration
                 or any skill breaks a rule — the error names the skill and the field.
         """
+        # 선언 파일이 링크면 내용을 읽기 전에 거절한다 — 팩 밖 파일을 선언으로 읽지 않게
+        _check_manifest_link(ref, self._registry.resolve(ref))
         path, document = self._registry.load_document(ref)
         try:
             manifest = SkillpackManifest.model_validate(document)
         except ValidationError as err:
             # 원인 체인을 끊는다 — pydantic 에러의 문자열은 거절된 입력 값을 싣는다
-            raise _invalid(ref, None, _problems(err)) from None
+            raise_detached(_invalid(ref, None, _problems(err)))
 
         # 파일시스템에 닿는 일은 전부 이 한 경계 안이다 — 단계마다 따로 감싸면 하나가 빠지고,
         # 빠진 OSError 하나가 카탈로그 목록 전체를 500 으로 만든다
@@ -233,11 +236,11 @@ class SkillpackLoader:
         except SkillViolation as violation:
             # frontmatter 값이 YAML · pydantic 에러 문자열에 실려 나가지 않게 체인을 끊는다
             problem = [(violation.field, violation.problem)]
-            raise _invalid(ref, progress.skill, problem) from None
+            raise_detached(_invalid(ref, progress.skill, problem))
         except OSError:
             # OSError 문자열은 경로를 싣는다 — skill 안의 파일 이름은 신뢰하지 않는 입력이다
             subject = "files" if progress.skill is not None else SKILLS_DIR
-            raise _invalid(ref, progress.skill, [(subject, "cannot be read")]) from None
+            raise_detached(_invalid(ref, progress.skill, [(subject, "cannot be read")]))
         return LoadedSkillpack(
             ref=ref,
             manifest=manifest,
@@ -245,6 +248,18 @@ class SkillpackLoader:
             skills=tuple(progress.skills),
             warnings=tuple(progress.warnings),
         )
+
+
+def _check_manifest_link(ref: str, path: ModulePath) -> None:
+    """``skillpack.yaml`` 이 링크면 팩 루트 직속 링크와 같은 규칙으로 읽기 전에 검사한다."""
+    if not path.manifest_file.is_symlink():
+        return
+    try:
+        _check_root_link(Path(os.path.realpath(path.root)), path.manifest_file.name)
+    except SkillViolation as violation:
+        raise_detached(_invalid(ref, None, [(violation.field, violation.problem)]))
+    except OSError:
+        raise_detached(_invalid(ref, None, [(PACK_ROOT, "cannot be read")]))
 
 
 def parse_skill_md(text: str) -> tuple[dict[Any, Any], str]:
@@ -269,7 +284,7 @@ def parse_skill_md(text: str) -> tuple[dict[Any, Any], str]:
         document = _load_frontmatter("\n".join(lines[1:closing]))
     except (yaml.YAMLError, RecursionError):
         # YAML 에러 문자열은 문제 줄을 그대로 인용한다 — 사유만 남긴다
-        raise SkillViolation(SKILL_FILE, "frontmatter is not valid YAML") from None
+        raise_detached_violation(SKILL_FILE, "frontmatter is not valid YAML")
     if not isinstance(document, dict):
         raise SkillViolation(SKILL_FILE, "frontmatter must be a mapping")
     return document, "\n".join(lines[closing + 1 :])
@@ -353,6 +368,10 @@ def _load_skills(pack_root: Path, progress: _Progress) -> None:
             mode = entry.stat(follow_symlinks=False).st_mode
             if stat.S_ISREG(mode):
                 progress.skill = None  # 거절 사유에 신뢰하지 않는 파일 이름을 싣지 않는다
+                try:
+                    check_name(entry.name, entry.name)
+                except SkillViolation as violation:
+                    raise_detached_violation(SKILLS_DIR, f"{violation.reason} in a skills/ entry")
                 _reject_hard_link(entry.stat(follow_symlinks=False), SKILLS_DIR)
                 # README · .DS_Store · .gitkeep — 받아 온 묶음에 흔하다. 팩을 거절할 일이 아니다
                 progress.warnings.append(
@@ -412,7 +431,7 @@ def _check_root_entry_name(name: str) -> None:
     try:
         check_name(name, name)
     except SkillViolation as violation:
-        raise SkillViolation(PACK_ROOT, f"{violation.reason} in a pack root entry") from None
+        raise_detached_violation(PACK_ROOT, f"{violation.reason} in a pack root entry")
 
 
 def _check_root_link(base: Path, name: str) -> None:
@@ -427,7 +446,7 @@ def _check_root_link(base: Path, name: str) -> None:
         if target == base or target in link.parents:
             raise SkillViolation("files", "directory link leads back to its own ancestor")
     except SkillViolation as violation:
-        raise SkillViolation(PACK_ROOT, f"{violation.reason} in a pack root link") from None
+        raise_detached_violation(PACK_ROOT, f"{violation.reason} in a pack root link")
 
 
 def _scan_beside_skills(directory: Path) -> None:
@@ -441,9 +460,7 @@ def _scan_beside_skills(directory: Path) -> None:
         check_name(directory.name, directory.name)
         scan_skill_tree(directory)
     except SkillViolation as violation:
-        raise SkillViolation(
-            PACK_ROOT, f"{violation.reason} in a directory beside skills/"
-        ) from None
+        raise_detached_violation(PACK_ROOT, f"{violation.reason} in a directory beside skills/")
 
 
 def _require_directory(path: Path, label: str) -> None:
@@ -451,7 +468,7 @@ def _require_directory(path: Path, label: str) -> None:
     try:
         mode = path.lstat().st_mode
     except FileNotFoundError:
-        raise SkillViolation(label, "is missing") from None
+        raise_detached_violation(label, "is missing")
     if stat.S_ISLNK(mode):
         raise SkillViolation(label, "must be a real directory, not a link")
     if not stat.S_ISDIR(mode):
@@ -463,7 +480,7 @@ def _load_skill(directory: Path, skill_fd: int, progress: _Progress) -> None:
     try:
         text = read_skill_file(skill_fd).decode("utf-8")
     except UnicodeDecodeError:
-        raise SkillViolation(SKILL_FILE, "is not valid UTF-8") from None
+        raise_detached_violation(SKILL_FILE, "is not valid UTF-8")
     document, _body = parse_skill_md(text)
     for key in document:
         if key not in STANDARD_FIELDS:
@@ -476,7 +493,7 @@ def _load_skill(directory: Path, skill_fd: int, progress: _Progress) -> None:
         frontmatter = SkillFrontmatter.model_validate(standard)
     except ValidationError as err:
         name, problem = _problems(err)[0]
-        raise SkillViolation(name, problem) from None
+        raise_detached_violation(name, problem)
     if frontmatter.name != directory.name:
         raise SkillViolation("name", "does not match its directory name")
     lines = len(text.splitlines())

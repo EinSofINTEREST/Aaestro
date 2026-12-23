@@ -518,7 +518,9 @@ the skill and the field
 - a `SKILL.md` longer than 500 lines (the standard's recommendation)
 - a top-level frontmatter key the standard does not define (`version`, `argument-hint`, …) —
   many published skills carry them; the key is ignored and named in the warning
-- a regular file directly under `skills/` (`README.md`, `.DS_Store`, `.gitkeep`) — skipped
+- a regular file directly under `skills/` (`README.md`, `.DS_Store`, `.gitkeep`) — skipped. A name
+  that breaks the file-name rules is rejected instead (`<reason> in a skills/ entry`, no name in
+  the message)
 
 **Not accepted**, deliberately — a skill that does this needs fixing before it can be packed:
 
@@ -568,6 +570,11 @@ links, links to a special file, and links back to their own ancestor (`self -> .
 (`<reason> in a pack root link`). The target is inside the pack root, so the direct checks already
 cover it and it is not walked again (`refs -> skills` is accepted). The names of all entries directly in the pack root also
 follow the file-name rules (`<reason> in a pack root entry`, no name in the message).
+
+If `skillpack.yaml` itself is a link, it is checked with the same rules **before** its content is
+read. A link that stays inside the registry root but points outside the pack is rejected (`MOD_003`);
+a dangling link, or one that leaves the registry root, is rejected earlier by registry resolution
+(`MOD_001`). Neither reads the content.
 
 **What this guarantees, exactly.** Validation describes the tree **as it was when it was
 loaded**. `SKILL.md` — the one file whose content is read — is opened through directory
