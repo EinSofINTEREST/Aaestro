@@ -35,6 +35,7 @@ from aaestro.runtime.images import (
     check_dockerfile,
     image_tag,
 )
+from tests.fixtures.error_chain import chain_text
 from tests.fixtures.fake_docker import FakeDockerClient
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -2228,3 +2229,20 @@ async def test_a_build_without_a_skillpacks_root_skips_it(builder, workspace, do
     record = await builder.build("custom")
 
     assert record.status == BuildStatus.BUILT
+
+
+def test_an_unreadable_module_directory_keeps_no_path_in_the_chain(builder, workspace):
+    """종류 루트를 읽지 못한 OSError (경로) 가 문맥에 남지 않는다 (#1125)."""
+    hidden = workspace / "modules" / "skillsets" / "secret_marker_xyz"
+    hidden.mkdir(parents=True)
+    hidden.chmod(0)
+    context = workspace / "ctx"
+    context.mkdir()
+    try:
+        with pytest.raises(AaestroError) as exc_info:
+            builder._copy_modules(context)
+    finally:
+        hidden.chmod(0o700)
+
+    assert exc_info.value.code == ErrorCode.MOD_003
+    assert "secret_marker_xyz" not in chain_text(exc_info.value)

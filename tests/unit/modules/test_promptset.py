@@ -16,6 +16,7 @@ from aaestro.modules.promptset import (
     _read_capped,
 )
 from aaestro.modules.registry import ModuleRegistry
+from tests.fixtures.error_chain import chain_text
 from tests.fixtures.registry import fixture_registry
 
 REF = "promptsets/researcher@0.1.0"
@@ -416,6 +417,7 @@ def test_render_non_utf8_template_raises_mod_004_without_the_bytes(tmp_path):
     assert exc_info.value.details["cause"] == "UnicodeDecodeError"
     assert exc_info.value.__cause__ is None
     assert "secret_marker_xyz" not in repr(exc_info.value.details)
+    assert "secret_marker_xyz" not in chain_text(exc_info.value)
 
 
 # --- 템플릿 읽기 상한 (#769) ---

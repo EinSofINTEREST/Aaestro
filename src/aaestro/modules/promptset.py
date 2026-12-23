@@ -14,7 +14,13 @@ import structlog
 from jinja2 import StrictUndefined
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, printable_label
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    printable_label,
+    raise_detached,
+)
 from aaestro.modules.boundary import (
     DEFAULT_RENDER_LIMIT,
     FENCE_COST,
@@ -374,16 +380,18 @@ class LoadedPromptset(BaseModel):
                 ) from err
             except UnicodeDecodeError as err:
                 # 예외 문자열에 파일 바이트가 실리므로 원인 체인을 끊고 종류 이름만 싣는다
-                raise AaestroError(
-                    category=ErrorCategory.MODULE,
-                    code=ErrorCode.MOD_004,
-                    message="failed to read template file",
-                    details={
-                        "promptset": self.ref,
-                        "template": template,
-                        "cause": type(err).__name__,
-                    },
-                ) from None
+                raise_detached(
+                    AaestroError(
+                        category=ErrorCategory.MODULE,
+                        code=ErrorCode.MOD_004,
+                        message="failed to read template file",
+                        details={
+                            "promptset": self.ref,
+                            "template": template,
+                            "cause": type(err).__name__,
+                        },
+                    )
+                )
 
         raise AaestroError(
             category=ErrorCategory.MODULE,
@@ -465,16 +473,18 @@ def _check_template_files(
                 ) from err
             except UnicodeDecodeError as err:
                 # 예외 문자열에 파일 바이트가 실리므로 원인 체인을 끊고 종류 이름만 싣는다
-                raise AaestroError(
-                    category=ErrorCategory.MODULE,
-                    code=ErrorCode.MOD_003,
-                    message="failed to read template file",
-                    details={
-                        "promptset": ref,
-                        "template": printable_label(name),
-                        "cause": type(err).__name__,
-                    },
-                ) from None
+                raise_detached(
+                    AaestroError(
+                        category=ErrorCategory.MODULE,
+                        code=ErrorCode.MOD_003,
+                        message="failed to read template file",
+                        details={
+                            "promptset": ref,
+                            "template": printable_label(name),
+                            "cause": type(err).__name__,
+                        },
+                    )
+                )
             if vet_names:
                 locale = None if candidate is default else candidate.parent.name
                 _vet_template(source, ref, name, frozenset(spec.variables), locale)

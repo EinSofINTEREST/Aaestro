@@ -12,6 +12,7 @@ from aaestro.core.manifest import (
     MAX_VOLUME_NAME_LENGTH,
     RESERVED_GLOBAL_GROUP,
     AgentManifest,
+    AgentMetadata,
     CeilingMemory,
     GroupManifest,
     GroupQuotas,
@@ -1232,3 +1233,87 @@ def test_an_override_cannot_move_a_subscription_off_its_single_anthropic_model(o
 
     with pytest.raises(ValidationError):
         base.overridden(ModelOverride.model_validate(override))
+
+
+# --- display_name (#1132) -------------------------------------------------------
+
+DISPLAY_NAME_ACCEPTED = [
+    "a",
+    "x" * 64,
+    "리서처",
+    "Café Writer",
+    "プランナー",
+    "\u304b\u309a",  # NFC 로 합쳐지지 않는 반탁점 — 글자 뒤 결합 표시
+    "planner-v2_beta.1",
+]
+DISPLAY_NAME_REJECTED = [
+    "",
+    "x" * 65,
+    " lead",
+    "trail ",
+    "[aaestro]",
+    "a[b",  # 여는 · 닫는 기호를 하나씩 — 다른 글자가 대신 거절하지 않게
+    "a]b",
+    "(x)",
+    "a)b",
+    "<x>",
+    "a>b",
+    "a;b",
+    "a:b",
+    "a\nb",
+    "a\tb",
+    "a\u200bb",  # 폭 없는 공백 (Cf)
+    "a\u202eb",  # bidi 제어 (Cf)
+    "\uff1cx\uff1e",  # 전각 꺾쇠
+    "robot \U0001f916",  # 이모지
+    "a\u3000b",  # 다른 공백
+    "\u0301",  # 결합 표시만
+    "e\u0301",  # NFC 가 아니다 — é 로 합쳐진다
+    "a\u20e3",  # 둘러싸는 결합 표시 (Me)
+    "\u3164",  # 한글 채움 문자 하나 — 빈 것처럼 보이는 이름 (Lo)
+    "가\u3164",
+    "a\ufe0f",  # 변형 선택자 (Mn)
+    "a\u034f",  # 결합 자소 결합자 (Mn)
+    "a\U000e0100",  # 변형 선택자 보충 (Mn)
+    "a\u180b",  # 몽골 자유 변형 선택자 (Mn)
+    "\u115f",  # 한글 초성 채움 (Lo)
+    "\uffa0",  # 반각 한글 채움 (Lo)
+]
+
+
+def _metadata(display_name: object) -> dict:
+    return {"name": "solo", "version": "0.1.0", "display_name": display_name}
+
+
+@pytest.mark.parametrize("value", DISPLAY_NAME_ACCEPTED)
+def test_display_name_valid_value_is_kept(value):
+    from aaestro.core.topology import GraphMetadata
+
+    assert AgentMetadata.model_validate(_metadata(value)).display_name == value
+    assert GraphMetadata.model_validate(_metadata(value)).display_name == value
+
+
+@pytest.mark.parametrize("value", [*DISPLAY_NAME_REJECTED, 7, ["a"], True])
+def test_display_name_invalid_value_is_rejected_without_echo(value):
+    from aaestro.core.topology import GraphMetadata
+
+    for model in (AgentMetadata, GraphMetadata):
+        with pytest.raises(ValidationError) as caught:
+            model.model_validate(_metadata(value))
+        problems = field_problems(caught.value)
+        assert [p["field"] for p in problems] == ["display_name"]
+        if isinstance(value, str) and len(value.strip()) > 1:
+            assert all(value.strip() not in p["problem"] for p in problems)
+
+
+def test_display_name_absent_defaults_to_none():
+    assert AgentMetadata.model_validate({"name": "solo", "version": "0.1.0"}).display_name is None
+
+
+def test_group_manifest_display_name_rejected_as_unknown_key():
+    doc = _group_dict()
+    doc["metadata"] = {**doc["metadata"], "display_name": "리서치"}
+
+    with pytest.raises(ValidationError) as caught:
+        GroupManifest.model_validate(doc)
+    assert [p["field"] for p in field_problems(caught.value)] == ["metadata.display_name"]

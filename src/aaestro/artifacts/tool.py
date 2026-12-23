@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, Final
 
 from aaestro.artifacts.scope import DELIVERED_SCOPE
 from aaestro.artifacts.store import MAX_REF_CHARS, parse_ref
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.core.skill import SkillSpec
 
 if TYPE_CHECKING:
@@ -113,13 +113,15 @@ async def run_artifact_read(
         data = await artifacts.get(ref)
     except AaestroError as err:
         # 모델로 가는 경계라 원인 체인 (OSError 경로) 과 저장소 details 를 끊는다
-        raise AaestroError(
-            category=err.category,
-            code=err.code,
-            message=f"{ARTIFACT_READ_TOOL} could not read the original",
-            retryable=err.retryable,
-            details={"tool": ARTIFACT_READ_TOOL},
-        ) from None
+        raise_detached(
+            AaestroError(
+                category=err.category,
+                code=err.code,
+                message=f"{ARTIFACT_READ_TOOL} could not read the original",
+                retryable=err.retryable,
+                details={"tool": ARTIFACT_READ_TOOL},
+            )
+        )
     text = data.decode("utf-8", errors="replace")
     size = ARTIFACT_READ_CHUNK_CHARS
     while True:

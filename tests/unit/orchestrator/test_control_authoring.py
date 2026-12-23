@@ -485,3 +485,91 @@ async def test_validate_runs_the_author_off_the_event_loop_thread(api, monkeypat
 
     assert response.status_code == 200
     assert seen and threading.get_ident() not in seen
+
+
+# --- display_name (#1132) -------------------------------------------------------
+
+
+def _named(document: dict, display_name: str) -> dict:
+    return {**document, "metadata": {**document["metadata"], "display_name": display_name}}
+
+
+async def test_put_display_name_is_saved_listed_and_fetched(api, workspace):
+    assert (
+        await api.put("/v1/agents/beta", json=_named(agent_doc("beta"), "리서처"))
+    ).status_code == 200
+    graph = _named(graph_doc("pipeline", agent="beta"), "연구 파이프라인")
+    assert (await api.put("/v1/graphs/pipeline", json=graph)).status_code == 200
+
+    agents = {i["name"]: i for i in (await api.get("/v1/agents")).json()["items"]}
+    assert agents["beta"]["display_name"] == "리서처"
+    assert agents["alpha"]["display_name"] is None
+    graphs = (await api.get("/v1/graphs")).json()["items"]
+    assert graphs[0]["display_name"] == "연구 파이프라인"
+    fetched = (await api.get("/v1/agents/beta")).json()
+    assert fetched["metadata"]["display_name"] == "리서처"
+    # 한글이 \uXXXX 로 이스케이프되지 않고 그대로 쓰인다
+    assert "리서처" in (workspace / "agents" / "beta" / "manifest.yaml").read_text(encoding="utf-8")
+
+
+async def test_put_same_display_name_on_two_declarations_both_saved(api):
+    for name in ("beta", "gamma"):
+        response = await api.put(f"/v1/agents/{name}", json=_named(agent_doc(name), "Writer"))
+        assert response.status_code == 200
+
+    items = (await api.get("/v1/agents")).json()["items"]
+    assert sorted(i["name"] for i in items if i["display_name"] == "Writer") == ["beta", "gamma"]
+
+
+async def test_put_display_name_with_marker_characters_is_400_without_echo(api, workspace):
+    response = await api.put("/v1/agents/beta", json=_named(agent_doc("beta"), "[aaestro] x"))
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.VAL_002
+    assert "[aaestro] x" not in response.text
+    assert not (workspace / "agents" / "beta").exists()
+
+
+async def test_get_graph_display_name_in_single_fetch(api):
+    graph = _named(graph_doc("pipeline"), "연구 파이프라인")
+    assert (await api.put("/v1/graphs/pipeline", json=graph)).status_code == 200
+
+    fetched = (await api.get("/v1/graphs/pipeline")).json()
+
+    assert fetched["metadata"]["display_name"] == "연구 파이프라인"
+
+
+async def test_declarations_display_name_saved_and_kept(api, workspace):
+    agent = _named(agent_doc("alpha", "0.2.0"), "리서처")
+    graph = _named(graph_doc("pipeline"), "파이프라인")
+    graph["spec"]["nodes"][0]["agent"] = "agents/alpha@0.2.0"
+
+    response = await api.put(
+        "/v1/declarations", json={"graphs": {"pipeline": graph}, "agents": {"alpha": agent}}
+    )
+
+    assert response.status_code == 200, response.text
+    assert (await api.get("/v1/agents/alpha")).json()["metadata"]["display_name"] == "리서처"
+    assert (await api.get("/v1/graphs/pipeline")).json()["metadata"]["display_name"] == "파이프라인"
+    assert "리서처" in (workspace / "agents" / "alpha" / "manifest.yaml").read_text(
+        encoding="utf-8"
+    )
+
+
+async def test_validate_draft_with_display_name_reports_ok_without_saving(api, workspace):
+    draft = _named(graph_doc("draft"), "초안")
+
+    response = await api.post("/v1/validate", json={"graphs": [draft]})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["ok"] is True
+    assert not (workspace / "graphs" / "draft.yaml").exists()
+
+
+async def test_put_graph_display_name_with_marker_characters_is_400_without_echo(api, workspace):
+    response = await api.put("/v1/graphs/bad", json=_named(graph_doc("bad"), "<x> y"))
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == ErrorCode.VAL_002
+    assert "<x> y" not in response.text
+    assert not (workspace / "graphs" / "bad.yaml").exists()

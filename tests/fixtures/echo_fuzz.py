@@ -35,6 +35,7 @@ RICH_AGENT: dict[str, Any] = {
         "version": "0.3.0",
         "group": "research",
         "description": "every optional field filled in",
+        "display_name": "Rich agent",
     },
     "spec": {
         "model": {
@@ -174,7 +175,12 @@ RICH_CHANNEL: dict[str, Any] = {
 RICH_GRAPH: dict[str, Any] = {
     "apiVersion": "aaestro/v1",
     "kind": "Graph",
-    "metadata": {"name": "rich-graph", "version": "1.0.0", "description": "service mode, inline"},
+    "metadata": {
+        "name": "rich-graph",
+        "version": "1.0.0",
+        "description": "service mode, inline",
+        "display_name": "Rich graph",
+    },
     "spec": {
         "mode": "service",
         "goal": "exercise every optional graph field",

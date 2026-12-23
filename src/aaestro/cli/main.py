@@ -349,6 +349,11 @@ def cmd_status(args: argparse.Namespace) -> int:
         "graphs": sorted(graphs.items),
         "modules": sorted(catalog.module_refs()),
     }
+    # 표시 이름은 있을 때만 — 이름 목록과 같은 순서로, 없는 선언은 이름을 대신 보인다
+    for key, found in (("agent", agents.items), ("graph", graphs.items)):
+        labels = {name: item.metadata.display_name for name, item in found.items()}
+        if any(labels.values()):
+            payload[f"{key}_display_names"] = [labels[n] or n for n in sorted(labels)]
     # 깨진 선언은 조용히 빼지 않는다 — 운영자가 빠진 줄 모른다
     # 모듈도 같다: 스키마가 깨진 모듈은 목록에서 빠지므로 여기서 말하지 않으면 그냥 사라진다
     problems = [
