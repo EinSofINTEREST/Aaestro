@@ -12,6 +12,7 @@ SQL ``WHERE`` 와 ``BEGIN IMMEDIATE`` 가 지킨다. 시각은 epoch 초 (float)
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import json
 import sqlite3
@@ -145,6 +146,11 @@ def _check_id(value: object, name: str) -> None:
         raise ValueError(f"{name} is not a valid identifier: {problem}")
 
 
+def _detached(record: SessionRecord) -> SessionRecord:
+    """target 을 깊게 복사한 사본 — 메모리 저장소의 보관본과 호출자 사본이 중첩 값을 나누지 않게."""
+    return dataclasses.replace(record, target=copy.deepcopy(dict(record.target)))
+
+
 def _check_record(record: SessionRecord) -> None:
     _check_id(record.session_id, "session_id")
     if record.active_run:
@@ -177,13 +183,14 @@ class InMemorySessionStore:
         with self._lock:
             if record.session_id in self._sessions:
                 return False
-            self._sessions[record.session_id] = record
+            self._sessions[record.session_id] = _detached(record)
             self._turns[record.session_id] = []
             return True
 
     def get(self, session_id: str) -> SessionRecord | None:
         with self._lock:
-            return self._sessions.get(session_id)
+            found = self._sessions.get(session_id)
+            return None if found is None else _detached(found)
 
     def list(
         self, *, owner: str | None = None, status: SessionStatus | None = None
@@ -194,7 +201,7 @@ class InMemorySessionStore:
                 for s in self._sessions.values()
                 if (owner is None or s.owner == owner) and (status is None or s.status == status)
             ]
-        return sorted(found, key=lambda s: (s.created_at, s.session_id))
+        return sorted(map(_detached, found), key=lambda s: (s.created_at, s.session_id))
 
     def append_turn(
         self,
@@ -310,7 +317,7 @@ class InMemorySessionStore:
             self._sessions[session_id] = dataclasses.replace(
                 old, status=SessionStatus.CLOSED, closed_at=now
             )
-            self._sessions[carried.session_id] = carried
+            self._sessions[carried.session_id] = _detached(carried)
             self._turns[carried.session_id] = []
             return True
 

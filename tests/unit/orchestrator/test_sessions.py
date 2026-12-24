@@ -71,6 +71,18 @@ def test_create_new_session_reads_back_equal(store):
     assert dict(found.target) == {"graph": "g", "nested": [1]}
 
 
+def test_get_nested_target_mutated_by_caller_keeps_the_stored_value(store):
+    """sqlite 는 JSON 왕복이라 사본이 떨어진다 — 메모리 저장소도 같아야 한다."""
+    target = {"a": {"role": "user"}}
+    store.create(session(target=target))
+
+    target["a"]["role"] = "changed-after-create"
+    store.get("sess-1").target["a"]["role"] = "changed-after-get"
+    store.list()[0].target["a"]["role"] = "changed-after-list"
+
+    assert store.get("sess-1").target["a"] == {"role": "user"}
+
+
 def test_create_existing_id_returns_false_and_keeps_the_first(store):
     assert store.create(session(owner="alice"))
 
