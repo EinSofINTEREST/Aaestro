@@ -827,11 +827,13 @@ def test_loading_another_agent_empties_the_materials_panel(ui):
     ui.page.evaluate(
         "() => document.querySelector('#agent-findings').append(document.createElement('li'))"
     )
+    ui.page.evaluate("() => { document.querySelector('#image-log').textContent = 'boom'; }")
     shot(ui.page, 1440, "a")
 
     ui.load("plain")
 
     assert ui.page.locator("#agent-findings li").count() == 0
+    assert ui.page.evaluate("() => document.querySelector('#image-log').textContent") == ""
     assert ui.page.locator("#agent-materials tbody tr").count() == 0
     assert ui.page.locator("#material-findings li").count() == 0
     assert "built" not in ui.page.inner_text("#image-status")
@@ -874,11 +876,40 @@ def test_a_slow_agent_response_does_not_overwrite_the_later_load(ui):
 
 def test_a_build_poll_does_not_paint_after_switching_agents(ui):
     show_materials_of(ui, "rich")
+    polls = lambda: ui.fake.log.count("GET /v1/agents/rich/image")  # noqa: E731
+    before = polls()
     ui.page.click("#image-build")
+    ui.page.wait_for_function(
+        "() => document.querySelector('#status').textContent.startsWith('빌드 제출')"
+    )
     ui.load("plain")
-    ui.page.wait_for_timeout(1500)  # 첫 tick (1초) 이 지난다
+    for _ in range(100):  # 첫 tick (1초) 의 조회가 실제로 나간 뒤에 본다
+        if polls() > before:
+            break
+        ui.page.wait_for_timeout(50)
+    assert polls() > before
+    ui.page.wait_for_timeout(300)
 
     assert "built" not in ui.page.inner_text("#image-status")
+    assert "rich" not in ui.page.inner_text("#status")
+
+
+def test_a_slow_refusal_of_the_old_agent_does_not_overwrite_the_status_line(ui):
+    show_materials_of(ui, "rich")
+    ui.page.fill("#agent-form [name=version]", "0.9.9")  # 저장 버전과 달라 거절 문구가 나온다
+    ui.fake.hold_paths.add("/v1/agents/rich")
+    ui.page.click("#materials-load")
+    for _ in range(100):
+        if "/v1/agents/rich" in ui.fake.held:
+            break
+        ui.page.wait_for_timeout(50)
+    assert "/v1/agents/rich" in ui.fake.held
+
+    status = ui.load("plain")
+    ui.fake.handle(ui.fake.held["/v1/agents/rich"])
+    ui.page.wait_for_timeout(500)
+
+    assert ui.page.inner_text("#status") == status
 
 
 def test_ending_the_session_empties_the_materials_panel(ui):

@@ -660,7 +660,11 @@ function clearMaterials() {
   $("#image-status").textContent = "빌드 상태를 보려면 재료를 불러오세요";
   $("#image-status").className = "muted";
   $("#image-log").hidden = true;
+  $("#image-log").textContent = "";
 }
+// 에이전트를 바꾼 뒤 도착한 앞 에이전트의 상태 · 오류는 상태줄에도 쓰지 않는다
+const say = (gen, text, isError) => { if (gen === agentGeneration) status(text, isError); };
+const sayError = (gen, err) => { if (gen === agentGeneration) report(err); };
 $("#agent-load").addEventListener("click", async () => {
   const name = $("#agent-load-select").value;
   if (!name) return;
@@ -803,13 +807,13 @@ async function refreshImage(name, gen) {
 // 재료는 **저장된** 매니페스트의 버전에 묶인다. 폼의 버전이 그와 다르면(불러오기가 patch 를
 // 올렸거나 사람이 고쳤다) 서버는 옛 버전에 재료를 넣는다 — 새 버전의 빌드는 "재료 없음" 이
 // 된다. 에이전트를 먼저 저장하게 한다
-async function savedVersionOrRefuse(name) {
+async function savedVersionOrRefuse(name, gen) {
   const formVersion = agentForm.version.value.trim();
   let saved;
   try { saved = (await api.agent(name)).metadata.version; }
-  catch (err) { report(err); return null; }
+  catch (err) { sayError(gen, err); return null; }
   if (formVersion && formVersion !== saved) {
-    status(`${name}: 폼은 ${formVersion}, 저장된 선언은 ${saved} 입니다 — 에이전트를 먼저 저장하세요`, true);
+    say(gen, `${name}: 폼은 ${formVersion}, 저장된 선언은 ${saved} 입니다 — 에이전트를 먼저 저장하세요`, true);
     return null;
   }
   return saved;
@@ -819,16 +823,16 @@ $("#materials-load").addEventListener("click", async () => {
   const name = agentName();
   if (!name) return status("에이전트 이름을 먼저 적거나 불러오세요", true);
   const gen = agentGeneration;
-  if (!(await savedVersionOrRefuse(name)) || gen !== agentGeneration) return;
+  if (!(await savedVersionOrRefuse(name, gen)) || gen !== agentGeneration) return;
   try {
     const found = await api.materials(name);
     if (gen !== agentGeneration) return;
     $("#agent-materials tbody").replaceChildren();
     Object.entries(found.files).forEach(([path, content]) => addMaterialRow(path, content));
     showMaterialProblems();
-    status(`${name}@${found.version} 재료 ${Object.keys(found.files).length}개`);
+    say(gen, `${name}@${found.version} 재료 ${Object.keys(found.files).length}개`);
     await refreshImage(name, gen);
-  } catch (err) { report(err); }
+  } catch (err) { sayError(gen, err); }
 });
 
 materialsForm.addEventListener("submit", async (event) => {
@@ -837,7 +841,7 @@ materialsForm.addEventListener("submit", async (event) => {
   if (!name) return status("에이전트 이름을 먼저 적거나 불러오세요", true);
   if (!showMaterialProblems()) return;
   const gen = agentGeneration;
-  const version = await savedVersionOrRefuse(name);
+  const version = await savedVersionOrRefuse(name, gen);
   if (!version || gen !== agentGeneration) return;
   const rows = materialRows();
   try {
@@ -845,33 +849,33 @@ materialsForm.addEventListener("submit", async (event) => {
       // 빈 집합을 PUT 하면 그 버전이 "재료 없음" 으로 굳어 나중에 재료를 넣지 못한다 — 비우기는 삭제다
       if (!confirm(`${name}@${version} 의 재료를 비울까요? 이 버전에 다른 재료는 다시 넣을 수 없습니다`)) return;
       await api.deleteMaterials(name);
-      status(`재료 비움: ${name}@${version}`);
+      say(gen, `재료 비움: ${name}@${version}`);
     } else {
       const saved = await api.saveMaterials(name, Object.fromEntries(rows));
-      status(`재료 저장됨: ${name}@${saved.version} (${Object.keys(saved.files).length}개)`);
+      say(gen, `재료 저장됨: ${name}@${saved.version} (${Object.keys(saved.files).length}개)`);
     }
     await refreshImage(name, gen);
     checkDeployable(); // 재료가 생기면 이 에이전트를 쓰는 그래프는 굽기 전까지 배포할 수 없다
-  } catch (err) { if (gen === agentGeneration) showApiFindings("#material-findings", err); report(err); }
+  } catch (err) { if (gen === agentGeneration) showApiFindings("#material-findings", err); sayError(gen, err); }
 });
 
 $("#image-build").addEventListener("click", async () => {
   const name = agentName();
   if (!name) return status("에이전트 이름을 먼저 적거나 불러오세요", true);
   const gen = agentGeneration;
-  if (!(await savedVersionOrRefuse(name)) || gen !== agentGeneration) return;
+  if (!(await savedVersionOrRefuse(name, gen)) || gen !== agentGeneration) return;
   try {
     const submitted = await api.buildImage(name);
     if (gen !== agentGeneration) return;
     showImage(submitted);
-    status(`빌드 제출: ${name}`);
+    say(gen, `빌드 제출: ${name}`);
     const tick = async () => {
       const record = await refreshImage(name, gen); // 에이전트가 바뀌면 null — 폴링도 멈춘다
       if (record && record.status === "building") setTimeout(tick, 2000);
-      else if (record) { status(`${name} 빌드: ${record.status}`, record.status === "failed"); checkDeployable(); }
+      else if (record) { say(gen, `${name} 빌드: ${record.status}`, record.status === "failed"); checkDeployable(); }
     };
     setTimeout(tick, 1000);
-  } catch (err) { report(err); }
+  } catch (err) { sayError(gen, err); }
 });
 
 // --- 배포 (#243) ----------------------------------------------------------------
