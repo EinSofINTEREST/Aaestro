@@ -192,7 +192,13 @@ connection permission. A binding may target a graph or agent of any group.
    the mapped one, the gateway moves the map. The closed session is summarized when a `compactor` is
    declared; the new session carries that summary (or the last turns of the old one) in `history_key`.
    A message to a session that is closed with no successor (or unknown to the channel token) makes the
-   gateway open one new session, once, and send there.
+   gateway open one new session, once, and send there — on its first send only. The gateway writes the session a
+   message is sent to on its inbox row (`session_id`) **before** the post, and a resend goes to that session, not to
+   the conversation's current map (the control plane's `message_id` check covers the given session and the
+   sessions that took over from it, not a session another message opened). A resend whose session is closed with no
+   successor or answers `401` opens no new session: the message stays `pending` (WARN `channel session of an earlier
+   send is gone, message left pending`) and the cap below settles it. A vanished deployment still switches a resend
+   to a new session — that answer means the message's turn ended `ignored` without a run.
 6. **Answers.** A graph target's run result is delivered as in step 9. An agent target is a direct
    task per turn; when the turn is done the gateway reads the answer from the session — the assistant turn of
    that run, made from the output value under `reply_key`. The check is a poll (every 5 seconds at first, then
@@ -216,6 +222,13 @@ connection permission. A binding may target a graph or agent of any group.
    `The request could not be completed (<error code>).`. The code appears only when it is a known
    Aaestro code. Nothing else — no message, details or text — is sent (a missing target has its own notice, step 7).
    Another graph binding sends no failure notice. Whatever the permanent result, the message is marked done, so a restart does not replay failures.
+   A resend (Pending recovery) that is answered `ignored` because the queued submission of the message failed
+   permanently while its answer was lost is a failure too: when the binding's `followup` is not `ignore` and the
+   turn is a user turn (read from `GET /v1/sessions/{id}`), the gateway logs ERROR `channel message failed`
+   (`result` `ignored`, no code), counts `inbound`/`failed` and sends the notice without a code under the same rule.
+   When the turn already has a watch (the first handling was answered `queued`), the watch sends that notice
+   instead, so the conversation gets it once. With `followup: ignore` an intended drop and a failed
+   submission look the same, so the message is closed as handled.
 9. **Run results** (#1081). When the binding declares `deliver`, the run of a message (also one the
    control plane already had, a replay) is recorded as watched. A separate task asks the control plane
    `GET /v1/runs/{run_id}` for every watched run — every 5 seconds for the first minute of a run's
@@ -264,40 +277,44 @@ connection permission. A binding may target a graph or agent of any group.
 - **Pending recovery.** Messages still `pending` in the store are processed again at start and then
   every 60 seconds while the gateway runs (`PENDING_RETRY_INTERVAL_S` — one handling makes at most twelve
   calls: creating a session and posting, plus the create and post of the redeploy switch, three attempts each —
-  so a message knocks on the control plane at most twelve times a minute). A message already queued
+  so a message knocks on the control plane at most twelve times a minute; an `ignored` answer adds one session read). A message already queued
   or being handled is not queued again, and requeued messages go in the order they were received and pass
   the same per-conversation order lock. Limit: while an earlier message of a conversation is `pending`, a
   later one of the same conversation can be handled first. A message still `pending` an hour after it
   was received (`PENDING_MAX_AGE_S` — counted from the inbox `received_at`, written with the store clock, so
   a restart does not start the count again and an old message never becomes a late run after a restart) is
-  not sent again — at start and while running alike (messages queued or being handled are left out). Before
-  closing it the gateway checks whether the control plane already took it: with no session mapped for the
-  conversation it was never accepted and is closed without a lookup; otherwise it reads the mapped session
-  (`GET /v1/sessions/{id}`, one call per such message per cycle) and looks for the turn with the message's
-  `message_id`. If the turn exists the message is **not** a failure: the gateway puts the same watch as the
-  normal path on it (the result goes back to the original conversation), marks it done and counts it
-  `inbound`/`completed` like a handled message (INFO `channel message pending too long was accepted, closed`).
-  If there is no turn it is closed as failed (ERROR
+  not sent again — at start and while running alike (messages queued or being handled are left out). A requeued
+  message that passes the hour while it waits for a worker or its conversation's lock, or between post
+  retries, is checked again right before every post attempt and is not posted either; it goes to the same check
+  (a newly received message is not re-checked). Before closing it the gateway checks whether the control plane
+  already took it: with no session recorded on its inbox row it was never sent and is closed without a lookup;
+  otherwise it reads the session it was first sent to (`GET /v1/sessions/{id}`, one call per such message per
+  cycle) and looks for the turn with the message's `message_id`. If the turn exists the message is **not** a
+  failure: the gateway puts the same watch as the normal path on it (the result goes back to the original
+  conversation), marks it done and counts it `inbound`/`completed` like a handled message (INFO `channel message
+  pending too long was accepted, closed`). A user turn that ended `ignored` without a run under a `followup` other
+  than `ignore` is a failed submission: it is closed as failed (ERROR `channel message failed`, `result`
+  `ignored`) with the notice without a code (left to the turn's watch when it has one, so it is sent once). If there is no turn it is closed as failed (ERROR
   `channel message pending too long, closed`, `error_code` `TO_001`, counted
   `inbound`/`failed`), with the failure notice of step 8 under the same rule (agent targets, graph
   bindings that declare `deliver: [run_failed]`). Any failure of the check (the map cannot be read, or the session
   lookup fails for any reason — unreachable control plane, 401, any other error) is a failed check: nothing is closed or sent: WARN
-  `channel pending message not checked` and the next cycle checks again — with no cap of its own. Limit:
-  the check reads the mapped session only and does not follow a carry chain forward (the id of the session that
-  took over is the control plane's internal carry id, which the gateway does not use). The gateway moves its map
-  to the session a message landed in, so this misses a message whose map move failed or whose answer was lost
-  while the session was carried, and a message whose answer was lost while another message of the same
-  conversation moved the map to a replacement session (a redeploy or a vanished session) — such a message is
-  closed as failed although an earlier or later session holds its turn. If closing cannot be recorded,
+  `channel pending message not checked` and the next cycle checks again — with no cap of its own (a recorded
+  session that answers `401` keeps the message `pending` and checked every cycle). Limit: the check reads the
+  session the message was first sent to and does not follow a carry chain forward (the id of the session that
+  took over is the control plane's internal carry id, which the gateway does not use). It misses a message whose
+  own post carried a quiet session over, so its turn is in the session that took over, and whose answers were all
+  lost — such a message is closed as failed although the later session holds its turn. A resend before the hour
+  does find that turn (the control plane follows the chain). If closing cannot be recorded,
   nothing is sent and the next cycle checks again; a message that another handling finished in the meantime
   is left as it is (the close only changes a row that is still `pending`). A failed requeue cycle (the store cannot be read) is a WARN
   (`channel pending messages not retried`) and the watch loop goes on. The
   message is **idempotent in the control plane**: the `message_id` is derived from the platform message, so posting
   it again answers with the turn that exists and no second run (or direct task) starts. The map from
-  the conversation to the session is written before the message is sent. If the map cannot be written, or
-  the delivery watch (below) cannot be recorded after the message went in, the message is left `pending`
-  (ERROR `channel session not recorded, message left pending` / `channel delivery not recorded, message left pending`)
-  and the next requeue cycle posts it again to the same session.
+  the conversation to the session, and the session on the message's inbox row, are written before the message is
+  sent. If either cannot be written, or the delivery watch (below) cannot be recorded after the message went in,
+  the message is left `pending` (ERROR `channel session not recorded, message left pending` / `channel delivery not
+  recorded, message left pending`) and the next requeue cycle posts it again to the same session.
 - **Retries.** Creating a session and posting a message retry any retryable failure, whatever its category (three
   attempts — the `message_id` makes the repeat safe; a session created by a lost response stays empty). When they
   are used up the message stays `pending` (step 8). Reply
@@ -379,8 +396,14 @@ All settings come from the environment; the process reads no config file. An unk
 | `AAESTRO_LOG_LEVEL` / `AAESTRO_LOG_FORMAT` | no | Log level (default `INFO`) and format (`json` is the default; any other value gives pretty console output) |
 | each declared `secrets.app` / `secrets.bot` key | yes | The platform credentials. A missing one stops startup with `CFG_002` (key names only) |
 
-**Upgrading from a gateway before sessions (#1166).** The store schema changed (inbox `conversation_key` →
-`session_key`; the `conversations` table became `sessions` and `turn_watches`) and there is no migration:
+**Upgrading from a gateway before sessions (#1166).** Prerequisite: set `orchestrator.session_store` on the
+control plane to a persistent file path **before** starting the upgraded control plane. Without it the control
+plane opens no session routes (WARN `conversation sessions disabled — orchestrator.session_store is not set` at its
+start), the channel token gets `401` on `POST /v1/sessions`, and every message fails permanently: ERROR `channel
+message failed` (`error_code` `ACC_001`, `http_status` `401`), counted `inbound`/`failed`, with the failure notice of
+step 8 where that rule applies — the same signs as a wrong channel token. Nothing piles up as `pending`.
+The store schema changed (inbox `conversation_key` → `session_key` and a new `session_id` column; the
+`conversations` table became `sessions` and `turn_watches`) and there is no migration:
 stop the gateway and **delete the store file** (the path in `AAESTRO_CHANNEL_STORE`, `/var/lib/aaestro/channels.db` in the image)
 before starting the new one. Messages still `pending` in the old file are lost, and the de-duplication of
 the old delivery keys starts over. Upgrade the control plane first — the gateway needs its session routes and the narrower channel scope.
@@ -516,7 +539,11 @@ is disabled for the app, startup fails with `CFG_002`.
 - A watched session, turn or run that answers `401` (or `NF_001`) is treated as gone and its watch is closed — at the end of
   the poll cycle. The control plane answers the same `401` when the channel token itself is refused (a wrong or rotated token), so the
   gateway cannot tell a vanished session from a refused token. If **every** answer of a cycle is `401`, it takes it for a token problem and closes
-  nothing (ERROR `channel token refused for every watch, nothing closed`); only a cycle with at least one non-`401` answer closes its `401` watches.
+  nothing (ERROR `channel token refused for every watch, nothing closed`); only a cycle with at least one answer that
+  proves the token closes its `401` watches — a check that succeeded, or a typed control plane `4xx` other than
+  `401` / `403` (`NF_001`, `GRAPH_006`, … come only after the token passed; a formless `4xx`, such as a proxy page,
+  does not count). A timeout, a connection failure, a `5xx`, a
+  response of an unexpected shape or a defect in the check proves nothing.
   Limit: with a single watch, a vanished run or session is not closed either and keeps being asked at the backoff interval.
 - An agent's answer is read from the session by polling, so it can arrive up to the poll interval (5 seconds at
   first, up to 60) after the task ends.
@@ -526,8 +553,8 @@ is disabled for the app, startup fails with `CFG_002`.
 - Approval buttons only approve or reject; editing state from a conversation is not offered.
 - Finished rows are pruned: right after start and then hourly, rows older than 7 days are deleted — `done`
   inbox rows, `sent` / `failed` / `closed` run deliveries, and `sent` / `failed` gate notices (a notice of a
-  run still watched is kept), `sent` / `failed` / `closed` turn watches, and `sessions` map rows that were not used for 7 days (the
-  next message of that conversation opens a new session). The run delivery and turn watch rows are
+  run still watched is kept), `sent` / `failed` / `closed` turn watches, and `sessions` map rows that were not used for 7 days and whose
+  conversation has no `pending` message (the next message of that conversation opens a new session). The run delivery and turn watch rows are
   kept while a message older than that is still `pending`, because the check before closing it (Pending
   recovery) can put its watch on again. A running gateway settles a message an hour after receiving it, so
   such a message is left only by a gateway that was down longer than that or that cannot check or record the close. `pending`, `watching`, `retry` and `sending` rows are never

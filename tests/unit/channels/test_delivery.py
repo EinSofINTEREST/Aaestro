@@ -879,3 +879,69 @@ async def test_turn_watch_of_a_session_answered_401_is_closed(
     assert await store.watched_turns("ops") == []
     assert [w.run_id for w in await store.watched("ops")] == ["ch-ok"]
     assert adapter.sent == []
+
+
+def _timed_out() -> AaestroError:
+    return AaestroError(category=ErrorCategory.TIMEOUT, code=ErrorCode.NET_002, message="slow",
+                        retryable=True)  # fmt: skip
+
+
+def _gateway_down() -> AaestroError:
+    return AaestroError(category=ErrorCategory.NETWORK, code=ErrorCode.NET_001, message="down",
+                        retryable=True, details={"http_status": "503"})  # fmt: skip
+
+
+def _bad_shape() -> AaestroError:
+    return AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.GRAPH_001, message="shape")
+
+
+def _proxy_not_found() -> AaestroError:
+    # control_client 가 형식 없는 4xx (앞단 프록시 페이지) 에 만드는 것
+    return AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.GRAPH_001,
+                        message="failed", details={"http_status": "404"})  # fmt: skip
+
+
+def _typed_conflict() -> AaestroError:
+    return AaestroError(category=ErrorCategory.GRAPH, code=ErrorCode.GRAPH_006, message="state",
+                        details={"http_status": "409"})  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("other", "closed"),
+    [
+        (_timed_out, False),
+        (_gateway_down, False),
+        (_bad_shape, False),
+        (_proxy_not_found, False),
+        (lambda: RuntimeError("bug"), False),
+        (_typed_conflict, True),  # 인증을 지나야 나오는 typed 응답 — 토큰은 통한다
+    ],
+    ids=[
+        "timeout",
+        "gateway-503",
+        "unexpected-shape",
+        "formless-404",
+        "unexpected-exception",
+        "typed-409",
+    ],
+)
+async def test_watch_answered_401_is_closed_only_when_another_check_authenticated(
+    store, plane, control, metrics, monkeypatch, other, closed
+):
+    """401 감시를 닫는 근거는 인증에 성공한 확인뿐이다 — timeout · 네트워크 · 결함은 아니다."""
+    await submitted(store, plane, control, metrics)
+    await store.watch("ops", "ch-other", "c1", False, "9")
+    plane.answers[RUN] = UNAUTHORIZED
+    real_get_run = control.get_run
+
+    async def get_run(run_id: str) -> dict[str, object]:
+        if run_id == "ch-other":
+            raise other()
+        return await real_get_run(run_id)
+
+    monkeypatch.setattr(control, "get_run", get_run)
+    await gateway(FakeAdapter(), store, control, metrics).poll_runs()
+
+    watched = {w.run_id for w in await store.watched("ops")}
+    assert (RUN not in watched) is closed
+    assert "ch-other" in watched

@@ -445,3 +445,22 @@ async def test_prune_old_sent_deliveries_stay_while_an_old_message_is_still_pend
 
     assert table_count(store, "run_deliveries") == kept
     assert table_count(store, "turn_watches") == kept // 2
+
+
+@pytest.mark.parametrize(("inbox_state", "kept"), [("pending", 1), ("done", 0)])
+async def test_prune_old_session_map_stays_while_its_conversation_has_a_pending_message(
+    aging, inbox_state, kept
+):
+    """pending 메시지가 있는 대화의 매핑은 오래돼도 남는다 — 지우면 그 대화의 세션 연속이 끊긴다."""
+    store, now = aging
+    await store.claim_session("ops", "c1", "s-1")
+    await store.claim_session("ops", "c2", "s-2")  # pending 이 없는 대화 — 지운다
+    await store.record("ops", message("c1:1"))
+    if inbox_state == "done":
+        await store.mark_done("ops", "c1:1")
+    now[0] = FIXED + RETENTION + timedelta(seconds=1)
+
+    await store.prune("ops", RETENTION)
+
+    assert table_count(store, "sessions") == kept
+    assert (await store.session_for("ops", "c1") == "s-1") is bool(kept)

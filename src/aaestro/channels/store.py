@@ -69,6 +69,7 @@ CREATE TABLE IF NOT EXISTS inbox (
     button           TEXT,
     status           TEXT NOT NULL,
     received_at      TEXT NOT NULL,
+    session_id       TEXT,
     UNIQUE (channel, delivery_key)
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -115,8 +116,8 @@ CREATE TABLE IF NOT EXISTS gate_notices (
 CREATE INDEX IF NOT EXISTS gate_notices_by_run ON gate_notices (channel, run_id, signature);
 """
 # 정리 규칙 (prune): done inbox · 끝난 (sent · failed · closed) run_deliveries · turn_watches ·
-# 끝난 gate_notices · 쓰이지 않은 sessions 만 보존 기간 뒤 지운다. pending · watching · retry ·
-# sending 은 재시작이 이어받는다.
+# 끝난 gate_notices · 쓰이지 않고 pending 메시지도 없는 sessions 만 보존 기간 뒤 지운다.
+# pending · watching · retry · sending 은 재시작이 이어받는다.
 
 
 def _add_missing_button_column(conn: sqlite3.Connection) -> None:
@@ -352,6 +353,47 @@ class ChannelStore:
         )
         return changed > 0
 
+    async def set_delivery_session(self, channel: str, delivery_key: str, session_id: str) -> None:
+        """Record the session a pending message is sent to — written before the post.
+
+        재전송과 닫기 전 확인이 대화의 **지금** 매핑이 아니라 이 세션을 쓴다 — 다른 메시지가 매핑을
+        옮겨도 같은 메시지가 다른 세션에 두 번째 턴 (run) 을 만들지 않게. pending 행만 바꾼다.
+        """
+        await self._run(
+            "delivery session could not be recorded",
+            channel,
+            lambda conn: conn.execute(
+                "UPDATE inbox SET session_id = ? "
+                "WHERE channel = ? AND delivery_key = ? AND status = ?",
+                (session_id, channel, delivery_key, PENDING),
+            ),
+        )
+
+    async def delivery_session(self, channel: str, delivery_key: str) -> str | None:
+        """The session a message was sent to (`set_delivery_session`), or None if never sent."""
+        row = await self._run(
+            "delivery session could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT session_id FROM inbox WHERE channel = ? AND delivery_key = ?",
+                (channel, delivery_key),
+            ).fetchone(),
+        )
+        return None if row is None or row["session_id"] is None else str(row["session_id"])
+
+    async def pending_since_before(self, channel: str, delivery_key: str, before: datetime) -> bool:
+        """Whether a message is still pending and was received before ``before`` (store clock)."""
+        row = await self._run(
+            "pending messages could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT 1 FROM inbox WHERE channel = ? AND delivery_key = ? AND status = ? "
+                "AND received_at < ?",
+                (channel, delivery_key, PENDING, before.isoformat()),
+            ).fetchone(),
+        )
+        return row is not None
+
     async def session_for(self, channel: str, session_key: str) -> str | None:
         """The session a conversation is mapped to, or None — a hit marks the mapping as used.
 
@@ -425,6 +467,18 @@ class ChannelStore:
                 row,
             ),
         )
+
+    async def turn_watched(self, channel: str, session_id: str, seq: int) -> bool:
+        """Whether a turn has a watch row in any state — the watch owns that turn's notice."""
+        row = await self._run(
+            "turn watches could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT 1 FROM turn_watches WHERE channel = ? AND session_id = ? AND seq = ?",
+                (channel, session_id, seq),
+            ).fetchone(),
+        )
+        return row is not None
 
     async def watched_turns(self, channel: str) -> list[TurnWatch]:
         """Turns still to check — watching, or a send the platform surely did not receive."""
@@ -617,8 +671,8 @@ class ChannelStore:
         """Delete finished rows older than ``retention``.
 
         끝난 행만 지운다 — 처리 중 · 재시도 · ``sending`` (재시작이 다시 보내지 않게 하는 표식) 은
-        남긴다. 다섯 표는 한 트랜잭션이다. 세션 매핑은 보존 기간 동안 쓰이지 않았을 때만 지운다 —
-        그 대화의 다음 메시지는 새 세션을 연다.
+        남긴다. 다섯 표는 한 트랜잭션이다. 세션 매핑은 보존 기간 동안 쓰이지 않았고 그 대화에
+        pending 메시지가 없을 때만 지운다 — 그 대화의 다음 메시지는 새 세션을 연다.
 
         Returns:
             Deleted rows of (inbox, run deliveries, gate notices, turn watches, session map).
@@ -660,9 +714,12 @@ class ChannelStore:
                     "AND d.run_id = gate_notices.run_id AND d.state IN (?, ?, ?))",
                     (channel, SENT, SEND_FAILED, cutoff, WATCHING, RETRY, SENDING),
                 ).rowcount
+                # pending 메시지가 남은 대화의 매핑은 남긴다 — 그 대화의 세션 연속을 끊지 않게
                 sessions = conn.execute(
-                    "DELETE FROM sessions WHERE channel = ? AND updated_at < ?",
-                    (channel, cutoff),
+                    "DELETE FROM sessions WHERE channel = ? AND updated_at < ? AND NOT EXISTS ("
+                    "SELECT 1 FROM inbox i WHERE i.channel = sessions.channel "
+                    "AND i.session_key = sessions.session_key AND i.status = ?)",
+                    (channel, cutoff, PENDING),
                 ).rowcount
                 conn.execute("COMMIT")
             except BaseException:

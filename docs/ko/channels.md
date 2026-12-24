@@ -175,7 +175,13 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    `idle_close_s` 가 지나도록 활동이 없던 세션은 control plane 이 닫고, 메시지는 이어받는 세션에 들어간다
    (응답의 `session_id`). 매핑된 것과 다르면 게이트웨이가 매핑을 옮긴다. 닫힌 세션은 `compactor` 를 선언했으면
    요약되고, 새 세션은 그 요약 (또는 앞 세션의 마지막 몇 턴) 을 `history_key` 에 싣는다. 이어받는 세션 없이 닫혔거나
-   (채널 토큰에게 모르는 세션이라 닫혀 있는 경우 포함) 한 세션에 보내면 게이트웨이가 새 세션을 한 번만 열어 거기로 보낸다.
+   (채널 토큰에게 모르는 세션이라 닫혀 있는 경우 포함) 한 세션에 보내면 게이트웨이가 새 세션을 한 번만 열어 거기로 보낸다 —
+   처음 보낼 때만이다. 게이트웨이는 메시지를 보낼 세션을 보내기 **전에** inbox 행 (`session_id`) 에 쓰고, 다시 보낼 때는
+   대화의 지금 매핑이 아니라 그 세션으로 보낸다 (control plane 의 `message_id` 중복 확인은 준 세션과 그것을 이어받은
+   세션만 보고, 다른 메시지가 연 세션은 보지 않는다). 다시 보낼 세션이 이어받는 세션 없이 닫혔거나 `401` 로 답하면 새 세션을
+   열지 않는다: 메시지는 `pending` 으로 남고 (WARN `channel session of an earlier send is gone, message left pending`)
+   아래 상한이 판정한다. 배포가 사라진 경우는 다시 보낼 때도 새 세션으로 갈아 끼운다 — 그 답은 이 메시지의 턴이 run 없이
+   `ignored` 로 끝났다는 뜻이다.
 6. **답.** 그래프 대상의 run 결과는 9 와 같이 전달한다. 에이전트 대상은 턴마다 direct 태스크이고, 턴이 done 이
    되면 게이트웨이가 세션에서 답을 읽는다 — 그 run 의 assistant 턴이고 `reply_key` 의 출력 값으로 만든다. 확인은
    폴링 (처음 5초 주기, 이후 9 처럼 느려진다) 이라 답이 폴링 간격만큼 늦을 수 있다. 본문은 3500자와 플랫폼 메시지
@@ -195,6 +201,10 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
    details · 본문 — 은 보내지 않는다 (대상 없음은 7 의 별도 안내). 다른 그래프 바인딩은 실패 안내를 보내지 않는다.
    영구 실패는 결과와 무관하게 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
+   응답을 잃은 사이 큐잉된 제출이 영구 실패해 재전송 (pending 복구) 이 `ignored` 를 받은 것도 실패다: 바인딩의
+   `followup` 이 `ignore` 가 아니고 그 턴이 user 턴이면 (`GET /v1/sessions/{id}` 로 읽는다) ERROR `channel message failed`
+   (`result` `ignored`, 코드 없음) 를 남기고 `inbound`/`failed` 로 세며, 같은 규칙으로 코드 없는 안내를 보낸다. 그 턴에
+   이미 감시가 있으면 (첫 처리가 `queued` 를 받았다) 안내는 감시가 보낸다 — 대화는 안내를 한 번 받는다. `followup: ignore` 에서는 의도된 무시와 제출 실패가 같아 보이므로 처리한 메시지로 닫는다.
 9. **run 결과** (#1081). 바인딩이 `deliver` 를 선언하면 메시지의 run (control plane 에 이미 있던 run,
    재처리도) 을 지켜볼 목록에 기록한다. 별도 태스크가 지켜보는 run 마다 control plane 에
    `GET /v1/runs/{run_id}` 를 묻는다 — 감시를 시작하고 첫 1분은 5초 주기, 그 뒤는 간격을 두 배씩 (10 · 20 · 40초,
@@ -238,26 +248,31 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   받지 않고 멈춘다.
 - **pending 복구.** 저장소에 `pending` 으로 남은 메시지는 기동 때와, 게이트웨이가 도는 동안 60초마다 다시 처리한다
   (`PENDING_RETRY_INTERVAL_S` — 한 번의 처리는 세션 만들기 · 보내기와 재배포 교체의 만들기 · 보내기가 각각 세 번이라
-  많아야 열두 번 부르므로 메시지 하나가 control plane 을 두드리는 것은 분당 열두 번까지다). 이미 큐에 있거나 처리 중인 메시지는 다시 넣지 않고, 다시 넣는 메시지는 받은 순서대로 들어가 같은 대화
+  많아야 열두 번 부르므로 메시지 하나가 control plane 을 두드리는 것은 분당 열두 번까지다. `ignored` 답은 세션 조회 한 번을 더한다). 이미 큐에 있거나 처리 중인 메시지는 다시 넣지 않고, 다시 넣는 메시지는 받은 순서대로 들어가 같은 대화
   순서 잠금을 지난다. 한계: 한 대화의 앞 메시지가 `pending` 인 동안 뒤 메시지가 먼저 처리될 수 있다. 받은 뒤 한 시간이
   지나도 `pending` 인 메시지 (`PENDING_MAX_AGE_S` — 저장소 시계로 기록한 inbox `received_at` 부터 잰다. 재시작해도 다시
   세지 않으므로 오래된 메시지가 재시작 뒤 늦게 run 이 되지 않는다) 는 기동 때든 도는 중이든 다시 보내지 않는다 (큐에 있거나 처리 중인 메시지는 빼고).
-  닫기 전에 control plane 이 이미 받았는지 확인한다: 그 대화의 세션 매핑이 없으면 보낸 적이 없으므로 조회 없이 닫는다. 있으면
-  매핑된 세션을 읽어 (`GET /v1/sessions/{id}`, 주기마다 그런 메시지 하나당 한 번) 그 메시지의 `message_id` 턴을 찾는다.
+  다시 넣은 메시지가 작업자 · 대화 잠금을 기다리거나 보내기 재시도 사이에 한 시간을 넘기면 보내기 시도마다 직전에 다시 보고
+  역시 보내지 않으며 같은 확인으로 간다 (새로 받은 메시지는 다시 보지 않는다).
+  닫기 전에 control plane 이 이미 받았는지 확인한다: inbox 행에 기록한 세션이 없으면 보낸 적이 없으므로 조회 없이 닫는다. 있으면
+  처음 보낸 그 세션을 읽어 (`GET /v1/sessions/{id}`, 주기마다 그런 메시지 하나당 한 번) 그 메시지의 `message_id` 턴을 찾는다.
   턴이 있으면 실패가 **아니다**: 정상 경로와 같은 감시를 걸고 (결과는 원래 대화로 간다) done 으로 닫으며 처리한 메시지처럼
-  `inbound`/`completed` 로 센다 (INFO `channel message pending too long was accepted, closed`). 턴이 없으면
+  `inbound`/`completed` 로 센다 (INFO `channel message pending too long was accepted, closed`). `followup` 이 `ignore` 가
+  아닌데 run 없이 `ignored` 로 끝난 user 턴은 제출 실패다: 실패로 닫고 (ERROR `channel message failed`, `result` `ignored`)
+  코드 없는 안내를 보낸다 (그 턴에 감시가 있으면 감시에 맡겨 한 번만 간다). 턴이 없으면
   실패로 닫는다 (ERROR `channel message pending too long, closed`, `error_code` `TO_001`, `inbound`/`failed` 로 센다).
   안내는 8 과 같은 규칙 (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보낸다. 확인의 모든 실패
   (매핑을 읽지 못함 · 세션 조회가 어떤 이유로든 실패 — control plane 에 닿지 못함 · 401 · 그 밖의 오류) 는 확인 실패다 — 닫지도 보내지도 않는다 — WARN `channel pending message not
-  checked` 를 남기고 다음 주기에 다시 본다 (따로 상한은 없다). 한계: 확인은 매핑된 세션만 보고 이어받은 세션 사슬을 앞으로
-  따라가지 않는다 (뒤를 이은 세션 id 는 control plane 내부의 carry id 라 게이트웨이가 쓰지 않는다). 게이트웨이는 메시지가 들어간 세션으로 매핑을
-  옮기므로 놓치는 것은 매핑 옮기기가 실패했거나 응답을 잃은 사이 세션이 이어진 메시지, 그리고 응답을 잃은 사이 같은 대화의 다른 메시지가
-  세션 교체 (재배포 · 사라진 세션) 로 매핑을 옮긴 메시지다 — 그 메시지는 앞 · 뒤 세션에 턴이 있어도 실패로 닫힌다.
+  checked` 를 남기고 다음 주기에 다시 본다 (따로 상한은 없다 — 기록한 세션이 `401` 로 답하면 메시지는 `pending` 으로 남아
+  주기마다 다시 확인된다). 한계: 확인은 처음 보낸 세션만 보고 이어받은 세션 사슬을 앞으로 따라가지 않는다 (뒤를 이은 세션 id 는
+  control plane 내부의 carry id 라 게이트웨이가 쓰지 않는다). 그래서 그 메시지 자신의 보내기가 조용한 세션을 넘겨 이어받은 세션에
+  턴이 생기고 응답을 모두 잃은 메시지를 놓친다 — 뒤 세션에 턴이 있어도 실패로 닫힌다. 한 시간 전의 재전송은 그 턴을 찾는다
+  (control plane 이 사슬을 따라간다).
   닫기를 기록하지 못하면 아무것도 보내지 않고 다음 주기에 다시 본다. 그 사이 다른 처리가 끝낸 메시지는 그대로 둔다 (닫기는 아직
   `pending` 인 행만 바꾼다). 재처리 한 주기의 실패 (저장소를 읽지 못함) 는 WARN (`channel pending messages not
   retried`) 으로 남기고 감시 루프는 계속 돈다. 메시지는 control plane 에서
   **멱등** 이다: `message_id` 가 플랫폼 메시지에서 유도되므로 다시 보내면 이미 있는 턴으로 답이 오고 run (또는
-  direct 태스크) 이 두 번 뜨지 않는다. 대화 → 세션 매핑은 메시지를 보내기 전에 쓴다. 매핑을 쓰지 못하거나 메시지가
+  direct 태스크) 이 두 번 뜨지 않는다. 대화 → 세션 매핑과 메시지의 inbox 행의 세션은 메시지를 보내기 전에 쓴다. 둘 중 하나를 쓰지 못하거나 메시지가
   들어간 뒤 감시 (아래) 를 기록하지 못하면 메시지를 `pending` 으로 둔다 (ERROR `channel session not recorded,
   message left pending` / `channel delivery not recorded, message left pending`). 다음 재처리 주기가 같은 세션에 다시 보낸다.
 - **재시도.** 세션 만들기와 메시지 보내기는 retryable 실패를 카테고리와 무관하게 재시도한다 (세 번 — `message_id` 가 반복을
@@ -336,8 +351,13 @@ volumes:
 | `AAESTRO_LOG_LEVEL` / `AAESTRO_LOG_FORMAT` | 아니오 | 로그 레벨 (기본 `INFO`) 과 형식 (기본 `json`, 다른 값은 콘솔용 pretty 출력) |
 | 선언한 `secrets.app` / `secrets.bot` 키 | 예 | 플랫폼 자격. 빠지면 `CFG_002` 로 기동이 멈춘다 (키 이름만 싣는다) |
 
-**세션 이전 게이트웨이에서 올릴 때 (#1166).** 저장소 스키마가 바뀌었고 (inbox `conversation_key` →
-`session_key`, `conversations` 표는 `sessions` · `turn_watches` 로) 이전 도구는 없다: 게이트웨이를 멈추고
+**세션 이전 게이트웨이에서 올릴 때 (#1166).** 선행 조건: 올린 control plane 을 띄우기 **전에** control plane 의
+`orchestrator.session_store` 를 영속 파일 경로로 설정한다. 없으면 control plane 은 세션 라우트를 열지 않고 (기동 때 WARN
+`conversation sessions disabled — orchestrator.session_store is not set`), 채널 토큰은 `POST /v1/sessions` 에서 `401` 을
+받아 모든 메시지가 영구 실패한다: ERROR `channel message failed` (`error_code` `ACC_001`, `http_status` `401`),
+`inbound`/`failed` 계수, 그 규칙이 맞는 곳에서 8 의 실패 안내 — 틀린 채널 토큰과 같은 신호다. `pending` 으로 쌓이지는 않는다.
+저장소 스키마가 바뀌었고 (inbox `conversation_key` → `session_key` 와 새 `session_id` 열, `conversations` 표는
+`sessions` · `turn_watches` 로) 이전 도구는 없다: 게이트웨이를 멈추고
 **저장소 파일을 지운** 뒤 (`AAESTRO_CHANNEL_STORE` 의 경로, 이미지에서는 `/var/lib/aaestro/channels.db`) 새 것을
 띄운다. 옛 파일에 `pending` 으로 남은 메시지는 사라지고 옛 delivery key 의 중복 제거는 처음부터 다시 시작한다. control plane 을 먼저
 올린다 — 게이트웨이는 세션 라우트와 좁아진 채널 범위가 필요하다.
@@ -459,7 +479,10 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 - 세션 · 턴 · run 감시가 `401` (또는 `NF_001`) 로 답하면 사라진 것으로 보고 주기 끝에 그 감시를 닫는다. 채널 토큰 자체가 거절돼도
   (틀리거나 바뀐 토큰) control plane 은 같은 `401` 로 답하므로 게이트웨이는 사라진 세션과 거절된 토큰을 구별하지 못한다.
   한 주기의 답이 **전부** `401` 이면 토큰 문제로 보고 아무것도 닫지 않는다 (ERROR `channel token refused for every watch,
-  nothing closed`). `401` 이 아닌 답이 하나라도 있는 주기에만 `401` 감시를 닫는다. 한계: 감시가 하나뿐이면 사라진 run · 세션도
+  nothing closed`). 토큰이 통했음을 보이는 답이 하나라도 있는 주기에만 `401` 감시를 닫는다 —
+  성공한 확인, 또는 `401` · `403` 이 아닌 control plane 의 typed `4xx` (`NF_001` · `GRAPH_006` … 은 토큰을 통과해야 나온다.
+  앞단 프록시 페이지 같은 형식 없는 `4xx` 는 치지 않는다).
+  timeout · 연결 실패 · `5xx` · 모양이 틀린 응답 · 확인의 결함은 근거가 아니다. 한계: 감시가 하나뿐이면 사라진 run · 세션도
   닫히지 않고 backoff 간격으로 계속 묻는다.
 - 에이전트의 답은 폴링으로 세션에서 읽으므로 태스크가 끝난 뒤 폴링 간격 (처음 5초, 최대 60초) 만큼 늦을 수 있다.
 - 지켜보는 service run 은 끝나지 않으므로 60초 간격으로 계속 지켜본다. 간격은 메모리에만 있어 게이트웨이를 재시작하면
@@ -467,8 +490,8 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
   늦을 수 있다.
 - 승인 버튼은 승인 · 반려만 한다. 대화에서 state 를 고치는 `edit` 는 제공하지 않는다.
 - 끝난 행은 정리한다: 시작 직후와 이후 한 시간마다 7일이 지난 행을 지운다 — `done` inbox 행, `sent` / `failed` /
-  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다), `sent` / `failed` / `closed` 턴 감시 행, 7일 동안 쓰이지 않은 `sessions` 매핑 행
-  (그 대화의 다음 메시지는 새 세션을 연다). 7일보다 오래 `pending` 으로 남은 메시지가 있으면 run 전달 · 턴 감시 행을 지우지 않는다 —
+  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다), `sent` / `failed` / `closed` 턴 감시 행, 7일 동안 쓰이지 않았고 그 대화에
+  `pending` 메시지가 없는 `sessions` 매핑 행 (그 대화의 다음 메시지는 새 세션을 연다). 7일보다 오래 `pending` 으로 남은 메시지가 있으면 run 전달 · 턴 감시 행을 지우지 않는다 —
   닫기 전 확인 (pending 복구) 이 그 감시를 다시 걸 수 있기 때문이다. 도는 게이트웨이는 받은 뒤 한 시간이 지난 메시지를
   판정하므로 그런 메시지는 그보다 오래 내려가 있었거나 확인 · 닫기를 기록하지 못한 게이트웨이에만 남는다. `pending` · `watching` · `retry` · `sending` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
   (Slack 봉투 재시도는 몇 분, Telegram 은 확인한 update 를 다시 주지 않고 확인 안 된 것도 최대 24시간만 둔다) 보다

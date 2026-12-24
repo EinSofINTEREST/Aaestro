@@ -87,11 +87,13 @@ POST_RETRY 3번이라 많아야 12번 부르므로 메시지 하나가 control p
 PENDING_MAX_AGE_S = 3600.0
 """받은 뒤 (inbox ``received_at`` — 저장소 시계) 이만큼 지나도 pending 인 메시지는 다시 보내지
 않는다 — 재처리가 끝없이 control plane 을 두드리지 않고, 재시작 뒤 오래된 메시지가 늦게 run 이
-되지 않게. 닫기 전에 매핑된 세션에 그 ``message_id`` 의 턴이 있는지 확인해 있으면 감시를 걸고
-done, 없으면 실패로 닫는다 (`_settle_stale`). 재시작해도 다시 세지 않는다. 확인은 매핑된 세션만
-본다 — 이어받은 세션은 따라가지 않는다 (뒤 세션 id 는 control plane 내부의 carry_id 라 게이트웨이가
-쓰지 않는다). 그래서 응답을 잃은 사이 같은 대화의 다른 메시지가 세션 교체 (재배포 · 사라진 세션) 로
-매핑을 옮겼으면, 옛 세션에 턴이 있어도 실패로 닫힌다."""
+되지 않게. 큐에 넣은 뒤 (작업자 · 대화 잠금 대기, 재시도 중) 상한을 넘긴 재처리 메시지도 보내기
+직전에 다시 보고 보내지 않는다. 닫기 전에 그 메시지를 처음 보낸 세션 (inbox ``session_id``) 에
+그 ``message_id`` 의 턴이 있는지 확인해 있으면 감시를 걸고 done, 없으면 실패로 닫는다
+(`_settle_stale`). 재시작해도 다시 세지 않는다. 확인은 처음 보낸 세션만 본다 — 이어받은 세션은
+따라가지 않는다 (뒤 세션 id 는 control plane 내부의 carry_id 라 게이트웨이가 쓰지 않는다). 그래서
+그 메시지 자신의 보내기가 조용한 세션을 넘겨 이어받은 세션에 턴이 생기고 응답을 모두 잃었으면
+실패로 닫힌다."""
 TRUNCATED_MARK = "\n(truncated)"
 """run 결과 · direct 회신이 ``MAX_REPLY_CHARS`` · 플랫폼 한도 (``fits``) 를 넘어 잘렸다는 표시."""
 RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
@@ -146,6 +148,36 @@ def _refused(err: AaestroError) -> bool:
 def _unknown_run(err: AaestroError) -> bool:
     """채널 토큰에 보이지 않는 run — 없거나 (``NF_001``) 모르는 run 의 401 (#1080 의 run 범위)."""
     return err.code == ErrorCode.NF_001 or _refused(err)
+
+
+def _authenticated(err: AaestroError) -> bool:
+    """채널 토큰이 통한 control plane 의 답인가 — 401 · 403 이 아닌 typed 4xx 만 (인증 뒤에 나온다).
+
+    timeout · 연결 실패 · 5xx (앞단 프록시 · 내부 오류) · 응답 모양 오류는 토큰을 증명하지 않는다.
+    형식 없는 4xx (앞단 프록시의 404 · 429 등) 는 control_client 가 ``GRAPH_001`` 로 만든다 — 그
+    코드는 근거로 치지 않는다 (typed ``GRAPH_001`` 도 빠진다 — 닫지 않는 쪽으로만 틀린다).
+    """
+    status = err.details.get("http_status")
+    return (
+        isinstance(status, str)
+        and status.isdigit()
+        and 400 <= int(status) < 500
+        and status not in ("401", "403")
+        and err.code != ErrorCode.GRAPH_001
+    )
+
+
+def _failed_submission(turn: dict[str, Any], followup: str) -> bool:
+    """run 없이 ignored 로 끝난 user 턴이 영구 제출 실패인가 (control plane ``_give_up``).
+
+    followup 이 ignore 면 의도된 무시와 구별할 수 없어 실패로 보지 않는다 (steer 의 무시는 role 이
+    steer 다).
+    """
+    return followup != "ignore" and turn.get("role") == "user" and turn.get("state") == IGNORED_TURN
+
+
+class _PastCap(Exception):  # noqa: N818 — 예외가 아니라 갈림길의 신호다
+    """재처리 메시지가 보내기 직전에 상한을 넘겼다 — 보내지 않고 `_settle_stale` 로 간다."""
 
 
 def _unexpected_shape() -> AaestroError:
@@ -227,6 +259,8 @@ class Gateway:
         # 큐에 넣을 때 더하고 처리가 끝나면 (어떤 결말이든) 뺀다.
         # shortcut: 프로세스 메모리, 게이트웨이를 여럿 띄우려면 저장소 임대로
         self._inflight: set[str] = set()
+        # 그중 재처리가 다시 넣은 것 — 보내기 직전에 상한을 다시 본다 (새 메시지는 보지 않는다)
+        self._requeued: set[str] = set()
         self._queue: asyncio.Queue[InboundMessage] = asyncio.Queue()
         # 대화 (session_key) 마다의 순서 잠금과 기다리는 수 — 쓰이지 않게 되면 지운다
         self._order: dict[str, tuple[asyncio.Lock, int]] = {}
@@ -311,20 +345,22 @@ class Gateway:
             if key in stale:
                 await self._settle_stale(message)
             else:
+                self._requeued.add(key)
                 self._enqueue(message)
 
     async def _settle_stale(self, message: InboundMessage) -> None:
         """Close a message pending past the cap — watched if its turn exists, failed if not.
 
-        매핑이 없으면 보낸 적이 없다 — 조회 없이 실패로 닫는다. 매핑된 세션에 같은 ``message_id``
-        의 턴이 있으면 접수된 것이다 — 정상 경로 (`_converse`) 와 같이 감시를 걸고 done 으로 닫는다
-        (실패 계수 · 안내 없음). 세션 조회의 모든 실패 (매핑 읽기 · control plane · 401) 는 확인
-        실패다 — 닫지도 보내지도 않고 다음 주기에 다시 본다.
+        처음 보낸 세션 (inbox ``session_id`` — 보내기 전에 쓴다) 이 없으면 보낸 적이 없다 — 조회
+        없이 실패로 닫는다. 그 세션에 같은 ``message_id`` 의 턴이 있으면 접수된 것이다 — 정상 경로
+        (`_converse`) 와 같이 감시를 걸고 done 으로 닫는다 (실패 계수 · 안내 없음). 턴이 run 없이
+        ignored 로 끝난 영구 제출 실패면 (`_failed_submission`) 실패로 닫는다. 조회의 모든 실패
+        (저장소 · control plane · 401) 는 확인 실패다 — 닫지도 보내지도 않고 다음 주기에 다시 본다.
         """
         name, key = self._channel.name, message.delivery_key
         log = self._log.bind(chat=message.chat, platform_user=message.user)
         try:
-            session_id = await self._store.session_for(name, message.session_key)
+            session_id = await self._store.delivery_session(name, key)
             view = None if session_id is None else await self._control.get_session(session_id)
         except AaestroError as err:
             log.warning("channel pending message not checked", error_code=err.code)
@@ -341,6 +377,15 @@ class Gateway:
                         error_code=_unexpected_shape().code)  # fmt: skip
             return
         binding = self._channel.spec.binding_for(message.chat, message.is_direct)
+        if binding is not None and _failed_submission(turn, binding.followup):
+            try:
+                watched = await self._store.turn_watched(name, session_id, seq)
+            except AaestroError as err:
+                log.warning("channel pending message not checked", error_code=err.code)
+                return
+            # 그 턴의 감시가 있으면 안내는 감시가 보낸다 — 같은 턴에 두 번 가지 않게
+            await self._expire(message, code=None, notify=not watched)
+            return
         outcome = {"session_id": session_id, "seq": seq, "run_id": run_id}
         # `_converse` 가 submitted · queued 결과에만 감시를 거는 것과 같은 턴 (user, ignored 아님)
         accepted = turn.get("role") == "user" and turn.get("state") != IGNORED_TURN
@@ -359,10 +404,13 @@ class Gateway:
             log.info("channel message pending too long was accepted, closed", session_id=session_id)
             self._counters[INBOUND, COMPLETED].inc()
 
-    async def _expire(self, message: InboundMessage) -> None:
-        """Close a stale message that never reached a session as failed (lasting-failure notice).
+    async def _expire(
+        self, message: InboundMessage, *, code: str | None = ErrorCode.TO_001, notify: bool = True
+    ) -> None:
+        """Close a stale message that never reached a run as failed (lasting-failure notice).
 
-        마지막으로 남은 원인은 기록되지 않는다 — 기다리다 끝난 것이라 ``TO_001`` 로 센다. 닫기를
+        세션에 닿지 못한 메시지는 마지막으로 남은 원인이 기록되지 않는다 — 기다리다 끝난 것이라
+        ``TO_001`` 로 센다. 제출이 영구 실패한 턴은 원인 코드를 모르므로 ``code=None`` 이다. 닫기를
         먼저 기록하고 안내한다 — 기록하지 못하면 안내도 하지 않고 다음 주기에 다시 닫는다. 그 사이
         다른 처리가 끝내 pending 이 아니면 아무것도 남기지 않는다 (조건부 갱신).
         """
@@ -374,15 +422,19 @@ class Gateway:
             return
         if not closed:
             return
-        log.error("channel message pending too long, closed", error_code=ErrorCode.TO_001)
+        if code is None:
+            log.error("channel message failed", result=IGNORED_TURN)
+        else:
+            log.error("channel message pending too long, closed", error_code=code)
         self._counters[INBOUND, FAILED].inc()
         binding = self._channel.spec.binding_for(message.chat, message.is_direct)
         if (
-            message.button is None
+            notify
+            and message.button is None
             and binding is not None
             and (binding.target.agent is not None or "run_failed" in binding.deliver)
         ):
-            await self._notify_failure(message, ErrorCode.TO_001, log)
+            await self._notify_failure(message, code, log)
 
     def _storable(self, message: InboundMessage) -> bool:
         """Refuse a message that cannot be stored or sent (a lone surrogate) before recording.
@@ -408,6 +460,7 @@ class Gateway:
                 await self.handle(message)
             finally:
                 self._inflight.discard(message.delivery_key)
+                self._requeued.discard(message.delivery_key)
 
     async def handle(self, message: InboundMessage) -> None:
         """Handle one recorded message and mark it done — failures are logged and counted.
@@ -498,6 +551,9 @@ class Gateway:
         notify = kind == "agent" or "run_failed" in binding.deliver
         try:
             outcome = await self._post(message, binding, log)
+        except _PastCap:
+            await self._settle_stale(message)
+            return None
         except AaestroError as err:
             if err.code in NOT_DEPLOYED_CODES:
                 return await self._not_deployed(message, kind, str(name), err.code, log)
@@ -519,6 +575,33 @@ class Gateway:
             return None
         result = outcome["result"]
         log = log.bind(session_id=outcome["session_id"])
+        if result == IGNORED_TURN and binding.followup != "ignore":
+            # 응답을 잃은 사이 큐잉된 제출이 영구 실패했을 수 있다 — 턴의 role 로 가른다
+            try:
+                view = await self._control.get_session(outcome["session_id"])
+            except AaestroError as err:
+                log.error("channel message not confirmed, message left pending",
+                          error_code=err.code)  # fmt: skip
+                return None
+            turn = next(
+                (t for t in view.get("turns") or ()
+                 if isinstance(t, dict) and t.get("seq") == outcome["seq"]),
+                None,
+            )  # fmt: skip
+            if turn is not None and _failed_submission(turn, binding.followup):
+                try:
+                    watched = await self._store.turn_watched(
+                        self._channel.name, outcome["session_id"], outcome["seq"]
+                    )
+                except AaestroError as err:
+                    log.error("channel message not confirmed, message left pending",
+                              error_code=err.code)  # fmt: skip
+                    return None
+                log.error("channel message failed", result=result)
+                # 그 턴의 감시가 있으면 안내는 감시가 보낸다 — 같은 턴에 두 번 가지 않게
+                if notify and not watched:
+                    await self._notify_failure(message, None, log)
+                return FAILED
         if result in ("submitted", "queued") and not await self._watch(
             message, binding, outcome, log
         ):
@@ -534,15 +617,21 @@ class Gateway:
     async def _post(
         self, message: InboundMessage, binding: Binding, log: Any
     ) -> dict[str, Any] | None:
-        """Send the message to the mapped session — opening, or once replacing, the session.
+        """Send the message to its session — opening, or once replacing, the session.
 
-        매핑된 세션이 닫혔고 이어받은 세션이 없거나 (``GRAPH_006``) 채널 토큰에 닫혀 있거나 (401 —
-        지워진 세션. 자격 오류 일반과 구별할 수 없다) 그 세션의 배포가 사라졌으면 (배포를 고르지
-        않은 바인딩만) 새 세션을 한 번만 만들어 갈아 끼운다.
+        처음 보내는 메시지는 대화의 매핑된 세션으로 가고, 보내기 **전에** 그 세션을 inbox 행에 쓴다.
+        다시 보내는 메시지 (그 기록이 있다) 는 그 세션으로 간다 — 다른 메시지가 매핑을 옮겼어도
+        (control plane 의 ``message_id`` 중복 확인은 준 세션과 이어받은 세션만 본다). 처음 보낼 때
+        세션이 닫혔고 이어받은 세션이 없거나 (``GRAPH_006``) 채널 토큰에 닫혀 있으면 (401 — 지워진
+        세션. 자격 오류 일반과 구별할 수 없다) 새 세션을 한 번만 만들어 갈아 끼운다. 다시 보낼 때는
+        새 세션을 열지 않고 pending 으로 둔다 — 응답을 잃은 앞 시도가 접수됐을 수 있고, 상한에서
+        `_settle_stale` 이 판정한다. 세션의 배포가 사라졌으면 (배포를 고르지 않은 바인딩만) 다시
+        보낼 때도 갈아 끼운다 — 그 답은 이 메시지의 턴이 run 없이 ignored 로 남았다는 뜻이다.
         """
         channel, key = self._channel.name, message.session_key
         try:
-            session_id = await self._store.session_for(channel, key)
+            recorded = await self._store.delivery_session(channel, message.delivery_key)
+            session_id = recorded or await self._store.session_for(channel, key)
         except AaestroError as err:
             log.error("channel session map not read, message left pending", error_code=err.code)
             return None
@@ -550,7 +639,8 @@ class Gateway:
             session_id = await self._map(message, binding.target, None, log)
             if session_id is None:
                 return None
-            return await self._send(session_id, message, binding, log)
+        if recorded is None and not await self._record_target(message, session_id, log):
+            return None
         try:
             return await self._send(session_id, message, binding, log)
         except AaestroError as err:
@@ -564,11 +654,35 @@ class Gateway:
             )
             if not (_session_gone(err) or redeployed):
                 raise
+            if recorded is not None and not redeployed:
+                log.warning("channel session of an earlier send is gone, message left pending",
+                            error_code=err.code)  # fmt: skip
+                return None
             log.warning("channel session is gone, opening a new one", error_code=err.code)
         replaced = await self._map(message, binding.target, session_id, log)
-        if replaced is None:
+        if replaced is None or not await self._record_target(message, replaced, log):
             return None
         return await self._send(replaced, message, binding, log)
+
+    async def _past_cap(self, message: InboundMessage) -> bool:
+        """Whether a requeued message passed ``PENDING_MAX_AGE_S`` (new ones are not checked)."""
+        if message.delivery_key not in self._requeued:
+            return False
+        cutoff = self._store.clock() - timedelta(seconds=PENDING_MAX_AGE_S)
+        return await self._store.pending_since_before(
+            self._channel.name, message.delivery_key, cutoff
+        )
+
+    async def _record_target(self, message: InboundMessage, session_id: str, log: Any) -> bool:
+        """Write the session a message is sent to before the post; False leaves it pending."""
+        try:
+            await self._store.set_delivery_session(
+                self._channel.name, message.delivery_key, session_id
+            )
+        except AaestroError as err:
+            log.error("channel session not recorded, message left pending", error_code=err.code)
+            return False
+        return True
 
     async def _map(
         self, message: InboundMessage, target: BindingTarget, old: str | None, log: Any
@@ -579,6 +693,9 @@ class Gateway:
         (감수). 매핑을 쓰지 못하면 None (메시지는 pending 으로 남는다).
         """
         channel, key = self._channel.name, message.session_key
+        # 상한을 넘긴 재처리 메시지에 세션을 만들지 않는다 (처음 · 교체 모두 여기를 지난다)
+        if await self._past_cap(message):
+            raise _PastCap
         created = await retrying(
             POST_RETRY,
             # 만들기는 멱등이 아니다 — 응답을 잃은 시도의 세션은 빈 채 남는다 (감수 — 메시지를
@@ -611,15 +728,22 @@ class Gateway:
         """Post the message (retried — the ``message_id`` makes it safe) and follow a carry-over."""
         channel = self._channel.name
         message_id = channel_message_id(channel, message.delivery_key)
-        outcome = await retrying(
-            POST_RETRY,
-            lambda: self._control.post_message(
+
+        async def attempt() -> dict[str, Any]:
+            # 재처리 메시지는 시도마다 상한을 다시 본다 — 큐에 넣은 뒤 넘겼으면 보내지 않는다
+            if await self._past_cap(message):
+                raise _PastCap
+            return await self._control.post_message(
                 session_id,
                 message.text,
                 message_id=message_id,
                 followup=binding.followup,
                 by=f"channel:{channel}:{message.user}",
-            ),
+            )
+
+        outcome = await retrying(
+            POST_RETRY,
+            attempt,
             sleep=self._sleep,
             rng=self._rng,
             channel=channel,
@@ -757,10 +881,10 @@ class Gateway:
                 await check(log)
                 answered = answered or len(self._refusals) == refusals
             except AaestroError as err:
-                answered = True
+                # 인증에 성공한 답만 401 을 닫는 근거다 — timeout · 연결 · 모양 오류는 아니다
+                answered = answered or _authenticated(err)
                 log.warning("channel run delivery check failed", error_code=err.code)
             except Exception as err:  # noqa: BLE001 — 한 감시의 결함이 감시 · 채널을 멈추지 않게
-                answered = True
                 log.warning(
                     "channel run delivery check failed",
                     error_code=ErrorCode.INTERNAL_001,

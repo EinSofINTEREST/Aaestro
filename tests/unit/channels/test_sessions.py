@@ -605,3 +605,259 @@ async def test_startup_closes_a_long_pending_message_of_an_unmapped_conversation
     assert s.session_store.list() == []
     assert s.runtime.inputs == []
     assert await s.store.pending("ops") == []
+
+
+# --- CodeRabbit 지적 (#1210) — 재처리 · 재전송 · 닫힌 세션 ------------------------------
+
+
+async def test_control_plane_without_session_routes_fails_each_message_visibly(tmp_path):
+    """세션 저장소 없는 control plane 에는 세션 라우트가 없다 — 채널 토큰의 401 (ACC_001) 로
+    메시지마다 영구 실패한다: ERROR 와 실패 계수, 규칙대로 실패 안내. pending 으로 쌓이지 않는다."""
+    run_store = SqliteRunStore(path=str(tmp_path / "runs.db"))
+    app = create_app(run_store, token="op", channel_token=CHANNEL_TOKEN)
+    control = ControlClient("http://cp", CHANNEL_TOKEN, transport=httpx.ASGITransport(app=app))
+    store, adapter, metrics = ChannelStore(tmp_path / "channels.db"), FakeAdapter(), Metrics()
+    gateway = Gateway(manifest(), adapter, store, control, metrics, sleep=no_sleep,
+                      poll_sleep=no_sleep)  # fmt: skip
+    inbound = message(1)
+    assert await store.record("ops", inbound)
+    try:
+        with capture_logs() as logs:
+            await gateway.handle(inbound)
+        assert await store.pending("ops") == []
+    finally:
+        await control.aclose()
+        await store.close()
+        run_store.close()
+
+    assert [m.text for m in adapter.sent] == [FAILURE_NOTICE.format(code=" (ACC_001)")]
+    labels = {"platform": "telegram", "direction": "inbound", "status": "failed"}
+    assert metrics.registry.get_sample_value("aaestro_channel_messages_total", labels) == 1
+    (failure,) = [e for e in logs if e["event"] == "channel message failed"]
+    assert (failure["error_code"], failure["http_status"]) == (ErrorCode.ACC_001, "401")
+
+
+class Aging(Flaky):
+    """메시지 보내기를 거절할 때마다 ``on_refuse`` 를 부른다 — 재시도 사이에 시간이 흐른 것."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport, on_refuse: Callable[[], None]) -> None:
+        super().__init__(inner)
+        self.on_refuse = on_refuse
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if self.refuse and request.method == "POST" and request.url.path.endswith("/messages"):
+            self.on_refuse()
+        return await super().handle_async_request(request)
+
+
+async def test_requeued_message_crossing_the_cap_during_retries_is_not_posted(stack):
+    """큐에 넣을 때는 상한 전이던 재처리 메시지가 재시도 중에 상한을 넘기면 보내지 않고 닫는다."""
+    s = stack()
+    base = datetime.now(UTC)
+    clock = [base]
+    s.store.clock = lambda: clock[0]
+    assert await s.store.record("ops", message(1))
+    clock[0] = base + timedelta(minutes=59)  # 기동의 재처리가 큐에 넣는 시점 — 상한 전
+
+    def later() -> None:
+        clock[0] = base + timedelta(minutes=61)
+
+    await s.control.aclose()
+    s.transport = Aging(s.transport.inner, later)
+    s.transport.refuse = 1
+    s.control = ControlClient("http://cp", CHANNEL_TOKEN, transport=s.transport)
+
+    await run_until(s, lambda: inbound_count(s, "failed") == 1)
+
+    assert s.transport.posts == 1  # 거절된 첫 시도뿐 — 상한을 넘긴 뒤 다시 보내지 않았다
+    assert s.runtime.inputs == []
+    assert s.user_turns() == []
+    assert await s.store.pending("ops") == []
+
+
+async def test_requeued_unmapped_message_past_the_cap_opens_no_session(stack):
+    """매핑 · 기록이 없는 재처리 메시지가 큐에서 기다리다 상한을 넘기면 세션을 만들지 않는다."""
+    s = stack()
+    base = datetime.now(UTC)
+    clock = [base]
+    s.store.clock = lambda: clock[0]
+    assert await s.store.record("ops", message(1))
+    clock[0] = base + timedelta(minutes=59)
+    gateway = s.gateway()
+    await gateway.retry_pending()  # 상한 전이라 큐에 넣는다
+    clock[0] = base + timedelta(minutes=61)  # 작업자를 기다리는 사이 넘겼다
+
+    await gateway.handle(gateway._queue.get_nowait())
+
+    assert s.session_store.list() == []
+    assert s.transport.posts == 0
+    assert inbound_count(s, "failed") == 1
+    assert await s.store.pending("ops") == []
+
+
+async def ignored_after_a_lost_answer(
+    s: Stack, monkeypatch, *, long_ago: bool = False, how: str = "lost"
+) -> None:
+    """``c1:2`` 를 큐에 세운 뒤 pending 으로 남기고, 그 턴의 제출을 영구 실패시킨다.
+
+    ``lost`` 는 답을 모두 잃었다 (턴 감시 없음), ``watched`` 는 턴 감시를 건 뒤 닫기에 실패했다.
+    """
+    s.runtime.gate.clear()
+    await s.deliver(message(1))  # 진행 중 run
+    if long_ago:
+        received_long_ago(s)
+    assert await s.store.record("ops", message(2))
+    now(s)
+    if how == "lost":
+        s.transport.lose = 3
+        await s.gateway().handle(message(2))
+    else:
+        real_mark_done = s.store.mark_done
+
+        async def crashed(channel: str, delivery_key: str) -> bool:
+            raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003,
+                               message="x", retryable=True)  # fmt: skip
+
+        monkeypatch.setattr(s.store, "mark_done", crashed)
+        await s.gateway().handle(message(2))
+        monkeypatch.setattr(s.store, "mark_done", real_mark_done)
+        assert len(await s.store.watched_turns("ops")) == 1
+    assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:2"]
+
+    async def refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise AaestroError(category=ErrorCategory.VALIDATION, code=ErrorCode.VAL_002, message="x")
+
+    monkeypatch.setattr(s.sessions.runs, "submit", refused)
+    s.runtime.gate.set()
+    await settle(s.sessions)  # m1 의 run 이 끝나며 m2 를 낸다 — 영구 실패라 턴은 ignored
+    assert [t.state for _, t in ((None, t) for t in s.session_store.turns(
+        await s.store.session_for("ops", "c1")) if t.role == "user")][-1] == "ignored"  # fmt: skip
+
+
+@pytest.mark.parametrize("how", ["lost", "watched"])
+async def test_replayed_message_whose_queued_submission_failed_gets_the_failure_notice(
+    stack, monkeypatch, how
+):
+    """응답을 잃은 사이 큐잉된 제출이 영구 실패하면 재전송이 ignored 를 받는다 — 감시가 같은 턴에
+    보내는 것과 같은 실패 안내를 보내고 실패로 센다 (followup 이 ignore 가 아닌 바인딩)."""
+    s = stack()
+    await ignored_after_a_lost_answer(s, monkeypatch, how=how)
+
+    await s.gateway().handle(message(2))
+    await s.gateway().poll_runs()  # 턴 감시가 있으면 같은 ignored 턴을 본다 — 안내는 한 번
+    await s.gateway().poll_runs()
+
+    notices = [m for m in s.adapter.sent if m.text == FAILURE_NOTICE.format(code="")]
+    assert [m.reply_to for m in notices] == ["2"]
+    assert inbound_count(s, "failed") == 1
+    assert await s.store.pending("ops") == []
+
+
+@pytest.mark.parametrize("how", ["lost", "watched"])
+async def test_stale_message_whose_queued_submission_failed_gets_the_failure_notice(
+    stack, monkeypatch, how
+):
+    """상한 확인도 같다 — ignored 로 끝난 user 턴은 접수가 아니라 실패다. 안내는 한 번."""
+    s = stack()
+    await ignored_after_a_lost_answer(s, monkeypatch, long_ago=True, how=how)
+    notice = FAILURE_NOTICE.format(code="")
+
+    await run_until(s, lambda: inbound_count(s, "failed") == 1 and notice in sent(s))
+    await s.gateway().poll_runs()
+    await s.gateway().poll_runs()
+
+    assert sent(s).count(notice) == 1
+    assert inbound_count(s, "completed") == 1  # m1 만
+    assert await s.store.pending("ops") == []
+
+
+async def lost_in_first_session_then_moved(s: Stack, how: str, *, long_ago: bool = False) -> str:
+    """``c1:1`` 이 세션 A 에 들어갔지만 답을 잃고 (pending), ``c1:2`` 가 매핑을 B 로 옮긴다."""
+    if long_ago:
+        received_long_ago(s)
+    assert await s.store.record("ops", message(1))
+    now(s)
+    s.transport.lose = 3
+    await s.gateway().handle(message(1))
+    await settle(s.sessions)
+    first = await s.store.session_for("ops", "c1")
+    assert first is not None
+    if how == "closed":
+        await s.sessions.close_session(first)  # 운영자가 닫았다 — 다음 메시지가 새 세션을 연다
+    else:
+        (record,) = s.session_store.list()  # 조용해진 세션 — 다음 메시지가 이어받은 세션으로 간다
+        s.clock.now = record.last_activity + IDLE_CLOSE_S + 1
+    await s.deliver(message(2))
+    await settle(s.sessions)
+    assert await s.store.session_for("ops", "c1") not in (None, first)
+    return first
+
+
+@pytest.mark.parametrize("how", ["closed", "carried"])
+async def test_resent_message_goes_to_the_session_it_was_first_sent_to(stack, how):
+    """재전송은 처음 보낸 세션으로 간다 — 다른 메시지가 매핑을 옮겨도 두 번째 run 이 없다."""
+    s = stack(channel=manifest(idle_close_s=IDLE_CLOSE_S))
+    await lost_in_first_session_then_moved(s, how)
+
+    await s.gateway().handle(message(1))
+    await settle(s.sessions)
+
+    assert [i["message"] for i in s.runtime.inputs] == ["m1", "m2"]
+    assert sorted(text for _, text in s.user_turns()) == ["m1", "m2"]
+    assert await s.store.pending("ops") == []
+
+
+@pytest.mark.parametrize("how", ["closed", "carried"])
+async def test_stale_message_is_found_in_the_session_it_was_first_sent_to(stack, how):
+    """상한 확인도 처음 보낸 세션을 본다 — 매핑이 옮겨졌어도 접수된 메시지를 실패로 닫지 않는다."""
+    s = stack(channel=manifest(idle_close_s=IDLE_CLOSE_S))
+    await lost_in_first_session_then_moved(s, how, long_ago=True)
+
+    await run_until(s, lambda: inbound_count(s, "completed") == 2)
+
+    assert inbound_count(s, "failed") == 0
+    assert [i["message"] for i in s.runtime.inputs] == ["m1", "m2"]
+    assert await s.store.pending("ops") == []
+
+
+async def test_resend_to_a_closed_session_without_successor_opens_no_new_session(stack):
+    """처음 보낸 세션이 닫혔고 이어받은 세션이 없으면 재전송은 새 세션을 열지 않는다 (fail-closed) —
+    pending 으로 남고 상한에서 판정된다."""
+    s = stack()
+    await s.deliver(message(1))
+    await settle(s.sessions)
+    first = await s.store.session_for("ops", "c1")
+    assert first is not None
+    s.transport.refuse = 3
+    await s.deliver(message(2))  # A 로 보내려 했지만 닿지 않았다 — pending
+    await s.sessions.close_session(first)
+
+    await s.gateway().handle(message(2))
+
+    assert len(s.session_store.list()) == 1
+    assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:2"]
+    assert [i["message"] for i in s.runtime.inputs] == ["m1"]
+
+
+async def test_resend_to_the_first_session_finds_the_turn_its_own_carry_over_made(stack):
+    """첫 보내기가 조용한 세션을 넘겨 이어받은 세션에 턴을 만들고 답을 잃었어도, 기록한 (옛)
+    세션으로 다시 보내면 control plane 이 사슬을 따라가 같은 ``message_id`` 턴으로 답한다."""
+    s = stack(channel=manifest(idle_close_s=IDLE_CLOSE_S))
+    await s.deliver(message(1))
+    await settle(s.sessions)
+    first = await s.store.session_for("ops", "c1")
+    (record,) = s.session_store.list()
+    s.clock.now = record.last_activity + IDLE_CLOSE_S + 1
+    s.transport.lose = 3
+    await s.deliver(message(2))  # 보내기가 세션을 넘겼고 답은 모두 잃었다 — 매핑은 옛 세션 그대로
+    await settle(s.sessions)
+    assert first is not None and await s.store.session_for("ops", "c1") == first
+
+    await s.gateway().handle(message(2))
+    await settle(s.sessions)
+
+    assert [i["message"] for i in s.runtime.inputs] == ["m1", "m2"]
+    assert [(sid == carry_id(first), text) for sid, text in s.user_turns()] == [
+        (False, "m1"), (True, "m2"),
+    ]  # fmt: skip
+    assert await s.store.pending("ops") == []
