@@ -418,6 +418,7 @@ Runtime layer →  plan_secrets: env_allowlist 각 키를 local > group > global
   재부착 · 재시작 (`_restart_args_of`) 은 원천을 다시 읽으므로 그 사이 바뀐 값이 들어가고, 지워진 키는 그 배포를 lost 로 만든다.
   절차는 `docs/en/runbooks/secrets.md`
 - 키 해석은 **local > 소속 group > global** — 가까운 스코프 값이 우선 (shadowing 허용)
+- 일반 사용자가 소유한 에이전트는 global 을 보지 않는다 — local > 소속 group 만이고, global 에만 있는 키는 해석되지 않은 키라 배포 검증 · 기동이 `CFG_002` 다 (#1108, `plan_secrets(user_owned=)`)
 - Group 스코프 키는 group.yaml 의 `secrets` 목록에 선언된 것만 멤버에게 제공 —
   비멤버 에이전트는 같은 키를 allowlist 에 넣어도 group 값으로 해석되지 않는다
 - `AAESTRO_*` 키는 프레임워크가 배선으로 넣는 것이라 `env_allowlist` 에 적을 수 없다 — 매니페스트

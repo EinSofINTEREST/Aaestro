@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -45,6 +46,7 @@ from aaestro.orchestrator.accounts import SqliteAccountStore
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.inuse import any_of, run_backed
 from aaestro.orchestrator.login import Logins, load_users
+from aaestro.orchestrator.owners import OPERATOR
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.orchestrator.sessions import SqliteSessionStore
 from aaestro.protocols.a2a.allowlist import token_mode_allowed
@@ -155,11 +157,23 @@ def _start(metrics: Metrics) -> None:
         ask_timeout_s=config.access.ask_timeout_s,
         ask_remember_s=config.access.ask_remember_s,
     )
+    user_owned: Callable[[str], bool] | None = None
+    external_approved: Callable[[str, str], bool] | None = None
+    if orchestrator.account_store is not None:
+        # 사용자 에이전트 (#1108) — 행 없는 키는 운영자 것. global memory · global secrets 를 닫고
+        # 외부 접속은 운영자 승인 뒤에만 배포한다
+        owners = SqliteAccountStore(orchestrator.account_store.strip())
+        user_owned = lambda agent: owners.owner("agent", agent) != OPERATOR  # noqa: E731
+        external_approved = lambda agent, fp: owners.external_approval(agent) == fp  # noqa: E731
+
+    if access is not None:
+        access.user_owned = user_owned
     if deployments is not None:
         # 배포가 에이전트마다 신원을 발급해 주입한다 (#277)
         deployments.access = access
         deployments.access_url = orchestrator.access_agent_url
         deployments.allow_token_mode = allow_token_mode
+        deployments.user_owned = user_owned
         if config.runtime.egress_proxy is not None:
             from aaestro.runtime.deployments import EgressEndpoints
 
@@ -189,6 +203,8 @@ def _start(metrics: Metrics) -> None:
         **_host_limits(config),
         decision_providers=_decision_providers(config),
         secrets=secrets,
+        user_owned=user_owned,
+        external_approved=external_approved,
     )
     if deployments is not None:
         # manager 는 검증에 author 를 쓴다 — 서로를 가리키므로 여기서 잇는다
@@ -224,6 +240,7 @@ def _start(metrics: Metrics) -> None:
             direct=None if deployments is None else DirectDispatcher(deployments.launcher),
             tasks=None if deployments is None else ReplicaTasks(deployments.launcher),
             logins=_logins(orchestrator),
+            agent_base_image=config.runtime.agent_base_image,
         ),
         **server_options(orchestrator.control_host, orchestrator.control_port),
     )

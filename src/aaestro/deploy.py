@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -54,7 +56,7 @@ from aaestro.runtime.scope import plan_secrets
 from aaestro.runtime.secret_source import HOST_DEPENDENT_KEYS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from aaestro.core.channel import ChannelManifest
     from aaestro.core.manifest import (
@@ -90,6 +92,28 @@ def _nodes_by_agent(topology: GraphTopology) -> dict[str, list[NodeSpec]]:
             continue
         grouped.setdefault(agent_name(node.agent), []).append(node)
     return grouped
+
+
+def external_targets(manifest: AgentManifest) -> list[dict[str, str]]:
+    """The outside reach an agent declares (#1108) — egress hosts, remote MCP urls, sidecar images.
+
+    운영자 승인의 대상이다. 정렬해 돌려준다 — 같은 선언은 같은 목록 · 지문이다.
+    """
+    targets = [{"kind": "egress", "target": host} for host in manifest.spec.runtime.egress]
+    for server in manifest.spec.mcp.servers:
+        if server.url is not None:
+            targets.append({"kind": "mcp", "server": server.name, "target": server.url})
+        if server.sidecar is not None:
+            targets.append(
+                {"kind": "sidecar", "server": server.name, "target": server.sidecar.image}
+            )
+    return sorted(targets, key=lambda t: (t["kind"], t.get("server", ""), t["target"]))
+
+
+def external_fingerprint(targets: Sequence[Mapping[str, str]]) -> str:
+    """sha256 of the canonical JSON of ``targets`` — 대상이 바뀌면 승인이 풀린다."""
+    canonical = json.dumps(list(targets), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 _STATE_REF_PREFIX = "state."
@@ -184,6 +208,7 @@ class DeployValidator:
     """
 
     manifests: Mapping[str, AgentManifest]
+    capacity_manifests: Mapping[str, AgentManifest] | None = None
     groups: Mapping[str, GroupManifest] = field(default_factory=dict)
     resolvable_refs: frozenset[str] = frozenset()
     promptsets: Mapping[str, PromptsetManifest] = field(default_factory=dict)
@@ -253,6 +278,12 @@ class DeployValidator:
 
     읽지 못한 선언은 카탈로그 finding 이 이미 보고하므로 여기서 "없음" 으로 다시 내지 않는다 (#472).
     """
+    user_owned: Callable[[str], bool] | None = None
+    """에이전트 이름 → 일반 사용자 소유인가 (#1108). 참이면 secrets 를 global 에서 해석하지 않고
+    외부 접속 승인을 본다. None 이면 모두 운영자 것이다."""
+    external_approved: Callable[[str, str], bool] | None = None
+    """(에이전트, 지문) → 운영자가 승인했는가 (#1108). None 이면 외부 접속 검사를 건너뛴다 —
+    저장 · 초안 검증과 계정 저장소 없는 구성."""
     durable_checkpointer: bool = True
     """checkpointer 가 프로세스를 넘어 남는지 — 아니면 `approval` 노드를 거절한다 (#1001)."""
     state_artifacts: bool = False
@@ -302,10 +333,11 @@ class DeployValidator:
         findings.extend(self._check_decisions())
         findings.extend(self._check_system_templates())
         findings.extend(self._check_groups())
-        findings.extend(self._check_env_allowlists(warnings))
+        findings.extend(self._check_env_allowlists(topologies, warnings))
         findings.extend(self._check_a2a_ports(topologies))
         findings.extend(self._check_quotas())
         findings.extend(self._check_model_providers(topologies))
+        findings.extend(self._check_external_access(topologies))
 
         report = ValidationReport(findings=tuple(findings), warnings=tuple(warnings))
         if warnings:
@@ -1257,16 +1289,24 @@ class DeployValidator:
 
     # --- 4. env_allowlist 해석 --------------------------------------------
 
-    def _check_env_allowlists(self, warnings: list[Finding]) -> list[Finding]:
+    def _check_env_allowlists(
+        self, topologies: Sequence[GraphTopology], warnings: list[Finding]
+    ) -> list[Finding]:
         """각 env 키가 기동과 같은 계획 (`plan_secrets`) 으로 해석되는지."""
         findings: list[Finding] = []
+        deployed = _deployed_agents(topologies)
         source = self.secrets
         keys = source.keys if source is not None else None
         for name, manifest in self.manifests.items():
             declared_group = manifest.metadata.group
             try:
                 plan = plan_secrets(
-                    manifest, groups=self.groups, keys=keys, proxied=self.providers is not None
+                    manifest,
+                    groups=self.groups,
+                    keys=keys,
+                    proxied=self.providers is not None,
+                    # 사용자 규칙은 띄울 에이전트에만 — 쉬는 선언이 남의 배포를 막지 않게
+                    user_owned=name in deployed and self._user_owned(name),
                 )
             except AaestroError as err:
                 self._source_failure(name, err, findings, warnings)
@@ -1320,6 +1360,34 @@ class DeployValidator:
                 details={"agent": name, **err.details},
             )
         )
+
+    def _user_owned(self, name: str) -> bool:
+        return self.user_owned is not None and self.user_owned(name)
+
+    def _check_external_access(self, topologies: Sequence[GraphTopology]) -> list[Finding]:
+        """배포할 사용자 에이전트의 외부 접속이 지금 지문으로 승인됐는지 (#1108)."""
+        if self.external_approved is None:
+            return []
+        findings: list[Finding] = []
+        for name in sorted(_deployed_agents(topologies)):
+            manifest = self.manifests.get(name)
+            if manifest is None or not self._user_owned(name):
+                continue
+            targets = external_targets(manifest)
+            if targets and not self.external_approved(name, external_fingerprint(targets)):
+                findings.append(
+                    Finding(
+                        check="external_access",
+                        code=ErrorCode.ACC_001,
+                        message=f"external access of agent {name} is not approved by the operator",
+                        details={
+                            "kind": "external_access_pending",
+                            "agent": name,
+                            "targets": targets,
+                        },
+                    )
+                )
+        return findings
 
     # --- 5. connections --------------------------------------------------
 
@@ -1393,6 +1461,10 @@ class DeployValidator:
             ]
         return []
 
+    def _counted(self) -> Mapping[str, AgentManifest]:
+        """합계 검사가 세는 에이전트 — 사용자 검증도 숨긴 에이전트를 포함한다 (#1108)."""
+        return self.manifests if self.capacity_manifests is None else self.capacity_manifests
+
     # --- 7. A2A 포트 수용량 --------------------------------------------
 
     def _check_a2a_ports(self, topologies: Sequence[GraphTopology]) -> list[Finding]:
@@ -1402,16 +1474,15 @@ class DeployValidator:
         (03 Rule 2), 검증할 것은 선언 충돌이 아니라 **수용량**이다 —
         범위가 모자라면 마지막 에이전트가 기동에 실패한다. 레플리카마다 하나씩 센다.
         """
-        exposed = sorted(
-            name for name, manifest in self.manifests.items() if manifest.spec.a2a.enabled
-        )
+        counted = self._counted()
+        exposed = sorted(name for name, manifest in counted.items() if manifest.spec.a2a.enabled)
         if not exposed or self.a2a_port_range is None:
             return []
 
         low, high = self.a2a_port_range
         available = high - low + 1
         # 레플리카마다 포트 하나 (#853)
-        required = sum(self.manifests[name].spec.runtime.replicas for name in exposed)
+        required = sum(counted[name].spec.runtime.replicas for name in exposed)
         if required <= available:
             return []
 
@@ -1424,7 +1495,8 @@ class DeployValidator:
                     "port_range": [low, high],
                     "available": available,
                     "required": required,
-                    "agents": exposed,
+                    # 숨긴 에이전트 이름은 싣지 않는다 (#1108) — 숫자는 전체 합계
+                    "agents": [n for n in exposed if n in self.manifests],
                 },
             )
         ]
@@ -1434,9 +1506,10 @@ class DeployValidator:
     def _check_quotas(self) -> list[Finding]:
         """그룹별 합계가 quota 이내인지, 전체가 호스트 한도 이내인지."""
         findings = []
+        counted = self._counted()
 
         for group_name, group in self.groups.items():
-            members = [m for m in self.manifests.values() if m.group == group_name]
+            members = [m for m in counted.values() if m.group == group_name]
             try:
                 check_group_quota(group, members)
             except AaestroError as err:
@@ -1451,7 +1524,7 @@ class DeployValidator:
 
         try:
             check_host_capacity(
-                self.manifests.values(),
+                counted.values(),
                 cpu_cores=self.host_cpu_cores,
                 memory_bytes=self.host_memory_bytes,
             )
@@ -1552,6 +1625,7 @@ def validate_deployment(
     *,
     manifests: Mapping[str, AgentManifest],
     groups: Mapping[str, GroupManifest] | None = None,
+    capacity_manifests: Mapping[str, AgentManifest] | None = None,
     resolvable_refs: Iterable[str] = (),
     promptsets: Mapping[str, PromptsetManifest] | None = None,
     memorysets: Mapping[str, LoadedMemoryset] | None = None,
@@ -1568,6 +1642,8 @@ def validate_deployment(
     providers: frozenset[str] | None = None,
     state_artifacts: bool = False,
     durable_checkpointer: bool = True,
+    user_owned: Callable[[str], bool] | None = None,
+    external_approved: Callable[[str, str], bool] | None = None,
     channels: Mapping[str, ChannelManifest] | None = None,
     graph_names: Iterable[str] = (),
     agent_names: Iterable[str] = (),
@@ -1580,6 +1656,8 @@ def validate_deployment(
         topologies: Graphs about to be deployed.
         manifests: Agent name to manifest.
         groups: Group name to manifest.
+        capacity_manifests: Agents the A2A port and quota sums count — None counts ``manifests``.
+            사용자 검증은 숨긴 에이전트까지 센다 (#1108).
         resolvable_refs: Module refs the registry resolves.
         promptsets: Promptset ref to its declaration — 노드 id 템플릿 검사 입력.
         memorysets: Memoryset ref to its loaded policy — memory 부착 검사 입력.
@@ -1598,12 +1676,17 @@ def validate_deployment(
         providers: Egress proxy upstream names — None when there is no proxy.
         state_artifacts: Whether ``orchestrator.state_artifact_root`` is configured —
             없으면 ``summarize`` 압축을 선언한 그래프를 거절합니다.
+        user_owned: Agent name to whether a regular user owns it (#1108) — None treats all as
+            the operator's.
+        external_approved: (agent, fingerprint) to whether the operator approved its outside
+            reach (#1108) — None skips the check.
 
     Returns:
         The validation report.
     """
     validator = DeployValidator(
         manifests=manifests,
+        capacity_manifests=capacity_manifests,
         groups=dict(groups or {}),
         resolvable_refs=frozenset(resolvable_refs),
         promptsets=dict(promptsets or {}),
@@ -1621,6 +1704,8 @@ def validate_deployment(
         providers=providers,
         state_artifacts=state_artifacts,
         durable_checkpointer=durable_checkpointer,
+        user_owned=user_owned,
+        external_approved=external_approved,
         channels=dict(channels or {}),
         graph_names=frozenset(graph_names),
         agent_names=frozenset(agent_names),
@@ -1628,10 +1713,17 @@ def validate_deployment(
     return validator.validate(list(topologies))
 
 
+def _deployed_agents(topologies: Sequence[GraphTopology]) -> set[str]:
+    """배포가 띄우는 에이전트 — 노드의 에이전트 (runtime `_agents_of` 와 같은 집합)."""
+    return {agent_name(n.agent) for t in topologies for n in t.spec.nodes if n.agent}
+
+
 __all__ = [
     "DeployValidator",
     "Finding",
     "GraphMode",
     "ValidationReport",
+    "external_fingerprint",
+    "external_targets",
     "validate_deployment",
 ]

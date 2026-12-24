@@ -7,11 +7,19 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
 from aaestro.catalog import not_found
+from aaestro.core.compaction import SummarizePolicy
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.manifest import agent_ref_parts
+from aaestro.runtime.images import image_tag
 
 if TYPE_CHECKING:
+    from aaestro.core.manifest import AgentManifest
+    from aaestro.core.topology import GraphTopology
     from aaestro.orchestrator.accounts import SqliteAccountStore
 
 # 사용자 이름 규칙 (`login.USERNAME_PATTERN`) 이 받지 않는 `@` 로 시작해 어떤 이름과도 겹치지 않는다
@@ -49,5 +57,95 @@ def require_deployment_owner(
         raise not_deployed(deployment_id)
 
 
+def external_access(store: SqliteAccountStore | None, manifest: AgentManifest) -> dict[str, Any]:
+    """An agent's outside-reach approval state (#1108): not_required, pending or approved.
+
+    운영자 소유 · 대상 없음 · 계정 저장소 없는 구성은 ``not_required`` 다. 승인은 지금 지문과
+    같을 때만 ``approved`` — 대상이 바뀌면 다시 ``pending`` 이다.
+    """
+    from aaestro.deploy import external_fingerprint, external_targets
+
+    targets = external_targets(manifest)
+    fingerprint = external_fingerprint(targets)
+    state = "not_required"
+    if store is not None and targets and store.owner("agent", manifest.name) != OPERATOR:
+        approved = store.external_approval(manifest.name) == fingerprint
+        state = "approved" if approved else "pending"
+    return {"state": state, "targets": targets, "fingerprint": fingerprint}
+
+
 def _owns(store: SqliteAccountStore, principal: str, kind: str, key: str) -> bool:
     return principal == OPERATOR or store.owner(kind, key) == principal
+
+
+@dataclass(frozen=True)
+class UserScope:
+    """What one user sees and may reference (#1108) — their own keys and their member groups.
+
+    한 요청 안에서 한 번 읽어 고정한다. 운영자 · 계정 저장소 없는 구성에는 만들지 않는다.
+    """
+
+    principal: str
+    agents: frozenset[str]
+    graphs: frozenset[str]
+    groups: frozenset[str]
+
+    @classmethod
+    def of(cls, store: SqliteAccountStore, principal: str) -> UserScope:
+        return cls(
+            principal=principal,
+            agents=store.owned_keys("agent", principal),
+            graphs=store.owned_keys("graph", principal),
+            groups=store.member_groups(principal),
+        )
+
+    def sees(self, kind: str, key: str) -> bool:
+        """``kind`` 는 ``agent`` · ``graph`` · ``group`` — 그 밖은 보이지 않는다."""
+        keys = {"agent": self.agents, "graph": self.graphs, "group": self.groups}.get(kind)
+        return keys is not None and key in keys
+
+    def check_graph(
+        self,
+        topology: GraphTopology,
+        *,
+        agents: Iterable[str] = (),
+        graphs: Iterable[str] = (),
+    ) -> None:
+        """노드 에이전트 · 서브그래프 · compactor 가 자기 키만 가리키는지.
+
+        아니면 없는 키와 같은 ``NF_001`` 이다.
+
+        ``agents`` · ``graphs`` 는 같은 요청의 초안 키 (validate · 일괄 PUT) — 저장된 것처럼 본다.
+        """
+        own_agents = self.agents | frozenset(agents)
+        own_graphs = self.graphs | frozenset(graphs)
+        refs = [("agent", node.agent) for node in topology.spec.nodes if node.agent]
+        refs += [("graph", node.graph) for node in topology.spec.nodes if node.graph]
+        refs += [
+            ("agent", policy.compactor)
+            for policy in topology.spec.state.compaction.values()
+            if isinstance(policy, SummarizePolicy)
+        ]
+        for kind, ref in refs:
+            key = agent_ref_parts(ref)[0]
+            if key not in (own_agents if kind == "agent" else own_graphs):
+                raise not_found(kind, key)
+
+    def check_agent(self, manifest: AgentManifest, *, base_image: str | None) -> None:
+        """그룹은 멤버 그룹 (``NF_001``), 이미지는 미선언 · base · 자기 태그 (``VAL_002``)."""
+        group = manifest.metadata.group
+        if group is not None and group not in self.groups:
+            raise not_found("group", group)
+        image = manifest.spec.runtime.image
+        if image is None or image in {
+            base_image,
+            image_tag(manifest.name, manifest.metadata.version),
+        }:
+            return
+        # 받은 값은 싣지 않는다 — 사유만
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="runtime.image must be unset, the agent base image or this agent's build tag",
+            details={"field": "runtime.image", "reason": "not_allowed"},
+        )

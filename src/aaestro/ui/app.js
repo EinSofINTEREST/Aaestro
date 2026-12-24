@@ -56,6 +56,12 @@ let loginEnabled = false;
 let signupEnabled = false;
 const showSession = (user, role = null) => {
   sessionRole = user ? role : null;
+  const isUser = sessionRole === "user";
+  document.querySelectorAll("[data-operator]").forEach((node) => { node.hidden = isUser; });
+  $("#token-auth").hidden = isUser;
+  if (isUser && document.querySelector("#tabs button.active")?.hidden) {
+    document.querySelector("#tabs button[data-tab=catalog]").click();
+  }
   $("#login").hidden = Boolean(user) || !loginEnabled;
   $("#signup-auth").hidden = Boolean(user) || !signupEnabled;
   $("#session").hidden = !user;
@@ -63,10 +69,12 @@ const showSession = (user, role = null) => {
   // 계정 탭은 운영자 권한이 확인된 연결 (connect 성공) 에서만 보인다
   if (!user || role === "user") showAccountsTab(false);
 };
-// 가입 계정은 운영자 데이터를 읽지 못한다 — 불러오지 않고 상태만 알린다 (일반 사용자 화면은 후속)
-const userSession = () => {
+// 가입 계정은 자기 카탈로그와 저작 화면만 읽는다.
+const userSession = async () => {
   $("#health").textContent = "로그인됨 (일반 사용자)";
   $("#health").className = "status-ready";
+  try { await loadCatalog(); }
+  catch (err) { report(err); }
 };
 // 로그인 · 가입 직후 — 역할은 서버가 쿠키로 답한 것을 쓴다. 조회가 실패하면 대체 역할로 (가입은 언제나 user)
 async function enterSession(fallbackUser, fallbackRole = null) {
@@ -74,7 +82,7 @@ async function enterSession(fallbackUser, fallbackRole = null) {
   try { login = await api.loginStatus(); } catch (err) { report(err); }
   showSession(login.user || fallbackUser, login.role);
   status("");
-  if (login.role === "user") userSession();
+  if (login.role === "user") await userSession();
   else await connect();
 }
 // 보호 호출의 401 — 로그인이 켜져 있으면 세션이 끝난 것이다. client.js 의 onUnauthorized 하나로만 온다
@@ -162,7 +170,7 @@ async function startSession() {
   } catch (err) { report(err); }
   // 로그인을 끈 control plane 은 토큰 연결이 유일한 길이다 — 접어 두지 않는다
   $("#token-auth").open = !loginEnabled || Boolean($("#token").value);
-  if (sessionRole === "user" && !apiUsesToken) userSession();
+  if (sessionRole === "user" && !apiUsesToken) await userSession();
   else await connect();
 }
 
@@ -217,7 +225,9 @@ async function loadCatalog() {
   catalog.agentNames = shownNames(agents.items); catalog.graphNames = shownNames(graphs.items);
   catalog.modules = { skillsets: skillsets.items, promptsets: promptsets.items, memorysets: memorysets.items };
 
-  fill("#catalog-agents", agents.items, (a) => `${agentShown(a.name)}@${a.version} — ${a.model.provider}/${a.model.name}`, (a) => api.agent(a.name));
+  fill("#catalog-agents", agents.items, (a) => `${agentShown(a.name)}@${a.version} — ${a.model.provider}/${a.model.name}`, (a) => api.agent(a.name),
+    (a) => a.external_access?.state === "pending" ? "외부 접속 승인 대기"
+      : a.external_access?.state === "approved" ? "외부 접속 승인됨" : null);
   fill("#catalog-graphs", graphs.items, (g) => `${graphShown(g.name)}@${g.version} (${g.mode}, ${g.nodes} nodes)`, (g) => api.graph(g.name));
   fill("#catalog-groups", groups.items, (g) => g.name, (g) => Promise.resolve(g));
   const modules = Object.entries(catalog.modules).flatMap(([type, items]) => items.map((m) => ({ type, ...m })));
@@ -230,7 +240,7 @@ async function loadCatalog() {
   fillSelect("#agent-load-select", agents.items.map((a) => [a.name, `${agentShown(a.name)}@${a.version}`]));
   fillSelect("#graph-load-select", graphs.items.map((g) => [g.name, `${graphShown(g.name)}@${g.version}`]));
   fillSelect("#deploy-graph", graphs.items.map((g) => [g.name, `${graphShown(g.name)}@${g.version}`]));
-  checkDeployable();
+  if (sessionRole !== "user") checkDeployable();
   fillSelect("select[name=group]", [["", "(없음)"], ...groups.items.map((g) => [g.name, g.name])], true, true);
   fillSelect("select[name=promptset]", versionsOf("promptsets"), true, true);
   fillSelect("select[name=skillsets]", versionsOf("skillsets"), true, true);
@@ -241,12 +251,18 @@ function versionsOf(type) {
   return (catalog.modules[type] || []).flatMap((m) => m.versions.map((v) => [moduleRef(type, m.name, v), moduleRef(type, m.name, v)]));
 }
 
-function fill(selector, items, label, detail) {
+function fill(selector, items, label, detail, badge = () => null) {
   $(selector).replaceChildren(
-    ...items.map((item) => el("li", { textContent: label(item), onclick: async () => {
+    ...items.map((item) => {
+      const state = item.external_access?.state;
+      const badgeText = badge(item);
+      return el("li", { onclick: async () => {
       try { $("#catalog-detail").textContent = JSON.stringify(await detail(item), null, 2); $("#catalog-detail").className = "detail"; }
       catch (err) { report(err); }
-    } })),
+      } }, [el("span", { textContent: label(item) }), ...(badgeText ? [el("span", {
+        className: `external-badge external-badge-${state}`, textContent: badgeText,
+      })] : [])]);
+    }),
   );
 }
 
@@ -1292,6 +1308,8 @@ function showAccountsTab(visible) {
   // 운영자 데이터를 숨긴 탭에 남기지 않는다
   $("#invites tbody").replaceChildren();
   $("#accounts tbody").replaceChildren();
+  $("#external-access-list").replaceChildren();
+  $("#external-access-error").textContent = "";
   if (accountsTabButton.classList.contains("active")) document.querySelector("#tabs button[data-tab=catalog]").click();
 }
 const accountsError = (text) => { $("#accounts-error").textContent = text; };
@@ -1361,7 +1379,54 @@ $("#invite-form").addEventListener("submit", async (event) => {
   } catch (err) { if (!accountsStale(client)) accountsError(`발급 실패: ${err.message}`); return; }
   await loadAccounts();
 });
-accountsTabButton.addEventListener("click", () => { hideIssuedCode(); loadAccounts(); });
+// 외부 접속 승인 — 서버가 준 대상과 지문을 그대로 보여 주고, 누른 항목의 지문을 보낸다.
+async function loadExternalAccess(message = "") {
+  const client = api;
+  $("#external-access-error").textContent = message;
+  try {
+    const { items } = await client.externalAccess();
+    if (accountsStale(client)) return;
+    $("#external-access-list").replaceChildren(...(items.length ? items.map((item) => {
+      const name = agentShown(item.agent);
+      const heading = name === item.agent ? item.agent : `${name} · ${item.agent}`;
+      const state = item.state === "approved" ? "외부 접속 승인됨" : "외부 접속 승인 대기";
+      const targets = (item.targets || []).map((target) => el("li", {
+        textContent: `${target.kind}${target.server ? ` · ${target.server}` : ""} · ${target.target}`,
+      }));
+      const button = el("button", {
+        type: "button", className: item.state === "approved" ? "danger" : "",
+        textContent: item.state === "approved" ? "승인 회수" : "외부 접속 승인",
+        onclick: async () => {
+          button.disabled = true;
+          try {
+            if (item.state === "approved") await client.revokeExternalAccess(item.agent);
+            else await client.approveExternalAccess(item.agent, item.fingerprint);
+            if (accountsStale(client)) return;
+            await loadExternalAccess();
+            await loadCatalog();
+          } catch (err) {
+            if (accountsStale(client)) return;
+            if (err instanceof ApiError && err.status === 400 && err.code === "VAL_002" && err.details.reason === "fingerprint_mismatch") {
+              await loadExternalAccess("대상이 변경되었습니다. 새 대상을 확인한 뒤 다시 승인하세요.");
+            } else $("#external-access-error").textContent = err.message;
+          } finally { button.disabled = false; }
+        },
+      });
+      return el("article", { className: "approval-item" }, [
+        el("div", { className: "approval-heading" }, [
+          el("h3", { textContent: heading }),
+          el("span", { className: `external-badge external-badge-${item.state}`, textContent: state }),
+        ]),
+        el("p", { className: "approval-owner", textContent: `소유자: ${item.owner || "—"}` }),
+        el("ul", { className: "approval-targets" }, targets),
+        button,
+      ]);
+    }) : [el("p", { className: "muted", textContent: "승인을 기다리는 외부 접속이 없습니다." })]));
+  } catch (err) {
+    if (!accountsStale(client)) $("#external-access-error").textContent = `외부 접속 조회 실패: ${err.message}`;
+  }
+}
+accountsTabButton.addEventListener("click", () => { hideIssuedCode(); loadExternalAccess(); loadAccounts(); });
 
 // --- 시작 ---------------------------------------------------------------------
 

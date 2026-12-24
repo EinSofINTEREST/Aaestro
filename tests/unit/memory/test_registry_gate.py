@@ -376,3 +376,32 @@ async def test_narrow_asks_and_keeps_an_inherited_space_read_only_on_a_write() -
     assert client.asked == {"run:src:scratch": Mode.RO}
     [space] = narrowed.spaces
     assert space.mode is MemoryMode.RO and space.writers == ()
+
+
+# --- 사용자 에이전트의 global space (#1108) ----------------------------------
+
+
+class _GlobalWritable:
+    """선언에 더해 저장소의 global ``org`` 를 rw 로 연다 — writers 에 적힌 것과 같은 조건."""
+
+    def __init__(self, declared: MemoryBaseline) -> None:
+        self.declared = declared
+
+    def allows(self, agent, target, mode, identity=None) -> bool:
+        return target == "global:global:org" or self.declared.allows(agent, target, mode, identity)
+
+
+async def test_a_user_agent_cannot_search_or_append_a_global_space(stack):
+    stack.registry.baselines = {
+        ResourceKind.MEMORY: _GlobalWritable(stack.registry.baselines[ResourceKind.MEMORY])
+    }
+    stack.registry.user_owned = lambda agent: agent == RESEARCHER
+    user = stack.agent(stack.registry.issue_identity(RESEARCHER, "dep-1"))
+    operator = stack.agent(stack.registry.issue_identity(WRITER, "dep-2"))
+
+    await operator.append("org", **fact())
+    await operator.search("태그", spaces=["org"])  # 색인은 비동기 — 거부되지 않는 것만 본다
+
+    assert (await refused(user.search("태그", spaces=["org"]))).code == ErrorCode.MEM_001
+    assert (await refused(user.append("org", **fact("b")))).code == ErrorCode.MEM_001
+    assert "org" not in {s["alias"] for s in await user.spaces()}

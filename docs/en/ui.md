@@ -290,6 +290,15 @@ Widening is not here. Grants come from a permission agent within the ceiling, an
 changed in the group declaration. For an emergency, see the
 [access control runbook](runbooks/access-control.md).
 
+#### External access approval (#1108)
+
+An operator connection has an approval panel for agents that signed-up users own and that declare outside
+reach (egress hosts, remote MCP servers, sidecar images): it lists the targets and the state (`pending` /
+`approved`) and has **승인** and **회수** buttons. The agent list carries a badge with the approval state. An
+agent that is `pending` cannot be deployed (`ACC_001`). The page and the routes behind it are in
+[External access approval](api.md#login-sessions-web-ui). A `user` session sees only its own agents, graphs and member
+groups in the catalog; screen details are still moving.
+
 ### 계정 — invite codes and signed-up accounts
 
 Shown only on an operator connection (an operator login or the control token); a `user` session

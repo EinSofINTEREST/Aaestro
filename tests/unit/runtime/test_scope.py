@@ -254,3 +254,28 @@ def test_values_come_from_the_planned_scope_and_owner():
     env_of(member_manifest(), EVERYWHERE)
 
     assert EVERYWHERE.reads[-1] == (SecretScope.LOCAL, "researcher", "KEY")
+
+
+# --- 사용자 에이전트 (#1108) ---------------------------------------------------
+
+
+def test_a_user_agent_does_not_resolve_global_only_keys():
+    source = FakeSecretSource(global_={"KEY": "global"})
+
+    plan = plan_secrets(
+        member_manifest(), groups=GROUPS, keys=source.keys, proxied=False, user_owned=True
+    )
+
+    assert plan.unresolved == (0,)
+    assert plan.resolved == ()
+
+
+def test_a_user_agent_still_resolves_local_and_group_keys():
+    local = FakeSecretSource(local={"researcher": {"KEY": "local"}}, global_={"KEY": "global"})
+    group = FakeSecretSource(group={"research": {"KEY": "group"}}, global_={"KEY": "global"})
+
+    for source, expected in ((local, "local"), (group, "group")):
+        plan = plan_secrets(
+            member_manifest(), groups=GROUPS, keys=source.keys, proxied=False, user_owned=True
+        )
+        assert secret_env(plan, source) == {"KEY": expected}

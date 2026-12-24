@@ -215,7 +215,37 @@ def test_owner_store_errors_are_stor_003(tmp_path):
     for call in (
         lambda: store.record_owner("agent", "01k", "alice"),
         lambda: store.owner("agent", "01k"),
+        lambda: store.owned_keys("agent", "alice"),
+        lambda: store.add_group_member("research", "alice"),
+        lambda: store.is_group_member("research", "alice"),
+        lambda: store.member_groups("alice"),
     ):
         with pytest.raises(AaestroError) as caught:
             call()
         assert caught.value.code == ErrorCode.STOR_003
+
+
+def test_owned_keys_lists_only_that_owners_keys_of_that_kind(store):
+    store.record_owner("agent", "01a", "alice")
+    store.record_owner("agent", "01b", "bob")
+    store.record_owner("graph", "01g", "alice")
+
+    assert store.owned_keys("agent", "alice") == {"01a"}
+    assert store.owned_keys("graph", "alice") == {"01g"}
+    assert store.owned_keys("agent", "carol") == frozenset()
+
+
+def test_group_members_are_per_group_and_adding_twice_is_harmless(store):
+    store.add_group_member("research", "alice", "owner")
+    store.add_group_member("research", "alice", "member")
+    store.add_group_member("ops", "bob")
+
+    assert store.is_group_member("research", "alice")
+    assert not store.is_group_member("research", "bob")
+    assert store.member_groups("alice") == {"research"}
+    assert store.member_groups("carol") == frozenset()
+
+
+def test_add_group_member_unknown_role_raises_value_error(store):
+    with pytest.raises(ValueError, match="role"):
+        store.add_group_member("research", "alice", "admin")

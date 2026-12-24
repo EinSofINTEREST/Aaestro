@@ -418,10 +418,19 @@ A2A 에서 피호출자는 통제받는 쪽이 아니라 **보호받는 쪽**이
 
 **웹 UI 로그인 세션의 역할** (#1101 · #1104): 계정 파일 (`orchestrator.login_users_file`) 의 계정은 `operator` 세션 —
 control plane 토큰과 같은 권한이다. 계정 저장소 (`orchestrator.account_store`, 초대 코드 가입) 의 계정은 `user` 세션이고
-`GET /v1/login` · `POST /v1/logout` 말고는 어떤 운영자 라우트에도 닿지 않는다 — 자격 없는 요청과 같은 401 이다. 강제 지점은
+`GET /v1/login` · `POST /v1/logout` 과 카탈로그 읽기 · authoring 라우트 (`user_api`, #1108) 말고는 어떤 운영자 라우트에도 닿지 않는다 — 그 밖은 자격 없는 요청과 같은 401 이다. 강제 지점은
 control plane 의 인증 경계 (라우팅 전 · 라우트 검사) 다 — 라우트 검사는 control token 과 무관하게 user 세션을 거절한다
 (토큰 없는 구성에는 라우팅 전 검사가 없다). 운영자는 계정을 비활성화할 수 있고 (#1105) user 세션은 요청마다 저장소의 계정 상태 (세션 세대) 로 확인한다 —
 비활성화하면 어느 프로세스의 세션이든 즉시 거절되고 다시 활성화해도 옛 세션은 살아나지 않으며, 저장소를 읽지 못하면 거절한다
+
+**사용자 선언의 경계** (#1108): 일반 사용자는 자기 에이전트 · 그래프만 만들고 고치며, 목록에는 자기 키 · 멤버 그룹 · 게시된 모듈만 보인다.
+남의 키 · 운영자의 키 · 비멤버 그룹은 없는 키와 같은 `NF_001` 이다. 그래프 노드 `agent` · 서브그래프 · compactor 는 자기 키만 가리킬 수 있고
+`metadata.group` 은 멤버 그룹만, `runtime.image` 는 미선언 · agent base · 자기 빌드 태그만 받는다 (`VAL_002`). 소유자 행이 없는 키는 운영자 것이다.
+사용자 에이전트는 global 스코프를 얻지 못한다 — secrets 는 local · 소속 group 만 해석하고 (02 Secrets Injection), global memory space 는 레지스트리가
+선언 (`writers`) · 부여와 무관하게 거부한다 (09 Access Enforcement). 외부 접속 (`runtime.egress` 호스트 · url 이 있는 외부 MCP · sidecar 이미지) 은
+운영자가 (에이전트, 대상 집합 지문) 으로 승인해야 배포된다 — 미승인 배포는 검증이 `ACC_001` (`kind: external_access_pending`) 로 거절하고, 저장 · 초안 검증은 막지 않는다.
+승인은 계정 저장소의 `external_approvals` 에 있고 운영자 소유 에이전트는 대상이 아니다.
+합계 검사 (A2A 포트 · 그룹 · 호스트 quota) 는 사용자 검증도 저장된 전체를 세고, finding 에는 숨긴 이름을 싣지 않는다.
 
 ### 판정 캐시와 장애 시 동작
 

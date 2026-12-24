@@ -17,7 +17,7 @@ import inspect
 import json
 import re
 from contextlib import asynccontextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 from uuid import uuid4
 
@@ -31,6 +31,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aaestro.body_limit import read_capped
+from aaestro.catalog import not_found
 from aaestro.core.agent import (
     DIRECT_RUN_PREFIX,
     MAX_STEER_BY_CHARS,
@@ -83,7 +84,7 @@ from aaestro.orchestrator.login import (
     Logins,
     Role,
 )
-from aaestro.orchestrator.owners import OPERATOR
+from aaestro.orchestrator.owners import OPERATOR, UserScope, external_access, require_owner
 from aaestro.orchestrator.runstore import (
     RESUMING_VERDICTS,
     UNFINISHED_STATUSES,
@@ -95,7 +96,14 @@ from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+    from collections.abc import (
+        AsyncGenerator,
+        AsyncIterator,
+        Awaitable,
+        Callable,
+        Iterable,
+        Mapping,
+    )
     from pathlib import Path
 
     from langgraph.types import StateSnapshot
@@ -332,6 +340,7 @@ def create_app(
     channel_token: str | None = None,
     tasks: ReplicaTasks | None = None,
     logins: Logins | None = None,
+    agent_base_image: str | None = None,
 ) -> FastAPI:
     """Build the Control Plane app.
 
@@ -364,7 +373,10 @@ def create_app(
         logins: Operator accounts for the web UI (#1101). 있으면 `/v1/login` · `/v1/logout` 을 열고
             유효한 operator 세션 쿠키를 운영자 토큰과 같게 받는다. 없으면 두 라우트는 없는 라우트다.
             가입을 켠 것이면 (#1104) `/v1/signup` 도 연다 — 가입 계정의 user 세션은 운영자
-            라우트에 닿지 않는다 (자격 없는 요청과 같은 401).
+            라우트에 닿지 않는다 (자격 없는 요청과 같은 401). 예외는 자기 선언과 게시된 모듈을
+            다루는 카탈로그 · authoring 라우트다 (#1108) — 남의 키는 없는 키와 같은 ``NF_001`` 이다.
+        agent_base_image: The configured agent base image (#1108) — 사용자 에이전트가 선언할 수 있는
+            ``runtime.image`` 는 이것 · 자기 빌드 태그 · 미선언뿐이다.
 
     Returns:
         The FastAPI application.
@@ -403,6 +415,19 @@ def create_app(
         route_class=admit_first(
             _guard_except_cancel(
                 _or_session(require_token(token, realm="control plane token"), logins)
+            )
+        )
+    )
+    # user 세션도 닿는 라우트 (#1108) — 자기 에이전트 · 그래프와 게시된 모듈. 라우팅 전 검사의
+    # 허용 패턴도 이 라우터에서 뽑는다. 라우트 안에서 주체로 다시 좁힌다
+    user_api = APIRouter(
+        route_class=admit_first(
+            _guard_except_cancel(
+                _or_session(
+                    require_token(token, realm="control plane token"),
+                    logins,
+                    user_routes=lambda _request: True,
+                )
             )
         )
     )
@@ -645,10 +670,11 @@ def create_app(
             run_id, "cancelling a graph run is not supported; drain it"
         )
 
+    owners = None if logins is None else logins.accounts
     if catalog is not None:
-        _mount_catalog(api, catalog)
+        _mount_catalog(user_api, catalog, owners)
     if author is not None:
-        _mount_authoring(api, author, None if logins is None else logins.accounts)
+        _mount_authoring(api, user_api, author, owners, agent_base_image)
     if builder is not None:
         _mount_images(api, builder)
     if deployments is not None:
@@ -661,6 +687,8 @@ def create_app(
         _mount_agent_tasks(api, tasks)
     if logins is not None and logins.accounts is not None:
         _mount_account_admin(api, logins, logins.accounts)
+        if catalog is not None:
+            _mount_external_access(api, catalog, logins.accounts)
     audiences = None
     if access is not None:
         from aaestro.orchestrator.access_api import mount_access
@@ -680,12 +708,18 @@ def create_app(
         channel_token,
         _patterns(channel_api) + _patterns(channel_runs),
     )
+    user_routes = _patterns(user_api)
     if before_routing is not None:
         # 라우팅보다도 먼저 — 없는 경로 404 · 틀린 메서드 405 + `Allow` 로 라우트 표가 새지 않게.
         # 여기서는 청중을 가리고 그 청중이 닿는 경로인지만 본다. 라우트별 검사가 다시 좁힌다
         app.add_middleware(
             AdmitBeforeRouting,
-            admit=_or_session(before_routing, logins, sets_principal=False),
+            admit=_or_session(
+                before_routing,
+                logins,
+                sets_principal=False,
+                user_routes=lambda request: _routed_to(request, user_routes),
+            ),
             open_routes=_open_routes(logins),
             open_prefixes=OPEN_PREFIXES,
             render_error=_error_response,
@@ -699,6 +733,7 @@ def create_app(
         render=_error_response,
     )
     app.include_router(api)
+    app.include_router(user_api)
     app.include_router(channel_api)
     app.include_router(channel_runs)
     if logins is not None:
@@ -829,7 +864,11 @@ def _with_session(session: str, ttl_s: int) -> Response:
 
 
 def _or_session(
-    check: Admission, logins: Logins | None, *, sets_principal: bool = True
+    check: Admission,
+    logins: Logins | None,
+    *,
+    sets_principal: bool = True,
+    user_routes: Callable[[Request], bool] | None = None,
 ) -> Admission:
     """``check`` 를 지나거나, Bearer 없이 유효한 operator 세션 쿠키를 낸 요청을 운영자로 받는다.
 
@@ -837,8 +876,10 @@ def _or_session(
     무관하게 거절한다 — 토큰 없는 구성에서는 ``check`` 가 누구나 통과시키므로 넘기면 운영자 라우트에
     닿는다. 응답은 자격 없는 요청과 같은 401 이다. Bearer 를 냈으면 쿠키를 보지 않는다 — 틀린 토큰을
     쿠키가 덮지 않게. 받아들인 요청에는 주체 ``request.state.principal`` 을 남긴다 (#1107) —
-    지금은 운영자 하나뿐이라 ``logins`` 가 없어도 감싼다. 라우팅 전 검사 (``sets_principal=False``)
-    는 enforcer · 에이전트 신원도 통과시키므로 주체를 남기지 않는다 — 라우트별 검사가 남긴다.
+    ``logins`` 가 없어도 감싼다 (그때 주체는 운영자뿐이다). 라우팅 전 검사
+    (``sets_principal=False``) 는 enforcer · 에이전트 신원도 통과시키므로 주체를 남기지 않는다 —
+    라우트별 검사가 남긴다.
+    ``user_routes`` 가 참인 요청만 user 세션을 받고 주체를 그 계정 이름으로 남긴다 (#1108).
     """
 
     async def admit(request: Request) -> None:
@@ -852,11 +893,16 @@ def _or_session(
                 request.state.principal = OPERATOR
             return
         if held is not None:
-            raise _invalid_control_token()
+            if user_routes is None or not user_routes(request):
+                raise _invalid_control_token()
+            _reject_cross_site(request)
+            if sets_principal:
+                request.state.principal = held[0]
+            return
         outcome = check(request)
         if inspect.isawaitable(outcome):
             await outcome
-        # 통과한 자격 (운영자 · 채널 토큰, 토큰 없는 구성) 은 모두 운영자 주체다 — user 세션은 #1108
+        # 통과한 자격 (운영자 · 채널 토큰, 토큰 없는 구성) 은 모두 운영자 주체다
         if sets_principal:
             request.state.principal = OPERATOR
 
@@ -941,6 +987,70 @@ def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccount
         return await set_active(name, active=True)
 
 
+class ExternalApproval(BaseModel):
+    """``POST /v1/agents/{name}/external-access/approve`` 본문 — 승인할 지문 (#1108)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    fingerprint: str = Field(strict=True)
+
+
+def _mount_external_access(api: APIRouter, catalog: Catalog, accounts: SqliteAccountStore) -> None:
+    """사용자 에이전트의 외부 접속 승인 (#1108) — 운영자 라우터에만 있다.
+
+    승인은 (에이전트, 지문) 이다 — 대상이 바뀌면 배포 검증이 다시 거절한다. 감사 줄에는 대상
+    원문을 싣지 않고 수만 싣는다.
+    """
+
+    def refused(message: str, reason: str) -> AaestroError:
+        return AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message=message,
+            details={"field": "fingerprint", "reason": reason},
+        )
+
+    @api.get("/v1/external-access")
+    async def list_external_access() -> dict[str, Any]:
+        def collect() -> list[dict[str, Any]]:
+            items = []
+            for name, manifest in catalog.agents().items.items():
+                found = external_access(accounts, manifest)
+                if found["state"] != "not_required":
+                    items.append({"agent": name, "owner": accounts.owner("agent", name), **found})
+            return items
+
+        return {"items": await asyncio.to_thread(collect)}
+
+    @api.post("/v1/agents/{name}/external-access/approve")
+    async def approve_external_access(
+        name: str, body: Annotated[Any, Body()] = None
+    ) -> dict[str, Any]:
+        form = _parsed({} if body is None else body, ExternalApproval)
+        manifest = catalog.agent(name)
+        found = await asyncio.to_thread(external_access, accounts, manifest)
+        if found["state"] == "not_required":
+            raise refused("agent does not need external access approval", "not_required")
+        if form.fingerprint != found["fingerprint"]:
+            raise refused("fingerprint does not match the current targets", "fingerprint_mismatch")
+        await asyncio.to_thread(
+            accounts.approve_external, name, form.fingerprint, found["targets"], OPERATOR
+        )
+        log.info(
+            "external access approved",
+            agent=name,
+            decided_by=OPERATOR,
+            target_count=len(found["targets"]),
+        )
+        return {**found, "state": "approved"}
+
+    @api.post("/v1/agents/{name}/external-access/revoke", status_code=status.HTTP_204_NO_CONTENT)
+    async def revoke_external_access(name: str) -> Response:
+        if await asyncio.to_thread(accounts.revoke_external, name):
+            log.info("external access revoked", agent=name, decided_by=OPERATOR)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 def _invalid_control_token() -> HTTPException:
     """자격 없는 요청의 401 — 모든 운영자 라우트 검사가 같은 본문 · 헤더를 낸다."""
     return HTTPException(
@@ -1007,12 +1117,7 @@ def _any_audience(
         )
         if is_operator or (is_enforcer and path in enforcer_paths):
             return
-        # 라우터가 맞추는 경로 그대로 — url.path 는 urlsplit 이 \t \r \n 을 지운 값이라 어긋난다
-        routed = request.scope["path"]
-        if is_channel and any(
-            request.method in methods and pattern.fullmatch(routed)
-            for methods, pattern in channel_routes
-        ):
+        if is_channel and _routed_to(request, channel_routes):
             return
         # 신원 조회는 경로와 무관하게 한다 — 저장소 장애의 503 이 "에이전트 경로" 를 드러내지 않게
         is_agent = (
@@ -1026,6 +1131,15 @@ def _any_audience(
         raise _invalid_control_token()
 
     return check
+
+
+def _routed_to(request: Request, routes: tuple[ChannelRoute, ...]) -> bool:
+    """메서드와 경로 전체가 ``routes`` 중 하나에 맞는지."""
+    # 라우터가 맞추는 경로 그대로 — url.path 는 urlsplit 이 \t \r \n 을 지운 값이라 어긋난다
+    routed = request.scope["path"]
+    return any(
+        request.method in methods and pattern.fullmatch(routed) for methods, pattern in routes
+    )
 
 
 def _patterns(router: APIRouter) -> tuple[ChannelRoute, ...]:
@@ -1113,12 +1227,38 @@ def _mount_ui(app: FastAPI) -> None:
         return RedirectResponse(url="/ui/")
 
 
-def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
+async def _user_scope(owners: SqliteAccountStore | None, request: Request) -> UserScope | None:
+    """요청 주체가 사용자면 그가 보는 범위 (#1108) — 운영자 · 계정 저장소 없는 구성은 None."""
+    principal = request.state.principal
+    if owners is None or principal == OPERATOR:
+        return None
+    return await asyncio.to_thread(UserScope.of, owners, principal)
+
+
+async def _require_own(
+    owners: SqliteAccountStore | None, request: Request, kind: str, key: str
+) -> None:
+    """사용자는 자기 키에만 — 남의 키 · 운영자 키는 없는 키와 같은 ``NF_001`` (#1108)."""
+    if owners is not None:
+        await asyncio.to_thread(require_owner, owners, request.state.principal, kind, key)
+
+
+def _mount_catalog(api: APIRouter, catalog: Catalog, owners: SqliteAccountStore | None) -> None:
     """읽기 전용 카탈로그 — UI 가 "무엇으로 조립할 수 있는가" 를 보는 표면.
 
     목록은 파싱된 것과 **깨진 것을 함께** 돌려준다. 하나가 깨졌다고 전체를
-    500 으로 답하면 운영자는 어느 파일인지 모른다.
+    500 으로 답하면 운영자는 어느 파일인지 모른다. 사용자에게는 자기 에이전트 · 그래프와 멤버
+    그룹만 보이고 (#1108), 남의 키의 단건 조회는 없는 키와 같은 ``NF_001`` 이다. 모듈은 모두 보인다.
     """
+
+    async def visible[T: BaseModel](request: Request, kind: str, found: Listing[T]) -> Listing[T]:
+        scope = await _user_scope(owners, request)
+        return found if scope is None else found.only(kind, scope.sees)
+
+    async def require_visible(request: Request, kind: str, name: str) -> None:
+        scope = await _user_scope(owners, request)
+        if scope is not None and not scope.sees(kind, name):
+            raise not_found(kind, name)
 
     def listing(found: Listing[Any], summary: Callable[[Any], dict[str, Any]]) -> dict[str, Any]:
         return {
@@ -1127,9 +1267,13 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
         }
 
     @api.get("/v1/agents")
-    async def list_agents() -> dict[str, Any]:
+    async def list_agents(request: Request) -> dict[str, Any]:
+        found = await visible(request, "agent", catalog.agents())
+        access = await asyncio.to_thread(
+            lambda: {n: external_access(owners, m) for n, m in found.items.items()}
+        )
         return listing(
-            catalog.agents(),
+            found,
             lambda m: {
                 "name": m.name,
                 "version": m.metadata.version,
@@ -1137,17 +1281,27 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
                 "description": m.metadata.description,
                 "display_name": m.metadata.display_name,
                 "model": {"provider": m.spec.model.provider, "name": m.spec.model.name},
+                "external_access": access[m.name],
             },
         )
 
     @api.get("/v1/agents/{name}")
-    async def get_agent(name: str) -> dict[str, Any]:
+    async def get_agent(request: Request, name: str) -> dict[str, Any]:
+        await _require_own(owners, request, "agent", name)
         return catalog.agent(name).model_dump(mode="json", by_alias=True)
 
+    # 단건 본문은 선언 그대로다 — UI 가 그것을 고쳐 다시 저장하므로 (extra="forbid") 필드를 덧붙이지
+    # 않고 형제 경로로 둔다 (#1108)
+    @api.get("/v1/agents/{name}/external-access")
+    async def get_external_access(request: Request, name: str) -> dict[str, Any]:
+        await _require_own(owners, request, "agent", name)
+        manifest = catalog.agent(name)
+        return await asyncio.to_thread(external_access, owners, manifest)
+
     @api.get("/v1/graphs")
-    async def list_graphs() -> dict[str, Any]:
+    async def list_graphs(request: Request) -> dict[str, Any]:
         return listing(
-            catalog.graphs(),
+            await visible(request, "graph", catalog.graphs()),
             lambda g: {
                 "name": g.metadata.name,
                 "version": g.metadata.version,
@@ -1160,13 +1314,14 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
         )
 
     @api.get("/v1/graphs/{name}")
-    async def get_graph(name: str) -> dict[str, Any]:
+    async def get_graph(request: Request, name: str) -> dict[str, Any]:
+        await _require_own(owners, request, "graph", name)
         return catalog.graph(name).model_dump(mode="json", by_alias=True)
 
     @api.get("/v1/groups")
-    async def list_groups() -> dict[str, Any]:
+    async def list_groups(request: Request) -> dict[str, Any]:
         return listing(
-            catalog.groups(),
+            await visible(request, "group", catalog.groups()),
             lambda g: {
                 "name": g.metadata.name,
                 "description": g.metadata.description,
@@ -1175,7 +1330,8 @@ def _mount_catalog(api: APIRouter, catalog: Catalog) -> None:
         )
 
     @api.get("/v1/groups/{name}")
-    async def get_group(name: str) -> dict[str, Any]:
+    async def get_group(request: Request, name: str) -> dict[str, Any]:
+        await require_visible(request, "group", name)
         return catalog.group(name).model_dump(mode="json", by_alias=True)
 
     @api.get("/v1/modules/{module_type}")
@@ -1310,79 +1466,131 @@ async def _saved_or_revived(
     return await asyncio.to_thread(save, True)
 
 
-def _mount_authoring(api: APIRouter, author: Author, owners: SqliteAccountStore | None) -> None:
-    """검증 후 저장 — 검증 없이 쓰는 경로는 없다 (01 Contract Validation)."""
+def _mount_authoring(
+    api: APIRouter,
+    user_api: APIRouter,
+    author: Author,
+    owners: SqliteAccountStore | None,
+    base_image: str | None,
+) -> None:
+    """검증 후 저장 — 검증 없이 쓰는 경로는 없다 (01 Contract Validation).
 
-    @api.post("/v1/validate")
-    async def validate(body: Annotated[Any, Body()]) -> dict[str, Any]:
-        draft = _parsed(body, Draft)
+    선언 라우트는 ``user_api`` 에 둔다 (#1108): 사용자는 자기 키만 고치고 지우며, 그래프는 자기
+    에이전트 · 그래프만 가리키고, 에이전트는 멤버 그룹 · 허용된 이미지만 선언한다. 검증은 자기
+    선언만 보는 ``Author`` 로 한다. 재료는 운영자 라우터 ``api`` 에 남는다.
+    """
+
+    async def scoped(request: Request) -> tuple[Author, UserScope | None]:
+        scope = await _user_scope(owners, request)
+        return (author, None) if scope is None else (replace(author, visible=scope.sees), scope)
+
+    def checked(
+        scope: UserScope | None,
+        graphs: Iterable[GraphTopology],
+        agents: Iterable[AgentManifest],
+        *,
+        drafts: bool = False,
+    ) -> None:
+        """사용자 선언의 참조 · 그룹 · 이미지 — 운영자는 보지 않는다.
+
+        ``drafts`` 면 같은 요청의 키도 자기 것으로 본다.
+        """
+        if scope is None:
+            return
+        graphs, agents = list(graphs), list(agents)
+        extra_agents = [a.name for a in agents] if drafts else []
+        extra_graphs = [g.metadata.name for g in graphs] if drafts else []
+        for manifest in agents:
+            scope.check_agent(manifest, base_image=base_image)
+        for topology in graphs:
+            scope.check_graph(topology, agents=extra_agents, graphs=extra_graphs)
+
+    @user_api.post("/v1/validate")
+    async def validate(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """초안을 저장된 것과 함께 검증만 한다 — 아무것도 쓰지 않는다."""
-        return _report(
-            # 모듈 해석 · 로드가 파일을 훑는다 — 서빙 루프를 세우지 않게 스레드에서
-            await asyncio.to_thread(
-                author.validate,
-                graphs=[_parsed(g, GraphTopology) for g in draft.graphs],
-                agents=[_parsed(a, AgentManifest) for a in draft.agents],
-            )
-        )
+        draft = _parsed(body, Draft)
+        graphs = [_parsed(g, GraphTopology) for g in draft.graphs]
+        agents = [_parsed(a, AgentManifest) for a in draft.agents]
+        writer, scope = await scoped(request)
+        checked(scope, graphs, agents, drafts=True)
+        # 모듈 해석 · 로드가 파일을 훑는다 — 서빙 루프를 세우지 않게 스레드에서
+        return _report(await asyncio.to_thread(writer.validate, graphs=graphs, agents=agents))
 
-    @api.put("/v1/declarations")
-    async def put_declarations(body: Annotated[Any, Body()]) -> dict[str, Any]:
+    @user_api.put("/v1/declarations")
+    async def put_declarations(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """그래프와 에이전트를 **함께** 검증하고 함께 쓴다 — 에이전트 버전을 올리면서
         그것을 참조하는 그래프를 같이 올릴 때 따로는 어느 순서로도 통과하지 못한다.
-        있는 키의 갱신 전용이다 — 지운 키는 되살리지 않는다 (#1107)."""
+        있는 키의 갱신 전용이다 — 지운 키는 되살리지 않는다 (#1107). 사용자는 모든 키가
+        자기 것이어야 한다 (#1108)."""
         draft = _parsed(body, Declarations)
-        written = await asyncio.to_thread(
-            author.save_all,
-            graphs={n: _parsed(g, GraphTopology) for n, g in draft.graphs.items()},
-            agents={n: _parsed(a, AgentManifest) for n, a in draft.agents.items()},
-        )
+        graphs = {n: _parsed(g, GraphTopology) for n, g in draft.graphs.items()}
+        agents = {n: _parsed(a, AgentManifest) for n, a in draft.agents.items()}
+        writer, scope = await scoped(request)
+        if scope is not None:
+            for kind, keys in (("agent", agents), ("graph", graphs)):
+                for key in keys:
+                    if not scope.sees(kind, key):
+                        raise not_found(kind, key)
+        checked(scope, graphs.values(), agents.values())
+        written = await asyncio.to_thread(writer.save_all, graphs=graphs, agents=agents)
         return {"written": [str(p) for p in written]}
 
-    @api.post("/v1/graphs", status_code=status.HTTP_201_CREATED)
+    @user_api.post("/v1/graphs", status_code=status.HTTP_201_CREATED)
     async def create_graph(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """새 그래프 — 키는 서버가 발급한다 (#1133). PUT 은 있는 키의 갱신뿐이다."""
         topology = _parsed(_with_issued_key(body), GraphTopology)
+        writer, scope = await scoped(request)
+        checked(scope, [topology], [])
         await _record_owner(owners, "graph", topology.metadata.name, request)
-        path = await asyncio.to_thread(author.create_graph, topology)
+        path = await asyncio.to_thread(writer.create_graph, topology)
         return {"name": topology.metadata.name, "path": str(path)}
 
-    @api.post("/v1/agents", status_code=status.HTTP_201_CREATED)
+    @user_api.post("/v1/agents", status_code=status.HTTP_201_CREATED)
     async def create_agent(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         manifest = _parsed(_with_issued_key(body), AgentManifest)
+        writer, scope = await scoped(request)
+        checked(scope, [], [manifest])
         await _record_owner(owners, "agent", manifest.name, request)
-        path = await asyncio.to_thread(author.create_agent, manifest)
+        path = await asyncio.to_thread(writer.create_agent, manifest)
         return {"name": manifest.name, "path": str(path)}
 
-    @api.put("/v1/graphs/{name}")
+    @user_api.put("/v1/graphs/{name}")
     async def put_graph(
         request: Request, name: str, body: Annotated[Any, Body()]
     ) -> dict[str, Any]:
+        await _require_own(owners, request, "graph", name)
         topology = _parsed(body, GraphTopology)
+        writer, scope = await scoped(request)
+        checked(scope, [topology], [])
         path = await _saved_or_revived(
             owners,
             "graph",
             name,
             request,
-            lambda revive: author.save_graph(name, topology, revive=revive),
+            lambda revive: writer.save_graph(name, topology, revive=revive),
         )
         return {"name": name, "path": str(path)}
 
-    @api.delete("/v1/graphs/{name}", status_code=status.HTTP_204_NO_CONTENT)
-    async def delete_graph(name: str) -> None:
-        await asyncio.to_thread(author.delete_graph, name)
+    @user_api.delete("/v1/graphs/{name}", status_code=status.HTTP_204_NO_CONTENT)
+    async def delete_graph(request: Request, name: str) -> None:
+        await _require_own(owners, request, "graph", name)
+        writer, _scope = await scoped(request)
+        await asyncio.to_thread(writer.delete_graph, name)
 
-    @api.put("/v1/agents/{name}")
+    @user_api.put("/v1/agents/{name}")
     async def put_agent(
         request: Request, name: str, body: Annotated[Any, Body()]
     ) -> dict[str, Any]:
+        await _require_own(owners, request, "agent", name)
         manifest = _parsed(body, AgentManifest)
+        writer, scope = await scoped(request)
+        checked(scope, [], [manifest])
         path = await _saved_or_revived(
             owners,
             "agent",
             name,
             request,
-            lambda revive: author.save_agent(name, manifest, revive=revive),
+            lambda revive: writer.save_agent(name, manifest, revive=revive),
         )
         return {"name": name, "path": str(path)}
 
@@ -1399,7 +1607,7 @@ def _mount_authoring(api: APIRouter, author: Author, owners: SqliteAccountStore 
     async def delete_materials(name: str) -> None:
         await asyncio.to_thread(author.delete_materials, name)
 
-    @api.delete(
+    @user_api.delete(
         "/v1/agents/{name}",
         # 성공이 두 갈래다 — 생성된 클라이언트가 한쪽만 알면 다른 쪽을 실패로 읽는다 (#301 리뷰)
         responses={
@@ -1421,9 +1629,11 @@ def _mount_authoring(api: APIRouter, author: Author, owners: SqliteAccountStore 
             },
         },
     )
-    async def delete_agent(name: str) -> Response:
+    async def delete_agent(request: Request, name: str) -> Response:
         """선언을 지운다 — 빈 디렉토리는 함께, 사람이 둔 파일이 남으면 그 목록을 답한다 (#258)."""
-        retained = await asyncio.to_thread(author.delete_agent, name)
+        await _require_own(owners, request, "agent", name)
+        writer, _scope = await scoped(request)
+        retained = await asyncio.to_thread(writer.delete_agent, name)
         if not retained:
             return Response(status_code=status.HTTP_204_NO_CONTENT)
         return JSONResponse(status_code=status.HTTP_200_OK, content={"retained": retained})

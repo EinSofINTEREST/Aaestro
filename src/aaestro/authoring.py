@@ -25,9 +25,9 @@ import structlog
 import yaml
 from pydantic import BaseModel
 
-from aaestro.catalog import MODULE_TYPES, Catalog, Problem, not_found
+from aaestro.catalog import MODULE_TYPES, Catalog, Listing, Problem, not_found
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import AgentManifest, GroupManifest, agent_name
+from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, AgentManifest, GroupManifest, agent_name
 from aaestro.core.topology import GraphTopology
 from aaestro.core.yamlio import MAX_YAML_BYTES
 from aaestro.deploy import Finding, ValidationReport, validate_deployment
@@ -185,6 +185,14 @@ class Author:
         secrets_lenient: Skip the env_allowlist check with a warning when the source cannot be
             read at OS level (CLI 전용, 서버 배포 검증은 쓰지 않는다). 소유자 판정은
             원천이 표지를 떼면 실패로 남는다.
+        visible: Which saved declarations a user's validation sees (#1108) — ``(kind, key)``.
+            None 이면 전부 (운영자). 사용자의 검증은 자기 에이전트 · 그래프와 멤버 그룹의
+            문제만 보고 채널은 보지 않는다 — 남의 선언이 finding 으로 새지 않게.
+        user_owned: Agent name to whether a regular user owns it (#1108). 배포 검증
+            (``deploying=True``) 에서만 쓴다 — secrets 의 global 스코프를 닫는다.
+        external_approved: (agent, fingerprint) to the operator's approval of its outside
+            reach (#1108). 배포 검증에서만 본다 — 승인은 저장된 선언에만 줄 수 있으므로
+            저장 · 초안 검증이 이것으로 막히면 승인할 선언을 만들 길이 없다.
     """
 
     catalog: Catalog
@@ -199,6 +207,9 @@ class Author:
     decision_providers: Mapping[str, frozenset[str]] = field(default_factory=dict)
     secrets: SecretSource | None = None
     secrets_lenient: bool = False
+    visible: Callable[[str, str], bool] | None = None
+    user_owned: Callable[[str], bool] | None = None
+    external_approved: Callable[[str, str], bool] | None = None
 
     # --- 검증 ----------------------------------------------------------------
 
@@ -229,10 +240,24 @@ class Author:
         올릴 수 있어서, 저장 · 초안 검증이 재료를 요구하면 새 에이전트를 저장할 길이 없다.
         """
         saved_agents, saved_groups = self.catalog.agents(), self.catalog.groups()
+        saved_graphs, saved_channels = self.catalog.graphs(), self.catalog.channels()
+        capacity = None
+        if self.visible is not None:
+            # 합계 검사 (포트 · quota) 는 숨긴 에이전트까지 센다 — 운영자 배포가 같은 합계를 본다
+            capacity = {**saved_agents.items, **{m.name: m for m in agents}}
+            saved_agents = saved_agents.only("agent", self.visible)
+            saved_graphs = saved_graphs.only("graph", self.visible)
+            # 그룹은 멤버 그룹만 — 비멤버 그룹의 선언 · 결함이 finding 으로 새지 않게. 예약 그룹
+            # global 은 남긴다: 모든 에이전트가 속하고 global secrets · quota 검사가 그 선언을
+            # 읽는다. 채널은 운영자 자산이다
+            groups = saved_groups.only("group", self.visible)
+            reserved = saved_groups.items.get(RESERVED_GLOBAL_GROUP)
+            global_item = {} if reserved is None else {RESERVED_GLOBAL_GROUP: reserved}
+            saved_groups = Listing(items={**global_item, **groups.items}, problems=groups.problems)
+            saved_channels = Listing()
         manifests = {**saved_agents.items, **{m.name: m for m in agents}}
         published = self.catalog.module_refs()
         promptsets, unloadable = self._promptsets(manifests.values(), published)
-        saved_graphs = self.catalog.graphs()
         drafted = {g.metadata.name for g in graphs}
         others = saved_graphs.items.items() if with_saved_graphs else ()
         topologies = [*graphs, *(g for n, g in others if n not in drafted)]
@@ -247,7 +272,6 @@ class Author:
         requirements, unreadable = self._skillset_requirements(manifests.values(), published)
         unloadable.extend(unreadable)
 
-        saved_channels = self.catalog.channels()
         report = validate_deployment(
             topologies,
             channels=saved_channels.items,
@@ -262,6 +286,7 @@ class Author:
                 *(Path(p.path).parent.name for p in saved_agents.problems),
             },
             manifests=manifests,
+            capacity_manifests=capacity,
             groups=saved_groups.items,
             resolvable_refs=published,
             promptsets=promptsets,
@@ -277,6 +302,9 @@ class Author:
             providers=self.providers,
             state_artifacts=self.state_artifacts,
             durable_checkpointer=self.durable_checkpointer,
+            # 저장 · 초안 검증은 그대로 둔다 (#1108) — 사용자 규칙은 배포에서 거절한다
+            user_owned=self.user_owned if deploying else None,
+            external_approved=self.external_approved if deploying else None,
             host_cpu_cores=self.host_cpu_cores,
             host_memory_bytes=self.host_memory_bytes,
         )
@@ -666,11 +694,14 @@ class Author:
             )
         )
         if referenced_by:
-            # 참조를 남긴 채 지우면 그 그래프는 다음 검증에서야 깨진다 — 지금 막는다
+            # 참조를 남긴 채 지우면 그 그래프는 다음 검증에서야 깨진다 — 지금 막는다.
+            # 사용자에게는 자기 그래프 키만 알린다 (#1108) — 남의 그래프 키가 새지 않게
             raise _rejected(
                 "agent is referenced by graphs and cannot be deleted",
                 agent=name,
-                referenced_by=referenced_by,
+                referenced_by=[
+                    g for g in referenced_by if self.visible is None or self.visible("graph", g)
+                ],
             )
         self._refuse_if_channel_targets("agent", name)
         self._refuse_if_in_use("agent", name)
@@ -872,10 +903,10 @@ class Author:
             if any(getattr(b.target, kind) == name for b in channel.spec.bindings)
         )
         if referenced_by:
+            # 사용자는 채널을 보지 못한다 (#1108) — 거절은 하되 채널 이름은 싣지 않는다
+            listed = {} if self.visible is not None else {"referenced_by": referenced_by}
             raise _rejected(
-                f"{kind} is referenced by channels and cannot be deleted",
-                **{kind: name},
-                referenced_by=referenced_by,
+                f"{kind} is referenced by channels and cannot be deleted", **{kind: name}, **listed
             )
 
     def _refuse_if_in_use(self, kind: str, name: str) -> None:

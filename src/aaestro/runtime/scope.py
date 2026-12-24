@@ -90,6 +90,7 @@ def plan_secrets(
     groups: Mapping[str, GroupManifest],
     keys: Callable[[SecretScope, str | None], frozenset[str]] | None,
     proxied: bool,
+    user_owned: bool = False,
 ) -> SecretPlan:
     """Plan where each ``env_allowlist`` key of an agent resolves.
 
@@ -101,6 +102,8 @@ def plan_secrets(
         keys: The source's key names per scope and owner (``SecretSource.keys``). None 이면
             원천을 모른다 — local 은 비고 group · global 은 목록만 본다 (원천 없는 사전 검증).
         proxied: Whether an egress proxy terminates model and remote MCP credentials.
+        user_owned: The agent belongs to a regular user (#1108) — global 스코프를 보지 않는다
+            (local > 소속 group 만). global 에만 있는 키는 해석되지 않은 키다.
 
     키 이름만 본다 — 계획된 키 파일의 권한 · 소유자 · 링크는 배포 검증이 `SecretSource.check` 로
     따로 보고, 내용 (크기 · NUL · UTF-8) 은 기동의 `secret_env` 가 값을 읽을 때 CFG_002 가 된다.
@@ -143,7 +146,7 @@ def plan_secrets(
             resolved.append(PlannedSecret(index, key, SecretScope.LOCAL, agent))
         elif key in group_listed and key in present(SecretScope.GROUP, group_name):
             resolved.append(PlannedSecret(index, key, SecretScope.GROUP, group_name))
-        elif key in global_listed and key in present(SecretScope.GLOBAL, None):
+        elif not user_owned and key in global_listed and key in present(SecretScope.GLOBAL, None):
             resolved.append(PlannedSecret(index, key, SecretScope.GLOBAL, None))
         else:
             unresolved.append(index)
