@@ -54,7 +54,7 @@ from aaestro.runtime.spec import (
 from aaestro.runtime.tokens import TokenIssuer, authenticated_env
 
 if TYPE_CHECKING:
-    from collections.abc import Awaitable, Callable, Mapping, Sequence
+    from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
 
     from aaestro.core.manifest import AgentManifest, GroupManifest
     from aaestro.observability.metrics import Metrics
@@ -512,7 +512,9 @@ class AgentLauncher:
                         # 교체는 실패하면 원래 레플리카가 같은 포트로 돌아오므로 판정하지 않는다
                         # (#676). 방금 조회가 넘어진 자리는 다시 묻지 않는다 — 루프 위 재조회다
                         self._retry_deferred_ports(
-                            skip=(deployment, agent, replica) if lookup_failed else None
+                            skip={(deployment, agent, replica, port) for port in releasing}
+                            if lookup_failed
+                            else frozenset()
                         )
                 finally:
                     # 포트 정리가 넘어져도 기동 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영
@@ -755,16 +757,19 @@ class AgentLauncher:
         if not self._claiming[key]:
             del self._claiming[key]
 
-    def _retry_deferred_ports(self, *, skip: tuple[str, str, int] | None = None) -> None:
+    def _retry_deferred_ports(
+        self, *, skip: Collection[tuple[str, str, int, int]] = frozenset()
+    ) -> None:
         """조회 실패로 미룬 포트 해제를 전부 다시 판정한다 — 또 실패하면 남는다 (#922).
 
         자기 자리만 보지 않는다: 기동 실패로 FAILED 가 된 배포는 정지 · 기동이 다시 오지 않으므로
         다른 배포의 정지 · 기동이 대신 본다. 판정은 `release_if_unowned` 의 소유 조건 그대로라
         뜬 · 기동 중 · 자리를 쥐러 가는 기동 (`_claiming`) · 정리 중 · 넘겨받은 자리의 포트는
-        놓지 않는다. ``skip`` 은 방금 조회가 넘어져 미룬 자리 — 곧바로 다시 묻지 않는다.
+        놓지 않는다. ``skip`` 은 방금 조회가 넘어져 미룬 포트 — 곧바로 다시 묻지 않는다.
+        같은 자리에 앞서 미뤄 둔 다른 포트는 그대로 다시 판정한다.
         """
         for d, a, r, port in sorted(self._ports_deferred):
-            if (d, a, r) != skip:
+            if (d, a, r, port) not in skip:
                 self.release_if_unowned(d, a, r, port)
 
     def orphans_of(self, agent: str, *, deployment: str) -> list[ContainerHandle]:

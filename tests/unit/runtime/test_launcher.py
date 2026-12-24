@@ -2126,3 +2126,40 @@ async def test_a_start_canceled_during_its_name_lookup_raises_the_cancel_even_if
     assert isinstance(excinfo.value.__cause__, RuntimeError), "정리 예외가 원인으로 남지 않았다"
     assert not agents._admitted
     assert not agents._starting
+
+
+async def test_a_failed_name_lookup_still_rejudges_ports_deferred_earlier_for_the_same_replica(
+    monkeypatch,
+):
+    """조회가 넘어진 기동은 방금 미룬 포트만 건너뛴다 — 같은 자리에 앞서 미뤄 둔 포트는 예전처럼
+    다시 판정한다 (qa #1192)."""
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class Unreadable(InMemoryNames):
+        def names_of(self, deployment_id: str):
+            raise RuntimeError("table unreachable")
+
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup"))),
+        names=ContainerNames(Unreadable()),
+    )
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    worker = _a2a_manifest()
+    earlier = 9109  # 앞선 조회 실패로 미뤄 둔 같은 자리의 포트
+    agents._ports_deferred.add((TEST_DEPLOYMENT, worker.name, 0, earlier))
+    real = agents.release_if_unowned
+    judged: list[int] = []
+
+    def recorded(deployment, agent, replica, port, **kwargs) -> None:
+        judged.append(port)
+        real(deployment, agent, replica, port, **kwargs)
+
+    monkeypatch.setattr(agents, "release_if_unowned", recorded)
+
+    with pytest.raises(AaestroError):
+        await agents.start(worker, deployment=TEST_DEPLOYMENT)
+
+    fresh = agents.ports.held(TEST_DEPLOYMENT, worker.name)
+    assert fresh is not None and fresh != earlier
+    assert earlier in judged, "앞서 미뤄 둔 포트를 다시 판정하지 않았다"
+    assert judged.count(fresh) == 1, "방금 미룬 포트를 곧바로 다시 판정했다"
