@@ -44,7 +44,6 @@ async def test_creating_a_held_call_returns_its_id_and_deadline():
         ResourceKind.MCP_TOOL,
         "mail/send",
         "send",
-        claimed_run_id="run-1",
         claimed_task_id="task-1",
         claimed_caller="planner",
     )
@@ -56,7 +55,6 @@ async def test_creating_a_held_call_returns_its_id_and_deadline():
             "kind": "mcp_tool",
             "target": "mail/send",
             "summary": "send",
-            "claimed_run_id": "run-1",
             "claimed_task_id": "task-1",
             "claimed_caller": "planner",
         }

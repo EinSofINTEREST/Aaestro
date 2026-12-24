@@ -48,7 +48,6 @@ def ask(pending_id: str = "p1", *, deadline: float = 2_000.0) -> PendingAsk:
         kind=ResourceKind.MCP_TOOL,
         target=TOOL,
         summary="send",
-        claimed_run_id=None,
         created_at=1_000.0,
         deadline=deadline,
     )
@@ -136,11 +135,10 @@ def test_two_sqlite_stores_on_one_file_let_one_decision_win(tmp_path: Path):
 
 
 def test_a_held_call_gets_an_id_and_a_deadline_from_the_registry(registry, clock):
-    held = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_run_id="run-1")
+    held = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send")
 
     assert len(held.pending_id) == 32 and int(held.pending_id, 16) >= 0
     assert held.deadline == clock.now + 60.0
-    assert held.claimed_run_id == "run-1"
     assert registry.pending(held.pending_id) == held
 
 
@@ -316,7 +314,6 @@ async def test_a_wait_ending_on_the_deadline_returns_expired(registry):
             kind=ResourceKind.MCP_TOOL,
             target=TOOL,
             summary="send",
-            claimed_run_id=None,
             created_at=1.0,
             deadline=1.5,
         )
@@ -390,6 +387,7 @@ def test_an_old_sqlite_file_gains_the_remember_columns(tmp_path: Path):
 
     path = tmp_path / "access.db"
     with sqlite3.connect(path) as conn:
+        # 옛 파일에는 #1173 에서 지운 claimed_run_id 열이 남는다
         conn.execute(
             "CREATE TABLE pending_asks (pending_id TEXT PRIMARY KEY, agent TEXT NOT NULL, "
             "kind TEXT NOT NULL, target TEXT NOT NULL, summary TEXT NOT NULL, "
@@ -415,6 +413,7 @@ def test_a_sqlite_file_without_the_caller_column_gains_it_and_a_new_index(tmp_pa
 
     path = tmp_path / "access.db"
     with sqlite3.connect(path) as conn:
+        # 옛 파일에는 #1173 에서 지운 claimed_run_id 열이 남는다
         conn.execute(
             "CREATE TABLE pending_asks (pending_id TEXT PRIMARY KEY, agent TEXT NOT NULL, "
             "kind TEXT NOT NULL, target TEXT NOT NULL, summary TEXT NOT NULL, "
@@ -440,6 +439,36 @@ def test_a_sqlite_file_without_the_caller_column_gains_it_and_a_new_index(tmp_pa
         "옛 인덱스가 호출자 열 없이 남았다"
     )
     assert store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, None, "t1", 0.0) is not None
+
+
+def test_a_sqlite_file_keeping_the_dropped_run_column_still_holds_lists_and_decides(tmp_path: Path):
+    """#1173 — 옛 파일에는 지운 ``claimed_run_id`` 열이 남는다. 열 이름을 적은 INSERT 와 모르는 열을
+    버리는 읽기가 그 파일에서도 보류 · 결정 · 옛 행 읽기를 지킨다."""
+    import sqlite3
+
+    path = tmp_path / "access.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pending_asks (pending_id TEXT PRIMARY KEY, agent TEXT NOT NULL, "
+            "kind TEXT NOT NULL, target TEXT NOT NULL, summary TEXT NOT NULL, "
+            "claimed_run_id TEXT, created_at REAL NOT NULL, deadline REAL NOT NULL, "
+            "status TEXT NOT NULL, decided_by TEXT, decided_at REAL, reason TEXT, "
+            "claimed_task_id TEXT, remember TEXT, claimed_caller TEXT)"
+        )
+        conn.execute(
+            "INSERT INTO pending_asks VALUES ('old','worker','mcp_tool','mail/send','s','run-9',"
+            "1,2,'pending',NULL,NULL,NULL,'t1',NULL,NULL)"
+        )
+    store = SqliteAccessStore(path=path)
+
+    store.put_pending(ask("new"))
+    decided = store.decide_pending("new", AskStatus.APPROVED, "operator", None, 1_500.0)
+
+    assert decided is not None and decided.status is AskStatus.APPROVED
+    assert store.pending("old").claimed_task_id == "t1"
+    assert [a.pending_id for a in store.pendings()] == ["old", "new"]
+    expired = store.expire_pendings(3.0)
+    assert [(a.pending_id, a.status) for a in expired] == [("old", AskStatus.EXPIRED)]
 
 
 def index_columns(path: Path, index: str) -> list[str]:

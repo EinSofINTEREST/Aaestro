@@ -2258,17 +2258,17 @@ kind is `400` (`VAL_002`). Lift it with `DELETE /v1/access/rules/{rule_id}`.
 
 ```json
 {"agent": "researcher", "kind": "mcp_tool", "target": "mail/send",
- "summary": "to: ops@example.com, subject: weekly report", "claimed_run_id": "run-42"}
+ "summary": "to: ops@example.com, subject: weekly report"}
 ```
 
 Records a call the enforcement point holds because its decision is `ask` (#1072). `201` with the
 held call: `pending_id` (issued by the registry), `agent`, `kind`, `target`, `summary`,
-`claimed_run_id`, `created_at`, `deadline`, `status: "pending"` and empty `decided_by` ·
+`created_at`, `deadline`, `status: "pending"` and empty `decided_by` ·
 `decided_at` · `reason`. The deadline is `created_at` plus the registry setting
 `access.ask_timeout_s` (default 300) — the caller does not choose it. Only `mcp_tool` and `egress`
 can be held (`400` `VAL_002`). `summary` is untrusted text: the registry masks secret-looking
-values, cuts it to 1000 characters and never logs it. `claimed_run_id` is what agentd **claims** —
-it is not authenticated and not checked against the run store; it is a hint for the operator.
+values, cuts it to 1000 characters and never logs it. There is no run id field (#1173): a body carrying
+`claimed_run_id` is `400` `VAL_002`, so upgrade the egress proxy and the control plane together.
 `claimed_task_id` (optional) is the task id agentd claims (#1074) — the key of a remembered
 approval, equally unauthenticated. `claimed_caller` (optional) is the A2A caller of that task as
 agentd claims it, `null` for a task from the Control API — a task is keyed by (caller, task id), so

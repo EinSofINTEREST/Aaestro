@@ -188,7 +188,7 @@ PENDING_ROUTE = "/v1/access/pending"
 class PendingRequest(BaseModel):
     """강제 지점이 붙잡은 호출 (#1072).
 
-    ``claimed_run_id`` · ``claimed_task_id`` · ``claimed_caller`` 는 agentd 의 주장이지 인증된 값이
+    ``claimed_task_id`` · ``claimed_caller`` 는 agentd 의 주장이지 인증된 값이
     아니다 — 뒤의 둘은 승인 기억 (#1074) 의 열쇠일 뿐이다 (``claimed_caller`` 는 태스크를 보낸
     A2A 호출자, Control 공간이면 None — 태스크 상태의 키와 같다).
     """
@@ -199,11 +199,10 @@ class PendingRequest(BaseModel):
     kind: ResourceKind
     target: _Target = _TARGET
     summary: str
-    claimed_run_id: str | None = None
     claimed_task_id: str | None = None
     claimed_caller: str | None = None
 
-    @field_validator("agent", "claimed_run_id", "claimed_task_id", "claimed_caller")
+    @field_validator("agent", "claimed_task_id", "claimed_caller")
     @classmethod
     def _identifier(cls, value: str | None) -> str | None:
         return None if value is None else _run_identifier(value)
@@ -252,7 +251,6 @@ def pending_view(ask: PendingAsk) -> dict[str, Any]:
         "kind": ask.kind.value,
         "target": ask.target,
         "summary": ask.summary,
-        "claimed_run_id": ask.claimed_run_id,
         "created_at": ask.created_at,
         "deadline": ask.deadline,
         "status": ask.status.value,
@@ -551,7 +549,6 @@ def mount_access(
             asked.kind,
             asked.target,
             asked.summary,
-            claimed_run_id=asked.claimed_run_id,
             claimed_task_id=asked.claimed_task_id,
             claimed_caller=asked.claimed_caller,
         )

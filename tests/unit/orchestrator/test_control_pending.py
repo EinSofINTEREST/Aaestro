@@ -70,10 +70,12 @@ async def test_the_enforcer_holds_and_the_operator_decides(api):
         headers=ENFORCING,
     )
 
-    assert held["status"] == "pending" and held["claimed_run_id"] is None
+    assert held["status"] == "pending" and "claimed_run_id" not in held
     assert [a["pending_id"] for a in listed.json()["pending"]] == [held["pending_id"]]
+    assert all("claimed_run_id" not in a for a in listed.json()["pending"])
     assert decided.status_code == 200
     assert decided.json()["status"] == "approved" and decided.json()["decided_by"] == "operator"
+    assert "claimed_run_id" not in decided.json()
     assert waited.json()["status"] == "approved"
 
 
@@ -128,7 +130,7 @@ async def test_an_agent_credential_cannot_hold(api, registry):
     "body",
     [
         pytest.param(HOLD | {"agent": "bad\nname"}, id="agent"),
-        pytest.param(HOLD | {"claimed_run_id": " padded"}, id="claimed-run"),
+        pytest.param(HOLD | {"claimed_run_id": None}, id="removed-claimed-run-id"),
         pytest.param(HOLD | {"target": "has space"}, id="target"),
         pytest.param(HOLD | {"kind": "memory"}, id="kind"),
         pytest.param(HOLD | {"deadline": 9}, id="unknown-key"),

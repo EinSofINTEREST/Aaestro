@@ -354,7 +354,6 @@ CREATE TABLE IF NOT EXISTS pending_asks (
     kind           TEXT NOT NULL,
     target         TEXT NOT NULL,
     summary        TEXT NOT NULL,
-    claimed_run_id TEXT,
     created_at     REAL NOT NULL,
     deadline       REAL NOT NULL,
     status         TEXT NOT NULL,
@@ -646,14 +645,15 @@ class SqliteAccessStore:
     def put_pending(self, ask: PendingAsk) -> None:
         with self._transaction() as conn:
             conn.execute(
-                "INSERT INTO pending_asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pending_asks (pending_id, agent, kind, target, summary, created_at, "
+                "deadline, status, decided_by, decided_at, reason, claimed_task_id, remember, "
+                "claimed_caller) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     ask.pending_id,
                     ask.agent,
                     ask.kind.value,
                     ask.target,
                     ask.summary,
-                    ask.claimed_run_id,
                     ask.created_at,
                     ask.deadline,
                     ask.status.value,
@@ -741,7 +741,8 @@ class SqliteAccessStore:
 
 def _migrate(conn: sqlite3.Connection) -> None:
     """#277 에 만든 파일에는 ``graph`` 열이, #1072 에 만든 파일에는 승인 기억 (#1074) 열이 없다 —
-    스키마 스크립트 전에 열만 더한다 (끝에 붙으므로 위치로 넣는 INSERT 와 순서가 맞는다)."""
+    스키마 스크립트 전에 열만 더한다. 옛 파일에 남은 ``claimed_run_id`` (#1173) 는 INSERT 가
+    열 이름을 적고 읽기가 버려 무시한다."""
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(identities)")}
     if columns and "graph" not in columns:
         conn.execute("ALTER TABLE identities ADD COLUMN graph TEXT NOT NULL DEFAULT ''")
@@ -763,7 +764,8 @@ def _bump(conn: sqlite3.Connection) -> int:
 
 
 def _pending(row: sqlite3.Row) -> PendingAsk:
-    found = dict(row)
+    # SELECT * 라 옛 파일에 남은 열 (#1173 이 지운 claimed_run_id) 이 섞인다 — 필드 이름만 취한다
+    found = {k: row[k] for k in PendingAsk.__dataclass_fields__}
     return PendingAsk(
         **found | {"kind": ResourceKind(found["kind"]), "status": AskStatus(found["status"])}
     )
