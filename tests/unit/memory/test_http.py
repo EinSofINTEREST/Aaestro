@@ -579,6 +579,7 @@ WELL_FORMED = {
     "/v1/admin/entries/{entry_id}/deactivate": b'{"reason": "r"}',
     "/v1/admin/entries/{entry_id}/restore": b'{"reason": "r"}',
     "/v1/admin/entries/{entry_id}": b"",
+    "/v1/admin/reindex": b'{"space": "s"}',
 }
 BAD_CREDENTIALS = {"no_token": {}, "wrong_token": {"authorization": "Bearer not-issued"}}
 

@@ -21,7 +21,7 @@ import uvicorn
 from aaestro.config import CONFIG_DIR_ENV, ENVIRONMENT_ENV, REPO_ROOT_ENV, load_config
 from aaestro.core.startup import startup_guard
 from aaestro.memory.bootstrap import MemoryDeployment, build_deployment
-from aaestro.memory.client import MEMORY_TOKENS_PATH_ENV
+from aaestro.memory.client import MEMORY_ADMIN_TOKEN_ENV, MEMORY_TOKENS_PATH_ENV
 from aaestro.memory.http import on_worker
 from aaestro.observability.logging import LOG_FORMAT_ENV, LOG_LEVEL_ENV
 from aaestro.observability.metrics import (
@@ -38,8 +38,6 @@ DEFAULT_PORT = 8090
 DEFAULT_ROOT = "/repo"
 
 PORT_ENV = "AAESTRO_MEMORY_PORT"
-ADMIN_TOKEN_ENV = "AAESTRO_MEMORY_ADMIN_TOKEN"  # noqa: S105 — env 이름이지 값이 아니다
-"""운영자 관리 라우트의 자격 (#1031) — 비어 있거나 없으면 관리 라우트는 닫혀 있다."""
 
 
 def _setup_observability() -> Metrics:
@@ -122,7 +120,7 @@ def _start(metrics: Metrics) -> None:
         root=root,
         metrics=metrics,
         access=_access(metrics),
-        admin_token=os.environ.get(ADMIN_TOKEN_ENV) or None,
+        admin_token=os.environ.get(MEMORY_ADMIN_TOKEN_ENV) or None,
     )
 
     tokens_path = os.environ.get(MEMORY_TOKENS_PATH_ENV)

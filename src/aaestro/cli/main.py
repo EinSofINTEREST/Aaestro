@@ -1101,6 +1101,42 @@ def cmd_run_resume(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+DEFAULT_MEMORY_URL = "http://127.0.0.1:8090"
+"""Memory Service 기본 주소 — 서비스의 기본 포트 (``memory.__main__.DEFAULT_PORT``)."""
+
+
+def cmd_memory_reindex(args: argparse.Namespace) -> int:
+    """Rebuild one memory space's index from every stored entry (#1191).
+
+    Memory Service 의 운영자 라우트로 space 하나를 현재 임베더로 다시 색인합니다. 자격은
+    ``AAESTRO_MEMORY_ADMIN_TOKEN`` 에서만 읽습니다 — 플래그로 받으면 셸 기록에 남습니다.
+    """
+    from aaestro.memory.client import MEMORY_ADMIN_TOKEN_ENV, MEMORY_URL_ENV, reindex_space
+
+    # 명시한 빈 플래그는 잘못된 주소다 — 기본 주소의 다른 서비스로 조용히 가지 않게
+    url = args.memory_url
+    if url is None:
+        url = os.environ.get(MEMORY_URL_ENV) or DEFAULT_MEMORY_URL
+    try:
+        token = os.environ.get(MEMORY_ADMIN_TOKEN_ENV)
+        if not token:
+            raise AaestroError(
+                category=ErrorCategory.CONFIG,
+                code=ErrorCode.CFG_001,
+                message="memory operator credential is not set",
+                details={"env": MEMORY_ADMIN_TOKEN_ENV},
+            )
+        result = reindex_space(url, args.space, token=token)
+    except AaestroError as err:
+        return _report_control_failure(err, as_json=args.json)
+
+    emit(
+        {"space": result["space"], "entries": result["entries"], "status": "reindexed"},
+        as_json=args.json,
+    )
+    return EXIT_OK
+
+
 def cmd_run_checkpoints(args: argparse.Namespace) -> int:
     """List the node-boundary checkpoints a run can be forked from (#365)."""
     try:
@@ -1980,6 +2016,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_state_artifacts(prune, with_config=True)
     prune.set_defaults(handler=cmd_state_artifacts_prune)
+
+    memory_reindex = subcommands.add_parser(
+        "memory-reindex",
+        help="rebuild one memory space's index from its stored entries (current embedder)",
+    )
+    memory_reindex.add_argument("space", help="space id, e.g. local:<agent>:<alias>")
+    memory_reindex.add_argument(
+        "--memory-url",
+        default=None,
+        dest="memory_url",
+        help=f"memory service address (default: $AAESTRO_MEMORY_URL or {DEFAULT_MEMORY_URL});"
+        " the operator credential is read from $AAESTRO_MEMORY_ADMIN_TOKEN",
+    )
+    memory_reindex.set_defaults(handler=cmd_memory_reindex)
 
     login_hash = subcommands.add_parser(
         "login-hash", help="print a login users file line, reading the password from the terminal"

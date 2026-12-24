@@ -16,6 +16,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import MemoryMode
+from aaestro.memory.index import index_error
 from aaestro.memory.store import TombstoneOp
 from aaestro.memory.telemetry import UNDECLARED_SPACE_LABEL, space_label
 from aaestro.modules.memoryset import MemoryScope
@@ -50,6 +51,9 @@ OPERATOR_DECIDED_BY: Final = "operator"
 
 OP_DELETE: Final = "delete"
 """운영자 delete 의 감사 ``op`` — 비활성화 · 복원은 ``TombstoneOp`` 값을 그대로 쓴다."""
+
+OP_REINDEX: Final = "reindex"
+"""운영자 space 재인덱싱의 감사 ``op`` — 메트릭은 세지 않는다 (운영자 조작은 감사 로그만)."""
 
 log = structlog.get_logger(__name__)
 
@@ -575,6 +579,43 @@ class MemoryService:
                 forget(space, entry_id)
         return space
 
+    def reindex(
+        self, space: str, *, rebuild: Callable[[list[MemoryEntry]], int] | None, indexed: bool
+    ) -> int:
+        """Rebuild one space's index from every stored entry, on an operator's behalf.
+
+        저장된 항목 전부 (오래된 것부터) 로 space 인덱스를 다시 만듭니다 (#1191). 감사 줄은 성공 ·
+        실패 모두 남습니다.
+
+        Args:
+            space: The space id, already shape-checked by the caller.
+            rebuild: 항목 목록으로 인덱스를 만들어 교체하고 색인한 항목 수를 돌려준다. ``None`` 은
+                색인을 끈 서비스다 — space 판정 전에 ``MEM_003`` 이다.
+            indexed: 그 space 의 인덱스가 이미 있는지 — 항목이 다 지워진 space 도 다시 만들 수 있다.
+
+        Returns:
+            The number of entries indexed.
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` if the space has neither entries nor an index,
+                MEMORY/``MEM_003`` if indexing is off or rebuilding fails, ``MEM_004`` on storage
+                failure.
+        """
+        with self._operating(None, space, op=OP_REINDEX):
+            if rebuild is None:
+                raise index_error(
+                    ErrorCode.MEM_003, "memory indexing is disabled in this service", space=space
+                )
+            entries = list(reversed(self.store.list_space(space, limit=None)))
+            if not entries and not indexed:
+                raise AaestroError(
+                    category=ErrorCategory.NOT_FOUND,
+                    code=ErrorCode.NF_001,
+                    message="memory space not found",
+                    details={"field": "space"},
+                )
+            return rebuild(entries)
+
     def _operator_target(self, entry_id: str, *, op: str) -> str:
         """조작 대상 항목의 space — 없으면 ``NF_001`` (운영자에게는 숨길 space 경계가 없다)."""
         with self._operating(entry_id, "", op=op, record_ok=False):
@@ -590,15 +631,12 @@ class MemoryService:
 
     @contextmanager
     def _operating(
-        self, entry_id: str, space: str, *, op: str, record_ok: bool = True
+        self, entry_id: str | None, space: str, *, op: str, record_ok: bool = True
     ) -> Iterator[None]:
         """운영자 조작의 감사 줄 — 성공 · 실패 모두 남긴다. 사유 본문은 싣지 않는다."""
-        fields = {
-            "memory_space": space,
-            "op": op,
-            "entry_id": entry_id,
-            "decided_by": OPERATOR_DECIDED_BY,
-        }
+        fields = {"memory_space": space, "op": op, "decided_by": OPERATOR_DECIDED_BY}
+        if entry_id is not None:
+            fields["entry_id"] = entry_id
         try:
             yield
         except AaestroError as err:
@@ -715,6 +753,7 @@ def build_token(
 __all__ = [
     "OPERATOR_DECIDED_BY",
     "OP_DELETE",
+    "OP_REINDEX",
     "SCOPE_PRECEDENCE",
     "TOKEN_DECISION_SOURCE",
     "UNDECLARED_SPACE_LABEL",

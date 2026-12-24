@@ -55,10 +55,37 @@ never merged.
 
 1. Check `aaestro_memory_index_lag_seconds`. Sustained lag means the indexing queue is
    not draining — usually the embedding provider.
-2. Rebuild when the index is corrupt or the embedding model changed:
-   the reindex command is not in the CLI yet (see [declaration-keys](declaration-keys.md)).
-3. Once reindexing is implemented, search is meant to keep serving from the **old** index during
-   a rebuild and switch atomically on completion.
+2. Rebuild a corrupt index of one space (`space` is the space id, e.g. `local:<agent>:<alias>` or
+   `run:<run_id>:<alias>`):
+
+   ```bash
+   read -rs AAESTRO_MEMORY_ADMIN_TOKEN && export AAESTRO_MEMORY_ADMIN_TOKEN   # the service's operator credential, typed without echo or history; the CLI has no flag for it, so it never appears in a command line
+   aaestro memory-reindex local:researcher:longterm
+   ```
+
+   The service address is `--memory-url`, else `$AAESTRO_MEMORY_URL`, else `http://127.0.0.1:8090`
+   (an empty `$AAESTRO_MEMORY_URL` counts as unset and the default is used, but an explicitly empty
+   `--memory-url` is refused, not replaced; an address with a user, password, query or fragment is
+   refused too). Any space id works, including an
+   alias with `/` — the id goes in the request body.
+   The output is `space`, `entries` (how many entries were actually indexed) and `status: reindexed`
+   (`--json` is supported). Without the credential, with an address that is not a plain http(s) URL or
+   with a space id outside the identifier rule (empty, whitespace or control characters, over 512
+   characters) the command does not call the service (`CFG_001` / `CFG_001` / `VAL_002`); a service it
+   cannot reach is `NET_001`; a service that predates the route is `NF_001` with `kind: no_route`; the service's typed errors are shown as they are
+   (`MEM_001` for a wrong credential, `VAL_002` for a malformed space id, `NF_001` for a space with no
+   stored entry and no index, `MEM_003` when the build fails or indexing is off — the old index stays
+   in place).
+3. What the command does: it rebuilds the space's index from **all** its stored entries (deactivated
+   ones included — hiding is a search-time filter) with the service's **current** embedder, then swaps
+   it in at once. The snapshot, build and swap are one job on the store worker, so **search and append
+   on that service wait until it finishes** (a known limit, like a long indexing drain); a search sees
+   either the old index or the new one, never a half-replaced one. There is no timeout on the wait
+   (connecting is capped at 30 s) — a large space takes a while, and if you interrupt the command the
+   service still finishes the job.
+4. Changing the **embedding model** is not this command's job: the embedder is one per service, taken
+   from the first declared memoryset. Bump the memoryset version, redeploy, and restart the service —
+   the warm-up below re-embeds every stored entry with the new embedder.
 
 ### After a Memory Service restart
 

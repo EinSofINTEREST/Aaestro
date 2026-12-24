@@ -291,7 +291,7 @@ append() ──▶ 저장 (즉시 commit) ──▶ 인덱싱 큐 ──▶ embe
 2. **Eventual consistency 명시**: 방금 저장한 항목은 검색에 즉시 안 나올 수 있다 —
    같은 태스크 안에서 self-read 가 필요한 데이터는 memory 가 아니라 작업 컨텍스트로
 3. 인덱싱 실패는 재시도 (retry policy) — 누적 실패 시 `MEM_003` + 메트릭 경보
-4. 재인덱싱 명령 (CLI 에는 아직 없다) — embedding 모델 교체/장애 복구용 전체 재인덱싱
+4. `aaestro memory-reindex <space>` (관리 라우트 `POST /v1/admin/reindex`, 본문 `{"space": <space id>}` — 별칭이 `/` 를 받아 경로로는 닿지 않는다, 운영자 자격) — 손상 복구용 전체 재인덱싱: 서비스의 현재 임베더로 다시 만든다. embedding 모델 교체는 이 명령이 아니라 memoryset version bump + 재시작 warm-up 이 전체를 다시 색인한다
 5. **저장소 · 색인 · 색인 큐는 단일 worker 스레드에서 직렬로 만진다** (#1039 · #1032, `memory/http.py`
    `on_worker`): 라우트의 저장소 호출과 색인 루프의 drain 이 같은 스레드 하나를 쓰고 이벤트 루프는
    기다리기만 한다 — 저장소나 임베딩이 막혀도 `/v1/health` 가 답하고, drain 도중의 append 가 큐 교체에
@@ -302,7 +302,7 @@ append() ──▶ 저장 (즉시 commit) ──▶ 인덱싱 큐 ──▶ embe
 
 1. Embedding 모델/차원은 memoryset 버전에 고정 — 모델 교체는 **version bump + 전체
    재인덱싱** (혼합 임베딩 공간 금지)
-2. 재인덱싱 중에는 구 인덱스로 검색 유지 — 완료 후 원자적 전환
+2. 재인덱싱은 저장소 worker 에서 직렬로 돌아 끝날 때까지 그 서비스의 검색 · append 가 기다린다 (감수한 한계, Write Path 5 와 같다) — 검색은 반쯤 바뀐 인덱스를 보지 않고, 완료 시 한 번에 바뀌며, 실패하면 구 인덱스가 그대로 남는다
 
 ## Retrieval API
 

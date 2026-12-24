@@ -42,7 +42,7 @@ from aaestro.http_errors import (
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
-from aaestro.memory.service import OP_DELETE
+from aaestro.memory.service import OP_DELETE, OP_REINDEX
 from aaestro.memory.store import TombstoneOp
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
@@ -199,6 +199,20 @@ class TombstoneRequest(BaseModel):
     reason: Annotated[
         EncodableText, AfterValidator(_no_nul), Field(min_length=1, max_length=MAX_REASON_CHARS)
     ]
+
+
+class ReindexRequest(BaseModel):
+    """운영자의 재인덱싱 요청 — space id 는 본문에 싣는다.
+
+    별칭이 `/` · `..` 를 받으므로 경로 조각으로는 모든 space id 에 닿지 못한다 (#1191). 규칙 검사는
+    핸들러가 한다 — space 규칙 위반의 거절이 운영자 감사 줄로 남게. 본문 모양 검증의 거절
+    (모르는 키 · 타입 · 누락) 은 서비스 전에 답해 감사 줄이 남지 않는다
+    (tombstone 과 같은 기존 공백).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    space: str
 
 
 RECORDED_OPS = frozenset({"append", "read", "latest", "search"})
@@ -381,6 +395,39 @@ def create_app(
             pool, lambda: service.delete(operator_target(entry_id, op=OP_DELETE), forget=forget)
         )
         return {"entry_id": entry_id, "space": space, "state": "deleted"}
+
+    def reindex(space: str) -> int:
+        """space 하나를 저장된 항목 전부로 다시 색인한다 — 스냅샷 · 빌드 · 교체가 한 worker 작업."""
+        if not target_is_valid(space):
+            refused = AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="space id is not a valid identifier",
+                details={"field": "space"},
+            )
+            service.refuse_operator(op=OP_REINDEX, error=refused)
+            raise refused
+
+        if indexer is None:
+            # 색인을 끈 서비스 — space 가 있든 없든 다시 만들 임베더가 없다 (감사는 서비스가 남긴다)
+            return service.reindex(space, rebuild=None, indexed=False)
+        registry = indexer
+
+        def rebuild(entries: list[MemoryEntry]) -> int:
+            # 서비스의 현재 임베더로 다시 만든다 — 모델 교체는 설정 변경 + 재시작의 warm-up 몫이다
+            rebuilt = registry.reindex(space, entries, spec, embedder=registry.embedder)
+            if recall.indexes is not registry.indexes:
+                recall.indexes[space] = rebuilt
+            return len(rebuilt.entry_ids)
+
+        indexed = space in recall.indexes or space in registry.indexes
+        return service.reindex(space, rebuild=rebuild, indexed=indexed)
+
+    @app.post("/v1/admin/reindex")
+    async def reindex_space(request: ReindexRequest) -> dict[str, str | int]:
+        """Rebuild one space's index from every stored entry with the current embedder."""
+        entries = await on_worker(pool, reindex, request.space)
+        return {"space": request.space, "entries": entries}
 
     class AdmitFirstRoute(APIRoute):
         """본문을 읽기 전에 신원부터 확인하는 라우트 (#450).
@@ -592,6 +639,7 @@ __all__ = [
     "AppendRequest",
     "LatestRequest",
     "ReadRequest",
+    "ReindexRequest",
     "SearchRequest",
     "TokenRegistry",
     "TombstoneRequest",
