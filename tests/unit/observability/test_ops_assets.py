@@ -314,34 +314,38 @@ def cli_commands() -> dict[str, set[str]]:
     return {name: set(choices(sub)) for name, sub in choices(build_parser()).items()}
 
 
-_FENCE = re.compile(r"```.*?```", re.DOTALL)
+_FENCE = re.compile(r"(```|~~~).*?\1", re.DOTALL)
 _INLINE = re.compile(r"`([^`\n]+)`")
 # 앞 글자가 줄 시작 · 공백 · 백틱 · $ · ( 일 때만 명령으로 센다
 # (src/aaestro, JSON 문자열 "aaestro x", aaestro.channels 는 제외)
-_COMMAND = re.compile(r"(?<![^\s`$(])aaestro ([a-z][a-z0-9-]*)(?: ([a-z][a-z0-9-]*))?")
+_COMMAND = re.compile(r"(?<![^\s`$(])aaestro ([a-z][a-z0-9-]*)(?: (\S+))?")
 
 
 def doc_cli_problems(text: str, commands: dict[str, set[str]]) -> list[str]:
     """코드 스팬 · 코드 블록 안의 ``aaestro <명령>`` 중 CLI 에 없는 표기."""
-    spans = [m[3:-3] for m in _FENCE.findall(text)]
+    spans = [m.group(0)[3:-3] for m in _FENCE.finditer(text)]
     spans += _INLINE.findall(_FENCE.sub("", text))
     problems = []
     for span in spans:
-        for first, second in _COMMAND.findall(span):
+        for first, token in _COMMAND.findall(span):
+            second = (re.match(r"[a-z][a-z0-9-]*", token) or [""])[0]
             if first not in commands:
                 problems.append(f"aaestro {first}")
             elif commands[first] and second and second not in commands[first]:
                 problems.append(f"aaestro {first} {second}")
             elif not commands[first] and second and f"{first}-{second}" in commands:
                 problems.append(f"aaestro {first} {second} (use {first}-{second})")
+            elif first == "run" and second and not {"/", "."} & set(token):
+                # run 의 위치 인자는 그래프 경로뿐 — 경로가 아닌 단어는 없는 하위 명령
+                problems.append(f"aaestro run {second}")
     return problems
 
 
 def test_docs_cli_commands_exist_in_real_cli():
     """문서가 안내하는 ``aaestro`` 명령은 실제 CLI 에 있어야 한다.
 
-    한계: ``aaestro run trace`` 처럼 첫 단어가 실제 명령이고 하이픈 합성도 없는 표기는
-    ``run`` 이 위치 인자를 받으므로 구분하지 못한다.
+    한계: ``run`` 외의 명령은 위치 인자 (``config dev``) 와 없는 하위 명령을 구분하지 못한다.
+    ``run`` 은 둘째 토큰에 ``/`` 나 ``.`` 이 없으면 (그래프 경로가 아니면) 실패로 본다.
     """
     commands = cli_commands()
     files = [
