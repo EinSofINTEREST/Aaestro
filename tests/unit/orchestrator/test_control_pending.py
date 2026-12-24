@@ -257,6 +257,23 @@ async def test_remember_with_a_denial_is_val_002_and_decides_nothing(api, regist
     assert registry.store.pending(held["pending_id"]).status == "pending"
 
 
+async def test_an_always_approval_is_accepted_and_a_denied_one_is_val_002(api, registry):
+    held = await hold(api)
+    refused = await api.post(
+        f"/v1/access/pending/{held['pending_id']}/decisions",
+        json={"verdict": "deny", "remember": "always"},
+        headers=OPERATOR,
+    )
+    decided = await api.post(
+        f"/v1/access/pending/{held['pending_id']}/decisions",
+        json={"verdict": "approve", "remember": "always"},
+        headers=OPERATOR,
+    )
+
+    assert refused.status_code == 400 and refused.json()["error"]["code"] == "VAL_002"
+    assert decided.status_code == 200 and decided.json()["remember"] == "always"
+
+
 @pytest.mark.parametrize("remember", ["run", "", None, 1])
 async def test_an_unknown_remember_scope_is_refused(api, remember):
     held = await hold(api)

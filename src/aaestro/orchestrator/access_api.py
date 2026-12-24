@@ -226,8 +226,9 @@ class PendingDecisionRequest(BaseModel):
 
     verdict: Literal["approve", "deny"]
     reason: str | None = Field(default=None, max_length=MAX_DECISION_REASON_CHARS)
-    remember: Literal["task"] | None = None
-    """승인 기억 (#1074) — 같은 태스크의 다음 보류를 ``access.ask_remember_s`` 동안 바로 승인."""
+    remember: Literal["task", "always"] | None = None
+    """승인 기억 — ``task`` (#1074) 는 같은 태스크의 다음 보류를 ``access.ask_remember_s`` 동안
+    바로 승인, ``always`` (#1075) 는 그 대상의 ask 지정을 해제한다."""
 
     @field_validator("reason")
     @classmethod

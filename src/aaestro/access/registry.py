@@ -36,6 +36,7 @@ from aaestro.access.model import (
     ASKABLE_KINDS,
     DECLARATION,
     OPERATOR,
+    REMEMBER_ALWAYS,
     SYSTEM_REMEMBERED,
     AskStatus,
     Decision,
@@ -787,7 +788,10 @@ class AccessRegistry:
         """Settle a held call (operator only) — 조건부 갱신이라 동시 결정 중 하나만 이긴다.
 
         ``remember`` (``task``, 승인만 — 라우트가 반려와의 조합을 거절한다) 는 같은 태스크의
-        다음 보류를 ``ask_remember_s`` 동안 곧바로 승인하게 남긴다 (#1074).
+        다음 보류를 ``ask_remember_s`` 동안 곧바로 승인하게 남긴다 (#1074). ``always`` (#1075) 는
+        그 보류의 (종류, 대상) 에 걸린 이 에이전트의 ask 규칙을 ``lift`` 로 해제한다 — 새 권한이
+        아니라 묻기만 멈춘다. 승인은 이미 기록된 뒤라 ``lift`` 가 실패하면 오류만 올라가고 승인은
+        남는다 (운영자가 규칙을 직접 해제한다).
 
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if no such call, ``ACC_004`` if it is not pending
@@ -801,6 +805,24 @@ class AccessRegistry:
         if settled is None:
             raise _not_decidable()
         self._settled(settled)
+        if approve and remember == REMEMBER_ALWAYS:
+            now = self.clock()
+            for rule in self.store.rules(settled.agent):
+                if (
+                    rule.effect is Effect.ASK
+                    and rule.active(now)
+                    and rule.covers(settled.kind, settled.target, None)
+                ):
+                    self.lift(rule.rule_id)
+                    log.info(
+                        "access ask lifted by approval",
+                        agent=settled.agent,
+                        resource=settled.kind.value,
+                        target=settled.target,
+                        grant_id=rule.rule_id,
+                        pending_id=settled.pending_id,
+                        decided_by=OPERATOR,
+                    )
         return settled
 
     async def wait_pending(self, pending_id: str, wait_s: float) -> PendingAsk:
