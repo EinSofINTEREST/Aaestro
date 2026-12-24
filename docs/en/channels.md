@@ -420,7 +420,8 @@ is disabled for the app, startup fails with `CFG_002`.
 - Approval buttons only approve or reject; editing state from a conversation is not offered.
 - Finished rows are pruned: right after start and then hourly, rows older than 7 days are deleted — `done`
   inbox rows, `sent` / `failed` / `closed` run deliveries, and `sent` / `failed` gate notices (a notice of a
-  run still watched is kept). `pending`, `invoking`, `watching`, `retry` and `sending` rows are never
+  run still watched is kept). The run delivery rows of a message that is still `pending` or `invoking` are
+  kept until that message is closed, because a restart resubmits it under the same run id. `pending`, `invoking`, `watching`, `retry` and `sending` rows are never
   deleted, and neither are the `conversations` rows. The 7 days exceed the platform redelivery window (Slack envelope retries last minutes;
   Telegram does not resend acknowledged updates and keeps unacknowledged ones for at most 24 hours), so a
   pruned key's message does not arrive again. A redelivery beyond that window is handled as a new message

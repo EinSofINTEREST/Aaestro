@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -34,6 +35,7 @@ from tests.fixtures.waiting import until
 from tests.unit.channels.test_gateway import (
     TOKEN,
     ControlPlane,
+    FailingStore,
     count,
     message,
     no_sleep,
@@ -745,3 +747,32 @@ async def test_prune_store_logs_counts_only_when_something_was_deleted(
         await gw.prune_store()
     (info,) = [e for e in logs if e["event"] == "channel store pruned"]
     assert (info["inbox"], info["run_deliveries"], info["gate_notices"]) == (2, 3, 4)
+
+
+async def test_prune_keeps_the_delivery_of_a_still_pending_message_so_restart_does_not_resend(
+    tmp_path, plane, control, metrics
+):
+    now = [datetime(2026, 12, 9, tzinfo=UTC)]
+    broken = FailingStore(tmp_path / "c.db", "mark_done")
+    broken.clock = lambda: now[0]
+    adapter = FakeAdapter()
+    await broken.record("ops", message())
+    # 제출은 되고 watch 도 기록되지만 mark_done 이 실패해 inbox 가 pending 으로 남는다
+    await gateway(adapter, broken, control, metrics).handle(message())
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    await gateway(adapter, broken, control, metrics).poll_runs()
+    assert [m.text for m in adapter.sent] == ["all good"]
+    now[0] += STORE_RETENTION + timedelta(seconds=1)
+
+    await broken.prune("ops", STORE_RETENTION)
+
+    # 재시작 — pending 복구가 같은 run id 로 다시 제출한다 (GRAPH_006)
+    plane.submits.append(problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH))
+    restarted = ChannelStore(broken.path)
+    gw = gateway(adapter, restarted, control, metrics)
+    for pending in await restarted.pending("ops"):
+        await gw.handle(pending)
+    await gw.poll_runs()
+    assert [m.text for m in adapter.sent] == ["all good"]
+    await restarted.close()
+    await broken.close()

@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
 import json
 import time
 from datetime import UTC, datetime, timedelta
@@ -19,7 +18,13 @@ from typing import TYPE_CHECKING, Any
 import structlog
 
 from aaestro.channels.platforms.base import Button, OutboundMessage
-from aaestro.channels.store import CLOSED, RETRY, SEND_FAILED, SENT
+from aaestro.channels.store import (
+    CLOSED,
+    RETRY,
+    SEND_FAILED,
+    SENT,
+    channel_run_id,
+)
 from aaestro.core.agent import TaskStatus
 from aaestro.core.errors import NETWORK_RETRY, AaestroError, ErrorCode, require_encodable
 from aaestro.core.identifiers import identifier_problem
@@ -71,7 +76,6 @@ APPROVAL_REQUEST = "approval_request"
 VERDICTS = frozenset({"approve", "reject"})
 DECISION_ACCEPTED = "Decision recorded: {verdict}."
 ALREADY_DECIDED_NOTICE = "This approval has already been decided."
-RUN_ID_PREFIX = "ch-"
 SUBMITTABLE = frozenset({"ready", "degraded"})
 """저장된 READY 의 관측값 둘 — ``/v1/deployments`` 는 레플리카 하나가 unhealthy 면 ``degraded`` 를
 보이지만 control plane 의 배포 선택 (``_sole_ready_deployment``) 은 저장된 READY 로 판정한다."""
@@ -91,15 +95,6 @@ def surely_not_received(err: BaseException) -> bool:
     return isinstance(err, AaestroError) and (
         err.code == ErrorCode.CHAN_002 or err.details.get("cause") in UNSENT_CAUSES
     )
-
-
-def channel_run_id(channel: str, delivery_key: str) -> str:
-    """The run id of a message — deterministic, so a replayed submit hits ``GRAPH_006``.
-
-    재시작 뒤 같은 메시지를 다시 제출해도 같은 run id 라 control plane 이 이중 run 을 막는다.
-    """
-    digest = hashlib.sha256(f"{channel}\0{delivery_key}".encode()).hexdigest()
-    return RUN_ID_PREFIX + digest[:32]
 
 
 def _signature(gate: dict[str, Any]) -> str:

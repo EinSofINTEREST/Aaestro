@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import sqlite3
 import threading
 from dataclasses import dataclass, field
@@ -38,6 +40,18 @@ CLOSED = "closed"
 쓰고, 재시작이 그 상태를 다시 보내지 않는다 (받았을 수 있다 — at-most-once)."""
 DEFAULT_BUSY_TIMEOUT_S = 5.0
 """sqlite3 의 기본 잠금 대기와 같다 — 다른 저장소와 같은 값."""
+
+RUN_ID_PREFIX = "ch-"
+
+
+def channel_run_id(channel: str, delivery_key: str) -> str:
+    """The run id of a message — deterministic, so a replayed submit hits ``GRAPH_006``.
+
+    재시작 뒤 같은 메시지를 다시 제출해도 같은 run id 라 control plane 이 이중 run 을 막는다.
+    """
+    digest = hashlib.sha256(f"{channel}\0{delivery_key}".encode()).hexdigest()
+    return RUN_ID_PREFIX + digest[:32]
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS inbox (
@@ -504,10 +518,19 @@ class ChannelStore:
                     "DELETE FROM inbox WHERE channel = ? AND status = ? AND received_at < ?",
                     (channel, DONE, cutoff),
                 ).rowcount
+                # 남은 pending 메시지는 재시작 복구가 같은 run id 로 다시 제출해 감시 행을
+                # 되살리므로 그 run 의 전달 기록은 메시지가 닫힐 때까지 남긴다
+                open_runs = [
+                    channel_run_id(channel, row["delivery_key"])
+                    for row in conn.execute(
+                        "SELECT delivery_key FROM inbox WHERE channel = ? AND status IN (?, ?)",
+                        (channel, PENDING, INVOKING),
+                    )
+                ]
                 deliveries = conn.execute(
                     "DELETE FROM run_deliveries WHERE channel = ? AND state IN (?, ?, ?) "
-                    "AND updated_at < ?",
-                    (channel, SENT, SEND_FAILED, CLOSED, cutoff),
+                    "AND updated_at < ? AND run_id NOT IN (SELECT value FROM json_each(?))",
+                    (channel, SENT, SEND_FAILED, CLOSED, cutoff, json.dumps(open_runs)),
                 ).rowcount
                 # 아직 감시 중인 run 의 알림을 지우면 다음 poll 이 같은 게이트를 다시 알린다
                 notices = conn.execute(

@@ -11,7 +11,7 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from aaestro.channels.platforms.base import InboundMessage
-from aaestro.channels.store import ChannelStore
+from aaestro.channels.store import ChannelStore, channel_run_id
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 FIXED = datetime(2026, 12, 9, tzinfo=UTC)
@@ -356,3 +356,23 @@ async def test_prune_storage_failure_rolls_back_and_raises_stor_003(aging):
 
     assert raised.value.code == ErrorCode.STOR_003
     assert table_count(store, "inbox") == 1 and table_count(store, "run_deliveries") == 1
+
+
+@pytest.mark.parametrize(("inbox_state", "kept"), [("pending", 1), ("invoking", 1), ("done", 0)])
+async def test_prune_old_sent_delivery_stays_while_its_message_is_not_closed(
+    aging, inbox_state, kept
+):
+    store, now = aging
+    await store.record("ops", message("c1:1"))
+    if inbox_state == "invoking":
+        await store.mark_invoking("ops", "c1:1")
+    if inbox_state == "done":
+        await store.mark_done("ops", "c1:1")
+    await settled_run(store, channel_run_id("ops", "c1:1"), "sent")
+    await settled_run(store, "run-unrelated", "sent")
+    now[0] = FIXED + RETENTION + timedelta(seconds=1)
+
+    await store.prune("ops", RETENTION)
+
+    # 관련 없는 run 은 지워지고, 닫히지 않은 메시지의 run 만 남는다
+    assert table_count(store, "run_deliveries") == kept

@@ -390,7 +390,8 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
   늦을 수 있다.
 - 승인 버튼은 승인 · 반려만 한다. 대화에서 state 를 고치는 `edit` 는 제공하지 않는다.
 - 끝난 행은 정리한다: 시작 직후와 이후 한 시간마다 7일이 지난 행을 지운다 — `done` inbox 행, `sent` / `failed` /
-  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다). `pending` ·
+  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다). 아직 처리되지 않은 (`pending` · `invoking`) 메시지의 run 전달 행은
+  그 메시지가 닫힐 때까지 남긴다 — 재시작이 같은 run id 로 다시 제출하기 때문이다. `pending` ·
   `invoking` · `watching` · `retry` · `sending` 행과 `conversations` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
   (Slack 봉투 재시도는 몇 분, Telegram 은 확인한 update 를 다시 주지 않고 확인 안 된 것도 최대 24시간만 둔다) 보다
   길어 지운 키의 메시지는 다시 오지 않는다. 그 창을 넘는 재전달은 새 메시지로 처리된다 (보장 밖).
