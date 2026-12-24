@@ -1449,6 +1449,122 @@ function tickPendingAsks() { if (hasSession() && pendingVisible()) loadPendingAs
 setInterval(tickPendingAsks, 2000);
 document.querySelector("#tabs button[data-tab=access]").addEventListener("click", tickPendingAsks);
 
+// 승인 대기 부여 (#1207) — 권한 에이전트가 사용자 소유 에이전트에 주려는 부여. 보류 호출 패널과 같은 세대 · 세션 검사를 쓴다
+const grantCards = new Map();
+let grantLoad = null;
+const grantMessages = {
+  ACC_004: "이미 결정되었거나 마감이 지난 부여입니다 — 목록을 새로 고쳤습니다",
+  ACC_003: "상한 · 회수로 더는 허용되지 않는 부여입니다 — 승인할 수 없습니다",
+};
+
+// 처리 중인 부여 — 카드와 규칙 표의 버튼이 같은 rule_id 로 묶여, 어느 쪽에서 눌러도 요청은 하나다
+const grantBusy = new Set();
+const grantButtonsOf = (ruleId) => [...document.querySelectorAll("button[data-rule-id]")]
+  .filter((button) => button.dataset.ruleId === ruleId);
+
+// 승인 · 거절 한 곳 — 카드와 규칙 표가 같이 쓴다. 목록 재조회까지 끝난 뒤에야 버튼을 다시 켠다
+async function decideGrant(verdict, rule) {
+  const client = api;
+  const generation = pendingGeneration;
+  if (pendingStale(client, generation) || grantBusy.has(rule.rule_id)) return;
+  grantBusy.add(rule.rule_id);
+  grantButtonsOf(rule.rule_id).forEach((button) => { button.disabled = true; });
+  $("#pending-grants-error").textContent = "";
+  $("#pending-grants-note").textContent = "";
+  try {
+    let note = "";
+    try {
+      await (verdict === "approve" ? client.approveRule(rule.rule_id) : client.liftRule(rule.rule_id));
+      if (pendingStale(client, generation)) return;
+      status(`부여 ${verdict === "approve" ? "승인" : "거절"}됨: ${rule.target} — ${rule.rule_id}`);
+    } catch (err) {
+      if (pendingStale(client, generation)) return;
+      const missing = err instanceof ApiError && err.status === 404 && err.details.missing;
+      if (err instanceof ApiError && grantMessages[err.code]) note = grantMessages[err.code];
+      else if (missing === "agent") note = "대상 에이전트가 삭제되었습니다 — 거절로 정리하세요";
+      else if (missing === "rule") note = "이미 사라진 부여입니다 — 목록을 새로 고쳤습니다";
+      else {
+        // 네트워크 · 그 밖의 실패는 카드를 남기고 표시만 한다
+        $("#pending-grants-error").textContent = err.message;
+        return;
+      }
+    }
+    await loadPendingGrants(true);
+    if (pendingStale(client, generation)) return;
+    if (rule.agent === $("#access-agent").value) await loadAccess();
+    if (!pendingStale(client, generation)) $("#pending-grants-note").textContent = note;
+  } finally {
+    grantBusy.delete(rule.rule_id);
+    grantButtonsOf(rule.rule_id).forEach((button) => { button.disabled = false; });
+  }
+}
+
+const grantButtons = (rule) => ["approve", "reject"].map((verdict) => {
+  const text = verdict === "approve" ? "승인" : "거절";
+  return el("button", {
+    type: "button", textContent: text, className: verdict === "reject" ? "danger" : "",
+    ariaLabel: `${text} — ${agentShown(rule.agent)} · ${rule.target}`,
+    disabled: grantBusy.has(rule.rule_id),
+    onclick: () => decideGrant(verdict, rule),
+  });
+}).map((button) => { button.dataset.ruleId = rule.rule_id; return button; });
+
+function grantCard(item) {
+  const buttons = grantButtons(item);
+  const name = agentShown(item.agent);
+  const countdown = el("span", { className: "muted" });
+  const card = el("article", { className: "approval-item pending-grant-item" }, [
+    el("div", { className: "approval-heading" }, [
+      el("h3", { textContent: name === item.agent ? item.agent : name + " · " + item.agent })]),
+    el("p", { textContent: "종류: " + item.kind }),
+    el("p", { textContent: "대상: " + item.target }),
+    el("p", { textContent: "모드: " + (item.mode || "-") }),
+    el("p", { textContent: "권한 에이전트: " + item.decided_by + " · 요청자: " + (item.requested_by || "-") }),
+    el("p", { textContent: "사유: " + item.reason }),
+    el("p", {}, ["승인 마감: " + when(item.approve_until) + " · ", countdown]),
+    el("div", { className: "actions" }, buttons),
+  ]);
+  return { card, countdown };
+}
+
+async function loadPendingGrants(force = false) {
+  if (sessionRole === "user" || accountsTabButton.hidden) return;
+  const client = api;
+  const generation = pendingGeneration;
+  if (grantLoad) {
+    if (!force) return;
+    await grantLoad;
+    if (pendingStale(client, generation)) return;
+  }
+  const load = (async () => { try {
+    const { pending_grants: grants } = await client.pendingGrants();
+    if (pendingStale(client, generation)) return;
+    const list = $("#pending-grants-list");
+    const ids = new Set(grants.map((item) => item.rule_id));
+    for (const [id, entry] of grantCards) if (!ids.has(id)) { entry.card.remove(); grantCards.delete(id); }
+    for (const [index, item] of grants.entries()) {
+      if (!grantCards.has(item.rule_id)) grantCards.set(item.rule_id, grantCard(item));
+      const entry = grantCards.get(item.rule_id);
+      entry.countdown.textContent = remaining(item.approve_until);
+      if (list.children[index] !== entry.card) list.insertBefore(entry.card, list.children[index] || null);
+    }
+    list.querySelector(".pending-grant-empty")?.remove();
+    if (!grants.length) list.replaceChildren(el("p", { className: "muted pending-grant-empty", textContent: "승인 대기 중인 부여가 없습니다." }));
+    $("#pending-grants-error").textContent = "";
+  } catch (err) {
+    if (pendingStale(client, generation)) return;
+    if (accessOff(err)) {
+      $("#pending-grants-list").replaceChildren();
+      grantCards.clear();
+    } else $("#pending-grants-error").textContent = err.message;
+  } })();
+  grantLoad = load;
+  try { await load; } finally { if (grantLoad === load) grantLoad = null; }
+}
+function tickPendingGrants() { if (hasSession() && pendingVisible()) loadPendingGrants(); }
+setInterval(tickPendingGrants, 2000);
+document.querySelector("#tabs button[data-tab=access]").addEventListener("click", tickPendingGrants);
+
 async function loadAccess() {
   const name = $("#access-agent").value;
   if (!name) return;
@@ -1471,6 +1587,12 @@ async function loadAccess() {
   const now = Date.now() / 1000;
   $("#access-rules tbody").replaceChildren(...view.rules.map((rule) => {
     const state = ruleState(rule, now);
+    // 승인 마감 (approve_until) 이 지난 대기는 만료다 — 승인할 수 없다
+    const lapsed = rule.effect === "pending" && state === "active"
+      && rule.approve_until !== null && rule.approve_until !== undefined && rule.approve_until <= now;
+    const waiting = rule.effect === "pending" && state === "active" && !lapsed;
+    const shown = lapsed ? "expired" : waiting ? "pending" : state;
+    const buttons = waiting ? grantButtons(rule) : [];
     return el("tr", { id: `rule-${rule.rule_id}` }, [
       el("td", { textContent: rule.effect }),
       el("td", { textContent: rule.kind }),
@@ -1480,8 +1602,8 @@ async function loadAccess() {
       el("td", { textContent: rule.requested_by || "" }),
       el("td", { textContent: rule.reason }),
       el("td", { textContent: when(rule.expires_at) }),
-      el("td", { textContent: state, className: `rule-${state}` }),
-      el("td", {}, state === "active" ? [el("button", {
+      el("td", { textContent: waiting ? "대기" : shown, className: `rule-${shown}` }),
+      el("td", {}, waiting ? buttons : lapsed ? [] : state === "active" ? [el("button", {
         textContent: rule.effect === "deny" ? "되돌리기" : "끝내기", onclick: () => lift(rule),
       })] : []),
     ]);
@@ -1536,6 +1658,11 @@ function showAccountsTab(visible) {
   pendingGeneration++;
   pendingLoad = null;
   pendingCards.clear();
+  grantLoad = null;
+  grantCards.clear();
+  $("#pending-grants-list").replaceChildren();
+  $("#pending-grants-note").textContent = "";
+  $("#pending-grants-error").textContent = "";
   $("#pending-asks-list").replaceChildren();
   $("#pending-asks-note").textContent = "";
   $("#pending-asks-error").textContent = "";
