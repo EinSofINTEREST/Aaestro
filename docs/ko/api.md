@@ -139,8 +139,8 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 
 **가입 계정 (#1104).** 세션에는 역할이 실린다. 계정 파일의 계정은 `operator` — 위에 적은 권한이다.
 `orchestrator.account_store` (sqlite 파일, `run_store` 와 같은 파일 경로 규칙) 를 설정하면 거기에 초대
-코드로 만든 계정도 로그인하고 `user` 를 받는다. `user` 세션은 `GET /v1/login` 과 `POST /v1/logout` 말고는
-운영자 라우트 (자격이 필요한 모든 라우트) 에 닿지 않는다 — 그 라우트들은 자격 없는 요청과 똑같이 (`401`)
+코드로 만든 계정도 로그인하고 `user` 를 받는다. `user` 세션은 `GET /v1/login` · `POST /v1/logout` 과 아래 "사용자 선언" 에 적은 카탈로그 ·
+authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 모든 라우트) 에 닿지 않는다 — 그 밖의 라우트는 자격 없는 요청과 똑같이 (`401`)
 답하므로 (토큰 없는 control plane 에서도) 답이 역할을 드러내지 않는다. 자격 없이 열린 경로 (`GET /v1/health`, UI 경로, 켜진
 `POST /v1/signup`) 는 전처럼 누구에게나 열려 있다.
 로그인은 계정 파일을 먼저, 저장소를 다음에 본다.
@@ -207,7 +207,46 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
   소유자 행이 있고 요청 주체가 그 주인일 때만 다시 쓴다 (운영자도 자기 행이 있어야 한다). 행이 없는 키 (옛 선언 ·
   계정 저장소 없이 만든 선언 · 발급된 적 없는 키), 다른 주인의 키, 계정 저장소가 없는 control plane 은 이전과 같은
   `NF_001` 이다. 주인은 바뀌지 않는다. 일괄 `PUT /v1/declarations` 는 갱신 전용이라 지운 키를 되살리지 않는다.
-- 이 되살리기 판정 말고는 라우트가 아직 소유를 검사하지 않는다 (#1108). 기록만 남긴다.
+
+**사용자 선언 (#1108).** `orchestrator.account_store` 가 있으면 `user` 세션은 카탈로그 읽기 라우트
+(`GET /v1/agents` · `/v1/graphs` · `/v1/groups` · `/v1/modules/…` 와 단건 형태,
+`GET /v1/agents/{name}/external-access`) 와 authoring 라우트 (`POST /v1/validate`, `PUT /v1/declarations`,
+`/v1/agents` · `/v1/graphs` 의 `POST` · `PUT` · `DELETE`) 에 닿는다. 빌드 재료 라우트는 운영자 전용 그대로다.
+운영자와 토큰은 전처럼 전부 본다.
+
+- **가시성.** 에이전트 · 그래프 목록에는 사용자 자기 키만, 그룹 목록에는 멤버인 그룹만 (계정 저장소의
+  `group_members` 표 — 채우는 경로는 #1159 라 그때까지 비어 있다) 보인다. 게시된 모듈은 전부 보인다.
+  남의 키 · 운영자의 키 · 멤버가 아닌 그룹의 단건 조회는 없는 키와 똑같이 `404` `NF_001` 이다.
+- **수정.** `PUT` · `DELETE` · 일괄 `PUT /v1/declarations` 는 그 키의 소유자만 (아니면 `NF_001`). 사용자가 저장하는
+  그래프는 자기 에이전트 · 그래프만 가리킬 수 있다 — 노드 `agent` · 서브그래프 `graph` · `state.compaction` 의
+  `compactor`. 운영자의 키도 `NF_001` 이다. 같은 초안 · 일괄에 든 키는 자기 것으로 센다.
+- **에이전트 필드.** `metadata.group` 은 멤버인 그룹이어야 한다 (`NF_001`). `spec.runtime.image` 는 미선언 ·
+  agent base 이미지 · 이 에이전트의 빌드 태그 (`aaestro/agent-<name>:<version>`) 만 받고 아니면 `VAL_002`
+  (`details.field: runtime.image`, `reason: not_allowed`, 받은 값은 싣지 않는다).
+- **Secrets.** 사용자 에이전트의 `env_allowlist` 는 local · 소속 그룹에서만 해석한다. global 에만 있는 키는
+  해석되지 않은 키라 배포 검증 · 기동이 `CFG_002` 로 실패한다.
+- **Global 기억.** 레지스트리는 사용자 에이전트의 모든 global memory space 를 `writers` · 부여와 무관하게
+  거부하고, `issue_token(user_owned=True)` 는 토큰에 global space 를 싣지 않는다. 알려진 한계: 토큰 모드
+  Memory Service 는 기동 때 에이전트 소유자를 아직 받지 않는다 — 레지스트리 모드만 global 을 닫는다.
+- **운영자의 키.** 소유자 행이 없는 키 (계정 저장소 이전의 모든 것) 는 운영자 것이다.
+
+**외부 접속 승인 (#1108).** 사용자가 소유한 에이전트가 외부 접속을 선언하면 배포 전에 운영자의 승인이
+필요하다. 대상은 `spec.runtime.egress` 호스트, `url` 이 있는 (외부) MCP 서버, 모든 `sidecar` 이미지다.
+승인은 (에이전트 키, 정렬한 대상 집합의 지문 — 정규 JSON 의 sha256) 쌍이고 계정 저장소의
+`external_approvals` 표에 둔다. 대상이 바뀌면 지문이 바뀌어 다시 승인하기 전까지 승인이 풀린다.
+운영자 소유 에이전트는 승인 대상이 아니다.
+
+| 라우트 | 누가 | 뜻 |
+|---|---|---|
+| `GET /v1/external-access` | 운영자 | 외부 접속이 있는 에이전트, 항목마다 `{agent, owner, state, targets, fingerprint}` — `state` 는 `pending` 또는 `approved` |
+| `POST /v1/agents/{name}/external-access/approve` | 운영자 | 본문 `{"fingerprint"}` — 지금 지문과 같아야 한다 (`VAL_002`, `reason: fingerprint_mismatch`, 승인할 것이 없으면 `reason: not_required`). `state: approved` 인 항목을 답한다 |
+| `POST /v1/agents/{name}/external-access/revoke` | 운영자 | `204` — 승인을 지운다 |
+| `GET /v1/agents/{name}/external-access` | 소유자 · 운영자 | 같은 항목 (`state` 는 `not_required` 일 수도 있다) |
+
+`GET /v1/agents` 의 항목마다 `external_access` (`{state, targets, fingerprint}`) 가 실린다. 배포 검증
+(검사 `external_access`) 은 지금 지문의 승인이 없는 사용자 에이전트가 든 배포를 `ACC_001`
+(`details.kind: external_access_pending`) 로 거절한다 — 저장 · 초안 검증은 막지 않는다. 로그는
+`external access approved` (`agent`, `decided_by`, `target_count`) 와 `external access revoked` 이고 대상 값은 싣지 않는다.
 
 유효한 자격이 있으면 어떤 라우트에도 맞지 않는 경로는 FastAPI 기본 `404`
 `{"detail": "Not Found"}` 이고 코드가 **없다** — 기존 동작이며 의도다: 코드 없는 `404` 는 "그

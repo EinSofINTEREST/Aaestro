@@ -159,7 +159,8 @@ routes below do not exist — they answer like any other unknown path — and no
 `operator` — the rights described above. With `orchestrator.account_store` set (an sqlite file,
 same file-path rule as `run_store`), accounts created there with an invite code can log in too and
 get `user`. A `user` session reaches no operator route (every route that needs a credential) other
-than `GET /v1/login` and `POST /v1/logout`: those routes answer it exactly like a request with no
+than `GET /v1/login`, `POST /v1/logout` and the catalog and authoring routes listed under
+"User declarations" below (#1108): every other route answers it exactly like a request with no
 credential (`401`) — even on a control plane without a token — so the answer does not reveal the role. Open routes (`GET /v1/health`, the UI
 paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login looks at the account file first, then the store.
 
@@ -241,7 +242,46 @@ graph. Without an account store nothing is recorded and creation works as before
   without an account store, a key never issued), a key owned by someone else, or a control plane
   without an account store gets the same `NF_001` as before. The owner does not change. The batch
   `PUT /v1/declarations` stays update-only and never revives a deleted key.
-- Apart from that revival check, routes do not check ownership yet (#1108); the records are only kept.
+
+**User declarations (#1108).** With `orchestrator.account_store` set, a `user` session reaches the catalog read
+routes (`GET /v1/agents`, `/v1/graphs`, `/v1/groups`, `/v1/modules/…` and their single-item forms,
+`GET /v1/agents/{name}/external-access`) and the authoring routes (`POST /v1/validate`,
+`PUT /v1/declarations`, `POST` · `PUT` · `DELETE` on `/v1/agents` and `/v1/graphs`). Build materials routes stay operator-only. The operator and the token see everything as before.
+
+- **Visibility.** The agent and graph lists show only the user's own keys; the group list only the groups the user is a member of
+  (the `group_members` table of the account store — the route that fills it is #1159, so the list is empty until then);
+  published modules are all visible. Another user's key, an operator's key and a group the user is not in answer a single-item read
+  exactly like a missing key: `404` `NF_001`.
+- **Edit.** `PUT` · `DELETE` · the batch `PUT /v1/declarations` need the key's owner (a user's own key; else `NF_001`).
+  A graph a user saves may point only at the user's own agents and graphs — node `agent`, subgraph `graph` and the
+  `state.compaction` `compactor` — an operator's key is `NF_001` too. Keys in the same draft or batch count as the user's own.
+- **Agent fields.** `metadata.group` must be a group the user is a member of (`NF_001`). `spec.runtime.image` must be unset,
+  the agent base image or this agent's own build tag (`aaestro/agent-<name>:<version>`), else `VAL_002`
+  (`details.field: runtime.image`, `reason: not_allowed`; the value is not echoed).
+- **Secrets.** A user agent's `env_allowlist` is resolved in local and its own group only. A key that exists only in global is
+  unresolved: deploy validation and start fail with `CFG_002`.
+- **Global memory.** The registry denies a user agent every global memory space whatever its `writers` or grants say, and
+  `issue_token(user_owned=True)` does not put the global space in the token. Known limit: a token-mode Memory
+  Service is not told who owns an agent at bootstrap yet; only the registry mode closes the global space.
+- **Operator keys.** A key with no owner row (everything from before the account store) is the operator's.
+
+**External access approval (#1108).** An agent a user owns that declares outside reach needs an operator's approval
+before it can be deployed. The targets are the `spec.runtime.egress` hosts, every MCP server with a `url`
+(external) and every `sidecar` image. The approval is for the pair (agent key, fingerprint of the sorted target set; a
+sha256 of the canonical JSON) and is kept in the account store's `external_approvals` table. Change a target and the
+fingerprint changes, so the approval is gone until it is given again. An operator-owned agent needs none.
+
+| Route | Who | Meaning |
+|---|---|---|
+| `GET /v1/external-access` | operator | agents with outside reach, each `{agent, owner, state, targets, fingerprint}` — `state` is `pending` or `approved` |
+| `POST /v1/agents/{name}/external-access/approve` | operator | body `{"fingerprint"}`; must equal the current fingerprint (`VAL_002`, `reason: fingerprint_mismatch`; an agent with nothing to approve is `reason: not_required`); answers the item with `state: approved` |
+| `POST /v1/agents/{name}/external-access/revoke` | operator | `204`; forgets the approval |
+| `GET /v1/agents/{name}/external-access` | owner or operator | the same item (`state` may also be `not_required`) |
+
+`GET /v1/agents` carries `external_access` (`{state, targets, fingerprint}`) on each item. Deploy validation (check
+`external_access`) refuses a deployment that includes a user agent without the current approval with `ACC_001`
+(`details.kind: external_access_pending`); saving and draft validation are not blocked. Logs are `external access approved`
+(`agent`, `decided_by`, `target_count`) and `external access revoked` — never the target values.
 
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
 `{"detail": "Not Found"}` with **no** code — unchanged, and on purpose: a codeless `404` means
