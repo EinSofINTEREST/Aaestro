@@ -1046,6 +1046,8 @@ def test_save_all_refuses_an_oversized_declaration_before_writing_any(author, wo
 
 RACERS = 4
 HANG_GUARD_S = 30  # 정상 경로는 기다리지 않는다 — 잠금이 없을 때 걸리지 않게 하는 상한일 뿐이다
+# 자식 프로세스 상한 — 부하 아래 spawn 시동이 30초를 넘는 것을 실측했다 (#1180). 행 방지일 뿐이다
+SPAWN_GUARD_S = 300
 
 
 def _goal(topology: GraphTopology, goal: str) -> GraphTopology:
@@ -1089,23 +1091,33 @@ def test_processes_saving_the_same_version_with_different_content_only_one_wins(
     assert saved.metadata.version == "1.1.0" and saved.spec.goal.startswith("V")
 
 
-def _save_paused_in_write(workspace: str, in_write: Any, release: Any, results: Any) -> None:
-    """A — 확인을 지나 쓰기 직전에 멈춘다 (잠금을 쥔 채)."""
+def _save_paused_in_write(
+    workspace: str, ready: Any, go: Any, in_write: Any, release: Any, results: Any
+) -> None:
+    """A — 시동을 마치고 신호를 기다린 뒤, 확인을 지나 쓰기 직전에 멈춘다 (잠금을 쥔 채)."""
     real_write = Author._write
 
     def paused(path: Path, model: Any) -> Path:
         in_write.set()
-        release.wait(HANG_GUARD_S)
+        if not release.wait(SPAWN_GUARD_S):
+            # 풀려나지 않은 채 쓰면 잠금이 풀려 "B 가 기다렸다" 는 검증이 조용히 사라진다
+            raise RuntimeError("A was never released")
         return real_write(path, model)
 
     Author._write = staticmethod(paused)  # 자식 프로세스 전용 — 되돌릴 필요가 없다
     author = Author(catalog=Catalog.under(Path(workspace)))
-    author.save_graph(PIPELINE, _goal(graph(PIPELINE, "1.1.0"), "from A"))
+    topology = _goal(graph(PIPELINE, "1.1.0"), "from A")
+    ready.set()
+    if not go.wait(SPAWN_GUARD_S):
+        raise RuntimeError("A was never started")
+    author.save_graph(PIPELINE, topology)
     results.put(("A", "written"))
 
 
-def _save_observing_the_lock(workspace: str, at_lock: Any, done: Any, results: Any) -> None:
-    """B — 잠금에 닿는 순간을 알린 뒤 같은 버전에 다른 내용을 저장한다."""
+def _save_observing_the_lock(
+    workspace: str, ready: Any, go: Any, at_lock: Any, done: Any, results: Any
+) -> None:
+    """B — 시동 뒤 신호를 기다렸다가, 잠금에 닿는 순간을 알리고 같은 버전에 다른 내용을 저장한다."""
     real_flock = fcntl.flock
 
     def observed(fd: int, operation: int) -> None:
@@ -1114,11 +1126,16 @@ def _save_observing_the_lock(workspace: str, at_lock: Any, done: Any, results: A
 
     fcntl.flock = observed
     author = Author(catalog=Catalog.under(Path(workspace)))
+    topology = _goal(graph(PIPELINE, "1.1.0"), "from B")
+    ready.set()
+    if not go.wait(SPAWN_GUARD_S):
+        raise RuntimeError("B was never started")
     try:
-        author.save_graph(PIPELINE, _goal(graph(PIPELINE, "1.1.0"), "from B"))
+        author.save_graph(PIPELINE, topology)
         results.put(("B", "written"))
     except AaestroError as err:
         results.put(("B", str(err.code)))
+    at_lock.set()  # 잠금을 거치지 않고 끝나도 기다리는 쪽이 상한까지 서지 않게
     done.set()
 
 
@@ -1126,25 +1143,35 @@ def test_a_second_process_waits_for_the_first_and_judges_its_result(author, work
     """프로세스 A 가 쓰기 직전에 멈춘 동안 프로세스 B 는 잠금에서 기다리고, A 의 결과로 진다."""
     author.create_graph(graph(PIPELINE))
     ctx = multiprocessing.get_context("spawn")
-    a_in_write, release_a, b_at_lock, b_done = (ctx.Event() for _ in range(4))
+    a_ready, go_a, a_in_write, release_a = (ctx.Event() for _ in range(4))
+    b_ready, go_b, b_at_lock, b_done = (ctx.Event() for _ in range(4))
     results = ctx.Queue()
     a = ctx.Process(
-        target=_save_paused_in_write, args=(str(workspace), a_in_write, release_a, results)
+        target=_save_paused_in_write,
+        args=(str(workspace), a_ready, go_a, a_in_write, release_a, results),
     )
     b = ctx.Process(
-        target=_save_observing_the_lock, args=(str(workspace), b_at_lock, b_done, results)
+        target=_save_observing_the_lock,
+        args=(str(workspace), b_ready, go_b, b_at_lock, b_done, results),
     )
     try:
         a.start()
-        assert a_in_write.wait(HANG_GUARD_S), "A never reached its write"
         b.start()
-        assert b_at_lock.wait(HANG_GUARD_S), "B never reached the lock"
+        # 시동 (spawn · import) 비용은 여기서 다 낸다 — 아래 순서는 시동 속도와 무관하다
+        assert a_ready.wait(SPAWN_GUARD_S), "A never started up"
+        assert b_ready.wait(SPAWN_GUARD_S), "B never started up"
+        go_a.set()
+        assert a_in_write.wait(SPAWN_GUARD_S), "A never reached its write"
+        go_b.set()
+        assert b_at_lock.wait(SPAWN_GUARD_S), "B never reached the lock"
         assert not b_done.is_set()  # 잠금에서 기다린다 — A 가 쓰기 전에 판정하지 않는다
         release_a.set()
-        a.join(HANG_GUARD_S)
-        b.join(HANG_GUARD_S)
+        a.join(SPAWN_GUARD_S)
+        b.join(SPAWN_GUARD_S)
     finally:
         release_a.set()
+        go_a.set()
+        go_b.set()
         for proc in (a, b):
             if proc.is_alive():
                 proc.terminate()
