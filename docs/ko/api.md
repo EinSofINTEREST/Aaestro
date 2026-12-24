@@ -2036,16 +2036,16 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
 
 ```json
 {"agent": "researcher", "kind": "mcp_tool", "target": "mail/send",
- "summary": "to: ops@example.com, subject: weekly report", "claimed_run_id": "run-42"}
+ "summary": "to: ops@example.com, subject: weekly report"}
 ```
 
 판정이 `ask` 라 강제 지점이 붙잡은 호출을 기록한다 (#1072). `201` 로 붙잡힌 호출을 돌려준다:
-`pending_id` (레지스트리가 발급), `agent`, `kind`, `target`, `summary`, `claimed_run_id`, `created_at`,
+`pending_id` (레지스트리가 발급), `agent`, `kind`, `target`, `summary`, `created_at`,
 `deadline`, `status: "pending"` 과 빈 `decided_by` · `decided_at` · `reason`. 마감은 `created_at` 에
 레지스트리 설정 `access.ask_timeout_s` (기본 300) 를 더한 것이고 호출자가 고르지 않는다. `mcp_tool` ·
 `egress` 만 붙잡을 수 있다 (`400` `VAL_002`). `summary` 는 신뢰하지 않는 글이다 — 레지스트리가 비밀값으로
-보이는 값을 가리고 1000자로 자르며 로그에 싣지 않는다. `claimed_run_id` 는 agentd 가 **주장한** 값이다 —
-인증되지 않았고 run 저장소와 대조하지 않는다. 운영자가 보는 단서다. `claimed_task_id` (선택) 는 agentd 가
+보이는 값을 가리고 1000자로 자르며 로그에 싣지 않는다. run id 필드는 없다 (#1173): `claimed_run_id` 를 실은 본문은
+`400` `VAL_002` 이므로 이그레스 프록시와 control plane 을 같은 버전으로 올린다. `claimed_task_id` (선택) 는 agentd 가
 주장한 태스크 id 다 (#1074) — 승인 기억의 열쇠이고 마찬가지로 인증되지 않았다. `claimed_caller` (선택) 는
 agentd 가 주장한 그 태스크의 A2A 호출자이고 Control API 로 온 태스크면 `null` 이다 — 태스크의 키는 (호출자,
 태스크 id) 라 다른 호출자의 같은 id 는 다른 태스크다. agentd 는 둘을 메시지별 헤더 `X-Aaestro-Task` 로 프록시의

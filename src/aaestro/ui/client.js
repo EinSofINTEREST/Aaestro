@@ -103,6 +103,8 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     resume: (id) => call("POST", `/v1/runs/${encodeURIComponent(id)}/resume`),
     // 권한 (#283) — 운영자 경로. 레지스트리가 꺼져 있으면 라우트가 없다 (404)
     accessAgent: (name) => call("GET", `/v1/access/agents/${encodeURIComponent(name)}`),
+    pendingAsks: () => call("GET", "/v1/access/pending"),
+    decidePending: (id, body) => call("POST", `/v1/access/pending/${encodeURIComponent(id)}/decisions`, body),
     revoke: (revocation) => call("POST", "/v1/access/revocations", revocation),
     liftRule: (ruleId) => call("DELETE", `/v1/access/rules/${encodeURIComponent(ruleId)}`),
     // 실행 중 태스크와 개입 (#937, #939) — 태스크 하나에 지시 하나. 일괄 개입은 없다

@@ -91,8 +91,16 @@ def test_the_client_covers_every_ui_facing_route():
         "/v1/signup",
         "/v1/invites",
         "/v1/accounts",
+        "/v1/access/pending",
     ):
         assert path in source, path
+
+
+def test_ui_scripts_do_not_interpret_server_text_as_html():
+    for name in ("app.js", "client.js"):
+        source = (UI_ROOT / name).read_text(encoding="utf-8")
+        assert "innerHTML" not in source, name
+        assert "insertAdjacentHTML" not in source, name
 
 
 def test_the_signup_form_asks_for_a_new_password_and_starts_hidden():

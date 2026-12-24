@@ -60,6 +60,7 @@ if TYPE_CHECKING:
     from aaestro.config import OrchestratorConfig
     from aaestro.materials import MaterialStore
     from aaestro.orchestrator.runs import RunService
+    from aaestro.orchestrator.session_runs import SessionService
     from aaestro.runtime.deployments import DeploymentManager
     from aaestro.runtime.images import ImageBuilder
     from aaestro.runtime.secret_source import SecretSource
@@ -139,8 +140,8 @@ def _start(metrics: Metrics) -> None:
     allow_token_mode = token_mode_allowed(os.environ)
 
     store = SqliteRunStore(path=orchestrator.run_store)
-    # 기동 때 열어 파일 · 스키마 문제를 여기서 드러낸다 — 라우트에 넘기는 것은 #1164
-    sessions = _session_store(orchestrator)  # noqa: F841
+    # 기동 때 열어 파일 · 스키마 문제를 여기서 드러낸다
+    session_store = _session_store(orchestrator)
     # 설정의 registry.roots 는 상대 경로다 — 작업 디렉토리가 아니라 레포 루트 기준
     root = Path(os.environ.get(REPO_ROOT_ENV, ".")).resolve()
     catalog = Catalog.from_config(config.registry.roots, base=root)
@@ -214,6 +215,8 @@ def _start(metrics: Metrics) -> None:
         if deployments is None
         else _run_service(config, catalog, deployments, store=store, metrics=metrics)
     )
+    direct = None if deployments is None else DirectDispatcher(deployments.launcher)
+    sessions = _session_service(session_store, runs, direct)
     builder = _image_builder(orchestrator, catalog, author)
     if deployments is not None:
         # 배포는 굽지 않는다 — 굽혔는지 **묻기만** 한다 (#266). 빌더가 없으면 빌드 표면이
@@ -237,10 +240,11 @@ def _start(metrics: Metrics) -> None:
             access=access,
             enforcer_token=orchestrator.access_enforcer_token,
             channel_token=orchestrator.channel_token,
-            direct=None if deployments is None else DirectDispatcher(deployments.launcher),
+            direct=direct,
             tasks=None if deployments is None else ReplicaTasks(deployments.launcher),
             logins=_logins(orchestrator),
             agent_base_image=config.runtime.agent_base_image,
+            sessions=sessions,
         ),
         **server_options(orchestrator.control_host, orchestrator.control_port),
     )
@@ -470,6 +474,20 @@ def _session_store(orchestrator: Any) -> SqliteSessionStore | None:
         log.warning("conversation sessions disabled — orchestrator.session_store is not set")
         return None
     return SqliteSessionStore(path=orchestrator.session_store)
+
+
+def _session_service(
+    store: SqliteSessionStore | None, runs: RunService | None, direct: DirectDispatcher | None
+) -> SessionService | None:
+    """세션 서비스 (#1164) — 이 프로세스가 구동한 run 의 종료가 세션 큐를 바로 잇는다."""
+    if store is None:
+        return None
+    from aaestro.orchestrator.session_runs import SessionService
+
+    sessions = SessionService(store=store, runs=runs, direct=direct)
+    if runs is not None:
+        runs.on_run_ended = sessions.run_ended
+    return sessions
 
 
 def _access_registry(

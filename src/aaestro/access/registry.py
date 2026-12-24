@@ -699,7 +699,6 @@ class AccessRegistry:
         target: str,
         summary: str,
         *,
-        claimed_run_id: str | None = None,
         claimed_task_id: str | None = None,
         claimed_caller: str | None = None,
     ) -> PendingAsk:
@@ -728,7 +727,6 @@ class AccessRegistry:
             kind=kind,
             target=target,
             summary=ask_summary(summary),
-            claimed_run_id=claimed_run_id,
             created_at=now,
             deadline=now + self.ask_timeout_s,
             claimed_task_id=claimed_task_id,

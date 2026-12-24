@@ -1130,7 +1130,10 @@ class DeploymentManager:
         launched: list[LaunchedAgent] = []
         attempted: list[str] = []
         try:
-            credentials = self._issue_identities(manifests, deployment_id, graph_name)
+            # 신원 기록은 루프 밖에서 — 끊겨도 기록이 끝난 뒤에 끊겨 되감기의 회수가 그 뒤에 온다
+            credentials = await _settle(
+                self._issue_identities, manifests, deployment_id, graph_name
+            )
             stewards = await self._running_stewards()
             # 포트는 루프에서 잡는다 — 할당기는 루프의 상태다. 이름 표 · 마운트 · 빌드 기록을 읽는
             # 배선은 스레드에서 (#996)
@@ -1291,7 +1294,7 @@ class DeploymentManager:
         self._release_ports(deployment_id, provisions, manifests)
         # 되감긴 배포의 신원이 살아 있으면 존재하지 않는 컨테이너 이름으로 강제 지점을 통과한다
         self._revoke_identities(deployment_id)
-        left = list(dict.fromkeys([*self._left_behind(deployment_id, attempted), *survivors]))
+        left = list(dict.fromkeys([*await self._left_behind(deployment_id, attempted), *survivors]))
 
         async def settle_record() -> None:
             if left:
@@ -1441,7 +1444,9 @@ class DeploymentManager:
             self._revoke_identities(record.deployment_id)
         # 제거에 실패하거나 정지가 넘어진 레플리카는 launcher 에 남는다 — STOPPED 로 적으면
         # teardown 이 바로 반환해 다시 지울 길이 없다. 예외를 올리기 **전에** LOST 로 남긴다
-        left = list(dict.fromkeys([*self._left_behind(record.deployment_id, names), *survivors]))
+        left = list(
+            dict.fromkeys([*await self._left_behind(record.deployment_id, names), *survivors])
+        )
         touched: list[DeploymentRecord] = []
         if left:
             await self._mark_lost(
@@ -1833,7 +1838,7 @@ class DeploymentManager:
         bound = self._bind_log(record)
         engine = self.launcher.engine
         try:
-            manifests = {m.name: m for m in self._agents_of(self.catalog.graph(record.graph))}
+            manifests = {m.name: m for m in await asyncio.to_thread(self._graph_agents, record)}
         except AaestroError:
             manifests = {}
         for name in record.declared:
@@ -2128,7 +2133,7 @@ class DeploymentManager:
                 )
                 adopted = False
         try:
-            manifests = self._agents_of(self.catalog.graph(record.graph))
+            manifests = await asyncio.to_thread(self._graph_agents, record)
         except AaestroError:
             return adopted
         sidecars = self.sidecars
@@ -2545,6 +2550,10 @@ class DeploymentManager:
                 if len(body) > PROXY_ANSWER_MAX_BYTES:
                     raise _malformed({**details, "max_bytes": PROXY_ANSWER_MAX_BYTES})
             return bytes(body)
+
+    def _graph_agents(self, record: DeploymentRecord) -> list[AgentManifest]:
+        """기록된 그래프의 에이전트 선언 — 파일을 읽으므로 루프 밖 (`to_thread`) 에서 돈다."""
+        return self._agents_of(self.catalog.graph(record.graph))
 
     def _agents_of(self, topology: GraphTopology) -> list[AgentManifest]:
         """노드별 에이전트 — 여러 노드가 같은 에이전트를 쓰면 **한 번만**."""
@@ -3104,30 +3113,33 @@ class DeploymentManager:
                 if port is not None:
                     self.launcher.release_if_unowned(deployment_id, agent, replica, port)
 
-    def _left_behind(self, deployment_id: str, names: Sequence[str]) -> list[str]:
+    async def _left_behind(self, deployment_id: str, names: Sequence[str]) -> list[str]:
         """정지 뒤에도 launcher 가 쥔 레플리카 · 컨테이너가 있는 이름 — 제거 실패 · 넘어진 정지.
 
         넘겨받은 컨테이너 (#654) 도 센다 — 재제거가 실패했는데 STOPPED 로 적으면 다시 지울 길이
-        없다 (#676).
+        없다 (#676). 엔진이 아직 정리 중인 기동이 있는 이름도 센다 — 그 컨테이너는 생기거나 남을
+        수 있고 포트를 쥔다. 남은 것으로 세어 배포를 LOST 로 둔다 (#686). 이름이 배포마다 달라 새
+        배포는 막지 않는다 (#476). 레플리카 하나라도 정리 중이면 참이다 (#853).
         """
-        return [
-            name
-            for name in names
-            if self.launcher.replicas_of(name, deployment=deployment_id)
-            or self.launcher.orphans_of(name, deployment=deployment_id)
-            or self._settling(deployment_id, name)
-        ]
 
-    def _settling(self, deployment_id: str, name: str) -> bool:
-        """엔진이 아직 정리 중인 이 에이전트의 기동이 있는가 — 그 컨테이너는 생기거나 남을 수 있고
-        포트를 쥔다. 남은 것으로 세어 배포를 LOST 로 둔다 (#686). 이름이 배포마다 달라 새 배포는
-        막지 않는다 (#476). 레플리카 하나라도 정리 중이면 참이다 (#853)."""
-        return any(
-            row.kind is NameKind.AGENT
-            and row.agent == name
-            and self.launcher.engine.pending_cleanups(row.name)
-            for row in self.launcher.names.store.names_of(deployment_id)
+        def held(name: str) -> bool:
+            return bool(
+                self.launcher.replicas_of(name, deployment=deployment_id)
+                or self.launcher.orphans_of(name, deployment=deployment_id)
+            )
+
+        # 이름 표는 루프 밖에서 읽는다 — 모두 쥐고 있으면 읽지 않는다 (예전과 같이)
+        rows = (
+            ()
+            if all(held(name) for name in names)
+            else await asyncio.to_thread(self.launcher.names.store.names_of, deployment_id)
         )
+        settling = {
+            row.agent
+            for row in rows
+            if row.kind is NameKind.AGENT and self.launcher.engine.pending_cleanups(row.name)
+        }
+        return [name for name in names if held(name) or name in settling]
 
     async def _wait_ready(self, launched: Sequence[LaunchedAgent]) -> None:
         deadline = self.clock() + self.ready_timeout_s

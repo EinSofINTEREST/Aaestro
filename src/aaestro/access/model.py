@@ -186,8 +186,6 @@ class PendingAsk:
         agent / kind / target: 붙잡힌 호출 — ``kind`` 는 ``ASKABLE_KINDS`` 만.
         summary: 호출 인자의 요약 — 신뢰하지 않는 글이라 잘리고 비밀값이 가려진 채 저장된다.
             로그 · 메트릭 · 에러에는 싣지 않는다.
-        claimed_run_id: agentd 가 **주장한** run id — 인증된 값이 아니다. run 기록과 대조하지 않고
-            운영자가 보는 단서로만 남긴다.
         created_at / deadline: epoch 초. 마감은 레지스트리가 설정 (``access.ask_timeout_s``) 으로
             정한다 — 호출자가 고르지 않는다.
         status / decided_by / decided_at / reason: 결말. ``decided_by`` 는 ``operator`` ·
@@ -205,7 +203,6 @@ class PendingAsk:
     kind: ResourceKind
     target: str
     summary: str
-    claimed_run_id: str | None
     created_at: float
     deadline: float
     status: AskStatus = AskStatus.PENDING

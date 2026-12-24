@@ -236,6 +236,9 @@ class RunService:
     """run 별 재개 횟수 — 드라이버가 뜰 때 읽어 두고 실패 기록이 더 나중 시도를 건드리지 않게 본다.
     shortcut: 재개한 run 마다 정수 하나가 남는다 (지우지 않는다), 오래 사는 프로세스에서 커지면
     정리한다."""
+    on_run_ended: Callable[[str], Awaitable[None]] | None = None
+    """이 프로세스가 구동한 mission 드라이버가 끝날 때 (성공 · 실패, 취소 제외) run id 로 부른다 —
+    대화 세션이 큐를 바로 잇는다 (#1164). 예외는 WARN 으로 남기고 드라이버 결과를 바꾸지 않는다."""
 
     async def open(self) -> None:
         """Open the checkpointer this service owns and start the approval timeout sweeper.
@@ -258,6 +261,7 @@ class RunService:
         mode: str | None = None,
         run_id: str | None = None,
         submitted_by: str = "operator",
+        session_id: str = "",
     ) -> RunRecord:
         deployment, topology = self._deployed(deployment_id)
         if mode is not None and GraphMode(mode) is not topology.spec.mode:
@@ -274,11 +278,20 @@ class RunService:
         bound = log.bind(graph=topology.metadata.name, run_id=run_id, mode=str(topology.spec.mode))
         if topology.spec.mode is GraphMode.SERVICE:
             await self.submitter.start_service(
-                topology, initial_state, run_id=run_id, submitted_by=submitted_by
+                topology,
+                initial_state,
+                run_id=run_id,
+                submitted_by=submitted_by,
+                session_id=session_id,
             )
             # 루프 태스크가 첫 노드를 돌기 전에 배포를 남긴다 — await 를 두지 않는다 (#996 결정)
             self._pin(
-                run_id, topology, overrides, deployment.deployment_id, submitted_by=submitted_by
+                run_id,
+                topology,
+                overrides,
+                deployment.deployment_id,
+                submitted_by=submitted_by,
+                session_id=session_id,
             )
             record = await asyncio.to_thread(self._record, run_id, topology)
         else:
@@ -296,6 +309,7 @@ class RunService:
                 deployment_id=deployment.deployment_id,
                 create=True,
                 submitted_by=submitted_by,
+                session_id=session_id,
             )
             self._drive(
                 run_id,
@@ -330,6 +344,16 @@ class RunService:
         # 옛 기록에만 있는 좁은 창이라 감수한다
         deployment_id = record.deployment_id or self._sole_ready_deployment(record)
         if topology.spec.mode is GraphMode.SERVICE:
+            if record.session_id and record.status == str(RunStatus.HALTED):
+                # halted 재개만 새 run id (`:resumed`) 로 잇는다. 대화 세션은 halted 를 끝난 run
+                # 으로 보고 놓으므로 다음 메시지를 냈을 수 있다 — 받으면 한 세션에 run 둘이 돈다.
+                # 세션 run 은 새 메시지로 잇는다 (임대 만료 재개는 같은 id 라 그대로 받는다)
+                raise AaestroError(
+                    category=ErrorCategory.GRAPH,
+                    code=ErrorCode.GRAPH_006,
+                    message="a halted conversation session run cannot be resumed under a new id",
+                    details={"run_id": run_id, "graph": record.graph},
+                )
             resumed = await self.submitter.resume_service(topology, run_id)
             # 재개된 run 은 새 id 일 수 있다 — 그것을 다시 재개할 때도 같은 모델 · 배포여야 한다.
             # 루프 태스크는 아직 돌지 않았다 (await 없이 여기 온다) — 첫 노드 전에 배포가 기록된다
@@ -339,6 +363,7 @@ class RunService:
                 record.model_overrides,
                 deployment_id,
                 submitted_by=record.submitted_by,
+                session_id=record.session_id,
             )
             resumed_record = await asyncio.to_thread(self._record, run_id, topology)
         else:
@@ -986,6 +1011,7 @@ class RunService:
         inherited: tuple[InheritedSpace, ...] = (),
         iteration: int = 0,
         submitted_by: str = "operator",
+        session_id: str = "",
     ) -> float:
         """run 기록을 이 프로세스의 소유 · 임대로 남기고, 쓴 임대 만료를 돌려준다."""
         # 새 기록은 처음부터 이 프로세스의 임대를 쥔다 — 소유자 없는 running 은 만료로 보여
@@ -1005,6 +1031,7 @@ class RunService:
             deployment_id=deployment_id,
             forked_from=forked_from or {},
             submitted_by=submitted_by,
+            session_id=session_id,
             # 저장소는 처음 기록에서만 받는다 — resume 의 재공지가 현재 그래프로 덮지 않는다
             **participation(topology),
         )
@@ -1090,6 +1117,7 @@ class RunService:
         *,
         attempt: int | None = None,
         submitted_by: str = "operator",
+        session_id: str = "",
     ) -> None:
         """run 기록에 override · 배포를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다.
 
@@ -1101,7 +1129,12 @@ class RunService:
             with self._handover:
                 if self._attempts.get(run_id, 0) == attempt:
                     self._pin(
-                        run_id, topology, model_overrides, deployment_id, submitted_by=submitted_by
+                        run_id,
+                        topology,
+                        model_overrides,
+                        deployment_id,
+                        submitted_by=submitted_by,
+                        session_id=session_id,
                     )
             return
         record = self.store.get(run_id)
@@ -1113,6 +1146,7 @@ class RunService:
                 model_overrides=model_overrides,
                 deployment_id=deployment_id,
                 submitted_by=submitted_by,
+                session_id=session_id,
             )
             return
         if record.deployment_id and (
@@ -1146,6 +1180,20 @@ class RunService:
             record = self.store.get(run_id)
         assert record is not None  # noqa: S101 — 바로 위에서 썼다
         return record
+
+    async def _notify_ended(self, run_id: str) -> None:
+        """`on_run_ended` 를 부른다 — 훅의 실패는 드라이버의 결과가 아니다."""
+        if self.on_run_ended is None:
+            return
+        try:
+            await self.on_run_ended(run_id)
+        except Exception as err:  # noqa: BLE001 — 훅 실패가 구동 결과를 바꾸지 않는다 (취소는 삼키지 않는다)
+            log.warning(
+                "run end hook failed",
+                run_id=run_id,
+                error_code=err.code if isinstance(err, AaestroError) else None,
+                exception_type=type(err).__name__,
+            )
 
     def _remember(self, run_id: str, result: RunResult) -> None:
         self.results[run_id] = result
@@ -1228,6 +1276,16 @@ class RunService:
 
         async def run() -> RunResult:
             try:
+                return await drive_and_notify()
+            finally:
+                # 종료 훅까지 끝난 뒤에 지운다 — 훅이 도는 동안 빠지면 `close()` 가 이 태스크를
+                # 끊거나 기다리지 못한다. 같은 id 로 나중에 뜬 드라이버 (같은 프로세스의 겹친
+                # 재개) 의 항목은 지우지 않는다 — 지우면 그것이 종료 · 취소 대상에서 빠진다
+                if self.drivers.get(run_id) is asyncio.current_task():
+                    del self.drivers[run_id]
+
+        async def drive_and_notify() -> RunResult:
+            try:
                 result = await driver()
             except asyncio.CancelledError:
                 raise
@@ -1254,13 +1312,10 @@ class RunService:
                             exception_type=type(fail_err).__name__,
                         )
                 log.error("run driver failed", run_id=run_id, exc_info=err)
+                await self._notify_ended(run_id)
                 raise
-            finally:
-                # 같은 id 로 나중에 뜬 드라이버 (같은 프로세스의 겹친 재개) 의 항목은 지우지
-                # 않는다 — 지우면 그것이 종료 · 취소 대상에서 빠진다
-                if self.drivers.get(run_id) is asyncio.current_task():
-                    del self.drivers[run_id]
             self._remember(run_id, result)
+            await self._notify_ended(run_id)
             return result
 
         previous = self.drivers.get(run_id)

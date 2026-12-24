@@ -13,7 +13,7 @@ cannot checkpoint cannot resume.
 1. Check the checkpointer backend first (Redis/PostgreSQL connectivity, disk space).
 2. Runs already in flight keep executing; they lose only the ability to resume.
 3. Once the backend is healthy, resume from the last good checkpoint:
-   `aaestro run resume <run_id>`.
+   `aaestro run-resume <run_id>`.
 
 Saves (`aput`, `aput_writes`) and restores (`aget_tuple`) are counted on the checkpointer the orchestrator hands to LangGraph, and their failures surface as `STOR_001` / `STOR_002`. The `failed` series for each operation is exposed at 0 when that instrumentation is attached at startup, so the first failure still fires the alert.
 
@@ -28,7 +28,7 @@ so a crash loop cannot burn model quota indefinitely.
 1. Read the halted run's error-code distribution — the streak has one dominant cause
    far more often than not.
 2. Fix that cause (provider quota, MCP server, topology).
-3. Resume from the last iteration checkpoint: `aaestro run resume <run_id>`.
+3. Resume from the last iteration checkpoint: `aaestro run-resume <run_id>`.
 
 The alert has two branches. The graph exposes its `halted` series at 0 when it records its first iteration result; once that 0 has been scraped at least once, a halt is a change from 0 to 1 and `increase()` fires on it for the next 10 minutes. A fast crash loop can halt before that first scrape, so the series first appears already at 1 — `increase()` never sees a series' first sample. The second branch catches that: a `halted` series above 0 with no sample at all in the window 10 to 20 minutes ago fires for 10 minutes after it appears. After a control-plane restart the new 0 is measured as a counter reset, so a halt after it is seen the same way. What is not seen: the previous process left the series at 1, the restart came within about 10 minutes of that series' last scrape, and the new process halts before its 0 is scraped — the samples on either side are both 1 and the gap is too short to count as a new series. The series is not exposed earlier because a zero series right after start makes `ServiceRunStalled` fire before the first iteration ends. Scrape gaps shorter than 10 minutes do not re-fire an earlier halt; after a Prometheus gap longer than that, an earlier halt fires the alert once more. A halt that lands inside a scrape gap of 10 to 20 minutes is delayed: the second branch stays blocked until 20 minutes after the series' last sample before the gap, and then fires for only (gap − 10) minutes — with promtool 2.37, an 11-minute gap fires once at 41m and a restart plus a 12-minute gap fires at 41–42m. The same delay applies when a restart leaves the series at 1 and the run halts again 10 to 20 minutes later. The window edges depend on the Prometheus version (3.x makes the left edge of a range selector open); the promtool test was run on 2.x only. The expression is pinned by `deployments/monitoring/alerts_test.yaml` (`promtool test rules deployments/monitoring/alerts_test.yaml`).
 
@@ -43,9 +43,9 @@ iteration checkpoint cannot be resumed (`STOR_002`) — start a new run instead.
 A node failure (`GRAPH_002`) does not corrupt graph state — the failed node's output is
 never merged.
 
-1. `aaestro run trace <run_id>` — find the failing node and its `task_id`.
-2. Reproduce the agent in isolation with the stored request: `aaestro replay <task>`.
-3. After fixing, resume: `aaestro run resume <run_id>`. Nodes that already succeeded do
+1. Find the failing node and its `task_id` in the logs of the control plane / orchestrator, filtered by `run_id` (a run trace command is not in the CLI yet). To redo the run from an earlier checkpoint, list them with `aaestro run-checkpoints <run_id>` and fork with `aaestro run-fork <run_id> --checkpoint <checkpoint_id>`.
+2. Reproducing an agent in isolation from the stored request is not in the CLI yet.
+3. After fixing, resume: `aaestro run-resume <run_id>`. Nodes that already succeeded do
    not re-execute. A fix that bumps the graph version cannot be resumed (`409` `GRAPH_006`) —
    the run finishes on the version it started with, so submit a new run instead.
 
@@ -56,9 +56,9 @@ never merged.
 1. Check `aaestro_memory_index_lag_seconds`. Sustained lag means the indexing queue is
    not draining — usually the embedding provider.
 2. Rebuild when the index is corrupt or the embedding model changed:
-   `aaestro memory reindex <space>`.
-3. Search keeps serving from the **old** index during a rebuild, switching atomically on
-   completion — reindexing does not take memory offline.
+   the reindex command is not in the CLI yet (see [declaration-keys](declaration-keys.md)).
+3. Once reindexing is implemented, search is meant to keep serving from the **old** index during
+   a rebuild and switch atomically on completion.
 
 ### After a Memory Service restart
 

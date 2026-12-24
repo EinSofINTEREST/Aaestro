@@ -6950,9 +6950,7 @@ async def test_a_name_that_cannot_be_recorded_loses_only_its_deployment(workspac
     await first.launcher.stop_all()
 
 
-async def test_an_adopted_replica_is_restarted_under_its_former_name(
-    workspace, docker, healthy, monkeypatch
-):
+async def test_an_adopted_replica_is_restarted_under_its_former_name(workspace, docker, healthy):
     """#889 qa — 넘겨받은 레플리카의 재시작은 표의 옛 이름으로 다시 만든다."""
     wired_workspace(workspace)
     store = InMemoryDeploymentStore()
@@ -6963,15 +6961,16 @@ async def test_an_adopted_replica_is_restarted_under_its_former_name(
     second = wired_manager(workspace, docker, store)
     [after] = await second.reattach()
     assert after.status == DeploymentStatus.READY, after.error
+    # first 는 넘겨준 쪽이다 — 그 감시가 같은 레플리카를 따로 재시작하지 않게 뗀다 (#1180)
+    for replica in list(first.launcher.launched.values()):
+        await first.launcher.release(
+            replica.agent, deployment=replica.deployment, replica=replica.replica
+        )
     launched = second.launcher.launched[launched_key(second.launcher, ALPHA, 0)]
+    # 직접 부르는 재시작 하나만 돈다 — 감시가 두 번째 재시작을 걸거나 대기 중 Ready 로 되돌리지 않게
+    await second.launcher._unwatch(launched)
+    second.launcher.restart_sleep = NoSleep()
     created_before = len(docker.created)
-
-    async def sick_until_replaced(self: ControlClient) -> HealthStatus:
-        # 새 컨테이너가 만들어지기 전까지는 아프다 — 백오프 뒤의 재확인이 재시작을 건너뛰지 않게
-        replaced = len(docker.created) > created_before
-        return HealthStatus(status=HealthState.HEALTHY if replaced else HealthState.UNHEALTHY)
-
-    monkeypatch.setattr(ControlClient, "health", sick_until_replaced)
     launched.lifecycle.record_health(healthy=False, threshold=1)
     await second.launcher._restart(launched)
 

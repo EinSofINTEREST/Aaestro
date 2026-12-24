@@ -122,8 +122,8 @@ compose 명령은 [site.md](site.md) 2절의 `site()` 함수로 돌린다. `SITE
    ```
 
    확인: 출력이 `(0,)` 이고 `site start memory-service` 뒤 새 space 검색이 옛 항목을 돌려준다. 사이트가 postgres
-   백엔드를 쓰면 같은 문장을 그 트리거 이름으로 적용한다. 코드에는 `aaestro memory reindex` 명령이 아직 없다
-   (서비스 안의 `SpaceIndex` 재구성뿐) — 그 명령을 적은 문서가 코드보다 앞서 있다.
+   백엔드를 쓰면 같은 문장을 그 트리거 이름으로 적용한다. CLI 에는 재인덱싱 명령이 아직 없다
+   (서비스 안의 `SpaceIndex` 재구성뿐).
 
 6. **권한 규칙 · 신원.** 접근 저장소 (`control-data` 볼륨의 `/var/lib/aaestro/access.db`,
    `configs/site.yaml` 의 `access_store`) 가 부여 · 회수 · 물어보기를 에이전트 키로 쥔다

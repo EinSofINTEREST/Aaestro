@@ -28,7 +28,7 @@ How to respond when an Aaestro alert fires. Normative rules:
 
 Task failures exceed 10% for one agent.
 
-1. `aaestro agent logs <agent>` — read the dominant `error_code`.
+1. Find the container with `docker ps -a --filter label=aaestro.agent=<agent> --filter label=aaestro.replica` (the `replica` label exists only on agent containers, so MCP sidecars, which carry `aaestro.role=mcp-sidecar`, are left out; narrow further with `--filter label=aaestro.deployment=<id>`), then run `docker logs <container>` and note the dominant `error_code`.
 2. `LLM_001` (rate limit) → see [ModelRateLimited](#modelratelimited).
    `LLM_005` (max turns) → the prompt is likely looping; check the promptset version.
    A failing tool does not show up here: its failure goes back to the model as an error
@@ -43,7 +43,7 @@ More than 20% of one tool's calls on one agent failed for 10 minutes. Tool failu
 fail the task — each one goes back to the model as an error result — so this alert, not
 [AgentHighFailureRate](#agenthighfailurerate), is where a broken tool shows up.
 
-1. `aaestro agent logs <agent>` — filter `tool call failed, returned to model` and read
+1. Find the container with `docker ps -a --filter label=aaestro.agent=<agent> --filter label=aaestro.replica` (add `--filter label=aaestro.deployment=<id>` to narrow to one deployment), run `docker logs <container>`, filter `tool call failed, returned to model` and read
    `error_code` for the `tool` in the alert.
 2. `SKILL_001` → the skill raises; check the skillset version and its inputs.
    `TO_002` → the tool is slow or hanging; check its timeout and the service behind it.
@@ -59,7 +59,7 @@ fail the task — each one goes back to the model as an error result — so this
 
 `aaestro_agent_health == 0` for 3 minutes. The gauge is per replica (`agent`, `replica`, `deployment` labels), so one unhealthy replica fires even when its siblings are healthy. Replica numbers restart at 0 in every deployment of the same agent; `deployment` tells them apart.
 
-1. `aaestro agent inspect <agent>` — compare the manifest against what actually loaded.
+1. Take `replica` and `deployment` from the alert labels and find that container with `docker ps -a --filter label=aaestro.agent=<agent> --filter label=aaestro.replica=<n> --filter label=aaestro.deployment=<id>`. Read its `docker logs` for a failed start: the `error_code` (`MCP_001`, `CFG_002`; see step 2) shows what did not load. An agent inspect command is not in the CLI yet.
 2. A failed `initialize()` keeps the container from reaching Ready. The usual causes are
    `MCP_001` (a required MCP server failed to start) and `CFG_002` (a secret key does
    not resolve in any scope).
