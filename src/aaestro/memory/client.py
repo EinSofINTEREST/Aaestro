@@ -16,7 +16,13 @@ import httpx
 from pydantic import ValidationError
 
 from aaestro.core.agent import DIRECT_RUN_PREFIX
-from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
+from aaestro.core.errors import (
+    AaestroError,
+    AaestroErrorPayload,
+    ErrorCategory,
+    ErrorCode,
+    raise_detached,
+)
 from aaestro.core.tools import encode_run_header
 from aaestro.memory.entry import MemoryEntry, draft_from, search_filter_from
 from aaestro.memory.recall import (
@@ -235,17 +241,28 @@ class HttpMemoryAccess:
         http = self._http()
         if run_id is not None and run_id.startswith(DIRECT_RUN_PREFIX):
             run_id = None
+        headers = {"authorization": f"Bearer {self.token}"}
+        if run_id is not None:
+            try:
+                headers[MEMORY_RUN_HEADER] = encode_run_header(run_id)
+            # 짝 없는 surrogate — 전송 전 거절, 값은 싣지 않고 체인을 끊는다
+            except UnicodeEncodeError:
+                raise_detached(
+                    AaestroError(
+                        category=ErrorCategory.VALIDATION,
+                        code=ErrorCode.VAL_002,
+                        message="run header is not encodable",
+                        agent=self.agent,
+                        retryable=False,
+                        details={"kind": "not_encodable", "field": MEMORY_RUN_HEADER},
+                    )
+                )
         try:
             response = await http.request(
                 method,
                 f"{self.base_url.rstrip('/')}{path}",
                 json=payload,
-                headers={
-                    "authorization": f"Bearer {self.token}",
-                    **(
-                        {MEMORY_RUN_HEADER: encode_run_header(run_id)} if run_id is not None else {}
-                    ),
-                },
+                headers=headers,
             )
         except httpx.HTTPError as err:
             raise AaestroError(

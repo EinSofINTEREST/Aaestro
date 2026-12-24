@@ -429,8 +429,13 @@ async def test_a_non_ascii_run_id_round_trips_through_search_recall_and_append(s
     planner = stack.agent(PLANNER, run_id=run)
 
     stored = await planner.append("scratch", **fact())
-    await planner.search("관찰", spaces=["scratch"])
-    await planner.access.recall_for_task("관찰", policy=RecallSpec(), run_id=run)
+    assert stack.memory.indexer.drain() > 0  # 색인은 비동기다 — 큐를 비워 검색되게 한다
+    found = await planner.search("관찰", spaces=["scratch"])
+    recalled = await planner.access.recall_for_task(
+        "관찰", policy=RecallSpec(min_score=0.0), run_id=run
+    )
+    assert [hit.space for hit in found] == [f"run:{run}:scratch"]
+    assert "run 안의 관찰" in recalled
 
     assert stored.space == f"run:{run}:scratch"
     assert stored.source.run_id == run
