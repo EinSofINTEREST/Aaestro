@@ -101,7 +101,7 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 
 | 라우트 | 자격 | 답 |
 |---|---|---|
-| `GET /v1/login` | 없음 | `{"enabled": true, "signup": <bool>, "user": <이름 또는 null>, "role": "operator" \| "user" \| null}` — `signup` 은 `POST /v1/signup` 이 있는지, `user` · `role` 은 이 요청이 낸 쿠키의 것 |
+| `GET /v1/login` | 없음 | `{"enabled": true, "signup": <bool>, "user": <이름 또는 null>, "role": "operator" \| "user" \| null}` — `signup` 은 `POST /v1/signup` 이 있는지, `user` · `role` 은 이 요청이 낸 쿠키의 것. `unavailable: true` (아니면 키 없음) 는 `user` 세션의 계정 저장소를 읽지 못했다는 뜻이다 — 세션 없음이 아니다. `user` · `role` 은 `null`, 세션은 남고 보호 라우트는 그대로 `401` |
 | `POST /v1/login` | 없음 (헤더 `X-Aaestro-Request: 1`) | 본문 `{"username", "password"}`, `204` 와 `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
 | `POST /v1/logout` | 없음 (헤더 `X-Aaestro-Request: 1`) | `204` — 세션을 잊고 쿠키를 만료시킨다 |
 | `POST /v1/signup` | 없음 (헤더 `X-Aaestro-Request: 1`) | 가입을 켰을 때만 (아래). 본문 `{"code", "username", "password"}`, `204` 와 로그인과 같은 `Set-Cookie` — `user` 세션 |

@@ -428,6 +428,38 @@ async def test_session_of_store_failure_refuses_user_but_not_operator(users, acc
     assert await logins.session_of(user) == ("alice", Role.USER)
 
 
+async def test_login_status_tells_a_store_failure_from_no_session(logins, accounts, monkeypatch):
+    def broken(_name: str) -> int | None:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE,
+            code=ErrorCode.STOR_003,
+            message="account store read failed",
+        )
+
+    async with client(plain(logins)) as api:
+        session = await sign_up(api, "alice")
+        healthy = (await api.get("/v1/login", cookies={SESSION_COOKIE: session})).json()
+        anonymous = (await api.get("/v1/login")).json()
+        monkeypatch.setattr(accounts, "session_epoch", broken)
+        down = await api.get("/v1/login", cookies={SESSION_COOKIE: session})
+        protected = await api.get("/v1/runs", cookies={SESSION_COOKIE: session})
+        monkeypatch.undo()
+        back = (await api.get("/v1/login", cookies={SESSION_COOKIE: session})).json()
+
+    assert down.status_code == 200
+    assert down.json() == {
+        "enabled": True,
+        "signup": logins.signup_enabled,
+        "user": None,
+        "role": None,
+        "unavailable": True,
+    }
+    assert protected.status_code == 401  # 보호 라우트는 그대로 fail closed
+    assert "unavailable" not in healthy and "unavailable" not in anonymous
+    assert healthy["user"] == "alice" and anonymous["user"] is None
+    assert back["user"] == "alice"  # 세션은 남는다
+
+
 # --- 라우트 노출 -----------------------------------------------------------------------
 
 

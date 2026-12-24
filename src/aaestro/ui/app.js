@@ -111,8 +111,11 @@ let confirmingUserSession = false;
 async function confirmUserSessionEnd() {
   if (confirmingUserSession || sessionEnding) return;
   confirmingUserSession = true;
+  const client = api;
   try {
-    if (!(await api.loginStatus()).user) endSession("로그인 필요", true);
+    const login = await client.loginStatus();
+    // 기다리는 사이 클라이언트가 바뀌었으면 (토큰 연결 · 로그인) 옛 연결의 답이다. unavailable 은 저장소를 못 읽은 것 — 모름이다
+    if (client === api && !login.user && !login.unavailable) endSession("로그인 필요", true);
   } catch { /* 조회 실패는 세션이 끝났다는 증거가 아니다 */ } finally { confirmingUserSession = false; }
 }
 const hasSessionShown = () => Boolean($("#session-user").textContent);
@@ -190,6 +193,9 @@ $("#logout").addEventListener("click", async () => {
 });
 
 async function startSession() {
+  // 안내는 시작에서 꺼내 둔다 — connect 를 기다리는 사이 로그아웃이 남긴 새 안내를 옛 기동 흐름이 먹지 않게
+  const notice = sessionStorage.getItem(NOTICE_KEY);
+  sessionStorage.removeItem(NOTICE_KEY);
   try {
     const login = await api.loginStatus();
     loginEnabled = login.enabled === true;
@@ -201,8 +207,6 @@ async function startSession() {
   if (sessionRole === "user" && !apiUsesToken) await userSession();
   else await connect();
   // 다시 불러오기 전에 남긴 안내 — connect() 의 401 표시가 덮지 않게 마지막에 보인다
-  const notice = sessionStorage.getItem(NOTICE_KEY);
-  sessionStorage.removeItem(NOTICE_KEY);
   if (notice && !hasSessionShown()) {
     try {
       const { text, failed } = JSON.parse(notice);

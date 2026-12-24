@@ -112,7 +112,7 @@ routes below do not exist — they answer like any other unknown path — and no
 
 | Route | Credential | Answer |
 |---|---|---|
-| `GET /v1/login` | none | `{"enabled": true, "signup": <bool>, "user": <name or null>, "role": "operator" \| "user" \| null}` — `signup` says whether `POST /v1/signup` exists; `user` and `role` belong to the cookie this request carried |
+| `GET /v1/login` | none | `{"enabled": true, "signup": <bool>, "user": <name or null>, "role": "operator" \| "user" \| null}` — `signup` says whether `POST /v1/signup` exists; `user` and `role` belong to the cookie this request carried. `unavailable: true` (key absent otherwise) means the account store could not be read for a `user` session — not "no session"; `user` and `role` are `null`, the session stays, and protected routes still answer `401` |
 | `POST /v1/login` | none (header `X-Aaestro-Request: 1`) | body `{"username", "password"}`; `204` with `Set-Cookie: aaestro_session=…; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=<ttl>` |
 | `POST /v1/logout` | none (header `X-Aaestro-Request: 1`) | `204`; forgets the session and expires the cookie |
 | `POST /v1/signup` | none (header `X-Aaestro-Request: 1`) | only when signup is on (below); body `{"code", "username", "password"}`; `204` with the same `Set-Cookie` as login, for a `user` session |
