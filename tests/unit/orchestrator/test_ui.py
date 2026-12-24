@@ -126,7 +126,10 @@ def test_an_issued_invite_code_is_never_written_to_storage():
     source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
 
     assert "localStorage" not in source
-    assert re.findall(r"sessionStorage\.setItem\(([^,]*),", source) == ['"aaestro.token"']
+    assert re.findall(r"sessionStorage\.setItem\(([^,]*),", source) == [
+        '"aaestro.token"',
+        "NOTICE_KEY",  # 세션 종료 안내 (고정 문구) — 초대 코드가 아니다
+    ]
     assert re.findall(r".*invite\.code.*", source) == [
         '    $("#invite-code").textContent = invite.code;'
     ]

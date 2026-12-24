@@ -88,11 +88,24 @@ async function enterSession(fallbackUser, fallbackRole = null) {
 }
 // 보호 호출의 401 — 로그인이 켜져 있으면 세션이 끝난 것이다. client.js 의 onUnauthorized 하나로만 온다
 function sessionLost() {
-  if (!loginEnabled) return;
+  if (!loginEnabled || sessionEnding) return;
+  if (!$("#session").hidden) return endSession("로그인 필요", true);
   showSession(null);
   $("#health").textContent = "로그인 필요";
   $("#health").className = "status-failed";
 }
+// 세션이 끝나면 화면을 통째로 다시 불러온다 — 앞 계정의 화면 상태 (편집기 폼 · 불러온 선언 · 목록) 를
+// 요소마다 비우지 않는다. 이어 오는 401 · 주기 갱신은 sessionEnding 이 막는다
+let sessionEnding = false;
+const NOTICE_KEY = "aaestro.notice";
+function endSession(text, failed) {
+  if (sessionEnding) return;
+  sessionEnding = true;
+  sessionStorage.setItem(NOTICE_KEY, JSON.stringify({ text, failed }));
+  location.reload();
+}
+// 주기 갱신은 세션이 있을 때만 요청한다 — 로그인이 꺼졌거나 토큰 연결이면 늘 있고, 아니면 표시된 사용자가 있어야 한다
+const hasSession = () => !sessionEnding && (!loginEnabled || apiUsesToken || Boolean($("#session-user").textContent));
 const forgetToken = () => {
   sessionStorage.removeItem("aaestro.token");
   $("#token").value = "";
@@ -157,9 +170,7 @@ $("#logout").addEventListener("click", async () => {
   try { await api.logout(); } catch (err) { report(err); return; }
   // 토큰으로도 연결했다면 그 자격도 버린다 — 로그아웃 뒤에 권한이 남지 않게
   forgetToken();
-  showSession(null);
-  $("#health").textContent = "로그아웃됨";
-  $("#health").className = "muted";
+  endSession("로그아웃됨", false);
 });
 
 async function startSession() {
@@ -173,7 +184,16 @@ async function startSession() {
   $("#token-auth").open = !loginEnabled || Boolean($("#token").value);
   if (sessionRole === "user" && !apiUsesToken) await userSession();
   else await connect();
+  // 다시 불러오기 전에 남긴 안내 — connect() 의 401 표시가 덮지 않게 마지막에 보인다
+  const notice = sessionStorage.getItem(NOTICE_KEY);
+  sessionStorage.removeItem(NOTICE_KEY);
+  if (notice && !hasSessionShown()) {
+    const { text, failed } = JSON.parse(notice);
+    $("#health").textContent = text;
+    $("#health").className = failed ? "status-failed" : "muted";
+  }
 }
+const hasSessionShown = () => Boolean($("#session-user").textContent);
 
 async function connect() {
   // 기다리는 사이 클라이언트가 바뀌면 (토큰 교체 · 로그인) 이 연결의 결과는 새 연결의 표시를 덮지 않는다
@@ -892,6 +912,7 @@ $("#image-build").addEventListener("click", async () => {
     showImage(submitted);
     say(gen, `빌드 제출: ${name}`);
     const tick = async () => {
+      if (!hasSession()) return;
       const record = await refreshImage(name, gen); // 에이전트가 바뀌면 null — 폴링도 멈춘다
       if (record && record.status === "building") setTimeout(tick, 2000);
       else if (record) { say(gen, `${name} 빌드: ${record.status}`, record.status === "failed"); checkDeployable(); }
@@ -1113,7 +1134,7 @@ $("#run-form").addEventListener("submit", async (event) => {
 });
 function watch(runId, sequence = ++runViewSequence) {
   const tick = async () => {
-    if (sequence !== runViewSequence) return;
+    if (sequence !== runViewSequence || !hasSession()) return;
     try {
       const current = await api.run(runId);
       if (sequence !== runViewSequence) return;
@@ -1233,12 +1254,12 @@ async function pollSteers() {
 const runsVisible = () => !document.hidden && $("#tab-runs").classList.contains("active");
 // 태스크 표와 레코드 조회는 따로 돈다 — 느린 레코드 조회가 표 갱신을 멈추지 않게
 async function tickTasks() {
-  if (tasksBusy || !runsVisible()) return;
+  if (tasksBusy || !hasSession() || !runsVisible()) return;
   tasksBusy = true;
   try { await loadTasks(); } finally { tasksBusy = false; }
 }
 async function tickSteers() {
-  if (steersBusy || !runsVisible()) return;
+  if (steersBusy || !hasSession() || !runsVisible()) return;
   steersBusy = true;
   try { await pollSteers(); } finally { steersBusy = false; }
 }
@@ -1403,7 +1424,7 @@ async function loadPendingAsks(force = false) {
   pendingLoad = load;
   try { await load; } finally { if (pendingLoad === load) pendingLoad = null; }
 }
-function tickPendingAsks() { if (pendingVisible()) loadPendingAsks(); }
+function tickPendingAsks() { if (hasSession() && pendingVisible()) loadPendingAsks(); }
 setInterval(tickPendingAsks, 2000);
 document.querySelector("#tabs button[data-tab=access]").addEventListener("click", tickPendingAsks);
 

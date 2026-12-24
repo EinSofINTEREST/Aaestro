@@ -40,6 +40,9 @@ def item(pending_id: str, task_id: str | None) -> dict:
 class Fake:
     def __init__(self):
         self.pending = [item("one", "task-1"), item("two", None)]
+        self.user: str | None = (
+            "operator"  # 로그아웃하면 화면을 다시 불러오므로 서버가 세션을 잊어야 한다
+        )
         self.gets = 0
         self.decisions: list[dict] = []
         self.conflict = False
@@ -53,8 +56,11 @@ class Fake:
             route.fulfill(status=status, body=json.dumps(payload), content_type="application/json")
 
         if path == "/v1/login":
-            return answer({"enabled": True, "user": "operator", "role": "operator"})
+            return answer(
+                {"enabled": True, "user": self.user, "role": "operator" if self.user else None}
+            )
         if path == "/v1/logout":
+            self.user = None
             return answer({}, 200)
         if path == "/v1/health":
             return answer({"status": "ok"})
