@@ -115,6 +115,7 @@ allow = [
     "aaestro.access.baselines",
     "aaestro.access.client",
     "aaestro.access.model",
+    "aaestro.body_limit",
     "aaestro.catalog",
     "aaestro.config",
     "aaestro.core.agent",
