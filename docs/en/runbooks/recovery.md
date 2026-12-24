@@ -63,10 +63,14 @@ never merged.
    aaestro memory-reindex local:researcher:longterm
    ```
 
-   The service address is `--memory-url`, else `$AAESTRO_MEMORY_URL`, else `http://127.0.0.1:8090`.
+   The service address is `--memory-url`, else `$AAESTRO_MEMORY_URL`, else `http://127.0.0.1:8090`
+   (an explicitly empty `--memory-url` is refused, not replaced). Any space id works, including an
+   alias with `/` — the id goes in the request body.
    The output is `space`, `entries` (how many entries were actually indexed) and `status: reindexed`
-   (`--json` is supported). Without the credential the command does not call the service (`CFG_001`);
-   a service it cannot reach is `NET_001`; the service's typed errors are shown as they are
+   (`--json` is supported). Without the credential, with an address that is not a plain http(s) URL or
+   with a space id outside the identifier rule (empty, whitespace or control characters, over 512
+   characters) the command does not call the service (`CFG_001` / `CFG_001` / `VAL_002`); a service it
+   cannot reach is `NET_001`; a service that predates the route is `NF_001` with `kind: no_route`; the service's typed errors are shown as they are
    (`MEM_001` for a wrong credential, `VAL_002` for a malformed space id, `NF_001` for a space with no
    stored entry and no index, `MEM_003` when the build fails or indexing is off — the old index stays
    in place).

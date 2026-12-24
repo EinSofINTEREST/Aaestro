@@ -2472,17 +2472,22 @@ credential is checked before the body is read.
 
 #### Rebuilding a space's index
 
-`POST /v1/admin/spaces/{space}/reindex` (no body) takes the same operator credential
+`POST /v1/admin/reindex` with body `{"space": "<space id>"}` takes the same operator credential
 (`AAESTRO_MEMORY_ADMIN_TOKEN`, `Authorization: Bearer …`) and rebuilds one space's index from all its
 stored entries — deactivated ones included, since hiding is a search-time filter — with the service's
 current embedder, then swaps it in at once. Answer: `{"space": …, "entries": N}`, `N` being the entries
-actually indexed. CLI: `aaestro memory-reindex <space> [--memory-url URL]`, credential from
+actually indexed. The id travels in the body because an alias may hold `/` or `..`, which a path
+segment cannot carry. CLI: `aaestro memory-reindex <space> [--memory-url URL]`, credential from
 `$AAESTRO_MEMORY_ADMIN_TOKEN` only.
 
 - A missing, wrong or agent credential is `401` `MEM_001` (closed when the service has no operator
-  credential). A malformed space id is `400` `VAL_002` (the value is not echoed); a space with neither
+  credential), checked before the body is read. A malformed space id, an unknown body key or a field of
+the wrong type is `400` `VAL_002` and a missing `space` is `400` `VAL_001` (the value is not echoed); a space with neither
   stored entries nor an index is `404` `NF_001`; a failed build (e.g. an embedding error) or a service
-  with indexing off is `MEM_003`, and the old index stays in place.
+  with indexing off is `MEM_003`, and the old index stays in place. The CLI refuses a space id outside
+  the same rule before calling (`VAL_002`), a `--memory-url` (or `$AAESTRO_MEMORY_URL`) that is not a
+  plain http(s) URL with `CFG_001` (`field: memory_url`, the value is not echoed), and a service
+  without this route with `NF_001` `kind: no_route`.
 - The snapshot, build and swap are one job on the store worker: **search and append on that service
   wait until it finishes**, and a search sees the old index or the new one, never a half-replaced one.
   The same entries still waiting in the index queue are dropped from it after the swap.

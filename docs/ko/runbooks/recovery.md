@@ -61,9 +61,12 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
    aaestro memory-reindex local:researcher:longterm
    ```
 
-   서비스 주소는 `--memory-url`, 없으면 `$AAESTRO_MEMORY_URL`, 그것도 없으면 `http://127.0.0.1:8090` 이다.
-   출력은 `space`, `entries` (실제로 색인한 항목 수), `status: reindexed` 다 (`--json` 지원). 자격이 없으면
-   서비스를 부르지 않고 `CFG_001`, 서비스에 닿지 못하면 `NET_001` 이며, 서비스의 typed 에러는 그대로 보인다
+   서비스 주소는 `--memory-url`, 없으면 `$AAESTRO_MEMORY_URL`, 그것도 없으면 `http://127.0.0.1:8090` 이다
+   (명시한 빈 `--memory-url` 은 바꿔 쓰지 않고 거절한다). id 는 요청 본문으로 가므로 `/` 가 든 별칭의 space 도 된다.
+   출력은 `space`, `entries` (실제로 색인한 항목 수), `status: reindexed` 다 (`--json` 지원). 자격이 없거나,
+   주소가 평범한 http(s) URL 이 아니거나, space id 가 식별자 규칙 밖이면 (비었거나 · 공백 · 제어 문자 · 512자 초과)
+   서비스를 부르지 않고 각각 `CFG_001` · `CFG_001` · `VAL_002`, 서비스에 닿지 못하면 `NET_001`, 이 라우트가 없는
+   옛 서비스면 `NF_001` (`kind: no_route`) 이며, 서비스의 typed 에러는 그대로 보인다
    (자격이 틀리면 `MEM_001`, 형식이 틀린 space id 는 `VAL_002`, 저장된 항목도 인덱스도 없는 space 는
    `NF_001`, 빌드가 실패하거나 색인이 꺼져 있으면 `MEM_003` — 옛 인덱스는 그대로 남는다).
 3. 동작: 그 space 의 저장된 항목 **전부** (비활성화된 항목 포함 — 숨김은 검색 시점 필터다) 로 서비스의

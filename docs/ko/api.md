@@ -2224,15 +2224,20 @@ Memory Service 는 운영자 라우트 셋을 연다 (#1031). 자격은 에이�
 
 #### space 색인 재구축
 
-`POST /v1/admin/spaces/{space}/reindex` (본문 없음) 도 같은 운영자 자격 (`AAESTRO_MEMORY_ADMIN_TOKEN`,
+`POST /v1/admin/reindex` (본문 `{"space": "<space id>"}`) 도 같은 운영자 자격 (`AAESTRO_MEMORY_ADMIN_TOKEN`,
 `Authorization: Bearer …`) 을 받고, 그 space 의 저장된 항목 전부 (숨김은 검색 시점 필터라 비활성화된 항목도
 포함) 로 서비스의 현재 임베더를 써서 인덱스를 새로 만들어 한 번에 바꿔 끼운다. 응답은
-`{"space": …, "entries": N}` 이고 `N` 은 실제로 색인한 항목 수다. CLI 는
+`{"space": …, "entries": N}` 이고 `N` 은 실제로 색인한 항목 수다. 별칭이 `/` · `..` 를 받을 수 있어
+경로 조각으로는 닿지 않으므로 id 를 본문에 싣는다. CLI 는
 `aaestro memory-reindex <space> [--memory-url URL]` 이며 자격은 `$AAESTRO_MEMORY_ADMIN_TOKEN` 에서만 읽는다.
 
-- 자격이 없거나 틀리거나 에이전트 자격이면 `401` `MEM_001` (서비스에 운영자 자격이 없으면 닫혀 있다).
-  형식이 틀린 space id 는 `400` `VAL_002` (값은 싣지 않는다), 저장된 항목도 인덱스도 없는 space 는
+- 자격이 없거나 틀리거나 에이전트 자격이면 `401` `MEM_001` (서비스에 운영자 자격이 없으면 닫혀 있다) 이고
+  본문을 읽기 전에 본다. 형식이 틀린 space id · 모르는 본문 키 · 타입이 틀린 필드는 `400` `VAL_002`,
+  `space` 가 없으면 `400` `VAL_001` (값은 싣지 않는다), 저장된 항목도 인덱스도 없는 space 는
   `404` `NF_001`, 빌드 실패 (임베딩 오류 등) 나 색인을 끈 서비스는 `MEM_003` 이고 옛 인덱스는 그대로 남는다.
+  CLI 는 같은 규칙 밖의 space id 를 부르기 전에 `VAL_002` 로, 평범한 http(s) URL 이 아닌 `--memory-url`
+  (또는 `$AAESTRO_MEMORY_URL`) 을 `CFG_001` (`field: memory_url`, 값은 싣지 않는다) 로, 이 라우트가 없는
+  서비스를 `NF_001` `kind: no_route` 로 거절한다.
 - 스냅샷 · 빌드 · 교체가 저장소 worker 의 작업 하나라 **끝날 때까지 그 서비스의 검색 · append 가 기다리고**,
   검색은 옛 인덱스 또는 새 인덱스만 보며 반쯤 바뀐 것을 보지 않는다. 색인 큐에 남은 같은 항목은 교체 뒤
   큐에서 뺀다.
