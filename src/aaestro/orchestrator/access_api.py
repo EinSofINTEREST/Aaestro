@@ -643,7 +643,15 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
         return {
             "agent": name,
             "version": registry.version(),
-            "rules": [rule_view(rule) for rule in registry.rules(name)],
+            "rules": [
+                rule_view(rule)
+                | (
+                    {"approve_until": registry.approve_until(rule)}
+                    if rule.effect is Effect.PENDING
+                    else {}
+                )
+                for rule in registry.rules(name)
+            ],
             # 운영자 화면이 한 번에 보는 것 — 기본 권한, 확장 상한, 최근 거부 (#283)
             "declared": [
                 {"kind": kind.value, "target": target, "mode": mode.value if mode else None}

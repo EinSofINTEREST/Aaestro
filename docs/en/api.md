@@ -2243,7 +2243,8 @@ Everything the operator needs to narrow one agent's permissions, in one answer �
 
 - `rules` — every record, active, expired and lifted. Records are never deleted, so this is the
   history of who decided what and why. `requested_by` is empty for an operator's revocation; a grant
-  carries the agent that asked.
+  carries the agent that asked. A record with `effect: "pending"` also carries `approve_until` (epoch
+  seconds, the same value as in `GET /v1/access/pending-grants`); past it the grant is no longer approvable.
 - `declared` — what the declarations give the agent today, for each kind whose enforcement point is
   in place. It is built from the same declarations the decisions read, so what is listed is exactly
   what step 2 allows. For a user agent it leaves out `global:` memory spaces, which decisions always

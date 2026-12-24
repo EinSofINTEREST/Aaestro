@@ -661,3 +661,29 @@ def test_grant_commands_show_in_help(capsys):
         main(["--help"])
     out = capsys.readouterr().out
     assert all(name in out for name in ("grant-pending", "grant-approve", "grant-reject"))
+
+
+@pytest.mark.parametrize(
+    ("status", "code", "details"),
+    [
+        (409, "ACC_004", {}),
+        (404, "NF_001", {"missing": "agent", "agent": "worker"}),
+    ],
+)
+def test_grant_approve_failure_exits_failed_and_prints_the_server_reason(
+    monkeypatch, capsys, status, code, details
+):
+    def fake(method, target, **kwargs):
+        body = {
+            "error": {"code": code, "category": "forbidden", "message": "no", "details": details}
+        }
+        return httpx.Response(status, json=body, request=httpx.Request(method, target))
+
+    monkeypatch.setattr("aaestro.cli.control.httpx.request", fake)
+
+    exit_code = main(["--json", "grant-approve", "rule-1", "--control-url", "http://cp"])
+
+    printed = capsys.readouterr().out
+    assert exit_code == 1
+    assert f'"error_code": "{code}"' in printed
+    assert all(f'"{key}": "{value}"' in printed for key, value in details.items())

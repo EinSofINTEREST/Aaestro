@@ -1128,6 +1128,11 @@ class AccessRegistry:
     def rules(self, agent: str) -> list[Rule]:
         return list(self.store.rules(agent))
 
+    def approve_until(self, rule: Rule) -> float:
+        """The last moment a pending grant can be approved — one formula for every route (#1207)."""
+        deadline = rule.created_at + self.ask_timeout_s
+        return deadline if rule.expires_at is None else min(rule.expires_at, deadline)
+
     def pending_grants(self) -> list[tuple[Rule, float]]:
         """Live pending grants across agents, oldest first, each with its approve deadline (#1207).
 
@@ -1135,7 +1140,7 @@ class AccessRegistry:
         """
         now = self.clock()
         return [
-            (rule, min(rule.expires_at, rule.created_at + self.ask_timeout_s))
+            (rule, self.approve_until(rule))
             for rule in self.store.pending_rules()
             if rule.expires_at is not None and self._pending_alive(rule, now)
         ]

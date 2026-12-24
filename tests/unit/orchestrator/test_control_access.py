@@ -849,3 +849,16 @@ async def test_approving_a_grant_of_a_deleted_agent_says_the_agent_is_missing(
         "agent": WORKER,
     }
     assert unknown.json()["error"]["details"] == {"missing": "rule", "rule_id": "rule-nope"}
+
+
+async def test_agent_rules_carry_approve_until_on_pending_records_only(user_api, registry):
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    held = await user_api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
+    await user_api.post("/v1/access/revocations", json=REVOCATION, headers=bearer(CONTROL))
+
+    shown = await user_api.get(f"/v1/access/agents/{WORKER}", headers=bearer(CONTROL))
+
+    by_effect = {r["effect"]: r for r in shown.json()["rules"]}
+    rule = registry.store.rule(held.json()["rule_id"])
+    assert by_effect["pending"]["approve_until"] == registry.approve_until(rule)
+    assert "approve_until" not in by_effect["deny"]

@@ -522,3 +522,20 @@ def test_pending_grants_leave_out_expired_and_closed_records(registry, steward, 
 
     clock.now += registry.ask_timeout_s + 1
     assert registry.pending_grants() == []
+
+
+def test_sqlite_pending_rules_are_open_pending_ones_oldest_first(tmp_path):
+    store = SqliteAccessStore(tmp_path / "a.db")
+    later = _pending_rule().__class__(
+        **{**_pending_rule().__dict__, "rule_id": "rule-q", "created_at": 5.0}
+    )
+    for rule in (later, _pending_rule(), _allow_rule()):
+        store.put_rule(rule)
+    store.put_rule(
+        _pending_rule().__class__(
+            **{**_pending_rule().__dict__, "rule_id": "rule-z", "created_at": 3.0}
+        )
+    )
+    store.lift_rule("rule-z", 4.0)
+
+    assert [r.rule_id for r in store.pending_rules()] == ["rule-p", "rule-q"]
