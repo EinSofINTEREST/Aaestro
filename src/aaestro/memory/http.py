@@ -42,7 +42,6 @@ from aaestro.http_errors import (
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
-from aaestro.memory.index import index_error
 from aaestro.memory.service import OP_DELETE, OP_REINDEX
 from aaestro.memory.store import TombstoneOp
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
@@ -395,18 +394,20 @@ def create_app(
             service.refuse_operator(op=OP_REINDEX, error=refused)
             raise refused
 
+        if indexer is None:
+            # 색인을 끈 서비스 — space 가 있든 없든 다시 만들 임베더가 없다 (감사는 서비스가 남긴다)
+            return service.reindex(space, rebuild=None, indexed=False)
+        registry = indexer
+
         def rebuild(entries: list[MemoryEntry]) -> int:
-            if indexer is None:
-                raise index_error(
-                    ErrorCode.MEM_003, "memory indexing is disabled in this service", space=space
-                )
             # 서비스의 현재 임베더로 다시 만든다 — 모델 교체는 설정 변경 + 재시작의 warm-up 몫이다
-            rebuilt = indexer.reindex(space, entries, spec, embedder=indexer.embedder)
-            if recall.indexes is not indexer.indexes:
+            rebuilt = registry.reindex(space, entries, spec, embedder=registry.embedder)
+            if recall.indexes is not registry.indexes:
                 recall.indexes[space] = rebuilt
             return len(rebuilt.entry_ids)
 
-        return service.reindex(space, rebuild=rebuild, indexed=space in recall.indexes)
+        indexed = space in recall.indexes or space in registry.indexes
+        return service.reindex(space, rebuild=rebuild, indexed=indexed)
 
     @app.post("/v1/admin/spaces/{space}/reindex")
     async def reindex_space(space: str) -> dict[str, str | int]:

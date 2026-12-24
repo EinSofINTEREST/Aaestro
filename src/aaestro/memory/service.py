@@ -16,6 +16,7 @@ import structlog
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import MemoryMode
+from aaestro.memory.index import index_error
 from aaestro.memory.store import TombstoneOp
 from aaestro.memory.telemetry import UNDECLARED_SPACE_LABEL, space_label
 from aaestro.modules.memoryset import MemoryScope
@@ -579,7 +580,7 @@ class MemoryService:
         return space
 
     def reindex(
-        self, space: str, *, rebuild: Callable[[list[MemoryEntry]], int], indexed: bool
+        self, space: str, *, rebuild: Callable[[list[MemoryEntry]], int] | None, indexed: bool
     ) -> int:
         """Rebuild one space's index from every stored entry, on an operator's behalf.
 
@@ -588,7 +589,8 @@ class MemoryService:
 
         Args:
             space: The space id, already shape-checked by the caller.
-            rebuild: 항목 목록으로 인덱스를 만들어 교체하고 색인한 항목 수를 돌려준다.
+            rebuild: 항목 목록으로 인덱스를 만들어 교체하고 색인한 항목 수를 돌려준다. ``None`` 은
+                색인을 끈 서비스다 — space 판정 전에 ``MEM_003`` 이다.
             indexed: 그 space 의 인덱스가 이미 있는지 — 항목이 다 지워진 space 도 다시 만들 수 있다.
 
         Returns:
@@ -596,9 +598,14 @@ class MemoryService:
 
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if the space has neither entries nor an index,
-                MEMORY/``MEM_003`` if rebuilding fails, ``MEM_004`` on storage failure.
+                MEMORY/``MEM_003`` if indexing is off or rebuilding fails, ``MEM_004`` on storage
+                failure.
         """
         with self._operating(None, space, op=OP_REINDEX):
+            if rebuild is None:
+                raise index_error(
+                    ErrorCode.MEM_003, "memory indexing is disabled in this service", space=space
+                )
             entries = list(reversed(self.store.list_space(space, limit=None)))
             if not entries and not indexed:
                 raise AaestroError(

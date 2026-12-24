@@ -740,3 +740,130 @@ async def test_a_search_during_a_failing_reindex_waits_and_sees_the_old_index(st
     assert (response.status_code, response.json()["code"]) == (500, "MEM_003")
     assert indexer.indexes[SPACE] is before
     assert found == ids
+
+
+# --- 재인덱싱 피드백 회귀 (#1191 qa) ------------------------------------------------
+
+
+def _split_stack(*, indexer: IndexRegistry | None):
+    """recall 과 indexer 가 서로 다른 dict 를 쓰는 앱 — indexer 가 없으면 색인을 끈 서비스다."""
+    store = SqliteMemoryStore()
+    tokens = TokenRegistry()
+    secret = tokens.issue(
+        build_token(agent=RESEARCHER_KEY, group=None, local=[("longterm", RESEARCHER_KEY)])
+    )
+    recall_indexes: dict = {}
+    app = create_app(
+        MemoryService(store=store),
+        Recall(indexes=recall_indexes, store=store),
+        tokens,
+        indexer=indexer,
+        admin_token=ADMIN,
+    )
+    client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url=BASE_URL)
+    access = HttpMemoryAccess(base_url=BASE_URL, token=secret, client=client)
+    return access, store, recall_indexes
+
+
+@pytest.mark.parametrize("seeded", [False, True])
+async def test_reindex_without_an_indexer_is_mem_003_whether_or_not_the_space_exists(seeded):
+    access, store, _recall = _split_stack(indexer=None)
+    try:
+        if seeded:
+            await access.append("longterm", kind=MemoryKind.FACT, content="seeded")
+        with capture_logs() as logs:
+            response = await _reindex(access)
+
+        assert (response.status_code, response.json()["code"]) == (500, "MEM_003")
+        failed = [line for line in logs if line["event"] == "memory operator action failed"]
+        assert [(line["op"], line["error_code"]) for line in failed] == [("reindex", "MEM_003")]
+    finally:
+        store.close()
+
+
+async def test_reindex_swaps_the_recall_index_when_it_is_a_separate_dict():
+    indexer = IndexRegistry()
+    access, store, recall_indexes = _split_stack(indexer=indexer)
+    try:
+        entry = await access.append(
+            "longterm", kind=MemoryKind.FACT, content="the port is 9100 for the sidecar"
+        )
+        indexer.drain()
+        # 검색은 recall 쪽 dict 를 본다 — 아직 그 space 의 인덱스가 없다
+        assert _search_ids(await access.search("sidecar port", k=10)) == []
+
+        response = await _reindex(access)
+
+        assert response.status_code == 200, response.text
+        assert recall_indexes[SPACE] is indexer.indexes[SPACE]
+        assert _search_ids(await access.search("sidecar port", k=10)) == [entry.entry_id]
+    finally:
+        store.close()
+
+
+async def test_an_index_only_in_the_indexer_dict_counts_as_an_existing_space():
+    """인덱스가 indexer 쪽에만 있어도 NF_001 이 아니다 — 비워 다시 만든다."""
+    indexer = IndexRegistry()
+    access, store, recall_indexes = _split_stack(indexer=indexer)
+    try:
+        stale = indexer.index_for(SPACE)
+        stale.metadata["ghost"] = (MemoryKind.FACT, ())
+
+        response = await _reindex(access)
+
+        assert response.status_code == 200, response.text
+        assert response.json() == {"space": SPACE, "entries": 0}
+        assert indexer.indexes[SPACE] is not stale
+        assert recall_indexes[SPACE].entry_ids == frozenset()
+    finally:
+        store.close()
+
+
+async def test_two_concurrent_reindexes_both_succeed_and_leave_one_consistent_index(stack):
+    access, _store, indexer = stack
+    ids = {
+        (await _remember(access, indexer, f"the sidecar port is {port}")).entry_id
+        for port in (9100, 9200, 9300)
+    }
+
+    with capture_logs() as logs:
+        first, second = await asyncio.wait_for(
+            asyncio.gather(_reindex(access), _reindex(access)), timeout=5
+        )
+
+    assert [first.status_code, second.status_code] == [200, 200]
+    assert first.json() == second.json() == {"space": SPACE, "entries": 3}
+    index = indexer.indexes[SPACE]
+    assert index.entry_ids == ids
+    assert sorted(c.entry_id for c in index.chunks) == sorted(ids)
+    audited = [line for line in logs if line["event"] == "memory operator action"]
+    assert [(line["op"], line["status"]) for line in audited] == [("reindex", "ok")] * 2
+
+
+async def test_a_cancelled_reindex_request_still_finishes_on_the_worker(stack):
+    access, _store, indexer = stack
+    ids = {
+        (await _remember(access, indexer, f"the sidecar port is {port}")).entry_id
+        for port in (9100, 9200, 9300)
+    }
+    before = indexer.indexes[SPACE]
+    embedder = _PausedEmbedder()
+    indexer.embedder = embedder
+
+    with capture_logs() as logs:
+        request = asyncio.create_task(_reindex(access))
+        try:
+            assert await asyncio.to_thread(embedder.paused.wait, 5)
+            request.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await asyncio.wait_for(request, timeout=5)
+        finally:
+            embedder.release.set()
+        # 검색은 같은 worker 뒤에 줄을 선다 — 답이 오면 재인덱싱 작업이 끝난 것이다
+        found = await asyncio.wait_for(access.search("sidecar port", k=10), timeout=5)
+
+    assert indexer.indexes[SPACE] is not before
+    assert indexer.indexes[SPACE].entry_ids == ids
+    assert set(_search_ids(found)) == ids
+    audited = [line for line in logs if line["event"] == "memory operator action"]
+    assert [(line["op"], line["status"]) for line in audited] == [("reindex", "ok")]

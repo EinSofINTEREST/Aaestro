@@ -116,3 +116,41 @@ def test_memory_reindex_refuses_a_space_that_is_not_one_path_segment(capsys, mon
 
     assert code == 1
     assert output(capsys)["error_code"] == "VAL_002"
+
+
+def _replying(body: bytes, media_type: str = "application/json"):
+    """재인덱싱 라우트에 정해진 2xx 본문으로 답하는 대역 서비스."""
+    from fastapi import FastAPI, Response
+
+    app = FastAPI()
+
+    @app.post("/v1/admin/spaces/{space}/reindex")
+    async def reindex(space: str) -> Response:
+        return Response(content=body, media_type=media_type)
+
+    return app
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"space": "other-space", "entries": 1}',
+        b'{"space": "local:researcher:longterm", "entries": "not-a-number"}',
+        b'{"space": "local:researcher:longterm", "entries": -1}',
+        b'{"space": "local:researcher:longterm", "entries": true}',
+        b'{"space": "local:researcher:longterm"}',
+        b'["local:researcher:longterm", 1]',
+        b"not-json-at-all",
+    ],
+)
+def test_memory_reindex_refuses_a_success_body_it_cannot_read(capsys, monkeypatch, body):
+    monkeypatch.setenv("AAESTRO_MEMORY_ADMIN_TOKEN", ADMIN)
+
+    with serving(_replying(body)) as url:
+        code = main(["--json", "memory-reindex", SPACE, "--memory-url", url])
+
+    assert code == 1
+    printed = capsys.readouterr().out
+    assert json.loads(printed)["error_code"] == "MEM_004"
+    for marker in ("other-space", "not-a-number", "not-json-at-all"):
+        assert marker not in printed

@@ -466,7 +466,23 @@ def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
         ) from err
     if response.status_code >= 400:
         raise _service_error(response, agent=None)
-    result: dict[str, Any] = response.json()
+    result = _json(response)
+    entries = result.get("entries") if isinstance(result, dict) else None
+    # 성공 본문도 네트워크 너머의 것이다 — 모양이 틀리면 성공으로 내지 않는다, 받은 값은 싣지 않는다
+    if (
+        not isinstance(result, dict)
+        or result.get("space") != space
+        or not isinstance(entries, int)
+        or isinstance(entries, bool)
+        or entries < 0
+    ):
+        # payload 아닌 응답의 선례 (``_by_status``) 와 같은 MEM_004 — 다시 걸어도 같은 본문이다
+        raise AaestroError(
+            category=ErrorCategory.MEMORY,
+            code=ErrorCode.MEM_004,
+            message="memory service response is not readable",
+            details={"status": response.status_code},
+        )
     return result
 
 
