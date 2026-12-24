@@ -2236,8 +2236,10 @@ Memory Service 는 운영자 라우트 셋을 연다 (#1031). 자격은 에이�
   `space` 가 없으면 `400` `VAL_001` (값은 싣지 않는다), 저장된 항목도 인덱스도 없는 space 는
   `404` `NF_001`, 빌드 실패 (임베딩 오류 등) 나 색인을 끈 서비스는 `MEM_003` 이고 옛 인덱스는 그대로 남는다.
   CLI 는 같은 규칙 밖의 space id 를 부르기 전에 `VAL_002` 로, 평범한 http(s) URL 이 아닌 `--memory-url`
-  (또는 `$AAESTRO_MEMORY_URL`) 을 `CFG_001` (`field: memory_url`, 값은 싣지 않는다) 로, 이 라우트가 없는
-  서비스를 `NF_001` `kind: no_route` 로 거절한다.
+  (또는 `$AAESTRO_MEMORY_URL`) 을 `CFG_001` (`field: memory_url`, 값은 싣지 않는다 — 사용자 · 비밀번호 ·
+  query · fragment 가 든 주소도 거절하고, 경로 접두는 받는다) 로, 이 라우트가 없는 서비스를 `NF_001`
+  `kind: no_route` 로 거절한다. 빈 `$AAESTRO_MEMORY_URL` 은 미설정으로 보고 기본 주소로 가지만, 명시한 빈
+  `--memory-url` 은 `CFG_001` 로 거절한다.
 - 스냅샷 · 빌드 · 교체가 저장소 worker 의 작업 하나라 **끝날 때까지 그 서비스의 검색 · append 가 기다리고**,
   검색은 옛 인덱스 또는 새 인덱스만 보며 반쯤 바뀐 것을 보지 않는다. 색인 큐에 남은 같은 항목은 교체 뒤
   큐에서 뺀다.

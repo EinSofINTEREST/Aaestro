@@ -2486,8 +2486,10 @@ the wrong type is `400` `VAL_002` and a missing `space` is `400` `VAL_001` (the 
   stored entries nor an index is `404` `NF_001`; a failed build (e.g. an embedding error) or a service
   with indexing off is `MEM_003`, and the old index stays in place. The CLI refuses a space id outside
   the same rule before calling (`VAL_002`), a `--memory-url` (or `$AAESTRO_MEMORY_URL`) that is not a
-  plain http(s) URL with `CFG_001` (`field: memory_url`, the value is not echoed), and a service
-  without this route with `NF_001` `kind: no_route`.
+  plain http(s) URL with `CFG_001` (`field: memory_url`, the value is not echoed) — a user, password,
+  query or fragment in it is refused too; a path prefix is kept — and a service without this route with
+  `NF_001` `kind: no_route`. An empty `$AAESTRO_MEMORY_URL` counts as unset (the default address is
+  used), while an explicitly empty `--memory-url` is refused with `CFG_001`.
 - The snapshot, build and swap are one job on the store worker: **search and append on that service
   wait until it finishes**, and a search sees the old index or the new one, never a half-replaced one.
   The same entries still waiting in the index queue are dropped from it after the swap.

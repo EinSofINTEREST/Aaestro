@@ -64,7 +64,9 @@ never merged.
    ```
 
    The service address is `--memory-url`, else `$AAESTRO_MEMORY_URL`, else `http://127.0.0.1:8090`
-   (an explicitly empty `--memory-url` is refused, not replaced). Any space id works, including an
+   (an empty `$AAESTRO_MEMORY_URL` counts as unset and the default is used, but an explicitly empty
+   `--memory-url` is refused, not replaced; an address with a user, password, query or fragment is
+   refused too). Any space id works, including an
    alias with `/` — the id goes in the request body.
    The output is `space`, `entries` (how many entries were actually indexed) and `status: reindexed`
    (`--json` is supported). Without the credential, with an address that is not a plain http(s) URL or

@@ -62,7 +62,8 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
    ```
 
    서비스 주소는 `--memory-url`, 없으면 `$AAESTRO_MEMORY_URL`, 그것도 없으면 `http://127.0.0.1:8090` 이다
-   (명시한 빈 `--memory-url` 은 바꿔 쓰지 않고 거절한다). id 는 요청 본문으로 가므로 `/` 가 든 별칭의 space 도 된다.
+   (빈 `$AAESTRO_MEMORY_URL` 은 미설정으로 보고 기본 주소로 가지만, 명시한 빈 `--memory-url` 은 바꿔 쓰지 않고
+   거절한다. 사용자 · 비밀번호 · query · fragment 가 든 주소도 거절한다). id 는 요청 본문으로 가므로 `/` 가 든 별칭의 space 도 된다.
    출력은 `space`, `entries` (실제로 색인한 항목 수), `status: reindexed` 다 (`--json` 지원). 자격이 없거나,
    주소가 평범한 http(s) URL 이 아니거나, space id 가 식별자 규칙 밖이면 (비었거나 · 공백 · 제어 문자 · 512자 초과)
    서비스를 부르지 않고 각각 `CFG_001` · `CFG_001` · `VAL_002`, 서비스에 닿지 못하면 `NET_001`, 이 라우트가 없는
