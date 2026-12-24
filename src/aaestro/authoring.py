@@ -607,6 +607,9 @@ class Author:
                 graphs=list(graphs.values()), agents=list(agents.values()), replacing=list(targets)
             )
         )
+        self._refuse_if_hidden_graphs_break(
+            [m for m in targets.values() if isinstance(m, AgentManifest)]
+        )
 
         snapshots = {path: (path.read_bytes() if path.is_file() else None) for path in targets}
         written: list[Path] = []
@@ -678,47 +681,46 @@ class Author:
             self._require_bump("agent", name, existing.metadata.version, manifest.metadata.version)
         self._refuse_if_in_use("agent", name)
         self._require_ok(self.validate(agents=[manifest], replacing=self._agent_path(name)))
-        self._refuse_if_hidden_graphs_break(manifest)
+        self._refuse_if_hidden_graphs_break([manifest])
         _round_trips(manifest, AgentManifest)
         return self._write(self._agent_path(name), manifest)
 
-    def _refuse_if_hidden_graphs_break(self, manifest: AgentManifest) -> None:
-        """사용자에게 숨긴 그래프가 이 에이전트를 참조하면 운영자 시야로 다시 본다 (#1183).
+    def _refuse_if_hidden_graphs_break(self, manifests: list[AgentManifest]) -> None:
+        """사용자에게 숨긴 그래프가 바꾸는 에이전트를 참조하면 운영자 시야로 다시 본다 (#1183).
 
         사용자 검증은 숨긴 그래프를 보지 않으므로 운영자 그래프가 깨져도 통과한다. 저장 전에
-        통과하던 숨긴 그래프가 저장 뒤 실패할 때만 거절한다 — 이미 깨져 있던 그래프는 사용자가
-        고칠 수 없다. 거절에는 그래프 이름 · 개수 · 상세를 싣지 않는다.
+        통과하던 숨긴 그래프가 저장 뒤 (묶음 전체를 반영한 상태) 실패할 때만 거절한다 — 이미
+        깨져 있던 그래프는 사용자가 고칠 수 없다. 거절에는 그래프 이름 · 개수 · 상세를 싣지
+        않는다. 단건 · 일괄 저장이 함께 쓴다.
         """
-        if self.visible is None:
+        if self.visible is None or not manifests:
             return
+        names = {m.name for m in manifests}
         hidden = [
             graph
             for key, graph in self.catalog.graphs().items.items()
             if not self.visible("graph", key)
-            and any(
-                n.agent is not None and agent_name(n.agent) == manifest.name
-                for n in graph.spec.nodes
-            )
+            and any(n.agent is not None and agent_name(n.agent) in names for n in graph.spec.nodes)
         ]
         if not hidden:
             return
         operator = dataclasses.replace(self, visible=None)
-        path = self._agent_path(manifest.name)
+        paths = [self._agent_path(name) for name in names]
 
         def failing(agents: list[AgentManifest]) -> set[str]:
             # 운영자 검증은 저장소 전체의 결함도 싣는다 — 그래프 없이 돌린 같은 상태의 결과를
             # 빼서 그 그래프 탓인 finding 만 센다 (같은 상태끼리라 버전이 든 문구도 같다)
             def run(graphs: list[GraphTopology]) -> list[Finding]:
                 report = operator.validate(
-                    graphs=graphs, agents=agents, replacing=path, with_saved_graphs=False
+                    graphs=graphs, agents=agents, replacing=paths, with_saved_graphs=False
                 )
                 return list(report.findings)
 
             baseline = run([])
             return {g.metadata.name for g in hidden if any(f not in baseline for f in run([g]))}
 
-        if failing([manifest]) - failing([]):
-            raise _rejected("agent change would break graphs that use it", agent=manifest.name)
+        if failing(manifests) - failing([]):
+            raise _rejected("agent change would break graphs that use it", agents=sorted(names))
 
     @_serialized
     def delete_agent(self, name: str) -> list[str]:

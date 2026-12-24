@@ -255,9 +255,10 @@ routes (`GET /v1/agents`, `/v1/graphs`, `/v1/groups`, `/v1/modules/…` and thei
 - **Edit.** `PUT` · `DELETE` · the batch `PUT /v1/declarations` need the key's owner (a user's own key; else `NF_001`).
   A graph a user saves may point only at the user's own agents and graphs — node `agent`, subgraph `graph` and the
   `state.compaction` `compactor` — an operator's key is `NF_001` too. Keys in the same draft or batch count as the user's own.
-  Saving an agent also checks the graphs that reference it but that the user cannot see (operator graphs): if the change
-  would newly break one, the save is refused with the fixed message "agent change would break graphs that use it"
-  (`VAL_002`, no graph name; #1183).
+  Saving agents — one by one (`PUT /v1/agents/{name}`) or in the batch `PUT /v1/declarations`, judged with every agent of
+  the batch applied — also checks the graphs that reference them but that the user cannot see (operator graphs): if the
+  change would newly break one, the save is refused with the fixed message "agent change would break graphs that use it"
+  (`VAL_002`; `details` carry only the user's changed agent keys as `agents`, no graph name or count; #1183).
 - **Agent fields.** `metadata.group` must be a group the user is a member of (`NF_001`). `spec.runtime.image` must be unset,
   the agent base image or this agent's own build tag (`aaestro/agent-<name>:<version>`), else `VAL_002`
   (`details.field: runtime.image`, `reason: not_allowed`; the value is not echoed).

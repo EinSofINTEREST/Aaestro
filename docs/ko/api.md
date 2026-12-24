@@ -220,8 +220,10 @@ authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 �
 - **수정.** `PUT` · `DELETE` · 일괄 `PUT /v1/declarations` 는 그 키의 소유자만 (아니면 `NF_001`). 사용자가 저장하는
   그래프는 자기 에이전트 · 그래프만 가리킬 수 있다 — 노드 `agent` · 서브그래프 `graph` · `state.compaction` 의
   `compactor`. 운영자의 키도 `NF_001` 이다. 같은 초안 · 일괄에 든 키는 자기 것으로 센다.
-  에이전트 저장은 그 에이전트를 참조하지만 사용자에게 보이지 않는 (운영자) 그래프도 검사한다 — 그 그래프를 새로
-  깨뜨리면 그래프 이름 없이 고정 문구 "agent change would break graphs that use it" (`VAL_002`) 로 거절한다 (#1183).
+  에이전트 저장 — 단건 (`PUT /v1/agents/{name}`) 이든 일괄 `PUT /v1/declarations` (묶음의 에이전트를 모두 반영한 상태로
+  판정) 든 — 은 그 에이전트를 참조하지만 사용자에게 보이지 않는 (운영자) 그래프도 검사한다 — 그 그래프를 새로
+  깨뜨리면 고정 문구 "agent change would break graphs that use it" (`VAL_002`) 로 거절한다. `details` 에는 바꾼 자기
+  에이전트 키 (`agents`) 만 싣고 그래프 이름 · 개수는 싣지 않는다 (#1183).
 - **에이전트 필드.** `metadata.group` 은 멤버인 그룹이어야 한다 (`NF_001`). `spec.runtime.image` 는 미선언 ·
   agent base 이미지 · 이 에이전트의 빌드 태그 (`aaestro/agent-<name>:<version>`) 만 받고 아니면 `VAL_002`
   (`details.field: runtime.image`, `reason: not_allowed`, 받은 값은 싣지 않는다).

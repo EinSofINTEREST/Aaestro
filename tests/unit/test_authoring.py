@@ -1535,7 +1535,7 @@ def test_a_user_agent_save_that_breaks_a_hidden_graph_is_refused_without_naming_
 
     assert excinfo.value.code == ErrorCode.VAL_002
     assert excinfo.value.message == "agent change would break graphs that use it"
-    assert excinfo.value.details == {"agent": ALPHA}
+    assert excinfo.value.details == {"agents": [ALPHA]}
     assert PIPELINE not in str(excinfo.value) + repr(excinfo.value.details)
     assert Catalog.under(workspace).agent(ALPHA).metadata.version == "0.1.0"
 
@@ -1656,3 +1656,52 @@ def test_unrelated_hidden_breakage_does_not_hide_a_graph_the_save_breaks(workspa
         user.save_agent(ALPHA, agent(ALPHA, "0.2.0"))
 
     assert excinfo.value.message == "agent change would break graphs that use it"
+
+
+def _two_agent_graph(name: str, version: str = "0.1.0") -> dict:
+    document = graph(name).model_dump(mode="json", by_alias=True)
+    document["spec"]["nodes"] = [
+        {"id": "step", "agent": f"agents/{ALPHA}@{version}"},
+        # 노드 id 는 promptset 템플릿 이름이어야 한다 — solo 에는 step · default 가 있다
+        {"id": "default", "agent": f"agents/{BETA}@{version}"},
+    ]
+    document["spec"]["edges"] = [
+        {"from": "START", "to": "step"},
+        {"from": "step", "to": "default"},
+        {"from": "default", "to": "END"},
+    ]
+    return document
+
+
+def test_a_user_bulk_save_that_breaks_a_hidden_graph_is_refused_without_naming_it(workspace):
+    """일괄 저장도 단건과 같은 검사를 지난다 (#1183) — 숨긴 그래프를 깨는 묶음은 쓰지 않는다."""
+    Author(catalog=Catalog.under(workspace)).create_graph(graph(PIPELINE))
+    user = _user_author(workspace, hidden={PIPELINE})
+
+    with pytest.raises(AaestroError) as excinfo:
+        user.save_all(graphs={}, agents={ALPHA: agent(ALPHA, "0.2.0")})
+
+    assert excinfo.value.code == ErrorCode.VAL_002
+    assert excinfo.value.message == "agent change would break graphs that use it"
+    assert excinfo.value.details == {"agents": [ALPHA]}
+    assert Catalog.under(workspace).agent(ALPHA).metadata.version == "0.1.0"
+
+
+def test_a_user_bulk_save_of_two_agents_is_judged_as_one_bundle(workspace):
+    """묶음의 에이전트 둘이 함께 숨긴 그래프를 깨면 거절, 함께 고치면 저장한다."""
+    write(
+        workspace / "agents" / BETA / "manifest.yaml",
+        agent(BETA).model_dump(mode="json", by_alias=True, exclude_none=True),
+    )
+    write(workspace / "graphs" / f"{PIPELINE}.yaml", _two_agent_graph(PIPELINE))
+    user = _user_author(workspace, hidden={PIPELINE})
+    bundle = {ALPHA: agent(ALPHA, "0.2.0"), BETA: agent(BETA, "0.2.0")}
+
+    with pytest.raises(AaestroError) as excinfo:
+        user.save_all(graphs={}, agents=bundle)
+    assert excinfo.value.details == {"agents": sorted([ALPHA, BETA])}
+
+    # 숨긴 그래프가 두 에이전트의 다음 버전을 가리키면 묶음이 그것을 고친다 — 막지 않는다
+    write(workspace / "graphs" / f"{PIPELINE}.yaml", _two_agent_graph(PIPELINE, "0.2.0"))
+    user.save_all(graphs={}, agents=bundle)
+    assert Catalog.under(workspace).agent(BETA).metadata.version == "0.2.0"
