@@ -399,3 +399,27 @@ async def test_poll_runs_known_gate_id_with_a_changed_pending_signature_is_not_r
     await gateway(adapter, store, control, metrics).poll_runs()
 
     assert len(adapter.sent) == 1
+
+
+async def test_poll_runs_backed_off_run_notifies_a_gate_that_opens_late(
+    store, plane, control, metrics
+):
+    from tests.unit.channels.test_delivery import Ticks, tick
+
+    plane.run = {"status": "running"}
+    await submitted(store, plane, control, metrics, manifest(approvers=["u1"]))
+    ticks = Ticks()
+    adapter = FakeAdapter()
+    gw = Gateway(
+        manifest(approvers=["u1"]), adapter, store, control, metrics,
+        sleep=no_sleep, poll_sleep=next_poll, clock=ticks,
+    )  # fmt: skip
+    await tick(gw, ticks, 250)
+    plane.wait_on(GATE)
+
+    await tick(gw, ticks, 310)
+
+    (sent,) = adapter.sent
+    assert sent.buttons[0].value == f"approve:{GATE}"
+    await tick(gw, ticks, 400)
+    assert len(adapter.sent) == 1

@@ -9,10 +9,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
+import json
 import sqlite3
 import threading
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
@@ -38,6 +40,18 @@ CLOSED = "closed"
 쓰고, 재시작이 그 상태를 다시 보내지 않는다 (받았을 수 있다 — at-most-once)."""
 DEFAULT_BUSY_TIMEOUT_S = 5.0
 """sqlite3 의 기본 잠금 대기와 같다 — 다른 저장소와 같은 값."""
+
+RUN_ID_PREFIX = "ch-"
+
+
+def channel_run_id(channel: str, delivery_key: str) -> str:
+    """The run id of a message — deterministic, so a replayed submit hits ``GRAPH_006``.
+
+    재시작 뒤 같은 메시지를 다시 제출해도 같은 run id 라 control plane 이 이중 run 을 막는다.
+    """
+    digest = hashlib.sha256(f"{channel}\0{delivery_key}".encode()).hexdigest()
+    return RUN_ID_PREFIX + digest[:32]
+
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS inbox (
@@ -87,8 +101,8 @@ CREATE TABLE IF NOT EXISTS gate_notices (
 );
 CREATE INDEX IF NOT EXISTS gate_notices_by_run ON gate_notices (channel, run_id, signature);
 """
-# shortcut: done 행 · 끝난 run_deliveries 행을 지우지 않는다 — 메시지 수만큼 자란다,
-# 보존 정책이 필요해지면 prune 추가
+# 정리 규칙 (prune): done inbox · 끝난 (sent · failed · closed) run_deliveries · 끝난 gate_notices
+# 만 보존 기간 뒤 지운다. pending · invoking · watching · retry · sending 은 재시작이 이어받는다.
 
 
 def _add_missing_button_column(conn: sqlite3.Connection) -> None:
@@ -487,6 +501,52 @@ class ChannelStore:
                 (state, self.clock().isoformat(), channel, run_id),
             ),
         )
+
+    async def prune(self, channel: str, retention: timedelta) -> tuple[int, int, int]:
+        """Delete finished rows older than ``retention``; returns (inbox, deliveries, notices).
+
+        끝난 행만 지운다 — 처리 중 · 재시도 · ``sending`` (재시작이 다시 보내지 않게 하는 표식) 은
+        남긴다. 세 표는 한 트랜잭션이다. conversations 는 지우지 않는다.
+        """
+        # 시각은 모두 같은 UTC isoformat 문자열이라 문자열 비교가 시간순과 같다
+        cutoff = (self.clock() - retention).isoformat()
+
+        def work(conn: sqlite3.Connection) -> tuple[int, int, int]:
+            conn.execute("BEGIN")
+            try:
+                inbox = conn.execute(
+                    "DELETE FROM inbox WHERE channel = ? AND status = ? AND received_at < ?",
+                    (channel, DONE, cutoff),
+                ).rowcount
+                # 남은 pending 메시지는 재시작 복구가 같은 run id 로 다시 제출해 감시 행을
+                # 되살리므로 그 run 의 전달 기록은 메시지가 닫힐 때까지 남긴다
+                open_runs = [
+                    channel_run_id(channel, row["delivery_key"])
+                    for row in conn.execute(
+                        "SELECT delivery_key FROM inbox WHERE channel = ? AND status IN (?, ?)",
+                        (channel, PENDING, INVOKING),
+                    )
+                ]
+                deliveries = conn.execute(
+                    "DELETE FROM run_deliveries WHERE channel = ? AND state IN (?, ?, ?) "
+                    "AND updated_at < ? AND run_id NOT IN (SELECT value FROM json_each(?))",
+                    (channel, SENT, SEND_FAILED, CLOSED, cutoff, json.dumps(open_runs)),
+                ).rowcount
+                # 아직 감시 중인 run 의 알림을 지우면 다음 poll 이 같은 게이트를 다시 알린다
+                notices = conn.execute(
+                    "DELETE FROM gate_notices WHERE channel = ? AND state IN (?, ?) "
+                    "AND updated_at < ? AND NOT EXISTS ("
+                    "SELECT 1 FROM run_deliveries d WHERE d.channel = gate_notices.channel "
+                    "AND d.run_id = gate_notices.run_id AND d.state IN (?, ?, ?))",
+                    (channel, SENT, SEND_FAILED, cutoff, WATCHING, RETRY, SENDING),
+                ).rowcount
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            return inbox, deliveries, notices
+
+        return await self._run("channel store could not be pruned", channel, work)
 
     async def close(self) -> None:
         """Close the connection; the next call reopens it. 연결을 닫는다 — 다음 호출이 다시 연다.

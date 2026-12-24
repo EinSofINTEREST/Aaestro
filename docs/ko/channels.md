@@ -157,8 +157,9 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    details · 본문 — 은 보내지 않는다. 그 밖의 그래프 실패는 안내를 보내지 않는다.
 8. 결과와 무관하게 메시지는 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
 9. **run 결과** (#1081). 바인딩이 `deliver` 를 선언하면 제출한 run (control plane 에 이미 있던 run,
-   `GRAPH_006` 도) 을 지켜볼 목록에 기록한다. 별도 태스크가 지켜보는 run 마다 5초 주기로 control plane 에
-   `GET /v1/runs/{run_id}` 를 묻는다. 수신 · 기록 · 제출은 이 태스크와 따로 돌고, 조회 실패는 로그
+   `GRAPH_006` 도) 을 지켜볼 목록에 기록한다. 별도 태스크가 지켜보는 run 마다 control plane 에
+   `GET /v1/runs/{run_id}` 를 묻는다 — 감시를 시작하고 첫 1분은 5초 주기, 그 뒤는 간격을 두 배씩 (10 · 20 · 40초,
+   최대 60초) 늘려 끝나지 않는 run (service run · 긴 승인 대기) 을 매 주기 묻지 않는다. 수신 · 기록 · 제출은 이 태스크와 따로 돌고, 조회 실패는 로그
    (WARN `channel run delivery check failed`, `error_code`) 를 남기고 다음 주기에 다시 묻는다. control
    plane 은 게이트웨이를 부르지 않는다 — 게이트웨이가 죽어 있어도 run 은 끝난다. run 이 끝났으면 그 대화에
    대한 **현재** 선언의 바인딩이 정한다:
@@ -213,7 +214,7 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 - **run 결과는 at-most-once 다.** 게이트웨이는 보내기 **전에** 그 run 을 저장소에 `sending` 으로 쓴다.
   쓰지 못하면 보내지 않고, 재시작은 `sending` 으로 남은 run 을 다시 보내지 않는다. 플랫폼이 받지 않은 것이
   확실한 실패 — `CHAN_002` (HTTP 429) 또는 연결 전 실패 (`details.cause` 가 `ConnectError` / `ConnectTimeout`)
-  — 만 다음 조회 주기에 다시 보낸다. 그 밖의 실패 (timeout, 요청이 나간 뒤의 오류) 는 로그 (WARN
+  — 만 다음 조회 주기에 다시 보낸다 (1분 넘게 지켜본 run 은 최대 60초 늦을 수 있다). 그 밖의 실패 (timeout, 요청이 나간 뒤의 오류) 는 로그 (WARN
   `channel run delivery failed`, `kind` · `error_code` · `cause` · `retried`) 와 지표 (`outbound`/`failed`)
   로만 남고 다시 보내지 않는다.
 - 제출이 접수된 run 의 기록 (대화 → run 매핑이나 감시) 이 실패하면 메시지를 done 으로 닫지 않고 `pending`
@@ -384,8 +385,15 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 ## 9. 알려진 한계와 후속
 
 - 스레드 후속 메시지는 진행 중 run 을 steer 하지 않는다 (#367).
-- 지켜보는 service run 은 끝나지 않으므로 계속 지켜본다. run 전달 행은 지우지 않는다.
+- 지켜보는 service run 은 끝나지 않으므로 60초 간격으로 계속 지켜본다. 간격은 메모리에만 있어 게이트웨이를 재시작하면
+  모든 run 을 다시 1분 동안 5초 주기로 묻는다. 그만큼 오래 지켜본 run 의 승인 알림 · 종료 전달 · 재전송은 최대 60초
+  늦을 수 있다.
 - 승인 버튼은 승인 · 반려만 한다. 대화에서 state 를 고치는 `edit` 는 제공하지 않는다.
-- 저장소는 끝난 inbox 행을 지우지 않는다 (본문 없는 작은 행이 메시지당 하나).
+- 끝난 행은 정리한다: 시작 직후와 이후 한 시간마다 7일이 지난 행을 지운다 — `done` inbox 행, `sent` / `failed` /
+  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다). 아직 처리되지 않은 (`pending` · `invoking`) 메시지의 run 전달 행은
+  그 메시지가 닫힐 때까지 남긴다 — 재시작이 같은 run id 로 다시 제출하기 때문이다. `pending` ·
+  `invoking` · `watching` · `retry` · `sending` 행과 `conversations` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
+  (Slack 봉투 재시도는 몇 분, Telegram 은 확인한 update 를 다시 주지 않고 확인 안 된 것도 최대 24시간만 둔다) 보다
+  길어 지운 키의 메시지는 다시 오지 않는다. 그 창을 넘는 재전달은 새 메시지로 처리된다 (보장 밖).
 - `aaestro validate` 는 아직 채널 선언을 검사하지 않는다. 잘못된 선언은 게이트웨이가 기동 때 읽고
   거절한다.

@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import httpx
@@ -15,6 +16,8 @@ from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import (
     FAILURE_NOTICE,
     RESULT_MISSING_NOTICE,
+    STORE_PRUNE_INTERVAL_S,
+    STORE_RETENTION,
     TRUNCATED_MARK,
     Gateway,
     channel_run_id,
@@ -32,6 +35,7 @@ from tests.fixtures.waiting import until
 from tests.unit.channels.test_gateway import (
     TOKEN,
     ControlPlane,
+    FailingStore,
     count,
     message,
     no_sleep,
@@ -579,3 +583,196 @@ def test_fixed_notices_fit_every_platform():
     longest = max(RESULT_MISSING_NOTICE, FAILURE_NOTICE.format(code=" (INTERNAL_001)"), key=len)
     for adapter in (telegram_adapter(Recording()), slack_adapter(Recording())):
         assert adapter.fits(longest)
+
+
+class Ticks:
+    """손으로 움직이는 monotonic 시계."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def ticking_gateway(adapter, store, control, metrics, ticks: Ticks) -> Gateway:
+    return Gateway(
+        manifest(), adapter, store, control, metrics,
+        sleep=no_sleep, poll_sleep=next_poll, clock=ticks,
+    )  # fmt: skip
+
+
+async def tick(gateway: Gateway, ticks: Ticks, until_s: float) -> None:
+    """5초 주기로 ``until_s`` 까지 (포함) poll 한다."""
+    while ticks.now <= until_s:
+        await gateway.poll_runs()
+        ticks.now += 5.0
+
+
+async def test_poll_runs_long_lived_run_backs_off_to_a_minute_and_new_run_does_not(
+    store, plane, control, metrics
+):
+    await submitted(store, plane, control, metrics)
+    ticks = Ticks()
+    gw = ticking_gateway(FakeAdapter(), store, control, metrics, ticks)
+    other = "ch-other"
+    per_tick: dict[str, dict[float, int]] = {RUN: {}, other: {}}
+
+    async def step() -> None:
+        before = {r: len(plane.paths("GET", f"/v1/runs/{r}")) for r in per_tick}
+        await gw.poll_runs()
+        for r in per_tick:
+            per_tick[r][ticks.now] = len(plane.paths("GET", f"/v1/runs/{r}")) - before[r]
+        ticks.now += 5.0
+
+    while ticks.now <= 250:
+        if ticks.now == 100:
+            await store.watch("ops", other, "c1", False, "9")
+        await step()
+
+    polled = [t for t, n in per_tick[RUN].items() if n]
+    assert polled == [*(float(t) for t in range(0, 60, 5)), 60.0, 70.0, 90.0, 130.0, 190.0, 250.0]
+    # 새로 감시를 시작한 run 은 자기 감시 시작부터 센다 — 100 초에 시작해 60 초 동안 매 주기
+    fresh = [t for t, n in per_tick[other].items() if n]
+    assert fresh[:12] == [float(t) for t in range(100, 160, 5)]
+    assert fresh[12:15] == [160.0, 170.0, 190.0]
+
+
+async def test_poll_runs_backed_off_run_still_delivers_its_result_within_a_minute(
+    store, plane, control, metrics
+):
+    await submitted(store, plane, control, metrics)
+    ticks = Ticks()
+    adapter = FakeAdapter()
+    gw = ticking_gateway(adapter, store, control, metrics, ticks)
+    await tick(gw, ticks, 250)  # 마지막 조회는 250 초, 다음은 310 초
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+
+    await tick(gw, ticks, 305)
+    assert adapter.sent == []
+    await tick(gw, ticks, 310)
+
+    assert [m.text for m in adapter.sent] == ["all good"]
+
+
+async def test_poll_runs_failing_poll_still_advances_the_interval(store, plane, control, metrics):
+    await submitted(store, plane, control, metrics)
+    plane.run_answer = httpx.Response(503, text="bad gateway")
+    ticks = Ticks()
+    gw = ticking_gateway(FakeAdapter(), store, control, metrics, ticks)
+
+    with capture_logs() as logs:
+        await tick(gw, ticks, 95)
+
+    failures = [e for e in logs if e["event"] == "channel run delivery check failed"]
+    assert len(failures) == 12 + 3  # 0..55 매 주기, 그 뒤 60 · 70 · 90 — 실패해도 간격은 늘어난다
+
+
+class StopWatchError(Exception):
+    """감시 루프를 정해진 시각에 멈추는 신호."""
+
+
+async def watch_until(gw: Gateway, ticks: Ticks, limit: float) -> None:
+    async def sleep(seconds: float) -> None:
+        ticks.now += seconds
+        if ticks.now >= limit:
+            raise StopWatchError
+        await asyncio.sleep(0)
+
+    gw._poll_sleep = sleep
+    with pytest.raises(StopWatchError):
+        await gw._watch_runs()
+
+
+def spy_prune(store: ChannelStore, calls: list[tuple[str, object]], failure=None) -> None:
+    real = store.prune
+
+    async def prune(channel, retention):
+        calls.append((channel, retention))
+        if failure is not None:
+            raise failure
+        return await real(channel, retention)
+
+    store.prune = prune  # type: ignore[method-assign]
+
+
+async def test_watch_runs_prunes_right_after_start_then_once_per_interval(
+    store, plane, control, metrics
+):
+    ticks = Ticks()
+    calls: list[tuple[str, object]] = []
+    spy_prune(store, calls)
+    gw = ticking_gateway(FakeAdapter(), store, control, metrics, ticks)
+
+    await watch_until(gw, ticks, 5.0)
+    assert calls == [("ops", STORE_RETENTION)]
+    await watch_until(gw, ticks, STORE_PRUNE_INTERVAL_S - 5.0)
+    assert len(calls) == 1
+    await watch_until(gw, ticks, STORE_PRUNE_INTERVAL_S + 10.0)
+    assert len(calls) == 2
+
+
+async def test_watch_runs_prune_failure_is_logged_and_watching_goes_on(
+    store, plane, control, metrics
+):
+    await submitted(store, plane, control, metrics)
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    failure = AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x")
+    spy_prune(store, [], failure)
+    adapter = FakeAdapter()
+    ticks = Ticks()
+
+    with capture_logs() as logs:
+        await watch_until(ticking_gateway(adapter, store, control, metrics, ticks), ticks, 5.0)
+
+    (warning,) = [e for e in logs if e["event"] == "channel store prune failed"]
+    assert warning["log_level"] == "warning" and warning["error_code"] == ErrorCode.STOR_003
+    assert [m.text for m in adapter.sent] == ["all good"]
+
+
+async def test_prune_store_logs_counts_only_when_something_was_deleted(
+    store, plane, control, metrics
+):
+    gw = ticking_gateway(FakeAdapter(), store, control, metrics, Ticks())
+
+    with capture_logs() as logs:
+        await gw.prune_store()
+    assert [e for e in logs if e["event"] == "channel store pruned"] == []
+
+    async def deleted(channel, retention):
+        return 2, 3, 4
+
+    store.prune = deleted  # type: ignore[method-assign]
+    with capture_logs() as logs:
+        await gw.prune_store()
+    (info,) = [e for e in logs if e["event"] == "channel store pruned"]
+    assert (info["inbox"], info["run_deliveries"], info["gate_notices"]) == (2, 3, 4)
+
+
+async def test_prune_keeps_the_delivery_of_a_still_pending_message_so_restart_does_not_resend(
+    tmp_path, plane, control, metrics
+):
+    now = [datetime(2026, 12, 9, tzinfo=UTC)]
+    broken = FailingStore(tmp_path / "c.db", "mark_done")
+    broken.clock = lambda: now[0]
+    adapter = FakeAdapter()
+    await broken.record("ops", message())
+    # 제출은 되고 watch 도 기록되지만 mark_done 이 실패해 inbox 가 pending 으로 남는다
+    await gateway(adapter, broken, control, metrics).handle(message())
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    await gateway(adapter, broken, control, metrics).poll_runs()
+    assert [m.text for m in adapter.sent] == ["all good"]
+    now[0] += STORE_RETENTION + timedelta(seconds=1)
+
+    await broken.prune("ops", STORE_RETENTION)
+
+    # 재시작 — pending 복구가 같은 run id 로 다시 제출한다 (GRAPH_006)
+    plane.submits.append(problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH))
+    restarted = ChannelStore(broken.path)
+    gw = gateway(adapter, restarted, control, metrics)
+    for pending in await restarted.pending("ops"):
+        await gw.handle(pending)
+    await gw.poll_runs()
+    assert [m.text for m in adapter.sent] == ["all good"]
+    await restarted.close()
+    await broken.close()
