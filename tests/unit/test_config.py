@@ -365,6 +365,23 @@ def test_the_access_store_must_be_a_file(target):
         OrchestratorConfig(access_store=target)
 
 
+@pytest.mark.parametrize(
+    "target", [":memory:", "file::memory:?cache=shared", "file:memdb1?mode=memory&cache=shared"]
+)
+def test_session_store_in_memory_target_is_rejected(target):
+    from aaestro.config import OrchestratorConfig
+
+    with pytest.raises(ValueError, match="session_store must be a file path"):
+        OrchestratorConfig(session_store=target)
+
+
+def test_session_store_file_path_is_accepted_and_defaults_to_off():
+    from aaestro.config import OrchestratorConfig
+
+    assert OrchestratorConfig().session_store is None
+    assert OrchestratorConfig(session_store="var/sessions.db").session_store == "var/sessions.db"
+
+
 def test_the_enforcer_token_must_differ_from_the_control_token():
     """같으면 강제 지점이 운영자 권한을 덤으로 갖는다."""
     from aaestro.config import OrchestratorConfig

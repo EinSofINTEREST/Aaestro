@@ -46,6 +46,7 @@ from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.inuse import any_of, run_backed
 from aaestro.orchestrator.login import Logins, load_users
 from aaestro.orchestrator.runstore import SqliteRunStore
+from aaestro.orchestrator.sessions import SqliteSessionStore
 from aaestro.protocols.a2a.allowlist import token_mode_allowed
 from aaestro.runtime.direct import DirectDispatcher
 from aaestro.runtime.secret_source import open_secret_source
@@ -136,6 +137,8 @@ def _start(metrics: Metrics) -> None:
     allow_token_mode = token_mode_allowed(os.environ)
 
     store = SqliteRunStore(path=orchestrator.run_store)
+    # 기동 때 열어 파일 · 스키마 문제를 여기서 드러낸다 — 라우트에 넘기는 것은 #1164
+    sessions = _session_store(orchestrator)  # noqa: F841
     # 설정의 registry.roots 는 상대 경로다 — 작업 디렉토리가 아니라 레포 루트 기준
     root = Path(os.environ.get(REPO_ROOT_ENV, ".")).resolve()
     catalog = Catalog.from_config(config.registry.roots, base=root)
@@ -442,6 +445,14 @@ def _material_store(orchestrator: Any) -> MaterialStore | None:
     from aaestro.materials import SqliteMaterialStore
 
     return SqliteMaterialStore(path=orchestrator.material_store)
+
+
+def _session_store(orchestrator: Any) -> SqliteSessionStore | None:
+    """대화 세션 저장소 — 설정이 없으면 세션을 열지 않는다 (#1163)."""
+    if orchestrator.session_store is None:
+        log.warning("conversation sessions disabled — orchestrator.session_store is not set")
+        return None
+    return SqliteSessionStore(path=orchestrator.session_store)
 
 
 def _access_registry(
