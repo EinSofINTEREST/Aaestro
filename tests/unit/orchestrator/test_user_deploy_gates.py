@@ -322,3 +322,121 @@ async def test_an_idle_user_agent_does_not_block_an_unrelated_deploy(
         response = await deploy(ops, OPS_GRAPH)
         assert response.status_code == 201, response.text
     await manager.launcher.stop_all()
+
+
+# --- F. 합계 검사는 숨긴 에이전트까지 센다 (#1108) -------------------------------------
+
+BOB_KEY = "01mahqgmny40rm2zqbx8zn68en"
+NOBODY_KEY = "01mahqgmny40rm2zqbx8zn68em"
+HIDDEN_GROUP = "hiddengroup"
+OWN_GROUP = "research"
+
+
+def exposed(document: dict[str, Any], group: str | None = None) -> dict[str, Any]:
+    """a2a 를 켠 (선택적으로 그룹에 속한) 에이전트 선언."""
+    spec = {**document["spec"], "a2a": {"enabled": True}}
+    metadata = {**document["metadata"], **({"group": group} if group else {})}
+    return {**document, "metadata": metadata, "spec": spec}
+
+
+def group_doc(name: str, **quotas: Any) -> dict[str, Any]:
+    return {
+        "apiVersion": "aaestro/v1",
+        "kind": "Group",
+        "metadata": {"name": name, "version": "0.1.0"},
+        "spec": {"quotas": quotas},
+    }
+
+
+@pytest.fixture
+async def tight(workspace: Path, accounts: SqliteAccountStore, healthy: None):  # noqa: F811
+    """합계 한도가 빠듯한 앱을 만든다 — 운영자 ALPHA · bob 의 에이전트가 이미 자리를 쥔다."""
+    managers: list[DeploymentManager] = []
+
+    def build(*, alpha_group: str | None = None, **limits: Any) -> FastAPI:
+        write(workspace / "groups" / f"{HIDDEN_GROUP}.yaml", group_doc(HIDDEN_GROUP, max_agents=9))
+        write(
+            workspace / "agents" / ALPHA / "manifest.yaml", exposed(agent_doc(ALPHA), alpha_group)
+        )
+        write(workspace / "agents" / BOB_KEY / "manifest.yaml", exposed(agent_doc(BOB_KEY)))
+        accounts.record_owner("agent", BOB_KEY, "bob")
+        write(workspace / "graphs" / f"{OPS_GRAPH}.yaml", graph_doc(OPS_GRAPH))
+        catalog = Catalog.under(workspace)
+        manager = DeploymentManager(
+            catalog=catalog,
+            author=wired_author(catalog, accounts, **limits),
+            launcher=AgentLauncher(
+                engine=DockerEngine(client=TrackingDocker()),
+                health_interval_s=10.0,
+                health_sleep=Tick(),
+            ),
+            store=InMemoryDeploymentStore(),
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
+            user_owned=lambda agent: accounts.owner("agent", agent) != OPERATOR_PRINCIPAL,
+            ready_timeout_s=5.0,
+            ready_poll_s=0.0,
+            sleep=NoSleep(),
+        )
+        managers.append(manager)
+        logins = Logins(
+            {"operator": hash_password("fake-operator-pass")},
+            ttl_s=600,
+            accounts=accounts,
+            signup_max_accounts=10,
+        )
+        return create_app(
+            InMemoryRunStore(),
+            token=TOKEN,
+            catalog=catalog,
+            author=manager.author,
+            deployments=manager,
+            logins=logins,
+        )
+
+    yield build
+    for manager in managers:
+        await manager.launcher.stop_all()
+
+
+async def refused_then_operator_deploys(app: FastAPI, accounts: SqliteAccountStore, draft: dict):
+    """alice 의 저장은 거절되고 (본문을 돌려준다), 운영자 배포는 그대로 201 이다."""
+    async with session(app, accounts, "alice") as alice:
+        accounts.add_group_member(OWN_GROUP, "alice")
+        refused = await alice.post("/v1/agents", json=unnamed(draft))
+    async with session(app, accounts, None) as ops:
+        deployed = await deploy(ops, OPS_GRAPH)
+    assert refused.status_code == 400, refused.text
+    assert deployed.status_code == 201, deployed.text
+    for hidden in (ALPHA, BOB_KEY, HIDDEN_GROUP):
+        assert hidden not in refused.text
+    return refused
+
+
+async def test_a_user_save_counts_hidden_agents_against_the_a2a_port_range(
+    tight, accounts, workspace
+):
+    app = tight(a2a_port_range=(9100, 9101))  # ALPHA + bob 이 두 자리를 쥔다
+    refused = await refused_then_operator_deploys(app, accounts, exposed(agent_doc(NOBODY_KEY)))
+
+    assert "a2a_ports" in refused.text
+    assert '"required":3' in refused.text.replace(" ", "")
+
+
+async def test_a_user_save_counts_hidden_agents_against_a_group_quota(tight, accounts, workspace):
+    write(workspace / "groups" / f"{OWN_GROUP}.yaml", group_doc(OWN_GROUP, max_agents=1))
+    app = tight(alpha_group=OWN_GROUP)  # 운영자의 ALPHA 가 그룹의 한 자리를 쥔다
+    refused = await refused_then_operator_deploys(
+        app,
+        accounts,
+        agent_doc(NOBODY_KEY)
+        | {"metadata": {**agent_doc(NOBODY_KEY)["metadata"], "group": OWN_GROUP}},
+    )
+
+    assert "quotas" in refused.text
+
+
+async def test_a_user_save_counts_hidden_agents_against_the_host_limit(tight, accounts):
+    app = tight(host_cpu_cores=2.0)  # ALPHA + bob 이 두 코어를 다 쥔다
+    refused = await refused_then_operator_deploys(app, accounts, agent_doc(NOBODY_KEY))
+
+    assert "quotas" in refused.text

@@ -241,7 +241,10 @@ class Author:
         """
         saved_agents, saved_groups = self.catalog.agents(), self.catalog.groups()
         saved_graphs, saved_channels = self.catalog.graphs(), self.catalog.channels()
+        capacity = None
         if self.visible is not None:
+            # 합계 검사 (포트 · quota) 는 숨긴 에이전트까지 센다 — 운영자 배포가 같은 합계를 본다
+            capacity = {**saved_agents.items, **{m.name: m for m in agents}}
             saved_agents = saved_agents.only("agent", self.visible)
             saved_graphs = saved_graphs.only("graph", self.visible)
             # 그룹은 멤버 그룹만 — 비멤버 그룹의 선언 · 결함이 finding 으로 새지 않게. 예약 그룹
@@ -283,6 +286,7 @@ class Author:
                 *(Path(p.path).parent.name for p in saved_agents.problems),
             },
             manifests=manifests,
+            capacity_manifests=capacity,
             groups=saved_groups.items,
             resolvable_refs=published,
             promptsets=promptsets,

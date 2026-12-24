@@ -430,6 +430,7 @@ control plane 의 인증 경계 (라우팅 전 · 라우트 검사) 다 — 라�
 선언 (`writers`) · 부여와 무관하게 거부한다 (09 Access Enforcement). 외부 접속 (`runtime.egress` 호스트 · url 이 있는 외부 MCP · sidecar 이미지) 은
 운영자가 (에이전트, 대상 집합 지문) 으로 승인해야 배포된다 — 미승인 배포는 검증이 `ACC_001` (`kind: external_access_pending`) 로 거절하고, 저장 · 초안 검증은 막지 않는다.
 승인은 계정 저장소의 `external_approvals` 에 있고 운영자 소유 에이전트는 대상이 아니다.
+합계 검사 (A2A 포트 · 그룹 · 호스트 quota) 는 사용자 검증도 저장된 전체를 세고, finding 에는 숨긴 이름을 싣지 않는다.
 
 ### 판정 캐시와 장애 시 동작
 

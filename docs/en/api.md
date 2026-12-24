@@ -264,6 +264,7 @@ routes (`GET /v1/agents`, `/v1/graphs`, `/v1/groups`, `/v1/modules/…` and thei
   store (`orchestrator.account_store`) a token-mode Memory Service refuses to start (`CFG_001`) — an unsupported
   configuration.
 - **Operator keys.** A key with no owner row (everything from before the account store) is the operator's.
+- **Sums.** The sum checks (A2A ports, group and host quota) count every saved agent in a user's validation too, and a finding never names a hidden agent or group.
 
 **External access approval (#1108).** An agent a user owns that declares outside reach needs an operator's approval
 before it can be deployed. The targets are the `spec.runtime.egress` hosts, every MCP server with a `url`

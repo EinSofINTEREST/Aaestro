@@ -208,6 +208,7 @@ class DeployValidator:
     """
 
     manifests: Mapping[str, AgentManifest]
+    capacity_manifests: Mapping[str, AgentManifest] | None = None
     groups: Mapping[str, GroupManifest] = field(default_factory=dict)
     resolvable_refs: frozenset[str] = frozenset()
     promptsets: Mapping[str, PromptsetManifest] = field(default_factory=dict)
@@ -1460,6 +1461,10 @@ class DeployValidator:
             ]
         return []
 
+    def _counted(self) -> Mapping[str, AgentManifest]:
+        """합계 검사가 세는 에이전트 — 사용자 검증도 숨긴 에이전트를 포함한다 (#1108)."""
+        return self.manifests if self.capacity_manifests is None else self.capacity_manifests
+
     # --- 7. A2A 포트 수용량 --------------------------------------------
 
     def _check_a2a_ports(self, topologies: Sequence[GraphTopology]) -> list[Finding]:
@@ -1469,16 +1474,15 @@ class DeployValidator:
         (03 Rule 2), 검증할 것은 선언 충돌이 아니라 **수용량**이다 —
         범위가 모자라면 마지막 에이전트가 기동에 실패한다. 레플리카마다 하나씩 센다.
         """
-        exposed = sorted(
-            name for name, manifest in self.manifests.items() if manifest.spec.a2a.enabled
-        )
+        counted = self._counted()
+        exposed = sorted(name for name, manifest in counted.items() if manifest.spec.a2a.enabled)
         if not exposed or self.a2a_port_range is None:
             return []
 
         low, high = self.a2a_port_range
         available = high - low + 1
         # 레플리카마다 포트 하나 (#853)
-        required = sum(self.manifests[name].spec.runtime.replicas for name in exposed)
+        required = sum(counted[name].spec.runtime.replicas for name in exposed)
         if required <= available:
             return []
 
@@ -1491,7 +1495,8 @@ class DeployValidator:
                     "port_range": [low, high],
                     "available": available,
                     "required": required,
-                    "agents": exposed,
+                    # 숨긴 에이전트 이름은 싣지 않는다 (#1108) — 숫자는 전체 합계
+                    "agents": [n for n in exposed if n in self.manifests],
                 },
             )
         ]
@@ -1501,9 +1506,10 @@ class DeployValidator:
     def _check_quotas(self) -> list[Finding]:
         """그룹별 합계가 quota 이내인지, 전체가 호스트 한도 이내인지."""
         findings = []
+        counted = self._counted()
 
         for group_name, group in self.groups.items():
-            members = [m for m in self.manifests.values() if m.group == group_name]
+            members = [m for m in counted.values() if m.group == group_name]
             try:
                 check_group_quota(group, members)
             except AaestroError as err:
@@ -1518,7 +1524,7 @@ class DeployValidator:
 
         try:
             check_host_capacity(
-                self.manifests.values(),
+                counted.values(),
                 cpu_cores=self.host_cpu_cores,
                 memory_bytes=self.host_memory_bytes,
             )
@@ -1619,6 +1625,7 @@ def validate_deployment(
     *,
     manifests: Mapping[str, AgentManifest],
     groups: Mapping[str, GroupManifest] | None = None,
+    capacity_manifests: Mapping[str, AgentManifest] | None = None,
     resolvable_refs: Iterable[str] = (),
     promptsets: Mapping[str, PromptsetManifest] | None = None,
     memorysets: Mapping[str, LoadedMemoryset] | None = None,
@@ -1649,6 +1656,8 @@ def validate_deployment(
         topologies: Graphs about to be deployed.
         manifests: Agent name to manifest.
         groups: Group name to manifest.
+        capacity_manifests: Agents the A2A port and quota sums count — None counts ``manifests``.
+            사용자 검증은 숨긴 에이전트까지 센다 (#1108).
         resolvable_refs: Module refs the registry resolves.
         promptsets: Promptset ref to its declaration — 노드 id 템플릿 검사 입력.
         memorysets: Memoryset ref to its loaded policy — memory 부착 검사 입력.
@@ -1677,6 +1686,7 @@ def validate_deployment(
     """
     validator = DeployValidator(
         manifests=manifests,
+        capacity_manifests=capacity_manifests,
         groups=dict(groups or {}),
         resolvable_refs=frozenset(resolvable_refs),
         promptsets=dict(promptsets or {}),
