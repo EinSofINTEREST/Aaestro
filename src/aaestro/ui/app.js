@@ -24,8 +24,9 @@ let apiUsesToken = false;
 let sessionRole = null;
 const clientWith = (token) => {
   const client = createClient({ token: token || null, onUnauthorized: () => {
-    if (client !== api || token || sessionRole === "user") return;
-    sessionLost();
+    if (client !== api || token) return;
+    if (sessionRole === "user") confirmUserSessionEnd();
+    else sessionLost();
   } });
   apiUsesToken = Boolean(token);
   return client;
@@ -98,14 +99,25 @@ function sessionLost() {
 // 요소마다 비우지 않는다. 이어 오는 401 · 주기 갱신은 sessionEnding 이 막는다
 let sessionEnding = false;
 const NOTICE_KEY = "aaestro.notice";
+// text 가 없으면 안내 없이 다시 불러온다 (토큰 연결에서 계정으로 갈아탈 때)
 function endSession(text, failed) {
   if (sessionEnding) return;
   sessionEnding = true;
-  sessionStorage.setItem(NOTICE_KEY, JSON.stringify({ text, failed }));
-  location.reload();
+  try { if (text) sessionStorage.setItem(NOTICE_KEY, JSON.stringify({ text, failed })); }
+  finally { location.reload(); } // 안내를 못 남겨도 화면은 다시 불러온다
 }
+// 일반 사용자 (user) 의 401 은 운영자 라우트의 정상 거절과 같아 가를 수 없다 — 세션이 있는지 한 번 다시 묻는다
+let confirmingUserSession = false;
+async function confirmUserSessionEnd() {
+  if (confirmingUserSession || sessionEnding) return;
+  confirmingUserSession = true;
+  try {
+    if (!(await api.loginStatus()).user) endSession("로그인 필요", true);
+  } catch { /* 조회 실패는 세션이 끝났다는 증거가 아니다 */ } finally { confirmingUserSession = false; }
+}
+const hasSessionShown = () => Boolean($("#session-user").textContent);
 // 주기 갱신은 세션이 있을 때만 요청한다 — 로그인이 꺼졌거나 토큰 연결이면 늘 있고, 아니면 표시된 사용자가 있어야 한다
-const hasSession = () => !sessionEnding && (!loginEnabled || apiUsesToken || Boolean($("#session-user").textContent));
+const hasSession = () => !sessionEnding && (!loginEnabled || apiUsesToken || hasSessionShown());
 const forgetToken = () => {
   sessionStorage.removeItem("aaestro.token");
   $("#token").value = "";
@@ -134,7 +146,9 @@ $("#login").addEventListener("submit", async (event) => {
     $("#login-password").value = "";
   }
   // 계정 세션이 이긴다 — 남은 (틀렸거나 회전된) 토큰이 Authorization 으로 실리면 쿠키를 보지 않는다
+  const viaToken = apiUsesToken; // 토큰 운영자의 화면 상태가 새 계정에 남지 않게
   forgetToken();
+  if (viaToken) return endSession(null);
   await enterSession(username);
 });
 
@@ -162,7 +176,9 @@ $("#signup").addEventListener("submit", async (event) => {
     $("#signup-password").value = "";
   }
   $("#signup-code").value = "";
+  const viaToken = apiUsesToken;
   forgetToken();
+  if (viaToken) return endSession(null);
   await enterSession(username, "user");
 });
 
@@ -188,12 +204,13 @@ async function startSession() {
   const notice = sessionStorage.getItem(NOTICE_KEY);
   sessionStorage.removeItem(NOTICE_KEY);
   if (notice && !hasSessionShown()) {
-    const { text, failed } = JSON.parse(notice);
-    $("#health").textContent = text;
-    $("#health").className = failed ? "status-failed" : "muted";
+    try {
+      const { text, failed } = JSON.parse(notice);
+      $("#health").textContent = text;
+      $("#health").className = failed ? "status-failed" : "muted";
+    } catch { /* 깨진 안내는 건너뛴다 */ }
   }
 }
-const hasSessionShown = () => Boolean($("#session-user").textContent);
 
 async function connect() {
   // 기다리는 사이 클라이언트가 바뀌면 (토큰 교체 · 로그인) 이 연결의 결과는 새 연결의 표시를 덮지 않는다

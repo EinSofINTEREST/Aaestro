@@ -30,7 +30,7 @@ drops any token saved under **토큰으로 연결**, so a stale token cannot sha
 forgets a token entered under **토큰으로 연결**, so nothing stays signed in. When a
 session ends (logout or `401`) the page reloads itself, so nothing of the previous account's
 screen — editor forms, loaded declarations, lists — stays behind; the reason is shown in the
-indicator after the reload. While there is no session, the periodic refreshes send no requests. Five wrong attempts
+indicator after the reload. The same holds when a `user` session expires and when you log in or sign up while connected with a token. While there is no session, the periodic refreshes send no requests. Five wrong attempts
 for one name within 15 minutes lock that name until the 15 minutes are over. Accounts
 are made with `aaestro login-hash` (see the [site runbook](runbooks/site.md)).
 

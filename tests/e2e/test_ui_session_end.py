@@ -44,7 +44,7 @@ class Fake:
         if path == "/v1/health":
             return answer({"status": "ok"})
         self.hits.append(path)
-        if self.user is None:
+        if self.user is None and "authorization" not in req.headers:
             return answer({"detail": "login required"}, 401)
         if path == "/v1/runs":
             return answer(
@@ -185,3 +185,40 @@ def test_logging_in_again_resumes_run_polling(ui):
             return
         page.wait_for_timeout(50)
     raise AssertionError("다시 로그인한 뒤 주기 갱신이 요청하지 않는다")
+
+
+def test_user_session_expiry_reloads_once(ui):
+    page, fake, _, loads = ui
+    fake.user = "bob"
+    page.goto(f"{ORIGIN}/ui/")
+    page.wait_for_function("() => document.querySelector('#health').textContent.includes('일반')")
+    fake.user = None
+    before = loads["count"]
+    page.click("#tabs button[data-tab=graph]")
+    # 겹치는 401 이 확인 조회를 여러 번 띄우지 않는다
+    page.evaluate(
+        "() => { for (let i = 0; i < 3; i++) document.querySelector('#graph-validate').click(); }"
+    )
+    health(page, "로그인 필요")
+    page.wait_for_timeout(1500)
+    assert loads["count"] == before + 1
+    assert page.locator("#health").get_attribute("class") == "status-failed"
+
+
+def test_login_over_a_token_connection_reloads_without_leftovers(ui):
+    page, fake, _, _ = ui
+    # 옛 화면이 세션 삭제를 보고 스스로 다시 불러오며 이동과 겹치지 않게 먼저 비운다
+    page.evaluate("() => sessionStorage.setItem('aaestro.token', 't')")
+    page.goto("about:blank")
+    fake.user = None
+    page.goto(f"{ORIGIN}/ui/")
+    health(page, "연결됨")
+    page.click("#tabs button[data-tab=runs]")
+    page.wait_for_function("() => document.querySelector('#runs tbody tr')")
+    fill_editors(page)
+    log_in(page, "bob")
+    page.wait_for_function("() => document.querySelector('#health').textContent.includes('일반')")
+    for tab in ("agent", "graph"):
+        assert page.input_value(f"#{tab}-form input[name=display_name]") == ""
+    assert page.locator("#runs tbody tr").count() == 0
+    assert page.evaluate("() => sessionStorage.getItem('aaestro.token')") is None
