@@ -312,7 +312,14 @@ def _load_frontmatter(text: str) -> Any:
         node = loader.get_single_node()
         if node is None:
             return None
-        document = loader.construct_document(node)
+        try:
+            document = loader.construct_document(node)
+        except (yaml.YAMLError, RecursionError):
+            raise
+        except Exception:  # noqa: BLE001
+            # 생성자 예외는 닫힌 집합이 아니고 메시지가 값을 싣는다 —
+            # core/yamlio.py 와 같은 의도로 구성 단계만 받아 고정 사유로 바꾼다
+            raise_detached_violation(SKILL_FILE, "frontmatter value could not be constructed")
     finally:
         loader.dispose()
     if isinstance(document, dict) and isinstance(node, yaml.MappingNode):

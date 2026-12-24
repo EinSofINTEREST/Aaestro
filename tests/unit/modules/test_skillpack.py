@@ -1674,3 +1674,43 @@ def test_load_unique_file_name_is_absent_from_the_whole_exception_chain(tmp_path
         (root / "zzuniqdir" / name).write_text("x")
 
     rejected(tmp_path, "zzuniq")
+
+
+UNCONSTRUCTIBLE_SCALARS = [
+    "2026-13-45",
+    "2026-02-30 10:00:00",
+    "!!int x",
+    "!!float x",
+    "!!timestamp x",
+    "!!bool x",
+]
+
+
+@pytest.mark.parametrize("scalar", UNCONSTRUCTIBLE_SCALARS)
+def test_parse_skill_md_unconstructible_scalar_is_a_detached_violation(scalar):
+    with pytest.raises(SkillViolation) as exc_info:
+        parse_skill_md(skill_md(license=scalar))
+
+    violation = exc_info.value
+    assert violation.field == "SKILL.md"
+    text = f"{violation.problem} {violation}"
+    assert "2026" not in text and "!!" not in text and "10:00" not in text
+    assert violation.__cause__ is None
+    assert violation.__context__ is None
+
+
+def test_catalog_lists_a_pack_with_an_unconstructible_scalar_as_a_problem(tmp_path):
+    make_pack(tmp_path, {"demo": skill_md(license="2026-13-45")})
+    good = tmp_path / "modules" / "skillpacks" / "good" / "1.0.0"
+    (good / "skills" / "demo").mkdir(parents=True)
+    (good / "skills" / "demo" / "SKILL.md").write_text(skill_md(), encoding="utf-8")
+    (good / "skillpack.yaml").write_text(
+        "apiVersion: aaestro/v1\nkind: Skillpack\nmetadata:\n  name: good\n  version: 1.0.0\n",
+        encoding="utf-8",
+    )
+
+    listing = Catalog(ModuleRegistry.under(tmp_path).roots).modules("skillpacks")
+
+    assert listing.items == {"good": ("1.0.0",)}
+    assert [problem.code for problem in listing.problems] == ["MOD_003"]
+    assert "2026-13-45" not in listing.problems[0].message
