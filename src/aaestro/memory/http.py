@@ -42,7 +42,8 @@ from aaestro.http_errors import (
 from aaestro.memory.client import MEMORY_RUN_HEADER, MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.memory.entry import MemoryDraft, MemoryFilter
 from aaestro.memory.gate import Gate, TokenGate, unauthorized
-from aaestro.memory.service import OP_DELETE
+from aaestro.memory.index import index_error
+from aaestro.memory.service import OP_DELETE, OP_REINDEX
 from aaestro.memory.store import TombstoneOp
 from aaestro.modules.memoryset import MAX_SEARCH_K, ChunkSpec, MemoryKind
 
@@ -381,6 +382,37 @@ def create_app(
             pool, lambda: service.delete(operator_target(entry_id, op=OP_DELETE), forget=forget)
         )
         return {"entry_id": entry_id, "space": space, "state": "deleted"}
+
+    def reindex(space: str) -> int:
+        """space 하나를 저장된 항목 전부로 다시 색인한다 — 스냅샷 · 빌드 · 교체가 한 worker 작업."""
+        if not target_is_valid(space):
+            refused = AaestroError(
+                category=ErrorCategory.VALIDATION,
+                code=ErrorCode.VAL_002,
+                message="space id is not a valid identifier",
+                details={"field": "space"},
+            )
+            service.refuse_operator(op=OP_REINDEX, error=refused)
+            raise refused
+
+        def rebuild(entries: list[MemoryEntry]) -> int:
+            if indexer is None:
+                raise index_error(
+                    ErrorCode.MEM_003, "memory indexing is disabled in this service", space=space
+                )
+            # 서비스의 현재 임베더로 다시 만든다 — 모델 교체는 설정 변경 + 재시작의 warm-up 몫이다
+            rebuilt = indexer.reindex(space, entries, spec, embedder=indexer.embedder)
+            if recall.indexes is not indexer.indexes:
+                recall.indexes[space] = rebuilt
+            return len(rebuilt.entry_ids)
+
+        return service.reindex(space, rebuild=rebuild, indexed=space in recall.indexes)
+
+    @app.post("/v1/admin/spaces/{space}/reindex")
+    async def reindex_space(space: str) -> dict[str, str | int]:
+        """Rebuild one space's index from every stored entry with the current embedder."""
+        entries = await on_worker(pool, reindex, space)
+        return {"space": space, "entries": entries}
 
     class AdmitFirstRoute(APIRoute):
         """본문을 읽기 전에 신원부터 확인하는 라우트 (#450).

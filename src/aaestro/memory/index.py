@@ -468,14 +468,30 @@ class IndexRegistry:
 
         Returns:
             The newly built index, already swapped in.
+
+        Raises:
+            AaestroError: MEMORY/``MEM_003`` if building fails — 기존 인덱스는 그대로 남는다.
         """
         rebuilt = SpaceIndex(space=space, embedder=embedder)
-        for entry in entries:
-            rebuilt.add(entry, spec)
+        try:
+            for entry in entries:
+                rebuilt.add(entry, spec)
+        except Exception as err:
+            # 임베더는 AaestroError 가 아닌 예외도 낸다 — 무엇이든 옛 인덱스를 두고 MEM_003 으로
+            raise index_error(
+                ErrorCode.MEM_003, "memory space reindex failed", space=space
+            ) from err
 
         # 원자적 교체 — 이 대입 전까지 검색은 구 인덱스를 본다
         self.indexes[space] = rebuilt
         self.embedder = embedder
+        # 새 인덱스에 든 항목이 큐에 남으면 다음 drain 이 같은 항목을 두 번 색인한다
+        indexed = rebuilt.entry_ids
+        self.queue.pending = [
+            item for item in self.queue.pending if item[0].entry_id not in indexed
+        ]
+        for entry_id in indexed:
+            self.queue.failures.pop(entry_id, None)
         log.info(
             "memory space reindexed",
             memory_space=space,

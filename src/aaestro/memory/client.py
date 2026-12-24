@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
+from urllib.parse import quote
 
 import httpx
 from pydantic import ValidationError
@@ -39,6 +40,8 @@ if TYPE_CHECKING:
 MEMORY_TOKEN_ENV = "AAESTRO_MEMORY_TOKEN"  # noqa: S105 — env 키 이름이지 값이 아니다
 MEMORY_URL_ENV = "AAESTRO_MEMORY_URL"
 """agentd 가 서비스에 닿기 위해 받는 값 — secrets 와 같은 주입 경로다."""
+MEMORY_ADMIN_TOKEN_ENV = "AAESTRO_MEMORY_ADMIN_TOKEN"  # noqa: S105 — env 이름이지 값이 아니다
+"""운영자 관리 라우트의 자격 (#1031) — 비어 있거나 없으면 닫혀 있다. 운영자 CLI 도 읽는다."""
 MEMORY_RUN_HEADER = "X-Aaestro-Run"
 """요청이 속한 graph run — 비밀이 아니라 run space 를 고르는 선택자다 (#609).
 
@@ -426,11 +429,54 @@ class HttpMemoryAccess:
         return listed
 
 
+def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
+    """Ask the Memory Service to rebuild one space's index (operator route, #1191).
+
+    운영자 관리 라우트로 space 하나를 다시 색인한다 — 운영자 CLI 가 부른다. 색인은 서비스의 저장소
+    worker 위에서 끝까지 돌므로 응답 대기 상한을 두지 않는다 (끊어도 서비스 쪽 작업은 멈추지 않는다)
+    — 연결에만 상한이 있다.
+
+    Raises:
+        AaestroError: VALIDATION/``VAL_002`` for a space id that is not one path segment,
+            NETWORK/``NET_001`` if the service is unreachable, or the service's own error.
+    """
+    # `/` 는 인코딩해도 서버가 디코드해 다른 경로가 되고, `.` · `..` 는 httpx 가 접는다
+    if space in (".", "..") or "/" in space:
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message="space id is not a single path segment",
+            details={"field": "space"},
+        )
+    base = base_url.rstrip("/")
+    url = f"{base}/v1/admin/spaces/{quote(space, safe='')}/reindex"
+    try:
+        response = httpx.post(
+            url,
+            timeout=httpx.Timeout(None, connect=DEFAULT_TIMEOUT_S),
+            headers={"authorization": f"Bearer {token}"},
+        )
+    except httpx.HTTPError as err:
+        raise AaestroError(
+            category=ErrorCategory.NETWORK,
+            code=ErrorCode.NET_001,
+            message=f"memory service is unreachable at {base}",
+            retryable=True,
+            details={"url": base, "cause": type(err).__name__},
+        ) from err
+    if response.status_code >= 400:
+        raise _service_error(response, agent=None)
+    result: dict[str, Any] = response.json()
+    return result
+
+
 __all__ = [
     "DEFAULT_TIMEOUT_S",
+    "MEMORY_ADMIN_TOKEN_ENV",
     "MEMORY_RUN_HEADER",
     "MEMORY_TOKENS_PATH_ENV",
     "MEMORY_TOKEN_ENV",
     "MEMORY_URL_ENV",
     "HttpMemoryAccess",
+    "reindex_space",
 ]

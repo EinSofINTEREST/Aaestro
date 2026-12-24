@@ -518,3 +518,151 @@ async def test_delete_without_an_indexer_clears_the_recall_index():
         ]
     finally:
         store.close()
+
+
+# --- space 재인덱싱 (#1191) -----------------------------------------------------
+
+SPACE = f"local:{RESEARCHER_KEY}:longterm"
+
+
+async def _reindex(access, space: str = SPACE, **kwargs):
+    kwargs.setdefault("headers", OPERATOR)
+    return await access.client.post(f"/v1/admin/spaces/{space}/reindex", **kwargs)
+
+
+def _search_ids(found) -> list[str]:
+    return [scored.entry.entry_id for scored in found]
+
+
+async def test_reindex_rebuilds_the_space_and_search_still_answers(stack):
+    access, _store, indexer = stack
+    kept = await _remember(access, indexer, "the port is 9100 for the sidecar")
+    other = await _remember(access, indexer, "the sidecar image is pinned")
+    before = indexer.indexes[SPACE]
+
+    response = await _reindex(access)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"space": SPACE, "entries": 2}
+    assert indexer.indexes[SPACE] is not before
+    assert indexer.indexes[SPACE].entry_ids == {kept.entry_id, other.entry_id}
+    assert kept.entry_id in _search_ids(await access.search("sidecar port", k=10))
+
+
+async def test_reindex_keeps_deactivated_and_superseded_entries_out_of_search(stack):
+    access, _store, indexer = stack
+    old = await _remember(access, indexer, "the port is 9000 for the sidecar")
+    new = await _remember(
+        access, indexer, "the port is 9100 for the sidecar", supersedes=old.entry_id
+    )
+    hidden = await _remember(access, indexer, "the sidecar port moved again")
+    await _operate(access, "deactivate", hidden.entry_id, headers=OPERATOR)
+
+    response = await _reindex(access)
+
+    assert response.status_code == 200, response.text
+    # 색인은 저장소 전부를 담는다 — 숨김은 검색 시점 규칙이라 복원하면 다시 보인다
+    assert response.json()["entries"] == 3
+    ids = _search_ids(await access.search("sidecar port", k=10))
+    assert ids == [new.entry_id]
+    await _operate(access, "restore", hidden.entry_id, headers=OPERATOR)
+    assert hidden.entry_id in _search_ids(await access.search("sidecar port", k=10))
+
+
+async def test_a_failing_embedder_is_mem_003_and_keeps_the_old_index(stack):
+    access, _store, indexer = stack
+    entry = await _remember(access, indexer, "the port is 9100 for the sidecar")
+    before = indexer.indexes[SPACE]
+    working = indexer.embedder
+
+    class Broken:
+        dimensions = 64
+
+        def embed(self, texts):
+            raise RuntimeError("embedding provider down")
+
+    indexer.embedder = Broken()
+    response = await _reindex(access)
+    indexer.embedder = working
+
+    body = response.json()
+    assert (response.status_code, body["code"]) == (500, "MEM_003")
+    assert indexer.indexes[SPACE] is before
+    assert _search_ids(await access.search("sidecar port", k=10)) == [entry.entry_id]
+
+
+async def test_reindex_does_not_index_a_queued_entry_twice(stack):
+    access, _store, indexer = stack
+    queued = await access.append(
+        "longterm", kind=MemoryKind.FACT, content="the port is 9100 for the sidecar"
+    )
+    assert indexer.queue.lag == 1
+
+    response = await _reindex(access)
+    assert response.json()["entries"] == 1
+    indexer.drain()
+
+    chunks = [c for c in indexer.indexes[SPACE].chunks if c.entry_id == queued.entry_id]
+    assert len(chunks) == 1
+    assert _search_ids(await access.search("sidecar port", k=10)) == [queued.entry_id]
+
+    later = await _remember(access, indexer, "the sidecar also listens on 9200")
+    assert later.entry_id in _search_ids(await access.search("sidecar listens", k=10))
+
+
+async def test_reindex_refuses_without_the_operator_credential():
+    access, store, indexer = _stack(admin_token=None)
+    try:
+        await _remember(access, indexer, "the port is 9100 for the sidecar")
+        for headers in ({}, OPERATOR, {"authorization": f"Bearer {access.token}"}):
+            response = await _reindex(access, headers=headers)
+            assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+    finally:
+        store.close()
+
+
+async def test_reindex_refuses_an_agent_token_and_a_wrong_credential(stack):
+    access, _store, indexer = stack
+    await _remember(access, indexer, "the port is 9100 for the sidecar")
+    before = indexer.indexes[SPACE]
+
+    for headers in ({}, {"authorization": f"Bearer {access.token}"}, {"authorization": "Bearer x"}):
+        response = await _reindex(access, headers=headers)
+        assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+    assert indexer.indexes[SPACE] is before
+
+
+async def test_reindex_of_a_malformed_space_is_val_002_without_the_value(stack):
+    access, *_ = stack
+
+    with capture_logs() as logs:
+        response = await _reindex(access, "zz­marker")
+
+    body = response.json()
+    assert (response.status_code, body["code"]) == (400, "VAL_002")
+    assert body["details"] == {"field": "space"}
+    assert "marker" not in response.text
+    failed = [line for line in logs if line["event"] == "memory operator action failed"]
+    assert [(line["op"], line["memory_space"]) for line in failed] == [("reindex", "")]
+
+
+async def test_reindex_of_an_unknown_space_is_nf_001(stack):
+    access, *_ = stack
+
+    response = await _reindex(access, "local:nobody:nothing")
+
+    assert (response.status_code, response.json()["code"]) == (404, "NF_001")
+
+
+async def test_reindex_is_audited(stack):
+    access, _store, indexer = stack
+    await _remember(access, indexer, "the port is 9100 for the sidecar")
+
+    with capture_logs() as logs:
+        await _reindex(access)
+
+    audited = [line for line in logs if line["event"] == "memory operator action"]
+    assert [(line["op"], line["memory_space"], line["decided_by"]) for line in audited] == [
+        ("reindex", SPACE, "operator")
+    ]
+    assert ADMIN not in str(logs)
