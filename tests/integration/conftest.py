@@ -15,6 +15,8 @@ import pytest
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = REPO_ROOT / "deployments" / "docker"
 # 병렬 작업이 정지 중인 스택의 태그를 덮어쓰지 않게 태그를 바꿀 수 있다 — CI 는 기본값
+# 이 파일의 fixture 가 굽는 이미지에만 적용된다 — 태그를 직접 적는 테스트 (ImageBuilder 의 스켈레톤
+# base, 매니페스트의 runtime.image 리터럴) 는 따르지 않으므로 그 테스트들은 기본 태그로만 돈다
 IMAGE_TAG = os.environ.get("AAESTRO_TEST_IMAGE_TAG", "0.1.0")
 WHEELS_IMAGE = f"aaestro/runtime-wheels:{IMAGE_TAG}"
 COMMON_IMAGE = f"aaestro/runtime-common:{IMAGE_TAG}"
