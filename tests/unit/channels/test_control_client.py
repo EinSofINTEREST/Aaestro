@@ -133,3 +133,16 @@ async def test_get_run_reads_the_run_view_with_the_channel_token():
     assert request.url.raw_path == b"/v1/runs/ch-a%2Fb"
     assert request.headers["authorization"] == f"Bearer {TOKEN}"
     assert view == {"status": "completed", "state": {"r": 1}}
+
+
+async def test_not_driven_here_501_is_restored_as_graph_001_with_run_id():
+    from aaestro.orchestrator.control import not_driven_here
+
+    body = json.loads(not_driven_here("run-1", "nobody drives it").body)
+
+    err = await failure(lambda r: httpx.Response(501, json=body))
+
+    assert (err.category, err.code) == (ErrorCategory.GRAPH, ErrorCode.GRAPH_001)
+    assert err.message == "nobody drives it"
+    assert err.details["run_id"] == "run-1"
+    assert err.details["http_status"] == "501"

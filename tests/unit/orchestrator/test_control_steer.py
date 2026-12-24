@@ -160,7 +160,16 @@ async def test_a_control_plane_that_drives_no_runs_answers_501(store):
         response = await api.post("/v1/runs/run-1/steer", json={"text": "go"})
 
     assert response.status_code == 501
-    assert response.json()["error"]["run_id"] == "run-1"
+    error = response.json()["error"]
+    assert error == {
+        "category": "graph",
+        "code": "GRAPH_001",
+        "message": error["message"],
+        "agent": None,
+        "task_id": None,
+        "retryable": False,
+        "details": {"run_id": "run-1"},
+    }
 
 
 async def test_a_runtime_that_cannot_steer_answers_501(store):
