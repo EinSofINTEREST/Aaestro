@@ -523,6 +523,51 @@ def test_the_ask_timeout_setting_reaches_the_registry(tmp_path, monkeypatch):
     assert deployments.access.ask_timeout_s == 42.0
 
 
+def test_the_ask_remember_setting_reaches_the_registry(tmp_path, monkeypatch):
+    """설정만 있고 레지스트리에 닿지 않으면 승인 기억은 늘 기본값이다 (#1074)."""
+    monkeypatch.setenv("AAESTRO_ACCESS__ASK_REMEMBER_S", "77")
+
+    _, deployments, _ = _serve_with(
+        tmp_path,
+        monkeypatch,
+        {
+            "access_store": str(tmp_path / "access.db"),
+            "access_enforcer_token": "enforcer",
+            "access_agent_url": "http://control-plane:8700",
+        },
+    )
+
+    assert deployments.access.ask_remember_s == 77.0
+
+
+def test_the_ask_timeout_setting_reaches_the_egress_endpoints(tmp_path, monkeypatch):
+    """프록시 구성의 배포가 설정한 보류 마감을 받지 못하면 agentd 는 기본값으로 기다린다."""
+    monkeypatch.setenv("AAESTRO_ACCESS__ASK_TIMEOUT_S", "42")
+    (tmp_path / "local.yaml").write_text(
+        yaml.safe_dump(
+            {
+                "orchestrator": {
+                    "run_store": str(tmp_path / "runs.db"),
+                    "control_port": 18999,
+                    "access_store": str(tmp_path / "access.db"),
+                    "access_enforcer_token": "enforcer",
+                    "access_agent_url": "http://control-plane:8700",
+                },
+                "runtime": {"egress_proxy": EGRESS},
+            }
+        ),
+        encoding="utf-8",
+    )
+    original = write_config
+    monkeypatch.setitem(globals(), "write_config", lambda directory, values: None)
+    try:
+        _, deployments, _ = _serve_with(tmp_path, monkeypatch, {})
+    finally:
+        globals()["write_config"] = original
+
+    assert deployments.egress.ask_timeout_s == 42.0
+
+
 @pytest.mark.parametrize(("value", "allowed"), [(None, False), ("1", True), ("false", False)])
 def test_the_token_mode_opt_in_reaches_deployments(tmp_path, monkeypatch, value, allowed):
     """레지스트리 없는 A2A 는 env opt-in 이 배포까지 가야 허용된다 (#415)."""
