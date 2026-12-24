@@ -29,7 +29,7 @@ Aaestro 알림이 울렸을 때의 대응 절차. 규범 규칙:
 
 한 에이전트의 태스크 실패율이 10% 를 넘었다.
 
-1. `docker ps -a --filter label=aaestro.agent=<agent>` 로 컨테이너를 찾아 `docker logs <container>` 로 읽는다 — 지배적인 `error_code` 를 읽는다.
+1. `docker ps -a --filter label=aaestro.agent=<agent> --filter label=aaestro.replica` 로 컨테이너를 찾고 (`replica` 라벨은 에이전트 컨테이너에만 있어 `aaestro.role=mcp-sidecar` 인 MCP 사이드카는 빠진다. `--filter label=aaestro.deployment=<id>` 로 더 좁힌다), `docker logs <container>` 에서 지배적인 `error_code` 를 확인한다.
 2. `LLM_001` (rate limit) → [ModelRateLimited](#modelratelimited) 참조.
    `LLM_005` (max turns) → 프롬프트가 루프에 빠졌을 가능성이 높다, promptset 버전 확인.
    tool 실패는 여기에 잡히지 않는다: 실패는 오류 결과로 모델에 돌아가고, 모델이 포기했을 때만
@@ -42,7 +42,7 @@ Aaestro 알림이 울렸을 때의 대응 절차. 규범 규칙:
 않고 오류 결과로 모델에 돌아가므로, 고장 난 tool 은 [AgentHighFailureRate](#agenthighfailurerate)
 가 아니라 이 알림으로 드러난다.
 
-1. `docker ps -a --filter label=aaestro.agent=<agent>` 로 컨테이너를 찾아 `docker logs <container>` 로 읽는다 — `tool call failed, returned to model` 을 걸러 알림의 `tool` 의
+1. `docker ps -a --filter label=aaestro.agent=<agent> --filter label=aaestro.replica` 로 컨테이너를 찾고 (`--filter label=aaestro.deployment=<id>` 로 한 배포로 좁힌다) `docker logs <container>` 에서 `tool call failed, returned to model` 을 걸러 알림의 `tool` 의
    `error_code` 를 읽는다.
 2. `SKILL_001` → skill 이 예외를 던진다, skillset 버전과 입력 확인.
    `TO_002` → tool 이 느리거나 멈췄다, timeout 과 뒤의 서비스 확인.
@@ -57,7 +57,7 @@ Aaestro 알림이 울렸을 때의 대응 절차. 규범 규칙:
 
 `aaestro_agent_health == 0` 이 3분간 지속. 게이지는 레플리카별 (`agent`, `replica`, `deployment` 라벨) 이라 다른 레플리카가 healthy 여도 unhealthy 한 레플리카 하나로 발화한다. 같은 에이전트의 배포마다 레플리카 번호가 0 부터 다시 시작하므로 `deployment` 로 가른다.
 
-1. manifest 와 실제 로드된 상태를 대조한다 (에이전트 inspect 명령은 CLI 에 아직 없다. 컨테이너 로그를 읽는다).
+1. 알림 라벨의 `replica` · `deployment` 로 `docker ps -a --filter label=aaestro.agent=<agent> --filter label=aaestro.replica=<n> --filter label=aaestro.deployment=<id>` 를 돌려 그 컨테이너를 찾는다. `docker logs` 에서 기동 실패의 `error_code` (`MCP_001`, `CFG_002` — 2단계 참고) 로 무엇이 로드되지 않았는지 본다. 에이전트 inspect 명령은 CLI 에 아직 없다.
 2. `initialize()` 실패는 컨테이너를 Ready 로 보내지 않는다. 흔한 원인은
    `MCP_001` (필수 MCP 서버 기동 실패) 과 `CFG_002` (secret 키가 어느 스코프에서도
    해석되지 않음) 이다.

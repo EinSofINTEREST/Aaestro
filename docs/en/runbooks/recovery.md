@@ -43,7 +43,7 @@ iteration checkpoint cannot be resumed (`STOR_002`) — start a new run instead.
 A node failure (`GRAPH_002`) does not corrupt graph state — the failed node's output is
 never merged.
 
-1. Find the failing node and its `task_id` in the run's logs (a run trace command is not in the CLI yet). To redo the run from an earlier checkpoint, list them with `aaestro run-checkpoints <run_id>` and fork with `aaestro run-fork <run_id> --checkpoint <checkpoint_id>`.
+1. Find the failing node and its `task_id` in the logs of the control plane / orchestrator, filtered by `run_id` (a run trace command is not in the CLI yet). To redo the run from an earlier checkpoint, list them with `aaestro run-checkpoints <run_id>` and fork with `aaestro run-fork <run_id> --checkpoint <checkpoint_id>`.
 2. Reproducing an agent in isolation from the stored request is not in the CLI yet.
 3. After fixing, resume: `aaestro run-resume <run_id>`. Nodes that already succeeded do
    not re-execute. A fix that bumps the graph version cannot be resumed (`409` `GRAPH_006`) —
@@ -57,8 +57,8 @@ never merged.
    not draining — usually the embedding provider.
 2. Rebuild when the index is corrupt or the embedding model changed:
    the reindex command is not in the CLI yet (see [declaration-keys](declaration-keys.md)).
-3. Search keeps serving from the **old** index during a rebuild, switching atomically on
-   completion — reindexing does not take memory offline.
+3. Once reindexing is implemented, search is meant to keep serving from the **old** index during
+   a rebuild and switch atomically on completion.
 
 ### After a Memory Service restart
 

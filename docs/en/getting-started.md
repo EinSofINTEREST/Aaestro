@@ -228,7 +228,7 @@ line. If one is unset it falls back to `--agent-token` or `AAESTRO_AGENT_TOKEN`,
 token for every agent. Export the same variables before bringing the stack up so both sides
 read the same value. A mismatched token surfaces as `401` on every node call.
 
-Still on the roadmap *(not implemented yet)*: a run trace command, agent logs,
+Still on the roadmap *(not implemented yet)*: a run trace command, agent logs, agent inspect,
 replay, memory reindex.
 
 ## Where to Go Next

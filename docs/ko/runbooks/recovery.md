@@ -41,7 +41,7 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 노드 실패(`GRAPH_002`)는 graph state 를 오염시키지 않는다 — 실패한 노드의 출력은
 병합되지 않는다.
 
-1. run 의 로그에서 실패 노드와 그 `task_id` 를 찾는다 (run 타임라인 명령은 CLI 에 아직 없다). 이전 checkpoint 부터 다시 실행하려면 `aaestro run-checkpoints <run_id>` 로 목록을 보고 `aaestro run-fork <run_id> --checkpoint <checkpoint_id>` 로 fork 한다.
+1. control plane · orchestrator 로그를 `run_id` 로 걸러 실패 노드와 그 `task_id` 를 찾는다 (run 타임라인 명령은 CLI 에 아직 없다). 이전 checkpoint 부터 다시 실행하려면 `aaestro run-checkpoints <run_id>` 로 목록을 보고 `aaestro run-fork <run_id> --checkpoint <checkpoint_id>` 로 fork 한다.
 2. 저장된 요청으로 에이전트를 단독 재현하는 명령은 CLI 에 아직 없다.
 3. 수정 후 재개한다: `aaestro run-resume <run_id>`. 이미 성공한 노드는 다시 실행되지
    않는다. 그래프 버전을 올린 수정은 재개되지 않는다 (`409` `GRAPH_006`) — run 은 시작한 버전으로
@@ -55,8 +55,8 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
    빠지지 않는 것이며 대개 embedding provider 가 원인이다.
 2. 인덱스가 손상됐거나 embedding 모델이 바뀌었으면 재구축한다:
    재인덱싱 명령은 CLI 에 아직 없다 ([declaration-keys](declaration-keys.md) 참고).
-3. 재구축 중에도 검색은 **구 인덱스**로 계속 서빙되고 완료 시 원자적으로 전환된다 —
-   재인덱싱이 메모리를 중단시키지 않는다.
+3. 재인덱싱이 구현되면 재구축 중에도 검색은 **구 인덱스**로 계속 서빙되고 완료 시 원자적으로
+   전환될 예정이다.
 
 ### Memory Service 재시작 뒤
 
