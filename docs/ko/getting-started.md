@@ -229,7 +229,7 @@ agentd 는 `AAESTRO_AGENT_TOKEN` 이 없으면 (미설정 · 빈 값 · 공백�
 모든 노드 호출이 `401` 이 됩니다.
 
 아직 로드맵에 있는 것 *(미구현)*: run 타임라인 명령, 에이전트 로그, 에이전트 inspect,
-replay, memory reindex.
+replay.
 
 ## 다음 단계
 

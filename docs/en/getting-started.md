@@ -229,7 +229,7 @@ token for every agent. Export the same variables before bringing the stack up so
 read the same value. A mismatched token surfaces as `401` on every node call.
 
 Still on the roadmap *(not implemented yet)*: a run trace command, agent logs, agent inspect,
-replay, memory reindex.
+replay.
 
 ## Where to Go Next
 

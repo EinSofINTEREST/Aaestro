@@ -53,10 +53,27 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 
 1. `aaestro_memory_index_lag_seconds` 를 확인한다. 지연이 지속되면 인덱싱 큐가
    빠지지 않는 것이며 대개 embedding provider 가 원인이다.
-2. 인덱스가 손상됐거나 embedding 모델이 바뀌었으면 재구축한다:
-   재인덱싱 명령은 CLI 에 아직 없다 ([declaration-keys](declaration-keys.md) 참고).
-3. 재인덱싱이 구현되면 재구축 중에도 검색은 **구 인덱스**로 계속 서빙되고 완료 시 원자적으로
-   전환될 예정이다.
+2. 한 space 의 손상된 인덱스를 재구축한다 (`space` 는 space id — 예 `local:<agent>:<alias>`,
+   run space 는 `run:<run_id>:<alias>`):
+
+   ```bash
+   export AAESTRO_MEMORY_ADMIN_TOKEN=...   # 서비스의 운영자 자격 — 플래그가 없어 셸 기록에 남지 않는다
+   aaestro memory-reindex local:researcher:longterm
+   ```
+
+   서비스 주소는 `--memory-url`, 없으면 `$AAESTRO_MEMORY_URL`, 그것도 없으면 `http://127.0.0.1:8090` 이다.
+   출력은 `space`, `entries` (실제로 색인한 항목 수), `status: reindexed` 다 (`--json` 지원). 자격이 없으면
+   서비스를 부르지 않고 `CFG_001`, 서비스에 닿지 못하면 `NET_001` 이며, 서비스의 typed 에러는 그대로 보인다
+   (자격이 틀리면 `MEM_001`, 형식이 틀린 space id 는 `VAL_002`, 저장된 항목도 인덱스도 없는 space 는
+   `NF_001`, 빌드가 실패하거나 색인이 꺼져 있으면 `MEM_003` — 옛 인덱스는 그대로 남는다).
+3. 동작: 그 space 의 저장된 항목 **전부** (비활성화된 항목 포함 — 숨김은 검색 시점 필터다) 로 서비스의
+   **현재** 임베더를 써서 인덱스를 새로 만들고 한 번에 바꿔 끼운다. 스냅샷 · 빌드 · 교체가 저장소 worker 의
+   작업 하나라 **끝날 때까지 그 서비스의 검색 · append 가 기다린다** (감수한 한계 — 긴 색인 drain 과 같은
+   결). 검색은 옛 인덱스 또는 새 인덱스만 보고 반쯤 바뀐 것을 보지 않는다. 응답 대기에는 상한이 없고
+   (연결만 30초) 큰 space 는 오래 걸리며, 명령을 끊어도 서비스는 작업을 끝까지 돈다.
+4. **임베딩 모델** 교체는 이 명령의 일이 아니다: 임베더는 서비스 전체에 하나이고 선언된 첫 memoryset 에서
+   온다. memoryset 버전을 올리고 재배포한 뒤 서비스를 재시작한다 — 아래 warm-up 이 저장된 항목 전부를 새
+   임베더로 다시 색인한다.
 
 ### Memory Service 재시작 뒤
 

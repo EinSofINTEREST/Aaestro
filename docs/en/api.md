@@ -2468,7 +2468,26 @@ credential is checked before the body is read.
   `op`, `entry_id` and `decided_by`; a refused `entry_id` logs the failure with an empty
   `memory_space` and no `entry_id`. A `reason` refused by body validation is answered before the
   service and is not logged. Operator actions are not counted in the memory metrics.
-- There is no CLI for these routes yet.
+- There is no CLI for these three routes yet.
+
+#### Rebuilding a space's index
+
+`POST /v1/admin/spaces/{space}/reindex` (no body) takes the same operator credential
+(`AAESTRO_MEMORY_ADMIN_TOKEN`, `Authorization: Bearer …`) and rebuilds one space's index from all its
+stored entries — deactivated ones included, since hiding is a search-time filter — with the service's
+current embedder, then swaps it in at once. Answer: `{"space": …, "entries": N}`, `N` being the entries
+actually indexed. CLI: `aaestro memory-reindex <space> [--memory-url URL]`, credential from
+`$AAESTRO_MEMORY_ADMIN_TOKEN` only.
+
+- A missing, wrong or agent credential is `401` `MEM_001` (closed when the service has no operator
+  credential). A malformed space id is `400` `VAL_002` (the value is not echoed); a space with neither
+  stored entries nor an index is `404` `NF_001`; a failed build (e.g. an embedding error) or a service
+  with indexing off is `MEM_003`, and the old index stays in place.
+- The snapshot, build and swap are one job on the store worker: **search and append on that service
+  wait until it finishes**, and a search sees the old index or the new one, never a half-replaced one.
+  The same entries still waiting in the index queue are dropped from it after the swap.
+- It logs the same operator-action line as the routes above (`op=reindex`) and is not counted in the
+  memory metrics. Recovery steps: [recovery](runbooks/recovery.md#memory-index-corruption).
 
 ### Egress enforcement
 
