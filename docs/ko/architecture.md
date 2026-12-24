@@ -178,4 +178,4 @@ Client → Control Plane → Orchestrator (StateGraph)
 | 메모리 & 인덱스 | SQLite + sqlite-vec/FTS5 (dev) → PostgreSQL + pgvector (prod) |
 | 관측 | structlog, prometheus-client |
 | 품질 | ruff, mypy, pytest (+ testcontainers) |
-| 이미지 | `aaestro/runtime-common` (공통 의존성 + 프레임워크 휠) 위에 `agent-base` · `egress-proxy` · `memory-service` 가 같은 휠로 자기 pyproject extra (`[agent]` · `[egress]` · `[memory]`) 만 더한다. control plane 은 `[control]` 을 설치한다 |
+| 이미지 | `aaestro/runtime-common` (공통 서드파티 의존성만 — aaestro 소스 없음). 프레임워크 휠은 별도 `wheels` 스테이지 (`aaestro/runtime-wheels`) 가 굽고, `agent-base` · `egress-proxy` · `memory-service` · `channel-gateway` 가 BuildKit bind mount 로 그 휠을 읽어 자기 pyproject extra (`[agent]` · `[egress]` · `[memory]` · `[channels]`) 만 설치한 뒤 allowlist (`deployments/docker/image-sources.toml`) 밖의 aaestro 파일을 지운다. control plane 은 `[control]` 로 전체 설치한다 |

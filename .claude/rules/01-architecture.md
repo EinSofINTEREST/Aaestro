@@ -710,6 +710,12 @@ aaestro/
 **`src/aaestro/agentd/`**: In-container daemon
 - Ships inside the agent base image (`aaestro/runtime-common` + extra `[agent]` — no control plane
   dependencies such as LangGraph or the Docker SDK)
+- The image carries only the aaestro sources the agent needs (#434): the `agentd` · `modules` ·
+  `observability` · `protocols` packages plus a short list of `core` · `access` · `artifacts` ·
+  `decision` · `memory` client modules. `orchestrator` · `runtime` · `cli` · `deploy` · the memory
+  server · `egress` · `channels` are not in it. The single source is
+  `deployments/docker/image-sources.toml` (`[agent]` `roots` · `allow`) — the image build
+  (`prune_image_sources.py`) deletes everything else and the unit import contract tests read the same file
 - Loads manifest → initializes promptset/skillset/MCP/A2A → serves Control API
 
 **`agents/`, `modules/`, `graphs/`**: Deployable artifacts
@@ -744,9 +750,11 @@ aaestro/
 ### Runtime
 - **Isolation**: Docker Engine 24+, `docker` Python SDK
 - **Agent Control API**: FastAPI + uvicorn (컨테이너 내부)
-- **Base Image**: `python:3.12-slim` 기반 `aaestro/runtime-common` (공통 의존성 + 프레임워크 휠) —
-  역할 이미지 `aaestro/agent-base` · `egress-proxy` · `memory-service` 가 그 위에서 pyproject extras
-  (`[agent]` · `[egress]` · `[memory]`) 만 더한다. control plane 은 `[control]` (#433)
+- **Base Image**: `python:3.12-slim` 기반 `aaestro/runtime-common` (공통 서드파티 의존성만 — aaestro 소스 · 휠 없음) —
+  프레임워크 휠은 별도 `wheels` 스테이지 (`aaestro/runtime-wheels`) 가 굽고, 역할 이미지 `aaestro/agent-base` · `egress-proxy` ·
+  `memory-service` · `channel-gateway` 가 그 휠을 BuildKit bind mount 로만 읽어 pyproject extras
+  (`[agent]` · `[egress]` · `[memory]` · `[channels]`) 만 설치한다. 설치 뒤 `image-sources.toml` allowlist 밖의
+  aaestro 파일은 지운다 (#434). control plane 은 `[control]` 로 전체 설치 (#433)
 
 ### Storage
 - **Checkpoints**: In-memory (dev) → Redis 7+ / PostgreSQL 15+ (prod)

@@ -280,10 +280,17 @@ spec:
 2. **Base Image**
    - 모든 에이전트는 `aaestro/agent-base` 에서 시작 (agentd 포함)
    - `aaestro/agent-base` = `aaestro/runtime-common` + pyproject extra `[agent]` (a2a-sdk · mcp ·
-     httpx2 · anthropic) 다. runtime-common 은 공통 의존성과 프레임워크 휠만 담고, egress-proxy
-     (`[egress]`) · memory-service (`[memory]`) 도 그 위에서 **같은 휠** 로 자기 extra 만 더한다 —
+     httpx2 · anthropic) 다. runtime-common 은 공통 서드파티 의존성만 담는다 — aaestro 소스도 휠도 없다.
+     프레임워크 휠은 `wheels` 스테이지 (`aaestro/runtime-wheels`) 가 굽고, 역할 이미지 (agent-base ·
+     egress-proxy `[egress]` · memory-service `[memory]` · channel-gateway `[channels]`) 는 그 휠을 BuildKit
+     `RUN --mount=type=bind,from=wheels` 로 읽어 설치만 한다 (휠이 어느 레이어에도 남지 않는다).
      control plane 의존 (langgraph · docker · checkpoint 백엔드, `[control]`) 은 어느 역할 이미지에도
-     없다 (#433). 역할별 몫은 진입점 import 계약 테스트 (06) 의 허용 목록과 같아야 한다
+     없다 (#433). 역할별 서드파티 몫은 진입점 import 계약 테스트 (06) 의 허용 목록과 같아야 한다
+   - **aaestro 소스 allowlist** (#434): control-plane 을 뺀 역할 이미지는 설치와 같은 RUN 에서
+     `prune_image_sources.py <role>` 로 allowlist 밖의 aaestro 파일을 지운다 — 에이전트 이미지에는
+     `orchestrator` · `runtime` · `cli` · `deploy` · memory 서버 · `egress` · `channels` 가 없다. 역할별
+     목록의 단일 출처는 `deployments/docker/image-sources.toml` (`roots` · `allow`) 이고, 진입점 import
+     계약 테스트 (06) 가 같은 파일을 읽는다
    - 커스텀 의존성은 에이전트별 **빌드 재료**의 `Dockerfile` 에서 base 를 확장
      (재료는 스토어에 둔다 — 아래 Registering Agents)
    - 이미지 태그는 semver — `latest` 태그로 배포 금지
@@ -941,7 +948,11 @@ Material store (agent, version) → files      # 커스텀 에이전트의 빌�
    `requirements.txt` 가 있는 skillset 은 declarative agent 에 붙일 수 없다 — 설치는 이미지 빌드만 하므로
    배포 검증이 `MOD_002` 로 거절한다 (선언 저장 · 초안 검증은 거절하지 않는다 — 재료는 저장된 선언 버전에만
    올릴 수 있다) (#436, 04 Loading Isolation). 재료를 올려 커스텀 이미지로 굽는다
-2. **Custom Agent**: 빌드 재료의 `src/agent.py` 에 `BaseAgent` 서브클래스 제공 — manifest 의
+2. **Custom Agent**: 빌드 재료의 `src/agent.py` 에 `BaseAgent` 서브클래스 제공. 에이전트 이미지는 allowlist 만
+   싣고 (Container Standards 2), 커스텀 에이전트가 기대도 되는 공개 표면은 `image-sources.toml` `[agent].roots` 다:
+   `aaestro.core.{agent,errors,events,skill,tools,manifest}` · `aaestro.observability.logging` ·
+   `aaestro.modules.boundary` (`fence_input`) 와 `AgentContext` 로 주입되는 타입. 그 밖의 이미지 안
+   모듈은 프레임워크 내부라 안정 계약이 아니다 — 재료의 `src/` 에서 import 하지 않는다. manifest 의
    `spec.entrypoint: agent:ResearchAgent` 로 지정. 커스텀 구현도 모든 계약 규칙 준수
 3. **Build Materials**: 커스텀 에이전트의 `Dockerfile` 과 `src/` 는 저장소가 아니라
    **재료 스토어**에 `(에이전트, 버전)` 단위로 둔다 (`PUT /v1/agents/{name}/materials`,

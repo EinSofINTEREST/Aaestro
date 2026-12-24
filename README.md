@@ -73,18 +73,20 @@ export AAESTRO_TEST_REDIS_URL=redis://127.0.0.1:16379    # needs RediSearch (red
 ### Images and stacks
 
 ```bash
-make build              # aaestro/runtime-common + agent-base + agent-echo images
+make build              # runtime-wheels + runtime-common + agent-base + agent-echo images
 make up                 # dev stack — one echo agent, control port on 18080
 make down
 make e2e-up             # E2E stack — fake provider, memory service, 4 reference agents
 make e2e-down
 ```
 
-Both `up` targets rebuild `aaestro/runtime-common`, `aaestro/agent-base` and the services on
-top of them first, so a change under `src/` reaches the containers. The framework code lives
-only in the `runtime-common` wheel — bringing a stack up without rebuilding it would validate
-stale code. Each role image adds only its pyproject extra (`[agent]`, `[egress]`, `[memory]`);
-`uv sync` installs every extra for development.
+Both `up` targets rebuild `aaestro/runtime-wheels`, `aaestro/runtime-common`, `aaestro/agent-base`
+and the services on top of them first, so a change under `src/` reaches the containers. The
+framework code lives only in the wheel built by the `wheels` stage — bringing a stack up without
+rebuilding it would validate stale code. `runtime-common` holds third-party dependencies only; each
+role image installs the wheel through a BuildKit bind mount with just its pyproject extra
+(`[agent]`, `[egress]`, `[memory]`, `[channels]`) and deletes the aaestro files outside its allowlist
+(`deployments/docker/image-sources.toml`). `uv sync` installs every extra for development.
 
 The E2E stack publishes agent control ports on **18081-18084**, the Memory Service on
 **18090**, the checkpoint Postgres on **15433**, agent metrics on **19082-19084**, and A2A
