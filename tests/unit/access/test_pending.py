@@ -89,8 +89,8 @@ def outcomes(registry: AccessRegistry, outcome: str) -> float | None:
 def test_only_the_first_decision_wins(store):
     store.put_pending(ask())
 
-    won = store.decide_pending("p1", AskStatus.APPROVED, OPERATOR, "ok", 1_500.0)
-    lost = store.decide_pending("p1", AskStatus.DENIED, OPERATOR, None, 1_501.0)
+    won = store.decide_pending("p1", AskStatus.APPROVED, OPERATOR, "ok", lambda: 1_500.0)
+    lost = store.decide_pending("p1", AskStatus.DENIED, OPERATOR, None, lambda: 1_501.0)
 
     assert won is not None and won.status is AskStatus.APPROVED and won.reason == "ok"
     assert lost is None
@@ -100,7 +100,7 @@ def test_only_the_first_decision_wins(store):
 def test_a_decision_after_the_deadline_does_not_land(store):
     store.put_pending(ask(deadline=1_500.0))
 
-    assert store.decide_pending("p1", AskStatus.APPROVED, OPERATOR, None, 1_500.0) is None
+    assert store.decide_pending("p1", AskStatus.APPROVED, OPERATOR, None, lambda: 1_500.0) is None
     assert store.pending("p1").status is AskStatus.PENDING
 
 
@@ -123,8 +123,8 @@ def test_two_sqlite_stores_on_one_file_let_one_decision_win(tmp_path: Path):
     one, other = SqliteAccessStore(path=path), SqliteAccessStore(path=path)
     one.put_pending(ask())
 
-    won = one.decide_pending("p1", AskStatus.APPROVED, OPERATOR, None, 1_500.0)
-    lost = other.decide_pending("p1", AskStatus.DENIED, OPERATOR, None, 1_500.0)
+    won = one.decide_pending("p1", AskStatus.APPROVED, OPERATOR, None, lambda: 1_500.0)
+    lost = other.decide_pending("p1", AskStatus.DENIED, OPERATOR, None, lambda: 1_500.0)
 
     assert won is not None
     assert lost is None
@@ -239,7 +239,8 @@ from aaestro.access.model import OPERATOR, AskStatus
 from aaestro.access.store import SqliteAccessStore
 
 store = SqliteAccessStore(path=sys.argv[1])
-assert store.decide_pending(sys.argv[2], AskStatus.APPROVED, OPERATOR, None, float(sys.argv[3]))
+at = float(sys.argv[3])
+assert store.decide_pending(sys.argv[2], AskStatus.APPROVED, OPERATOR, None, lambda: at)
 """
 
 
@@ -349,9 +350,9 @@ def test_store_remembers_only_approved_task_scoped_rows_after_since(store):
     store.put_pending(replace(ask("p1"), claimed_task_id="t1"))
     store.put_pending(replace(ask("p2"), claimed_task_id="t1"))
     store.put_pending(replace(ask("p3"), claimed_task_id="t1"))
-    store.decide_pending("p1", AskStatus.APPROVED, OPERATOR, None, 1_100.0, "task")
-    store.decide_pending("p2", AskStatus.APPROVED, OPERATOR, None, 1_200.0, None)
-    store.decide_pending("p3", AskStatus.DENIED, OPERATOR, None, 1_300.0, "task")
+    store.decide_pending("p1", AskStatus.APPROVED, OPERATOR, None, lambda: 1_100.0, "task")
+    store.decide_pending("p2", AskStatus.APPROVED, OPERATOR, None, lambda: 1_200.0, None)
+    store.decide_pending("p3", AskStatus.DENIED, OPERATOR, None, lambda: 1_300.0, "task")
 
     found = store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, None, "t1", 1_000.0)
 
@@ -367,8 +368,8 @@ def test_store_remembers_a_task_by_its_caller_too(store):
     """태스크는 (호출자, 태스크 id) 다 — 같은 id 의 다른 호출자 · Control 공간은 다른 태스크다."""
     store.put_pending(replace(ask("peer"), claimed_task_id="t1", claimed_caller="planner"))
     store.put_pending(replace(ask("control"), claimed_task_id="t2"))
-    store.decide_pending("peer", AskStatus.APPROVED, OPERATOR, None, 1_100.0, "task")
-    store.decide_pending("control", AskStatus.APPROVED, OPERATOR, None, 1_100.0, "task")
+    store.decide_pending("peer", AskStatus.APPROVED, OPERATOR, None, lambda: 1_100.0, "task")
+    store.decide_pending("control", AskStatus.APPROVED, OPERATOR, None, lambda: 1_100.0, "task")
 
     def found(caller: str | None, task_id: str) -> str | None:
         hit = store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, caller, task_id, 0.0)
@@ -462,7 +463,7 @@ def test_a_sqlite_file_keeping_the_dropped_run_column_still_holds_lists_and_deci
     store = SqliteAccessStore(path=path)
 
     store.put_pending(ask("new"))
-    decided = store.decide_pending("new", AskStatus.APPROVED, "operator", None, 1_500.0)
+    decided = store.decide_pending("new", AskStatus.APPROVED, "operator", None, lambda: 1_500.0)
 
     assert decided is not None and decided.status is AskStatus.APPROVED
     assert store.pending("old").claimed_task_id == "t1"
@@ -764,3 +765,59 @@ def test_an_always_approval_does_not_log_a_lift_another_side_already_made(
 
     assert not [e for e in logs if e["event"] == "access ask lifted by approval"]
     assert registry.store.rule(rule.rule_id).lifted_at == lifted_at
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_a_decision_whose_write_lands_after_the_deadline_is_refused(
+    tmp_path: Path, clock: Clock, backend
+):
+    """#1209 — 결정의 마감은 쓰기 잠금 뒤에 읽은 시각으로 본다."""
+    store = InMemoryAccessStore() if backend == "memory" else SqliteAccessStore(tmp_path / "a.db")
+    registry = AccessRegistry(
+        store=store,
+        catalog=Catalog.under(access_workspace(tmp_path)),
+        clock=clock,
+        metrics=Metrics(),
+        ask_timeout_s=60.0,
+    )
+    held = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send")
+    clock.now = held.deadline - 1  # 마감 1초 전에 결정한다
+    real = store.decide_pending
+
+    def after_a_lock_wait(*args, **kwargs):
+        clock.now += 10  # 잠금을 기다리는 사이 마감이 지났다
+        return real(*args, **kwargs)
+
+    store.decide_pending = after_a_lock_wait
+
+    with pytest.raises(AaestroError) as caught:
+        registry.decide_pending(held.pending_id, approve=True)
+
+    assert caught.value.code == ErrorCode.ACC_004
+    assert outcomes(registry, "approved") is None
+
+
+def test_sqlite_decide_pending_reads_the_clock_while_holding_the_write_lock(tmp_path: Path):
+    import sqlite3
+
+    path = tmp_path / "access.db"
+    store = SqliteAccessStore(path=path)
+    store.put_pending(ask())
+    locked: list[bool] = []
+
+    def clock() -> float:
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+            locked.append(False)
+        except sqlite3.OperationalError:
+            locked.append(True)
+        finally:
+            other.close()
+        return 1_500.0
+
+    settled = store.decide_pending("p1", AskStatus.APPROVED, OPERATOR, None, clock)
+
+    assert settled is not None and settled.decided_at == 1_500.0
+    assert locked == [True]
