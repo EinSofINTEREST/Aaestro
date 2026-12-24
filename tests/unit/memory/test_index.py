@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 
 import pytest
@@ -667,3 +668,122 @@ def test_nothing_to_warm_is_not_a_warm_up():
 
     assert registry.warm([], spec()) == 0
     assert not registry.warming
+
+
+# --- 임베더의 예상 밖 예외 ------------------------------------------------------
+
+
+class FlakyEmbedder:
+    """특정 문구가 든 입력에서 지정한 예외를 던지는 임베더 대역."""
+
+    dimensions = 16
+
+    def __init__(self, error: BaseException, trigger: str = "BOOM") -> None:
+        self.error = error
+        self.trigger = trigger
+        self._inner = HashEmbedder()
+
+    def embed(self, texts):
+        if any(self.trigger in text for text in texts):
+            raise self.error
+        return self._inner.embed(texts)
+
+
+class ShortEmbedder:
+    dimensions = 16
+
+    def embed(self, texts):
+        return HashEmbedder().embed(texts)[:-1]
+
+
+def test_unexpected_embedder_error_counts_as_a_failure_and_does_not_block_the_queue():
+    queue = IndexQueue(max_failures=3)
+    bad = entry("BOOM 항목")
+    good = entry("정상 항목")
+    queue.submit(bad, spec())
+    queue.submit(good, spec())
+    index = SpaceIndex(space=SPACE, embedder=FlakyEmbedder(RuntimeError("secret detail")))
+
+    indexed = queue.drain({SPACE: index})
+
+    assert indexed == 1
+    assert queue.failures[bad.entry_id] == 1
+    assert [item.entry_id for item, _ in queue.pending] == [bad.entry_id]
+    assert {chunk.entry_id for chunk in index.chunks} == {good.entry_id}
+
+
+def test_continuous_embedder_failure_reaches_mem_003():
+    queue = IndexQueue(max_failures=2)
+    bad = entry("BOOM 항목")
+    queue.submit(bad, spec())
+    indexes = {SPACE: SpaceIndex(space=SPACE, embedder=FlakyEmbedder(ValueError("x")))}
+
+    queue.drain(indexes)
+    with pytest.raises(AaestroError) as exc_info:
+        queue.drain(indexes)
+
+    assert exc_info.value.code == "MEM_003"
+
+
+@pytest.mark.parametrize("error", [MemoryError(), KeyboardInterrupt(), asyncio.CancelledError()])
+def test_embedder_fatal_signals_propagate_unchanged(error):
+    queue = IndexQueue()
+    queue.submit(entry("BOOM 항목"), spec())
+    indexes = {SPACE: SpaceIndex(space=SPACE, embedder=FlakyEmbedder(error))}
+
+    with pytest.raises(type(error)):
+        queue.drain(indexes)
+
+
+def test_search_vector_embedder_error_is_a_typed_mem_003_without_the_cause():
+    index = SpaceIndex(space=SPACE, embedder=FlakyEmbedder(RuntimeError("secret detail")))
+
+    with pytest.raises(AaestroError) as exc_info:
+        index.search_vector("BOOM query", k=3)
+
+    err = exc_info.value
+    assert err.code == "MEM_003"
+    assert err.__cause__ is None
+    assert "secret detail" not in f"{err} {err.details}"
+
+
+def test_embedder_returning_the_wrong_vector_count_is_mem_003():
+    index = SpaceIndex(space=SPACE, embedder=ShortEmbedder())
+
+    with pytest.raises(AaestroError) as exc_info:
+        index.add(entry("항목"), spec())
+
+    assert exc_info.value.code == "MEM_003"
+
+
+def test_a_permanently_failing_entry_does_not_starve_later_entries():
+    queue = IndexQueue(max_failures=3)
+    bad = entry("다른 space", space="local:writer:longterm")
+    queue.submit(bad, spec())
+    index = SpaceIndex(space=SPACE)
+    goods = []
+    for n in range(5):
+        goods.append(entry(f"정상 항목 {n}"))
+        queue.submit(goods[-1], spec())
+        with contextlib.suppress(AaestroError):
+            queue.drain({SPACE: index})
+    # 상한에 닿은 drain 은 뒤 항목에 못 갔다 — 다음 drain 이 먼저 처리한다
+    with contextlib.suppress(AaestroError):
+        queue.drain({SPACE: index})
+
+    assert {chunk.entry_id for chunk in index.chunks} == {g.entry_id for g in goods}
+    assert [item.entry_id for item, _ in queue.pending] == [bad.entry_id]
+
+
+@pytest.mark.parametrize("returned", [None, (v for v in ())])
+def test_embedder_returning_a_non_sequence_is_mem_003(returned):
+    class Odd:
+        dimensions = 16
+
+        def embed(self, texts):
+            return returned
+
+    with pytest.raises(AaestroError) as exc_info:
+        SpaceIndex(space=SPACE, embedder=Odd()).add(entry("항목"), spec())
+
+    assert exc_info.value.code == "MEM_003"
