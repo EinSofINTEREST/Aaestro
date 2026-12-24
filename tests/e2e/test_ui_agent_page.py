@@ -116,6 +116,8 @@ class Fake:
         self.reloads = 0
         self.materials = {}  # 이름 → 파일. 여기 있는 에이전트만 재료 · 이미지를 답한다 (#1179)
         self.material_writes = []  # (method, name) — PUT · DELETE 기록
+        self.image_status = {}  # 이름 → GET /image 가 답할 상태 (기본 built)
+        self.fail_get = set()  # GET /v1/agents/<name> 을 500 으로 답할 이름
         self.held = {}  # 경로 → 붙잡아 둔 route (낡은 응답 시험)
         self.hold_paths = set()
 
@@ -238,6 +240,8 @@ class Fake:
         if m:
             name = m.group(1)
             if method == "GET":
+                if name in self.fail_get:
+                    return err(500, "INTERNAL_001", "forced")
                 if name in self.raw:
                     return ok(self.raw[name])
                 if name not in self.agents:
@@ -273,7 +277,12 @@ class Fake:
                 self.material_writes.append((method, name))
             if name in self.materials and method == "GET":
                 if kind == "image":
-                    return ok({"status": "built", "image": f"aaestro/agent-{name}:0.2.0"})
+                    return ok(
+                        {
+                            "status": self.image_status.get(name, "built"),
+                            "image": f"aaestro/agent-{name}:0.2.0",
+                        }
+                    )
                 return ok({"version": "0.2.0", "files": self.materials[name]})
             if name in self.materials and method == "POST":
                 return ok({"status": "building", "image": f"aaestro/agent-{name}:0.2.0"}, 202)
@@ -918,3 +927,22 @@ def test_ending_the_session_empties_the_materials_panel(ui):
     ui.page.wait_for_function("() => document.querySelector('#agent-materials tbody tr') === null")
 
     assert "built" not in ui.page.inner_text("#image-status")
+
+
+def test_a_failed_load_does_not_stop_the_build_poll_of_the_agent_on_screen(ui):
+    show_materials_of(ui, "rich")
+    ui.fake.image_status["rich"] = "building"
+    ui.page.click("#image-build")
+    ui.page.wait_for_function(
+        "() => document.querySelector('#status').textContent.startsWith('빌드 제출')"
+    )
+    ui.fake.fail_get.add("plain")
+    ui.load("plain")  # 500 — 화면은 rich 그대로다
+    assert ui.page.input_value("#agent-form [name=name]") == "rich"
+
+    ui.fake.image_status["rich"] = "built"
+
+    ui.page.wait_for_function(
+        "() => document.querySelector('#image-status').textContent.startsWith('built')",
+        timeout=10_000,
+    )

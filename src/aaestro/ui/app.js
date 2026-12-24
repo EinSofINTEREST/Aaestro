@@ -653,8 +653,11 @@ $("#agent-validate").addEventListener("click", () => validateAgent());
 // 재료 폼은 저장된 에이전트에 묶인다 — 이전 에이전트의 행이 새 키로 제출되지 않게 비운다.
 // 세대를 올려 비우기 전에 시작한 재료 · 빌드 응답이 화면을 덮지 못하게 한다
 let agentGeneration = 0;
+// 불러오기 요청 순번 — 화면 에이전트 세대와 갈라 둔다: 요청이 실패하면 화면은 그대로라 진행 중 빌드 폴링을 무효로 하면 안 된다
+let loadSeq = 0;
 function clearMaterials() {
   agentGeneration++;
+  loadSeq++; // 새로 만들기 · 삭제 · 세션 종료는 대기 중인 불러오기도 무효로 만든다
   $("#agent-materials tbody").replaceChildren();
   $("#material-findings").replaceChildren();
   $("#image-status").textContent = "빌드 상태를 보려면 재료를 불러오세요";
@@ -668,15 +671,15 @@ const sayError = (gen, err) => { if (gen === agentGeneration) report(err); };
 $("#agent-load").addEventListener("click", async () => {
   const name = $("#agent-load-select").value;
   if (!name) return;
-  const gen = ++agentGeneration; // 더 늦게 누른 불러오기 · 새로 만들기가 이기도록 낡은 응답은 버린다
+  const seq = ++loadSeq; // 더 늦게 누른 불러오기 · 새로 만들기가 이기도록 낡은 응답은 버린다
   try {
     const doc = await api.agent(name);
-    if (gen !== agentGeneration) return;
+    if (seq !== loadSeq) return;
     doc.metadata.version = bumpPatch(doc.metadata.version);
     $("#agent-findings").replaceChildren(); // 앞 에이전트의 검증 결과도 남기지 않는다
     clearMaterials(); // 재료는 저장된 버전에 묶인다 — 앞 에이전트의 행을 남기지 않는다
     showAgent(doc); status(`${name} 불러옴 (patch 버전 올림)`); }
-  catch (err) { report(err); }
+  catch (err) { if (seq === loadSeq) report(err); } // 낡은 실패가 새 불러오기 문구를 덮지 않게
 });
 $("#agent-new").addEventListener("click", () => {
   loadedAgent = null;
