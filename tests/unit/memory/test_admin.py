@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from pathlib import Path
 
 import httpx
@@ -14,6 +16,7 @@ import pytest
 from structlog.testing import capture_logs
 
 from aaestro.memory.client import HttpMemoryAccess
+from aaestro.memory.embedding import HashEmbedder
 from aaestro.memory.entry import MemoryEntry, MemorySource
 from aaestro.memory.http import MAX_REASON_CHARS, TokenRegistry, create_app
 from aaestro.memory.index import IndexRegistry
@@ -666,3 +669,74 @@ async def test_reindex_is_audited(stack):
         ("reindex", SPACE, "operator")
     ]
     assert ADMIN not in str(logs)
+
+
+class _PausedEmbedder(HashEmbedder):
+    """두 번째 항목에서 멈추는 임베더 대역 — 재인덱싱이 worker 를 쥔 채 반쯤 채운 상태를 만든다."""
+
+    def __init__(self, *, fail: bool = False) -> None:
+        self.calls = 0
+        self.paused = threading.Event()
+        self.release = threading.Event()
+        self.fail = fail
+
+    def embed(self, texts):
+        self.calls += 1
+        if self.calls == 2:
+            self.paused.set()
+            # 상한 — 테스트가 풀어 주지 못해도 worker 가 영원히 막히지 않게
+            assert self.release.wait(timeout=5)
+            if self.fail:
+                raise RuntimeError("embedding provider down")
+        return super().embed(texts)
+
+
+async def _search_waits_on_paused_reindex(access, indexer, embedder):
+    """재인덱싱을 멈춘 채 검색을 보내고, 풀기 전에는 검색이 끝나지 않음을 확인한 뒤 둘을 거둔다."""
+    indexer.embedder = embedder
+    reindexing = asyncio.create_task(_reindex(access))
+    assert await asyncio.to_thread(embedder.paused.wait, 5)
+    searching = asyncio.create_task(access.search("sidecar port", k=10))
+    try:
+        # (a) worker 를 재인덱싱이 쥐고 있다 — 검색은 답하지 않는다
+        done, _ = await asyncio.wait({searching}, timeout=0.3)
+        assert not done
+    finally:
+        embedder.release.set()
+    response = await asyncio.wait_for(reindexing, timeout=5)
+    found = await asyncio.wait_for(searching, timeout=5)
+    return response, set(_search_ids(found))
+
+
+async def test_a_search_during_reindex_waits_and_sees_the_whole_new_index(stack):
+    access, _store, indexer = stack
+    ids = {
+        (await _remember(access, indexer, f"the sidecar port is {port}")).entry_id
+        for port in (9100, 9200, 9300)
+    }
+    before = indexer.indexes[SPACE]
+
+    response, found = await _search_waits_on_paused_reindex(access, indexer, _PausedEmbedder())
+
+    assert response.status_code == 200, response.text
+    assert indexer.indexes[SPACE] is not before
+    # (b) 반쯤 채운 인덱스 (멈춘 시점에는 한 항목뿐) 가 아니라 세 항목 전부
+    assert indexer.indexes[SPACE].entry_ids == ids
+    assert found == ids
+
+
+async def test_a_search_during_a_failing_reindex_waits_and_sees_the_old_index(stack):
+    access, _store, indexer = stack
+    ids = {
+        (await _remember(access, indexer, f"the sidecar port is {port}")).entry_id
+        for port in (9100, 9200, 9300)
+    }
+    before = indexer.indexes[SPACE]
+
+    response, found = await _search_waits_on_paused_reindex(
+        access, indexer, _PausedEmbedder(fail=True)
+    )
+
+    assert (response.status_code, response.json()["code"]) == (500, "MEM_003")
+    assert indexer.indexes[SPACE] is before
+    assert found == ids
