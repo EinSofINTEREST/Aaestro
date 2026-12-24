@@ -218,13 +218,29 @@ const agentShown = (key) => catalog.agentNames.get(key) ?? key;
 const graphShown = (key) => catalog.graphNames.get(key) ?? key;
 
 async function loadCatalog() {
-  const [agents, graphs, groups, skillsets, promptsets, memorysets] = await Promise.all([
+  const [agents, graphs, groups, moduleResults] = await Promise.all([
     api.agents(), api.graphs(), api.groups(),
-    api.modules("skillsets"), api.modules("promptsets"), api.modules("memorysets"),
+    Promise.allSettled([
+      api.modules("skillsets"), api.modules("promptsets"), api.modules("memorysets"),
+      api.modules("skillpacks"), api.modules("decisionsets"),
+    ]),
   ]);
+  const moduleTypes = ["skillsets", "promptsets", "memorysets", "skillpacks", "decisionsets"];
+  const results = moduleResults.map((result, index) => {
+    if (result.status === "fulfilled") return result.value;
+    const err = result.reason;
+    const code = err instanceof ApiError ? err.code || `HTTP ${err.status}`
+      : err instanceof TypeError ? "NETWORK_ERROR" : err?.name || "Error";
+    const message = err instanceof ApiError
+      ? (err.code ? err.message.slice(err.code.length + 2) : err.detail || "")
+      : String(err?.message || err);
+    return { items: [], problems: [{ path: `modules/${moduleTypes[index]}`, code, message }], warnings: [] };
+  });
+  const [skillsets, promptsets, memorysets, skillpacks, decisionsets] = results;
   catalog.agents = agents.items; catalog.graphs = graphs.items; catalog.groups = groups.items;
   catalog.agentNames = shownNames(agents.items); catalog.graphNames = shownNames(graphs.items);
-  catalog.modules = { skillsets: skillsets.items, promptsets: promptsets.items, memorysets: memorysets.items };
+  catalog.modules = { skillsets: skillsets.items, promptsets: promptsets.items, memorysets: memorysets.items,
+    skillpacks: skillpacks.items, decisionsets: decisionsets.items };
 
   fill("#catalog-agents", agents.items, (a) => `${agentShown(a.name)}@${a.version} — ${a.model.provider}/${a.model.name}`, (a) => api.agent(a.name),
     (a) => a.external_access?.state === "pending" ? "외부 접속 승인 대기"
@@ -234,8 +250,11 @@ async function loadCatalog() {
   const modules = Object.entries(catalog.modules).flatMap(([type, items]) => items.map((m) => ({ type, ...m })));
   fill("#catalog-modules", modules, (m) => `${m.type}/${m.name} @ ${m.versions.join(", ")}`, (m) => Promise.resolve(m));
 
-  const problems = [...agents.problems, ...graphs.problems, ...groups.problems, ...skillsets.problems, ...promptsets.problems, ...memorysets.problems];
-  $("#catalog-problems").replaceChildren(...problems.map(problemItem));
+  const problems = [...agents.problems, ...graphs.problems, ...groups.problems,
+    ...results.flatMap((result) => result.problems)];
+  const warnings = results.flatMap((result) => result.warnings || []);
+  $("#catalog-problems").replaceChildren(...problems.map(problemItem),
+    ...warnings.map((warning) => el("li", { className: "warning", textContent: `경고 — ${warning}` })));
 
   fillSelect("#access-agent", agents.items.map((a) => [a.name, `${agentShown(a.name)}@${a.version}`]));
   fillSelect("#agent-load-select", agents.items.map((a) => [a.name, `${agentShown(a.name)}@${a.version}`]));
