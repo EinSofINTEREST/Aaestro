@@ -65,8 +65,11 @@ cannot read it.
 
 ### 카탈로그 — what you can build with
 
-Four lists: agents, graphs, groups, and modules. Selecting an entry shows the parsed
-declaration in full.
+Four lists: agents, graphs, groups, and modules. Selecting an agent or graph shows its parsed
+declaration; selecting a group or module shows its catalog entry.
+
+The module list includes skillsets, promptsets, memorysets, skillpacks, and decisionsets.
+Catalog warnings, including skillpack warnings, appear below the lists with a warning label.
 
 Declarations that failed to parse appear in a separate list at the bottom with their file
 path, error code, and message — a schema violation also lists each offending `field: problem`

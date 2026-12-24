@@ -199,7 +199,7 @@ def test_the_catalog_shows_what_the_repository_declares(page):
     assert agents.count() > 0
     assert any("planner@" in agents.nth(i).inner_text() for i in range(agents.count()))
     assert any("research-pipeline@" in graphs.nth(i).inner_text() for i in range(graphs.count()))
-    assert page.locator("#catalog-problems li").count() == 0
+    assert page.locator("#catalog-problems li:not(.warning)").count() == 0
 
 
 def test_assembling_deploying_running_and_destroying_by_clicking(page):

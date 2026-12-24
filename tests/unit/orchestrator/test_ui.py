@@ -8,6 +8,7 @@ import re
 import httpx
 import pytest
 
+from aaestro.catalog import MODULE_TYPES
 from aaestro.core.manifest import AgentManifest, MemorySpaceRef
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
@@ -94,6 +95,14 @@ def test_the_client_covers_every_ui_facing_route():
         "/v1/access/pending",
     ):
         assert path in source, path
+
+
+def test_catalog_loader_requests_every_supported_module_type():
+    source = (UI_ROOT / "app.js").read_text(encoding="utf-8")
+    loader = source.split("async function loadCatalog()")[1].split("\n}\n")[0]
+
+    for module_type in MODULE_TYPES:
+        assert f'api.modules("{module_type}")' in loader, module_type
 
 
 def test_ui_scripts_do_not_interpret_server_text_as_html():

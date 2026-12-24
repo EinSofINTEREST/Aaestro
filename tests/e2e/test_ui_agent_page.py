@@ -176,6 +176,8 @@ class Fake:
             )
         m = re.fullmatch(r"/v1/modules/(\w+)", path)
         if m:
+            if m.group(1) in ("skillpacks", "decisionsets"):
+                return ok({"items": [], "problems": [], "warnings": []})
             if m.group(1) == "memorysets":
                 self.reloads += 1
             return ok(
