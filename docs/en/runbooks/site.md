@@ -190,8 +190,9 @@ the checkout's name).
 make build-site
 ```
 
-Builds `runtime-common` and `agent-base` (agents run on it), then `control-plane`,
-`memory-service`, and `egress-proxy`, all tagged `IMAGE_TAG` (default `0.1.0`). Agents without build
+Builds `runtime-wheels` (the framework wheel stage; role images read the wheel only through a BuildKit
+mount), `runtime-common` (third-party dependencies only), and `agent-base` (agents run on it), then
+`control-plane`, `memory-service`, and `egress-proxy`, all tagged `IMAGE_TAG` (default `0.1.0`). Agents without build
 materials run on `aaestro/agent-base:<IMAGE_TAG>`: compose sets the control plane's
 `AAESTRO_RUNTIME__AGENT_BASE_IMAGE` (config key `runtime.agent_base_image`) from the same `IMAGE_TAG`.
 To use another tag, pass the same value to `make build-site IMAGE_TAG=<tag>` **and** to every
@@ -378,6 +379,10 @@ services:
   memory-service:
     environment: {AAESTRO_EMBEDDING_BASE_URL: http://fake-provider:8000}
 ```
+
+The compose file only references the `aaestro/*` images (`image:`, no `build:`), so `--build` does not build
+them (it only builds services the override adds, such as `fake-provider`): run `make build-site` (with the
+same `IMAGE_TAG`) first.
 
 ```bash
 docker compose -p aaestro-site-check --env-file <check-dir>/site.env \

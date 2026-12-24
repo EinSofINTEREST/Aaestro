@@ -181,7 +181,8 @@ check_site_dirs "$SITE/site.env"
 make build-site
 ```
 
-`runtime-common` 과 `agent-base` (에이전트가 그 위에서 돈다) 를 굽고, 이어서 `control-plane`,
+`runtime-wheels` (프레임워크 휠 스테이지 — 역할 이미지는 휠을 BuildKit 마운트로만 읽는다), `runtime-common`
+(서드파티 의존성만), `agent-base` (에이전트가 그 위에서 돈다) 를 굽고, 이어서 `control-plane`,
 `memory-service`, `egress-proxy` 를 굽는다. 태그는 모두 `IMAGE_TAG` (기본 `0.1.0`). 빌드 재료가 없는 에이전트는
 `aaestro/agent-base:<IMAGE_TAG>` 로 뜬다: compose 가 같은 `IMAGE_TAG` 로 control plane 의
 `AAESTRO_RUNTIME__AGENT_BASE_IMAGE` (설정 키 `runtime.agent_base_image`) 를 채운다.
@@ -357,6 +358,10 @@ services:
   memory-service:
     environment: {AAESTRO_EMBEDDING_BASE_URL: http://fake-provider:8000}
 ```
+
+compose 파일은 `aaestro/*` 이미지를 `image:` 로만 가리킨다 (`build:` 없음) — `--build` 는 그 이미지들을 굽지
+않는다 (override 가 더한 `fake-provider` 같은 서비스만 굽는다). 먼저 같은 `IMAGE_TAG` 로 `make build-site` 를
+돌린다.
 
 ```bash
 docker compose -p aaestro-site-check --env-file <check-dir>/site.env \
