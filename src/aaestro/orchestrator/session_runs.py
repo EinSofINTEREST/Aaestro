@@ -601,6 +601,12 @@ class SessionService:
                 await asyncio.to_thread(self.store.release_active, sid, run_id)
                 launched = True  # 놓았다 — 아래 정리가 다시 놓지 않게
                 return None
+            if self._closing:
+                # 입구의 검사 뒤 저장소를 기다리는 사이 닫기가 시작됐다 — 새 run 을 내지 않고
+                # 턴을 큐로 되돌린다 (다른 프로세스 · 재시작 뒤 주기 확인이 잇는다)
+                launched = True
+                await outlast_thread(self._requeue, sid, run_id)
+                return None
             if direct_task is not None:
                 self.tasks[run_id] = asyncio.create_task(
                     self._run_direct(sid, direct_task), name=f"session-direct:{run_id}"

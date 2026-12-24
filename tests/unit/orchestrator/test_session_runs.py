@@ -1273,3 +1273,30 @@ async def test_a_queue_failure_after_a_direct_run_settles_holds_no_result(monkey
 
     assert sessions._unfinished == {}  # noqa: SLF001
     assert sessions.store.get(session.session_id).active_run == ""
+
+
+async def test_a_close_during_a_submits_storage_wait_submits_no_run(run_store):
+    """qa — 입구의 닫힘 검사를 지난 제출이 저장소를 기다리는 사이 `close()` 가 시작돼도 새 run 을
+    내지 않는다. 턴은 큐로 돌아가고 세션은 놓인다 (다른 프로세스 · 재시작 뒤 sweep 이 잇는다)."""
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    loop = asyncio.get_running_loop()
+    real_claim = store.claim_active
+
+    def claim_while_closing(*args: Any, **kwargs: Any) -> bool:
+        # 저장소 스레드에 있는 동안 루프에서 close 가 끝까지 돈다
+        asyncio.run_coroutine_threadsafe(sessions.close(), loop).result(timeout=5)
+        return real_claim(*args, **kwargs)
+
+    store.claim_active = claim_while_closing  # type: ignore[method-assign]
+
+    outcome = await sessions.post(session.session_id, message("one"))
+    await settle(sessions)
+
+    assert outcome.result == "queued"
+    assert runtime.inputs == [] and run_store.list() == []
+    turn = store.turns(session.session_id)[0]
+    assert (turn.state, turn.run_id) == (TurnState.QUEUED, "")
+    assert store.get(session.session_id).active_run == ""
