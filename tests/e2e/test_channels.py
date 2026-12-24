@@ -1,7 +1,8 @@
-"""Channel gateway across the live stack (#366).
+"""Channel gateway across the live stack (#366 · #1166).
 
-게이트웨이 컨테이너가 가짜 Telegram (fake-provider) 을 long polling 하고, 받은 메시지로 호스트의
-control plane 에 run 제출 · direct invoke 를 하는지 본다. 단위 테스트가 보지 못하는 것은 경계다 —
+게이트웨이 컨테이너가 가짜 Telegram (fake-provider) 을 long polling 하고, 받은 메시지를 호스트의
+control plane 세션 (graph 세션은 run, agent 세션은 direct 답 턴) 에 넘기는지 본다.
+단위 테스트가 보지 못하는 것은 경계다 —
 플랫폼 토큰이 어느 컨테이너에 있는가, 채널 토큰이 무엇에 닿는가, 재시작을 넘어 중복이 걸러지는가.
 """
 
@@ -19,7 +20,8 @@ from typing import Any
 
 import pytest
 
-from aaestro.channels.gateway import FAILURE_NOTICE, channel_run_id
+from aaestro.channels.gateway import FAILURE_NOTICE
+from aaestro.channels.store import channel_message_id
 from tests.e2e.conftest import (
     NETWORK,
     api,
@@ -33,7 +35,7 @@ from tests.e2e.conftest import (
     write_config,
 )
 from tests.e2e.test_stack import COMPOSE_FILE, DOCKER_BIN, docker, requires_docker
-from tests.fixtures.keys import RESEARCH_PIPELINE
+from tests.fixtures.keys import RESEARCH_PIPELINE, RESEARCHER
 
 pytestmark = pytest.mark.e2e
 
@@ -115,6 +117,25 @@ def prompts_seen() -> list[str]:
     return list(prompts)
 
 
+def channel_turn(chat: int, message_id: int) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """채널이 만든 세션에서 그 메시지의 턴 — 게이트웨이는 ``message_id`` 를 결정적으로 짓는다.
+
+    운영자 토큰으로 세션을 훑는다 (채널 토큰은 세션 목록에 닿지 않는다).
+    """
+    wanted = channel_message_id(CHANNEL, f"{chat}:{message_id}")
+    status, listed = api("GET", "/v1/sessions")
+    assert status == 200, listed
+    for session in listed["sessions"]:
+        if session["created_by"] != "channel":
+            continue
+        status, view = api("GET", f"/v1/sessions/{session['session_id']}")
+        assert status == 200, view
+        for turn in view["turns"]:
+            if turn["message_id"] == wanted:
+                return view, turn
+    return None
+
+
 def compose(*args: str, check: bool = True) -> str:
     return docker("compose", "-f", str(COMPOSE_FILE), "--profile", "channels", *args, check=check)
 
@@ -134,8 +155,14 @@ def gateway(stack, tmp_path_factory) -> Iterator[dict[str, Any]]:
     # 토큰은 env 가 아니라 이 창구로 넣는다 — fake-provider env 에 토큰이 없어야 격리 검사가 선다
     status, _ = _http("POST", f"{FAKE_TELEGRAM}/telegram/reset", {"token": BOT_TOKEN})
     assert status == 200, status
+    directory = Path(tmp_path_factory.mktemp("channels"))
     config_dir = write_config(
-        Path(tmp_path_factory.mktemp("channels")), orchestrator={"channel_token": CHANNEL_TOKEN}
+        directory,
+        # 게이트웨이는 메시지를 세션 API 에 넘긴다 (#1166) — 세션 저장소가 없으면 그 라우트가 없다
+        orchestrator={
+            "channel_token": CHANNEL_TOKEN,
+            "session_store": str(directory / "sessions.db"),
+        },
     )
     process = start_plane(config_dir)
     try:
@@ -167,7 +194,14 @@ def gateway(stack, tmp_path_factory) -> Iterator[dict[str, Any]]:
 @requires_docker
 def test_a_group_message_becomes_a_completed_run(gateway):
     message_id = send_message(user=ALLOWED_USER, chat=GROUP_CHAT, text="why is the sea blue")
-    run_id = channel_run_id(CHANNEL, f"{GROUP_CHAT}:{message_id}")
+
+    def submitted() -> tuple[dict[str, Any], dict[str, Any]] | None:
+        found = channel_turn(GROUP_CHAT, message_id)
+        return found if found is not None and found[1]["run_id"] else None
+
+    session, turn = until(submitted, what="channel turn to get its run")
+    run_id = turn["run_id"]
+    assert session["target"]["graph"] == RESEARCH_PIPELINE, session
 
     def finished() -> dict[str, Any] | None:
         status, current = api("GET", f"/v1/runs/{run_id}")
@@ -175,11 +209,14 @@ def test_a_group_message_becomes_a_completed_run(gateway):
 
     done = until(finished, what="channel run to finish")
     assert done["status"] == "completed", done
+    # 채널 세션의 run 은 채널 run 이다 — 게이트웨이의 결과 조회가 닿는다 (#1080)
+    status, body = _http("GET", f"{plane_url()}/v1/runs/{run_id}", token=CHANNEL_TOKEN)
+    assert status == 200, body
 
 
 @requires_docker
 def test_a_direct_message_is_answered_through_the_agent(gateway):
-    """채널 토큰의 세 번째 라우트 (direct invoke) 가 통과한다는 유일한 증거다."""
+    """agent 세션의 답 턴이 회신된다 — 채널 토큰의 세션 라우트로 direct 가 돈다는 증거다."""
     message_id = send_message(user=ALLOWED_USER, chat=ALLOWED_USER, text="say hello")
 
     replies = until(lambda: replies_to(message_id), what="direct reply")
@@ -200,8 +237,7 @@ def test_a_user_outside_the_allow_list_starts_nothing(gateway):
 
     until(lambda: inbound_count("denied") > before, what="denied message to be counted")
 
-    status, body = api("GET", f"/v1/runs/{channel_run_id(CHANNEL, f'{GROUP_CHAT}:{message_id}')}")
-    assert status == 404, body
+    assert channel_turn(GROUP_CHAT, message_id) is None
     assert replies_to(message_id) == []
 
 
@@ -232,12 +268,36 @@ def test_only_the_gateway_holds_the_platform_token(gateway):
 @requires_docker
 @pytest.mark.parametrize(
     ("path", "expected"),
-    [("/v1/deployments", 200), ("/v1/agents", 401), ("/v1/runs/ch-anything", 401)],
+    [
+        # 배포 목록 · run 제출 · direct invoke 는 운영자 전용이다 (#1166)
+        ("/v1/deployments", 401),
+        ("/v1/agents", 401),
+        ("/v1/sessions", 401),
+        ("/v1/runs/ch-anything", 401),
+        ("/v1/sessions/01mahhb0e4j6r9zyyk12jnj3wz", 401),
+    ],
 )
 def test_the_channel_token_reaches_only_its_routes(gateway, path, expected):
     status, _ = _http("GET", f"{plane_url()}{path}", token=CHANNEL_TOKEN)
 
     assert status == expected
+
+
+@requires_docker
+def test_the_channel_token_reaches_only_the_sessions_it_created(gateway):
+    target = {"target": {"agent": RESEARCHER, "input_key": "query"}}
+    status, mine = _http("POST", f"{plane_url()}/v1/sessions", target, token=CHANNEL_TOKEN)
+    assert status == 201, mine
+    status, theirs = api("POST", "/v1/sessions", target)
+    assert status == 201, theirs
+
+    own, _ = _http("GET", f"{plane_url()}/v1/sessions/{mine['session_id']}", token=CHANNEL_TOKEN)
+    other, _ = _http(
+        "GET", f"{plane_url()}/v1/sessions/{theirs['session_id']}", token=CHANNEL_TOKEN
+    )
+
+    assert mine["created_by"] == "channel" and theirs["created_by"] == "operator"
+    assert (own, other) == (200, 401)
 
 
 @requires_docker
