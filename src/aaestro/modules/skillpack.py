@@ -17,7 +17,7 @@ import stat
 from collections.abc import Hashable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, TypeGuard
 
 import yaml
 from pydantic import (
@@ -77,6 +77,7 @@ _FRONTMATTER_FENCE = "---"
 _VALUE_ERROR_PREFIX = "Value error, "
 _YAML_STR = "tag:yaml.org,2002:str"
 _YAML_NULL = "tag:yaml.org,2002:null"
+_YAML_MAP = "tag:yaml.org,2002:map"
 
 
 class SkillFrontmatter(BaseModel):
@@ -318,7 +319,7 @@ def _load_frontmatter(text: str) -> Any:
         node = loader.get_single_node()
         if node is None:
             return None
-        if not isinstance(node, yaml.MappingNode):
+        if not _is_plain_map(node):
             return _construct(loader, node)
         loader.flatten_mapping(node)
         document: dict[Any, Any] = {}
@@ -328,13 +329,18 @@ def _load_frontmatter(text: str) -> Any:
                 raise yaml.YAMLError  # 매핑 키가 될 수 없는 값 — SafeLoader 와 같은 거절
             if key not in STANDARD_FIELDS:
                 document[key] = None
-            elif key == "metadata" and isinstance(value_node, yaml.MappingNode):
+            elif key == "metadata" and _is_plain_map(value_node):
                 document[key] = _metadata_as_written(loader, value_node)
             else:
                 document[key] = _construct(loader, value_node)
         return document
     finally:
         loader.dispose()
+
+
+def _is_plain_map(node: yaml.Node) -> TypeGuard[yaml.MappingNode]:
+    """선택 구성 경로는 평범한 map 태그에만 — `!!set` · `!!str {…}` 는 일반 구성으로 거절된다."""
+    return isinstance(node, yaml.MappingNode) and node.tag == _YAML_MAP
 
 
 def _construct(loader: yaml.SafeLoader, node: yaml.Node) -> Any:

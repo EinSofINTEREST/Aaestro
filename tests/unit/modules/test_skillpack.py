@@ -1779,3 +1779,22 @@ def test_parse_unhashable_top_level_key_is_not_valid_yaml():
         frontmatter("[a, b]: x\n")
 
     assert exc_info.value.problem == "frontmatter is not valid YAML"
+
+
+def test_parse_metadata_mapping_with_a_non_map_tag_is_rejected_as_before():
+    """태그 무시는 metadata 의 스칼라 값뿐 — `!!str {…}` 컬렉션 태그는 일반 구성이 거절한다."""
+    with pytest.raises(SkillViolation) as exc_info:
+        frontmatter("metadata: !!str {a: x}\n")
+
+    assert exc_info.value.problem == "frontmatter is not valid YAML"
+
+
+def test_parse_metadata_set_is_not_turned_into_a_mapping():
+    assert frontmatter("metadata: !!set {a}\n")["metadata"] == {"a"}
+
+
+def test_parse_top_level_set_is_not_a_mapping():
+    with pytest.raises(SkillViolation) as exc_info:
+        parse_skill_md("---\n!!set {name: demo, description: d}\n---\n")
+
+    assert exc_info.value.problem == "frontmatter must be a mapping"
