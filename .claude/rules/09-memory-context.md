@@ -342,7 +342,7 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
 
 1. Memory Service 는 프레임워크 컴포넌트 (`src/aaestro/memory/`) — 저장소 자격증명은
    서비스만 보유, 에이전트 컨테이너에 DB 자격증명 주입 금지
-   **사용자 에이전트는 global space 를 쓰지 못한다** (#1108): 일반 사용자가 소유한 에이전트의 global space 는 `writers` · 부여와 무관하게 레지스트리가 거부하고 (`user_owned`), 토큰 조립 (`issue_token(user_owned=)`) 도 싣지 않는다. 알려진 한계: 토큰 모드 Memory Service 의 기동은 아직 소유자 정보를 받지 않아 레지스트리 모드만 닫힌다
+   **사용자 에이전트는 global space 를 쓰지 못한다** (#1108): 일반 사용자가 소유한 에이전트의 global space 는 `writers` · 부여와 무관하게 레지스트리가 거부한다 (`user_owned`). 계정 저장소 (`orchestrator.account_store`) 가 있는 구성에서 토큰 모드 Memory Service 는 기동을 거절한다 (`CFG_001`) — 지원하지 않는 구성이다
 2. **토큰은 권한이 아니라 신원이다**: 에이전트가 내미는 것은 control plane 이 발급한 에이전트
    신원이다. 어떤 space 에 어떤 mode 로 닿는지는 Memory Service 가 **요청마다** 레지스트리에
    `memory` 판정으로 묻는다 ([01-architecture.md](01-architecture.md) Access Control)

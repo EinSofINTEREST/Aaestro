@@ -266,6 +266,37 @@ def test_registry_mode_ignores_run_scope_graphs():
     assert deployment.tokens == {}
 
 
+def _config_with_accounts(tmp_path: Path):
+    return _config().model_copy(
+        update={
+            "orchestrator": _config().orchestrator.model_copy(
+                update={"account_store": str(tmp_path / "secret-accounts.db")}
+            )
+        }
+    )
+
+
+def test_token_mode_refuses_user_accounts_without_leaking_the_path(tmp_path):
+    from aaestro.core.errors import AaestroError, ErrorCode
+
+    with pytest.raises(AaestroError) as excinfo:
+        build_deployment(_config_with_accounts(tmp_path), root=REPO_ROOT)
+
+    assert excinfo.value.code == ErrorCode.CFG_001
+    assert excinfo.value.details == {"setting": "orchestrator.account_store"}
+    assert "secret-accounts" not in str(excinfo.value.details)
+
+
+def test_registry_mode_accepts_user_accounts(tmp_path):
+    deployment = build_deployment(
+        _config_with_accounts(tmp_path),
+        root=REPO_ROOT,
+        access=object(),  # type: ignore[arg-type]
+    )
+
+    assert deployment.tokens == {}
+
+
 def test_token_mode_refuses_the_repository_graphs():
     """저장소가 싣는 그래프 (run-scratch 부착) 도 토큰 모드에서는 거부된다."""
     from aaestro.core.errors import AaestroError

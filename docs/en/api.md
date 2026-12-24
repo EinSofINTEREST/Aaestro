@@ -260,9 +260,9 @@ routes (`GET /v1/agents`, `/v1/graphs`, `/v1/groups`, `/v1/modules/…` and thei
   (`details.field: runtime.image`, `reason: not_allowed`; the value is not echoed).
 - **Secrets.** A user agent's `env_allowlist` is resolved in local and its own group only. A key that exists only in global is
   unresolved: deploy validation and start fail with `CFG_002`.
-- **Global memory.** The registry denies a user agent every global memory space whatever its `writers` or grants say, and
-  `issue_token(user_owned=True)` does not put the global space in the token. Known limit: a token-mode Memory
-  Service is not told who owns an agent at bootstrap yet; only the registry mode closes the global space.
+- **Global memory.** The registry denies a user agent every global memory space whatever its `writers` or grants say. With an account
+  store (`orchestrator.account_store`) a token-mode Memory Service refuses to start (`CFG_001`) — an unsupported
+  configuration.
 - **Operator keys.** A key with no owner row (everything from before the account store) is the operator's.
 
 **External access approval (#1108).** An agent a user owns that declares outside reach needs an operator's approval

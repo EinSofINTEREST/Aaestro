@@ -226,8 +226,8 @@ authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 �
 - **Secrets.** 사용자 에이전트의 `env_allowlist` 는 local · 소속 그룹에서만 해석한다. global 에만 있는 키는
   해석되지 않은 키라 배포 검증 · 기동이 `CFG_002` 로 실패한다.
 - **Global 기억.** 레지스트리는 사용자 에이전트의 모든 global memory space 를 `writers` · 부여와 무관하게
-  거부하고, `issue_token(user_owned=True)` 는 토큰에 global space 를 싣지 않는다. 알려진 한계: 토큰 모드
-  Memory Service 는 기동 때 에이전트 소유자를 아직 받지 않는다 — 레지스트리 모드만 global 을 닫는다.
+  거부한다. 계정 저장소 (`orchestrator.account_store`) 가 있는 구성에서 토큰 모드 Memory Service 는
+  기동을 거절한다 (`CFG_001`) — 지원하지 않는 구성이다.
 - **운영자의 키.** 소유자 행이 없는 키 (계정 저장소 이전의 모든 것) 는 운영자 것이다.
 
 **외부 접속 승인 (#1108).** 사용자가 소유한 에이전트가 외부 접속을 선언하면 배포 전에 운영자의 승인이

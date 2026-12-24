@@ -150,6 +150,24 @@ def _refuse_run_scope(catalog: Catalog, root: Path) -> None:
     )
 
 
+def _refuse_user_accounts(config: AaestroConfig) -> None:
+    """Refuse to start in token mode when user accounts are configured.
+
+    계정 저장소가 있는 구성에서 토큰 모드 기동을 거부한다.
+
+    토큰 모드는 에이전트 소유자를 몰라 사용자 에이전트의 토큰에도 global space 가 실린다
+    (#1108). 소유자별 판정은 레지스트리 모드의 몫이라 이 조합은 지원하지 않는다.
+    에러에는 설정 이름만 싣고 경로 값은 싣지 않는다.
+    """
+    if config.orchestrator.account_store is not None:
+        raise AaestroError(
+            category=ErrorCategory.CONFIG,
+            code=ErrorCode.CFG_001,
+            message="user accounts require registry mode",
+            details={"setting": "orchestrator.account_store"},
+        )
+
+
 def build_deployment(
     config: AaestroConfig,
     *,
@@ -176,6 +194,8 @@ def build_deployment(
     """
     from aaestro.catalog import Catalog
 
+    if access is None:
+        _refuse_user_accounts(config)
     # control plane 과 같은 루트 해석 — 설정된 graphs 위치가 기본과 달라도 같은 선언을 본다
     catalog = Catalog.from_config(config.registry.roots, base=root)
     agents, groups_found = catalog.agents(), catalog.groups()

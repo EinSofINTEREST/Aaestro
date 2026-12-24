@@ -129,21 +129,3 @@ def test_a_local_space_declared_read_only_is_not_writable():
     assert notes is not None and not notes.may_write("test-agent")
     default = issue_token(manifest(**LOCAL)).resolve("longterm")
     assert default is not None and default.may_write("test-agent"), "mode 미선언 local 은 rw 기본"
-
-
-# --- 사용자 에이전트의 global space (#1108) ----------------------------------
-
-
-def test_a_user_agent_token_carries_no_global_space_even_as_a_writer():
-    agent = manifest(group_name="research", **LOCAL)
-    declared = MemorySpec.model_validate(
-        {"spaces": [{"ref": "memorysets/org-facts@0.1.0", "as": "org", "writers": [agent.name]}]}
-    )
-    research = group("research", GROUP_SPACES)
-
-    user = issue_token(agent, group=research, global_spaces=declared, user_owned=True)
-    operator = issue_token(agent, group=research, global_spaces=declared)
-
-    assert user.resolve("org") is None
-    assert user.resolve("knowledge") is not None and user.resolve("longterm") is not None
-    assert operator.resolve("org") is not None and operator.resolve("org").may_write(agent.name)
