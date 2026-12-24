@@ -19,7 +19,7 @@ from aaestro.access.model import Mode, ResourceKind
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
-from aaestro.core.errors import ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from tests.fixtures.access import (
@@ -792,3 +792,60 @@ async def test_rejecting_an_approved_grant_is_409_and_the_allow_stays(user_api, 
 
     assert rejected.status_code == 409 and rejected.json()["error"]["code"] == ErrorCode.ACC_004
     assert registry.decide(WORKER, ResourceKind.MEMORY, KNOWLEDGE, Mode.RO).allowed
+
+
+# --- 승인 대기 부여 목록과 삭제된 에이전트 (#1207) ------------------------------
+
+
+async def test_pending_grants_lists_live_ones_with_their_approve_deadline(user_api, registry):
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    held = await user_api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
+    listed = await user_api.get("/v1/access/pending-grants", headers=bearer(CONTROL))
+
+    (item,) = listed.json()["pending_grants"]
+    rule = registry.store.rule(held.json()["rule_id"])
+    assert item["rule_id"] == rule.rule_id and item["effect"] == "pending"
+    assert item["approve_until"] == min(rule.expires_at, rule.created_at + registry.ask_timeout_s)
+
+    await user_api.delete(f"/v1/access/rules/{rule.rule_id}", headers=bearer(CONTROL))
+    again = await user_api.get("/v1/access/pending-grants", headers=bearer(CONTROL))
+    assert again.json() == {"pending_grants": []}
+
+
+@pytest.mark.parametrize("who", ["steward", "enforcer", "wrong", "none"])
+async def test_only_the_operator_reaches_the_pending_grants_route(user_api, registry, who):
+    credentials = {
+        "steward": registry.issue_identity(STEWARD, "dep-1"),
+        "enforcer": ENFORCER,
+        "wrong": "wrong",
+        "none": None,
+    }
+    headers = bearer(credentials[who]) if credentials[who] else {}
+
+    response = await user_api.get("/v1/access/pending-grants", headers=headers)
+
+    assert response.status_code in (401, 403)
+
+
+async def test_approving_a_grant_of_a_deleted_agent_says_the_agent_is_missing(
+    user_api, registry, monkeypatch
+):
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    held = await user_api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
+    rule_id = held.json()["rule_id"]
+
+    def gone_agent(self, name):
+        raise AaestroError(category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="gone")
+
+    monkeypatch.setattr(type(registry.catalog), "agent", gone_agent)
+
+    gone = await user_api.post(f"/v1/access/rules/{rule_id}/approve", headers=bearer(CONTROL))
+    unknown = await user_api.post("/v1/access/rules/rule-nope/approve", headers=bearer(CONTROL))
+
+    assert gone.status_code == 404
+    assert gone.json()["error"]["details"] == {
+        "missing": "agent",
+        "rule_id": rule_id,
+        "agent": WORKER,
+    }
+    assert unknown.json()["error"]["details"] == {"missing": "rule", "rule_id": "rule-nope"}

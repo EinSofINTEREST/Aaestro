@@ -2096,6 +2096,13 @@ base64url 이다 (태스크 id 는 출력 가능한 유니코드면 된다). 프
 호출은 목록을 읽기 전에 `expired` 가 되어 빠지고, 결정된 호출도 싣지 않는다 — 주기 태스크는 없고, 목록 ·
 결정 · 대기가 게으르게 만료시킨다.
 
+### `GET /v1/access/pending-grants` — 운영자
+
+운영자의 결정을 기다리는 부여 (#1207) 를 `{"pending_grants": [...]}` 로 돌려준다: rule 모양에 `approve_until`
+(epoch 초 — 요청의 `expires_at` 과 `created_at + access.ask_timeout_s` 중 이른 쪽, 그 뒤 승인은 `409` `ACC_004`) 을
+더했다. 살아 있는 대기만, 에이전트를 넘어 오래된 순이다. 승인은 `POST /v1/access/rules/{rule_id}/approve`,
+거절은 `DELETE /v1/access/rules/{rule_id}`.
+
 ### `POST /v1/access/pending/{pending_id}/decisions` — 운영자
 
 ```json
@@ -2125,7 +2132,8 @@ id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outco
 새 허용 기록을 돌려준다 (rule 모양, `decided_by: "operator"`, 요청자 · 사유는 유지, `expires_at` 은 승인
 시각 + 요청 TTL). 승인 시점에 상한 · TTL · 운영자 회수를 다시 검사하며, 실패하면 `ACC_003` 이고 아무것도
 부여하지 않는다 — `aaestro_access_grants_total{op="refuse"}` 에는 세지 않고 WARN `access grant refused`
-(`decided_by: operator`) 만 남긴다. 없는 id 는 `404` (`NF_001`). 살아 있는 대기가 아니면 (닫힘 · 만료 · 대기 기록이 아님 · 경쟁에서
+(`decided_by: operator`) 만 남긴다. 없는 id 는 `404` (`NF_001`, `details.missing: "rule"`), 대기 뒤 대상 에이전트가 삭제됐으면 역시 `404` (`NF_001`,
+`details.missing: "agent"` 와 `agent`). 살아 있는 대기가 아니면 (닫힘 · 만료 · 대기 기록이 아님 · 경쟁에서
 짐) `409` (`ACC_004`) 다. 대기를 닫는 것과 허용 기록을 남기는 것은 같은 쓰기이고, 승인과 거절
 (`DELETE /v1/access/rules/{rule_id}`) 이 겹치면 하나만 이긴다. `aaestro_access_grants_total` 은 대기를 만들 때가
 아니라 여기서 `op="grant"` 로 센다.

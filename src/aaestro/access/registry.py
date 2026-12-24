@@ -721,6 +721,14 @@ class AccessRegistry:
                 found.decided_by, found.agent, found.kind, found.target, found.mode, ttl_s
             )
         except AaestroError as err:
+            if err.code == ErrorCode.NF_001:
+                # 대상 에이전트가 삭제됐다 — 모르는 rule id 와 운영자 화면에서 갈라 보인다 (#1207)
+                raise AaestroError(
+                    category=err.category,
+                    code=err.code,
+                    message="agent of the pending grant no longer exists",
+                    details={"missing": "agent", "rule_id": rule_id, "agent": found.agent},
+                ) from err
             if err.code == ErrorCode.ACC_003:
                 _log_refusal(err, found.agent, found.kind, found.target, OPERATOR)
             raise
@@ -753,7 +761,7 @@ class AccessRegistry:
                 category=ErrorCategory.NOT_FOUND,
                 code=ErrorCode.NF_001,
                 message="unknown access rule",
-                details={"rule_id": rule_id},
+                details={"missing": "rule", "rule_id": rule_id},
             )
         return found
 
@@ -1119,6 +1127,18 @@ class AccessRegistry:
 
     def rules(self, agent: str) -> list[Rule]:
         return list(self.store.rules(agent))
+
+    def pending_grants(self) -> list[tuple[Rule, float]]:
+        """Live pending grants across agents, oldest first, each with its approve deadline (#1207).
+
+        승인할 수 있는 마지막 시각은 요청 TTL 끝과 물어보기 상한 중 이른 쪽이다.
+        """
+        now = self.clock()
+        return [
+            (rule, min(rule.expires_at, rule.created_at + self.ask_timeout_s))
+            for rule in self.store.pending_rules()
+            if rule.expires_at is not None and self._pending_alive(rule, now)
+        ]
 
     def declared(self, agent: str) -> dict[ResourceKind, list[tuple[str, Mode | None]]]:
         """What declarations give this agent, per kind — the baseline the operator narrows.

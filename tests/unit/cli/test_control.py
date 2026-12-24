@@ -628,3 +628,36 @@ def test_failed_with_server_details_carries_the_501_run_id(served):
     assert response.status_code == 501
     assert (err.category, err.code) == (ErrorCategory.GRAPH, ErrorCode.GRAPH_001)
     assert err.details["run_id"] == "run-1"
+
+
+def test_grant_commands_call_the_pending_grant_routes(monkeypatch, capsys):
+    sent: list[tuple[str, str]] = []
+
+    def fake(method, target, **kwargs):
+        sent.append((method, target.removeprefix("http://cp")))
+        return httpx.Response(
+            200, json={"pending_grants": []}, request=httpx.Request(method, target)
+        )
+
+    monkeypatch.setattr("aaestro.cli.control.httpx.request", fake)
+    base = ["--control-url", "http://cp", "--control-token", "t"]
+
+    codes = [
+        main(["grant-pending", *base]),
+        main(["grant-approve", "rule-1", *base]),
+        main(["grant-reject", "rule-1", *base]),
+    ]
+
+    assert codes == [0, 0, 0]
+    assert sent == [
+        ("GET", "/v1/access/pending-grants"),
+        ("POST", "/v1/access/rules/rule-1/approve"),
+        ("DELETE", "/v1/access/rules/rule-1"),
+    ]
+
+
+def test_grant_commands_show_in_help(capsys):
+    with pytest.raises(SystemExit):
+        main(["--help"])
+    out = capsys.readouterr().out
+    assert all(name in out for name in ("grant-pending", "grant-approve", "grant-reject"))

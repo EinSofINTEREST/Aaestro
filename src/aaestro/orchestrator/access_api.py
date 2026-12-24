@@ -697,6 +697,16 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
         """결정을 기다리는 호출만 — 마감이 지난 것은 먼저 만료된다 (#1072)."""
         return {"pending": [pending_view(ask) for ask in registry.pendings()]}
 
+    @api.get("/v1/access/pending-grants")
+    async def pending_grants() -> dict[str, Any]:
+        """승인을 기다리는 부여 — 살아 있는 대기만, 에이전트를 넘어 오래된 순 (#1207)."""
+        return {
+            "pending_grants": [
+                {**rule_view(rule), "approve_until": until}
+                for rule, until in registry.pending_grants()
+            ]
+        }
+
     @api.post(f"{PENDING_ROUTE}/{{pending_id}}/decisions")
     async def decide_pending(pending_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
         """승인 · 거부 — 결정할 수 없는 상태 (이미 결정 · 만료 · 동시 결정 패배) 는 ``ACC_004``."""

@@ -511,3 +511,14 @@ def test_an_approval_whose_write_lands_after_the_deadline_is_refused(
     assert refused(lambda: registry.approve(pending.rule_id)).code == ErrorCode.ACC_004
     assert not registry.decide(WORKER, ResourceKind.EGRESS, SEARCH).allowed
     assert store.rule(pending.rule_id).lifted_at is None
+
+
+def test_pending_grants_leave_out_expired_and_closed_records(registry, steward, clock):
+    closed = grant(registry, steward)
+    kept = grant(registry, steward, kind=ResourceKind.MCP_TOOL, target=TOOL)
+    registry.lift(closed.rule_id)
+
+    assert [r.rule_id for r, _ in registry.pending_grants()] == [kept.rule_id]
+
+    clock.now += registry.ask_timeout_s + 1
+    assert registry.pending_grants() == []
