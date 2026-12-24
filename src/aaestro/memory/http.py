@@ -205,7 +205,9 @@ class ReindexRequest(BaseModel):
     """운영자의 재인덱싱 요청 — space id 는 본문에 싣는다.
 
     별칭이 `/` · `..` 를 받으므로 경로 조각으로는 모든 space id 에 닿지 못한다 (#1191). 규칙 검사는
-    핸들러가 한다 — 거절도 운영자 감사 줄로 남게.
+    핸들러가 한다 — space 규칙 위반의 거절이 운영자 감사 줄로 남게. 본문 모양 검증의 거절
+    (모르는 키 · 타입 · 누락) 은 서비스 전에 답해 감사 줄이 남지 않는다
+    (tombstone 과 같은 기존 공백).
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
@@ -637,9 +639,9 @@ __all__ = [
     "AppendRequest",
     "LatestRequest",
     "ReadRequest",
+    "ReindexRequest",
     "SearchRequest",
     "TokenRegistry",
-    "ReindexRequest",
     "TombstoneRequest",
     "create_app",
     "on_worker",

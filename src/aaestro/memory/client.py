@@ -510,13 +510,21 @@ NO_ROUTE = "no_route"
 def _reindex_url(base: str) -> str:
     """재인덱싱 라우트 URL — 평범한 http(s) URL 이 아니면 ``CFG_001`` (받은 값은 싣지 않는다)."""
     try:
-        url = httpx.URL(f"{base}/v1/admin/reindex")
+        parsed = httpx.URL(base)
     # 메시지가 입력 URL 을 되비추므로 체인을 끊는다 (decision provider 의 base_url 과 같은 결)
     except httpx.InvalidURL:
         raise_detached(_bad_memory_url())
-    if url.scheme not in ("http", "https") or not url.host:
+    # userinfo 는 BasicAuth 로 운영자 Bearer 를 덮고 (에러 · 로그로도 샌다), query · fragment 는
+    # 뒤에 붙인 라우트 경로를 삼킨다 — 경로 접두 (`http://h/prefix`) 만 받는다
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.host
+        or parsed.userinfo
+        or "?" in base
+        or "#" in base
+    ):
         raise _bad_memory_url()
-    return str(url)
+    return f"{base}/v1/admin/reindex"
 
 
 def _bad_memory_url() -> AaestroError:

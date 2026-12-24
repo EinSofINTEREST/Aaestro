@@ -160,6 +160,10 @@ def test_memory_reindex_against_a_service_without_the_route_says_so(capsys, monk
         ("ftp://x", None),
         ("", None),
         ("http://", None),
+        # userinfo 는 Bearer 를 BasicAuth 로 덮고, query · fragment 는 라우트 경로를 삼킨다
+        ("http://localhost:pw@localhost:8090", None),
+        ("http://localhost:8090?x=1", None),
+        ("http://localhost:8090#f", None),
     ],
 )
 def test_memory_reindex_with_a_bad_memory_url_is_cfg_001_without_the_value(
@@ -181,6 +185,19 @@ def test_memory_reindex_with_a_bad_memory_url_is_cfg_001_without_the_value(
     body = json.loads(printed)
     assert (body["error_code"], body["field"]) == ("CFG_001", "memory_url")
     assert "localhost" not in printed and "ftp" not in printed
+
+
+def test_a_bad_memory_url_error_carries_no_cause():
+    """``InvalidURL`` 의 메시지는 URL 을 되비춘다 — 원인 체인이 남으면 traceback 으로 샌다."""
+    from aaestro.core.errors import AaestroError
+    from aaestro.memory.client import reindex_space
+
+    with pytest.raises(AaestroError) as caught:
+        reindex_space("http://localhost:bad", SPACE, token=ADMIN)
+
+    assert caught.value.code == "CFG_001"
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
 
 
 def _replying(body: bytes, media_type: str = "application/json"):
