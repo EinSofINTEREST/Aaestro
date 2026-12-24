@@ -13,21 +13,32 @@ run 종료 (같은 프로세스는 `RunService.on_run_ended`, direct 는 소유 
 from __future__ import annotations
 
 import asyncio
+import functools
 import hashlib
 import json
+import math
 import time
+import uuid
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
-from pydantic import BaseModel, ConfigDict, StrictStr, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
-from aaestro.core.agent import DEFAULT_TASK_TIMEOUT_S, TaskConfig, TaskStatus, steer_issuer_problem
+from aaestro.core.agent import (
+    DEFAULT_TASK_TIMEOUT_S,
+    DIRECT_RUN_PREFIX,
+    TaskConfig,
+    TaskStatus,
+    steer_issuer_problem,
+)
 from aaestro.core.channel import Identifier
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem, new_ulid
-from aaestro.core.manifest import AgentName
+from aaestro.core.manifest import AgentName, agent_name
+from aaestro.core.topology import NodeSpec
+from aaestro.orchestrator.compaction import SUMMARY_PROMPT_MAX_CHARS, summary_items
 from aaestro.orchestrator.owners import OPERATOR
 from aaestro.orchestrator.runstore import UNFINISHED_STATUSES
 from aaestro.orchestrator.sessions import (
@@ -40,10 +51,13 @@ from aaestro.orchestrator.sessions import (
     TurnState,
 )
 from aaestro.orchestrator.state import resolve_graph_state, state_fields
+from aaestro.orchestrator.summarizer import SUMMARY_TIMEOUT_S, StateSummarizer
 from aaestro.resilience import cancel_all_and_wait, outlast_thread
 from aaestro.runtime.deployments import DeploymentStatus
+from aaestro.runtime.direct import DIRECT_GRAPH
 
 if TYPE_CHECKING:
+    from aaestro.core.agent import TaskRequest, TaskResult
     from aaestro.orchestrator.runs import RunService
     from aaestro.runtime.direct import DirectDispatcher, DirectTask
 
@@ -60,14 +74,38 @@ MAX_SESSION_MESSAGE_CHARS = 16000
 REPLY_PREFIX = "reply:"
 """답 턴의 ``message_id`` 머리 — 두 프로세스가 같은 run 을 마무리해도 답은 한 번만 남는다."""
 
-RESERVED_MESSAGE_PREFIXES = (REPLY_PREFIX,)
+_Entries = list[dict[str, Any]]
+"""run 에 싣는 이력 항목들 — ``{"role", "text", "at"}``."""
+
+SUMMARY_PREFIX = "summary:"
+"""창 요약 턴의 ``message_id`` 머리 — ``summary:<덮은 마지막 anchor>``.
+같은 창을 두 프로세스가 접어도 요약 턴은 하나다."""
+
+RESERVED_MESSAGE_PREFIXES = (REPLY_PREFIX, SUMMARY_PREFIX)
+
+MAX_HISTORY_TURNS = 1000
+"""``history_turns`` 의 상한 — 창이 이보다 크면 접기가 사실상 돌지 않는다."""
+
+CARRY_EXCERPT_TURNS = 6
+"""옛 세션의 요약이 없을 때 새 세션 이력 맨 앞에 넘기는 마지막 턴 수."""
+
+MAX_CARRY_RETRIES = 4
+"""한 메시지의 넘기기 시도 · 닫힘 뒤 다시 읽기 상한 — 이어받은 세션 사슬 길이는 세지 않는다."""
+
+CARRY_NAMESPACE = uuid.UUID("5b1f3c9e-6a52-4d1e-9a3c-2f0e8b7d1165")
+"""이어받는 세션 id 의 uuid5 namespace — 같은 옛 세션은 늘 같은 새 id 다.
+동시에 넘겨도 새 세션은 하나만 생긴다."""
+
+SUMMARY_GRACE_S = 180.0
+"""닫힌 지 이만큼 지난 세션만 주기 확인이 요약을 다시 띄운다 — 닫은 프로세스가 아직 요약 중일 수
+있다 (요약 상한 120초 + 여유)."""
 
 DEFAULT_SESSION_STEERED_BY = "operator"
 
 Followup = Literal["steer", "new_run", "ignore"]
 MessageResult = Literal["submitted", "queued", "steered", "steer_unavailable", "ignored"]
 
-_HISTORY_ROLES = frozenset({TurnRole.USER, TurnRole.ASSISTANT, TurnRole.STEER, TurnRole.SUMMARY})
+_HISTORY_ROLES = frozenset({TurnRole.USER, TurnRole.ASSISTANT, TurnRole.STEER})
 _HISTORY_STATES = frozenset({TurnState.SUBMITTED, TurnState.STEERED, TurnState.DONE})
 _RESULT_OF_STATE: Mapping[TurnState, MessageResult] = {
     TurnState.QUEUED: "queued",
@@ -90,6 +128,10 @@ class SessionTarget(BaseModel):
     history_key: Identifier | None = None
     reply_key: Identifier | None = None
     result_key: Identifier | None = None
+    idle_close_s: float | None = Field(default=None, gt=0, strict=True, allow_inf_nan=False)
+    history_turns: int | None = Field(default=None, ge=1, le=MAX_HISTORY_TURNS, strict=True)
+    compactor: AgentName | None = None
+    compactor_template: Identifier | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> SessionTarget:
@@ -102,6 +144,12 @@ class SessionTarget(BaseModel):
         if self.history_key is not None and self.history_key == self.input_key:
             # 같은 키면 이력이 이번 메시지를 덮어 본문이 run 에 닿지 않는다
             raise ValueError("history_key must differ from input_key")
+        if (self.compactor is None) != (self.compactor_template is None):
+            raise ValueError("compactor and compactor_template go together")
+        if self.history_key is None and (
+            self.history_turns is not None or self.compactor is not None
+        ):
+            raise ValueError("history_turns and compactor need a history_key")
         return self
 
 
@@ -212,6 +260,8 @@ class SessionService:
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     """run id → 이 프로세스가 돌리는 direct 실행. 끝나면 스스로 빠진다."""
+    summaries: dict[str, asyncio.Task[None]] = field(default_factory=dict)
+    """세션 id (닫힌 세션 요약) · ``<세션 id>:window`` (창 요약) → 이 프로세스가 돌리는 요약."""
     _sweeper: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _unfinished: dict[str, tuple[str, Mapping[str, Any]]] = field(
         default_factory=dict, init=False, repr=False
@@ -222,6 +272,8 @@ class SessionService:
     생기면 그것을 본다."""
     _closing: bool = field(default=False, init=False, repr=False)
     """`close()` 가 시작됐다 — 그 뒤에 끝난 run 의 마무리가 큐를 새 run 으로 잇지 않는다."""
+    _window_failed: dict[str, int] = field(default_factory=dict, init=False, repr=False)
+    """세션 → 창 요약이 실패한 덮을 anchor. 같은 창은 덮을 턴이 늘 때까지 다시 묻지 않는다."""
 
     # --- 수명 -------------------------------------------------------------------
 
@@ -234,11 +286,16 @@ class SessionService:
         """Cancel the sweeper and every direct run this service owns, then wait for them."""
         self._closing = True
         sweeper, self._sweeper = self._sweeper, None
-        owned = [*([sweeper] if sweeper is not None else []), *self.tasks.values()]
+        owned = [
+            *([sweeper] if sweeper is not None else []),
+            *self.tasks.values(),
+            *self.summaries.values(),
+        ]
         try:
             failures = await cancel_all_and_wait(owned)
         finally:
             self.tasks.clear()
+            self.summaries.clear()
         for err in failures.values():
             log.warning("session task ended with an error while closing", exc_info=err)
 
@@ -284,6 +341,7 @@ class SessionService:
                     message="agent sessions need the direct task surface",
                     details={"field": "target.agent"},
                 )
+            self._check_agent_compactor(target)
             return target.model_dump(exclude_none=True)
         if self.runs is None:
             raise AaestroError(
@@ -305,7 +363,44 @@ class SessionService:
                     field=f"target.{name}",
                     reason="not_a_state_field",
                 )
+        if target.compactor is not None:
+            self._check_graph_compactor(
+                target.compactor, {agent_name(n.agent) for n in topology.spec.nodes if n.agent}
+            )
         return {**target.model_dump(exclude_none=True), "deployment": deployment}
+
+    def _check_graph_compactor(self, compactor: str, nodes: set[str]) -> None:
+        if self.direct is None:
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND,
+                code=ErrorCode.NF_001,
+                message="session compactors need the direct task surface",
+                details={"field": "target.compactor"},
+            )
+        if compactor not in nodes:
+            # 배포는 그래프의 노드 에이전트만 띄운다 — 그 밖의 에이전트는 부를 곳이 없다
+            raise _refused(
+                "session compactor is not an agent of the deployment",
+                field="target.compactor",
+                reason="not_in_deployment",
+            )
+
+    def _check_agent_compactor(self, target: SessionTarget) -> None:
+        """agent 대상의 요약 에이전트가 배포에서 해석되는가 — 레플리카 준비는 묻지 않는다."""
+        if target.compactor is None:
+            return
+        assert self.direct is not None  # noqa: S101 — 호출자가 확인했다
+        try:
+            self.direct.prepare(target.compactor, {}, TaskConfig(), deployment=target.deployment)
+        except AaestroError as err:
+            if err.code == ErrorCode.RT_009:
+                return
+            raise AaestroError(
+                category=err.category,
+                code=err.code,
+                message="session compactor is not deployed",
+                details={"field": "target.compactor"},
+            ) from err
 
     def _graph_deployment(self, graph: str, chosen: str | None) -> str:
         assert self.runs is not None  # noqa: S101 — 호출자가 확인했다
@@ -370,32 +465,104 @@ class SessionService:
     async def post(self, session_id: str, message: SessionMessage) -> MessageOutcome:
         """Take a message — 진행 중 run 이 있으면 ``followup`` 이 정하고, 없으면 큐에 넣어 잇는다.
 
+        조용한 세션 (``idle_close_s``) 은 닫고 이어받는 새 세션에 넣는다 — 응답의 ``session_id`` 가
+        그 세션이다. 닫힌 세션에 온 메시지는 이어받은 세션이 있으면 그쪽으로 간다.
+
         Raises:
-            AaestroError: ``NF_001`` (세션 없음), ``GRAPH_006`` (열려 있지 않음), 이 메시지의 제출
-                실패는 원래 오류 (세션은 막히지 않는다 — `advance`).
+            AaestroError: ``NF_001`` (세션 없음), ``GRAPH_006`` (열려 있지 않고 이어받은 세션도
+                없음), 이 메시지의 제출 실패는 원래 오류 (세션은 막히지 않는다 — `advance`).
         """
         session = await self.get(session_id)
-        if message.message_id is not None:
-            existing = await self._turn_by_message(session_id, message.message_id)
-            if existing is not None:
-                return self._outcome(existing, message, replayed=True)
-        if session.status != SessionStatus.OPEN:
-            raise _not_open(session)
-        active = session.active_run
+        carry_refused = False
+        visited = {session.session_id}
+        retries = 0
+        while retries < MAX_CARRY_RETRIES:
+            if message.message_id is not None:
+                existing = await self._turn_by_message(session.session_id, message.message_id)
+                if existing is not None:
+                    return self._outcome(existing, message, replayed=True)
+            if session.status == SessionStatus.OPEN and not carry_refused and self._quiet(session):
+                retries += 1
+                if not await self._carry(session):
+                    # 그 사이 활동 · run · 큐가 생겼거나 다른 쪽이 닫았다 — 다시 읽고 판단한다
+                    carry_refused = True
+                session = await self.get(session.session_id)
+                continue
+            if session.status != SessionStatus.OPEN:
+                # 사슬 길이는 세지 않는다 — 오래된 id 도 살아 있는 끝에 닿게, 순환만 막는다
+                session = await self._successor(session)
+                if session.session_id in visited:
+                    raise _not_open(session)
+                visited.add(session.session_id)
+                carry_refused = False
+                continue
+            try:
+                return self._outcome(await self._deliver(session, message), message)
+            except AaestroError as err:
+                if err.code != ErrorCode.GRAPH_006:
+                    raise
+                # 읽은 뒤 닫혔다 (다른 프로세스가 넘겼을 수 있다) — 이어받은 세션이 있으면 그쪽으로
+                reread = await self.get(session.session_id)
+                if reread.status == SessionStatus.OPEN:
+                    raise
+                retries += 1
+                session = reread
+        raise _not_open(session)
+
+    async def _deliver(self, session: SessionRecord, message: SessionMessage) -> SessionTurn:
+        session_id, active = session.session_id, session.active_run
         if active and message.followup == "ignore":
-            turn = await self._append(
+            return await self._append(
                 session_id, TurnRole.USER, message, TurnState.IGNORED, require_open=True
             )
-        elif active and message.followup == "steer":
-            turn = await self._steer(session, message)
-        else:
-            turn = await self._append(
-                session_id, TurnRole.USER, message, TurnState.QUEUED, require_open=True
-            )
-            if turn.state == TurnState.QUEUED:
-                await self.advance(session_id, raise_for=turn.seq)
-                turn = await self._turn(session_id, turn.seq)
-        return self._outcome(turn, message)
+        if active and message.followup == "steer":
+            return await self._steer(session, message)
+        turn = await self._append(
+            session_id, TurnRole.USER, message, TurnState.QUEUED, require_open=True
+        )
+        if turn.state == TurnState.QUEUED:
+            await self.advance(session_id, raise_for=turn.seq)
+            turn = await self._turn(session_id, turn.seq)
+        return turn
+
+    def _quiet(self, session: SessionRecord) -> bool:
+        """``idle_close_s`` 가 지나도록 활동이 없었는가 — 큐 · run 은 저장소가 넘길 때 다시 본다."""
+        idle = session.target.get("idle_close_s")
+        if idle is None or session.active_run:
+            return False
+        return self.clock() - session.last_activity >= float(idle)
+
+    async def _carry(self, old: SessionRecord) -> bool:
+        """조용한 세션을 닫고 이어받는 세션을 연다 — 이긴 쪽이 닫힌 세션의 요약을 띄운다."""
+        now = self.clock()
+        new = SessionRecord(
+            session_id=carry_id(old.session_id),
+            owner=old.owner,
+            created_by=old.created_by,
+            target=old.target,
+            created_at=now,
+            last_activity=now,
+        )
+        carried, canceled = await outlast_thread(
+            self.store.close_and_carry,
+            old.session_id,
+            new,
+            now=now,
+            expect_activity=old.last_activity,
+        )
+        if carried:
+            log.info("session carried over", session_id=old.session_id, carried_to=new.session_id)
+            # 취소가 왔어도 띄운다 — 띄우지 않으면 이 프로세스는 요약을 주기 확인에 늦게 맡긴다
+            self._own(old.session_id, functools.partial(self._summarize_closed, old.session_id))
+        if canceled:
+            raise asyncio.CancelledError
+        return carried
+
+    async def _successor(self, session: SessionRecord) -> SessionRecord:
+        found = await asyncio.to_thread(self.store.get, carry_id(session.session_id))
+        if found is None:
+            raise _not_open(session)
+        return found
 
     def _outcome(
         self, turn: SessionTurn, message: SessionMessage, *, replayed: bool = False
@@ -697,15 +864,178 @@ class SessionService:
             await asyncio.to_thread(self.store.release_active, session_id, run_id)
 
     async def _input(self, session_id: str, turn: SessionTurn) -> dict[str, Any]:
-        """run 입력 — 이번 메시지와 (선언했으면) 그 앞의 대화 이력."""
+        """run 입력 — 이번 메시지와 (선언했으면) 이어받은 앞 세션 · 창 요약 · 그 앞의 대화 이력.
+
+        이어받은 몫은 run 을 시작할 때마다 계산한다 — 저장하지 않으므로 앞 세션의 요약이 끝나면
+        다음 run 부터 발췌 대신 요약이 실린다.
+        """
         session = await self.get(session_id)
         target = session.target
         task_input: dict[str, Any] = {str(target["input_key"]): turn.text}
         history_key = target.get("history_key")
         if history_key is not None:
             turns = await asyncio.to_thread(self.store.turns, session_id)
-            task_input[str(history_key)] = _history(turns, before=turn.seq)
+            size = target.get("history_turns")
+            history = _history(turns, before=turn.seq, size=size)
+            task_input[str(history_key)] = [*await self._carried_or_none(session), *history]
+            if size is not None:
+                self._fold_window(session, turns, before=turn.seq, size=int(size))
         return task_input
+
+    async def _carried_or_none(self, session: SessionRecord) -> _Entries:
+        """run 입력의 이어받은 몫 — 앞 세션을 읽지 못하면 접두 없이 간다 (run 을 막지 않는다).
+
+        닫힌 세션 요약은 `_carried` 를 그대로 쓴다 — 거기서는 실패가 재시도 (CLOSED 유지) 여야 한다.
+        """
+        try:
+            return await self._carried(session)
+        except AaestroError as err:
+            log.warning(
+                "session carried history not loaded",
+                session_id=session.session_id,
+                error_code=err.code,
+            )
+            return []
+
+    async def _carried(self, session: SessionRecord) -> _Entries:
+        """이어받은 앞 세션의 몫 — 요약이 끝났으면 요약 하나, 아니면 마지막 몇 턴의 발췌."""
+        if not session.carried_from:
+            return []
+        prev = await asyncio.to_thread(self.store.get, session.carried_from)
+        if prev is None:
+            return []
+        if prev.status == SessionStatus.COMPACTED and prev.summary:
+            at = prev.closed_at if prev.closed_at is not None else prev.last_activity
+            return [{"role": str(TurnRole.SUMMARY), "text": prev.summary, "at": at}]
+        turns = await asyncio.to_thread(self.store.turns, prev.session_id)
+        return _history(turns, before=math.inf)[-CARRY_EXCERPT_TURNS:]
+
+    # --- 요약 -------------------------------------------------------------------
+
+    def _own(self, key: str, work: Callable[[], Awaitable[None]]) -> None:
+        """요약을 소유 태스크로 띄운다 — 같은 키가 이미 돌면 띄우지 않는다 (07 Async 5)."""
+        if self._closing or key in self.summaries:
+            return
+        self.summaries[key] = asyncio.create_task(self._owned(key, work), name=f"session-{key}")
+
+    async def _owned(self, key: str, work: Callable[[], Awaitable[None]]) -> None:
+        try:
+            await work()
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 — 기록하고 끝낸다, 닫힌 세션은 주기 확인이 다시 띄운다
+            log.warning("session summary task failed", session_key=key, error_code=_error_code(err))
+        finally:
+            if self.summaries.get(key) is asyncio.current_task():
+                del self.summaries[key]
+
+    def _summarizer(self, session: SessionRecord) -> tuple[StateSummarizer, NodeSpec] | None:
+        """세션 배포의 요약 에이전트 — 선언이 없으면 None."""
+        target = session.target
+        compactor, template = target.get("compactor"), target.get("compactor_template")
+        if compactor is None or template is None or self.direct is None:
+            return None
+        deployment = target.get("deployment")
+        runtime = _DeploymentRuntime(
+            self.direct, str(compactor), None if deployment is None else str(deployment)
+        )
+        graph = str(target.get("graph") or DIRECT_GRAPH)
+        return (
+            StateSummarizer(runtime, graph, SUMMARY_TIMEOUT_S),
+            NodeSpec(id=str(template), agent=str(compactor)),
+        )
+
+    async def _summarize(self, session: SessionRecord, entries: _Entries) -> str:
+        """요약 에이전트를 한 번 부른다 — 턴 글은 변수 ``items`` 로만 간다 (데이터)."""
+        plan = self._summarizer(session)
+        assert plan is not None  # noqa: S101 — 호출자가 확인했다
+        summarizer, node = plan
+        # direct run id — 요약은 어느 run 도 아니다 (run space · run 기록에 닿지 않는다)
+        run_id = f"{DIRECT_RUN_PREFIX}{new_ulid()}"
+        return await summarizer.summarize(node, entries, run_id=run_id, trace_id=run_id)
+
+    async def _summarize_closed(self, session_id: str) -> None:
+        """닫힌 세션을 요약으로 접는다 — 기록은 조건부 갱신이라 둘이 돌아도 하나만 남는다."""
+        session = await asyncio.to_thread(self.store.get, session_id)
+        if session is None or session.status != SessionStatus.CLOSED:
+            return
+        if self._summarizer(session) is None:
+            return
+        turns = await asyncio.to_thread(self.store.turns, session_id)
+        entries = _newest_within([*await self._carried(session), *_history(turns, before=math.inf)])
+        if not entries:
+            return
+        try:
+            text = await self._summarize(session, entries)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 — 실패도 기록한다 (다음 세션은 발췌로 간다)
+            log.warning(
+                "session summary failed",
+                session_id=session_id,
+                error_code=_error_code(err),
+                exc_info=err,
+            )
+            await asyncio.to_thread(
+                self.store.set_summary,
+                session_id,
+                "",
+                SessionStatus.COMPACTION_FAILED,
+                expect=SessionStatus.CLOSED,
+            )
+            return
+        stored = await asyncio.to_thread(
+            self.store.set_summary,
+            session_id,
+            text,
+            SessionStatus.COMPACTED,
+            expect=SessionStatus.CLOSED,
+        )
+        log.info(
+            "session summarized", session_id=session_id, summary_chars=len(text), stored=stored
+        )
+
+    def _fold_window(
+        self, session: SessionRecord, turns: Sequence[SessionTurn], *, before: int, size: int
+    ) -> None:
+        """창 밖으로 밀린 턴이 충분하면 요약 한 건으로 접는다 — 기다리지 않는다."""
+        if self._summarizer(session) is None:
+            return
+        plan = _fold_plan(turns, before=before, size=size)
+        sid = session.session_id
+        if plan is None or self._window_failed.get(sid) == plan[1]:
+            # shortcut: 실패한 창은 덮을 턴이 늘 때까지 다시 묻지 않는다 — 실패가 이어지면 run 마다
+            # 한 번이 아니라 새 턴이 창을 밀 때마다 한 번이다. 실패가 잦으면 시간 backoff 를 더한다
+            return
+        entries, cutoff = plan
+        self._own(f"{sid}:window", functools.partial(self._fold, session, entries, cutoff))
+
+    async def _fold(self, session: SessionRecord, entries: _Entries, cutoff: int) -> None:
+        sid = session.session_id
+        try:
+            text = await self._summarize(session, entries)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:  # noqa: BLE001 — 창 요약 실패는 run 을 막지 않는다 (잘라낸다)
+            self._window_failed[sid] = cutoff
+            log.warning(
+                "session window summary failed",
+                session_id=sid,
+                error_code=_error_code(err),
+                exc_info=err,
+            )
+            return
+        self._window_failed.pop(sid, None)
+        await asyncio.to_thread(
+            self.store.append_turn,
+            sid,
+            TurnRole.SUMMARY,
+            text,
+            message_id=f"{SUMMARY_PREFIX}{cutoff}",
+            state=TurnState.DONE,
+            require_open=True,
+        )
+        log.info("session window summarized", session_id=sid, summary_chars=len(text))
 
     # --- run 종료 ---------------------------------------------------------------
 
@@ -813,6 +1143,14 @@ class SessionService:
         # 큐 진행은 `advance` 가 열린 세션에서만 한다
         sessions = await asyncio.to_thread(self.store.list)
         for session in sessions:
+            try:
+                await self._resummarize(session)
+            except Exception as err:  # noqa: BLE001 — 한 세션의 실패가 다른 세션을 막지 않는다
+                log.warning(
+                    "session summary not restarted",
+                    session_id=session.session_id,
+                    error_code=_error_code(err),
+                )
             if not session.active_run:
                 continue
             try:
@@ -830,6 +1168,23 @@ class SessionService:
                 log.warning(
                     "session queue not advanced", session_id=session_id, error_code=_error_code(err)
                 )
+
+    async def _resummarize(self, session: SessionRecord) -> None:
+        """닫혀 넘어간 세션의 요약이 이 프로세스에서 돌지 않고 유예가 지났으면 다시 띄운다.
+
+        닫은 프로세스가 요약 중일 수 있어 유예를 둔다 — 겹쳐 돌아도 기록은 하나만 남는다.
+        """
+        sid = session.session_id
+        if (
+            session.status != SessionStatus.CLOSED
+            or sid in self.summaries
+            or self._summarizer(session) is None
+            or self.clock() - (session.closed_at or 0.0) < SUMMARY_GRACE_S
+        ):
+            return
+        if await asyncio.to_thread(self.store.get, carry_id(sid)) is None:
+            return
+        self._own(sid, functools.partial(self._summarize_closed, sid))
 
     async def _check_active(self, session: SessionRecord) -> None:
         run_id, sid = session.active_run, session.session_id
@@ -882,24 +1237,122 @@ class SessionService:
             await self.sleep(SESSION_SWEEP_INTERVAL_S)
 
 
-def _history(turns: Sequence[SessionTurn], *, before: int) -> list[dict[str, Any]]:
-    """``before`` 턴 앞의 대화 — steer · 답은 그 run 의 user 턴 바로 뒤에 놓는다.
+def carry_id(session_id: str) -> str:
+    """이어받는 세션의 id — 옛 세션에서 유도한다 (같은 옛 세션은 늘 같은 id)."""
+    return str(uuid.uuid5(CARRY_NAMESPACE, session_id))
 
-    답 턴은 run 이 끝날 때 덧붙어 seq 가 그동안 큐에 선 메시지보다 크다 — seq 순서만 쓰면 큐에서
-    기다린 메시지의 이력에서 바로 앞 run 의 답이 빠진다.
+
+@dataclass(frozen=True)
+class _DeploymentRuntime:
+    """세션 배포의 요약 에이전트를 부르는 노드 런타임 — direct 와 같은 라우팅 (배포 · 레플리카).
+
+    태스크 (``node_id`` = 요약 템플릿) 는 요약기가 만든 그대로 그 레플리카의 Control API 로 보낸다.
+    shortcut: 취소를 지원하지 않는다 — 요약 timeout 뒤에도 원격 태스크는 자기 마감까지 돈다.
+    """
+
+    direct: DirectDispatcher
+    agent: str
+    deployment: str | None
+
+    async def invoke(self, node: NodeSpec, task: TaskRequest) -> TaskResult:
+        routed = self.direct.prepare(
+            self.agent, task.input, task.config, deployment=self.deployment
+        )
+        return await routed.client.invoke(task)
+
+
+def _ordered(
+    turns: Sequence[SessionTurn], *, before: float
+) -> tuple[list[tuple[int, SessionTurn]], SessionTurn | None]:
+    """``before`` 앞의 대화를 (anchor, 턴) 순서로, 그리고 가장 최근 창 요약 턴.
+
+    steer · 답은 그 run 의 user 턴 바로 뒤에 놓는다 — 답 턴은 run 이 끝날 때 덧붙어 seq 가 그동안
+    큐에 선 메시지보다 크다. 창 요약 (``summary:<cutoff>``) 이 덮은 anchor 이하의 턴은 빠진다.
     """
     anchors = {
         t.run_id: t.seq
         for t in turns
         if t.role == TurnRole.USER and t.run_id and t.state in _HISTORY_STATES
     }
-    kept = [t for t in turns if t.role in _HISTORY_ROLES and t.state in _HISTORY_STATES]
-    ordered = sorted(kept, key=lambda t: (anchors.get(t.run_id, t.seq), t.seq))
-    return [
-        {"role": str(t.role), "text": t.text, "at": t.at}
-        for t in ordered
-        if anchors.get(t.run_id, t.seq) < before
+    summary, cutoff = None, 0
+    for t in turns:
+        covered = _summary_cutoff(t)
+        if covered is not None and cutoff <= covered < before:
+            summary, cutoff = t, covered
+    kept = [
+        (anchors.get(t.run_id, t.seq), t)
+        for t in turns
+        if t.role in _HISTORY_ROLES and t.state in _HISTORY_STATES
     ]
+    ordered = sorted(kept, key=lambda pair: (pair[0], pair[1].seq))
+    return [(a, t) for a, t in ordered if cutoff < a < before], summary
+
+
+def _summary_cutoff(turn: SessionTurn) -> int | None:
+    if turn.role != TurnRole.SUMMARY or turn.state != TurnState.DONE:
+        return None
+    mid = turn.message_id or ""
+    tail = mid.removeprefix(SUMMARY_PREFIX)
+    return int(tail) if mid.startswith(SUMMARY_PREFIX) and tail.isdigit() else None
+
+
+def _entry(turn: SessionTurn) -> dict[str, Any]:
+    return {"role": str(turn.role), "text": turn.text, "at": turn.at}
+
+
+def _history(turns: Sequence[SessionTurn], *, before: float, size: int | None = None) -> _Entries:
+    """run 에 실을 이력 — [창 요약] + 덮이지 않은 턴 (``size`` 면 마지막 그만큼)."""
+    kept, summary = _ordered(turns, before=before)
+    if size is not None:
+        kept = kept[-size:]
+    return ([_entry(summary)] if summary else []) + [_entry(t) for _, t in kept]
+
+
+def _item_chars(entry: dict[str, Any]) -> int:
+    return len(summary_items([entry])[0])
+
+
+def _fold_plan(
+    turns: Sequence[SessionTurn], *, before: float, size: int
+) -> tuple[_Entries, int] | None:
+    """창 밖으로 밀린 턴을 접을 요약 입력과 덮을 마지막 anchor — 접을 것이 모자라면 None.
+
+    run 단위 (같은 anchor 의 user · steer · 답) 로만 접는다 — 창에 걸친 run 은 남긴다. 총량 상한을
+    넘으면 오래된 쪽부터 상한까지만 접고 나머지는 다음 접기가 잇는다. 예외는 run 하나가 앞선 요약과
+    함께 상한을 넘는 경우다 — 그 run 의 오래된 턴은 요약에 실리지 않고 덮인다 (잃는다).
+    """
+    kept, summary = _ordered(turns, before=before)
+    out, window = kept[:-size], kept[-size:]
+    if len(out) < max(2, size):
+        return None
+    in_window = {anchor for anchor, _ in window}
+    groups: dict[int, _Entries] = {}
+    for anchor, turn in out:
+        if anchor not in in_window:
+            groups.setdefault(anchor, []).append(_entry(turn))
+    entries = [_entry(summary)] if summary else []
+    total, cutoff = sum(map(_item_chars, entries)), None
+    for anchor, group in groups.items():
+        added = sum(map(_item_chars, group))
+        if total + added > SUMMARY_PROMPT_MAX_CHARS:
+            if cutoff is None:
+                # 앞선 요약은 늘 남긴다 — 빠지면 cutoff 앞 대화가 요약에서도 이력에서도 사라진다.
+                # shortcut: 상한을 넘는 run 하나의 오래된 턴은 요약 없이 덮인다, 잃지 않으려면
+                # run 안에서 나누어 접는다 (anchor 보다 잘게 덮을 cutoff 가 필요하다)
+                kept_run = _newest_within(group, budget=SUMMARY_PROMPT_MAX_CHARS - total)
+                entries, cutoff = [*entries, *kept_run], anchor
+            break
+        entries, total, cutoff = [*entries, *group], total + added, anchor
+    return None if cutoff is None else (entries, cutoff)
+
+
+def _newest_within(entries: _Entries, *, budget: int = SUMMARY_PROMPT_MAX_CHARS) -> _Entries:
+    """요약 입력 — 항목마다 자른 길이로 재서 ``budget`` 안의 최신 쪽만."""
+    total, start = 0, len(entries)
+    while start > 0 and total + _item_chars(entries[start - 1]) <= budget:
+        start -= 1
+        total += _item_chars(entries[start])
+    return entries[start:]
 
 
 def session_view(record: SessionRecord) -> dict[str, Any]:
@@ -931,11 +1384,13 @@ def turn_view(turn: SessionTurn) -> dict[str, Any]:
     }
 
 
-def turns_view(turns: Sequence[SessionTurn]) -> list[dict[str, Any]]:
+def turns_view(turns: Sequence[SessionTurn]) -> _Entries:
     return [turn_view(turn) for turn in turns]
 
 
 __all__ = [
+    "CARRY_EXCERPT_TURNS",
+    "MAX_HISTORY_TURNS",
     "MAX_SESSION_MESSAGE_CHARS",
     "SESSION_CLAIM_GRACE_S",
     "SESSION_SWEEP_INTERVAL_S",
@@ -944,6 +1399,7 @@ __all__ = [
     "SessionMessage",
     "SessionService",
     "SessionTarget",
+    "carry_id",
     "session_view",
     "turn_view",
 ]

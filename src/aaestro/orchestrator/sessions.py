@@ -134,7 +134,12 @@ class SessionStore(Protocol):
     def release_active(self, session_id: str, run_id: str) -> bool: ...
     def close_session(self, session_id: str, *, now: float) -> bool: ...
     def close_and_carry(
-        self, session_id: str, new_record: SessionRecord, *, now: float
+        self,
+        session_id: str,
+        new_record: SessionRecord,
+        *,
+        now: float,
+        expect_activity: float | None = None,
     ) -> bool: ...
     def set_summary(
         self, session_id: str, summary: str, status: SessionStatus, *, expect: SessionStatus
@@ -332,8 +337,21 @@ class InMemorySessionStore:
             ]
             return True
 
-    def close_and_carry(self, session_id: str, new_record: SessionRecord, *, now: float) -> bool:
-        """열린 옛 세션을 닫고 이어받는 새 세션을 만든다 — 둘 다 되거나 둘 다 안 된다."""
+    def close_and_carry(
+        self,
+        session_id: str,
+        new_record: SessionRecord,
+        *,
+        now: float,
+        expect_activity: float | None = None,
+    ) -> bool:
+        """열린 옛 세션을 닫고 이어받는 새 세션을 만든다 — 둘 다 되거나 둘 다 안 된다.
+
+        옛 세션에 도는 run 이나 큐에 선 턴이 있으면 닫지 않는다 — 조용한지 본 뒤 그 사이 다른
+        프로세스가 메시지를 넣었으면 그 메시지가 닫힌 세션에 갇히지 않게 (#1165).
+        ``expect_activity`` 를 주면 마지막 활동이 그 값일 때만 닫는다 — 판정 뒤 처리돼 끝난
+        활동이 있는 세션을 닫지 않게.
+        """
         carried = dataclasses.replace(new_record, carried_from=session_id)
         _check_record(carried)
         with self._lock:
@@ -341,6 +359,9 @@ class InMemorySessionStore:
             if (
                 old is None
                 or old.status != SessionStatus.OPEN
+                or old.active_run
+                or (expect_activity is not None and old.last_activity != expect_activity)
+                or any(t.state == TurnState.QUEUED for t in self._turns[session_id])
                 or carried.session_id in self._sessions
             ):
                 return False
@@ -634,8 +655,19 @@ class SqliteSessionStore:
             )
             return True
 
-    def close_and_carry(self, session_id: str, new_record: SessionRecord, *, now: float) -> bool:
-        """열린 옛 세션을 닫고 이어받는 새 세션을 만든다 — 둘 다 되거나 둘 다 안 된다."""
+    def close_and_carry(
+        self,
+        session_id: str,
+        new_record: SessionRecord,
+        *,
+        now: float,
+        expect_activity: float | None = None,
+    ) -> bool:
+        """열린 옛 세션을 닫고 이어받는 새 세션을 만든다 — 둘 다 되거나 둘 다 안 된다.
+
+        도는 run · 큐에 선 턴이 있거나 마지막 활동이 ``expect_activity`` 와 다르면 닫지 않는다
+        (메모리 저장소와 같다).
+        """
         carried = dataclasses.replace(new_record, carried_from=session_id)
         _check_record(carried)
         with self._transaction("session could not be carried over", session_id=session_id) as conn:
@@ -646,8 +678,20 @@ class SqliteSessionStore:
             if taken is not None:
                 return False
             closed = conn.execute(
-                "UPDATE sessions SET status = ?, closed_at = ? WHERE session_id = ? AND status = ?",
-                (SessionStatus.CLOSED, now, session_id, SessionStatus.OPEN),
+                "UPDATE sessions SET status = ?, closed_at = ? "
+                "WHERE session_id = ? AND status = ? AND active_run = '' "
+                "AND (? IS NULL OR last_activity = ?) AND NOT EXISTS "
+                "(SELECT 1 FROM session_turns WHERE session_id = ? AND state = ?)",
+                (
+                    SessionStatus.CLOSED,
+                    now,
+                    session_id,
+                    SessionStatus.OPEN,
+                    expect_activity,
+                    expect_activity,
+                    session_id,
+                    TurnState.QUEUED,
+                ),
             )
             if closed.rowcount == 0:
                 return False
