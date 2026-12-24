@@ -290,7 +290,7 @@ append() ──▶ 저장 (즉시 commit) ──▶ 인덱싱 큐 ──▶ embe
 1. 저장과 인덱싱 분리 — append 는 embedding 완료를 기다리지 않는다
 2. **Eventual consistency 명시**: 방금 저장한 항목은 검색에 즉시 안 나올 수 있다 —
    같은 태스크 안에서 self-read 가 필요한 데이터는 memory 가 아니라 작업 컨텍스트로
-3. 인덱싱 실패는 재시도 (retry policy) — 누적 실패 시 `MEM_003` + 메트릭 경보
+3. 인덱싱 실패는 재시도 (retry policy) — 누적 실패 시 `MEM_003` + 메트릭 경보. 임베더의 예상 밖 예외도 `MEM_003` 실패로 센다
 4. `aaestro memory-reindex <space>` (관리 라우트 `POST /v1/admin/reindex`, 본문 `{"space": <space id>}` — 별칭이 `/` 를 받아 경로로는 닿지 않는다, 운영자 자격) — 손상 복구용 전체 재인덱싱: 서비스의 현재 임베더로 다시 만든다. embedding 모델 교체는 이 명령이 아니라 memoryset version bump + 재시작 warm-up 이 전체를 다시 색인한다
 5. **저장소 · 색인 · 색인 큐는 단일 worker 스레드에서 직렬로 만진다** (#1039 · #1032, `memory/http.py`
    `on_worker`): 라우트의 저장소 호출과 색인 루프의 drain 이 같은 스레드 하나를 쓰고 이벤트 루프는

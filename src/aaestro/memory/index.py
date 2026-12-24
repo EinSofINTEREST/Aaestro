@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 
 import structlog
 
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, raise_detached
 from aaestro.memory.embedding import HashEmbedder, cosine, tokenize
 from aaestro.memory.telemetry import IndexTelemetry
 
@@ -134,7 +134,7 @@ class SpaceIndex:
             )
 
         texts = split_chunks(entry.content, spec)
-        vectors = self.embedder.embed(texts)
+        vectors = self._embed(texts)
         for ordinal, (text, vector) in enumerate(zip(texts, vectors, strict=True)):
             self.chunks.append(
                 Chunk(
@@ -146,6 +146,33 @@ class SpaceIndex:
                 )
             )
         self.metadata[entry.entry_id] = (entry.kind, entry.tags)
+
+    def _embed(self, texts: Sequence[str]) -> tuple[tuple[float, ...], ...]:
+        """임베더 호출 — 예상 밖 예외도 MEM_003 으로 바꿔 큐가 실패로 센다.
+
+        예외 문자열은 입력을 되비출 수 있어 종류 이름만 싣고 원인 체인을 끊는다.
+        """
+        try:
+            vectors = self.embedder.embed(texts)
+        except (AaestroError, MemoryError):
+            raise
+        except Exception as err:  # noqa: BLE001
+            raise_detached(
+                index_error(
+                    ErrorCode.MEM_003,
+                    "embedding failed",
+                    space=self.space,
+                    cause=type(err).__name__,
+                )
+            )
+        if len(vectors) != len(texts):
+            raise index_error(
+                ErrorCode.MEM_003,
+                "embedding failed",
+                space=self.space,
+                cause="vector_count_mismatch",
+            )
+        return vectors
 
     def remove(self, entry_id: str) -> None:
         """항목의 색인을 제거한다 — 재인덱싱/retention 경로에서 쓴다."""
@@ -190,7 +217,7 @@ class SpaceIndex:
             Hits ranked best-first, deduplicated to one per entry.
         """
         candidates = self._candidates(kinds, tags) - exclude
-        (query_vector,) = self.embedder.embed([query])
+        (query_vector,) = self._embed([query])
 
         best: dict[str, float] = {}
         for chunk in self.chunks:
