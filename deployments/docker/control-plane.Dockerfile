@@ -4,10 +4,13 @@
 # Docker 소켓을 마운트해야 한다 — **그 마운트는 호스트 root 와 같은 권한이다** (runbooks/site.md).
 # 프로세스는 non-root 로 돌고, 소켓 접근은 운영자가 docker 그룹 gid 를 `group_add` 로 준다.
 ARG BASE_TAG=0.1.0
+FROM aaestro/runtime-wheels:${BASE_TAG} AS wheels
 FROM aaestro/runtime-common:${BASE_TAG}
 
 USER root
-RUN pip install "$(ls /wheels/aaestro-*.whl)[control]"
+# control plane 은 전체 설치 — allowlist 로 자르지 않는다
+RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
+    pip install "$(ls /wheels/aaestro-*.whl)[control]"
 
 # 저장소 (run · 배포 · 권한 · 재료 · 빌드, sqlite) 의 자리 — named volume 은 마운트 지점의 소유권을
 # 물려받으므로 이미지 안에 uid 1000 소유로 만들어 둔다

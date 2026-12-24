@@ -79,3 +79,14 @@ def test_the_base_target_builds_runtime_common_before_agent_base():
 
     assert "runtime-common.Dockerfile" in built, f"{BASE_TARGET} 가 runtime-common 을 굽지 않는다"
     assert built.index("runtime-common.Dockerfile") < built.index("agent-base.Dockerfile")
+
+
+def test_the_base_target_builds_the_wheels_stage_first():
+    """#434 — 역할 이미지가 `FROM aaestro/runtime-wheels` 로 휠을 읽는다 — 먼저 굽는다."""
+    _, recipe = targets()[BASE_TARGET]
+    built = " ".join(recipe)
+
+    wheels = next(line for line in recipe if "aaestro/runtime-wheels:" in line)
+    assert "--target wheels" in " ".join(recipe[recipe.index(wheels) : recipe.index(wheels) + 2])
+    assert built.index("runtime-wheels") < built.index("aaestro/runtime-common:")
+    assert built.index("runtime-wheels") < built.index("agent-base.Dockerfile")

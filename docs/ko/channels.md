@@ -233,7 +233,8 @@ python -m aaestro.channels
 ### 이미지
 
 `make build` 가 `deployments/docker/channel-gateway.Dockerfile` 로 `aaestro/channel-gateway:<IMAGE_TAG>` 를
-굽는다 (`runtime-common` 에 `channels` extra). uid 1000 으로 돌고 진입점은 `python -m aaestro.channels`,
+굽는다 (`runtime-common` 에 `channels` extra — 이미지에는 `deployments/docker/image-sources.toml` 의
+`[channels]` 에 적힌 aaestro 소스만 남는다). uid 1000 으로 돌고 진입점은 `python -m aaestro.channels`,
 이미지 기본 env 는 `AAESTRO_REPO_ROOT=/repo` · `AAESTRO_CHANNEL_STORE=/var/lib/aaestro/channels.db` 다.
 
 - 저장소 (선언) 를 `/repo` 에 읽기 전용으로 마운트한다. 게이트웨이는 읽기만 한다.

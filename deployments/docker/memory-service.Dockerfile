@@ -6,10 +6,14 @@
 # runtime-common 의 같은 휠을 쓴다 — 갈라두면 memory 와 agentd 가 서로 다른 버전을 실행하게
 # 된다. 에이전트 몫 (a2a · mcp · 모델 SDK) 은 싣지 않는다 (#433)
 ARG BASE_TAG=0.1.0
+FROM aaestro/runtime-wheels:${BASE_TAG} AS wheels
 FROM aaestro/runtime-common:${BASE_TAG}
 
 USER root
-RUN pip install "$(ls /wheels/aaestro-*.whl)[memory]"
+RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
+    --mount=type=bind,source=deployments/docker,target=/src/docker \
+    pip install "$(ls /wheels/aaestro-*.whl)[memory]" \
+    && python /src/docker/prune_image_sources.py memory
 
 # 토큰을 쓸 자리를 **이미지 안에** uid 1000 소유로 만들어 둔다: named volume 은
 # 마운트 지점의 소유권을 물려받으므로, 없으면 root 소유로 생겨 쓰지 못한다

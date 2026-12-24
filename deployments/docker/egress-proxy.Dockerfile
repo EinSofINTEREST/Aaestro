@@ -6,10 +6,14 @@
 # runtime-common 의 같은 휠을 쓴다 — 갈라두면 agentd 와 프록시가 서로 다른 판정 클라이언트를
 # 실행하게 된다. 에이전트 몫 (a2a · mcp · 모델 SDK) 은 싣지 않는다 (#433)
 ARG BASE_TAG=0.1.0
+FROM aaestro/runtime-wheels:${BASE_TAG} AS wheels
 FROM aaestro/runtime-common:${BASE_TAG}
 
 USER root
-RUN pip install "$(ls /wheels/aaestro-*.whl)[egress]"
+RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
+    --mount=type=bind,source=deployments/docker,target=/src/docker \
+    pip install "$(ls /wheels/aaestro-*.whl)[egress]" \
+    && python /src/docker/prune_image_sources.py egress
 USER 1000:1000
 
 # 8080: CONNECT 터널 / 8081: provider 종단

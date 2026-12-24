@@ -252,7 +252,8 @@ python -m aaestro.channels
 ### Image
 
 `make build` builds `aaestro/channel-gateway:<IMAGE_TAG>` from `deployments/docker/channel-gateway.Dockerfile`
-(`runtime-common` plus the `channels` extra). The image runs as uid 1000 with
+(`runtime-common` plus the `channels` extra; only the aaestro sources listed under `[channels]` in
+`deployments/docker/image-sources.toml` remain in the image). The image runs as uid 1000 with
 `python -m aaestro.channels` as the entrypoint and these defaults: `AAESTRO_REPO_ROOT=/repo` and
 `AAESTRO_CHANNEL_STORE=/var/lib/aaestro/channels.db`.
 

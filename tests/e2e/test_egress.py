@@ -51,7 +51,7 @@ from tests.e2e.test_a2a_access import CALL as PEER_CALL
 from tests.e2e.test_a2a_access import FORWARD, FORWARDER, run_in
 from tests.e2e.test_memory_access import CALL as MEMORY_CALL
 from tests.e2e.test_memory_access import MEMORY, MEMORY_ALIAS, memory_ready, start_memory
-from tests.e2e.test_stack import docker, requires_docker
+from tests.e2e.test_stack import build_base_images, docker, requires_docker
 from tests.fixtures.keys import PLANNER, RESEARCH_PIPELINE, RESEARCHER, WRITER
 
 pytestmark = [pytest.mark.e2e, requires_docker]
@@ -252,6 +252,7 @@ def remove_sidecars() -> None:
 
 
 def build_proxy_image() -> None:
+    build_base_images()  # 프록시 이미지가 FROM 하는 휠 · runtime-common 을 먼저 굽는다 (#434)
     docker(
         "build", "-t", "aaestro/egress-proxy:0.1.0",
         "-f", str(REPO_ROOT / "deployments" / "docker" / "egress-proxy.Dockerfile"), str(REPO_ROOT),

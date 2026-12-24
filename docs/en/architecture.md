@@ -187,4 +187,4 @@ Client → Control Plane → Orchestrator (StateGraph)
 | Memory & index | SQLite + sqlite-vec/FTS5 (dev) → PostgreSQL + pgvector (prod) |
 | Observability | structlog, prometheus-client |
 | Quality | ruff, mypy, pytest (+ testcontainers) |
-| Images | `aaestro/runtime-common` (common dependencies + the framework wheel); `agent-base`, `egress-proxy`, `memory-service` add only their pyproject extra (`[agent]`, `[egress]`, `[memory]`) from the same wheel. The control plane installs `[control]` |
+| Images | `aaestro/runtime-common` (common third-party dependencies only — no aaestro source); the framework wheel is built in a separate `wheels` stage (`aaestro/runtime-wheels`) and `agent-base`, `egress-proxy`, `memory-service`, `channel-gateway` install it through a BuildKit bind mount with only their pyproject extra (`[agent]`, `[egress]`, `[memory]`, `[channels]`), then delete every aaestro file outside their allowlist (`deployments/docker/image-sources.toml`). The control plane installs `[control]` in full |

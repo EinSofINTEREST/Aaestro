@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from tests.fixtures.import_contract import (
     REPO_ROOT,
+    assert_allowlist_matches_closure,
     assert_dependencies_classified,
+    assert_forbidden_disjoint_from_image,
     assert_no_forbidden_imports,
     modules_of,
 )
@@ -71,6 +73,17 @@ ALLOWED_DEPENDENCIES = {
 # 이 역할 이미지가 설치하는 pyproject extra (#433)
 EXTRA = "agent"
 FORBIDDEN = (*FORBIDDEN_INTERNAL, *modules_of(FORBIDDEN_DEPENDENCIES))
+# 실리는 aaestro 소스는 deployments/docker/image-sources.toml 이 정한다 (#434)
+ROLE = "agent"
+
+
+def test_image_sources_match_the_import_closure() -> None:
+    assert_allowlist_matches_closure(ROLE)
+
+
+def test_forbidden_modules_are_not_in_the_image_sources() -> None:
+    # 금지 목록은 allow 의 사본이 아니다 — toml 에 한 줄 더해 통과시키는 길을 막는다
+    assert_forbidden_disjoint_from_image(ROLE, FORBIDDEN_INTERNAL)
 
 
 def test_every_runtime_dependency_is_classified() -> None:
@@ -78,7 +91,7 @@ def test_every_runtime_dependency_is_classified() -> None:
 
 
 def _run(body: str) -> None:
-    assert_no_forbidden_imports(body, FORBIDDEN)
+    assert_no_forbidden_imports(body, FORBIDDEN, role=ROLE)
 
 
 def test_import_agentd_main_loads_no_server_module() -> None:
