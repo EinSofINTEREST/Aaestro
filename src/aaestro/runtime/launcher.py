@@ -477,45 +477,67 @@ class AgentLauncher:
                     lookup_failed, late_cancel = err.__cause__ or err, True
                 if chosen is None:
                     chosen = found
-            reserved = self._admitted.pop((deployment, agent, replica), None)
-            if reserved is not None and not started:
-                # 고른 이름이 있으면 조회 실패는 정리 추적과 무관하다 — 포트 판정만 다시 묻는다
-                failure = lookup_failed if chosen is None else None
-                if chosen is not None:
-                    try:
-                        self._settle(reserved, deployment=deployment, replica=replica, name=chosen)
-                    except Exception as err:  # noqa: BLE001 — 아래 기동 기록 정리를 막지 않는다
-                        failure = err
-                if failure is not None:
-                    log.warning(
-                        "failed launch cleanup not tracked; name lookup failed",
-                        deployment_id=deployment,
-                        agent=agent,
-                        replica=replica,
-                        error=type(failure).__name__,
-                    )
             try:
-                for port in releasing:
-                    # 조회가 넘어졌으면 (None) 예전처럼 다시 묻는다 — 또 넘어지면 포트를 미룬다
-                    self.release_if_unowned(deployment, agent, replica, port, name=found)
-                if not replacing:
-                    # 교체는 실패하면 원래 레플리카가 같은 포트로 돌아오므로 판정하지 않는다 (#676)
-                    self._retry_deferred_ports()
-            finally:
-                # 포트 정리가 넘어져도 기동 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영 미뤄진다
-                self._starting[slot] -= 1
-                if not self._starting[slot]:
-                    del self._starting[slot]
-                    # 정지가 미뤄 둔 토큰 해제 — 기동이 실패 · 취소돼 남은 레플리카가 없으면
-                    # 여기서 끝낸다. 재시작 교체의 실패는 정지가 미룬 것이 아니므로 토큰을
-                    # 지키고 원래 레플리카가 되돌아온다
-                    if slot in self._forget_deferred:
-                        self._forget_deferred.discard(slot)
-                        if not self.replicas_of(agent, deployment=deployment):
-                            self._forget(deployment, agent, manifest)
-                    elif not started and not replacing and self._token_unheld(deployment, agent):
-                        # 첫 기동이 취소 · 실패했고 되감기가 멈출 레플리카도 없다 — 발급만 남은 토큰
-                        self.issuer.forget(deployment, agent)
+                reserved = self._admitted.pop((deployment, agent, replica), None)
+                if reserved is not None and not started:
+                    # 고른 이름이 있으면 조회 실패는 정리 추적과 무관하다 — 포트만 미룬다
+                    failure = lookup_failed if chosen is None else None
+                    if chosen is not None:
+                        try:
+                            self._settle(
+                                reserved, deployment=deployment, replica=replica, name=chosen
+                            )
+                        except Exception as err:  # noqa: BLE001 — 기동 기록 정리를 막지 않는다
+                            failure = err
+                    if failure is not None:
+                        log.warning(
+                            "failed launch cleanup not tracked; name lookup failed",
+                            deployment_id=deployment,
+                            agent=agent,
+                            replica=replica,
+                            error=type(failure).__name__,
+                        )
+                try:
+                    for port in releasing:
+                        # 조회가 넘어졌으면 다시 읽지 않고 조회 실패로 다룬다 — 포트를 미룬다
+                        self.release_if_unowned(
+                            deployment,
+                            agent,
+                            replica,
+                            port,
+                            name=found,
+                            lookup_failed=lookup_failed,
+                        )
+                    if not replacing:
+                        # 교체는 실패하면 원래 레플리카가 같은 포트로 돌아오므로 판정하지 않는다
+                        # (#676). 방금 조회가 넘어진 자리는 다시 묻지 않는다 — 루프 위 재조회다
+                        self._retry_deferred_ports(
+                            skip=(deployment, agent, replica) if lookup_failed else None
+                        )
+                finally:
+                    # 포트 정리가 넘어져도 기동 기록은 내린다 — 남으면 정지 · 토큰 해제가 영영
+                    # 미뤄진다
+                    self._starting[slot] -= 1
+                    if not self._starting[slot]:
+                        del self._starting[slot]
+                        # 정지가 미뤄 둔 토큰 해제 — 기동이 실패 · 취소돼 남은 레플리카가 없으면
+                        # 여기서 끝낸다. 재시작 교체의 실패는 정지가 미룬 것이 아니므로 토큰을
+                        # 지키고 원래 레플리카가 되돌아온다
+                        if slot in self._forget_deferred:
+                            self._forget_deferred.discard(slot)
+                            if not self.replicas_of(agent, deployment=deployment):
+                                self._forget(deployment, agent, manifest)
+                        elif (
+                            not started and not replacing and self._token_unheld(deployment, agent)
+                        ):
+                            # 첫 기동이 취소 · 실패했고 되감기가 멈출 레플리카도 없다 — 발급만 남은
+                            # 토큰
+                            self.issuer.forget(deployment, agent)
+            except Exception as err:
+                # 정리가 넘어져도 미룬 취소는 올라간다 — 정리 예외는 원인으로 남긴다
+                if late_cancel:
+                    raise asyncio.CancelledError from err
+                raise
             if late_cancel:
                 raise asyncio.CancelledError
 
@@ -677,14 +699,22 @@ class AgentLauncher:
             )
 
     def release_if_unowned(
-        self, deployment: str, agent: str, replica: int, port: int, *, name: str | None = None
+        self,
+        deployment: str,
+        agent: str,
+        replica: int,
+        port: int,
+        *,
+        name: str | None = None,
+        lookup_failed: BaseException | None = None,
     ) -> None:
         """Release a replica's A2A port unless something still holds that slot.
 
         그 자리를 쥔 레플리카 · 기동 · 넘겨받은 컨테이너 · 엔진이 아직 정리 중인 기동이 없을 때만
         포트를 놓는다 (#676). 정리 중인 기동은 제거에 실패하면 그 포트를 쥔 채 남으므로, 정리가
         끝날 때 (`_settle`) 다시 본다 (#686). ``name`` 은 호출자가 루프 밖에서 미리 읽은 표의 이름
-        (없으면 ``""``) — ``None`` 이면 여기서 읽는다.
+        (없으면 ``""``) — ``None`` 이면 여기서 읽는다. ``lookup_failed`` 는 그 미리 읽기가 넘어진
+        원인 — 있으면 다시 읽지 않고 (루프를 세우지 않게) 조회 실패로 다룬다.
         """
         key = (deployment, agent, replica)
         if key in self._claiming:
@@ -693,10 +723,13 @@ class AgentLauncher:
         self._ports_deferred.discard((deployment, agent, replica, port))
         if self.ports is None or key in self.launched or key in self._admitted:
             return
-        try:
-            if name is None:
+        failure = lookup_failed
+        if failure is None and name is None:
+            try:
                 name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
-        except Exception as err:  # noqa: BLE001 — 소유를 모르면 놓지 않는다
+            except Exception as err:  # noqa: BLE001 — 소유를 모르면 놓지 않는다
+                failure = err
+        if failure is not None:
             # 엔진이 그 이름으로 정리 중일 수 있다 — 쥔 채로 두고 다음 정지 · 기동이 다시 본다
             self._ports_deferred.add((deployment, agent, replica, port))
             log.warning(
@@ -705,7 +738,7 @@ class AgentLauncher:
                 agent=agent,
                 replica=replica,
                 port=port,
-                error=type(err).__name__,
+                error=type(failure).__name__,
             )
             return
         if name and self.engine.pending_cleanups(name):
@@ -722,16 +755,17 @@ class AgentLauncher:
         if not self._claiming[key]:
             del self._claiming[key]
 
-    def _retry_deferred_ports(self) -> None:
+    def _retry_deferred_ports(self, *, skip: tuple[str, str, int] | None = None) -> None:
         """조회 실패로 미룬 포트 해제를 전부 다시 판정한다 — 또 실패하면 남는다 (#922).
 
         자기 자리만 보지 않는다: 기동 실패로 FAILED 가 된 배포는 정지 · 기동이 다시 오지 않으므로
         다른 배포의 정지 · 기동이 대신 본다. 판정은 `release_if_unowned` 의 소유 조건 그대로라
         뜬 · 기동 중 · 자리를 쥐러 가는 기동 (`_claiming`) · 정리 중 · 넘겨받은 자리의 포트는
-        놓지 않는다.
+        놓지 않는다. ``skip`` 은 방금 조회가 넘어져 미룬 자리 — 곧바로 다시 묻지 않는다.
         """
         for d, a, r, port in sorted(self._ports_deferred):
-            self.release_if_unowned(d, a, r, port)
+            if (d, a, r) != skip:
+                self.release_if_unowned(d, a, r, port)
 
     def orphans_of(self, agent: str, *, deployment: str) -> list[ContainerHandle]:
         """이 배포의 이 에이전트의 넘겨받은 컨테이너 중 아직 지워지지 않은 것."""

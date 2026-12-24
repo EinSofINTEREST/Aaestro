@@ -2066,3 +2066,63 @@ async def test_a_failed_start_canceled_during_its_name_lookup_still_finishes_its
     assert not agents._admitted
     assert not agents._starting
     assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None, "포트를 놓지 않았다"
+
+
+async def test_a_failed_start_whose_name_lookup_fails_defers_its_port_without_reading_on_the_loop():
+    """스레드의 조회가 넘어지면 루프에서 이름 표를 다시 읽지 않는다 — 포트는 미뤄진다 (qa #1192).
+
+    다시 읽으면 느리게 실패하는 저장소가 그동안 루프를 세운다."""
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    loop_thread = threading.get_ident()
+    reads: list[int] = []
+
+    class Unreadable(InMemoryNames):
+        def names_of(self, deployment_id: str):
+            reads.append(threading.get_ident())
+            raise RuntimeError("table unreachable")
+
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup"))),
+        names=ContainerNames(Unreadable()),
+    )
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    worker = _a2a_manifest()
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(AaestroError):
+        await agents.start(worker, deployment=TEST_DEPLOYMENT)
+
+    assert reads, "조회가 일어나지 않았다 — 대역이 헛돌았다"
+    assert loop_thread not in reads, "이름 표를 루프에서 다시 읽었다"
+    port = agents.ports.held(TEST_DEPLOYMENT, worker.name)
+    assert port is not None, "소유를 확인하지 못한 포트를 놓았다"
+    assert (TEST_DEPLOYMENT, worker.name, 0, port) in agents._ports_deferred
+    assert "a2a port kept; name lookup failed" in [e["event"] for e in logs]
+    assert not agents._starting
+    assert not agents._admitted
+
+
+async def test_a_start_canceled_during_its_name_lookup_raises_the_cancel_even_if_cleanup_fails(
+    monkeypatch,
+):
+    """조회 중 미룬 취소는 정리가 넘어져도 올라간다 — 정리 예외가 취소를 가리지 않는다."""
+    agents, table = _held_lookup_launcher()
+    worker = _a2a_manifest()
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("port cleanup failed")
+
+    monkeypatch.setattr(agents, "release_if_unowned", boom)
+    starting = asyncio.create_task(agents.start(worker, deployment=TEST_DEPLOYMENT))
+    await until(table.entered.is_set)
+
+    starting.cancel()
+    await spin(5)
+    assert not starting.done(), "조회가 끝나기 전에 취소가 올라왔다"
+    table.release.set()
+    with pytest.raises(asyncio.CancelledError) as excinfo:
+        await starting
+
+    assert isinstance(excinfo.value.__cause__, RuntimeError), "정리 예외가 원인으로 남지 않았다"
+    assert not agents._admitted
+    assert not agents._starting
