@@ -309,6 +309,61 @@ def test_the_sqlite_store_reads_a_database_from_before_submitters_as_operator(tm
         store.close()
 
 
+# --- 세션 (#1163) ---------------------------------------------------------------
+
+
+def test_upsert_session_id_changed_or_emptied_keeps_the_first_value(store):
+    """세션 큐의 근거다 — 갱신 · 재개가 바꾸거나 지우면 run 이 다른 세션을 잡고 놓는다."""
+    store.create(record(session_id="sess-1", status="completed"))
+
+    store.upsert(record(status="completed", session_id="sess-2"))
+    store.upsert(record(status="completed"))
+    assert store.reopen("run-1", "me", 100.0, now=1.0)
+    store.upsert(record(owner="me", lease_until=100.0, iteration=2, session_id=""))
+
+    assert store.get("run-1").session_id == "sess-1"
+    assert [found.session_id for found in store.list()] == ["sess-1"]
+
+
+def test_upsert_session_id_on_a_record_without_one_stays_empty(store):
+    store.create(record())
+
+    store.upsert(record(session_id="sess-1"))
+
+    assert store.get("run-1").session_id == ""
+
+
+def test_sqlite_session_id_survives_reopening_the_file(tmp_path):
+    path = tmp_path / "runs.db"
+    first = SqliteRunStore(path=path)
+    first.create(record(session_id="sess-1"))
+    first.close()
+
+    store = SqliteRunStore(path=path)
+    try:
+        store.upsert(record(session_id="sess-2"))
+        assert store.get("run-1").session_id == "sess-1"
+    finally:
+        store.close()
+
+
+def test_sqlite_database_from_before_sessions_reads_an_empty_session_id(tmp_path):
+    path = tmp_path / "runs.db"
+    SqliteRunStore(path=path).close()
+    with sqlite3.connect(path) as old:
+        old.execute(
+            "INSERT INTO runs (run_id, graph, mode, status, updated_at) VALUES "
+            "('run-old', 'g', 'mission', 'failed', 't')"
+        )
+        old.execute("ALTER TABLE runs DROP COLUMN session_id")
+
+    store = SqliteRunStore(path=path)
+    try:
+        assert store.get("run-old").session_id == ""
+    finally:
+        store.close()
+
+
 # --- fork 의 run space 상속 (#365) ----------------------------------------------
 
 

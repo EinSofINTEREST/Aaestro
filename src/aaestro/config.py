@@ -372,6 +372,9 @@ class OrchestratorConfig(BaseModel):
     `login_users_file` 이 있어야 한다."""
     signup_max_accounts: int = Field(default=100, gt=0)
     """가입 계정 수의 상한 — 넘는 가입은 거절된다."""
+    session_store: str | None = Field(default=None, min_length=1)
+    """대화 세션과 턴의 sqlite 저장소 (#1163). `run_store` 와 같은 파일 경로 규칙이다.
+    없으면 세션을 열지 않는다."""
     state_artifact_root: str | None = Field(default=None, min_length=1)
     """그래프 state 압축 (`summarize`) 이 접은 원문을 두는 디렉토리 (#371). 오케스트레이터
     전용 저장소다 — 에이전트의 artifact 스코프 (local/group/global) 와 별개이고 에이전트는
@@ -491,6 +494,16 @@ class OrchestratorConfig(BaseModel):
         # 상대 경로는 작업 디렉토리에 따라 다른 파일을 읽는다 — 계정 파일은 그러면 안 된다
         if self.login_users_file is not None and not Path(self.login_users_file).is_absolute():
             raise ValueError("orchestrator.login_users_file must be an absolute path")
+        return self
+
+    @model_validator(mode="after")
+    def _session_store_is_a_file(self) -> OrchestratorConfig:
+        """run_store 와 같은 이유 — in-memory 는 연결마다 별개라 재시작을 넘기지 못한다."""
+        if self.session_store is not None and is_in_memory_sqlite(self.session_store.strip()):
+            raise ValueError(
+                "orchestrator.session_store must be a file path — "
+                "an in-memory database is private to each connection"
+            )
         return self
 
     @model_validator(mode="after")
@@ -691,6 +704,9 @@ class AccessConfig(BaseModel):
     # access.registry.DEFAULT_ASK_TIMEOUT_S 와 같은 값 — 설정은 레지스트리를 import 하지 않는다
     ask_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
     """물어보기로 붙잡은 호출 (#1072) 의 마감 — 지나면 ``expired`` 이고 강제 지점은 거부한다."""
+    # access.registry.DEFAULT_ASK_REMEMBER_S 와 같은 값
+    ask_remember_s: float = Field(default=600.0, gt=0, allow_inf_nan=False)
+    """승인 기억 (``remember: task``, #1074) 이 운영자 승인 뒤 유효한 시간."""
 
 
 class ObservabilityConfig(BaseModel):

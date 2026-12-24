@@ -359,6 +359,22 @@ CONNECT 목적지는 거절하지 않고 **보류** 한다 — 프록시가 레�
    운영자 reason 이 있으면 ` (reason: …)` 가 붙는다. 이 거절에는 모델 API 종단의 `x-aaestro-egress-error-code`
    헤더가 없다. reason 은 단일 요청의 JSON-RPC 오류 경로에서만 에이전트의 tool 실패 본문 (`cause.message` — 마스킹 · 1000자 · defang) 으로 모델에
    닿는다 — 신뢰하지 않는 글이다. batch · 알림은 HTTP 오류 본문이라 모델에 닿지 않는다
+- **승인 기억** (#1074): 운영자가 `remember: "task"` 로 승인하면 (`POST /v1/access/pending/{id}/decisions`, 반려와 함께면
+   `VAL_002`) 같은 (에이전트, 종류, 대상, 주장한 호출자, 주장한 태스크 id) 의 다음 보류는 그 승인 뒤 `access.ask_remember_s` (기본 600초)
+   동안 기다리지 않고 승인된다 — 레지스트리가 `approved` (`decided_by: system:remembered`) 인 보류 기록을 새로 남기고
+   (로그 `access ask remembered`) 프록시는 바로 보낸다. 태스크는 태스크 상태의 키와 같은 (호출자, 태스크 id) 다
+   (A2A Client Rules 8 — 호출자는 A2A 로 받은 태스크의 호출자, Control 공간이면 null, 보류 기록의 `claimed_caller`).
+   agentd 가 원격 MCP 호출 메시지마다 싣는 헤더 `X-Aaestro-Task` 의 값은 UTF-8 JSON 배열 `[caller, task_id]` 의 패딩
+   없는 base64url 이다 (`core.tools.encode_task_claim` — 태스크 id 는 출력 가능한 유니코드라 그대로는 헤더가 되지 않는다).
+   프록시 종단 경로에서만 싣는다 — 프록시 없는 배포의 직접 접속은 싣지 않는다. 프록시는 그 요청의 모든 보류 (`mcp_tool` ·
+   upstream 호스트 `egress`) 에 넘기고, 상한 (`MAX_TASK_CLAIM_CHARS`, 2048자 — 디코딩 전) · 엄격한 base64url · UTF-8 · JSON ·
+   길이 2 배열 · 식별자 규칙 (`core.identifiers`) 중 하나라도 어기면 거절하지 않고 없는 것으로 본다 (값은 로그에 싣지 않는다). upstream 허용 목록
+   (`_FORWARDED`) 밖이라 MCP 서버로 나가지 않는다. CONNECT 터널 · 헤더 없음 · 다른 태스크 (같은 id 의 다른 호출자 포함) · 기간 경과 · `remember` 없는
+   승인은 다시 묻는다. **한계**: 호출자 · 태스크 id 는 컨테이너의 주장이라 강제가 아니라 편의다 (01 Access Control) — 위조로
+   얻는 것은 같은 에이전트의 같은 대상 재호출뿐이고 기간으로 묶인다
+- **영구 승인** (#1075): `remember: "always"` (승인만) 는 그 보류의 (에이전트, 종류, 대상) 에 걸리고 보류보다 늦지 않게 지정된 ask 규칙만 `lift` 로 해제한다 (보류 뒤에 지정된 ask 는 남는다)
+   (로그 `access ask lifted by approval` — `decided_by` · `pending_id` · `grant_id`). 새 권한이 아니다 (회수 · 기본 거부 그대로). 다시 묻게 하려면
+   다시 ask 지정, `mcp_tool` · `egress` 로 나뉜 보류는 각자 결정, 해제 실패 시 승인은 남고 오류가 돌아간다 (맞는 ask 가 여럿일 수 있어 규칙을 조회해 보류보다 늦지 않은 남은 ask 를 모두 `DELETE` 로 해제)
 - 기록만 하는 모드는 `ask` 를 보류하지 않고 기존처럼 기록만 한다 (#1071). 같은 서버의 `allow` 도구는 보류하지 않는다
 - **batch** 는 하나라도 거부면 아무것도 보내지 않고, `ask` 여럿은 모두 승인돼야 보낸다 — 하나가 거부되면 나머지
    대기를 끊는다 (남은 보류 기록은 마감으로 만료된다 — 강제 지점이 닫는 API 는 없고 운영자 목록에는 마감까지 남는다).

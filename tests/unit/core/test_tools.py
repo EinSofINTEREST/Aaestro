@@ -63,3 +63,51 @@ def test_tool_error_routing_follows_the_same_prefix(monkeypatch):
 
     assert mcp.code == ErrorCode.MCP_003
     assert skill.code == ErrorCode.SKILL_001
+
+
+# --- 태스크 주장 헤더 (#1074) -------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("caller", "task_id"),
+    [(None, "task-1"), ("planner", "작업 1"), ("𝔭" * 128, "😀" * 128)],
+)
+def test_a_task_claim_round_trips_through_an_ascii_header_value(caller, task_id):
+    from aaestro.core.tools import MAX_TASK_CLAIM_CHARS, decode_task_claim, encode_task_claim
+
+    value = encode_task_claim(caller, task_id)
+
+    assert value.isascii() and "=" not in value and len(value) <= MAX_TASK_CLAIM_CHARS
+    assert decode_task_claim(value) == (caller, task_id)
+
+
+def _b64(raw: bytes) -> str:
+    import base64
+
+    return base64.urlsafe_b64encode(raw).rstrip(b"=").decode()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param("task-1", id="raw-id"),
+        pytest.param("A" * 2049, id="too-long"),
+        pytest.param(_b64(b'[null,"t"]') + "=", id="padded"),
+        pytest.param(_b64(b'[null,"t"]').replace("-", "+") + "+/", id="not-urlsafe"),
+        pytest.param("작업", id="non-ascii"),
+        pytest.param(_b64(b"\xff\xfe"), id="not-utf8"),
+        pytest.param(_b64(b"not json"), id="not-json"),
+        pytest.param(_b64(b'{"caller":null}'), id="not-a-list"),
+        pytest.param(_b64(b'[null,"t","x"]'), id="three-items"),
+        pytest.param(_b64(b'[1,"t"]'), id="caller-not-string"),
+        pytest.param(_b64(b"[null,null]"), id="task-missing"),
+        pytest.param(_b64(b'[null," t"]'), id="task-whitespace"),
+        pytest.param(_b64(b'["a\\nb","t"]'), id="caller-control"),
+        pytest.param(_b64(b'[null,"\\ud800"]'), id="lone-surrogate"),
+    ],
+)
+def test_a_malformed_task_claim_decodes_to_nothing(value):
+    from aaestro.core.tools import decode_task_claim
+
+    assert decode_task_claim(value) is None

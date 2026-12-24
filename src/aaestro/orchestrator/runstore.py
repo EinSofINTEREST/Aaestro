@@ -125,6 +125,8 @@ _ADDED_COLUMNS: dict[str, tuple[str, Any]] = {
     "error_retryable": ("INTEGER NOT NULL DEFAULT 0", 0),
     # 제출 주체를 남기지 않던 시절의 run 은 운영자 것이다 — 채널 토큰에 열리지 않는다 (#1080)
     "submitted_by": ("TEXT NOT NULL DEFAULT 'operator'", "operator"),
+    # 세션 없이 제출된 run (#1163)
+    "session_id": ("TEXT NOT NULL DEFAULT ''", ""),
 }
 """첫 스키마 이후 더해진 컬럼 — 이름 → (선언, 그 기본값). `_migrate` 가 옛 DB 에 선언을 채우고,
 읽기 전용 저장소는 마이그레이션 없이 옛 DB 를 기본값으로 읽는다. 새로 더할 때 여기에도 적는다."""
@@ -309,6 +311,9 @@ class RunRecord:
     """run 을 제출한 쪽 — ``operator`` | ``channel`` (#1080).
     채널 토큰은 ``channel`` run 에만 닿는다.
     ``memory_spaces`` 와 같이 처음 기록에서만 정해지고 그 뒤의 갱신 · 재개는 바꾸지 않는다."""
+    session_id: str = ""
+    """이 run 을 낳은 대화 세션 (#1163) — 빈 값은 세션 없음. ``submitted_by`` 와 같이 처음
+    기록에서만 정해지고 그 뒤의 갱신 · 재개는 바꾸지 않는다."""
 
     def __post_init__(self) -> None:
         # 스냅샷은 권한 판정의 근거다 — 넘겨준 dict 나 읽어 간 값을 바꿔 run space 가 늘면 안 된다
@@ -584,6 +589,7 @@ class InMemoryRunStore:
                     "forked_from": snapshot.forked_from,
                     "graph_version": snapshot.graph_version,
                     "submitted_by": snapshot.submitted_by,
+                    "session_id": snapshot.session_id,
                     # 게이트는 park · decide 만 바꾼다
                     "gate": snapshot.gate,
                     # 실패 코드는 record_failure · reopen · claim 만 바꾼다 (#1079)
@@ -884,8 +890,9 @@ class SqliteRunStore:
                                   memory_spaces, agents, transitions, owner, lease_until,
                                   epoch, origin_iteration, origin_attempt, nonce,
                                   deployment_id, forked_from, pending_gate, pending,
-                                  graph_version, submitted_by)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  graph_version, submitted_by, session_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0,
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(run_id) DO UPDATE SET
                     -- 오른쪽은 갱신 전 행을 읽는다 — status 가 바뀐 갱신만 센다
                     transitions = runs.transitions + (runs.status <> excluded.status),
@@ -907,8 +914,8 @@ class SqliteRunStore:
                     -- resume 이 다른 모델로 이어진다
                     model_overrides = CASE WHEN excluded.model_overrides = '{}'
                         THEN runs.model_overrides ELSE excluded.model_overrides END,
-                    -- memory_spaces · agents · forked_from · graph_version · submitted_by 는
-                    -- 갱신하지 않는다 —
+                    -- memory_spaces · agents · forked_from · graph_version · submitted_by ·
+                    -- session_id 는 갱신하지 않는다 —
                     -- 시작 스냅샷이다.
                     -- pending_gate · pending 도 갱신하지 않는다 — park · decide 만 바꾼다 (#1000).
                     -- owner · lease_until 은 소유자 없는 기록만 넘겨받는다 (그 뒤는 claim · renew)
@@ -948,8 +955,9 @@ class SqliteRunStore:
                                       memory_spaces, agents, transitions, owner, lease_until,
                                       epoch, origin_iteration, origin_attempt, nonce,
                                       deployment_id, forked_from, pending_gate, pending,
-                                  graph_version, submitted_by)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  graph_version, submitted_by, session_id)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0,
+                            ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(run_id) DO NOTHING
                     """,
                         _row(record),
@@ -1362,6 +1370,7 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
         json.dumps(record.gate.pending() if record.gate is not None else {}),
         record.graph_version,
         record.submitted_by,
+        record.session_id,
     )
 
 
@@ -1428,6 +1437,7 @@ def _record(row: sqlite3.Row) -> RunRecord:
         error_category=_expect(column("error_category"), str),
         error_retryable=bool(_expect(column("error_retryable"), int)),
         submitted_by=_expect(column("submitted_by"), str),
+        session_id=_expect(column("session_id"), str),
     )
 
 

@@ -91,6 +91,24 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
   and `tools/list` included — unsupported: startup limits (deployment ready wait 60 s, health startup grace 45 s,
   image healthcheck start-period, MCP startup 15 s) are shorter than the hold (300 s default), so startup can end in
   `MCP_001`, a rollback, or a restart loop. Put `ask` on the server's tools (`mcp_tool`), not its host. Held calls left by a rejected batch stay in the list until their deadline.
+- **Remember an approval for one task** (#1074): approve with `"remember": "task"`
+  (`POST /v1/access/pending/{pending_id}/decisions`) and the next held call of the same agent, kind,
+  target and task is approved without asking for `access.ask_remember_s` (default 600 s) after your
+  decision. A task is (caller, task id): the same id sent by another A2A caller — or by the Control API
+  instead of a peer — is another task and is asked again; the held call shows the caller as
+  `claimed_caller`. agentd sends both with each remote MCP call (`X-Aaestro-Task`, base64url of a JSON
+  pair) — only on the path the
+  proxy terminates (a deployment without the proxy sends none); the proxy never forwards it to the MCP server. A call without a task id, from another task, through a CONNECT tunnel,
+  after the window, or after an approval without `remember` is asked again. Each remembered call still
+  leaves its own approved record (`decided_by: "system:remembered"`). Limit: the caller and task id are the
+  container's **claim** — a convenience, not enforcement. A container that forges it gains only another
+  call of the same agent to the same target, and only within the window. Asking the target again discards
+  the remembered approvals of calls held before the new ask.
+- **Approve for good** (#1075): approve with `"remember": "always"` and the ask on that agent and target is
+  lifted (only asks set no later than the hold — an ask set after it stays) — the next calls are not held. The rule stays with `lifted_at` set and the log
+  `access ask lifted by approval` names who decided. It adds no permission: revocation and default deny still
+  apply. To be asked again, ask the target again. A remote MCP call held as `mcp_tool` and upstream `egress`
+  needs a decision for each. If the lift fails midway the approval is already recorded: read the agent's rules (`GET /v1/access/agents/{name}`) and lift every remaining matching ask set no later than the hold with `DELETE /v1/access/rules/{rule_id}`; leave a newer ask.
 - Lift it like a revocation: `DELETE /v1/access/rules/{rule_id}`. The next decision is `allow`.
 
 ## When the Registry Is Unreachable

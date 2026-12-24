@@ -111,8 +111,9 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `target.input_key` | Required. The message text is sent as the value of this input key |
 | `target.reply_key` | Optional, agent targets only. The output key whose value is sent back |
 | `target.result_key` | Optional, graph targets only. The final state field sent back by `deliver: [run_result]` |
-| `deliver` | Optional, graph targets only, default `[]`. What the gateway sends back when a run it submitted ends: `run_result` (needs `target.result_key`) and/or `run_failed` (section 3, step 9) |
+| `deliver` | Optional, graph targets only, default `[]`. What the gateway sends back when a run it submitted ends: `run_result` (needs `target.result_key`) and/or `run_failed` (section 3, step 9) and/or `approval_request` — an approval gate notice (step 10) |
 | `spec.users.allow` | Platform user ids allowed to use the channel. An empty list allows nobody |
+| `spec.users.approvers` | Optional, default `[]`. Users who may press approve / reject on a gate notice. Must be a subset of `allow` (no repeats). Empty means notices carry no buttons |
 
 A channel belongs to no group: the declaration has no group field and there is no group
 reachability rule. It is an operator asset that only forwards; a group is a resource scope, not a
@@ -181,6 +182,27 @@ connection permission. A binding may target a graph or agent of any group.
      code only when it is a known Aaestro code. No message, details or trace.
    - Anything else (the kind not in `deliver`, a binding that no longer matches, `stopped`, `halted`,
      a run the control plane does not know — `NF_001`) ends the watch without sending.
+10. **Approval gates** (#1083). A binding that declares `deliver: [approval_request]` gets one notice
+    when a run it submitted becomes `waiting_human` (`approval_request` alone is enough to watch the
+    run; the run stays watched). The notice is plain text with the node id, the gate kind
+    (`before` / `after`), the deadline (UTC ISO, when there is one) and, when
+    `AAESTRO_CHANNEL_UI_URL` is set, the UI address (dropped if the platform limit would be
+    exceeded). **No state value is sent or logged.** The run view's `pending` tells the gateway
+    whether it already announced that wait, so `GET /v1/runs/{run_id}/gate` is called once per
+    gate, not on every poll; a `NF_001` there (decided meanwhile) is skipped. The next gate of the
+    same run (another node, the next service iteration) is announced again.
+    - If `spec.users.approvers` is non-empty the notice carries two buttons, `Approve` and
+      `Reject` (values `approve:<gate_id>` / `reject:<gate_id>`).
+    - A press is handled only from an approver. A user on `allow` but not in `approvers` is logged
+      (WARN `channel decision from a user outside the approvers`, `error_code=CHAN_001`), counted
+      `denied` and gets no reply. The press must name a gate this channel announced in that same
+      chat; anything else is logged and counted `failed` and never reaches the control plane.
+    - An approver's press calls `POST /v1/runs/{run_id}/decisions` once (`gate_id`, `verdict`
+      `approve` | `reject`, `by` = `channel:<channel name>:<platform user id>`) — no retry, since a
+      retry after the decision was accepted would be `GRAPH_006`. On success the thread gets
+      `Decision recorded: <verdict>.`; on `GRAPH_006` (already decided, or no longer waiting) it gets
+      `This approval has already been decided.`; any other failure is logged (code only) and counted
+      `failed` with no reply. `edit` is not offered by buttons.
 
 > **Not implemented yet (#367):** a follow-up message in the same thread starts another run instead
 > of steering the running one.
@@ -201,6 +223,9 @@ connection permission. A binding may target a graph or agent of any group.
 - **Retries.** Listing deployments and submitting a run retry transient network failures (three
   attempts). A direct invoke and reply sends are not retried. A reply failure is logged and counted
   (`outbound`/`failed`) and does not undo the handled message.
+- **Gate notices are at-most-once too.** The notice row (`gate_notices`) is written before the send;
+  only a send the platform certainly did not receive is sent again on the next poll, and only while
+  that gate is still the run's pending one.
 - **Run results are at-most-once.** The gateway writes `sending` for the run to its store **before**
   the send; if that write fails nothing is sent, and a restart never resends a run left in
   `sending`. Only a send the platform certainly did not receive — `CHAN_002` (HTTP 429) or a failure
@@ -266,6 +291,7 @@ All settings come from the environment; the process reads no config file. An unk
 | `AAESTRO_CHANNEL_CONTROL_URL` | yes | Control plane base URL |
 | `AAESTRO_CHANNEL_TOKEN` | yes | The channel token (see below) |
 | `AAESTRO_CHANNEL_STORE` | yes | SQLite file of the gateway store (created `0600`) |
+| `AAESTRO_CHANNEL_UI_URL` | no | UI address shown in approval gate notices (the UI front page, no per-run link). `http://` / `https://` only, otherwise `CFG_001`. Unset leaves the link out |
 | `AAESTRO_CHANNEL_TELEGRAM_API_BASE` | no | Base URL of a self-hosted Telegram Bot API server. Only `http://` and `https://` are accepted, anything else is `CFG_001`. Unset means `https://api.telegram.org` |
 | `AAESTRO_REPO_ROOT` | yes | Repository root the declarations are read from |
 | `AAESTRO_REGISTRY_ROOT_<NAME>` | no | Override a registry root, e.g. `AAESTRO_REGISTRY_ROOT_CHANNELS`; an unknown name or empty value is `CFG_001` |
@@ -294,8 +320,8 @@ and, **only for a run the channel itself submitted** (`submitted_by=channel` in 
 For a run an operator submitted, an unknown run or a `direct-` run with no record, these four answer
 the same `401` the channel token gets on any other operator route — whether the run exists is not
 revealed, so a leaked channel token cannot read or decide an operator's run. Run listing, drain,
-cancel, resume, fork and checkpoints stay closed to the channel token. The control plane accepts
-these routes now; the gateway does not use them yet (#1081, #1083, #1084).
+cancel, resume, fork and checkpoints stay closed to the channel token. The gateway uses the first two for run results (#1081) and gate
+notices (#1083) and the decisions route for approver buttons; steer is still unused (#1084).
 
 What that scope still allows: it can submit a run to **any** deployment, choose the run id, call
 **any** agent directly, and read the deployment list, which includes container ids, images and
@@ -338,8 +364,8 @@ Rules:
    Mode no Request URL is needed). Presses arrive as `interactive` envelopes, are acknowledged like
    messages, and the sender must be on the allow list (`CHAN_001` otherwise). Button labels are at most
    64 characters (and at most 75 after Slack escaping of `&`, `<`, `>`) and values at most 64 bytes;
-   longer ones are refused, not cut, before sending (`VAL_002`). A press by an allow-listed user is
-   not handled yet (section 9).
+   longer ones are refused, not cut, before sending (`VAL_002`). A press by an approver
+   (`spec.users.approvers`) decides the gate (section 3, step 10); any other press is ignored.
 
 Slack messages that are skipped without a trace in the store: edits, deletions, joins and other
 subtypes, messages from bots (including the gateway's own replies), and empty text. If Socket Mode
@@ -386,10 +412,7 @@ is disabled for the app, startup fails with `CFG_002`.
 
 - Thread follow-ups do not steer a running run (#367).
 - A watched service run never ends, so it stays watched; the run delivery rows are never pruned.
-- A button press by an allow-listed user is not handled yet (#1083): the gateway only records it and
-  marks it done, without submitting a run, calling an agent or replying
-  (`test_gateway_drops_allowed_users_button_press_without_run_or_reply` in
-  `tests/unit/channels/test_slack.py`).
+- Approval buttons only approve or reject; editing state from a conversation is not offered.
 - The store never prunes finished inbox rows (they hold no body, one small row per message).
 - `aaestro validate` does not check channel declarations yet; the gateway reads and rejects bad
   declarations at startup.

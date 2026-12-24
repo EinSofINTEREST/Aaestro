@@ -74,6 +74,18 @@ CREATE TABLE IF NOT EXISTS run_deliveries (
     updated_at       TEXT NOT NULL,
     PRIMARY KEY (channel, run_id)
 );
+CREATE TABLE IF NOT EXISTS gate_notices (
+    channel          TEXT NOT NULL,
+    gate_id          TEXT NOT NULL,
+    run_id           TEXT NOT NULL,
+    signature        TEXT NOT NULL,
+    chat             TEXT NOT NULL,
+    reply_to         TEXT NOT NULL,
+    state            TEXT NOT NULL,
+    updated_at       TEXT NOT NULL,
+    PRIMARY KEY (channel, gate_id)
+);
+CREATE INDEX IF NOT EXISTS gate_notices_by_run ON gate_notices (channel, run_id, signature);
 """
 # shortcut: done 행 · 끝난 run_deliveries 행을 지우지 않는다 — 메시지 수만큼 자란다,
 # 보존 정책이 필요해지면 prune 추가
@@ -117,6 +129,23 @@ class RunWatch:
     chat: str
     is_direct: bool
     reply_to: str
+
+
+def _notice_of(row: sqlite3.Row | None) -> GateNotice | None:
+    if row is None:
+        return None
+    return GateNotice(row["gate_id"], row["run_id"], row["chat"], row["reply_to"], row["state"])
+
+
+@dataclass(frozen=True)
+class GateNotice:
+    """An approval-gate notice written before it was sent (#1083)."""
+
+    gate_id: str
+    run_id: str
+    chat: str
+    reply_to: str
+    state: str
 
 
 @contextlib.contextmanager
@@ -371,6 +400,81 @@ class ChannelStore:
             ),
         )
         return rowcount > 0
+
+    async def claim_gate_notice(
+        self, channel: str, gate_id: str, run_id: str, signature: str, chat: str, reply_to: str
+    ) -> bool:
+        """Record a gate notice as sending — written before the send; False if already recorded.
+
+        보내기 **전에** 쓴다. 같은 게이트의 행이 이미 있으면 (보냈거나 보내는 중) False 라
+        재시작 · 다음 폴링이 알림을 반복하지 않는다 (at-most-once).
+        """
+        row = (channel, gate_id, run_id, signature, chat, reply_to, SENDING,
+               self.clock().isoformat())  # fmt: skip
+        rowcount = await self._run(
+            "gate notice could not be recorded",
+            channel,
+            lambda conn: (
+                conn.execute(
+                    "INSERT INTO gate_notices (channel, gate_id, run_id, signature, chat, "
+                    "reply_to, state, updated_at) VALUES (?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(channel, gate_id) DO NOTHING",
+                    row,
+                ).rowcount
+            ),
+        )
+        return rowcount > 0
+
+    async def gate_notice(self, channel: str, gate_id: str) -> GateNotice | None:
+        """The notice sent for a gate, or None."""
+        row = await self._run(
+            "gate notice could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT * FROM gate_notices WHERE channel = ? AND gate_id = ?",
+                (channel, gate_id),
+            ).fetchone(),
+        )
+        return _notice_of(row)
+
+    async def gate_notice_for(self, channel: str, run_id: str, signature: str) -> GateNotice | None:
+        """The notice of a run's pending gate (by its signature), or None."""
+        row = await self._run(
+            "gate notice could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT * FROM gate_notices WHERE channel = ? AND run_id = ? AND signature = ?",
+                (channel, run_id, signature),
+            ).fetchone(),
+        )
+        return _notice_of(row)
+
+    async def resend_gate_notice(self, channel: str, gate_id: str) -> bool:
+        """Move a ``retry`` notice to sending before resending; False if not ours to send."""
+        rowcount = await self._run(
+            "gate notice could not be marked sending",
+            channel,
+            lambda conn: (
+                conn.execute(
+                    "UPDATE gate_notices SET state = ?, updated_at = ? "
+                    "WHERE channel = ? AND gate_id = ? AND state = ?",
+                    (SENDING, self.clock().isoformat(), channel, gate_id, RETRY),
+                ).rowcount
+            ),
+        )
+        return rowcount > 0
+
+    async def settle_gate_notice(self, channel: str, gate_id: str, state: str) -> None:
+        """Record where a gate notice ended up — ``sent`` · ``retry`` · ``failed``."""
+        await self._run(
+            "gate notice could not be recorded",
+            channel,
+            lambda conn: conn.execute(
+                "UPDATE gate_notices SET state = ?, updated_at = ? "
+                "WHERE channel = ? AND gate_id = ?",
+                (state, self.clock().isoformat(), channel, gate_id),
+            ),
+        )
 
     async def settle(self, channel: str, run_id: str, state: str) -> None:
         """Record where a watched run ended up — ``sent`` · ``retry`` · ``failed`` · ``closed``."""

@@ -48,6 +48,7 @@ from aaestro.orchestrator.inuse import any_of, run_backed
 from aaestro.orchestrator.login import Logins, load_users
 from aaestro.orchestrator.owners import OPERATOR
 from aaestro.orchestrator.runstore import SqliteRunStore
+from aaestro.orchestrator.sessions import SqliteSessionStore
 from aaestro.protocols.a2a.allowlist import token_mode_allowed
 from aaestro.runtime.direct import DirectDispatcher
 from aaestro.runtime.secret_source import open_secret_source
@@ -138,6 +139,8 @@ def _start(metrics: Metrics) -> None:
     allow_token_mode = token_mode_allowed(os.environ)
 
     store = SqliteRunStore(path=orchestrator.run_store)
+    # 기동 때 열어 파일 · 스키마 문제를 여기서 드러낸다 — 라우트에 넘기는 것은 #1164
+    sessions = _session_store(orchestrator)  # noqa: F841
     # 설정의 registry.roots 는 상대 경로다 — 작업 디렉토리가 아니라 레포 루트 기준
     root = Path(os.environ.get(REPO_ROOT_ENV, ".")).resolve()
     catalog = Catalog.from_config(config.registry.roots, base=root)
@@ -152,6 +155,7 @@ def _start(metrics: Metrics) -> None:
         metrics=metrics,
         runs=store,
         ask_timeout_s=config.access.ask_timeout_s,
+        ask_remember_s=config.access.ask_remember_s,
     )
     user_owned: Callable[[str], bool] | None = None
     external_approved: Callable[[str, str], bool] | None = None
@@ -460,6 +464,14 @@ def _material_store(orchestrator: Any) -> MaterialStore | None:
     return SqliteMaterialStore(path=orchestrator.material_store)
 
 
+def _session_store(orchestrator: Any) -> SqliteSessionStore | None:
+    """대화 세션 저장소 — 설정이 없으면 세션을 열지 않는다 (#1163)."""
+    if orchestrator.session_store is None:
+        log.warning("conversation sessions disabled — orchestrator.session_store is not set")
+        return None
+    return SqliteSessionStore(path=orchestrator.session_store)
+
+
 def _access_registry(
     orchestrator: Any,
     catalog: Catalog,
@@ -467,6 +479,7 @@ def _access_registry(
     metrics: Any = None,
     runs: SqliteRunStore | None = None,
     ask_timeout_s: float = 300.0,
+    ask_remember_s: float = 600.0,
 ) -> Any:
     """권한 레지스트리 (#277) — `access_store` 가 없으면 권한 표면을 열지 않는다.
 
@@ -508,6 +521,7 @@ def _access_registry(
         metrics=metrics,
         runs=runs,
         ask_timeout_s=ask_timeout_s,
+        ask_remember_s=ask_remember_s,
         # A2A 응답 원문 (`response_budget: reference`) — 노드 입력과 같은 전달 루트 (#372)
         delivery_root=(
             None

@@ -1,8 +1,9 @@
-"""The channel gateway's control plane client — four routes only.
+"""The channel gateway's control plane client — six routes only.
 
-채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 넷 (배포 목록 · run 제출 ·
-run 조회 · direct invoke) 만 부른다. CLI 클라이언트 (``aaestro.cli.control``) 와 같은 결로
-실패를 옮기지만 cli 는 이 프로세스가 import 하지 않는 패키지라 필요한 최소만 둔다.
+채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 여섯 (배포 목록 · run 제출 ·
+run 조회 · 승인 게이트 조회 · 결정 · direct invoke) 만 부른다. CLI 클라이언트
+(``aaestro.cli.control``) 와 같은 결로 실패를 옮기지만 cli 는 이 프로세스가 import 하지
+않는 패키지라 필요한 최소만 둔다.
 """
 
 from __future__ import annotations
@@ -84,6 +85,16 @@ class ControlClient:
     async def get_run(self, run_id: str) -> dict[str, Any]:
         """``GET /v1/runs/{run_id}`` — the channel token reaches only the runs it submitted."""
         return _mapping(await self._request("GET", f"/v1/runs/{quote(run_id, safe='')}"))
+
+    async def get_gate(self, run_id: str) -> dict[str, Any]:
+        """``GET /v1/runs/{run_id}/gate`` — callers read ids only, never its ``state``."""
+        return _mapping(await self._request("GET", f"/v1/runs/{quote(run_id, safe='')}/gate"))
+
+    async def decide(self, run_id: str, gate_id: str, verdict: str, by: str) -> dict[str, Any]:
+        """``POST /v1/runs/{run_id}/decisions`` — an already decided gate is ``GRAPH_006``."""
+        body = {"gate_id": gate_id, "verdict": verdict, "by": by}
+        path = f"/v1/runs/{quote(run_id, safe='')}/decisions"
+        return _mapping(await self._request("POST", path, body=body))
 
     async def invoke_agent(
         self, name: str, input: Mapping[str, Any], *, deployment: str | None = None

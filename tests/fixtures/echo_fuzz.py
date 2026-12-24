@@ -153,7 +153,7 @@ RICH_CHANNEL: dict[str, Any] = {
     "spec": {
         "platform": "slack",
         "secrets": {"app": "SLACK_APP_TOKEN", "bot": "SLACK_BOT_TOKEN"},
-        "users": {"allow": ["U001", "U002"]},
+        "users": {"allow": ["U001", "U002"], "approvers": ["U001"]},
         "bindings": [
             {
                 "match": {"chat": "C001"},
@@ -162,7 +162,7 @@ RICH_CHANNEL: dict[str, Any] = {
                     "input_key": "query",
                     "result_key": "report",
                 },
-                "deliver": ["run_result", "run_failed"],
+                "deliver": ["run_result", "run_failed", "approval_request"],
             },
             {
                 "match": {"direct": True},
@@ -332,6 +332,7 @@ RICH_CONFIG: dict[str, Any] = {
         "account_store": "/var/lib/aaestro/accounts.db",
         "signup_enabled": True,
         "signup_max_accounts": 50,
+        "session_store": "/var/lib/aaestro/sessions.db",
         "access_agent_url": "http://control-plane:8090",
         "access_stewards": ["steward"],
         "max_concurrent_runs": 10,
@@ -343,7 +344,7 @@ RICH_CONFIG: dict[str, Any] = {
             "max_failure_streak": 5,
         },
     },
-    "access": {"ask_timeout_s": 300},
+    "access": {"ask_timeout_s": 300, "ask_remember_s": 600},
     "protocols": {"a2a": {"port_range": [9100, 9199]}, "mcp": {"startup_timeout_s": 15}},
     "registry": {
         "backend": "filesystem",
