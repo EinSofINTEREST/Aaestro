@@ -290,6 +290,22 @@ Widening is not here. Grants come from a permission agent within the ceiling, an
 changed in the group declaration. For an emergency, see the
 [access control runbook](runbooks/access-control.md).
 
+#### Held calls (#1076)
+
+At the top of the operator's **권한** tab, **보류 중인 호출** lists calls waiting for an
+access decision, oldest first. Each card shows the agent, call kind, target, argument summary,
+time remaining, and any claimed task and caller. Claimed values are not authenticated. The list
+refreshes every two seconds while the tab is visible; a refresh preserves the reason and selected
+scope. An empty list says there are no held calls.
+
+Enter an optional reason, then choose **한 번만** to approve this call only, **이 태스크** to
+remember the same agent, kind, target and claimed task briefly (unavailable without a claimed task
+id), or **계속** to lift the existing ask designation for this target. **계속** grants no new
+permission. **반려** denies the call and never sends a remember scope. If another decision wins or
+the deadline passes, the panel reports the conflict and refreshes the list. See
+[list held calls](api.md#get-v1accesspending--operator) and
+[decide a held call](api.md#post-v1accesspendingpending_iddecisions--operator).
+
 #### External access approval (#1108)
 
 An operator connection has an approval panel for agents that signed-up users own and that declare outside
