@@ -24,7 +24,15 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 import structlog
-from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictStr,
+    ValidationError,
+    field_validator,
+    model_validator,
+)
 
 from aaestro.core.agent import (
     DEFAULT_TASK_TIMEOUT_S,
@@ -306,7 +314,8 @@ class SessionService:
 
         Raises:
             AaestroError: ``NF_001`` (대상 표면 · 배포 · 그래프 없음), ``RT_010`` (배포가 여럿인데
-                고르지 않음), ``VAL_002`` (입력 · 이력 키가 그래프 state 필드가 아님).
+                고르지 않음), ``VAL_002`` (입력 · 이력 키가 그래프 state 필드가 아님 · 요약 템플릿이
+                노드 id 로 쓸 수 없음).
         """
         stored = await asyncio.to_thread(self._resolved, target)
         now = self.clock()
@@ -333,6 +342,16 @@ class SessionService:
         return record
 
     def _resolved(self, target: SessionTarget) -> dict[str, Any]:
+        if target.compactor_template is not None:
+            # 요약은 템플릿 이름을 노드 id 로 부른다 — 규칙 (예약 id) 은 NodeSpec 한 곳에만 있다
+            try:
+                NodeSpec(id=target.compactor_template, agent=target.compactor)
+            except ValidationError as err:
+                raise _refused(
+                    "session compactor template is not a usable node id",
+                    field="target.compactor_template",
+                    reason="not_a_node_id",
+                ) from err
         if target.agent is not None:
             if self.direct is None:
                 raise AaestroError(
@@ -879,7 +898,16 @@ class SessionService:
             history = _history(turns, before=turn.seq, size=size)
             task_input[str(history_key)] = [*await self._carried_or_none(session), *history]
             if size is not None:
-                self._fold_window(session, turns, before=turn.seq, size=int(size))
+                try:
+                    self._fold_window(session, turns, before=turn.seq, size=int(size))
+                except Exception as err:  # noqa: BLE001 — 창 요약은 덤이다, 이력은 이미 잘라 실었다
+                    # 저장된 target 은 생성 검증을 다시 지나지 않는다 — 값이 섞여 종류 이름만
+                    log.warning(
+                        "session window summary not prepared",
+                        session_id=session_id,
+                        error_code=_error_code(err),
+                        exception_type=type(err).__name__,
+                    )
         return task_input
 
     async def _carried_or_none(self, session: SessionRecord) -> _Entries:
@@ -929,12 +957,21 @@ class SessionService:
             if self.summaries.get(key) is asyncio.current_task():
                 del self.summaries[key]
 
+    def _compacts(self, session: SessionRecord) -> bool:
+        """요약을 선언했는가 — 준비 (`_summarizer`) 와 달리 예외를 내지 않는다."""
+        target = session.target
+        return (
+            target.get("compactor") is not None
+            and target.get("compactor_template") is not None
+            and self.direct is not None
+        )
+
     def _summarizer(self, session: SessionRecord) -> tuple[StateSummarizer, NodeSpec] | None:
         """세션 배포의 요약 에이전트 — 선언이 없으면 None."""
-        target = session.target
-        compactor, template = target.get("compactor"), target.get("compactor_template")
-        if compactor is None or template is None or self.direct is None:
+        if not self._compacts(session) or self.direct is None:
             return None
+        target = session.target
+        compactor, template = target["compactor"], target["compactor_template"]
         deployment = target.get("deployment")
         runtime = _DeploymentRuntime(
             self.direct, str(compactor), None if deployment is None else str(deployment)
@@ -959,14 +996,16 @@ class SessionService:
         session = await asyncio.to_thread(self.store.get, session_id)
         if session is None or session.status != SessionStatus.CLOSED:
             return
-        if self._summarizer(session) is None:
+        if not self._compacts(session):
             return
+        # 저장소 읽기 실패는 일시 장애일 수 있어 CLOSED 로 남겨 재시도한다 — 그 뒤의 준비 · 호출
+        # 실패는 다시 해도 같으므로 COMPACTION_FAILED 로 굳힌다 (주기 확인이 끝없이 띄우지 않게)
         turns = await asyncio.to_thread(self.store.turns, session_id)
-        entries = _newest_within([*await self._carried(session), *_history(turns, before=math.inf)])
-        if not entries:
-            return
+        carried = await self._carried(session)
         try:
-            text = await self._summarize(session, entries)
+            entries = _newest_within([*carried, *_history(turns, before=math.inf)])
+            # 접을 것이 없어도 닫는다 — CLOSED 면 주기 확인이 끝없이 다시 띄운다 (빈 요약 = 빈 발췌)
+            text = await self._summarize(session, entries) if entries else ""
         except asyncio.CancelledError:
             raise
         except Exception as err:  # noqa: BLE001 — 실패도 기록한다 (다음 세션은 발췌로 간다)
@@ -1178,7 +1217,7 @@ class SessionService:
         if (
             session.status != SessionStatus.CLOSED
             or sid in self.summaries
-            or self._summarizer(session) is None
+            or not self._compacts(session)
             or self.clock() - (session.closed_at or 0.0) < SUMMARY_GRACE_S
         ):
             return

@@ -692,3 +692,128 @@ async def test_an_unreadable_predecessor_does_not_block_the_successor_run(run_st
     assert runtime.inputs[-1] == {"message": "next", "history": []}
     [warning] = [e for e in logs if e["event"] == "session carried history not loaded"]
     assert warning["error_code"] == "STOR_003"
+
+
+# --- PR 리뷰: 노드 id 로 쓸 수 없는 요약 템플릿 -----------------------------------------
+
+
+@pytest.mark.parametrize("template", ["START", "END"])
+async def test_a_compactor_template_that_is_no_node_id_is_refused_at_creation(run_store, template):
+    sessions = service(ChatRuntime(), run_store, InMemorySessionStore(), Clock(), SummaryDirect())
+    target = SessionTarget(
+        **{**COMPACTING.model_dump(exclude_none=True), "compactor_template": template}
+    )
+
+    with pytest.raises(AaestroError) as caught:
+        await sessions.create(target)
+
+    assert caught.value.code == ErrorCode.VAL_002
+    assert caught.value.details == {
+        "field": "target.compactor_template",
+        "reason": "not_a_node_id",
+    }
+    assert template not in caught.value.message
+
+
+@pytest.mark.parametrize("template", ["START", "END"])
+async def test_a_stored_unusable_compactor_template_does_not_block_the_run(run_store, template):
+    target = COMPACTING.model_copy(update={"history_turns": 2})
+    sessions, old, runtime, direct, _ = await opened(run_store, target=target)
+    # 생성 검증 전에 저장된 세션과 같다 — 저장소의 target 은 검증을 다시 지나지 않는다
+    stored = await sessions.get(old.session_id)
+    broken = SessionRecord(
+        session_id="stored-before-the-check",
+        owner=stored.owner,
+        created_by=stored.created_by,
+        target={**stored.target, "compactor_template": template},
+        created_at=stored.created_at,
+        last_activity=stored.last_activity,
+    )
+    assert await asyncio.to_thread(sessions.store.create, broken)
+
+    with capture_logs() as logs:
+        for text in ("a", "b", "c"):
+            outcome = await sessions.post(broken.session_id, message(text))
+            await settle(sessions)
+            assert outcome.result == "submitted"
+        await summaries_done(sessions)
+
+    assert history_of(runtime.inputs[-1]) == [("user", "b"), ("assistant", "echo:b")]
+    assert direct.calls == []
+    warnings = [e for e in logs if e["event"] == "session window summary not prepared"]
+    assert warnings and {w["exception_type"] for w in warnings} == {"ValidationError"}
+    assert all(template not in str(w) for w in warnings)
+
+
+async def _stored_unusable(sessions, old, clock) -> SessionRecord:
+    """생성 검증 전에 저장된, 요약 템플릿이 노드 id 가 될 수 없는 세션."""
+    stored = await sessions.get(old.session_id)
+    broken = SessionRecord(
+        session_id="stored-unusable",
+        owner=stored.owner,
+        created_by=stored.created_by,
+        target={**stored.target, "compactor_template": "START"},
+        created_at=clock.now,
+        last_activity=clock.now,
+    )
+    assert await asyncio.to_thread(sessions.store.create, broken)
+    await sessions.post(broken.session_id, message("a"))
+    await settle(sessions)
+    return broken
+
+
+@pytest.mark.parametrize("via", ["carry", "sweep"])
+async def test_a_closed_session_whose_summary_cannot_be_prepared_ends_compaction_failed(
+    run_store, via
+):
+    sessions, old, _, direct, clock = await opened(run_store)
+    broken = await _stored_unusable(sessions, old, clock)
+    clock.now += IDLE_S
+    with capture_logs() as logs:
+        if via == "carry":
+            await sessions.post(broken.session_id, message("b"))
+            await settle(sessions)
+        else:  # 닫은 프로세스가 요약을 띄우기 전에 죽은 것과 같다 — 주기 확인이 띄운다
+            new = SessionRecord(
+                session_id=carry_id(broken.session_id),
+                owner=broken.owner,
+                created_by=broken.created_by,
+                target=broken.target,
+                created_at=clock.now,
+                last_activity=clock.now,
+            )
+            assert await asyncio.to_thread(
+                sessions.store.close_and_carry, broken.session_id, new, now=clock.now
+            )
+            clock.now += 600
+            await sessions.sweep()
+        await summaries_done(sessions)
+        clock.now += 600
+        await sessions.sweep()
+        assert sessions.summaries == {}  # 다시 띄우지 않는다
+
+    assert (await sessions.get(broken.session_id)).status == SessionStatus.COMPACTION_FAILED
+    assert direct.calls == []
+    [warning] = [e for e in logs if e["event"] == "session summary failed"]
+    assert warning["error_code"] == "INTERNAL_001"
+    assert not [e for e in logs if e["event"] == "session summary not restarted"]
+
+
+async def test_a_carried_session_without_turns_ends_compacted_without_a_summary_call(run_store):
+    clock = Clock()
+    direct = SummaryDirect()
+    sessions = service(ChatRuntime(), run_store, InMemorySessionStore(clock=clock), clock, direct)
+    empty = await sessions.create(COMPACTING)  # 메시지 없이 조용해졌다
+    clock.now += IDLE_S
+
+    outcome = await sessions.post(empty.session_id, message("first"))
+    await settle(sessions)
+    await summaries_done(sessions)
+    clock.now += 600
+    await sessions.sweep()
+
+    assert outcome.session_id == carry_id(empty.session_id)
+    closed = await sessions.get(empty.session_id)
+    assert closed.status == SessionStatus.COMPACTED and closed.summary == ""
+    assert direct.calls == []
+    assert sessions.summaries == {}  # 다시 띄우지 않는다
