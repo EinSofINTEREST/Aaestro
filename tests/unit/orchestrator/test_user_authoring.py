@@ -491,3 +491,24 @@ async def test_user_delete_refused_while_deployed_names_only_its_own_key(
 
     assert refused.status_code == 400
     assert refused.json()["error"]["details"] == {"kind": "agent", "name": own}
+
+
+async def test_user_bulk_save_that_breaks_an_operator_graph_is_refused_without_naming_it(
+    app, accounts
+):
+    """운영자 그래프가 사용자 에이전트를 고정 참조하면 일괄 저장도 단건처럼 거절된다 (#1183)."""
+    async with session(app, accounts, "alice") as alice:
+        agent = await created(alice, "agents", agent_doc(NOBODY))
+    async with session(app, accounts, None) as operator:
+        graph = await created(operator, "graphs", graph_doc(NOBODY, agent=agent))
+    async with session(app, accounts, "alice") as alice:
+        bulk = await alice.put(
+            "/v1/declarations", json={"agents": {agent: agent_doc(agent, "0.2.0")}}
+        )
+        single = await alice.put(f"/v1/agents/{agent}", json=agent_doc(agent, "0.2.0"))
+
+    assert bulk.status_code == single.status_code == 400
+    assert bulk.json()["error"]["code"] == ErrorCode.VAL_002
+    assert bulk.json()["error"]["message"] == "agent change would break graphs that use it"
+    assert bulk.json()["error"]["details"] == {"agents": [agent]}
+    assert graph not in bulk.text

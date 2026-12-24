@@ -32,7 +32,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.sqlite import sqlite_transient
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 log = structlog.get_logger(__name__)
 
@@ -100,6 +100,33 @@ class AccessStore(Protocol):
 
         기록과 버전을 따로 쓰면 그 사이에 죽었을 때 기록은 바뀌고 버전은 그대로 남는다 — 재시작한
         레지스트리가 알림을 내지 않아 강제 지점이 옛 판정을 계속 쓴다.
+        """
+        ...
+
+    def lift_rule(
+        self,
+        rule_id: str,
+        at: float,
+        then: Rule | None = None,
+        *,
+        open_until: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> Rule | None:
+        """End a rule only if it is still open, and store ``then`` in the same write (#1183).
+
+        닫힌 기록이 없으면 (모르는 id · 이미 닫힘) 아무것도 쓰지 않고 ``None`` — 승인과 거절이
+        겹쳐도 하나만 이긴다. 이긴 쪽은 버전을 한 번 올린다. ``open_until`` 이 있으면 쓰기를 쥔 뒤
+        ``clock()`` 으로 읽은 시각이 그보다 앞설 때만 닫는다 — 판정 뒤 잠금 대기로 마감을 넘긴
+        승인이 커밋되지 않게. 시각의 출처는 호출자의 시계다.
+        """
+        ...
+
+    def put_pending_rule(self, rule: Rule, *, now: float, opened_after: float) -> Rule:
+        """Store a pending grant unless a live one for the same target exists — in one write.
+
+        살아 있음은 닫히지 않음 · ``expires_at > now`` · ``created_at > opened_after`` 다.
+        있으면 그것을 돌려주고 아무것도 쓰지 않는다. 넣었으면 버전을 올리고 ``rule`` 을 돌려준다
+        (#1183).
         """
         ...
 
@@ -209,6 +236,39 @@ class InMemoryAccessStore:
         self._rules[rule.rule_id] = rule
         self._version += 1
         return self._version
+
+    def lift_rule(
+        self,
+        rule_id: str,
+        at: float,
+        then: Rule | None = None,
+        *,
+        open_until: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> Rule | None:
+        found = self._rules.get(rule_id)
+        if found is None or found.lifted_at is not None:
+            return None
+        if open_until is not None and _read(clock) >= open_until:
+            return None
+        lifted = self._rules[rule_id] = replace(found, lifted_at=at)
+        if then is not None:
+            self._rules[then.rule_id] = then
+        self._version += 1
+        return lifted
+
+    def put_pending_rule(self, rule: Rule, *, now: float, opened_after: float) -> Rule:
+        same = (rule.agent, rule.kind, rule.target, rule.mode)
+        for found in self.rules(rule.agent):
+            if (
+                (found.agent, found.kind, found.target, found.mode) == same
+                and found.effect is Effect.PENDING
+                and found.active(now)
+                and found.created_at > opened_after
+            ):
+                return found
+        self.put_rule(rule)
+        return rule
 
     def rule(self, rule_id: str) -> Rule | None:
         return self._rules.get(rule_id)
@@ -550,24 +610,56 @@ class SqliteAccessStore:
 
     def put_rule(self, rule: Rule) -> int:
         with self._transaction() as conn:
-            conn.execute(
-                "INSERT OR REPLACE INTO rules VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            _insert_rule(conn, rule)
+            return _bump(conn)
+
+    def lift_rule(
+        self,
+        rule_id: str,
+        at: float,
+        then: Rule | None = None,
+        *,
+        open_until: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> Rule | None:
+        with self._transaction() as conn:
+            # 시각은 쓰기 잠금을 쥔 뒤에 읽는다 — 잠금 대기로 마감을 넘기면 닫지 않는다
+            read_at = None if open_until is None else _read(clock)
+            # 행은 커밋 전에 다 읽는다 — 진행 중인 RETURNING 문이 남으면 COMMIT 이 거절된다
+            rows = conn.execute(
+                "UPDATE rules SET lifted_at = ? WHERE rule_id = ? AND lifted_at IS NULL"
+                " AND (? IS NULL OR ? < ?) RETURNING *",
+                (at, rule_id, open_until, read_at, open_until),
+            ).fetchall()
+            if not rows:
+                return None
+            if then is not None:
+                _insert_rule(conn, then)
+            _bump(conn)
+            return _rule(rows[0])
+
+    def put_pending_rule(self, rule: Rule, *, now: float, opened_after: float) -> Rule:
+        with self._transaction() as conn:
+            row = conn.execute(
+                "SELECT * FROM rules WHERE agent = ? AND kind = ? AND target = ? AND mode IS ?"
+                " AND effect = ? AND lifted_at IS NULL"
+                " AND (expires_at IS NULL OR expires_at > ?) AND created_at > ?"
+                " ORDER BY created_at, rule_id LIMIT 1",
                 (
-                    rule.rule_id,
                     rule.agent,
                     rule.kind.value,
                     rule.target,
                     rule.mode.value if rule.mode else None,
-                    rule.effect.value,
-                    rule.decided_by,
-                    rule.requested_by,
-                    rule.reason,
-                    rule.created_at,
-                    rule.expires_at,
-                    rule.lifted_at,
+                    Effect.PENDING.value,
+                    now,
+                    opened_after,
                 ),
-            )
-            return _bump(conn)
+            ).fetchone()
+            if row is not None:
+                return _rule(row)
+            _insert_rule(conn, rule)
+            _bump(conn)
+            return rule
 
     def rule(self, rule_id: str) -> Rule | None:
         with self._reading() as conn:
@@ -753,6 +845,32 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if pending and "claimed_caller" not in pending:
         # 호출자 열이 없던 인덱스 — 지우면 스키마 스크립트가 새 정의로 다시 만든다
         conn.execute("DROP INDEX IF EXISTS pending_asks_remembered")
+
+
+def _read(clock: Callable[[], float] | None) -> float:
+    if clock is None:
+        raise ValueError("open_until needs a clock")
+    return clock()
+
+
+def _insert_rule(conn: sqlite3.Connection, rule: Rule) -> None:
+    conn.execute(
+        "INSERT OR REPLACE INTO rules VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        (
+            rule.rule_id,
+            rule.agent,
+            rule.kind.value,
+            rule.target,
+            rule.mode.value if rule.mode else None,
+            rule.effect.value,
+            rule.decided_by,
+            rule.requested_by,
+            rule.reason,
+            rule.created_at,
+            rule.expires_at,
+            rule.lifted_at,
+        ),
+    )
 
 
 def _bump(conn: sqlite3.Connection) -> int:

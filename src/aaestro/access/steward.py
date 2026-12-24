@@ -177,11 +177,13 @@ class PermissionAgent:
             raise self._unreachable(task, caller, asked) from err
         if response.status_code >= 500:
             raise self._unreachable(task, caller, asked)
-        if response.status_code != 201:
+        if response.status_code not in (201, 202):
             raise self._registry_refusal(task, caller, asked, response)
         record = response.json()
+        # 202 는 운영자 승인을 기다리는 대기다 — 부여했다고 답하지 않는다 (#1183)
+        pending = response.status_code == 202
         log.info(
-            "expansion granted",
+            "expansion pending operator approval" if pending else "expansion granted",
             agent=caller,
             resource=asked.kind.value,
             target=asked.target,
@@ -190,7 +192,8 @@ class PermissionAgent:
             task_id=task.task_id,
         )
         return {
-            "granted": True,
+            "granted": not pending,
+            **({"pending": True} if pending else {}),
             "rule_id": record["rule_id"],
             "kind": record["kind"],
             "target": record["target"],

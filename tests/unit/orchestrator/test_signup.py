@@ -484,3 +484,42 @@ def test_orchestrator_config_signup_with_its_parts_is_accepted():
     )
 
     assert (config.signup_max_accounts, OrchestratorConfig().signup_enabled) == (100, False)
+
+
+async def test_user_session_cannot_approve_a_pending_grant(tmp_path, logins, accounts):
+    """사용자 세션은 대기 중인 부여를 승인하지 못한다 — 실제 대기 기록으로 본다 (#1183)."""
+    from aaestro.access.model import Effect, Mode, ResourceKind
+    from tests.fixtures.access import KNOWLEDGE, WORKER
+
+    registry = AccessRegistry(
+        store=InMemoryAccessStore(),
+        catalog=Catalog.under(access_workspace(tmp_path)),
+        stewards=frozenset({STEWARD}),
+        user_owned=lambda name: name == WORKER,
+    )
+    pending = registry.grant(
+        registry.issue_identity(STEWARD, "dep-1"),
+        WORKER,
+        ResourceKind.MEMORY,
+        KNOWLEDGE,
+        mode=Mode.RO,
+        ttl_s=60,
+        reason="r",
+        requested_by=WORKER,
+    )
+    app = create_app(
+        InMemoryRunStore(),
+        catalog=registry.catalog,
+        token=TOKEN,
+        access=registry,
+        enforcer_token="enforcer-token",  # noqa: S106 — 테스트 토큰
+        logins=logins,
+    )
+    async with client(app) as api:
+        await signed_up(api, accounts, "alice")
+        response = await api.post(f"/v1/access/rules/{pending.rule_id}/approve")
+
+    assert pending.effect is Effect.PENDING
+    assert response.status_code == 401
+    assert registry.store.rule(pending.rule_id).lifted_at is None
+    assert not registry.decide(WORKER, ResourceKind.MEMORY, KNOWLEDGE, Mode.RO).allowed

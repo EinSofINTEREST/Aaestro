@@ -291,8 +291,8 @@ ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모
 ACC_002: 권한 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (category: network, retryable, HTTP 503)
 ACC_003: 부여 거절 — 확장 상한 초과, 권한 에이전트의 자기 부여·자기 상한 변경, 작업 에이전트의
          부여 API 호출 (category: forbidden, HTTP 403)
-ACC_004: 보류 (pending ask, #1072) 가 결정할 수 있는 상태가 아님 — 이미 결정됨 · 마감이 지나 만료됨 ·
-         동시 결정에서 짐 (category: forbidden, 상태 충돌 HTTP 409)
+ACC_004: 보류 (pending ask, #1072) 나 승인을 기다리는 부여 (#1183) 의 승인이 결정할 수 있는 상태가 아님 —
+         이미 결정됨 · 마감이 지나 만료됨 · 동시 결정에서 짐 (category: forbidden, 상태 충돌 HTTP 409)
 
 CHAN_001: 채널 허용 목록 (`spec.users.allow`) 밖 사용자의 메시지, 승인자 (`spec.users.approvers`) 밖 사용자의 결정 버튼 — 응답 없이 기록만 한다 (category: forbidden).
           던지지 않는다 — 채널 게이트웨이의 WARN 로그 `error_code` 로만 남는다 (#366)

@@ -300,3 +300,16 @@ async def test_a_non_finite_ttl_is_refused_before_any_grant_call(registry, ttl):
     assert result.error.code == ErrorCode.VAL_002
     assert link.calls == 0 and allows(registry, WORKER) == []
     assert "inf" not in str(result.error.details) and "nan" not in str(result.error.details)
+
+
+async def test_a_grant_to_a_user_agent_waits_for_the_operator(registry):
+    """레지스트리가 202 로 대기를 알리면 권한 에이전트는 부여했다고 말하지 않는다 (#1183)."""
+    registry.user_owned = lambda name: name == WORKER
+
+    result = await steward_for(registry).execute(request())
+
+    assert result.status is TaskStatus.COMPLETED, result.error
+    assert result.output["granted"] is False and result.output["pending"] is True
+    [rule] = registry.rules(WORKER)
+    assert rule.effect is Effect.PENDING and result.output["rule_id"] == rule.rule_id
+    assert not registry.decide(WORKER, ResourceKind.EGRESS, "api.search.example.com").allowed

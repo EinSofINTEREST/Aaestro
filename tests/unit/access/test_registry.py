@@ -860,16 +860,93 @@ def test_an_operator_agent_keeps_its_declared_global_space(registry, global_fact
     assert decision.allowed and decision.decided_by == DECLARATION
 
 
-def test_a_grant_does_not_open_a_global_space_to_a_user_agent(registry, global_facts, steward):
-    registry.user_owned = _owned_by_users(LONER)
-    for target in (LONER, PEER):
-        registry.grant(
-            steward, target, ResourceKind.MEMORY, GLOBAL_FACTS,
-            mode=Mode.RO, ttl_s=30, reason="r", requested_by=target,
-        )  # fmt: skip
+def test_a_global_space_grant_to_a_user_agent_is_refused_as_beyond_the_ceiling(
+    registry, global_facts, steward
+):
+    """판정이 늘 거부할 규칙을 기록하지 않는다 — 상한 밖과 같은 거절 (#1183)."""
+    import structlog
 
+    from aaestro.observability.metrics import Metrics
+
+    registry.metrics = Metrics()
+    registry.user_owned = _owned_by_users(LONER)
+
+    with structlog.testing.capture_logs() as logs:
+        err = refused(
+            lambda: registry.grant(
+                steward,
+                LONER,
+                ResourceKind.MEMORY,
+                GLOBAL_FACTS,
+                mode=Mode.RO,
+                ttl_s=30,
+                reason="r",
+                requested_by=LONER,
+            )  # fmt: skip
+        )
+
+    assert err.code == ErrorCode.ACC_003
+    assert err.message == "grant exceeds the expansion ceiling"
+    refusal = next(e for e in logs if e["event"] == "access grant refused")
+    assert refusal["agent"] == LONER and refusal["error_code"] == "ACC_003"
+    assert refusal["target"] == GLOBAL_FACTS and refusal["resource"] == "memory"
+    assert (
+        registry.metrics.registry.get_sample_value(
+            "aaestro_access_grants_total",
+            {"resource": "memory", "op": "refuse", "decided_by": STEWARD},
+        )
+        == 1.0
+    )
+    assert not registry.rules(LONER), "거절된 부여가 기록으로 남았다"
     assert not registry.decide(LONER, ResourceKind.MEMORY, GLOBAL_FACTS, Mode.RO).allowed
+
+
+def test_an_operator_agent_still_gets_a_global_space_grant(registry, global_facts, steward):
+    registry.user_owned = _owned_by_users(LONER)
+    registry.grant(
+        steward, PEER, ResourceKind.MEMORY, GLOBAL_FACTS,
+        mode=Mode.RO, ttl_s=30, reason="r", requested_by=PEER,
+    )  # fmt: skip
+
     assert registry.decide(PEER, ResourceKind.MEMORY, GLOBAL_FACTS, Mode.RO).decided_by == STEWARD
+
+
+def test_a_user_agent_is_not_shown_a_declared_global_space(registry, global_facts):
+    registry.baselines = {ResourceKind.MEMORY: MemoryBaseline(registry.catalog)}
+    registry.user_owned = _owned_by_users(WORKER)
+
+    spaces = [space for space, _ in registry.declared(WORKER)[ResourceKind.MEMORY]]
+
+    assert GLOBAL_FACTS not in spaces
+
+
+def test_an_operator_agent_is_shown_its_declared_global_space(registry, global_facts):
+    registry.baselines = {ResourceKind.MEMORY: MemoryBaseline(registry.catalog)}
+    registry.user_owned = _owned_by_users(PEER)
+
+    assert (GLOBAL_FACTS, Mode.RW) in registry.declared(WORKER)[ResourceKind.MEMORY]
+
+
+def test_a_user_agents_ceilings_drop_global_spaces_but_keep_the_rest(registry, workspace):
+    ceiling = {
+        "max_ttl_s": 60,
+        "memory": [{"space": GLOBAL_FACTS, "mode": "ro"}],
+        "egress": ["api.search.example.com"],
+    }
+    write(workspace / "groups" / "global.yaml", group("global", {"access": {"ceiling": ceiling}}))
+    registry.user_owned = _owned_by_users(WORKER)
+
+    shown = registry.ceilings(WORKER)["global"]
+
+    assert shown.memory == ()
+    assert shown.egress == ("api.search.example.com",)
+    assert shown.max_ttl_s == 60
+
+
+def test_an_operator_agents_ceilings_keep_global_spaces(registry, global_facts):
+    registry.user_owned = _owned_by_users(PEER)
+
+    assert [m.space for m in registry.ceilings(WORKER)["global"].memory] == [GLOBAL_FACTS]
 
 
 def test_a_user_agent_keeps_its_group_space(registry):

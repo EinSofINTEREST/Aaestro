@@ -18,12 +18,13 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
 
 import structlog
-from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, status
+from fastapi import APIRouter, Body, FastAPI, HTTPException, Query, Request, Response, status
 from pydantic import AfterValidator, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from aaestro.access.model import (
     MAX_CREDENTIAL_CHARS,
     MAX_TARGET_CHARS,
+    Effect,
     Mode,
     PendingAsk,
     ResourceKind,
@@ -430,8 +431,13 @@ def mount_access(
         }
 
     @stewards_only.post("/v1/access/grants", status_code=status.HTTP_201_CREATED)
-    async def grant(request: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
-        """부여 — 자격은 **호출한 권한 에이전트 자신의** 신원이다."""
+    async def grant(
+        request: Request, response: Response, body: Annotated[Any, Body()]
+    ) -> dict[str, Any]:
+        """부여 — 자격은 **호출한 권한 에이전트 자신의** 신원이다.
+
+        사용자 에이전트 대상은 운영자 승인을 기다리는 대기 기록이라 202 다 (#1183).
+        """
         asked = parsed(body, GrantRequest)
         rule = registry.grant(
             presented_token(request) or "",
@@ -443,6 +449,8 @@ def mount_access(
             reason=asked.reason,
             requested_by=asked.requested_by,
         )
+        if rule.effect is Effect.PENDING:
+            response.status_code = status.HTTP_202_ACCEPTED
         return rule_view(rule)
 
     enforcer = APIRouter(
@@ -701,6 +709,11 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
             remember=asked.remember,
         )
         return pending_view(settled)
+
+    @api.post("/v1/access/rules/{rule_id}/approve", status_code=status.HTTP_201_CREATED)
+    async def approve(rule_id: str) -> dict[str, Any]:
+        """승인을 기다리는 부여를 허용으로 — 거절은 같은 기록을 끝내는 ``DELETE`` 다 (#1183)."""
+        return rule_view(registry.approve(rule_id))
 
     @api.delete("/v1/access/rules/{rule_id}")
     async def lift(rule_id: str) -> dict[str, Any]:
