@@ -153,7 +153,7 @@ class SpaceIndex:
         예외 문자열은 입력을 되비출 수 있어 종류 이름만 싣고 원인 체인을 끊는다.
         """
         try:
-            vectors = self.embedder.embed(texts)
+            vectors = tuple(self.embedder.embed(texts))
         except (AaestroError, MemoryError):
             raise
         except Exception as err:  # noqa: BLE001
@@ -354,14 +354,14 @@ class IndexQueue:
                 entry, spec = remaining[0]
                 index = indexes.get(entry.space)
                 if index is None:
-                    self._record_failure(entry, reason="unknown space")
                     retry.append(remaining.pop(0))
+                    self._record_failure(entry, reason="unknown space")
                     continue
                 try:
                     index.add(entry, spec)
                 except AaestroError:
-                    self._record_failure(entry, reason="index rejected the entry")
                     retry.append(remaining.pop(0))
+                    self._record_failure(entry, reason="index rejected the entry")
                     continue
                 self.failures.pop(entry.entry_id, None)
                 remaining.pop(0)
@@ -370,7 +370,8 @@ class IndexQueue:
             # _record_failure 가 MEM_003 을 던져도 진행 상황을 잃지 않는다.
             # 성공한 항목이 큐에 남으면 다음 drain 에서 중복 색인되어
             # dedup 과 idf 랭킹 가정이 깨진다
-            self.pending = retry + remaining
+            # 실패한 항목은 뒤로 — 상한에 닿아 MEM_003 이 나도 뒤 항목이 굶지 않는다
+            self.pending = remaining + retry
 
         return indexed
 

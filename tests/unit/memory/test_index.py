@@ -754,3 +754,36 @@ def test_embedder_returning_the_wrong_vector_count_is_mem_003():
         index.add(entry("항목"), spec())
 
     assert exc_info.value.code == "MEM_003"
+
+
+def test_a_permanently_failing_entry_does_not_starve_later_entries():
+    queue = IndexQueue(max_failures=3)
+    bad = entry("다른 space", space="local:writer:longterm")
+    queue.submit(bad, spec())
+    index = SpaceIndex(space=SPACE)
+    goods = []
+    for n in range(5):
+        goods.append(entry(f"정상 항목 {n}"))
+        queue.submit(goods[-1], spec())
+        with contextlib.suppress(AaestroError):
+            queue.drain({SPACE: index})
+    # 상한에 닿은 drain 은 뒤 항목에 못 갔다 — 다음 drain 이 먼저 처리한다
+    with contextlib.suppress(AaestroError):
+        queue.drain({SPACE: index})
+
+    assert {chunk.entry_id for chunk in index.chunks} == {g.entry_id for g in goods}
+    assert [item.entry_id for item, _ in queue.pending] == [bad.entry_id]
+
+
+@pytest.mark.parametrize("returned", [None, (v for v in ())])
+def test_embedder_returning_a_non_sequence_is_mem_003(returned):
+    class Odd:
+        dimensions = 16
+
+        def embed(self, texts):
+            return returned
+
+    with pytest.raises(AaestroError) as exc_info:
+        SpaceIndex(space=SPACE, embedder=Odd()).add(entry("항목"), spec())
+
+    assert exc_info.value.code == "MEM_003"
