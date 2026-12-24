@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from aaestro.channels.control_client import ControlClient
-from aaestro.channels.gateway import Gateway, channel_run_id
+from aaestro.channels.gateway import Gateway, channel_message_id
 from aaestro.channels.platforms.base import Button, InboundMessage
 from aaestro.channels.platforms.fake import FakeAdapter
 from aaestro.channels.settings import channel_settings
@@ -23,7 +23,7 @@ from tests.fixtures.waiting import until
 from tests.unit.channels.test_delivery import RunPlane, next_poll, submitted
 from tests.unit.channels.test_gateway import TOKEN, count, no_sleep, problem, running
 
-RUN = channel_run_id("ops", "c1:1")
+RUN = channel_message_id("ops", "c1:1")
 GATE = "a" * 32
 DEADLINE = 1_800_000_000.0
 STATE_SECRET = "secret-state-value"  # noqa: S105 — 테스트 값
@@ -124,7 +124,7 @@ async def submit_run(store, plane, control, metrics, channel=None) -> None:
 
 def press(value: str, *, user: str = "u1", chat: str = "c1", key: str = "c1:cb1") -> InboundMessage:
     return InboundMessage(
-        platform="telegram", delivery_key=key, conversation_key=key, chat=chat, user=user,
+        platform="telegram", delivery_key=key, session_key=chat, chat=chat, user=user,
         is_direct=False, text="", reply_to="7", button=value,
     )  # fmt: skip
 

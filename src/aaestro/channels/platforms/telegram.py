@@ -275,7 +275,8 @@ def _parse(update: Any) -> InboundMessage | str:
         platform="telegram",
         # chat 안에서 message_id 는 유일하다 — update_id 는 재시작돼 영구 키가 아니다 (클래스 설명)
         delivery_key=f"{chat_id}:{message_id}",
-        conversation_key=f"{chat_id}:{thread}" if topic else f"{chat_id}:{message_id}",
+        # 토픽은 그 토픽이, 토픽 밖은 대화 전체가 세션이다 (#1166)
+        session_key=f"{chat_id}:{thread}" if topic else chat_id,
         chat=chat_id,
         user=str(sender["id"]),
         is_direct=chat.get("type") == "private",
@@ -308,7 +309,8 @@ def _parse_press(query: Any) -> InboundMessage | str:
         platform="telegram",
         # 콜백 id 는 눌림마다 유일하다 — 재전달된 update 는 같은 키
         delivery_key=f"{chat_id}:{message_id}:cb:{query['id']}",
-        conversation_key=f"{chat_id}:{thread}" if topic else f"{chat_id}:{message_id}",
+        # 토픽은 그 토픽이, 토픽 밖은 대화 전체가 세션이다 (#1166)
+        session_key=f"{chat_id}:{thread}" if topic else chat_id,
         chat=chat_id,
         user=str(sender["id"]),
         is_direct=chat.get("type") == "private",

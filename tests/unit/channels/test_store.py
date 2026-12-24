@@ -1,4 +1,4 @@
-"""Channel store — inbox dedup and conversation → run map (#366)."""
+"""Channel store — inbox dedup, conversation → session map and delivery watches (#366 · #1166)."""
 
 from __future__ import annotations
 
@@ -11,17 +11,17 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from aaestro.channels.platforms.base import InboundMessage
-from aaestro.channels.store import ChannelStore, channel_run_id
+from aaestro.channels.store import ChannelStore
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 
 FIXED = datetime(2026, 12, 9, tzinfo=UTC)
 
 
-def message(key: str = "c1:1", conversation: str = "c1:1") -> InboundMessage:
+def message(key: str = "c1:1", session: str = "c1") -> InboundMessage:
     return InboundMessage(
         platform="fake",
         delivery_key=key,
-        conversation_key=conversation,
+        session_key=session,
         chat="c1",
         user="u1",
         is_direct=False,
@@ -66,31 +66,77 @@ async def test_pending_keeps_recorded_order(store):
     assert [m.delivery_key for m in await store.pending("ops")] == ["c1:3", "c1:1", "c1:2"]
 
 
-async def test_reopen_keeps_pending_and_bindings(tmp_path):
+async def test_reopen_keeps_pending_and_session_map(tmp_path):
     path = tmp_path / "channels.db"
     first = ChannelStore(path)
     await first.record("ops", message("c1:1"))
     await first.record("ops", message("c1:2"))
     await first.mark_done("ops", "c1:1")
-    await first.bind("ops", "c1:1", "run-a")
+    await first.claim_session("ops", "c1", "s-a")
     await first.close()
 
     second = ChannelStore(path)
     try:
         assert [m.delivery_key for m in await second.pending("ops")] == ["c1:2"]
-        assert await second.run_for("ops", "c1:1") == "run-a"
+        assert await second.session_for("ops", "c1") == "s-a"
         # 처리한 메시지의 재전달도 걸러진다
         assert await second.record("ops", message("c1:1")) is False
     finally:
         await second.close()
 
 
-async def test_bind_twice_keeps_first_run(store):
-    await store.bind("ops", "c1:1", "run-a")
-    await store.bind("ops", "c1:1", "run-b")
+async def test_claim_session_twice_keeps_first_and_is_channel_scoped(store):
+    assert await store.claim_session("ops", "c1", "s-a") == "s-a"
+    assert await store.claim_session("ops", "c1", "s-b") == "s-a"
 
-    assert await store.run_for("ops", "c1:1") == "run-a"
-    assert await store.run_for("dev", "c1:1") is None
+    assert await store.session_for("ops", "c1") == "s-a"
+    assert await store.session_for("dev", "c1") is None
+
+
+async def test_claim_session_concurrent_claims_agree_on_one(store):
+    won = await asyncio.gather(*(store.claim_session("ops", "c1", f"s-{i}") for i in range(8)))
+
+    assert len(set(won)) == 1
+
+
+async def test_move_session_only_from_the_current_session(store):
+    await store.claim_session("ops", "c1", "s-a")
+
+    assert not await store.move_session("ops", "c1", "s-x", "s-b")
+    assert await store.move_session("ops", "c1", "s-a", "s-b")
+    assert await store.session_for("ops", "c1") == "s-b"
+    assert not await store.move_session("ops", "c1", "s-a", "s-c")
+
+
+async def test_turn_watch_is_marked_sending_once_and_survives_reopen(tmp_path):
+    store = ChannelStore(tmp_path / "channels.db", clock=lambda: FIXED)
+    await store.watch_turn("ops", "s-1", 2, "c1", False, "1")
+    await store.watch_turn("ops", "s-1", 2, "c9", True, "9")  # 같은 턴은 처음 기록이 이긴다
+    (watch,) = await store.watched_turns("ops")
+    assert (watch.session_id, watch.seq, watch.chat, watch.is_direct, watch.reply_to) == (
+        "s-1", 2, "c1", False, "1",
+    )  # fmt: skip
+
+    assert await store.mark_turn_sending("ops", "s-1", 2, "reply")
+    assert not await store.mark_turn_sending("ops", "s-1", 2, "reply")
+    assert await store.watched_turns("ops") == []
+    await store.close()
+
+    reopened = ChannelStore(tmp_path / "channels.db", clock=lambda: FIXED)
+    assert await reopened.watched_turns("ops") == []
+    assert not await reopened.mark_turn_sending("ops", "s-1", 2, "reply")
+    await reopened.close()
+
+
+async def test_turn_retry_returns_to_the_watch_and_other_states_leave_it(store):
+    for seq in (1, 2, 3):
+        await store.watch_turn("ops", "s-1", seq, "c1", False, "1")
+    await store.settle_turn("ops", "s-1", 1, "retry")
+    await store.settle_turn("ops", "s-1", 2, "sent")
+    await store.settle_turn("ops", "s-1", 3, "closed")
+
+    assert [w.seq for w in await store.watched_turns("ops")] == [1]
+    assert await store.watched_turns("other") == []
 
 
 async def test_connect_creates_owner_only_file(store, tmp_path):
@@ -198,13 +244,13 @@ async def test_open_old_file_without_button_column_adds_it(tmp_path):
     conn = sqlite3.connect(path)
     conn.execute(
         "CREATE TABLE inbox (seq INTEGER PRIMARY KEY AUTOINCREMENT, channel TEXT NOT NULL, "
-        "delivery_key TEXT NOT NULL, platform TEXT NOT NULL, conversation_key TEXT NOT NULL, "
+        "delivery_key TEXT NOT NULL, platform TEXT NOT NULL, session_key TEXT NOT NULL, "
         "chat TEXT NOT NULL, user TEXT NOT NULL, is_direct INTEGER NOT NULL, text TEXT NOT NULL, "
         "reply_to TEXT NOT NULL, status TEXT NOT NULL, received_at TEXT NOT NULL, "
         "UNIQUE (channel, delivery_key))"
     )
     conn.execute(
-        "INSERT INTO inbox (channel, delivery_key, platform, conversation_key, chat, user, "
+        "INSERT INTO inbox (channel, delivery_key, platform, session_key, chat, user, "
         "is_direct, text, reply_to, status, received_at) "
         "VALUES ('ops','k','fake','k','c1','u1',0,'old','1','pending','t')"
     )
@@ -282,18 +328,21 @@ async def test_prune_old_finished_rows_are_deleted_and_counted(aging):
         await settled_run(store, f"run-{state}", state)
     await gate_notice(store, "g-sent", "run-gone", "sent")
     await gate_notice(store, "g-failed", "run-gone", "failed")
+    for seq, state in ((1, "sent"), (2, "closed")):
+        await store.watch_turn("ops", "s-1", seq, "c1", False, "1")
+        await store.settle_turn("ops", "s-1", seq, state)
+    await store.claim_session("ops", "c1", "s-1")
     now[0] = FIXED + RETENTION + timedelta(seconds=1)
 
-    assert await store.prune("ops", RETENTION) == (1, 3, 2)
+    assert await store.prune("ops", RETENTION) == (1, 3, 2, 2, 1)
 
-    assert [table_count(store, t) for t in ("inbox", "run_deliveries", "gate_notices")] == [0] * 3
+    tables = ("inbox", "run_deliveries", "gate_notices", "turn_watches", "sessions")
+    assert [table_count(store, t) for t in tables] == [0] * 5
 
 
 async def test_prune_unfinished_rows_are_kept_however_old(aging):
     store, now = aging
     await store.record("ops", message("c1:pending"))
-    await store.record("ops", message("c1:invoking"))
-    await store.mark_invoking("ops", "c1:invoking")
     await store.watch("ops", "run-watching", "c1", False, "1")
     await settled_run(store, "run-retry", "retry")
     await store.watch("ops", "run-sending", "c1", False, "1")
@@ -302,11 +351,15 @@ async def test_prune_unfinished_rows_are_kept_however_old(aging):
     await gate_notice(store, "g-sending", "run-gone", "sending")
     # 아직 감시 중인 run 의 끝난 알림은 지우면 다음 poll 이 같은 게이트를 다시 알린다
     await gate_notice(store, "g-watched", "run-watching", "sent")
+    await store.watch_turn("ops", "s-1", 1, "c1", False, "1")
     now[0] = FIXED + timedelta(days=365)
+    # 아직 쓰이는 대화의 매핑은 남는다 — 조회가 쓰인 시각을 남긴다
+    await store.claim_session("ops", "c1", "s-1")
 
-    assert await store.prune("ops", RETENTION) == (0, 0, 0)
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0)
 
-    assert [table_count(store, t) for t in ("inbox", "run_deliveries", "gate_notices")] == [2, 3, 3]
+    tables = ("inbox", "run_deliveries", "gate_notices", "turn_watches", "sessions")
+    assert [table_count(store, t) for t in tables] == [1, 3, 3, 1, 1]
 
 
 async def test_prune_rows_inside_the_retention_are_kept(aging):
@@ -314,12 +367,24 @@ async def test_prune_rows_inside_the_retention_are_kept(aging):
     await store.record("ops", message())
     await store.mark_done("ops", "c1:1")
     await settled_run(store, "run-sent", "sent")
+    await store.claim_session("ops", "c1", "s-1")
     now[0] = FIXED + RETENTION  # 기준 시각과 같은 행은 지우지 않는다
 
-    assert await store.prune("ops", RETENTION) == (0, 0, 0)
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0)
 
     now[0] = FIXED + RETENTION + timedelta(microseconds=1)
-    assert await store.prune("ops", RETENTION) == (1, 1, 0)
+    assert await store.prune("ops", RETENTION) == (1, 1, 0, 0, 1)
+
+
+async def test_prune_session_map_used_recently_is_kept(aging):
+    store, now = aging
+    await store.claim_session("ops", "c1", "s-1")
+    now[0] = FIXED + RETENTION
+    assert await store.session_for("ops", "c1") == "s-1"  # 쓰인 시각이 새로 남는다
+    now[0] = FIXED + RETENTION + timedelta(days=1)
+
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0)
+    assert await store.session_for("ops", "c1") == "s-1"
 
 
 async def test_prune_other_channel_rows_are_untouched(aging):
@@ -328,7 +393,7 @@ async def test_prune_other_channel_rows_are_untouched(aging):
     await store.mark_done("dev", "c1:1")
     now[0] = FIXED + timedelta(days=30)
 
-    assert await store.prune("ops", RETENTION) == (0, 0, 0)
+    assert await store.prune("ops", RETENTION) == (0, 0, 0, 0, 0)
     assert table_count(store, "inbox") == 1
 
 
@@ -358,21 +423,25 @@ async def test_prune_storage_failure_rolls_back_and_raises_stor_003(aging):
     assert table_count(store, "inbox") == 1 and table_count(store, "run_deliveries") == 1
 
 
-@pytest.mark.parametrize(("inbox_state", "kept"), [("pending", 1), ("invoking", 1), ("done", 0)])
-async def test_prune_old_sent_delivery_stays_while_its_message_is_not_closed(
+@pytest.mark.parametrize(("inbox_state", "kept"), [("pending", 2), ("done", 0)])
+async def test_prune_old_sent_deliveries_stay_while_an_old_message_is_still_pending(
     aging, inbox_state, kept
 ):
+    """재시작 복구가 같은 message_id 로 다시 보내 감시를 되살린다 — 그 전달 기록이 남아야 한다.
+
+    어느 행이 그 메시지의 것인지 모르므로 오래된 pending 이 남은 동안은 전달 기록을 지우지 않는다.
+    """
     store, now = aging
     await store.record("ops", message("c1:1"))
-    if inbox_state == "invoking":
-        await store.mark_invoking("ops", "c1:1")
     if inbox_state == "done":
         await store.mark_done("ops", "c1:1")
-    await settled_run(store, channel_run_id("ops", "c1:1"), "sent")
+    await settled_run(store, "run-of-c1-1", "sent")
+    await store.watch_turn("ops", "s-1", 1, "c1", False, "1")
+    await store.settle_turn("ops", "s-1", 1, "sent")
     await settled_run(store, "run-unrelated", "sent")
     now[0] = FIXED + RETENTION + timedelta(seconds=1)
 
     await store.prune("ops", RETENTION)
 
-    # 관련 없는 run 은 지워지고, 닫히지 않은 메시지의 run 만 남는다
     assert table_count(store, "run_deliveries") == kept
+    assert table_count(store, "turn_watches") == kept // 2

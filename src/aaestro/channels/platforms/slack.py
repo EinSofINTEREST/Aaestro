@@ -181,7 +181,8 @@ class SlackAdapter:
         if message.buttons:
             check_buttons(message.buttons)
             body["blocks"] = _blocks(message.text, message.buttons)
-        if message.reply_to is not None:
+        # 빈 앵커는 thread 밖 DM 의 최상위 회신이다 (#1166)
+        if message.reply_to:
             body["thread_ts"] = message.reply_to
         answer = await self._call("chat.postMessage", self._bot_token, body)
         ts = answer.get("ts")
@@ -363,17 +364,32 @@ def _message(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
         return None, "empty_text"
     thread = event.get("thread_ts")
     anchor = thread if isinstance(thread, str) else ts
+    direct = event.get("channel_type") == "im"
     return InboundMessage(
         platform="slack",
         # envelope_id 가 아니라 메시지 신원 — 재전달이 새 envelope 으로 와도 같은 키
         delivery_key=f"{team}:{chat}:{ts}",
-        conversation_key=f"{chat}:{anchor}",
+        session_key=_session_key(chat, thread, anchor, direct=direct),
         chat=chat,
         user=user,
-        is_direct=event.get("channel_type") == "im",
+        is_direct=direct,
         text=text,
-        reply_to=anchor,
+        reply_to=_reply_anchor(thread, anchor, direct=direct),
     ), ""
+
+
+def _session_key(chat: str, thread: object, anchor: str, *, direct: bool) -> str:
+    """thread 는 그 thread 가, thread 밖의 DM 은 대화 전체가, 채널 최상위 메시지는 그 메시지를
+    뿌리로 하는 thread 가 세션이다 (#1166)."""
+    if not isinstance(thread, str) and direct:
+        return chat
+    return f"{chat}:{anchor}"
+
+
+def _reply_anchor(thread: object, anchor: str, *, direct: bool) -> str:
+    """thread 밖 DM 은 대화 전체가 세션이라 최상위로 답한다 (빈 앵커) — 그 메시지의 thread 에 달면
+    거기서 이어 말한 글이 다른 세션이 된다."""
+    return "" if not isinstance(thread, str) and direct else anchor
 
 
 def _press(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
@@ -404,18 +420,18 @@ def _press(frame: dict[str, Any]) -> tuple[InboundMessage | None, str]:
         return None, "malformed"
     chat, user_id, message_ts, value, action_ts = strings
     anchor = thread if isinstance(thread, str) else message_ts
+    # block_actions 에는 channel_type 이 없다 — DM id 는 D 로 시작
+    direct = chat.startswith("D")
     return InboundMessage(
         platform="slack",
         # 같은 눌림의 재전달은 새 envelope 이어도 같은 키 — action_ts 가 눌림마다 다르다
         delivery_key=f"{team_id}:{chat}:{message_ts}:{action_ts}",
-        conversation_key=f"{chat}:{anchor}",
+        session_key=_session_key(chat, thread, anchor, direct=direct),
         chat=chat,
         user=user_id,
-        is_direct=chat.startswith(
-            "D"
-        ),  # block_actions 에는 channel_type 이 없다 — DM id 는 D 로 시작
+        is_direct=direct,
         text="",
-        reply_to=anchor,
+        reply_to=_reply_anchor(thread, anchor, direct=direct),
         button=value,
     ), ""
 

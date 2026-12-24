@@ -28,7 +28,7 @@ from aaestro.core.channel import ChannelManifest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
 from tests.fixtures.waiting import until
-from tests.unit.channels.test_gateway import ControlPlane, inbox_has, running
+from tests.unit.channels.test_gateway import ControlPlane, inbox_has, next_poll, running
 
 TOKEN = "123456:TESTTOKEN-MARKER"  # noqa: S105 — 테스트 값
 MARKER = "TESTTOKEN-MARKER"
@@ -148,7 +148,7 @@ async def test_receive_private_message_maps_to_direct_inbound(bot, adapter):
     message = await adapter.receive()
 
     assert message == InboundMessage(
-        platform="telegram", delivery_key="42:5", conversation_key="42:5", chat="42", user="42",
+        platform="telegram", delivery_key="42:5", session_key="42", chat="42", user="42",
         is_direct=True, text="hello", reply_to="5",
     )  # fmt: skip
 
@@ -158,18 +158,18 @@ async def test_receive_group_message_is_not_direct(bot, adapter):
 
     message = await adapter.receive()
 
-    assert (message.chat, message.conversation_key, message.is_direct, message.reply_to) == (
-        "-100123", "-100123:9", False, "9",
+    assert (message.chat, message.session_key, message.is_direct, message.reply_to) == (
+        "-100123", "-100123", False, "9",
     )  # fmt: skip
 
 
-async def test_receive_topic_message_keys_conversation_and_anchor_by_thread(bot, adapter):
+async def test_receive_topic_message_keys_session_and_anchor_by_thread(bot, adapter):
     bot.batches = [[update(7, chat_id=-100123, chat_type="supergroup", message_id=9,
                            message_thread_id=3, is_topic_message=True)]]  # fmt: skip
 
     message = await adapter.receive()
 
-    assert (message.conversation_key, message.reply_to) == ("-100123:3", "3:9")
+    assert (message.session_key, message.reply_to) == ("-100123:3", "3:9")
 
 
 async def test_receive_thread_id_without_topic_flag_is_plain_chat(bot, adapter):
@@ -177,7 +177,31 @@ async def test_receive_thread_id_without_topic_flag_is_plain_chat(bot, adapter):
 
     message = await adapter.receive()
 
-    assert (message.conversation_key, message.reply_to) == ("-1:9", "9")
+    assert (message.session_key, message.reply_to) == ("-1", "9")
+
+
+async def test_receive_consecutive_chat_messages_share_the_chat_session(bot, adapter):
+    """thread 없는 대화는 대화 전체가 세션이다 (#1166) — 메시지마다 키가 갈리지 않는다."""
+    bot.batches = [[update(7, chat_id=-5, chat_type="group", message_id=1),
+                    update(8, chat_id=-5, chat_type="group", message_id=2)]]  # fmt: skip
+
+    first, second = await adapter.receive(), await adapter.receive()
+
+    assert first.delivery_key != second.delivery_key
+    assert first.session_key == second.session_key == "-5"
+
+
+async def test_receive_topics_are_separate_sessions(bot, adapter):
+    bot.batches = [[update(7, chat_id=-5, chat_type="supergroup", message_id=1,
+                           message_thread_id=3, is_topic_message=True),
+                    update(8, chat_id=-5, chat_type="supergroup", message_id=2,
+                           message_thread_id=4, is_topic_message=True),
+                    update(9, chat_id=-5, chat_type="supergroup", message_id=5,
+                           message_thread_id=3, is_topic_message=True)]]  # fmt: skip
+
+    keys = [(await adapter.receive()).session_key for _ in range(3)]
+
+    assert keys == ["-5:3", "-5:4", "-5:3"]
 
 
 # --- offset / acknowledgement ------------------------------------------------------------------
@@ -638,7 +662,7 @@ async def test_gateway_dm_reaches_agent_and_reply_goes_back_through_send_message
     adapter = telegram_adapter(
         channel_manifest(), {"bot": TOKEN}, transport=httpx.MockTransport(watching)
     )
-    gateway = Gateway(channel_manifest(), adapter, store, control, Metrics())
+    gateway = Gateway(channel_manifest(), adapter, store, control, Metrics(), poll_sleep=next_poll)
     try:
         async with running(gateway):
             await until(lambda: bool(bot.bodies("sendMessage")) and bool(recorded_at_ack))
@@ -646,8 +670,10 @@ async def test_gateway_dm_reaches_agent_and_reply_goes_back_through_send_message
         await control.aclose()
         await store.close()
 
-    (invoke,) = plane.paths("POST", "/v1/agents/helper/invoke")
-    assert json.loads(invoke.content)["input"] == {"question": "question?"}
+    (create,) = plane.created()
+    assert json.loads(create.content)["target"]["agent"] == "helper"
+    (post,) = plane.posted()
+    assert json.loads(post.content)["text"] == "question?"
     assert bot.bodies("sendMessage") == [
         {"chat_id": 42, "text": "the answer", "reply_parameters": {"message_id": 5}}
     ]

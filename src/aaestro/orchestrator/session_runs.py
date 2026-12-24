@@ -27,11 +27,9 @@ import structlog
 from pydantic import (
     BaseModel,
     ConfigDict,
-    Field,
     StrictStr,
     ValidationError,
     field_validator,
-    model_validator,
 )
 
 from aaestro.core.agent import (
@@ -41,10 +39,11 @@ from aaestro.core.agent import (
     TaskStatus,
     steer_issuer_problem,
 )
-from aaestro.core.channel import Identifier
+from aaestro.core.channel import MAX_HISTORY_TURNS, Followup
+from aaestro.core.channel import BindingTarget as SessionTarget
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem, new_ulid
-from aaestro.core.manifest import AgentName, agent_name
+from aaestro.core.manifest import agent_name
 from aaestro.core.topology import NodeSpec
 from aaestro.orchestrator.compaction import SUMMARY_PROMPT_MAX_CHARS, summary_items
 from aaestro.orchestrator.owners import OPERATOR
@@ -91,9 +90,6 @@ SUMMARY_PREFIX = "summary:"
 
 RESERVED_MESSAGE_PREFIXES = (REPLY_PREFIX, SUMMARY_PREFIX)
 
-MAX_HISTORY_TURNS = 1000
-"""``history_turns`` 의 상한 — 창이 이보다 크면 접기가 사실상 돌지 않는다."""
-
 CARRY_EXCERPT_TURNS = 6
 """옛 세션의 요약이 없을 때 새 세션 이력 맨 앞에 넘기는 마지막 턴 수."""
 
@@ -110,7 +106,6 @@ SUMMARY_GRACE_S = 180.0
 
 DEFAULT_SESSION_STEERED_BY = "operator"
 
-Followup = Literal["steer", "new_run", "ignore"]
 MessageResult = Literal["submitted", "queued", "steered", "steer_unavailable", "ignored"]
 
 _HISTORY_ROLES = frozenset({TurnRole.USER, TurnRole.ASSISTANT, TurnRole.STEER})
@@ -122,43 +117,6 @@ _RESULT_OF_STATE: Mapping[TurnState, MessageResult] = {
     TurnState.STEERED: "steered",
     TurnState.IGNORED: "ignored",
 }
-
-
-class SessionTarget(BaseModel):
-    """What a session talks to — 채널 바인딩 대상 (`core.channel.BindingTarget`) 과 같은 결."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    graph: AgentName | None = None
-    agent: AgentName | None = None
-    deployment: Identifier | None = None
-    input_key: Identifier
-    history_key: Identifier | None = None
-    reply_key: Identifier | None = None
-    result_key: Identifier | None = None
-    idle_close_s: float | None = Field(default=None, gt=0, strict=True, allow_inf_nan=False)
-    history_turns: int | None = Field(default=None, ge=1, le=MAX_HISTORY_TURNS, strict=True)
-    compactor: AgentName | None = None
-    compactor_template: Identifier | None = None
-
-    @model_validator(mode="after")
-    def _consistent(self) -> SessionTarget:
-        if (self.graph is None) == (self.agent is None):
-            raise ValueError("target needs exactly one of graph or agent")
-        if self.reply_key is not None and self.agent is None:
-            raise ValueError("reply_key is only valid with an agent target")
-        if self.result_key is not None and self.graph is None:
-            raise ValueError("result_key is only valid with a graph target")
-        if self.history_key is not None and self.history_key == self.input_key:
-            # 같은 키면 이력이 이번 메시지를 덮어 본문이 run 에 닿지 않는다
-            raise ValueError("history_key must differ from input_key")
-        if (self.compactor is None) != (self.compactor_template is None):
-            raise ValueError("compactor and compactor_template go together")
-        if self.history_key is None and (
-            self.history_turns is not None or self.compactor is not None
-        ):
-            raise ValueError("history_turns and compactor need a history_key")
-        return self
 
 
 class SessionCreation(BaseModel):
