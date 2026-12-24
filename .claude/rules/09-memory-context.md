@@ -362,7 +362,7 @@ Agent 컨테이너 (agentd) ──HTTP──▶ Memory Service (강제 지점) �
    무인증은 `GET /v1/health` (liveness 만) 뿐이고 API 문서 경로는 열지 않는다. 없는 라우트 (404) · 메서드 (405) 는
    라우트 매칭에서 나므로 인증보다 먼저다 — 405 는 typed (`VAL_002`), 404 는 control plane · agentd 와 같이 코드 없는
    기본 응답이다 (`NF_001` 은 "그 리소스가 없다" 에만 쓴다, #494). 드러나는 것은 라우트 존재뿐이다.
-   run 을 고르는 헤더 `X-Aaestro-Run` (#609) 도 이 단계에서 읽는다 — 식별자 규칙 (`core/identifiers.py`) 에
+   run 을 고르는 헤더 `X-Aaestro-Run` (#609) 도 이 단계에서 읽는다 — 값은 run id 의 UTF-8 퍼센트 인코딩 정규형이고 아니면 `VAL_002` (`not_percent_encoded`), 디코딩한 id 는 식별자 규칙 (`core/identifiers.py`) 에
    어긋나면 신원 확인 **뒤에** `VAL_002` 다 (값은 싣지 않는다). 그 run 의 run space 후보와 출처의 run
    (`source.run_id`) 은 헤더가 아니라 레지스트리의 run 조회 (그 run 의 노드인가 + 시작 시점 스냅샷의 별칭) 가
    정한다 — 노드가 아니거나 레지스트리에 닿지 않고 캐시도 없으면 run 이 없는 요청으로 처리한다 (Rule 9).
