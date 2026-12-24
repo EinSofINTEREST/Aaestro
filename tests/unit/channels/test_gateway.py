@@ -19,6 +19,7 @@ from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import (
     FAILURE_NOTICE,
     MAX_REPLY_CHARS,
+    TRUNCATED_MARK,
     Gateway,
     channel_run_id,
 )
@@ -233,6 +234,22 @@ async def test_run_non_string_reply_is_json_and_capped(store, plane, control, me
     text = adapter.sent[0].text
     assert len(text) == MAX_REPLY_CHARS
     assert text.startswith('{"items": ["가')
+    assert text.endswith(TRUNCATED_MARK)
+
+
+@pytest.mark.parametrize(("extra", "marked"), [(0, False), (1, True)])
+async def test_run_direct_reply_marks_truncation_only_over_the_cap(
+    store, plane, control, metrics, extra, marked
+):
+    plane.output = {"answer": "x" * (MAX_REPLY_CHARS + extra)}
+    adapter = FakeAdapter([message("dm:8", chat="dm", direct=True)])
+
+    async with running(gateway_for(adapter, store, control, metrics)):
+        await until(lambda: len(adapter.sent) == 1)
+
+    text = adapter.sent[0].text
+    cap = MAX_REPLY_CHARS - len(TRUNCATED_MARK) if marked else MAX_REPLY_CHARS
+    assert text == "x" * cap + (TRUNCATED_MARK if marked else "")
 
 
 async def test_run_user_outside_allow_list_is_denied_without_any_request(
@@ -883,3 +900,16 @@ def _leaky(response: httpx.Response) -> httpx.Response:
     body["error"]["message"] = LEAK
     body["error"]["details"] = {"x": LEAK}
     return httpx.Response(response.status_code, json=body)
+
+
+async def test_run_direct_reply_is_cut_to_the_platform_limit_with_mark(
+    store, plane, control, metrics
+):
+    limit = 100
+    plane.output = {"answer": "x" * (limit + 1)}
+    adapter = FakeAdapter([message("dm:9", chat="dm", direct=True)], max_chars=limit)
+
+    async with running(gateway_for(adapter, store, control, metrics)):
+        await until(lambda: len(adapter.sent) == 1)
+
+    assert adapter.sent[0].text == "x" * (limit - len(TRUNCATED_MARK)) + TRUNCATED_MARK
