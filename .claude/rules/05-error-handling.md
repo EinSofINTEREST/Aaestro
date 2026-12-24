@@ -824,7 +824,7 @@ Grafana 대시보드 구성:
    - MCP 서버 불안정: `optional` 전환 또는 해당 skillset 비활성 버전으로 롤백
    - 토폴로지 문제: 이전 그래프 버전으로 롤백 (모듈 버저닝 덕에 즉시 가능)
    - Service run 정지 (GRAPH_005): 에러 코드 분포로 원인 해소 확인 후
-     `aaestro run resume <run_id>` 로 마지막 iteration checkpoint 에서 재개
+     `aaestro run-resume <run_id>` 로 마지막 iteration checkpoint 에서 재개
 
 3. **Escalation**
    - P0 (Critical): 전체 run 실패, checkpoint 유실
@@ -840,15 +840,15 @@ Grafana 대시보드 구성:
 
 2. **Replay Capability**
    - Checkpoint 기반 특정 node 부터 재실행
-   - 태스크 입력(TaskRequest) 저장 → 동일 입력으로 에이전트 단독 재현 (`aaestro replay`)
+   - 태스크 입력(TaskRequest) 저장 → 동일 입력으로 에이전트 단독 재현 (CLI 에는 아직 없다)
 
 3. **Debug Commands**
    ```
    aaestro status                        # 그래프/에이전트 상태 요약
-   aaestro agent logs <agent>            # 에이전트 컨테이너 로그
-   aaestro agent inspect <agent>         # manifest + 실제 로드 상태 비교
-   aaestro run trace <run_id>            # run 의 node 실행 타임라인
-   aaestro run resume <run_id>           # 마지막 checkpoint 에서 재개
+   aaestro run-checkpoints <run_id>      # run 의 checkpoint 목록
+   aaestro run-fork <run_id> --checkpoint <id>  # 그 checkpoint 부터 새 run
+   aaestro run-resume <run_id>           # 마지막 checkpoint 에서 재개
+   docker logs <container>               # 에이전트 컨테이너 로그 (docker ps -a --filter label=aaestro.agent=<agent> 로 찾는다)
    ```
 
 ## Data Integrity

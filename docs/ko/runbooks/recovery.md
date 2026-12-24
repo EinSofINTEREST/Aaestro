@@ -13,7 +13,7 @@ checkpoint 를 남기지 못하는 run 은 재개할 수 없다.
 1. checkpointer 백엔드를 먼저 확인한다 (Redis/PostgreSQL 연결, 디스크 여유).
 2. 이미 진행 중인 run 은 계속 실행된다 — 잃는 것은 재개 능력뿐이다.
 3. 백엔드가 정상화되면 마지막 정상 checkpoint 에서 재개한다:
-   `aaestro run resume <run_id>`.
+   `aaestro run-resume <run_id>`.
 
 저장 (`aput`, `aput_writes`) 과 복원 (`aget_tuple`) 은 오케스트레이터가 LangGraph 에 넘기는 checkpointer 에서 세고, 그 실패는 `STOR_001` / `STOR_002` 로 올라온다. operation 별 `failed` 시계열은 기동 때 그 계측을 붙이면서 0 으로 먼저 노출되므로 첫 실패도 알림을 울린다.
 
@@ -27,7 +27,7 @@ checkpoint 를 남기지 못하는 run 은 재개할 수 없다.
 
 1. 정지된 run 의 에러 코드 분포를 읽는다 — 연속 실패는 대개 단일 원인이 지배한다.
 2. 그 원인을 해소한다 (provider quota, MCP 서버, 토폴로지).
-3. 마지막 iteration checkpoint 에서 재개한다: `aaestro run resume <run_id>`.
+3. 마지막 iteration checkpoint 에서 재개한다: `aaestro run-resume <run_id>`.
 
 이 알림의 식은 두 갈래다. 그래프는 첫 iteration 결과를 기록할 때 `halted` 시계열을 0 으로 노출한다 — 그 0 이 한 번이라도 스크레이프됐으면 정지는 0 에서 1 로의 변화이고 `increase()` 가 그 뒤 10분 동안 알림을 울린다. 빠른 crash loop 는 그 첫 스크레이프 전에 정지할 수 있어 시계열이 처음부터 1 로 나타난다 — `increase()` 는 시계열의 첫 샘플을 보지 못한다. 둘째 갈래가 그것을 잡는다: 10~20분 전 창에 샘플이 하나도 없던 0 보다 큰 `halted` 시계열은 나타난 뒤 10분 동안 알림을 울린다. control plane 재시작 뒤의 새 0 은 카운터 리셋으로 재어지므로 그 뒤의 정지도 같은 방식으로 보인다. 보이지 않는 경우: 이전 프로세스가 시계열을 1 로 남겼고, 그 시계열의 마지막 스크레이프로부터 약 10분 안에 재시작했고, 새 프로세스가 그 0 이 스크레이프되기 전에 정지한 경우 — 앞뒤 샘플이 모두 1 이고 공백이 짧아 새 시계열로 세지 않는다. 더 일찍 노출하지 않는 이유: 시작 직후 0 시계열이 있으면 첫 iteration 이 끝나기 전에 `ServiceRunStalled` 가 울린다. 10분보다 짧은 스크레이프 공백은 이전 정지로 알림을 다시 울리지 않는다 — Prometheus 가 그보다 길게 끊겼다가 돌아오면 이전 정지로 알림이 한 번 더 울린다. 10~20분짜리 스크레이프 공백 안에 든 정지는 늦게 알린다: 둘째 갈래가 공백 직전 마지막 샘플 + 20분까지 막혀 있다가, 그 뒤 (공백 − 10)분 동안만 울린다 — promtool 2.37 실측으로 공백 11분은 41분에 한 번, 재시작 + 공백 12분은 41~42분에 울렸다. 재시작으로 시계열이 1 로 남은 채 10~20분 뒤 다시 정지하는 경우도 같은 지연을 받는다. 창의 경계는 Prometheus 버전에 따라 다를 수 있다 (3.x 는 범위 선택자의 왼쪽 경계가 열려 있다) — promtool 테스트는 2.x 로만 확인했다. 식은 `deployments/monitoring/alerts_test.yaml` 이 고정한다 (`promtool test rules deployments/monitoring/alerts_test.yaml`).
 
@@ -41,9 +41,9 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 노드 실패(`GRAPH_002`)는 graph state 를 오염시키지 않는다 — 실패한 노드의 출력은
 병합되지 않는다.
 
-1. `aaestro run trace <run_id>` — 실패 노드와 그 `task_id` 를 찾는다.
-2. 저장된 요청으로 에이전트를 단독 재현한다: `aaestro replay <task>`.
-3. 수정 후 재개한다: `aaestro run resume <run_id>`. 이미 성공한 노드는 다시 실행되지
+1. run 의 로그에서 실패 노드와 그 `task_id` 를 찾는다 (run 타임라인 명령은 CLI 에 아직 없다). 이전 checkpoint 부터 다시 실행하려면 `aaestro run-checkpoints <run_id>` 로 목록을 보고 `aaestro run-fork <run_id> --checkpoint <checkpoint_id>` 로 fork 한다.
+2. 저장된 요청으로 에이전트를 단독 재현하는 명령은 CLI 에 아직 없다.
+3. 수정 후 재개한다: `aaestro run-resume <run_id>`. 이미 성공한 노드는 다시 실행되지
    않는다. 그래프 버전을 올린 수정은 재개되지 않는다 (`409` `GRAPH_006`) — run 은 시작한 버전으로
    완주하므로 새 run 을 제출한다.
 
@@ -54,7 +54,7 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
 1. `aaestro_memory_index_lag_seconds` 를 확인한다. 지연이 지속되면 인덱싱 큐가
    빠지지 않는 것이며 대개 embedding provider 가 원인이다.
 2. 인덱스가 손상됐거나 embedding 모델이 바뀌었으면 재구축한다:
-   `aaestro memory reindex <space>`.
+   재인덱싱 명령은 CLI 에 아직 없다 ([declaration-keys](declaration-keys.md) 참고).
 3. 재구축 중에도 검색은 **구 인덱스**로 계속 서빙되고 완료 시 원자적으로 전환된다 —
    재인덱싱이 메모리를 중단시키지 않는다.
 

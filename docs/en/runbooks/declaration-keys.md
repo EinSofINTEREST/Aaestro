@@ -131,7 +131,7 @@ Run the compose commands through the `site()` function from [site.md](site.md) s
 
    Check: the printed count is `(0,)`, and after `site start memory-service` a search in the new
    space returns the old entries. If the site runs the postgres backend, the same statements
-   apply with its trigger names. There is no `aaestro memory reindex` command in the code today
+   apply with its trigger names. There is no reindex command in the CLI today
    (only `SpaceIndex` rebuild inside the service); the documents that mention it are ahead of it.
 
 6. **Permission rules and identities.** The access store (`/var/lib/aaestro/access.db` in the

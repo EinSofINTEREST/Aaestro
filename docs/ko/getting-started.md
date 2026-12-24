@@ -228,8 +228,8 @@ agentd 는 `AAESTRO_AGENT_TOKEN` 이 없으면 (미설정 · 빈 값 · 공백�
 스택을 띄우기 전에 같은 변수를 export 해 양쪽이 같은 값을 보게 하십시오. 토큰이 어긋나면
 모든 노드 호출이 `401` 이 됩니다.
 
-아직 로드맵에 있는 것 *(미구현)*: `aaestro run trace`, `agent invoke`,
-`agent logs`, `replay`, `memory reindex`.
+아직 로드맵에 있는 것 *(미구현)*: run 타임라인 명령, 에이전트 로그,
+replay, memory reindex.
 
 ## 다음 단계
 
