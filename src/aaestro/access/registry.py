@@ -346,6 +346,8 @@ class AccessRegistry:
             r
             for r in self.store.rules(agent)
             if r.active(now)
+            # 승인을 기다리는 부여는 판정에 쓰이지 않는다 — 허용도, 캐시 만료도 아니다 (#1183)
+            and r.effect is not Effect.PENDING
             and (r.covers(kind, target, mode) or _legacy_revocation(r, kind, target))
         ]
         version = self.store.version()
@@ -379,7 +381,11 @@ class AccessRegistry:
 
     def _global_closed(self, agent: str, target: str) -> bool:
         """사용자 에이전트의 global space 인가 — 무조건 닫는다 (#1108)."""
-        if self.user_owned is None or not target.startswith("global:"):
+        return target.startswith("global:") and self._user_agent(agent)
+
+    def _user_agent(self, agent: str) -> bool:
+        """일반 사용자가 소유한 에이전트인가 — 사용자 소유만 캐시한다 (운영자로 바뀌지 않는다)."""
+        if self.user_owned is None:
             return False
         if agent not in self._user_agents and self.user_owned(agent):
             self._user_agents.add(agent)
@@ -678,6 +684,64 @@ class AccessRegistry:
 
     def _lift(self, rule_id: str) -> tuple[Rule, bool]:
         """``lift`` 의 본체 — 두 번째 값은 이번 호출이 ``lifted_at`` 을 썼는가."""
+        found = self._rule(rule_id)
+        # 닫힌 대기의 거절은 거절한다 — 승인에 졌으면 허용이 살아 있다는 것을 운영자가 알아야 한다
+        if found.lifted_at is not None:
+            if found.effect is Effect.PENDING:
+                raise _grant_not_decidable()
+            return found, False
+        # 조건부로 닫는다 — 같은 대기의 승인과 겹치면 하나만 이긴다 (#1183)
+        lifted = self.store.lift_rule(rule_id, self.clock())
+        if lifted is None:
+            if found.effect is Effect.PENDING:
+                raise _grant_not_decidable()
+            return self.store.rule(rule_id) or found, False
+        return self._announce(lifted, op="lift"), True
+
+    def approve(self, rule_id: str) -> Rule:
+        """Turn a pending grant into an allow, re-checked against today's ceiling (operator only).
+
+        대기를 닫고 같은 쓰기에서 허용을 남긴다. 허용의 만료는 승인 시각 + 요청한 TTL 이고 결정
+        주체는 ``operator`` 다 (#1183).
+
+        Raises:
+            AaestroError: NOT_FOUND/``NF_001`` unknown rule, FORBIDDEN/``ACC_004`` not a live
+                pending grant (closed, expired, or lost a race), FORBIDDEN/``ACC_003`` the
+                ceiling, TTL or an operator revocation no longer allows it.
+        """
+        found = self._rule(rule_id)
+        now = self.clock()
+        if not self._pending_alive(found, now) or found.expires_at is None:
+            raise _grant_not_decidable()
+        ttl_s = found.expires_at - found.created_at
+        # 기다리는 동안 상한이 좁아졌거나 운영자가 회수했으면 부여하지 않는다. 권한 에이전트의
+        # 거절이 아니므로 refuse 로 세지 않는다 — 결정 주체는 운영자다
+        try:
+            self._check_grant(
+                found.decided_by, found.agent, found.kind, found.target, found.mode, ttl_s
+            )
+        except AaestroError as err:
+            if err.code == ErrorCode.ACC_003:
+                _log_refusal(err, found.agent, found.kind, found.target, OPERATOR)
+            raise
+        allowed = Rule(
+            rule_id=f"rule-{uuid.uuid4().hex[:16]}",
+            agent=found.agent,
+            kind=found.kind,
+            target=found.target,
+            mode=found.mode,
+            effect=Effect.ALLOW,
+            decided_by=OPERATOR,
+            requested_by=found.requested_by,
+            reason=found.reason,
+            created_at=now,
+            expires_at=now + ttl_s,
+        )
+        if self.store.lift_rule(rule_id, now, then=allowed) is None:
+            raise _grant_not_decidable()
+        return self._announce(allowed, op="grant")
+
+    def _rule(self, rule_id: str) -> Rule:
         found = self.store.rule(rule_id)
         if found is None:
             raise AaestroError(
@@ -686,9 +750,15 @@ class AccessRegistry:
                 message="unknown access rule",
                 details={"rule_id": rule_id},
             )
-        if found.lifted_at is not None:
-            return found, False
-        return self._record(replace(found, lifted_at=self.clock()), op="lift"), True
+        return found
+
+    def _pending_alive(self, rule: Rule, now: float) -> bool:
+        """승인을 기다리는 대기인가 — 요청 TTL 과 물어보기 상한 중 먼저 끝나는 쪽까지."""
+        return (
+            rule.effect is Effect.PENDING
+            and rule.active(now)
+            and now < rule.created_at + self.ask_timeout_s
+        )
 
     # --- 보류: 물어보기로 붙잡힌 호출 (#1072) --------------------------------------
 
@@ -946,36 +1016,49 @@ class AccessRegistry:
         steward = self.identify(steward_credential)
         _check_mode(kind, mode, memory_needs_mode=True)
         target = _rule_target(kind, target)
-        try:
-            self._check_grant(steward, agent, kind, target, mode, ttl_s)
-        except AaestroError as err:
-            if err.code == ErrorCode.ACC_003:
-                self._count_grant(kind, "refuse", steward)
-                log.warning(
-                    "access grant refused",
-                    agent=agent,
-                    resource=kind.value,
-                    target=target,
-                    decided_by=steward,
-                    error_code=str(err.code),
-                    reason=err.message,
-                )
-            raise
+        self._checked_grant(steward, agent, kind, target, mode, ttl_s)
         now = self.clock()
+        # 사용자 에이전트에게 넓히는 것은 운영자가 승인한다 — 그때까지는 대기 기록이다 (#1183)
+        held = self._user_agent(agent)
         rule = Rule(
             rule_id=f"rule-{uuid.uuid4().hex[:16]}",
             agent=agent,
             kind=kind,
             target=target,
             mode=mode,
-            effect=Effect.ALLOW,
+            effect=Effect.PENDING if held else Effect.ALLOW,
             decided_by=steward,
             requested_by=requested_by,
             reason=reason,
             created_at=now,
+            # 대기의 만료는 요청 TTL 을 담는다 — 승인 때 승인 시각 + TTL 로 다시 센다
             expires_at=now + ttl_s,
         )
-        return self._record(rule, op="grant")
+        if not held:
+            return self._record(rule, op="grant")
+        # 같은 대기가 살아 있으면 그것 — 확인과 쓰기가 한 트랜잭션이다 (레지스트리 여럿이 함께 써도)
+        stored = self.store.put_pending_rule(rule, now=now, opened_after=now - self.ask_timeout_s)
+        if stored.rule_id != rule.rule_id:
+            return stored
+        # 대기는 아직 부여가 아니라 세지 않는다 — 승인이 op=grant 로 센다
+        return self._announce(rule, op="grant", count=False)
+
+    def _checked_grant(
+        self,
+        steward: str,
+        agent: str,
+        kind: ResourceKind,
+        target: str,
+        mode: Mode | None,
+        ttl_s: float,
+    ) -> None:
+        try:
+            self._check_grant(steward, agent, kind, target, mode, ttl_s)
+        except AaestroError as err:
+            if err.code == ErrorCode.ACC_003:
+                self._count_grant(kind, "refuse", steward)
+                _log_refusal(err, agent, kind, target, steward)
+            raise
 
     def _check_grant(
         self,
@@ -1147,10 +1230,15 @@ class AccessRegistry:
             )
             return self._runs_seen
 
-    def _record(self, rule: Rule, *, op: str) -> Rule:
+    def _record(self, rule: Rule, *, op: str, count: bool = True) -> Rule:
         self.store.put_rule(rule)
+        return self._announce(rule, op=op, count=count)
+
+    def _announce(self, rule: Rule, *, op: str, count: bool = True) -> Rule:
+        """기록이 저장된 뒤 — 기다리는 쪽을 깨우고 세고 남긴다."""
         self._wake_waiters()
-        self._count_grant(rule.kind, op, rule.decided_by)
+        if count:
+            self._count_grant(rule.kind, op, rule.decided_by)
         log.info(
             "access rule recorded",
             agent=rule.agent,
@@ -1224,6 +1312,29 @@ def _not_decidable() -> AaestroError:
 ACC_004_CATEGORY = ErrorCategory.FORBIDDEN
 """``ACC_004`` 의 카테고리 — 접근 도메인의 비재시도 거절이라 ACC_003 과 같은 결. HTTP 409 는
 ``http_errors.CODE_STATUS`` 가 덮는다 (GRAPH_006 · RT_010 과 같은 방식)."""
+
+
+def _log_refusal(
+    err: AaestroError, agent: str, kind: ResourceKind, target: str, decided_by: str
+) -> None:
+    log.warning(
+        "access grant refused",
+        agent=agent,
+        resource=kind.value,
+        target=target,
+        decided_by=decided_by,
+        error_code=str(err.code),
+        reason=err.message,
+    )
+
+
+def _grant_not_decidable() -> AaestroError:
+    return AaestroError(
+        category=ACC_004_CATEGORY,
+        code=ErrorCode.ACC_004,
+        message="pending grant is not decidable",
+        retryable=False,
+    )
 
 
 def _legacy_revocation(rule: Rule, kind: ResourceKind, target: str) -> bool:

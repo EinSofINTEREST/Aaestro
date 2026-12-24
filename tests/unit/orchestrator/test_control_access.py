@@ -15,6 +15,7 @@ import httpx
 import pytest
 
 from aaestro.access.client import AccessClient
+from aaestro.access.model import Mode, ResourceKind
 from aaestro.access.registry import AccessRegistry
 from aaestro.access.store import InMemoryAccessStore
 from aaestro.catalog import Catalog
@@ -718,3 +719,76 @@ async def test_enforcer_and_agent_requests_leave_no_principal(registry):
     assert enforcer.status_code == 200
     assert agent_call.status_code == 201
     assert ["principal" in s for s in states] == [False, False]
+
+
+# --- 사용자 에이전트 대상 부여는 운영자 승인 대기 (#1183) ------------------------
+
+
+@pytest.fixture
+async def user_api(registry):
+    registry.user_owned = lambda name: name == WORKER
+    app = create_app(
+        InMemoryRunStore(),
+        catalog=registry.catalog,
+        token=CONTROL,
+        access=registry,
+        enforcer_token=ENFORCER,
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://cp"
+    ) as client:
+        yield client
+
+
+async def test_a_grant_to_a_user_agent_is_202_pending_until_the_operator_approves(
+    user_api, registry
+):
+    steward = registry.issue_identity(STEWARD, "dep-1")
+
+    held = await user_api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
+    approved = await user_api.post(
+        f"/v1/access/rules/{held.json()['rule_id']}/approve", headers=bearer(CONTROL)
+    )
+
+    assert held.status_code == 202 and held.json()["effect"] == "pending"
+    assert approved.status_code == 201, approved.json()
+    assert approved.json()["effect"] == "allow" and approved.json()["decided_by"] == "operator"
+    assert registry.decide(WORKER, ResourceKind.MEMORY, KNOWLEDGE, Mode.RO).allowed
+
+
+async def test_approving_twice_or_an_unknown_rule_is_refused(user_api, registry):
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    held = await user_api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
+    path = f"/v1/access/rules/{held.json()['rule_id']}/approve"
+    await user_api.post(path, headers=bearer(CONTROL))
+
+    again = await user_api.post(path, headers=bearer(CONTROL))
+    unknown = await user_api.post("/v1/access/rules/rule-nope/approve", headers=bearer(CONTROL))
+
+    assert again.status_code == 409 and again.json()["error"]["code"] == ErrorCode.ACC_004
+    assert unknown.status_code == 404 and unknown.json()["error"]["code"] == ErrorCode.NF_001
+
+
+async def test_only_the_operator_reaches_the_approve_route(user_api, registry):
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    held = await user_api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
+    path = f"/v1/access/rules/{held.json()['rule_id']}/approve"
+
+    responses = [
+        await user_api.post(path, headers=bearer(token)) for token in (steward, ENFORCER)
+    ] + [await user_api.post(path)]
+
+    assert all(r.status_code in (401, 403) for r in responses), [r.status_code for r in responses]
+    assert not registry.decide(WORKER, ResourceKind.MEMORY, KNOWLEDGE, Mode.RO).allowed
+
+
+async def test_rejecting_an_approved_grant_is_409_and_the_allow_stays(user_api, registry):
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    held = await user_api.post("/v1/access/grants", json=GRANT, headers=bearer(steward))
+    rule_id = held.json()["rule_id"]
+    await user_api.post(f"/v1/access/rules/{rule_id}/approve", headers=bearer(CONTROL))
+
+    rejected = await user_api.delete(f"/v1/access/rules/{rule_id}", headers=bearer(CONTROL))
+
+    assert rejected.status_code == 409 and rejected.json()["error"]["code"] == ErrorCode.ACC_004
+    assert registry.decide(WORKER, ResourceKind.MEMORY, KNOWLEDGE, Mode.RO).allowed

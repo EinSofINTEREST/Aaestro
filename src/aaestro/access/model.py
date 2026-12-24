@@ -77,6 +77,8 @@ class Effect(StrEnum):
     ALLOW = "allow"
     DENY = "deny"
     ASK = "ask"
+    # 사용자 에이전트에게 주려던 넓히기 — 운영자가 승인하기 전에는 판정에 쓰이지 않는다 (#1183)
+    PENDING = "pending"
 
 
 class Outcome(StrEnum):
