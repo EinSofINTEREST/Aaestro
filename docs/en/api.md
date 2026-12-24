@@ -255,6 +255,9 @@ routes (`GET /v1/agents`, `/v1/graphs`, `/v1/groups`, `/v1/modules/…` and thei
 - **Edit.** `PUT` · `DELETE` · the batch `PUT /v1/declarations` need the key's owner (a user's own key; else `NF_001`).
   A graph a user saves may point only at the user's own agents and graphs — node `agent`, subgraph `graph` and the
   `state.compaction` `compactor` — an operator's key is `NF_001` too. Keys in the same draft or batch count as the user's own.
+  Saving an agent also checks the graphs that reference it but that the user cannot see (operator graphs): if the change
+  would newly break one, the save is refused with the fixed message "agent change would break graphs that use it"
+  (`VAL_002`, no graph name; #1183).
 - **Agent fields.** `metadata.group` must be a group the user is a member of (`NF_001`). `spec.runtime.image` must be unset,
   the agent base image or this agent's own build tag (`aaestro/agent-<name>:<version>`), else `VAL_002`
   (`details.field: runtime.image`, `reason: not_allowed`; the value is not echoed).
@@ -560,6 +563,8 @@ declarations, call the create routes first (agents, then graphs), then bundle la
 answers `200` with their names (below). Refused while something references the declaration
 (`400`, `VAL_002`), and the `details` differ by reason: an agent still used by saved graphs lists
 them in `referenced_by`, while anything currently deployed reports `kind` and `name` instead.
+When a user deletes an agent that only graphs the user cannot see still reference, the refusal carries no
+`referenced_by`; with visible references, only the visible ones are listed (#1183).
 
 **An agent's directory goes with its manifest, unless someone else put something there.** The
 only file the framework writes under `agents/<name>/` is the manifest, so once that is gone the
@@ -1985,7 +1990,8 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
 and `decision`; no ceiling lists them, so a permission agent's grant of either is always
 `403 ACC_003`); `mode` (`ro`/`rw`) is required for memory
 and must be absent otherwise. A mode that does not fit the kind is `400` (`VAL_002`) on every
-access route, including revocations and decisions. `201` returns the record:
+access route, including revocations and decisions. `201` returns the record (for an operator
+agent as the target; for a user agent see [below](#grants-to-a-user-agent-wait-for-approval)):
 
 ```json
 {
@@ -2006,6 +2012,20 @@ undoes a revocation. A caller with no credential of an audience that reaches thi
 [Authentication](#authentication); an unknown agent is `404`. A caller that is not a permission agent is refused **before the body is read**, so it
 is `ACC_003` whatever it sends, and the refusal is still logged and counted — with
 `resource="unknown"`, because the body that names the resource is never read.
+
+#### Grants to a user agent wait for approval
+
+A widening grant whose target is a **user agent** (one an ordinary user owns, #1183) does not take effect
+when it passes the ceiling check (`ACC_003` otherwise). It is stored as a pending record
+(`effect: "pending"`) and answered with `202` and the same rule shape. A pending record is not read by
+any decision. If a live pending record for the same (agent, kind, target, mode) exists, that one is
+returned instead of a second. Its `expires_at` is the end of the requested TTL; it can be approved until
+the earlier of that and `access.ask_timeout_s`. A grant to an operator agent is unchanged: `201`, allowed
+at once. The permission agent's task output then reads `granted: false, pending: true`. An operator
+approves with `POST /v1/access/rules/{rule_id}/approve` or refuses with
+`DELETE /v1/access/rules/{rule_id}`; pending records show up in `rules` of
+the operator view of the agent (below) with `effect: "pending"`. A user agent's `global:` memory spaces are never
+granted (`ACC_003` — decisions always refuse them).
 
 ### The permission agent
 
@@ -2225,7 +2245,9 @@ Everything the operator needs to narrow one agent's permissions, in one answer �
   carries the agent that asked.
 - `declared` — what the declarations give the agent today, for each kind whose enforcement point is
   in place. It is built from the same declarations the decisions read, so what is listed is exactly
-  what step 2 allows. `server/*` stands for every tool of a remote MCP server without
+  what step 2 allows. For a user agent it leaves out `global:` memory spaces, which decisions always
+  refuse (#1183). `ceilings` likewise drops the `global:` memory spaces from a user agent's ceilings; the other
+  ceiling entries stay. `server/*` stands for every tool of a remote MCP server without
   `allowed_tools`; it is not a target you can revoke — revoke `server/tool` or the server's host.
 - `ceilings` — the expansion ceilings of the agent's group and `global`, by the group that declares
   them.
@@ -2328,9 +2350,23 @@ decision on a call already decided or expired — is `409` (`ACC_004`). An unkno
 (`NF_001`). Each outcome counts once in `aaestro_access_asks_total{resource, outcome}` and logs
 `access ask decided`.
 
+### `POST /v1/access/rules/{rule_id}/approve` — operator
+
+Approves a pending grant (#1183, see [above](#grants-to-a-user-agent-wait-for-approval)); no body. `201` with
+the new allow record (rule shape; `decided_by: "operator"`, the requester and reason are kept,
+`expires_at` is the approval time plus the requested TTL). The ceiling, the TTL and operator revocations
+are checked again at approval time — a failure is `ACC_003` and nothing is granted; it is not counted in
+`aaestro_access_grants_total{op="refuse"}` and only logs the WARN `access grant refused` (`decided_by: operator`). An unknown id is `404`
+(`NF_001`). A record that is not a live pending one (closed, expired, not a pending record, or lost the race)
+is `409` (`ACC_004`). The pending record is closed and the allow record written in the same write; of an
+approval and a refusal (`DELETE /v1/access/rules/{rule_id}`) racing, only one wins.
+`aaestro_access_grants_total` is not counted when the pending record is created but here, with `op="grant"`.
+
 ### `DELETE /v1/access/rules/{rule_id}` — operator
 
-Lifts a revocation or an ask, or ends a grant early. The record stays, with `lifted_at` set. `404`
+Lifts a revocation or an ask, refuses a pending grant, or ends a grant early. Refusing a pending record that is
+already closed (approved, refused, or lost to a concurrent decision) is `409` (`ACC_004`) — an approval that won
+left an allow record the operator must know about; any other kind of record stays idempotent. The record stays, with `lifted_at` set. `404`
 (`NF_001`) for an unknown id.
 
 ### Memory enforcement

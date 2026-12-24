@@ -220,6 +220,8 @@ authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 �
 - **수정.** `PUT` · `DELETE` · 일괄 `PUT /v1/declarations` 는 그 키의 소유자만 (아니면 `NF_001`). 사용자가 저장하는
   그래프는 자기 에이전트 · 그래프만 가리킬 수 있다 — 노드 `agent` · 서브그래프 `graph` · `state.compaction` 의
   `compactor`. 운영자의 키도 `NF_001` 이다. 같은 초안 · 일괄에 든 키는 자기 것으로 센다.
+  에이전트 저장은 그 에이전트를 참조하지만 사용자에게 보이지 않는 (운영자) 그래프도 검사한다 — 그 그래프를 새로
+  깨뜨리면 그래프 이름 없이 고정 문구 "agent change would break graphs that use it" (`VAL_002`) 로 거절한다 (#1183).
 - **에이전트 필드.** `metadata.group` 은 멤버인 그룹이어야 한다 (`NF_001`). `spec.runtime.image` 는 미선언 ·
   agent base 이미지 · 이 에이전트의 빌드 태그 (`aaestro/agent-<name>:<version>`) 만 받고 아니면 `VAL_002`
   (`details.field: runtime.image`, `reason: not_allowed`, 받은 값은 싣지 않는다).
@@ -502,6 +504,8 @@ finding 은 에러 상태가 아니라 `200` 이다 — "아직 유효한가?" �
 성공 시 `204` — 에이전트 디렉토리에 사람이 둔 파일이 남으면 그 이름들과 함께 `200` 이다 (아래).
 참조가 남아 있으면 거절하며 (`400`, `VAL_002`), 사유에 따라 `details` 가 다르다 — 저장된 그래프가 쓰는 에이전트는 그 목록을 `referenced_by` 에 싣고, 현재 배포 중인
 것은 `kind` 와 `name` 을 싣는다.
+사용자가 삭제하는 에이전트를 사용자에게 보이지 않는 그래프만 참조하면 거절에 `referenced_by` 를 싣지 않는다 — 보이는
+참조가 있으면 보이는 것만 싣는다 (#1183).
 
 **에이전트 디렉토리는 매니페스트와 함께 사라진다 — 누군가 다른 것을 두지 않았다면.** 프레임워크가
 `agents/<name>/` 에 쓰는 파일은 매니페스트뿐이므로, 그것이 사라지면 디렉토리도 지운다. `204` 가
@@ -1785,7 +1789,8 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
 `kind` 는 `memory`, `egress`, `mcp_tool`, `a2a`, `model`, `decision` 중 하나다 (`model` · `decision` 은 운영자가
 회수할 수 있고, 어떤 상한에도 없으므로 권한 에이전트의 두 종류 부여는 언제나 `403 ACC_003` 이다). `mode`(`ro`/`rw`)는 메모리에는 필수,
 나머지에는 없어야 한다. 종류에 맞지 않는 mode 는 회수·판정을 포함한 모든 권한 라우트에서 `400`
-(`VAL_002`) 이다. `201` 로 기록을 돌려준다:
+(`VAL_002`) 이다. `201` 로 기록을 돌려준다 (운영자 에이전트 대상일 때 — 사용자 에이전트는
+[아래](#사용자-에이전트에-주는-부여는-승인을-기다린다) 참조):
 
 ```json
 {
@@ -1804,6 +1809,18 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_ACCESS_CREDENTIAL" \
 라우팅 전에 [인증](#인증) 의 `401` 로 거절하고, 없는 에이전트는 `404` 다. 권한
 에이전트가 아닌 호출자는 **본문을 읽기 전에** 거절하므로 무엇을 보내든 `ACC_003` 이고, 거절은
 여전히 로그와 계측에 남는다 — 자원 종류를 적은 본문을 읽지 않으므로 `resource="unknown"` 이다.
+
+#### 사용자 에이전트에 주는 부여는 승인을 기다린다
+
+대상이 **사용자 에이전트** (일반 사용자가 소유한 에이전트, #1183) 인 넓히기 부여는 상한 검사를 지나도
+(넘으면 `ACC_003`) 바로 적용되지 않는다. 대기 기록 (`effect: "pending"`) 으로 저장하고 `202` 와 같은 rule
+모양으로 답한다. 대기 기록은 어떤 판정에도 쓰이지 않는다. 같은 (agent, kind, target, mode) 의 살아 있는
+대기가 있으면 새로 만들지 않고 그것을 돌려준다. 대기의 `expires_at` 은 요청 TTL 의 끝이고, 승인할 수 있는
+기간은 그것과 `access.ask_timeout_s` 중 먼저 끝나는 쪽까지다. 운영자 에이전트 대상은 그대로 `201` · 즉시
+허용이다. 이때 권한 에이전트의 태스크 출력은 `granted: false, pending: true` 다. 운영자는
+`POST /v1/access/rules/{rule_id}/approve` 로 승인하고 `DELETE /v1/access/rules/{rule_id}` 로 거절한다.
+대기 기록은 에이전트의 운영자 화면 (아래 `GET` 권한 조회) 의 `rules` 에 `effect: "pending"` 으로 보인다. 사용자 에이전트의
+`global:` 메모리 space 는 부여하지 않는다 (`ACC_003` — 판정이 늘 거부한다).
 
 ### 권한 에이전트
 
@@ -2004,7 +2021,9 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
   결정했는지의 이력이다. `requested_by` 는 운영자 회수에서는 비어 있고, 부여에는 요청한 에이전트가
   실린다.
 - `declared` — 강제 지점이 갖춰진 종류마다, 선언이 오늘 이 에이전트에게 주는 것. 판정이 읽는 그
-  선언에서 만들므로 목록과 2단계 허용이 어긋나지 않는다. `server/*` 는 `allowed_tools` 없는 원격 MCP
+  선언에서 만들므로 목록과 2단계 허용이 어긋나지 않는다. 사용자 에이전트에서는 판정이 늘 거부하는 `global:`
+  메모리 space 를 싣지 않는다 (#1183). `ceilings` 도 사용자 에이전트의 상한에서 `global:` 메모리 space 를 뺀다 —
+  나머지 상한 항목은 남는다. `server/*` 는 `allowed_tools` 없는 원격 MCP
   서버의 모든 도구를 뜻하는 표시이고 회수 대상이 아니다 — `server/tool` 이나 그 서버의 호스트를
   회수한다.
 - `ceilings` — 소속 그룹과 `global` 의 확장 상한을, 선언한 그룹 이름과 함께.
@@ -2098,9 +2117,22 @@ base64url 이다 (태스크 id 는 출력 가능한 유니코드면 된다). 프
 id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outcome}` 을 한 번 세고
 `access ask decided` 를 남긴다.
 
+### `POST /v1/access/rules/{rule_id}/approve` — 운영자
+
+대기 중인 부여를 승인한다 (#1183, [위](#사용자-에이전트에-주는-부여는-승인을-기다린다) 참조). 본문 없음. `201` 로
+새 허용 기록을 돌려준다 (rule 모양, `decided_by: "operator"`, 요청자 · 사유는 유지, `expires_at` 은 승인
+시각 + 요청 TTL). 승인 시점에 상한 · TTL · 운영자 회수를 다시 검사하며, 실패하면 `ACC_003` 이고 아무것도
+부여하지 않는다 — `aaestro_access_grants_total{op="refuse"}` 에는 세지 않고 WARN `access grant refused`
+(`decided_by: operator`) 만 남긴다. 없는 id 는 `404` (`NF_001`). 살아 있는 대기가 아니면 (닫힘 · 만료 · 대기 기록이 아님 · 경쟁에서
+짐) `409` (`ACC_004`) 다. 대기를 닫는 것과 허용 기록을 남기는 것은 같은 쓰기이고, 승인과 거절
+(`DELETE /v1/access/rules/{rule_id}`) 이 겹치면 하나만 이긴다. `aaestro_access_grants_total` 은 대기를 만들 때가
+아니라 여기서 `op="grant"` 로 센다.
+
 ### `DELETE /v1/access/rules/{rule_id}` — 운영자
 
-회수 · 물어보기를 되돌리거나 부여를 일찍 끝낸다. 기록은 `lifted_at` 이 채워진 채 남는다. 없는 id 는 `404`
+회수 · 물어보기를 되돌리거나 대기 중인 부여를 거절하거나 부여를 일찍 끝낸다. 이미 닫힌 (승인 · 거절됐거나
+동시 결정에 진) 대기 기록을 거절하면 `409` (`ACC_004`) 다 — 승인이 이겼다면 허용 기록이 남아 있다는 것을
+운영자가 알아야 한다. 다른 종류의 기록은 지금처럼 멱등이다. 기록은 `lifted_at` 이 채워진 채 남는다. 없는 id 는 `404`
 (`NF_001`).
 
 ### 메모리 강제

@@ -256,6 +256,12 @@ provider 이름 (`jev`) 에 대한 `decision` 이고, 선언은 매니페스트�
 상한을 바꾼다 — 권한 에이전트도, 요청도 그것을 바꾸지 못한다.
 [권한 에이전트](../api.md#권한-에이전트) 참조.
 
+**사용자 에이전트**를 겨냥한 넓히기는 바로 적용되지 않는다 (#1183): 대기 기록 (`effect: "pending"`,
+`GET /v1/access/agents/{name}` 의 `rules` 에 보인다) 으로 기다린다. `POST /v1/access/rules/{rule_id}/approve`
+로 승인하거나 (상한 · TTL · 회수를 다시 검사한다) `DELETE /v1/access/rules/{rule_id}` 로 거절한다 (이미 닫힌 대기면 `409` `ACC_004` — 승인이 남긴 허용 기록이 있는지
+그 에이전트의 `rules` 로 확인한다). 아무도
+결정하지 않은 대기는 `expires_at` 과 `access.ask_timeout_s` 중 먼저 오는 때부터 승인할 수 없다 (`409` `ACC_004`).
+
 ## 함께 보기
 
 - [incident-response.md](incident-response.md) — 알림과 1차 대응

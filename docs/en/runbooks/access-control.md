@@ -274,6 +274,13 @@ what it can grant to the expansion ceiling in the group's `spec.access.ceiling` 
 To allow more, change the ceiling in the group declaration — the permission agent cannot change it,
 and neither can a request. See [The permission agent](../api.md#the-permission-agent).
 
+A widening aimed at a **user agent** is not applied at once (#1183): it waits as a pending record
+(`effect: "pending"`, visible in `rules` of `GET /v1/access/agents/{name}`). Approve it with
+`POST /v1/access/rules/{rule_id}/approve` (the ceiling, the TTL and revocations are checked again), or refuse it
+with `DELETE /v1/access/rules/{rule_id}` (`409` `ACC_004` if the pending record is already closed — check the
+agent's `rules` for the allow record an approval left). A pending record that nobody decides stops being approvable at its
+`expires_at` or after `access.ask_timeout_s`, whichever is first (`409` `ACC_004`).
+
 ## See Also
 
 - [incident-response.md](incident-response.md) — alerts and first response
