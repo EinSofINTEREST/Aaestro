@@ -13,9 +13,9 @@
       <button data-tab="catalog" class="active">카탈로그</button>
       <button data-tab="graph">그래프 편집기</button>
       <button data-tab="agent">에이전트 편집기</button>
-      <button data-tab="deployments">배포</button>
-      <button data-tab="runs">Run</button>
-      <button data-tab="access">권한</button>
+      <button data-tab="deployments" data-operator>배포</button>
+      <button data-tab="runs" data-operator>Run</button>
+      <button data-tab="access" data-operator>권한</button>
       <button data-tab="accounts" hidden>계정</button>
     </nav>
     <div id="auth-area">
@@ -149,7 +149,7 @@
         <pre id="agent-hidden-json"></pre>
       </section>
 
-      <form id="materials-form">
+      <form id="materials-form" data-operator>
         <fieldset>
           <legend>빌드 재료 <span class="hint">저장된 에이전트의 현재 버전에 묶입니다 — Dockerfile 또는 src/ 아래</span>
             <button type="button" id="material-add">+ 파일</button></legend>
@@ -233,6 +233,12 @@
     </section>
 
     <section id="tab-accounts" class="tab">
+      <section id="external-approvals" aria-labelledby="external-approvals-title">
+        <h2 id="external-approvals-title">외부 접속 승인</h2>
+        <p class="hint">에이전트가 요청한 대상을 확인한 뒤 승인하세요. 선언이 바뀌면 다시 승인해야 합니다.</p>
+        <p id="external-access-error" role="alert"></p>
+        <div id="external-access-list" class="approval-list"></div>
+      </section>
       <p id="accounts-off" class="muted" hidden>계정 저장소가 꺼져 있습니다 — control plane 설정의 orchestrator.account_store 를 켜세요</p>
       <div id="accounts-on">
         <h2>초대 코드 발급 <span class="hint">코드를 받은 사람만 가입할 수 있습니다 — 한 코드에 한 계정</span></h2>

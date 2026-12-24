@@ -61,6 +61,7 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     // 카탈로그 (#240)
     agents: () => call("GET", "/v1/agents"),
     agent: (name) => call("GET", `/v1/agents/${encodeURIComponent(name)}`),
+    agentExternalAccess: (name) => call("GET", `/v1/agents/${encodeURIComponent(name)}/external-access`),
     graphs: () => call("GET", "/v1/graphs"),
     graph: (name) => call("GET", `/v1/graphs/${encodeURIComponent(name)}`),
     groups: () => call("GET", "/v1/groups"),
@@ -75,6 +76,11 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     deleteGraph: (name) => call("DELETE", `/v1/graphs/${encodeURIComponent(name)}`),
     saveAgent: (name, document) => call("PUT", `/v1/agents/${encodeURIComponent(name)}`, document),
     deleteAgent: (name) => call("DELETE", `/v1/agents/${encodeURIComponent(name)}`),
+    saveDeclarations: (documents) => call("PUT", "/v1/declarations", documents),
+    externalAccess: () => call("GET", "/v1/external-access"),
+    approveExternalAccess: (name, fingerprint) =>
+      call("POST", `/v1/agents/${encodeURIComponent(name)}/external-access/approve`, { fingerprint }),
+    revokeExternalAccess: (name) => call("POST", `/v1/agents/${encodeURIComponent(name)}/external-access/revoke`),
     // 빌드 재료와 이미지 (#264, #265) — 재료는 에이전트의 **현재** 버전에 묶인다
     materials: (name) => call("GET", `/v1/agents/${encodeURIComponent(name)}/materials`),
     saveMaterials: (name, files) =>
