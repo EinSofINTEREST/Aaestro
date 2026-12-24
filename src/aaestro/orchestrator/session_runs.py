@@ -741,21 +741,35 @@ class SessionService:
                 error_code=_error_code(err),
             )
         try:
-            await self._finish(session_id, task.run_id, output)
-        except Exception as err:  # noqa: BLE001 — 주기 확인이 다시 마무리한다
-            # 결과를 쥔다 — 버리면 주기 확인이 모르는 실행으로 보고 같은 메시지를 다시 돌린다
-            self._unfinished[task.run_id] = (session_id, output)
-            log.warning(
-                "session run not finished, left for the sweep",
-                session_id=session_id,
-                run_id=task.run_id,
-                error_code=_error_code(err),
-            )
+            try:
+                await self._settle(session_id, task.run_id, output)
+            except Exception as err:  # noqa: BLE001 — 주기 확인이 다시 마무리한다
+                # 결과를 쥔다 — 버리면 주기 확인이 모르는 실행으로 보고 같은 메시지를 다시 돌린다
+                self._unfinished[task.run_id] = (session_id, output)
+                log.warning(
+                    "session run not finished, left for the sweep",
+                    session_id=session_id,
+                    run_id=task.run_id,
+                    error_code=_error_code(err),
+                )
+                return
+            # 마무리 뒤의 큐 진행 실패는 결과를 쥐지 않는다 — 주기 확인이 큐를 다시 잇는다
+            try:
+                await self.advance(session_id)
+            except Exception as err:  # noqa: BLE001 — 같다
+                log.warning(
+                    "session queue not advanced", session_id=session_id, error_code=_error_code(err)
+                )
         finally:
             if self.tasks.get(task.run_id) is asyncio.current_task():
                 del self.tasks[task.run_id]
 
     async def _finish(self, session_id: str, run_id: str, output: Mapping[str, Any]) -> None:
+        """끝난 run 을 마무리하고 큐를 잇는다."""
+        await self._settle(session_id, run_id, output)
+        await self.advance(session_id)
+
+    async def _settle(self, session_id: str, run_id: str, output: Mapping[str, Any]) -> None:
         """끝난 run 을 마무리한다 — 답 턴이 먼저다: 다음 run 의 이력에 실려야 한다."""
         session = await asyncio.to_thread(self.store.get, session_id)
         if session is None:
@@ -784,7 +798,6 @@ class SessionService:
                 )
         await asyncio.to_thread(self.store.release_active, session_id, run_id)
         log.info("session run finished", session_id=session_id, run_id=run_id, replied=replied)
-        await self.advance(session_id)
 
     # --- 주기 확인 ----------------------------------------------------------------
 
@@ -833,8 +846,9 @@ class SessionService:
             return
         if run_id in self._unfinished:
             _, output = self._unfinished[run_id]
-            await self._finish(sid, run_id, output)
+            await self._settle(sid, run_id, output)
             del self._unfinished[run_id]
+            await self.advance(sid)
             return
         turns = await asyncio.to_thread(self.store.turns, sid)
         if any(t.message_id == f"{REPLY_PREFIX}{run_id}" for t in turns):

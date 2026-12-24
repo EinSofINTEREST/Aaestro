@@ -344,6 +344,16 @@ class RunService:
         # 옛 기록에만 있는 좁은 창이라 감수한다
         deployment_id = record.deployment_id or self._sole_ready_deployment(record)
         if topology.spec.mode is GraphMode.SERVICE:
+            if record.session_id and record.status == str(RunStatus.HALTED):
+                # halted 재개만 새 run id (`:resumed`) 로 잇는다. 대화 세션은 halted 를 끝난 run
+                # 으로 보고 놓으므로 다음 메시지를 냈을 수 있다 — 받으면 한 세션에 run 둘이 돈다.
+                # 세션 run 은 새 메시지로 잇는다 (임대 만료 재개는 같은 id 라 그대로 받는다)
+                raise AaestroError(
+                    category=ErrorCategory.GRAPH,
+                    code=ErrorCode.GRAPH_006,
+                    message="a halted conversation session run cannot be resumed under a new id",
+                    details={"run_id": run_id, "graph": record.graph},
+                )
             resumed = await self.submitter.resume_service(topology, run_id)
             # 재개된 run 은 새 id 일 수 있다 — 그것을 다시 재개할 때도 같은 모델 · 배포여야 한다.
             # 루프 태스크는 아직 돌지 않았다 (await 없이 여기 온다) — 첫 노드 전에 배포가 기록된다

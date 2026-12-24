@@ -22,7 +22,7 @@ from aaestro.orchestrator.checkpoint import CheckpointerKind, mark_checkpointer_
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.run import RunManager
 from aaestro.orchestrator.runs import RunService
-from aaestro.orchestrator.runstore import SqliteRunStore
+from aaestro.orchestrator.runstore import RunRecord, SqliteRunStore
 from aaestro.orchestrator.session_runs import (
     SESSION_CLAIM_GRACE_S,
     SESSION_SWEEP_INTERVAL_S,
@@ -1178,3 +1178,98 @@ async def test_a_recorded_reply_finishes_a_silent_direct_run_instead_of_rerunnin
     assert direct.count == 0
     assert store.turns(sid)[0].state == TurnState.DONE
     assert store.get(sid).active_run == ""
+
+
+# --- PR #1194 리뷰 (E) --------------------------------------------------------------------
+
+
+async def test_a_halted_session_service_run_is_not_resumed_under_a_new_id(run_store):
+    """E — halted service 재개는 새 run id (`:resumed`) 로 잇는다. 세션은 halted 를 끝난 run 으로
+    보고 이미 다음 메시지를 냈을 수 있다 — 재개를 받으면 한 세션에 run 둘이 함께 돈다."""
+    from aaestro.core.topology import GraphMode
+    from aaestro.orchestrator.run import RESUMED_SUFFIX, RunHandle
+    from aaestro.orchestrator.runstore import InMemoryRunStore
+    from tests.fixtures.topologies import make_service
+    from tests.unit.orchestrator.test_runs import FakeSubmitter
+
+    class SessionAwareSubmitter(FakeSubmitter):
+        """실제 submitter 처럼 첫 기록에 세션을 싣는다 (재개는 앞 기록의 세션을 잇는다)."""
+
+        async def start_service(self, topology, initial_state, *, run_id=None, **kwargs):
+            self.store.upsert(
+                RunRecord(
+                    run_id=run_id,
+                    graph=topology.metadata.name,
+                    mode="service",
+                    status="running",
+                    session_id=kwargs.get("session_id", ""),
+                )
+            )
+
+        async def resume_service(self, topology, run_id, **_):
+            resumed = f"{run_id}{RESUMED_SUFFIX}"
+            self.store.upsert(
+                RunRecord(
+                    run_id=resumed,
+                    graph=topology.metadata.name,
+                    mode="service",
+                    status="running",
+                    session_id=self.store.get(run_id).session_id,
+                )
+            )
+            return RunHandle(run_id=resumed, graph=topology.metadata.name, mode=GraphMode.SERVICE)
+
+    service = make_service()
+    runs_store = InMemoryRunStore()
+    submitter = SessionAwareSubmitter(store=runs_store)
+    runs = RunService(
+        catalog=FakeCatalog({service.metadata.name: service}),
+        deployments=FakeDeployments(
+            {
+                "dep-1": DeploymentRecord(
+                    deployment_id="dep-1",
+                    graph=service.metadata.name,
+                    version="1.0.0",
+                    status=DeploymentStatus.READY,
+                )
+            }
+        ),
+        submitter=submitter,
+        store=runs_store,
+    )
+    store = InMemorySessionStore()
+    sessions = SessionService(store=store, runs=runs)
+    session = await sessions.create(
+        SessionTarget(graph=service.metadata.name, input_key="feeds", history_key="new_items")
+    )
+    first = await sessions.post(session.session_id, message("one"))
+    halted = runs_store.get(first.run_id)
+    runs_store.upsert(RunRecord(**{**halted.__dict__, "status": "halted"}))
+    await sessions.sweep()  # halted 는 끝난 run — 세션이 놓는다
+    second = await sessions.post(session.session_id, message("two"))
+    assert second.result == "submitted"
+
+    with pytest.raises(AaestroError) as excinfo:
+        await runs.resume(first.run_id)
+
+    assert excinfo.value.code == ErrorCode.GRAPH_006
+    running = [
+        r for r in runs_store.list() if r.session_id == session.session_id and r.status == "running"
+    ]
+    assert [r.run_id for r in running] == [second.run_id]
+
+
+async def test_a_queue_failure_after_a_direct_run_settles_holds_no_result(monkeypatch):
+    """마무리 (놓기) 뒤 큐 진행만 실패하면 결과를 쥐지 않는다 — 다시 볼 일이 없는 항목이 남는다."""
+    sessions = SessionService(store=InMemorySessionStore(), direct=FakeDirect())  # type: ignore[arg-type]
+    session = await sessions.create(SessionTarget(agent=ECHO, input_key="q"))
+
+    async def broken(*_args: Any, **_kwargs: Any) -> None:
+        raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x")
+
+    await sessions.post(session.session_id, message("hi"))
+    monkeypatch.setattr(sessions, "advance", broken)
+    await settle(sessions)
+
+    assert sessions._unfinished == {}  # noqa: SLF001
+    assert sessions.store.get(session.session_id).active_run == ""
