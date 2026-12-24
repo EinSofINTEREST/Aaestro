@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
@@ -116,7 +116,8 @@ class SessionStore(Protocol):
         message_id: str | None = None,
         run_id: str = "",
         state: TurnState = TurnState.DONE,
-    ) -> tuple[SessionTurn, bool] | None: ...
+        require_open: bool = False,
+    ) -> tuple[SessionTurn, bool] | Literal[False] | None: ...
     def turns(self, session_id: str, *, after_seq: int = 0) -> Sequence[SessionTurn]: ...
     def queued_turns(self, session_id: str) -> Sequence[SessionTurn]: ...
     def set_turn_state(
@@ -218,8 +219,12 @@ class InMemorySessionStore:
         message_id: str | None = None,
         run_id: str = "",
         state: TurnState = TurnState.DONE,
-    ) -> tuple[SessionTurn, bool] | None:
-        """턴을 덧붙인다 — ``(턴, 새로 썼는가)``, 세션이 없으면 None."""
+        require_open: bool = False,
+    ) -> tuple[SessionTurn, bool] | Literal[False] | None:
+        """턴을 덧붙인다 — ``(턴, 새로 썼는가)``, 세션이 없으면 None.
+
+        ``require_open`` 이면 열린 세션에만 덧붙이고, 아니면 False — 확인과 추가가 한 연산이다.
+        """
         _check_turn_ids(session_id, run_id, message_id)
         with self._lock:
             session = self._sessions.get(session_id)
@@ -230,6 +235,8 @@ class InMemorySessionStore:
                 for turn in turns:
                     if turn.message_id == message_id:
                         return turn, False
+            if require_open and session.status != SessionStatus.OPEN:
+                return False
             now = self.clock()
             turn = SessionTurn(
                 session_id=session_id,
@@ -506,20 +513,20 @@ class SqliteSessionStore:
         message_id: str | None = None,
         run_id: str = "",
         state: TurnState = TurnState.DONE,
-    ) -> tuple[SessionTurn, bool] | None:
+        require_open: bool = False,
+    ) -> tuple[SessionTurn, bool] | Literal[False] | None:
         """턴을 덧붙인다 — ``(턴, 새로 썼는가)``, 세션이 없으면 None.
 
-        seq 할당 · 멱등 확인 · ``last_activity`` 갱신이 한 트랜잭션이다.
+        seq 할당 · 멱등 확인 · ``last_activity`` 갱신이 한 트랜잭션이다. ``require_open`` 이면
+        같은 트랜잭션에서 열린 세션인지 보고 아니면 False 다.
         """
         _check_turn_ids(session_id, run_id, message_id)
         role, state = TurnRole(role), TurnState(state)
         with self._transaction("session turn could not be stored", session_id=session_id) as conn:
-            if (
-                conn.execute(
-                    "SELECT 1 FROM sessions WHERE session_id = ?", (session_id,)
-                ).fetchone()
-                is None
-            ):
+            found = conn.execute(
+                "SELECT status FROM sessions WHERE session_id = ?", (session_id,)
+            ).fetchone()
+            if found is None:
                 return None
             if message_id is not None:
                 row = conn.execute(
@@ -529,6 +536,8 @@ class SqliteSessionStore:
                 ).fetchone()
                 if row is not None:
                     return _turn(row), False
+            if require_open and found[0] != SessionStatus.OPEN:
+                return False
             now = self.clock()
             (seq,) = conn.execute(
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_turns WHERE session_id = ?",

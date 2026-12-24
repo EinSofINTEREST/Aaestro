@@ -788,3 +788,113 @@ async def test_the_app_lifespan_opens_and_closes_the_sessions():
         assert running is not None and not running.done()
 
     assert running.cancelled()
+
+
+# --- 피드백 1회차 ----------------------------------------------------------------------
+
+
+async def test_a_submit_that_fails_after_the_run_started_keeps_the_session_on_it(
+    run_store, monkeypatch
+):
+    """제출 끝의 기록 읽기만 실패해도 run 은 떴다 — 놓으면 같은 턴이 두 번째 run 이 된다."""
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    real_record = RunService._record  # noqa: SLF001 — 그 읽기 하나만 실패시킨다
+    failed: list[str] = []
+
+    def flaky(self: RunService, run_id: str, topology: Any) -> Any:
+        if not failed:
+            failed.append(run_id)
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x", retryable=True
+            )
+        return real_record(self, run_id, topology)
+
+    monkeypatch.setattr(RunService, "_record", flaky)
+    runtime.gate.clear()
+
+    outcome = await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    held = store.get(session.session_id).active_run
+    await sessions.sweep()
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert outcome.result == "submitted" and outcome.run_id == failed[0]
+    assert held == failed[0]
+    assert len(run_store.list()) == 1
+    assert [i["message"] for i in runtime.inputs] == ["one"]
+    assert store.turns(session.session_id)[0].state == TurnState.DONE
+
+
+@pytest.mark.parametrize("kind", ["memory", "sqlite"])
+def test_append_turn_requiring_an_open_session_refuses_a_closed_one(tmp_path, kind):
+    from aaestro.orchestrator.sessions import SessionCreator, SessionRecord
+
+    store = (
+        InMemorySessionStore()
+        if kind == "memory"
+        else SqliteSessionStore(path=str(tmp_path / "s.db"))
+    )
+    store.create(
+        SessionRecord(
+            session_id="s-1",
+            owner="@operator",
+            created_by=SessionCreator.OPERATOR,
+            target={"agent": ECHO, "input_key": "q"},
+            created_at=1.0,
+            last_activity=1.0,
+        )
+    )
+    assert store.close_session("s-1", now=2.0)
+
+    refused = store.append_turn("s-1", TurnRole.USER, "late", require_open=True)
+    reply = store.append_turn("s-1", TurnRole.ASSISTANT, "done", message_id="reply:r-1")
+
+    assert refused is False
+    assert reply is not None and reply is not False and reply[1]
+    assert [t.text for t in store.turns("s-1")] == ["done"]
+
+
+async def test_a_close_between_the_open_check_and_the_append_is_refused(monkeypatch):
+    """열린 상태를 읽은 뒤 닫히면 409 — 닫힌 세션에 queued 턴이 붙어 수락되지 않는다."""
+    store = InMemorySessionStore()
+    sessions = SessionService(store=store, direct=FakeDirect())  # type: ignore[arg-type]
+    session = await sessions.create(SessionTarget(agent=ECHO, input_key="q"))
+    real_get = sessions.get
+
+    async def get_then_close(session_id: str):
+        found = await real_get(session_id)
+        store.close_session(session_id, now=2.0)  # 읽은 직후 다른 요청이 닫는다
+        monkeypatch.setattr(sessions, "get", real_get)
+        return found
+
+    monkeypatch.setattr(sessions, "get", get_then_close)
+
+    with pytest.raises(AaestroError) as excinfo:
+        await sessions.post(session.session_id, message("late"))
+
+    assert excinfo.value.code == ErrorCode.GRAPH_006
+    assert store.turns(session.session_id) == []
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"agent": ECHO, "input_key": "q", "history_key": "q"},
+        {"graph": RESEARCH_PIPELINE, "input_key": "message", "history_key": "message"},
+    ],
+    ids=["agent", "graph"],
+)
+async def test_a_history_key_equal_to_the_input_key_is_refused(target):
+    sessions = SessionService(store=InMemorySessionStore(), direct=FakeDirect())  # type: ignore[arg-type]
+    app = create_app(SqliteRunStore(path=":memory:"), sessions=sessions)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cp") as api:
+        response = await api.post("/v1/sessions", json={"target": target})
+
+    assert response.status_code == 400, response.text
+    assert response.json()["error"]["code"] == "VAL_002"
+    assert sessions.store.list() == []

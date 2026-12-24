@@ -98,6 +98,9 @@ class SessionTarget(BaseModel):
             raise ValueError("reply_key is only valid with an agent target")
         if self.result_key is not None and self.graph is None:
             raise ValueError("result_key is only valid with a graph target")
+        if self.history_key is not None and self.history_key == self.input_key:
+            # 같은 키면 이력이 이번 메시지를 덮어 본문이 run 에 닿지 않는다
+            raise ValueError("history_key must differ from input_key")
         return self
 
 
@@ -369,11 +372,15 @@ class SessionService:
             raise _not_open(session)
         active = session.active_run
         if active and message.followup == "ignore":
-            turn = await self._append(session_id, TurnRole.USER, message, TurnState.IGNORED)
+            turn = await self._append(
+                session_id, TurnRole.USER, message, TurnState.IGNORED, require_open=True
+            )
         elif active and message.followup == "steer":
             turn = await self._steer(session, message)
         else:
-            turn = await self._append(session_id, TurnRole.USER, message, TurnState.QUEUED)
+            turn = await self._append(
+                session_id, TurnRole.USER, message, TurnState.QUEUED, require_open=True
+            )
             if turn.state == TurnState.QUEUED:
                 await self.advance(session_id, raise_for=turn.seq)
                 turn = await self._turn(session_id, turn.seq)
@@ -424,11 +431,21 @@ class SessionService:
             )
         if accepted:
             return await self._append(
-                session.session_id, TurnRole.STEER, message, TurnState.STEERED, run_id=run_id
+                session.session_id,
+                TurnRole.STEER,
+                message,
+                TurnState.STEERED,
+                run_id=run_id,
+                require_open=True,
             )
         # run_id 를 남겨 둔다 — 그 run 에 보내려다 못 한 지시라는 표시 (이력에는 실리지 않는다)
         return await self._append(
-            session.session_id, TurnRole.USER, message, TurnState.IGNORED, run_id=run_id
+            session.session_id,
+            TurnRole.USER,
+            message,
+            TurnState.IGNORED,
+            run_id=run_id,
+            require_open=True,
         )
 
     async def _append(
@@ -439,6 +456,7 @@ class SessionService:
         state: TurnState,
         *,
         run_id: str = "",
+        require_open: bool = False,
     ) -> SessionTurn:
         appended = await asyncio.to_thread(
             self.store.append_turn,
@@ -448,9 +466,13 @@ class SessionService:
             message_id=message.message_id,
             run_id=run_id,
             state=state,
+            require_open=require_open,
         )
         if appended is None:  # pragma: no cover - 세션은 지우지 않는다
             raise _unknown_session()
+        if appended is False:
+            # 열린 상태를 읽은 뒤 닫혔다 — 확인과 추가는 저장소의 한 연산이다
+            raise _not_open(await self.get(session_id))
         return appended[0]
 
     async def _turn(self, session_id: str, seq: int) -> SessionTurn:
@@ -553,23 +575,35 @@ class SessionService:
                     submitted_by="operator",
                 )
             launched = True
-        except AaestroError as err:
-            launched = True
-            await self._give_up(sid, turn, err, run_id=run_id, expect=TurnState.SUBMITTED)
-            raise
         except Exception as err:
             launched = True
-            await self._give_up(sid, turn, err, run_id=run_id, expect=TurnState.SUBMITTED)
-            raise AaestroError(
-                category=ErrorCategory.INTERNAL,
-                code=ErrorCode.INTERNAL_001,
-                message="session run could not be submitted",
-                details={"session_id": sid},
-            ) from err
+            # 제출이 run 을 띄운 뒤에 실패할 수 있다 (끝의 기록 읽기) — 띄웠으면 그 run 의 종료가
+            # 세션을 놓는다. 여기서 놓으면 같은 턴이 두 번째 run 이 된다
+            started, canceled = await outlast_thread(self._recorded, run_id)
+            if not started:
+                await self._give_up(sid, turn, err, run_id=run_id, expect=TurnState.SUBMITTED)
+                if isinstance(err, AaestroError):
+                    raise
+                raise AaestroError(
+                    category=ErrorCategory.INTERNAL,
+                    code=ErrorCode.INTERNAL_001,
+                    message="session run could not be submitted",
+                    details={"session_id": sid},
+                ) from err
+            log.warning(
+                "session run submission failed after the run started",
+                session_id=sid,
+                seq=turn.seq,
+                run_id=run_id,
+                error_code=_error_code(err),
+            )
+            if canceled:
+                raise asyncio.CancelledError from err
         finally:
-            if not launched and not self._recorded(run_id):
-                # 취소 — 제출 기록이 없으면 그 run 은 뜨지 않았다. 세션을 막지 않게 되돌린다
-                self._requeue(sid, run_id)
+            if not launched:
+                # 취소 — 제출 기록이 없으면 그 run 은 뜨지 않았다. 세션을 막지 않게 되돌린다.
+                # 정리가 다음 취소에 끊기지 않게 스레드가 끝날 때까지 기다린다
+                await outlast_thread(self._requeue_unless_started, sid, run_id)
         log.info("session run submitted", session_id=sid, seq=turn.seq, run_id=run_id)
         return run_id
 
@@ -578,6 +612,10 @@ class SessionService:
         if self.runs is None:
             return False
         return run_id in self.runs.drivers or self.runs.store.get(run_id) is not None
+
+    def _requeue_unless_started(self, session_id: str, run_id: str) -> None:
+        if not self._recorded(run_id):
+            self._requeue(session_id, run_id)
 
     def _requeue(self, session_id: str, run_id: str) -> None:
         """잡은 run 의 턴을 큐로 되돌리고 놓는다 — 정리 경로라 동기다."""
