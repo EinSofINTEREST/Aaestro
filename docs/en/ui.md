@@ -27,7 +27,10 @@ loads its data. The session has the same rights as the control token and lasts
 control plane restart — the next protected call gets `401`, whichever part of the page made it (the
 running-tasks refresh included), and the login form comes back with 로그인 필요. A successful login
 drops any token saved under **토큰으로 연결**, so a stale token cannot shadow the new session. **로그아웃** also
-forgets a token entered under **토큰으로 연결**, so nothing stays signed in. Five wrong attempts
+forgets a token entered under **토큰으로 연결**, so nothing stays signed in. When a
+session ends (logout or `401`) the page reloads itself, so nothing of the previous account's
+screen — editor forms, loaded declarations, lists — stays behind; the reason is shown in the
+indicator after the reload. The same holds when a `user` session expires and when you log in or sign up while connected with a token. If the control plane cannot read its account store (`unavailable` in `GET /v1/login`), the page cannot tell an ended session from an outage, so it keeps the screen as it is. While there is no session, the periodic refreshes send no requests. Five wrong attempts
 for one name within 15 minutes lock that name until the 15 minutes are over. Accounts
 are made with `aaestro login-hash` (see the [site runbook](runbooks/site.md)).
 

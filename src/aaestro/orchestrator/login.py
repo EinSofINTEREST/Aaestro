@@ -360,14 +360,17 @@ class Logins:
         """The signed-up account store, or None when this control plane has none (#1105)."""
         return self._accounts
 
-    async def session_of(self, session: str | None) -> tuple[str, Role] | None:
+    async def session_of(
+        self, session: str | None, *, strict: bool = False
+    ) -> tuple[str, Role] | None:
         """The account and role a session cookie belongs to, or None when absent or expired.
 
         user 세션은 조회마다 저장소에서 계정이 활성이고 세션 세대가 발급 때와 같은지 본다 (#1105) —
         다른 프로세스가 비활성화한 계정의 세션은 그 사이 재활성화됐어도 거절된다 (비활성화가 세대를
         올린다). 비활성 · 없는 계정 · 세대가 다른 세션은 지운다. 저장소를 읽지
         못하면 거절하되 (fail closed) 세션은 남긴다 — 일시 장애가 모든 사용자를 로그아웃시키지 않게.
-        operator 세션은 저장소를 읽지 않는다.
+        operator 세션은 저장소를 읽지 않는다. ``strict`` 면 저장소 오류를 거절 (None) 로 바꾸지 않고
+        올린다 — 세션 없음과 모름을 가려야 하는 ``GET /v1/login`` 만 쓴다.
         """
         if not session:
             return None
@@ -385,6 +388,8 @@ class Logins:
             current = await asyncio.to_thread(self._accounts.session_epoch, name)
         except AaestroError as err:
             log.warning("session account check failed", error_code=str(err.code))
+            if strict:
+                raise
             return None
         # 조회가 만료 직전에 시작해 만료 뒤에 끝날 수 있다 — 기다린 뒤에 다시 본다
         if expires <= self._clock():

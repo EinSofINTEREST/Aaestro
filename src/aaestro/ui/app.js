@@ -24,8 +24,9 @@ let apiUsesToken = false;
 let sessionRole = null;
 const clientWith = (token) => {
   const client = createClient({ token: token || null, onUnauthorized: () => {
-    if (client !== api || token || sessionRole === "user") return;
-    sessionLost();
+    if (client !== api || token) return;
+    if (sessionRole === "user") confirmUserSessionEnd();
+    else sessionLost();
   } });
   apiUsesToken = Boolean(token);
   return client;
@@ -88,11 +89,38 @@ async function enterSession(fallbackUser, fallbackRole = null) {
 }
 // 보호 호출의 401 — 로그인이 켜져 있으면 세션이 끝난 것이다. client.js 의 onUnauthorized 하나로만 온다
 function sessionLost() {
-  if (!loginEnabled) return;
+  if (!loginEnabled || sessionEnding) return;
+  if (!$("#session").hidden) return endSession("로그인 필요", true);
   showSession(null);
   $("#health").textContent = "로그인 필요";
   $("#health").className = "status-failed";
 }
+// 세션이 끝나면 화면을 통째로 다시 불러온다 — 앞 계정의 화면 상태 (편집기 폼 · 불러온 선언 · 목록) 를
+// 요소마다 비우지 않는다. 이어 오는 401 · 주기 갱신은 sessionEnding 이 막는다
+let sessionEnding = false;
+const NOTICE_KEY = "aaestro.notice";
+// text 가 없으면 안내 없이 다시 불러온다 (토큰 연결에서 계정으로 갈아탈 때)
+function endSession(text, failed) {
+  if (sessionEnding) return;
+  sessionEnding = true;
+  try { if (text) sessionStorage.setItem(NOTICE_KEY, JSON.stringify({ text, failed })); }
+  finally { location.reload(); } // 안내를 못 남겨도 화면은 다시 불러온다
+}
+// 일반 사용자 (user) 의 401 은 운영자 라우트의 정상 거절과 같아 가를 수 없다 — 세션이 있는지 한 번 다시 묻는다
+let confirmingUserSession = false;
+async function confirmUserSessionEnd() {
+  if (confirmingUserSession || sessionEnding) return;
+  confirmingUserSession = true;
+  const client = api;
+  try {
+    const login = await client.loginStatus();
+    // 기다리는 사이 클라이언트가 바뀌었으면 (토큰 연결 · 로그인) 옛 연결의 답이다. unavailable 은 저장소를 못 읽은 것 — 모름이다
+    if (client === api && !login.user && !login.unavailable) endSession("로그인 필요", true);
+  } catch { /* 조회 실패는 세션이 끝났다는 증거가 아니다 */ } finally { confirmingUserSession = false; }
+}
+const hasSessionShown = () => Boolean($("#session-user").textContent);
+// 주기 갱신은 세션이 있을 때만 요청한다 — 로그인이 꺼졌거나 토큰 연결이면 늘 있고, 아니면 표시된 사용자가 있어야 한다
+const hasSession = () => !sessionEnding && (!loginEnabled || apiUsesToken || hasSessionShown());
 const forgetToken = () => {
   sessionStorage.removeItem("aaestro.token");
   $("#token").value = "";
@@ -121,7 +149,9 @@ $("#login").addEventListener("submit", async (event) => {
     $("#login-password").value = "";
   }
   // 계정 세션이 이긴다 — 남은 (틀렸거나 회전된) 토큰이 Authorization 으로 실리면 쿠키를 보지 않는다
+  const viaToken = apiUsesToken; // 토큰 운영자의 화면 상태가 새 계정에 남지 않게
   forgetToken();
+  if (viaToken) return endSession(null);
   await enterSession(username);
 });
 
@@ -149,7 +179,9 @@ $("#signup").addEventListener("submit", async (event) => {
     $("#signup-password").value = "";
   }
   $("#signup-code").value = "";
+  const viaToken = apiUsesToken;
   forgetToken();
+  if (viaToken) return endSession(null);
   await enterSession(username, "user");
 });
 
@@ -157,12 +189,13 @@ $("#logout").addEventListener("click", async () => {
   try { await api.logout(); } catch (err) { report(err); return; }
   // 토큰으로도 연결했다면 그 자격도 버린다 — 로그아웃 뒤에 권한이 남지 않게
   forgetToken();
-  showSession(null);
-  $("#health").textContent = "로그아웃됨";
-  $("#health").className = "muted";
+  endSession("로그아웃됨", false);
 });
 
 async function startSession() {
+  // 안내는 시작에서 꺼내 둔다 — connect 를 기다리는 사이 로그아웃이 남긴 새 안내를 옛 기동 흐름이 먹지 않게
+  const notice = sessionStorage.getItem(NOTICE_KEY);
+  sessionStorage.removeItem(NOTICE_KEY);
   try {
     const login = await api.loginStatus();
     loginEnabled = login.enabled === true;
@@ -173,6 +206,14 @@ async function startSession() {
   $("#token-auth").open = !loginEnabled || Boolean($("#token").value);
   if (sessionRole === "user" && !apiUsesToken) await userSession();
   else await connect();
+  // 다시 불러오기 전에 남긴 안내 — connect() 의 401 표시가 덮지 않게 마지막에 보인다
+  if (notice && !hasSessionShown()) {
+    try {
+      const { text, failed } = JSON.parse(notice);
+      $("#health").textContent = text;
+      $("#health").className = failed ? "status-failed" : "muted";
+    } catch { /* 깨진 안내는 건너뛴다 */ }
+  }
 }
 
 async function connect() {
@@ -892,6 +933,7 @@ $("#image-build").addEventListener("click", async () => {
     showImage(submitted);
     say(gen, `빌드 제출: ${name}`);
     const tick = async () => {
+      if (!hasSession()) return;
       const record = await refreshImage(name, gen); // 에이전트가 바뀌면 null — 폴링도 멈춘다
       if (record && record.status === "building") setTimeout(tick, 2000);
       else if (record) { say(gen, `${name} 빌드: ${record.status}`, record.status === "failed"); checkDeployable(); }
@@ -1113,7 +1155,7 @@ $("#run-form").addEventListener("submit", async (event) => {
 });
 function watch(runId, sequence = ++runViewSequence) {
   const tick = async () => {
-    if (sequence !== runViewSequence) return;
+    if (sequence !== runViewSequence || !hasSession()) return;
     try {
       const current = await api.run(runId);
       if (sequence !== runViewSequence) return;
@@ -1233,12 +1275,12 @@ async function pollSteers() {
 const runsVisible = () => !document.hidden && $("#tab-runs").classList.contains("active");
 // 태스크 표와 레코드 조회는 따로 돈다 — 느린 레코드 조회가 표 갱신을 멈추지 않게
 async function tickTasks() {
-  if (tasksBusy || !runsVisible()) return;
+  if (tasksBusy || !hasSession() || !runsVisible()) return;
   tasksBusy = true;
   try { await loadTasks(); } finally { tasksBusy = false; }
 }
 async function tickSteers() {
-  if (steersBusy || !runsVisible()) return;
+  if (steersBusy || !hasSession() || !runsVisible()) return;
   steersBusy = true;
   try { await pollSteers(); } finally { steersBusy = false; }
 }
@@ -1403,7 +1445,7 @@ async function loadPendingAsks(force = false) {
   pendingLoad = load;
   try { await load; } finally { if (pendingLoad === load) pendingLoad = null; }
 }
-function tickPendingAsks() { if (pendingVisible()) loadPendingAsks(); }
+function tickPendingAsks() { if (hasSession() && pendingVisible()) loadPendingAsks(); }
 setInterval(tickPendingAsks, 2000);
 document.querySelector("#tabs button[data-tab=access]").addEventListener("click", tickPendingAsks);
 
