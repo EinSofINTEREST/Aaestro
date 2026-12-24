@@ -293,9 +293,10 @@ broken UTF-8) are `VAL_002` in the envelope below.
 ## Errors
 
 Failures raised by the control plane share one envelope, and the `code` is the stable part —
-match on it rather than on the message. Two responses do **not** use it: `401` (above) and the
-codeless `404` for a path that matches no route (above, credentialed callers only). The `501` from
-the run routes (a control plane that drives no runs, or an agent executor that cannot be steered)
+match on it rather than on the message. Three responses do **not** use it: `401` (above), the
+codeless `404` for a path that matches no route (above, credentialed callers only), and the `501`
+`{"status": "unsupported"}` of [`POST /v1/agents/{name}/steer`](#post-v1agentsnamesteer) for an
+executor that does not steer. The `501` from the run routes (a control plane that drives no runs, or an agent executor that cannot be steered)
 uses it as `GRAPH_001` with `details.run_id`.
 
 ```json

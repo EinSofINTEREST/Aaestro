@@ -258,8 +258,9 @@ authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 �
 ## 에러
 
 control plane 이 내는 실패는 같은 봉투를 쓰고, 안정적인 부분은 `code` 다 — 메시지가 아니라
-코드로 분기한다. 두 응답만 이 봉투가 **아니다**: 위의 `401`, 라우트에 맞지 않는 경로의 코드 없는
-`404` (위 — 자격이 있는 호출자만 본다). run 라우트의 `501` (run 을 구동하지 않는 control plane,
+코드로 분기한다. 세 응답만 이 봉투가 **아니다**: 위의 `401`, 라우트에 맞지 않는 경로의 코드 없는
+`404` (위 — 자격이 있는 호출자만 본다), 그리고 steer 를 모르는 실행기에 대한
+[`POST /v1/agents/{name}/steer`](#post-v1agentsnamesteer) 의 `501` `{"status": "unsupported"}`. run 라우트의 `501` (run 을 구동하지 않는 control plane,
 또는 steer 할 수 없는 에이전트 실행기) 은 봉투를 쓰며 `GRAPH_001` 과 `details.run_id` 를 싣는다.
 
 ```json
