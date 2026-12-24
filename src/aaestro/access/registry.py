@@ -911,7 +911,7 @@ class AccessRegistry:
         self.pending(pending_id)
         status = AskStatus.APPROVED if approve else AskStatus.DENIED
         settled = self.store.decide_pending(
-            pending_id, status, OPERATOR, reason, self.clock(), remember if approve else None
+            pending_id, status, OPERATOR, reason, self.clock, remember if approve else None
         )
         if settled is None:
             raise _not_decidable()
@@ -1050,7 +1050,7 @@ class AccessRegistry:
         if not held:
             return self._record(rule, op="grant")
         # 같은 대기가 살아 있으면 그것 — 확인과 쓰기가 한 트랜잭션이다 (레지스트리 여럿이 함께 써도)
-        stored = self.store.put_pending_rule(rule, now=now, opened_after=now - self.ask_timeout_s)
+        stored = self.store.put_pending_rule(rule, clock=self.clock, max_age_s=self.ask_timeout_s)
         if stored.rule_id != rule.rule_id:
             return stored
         # 대기는 아직 부여가 아니라 세지 않는다 — 승인이 op=grant 로 센다

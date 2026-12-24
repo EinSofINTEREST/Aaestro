@@ -13,7 +13,13 @@ from urllib.parse import quote, urlencode
 import httpx
 
 from aaestro.core.agent import CONTROL_OVERHEAD_S, DEFAULT_TASK_TIMEOUT_S
-from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode, require_encodable
+from aaestro.core.errors import (
+    AaestroError,
+    ErrorCategory,
+    ErrorCode,
+    raise_detached,
+    require_encodable,
+)
 from aaestro.runtime.control import NOT_A_SEGMENT, is_path_segment
 
 if TYPE_CHECKING:
@@ -22,6 +28,37 @@ if TYPE_CHECKING:
 DEFAULT_CONTROL_URL = "http://127.0.0.1:8700"
 CONTROL_TOKEN_ENV = "AAESTRO_CONTROL_TOKEN"  # noqa: S105 — 키 이름이지 값이 아니다
 DEFAULT_TIMEOUT_S = 10.0
+
+
+def _checked_base(base: str) -> str:
+    """주소가 평범한 http(s) URL 인지 — 아니면 ``CFG_001`` (받은 값은 싣지 않는다).
+
+    userinfo 는 BasicAuth 로 운영자 Bearer 를 덮고 에러로도 새며, query · fragment 는 뒤에 붙인
+    경로를 삼킨다. 경로 접두만 받는다 (memory/client.py `_reindex_url` 과 같은 결).
+    """
+    try:
+        parsed = httpx.URL(base)
+    # 메시지가 입력 URL 을 되비추므로 체인을 끊는다
+    except httpx.InvalidURL:
+        raise_detached(_bad_control_url())
+    if (
+        parsed.scheme not in ("http", "https")
+        or not parsed.host
+        or parsed.userinfo
+        or "?" in base
+        or "#" in base
+    ):
+        raise _bad_control_url()
+    return base
+
+
+def _bad_control_url() -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.CONFIG,
+        code=ErrorCode.CFG_001,
+        message="control plane url is not a plain http(s) url",
+        details={"field": "control_url"},
+    )
 
 
 def unreachable(url: str, err: Exception) -> AaestroError:
@@ -170,7 +207,7 @@ class ControlClient:
                 조작(steer 의 실행 중 노드 목록)만 켠다.
             timeout_s: 이 요청의 대기 상한 — 없으면 클라이언트 기본값.
         """
-        url = f"{self._base}{path}"
+        url = f"{_checked_base(self._base)}{path}"
         timeout = self._timeout_s if timeout_s is None else timeout_s
         if body is not None:
             # YAML 의 날짜 · .nan 같은 값은 httpx 에서 traceback 이 된다 — 보내기 전에 구조화한다

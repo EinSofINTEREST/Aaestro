@@ -121,12 +121,13 @@ class AccessStore(Protocol):
         """
         ...
 
-    def put_pending_rule(self, rule: Rule, *, now: float, opened_after: float) -> Rule:
+    def put_pending_rule(self, rule: Rule, *, clock: Callable[[], float], max_age_s: float) -> Rule:
         """Store a pending grant unless a live one for the same target exists — in one write.
 
-        살아 있음은 닫히지 않음 · ``expires_at > now`` · ``created_at > opened_after`` 다.
-        있으면 그것을 돌려주고 아무것도 쓰지 않는다. 넣었으면 버전을 올리고 ``rule`` 을 돌려준다
-        (#1183).
+        살아 있음은 닫히지 않음 · ``expires_at > now`` · ``created_at > now - max_age_s`` 다 —
+        ``now`` 는 쓰기를 쥔 뒤 ``clock()`` 으로 읽는다 (잠금 대기로 마감을 넘긴 대기를 재사용하지
+        않게, #1209). 있으면 그것을 돌려주고 아무것도 쓰지 않는다. 넣었으면 버전을 올리고 ``rule``
+        을 돌려준다 (#1183).
         """
         ...
 
@@ -170,13 +171,15 @@ class AccessStore(Protocol):
         status: AskStatus,
         decided_by: str,
         reason: str | None,
-        now: float,
+        clock: Callable[[], float],
         remember: str | None = None,
     ) -> PendingAsk | None:
         """Settle a held call **only if** it is still pending and before its deadline.
 
         조건부 갱신이다 — 동시 결정 (다른 프로세스 포함) 중 이긴 쪽만 기록을 돌려받고, 진 쪽 ·
-        이미 결정된 것 · 마감이 지난 것은 None 이다. ``remember`` 는 승인 기억 범위다 (#1074).
+        이미 결정된 것 · 마감이 지난 것은 None 이다. 결정 시각은 쓰기를 쥔 뒤 ``clock()`` 으로
+        읽는다 — 잠금 대기로 마감을 넘긴 결정이 커밋되지 않게 (#1209). ``remember`` 는 승인 기억
+        범위다 (#1074).
         """
         ...
 
@@ -261,14 +264,15 @@ class InMemoryAccessStore:
         self._version += 1
         return lifted
 
-    def put_pending_rule(self, rule: Rule, *, now: float, opened_after: float) -> Rule:
+    def put_pending_rule(self, rule: Rule, *, clock: Callable[[], float], max_age_s: float) -> Rule:
+        now = clock()
         same = (rule.agent, rule.kind, rule.target, rule.mode)
         for found in self.rules(rule.agent):
             if (
                 (found.agent, found.kind, found.target, found.mode) == same
                 and found.effect is Effect.PENDING
                 and found.active(now)
-                and found.created_at > opened_after
+                and found.created_at > now - max_age_s
             ):
                 return found
         self.put_rule(rule)
@@ -345,9 +349,10 @@ class InMemoryAccessStore:
         status: AskStatus,
         decided_by: str,
         reason: str | None,
-        now: float,
+        clock: Callable[[], float],
         remember: str | None = None,
     ) -> PendingAsk | None:
+        now = clock()
         found = self._pendings.get(pending_id)
         if found is None or found.status is not AskStatus.PENDING or found.deadline <= now:
             return None
@@ -648,8 +653,10 @@ class SqliteAccessStore:
             _bump(conn)
             return _rule(rows[0])
 
-    def put_pending_rule(self, rule: Rule, *, now: float, opened_after: float) -> Rule:
+    def put_pending_rule(self, rule: Rule, *, clock: Callable[[], float], max_age_s: float) -> Rule:
         with self._transaction() as conn:
+            # 시각은 쓰기 잠금을 쥔 뒤에 읽는다 — 잠금 대기로 마감을 넘긴 대기를 재사용하지 않는다
+            now = clock()
             row = conn.execute(
                 "SELECT * FROM rules WHERE agent = ? AND kind = ? AND target = ? AND mode IS ?"
                 " AND effect = ? AND lifted_at IS NULL"
@@ -662,7 +669,7 @@ class SqliteAccessStore:
                     rule.mode.value if rule.mode else None,
                     Effect.PENDING.value,
                     now,
-                    opened_after,
+                    now - max_age_s,
                 ),
             ).fetchone()
             if row is not None:
@@ -799,10 +806,12 @@ class SqliteAccessStore:
         status: AskStatus,
         decided_by: str,
         reason: str | None,
-        now: float,
+        clock: Callable[[], float],
         remember: str | None = None,
     ) -> PendingAsk | None:
         with self._transaction() as conn:
+            # 시각은 쓰기 잠금을 쥔 뒤에 읽는다 — 잠금 대기로 마감을 넘긴 결정은 커밋하지 않는다
+            now = clock()
             # 행은 커밋 전에 다 읽는다 — 진행 중인 RETURNING 문이 남으면 COMMIT 이 거절된다
             rows = conn.execute(
                 "UPDATE pending_asks SET status = ?, decided_by = ?, decided_at = ?, reason = ?, "

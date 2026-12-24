@@ -687,3 +687,34 @@ def test_grant_approve_failure_exits_failed_and_prints_the_server_reason(
     assert exit_code == 1
     assert f'"error_code": "{code}"' in printed
     assert all(f'"{key}": "{value}"' in printed for key, value in details.items())
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://localhost:bad",
+        "http://[::1",
+        "ftp://h",
+        "localhost:8080",
+        "http://user:pw@127.0.0.1:1",
+        "http://127.0.0.1:1?x=1",
+        "http://127.0.0.1:1#f",
+    ],
+)
+def test_request_with_a_bad_control_url_is_cfg_001_without_the_value(url):
+    with pytest.raises(AaestroError) as caught:
+        ControlClient(url, token="operator-token").list_runs()
+
+    err = caught.value
+    assert (err.category, err.code) == (ErrorCategory.CONFIG, ErrorCode.CFG_001)
+    assert err.details == {"field": "control_url"}
+    assert "127.0.0.1" not in str(err) and "pw" not in str(err)
+    # InvalidURL 의 메시지는 입력을 되비추므로 체인이 남으면 traceback 으로 샌다
+    assert err.__cause__ is None and err.__context__ is None
+
+
+def test_request_to_a_closed_port_stays_net_001():
+    with pytest.raises(AaestroError) as caught:
+        ControlClient("http://127.0.0.1:1").list_runs()
+
+    assert caught.value.code == ErrorCode.NET_001

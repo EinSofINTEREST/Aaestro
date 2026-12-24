@@ -449,7 +449,7 @@ def test_lift_rule_reads_the_clock_in_the_write_and_honours_the_deadline(
 ):
     """마감은 쓰기 안에서 읽은 시각으로 본다 — 판정 뒤 잠금 대기로 마감을 넘기면 닫지 않는다."""
     store = InMemoryAccessStore() if backend == "memory" else SqliteAccessStore(tmp_path / "a.db")
-    store.put_pending_rule(_pending_rule(), now=1.0, opened_after=0.0)
+    store.put_pending_rule(_pending_rule(), clock=lambda: 1.0, max_age_s=1.0)
     before = store.version()
 
     lifted = store.lift_rule(
@@ -467,7 +467,7 @@ def test_sqlite_lift_rule_reads_the_clock_while_holding_the_write_lock(tmp_path)
 
     path = tmp_path / "a.db"
     store = SqliteAccessStore(path)
-    store.put_pending_rule(_pending_rule(), now=1.0, opened_after=0.0)
+    store.put_pending_rule(_pending_rule(), clock=lambda: 1.0, max_age_s=1.0)
     locked: list[bool] = []
 
     def clock() -> float:
@@ -539,3 +539,54 @@ def test_sqlite_pending_rules_are_open_pending_ones_oldest_first(tmp_path):
     store.lift_rule("rule-z", 4.0)
 
     assert [r.rule_id for r in store.pending_rules()] == ["rule-p", "rule-q"]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_a_pending_record_that_ages_out_during_the_lock_wait_is_not_reused(
+    workspace, clock, tmp_path, backend
+):
+    """#1209 — 대기 재사용의 마감은 쓰기 잠금 뒤에 읽은 시각으로 본다."""
+    store = InMemoryAccessStore() if backend == "memory" else SqliteAccessStore(tmp_path / "a.db")
+    registry = AccessRegistry(
+        store=store,
+        catalog=Catalog.under(workspace),
+        stewards=frozenset({STEWARD}),
+        clock=clock,
+        user_owned=lambda name: name == WORKER,
+    )
+    steward = registry.issue_identity(STEWARD, "dep-1")
+    first = grant(registry, steward)
+    clock.now += registry.ask_timeout_s - 1  # 마감 1초 전에 다시 요청한다
+    real = store.put_pending_rule
+
+    def after_a_lock_wait(*args, **kwargs):
+        clock.now += 10  # 잠금을 기다리는 사이 앞선 대기의 마감이 지났다
+        return real(*args, **kwargs)
+
+    store.put_pending_rule = after_a_lock_wait
+
+    assert grant(registry, steward).rule_id != first.rule_id
+    assert len(registry.rules(WORKER)) == 2
+
+
+def test_sqlite_put_pending_rule_reads_the_clock_while_holding_the_write_lock(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "a.db"
+    store = SqliteAccessStore(path)
+    locked: list[bool] = []
+
+    def clock() -> float:
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+            locked.append(False)
+        except sqlite3.OperationalError:
+            locked.append(True)
+        finally:
+            other.close()
+        return 50.0
+
+    assert store.put_pending_rule(_pending_rule(), clock=clock, max_age_s=60.0).rule_id == "rule-p"
+    assert locked == [True]
