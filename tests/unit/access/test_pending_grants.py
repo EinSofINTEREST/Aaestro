@@ -412,3 +412,102 @@ def test_sqlite_lift_rule_with_then_is_visible_and_bumps_once(tmp_path):
     assert other.rule("rule-a") == allowed
     assert other.rule("rule-p").lifted_at == 2.0
     assert other.version() == before + 1
+
+
+def _pending_rule() -> Rule:
+    return Rule(
+        rule_id="rule-p",
+        agent=WORKER,
+        kind=ResourceKind.EGRESS,
+        target=SEARCH,
+        effect=Effect.PENDING,
+        decided_by=STEWARD,
+        reason="r",
+        created_at=1.0,
+        expires_at=100.0,
+    )
+
+
+def _allow_rule() -> Rule:
+    return Rule(
+        rule_id="rule-a",
+        agent=WORKER,
+        kind=ResourceKind.EGRESS,
+        target=SEARCH,
+        effect=Effect.ALLOW,
+        decided_by=OPERATOR,
+        reason="r",
+        created_at=2.0,
+        expires_at=200.0,
+    )
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+@pytest.mark.parametrize(("read_at", "closed"), [(99.0, True), (100.0, False), (150.0, False)])
+def test_lift_rule_reads_the_clock_in_the_write_and_honours_the_deadline(
+    tmp_path, backend, read_at, closed
+):
+    """마감은 쓰기 안에서 읽은 시각으로 본다 — 판정 뒤 잠금 대기로 마감을 넘기면 닫지 않는다."""
+    store = InMemoryAccessStore() if backend == "memory" else SqliteAccessStore(tmp_path / "a.db")
+    store.put_pending_rule(_pending_rule(), now=1.0, opened_after=0.0)
+    before = store.version()
+
+    lifted = store.lift_rule(
+        "rule-p", 2.0, then=_allow_rule(), open_until=100.0, clock=lambda: read_at
+    )
+
+    assert (lifted is not None) is closed
+    assert (store.rule("rule-a") is not None) is closed
+    assert (store.rule("rule-p").lifted_at is not None) is closed
+    assert store.version() == before + (1 if closed else 0)
+
+
+def test_sqlite_lift_rule_reads_the_clock_while_holding_the_write_lock(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "a.db"
+    store = SqliteAccessStore(path)
+    store.put_pending_rule(_pending_rule(), now=1.0, opened_after=0.0)
+    locked: list[bool] = []
+
+    def clock() -> float:
+        other = sqlite3.connect(path, timeout=0)
+        try:
+            other.execute("BEGIN IMMEDIATE")
+            other.rollback()
+            locked.append(False)
+        except sqlite3.OperationalError:
+            locked.append(True)
+        finally:
+            other.close()
+        return 50.0
+
+    assert store.lift_rule("rule-p", 2.0, open_until=100.0, clock=clock) is not None
+    assert locked == [True]
+
+
+@pytest.mark.parametrize("backend", ["memory", "sqlite"])
+def test_an_approval_whose_write_lands_after_the_deadline_is_refused(
+    workspace, clock, tmp_path, backend
+):
+    store = InMemoryAccessStore() if backend == "memory" else SqliteAccessStore(tmp_path / "a.db")
+    registry = AccessRegistry(
+        store=store,
+        catalog=Catalog.under(workspace),
+        stewards=frozenset({STEWARD}),
+        clock=clock,
+        user_owned=lambda name: name == WORKER,
+    )
+    pending = grant(registry, registry.issue_identity(STEWARD, "dep-1"), ttl_s=300.0)
+    clock.now += registry.ask_timeout_s - 1  # 마감 1초 전에 판정한다
+    real = store.lift_rule
+
+    def after_a_lock_wait(*args, **kwargs):
+        clock.now += 10  # 잠금을 기다리는 사이 마감이 지났다
+        return real(*args, **kwargs)
+
+    store.lift_rule = after_a_lock_wait
+
+    assert refused(lambda: registry.approve(pending.rule_id)).code == ErrorCode.ACC_004
+    assert not registry.decide(WORKER, ResourceKind.EGRESS, SEARCH).allowed
+    assert store.rule(pending.rule_id).lifted_at is None

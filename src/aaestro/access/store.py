@@ -32,7 +32,7 @@ from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.sqlite import sqlite_transient
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Sequence
+    from collections.abc import Callable, Iterator, Sequence
 
 log = structlog.get_logger(__name__)
 
@@ -103,11 +103,21 @@ class AccessStore(Protocol):
         """
         ...
 
-    def lift_rule(self, rule_id: str, at: float, then: Rule | None = None) -> Rule | None:
+    def lift_rule(
+        self,
+        rule_id: str,
+        at: float,
+        then: Rule | None = None,
+        *,
+        open_until: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> Rule | None:
         """End a rule only if it is still open, and store ``then`` in the same write (#1183).
 
         닫힌 기록이 없으면 (모르는 id · 이미 닫힘) 아무것도 쓰지 않고 ``None`` — 승인과 거절이
-        겹쳐도 하나만 이긴다. 이긴 쪽은 버전을 한 번 올린다.
+        겹쳐도 하나만 이긴다. 이긴 쪽은 버전을 한 번 올린다. ``open_until`` 이 있으면 쓰기를 쥔 뒤
+        ``clock()`` 으로 읽은 시각이 그보다 앞설 때만 닫는다 — 판정 뒤 잠금 대기로 마감을 넘긴
+        승인이 커밋되지 않게. 시각의 출처는 호출자의 시계다.
         """
         ...
 
@@ -227,9 +237,19 @@ class InMemoryAccessStore:
         self._version += 1
         return self._version
 
-    def lift_rule(self, rule_id: str, at: float, then: Rule | None = None) -> Rule | None:
+    def lift_rule(
+        self,
+        rule_id: str,
+        at: float,
+        then: Rule | None = None,
+        *,
+        open_until: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> Rule | None:
         found = self._rules.get(rule_id)
         if found is None or found.lifted_at is not None:
+            return None
+        if open_until is not None and _read(clock) >= open_until:
             return None
         lifted = self._rules[rule_id] = replace(found, lifted_at=at)
         if then is not None:
@@ -593,13 +613,23 @@ class SqliteAccessStore:
             _insert_rule(conn, rule)
             return _bump(conn)
 
-    def lift_rule(self, rule_id: str, at: float, then: Rule | None = None) -> Rule | None:
+    def lift_rule(
+        self,
+        rule_id: str,
+        at: float,
+        then: Rule | None = None,
+        *,
+        open_until: float | None = None,
+        clock: Callable[[], float] | None = None,
+    ) -> Rule | None:
         with self._transaction() as conn:
+            # 시각은 쓰기 잠금을 쥔 뒤에 읽는다 — 잠금 대기로 마감을 넘기면 닫지 않는다
+            read_at = None if open_until is None else _read(clock)
             # 행은 커밋 전에 다 읽는다 — 진행 중인 RETURNING 문이 남으면 COMMIT 이 거절된다
             rows = conn.execute(
                 "UPDATE rules SET lifted_at = ? WHERE rule_id = ? AND lifted_at IS NULL"
-                " RETURNING *",
-                (at, rule_id),
+                " AND (? IS NULL OR ? < ?) RETURNING *",
+                (at, rule_id, open_until, read_at, open_until),
             ).fetchall()
             if not rows:
                 return None
@@ -815,6 +845,12 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if pending and "claimed_caller" not in pending:
         # 호출자 열이 없던 인덱스 — 지우면 스키마 스크립트가 새 정의로 다시 만든다
         conn.execute("DROP INDEX IF EXISTS pending_asks_remembered")
+
+
+def _read(clock: Callable[[], float] | None) -> float:
+    if clock is None:
+        raise ValueError("open_until needs a clock")
+    return clock()
 
 
 def _insert_rule(conn: sqlite3.Connection, rule: Rule) -> None:

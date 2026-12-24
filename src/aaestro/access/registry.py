@@ -737,7 +737,12 @@ class AccessRegistry:
             created_at=now,
             expires_at=now + ttl_s,
         )
-        if self.store.lift_rule(rule_id, now, then=allowed) is None:
+        # 마감은 쓰기 잠금을 쥔 뒤 다시 본다 — 판정 뒤 잠금 대기로 넘긴 승인은 커밋하지 않는다
+        open_until = min(found.expires_at, found.created_at + self.ask_timeout_s)
+        lifted = self.store.lift_rule(
+            rule_id, now, then=allowed, open_until=open_until, clock=self.clock
+        )
+        if lifted is None:
             raise _grant_not_decidable()
         return self._announce(allowed, op="grant")
 
