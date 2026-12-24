@@ -109,13 +109,78 @@ def test_memory_reindex_reports_the_service_error(
     assert token not in json.dumps(body)
 
 
-def test_memory_reindex_refuses_a_space_that_is_not_one_path_segment(capsys, monkeypatch):
+def test_memory_reindex_reaches_a_space_whose_alias_has_a_slash(memory, capsys, monkeypatch):
+    url, indexer = memory
+    space = "local:researcher:notes/archive"
     monkeypatch.setenv("AAESTRO_MEMORY_ADMIN_TOKEN", ADMIN)
 
-    code = main(["--json", "memory-reindex", "a/b", "--memory-url", "http://127.0.0.1:1"])
+    code = main(["--json", "memory-reindex", space, "--memory-url", url])
+
+    assert code == 1  # 시드 없는 space — 닿았다는 증거는 경로 404 가 아니라 서비스의 NF_001 이다
+    body = output(capsys)
+    assert body["error_code"] == "NF_001"
+    assert body.get("kind") != "no_route"
+
+
+@pytest.mark.parametrize("space", ["", "   ", "x" * 513, "a\x07b", "a b"])
+def test_memory_reindex_refuses_a_space_id_outside_the_rule_before_sending(
+    capsys, monkeypatch, space
+):
+    monkeypatch.setenv("AAESTRO_MEMORY_ADMIN_TOKEN", ADMIN)
+
+    # 닿지 않는 주소 — 보냈다면 NET_001 이다
+    code = main(["--json", "memory-reindex", space, "--memory-url", "http://127.0.0.1:1"])
 
     assert code == 1
-    assert output(capsys)["error_code"] == "VAL_002"
+    printed = capsys.readouterr().out
+    body = json.loads(printed)
+    assert (body["error_code"], body["field"]) == ("VAL_002", "space")
+    assert "xxxxxxxx" not in printed
+
+
+def test_memory_reindex_against_a_service_without_the_route_says_so(capsys, monkeypatch):
+    from fastapi import FastAPI
+
+    monkeypatch.setenv("AAESTRO_MEMORY_ADMIN_TOKEN", ADMIN)
+
+    with serving(FastAPI()) as url:
+        code = main(["--json", "memory-reindex", SPACE, "--memory-url", url])
+
+    assert code == 1
+    body = output(capsys)
+    assert (body["error_code"], body["kind"]) == ("NF_001", "no_route")
+
+
+@pytest.mark.parametrize(
+    ("flag", "env"),
+    [
+        ("http://localhost:bad", None),
+        (None, "http://localhost:bad"),
+        ("localhost:8090", None),
+        ("ftp://x", None),
+        ("", None),
+        ("http://", None),
+    ],
+)
+def test_memory_reindex_with_a_bad_memory_url_is_cfg_001_without_the_value(
+    capsys, monkeypatch, flag, env
+):
+    monkeypatch.setenv("AAESTRO_MEMORY_ADMIN_TOKEN", ADMIN)
+    if env is None:
+        monkeypatch.delenv("AAESTRO_MEMORY_URL", raising=False)
+    else:
+        monkeypatch.setenv("AAESTRO_MEMORY_URL", env)
+    argv = ["--json", "memory-reindex", SPACE]
+    if flag is not None:
+        argv += ["--memory-url", flag]
+
+    code = main(argv)
+
+    assert code == 1
+    printed = capsys.readouterr().out
+    body = json.loads(printed)
+    assert (body["error_code"], body["field"]) == ("CFG_001", "memory_url")
+    assert "localhost" not in printed and "ftp" not in printed
 
 
 def _replying(body: bytes, media_type: str = "application/json"):
@@ -124,8 +189,8 @@ def _replying(body: bytes, media_type: str = "application/json"):
 
     app = FastAPI()
 
-    @app.post("/v1/admin/spaces/{space}/reindex")
-    async def reindex(space: str) -> Response:
+    @app.post("/v1/admin/reindex")
+    async def reindex() -> Response:
         return Response(content=body, media_type=media_type)
 
     return app

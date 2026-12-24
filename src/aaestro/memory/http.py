@@ -201,6 +201,18 @@ class TombstoneRequest(BaseModel):
     ]
 
 
+class ReindexRequest(BaseModel):
+    """운영자의 재인덱싱 요청 — space id 는 본문에 싣는다.
+
+    별칭이 `/` · `..` 를 받으므로 경로 조각으로는 모든 space id 에 닿지 못한다 (#1191). 규칙 검사는
+    핸들러가 한다 — 거절도 운영자 감사 줄로 남게.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    space: str
+
+
 RECORDED_OPS = frozenset({"append", "read", "latest", "search"})
 """감사 · 메트릭을 남기는 경로의 끝 조각 — 09 의 ``op`` 어휘 (``recall`` 은 경로가 아니다)."""
 
@@ -409,11 +421,11 @@ def create_app(
         indexed = space in recall.indexes or space in registry.indexes
         return service.reindex(space, rebuild=rebuild, indexed=indexed)
 
-    @app.post("/v1/admin/spaces/{space}/reindex")
-    async def reindex_space(space: str) -> dict[str, str | int]:
+    @app.post("/v1/admin/reindex")
+    async def reindex_space(request: ReindexRequest) -> dict[str, str | int]:
         """Rebuild one space's index from every stored entry with the current embedder."""
-        entries = await on_worker(pool, reindex, space)
-        return {"space": space, "entries": entries}
+        entries = await on_worker(pool, reindex, request.space)
+        return {"space": request.space, "entries": entries}
 
     class AdmitFirstRoute(APIRoute):
         """본문을 읽기 전에 신원부터 확인하는 라우트 (#450).
@@ -627,6 +639,7 @@ __all__ = [
     "ReadRequest",
     "SearchRequest",
     "TokenRegistry",
+    "ReindexRequest",
     "TombstoneRequest",
     "create_app",
     "on_worker",

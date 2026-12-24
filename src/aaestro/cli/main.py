@@ -1113,7 +1113,10 @@ def cmd_memory_reindex(args: argparse.Namespace) -> int:
     """
     from aaestro.memory.client import MEMORY_ADMIN_TOKEN_ENV, MEMORY_URL_ENV, reindex_space
 
-    url = args.memory_url or os.environ.get(MEMORY_URL_ENV) or DEFAULT_MEMORY_URL
+    # 명시한 빈 플래그는 잘못된 주소다 — 기본 주소의 다른 서비스로 조용히 가지 않게
+    url = args.memory_url
+    if url is None:
+        url = os.environ.get(MEMORY_URL_ENV) or DEFAULT_MEMORY_URL
     try:
         token = os.environ.get(MEMORY_ADMIN_TOKEN_ENV)
         if not token:

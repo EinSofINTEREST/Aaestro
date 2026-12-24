@@ -11,7 +11,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote
 
 import httpx
 from pydantic import ValidationError
@@ -24,6 +23,7 @@ from aaestro.core.errors import (
     ErrorCode,
     raise_detached,
 )
+from aaestro.core.identifiers import target_is_valid
 from aaestro.core.tools import encode_run_header
 from aaestro.memory.entry import MemoryEntry, draft_from, search_filter_from
 from aaestro.memory.recall import (
@@ -432,27 +432,32 @@ class HttpMemoryAccess:
 def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
     """Ask the Memory Service to rebuild one space's index (operator route, #1191).
 
-    운영자 관리 라우트로 space 하나를 다시 색인한다 — 운영자 CLI 가 부른다. 색인은 서비스의 저장소
-    worker 위에서 끝까지 돌므로 응답 대기 상한을 두지 않는다 (끊어도 서비스 쪽 작업은 멈추지 않는다)
-    — 연결에만 상한이 있다.
+    운영자 관리 라우트로 space 하나를 다시 색인한다 — 운영자 CLI 가 부른다. space id 는 본문에
+    싣는다 (별칭이 `/` · `..` 를 받아 경로 조각으로는 닿지 않는다). 색인은 서비스의 저장소
+    worker 위에서 끝까지 돌므로 응답 대기 상한을 두지 않는다 (끊어도 서비스 쪽 작업은 멈추지
+    않는다) — 연결에만 상한이 있다.
 
     Raises:
-        AaestroError: VALIDATION/``VAL_002`` for a space id that is not one path segment,
-            NETWORK/``NET_001`` if the service is unreachable, or the service's own error.
+        AaestroError: VALIDATION/``VAL_002`` for a space id outside the target rule,
+            CONFIG/``CFG_001`` for a base URL that is not a plain http(s) URL,
+            NETWORK/``NET_001`` if the service is unreachable, NOT_FOUND/``NF_001`` with
+            ``details.kind == "no_route"`` if the service predates the route, or the service's
+            own error.
     """
-    # `/` 는 인코딩해도 서버가 디코드해 다른 경로가 되고, `.` · `..` 는 httpx 가 접는다
-    if space in (".", "..") or "/" in space:
+    # 서버와 같은 규칙 — 어긋난 id 를 보내 서버의 거절을 기다리지 않는다
+    if not target_is_valid(space):
         raise AaestroError(
             category=ErrorCategory.VALIDATION,
             code=ErrorCode.VAL_002,
-            message="space id is not a single path segment",
+            message="space id is not a valid identifier",
             details={"field": "space"},
         )
     base = base_url.rstrip("/")
-    url = f"{base}/v1/admin/spaces/{quote(space, safe='')}/reindex"
+    url = _reindex_url(base)
     try:
         response = httpx.post(
             url,
+            json={"space": space},
             timeout=httpx.Timeout(None, connect=DEFAULT_TIMEOUT_S),
             headers={"authorization": f"Bearer {token}"},
         )
@@ -464,6 +469,15 @@ def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
             retryable=True,
             details={"url": base, "cause": type(err).__name__},
         ) from err
+    if response.status_code == httpx.codes.NOT_FOUND and _error_payload(_json(response)) is None:
+        # 코드 없는 404 는 "그 space 가 없다" (서비스의 NF_001 payload) 가 아니라 라우트가 없는 옛
+        # 서비스다 — runtime 의 ``NO_ROUTE`` 와 같은 표시
+        raise AaestroError(
+            category=ErrorCategory.NOT_FOUND,
+            code=ErrorCode.NF_001,
+            message="memory service does not offer the reindex route (upgrade the service)",
+            details={"kind": NO_ROUTE},
+        )
     if response.status_code >= 400:
         raise _service_error(response, agent=None)
     result = _json(response)
@@ -484,6 +498,34 @@ def reindex_space(base_url: str, space: str, *, token: str) -> dict[str, Any]:
             details={"status": response.status_code},
         )
     return result
+
+
+NO_ROUTE = "no_route"
+"""라우트가 없는 옛 서비스의 표시 — ``runtime.control.NO_ROUTE`` 와 같은 값.
+
+에이전트 이미지는 runtime 을 싣지 않아 import 하지 않는다.
+"""
+
+
+def _reindex_url(base: str) -> str:
+    """재인덱싱 라우트 URL — 평범한 http(s) URL 이 아니면 ``CFG_001`` (받은 값은 싣지 않는다)."""
+    try:
+        url = httpx.URL(f"{base}/v1/admin/reindex")
+    # 메시지가 입력 URL 을 되비추므로 체인을 끊는다 (decision provider 의 base_url 과 같은 결)
+    except httpx.InvalidURL:
+        raise_detached(_bad_memory_url())
+    if url.scheme not in ("http", "https") or not url.host:
+        raise _bad_memory_url()
+    return str(url)
+
+
+def _bad_memory_url() -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.CONFIG,
+        code=ErrorCode.CFG_001,
+        message="memory service url is not a plain http(s) url",
+        details={"field": "memory_url"},
+    )
 
 
 __all__ = [

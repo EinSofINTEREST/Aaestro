@@ -530,7 +530,8 @@ SPACE = f"local:{RESEARCHER_KEY}:longterm"
 
 async def _reindex(access, space: str = SPACE, **kwargs):
     kwargs.setdefault("headers", OPERATOR)
-    return await access.client.post(f"/v1/admin/spaces/{space}/reindex", **kwargs)
+    kwargs.setdefault("json", {"space": space})
+    return await access.client.post("/v1/admin/reindex", **kwargs)
 
 
 def _search_ids(found) -> list[str]:
@@ -647,6 +648,72 @@ async def test_reindex_of_a_malformed_space_is_val_002_without_the_value(stack):
     assert "marker" not in response.text
     failed = [line for line in logs if line["event"] == "memory operator action failed"]
     assert [(line["op"], line["memory_space"]) for line in failed] == [("reindex", "")]
+
+
+@pytest.mark.parametrize(
+    "space",
+    [
+        # 별칭 규칙 (``MEMORY_ALIAS_CHARS``) 은 `/` 와 `..` 을 받는다 — 경로로는 닿지 않던 id
+        f"local:{RESEARCHER_KEY}:notes/archive",
+        f"local:{RESEARCHER_KEY}:..",
+        f"local:{RESEARCHER_KEY}:x/reindex",
+        "run:01mahhb0eqs7775ke3eyh7cr37:scratch",
+        "group:research:knowledge",
+        "global:org",
+    ],
+)
+async def test_reindex_reaches_any_space_id_through_the_body(stack, space):
+    access, store, indexer = stack
+    entry = store.append(
+        MemoryEntry(
+            space=space,
+            kind=MemoryKind.FACT,
+            content="seeded",
+            source=MemorySource(agent=RESEARCHER_KEY),
+        )
+    )
+
+    response = await _reindex(access, space)
+
+    assert response.status_code == 200, response.text
+    assert response.json() == {"space": space, "entries": 1}
+    assert indexer.indexes[space].entry_ids == {entry.entry_id}
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ({}, "VAL_001"),  # 빠진 필드는 본문 검증 경로의 VAL_001 이다 (05)
+        ({"space": 1}, "VAL_002"),
+        ({"space": SPACE, "extra": 1}, "VAL_002"),
+        ({"space": None}, "VAL_002"),
+    ],
+)
+async def test_reindex_refuses_a_malformed_body_without_the_value(stack, body, code):
+    access, *_ = stack
+
+    response = await _reindex(access, json=body)
+
+    assert (response.status_code, response.json()["code"]) == (400, code)
+    assert SPACE not in response.text
+
+
+async def test_reindex_checks_the_credential_before_reading_the_body(stack):
+    access, *_ = stack
+
+    response = await access.client.post(
+        "/v1/admin/reindex", content=b"{not json", headers={"content-type": "application/json"}
+    )
+
+    assert (response.status_code, response.json()["code"]) == (401, "MEM_001")
+
+
+async def test_the_old_reindex_path_is_gone(stack):
+    access, *_ = stack
+
+    response = await access.client.post(f"/v1/admin/spaces/{SPACE}/reindex", headers=OPERATOR)
+
+    assert response.status_code == 404
 
 
 async def test_reindex_of_an_unknown_space_is_nf_001(stack):
