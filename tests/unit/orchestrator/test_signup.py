@@ -330,6 +330,7 @@ USER_ROUTES = frozenset(
     {
         ("GET", "/v1/agents"),
         ("GET", "/v1/agents/{name}"),
+        ("GET", "/v1/agents/{name}/external-access"),
         ("GET", "/v1/graphs"),
         ("GET", "/v1/graphs/{name}"),
         ("GET", "/v1/groups"),
