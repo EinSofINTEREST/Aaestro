@@ -70,6 +70,8 @@ declaration; selecting a group or module shows its catalog entry.
 
 The module list includes skillsets, promptsets, memorysets, skillpacks, and decisionsets.
 Catalog warnings, including skillpack warnings, appear below the lists with a warning label.
+If one module type cannot load, the other catalog lists still refresh. The failed type has no
+entries in the list, and its type, error code, and message appear below as a catalog problem.
 
 Declarations that failed to parse appear in a separate list at the bottom with their file
 path, error code, and message — a schema violation also lists each offending `field: problem`

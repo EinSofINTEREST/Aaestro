@@ -19,10 +19,21 @@ XSS = "<img src=x onerror=window.__xss=1>"
 
 
 class Fake:
-    def __init__(self, role: str, empty: bool = False, failing: bool = False):
+    def __init__(
+        self,
+        role: str,
+        empty: bool = False,
+        failing: bool = False,
+        failing_agents: bool = False,
+        network_failing: bool = False,
+        bad_response: str | None = None,
+    ):
         self.role = role
         self.empty = empty
         self.failing = failing
+        self.failing_agents = failing_agents
+        self.network_failing = network_failing
+        self.bad_response = bad_response
         self.modules_seen: list[str] = []
 
     def handle(self, route):
@@ -38,6 +49,14 @@ class Fake:
         if path.startswith("/v1/modules/"):
             module_type = path.removeprefix("/v1/modules/")
             self.modules_seen.append(module_type)
+            if module_type == "decisionsets" and self.network_failing:
+                return route.abort("failed")
+            if module_type == "decisionsets" and self.bad_response == "html":
+                return route.fulfill(
+                    status=502, body="<html>bad gateway</html>", content_type="text/html"
+                )
+            if module_type == "decisionsets" and self.bad_response == "empty":
+                return route.fulfill(status=500, body="")
             if module_type == "decisionsets" and self.failing:
                 return answer({"error": {"code": "INTERNAL_001", "message": "catalog failed"}}, 500)
             if module_type not in MODULE_TYPES:
@@ -53,7 +72,22 @@ class Fake:
                 else []
             )
             return answer({"items": items, "problems": [], "warnings": warnings})
-        if path in ("/v1/agents", "/v1/graphs", "/v1/groups", "/v1/deployments"):
+        if path == "/v1/agents":
+            if self.failing_agents:
+                return answer({"error": {"code": "INTERNAL_001", "message": "agents failed"}}, 500)
+            return answer(
+                {
+                    "items": [
+                        {
+                            "name": "agent-one",
+                            "version": "0.1.0",
+                            "model": {"provider": "test", "name": "fake"},
+                        }
+                    ],
+                    "problems": [],
+                }
+            )
+        if path in ("/v1/graphs", "/v1/groups", "/v1/deployments"):
             return answer({"items": [], "problems": []})
         if path == "/v1/runs":
             return answer([])
@@ -139,14 +173,67 @@ def test_catalog_keeps_other_modules_when_two_types_are_empty(ui, role):
     shot(page, width, role, "empty")
 
 
-def test_catalog_uses_existing_failure_path_when_one_module_fails(ui):
-    page, _, errors = ui
+def test_catalog_keeps_other_lists_and_shows_problem_when_one_module_fails(ui):
+    page, width, errors = ui
     fake = Fake("operator", failing=True)
+    open_catalog(page, fake)
+
+    assert set(fake.modules_seen) == set(MODULE_TYPES)
+    assert page.locator("#health").inner_text() == "연결됨"
+    assert "agent-one@0.1.0" in page.locator("#catalog-agents").inner_text()
+    labels = page.locator("#catalog-modules li").all_inner_texts()
+    assert "skillsets/skillsets-one @ 0.1.0" in labels
+    assert all("decisionsets/" not in label for label in labels)
+    problem = page.locator("#catalog-problems li:not(.warning)")
+    assert problem.all_inner_texts() == ["modules/decisionsets: INTERNAL_001 catalog failed"]
+    assert not errors
+    if folder := os.environ.get("AAESTRO_E2E_SCREENSHOTS"):
+        page.screenshot(
+            path=str(Path(folder) / f"catalog-{width}-partial-failure.png"), full_page=True
+        )
+
+
+def test_catalog_uses_existing_failure_path_when_agents_fail(ui):
+    page, _, errors = ui
+    fake = Fake("operator", failing_agents=True)
     page.route(f"{ORIGIN}/v1/**", fake.handle)
     page.goto(f"{ORIGIN}/ui/")
     page.wait_for_function("() => document.querySelector('#health').textContent === '연결 실패'")
 
-    assert set(fake.modules_seen) == set(MODULE_TYPES)
-    assert "INTERNAL_001: catalog failed" in page.locator("#status").inner_text()
+    assert "INTERNAL_001: agents failed" in page.locator("#status").inner_text()
     assert page.locator("#catalog-modules li").count() == 0
+    assert not errors
+
+
+def test_catalog_shows_network_error_for_one_module_without_losing_other_lists(ui):
+    page, _, errors = ui
+    fake = Fake("operator", network_failing=True)
+    open_catalog(page, fake)
+
+    assert page.locator("#health").inner_text() == "연결됨"
+    assert "agent-one@0.1.0" in page.locator("#catalog-agents").inner_text()
+    assert "skillsets/skillsets-one @ 0.1.0" in page.locator("#catalog-modules").inner_text()
+    assert "modules/decisionsets: NETWORK_ERROR" in page.locator("#catalog-problems").inner_text()
+    assert not errors
+
+
+def test_catalog_shows_syntax_error_for_non_json_module_response(ui):
+    page, _, errors = ui
+    open_catalog(page, Fake("operator", bad_response="html"))
+
+    problem = page.locator("#catalog-problems li:not(.warning)").inner_text()
+    assert problem.startswith("modules/decisionsets: SyntaxError ")
+    assert "NETWORK_ERROR" not in problem
+    assert "skillsets/skillsets-one @ 0.1.0" in page.locator("#catalog-modules").inner_text()
+    assert not errors
+
+
+def test_catalog_shows_http_code_once_for_empty_module_response(ui):
+    page, _, errors = ui
+    open_catalog(page, Fake("operator", bad_response="empty"))
+
+    problem = page.locator("#catalog-problems li:not(.warning)").inner_text()
+    assert problem.strip() == "modules/decisionsets: HTTP 500"
+    assert problem.count("HTTP 500") == 1
+    assert "skillsets/skillsets-one @ 0.1.0" in page.locator("#catalog-modules").inner_text()
     assert not errors
