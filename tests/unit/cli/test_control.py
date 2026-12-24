@@ -602,3 +602,29 @@ def test_a_server_failure_keeps_its_boolean_retryable(monkeypatch, sent, kept):
 
     assert exc_info.value.code == "STOR_003"
     assert exc_info.value.retryable is kept
+
+
+def test_resume_without_a_driver_restores_graph_001_from_the_typed_501(served):
+    """501 본문이 봉투라 CLI 가 category · code · message 를 그대로 복원한다 (#1178)."""
+    store, url = served
+    store.upsert(record(status="halted"))
+
+    with pytest.raises(AaestroError) as caught:
+        ControlClient(url).resume("run-1")
+
+    assert (caught.value.category, caught.value.code) == (ErrorCategory.GRAPH, ErrorCode.GRAPH_001)
+    assert "does not drive the run" in caught.value.message
+
+
+def test_failed_with_server_details_carries_the_501_run_id(served):
+    from aaestro.cli.control import _failed
+
+    store, url = served
+    store.upsert(record(status="halted"))
+    response = httpx.post(f"{url}/v1/runs/run-1/resume")
+
+    err = _failed(url, response, run_scoped=True, server_details=True)
+
+    assert response.status_code == 501
+    assert (err.category, err.code) == (ErrorCategory.GRAPH, ErrorCode.GRAPH_001)
+    assert err.details["run_id"] == "run-1"

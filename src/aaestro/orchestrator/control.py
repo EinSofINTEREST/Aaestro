@@ -237,9 +237,15 @@ def not_driven_here(run_id: str, message: str) -> JSONResponse:
 
     조용히 성공하면 운영자가 조작이 먹혔다고 믿고 손을 뗀다.
     """
+    err = AaestroError(
+        category=ErrorCategory.GRAPH,
+        code=ErrorCode.GRAPH_001,
+        message=message,
+        details={"run_id": run_id},
+    )
     return JSONResponse(
         status_code=status.HTTP_501_NOT_IMPLEMENTED,
-        content={"error": {"code": str(ErrorCode.GRAPH_001), "message": message, "run_id": run_id}},
+        content={"error": err.payload().model_dump()},
     )
 
 
