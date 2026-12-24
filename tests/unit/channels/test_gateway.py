@@ -315,8 +315,9 @@ async def test_run_direct_message_gets_the_agent_answer_from_the_session_turn(
 
     async with running(gateway_for(adapter, store, control, metrics)):
         await until(lambda: len(adapter.sent) == 1)
+        # 답은 턴 감시가, 계수는 handle 이 닫기 (mark_done) 뒤에 올린다 — 순서가 없다
+        await until(lambda: count(metrics, "inbound", "completed") == 1)
 
-    assert count(metrics, "inbound", "completed") == 1
     (create,) = plane.created()
     assert json.loads(create.content)["target"] == {
         "agent": "helper", "input_key": "question", "reply_key": "answer"
@@ -388,9 +389,9 @@ async def test_run_agent_turn_without_an_answer_sends_the_failure_notice(
 
     async with running(gateway_for(adapter, store, control, metrics)):
         await until(lambda: len(adapter.sent) == 1)
+        await until(lambda: count(metrics, "inbound", "completed") == 1)
 
     assert adapter.sent == [OutboundMessage(chat="dm", reply_to="7", text=FAILURE_TEXT)]
-    assert count(metrics, "inbound", "completed") == 1
 
 
 async def test_run_agent_binding_without_reply_key_watches_nothing(store, plane, control, metrics):
@@ -898,7 +899,7 @@ async def test_run_failed_reply_counts_outbound_failed_and_keeps_running(
 
     async with running(gateway_for(adapter, store, control, metrics)) as task:
         await until(lambda: count(metrics, "outbound", "failed") == 1)
-        assert count(metrics, "inbound", "completed") == 1
+        await until(lambda: count(metrics, "inbound", "completed") == 1)
         adapter.fail_send = None
         adapter.push(dm("dm:8"))
         await until(lambda: count(metrics, "outbound", "completed") == 1)

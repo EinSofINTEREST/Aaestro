@@ -487,7 +487,8 @@ async def test_message_left_pending_by_an_outage_is_retried_without_a_restart(st
     task = asyncio.create_task(s.gateway(ticks=ticks).run())
     try:
         for _ in range(5000):
-            if sent(s):
+            # 답 전달과 닫기 (mark_done) 는 순서가 정해져 있지 않다 — 둘 다 기다린다
+            if sent(s) and not await s.store.pending("ops"):
                 break
             await asyncio.sleep(0.001)
     finally:
@@ -560,7 +561,8 @@ async def test_startup_watches_a_long_pending_message_whose_turn_exists(stack, m
     assert not inbound_count(s, "completed")
 
     with capture_logs() as logs:
-        await run_until(s, lambda: bool(sent(s)))
+        # 답은 감시가 보내고 계수는 닫기 (mark_done) 뒤에 오른다 — 둘 다 기다린다
+        await run_until(s, lambda: bool(sent(s)) and inbound_count(s, "completed") == 1)
 
     assert sent(s) == ["echo:m1"]
     assert s.transport.posts == posts  # 다시 보내지 않았다
