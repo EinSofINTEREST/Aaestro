@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import re
 from pathlib import Path
@@ -300,34 +301,61 @@ def test_runbooks_reference_real_error_codes():
     assert referenced <= known, f"unknown codes: {sorted(referenced - known)}"
 
 
-def test_runbooks_reference_real_cli_commands():
-    """runbook 이 안내하는 명령은 CLI 계약(#15)에 존재해야 한다."""
-    documented = {
-        "aaestro status",
-        "aaestro validate",
-        "aaestro agent logs",
-        "aaestro agent inspect",
-        "aaestro run trace",
-        "aaestro run resume",
-        "aaestro replay",
-        "aaestro memory reindex",
-        "aaestro decision calibrate",
-        "aaestro agent-push",
-        "aaestro agent-build",
-        "aaestro login-hash",
-    }
-    text = "\n".join(
-        p.read_text(encoding="utf-8")
-        for p in [*RUNBOOKS_EN.glob("*.md"), *RUNBOOKS_KO.glob("*.md")]
-    )
-    referenced = {
-        " ".join(m.split()[:3])
-        if m.split()[1] in {"agent", "run", "memory", "decision"}
-        else " ".join(m.split()[:2])
-        for m in re.findall(r"aaestro [a-z][a-z-]*(?: [a-z]+)?", text)
+def cli_commands() -> dict[str, set[str]]:
+    """실제 CLI 의 최상위 명령과, 하위 subparser 가 있는 명령의 하위 명령 — 문서 대조의 기준."""
+    from aaestro.cli.main import build_parser
+
+    def choices(parser: argparse.ArgumentParser) -> dict[str, argparse.ArgumentParser]:
+        for action in parser._actions:
+            if isinstance(action, argparse._SubParsersAction):
+                return dict(action.choices)
+        return {}
+
+    return {name: set(choices(sub)) for name, sub in choices(build_parser()).items()}
+
+
+_FENCE = re.compile(r"```.*?```", re.DOTALL)
+_INLINE = re.compile(r"`([^`\n]+)`")
+# 앞 글자가 줄 시작 · 공백 · 백틱 · $ · ( 일 때만 명령으로 센다
+# (src/aaestro, JSON 문자열 "aaestro x", aaestro.channels 는 제외)
+_COMMAND = re.compile(r"(?<![^\s`$(])aaestro ([a-z][a-z0-9-]*)(?: ([a-z][a-z0-9-]*))?")
+
+
+def doc_cli_problems(text: str, commands: dict[str, set[str]]) -> list[str]:
+    """코드 스팬 · 코드 블록 안의 ``aaestro <명령>`` 중 CLI 에 없는 표기."""
+    spans = [m[3:-3] for m in _FENCE.findall(text)]
+    spans += _INLINE.findall(_FENCE.sub("", text))
+    problems = []
+    for span in spans:
+        for first, second in _COMMAND.findall(span):
+            if first not in commands:
+                problems.append(f"aaestro {first}")
+            elif commands[first] and second and second not in commands[first]:
+                problems.append(f"aaestro {first} {second}")
+            elif not commands[first] and second and f"{first}-{second}" in commands:
+                problems.append(f"aaestro {first} {second} (use {first}-{second})")
+    return problems
+
+
+def test_docs_cli_commands_exist_in_real_cli():
+    """문서가 안내하는 ``aaestro`` 명령은 실제 CLI 에 있어야 한다.
+
+    한계: ``aaestro run trace`` 처럼 첫 단어가 실제 명령이고 하이픈 합성도 없는 표기는
+    ``run`` 이 위치 인자를 받으므로 구분하지 못한다.
+    """
+    commands = cli_commands()
+    files = [
+        *(REPO_ROOT / "docs").rglob("*.md"),
+        REPO_ROOT / "README.md",
+        *RULES.glob("*.md"),
+    ]
+    found = {
+        str(path.relative_to(REPO_ROOT)): problems
+        for path in sorted(files)
+        if (problems := doc_cli_problems(path.read_text(encoding="utf-8"), commands))
     }
 
-    assert referenced <= documented, f"undocumented commands: {sorted(referenced - documented)}"
+    assert not found, f"commands not in the CLI: {found}"
 
 
 # --- 알림이 기대하는 status 값 --------------------------------------------------
