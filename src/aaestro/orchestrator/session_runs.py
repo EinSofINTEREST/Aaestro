@@ -13,6 +13,7 @@ run 종료 (같은 프로세스는 `RunService.on_run_ended`, direct 는 소유 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -390,7 +391,7 @@ class SessionService:
         self, turn: SessionTurn, message: SessionMessage, *, replayed: bool = False
     ) -> MessageOutcome:
         result = _RESULT_OF_STATE[turn.state]
-        if turn.state == TurnState.IGNORED and turn.run_id and message.followup == "steer":
+        if turn.state == TurnState.IGNORED and turn.role == TurnRole.STEER:
             # steer 를 보낼 수 없어 남긴 user 턴 — 다시 물으면 ignored 로 답한다 (멱등)
             result = "ignored" if replayed else "steer_unavailable"
         outcome = MessageOutcome(
@@ -412,41 +413,70 @@ class SessionService:
         return outcome
 
     async def _steer(self, session: SessionRecord, message: SessionMessage) -> SessionTurn:
-        run_id = session.active_run
+        """지시를 진행 중 run 에 전달한다 — 턴을 **먼저** 저장소에 남기고 전달 결과로 확정한다.
+
+        먼저 남기는 이유 둘: 같은 ``message_id`` 의 두 번째 요청 (동시 · 취소 뒤 재시도) 은 저장소의
+        멱등 추가에서 기존 턴을 받아 전달하지 않는다 — 여러 control plane 이 저장소를 함께 쓰므로
+        프로세스 잠금으로는 막지 못한다. 그리고 전달하는 사이 run 이 끝나 다음 run 이 조립돼도
+        접수된 지시가 이력에 있다. 전달하지 못하면 이력에 실리지 않는 ignored 로 확정한다.
+        """
+        sid, run_id = session.session_id, session.active_run
+        appended = await asyncio.to_thread(
+            self.store.append_turn,
+            sid,
+            TurnRole.STEER,
+            message.text,
+            message_id=message.message_id,
+            run_id=run_id,
+            state=TurnState.STEERED,
+            require_open=True,
+        )
+        if appended is None:  # pragma: no cover - 세션은 지우지 않는다
+            raise _unknown_session()
+        if appended is False:
+            raise _not_open(await self.get(sid))
+        turn, created = appended
+        if not created:
+            return turn
+        steer_id = (
+            None if message.message_id is None else self.steer_id_for(sid, message.message_id)
+        )
         accepted = False
         try:
             if "graph" in session.target:
                 assert self.runs is not None  # noqa: S101 — graph 세션은 runs 가 있을 때만 열린다
-                receipt = await self.runs.steer(run_id, message.text, by=message.by)
+                receipt = await self.runs.steer(
+                    run_id, message.text, by=message.by, steer_id=steer_id
+                )
                 accepted = receipt is not None and receipt.supported
             elif self.direct is not None:
-                accepted = (await self.direct.steer(run_id, message.text, by=message.by)).supported
+                accepted = (
+                    await self.direct.steer(run_id, message.text, by=message.by, steer_id=steer_id)
+                ).supported
         except AaestroError as err:
             # NF_001 (이미 끝남) · VAL_002 · 승인 대기 — 새 run 을 내지 않고 알린다
             log.info(
                 "session steer unavailable",
-                session_id=session.session_id,
+                session_id=sid,
                 run_id=run_id,
                 error_code=str(err.code),
             )
         if accepted:
-            return await self._append(
-                session.session_id,
-                TurnRole.STEER,
-                message,
-                TurnState.STEERED,
-                run_id=run_id,
-                require_open=True,
-            )
-        # run_id 를 남겨 둔다 — 그 run 에 보내려다 못 한 지시라는 표시 (이력에는 실리지 않는다)
-        return await self._append(
-            session.session_id,
-            TurnRole.USER,
-            message,
-            TurnState.IGNORED,
-            run_id=run_id,
-            require_open=True,
+            return turn
+        # run_id 는 남는다 — 그 run 에 보내려다 못 한 지시 (ignored 라 이력에 실리지 않는다)
+        await asyncio.to_thread(
+            self.store.set_turn_state, sid, turn.seq, TurnState.IGNORED, expect=TurnState.STEERED
         )
+        return await self._turn(sid, turn.seq)
+
+    @staticmethod
+    def steer_id_for(session_id: str, message_id: str) -> str:
+        """메시지에서 유도한 전달 id — 같은 메시지는 늘 같은 id 라 에이전트가 중복 접수를 거절한다.
+
+        hex 만이라 식별자 규칙과 경로 한 segment 규칙을 지킨다.
+        """
+        digest = hashlib.sha256(f"{session_id}\0{message_id}".encode()).hexdigest()
+        return f"session-{digest[:32]}"
 
     async def _append(
         self,

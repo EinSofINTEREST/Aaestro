@@ -92,6 +92,10 @@ class SteeringRuntime(ChatRuntime):
         self.supported = supported
         self.refuse = refuse
         self.steers: list[tuple[str, str, str]] = []
+        self.steer_ids: list[str | None] = []
+        self.steering = asyncio.Event()
+        self.steer_gate = asyncio.Event()
+        self.steer_gate.set()
 
     async def steer(self, run_id, text, *, by, node=None, steer_id=None) -> SteerReceipt:
         if self.refuse:
@@ -99,6 +103,9 @@ class SteeringRuntime(ChatRuntime):
                 category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="no task"
             )
         self.steers.append((run_id, text, by))
+        self.steer_ids.append(steer_id)
+        self.steering.set()
+        await self.steer_gate.wait()
         return SteerReceipt(node_id="chat", task_id="t", agent=ECHO, supported=self.supported)
 
 
@@ -249,7 +256,8 @@ async def test_a_steer_that_cannot_be_sent_is_reported_and_starts_no_run(run_sto
     assert [i["message"] for i in runtime.inputs] == ["hello", "next"]
     assert history_of(runtime.inputs[1]) == [("user", "hello"), ("assistant", "echo:hello")]
     turn = store.turns(session.session_id)[outcome.seq - 1]
-    assert (turn.role, turn.state) == (TurnRole.USER, TurnState.IGNORED)
+    # 턴은 전달 전에 steer 로 남고 전달하지 못해 ignored 로 확정된다 (이력에 실리지 않는다)
+    assert (turn.role, turn.state) == (TurnRole.STEER, TurnState.IGNORED)
 
 
 async def test_ignore_only_records_while_a_run_is_busy(run_store):
@@ -898,3 +906,105 @@ async def test_a_history_key_equal_to_the_input_key_is_refused(target):
     assert response.status_code == 400, response.text
     assert response.json()["error"]["code"] == "VAL_002"
     assert sessions.store.list() == []
+
+
+# --- PR #1194 리뷰 (A · F) ----------------------------------------------------------------
+
+
+async def test_concurrent_steers_with_one_message_id_are_delivered_once(run_store):
+    """A — 같은 message_id 의 동시 요청 둘이 둘 다 조회를 지나 지시를 두 번 보내지 않는다."""
+    runtime = SteeringRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("hello"))
+    await until(lambda: len(runtime.inputs) == 1)
+
+    outcomes = await asyncio.gather(
+        *(
+            sessions.post(session.session_id, message("brief", followup="steer", message_id="m-1"))
+            for _ in range(2)
+        )
+    )
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert len(runtime.steers) == 1
+    assert {o.seq for o in outcomes} == {outcomes[0].seq}
+    assert {o.result for o in outcomes} == {"steered"}
+
+
+async def test_a_retry_after_a_cancelled_steer_does_not_deliver_it_again(run_store):
+    """A — 전달 도중 끊긴 요청을 같은 message_id 로 다시 보내도 두 번 전달하지 않는다."""
+    runtime = SteeringRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("hello"))
+    await until(lambda: len(runtime.inputs) == 1)
+    runtime.steer_gate.clear()
+
+    first = asyncio.create_task(
+        sessions.post(session.session_id, message("brief", followup="steer", message_id="m-1"))
+    )
+    await runtime.steering.wait()
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    runtime.steer_gate.set()
+    retry = await sessions.post(
+        session.session_id, message("brief", followup="steer", message_id="m-1")
+    )
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert len(runtime.steers) == 1
+    assert retry.seq == 2
+
+
+async def test_a_steer_carries_a_stable_steer_id_derived_from_the_message(run_store):
+    """A — 전달에 메시지에서 유도한 같은 steer_id 를 싣는다 (에이전트가 중복을 거절한다)."""
+    from aaestro.core.identifiers import identifier_problem
+
+    runtime = SteeringRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("hello"))
+    await until(lambda: len(runtime.inputs) == 1)
+
+    await sessions.post(session.session_id, message("a", followup="steer", message_id="m-1"))
+    await sessions.post(session.session_id, message("b", followup="steer"))
+    runtime.gate.set()
+    await settle(sessions)
+
+    keyed, unkeyed = runtime.steer_ids
+    assert keyed is not None and identifier_problem(keyed) is None
+    assert "/" not in keyed and keyed not in (".", "..")
+    assert keyed == sessions.steer_id_for(session.session_id, "m-1")
+    assert unkeyed is None
+
+
+async def test_a_steer_accepted_while_the_run_ends_reaches_the_next_history(run_store):
+    """F — 전달하는 사이 run 이 끝나 다음 run 이 조립돼도 접수된 steer 가 이력에 있다."""
+    runtime = SteeringRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    await sessions.post(session.session_id, message("two"))
+    runtime.steer_gate.clear()
+
+    steering = asyncio.create_task(
+        sessions.post(session.session_id, message("brief", followup="steer"))
+    )
+    await runtime.steering.wait()
+    runtime.gate.set()  # 전달이 끝나기 전에 run 이 끝나고 큐의 다음 메시지가 조립된다
+    await until(lambda: len(runtime.inputs) == 2)
+    runtime.steer_gate.set()
+    outcome = await steering
+    await settle(sessions)
+
+    assert outcome.result == "steered"
+    assert ("steer", "brief") in history_of(runtime.inputs[1])
