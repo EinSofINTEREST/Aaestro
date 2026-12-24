@@ -173,6 +173,9 @@ SYSTEM_REMEMBERED = "system:remembered"
 REMEMBER_TASK = "task"
 """승인 기억의 범위 — 같은 (에이전트, 종류, 대상, 주장한 태스크 id) 의 다음 보류 (#1074)."""
 
+REMEMBER_ALWAYS = "always"
+"""영구 승인 — 그 (에이전트, 종류, 대상) 의 ask 지정을 해제한다 (#1075). 새 권한이 아니다."""
+
 
 @dataclass(frozen=True)
 class PendingAsk:
@@ -192,7 +195,7 @@ class PendingAsk:
             싣지 않는다.
         claimed_task_id: agentd 가 **주장한** 태스크 id (#1074) — 승인 기억의 열쇠일 뿐 인증된
             값이 아니다.
-        remember: 운영자가 승인과 함께 고른 기억 범위 — ``task`` 또는 None.
+        remember: 운영자가 승인과 함께 고른 기억 범위 — ``task`` · ``always`` 또는 None.
         claimed_caller: agentd 가 **주장한** 태스크의 A2A 호출자 (#1074) — Control 공간이면 None.
             태스크 상태의 키가 (호출자, 태스크 id) 라 기억의 열쇠에도 든다. 인증된 값이 아니다.
     """
@@ -241,6 +244,7 @@ __all__ = [
     "ASKABLE_KINDS",
     "SYSTEM_TIMEOUT",
     "SYSTEM_REMEMBERED",
+    "REMEMBER_ALWAYS",
     "REMEMBER_TASK",
     "AskStatus",
     "DECLARATION",

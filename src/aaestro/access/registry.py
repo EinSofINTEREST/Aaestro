@@ -36,6 +36,7 @@ from aaestro.access.model import (
     ASKABLE_KINDS,
     DECLARATION,
     OPERATOR,
+    REMEMBER_ALWAYS,
     SYSTEM_REMEMBERED,
     AskStatus,
     Decision,
@@ -657,6 +658,10 @@ class AccessRegistry:
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if no such rule.
         """
+        return self._lift(rule_id)[0]
+
+    def _lift(self, rule_id: str) -> tuple[Rule, bool]:
+        """``lift`` 의 본체 — 두 번째 값은 이번 호출이 ``lifted_at`` 을 썼는가."""
         found = self.store.rule(rule_id)
         if found is None:
             raise AaestroError(
@@ -666,8 +671,8 @@ class AccessRegistry:
                 details={"rule_id": rule_id},
             )
         if found.lifted_at is not None:
-            return found
-        return self._record(replace(found, lifted_at=self.clock()), op="lift")
+            return found, False
+        return self._record(replace(found, lifted_at=self.clock()), op="lift"), True
 
     # --- 보류: 물어보기로 붙잡힌 호출 (#1072) --------------------------------------
 
@@ -720,6 +725,16 @@ class AccessRegistry:
             if claimed_task_id is not None
             else None
         )
+        # 기억의 원 보류가 지금 묻게 만든 ask 지정 이후에 만들어졌을 때만 쓴다 (같은 시각은 유효).
+        # 재지정 뒤 해제 · 만료된 ask 도 기억을 막는다 — 활성 여부를 보지 않는다.
+        # 버린 기억이 최신이라 더 오래된 유효한 기억이 가려질 수 있다 — 다시 묻는 쪽이라 받아들인다
+        if origin is not None and any(
+            r.effect is Effect.ASK
+            and r.covers(kind, target, None)
+            and r.created_at > origin.created_at
+            for r in self.store.rules(agent)
+        ):
+            origin = None
         if origin is not None:
             ask = replace(
                 ask,
@@ -787,7 +802,10 @@ class AccessRegistry:
         """Settle a held call (operator only) — 조건부 갱신이라 동시 결정 중 하나만 이긴다.
 
         ``remember`` (``task``, 승인만 — 라우트가 반려와의 조합을 거절한다) 는 같은 태스크의
-        다음 보류를 ``ask_remember_s`` 동안 곧바로 승인하게 남긴다 (#1074).
+        다음 보류를 ``ask_remember_s`` 동안 곧바로 승인하게 남긴다 (#1074). ``always`` (#1075) 는
+        그 보류의 (종류, 대상) 에 걸린 이 에이전트의 ask 규칙을 ``lift`` 로 해제한다 — 새 권한이
+        아니라 묻기만 멈춘다. 승인은 이미 기록된 뒤라 ``lift`` 가 실패하면 오류만 올라가고 승인은
+        남는다 (운영자가 규칙을 직접 해제한다). 보류 뒤에 다시 지정한 ask 는 해제하지 않는다.
 
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if no such call, ``ACC_004`` if it is not pending
@@ -801,6 +819,27 @@ class AccessRegistry:
         if settled is None:
             raise _not_decidable()
         self._settled(settled)
+        if approve and remember == REMEMBER_ALWAYS:
+            now = self.clock()
+            for rule in self.store.rules(settled.agent):
+                if (
+                    rule.effect is Effect.ASK
+                    and rule.active(now)
+                    and rule.covers(settled.kind, settled.target, None)
+                    and rule.created_at <= settled.created_at
+                ):
+                    # 스냅샷 뒤 다른 쪽이 먼저 해제했으면 쓰지 않았으니 감사 줄도 남기지 않는다
+                    if not self._lift(rule.rule_id)[1]:
+                        continue
+                    log.info(
+                        "access ask lifted by approval",
+                        agent=settled.agent,
+                        resource=settled.kind.value,
+                        target=settled.target,
+                        grant_id=rule.rule_id,
+                        pending_id=settled.pending_id,
+                        decided_by=OPERATOR,
+                    )
         return settled
 
     async def wait_pending(self, pending_id: str, wait_s: float) -> PendingAsk:

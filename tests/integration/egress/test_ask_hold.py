@@ -424,6 +424,29 @@ async def test_an_approval_remembered_for_a_task_lets_that_task_through_but_not_
     assert stack.upstream.task_headers == 0, "태스크 id 헤더가 upstream MCP 서버에 닿았다"
 
 
+async def test_an_always_approval_stops_asking_until_the_operator_asks_again(tmp_path):
+    """#1075 — 영구 승인은 ask 규칙을 해제하고, 다시 ask 를 지정하면 다시 붙잡힌다."""
+    async with running(tmp_path) as stack, stack.agent_client() as client:
+        await stack.ask("mcp_tool", "corp/search")
+        first = stack.spawn(call_search(client, "one", task=(None, "t1")))
+        [pending] = await stack.held()
+        await stack.decide(pending["pending_id"], "approve", remember="always")
+        await asyncio.wait_for(first, timeout=10)
+        await stack.synced()
+
+        later = await asyncio.wait_for(
+            call_search(client, "two", task=(None, "t2")), timeout=PROMPT_LIMIT_S
+        )
+        await stack.ask("mcp_tool", "corp/search")
+        third = stack.spawn(call_search(client, "three", task=(None, "t3")))
+        [held_again] = await stack.held()
+        await stack.decide(held_again["pending_id"], "deny")
+        await asyncio.gather(third, return_exceptions=True)
+
+    assert not later.is_error, "영구 승인 뒤에도 다른 태스크가 붙잡혔다"
+    assert stack.upstream.runs == ["search:one", "search:two"]
+
+
 async def test_denied_held_tool_never_reaches_the_server_and_carries_the_reason(tmp_path):
     async with running(tmp_path) as stack, stack.agent_client() as client:
         await stack.ask("mcp_tool", "corp/search")

@@ -102,7 +102,13 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
   after the window, or after an approval without `remember` is asked again. Each remembered call still
   leaves its own approved record (`decided_by: "system:remembered"`). Limit: the caller and task id are the
   container's **claim** — a convenience, not enforcement. A container that forges it gains only another
-  call of the same agent to the same target, and only within the window.
+  call of the same agent to the same target, and only within the window. Asking the target again discards
+  the remembered approvals of calls held before the new ask.
+- **Approve for good** (#1075): approve with `"remember": "always"` and the ask on that agent and target is
+  lifted (only asks set no later than the hold — an ask set after it stays) — the next calls are not held. The rule stays with `lifted_at` set and the log
+  `access ask lifted by approval` names who decided. It adds no permission: revocation and default deny still
+  apply. To be asked again, ask the target again. A remote MCP call held as `mcp_tool` and upstream `egress`
+  needs a decision for each. If the lift fails midway the approval is already recorded: read the agent's rules (`GET /v1/access/agents/{name}`) and lift every remaining matching ask set no later than the hold with `DELETE /v1/access/rules/{rule_id}`; leave a newer ask.
 - Lift it like a revocation: `DELETE /v1/access/rules/{rule_id}`. The next decision is `allow`.
 
 ## When the Registry Is Unreachable

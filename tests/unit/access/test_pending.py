@@ -28,7 +28,7 @@ from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
 from aaestro.catalog import Catalog
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.observability.metrics import Metrics
-from tests.fixtures.access import access_workspace
+from tests.fixtures.access import WORKER, access_workspace
 
 TOOL = "mail/send"
 
@@ -547,3 +547,191 @@ def test_remember_is_dropped_from_a_denial(registry):
     settled = registry.decide_pending(first.pending_id, approve=False, remember="task")
 
     assert settled.remember is None
+
+
+# --- 영구 승인 (#1075) -----------------------------------------------------------
+
+
+class Allowing:
+    """선언 기본 권한 대역 — 에이전트 · 대상 쌍만 허용."""
+
+    def __init__(self, *pairs: tuple[str, str]) -> None:
+        self.pairs = set(pairs)
+
+    def allows(self, agent: str, target: str, mode, identity=None) -> bool:
+        return (agent, target) in self.pairs
+
+
+def allow(registry: AccessRegistry, *targets: str, agent: str = WORKER) -> None:
+    registry.baselines = {
+        ResourceKind.MCP_TOOL: Allowing(*((agent, t) for t in targets)),
+    }
+
+
+def test_an_always_approval_lifts_the_ask_and_logs_who_decided(registry):
+    allow(registry, TOOL)
+    rule = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="review")
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+
+    with structlog.testing.capture_logs() as logs:
+        registry.decide_pending(held.pending_id, approve=True, remember="always")
+
+    assert registry.decide(WORKER, ResourceKind.MCP_TOOL, TOOL).allowed
+    assert registry.store.rule(rule.rule_id).lifted_at is not None
+    lifted = [e for e in logs if e["event"] == "access ask lifted by approval"]
+    assert len(lifted) == 1
+    assert lifted[0]["decided_by"] == OPERATOR and lifted[0]["pending_id"] == held.pending_id
+    assert lifted[0]["grant_id"] == rule.rule_id
+
+
+def test_a_denial_or_a_plain_approval_keeps_the_ask(registry):
+    allow(registry, TOOL)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="review")
+    for approve, remember in ((True, None), (True, "task"), (False, None)):
+        held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+        registry.decide_pending(held.pending_id, approve=approve, remember=remember)
+    assert registry.decide(WORKER, ResourceKind.MCP_TOOL, TOOL).outcome.value == "ask"
+
+
+def test_an_always_approval_lifts_only_its_own_agent_and_target(registry):
+    allow(registry, TOOL, "mail/read")
+    registry.baselines[ResourceKind.EGRESS] = Allowing((WORKER, "a.example.com"))
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, "mail/read", reason="r")
+    registry.ask(WORKER, ResourceKind.EGRESS, "a.example.com", reason="r")
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+
+    registry.decide_pending(held.pending_id, approve=True, remember="always")
+
+    assert registry.decide(WORKER, ResourceKind.MCP_TOOL, TOOL).allowed
+    assert registry.decide(WORKER, ResourceKind.MCP_TOOL, "mail/read").outcome.value == "ask"
+    assert registry.decide(WORKER, ResourceKind.EGRESS, "a.example.com").outcome.value == "ask"
+
+
+def test_asking_again_after_an_always_approval_asks_again(registry):
+    allow(registry, TOOL)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+    registry.decide_pending(held.pending_id, approve=True, remember="always")
+
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="again")
+
+    assert registry.decide(WORKER, ResourceKind.MCP_TOOL, TOOL).outcome.value == "ask"
+
+
+def test_the_loser_of_a_concurrent_decision_lifts_nothing(registry):
+    allow(registry, TOOL)
+    rule = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+    registry.decide_pending(held.pending_id, approve=False)
+
+    with pytest.raises(AaestroError):
+        registry.decide_pending(held.pending_id, approve=True, remember="always")
+
+    assert registry.store.rule(rule.rule_id).lifted_at is None
+
+
+def test_an_always_approval_does_not_lift_an_ask_set_after_the_hold(registry, clock):
+    allow(registry, TOOL)
+    old = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+    clock.now += 10
+    registry.lift(old.rule_id)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="again")
+    clock.now += 10
+
+    registry.decide_pending(held.pending_id, approve=True, remember="always")
+
+    assert registry.decide(WORKER, ResourceKind.MCP_TOOL, TOOL).outcome.value == "ask"
+
+
+def test_a_task_memory_from_before_a_new_ask_is_not_used(registry, clock):
+    allow(registry, TOOL, "mail/read")
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    clock.now += 1
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+    registry.decide_pending(held.pending_id, approve=True, remember="task")
+    clock.now += 1
+    other = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="U")
+    registry.decide_pending(other.pending_id, approve=True, remember="always")
+    clock.now += 1
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="again")
+    clock.now += 1
+
+    again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+
+    assert again.status is AskStatus.PENDING, "재지정 전의 승인 기억이 쓰였다"
+
+
+def test_a_task_memory_decided_after_a_new_ask_but_held_before_it_is_not_used(registry, clock):
+    allow(registry, TOOL)
+    old = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    clock.now += 1
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+    clock.now += 1
+    registry.lift(old.rule_id)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="again")
+    clock.now += 1
+    registry.decide_pending(held.pending_id, approve=True, remember="task")
+    clock.now += 1
+
+    again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+
+    assert again.status is AskStatus.PENDING, "재지정 전에 붙잡힌 호출의 기억이 쓰였다"
+
+
+def _hold_with_task_memory_then_newer_ask(registry, clock):
+    allow(registry, TOOL)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="A")
+    clock.now += 1
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+    registry.decide_pending(held.pending_id, approve=True, remember="task")
+    clock.now += 1
+    newer = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="B")
+    clock.now += 1
+    return newer
+
+
+def test_a_task_memory_stays_dropped_after_the_newer_ask_is_lifted(registry, clock):
+    newer = _hold_with_task_memory_then_newer_ask(registry, clock)
+    registry.lift(newer.rule_id)
+    clock.now += 1
+
+    again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+
+    assert again.status is AskStatus.PENDING
+
+
+def test_a_task_memory_stays_dropped_after_the_newer_ask_expires(registry, clock):
+    allow(registry, TOOL)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="A")
+    clock.now += 1
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+    registry.decide_pending(held.pending_id, approve=True, remember="task")
+    clock.now += 1
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="B", expires_in_s=5)
+    clock.now += 10
+
+    again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+
+    assert again.status is AskStatus.PENDING
+
+
+def test_an_always_approval_does_not_log_a_lift_another_side_already_made(
+    registry, clock, monkeypatch
+):
+    allow(registry, TOOL)
+    rule = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+    stale = registry.store.rules(WORKER)
+    clock.now += 5
+    registry.lift(rule.rule_id)
+    lifted_at = registry.store.rule(rule.rule_id).lifted_at
+    clock.now += 5
+    monkeypatch.setattr(registry.store, "rules", lambda agent: stale)
+
+    with structlog.testing.capture_logs() as logs:
+        registry.decide_pending(held.pending_id, approve=True, remember="always")
+
+    assert not [e for e in logs if e["event"] == "access ask lifted by approval"]
+    assert registry.store.rule(rule.rule_id).lifted_at == lifted_at

@@ -2275,7 +2275,13 @@ same agent, kind, target and claimed task id is approved without asking (see
 `POST /v1/access/pending`). A call without a task id, from another task, through a CONNECT tunnel,
 or after the window is asked again. The task id is what the agent's container **claims** — a
 convenience, not enforcement: a container that forges it gains only another call of the same
-agent to the same target, bounded by the window. The update is conditional: of two decisions only one wins, and the other — like a
+agent to the same target, bounded by the window. Asking the target again discards the remembered approvals of calls held before the new ask. `remember: "always"` (approve only, #1075) lifts the ask rules of that agent
+that cover the held call's kind and target and were set no later than the hold (an ask set after the hold stays, even if set before the approval; as `DELETE /v1/access/rules/{rule_id}` does — `lifted_at` is
+set, logged as `access ask lifted by approval` with `decided_by`, `pending_id` and the rule id as
+`grant_id`): later calls are no longer held. It is no new permission — a call that was allowed before
+passes without asking; revocation and default deny are unchanged, and asking the target again holds it
+again. A remote MCP call held as both `mcp_tool` and upstream `egress` is decided per held call. If the
+lift fails the approval stays recorded and the error is returned, and several asks may match — read the agent's rules (`GET /v1/access/agents/{name}`) and lift every remaining matching ask set no later than the hold with `DELETE /v1/access/rules/{rule_id}`; do not lift a newer ask. The update is conditional: of two decisions only one wins, and the other — like a
 decision on a call already decided or expired — is `409` (`ACC_004`). An unknown id is `404`
 (`NF_001`). Each outcome counts once in `aaestro_access_asks_total{resource, outcome}` and logs
 `access ask decided`.
