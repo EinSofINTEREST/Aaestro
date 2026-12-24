@@ -658,6 +658,10 @@ class AccessRegistry:
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if no such rule.
         """
+        return self._lift(rule_id)[0]
+
+    def _lift(self, rule_id: str) -> tuple[Rule, bool]:
+        """``lift`` 의 본체 — 두 번째 값은 이번 호출이 ``lifted_at`` 을 썼는가."""
         found = self.store.rule(rule_id)
         if found is None:
             raise AaestroError(
@@ -667,8 +671,8 @@ class AccessRegistry:
                 details={"rule_id": rule_id},
             )
         if found.lifted_at is not None:
-            return found
-        return self._record(replace(found, lifted_at=self.clock()), op="lift")
+            return found, False
+        return self._record(replace(found, lifted_at=self.clock()), op="lift"), True
 
     # --- 보류: 물어보기로 붙잡힌 호출 (#1072) --------------------------------------
 
@@ -722,10 +726,10 @@ class AccessRegistry:
             else None
         )
         # 기억의 원 보류가 지금 묻게 만든 ask 지정 이후에 만들어졌을 때만 쓴다 (같은 시각은 유효).
+        # 재지정 뒤 해제 · 만료된 ask 도 기억을 막는다 — 활성 여부를 보지 않는다.
         # 버린 기억이 최신이라 더 오래된 유효한 기억이 가려질 수 있다 — 다시 묻는 쪽이라 받아들인다
         if origin is not None and any(
             r.effect is Effect.ASK
-            and r.active(now)
             and r.covers(kind, target, None)
             and r.created_at > origin.created_at
             for r in self.store.rules(agent)
@@ -824,7 +828,9 @@ class AccessRegistry:
                     and rule.covers(settled.kind, settled.target, None)
                     and rule.created_at <= settled.created_at
                 ):
-                    self.lift(rule.rule_id)
+                    # 스냅샷 뒤 다른 쪽이 먼저 해제했으면 쓰지 않았으니 감사 줄도 남기지 않는다
+                    if not self._lift(rule.rule_id)[1]:
+                        continue
                     log.info(
                         "access ask lifted by approval",
                         agent=settled.agent,

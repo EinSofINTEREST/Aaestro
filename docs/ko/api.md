@@ -2047,12 +2047,12 @@ base64url 이다 (태스크 id 는 출력 가능한 유니코드면 된다). 프
 (`POST /v1/access/pending` 참조). 태스크 id 가 없거나 · 다른 태스크이거나 · CONNECT 터널이거나 · 기간이 지난
 호출은 다시 묻는다. 태스크 id 는 에이전트 컨테이너의 **주장** 이다 — 강제가 아니라 편의다: 위조한 컨테이너가
 얻는 것은 같은 에이전트의 같은 대상 재호출뿐이고, 그것도 기간으로 묶인다. 대상을 다시 ask 로 지정하면 다시 지정하기 전에 붙잡힌 호출의 승인 기억은 쓰지 않는다. `remember: "always"` (승인만, #1075) 는
-그 에이전트의 ask 규칙 중 붙잡힌 호출의 종류 · 대상에 걸린 것을 해제한다 (`DELETE /v1/access/rules/{rule_id}`
+그 에이전트의 ask 규칙 중 붙잡힌 호출의 종류 · 대상에 걸리고 보류보다 늦지 않게 지정된 것을 해제한다 (보류 뒤에 지정된 ask 는 승인보다 먼저여도 남는다) (`DELETE /v1/access/rules/{rule_id}`
 와 같다 — `lifted_at` 이 채워지고, 로그 `access ask lifted by approval` 에 `decided_by` · `pending_id` · 규칙 id
 (`grant_id`) 가 남는다): 이후 호출은 붙잡지 않는다. 새 권한이 아니다 — 원래 허용되던 호출이 묻지 않고 지날
 뿐이고, 회수 · 기본 거부는 그대로이며, 같은 대상을 다시 ask 로 지정하면 다시 붙잡는다. `mcp_tool` 과 upstream
 `egress` 로 나뉘어 붙잡힌 원격 MCP 호출은 보류마다 따로 결정한다. 해제가 실패하면 승인은 기록된 채 오류가
-돌아간다 — `DELETE` 로 규칙을 해제한다. 조건부 갱신이다 —
+돌아간다. 맞는 ask 가 여럿일 수 있으므로 그 에이전트의 규칙을 조회해 (`GET /v1/access/agents/{name}`) 보류보다 늦지 않게 지정된 맞는 ask 중 남은 것을 모두 `DELETE /v1/access/rules/{rule_id}` 로 해제한다. 더 새 ask 는 해제하지 않는다. 조건부 갱신이다 —
 두 결정 중 하나만 이기고, 진 쪽은 이미 결정되거나 만료된 호출에 대한 결정과 같이 `409` (`ACC_004`) 다. 없는
 id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outcome}` 을 한 번 세고
 `access ask decided` 를 남긴다.

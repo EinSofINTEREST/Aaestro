@@ -678,3 +678,60 @@ def test_a_task_memory_decided_after_a_new_ask_but_held_before_it_is_not_used(re
     again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
 
     assert again.status is AskStatus.PENDING, "재지정 전에 붙잡힌 호출의 기억이 쓰였다"
+
+
+def _hold_with_task_memory_then_newer_ask(registry, clock):
+    allow(registry, TOOL)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="A")
+    clock.now += 1
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+    registry.decide_pending(held.pending_id, approve=True, remember="task")
+    clock.now += 1
+    newer = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="B")
+    clock.now += 1
+    return newer
+
+
+def test_a_task_memory_stays_dropped_after_the_newer_ask_is_lifted(registry, clock):
+    newer = _hold_with_task_memory_then_newer_ask(registry, clock)
+    registry.lift(newer.rule_id)
+    clock.now += 1
+
+    again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+
+    assert again.status is AskStatus.PENDING
+
+
+def test_a_task_memory_stays_dropped_after_the_newer_ask_expires(registry, clock):
+    allow(registry, TOOL)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="A")
+    clock.now += 1
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+    registry.decide_pending(held.pending_id, approve=True, remember="task")
+    clock.now += 1
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="B", expires_in_s=5)
+    clock.now += 10
+
+    again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+
+    assert again.status is AskStatus.PENDING
+
+
+def test_an_always_approval_does_not_log_a_lift_another_side_already_made(
+    registry, clock, monkeypatch
+):
+    allow(registry, TOOL)
+    rule = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+    stale = registry.store.rules(WORKER)
+    clock.now += 5
+    registry.lift(rule.rule_id)
+    lifted_at = registry.store.rule(rule.rule_id).lifted_at
+    clock.now += 5
+    monkeypatch.setattr(registry.store, "rules", lambda agent: stale)
+
+    with structlog.testing.capture_logs() as logs:
+        registry.decide_pending(held.pending_id, approve=True, remember="always")
+
+    assert not [e for e in logs if e["event"] == "access ask lifted by approval"]
+    assert registry.store.rule(rule.rule_id).lifted_at == lifted_at
