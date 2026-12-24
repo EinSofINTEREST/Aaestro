@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from aaestro.access.baselines import declared_egress_target, egress_target
+from aaestro.access.baselines import MemoryBaseline, declared_egress_target, egress_target
 from aaestro.access.model import DECLARATION, OPERATOR, Mode, Outcome, ResourceKind
 from aaestro.access.registry import AccessRegistry, credential_hash
 from aaestro.access.store import InMemoryAccessStore, SqliteAccessStore
@@ -808,3 +808,94 @@ def test_the_fingerprint_follows_a_graph_file_through_its_life(workspace):
 
     path.unlink()  # 삭제
     assert declaration_fingerprint(catalog) == empty
+
+
+# --- 사용자 에이전트의 global space (#1108) ----------------------------------
+
+GLOBAL_FACTS = "global:global:facts"
+
+
+@pytest.fixture
+def global_facts(workspace: Path) -> None:
+    """global space 하나 — WORKER 가 writers, 상한은 모두에게 ro 부여를 허용한다."""
+    write(
+        workspace / "groups" / "global.yaml",
+        group(
+            "global",
+            {
+                "memory": {
+                    "spaces": [
+                        {"ref": "memorysets/facts@0.1.0", "as": "facts", "writers": [WORKER]}
+                    ]
+                },
+                "access": {
+                    "ceiling": {"max_ttl_s": 60, "memory": [{"space": GLOBAL_FACTS, "mode": "ro"}]}
+                },
+            },
+        ),
+    )
+
+
+def _owned_by_users(*agents: str):
+    return lambda name: name in agents
+
+
+@pytest.mark.parametrize("mode", [Mode.RO, Mode.RW])
+def test_a_user_agent_is_denied_a_global_space_even_as_a_writer(registry, global_facts, mode):
+    registry.baselines = {ResourceKind.MEMORY: MemoryBaseline(registry.catalog)}
+    registry.user_owned = _owned_by_users(WORKER)
+
+    decision = registry.decide(WORKER, ResourceKind.MEMORY, GLOBAL_FACTS, mode)
+
+    assert decision.outcome is Outcome.DENY and decision.decided_by == "default"
+
+
+@pytest.mark.parametrize("mode", [Mode.RO, Mode.RW])
+def test_an_operator_agent_keeps_its_declared_global_space(registry, global_facts, mode):
+    registry.baselines = {ResourceKind.MEMORY: MemoryBaseline(registry.catalog)}
+    registry.user_owned = _owned_by_users(PEER)
+
+    decision = registry.decide(WORKER, ResourceKind.MEMORY, GLOBAL_FACTS, mode)
+
+    assert decision.allowed and decision.decided_by == DECLARATION
+
+
+def test_a_grant_does_not_open_a_global_space_to_a_user_agent(registry, global_facts, steward):
+    registry.user_owned = _owned_by_users(LONER)
+    for target in (LONER, PEER):
+        registry.grant(
+            steward, target, ResourceKind.MEMORY, GLOBAL_FACTS,
+            mode=Mode.RO, ttl_s=30, reason="r", requested_by=target,
+        )  # fmt: skip
+
+    assert not registry.decide(LONER, ResourceKind.MEMORY, GLOBAL_FACTS, Mode.RO).allowed
+    assert registry.decide(PEER, ResourceKind.MEMORY, GLOBAL_FACTS, Mode.RO).decided_by == STEWARD
+
+
+def test_a_user_agent_keeps_its_group_space(registry):
+    """그룹 space 는 이 규칙의 대상이 아니다."""
+    registry.baselines = {ResourceKind.MEMORY: Declared({WORKER: {(KNOWLEDGE, Mode.RW)}})}
+    registry.user_owned = _owned_by_users(WORKER)
+
+    assert registry.decide(WORKER, ResourceKind.MEMORY, KNOWLEDGE, Mode.RW).allowed
+
+
+def test_without_an_owner_lookup_a_global_writer_still_writes(registry, global_facts):
+    registry.baselines = {ResourceKind.MEMORY: MemoryBaseline(registry.catalog)}
+
+    assert registry.decide(WORKER, ResourceKind.MEMORY, GLOBAL_FACTS, Mode.RW).allowed
+
+
+def test_a_user_agent_is_looked_up_once_and_an_operator_every_time(registry, global_facts):
+    seen: list[str] = []
+
+    def owned(name: str) -> bool:
+        seen.append(name)
+        return name == WORKER
+
+    registry.user_owned = owned
+    for _ in range(2):
+        registry.decide(WORKER, ResourceKind.MEMORY, GLOBAL_FACTS, Mode.RO)
+        registry.decide(PEER, ResourceKind.MEMORY, GLOBAL_FACTS, Mode.RO)
+
+    assert seen == [WORKER, PEER, PEER]

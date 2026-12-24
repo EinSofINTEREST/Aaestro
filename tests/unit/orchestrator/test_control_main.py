@@ -1103,3 +1103,39 @@ def test_run_service_routes_nodes_by_the_run_store():
 
     clients = service.submitter.runtime.clients
     assert clients.for_task("agent", "t1", run_id="unrecorded") is None
+
+
+@pytest.mark.parametrize("with_accounts", [True, False])
+def test_the_account_store_tells_the_registry_which_agents_users_own(
+    tmp_path, monkeypatch, with_accounts
+):
+    """사용자 에이전트의 global memory space 는 이 조회로 닫힌다 (#1108) — 없으면 지금과 같다."""
+    from aaestro.orchestrator.accounts import SqliteAccountStore
+
+    accounts: dict = {}
+    if with_accounts:
+        # 계정 저장소는 로그인 설정과 함께만 받는다 — 로그인 자체는 이 테스트의 몫이 아니다
+        accounts = {
+            "account_store": str(tmp_path / "accounts.db"),
+            "login_users_file": str(tmp_path / "users"),
+            "control_token": "t",
+        }
+        monkeypatch.setattr(entrypoint, "_logins", lambda _orchestrator: None)
+        SqliteAccountStore(str(tmp_path / "accounts.db")).record_owner("agent", "u-agent", "alice")
+
+    _, deployments, _ = _serve_with(
+        tmp_path,
+        monkeypatch,
+        {
+            "access_store": str(tmp_path / "access.db"),
+            "access_enforcer_token": "enforcer",
+            "access_agent_url": "http://control-plane:8700",
+            **accounts,
+        },
+    )
+
+    if not with_accounts:
+        assert deployments.access.user_owned is None
+        return
+    assert deployments.access.user_owned("u-agent") is True
+    assert deployments.access.user_owned("operator-agent") is False

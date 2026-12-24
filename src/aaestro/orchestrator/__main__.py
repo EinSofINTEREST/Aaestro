@@ -45,6 +45,7 @@ from aaestro.orchestrator.accounts import SqliteAccountStore
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.inuse import any_of, run_backed
 from aaestro.orchestrator.login import Logins, load_users
+from aaestro.orchestrator.owners import OPERATOR
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.protocols.a2a.allowlist import token_mode_allowed
 from aaestro.runtime.direct import DirectDispatcher
@@ -151,6 +152,10 @@ def _start(metrics: Metrics) -> None:
         runs=store,
         ask_timeout_s=config.access.ask_timeout_s,
     )
+    if access is not None and orchestrator.account_store is not None:
+        # 사용자 에이전트의 global memory space 를 닫는다 (#1108) — 행 없는 키는 운영자 것
+        owners = SqliteAccountStore(orchestrator.account_store.strip())
+        access.user_owned = lambda agent: owners.owner("agent", agent) != OPERATOR
     if deployments is not None:
         # 배포가 에이전트마다 신원을 발급해 주입한다 (#277)
         deployments.access = access

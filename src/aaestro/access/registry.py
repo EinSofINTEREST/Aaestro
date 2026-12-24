@@ -242,6 +242,9 @@ class AccessRegistry:
     """보류의 마감 — 만든 시각 + 이 값 (#1072, 설정 ``access.ask_timeout_s``)."""
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     """보류 대기의 폴링 대기 — 테스트는 실제로 자지 않게 주입한다."""
+    user_owned: Callable[[str], bool] | None = None
+    """에이전트가 일반 사용자 소유인가 (#1108) — 계정 저장소의 소유자 표. 사용자 에이전트의 global
+    memory space 는 선언 (``writers``) · 부여와 무관하게 거부한다. 없으면 모두 운영자 것이다."""
     _runs_seen: Hashable = field(default=None, init=False, repr=False)
     _asks_changed: asyncio.Event | None = field(default=None, init=False, repr=False)
     _changed: asyncio.Event | None = field(default=None, init=False, repr=False)
@@ -251,6 +254,9 @@ class AccessRegistry:
     _declarations_seen_at: float = field(default=float("-inf"), init=False, repr=False)
     _denials: dict[str, deque[Denial]] = field(default_factory=dict, init=False, repr=False)
     """에이전트별 최근 거부 — 운영자 화면용. 프로세스 메모리에만 두고 재시작하면 비운다."""
+    _user_agents: set[str] = field(default_factory=set, init=False, repr=False)
+    """사용자 소유로 확인된 에이전트 — 소유자 행은 처음 기록뿐이라 바뀌지 않는다. 운영자 (행
+    없음) 는 나중에 사용자가 같은 이름으로 만들 수 있어 캐시하지 않는다."""
 
     # --- 신원 ---------------------------------------------------------------
 
@@ -347,6 +353,8 @@ class AccessRegistry:
         denial = next((r for r in active if r.effect is Effect.DENY), None)
         if denial is not None:
             return answer(Outcome.DENY, denial.decided_by)
+        if kind is ResourceKind.MEMORY and self._global_closed(agent, target):
+            return answer(Outcome.DENY, DEFAULT_OUTCOME_SOURCE)
         baseline = self.baselines.get(kind)
         if baseline is not None and baseline.allows(agent, target, mode, identity):
             allowed_by = DECLARATION
@@ -360,6 +368,14 @@ class AccessRegistry:
         if ask is not None:
             return answer(Outcome.ASK, ask.decided_by)
         return answer(Outcome.ALLOW, allowed_by)
+
+    def _global_closed(self, agent: str, target: str) -> bool:
+        """사용자 에이전트의 global space 인가 — 무조건 닫는다 (#1108)."""
+        if self.user_owned is None or not target.startswith("global:"):
+            return False
+        if agent not in self._user_agents and self.user_owned(agent):
+            self._user_agents.add(agent)
+        return agent in self._user_agents
 
     def run_participation(self, credential: str, run_id: str) -> RunView:
         """Whether this identity is a node of a run, and that run's run-scope spaces (#609).

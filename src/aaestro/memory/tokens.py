@@ -26,6 +26,7 @@ def issue_token(
     run_id: str | None = None,
     run_spaces: MemorySpec | None = None,
     inherited: Mapping[str, tuple[str, str]] | None = None,
+    user_owned: bool = False,
 ) -> AccessToken:
     """Assemble an access token from the declarations that apply to an agent.
 
@@ -39,6 +40,7 @@ def issue_token(
         run_spaces: Spaces declared by the graph config.
         inherited: Run spaces a forked run reads — 노출 별칭 → (원본 run, 원본 별칭) (#365).
             run 이 있을 때만 담긴다.
+        user_owned: The agent belongs to a regular user — global space 를 싣지 않는다 (#1108).
 
     Returns:
         The access token — 선언되지 않은 space 는 담기지 않습니다.
@@ -72,7 +74,8 @@ def issue_token(
         group_spaces=[(space.alias, space.mode) for space in group_declared],
         global_spaces=[
             (space.alias, space.writers)
-            for space in (global_spaces.spaces if global_spaces else ())
+            # 사용자 에이전트는 global 을 무조건 받지 않는다 — writers 에 적혀도 (#1108)
+            for space in (global_spaces.spaces if global_spaces and not user_owned else ())
         ],
         run_spaces=run_declared,
         # run space 를 선언하지 않은 그래프의 태스크도 자기 run 을 안다 — 기억의 출처가 그것이다
