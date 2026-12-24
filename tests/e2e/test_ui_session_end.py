@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -24,6 +25,9 @@ class Fake:
     def __init__(self):
         self.user: str | None = "alice"
         self.hits: list[str] = []
+        self.login_gets = 0  # GET /v1/login 확인 조회 횟수
+        self.login_delay_s = 0.0  # 확인 조회를 늦춰 겹치는 401 이 조회 중에 도착하게 한다
+        self.deny: set[str] = set()  # 세션은 살아 있지만 401 로 거절할 보호 경로
 
     def handle(self, route):
         req = route.request
@@ -36,6 +40,9 @@ class Fake:
             self.user = json.loads(req.post_data)["username"]
             return answer({})
         if path == "/v1/login":
+            self.login_gets += 1
+            if self.login_delay_s:
+                time.sleep(self.login_delay_s)
             role = ROLES.get(self.user or "")
             return answer({"enabled": True, "user": self.user, "role": role})
         if path == "/v1/logout":
@@ -44,6 +51,8 @@ class Fake:
         if path == "/v1/health":
             return answer({"status": "ok"})
         self.hits.append(path)
+        if path in self.deny:
+            return answer({"detail": "login required"}, 401)
         if self.user is None and "authorization" not in req.headers:
             return answer({"detail": "login required"}, 401)
         if path == "/v1/runs":
@@ -194,6 +203,8 @@ def test_user_session_expiry_reloads_once(ui):
     page.wait_for_function("() => document.querySelector('#health').textContent.includes('일반')")
     fake.user = None
     before = loads["count"]
+    gets = fake.login_gets
+    fake.login_delay_s = 0.3
     page.click("#tabs button[data-tab=graph]")
     # 겹치는 401 이 확인 조회를 여러 번 띄우지 않는다
     page.evaluate(
@@ -202,7 +213,25 @@ def test_user_session_expiry_reloads_once(ui):
     health(page, "로그인 필요")
     page.wait_for_timeout(1500)
     assert loads["count"] == before + 1
+    # 확인 조회 1 번 + 다시 불러온 화면의 첫 조회 1 번 — 가드가 없으면 확인이 3 번이다
+    assert fake.login_gets == gets + 2
     assert page.locator("#health").get_attribute("class") == "status-failed"
+
+
+def test_user_session_alive_with_one_refused_route_keeps_page(ui):
+    page, fake, _, loads = ui
+    fake.user = "bob"
+    page.goto(f"{ORIGIN}/ui/")
+    page.wait_for_function("() => document.querySelector('#health').textContent.includes('일반')")
+    # 세션은 살아 있고 보호 라우트 하나만 401 — 정상 거절이라 화면을 다시 불러오지 않는다
+    fake.deny.add("/v1/validate")
+    before, gets = loads["count"], fake.login_gets
+    page.click("#tabs button[data-tab=graph]")
+    page.click("#graph-validate")
+    page.wait_for_timeout(1500)
+    assert fake.login_gets == gets + 1  # 확인 조회가 실제로 돌았다
+    assert loads["count"] == before
+    assert page.locator("#session-user").text_content().strip() == "bob"
 
 
 def test_login_over_a_token_connection_reloads_without_leftovers(ui):
