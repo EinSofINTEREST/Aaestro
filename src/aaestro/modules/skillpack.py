@@ -14,7 +14,7 @@ from __future__ import annotations
 import os
 import re
 import stat
-from collections.abc import Sequence
+from collections.abc import Hashable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -270,7 +270,9 @@ def parse_skill_md(text: str) -> tuple[dict[Any, Any], str]:
     를 넘으면 YAML 로 읽기 **전에** 거절합니다.
 
     ``metadata`` 의 스칼라 값은 **적힌 그대로의 문자열** 로 돌려줍니다 (``version: 1.10`` →
-    ``"1.10"``) — YAML 이 읽은 값의 ``str()`` 이면 ``"1.1"`` 이 된다.
+    ``"1.10"``) — YAML 이 읽은 값의 ``str()`` 이면 ``"1.1"`` 이 된다. 해석할 수 없는 스칼라
+    (``2026-13-45``) 와 명시 태그 (``!!int x``) 도 같다. 표준 밖 최상위 키의 값은
+    만들지 않는다 (``None``).
 
     Raises:
         SkillViolation: the frontmatter is missing, unclosed, too large, not YAML, or not
@@ -306,45 +308,61 @@ def _closing_fence(lines: list[str]) -> int:
 
 
 def _load_frontmatter(text: str) -> Any:
-    """YAML 을 읽되, ``metadata`` 의 스칼라는 해석 전의 표기를 쓴다."""
+    """YAML 을 읽되 최상위 값을 필요한 만큼만 만든다.
+
+    ``metadata`` 의 스칼라는 해석 전의 표기를 쓰고 (해석할 수 없는 값 · 명시 태그도 받는다),
+    표준 밖 키의 값은 만들지 않는다 — 어느 쪽도 거절 사유가 아니다.
+    """
     loader = yaml.SafeLoader(text)
     try:
         node = loader.get_single_node()
         if node is None:
             return None
-        try:
-            document = loader.construct_document(node)
-        except (yaml.YAMLError, RecursionError):
-            raise
-        except Exception:  # noqa: BLE001
-            # 생성자 예외는 닫힌 집합이 아니고 메시지가 값을 싣는다 —
-            # core/yamlio.py 와 같은 의도로 구성 단계만 받아 고정 사유로 바꾼다
-            raise_detached_violation(SKILL_FILE, "frontmatter value could not be constructed")
+        if not isinstance(node, yaml.MappingNode):
+            return _construct(loader, node)
+        loader.flatten_mapping(node)
+        document: dict[Any, Any] = {}
+        for key_node, value_node in node.value:
+            key = _construct(loader, key_node)
+            if not isinstance(key, Hashable):
+                raise yaml.YAMLError  # 매핑 키가 될 수 없는 값 — SafeLoader 와 같은 거절
+            if key not in STANDARD_FIELDS:
+                document[key] = None
+            elif key == "metadata" and isinstance(value_node, yaml.MappingNode):
+                document[key] = _metadata_as_written(loader, value_node)
+            else:
+                document[key] = _construct(loader, value_node)
+        return document
     finally:
         loader.dispose()
-    if isinstance(document, dict) and isinstance(node, yaml.MappingNode):
-        for key, value in node.value:
-            if key.value == "metadata" and isinstance(value, yaml.MappingNode):
-                document["metadata"] = _as_written(value, document["metadata"])
-    return document
 
 
-def _as_written(node: yaml.MappingNode, constructed: Any) -> Any:
+def _construct(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
+    try:
+        return loader.construct_object(node, deep=True)
+    except (yaml.YAMLError, RecursionError):
+        raise
+    except Exception:  # noqa: BLE001
+        # 생성자 예외는 닫힌 집합이 아니고 메시지가 값을 싣는다 —
+        # core/yamlio.py 와 같은 의도로 구성 단계만 받아 고정 사유로 바꾼다
+        raise_detached_violation(SKILL_FILE, "frontmatter value could not be constructed")
+
+
+def _metadata_as_written(loader: yaml.SafeLoader, node: yaml.MappingNode) -> Any:
     """``metadata`` 의 스칼라 값을 적힌 표기 그대로 — 숫자 · 불리언 · 날짜가 문자열이 된다.
 
     받아 온 skill 은 ``version: 1.0`` 처럼 따옴표 없이 적는 일이 흔하다. 컨테이너 값과 빈 값
-    (null), 문자열이 아닌 키는 그대로 두어 검증이 거절하게 한다.
+    (null), 문자열이 아닌 키는 그대로 만들어 검증이 거절하게 한다.
     """
-    if not isinstance(constructed, dict):
-        return constructed
+    loader.flatten_mapping(node)
+    if not all(isinstance(key, yaml.ScalarNode) and key.tag == _YAML_STR for key, _ in node.value):
+        return _construct(loader, node)
     written: dict[Any, Any] = {}
     for key, value in node.value:
-        if not (isinstance(key, yaml.ScalarNode) and key.tag == _YAML_STR):
-            return constructed
         if isinstance(value, yaml.ScalarNode) and value.tag != _YAML_NULL:
             written[key.value] = value.value
         else:
-            written[key.value] = constructed.get(key.value)
+            written[key.value] = _construct(loader, value)
     return written
 
 

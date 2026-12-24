@@ -1714,3 +1714,68 @@ def test_catalog_lists_a_pack_with_an_unconstructible_scalar_as_a_problem(tmp_pa
     assert listing.items == {"good": ("1.0.0",)}
     assert [problem.code for problem in listing.problems] == ["MOD_003"]
     assert "2026-13-45" not in listing.problems[0].message
+
+
+@pytest.mark.parametrize("scalar", UNCONSTRUCTIBLE_SCALARS)
+def test_load_metadata_unconstructible_scalar_is_kept_as_written(tmp_path, scalar):
+    """metadata 값은 YAML 이 해석하지 못해도 적힌 표기 그대로 받는다 (명시 태그는 무시)."""
+    make_pack(tmp_path, {"demo": skill_md(metadata="{v: " + scalar + "}")})
+
+    written = scalar.split(" ", 1)[1] if scalar.startswith("!!") else scalar
+    assert load(tmp_path).skills[0].frontmatter.metadata == {"v": written}
+
+
+def test_load_unknown_top_level_key_with_an_unconstructible_value_only_warns(tmp_path):
+    make_pack(tmp_path, {"demo": skill_md(released="2026-13-45")})
+
+    loaded = load(tmp_path)
+
+    assert loaded.skill_names == ("demo",)
+    assert "'released'" in loaded.warnings[0]
+
+
+def frontmatter(body: str) -> dict:
+    return parse_skill_md("---\nname: demo\ndescription: d\n" + body + "---\n")[0]
+
+
+def test_parse_metadata_alias_to_a_scalar_yields_its_raw_text():
+    document = frontmatter("metadata:\n  a: &x 1.10\n  b: *x\n")
+
+    assert document["metadata"] == {"a": "1.10", "b": "1.10"}
+
+
+def test_parse_metadata_alias_to_a_container_is_left_for_validation():
+    document = frontmatter("metadata:\n  a: &x [1, 2]\n  b: *x\n")
+
+    assert document["metadata"] == {"a": [1, 2], "b": [1, 2]}
+
+
+def test_parse_metadata_merge_key_expands():
+    document = frontmatter("x-base: &b {a: 1.0}\nmetadata:\n  <<: *b\n  c: 2.50\n")
+
+    assert document["metadata"] == {"a": "1.0", "c": "2.50"}
+
+
+def test_parse_metadata_block_and_quoted_scalars_keep_their_text():
+    document = frontmatter("metadata:\n  a: |\n    x\n    y\n  b: \"q 1\"\n  c: '2026-13-45'\n")
+
+    assert document["metadata"] == {"a": "x\ny\n", "b": "q 1", "c": "2026-13-45"}
+
+
+def test_parse_metadata_null_and_non_string_key_are_left_for_validation():
+    assert frontmatter("metadata:\n  a:\n")["metadata"] == {"a": None}
+    assert frontmatter("metadata:\n  1: x\n")["metadata"] == {1: "x"}
+
+
+def test_parse_standard_field_unconstructible_value_is_a_detached_violation():
+    with pytest.raises(SkillViolation) as exc_info:
+        frontmatter("compatibility: 2026-13-45\n")
+
+    assert "2026" not in f"{exc_info.value.problem} {exc_info.value}"
+
+
+def test_parse_unhashable_top_level_key_is_not_valid_yaml():
+    with pytest.raises(SkillViolation) as exc_info:
+        frontmatter("[a, b]: x\n")
+
+    assert exc_info.value.problem == "frontmatter is not valid YAML"
