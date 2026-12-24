@@ -4,11 +4,15 @@
 # 에이전트별 이미지는 이 base 를 FROM 으로 확장하고 manifest 와 추가 의존성만
 # 얹는다. agentd 는 여기에 이미 들어있다.
 ARG BASE_TAG=0.1.0
+FROM aaestro/runtime-wheels:${BASE_TAG} AS wheels
 FROM aaestro/runtime-common:${BASE_TAG}
 
 # 에이전트 몫 (a2a · mcp · 모델 SDK) 만 더한다 — langgraph · docker 같은 control plane 의존은 없다 (#433)
 USER root
-RUN pip install "$(ls /wheels/aaestro-*.whl)[agent]"
+RUN --mount=type=bind,from=wheels,source=/wheels,target=/wheels \
+    --mount=type=bind,source=deployments/docker,target=/src/docker \
+    pip install "$(ls /wheels/aaestro-*.whl)[agent]" \
+    && python /src/docker/prune_image_sources.py agent
 
 ENV AAESTRO_MANIFEST=/app/manifest.yaml
 

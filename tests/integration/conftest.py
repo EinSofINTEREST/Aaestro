@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections import Counter
 from pathlib import Path
@@ -13,11 +14,16 @@ import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 DOCKER_DIR = REPO_ROOT / "deployments" / "docker"
-COMMON_IMAGE = "aaestro/runtime-common:0.1.0"
-BASE_IMAGE = "aaestro/agent-base:0.1.0"
-EGRESS_IMAGE = "aaestro/egress-proxy:0.1.0"
-MEMORY_IMAGE = "aaestro/memory-service:0.1.0"
-ECHO_IMAGE = "aaestro/agent-echo:0.1.0"
+# 병렬 작업이 정지 중인 스택의 태그를 덮어쓰지 않게 태그를 바꿀 수 있다 — CI 는 기본값
+IMAGE_TAG = os.environ.get("AAESTRO_TEST_IMAGE_TAG", "0.1.0")
+WHEELS_IMAGE = f"aaestro/runtime-wheels:{IMAGE_TAG}"
+COMMON_IMAGE = f"aaestro/runtime-common:{IMAGE_TAG}"
+BASE_IMAGE = f"aaestro/agent-base:{IMAGE_TAG}"
+EGRESS_IMAGE = f"aaestro/egress-proxy:{IMAGE_TAG}"
+MEMORY_IMAGE = f"aaestro/memory-service:{IMAGE_TAG}"
+CHANNEL_IMAGE = f"aaestro/channel-gateway:{IMAGE_TAG}"
+ECHO_IMAGE = f"aaestro/agent-echo:{IMAGE_TAG}"
+BASE_TAG_ARGS = ("--build-arg", f"BASE_TAG={IMAGE_TAG}")
 BUILD_TIMEOUT_S = 900
 
 # 태그별 빌드 횟수 — 중복 빌드가 돌아오면 요약에서 드러난다
@@ -59,7 +65,14 @@ def _reset_sse_exit_flag() -> None:
 
 
 @pytest.fixture(scope="session")
-def common_image() -> str:
+def wheels_image() -> str:
+    """프레임워크 휠 스테이지 (#434) — 역할 이미지가 마운트로만 읽는다."""
+    build_image(WHEELS_IMAGE, "runtime-common.Dockerfile", "--target", "wheels")
+    return WHEELS_IMAGE
+
+
+@pytest.fixture(scope="session")
+def common_image(wheels_image: str) -> str:
     """역할 이미지 셋의 공통 바탕 (#433) — 로컬에 없으면 Docker 가 pull 을 시도해 죽는다."""
     build_image(COMMON_IMAGE, "runtime-common.Dockerfile")
     return COMMON_IMAGE
@@ -68,28 +81,35 @@ def common_image() -> str:
 @pytest.fixture(scope="session")
 def base_image(common_image: str) -> str:
     """지금 소스로 base 를 굽는다 — 옛 이미지면 고치기 전 agentd 를 검증하게 된다."""
-    build_image(BASE_IMAGE, "agent-base.Dockerfile")
+    build_image(BASE_IMAGE, "agent-base.Dockerfile", *BASE_TAG_ARGS)
     return BASE_IMAGE
 
 
 @pytest.fixture(scope="session")
 def egress_image(common_image: str) -> str:
     """이그레스 프록시 이미지 — runtime-common 위에 굽는다."""
-    build_image(EGRESS_IMAGE, "egress-proxy.Dockerfile")
+    build_image(EGRESS_IMAGE, "egress-proxy.Dockerfile", *BASE_TAG_ARGS)
     return EGRESS_IMAGE
 
 
 @pytest.fixture(scope="session")
 def memory_image(common_image: str) -> str:
     """Memory Service 이미지 — runtime-common 위에 굽는다."""
-    build_image(MEMORY_IMAGE, "memory-service.Dockerfile")
+    build_image(MEMORY_IMAGE, "memory-service.Dockerfile", *BASE_TAG_ARGS)
     return MEMORY_IMAGE
+
+
+@pytest.fixture(scope="session")
+def channel_image(common_image: str) -> str:
+    """채널 게이트웨이 이미지 — runtime-common 위에 굽는다."""
+    build_image(CHANNEL_IMAGE, "channel-gateway.Dockerfile", *BASE_TAG_ARGS)
+    return CHANNEL_IMAGE
 
 
 @pytest.fixture(scope="session")
 def echo_image(base_image: str) -> str:
     """echo 이미지 — base 위에 굽는다."""
-    build_image(ECHO_IMAGE, "agent-echo.Dockerfile", "--build-arg", "BASE_TAG=0.1.0")
+    build_image(ECHO_IMAGE, "agent-echo.Dockerfile", *BASE_TAG_ARGS)
     return ECHO_IMAGE
 
 
