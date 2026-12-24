@@ -10,7 +10,14 @@ from __future__ import annotations
 import pytest
 
 from aaestro.agentd.telemetry import SOURCE_MCP, SOURCE_SKILLSET, tool_source
-from aaestro.core.tools import MCP_TOOL_PREFIX, is_mcp_tool, namespaced, split_namespaced
+from aaestro.core.tools import (
+    MCP_TOOL_PREFIX,
+    decode_run_header,
+    encode_run_header,
+    is_mcp_tool,
+    namespaced,
+    split_namespaced,
+)
 
 
 @pytest.mark.parametrize(
@@ -111,3 +118,15 @@ def test_a_malformed_task_claim_decodes_to_nothing(value):
     from aaestro.core.tools import decode_task_claim
 
     assert decode_task_claim(value) is None
+
+
+@pytest.mark.parametrize("run_id", ["run-1", "실행 1", "a b", "50%", "a/b", "😀"])
+def test_run_header_round_trips_the_encoded_value(run_id):
+    assert decode_run_header(encode_run_header(run_id)) == run_id
+
+
+@pytest.mark.parametrize(
+    "value", ["%41", "%ed%95%9c", "%", "%G1", "%FF", "실행", "a b", "a/b", "a%2"]
+)
+def test_decode_run_header_rejects_non_canonical_input(value):
+    assert decode_run_header(value) is None

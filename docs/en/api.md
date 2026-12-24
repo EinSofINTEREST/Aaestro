@@ -2325,7 +2325,9 @@ In registry mode:
   run-scope aliases the run's start-time snapshot declares, offers those as `run:<run_id>:<alias>`,
   and then decides each one like any other space — `rw` while the run is live, `ro` once it has
   ended. A `direct-` run, an unknown run and a non-node get no run and no run space; while the
-  registry is unreachable with nothing cached, neither. Identity is checked first; a header that
+  registry is unreachable with nothing cached, neither. The header value is the run id in canonical
+  UTF-8 percent-encoding (`quote(run_id, safe="")`, so non-ASCII ids fit in a header); anything else
+  is `400` with `VAL_002` (`reason: not_percent_encoded`). Identity is checked first; a decoded id that
   is not an identifier (empty, longer than 128 characters, unprintable, surrounding whitespace) is
   then `400` with `VAL_002` (`details` names the header and the reason, not the value). An entry's
   `source.run_id` is the header's run only when the registry says the agent is a node of it —

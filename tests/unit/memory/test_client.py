@@ -74,8 +74,9 @@ async def test_the_run_header_is_carried_per_call_only():
         await access.search("q")
         await access.search("q", run_id="direct-9")
         await access.spaces(run_id="run-2")
+        await access.search("q", run_id="실행 1/%")
 
-    assert seen == ["run-1", None, None, "run-2"]
+    assert seen == ["run-1", None, None, "run-2", "%EC%8B%A4%ED%96%89%201%2F%25"]
 
 
 def test_the_client_holds_no_run():

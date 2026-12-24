@@ -17,6 +17,7 @@ from pydantic import ValidationError
 
 from aaestro.core.agent import DIRECT_RUN_PREFIX
 from aaestro.core.errors import AaestroError, AaestroErrorPayload, ErrorCategory, ErrorCode
+from aaestro.core.tools import encode_run_header
 from aaestro.memory.entry import MemoryEntry, draft_from, search_filter_from
 from aaestro.memory.recall import (
     ScoredEntry,
@@ -241,7 +242,9 @@ class HttpMemoryAccess:
                 json=payload,
                 headers={
                     "authorization": f"Bearer {self.token}",
-                    **({MEMORY_RUN_HEADER: run_id} if run_id is not None else {}),
+                    **(
+                        {MEMORY_RUN_HEADER: encode_run_header(run_id)} if run_id is not None else {}
+                    ),
                 },
             )
         except httpx.HTTPError as err:

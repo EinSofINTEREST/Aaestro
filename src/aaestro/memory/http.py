@@ -32,6 +32,7 @@ from aaestro.access.model import target_is_valid
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.core.manifest import MemoryMode
+from aaestro.core.tools import decode_run_header
 from aaestro.http_errors import (
     ErrorBoundary,
     request_validation_error,
@@ -395,8 +396,15 @@ def create_app(
 
             async def admit_then_run(request: Request) -> Response:
                 presented = _bearer(request)
-                run_id = request.headers.get(MEMORY_RUN_HEADER)
-                problem = identifier_problem(run_id) if run_id is not None else None
+                header = request.headers.get(MEMORY_RUN_HEADER)
+                run_id = decode_run_header(header) if header is not None else None
+                problem = (
+                    "not_percent_encoded"
+                    if header is not None and run_id is None
+                    else identifier_problem(run_id)
+                    if run_id is not None
+                    else None
+                )
                 # 신원이 먼저다 — 헤더가 틀려도 신원이 없으면 같은 MEM_001 (09 Access Enforcement 7)
                 declared = await entrance.admit(presented, None if problem else run_id)
                 if problem is not None:
