@@ -2,8 +2,9 @@
 
 한국어 | **[English](../en/channels.md)**
 
-채널 게이트웨이는 메신저 (Slack, Telegram) 를 Aaestro 에 잇는다. 허용된 대화의 메시지 하나가
-그래프 run 이나 에이전트 직접 호출을 시작하고, 에이전트의 답은 그 대화로 돌아간다. 규칙 수준의
+채널 게이트웨이는 메신저 (Slack, Telegram) 를 Aaestro 에 잇는다. 대화 (스레드 · 토픽 · chat 전체) 하나는
+control plane **세션** (로그인 세션 · MCP 세션이 아니다) 하나에 묶이고, 허용된 대화의 메시지는 그 세션에
+전달돼 그래프 run 이나 에이전트 직접 호출을 시작한다. run 결과와 에이전트의 답은 그 대화로 돌아간다. 규칙 수준의
 문구는 [`.claude/rules/03-protocol-integration.md`](../../.claude/rules/03-protocol-integration.md)
 에 있고, 이 문서는 운영자 안내다.
 
@@ -16,13 +17,13 @@
 - 플랫폼 자격 (Slack 토큰, Telegram 봇 토큰) 은 이 프로세스만 쥔다. 에이전트 · control plane ·
   선언 파일에는 값이 없다 — 선언은 환경 변수 키 이름만 적고, 프로세스가 그것을 읽는다.
 - control plane 에는 **채널 범위 토큰** 으로 정해진 몇 라우트만 닿는다 (5절). 에이전트 컨테이너와는
-  직접 통신하지 않고, 직접 호출도 control plane 의 direct invoke 라우트를 거친다.
+  직접 통신하지 않고, 모든 메시지는 이력 · 큐 · run 을 쥔 control plane 의 세션 라우트를 거친다.
 - 메시지 본문은 신뢰하지 않는 입력이다 (8절).
 
 ```
-Slack / Telegram ──▶ 게이트웨이 ──▶ control plane ──▶ 그래프 run   (POST /v1/runs)
-                          ▲                      └──▶ 에이전트     (POST /v1/agents/{name}/invoke)
-                          └──────── 응답 (direct invoke 만) ◀──────┘
+Slack / Telegram ──▶ 게이트웨이 ──▶ control plane ──▶ 그래프 run   (POST /v1/sessions/{id}/messages)
+                          ▲                      └──▶ 에이전트     (같은 라우트, direct 태스크)
+                          └── run 결과 · 에이전트 답 (세션과 run 을 폴링) ◀──┘
 ```
 
 ## 2. 채널 선언
@@ -51,8 +52,11 @@ spec:
       target:
         graph: research-pipeline
         input_key: query
+        history_key: history      # optional — the conversation so far is sent under this key
+        history_turns: 20         # optional — keep this many recent turns, fold the rest
         result_key: report        # state field sent back when the run completes
       deliver: [run_result, run_failed]
+      followup: steer             # what a message does while a run is in progress
     - match: {direct: true}       # direct messages to the bot
       target:
         agent: researcher
@@ -103,11 +107,16 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `spec.bindings[]` | 하나 이상. `match` 가 대화를 고르고 `target` 이 메시지가 시작할 일을 정한다 |
 | `match.chat` | 플랫폼 chat id (Slack 채널 id, Telegram chat id) |
 | `match.direct` | `true` — 다이렉트 대화. 바인딩마다 `chat` / `direct` 중 정확히 하나 |
-| `target.graph` / `target.agent` | 정확히 하나. 그래프는 run 을 시작하고, 에이전트는 직접 호출한다 |
+| `target.graph` / `target.agent` | 정확히 하나. 그래프는 턴마다 run 을 시작하고, 에이전트는 턴마다 직접 호출한다 |
 | `target.deployment` | 선택. 제출하거나 호출할 배포 id |
 | `target.input_key` | 필수. 메시지 본문이 이 입력 키의 값으로 간다 |
+| `target.history_key` | 선택. 세션의 앞선 턴 (이어받은 뒤에는 이어받은 몫 포함) 이 이 키 아래 목록으로 간다. `input_key` 와 달라야 한다 |
+| `target.history_turns` | 선택, 1..1000, `history_key` 필요. 최근 이만큼의 턴만 보낸다. `compactor` 가 있으면 그보다 오래된 턴을 요약으로 접어 함께 보내고, 없으면 뺀다 |
+| `target.compactor` / `target.compactor_template` | 선택, 함께, `history_key` 필요. 요약을 쓰는 에이전트와 그 promptset 템플릿 |
+| `target.idle_close_s` | 선택, 0 초과 (초). 이만큼 조용한 세션은 control plane 이 닫고 새 세션이 이어받는다 (3절 5) |
 | `target.reply_key` | 선택, 에이전트 대상만. 이 출력 키의 값을 대화로 돌려보낸다 |
 | `target.result_key` | 선택, 그래프 대상만. `deliver: [run_result]` 가 돌려보내는 최종 state 필드 |
+| `followup` | 선택, `new_run` (기본) · `steer` · `ignore`. 세션에 진행 중인 run 이 있을 때 메시지가 하는 일 (아래). 에이전트 대상은 `new_run` 만 받는다 |
 | `deliver` | 선택, 그래프 대상만, 기본 `[]`. 게이트웨이가 제출한 run 이 끝났을 때 돌려보낼 것: `run_result` (`target.result_key` 필요) · `run_failed` (3절 9) · `approval_request` — 승인 게이트 알림 (10) |
 | `spec.users.allow` | 채널을 쓸 수 있는 플랫폼 사용자 id. 빈 목록은 아무도 허용하지 않는다 |
 | `spec.users.approvers` | 선택, 기본 `[]`. 게이트 알림의 승인 · 반려 버튼을 누를 수 있는 사용자. `allow` 의 부분집합이어야 하고 중복은 안 된다. 비어 있으면 알림에 버튼이 없다 |
@@ -134,30 +143,59 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 2. 보낸 사람이 `users.allow` 에 있어야 한다. 아니면 아무것도 돌려보내지 않고 로그 (`CHAN_001`,
    `text_chars` 만 — 본문은 싣지 않는다) 만 남기고 `denied` 로 센다.
 3. 처음 맞는 바인딩이 대상을 정한다.
-4. **그래프 대상** — 메시지마다 **새 run** 이다. run id 는 결정적이다: `ch-` + `sha256(<채널 이름> NUL
-   <delivery key>)` 의 앞 32 hex 문자. 같은 메시지를 다시 제출하면 control plane 이 `GRAPH_006` 으로
-   거절하고, 이미 제출된 것으로 센다. 입력은 `{<input_key>: <메시지 본문>}` 이다.
+4. **세션.** 게이트웨이는 대화를 control plane 세션에 묶는다. 키는 adapter 가 메시지에서 만드는 `session_key` 다:
+   - Slack 스레드 · Telegram 포럼 토픽은 그 자체가 세션이다 (`<채널>:<thread_ts>`, `<chat>:<message_thread_id>`).
+   - 스레드가 없는 대화는 chat 전체다 — Telegram chat · DM, Slack 최상위 DM.
+   - Slack 채널의 최상위 메시지는 스레드의 뿌리가 되므로 자기 세션 (`<채널>:<ts>`) 을 열고, 그 스레드의 답이 이어간다.
+
+   게이트웨이가 쥐는 것은 `(채널, session_key) → 세션 id` 매핑뿐이다. 이력 · 큐 · 요약 · run 은 control plane
+   소관이다 (`GET /v1/sessions/{id}`). 첫 메시지는 세션을 만들고 (`POST /v1/sessions`, 바인딩의 `target`)
+   **매핑을 메시지를 보내기 전에 쓴다** — 그 사이에 죽으면 빈 세션 하나가 남고 재처리는 새 세션에 한 번 보낸다.
+   메시지는 플랫폼 메시지에서 유도한 `message_id` (`ch-` + `sha256(<채널 이름> NUL <delivery key>)` 의 앞 32 hex
+   문자) 로 `POST /v1/sessions/{id}/messages` 에 간다 — 재전달 · 재시작은 이미 있는 턴으로 답을 받고
+   **run 이 두 번 뜨지 않는다.** `by` 는 `channel:<채널 이름>:<플랫폼 사용자 id>` 다. run 입력은
+   `{<input_key>: <메시지 본문>}` 이고, 선언했으면 `<history_key>` (앞선 턴) 가 더해진다. 대상 배포는 이렇게 정해진다:
    - `target.deployment` 가 있으면 그 배포로 간다.
-   - 없으면 배포 목록을 읽어 그 그래프의 `ready` 또는 `degraded` 배포가 **정확히 하나** 여야 한다.
-     없거나 여럿이거나, `target.deployment` 가 없는 배포면 대상 없음이다 (6 참조).
-5. **에이전트 대상** — control plane 의 direct invoke 로 에이전트를 부른다 (`target.deployment` 가
-   있으면 `?deployment=`). 여기서 `NF_001` · `RT_010` 이 나면 대상 없음이다 (6 참조). 태스크가 완료되고 `reply_key` 가 있으면 그 키의 출력 값을 같은 대화로
-   돌려보낸다 (Slack: 원래 스레드에, Telegram: 원 메시지에 대한 답장으로). 문자열이 아닌 값은 JSON 으로
-   보내고 본문은 3500자와 플랫폼 메시지 한도 안에서 자르고 끝에 `(truncated)` 를
-   붙인다. `reply_key` 가 없거나 출력에 그 키가 없으면 응답이 없다 (키가 없는 경우는 경고 로그).
-6. **대상 없음.** 대상 배포의 존재는 기동 때가 아니라 메시지를 넘기는 시점에 확인한다 (배포는 나중에 뜰
-   수 있다). 없으면 — 그래프 대상은 제출에 대한 control plane 의 `NF_001` · `RT_010` 이거나 배포 목록의 일치가 0개 또는 여럿,
-   에이전트 대상은 direct invoke 의 `NF_001` · `RT_010` — 게이트웨이는 그 대화에 고정 문구
+   - 없으면 control plane 이 그 그래프 (또는 에이전트) 의 `ready` 또는 `degraded` 배포가 **정확히 하나** 여야 한다.
+     없거나 여럿이거나, `target.deployment` 가 없는 배포면 대상 없음이다 (7 참조). 배포를 고르지 않은 바인딩의 세션은
+     만들 때의 배포에 묶인다. 그 배포가 사라지면 (`NF_001` · `RT_010`) **graph** 바인딩은 지금 준비된 배포로 새 세션을 한 번 연다.
+     에이전트 바인딩은 에이전트가 배포되지 않은 동안 세션을 그대로 두고 대상 없음 안내만 보낸다 (7).
+
+   **같은 대화** 의 메시지는 큐에서 꺼낸 순서대로 처리하고, 서로 다른 대화는 병렬이다. 순서는 게이트웨이 프로세스
+   하나 안에서만 지킨다 — 게이트웨이 둘 사이의 순서는 보장하지 않는다.
+5. **run 진행 중의 메시지와 이어받기.** 세션의 진행 중 run 은 하나이고, 그동안 온 메시지는 바인딩의 `followup` 을 따른다:
+   - `new_run` (기본) — 메시지를 큐에 넣고 현재 run 이 끝나면 다음 run 이 된다. 게이트웨이는 큐에서 기다리는 턴을
+     지켜보다가 run 이 채널 토큰에 보인 뒤에만 run 감시로 옮긴다 (control plane 은 턴에 run id 를 쓴 뒤 run 기록을 만든다).
+   - `steer` — 진행 중 run 에 메시지를 넘긴다 (다음 턴 경계에서 접수 — 반영 보장은 아니다). 게이트웨이는
+     `Your message was passed to the task in progress.` 로 답한다. run 이 받을 수 없으면 (승인 대기 · 노드 사이 ·
+     미지원) 새 run 으로 **시작하지 않고** `The task in progress cannot take your message right now; it was not started as a new request.` 로 답한다.
+   - `ignore` — 메시지를 기록하고 버린다. 안내는 없다.
+
+   `idle_close_s` 가 지나도록 활동이 없던 세션은 control plane 이 닫고, 메시지는 이어받는 세션에 들어간다
+   (응답의 `session_id`). 매핑된 것과 다르면 게이트웨이가 매핑을 옮긴다. 닫힌 세션은 `compactor` 를 선언했으면
+   요약되고, 새 세션은 그 요약 (또는 앞 세션의 마지막 몇 턴) 을 `history_key` 에 싣는다. 이어받는 세션 없이 닫혔거나
+   (채널 토큰에게 모르는 세션이라 닫혀 있는 경우 포함) 한 세션에 보내면 게이트웨이가 새 세션을 한 번만 열어 거기로 보낸다.
+6. **답.** 그래프 대상의 run 결과는 9 와 같이 전달한다. 에이전트 대상은 턴마다 direct 태스크이고, 턴이 done 이
+   되면 게이트웨이가 세션에서 답을 읽는다 — 그 run 의 assistant 턴이고 `reply_key` 의 출력 값으로 만든다. 확인은
+   폴링 (처음 5초 주기, 이후 9 처럼 느려진다) 이라 답이 폴링 간격만큼 늦을 수 있다. 본문은 3500자와 플랫폼 메시지
+   한도 안에서 자르고 끝에 `(truncated)` 를 붙인다 (문자열이 아닌 출력 값은 control plane 이 이미 JSON 글로
+   바꿨다. Slack: 원래 스레드에 — 스레드 밖 다이렉트 메시지는 chat 전체가 한 세션이라 최상위로 답한다. Telegram: 원 메시지에 대한 답장으로). 빈 답과 실패한 태스크는 구분되지 않는다 —
+   둘 다 8 의 실패 안내를 보낸다. `reply_key` 가 없으면 응답이 없다.
+7. **대상 없음.** 대상 배포의 존재는 기동 때가 아니라 메시지를 넘기는 시점에 확인한다 (배포는 나중에 뜰
+   수 있다). 없으면 — control plane 이 세션 생성 또는 메시지에 `NF_001` · `RT_010` 으로 답한다 — 게이트웨이는 그 대화에 고정 문구
    `The target of this channel is not deployed right now.` 만 보내고 (control plane 의 것은 싣지 않고,
    재전송 없음), 경고 로그 `channel target is not deployed` (`target_kind`: `graph` | `agent`,
    `error_code`) 를 한 번 남기며 `aaestro_channel_messages_total{direction="inbound", status="failed"}`
    로 센다. 그래프 대상도 이 경우에는 안내를 보낸다.
-7. 에이전트 태스크 (또는 호출 자체) 가 실패하면 그 메시지가 온 chat (그룹 바인딩이면 그룹) 으로 짧은 안내 `The request could not be completed
+8. **실패.** control plane 이 메시지를 접수했을 수 있는 실패 (retryable 이면 카테고리와 무관, 응답 timeout 포함) 는 같은
+   `message_id` 로 재시도한다. 재시도를 다 쓰면 메시지를 실패로 **닫지 않고** 안내 없이 `pending` 으로 둔다 (ERROR
+   `channel message not confirmed, message left pending`). 다음 재시작이 다시 처리한다. 영구 오류만 실패다. 에이전트 대상이거나
+   `deliver: [run_failed]` 를 선언한 그래프 바인딩이면 그 메시지가 온 chat (그룹 바인딩이면 그룹) 으로 짧은 안내 `The request could not be completed
    (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
-   details · 본문 — 은 보내지 않는다. 그 밖의 그래프 실패는 안내를 보내지 않는다.
-8. 결과와 무관하게 메시지는 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
-9. **run 결과** (#1081). 바인딩이 `deliver` 를 선언하면 제출한 run (control plane 에 이미 있던 run,
-   `GRAPH_006` 도) 을 지켜볼 목록에 기록한다. 별도 태스크가 지켜보는 run 마다 control plane 에
+   details · 본문 — 은 보내지 않는다 (대상 없음은 7 의 별도 안내). 다른 그래프 바인딩은 실패 안내를 보내지 않는다.
+   영구 실패는 결과와 무관하게 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
+9. **run 결과** (#1081). 바인딩이 `deliver` 를 선언하면 메시지의 run (control plane 에 이미 있던 run,
+   재처리도) 을 지켜볼 목록에 기록한다. 별도 태스크가 지켜보는 run 마다 control plane 에
    `GET /v1/runs/{run_id}` 를 묻는다 — 감시를 시작하고 첫 1분은 5초 주기, 그 뒤는 간격을 두 배씩 (10 · 20 · 40초,
    최대 60초) 늘려 끝나지 않는 run (service run · 긴 승인 대기) 을 매 주기 묻지 않는다. 수신 · 기록 · 제출은 이 태스크와 따로 돌고, 조회 실패는 로그
    (WARN `channel run delivery check failed`, `error_code`) 를 남기고 다음 주기에 다시 묻는다. control
@@ -192,23 +230,19 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
       결정 · 대기 아님) 이면 `This approval has already been decided.` 를 보낸다. 그 밖의 실패는 로그
       (코드만) 와 `failed` 계수만 남고 응답이 없다. 버튼은 `edit` 를 제공하지 않는다.
 
-> **아직 구현되지 않음 (#367):** 같은 스레드의 후속 메시지는 진행 중인 run 을 steer 하지 않고 또 하나의
-> run 을 시작한다.
-
 ## 4. 전달 보장
 
 - **최소 한 번 수신 + 중복 제거.** inbox 키는 (채널, 플랫폼 메시지 id) 다. adapter 는 게이트웨이가
   기록한 뒤 **다음** receive 호출에서야 플랫폼에 확인한다. 기록이 실패하면 게이트웨이는 다시
   받지 않고 멈춘다.
-- **재시작 복구.** 저장소에 `pending` 으로 남은 메시지는 재시작 뒤 다시 처리한다. 그래프 제출은 멱등
-  (같은 run id) 이다. direct invoke 는 **at-most-once** 다: 호출 전에 메시지를 `invoking` 으로
-  표시하고, 재시작이 그 표시가 남은 메시지를 만나면 에이전트를 다시 부르지 않고 먼저 닫은 뒤 대화에 실패 안내를
-  많아야 한 번 보낸다. 대가: 표시 뒤 호출 전에 죽어도 그 메시지는 처리되지 않는다 (안내만 간다). 닫지 못하면
-  안내를 보내지 않고 다음 재시작이 다시 시도한다. 닫은 뒤 안내 전에 죽거나 안내 전송이 실패하면 안내가
-  유실된다. 표시를 쓰지 못하면 아무것도 부르지 않고 메시지는 `pending` 으로 남아 다음 재시작이 처리한다.
-- **재시도.** 배포 목록 읽기와 run 제출은 일시적 네트워크 실패를 재시도한다 (세 번). direct invoke 와
-  응답 전송은 재시도하지 않는다. 응답 실패는 로그와 지표 (`outbound`/`failed`) 로 남고, 처리한
-  메시지를 되돌리지 않는다.
+- **재시작 복구.** 저장소에 `pending` 으로 남은 메시지는 재시작 뒤 다시 처리한다. 메시지는 control plane 에서
+  **멱등** 이다: `message_id` 가 플랫폼 메시지에서 유도되므로 다시 보내면 이미 있는 턴으로 답이 오고 run (또는
+  direct 태스크) 이 두 번 뜨지 않는다. 대화 → 세션 매핑은 메시지를 보내기 전에 쓴다. 매핑을 쓰지 못하거나 메시지가
+  들어간 뒤 감시 (아래) 를 기록하지 못하면 메시지를 `pending` 으로 둔다 (ERROR `channel session not recorded,
+  message left pending` / `channel delivery not recorded, message left pending`). 다음 재시작이 같은 세션에 다시 보낸다.
+- **재시도.** 세션 만들기와 메시지 보내기는 retryable 실패를 카테고리와 무관하게 재시도한다 (세 번 — `message_id` 가 반복을
+  안전하게 한다. 응답을 잃은 시도가 만든 세션은 빈 채 남는다). 다 쓰면 메시지는 `pending` 으로 남는다 (8). 응답 · 안내 전송은 재시도하지 않는다. 응답 실패는
+  로그와 지표 (`outbound`/`failed`) 로 남고, 처리한 메시지를 되돌리지 않는다.
 - **게이트 알림도 at-most-once 다.** 보내기 전에 알림 행 (`gate_notices`) 을 쓴다. 플랫폼이 받지 않은 것이
   확실한 실패만 다음 조회 주기에 다시 보내고, 그 게이트가 아직 run 의 대기 게이트일 때만이다.
 - **run 결과는 at-most-once 다.** 게이트웨이는 보내기 **전에** 그 run 을 저장소에 `sending` 으로 쓴다.
@@ -217,11 +251,10 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   — 만 다음 조회 주기에 다시 보낸다 (1분 넘게 지켜본 run 은 최대 60초 늦을 수 있다). 그 밖의 실패 (timeout, 요청이 나간 뒤의 오류) 는 로그 (WARN
   `channel run delivery failed`, `kind` · `error_code` · `cause` · `retried`) 와 지표 (`outbound`/`failed`)
   로만 남고 다시 보내지 않는다.
-- 제출이 접수된 run 의 기록 (대화 → run 매핑이나 감시) 이 실패하면 메시지를 done 으로 닫지 않고 `pending`
-  으로 둔다 (ERROR `channel run not recorded, message left pending`, `run_id` · `error_code`). 다음 재시작이
-  같은 run id 로 다시 제출해 `GRAPH_006` 을 받고 그때 감시를 기록한다.
-- 저장소는 중복 제거용 delivery key, 대화 → run 매핑, run 전달 행을 계속 보관한다. 메시지 본문은 done 이
-  되면 지운다.
+- **에이전트 답도 at-most-once 다.** 보내기 전에 `turn_watches` 행을 `sending` 으로 쓰고, 다시 보내는 규칙은
+  run 결과와 같다.
+- 저장소는 중복 제거용 delivery key 와 대화 → 세션 매핑을 보관한다. 무엇을 정리하는지는 9절을 본다. 메시지
+  본문은 done 이 되면 지운다.
 
 ## 5. 실행
 
@@ -283,17 +316,29 @@ volumes:
 | `AAESTRO_LOG_LEVEL` / `AAESTRO_LOG_FORMAT` | 아니오 | 로그 레벨 (기본 `INFO`) 과 형식 (기본 `json`, 다른 값은 콘솔용 pretty 출력) |
 | 선언한 `secrets.app` / `secrets.bot` 키 | 예 | 플랫폼 자격. 빠지면 `CFG_002` 로 기동이 멈춘다 (키 이름만 싣는다) |
 
+**세션 이전 게이트웨이에서 올릴 때 (#1166).** 저장소 스키마가 바뀌었고 (inbox `conversation_key` →
+`session_key`, `conversations` 표는 `sessions` · `turn_watches` 로) 이전 도구는 없다: 게이트웨이를 멈추고
+**저장소 파일을 지운** 뒤 (`AAESTRO_CHANNEL_STORE` 의 경로, 이미지에서는 `/var/lib/aaestro/channels.db`) 새 것을
+띄운다. 옛 파일에 `pending` 으로 남은 메시지는 사라지고 옛 delivery key 의 중복 제거는 처음부터 다시 시작한다. control plane 을 먼저
+올린다 — 게이트웨이는 세션 라우트와 좁아진 채널 범위가 필요하다.
+
 ### 채널 토큰
 
 control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHESTRATOR__CHANNEL_TOKEN`) 을
 정하고 같은 값을 게이트웨이에 `AAESTRO_CHANNEL_TOKEN` 으로 준다. 이 토큰은 아래 라우트에만 닿고, 다른
 라우트는 `401` 이다:
 
-- `GET /v1/deployments`
-- `POST /v1/runs`
-- `POST /v1/agents/{name}/invoke`
+- `POST /v1/sessions` — 세션은 채널이 만든 것으로 기록된다 (`created_by`)
 
-그리고 **채널이 직접 제출한 run** (run 기록의 `submitted_by=channel`) 에 한해:
+그리고 **채널이 직접 만든 세션** 에 한해:
+
+- `GET /v1/sessions/{session_id}`
+- `POST /v1/sessions/{session_id}/messages`
+
+운영자의 세션 · 모르는 id · 형식이 틀린 id 에 부르면 채널 토큰이 닿지 않는 다른 라우트와 같은 `401` 이다 —
+세션이 있는지 드러나지 않는다 (control plane 은 WARN `channel session access refused` 를 남긴다). 세션 목록 · 닫기는 운영자 전용이다.
+
+그리고 **채널이 직접 제출한 run** (run 기록의 `submitted_by=channel` — 채널 세션의 run 이 이것을 단다) 에 한해:
 
 - `GET /v1/runs/{run_id}`
 - `GET /v1/runs/{run_id}/gate`
@@ -303,19 +348,22 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 운영자가 제출한 run · 모르는 run · 기록이 없는 `direct-` run 에 이 넷을 부르면 채널 토큰이 다른 운영자
 라우트에서 받는 것과 같은 `401` 이다 — run 이 있는지 드러나지 않으므로 채널 토큰이 유출돼도 운영자의
 run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resume · fork · checkpoints 는 여전히 채널
-토큰에 닫혀 있다. 게이트웨이는 run 결과 (#1081) · 게이트 알림 (#1083) 에 앞의 둘을, 승인자 버튼에
+토큰에 닫혀 있다. **run 제출 (`POST /v1/runs`) · direct invoke (`POST /v1/agents/{name}/invoke`) · 배포 목록
+(`GET /v1/deployments`) 은 이제 운영자 전용이다** — 채널은 자기 세션을 통해서만 그래프 · 에이전트에 닿는다. 게이트웨이는
+모든 메시지와 에이전트 답에 세션 라우트를, run 결과 (#1081) · 게이트 알림 (#1083) 에 run 라우트의 앞 둘을, 승인자 버튼에
 결정 라우트를 쓴다. steer 는 아직 쓰지 않는다 (#1084).
 
-이 범위로도 할 수 있는 것: **어느** 배포에든 run 을 제출하고, run id 를 고르고, **어느** 에이전트든
-직접 호출하고, 컨테이너 id · 이미지 · 포트가 든 배포 목록을 본다. 게이트웨이 프로세스의 자격으로
-다룬다.
+이 범위로도 할 수 있는 것: control plane 이 세션 대상으로 받아 주는 **어느** 그래프 · 에이전트 (배포) 에든 세션을 만들고,
+자기 세션에 메시지를 보내 run 을 띄우고, 자기가 만든 세션의 턴을 읽는다. 배포 목록이나 운영자의 run 은 읽지 못한다.
+게이트웨이 프로세스의 자격으로 다룬다.
 
 규칙:
 
 - `orchestrator.control_token` · `orchestrator.access_enforcer_token` 과 **달라야** 한다. 같으면 설정
   로드가 실패한다.
-- 게이트웨이가 낸 run · direct 호출은 control plane 로그에 `submitted_by=channel` 로 남는다 (운영자
-  토큰은 `operator`). run 기록은 제출 주체 (`submitted_by`: `operator` | `channel`) 를 처음 기록 때
+- 게이트웨이가 만든 세션은 `created_by=channel` 로 기록되고, 그 세션의 graph run 은 run 기록과 control plane 로그에 `submitted_by=channel` 을 단다 (운영자
+  토큰은 `operator`). 에이전트 세션의 direct 태스크는 run 저장소에 남지 않고 로그에도 `submitted_by` 가 없다 — 누구 것인지는 세션의
+  `created_by=channel` 로 안다. run 기록은 제출 주체 (`submitted_by`: `operator` | `channel`) 를 처음 기록 때
   남기고 재개가 덮지 않는다. fork run 은 운영자 것 (fork 는 운영자 전용) 이고, 필드가 없던 옛 기록도
   운영자 것이다.
 - 결정 · steer 감사 로그 줄에는 `submitted_by` (run 의 제출 주체) 와 `requested_by` (`channel` |
@@ -339,7 +387,8 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
    `chat:write` 권한을 준다.
 3. 봇 이벤트 `message.channels`, `message.groups`, `message.im`, `message.mpim` 을 구독하고, 봇을
    들을 채널에 초대한다.
-4. 응답은 평문이고 (마크업 끔, `&` `<` `>` 이스케이프) 원래 스레드에 달린다.
+4. 응답은 평문이고 (마크업 끔, `&` `<` `>` 이스케이프) 원래 스레드에 달린다. 스레드 밖 다이렉트 메시지 (와 그 안의 버튼
+   눌림) 는 스레드가 아니라 최상위로 답한다: chat 전체가 한 세션이라 메시지 아래 스레드는 다른 세션이 되기 때문이다.
 5. 버튼 입력을 받으려면 앱 설정에서 **Interactivity & Shortcuts** 를 켠다 (Socket Mode 에서는 Request
    URL 이 필요 없다). 눌림은 `interactive` envelope 으로 오고 메시지와 같이 확인되며, 보낸 사용자가
    허용 목록에 있어야 한다 (아니면 `CHAN_001`). 버튼 라벨은 64자 (Slack 이스케이프 `&` `<` `>` 뒤에는
@@ -363,8 +412,8 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 - 지표: `aaestro_channel_messages_total{platform, direction, status}` — `direction` 은 `inbound` ·
   `outbound`, `status` 는 `completed` · `denied` · `failed` (`denied` 는 허용 목록 밖 사용자 또는 맞는
   바인딩 없음). 시리즈는 기동 때 미리 노출한다.
-- 로그 필드: 모든 줄에 `channel`, `platform`. 메시지 줄은 `chat`, `platform_user` 를 더하고 run 제출은
-  `run_id`, 에이전트 호출은 `agent` 를 더한다. 실패는 `error_code` 를 싣는다. 메시지 본문은 로그에
+- 로그 필드: 모든 줄에 `channel`, `platform`. 메시지 줄은 `chat`, `platform_user` 를 더하고 세션에 넘긴 메시지는
+  `session_id`, run 전달 줄은 `run_id` 를 더한다. 실패는 `error_code` 를 싣는다. 메시지 본문은 로그에
   싣지 않고 길이 (`text_chars`) 만 싣는다. run 결과 전송은 `outbound`/`completed` · `outbound`/`failed` 로
   센다. 그 줄은 `channel run delivered` · `channel run delivery failed` · `channel run ended, nothing to
   deliver` · `channel run delivery check failed` 이고 결과 값은 싣지 않는다.
@@ -372,7 +421,7 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
   limit, HTTP 429, retryable, 응답 전송은 재시도하지 않는다). 기동 거부: `CFG_001` (모르는 설정, 읽을
   수 없거나 없는 선언, 지원하지 않는 플랫폼, Telegram polling 충돌), `CFG_002` (자격 미설정 또는
   플랫폼이 거절). 저장소 실패는 `STOR_003`.
-- 감사: control plane 이 게이트웨이가 낸 run · direct invoke 를 `submitted_by=channel` 로 남긴다.
+- 감사: 게이트웨이가 만든 세션의 graph run 은 `submitted_by=channel` 을 달고, 세션은 `created_by=channel` 이다 (direct 태스크만 있는 에이전트 세션도 같다 — run 기록은 없다).
 
 ## 8. 보안 메모
 
@@ -385,15 +434,22 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 
 ## 9. 알려진 한계와 후속
 
-- 스레드 후속 메시지는 진행 중 run 을 steer 하지 않는다 (#367).
+- `steer` 후속 메시지는 control plane 의 세션에 넘겨지고 반영 여부는 run 이 정한다 (다음 턴 경계에서 접수, 보장 아님).
+  에이전트 대상은 `new_run` 후속만 받는다.
+- 세션 · 턴 · run 감시가 `401` (또는 `NF_001`) 로 답하면 사라진 것으로 보고 주기 끝에 그 감시를 닫는다. 채널 토큰 자체가 거절돼도
+  (틀리거나 바뀐 토큰) control plane 은 같은 `401` 로 답하므로 게이트웨이는 사라진 세션과 거절된 토큰을 구별하지 못한다.
+  한 주기의 답이 **전부** `401` 이면 토큰 문제로 보고 아무것도 닫지 않는다 (ERROR `channel token refused for every watch,
+  nothing closed`). `401` 이 아닌 답이 하나라도 있는 주기에만 `401` 감시를 닫는다. 한계: 감시가 하나뿐이면 사라진 run · 세션도
+  닫히지 않고 backoff 간격으로 계속 묻는다.
+- 에이전트의 답은 폴링으로 세션에서 읽으므로 태스크가 끝난 뒤 폴링 간격 (처음 5초, 최대 60초) 만큼 늦을 수 있다.
 - 지켜보는 service run 은 끝나지 않으므로 60초 간격으로 계속 지켜본다. 간격은 메모리에만 있어 게이트웨이를 재시작하면
   모든 run 을 다시 1분 동안 5초 주기로 묻는다. 그만큼 오래 지켜본 run 의 승인 알림 · 종료 전달 · 재전송은 최대 60초
   늦을 수 있다.
 - 승인 버튼은 승인 · 반려만 한다. 대화에서 state 를 고치는 `edit` 는 제공하지 않는다.
 - 끝난 행은 정리한다: 시작 직후와 이후 한 시간마다 7일이 지난 행을 지운다 — `done` inbox 행, `sent` / `failed` /
-  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다). 아직 처리되지 않은 (`pending` · `invoking`) 메시지의 run 전달 행은
-  그 메시지가 닫힐 때까지 남긴다 — 재시작이 같은 run id 로 다시 제출하기 때문이다. `pending` ·
-  `invoking` · `watching` · `retry` · `sending` 행과 `conversations` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
+  `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다), `sent` / `failed` / `closed` 턴 감시 행, 7일 동안 쓰이지 않은 `sessions` 매핑 행
+  (그 대화의 다음 메시지는 새 세션을 연다). 7일보다 오래 `pending` 으로 남은 메시지가 있으면 run 전달 · 턴 감시 행을 지우지 않는다 —
+  재시작이 같은 `message_id` 로 다시 보내기 때문이다. `pending` · `watching` · `retry` · `sending` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
   (Slack 봉투 재시도는 몇 분, Telegram 은 확인한 update 를 다시 주지 않고 확인 안 된 것도 최대 24시간만 둔다) 보다
   길어 지운 키의 메시지는 다시 오지 않는다. 그 창을 넘는 재전달은 새 메시지로 처리된다 (보장 밖).
 - `aaestro validate` 는 아직 채널 선언을 검사하지 않는다. 잘못된 선언은 게이트웨이가 기동 때 읽고
