@@ -236,6 +236,9 @@ class RunService:
     """run 별 재개 횟수 — 드라이버가 뜰 때 읽어 두고 실패 기록이 더 나중 시도를 건드리지 않게 본다.
     shortcut: 재개한 run 마다 정수 하나가 남는다 (지우지 않는다), 오래 사는 프로세스에서 커지면
     정리한다."""
+    on_run_ended: Callable[[str], Awaitable[None]] | None = None
+    """이 프로세스가 구동한 mission 드라이버가 끝날 때 (성공 · 실패, 취소 제외) run id 로 부른다 —
+    대화 세션이 큐를 바로 잇는다 (#1164). 예외는 WARN 으로 남기고 드라이버 결과를 바꾸지 않는다."""
 
     async def open(self) -> None:
         """Open the checkpointer this service owns and start the approval timeout sweeper.
@@ -1168,6 +1171,20 @@ class RunService:
         assert record is not None  # noqa: S101 — 바로 위에서 썼다
         return record
 
+    async def _notify_ended(self, run_id: str) -> None:
+        """`on_run_ended` 를 부른다 — 훅의 실패는 드라이버의 결과가 아니다."""
+        if self.on_run_ended is None:
+            return
+        try:
+            await self.on_run_ended(run_id)
+        except Exception as err:  # noqa: BLE001 — 훅 실패가 구동 결과를 바꾸지 않는다 (취소는 삼키지 않는다)
+            log.warning(
+                "run end hook failed",
+                run_id=run_id,
+                error_code=err.code if isinstance(err, AaestroError) else None,
+                exception_type=type(err).__name__,
+            )
+
     def _remember(self, run_id: str, result: RunResult) -> None:
         self.results[run_id] = result
         self.results.move_to_end(run_id)
@@ -1275,6 +1292,7 @@ class RunService:
                             exception_type=type(fail_err).__name__,
                         )
                 log.error("run driver failed", run_id=run_id, exc_info=err)
+                await self._notify_ended(run_id)
                 raise
             finally:
                 # 같은 id 로 나중에 뜬 드라이버 (같은 프로세스의 겹친 재개) 의 항목은 지우지
@@ -1282,6 +1300,7 @@ class RunService:
                 if self.drivers.get(run_id) is asyncio.current_task():
                     del self.drivers[run_id]
             self._remember(run_id, result)
+            await self._notify_ended(run_id)
             return result
 
         previous = self.drivers.get(run_id)

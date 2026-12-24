@@ -1,0 +1,790 @@
+"""Conversation sessions driven as runs (#1164).
+
+세션 메시지가 run 이 되고, 이력이 다음 run 의 입력에 실리고, 진행 중 run 이 있으면 큐에서 기다린다.
+큐가 막히지 않는지 (제출 실패 · 죽은 프로세스 · 취소) 와 두 프로세스가 한 세션 저장소를 함께 쓸 때
+run 이 하나만 뜨는지를 본다. 실제 sleep 은 없다 — 시계는 주입한다.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from typing import Any
+
+import httpx
+import pytest
+from langgraph.checkpoint.memory import MemorySaver
+from structlog.testing import capture_logs
+
+from aaestro.core.agent import TaskResult
+from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
+from aaestro.orchestrator.checkpoint import CheckpointerKind, mark_checkpointer_kind
+from aaestro.orchestrator.control import create_app
+from aaestro.orchestrator.run import RunManager
+from aaestro.orchestrator.runs import RunService
+from aaestro.orchestrator.runstore import SqliteRunStore
+from aaestro.orchestrator.session_runs import (
+    SESSION_CLAIM_GRACE_S,
+    SESSION_SWEEP_INTERVAL_S,
+    SessionMessage,
+    SessionService,
+    SessionTarget,
+)
+from aaestro.orchestrator.sessions import (
+    InMemorySessionStore,
+    SqliteSessionStore,
+    TurnRole,
+    TurnState,
+)
+from aaestro.orchestrator.submit import RunSubmitter
+from aaestro.runtime.deployments import DeploymentRecord, DeploymentStatus
+from aaestro.runtime.direct import DirectSteerReceipt, DirectTask
+from aaestro.runtime.nodes import SteerReceipt
+from tests.fixtures.builders import make_task
+from tests.fixtures.keys import ECHO, RESEARCH_PIPELINE
+from tests.fixtures.topologies import make_mission
+from tests.unit.orchestrator.test_runs import FakeCatalog, FakeDeployments
+
+SECRET = "SECRET-BODY-7f3a"
+
+
+def chat_graph():
+    """메시지 · 이력을 받아 답을 내는 노드 하나짜리 mission."""
+    return make_mission(
+        state={
+            "fields": {
+                "message": {"type": "string"},
+                "history": {"type": "array"},
+                "reply": {"type": "string"},
+            }
+        },
+        nodes=[
+            {
+                "id": "chat",
+                "agent": f"agents/{ECHO}@0.1.0",
+                "input_map": {"message": "state.message", "history": "state.history"},
+                "output_map": {"reply": "output.reply"},
+            }
+        ],
+        edges=[{"from": "START", "to": "chat"}, {"from": "chat", "to": "END"}],
+    )
+
+
+class ChatRuntime:
+    """노드 입력을 기록하고 ``echo:<message>`` 로 답한다 — ``gate`` 가 열릴 때까지 붙잡는다."""
+
+    def __init__(self) -> None:
+        self.inputs: list[dict[str, Any]] = []
+        self.gate = asyncio.Event()
+        self.gate.set()
+
+    async def invoke(self, node: Any, task: Any) -> TaskResult:
+        self.inputs.append(dict(task.input))
+        await self.gate.wait()
+        return TaskResult.completed(task, output={"reply": f"echo:{task.input['message']}"})
+
+
+class SteeringRuntime(ChatRuntime):
+    """steer 를 받는 노드 런타임 — ``supported`` · ``refuse`` 로 거절을 흉내 낸다."""
+
+    def __init__(self, *, supported: bool = True, refuse: bool = False) -> None:
+        super().__init__()
+        self.supported = supported
+        self.refuse = refuse
+        self.steers: list[tuple[str, str, str]] = []
+
+    async def steer(self, run_id, text, *, by, node=None, steer_id=None) -> SteerReceipt:
+        if self.refuse:
+            raise AaestroError(
+                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="no task"
+            )
+        self.steers.append((run_id, text, by))
+        return SteerReceipt(node_id="chat", task_id="t", agent=ECHO, supported=self.supported)
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+def ready() -> DeploymentRecord:
+    return DeploymentRecord(
+        deployment_id="dep-1",
+        graph=RESEARCH_PIPELINE,
+        version="1.0.0",
+        status=DeploymentStatus.READY,
+    )
+
+
+def runs_for(runtime, run_store, *, checkpointer=None, deployments=None) -> RunService:
+    return RunService(
+        catalog=FakeCatalog({RESEARCH_PIPELINE: chat_graph()}),
+        deployments=FakeDeployments(deployments if deployments is not None else {"dep-1": ready()}),
+        submitter=RunSubmitter(
+            runtime=runtime,
+            manager=RunManager(store=run_store),
+            checkpointer=checkpointer if checkpointer is not None else MemorySaver(),
+        ),
+        store=run_store,
+    )
+
+
+def wired(runtime, run_store, session_store, *, clock=None, hook=True, **kwargs) -> SessionService:
+    """`__main__` 과 같은 배선 — 이 프로세스가 구동한 run 의 종료가 세션 큐를 잇는다."""
+    runs = runs_for(runtime, run_store, **kwargs)
+    sessions = SessionService(store=session_store, runs=runs, clock=clock or Clock())
+    if hook:
+        runs.on_run_ended = sessions.run_ended
+    return sessions
+
+
+GRAPH_TARGET = SessionTarget(
+    graph=RESEARCH_PIPELINE, input_key="message", history_key="history", result_key="reply"
+)
+
+
+async def settle(*services: SessionService, idle: bool = True) -> None:
+    """도는 run 이 다 끝나고 (끝나며 띄운 다음 run 포함) 세션이 run 을 놓을 때까지.
+
+    드라이버는 `drivers` 에서 빠진 뒤에 종료 훅을 부른다 — 태스크만 기다리면 훅 도중에 돌아온다.
+    """
+    for _ in range(2000):
+        pending = [
+            task
+            for s in services
+            for task in [*(s.runs.drivers.values() if s.runs else []), *s.tasks.values()]
+        ]
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+            continue
+        if not idle or not any(r.active_run for s in services for r in s.store.list()):
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("runs did not settle")
+
+
+async def until(predicate, *, limit: int = 2000) -> None:
+    for _ in range(limit):
+        if predicate():
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("condition not reached")
+
+
+def message(text: str, **kwargs: Any) -> SessionMessage:
+    return SessionMessage(text=text, **kwargs)
+
+
+def history_of(task_input: dict[str, Any]) -> list[tuple[str, str]]:
+    return [(entry["role"], entry["text"]) for entry in task_input["history"]]
+
+
+@pytest.fixture
+def run_store(tmp_path):
+    store = SqliteRunStore(path=str(tmp_path / "runs.db"))
+    yield store
+    store.close()
+
+
+# --- 1 · 3: 이력 · steer · ignore -------------------------------------------------------
+
+
+async def test_the_next_run_carries_earlier_user_steer_and_reply_turns_in_order(run_store):
+    runtime = SteeringRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+
+    first = await sessions.post(session.session_id, message("hello"))
+    await until(lambda: len(runtime.inputs) == 1)
+    steered = await sessions.post(session.session_id, message("be brief", followup="steer"))
+    runtime.gate.set()
+    await settle(sessions)
+    second = await sessions.post(session.session_id, message("again"))
+    await settle(sessions)
+
+    assert first.result == "submitted" and first.run_id
+    assert steered.result == "steered" and steered.run_id == first.run_id
+    assert runtime.steers == [(first.run_id, "be brief", "operator")]
+    assert second.result == "submitted" and second.run_id != first.run_id
+    assert runtime.inputs[0] == {"message": "hello", "history": []}
+    assert runtime.inputs[1]["message"] == "again"
+    assert history_of(runtime.inputs[1]) == [
+        ("user", "hello"),
+        ("steer", "be brief"),
+        ("assistant", "echo:hello"),
+    ]
+    assert all("at" in entry for entry in runtime.inputs[1]["history"])
+
+
+@pytest.mark.parametrize(
+    "runtime",
+    [ChatRuntime(), SteeringRuntime(supported=False), SteeringRuntime(refuse=True)],
+    ids=["no-steer-runtime", "executor-unsupported", "refused"],
+)
+async def test_a_steer_that_cannot_be_sent_is_reported_and_starts_no_run(run_store, runtime):
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("hello"))
+    await until(lambda: len(runtime.inputs) == 1)
+
+    outcome = await sessions.post(
+        session.session_id, message("stop", followup="steer", message_id="m-steer")
+    )
+    replay = await sessions.post(
+        session.session_id, message("stop", followup="steer", message_id="m-steer")
+    )
+    runtime.gate.set()
+    await settle(sessions)
+    await sessions.post(session.session_id, message("next"))
+    await settle(sessions)
+
+    assert outcome.result == "steer_unavailable" and not outcome.run_id
+    assert replay.result == "ignored" and replay.seq == outcome.seq
+    assert [i["message"] for i in runtime.inputs] == ["hello", "next"]
+    assert history_of(runtime.inputs[1]) == [("user", "hello"), ("assistant", "echo:hello")]
+    turn = store.turns(session.session_id)[outcome.seq - 1]
+    assert (turn.role, turn.state) == (TurnRole.USER, TurnState.IGNORED)
+
+
+async def test_ignore_only_records_while_a_run_is_busy(run_store):
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+
+    idle = await sessions.post(session.session_id, message("first", followup="ignore"))
+    await settle(sessions)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("second"))
+    await until(lambda: len(runtime.inputs) == 2)
+    busy = await sessions.post(session.session_id, message("third", followup="ignore"))
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert idle.result == "submitted", "진행 중 run 이 없으면 followup 과 무관하게 낸다"
+    assert busy.result == "ignored"
+    assert [i["message"] for i in runtime.inputs] == ["first", "second"]
+    assert store.turns(session.session_id)[busy.seq - 1].state == TurnState.IGNORED
+
+
+# --- 2: 큐 ----------------------------------------------------------------------------
+
+
+async def test_a_new_run_while_busy_is_queued_and_follows_the_run_end(run_store):
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+
+    await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    queued = await sessions.post(session.session_id, message("two"))
+    assert queued.result == "queued" and not queued.run_id
+    assert len(runtime.inputs) == 1
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert [i["message"] for i in runtime.inputs] == ["one", "two"]
+    assert history_of(runtime.inputs[1]) == [("user", "one"), ("assistant", "echo:one")]
+    assert {t.state for t in store.turns(session.session_id)} == {TurnState.DONE}
+    assert store.get(session.session_id).active_run == ""
+
+
+async def test_a_message_queued_in_another_process_follows_the_run_end(tmp_path, run_store):
+    path = str(tmp_path / "sessions.db")
+    runtime = ChatRuntime()
+    a = wired(runtime, run_store, SqliteSessionStore(path=path))
+    b = wired(ChatRuntime(), run_store, SqliteSessionStore(path=path))
+    session = await a.create(GRAPH_TARGET)
+    runtime.gate.clear()
+
+    await a.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    queued = await b.post(session.session_id, message("two"))
+    runtime.gate.set()
+    await settle(a, b)
+
+    assert queued.result == "queued"
+    assert [i["message"] for i in runtime.inputs] == ["one", "two"]
+
+
+async def test_the_sweep_finishes_a_run_whose_process_died_before_release(tmp_path, run_store):
+    """5(c) · 2 — 끝난 run 의 마무리를 다른 프로세스의 주기 확인이 대신하고 큐를 잇는다."""
+    path = str(tmp_path / "sessions.db")
+    saver = MemorySaver()
+    mark_checkpointer_kind(
+        saver, CheckpointerKind.POSTGRES
+    )  # 두 프로세스가 같은 checkpoint 를 본다
+    runtime_a, runtime_b = ChatRuntime(), ChatRuntime()
+    # A 는 종료를 세션에 알리지 못하고 죽었다 — 훅이 없다
+    a = wired(runtime_a, run_store, SqliteSessionStore(path=path), hook=False, checkpointer=saver)
+    b = wired(runtime_b, run_store, SqliteSessionStore(path=path), checkpointer=saver)
+    session = await a.create(GRAPH_TARGET)
+    runtime_a.gate.clear()
+    first = await a.post(session.session_id, message("one"))
+    await until(lambda: len(runtime_a.inputs) == 1)
+    await b.post(session.session_id, message("two"))
+    runtime_a.gate.set()
+    await settle(a, idle=False)
+    assert b.store.get(session.session_id).active_run == first.run_id
+
+    await b.sweep()
+    await settle(b)
+
+    assert [i["message"] for i in runtime_b.inputs] == ["two"]
+    assert history_of(runtime_b.inputs[0]) == [("user", "one"), ("assistant", "echo:one")]
+
+
+# --- 4: agent 대상 --------------------------------------------------------------------
+
+
+class FakeDirect:
+    """direct 디스패처 대역 — 입력을 기록하고 ``re:<text>`` 로 답한다."""
+
+    def __init__(self) -> None:
+        self.inputs: list[dict[str, Any]] = []
+        self.count = 0
+
+    def prepare(self, agent, task_input, config, *, deployment=None) -> DirectTask:
+        self.count += 1
+        request = make_task(
+            run_id=f"direct-{self.count}", task_id=f"t-{self.count}", node_id=None, input=task_input
+        )
+        return DirectTask(request=request, agent=agent, client=None)  # type: ignore[arg-type]
+
+    async def invoke(self, task: DirectTask) -> TaskResult:
+        self.inputs.append(dict(task.request.input))
+        return TaskResult.completed(
+            task.request, output={"answer": f"re:{task.request.input['q']}"}
+        )
+
+    async def steer(self, run_id, text, *, by, steer_id=None) -> DirectSteerReceipt:
+        return DirectSteerReceipt(task_id="t", agent=ECHO, supported=True)
+
+
+async def test_an_agent_session_carries_history_and_records_the_reply_key():
+    direct = FakeDirect()
+    store = InMemorySessionStore()
+    sessions = SessionService(store=store, direct=direct)  # type: ignore[arg-type]
+    session = await sessions.create(
+        SessionTarget(agent=ECHO, input_key="q", history_key="past", reply_key="answer")
+    )
+
+    first = await sessions.post(session.session_id, message("hi"))
+    await settle(sessions)
+    await sessions.post(session.session_id, message("more"))
+    await settle(sessions)
+
+    assert first.result == "submitted" and first.run_id == "direct-1"
+    assert direct.inputs[0] == {"q": "hi", "past": []}
+    assert [(e["role"], e["text"]) for e in direct.inputs[1]["past"]] == [
+        ("user", "hi"),
+        ("assistant", "re:hi"),
+    ]
+    reply = store.turns(session.session_id)[1]
+    assert (reply.role, reply.message_id, reply.run_id) == (
+        TurnRole.ASSISTANT,
+        "reply:direct-1",
+        "direct-1",
+    )
+
+
+# --- 5: 막히지 않는다 --------------------------------------------------------------------
+
+
+async def test_a_permanent_submit_failure_ignores_the_turn_and_releases(run_store):
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    deployments = {"dep-1": ready()}
+    sessions = wired(runtime, run_store, store, deployments=deployments)
+    session = await sessions.create(GRAPH_TARGET)
+    deployments["dep-1"] = DeploymentRecord(
+        deployment_id="dep-1",
+        graph=RESEARCH_PIPELINE,
+        version="1.0.0",
+        status=DeploymentStatus.FAILED,
+    )
+
+    with pytest.raises(AaestroError) as excinfo:
+        await sessions.post(session.session_id, message("one"))
+
+    assert excinfo.value.code == ErrorCode.NF_001
+    assert store.turns(session.session_id)[0].state == TurnState.IGNORED
+    assert store.get(session.session_id).active_run == ""
+
+
+async def test_a_retryable_submit_failure_requeues_and_the_sweep_resubmits(run_store, monkeypatch):
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    real_submit = sessions.runs.submit
+
+    async def busy(*_args: Any, **_kwargs: Any) -> Any:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="busy", retryable=True
+        )
+
+    monkeypatch.setattr(sessions.runs, "submit", busy)
+    with pytest.raises(AaestroError):
+        await sessions.post(session.session_id, message("one"))
+    assert store.turns(session.session_id)[0].state == TurnState.QUEUED
+    assert store.get(session.session_id).active_run == ""
+
+    monkeypatch.setattr(sessions.runs, "submit", real_submit)
+    await sessions.sweep()
+    await settle(sessions)
+
+    assert [i["message"] for i in runtime.inputs] == ["one"]
+
+
+async def test_a_cancellation_between_claim_and_submit_releases_the_session(run_store, monkeypatch):
+    store = InMemorySessionStore()
+    sessions = wired(ChatRuntime(), run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    entered = asyncio.Event()
+
+    async def hangs(*_args: Any, **_kwargs: Any) -> Any:
+        entered.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(sessions.runs, "submit", hangs)
+    posting = asyncio.create_task(sessions.post(session.session_id, message("one")))
+    await entered.wait()
+    posting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await posting
+
+    turn = store.turns(session.session_id)[0]
+    assert (turn.state, turn.run_id) == (TurnState.QUEUED, "")
+    assert store.get(session.session_id).active_run == ""
+
+
+async def test_the_sweep_releases_a_claim_without_a_record_after_the_grace(run_store):
+    """5(b) — 잡고 기록 없이 죽은 세션은 유예가 지나면 풀리고 큐가 이어진다."""
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    clock = Clock()
+    sessions = wired(runtime, run_store, store, clock=clock)
+    session = await sessions.create(GRAPH_TARGET)
+    sid = session.session_id
+    store.append_turn(sid, TurnRole.USER, "lost", run_id="ghost", state=TurnState.SUBMITTED)
+    store.append_turn(sid, TurnRole.USER, "waiting", state=TurnState.QUEUED)
+    assert store.claim_active(sid, "ghost", now=clock.now)
+
+    await sessions.sweep()
+    assert store.get(sid).active_run == "ghost", "유예 안에서는 제출 중일 수 있다"
+
+    clock.now += SESSION_CLAIM_GRACE_S + 1
+    await sessions.sweep()
+    await settle(sessions)
+
+    assert [i["message"] for i in runtime.inputs] == ["lost", "waiting"]
+
+
+# --- 6: 동시성 -------------------------------------------------------------------------
+
+
+async def test_two_messages_at_once_submit_exactly_one_run(run_store):
+    runtime = ChatRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+
+    outcomes = await asyncio.gather(
+        sessions.post(session.session_id, message("a")),
+        sessions.post(session.session_id, message("b")),
+    )
+    await until(lambda: len(runtime.inputs) == 1)
+
+    assert sorted(o.result for o in outcomes) == ["queued", "submitted"]
+    assert len(run_store.list()) == 1
+    runtime.gate.set()
+    await settle(sessions)
+
+
+async def test_two_processes_on_one_session_file_submit_exactly_one_run(tmp_path, run_store):
+    path = str(tmp_path / "sessions.db")
+    runtime_a, runtime_b = ChatRuntime(), ChatRuntime()
+    a = wired(runtime_a, run_store, SqliteSessionStore(path=path))
+    b = wired(runtime_b, run_store, SqliteSessionStore(path=path))
+    session = await a.create(GRAPH_TARGET)
+    runtime_a.gate.clear()
+    runtime_b.gate.clear()
+
+    outcomes = await asyncio.gather(
+        a.post(session.session_id, message("a")), b.post(session.session_id, message("b"))
+    )
+
+    assert sorted(o.result for o in outcomes) == ["queued", "submitted"]
+    assert len(run_store.list()) == 1
+    runtime_a.gate.set()
+    runtime_b.gate.set()
+    await settle(a, b)
+
+
+# --- 7: 로그 · 에러에 본문이 없다 --------------------------------------------------------
+
+
+async def test_bodies_and_history_never_reach_the_logs(run_store, monkeypatch):
+    runtime = SteeringRuntime()
+    sessions = wired(runtime, run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+
+    with capture_logs() as logs:
+        runtime.gate.clear()
+        await sessions.post(session.session_id, message(f"{SECRET}-1"))
+        await until(lambda: len(runtime.inputs) == 1)
+        await sessions.post(session.session_id, message(f"{SECRET}-2", followup="steer"))
+        await sessions.post(session.session_id, message(f"{SECRET}-3"))
+        runtime.gate.set()
+        await settle(sessions)
+
+        async def refused(*_args: Any, **_kwargs: Any) -> Any:
+            raise AaestroError(category=ErrorCategory.GRAPH, code=ErrorCode.GRAPH_002, message="x")
+
+        monkeypatch.setattr(sessions.runs, "submit", refused)
+        with pytest.raises(AaestroError):
+            await sessions.post(session.session_id, message(f"{SECRET}-4"))
+
+    assert len(runtime.inputs) == 2
+    events = {entry["event"] for entry in logs}
+    assert {"session message received", "session run submitted"} <= events
+    assert SECRET not in repr(logs)
+
+
+async def test_refused_messages_carry_no_received_values():
+    sessions = SessionService(store=InMemorySessionStore(), direct=FakeDirect())  # type: ignore[arg-type]
+    session = await sessions.create(SessionTarget(agent=ECHO, input_key="q"))
+    app = create_app(SqliteRunStore(path=":memory:"), sessions=sessions)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cp") as api:
+        url = f"/v1/sessions/{session.session_id}/messages"
+        nul = await api.post(url, json={"text": f"{SECRET}\x00"})
+        long = await api.post(url, json={"text": SECRET * 2000})
+        reserved = await api.post(url, json={"text": "x", "message_id": f"reply:{SECRET}"})
+        issuer = await api.post(url, json={"text": "x", "by": f"{SECRET}\n"})
+        extra = await api.post(url, json={"text": "x", "unknown": SECRET})
+        bad_path = await api.post("/v1/sessions/%20bad%20/messages", json={"text": "x"})
+
+    for response in (nul, long, reserved, issuer, extra, bad_path):
+        assert response.status_code == 400, response.text
+        assert response.json()["error"]["code"] == "VAL_002"
+        assert SECRET not in response.text
+        assert "bad" not in json.dumps(response.json()["error"].get("details"))
+
+
+# --- 8: 생성 거절 ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", ["input_key", "history_key"])
+async def test_a_target_key_outside_the_graph_state_is_refused(run_store, field):
+    sessions = wired(ChatRuntime(), run_store, InMemorySessionStore())
+    target = GRAPH_TARGET.model_copy(update={field: "not_a_field"})
+
+    with pytest.raises(AaestroError) as excinfo:
+        await sessions.create(target)
+
+    assert excinfo.value.code == ErrorCode.VAL_002
+    assert excinfo.value.details == {"field": f"target.{field}", "reason": "not_a_state_field"}
+    assert sessions.store.list() == []
+
+
+async def test_graph_creation_resolves_the_single_ready_deployment(run_store):
+    other = DeploymentRecord(
+        deployment_id="dep-2",
+        graph=RESEARCH_PIPELINE,
+        version="1.0.0",
+        status=DeploymentStatus.READY,
+    )
+    none = wired(ChatRuntime(), run_store, InMemorySessionStore(), deployments={})
+    several = wired(
+        ChatRuntime(),
+        run_store,
+        InMemorySessionStore(),
+        deployments={"dep-1": ready(), "dep-2": other},
+    )
+    sole = wired(ChatRuntime(), run_store, InMemorySessionStore())
+
+    with pytest.raises(AaestroError) as missing:
+        await none.create(GRAPH_TARGET)
+    with pytest.raises(AaestroError) as ambiguous:
+        await several.create(GRAPH_TARGET)
+    chosen = await several.create(GRAPH_TARGET.model_copy(update={"deployment": "dep-2"}))
+    created = await sole.create(GRAPH_TARGET)
+
+    assert missing.value.code == ErrorCode.NF_001
+    assert ambiguous.value.code == ErrorCode.RT_010
+    assert chosen.target["deployment"] == "dep-2"
+    assert created.target["deployment"] == "dep-1"
+    assert (created.owner, str(created.created_by)) == ("@operator", "operator")
+
+
+async def test_a_target_without_its_surface_is_refused():
+    sessions = SessionService(store=InMemorySessionStore())
+
+    for target in (GRAPH_TARGET, SessionTarget(agent=ECHO, input_key="q")):
+        with pytest.raises(AaestroError) as excinfo:
+            await sessions.create(target)
+        assert excinfo.value.code == ErrorCode.NF_001
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        {"input_key": "q"},
+        {"graph": RESEARCH_PIPELINE, "agent": ECHO, "input_key": "q"},
+        {"graph": RESEARCH_PIPELINE, "input_key": "q", "reply_key": "r"},
+        {"agent": ECHO, "input_key": "q", "result_key": "r"},
+        {"agent": ECHO, "input_key": "q", "extra": 1},
+    ],
+)
+def test_malformed_targets_are_refused(target):
+    with pytest.raises(ValueError, match="validation"):
+        SessionTarget.model_validate(target)
+
+
+# --- HTTP 표면 --------------------------------------------------------------------------
+
+
+async def test_the_session_routes_create_list_show_post_and_close():
+    sessions = SessionService(store=InMemorySessionStore(), direct=FakeDirect())  # type: ignore[arg-type]
+    app = create_app(SqliteRunStore(path=":memory:"), sessions=sessions)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cp") as api:
+        created = await api.post(
+            "/v1/sessions",
+            json={"target": {"agent": ECHO, "input_key": "q", "reply_key": "answer"}},
+        )
+        sid = created.json()["session_id"]
+        posted = await api.post(f"/v1/sessions/{sid}/messages", json={"text": "hi"})
+        await settle(sessions)
+        listed = await api.get("/v1/sessions", params={"status": "open"})
+        bad_status = await api.get("/v1/sessions", params={"status": SECRET})
+        shown = await api.get(f"/v1/sessions/{sid}")
+        closed = await api.post(f"/v1/sessions/{sid}/close")
+        again = await api.post(f"/v1/sessions/{sid}/close")
+        late = await api.post(f"/v1/sessions/{sid}/messages", json={"text": "late"})
+        unknown = await api.get("/v1/sessions/01mahhb0e4j6r9zyyk12jnj3wz")
+
+    assert created.status_code == 201, created.text
+    assert created.json()["owner"] == "@operator" and created.json()["status"] == "open"
+    assert posted.status_code == 202, posted.text
+    assert posted.json() == {
+        "session_id": sid,
+        "seq": 1,
+        "result": "submitted",
+        "run_id": "direct-1",
+    }
+    assert [s["session_id"] for s in listed.json()["sessions"]] == [sid]
+    assert bad_status.status_code == 400 and SECRET not in bad_status.text
+    turns = shown.json()["turns"]
+    assert [(t["role"], t["text"], t["state"]) for t in turns] == [
+        ("user", "hi", "done"),
+        ("assistant", "re:hi", "done"),
+    ]
+    assert closed.status_code == 200 and closed.json()["status"] == "closed"
+    assert again.status_code == 409 and again.json()["error"]["code"] == "GRAPH_006"
+    assert late.status_code == 409 and late.json()["error"]["code"] == "GRAPH_006"
+    assert unknown.status_code == 404 and unknown.json()["error"]["code"] == "NF_001"
+
+
+async def test_a_duplicate_message_id_does_nothing_and_answers_with_its_state():
+    direct = FakeDirect()
+    sessions = SessionService(store=InMemorySessionStore(), direct=direct)  # type: ignore[arg-type]
+    session = await sessions.create(SessionTarget(agent=ECHO, input_key="q"))
+
+    first = await sessions.post(session.session_id, message("hi", message_id="m-1"))
+    await settle(sessions)
+    again = await sessions.post(session.session_id, message("hi", message_id="m-1"))
+
+    assert first.result == again.result == "submitted"
+    assert again.seq == first.seq
+    assert direct.count == 1
+
+
+async def test_close_drops_the_queue_but_not_the_running_run(run_store):
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    await sessions.post(session.session_id, message("two"))
+
+    closed = await sessions.close_session(session.session_id)
+    runtime.gate.set()
+    await settle(sessions)
+
+    assert str(closed.status) == "closed"
+    assert [i["message"] for i in runtime.inputs] == ["one"]
+    assert store.turns(session.session_id)[1].state == TurnState.IGNORED
+
+
+async def test_close_cancels_the_direct_runs_it_owns():
+    class Slow(FakeDirect):
+        async def invoke(self, task):
+            await asyncio.Event().wait()
+
+    sessions = SessionService(store=InMemorySessionStore(), direct=Slow())  # type: ignore[arg-type]
+    session = await sessions.create(SessionTarget(agent=ECHO, input_key="q"))
+    await sessions.open()
+    await sessions.post(session.session_id, message("hi"))
+    owned = list(sessions.tasks.values())
+
+    await sessions.close()
+
+    assert owned and all(task.cancelled() for task in owned)
+    assert sessions.tasks == {}
+
+
+# --- 주기 확인 · 수명 --------------------------------------------------------------------
+
+
+async def test_open_runs_the_sweep_periodically(run_store):
+    """주기 태스크가 없으면 다른 프로세스가 놓친 세션이 영원히 막힌다."""
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    clock = Clock()
+    delays: list[float] = []
+    parked = asyncio.Event()
+
+    async def sleep(delay: float) -> None:
+        delays.append(delay)
+        await parked.wait()
+
+    sessions = wired(runtime, run_store, store, clock=clock)
+    sessions.sleep = sleep
+    session = await sessions.create(GRAPH_TARGET)
+    store.append_turn(
+        session.session_id, TurnRole.USER, "lost", run_id="ghost", state=TurnState.SUBMITTED
+    )
+    assert store.claim_active(session.session_id, "ghost", now=clock.now)
+    clock.now += SESSION_CLAIM_GRACE_S + 1
+
+    await sessions.open()
+    await until(lambda: bool(delays))
+    await settle(sessions)
+    await sessions.close()
+
+    assert delays == [SESSION_SWEEP_INTERVAL_S]
+    assert [i["message"] for i in runtime.inputs] == ["lost"]
+
+
+async def test_the_app_lifespan_opens_and_closes_the_sessions():
+    sessions = SessionService(store=InMemorySessionStore())
+    app = create_app(SqliteRunStore(path=":memory:"), sessions=sessions)
+
+    async with app.router.lifespan_context(app):
+        running = sessions._sweeper  # noqa: SLF001 — 수명 배선만 본다
+        assert running is not None and not running.done()
+
+    assert running.cancelled()
