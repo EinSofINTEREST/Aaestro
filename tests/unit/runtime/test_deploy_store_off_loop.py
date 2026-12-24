@@ -28,6 +28,7 @@ from aaestro.runtime.deployments import (
 )
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
+from aaestro.runtime.names import NameKind
 from aaestro.runtime.secret_source import EnvSecretSource
 from tests.fixtures.waiting import spin, until
 from tests.unit.runtime.test_deployments import (  # noqa: F401 — pytest fixture
@@ -639,8 +640,8 @@ class LoopTracedNames(InMemoryDeploymentStore):
         return super().names_of(deployment_id)
 
 
-LOOP_NAME_CALLERS = {"_settling", "_left_behind", "_settle", "release_if_unowned", "sidecar_hosts"}
-"""루프에서 이름 표를 만져도 되는 자리 — 정리 · 해체 · 레지스트리의 동기 조회."""
+LOOP_NAME_CALLERS = {"_settle", "release_if_unowned", "sidecar_hosts"}
+"""루프에서 이름 표를 만져도 되는 자리 — 완료 콜백의 포트 판정 · 레지스트리 라우트의 동기 조회."""
 
 
 async def test_the_name_table_is_read_and_written_off_the_loop(workspace, docker, healthy):  # noqa: F811
@@ -698,3 +699,197 @@ async def test_deploy_reads_declarations_secrets_and_builds_off_the_loop(
     loop_thread = threading.get_ident()
     assert [name for name, thread in seen if thread == loop_thread] == []
     await manager.launcher.stop_all()
+
+
+# --- 남은 동기 호출도 루프 밖 (#1192) -----------------------------------------------
+
+
+class Gate:
+    """스레드에서 부른 호출을 풀릴 때까지 세운다 — 루프에서 불리면 루프가 그동안 선다."""
+
+    def __init__(self) -> None:
+        self.armed = True
+        self.holding = (
+            False  # 막힌 호출이 아직 서 있다 — 루프에서 불렸으면 루프가 돌 때 이미 끝났다
+        )
+        self.entered, self.release = threading.Event(), threading.Event()
+
+    def hold(self) -> None:
+        if self.armed:
+            self.armed = False  # 처음 한 번만 — 뒤 호출은 그대로 지난다
+            self.holding = True
+            self.entered.set()
+            self.release.wait(HANG_GUARD_S)
+            self.holding = False
+
+
+async def held_off_the_loop(gate: Gate, task: asyncio.Future) -> None:
+    """``task`` 가 막힌 호출을 기다리는 동안 다른 코루틴이 돈다 — 루프에서 막혔으면 실패한다."""
+    await until(gate.entered.is_set)
+    other = asyncio.create_task(asyncio.sleep(0))
+    await other
+    await spin(5)
+    assert gate.holding, "the gated call ran on the loop thread"
+    assert not task.done()
+
+
+def gated_access(manager: DeploymentManager, gate: Gate):
+    from aaestro.access.store import InMemoryAccessStore
+    from tests.unit.runtime.test_deployments import with_access
+
+    class HeldIdentities(InMemoryAccessStore):
+        def put_identity(self, identity) -> None:
+            gate.hold()
+            super().put_identity(identity)
+
+    registry = with_access(manager)
+    registry.store = HeldIdentities()
+    return registry
+
+
+async def test_identities_are_issued_off_the_loop(workspace, docker, healthy):  # noqa: F811
+    manager = manager_on(workspace, docker, InMemoryDeploymentStore())
+    gate = Gate()
+    registry = gated_access(manager, gate)
+    deploying = asyncio.create_task(manager.deploy(TWO))
+
+    await held_off_the_loop(gate, deploying)
+    gate.release.set()
+
+    record = await deploying
+    assert record.status == DeploymentStatus.READY
+    assert all(a.access_credential for a in record.agents)
+    assert registry.store._identities  # noqa: SLF001
+    await manager.launcher.stop_all()
+
+
+async def test_a_deploy_canceled_while_issuing_identities_revokes_them_after_the_write(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """신원을 적는 도중 끊겨도 적기가 끝난 뒤에 되감는다 — 먼저 되감으면 늦게 적힌 신원이 살아 남아
+    존재하지 않는 배포의 이름으로 강제 지점을 통과한다."""
+    store = InMemoryDeploymentStore()
+    manager = manager_on(workspace, docker, store)
+    gate = Gate()
+    registry = gated_access(manager, gate)
+    deploying = asyncio.create_task(manager.deploy(TWO))
+    await until(gate.entered.is_set)
+
+    deploying.cancel()
+    await spin(5)
+    assert not deploying.done(), "신원 기록이 끝나기 전에 취소가 올라왔다"
+    gate.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await deploying
+
+    (record,) = store.list()
+    identities = list(registry.store._identities.values())  # noqa: SLF001
+    assert len(identities) == 2, "두 에이전트의 신원이 다 적히지 않았다 — 대역이 헛돌았다"
+    assert all(i.revoked_at is not None for i in identities), "되감기 뒤에 적힌 신원이 살아 있다"
+    assert record.status == DeploymentStatus.FAILED
+    assert docker.created == []
+
+
+def gated_graph(monkeypatch, gate: Gate) -> None:
+    real = Catalog.graph
+
+    def held(self, name):
+        gate.hold()
+        return real(self, name)
+
+    monkeypatch.setattr(Catalog, "graph", held)
+
+
+async def test_leftover_containers_read_declarations_off_the_loop(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """재부착의 남은 컨테이너 넘겨받기 — 그래프 선언은 파일을 읽으므로 루프 밖이다."""
+    manager = manager_on(workspace, docker, InMemoryDeploymentStore())
+    record = await manager.deploy(TWO)
+    gate = Gate()
+    gated_graph(monkeypatch, gate)
+
+    keeping = asyncio.create_task(manager._keep_leftovers(record))  # noqa: SLF001
+    await held_off_the_loop(gate, keeping)
+    gate.release.set()
+
+    await keeping
+    await manager.launcher.stop_all()
+
+
+async def test_former_names_read_declarations_off_the_loop(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """옛 이름 넘겨받기 — 사이드카를 보려고 읽는 그래프 선언도 루프 밖이다."""
+    manager = manager_on(workspace, docker, InMemoryDeploymentStore())
+    record = await manager.deploy(TWO)
+    gate = Gate()
+    gated_graph(monkeypatch, gate)
+
+    adopting = asyncio.create_task(manager._adopt_names(record))  # noqa: SLF001
+    await held_off_the_loop(gate, adopting)
+    gate.release.set()
+
+    assert await adopting is True
+    await manager.launcher.stop_all()
+
+
+class HeldNamesStore(InMemoryDeploymentStore):
+    """이름 표 목록 (``names_of``) 이 처음 한 번 스레드에서 선다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = Gate()
+        self.gate.armed = False
+
+    def names_of(self, deployment_id: str):
+        self.gate.hold()
+        return super().names_of(deployment_id)
+
+
+async def test_left_behind_reads_the_name_table_off_the_loop(workspace, docker, healthy):  # noqa: F811
+    """정리 · 해체가 남은 것을 셀 때 정리 중인 기동을 이름 표로 찾는다 — 그 조회는 루프 밖이다.
+
+    읽기만 하므로 끊기면 그대로 올라가도 된다 — 되감기 · 해체는 shield 된 태스크에서 돈다."""
+    store = HeldNamesStore()
+    manager = manager_on(workspace, docker, store)
+    record = await manager.deploy(TWO)
+    names = [a.name for a in record.agents]
+    await manager.launcher.stop_all()  # 레플리카가 없다 — 정리 중인 기동이 있는지 표로 본다
+    store.gate.armed = True
+
+    counting = asyncio.create_task(
+        manager._left_behind(record.deployment_id, names)  # noqa: SLF001
+    )
+    await held_off_the_loop(store.gate, counting)
+    store.gate.release.set()
+
+    assert await counting == []
+
+
+async def test_left_behind_counts_an_agent_whose_start_is_still_being_cleaned_up(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+    monkeypatch,
+):
+    """루프 밖에서 읽은 이름 표로도 엔진이 정리 중인 기동을 남은 것으로 센다 (#686)."""
+    manager = manager_on(workspace, docker, InMemoryDeploymentStore())
+    record = await manager.deploy(TWO)
+    first, second = sorted({a.name for a in record.agents})
+    await manager.launcher.stop_all()
+    settling = manager.launcher.names.find(NameKind.AGENT, record.deployment_id, first, "0")
+    engine = manager.launcher.engine
+    monkeypatch.setattr(
+        engine, "pending_cleanups", lambda name: [object()] if name == settling else []
+    )
+
+    assert await manager._left_behind(record.deployment_id, [first, second]) == [first]  # noqa: SLF001
