@@ -91,6 +91,7 @@ from aaestro.orchestrator.runstore import (
     WAITING_HUMAN,
     refuse_version_drift,
 )
+from aaestro.orchestrator.sessions import SessionCreator, SessionStore
 from aaestro.runtime.direct import DIRECT_GRAPH
 from aaestro.runtime.images import BuildRecord, image_tag
 from aaestro.ui import UI_ROOT
@@ -464,6 +465,18 @@ def create_app(
             )
         )
     )
+    # 채널이 만든 세션에 한해 채널 토큰에도 열리는 라우트 (#1166) —
+    # 남의 세션은 닫힌 라우트와 같은 401
+    channel_sessions = APIRouter(
+        route_class=admit_first(
+            _guard_except_cancel(
+                _session_scope(
+                    _or_session(_operator_or_channel(token, channel_token), logins),
+                    None if sessions is None else sessions.store,
+                )
+            )
+        )
+    )
     if token is None and channel_token is not None:
         log.warning(
             "channel token is set but the control plane has no token — "
@@ -696,13 +709,13 @@ def create_app(
     if builder is not None:
         _mount_images(api, builder)
     if deployments is not None:
-        _mount_deployments(api, deployments, channel_api)
+        _mount_deployments(api, deployments)
     if runs is not None:
-        _mount_runs(api, runs, channel_api, channel_runs)
+        _mount_runs(api, runs, channel_runs)
     if direct is not None:
-        _mount_direct(api, direct, channel_api)
+        _mount_direct(api, direct)
     if sessions is not None:
-        _mount_sessions(api, sessions)
+        _mount_sessions(api, channel_api, channel_sessions, sessions)
     if tasks is not None:
         _mount_agent_tasks(api, tasks)
     if logins is not None and logins.accounts is not None:
@@ -726,7 +739,7 @@ def create_app(
         audiences,
         enforcer_token,
         channel_token,
-        _patterns(channel_api) + _patterns(channel_runs),
+        _patterns(channel_api) + _patterns(channel_runs) + _patterns(channel_sessions),
     )
     user_routes = _patterns(user_api)
     if before_routing is not None:
@@ -756,6 +769,7 @@ def create_app(
     app.include_router(user_api)
     app.include_router(channel_api)
     app.include_router(channel_runs)
+    app.include_router(channel_sessions)
     if logins is not None:
         app.include_router(_login_router(logins))
     _mount_ui(app)
@@ -1212,6 +1226,38 @@ def _run_scope(admit: Admission, store: RunStore) -> Callable[[Request], Awaitab
                 "channel run access refused",
                 requested_by="channel",
                 reason="run was not submitted by the channel",
+            )
+            raise _invalid_control_token()
+
+    return check
+
+
+def _session_scope(
+    admit: Admission, store: SessionStore | None
+) -> Callable[[Request], Awaitable[None]]:
+    """자격 확인 뒤, 경로의 세션을 채널이 만들었을 때만 채널 토큰을 들인다 (#1166).
+
+    `_run_scope` 와 같은 결 — 모르는 세션 · 형식이 틀린 id · 운영자 세션 모두 같은 401 이라 응답으로
+    세션의 존재가 갈리지 않는다. 운영자는 지나간다 (라우트가 형식 · 존재를 따로 답한다).
+    본문을 읽기 전이다.
+    """
+
+    async def check(request: Request) -> None:
+        outcome = admit(request)
+        if inspect.isawaitable(outcome):
+            await outcome
+        if request.state.submitted_by != "channel":
+            return
+        session_id = request.path_params["session_id"]
+        record = None
+        if store is not None and identifier_problem(session_id) is None:
+            record = await asyncio.to_thread(store.get, session_id)
+        if record is None or record.created_by != SessionCreator.CHANNEL:
+            # 경로 session_id 는 확인되지 않은 호출자 문자열이다 — 싣지 않는다
+            log.warning(
+                "channel session access refused",
+                requested_by="channel",
+                reason="session was not created by the channel",
             )
             raise _invalid_control_token()
 
@@ -1694,7 +1740,7 @@ class DeployRequest(BaseModel):
     """노드 id → 부분 모델 선언. 모르는 노드 id 는 배포가 ``VAL_002`` 로 거절한다."""
 
 
-def _mount_deployments(api: APIRouter, deployments: DeploymentManager, channel: APIRouter) -> None:
+def _mount_deployments(api: APIRouter, deployments: DeploymentManager) -> None:
     """배포 lifecycle — 검증 → 실제 컨테이너 기동 → health → 기록 → 해체 (#243).
 
     토큰은 응답에 싣지 않는다 — 기록에는 있지만 API 로 내보낼 이유가 없다.
@@ -1708,7 +1754,7 @@ def _mount_deployments(api: APIRouter, deployments: DeploymentManager, channel: 
             await deployments.deploy(request.graph, model_overrides=request.model_overrides),
         )
 
-    @channel.get("/v1/deployments")
+    @api.get("/v1/deployments")
     async def list_deployments() -> dict[str, Any]:
         records = await deployments.fetch_all()  # 저장소는 루프 밖에서 읽는다 (#825)
         return {"items": [_deployment_view(deployments, r) for r in records]}
@@ -1862,9 +1908,7 @@ def _decision_request(body: Any, audit: Mapping[str, str]) -> DecisionRequest:
     return request
 
 
-def _mount_runs(
-    api: APIRouter, runs: RunService, channel: APIRouter, channel_runs: APIRouter
-) -> None:
+def _mount_runs(api: APIRouter, runs: RunService, channel_runs: APIRouter) -> None:
     """run 제출 — 주소는 배포가 안다 (#244). 제출은 즉시 돌아온다."""
 
     @channel_runs.post(DECISIONS_ROUTE, status_code=status.HTTP_202_ACCEPTED)
@@ -1914,14 +1958,14 @@ def _mount_runs(
             "state": _gate_state(values, dict(gate.summary)),
         }
 
-    @channel.post("/v1/runs", status_code=status.HTTP_202_ACCEPTED)
-    async def submit_run(http: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
+    @api.post("/v1/runs", status_code=status.HTTP_202_ACCEPTED)
+    async def submit_run(body: Annotated[Any, Body()]) -> dict[str, Any]:
         request = _parsed(body, RunSubmission)
         # 제출 전이라 graph · run_id 를 아직 모른다 — 실패한 제출에도 누가 냈는지 남게 먼저 쓴다
         log.info(
             "run submission received",
             deployment_id=request.deployment_id,
-            submitted_by=http.state.submitted_by,
+            submitted_by="operator",
             **({"run_id": request.run_id} if request.run_id is not None else {}),
         )
         record = await runs.submit(
@@ -1929,7 +1973,7 @@ def _mount_runs(
             request.input,
             mode=request.mode,
             run_id=request.run_id,
-            submitted_by=http.state.submitted_by,
+            submitted_by="operator",
         )
         return view_of(record).model_dump()
 
@@ -2110,8 +2154,11 @@ def _prepared(direct: DirectDispatcher, name: str, body: Any, deployment: str | 
     return direct.prepare(name, request.input, config, deployment=deployment)
 
 
-def _mount_sessions(api: APIRouter, sessions: SessionService) -> None:
-    """대화 세션 (#1164) — 운영자만. 응답에는 본문이 실리고 로그에는 싣지 않는다."""
+def _mount_sessions(
+    api: APIRouter, channel: APIRouter, channel_sessions: APIRouter, sessions: SessionService
+) -> None:
+    """대화 세션 (#1164) — 만들기 · 조회 · 메시지는 채널 토큰에도 (자기가 만든 세션만, #1166),
+    목록 · 닫기는 운영자만. 응답에는 본문이 실리고 로그에는 싣지 않는다."""
     from aaestro.orchestrator.session_runs import (
         SessionCreation,
         SessionMessage,
@@ -2125,10 +2172,15 @@ def _mount_sessions(api: APIRouter, sessions: SessionService) -> None:
             raise _malformed_identifier("session_id", problem, operation="session")
         return session_id
 
-    @api.post("/v1/sessions", status_code=status.HTTP_201_CREATED)
-    async def create_session(body: Annotated[Any, Body()]) -> dict[str, Any]:
+    @channel.post("/v1/sessions", status_code=status.HTTP_201_CREATED)
+    async def create_session(http: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         request = _parsed(body, SessionCreation)
-        return session_view(await sessions.create(request.target))
+        creator = (
+            SessionCreator.CHANNEL
+            if http.state.submitted_by == "channel"
+            else SessionCreator.OPERATOR
+        )
+        return session_view(await sessions.create(request.target, created_by=creator))
 
     @api.get("/v1/sessions")
     async def list_sessions(
@@ -2137,13 +2189,15 @@ def _mount_sessions(api: APIRouter, sessions: SessionService) -> None:
         found = await sessions.list(status_filter)
         return {"sessions": [session_view(record) for record in found]}
 
-    @api.get("/v1/sessions/{session_id}")
+    @channel_sessions.get("/v1/sessions/{session_id}")
     async def get_session(session_id: str) -> dict[str, Any]:
         record = await sessions.get(checked(session_id))
         turns = await asyncio.to_thread(sessions.store.turns, session_id)
         return {**session_view(record), "turns": turns_view(turns)}
 
-    @api.post("/v1/sessions/{session_id}/messages", status_code=status.HTTP_202_ACCEPTED)
+    @channel_sessions.post(
+        "/v1/sessions/{session_id}/messages", status_code=status.HTTP_202_ACCEPTED
+    )
     async def post_message(session_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
         checked(session_id)
         message = _parsed(body, SessionMessage)
@@ -2160,12 +2214,12 @@ def _mount_sessions(api: APIRouter, sessions: SessionService) -> None:
         return session_view(await sessions.close_session(checked(session_id)))
 
 
-def _mount_direct(api: APIRouter, direct: DirectDispatcher, channel: APIRouter) -> None:
+def _mount_direct(api: APIRouter, direct: DirectDispatcher) -> None:
     """그래프 밖 단독 태스크 (02 Direct Requests, #396) — run 저장소에 남지 않는다."""
 
-    @channel.post("/v1/agents/{name}/invoke")
+    @api.post("/v1/agents/{name}/invoke")
     async def invoke_direct(
-        http: Request, name: str, body: Annotated[Any, Body()], deployment: str | None = None
+        name: str, body: Annotated[Any, Body()], deployment: str | None = None
     ) -> DirectInvokeResult:
         """동기 실행 — 응답 전에는 id 를 모르므로 실행 중 steer 는 `/stream` 으로.
 
@@ -2177,7 +2231,7 @@ def _mount_direct(api: APIRouter, direct: DirectDispatcher, channel: APIRouter) 
             agent=task.agent,
             run_id=task.run_id,
             task_id=task.task_id,
-            submitted_by=http.state.submitted_by,
+            submitted_by="operator",
         )
         result = await direct.invoke(task)
         return DirectInvokeResult.model_validate(

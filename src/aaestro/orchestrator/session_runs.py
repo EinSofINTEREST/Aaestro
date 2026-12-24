@@ -309,7 +309,9 @@ class SessionService:
 
     # --- 세션 -------------------------------------------------------------------
 
-    async def create(self, target: SessionTarget) -> SessionRecord:
+    async def create(
+        self, target: SessionTarget, *, created_by: SessionCreator = SessionCreator.OPERATOR
+    ) -> SessionRecord:
         """Open a session — graph 대상은 배포를 여기서 정해 고정한다.
 
         Raises:
@@ -322,7 +324,7 @@ class SessionService:
         record = SessionRecord(
             session_id=new_ulid(),
             owner=OPERATOR,
-            created_by=SessionCreator.OPERATOR,
+            created_by=created_by,
             target=stored,
             created_at=now,
             last_activity=now,
@@ -804,7 +806,10 @@ class SessionService:
                     task_input,
                     run_id=run_id,
                     session_id=sid,
-                    submitted_by="operator",
+                    # 채널 세션의 run 은 채널 run 이다 — #1080 범위 (결과 · 게이트 · 결정) 를 지난다
+                    submitted_by=(
+                        "channel" if session.created_by == SessionCreator.CHANNEL else "operator"
+                    ),
                 )
             launched = True
         except Exception as err:

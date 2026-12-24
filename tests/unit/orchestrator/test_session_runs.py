@@ -32,6 +32,7 @@ from aaestro.orchestrator.session_runs import (
 )
 from aaestro.orchestrator.sessions import (
     InMemorySessionStore,
+    SessionCreator,
     SqliteSessionStore,
     TurnRole,
     TurnState,
@@ -702,6 +703,36 @@ async def test_the_session_routes_create_list_show_post_and_close():
     assert again.status_code == 409 and again.json()["error"]["code"] == "GRAPH_006"
     assert late.status_code == 409 and late.json()["error"]["code"] == "GRAPH_006"
     assert unknown.status_code == 404 and unknown.json()["error"]["code"] == "NF_001"
+
+
+async def test_a_channel_session_submits_channel_runs_the_channel_token_can_read(run_store):
+    """채널이 만든 세션의 run 은 ``submitted_by="channel"`` — #1080 의 run 범위를 그대로 지난다."""
+    sessions = wired(ChatRuntime(), run_store, InMemorySessionStore())
+    channel = await sessions.create(GRAPH_TARGET, created_by=SessionCreator.CHANNEL)
+    operator = await sessions.create(GRAPH_TARGET)
+
+    from_channel = await sessions.post(channel.session_id, message("hi"))
+    from_operator = await sessions.post(operator.session_id, message("hi"))
+    await settle(sessions)
+
+    channel_run = run_store.get(from_channel.run_id)
+    operator_run = run_store.get(from_operator.run_id)
+    assert channel_run is not None and operator_run is not None
+    assert (channel_run.submitted_by, channel_run.session_id) == ("channel", channel.session_id)
+    assert operator_run.submitted_by == "operator"
+    app = create_app(
+        run_store, token="op", channel_token="ch", runs=sessions.runs, sessions=sessions
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cp") as api:
+        mine = await api.get(
+            f"/v1/runs/{from_channel.run_id}", headers={"authorization": "Bearer ch"}
+        )
+        theirs = await api.get(
+            f"/v1/runs/{from_operator.run_id}", headers={"authorization": "Bearer ch"}
+        )
+    assert mine.status_code == 200, mine.text
+    assert theirs.status_code == 401
 
 
 async def test_a_duplicate_message_id_does_nothing_and_answers_with_its_state():
