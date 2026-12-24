@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -54,7 +56,7 @@ from aaestro.runtime.scope import plan_secrets
 from aaestro.runtime.secret_source import HOST_DEPENDENT_KEYS
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 
     from aaestro.core.channel import ChannelManifest
     from aaestro.core.manifest import (
@@ -90,6 +92,28 @@ def _nodes_by_agent(topology: GraphTopology) -> dict[str, list[NodeSpec]]:
             continue
         grouped.setdefault(agent_name(node.agent), []).append(node)
     return grouped
+
+
+def external_targets(manifest: AgentManifest) -> list[dict[str, str]]:
+    """The outside reach an agent declares (#1108) — egress hosts, remote MCP urls, sidecar images.
+
+    운영자 승인의 대상이다. 정렬해 돌려준다 — 같은 선언은 같은 목록 · 지문이다.
+    """
+    targets = [{"kind": "egress", "target": host} for host in manifest.spec.runtime.egress]
+    for server in manifest.spec.mcp.servers:
+        if server.url is not None:
+            targets.append({"kind": "mcp", "server": server.name, "target": server.url})
+        if server.sidecar is not None:
+            targets.append(
+                {"kind": "sidecar", "server": server.name, "target": server.sidecar.image}
+            )
+    return sorted(targets, key=lambda t: (t["kind"], t.get("server", ""), t["target"]))
+
+
+def external_fingerprint(targets: Sequence[Mapping[str, str]]) -> str:
+    """sha256 of the canonical JSON of ``targets`` — 대상이 바뀌면 승인이 풀린다."""
+    canonical = json.dumps(list(targets), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 _STATE_REF_PREFIX = "state."
@@ -253,6 +277,12 @@ class DeployValidator:
 
     읽지 못한 선언은 카탈로그 finding 이 이미 보고하므로 여기서 "없음" 으로 다시 내지 않는다 (#472).
     """
+    user_owned: Callable[[str], bool] | None = None
+    """에이전트 이름 → 일반 사용자 소유인가 (#1108). 참이면 secrets 를 global 에서 해석하지 않고
+    외부 접속 승인을 본다. None 이면 모두 운영자 것이다."""
+    external_approved: Callable[[str, str], bool] | None = None
+    """(에이전트, 지문) → 운영자가 승인했는가 (#1108). None 이면 외부 접속 검사를 건너뛴다 —
+    저장 · 초안 검증과 계정 저장소 없는 구성."""
     durable_checkpointer: bool = True
     """checkpointer 가 프로세스를 넘어 남는지 — 아니면 `approval` 노드를 거절한다 (#1001)."""
     state_artifacts: bool = False
@@ -306,6 +336,7 @@ class DeployValidator:
         findings.extend(self._check_a2a_ports(topologies))
         findings.extend(self._check_quotas())
         findings.extend(self._check_model_providers(topologies))
+        findings.extend(self._check_external_access(topologies))
 
         report = ValidationReport(findings=tuple(findings), warnings=tuple(warnings))
         if warnings:
@@ -1266,7 +1297,11 @@ class DeployValidator:
             declared_group = manifest.metadata.group
             try:
                 plan = plan_secrets(
-                    manifest, groups=self.groups, keys=keys, proxied=self.providers is not None
+                    manifest,
+                    groups=self.groups,
+                    keys=keys,
+                    proxied=self.providers is not None,
+                    user_owned=self._user_owned(name),
                 )
             except AaestroError as err:
                 self._source_failure(name, err, findings, warnings)
@@ -1320,6 +1355,35 @@ class DeployValidator:
                 details={"agent": name, **err.details},
             )
         )
+
+    def _user_owned(self, name: str) -> bool:
+        return self.user_owned is not None and self.user_owned(name)
+
+    def _check_external_access(self, topologies: Sequence[GraphTopology]) -> list[Finding]:
+        """배포할 사용자 에이전트의 외부 접속이 지금 지문으로 승인됐는지 (#1108)."""
+        if self.external_approved is None:
+            return []
+        findings: list[Finding] = []
+        names = {agent_name(n.agent) for t in topologies for n in t.spec.nodes if n.agent}
+        for name in sorted(names):
+            manifest = self.manifests.get(name)
+            if manifest is None or not self._user_owned(name):
+                continue
+            targets = external_targets(manifest)
+            if targets and not self.external_approved(name, external_fingerprint(targets)):
+                findings.append(
+                    Finding(
+                        check="external_access",
+                        code=ErrorCode.ACC_001,
+                        message=f"external access of agent {name} is not approved by the operator",
+                        details={
+                            "kind": "external_access_pending",
+                            "agent": name,
+                            "targets": targets,
+                        },
+                    )
+                )
+        return findings
 
     # --- 5. connections --------------------------------------------------
 
@@ -1568,6 +1632,8 @@ def validate_deployment(
     providers: frozenset[str] | None = None,
     state_artifacts: bool = False,
     durable_checkpointer: bool = True,
+    user_owned: Callable[[str], bool] | None = None,
+    external_approved: Callable[[str, str], bool] | None = None,
     channels: Mapping[str, ChannelManifest] | None = None,
     graph_names: Iterable[str] = (),
     agent_names: Iterable[str] = (),
@@ -1598,6 +1664,10 @@ def validate_deployment(
         providers: Egress proxy upstream names — None when there is no proxy.
         state_artifacts: Whether ``orchestrator.state_artifact_root`` is configured —
             없으면 ``summarize`` 압축을 선언한 그래프를 거절합니다.
+        user_owned: Agent name to whether a regular user owns it (#1108) — None treats all as
+            the operator's.
+        external_approved: (agent, fingerprint) to whether the operator approved its outside
+            reach (#1108) — None skips the check.
 
     Returns:
         The validation report.
@@ -1621,6 +1691,8 @@ def validate_deployment(
         providers=providers,
         state_artifacts=state_artifacts,
         durable_checkpointer=durable_checkpointer,
+        user_owned=user_owned,
+        external_approved=external_approved,
         channels=dict(channels or {}),
         graph_names=frozenset(graph_names),
         agent_names=frozenset(agent_names),
@@ -1633,5 +1705,7 @@ __all__ = [
     "Finding",
     "GraphMode",
     "ValidationReport",
+    "external_fingerprint",
+    "external_targets",
     "validate_deployment",
 ]

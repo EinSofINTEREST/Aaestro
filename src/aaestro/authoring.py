@@ -188,6 +188,11 @@ class Author:
         visible: Which saved declarations a user's validation sees (#1108) — ``(kind, key)``.
             None 이면 전부 (운영자). 사용자의 검증은 자기 에이전트 · 그래프와 멤버 그룹의
             문제만 보고 채널은 보지 않는다 — 남의 선언이 finding 으로 새지 않게.
+        user_owned: Agent name to whether a regular user owns it (#1108). 배포 검증
+            (``deploying=True``) 에서만 쓴다 — secrets 의 global 스코프를 닫는다.
+        external_approved: (agent, fingerprint) to the operator's approval of its outside
+            reach (#1108). 배포 검증에서만 본다 — 승인은 저장된 선언에만 줄 수 있으므로
+            저장 · 초안 검증이 이것으로 막히면 승인할 선언을 만들 길이 없다.
     """
 
     catalog: Catalog
@@ -203,6 +208,8 @@ class Author:
     secrets: SecretSource | None = None
     secrets_lenient: bool = False
     visible: Callable[[str, str], bool] | None = None
+    user_owned: Callable[[str], bool] | None = None
+    external_approved: Callable[[str, str], bool] | None = None
 
     # --- 검증 ----------------------------------------------------------------
 
@@ -287,6 +294,9 @@ class Author:
             providers=self.providers,
             state_artifacts=self.state_artifacts,
             durable_checkpointer=self.durable_checkpointer,
+            # 저장 · 초안 검증은 그대로 둔다 (#1108) — 사용자 규칙은 배포에서 거절한다
+            user_owned=self.user_owned if deploying else None,
+            external_approved=self.external_approved if deploying else None,
             host_cpu_cores=self.host_cpu_cores,
             host_memory_bytes=self.host_memory_bytes,
         )

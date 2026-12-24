@@ -286,6 +286,8 @@ CFG_002: 그룹 정의 오류 / 스코프 해석 실패 (secrets 미해석 포�
 
 ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모델 provider·결정 provider (category: forbidden, HTTP 403).
          메모리와 A2A 거부는 각 도메인 코드(MEM_001, A2A_004)를 쓴다
+         배포 검증의 외부 접속 미승인 (`details.kind: external_access_pending` — 사용자 에이전트의 egress 호스트 ·
+         원격 MCP · sidecar 대상을 운영자가 지금 지문으로 승인하지 않음, #1108) 도 이 코드다
 ACC_002: 권한 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (category: network, retryable, HTTP 503)
 ACC_003: 부여 거절 — 확장 상한 초과, 권한 에이전트의 자기 부여·자기 상한 변경, 작업 에이전트의
          부여 API 호출 (category: forbidden, HTTP 403)

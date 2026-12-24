@@ -777,6 +777,9 @@ class DeploymentManager:
     """레지스트리 없이 공유 서명 키로 A2A 를 잇는 것을 허용하는가
     (#415, ``AAESTRO_ALLOW_A2A_TOKEN_MODE``). 개발 · 단일 신뢰 영역 전용 — 꺼져 있으면 연결을
     선언한 그래프의 배포를 기동 전에 거절한다."""
+    user_owned: Callable[[str], bool] | None = None
+    """에이전트 이름 → 일반 사용자 소유인가 (#1108). 참이면 secrets 를 global 스코프에서 해석하지
+    않는다 — 배포 검증 (`Author.user_owned`) 과 같은 판정이다. None 이면 모두 운영자 것."""
     egress: EgressEndpoints | None = None
     """이그레스 프록시 (#293) — 있으면 외부 HTTPS·모델 API 를 프록시로 보내고 모델 키를 넣지
     않는다."""
@@ -2969,6 +2972,7 @@ class DeploymentManager:
             groups=self.catalog.groups().items,
             keys=self.secrets.keys,
             proxied=self.egress is not None,
+            user_owned=self.user_owned is not None and self.user_owned(manifest.name),
         )
         scoped = secret_env(plan, self.secrets)
         infra = dict(self.agent_env)

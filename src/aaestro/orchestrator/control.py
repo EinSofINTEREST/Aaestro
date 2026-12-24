@@ -84,7 +84,7 @@ from aaestro.orchestrator.login import (
     Logins,
     Role,
 )
-from aaestro.orchestrator.owners import OPERATOR, UserScope, require_owner
+from aaestro.orchestrator.owners import OPERATOR, UserScope, external_access, require_owner
 from aaestro.orchestrator.runstore import (
     RESUMING_VERDICTS,
     UNFINISHED_STATUSES,
@@ -687,6 +687,8 @@ def create_app(
         _mount_agent_tasks(api, tasks)
     if logins is not None and logins.accounts is not None:
         _mount_account_admin(api, logins, logins.accounts)
+        if catalog is not None:
+            _mount_external_access(api, catalog, logins.accounts)
     audiences = None
     if access is not None:
         from aaestro.orchestrator.access_api import mount_access
@@ -985,6 +987,70 @@ def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccount
         return await set_active(name, active=True)
 
 
+class ExternalApproval(BaseModel):
+    """``POST /v1/agents/{name}/external-access/approve`` 본문 — 승인할 지문 (#1108)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    fingerprint: str = Field(strict=True)
+
+
+def _mount_external_access(api: APIRouter, catalog: Catalog, accounts: SqliteAccountStore) -> None:
+    """사용자 에이전트의 외부 접속 승인 (#1108) — 운영자 라우터에만 있다.
+
+    승인은 (에이전트, 지문) 이다 — 대상이 바뀌면 배포 검증이 다시 거절한다. 감사 줄에는 대상
+    원문을 싣지 않고 수만 싣는다.
+    """
+
+    def refused(message: str, reason: str) -> AaestroError:
+        return AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message=message,
+            details={"field": "fingerprint", "reason": reason},
+        )
+
+    @api.get("/v1/external-access")
+    async def list_external_access() -> dict[str, Any]:
+        def collect() -> list[dict[str, Any]]:
+            items = []
+            for name, manifest in catalog.agents().items.items():
+                found = external_access(accounts, manifest)
+                if found["state"] != "not_required":
+                    items.append({"agent": name, "owner": accounts.owner("agent", name), **found})
+            return items
+
+        return {"items": await asyncio.to_thread(collect)}
+
+    @api.post("/v1/agents/{name}/external-access/approve")
+    async def approve_external_access(
+        name: str, body: Annotated[Any, Body()] = None
+    ) -> dict[str, Any]:
+        form = _parsed({} if body is None else body, ExternalApproval)
+        manifest = catalog.agent(name)
+        found = await asyncio.to_thread(external_access, accounts, manifest)
+        if found["state"] == "not_required":
+            raise refused("agent does not need external access approval", "not_required")
+        if form.fingerprint != found["fingerprint"]:
+            raise refused("fingerprint does not match the current targets", "fingerprint_mismatch")
+        await asyncio.to_thread(
+            accounts.approve_external, name, form.fingerprint, found["targets"], OPERATOR
+        )
+        log.info(
+            "external access approved",
+            agent=name,
+            decided_by=OPERATOR,
+            target_count=len(found["targets"]),
+        )
+        return {**found, "state": "approved"}
+
+    @api.post("/v1/agents/{name}/external-access/revoke", status_code=status.HTTP_204_NO_CONTENT)
+    async def revoke_external_access(name: str) -> Response:
+        if await asyncio.to_thread(accounts.revoke_external, name):
+            log.info("external access revoked", agent=name, decided_by=OPERATOR)
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
 def _invalid_control_token() -> HTTPException:
     """자격 없는 요청의 401 — 모든 운영자 라우트 검사가 같은 본문 · 헤더를 낸다."""
     return HTTPException(
@@ -1202,8 +1268,12 @@ def _mount_catalog(api: APIRouter, catalog: Catalog, owners: SqliteAccountStore 
 
     @api.get("/v1/agents")
     async def list_agents(request: Request) -> dict[str, Any]:
+        found = await visible(request, "agent", catalog.agents())
+        access = await asyncio.to_thread(
+            lambda: {n: external_access(owners, m) for n, m in found.items.items()}
+        )
         return listing(
-            await visible(request, "agent", catalog.agents()),
+            found,
             lambda m: {
                 "name": m.name,
                 "version": m.metadata.version,
@@ -1211,6 +1281,7 @@ def _mount_catalog(api: APIRouter, catalog: Catalog, owners: SqliteAccountStore 
                 "description": m.metadata.description,
                 "display_name": m.metadata.display_name,
                 "model": {"provider": m.spec.model.provider, "name": m.spec.model.name},
+                "external_access": access[m.name],
             },
         )
 
@@ -1218,6 +1289,14 @@ def _mount_catalog(api: APIRouter, catalog: Catalog, owners: SqliteAccountStore 
     async def get_agent(request: Request, name: str) -> dict[str, Any]:
         await _require_own(owners, request, "agent", name)
         return catalog.agent(name).model_dump(mode="json", by_alias=True)
+
+    # 단건 본문은 선언 그대로다 — UI 가 그것을 고쳐 다시 저장하므로 (extra="forbid") 필드를 덧붙이지
+    # 않고 형제 경로로 둔다 (#1108)
+    @api.get("/v1/agents/{name}/external-access")
+    async def get_external_access(request: Request, name: str) -> dict[str, Any]:
+        await _require_own(owners, request, "agent", name)
+        manifest = catalog.agent(name)
+        return await asyncio.to_thread(external_access, owners, manifest)
 
     @api.get("/v1/graphs")
     async def list_graphs(request: Request) -> dict[str, Any]:

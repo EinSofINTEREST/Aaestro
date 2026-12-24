@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import json
 import secrets
 import sqlite3
 import threading
@@ -66,6 +67,13 @@ CREATE TABLE IF NOT EXISTS group_members (
     role TEXT NOT NULL,
     created_at REAL NOT NULL,
     PRIMARY KEY (group_key, account)
+);
+CREATE TABLE IF NOT EXISTS external_approvals (
+    agent TEXT PRIMARY KEY,
+    fingerprint TEXT NOT NULL,
+    targets TEXT NOT NULL,
+    decided_by TEXT NOT NULL,
+    decided_at REAL NOT NULL
 );
 """
 OWNER_KINDS = frozenset({"agent", "graph"})
@@ -328,6 +336,31 @@ class SqliteAccountStore:
                 "SELECT group_key FROM group_members WHERE account = ?", (account,)
             ).fetchall()
         return frozenset(str(row[0]) for row in rows)
+
+    def approve_external(
+        self, agent: str, fingerprint: str, targets: list[dict[str, str]], decided_by: str
+    ) -> None:
+        """Record the operator's approval of an agent's outside reach (#1108) — 최신 하나만."""
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO external_approvals"
+                " (agent, fingerprint, targets, decided_by, decided_at) VALUES (?,?,?,?,?)",
+                (agent, fingerprint, json.dumps(targets), decided_by, self.clock()),
+            )
+
+    def revoke_external(self, agent: str) -> bool:
+        """Drop an agent's approval (#1108); whether a row was there."""
+        with self._transaction() as conn:
+            gone = conn.execute("DELETE FROM external_approvals WHERE agent = ?", (agent,)).rowcount
+        return gone > 0
+
+    def external_approval(self, agent: str) -> str | None:
+        """The approved fingerprint of an agent's outside reach, or None (#1108)."""
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT fingerprint FROM external_approvals WHERE agent = ?", (agent,)
+            ).fetchone()
+        return None if row is None else str(row[0])
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from aaestro.catalog import not_found
 from aaestro.core.compaction import SummarizePolicy
@@ -55,6 +55,23 @@ def require_deployment_owner(
 
     if not _owns(store, principal, "graph", graph):
         raise not_deployed(deployment_id)
+
+
+def external_access(store: SqliteAccountStore | None, manifest: AgentManifest) -> dict[str, Any]:
+    """An agent's outside-reach approval state (#1108): not_required, pending or approved.
+
+    운영자 소유 · 대상 없음 · 계정 저장소 없는 구성은 ``not_required`` 다. 승인은 지금 지문과
+    같을 때만 ``approved`` — 대상이 바뀌면 다시 ``pending`` 이다.
+    """
+    from aaestro.deploy import external_fingerprint, external_targets
+
+    targets = external_targets(manifest)
+    fingerprint = external_fingerprint(targets)
+    state = "not_required"
+    if store is not None and targets and store.owner("agent", manifest.name) != OPERATOR:
+        approved = store.external_approval(manifest.name) == fingerprint
+        state = "approved" if approved else "pending"
+    return {"state": state, "targets": targets, "fingerprint": fingerprint}
 
 
 def _owns(store: SqliteAccountStore, principal: str, kind: str, key: str) -> bool:
