@@ -629,3 +629,35 @@ def test_the_loser_of_a_concurrent_decision_lifts_nothing(registry):
         registry.decide_pending(held.pending_id, approve=True, remember="always")
 
     assert registry.store.rule(rule.rule_id).lifted_at is None
+
+
+def test_an_always_approval_does_not_lift_an_ask_set_after_the_hold(registry, clock):
+    allow(registry, TOOL)
+    old = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "send")
+    clock.now += 10
+    registry.lift(old.rule_id)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="again")
+    clock.now += 10
+
+    registry.decide_pending(held.pending_id, approve=True, remember="always")
+
+    assert registry.decide(WORKER, ResourceKind.MCP_TOOL, TOOL).outcome.value == "ask"
+
+
+def test_a_task_memory_from_before_a_new_ask_is_not_used(registry, clock):
+    allow(registry, TOOL, "mail/read")
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    clock.now += 1
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+    registry.decide_pending(held.pending_id, approve=True, remember="task")
+    clock.now += 1
+    other = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="U")
+    registry.decide_pending(other.pending_id, approve=True, remember="always")
+    clock.now += 1
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="again")
+    clock.now += 1
+
+    again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+
+    assert again.status is AskStatus.PENDING, "재지정 전의 승인 기억이 쓰였다"

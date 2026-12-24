@@ -2275,7 +2275,7 @@ same agent, kind, target and claimed task id is approved without asking (see
 `POST /v1/access/pending`). A call without a task id, from another task, through a CONNECT tunnel,
 or after the window is asked again. The task id is what the agent's container **claims** — a
 convenience, not enforcement: a container that forges it gains only another call of the same
-agent to the same target, bounded by the window. `remember: "always"` (approve only, #1075) lifts the ask rules of that agent
+agent to the same target, bounded by the window. Asking the target again discards remembered approvals from before the new ask. `remember: "always"` (approve only, #1075) lifts the ask rules of that agent
 that cover the held call's kind and target (as `DELETE /v1/access/rules/{rule_id}` does — `lifted_at` is
 set, logged as `access ask lifted by approval` with `decided_by`, `pending_id` and the rule id as
 `grant_id`): later calls are no longer held. It is no new permission — a call that was allowed before

@@ -714,10 +714,17 @@ class AccessRegistry:
             claimed_task_id=claimed_task_id,
             claimed_caller=claimed_caller,
         )
+        # 기억은 지금 묻게 만든 ask 지정 이후의 승인만 쓴다 — 재지정 전의 기억은 버린다
+        since = max(
+            [now - self.ask_remember_s]
+            + [
+                r.created_at
+                for r in self.store.rules(agent)
+                if r.effect is Effect.ASK and r.active(now) and r.covers(kind, target, None)
+            ]
+        )
         origin = (
-            self.store.remembered(
-                agent, kind, target, claimed_caller, claimed_task_id, now - self.ask_remember_s
-            )
+            self.store.remembered(agent, kind, target, claimed_caller, claimed_task_id, since)
             if claimed_task_id is not None
             else None
         )
@@ -791,7 +798,7 @@ class AccessRegistry:
         다음 보류를 ``ask_remember_s`` 동안 곧바로 승인하게 남긴다 (#1074). ``always`` (#1075) 는
         그 보류의 (종류, 대상) 에 걸린 이 에이전트의 ask 규칙을 ``lift`` 로 해제한다 — 새 권한이
         아니라 묻기만 멈춘다. 승인은 이미 기록된 뒤라 ``lift`` 가 실패하면 오류만 올라가고 승인은
-        남는다 (운영자가 규칙을 직접 해제한다).
+        남는다 (운영자가 규칙을 직접 해제한다). 보류 뒤에 다시 지정한 ask 는 해제하지 않는다.
 
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if no such call, ``ACC_004`` if it is not pending
@@ -812,6 +819,7 @@ class AccessRegistry:
                     rule.effect is Effect.ASK
                     and rule.active(now)
                     and rule.covers(settled.kind, settled.target, None)
+                    and rule.created_at <= settled.created_at
                 ):
                     self.lift(rule.rule_id)
                     log.info(
