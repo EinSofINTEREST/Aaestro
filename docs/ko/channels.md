@@ -239,12 +239,22 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 - **pending 복구.** 저장소에 `pending` 으로 남은 메시지는 기동 때와, 게이트웨이가 도는 동안 60초마다 다시 처리한다
   (`PENDING_RETRY_INTERVAL_S` — 한 번의 처리는 세션 만들기 · 보내기와 재배포 교체의 만들기 · 보내기가 각각 세 번이라
   많아야 열두 번 부르므로 메시지 하나가 control plane 을 두드리는 것은 분당 열두 번까지다). 이미 큐에 있거나 처리 중인 메시지는 다시 넣지 않고, 다시 넣는 메시지는 받은 순서대로 들어가 같은 대화
-  순서 잠금을 지난다. 한계: 한 대화의 앞 메시지가 `pending` 인 동안 뒤 메시지가 먼저 처리될 수 있다. 이 게이트웨이 프로세스가
-  처음 큐에 넣은 뒤 한 시간이 지나도 `pending` 인 메시지 (`PENDING_MAX_AGE_S` — 받은 시각이 아니라 처음 넣은 시각부터 잰다.
-  오래 내려가 있었어도 기동은 pending 메시지를 한 번씩 다시 보내, control plane 이 이미 받은 메시지는 감시가 걸린다) 는 다시 보내지 않고 재처리 전에 실패로 닫는다 (ERROR
-  `channel message pending too long, closed`, `error_code` `TO_001`, `inbound`/`failed` 로 센다). 안내는 8 과 같은 규칙
-  (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보낸다. 닫기를 기록하지 못하면 아무것도 보내지
-  않고 다음 주기에 다시 닫는다. 그 사이 다른 처리가 끝낸 메시지는 그대로 둔다 (닫기는 아직 `pending` 인 행만 바꾼다). 재처리 한 주기의 실패 (저장소를 읽지 못함) 는 WARN (`channel pending messages not
+  순서 잠금을 지난다. 한계: 한 대화의 앞 메시지가 `pending` 인 동안 뒤 메시지가 먼저 처리될 수 있다. 받은 뒤 한 시간이
+  지나도 `pending` 인 메시지 (`PENDING_MAX_AGE_S` — 저장소 시계로 기록한 inbox `received_at` 부터 잰다. 재시작해도 다시
+  세지 않으므로 오래된 메시지가 재시작 뒤 늦게 run 이 되지 않는다) 는 기동 때든 도는 중이든 다시 보내지 않는다 (큐에 있거나 처리 중인 메시지는 빼고).
+  닫기 전에 control plane 이 이미 받았는지 확인한다: 그 대화의 세션 매핑이 없으면 보낸 적이 없으므로 조회 없이 닫는다. 있으면
+  매핑된 세션을 읽어 (`GET /v1/sessions/{id}`, 주기마다 그런 메시지 하나당 한 번) 그 메시지의 `message_id` 턴을 찾는다.
+  턴이 있으면 실패가 **아니다**: 정상 경로와 같은 감시를 걸고 (결과는 원래 대화로 간다) done 으로 닫으며 처리한 메시지처럼
+  `inbound`/`completed` 로 센다 (INFO `channel message pending too long was accepted, closed`). 턴이 없으면
+  실패로 닫는다 (ERROR `channel message pending too long, closed`, `error_code` `TO_001`, `inbound`/`failed` 로 센다).
+  안내는 8 과 같은 규칙 (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보낸다. 확인의 모든 실패
+  (매핑을 읽지 못함 · 세션 조회가 어떤 이유로든 실패 — control plane 에 닿지 못함 · 401 · 그 밖의 오류) 는 확인 실패다 — 닫지도 보내지도 않는다 — WARN `channel pending message not
+  checked` 를 남기고 다음 주기에 다시 본다 (따로 상한은 없다). 한계: 확인은 매핑된 세션만 보고 이어받은 세션 사슬을 앞으로
+  따라가지 않는다 (뒤를 이은 세션 id 는 control plane 내부의 carry id 라 게이트웨이가 쓰지 않는다). 게이트웨이는 메시지가 들어간 세션으로 매핑을
+  옮기므로 놓치는 것은 매핑 옮기기가 실패했거나 응답을 잃은 사이 세션이 이어진 메시지, 그리고 응답을 잃은 사이 같은 대화의 다른 메시지가
+  세션 교체 (재배포 · 사라진 세션) 로 매핑을 옮긴 메시지다 — 그 메시지는 앞 · 뒤 세션에 턴이 있어도 실패로 닫힌다.
+  닫기를 기록하지 못하면 아무것도 보내지 않고 다음 주기에 다시 본다. 그 사이 다른 처리가 끝낸 메시지는 그대로 둔다 (닫기는 아직
+  `pending` 인 행만 바꾼다). 재처리 한 주기의 실패 (저장소를 읽지 못함) 는 WARN (`channel pending messages not
   retried`) 으로 남기고 감시 루프는 계속 돈다. 메시지는 control plane 에서
   **멱등** 이다: `message_id` 가 플랫폼 메시지에서 유도되므로 다시 보내면 이미 있는 턴으로 답이 오고 run (또는
   direct 태스크) 이 두 번 뜨지 않는다. 대화 → 세션 매핑은 메시지를 보내기 전에 쓴다. 매핑을 쓰지 못하거나 메시지가
@@ -459,8 +469,8 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 - 끝난 행은 정리한다: 시작 직후와 이후 한 시간마다 7일이 지난 행을 지운다 — `done` inbox 행, `sent` / `failed` /
   `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다), `sent` / `failed` / `closed` 턴 감시 행, 7일 동안 쓰이지 않은 `sessions` 매핑 행
   (그 대화의 다음 메시지는 새 세션을 연다). 7일보다 오래 `pending` 으로 남은 메시지가 있으면 run 전달 · 턴 감시 행을 지우지 않는다 —
-  기동이 같은 `message_id` 로 다시 보내기 때문이다. 도는 게이트웨이는 처음 큐에 넣은 뒤 한 시간이 지난 메시지를 닫으므로
-  (pending 복구) 그런 메시지는 그보다 오래 내려가 있었거나 닫기를 기록하지 못한 게이트웨이에만 남는다. `pending` · `watching` · `retry` · `sending` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
+  닫기 전 확인 (pending 복구) 이 그 감시를 다시 걸 수 있기 때문이다. 도는 게이트웨이는 받은 뒤 한 시간이 지난 메시지를
+  판정하므로 그런 메시지는 그보다 오래 내려가 있었거나 확인 · 닫기를 기록하지 못한 게이트웨이에만 남는다. `pending` · `watching` · `retry` · `sending` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
   (Slack 봉투 재시도는 몇 분, Telegram 은 확인한 update 를 다시 주지 않고 확인 안 된 것도 최대 24시간만 둔다) 보다
   길어 지운 키의 메시지는 다시 오지 않는다. 그 창을 넘는 재전달은 새 메시지로 처리된다 (보장 밖).
 - `aaestro validate` 는 아직 채널 선언을 검사하지 않는다. 잘못된 선언은 게이트웨이가 기동 때 읽고

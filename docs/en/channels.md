@@ -267,15 +267,30 @@ connection permission. A binding may target a graph or agent of any group.
   so a message knocks on the control plane at most twelve times a minute). A message already queued
   or being handled is not queued again, and requeued messages go in the order they were received and pass
   the same per-conversation order lock. Limit: while an earlier message of a conversation is `pending`, a
-  later one of the same conversation can be handled first. A message still `pending` an hour after this
-  gateway process first queued it (`PENDING_MAX_AGE_S` — counted from the first queueing, not from receipt, so
-  after a long outage the start still posts each pending message once and a message the control plane
-  had already taken gets its watch) is not sent again: it is closed as failed before the requeue (ERROR
+  later one of the same conversation can be handled first. A message still `pending` an hour after it
+  was received (`PENDING_MAX_AGE_S` — counted from the inbox `received_at`, written with the store clock, so
+  a restart does not start the count again and an old message never becomes a late run after a restart) is
+  not sent again — at start and while running alike (messages queued or being handled are left out). Before
+  closing it the gateway checks whether the control plane already took it: with no session mapped for the
+  conversation it was never accepted and is closed without a lookup; otherwise it reads the mapped session
+  (`GET /v1/sessions/{id}`, one call per such message per cycle) and looks for the turn with the message's
+  `message_id`. If the turn exists the message is **not** a failure: the gateway puts the same watch as the
+  normal path on it (the result goes back to the original conversation), marks it done and counts it
+  `inbound`/`completed` like a handled message (INFO `channel message pending too long was accepted, closed`).
+  If there is no turn it is closed as failed (ERROR
   `channel message pending too long, closed`, `error_code` `TO_001`, counted
   `inbound`/`failed`), with the failure notice of step 8 under the same rule (agent targets, graph
-  bindings that declare `deliver: [run_failed]`). If closing it cannot be recorded, nothing is sent and
-  the next cycle closes it again; a message that another handling finished in the meantime is left as it is
-  (the close only changes a row that is still `pending`). A failed requeue cycle (the store cannot be read) is a WARN
+  bindings that declare `deliver: [run_failed]`). Any failure of the check (the map cannot be read, or the session
+  lookup fails for any reason — unreachable control plane, 401, any other error) is a failed check: nothing is closed or sent: WARN
+  `channel pending message not checked` and the next cycle checks again — with no cap of its own. Limit:
+  the check reads the mapped session only and does not follow a carry chain forward (the id of the session that
+  took over is the control plane's internal carry id, which the gateway does not use). The gateway moves its map
+  to the session a message landed in, so this misses a message whose map move failed or whose answer was lost
+  while the session was carried, and a message whose answer was lost while another message of the same
+  conversation moved the map to a replacement session (a redeploy or a vanished session) — such a message is
+  closed as failed although an earlier or later session holds its turn. If closing cannot be recorded,
+  nothing is sent and the next cycle checks again; a message that another handling finished in the meantime
+  is left as it is (the close only changes a row that is still `pending`). A failed requeue cycle (the store cannot be read) is a WARN
   (`channel pending messages not retried`) and the watch loop goes on. The
   message is **idempotent in the control plane**: the `message_id` is derived from the platform message, so posting
   it again answers with the turn that exists and no second run (or direct task) starts. The map from
@@ -513,9 +528,9 @@ is disabled for the app, startup fails with `CFG_002`.
   inbox rows, `sent` / `failed` / `closed` run deliveries, and `sent` / `failed` gate notices (a notice of a
   run still watched is kept), `sent` / `failed` / `closed` turn watches, and `sessions` map rows that were not used for 7 days (the
   next message of that conversation opens a new session). The run delivery and turn watch rows are
-  kept while a message older than that is still `pending`, because the start posts it again under the same
-  `message_id`. A running gateway closes a message an hour after first queueing it (Pending recovery), so such a
-  message is left only by a gateway that was down longer than that or that cannot record the close. `pending`, `watching`, `retry` and `sending` rows are never
+  kept while a message older than that is still `pending`, because the check before closing it (Pending
+  recovery) can put its watch on again. A running gateway settles a message an hour after receiving it, so
+  such a message is left only by a gateway that was down longer than that or that cannot check or record the close. `pending`, `watching`, `retry` and `sending` rows are never
   deleted. The 7 days exceed the platform redelivery window (Slack envelope retries last minutes;
   Telegram does not resend acknowledged updates and keeps unacknowledged ones for at most 24 hours), so a
   pruned key's message does not arrive again. A redelivery beyond that window is handled as a new message

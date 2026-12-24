@@ -9,11 +9,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 import pytest
+from structlog.testing import capture_logs
 
 from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import (
@@ -501,16 +503,46 @@ async def test_message_left_pending_by_an_outage_is_retried_without_a_restart(st
     assert await s.store.pending("ops") == []
 
 
-async def test_startup_resends_a_long_pending_message_instead_of_closing_it(stack, monkeypatch):
-    """크래시 직전 접수된 메시지 (post 뒤 mark_done 전) 는 오래 내려가 있었어도 기동이 다시 보낸다.
+async def run_until(s: Stack, done: Callable[[], bool]) -> None:
+    """게이트웨이 ``run`` 을 (Ticks 시계로) 띄우고 조건이 서면 멈춘다."""
+    task = asyncio.create_task(s.gateway(ticks=Ticks()).run())
+    try:
+        for _ in range(5000):
+            if done():
+                break
+            await asyncio.sleep(0.001)
+        else:
+            raise AssertionError("condition never held")
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
-    상한은 이 프로세스가 처음 큐에 넣은 시각부터 잰다 — 받은 지 두 시간 된 메시지도 닫지 않고,
-    같은 message_id 라 이미 있는 턴에 감시가 걸려 run 은 한 번이고 결과가 원래 대화로 간다.
+
+def inbound_count(s: Stack, status: str) -> float | None:
+    labels = {"platform": "telegram", "direction": "inbound", "status": status}
+    return s.metrics.registry.get_sample_value("aaestro_channel_messages_total", labels)
+
+
+def received_long_ago(s: Stack) -> None:
+    """다음 기록의 받은 시각을 두 시간 전으로 — 기록 뒤 `now` 로 돌린다."""
+    s.store.clock = lambda: datetime.now(UTC) - timedelta(hours=2)
+
+
+def now(s: Stack) -> None:
+    s.store.clock = lambda: datetime.now(UTC)
+
+
+async def test_startup_watches_a_long_pending_message_whose_turn_exists(stack, monkeypatch):
+    """크래시 직전 접수된 메시지 (post 뒤 mark_done 전) — 받은 지 상한이 지났으면 기동이 다시 보내지
+    않고, 매핑된 세션의 같은 message_id 턴을 찾아 감시를 건다. run 은 한 번이고 결과가 원래 대화로
+    간다 (실패 안내 · 실패 계수 없음). 완료는 메시지 하나당 정확히 한 번 센다.
     """
     s = stack()
-    s.store.clock = lambda: datetime.now(UTC) - timedelta(hours=2)
+    received_long_ago(s)
     inbound = message(1)
     assert await s.store.record("ops", inbound)
+    now(s)
     real_mark_done = s.store.mark_done
 
     async def crashed(channel: str, delivery_key: str) -> bool:
@@ -523,21 +555,51 @@ async def test_startup_resends_a_long_pending_message_instead_of_closing_it(stac
     await settle(s.sessions)
     assert len(s.runtime.inputs) == 1
     monkeypatch.setattr(s.store, "mark_done", real_mark_done)
+    posts = s.transport.posts
+    # handle 은 닫지 못했으므로 세지 않았다 — 닫는 확인 경로가 한 번 센다
+    assert not inbound_count(s, "completed")
 
-    task = asyncio.create_task(s.gateway(ticks=Ticks()).run())
-    try:
-        for _ in range(5000):
-            if sent(s):
-                break
-            await asyncio.sleep(0.001)
-    finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+    with capture_logs() as logs:
+        await run_until(s, lambda: bool(sent(s)))
 
     assert sent(s) == ["echo:m1"]
+    assert s.transport.posts == posts  # 다시 보내지 않았다
     assert len(s.runtime.inputs) == 1
     assert len(s.user_turns()) == 1
     assert await s.store.pending("ops") == []
-    labels = {"platform": "telegram", "direction": "inbound", "status": "failed"}
-    assert s.metrics.registry.get_sample_value("aaestro_channel_messages_total", labels) == 0
+    assert inbound_count(s, "failed") == 0
+    assert inbound_count(s, "completed") == 1
+    assert any(e["event"] == "channel message pending too long was accepted, closed" for e in logs)
+
+
+async def test_startup_closes_a_long_pending_message_without_a_turn(stack):
+    """매핑된 세션에 그 메시지의 턴이 없으면 다시 보내지 않고 실패로 닫는다 — 늦은 run 이 없다."""
+    s = stack()
+    await s.deliver(message(1))  # 대화의 세션과 매핑을 만든다
+    await settle(s.sessions)
+    received_long_ago(s)
+    assert await s.store.record("ops", message(2))
+    now(s)
+    posts = s.transport.posts
+
+    await run_until(s, lambda: inbound_count(s, "failed") == 1)
+
+    assert s.transport.posts == posts
+    assert len(s.runtime.inputs) == 1
+    assert [text for _, text in s.user_turns()] == ["m1"]
+    assert await s.store.pending("ops") == []
+
+
+async def test_startup_closes_a_long_pending_message_of_an_unmapped_conversation(stack):
+    """매핑이 없으면 보낸 적이 없다 — 세션을 만들거나 묻지 않고 실패로 닫는다."""
+    s = stack()
+    received_long_ago(s)
+    assert await s.store.record("ops", message(1))
+    now(s)
+
+    await run_until(s, lambda: inbound_count(s, "failed") == 1)
+
+    assert s.transport.posts == 0
+    assert s.session_store.list() == []
+    assert s.runtime.inputs == []
+    assert await s.store.pending("ops") == []

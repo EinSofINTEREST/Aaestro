@@ -314,6 +314,23 @@ class ChannelStore:
         )
         return [_message_of(row) for row in rows]
 
+    async def pending_before(self, channel: str, before: datetime) -> list[InboundMessage]:
+        """Pending messages received before ``before`` (store clock), in the order recorded.
+
+        받은 시각 (``received_at`` — 기록할 때의 저장소 시계) 이 ``before`` 보다 이른 pending
+        메시지. 재시작을 넘어 같은 기준이다.
+        """
+        rows = await self._run(
+            "pending messages could not be read",
+            channel,
+            lambda conn: conn.execute(
+                "SELECT * FROM inbox WHERE channel = ? AND status = ? AND received_at < ? "
+                "ORDER BY seq",
+                (channel, PENDING, before.isoformat()),
+            ).fetchall(),
+        )
+        return [_message_of(row) for row in rows]
+
     async def mark_done(self, channel: str, delivery_key: str) -> bool:
         """Mark a pending message as handled and drop its body; False if it was not pending.
 
@@ -616,9 +633,9 @@ class ChannelStore:
                     "DELETE FROM inbox WHERE channel = ? AND status = ? AND received_at < ?",
                     (channel, DONE, cutoff),
                 ).rowcount
-                # 보존 기간보다 오래 남은 pending 메시지는 기동 복구가 같은 message_id 로 다시
-                # 보내 감시 행을 되살린다 — 그 전달 기록 (어느 행인지 모른다) 을 지우면 끝난
-                # 결과를 다시 보낸다. 그런 메시지가 남은 동안은 전달 기록을 지우지 않는다
+                # 보존 기간보다 오래 남은 pending 메시지는 닫기 전 확인이 이미 접수된 턴의 감시
+                # 행을 다시 쓴다 — 그 전달 기록 (어느 행인지 모른다) 을 지우면 끝난 결과를 다시
+                # 보낸다. 그런 메시지가 남은 동안은 전달 기록을 지우지 않는다
                 stale_pending = conn.execute(
                     "SELECT 1 FROM inbox WHERE channel = ? AND status = ? AND received_at < ?",
                     (channel, PENDING, cutoff),

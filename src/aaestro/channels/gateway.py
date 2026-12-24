@@ -85,9 +85,13 @@ PENDING_RETRY_INTERVAL_S = 60.0
 POST_RETRY 3번이라 많아야 12번 부르므로 메시지 하나가 control plane 을 두드리는 것은 분당
 12번까지다 — 재시도 대기 (1초 · 2초) 보다 충분히 길고, 회복 뒤 메시지는 1분 안에 들어간다."""
 PENDING_MAX_AGE_S = 3600.0
-"""이 프로세스가 처음 큐에 넣은 뒤 이만큼 지나도 pending 인 메시지는 다시 보내지 않고 실패로
-닫는다 — 재처리가 끝없이 control plane 을 두드리지 않게. 받은 시각이 아니라 처음 넣은 시각부터
-잰다 — 오래 내려가 있던 게이트웨이도 기동 때 한 번은 다시 보내 이미 접수된 턴에 감시를 건다."""
+"""받은 뒤 (inbox ``received_at`` — 저장소 시계) 이만큼 지나도 pending 인 메시지는 다시 보내지
+않는다 — 재처리가 끝없이 control plane 을 두드리지 않고, 재시작 뒤 오래된 메시지가 늦게 run 이
+되지 않게. 닫기 전에 매핑된 세션에 그 ``message_id`` 의 턴이 있는지 확인해 있으면 감시를 걸고
+done, 없으면 실패로 닫는다 (`_settle_stale`). 재시작해도 다시 세지 않는다. 확인은 매핑된 세션만
+본다 — 이어받은 세션은 따라가지 않는다 (뒤 세션 id 는 control plane 내부의 carry_id 라 게이트웨이가
+쓰지 않는다). 그래서 응답을 잃은 사이 같은 대화의 다른 메시지가 세션 교체 (재배포 · 사라진 세션) 로
+매핑을 옮겼으면, 옛 세션에 턴이 있어도 실패로 닫힌다."""
 TRUNCATED_MARK = "\n(truncated)"
 """run 결과 · direct 회신이 ``MAX_REPLY_CHARS`` · 플랫폼 한도 (``fits``) 를 넘어 잘렸다는 표시."""
 RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
@@ -223,9 +227,6 @@ class Gateway:
         # 큐에 넣을 때 더하고 처리가 끝나면 (어떤 결말이든) 뺀다.
         # shortcut: 프로세스 메모리, 게이트웨이를 여럿 띄우려면 저장소 임대로
         self._inflight: set[str] = set()
-        # delivery_key → 이 프로세스가 처음 큐에 넣은 단조 시각 — pending 상한의 기준.
-        # done 이 되면 지운다
-        self._first_queued: dict[str, float] = {}
         self._queue: asyncio.Queue[InboundMessage] = asyncio.Queue()
         # 대화 (session_key) 마다의 순서 잠금과 기다리는 수 — 쓰이지 않게 되면 지운다
         self._order: dict[str, tuple[asyncio.Lock, int]] = {}
@@ -287,31 +288,79 @@ class Gateway:
         if message.delivery_key in self._inflight:
             return
         self._inflight.add(message.delivery_key)
-        self._first_queued.setdefault(message.delivery_key, self._clock())
         self._queue.put_nowait(message)
 
     async def retry_pending(self) -> None:
-        """Close messages pending too long, queue the rest again in the order they were received.
+        """Settle messages pending past the cap, queue the rest again in received order.
 
         실행 중 재처리 (``PENDING_RETRY_INTERVAL_S`` 마다) 와 기동 복구가 같은 길이다. 큐에 있거나
-        처리 중인 메시지는 건너뛴다. 다시 넣은 메시지도 대화 순서 잠금을 지나지만, 한 대화의 앞
+        처리 중인 메시지는 건너뛴다. 받은 지 ``PENDING_MAX_AGE_S`` 가 지난 메시지는 다시 보내지 않고
+        `_settle_stale` 로 판정한다. 다시 넣은 메시지도 대화 순서 잠금을 지나지만, 한 대화의 앞
         메시지가 pending 인 동안 뒤 메시지가 먼저 처리되는 역전은 막지 않는다 (알려진 한계).
 
         Raises:
             AaestroError: ``STOR_003`` when the inbox cannot be read.
         """
-        for message in await self._store.pending(self._channel.name):
+        name = self._channel.name
+        cutoff = self._store.clock() - timedelta(seconds=PENDING_MAX_AGE_S)
+        stale = {m.delivery_key for m in await self._store.pending_before(name, cutoff)}
+        for message in await self._store.pending(name):
             key = message.delivery_key
             if key in self._inflight:
                 continue
-            first = self._first_queued.get(key)
-            if first is not None and self._clock() - first > PENDING_MAX_AGE_S:
-                await self._expire(message)
+            if key in stale:
+                await self._settle_stale(message)
             else:
                 self._enqueue(message)
 
+    async def _settle_stale(self, message: InboundMessage) -> None:
+        """Close a message pending past the cap — watched if its turn exists, failed if not.
+
+        매핑이 없으면 보낸 적이 없다 — 조회 없이 실패로 닫는다. 매핑된 세션에 같은 ``message_id``
+        의 턴이 있으면 접수된 것이다 — 정상 경로 (`_converse`) 와 같이 감시를 걸고 done 으로 닫는다
+        (실패 계수 · 안내 없음). 세션 조회의 모든 실패 (매핑 읽기 · control plane · 401) 는 확인
+        실패다 — 닫지도 보내지도 않고 다음 주기에 다시 본다.
+        """
+        name, key = self._channel.name, message.delivery_key
+        log = self._log.bind(chat=message.chat, platform_user=message.user)
+        try:
+            session_id = await self._store.session_for(name, message.session_key)
+            view = None if session_id is None else await self._control.get_session(session_id)
+        except AaestroError as err:
+            log.warning("channel pending message not checked", error_code=err.code)
+            return
+        message_id = channel_message_id(name, key)
+        turns = [] if view is None else [t for t in view.get("turns") or () if isinstance(t, dict)]
+        turn = next((t for t in turns if t.get("message_id") == message_id), None)
+        if session_id is None or turn is None:
+            await self._expire(message)
+            return
+        seq, run_id = turn.get("seq"), turn.get("run_id") or ""
+        if not isinstance(seq, int) or isinstance(seq, bool) or not isinstance(run_id, str):
+            log.warning("channel pending message not checked",
+                        error_code=_unexpected_shape().code)  # fmt: skip
+            return
+        binding = self._channel.spec.binding_for(message.chat, message.is_direct)
+        outcome = {"session_id": session_id, "seq": seq, "run_id": run_id}
+        # `_converse` 가 submitted · queued 결과에만 감시를 거는 것과 같은 턴 (user, ignored 아님)
+        accepted = turn.get("role") == "user" and turn.get("state") != IGNORED_TURN
+        if (
+            binding is not None
+            and accepted
+            and not await self._watch(message, binding, outcome, log)
+        ):
+            return
+        try:
+            closed = await self._store.mark_done(name, key)
+        except AaestroError as err:
+            log.error("channel message could not be marked done", error_code=err.code)
+            return
+        if closed:
+            log.info("channel message pending too long was accepted, closed", session_id=session_id)
+            self._counters[INBOUND, COMPLETED].inc()
+
     async def _expire(self, message: InboundMessage) -> None:
-        """Close a message pending past ``PENDING_MAX_AGE`` as failed (lasting-failure notice).
+        """Close a stale message that never reached a session as failed (lasting-failure notice).
 
         마지막으로 남은 원인은 기록되지 않는다 — 기다리다 끝난 것이라 ``TO_001`` 로 센다. 닫기를
         먼저 기록하고 안내한다 — 기록하지 못하면 안내도 하지 않고 다음 주기에 다시 닫는다. 그 사이
@@ -323,7 +372,6 @@ class Gateway:
         except AaestroError as err:
             log.error("channel message could not be marked done", error_code=err.code)
             return
-        self._first_queued.pop(message.delivery_key, None)
         if not closed:
             return
         log.error("channel message pending too long, closed", error_code=ErrorCode.TO_001)
@@ -385,12 +433,14 @@ class Gateway:
             )
             status = FAILED
         try:
-            await self._store.mark_done(self._channel.name, message.delivery_key)
-            self._first_queued.pop(message.delivery_key, None)
+            closed = await self._store.mark_done(self._channel.name, message.delivery_key)
         except AaestroError as err:
             # pending 으로 남아 재처리가 다시 처리한다 — 같은 message_id 라 run 이 두 번 뜨지 않는다
             log.error("channel message could not be marked done", error_code=err.code)
-        self._counters[INBOUND, status].inc()
+            return
+        # 닫은 쪽만 센다 — 남은 pending 은 뒤의 재처리 · 상한 확인이 닫으며 센다 (두 번 세지 않게)
+        if closed:
+            self._counters[INBOUND, status].inc()
 
     async def _dispatch(self, message: InboundMessage, log: Any) -> str | None:
         """The inbound status to count; None leaves the message pending (nothing was called)."""

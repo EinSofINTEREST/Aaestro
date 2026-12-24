@@ -12,6 +12,7 @@ import dataclasses
 import json
 import re
 import sqlite3
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -116,6 +117,7 @@ class ControlPlane:
         self.sessions: dict[str, dict[str, Any]] = {}
         self.post_gate: asyncio.Event | None = None
         self.lose_replies = 0
+        self.session_down = False
 
     def paths(self, method: str, path: str) -> list[httpx.Request]:
         return [r for r in self.requests if r.method == method and r.url.path == path]
@@ -147,6 +149,8 @@ class ControlPlane:
                 raise httpx.ReadTimeout("reply lost", request=request)
             return answer
         if request.method == "GET" and (found := SESSION.fullmatch(path)):
+            if self.session_down:
+                return httpx.Response(503, text="down")
             sid = found.group(1)
             return httpx.Response(200, json={"session_id": sid, **self.sessions[sid]})
         return httpx.Response(404, json={"detail": "Not Found"})
@@ -789,6 +793,26 @@ async def test_run_session_map_failure_leaves_message_pending_without_posting(
     await broken.close()
 
 
+async def test_handle_counts_once_when_mark_done_fails_and_a_later_handling_closes(
+    tmp_path, plane, control, metrics
+):
+    """mark_done 이 실패한 처리는 세지 않는다 — 남은 pending 을 뒤에 닫는 처리가 한 번 센다."""
+    broken = FailingStore(tmp_path / "c.db", "mark_done")
+    await broken.record("ops", message())
+    gateway = gateway_for(FakeAdapter(), broken, control, metrics)
+
+    await gateway.handle(message())
+    assert count(metrics, "inbound", "completed") == 0
+    assert [m.delivery_key for m in await broken.pending("ops")] == ["c1:1"]
+
+    broken.fail = ""
+    await gateway.handle(message())
+
+    assert count(metrics, "inbound", "completed") == 1
+    assert await broken.pending("ops") == []
+    await broken.close()
+
+
 async def test_run_record_failure_stops_without_acknowledging(store, plane, control, metrics):
     await store.pending("ops")  # 연결과 스키마를 연다
     assert store._conn is not None
@@ -963,12 +987,20 @@ async def test_run_logs_carry_no_message_text(store, plane, control, metrics):
 # --- 실행 중 pending 재처리 (#1166 R1) ----------------------------------------------------------
 
 
+T0 = datetime(2026, 1, 1, tzinfo=UTC)
+
+
 def ticking(adapter, store, control, metrics, now: list[float], channel=None) -> Gateway:
-    """poll 대기가 단조 시계를 넘기는 게이트웨이 — 재처리 주기가 실제 대기 없이 돈다."""
+    """poll 대기가 단조 시계를 넘기는 게이트웨이 — 재처리 주기가 실제 대기 없이 돈다.
+
+    저장소 시계 (받은 시각) 도 같은 ``now`` 를 따른다.
+    """
 
     async def advance(seconds: float) -> None:
         now[0] += seconds
         await asyncio.sleep(0)
+
+    store.clock = lambda: T0 + timedelta(seconds=now[0])
 
     return Gateway(
         channel or manifest(), adapter, store, control, metrics,
@@ -1005,11 +1037,19 @@ async def test_retry_pending_does_not_queue_a_message_twice_while_it_is_handled(
     ],
     ids=["graph-without-run_failed", "graph-with-run_failed", "agent"],
 )
-async def test_retry_pending_closes_a_message_pending_past_the_cap_since_first_queued(
-    store, plane, control, metrics, channel, direct, sent
+@pytest.mark.parametrize("mapped", [True, False], ids=["mapped", "unmapped"])
+async def test_retry_pending_closes_a_message_without_a_turn_past_the_cap_since_received(
+    store, plane, control, metrics, channel, direct, sent, mapped
 ):
-    """처음 큐에 넣은 뒤 상한이 지나도 pending 이면 다시 보내지 않고 실패로 닫는다."""
-    plane.posts = [httpx.Response(503, text="busy") for _ in range(1000)]
+    """받은 뒤 상한이 지나도 pending 이고 세션에 턴이 없으면 다시 보내지 않고 실패로 닫는다.
+
+    매핑이 없으면 (세션을 만들지 못했다) 세션을 묻지 않는다.
+    """
+    busy = [httpx.Response(503, text="busy") for _ in range(1000)]
+    if mapped:
+        plane.posts = busy
+    else:
+        plane.creates = busy
     now = [0.0]
     adapter = FakeAdapter([dm() if direct else message()])
 
@@ -1021,12 +1061,88 @@ async def test_retry_pending_closes_a_message_pending_past_the_cap_since_first_q
             await spin(200)
             assert len(plane.posted()) == posts  # 닫은 뒤에는 다시 보내지 않는다
 
-    assert closed_at > PENDING_MAX_AGE_S  # 상한 전에는 계속 다시 보낸다
-    assert posts > 3
+    assert PENDING_MAX_AGE_S < closed_at <= PENDING_MAX_AGE_S + 2 * PENDING_RETRY_INTERVAL_S
+    assert posts > 3 if mapped else len(plane.created()) > 3  # 상한 전에는 계속 다시 보낸다
+    assert len(plane.paths("GET", "/v1/sessions/s-1")) == (1 if mapped else 0)
     assert await store.pending("ops") == []
     (error,) = [e for e in logs if e["event"] == "channel message pending too long, closed"]
     assert (error["log_level"], error["error_code"]) == ("error", ErrorCode.TO_001)
     assert [m.text for m in adapter.sent] == sent
+
+
+async def test_retry_pending_watches_a_message_past_the_cap_whose_turn_exists(
+    store, plane, control, metrics
+):
+    """응답을 잃어 pending 이지만 control plane 이 턴을 가진 메시지 — 닫지 않고 감시를 건다.
+
+    결과는 원래 대화로 가고 run 은 한 번, 실패 안내 · 실패 계수는 없다.
+    """
+    plane.lose_replies = 10**6
+    now = [0.0]
+    adapter = FakeAdapter([dm()])
+
+    with capture_logs() as logs:
+        async with running(ticking(adapter, store, control, metrics, now)):
+            await until(lambda: [m.text for m in adapter.sent] == ["the answer"])
+            settled_at = now[0]
+            posts = len(plane.posted())
+            await spin(200)
+            assert len(plane.posted()) == posts  # 감시를 건 뒤에는 다시 보내지 않는다
+
+    assert settled_at > PENDING_MAX_AGE_S
+    (session,) = plane.sessions.values()
+    assert [t["role"] for t in session["turns"]] == ["user", "assistant"]  # run 한 번
+    assert await store.pending("ops") == []
+    assert count(metrics, "inbound", "completed") == 1
+    assert count(metrics, "inbound", "failed") == 0
+    assert [
+        e["event"] for e in logs if e["event"].startswith("channel message pending too long")
+    ] == ["channel message pending too long was accepted, closed"]
+
+
+async def test_retry_pending_does_not_close_when_the_check_fails_and_judges_after_recovery(
+    store, plane, control, metrics
+):
+    """확인 (세션 조회) 이 실패하면 닫지도 보내지도 않고 다음 주기에 다시 본다."""
+    plane.lose_replies = 10**6
+    plane.session_down = True
+    now = [0.0]
+    adapter = FakeAdapter([dm()])
+    checks = lambda: [e for e in logs if e["event"] == "channel pending message not checked"]  # noqa: E731
+
+    with capture_logs() as logs:
+        async with running(ticking(adapter, store, control, metrics, now)):
+            await until(lambda: len(checks()) >= 3)
+            posts = len(plane.posted())
+            assert await store.pending("ops") != []
+            assert adapter.sent == []
+            await until(lambda: len(checks()) >= 5)
+            assert len(plane.posted()) == posts  # 상한을 넘긴 뒤에는 다시 보내지 않는다
+            plane.session_down = False
+            await until(lambda: [m.text for m in adapter.sent] == ["the answer"])
+
+    assert checks()[0]["log_level"] == "warning"
+    assert await store.pending("ops") == []
+    assert count(metrics, "inbound", "failed") == 0
+
+
+async def test_restart_does_not_restart_the_pending_cap(store, plane, control, metrics):
+    """상한 직전에 받은 메시지는 재시작 뒤 상한을 넘기면 확인 경로로 간다 — 다시 세지 않는다."""
+    plane.posts = [httpx.Response(503, text="busy") for _ in range(1000)]
+    now = [0.0]
+    ticking(FakeAdapter(), store, control, metrics, now)  # 저장소 시계를 now 에 묶는다
+    assert await store.record("ops", message())
+    now[0] = PENDING_MAX_AGE_S - PENDING_RETRY_INTERVAL_S
+    restarted_at = now[0]
+
+    async with running(ticking(FakeAdapter(), store, control, metrics, now)):
+        await until(lambda: len(plane.posted()) >= 1)
+    async with running(ticking(FakeAdapter(), store, control, metrics, now)):
+        await until(lambda: count(metrics, "inbound", "failed") == 1)
+        closed_at = now[0]
+
+    assert closed_at - restarted_at <= 3 * PENDING_RETRY_INTERVAL_S
+    assert await store.pending("ops") == []
 
 
 async def test_expire_of_a_message_done_meanwhile_leaves_no_notice_or_count(
