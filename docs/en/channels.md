@@ -169,7 +169,9 @@ connection permission. A binding may target a graph or agent of any group.
 8. The message is marked done whatever the result, so a restart does not replay failures.
 9. **Run results** (#1081). When the binding declares `deliver`, a submitted run (also one the control
    plane already had, `GRAPH_006`) is recorded as watched. A separate task asks the control plane
-   `GET /v1/runs/{run_id}` for every watched run every 5 seconds; inbound messages are received,
+   `GET /v1/runs/{run_id}` for every watched run — every 5 seconds for the first minute of a run's
+   watch, then at a doubling interval (10, 20, 40, up to 60 seconds) so a run that never ends (a service
+   run, a long approval wait) is not polled every tick; inbound messages are received,
    recorded and submitted independently of it, and a failed poll is logged (WARN `channel run
    delivery check failed`, `error_code`) and tried again on the next cycle. The control plane never
    calls the gateway: a run completes whether the gateway is up or not. When the run has ended, the
@@ -231,7 +233,7 @@ connection permission. A binding may target a graph or agent of any group.
   the send; if that write fails nothing is sent, and a restart never resends a run left in
   `sending`. Only a send the platform certainly did not receive — `CHAN_002` (HTTP 429) or a failure
   before the connection was made (`details.cause` `ConnectError` / `ConnectTimeout`) — is sent again,
-  on the next poll cycle. Any other failure (a timeout, an error after the request left) is logged
+  on the next poll cycle (up to 60 seconds late for a run watched for over a minute). Any other failure (a timeout, an error after the request left) is logged
   (WARN `channel run delivery failed`, `kind`, `error_code`, `cause`, `retried`), counted
   `outbound`/`failed` and not resent.
 - If recording a submitted run (the conversation → run map or the watch) fails, the message is left
@@ -412,8 +414,16 @@ is disabled for the app, startup fails with `CFG_002`.
 ## 9. Known limits and follow-ups
 
 - Thread follow-ups do not steer a running run (#367).
-- A watched service run never ends, so it stays watched; the run delivery rows are never pruned.
+- A watched service run never ends, so it stays watched, at a 60-second poll interval. The interval is
+  kept in memory, so after a gateway restart every run is polled every 5 seconds again for a minute. An
+  approval notice, a run end or a resend can be up to 60 seconds late for a run watched that long.
 - Approval buttons only approve or reject; editing state from a conversation is not offered.
-- The store never prunes finished inbox rows (they hold no body, one small row per message).
+- Finished rows are pruned: right after start and then hourly, rows older than 7 days are deleted — `done`
+  inbox rows, `sent` / `failed` / `closed` run deliveries, and `sent` / `failed` gate notices (a notice of a
+  run still watched is kept). `pending`, `invoking`, `watching`, `retry` and `sending` rows are never
+  deleted, and neither are the `conversations` rows. The 7 days exceed the platform redelivery window (Slack envelope retries last minutes;
+  Telegram does not resend acknowledged updates and keeps unacknowledged ones for at most 24 hours), so a
+  pruned key's message does not arrive again. A redelivery beyond that window is handled as a new message
+  (not guaranteed against).
 - `aaestro validate` does not check channel declarations yet; the gateway reads and rejects bad
   declarations at startup.

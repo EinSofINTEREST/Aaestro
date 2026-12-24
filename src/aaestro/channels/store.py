@@ -12,7 +12,7 @@ import contextlib
 import sqlite3
 import threading
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
@@ -87,8 +87,8 @@ CREATE TABLE IF NOT EXISTS gate_notices (
 );
 CREATE INDEX IF NOT EXISTS gate_notices_by_run ON gate_notices (channel, run_id, signature);
 """
-# shortcut: done 행 · 끝난 run_deliveries 행을 지우지 않는다 — 메시지 수만큼 자란다,
-# 보존 정책이 필요해지면 prune 추가
+# 정리 규칙 (prune): done inbox · 끝난 (sent · failed · closed) run_deliveries · 끝난 gate_notices
+# 만 보존 기간 뒤 지운다. pending · invoking · watching · retry · sending 은 재시작이 이어받는다.
 
 
 def _add_missing_button_column(conn: sqlite3.Connection) -> None:
@@ -487,6 +487,43 @@ class ChannelStore:
                 (state, self.clock().isoformat(), channel, run_id),
             ),
         )
+
+    async def prune(self, channel: str, retention: timedelta) -> tuple[int, int, int]:
+        """Delete finished rows older than ``retention``; returns (inbox, deliveries, notices).
+
+        끝난 행만 지운다 — 처리 중 · 재시도 · ``sending`` (재시작이 다시 보내지 않게 하는 표식) 은
+        남긴다. 세 표는 한 트랜잭션이다. conversations 는 지우지 않는다.
+        """
+        # 시각은 모두 같은 UTC isoformat 문자열이라 문자열 비교가 시간순과 같다
+        cutoff = (self.clock() - retention).isoformat()
+
+        def work(conn: sqlite3.Connection) -> tuple[int, int, int]:
+            conn.execute("BEGIN")
+            try:
+                inbox = conn.execute(
+                    "DELETE FROM inbox WHERE channel = ? AND status = ? AND received_at < ?",
+                    (channel, DONE, cutoff),
+                ).rowcount
+                deliveries = conn.execute(
+                    "DELETE FROM run_deliveries WHERE channel = ? AND state IN (?, ?, ?) "
+                    "AND updated_at < ?",
+                    (channel, SENT, SEND_FAILED, CLOSED, cutoff),
+                ).rowcount
+                # 아직 감시 중인 run 의 알림을 지우면 다음 poll 이 같은 게이트를 다시 알린다
+                notices = conn.execute(
+                    "DELETE FROM gate_notices WHERE channel = ? AND state IN (?, ?) "
+                    "AND updated_at < ? AND NOT EXISTS ("
+                    "SELECT 1 FROM run_deliveries d WHERE d.channel = gate_notices.channel "
+                    "AND d.run_id = gate_notices.run_id AND d.state IN (?, ?, ?))",
+                    (channel, SENT, SEND_FAILED, cutoff, WATCHING, RETRY, SENDING),
+                ).rowcount
+                conn.execute("COMMIT")
+            except BaseException:
+                conn.execute("ROLLBACK")
+                raise
+            return inbox, deliveries, notices
+
+        return await self._run("channel store could not be pruned", channel, work)
 
     async def close(self) -> None:
         """Close the connection; the next call reopens it. 연결을 닫는다 — 다음 호출이 다시 연다.

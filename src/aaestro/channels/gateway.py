@@ -12,7 +12,8 @@ import asyncio
 import contextlib
 import hashlib
 import json
-from datetime import UTC, datetime
+import time
+from datetime import UTC, datetime, timedelta
 from typing import TYPE_CHECKING, Any
 
 import structlog
@@ -46,7 +47,17 @@ NOT_DEPLOYED_NOTICE = "The target of this channel is not deployed right now."
 NOT_DEPLOYED_CODES = frozenset({ErrorCode.NF_001, ErrorCode.RT_010})
 """배포가 없거나 (``NF_001``) 하나로 정해지지 않는 (``RT_010``) 경우 — 안내 + WARN 한 번."""
 RUN_POLL_INTERVAL_S = 5.0
-"""감시 중인 run 의 상태를 묻는 주기 — 확실한 미수신 재전송도 이 주기를 따른다."""
+"""감시 시작 직후 run 의 상태를 묻는 주기 — 확실한 미수신 재전송도 이 주기를 따른다."""
+RUN_POLL_BACKOFF_AFTER_S = 60.0
+"""감시를 시작하고 이만큼이 지난 run 부터 묻는 간격을 늘린다 — 그 전에는 매 주기 묻는다."""
+RUN_POLL_MAX_INTERVAL_S = 60.0
+"""늘어난 간격의 상한 — 끝나지 않는 run (service · 긴 승인 대기) 도 이 간격으로 계속 본다."""
+STORE_RETENTION = timedelta(days=7)
+"""끝난 저장소 행의 보존 기간 — 플랫폼 재전달 창 (Slack 은 분 단위, Telegram 은 미확인
+update 24시간) 보다 길어 지운 키의 메시지가 다시 오지 않는다. 그 창을 넘는 재전달은
+새 메시지로 처리된다 (보장 밖)."""
+STORE_PRUNE_INTERVAL_S = 3600.0
+"""저장소 정리를 도는 주기."""
 TRUNCATED_MARK = "\n(truncated)"
 """run 결과 · direct 회신이 ``MAX_REPLY_CHARS`` · 플랫폼 한도 (``fits``) 를 넘어 잘렸다는 표시."""
 RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
@@ -127,6 +138,7 @@ class Gateway:
         sleep: Retry wait — tests pass a no-op.
         rng: Retry jitter randomness.
         poll_sleep: Wait between run polls.
+        clock: Monotonic clock for the per-run poll interval and the prune schedule.
         ui_url: UI address put in approval notices (``None`` leaves the link out).
     """
 
@@ -141,6 +153,7 @@ class Gateway:
         sleep: Callable[[float], Awaitable[None]] | None = None,
         rng: random.Random | None = None,
         poll_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        clock: Callable[[], float] = time.monotonic,
         ui_url: str | None = None,
     ) -> None:
         self._channel = channel
@@ -150,6 +163,11 @@ class Gateway:
         self._sleep = sleep
         self._rng = rng
         self._poll_sleep = poll_sleep
+        self._clock = clock
+        # run_id → (감시 시작, 현재 간격, 다음 조회). 메모리뿐이라 재시작하면
+        # 모든 run 이 5초부터 다시 센다 (의도)
+        self._polls: dict[str, tuple[float, float, float]] = {}
+        self._next_prune: float | None = None
         self._allow = frozenset(channel.spec.users.allow)
         self._approvers = frozenset(channel.spec.users.approvers)
         self._ui_url = ui_url
@@ -353,20 +371,66 @@ class Gateway:
 
     async def _watch_runs(self) -> None:
         while True:
+            if self._next_prune is None or self._clock() >= self._next_prune:
+                self._next_prune = self._clock() + STORE_PRUNE_INTERVAL_S
+                await self.prune_store()
             await self.poll_runs()
             await self._poll_sleep(RUN_POLL_INTERVAL_S)
+
+    async def prune_store(self) -> None:
+        """Delete finished store rows past the retention — a failure is logged and retried later.
+
+        보존 기간이 지난 끝난 행을 지운다. 실패해도 감시 · 수신은 계속한다.
+        """
+        try:
+            inbox, deliveries, notices = await self._store.prune(
+                self._channel.name, STORE_RETENTION
+            )
+        except AaestroError as err:
+            self._log.warning("channel store prune failed", error_code=err.code)
+            return
+        if inbox or deliveries or notices:
+            self._log.info(
+                "channel store pruned",
+                inbox=inbox,
+                run_deliveries=deliveries,
+                gate_notices=notices,
+            )
+
+    def _due(self, run_id: str, now: float) -> bool:
+        """Whether a watched run is polled this cycle — long-lived runs back off to a minute.
+
+        오래 감시한 run 은 간격을 늘린다. 주기 흔들림에 늦지 않게 반 주기의 여유를 둔다.
+        """
+        first, _, next_at = self._polls.setdefault(run_id, (now, RUN_POLL_INTERVAL_S, now))
+        if now - first < RUN_POLL_BACKOFF_AFTER_S:
+            return True
+        return now + RUN_POLL_INTERVAL_S / 2 >= next_at
+
+    def _polled(self, run_id: str, now: float) -> None:
+        first, interval, _ = self._polls[run_id]
+        if now - first >= RUN_POLL_BACKOFF_AFTER_S:
+            interval = min(interval * 2, RUN_POLL_MAX_INTERVAL_S)
+            self._polls[run_id] = (first, interval, now + interval)
 
     async def poll_runs(self) -> None:
         """Check every watched run once — a failure is logged and waits for the next cycle.
 
-        한 run 의 실패가 다른 run · inbound 처리를 멈추지 않는다.
+        한 run 의 실패가 다른 run · inbound 처리를 멈추지 않는다. 오래 감시한 run 은 묻는 간격이
+        60초까지 늘어난다 (승인 알림 · 종료 전달이 그만큼 늦을 수 있다).
         """
         try:
             watched = await self._store.watched(self._channel.name)
         except AaestroError as err:
             self._log.warning("channel run watches could not be read", error_code=err.code)
             return
+        now = self._clock()
+        live = {watch.run_id for watch in watched}
+        for run_id in self._polls.keys() - live:
+            del self._polls[run_id]
         for watch in watched:
+            if not self._due(watch.run_id, now):
+                continue
             log = self._log.bind(run_id=watch.run_id, chat=watch.chat)
             try:
                 await self._check_run(watch, log)
@@ -378,6 +442,8 @@ class Gateway:
                     error_code=ErrorCode.INTERNAL_001,
                     cause=type(err).__name__,
                 )
+            finally:
+                self._polled(watch.run_id, now)
 
     async def _check_run(self, watch: RunWatch, log: Any) -> None:
         name = self._channel.name

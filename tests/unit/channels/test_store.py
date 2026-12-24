@@ -6,7 +6,7 @@ import asyncio
 import dataclasses
 import sqlite3
 import stat
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -246,3 +246,113 @@ async def test_retry_returns_to_the_watch_and_other_states_leave_it(store):
 
     assert [w.run_id for w in await store.watched("ops")] == ["ch-r"]
     assert await store.watched("other") == []
+
+
+RETENTION = timedelta(days=7)
+
+
+@pytest.fixture
+async def aging(tmp_path):
+    """시계를 손으로 움직이는 저장소."""
+    now = [FIXED]
+    store = ChannelStore(tmp_path / "aging.db", clock=lambda: now[0])
+    yield store, now
+    await store.close()
+
+
+async def settled_run(store, run_id: str, state: str) -> None:
+    await store.watch("ops", run_id, "c1", False, "1")
+    await store.settle("ops", run_id, state)
+
+
+async def gate_notice(store, gate_id: str, run_id: str, state: str) -> None:
+    assert await store.claim_gate_notice("ops", gate_id, run_id, "sig", "c1", "1")
+    await store.settle_gate_notice("ops", gate_id, state)
+
+
+def table_count(store, table: str) -> int:
+    return store._connect().execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]  # noqa: S608
+
+
+async def test_prune_old_finished_rows_are_deleted_and_counted(aging):
+    store, now = aging
+    await store.record("ops", message("c1:done"))
+    await store.mark_done("ops", "c1:done")
+    for state in ("sent", "failed", "closed"):
+        await settled_run(store, f"run-{state}", state)
+    await gate_notice(store, "g-sent", "run-gone", "sent")
+    await gate_notice(store, "g-failed", "run-gone", "failed")
+    now[0] = FIXED + RETENTION + timedelta(seconds=1)
+
+    assert await store.prune("ops", RETENTION) == (1, 3, 2)
+
+    assert [table_count(store, t) for t in ("inbox", "run_deliveries", "gate_notices")] == [0] * 3
+
+
+async def test_prune_unfinished_rows_are_kept_however_old(aging):
+    store, now = aging
+    await store.record("ops", message("c1:pending"))
+    await store.record("ops", message("c1:invoking"))
+    await store.mark_invoking("ops", "c1:invoking")
+    await store.watch("ops", "run-watching", "c1", False, "1")
+    await settled_run(store, "run-retry", "retry")
+    await store.watch("ops", "run-sending", "c1", False, "1")
+    assert await store.mark_sending("ops", "run-sending", "run_result")
+    await gate_notice(store, "g-retry", "run-gone", "retry")
+    await gate_notice(store, "g-sending", "run-gone", "sending")
+    # 아직 감시 중인 run 의 끝난 알림은 지우면 다음 poll 이 같은 게이트를 다시 알린다
+    await gate_notice(store, "g-watched", "run-watching", "sent")
+    now[0] = FIXED + timedelta(days=365)
+
+    assert await store.prune("ops", RETENTION) == (0, 0, 0)
+
+    assert [table_count(store, t) for t in ("inbox", "run_deliveries", "gate_notices")] == [2, 3, 3]
+
+
+async def test_prune_rows_inside_the_retention_are_kept(aging):
+    store, now = aging
+    await store.record("ops", message())
+    await store.mark_done("ops", "c1:1")
+    await settled_run(store, "run-sent", "sent")
+    now[0] = FIXED + RETENTION  # 기준 시각과 같은 행은 지우지 않는다
+
+    assert await store.prune("ops", RETENTION) == (0, 0, 0)
+
+    now[0] = FIXED + RETENTION + timedelta(microseconds=1)
+    assert await store.prune("ops", RETENTION) == (1, 1, 0)
+
+
+async def test_prune_other_channel_rows_are_untouched(aging):
+    store, now = aging
+    await store.record("dev", message())
+    await store.mark_done("dev", "c1:1")
+    now[0] = FIXED + timedelta(days=30)
+
+    assert await store.prune("ops", RETENTION) == (0, 0, 0)
+    assert table_count(store, "inbox") == 1
+
+
+async def test_record_pruned_key_just_before_retention_is_still_a_duplicate(aging):
+    store, now = aging
+    await store.record("ops", message())
+    await store.mark_done("ops", "c1:1")
+    now[0] = FIXED + RETENTION - timedelta(seconds=1)
+
+    await store.prune("ops", RETENTION)
+
+    assert await store.record("ops", message()) is False
+
+
+async def test_prune_storage_failure_rolls_back_and_raises_stor_003(aging):
+    store, now = aging
+    await store.record("ops", message())
+    await store.mark_done("ops", "c1:1")
+    await settled_run(store, "run-sent", "sent")
+    store._connect().execute("DROP TABLE gate_notices")  # 셋째 DELETE 가 실패한다
+    now[0] = FIXED + timedelta(days=30)
+
+    with pytest.raises(AaestroError) as raised:
+        await store.prune("ops", RETENTION)
+
+    assert raised.value.code == ErrorCode.STOR_003
+    assert table_count(store, "inbox") == 1 and table_count(store, "run_deliveries") == 1
