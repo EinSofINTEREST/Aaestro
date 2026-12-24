@@ -1020,20 +1020,12 @@ class AccessRegistry:
     def _ceilings_for(
         self, agent: str, kind: ResourceKind, target: str, mode: Mode | None
     ) -> list[AccessCeiling]:
-        """요청을 덮는 상한 **전부** — 소속 그룹과 global 의 선언에서 찾는다."""
-        group = self.catalog.agent(agent).metadata.group
-        names = [RESERVED_GLOBAL_GROUP] + ([group] if group else [])
-        covering: list[AccessCeiling] = []
-        for name in names:
-            try:
-                ceiling = self.catalog.group(name).spec.access.ceiling
-            except AaestroError as err:
-                if err.code == ErrorCode.NF_001:
-                    continue
-                raise
-            if ceiling is not None and _ceiling_covers(ceiling, kind, target, mode):
-                covering.append(ceiling)
-        return covering
+        """요청을 덮는 상한 **전부** — 운영자에게 보이는 ``ceilings`` 그대로에서 찾는다."""
+        return [
+            ceiling
+            for ceiling in self.ceilings(agent).values()
+            if _ceiling_covers(ceiling, kind, target, mode)
+        ]
 
     # --- 조회와 변경 알림 --------------------------------------------------------
 
@@ -1046,11 +1038,19 @@ class AccessRegistry:
         강제 지점이 연결된 종류만 — 선언 판정이 없는 종류는 선언이 아무것도 주지 않는다.
         """
         self._sync_declarations()
-        return {
+        found = {
             kind: baseline.declared_for(agent)
             for kind, baseline in self.baselines.items()
             if hasattr(baseline, "declared_for")
         }
+        # 판정이 늘 거부하는 것은 보이지 않는다 (#1108)
+        if ResourceKind.MEMORY in found:
+            found[ResourceKind.MEMORY] = [
+                (space, mode)
+                for space, mode in found[ResourceKind.MEMORY]
+                if not self._global_closed(agent, space)
+            ]
+        return found
 
     def ceilings(self, agent: str) -> dict[str, AccessCeiling]:
         """확장 상한 — 소속 그룹과 global 에서, 선언한 곳의 이름으로."""
@@ -1064,7 +1064,14 @@ class AccessRegistry:
                     continue
                 raise
             if ceiling is not None:
-                found[name] = ceiling
+                # 사용자 에이전트의 global space 는 판정이 늘 거부한다 — 부여할 수도 없다 (#1108)
+                found[name] = ceiling.model_copy(
+                    update={
+                        "memory": tuple(
+                            m for m in ceiling.memory if not self._global_closed(agent, m.space)
+                        )
+                    }
+                )
         return found
 
     def recent_denials(self, agent: str) -> list[Denial]:
