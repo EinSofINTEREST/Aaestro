@@ -1155,3 +1155,28 @@ async def test_a_failing_failure_record_does_not_hide_why_the_driver_failed(part
     [warning] = [e for e in logs if e["event"] == "run failure not recorded"]
     assert warning["log_level"] == "warning"
     assert warning["exception_type"] == "RuntimeError"
+
+
+async def test_close_cancels_a_driver_still_running_its_end_hook(parts):
+    """#1194 B — 성공한 드라이버가 종료 훅을 기다리는 동안에도 `close()` 가 끊고 기다린다."""
+    _, _, submitter, mission, _ = parts
+    runs = service_for(parts, deployed(mission.metadata.name))
+    entered, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def hook(_run_id: str) -> None:
+        entered.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+
+    runs.on_run_ended = hook
+    submitter.gate.set()
+    await runs.submit("dep-1", {"query": "q"}, run_id="r-hook")
+    await asyncio.wait_for(entered.wait(), timeout=5)
+
+    await runs.close()
+
+    assert cancelled.is_set(), "close 가 훅을 기다리는 드라이버를 놓쳤다"
+    assert runs.result_of("r-hook") is not None, "결과는 훅보다 먼저 기록된다"

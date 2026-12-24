@@ -401,11 +401,14 @@ def create_app(
                 await sessions.open()
             yield
         finally:
-            # 세션이 먼저다 — 세션의 direct 실행 · 큐 진행이 닫힌 RunService 에 제출하지 않게
-            if sessions is not None:
-                await sessions.close()
-            if runs is not None:
-                await runs.close()
+            # 세션이 먼저다 — 세션의 direct 실행 · 큐 진행이 닫힌 RunService 에 제출하지 않게.
+            # 세션 닫기가 실패 · 취소돼도 run 드라이버 · checkpointer 정리는 건너뛰지 않는다
+            try:
+                if sessions is not None:
+                    await sessions.close()
+            finally:
+                if runs is not None:
+                    await runs.close()
 
     # 문서 경로를 닫는다 — 무인증 호출자가 스키마(필드 · 상한)를 열거하지 못하게. UI 는 openapi 를
     # 읽지 않는다. redirect_slashes 도 닫는다 — 기본값이면 `/v1/runs/` 가 307 로 정식 경로를 알려

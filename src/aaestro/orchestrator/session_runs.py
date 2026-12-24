@@ -213,6 +213,8 @@ class SessionService:
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     """run id → 이 프로세스가 돌리는 direct 실행. 끝나면 스스로 빠진다."""
     _sweeper: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _closing: bool = field(default=False, init=False, repr=False)
+    """`close()` 가 시작됐다 — 그 뒤에 끝난 run 의 마무리가 큐를 새 run 으로 잇지 않는다."""
 
     # --- 수명 -------------------------------------------------------------------
 
@@ -223,6 +225,7 @@ class SessionService:
 
     async def close(self) -> None:
         """Cancel the sweeper and every direct run this service owns, then wait for them."""
+        self._closing = True
         sweeper, self._sweeper = self._sweeper, None
         owned = [*([sweeper] if sweeper is not None else []), *self.tasks.values()]
         try:
@@ -523,7 +526,7 @@ class SessionService:
         올린다.
         """
         tried: set[int] = set()
-        while True:
+        while not self._closing:
             queued = await asyncio.to_thread(self.store.queued_turns, session_id)
             session = await asyncio.to_thread(self.store.get, session_id)
             if not queued or session is None or session.status != SessionStatus.OPEN:

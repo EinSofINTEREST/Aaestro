@@ -1266,6 +1266,16 @@ class RunService:
 
         async def run() -> RunResult:
             try:
+                return await drive_and_notify()
+            finally:
+                # 종료 훅까지 끝난 뒤에 지운다 — 훅이 도는 동안 빠지면 `close()` 가 이 태스크를
+                # 끊거나 기다리지 못한다. 같은 id 로 나중에 뜬 드라이버 (같은 프로세스의 겹친
+                # 재개) 의 항목은 지우지 않는다 — 지우면 그것이 종료 · 취소 대상에서 빠진다
+                if self.drivers.get(run_id) is asyncio.current_task():
+                    del self.drivers[run_id]
+
+        async def drive_and_notify() -> RunResult:
+            try:
                 result = await driver()
             except asyncio.CancelledError:
                 raise
@@ -1294,11 +1304,6 @@ class RunService:
                 log.error("run driver failed", run_id=run_id, exc_info=err)
                 await self._notify_ended(run_id)
                 raise
-            finally:
-                # 같은 id 로 나중에 뜬 드라이버 (같은 프로세스의 겹친 재개) 의 항목은 지우지
-                # 않는다 — 지우면 그것이 종료 · 취소 대상에서 빠진다
-                if self.drivers.get(run_id) is asyncio.current_task():
-                    del self.drivers[run_id]
             self._remember(run_id, result)
             await self._notify_ended(run_id)
             return result

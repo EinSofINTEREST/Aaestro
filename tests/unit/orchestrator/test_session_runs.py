@@ -1008,3 +1008,59 @@ async def test_a_steer_accepted_while_the_run_ends_reaches_the_next_history(run_
 
     assert outcome.result == "steered"
     assert ("steer", "brief") in history_of(runtime.inputs[1])
+
+
+# --- PR #1194 리뷰 (B · D) ----------------------------------------------------------------
+
+
+async def test_no_new_run_is_submitted_once_the_sessions_close(run_store):
+    """B — 닫기가 시작된 뒤 끝난 run 의 종료 훅이 큐의 다음 메시지를 새 run 으로 내지 않는다."""
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    await sessions.post(session.session_id, message("two"))
+
+    await sessions.close()
+    runtime.gate.set()
+    await settle(sessions, idle=False)
+    await sessions.runs.close()
+
+    assert [i["message"] for i in runtime.inputs] == ["one"]
+    assert store.turns(session.session_id)[1].state == TurnState.QUEUED
+
+
+async def test_the_app_lifespan_closes_the_runs_even_when_the_sessions_fail_to_close(
+    monkeypatch,
+):
+    """D — 세션 닫기가 실패 · 취소돼도 RunService 정리는 건너뛰지 않는다 (세션 먼저는 그대로)."""
+    order: list[str] = []
+
+    class Runs:
+        async def open(self) -> None:
+            order.append("runs.open")
+
+        async def close(self) -> None:
+            order.append("runs.close")
+
+    sessions = SessionService(store=InMemorySessionStore())
+
+    async def broken_close() -> None:
+        order.append("sessions.close")
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(sessions, "close", broken_close)
+    app = create_app(
+        SqliteRunStore(path=":memory:"),
+        runs=Runs(),  # type: ignore[arg-type]
+        sessions=sessions,
+    )
+
+    with pytest.raises(RuntimeError):
+        async with app.router.lifespan_context(app):
+            pass
+
+    assert order[-2:] == ["sessions.close", "runs.close"]
