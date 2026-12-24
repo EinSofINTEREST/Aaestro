@@ -325,6 +325,29 @@ def full_app(tmp_path: Path, logins: Logins, *, token: str | None = TOKEN) -> Fa
     )
 
 
+# user 세션도 닿는 라우트 (#1108) — 자기 선언과 게시된 모듈. 그 밖은 전부 401 이다
+USER_ROUTES = frozenset(
+    {
+        ("GET", "/v1/agents"),
+        ("GET", "/v1/agents/{name}"),
+        ("GET", "/v1/graphs"),
+        ("GET", "/v1/graphs/{name}"),
+        ("GET", "/v1/groups"),
+        ("GET", "/v1/groups/{name}"),
+        ("GET", "/v1/modules/{module_type}"),
+        ("GET", "/v1/modules/{module_type}/{name}/{version}"),
+        ("POST", "/v1/validate"),
+        ("PUT", "/v1/declarations"),
+        ("POST", "/v1/graphs"),
+        ("POST", "/v1/agents"),
+        ("PUT", "/v1/graphs/{name}"),
+        ("DELETE", "/v1/graphs/{name}"),
+        ("PUT", "/v1/agents/{name}"),
+        ("DELETE", "/v1/agents/{name}"),
+    }
+)
+
+
 def is_open(method: str, path: str) -> bool:
     if (method, path) in OPEN_ROUTES | LOGIN_ROUTES | SIGNUP_ROUTES:
         return True
@@ -392,8 +415,10 @@ async def test_user_session_without_a_control_token_keeps_open_routes(logins, ac
 async def _user_session_answers(
     app: FastAPI, accounts: SqliteAccountStore
 ) -> dict[tuple[str, str], httpx.Response]:
-    routes = [(m, p) for m, p in declared_routes(app) if not is_open(m, p)]
-    assert len(routes) > 50  # 앱이 선택 구성 요소를 다 실었다 — 빈 목록으로 통과하지 않게
+    declared = declared_routes(app)
+    assert set(declared) >= USER_ROUTES  # 빼는 목록이 실제 라우트다 — 이름이 바뀌어 헛돌지 않게
+    routes = [(m, p) for m, p in declared if not is_open(m, p) and (m, p) not in USER_ROUTES]
+    assert len(routes) > 40  # 앱이 선택 구성 요소를 다 실었다 — 빈 목록으로 통과하지 않게
     async with client(app) as api:
         await signed_up(api, accounts, "alice")
         return {

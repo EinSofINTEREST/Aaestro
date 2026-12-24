@@ -220,6 +220,7 @@ def _start(metrics: Metrics) -> None:
             direct=None if deployments is None else DirectDispatcher(deployments.launcher),
             tasks=None if deployments is None else ReplicaTasks(deployments.launcher),
             logins=_logins(orchestrator),
+            agent_base_image=config.runtime.agent_base_image,
         ),
         **server_options(orchestrator.control_host, orchestrator.control_port),
     )

@@ -108,6 +108,21 @@ class Listing[T: BaseModel]:
     items: dict[str, T] = field(default_factory=dict)
     problems: tuple[Problem, ...] = ()
 
+    def only(self, kind: str, visible: Callable[[str, str], bool]) -> Listing[T]:
+        """``visible(kind, 키)`` 인 선언과 그 문제만 — 사용자에게 남의 키가 보이지 않게 (#1108).
+
+        문제의 키는 파일 위치에서 읽는다 — 에이전트는 디렉토리 이름, 그 밖은 파일 이름.
+        """
+
+        def key_of(problem: Problem) -> str:
+            path = Path(problem.path)
+            return path.parent.name if kind == "agent" else path.stem
+
+        return Listing(
+            items={k: v for k, v in self.items.items() if visible(kind, k)},
+            problems=tuple(p for p in self.problems if visible(kind, key_of(p))),
+        )
+
 
 def load_yaml(path: Path) -> dict[str, Any]:
     """Read a YAML mapping.

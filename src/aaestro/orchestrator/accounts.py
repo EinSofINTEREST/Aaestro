@@ -60,9 +60,18 @@ CREATE TABLE IF NOT EXISTS owners (
     created_at REAL NOT NULL,
     PRIMARY KEY (kind, key)
 );
+CREATE TABLE IF NOT EXISTS group_members (
+    group_key TEXT NOT NULL,
+    account TEXT NOT NULL,
+    role TEXT NOT NULL,
+    created_at REAL NOT NULL,
+    PRIMARY KEY (group_key, account)
+);
 """
 OWNER_KINDS = frozenset({"agent", "graph"})
 """소유자를 기록하는 선언 종류 (#1107) — run · 배포는 그래프의 주인을 따른다."""
+GROUP_ROLES = frozenset({"owner", "member"})
+"""그룹 멤버의 역할 (#1108) — 표를 채우는 HTTP 경로는 #1159 의 몫이다."""
 
 log = structlog.get_logger(__name__)
 
@@ -283,6 +292,43 @@ class SqliteAccountStore:
             ).fetchone()
         return None if row is None else str(row[0])
 
+    def owned_keys(self, kind: str, owner: str) -> frozenset[str]:
+        """Keys of one kind recorded as ``owner``'s (#1108) — rows only, so never operator keys."""
+        _check_owner_kind(kind)
+        with self._reading() as conn:
+            rows = conn.execute(
+                "SELECT key FROM owners WHERE kind = ? AND owner = ?", (kind, owner)
+            ).fetchall()
+        return frozenset(str(row[0]) for row in rows)
+
+    def add_group_member(self, group: str, account: str, role: str = "member") -> None:
+        """Make ``account`` a member of ``group`` (#1108); an existing row keeps its role."""
+        if role not in GROUP_ROLES:
+            raise ValueError("unknown group role")
+        with self._transaction() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO group_members (group_key, account, role, created_at)"
+                " VALUES (?,?,?,?)",
+                (group, account, role, self.clock()),
+            )
+
+    def is_group_member(self, group: str, account: str) -> bool:
+        """Whether ``account`` has a row in ``group`` (#1108)."""
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM group_members WHERE group_key = ? AND account = ?",
+                (group, account),
+            ).fetchone()
+        return row is not None
+
+    def member_groups(self, account: str) -> frozenset[str]:
+        """Groups ``account`` belongs to (#1108)."""
+        with self._reading() as conn:
+            rows = conn.execute(
+                "SELECT group_key FROM group_members WHERE account = ?", (account,)
+            ).fetchall()
+        return frozenset(str(row[0]) for row in rows)
+
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
             conn: sqlite3.Connection | None = None
@@ -370,6 +416,7 @@ def _state(
 __all__ = [
     "ACTIVE",
     "DEFAULT_INVITE_TTL_S",
+    "GROUP_ROLES",
     "INACTIVE",
     "InviteState",
     "IssuedInvite",

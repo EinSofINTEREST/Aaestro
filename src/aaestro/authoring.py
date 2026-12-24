@@ -25,7 +25,7 @@ import structlog
 import yaml
 from pydantic import BaseModel
 
-from aaestro.catalog import MODULE_TYPES, Catalog, Problem, not_found
+from aaestro.catalog import MODULE_TYPES, Catalog, Listing, Problem, not_found
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import AgentManifest, GroupManifest, agent_name
 from aaestro.core.topology import GraphTopology
@@ -185,6 +185,9 @@ class Author:
         secrets_lenient: Skip the env_allowlist check with a warning when the source cannot be
             read at OS level (CLI 전용, 서버 배포 검증은 쓰지 않는다). 소유자 판정은
             원천이 표지를 떼면 실패로 남는다.
+        visible: Which saved declarations a user's validation sees (#1108) — ``(kind, key)``.
+            None 이면 전부 (운영자). 사용자의 검증은 자기 에이전트 · 그래프와 멤버 그룹의
+            문제만 보고 채널은 보지 않는다 — 남의 선언이 finding 으로 새지 않게.
     """
 
     catalog: Catalog
@@ -199,6 +202,7 @@ class Author:
     decision_providers: Mapping[str, frozenset[str]] = field(default_factory=dict)
     secrets: SecretSource | None = None
     secrets_lenient: bool = False
+    visible: Callable[[str, str], bool] | None = None
 
     # --- 검증 ----------------------------------------------------------------
 
@@ -229,10 +233,17 @@ class Author:
         올릴 수 있어서, 저장 · 초안 검증이 재료를 요구하면 새 에이전트를 저장할 길이 없다.
         """
         saved_agents, saved_groups = self.catalog.agents(), self.catalog.groups()
+        saved_graphs, saved_channels = self.catalog.graphs(), self.catalog.channels()
+        if self.visible is not None:
+            saved_agents = saved_agents.only("agent", self.visible)
+            saved_graphs = saved_graphs.only("graph", self.visible)
+            # 그룹 선언은 소속 · quota 검사에 필요해 남기고 문제만 가린다 — 채널은 운영자 자산이다
+            groups = saved_groups.only("group", self.visible)
+            saved_groups = Listing(items=saved_groups.items, problems=groups.problems)
+            saved_channels = Listing()
         manifests = {**saved_agents.items, **{m.name: m for m in agents}}
         published = self.catalog.module_refs()
         promptsets, unloadable = self._promptsets(manifests.values(), published)
-        saved_graphs = self.catalog.graphs()
         drafted = {g.metadata.name for g in graphs}
         others = saved_graphs.items.items() if with_saved_graphs else ()
         topologies = [*graphs, *(g for n, g in others if n not in drafted)]
@@ -247,7 +258,6 @@ class Author:
         requirements, unreadable = self._skillset_requirements(manifests.values(), published)
         unloadable.extend(unreadable)
 
-        saved_channels = self.catalog.channels()
         report = validate_deployment(
             topologies,
             channels=saved_channels.items,
@@ -666,11 +676,14 @@ class Author:
             )
         )
         if referenced_by:
-            # 참조를 남긴 채 지우면 그 그래프는 다음 검증에서야 깨진다 — 지금 막는다
+            # 참조를 남긴 채 지우면 그 그래프는 다음 검증에서야 깨진다 — 지금 막는다.
+            # 사용자에게는 자기 그래프 키만 알린다 (#1108) — 남의 그래프 키가 새지 않게
             raise _rejected(
                 "agent is referenced by graphs and cannot be deleted",
                 agent=name,
-                referenced_by=referenced_by,
+                referenced_by=[
+                    g for g in referenced_by if self.visible is None or self.visible("graph", g)
+                ],
             )
         self._refuse_if_channel_targets("agent", name)
         self._refuse_if_in_use("agent", name)
