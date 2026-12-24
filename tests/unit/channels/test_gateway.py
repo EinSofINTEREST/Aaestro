@@ -900,3 +900,16 @@ def _leaky(response: httpx.Response) -> httpx.Response:
     body["error"]["message"] = LEAK
     body["error"]["details"] = {"x": LEAK}
     return httpx.Response(response.status_code, json=body)
+
+
+async def test_run_direct_reply_is_cut_to_the_platform_limit_with_mark(
+    store, plane, control, metrics
+):
+    limit = 100
+    plane.output = {"answer": "x" * (limit + 1)}
+    adapter = FakeAdapter([message("dm:9", chat="dm", direct=True)], max_chars=limit)
+
+    async with running(gateway_for(adapter, store, control, metrics)):
+        await until(lambda: len(adapter.sent) == 1)
+
+    assert adapter.sent[0].text == "x" * (limit - len(TRUNCATED_MARK)) + TRUNCATED_MARK

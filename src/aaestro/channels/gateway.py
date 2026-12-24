@@ -48,7 +48,7 @@ NOT_DEPLOYED_CODES = frozenset({ErrorCode.NF_001, ErrorCode.RT_010})
 RUN_POLL_INTERVAL_S = 5.0
 """감시 중인 run 의 상태를 묻는 주기 — 확실한 미수신 재전송도 이 주기를 따른다."""
 TRUNCATED_MARK = "\n(truncated)"
-"""run 결과가 플랫폼 한도 (``Adapter.fits``) 를 넘어 잘렸다는 평문 표시."""
+"""run 결과 · direct 회신이 ``MAX_REPLY_CHARS`` · 플랫폼 한도 (``fits``) 를 넘어 잘렸다는 표시."""
 RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
 """완료된 run 의 state 에 ``result_key`` 값이 없을 때 (state 를 읽지 못함 · 키 없음 · null)."""
 RUN_ENDED = frozenset({"completed", "failed", "stopped", "halted"})

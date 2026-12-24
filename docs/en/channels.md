@@ -151,8 +151,9 @@ connection permission. A binding may target a graph or agent of any group.
    (step 6). When the task completes and `reply_key` is set,
    the output value under that key is sent back to the same conversation (Slack: in the original
    thread; Telegram: as a reply to the message). A non-string value is sent as JSON; text is cut to
-   fit 3500 characters and ends with `(truncated)`. No `reply_key`, or a missing key in the output,
-   means no reply (a missing key is logged as a warning).
+   fit 3500 characters and the platform's message limit, and ends with `(truncated)`. No
+   `reply_key`, or a missing key in the output, means no reply (a missing key is logged as a
+   warning).
 6. **Missing target.** The existence of the target deployment is checked when a message is handed
    over, not at startup (a deployment may come up later). When there is none — for a graph target
    the control plane answers `NF_001` or `RT_010` to the submission, or the deployment list has zero or several matches; for an
