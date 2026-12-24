@@ -800,10 +800,15 @@ def test_the_ask_timeout_defaults_to_five_minutes():
     assert AaestroConfig().access.ask_timeout_s == 300.0
 
 
+def test_the_ask_memory_defaults_to_ten_minutes():
+    assert AaestroConfig().access.ask_remember_s == 600.0
+
+
+@pytest.mark.parametrize("key", ["ask_timeout_s", "ask_remember_s"])
 @pytest.mark.parametrize("value", [0, -1, float("inf"), float("nan"), "soon"])
-def test_a_bad_ask_timeout_is_refused(value):
+def test_a_bad_ask_timeout_is_refused(key, value):
     with pytest.raises(ValueError):
-        AaestroConfig.model_validate({"access": {"ask_timeout_s": value}})
+        AaestroConfig.model_validate({"access": {key: value}})
 
 
 def test_an_unknown_access_key_is_refused():

@@ -86,6 +86,15 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
   health 기동 유예 45초 · 이미지 healthcheck start-period · MCP 기동 15초) 이 붙잡기 (기본 300초) 보다 짧아 기동이
   `MCP_001` · 롤백 · 재시작 루프로 끝날 수 있다. 호스트가 아니라 도구 (`mcp_tool`) 에 건다.
   거부된 batch 가 남긴 보류 기록은 마감까지 목록에 남는다.
+- **한 태스크의 승인 기억** (#1074): `"remember": "task"` 로 승인하면
+  (`POST /v1/access/pending/{pending_id}/decisions`) 결정 뒤 `access.ask_remember_s` (기본 600초) 동안 같은
+  에이전트 · 종류 · 대상 · 태스크의 다음 보류는 묻지 않고 승인된다. 태스크는 (호출자, 태스크 id) 다 — 다른 A2A
+  호출자가 보낸 (또는 peer 대신 Control API 로 온) 같은 id 는 다른 태스크라 다시 묻는다. 보류 기록의 `claimed_caller`
+  가 그 호출자다. agentd 가 원격 MCP 호출마다 둘을 싣고 (`X-Aaestro-Task` — JSON 쌍의 base64url, 프록시가 종단하는 경로에서만, 프록시 없는 배포는 싣지 않는다), 프록시는 그것을 MCP
+  서버로 넘기지 않는다. 태스크 id 가 없거나 · 다른 태스크이거나 ·
+  CONNECT 터널이거나 · 기간이 지났거나 · `remember` 없이 승인한 경우는 다시 묻는다. 기억으로 통과한 호출도 저마다
+  승인 기록을 남긴다 (`decided_by: "system:remembered"`). 한계: 호출자 · 태스크 id 는 컨테이너의 **주장** 이다 — 강제가
+  아니라 편의다. 위조한 컨테이너가 얻는 것은 같은 에이전트의 같은 대상 재호출뿐이고, 그것도 기간 안에서만이다.
 - 해제는 회수와 같다: `DELETE /v1/access/rules/{rule_id}`. 다음 판정은 `allow` 다.
 
 ## 레지스트리에 닿지 않을 때

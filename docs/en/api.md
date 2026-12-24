@@ -2228,6 +2228,20 @@ held call: `pending_id` (issued by the registry), `agent`, `kind`, `target`, `su
 can be held (`400` `VAL_002`). `summary` is untrusted text: the registry masks secret-looking
 values, cuts it to 1000 characters and never logs it. `claimed_run_id` is what agentd **claims** —
 it is not authenticated and not checked against the run store; it is a hint for the operator.
+`claimed_task_id` (optional) is the task id agentd claims (#1074) — the key of a remembered
+approval, equally unauthenticated. `claimed_caller` (optional) is the A2A caller of that task as
+agentd claims it, `null` for a task from the Control API — a task is keyed by (caller, task id), so
+the same id from another caller is another task. agentd sends both as the per-message header
+`X-Aaestro-Task` only to the proxy's MCP termination (never directly to an MCP server): its value is
+the unpadded base64url of the UTF-8 JSON array `[caller, task_id]`, because a task id may be any
+printable Unicode. The proxy does not forward it upstream, and reads a header longer than 2048
+characters, not strict base64url, not UTF-8 JSON, not a two-item array, or with an identifier that
+breaks the rule as no task at all (no refusal, the value is not logged). When the same `agent`,
+`kind`, `target`, `claimed_caller` and `claimed_task_id`
+have an approval decided with `remember: "task"` less than `access.ask_remember_s` (default 600)
+ago, the registry does not hold the call: it records a new call already `approved`
+(`decided_by: "system:remembered"`, logged as `access ask remembered` with the original id in
+`remembered_pending_id`) and answers with it, and the enforcement point sends the call at once.
 Identifiers follow the usual rule and a bad one is `400` (`VAL_002`) without the value.
 
 ### `POST /v1/access/pending/wait` — enforcement point
@@ -2250,12 +2264,18 @@ waiting expire lazily.
 ### `POST /v1/access/pending/{pending_id}/decisions` — operator
 
 ```json
-{"verdict": "approve", "reason": "expected weekly mail"}
+{"verdict": "approve", "reason": "expected weekly mail", "remember": "task"}
 ```
 
 Approves or denies a held call (`verdict`: `approve` | `deny`; `reason` optional, at most 1000
 characters, no control characters, never logged). `200` with the settled call (`decided_by:
-"operator"`). The update is conditional: of two decisions only one wins, and the other — like a
+"operator"`). `remember: "task"` (approve only — with `deny` it is `400` `VAL_002`) remembers the
+approval: for `access.ask_remember_s` (default 600 s) after this decision, the next held call of the
+same agent, kind, target and claimed task id is approved without asking (see
+`POST /v1/access/pending`). A call without a task id, from another task, through a CONNECT tunnel,
+or after the window is asked again. The task id is what the agent's container **claims** — a
+convenience, not enforcement: a container that forges it gains only another call of the same
+agent to the same target, bounded by the window. The update is conditional: of two decisions only one wins, and the other — like a
 decision on a call already decided or expired — is `409` (`ACC_004`). An unknown id is `404`
 (`NF_001`). Each outcome counts once in `aaestro_access_asks_total{resource, outcome}` and logs
 `access ask decided`.

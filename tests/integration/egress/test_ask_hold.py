@@ -39,6 +39,7 @@ from aaestro.agentd.mcp import build_mcp_client
 from aaestro.catalog import Catalog
 from aaestro.config import REPO_ROOT_ENV
 from aaestro.core.errors import AaestroError
+from aaestro.core.tools import MCP_TASK_HEADER, MCP_TASK_ID
 from aaestro.egress.__main__ import (
     PLAINTEXT_UPSTREAM_ENV,
     PRIVATE_DESTINATIONS_ENV,
@@ -95,6 +96,8 @@ class Upstream:
 
     runs: list[str] = field(default_factory=list)
     requests: int = 0
+    task_headers: int = 0
+    """태스크 id 헤더 (#1074) 를 실은 채 닿은 요청 수 — 프록시가 넘기지 않으므로 0 이어야 한다."""
 
     def app(self) -> Any:
         server = MCPServer("corp")
@@ -114,6 +117,8 @@ class Upstream:
         async def counted(scope: Any, receive: Any, send: Any) -> None:
             if scope["type"] == "http":
                 self.requests += 1
+                if any(name.decode().lower() == MCP_TASK_HEADER for name, _ in scope["headers"]):
+                    self.task_headers += 1
             await inner(scope, receive, send)
 
         return counted
@@ -189,10 +194,18 @@ class Stack:
             found = await self.pending()
         return found
 
-    async def decide(self, pending_id: str, verdict: str, reason: str | None = None) -> dict:
+    async def decide(
+        self,
+        pending_id: str,
+        verdict: str,
+        reason: str | None = None,
+        remember: str | None = None,
+    ) -> dict:
         body: dict[str, Any] = {"verdict": verdict}
         if reason is not None:
             body["reason"] = reason
+        if remember is not None:
+            body["remember"] = remember
         decided = await self.operator.post(f"/v1/access/pending/{pending_id}/decisions", json=body)
         assert decided.status_code == 200, decided.text
         return decided.json()
@@ -339,8 +352,15 @@ def failure_text(err: BaseException) -> str:
     return " | ".join(parts)
 
 
-async def call_search(client: Any, q: str = "x") -> Any:
-    return await client.call_tool("mcp__corp__search", {"q": q})
+async def call_search(
+    client: Any, q: str = "x", *, task: tuple[str | None, str] | None = None
+) -> Any:
+    # executor 가 도구 호출 동안 하는 일과 같다 — 원격 MCP 요청이 (호출자, 태스크 id) 헤더를 싣는다
+    scope = MCP_TASK_ID.set(task)
+    try:
+        return await client.call_tool("mcp__corp__search", {"q": q})
+    finally:
+        MCP_TASK_ID.reset(scope)
 
 
 # --- 1 · 2 · 3 · 4 — 보류와 그 결말 ------------------------------------------------
@@ -369,6 +389,39 @@ async def test_asked_tool_is_held_until_approval_then_reaches_the_server(tmp_pat
     assert not result.is_error and "found held" in str(result.content)
     assert stack.upstream.runs == ["search:held"]
     assert time.monotonic() - started >= HOLD_PROBE_S
+
+
+async def test_an_approval_remembered_for_a_task_lets_that_task_through_but_not_another(tmp_path):
+    """#1074 — agentd 의 SDK 세션 · 프록시 · 레지스트리 (sqlite) · 운영자 라우트를 잇는다.
+
+    태스크는 (호출자, 태스크 id) 다 — 비-ASCII id 도 헤더를 지나고, 같은 id 의 다른 호출자
+    (A2A 로 받은 peer 태스크) 는 다른 태스크라 다시 붙잡힌다."""
+    control = (None, "작업 1")
+    peer = ("planner", "작업 1")
+    async with running(tmp_path) as stack, stack.agent_client() as client:
+        await stack.ask("mcp_tool", "corp/search")
+        first = stack.spawn(call_search(client, "one", task=control))
+        [pending] = await stack.held()
+        decided = await stack.decide(pending["pending_id"], "approve", remember="task")
+        await asyncio.wait_for(first, timeout=10)
+
+        again = await asyncio.wait_for(
+            call_search(client, "two", task=control), timeout=PROMPT_LIMIT_S
+        )
+        other = stack.spawn(call_search(client, "three", task=peer))
+        [held_other] = await stack.held()
+        await asyncio.sleep(HOLD_PROBE_S)
+        other_waited = not other.done()
+        await stack.decide(held_other["pending_id"], "approve")
+        await asyncio.wait_for(other, timeout=10)
+
+    assert (pending["claimed_caller"], pending["claimed_task_id"]) == control
+    assert decided["remember"] == "task"
+    assert not again.is_error, "기억된 승인에도 다시 붙잡혔다"
+    assert (held_other["claimed_caller"], held_other["claimed_task_id"]) == peer
+    assert other_waited, "같은 id 의 다른 호출자 태스크가 기억된 승인으로 통과했다"
+    assert stack.upstream.runs == ["search:one", "search:two", "search:three"]
+    assert stack.upstream.task_headers == 0, "태스크 id 헤더가 upstream MCP 서버에 닿았다"
 
 
 async def test_denied_held_tool_never_reaches_the_server_and_carries_the_reason(tmp_path):

@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Protocol, runtime_checkable
 import structlog
 
 from aaestro.access.model import (
+    REMEMBER_TASK,
     SYSTEM_TIMEOUT,
     AskStatus,
     Effect,
@@ -133,12 +134,33 @@ class AccessStore(Protocol):
         ...
 
     def decide_pending(
-        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+        self,
+        pending_id: str,
+        status: AskStatus,
+        decided_by: str,
+        reason: str | None,
+        now: float,
+        remember: str | None = None,
     ) -> PendingAsk | None:
         """Settle a held call **only if** it is still pending and before its deadline.
 
         조건부 갱신이다 — 동시 결정 (다른 프로세스 포함) 중 이긴 쪽만 기록을 돌려받고, 진 쪽 ·
-        이미 결정된 것 · 마감이 지난 것은 None 이다.
+        이미 결정된 것 · 마감이 지난 것은 None 이다. ``remember`` 는 승인 기억 범위다 (#1074).
+        """
+        ...
+
+    def remembered(
+        self,
+        agent: str,
+        kind: ResourceKind,
+        target: str,
+        caller: str | None,
+        task_id: str,
+        since: float,
+    ) -> PendingAsk | None:
+        """The latest approval remembered for this task decided after ``since`` (#1074), or None.
+
+        태스크는 (호출자, 태스크 id) 다 — 호출자 None (Control 공간) 끼리도 같은 것으로 본다.
         """
         ...
 
@@ -248,16 +270,48 @@ class InMemoryAccessStore:
         )
 
     def decide_pending(
-        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+        self,
+        pending_id: str,
+        status: AskStatus,
+        decided_by: str,
+        reason: str | None,
+        now: float,
+        remember: str | None = None,
     ) -> PendingAsk | None:
         found = self._pendings.get(pending_id)
         if found is None or found.status is not AskStatus.PENDING or found.deadline <= now:
             return None
         settled = replace(
-            found, status=status, decided_by=decided_by, decided_at=now, reason=reason
+            found,
+            status=status,
+            decided_by=decided_by,
+            decided_at=now,
+            reason=reason,
+            remember=remember,
         )
         self._pendings[pending_id] = settled
         return settled
+
+    def remembered(
+        self,
+        agent: str,
+        kind: ResourceKind,
+        target: str,
+        caller: str | None,
+        task_id: str,
+        since: float,
+    ) -> PendingAsk | None:
+        key = (agent, kind, target, caller, task_id)
+        found = [
+            a
+            for a in self._pendings.values()
+            if (a.agent, a.kind, a.target, a.claimed_caller, a.claimed_task_id) == key
+            and a.status is AskStatus.APPROVED
+            and a.remember == REMEMBER_TASK
+            and a.decided_at is not None
+            and a.decided_at > since
+        ]
+        return max(found, key=lambda a: a.decided_at or 0.0, default=None)
 
     def expire_pendings(self, now: float) -> list[PendingAsk]:
         expired = []
@@ -306,11 +360,20 @@ CREATE TABLE IF NOT EXISTS pending_asks (
     status         TEXT NOT NULL,
     decided_by     TEXT,
     decided_at     REAL,
-    reason         TEXT
+    reason         TEXT,
+    claimed_task_id TEXT,
+    remember       TEXT,
+    claimed_caller TEXT
 );
 CREATE INDEX IF NOT EXISTS pending_asks_by_status ON pending_asks (status, deadline);
+CREATE INDEX IF NOT EXISTS pending_asks_remembered
+    ON pending_asks (claimed_task_id, claimed_caller, agent, kind, target, status, remember,
+        decided_at);
 """
-"""붙잡힌 호출 (#1072)."""
+"""붙잡힌 호출 (#1072). ``pending_asks_remembered`` 는 승인 기억 조회 (#1074) 용이다 — 승인
+행은 지워지지 않고 기억이 맞을 때마다 늘어나므로 같은 값 열로 좁히고 ``decided_at`` 범위 · 정렬까지
+인덱스로 한다. 옛 파일은 ``_migrate`` 가 열을 더하고 (``claimed_caller`` 를 더할 때는 그 열이 빠진
+옛 인덱스를 지우고) 이 스크립트가 만든다."""
 
 _SCHEMA = (
     """
@@ -583,7 +646,7 @@ class SqliteAccessStore:
     def put_pending(self, ask: PendingAsk) -> None:
         with self._transaction() as conn:
             conn.execute(
-                "INSERT INTO pending_asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO pending_asks VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     ask.pending_id,
                     ask.agent,
@@ -597,6 +660,9 @@ class SqliteAccessStore:
                     ask.decided_by,
                     ask.decided_at,
                     ask.reason,
+                    ask.claimed_task_id,
+                    ask.remember,
+                    ask.claimed_caller,
                 ),
             )
 
@@ -617,16 +683,42 @@ class SqliteAccessStore:
         return [_pending(row) for row in rows]
 
     def decide_pending(
-        self, pending_id: str, status: AskStatus, decided_by: str, reason: str | None, now: float
+        self,
+        pending_id: str,
+        status: AskStatus,
+        decided_by: str,
+        reason: str | None,
+        now: float,
+        remember: str | None = None,
     ) -> PendingAsk | None:
         with self._transaction() as conn:
             # 행은 커밋 전에 다 읽는다 — 진행 중인 RETURNING 문이 남으면 COMMIT 이 거절된다
             rows = conn.execute(
-                "UPDATE pending_asks SET status = ?, decided_by = ?, decided_at = ?, reason = ? "
+                "UPDATE pending_asks SET status = ?, decided_by = ?, decided_at = ?, reason = ?, "
+                "remember = ? "
                 "WHERE pending_id = ? AND status = 'pending' AND deadline > ? RETURNING *",
-                (status.value, decided_by, now, reason, pending_id, now),
+                (status.value, decided_by, now, reason, remember, pending_id, now),
             ).fetchall()
         return _pending(rows[0]) if rows else None
+
+    def remembered(
+        self,
+        agent: str,
+        kind: ResourceKind,
+        target: str,
+        caller: str | None,
+        task_id: str,
+        since: float,
+    ) -> PendingAsk | None:
+        with self._reading() as conn:
+            # `IS` — 호출자 None (Control 공간) 끼리도 같게 본다 (`=` 는 NULL 끼리 거짓이다)
+            row = conn.execute(
+                "SELECT * FROM pending_asks WHERE agent = ? AND kind = ? AND target = ? "
+                "AND claimed_task_id = ? AND claimed_caller IS ? AND status = 'approved' "
+                "AND remember = ? AND decided_at > ? ORDER BY decided_at DESC LIMIT 1",
+                (agent, kind.value, target, task_id, caller, REMEMBER_TASK, since),
+            ).fetchone()
+        return _pending(row) if row else None
 
     def expire_pendings(self, now: float) -> list[PendingAsk]:
         with self._transaction() as conn:
@@ -648,10 +740,18 @@ class SqliteAccessStore:
 
 
 def _migrate(conn: sqlite3.Connection) -> None:
-    """#277 에 만든 파일에는 ``graph`` 열이 없다 — 스키마 스크립트 전에 열만 더한다."""
+    """#277 에 만든 파일에는 ``graph`` 열이, #1072 에 만든 파일에는 승인 기억 (#1074) 열이 없다 —
+    스키마 스크립트 전에 열만 더한다 (끝에 붙으므로 위치로 넣는 INSERT 와 순서가 맞는다)."""
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(identities)")}
     if columns and "graph" not in columns:
         conn.execute("ALTER TABLE identities ADD COLUMN graph TEXT NOT NULL DEFAULT ''")
+    pending = {row["name"] for row in conn.execute("PRAGMA table_info(pending_asks)")}
+    for column in ("claimed_task_id", "remember", "claimed_caller"):
+        if pending and column not in pending:
+            conn.execute(f"ALTER TABLE pending_asks ADD COLUMN {column} TEXT")  # noqa: S608
+    if pending and "claimed_caller" not in pending:
+        # 호출자 열이 없던 인덱스 — 지우면 스키마 스크립트가 새 정의로 다시 만든다
+        conn.execute("DROP INDEX IF EXISTS pending_asks_remembered")
 
 
 def _bump(conn: sqlite3.Connection) -> int:

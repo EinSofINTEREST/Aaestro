@@ -691,6 +691,9 @@ class AccessConfig(BaseModel):
     # access.registry.DEFAULT_ASK_TIMEOUT_S 와 같은 값 — 설정은 레지스트리를 import 하지 않는다
     ask_timeout_s: float = Field(default=300.0, gt=0, allow_inf_nan=False)
     """물어보기로 붙잡은 호출 (#1072) 의 마감 — 지나면 ``expired`` 이고 강제 지점은 거부한다."""
+    # access.registry.DEFAULT_ASK_REMEMBER_S 와 같은 값
+    ask_remember_s: float = Field(default=600.0, gt=0, allow_inf_nan=False)
+    """승인 기억 (``remember: task``, #1074) 이 운영자 승인 뒤 유효한 시간."""
 
 
 class ObservabilityConfig(BaseModel):

@@ -205,3 +205,77 @@ async def test_the_list_holds_only_calls_still_waiting(api, registry):
 
     assert [a["pending_id"] for a in listed.json()["pending"]] == [waiting["pending_id"]]
     assert registry.store.pending(expired["pending_id"]).status == "expired"
+
+
+# --- 승인 기억 (#1074) -----------------------------------------------------------
+
+
+async def test_an_approval_remembered_for_a_task_settles_the_next_hold_at_once(api):
+    first = await api.post(
+        "/v1/access/pending", json=HOLD | {"claimed_task_id": "task-1"}, headers=ENFORCING
+    )
+    decided = await api.post(
+        f"/v1/access/pending/{first.json()['pending_id']}/decisions",
+        json={"verdict": "approve", "remember": "task"},
+        headers=OPERATOR,
+    )
+    again = await api.post(
+        "/v1/access/pending", json=HOLD | {"claimed_task_id": "task-1"}, headers=ENFORCING
+    )
+    other = await api.post(
+        "/v1/access/pending", json=HOLD | {"claimed_task_id": "task-2"}, headers=ENFORCING
+    )
+    peer = await api.post(
+        "/v1/access/pending",
+        json=HOLD | {"claimed_task_id": "task-1", "claimed_caller": "planner"},
+        headers=ENFORCING,
+    )
+
+    assert first.json()["claimed_task_id"] == "task-1"
+    assert first.json()["claimed_caller"] is None
+    assert peer.json()["claimed_caller"] == "planner"
+    assert peer.json()["status"] == "pending", "다른 호출자의 같은 태스크 id 에 승인 기억이 쓰였다"
+    assert decided.json()["remember"] == "task" and decided.json()["status"] == "approved"
+    assert again.status_code == 201
+    assert again.json()["status"] == "approved"
+    assert again.json()["decided_by"] == "system:remembered"
+    assert again.json()["pending_id"] != first.json()["pending_id"], "감사 기록이 새로 남지 않았다"
+    assert other.json()["status"] == "pending", "다른 태스크에 승인 기억이 쓰였다"
+
+
+async def test_remember_with_a_denial_is_val_002_and_decides_nothing(api, registry):
+    held = await hold(api)
+
+    response = await api.post(
+        f"/v1/access/pending/{held['pending_id']}/decisions",
+        json={"verdict": "deny", "remember": "task"},
+        headers=OPERATOR,
+    )
+
+    assert response.status_code == 400
+    assert response.json()["error"]["code"] == "VAL_002"
+    assert registry.store.pending(held["pending_id"]).status == "pending"
+
+
+@pytest.mark.parametrize("remember", ["run", "", None, 1])
+async def test_an_unknown_remember_scope_is_refused(api, remember):
+    held = await hold(api)
+
+    response = await api.post(
+        f"/v1/access/pending/{held['pending_id']}/decisions",
+        json={"verdict": "approve", "remember": remember},
+        headers=OPERATOR,
+    )
+
+    # None 은 기억 없는 승인과 같다
+    assert response.status_code == (200 if remember is None else 400)
+
+
+@pytest.mark.parametrize("field", ["claimed_task_id", "claimed_caller"])
+async def test_a_malformed_claimed_task_id_is_val_002_without_the_value(api, field):
+    response = await api.post(
+        "/v1/access/pending", json=HOLD | {field: " padded"}, headers=ENFORCING
+    )
+
+    assert response.status_code == 400
+    assert " padded" not in response.text

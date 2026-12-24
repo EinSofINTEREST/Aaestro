@@ -150,6 +150,7 @@ def _start(metrics: Metrics) -> None:
         metrics=metrics,
         runs=store,
         ask_timeout_s=config.access.ask_timeout_s,
+        ask_remember_s=config.access.ask_remember_s,
     )
     if deployments is not None:
         # 배포가 에이전트마다 신원을 발급해 주입한다 (#277)
@@ -450,6 +451,7 @@ def _access_registry(
     metrics: Any = None,
     runs: SqliteRunStore | None = None,
     ask_timeout_s: float = 300.0,
+    ask_remember_s: float = 600.0,
 ) -> Any:
     """권한 레지스트리 (#277) — `access_store` 가 없으면 권한 표면을 열지 않는다.
 
@@ -491,6 +493,7 @@ def _access_registry(
         metrics=metrics,
         runs=runs,
         ask_timeout_s=ask_timeout_s,
+        ask_remember_s=ask_remember_s,
         # A2A 응답 원문 (`response_budget: reference`) — 노드 입력과 같은 전달 루트 (#372)
         delivery_root=(
             None

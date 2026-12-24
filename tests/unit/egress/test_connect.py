@@ -35,14 +35,28 @@ class Registry:
         self.outcomes: dict[str, AskOutcome] = {}  # 대상 → 결말, 없으면 승인
         self.gates: dict[str, asyncio.Event] = {}  # 대상 → 결말을 내기 전에 기다릴 이벤트
         self.cancelled: list[str] = []
+        # 보류마다 실린 주장 (호출자, 태스크 id) — 태스크 id 가 없으면 None (#1074)
+        self.claims: list[tuple[str | None, str] | None] = []
+        self.remembered: set[str] = set()  # 승인 기억으로 곧바로 승인할 대상 (#1074)
 
-    async def create_pending(self, agent, kind, target, summary, claimed_run_id=None):
+    async def create_pending(
+        self,
+        agent,
+        kind,
+        target,
+        summary,
+        claimed_run_id=None,
+        claimed_task_id=None,
+        claimed_caller=None,
+    ):
         if self.hold_down:
             raise AaestroError(
                 category=ErrorCategory.NETWORK, code=ErrorCode.ACC_002, message="down"
             )
         self.held.append((agent, kind.value, target, summary))
-        return target, 0.0
+        self.claims.append(None if claimed_task_id is None else (claimed_caller, claimed_task_id))
+        remembered = claimed_task_id is not None and target in self.remembered
+        return target, 0.0, AskStatus.APPROVED if remembered else AskStatus.PENDING
 
     async def await_decision(self, pending_id) -> AskOutcome:
         gate = self.gates.get(pending_id)
@@ -186,6 +200,7 @@ async def test_an_approved_asked_destination_gets_its_tunnel():
     [settled] = [entry for entry in logs if entry["event"] == "access ask settled"]
     assert settled["status"] == "approved" and settled["decision"] == "ask"
     assert settled["pending_id"] == "api.search.example.com" and "duration_ms" in settled
+    assert registry.claims == [None], "CONNECT 터널이 승인 기억의 태스크 id 를 실었다 (#1074)"
 
 
 @pytest.mark.parametrize(

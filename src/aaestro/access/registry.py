@@ -36,6 +36,7 @@ from aaestro.access.model import (
     ASKABLE_KINDS,
     DECLARATION,
     OPERATOR,
+    SYSTEM_REMEMBERED,
     AskStatus,
     Decision,
     Effect,
@@ -72,6 +73,10 @@ UNKNOWN_TARGET = "unknown"
 
 DEFAULT_ASK_TIMEOUT_S = 300.0
 """보류 (#1072) 의 마감 기본값 — 설정 ``access.ask_timeout_s`` 가 덮는다."""
+
+DEFAULT_ASK_REMEMBER_S = 600.0
+"""승인 기억 (``remember: task``, #1074) 이 승인 뒤 유효한 시간 기본값 —
+설정 ``access.ask_remember_s`` 가 덮는다."""
 
 PENDING_POLL_S = 1.0
 """보류 대기가 저장소를 다시 읽는 간격 — 다른 프로세스의 결정은 이벤트가 깨우지 않는다."""
@@ -240,6 +245,8 @@ class AccessRegistry:
     ``orchestrator.state_artifact_root`` (#372). 레지스트리는 쓰지 않고 deliver 라우트에 건넨다."""
     ask_timeout_s: float = DEFAULT_ASK_TIMEOUT_S
     """보류의 마감 — 만든 시각 + 이 값 (#1072, 설정 ``access.ask_timeout_s``)."""
+    ask_remember_s: float = DEFAULT_ASK_REMEMBER_S
+    """승인 기억의 유효 시간 — 운영자가 결정한 시각 + 이 값 (#1074, ``access.ask_remember_s``)."""
     sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
     """보류 대기의 폴링 대기 — 테스트는 실제로 자지 않게 주입한다."""
     _runs_seen: Hashable = field(default=None, init=False, repr=False)
@@ -672,10 +679,16 @@ class AccessRegistry:
         summary: str,
         *,
         claimed_run_id: str | None = None,
+        claimed_task_id: str | None = None,
+        claimed_caller: str | None = None,
     ) -> PendingAsk:
         """Record a call an enforcement point holds for an operator decision.
 
         강제 지점만 부른다. 마감은 레지스트리 설정이 정하고, 요약은 가리고 잘라 저장한다.
+        같은 (에이전트, 종류, 대상, 주장한 호출자 · 태스크 id) 에 아직 유효한 승인 기억 (#1074) 이
+        있으면 기다리지 않는 승인 기록을 새로 남겨 돌려준다 — 감사 추적이 보류마다 한 줄이게.
+        호출자 · 태스크 id 는 컨테이너의 주장이라 편의이지 강제가 아니다 (같은 에이전트 · 대상의
+        재호출만 열린다).
 
         Raises:
             AaestroError: VALIDATION/``VAL_002`` if the kind cannot be asked.
@@ -697,7 +710,35 @@ class AccessRegistry:
             claimed_run_id=claimed_run_id,
             created_at=now,
             deadline=now + self.ask_timeout_s,
+            claimed_task_id=claimed_task_id,
+            claimed_caller=claimed_caller,
         )
+        origin = (
+            self.store.remembered(
+                agent, kind, target, claimed_caller, claimed_task_id, now - self.ask_remember_s
+            )
+            if claimed_task_id is not None
+            else None
+        )
+        if origin is not None:
+            ask = replace(
+                ask,
+                deadline=now,
+                status=AskStatus.APPROVED,
+                decided_by=SYSTEM_REMEMBERED,
+                decided_at=now,
+            )
+            self.store.put_pending(ask)
+            log.info(
+                "access ask remembered",
+                agent=agent,
+                resource=kind.value,
+                target=target,
+                pending_id=ask.pending_id,
+                remembered_pending_id=origin.pending_id,
+            )
+            self._settled(ask)
+            return ask
         self.store.put_pending(ask)
         log.info(
             "access ask pending",
@@ -736,9 +777,17 @@ class AccessRegistry:
         return found
 
     def decide_pending(
-        self, pending_id: str, *, approve: bool, reason: str | None = None
+        self,
+        pending_id: str,
+        *,
+        approve: bool,
+        reason: str | None = None,
+        remember: str | None = None,
     ) -> PendingAsk:
         """Settle a held call (operator only) — 조건부 갱신이라 동시 결정 중 하나만 이긴다.
+
+        ``remember`` (``task``, 승인만 — 라우트가 반려와의 조합을 거절한다) 는 같은 태스크의
+        다음 보류를 ``ask_remember_s`` 동안 곧바로 승인하게 남긴다 (#1074).
 
         Raises:
             AaestroError: NOT_FOUND/``NF_001`` if no such call, ``ACC_004`` if it is not pending
@@ -746,7 +795,9 @@ class AccessRegistry:
         """
         self.pending(pending_id)
         status = AskStatus.APPROVED if approve else AskStatus.DENIED
-        settled = self.store.decide_pending(pending_id, status, OPERATOR, reason, self.clock())
+        settled = self.store.decide_pending(
+            pending_id, status, OPERATOR, reason, self.clock(), remember if approve else None
+        )
         if settled is None:
             raise _not_decidable()
         self._settled(settled)

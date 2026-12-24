@@ -35,13 +35,21 @@ async def test_creating_a_held_call_returns_its_id_and_deadline():
 
     def handler(request: httpx.Request) -> httpx.Response:
         seen.append(json.loads(request.content))
-        return httpx.Response(201, json={"pending_id": "abc", "deadline": 1_300.0})
+        return httpx.Response(
+            201, json={"pending_id": "abc", "deadline": 1_300.0, "status": "pending"}
+        )
 
     created = await client_with(handler).create_pending(
-        "worker", ResourceKind.MCP_TOOL, "mail/send", "send", claimed_run_id="run-1"
+        "worker",
+        ResourceKind.MCP_TOOL,
+        "mail/send",
+        "send",
+        claimed_run_id="run-1",
+        claimed_task_id="task-1",
+        claimed_caller="planner",
     )
 
-    assert created == ("abc", 1_300.0)
+    assert created == ("abc", 1_300.0, AskStatus.PENDING)
     assert seen == [
         {
             "agent": "worker",
@@ -49,6 +57,8 @@ async def test_creating_a_held_call_returns_its_id_and_deadline():
             "target": "mail/send",
             "summary": "send",
             "claimed_run_id": "run-1",
+            "claimed_task_id": "task-1",
+            "claimed_caller": "planner",
         }
     ]
 
@@ -60,6 +70,12 @@ async def test_creating_a_held_call_returns_its_id_and_deadline():
         pytest.param(lambda _r: httpx.Response(503), id="5xx"),
         pytest.param(lambda _r: httpx.Response(401), id="refused"),
         pytest.param(lambda _r: httpx.Response(201, json={"deadline": 1}), id="malformed"),
+        pytest.param(
+            lambda _r: httpx.Response(
+                201, json={"pending_id": "abc", "deadline": 1, "status": "bogus"}
+            ),
+            id="unknown-status",
+        ),
     ],
 )
 async def test_creating_without_a_registry_is_acc_002(handler):

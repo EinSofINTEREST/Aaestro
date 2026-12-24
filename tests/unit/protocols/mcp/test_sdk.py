@@ -10,6 +10,7 @@ anyio cancel scope 같은 실제 제약을 놓친다 — 실제로 그것 때문
 
 from __future__ import annotations
 
+import json
 from typing import get_args, get_type_hints
 
 import httpx2
@@ -126,3 +127,95 @@ async def test_other_protocol_errors_stay_tool_failures():
 
     with pytest.raises(MCPError):
         await _call(connection, "echo", {})
+
+
+# --- 태스크 id 헤더 (#1074) --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("stamp_task", "expected"),
+    [
+        pytest.param(True, [("planner", "작업 1"), None], id="via-proxy"),
+        pytest.param(False, [None, None], id="direct"),
+    ],
+)
+async def test_the_task_id_rides_on_each_tool_call_post_of_a_real_sdk_session(stamp_task, expected):
+    """실제 SDK 세션과 MCP 서버 — 프록시로 갈 때만 (``stamp_task``) 호출에 (호출자, id) 를 싣는다.
+
+    비-ASCII 태스크 id 도 httpx 를 지나 그 호출이 성공하고, 헤더를 풀면 원래 값이 나온다."""
+    from mcp.server.mcpserver import MCPServer
+
+    from aaestro.core.tools import MCP_TASK_HEADER, MCP_TASK_ID, decode_task_claim
+    from aaestro.protocols.mcp.sdk import SdkHttpClient
+
+    server = MCPServer("corp")
+
+    @server.tool()
+    async def search(q: str) -> str:
+        return f"found {q}"
+
+    inner = server.streamable_http_app(json_response=True)
+    seen: list[tuple[str | None, str | None]] = []
+
+    async def recording(scope, receive, send):
+        if scope["type"] != "http":
+            await inner(scope, receive, send)
+            return
+        # 본문의 JSON-RPC 메서드로 가른다 — 옛 프로토콜 협상은 mcp-method 헤더를 싣지 않는다
+        chunks = []
+        while True:
+            message = await receive()
+            chunks.append(message.get("body", b""))
+            if not message.get("more_body"):
+                break
+        body = b"".join(chunks)
+        method = json.loads(body).get("method") if body else None
+        headers = {k.decode(): v.decode() for k, v in scope["headers"]}
+        claim = headers.get(MCP_TASK_HEADER)
+        seen.append((method, None if claim is None else decode_task_claim(claim)))
+        replayed = iter([{"type": "http.request", "body": body, "more_body": False}])
+
+        async def replay():
+            return next(replayed, None) or await receive()
+
+        await inner(scope, replay, send)
+
+    def opener(*, url, headers):
+        from mcp.client.streamable_http import streamable_http_client
+
+        client = httpx2.AsyncClient(transport=httpx2.ASGITransport(app=recording), headers=headers)
+        return streamable_http_client(url, http_client=client)
+
+    async with inner.router.lifespan_context(inner):
+        sdk = SdkHttpClient(_connect=opener)
+        connection = await sdk.connect(
+            url="http://127.0.0.1:8000/mcp", headers={}, stamp_task=stamp_task
+        )
+        try:
+            token = MCP_TASK_ID.set(("planner", "작업 1"))
+            try:
+                result = await sdk.call(connection, "search", {"q": "x"})
+            finally:
+                MCP_TASK_ID.reset(token)
+            await sdk.call(connection, "search", {"q": "y"})
+        finally:
+            await sdk.disconnect(connection)
+
+    assert result.content == ["found x"]
+    calls = [task for method, task in seen if method == "tools/call"]
+    assert calls == expected, "태스크 id 는 프록시 종단의 그 호출에만 실려야 한다"
+    assert all(task is None for method, task in seen if method != "tools/call")
+
+
+def test_a_session_without_the_stamp_hook_is_left_alone_with_one_warning():
+    """SDK 가 비공개 훅을 바꾸면 헤더 없이 돈다 — 조용히 넘어가지 않는다."""
+    import structlog.testing
+
+    from aaestro.protocols.mcp.sdk import _stamp_task_id
+
+    session = type("Session", (), {})()
+    with structlog.testing.capture_logs() as logs:
+        _stamp_task_id(session)
+
+    assert [entry["event"] for entry in logs] == ["mcp task header not attached"]
+    assert not hasattr(session, "_stamp")
