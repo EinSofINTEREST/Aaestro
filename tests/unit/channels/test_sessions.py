@@ -404,3 +404,26 @@ async def test_retryable_submit_failure_is_replayed_and_its_result_delivered(sta
 
     assert sent(s) == ["echo:m1"]
     assert len(s.runtime.inputs) == 1
+
+
+class UndeployedDirect(FakeDirect):
+    """에이전트가 배포되지 않은 동안의 direct — 준비 단계에서 NF_001."""
+
+    def prepare(self, agent, task_input, config, *, deployment=None) -> DirectTask:
+        raise AaestroError(
+            category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="not deployed"
+        )
+
+
+async def test_undeployed_agent_keeps_the_one_session_and_sends_the_notice(stack):
+    """agent 세션은 배포에 묶이지 않는다 — 미배포 동안 메시지마다 세션을 갈아 끼우지 않는다."""
+    s = stack(direct=UndeployedDirect())
+
+    await s.deliver(message(1, chat="dm"))
+    first = await s.store.session_for("ops", "dm")
+    await s.deliver(message(2, chat="dm"))
+
+    assert first is not None
+    assert await s.store.session_for("ops", "dm") == first
+    assert len(s.session_store.list()) == 1
+    assert sent(s) == ["The target of this channel is not deployed right now."] * 2

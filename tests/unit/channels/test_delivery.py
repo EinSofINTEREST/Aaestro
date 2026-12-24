@@ -79,13 +79,15 @@ class RunPlane(ControlPlane):
         self.run: dict[str, object] = {"status": "running"}
         self.run_answer: httpx.Response | None = None
         self.run_gate: asyncio.Event | None = None
+        self.answers: dict[str, httpx.Response] = {}  # run id 별 답 — run_answer 보다 먼저
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path.startswith("/v1/runs/"):
             self.requests.append(request)
             if self.run_gate is not None:
                 await self.run_gate.wait()
-            return self.run_answer or httpx.Response(200, json=self.run)
+            run_id = request.url.path.split("/")[3]
+            return self.answers.get(run_id) or self.run_answer or httpx.Response(200, json=self.run)
         return await super().__call__(request)
 
 
@@ -812,17 +814,51 @@ async def test_turn_run_id_not_yet_visible_keeps_the_turn_watch(store, plane, co
     assert [m.text for m in adapter.sent] == ["all good"]
 
 
-async def test_watched_run_answered_401_is_closed_like_an_unknown_run(
+async def test_watched_run_answered_401_is_closed_when_another_watch_answers(
     store, plane, control, metrics
 ):
     await submitted(store, plane, control, metrics)
-    plane.run_answer = UNAUTHORIZED
+    await store.watch("ops", "ch-ok", "c1", False, "9")
+    plane.answers[RUN] = UNAUTHORIZED  # 다른 감시는 답하므로 토큰 문제가 아니라 사라진 run 이다
 
     with capture_logs() as logs:
         await gateway(FakeAdapter(), store, control, metrics).poll_runs()
 
-    assert await store.watched("ops") == []
+    assert [w.run_id for w in await store.watched("ops")] == ["ch-ok"]
     assert any(e["event"] == "channel run is unknown to the control plane" for e in logs)
+
+
+async def test_cycle_where_every_watch_is_refused_closes_nothing_and_delivers_after_the_fix(
+    store, plane, control, metrics
+):
+    """채널 토큰이 틀리면 모든 감시가 401 이다 — 닫지 않고 토큰을 고친 뒤 결과를 보낸다."""
+    await submitted(store, plane, control, metrics)
+    await store.watch_turn("ops", "s-1", 1, "c1", False, "1")
+    plane.run_answer = UNAUTHORIZED
+
+    async def refused(session_id: str) -> dict[str, object]:
+        raise AaestroError(category=ErrorCategory.FORBIDDEN, code=ErrorCode.ACC_001,
+                           message="refused", details={"http_status": "401"})  # fmt: skip
+
+    real_get_session = control.get_session
+    control.get_session = refused  # type: ignore[method-assign]
+    adapter = FakeAdapter()
+    with capture_logs() as logs:
+        await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert [w.run_id for w in await store.watched("ops")] == [RUN]
+    assert len(await store.watched_turns("ops")) == 1
+    (error,) = [
+        e for e in logs if e["event"] == "channel token refused for every watch, nothing closed"
+    ]
+    assert (error["log_level"], error["error_code"]) == ("error", ErrorCode.ACC_001)
+
+    control.get_session = real_get_session  # type: ignore[method-assign]
+    plane.run_answer = None
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert [m.text for m in adapter.sent] == ["all good"]
 
 
 async def test_turn_watch_of_a_session_answered_401_is_closed(
@@ -835,8 +871,11 @@ async def test_turn_watch_of_a_session_answered_401_is_closed(
                            message="refused", details={"http_status": "401"})  # fmt: skip
 
     monkeypatch.setattr(control, "get_session", gone)
+    plane.run_answer = None  # 다른 감시 (run) 는 답한다
+    await store.watch("ops", "ch-ok", "c1", False, "9")
     adapter = FakeAdapter()
     await gateway(adapter, store, control, metrics).poll_runs()
 
     assert await store.watched_turns("ops") == []
+    assert [w.run_id for w in await store.watched("ops")] == ["ch-ok"]
     assert adapter.sent == []

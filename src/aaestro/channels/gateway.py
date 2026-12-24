@@ -125,11 +125,14 @@ def _session_gone(err: AaestroError) -> bool:
     )
 
 
+def _refused(err: AaestroError) -> bool:
+    """채널 토큰의 401 — 모르는 run · 세션과 토큰 오설정 · 회전이 같은 답이다."""
+    return err.code == ErrorCode.ACC_001 and err.details.get("http_status") == "401"
+
+
 def _unknown_run(err: AaestroError) -> bool:
     """채널 토큰에 보이지 않는 run — 없거나 (``NF_001``) 모르는 run 의 401 (#1080 의 run 범위)."""
-    return err.code == ErrorCode.NF_001 or (
-        err.code == ErrorCode.ACC_001 and err.details.get("http_status") == "401"
-    )
+    return err.code == ErrorCode.NF_001 or _refused(err)
 
 
 def _unexpected_shape() -> AaestroError:
@@ -208,6 +211,8 @@ class Gateway:
         self._next_prune: float | None = None
         # 대화 (session_key) 마다의 순서 잠금과 기다리는 수 — 쓰이지 않게 되면 지운다
         self._order: dict[str, tuple[asyncio.Lock, int]] = {}
+        # 이 poll 주기에서 401 로 사라진 감시를 닫는 일 — 주기 끝에 판정한다 (poll_runs)
+        self._refusals: list[Callable[[], Awaitable[None]]] = []
         self._allow = frozenset(channel.spec.users.allow)
         self._approvers = frozenset(channel.spec.users.approvers)
         self._ui_url = ui_url
@@ -425,7 +430,12 @@ class Gateway:
         except AaestroError as err:
             # 배포를 고르지 않은 바인딩의 세션은 만들 때의 배포에 묶인다 — 그 배포가 사라졌으면
             # 지금 준비된 배포로 새 세션을 연다 (없으면 새 세션 만들기가 같은 not-deployed 다)
-            redeployed = err.code in NOT_DEPLOYED_CODES and binding.target.deployment is None
+            # (agent 세션은 배포에 묶이지 않는다 — 갈아 끼우면 메시지마다 세션이 쌓인다)
+            redeployed = (
+                err.code in NOT_DEPLOYED_CODES
+                and binding.target.graph is not None
+                and binding.target.deployment is None
+            )
             if not (_session_gone(err) or redeployed):
                 raise
             log.warning("channel session is gone, opening a new one", error_code=err.code)
@@ -596,14 +606,23 @@ class Gateway:
         now = self._clock()
         for key in self._polls.keys() - {key for key, _, _ in checks}:
             del self._polls[key]
+        # 401 로 사라진 감시는 주기 끝에 닫는다 — 이 주기의 답이 전부 401 이면 토큰 문제로 보고
+        # 닫지 않는다. shortcut: 감시가 하나뿐이면 사라진 run · 세션도 닫히지 않고 backoff 로 계속
+        # 묻는다, 토큰 검사 라우트가 생기면 그것으로 가른다
+        self._refusals = []
+        answered = False
         for key, log, check in checks:
             if not self._due(key, now):
                 continue
+            refusals = len(self._refusals)
             try:
                 await check(log)
+                answered = answered or len(self._refusals) == refusals
             except AaestroError as err:
+                answered = True
                 log.warning("channel run delivery check failed", error_code=err.code)
             except Exception as err:  # noqa: BLE001 — 한 감시의 결함이 감시 · 채널을 멈추지 않게
+                answered = True
                 log.warning(
                     "channel run delivery check failed",
                     error_code=ErrorCode.INTERNAL_001,
@@ -611,6 +630,17 @@ class Gateway:
                 )
             finally:
                 self._polled(key, now)
+        if self._refusals and not answered:
+            self._log.error(
+                "channel token refused for every watch, nothing closed",
+                error_code=ErrorCode.ACC_001,
+            )
+            return
+        for close in self._refusals:
+            try:
+                await close()
+            except AaestroError as err:
+                self._log.warning("channel run delivery check failed", error_code=err.code)
 
     async def _check_run(self, watch: RunWatch, log: Any) -> None:
         name = self._channel.name
@@ -620,8 +650,15 @@ class Gateway:
             # 옮기기 전에 보였던 run 이라 이제 보이지 않으면 사라진 것이다
             if not _unknown_run(err):
                 raise
-            await self._store.settle(name, watch.run_id, CLOSED)
-            log.warning("channel run is unknown to the control plane", error_code=err.code)
+
+            async def close(code: str = err.code) -> None:
+                await self._store.settle(name, watch.run_id, CLOSED)
+                log.warning("channel run is unknown to the control plane", error_code=code)
+
+            if _refused(err):
+                self._refusals.append(close)
+            else:
+                await close()
             return
         status = view.get("status")
         if status == WAITING:
@@ -659,9 +696,16 @@ class Gateway:
         except AaestroError as err:
             if not (_session_gone(err) or err.code == ErrorCode.NF_001):
                 raise
+
             # 지워졌거나 채널 토큰에 닫힌 세션 — 영원히 묻지 않는다
-            await self._store.settle_turn(name, sid, seq, CLOSED)
-            log.warning("channel session of a watched turn is gone", error_code=err.code)
+            async def close(code: str = err.code) -> None:
+                await self._store.settle_turn(name, sid, seq, CLOSED)
+                log.warning("channel session of a watched turn is gone", error_code=code)
+
+            if _refused(err):
+                self._refusals.append(close)
+            else:
+                await close()
             return
         turns = [t for t in view.get("turns") or () if isinstance(t, dict)]
         turn = next((t for t in turns if t.get("seq") == seq), None)
