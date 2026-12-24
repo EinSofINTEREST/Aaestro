@@ -491,6 +491,34 @@ async def test_a_halted_channel_service_resumes_as_a_channel_run(store_path, whe
         store.close()
 
 
+@pytest.mark.parametrize("where", ["restarted", "same-process"])
+async def test_a_halted_session_service_resumes_under_the_same_session(store_path, where):
+    """halted 재개의 새 id 첫 기록이 세션을 잇지 않으면 세션이 그 run 을 잃는다 (#1164)."""
+    checkpointer = MemorySaver()
+    topology = accumulating_service()
+    first = process(store_path, PlansThenFails(succeed=2), checkpointer)
+    halted = await first.start_service(
+        topology, {"query": "q"}, run_id="svc", sleep=no_sleep, session_id="sess-1"
+    )
+    await first.services[halted.run_id]
+    assert halted.status is RunStatus.HALTED
+    resumer = first if where == "same-process" else process(store_path, EchoRuntime(), checkpointer)
+    resumer.runtime = EchoRuntime()
+
+    handle = await resumer.resume_service(
+        topology, "svc", max_iterations=handle_limit(store_path), sleep=no_sleep
+    )
+    await resumer.services[handle.run_id]
+
+    assert handle.run_id != "svc"
+    store = SqliteRunStore(path=store_path)
+    try:
+        assert store.get("svc").session_id == "sess-1"
+        assert store.get(handle.run_id).session_id == "sess-1"
+    finally:
+        store.close()
+
+
 def handle_limit(store_path: str) -> int:
     store = SqliteRunStore(path=store_path)
     try:

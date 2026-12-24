@@ -1078,6 +1078,56 @@ async def test_a_real_service_start_records_who_submitted_it(parts):
     assert store.get("svc-chan").submitted_by == "channel"
 
 
+async def test_submit_records_the_session_on_the_first_mission_record(parts):
+    """세션이 낳은 run (#1164) — 처음 기록에 세션이 남고, 주지 않으면 세션 없음이다."""
+    store, _, submitter, mission, _ = parts
+    runs = service_for(parts, deployed(mission.metadata.name))
+
+    await runs.submit("dep-1", {}, run_id="m-sess", session_id="sess-1")
+    await runs.submit("dep-1", {}, run_id="m-none")
+    submitter.gate.set()
+    await asyncio.gather(*runs.drivers.values())
+
+    assert store.get("m-sess").session_id == "sess-1"
+    assert store.get("m-none").session_id == ""
+
+
+async def test_a_service_first_recorded_by_pin_keeps_its_session(parts):
+    store, catalog, _, _, service = parts
+    runs = RunService(
+        catalog=catalog,
+        deployments=FakeDeployments({"dep-1": _ready("dep-1", service)}),
+        submitter=FakeSubmitter(store=InMemoryRunStore()),
+        store=store,
+    )
+
+    await runs.submit("dep-1", {}, run_id="svc-pin", session_id="sess-1")
+
+    assert store.get("svc-pin").session_id == "sess-1"
+
+
+async def test_a_real_service_start_records_its_session(parts):
+    store, catalog, _, _, service = parts
+
+    class Idle:
+        async def invoke(self, node, task) -> TaskResult:
+            return TaskResult.completed(task, output={})
+
+    runs = RunService(
+        catalog=catalog,
+        deployments=FakeDeployments({"dep-1": _ready("dep-1", service)}),
+        submitter=RunSubmitter(
+            runtime=Idle(), manager=RunManager(store=store), checkpointer=MemorySaver()
+        ),
+        store=store,
+    )
+
+    await runs.submit("dep-1", {}, run_id="svc-sess", session_id="sess-1")
+    await runs.close()
+
+    assert store.get("svc-sess").session_id == "sess-1"
+
+
 async def test_a_failing_failure_record_does_not_hide_why_the_driver_failed(parts, monkeypatch):
     """`_fail` 의 저장소 쓰기가 실패해도 구동의 원래 예외와 ERROR 로그가 남는다 (#813)."""
     from structlog.testing import capture_logs

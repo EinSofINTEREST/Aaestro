@@ -131,6 +131,7 @@ class SessionStore(Protocol):
     def sessions_with_queued(self) -> Sequence[str]: ...
     def claim_active(self, session_id: str, run_id: str, *, now: float) -> bool: ...
     def release_active(self, session_id: str, run_id: str) -> bool: ...
+    def close_session(self, session_id: str, *, now: float) -> bool: ...
     def close_and_carry(
         self, session_id: str, new_record: SessionRecord, *, now: float
     ) -> bool: ...
@@ -157,6 +158,11 @@ def _check_record(record: SessionRecord) -> None:
         _check_id(record.active_run, "active_run")
     if record.carried_from:
         _check_id(record.carried_from, "carried_from")
+    try:
+        json.dumps(dict(record.target))
+    except (TypeError, ValueError):
+        # sqlite 는 JSON 으로 저장한다 — 메모리 저장소도 같은 값만 받게. 원인은 값이 실려 끊는다
+        raise ValueError("target is not JSON serializable") from None
 
 
 def _check_turn_ids(session_id: str, run_id: str, message_id: str | None) -> None:
@@ -302,6 +308,23 @@ class InMemorySessionStore:
             )
             return True
 
+    def close_session(self, session_id: str, *, now: float) -> bool:
+        """열린 세션을 닫고 그 세션의 queued 턴을 ignored 로 — 열려 있지 않거나 없으면 False."""
+        with self._lock:
+            session = self._sessions.get(session_id)
+            if session is None or session.status != SessionStatus.OPEN:
+                return False
+            self._sessions[session_id] = dataclasses.replace(
+                session, status=SessionStatus.CLOSED, closed_at=now
+            )
+            self._turns[session_id] = [
+                dataclasses.replace(t, state=TurnState.IGNORED)
+                if t.state == TurnState.QUEUED
+                else t
+                for t in self._turns[session_id]
+            ]
+            return True
+
     def close_and_carry(self, session_id: str, new_record: SessionRecord, *, now: float) -> bool:
         """열린 옛 세션을 닫고 이어받는 새 세션을 만든다 — 둘 다 되거나 둘 다 안 된다."""
         carried = dataclasses.replace(new_record, carried_from=session_id)
@@ -377,6 +400,9 @@ _TURN_COLUMNS = "session_id, seq, role, text, run_id, message_id, state, at"
 
 def _storage_error(message: str, err: BaseException, **details: str) -> AaestroError:
     """세션 저장소 실패 — sqlite 잠금류만 retryable, 깨진 행 (ValueError · TypeError) 은 영구."""
+    # session_id 는 검증 전 호출자 값일 수 있다 — 식별자 규칙을 지난 것만 싣는다
+    if identifier_problem(details.get("session_id")) is not None:
+        details.pop("session_id", None)
     return AaestroError(
         category=ErrorCategory.STORAGE,
         code=ErrorCode.STOR_003,
@@ -583,6 +609,21 @@ class SqliteSessionStore:
                 (session_id, run_id),
             )
         return cursor.rowcount > 0
+
+    def close_session(self, session_id: str, *, now: float) -> bool:
+        """열린 세션을 닫고 그 세션의 queued 턴을 ignored 로 — 한 트랜잭션이다."""
+        with self._transaction("session could not be closed", session_id=session_id) as conn:
+            closed = conn.execute(
+                "UPDATE sessions SET status = ?, closed_at = ? WHERE session_id = ? AND status = ?",
+                (SessionStatus.CLOSED, now, session_id, SessionStatus.OPEN),
+            )
+            if closed.rowcount == 0:
+                return False
+            conn.execute(
+                "UPDATE session_turns SET state = ? WHERE session_id = ? AND state = ?",
+                (TurnState.IGNORED, session_id, TurnState.QUEUED),
+            )
+            return True
 
     def close_and_carry(self, session_id: str, new_record: SessionRecord, *, now: float) -> bool:
         """열린 옛 세션을 닫고 이어받는 새 세션을 만든다 — 둘 다 되거나 둘 다 안 된다."""

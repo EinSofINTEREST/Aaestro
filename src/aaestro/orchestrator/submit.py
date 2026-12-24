@@ -739,6 +739,7 @@ class RunSubmitter:
         command: Command[Any] | None = None,
         reservation: SlotReservation | None = None,
         submitted_by: str = "operator",
+        session_id: str = "",
     ) -> RunHandle:
         """Start a service graph's perpetual loop.
 
@@ -771,6 +772,7 @@ class RunSubmitter:
                 기록의 값을 넘긴다 (#1045). command · reservation: 승인 결정 뒤 재개 전용
                 (``continue_service``).
             submitted_by: run 을 제출한 쪽 (``operator`` | ``channel``, #1080) — 새 기록에만 남는다.
+            session_id: run 을 낳은 대화 세션 (#1163) — 새 기록에만 남는다.
 
         Returns:
             The run handle — drain 요청과 상태 조회 창구입니다.
@@ -804,6 +806,7 @@ class RunSubmitter:
             reservation=reservation,
             failure_streak=failure_streak,
             submitted_by=submitted_by,
+            session_id=session_id,
         )
         runner = ServiceRunner(
             topology,
@@ -926,6 +929,7 @@ class RunSubmitter:
                 command=command,
                 reservation=reservation,
                 submitted_by=previous.submitted_by,
+                session_id=previous.session_id,
             )
         except BaseException:
             self._let_go(topology, previous.run_id, previous.lease_until)
@@ -1074,6 +1078,7 @@ class RunSubmitter:
             failure_streak=previous.failure_streak if orphaned else 0,
             # halted 재개는 새 id 의 첫 기록이다 — 원래 제출 주체를 실어야 채널이 잇는다 (#1080)
             submitted_by=previous.submitted_by,
+            session_id=previous.session_id,
             lease_until=previous.lease_until if orphaned else 0.0,
             # 죽은 소유자가 진행 중이던 iteration 을 잇는다면 그 (출처, 시도) 로 — 같은 task_id 라
             # 그 실행에 합류한다 (#743). 끝난 iteration 의 출력에서 잇는 것은 새 입력이다

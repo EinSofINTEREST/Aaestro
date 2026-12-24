@@ -258,6 +258,7 @@ class RunService:
         mode: str | None = None,
         run_id: str | None = None,
         submitted_by: str = "operator",
+        session_id: str = "",
     ) -> RunRecord:
         deployment, topology = self._deployed(deployment_id)
         if mode is not None and GraphMode(mode) is not topology.spec.mode:
@@ -274,11 +275,20 @@ class RunService:
         bound = log.bind(graph=topology.metadata.name, run_id=run_id, mode=str(topology.spec.mode))
         if topology.spec.mode is GraphMode.SERVICE:
             await self.submitter.start_service(
-                topology, initial_state, run_id=run_id, submitted_by=submitted_by
+                topology,
+                initial_state,
+                run_id=run_id,
+                submitted_by=submitted_by,
+                session_id=session_id,
             )
             # 루프 태스크가 첫 노드를 돌기 전에 배포를 남긴다 — await 를 두지 않는다 (#996 결정)
             self._pin(
-                run_id, topology, overrides, deployment.deployment_id, submitted_by=submitted_by
+                run_id,
+                topology,
+                overrides,
+                deployment.deployment_id,
+                submitted_by=submitted_by,
+                session_id=session_id,
             )
             record = await asyncio.to_thread(self._record, run_id, topology)
         else:
@@ -296,6 +306,7 @@ class RunService:
                 deployment_id=deployment.deployment_id,
                 create=True,
                 submitted_by=submitted_by,
+                session_id=session_id,
             )
             self._drive(
                 run_id,
@@ -339,6 +350,7 @@ class RunService:
                 record.model_overrides,
                 deployment_id,
                 submitted_by=record.submitted_by,
+                session_id=record.session_id,
             )
             resumed_record = await asyncio.to_thread(self._record, run_id, topology)
         else:
@@ -986,6 +998,7 @@ class RunService:
         inherited: tuple[InheritedSpace, ...] = (),
         iteration: int = 0,
         submitted_by: str = "operator",
+        session_id: str = "",
     ) -> float:
         """run 기록을 이 프로세스의 소유 · 임대로 남기고, 쓴 임대 만료를 돌려준다."""
         # 새 기록은 처음부터 이 프로세스의 임대를 쥔다 — 소유자 없는 running 은 만료로 보여
@@ -1005,6 +1018,7 @@ class RunService:
             deployment_id=deployment_id,
             forked_from=forked_from or {},
             submitted_by=submitted_by,
+            session_id=session_id,
             # 저장소는 처음 기록에서만 받는다 — resume 의 재공지가 현재 그래프로 덮지 않는다
             **participation(topology),
         )
@@ -1090,6 +1104,7 @@ class RunService:
         *,
         attempt: int | None = None,
         submitted_by: str = "operator",
+        session_id: str = "",
     ) -> None:
         """run 기록에 override · 배포를 남긴다 — 기록은 보통 submitter 의 슬롯이 먼저 쓴다.
 
@@ -1101,7 +1116,12 @@ class RunService:
             with self._handover:
                 if self._attempts.get(run_id, 0) == attempt:
                     self._pin(
-                        run_id, topology, model_overrides, deployment_id, submitted_by=submitted_by
+                        run_id,
+                        topology,
+                        model_overrides,
+                        deployment_id,
+                        submitted_by=submitted_by,
+                        session_id=session_id,
                     )
             return
         record = self.store.get(run_id)
@@ -1113,6 +1133,7 @@ class RunService:
                 model_overrides=model_overrides,
                 deployment_id=deployment_id,
                 submitted_by=submitted_by,
+                session_id=session_id,
             )
             return
         if record.deployment_id and (
