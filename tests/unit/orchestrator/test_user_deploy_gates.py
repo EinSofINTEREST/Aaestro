@@ -308,3 +308,17 @@ async def test_a_user_agent_cannot_use_a_global_only_secret(app, accounts, manag
     # 같은 매니페스트도 운영자 것이면 global 키를 받는다
     operator_owned = manager.catalog.agent(ALPHA).model_copy(update={"spec": manifest.spec})
     assert manager._env_for(operator_owned, provision, "dep") == {"ANTHROPIC_API_KEY": "k"}  # noqa: SLF001
+
+
+async def test_an_idle_user_agent_does_not_block_an_unrelated_deploy(
+    app, accounts, manager, workspace
+):
+    """배포에 참여하지 않는 사용자 에이전트의 global 전용 키가 남의 배포를 막지 않는다 (#1181)."""
+    async with session(app, accounts, "alice") as alice:
+        await created(alice, "agents", allowing(agent_doc(ALPHA), "ANTHROPIC_API_KEY"))
+        await created(alice, "agents", reaching(agent_doc(ALPHA), HOST))
+    write(workspace / "graphs" / f"{OPS_GRAPH}.yaml", graph_doc(OPS_GRAPH))
+    async with session(app, accounts, None) as ops:
+        response = await deploy(ops, OPS_GRAPH)
+        assert response.status_code == 201, response.text
+    await manager.launcher.stop_all()

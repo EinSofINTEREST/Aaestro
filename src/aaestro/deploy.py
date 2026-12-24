@@ -332,7 +332,7 @@ class DeployValidator:
         findings.extend(self._check_decisions())
         findings.extend(self._check_system_templates())
         findings.extend(self._check_groups())
-        findings.extend(self._check_env_allowlists(warnings))
+        findings.extend(self._check_env_allowlists(topologies, warnings))
         findings.extend(self._check_a2a_ports(topologies))
         findings.extend(self._check_quotas())
         findings.extend(self._check_model_providers(topologies))
@@ -1288,9 +1288,12 @@ class DeployValidator:
 
     # --- 4. env_allowlist 해석 --------------------------------------------
 
-    def _check_env_allowlists(self, warnings: list[Finding]) -> list[Finding]:
+    def _check_env_allowlists(
+        self, topologies: Sequence[GraphTopology], warnings: list[Finding]
+    ) -> list[Finding]:
         """각 env 키가 기동과 같은 계획 (`plan_secrets`) 으로 해석되는지."""
         findings: list[Finding] = []
+        deployed = _deployed_agents(topologies)
         source = self.secrets
         keys = source.keys if source is not None else None
         for name, manifest in self.manifests.items():
@@ -1301,7 +1304,8 @@ class DeployValidator:
                     groups=self.groups,
                     keys=keys,
                     proxied=self.providers is not None,
-                    user_owned=self._user_owned(name),
+                    # 사용자 규칙은 띄울 에이전트에만 — 쉬는 선언이 남의 배포를 막지 않게
+                    user_owned=name in deployed and self._user_owned(name),
                 )
             except AaestroError as err:
                 self._source_failure(name, err, findings, warnings)
@@ -1364,8 +1368,7 @@ class DeployValidator:
         if self.external_approved is None:
             return []
         findings: list[Finding] = []
-        names = {agent_name(n.agent) for t in topologies for n in t.spec.nodes if n.agent}
-        for name in sorted(names):
+        for name in sorted(_deployed_agents(topologies)):
             manifest = self.manifests.get(name)
             if manifest is None or not self._user_owned(name):
                 continue
@@ -1698,6 +1701,11 @@ def validate_deployment(
         agent_names=frozenset(agent_names),
     )
     return validator.validate(list(topologies))
+
+
+def _deployed_agents(topologies: Sequence[GraphTopology]) -> set[str]:
+    """배포가 띄우는 에이전트 — 노드의 에이전트 (runtime `_agents_of` 와 같은 집합)."""
+    return {agent_name(n.agent) for t in topologies for n in t.spec.nodes if n.agent}
 
 
 __all__ = [
