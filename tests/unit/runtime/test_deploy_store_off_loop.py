@@ -640,7 +640,7 @@ class LoopTracedNames(InMemoryDeploymentStore):
         return super().names_of(deployment_id)
 
 
-LOOP_NAME_CALLERS = {"_settle", "release_if_unowned", "sidecar_hosts"}
+LOOP_NAME_CALLERS = {"release_if_unowned", "sidecar_hosts"}
 """루프에서 이름 표를 만져도 되는 자리 — 완료 콜백의 포트 판정 · 레지스트리 라우트의 동기 조회."""
 
 

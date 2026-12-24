@@ -22,7 +22,7 @@ from aaestro.core.manifest import ResourceSpec
 from aaestro.core.routing import rendezvous
 from aaestro.memory.client import MEMORY_TOKEN_ENV, MEMORY_URL_ENV
 from aaestro.protocols.mcp.transport import MCP_SIDECARS_ENV
-from aaestro.resilience import cancel_and_wait, settle_thread
+from aaestro.resilience import cancel_and_wait, outlast_thread, settle_thread
 from aaestro.runtime.control import ControlClient
 from aaestro.runtime.docker.engine import (
     AGENT_LABEL,
@@ -447,22 +447,57 @@ class AgentLauncher:
             started = True
             return launched
         finally:
+            # 표에 없으면 이 레플리카는 컨테이너를 만든 적이 없다 — 엔진이 쥔 정리도 없다 ("").
+            # 이름 표는 루프 밖에서, 이 기동이 자리 (`_admitted`) 를 쥔 동안에만 읽는다 — 그 사이
+            # 같은 레플리카의 다른 기동이 들어와 그 자리를 아래 pop 이 빼앗지 못하게. 읽는 사이 온
+            # 취소는 아래 정리를 다 마친 뒤에 올린다
+            lookup_failed: BaseException | None = None  # 조회가 넘어진 원인 — 경고에 종류만 싣는다
+            late_cancel = False
+            found: str | None = None  # 표의 이름 (없으면 "") — 조회가 넘어졌으면 None
+            releasing = (
+                []
+                if started or replacing
+                else cleared
+                if allocated is None
+                else [*cleared, allocated]
+            )
+            if (
+                not started
+                and (chosen is None or releasing)
+                and (deployment, agent, replica) in self._admitted
+            ):
+                try:
+                    looked_up, late_cancel = await outlast_thread(
+                        self.names.find, NameKind.AGENT, deployment, agent, str(replica)
+                    )
+                    found = looked_up or ""
+                except Exception as err:  # noqa: BLE001 — 아래 정리를 막지 않는다
+                    lookup_failed = err
+                except asyncio.CancelledError as err:  # 조회 실패 + 취소 — 정리 뒤에 올린다
+                    lookup_failed, late_cancel = err.__cause__ or err, True
+                if chosen is None:
+                    chosen = found
             reserved = self._admitted.pop((deployment, agent, replica), None)
             if reserved is not None and not started:
-                try:
-                    self._settle(reserved, deployment=deployment, replica=replica, name=chosen)
-                except Exception as err:  # noqa: BLE001 — 아래 기동 기록 정리를 막지 않는다
+                # 고른 이름이 있으면 조회 실패는 정리 추적과 무관하다 — 포트 판정만 다시 묻는다
+                failure = lookup_failed if chosen is None else None
+                if chosen is not None:
+                    try:
+                        self._settle(reserved, deployment=deployment, replica=replica, name=chosen)
+                    except Exception as err:  # noqa: BLE001 — 아래 기동 기록 정리를 막지 않는다
+                        failure = err
+                if failure is not None:
                     log.warning(
                         "failed launch cleanup not tracked; name lookup failed",
                         deployment_id=deployment,
                         agent=agent,
                         replica=replica,
-                        error=type(err).__name__,
+                        error=type(failure).__name__,
                     )
             try:
-                if not started and not replacing:
-                    for port in cleared if allocated is None else [*cleared, allocated]:
-                        self.release_if_unowned(deployment, agent, replica, port)
+                for port in releasing:
+                    # 조회가 넘어졌으면 (None) 예전처럼 다시 묻는다 — 또 넘어지면 포트를 미룬다
+                    self.release_if_unowned(deployment, agent, replica, port, name=found)
                 if not replacing:
                     # 교체는 실패하면 원래 레플리카가 같은 포트로 돌아오므로 판정하지 않는다 (#676)
                     self._retry_deferred_ports()
@@ -481,6 +516,8 @@ class AgentLauncher:
                     elif not started and not replacing and self._token_unheld(deployment, agent):
                         # 첫 기동이 취소 · 실패했고 되감기가 멈출 레플리카도 없다 — 발급만 남은 토큰
                         self.issuer.forget(deployment, agent)
+            if late_cancel:
+                raise asyncio.CancelledError
 
     def _names_for(
         self, manifest: AgentManifest, deployment: str, replica: int
@@ -511,20 +548,14 @@ class AgentLauncher:
             for h in helds
         )
 
-    def _settle(
-        self, manifest: AgentManifest, *, deployment: str, replica: int, name: str | None = None
-    ) -> None:
+    def _settle(self, manifest: AgentManifest, *, deployment: str, replica: int, name: str) -> None:
         """실패 · 취소된 기동의 정리가 엔진에 넘어갔으면 끝날 때까지 quota 자리를 옮겨 쥔다.
 
         이름의 정리 **전부** 를 쥔다 — 같은 레플리카가 차례로 취소되면 여럿이다. 하나가 끝나면
         다시 찾는다: 끊긴 정리가 넘긴 제거가 그 이름으로 이어 맡겨진다 (#648). 어느 정리가 어느
         선언의 것인지는 가를 수 없어 자리마다 선언을 전부 쌓는다 — 과다 계산은 허용하고 과소
-        계산은 하지 않는다.
+        계산은 하지 않는다. ``name`` 은 표의 이름이고 표에 없으면 ``""`` 다.
         """
-
-        # 표에 없으면 이 레플리카는 컨테이너를 만든 적이 없다 — 엔진이 쥔 정리도 없다
-        if name is None:
-            name = self.names.find(NameKind.AGENT, deployment, manifest.name, str(replica)) or ""
 
         def settled(done: asyncio.Future[Any]) -> None:
             helds = self._settling.pop(done, (deployment, []))[1]
@@ -645,12 +676,15 @@ class AgentLauncher:
                 orphan.deployment, orphan.handle.agent, orphan.replica, orphan.a2a_port
             )
 
-    def release_if_unowned(self, deployment: str, agent: str, replica: int, port: int) -> None:
+    def release_if_unowned(
+        self, deployment: str, agent: str, replica: int, port: int, *, name: str | None = None
+    ) -> None:
         """Release a replica's A2A port unless something still holds that slot.
 
         그 자리를 쥔 레플리카 · 기동 · 넘겨받은 컨테이너 · 엔진이 아직 정리 중인 기동이 없을 때만
         포트를 놓는다 (#676). 정리 중인 기동은 제거에 실패하면 그 포트를 쥔 채 남으므로, 정리가
-        끝날 때 (`_settle`) 다시 본다 (#686).
+        끝날 때 (`_settle`) 다시 본다 (#686). ``name`` 은 호출자가 루프 밖에서 미리 읽은 표의 이름
+        (없으면 ``""``) — ``None`` 이면 여기서 읽는다.
         """
         key = (deployment, agent, replica)
         if key in self._claiming:
@@ -660,7 +694,8 @@ class AgentLauncher:
         if self.ports is None or key in self.launched or key in self._admitted:
             return
         try:
-            name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
+            if name is None:
+                name = self.names.find(NameKind.AGENT, deployment, agent, str(replica))
         except Exception as err:  # noqa: BLE001 — 소유를 모르면 놓지 않는다
             # 엔진이 그 이름으로 정리 중일 수 있다 — 쥔 채로 두고 다음 정지 · 기동이 다시 본다
             self._ports_deferred.add((deployment, agent, replica, port))
@@ -673,7 +708,7 @@ class AgentLauncher:
                 error=type(err).__name__,
             )
             return
-        if name is not None and self.engine.pending_cleanups(name):
+        if name and self.engine.pending_cleanups(name):
             return
         if any((o.deployment, o.handle.agent, o.replica) == key for o in self._orphans.values()):
             return

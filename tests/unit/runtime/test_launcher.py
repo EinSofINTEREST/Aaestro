@@ -1461,7 +1461,7 @@ async def test_an_orphan_taken_by_a_smaller_start_keeps_the_larger_declaration()
 
     cleanup = asyncio.create_task(big_cleanup())
     agents.engine._hold(cleanup, name)
-    agents._settle(grouped(cpu="2.0"), replica=0, deployment=TEST_DEPLOYMENT)
+    agents._settle(grouped(cpu="2.0"), replica=0, deployment=TEST_DEPLOYMENT, name=name)
     await failed.wait()
 
     with pytest.raises(AaestroError):  # 작은 선언의 기동이 실패하며 그 이름의 것을 넘겨받는다
@@ -1790,7 +1790,7 @@ async def test_a_failed_start_clears_its_starting_record_even_if_port_cleanup_ra
         left, deployment=TEST_DEPLOYMENT, replica=0, manifest=worker, a2a_port=9105
     )
 
-    def boom(*args: object) -> None:
+    def boom(*args: object, **kwargs: object) -> None:
         raise RuntimeError("port cleanup failed")
 
     monkeypatch.setattr(agents, "release_if_unowned", boom)
@@ -1988,3 +1988,81 @@ async def test_a_failed_start_keeps_a_port_the_slot_already_held():
         await agents.start(worker, deployment=TEST_DEPLOYMENT)
 
     assert agents.ports.held(TEST_DEPLOYMENT, worker.name) == 9105
+
+
+# --- 실패한 기동의 이름 조회는 루프 밖 (#1192) -------------------------------------
+
+LOOKUP_HANG_GUARD_S = (
+    30  # 정상 경로는 기다리지 않는다 — 막힌 스레드가 테스트를 붙잡지 않게 하는 상한
+)
+
+
+def _a2a_manifest() -> AgentManifest:
+    doc = yaml.safe_load((REPO_ROOT / "agents" / ECHO / "manifest.yaml").read_text("utf-8"))
+    doc["spec"]["a2a"]["enabled"] = True
+    return AgentManifest.model_validate(doc)
+
+
+def _held_lookup_launcher():
+    """이름 표 조회 (``names_of``) 가 처음 한 번 스레드에서 서는, 기동이 늘 실패하는 launcher."""
+    from aaestro.runtime.names import ContainerNames, InMemoryNames
+
+    class HeldLookups(InMemoryNames):
+        def __init__(self) -> None:
+            super().__init__()
+            self.holding = False
+            self.entered, self.release = threading.Event(), threading.Event()
+
+        def names_of(self, deployment_id: str):
+            if not self.entered.is_set():
+                self.holding = True
+                self.entered.set()
+                self.release.wait(LOOKUP_HANG_GUARD_S)
+                self.holding = False
+            return super().names_of(deployment_id)
+
+    table = HeldLookups()
+    agents = AgentLauncher(
+        engine=DockerEngine(client=FakeDockerClient(start_error=RuntimeError("daemon hiccup"))),
+        names=ContainerNames(table),
+    )
+    agents.ports = A2APortAllocator(port_range=(9100, 9110))
+    return agents, table
+
+
+async def test_a_failed_start_looks_up_its_name_off_the_loop():
+    """실패한 기동이 놓을 포트의 주인을 이름 표로 확인하는 동안 다른 코루틴이 돈다."""
+    agents, table = _held_lookup_launcher()
+    worker = _a2a_manifest()
+    starting = asyncio.create_task(agents.start(worker, deployment=TEST_DEPLOYMENT))
+    await until(table.entered.is_set)
+    await asyncio.create_task(asyncio.sleep(0))
+    await spin(5)
+    assert table.holding, "the name lookup ran on the loop thread"
+    assert not starting.done()
+    table.release.set()
+
+    with pytest.raises(AaestroError):
+        await starting
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None
+    assert not agents._starting
+    assert not agents._admitted
+
+
+async def test_a_failed_start_canceled_during_its_name_lookup_still_finishes_its_cleanup():
+    """조회를 기다리다 끊겨도 정리 (자리 · 포트 · 기동 기록) 를 다 마친 뒤에 취소가 올라간다."""
+    agents, table = _held_lookup_launcher()
+    worker = _a2a_manifest()
+    starting = asyncio.create_task(agents.start(worker, deployment=TEST_DEPLOYMENT))
+    await until(table.entered.is_set)
+
+    starting.cancel()
+    await spin(5)
+    assert not starting.done(), "조회가 끝나기 전에 취소가 올라왔다"
+    table.release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+
+    assert not agents._admitted
+    assert not agents._starting
+    assert agents.ports.held(TEST_DEPLOYMENT, worker.name) is None, "포트를 놓지 않았다"
