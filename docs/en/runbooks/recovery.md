@@ -59,7 +59,7 @@ never merged.
    `run:<run_id>:<alias>`):
 
    ```bash
-   export AAESTRO_MEMORY_ADMIN_TOKEN=...   # the service's operator credential — there is no flag, so it stays out of shell history
+   read -rs AAESTRO_MEMORY_ADMIN_TOKEN && export AAESTRO_MEMORY_ADMIN_TOKEN   # the service's operator credential, typed without echo or history; the CLI has no flag for it, so it never appears in a command line
    aaestro memory-reindex local:researcher:longterm
    ```
 

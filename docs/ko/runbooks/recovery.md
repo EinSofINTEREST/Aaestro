@@ -57,7 +57,7 @@ iteration checkpoint 를 남기지 않은 run 은 재개할 수 없다 (`STOR_00
    run space 는 `run:<run_id>:<alias>`):
 
    ```bash
-   export AAESTRO_MEMORY_ADMIN_TOKEN=...   # 서비스의 운영자 자격 — 플래그가 없어 셸 기록에 남지 않는다
+   read -rs AAESTRO_MEMORY_ADMIN_TOKEN && export AAESTRO_MEMORY_ADMIN_TOKEN   # 서비스의 운영자 자격 — 화면 · 셸 기록에 남지 않게 입력한다. CLI 에 플래그가 없어 명령줄 인자로도 새지 않는다
    aaestro memory-reindex local:researcher:longterm
    ```
 
