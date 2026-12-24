@@ -9,6 +9,7 @@ from __future__ import annotations
 import httpx
 import pytest
 
+from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.memory import client as memory_client
 from aaestro.memory.client import HttpMemoryAccess
 
@@ -74,8 +75,9 @@ async def test_the_run_header_is_carried_per_call_only():
         await access.search("q")
         await access.search("q", run_id="direct-9")
         await access.spaces(run_id="run-2")
+        await access.search("q", run_id="실행 1/%")
 
-    assert seen == ["run-1", None, None, "run-2"]
+    assert seen == ["run-1", None, None, "run-2", "%EC%8B%A4%ED%96%89%201%2F%25"]
 
 
 def test_the_client_holds_no_run():
@@ -141,3 +143,24 @@ async def test_recall_for_task_refine_drops_before_the_budget():
 
     assert "above two" in context
     assert "above one" not in context
+
+
+async def test_a_run_id_that_cannot_be_encoded_is_val_002_before_any_request():
+    """짝 없는 surrogate 는 전송 전에 VAL_002 — 값 · 원인 체인 없이, 요청도 가지 않는다 (#1177)."""
+    sent: list[httpx.Request] = []
+
+    def handle(request: httpx.Request) -> httpx.Response:
+        sent.append(request)
+        return httpx.Response(200, json=[])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handle)) as http:
+        access = HttpMemoryAccess(base_url="http://memory:8090", token="t", client=http)
+        with pytest.raises(AaestroError) as exc_info:
+            await access.search("q", run_id="\ud800")
+
+    error = exc_info.value
+    assert error.code == ErrorCode.VAL_002
+    assert not error.retryable
+    assert error.details == {"kind": "not_encodable", "field": memory_client.MEMORY_RUN_HEADER}
+    assert error.__cause__ is None and error.__context__ is None
+    assert sent == []

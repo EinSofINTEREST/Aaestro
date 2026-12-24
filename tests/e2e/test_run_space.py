@@ -39,7 +39,7 @@ CONTENT = "run scratch note about glaciers"
 
 # 상태 코드와 본문(JSON)을 한 줄로 출력한다. 헤더는 argv 로 받고 빈 값이면 싣지 않는다
 CALL = """
-import json, os, sys, urllib.error, urllib.request
+import json, os, sys, urllib.error, urllib.parse, urllib.request
 op, run_id = sys.argv[1:3]
 query = sys.argv[4] if len(sys.argv) > 4 else "glaciers"
 space = sys.argv[5] if len(sys.argv) > 5 else "scratch"
@@ -49,7 +49,7 @@ if op == "append":
 headers = {"Authorization": "Bearer " + os.environ["AAESTRO_MEMORY_TOKEN"],
            "content-type": "application/json"}
 if run_id:
-    headers["X-Aaestro-Run"] = run_id
+    headers["X-Aaestro-Run"] = urllib.parse.quote(run_id, safe="")
 request = urllib.request.Request(
     os.environ["AAESTRO_MEMORY_URL"] + "/v1/" + op,
     data=json.dumps(body).encode(), headers=headers,

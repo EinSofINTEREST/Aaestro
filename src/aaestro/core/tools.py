@@ -15,6 +15,7 @@ import binascii
 import json
 from contextvars import ContextVar
 from typing import Final
+from urllib.parse import quote, unquote
 
 from aaestro.core.errors import ErrorCode
 from aaestro.core.identifiers import identifier_problem
@@ -36,6 +37,20 @@ MCP_TASK_ID: ContextVar[tuple[str | None, str] | None] = ContextVar(
 (``TaskRequest.key``) 와 같은 모양이고 Control 공간의 호출자는 None 이다. executor 가 tool 호출 동안
 set 하고, HTTP 전송이 메시지별 헤더 ``MCP_TASK_HEADER`` 로 싣는다. 세션은 여러 태스크가 함께 쓰므로
 연결 헤더로는 안 된다. MCP SDK 를 싣지 않는 agentd 경로도 import 하므로 여기 둔다."""
+
+
+def encode_run_header(run_id: str) -> str:
+    """run id 를 헤더 값으로 — UTF-8 퍼센트 인코딩 (#1177). 비ASCII 원문은 httpx 가 거절한다."""
+    return quote(run_id, safe="")
+
+
+def decode_run_header(value: str) -> str | None:
+    """정규형 퍼센트 인코딩만 받는다 — UTF-8 이 아니거나 다시 인코딩한 값이 다르면 None."""
+    try:
+        run_id = unquote(value, errors="strict")
+    except UnicodeDecodeError:
+        return None
+    return run_id if encode_run_header(run_id) == value else None
 
 
 def encode_task_claim(caller: str | None, task_id: str) -> str:
@@ -117,7 +132,9 @@ __all__ = [
     "MAX_TASK_CLAIM_CHARS",
     "UNKNOWN_TOOL",
     "UNREGISTERED_TOOL_CODES",
+    "decode_run_header",
     "decode_task_claim",
+    "encode_run_header",
     "encode_task_claim",
     "is_mcp_tool",
     "namespaced",

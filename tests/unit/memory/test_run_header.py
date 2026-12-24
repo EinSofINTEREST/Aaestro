@@ -26,7 +26,7 @@ from aaestro.config import load_config
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.memory.bootstrap import build_deployment
 from aaestro.memory.client import MEMORY_RUN_HEADER, HttpMemoryAccess
-from aaestro.modules.memoryset import MemoryKind
+from aaestro.modules.memoryset import MemoryKind, RecallSpec
 from aaestro.orchestrator.control import create_app as control_app
 from aaestro.orchestrator.run import RunManager, RunStatus
 from aaestro.orchestrator.runstore import InheritedSpace, InMemoryRunStore, RunRecord
@@ -390,14 +390,55 @@ async def test_a_malformed_header_is_val_002_without_the_value(stack):
     response = await stack.http.post(
         "/v1/read",
         json={"space": "longterm"},
-        headers={"authorization": f"Bearer {credential}", MEMORY_RUN_HEADER: " run-1"},
+        headers={"authorization": f"Bearer {credential}", MEMORY_RUN_HEADER: "%20run-1"},
     )
 
     assert response.status_code == 400
     body = response.json()
     assert body["code"] == ErrorCode.VAL_002
     assert body["details"] == {"field": MEMORY_RUN_HEADER, "reason": "surrounding_whitespace"}
-    assert " run-1" not in response.text
+    assert "run-1" not in response.text
+
+
+@pytest.mark.parametrize("header", ["%", "%G1", "%FF", "%41", "%ed%95%9c", "한글", "run 1"])
+async def test_a_header_that_is_not_canonical_percent_encoding_is_val_002_without_the_value(
+    stack, header
+):
+    credential = stack.registry.issue_identity(PLANNER, "dep-1", graph=GRAPH)
+
+    response = await stack.http.post(
+        "/v1/read",
+        json={"space": "longterm"},
+        headers={
+            "authorization": f"Bearer {credential}",
+            MEMORY_RUN_HEADER.encode(): header.encode(),
+        },
+    )
+
+    assert response.status_code == 400
+    body = response.json()
+    assert body["code"] == ErrorCode.VAL_002
+    assert body["details"] == {"field": MEMORY_RUN_HEADER, "reason": "not_percent_encoded"}
+    assert header not in response.text
+
+
+async def test_a_non_ascii_run_id_round_trips_through_search_recall_and_append(stack):
+    run = "실행" * 64  # 128자 — 퍼센트 인코딩하면 헤더가 1.5 KiB 가 된다
+    stack.start(run)
+    await stack.settled()
+    planner = stack.agent(PLANNER, run_id=run)
+
+    stored = await planner.append("scratch", **fact())
+    assert stack.memory.indexer.drain() > 0  # 색인은 비동기다 — 큐를 비워 검색되게 한다
+    found = await planner.search("관찰", spaces=["scratch"])
+    recalled = await planner.access.recall_for_task(
+        "관찰", policy=RecallSpec(min_score=0.0), run_id=run
+    )
+    assert [hit.space for hit in found] == [f"run:{run}:scratch"]
+    assert "run 안의 관찰" in recalled
+
+    assert stored.space == f"run:{run}:scratch"
+    assert stored.source.run_id == run
 
 
 # --- 토큰 모드 — 헤더를 무시한다 (09 Access Enforcement 8) -----------------------------
