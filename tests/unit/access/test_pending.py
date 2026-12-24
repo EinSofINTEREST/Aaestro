@@ -661,3 +661,20 @@ def test_a_task_memory_from_before_a_new_ask_is_not_used(registry, clock):
     again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
 
     assert again.status is AskStatus.PENDING, "재지정 전의 승인 기억이 쓰였다"
+
+
+def test_a_task_memory_decided_after_a_new_ask_but_held_before_it_is_not_used(registry, clock):
+    allow(registry, TOOL)
+    old = registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="r")
+    clock.now += 1
+    held = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+    clock.now += 1
+    registry.lift(old.rule_id)
+    registry.ask(WORKER, ResourceKind.MCP_TOOL, TOOL, reason="again")
+    clock.now += 1
+    registry.decide_pending(held.pending_id, approve=True, remember="task")
+    clock.now += 1
+
+    again = registry.hold(WORKER, ResourceKind.MCP_TOOL, TOOL, "s", claimed_task_id="T")
+
+    assert again.status is AskStatus.PENDING, "재지정 전에 붙잡힌 호출의 기억이 쓰였다"

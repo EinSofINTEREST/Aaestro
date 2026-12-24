@@ -95,7 +95,7 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
   CONNECT 터널이거나 · 기간이 지났거나 · `remember` 없이 승인한 경우는 다시 묻는다. 기억으로 통과한 호출도 저마다
   승인 기록을 남긴다 (`decided_by: "system:remembered"`). 한계: 호출자 · 태스크 id 는 컨테이너의 **주장** 이다 — 강제가
   아니라 편의다. 위조한 컨테이너가 얻는 것은 같은 에이전트의 같은 대상 재호출뿐이고, 그것도 기간 안에서만이다.
-  대상을 다시 ask 로 지정하면 그 전의 승인 기억은 쓰지 않는다.
+  대상을 다시 ask 로 지정하면 다시 지정하기 전에 붙잡힌 호출의 승인 기억은 쓰지 않는다.
 - **영구 승인** (#1075): `"remember": "always"` 로 승인하면 그 에이전트 · 대상의 ask 가 해제되어 다음
   호출부터 붙잡지 않는다. 규칙은 `lifted_at` 이 채워진 채 남고 로그 `access ask lifted by approval` 이 결정한 쪽을
   남긴다. 새 권한이 아니다 — 회수 · 기본 거부는 그대로다. 다시 묻게 하려면 그 대상을 다시 ask 로 지정한다.

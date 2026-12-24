@@ -714,20 +714,23 @@ class AccessRegistry:
             claimed_task_id=claimed_task_id,
             claimed_caller=claimed_caller,
         )
-        # 기억은 지금 묻게 만든 ask 지정 이후의 승인만 쓴다 — 재지정 전의 기억은 버린다
-        since = max(
-            [now - self.ask_remember_s]
-            + [
-                r.created_at
-                for r in self.store.rules(agent)
-                if r.effect is Effect.ASK and r.active(now) and r.covers(kind, target, None)
-            ]
-        )
         origin = (
-            self.store.remembered(agent, kind, target, claimed_caller, claimed_task_id, since)
+            self.store.remembered(
+                agent, kind, target, claimed_caller, claimed_task_id, now - self.ask_remember_s
+            )
             if claimed_task_id is not None
             else None
         )
+        # 기억의 원 보류가 지금 묻게 만든 ask 지정 이후에 만들어졌을 때만 쓴다 (같은 시각은 유효).
+        # 버린 기억이 최신이라 더 오래된 유효한 기억이 가려질 수 있다 — 다시 묻는 쪽이라 받아들인다
+        if origin is not None and any(
+            r.effect is Effect.ASK
+            and r.active(now)
+            and r.covers(kind, target, None)
+            and r.created_at > origin.created_at
+            for r in self.store.rules(agent)
+        ):
+            origin = None
         if origin is not None:
             ask = replace(
                 ask,
