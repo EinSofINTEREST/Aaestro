@@ -27,7 +27,7 @@ from pydantic import BaseModel
 
 from aaestro.catalog import MODULE_TYPES, Catalog, Listing, Problem, not_found
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import AgentManifest, GroupManifest, agent_name
+from aaestro.core.manifest import RESERVED_GLOBAL_GROUP, AgentManifest, GroupManifest, agent_name
 from aaestro.core.topology import GraphTopology
 from aaestro.core.yamlio import MAX_YAML_BYTES
 from aaestro.deploy import Finding, ValidationReport, validate_deployment
@@ -244,9 +244,13 @@ class Author:
         if self.visible is not None:
             saved_agents = saved_agents.only("agent", self.visible)
             saved_graphs = saved_graphs.only("graph", self.visible)
-            # 그룹 선언은 소속 · quota 검사에 필요해 남기고 문제만 가린다 — 채널은 운영자 자산이다
+            # 그룹은 멤버 그룹만 — 비멤버 그룹의 선언 · 결함이 finding 으로 새지 않게. 예약 그룹
+            # global 은 남긴다: 모든 에이전트가 속하고 global secrets · quota 검사가 그 선언을
+            # 읽는다. 채널은 운영자 자산이다
             groups = saved_groups.only("group", self.visible)
-            saved_groups = Listing(items=saved_groups.items, problems=groups.problems)
+            reserved = saved_groups.items.get(RESERVED_GLOBAL_GROUP)
+            global_item = {} if reserved is None else {RESERVED_GLOBAL_GROUP: reserved}
+            saved_groups = Listing(items={**global_item, **groups.items}, problems=groups.problems)
             saved_channels = Listing()
         manifests = {**saved_agents.items, **{m.name: m for m in agents}}
         published = self.catalog.module_refs()
@@ -895,10 +899,10 @@ class Author:
             if any(getattr(b.target, kind) == name for b in channel.spec.bindings)
         )
         if referenced_by:
+            # 사용자는 채널을 보지 못한다 (#1108) — 거절은 하되 채널 이름은 싣지 않는다
+            listed = {} if self.visible is not None else {"referenced_by": referenced_by}
             raise _rejected(
-                f"{kind} is referenced by channels and cannot be deleted",
-                **{kind: name},
-                referenced_by=referenced_by,
+                f"{kind} is referenced by channels and cannot be deleted", **{kind: name}, **listed
             )
 
     def _refuse_if_in_use(self, kind: str, name: str) -> None:

@@ -26,7 +26,7 @@ from tests.unit.orchestrator.test_control_authoring import ALPHA, agent_doc, gra
 from tests.unit.orchestrator.test_control_authoring import workspace as workspace  # noqa: F401
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncIterator
+    from collections.abc import AsyncIterator, Callable
     from pathlib import Path
 
     from fastapi import FastAPI
@@ -47,6 +47,15 @@ def accounts(tmp_path: Path) -> SqliteAccountStore:
 
 @pytest.fixture
 def app(workspace: Path, accounts: SqliteAccountStore) -> FastAPI:  # noqa: F811
+    return build_app(workspace, accounts)
+
+
+def build_app(
+    workspace: Path,  # noqa: F811
+    accounts: SqliteAccountStore,
+    *,
+    in_use: Callable[[str, str], bool] | None = None,
+) -> FastAPI:
     (workspace / "groups" / f"{GROUP}.yaml").write_text(
         yaml.safe_dump(
             {
@@ -69,7 +78,7 @@ def app(workspace: Path, accounts: SqliteAccountStore) -> FastAPI:  # noqa: F811
         InMemoryRunStore(),
         token=TOKEN,
         catalog=catalog,
-        author=Author(catalog=catalog),
+        author=Author(catalog=catalog, in_use=in_use),
         logins=logins,
         agent_base_image=BASE_IMAGE,
     )
@@ -403,3 +412,82 @@ async def test_user_state_change_without_the_same_origin_header_is_refused(app, 
 
     assert response.status_code == 400
     assert response.json()["error"]["details"]["field"] == "x-aaestro-request"
+
+
+# --- 남의 선언 · 운영자 자산이 사용자 응답에 새지 않는다 ---------------------------------
+
+
+def write_yaml(path: Path, document: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+
+
+async def test_user_validate_ignores_a_broken_non_member_group(app, accounts, workspace):  # noqa: F811
+    hidden = "hidden-team"
+    write_yaml(
+        workspace / "groups" / f"{hidden}.yaml",
+        {
+            "apiVersion": "aaestro/v1",
+            "kind": "Group",
+            "metadata": {"name": hidden, "version": "0.1.0"},
+            "spec": {"memory": {"spaces": [{"ref": "memorysets/missing@0.1.0", "as": "k"}]}},
+        },
+    )
+
+    async with session(app, accounts, "bob") as bob:
+        own = await created(bob, "agents", agent_doc(NOBODY))
+        user_report = await bob.post("/v1/validate", json={"agents": [agent_doc(own, "0.2.0")]})
+    async with session(app, accounts, None) as operator:
+        operator_report = await operator.post("/v1/validate", json={})
+
+    assert user_report.json()["ok"] is True, user_report.text
+    assert hidden not in user_report.text
+    assert "missing" not in user_report.text
+    assert operator_report.json()["ok"] is False  # 대조군 — 결함은 실제로 있다
+    assert hidden in operator_report.text
+
+
+async def test_user_delete_refused_by_a_channel_does_not_name_the_channel(
+    app,
+    accounts,
+    workspace,  # noqa: F811
+):
+    async with session(app, accounts, "bob") as bob:
+        own = await created(bob, "agents", agent_doc(NOBODY))
+        write_yaml(
+            workspace / "channels" / "hidden-chan.yaml",
+            {
+                "apiVersion": "aaestro/v1",
+                "kind": "Channel",
+                "metadata": {"name": "hidden-chan", "version": "0.1.0"},
+                "spec": {
+                    "platform": "telegram",
+                    "secrets": {"bot": "OPS_BOT_TOKEN"},
+                    "bindings": [
+                        {"match": {"direct": True}, "target": {"input_key": "text", "agent": own}}
+                    ],
+                    "users": {"allow": ["42"]},
+                },
+            },
+        )
+        refused = await bob.delete(f"/v1/agents/{own}")
+    async with session(app, accounts, None) as operator:
+        operator_refused = await operator.delete(f"/v1/agents/{own}")
+
+    assert refused.status_code == 400
+    assert "hidden-chan" not in refused.text
+    assert refused.json()["error"]["details"] == {"agent": own}
+    assert operator_refused.json()["error"]["details"]["referenced_by"] == ["hidden-chan"]
+
+
+async def test_user_delete_refused_while_deployed_names_only_its_own_key(
+    workspace,
+    accounts,  # noqa: F811
+):
+    app = build_app(workspace, accounts, in_use=lambda _kind, _name: True)
+    async with session(app, accounts, "bob") as bob:
+        own = await created(bob, "agents", agent_doc(NOBODY))
+        refused = await bob.delete(f"/v1/agents/{own}")
+
+    assert refused.status_code == 400
+    assert refused.json()["error"]["details"] == {"kind": "agent", "name": own}
