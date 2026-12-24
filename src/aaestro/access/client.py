@@ -476,13 +476,12 @@ class AccessClient:
         kind: ResourceKind,
         target: str,
         summary: str,
-        claimed_run_id: str | None = None,
         claimed_task_id: str | None = None,
         claimed_caller: str | None = None,
     ) -> tuple[str, float, AskStatus]:
         """Record a held call and return its id, deadline and status.
 
-        캐시하지 않는다. ``claimed_run_id`` · ``claimed_task_id`` · ``claimed_caller`` 는 agentd 의
+        캐시하지 않는다. ``claimed_task_id`` · ``claimed_caller`` 는 agentd 의
         주장 그대로 넘긴다 (인증된 값이 아니다). 상태가 ``approved`` 면 승인 기억 (#1074) 이
         곧바로 승인한 것이다.
 
@@ -497,7 +496,6 @@ class AccessClient:
                     "kind": kind.value,
                     "target": target,
                     "summary": summary,
-                    "claimed_run_id": claimed_run_id,
                     "claimed_task_id": claimed_task_id,
                     "claimed_caller": claimed_caller,
                 },

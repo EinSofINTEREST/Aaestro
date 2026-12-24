@@ -45,7 +45,6 @@ class Registry:
         kind,
         target,
         summary,
-        claimed_run_id=None,
         claimed_task_id=None,
         claimed_caller=None,
     ):

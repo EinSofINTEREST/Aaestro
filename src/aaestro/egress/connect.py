@@ -78,7 +78,6 @@ class Decider(Protocol):
         kind: ResourceKind,
         target: str,
         summary: str,
-        claimed_run_id: str | None = None,
         claimed_task_id: str | None = None,
         claimed_caller: str | None = None,
     ) -> tuple[str, float, AskStatus]: ...
