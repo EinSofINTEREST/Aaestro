@@ -99,6 +99,24 @@ def test_create_invalid_session_id_raises_value_error(store):
         store.create(session(session_id=" padded"))
 
 
+def test_create_target_not_json_serializable_raises_value_error_without_the_value(store):
+    """sqlite 는 JSON 으로 저장한다 — 메모리 저장소도 같은 값만, 같은 예외로 거절한다."""
+    with pytest.raises(ValueError, match="target") as caught:
+        store.create(session(target={"secret-key": {1, 2}}))
+
+    assert "secret-key" not in str(caught.value)
+    assert caught.value.__cause__ is None
+    assert store.get("sess-1") is None
+
+
+def test_close_and_carry_target_not_json_serializable_raises_value_error(store):
+    store.create(session("s-old"))
+
+    with pytest.raises(ValueError, match="target"):
+        store.close_and_carry("s-old", session("s-new", target={"x": object()}), now=9.0)
+    assert store.get("s-old").status == SessionStatus.OPEN
+
+
 def test_list_filters_by_owner_and_status_in_creation_order(store):
     store.create(session("s-b", created_at=2.0))
     store.create(session("s-a", created_at=3.0))
@@ -258,7 +276,38 @@ def test_two_sqlite_connections_claiming_the_same_file_take_it_once(tmp_path):
         two.close()
 
 
-# --- close_and_carry · set_summary -----------------------------------------------
+# --- close_session · close_and_carry · set_summary --------------------------------
+
+
+def test_close_session_open_session_closes_and_ignores_its_queued_turns(store):
+    store.create(session("s-1"))
+    store.create(session("s-2"))
+    store.append_turn("s-1", TurnRole.USER, "a", state=TurnState.QUEUED)
+    store.append_turn("s-1", TurnRole.USER, "b", state=TurnState.DONE)
+    store.append_turn("s-1", TurnRole.USER, "c", state=TurnState.QUEUED)
+    store.append_turn("s-2", TurnRole.USER, "d", state=TurnState.QUEUED)
+
+    assert store.close_session("s-1", now=9.0)
+
+    found = store.get("s-1")
+    assert (found.status, found.closed_at) == (SessionStatus.CLOSED, 9.0)
+    assert [t.state for t in store.turns("s-1")] == [
+        TurnState.IGNORED,
+        TurnState.DONE,
+        TurnState.IGNORED,
+    ]
+    assert store.sessions_with_queued() == ["s-2"]
+
+
+def test_close_session_not_open_or_unknown_returns_false_and_changes_nothing(store):
+    store.create(session(status=SessionStatus.CLOSED, closed_at=3.0))
+    store.append_turn("sess-1", TurnRole.USER, "a", state=TurnState.QUEUED)
+
+    assert not store.close_session("sess-1", now=9.0)
+    assert not store.close_session("nope", now=9.0)
+
+    assert store.get("sess-1").closed_at == 3.0
+    assert store.turns("sess-1")[0].state == TurnState.QUEUED
 
 
 def test_close_and_carry_closes_the_old_and_links_the_new(store):
@@ -323,6 +372,7 @@ def _calls(store: SqliteSessionStore) -> dict:
         "sessions_with_queued": lambda s: s.sessions_with_queued(),
         "claim_active": lambda s: s.claim_active("sess-1", "run-1", now=1.0),
         "release_active": lambda s: s.release_active("sess-1", "run-1"),
+        "close_session": lambda s: s.close_session("sess-1", now=1.0),
         "close_and_carry": lambda s: s.close_and_carry("sess-1", session("s-y"), now=1.0),
         "set_summary": lambda s: s.set_summary(
             "sess-1", "x", SessionStatus.COMPACTED, expect=SessionStatus.OPEN
@@ -363,6 +413,25 @@ def test_sqlite_malformed_row_raises_permanent_stor_003_without_the_value(tmp_pa
         assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
         assert "secret-garbage" not in str(caught.value)
         assert "secret-garbage" not in str(caught.value.details)
+    finally:
+        store.close()
+
+
+def test_sqlite_error_details_drop_a_session_id_that_is_not_an_identifier(tmp_path):
+    """검증 전 호출자 값 — 식별자 규칙을 지난 session_id 만 details 에 남는다."""
+    path = tmp_path / "sessions.db"
+    store = SqliteSessionStore(path=path)
+    try:
+        drop_tables(path, ("sessions", "session_turns"))
+
+        with pytest.raises(AaestroError) as bad:
+            store.get("bad\nsecret-value")
+        with pytest.raises(AaestroError) as good:
+            store.get("sess-1")
+
+        assert "session_id" not in bad.value.details
+        assert "secret-value" not in str(bad.value.details)
+        assert good.value.details["session_id"] == "sess-1"
     finally:
         store.close()
 

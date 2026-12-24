@@ -117,6 +117,7 @@ if TYPE_CHECKING:
     from aaestro.orchestrator.access_api import AccessAudiences
     from aaestro.orchestrator.runs import RunService
     from aaestro.orchestrator.runstore import RunRecord, RunStore
+    from aaestro.orchestrator.session_runs import SessionService
     from aaestro.runtime.deployments import DeploymentManager, DeploymentRecord
     from aaestro.runtime.direct import DirectDispatcher, DirectTask
     from aaestro.runtime.images import ImageBuilder
@@ -341,6 +342,7 @@ def create_app(
     tasks: ReplicaTasks | None = None,
     logins: Logins | None = None,
     agent_base_image: str | None = None,
+    sessions: SessionService | None = None,
 ) -> FastAPI:
     """Build the Control Plane app.
 
@@ -375,6 +377,8 @@ def create_app(
             가입을 켠 것이면 (#1104) `/v1/signup` 도 연다 — 가입 계정의 user 세션은 운영자
             라우트에 닿지 않는다 (자격 없는 요청과 같은 401). 예외는 자기 선언과 게시된 모듈을
             다루는 카탈로그 · authoring 라우트다 (#1108) — 남의 키는 없는 키와 같은 ``NF_001`` 이다.
+        sessions: Conversation sessions driven as runs (#1164). 없으면 세션 라우트를 열지 않는다 —
+            운영자 라우터에만 붙는다.
         agent_base_image: The configured agent base image (#1108) — 사용자 에이전트가 선언할 수 있는
             ``runtime.image`` 는 이것 · 자기 빌드 태그 · 미선언뿐이다.
 
@@ -393,10 +397,18 @@ def create_app(
             # 서버의 이벤트 루프 안에서 해야 health 감시 태스크가 살아남는다
             if deployments is not None:
                 await deployments.reattach()
+            if sessions is not None:
+                await sessions.open()
             yield
         finally:
-            if runs is not None:
-                await runs.close()
+            # 세션이 먼저다 — 세션의 direct 실행 · 큐 진행이 닫힌 RunService 에 제출하지 않게.
+            # 세션 닫기가 실패 · 취소돼도 run 드라이버 · checkpointer 정리는 건너뛰지 않는다
+            try:
+                if sessions is not None:
+                    await sessions.close()
+            finally:
+                if runs is not None:
+                    await runs.close()
 
     # 문서 경로를 닫는다 — 무인증 호출자가 스키마(필드 · 상한)를 열거하지 못하게. UI 는 openapi 를
     # 읽지 않는다. redirect_slashes 도 닫는다 — 기본값이면 `/v1/runs/` 가 307 로 정식 경로를 알려
@@ -683,6 +695,8 @@ def create_app(
         _mount_runs(api, runs, channel_api, channel_runs)
     if direct is not None:
         _mount_direct(api, direct, channel_api)
+    if sessions is not None:
+        _mount_sessions(api, sessions)
     if tasks is not None:
         _mount_agent_tasks(api, tasks)
     if logins is not None and logins.accounts is not None:
@@ -2088,6 +2102,56 @@ def _prepared(direct: DirectDispatcher, name: str, body: Any, deployment: str | 
     request = _parsed(body, DirectRequest)
     config = TaskConfig(**request.config.model_dump(exclude_none=True))
     return direct.prepare(name, request.input, config, deployment=deployment)
+
+
+def _mount_sessions(api: APIRouter, sessions: SessionService) -> None:
+    """대화 세션 (#1164) — 운영자만. 응답에는 본문이 실리고 로그에는 싣지 않는다."""
+    from aaestro.orchestrator.session_runs import (
+        SessionCreation,
+        SessionMessage,
+        session_view,
+        turns_view,
+    )
+
+    def checked(session_id: str) -> str:
+        problem = identifier_problem(session_id)
+        if problem is not None:
+            raise _malformed_identifier("session_id", problem, operation="session")
+        return session_id
+
+    @api.post("/v1/sessions", status_code=status.HTTP_201_CREATED)
+    async def create_session(body: Annotated[Any, Body()]) -> dict[str, Any]:
+        request = _parsed(body, SessionCreation)
+        return session_view(await sessions.create(request.target))
+
+    @api.get("/v1/sessions")
+    async def list_sessions(
+        status_filter: Annotated[str | None, Query(alias="status")] = None,
+    ) -> dict[str, Any]:
+        found = await sessions.list(status_filter)
+        return {"sessions": [session_view(record) for record in found]}
+
+    @api.get("/v1/sessions/{session_id}")
+    async def get_session(session_id: str) -> dict[str, Any]:
+        record = await sessions.get(checked(session_id))
+        turns = await asyncio.to_thread(sessions.store.turns, session_id)
+        return {**session_view(record), "turns": turns_view(turns)}
+
+    @api.post("/v1/sessions/{session_id}/messages", status_code=status.HTTP_202_ACCEPTED)
+    async def post_message(session_id: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        checked(session_id)
+        message = _parsed(body, SessionMessage)
+        outcome = await sessions.post(session_id, message)
+        return {
+            "session_id": outcome.session_id,
+            "seq": outcome.seq,
+            "result": outcome.result,
+            "run_id": outcome.run_id or None,
+        }
+
+    @api.post("/v1/sessions/{session_id}/close")
+    async def close_session(session_id: str) -> dict[str, Any]:
+        return session_view(await sessions.close_session(checked(session_id)))
 
 
 def _mount_direct(api: APIRouter, direct: DirectDispatcher, channel: APIRouter) -> None:
