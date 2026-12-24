@@ -1513,3 +1513,146 @@ def test_unreadable_requirements_are_a_finding_not_a_crash(workspace):
 
     assert finding.code == ErrorCode.MOD_003
     assert finding.details == {"agent": SOLO, "skillset": NEEDS_SIX}
+
+
+# --- 사용자 시야의 저장 · 삭제가 남의 그래프를 깨거나 드러내지 않는다 (#1183) -----------------
+
+
+def _user_author(workspace: Path, *, hidden: set[str]) -> Author:
+    """``hidden`` 그래프 키를 보지 못하는 일반 사용자 — 운영자 그래프를 흉내 낸다."""
+    return Author(
+        catalog=Catalog.under(workspace),
+        visible=lambda kind, key: not (kind == "graph" and key in hidden),
+    )
+
+
+def test_a_user_agent_save_that_breaks_a_hidden_graph_is_refused_without_naming_it(workspace):
+    Author(catalog=Catalog.under(workspace)).create_graph(graph(PIPELINE))
+    user = _user_author(workspace, hidden={PIPELINE})
+
+    with pytest.raises(AaestroError) as excinfo:
+        user.save_agent(ALPHA, agent(ALPHA, "0.2.0"))
+
+    assert excinfo.value.code == ErrorCode.VAL_002
+    assert excinfo.value.message == "agent change would break graphs that use it"
+    assert excinfo.value.details == {"agent": ALPHA}
+    assert PIPELINE not in str(excinfo.value) + repr(excinfo.value.details)
+    assert Catalog.under(workspace).agent(ALPHA).metadata.version == "0.1.0"
+
+
+def test_a_visible_broken_graph_is_reported_and_the_hidden_one_stays_unseen(workspace):
+    operator = Author(catalog=Catalog.under(workspace))
+    operator.create_graph(graph(PIPELINE))
+    operator.create_graph(graph(G))
+    both = _user_author(workspace, hidden={PIPELINE})
+    alone = Author(
+        catalog=Catalog.under(workspace),
+        visible=lambda kind, key: not (kind == "graph" and key == PIPELINE),
+    )
+
+    with pytest.raises(AaestroError) as excinfo:
+        both.save_agent(ALPHA, agent(ALPHA, "0.2.0"))
+
+    assert excinfo.value.code == ErrorCode.VAL_001
+    assert PIPELINE not in repr(excinfo.value.details)
+    assert G in repr(excinfo.value.details)
+    # 숨겨진 그래프를 지워도 같은 응답 — 개수 · 존재가 드러나지 않는다
+    Path(workspace / "graphs" / f"{PIPELINE}.yaml").unlink()
+    with pytest.raises(AaestroError) as without:
+        alone.save_agent(ALPHA, agent(ALPHA, "0.2.0"))
+    assert without.value.details == excinfo.value.details
+
+
+def test_a_user_agent_save_ignores_hidden_breakage_it_did_not_cause(workspace):
+    """사용자가 고칠 수 없는 숨긴 결함 (남의 깨진 에이전트) 은 저장을 막지 않는다."""
+    # 숨긴 그래프가 다음 버전을 가리킨다 — 저장이 그것을 고친다
+    write(
+        workspace / "graphs" / f"{PIPELINE}.yaml",
+        graph(PIPELINE, agent_version="0.2.0").model_dump(mode="json", by_alias=True),
+    )
+    write(workspace / "agents" / BETA / "manifest.yaml", {"broken": True})
+    user = Author(
+        catalog=Catalog.under(workspace),
+        visible=lambda kind, key: (kind, key) not in {("graph", PIPELINE), ("agent", BETA)},
+    )
+
+    user.save_agent(ALPHA, agent(ALPHA, "0.2.0"))
+
+    assert Catalog.under(workspace).agent(ALPHA).metadata.version == "0.2.0"
+
+
+def test_an_operator_agent_save_still_reports_every_broken_graph(author):
+    author.create_graph(graph(PIPELINE))
+
+    with pytest.raises(AaestroError) as excinfo:
+        author.save_agent(ALPHA, agent(ALPHA, "0.2.0"))
+
+    assert excinfo.value.code == ErrorCode.VAL_001
+    assert PIPELINE in repr(excinfo.value.details)
+
+
+def test_a_user_delete_refused_only_by_hidden_graphs_names_nothing(workspace):
+    operator = Author(catalog=Catalog.under(workspace))
+    operator.create_graph(graph(PIPELINE))
+    user = _user_author(workspace, hidden={PIPELINE})
+
+    with pytest.raises(AaestroError) as excinfo:
+        user.delete_agent(ALPHA)
+
+    assert excinfo.value.code == ErrorCode.VAL_002
+    assert excinfo.value.message == "agent is referenced by graphs and cannot be deleted"
+    assert excinfo.value.details == {"agent": ALPHA}
+    assert (workspace / "agents" / ALPHA / "manifest.yaml").exists()
+
+
+@pytest.mark.parametrize("hidden_too", [False, True])
+def test_a_user_delete_lists_only_visible_referencing_graphs(workspace, hidden_too):
+    operator = Author(catalog=Catalog.under(workspace))
+    operator.create_graph(graph(G))
+    if hidden_too:
+        operator.create_graph(graph(PIPELINE))
+    user = _user_author(workspace, hidden={PIPELINE})
+
+    with pytest.raises(AaestroError) as excinfo:
+        user.delete_agent(ALPHA)
+
+    assert excinfo.value.message == "agent is referenced by graphs and cannot be deleted"
+    assert excinfo.value.details == {"agent": ALPHA, "referenced_by": [G]}
+
+
+def test_an_operator_delete_lists_every_referencing_graph(author):
+    author.create_graph(graph(PIPELINE))
+    author.create_graph(graph(G))
+
+    with pytest.raises(AaestroError) as excinfo:
+        author.delete_agent(ALPHA)
+
+    assert excinfo.value.details == {"agent": ALPHA, "referenced_by": sorted([PIPELINE, G])}
+
+
+def test_a_hidden_graph_already_broken_on_this_agent_does_not_block_its_save(workspace):
+    """숨긴 그래프가 이미 없는 버전을 가리키면 이 저장이 새로 깬 것이 아니다."""
+    write(
+        workspace / "graphs" / f"{PIPELINE}.yaml",
+        graph(PIPELINE, agent_version="0.9.0").model_dump(mode="json", by_alias=True),
+    )
+    user = _user_author(workspace, hidden={PIPELINE})
+
+    user.save_agent(ALPHA, agent(ALPHA, "0.2.0"))
+
+    assert Catalog.under(workspace).agent(ALPHA).metadata.version == "0.2.0"
+
+
+def test_unrelated_hidden_breakage_does_not_hide_a_graph_the_save_breaks(workspace):
+    """남의 깨진 선언이 저장소에 있어도 이 저장이 새로 깨는 숨긴 그래프는 잡는다."""
+    Author(catalog=Catalog.under(workspace)).create_graph(graph(PIPELINE))
+    write(workspace / "agents" / BETA / "manifest.yaml", {"broken": True})
+    user = Author(
+        catalog=Catalog.under(workspace),
+        visible=lambda kind, key: (kind, key) not in {("graph", PIPELINE), ("agent", BETA)},
+    )
+
+    with pytest.raises(AaestroError) as excinfo:
+        user.save_agent(ALPHA, agent(ALPHA, "0.2.0"))
+
+    assert excinfo.value.message == "agent change would break graphs that use it"
