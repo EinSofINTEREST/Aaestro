@@ -1798,3 +1798,15 @@ def test_parse_top_level_set_is_not_a_mapping():
         parse_skill_md("---\n!!set {name: demo, description: d}\n---\n")
 
     assert exc_info.value.problem == "frontmatter must be a mapping"
+
+
+@pytest.mark.parametrize(
+    "body",
+    ["compatibility: &c [*c]\n", "metadata: &m {k: *m}\n", "metadata: {k: &l [*l]}\n"],
+)
+def test_parse_recursive_alias_in_a_standard_field_is_left_for_validation(body):
+    """base 처럼 재귀 구조를 만들어 필드 검증에 넘긴다 — YAML 오류로 바꾸지 않는다."""
+    document = frontmatter(body)
+
+    key = body.split(":")[0]
+    assert key in document

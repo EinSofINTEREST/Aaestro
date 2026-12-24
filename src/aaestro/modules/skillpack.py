@@ -345,7 +345,14 @@ def _is_plain_map(node: yaml.Node) -> TypeGuard[yaml.MappingNode]:
 
 def _construct(loader: yaml.SafeLoader, node: yaml.Node) -> Any:
     try:
-        return loader.construct_object(node, deep=True)
+        # construct_document 와 같은 지연 구성 — deep=True 는 재귀 별칭을 YAML 오류로 바꾼다
+        data = loader.construct_object(node)
+        while loader.state_generators:
+            generators, loader.state_generators = loader.state_generators, []
+            for generator in generators:
+                for _ in generator:
+                    pass
+        return data
     except (yaml.YAMLError, RecursionError):
         raise
     except Exception:  # noqa: BLE001
