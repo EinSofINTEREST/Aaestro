@@ -94,10 +94,13 @@ curl -X POST -H "Authorization: Bearer $AAESTRO_CONTROL_TOKEN" -H 'content-type:
 - **Remember an approval for one task** (#1074): approve with `"remember": "task"`
   (`POST /v1/access/pending/{pending_id}/decisions`) and the next held call of the same agent, kind,
   target and task is approved without asking for `access.ask_remember_s` (default 600 s) after your
-  decision. agentd sends the task id with each remote MCP call (`X-Aaestro-Task`) — only on the path the
+  decision. A task is (caller, task id): the same id sent by another A2A caller — or by the Control API
+  instead of a peer — is another task and is asked again; the held call shows the caller as
+  `claimed_caller`. agentd sends both with each remote MCP call (`X-Aaestro-Task`, base64url of a JSON
+  pair) — only on the path the
   proxy terminates (a deployment without the proxy sends none); the proxy never forwards it to the MCP server. A call without a task id, from another task, through a CONNECT tunnel,
   after the window, or after an approval without `remember` is asked again. Each remembered call still
-  leaves its own approved record (`decided_by: "system:remembered"`). Limit: the task id is the
+  leaves its own approved record (`decided_by: "system:remembered"`). Limit: the caller and task id are the
   container's **claim** — a convenience, not enforcement. A container that forges it gains only another
   call of the same agent to the same target, and only within the window.
 - Lift it like a revocation: `DELETE /v1/access/rules/{rule_id}`. The next decision is `allow`.

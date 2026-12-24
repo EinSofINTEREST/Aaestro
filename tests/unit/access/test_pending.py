@@ -338,8 +338,12 @@ async def test_a_wait_ending_on_the_deadline_returns_expired(registry):
 # --- 승인 기억 (#1074) -----------------------------------------------------------
 
 
-def remembered_task(registry: AccessRegistry, *, remember: str | None = "task") -> PendingAsk:
-    first = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id="t1")
+def remembered_task(
+    registry: AccessRegistry, *, remember: str | None = "task", caller: str | None = None
+) -> PendingAsk:
+    first = registry.hold(
+        "worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id="t1", claimed_caller=caller
+    )
     registry.decide_pending(first.pending_id, approve=True, remember=remember)
     return first
 
@@ -352,14 +356,32 @@ def test_store_remembers_only_approved_task_scoped_rows_after_since(store):
     store.decide_pending("p2", AskStatus.APPROVED, OPERATOR, None, 1_200.0, None)
     store.decide_pending("p3", AskStatus.DENIED, OPERATOR, None, 1_300.0, "task")
 
-    found = store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, "t1", 1_000.0)
+    found = store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, None, "t1", 1_000.0)
 
     assert found is not None and found.pending_id == "p1" and found.remember == "task"
-    assert store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, "t1", 1_100.0) is None
-    assert store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, "t2", 0.0) is None
-    assert store.remembered("other", ResourceKind.MCP_TOOL, TOOL, "t1", 0.0) is None
-    assert store.remembered("worker", ResourceKind.EGRESS, TOOL, "t1", 0.0) is None
-    assert store.remembered("worker", ResourceKind.MCP_TOOL, "mail/read", "t1", 0.0) is None
+    assert store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, None, "t1", 1_100.0) is None
+    assert store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, None, "t2", 0.0) is None
+    assert store.remembered("other", ResourceKind.MCP_TOOL, TOOL, None, "t1", 0.0) is None
+    assert store.remembered("worker", ResourceKind.EGRESS, TOOL, None, "t1", 0.0) is None
+    assert store.remembered("worker", ResourceKind.MCP_TOOL, "mail/read", None, "t1", 0.0) is None
+
+
+def test_store_remembers_a_task_by_its_caller_too(store):
+    """태스크는 (호출자, 태스크 id) 다 — 같은 id 의 다른 호출자 · Control 공간은 다른 태스크다."""
+    store.put_pending(replace(ask("peer"), claimed_task_id="t1", claimed_caller="planner"))
+    store.put_pending(replace(ask("control"), claimed_task_id="t2"))
+    store.decide_pending("peer", AskStatus.APPROVED, OPERATOR, None, 1_100.0, "task")
+    store.decide_pending("control", AskStatus.APPROVED, OPERATOR, None, 1_100.0, "task")
+
+    def found(caller: str | None, task_id: str) -> str | None:
+        hit = store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, caller, task_id, 0.0)
+        return None if hit is None else hit.pending_id
+
+    assert found("planner", "t1") == "peer"
+    assert found(None, "t2") == "control", "Control 공간 (호출자 None) 끼리 맞지 않았다"
+    assert found("writer", "t1") is None, "다른 호출자의 같은 태스크 id 가 기억에 맞았다"
+    assert found(None, "t1") is None, "Control 공간이 peer 태스크의 기억에 맞았다"
+    assert found("planner", "t2") is None, "peer 가 Control 태스크의 기억에 맞았다"
 
 
 def test_an_old_sqlite_file_gains_the_remember_columns(tmp_path: Path):
@@ -387,6 +409,46 @@ def test_an_old_sqlite_file_gains_the_remember_columns(tmp_path: Path):
     assert "pending_asks_remembered" in indexes(path), "이전한 파일에 기억 조회 인덱스가 없다"
 
 
+def test_a_sqlite_file_without_the_caller_column_gains_it_and_a_new_index(tmp_path: Path):
+    """#1074 초판의 파일 — ``claimed_caller`` 열이 없고 인덱스도 그 열 없이 만들어졌다."""
+    import sqlite3
+
+    path = tmp_path / "access.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            "CREATE TABLE pending_asks (pending_id TEXT PRIMARY KEY, agent TEXT NOT NULL, "
+            "kind TEXT NOT NULL, target TEXT NOT NULL, summary TEXT NOT NULL, "
+            "claimed_run_id TEXT, created_at REAL NOT NULL, deadline REAL NOT NULL, "
+            "status TEXT NOT NULL, decided_by TEXT, decided_at REAL, reason TEXT, "
+            "claimed_task_id TEXT, remember TEXT)"
+        )
+        conn.execute(
+            "CREATE INDEX pending_asks_remembered ON pending_asks "
+            "(claimed_task_id, agent, kind, target, status, remember, decided_at)"
+        )
+        conn.execute(
+            "INSERT INTO pending_asks VALUES ('old','worker','mcp_tool','mail/send','s',NULL,"
+            "1,2,'approved','operator',1.5,NULL,'t1','task')"
+        )
+    store = SqliteAccessStore(path=path)
+
+    store.put_pending(replace(ask("new"), claimed_task_id="t1", claimed_caller="planner"))
+
+    assert store.pending("old").claimed_caller is None
+    assert store.pending("new").claimed_caller == "planner"
+    assert "claimed_caller" in index_columns(path, "pending_asks_remembered"), (
+        "옛 인덱스가 호출자 열 없이 남았다"
+    )
+    assert store.remembered("worker", ResourceKind.MCP_TOOL, TOOL, None, "t1", 0.0) is not None
+
+
+def index_columns(path: Path, index: str) -> list[str]:
+    import sqlite3
+
+    with sqlite3.connect(path) as conn:
+        return [row[2] for row in conn.execute(f"PRAGMA index_info({index})")]
+
+
 def indexes(path: Path) -> set[str]:
     import sqlite3
 
@@ -399,6 +461,10 @@ def test_a_new_sqlite_file_has_the_remembered_lookup_index(tmp_path: Path):
     SqliteAccessStore(path=path).put_pending(ask())
 
     assert "pending_asks_remembered" in indexes(path)
+    assert index_columns(path, "pending_asks_remembered")[:2] == [
+        "claimed_task_id",
+        "claimed_caller",
+    ]
 
 
 def test_a_remembered_approval_settles_the_next_hold_of_the_same_task(registry, clock):
@@ -416,18 +482,38 @@ def test_a_remembered_approval_settles_the_next_hold_of_the_same_task(registry, 
     assert registry.pendings() == []
 
 
+def test_a_remembered_approval_of_a_peer_task_settles_the_same_callers_next_hold(registry):
+    remembered_task(registry, caller="planner")
+
+    again = registry.hold(
+        "worker",
+        ResourceKind.MCP_TOOL,
+        TOOL,
+        "send",
+        claimed_task_id="t1",
+        claimed_caller="planner",
+    )
+
+    assert again.status is AskStatus.APPROVED and again.claimed_caller == "planner"
+
+
 @pytest.mark.parametrize(
-    ("change", "task"),
+    ("change", "task", "caller"),
     [
-        pytest.param({"remember": None}, "t1", id="approved-without-remember"),
-        pytest.param({}, "t2", id="other-task"),
-        pytest.param({}, None, id="no-task"),
+        pytest.param({"remember": None}, "t1", None, id="approved-without-remember"),
+        pytest.param({}, "t2", None, id="other-task"),
+        pytest.param({}, None, None, id="no-task"),
+        pytest.param({}, "t1", "planner", id="control-task-then-peer"),
+        pytest.param({"caller": "planner"}, "t1", None, id="peer-task-then-control"),
+        pytest.param({"caller": "planner"}, "t1", "writer", id="other-caller"),
     ],
 )
-def test_without_a_matching_remembered_approval_the_hold_waits(registry, change, task):
+def test_without_a_matching_remembered_approval_the_hold_waits(registry, change, task, caller):
     remembered_task(registry, **change)
 
-    again = registry.hold("worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id=task)
+    again = registry.hold(
+        "worker", ResourceKind.MCP_TOOL, TOOL, "send", claimed_task_id=task, claimed_caller=caller
+    )
 
     assert again.status is AskStatus.PENDING
 

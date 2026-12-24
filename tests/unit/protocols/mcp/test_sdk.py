@@ -135,15 +135,17 @@ async def test_other_protocol_errors_stay_tool_failures():
 @pytest.mark.parametrize(
     ("stamp_task", "expected"),
     [
-        pytest.param(True, ["task-1", None], id="via-proxy"),
+        pytest.param(True, [("planner", "작업 1"), None], id="via-proxy"),
         pytest.param(False, [None, None], id="direct"),
     ],
 )
 async def test_the_task_id_rides_on_each_tool_call_post_of_a_real_sdk_session(stamp_task, expected):
-    """실제 SDK 세션과 MCP 서버 — 프록시로 갈 때만 (``stamp_task``) 그 호출에 id 를 싣는다."""
+    """실제 SDK 세션과 MCP 서버 — 프록시로 갈 때만 (``stamp_task``) 호출에 (호출자, id) 를 싣는다.
+
+    비-ASCII 태스크 id 도 httpx 를 지나 그 호출이 성공하고, 헤더를 풀면 원래 값이 나온다."""
     from mcp.server.mcpserver import MCPServer
 
-    from aaestro.core.tools import MCP_TASK_HEADER, MCP_TASK_ID
+    from aaestro.core.tools import MCP_TASK_HEADER, MCP_TASK_ID, decode_task_claim
     from aaestro.protocols.mcp.sdk import SdkHttpClient
 
     server = MCPServer("corp")
@@ -169,7 +171,8 @@ async def test_the_task_id_rides_on_each_tool_call_post_of_a_real_sdk_session(st
         body = b"".join(chunks)
         method = json.loads(body).get("method") if body else None
         headers = {k.decode(): v.decode() for k, v in scope["headers"]}
-        seen.append((method, headers.get(MCP_TASK_HEADER)))
+        claim = headers.get(MCP_TASK_HEADER)
+        seen.append((method, None if claim is None else decode_task_claim(claim)))
         replayed = iter([{"type": "http.request", "body": body, "more_body": False}])
 
         async def replay():
@@ -189,7 +192,7 @@ async def test_the_task_id_rides_on_each_tool_call_post_of_a_real_sdk_session(st
             url="http://127.0.0.1:8000/mcp", headers={}, stamp_task=stamp_task
         )
         try:
-            token = MCP_TASK_ID.set("task-1")
+            token = MCP_TASK_ID.set(("planner", "작업 1"))
             try:
                 result = await sdk.call(connection, "search", {"q": "x"})
             finally:

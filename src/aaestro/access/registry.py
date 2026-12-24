@@ -680,13 +680,15 @@ class AccessRegistry:
         *,
         claimed_run_id: str | None = None,
         claimed_task_id: str | None = None,
+        claimed_caller: str | None = None,
     ) -> PendingAsk:
         """Record a call an enforcement point holds for an operator decision.
 
         강제 지점만 부른다. 마감은 레지스트리 설정이 정하고, 요약은 가리고 잘라 저장한다.
-        같은 (에이전트, 종류, 대상, 주장한 태스크 id) 에 아직 유효한 승인 기억 (#1074) 이 있으면
-        기다리지 않는 승인 기록을 새로 남겨 돌려준다 — 감사 추적이 보류마다 한 줄이게. 태스크 id 는
-        컨테이너의 주장이라 편의이지 강제가 아니다 (같은 에이전트 · 대상의 재호출만 열린다).
+        같은 (에이전트, 종류, 대상, 주장한 호출자 · 태스크 id) 에 아직 유효한 승인 기억 (#1074) 이
+        있으면 기다리지 않는 승인 기록을 새로 남겨 돌려준다 — 감사 추적이 보류마다 한 줄이게.
+        호출자 · 태스크 id 는 컨테이너의 주장이라 편의이지 강제가 아니다 (같은 에이전트 · 대상의
+        재호출만 열린다).
 
         Raises:
             AaestroError: VALIDATION/``VAL_002`` if the kind cannot be asked.
@@ -709,9 +711,12 @@ class AccessRegistry:
             created_at=now,
             deadline=now + self.ask_timeout_s,
             claimed_task_id=claimed_task_id,
+            claimed_caller=claimed_caller,
         )
         origin = (
-            self.store.remembered(agent, kind, target, claimed_task_id, now - self.ask_remember_s)
+            self.store.remembered(
+                agent, kind, target, claimed_caller, claimed_task_id, now - self.ask_remember_s
+            )
             if claimed_task_id is not None
             else None
         )

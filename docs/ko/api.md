@@ -1992,10 +1992,14 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
 `egress` 만 붙잡을 수 있다 (`400` `VAL_002`). `summary` 는 신뢰하지 않는 글이다 — 레지스트리가 비밀값으로
 보이는 값을 가리고 1000자로 자르며 로그에 싣지 않는다. `claimed_run_id` 는 agentd 가 **주장한** 값이다 —
 인증되지 않았고 run 저장소와 대조하지 않는다. 운영자가 보는 단서다. `claimed_task_id` (선택) 는 agentd 가
-주장한 태스크 id 다 (#1074) — 승인 기억의 열쇠이고 마찬가지로 인증되지 않았다. agentd 는 그것을 메시지별 헤더
-`X-Aaestro-Task` 로 프록시의 MCP 종단에만 싣고 (MCP 서버에 직접 보내지 않는다), 프록시는 upstream 으로 넘기지
-않는다. 같은 `agent` · `kind` ·
-`target` · `claimed_task_id` 에 `remember: "task"` 로 결정한 승인이 `access.ask_remember_s` (기본 600) 안에
+주장한 태스크 id 다 (#1074) — 승인 기억의 열쇠이고 마찬가지로 인증되지 않았다. `claimed_caller` (선택) 는
+agentd 가 주장한 그 태스크의 A2A 호출자이고 Control API 로 온 태스크면 `null` 이다 — 태스크의 키는 (호출자,
+태스크 id) 라 다른 호출자의 같은 id 는 다른 태스크다. agentd 는 둘을 메시지별 헤더 `X-Aaestro-Task` 로 프록시의
+MCP 종단에만 싣는다 (MCP 서버에 직접 보내지 않는다) — 값은 UTF-8 JSON 배열 `[caller, task_id]` 의 패딩 없는
+base64url 이다 (태스크 id 는 출력 가능한 유니코드면 된다). 프록시는 upstream 으로 넘기지 않고, 2048자를 넘거나 ·
+엄격한 base64url 이 아니거나 · UTF-8 JSON 이 아니거나 · 길이 2 배열이 아니거나 · 식별자 규칙을 어기는 헤더는 태스크가
+없는 것으로 본다 (거절하지 않고 값은 로그에 싣지 않는다). 같은 `agent` · `kind` · `target` · `claimed_caller` ·
+`claimed_task_id` 에 `remember: "task"` 로 결정한 승인이 `access.ask_remember_s` (기본 600) 안에
 있으면 레지스트리는 붙잡지 않는다: 이미 `approved` 인 호출 (`decided_by: "system:remembered"`, 로그
 `access ask remembered` 의 `remembered_pending_id` 에 원래 id) 을 새로 기록해 돌려주고, 강제 지점은 호출을
 바로 보낸다. 식별자는 평소 규칙을 따르고 틀리면 값 없이 `400` (`VAL_002`) 이다.

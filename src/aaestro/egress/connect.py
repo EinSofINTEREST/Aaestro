@@ -80,6 +80,7 @@ class Decider(Protocol):
         summary: str,
         claimed_run_id: str | None = None,
         claimed_task_id: str | None = None,
+        claimed_caller: str | None = None,
     ) -> tuple[str, float, AskStatus]: ...
 
     async def await_decision(self, pending_id: str) -> AskOutcome: ...
@@ -96,12 +97,12 @@ async def hold(
     target: str,
     summary: str,
     *,
-    task_id: str | None = None,
+    task: tuple[str | None, str] | None = None,
 ) -> Refusal | None:
     """Hold an ``ask`` call until the operator decides (#1073) — None means approved.
 
-    ``task_id`` 는 agentd 가 주장한 태스크 id 다 (#1074) — 레지스트리가 그 태스크의 승인 기억으로
-    곧바로 승인하면 기다리지 않는다. CONNECT 터널은 싣지 않아 늘 다시 묻는다.
+    ``task`` 는 agentd 가 주장한 (호출자, 태스크 id) 다 (#1074) — 레지스트리가 그 태스크의 승인
+    기억으로 곧바로 승인하면 기다리지 않는다. CONNECT 터널은 싣지 않아 늘 다시 묻는다.
 
     보류 기록을 만들지 못하면 판정 불가와 같은 ``ACC_002``, 보류 뒤 결말이 승인이 아니면 (반려 ·
     만료 · 결정을 알 수 없음) ``ACC_001`` 이다. 운영자 사유는 거절 메시지에 실어 에이전트에
@@ -112,8 +113,14 @@ async def hold(
     started = time.monotonic()
     try:
         # 레지스트리와 같은 함수로 가린 뒤 자른다 — 먼저 자르면 경계에 걸친 키 조각이 남는다
+        caller, task_id = task if task is not None else (None, None)
         pending_id, _deadline, status = await access.create_pending(
-            verdict.agent or "", kind, target, ask_summary(summary), claimed_task_id=task_id
+            verdict.agent or "",
+            kind,
+            target,
+            ask_summary(summary),
+            claimed_task_id=task_id,
+            claimed_caller=caller,
         )
     except AaestroError as err:
         log.warning("access ask not held", error_code=err.code, **fields)

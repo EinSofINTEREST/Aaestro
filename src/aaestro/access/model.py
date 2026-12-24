@@ -193,6 +193,8 @@ class PendingAsk:
         claimed_task_id: agentd 가 **주장한** 태스크 id (#1074) — 승인 기억의 열쇠일 뿐 인증된
             값이 아니다.
         remember: 운영자가 승인과 함께 고른 기억 범위 — ``task`` 또는 None.
+        claimed_caller: agentd 가 **주장한** 태스크의 A2A 호출자 (#1074) — Control 공간이면 None.
+            태스크 상태의 키가 (호출자, 태스크 id) 라 기억의 열쇠에도 든다. 인증된 값이 아니다.
     """
 
     pending_id: str
@@ -209,6 +211,7 @@ class PendingAsk:
     reason: str | None = None
     claimed_task_id: str | None = None
     remember: str | None = None
+    claimed_caller: str | None = None
 
 
 @dataclass(frozen=True)

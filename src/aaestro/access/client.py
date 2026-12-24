@@ -478,11 +478,13 @@ class AccessClient:
         summary: str,
         claimed_run_id: str | None = None,
         claimed_task_id: str | None = None,
+        claimed_caller: str | None = None,
     ) -> tuple[str, float, AskStatus]:
         """Record a held call and return its id, deadline and status.
 
-        캐시하지 않는다. ``claimed_run_id`` · ``claimed_task_id`` 는 agentd 의 주장 그대로 넘긴다
-        (인증된 값이 아니다). 상태가 ``approved`` 면 승인 기억 (#1074) 이 곧바로 승인한 것이다.
+        캐시하지 않는다. ``claimed_run_id`` · ``claimed_task_id`` · ``claimed_caller`` 는 agentd 의
+        주장 그대로 넘긴다 (인증된 값이 아니다). 상태가 ``approved`` 면 승인 기억 (#1074) 이
+        곧바로 승인한 것이다.
 
         Raises:
             AaestroError: NETWORK/``ACC_002`` if the registry is unreachable or refuses.
@@ -497,6 +499,7 @@ class AccessClient:
                     "summary": summary,
                     "claimed_run_id": claimed_run_id,
                     "claimed_task_id": claimed_task_id,
+                    "claimed_caller": claimed_caller,
                 },
             )
             pending_id = _need(body, "pending_id")

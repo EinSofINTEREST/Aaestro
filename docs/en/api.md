@@ -2210,9 +2210,15 @@ can be held (`400` `VAL_002`). `summary` is untrusted text: the registry masks s
 values, cuts it to 1000 characters and never logs it. `claimed_run_id` is what agentd **claims** —
 it is not authenticated and not checked against the run store; it is a hint for the operator.
 `claimed_task_id` (optional) is the task id agentd claims (#1074) — the key of a remembered
-approval, equally unauthenticated. agentd sends it as the per-message header `X-Aaestro-Task`
-only to the proxy's MCP termination (never directly to an MCP server), and the proxy does not
-forward it upstream. When the same `agent`, `kind`, `target` and `claimed_task_id`
+approval, equally unauthenticated. `claimed_caller` (optional) is the A2A caller of that task as
+agentd claims it, `null` for a task from the Control API — a task is keyed by (caller, task id), so
+the same id from another caller is another task. agentd sends both as the per-message header
+`X-Aaestro-Task` only to the proxy's MCP termination (never directly to an MCP server): its value is
+the unpadded base64url of the UTF-8 JSON array `[caller, task_id]`, because a task id may be any
+printable Unicode. The proxy does not forward it upstream, and reads a header longer than 2048
+characters, not strict base64url, not UTF-8 JSON, not a two-item array, or with an identifier that
+breaks the rule as no task at all (no refusal, the value is not logged). When the same `agent`,
+`kind`, `target`, `claimed_caller` and `claimed_task_id`
 have an approval decided with `remember: "task"` less than `access.ask_remember_s` (default 600)
 ago, the registry does not hold the call: it records a new call already `approved`
 (`decided_by: "system:remembered"`, logged as `access ask remembered` with the original id in

@@ -2345,8 +2345,12 @@ async def test_a_substitution_shaped_result_of_another_tool_is_not_a_peer_substi
 # --- 원격 MCP 호출의 태스크 id (#1074) ------------------------------------------------
 
 
-async def test_a_remote_mcp_call_carries_the_task_id_only_during_the_call():
-    """executor → 도구 레지스트리 → MCP 클라이언트 · 세션 · 전송까지 그 태스크의 id 가 보인다."""
+@pytest.mark.parametrize("caller", [None, "planner"])
+async def test_a_remote_mcp_call_carries_the_task_id_only_during_the_call(caller):
+    """executor → 도구 레지스트리 → MCP 클라이언트 · 세션 · 전송까지 그 태스크의 키가 보인다.
+
+    키는 태스크 상태와 같은 (호출자, 태스크 id) — Control 공간은 호출자 None, A2A 태스크는
+    그 호출자."""
     from aaestro.agentd.tools import AgentToolRegistry
     from aaestro.core.manifest import McpServerSpec
     from aaestro.core.tools import MCP_TASK_ID
@@ -2354,7 +2358,7 @@ async def test_a_remote_mcp_call_carries_the_task_id_only_during_the_call():
     from aaestro.protocols.mcp.transport import HttpTransport, StdioTransport, TransportSelector
     from tests.fixtures.fake_mcp import FakeHttpClient, FakeStdioClient
 
-    seen: list[str | None] = []
+    seen: list[tuple[str | None, str] | None] = []
 
     class Recording(FakeHttpClient):
         async def call(self, connection, tool, arguments):
@@ -2381,10 +2385,10 @@ async def test_a_remote_mcp_call_carries_the_task_id_only_during_the_call():
         tools=AgentToolRegistry(agent="researcher", mcp=mcp),
         render=async_render(lambda task: "prompt"),
     )
-    task = make_task()
+    task = make_task(caller=caller)
 
     result = await executor.execute(task)
 
     assert result.status is TaskStatus.COMPLETED
-    assert seen == [task.task_id]
+    assert seen == [(caller, task.task_id)]
     assert MCP_TASK_ID.get() is None, "도구 호출이 끝난 뒤에도 태스크 id 가 남았다"

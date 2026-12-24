@@ -18,7 +18,7 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.exceptions import MCPError
 from mcp_types import CONNECTION_CLOSED
 
-from aaestro.core.tools import MCP_TASK_HEADER, MCP_TASK_ID
+from aaestro.core.tools import MCP_TASK_HEADER, MCP_TASK_ID, encode_task_claim
 from aaestro.protocols.mcp.session import Connection, ToolResult
 
 if TYPE_CHECKING:
@@ -86,7 +86,7 @@ async def _open(opener: Any) -> _Live:
 
 
 def _stamp_task_id(session: ClientSession) -> None:
-    """원격 세션의 요청마다 지금 태스크의 id 를 헤더로 싣는다 (#1074).
+    """원격 세션의 요청마다 지금 태스크의 (호출자, id) 를 헤더로 싣는다 (#1074).
 
     ``send_request`` 는 ``metadata.headers`` 를 전송에 넘기지 않는다 (mcp 2.1.0) — 메시지별 헤더는
     세션의 ``_stamp`` 가 채우는 ``opts["headers"]`` 로만 나간다. 감싸지 못하면 헤더 없이 돈다 —
@@ -101,9 +101,9 @@ def _stamp_task_id(session: ClientSession) -> None:
 
     def stamp(data: dict[str, Any], opts: Any) -> None:
         original(data, opts)
-        task_id = MCP_TASK_ID.get()
-        if task_id is not None:
-            opts.setdefault("headers", {})[MCP_TASK_HEADER] = task_id
+        claim = MCP_TASK_ID.get()
+        if claim is not None:
+            opts.setdefault("headers", {})[MCP_TASK_HEADER] = encode_task_claim(*claim)
 
     session._stamp = stamp  # noqa: SLF001
 

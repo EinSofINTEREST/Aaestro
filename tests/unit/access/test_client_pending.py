@@ -46,6 +46,7 @@ async def test_creating_a_held_call_returns_its_id_and_deadline():
         "send",
         claimed_run_id="run-1",
         claimed_task_id="task-1",
+        claimed_caller="planner",
     )
 
     assert created == ("abc", 1_300.0, AskStatus.PENDING)
@@ -57,6 +58,7 @@ async def test_creating_a_held_call_returns_its_id_and_deadline():
             "summary": "send",
             "claimed_run_id": "run-1",
             "claimed_task_id": "task-1",
+            "claimed_caller": "planner",
         }
     ]
 

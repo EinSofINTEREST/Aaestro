@@ -225,8 +225,16 @@ async def test_an_approval_remembered_for_a_task_settles_the_next_hold_at_once(a
     other = await api.post(
         "/v1/access/pending", json=HOLD | {"claimed_task_id": "task-2"}, headers=ENFORCING
     )
+    peer = await api.post(
+        "/v1/access/pending",
+        json=HOLD | {"claimed_task_id": "task-1", "claimed_caller": "planner"},
+        headers=ENFORCING,
+    )
 
     assert first.json()["claimed_task_id"] == "task-1"
+    assert first.json()["claimed_caller"] is None
+    assert peer.json()["claimed_caller"] == "planner"
+    assert peer.json()["status"] == "pending", "다른 호출자의 같은 태스크 id 에 승인 기억이 쓰였다"
     assert decided.json()["remember"] == "task" and decided.json()["status"] == "approved"
     assert again.status_code == 201
     assert again.json()["status"] == "approved"
@@ -263,9 +271,10 @@ async def test_an_unknown_remember_scope_is_refused(api, remember):
     assert response.status_code == (200 if remember is None else 400)
 
 
-async def test_a_malformed_claimed_task_id_is_val_002_without_the_value(api):
+@pytest.mark.parametrize("field", ["claimed_task_id", "claimed_caller"])
+async def test_a_malformed_claimed_task_id_is_val_002_without_the_value(api, field):
     response = await api.post(
-        "/v1/access/pending", json=HOLD | {"claimed_task_id": " padded"}, headers=ENFORCING
+        "/v1/access/pending", json=HOLD | {field: " padded"}, headers=ENFORCING
     )
 
     assert response.status_code == 400
