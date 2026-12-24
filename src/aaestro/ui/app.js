@@ -1221,6 +1221,141 @@ document.querySelector("#tabs button[data-tab=runs]").addEventListener("click", 
 const when = (seconds) => (seconds === null || seconds === undefined ? "" : new Date(seconds * 1000).toLocaleString());
 const accessOff = (err) => err instanceof ApiError && err.status === 404 && !err.code;
 
+// 같은 ID의 카드를 보존해야 주기 갱신 중에도 입력과 포커스가 남는다.
+const pendingCards = new Map();
+let pendingLoad = null;
+let pendingGeneration = 0;
+const pendingVisible = () => !document.hidden && $("#tab-access").classList.contains("active")
+  && !$("#tab-access").hidden && !accountsTabButton.hidden;
+const remaining = (deadline) => {
+  const seconds = Math.max(0, Math.ceil(deadline - Date.now() / 1000));
+  return seconds ? Math.floor(seconds / 60) + "분 " + String(seconds % 60).padStart(2, "0") + "초 남음" : "마감 지남";
+};
+
+function pendingCard(item) {
+  const name = agentShown(item.agent);
+  const heading = name === item.agent ? item.agent : name + " · " + item.agent;
+  const countdown = el("span", { className: "muted" });
+  const reason = el("input", { className: "pending-ask-reason", maxLength: 1000 });
+  const group = "remember-" + item.pending_id;
+  const choice = (value, label, hint = "", disabled = false) => el("label", {}, [
+    el("input", { type: "radio", name: group, value, checked: value === "once", disabled }),
+    " " + label,
+    ...(hint ? [el("span", { className: "hint", textContent: " — " + hint })] : []),
+  ]);
+  const controls = el("fieldset", {}, [
+    el("legend", { textContent: "승인 기억 범위" }),
+    choice("once", "한 번만"),
+    choice("task", "이 태스크", item.claimed_task_id
+      ? "같은 태스크의 같은 대상 호출을 잠시 묻지 않음" : "주장한 태스크 ID가 없어 선택할 수 없음", !item.claimed_task_id),
+    choice("always", "계속", "이 대상의 물어보기 지정을 해제합니다 (새 권한을 주지는 않습니다)"),
+  ]);
+  const buttons = ["approve", "deny"].map((verdict) => el("button", {
+    type: "button", textContent: verdict === "approve" ? "승인" : "반려",
+    ariaLabel: (verdict === "approve" ? "승인" : "반려") + " — " + heading + " · " + item.target,
+    className: verdict === "deny" ? "danger" : "",
+    onclick: async () => {
+      const client = api;
+      const generation = pendingGeneration;
+      if (pendingStale(client, generation)) return;
+      if (buttons.some((button) => button.disabled)) return;
+      buttons.forEach((button) => { button.disabled = true; });
+      $("#pending-asks-error").textContent = "";
+      $("#pending-asks-note").textContent = "";
+      const body = { verdict };
+      if (reason.value.trim()) body.reason = reason.value.trim();
+      if (verdict === "approve") {
+        const remember = controls.querySelector("input:checked").value;
+        if (remember !== "once") body.remember = remember;
+      }
+      try {
+        await client.decidePending(item.pending_id, body);
+        if (pendingStale(client, generation)) return;
+        await loadPendingAsks(true);
+        if (pendingStale(client, generation)) return;
+        status("보류 호출 " + (verdict === "approve" ? "승인" : "반려") + "됨");
+      } catch (err) {
+        if (pendingStale(client, generation)) return;
+        if (err instanceof ApiError && err.status === 409 && err.code === "ACC_004") {
+          await loadPendingAsks(true);
+          if (pendingStale(client, generation)) return;
+          $("#pending-asks-note").textContent = "이미 결정되었거나 마감이 지난 호출입니다 — 목록을 새로 고쳤습니다";
+        } else {
+          await loadPendingAsks(true);
+          if (pendingStale(client, generation)) return;
+          $("#pending-asks-error").textContent = err.message
+            + (verdict === "approve" && body.remember === "always"
+              ? " — 승인은 기록됐을 수 있습니다. 에이전트 권한 기록에서 남은 물어보기 규칙을 확인하세요." : "");
+        }
+      } finally { buttons.forEach((button) => { button.disabled = false; }); }
+    },
+  }));
+  const task = item.claimed_task_id ? [el("p", {
+    textContent: "주장한 태스크: " + item.claimed_task_id
+      + (item.claimed_caller ? " · 호출자: " + item.claimed_caller : "") + " (주장한 값 — 인증되지 않음)",
+  })] : [];
+  const card = el("article", { className: "approval-item pending-ask-item" }, [
+    el("div", { className: "approval-heading" }, [el("h3", { textContent: heading })]),
+    el("p", { textContent: "종류: " + (item.kind === "mcp_tool" ? "MCP 도구" : "외부 접속") }),
+    el("p", { textContent: "대상: " + item.target }),
+    el("div", {}, [el("strong", { textContent: "인자 요약" }),
+      el("pre", { className: "pending-ask-summary", textContent: item.summary })]),
+    ...task,
+    el("p", {}, ["요청: " + when(item.created_at) + " · 남은 시간: ", countdown]),
+    el("label", {}, ["사유 (선택)", reason]), controls,
+    el("div", { className: "actions" }, buttons),
+  ]);
+  return { card, countdown };
+}
+
+async function loadPendingAsks(force = false) {
+  if (sessionRole === "user" || accountsTabButton.hidden) return;
+  const client = api;
+  const generation = pendingGeneration;
+  if (pendingLoad) {
+    if (!force) return;
+    await pendingLoad;
+    if (pendingStale(client, generation)) return;
+  }
+  const load = (async () => { try {
+    const { pending } = await client.pendingAsks();
+    if (pendingStale(client, generation)) return;
+    const list = $("#pending-asks-list");
+    const ids = new Set(pending.map((item) => item.pending_id));
+    for (const [id, entry] of pendingCards) if (!ids.has(id)) {
+      entry.card.remove();
+      pendingCards.delete(id);
+    }
+    for (const [index, item] of pending.entries()) {
+      if (!pendingCards.has(item.pending_id)) pendingCards.set(item.pending_id, pendingCard(item));
+      const entry = pendingCards.get(item.pending_id);
+      entry.countdown.textContent = remaining(item.deadline);
+      if (list.children[index] !== entry.card) list.insertBefore(entry.card, list.children[index] || null);
+    }
+    if (!pending.length && !list.querySelector(".pending-ask-empty")) {
+      list.replaceChildren(el("p", { className: "muted pending-ask-empty", textContent: "보류 중인 호출이 없습니다." }));
+    }
+    if (pending.length) list.querySelector(".pending-ask-empty")?.remove();
+    $("#pending-asks-error").textContent = "";
+    if ($("#pending-asks-note").textContent === "권한 레지스트리가 꺼져 있습니다.") {
+      $("#pending-asks-note").textContent = "";
+    }
+  } catch (err) {
+    if (pendingStale(client, generation)) return;
+    if (accessOff(err)) {
+      $("#pending-asks-list").replaceChildren();
+      pendingCards.clear();
+      $("#pending-asks-note").textContent = "권한 레지스트리가 꺼져 있습니다.";
+      $("#pending-asks-error").textContent = "";
+    } else $("#pending-asks-error").textContent = err.message;
+  } })();
+  pendingLoad = load;
+  try { await load; } finally { if (pendingLoad === load) pendingLoad = null; }
+}
+function tickPendingAsks() { if (pendingVisible()) loadPendingAsks(); }
+setInterval(tickPendingAsks, 2000);
+document.querySelector("#tabs button[data-tab=access]").addEventListener("click", tickPendingAsks);
+
 async function loadAccess() {
   const name = $("#access-agent").value;
   if (!name) return;
@@ -1305,6 +1440,12 @@ function showAccountsTab(visible) {
   accountsTabButton.hidden = !visible;
   if (visible) return;
   hideIssuedCode();
+  pendingGeneration++;
+  pendingLoad = null;
+  pendingCards.clear();
+  $("#pending-asks-list").replaceChildren();
+  $("#pending-asks-note").textContent = "";
+  $("#pending-asks-error").textContent = "";
   // 운영자 데이터를 숨긴 탭에 남기지 않는다
   $("#invites tbody").replaceChildren();
   $("#accounts tbody").replaceChildren();
@@ -1316,6 +1457,7 @@ const accountsError = (text) => { $("#accounts-error").textContent = text; };
 // 요청을 보낸 연결이 끝났으면 (로그아웃 · 자격 교체 · user 세션은 api 를 바꾸고, 세션 상실은 탭을 숨긴다)
 // 늦게 온 응답을 화면에 쓰지 않는다 — 로그아웃된 화면에 초대 코드 원문이 남지 않게
 const accountsStale = (client) => client !== api || accountsTabButton.hidden;
+const pendingStale = (client, generation) => accountsStale(client) || generation !== pendingGeneration;
 
 async function loadAccounts() {
   const client = api;

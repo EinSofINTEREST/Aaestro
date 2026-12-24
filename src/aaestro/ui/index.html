@@ -215,6 +215,13 @@
     </section>
 
     <section id="tab-access" class="tab">
+      <section id="pending-asks" aria-labelledby="pending-asks-title">
+        <h2 id="pending-asks-title">보류 중인 호출</h2>
+        <p class="hint">에이전트의 외부 호출을 확인하고 승인 범위를 고르거나 반려하세요.</p>
+        <p id="pending-asks-note" class="muted" role="status"></p>
+        <p id="pending-asks-error" role="alert"></p>
+        <div id="pending-asks-list" class="approval-list"></div>
+      </section>
       <form id="access-form">
         <label>에이전트 <select id="access-agent"></select></label>
         <label>사유 <input id="access-reason" value="운영자 회수" maxlength="1000" /></label>
