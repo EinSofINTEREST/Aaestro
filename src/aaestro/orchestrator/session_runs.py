@@ -213,6 +213,13 @@ class SessionService:
     tasks: dict[str, asyncio.Task[None]] = field(default_factory=dict)
     """run id → 이 프로세스가 돌리는 direct 실행. 끝나면 스스로 빠진다."""
     _sweeper: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
+    _unfinished: dict[str, tuple[str, Mapping[str, Any]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    """run id → (세션, 출력) — 마무리가 실패한 direct 실행의 결과. 주기 확인이 다시 마무리한다.
+    shortcut: 프로세스 메모리라 이 프로세스가 죽으면 잃는다 — 답 턴이 기록됐으면 다시 실행하지
+    않지만, 답 턴 전에 죽었으면 태스크 상한 뒤 같은 메시지를 다시 실행한다. direct 실행 기록이
+    생기면 그것을 본다."""
     _closing: bool = field(default=False, init=False, repr=False)
     """`close()` 가 시작됐다 — 그 뒤에 끝난 run 의 마무리가 큐를 새 run 으로 잇지 않는다."""
 
@@ -650,12 +657,12 @@ class SessionService:
         if not self._recorded(run_id):
             self._requeue(session_id, run_id)
 
-    def _requeue(self, session_id: str, run_id: str) -> None:
+    def _requeue(self, session_id: str, run_id: str, state: TurnState = TurnState.QUEUED) -> None:
         """잡은 run 의 턴을 큐로 되돌리고 놓는다 — 정리 경로라 동기다."""
         for turn in self.store.turns(session_id):
             if turn.run_id == run_id and turn.state == TurnState.SUBMITTED:
                 self.store.set_turn_state(
-                    session_id, turn.seq, TurnState.QUEUED, run_id="", expect=TurnState.SUBMITTED
+                    session_id, turn.seq, state, run_id="", expect=TurnState.SUBMITTED
                 )
         self.store.release_active(session_id, run_id)
 
@@ -736,6 +743,8 @@ class SessionService:
         try:
             await self._finish(session_id, task.run_id, output)
         except Exception as err:  # noqa: BLE001 — 주기 확인이 다시 마무리한다
+            # 결과를 쥔다 — 버리면 주기 확인이 모르는 실행으로 보고 같은 메시지를 다시 돌린다
+            self._unfinished[task.run_id] = (session_id, output)
             log.warning(
                 "session run not finished, left for the sweep",
                 session_id=session_id,
@@ -781,7 +790,9 @@ class SessionService:
 
     async def sweep(self) -> None:
         """Repair sessions whose run ended elsewhere or died, then advance every queue."""
-        sessions = await asyncio.to_thread(self.store.list, status=SessionStatus.OPEN)
+        # 닫힌 세션도 본다 — 진행 중이던 run 의 마무리 (답 턴 · 놓기) 는 닫기와 무관하다.
+        # 큐 진행은 `advance` 가 열린 세션에서만 한다
+        sessions = await asyncio.to_thread(self.store.list)
         for session in sessions:
             if not session.active_run:
                 continue
@@ -811,7 +822,7 @@ class SessionService:
             if record is None:
                 if age > SESSION_CLAIM_GRACE_S:
                     # 잡고 제출하기 전에 죽었다 — 그 턴을 큐로 되돌린다
-                    await self._requeue_stale(sid, run_id)
+                    await self._requeue_stale(session)
                 return
             # shortcut: 임대가 만료된 running 도 진행 중으로 본다 (재개 대상이다) — 아무도 재개하지
             # 않으면 세션이 그 run 에 묶인다. 운영자가 재개하거나 세션을 닫는다
@@ -820,16 +831,27 @@ class SessionService:
             return
         if run_id in self.tasks:
             return
+        if run_id in self._unfinished:
+            _, output = self._unfinished[run_id]
+            await self._finish(sid, run_id, output)
+            del self._unfinished[run_id]
+            return
+        turns = await asyncio.to_thread(self.store.turns, sid)
+        if any(t.message_id == f"{REPLY_PREFIX}{run_id}" for t in turns):
+            # 답 턴이 있으면 실행은 끝났다 — 마무리만 하고 다시 돌리지 않는다
+            await self._finish(sid, run_id, {})
+            return
         # shortcut: 다른 프로세스의 direct 실행이 살아 있는지 알 길이 없다 — 태스크 기본 상한을
         # 넘으면 끝난 것으로 본다. direct 실행 기록이 생기면 그것을 본다
         if age > DEFAULT_TASK_TIMEOUT_S + SESSION_CLAIM_GRACE_S:
-            await self._requeue_stale(sid, run_id)
+            await self._requeue_stale(session)
 
-    async def _requeue_stale(self, session_id: str, run_id: str) -> None:
-        log.warning(
-            "session run requeued after it went silent", session_id=session_id, run_id=run_id
-        )
-        await asyncio.to_thread(self._requeue, session_id, run_id)
+    async def _requeue_stale(self, session: SessionRecord) -> None:
+        sid, run_id = session.session_id, session.active_run
+        log.warning("session run requeued after it went silent", session_id=sid, run_id=run_id)
+        # 닫힌 세션의 큐는 이미 접혔다 — 되돌리지 않고 ignored 로 둔다
+        state = TurnState.QUEUED if session.status == SessionStatus.OPEN else TurnState.IGNORED
+        await asyncio.to_thread(self._requeue, sid, run_id, state)
 
     async def _sweep_forever(self) -> None:
         while True:

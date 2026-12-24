@@ -1064,3 +1064,117 @@ async def test_the_app_lifespan_closes_the_runs_even_when_the_sessions_fail_to_c
             pass
 
     assert order[-2:] == ["sessions.close", "runs.close"]
+
+
+# --- PR #1194 리뷰 (C · G) ----------------------------------------------------------------
+
+
+async def test_the_sweep_finishes_the_active_run_of_a_closed_session(run_store):
+    """C — 닫힌 세션의 run 이 훅 없이 끝나도 (다른 프로세스 · service) 주기 확인이 마무리한다."""
+    runtime = ChatRuntime()
+    store = InMemorySessionStore()
+    sessions = wired(runtime, run_store, store, hook=False)
+    session = await sessions.create(GRAPH_TARGET)
+    runtime.gate.clear()
+    first = await sessions.post(session.session_id, message("one"))
+    await until(lambda: len(runtime.inputs) == 1)
+    await sessions.post(session.session_id, message("two"))
+    await sessions.close_session(session.session_id)
+    runtime.gate.set()
+    await settle(sessions, idle=False)
+    assert store.get(session.session_id).active_run == first.run_id
+
+    await sessions.sweep()
+    await settle(sessions)
+
+    turns = store.turns(session.session_id)
+    assert store.get(session.session_id).active_run == ""
+    assert [(t.role, t.state) for t in turns] == [
+        (TurnRole.USER, TurnState.DONE),
+        (TurnRole.USER, TurnState.IGNORED),  # 큐는 닫을 때 접혔고 다시 열지 않는다
+        (TurnRole.ASSISTANT, TurnState.DONE),
+    ]
+    assert len(runtime.inputs) == 1
+
+
+async def test_a_stale_claim_of_a_closed_session_is_released_without_requeueing(run_store):
+    """C — 닫힌 세션의 기록 없는 claim 은 풀되, 그 턴을 닫힌 큐에 되돌리지 않는다."""
+    store = InMemorySessionStore()
+    clock = Clock()
+    sessions = wired(ChatRuntime(), run_store, store, clock=clock)
+    session = await sessions.create(GRAPH_TARGET)
+    sid = session.session_id
+    store.append_turn(sid, TurnRole.USER, "lost", run_id="ghost", state=TurnState.SUBMITTED)
+    assert store.claim_active(sid, "ghost", now=clock.now)
+    store.close_session(sid, now=clock.now)
+    clock.now += SESSION_CLAIM_GRACE_S + 1
+
+    await sessions.sweep()
+
+    assert store.get(sid).active_run == ""
+    assert store.turns(sid)[0].state == TurnState.IGNORED
+    assert store.sessions_with_queued() == []
+
+
+async def test_a_direct_result_whose_finish_failed_is_finished_later_not_rerun(monkeypatch):
+    """G — 마무리가 실패한 direct 결과를 쥐고 다시 마무리한다 — 같은 메시지를 다시 돌리지 않는다."""
+    direct = FakeDirect()
+    store = InMemorySessionStore()
+    clock = Clock()
+    sessions = SessionService(store=store, direct=direct, clock=clock)  # type: ignore[arg-type]
+    session = await sessions.create(SessionTarget(agent=ECHO, input_key="q", reply_key="answer"))
+    real_set = store.set_turn_state
+    failures: list[int] = []
+
+    def flaky(*args: Any, **kwargs: Any) -> bool:
+        if args[2] == TurnState.DONE and not failures:
+            failures.append(1)
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x", retryable=True
+            )
+        return real_set(*args, **kwargs)
+
+    monkeypatch.setattr(store, "set_turn_state", flaky)
+    await sessions.post(session.session_id, message("hi"))
+    await settle(sessions, idle=False)
+    assert failures and store.get(session.session_id).active_run == "direct-1"
+
+    await sessions.sweep()  # 유예 안에서도 쥔 결과로 바로 마무리한다
+    clock.now += 10_000
+    await sessions.sweep()
+    await settle(sessions)
+
+    assert direct.count == 1
+    assert [(t.role, t.state) for t in store.turns(session.session_id)] == [
+        (TurnRole.USER, TurnState.DONE),
+        (TurnRole.ASSISTANT, TurnState.DONE),
+    ]
+
+
+async def test_a_recorded_reply_finishes_a_silent_direct_run_instead_of_rerunning(tmp_path):
+    """G — 답 턴 (`reply:<run_id>`) 이 있으면 결과를 쥔 프로세스가 없어도 다시 실행하지 않는다."""
+    path = str(tmp_path / "sessions.db")
+    store = SqliteSessionStore(path=path)
+    clock = Clock()
+    direct = FakeDirect()
+    sessions = SessionService(store=store, direct=direct, clock=clock)  # type: ignore[arg-type]
+    session = await sessions.create(SessionTarget(agent=ECHO, input_key="q"))
+    sid = session.session_id
+    store.append_turn(sid, TurnRole.USER, "hi", run_id="direct-9", state=TurnState.SUBMITTED)
+    assert store.claim_active(sid, "direct-9", now=clock.now)
+    store.append_turn(
+        sid,
+        TurnRole.ASSISTANT,
+        "re:hi",
+        message_id="reply:direct-9",
+        run_id="direct-9",
+        state=TurnState.DONE,
+    )
+    clock.now += 10_000
+
+    await sessions.sweep()
+    await settle(sessions)
+
+    assert direct.count == 0
+    assert store.turns(sid)[0].state == TurnState.DONE
+    assert store.get(sid).active_run == ""
