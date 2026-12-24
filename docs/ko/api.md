@@ -258,9 +258,9 @@ authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 �
 ## 에러
 
 control plane 이 내는 실패는 같은 봉투를 쓰고, 안정적인 부분은 `code` 다 — 메시지가 아니라
-코드로 분기한다. 세 응답만 이 봉투가 **아니다**: 위의 `401`, 라우트에 맞지 않는 경로의 코드 없는
-`404` (위 — 자격이 있는 호출자만 본다), 그리고 run 라우트의 `501`
-(run 을 구동하지 않는 control plane, 또는 steer 할 수 없는 에이전트 실행기 — 더 납작한 레거시 모양).
+코드로 분기한다. 두 응답만 이 봉투가 **아니다**: 위의 `401`, 라우트에 맞지 않는 경로의 코드 없는
+`404` (위 — 자격이 있는 호출자만 본다). run 라우트의 `501` (run 을 구동하지 않는 control plane,
+또는 steer 할 수 없는 에이전트 실행기) 은 봉투를 쓰며 `GRAPH_001` 과 `details.run_id` 를 싣는다.
 
 ```json
 {
@@ -1138,7 +1138,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 거절: 모르는 run 은 `404` (`NF_001`), mission run 에 `iteration` 을 주거나 음수 · 정수가 아니면 `400` (`VAL_002`),
 목록을 읽다가 checkpointer 가 실패하면 `500` (`STOR_002`), control plane 의 checkpointer 가 durable 이 아니면
-(`orchestrator.checkpointer: memory`) `501` (legacy 형태, [에러](#에러)) — 나열하거나 fork 할 것이
+(`orchestrator.checkpointer: memory`) `501` (`GRAPH_001`, [에러](#에러)) — 나열하거나 fork 할 것이
 남지 않는다.
 
 ### `POST /v1/runs/{run_id}/fork`
@@ -1201,7 +1201,7 @@ service run 의 checkpoint 는 목록이 보여 주는 것과 같은 iteration �
 | `404` | `NF_001` | 모르는 run 이거나, 찾는 iteration 안에서 checkpoint 가 **이 run 의 것이** 아니다 (다른 run 의 id 포함). |
 | `409` | `GRAPH_006` | 새 `run_id` 에 이미 기록이 있다. |
 | `500` | `STOR_001` / `STOR_002` | checkpoint 복사가 실패했다. 복사는 응답 **전에** 일어나므로 `202` 가 아니라 이 응답이 나가고, 새 run 의 기록은 `failed` 로 남는다. |
-| `501` | legacy 형태 ([에러](#에러)) | checkpointer 가 durable 이 아니다 (`orchestrator.checkpointer: memory`). |
+| `501` | 봉투, `GRAPH_001` ([에러](#에러)) | checkpointer 가 durable 이 아니다 (`orchestrator.checkpointer: memory`). |
 
 #### fork 가 되돌리지 않는 것
 
@@ -1335,7 +1335,7 @@ run 의 결과를 확인하고, 방향이 중요했다면 다시 제출한다. �
 |---|---|---|
 | `404` | `NF_001` | 모르는 run 이거나, 진행 중인 태스크가 없거나 (끝났거나 두 노드 사이), 지목한 `node` 가 실행 중이 아니거나, 에이전트가 아직 루프에 들어가지 않았거나 (노드가 방금 배정됐다 — 다시 시도한다), 지시가 닿기 직전에 태스크가 끝났다. 어느 것인지는 `message` 가 말한다. |
 | `400` | `VAL_002` | 본문이 형식에 맞지 않거나 모르는 키가 있다. `text` 가 비었거나 4000자를 넘는다. `by` 가 비었거나 공백뿐이거나 200자를 넘거나 제어문자·개행을 담았다. 그 태스크에 이미 8건이 대기 중이다. 여러 노드가 실행 중인데 `node` 를 생략했다 (details 의 `running` 에 목록). 그 노드에 진행 중인 태스크가 둘 이상이라 노드 이름으로 가를 수 없다 (`task_ids` 에 목록). |
-| `501` | 레거시 모양 ([에러](#에러)) | 이 control plane 이 그 run 을 구동하지 않거나 (위 resume 참고), 에이전트의 실행기가 steer 를 지원하지 않는다 — `intervene` 훅을 구현하지 않은 커스텀 `spec.entrypoint`. `200` 으로 답하는 일은 없다. |
+| `501` | 봉투, `GRAPH_001` ([에러](#에러)) | 이 control plane 이 그 run 을 구동하지 않거나 (위 resume 참고), 에이전트의 실행기가 steer 를 지원하지 않는다 — `intervene` 훅을 구현하지 않은 커스텀 `spec.entrypoint`. `200` 으로 답하는 일은 없다. |
 
 **Direct 태스크.** `direct-` run id ([direct 스트림](#direct-요청) 의 `x-aaestro-run` 헤더) 도
 같은 방법으로 steer 한다. run 저장소를 먼저 본다 — 거기에 기록이 있으면 (새 제출은 `direct-…` id 를
@@ -1561,7 +1561,7 @@ control plane 은 취소를 **보관** 하고 그대로 `202` 로 답한다. 스
 |---|---|---|
 | `404` | `NF_001` | `direct-` id 를 모르거나 태스크가 이미 끝났다 (`invoke` 태스크에 에이전트가 `404` 로 답한 경우 포함 — `stream` 태스크는 위처럼 취소를 보관한다). direct 라우트가 열려 있지 않거나, 다른 control plane 인스턴스에서 · 재시작 전에 시작한 태스크도 그렇다. 메시지는 `direct task is not in flight` 다. 기록이 없고 `direct-` 접두사도 아닌 run id 는 `unknown run` 이다. |
 | `400` | `VAL_002` | `direct-` run id 의 형식이 틀렸다 (식별자 규칙) — run 저장소 조회 뒤, direct 표를 찾기 전에 본다. 거절 줄과 `details` 에는 필드 이름과 사유만 있고 값은 없다. |
-| `501` | 옛 모양 ([에러](#에러)) | 그래프 run 이다. 그래프 run 의 취소는 지원하지 않는다 — drain 한다 ([`POST /v1/runs/{id}/drain`](#post-v1runsrun_iddrain)). |
+| `501` | 봉투, `GRAPH_001` ([에러](#에러)) | 그래프 run 이다. 그래프 run 의 취소는 지원하지 않는다 — drain 한다 ([`POST /v1/runs/{id}/drain`](#post-v1runsrun_iddrain)). |
 | [에러](#에러) 규칙 | `NET_001` · `NET_002` · `RT_002` | 레플리카에 닿지 못했거나, 취소 요청이 시간을 넘겼거나 (retryable), 에이전트가 그 밖의 방식으로 거절했다. |
 
 control plane 은 `cancel forwarded to agent` (`agent`, `graph="direct"`, `run_id`, `task_id`) 를,

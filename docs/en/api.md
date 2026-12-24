@@ -293,10 +293,10 @@ broken UTF-8) are `VAL_002` in the envelope below.
 ## Errors
 
 Failures raised by the control plane share one envelope, and the `code` is the stable part —
-match on it rather than on the message. Three responses do **not** use it: `401` (above), the
-codeless `404` for a path that matches no route (above, credentialed callers only), and the `501`
-from the run routes (a control plane that drives no runs, or an agent executor that cannot
-be steered), which carries a flatter legacy shape.
+match on it rather than on the message. Two responses do **not** use it: `401` (above) and the
+codeless `404` for a path that matches no route (above, credentialed callers only). The `501` from
+the run routes (a control plane that drives no runs, or an agent executor that cannot be steered)
+uses it as `GRAPH_001` with `details.run_id`.
 
 ```json
 {
@@ -1265,7 +1265,7 @@ curl -H "Authorization: Bearer $TOKEN" \
 
 Refusals: `404` (`NF_001`) for an unknown run; `400` (`VAL_002`) when `iteration` is given for a
 mission run, is negative, or is not an integer; `500` (`STOR_002`) when the checkpointer fails while
-the list is read; `501` (legacy shape, [Errors](#errors)) when the
+the list is read; `501` (`GRAPH_001`, [Errors](#errors)) when the
 control plane's checkpointer is not durable (`orchestrator.checkpointer: memory`) — nothing
 survives to list or fork from.
 
@@ -1340,7 +1340,7 @@ Refusals:
 | `404` | `NF_001` | The run is unknown, or the checkpoint is not one of **this run's** (another run's id included) within the searched iterations. |
 | `409` | `GRAPH_006` | The new `run_id` already has a record. |
 | `500` | `STOR_001` / `STOR_002` | The checkpoint copy failed. The copy happens **before** the answer, so this is the response rather than a `202`, and the new run's record is left `failed`. |
-| `501` | legacy shape ([Errors](#errors)) | The checkpointer is not durable (`orchestrator.checkpointer: memory`). |
+| `501` | envelope, `GRAPH_001` ([Errors](#errors)) | The checkpointer is not durable (`orchestrator.checkpointer: memory`). |
 
 #### What a fork does not undo
 
@@ -1485,7 +1485,7 @@ Refusals:
 |---|---|---|
 | `404` | `NF_001` | The run is unknown; or it has no task in flight (finished, or between two nodes); or the named `node` is not running; or the agent has not entered its loop yet (the node was dispatched a moment ago — try again); or the task ended just before the instruction arrived. The `message` says which. |
 | `400` | `VAL_002` | The body is malformed or has an unknown key; `text` is empty or longer than 4000 characters; `by` is empty or only whitespace, longer than 200 characters, or contains control characters or a line break; 8 instructions are already waiting on that task; several nodes are running and `node` was omitted (`running` in the details lists them); or the node has more than one task in flight, which a node name cannot tell apart (`task_ids` lists them). |
-| `501` | legacy shape ([Errors](#errors)) | This control plane does not drive the run (see resume above), or the agent's executor does not support steering — a custom `spec.entrypoint` that does not implement the `intervene` hook. Never answered as `200`. |
+| `501` | envelope, `GRAPH_001` ([Errors](#errors)) | This control plane does not drive the run (see resume above), or the agent's executor does not support steering — a custom `spec.entrypoint` that does not implement the `intervene` hook. Never answered as `200`. |
 
 **Direct tasks.** A `direct-` run id (from the `x-aaestro-run` header of a [direct
 stream](#direct-requests)) is steered the same way. The run store is checked first: a graph run
@@ -1741,7 +1741,7 @@ final result. A synchronous `invoke` does not hold: the agent's `404` there is `
 |---|---|---|
 | `404` | `NF_001` | The `direct-` id is unknown or the task already ended (also when the agent answers `404` for an `invoke` task — a `stream` task holds the cancel instead, see above); the direct routes are not mounted; or the task was started through another control plane instance or before a restart. The message is `direct task is not in flight`. A run id with no record and no `direct-` prefix is `unknown run`. |
 | `400` | `VAL_002` | The `direct-` run id is malformed (identifier rule) — checked after the run store lookup and before the direct table is searched; the log line and `details` name the field and the reason, never the value. |
-| `501` | legacy shape ([Errors](#errors)) | The id is a graph run. Cancelling a graph run is not supported — drain it ([`POST /v1/runs/{id}/drain`](#post-v1runsrun_iddrain)). |
+| `501` | envelope, `GRAPH_001` ([Errors](#errors)) | The id is a graph run. Cancelling a graph run is not supported — drain it ([`POST /v1/runs/{id}/drain`](#post-v1runsrun_iddrain)). |
 | per [Errors](#errors) | `NET_001` · `NET_002` · `RT_002` | The replica could not be reached, the cancel request timed out (retryable), or the agent refused it in another way. |
 
 The control plane logs `cancel forwarded to agent` (`agent`, `graph="direct"`, `run_id`,
