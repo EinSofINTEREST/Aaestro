@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import dataclasses
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
@@ -92,6 +93,43 @@ async def no_sleep(_: float) -> None:
     return None
 
 
+class Flaky(httpx.AsyncBaseTransport):
+    """메시지 보내기를 몇 번 실패시킨다 — 닿기 전에 끊거나 (``refuse``) 받은 뒤 답만 잃는다."""
+
+    def __init__(self, inner: httpx.AsyncBaseTransport) -> None:
+        self.inner = inner
+        self.refuse = 0
+        self.lose = 0
+        self.posts = 0
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path.endswith("/messages"):
+            self.posts += 1
+            if self.refuse:
+                self.refuse -= 1
+                raise httpx.ConnectError("down", request=request)
+            response = await self.inner.handle_async_request(request)
+            if self.lose:
+                self.lose -= 1
+                raise httpx.ReadTimeout("answer lost", request=request)
+            return response
+        return await self.inner.handle_async_request(request)
+
+
+class Ticks:
+    """게이트웨이의 단조 시계와 poll 대기 — 대기는 시계를 넘기고 차례만 넘긴다 (실제 대기 없음)."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def __call__(self) -> float:
+        return self.now
+
+    async def sleep(self, seconds: float) -> None:
+        self.now += seconds
+        await asyncio.sleep(0)
+
+
 class Stack:
     """진짜 control plane 과 그것을 보는 게이트웨이 한 벌."""
 
@@ -117,18 +155,22 @@ class Stack:
             self.run_store, token="op", channel_token=CHANNEL_TOKEN, runs=runs,
             sessions=self.sessions,
         )  # fmt: skip
-        self.control = ControlClient(
-            "http://cp", CHANNEL_TOKEN, transport=httpx.ASGITransport(app=app)
-        )
+        self.transport = Flaky(httpx.ASGITransport(app=app))
+        self.control = ControlClient("http://cp", CHANNEL_TOKEN, transport=self.transport)
         self.store = ChannelStore(tmp_path / "channels.db")
         self.adapter = FakeAdapter()
         self.metrics = Metrics()
         self.channel = channel or manifest()
 
-    def gateway(self, store: ChannelStore | None = None) -> Gateway:
+    def gateway(self, store: ChannelStore | None = None, ticks: Ticks | None = None) -> Gateway:
+        if ticks is None:
+            return Gateway(
+                self.channel, self.adapter, store or self.store, self.control, self.metrics,
+                sleep=no_sleep, poll_sleep=no_sleep,
+            )  # fmt: skip
         return Gateway(
             self.channel, self.adapter, store or self.store, self.control, self.metrics,
-            sleep=no_sleep, poll_sleep=no_sleep,
+            sleep=no_sleep, poll_sleep=ticks.sleep, clock=ticks,
         )  # fmt: skip
 
     async def deliver(self, *messages: InboundMessage, store: ChannelStore | None = None) -> None:
@@ -427,3 +469,75 @@ async def test_undeployed_agent_keeps_the_one_session_and_sends_the_notice(stack
     assert await s.store.session_for("ops", "dm") == first
     assert len(s.session_store.list()) == 1
     assert sent(s) == ["The target of this channel is not deployed right now."] * 2
+
+
+@pytest.mark.parametrize("failure", ["refuse", "lose"])
+async def test_message_left_pending_by_an_outage_is_retried_without_a_restart(stack, failure):
+    """control plane 이 세 번 실패한 뒤 회복하면 재시작 없이 그 메시지가 들어간다 (run 은 한 번).
+
+    ``lose`` 는 control plane 이 첫 시도에서 턴을 이미 받았는데 답만 잃은 경우다.
+    """
+    s = stack()
+    setattr(s.transport, failure, 3)  # POST_RETRY 세 번 모두 실패 — 메시지는 pending 으로 남는다
+    ticks = Ticks()
+    s.adapter.push(message(1))
+
+    task = asyncio.create_task(s.gateway(ticks=ticks).run())
+    try:
+        for _ in range(5000):
+            if sent(s):
+                break
+            await asyncio.sleep(0.001)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert sent(s) == ["echo:m1"]
+    assert [m.reply_to for m in s.adapter.sent] == ["1"]
+    assert len(s.runtime.inputs) == 1
+    assert len(s.user_turns()) == 1
+    assert s.transport.posts == 4
+    assert await s.store.pending("ops") == []
+
+
+async def test_startup_resends_a_long_pending_message_instead_of_closing_it(stack, monkeypatch):
+    """크래시 직전 접수된 메시지 (post 뒤 mark_done 전) 는 오래 내려가 있었어도 기동이 다시 보낸다.
+
+    상한은 이 프로세스가 처음 큐에 넣은 시각부터 잰다 — 받은 지 두 시간 된 메시지도 닫지 않고,
+    같은 message_id 라 이미 있는 턴에 감시가 걸려 run 은 한 번이고 결과가 원래 대화로 간다.
+    """
+    s = stack()
+    s.store.clock = lambda: datetime.now(UTC) - timedelta(hours=2)
+    inbound = message(1)
+    assert await s.store.record("ops", inbound)
+    real_mark_done = s.store.mark_done
+
+    async def crashed(channel: str, delivery_key: str) -> bool:
+        raise AaestroError(
+            category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x", retryable=True
+        )
+
+    monkeypatch.setattr(s.store, "mark_done", crashed)
+    await s.gateway().handle(inbound)  # 접수됐지만 pending 으로 남는다
+    await settle(s.sessions)
+    assert len(s.runtime.inputs) == 1
+    monkeypatch.setattr(s.store, "mark_done", real_mark_done)
+
+    task = asyncio.create_task(s.gateway(ticks=Ticks()).run())
+    try:
+        for _ in range(5000):
+            if sent(s):
+                break
+            await asyncio.sleep(0.001)
+    finally:
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert sent(s) == ["echo:m1"]
+    assert len(s.runtime.inputs) == 1
+    assert len(s.user_turns()) == 1
+    assert await s.store.pending("ops") == []
+    labels = {"platform": "telegram", "direction": "inbound", "status": "failed"}
+    assert s.metrics.registry.get_sample_value("aaestro_channel_messages_total", labels) == 0

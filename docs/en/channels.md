@@ -173,8 +173,9 @@ connection permission. A binding may target a graph or agent of any group.
      not-deployed notice (step 7).
 
    Messages of the **same conversation** are handled in the order they were taken off the queue; different
-   conversations run in parallel. The order is kept inside one gateway process only — it is not guaranteed
-   between two gateway processes.
+   conversations run in parallel. The order is kept inside one gateway process only. **One gateway per channel
+   store** — running two gateways on the same store is not supported (pending recovery would queue the same
+   message in both, so notices and counts would double).
 5. **Messages during a run, and takeover.** A session has one run in progress; a message that arrives meanwhile follows the
    binding's `followup`:
    - `new_run` (default) — the message is queued and becomes the next run when the current one ends. The
@@ -210,7 +211,7 @@ connection permission. A binding may target a graph or agent of any group.
 8. **Failures.** A failure after which the control plane may have accepted the message (any retryable error,
    a response timeout included) is retried with the same `message_id`. If the retries run out, the message is
    **not** closed as failed: it stays `pending` with no notice (ERROR `channel message not confirmed, message left pending`),
-   and the next restart handles it again. Only a permanent error is a failure. For an agent target, or a graph
+   and the gateway handles it again while it runs (Pending recovery, below). Only a permanent error is a failure. For an agent target, or a graph
    binding that declares `deliver: [run_failed]`, the gateway replies to the chat the message came from (the group, for a group binding) with a short notice
    `The request could not be completed (<error code>).`. The code appears only when it is a known
    Aaestro code. Nothing else — no message, details or text — is sent (a missing target has its own notice, step 7).
@@ -260,13 +261,28 @@ connection permission. A binding may target a graph or agent of any group.
 - **At-least-once receive, deduplicated.** The inbox key is (channel, platform message id). The
   adapter acknowledges a message to the platform only on the *next* receive call, after the gateway
   recorded it; if recording fails the gateway stops instead of receiving again.
-- **Restart recovery.** Messages still `pending` in the store are processed again after a restart. The
+- **Pending recovery.** Messages still `pending` in the store are processed again at start and then
+  every 60 seconds while the gateway runs (`PENDING_RETRY_INTERVAL_S` — one handling makes at most twelve
+  calls: creating a session and posting, plus the create and post of the redeploy switch, three attempts each —
+  so a message knocks on the control plane at most twelve times a minute). A message already queued
+  or being handled is not queued again, and requeued messages go in the order they were received and pass
+  the same per-conversation order lock. Limit: while an earlier message of a conversation is `pending`, a
+  later one of the same conversation can be handled first. A message still `pending` an hour after this
+  gateway process first queued it (`PENDING_MAX_AGE_S` — counted from the first queueing, not from receipt, so
+  after a long outage the start still posts each pending message once and a message the control plane
+  had already taken gets its watch) is not sent again: it is closed as failed before the requeue (ERROR
+  `channel message pending too long, closed`, `error_code` `TO_001`, counted
+  `inbound`/`failed`), with the failure notice of step 8 under the same rule (agent targets, graph
+  bindings that declare `deliver: [run_failed]`). If closing it cannot be recorded, nothing is sent and
+  the next cycle closes it again; a message that another handling finished in the meantime is left as it is
+  (the close only changes a row that is still `pending`). A failed requeue cycle (the store cannot be read) is a WARN
+  (`channel pending messages not retried`) and the watch loop goes on. The
   message is **idempotent in the control plane**: the `message_id` is derived from the platform message, so posting
   it again answers with the turn that exists and no second run (or direct task) starts. The map from
   the conversation to the session is written before the message is sent. If the map cannot be written, or
   the delivery watch (below) cannot be recorded after the message went in, the message is left `pending`
   (ERROR `channel session not recorded, message left pending` / `channel delivery not recorded, message left pending`)
-  and the next restart posts it again to the same session.
+  and the next requeue cycle posts it again to the same session.
 - **Retries.** Creating a session and posting a message retry any retryable failure, whatever its category (three
   attempts — the `message_id` makes the repeat safe; a session created by a lost response stays empty). When they
   are used up the message stays `pending` (step 8). Reply
@@ -497,8 +513,9 @@ is disabled for the app, startup fails with `CFG_002`.
   inbox rows, `sent` / `failed` / `closed` run deliveries, and `sent` / `failed` gate notices (a notice of a
   run still watched is kept), `sent` / `failed` / `closed` turn watches, and `sessions` map rows that were not used for 7 days (the
   next message of that conversation opens a new session). The run delivery and turn watch rows are
-  kept while a message older than that is still `pending`, because a restart posts it again under the same
-  `message_id`. `pending`, `watching`, `retry` and `sending` rows are never
+  kept while a message older than that is still `pending`, because the start posts it again under the same
+  `message_id`. A running gateway closes a message an hour after first queueing it (Pending recovery), so such a
+  message is left only by a gateway that was down longer than that or that cannot record the close. `pending`, `watching`, `retry` and `sending` rows are never
   deleted. The 7 days exceed the platform redelivery window (Slack envelope retries last minutes;
   Telegram does not resend acknowledged updates and keeps unacknowledged ones for at most 24 hours), so a
   pruned key's message does not arrive again. A redelivery beyond that window is handled as a new message

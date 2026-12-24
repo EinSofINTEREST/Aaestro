@@ -21,6 +21,8 @@ from structlog.testing import capture_logs
 from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import (
     MAX_REPLY_CHARS,
+    PENDING_MAX_AGE_S,
+    PENDING_RETRY_INTERVAL_S,
     STEER_ACCEPTED_NOTICE,
     STEER_UNAVAILABLE_NOTICE,
     TRUNCATED_MARK,
@@ -770,7 +772,7 @@ class FailingStore(ChannelStore):
 
     async def mark_done(self, channel, delivery_key):
         self._maybe_fail("mark_done")
-        await super().mark_done(channel, delivery_key)
+        return await super().mark_done(channel, delivery_key)
 
 
 @pytest.mark.parametrize("fail", ["session_for", "claim_session"])
@@ -956,3 +958,118 @@ async def test_run_logs_carry_no_message_text(store, plane, control, metrics):
         "s-1",
     )
     assert "private words" not in repr(logs)
+
+
+# --- 실행 중 pending 재처리 (#1166 R1) ----------------------------------------------------------
+
+
+def ticking(adapter, store, control, metrics, now: list[float], channel=None) -> Gateway:
+    """poll 대기가 단조 시계를 넘기는 게이트웨이 — 재처리 주기가 실제 대기 없이 돈다."""
+
+    async def advance(seconds: float) -> None:
+        now[0] += seconds
+        await asyncio.sleep(0)
+
+    return Gateway(
+        channel or manifest(), adapter, store, control, metrics,
+        sleep=no_sleep, poll_sleep=advance, clock=lambda: now[0],
+    )  # fmt: skip
+
+
+async def test_retry_pending_does_not_queue_a_message_twice_while_it_is_handled(
+    store, plane, control, metrics
+):
+    plane.post_gate = asyncio.Event()
+    now = [0.0]
+    adapter = FakeAdapter([message()])
+
+    gw = ticking(adapter, store, control, metrics, now)
+    async with running(gw):
+        await until(lambda: len(plane.posted()) == 1)
+        # 보내기가 막힌 채 재처리 주기가 여러 번 돈다 — 그 메시지는 아직 pending 이다
+        await until(lambda: now[0] > 5 * PENDING_RETRY_INTERVAL_S)
+        plane.post_gate.set()
+        await until(lambda: count(metrics, "inbound", "completed") == 1)
+        await spin(1000)
+
+    assert len(plane.posted()) == 1
+    assert count(metrics, "inbound", "completed") == 1
+
+
+@pytest.mark.parametrize(
+    ("channel", "direct", "sent"),
+    [
+        (manifest(), False, []),
+        (manifest(deliver=["run_failed"]), False, ["The request could not be completed (TO_001)."]),
+        (manifest(), True, ["The request could not be completed (TO_001)."]),
+    ],
+    ids=["graph-without-run_failed", "graph-with-run_failed", "agent"],
+)
+async def test_retry_pending_closes_a_message_pending_past_the_cap_since_first_queued(
+    store, plane, control, metrics, channel, direct, sent
+):
+    """처음 큐에 넣은 뒤 상한이 지나도 pending 이면 다시 보내지 않고 실패로 닫는다."""
+    plane.posts = [httpx.Response(503, text="busy") for _ in range(1000)]
+    now = [0.0]
+    adapter = FakeAdapter([dm() if direct else message()])
+
+    with capture_logs() as logs:
+        async with running(ticking(adapter, store, control, metrics, now, channel)):
+            await until(lambda: count(metrics, "inbound", "failed") == 1)
+            closed_at = now[0]
+            posts = len(plane.posted())
+            await spin(200)
+            assert len(plane.posted()) == posts  # 닫은 뒤에는 다시 보내지 않는다
+
+    assert closed_at > PENDING_MAX_AGE_S  # 상한 전에는 계속 다시 보낸다
+    assert posts > 3
+    assert await store.pending("ops") == []
+    (error,) = [e for e in logs if e["event"] == "channel message pending too long, closed"]
+    assert (error["log_level"], error["error_code"]) == ("error", ErrorCode.TO_001)
+    assert [m.text for m in adapter.sent] == sent
+
+
+async def test_expire_of_a_message_done_meanwhile_leaves_no_notice_or_count(
+    store, plane, control, metrics
+):
+    """닫기 직전에 다른 처리가 끝낸 메시지는 실패로 닫지 않는다 (조건부 갱신)."""
+    inbound = dm()
+    adapter = FakeAdapter()
+    assert await store.record("ops", inbound)
+    assert await store.mark_done("ops", inbound.delivery_key)
+
+    with capture_logs() as logs:
+        await gateway_for(adapter, store, control, metrics)._expire(inbound)
+
+    assert adapter.sent == []
+    assert count(metrics, "inbound", "failed") == 0
+    assert not [e for e in logs if e["event"] == "channel message pending too long, closed"]
+
+
+async def test_retry_pending_failure_is_logged_and_the_watch_loop_goes_on(
+    store, plane, control, metrics, monkeypatch
+):
+    now = [0.0]
+    real_pending = store.pending
+    calls = 0
+
+    async def flaky_pending(channel: str) -> list[InboundMessage]:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # 기동 복구 다음의 첫 재처리 주기
+            raise AaestroError(
+                category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003, message="x", retryable=True
+            )
+        return await real_pending(channel)
+
+    monkeypatch.setattr(store, "pending", flaky_pending)
+    with capture_logs() as logs:
+        async with running(ticking(FakeAdapter(), store, control, metrics, now)) as task:
+            await until(lambda: calls >= 2)
+            # 저장소에 남은 메시지를 다음 주기가 처리한다 — 루프가 살아 있다
+            assert await store.record("ops", message())
+            await until(lambda: count(metrics, "inbound", "completed") == 1)
+            assert not task.done()
+
+    (warning,) = [e for e in logs if e["event"] == "channel pending messages not retried"]
+    assert (warning["log_level"], warning["error_code"]) == ("warning", ErrorCode.STOR_003)

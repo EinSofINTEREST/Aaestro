@@ -314,21 +314,26 @@ class ChannelStore:
         )
         return [_message_of(row) for row in rows]
 
-    async def mark_done(self, channel: str, delivery_key: str) -> None:
-        """Mark a recorded message as handled and drop its body.
+    async def mark_done(self, channel: str, delivery_key: str) -> bool:
+        """Mark a pending message as handled and drop its body; False if it was not pending.
 
         기록된 메시지를 처리 완료로 표시하고 본문을 지운다 — 복구는 pending 만 읽으므로
         done 의 본문은 쓸 데가 없고 (허용 목록 밖 사용자의 것 포함) 남기면 개인정보만 쌓인다.
-        키는 재전달 중복 제거에 남긴다.
+        키는 재전달 중복 제거에 남긴다. pending 일 때만 바꾼다 — 닫기가 그 사이 끝난 메시지를
+        실패로 다시 닫지 않게.
         """
-        await self._run(
+        changed: int = await self._run(
             "inbound message could not be marked done",
             channel,
-            lambda conn: conn.execute(
-                "UPDATE inbox SET status = ?, text = '' WHERE channel = ? AND delivery_key = ?",
-                (DONE, channel, delivery_key),
+            lambda conn: (
+                conn.execute(
+                    "UPDATE inbox SET status = ?, text = '' "
+                    "WHERE channel = ? AND delivery_key = ? AND status = ?",
+                    (DONE, channel, delivery_key, PENDING),
+                ).rowcount
             ),
         )
+        return changed > 0
 
     async def session_for(self, channel: str, session_key: str) -> str | None:
         """The session a conversation is mapped to, or None — a hit marks the mapping as used.
@@ -611,7 +616,7 @@ class ChannelStore:
                     "DELETE FROM inbox WHERE channel = ? AND status = ? AND received_at < ?",
                     (channel, DONE, cutoff),
                 ).rowcount
-                # 보존 기간보다 오래 남은 pending 메시지는 재시작 복구가 같은 message_id 로 다시
+                # 보존 기간보다 오래 남은 pending 메시지는 기동 복구가 같은 message_id 로 다시
                 # 보내 감시 행을 되살린다 — 그 전달 기록 (어느 행인지 모른다) 을 지우면 끝난
                 # 결과를 다시 보낸다. 그런 메시지가 남은 동안은 전달 기록을 지우지 않는다
                 stale_pending = conn.execute(

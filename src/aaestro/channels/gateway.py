@@ -79,6 +79,15 @@ update 24시간) 보다 길어 지운 키의 메시지가 다시 오지 않는�
 새 메시지로 처리된다 (보장 밖)."""
 STORE_PRUNE_INTERVAL_S = 3600.0
 """저장소 정리를 도는 주기."""
+PENDING_RETRY_INTERVAL_S = 60.0
+"""pending 으로 남은 메시지 (control plane 일시 장애 · 매핑 쓰기 실패) 를 실행 중에 다시 처리하는
+간격. 한 번의 처리는 세션 만들기 · 보내기와 재배포 교체 분기의 만들기 · 보내기가 각각
+POST_RETRY 3번이라 많아야 12번 부르므로 메시지 하나가 control plane 을 두드리는 것은 분당
+12번까지다 — 재시도 대기 (1초 · 2초) 보다 충분히 길고, 회복 뒤 메시지는 1분 안에 들어간다."""
+PENDING_MAX_AGE_S = 3600.0
+"""이 프로세스가 처음 큐에 넣은 뒤 이만큼 지나도 pending 인 메시지는 다시 보내지 않고 실패로
+닫는다 — 재처리가 끝없이 control plane 을 두드리지 않게. 받은 시각이 아니라 처음 넣은 시각부터
+잰다 — 오래 내려가 있던 게이트웨이도 기동 때 한 번은 다시 보내 이미 접수된 턴에 감시를 건다."""
 TRUNCATED_MARK = "\n(truncated)"
 """run 결과 · direct 회신이 ``MAX_REPLY_CHARS`` · 플랫폼 한도 (``fits``) 를 넘어 잘렸다는 표시."""
 RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
@@ -209,6 +218,15 @@ class Gateway:
         # 재시작하면 모든 감시가 5초부터 다시 센다 (의도)
         self._polls: dict[str, tuple[float, float, float]] = {}
         self._next_prune: float | None = None
+        self._next_pending: float | None = None
+        # 큐에 있거나 처리 중인 메시지 (delivery_key) — 재처리가 같은 메시지를 두 번 넣지 않게.
+        # 큐에 넣을 때 더하고 처리가 끝나면 (어떤 결말이든) 뺀다.
+        # shortcut: 프로세스 메모리, 게이트웨이를 여럿 띄우려면 저장소 임대로
+        self._inflight: set[str] = set()
+        # delivery_key → 이 프로세스가 처음 큐에 넣은 단조 시각 — pending 상한의 기준.
+        # done 이 되면 지운다
+        self._first_queued: dict[str, float] = {}
+        self._queue: asyncio.Queue[InboundMessage] = asyncio.Queue()
         # 대화 (session_key) 마다의 순서 잠금과 기다리는 수 — 쓰이지 않게 되면 지운다
         self._order: dict[str, tuple[asyncio.Lock, int]] = {}
         # 이 poll 주기에서 401 로 사라진 감시를 닫는 일 — 주기 끝에 판정한다 (poll_runs)
@@ -236,15 +254,14 @@ class Gateway:
         """
         try:
             await self._adapter.connect()
-            queue: asyncio.Queue[InboundMessage] = asyncio.Queue()
-            for message in await self._store.pending(self._channel.name):
-                queue.put_nowait(message)
+            await self.retry_pending()
+            self._next_pending = self._clock() + PENDING_RETRY_INTERVAL_S
             try:
                 async with asyncio.TaskGroup() as group:
                     for _ in range(MAX_CONCURRENT_MESSAGES):
-                        group.create_task(self._work(queue))
+                        group.create_task(self._work())
                     group.create_task(self._watch_runs())
-                    await self._receive(queue)
+                    await self._receive()
             except BaseExceptionGroup as failed:
                 if len(failed.exceptions) == 1:
                     # from 없이 — 기록 실패의 원인 (sqlite) 체인을 그대로 둔다
@@ -256,14 +273,68 @@ class Gateway:
             except Exception as err:  # noqa: BLE001 — close 실패가 원 예외 · 취소를 가리지 않게
                 self._log.warning("channel adapter close failed", cause=type(err).__name__)
 
-    async def _receive(self, queue: asyncio.Queue[InboundMessage]) -> None:
+    async def _receive(self) -> None:
         while True:
             message = await self._adapter.receive()
             if not self._storable(message):
                 continue
             # 이미 기록된 것 (재전달) 은 다시 처리하지 않는다
             if await self._store.record(self._channel.name, message):
-                queue.put_nowait(message)
+                self._enqueue(message)
+
+    def _enqueue(self, message: InboundMessage) -> None:
+        """Queue a message unless it is already queued or being handled (await 없이 — 원자적)."""
+        if message.delivery_key in self._inflight:
+            return
+        self._inflight.add(message.delivery_key)
+        self._first_queued.setdefault(message.delivery_key, self._clock())
+        self._queue.put_nowait(message)
+
+    async def retry_pending(self) -> None:
+        """Close messages pending too long, queue the rest again in the order they were received.
+
+        실행 중 재처리 (``PENDING_RETRY_INTERVAL_S`` 마다) 와 기동 복구가 같은 길이다. 큐에 있거나
+        처리 중인 메시지는 건너뛴다. 다시 넣은 메시지도 대화 순서 잠금을 지나지만, 한 대화의 앞
+        메시지가 pending 인 동안 뒤 메시지가 먼저 처리되는 역전은 막지 않는다 (알려진 한계).
+
+        Raises:
+            AaestroError: ``STOR_003`` when the inbox cannot be read.
+        """
+        for message in await self._store.pending(self._channel.name):
+            key = message.delivery_key
+            if key in self._inflight:
+                continue
+            first = self._first_queued.get(key)
+            if first is not None and self._clock() - first > PENDING_MAX_AGE_S:
+                await self._expire(message)
+            else:
+                self._enqueue(message)
+
+    async def _expire(self, message: InboundMessage) -> None:
+        """Close a message pending past ``PENDING_MAX_AGE`` as failed (lasting-failure notice).
+
+        마지막으로 남은 원인은 기록되지 않는다 — 기다리다 끝난 것이라 ``TO_001`` 로 센다. 닫기를
+        먼저 기록하고 안내한다 — 기록하지 못하면 안내도 하지 않고 다음 주기에 다시 닫는다. 그 사이
+        다른 처리가 끝내 pending 이 아니면 아무것도 남기지 않는다 (조건부 갱신).
+        """
+        log = self._log.bind(chat=message.chat, platform_user=message.user)
+        try:
+            closed = await self._store.mark_done(self._channel.name, message.delivery_key)
+        except AaestroError as err:
+            log.error("channel message could not be marked done", error_code=err.code)
+            return
+        self._first_queued.pop(message.delivery_key, None)
+        if not closed:
+            return
+        log.error("channel message pending too long, closed", error_code=ErrorCode.TO_001)
+        self._counters[INBOUND, FAILED].inc()
+        binding = self._channel.spec.binding_for(message.chat, message.is_direct)
+        if (
+            message.button is None
+            and binding is not None
+            and (binding.target.agent is not None or "run_failed" in binding.deliver)
+        ):
+            await self._notify_failure(message, ErrorCode.TO_001, log)
 
     def _storable(self, message: InboundMessage) -> bool:
         """Refuse a message that cannot be stored or sent (a lone surrogate) before recording.
@@ -282,9 +353,13 @@ class Gateway:
             return False
         return True
 
-    async def _work(self, queue: asyncio.Queue[InboundMessage]) -> None:
+    async def _work(self) -> None:
         while True:
-            await self.handle(await queue.get())
+            message = await self._queue.get()
+            try:
+                await self.handle(message)
+            finally:
+                self._inflight.discard(message.delivery_key)
 
     async def handle(self, message: InboundMessage) -> None:
         """Handle one recorded message and mark it done — failures are logged and counted.
@@ -311,8 +386,9 @@ class Gateway:
             status = FAILED
         try:
             await self._store.mark_done(self._channel.name, message.delivery_key)
+            self._first_queued.pop(message.delivery_key, None)
         except AaestroError as err:
-            # pending 으로 남아 재시작이 다시 처리한다 — 같은 message_id 라 run 이 두 번 뜨지 않는다
+            # pending 으로 남아 재처리가 다시 처리한다 — 같은 message_id 라 run 이 두 번 뜨지 않는다
             log.error("channel message could not be marked done", error_code=err.code)
         self._counters[INBOUND, status].inc()
 
@@ -539,6 +615,18 @@ class Gateway:
             if self._next_prune is None or self._clock() >= self._next_prune:
                 self._next_prune = self._clock() + STORE_PRUNE_INTERVAL_S
                 await self.prune_store()
+            if self._next_pending is not None and self._clock() >= self._next_pending:
+                self._next_pending = self._clock() + PENDING_RETRY_INTERVAL_S
+                try:
+                    await self.retry_pending()
+                except AaestroError as err:
+                    self._log.warning("channel pending messages not retried", error_code=err.code)
+                except Exception as err:  # noqa: BLE001 — 한 번의 실패가 감시 루프를 멈추지 않게
+                    self._log.warning(
+                        "channel pending messages not retried",
+                        error_code=ErrorCode.INTERNAL_001,
+                        cause=type(err).__name__,
+                    )
             await self.poll_runs()
             await self._poll_sleep(RUN_POLL_INTERVAL_S)
 

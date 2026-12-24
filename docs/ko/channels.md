@@ -162,7 +162,8 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
      에이전트 바인딩은 에이전트가 배포되지 않은 동안 세션을 그대로 두고 대상 없음 안내만 보낸다 (7).
 
    **같은 대화** 의 메시지는 큐에서 꺼낸 순서대로 처리하고, 서로 다른 대화는 병렬이다. 순서는 게이트웨이 프로세스
-   하나 안에서만 지킨다 — 게이트웨이 둘 사이의 순서는 보장하지 않는다.
+   하나 안에서만 지킨다. **채널 저장소 하나에는 게이트웨이 하나** — 같은 저장소에 게이트웨이를 둘 이상 띄우는 구성은
+   지원하지 않는다 (pending 복구가 같은 메시지를 양쪽에 넣어 안내 · 계수가 두 번 난다).
 5. **run 진행 중의 메시지와 이어받기.** 세션의 진행 중 run 은 하나이고, 그동안 온 메시지는 바인딩의 `followup` 을 따른다:
    - `new_run` (기본) — 메시지를 큐에 넣고 현재 run 이 끝나면 다음 run 이 된다. 게이트웨이는 큐에서 기다리는 턴을
      지켜보다가 run 이 채널 토큰에 보인 뒤에만 run 감시로 옮긴다 (control plane 은 턴에 run id 를 쓴 뒤 run 기록을 만든다).
@@ -189,7 +190,7 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    로 센다. 그래프 대상도 이 경우에는 안내를 보낸다.
 8. **실패.** control plane 이 메시지를 접수했을 수 있는 실패 (retryable 이면 카테고리와 무관, 응답 timeout 포함) 는 같은
    `message_id` 로 재시도한다. 재시도를 다 쓰면 메시지를 실패로 **닫지 않고** 안내 없이 `pending` 으로 둔다 (ERROR
-   `channel message not confirmed, message left pending`). 다음 재시작이 다시 처리한다. 영구 오류만 실패다. 에이전트 대상이거나
+   `channel message not confirmed, message left pending`). 게이트웨이가 도는 동안 다시 처리한다 (아래 pending 복구). 영구 오류만 실패다. 에이전트 대상이거나
    `deliver: [run_failed]` 를 선언한 그래프 바인딩이면 그 메시지가 온 chat (그룹 바인딩이면 그룹) 으로 짧은 안내 `The request could not be completed
    (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
    details · 본문 — 은 보내지 않는다 (대상 없음은 7 의 별도 안내). 다른 그래프 바인딩은 실패 안내를 보내지 않는다.
@@ -235,11 +236,20 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 - **최소 한 번 수신 + 중복 제거.** inbox 키는 (채널, 플랫폼 메시지 id) 다. adapter 는 게이트웨이가
   기록한 뒤 **다음** receive 호출에서야 플랫폼에 확인한다. 기록이 실패하면 게이트웨이는 다시
   받지 않고 멈춘다.
-- **재시작 복구.** 저장소에 `pending` 으로 남은 메시지는 재시작 뒤 다시 처리한다. 메시지는 control plane 에서
+- **pending 복구.** 저장소에 `pending` 으로 남은 메시지는 기동 때와, 게이트웨이가 도는 동안 60초마다 다시 처리한다
+  (`PENDING_RETRY_INTERVAL_S` — 한 번의 처리는 세션 만들기 · 보내기와 재배포 교체의 만들기 · 보내기가 각각 세 번이라
+  많아야 열두 번 부르므로 메시지 하나가 control plane 을 두드리는 것은 분당 열두 번까지다). 이미 큐에 있거나 처리 중인 메시지는 다시 넣지 않고, 다시 넣는 메시지는 받은 순서대로 들어가 같은 대화
+  순서 잠금을 지난다. 한계: 한 대화의 앞 메시지가 `pending` 인 동안 뒤 메시지가 먼저 처리될 수 있다. 이 게이트웨이 프로세스가
+  처음 큐에 넣은 뒤 한 시간이 지나도 `pending` 인 메시지 (`PENDING_MAX_AGE_S` — 받은 시각이 아니라 처음 넣은 시각부터 잰다.
+  오래 내려가 있었어도 기동은 pending 메시지를 한 번씩 다시 보내, control plane 이 이미 받은 메시지는 감시가 걸린다) 는 다시 보내지 않고 재처리 전에 실패로 닫는다 (ERROR
+  `channel message pending too long, closed`, `error_code` `TO_001`, `inbound`/`failed` 로 센다). 안내는 8 과 같은 규칙
+  (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보낸다. 닫기를 기록하지 못하면 아무것도 보내지
+  않고 다음 주기에 다시 닫는다. 그 사이 다른 처리가 끝낸 메시지는 그대로 둔다 (닫기는 아직 `pending` 인 행만 바꾼다). 재처리 한 주기의 실패 (저장소를 읽지 못함) 는 WARN (`channel pending messages not
+  retried`) 으로 남기고 감시 루프는 계속 돈다. 메시지는 control plane 에서
   **멱등** 이다: `message_id` 가 플랫폼 메시지에서 유도되므로 다시 보내면 이미 있는 턴으로 답이 오고 run (또는
   direct 태스크) 이 두 번 뜨지 않는다. 대화 → 세션 매핑은 메시지를 보내기 전에 쓴다. 매핑을 쓰지 못하거나 메시지가
   들어간 뒤 감시 (아래) 를 기록하지 못하면 메시지를 `pending` 으로 둔다 (ERROR `channel session not recorded,
-  message left pending` / `channel delivery not recorded, message left pending`). 다음 재시작이 같은 세션에 다시 보낸다.
+  message left pending` / `channel delivery not recorded, message left pending`). 다음 재처리 주기가 같은 세션에 다시 보낸다.
 - **재시도.** 세션 만들기와 메시지 보내기는 retryable 실패를 카테고리와 무관하게 재시도한다 (세 번 — `message_id` 가 반복을
   안전하게 한다. 응답을 잃은 시도가 만든 세션은 빈 채 남는다). 다 쓰면 메시지는 `pending` 으로 남는다 (8). 응답 · 안내 전송은 재시도하지 않는다. 응답 실패는
   로그와 지표 (`outbound`/`failed`) 로 남고, 처리한 메시지를 되돌리지 않는다.
@@ -449,7 +459,8 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
 - 끝난 행은 정리한다: 시작 직후와 이후 한 시간마다 7일이 지난 행을 지운다 — `done` inbox 행, `sent` / `failed` /
   `closed` run 전달 행, `sent` / `failed` 게이트 알림 (아직 지켜보는 run 의 알림은 남긴다), `sent` / `failed` / `closed` 턴 감시 행, 7일 동안 쓰이지 않은 `sessions` 매핑 행
   (그 대화의 다음 메시지는 새 세션을 연다). 7일보다 오래 `pending` 으로 남은 메시지가 있으면 run 전달 · 턴 감시 행을 지우지 않는다 —
-  재시작이 같은 `message_id` 로 다시 보내기 때문이다. `pending` · `watching` · `retry` · `sending` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
+  기동이 같은 `message_id` 로 다시 보내기 때문이다. 도는 게이트웨이는 처음 큐에 넣은 뒤 한 시간이 지난 메시지를 닫으므로
+  (pending 복구) 그런 메시지는 그보다 오래 내려가 있었거나 닫기를 기록하지 못한 게이트웨이에만 남는다. `pending` · `watching` · `retry` · `sending` 행은 지우지 않는다. 7일은 플랫폼 재전달 창
   (Slack 봉투 재시도는 몇 분, Telegram 은 확인한 update 를 다시 주지 않고 확인 안 된 것도 최대 24시간만 둔다) 보다
   길어 지운 키의 메시지는 다시 오지 않는다. 그 창을 넘는 재전달은 새 메시지로 처리된다 (보장 밖).
 - `aaestro validate` 는 아직 채널 선언을 검사하지 않는다. 잘못된 선언은 게이트웨이가 기동 때 읽고
