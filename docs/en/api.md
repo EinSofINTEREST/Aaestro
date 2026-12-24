@@ -2397,6 +2397,7 @@ In registry mode:
   route answers the same `401` with `MEM_001`, whatever the body contains. The only route open
   without identity is `GET /v1/health` (liveness only); the API documentation paths are not served.
   Unknown routes (`404`) and methods (`405`) are answered before identity: `405` in the typed error shape (`VAL_002`), `404` as the plain, code-less default response (`{"detail":"Not Found"}`), the same as the control plane and agentd.
+- **Request bodies are capped at 1 MiB** (`MAX_BODY_BYTES`), on every route that takes one, operator routes included. The cap is checked after the credential and before the body is parsed: a larger declared `Content-Length` is refused without reading the body, and a body without one is refused as soon as what was read passes the cap — `413` with `VAL_002` and `connection: close`. A caller without a credential gets `401` first, whatever the size. For an identified agent the refusal (and an unreadable UTF-8 body) is audited and counted like any malformed body: one `undeclared` / `failed` line.
 - **Request bodies reject unknown keys** (`400` with `VAL_002`; the received value is not echoed). A typo in a
   narrowing field such as `spaces` or `kinds` is refused, not silently widened. **Deploy order:** start the
   Memory Service before (or together with) the agents — a newer agentd may send a field an older Memory

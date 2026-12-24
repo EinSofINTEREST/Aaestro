@@ -29,6 +29,7 @@ from pydantic import AfterValidator, BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aaestro.access.model import target_is_valid
+from aaestro.body_limit import read_capped
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.identifiers import identifier_problem
 from aaestro.core.manifest import MemoryMode
@@ -190,6 +191,10 @@ class LatestRequest(BaseModel):
 MAX_REASON_CHARS = 500
 """운영자 조작 사유의 상한 — 기록에만 남고 로그 · 에러에는 싣지 않는다."""
 
+# 본문 상한 (바이트) — 항목 content 8 KiB 의 JSON 이스케이프 (바이트당 최대 6) 와 질의에 넉넉하다.
+# control plane 의 DEFAULT_BODY_LIMIT 와 같은 값 — 그 모듈은 control plane 의존이라 import 불가
+MAX_BODY_BYTES = 1024 * 1024
+
 
 class TombstoneRequest(BaseModel):
     """운영자의 비활성화 · 복원 요청 — 왜 했는지만 싣는다."""
@@ -334,6 +339,8 @@ def create_app(
                 # 자격이 없는 서비스도 같은 거절 — 관리 라우트가 닫혔는지 드러내지 않는다
                 if not admin_token or not compare_digest(presented.encode(), admin_token.encode()):
                     raise unauthorized("operator credential is not recognised")
+                # 자격 확인 뒤, 파싱 전에 상한 — 넘으면 끝까지 읽지 않고 413 (02 API Rules 7)
+                await read_capped(request, MAX_BODY_BYTES)
                 return await parse_and_run(request)
 
             return operator_then_run
@@ -469,6 +476,7 @@ def create_app(
                     )
                 request.state.presented = presented
                 request.state.declared = declared
+                await read_capped(request, MAX_BODY_BYTES)
                 return await parse_and_run(request)
 
             return admit_then_run
@@ -483,8 +491,9 @@ def create_app(
         (09 Access Enforcement 6).
         """
         declared: AccessToken | None = getattr(request.state, "declared", None)
-        if declared is not None:
-            op = request.url.path.rsplit("/", 1)[-1]
+        op = request.url.path.rsplit("/", 1)[-1]
+        # 연산 어휘 (09 메트릭 op) 밖의 경로 (``GET /v1/spaces``) 는 거절도 남기지 않는다
+        if declared is not None and op in RECORDED_OPS:
             await on_worker(pool, service.record_malformed, declared, op=op)
         problem = request_validation_error(err)
         return JSONResponse(
@@ -502,6 +511,13 @@ def create_app(
         problem = unroutable_problem(err)
         if problem is None:
             return await http_exception_handler(request, err)
+        # 신원이 확인된 요청의 본문 거절 (413 · 깨진 UTF-8 400) 도 깨진 JSON 과 같은 감사 줄 하나다.
+        # 운영자 라우트는 ``declared`` 가 없어 깨진 JSON 처럼 남기지 않는다
+        declared: AccessToken | None = getattr(request.state, "declared", None)
+        op = request.url.path.rsplit("/", 1)[-1]
+        # 연산 어휘 (09 메트릭 op) 밖의 경로 (``GET /v1/spaces``) 는 거절도 남기지 않는다
+        if declared is not None and op in RECORDED_OPS:
+            await on_worker(pool, service.record_malformed, declared, op=op)
         return JSONResponse(
             status_code=err.status_code,
             content=problem.payload().model_dump(mode="json"),
