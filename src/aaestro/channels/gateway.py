@@ -97,6 +97,21 @@ def _signature(gate: dict[str, Any]) -> str:
     return f"{gate.get('node_id')}|{gate.get('iteration')}|{gate.get('requested_at')}"
 
 
+def _truncated(text: str, fits: Callable[[str], bool]) -> str:
+    """``text`` as is when it fits, else its longest prefix that fits together with the mark."""
+    if fits(text):
+        return text
+    # 어댑터가 다시 자르면 표시가 사라진다 — 표시까지 들어가는 가장 긴 접두사 (이진 탐색)
+    low, high = 0, len(text)
+    while low < high:
+        mid = (low + high + 1) // 2
+        if fits(text[:mid] + TRUNCATED_MARK):
+            low = mid
+        else:
+            high = mid - 1
+    return text[:low] + TRUNCATED_MARK
+
+
 class Gateway:
     """Runs one channel declaration over one adapter.
 
@@ -539,18 +554,7 @@ class Gateway:
         if value is None:
             return RESULT_MISSING_NOTICE
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        fits = self._adapter.fits
-        if fits(text):
-            return text
-        # 어댑터가 다시 자르면 표시가 사라진다 — 표시까지 들어가는 가장 긴 접두사 (이진 탐색)
-        low, high = 0, len(text)
-        while low < high:
-            mid = (low + high + 1) // 2
-            if fits(text[:mid] + TRUNCATED_MARK):
-                low = mid
-            else:
-                high = mid - 1
-        return text[:low] + TRUNCATED_MARK
+        return _truncated(text, self._adapter.fits)
 
     async def _ready_deployments(self, graph: str) -> list[str]:
         items = await retrying(
@@ -627,9 +631,8 @@ class Gateway:
 
     async def _reply(self, message: InboundMessage, value: Any, log: Any) -> None:
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        outbound = OutboundMessage(
-            chat=message.chat, reply_to=message.reply_to, text=text[:MAX_REPLY_CHARS]
-        )
+        text = _truncated(text, lambda t: len(t) <= MAX_REPLY_CHARS and self._adapter.fits(t))
+        outbound = OutboundMessage(chat=message.chat, reply_to=message.reply_to, text=text)
         try:
             await self._adapter.send(outbound)
         except Exception as err:  # noqa: BLE001 — 플랫폼마다 예외가 다르다, 응답 실패는 입력 처리를 되돌리지 않는다
