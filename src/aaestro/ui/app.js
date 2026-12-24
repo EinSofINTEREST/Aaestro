@@ -68,6 +68,7 @@ const showSession = (user, role = null) => {
   $("#session-user").textContent = user || "";
   // 계정 탭은 운영자 권한이 확인된 연결 (connect 성공) 에서만 보인다
   if (!user || role === "user") showAccountsTab(false);
+  if (!user) clearMaterials(); // 세션이 끝나면 앞 사용자의 재료 · 빌드 상태를 남기지 않는다
 };
 // 가입 계정은 자기 카탈로그와 저작 화면만 읽는다.
 const userSession = async () => {
@@ -649,20 +650,33 @@ async function validateAgent(doc) {
   catch (err) { showApiFindings("#agent-findings", err); return false; }
 }
 $("#agent-validate").addEventListener("click", () => validateAgent());
-$("#agent-load").addEventListener("click", async () => {
-  const name = $("#agent-load-select").value;
-  if (!name) return;
-  try { const doc = await api.agent(name); doc.metadata.version = bumpPatch(doc.metadata.version); showAgent(doc); status(`${name} 불러옴 (patch 버전 올림)`); }
-  catch (err) { report(err); }
-});
-$("#agent-new").addEventListener("click", () => {
-  loadedAgent = null;
-  // 재료 폼은 저장된 에이전트에 묶인다 — 이전 에이전트의 행이 새 키로 제출되지 않게 비운다
+// 재료 폼은 저장된 에이전트에 묶인다 — 이전 에이전트의 행이 새 키로 제출되지 않게 비운다.
+// 세대를 올려 비우기 전에 시작한 재료 · 빌드 응답이 화면을 덮지 못하게 한다
+let agentGeneration = 0;
+function clearMaterials() {
+  agentGeneration++;
   $("#agent-materials tbody").replaceChildren();
   $("#material-findings").replaceChildren();
   $("#image-status").textContent = "빌드 상태를 보려면 재료를 불러오세요";
   $("#image-status").className = "muted";
   $("#image-log").hidden = true;
+}
+$("#agent-load").addEventListener("click", async () => {
+  const name = $("#agent-load-select").value;
+  if (!name) return;
+  const gen = ++agentGeneration; // 더 늦게 누른 불러오기 · 새로 만들기가 이기도록 낡은 응답은 버린다
+  try {
+    const doc = await api.agent(name);
+    if (gen !== agentGeneration) return;
+    doc.metadata.version = bumpPatch(doc.metadata.version);
+    $("#agent-findings").replaceChildren(); // 앞 에이전트의 검증 결과도 남기지 않는다
+    clearMaterials(); // 재료는 저장된 버전에 묶인다 — 앞 에이전트의 행을 남기지 않는다
+    showAgent(doc); status(`${name} 불러옴 (patch 버전 올림)`); }
+  catch (err) { report(err); }
+});
+$("#agent-new").addEventListener("click", () => {
+  loadedAgent = null;
+  clearMaterials();
   agentForm.reset();
   selectValues(agentForm.group, [""]);
   selectValues(agentForm.promptset, [versionsOf("promptsets")[0]?.[0] ?? ""]); // 처음 열었을 때처럼 첫 옵션
@@ -696,6 +710,7 @@ $("#agent-delete").addEventListener("click", async () => {
     status(`삭제됨: ${name}${kept}`);
     // 지운 에이전트의 선언만 버린다 — 다른 이름을 지웠다면 쥐고 있는 원본은 그대로다
     if (loadedAgent?.metadata?.name === name) loadedAgent = null;
+    if (agentName() === name) clearMaterials(); // 지운 에이전트의 재료 · 빌드 상태
     refreshAgentHidden(); // 이름 칸이 가리키던 선언이 지워졌다 — 원본을 다시 고른다
     await loadCatalog();
   } catch (err) { report(err); }
@@ -767,9 +782,13 @@ function showImage(record) {
 // 방금 성공한 재료 저장이 실패처럼 보인다. 라우트 부재는 구조화 에러 코드가 없는 404 다
 const buildSurfaceClosed = (err) => err instanceof ApiError && err.status === 404 && !err.code;
 
-async function refreshImage(name) {
-  try { const record = await api.image(name); showImage(record); return record; }
-  catch (err) {
+async function refreshImage(name, gen) {
+  try {
+    const record = await api.image(name);
+    if (gen !== agentGeneration) return null; // 에이전트가 바뀌었다 — 화면을 건드리지 않는다
+    showImage(record); return record;
+  } catch (err) {
+    if (gen !== agentGeneration) return null;
     if (buildSurfaceClosed(err)) {
       $("#image-status").textContent = "빌드 표면이 꺼져 있습니다 (build_store 미설정)";
       $("#image-status").className = "muted";
@@ -799,14 +818,16 @@ async function savedVersionOrRefuse(name) {
 $("#materials-load").addEventListener("click", async () => {
   const name = agentName();
   if (!name) return status("에이전트 이름을 먼저 적거나 불러오세요", true);
-  if (!(await savedVersionOrRefuse(name))) return;
+  const gen = agentGeneration;
+  if (!(await savedVersionOrRefuse(name)) || gen !== agentGeneration) return;
   try {
     const found = await api.materials(name);
+    if (gen !== agentGeneration) return;
     $("#agent-materials tbody").replaceChildren();
     Object.entries(found.files).forEach(([path, content]) => addMaterialRow(path, content));
     showMaterialProblems();
     status(`${name}@${found.version} 재료 ${Object.keys(found.files).length}개`);
-    await refreshImage(name);
+    await refreshImage(name, gen);
   } catch (err) { report(err); }
 });
 
@@ -815,8 +836,9 @@ materialsForm.addEventListener("submit", async (event) => {
   const name = agentName();
   if (!name) return status("에이전트 이름을 먼저 적거나 불러오세요", true);
   if (!showMaterialProblems()) return;
+  const gen = agentGeneration;
   const version = await savedVersionOrRefuse(name);
-  if (!version) return;
+  if (!version || gen !== agentGeneration) return;
   const rows = materialRows();
   try {
     if (rows.length === 0) {
@@ -828,20 +850,23 @@ materialsForm.addEventListener("submit", async (event) => {
       const saved = await api.saveMaterials(name, Object.fromEntries(rows));
       status(`재료 저장됨: ${name}@${saved.version} (${Object.keys(saved.files).length}개)`);
     }
-    await refreshImage(name);
+    await refreshImage(name, gen);
     checkDeployable(); // 재료가 생기면 이 에이전트를 쓰는 그래프는 굽기 전까지 배포할 수 없다
-  } catch (err) { showApiFindings("#material-findings", err); report(err); }
+  } catch (err) { if (gen === agentGeneration) showApiFindings("#material-findings", err); report(err); }
 });
 
 $("#image-build").addEventListener("click", async () => {
   const name = agentName();
   if (!name) return status("에이전트 이름을 먼저 적거나 불러오세요", true);
-  if (!(await savedVersionOrRefuse(name))) return;
+  const gen = agentGeneration;
+  if (!(await savedVersionOrRefuse(name)) || gen !== agentGeneration) return;
   try {
-    showImage(await api.buildImage(name));
+    const submitted = await api.buildImage(name);
+    if (gen !== agentGeneration) return;
+    showImage(submitted);
     status(`빌드 제출: ${name}`);
     const tick = async () => {
-      const record = await refreshImage(name);
+      const record = await refreshImage(name, gen); // 에이전트가 바뀌면 null — 폴링도 멈춘다
       if (record && record.status === "building") setTimeout(tick, 2000);
       else if (record) { status(`${name} 빌드: ${record.status}`, record.status === "failed"); checkDeployable(); }
     };

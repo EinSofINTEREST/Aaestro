@@ -190,6 +190,11 @@ the agent, then save and build the new materials. When a graph already reference
 change both together through `PUT /v1/declarations` (both already exist), because saving either one alone breaks
 the reference.
 
+Loading another agent, **새로 만들기**, deleting the agent on screen and logging out all empty the
+material rows and the build status, and a slower response of the agent you left never repaints them.
+Materials of a loaded agent are not filled in for you — load is a patch bump, so save first, then
+press **재료 불러오기**.
+
 ### 배포 — containers
 
 Pick a graph, press **배포**, and the row appears with each agent's container id, ports, and

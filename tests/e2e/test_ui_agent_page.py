@@ -10,7 +10,9 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import re
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -112,6 +114,10 @@ class Fake:
         self.fail_put = 0
         self.fail_validate = 0
         self.reloads = 0
+        self.materials = {}  # 이름 → 파일. 여기 있는 에이전트만 재료 · 이미지를 답한다 (#1179)
+        self.material_writes = []  # (method, name) — PUT · DELETE 기록
+        self.held = {}  # 경로 → 붙잡아 둔 route (낡은 응답 시험)
+        self.hold_paths = set()
 
     def handle(self, route):
         req = route.request
@@ -119,6 +125,10 @@ class Fake:
         method = req.method
         self.log.append(f"{method} {path}")
         body = json.loads(req.post_data) if req.post_data else None
+        if path in self.hold_paths and method == "GET":
+            self.hold_paths.discard(path)
+            self.held[path] = route
+            return None
 
         def ok(payload, status=200):
             route.fulfill(
@@ -132,6 +142,8 @@ class Fake:
 
         if path == "/v1/health":
             return ok({"status": "ok"})
+        if path == "/v1/logout":
+            return ok(None, 204)
         if path == "/v1/graphs":
             return ok(
                 {
@@ -254,7 +266,19 @@ class Fake:
             if method == "DELETE":
                 self.agents.pop(name, None)
                 return ok(None, 204)
-        if path.endswith("/image") or path.endswith("/materials"):
+        m = re.fullmatch(r"/v1/agents/([^/]+)/(image|materials)", path)
+        if m:
+            name, kind = m.groups()
+            if method in ("PUT", "DELETE"):
+                self.material_writes.append((method, name))
+            if name in self.materials and method == "GET":
+                if kind == "image":
+                    return ok({"status": "built", "image": f"aaestro/agent-{name}:0.2.0"})
+                return ok({"version": "0.2.0", "files": self.materials[name]})
+            if name in self.materials and method == "POST":
+                return ok({"status": "building", "image": f"aaestro/agent-{name}:0.2.0"}, 202)
+            if name in self.materials:
+                return ok({"version": "0.2.0", "files": self.materials[name]})
             return ok({"detail": "Not Found"}, 404)
         return ok({"detail": f"unhandled {method} {path}"}, 404)
 
@@ -287,7 +311,17 @@ class Ui:
                 self.errors.append(f"console.{m.type}: {m.text}") if m.type == "error" else None
             ),
         )
-        page.on("dialog", lambda d: d.accept(self.answer) if d.type == "prompt" else d.accept())
+        self.refuse_confirm = False
+        page.on(
+            "dialog",
+            lambda d: (
+                d.dismiss()
+                if self.refuse_confirm
+                else d.accept(self.answer)
+                if d.type == "prompt"
+                else d.accept()
+            ),
+        )
         types = {
             "index.html": "text/html",
             "app.js": "text/javascript",
@@ -758,3 +792,98 @@ def test_a_server_agent_without_declarations_outside_the_form_shows_no_block(ui)
     ui.load("plain")
 
     ui.page.wait_for_function("() => document.querySelector('#agent-hidden').hidden")
+
+
+# --- 재료 패널은 에이전트에 묶인다 (#1179) ------------------------------------------
+
+
+def shot(page, width, state):
+    folder = os.environ.get("AAESTRO_E2E_SCREENSHOTS")
+    if folder:
+        Path(folder).mkdir(parents=True, exist_ok=True)
+        page.set_viewport_size({"width": width, "height": 900})
+        page.locator("#materials-form").screenshot(
+            path=str(Path(folder) / f"materials-{width}-{state}.png")
+        )
+
+
+def show_materials_of(ui, name):
+    """name 을 불러와 폼 버전을 저장 버전으로 맞추고 재료를 불러온다."""
+    ui.fake.materials[name] = {"src/agent.py": f"# {name}"}
+    ui.load(name)
+    ui.page.fill("#agent-form [name=version]", "0.2.0")
+    ui.page.click("#materials-load")
+    ui.page.wait_for_function(
+        "() => document.querySelector('#image-status').textContent.includes('built')"
+    )
+    assert ui.page.locator("#agent-materials tbody tr").count() == 1
+
+
+def test_loading_another_agent_empties_the_materials_panel(ui):
+    show_materials_of(ui, "rich")
+    ui.page.evaluate(
+        "() => document.querySelector('#material-findings').append(document.createElement('li'))"
+    )
+    ui.page.evaluate(
+        "() => document.querySelector('#agent-findings').append(document.createElement('li'))"
+    )
+    shot(ui.page, 1440, "a")
+
+    ui.load("plain")
+
+    assert ui.page.locator("#agent-findings li").count() == 0
+    assert ui.page.locator("#agent-materials tbody tr").count() == 0
+    assert ui.page.locator("#material-findings li").count() == 0
+    assert "built" not in ui.page.inner_text("#image-status")
+    assert not ui.page.is_visible("#image-log")
+    shot(ui.page, 1440, "b")
+    shot(ui.page, 390, "b")
+
+
+def test_saving_materials_after_loading_another_agent_does_not_send_the_old_files(ui):
+    show_materials_of(ui, "rich")
+    ui.load("plain")
+    ui.page.fill("#agent-form [name=version]", "0.2.0")
+    ui.refuse_confirm = True  # 빈 행이면 비우기 confirm 이 뜬다 — 거절
+
+    ui.page.click("#materials-form button[type=submit]")
+    ui.page.wait_for_timeout(500)
+
+    assert ui.fake.material_writes == []
+
+
+def test_a_slow_agent_response_does_not_overwrite_the_later_load(ui):
+    path = "/v1/agents/rich"
+    ui.fake.hold_paths.add(path)
+    ui.page.evaluate(
+        "() => { const s = document.querySelector('#agent-load-select');"
+        " s.value = 'rich'; document.querySelector('#agent-load').click(); }"
+    )
+    for _ in range(100):
+        if path in ui.fake.held:
+            break
+        ui.page.wait_for_timeout(50)
+    assert path in ui.fake.held
+
+    ui.load("plain")
+    ui.fake.handle(ui.fake.held[path])  # 낡은 rich 응답을 이제 푼다
+    ui.page.wait_for_timeout(500)
+
+    assert ui.page.input_value("#agent-form [name=name]") == "plain"
+
+
+def test_a_build_poll_does_not_paint_after_switching_agents(ui):
+    show_materials_of(ui, "rich")
+    ui.page.click("#image-build")
+    ui.load("plain")
+    ui.page.wait_for_timeout(1500)  # 첫 tick (1초) 이 지난다
+
+    assert "built" not in ui.page.inner_text("#image-status")
+
+
+def test_ending_the_session_empties_the_materials_panel(ui):
+    show_materials_of(ui, "rich")
+    ui.page.evaluate("() => document.querySelector('#logout').click()")
+    ui.page.wait_for_function("() => document.querySelector('#agent-materials tbody tr') === null")
+
+    assert "built" not in ui.page.inner_text("#image-status")
