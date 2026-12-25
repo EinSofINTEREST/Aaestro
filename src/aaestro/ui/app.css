@@ -69,7 +69,7 @@ td textarea { width: 100%; box-sizing: border-box; min-height: 5rem; font-family
 #external-approvals { margin-bottom: 1.5rem; }
 #pending-asks, #pending-grants { margin-bottom: 1.5rem; }
 #pending-asks h2, #pending-grants h2 { margin-bottom: .3rem; }
-#pending-asks-error, #pending-grants-error { color: #b00020; font-weight: 600; }
+#pending-asks-error, #pending-grants-error, #pending-grants-decision-error { color: #b00020; font-weight: 600; }
 #pending-asks-error:empty, #pending-asks-note:empty, #pending-grants-error:empty, #pending-grants-note:empty { display: none; }
 .pending-grant-item p { margin: .5rem 0; overflow-wrap: anywhere; }
 .pending-ask-item { overflow-wrap: anywhere; }

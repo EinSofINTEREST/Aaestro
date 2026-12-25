@@ -1138,10 +1138,11 @@ class AccessRegistry:
 
         승인할 수 있는 마지막 시각은 요청 TTL 끝과 물어보기 상한 중 이른 쪽이다.
         """
-        now = self.clock()
+        rules = self.store.pending_rules()
+        now = self.clock()  # 읽기가 기다린 만큼 지난 시각으로 판정한다
         return [
             (rule, self.approve_until(rule))
-            for rule in self.store.pending_rules()
+            for rule in rules
             if rule.expires_at is not None and self._pending_alive(rule, now)
         ]
 

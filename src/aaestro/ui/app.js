@@ -32,6 +32,8 @@ const clientWith = (token) => {
   return client;
 };
 let api = clientWith(sessionStorage.getItem("aaestro.token"));
+// 권한 조회 순번 — 같은 에이전트를 다시 부르면 앞선 응답은 버린다 (loadAccess)
+let accessSequence = 0;
 const status = (text, failed = false) => {
   const line = $("#status");
   line.textContent = text;
@@ -73,6 +75,7 @@ const showSession = (user, role = null) => {
 };
 // 가입 계정은 자기 카탈로그와 저작 화면만 읽는다.
 const userSession = async () => {
+  clearAccess();
   $("#health").textContent = "로그인됨 (일반 사용자)";
   $("#health").className = "status-ready";
   try { await loadCatalog(); }
@@ -125,6 +128,7 @@ const forgetToken = () => {
   sessionStorage.removeItem("aaestro.token");
   $("#token").value = "";
   api = clientWith(null);
+  clearAccess();
 };
 
 const LOGIN_BUSY = "login busy, retry shortly";
@@ -219,6 +223,7 @@ async function startSession() {
 async function connect() {
   // 기다리는 사이 클라이언트가 바뀌면 (토큰 교체 · 로그인) 이 연결의 결과는 새 연결의 표시를 덮지 않는다
   const client = api;
+  clearAccess(); // 앞 연결의 규칙 표 · 승인 버튼을 새 연결 아래 남기지 않는다
   try {
     await client.health();
     await client.graphs(); // 인증이 걸린 첫 호출 — 토큰이 틀리면 여기서 401
@@ -297,7 +302,9 @@ async function loadCatalog() {
   $("#catalog-problems").replaceChildren(...problems.map(problemItem),
     ...warnings.map((warning) => el("li", { className: "warning", textContent: `경고 — ${warning}` })));
 
+  const accessShown = $("#access-agent").value;
   fillSelect("#access-agent", agents.items.map((a) => [a.name, `${agentShown(a.name)}@${a.version}`]));
+  if ($("#access-agent").value !== accessShown) clearAccess(); // 이벤트 없이 선택이 바뀌었다
   fillSelect("#agent-load-select", agents.items.map((a) => [a.name, `${agentShown(a.name)}@${a.version}`]));
   fillSelect("#graph-load-select", graphs.items.map((g) => [g.name, `${graphShown(g.name)}@${g.version}`]));
   fillSelect("#deploy-graph", graphs.items.map((g) => [g.name, `${graphShown(g.name)}@${g.version}`]));
@@ -1459,6 +1466,12 @@ const grantMessages = {
 
 // 처리 중인 부여 — 카드와 규칙 표의 버튼이 같은 rule_id 로 묶여, 어느 쪽에서 눌러도 요청은 하나다
 const grantBusy = new Set();
+// 결정 오류는 다음 결정 시도나 닫기까지 남는다 — 목록 오류 (#pending-grants-error) 는 다음 목록 성공이 지운다
+const showDecisionError = (text) => {
+  $("#pending-grants-decision-error-text").textContent = text;
+  $("#pending-grants-decision-error").hidden = !text;
+};
+$("#pending-grants-decision-dismiss").addEventListener("click", () => showDecisionError(""));
 const grantButtonsOf = (ruleId) => [...document.querySelectorAll("button[data-rule-id]")]
   .filter((button) => button.dataset.ruleId === ruleId);
 
@@ -1469,7 +1482,7 @@ async function decideGrant(verdict, rule) {
   if (pendingStale(client, generation) || grantBusy.has(rule.rule_id)) return;
   grantBusy.add(rule.rule_id);
   grantButtonsOf(rule.rule_id).forEach((button) => { button.disabled = true; });
-  $("#pending-grants-error").textContent = "";
+  showDecisionError("");
   $("#pending-grants-note").textContent = "";
   try {
     let note = "";
@@ -1485,7 +1498,7 @@ async function decideGrant(verdict, rule) {
       else if (missing === "rule") note = "이미 사라진 부여입니다 — 목록을 새로 고쳤습니다";
       else {
         // 네트워크 · 그 밖의 실패는 카드를 남기고 표시만 한다
-        $("#pending-grants-error").textContent = err.message;
+        showDecisionError(`${rule.target} (${rule.rule_id}): ${err.message}`);
         return;
       }
     }
@@ -1524,7 +1537,7 @@ function grantCard(item) {
     el("p", {}, ["승인 마감: " + when(item.approve_until) + " · ", countdown]),
     el("div", { className: "actions" }, buttons),
   ]);
-  return { card, countdown };
+  return { card, countdown, until: item.approve_until };
 }
 
 async function loadPendingGrants(force = false) {
@@ -1545,6 +1558,7 @@ async function loadPendingGrants(force = false) {
     for (const [index, item] of grants.entries()) {
       if (!grantCards.has(item.rule_id)) grantCards.set(item.rule_id, grantCard(item));
       const entry = grantCards.get(item.rule_id);
+      entry.until = item.approve_until;
       entry.countdown.textContent = remaining(item.approve_until);
       if (list.children[index] !== entry.card) list.insertBefore(entry.card, list.children[index] || null);
     }
@@ -1556,25 +1570,60 @@ async function loadPendingGrants(force = false) {
     if (accessOff(err)) {
       $("#pending-grants-list").replaceChildren();
       grantCards.clear();
+      $("#pending-grants-error").textContent = "";
     } else $("#pending-grants-error").textContent = err.message;
   } })();
   grantLoad = load;
   try { await load; } finally { if (grantLoad === load) grantLoad = null; }
 }
-function tickPendingGrants() { if (hasSession() && pendingVisible()) loadPendingGrants(); }
+// 탭을 연 채 승인 마감이 지난 대기를 클라이언트 시계로 닫는다 — 목록 조회가 실패하는 동안에도.
+// 카드는 버튼만 끄고 (다음 목록 성공이 빼거나 갱신한다), 규칙 표 행은 loadAccess 의 lapsed 와 같은 표시로
+function expireLapsedRules() {
+  const now = Date.now() / 1000;
+  for (const entry of grantCards.values()) {
+    entry.countdown.textContent = remaining(entry.until);
+    if (entry.until > now) continue;
+    entry.card.querySelectorAll("button[data-rule-id]").forEach((button) => { button.disabled = true; });
+  }
+  for (const row of document.querySelectorAll("#access-rules tbody tr[data-approve-until]")) {
+    if (Number(row.dataset.approveUntil) > now) continue;
+    delete row.dataset.approveUntil;
+    const [state, actions] = [...row.children].slice(-2);
+    state.textContent = "expired";
+    state.className = "rule-expired";
+    actions.replaceChildren();
+  }
+}
+function tickPendingGrants() {
+  if (!hasSession() || !pendingVisible()) return;
+  expireLapsedRules();
+  loadPendingGrants();
+}
 setInterval(tickPendingGrants, 2000);
 document.querySelector("#tabs button[data-tab=access]").addEventListener("click", tickPendingGrants);
+
+// 앞 연결 · 앞 에이전트의 권한 화면을 비운다. 늦은 응답은 loadAccess 의 검사가 버린다
+function clearAccess() {
+  for (const id of ["#access-declared", "#access-rules", "#access-denials"]) $(`${id} tbody`).replaceChildren();
+  $("#access-ceilings").textContent = "";
+  $("#access-off").hidden = true;
+}
 
 async function loadAccess() {
   const name = $("#access-agent").value;
   if (!name) return;
+  const sequence = ++accessSequence;
+  const client = api;
+  const stale = () => sequence !== accessSequence || client !== api || name !== $("#access-agent").value;
   let view;
   try {
-    view = await api.accessAgent(name);
+    view = await client.accessAgent(name);
   } catch (err) {
+    if (stale()) return;
     if (accessOff(err)) { $("#access-off").hidden = false; return; }
     return report(err);
   }
+  if (stale()) return;
   $("#access-off").hidden = true;
   $("#access-declared tbody").replaceChildren(...view.declared.map((permission) => el("tr", {}, [
     el("td", { textContent: permission.kind }),
@@ -1593,7 +1642,7 @@ async function loadAccess() {
     const waiting = rule.effect === "pending" && state === "active" && !lapsed;
     const shown = lapsed ? "expired" : waiting ? "pending" : state;
     const buttons = waiting ? grantButtons(rule) : [];
-    return el("tr", { id: `rule-${rule.rule_id}` }, [
+    const row = el("tr", { id: `rule-${rule.rule_id}` }, [
       el("td", { textContent: rule.effect }),
       el("td", { textContent: rule.kind }),
       el("td", { textContent: rule.target }),
@@ -1607,6 +1656,10 @@ async function loadAccess() {
         textContent: rule.effect === "deny" ? "되돌리기" : "끝내기", onclick: () => lift(rule),
       })] : []),
     ]);
+    if (waiting && rule.approve_until !== null && rule.approve_until !== undefined) {
+      row.dataset.approveUntil = String(rule.approve_until);
+    }
+    return row;
   }));
   $("#access-ceilings").textContent = view.ceilings.length
     ? JSON.stringify(view.ceilings, null, 2)
@@ -1640,7 +1693,7 @@ async function lift(rule) {
 }
 
 $("#access-form").addEventListener("submit", (event) => { event.preventDefault(); loadAccess(); });
-$("#access-agent").addEventListener("change", loadAccess);
+$("#access-agent").addEventListener("change", () => { clearAccess(); loadAccess(); });
 document.querySelector("#tabs button[data-tab=access]").addEventListener("click", loadAccess);
 
 // --- 계정 (#1106) — 초대 코드와 가입 계정. 운영자 경로, 계정 저장소가 없으면 라우트가 없다 (404) -----
@@ -1660,6 +1713,7 @@ function showAccountsTab(visible) {
   pendingCards.clear();
   grantLoad = null;
   grantCards.clear();
+  showDecisionError("");
   $("#pending-grants-list").replaceChildren();
   $("#pending-grants-note").textContent = "";
   $("#pending-grants-error").textContent = "";

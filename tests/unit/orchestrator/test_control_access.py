@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 from pathlib import Path
 
 import httpx
@@ -810,6 +811,24 @@ async def test_pending_grants_lists_live_ones_with_their_approve_deadline(user_a
     await user_api.delete(f"/v1/access/rules/{rule.rule_id}", headers=bearer(CONTROL))
     again = await user_api.get("/v1/access/pending-grants", headers=bearer(CONTROL))
     assert again.json() == {"pending_grants": []}
+
+
+async def test_pending_grants_read_the_store_off_the_event_loop(user_api, registry, monkeypatch):
+    """UI 가 2초마다 부르는 목록 — 잠금 · SQLite 읽기가 이벤트 루프를 세우지 않는다."""
+    loop_thread = threading.get_ident()
+    seen: list[int] = []
+    read = registry.pending_grants
+
+    def observed() -> list:
+        seen.append(threading.get_ident())
+        return read()
+
+    monkeypatch.setattr(registry, "pending_grants", observed)
+
+    response = await user_api.get("/v1/access/pending-grants", headers=bearer(CONTROL))
+
+    assert response.status_code == 200
+    assert seen and loop_thread not in seen
 
 
 @pytest.mark.parametrize("who", ["steward", "enforcer", "wrong", "none"])

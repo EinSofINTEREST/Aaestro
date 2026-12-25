@@ -524,6 +524,22 @@ def test_pending_grants_leave_out_expired_and_closed_records(registry, steward, 
     assert registry.pending_grants() == []
 
 
+def test_pending_grants_judge_liveness_after_the_read(registry, steward, clock, monkeypatch):
+    """읽기가 마감을 넘겨 기다리면 그 사이 만료된 대기를 내지 않는다 — 시계는 읽은 뒤에 잰다."""
+    grant(registry, steward)
+    assert len(registry.pending_grants()) == 1  # 시계가 멈춰 있으면 살아 있는 대기다
+    read = registry.store.pending_rules
+
+    def slow_read():  # 읽는 동안 마감이 지난다
+        rules = read()
+        clock.now += registry.ask_timeout_s + 1
+        return rules
+
+    monkeypatch.setattr(registry.store, "pending_rules", slow_read)
+
+    assert registry.pending_grants() == []
+
+
 def test_sqlite_pending_rules_are_open_pending_ones_oldest_first(tmp_path):
     store = SqliteAccessStore(tmp_path / "a.db")
     later = _pending_rule().__class__(

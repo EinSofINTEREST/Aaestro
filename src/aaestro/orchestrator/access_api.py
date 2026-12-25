@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Annotated, Any, ClassVar, Literal
@@ -708,10 +709,11 @@ def _mount_operator(api: APIRouter, registry: AccessRegistry) -> None:
     @api.get("/v1/access/pending-grants")
     async def pending_grants() -> dict[str, Any]:
         """승인을 기다리는 부여 — 살아 있는 대기만, 에이전트를 넘어 오래된 순 (#1207)."""
+        # UI 가 주기적으로 부른다 — 잠금 · 저장소 읽기는 루프 밖에서 (읽기뿐, 취소돼도 부작용 없음)
+        grants = await asyncio.to_thread(registry.pending_grants)
         return {
             "pending_grants": [
-                {**rule_view(rule), "approve_until": until}
-                for rule, until in registry.pending_grants()
+                {**rule_view(rule), "approve_until": until} for rule, until in grants
             ]
         }
 

@@ -333,8 +333,15 @@ ceiling); **거절** closes the pending rule (the record stays, marked lifted). 
 `ACC_004` (already decided or past the deadline) and `ACC_003` (a ceiling, TTL or revocation no longer
 allows it) show a message and refresh the list. A deleted agent (`NF_001`) tells the operator to clean up
 with **거절**: the server list still holds that pending rule. A network failure keeps the card and shows
-the error. In the per-agent rules table a pending rule is marked **대기** (not `active`) and its row
-offers **승인** and **거절**; once its approval deadline has passed it shows as expired without buttons. See [pending grants](api.md#get-v1accesspending-grants--operator).
+the error with the grant's target and rule id until the next approve or reject or until **닫기** next to it is
+pressed — a later list refresh does not clear it (a failed list refresh shows its own error, cleared by the
+next successful one). While the tab stays open the two-second refresh also checks deadlines with the
+browser clock: a card past its approval deadline disables its buttons even while the list request fails
+(the next successful refresh drops or updates it). In the per-agent rules table a pending rule is marked
+**대기** (not `active`) and its row offers **승인** and **거절**; once its approval deadline has passed it shows as
+expired without buttons. Switching the agent, connecting again, or a catalog reload that changes the
+selection clears the table until the new answer arrives; a late answer for an earlier request, another
+agent or the previous connection is dropped. See [pending grants](api.md#get-v1accesspending-grants--operator).
 
 #### External access approval (#1108)
 
