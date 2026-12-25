@@ -660,13 +660,17 @@ The builder assembles a temporary build context from the catalog and the store, 
 ```
 Dockerfile        # yours, or the skeleton when you saved none
 manifest.yaml     # the agent's declaration
-modules/          # the module roots
+modules/          # only the declared module versions: modules/<type>/<name>/<version>/
 src/              # your materials
 ```
 
-Copying the module roots goes through the same containment check as the registry: a link under
-`modules/<type>/` that is absolute, leaves that root, dangles, loops, or names a special file fails the
-build with `MOD_003` before the modules are copied and before Docker is called (#994).
+Only the module refs the agent declares (`spec.promptset`, `spec.skillsets`, `spec.skillpacks`,
+`spec.memory.spaces`, `spec.decision.sets`) are copied, one version directory each; other modules,
+other versions of the same module and undeclared kinds are not in the image (#435). Copying goes
+through the same containment check as the registry: a link in a declared version directory that is
+absolute, leaves that version directory (even into a sibling version), dangles, loops, or names a
+special file fails the build with `MOD_003` before the modules are copied and before Docker is
+called (#994).
 
 The skeleton copies those three into `/app` and puts `/app/src` on `PYTHONPATH`, so a manifest
 `spec.entrypoint: agent:MyAgent` resolves to `src/agent.py`. A `Dockerfile` of your own must:
@@ -759,8 +763,23 @@ Records survive a control plane restart.
 ## Deployments
 
 A deployment turns one graph into a set of running containers. The base image carries no
-declarations, so the runtime mounts the manifest and the module roots read-only and injects
+declarations, so the runtime mounts the manifest and the declared modules read-only and injects
 the A2A wiring the graph declares.
+
+Each module ref the manifest declares is mounted as its own version directory at
+`/app/modules/<type>/<name>/<version>` (#435); modules the agent does not declare are not in the
+container. The mount is checked with the registry's link rules first (`MOD_003`).
+
+- **Reload and module edits.** `POST /v1/reload` picks up files edited in place in a version
+  directory and files atomically replaced inside it. Replacing the whole version directory (for
+  example renaming a new directory over it) is **not** seen: the bind keeps the old directory, so the
+  running container silently keeps reading the old content. Redeploy after that. Using another ref is a
+  manifest change and needs a redeploy anyway.
+- **Upgrading from whole module-root mounts.** Earlier versions mounted each module root
+  (`/app/modules/<type>`). A `ready` deployment started before the upgrade becomes `lost` on the
+  first reattach after it ("container hardening mismatch" with `Mounts`), its identities are revoked
+  and its containers are left running. Tear it down with `DELETE /v1/deployments/{id}` and deploy
+  again.
 
 ### `POST /v1/deployments`
 

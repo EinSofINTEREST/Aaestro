@@ -562,9 +562,9 @@ skill 디렉토리 안의 것을 **실행하거나 import 하지 않습니다**.
    실패는 `MOD_003` 이며 받은 값은 싣지 않습니다. 실패는 tool 실패로 모델에 돌아갑니다. 호출은
    `aaestro_skill_views_total{agent, skill}` 로 셉니다.
 
-팩 사이의 skill 이름 충돌은 agentd 기동과 배포 검증 모두 `MOD_002` 로 거절합니다. declarative 에이전트는 팩을
-`/app/modules/skillpacks` 에 읽기 전용으로 마운트하고, 커스텀 이미지는 빌드 컨텍스트로 복사합니다 (링크 검사
-포함). ref 단위로 좁히는 것은 #435 입니다. 프레임워크는 `scripts/` 를 실행하지 않습니다 — `spec.entrypoint` 없는
+팩 사이의 skill 이름 충돌은 agentd 기동과 배포 검증 모두 `MOD_002` 로 거절합니다. declarative 에이전트는 선언한 팩의
+버전 디렉토리만 `/app/modules/skillpacks/<이름>/<버전>` 에 읽기 전용으로 마운트하고, 커스텀 이미지는 그 버전
+디렉토리만 빌드 컨텍스트로 복사합니다 (링크 검사 포함, #435). 프레임워크는 `scripts/` 를 실행하지 않습니다 — `spec.entrypoint` 없는
 에이전트에 `scripts/` 가 든 skill 의 팩을 붙이면 배포 검증이 **경고** 합니다. 커스텀 entrypoint · echo 실행기는
 skill 을 노출하지 않으므로 기동 시 `skillpacks declared but not loaded by this executor` 를 WARN 으로 남깁니다.
 claude-code 에이전트 쪽 표준 경로 배치 · 실 스택 확인은 #374 에 남습니다 (자격증명은 볼륨이 아니라 구독 토큰 env 입니다, #1099).

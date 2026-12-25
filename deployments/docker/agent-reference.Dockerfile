@@ -12,6 +12,8 @@ ARG AGENT=01mahhb0e8wr7ksc8j61hcqqw0
 
 COPY --chown=1000:1000 agents/${AGENT}/manifest.yaml /app/manifest.yaml
 # promptset 은 registry 로 해석된다 — 루트를 /app 으로 두고 modules 를 담는다
+# compose E2E 전용 이미지라 저장소의 modules 를 통째로 담는다 — runtime 이 띄우는 컨테이너는
+# 선언한 ref 의 버전 디렉토리만 받는다 (마운트 · 빌더 컨텍스트, #435)
 COPY --chown=1000:1000 modules/ /app/modules/
 
 ENV AAESTRO_ROOT=/app

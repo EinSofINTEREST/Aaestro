@@ -128,6 +128,17 @@ or the older `aaestro-<agent>-<replica>` / `aaestro-<agent>--mcp-<server>`.
 6. **Before rolling back to an older version, tear down every deployment.** The older code finds
    containers by the old names and would not see, or would remove, the ones named with deployment ids.
 
+## Upgrading to per-ref module mounts
+
+Containers now get only the module versions their manifest declares, one bind per ref at
+`/app/modules/<type>/<name>/<version>` (#435); earlier versions mounted whole module roots.
+
+1. After the upgrade, every `ready` deployment started by the old version becomes `lost` on the first
+   reattach (`container hardening mismatch` — its `Mounts` differ). There is no fallback for the old
+   layout. Tear each one down with `DELETE /v1/deployments/{id}` and deploy it again.
+2. Replacing a whole module version directory (renaming a new directory over it) is not seen by a
+   running container — it keeps reading the old content. Edit files in place, or redeploy.
+
 ## Deployment stuck in lost
 
 A deployment is `lost` when the runtime cannot prove it is clean or gone. Its `error` field (in
