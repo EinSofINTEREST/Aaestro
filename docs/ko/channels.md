@@ -277,7 +277,7 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   닫는다. 닫기 실패 · 게이트웨이 중단으로 관문을 지나지 못했을 수 있는 메시지가 그런 대화에 아무것도 보내지 않게). 있으면
   처음 보낸 그 세션을 읽어 (`GET /v1/sessions/{id}`, 주기마다 그런 메시지 하나당 한 번) 그 메시지의 `message_id` 턴을 찾는다.
   그 세션에 턴이 없고 이어받은 세션이 있으면 (세션 조회의 `carried_to`) 사슬을 따라간다 — 뒤를 이은 세션, 그 세션을 이은
-  세션 순으로 8개까지 읽어 거기서 턴을 찾는다. 뒤 세션의 `401` 은 같은 호출의 앞 조회가 토큰을 증명했으므로 사라진 세션이라
+  세션 순으로 이어받은 세션을 8개까지 따라가 거기서 턴을 찾고, 그 안에서 찾지 못하면 (사슬이 더 길어도) 실패로 닫는다 (알려진 한계). 뒤 세션의 `401` 은 같은 호출의 앞 조회가 토큰을 증명했으므로 사라진 세션이라
   사슬을 끝내고, 그 밖의 실패는 확인 실패다. 턴이 있으면 실패가 **아니다**: 정상 경로와 같은 감시를 걸고 (결과는 원래 대화로 간다) done 으로 닫으며 처리한 메시지처럼
   `inbound`/`completed` 로 센다 (INFO `channel message pending too long was accepted, closed`). `ignored_by: submission` 으로
   `ignored` 가 된 턴 (8) 은 제출 실패다: 실패로 닫고 (ERROR `channel message failed`, `result` `ignored`)

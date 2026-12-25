@@ -1204,7 +1204,9 @@ def quiet(s: Stack) -> None:
     s.clock.now = max(r.last_activity for r in s.session_store.list()) + IDLE_CLOSE_S + 1
 
 
-async def carried_hops_away(s: Stack, hops: int) -> tuple[str, str]:
+async def carried_hops_away(
+    s: Stack, hops: int, before_last: Callable[[], None] | None = None
+) -> tuple[str, str]:
     """마지막 메시지의 턴이 첫 세션에서 ``hops`` 번 이어받은 세션에 있고 답은 잃었다. inbox 의 기록
     세션은 첫 세션이고 받은 지 상한이 지났다. (마지막 메시지 키, 턴이 있는 세션) 을 돌려준다."""
     await s.deliver(message(1))
@@ -1217,6 +1219,8 @@ async def carried_hops_away(s: Stack, hops: int) -> tuple[str, str]:
         await settle(s.sessions)
     last = hops + 1
     quiet(s)
+    if before_last is not None:
+        before_last()
     received_long_ago(s)
     assert await s.store.record("ops", message(last))
     now(s)
@@ -1266,6 +1270,60 @@ async def test_carry_chain_is_not_followed_past_its_cap(stack, monkeypatch):
     assert len(looked) == 2  # 처음 보낸 세션 + 이어받은 세션 하나
     assert key not in {m.delivery_key for m in await s.store.pending("ops")}
     assert inbound_count(s, "failed") == 1
+
+
+async def test_carry_chain_ends_at_a_successor_answering_401_and_closes_as_failed(
+    stack, monkeypatch
+):
+    """뒤 세션의 401 은 사라진 세션이다 (앞 조회가 토큰을 증명했다) — 사슬을 끝내고 실패로
+    닫는다."""
+    s = stack(channel=manifest(idle_close_s=IDLE_CLOSE_S))
+    key, landed = await carried_hops_away(s, 1)
+    real = s.control.get_session
+
+    async def gone_after_first(session_id: str) -> dict[str, Any]:
+        if session_id == landed:
+            raise AaestroError(category=ErrorCategory.FORBIDDEN, code=ErrorCode.ACC_001,
+                               message="refused", details={"http_status": "401"})  # fmt: skip
+        return await real(session_id)
+
+    monkeypatch.setattr(s.control, "get_session", gone_after_first)
+
+    await s.gateway().retry_pending()
+
+    assert key not in {m.delivery_key for m in await s.store.pending("ops")}
+    assert inbound_count(s, "failed") == 1
+    assert sent(s) == [FAILURE_NOTICE.format(code=" (TO_001)")]
+
+
+async def test_failed_submission_found_down_the_carry_chain_checks_the_carried_session_watch(
+    stack, monkeypatch
+):
+    """이어받은 세션에서 찾은 제출 실패 턴은 그 세션 id 로 감시를 확인하고 안내를 한 번 보낸다."""
+    s = stack(channel=manifest(idle_close_s=IDLE_CLOSE_S))
+
+    async def refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise AaestroError(category=ErrorCategory.VALIDATION, code=ErrorCode.VAL_002, message="x")
+
+    key, landed = await carried_hops_away(
+        s, 1, lambda: monkeypatch.setattr(s.sessions.runs, "submit", refused)
+    )
+    (turn,) = [t for t in s.session_store.turns(landed) if t.role == "user"]
+    assert turn.ignored_by == IgnoreCause.SUBMISSION
+    asked: list[tuple[str, str, int]] = []
+    real = s.store.turn_watched
+
+    async def spied(channel: str, session_id: str, seq: int) -> bool:
+        asked.append((channel, session_id, seq))
+        return await real(channel, session_id, seq)
+
+    monkeypatch.setattr(s.store, "turn_watched", spied)
+
+    await s.gateway().retry_pending()
+
+    assert asked == [("ops", landed, turn.seq)]
+    assert key not in {m.delivery_key for m in await s.store.pending("ops")}
+    assert sent(s) == [FAILURE_NOTICE.format(code="")]
 
 
 async def test_carry_chain_lookup_failure_leaves_the_message_pending(stack, monkeypatch):

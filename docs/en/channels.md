@@ -316,7 +316,8 @@ connection permission. A binding may target a graph or agent of any group.
   otherwise it reads the session it was first sent to (`GET /v1/sessions/{id}`, one call per such message per
   cycle) and looks for the turn with the message's `message_id`. If that session has no such turn but was carried
   over (`carried_to` in the session view), the gateway follows the chain — the session that took over, then the one
-  that took over from it — up to 8 sessions and finds the turn there; a `401` on a later session means it is gone (an
+  that took over from it — through at most 8 sessions that took over and finds the turn there; if none of them holds
+  it the message is closed as failed even when the chain is longer (a known limit); a `401` on a later session means it is gone (an
   earlier lookup of the same call proved the token) and ends the chain, any other failure is a failed check. If the
   turn exists the message is **not** a
   failure: the gateway puts the same watch as the normal path on it (the result goes back to the original
