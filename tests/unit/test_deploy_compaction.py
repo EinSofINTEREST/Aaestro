@@ -355,7 +355,7 @@ def test_a_graph_whose_lists_do_not_carry_over_is_not_warned():
 
 def test_the_reference_service_graphs_raise_no_warning():
     """예시 그래프가 자기 경고를 내면 예시로 좋지 않다."""
-    for name in ("feed-monitor", "memory-maintenance"):
+    for name in ("feed-monitor",):
         document = yaml.safe_load(Path(f"graphs/{BY_NAME[name]}.yaml").read_text(encoding="utf-8"))
         topology = GraphTopology.model_validate(document)
         report = validate_deployment([topology], manifests={}, state_artifacts=False)

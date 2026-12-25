@@ -27,7 +27,7 @@ from tests.fixtures.keys import WRITER as WRITER_KEY
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 ORIGIN = "http://ui.test"
-WRITER = f"agents/{WRITER_KEY}@0.4.0"
+WRITER = f"agents/{WRITER_KEY}@0.4.1"
 PLANNER = f"agents/{PLANNER_KEY}@0.4.0"
 GONE = "agents/gone@9.9.9"
 
