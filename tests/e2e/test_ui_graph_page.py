@@ -27,7 +27,7 @@ from tests.fixtures.keys import WRITER as WRITER_KEY
 
 pytestmark = [pytest.mark.e2e, requires_docker]
 ORIGIN = "http://ui.test"
-WRITER = f"agents/{WRITER_KEY}@0.4.1"
+WRITER = f"agents/{WRITER_KEY}@0.4.0"
 PLANNER = f"agents/{PLANNER_KEY}@0.4.0"
 GONE = "agents/gone@9.9.9"
 
@@ -98,12 +98,12 @@ class Fake:
             items = [
                 {
                     "name": n,
-                    "version": ref.rsplit("@", 1)[1],  # 테스트가 고르는 ref 와 같은 버전
+                    "version": "0.4.0",
                     "group": None,
                     "description": "",
                     "model": {"provider": "anthropic", "name": "m"},
                 }
-                for n, ref in ((WRITER_KEY, WRITER), (PLANNER_KEY, PLANNER))
+                for n in (WRITER_KEY, PLANNER_KEY)
             ]
             return ok({"items": items, "problems": []})
         if path == "/v1/groups":
