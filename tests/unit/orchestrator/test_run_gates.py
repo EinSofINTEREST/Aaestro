@@ -7,6 +7,7 @@ run 저장소의 ``park`` · ``decide`` · ``decisions`` 계약. 대기 상태�
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 
@@ -82,6 +83,33 @@ def test_a_parked_run_waits_without_a_lease_and_keeps_the_gate(store):
     assert record.gate == gate()
     assert record.transitions == before + 1
     assert not record.live and record.unfinished
+
+
+@pytest.mark.parametrize("skips", [True, False])
+def test_a_parked_gate_keeps_whether_it_skips(store, skips):
+    """#998 — 결정 · 만료는 카탈로그가 아니라 park 할 때 남긴 값으로 건너뛰기를 정한다."""
+    running(store, mode="service")
+    assert store.park("run-1", OWNER, gate(skips=skips))
+
+    assert store.get("run-1").gate.skips is skips
+
+
+def test_a_gate_parked_before_the_skip_mark_does_not_skip(tmp_path):
+    path = tmp_path / "runs.db"
+    seeded = SqliteRunStore(path=path)
+    running(seeded, mode="service")
+    seeded.park("run-1", OWNER, gate(skips=True))
+    seeded.close()
+    with sqlite3.connect(path) as old:
+        (pending,) = old.execute("SELECT pending FROM runs").fetchone()
+        stripped = {k: v for k, v in json.loads(pending).items() if k != "skips"}
+        old.execute("UPDATE runs SET pending = ?", (json.dumps(stripped),))
+
+    store = SqliteRunStore(path=path)
+    try:
+        assert store.get("run-1").gate.skips is False
+    finally:
+        store.close()
 
 
 def test_a_park_after_a_drain_request_closes_the_gate_as_drained(store):

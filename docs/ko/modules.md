@@ -842,7 +842,12 @@ nodes:
   조건부 갱신이라 사람이 같은 때 결정하거나 control plane 여럿이 run 저장소를 함께 써도 결정은 하나다.
   `approval_timeout_s` 가 없는 게이트는 만료되지 않는다. 만료된 `skip_iteration` 게이트는 run 을 멈추지 않고 iteration 을
   건너뛴다: 훑기가 `timeout` 을 기록하기 전에 슬롯을 잡고 (빈 슬롯이 없으면 게이트를 열어 둔 채 WARN `approval gate expiry
-  not recorded` (`GRAPH_001`) 를 남기고 다음 훑기에 다시 — 그만큼 더 늦게 닫힐 수 있다), 이긴 훑기만 다음 iteration 을 구동한다.
+  not recorded` (`GRAPH_001`) 를 남기고 다음 훑기에 다시 — 그만큼 더 늦게 닫힐 수 있다), 이긴 훑기만 다음 iteration 을 구동한다. 건너뛸지는 run 이 게이트에
+  멈출 때 run 이 시작한 그래프 버전의 선언으로 정해 게이트에 남긴다 — 결정과 만료는 지금 카탈로그가 아니라 그 표시를 본다.
+  건너뛰지 않는 게이트는 카탈로그를 읽지 않고 닫는다. 건너뛸 게이트는 run 을 잇기 위해 카탈로그를 읽고, 그래프를 읽지 못하거나
+  버전이 달라졌으면 같은 WARN 으로 게이트를 열어 두고 다음 훑기에 다시 본다. `timeout` 을 기록한 뒤 다음 iteration 의 구동이
+  실패하면 WARN 은 `approval gate expired, next iteration not started` 다 — 게이트는 닫혔고 run 은 임대를 놓은 `running` 으로
+  남아 재개하면 다음 iteration 으로 간다.
 - `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문 (state 압축 · 전달) 을 남긴다.
 
 ### 피드백 수집

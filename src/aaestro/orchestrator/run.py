@@ -184,7 +184,8 @@ def approval_gate(topology: GraphTopology, asked: Any, now: float) -> Gate:
     mission (`RunSubmitter._park`) 과 service (`ServiceRunner`) 가 같이 쓴다.
     """
     node_id = str(asked["node_id"])
-    timeout_s = next(n for n in topology.spec.nodes if n.id == node_id).approval_timeout_s
+    node = next(n for n in topology.spec.nodes if n.id == node_id)
+    timeout_s = node.approval_timeout_s
     return Gate(
         gate_id=uuid.uuid4().hex,
         node_id=node_id,
@@ -193,6 +194,7 @@ def approval_gate(topology: GraphTopology, asked: Any, now: float) -> Gate:
         requested_at=now,
         deadline=None if timeout_s is None else now + timeout_s,
         summary=asked["summary"],
+        skips=node.skips_iteration,  # 토폴로지 검증이 mission 의 skip_iteration 을 막는다
     )
 
 

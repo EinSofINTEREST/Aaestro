@@ -183,6 +183,9 @@ class Gate:
     deadline: float | None = None
     """결정 마감 (epoch 초) — 없으면 기다린다."""
     summary: Mapping[str, int] = field(default_factory=dict)
+    skips: bool = False
+    """반려 · 만료가 run 을 멈추지 않고 그 service 회차만 건너뛴다 (#998) — park 하는 구동이 run 의
+    기록된 버전의 ``on_reject`` 로 정한다. 결정 · 만료는 카탈로그가 아니라 이 값을 본다."""
 
     def __post_init__(self) -> None:
         if not self.gate_id:
@@ -1172,7 +1175,7 @@ class SqliteRunStore:
             (
                 WAITING_HUMAN,
                 gate.gate_id,
-                json.dumps(gate.pending()),
+                _stored_pending(gate),
                 _now(),
                 run_id,
                 owner,
@@ -1398,7 +1401,7 @@ def _row(record: RunRecord) -> tuple[Any, ...]:
         record.deployment_id,
         json.dumps(dict(record.forked_from)),
         record.gate.gate_id if record.gate is not None else "",
-        json.dumps(record.gate.pending() if record.gate is not None else {}),
+        _stored_pending(record.gate) if record.gate is not None else "{}",
         record.graph_version,
         record.submitted_by,
         record.session_id,
@@ -1475,10 +1478,16 @@ def _record(row: sqlite3.Row) -> RunRecord:
 _PENDING_KEYS = frozenset({"node_id", "kind", "iteration", "requested_at", "deadline", "summary"})
 
 
+def _stored_pending(gate: Gate) -> str:
+    """``pending`` 컬럼 — API 의 ``pending()`` 모양에 건너뛰기 표시를 더한다 (#998)."""
+    return json.dumps({**gate.pending(), "skips": gate.skips})
+
+
 def _gate(gate_id: str, pending: Any) -> Gate:
     """``pending`` 컬럼을 게이트로 — 모양이 틀리면 ValueError (STOR_003 으로 바뀐다)."""
     data = _expect(json.loads(_expect(pending, str)), dict)
-    if set(data) != _PENDING_KEYS:
+    # skips 가 없는 행은 #998 전에 park 한 게이트다 — 건너뛰지 않는다
+    if set(data) - {"skips"} != _PENDING_KEYS:
         raise ValueError("run row has a malformed column")
     summary = _expect(data["summary"], dict)
     for name, tokens in summary.items():
@@ -1493,7 +1502,15 @@ def _gate(gate_id: str, pending: Any) -> Gate:
         requested_at=_expect(data["requested_at"], (int, float)),
         deadline=None if deadline is None else _expect(deadline, (int, float)),
         summary=summary,
+        skips=_flag(data.get("skips", False)),
     )
+
+
+def _flag(value: Any) -> bool:
+    """저장된 불리언 — `_expect` 는 숫자 자리의 bool 을 막느라 bool 을 받지 않는다."""
+    if not isinstance(value, bool):
+        raise ValueError("run row has a malformed column")
+    return value
 
 
 def _decision(row: sqlite3.Row) -> DecisionEntry:

@@ -183,13 +183,6 @@ def _decision_refused(message: str, *, field: str) -> AaestroError:
     )
 
 
-def skips_iteration(topology: GraphTopology, node_id: str) -> bool:
-    """반려 · 만료된 이 게이트가 run 을 멈추지 않고 그 service 회차만 건너뛰는가 (#998)."""
-    return topology.spec.mode is GraphMode.SERVICE and any(
-        node.id == node_id and node.skips_iteration for node in topology.spec.nodes
-    )
-
-
 def _not_waiting(record: RunRecord) -> AaestroError:
     """결정할 대기가 없다 — 대기가 아니거나 게이트가 다르거나 다른 결정이 먼저 이겼다."""
     return AaestroError(
@@ -454,7 +447,7 @@ class RunService:
         current = self.catalog.graph(record.graph)
         refuse_version_drift(record, current)
         topology = with_recorded_overrides(current, record.model_overrides)
-        skipped = verdict == "reject" and skips_iteration(topology, node_id)
+        skipped = verdict == "reject" and record.gate.skips
         resumed = verdict in RESUMING_VERDICTS or skipped
         if resumed:
             deployment_id = record.deployment_id or self._sole_ready_deployment(record)
@@ -640,7 +633,9 @@ class RunService:
             attempt = self._attempts.get(record.run_id, 0)  # 닫기 전에 잰다 (`_close_local`)
             reservation = None
             try:
-                skipping = self._skipping(record, gate.node_id)
+                # 건너뛰지 않는 게이트는 카탈로그를 읽지 않고 닫는다 (#1004) — 건너뛸 게이트만
+                # 이어갈 토폴로지 · 배포가 필요하고, 읽지 못하면 닫지 않는다
+                skipping = self._skipping(record) if gate.skips else None
                 until = 0.0
                 if skipping is not None:
                     # 사람의 반려와 같은 순서 — 닫기 전에 슬롯을 잡는다 (없으면 GRAPH_001)
@@ -667,15 +662,27 @@ class RunService:
                     )
                     closed += 1
                     if skipping is not None and reservation is not None:
-                        late = await self._carry_on(
-                            record,
-                            skipping[0],
-                            until=until,
-                            attempt=attempt,
-                            deployment_id=skipping[1],
-                            reservation=reservation,
-                            command=None,
-                        )
+                        try:
+                            late = await self._carry_on(
+                                record,
+                                skipping[0],
+                                until=until,
+                                attempt=attempt,
+                                deployment_id=skipping[1],
+                                reservation=reservation,
+                                command=None,
+                            )
+                        except AaestroError as err:
+                            # 결정은 이미 기록됐다 — 닫히지 않았다고 읽히지 않게 따로 남긴다
+                            log.warning(
+                                "approval gate expired, next iteration not started",
+                                graph=record.graph,
+                                run_id=record.run_id,
+                                node_id=gate.node_id,
+                                gate_id=gate.gate_id,
+                                error_code=err.code,
+                            )
+                            late = False
                         canceled = canceled or late
             except AaestroError as err:
                 log.warning(
@@ -695,17 +702,13 @@ class RunService:
                 raise asyncio.CancelledError
         return closed
 
-    def _skipping(self, record: RunRecord, node_id: str) -> tuple[GraphTopology, str] | None:
-        """만료로 그 회차를 건너뛸 게이트면 이어갈 토폴로지와 배포 — 아니면 None (#998).
+    def _skipping(self, record: RunRecord) -> tuple[GraphTopology, str]:
+        """만료로 건너뛸 게이트 (``Gate.skips``) 의 다음 회차를 이을 토폴로지와 배포 (#998).
 
-        선언은 카탈로그의 그래프에 있다 — 읽지 못하거나 버전이 바뀌었으면 (``GRAPH_006``) 올려서
-        닫지 않는다. 선언을 모른 채 닫으면 건너뛸 run 을 멈출 수 있다.
+        읽지 못하거나 버전이 바뀌었으면 (``GRAPH_006``) 올려서 닫지 않는다 — 건너뛸 run 은
+        구동해야 하므로 닫기만 하고 끝낼 수 없다.
         """
-        if record.mode != str(GraphMode.SERVICE):
-            return None  # mission 의 반려는 늘 run 을 멈춘다 — 카탈로그를 읽지 않는다
         current = self.catalog.graph(record.graph)
-        if not skips_iteration(current, node_id):
-            return None
         refuse_version_drift(record, current)
         topology = with_recorded_overrides(current, record.model_overrides)
         return topology, record.deployment_id or self._sole_ready_deployment(record)
@@ -751,6 +754,7 @@ class RunService:
             verdict=decision.verdict,
             decided_by=decision.decided_by,
             patched_fields=list(decision.patched_fields),
+            skipped=decision.skipped,
             submitted_by=record.submitted_by,
             requested_by=requested_by,
         )

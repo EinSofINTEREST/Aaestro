@@ -937,7 +937,13 @@ nodes:
   decision. A gate without `approval_timeout_s` never expires. An expired `skip_iteration` gate skips the iteration
   instead of stopping the run: the sweep takes a slot before it records the `timeout` (with none free it leaves the
   gate open, logs WARN `approval gate expiry not recorded` with `GRAPH_001` and tries again on the next sweep, so the
-  gate can close later still), and only the winning sweep drives the next iteration.
+  gate can close later still), and only the winning sweep drives the next iteration. Whether a gate skips is decided
+  when the run parks on it, from the declaration of the graph version the run started with, and stored on the gate —
+  decisions and expiry read that mark, not the current catalog. A gate that does not skip closes without reading the
+  catalog. A skipping gate reads it to continue the run; if the graph cannot be read or its version changed, the gate
+  stays open with the same WARN and is retried on the next sweep. If the next iteration fails to start after the
+  `timeout` is recorded, the WARN is `approval gate expired, next iteration not started` — the gate is closed, the run
+  stays `running` with the lease released and resuming it goes on to the next iteration.
 - `aaestro state-artifacts-prune` keeps the originals (state and delivered) of every unfinished run, `waiting_human` included.
 
 ### Feedback collection

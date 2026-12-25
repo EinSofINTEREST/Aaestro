@@ -743,7 +743,7 @@ nodes:
     agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
     approval: before
     approval_timeout_s: 3600    # 선택 — Gate.deadline 이 되고, 지나면 만료된다 (6)
-    on_reject: stop             # 선택 — stop (기본) | skip_iteration (service 만, 7)
+    on_reject: stop             # 선택 — stop (기본) | skip_iteration (service 만, 8)
 ```
 
 1. **스키마** (`core/topology.py` `NodeSpec`): `approval` 은 `before` · `after` 를 받는다. `after` 노드 id 뒤에
@@ -785,7 +785,11 @@ nodes:
    `on_reject: skip_iteration` 게이트의 만료는 run 을 끝내지 않고 그 회차를 건너뛴다 (7) — 훑기가 결정을 쓰기 **전에** 슬롯을 잡고
    (없으면 게이트를 닫지 않고 WARN `approval gate expiry not recorded` (`GRAPH_001`) 를 남긴 뒤 다음 주기에 다시 — 슬롯이 빌 때까지
    더 늦게 닫힐 수 있다), 재개 임대와 함께 `timeout` 을 쓰고, 이긴 훑기가 사람의 반려와 같은 함수로 다음 회차를 구동한다. 진 훑기는
-   조용히 예약을 놓는다 — 다음 회차는 한 번만 돈다. 카탈로그를 읽지 못하거나 그래프 버전이 달라진 service run 의 게이트도 같은 WARN 으로 닫지 않고 다음 주기에 다시 본다.
+   조용히 예약을 놓는다 — 다음 회차는 한 번만 돈다. 건너뛸지는 park 한 구동이 run 의 기록된 버전의 선언으로 게이트에 남긴
+   값 (`Gate.skips`) 이고, 사람의 결정도 이 값을 본다 — 지금 카탈로그가 아니다. 건너뛰지 않는 게이트는 카탈로그를 읽지 않고 닫는다.
+   건너뛸 게이트는 이어갈 토폴로지를 위해 카탈로그를 읽고, 읽지 못하거나 그래프 버전이 달라졌으면 같은 WARN 으로 닫지 않고 다음 주기에
+   다시 본다. 기록 뒤 다음 회차의 구동이 실패하면 WARN `approval gate expired, next iteration not started` (`run_id` · `error_code`)
+   다 — 게이트는 닫혔고 run 은 임대를 놓은 `running` 으로 남아 재개가 다음 회차로 간다.
    `state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문을 남긴다.
 7. **service** (#1003): 게이트는 iteration 안에 선다 — 그 iteration 의 thread (`<run_id>:<N>`) 가 게이트에서 멈추고
    (`ServiceRunner` 가 `park`), 기다리는 동안 회차 · 실패 연속 (`failure_streak`) · idle backoff ·

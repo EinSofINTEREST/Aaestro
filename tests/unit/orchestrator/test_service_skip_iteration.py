@@ -362,9 +362,9 @@ async def test_an_expiry_whose_continuation_fails_is_resumed_at_the_next_iterati
     # 결정은 남고 기록은 running · 임대는 놓았다 — 구동은 뜨지 않았다
     assert record.status == "running" and record.lease_until == 0.0 and record.iteration == 1
     assert not runs.submitter.services
-    assert [e["error_code"] for e in logs if e["event"] == "approval gate expiry not recorded"] == [
-        ErrorCode.STOR_002
-    ]
+    # 결정은 기록됐다 — "닫지 못했다" 가 아니라 "다음 회차를 띄우지 못했다" 로 남긴다
+    events = [(e["event"], e["error_code"]) for e in logs if e["event"].startswith("approval gate")]
+    assert events == [("approval gate expired, next iteration not started", ErrorCode.STOR_002)]
     assert runs.submitter.manager._reserved == dict.fromkeys(runs.submitter.manager._reserved, 0)  # noqa: SLF001
 
     await runs.resume(run_id)
@@ -375,6 +375,87 @@ async def test_an_expiry_whose_continuation_fails_is_resumed_at_the_next_iterati
     assert record.status == WAITING_HUMAN and record.iteration == 1
     assert runtime.calls == ["watcher", "watcher"]
     assert sample(registry, ITERATIONS, graph=GRAPH, status="skipped") == 1.0
+
+
+def unreadable(runs: RunService, monkeypatch) -> None:
+    def gone(_name: str) -> GraphTopology:
+        raise AaestroError(
+            category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="graph not found"
+        )
+
+    monkeypatch.setattr(runs.catalog, "graph", gone)
+
+
+async def test_an_expired_stop_gate_closes_without_reading_the_catalog(tmp_path, monkeypatch):
+    """#1004 그대로 — 건너뛰지 않는 게이트의 만료는 카탈로그와 무관하게 run 을 멈춘다."""
+    runtime = FeedRuntime()
+    topology = skipping_service(on_reject=None, timeout_s=TIMEOUT_S)
+    runs, run_id = await parked(tmp_path, runtime, metrics(), topology=topology)
+    use_clock(runs, Clock(runs.store.get(run_id).gate.deadline))
+    unreadable(runs, monkeypatch)
+
+    assert await runs.expire_gates() == 1
+
+    assert runs.store.get(run_id).status == "stopped"
+    [entry] = runs.store.decisions(run_id)
+    assert entry.decision.verdict == "timeout" and not entry.decision.skipped
+
+
+async def test_an_expired_skipping_gate_stays_open_when_the_catalog_is_unreadable(
+    tmp_path, monkeypatch
+):
+    runtime = FeedRuntime()
+    runs, run_id = await expired(tmp_path, runtime, metrics())
+    unreadable(runs, monkeypatch)
+
+    with capture_logs() as logs:
+        assert await runs.expire_gates() == 0
+
+    assert runs.store.get(run_id).status == WAITING_HUMAN
+    assert runs.store.decisions(run_id) == ()
+    warned = [e["error_code"] for e in logs if e["event"] == "approval gate expiry not recorded"]
+    assert warned == [ErrorCode.NF_001]
+
+
+@pytest.mark.parametrize(
+    ("parked_as", "now"), [("skip_iteration", "stop"), ("stop", "skip_iteration")]
+)
+async def test_a_reject_follows_what_the_gate_was_parked_with(tmp_path, parked_as, now):
+    """판정은 park 한 구동 (run 의 기록된 버전) 이 게이트에 남긴 값이다 — 지금 카탈로그가 아니다."""
+    runtime = FeedRuntime()
+    runs, run_id = await parked(
+        tmp_path, runtime, metrics(), topology=skipping_service(on_reject=parked_as)
+    )
+    assert runs.store.get(run_id).gate.skips == (parked_as == "skip_iteration")
+    runs.catalog.topology = skipping_service(on_reject=now)  # 버전을 올리지 않고 고친 선언
+
+    with capture_logs() as logs:
+        await reject(runs, run_id)
+
+    skipped = parked_as == "skip_iteration"
+    # 감사 로그만으로 반려가 run 을 멈췄는지 회차만 건너뛰었는지 가른다
+    [line] = [e for e in logs if e["event"] == "approval decision recorded"]
+    assert line["verdict"] == "reject" and line["skipped"] is skipped
+    assert runs.store.get(run_id).status == (WAITING_HUMAN if skipped else "stopped")
+    assert runs.store.decisions(run_id)[0].decision.skipped is skipped
+
+
+@pytest.mark.parametrize(
+    ("parked_as", "now"), [("skip_iteration", "stop"), ("stop", "skip_iteration")]
+)
+async def test_an_expiry_follows_what_the_gate_was_parked_with(tmp_path, parked_as, now):
+    runtime = FeedRuntime()
+    topology = skipping_service(on_reject=parked_as, timeout_s=TIMEOUT_S)
+    runs, run_id = await parked(tmp_path, runtime, metrics(), topology=topology)
+    use_clock(runs, Clock(runs.store.get(run_id).gate.deadline))
+    runs.catalog.topology = skipping_service(on_reject=now, timeout_s=TIMEOUT_S)
+
+    assert await runs.expire_gates() == 1
+    await settle(runs)
+
+    skipped = parked_as == "skip_iteration"
+    assert runs.store.get(run_id).status == (WAITING_HUMAN if skipped else "stopped")
+    assert runs.store.decisions(run_id)[0].decision.skipped is skipped
 
 
 # --- 재개 · drain -------------------------------------------------------------------
