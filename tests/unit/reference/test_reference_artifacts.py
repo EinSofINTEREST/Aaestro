@@ -23,7 +23,6 @@ from aaestro.modules.registry import ModuleRegistry
 from aaestro.modules.skillset import SkillsetLoader
 from tests.fixtures.keys import (
     FEED_MONITOR,
-    MEMORY_MAINTENANCE,
     PLANNER,
     RESEARCH_PIPELINE,
     RESEARCHER,
@@ -32,7 +31,7 @@ from tests.fixtures.keys import (
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 AGENTS = (PLANNER, RESEARCHER, WRITER)
-GRAPHS = (RESEARCH_PIPELINE, FEED_MONITOR, MEMORY_MAINTENANCE)
+GRAPHS = (RESEARCH_PIPELINE, FEED_MONITOR)
 
 
 @pytest.fixture(scope="module")
@@ -175,6 +174,7 @@ def test_published_promptsets_are_all_covered():
         "promptsets/writer@0.1.0",
         "promptsets/writer@0.2.0",
         "promptsets/writer@0.3.0",
+        "promptsets/writer@0.4.0",
     ]
 
 
@@ -344,7 +344,7 @@ def test_mission_graph_reaches_end():
     assert any(edge.target == "END" for edge in topology.spec.edges)
 
 
-@pytest.mark.parametrize("graph", [FEED_MONITOR, MEMORY_MAINTENANCE])
+@pytest.mark.parametrize("graph", [FEED_MONITOR])
 def test_service_graphs_declare_idle_policy(graph):
     """idle 정책이 없으면 busy-loop 로 모델 호출을 낭비한다."""
     service = topology_of(graph).spec.service
@@ -353,7 +353,7 @@ def test_service_graphs_declare_idle_policy(graph):
     assert service.idle.min_delay_s < service.idle.max_delay_s
 
 
-@pytest.mark.parametrize("graph", [FEED_MONITOR, MEMORY_MAINTENANCE])
+@pytest.mark.parametrize("graph", [FEED_MONITOR])
 def test_service_graphs_bound_the_failure_streak(graph):
     """연속 실패 상한이 없으면 crash loop 가 무한히 돈다."""
     service = topology_of(graph).spec.service

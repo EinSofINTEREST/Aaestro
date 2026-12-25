@@ -3,7 +3,7 @@ kind: Graph
 metadata:
   name: 01mahhb0ef2m7fx1gfzbye4drh
   display_name: draft-review
-  version: 1.0.0
+  version: 1.0.1
   description: 초안을 쓰고 검토해 통과할 때까지 고쳐 쓴다
 
 spec:
@@ -15,7 +15,7 @@ spec:
 
   nodes:
     - id: drafter
-      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.1
       input_map: {query: state.query, notes: state.notes}
       output_map: {draft: output.draft}
 

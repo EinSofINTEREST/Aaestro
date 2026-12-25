@@ -31,7 +31,7 @@ spec:
       output_map: {findings: output.findings}
 
     - id: writer
-      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+      agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.1
       input_map: {findings: state.findings}
       output_map: {report: output.report}
 

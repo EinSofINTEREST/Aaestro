@@ -69,7 +69,7 @@ def gated_topology() -> GraphTopology:
                     },
                     {
                         "id": "writer",
-                        "agent": f"agents/{WRITER}@0.4.0",
+                        "agent": f"agents/{WRITER}@0.4.1",
                         "input_map": {"findings": "state.findings"},
                         "output_map": {"report": "output.report"},
                     },
