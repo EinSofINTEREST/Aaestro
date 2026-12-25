@@ -98,12 +98,12 @@ class Fake:
             items = [
                 {
                     "name": n,
-                    "version": "0.4.0",
+                    "version": ref.rsplit("@", 1)[1],  # 테스트가 고르는 ref 와 같은 버전
                     "group": None,
                     "description": "",
                     "model": {"provider": "anthropic", "name": "m"},
                 }
-                for n in (WRITER_KEY, PLANNER_KEY)
+                for n, ref in ((WRITER_KEY, WRITER), (PLANNER_KEY, PLANNER))
             ]
             return ok({"items": items, "problems": []})
         if path == "/v1/groups":
