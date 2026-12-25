@@ -48,7 +48,7 @@ from aaestro.core.sqlite import sqlite_transient
 from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
 from aaestro.modules.compatibility import check_requirement_pins
-from aaestro.modules.registry import ModulePath, ModuleRegistry, RegistryRoots
+from aaestro.modules.registry import ModulePath, ModuleRegistry, RegistryRoots, inside
 from aaestro.modules.skillset import read_requirements
 from aaestro.modules.skilltree import SkillViolation, check_links
 
@@ -1051,10 +1051,12 @@ def declared_modules(manifest: AgentManifest, roots: RegistryRoots) -> list[Modu
     # 같은 memoryset 을 여러 별칭으로 붙이면 ref 가 겹친다 — 마운트 지점은 하나다
     for ref in dict.fromkeys(refs):
         parsed = registry.parse(ref)
-        version = roots.for_type(parsed.type) / parsed.name / parsed.version
-        # resolve 의 링크 검사보다 먼저 — 이쪽 에러는 링크 이름의 줄 구분자까지 거른다
-        if version.is_dir():
-            _check_root_links(version, parsed.type)
+        root = roots.for_type(parsed.type)
+        version = root / parsed.name / parsed.version
+        # 종류 루트 밖으로 해석되는 버전 디렉토리는 훑지 않는다 — resolve 가 MOD_001 로 거절한다.
+        # 링크 검사는 resolve 의 것보다 먼저 — 이쪽 에러는 링크 이름의 줄 구분자까지 거른다
+        if version.is_dir() and inside(root, version) is not None:
+            _check_root_links(version, parsed.type, ref)
         found.append(registry.resolve(ref))
     return found
 
@@ -1076,7 +1078,7 @@ def _raise(err: OSError) -> None:
     raise err
 
 
-def _check_root_links(root: Path, module_type: str) -> None:
+def _check_root_links(root: Path, module_type: str, ref: str) -> None:
     """버전 디렉토리의 링크가 그 밖에 닿으면 ``MOD_003`` — 레지스트리 Containment 와 같은 규칙."""
     try:
         check_links(root, scope="module")
@@ -1089,8 +1091,9 @@ def _check_root_links(root: Path, module_type: str) -> None:
         raise AaestroError(
             category=ErrorCategory.MODULE,
             code=ErrorCode.MOD_003,
-            message=f"invalid module file: {problem}",
+            message=f"invalid module file in {ref}: {problem}",
             details={
+                "module_ref": ref,
                 "module_type": module_type,
                 "errors": [{"field": printable_label(violation.field), "problem": problem}],
             },
@@ -1101,8 +1104,8 @@ def _check_root_links(root: Path, module_type: str) -> None:
             AaestroError(
                 category=ErrorCategory.MODULE,
                 code=ErrorCode.MOD_003,
-                message=f"module directory cannot be read: {module_type}",
-                details={"module_type": module_type},
+                message=f"module directory cannot be read: {ref}",
+                details={"module_ref": ref, "module_type": module_type},
             )
         )
 

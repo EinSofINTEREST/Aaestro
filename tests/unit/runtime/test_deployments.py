@@ -2998,6 +2998,50 @@ async def test_reattach_revokes_a_deployment_whose_manifest_is_gone(workspace, h
             registry.identify(agent.access_credential)
 
 
+async def test_reattach_loses_a_deployment_whose_module_version_is_gone(workspace, healthy):
+    """#435 — 배포 뒤 선언한 모듈 버전 디렉토리가 사라지면 다시 세울 마운트가 없다.
+
+    재부착은 typed 에러를 lost 로 바꾸고, 이유 문구에는 호스트 경로가 없다.
+    """
+    catalog = Catalog.under(workspace)
+    store = InMemoryDeploymentStore()
+    first_docker = TrackingDocker()
+
+    def manager(docker) -> DeploymentManager:
+        return DeploymentManager(
+            catalog=catalog,
+            author=Author(catalog=catalog),
+            store=store,
+            secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
+            launcher=AgentLauncher(
+                engine=DockerEngine(client=docker, network="agents", internal=True),
+                health_interval_s=10.0,
+                health_sleep=Tick(),
+            ),
+            ready_poll_s=0.0,
+            sleep=NoSleep(),
+        )
+
+    first = manager(first_docker)
+    record = await first.deploy(TWO)
+    await first.launcher.stop_all()
+    shutil.rmtree(workspace / "modules" / "promptsets" / "solo" / "0.1.0")
+    later = TrackingDocker(attached=("agents",))
+    later.created = list(first_docker.created)
+    second = manager(later)
+
+    touched = await second.reattach()
+
+    assert [(r.deployment_id, r.status) for r in touched] == [
+        (record.deployment_id, DeploymentStatus.LOST)
+    ]
+    assert touched[0].error == (
+        "cannot rebuild from declarations: module not found: promptsets/solo@0.1.0"
+    )
+    assert str(workspace) not in touched[0].error
+    assert second.launcher.launched == {}
+
+
 class VanishingDocker(TrackingDocker):
     """찾은 뒤 조회하는 사이 컨테이너가 사라진다 — SDK 는 NotFound 같은 자기 예외를 던진다."""
 

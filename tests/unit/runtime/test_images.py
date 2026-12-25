@@ -2073,7 +2073,35 @@ def test_the_copy_error_carries_no_link_target(builder, workspace, tmp_path_fact
         False,
     )
     assert str(outside) not in f"{err.message} {err.details} {err.__cause__!r}"
+    # 어느 모듈인지 말한다 — 레지스트리 Containment 에러와 같은 결 (ref 만, 호스트 경로는 없다)
+    assert err.message.startswith("invalid module file in skillsets/pack@0.1.0: ")
+    assert err.details["module_ref"] == "skillsets/pack@0.1.0"
+    assert str(workspace) not in f"{err.message} {err.details}"
     assert not (context / "modules" / "promptsets").exists(), "복사가 시작되기 전에 거절한다"
+
+
+def test_a_version_directory_outside_its_root_is_refused_without_walking_it(
+    builder, workspace, tmp_path_factory
+):
+    """버전 디렉토리가 종류 루트 밖으로 해석되면 그 호스트 트리를 훑지 않고 MOD_001 이다.
+
+    밖의 트리에는 링크 검사가 잡을 절대 링크가 있다 — 훑었다면 MOD_003 이 먼저 났다.
+    """
+    outside = tmp_path_factory.mktemp("outside")
+    write(outside / "skillset.yaml", {"kind": "Skillset"})
+    (outside / "leak.txt").symlink_to("/etc/hostname")
+    pack = workspace / "modules" / "skillsets" / "pack"
+    pack.mkdir(parents=True)
+    (pack / "0.1.0").symlink_to(outside, target_is_directory=True)
+    declare(workspace, "skillsets", "skillsets/pack@0.1.0")
+    context = workspace / "ctx"
+    context.mkdir()
+
+    with pytest.raises(AaestroError) as exc_info:
+        builder._copy_modules(context, _manifest(builder))
+
+    assert exc_info.value.code == ErrorCode.MOD_001
+    assert not (context / "modules").exists()
 
 
 def test_the_copy_error_prints_no_line_separator_from_a_link_name(

@@ -143,8 +143,9 @@ def test_only_the_declared_module_versions_are_in_the_container(workspace, conta
     assert (workspace / "modules" / "memorysets").is_dir(), "선언 밖의 모듈은 호스트에 있다"
 
 
-def test_an_in_place_module_edit_is_visible_for_reload(workspace, container):
-    """02 Hot Reload — 버전 디렉토리 안의 파일 수정 · 원자적 파일 교체는 떠 있는 컨테이너가 본다."""
+def test_an_in_place_module_edit_is_visible_in_the_container(workspace, container):
+    """버전 디렉토리 안의 파일 수정 · 원자적 파일 교체가 바인드로 보인다 (리로드 자체는
+    tests/integration/agentd/test_reload_container.py)."""
     version = workspace / "modules" / "promptsets" / "claude-code" / "0.1.0"
     target = next(p for p in sorted((version / "templates").iterdir()) if p.is_file())
     inside = f"/app/modules/promptsets/claude-code/0.1.0/templates/{target.name}"
