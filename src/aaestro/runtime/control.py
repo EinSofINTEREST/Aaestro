@@ -576,7 +576,7 @@ class ControlClient:
             self._require_encodable(body, task_id=task_id)
         try:
             # 스트림으로 받아 헤더를 먼저 본다 — 압축 응답을 풀면 작은 본문이 부풀어 오른다.
-            # shortcut: 2xx identity 본문 크기 상한은 없다 (#793), 압축 해제와 거절 본문만 막는다
+            # shortcut: 2xx identity 본문 크기 상한은 없다 (#1221), 압축 해제와 거절 본문만 막는다
             async with self._client.stream(
                 method,
                 f"{self._base_url}{path}",
