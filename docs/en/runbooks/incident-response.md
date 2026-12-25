@@ -225,6 +225,19 @@ permission agent granting to itself, or a worker agent calling the grant API dir
 3. Refusals are the ceiling doing its job. Raise a ceiling only by changing the group
    declaration, never to silence this alert.
 
+### MemoryCurationHalted
+
+A memory curation pass judged more than half of its new candidates `reject` and stopped
+without recording or deactivating anything. A healthy question rejects a minority; this
+means the curation question or its bands are wrong for that space.
+
+1. Find the pass in the logs: ERROR `memory curation pass halted, reject ratio above limit`
+   (`memory_space`, `question`, `act`, `uncertain`, `reject`). No memory text is logged.
+2. Nothing changed in the space — judgments were not stored, so the next pass asks again and
+   halts again until the question is fixed.
+3. Recalibrate or rewrite the question (06 Calibration) and bump the decisionset version.
+   A new version re-asks every entry. Do not raise the ratio limit to silence the alert.
+
 ## Escalation
 
 Page for P0/P1. For P2/P3, file an issue with the `run_id` and the error-code

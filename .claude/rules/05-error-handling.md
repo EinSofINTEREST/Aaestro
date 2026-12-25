@@ -477,7 +477,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `decision_source` | str  | 판정 출처 (`fresh`/`cache`/`unreachable`, 레지스트리에 묻지 않는 토큰 모드의 메모리 접근은 `token`) |
 | `grant_id`      | str    | 부여 기록 id |
 | `decided_by`    | str    | 결정 주체 (`declaration`/`operator`/권한 에이전트 이름) |
-| `decision_use`  | str    | 결정 모델 쓰임 (`recall_filter`/`input_screen`/`memory_screen`/`tool_gate`/`node`/`compaction`) |
+| `decision_use`  | str    | 결정 모델 쓰임 (`recall_filter`/`input_screen`/`memory_screen`/`tool_gate`/`node`/`compaction`/`curation`) |
 | `question`      | str    | decisionset 질문 참조 (`alias.question`) |
 | `band`          | str    | 판정 구간 (`act`/`uncertain`/`reject`) |
 | `probability`   | float  | 판정 확률 (0.0~1.0) |
@@ -562,7 +562,7 @@ aaestro_model_requests_total{agent, provider, model, status, fallback_index}
 aaestro_model_tokens_total{agent, model, direction}      # direction: input|output
 
 # Decision metrics (01 Decision Models)
-aaestro_decision_calls_total{agent, provider, model, use, status}   # use: recall_filter|input_screen|memory_screen|tool_gate|node|compaction
+aaestro_decision_calls_total{agent, provider, model, use, status}   # use: recall_filter|input_screen|memory_screen|tool_gate|node|compaction|curation
 aaestro_decision_bands_total{agent, use, question, band}            # band: act|uncertain|reject — uncertain 비율이 구간 건강도
 aaestro_decision_duration_seconds{agent, provider}
 aaestro_decision_unavailable_total{agent, provider, reason}         # reason: timeout|error|circuit_open — 원래 경로로 간 횟수
@@ -605,6 +605,8 @@ aaestro_memory_operations_total{space, op, status}       # op: append|read|lates
 aaestro_memory_search_duration_seconds{space}
 aaestro_memory_entries{space}                            # Gauge
 aaestro_memory_index_lag_seconds{space}
+aaestro_memory_curation_passes_total{space, status}     # 메모리 정리 회차 (#1220) — status: completed|halted|failed. halted 는 회차마다 0 으로 노출하지만 같은 회차의 inc 바로 앞이라 첫 샘플이 1 일 수 있다 (경보가 새 시계열도 본다)
+aaestro_memory_curation_deactivations_total{space}      # 정리 회차가 비활성화한 항목 (enforce 만) — 운영자 관리 라우트의 비활성화는 세지 않는다
 
 # Circuit breaker
 aaestro_circuit_state{target}                            # Gauge: 0 closed / 1 open / 2 half
@@ -797,6 +799,21 @@ groups:
         labels: {severity: warning}
         annotations:
           summary: "Many refused grants — a worker agent may be trying to talk the permission agent past its ceiling"
+
+      - alert: MemoryCurationHalted
+        # 새 판정의 reject 비율이 0.5 를 넘어 정리 회차가 아무것도 기록 · 적용하지 않고 멈췄다 — 질문 · 구간이 틀린 것이다 (#1220)
+        # halted 의 0 노출은 같은 회차의 inc 바로 앞이라 첫 샘플이 1 일 수 있다 — increase() 가 놓치는 새 시계열도 본다 (ServiceRunHalted 와 같은 결)
+        expr: |
+          sum without (status) (
+            increase(aaestro_memory_curation_passes_total{status="halted"}[1h]) > 0
+            or (
+              aaestro_memory_curation_passes_total{status="halted"} > 0
+              unless present_over_time(aaestro_memory_curation_passes_total{status="halted"}[1h] offset 1h)
+            )
+          )
+        labels: {severity: warning}
+        annotations:
+          summary: "Memory curation on {{ $labels.space }} halted — too many rejects in one pass, check the curation question and bands"
 ```
 
 ### Dashboards

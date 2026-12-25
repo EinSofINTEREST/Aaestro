@@ -58,6 +58,18 @@
       ]
     },
     {
+      "title": "Memory curation passes and deactivations",
+      "type": "timeseries",
+      "targets": [
+        {
+          "expr": "sum by (space, status) (increase(aaestro_memory_curation_passes_total[1h]))"
+        },
+        {
+          "expr": "sum by (space) (increase(aaestro_memory_curation_deactivations_total[1h]))"
+        }
+      ]
+    },
+    {
       "title": "Access decisions by outcome (allow, deny, ask) and source",
       "type": "timeseries",
       "targets": [

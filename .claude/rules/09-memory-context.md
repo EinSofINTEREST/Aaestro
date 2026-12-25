@@ -509,7 +509,19 @@ aaestro_memory_entries{space}                          # Gauge
 aaestro_memory_index_lag_seconds{space}                # 인덱싱 큐 지연
 aaestro_memory_recall_injected_tokens{agent}           # Histogram — 회상을 실행해 성공한 태스크마다 1회 observe (빈 회상은 0), 프롬프트 주입량 추적. auto: false · memory 미선언 · 회상 실패는 관측하지 않아 _count 는 태스크 수가 아니다
 aaestro_memory_recall_filtered_total{agent, band}      # 회상 필터가 본 항목 — act|uncertain|reject
+aaestro_memory_curation_passes_total{space, status}    # 메모리 정리 회차 — completed|halted|failed
+aaestro_memory_curation_deactivations_total{space}     # 정리 회차가 비활성화한 항목 (enforce 만)
 ```
+
+> **구현 상태 — 메모리 정리 회차** (#1220): `memory/curation.py` `run_curation_pass` 가 한 회차다 — 판정되지 않은
+> 후보를 오래된 순으로 묶음 한 요청에 묻고 (state 는 space 설명과 항목의 kind · tags · 나이 · importance · 정정 여부 ·
+> 자르고 `defang` 을 지난 본문 — 태그도 `defang` 을 지난다, `decision_use` 는 `curation`. 본문 몫 200자로도 provider 의
+> `max_state_chars` 를 넘으면 최신 후보부터 다음 회차로 미룬다 — 하나도 들지 않으면 묻지 않고 WARN), 새 판정의 reject 비율이 0.5 를 넘으면 아무것도
+> 기록 · 적용하지 않고 `halted` (ERROR, 경보 `MemoryCurationHalted`) 다. 아니면 act · uncertain · reject 를 한
+> 트랜잭션으로 기록하고, `enforce` 만 저장된 reject 를 회차 상한까지 비활성화한다 (`decided_by: curation:<question ref>`,
+> 고정 사유) — 기본 `record` 는 tombstone 을 쓰지 않는다. 결정 모델이 없거나 답하지 못하면 판정을 기록하지 않는다.
+> 운영자가 복원한 항목은 다시 비활성화하지 않는다. **아직 아무도 이 함수를 부르지 않는다** — Memory Service 루프 등록 ·
+> 설정 키 · memoryset 정책 연결은 후속 단계다
 
 메모리 메트릭의 `space` 라벨은 **space id** 다 (별칭이 아니다 — 별칭은 에이전트 관점의
 이름이라 서로 다른 space 가 한 시계열로 합쳐진다). space 로 해석되지 않은 접근 (미선언 별칭, 레지스트리가
