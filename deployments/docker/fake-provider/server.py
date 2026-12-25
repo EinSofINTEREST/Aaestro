@@ -265,7 +265,7 @@ def _content_for(prompt: str, digest: str) -> str:
     return json.dumps({key: _value_for(key, digest) for key in keys})
 
 
-_LIST_KEYS = frozenset({"findings", "new_items", "seen_ids", "spaces", "notes"})
+_LIST_KEYS = frozenset({"findings", "new_items", "seen_ids", "notes"})
 """state schema 가 리스트로 선언한 키."""
 
 _BOOL_KEYS = frozenset({"needs_research", "approved"})

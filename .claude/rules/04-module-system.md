@@ -1122,7 +1122,7 @@ graphs/{name}.yaml
    - Promptset: 필수 변수 추가·삭제 등 변수 스키마 breaking 변경 = **major** /
      optional 변수 추가·문구 수정 = minor/patch
    - Memoryset: 임베딩 모델/차원 변경 = minor 이상 (전체 재인덱싱 수반) /
-    `curation` 의 `question` 교체 · 필드 추가·제거 = minor 이상 (정리 판정이 달라진다), 수치 (`grace_days` 등) 조정 = patch
+     `curation` 의 `question` 교체 · 필드 추가·제거 = minor 이상 (정리 판정이 달라진다), 수치 (`grace_days` 등) 조정 = patch
    - Decisionset: 질문 삭제·이름 변경·`kind` 변경·보기/등급 집합 변경 = **major** /
      `ask` 문구 수정 = minor (구간 재보정 수반) / 구간 · `use_bands` 만 조정 = patch
    - Skillpack: skill 삭제·이름 변경 = **major** / skill 추가·`description` 변경(모델이 skill 을

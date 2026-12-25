@@ -103,7 +103,7 @@ class MemoryEntry(BaseModel):
 ### Entry Rules
 
 1. **Append-only**: 항목 수정/삭제 금지 — 정정은 `supersedes` 로 새 항목 작성.
-   삭제는 정리 (`purge` — 비활성화 뒤 유예가 지난 것, 메모리 정리 절)  와 운영자 delete 만 수행한다.
+   삭제는 정리 (`purge` — 비활성화 뒤 유예가 지난 것, 메모리 정리 절) 와 운영자 delete 만 수행한다.
    운영자의 비활성화 · 복원 (#1031) 은 항목을 고치지 않고 append-only 표 (`memory_tombstones` —
    `entry_id` · `space` · `op` (`deactivate` | `restore`) · `reason` · `decided_by` · `at`) 에 기록을 더하며,
    항목의 마지막 기록이 그 상태다. 운영자 조작은 Memory Service 관리 라우트
@@ -261,7 +261,7 @@ Memory Space ──┬── Vector index    (embedding — 의미 검색)
 4. **Materialize 는 id 점조회**: 검색 hit 의 항목은 저장소에서 **hit id 로 조회**한다
    (`MemoryStore.get_many`, space 당 한 쿼리). 최근 N건 scan 결과 맵으로 hit 을 항목으로 바꾸지
    않는다 — scan 상한이 곧 기억의 지평선이 되어, 인덱스에 있어도 상한보다 오래된 기억이 조용히
-   버려진다. 저장소에 없는 hit (TTL 삭제 뒤 인덱스 지연) 은 DEBUG 로그와 함께 그 hit 만 탈락한다.
+   버려진다. 저장소에 없는 hit (운영자 delete · 정리 purge 뒤 인덱스 지연) 은 DEBUG 로그와 함께 그 hit 만 탈락한다.
    **정정 해석도 같은 점조회다**: `Recall.search` 가 hit id 들 중 다른 항목이 `supersedes` 로 가리키는 것
    (`MemoryStore.superseded`, 쿼리 한 번) 을 거른다 — 서비스·HTTP·`memory_search` tool 이 같은 규칙을 쓰고,
    원본과 정정이 모두 최근 N건 밖이어도 대체된 기억이 주입되지 않는다

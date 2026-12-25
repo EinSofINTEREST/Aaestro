@@ -33,7 +33,7 @@ def asking(*keys: str) -> str:
     return f"Respond with a JSON object containing exactly these keys: {', '.join(keys)}"
 
 
-@pytest.mark.parametrize("key", ["findings", "new_items", "seen_ids", "spaces"])
+@pytest.mark.parametrize("key", ["findings", "new_items", "seen_ids"])
 def test_a_list_key_comes_back_as_a_list(key: str):
     """state schema 가 리스트로 선언한 키 — 대역도 그 계약을 지켜야 한다."""
     assert isinstance(answered(asking(key))[key], list)

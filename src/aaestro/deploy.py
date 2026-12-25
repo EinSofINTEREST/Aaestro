@@ -218,7 +218,7 @@ class DeployValidator:
     `Author.validate` 가 그 자리다 (#260).
     """
     memorysets: Mapping[str, LoadedMemoryset] = field(default_factory=dict)
-    """memoryset ref → 로드된 정책. 부착 위치와 `spec.scope` 의 일치, service 의 compaction 을 본다.
+    """memoryset ref → 로드된 정책. 부착 위치와 `spec.scope` 의 일치, service 의 curation 을 본다.
 
     비어 있으면 그 검사는 아무 것도 보지 못한다 — 호출자가 반드시 채워야 하며,
     `Author.validate` 가 그 자리다 (#467).

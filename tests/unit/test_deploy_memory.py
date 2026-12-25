@@ -426,28 +426,10 @@ def test_authoring_rejects_a_curation_question_whose_decisionset_is_missing(tmp_
 
 
 def repo_copy(tmp_path: Path) -> Path:
-    """저장소 선언의 사본 — memoryset 은 curation 선언으로 맞춘다.
-
-    저장소 선언의 이동 (#1223 다음 단계) 과 무관하게 이 검사들이 돌게 한다: 정리 정책을
-    fixture 질문으로 덮고, 그 decisionset 이 없으면 fixture 의 것을 게시한다.
-    """
+    """저장소 선언의 사본."""
     for name in ("agents", "graphs", "groups", "modules"):
         shutil.copytree(REPO_ROOT / name, tmp_path / name)
-    for path in (tmp_path / "modules" / "memorysets").glob("*/*/memoryset.yaml"):
-        edit(path, _curated)
-    target = tmp_path / "modules" / "decisionsets" / "memory-curation" / "0.1.0"
-    if not target.exists():
-        shutil.copytree(FIXTURE_DECISIONSET, target)
     return tmp_path
-
-
-def _curated(doc: dict[str, Any]) -> None:
-    doc["spec"].pop("retention", None)
-    doc["spec"]["curation"] = {
-        "trigger_entries": 1000,
-        "keep_kinds": ["fact", "summary"],
-        "question": QUESTION,
-    }
 
 
 def memoryset_path(root: Path, name: str) -> Path:
