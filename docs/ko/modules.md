@@ -795,11 +795,14 @@ nodes:
     agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
     approval: before
     approval_timeout_s: 3600    # 선택 — 게이트에 닿고 이만큼 지나면 만료된다
+    on_reject: stop             # 선택 — stop (기본) | skip_iteration (service 만)
 ```
 
 - **스키마.** `approval` 은 `before` · `after` 를 받는다. `approval_timeout_s` 는
   양수이고 유한한 수여야 하며 `approval` 이 있어야 한다. 서브그래프 노드 · decision 노드의 `approval`
   은 `VAL_002` 다. service 그래프는 선언할 수 있다 (아래 **service 그래프**). timeout 은 게이트의 `deadline` 이 된다 — 아래 **만료**.
+  `on_reject` (`stop` 기본 · `skip_iteration`) 는 `approval` 이 있어야 하고 `before` · `after` 모두에 적용된다. 모르는 값과
+  mission 그래프의 `skip_iteration` 은 `VAL_002` 다 (아래 **iteration 건너뛰기**).
 - **영속 checkpointer 가 필요하다.** 대기는 checkpoint 에서 이어 가므로 `approval` 노드가 있는 그래프는
   `orchestrator.checkpointer` 가 `memory` 면 `GRAPH_001` 이다 — 배포 검증에서, 그리고 run 제출 · 재개 · fork 에서 다시
   (run 저장소가 없을 때도). 로컬 `aaestro run` · `deploy` · `validate` 도 설정의 같은 값을 읽고, 설정 디렉토리가 없으면
@@ -824,10 +827,22 @@ nodes:
   다시 멈춰도 그 게이트가 닫힌다. 결정이 기록된 뒤에 들어온 drain 은 승인된 iteration 을 취소하지 않는다 — 그 iteration 은 끝까지 돌고 drain 은 다음 iteration 경계에서 따른다. 대기를 기록하지 못하면 (run 저장소 오류) run 은 `failed` 가 되지 않는다 — 기록은 임대를 놓은 `running` 으로 남고, 재개하면 같은 게이트를 다시 묻는다. 결정이 기록된 뒤 iteration 이 다시 시작하기 전에 끊긴 run 을 재개하면 다음 iteration 으로
   넘어가지 않고 같은 iteration 의 같은 게이트를 다시 묻는다 (`edit` patch 는 다시 낸다) — 실패 연속은 이어진다. 게이트의 `iteration` 은 노드
   통과 수이지 service 회차가 아니다.
+- **iteration 건너뛰기** (`on_reject: skip_iteration`, service 그래프만). `reject` 나 만료는 그 iteration 만 버리고 run 은
+  계속된다. 결정 API · 판정 (`reject` · `timeout`) · 감사 로그 · `aaestro_approval_decisions_total` 은 그대로이고 이력 행에
+  `skipped` 표시가 붙는다. 사람의 반려도 기록하기 전에 슬롯을 잡는다 (없으면 `GRAPH_001`, 기록 없음). 기록은 `running` 으로
+  남고 회차는 N+1, 입력 시도는 하나 오른다 — 다음 iteration 은 회차 N 의 시작 입력에서 시작하고 (노드 출력과 보류된 `after`
+  출력은 버린다) 건너뛴 iteration 의 완료된 태스크에 합류하지 않는다. 그 iteration 전에 idle backoff 를 한 단계 올린다
+  (작업을 찾으면 평소처럼 처음 단계로). `aaestro_service_iterations_total{status="skipped"}` 가 한 번 세고, 실패 연속은
+  오르지도 초기화되지도 않으며 run 은 끝난 것으로 세지 않는다. 결정 뒤 구동 시작이 실패하면 기록은 임대를 놓은 `running`
+  으로 남고, 재개는 같은 게이트를 다시 묻지 않고 다음 iteration 으로 간다 (`approve` · `edit` 와 다르다). 건너뛰기가 이긴 뒤
+  다음 iteration 전에 drain 을 보면 run 은 멈춘다 — 마저 돌릴 승인된 iteration 이 없다. 기다리는 중의 drain 은 그대로
+  게이트를 `drained` 로 닫는다.
 - **만료.** 게이트의 `deadline` 이 지나면 control plane 이 `timeout` 결정 (`decided_by: system:timeout`) 으로 닫고 run 은
   멈춘다 (`stopped`) — mission · service 모두. 15초마다 훑으므로 마감보다 그만큼, 훑기가 실패하면 그 이상 늦게 닫힐 수 있다. 닫기는 결정과 같은
   조건부 갱신이라 사람이 같은 때 결정하거나 control plane 여럿이 run 저장소를 함께 써도 결정은 하나다.
-  `approval_timeout_s` 가 없는 게이트는 만료되지 않는다.
+  `approval_timeout_s` 가 없는 게이트는 만료되지 않는다. 만료된 `skip_iteration` 게이트는 run 을 멈추지 않고 iteration 을
+  건너뛴다: 훑기가 `timeout` 을 기록하기 전에 슬롯을 잡고 (빈 슬롯이 없으면 게이트를 열어 둔 채 WARN `approval gate expiry
+  not recorded` (`GRAPH_001`) 를 남기고 다음 훑기에 다시 — 그만큼 더 늦게 닫힐 수 있다), 이긴 훑기만 다음 iteration 을 구동한다.
 - `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문 (state 압축 · 전달) 을 남긴다.
 
 ### 피드백 수집

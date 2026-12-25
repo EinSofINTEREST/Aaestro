@@ -884,10 +884,13 @@ nodes:
     agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
     approval: before
     approval_timeout_s: 3600    # optional — the gate expires this long after it is reached
+    on_reject: stop             # optional — stop (default) | skip_iteration (service only)
 ```
 
 - **Schema.** `approval` takes `before` or `after`. `approval_timeout_s` is a positive finite number and needs `approval`. A subgraph node or a decision node
   that declares `approval` is `VAL_002`; a service graph may declare it (see **Service graphs** below). The timeout becomes the gate's `deadline`; see **Expiry** below.
+  `on_reject` (`stop` by default, or `skip_iteration`) needs `approval` and applies to `before` and `after` alike; an unknown value is `VAL_002`,
+  and so is `skip_iteration` in a mission graph (see **Skipping an iteration** below).
 - **A durable checkpointer is required.** The wait continues from a checkpoint, so a graph with an `approval` node is
   `GRAPH_001` when `orchestrator.checkpointer` is `memory` — at deploy validation, and again at run submit,
   resume and fork (also when there is no run store). The local `aaestro run`, `deploy` and `validate` read the same
@@ -915,11 +918,26 @@ nodes:
   run parks at the next gate, that gate is closed too. A drain that arrives after a decision is recorded never cancels the approved iteration: that iteration finishes and the drain takes effect at the next iteration boundary. If recording the wait fails (a run store error), the run is not marked `failed`: its record stays `running` with the lease released, and resuming it asks the same gate again. If the run is resumed after a decision was recorded but before the iteration restarted, it asks the
   same gate again in the same iteration instead of skipping to the next one (an `edit` patch must be given again); the failure streak carries over.
   The gate's `iteration` is the node's pass count, not the service iteration.
+- **Skipping an iteration** (`on_reject: skip_iteration`, service graphs only). A `reject` or an expiry drops only
+  that iteration and the run goes on. The decision API, the verdicts (`reject`, `timeout`), the audit log and
+  `aaestro_approval_decisions_total` stay the same; the history row is marked `skipped`. A human reject takes a slot
+  before it records anything (`GRAPH_001` and nothing recorded when there is none). The record stays `running`, the
+  iteration number moves to N+1 and the input attempt goes up by one: the next iteration starts from iteration N's
+  start input (node outputs and the held `after` output are dropped) and does not join the skipped iteration's
+  completed tasks. Idle backoff goes up one step before that iteration (work found resets it as usual).
+  `aaestro_service_iterations_total{status="skipped"}` counts the skip once; the failure streak neither grows nor
+  resets, and the run is not counted as finished. If the drive fails to start after the decision, the record stays
+  `running` with the lease released and resuming it goes on to the next iteration instead of asking the same gate
+  (unlike `approve` and `edit`). A drain seen after a skip won and before the next iteration stops the run — there is
+  no approved iteration to finish. A drain while waiting still closes the gate as `drained`.
 - **Expiry.** Once a gate's `deadline` passes, the control plane closes it with a `timeout` decision
   (`decided_by: system:timeout`) and the run stops (`stopped`) — mission and service alike. A sweep runs every
   15 seconds, so a gate can close about that long after its deadline, and later when a sweep fails. Closing is the same conditional update as a
   decision: a person deciding at the same moment, or several control planes sharing the run store, still leave one
-  decision. A gate without `approval_timeout_s` never expires.
+  decision. A gate without `approval_timeout_s` never expires. An expired `skip_iteration` gate skips the iteration
+  instead of stopping the run: the sweep takes a slot before it records the `timeout` (with none free it leaves the
+  gate open, logs WARN `approval gate expiry not recorded` with `GRAPH_001` and tries again on the next sweep, so the
+  gate can close later still), and only the winning sweep drives the next iteration.
 - `aaestro state-artifacts-prune` keeps the originals (state and delivered) of every unfinished run, `waiting_human` included.
 
 ### Feedback collection

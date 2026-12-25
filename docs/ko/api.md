@@ -1286,6 +1286,12 @@ thread 가 게이트 노드부터 이어진다 — 앞 노드는 다시 돌지 �
 결정하거나 control plane 여럿이 run 저장소를 함께 써도 결정은 하나만 기록되고, 진 사람은 `409` `GRAPH_006` 을 받는다.
 게이트는 마감보다 훑기 주기 (15초) 만큼, 훑기가 실패하면 그 이상 늦게 닫힐 수 있다. `approval_timeout_s` 가 없는 게이트는 만료되지 않는다.
 
+`on_reject: skip_iteration` 으로 선언한 service 게이트는 `reject` · 만료에도 run 을 멈추지 않는다: 결정은 같은 방식으로
+기록되고 (이력에 `skipped` 표시), run 은 `running` 으로 남아 건너뛴 iteration 의 시작 입력에서 다음 iteration 으로 가며
+`aaestro_service_iterations_total{status="skipped"}` 로 한 번 센다. 이런 게이트의 반려는 run 슬롯을 먼저 잡고, 빈 슬롯이
+없으면 아무것도 기록하지 않고 `GRAPH_001` 이다. 슬롯이 없는 만료는 게이트를 열어 두고 다음 훑기에 다시 한다
+([modules](modules.md#노드-승인)).
+
 ### `POST /v1/runs/{run_id}/steer`
 
 run 이 실행 중인 태스크의 방향을 **지금까지의 작업을 버리지 않고** 바꾼다. 취소 후 재제출은
