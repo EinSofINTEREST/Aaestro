@@ -172,3 +172,35 @@ async def test_not_driven_here_501_is_restored_as_graph_001_with_run_id():
     assert err.message == "nobody drives it"
     assert err.details["run_id"] == "run-1"
     assert err.details["http_status"] == "501"
+
+
+async def test_check_auth_succeeds_only_on_204_with_the_channel_token():
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(204)
+
+    control = client(handler)
+    await control.check_auth()
+    await control.aclose()
+
+    (request,) = seen
+    assert (request.method, request.url.path) == ("GET", "/v1/auth")
+    assert request.headers["authorization"] == f"Bearer {TOKEN}"
+
+
+@pytest.mark.parametrize(
+    ("answer", "code"),
+    [
+        (httpx.Response(200, text="<html>proxy</html>"), "GRAPH_001"),
+        (httpx.Response(200, json={}), "GRAPH_001"),
+        (httpx.Response(401, json={"detail": "unauthorized"}), "ACC_001"),
+        (httpx.Response(503, text="down"), "NET_001"),
+    ],
+    ids=["proxy-page", "json-200", "refused", "unavailable"],
+)
+async def test_check_auth_fails_on_anything_but_204(answer, code):
+    err = await failure(lambda r: answer, lambda c: c.check_auth())
+
+    assert err.code == code

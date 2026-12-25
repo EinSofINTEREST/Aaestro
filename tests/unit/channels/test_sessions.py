@@ -1056,12 +1056,27 @@ async def test_stale_message_answered_401_closes_when_another_stale_check_authen
     await settle(s.sessions)
 
 
-async def test_stale_message_answered_401_closes_when_the_watch_poll_authenticated(stack):
+def auth_check_fails(s: Stack, monkeypatch, calls: list[str] | None = None) -> None:
+    """인증 확인이 timeout 으로 실패한다 — 토큰을 증명하지 못한다."""
+
+    async def slow() -> None:
+        if calls is not None:
+            calls.append("auth")
+        raise AaestroError(category=ErrorCategory.TIMEOUT, code=ErrorCode.NET_002,
+                           message="slow", retryable=True)  # fmt: skip
+
+    monkeypatch.setattr(s.control, "check_auth", slow)
+
+
+async def test_stale_message_answered_401_closes_when_the_watch_poll_authenticated(
+    stack, monkeypatch
+):
     """주기의 근거는 같은 감시 루프 회차의 ``poll_runs`` 확인도 된다 — 그 끝에서 닫는다."""
     s = stack()
     s.runtime.gate.clear()
     await s.deliver(message(1))  # 감시하는 run — poll 이 인증된 답을 받는다
     await stale_refused(s, 2)
+    auth_check_fails(s, monkeypatch)  # 재처리 끝의 인증 확인으로는 닫히지 않게
     gateway = s.gateway()
 
     await gateway.retry_pending()
@@ -1074,10 +1089,30 @@ async def test_stale_message_answered_401_closes_when_the_watch_poll_authenticat
     await settle(s.sessions)
 
 
-async def test_stale_message_answered_401_alone_is_not_closed(stack):
-    """다른 조회가 하나도 없으면 근거가 없다 — 닫지 않고 다음 주기에 다시 본다 (남는 한계)."""
+async def test_stale_message_answered_401_alone_closes_after_the_auth_check(stack):
+    """다른 조회가 없어도 인증 확인이 토큰을 증명하면 세션 없음이다 — 실패로 닫고 안내 한 번."""
     s = stack()
     await stale_refused(s, 1)
+    gateway = s.gateway()
+
+    await gateway.retry_pending()
+    await gateway.retry_pending()
+    await gateway.poll_runs()
+
+    assert await s.store.pending("ops") == []
+    assert inbound_count(s, "failed") == 1
+    assert sent(s) == [FAILURE_NOTICE.format(code=" (TO_001)")]
+
+
+async def test_stale_message_answered_401_alone_is_not_closed_when_the_auth_check_fails(
+    stack, monkeypatch
+):
+    """인증 확인이 실패하면 (401 · timeout · 모양) 근거가 없다 — 닫지 않고 다음 주기에 다시 본다.
+    한 주기에 확인은 한 번이다 (재처리와 이어지는 poll 이 각각)."""
+    s = stack()
+    await stale_refused(s, 1)
+    calls: list[str] = []
+    auth_check_fails(s, monkeypatch, calls)
     gateway = s.gateway()
 
     await gateway.retry_pending()
@@ -1086,6 +1121,27 @@ async def test_stale_message_answered_401_alone_is_not_closed(stack):
     assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:1"]
     assert inbound_count(s, "failed") == 0
     assert sent(s) == []
+    assert calls == ["auth", "auth"]
+
+
+async def test_stale_401_close_whose_marking_fails_notifies_once_on_the_next_cycle(
+    stack, monkeypatch
+):
+    """닫기 (``mark_done``) 가 실패하면 안내하지 않는다 — 다음 주기가 닫고 한 번만 알린다."""
+    s = stack()
+    await stale_refused(s, 1)
+    closing_fails_once(s, monkeypatch)
+    gateway = s.gateway()
+
+    await gateway.retry_pending()
+    assert sent(s) == []
+    assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:1"]
+    await gateway.retry_pending()
+    await gateway.retry_pending()
+
+    assert sent(s) == [FAILURE_NOTICE.format(code=" (TO_001)")]
+    assert inbound_count(s, "failed") == 1
+    assert await s.store.pending("ops") == []
 
 
 async def test_wrong_channel_token_closes_no_stale_message(stack):
@@ -1138,6 +1194,98 @@ async def test_resend_to_the_first_session_finds_the_turn_its_own_carry_over_mad
         (False, "m1"), (True, "m2"),
     ]  # fmt: skip
     assert await s.store.pending("ops") == []
+
+
+# --- #1215: 이어받은 세션 사슬을 따라가는 상한 확인 ------------------------------------------
+
+
+def quiet(s: Stack) -> None:
+    """대화가 지금 매핑한 세션이 조용해지게 — 다음 보내기가 이어받은 세션으로 간다."""
+    s.clock.now = max(r.last_activity for r in s.session_store.list()) + IDLE_CLOSE_S + 1
+
+
+async def carried_hops_away(s: Stack, hops: int) -> tuple[str, str]:
+    """마지막 메시지의 턴이 첫 세션에서 ``hops`` 번 이어받은 세션에 있고 답은 잃었다. inbox 의 기록
+    세션은 첫 세션이고 받은 지 상한이 지났다. (마지막 메시지 키, 턴이 있는 세션) 을 돌려준다."""
+    await s.deliver(message(1))
+    await settle(s.sessions)
+    first = await s.store.session_for("ops", "c1")
+    assert first is not None
+    for n in range(2, hops + 1):  # 매핑을 다음 세션으로 옮기는 메시지
+        quiet(s)
+        await s.deliver(message(n))
+        await settle(s.sessions)
+    last = hops + 1
+    quiet(s)
+    received_long_ago(s)
+    assert await s.store.record("ops", message(last))
+    now(s)
+    s.transport.lose = 3
+    await s.gateway().handle(message(last))
+    await settle(s.sessions)
+    key = f"c1:{last}"
+    await s.store.set_delivery_session("ops", key, first)
+    landed = first
+    for _ in range(hops):
+        landed = carry_id(landed)
+    assert [text for sid, text in s.user_turns() if sid == landed] == [f"m{last}"]
+    return key, landed
+
+
+@pytest.mark.parametrize("hops", [1, 2], ids=["a-b", "a-b-c"])
+async def test_stale_message_found_down_the_carry_chain_is_watched_not_failed(stack, hops):
+    s = stack(channel=manifest(idle_close_s=IDLE_CLOSE_S))
+    key, landed = await carried_hops_away(s, hops)
+    (turn,) = [t for t in s.session_store.turns(landed) if t.role == "user"]
+
+    await s.gateway().retry_pending()
+
+    assert not inbound_count(s, "failed")
+    assert key not in {m.delivery_key for m in await s.store.pending("ops")}
+    watched = {w.run_id for w in await s.store.watched("ops")}
+    turns = {(w.session_id, w.seq) for w in await s.store.watched_turns("ops")}
+    assert turn.run_id in watched or (landed, turn.seq) in turns
+    assert sent(s) == []
+
+
+async def test_carry_chain_is_not_followed_past_its_cap(stack, monkeypatch):
+    s = stack(channel=manifest(idle_close_s=IDLE_CLOSE_S))
+    key, _ = await carried_hops_away(s, 2)
+    monkeypatch.setattr("aaestro.channels.gateway.CARRY_CHAIN_MAX", 1)
+    looked: list[str] = []
+    real = s.control.get_session
+
+    async def counted(session_id: str) -> dict[str, Any]:
+        looked.append(session_id)
+        return await real(session_id)
+
+    monkeypatch.setattr(s.control, "get_session", counted)
+
+    await s.gateway().retry_pending()
+
+    assert len(looked) == 2  # 처음 보낸 세션 + 이어받은 세션 하나
+    assert key not in {m.delivery_key for m in await s.store.pending("ops")}
+    assert inbound_count(s, "failed") == 1
+
+
+async def test_carry_chain_lookup_failure_leaves_the_message_pending(stack, monkeypatch):
+    """뒤 세션 조회가 401 이 아닌 이유로 실패하면 확인 실패다 — 닫지 않고 다음 주기에 다시 본다."""
+    s = stack(channel=manifest(idle_close_s=IDLE_CLOSE_S))
+    key, landed = await carried_hops_away(s, 1)
+    real = s.control.get_session
+
+    async def down_after_first(session_id: str) -> dict[str, Any]:
+        if session_id == landed:
+            raise AaestroError(category=ErrorCategory.NETWORK, code=ErrorCode.NET_001,
+                               message="down", retryable=True)  # fmt: skip
+        return await real(session_id)
+
+    monkeypatch.setattr(s.control, "get_session", down_after_first)
+
+    await s.gateway().retry_pending()
+
+    assert key in {m.delivery_key for m in await s.store.pending("ops")}
+    assert not inbound_count(s, "failed")
 
 
 # --- PR #1210 재리뷰: 관문을 건너뛴 상한 확인 · 닫기 실패 뒤의 중복 안내 ------------------------
