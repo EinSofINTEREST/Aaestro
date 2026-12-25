@@ -423,3 +423,29 @@ async def test_poll_runs_backed_off_run_notifies_a_gate_that_opens_late(
     assert sent.buttons[0].value == f"approve:{GATE}"
     await tick(gw, ticks, 400)
     assert len(adapter.sent) == 1
+
+
+async def test_decide_confirmation_is_sent_once_when_closing_fails_first(
+    store, plane, control, metrics, monkeypatch
+):
+    """확인은 메시지를 닫은 뒤에 보낸다 — 닫기가 실패해 다시 처리되면 확인이 두 번 가지 않는다."""
+    await notify(store, plane, control, metrics)
+    real = store.mark_done
+    failed: list[str] = []
+
+    async def flaky(channel: str, delivery_key: str) -> bool:
+        if not failed:
+            failed.append(delivery_key)
+            raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003,
+                               message="x", retryable=True)  # fmt: skip
+        return await real(channel, delivery_key)
+
+    monkeypatch.setattr(store, "mark_done", flaky)
+    adapter = FakeAdapter()
+    gate = gateway(adapter, store, control, metrics)
+    assert await store.record("ops", press(f"approve:{GATE}"))
+
+    await gate.handle(press(f"approve:{GATE}"))
+    await gate.handle(press(f"approve:{GATE}"))
+
+    assert [m.text for m in adapter.sent] == ["Decision recorded: approve."]

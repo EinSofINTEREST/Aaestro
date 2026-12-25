@@ -43,6 +43,9 @@ if TYPE_CHECKING:
     import random
     from collections.abc import AsyncIterator, Awaitable, Callable
 
+    # `handle` 이 메시지를 닫은 뒤에 보낼 대화 안내 — 닫은 쪽만 보낸다
+    _Notices = list[Callable[[], Awaitable[None]]]
+
     from aaestro.channels.control_client import ControlClient
     from aaestro.channels.platforms.base import Adapter, InboundMessage
     from aaestro.channels.store import ChannelStore, RunWatch, TurnWatch
@@ -388,7 +391,11 @@ class Gateway:
             log.warning("channel pending message not checked", error_code=err.code)
             return False
         if session_id is None:
-            await self._expire(message)
+            # 보낸 적 없는 메시지는 _dispatch 의 관문을 지나지 않았을 수 있다 (닫기 실패 · 재시작)
+            if self._gated(message, log):
+                await self._close_denied(message, log)
+            else:
+                await self._expire(message)
             return False
         try:
             view = await self._control.get_session(session_id)
@@ -510,8 +517,10 @@ class Gateway:
         메시지를 끝없이 다시 보내지 않게.
         """
         log = self._log.bind(chat=message.chat, platform_user=message.user)
+        # 안내는 닫은 뒤에 보낸다 — 닫기가 실패해 다시 처리되면 같은 안내가 두 번 가지 않게
+        notices: _Notices = []
         try:
-            status = await self._dispatch(message, log)
+            status = await self._dispatch(message, log, notices)
             if status is None:
                 return
         except AaestroError as err:
@@ -533,27 +542,51 @@ class Gateway:
             log.error("channel message could not be marked done", error_code=err.code)
             return
         # 닫은 쪽만 센다 — 남은 pending 은 뒤의 재처리 · 상한 확인이 닫으며 센다 (두 번 세지 않게)
-        if closed:
-            self._counters[INBOUND, status].inc()
+        if not closed:
+            return
+        self._counters[INBOUND, status].inc()
+        for notice in notices:
+            await notice()
 
-    async def _dispatch(self, message: InboundMessage, log: Any) -> str | None:
-        """The inbound status to count; None leaves the message pending (nothing was called)."""
+    async def _dispatch(self, message: InboundMessage, log: Any, notices: _Notices) -> str | None:
+        """The inbound status to count; None leaves the message pending (nothing was called).
+
+        대화에 보낼 안내는 ``notices`` 에 모은다 — `handle` 이 메시지를 닫은 뒤에 보낸다.
+        """
+        if self._gated(message, log):
+            return DENIED
+        if message.button is not None:
+            # 눌림은 빈 입력의 run 이 아니라 승인 결정이다
+            return await self._decide(message, log, notices)
+        binding = self._channel.spec.binding_for(message.chat, message.is_direct)
+        assert binding is not None  # noqa: S101 — _gated 가 바인딩 없는 메시지를 거절했다
+        async with self._in_order(message.session_key):
+            return await self._converse(message, binding, log, notices)
+
+    def _gated(self, message: InboundMessage, log: Any) -> bool:
+        """Whether the inbound gates refuse the message — allow list, then a matching binding."""
         if message.user not in self._allow:
             log.warning(
                 "channel message from a user outside the allow list",
                 error_code=ErrorCode.CHAN_001,
                 text_chars=len(message.text),
             )
-            return DENIED
-        if message.button is not None:
-            # 눌림은 빈 입력의 run 이 아니라 승인 결정이다
-            return await self._decide(message, log)
+            return True
         binding = self._channel.spec.binding_for(message.chat, message.is_direct)
-        if binding is None:
+        if message.button is None and binding is None:
             log.info("channel message matches no binding", text_chars=len(message.text))
-            return DENIED
-        async with self._in_order(message.session_key):
-            return await self._converse(message, binding, log)
+            return True
+        return False
+
+    async def _close_denied(self, message: InboundMessage, log: Any) -> None:
+        """Close a refused stale message as denied, without a notice (같은 계수 · 조건부 닫기)."""
+        try:
+            closed = await self._store.mark_done(self._channel.name, message.delivery_key)
+        except AaestroError as err:
+            log.error("channel message could not be marked done", error_code=err.code)
+            return
+        if closed:
+            self._counters[INBOUND, DENIED].inc()
 
     @contextlib.asynccontextmanager
     async def _in_order(self, key: str) -> AsyncIterator[None]:
@@ -575,7 +608,9 @@ class Gateway:
             else:
                 self._order[key] = (lock, users - 1)
 
-    async def _converse(self, message: InboundMessage, binding: Binding, log: Any) -> str | None:
+    async def _converse(
+        self, message: InboundMessage, binding: Binding, log: Any, notices: _Notices
+    ) -> str | None:
         """Pass a message to its conversation's session; None leaves the message pending.
 
         멱등은 control plane 이 쥔다 — ``message_id`` 는 ``delivery_key`` 에서 유도해 재전달 ·
@@ -597,7 +632,7 @@ class Gateway:
             return None
         except AaestroError as err:
             if err.code in NOT_DEPLOYED_CODES:
-                return await self._not_deployed(message, kind, str(name), err.code, log)
+                return self._not_deployed(message, kind, str(name), err.code, log, notices)
             if err.retryable:
                 # 재시도를 다 썼어도 접수됐을 수 있다 (control plane 이 턴을 큐로 되돌렸거나 응답만
                 # 잃었다) — 실패로 닫지 않고 재시작이 같은 message_id 로 다시 보낸다
@@ -605,12 +640,14 @@ class Gateway:
                           error_code=err.code)  # fmt: skip
                 return None
             if notify:
-                await self._notify_failure(message, err.code, log)
+                notices.append(functools.partial(self._notify_failure, message, err.code, log))
             raise
         except Exception:
             # 취소는 Exception 이 아니라 안내 없이 그대로 간다 — 실패 기록 · 계수는 handle 몫
             if notify:
-                await self._notify_failure(message, ErrorCode.INTERNAL_001, log)
+                notices.append(
+                    functools.partial(self._notify_failure, message, ErrorCode.INTERNAL_001, log)
+                )
             raise
         if outcome is None:
             return None
@@ -638,10 +675,19 @@ class Gateway:
                     log.error("channel message not confirmed, message left pending",
                               error_code=err.code)  # fmt: skip
                     return None
-                log.error("channel message failed", result=result)
-                # 그 턴의 감시가 있으면 안내는 감시가 보낸다 — 같은 턴에 두 번 가지 않게
+                # 안내는 턴 감시가 보낸다 (전달 기록 뒤 보낸다 — `_send_watched`) — 감시가 이미
+                # 있으면 그것이, 없으면 지금 만든다. 쓰지 못하면 직접 보내지 않고 pending 으로 둔다
                 if notify and not watched:
-                    await self._notify_failure(message, None, log)
+                    try:
+                        await self._store.watch_turn(
+                            self._channel.name, outcome["session_id"], outcome["seq"],
+                            message.chat, message.is_direct, message.reply_to,
+                        )  # fmt: skip
+                    except AaestroError as err:
+                        log.error("channel delivery not recorded, message left pending",
+                                  error_code=err.code)  # fmt: skip
+                        return None
+                log.error("channel message failed", result=result)
                 return FAILED
         if result in ("submitted", "queued") and not await self._watch(
             message, binding, outcome, log
@@ -650,9 +696,9 @@ class Gateway:
         log.info("channel message passed to the session", result=result,
                  text_chars=len(message.text))  # fmt: skip
         if result == "steered":
-            await self._reply(message, STEER_ACCEPTED_NOTICE, log)
+            notices.append(functools.partial(self._reply, message, STEER_ACCEPTED_NOTICE, log))
         elif result == "steer_unavailable":
-            await self._reply(message, STEER_UNAVAILABLE_NOTICE, log)
+            notices.append(functools.partial(self._reply, message, STEER_UNAVAILABLE_NOTICE, log))
         return COMPLETED
 
     async def _post(
@@ -1180,7 +1226,7 @@ class Gateway:
         linked = f"{base}\nUI: {self._ui_url}"
         return linked if self._adapter.fits(linked) else base  # 한도를 넘으면 링크를 뺀다
 
-    async def _decide(self, message: InboundMessage, log: Any) -> str:
+    async def _decide(self, message: InboundMessage, log: Any, notices: _Notices) -> str:
         """Turn an approver's button press into a gate decision (#1083).
 
         버튼 값은 신뢰하지 않는 입력이다 — 이 채널이 이 대화에 알린 게이트만 결정한다. 결정 호출은
@@ -1217,16 +1263,18 @@ class Gateway:
             reply = DECISION_ACCEPTED.format(verdict=verdict)
             log.info("channel decision recorded", verdict=verdict)
             status = COMPLETED
+        outbound = OutboundMessage(chat=message.chat, reply_to=notice.reply_to, text=reply)
+        notices.append(functools.partial(self._confirm_decision, outbound, log))
+        return status
+
+    async def _confirm_decision(self, outbound: OutboundMessage, log: Any) -> None:
         try:
-            await self._adapter.send(
-                OutboundMessage(chat=message.chat, reply_to=notice.reply_to, text=reply)
-            )
+            await self._adapter.send(outbound)
         except Exception as err:  # noqa: BLE001 — 확인 전송 실패는 이미 접수된 결정을 되돌리지 않는다
             log.warning("channel decision reply failed", cause=type(err).__name__)
             self._counters[OUTBOUND, FAILED].inc()
         else:
             self._counters[OUTBOUND, COMPLETED].inc()
-        return status
 
     def _run_text(self, view: dict[str, Any], binding: Binding, kind: str) -> str:
         if kind == "run_failed":
@@ -1241,12 +1289,12 @@ class Gateway:
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         return _truncated(text, self._adapter.fits)
 
-    async def _not_deployed(
-        self, message: InboundMessage, kind: str, name: str, code: str, log: Any
+    def _not_deployed(
+        self, message: InboundMessage, kind: str, name: str, code: str, log: Any, notices: _Notices
     ) -> str:
         log.warning("channel target is not deployed", target_kind=kind, error_code=code,
                     **{kind: name})  # fmt: skip
-        await self._reply(message, NOT_DEPLOYED_NOTICE, log)
+        notices.append(functools.partial(self._reply, message, NOT_DEPLOYED_NOTICE, log))
         return FAILED
 
     async def _notify_failure(self, message: InboundMessage, code: object, log: Any) -> None:

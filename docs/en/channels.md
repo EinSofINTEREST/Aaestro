@@ -233,15 +233,21 @@ connection permission. A binding may target a graph or agent of any group.
    `The request could not be completed (<error code>).`. The code appears only when it is a known
    Aaestro code. Nothing else — no message, details or text — is sent (a missing target has its own notice, step 7).
    Another graph binding sends no failure notice. Whatever the permanent result, the message is marked done, so a restart does not replay failures.
+   Every reply of a handling (this notice, the not-deployed notice of step 7, the steer notices of step 5, a
+   decision's confirmation) is sent only **after** the message is marked done, and only by the handling that
+   closed it: if closing fails the message stays `pending` with nothing sent, and the next handling sends its own
+   reply once (a resend that the control plane answers from the turn may send a different one — for example a
+   failure notice instead of the not-deployed notice). A reply whose send fails after the close is not resent.
    A resend (Pending recovery) that is answered `ignored` because the queued submission of the message failed
    permanently while its answer was lost is a failure too. The control plane records why a turn ended `ignored`
    on the turn (`ignored_by` in `GET /v1/sessions/{id}`, present on ignored turns only): `submission` — it never
    became a run (a permanent submission failure, or the queue of a session that was closed) — or `followup` — an
    intended drop (`followup: ignore` while a run is busy, a steer that could not be passed). On `submission` the
    gateway logs ERROR `channel message failed` (`result` `ignored`, no code), counts `inbound`/`failed` and sends
-   the notice without a code under the same rule, whatever the binding's `followup`. When the turn already has a
-   watch (the first handling was answered `queued`), the watch sends that notice instead, so the conversation gets
-   it once. `followup`, a missing value (a turn stored before the field existed) or an unknown one is not a failure:
+   the notice without a code under the same rule, whatever the binding's `followup`. The notice comes from the
+   turn's watch, which records the delivery before it sends: the gateway uses the watch the turn already has (the
+   first handling was answered `queued`) or writes one now — if it cannot, the message stays `pending` and nothing
+   is sent — so the conversation gets it once even if the message is handled again. `followup`, a missing value (a turn stored before the field existed) or an unknown one is not a failure:
    the message is closed as handled, and a watched turn that ends that way is closed without a notice.
 9. **Run results** (#1081). When the binding declares `deliver`, the run of a message (also one the
    control plane already had, a replay) is recorded as watched. A separate task asks the control plane
@@ -301,7 +307,10 @@ connection permission. A binding may target a graph or agent of any group.
   message that passes the hour while it waits for a worker or its conversation's lock, or between post
   retries, is checked again right before every post attempt and is not posted either; it goes to the same check
   (a newly received message is not re-checked). Before closing it the gateway checks whether the control plane
-  already took it: with no session recorded on its inbox row it was never sent and is closed without a lookup;
+  already took it: with no session recorded on its inbox row it was never sent and is closed without a lookup —
+  after the same gates as a new message (step 3: a sender outside `users.allow`, or no matching binding, closes it
+  as `inbound`/`denied` with no notice; a message that may have missed them because closing failed or the gateway
+  was down sends nothing to such a chat);
   otherwise it reads the session it was first sent to (`GET /v1/sessions/{id}`, one call per such message per
   cycle) and looks for the turn with the message's `message_id`. If the turn exists the message is **not** a
   failure: the gateway puts the same watch as the normal path on it (the result goes back to the original

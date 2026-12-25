@@ -209,13 +209,18 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
    details · 본문 — 은 보내지 않는다 (대상 없음은 7 의 별도 안내). 다른 그래프 바인딩은 실패 안내를 보내지 않는다.
    영구 실패는 결과와 무관하게 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
+   처리 한 번의 회신 (이 안내, 7 의 미배포 안내, 5 의 steer 안내, 결정 확인) 은 메시지를 done 으로 닫은 **뒤에**, 닫은
+   처리만 보낸다: 닫기가 실패하면 아무것도 보내지 않고 `pending` 으로 남으며, 다음 처리가 자기 회신을 한 번 보낸다 (control
+   plane 이 턴으로 답하는 재전송은 다른 회신을 보낼 수 있다 — 예를 들어 미배포 안내 대신 실패 안내). 닫은 뒤 보내기가
+   실패한 회신은 다시 보내지 않는다.
    응답을 잃은 사이 큐잉된 제출이 영구 실패해 재전송 (pending 복구) 이 `ignored` 를 받은 것도 실패다. control plane 은
    턴이 `ignored` 로 끝난 이유를 턴에 남긴다 (`GET /v1/sessions/{id}` 의 `ignored_by`, ignored 턴에만 있다): `submission` —
    run 이 되지 못했다 (영구 제출 실패, 닫힌 세션의 큐) — 또는 `followup` — 의도된 무시 (run 이 도는 동안의
    `followup: ignore`, 보내지 못한 steer). `submission` 이면 게이트웨이는 바인딩의 `followup` 과 무관하게 ERROR
    `channel message failed` (`result` `ignored`, 코드 없음) 를 남기고 `inbound`/`failed` 로 세며, 같은 규칙으로 코드 없는
-   안내를 보낸다. 그 턴에 이미 감시가 있으면 (첫 처리가 `queued` 를 받았다) 안내는 감시가 보낸다 — 대화는 안내를 한 번
-   받는다. `followup` · 값 없음 (필드가 생기기 전에 저장된 턴) · 모르는 값은 실패가 아니다: 처리한 메시지로 닫고, 그렇게
+   안내를 보낸다. 안내는 그 턴의 감시가 보낸다 (전달을 기록한 뒤 보낸다): 턴에 이미 감시가 있으면 (첫 처리가 `queued` 를
+   받았다) 그것을, 없으면 지금 만든다 — 만들지 못하면 `pending` 으로 두고 아무것도 보내지 않는다 — 그래서 메시지를 다시
+   처리해도 대화는 안내를 한 번 받는다. `followup` · 값 없음 (필드가 생기기 전에 저장된 턴) · 모르는 값은 실패가 아니다: 처리한 메시지로 닫고, 그렇게
    끝난 감시 중인 턴도 안내 없이 닫는다.
 9. **run 결과** (#1081). 바인딩이 `deliver` 를 선언하면 메시지의 run (control plane 에 이미 있던 run,
    재처리도) 을 지켜볼 목록에 기록한다. 별도 태스크가 지켜보는 run 마다 control plane 에
@@ -266,7 +271,9 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   세지 않으므로 오래된 메시지가 재시작 뒤 늦게 run 이 되지 않는다) 는 기동 때든 도는 중이든 다시 보내지 않는다 (큐에 있거나 처리 중인 메시지는 빼고).
   다시 넣은 메시지가 작업자 · 대화 잠금을 기다리거나 보내기 재시도 사이에 한 시간을 넘기면 보내기 시도마다 직전에 다시 보고
   역시 보내지 않으며 같은 확인으로 간다 (새로 받은 메시지는 다시 보지 않는다).
-  닫기 전에 control plane 이 이미 받았는지 확인한다: inbox 행에 기록한 세션이 없으면 보낸 적이 없으므로 조회 없이 닫는다. 있으면
+  닫기 전에 control plane 이 이미 받았는지 확인한다: inbox 행에 기록한 세션이 없으면 보낸 적이 없으므로 조회 없이 닫는다 —
+  새 메시지와 같은 관문을 지난 뒤다 (3: `users.allow` 밖 보낸 사람이나 맞는 바인딩이 없으면 안내 없이 `inbound`/`denied` 로
+  닫는다. 닫기 실패 · 게이트웨이 중단으로 관문을 지나지 못했을 수 있는 메시지가 그런 대화에 아무것도 보내지 않게). 있으면
   처음 보낸 그 세션을 읽어 (`GET /v1/sessions/{id}`, 주기마다 그런 메시지 하나당 한 번) 그 메시지의 `message_id` 턴을 찾는다.
   턴이 있으면 실패가 **아니다**: 정상 경로와 같은 감시를 걸고 (결과는 원래 대화로 간다) done 으로 닫으며 처리한 메시지처럼
   `inbound`/`completed` 로 센다 (INFO `channel message pending too long was accepted, closed`). `ignored_by: submission` 으로

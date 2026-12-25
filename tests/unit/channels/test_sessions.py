@@ -20,6 +20,7 @@ from structlog.testing import capture_logs
 from aaestro.channels.control_client import ControlClient
 from aaestro.channels.gateway import (
     FAILURE_NOTICE,
+    NOT_DEPLOYED_NOTICE,
     STEER_ACCEPTED_NOTICE,
     STEER_UNAVAILABLE_NOTICE,
     Gateway,
@@ -1136,4 +1137,122 @@ async def test_resend_to_the_first_session_finds_the_turn_its_own_carry_over_mad
     assert [(sid == carry_id(first), text) for sid, text in s.user_turns()] == [
         (False, "m1"), (True, "m2"),
     ]  # fmt: skip
+    assert await s.store.pending("ops") == []
+
+
+# --- PR #1210 재리뷰: 관문을 건너뛴 상한 확인 · 닫기 실패 뒤의 중복 안내 ------------------------
+
+
+def stranger(n: int, *, chat: str = "c1", user: str = "u9") -> InboundMessage:
+    return dataclasses.replace(message(n, chat=chat), user=user)
+
+
+@pytest.mark.parametrize(
+    "inbound",
+    [stranger(1), stranger(1, chat="c9", user="u1")],
+    ids=["outside-allow-list", "no-binding"],
+)
+async def test_stale_message_the_gates_refuse_is_denied_without_a_notice(stack, inbound):
+    """기록은 관문보다 먼저다 — 처리되지 못한 채 상한을 넘긴 메시지 (재시작 사이 · 닫기 실패) 도
+    `_dispatch` 와 같은 관문을 지나 denied 로 닫힌다. 실패 안내도 실패 계수도 없다."""
+    s = stack()
+    received_long_ago(s)
+    assert await s.store.record("ops", inbound)
+    now(s)
+
+    with capture_logs() as logs:
+        await s.gateway().retry_pending()
+
+    assert sent(s) == []
+    assert inbound_count(s, "denied") == 1
+    assert inbound_count(s, "failed") == 0
+    assert await s.store.pending("ops") == []
+    if inbound.user == "u9":
+        assert any(e.get("error_code") == ErrorCode.CHAN_001 for e in logs)
+
+
+def closing_fails_once(s: Stack, monkeypatch) -> None:
+    """다음 닫기 (``mark_done``) 하나를 실패시킨다 — 메시지는 pending 으로 남아 다시 처리된다."""
+    real = s.store.mark_done
+    failed: list[str] = []
+
+    async def flaky(channel: str, delivery_key: str) -> bool:
+        if not failed:
+            failed.append(delivery_key)
+            raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003,
+                               message="x", retryable=True)  # fmt: skip
+        return await real(channel, delivery_key)
+
+    monkeypatch.setattr(s.store, "mark_done", flaky)
+
+
+async def test_not_deployed_notice_is_not_sent_twice_when_closing_fails_first(stack, monkeypatch):
+    """안내는 닫은 뒤다 — 닫기가 실패하면 보내지 않고, 다시 처리한 쪽이 한 번 알린다 (다시 보내면
+    control plane 이 run 없이 끝난 턴으로 답해 그 턴의 감시가 실패 안내를 보낸다)."""
+    s = stack(direct=UndeployedDirect())
+    closing_fails_once(s, monkeypatch)
+    assert await s.store.record("ops", message(1, chat="dm"))
+
+    await s.gateway().handle(message(1, chat="dm"))
+    assert sent(s) == []
+    await s.gateway().handle(message(1, chat="dm"))
+    await s.gateway().poll_runs()
+    await s.gateway().poll_runs()
+
+    assert len(sent(s)) == 1
+    assert sent(s)[0] in (NOT_DEPLOYED_NOTICE, FAILURE_NOTICE.format(code=""))
+    assert await s.store.pending("ops") == []
+
+
+async def test_permanent_failure_notice_is_sent_once_when_closing_fails_first(stack, monkeypatch):
+    """영구 제출 실패의 안내는 닫은 뒤다 — 다시 처리하면 ignored 턴을 감시가 알린다 (한 번)."""
+    s = stack()
+
+    async def refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise AaestroError(category=ErrorCategory.VALIDATION, code=ErrorCode.VAL_002, message="x")
+
+    monkeypatch.setattr(s.sessions.runs, "submit", refused)
+    closing_fails_once(s, monkeypatch)
+    assert await s.store.record("ops", message(1))
+
+    await s.gateway().handle(message(1))
+    await s.gateway().handle(message(1))
+    await s.gateway().poll_runs()
+    await s.gateway().poll_runs()
+
+    assert len([t for t in sent(s) if t.startswith("The request could not be completed")]) == 1
+    assert await s.store.pending("ops") == []
+
+
+async def test_steer_notice_is_sent_once_when_closing_fails_first(stack, monkeypatch):
+    runtime = SteeringRuntime()
+    s = stack(runtime=runtime, channel=manifest(followup="steer"))
+    runtime.gate.clear()
+    await s.deliver(message(1))
+    closing_fails_once(s, monkeypatch)
+    assert await s.store.record("ops", message(2))
+
+    await s.gateway().handle(message(2))
+    await s.gateway().handle(message(2))
+    runtime.gate.set()
+    await settle(s.sessions)
+
+    assert sent(s).count(STEER_ACCEPTED_NOTICE) == 1
+
+
+async def test_failed_submission_found_by_a_resend_is_notified_once_by_its_watch(
+    stack, monkeypatch
+):
+    """감시 없이 찾은 제출 실패는 턴 감시를 만들고 감시가 알린다 — 다시 찾아도 안내는 한 번."""
+    s = stack()
+    await failed_while_its_answer_was_lost(s, monkeypatch, long_ago=False)
+    closing_fails_once(s, monkeypatch)
+
+    await s.gateway().handle(message(1))
+    await s.gateway().handle(message(1))
+    await s.gateway().poll_runs()
+    await s.gateway().poll_runs()
+
+    assert sent(s).count(FAILURE_NOTICE.format(code="")) == 1
+    assert inbound_count(s, "failed") == 1
     assert await s.store.pending("ops") == []
