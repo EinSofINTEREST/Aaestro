@@ -175,6 +175,19 @@ Client → Control Plane → Orchestrator (StateGraph)
                        edge evaluation → next node / END / next iteration
 ```
 
+Each node's output is merged into the graph state through its `output_map`, and that one update
+is capped at 1 MiB of serialized JSON (`MAX_NODE_OUTPUT_BYTES`, #793 — the same compact UTF-8 shape
+the runtime sends to the Agent Control API, whose body limit is 4 MiB). An update at the limit is
+merged unchanged; a larger one is not merged and the node fails with `GRAPH_003`
+(`details.kind: size`, with the largest `field`, `size_bytes` and `limit` — never the value). The
+check runs for agent nodes, decision nodes and the output an `approval: after` gate would hold, and
+before any `state.compaction`. The failure follows the usual node rules (a mission run fails, a
+service iteration fails and counts toward `max_failure_streak`). Resuming does not clear it — the
+same output comes back from the agent's completion cache or from re-running the node — so fix the
+agent or graph, bump its version and submit a new run. Growth across many nodes is not capped here;
+that is what `input_budget` and `state.compaction` are for
+([04-module-system.md](../../.claude/rules/04-module-system.md) Graph Rules 4).
+
 ## Technology Stack
 
 | Concern | Choice |

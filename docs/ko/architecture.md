@@ -166,6 +166,17 @@ Client → Control Plane → Orchestrator (StateGraph)
                        edge 평가 → 다음 node / END / 다음 iteration
 ```
 
+각 노드의 출력은 `output_map` 으로 graph state 에 병합되고, 그 갱신 하나는 직렬화한 JSON 으로 1 MiB 가
+상한이다 (`MAX_NODE_OUTPUT_BYTES`, #793 — runtime 이 Agent Control API 로 보내는 것과 같은 압축 UTF-8 모양이고,
+그 API 의 본문 상한은 4 MiB 다). 상한과 같은 갱신은 그대로 병합되고, 넘는 갱신은 병합되지 않고 노드가
+`GRAPH_003` (`details.kind: size` — 가장 큰 `field`, `size_bytes`, `limit` 을 싣고 값은 싣지 않는다) 으로
+실패한다. 에이전트 노드 · decision 노드 · `approval: after` 게이트가 보류할 출력 모두 같은 검사를 지나고,
+`state.compaction` 보다 먼저다. 실패는 기존 노드 규칙을 따른다 (mission run 실패, service 는 iteration 실패로
+`max_failure_streak` 에 센다). 재개로는 풀리지 않는다 — 에이전트의 완료 캐시나 노드를 다시 돌린 결과로 같은
+출력이 돌아온다 — 에이전트나 그래프를 고쳐 버전을 올리고 새 run 을 제출한다. 여러 노드에 걸친 누적은 여기서
+막지 않는다 — `input_budget` 과 `state.compaction` 의 몫이다
+([04-module-system.md](../../.claude/rules/04-module-system.md) Graph Rules 4).
+
 ## 기술 스택
 
 | 영역 | 선택 |

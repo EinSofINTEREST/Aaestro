@@ -15,6 +15,7 @@ from typing import Any
 
 import structlog
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError, create_model
+from pydantic_core import to_json
 
 from aaestro.artifacts.delivery import DeliveredArtifactStore, delivered_store
 from aaestro.core.agent import SUMMARY_CHARS, DeliveryBudget, is_delivered_value
@@ -43,6 +44,16 @@ log = structlog.get_logger()
 _STATE_PREFIX = "state."
 _OUTPUT_PREFIX = "output."
 _DECISION_PREFIX = "decision."
+
+MAX_NODE_OUTPUT_BYTES = 1024 * 1024
+"""Upper bound on one node's state update, in serialized JSON bytes (1 MiB).
+
+노드 출력 하나 (``merge_output`` 의 갱신) 를 JSON 으로 직렬화한 UTF-8 바이트 상한이다 (#793).
+근거: Agent Control API 본문 상한은 4 MiB (``agentd.server.MAX_BODY_BYTES``) 이고, 직렬화
+바이트로 재므로 JSON 이스케이프가 이미 들어 있다 — 한 노드가 상한 크기의 출력 셋 (3 MiB) 과
+TaskRequest 봉투를 읽어도 4 MiB 안에 든다. 여러 노드 출력의 누적은 막지 않는다 —
+``input_budget`` 과 ``state.compaction`` 의 몫이다.
+"""
 
 
 def _state_error(message: str, **details: Any) -> AaestroError:
@@ -426,7 +437,8 @@ def merge_output(
 
     Raises:
         AaestroError: GRAPH/``GRAPH_003`` if a mapped source is absent from the
-            output, or a target key is not declared in the state schema.
+            output, a target key is not declared in the state schema, or the
+            serialized update exceeds ``MAX_NODE_OUTPUT_BYTES`` (``details.kind: size``).
     """
     update: dict[str, Any] = {}
     known = state_fields(schema) if schema is not None else None
@@ -447,7 +459,38 @@ def merge_output(
             value = _coerced(schema, state_key, value, node_id=node.id)
         update[state_key] = value
 
+    _check_output_size(update, node_id=node.id)
     return update
+
+
+def _json_size(value: Any) -> int | None:
+    """runtime 이 보낼 본문과 같은 모양의 바이트 수.
+
+    ``model_dump(mode="json")`` + 압축 JSON, UTF-8 (비 ASCII 를 이스케이프하지 않는다).
+
+    JSON 으로 만들 수 없는 값은 ``str`` 로 잰다 — 크기 검사가 새 실패를 만들지 않게.
+    그래도 잴 수 없으면 (순환 참조 등) ``None`` 이다.
+    """
+    try:
+        return len(to_json(value, fallback=str))
+    except (ValueError, RecursionError):
+        return None
+
+
+def _check_output_size(update: dict[str, Any], *, node_id: str) -> None:
+    """노드 출력 하나가 상한을 넘으면 병합 전에 ``GRAPH_003`` 으로 거절한다 (값은 싣지 않는다)."""
+    size = _json_size(update)
+    if size is None or size <= MAX_NODE_OUTPUT_BYTES:
+        return
+    largest = max(update, key=lambda key: _json_size(update[key]) or 0)
+    raise _state_error(
+        f"node output exceeds state size limit: {node_id}",
+        kind="size",
+        field=largest,
+        size_bytes=size,
+        limit=MAX_NODE_OUTPUT_BYTES,
+        node_id=node_id,
+    )
 
 
 def _coerced(schema: type[BaseModel], field: str, value: Any, *, node_id: str) -> Any:

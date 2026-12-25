@@ -1003,6 +1003,21 @@ connections:
    - 노드가 state 전체를 덮어쓰는 패턴 금지 — 선언된 키만 병합
    - 리스트 필드의 크기는 `state.compaction` 으로 다스린다 — 노드가 스스로 잘라 돌려주는 대신
      경계에서 한 번 (State Compaction)
+   - **노드 출력 하나의 크기 상한** (#793, `orchestrator/state.py` `MAX_NODE_OUTPUT_BYTES`, 1 MiB — 설정 키 없음):
+     `output_map` 으로 만든 갱신 (에이전트 노드 · decision 노드 · `approval: after` 가 보류할 출력 모두 같은
+     `merge_output`) 을 runtime 의 Control API 본문과 같은 모양 (압축 JSON, UTF-8, `ensure_ascii` 없음) 으로 직렬화한
+     바이트 수로 잰다. state 전체가 아니라 그 노드의 갱신만 재고, 비용은 출력 크기에 비례한다. 상한과 같으면 통과하고 넘으면
+     병합하지 않고 노드가 `GRAPH_003` (`retryable=False`, `details`: `kind: size` · `field` (가장 큰 필드) · `size_bytes` ·
+     `limit` · `node_id` — 값은 싣지 않는다) 으로 실패한다. checkpoint 에는 병합 전 state 가 남는다. 근거: Agent Control API 본문
+     상한 4 MiB (`agentd.server.MAX_BODY_BYTES`) — 직렬화 바이트라 JSON 이스케이프가 이미 들어 있고, 상한 크기의 출력 셋과
+     TaskRequest 봉투를 한 노드가 읽어도 4 MiB 안에 든다. JSON 으로 만들 수 없는 값은 `str` 로 재고 그래도 잴 수 없으면 (순환
+     참조) 검사를 건너뛰어 지금처럼 병합한다 — 크기 검사가 새 실패를 만들지 않는다. 병합은 압축보다 먼저라 `state.compaction`
+     을 선언해도 한 노드의 큰 출력은 실패한다. 실패는 기존 노드 실패 규칙을 따른다 (mission run 실패, service 는 iteration 실패 →
+     `max_failure_streak` 뒤 `GRAPH_005`). 재개로는 풀리지 않는다 — 임대 만료로 가져온 재개는 같은 `task_id` 라
+     agentd 완료 캐시가 같은 출력을 돌려주고, 실패로 끝난 run 의 재개 (`epoch` 가 오른다, 02 Idempotency) 는 같은 입력으로
+     노드를 다시 돌려 같은 크기의 출력을 낼 것이다. 에이전트 · 그래프를 고쳐 버전을 올리고 새 run 을 제출한다. 여러 노드 출력이 쌓여 뒤 요청이 4 MiB 를 넘는
+     것은 막지 않는다 — `input_budget` (Delivery Budget) 과 `state.compaction` 의 몫이다. 실패 로그는 builder 의 ERROR
+     `node output exceeds state size limit` (`field` · `size_bytes` · `limit`) 이고 새 메트릭은 없다
 5. **Subgraphs**: 그래프는 다른 그래프를 노드로 참조 가능
    (`graph: graphs/sub-review@1.0.0`) — 순환 참조는 검증에서 차단
 
