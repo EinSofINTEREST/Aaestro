@@ -182,7 +182,11 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    한 번 열어 거기로 보낸다 — control plane 은 사슬 전체에서 `message_id` 를 찾지 못한 뒤에만 그렇게 답하므로 앞선 보내기는
    접수된 적이 없다. 새 세션은 보내기 전에 inbox 행에 쓴다. 갈아 끼우기는 한 번의 처리에 한 번이다 — 새 세션도 닫혔으면 그
    오류가 결과다. 다음 주기가 지금 기록된 세션에서 다시 갈아 끼울 수 있고, 같은 이유로 안전하다 (`GRAPH_006` 마다 그 사슬의
-   어느 세션에도 메시지가 없음을 보인다). 다시 보낼 세션이 `401` 로 답하면 새 세션을 열지 않는다 (지워진 세션과 거절된
+   어느 세션에도 메시지가 없음을 보인다). 닫힘을 확인한 답만 그렇다: control plane 은 그 답에 `details.reason: closed` 를
+   싣고 retryable 이 아니다. retryable 인 `GRAPH_006` (`reason: contended` — 넘기기 경합이 control plane 의 재시도 상한까지
+   이어져 사슬 끝을 보지 못했다) 이나 그 사유가 없는 `GRAPH_006` (열린 세션에서 제출이 낸 run 의 충돌) 은 처음 보낼 때든
+   다시 보낼 때든 새 세션을 열지 않는다: retryable 은 재시도 뒤 메시지를 `pending` 으로 두고 (ERROR `channel message not
+   confirmed, message left pending`), 나머지는 영구 실패다 (8). 다시 보낼 세션이 `401` 로 답하면 새 세션을 열지 않는다 (지워진 세션과 거절된
    토큰이 같아 보인다): 메시지는 `pending` 으로 남고 (WARN `channel session of an earlier send is gone, message left pending`)
    아래 상한이 판정한다. 배포가 사라진 경우는 다시 보낼 때도 새 세션으로 갈아 끼운다 — 그 답은 이 메시지의 턴이 run 없이
    `ignored` 로 끝났다는 뜻이다.

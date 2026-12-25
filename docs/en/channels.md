@@ -200,7 +200,12 @@ connection permission. A binding may target a graph or agent of any group.
    looked for the `message_id` in the whole chain, so the earlier send was never accepted. The new session is written
    on the inbox row before the post. The switch happens once per handling — if the new session is closed too, that
    error is the result. A later cycle may switch again from the session now recorded, which is safe for the same
-   reason (each `GRAPH_006` proves the message is in no session of that chain). A resend whose session answers `401`
+   reason (each such `GRAPH_006` proves the message is in no session of that chain). Only the closed answer counts:
+   the control plane marks it `details.reason: closed` and not retryable. A `GRAPH_006` that is retryable
+   (`reason: contended` — carry-overs kept racing until the control plane's retry cap, so it never saw the end of the
+   chain) or that has no such reason (a run's conflict raised by the submission on an open session) opens no new
+   session, first send or resend: a retryable one is retried and then leaves the message `pending` (ERROR `channel
+   message not confirmed, message left pending`); the other is a permanent failure (step 8). A resend whose session answers `401`
    opens no new session (a deleted session and a refused token look the same): the message stays `pending` (WARN
    `channel session of an earlier send is gone, message left pending`) and the cap below settles it. A vanished
    deployment still switches a resend to a new session — that answer means the message's turn ended `ignored` without

@@ -111,6 +111,8 @@ DECISION_ACCEPTED = "Decision recorded: {verdict}."
 ALREADY_DECIDED_NOTICE = "This approval has already been decided."
 IGNORED_TURN = "ignored"
 SUBMISSION_IGNORE = "submission"
+SESSION_CLOSED = "closed"
+"""세션 GRAPH_006 의 ``details.reason`` 중 닫힘을 확인한 답 (control plane ``_not_open``)."""
 """턴의 ``ignored_by`` 중 실패 — run 이 되지 못한 제출 (control plane ``IgnoreCause``)."""
 DONE_TURN = "done"
 ASSISTANT = "assistant"
@@ -137,11 +139,17 @@ def surely_not_received(err: BaseException) -> bool:
 
 
 def _session_gone(err: AaestroError) -> bool:
-    """매핑한 세션에 더는 보낼 수 없는가 — 닫혔고 이어받은 세션이 없거나 (``GRAPH_006``) 채널
-    토큰에 닫혀 있다 (401 — 지워진 세션. control plane 은 모르는 세션도 같은 401 로 답한다)."""
-    return err.code == ErrorCode.GRAPH_006 or (
-        err.code == ErrorCode.ACC_001 and err.details.get("http_status") == "401"
+    """매핑한 세션에 더는 보낼 수 없는가 — 닫혔고 이어받은 세션이 없거나 (``GRAPH_006`` 의 사유
+    ``closed``) 채널 토큰에 닫혀 있다 (401 — 지워진 세션. control plane 은 모르는 세션도 같은 401
+    로 답한다). 넘기기 경합으로 상한을 다 쓴 GRAPH_006 (``contended``, retryable) 과 열린 세션에서
+    제출이 낸 run 의 GRAPH_006 (사유 없음) 은 세션 없음이 아니다 — 새 세션에 다시 보내면 run 이
+    둘이 된다."""
+    closed = (
+        err.code == ErrorCode.GRAPH_006
+        and not err.retryable
+        and err.details.get("reason") == SESSION_CLOSED
     )
+    return closed or (err.code == ErrorCode.ACC_001 and err.details.get("http_status") == "401")
 
 
 def _refused(err: AaestroError) -> bool:
@@ -655,11 +663,13 @@ class Gateway:
         처음 보내는 메시지는 대화의 매핑된 세션으로 가고, 보내기 **전에** 그 세션을 inbox 행에 쓴다.
         다시 보내는 메시지 (그 기록이 있다) 는 그 세션으로 간다 — 다른 메시지가 매핑을 옮겼어도
         (control plane 의 ``message_id`` 중복 확인은 준 세션과 이어받은 세션만 본다). 처음 보낼 때
-        세션이 닫혔고 이어받은 세션이 없거나 (``GRAPH_006``) 채널 토큰에 닫혀 있으면 (401 — 지워진
-        세션. 자격 오류 일반과 구별할 수 없다) 새 세션을 한 번만 만들어 갈아 끼운다. 다시 보낼 때도
-        ``GRAPH_006`` 이면 갈아 끼운다 — control plane 이 사슬 전체에서 이 ``message_id`` 를 찾지
-        못한 뒤의 답이라 앞 시도가 접수된 적이 없다. 다시 보낼 때의 401 은 새 세션을 열지 않고
-        pending 으로 둔다 — 토큰 오설정과 가르지 못하고, 상한에서 `_settle_stale` 이 판정한다.
+        세션이 닫혔고 이어받은 세션이 없거나 (`_session_gone` — 닫힘을 확인한 GRAPH_006) 채널
+        토큰에 닫혀 있으면 (401 — 지워진 세션. 자격 오류 일반과 구별할 수 없다) 새 세션을 한
+        번만 만들어 갈아 끼운다. 다시 보낼 때도 그 GRAPH_006 이면 갈아 끼운다 — control plane
+        이 사슬 끝까지 이 ``message_id`` 를 찾지 못한 뒤의 답이라 앞 시도가 접수된 적이 없다
+        (경합으로 상한을 다 쓴 retryable GRAPH_006 은 증명이 아니라 갈아 끼우지 않는다). 다시
+        보낼 때의 401 은 새 세션을 열지 않고 pending 으로 둔다 — 토큰 오설정과 가르지 못하고,
+        상한에서 `_settle_stale` 이 판정한다.
         세션의 배포가 사라졌으면 (배포를 고르지 않은 바인딩만) 다시 보낼 때도 갈아 끼운다 — 그
         답은 이 메시지의 턴이 run 없이 ignored 로 남았다는 뜻이다. 갈아 끼우기는 한 번의 처리에
         한 번이다 (새 세션도 닫혔으면 그 오류가 그대로 올라간다).

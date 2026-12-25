@@ -758,6 +758,39 @@ async def test_a_duplicate_message_id_does_nothing_and_answers_with_its_state():
     assert direct.count == 1
 
 
+async def test_carry_contention_past_the_retry_cap_is_a_retryable_graph_006(run_store, monkeypatch):
+    """재시도 상한 소진은 사슬 끝을 본 것이 아니다 — 접수 없음의 증명이 아니므로 retryable 이다."""
+    store = InMemorySessionStore()
+    sessions = wired(ChatRuntime(), run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+
+    async def carried(_old: Any) -> bool:
+        return True  # 넘겼다고 답하지만 다시 읽으면 열려 있다 — 경합이 끝나지 않는 경우
+
+    monkeypatch.setattr(sessions, "_quiet", lambda _s: True)
+    monkeypatch.setattr(sessions, "_carry", carried)
+    with pytest.raises(AaestroError) as excinfo:
+        await sessions.post(session.session_id, message("one"))
+
+    assert excinfo.value.code == ErrorCode.GRAPH_006
+    assert excinfo.value.retryable
+    assert excinfo.value.details["reason"] == "contended"
+    assert store.turns(session.session_id) == []
+
+
+async def test_a_closed_session_without_successor_is_a_permanent_graph_006(run_store):
+    """사슬 끝까지 본 닫힘은 증명이다 — 영구이고 사유가 closed 다 (게이트웨이가 새 세션을 연다)."""
+    sessions = wired(ChatRuntime(), run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+    await sessions.close_session(session.session_id)
+
+    with pytest.raises(AaestroError) as excinfo:
+        await sessions.post(session.session_id, message("one"))
+
+    assert (excinfo.value.code, excinfo.value.retryable) == (ErrorCode.GRAPH_006, False)
+    assert excinfo.value.details["reason"] == "closed"
+
+
 async def test_close_drops_the_queue_but_not_the_running_run(run_store):
     runtime = ChatRuntime()
     store = InMemorySessionStore()

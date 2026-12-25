@@ -195,12 +195,22 @@ def _unknown_session() -> AaestroError:
     )
 
 
-def _not_open(session: SessionRecord) -> AaestroError:
+def _not_open(session: SessionRecord, *, contended: bool = False) -> AaestroError:
+    """세션이 열려 있지 않다 — ``reason`` 이 소비자 (채널) 가 볼 증명의 종류다.
+
+    ``closed`` 는 닫힘을 확인한 답이고 (영구), ``contended`` 는 넘기기 경합으로 재시도 상한을 다 써
+    사슬 끝을 보지 못한 답이다 — 그 메시지가 어디에도 없다는 증명이 아니라 retryable 이다.
+    """
     return AaestroError(
         category=ErrorCategory.GRAPH,
         code=ErrorCode.GRAPH_006,
         message="session is not open",
-        details={"session_id": session.session_id, "status": str(session.status)},
+        retryable=contended,
+        details={
+            "session_id": session.session_id,
+            "status": str(session.status),
+            "reason": "contended" if contended else "closed",
+        },
     )
 
 
@@ -487,7 +497,7 @@ class SessionService:
                     raise
                 retries += 1
                 session = reread
-        raise _not_open(session)
+        raise _not_open(session, contended=True)
 
     async def _deliver(self, session: SessionRecord, message: SessionMessage) -> SessionTurn:
         session_id, active = session.session_id, session.active_run

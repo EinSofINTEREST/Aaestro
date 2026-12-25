@@ -953,6 +953,59 @@ async def test_resend_replaces_the_session_once_even_if_the_new_one_is_closed_to
     assert await s.store.pending("ops") == []
 
 
+def contended(s: Stack, monkeypatch) -> None:
+    """control plane 의 carry 경합이 재시도 상한을 넘게 한다 — 보내기마다 retryable GRAPH_006."""
+
+    async def carried(_old: Any) -> bool:
+        return True
+
+    monkeypatch.setattr(s.sessions, "_quiet", lambda _s: True)
+    monkeypatch.setattr(s.sessions, "_carry", carried)
+
+
+@pytest.mark.parametrize("send", ["first", "resend"])
+async def test_carry_contention_graph_006_opens_no_new_session(stack, monkeypatch, send):
+    """소진 GRAPH_006 (retryable) 은 접수 없음의 증명이 아니다 — 새 세션을 열지 않고 pending."""
+    s = stack()
+    await s.deliver(message(1))
+    await settle(s.sessions)
+    first = await s.store.session_for("ops", "c1")
+    if send == "resend":
+        assert await s.store.record("ops", message(2))
+        await s.store.set_delivery_session("ops", "c1:2", first)
+    contended(s, monkeypatch)
+
+    if send == "first":
+        await s.deliver(message(2))
+    else:
+        await s.gateway().handle(message(2))
+
+    assert [r.session_id for r in s.session_store.list()] == [first]
+    assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:2"]
+    assert inbound_count(s, "failed") == 0
+    assert [i["message"] for i in s.runtime.inputs] == ["m1"]
+
+
+async def test_run_level_graph_006_on_an_open_session_opens_no_new_session(stack, monkeypatch):
+    """열린 세션에서 제출이 낸 run 의 GRAPH_006 은 세션 닫힘이 아니다 — 같은 메시지를 새 세션에
+    보내지 않고 영구 실패로 닫는다."""
+    s = stack()
+    await s.deliver(message(1))
+    await settle(s.sessions)
+    first = await s.store.session_for("ops", "c1")
+
+    async def conflict(*_args: Any, **_kwargs: Any) -> Any:
+        raise AaestroError(category=ErrorCategory.GRAPH, code=ErrorCode.GRAPH_006,
+                           message="x", details={"run_id": "r", "status": "running"})  # fmt: skip
+
+    monkeypatch.setattr(s.sessions.runs, "submit", conflict)
+    await s.deliver(message(2))
+
+    assert [r.session_id for r in s.session_store.list()] == [first]
+    assert inbound_count(s, "failed") == 1
+    assert await s.store.pending("ops") == []
+
+
 async def test_resend_to_a_session_answered_401_opens_no_new_session(stack):
     """기록한 세션의 401 은 지워진 세션과 토큰 오설정을 가르지 못한다 — 재전송은 pending."""
     s = stack()
