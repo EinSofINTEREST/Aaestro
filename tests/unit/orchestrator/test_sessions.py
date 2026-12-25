@@ -10,6 +10,7 @@ import pytest
 
 from aaestro.core.errors import AaestroError, ErrorCode
 from aaestro.orchestrator.sessions import (
+    IgnoreCause,
     InMemorySessionStore,
     SessionCreator,
     SessionRecord,
@@ -189,7 +190,9 @@ def test_queued_turns_and_sessions_with_queued_follow_turn_state(store):
     assert store.sessions_with_queued() == ["s-1"]
 
     assert store.set_turn_state("s-1", 1, TurnState.SUBMITTED, run_id="run-1")
-    assert store.set_turn_state("s-1", 3, TurnState.IGNORED, expect=TurnState.QUEUED)
+    assert store.set_turn_state(
+        "s-1", 3, TurnState.IGNORED, expect=TurnState.QUEUED, ignored_by=IgnoreCause.SUBMISSION
+    )
     assert store.queued_turns("s-1") == []
     assert store.sessions_with_queued() == []
     assert store.turns("s-1")[0].run_id == "run-1"
@@ -203,8 +206,103 @@ def test_set_turn_state_wrong_expect_or_unknown_seq_returns_false(store):
     assert not store.set_turn_state("sess-1", 2, TurnState.DONE)
     assert store.turns("sess-1")[0].state == TurnState.DONE
     # run_id 를 주지 않으면 그대로 둔다
-    assert store.set_turn_state("sess-1", 1, TurnState.IGNORED)
+    assert store.set_turn_state("sess-1", 1, TurnState.IGNORED, ignored_by=IgnoreCause.SUBMISSION)
     assert store.turns("sess-1")[0].run_id == "run-0"
+
+
+def test_ignored_by_is_kept_with_the_turn_and_cleared_when_it_leaves_ignored(store):
+    store.create(session())
+    store.append_turn(
+        "sess-1", TurnRole.USER, "a", state=TurnState.IGNORED, ignored_by=IgnoreCause.FOLLOWUP
+    )
+    store.append_turn("sess-1", TurnRole.USER, "b", state=TurnState.QUEUED)
+    assert store.set_turn_state("sess-1", 2, TurnState.IGNORED, ignored_by=IgnoreCause.SUBMISSION)
+
+    assert [t.ignored_by for t in store.turns("sess-1")] == [
+        IgnoreCause.FOLLOWUP,
+        IgnoreCause.SUBMISSION,
+    ]
+    assert store.set_turn_state("sess-1", 2, TurnState.QUEUED)
+    assert store.turns("sess-1")[1].ignored_by is None
+
+
+@pytest.mark.parametrize("state", [TurnState.IGNORED, TurnState.DONE])
+def test_ignored_by_must_come_with_the_ignored_state_only(store, state):
+    store.create(session())
+    store.append_turn("sess-1", TurnRole.USER, "a", state=TurnState.QUEUED)
+    # 사유 없는 ignored · ignored 아닌 사유는 저장 전에 거절 — 소비자가 실패와 의도를 가르지 못한다
+    cause = None if state == TurnState.IGNORED else IgnoreCause.FOLLOWUP
+    with pytest.raises(ValueError, match="ignored_by"):
+        store.set_turn_state("sess-1", 1, state, ignored_by=cause)
+    with pytest.raises(ValueError, match="ignored_by"):
+        store.append_turn("sess-1", TurnRole.USER, "b", state=state, ignored_by=cause)
+    assert store.turns("sess-1")[0].state == TurnState.QUEUED
+
+
+def test_sqlite_ignored_by_survives_reopening(tmp_path):
+    path = tmp_path / "sessions.db"
+    first = SqliteSessionStore(path=path)
+    first.create(session())
+    first.append_turn(
+        "sess-1", TurnRole.USER, "a", state=TurnState.IGNORED, ignored_by=IgnoreCause.FOLLOWUP
+    )
+    first.append_turn("sess-1", TurnRole.USER, "b", state=TurnState.QUEUED)
+    first.close()
+
+    second = SqliteSessionStore(path=path)
+    try:
+        assert second.close_session("sess-1", now=5.0)
+        third = SqliteSessionStore(path=path)
+        try:
+            assert [t.ignored_by for t in third.turns("sess-1")] == [
+                IgnoreCause.FOLLOWUP,
+                IgnoreCause.SUBMISSION,
+            ]
+        finally:
+            third.close()
+    finally:
+        second.close()
+
+
+def test_sqlite_file_from_before_ignored_by_opens_and_reads_no_cause(tmp_path):
+    path = tmp_path / "sessions.db"
+    old = SqliteSessionStore(path=path)
+    old.create(session())
+    old.append_turn("sess-1", TurnRole.USER, "a", state=TurnState.QUEUED)
+    old.close()
+    with sqlite3.connect(path) as raw:
+        raw.execute("ALTER TABLE session_turns DROP COLUMN ignored_by")
+        raw.execute("UPDATE session_turns SET state = 'ignored'")
+
+    reopened = SqliteSessionStore(path=path)
+    try:
+        # 옛 행은 사유를 모른다 — 실패로도 의도로도 읽지 않는다
+        assert reopened.turns("sess-1")[0].ignored_by is None
+        reopened.append_turn(
+            "sess-1", TurnRole.USER, "b", state=TurnState.IGNORED, ignored_by=IgnoreCause.FOLLOWUP
+        )
+        assert reopened.turns("sess-1")[1].ignored_by == IgnoreCause.FOLLOWUP
+    finally:
+        reopened.close()
+
+
+def test_sqlite_unknown_ignored_by_in_a_row_raises_permanent_stor_003(tmp_path):
+    path = tmp_path / "sessions.db"
+    store = SqliteSessionStore(path=path)
+    try:
+        store.create(session())
+        store.append_turn(
+            "sess-1", TurnRole.USER, "a", state=TurnState.IGNORED, ignored_by=IgnoreCause.FOLLOWUP
+        )
+        with sqlite3.connect(path) as raw:
+            raw.execute("UPDATE session_turns SET ignored_by = 'secret-garbage'")
+
+        with pytest.raises(AaestroError) as caught:
+            store.turns("sess-1")
+        assert (caught.value.code, caught.value.retryable) == (ErrorCode.STOR_003, False)
+        assert "secret-garbage" not in str(caught.value)
+    finally:
+        store.close()
 
 
 # --- active_run ------------------------------------------------------------------
@@ -295,6 +393,12 @@ def test_close_session_open_session_closes_and_ignores_its_queued_turns(store):
         TurnState.IGNORED,
         TurnState.DONE,
         TurnState.IGNORED,
+    ]
+    # 닫기가 접은 큐는 run 이 되지 못한 제출이다 — 끝난 턴은 사유가 없다
+    assert [t.ignored_by for t in store.turns("s-1")] == [
+        IgnoreCause.SUBMISSION,
+        None,
+        IgnoreCause.SUBMISSION,
     ]
     assert store.sessions_with_queued() == ["s-2"]
 

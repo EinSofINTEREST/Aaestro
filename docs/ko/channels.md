@@ -201,10 +201,14 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    (<에러 코드>).` 를 보낸다. 코드는 알려진 Aaestro 코드일 때만 붙는다. 그 밖의 것 — 메시지 ·
    details · 본문 — 은 보내지 않는다 (대상 없음은 7 의 별도 안내). 다른 그래프 바인딩은 실패 안내를 보내지 않는다.
    영구 실패는 결과와 무관하게 done 으로 표시된다 — 재시작이 실패한 메시지를 되풀이하지 않게.
-   응답을 잃은 사이 큐잉된 제출이 영구 실패해 재전송 (pending 복구) 이 `ignored` 를 받은 것도 실패다: 바인딩의
-   `followup` 이 `ignore` 가 아니고 그 턴이 user 턴이면 (`GET /v1/sessions/{id}` 로 읽는다) ERROR `channel message failed`
-   (`result` `ignored`, 코드 없음) 를 남기고 `inbound`/`failed` 로 세며, 같은 규칙으로 코드 없는 안내를 보낸다. 그 턴에
-   이미 감시가 있으면 (첫 처리가 `queued` 를 받았다) 안내는 감시가 보낸다 — 대화는 안내를 한 번 받는다. `followup: ignore` 에서는 의도된 무시와 제출 실패가 같아 보이므로 처리한 메시지로 닫는다.
+   응답을 잃은 사이 큐잉된 제출이 영구 실패해 재전송 (pending 복구) 이 `ignored` 를 받은 것도 실패다. control plane 은
+   턴이 `ignored` 로 끝난 이유를 턴에 남긴다 (`GET /v1/sessions/{id}` 의 `ignored_by`, ignored 턴에만 있다): `submission` —
+   run 이 되지 못했다 (영구 제출 실패, 닫힌 세션의 큐) — 또는 `followup` — 의도된 무시 (run 이 도는 동안의
+   `followup: ignore`, 보내지 못한 steer). `submission` 이면 게이트웨이는 바인딩의 `followup` 과 무관하게 ERROR
+   `channel message failed` (`result` `ignored`, 코드 없음) 를 남기고 `inbound`/`failed` 로 세며, 같은 규칙으로 코드 없는
+   안내를 보낸다. 그 턴에 이미 감시가 있으면 (첫 처리가 `queued` 를 받았다) 안내는 감시가 보낸다 — 대화는 안내를 한 번
+   받는다. `followup` · 값 없음 (필드가 생기기 전에 저장된 턴) · 모르는 값은 실패가 아니다: 처리한 메시지로 닫고, 그렇게
+   끝난 감시 중인 턴도 안내 없이 닫는다.
 9. **run 결과** (#1081). 바인딩이 `deliver` 를 선언하면 메시지의 run (control plane 에 이미 있던 run,
    재처리도) 을 지켜볼 목록에 기록한다. 별도 태스크가 지켜보는 run 마다 control plane 에
    `GET /v1/runs/{run_id}` 를 묻는다 — 감시를 시작하고 첫 1분은 5초 주기, 그 뒤는 간격을 두 배씩 (10 · 20 · 40초,
@@ -257,8 +261,8 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   닫기 전에 control plane 이 이미 받았는지 확인한다: inbox 행에 기록한 세션이 없으면 보낸 적이 없으므로 조회 없이 닫는다. 있으면
   처음 보낸 그 세션을 읽어 (`GET /v1/sessions/{id}`, 주기마다 그런 메시지 하나당 한 번) 그 메시지의 `message_id` 턴을 찾는다.
   턴이 있으면 실패가 **아니다**: 정상 경로와 같은 감시를 걸고 (결과는 원래 대화로 간다) done 으로 닫으며 처리한 메시지처럼
-  `inbound`/`completed` 로 센다 (INFO `channel message pending too long was accepted, closed`). `followup` 이 `ignore` 가
-  아닌데 run 없이 `ignored` 로 끝난 user 턴은 제출 실패다: 실패로 닫고 (ERROR `channel message failed`, `result` `ignored`)
+  `inbound`/`completed` 로 센다 (INFO `channel message pending too long was accepted, closed`). `ignored_by: submission` 으로
+  `ignored` 가 된 턴 (8) 은 제출 실패다: 실패로 닫고 (ERROR `channel message failed`, `result` `ignored`)
   코드 없는 안내를 보낸다 (그 턴에 감시가 있으면 감시에 맡겨 한 번만 간다). 턴이 없으면
   실패로 닫는다 (ERROR `channel message pending too long, closed`, `error_code` `TO_001`, `inbound`/`failed` 로 센다).
   안내는 8 과 같은 규칙 (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보낸다. 확인의 모든 실패

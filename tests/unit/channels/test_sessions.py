@@ -34,7 +34,7 @@ from aaestro.observability.metrics import Metrics
 from aaestro.orchestrator.control import create_app
 from aaestro.orchestrator.runstore import SqliteRunStore
 from aaestro.orchestrator.session_runs import SessionService, carry_id
-from aaestro.orchestrator.sessions import InMemorySessionStore
+from aaestro.orchestrator.sessions import IgnoreCause, InMemorySessionStore, TurnRole, TurnState
 from aaestro.runtime.direct import DirectTask
 from tests.fixtures.keys import ECHO, RESEARCH_PIPELINE
 from tests.unit.orchestrator.test_session_runs import (
@@ -354,6 +354,7 @@ async def test_followup_while_busy_sends_its_notice(stack, runtime, followup, no
     assert sent(s) == ([notice] if notice else [])
     assert [m.reply_to for m in s.adapter.sent] == (["2"] if notice else [])
     assert len(runtime.inputs) == 1, "followup 은 새 run 을 띄우지 않는다"
+    assert inbound_count(s, "failed") == 0, "의도된 무시는 실패가 아니다"
 
 
 async def test_agent_reply_is_delivered_from_the_session_turn(stack):
@@ -769,6 +770,82 @@ async def test_stale_message_whose_queued_submission_failed_gets_the_failure_not
     assert sent(s).count(notice) == 1
     assert inbound_count(s, "completed") == 1  # m1 만
     assert await s.store.pending("ops") == []
+
+
+async def failed_while_its_answer_was_lost(s: Stack, monkeypatch, *, long_ago: bool) -> None:
+    """``c1:1`` 의 제출이 영구 실패하고 (ignored · submission) 답을 잃어 pending 으로 남는다."""
+
+    async def refused(*_args: Any, **_kwargs: Any) -> Any:
+        raise AaestroError(category=ErrorCategory.VALIDATION, code=ErrorCode.VAL_002, message="x")
+
+    monkeypatch.setattr(s.sessions.runs, "submit", refused)
+    if long_ago:
+        received_long_ago(s)
+    assert await s.store.record("ops", message(1))
+    now(s)
+    s.transport.lose = 3
+    await s.gateway().handle(message(1))
+    assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:1"]
+    sid = await s.store.session_for("ops", "c1")
+    assert [t.ignored_by for t in s.session_store.turns(sid)] == [IgnoreCause.SUBMISSION]
+
+
+@pytest.mark.parametrize("path", ["replay", "stale"])
+async def test_followup_ignore_binding_still_reports_a_failed_submission(stack, monkeypatch, path):
+    """followup: ignore 바인딩도 run 이 되지 못한 제출은 실패다 — 턴의 ``ignored_by`` 가 가른다.
+    안내는 한 번, 실패로 센다."""
+    s = stack(channel=manifest(followup="ignore"))
+    await failed_while_its_answer_was_lost(s, monkeypatch, long_ago=path == "stale")
+    notice = FAILURE_NOTICE.format(code="")
+
+    if path == "replay":
+        await s.gateway().handle(message(1))
+    else:
+        await run_until(s, lambda: inbound_count(s, "failed") == 1 and notice in sent(s))
+    await s.gateway().poll_runs()
+
+    assert [m.reply_to for m in s.adapter.sent if m.text == notice] == ["1"]
+    assert inbound_count(s, "failed") == 1
+    assert await s.store.pending("ops") == []
+
+
+async def test_stale_message_ignored_as_a_followup_closes_without_a_notice(stack):
+    """의도된 무시 (run 이 도는 동안의 followup: ignore) 는 상한 확인에서도 실패가 아니다."""
+    s = stack(channel=manifest(followup="ignore"))
+    s.runtime.gate.clear()
+    await s.deliver(message(1))
+    received_long_ago(s)
+    assert await s.store.record("ops", message(2))
+    now(s)
+    s.transport.lose = 3
+    await s.gateway().handle(message(2))
+    sid = await s.store.session_for("ops", "c1")
+    assert s.session_store.turns(sid)[-1].ignored_by == IgnoreCause.FOLLOWUP
+    s.runtime.gate.set()
+    await settle(s.sessions)
+
+    await run_until(s, lambda: inbound_count(s, "completed") == 2)
+
+    assert FAILURE_NOTICE.format(code="") not in sent(s)
+    assert inbound_count(s, "failed") == 0
+    assert await s.store.pending("ops") == []
+
+
+async def test_watched_turn_ignored_as_a_followup_closes_without_a_notice(stack):
+    """감시하는 턴이 의도된 무시로 끝나면 run_failed 를 선언한 바인딩에도 안내하지 않는다."""
+    s = stack()
+    await s.deliver(message(1))
+    await settle(s.sessions)
+    sid = await s.store.session_for("ops", "c1")
+    turn, _ = s.session_store.append_turn(
+        sid, TurnRole.USER, "x", state=TurnState.IGNORED, ignored_by=IgnoreCause.FOLLOWUP
+    )
+    await s.store.watch_turn("ops", sid, turn.seq, "c1", False, "9")
+
+    await s.gateway().poll_runs()
+
+    assert FAILURE_NOTICE.format(code="") not in sent(s)
+    assert await s.store.watched_turns("ops") == []
 
 
 async def lost_in_first_session_then_moved(s: Stack, how: str, *, long_ago: bool = False) -> str:

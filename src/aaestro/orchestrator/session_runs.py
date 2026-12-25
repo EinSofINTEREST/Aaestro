@@ -49,6 +49,7 @@ from aaestro.orchestrator.compaction import SUMMARY_PROMPT_MAX_CHARS, summary_it
 from aaestro.orchestrator.owners import OPERATOR
 from aaestro.orchestrator.runstore import UNFINISHED_STATUSES
 from aaestro.orchestrator.sessions import (
+    IgnoreCause,
     SessionCreator,
     SessionRecord,
     SessionStatus,
@@ -492,7 +493,12 @@ class SessionService:
         session_id, active = session.session_id, session.active_run
         if active and message.followup == "ignore":
             return await self._append(
-                session_id, TurnRole.USER, message, TurnState.IGNORED, require_open=True
+                session_id,
+                TurnRole.USER,
+                message,
+                TurnState.IGNORED,
+                require_open=True,
+                ignored_by=IgnoreCause.FOLLOWUP,
             )
         if active and message.followup == "steer":
             return await self._steer(session, message)
@@ -621,7 +627,12 @@ class SessionService:
             return turn
         # run_id 는 남는다 — 그 run 에 보내려다 못 한 지시 (ignored 라 이력에 실리지 않는다)
         await asyncio.to_thread(
-            self.store.set_turn_state, sid, turn.seq, TurnState.IGNORED, expect=TurnState.STEERED
+            self.store.set_turn_state,
+            sid,
+            turn.seq,
+            TurnState.IGNORED,
+            expect=TurnState.STEERED,
+            ignored_by=IgnoreCause.FOLLOWUP,
         )
         return await self._turn(sid, turn.seq)
 
@@ -643,6 +654,7 @@ class SessionService:
         *,
         run_id: str = "",
         require_open: bool = False,
+        ignored_by: IgnoreCause | None = None,
     ) -> SessionTurn:
         appended = await asyncio.to_thread(
             self.store.append_turn,
@@ -653,6 +665,7 @@ class SessionService:
             run_id=run_id,
             state=state,
             require_open=require_open,
+            ignored_by=ignored_by,
         )
         if appended is None:  # pragma: no cover - 세션은 지우지 않는다
             raise _unknown_session()
@@ -813,11 +826,20 @@ class SessionService:
             self._requeue(session_id, run_id)
 
     def _requeue(self, session_id: str, run_id: str, state: TurnState = TurnState.QUEUED) -> None:
-        """잡은 run 의 턴을 큐로 되돌리고 놓는다 — 정리 경로라 동기다."""
+        """잡은 run 의 턴을 큐로 되돌리고 놓는다 — 정리 경로라 동기다.
+
+        ``state`` 가 ignored 면 run 이 되지 못한 제출이다 (닫힌 세션의 큐).
+        """
+        cause = IgnoreCause.SUBMISSION if state == TurnState.IGNORED else None
         for turn in self.store.turns(session_id):
             if turn.run_id == run_id and turn.state == TurnState.SUBMITTED:
                 self.store.set_turn_state(
-                    session_id, turn.seq, state, run_id="", expect=TurnState.SUBMITTED
+                    session_id,
+                    turn.seq,
+                    state,
+                    run_id="",
+                    expect=TurnState.SUBMITTED,
+                    ignored_by=cause,
                 )
         self.store.release_active(session_id, run_id)
 
@@ -840,7 +862,13 @@ class SessionService:
         )
         state = TurnState.QUEUED if retryable else TurnState.IGNORED
         await asyncio.to_thread(
-            self.store.set_turn_state, session_id, turn.seq, state, run_id="", expect=expect
+            self.store.set_turn_state,
+            session_id,
+            turn.seq,
+            state,
+            run_id="",
+            expect=expect,
+            ignored_by=None if retryable else IgnoreCause.SUBMISSION,
         )
         if run_id:
             await asyncio.to_thread(self.store.release_active, session_id, run_id)
@@ -1375,7 +1403,7 @@ def session_view(record: SessionRecord) -> dict[str, Any]:
 
 
 def turn_view(turn: SessionTurn) -> dict[str, Any]:
-    return {
+    view = {
         "seq": turn.seq,
         "role": str(turn.role),
         "text": turn.text,
@@ -1384,6 +1412,10 @@ def turn_view(turn: SessionTurn) -> dict[str, Any]:
         "run_id": turn.run_id or None,
         "message_id": turn.message_id,
     }
+    # 사유가 있는 ignored 턴에만 — 다른 턴의 응답 모양은 그대로다
+    if turn.ignored_by is not None:
+        view["ignored_by"] = str(turn.ignored_by)
+    return view
 
 
 def turns_view(turns: Sequence[SessionTurn]) -> _Entries:

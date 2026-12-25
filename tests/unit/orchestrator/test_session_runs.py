@@ -29,8 +29,10 @@ from aaestro.orchestrator.session_runs import (
     SessionMessage,
     SessionService,
     SessionTarget,
+    turn_view,
 )
 from aaestro.orchestrator.sessions import (
+    IgnoreCause,
     InMemorySessionStore,
     SessionCreator,
     SqliteSessionStore,
@@ -259,6 +261,7 @@ async def test_a_steer_that_cannot_be_sent_is_reported_and_starts_no_run(run_sto
     turn = store.turns(session.session_id)[outcome.seq - 1]
     # 턴은 전달 전에 steer 로 남고 전달하지 못해 ignored 로 확정된다 (이력에 실리지 않는다)
     assert (turn.role, turn.state) == (TurnRole.STEER, TurnState.IGNORED)
+    assert turn_view(turn)["ignored_by"] == IgnoreCause.FOLLOWUP
 
 
 async def test_ignore_only_records_while_a_run_is_busy(run_store):
@@ -279,7 +282,11 @@ async def test_ignore_only_records_while_a_run_is_busy(run_store):
     assert idle.result == "submitted", "진행 중 run 이 없으면 followup 과 무관하게 낸다"
     assert busy.result == "ignored"
     assert [i["message"] for i in runtime.inputs] == ["first", "second"]
-    assert store.turns(session.session_id)[busy.seq - 1].state == TurnState.IGNORED
+    turns = store.turns(session.session_id)
+    assert turns[busy.seq - 1].state == TurnState.IGNORED
+    assert turn_view(turns[busy.seq - 1])["ignored_by"] == "followup"
+    # 무시되지 않은 턴에는 키가 없다 — 옛 응답 모양 그대로
+    assert all("ignored_by" not in turn_view(t) for t in turns if t.state != TurnState.IGNORED)
 
 
 # --- 2: 큐 ----------------------------------------------------------------------------
@@ -425,7 +432,9 @@ async def test_a_permanent_submit_failure_ignores_the_turn_and_releases(run_stor
         await sessions.post(session.session_id, message("one"))
 
     assert excinfo.value.code == ErrorCode.NF_001
-    assert store.turns(session.session_id)[0].state == TurnState.IGNORED
+    turn = store.turns(session.session_id)[0]
+    assert turn.state == TurnState.IGNORED
+    assert turn_view(turn)["ignored_by"] == "submission"
     assert store.get(session.session_id).active_run == ""
 
 
@@ -765,7 +774,9 @@ async def test_close_drops_the_queue_but_not_the_running_run(run_store):
 
     assert str(closed.status) == "closed"
     assert [i["message"] for i in runtime.inputs] == ["one"]
-    assert store.turns(session.session_id)[1].state == TurnState.IGNORED
+    dropped = store.turns(session.session_id)[1]
+    assert dropped.state == TurnState.IGNORED
+    assert turn_view(dropped)["ignored_by"] == "submission"
 
 
 async def test_close_cancels_the_direct_runs_it_owns():
@@ -1125,6 +1136,7 @@ async def test_the_sweep_finishes_the_active_run_of_a_closed_session(run_store):
         (TurnRole.USER, TurnState.IGNORED),  # 큐는 닫을 때 접혔고 다시 열지 않는다
         (TurnRole.ASSISTANT, TurnState.DONE),
     ]
+    assert turns[1].ignored_by == IgnoreCause.SUBMISSION
     assert len(runtime.inputs) == 1
 
 
@@ -1144,6 +1156,7 @@ async def test_a_stale_claim_of_a_closed_session_is_released_without_requeueing(
 
     assert store.get(sid).active_run == ""
     assert store.turns(sid)[0].state == TurnState.IGNORED
+    assert turn_view(store.turns(sid)[0])["ignored_by"] == "submission"
     assert store.sessions_with_queued() == []
 
 

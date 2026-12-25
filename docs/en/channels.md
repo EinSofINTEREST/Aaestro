@@ -223,12 +223,15 @@ connection permission. A binding may target a graph or agent of any group.
    Aaestro code. Nothing else — no message, details or text — is sent (a missing target has its own notice, step 7).
    Another graph binding sends no failure notice. Whatever the permanent result, the message is marked done, so a restart does not replay failures.
    A resend (Pending recovery) that is answered `ignored` because the queued submission of the message failed
-   permanently while its answer was lost is a failure too: when the binding's `followup` is not `ignore` and the
-   turn is a user turn (read from `GET /v1/sessions/{id}`), the gateway logs ERROR `channel message failed`
-   (`result` `ignored`, no code), counts `inbound`/`failed` and sends the notice without a code under the same rule.
-   When the turn already has a watch (the first handling was answered `queued`), the watch sends that notice
-   instead, so the conversation gets it once. With `followup: ignore` an intended drop and a failed
-   submission look the same, so the message is closed as handled.
+   permanently while its answer was lost is a failure too. The control plane records why a turn ended `ignored`
+   on the turn (`ignored_by` in `GET /v1/sessions/{id}`, present on ignored turns only): `submission` — it never
+   became a run (a permanent submission failure, or the queue of a session that was closed) — or `followup` — an
+   intended drop (`followup: ignore` while a run is busy, a steer that could not be passed). On `submission` the
+   gateway logs ERROR `channel message failed` (`result` `ignored`, no code), counts `inbound`/`failed` and sends
+   the notice without a code under the same rule, whatever the binding's `followup`. When the turn already has a
+   watch (the first handling was answered `queued`), the watch sends that notice instead, so the conversation gets
+   it once. `followup`, a missing value (a turn stored before the field existed) or an unknown one is not a failure:
+   the message is closed as handled, and a watched turn that ends that way is closed without a notice.
 9. **Run results** (#1081). When the binding declares `deliver`, the run of a message (also one the
    control plane already had, a replay) is recorded as watched. A separate task asks the control plane
    `GET /v1/runs/{run_id}` for every watched run — every 5 seconds for the first minute of a run's
@@ -292,8 +295,8 @@ connection permission. A binding may target a graph or agent of any group.
   cycle) and looks for the turn with the message's `message_id`. If the turn exists the message is **not** a
   failure: the gateway puts the same watch as the normal path on it (the result goes back to the original
   conversation), marks it done and counts it `inbound`/`completed` like a handled message (INFO `channel message
-  pending too long was accepted, closed`). A user turn that ended `ignored` without a run under a `followup` other
-  than `ignore` is a failed submission: it is closed as failed (ERROR `channel message failed`, `result`
+  pending too long was accepted, closed`). A turn that ended `ignored` with `ignored_by: submission` (step 8) is a
+  failed submission: it is closed as failed (ERROR `channel message failed`, `result`
   `ignored`) with the notice without a code (left to the turn's watch when it has one, so it is sent once). If there is no turn it is closed as failed (ERROR
   `channel message pending too long, closed`, `error_code` `TO_001`, counted
   `inbound`/`failed`), with the failure notice of step 8 under the same rule (agent targets, graph

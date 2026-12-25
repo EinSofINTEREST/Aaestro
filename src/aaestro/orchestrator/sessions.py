@@ -58,6 +58,15 @@ class TurnState(StrEnum):
     DONE = "done"
 
 
+class IgnoreCause(StrEnum):
+    """Why a turn ended ``ignored`` — 소비자 (채널) 가 실패와 의도된 무시를 가른다."""
+
+    FOLLOWUP = "followup"
+    """의도된 무시 — run 이 도는 동안의 ``followup: ignore`` · 보내지 못한 steer."""
+    SUBMISSION = "submission"
+    """run 이 되지 못한 제출 — 영구 제출 실패 · 세션이 닫혀 접힌 큐."""
+
+
 _SUMMARY_STATUSES = frozenset({SessionStatus.COMPACTED, SessionStatus.COMPACTION_FAILED})
 
 
@@ -97,6 +106,8 @@ class SessionTurn:
     run_id: str = ""
     message_id: str | None = None
     """멱등 키 — 같은 세션의 같은 id 는 한 번만 저장된다. None 이면 키 없음."""
+    ignored_by: IgnoreCause | None = None
+    """ignored 턴의 사유 — ignored 가 아니거나 사유를 기록하기 전의 옛 행이면 None."""
 
 
 class SessionStore(Protocol):
@@ -117,6 +128,7 @@ class SessionStore(Protocol):
         run_id: str = "",
         state: TurnState = TurnState.DONE,
         require_open: bool = False,
+        ignored_by: IgnoreCause | None = None,
     ) -> tuple[SessionTurn, bool] | Literal[False] | None: ...
     def turns(self, session_id: str, *, after_seq: int = 0) -> Sequence[SessionTurn]: ...
     def queued_turns(self, session_id: str) -> Sequence[SessionTurn]: ...
@@ -128,6 +140,7 @@ class SessionStore(Protocol):
         *,
         run_id: str | None = None,
         expect: TurnState | None = None,
+        ignored_by: IgnoreCause | None = None,
     ) -> bool: ...
     def sessions_with_queued(self) -> Sequence[str]: ...
     def claim_active(self, session_id: str, run_id: str, *, now: float) -> bool: ...
@@ -169,6 +182,13 @@ def _check_record(record: SessionRecord) -> None:
     except (TypeError, ValueError):
         # sqlite 는 JSON 으로 저장한다 — 메모리 저장소도 같은 값만 받게. 원인은 값이 실려 끊는다
         raise ValueError("target is not JSON serializable") from None
+
+
+def _check_cause(state: TurnState, ignored_by: IgnoreCause | None) -> IgnoreCause | None:
+    """ignored 는 사유와 함께만, 사유는 ignored 와만 — 어기면 값 없이 ValueError."""
+    if (TurnState(state) == TurnState.IGNORED) != (ignored_by is not None):
+        raise ValueError("ignored_by must be given exactly when the state is ignored")
+    return None if ignored_by is None else IgnoreCause(ignored_by)
 
 
 def _check_turn_ids(session_id: str, run_id: str, message_id: str | None) -> None:
@@ -225,12 +245,14 @@ class InMemorySessionStore:
         run_id: str = "",
         state: TurnState = TurnState.DONE,
         require_open: bool = False,
+        ignored_by: IgnoreCause | None = None,
     ) -> tuple[SessionTurn, bool] | Literal[False] | None:
         """턴을 덧붙인다 — ``(턴, 새로 썼는가)``, 세션이 없으면 None.
 
         ``require_open`` 이면 열린 세션에만 덧붙이고, 아니면 False — 확인과 추가가 한 연산이다.
         """
         _check_turn_ids(session_id, run_id, message_id)
+        cause = _check_cause(state, ignored_by)
         with self._lock:
             session = self._sessions.get(session_id)
             if session is None:
@@ -252,6 +274,7 @@ class InMemorySessionStore:
                 at=now,
                 run_id=run_id,
                 message_id=message_id,
+                ignored_by=cause,
             )
             turns.append(turn)
             self._sessions[session_id] = dataclasses.replace(session, last_activity=now)
@@ -273,10 +296,12 @@ class InMemorySessionStore:
         *,
         run_id: str | None = None,
         expect: TurnState | None = None,
+        ignored_by: IgnoreCause | None = None,
     ) -> bool:
         """턴 상태를 바꾼다 — ``expect`` 면 그 상태일 때만. ``run_id`` 가 있으면 함께 쓴다."""
         if run_id:
             _check_id(run_id, "run_id")
+        cause = _check_cause(state, ignored_by)
         with self._lock:
             turns = self._turns.get(session_id, [])
             if not 0 < seq <= len(turns):
@@ -285,7 +310,10 @@ class InMemorySessionStore:
             if expect is not None and turn.state != expect:
                 return False
             turns[seq - 1] = dataclasses.replace(
-                turn, state=TurnState(state), run_id=turn.run_id if run_id is None else run_id
+                turn,
+                state=TurnState(state),
+                run_id=turn.run_id if run_id is None else run_id,
+                ignored_by=cause,
             )
             return True
 
@@ -330,7 +358,7 @@ class InMemorySessionStore:
                 session, status=SessionStatus.CLOSED, closed_at=now
             )
             self._turns[session_id] = [
-                dataclasses.replace(t, state=TurnState.IGNORED)
+                dataclasses.replace(t, state=TurnState.IGNORED, ignored_by=IgnoreCause.SUBMISSION)
                 if t.state == TurnState.QUEUED
                 else t
                 for t in self._turns[session_id]
@@ -412,6 +440,7 @@ CREATE TABLE IF NOT EXISTS session_turns (
     message_id TEXT,
     state      TEXT NOT NULL,
     at         REAL NOT NULL,
+    ignored_by TEXT,
     PRIMARY KEY (session_id, seq),
     UNIQUE (session_id, message_id)
 );
@@ -423,7 +452,7 @@ _SESSION_COLUMNS = (
     "session_id, owner, created_by, target, status, active_run, active_since, "
     "last_activity, carried_from, summary, created_at, closed_at"
 )
-_TURN_COLUMNS = "session_id, seq, role, text, run_id, message_id, state, at"
+_TURN_COLUMNS = "session_id, seq, role, text, run_id, message_id, state, at, ignored_by"
 
 
 def _storage_error(message: str, err: BaseException, **details: str) -> AaestroError:
@@ -460,6 +489,7 @@ class SqliteSessionStore:
             conn = sqlite3.connect(str(self.path), isolation_level=None, check_same_thread=False)
             conn.row_factory = sqlite3.Row
             conn.executescript(_SCHEMA)
+            _add_missing_ignored_by(conn)
         except sqlite3.Error as err:
             if conn is not None:
                 with contextlib.suppress(sqlite3.Error):
@@ -535,6 +565,7 @@ class SqliteSessionStore:
         run_id: str = "",
         state: TurnState = TurnState.DONE,
         require_open: bool = False,
+        ignored_by: IgnoreCause | None = None,
     ) -> tuple[SessionTurn, bool] | Literal[False] | None:
         """턴을 덧붙인다 — ``(턴, 새로 썼는가)``, 세션이 없으면 None.
 
@@ -542,6 +573,7 @@ class SqliteSessionStore:
         같은 트랜잭션에서 열린 세션인지 보고 아니면 False 다.
         """
         _check_turn_ids(session_id, run_id, message_id)
+        cause = _check_cause(state, ignored_by)
         role, state = TurnRole(role), TurnState(state)
         with self._transaction("session turn could not be stored", session_id=session_id) as conn:
             found = conn.execute(
@@ -564,10 +596,10 @@ class SqliteSessionStore:
                 "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_turns WHERE session_id = ?",
                 (session_id,),
             ).fetchone()
-            turn = SessionTurn(session_id, seq, role, text, state, now, run_id, message_id)
+            turn = SessionTurn(session_id, seq, role, text, state, now, run_id, message_id, cause)
             conn.execute(
-                f"INSERT INTO session_turns ({_TURN_COLUMNS}) VALUES (?,?,?,?,?,?,?,?)",  # noqa: S608 — 상수
-                (session_id, seq, role, text, run_id, message_id, state, now),
+                f"INSERT INTO session_turns ({_TURN_COLUMNS}) VALUES (?,?,?,?,?,?,?,?,?)",  # noqa: S608 — 상수
+                (session_id, seq, role, text, run_id, message_id, state, now, cause),
             )
             conn.execute(
                 "UPDATE sessions SET last_activity = ? WHERE session_id = ?", (now, session_id)
@@ -597,15 +629,17 @@ class SqliteSessionStore:
         *,
         run_id: str | None = None,
         expect: TurnState | None = None,
+        ignored_by: IgnoreCause | None = None,
     ) -> bool:
         """턴 상태를 바꾼다 — ``expect`` 면 그 상태일 때만. ``run_id`` 가 있으면 함께 쓴다."""
         if run_id:
             _check_id(run_id, "run_id")
+        cause = _check_cause(state, ignored_by)
         with self._reading("session turn could not be updated", session_id=session_id) as conn:
             cursor = conn.execute(
-                "UPDATE session_turns SET state = ?, run_id = COALESCE(?, run_id) "
+                "UPDATE session_turns SET state = ?, run_id = COALESCE(?, run_id), ignored_by = ? "
                 "WHERE session_id = ? AND seq = ? AND (? IS NULL OR state = ?)",
-                (TurnState(state), run_id, session_id, seq, expect, expect),
+                (TurnState(state), run_id, cause, session_id, seq, expect, expect),
             )
         return cursor.rowcount > 0
 
@@ -650,8 +684,9 @@ class SqliteSessionStore:
             if closed.rowcount == 0:
                 return False
             conn.execute(
-                "UPDATE session_turns SET state = ? WHERE session_id = ? AND state = ?",
-                (TurnState.IGNORED, session_id, TurnState.QUEUED),
+                "UPDATE session_turns SET state = ?, ignored_by = ? "
+                "WHERE session_id = ? AND state = ?",
+                (TurnState.IGNORED, IgnoreCause.SUBMISSION, session_id, TurnState.QUEUED),
             )
             return True
 
@@ -722,6 +757,24 @@ class SqliteSessionStore:
             raise _storage_error("session store could not be closed", err) from err
 
 
+def _add_missing_ignored_by(conn: sqlite3.Connection) -> None:
+    """ignored_by 컬럼이 없던 옛 파일에 더한다 — `CREATE TABLE IF NOT EXISTS` 는 그러지 않는다."""
+
+    def present() -> bool:
+        return any(
+            r["name"] == "ignored_by" for r in conn.execute("PRAGMA table_info(session_turns)")
+        )
+
+    if present():
+        return
+    try:
+        conn.execute("ALTER TABLE session_turns ADD COLUMN ignored_by TEXT")
+    except sqlite3.OperationalError:
+        # 같은 옛 파일을 연 다른 프로세스가 먼저 더했으면 성공이다
+        if not present():
+            raise
+
+
 def _session_row(record: SessionRecord) -> tuple[Any, ...]:
     return (
         record.session_id,
@@ -771,7 +824,7 @@ def _session(row: sqlite3.Row) -> SessionRecord:
 
 
 def _turn(row: sqlite3.Row) -> SessionTurn:
-    message_id = row["message_id"]
+    message_id, cause = row["message_id"], row["ignored_by"]
     return SessionTurn(
         session_id=_expect(row["session_id"], str),
         seq=_expect(row["seq"], int),
@@ -781,10 +834,12 @@ def _turn(row: sqlite3.Row) -> SessionTurn:
         at=float(_expect(row["at"], (int, float))),
         run_id=_expect(row["run_id"], str),
         message_id=None if message_id is None else _expect(message_id, str),
+        ignored_by=None if cause is None else IgnoreCause(_expect(cause, str)),
     )
 
 
 __all__ = [
+    "IgnoreCause",
     "InMemorySessionStore",
     "SessionCreator",
     "SessionRecord",

@@ -108,6 +108,8 @@ VERDICTS = frozenset({"approve", "reject"})
 DECISION_ACCEPTED = "Decision recorded: {verdict}."
 ALREADY_DECIDED_NOTICE = "This approval has already been decided."
 IGNORED_TURN = "ignored"
+SUBMISSION_IGNORE = "submission"
+"""턴의 ``ignored_by`` 중 실패 — run 이 되지 못한 제출 (control plane ``IgnoreCause``)."""
 DONE_TURN = "done"
 ASSISTANT = "assistant"
 POST_RETRY = dataclasses.replace(NETWORK_RETRY, retryable_categories=tuple(ErrorCategory))
@@ -167,13 +169,13 @@ def _authenticated(err: AaestroError) -> bool:
     )
 
 
-def _failed_submission(turn: dict[str, Any], followup: str) -> bool:
-    """run 없이 ignored 로 끝난 user 턴이 영구 제출 실패인가 (control plane ``_give_up``).
+def _failed_submission(turn: dict[str, Any]) -> bool:
+    """ignored 턴이 run 이 되지 못한 제출인가 — control plane 이 턴에 남긴 사유로 가른다.
 
-    followup 이 ignore 면 의도된 무시와 구별할 수 없어 실패로 보지 않는다 (steer 의 무시는 role 이
-    steer 다).
+    사유가 없거나 모르는 값 (옛 control plane · 옛 행) 은 실패가 아니다 — 의도된 무시
+    (``followup``) 에 실패 안내를 보내지 않는 쪽을 택한다.
     """
-    return followup != "ignore" and turn.get("role") == "user" and turn.get("state") == IGNORED_TURN
+    return turn.get("state") == IGNORED_TURN and turn.get("ignored_by") == SUBMISSION_IGNORE
 
 
 class _PastCap(Exception):  # noqa: N818 — 예외가 아니라 갈림길의 신호다
@@ -377,7 +379,7 @@ class Gateway:
                         error_code=_unexpected_shape().code)  # fmt: skip
             return
         binding = self._channel.spec.binding_for(message.chat, message.is_direct)
-        if binding is not None and _failed_submission(turn, binding.followup):
+        if binding is not None and _failed_submission(turn):
             try:
                 watched = await self._store.turn_watched(name, session_id, seq)
             except AaestroError as err:
@@ -575,8 +577,8 @@ class Gateway:
             return None
         result = outcome["result"]
         log = log.bind(session_id=outcome["session_id"])
-        if result == IGNORED_TURN and binding.followup != "ignore":
-            # 응답을 잃은 사이 큐잉된 제출이 영구 실패했을 수 있다 — 턴의 role 로 가른다
+        if result == IGNORED_TURN:
+            # 응답을 잃은 사이 큐잉된 제출이 영구 실패했을 수 있다 — 턴의 ignored_by 로 가른다
             try:
                 view = await self._control.get_session(outcome["session_id"])
             except AaestroError as err:
@@ -588,7 +590,7 @@ class Gateway:
                  if isinstance(t, dict) and t.get("seq") == outcome["seq"]),
                 None,
             )  # fmt: skip
-            if turn is not None and _failed_submission(turn, binding.followup):
+            if turn is not None and _failed_submission(turn):
                 try:
                     watched = await self._store.turn_watched(
                         self._channel.name, outcome["session_id"], outcome["seq"]
@@ -947,10 +949,11 @@ class Gateway:
         """Follow a session turn until its run id (graph) or its answer (agent) is known (#1166).
 
         큐를 움직이는 것은 control plane 이다 (재시작 · 다른 control plane 이 낸 run 도) — 여기서는
-        턴을 읽기만 한다. graph 턴에 run 이 생기면 run 감시로 옮기고, run 없이 ignored 로 끝나면
-        (영구 제출 실패) ``run_failed`` 를 선언한 바인딩에만 알린다. agent 턴은 done 이면 같은 run
-        의 답 턴 (role=assistant) 을 보내고, 답 턴이 없으면 실패로 알린다 (빈 답과 실패를 가르지
-        못한다).
+        턴을 읽기만 한다. ignored 턴은 사유가 제출 실패 (`_failed_submission`) 일 때만 실패이고,
+        아니면 (의도된 무시 · 사유 모름) 안내 없이 닫는다. graph 턴에 run 이 생기면 run 감시로
+        옮기고, 제출 실패면 ``run_failed`` 를 선언한 바인딩에만 알린다. agent 턴은 done 이면
+        같은 run 의 답 턴 (role=assistant) 을 보내고, 답 턴이 없으면 실패로 알린다 (빈 답과 실패를
+        가르지 못한다).
         """
         name, sid, seq = self._channel.name, watch.session_id, watch.seq
         try:
@@ -977,6 +980,11 @@ class Gateway:
             log.info("channel session turn closed, nothing to deliver")
             return
         state, run_id = turn.get("state"), turn.get("run_id")
+        if state == IGNORED_TURN and not _failed_submission(turn):
+            # 의도된 무시 · 사유 모름 — 실패가 아니라 안내 없이 닫는다
+            await self._store.settle_turn(name, sid, seq, CLOSED)
+            log.info("channel session turn closed, nothing to deliver")
+            return
         if binding.target.graph is not None:
             if isinstance(run_id, str) and run_id:
                 # control plane 은 턴에 run id 를 쓴 뒤 run 기록을 만든다 — 기록이 채널 토큰에
