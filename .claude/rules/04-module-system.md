@@ -1010,8 +1010,8 @@ connections:
      병합하지 않고 노드가 `GRAPH_003` (`retryable=False`, `details`: `kind: size` · `field` (가장 큰 필드) · `size_bytes` ·
      `limit` · `node_id` — 값은 싣지 않는다) 으로 실패한다. checkpoint 에는 병합 전 state 가 남는다. 근거: Agent Control API 본문
      상한 4 MiB (`agentd.server.MAX_BODY_BYTES`) — 직렬화 바이트라 JSON 이스케이프가 이미 들어 있고, 상한 크기의 출력 셋과
-     TaskRequest 봉투를 한 노드가 읽어도 4 MiB 안에 든다. JSON 으로 만들 수 없는 값은 `str` 로 재고 그래도 잴 수 없으면 (순환
-     참조) 검사를 건너뛰어 지금처럼 병합한다 — 크기 검사가 새 실패를 만들지 않는다. 병합은 압축보다 먼저라 `state.compaction`
+     TaskRequest 봉투를 한 노드가 읽어도 4 MiB 안에 든다. JSON 으로 만들 수 없는 값은 `str` 로 재고 그래도 잴 수 없는 필드 (짝 없는
+     surrogate · 순환 참조) 는 그 필드만 세지 않는다 — 필드마다 재므로 옆 필드는 그대로 재고, 크기 검사가 새 실패를 만들지 않는다. 병합은 압축보다 먼저라 `state.compaction`
      을 선언해도 한 노드의 큰 출력은 실패한다. 실패는 기존 노드 실패 규칙을 따른다 (mission run 실패, service 는 iteration 실패 →
      `max_failure_streak` 뒤 `GRAPH_005`). 재개로는 풀리지 않는다 — 임대 만료로 가져온 재개는 같은 `task_id` 라
      agentd 완료 캐시가 같은 출력을 돌려주고, 실패로 끝난 run 의 재개 (`epoch` 가 오른다, 02 Idempotency) 는 같은 입력으로

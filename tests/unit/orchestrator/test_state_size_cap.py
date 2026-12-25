@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from typing import Any
 
@@ -16,6 +17,7 @@ import structlog
 from langgraph.checkpoint.memory import MemorySaver
 from structlog.testing import capture_logs
 
+from aaestro.core.agent import TaskRequest, TaskResult
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.topology import NodeSpec
 from aaestro.graphs.schemas import ResearchState
@@ -136,6 +138,22 @@ def test_a_value_json_cannot_encode_merges_as_before():
     assert merge_output(plan_node(), {"plan": cyclic}, schema=None)["plan"] is cyclic
 
 
+def test_an_unmeasurable_field_does_not_hide_an_oversized_sibling():
+    """잴 수 없는 필드 (짝 없는 surrogate) 는 그 필드만 세지 않는다 — 옆 필드는 그대로 잰다."""
+    node = NodeSpec(
+        id="researcher",
+        agent="agents/researcher@0.1.0",
+        output_map={"plan": "output.plan", "report": "output.report"},
+    )
+    output = {"plan": plan_of(LIMIT + 10), "report": json.loads('"\\ud800"')}
+
+    with pytest.raises(AaestroError) as exc_info:
+        merge_output(node, output, schema=None)
+
+    assert exc_info.value.code == ErrorCode.GRAPH_003
+    assert exc_info.value.details["field"] == "plan"
+
+
 def test_measuring_one_mebibyte_is_cheap():
     output = {"plan": plan_of(LIMIT)}
 
@@ -180,25 +198,73 @@ async def test_an_oversized_agent_output_fails_the_node_and_leaves_the_checkpoin
     assert SECRET not in repr(logs)
 
 
+class LoopRuntime(FakeRuntime):
+    """researcher 의 첫 통과는 상한 안, 다음 통과는 상한을 넘는 출력을 낸다."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.researcher_inputs: list[dict[str, Any]] = []
+
+    async def invoke(self, node: NodeSpec, task: TaskRequest) -> TaskResult:
+        self.invoked.append(node.id)
+        if node.id == "planner":
+            return TaskResult.completed(task, output={"plan": "P"})
+        self.researcher_inputs.append(dict(task.input))
+        if len(self.researcher_inputs) == 1:
+            return TaskResult.completed(task, output={"findings": ["a", "b", "c"]})
+        return TaskResult.completed(task, output={"findings": ["d", plan_of(LIMIT + 10)]})
+
+
 async def test_compaction_does_not_rescue_a_single_oversized_output():
-    """병합이 압축보다 먼저다 — 압축을 선언해도 한 노드의 큰 출력은 실패한다."""
-    topology = linear_topology(
+    """병합이 압축보다 먼저다 — 재진입 경계에서 압축이 돌아도 한 노드의 큰 출력은 실패한다."""
+    topology = make_mission(
         state={
             "schema": "aaestro.graphs.schemas:ResearchState",
             "compaction": {"findings": {"strategy": "keep_last", "n": 1}},
-        }
+        },
+        nodes=[
+            {
+                "id": "planner",
+                "agent": "agents/planner@0.1.0",
+                "input_map": {"query": "state.query"},
+                "output_map": {"plan": "output.plan"},
+            },
+            {
+                "id": "researcher",
+                "agent": "agents/researcher@0.1.0",
+                "input_map": {"findings": "state.findings"},
+                "output_map": {"findings": "output.findings"},
+            },
+        ],
+        edges=[
+            {"from": "START", "to": "planner"},
+            {"from": "planner", "to": "researcher"},
+            {
+                "from": "researcher",
+                "to": "researcher",
+                "condition": "aaestro.graphs.conditions:needs_research",
+                "max_iterations": 3,
+            },
+            {
+                "from": "researcher",
+                "to": "END",
+                "condition": "aaestro.graphs.conditions:plan_only",
+            },
+        ],
     )
-    runtime = (
-        FakeRuntime()
-        .script("planner", output={"plan": "P"})
-        .script("researcher", output={"findings": ["a", plan_of(LIMIT + 10)]})
+    runtime = LoopRuntime()
+    sub = RunSubmitter(runtime=runtime, checkpointer=MemorySaver())
+
+    result = await sub.submit(
+        topology, {"query": "q", "needs_research": True}, run_id="run-compact"
     )
 
-    with pytest.raises(AaestroError) as exc_info:
-        await build_graph(topology, runtime).ainvoke({"query": "q", "_run_id": "run-c"})
-
-    assert exc_info.value.code == ErrorCode.GRAPH_003
-    assert exc_info.value.details["kind"] == "size"
+    # 두 번째 진입 앞에서 압축이 실제로 돌았다 — 첫 통과의 세 건 중 마지막 한 건만 넘어간다
+    assert runtime.researcher_inputs[1]["findings"] == ["c"]
+    assert not result.ok
+    assert result.error is not None
+    assert result.error.code == ErrorCode.GRAPH_003
+    assert result.error.details["kind"] == "size"
 
 
 def decision_topology():

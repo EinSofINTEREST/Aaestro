@@ -179,7 +179,7 @@ Each node's output is merged into the graph state through its `output_map`, and 
 is capped at 1 MiB of serialized JSON (`MAX_NODE_OUTPUT_BYTES`, #793 — the same compact UTF-8 shape
 the runtime sends to the Agent Control API, whose body limit is 4 MiB). An update at the limit is
 merged unchanged; a larger one is not merged and the node fails with `GRAPH_003`
-(`details.kind: size`, with the largest `field`, `size_bytes` and `limit` — never the value). The
+(`details.kind: size`, with the largest `field`, `size_bytes`, `limit` and `node_id` — never the value). The
 check runs for agent nodes, decision nodes and the output an `approval: after` gate would hold, and
 before any `state.compaction`. The failure follows the usual node rules (a mission run fails, a
 service iteration fails and counts toward `max_failure_streak`). Resuming does not clear it — the

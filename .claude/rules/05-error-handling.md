@@ -212,7 +212,7 @@ GRAPH_002: Node 실행 실패 (에이전트 에러 wrapping)
 GRAPH_003: State schema 불일치 / 병합 실패 — superstep 병합 실패 (병렬 노드의 같은 키 쓰기, LangGraph
            `InvalidUpdateError`) 도 이 코드다. 실행과 남은 쓰기를 다시 적용하는 재개 읽기 모두 (#845).
            노드 출력 하나의 직렬화 크기가 상한 (`MAX_NODE_OUTPUT_BYTES`, 1 MiB) 을 넘어 병합하지 않은 것도 이 코드다
-           (`details.kind: size` · `field` · `size_bytes` · `limit`, 값은 싣지 않는다, 04 Graph Rules 4, #793)
+           (`details.kind: size` · `field` · `size_bytes` · `limit` · `node_id`, 값은 싣지 않는다, 04 Graph Rules 4, #793)
 GRAPH_004: Max iterations 초과 (mission)
 GRAPH_005: Service iteration 연속 실패 임계 초과 — run 정지
 GRAPH_006: Run 상태가 요청한 조작과 맞지 않음 (상태 충돌, HTTP 409) — service run 재개는 `halted` 와

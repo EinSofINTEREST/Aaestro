@@ -169,7 +169,7 @@ Client → Control Plane → Orchestrator (StateGraph)
 각 노드의 출력은 `output_map` 으로 graph state 에 병합되고, 그 갱신 하나는 직렬화한 JSON 으로 1 MiB 가
 상한이다 (`MAX_NODE_OUTPUT_BYTES`, #793 — runtime 이 Agent Control API 로 보내는 것과 같은 압축 UTF-8 모양이고,
 그 API 의 본문 상한은 4 MiB 다). 상한과 같은 갱신은 그대로 병합되고, 넘는 갱신은 병합되지 않고 노드가
-`GRAPH_003` (`details.kind: size` — 가장 큰 `field`, `size_bytes`, `limit` 을 싣고 값은 싣지 않는다) 으로
+`GRAPH_003` (`details.kind: size` — 가장 큰 `field`, `size_bytes`, `limit`, `node_id` 를 싣고 값은 싣지 않는다) 으로
 실패한다. 에이전트 노드 · decision 노드 · `approval: after` 게이트가 보류할 출력 모두 같은 검사를 지나고,
 `state.compaction` 보다 먼저다. 실패는 기존 노드 규칙을 따른다 (mission run 실패, service 는 iteration 실패로
 `max_failure_streak` 에 센다). 재개로는 풀리지 않는다 — 에이전트의 완료 캐시나 노드를 다시 돌린 결과로 같은
