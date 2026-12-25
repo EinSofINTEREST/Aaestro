@@ -154,7 +154,7 @@ Agents accumulate searchable context in declared memory spaces
   older memory that the index still holds (there is no scan horizon); corrections are resolved
   the same way, so a superseded memory is dropped from every search path
 - Token-budgeted auto-recall at task start; further searches via an explicit tool
-- Append-only entries with provenance; retention and compaction declared per memoryset
+- Append-only entries with provenance; curation (decision-model judged cleanup) declared per memoryset
 - The agent-side client (`memory/client.py`) never imports server code (store, service, index),
   so the agent daemon stays free of storage dependencies
 

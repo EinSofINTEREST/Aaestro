@@ -145,7 +145,7 @@ secrets (재배포가 필요합니다 — secret 파일을 바꿔 회전합니�
   기억이 가려지지 않습니다 (scan 지평선 없음). 정정 해석도 같은 방식이라 대체된 기억은 모든
   검색 경로에서 빠집니다
 - 태스크 진입 시 토큰 예산 기반 auto-recall, 이후는 명시적 tool 로 검색
-- Append-only + 출처(provenance) 필수, memoryset 별 보존/compaction 선언
+- Append-only + 출처(provenance) 필수, memoryset 별 정리 (`curation`, 결정 모델 판정) 선언
 - 에이전트 쪽 클라이언트(`memory/client.py`)는 서버 코드(store, service, index)를 import 하지
   않으므로 agent 데몬은 저장소 의존성을 갖지 않음
 
