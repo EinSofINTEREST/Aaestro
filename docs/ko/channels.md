@@ -276,7 +276,9 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   새 메시지와 같은 관문을 지난 뒤다 (3: `users.allow` 밖 보낸 사람이나 맞는 바인딩이 없으면 안내 없이 `inbound`/`denied` 로
   닫는다. 닫기 실패 · 게이트웨이 중단으로 관문을 지나지 못했을 수 있는 메시지가 그런 대화에 아무것도 보내지 않게). 있으면
   처음 보낸 그 세션을 읽어 (`GET /v1/sessions/{id}`, 주기마다 그런 메시지 하나당 한 번) 그 메시지의 `message_id` 턴을 찾는다.
-  턴이 있으면 실패가 **아니다**: 정상 경로와 같은 감시를 걸고 (결과는 원래 대화로 간다) done 으로 닫으며 처리한 메시지처럼
+  그 세션에 턴이 없고 이어받은 세션이 있으면 (세션 조회의 `carried_to`) 사슬을 따라간다 — 뒤를 이은 세션, 그 세션을 이은
+  세션 순으로 8개까지 읽어 거기서 턴을 찾는다. 뒤 세션의 `401` 은 같은 호출의 앞 조회가 토큰을 증명했으므로 사라진 세션이라
+  사슬을 끝내고, 그 밖의 실패는 확인 실패다. 턴이 있으면 실패가 **아니다**: 정상 경로와 같은 감시를 걸고 (결과는 원래 대화로 간다) done 으로 닫으며 처리한 메시지처럼
   `inbound`/`completed` 로 센다 (INFO `channel message pending too long was accepted, closed`). `ignored_by: submission` 으로
   `ignored` 가 된 턴 (8) 은 제출 실패다: 실패로 닫고 (ERROR `channel message failed`, `result` `ignored`)
   코드 없는 안내를 보낸다 (그 턴에 감시가 있으면 감시에 맡겨 한 번만 간다). 턴이 없으면
@@ -285,12 +287,9 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   (매핑을 읽지 못함 · 세션 조회 실패 — control plane 에 닿지 못함 · 그 밖의 오류) 는 확인 실패다 — 닫지도 보내지도 않는다 — WARN `channel pending message not
   checked` 를 남기고 다음 주기에 다시 본다 (따로 상한은 없다). 기록한 세션이 `401` 로 답하면 감시의 `401` 과 같이 (한계 절)
   주기 끝에 판정한다: 같은 주기의 다른 조회 — 다른 메시지의 상한 확인, 또는 이어지는 `poll_runs` 회차의 감시 확인 — 가 토큰을
-  증명했으면 세션이 사라진 것으로 보고 턴이 없는 메시지처럼 실패로 닫는다 (`TO_001`, 안내 한 번). 아니면 닫지 않고 다음 주기에
-  다시 본다: 다른 조회도 감시도 없는 상한 메시지 하나는 `pending` 으로 남아 주기마다 확인된다 (토큰을 증명하려고 따로 조회하지
-  않는다). `401` 자체는 근거가 아니므로 토큰이 틀리면 아무것도 닫지 않는다. 한계: 확인은 처음 보낸 세션만 보고 이어받은 세션 사슬을 앞으로 따라가지 않는다 (뒤를 이은 세션 id 는
-  control plane 내부의 carry id 라 게이트웨이가 쓰지 않는다). 그래서 그 메시지 자신의 보내기가 조용한 세션을 넘겨 이어받은 세션에
-  턴이 생기고 응답을 모두 잃은 메시지를 놓친다 — 뒤 세션에 턴이 있어도 실패로 닫힌다. 한 시간 전의 재전송은 그 턴을 찾는다
-  (control plane 이 사슬을 따라간다).
+  증명했거나, 그런 조회가 없으면 주기 끝의 인증 확인 (`GET /v1/auth`) 한 번이 `204` 로 답하면 세션이 사라진 것으로 보고 턴이
+  없는 메시지처럼 실패로 닫는다 (`TO_001`, 안내 한 번). 인증 확인도 실패하면 (`401` · timeout · 그 밖의 답) 닫지 않고 다음
+  주기에 다시 본다. `401` 자체는 근거가 아니므로 토큰이 틀리면 아무것도 닫지 않는다.
   닫기를 기록하지 못하면 아무것도 보내지 않고 다음 주기에 다시 본다. 그 사이 다른 처리가 끝낸 메시지는 그대로 둔다 (닫기는 아직
   `pending` 인 행만 바꾼다). 재처리 한 주기의 실패 (저장소를 읽지 못함) 는 WARN (`channel pending messages not
   retried`) 으로 남기고 감시 루프는 계속 돈다. 메시지는 control plane 에서
@@ -392,6 +391,7 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 라우트는 `401` 이다:
 
 - `POST /v1/sessions` — 세션은 채널이 만든 것으로 기록된다 (`created_by`)
+- `GET /v1/auth` — 본문 없이 `204` 로 답한다. 토큰을 증명할 뿐이다 (게이트웨이가 사라진 세션 · run 과 거절된 토큰을 가른다)
 
 그리고 **채널이 직접 만든 세션** 에 한해:
 
@@ -400,6 +400,9 @@ control plane 의 `orchestrator.channel_token` (환경 override `AAESTRO_ORCHEST
 
 운영자의 세션 · 모르는 id · 형식이 틀린 id 에 부르면 채널 토큰이 닿지 않는 다른 라우트와 같은 `401` 이다 —
 세션이 있는지 드러나지 않는다 (control plane 은 WARN `channel session access refused` 를 남긴다). 세션 목록 · 닫기는 운영자 전용이다.
+세션 조회는 `carried_to` 를 싣는다 — 이 세션을 이어받은 세션의 id (없으면 `null`). 이어받은 세션은 `created_by` 를 물려받으므로
+채널이 이미 읽을 수 있는 세션이다. control plane 을 게이트웨이보다 먼저 올린다 — 옛 control plane 에는 `GET /v1/auth` 도
+`carried_to` 도 없다.
 
 그리고 **채널이 직접 제출한 run** (run 기록의 `submitted_by=channel` — 채널 세션의 run 이 이것을 단다) 에 한해:
 
@@ -501,12 +504,12 @@ run 은 보거나 결정하지 못한다. run 목록 · drain · cancel · resum
   에이전트 대상은 `new_run` 후속만 받는다.
 - 세션 · 턴 · run 감시가 `401` (또는 `NF_001`) 로 답하면 사라진 것으로 보고 주기 끝에 그 감시를 닫는다. 채널 토큰 자체가 거절돼도
   (틀리거나 바뀐 토큰) control plane 은 같은 `401` 로 답하므로 게이트웨이는 사라진 세션과 거절된 토큰을 구별하지 못한다.
-  한 주기의 답이 **전부** `401` 이면 토큰 문제로 보고 아무것도 닫지 않는다 (ERROR `channel token refused for every watch,
+  한 주기의 답이 **전부** `401` 이고 아래의 인증 확인도 실패하면 토큰 문제로 보고 아무것도 닫지 않는다 (ERROR `channel token refused for every watch,
   nothing closed`). 토큰이 통했음을 보이는 답이 하나라도 있는 주기에만 `401` 감시를 닫는다 —
   성공한 확인, 또는 `401` · `403` 이 아닌 control plane 의 typed `4xx` (`NF_001` · `GRAPH_006` … 은 토큰을 통과해야 나온다.
   앞단 프록시 페이지 같은 형식 없는 `4xx` 는 치지 않는다).
-  timeout · 연결 실패 · `5xx` · 모양이 틀린 응답 · 확인의 결함은 근거가 아니다. 한계: 감시가 하나뿐이면 사라진 run · 세션도
-  닫히지 않고 backoff 간격으로 계속 묻는다.
+  timeout · 연결 실패 · `5xx` · 모양이 틀린 응답 · 확인의 결함은 근거가 아니다. 그런 답이 없는 주기 (감시가 하나뿐일 때 등) 는
+  끝에서 인증 확인 (`GET /v1/auth`) 을 한 번 부르고 `204` 일 때만 `401` 감시를 닫는다.
 - 에이전트의 답은 폴링으로 세션에서 읽으므로 태스크가 끝난 뒤 폴링 간격 (처음 5초, 최대 60초) 만큼 늦을 수 있다.
 - 지켜보는 service run 은 끝나지 않으므로 60초 간격으로 계속 지켜본다. 간격은 메모리에만 있어 게이트웨이를 재시작하면
   모든 run 을 다시 1분 동안 5초 주기로 묻는다. 그만큼 오래 지켜본 run 의 승인 알림 · 종료 전달 · 재전송은 최대 60초
