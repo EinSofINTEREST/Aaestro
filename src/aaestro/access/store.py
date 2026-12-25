@@ -133,6 +133,10 @@ class AccessStore(Protocol):
 
     def rule(self, rule_id: str) -> Rule | None: ...
     def rules(self, agent: str) -> Sequence[Rule]: ...
+    def pending_rules(self) -> Sequence[Rule]:
+        """Every pending grant not yet closed, across agents, oldest first (#1207)."""
+        ...
+
     def live_graphs(self, agent: str) -> frozenset[str]: ...
     def put_ticket(self, ticket: Ticket) -> None:
         """Store a ticket, dropping expired ones and all but the newest few per edge.
@@ -279,6 +283,12 @@ class InMemoryAccessStore:
 
     def rules(self, agent: str) -> Sequence[Rule]:
         return sorted((r for r in self._rules.values() if r.agent == agent), key=_order)
+
+    def pending_rules(self) -> Sequence[Rule]:
+        return sorted(
+            (r for r in self._rules.values() if r.effect is Effect.PENDING and r.lifted_at is None),
+            key=_order,
+        )
 
     def live_graphs(self, agent: str) -> frozenset[str]:
         return frozenset(
@@ -677,6 +687,15 @@ class SqliteAccessStore:
         with self._reading() as conn:
             rows = conn.execute(
                 "SELECT * FROM rules WHERE agent = ? ORDER BY created_at, rule_id", (agent,)
+            ).fetchall()
+        return [_rule(row) for row in rows]
+
+    def pending_rules(self) -> Sequence[Rule]:
+        with self._reading() as conn:
+            rows = conn.execute(
+                "SELECT * FROM rules WHERE effect = ? AND lifted_at IS NULL "
+                "ORDER BY created_at, rule_id",
+                (Effect.PENDING.value,),
             ).fetchall()
         return [_rule(row) for row in rows]
 

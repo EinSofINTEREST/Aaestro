@@ -2246,7 +2246,8 @@ Everything the operator needs to narrow one agent's permissions, in one answer �
 
 - `rules` — every record, active, expired and lifted. Records are never deleted, so this is the
   history of who decided what and why. `requested_by` is empty for an operator's revocation; a grant
-  carries the agent that asked.
+  carries the agent that asked. A record with `effect: "pending"` also carries `approve_until` (epoch
+  seconds, the same value as in `GET /v1/access/pending-grants`); past it the grant is no longer approvable.
 - `declared` — what the declarations give the agent today, for each kind whose enforcement point is
   in place. It is built from the same declarations the decisions read, so what is listed is exactly
   what step 2 allows. For a user agent it leaves out `global:` memory spaces, which decisions always
@@ -2329,6 +2330,13 @@ The calls still waiting for a decision (`status: "pending"`), oldest first, as
 drop out of it, as do decided calls — there is no background sweeper; listing, deciding and
 waiting expire lazily.
 
+### `GET /v1/access/pending-grants` — operator
+
+The grants waiting for an operator decision (#1207), as `{"pending_grants": [...]}`: the rule shape plus
+`approve_until` (epoch seconds — the earlier of the request's `expires_at` and `created_at + access.ask_timeout_s`,
+after which approving is `409` `ACC_004`). Only live pending records, across agents, oldest first. Approve with
+`POST /v1/access/rules/{rule_id}/approve`, refuse with `DELETE /v1/access/rules/{rule_id}`.
+
 ### `POST /v1/access/pending/{pending_id}/decisions` — operator
 
 ```json
@@ -2361,7 +2369,8 @@ the new allow record (rule shape; `decided_by: "operator"`, the requester and re
 `expires_at` is the approval time plus the requested TTL). The ceiling, the TTL and operator revocations
 are checked again at approval time — a failure is `ACC_003` and nothing is granted; it is not counted in
 `aaestro_access_grants_total{op="refuse"}` and only logs the WARN `access grant refused` (`decided_by: operator`). An unknown id is `404`
-(`NF_001`). A record that is not a live pending one (closed, expired, not a pending record, or lost the race)
+(`NF_001`, `details.missing: "rule"`); a pending grant whose agent has since been deleted is also `404` (`NF_001`,
+`details.missing: "agent"` with `agent`). A record that is not a live pending one (closed, expired, not a pending record, or lost the race)
 is `409` (`ACC_004`). The pending record is closed and the allow record written in the same write; of an
 approval and a refusal (`DELETE /v1/access/rules/{rule_id}`) racing, only one wins.
 `aaestro_access_grants_total` is not counted when the pending record is created but here, with `op="grant"`.

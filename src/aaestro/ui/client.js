@@ -105,6 +105,8 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
     accessAgent: (name) => call("GET", `/v1/access/agents/${encodeURIComponent(name)}`),
     pendingAsks: () => call("GET", "/v1/access/pending"),
     decidePending: (id, body) => call("POST", `/v1/access/pending/${encodeURIComponent(id)}/decisions`, body),
+    pendingGrants: () => call("GET", "/v1/access/pending-grants"),
+    approveRule: (ruleId) => call("POST", `/v1/access/rules/${encodeURIComponent(ruleId)}/approve`),
     revoke: (revocation) => call("POST", "/v1/access/revocations", revocation),
     liftRule: (ruleId) => call("DELETE", `/v1/access/rules/${encodeURIComponent(ruleId)}`),
     // 실행 중 태스크와 개입 (#937, #939) — 태스크 하나에 지시 하나. 일괄 개입은 없다

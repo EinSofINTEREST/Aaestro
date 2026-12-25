@@ -262,6 +262,11 @@ provider 이름 (`jev`) 에 대한 `decision` 이고, 선언은 매니페스트�
 그 에이전트의 `rules` 로 확인한다). 아무도
 결정하지 않은 대기는 `expires_at` 과 `access.ask_timeout_s` 중 먼저 오는 때부터 승인할 수 없다 (`409` `ACC_004`).
 
+무엇이 기다리는지 보려면 (#1207): Web UI 의 **권한** 탭이 승인 대기 부여를 마감과 함께 보여 주고, API 는
+`GET /v1/access/pending-grants`, CLI 는 `aaestro grant-pending` 뒤에 `aaestro grant-approve <rule_id>` 또는
+`aaestro grant-reject <rule_id>` (`DELETE`) 다. 그 사이 대상 에이전트가 삭제된 부여의 승인은 `404` `NF_001`
+(`details.missing: "agent"`) 이므로 거절한다.
+
 ## 함께 보기
 
 - [incident-response.md](incident-response.md) — 알림과 1차 대응
