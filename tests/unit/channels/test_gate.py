@@ -446,6 +446,10 @@ async def test_decide_confirmation_is_sent_once_when_closing_fails_first(
     assert await store.record("ops", press(f"approve:{GATE}"))
 
     await gate.handle(press(f"approve:{GATE}"))
+    assert adapter.sent == []
+    # control plane 은 이미 결정된 게이트의 두 번째 결정에 GRAPH_006 을 낸다 (`RunService.decide`)
+    plane.decision_answer = problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH)
     await gate.handle(press(f"approve:{GATE}"))
 
-    assert [m.text for m in adapter.sent] == ["Decision recorded: approve."]
+    assert [m.text for m in adapter.sent] == [ALREADY]
+    assert len(decisions(plane)) == 2

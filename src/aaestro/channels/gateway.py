@@ -114,9 +114,9 @@ DECISION_ACCEPTED = "Decision recorded: {verdict}."
 ALREADY_DECIDED_NOTICE = "This approval has already been decided."
 IGNORED_TURN = "ignored"
 SUBMISSION_IGNORE = "submission"
+"""턴의 ``ignored_by`` 중 실패 — run 이 되지 못한 제출 (control plane ``IgnoreCause``)."""
 SESSION_CLOSED = "closed"
 """세션 GRAPH_006 의 ``details.reason`` 중 닫힘을 확인한 답 (control plane ``_not_open``)."""
-"""턴의 ``ignored_by`` 중 실패 — run 이 되지 못한 제출 (control plane ``IgnoreCause``)."""
 DONE_TURN = "done"
 ASSISTANT = "assistant"
 POST_RETRY = dataclasses.replace(NETWORK_RETRY, retryable_categories=tuple(ErrorCategory))
@@ -144,14 +144,10 @@ def surely_not_received(err: BaseException) -> bool:
 def _session_gone(err: AaestroError) -> bool:
     """매핑한 세션에 더는 보낼 수 없는가 — 닫혔고 이어받은 세션이 없거나 (``GRAPH_006`` 의 사유
     ``closed``) 채널 토큰에 닫혀 있다 (401 — 지워진 세션. control plane 은 모르는 세션도 같은 401
-    로 답한다). 넘기기 경합으로 상한을 다 쓴 GRAPH_006 (``contended``, retryable) 과 열린 세션에서
-    제출이 낸 run 의 GRAPH_006 (사유 없음) 은 세션 없음이 아니다 — 새 세션에 다시 보내면 run 이
-    둘이 된다."""
-    closed = (
-        err.code == ErrorCode.GRAPH_006
-        and not err.retryable
-        and err.details.get("reason") == SESSION_CLOSED
-    )
+    로 답한다). 판정은 ``details.reason`` 으로 한다 — 넘기기 경합으로 상한을 다 쓴 GRAPH_006
+    (``contended``) 과 열린 세션에서 제출이 낸 run 의 GRAPH_006 (사유 없음) 은 세션 없음이 아니다 —
+    새 세션에 다시 보내면 run 이 둘이 된다."""
+    closed = err.code == ErrorCode.GRAPH_006 and err.details.get("reason") == SESSION_CLOSED
     return closed or (err.code == ErrorCode.ACC_001 and err.details.get("http_status") == "401")
 
 

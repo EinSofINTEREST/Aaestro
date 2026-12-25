@@ -238,6 +238,8 @@ connection permission. A binding may target a graph or agent of any group.
    closed it: if closing fails the message stays `pending` with nothing sent, and the next handling sends its own
    reply once (a resend that the control plane answers from the turn may send a different one — for example a
    failure notice instead of the not-deployed notice). A reply whose send fails after the close is not resent.
+   Replies go out after the conversation's order lock is released, so in one conversation a later message's reply
+   can arrive before an earlier one's (each reply still answers its own message through `reply_to`).
    A resend (Pending recovery) that is answered `ignored` because the queued submission of the message failed
    permanently while its answer was lost is a failure too. The control plane records why a turn ended `ignored`
    on the turn (`ignored_by` in `GET /v1/sessions/{id}`, present on ignored turns only): `submission` — it never

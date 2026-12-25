@@ -212,7 +212,8 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    처리 한 번의 회신 (이 안내, 7 의 미배포 안내, 5 의 steer 안내, 결정 확인) 은 메시지를 done 으로 닫은 **뒤에**, 닫은
    처리만 보낸다: 닫기가 실패하면 아무것도 보내지 않고 `pending` 으로 남으며, 다음 처리가 자기 회신을 한 번 보낸다 (control
    plane 이 턴으로 답하는 재전송은 다른 회신을 보낼 수 있다 — 예를 들어 미배포 안내 대신 실패 안내). 닫은 뒤 보내기가
-   실패한 회신은 다시 보내지 않는다.
+   실패한 회신은 다시 보내지 않는다. 회신은 대화 순서 잠금을 놓은 뒤에 나가므로 한 대화에서 뒤 메시지의 회신이 앞 메시지의
+   회신보다 먼저 갈 수 있다 (회신은 `reply_to` 로 자기 메시지에 묶인다).
    응답을 잃은 사이 큐잉된 제출이 영구 실패해 재전송 (pending 복구) 이 `ignored` 를 받은 것도 실패다. control plane 은
    턴이 `ignored` 로 끝난 이유를 턴에 남긴다 (`GET /v1/sessions/{id}` 의 `ignored_by`, ignored 턴에만 있다): `submission` —
    run 이 되지 못했다 (영구 제출 실패, 닫힌 세션의 큐) — 또는 `followup` — 의도된 무시 (run 이 도는 동안의
