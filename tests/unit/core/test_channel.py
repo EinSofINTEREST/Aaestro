@@ -112,6 +112,18 @@ def test_validate_bad_spec_rejected(spec):
         {**CHAT, "deliver": ["run_failed", "run_failed"]},
         {**CHAT, "deliver": ["run_stopped"]},
         {**DIRECT, "deliver": ["run_failed"]},
+        # 세션 대상 필드 (#1166) — 규칙은 세션 대상과 한 모델이다
+        {**CHAT, "target": {**CHAT["target"], "history_turns": 5}},
+        {**CHAT, "target": {**CHAT["target"], "history_key": "q"}},
+        {**CHAT, "target": {**CHAT["target"], "compactor": "a"}},
+        {**CHAT, "target": {**CHAT["target"], "history_key": "h", "compactor": "a"}},
+        {**CHAT, "target": {**CHAT["target"], "idle_close_s": 0}},
+        {**CHAT, "target": {**CHAT["target"], "idle_close_s": "60"}},
+        {**CHAT, "target": {**CHAT["target"], "history_key": "h", "history_turns": 1001}},
+        {**CHAT, "target": {**CHAT["target"], "unknown": 1}},
+        {**CHAT, "followup": "later"},
+        {**DIRECT, "followup": "steer"},
+        {**DIRECT, "followup": "ignore"},
     ],
 )
 def test_validate_bad_binding_rejected(binding):
@@ -170,3 +182,33 @@ def test_validate_deliver_with_result_key_loads():
 
 def test_validate_deliver_defaults_to_nothing():
     assert make().spec.bindings[0].deliver == ()
+
+
+def test_validate_session_fields_load_and_followup_defaults_to_new_run():
+    binding = {
+        "match": {"chat": "C1"},
+        "target": {
+            "graph": "g", "input_key": "q", "history_key": "past", "history_turns": 20,
+            "idle_close_s": 600, "compactor": "a", "compactor_template": "summarize",
+        },
+        "followup": "steer",
+    }  # fmt: skip
+
+    loaded = make(bindings=[binding, DIRECT]).spec.bindings
+
+    assert loaded[0].followup == "steer"
+    assert (loaded[0].target.history_key, loaded[0].target.idle_close_s) == ("past", 600)
+    assert loaded[1].followup == "new_run"
+
+
+def test_validate_agent_target_takes_explicit_default_followup():
+    assert make(bindings=[{**DIRECT, "followup": "new_run"}]).spec.bindings[0].followup == "new_run"
+
+
+def test_session_target_is_the_binding_target():
+    """세션 대상과 채널 바인딩 대상은 한 모델이다 — 검증 규칙이 두 곳에 적히지 않는다."""
+    from aaestro.core.channel import MAX_HISTORY_TURNS, BindingTarget
+    from aaestro.orchestrator import session_runs
+
+    assert session_runs.SessionTarget is BindingTarget
+    assert session_runs.MAX_HISTORY_TURNS == MAX_HISTORY_TURNS

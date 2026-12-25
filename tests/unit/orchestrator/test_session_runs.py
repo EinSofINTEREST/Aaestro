@@ -29,9 +29,12 @@ from aaestro.orchestrator.session_runs import (
     SessionMessage,
     SessionService,
     SessionTarget,
+    turn_view,
 )
 from aaestro.orchestrator.sessions import (
+    IgnoreCause,
     InMemorySessionStore,
+    SessionCreator,
     SqliteSessionStore,
     TurnRole,
     TurnState,
@@ -258,6 +261,7 @@ async def test_a_steer_that_cannot_be_sent_is_reported_and_starts_no_run(run_sto
     turn = store.turns(session.session_id)[outcome.seq - 1]
     # 턴은 전달 전에 steer 로 남고 전달하지 못해 ignored 로 확정된다 (이력에 실리지 않는다)
     assert (turn.role, turn.state) == (TurnRole.STEER, TurnState.IGNORED)
+    assert turn_view(turn)["ignored_by"] == IgnoreCause.FOLLOWUP
 
 
 async def test_ignore_only_records_while_a_run_is_busy(run_store):
@@ -278,7 +282,11 @@ async def test_ignore_only_records_while_a_run_is_busy(run_store):
     assert idle.result == "submitted", "진행 중 run 이 없으면 followup 과 무관하게 낸다"
     assert busy.result == "ignored"
     assert [i["message"] for i in runtime.inputs] == ["first", "second"]
-    assert store.turns(session.session_id)[busy.seq - 1].state == TurnState.IGNORED
+    turns = store.turns(session.session_id)
+    assert turns[busy.seq - 1].state == TurnState.IGNORED
+    assert turn_view(turns[busy.seq - 1])["ignored_by"] == "followup"
+    # 무시되지 않은 턴에는 키가 없다 — 옛 응답 모양 그대로
+    assert all("ignored_by" not in turn_view(t) for t in turns if t.state != TurnState.IGNORED)
 
 
 # --- 2: 큐 ----------------------------------------------------------------------------
@@ -424,7 +432,9 @@ async def test_a_permanent_submit_failure_ignores_the_turn_and_releases(run_stor
         await sessions.post(session.session_id, message("one"))
 
     assert excinfo.value.code == ErrorCode.NF_001
-    assert store.turns(session.session_id)[0].state == TurnState.IGNORED
+    turn = store.turns(session.session_id)[0]
+    assert turn.state == TurnState.IGNORED
+    assert turn_view(turn)["ignored_by"] == "submission"
     assert store.get(session.session_id).active_run == ""
 
 
@@ -704,6 +714,36 @@ async def test_the_session_routes_create_list_show_post_and_close():
     assert unknown.status_code == 404 and unknown.json()["error"]["code"] == "NF_001"
 
 
+async def test_a_channel_session_submits_channel_runs_the_channel_token_can_read(run_store):
+    """채널이 만든 세션의 run 은 ``submitted_by="channel"`` — #1080 의 run 범위를 그대로 지난다."""
+    sessions = wired(ChatRuntime(), run_store, InMemorySessionStore())
+    channel = await sessions.create(GRAPH_TARGET, created_by=SessionCreator.CHANNEL)
+    operator = await sessions.create(GRAPH_TARGET)
+
+    from_channel = await sessions.post(channel.session_id, message("hi"))
+    from_operator = await sessions.post(operator.session_id, message("hi"))
+    await settle(sessions)
+
+    channel_run = run_store.get(from_channel.run_id)
+    operator_run = run_store.get(from_operator.run_id)
+    assert channel_run is not None and operator_run is not None
+    assert (channel_run.submitted_by, channel_run.session_id) == ("channel", channel.session_id)
+    assert operator_run.submitted_by == "operator"
+    app = create_app(
+        run_store, token="op", channel_token="ch", runs=sessions.runs, sessions=sessions
+    )
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://cp") as api:
+        mine = await api.get(
+            f"/v1/runs/{from_channel.run_id}", headers={"authorization": "Bearer ch"}
+        )
+        theirs = await api.get(
+            f"/v1/runs/{from_operator.run_id}", headers={"authorization": "Bearer ch"}
+        )
+    assert mine.status_code == 200, mine.text
+    assert theirs.status_code == 401
+
+
 async def test_a_duplicate_message_id_does_nothing_and_answers_with_its_state():
     direct = FakeDirect()
     sessions = SessionService(store=InMemorySessionStore(), direct=direct)  # type: ignore[arg-type]
@@ -716,6 +756,39 @@ async def test_a_duplicate_message_id_does_nothing_and_answers_with_its_state():
     assert first.result == again.result == "submitted"
     assert again.seq == first.seq
     assert direct.count == 1
+
+
+async def test_carry_contention_past_the_retry_cap_is_a_retryable_graph_006(run_store, monkeypatch):
+    """재시도 상한 소진은 사슬 끝을 본 것이 아니다 — 접수 없음의 증명이 아니므로 retryable 이다."""
+    store = InMemorySessionStore()
+    sessions = wired(ChatRuntime(), run_store, store)
+    session = await sessions.create(GRAPH_TARGET)
+
+    async def carried(_old: Any) -> bool:
+        return True  # 넘겼다고 답하지만 다시 읽으면 열려 있다 — 경합이 끝나지 않는 경우
+
+    monkeypatch.setattr(sessions, "_quiet", lambda _s: True)
+    monkeypatch.setattr(sessions, "_carry", carried)
+    with pytest.raises(AaestroError) as excinfo:
+        await sessions.post(session.session_id, message("one"))
+
+    assert excinfo.value.code == ErrorCode.GRAPH_006
+    assert excinfo.value.retryable
+    assert excinfo.value.details["reason"] == "contended"
+    assert store.turns(session.session_id) == []
+
+
+async def test_a_closed_session_without_successor_is_a_permanent_graph_006(run_store):
+    """사슬 끝까지 본 닫힘은 증명이다 — 영구이고 사유가 closed 다 (게이트웨이가 새 세션을 연다)."""
+    sessions = wired(ChatRuntime(), run_store, InMemorySessionStore())
+    session = await sessions.create(GRAPH_TARGET)
+    await sessions.close_session(session.session_id)
+
+    with pytest.raises(AaestroError) as excinfo:
+        await sessions.post(session.session_id, message("one"))
+
+    assert (excinfo.value.code, excinfo.value.retryable) == (ErrorCode.GRAPH_006, False)
+    assert excinfo.value.details["reason"] == "closed"
 
 
 async def test_close_drops_the_queue_but_not_the_running_run(run_store):
@@ -734,7 +807,9 @@ async def test_close_drops_the_queue_but_not_the_running_run(run_store):
 
     assert str(closed.status) == "closed"
     assert [i["message"] for i in runtime.inputs] == ["one"]
-    assert store.turns(session.session_id)[1].state == TurnState.IGNORED
+    dropped = store.turns(session.session_id)[1]
+    assert dropped.state == TurnState.IGNORED
+    assert turn_view(dropped)["ignored_by"] == "submission"
 
 
 async def test_close_cancels_the_direct_runs_it_owns():
@@ -1094,6 +1169,7 @@ async def test_the_sweep_finishes_the_active_run_of_a_closed_session(run_store):
         (TurnRole.USER, TurnState.IGNORED),  # 큐는 닫을 때 접혔고 다시 열지 않는다
         (TurnRole.ASSISTANT, TurnState.DONE),
     ]
+    assert turns[1].ignored_by == IgnoreCause.SUBMISSION
     assert len(runtime.inputs) == 1
 
 
@@ -1113,6 +1189,7 @@ async def test_a_stale_claim_of_a_closed_session_is_released_without_requeueing(
 
     assert store.get(sid).active_run == ""
     assert store.turns(sid)[0].state == TurnState.IGNORED
+    assert turn_view(store.turns(sid)[0])["ignored_by"] == "submission"
     assert store.sessions_with_queued() == []
 
 

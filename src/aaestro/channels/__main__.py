@@ -1,7 +1,8 @@
 """Runs the channel gateway — ``python -m aaestro.channels``.
 
-채널 선언마다 adapter 하나를 띄워 메시지를 run 제출 · direct invoke 로 바꾼다. 한 게이트웨이가
-죽으면 프로세스가 죽는다 — 재시작은 컨테이너 정책이 하고, 기록된 메시지는 저장소에서 다시 돈다.
+채널 선언마다 adapter 하나를 띄워 메시지를 대화의 control plane 세션에 넘긴다 (#1166). 한
+게이트웨이가 죽으면 프로세스가 죽는다 — 재시작은 컨테이너 정책이 하고,
+기록된 메시지는 저장소에서 다시 돈다.
 """
 
 from __future__ import annotations

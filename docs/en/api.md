@@ -97,11 +97,14 @@ above whatever the path or method: a route that exists, one that does not, a wro
 trailing slash all answer alike, so the route table cannot be enumerated. The refusal text is
 the same for every audience. Each route then narrows further to its own caller.
 
-The channel token ([channels.md](channels.md#the-channel-token)) reaches run submission, the
-deployment list and direct invoke, and — only for a run the channel submitted (the run record's
-`submitted_by`) — run lookup, gate lookup, gate decisions and steer. For any other run (an operator's,
-an unknown one, a `direct-` run with no record) those four answer the same `401` as any other route
-the token does not reach, so the run's existence is not revealed.
+The channel token ([channels.md](channels.md#the-channel-token)) reaches session creation
+(`POST /v1/sessions`) and — only for a session the channel created (`created_by`) — session lookup and
+posting a message (`GET /v1/sessions/{id}`, `POST /v1/sessions/{id}/messages`), and — only for a run the channel
+submitted (the run record's `submitted_by`, which the runs of a channel session carry) — run lookup, gate
+lookup, gate decisions and steer. For any other session or run (an operator's, an unknown one, a malformed
+id, a `direct-` run with no record) those routes answer the same `401` as any other route the token does not
+reach, so the existence is not revealed. Run submission, direct invoke, the deployment list and session
+listing and closing are operator-only.
 
 ### Login sessions (web UI)
 

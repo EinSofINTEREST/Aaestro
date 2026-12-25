@@ -20,7 +20,7 @@ from aaestro.channels.gateway import (
     STORE_RETENTION,
     TRUNCATED_MARK,
     Gateway,
-    channel_run_id,
+    channel_message_id,
     surely_not_received,
 )
 from aaestro.channels.platforms.base import OutboundMessage
@@ -43,7 +43,8 @@ from tests.unit.channels.test_gateway import (
     running,
 )
 
-RUN = channel_run_id("ops", "c1:1")
+# mock 의 graph 세션은 메시지의 message_id 를 run id 로 쓴다
+RUN = channel_message_id("ops", "c1:1")
 FAILED_TEXT = "The request could not be completed{code}."
 
 
@@ -78,13 +79,15 @@ class RunPlane(ControlPlane):
         self.run: dict[str, object] = {"status": "running"}
         self.run_answer: httpx.Response | None = None
         self.run_gate: asyncio.Event | None = None
+        self.answers: dict[str, httpx.Response] = {}  # run id 별 답 — run_answer 보다 먼저
 
     async def __call__(self, request: httpx.Request) -> httpx.Response:
         if request.method == "GET" and request.url.path.startswith("/v1/runs/"):
             self.requests.append(request)
             if self.run_gate is not None:
                 await self.run_gate.wait()
-            return self.run_answer or httpx.Response(200, json=self.run)
+            run_id = request.url.path.split("/")[3]
+            return self.answers.get(run_id) or self.run_answer or httpx.Response(200, json=self.run)
         return await super().__call__(request)
 
 
@@ -349,13 +352,14 @@ async def test_hanging_control_plane_does_not_stop_inbound(store, plane, control
     plane.run_gate = asyncio.Event()  # run 조회가 답하지 않는다
     adapter = FakeAdapter()
     gw = gateway(adapter, store, control, metrics)
+    before = run_gets(plane)  # 제출한 게이트웨이의 감시 루프가 몇 번 물었는지는 정해져 있지 않다
 
     async with running(gw):
-        await until(lambda: run_gets(plane) >= 2)
+        await until(lambda: run_gets(plane) > before)
         adapter.push(message("c1:2"))
         await until(lambda: count(metrics, "inbound", "completed") == 2)
 
-    assert len(plane.paths("POST", "/v1/runs")) == 2
+    assert len(plane.posted()) == 2
 
 
 async def test_running_gateway_delivers_from_its_watch_task(store, plane, control, metrics):
@@ -366,7 +370,7 @@ async def test_running_gateway_delivers_from_its_watch_task(store, plane, contro
         await until(lambda: len(adapter.sent) == 1)
 
     assert adapter.sent[0].text == "all good"
-    assert json.loads(plane.paths("POST", "/v1/runs")[0].content)["run_id"] == RUN
+    assert json.loads(plane.posted()[0].content)["message_id"] == RUN
 
 
 def test_control_plane_never_imports_the_channel_gateway():
@@ -479,13 +483,13 @@ async def test_watch_failure_after_submit_leaves_message_pending_and_restart_del
 
     assert [m.delivery_key for m in await store.pending("ops")] == ["c1:1"]
     assert adapter.sent == []
-    (error,) = [e for e in logs if e["event"] == "channel run not recorded, message left pending"]
+    (error,) = [
+        e for e in logs if e["event"] == "channel delivery not recorded, message left pending"
+    ]
     assert error["log_level"] == "error"
     assert error["error_code"] == ErrorCode.STOR_003
-    assert error["run_id"] == RUN
 
-    # 재시작 — 같은 run id 로 다시 제출해 GRAPH_006 을 받고 감시를 만든다
-    plane.submits.append(problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH))
+    # 재시작 — 같은 message_id 로 다시 보내 같은 턴 (같은 run) 을 받고 감시를 만든다
     plane.run = {"status": "completed", "state": {"report": "all good"}}
     restarted = FakeAdapter()
     async with running(gateway(restarted, ChannelStore(store.path), control, metrics)):
@@ -493,7 +497,8 @@ async def test_watch_failure_after_submit_leaves_message_pending_and_restart_del
     await gateway(restarted, ChannelStore(store.path), control, metrics).poll_runs()
 
     assert [m.text for m in restarted.sent] == ["all good"]
-    assert len(plane.paths("POST", "/v1/runs")) == 2
+    assert len(plane.posted()) == 2
+    assert len(plane.sessions["s-1"]["turns"]) == 1
 
 
 class Recording:
@@ -740,13 +745,14 @@ async def test_prune_store_logs_counts_only_when_something_was_deleted(
     assert [e for e in logs if e["event"] == "channel store pruned"] == []
 
     async def deleted(channel, retention):
-        return 2, 3, 4
+        return 2, 3, 4, 5, 6
 
     store.prune = deleted  # type: ignore[method-assign]
     with capture_logs() as logs:
         await gw.prune_store()
     (info,) = [e for e in logs if e["event"] == "channel store pruned"]
     assert (info["inbox"], info["run_deliveries"], info["gate_notices"]) == (2, 3, 4)
+    assert (info["turn_watches"], info["session_map"]) == (5, 6)
 
 
 async def test_prune_keeps_the_delivery_of_a_still_pending_message_so_restart_does_not_resend(
@@ -766,8 +772,7 @@ async def test_prune_keeps_the_delivery_of_a_still_pending_message_so_restart_do
 
     await broken.prune("ops", STORE_RETENTION)
 
-    # 재시작 — pending 복구가 같은 run id 로 다시 제출한다 (GRAPH_006)
-    plane.submits.append(problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH))
+    # 재시작 — pending 복구가 같은 message_id 로 다시 보내 같은 턴을 받는다
     restarted = ChannelStore(broken.path)
     gw = gateway(adapter, restarted, control, metrics)
     for pending in await restarted.pending("ops"):
@@ -776,3 +781,167 @@ async def test_prune_keeps_the_delivery_of_a_still_pending_message_so_restart_do
     assert [m.text for m in adapter.sent] == ["all good"]
     await restarted.close()
     await broken.close()
+
+
+# --- qa 1회차 (#1166) — run 기록 전의 run id · 사라진 run · 사라진 세션 ------------------------
+
+UNAUTHORIZED = httpx.Response(401, json={"detail": "unauthorized"})
+
+
+async def queued_turn(store, plane, control, metrics) -> None:
+    """``c1:1`` 을 큐에 선 턴으로 남긴다 — mock 의 턴은 run id 를 이미 싣고 있다."""
+    plane.result = "queued"
+    # 제출하는 게이트웨이의 감시 루프가 먼저 run 감시로 옮기지 않게 run 은 보이지 않게 둔다
+    plane.run_answer = UNAUTHORIZED
+    await submitted(store, plane, control, metrics)
+    assert len(await store.watched_turns("ops")) == 1
+
+
+async def test_turn_run_id_not_yet_visible_keeps_the_turn_watch(store, plane, control, metrics):
+    await queued_turn(store, plane, control, metrics)
+    adapter = FakeAdapter()  # 턴에 run id 는 있지만 run 기록이 아직 없다 (채널 토큰에 401)
+
+    await gateway(adapter, store, control, metrics).poll_runs()
+    assert len(await store.watched_turns("ops")) == 1
+    assert await store.watched("ops") == []
+
+    plane.run_answer = None
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    await gateway(adapter, store, control, metrics).poll_runs()
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert await store.watched_turns("ops") == []
+    assert [m.text for m in adapter.sent] == ["all good"]
+
+
+async def test_watched_run_answered_401_is_closed_when_another_watch_answers(
+    store, plane, control, metrics
+):
+    await submitted(store, plane, control, metrics)
+    await store.watch("ops", "ch-ok", "c1", False, "9")
+    plane.answers[RUN] = UNAUTHORIZED  # 다른 감시는 답하므로 토큰 문제가 아니라 사라진 run 이다
+
+    with capture_logs() as logs:
+        await gateway(FakeAdapter(), store, control, metrics).poll_runs()
+
+    assert [w.run_id for w in await store.watched("ops")] == ["ch-ok"]
+    assert any(e["event"] == "channel run is unknown to the control plane" for e in logs)
+
+
+async def test_cycle_where_every_watch_is_refused_closes_nothing_and_delivers_after_the_fix(
+    store, plane, control, metrics
+):
+    """채널 토큰이 틀리면 모든 감시가 401 이다 — 닫지 않고 토큰을 고친 뒤 결과를 보낸다."""
+    await submitted(store, plane, control, metrics)
+    await store.watch_turn("ops", "s-1", 1, "c1", False, "1")
+    plane.run_answer = UNAUTHORIZED
+
+    async def refused(session_id: str) -> dict[str, object]:
+        raise AaestroError(category=ErrorCategory.FORBIDDEN, code=ErrorCode.ACC_001,
+                           message="refused", details={"http_status": "401"})  # fmt: skip
+
+    real_get_session = control.get_session
+    control.get_session = refused  # type: ignore[method-assign]
+    adapter = FakeAdapter()
+    with capture_logs() as logs:
+        await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert [w.run_id for w in await store.watched("ops")] == [RUN]
+    assert len(await store.watched_turns("ops")) == 1
+    (error,) = [
+        e for e in logs if e["event"] == "channel token refused for every watch, nothing closed"
+    ]
+    assert (error["log_level"], error["error_code"]) == ("error", ErrorCode.ACC_001)
+
+    control.get_session = real_get_session  # type: ignore[method-assign]
+    plane.run_answer = None
+    plane.run = {"status": "completed", "state": {"report": "all good"}}
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert [m.text for m in adapter.sent] == ["all good"]
+
+
+async def test_turn_watch_of_a_session_answered_401_is_closed(
+    store, plane, control, metrics, monkeypatch
+):
+    await queued_turn(store, plane, control, metrics)
+
+    async def gone(session_id: str) -> dict[str, object]:
+        raise AaestroError(category=ErrorCategory.FORBIDDEN, code=ErrorCode.ACC_001,
+                           message="refused", details={"http_status": "401"})  # fmt: skip
+
+    monkeypatch.setattr(control, "get_session", gone)
+    plane.run_answer = None  # 다른 감시 (run) 는 답한다
+    await store.watch("ops", "ch-ok", "c1", False, "9")
+    adapter = FakeAdapter()
+    await gateway(adapter, store, control, metrics).poll_runs()
+
+    assert await store.watched_turns("ops") == []
+    assert [w.run_id for w in await store.watched("ops")] == ["ch-ok"]
+    assert adapter.sent == []
+
+
+def _timed_out() -> AaestroError:
+    return AaestroError(category=ErrorCategory.TIMEOUT, code=ErrorCode.NET_002, message="slow",
+                        retryable=True)  # fmt: skip
+
+
+def _gateway_down() -> AaestroError:
+    return AaestroError(category=ErrorCategory.NETWORK, code=ErrorCode.NET_001, message="down",
+                        retryable=True, details={"http_status": "503"})  # fmt: skip
+
+
+def _bad_shape() -> AaestroError:
+    return AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.GRAPH_001, message="shape")
+
+
+def _proxy_not_found() -> AaestroError:
+    # control_client 가 형식 없는 4xx (앞단 프록시 페이지) 에 만드는 것
+    return AaestroError(category=ErrorCategory.RUNTIME, code=ErrorCode.GRAPH_001,
+                        message="failed", details={"http_status": "404"})  # fmt: skip
+
+
+def _typed_conflict() -> AaestroError:
+    return AaestroError(category=ErrorCategory.GRAPH, code=ErrorCode.GRAPH_006, message="state",
+                        details={"http_status": "409"})  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("other", "closed"),
+    [
+        (_timed_out, False),
+        (_gateway_down, False),
+        (_bad_shape, False),
+        (_proxy_not_found, False),
+        (lambda: RuntimeError("bug"), False),
+        (_typed_conflict, True),  # 인증을 지나야 나오는 typed 응답 — 토큰은 통한다
+    ],
+    ids=[
+        "timeout",
+        "gateway-503",
+        "unexpected-shape",
+        "formless-404",
+        "unexpected-exception",
+        "typed-409",
+    ],
+)
+async def test_watch_answered_401_is_closed_only_when_another_check_authenticated(
+    store, plane, control, metrics, monkeypatch, other, closed
+):
+    """401 감시를 닫는 근거는 인증에 성공한 확인뿐이다 — timeout · 네트워크 · 결함은 아니다."""
+    await submitted(store, plane, control, metrics)
+    await store.watch("ops", "ch-other", "c1", False, "9")
+    plane.answers[RUN] = UNAUTHORIZED
+    real_get_run = control.get_run
+
+    async def get_run(run_id: str) -> dict[str, object]:
+        if run_id == "ch-other":
+            raise other()
+        return await real_get_run(run_id)
+
+    monkeypatch.setattr(control, "get_run", get_run)
+    await gateway(FakeAdapter(), store, control, metrics).poll_runs()
+
+    watched = {w.run_id for w in await store.watched("ops")}
+    assert (RUN not in watched) is closed
+    assert "ch-other" in watched

@@ -155,13 +155,13 @@ async def test_receive_channel_thread_message_maps_to_inbound(server, adapter):
 
     assert message.platform == "slack"
     assert message.delivery_key == "T1:C1:1.1"
-    assert message.conversation_key == "C1:0.5"
+    assert message.session_key == "C1:0.5"
     assert (message.chat, message.user, message.text) == ("C1", "U1", "hello there")
     assert message.reply_to == "0.5"
     assert message.is_direct is False
 
 
-async def test_receive_direct_message_without_thread_anchors_on_ts(server, adapter):
+async def test_receive_direct_message_without_thread_replies_at_top_level(server, adapter):
     body = event(channel="D9", channel_type="im", ts="7.7", thread_ts=123)
     server.scripts.append([envelope("e1", body)])
     await adapter.connect()
@@ -169,8 +169,27 @@ async def test_receive_direct_message_without_thread_anchors_on_ts(server, adapt
     message = await adapter.receive()
 
     assert message.is_direct is True
-    assert message.conversation_key == "D9:7.7"
-    assert message.reply_to == "7.7"
+    # thread 밖의 DM 은 대화 전체가 세션이다 (#1166)
+    assert message.session_key == "D9"
+    # 대화 전체가 세션이라 그 메시지의 thread 가 아니라 최상위로 답한다
+    assert message.reply_to == ""
+
+
+async def test_receive_direct_thread_message_is_its_own_session(server, adapter):
+    body = event(channel="D9", channel_type="im", ts="7.8", thread_ts="7.7")
+    server.scripts.append([envelope("e1", body)])
+    await adapter.connect()
+
+    assert (await adapter.receive()).session_key == "D9:7.7"
+
+
+async def test_receive_channel_top_level_message_roots_its_own_session(server, adapter):
+    server.scripts.append([envelope("e1", event(ts="3.3")), envelope("e2", event(ts="4.4"))])
+    await adapter.connect()
+
+    first, second = await adapter.receive(), await adapter.receive()
+
+    assert (first.session_key, second.session_key) == ("C1:3.3", "C1:4.4")
 
 
 # 2. 확인 시점
@@ -364,6 +383,21 @@ async def test_send_without_reply_to_omits_thread_and_truncates(api, adapter):
     assert body["text"] == "a" * 3998  # 반쪽 '&amp;' 를 남기지 않는다
 
 
+async def test_send_empty_reply_to_posts_at_top_level(api, adapter):
+    await adapter.send(OutboundMessage(chat="D9", reply_to="", text="hi"))
+
+    assert "thread_ts" not in json.loads(api.posted()[0].content)
+
+
+async def test_receive_press_in_direct_top_level_replies_at_top_level(server, adapter):
+    server.scripts.append([press(channel={"id": "D9"}, message={"ts": "5.5"})])
+    await adapter.connect()
+
+    message = await adapter.receive()
+
+    assert (message.is_direct, message.session_key, message.reply_to) == (True, "D9", "")
+
+
 async def test_send_slack_error_raises_without_body_or_token(api, adapter):
     api.posts.append(httpx.Response(200, json={"ok": False, "error": "channel_not_found"}))
 
@@ -471,13 +505,14 @@ async def test_gateway_records_inbox_before_slack_envelope_is_acked(tmp_path, se
     try:
         async with running(gateway):
             await until(lambda: server.acks == ["e1"])
+            await until(lambda: bool(plane.posted()))
     finally:
         await adapter.close()
         await control.aclose()
         await store.close()
 
-    (submit,) = plane.paths("POST", "/v1/runs")
-    assert json.loads(submit.content)["input"] == {"query": "hello there"}
+    (post,) = plane.posted()
+    assert json.loads(post.content)["text"] == "hello there"
     assert seen_at_ack == [True]
 
 
@@ -738,7 +773,7 @@ async def test_press_from_user_outside_allow_list_is_denied_with_chan_001(tmp_pa
         await store.close()
 
     assert any(log.get("error_code") == ErrorCode.CHAN_001 for log in logs)
-    assert plane.paths("POST", "/v1/runs") == []
+    assert plane.requests == []
 
 
 async def test_receive_press_with_null_team_uses_user_team_id(server, adapter):

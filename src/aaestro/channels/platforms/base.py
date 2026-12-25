@@ -24,10 +24,14 @@ class InboundMessage:
 
     Attributes:
         platform: ``slack`` | ``telegram`` | ``fake``.
-        delivery_key: Platform-native id — the redelivery dedup key and the run id seed
-            (slack ``{team}:{channel}:{ts}``, telegram ``{chat_id}:{message_id}``).
-        conversation_key: Thread key — slack ``{channel}:{thread_ts or ts}``,
-            telegram ``{chat_id}:{message_thread_id or message_id}``.
+        delivery_key: Platform-native id — the redelivery dedup key and the session
+            ``message_id`` seed (slack ``{team}:{channel}:{ts}``,
+            telegram ``{chat_id}:{message_id}``).
+        session_key: Which control plane session the message belongs to (#1166) — a thread or
+            topic is its own session (slack ``{channel}:{thread_ts}``, telegram
+            ``{chat_id}:{message_thread_id}``); a conversation without threads is the whole chat
+            (telegram chats and DMs, top-level slack DMs: ``{chat}``); a top-level slack channel
+            message roots a thread (``{channel}:{ts}``).
         chat: Platform chat id used to match bindings.
         user: Platform user id.
         is_direct: Whether the message came in a direct conversation.
@@ -40,7 +44,7 @@ class InboundMessage:
 
     platform: str
     delivery_key: str
-    conversation_key: str
+    session_key: str
     chat: str
     user: str
     is_direct: bool
