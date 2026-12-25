@@ -196,9 +196,15 @@ connection permission. A binding may target a graph or agent of any group.
    message is sent to on its inbox row (`session_id`) **before** the post, and a resend goes to that session, not to
    the conversation's current map (the control plane's `message_id` check covers the given session and the
    sessions that took over from it, not a session another message opened). A resend whose session is closed with no
-   successor or answers `401` opens no new session: the message stays `pending` (WARN `channel session of an earlier
-   send is gone, message left pending`) and the cap below settles it. A vanished deployment still switches a resend
-   to a new session — that answer means the message's turn ended `ignored` without a run.
+   successor (`GRAPH_006`) also opens one new session and sends there: the control plane answers that only after it
+   looked for the `message_id` in the whole chain, so the earlier send was never accepted. The new session is written
+   on the inbox row before the post. The switch happens once per handling — if the new session is closed too, that
+   error is the result. A later cycle may switch again from the session now recorded, which is safe for the same
+   reason (each `GRAPH_006` proves the message is in no session of that chain). A resend whose session answers `401`
+   opens no new session (a deleted session and a refused token look the same): the message stays `pending` (WARN
+   `channel session of an earlier send is gone, message left pending`) and the cap below settles it. A vanished
+   deployment still switches a resend to a new session — that answer means the message's turn ended `ignored` without
+   a run.
 6. **Answers.** A graph target's run result is delivered as in step 9. An agent target is a direct
    task per turn; when the turn is done the gateway reads the answer from the session — the assistant turn of
    that run, made from the output value under `reply_key`. The check is a poll (every 5 seconds at first, then
@@ -301,9 +307,14 @@ connection permission. A binding may target a graph or agent of any group.
   `channel message pending too long, closed`, `error_code` `TO_001`, counted
   `inbound`/`failed`), with the failure notice of step 8 under the same rule (agent targets, graph
   bindings that declare `deliver: [run_failed]`). Any failure of the check (the map cannot be read, or the session
-  lookup fails for any reason — unreachable control plane, 401, any other error) is a failed check: nothing is closed or sent: WARN
-  `channel pending message not checked` and the next cycle checks again — with no cap of its own (a recorded
-  session that answers `401` keeps the message `pending` and checked every cycle). Limit: the check reads the
+  lookup fails — unreachable control plane, any error) is a failed check: nothing is closed or sent: WARN
+  `channel pending message not checked` and the next cycle checks again, with no cap of its own. A recorded session
+  that answers `401` is decided at the end of the cycle, like a watch's `401` (Limitations): if another lookup of the
+  same cycle proved the token — another message's stale check, or a watch check of the `poll_runs` round that follows
+  — the session is taken as gone and the message is closed as failed like a message without a turn (`TO_001`, one
+  notice). Otherwise nothing is closed and the next cycle checks again: a lone stale message with no other lookup and
+  no watch stays `pending` and is checked every cycle (no extra lookup is made to prove the token). The `401` itself
+  is not counted as proof, so a wrong token closes nothing. Limit: the check reads the
   session the message was first sent to and does not follow a carry chain forward (the id of the session that
   took over is the control plane's internal carry id, which the gateway does not use). It misses a message whose
   own post carried a quiet session over, so its turn is in the session that took over, and whose answers were all

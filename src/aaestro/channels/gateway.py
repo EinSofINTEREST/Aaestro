@@ -93,7 +93,9 @@ PENDING_MAX_AGE_S = 3600.0
 (`_settle_stale`). 재시작해도 다시 세지 않는다. 확인은 처음 보낸 세션만 본다 — 이어받은 세션은
 따라가지 않는다 (뒤 세션 id 는 control plane 내부의 carry_id 라 게이트웨이가 쓰지 않는다). 그래서
 그 메시지 자신의 보내기가 조용한 세션을 넘겨 이어받은 세션에 턴이 생기고 응답을 모두 잃었으면
-실패로 닫힌다."""
+실패로 닫힌다. 기록한 세션이 401 이면 같은 주기 (재처리 · 이어지는 poll_runs 회차) 에 토큰을
+증명한 조회가 있을 때만 세션 없음으로 보고 실패로 닫는다 — 다른 조회가 없으면 닫지 않고 주기마다
+다시 본다."""
 TRUNCATED_MARK = "\n(truncated)"
 """run 결과 · direct 회신이 ``MAX_REPLY_CHARS`` · 플랫폼 한도 (``fits``) 를 넘어 잘렸다는 표시."""
 RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
@@ -268,6 +270,9 @@ class Gateway:
         self._order: dict[str, tuple[asyncio.Lock, int]] = {}
         # 이 poll 주기에서 401 로 사라진 감시를 닫는 일 — 주기 끝에 판정한다 (poll_runs)
         self._refusals: list[Callable[[], Awaitable[None]]] = []
+        # 재처리 주기에서 기록 세션이 401 인 상한 메시지를 닫는 일 — 그 주기 끝에 근거가 없으면
+        # 같은 감시 루프 회차의 poll_runs 끝에서 다시 판정하고 버린다
+        self._stale_refusals: list[Callable[[], Awaitable[None]]] = []
         self._allow = frozenset(channel.spec.users.allow)
         self._approvers = frozenset(channel.spec.users.approvers)
         self._ui_url = ui_url
@@ -340,37 +345,63 @@ class Gateway:
         name = self._channel.name
         cutoff = self._store.clock() - timedelta(seconds=PENDING_MAX_AGE_S)
         stale = {m.delivery_key for m in await self._store.pending_before(name, cutoff)}
+        self._stale_refusals = []
+        answered = False
         for message in await self._store.pending(name):
             key = message.delivery_key
             if key in self._inflight:
                 continue
             if key in stale:
-                await self._settle_stale(message)
+                answered = await self._settle_stale(message) or answered
             else:
                 self._requeued.add(key)
                 self._enqueue(message)
+        if answered:
+            await self._close_refused(self._stale_refusals)
+            self._stale_refusals = []
 
-    async def _settle_stale(self, message: InboundMessage) -> None:
+    async def _settle_stale(self, message: InboundMessage) -> bool:
         """Close a message pending past the cap — watched if its turn exists, failed if not.
 
         처음 보낸 세션 (inbox ``session_id`` — 보내기 전에 쓴다) 이 없으면 보낸 적이 없다 — 조회
         없이 실패로 닫는다. 그 세션에 같은 ``message_id`` 의 턴이 있으면 접수된 것이다 — 정상 경로
         (`_converse`) 와 같이 감시를 걸고 done 으로 닫는다 (실패 계수 · 안내 없음). 턴이 run 없이
-        ignored 로 끝난 영구 제출 실패면 (`_failed_submission`) 실패로 닫는다. 조회의 모든 실패
-        (저장소 · control plane · 401) 는 확인 실패다 — 닫지도 보내지도 않고 다음 주기에 다시 본다.
+        ignored 로 끝난 영구 제출 실패면 (`_failed_submission`) 실패로 닫는다. 조회의 실패 (저장소 ·
+        control plane) 는 확인 실패다 — 닫지도 보내지도 않고 다음 주기에 다시 본다. 조회가 401 이면
+        닫기를 미뤄 둔다 — 같은 주기에 인증된 조회가 있으면 세션 없음으로 보고 실패로 닫는다
+        (`retry_pending` · `poll_runs` 끝). 돌려주는 값은 이 조회가 채널 토큰을 증명했는가다.
         """
-        name, key = self._channel.name, message.delivery_key
         log = self._log.bind(chat=message.chat, platform_user=message.user)
         try:
-            session_id = await self._store.delivery_session(name, key)
-            view = None if session_id is None else await self._control.get_session(session_id)
+            session_id = await self._store.delivery_session(
+                self._channel.name, message.delivery_key
+            )
         except AaestroError as err:
             log.warning("channel pending message not checked", error_code=err.code)
-            return
+            return False
+        if session_id is None:
+            await self._expire(message)
+            return False
+        try:
+            view = await self._control.get_session(session_id)
+        except AaestroError as err:
+            log.warning("channel pending message not checked", error_code=err.code)
+            if _refused(err):
+                # 지워진 세션과 토큰 오설정이 같은 401 이다 — 주기 끝에 근거가 있을 때만 닫는다
+                self._stale_refusals.append(functools.partial(self._expire, message))
+            return _authenticated(err)
+        await self._settle_seen(message, session_id, view, log)
+        return True
+
+    async def _settle_seen(
+        self, message: InboundMessage, session_id: str, view: dict[str, Any], log: Any
+    ) -> None:
+        """Settle a stale message from the session it was first sent to (`_settle_stale`)."""
+        name, key = self._channel.name, message.delivery_key
         message_id = channel_message_id(name, key)
-        turns = [] if view is None else [t for t in view.get("turns") or () if isinstance(t, dict)]
+        turns = [t for t in view.get("turns") or () if isinstance(t, dict)]
         turn = next((t for t in turns if t.get("message_id") == message_id), None)
-        if session_id is None or turn is None:
+        if turn is None:
             await self._expire(message)
             return
         seq, run_id = turn.get("seq"), turn.get("run_id") or ""
@@ -625,10 +656,13 @@ class Gateway:
         다시 보내는 메시지 (그 기록이 있다) 는 그 세션으로 간다 — 다른 메시지가 매핑을 옮겼어도
         (control plane 의 ``message_id`` 중복 확인은 준 세션과 이어받은 세션만 본다). 처음 보낼 때
         세션이 닫혔고 이어받은 세션이 없거나 (``GRAPH_006``) 채널 토큰에 닫혀 있으면 (401 — 지워진
-        세션. 자격 오류 일반과 구별할 수 없다) 새 세션을 한 번만 만들어 갈아 끼운다. 다시 보낼 때는
-        새 세션을 열지 않고 pending 으로 둔다 — 응답을 잃은 앞 시도가 접수됐을 수 있고, 상한에서
-        `_settle_stale` 이 판정한다. 세션의 배포가 사라졌으면 (배포를 고르지 않은 바인딩만) 다시
-        보낼 때도 갈아 끼운다 — 그 답은 이 메시지의 턴이 run 없이 ignored 로 남았다는 뜻이다.
+        세션. 자격 오류 일반과 구별할 수 없다) 새 세션을 한 번만 만들어 갈아 끼운다. 다시 보낼 때도
+        ``GRAPH_006`` 이면 갈아 끼운다 — control plane 이 사슬 전체에서 이 ``message_id`` 를 찾지
+        못한 뒤의 답이라 앞 시도가 접수된 적이 없다. 다시 보낼 때의 401 은 새 세션을 열지 않고
+        pending 으로 둔다 — 토큰 오설정과 가르지 못하고, 상한에서 `_settle_stale` 이 판정한다.
+        세션의 배포가 사라졌으면 (배포를 고르지 않은 바인딩만) 다시 보낼 때도 갈아 끼운다 — 그
+        답은 이 메시지의 턴이 run 없이 ignored 로 남았다는 뜻이다. 갈아 끼우기는 한 번의 처리에
+        한 번이다 (새 세션도 닫혔으면 그 오류가 그대로 올라간다).
         """
         channel, key = self._channel.name, message.session_key
         try:
@@ -656,7 +690,7 @@ class Gateway:
             )
             if not (_session_gone(err) or redeployed):
                 raise
-            if recorded is not None and not redeployed:
+            if recorded is not None and _refused(err):
                 log.warning("channel session of an earlier send is gone, message left pending",
                             error_code=err.code)  # fmt: skip
                 return None
@@ -894,13 +928,21 @@ class Gateway:
                 )
             finally:
                 self._polled(key, now)
-        if self._refusals and not answered:
-            self._log.error(
-                "channel token refused for every watch, nothing closed",
-                error_code=ErrorCode.ACC_001,
-            )
+        # 앞선 재처리가 근거 없이 남긴 상한 메시지의 401 도 이 회차의 근거로 판정하고 버린다
+        closes = self._refusals + self._stale_refusals
+        self._stale_refusals = []
+        if closes and not answered:
+            if self._refusals:  # 상한 메시지의 401 은 확인 때 이미 WARN 을 남겼다
+                self._log.error(
+                    "channel token refused for every watch, nothing closed",
+                    error_code=ErrorCode.ACC_001,
+                )
             return
-        for close in self._refusals:
+        await self._close_refused(closes)
+
+    async def _close_refused(self, closes: list[Callable[[], Awaitable[None]]]) -> None:
+        """Run the 401 closes a cycle proved — one failure does not stop the rest."""
+        for close in closes:
             try:
                 await close()
             except AaestroError as err:

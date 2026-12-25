@@ -897,23 +897,169 @@ async def test_stale_message_is_found_in_the_session_it_was_first_sent_to(stack,
     assert await s.store.pending("ops") == []
 
 
-async def test_resend_to_a_closed_session_without_successor_opens_no_new_session(stack):
-    """처음 보낸 세션이 닫혔고 이어받은 세션이 없으면 재전송은 새 세션을 열지 않는다 (fail-closed) —
-    pending 으로 남고 상한에서 판정된다."""
-    s = stack()
+async def sent_to_a_session_closed_before_it_arrived(s: Stack) -> str:
+    """``c1:2`` 를 세션 A 로 보내려 했지만 닿지 않았고 (pending), 그 뒤 A 가 이어받는 세션 없이
+    닫혔다."""
     await s.deliver(message(1))
     await settle(s.sessions)
     first = await s.store.session_for("ops", "c1")
     assert first is not None
     s.transport.refuse = 3
-    await s.deliver(message(2))  # A 로 보내려 했지만 닿지 않았다 — pending
+    await s.deliver(message(2))
+    assert await s.store.delivery_session("ops", "c1:2") == first
     await s.sessions.close_session(first)
+    return first
+
+
+async def test_resend_to_a_closed_session_without_successor_opens_one_new_session(stack):
+    """``GRAPH_006`` 은 control plane 이 사슬 전체에서 ``message_id`` 를 찾지 못한 뒤의 답이다 —
+    접수된 적이 없으니 재전송도 새 세션을 한 번 열어 보낸다. 새 세션은 보내기 전에 inbox 행에
+    기록한다."""
+    s = stack()
+    first = await sent_to_a_session_closed_before_it_arrived(s)
+
+    await s.gateway().handle(message(2))
+    await settle(s.sessions)
+
+    sessions = [r.session_id for r in s.session_store.list()]
+    assert len(sessions) == 2
+    fresh = next(sid for sid in sessions if sid != first)
+    assert await s.store.delivery_session("ops", "c1:2") == fresh
+    assert await s.store.session_for("ops", "c1") == fresh
+    assert [i["message"] for i in s.runtime.inputs] == ["m1", "m2"]
+    assert await s.store.pending("ops") == []
+
+
+async def test_resend_replaces_the_session_once_even_if_the_new_one_is_closed_too(
+    stack, monkeypatch
+):
+    """한 번의 처리에서 갈아 끼우기는 한 번이다 — 새 세션도 ``GRAPH_006`` 이면 또 열지 않는다."""
+    s = stack()
+    await sent_to_a_session_closed_before_it_arrived(s)
+    real_create = s.control.create_session
+
+    async def created_then_closed(target: dict[str, Any]) -> dict[str, Any]:
+        created = await real_create(target)
+        await s.sessions.close_session(created["session_id"])
+        return created
+
+    monkeypatch.setattr(s.control, "create_session", created_then_closed)
+    await s.gateway().handle(message(2))
+    await settle(s.sessions)
+
+    assert len(s.session_store.list()) == 2
+    assert [i["message"] for i in s.runtime.inputs] == ["m1"]
+    assert inbound_count(s, "failed") == 1
+    assert await s.store.pending("ops") == []
+
+
+async def test_resend_to_a_session_answered_401_opens_no_new_session(stack):
+    """기록한 세션의 401 은 지워진 세션과 토큰 오설정을 가르지 못한다 — 재전송은 pending."""
+    s = stack()
+    await s.deliver(message(1))
+    await settle(s.sessions)
+    assert await s.store.record("ops", message(2))
+    await s.store.set_delivery_session("ops", "c1:2", UNKNOWN_SESSION)
 
     await s.gateway().handle(message(2))
 
     assert len(s.session_store.list()) == 1
     assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:2"]
     assert [i["message"] for i in s.runtime.inputs] == ["m1"]
+
+
+UNKNOWN_SESSION = "01manzzzzzzzzzzzzzzzzzzzzz"
+"""control plane 에 없는 세션 — 채널 토큰에 401 (지워진 세션과 같은 답)."""
+
+
+async def stale_refused(s: Stack, n: int) -> None:
+    """``c1:<n>`` 을 오래된 pending 으로 두고 그 기록 세션을 모르는 세션으로 — 조회는 401."""
+    received_long_ago(s)
+    assert await s.store.record("ops", message(n))
+    now(s)
+    await s.store.set_delivery_session("ops", f"c1:{n}", UNKNOWN_SESSION)
+
+
+async def test_stale_message_answered_401_closes_when_another_stale_check_authenticated(stack):
+    """같은 주기에 다른 상한 확인 조회가 인증되면 401 은 세션 없음이다 — 실패로 닫고 안내 한 번."""
+    s = stack()
+    s.runtime.gate.clear()
+    await s.deliver(message(1))  # 진행 중 run — c1:2 가 큐에 선다
+    received_long_ago(s)
+    assert await s.store.record("ops", message(2))
+    now(s)
+    s.transport.lose = 3
+    await s.gateway().handle(message(2))  # 접수됐지만 답을 잃었다 — 상한에서 조회가 성공한다
+    await stale_refused(s, 3)
+    gateway = s.gateway()
+
+    await gateway.retry_pending()
+
+    assert inbound_count(s, "failed") == 1
+    assert sent(s).count(FAILURE_NOTICE.format(code=" (TO_001)")) == 1
+    assert await s.store.pending("ops") == []
+    s.runtime.gate.set()
+    await settle(s.sessions)
+
+
+async def test_stale_message_answered_401_closes_when_the_watch_poll_authenticated(stack):
+    """주기의 근거는 같은 감시 루프 회차의 ``poll_runs`` 확인도 된다 — 그 끝에서 닫는다."""
+    s = stack()
+    s.runtime.gate.clear()
+    await s.deliver(message(1))  # 감시하는 run — poll 이 인증된 답을 받는다
+    await stale_refused(s, 2)
+    gateway = s.gateway()
+
+    await gateway.retry_pending()
+    assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:2"]
+    await gateway.poll_runs()
+
+    assert inbound_count(s, "failed") == 1
+    assert await s.store.pending("ops") == []
+    s.runtime.gate.set()
+    await settle(s.sessions)
+
+
+async def test_stale_message_answered_401_alone_is_not_closed(stack):
+    """다른 조회가 하나도 없으면 근거가 없다 — 닫지 않고 다음 주기에 다시 본다 (남는 한계)."""
+    s = stack()
+    await stale_refused(s, 1)
+    gateway = s.gateway()
+
+    await gateway.retry_pending()
+    await gateway.poll_runs()
+
+    assert [m.delivery_key for m in await s.store.pending("ops")] == ["c1:1"]
+    assert inbound_count(s, "failed") == 0
+    assert sent(s) == []
+
+
+async def test_wrong_channel_token_closes_no_stale_message(stack):
+    """토큰이 틀리면 모든 조회가 401 이다 — 근거가 없어 접수된 메시지도 모르는 세션의 메시지도
+    닫지 않는다."""
+    s = stack()
+    s.runtime.gate.clear()
+    await s.deliver(message(1))
+    received_long_ago(s)
+    assert await s.store.record("ops", message(2))
+    now(s)
+    s.transport.lose = 3
+    await s.gateway().handle(message(2))
+    await stale_refused(s, 3)
+    wrong = ControlClient("http://cp", "wrong-token", transport=s.transport)
+    gateway = Gateway(
+        s.channel, s.adapter, s.store, wrong, s.metrics, sleep=no_sleep, poll_sleep=no_sleep
+    )
+    try:
+        await gateway.retry_pending()
+        await gateway.poll_runs()
+    finally:
+        await wrong.aclose()
+
+    assert sorted(m.delivery_key for m in await s.store.pending("ops")) == ["c1:2", "c1:3"]
+    assert inbound_count(s, "failed") == 0
+    s.runtime.gate.set()
+    await settle(s.sessions)
 
 
 async def test_resend_to_the_first_session_finds_the_turn_its_own_carry_over_made(stack):

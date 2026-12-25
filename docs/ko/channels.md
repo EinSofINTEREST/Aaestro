@@ -178,8 +178,12 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
    (채널 토큰에게 모르는 세션이라 닫혀 있는 경우 포함) 한 세션에 보내면 게이트웨이가 새 세션을 한 번만 열어 거기로 보낸다 —
    처음 보낼 때만이다. 게이트웨이는 메시지를 보낼 세션을 보내기 **전에** inbox 행 (`session_id`) 에 쓰고, 다시 보낼 때는
    대화의 지금 매핑이 아니라 그 세션으로 보낸다 (control plane 의 `message_id` 중복 확인은 준 세션과 그것을 이어받은
-   세션만 보고, 다른 메시지가 연 세션은 보지 않는다). 다시 보낼 세션이 이어받는 세션 없이 닫혔거나 `401` 로 답하면 새 세션을
-   열지 않는다: 메시지는 `pending` 으로 남고 (WARN `channel session of an earlier send is gone, message left pending`)
+   세션만 보고, 다른 메시지가 연 세션은 보지 않는다). 다시 보낼 세션이 이어받는 세션 없이 닫혔으면 (`GRAPH_006`) 새 세션을
+   한 번 열어 거기로 보낸다 — control plane 은 사슬 전체에서 `message_id` 를 찾지 못한 뒤에만 그렇게 답하므로 앞선 보내기는
+   접수된 적이 없다. 새 세션은 보내기 전에 inbox 행에 쓴다. 갈아 끼우기는 한 번의 처리에 한 번이다 — 새 세션도 닫혔으면 그
+   오류가 결과다. 다음 주기가 지금 기록된 세션에서 다시 갈아 끼울 수 있고, 같은 이유로 안전하다 (`GRAPH_006` 마다 그 사슬의
+   어느 세션에도 메시지가 없음을 보인다). 다시 보낼 세션이 `401` 로 답하면 새 세션을 열지 않는다 (지워진 세션과 거절된
+   토큰이 같아 보인다): 메시지는 `pending` 으로 남고 (WARN `channel session of an earlier send is gone, message left pending`)
    아래 상한이 판정한다. 배포가 사라진 경우는 다시 보낼 때도 새 세션으로 갈아 끼운다 — 그 답은 이 메시지의 턴이 run 없이
    `ignored` 로 끝났다는 뜻이다.
 6. **답.** 그래프 대상의 run 결과는 9 와 같이 전달한다. 에이전트 대상은 턴마다 direct 태스크이고, 턴이 done 이
@@ -265,10 +269,13 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
   `ignored` 가 된 턴 (8) 은 제출 실패다: 실패로 닫고 (ERROR `channel message failed`, `result` `ignored`)
   코드 없는 안내를 보낸다 (그 턴에 감시가 있으면 감시에 맡겨 한 번만 간다). 턴이 없으면
   실패로 닫는다 (ERROR `channel message pending too long, closed`, `error_code` `TO_001`, `inbound`/`failed` 로 센다).
-  안내는 8 과 같은 규칙 (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보낸다. 확인의 모든 실패
-  (매핑을 읽지 못함 · 세션 조회가 어떤 이유로든 실패 — control plane 에 닿지 못함 · 401 · 그 밖의 오류) 는 확인 실패다 — 닫지도 보내지도 않는다 — WARN `channel pending message not
-  checked` 를 남기고 다음 주기에 다시 본다 (따로 상한은 없다 — 기록한 세션이 `401` 로 답하면 메시지는 `pending` 으로 남아
-  주기마다 다시 확인된다). 한계: 확인은 처음 보낸 세션만 보고 이어받은 세션 사슬을 앞으로 따라가지 않는다 (뒤를 이은 세션 id 는
+  안내는 8 과 같은 규칙 (에이전트 대상, `deliver: [run_failed]` 를 선언한 그래프 바인딩) 일 때만 보낸다. 확인의 실패
+  (매핑을 읽지 못함 · 세션 조회 실패 — control plane 에 닿지 못함 · 그 밖의 오류) 는 확인 실패다 — 닫지도 보내지도 않는다 — WARN `channel pending message not
+  checked` 를 남기고 다음 주기에 다시 본다 (따로 상한은 없다). 기록한 세션이 `401` 로 답하면 감시의 `401` 과 같이 (한계 절)
+  주기 끝에 판정한다: 같은 주기의 다른 조회 — 다른 메시지의 상한 확인, 또는 이어지는 `poll_runs` 회차의 감시 확인 — 가 토큰을
+  증명했으면 세션이 사라진 것으로 보고 턴이 없는 메시지처럼 실패로 닫는다 (`TO_001`, 안내 한 번). 아니면 닫지 않고 다음 주기에
+  다시 본다: 다른 조회도 감시도 없는 상한 메시지 하나는 `pending` 으로 남아 주기마다 확인된다 (토큰을 증명하려고 따로 조회하지
+  않는다). `401` 자체는 근거가 아니므로 토큰이 틀리면 아무것도 닫지 않는다. 한계: 확인은 처음 보낸 세션만 보고 이어받은 세션 사슬을 앞으로 따라가지 않는다 (뒤를 이은 세션 id 는
   control plane 내부의 carry id 라 게이트웨이가 쓰지 않는다). 그래서 그 메시지 자신의 보내기가 조용한 세션을 넘겨 이어받은 세션에
   턴이 생기고 응답을 모두 잃은 메시지를 놓친다 — 뒤 세션에 턴이 있어도 실패로 닫힌다. 한 시간 전의 재전송은 그 턴을 찾는다
   (control plane 이 사슬을 따라간다).
