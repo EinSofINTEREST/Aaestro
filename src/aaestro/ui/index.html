@@ -222,6 +222,14 @@
         <p id="pending-asks-error" role="alert"></p>
         <div id="pending-asks-list" class="approval-list"></div>
       </section>
+      <section id="pending-grants" aria-labelledby="pending-grants-title">
+        <h2 id="pending-grants-title">승인 대기 부여</h2>
+        <p class="hint">권한 에이전트가 사용자 소유 에이전트에 주려는 부여입니다 — 승인하기 전에는 효력이 없습니다.</p>
+        <p id="pending-grants-note" class="muted" role="status"></p>
+        <p id="pending-grants-decision-error" role="alert" hidden><span id="pending-grants-decision-error-text"></span> <button type="button" id="pending-grants-decision-dismiss">닫기</button></p>
+        <p id="pending-grants-error" role="alert"></p>
+        <div id="pending-grants-list" class="approval-list"></div>
+      </section>
       <form id="access-form">
         <label>에이전트 <select id="access-agent"></select></label>
         <label>사유 <input id="access-reason" value="운영자 회수" maxlength="1000" /></label>

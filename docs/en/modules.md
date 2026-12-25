@@ -623,9 +623,9 @@ The default executor shows skills to the model in two steps.
    failure. Calls are counted by `aaestro_skill_views_total{agent, skill}`.
 
 Skill names that collide across packs are rejected with `MOD_002` at agentd startup and in deploy
-validation. Declarative agents get the packs mounted read-only at `/app/modules/skillpacks`;
-custom images copy them into the build context (with the link check). Narrowing the mount per ref
-is #435. `scripts/` is never run by the framework: attaching a pack whose skill has `scripts/` to
+validation. Declarative agents get only the declared packs' version directories mounted read-only at
+`/app/modules/skillpacks/<name>/<version>`; custom images copy only those version directories into the
+build context (with the link check, #435). `scripts/` is never run by the framework: attaching a pack whose skill has `scripts/` to
 an agent without `spec.entrypoint` produces a deploy-validation **warning**. Custom entrypoint
 and echo executors do not expose skills, so they log `skillpacks declared but not loaded by this
 executor` at WARN on startup. Placing skills at the claude-code agent's standard path

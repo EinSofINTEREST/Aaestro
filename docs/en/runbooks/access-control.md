@@ -281,6 +281,11 @@ with `DELETE /v1/access/rules/{rule_id}` (`409` `ACC_004` if the pending record 
 agent's `rules` for the allow record an approval left). A pending record that nobody decides stops being approvable at its
 `expires_at` or after `access.ask_timeout_s`, whichever is first (`409` `ACC_004`).
 
+To see what is waiting (#1207): the **Permissions** tab of the Web UI lists pending grants with their
+deadline; the API is `GET /v1/access/pending-grants`; the CLI is `aaestro grant-pending`, then
+`aaestro grant-approve <rule_id>` or `aaestro grant-reject <rule_id>` (the `DELETE`). Approving a grant whose
+agent was deleted meanwhile is `404` `NF_001` with `details.missing: "agent"` — reject it instead.
+
 ## See Also
 
 - [incident-response.md](incident-response.md) — alerts and first response

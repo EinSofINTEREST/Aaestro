@@ -127,6 +127,11 @@ async def search(ctx: SkillContext, query: str, max_results: int = 10) -> list[d
 ### Loading Isolation
 
 - 스킬셋 코드는 **소유 에이전트의 컨테이너 안에서만** import/실행된다
+- 컨테이너 · 이미지에는 그 에이전트가 선언한 모듈 ref 의 버전 디렉토리만 실린다 (#435 — `runtime/images.py`
+  `declared_modules`): `spec.promptset` · `spec.skillsets` · `spec.skillpacks` · `spec.memory.spaces` ·
+  `spec.decision.sets`. declarative 에이전트는 ref 마다 `/app/modules/<종류>/<이름>/<버전>` 을 ro 로 마운트하고,
+  커스텀 이미지 빌드는 같은 목록만 컨텍스트로 복사한다. 그래프 · 그룹이 부착한 memoryset 은 agentd 가 읽지
+  않으므로 싣지 않는다
 - `requirements.txt` 는 커스텀 에이전트 이미지 빌드 시 설치 — 런타임 pip install 금지 (#436).
   빌더 (`runtime/images.py`) 가 선언한 스킬셋의 것만 모아 Dockerfile (스켈레톤 · 운영자 것 모두) 마지막
   스테이지 끝에 고정 설치 단계를 붙인다 — base 에 있는 패키지는 base 버전으로 묶는다 (`-c`)
@@ -562,8 +567,8 @@ agentd 기동과 배포 검증 모두 `MOD_002` 다 (`reject_skill_name_conflict
    받은 값은 싣지 않는다. 실패는 tool 실패로 모델에 돌아간다 (02 Loop Rules 8). 호출은 메트릭
    `aaestro_skill_views_total{agent, skill}` 로 센다 (05).
 
-컨테이너: declarative 에이전트는 `/app/modules/skillpacks` 에 팩을 ro 로 마운트하고, 커스텀 이미지는 빌드 컨텍스트로
-복사한다 (링크 검사 포함). ref 단위로 좁히는 것은 #435 다. 팩의 `scripts/` 는 실행되지 않는다 — `spec.entrypoint`
+컨테이너: declarative 에이전트는 선언한 팩의 버전 디렉토리만 `/app/modules/skillpacks/<이름>/<버전>` 에 ro 로
+마운트하고, 커스텀 이미지는 그 버전 디렉토리만 빌드 컨텍스트로 복사한다 (링크 검사 포함, #435). 팩의 `scripts/` 는 실행되지 않는다 — `spec.entrypoint`
 없는 에이전트에 `scripts/` 가 든 skill 의 팩을 붙이면 배포 검증이 **경고** 한다 (검사 `skillpack_scripts`).
 커스텀 entrypoint · echo 실행기는 skill 을 노출하지 않으므로 기동 때 WARN `skillpacks declared but not loaded by this
 executor` 를 남긴다. claude-code 에이전트 쪽 표준 경로 배치 · 실 스택 확인은 #374 에 남는다 (자격증명은 볼륨이 아니라 구독 토큰 env 다, #1099).
@@ -1046,8 +1051,9 @@ graphs/{name}.yaml
      전체의 링크를 Skillpack Rules 4 와 같은 규칙 (`skilltree.follow_link` — 상대 경로만, 매 단계 루트
      안, 대상 없음 · 순환 · 특수 파일 거절) 으로 본다. 위반은 `MOD_003` 이고, import · 템플릿 읽기
      **전에** 거절한다. 커스텀 에이전트 이미지의 빌드 컨텍스트 복사 (`runtime/images.py` `_copy_modules`) 도
-     같은 검사를 지난다 — 복사 단위인 종류 루트 (`modules/<종류>/`) 를 루트로 삼아 복사하기 전에 `MOD_003` 으로 거절하고 (#994),
-     굽기는 Docker 를 부르지 않고 실패 기록을 남긴다 (skillpacks 루트는 복사 전에 하드링크된 파일도 `MOD_003` 으로 거절한다). 루트 안의 상대 링크는 허용한다. 모듈 트리의 디렉토리 링크는 64개까지 (`MAX_MODULE_DIRECTORY_LINKS` — 순환 검사의 재귀 깊이와 표 크기를 묶는다), 넘으면 `MOD_003` 이다. 크기 · 개수 · 하드링크 · 이름 규칙은 skillpack
+     같은 검사를 지난다 — 복사 단위인 선언 ref 의 버전 디렉토리를 루트로 삼아 복사하기 전에 `MOD_003` 으로 거절하고 (#994 · #435 — 같은 종류 루트 안이라도
+     버전 디렉토리 밖을 가리키는 링크는 거절), 굽기는 Docker 를 부르지 않고 실패 기록을 남긴다 (skillpack 은 복사 전에 하드링크된 파일도 `MOD_003` 으로 거절한다).
+     declarative 에이전트의 모듈 마운트도 마운트 전에 같은 검사를 지난다. 버전 디렉토리 안의 상대 링크는 허용한다. 모듈 트리의 디렉토리 링크는 64개까지 (`MAX_MODULE_DIRECTORY_LINKS` — 순환 검사의 재귀 깊이와 표 크기를 묶는다), 넘으면 `MOD_003` 이다. 크기 · 개수 · 하드링크 · 이름 규칙은 skillpack
      에만 있다. skillpack 은 로더가 skill 마다 본다. 경로 문자열도 같다 — promptset 템플릿 `file` 은
      절대 경로 · 루트 위로 정규화되는 상대 경로를, skillset `entrypoint` 는 점으로 이은 Python 식별자가
      아닌 모듈 부분 (`/abs`, `..`) 을 스키마 검증 (`MOD_003`) 에서 거절한다. 값은 싣지 않는다

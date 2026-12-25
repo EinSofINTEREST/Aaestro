@@ -29,16 +29,6 @@ def idle(state: dict[str, Any]) -> bool:
     return not has_new_items(state)
 
 
-def needs_compaction(state: dict[str, Any]) -> bool:
-    """compaction 이 필요한 space 가 남아있는지 — 유지보수 그래프의 분기 조건."""
-    return bool(state.get("pending_spaces"))
-
-
-def maintenance_idle(state: dict[str, Any]) -> bool:
-    """압축할 space 가 없는지 — ``needs_compaction`` 의 여집합."""
-    return not needs_compaction(state)
-
-
 def draft_approved(state: dict[str, Any]) -> bool:
     """검토를 통과했는지 — 통과하면 순환을 벗어난다."""
     return bool(state.get("approved"))

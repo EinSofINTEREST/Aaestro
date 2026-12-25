@@ -489,6 +489,29 @@ class ControlClient:
         )
         return result
 
+    def list_pending_grants(self) -> dict[str, Any]:
+        """승인을 기다리는 부여 목록 (#1207)."""
+        result: dict[str, Any] = self._request("GET", "/v1/access/pending-grants", run_scoped=False)
+        return result
+
+    def approve_grant(self, rule_id: str) -> dict[str, Any]:
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/access/rules/{_segment(rule_id, field='rule_id')}/approve",
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
+    def reject_grant(self, rule_id: str) -> dict[str, Any]:
+        result: dict[str, Any] = self._request(
+            "DELETE",
+            f"/v1/access/rules/{_segment(rule_id, field='rule_id')}",
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
     def list_accounts(self) -> dict[str, Any]:
         result: dict[str, Any] = self._request("GET", "/v1/accounts", run_scoped=False)
         return result

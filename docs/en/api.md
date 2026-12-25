@@ -663,13 +663,17 @@ The builder assembles a temporary build context from the catalog and the store, 
 ```
 Dockerfile        # yours, or the skeleton when you saved none
 manifest.yaml     # the agent's declaration
-modules/          # the module roots
+modules/          # only the declared module versions: modules/<type>/<name>/<version>/
 src/              # your materials
 ```
 
-Copying the module roots goes through the same containment check as the registry: a link under
-`modules/<type>/` that is absolute, leaves that root, dangles, loops, or names a special file fails the
-build with `MOD_003` before the modules are copied and before Docker is called (#994).
+Only the module refs the agent declares (`spec.promptset`, `spec.skillsets`, `spec.skillpacks`,
+`spec.memory.spaces`, `spec.decision.sets`) are copied, one version directory each; other modules,
+other versions of the same module and undeclared kinds are not in the image (#435). Copying goes
+through the same containment check as the registry: a link in a declared version directory that is
+absolute, leaves that version directory (even into a sibling version), dangles, loops, or names a
+special file fails the build with `MOD_003` before the modules are copied and before Docker is
+called (#994).
 
 The skeleton copies those three into `/app` and puts `/app/src` on `PYTHONPATH`, so a manifest
 `spec.entrypoint: agent:MyAgent` resolves to `src/agent.py`. A `Dockerfile` of your own must:
@@ -762,8 +766,23 @@ Records survive a control plane restart.
 ## Deployments
 
 A deployment turns one graph into a set of running containers. The base image carries no
-declarations, so the runtime mounts the manifest and the module roots read-only and injects
+declarations, so the runtime mounts the manifest and the declared modules read-only and injects
 the A2A wiring the graph declares.
+
+Each module ref the manifest declares is mounted as its own version directory at
+`/app/modules/<type>/<name>/<version>` (#435); modules the agent does not declare are not in the
+container. The mount is checked with the registry's link rules first (`MOD_003`).
+
+- **Reload and module edits.** `POST /v1/reload` picks up files edited in place in a version
+  directory and files atomically replaced inside it. Replacing the whole version directory (for
+  example renaming a new directory over it) is **not** seen: the bind keeps the old directory, so the
+  running container silently keeps reading the old content. Redeploy after that. Using another ref is a
+  manifest change and needs a redeploy anyway.
+- **Upgrading from whole module-root mounts.** Earlier versions mounted each module root
+  (`/app/modules/<type>`). A `ready` deployment started before the upgrade becomes `lost` on the
+  first reattach after it ("container hardening mismatch" with `Mounts`), its identities are revoked
+  and its containers are left running. Tear it down with `DELETE /v1/deployments/{id}` and deploy
+  again.
 
 ### `POST /v1/deployments`
 
@@ -2249,7 +2268,8 @@ Everything the operator needs to narrow one agent's permissions, in one answer �
 
 - `rules` — every record, active, expired and lifted. Records are never deleted, so this is the
   history of who decided what and why. `requested_by` is empty for an operator's revocation; a grant
-  carries the agent that asked.
+  carries the agent that asked. A record with `effect: "pending"` also carries `approve_until` (epoch
+  seconds, the same value as in `GET /v1/access/pending-grants`); past it the grant is no longer approvable.
 - `declared` — what the declarations give the agent today, for each kind whose enforcement point is
   in place. It is built from the same declarations the decisions read, so what is listed is exactly
   what step 2 allows. For a user agent it leaves out `global:` memory spaces, which decisions always
@@ -2332,6 +2352,13 @@ The calls still waiting for a decision (`status: "pending"`), oldest first, as
 drop out of it, as do decided calls — there is no background sweeper; listing, deciding and
 waiting expire lazily.
 
+### `GET /v1/access/pending-grants` — operator
+
+The grants waiting for an operator decision (#1207), as `{"pending_grants": [...]}`: the rule shape plus
+`approve_until` (epoch seconds — the earlier of the request's `expires_at` and `created_at + access.ask_timeout_s`,
+after which approving is `409` `ACC_004`). Only live pending records, across agents, oldest first. Approve with
+`POST /v1/access/rules/{rule_id}/approve`, refuse with `DELETE /v1/access/rules/{rule_id}`.
+
 ### `POST /v1/access/pending/{pending_id}/decisions` — operator
 
 ```json
@@ -2364,7 +2391,8 @@ the new allow record (rule shape; `decided_by: "operator"`, the requester and re
 `expires_at` is the approval time plus the requested TTL). The ceiling, the TTL and operator revocations
 are checked again at approval time — a failure is `ACC_003` and nothing is granted; it is not counted in
 `aaestro_access_grants_total{op="refuse"}` and only logs the WARN `access grant refused` (`decided_by: operator`). An unknown id is `404`
-(`NF_001`). A record that is not a live pending one (closed, expired, not a pending record, or lost the race)
+(`NF_001`, `details.missing: "rule"`); a pending grant whose agent has since been deleted is also `404` (`NF_001`,
+`details.missing: "agent"` with `agent`). A record that is not a live pending one (closed, expired, not a pending record, or lost the race)
 is `409` (`ACC_004`). The pending record is closed and the allow record written in the same write; of an
 approval and a refusal (`DELETE /v1/access/rules/{rule_id}`) racing, only one wins.
 `aaestro_access_grants_total` is not counted when the pending record is created but here, with `op="grant"`.

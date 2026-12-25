@@ -48,7 +48,7 @@ from aaestro.core.sqlite import sqlite_transient
 from aaestro.core.yamlio import MAX_YAML_BYTES, YamlReadError, load_yaml_bytes
 from aaestro.materials import DOCKERFILE, SOURCE_ROOT
 from aaestro.modules.compatibility import check_requirement_pins
-from aaestro.modules.registry import ModuleRegistry
+from aaestro.modules.registry import ModulePath, ModuleRegistry, RegistryRoots, inside
 from aaestro.modules.skillset import read_requirements
 from aaestro.modules.skilltree import SkillViolation, check_links
 
@@ -70,7 +70,6 @@ BASE_IMAGE_PREFIX = "aaestro/agent-base:"
 IMAGE_PREFIX = "aaestro/agent-"
 MANIFEST_NAME = "manifest.yaml"
 MODULES_NAME = "modules"
-MODULE_TYPES = ("skillsets", "promptsets", "memorysets", "skillpacks", "decisionsets")
 
 SKELETON_DOCKERFILE = f"""\
 # 스켈레톤 기본 — 재료에 Dockerfile 이 없을 때 쓴다 (#265).
@@ -992,7 +991,8 @@ class ImageBuilder:
         if not _declares(raw, agent, materials.version):
             raise _invalid("agent declaration changed after validation", agent=agent)
         (context / MANIFEST_NAME).write_bytes(raw)
-        requirements = self._requirements(raw, agent)
+        manifest = AgentManifest.model_validate(load_yaml_bytes(raw))
+        requirements = self._requirements(manifest, agent)
         if requirements:
             (context / REQUIREMENTS_NAME).write_text(
                 "".join(f"{line}\n" for line in requirements), encoding="utf-8"
@@ -1007,15 +1007,14 @@ class ImageBuilder:
             target = context / relative
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(content, encoding="utf-8")
-        self._copy_modules(context)
+        self._copy_modules(context, manifest)
 
-    def _requirements(self, raw: bytes, agent: str) -> list[str]:
+    def _requirements(self, manifest: AgentManifest, agent: str) -> list[str]:
         """선언한 스킬셋들의 requirements 줄 — 선언하지 않은 스킬셋의 것은 넣지 않는다 (#436).
 
         배포 검증과 같은 판정 (읽기 · 문법 · 고정 충돌) 을 굽기 직전에 다시 한다 — 검증 뒤 모듈
         파일이 바뀌어도 검증하지 않은 줄이 설치되지 않게. 같은 줄은 한 번만 남긴다.
         """
-        manifest = AgentManifest.model_validate(load_yaml_bytes(raw))
         registry = ModuleRegistry(self.catalog.roots)
         found = {
             ref: read_requirements(registry.resolve(ref), ref)
@@ -1024,23 +1023,42 @@ class ImageBuilder:
         check_requirement_pins(agent, found)
         return list(dict.fromkeys(r.line for lines in found.values() for r in lines))
 
-    def _copy_modules(self, context: Path) -> None:
-        """모듈 루트를 컨텍스트로 — 없는 루트는 만들지 않는다."""
-        roots = [
-            (module_type, root)
-            for module_type in MODULE_TYPES
-            # 루트를 설정하지 않은 종류 (skillpacks · decisionsets 는 선택) 는 건너뛴다
-            if getattr(self.catalog.roots, module_type) is not None
-            and (root := self.catalog.roots.for_type(module_type)).is_dir()
-        ]
-        # 복사는 링크를 따라가므로 루트 밖 링크는 호스트 파일을 이미지에 싣는다 (#994).
-        # 복사 단위인 종류 루트를 containment 루트로 삼아 복사하기 전에 전부 검사한다
-        for module_type, root in roots:
-            _check_root_links(root, module_type)
+    def _copy_modules(self, context: Path, manifest: AgentManifest) -> None:
+        """선언한 모듈 ref 의 버전 디렉토리만 컨텍스트로 — 선언 밖 모듈은 싣지 않는다 (#435)."""
+        # 복사는 링크를 따라가므로 밖으로 나가는 링크는 호스트 파일을 이미지에 싣는다 (#994) —
+        # 전부 검사한 뒤에 복사한다
         modules = context / MODULES_NAME
-        modules.mkdir(exist_ok=True)
-        for module_type, root in roots:
-            shutil.copytree(root, modules / module_type, dirs_exist_ok=True)
+        for found in declared_modules(manifest, self.catalog.roots):
+            target = modules / found.ref.type / found.ref.name / found.ref.version
+            shutil.copytree(found.root, target, dirs_exist_ok=True)
+
+
+def declared_modules(manifest: AgentManifest, roots: RegistryRoots) -> list[ModulePath]:
+    """manifest 가 선언한 모듈 ref 의 버전 디렉토리 — 링크 검사를 지난 것만 (#435).
+
+    컨테이너 마운트와 빌드 컨텍스트가 같은 목록을 쓴다. 검사의 루트는 버전 디렉토리다 —
+    레지스트리 Containment 와 같아서, 같은 종류 루트 안이라도 버전 디렉토리 밖을 가리키는
+    링크는 거절한다. 전부 검사한 뒤에 돌려준다 (마운트 · 복사 전에).
+    """
+    spec = manifest.spec
+    refs = [spec.promptset.ref, *(s.ref for s in spec.skillsets)]
+    refs += [p.ref for p in spec.skillpacks]
+    refs += [m.ref for m in spec.memory.spaces]
+    if spec.decision is not None:
+        refs += [d.ref for d in spec.decision.sets]
+    registry = ModuleRegistry(roots)
+    found = []
+    # 같은 memoryset 을 여러 별칭으로 붙이면 ref 가 겹친다 — 마운트 지점은 하나다
+    for ref in dict.fromkeys(refs):
+        parsed = registry.parse(ref)
+        root = roots.for_type(parsed.type)
+        version = root / parsed.name / parsed.version
+        # 종류 루트 밖으로 해석되는 버전 디렉토리는 훑지 않는다 — resolve 가 MOD_001 로 거절한다.
+        # 링크 검사는 resolve 의 것보다 먼저 — 이쪽 에러는 링크 이름의 줄 구분자까지 거른다
+        if version.is_dir() and inside(root, version) is not None:
+            _check_root_links(version, parsed.type, ref)
+        found.append(registry.resolve(ref))
+    return found
 
 
 def _reject_hard_links(root: Path) -> None:
@@ -1060,8 +1078,8 @@ def _raise(err: OSError) -> None:
     raise err
 
 
-def _check_root_links(root: Path, module_type: str) -> None:
-    """종류 루트의 링크가 루트 밖에 닿으면 ``MOD_003`` — 레지스트리 Containment 와 같은 규칙."""
+def _check_root_links(root: Path, module_type: str, ref: str) -> None:
+    """버전 디렉토리의 링크가 그 밖에 닿으면 ``MOD_003`` — 레지스트리 Containment 와 같은 규칙."""
     try:
         check_links(root, scope="module")
         if module_type == "skillpacks":
@@ -1073,8 +1091,9 @@ def _check_root_links(root: Path, module_type: str) -> None:
         raise AaestroError(
             category=ErrorCategory.MODULE,
             code=ErrorCode.MOD_003,
-            message=f"invalid module file in build context: {problem}",
+            message=f"invalid module file in {ref}: {problem}",
             details={
+                "module_ref": ref,
                 "module_type": module_type,
                 "errors": [{"field": printable_label(violation.field), "problem": problem}],
             },
@@ -1085,8 +1104,8 @@ def _check_root_links(root: Path, module_type: str) -> None:
             AaestroError(
                 category=ErrorCategory.MODULE,
                 code=ErrorCode.MOD_003,
-                message=f"module directory cannot be read: {module_type}",
-                details={"module_type": module_type},
+                message=f"module directory cannot be read: {ref}",
+                details={"module_ref": ref, "module_type": module_type},
             )
         )
 
