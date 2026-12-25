@@ -18,6 +18,8 @@ from psycopg.rows import dict_row
 from aaestro.memory.entry import MemoryEntry
 from aaestro.memory.store import (
     ACTIVE_ONLY_SQL,
+    PENDING_REJECTS_SQL,
+    UNJUDGED_SQL,
     DriverErrors,
     TombstoneOp,
     converts_driver_errors,
@@ -32,6 +34,7 @@ if TYPE_CHECKING:
 
 APPEND_ONLY_MESSAGE = "memory entries are append-only"
 TOMBSTONES_APPEND_ONLY_MESSAGE = "memory tombstones are append-only"
+JUDGMENTS_APPEND_ONLY_MESSAGE = "memory judgments are append-only"
 
 _SCHEMA = f"""
 CREATE TABLE IF NOT EXISTS memory_entries (
@@ -86,6 +89,30 @@ DROP TRIGGER IF EXISTS memory_tombstones_no_update ON memory_tombstones;
 CREATE TRIGGER memory_tombstones_no_update
 BEFORE UPDATE ON memory_tombstones
 FOR EACH ROW EXECUTE FUNCTION memory_tombstones_reject_update();
+
+-- 정리 질문의 판정 기록 (#1220) — 질문 ref 마다 한 번 판정된 항목은 다시 묻지 않는다
+CREATE TABLE IF NOT EXISTS memory_judgments (
+    seq          BIGSERIAL PRIMARY KEY,
+    entry_id     TEXT NOT NULL,
+    space        TEXT NOT NULL,
+    question_ref TEXT NOT NULL,
+    band         TEXT NOT NULL CHECK (band IN ('act', 'uncertain', 'reject')),
+    probability  DOUBLE PRECISION NOT NULL,
+    at           TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS memory_judgments_entry
+    ON memory_judgments(space, question_ref, entry_id);
+
+CREATE OR REPLACE FUNCTION memory_judgments_reject_update() RETURNS trigger AS $$
+BEGIN
+    RAISE EXCEPTION '{JUDGMENTS_APPEND_ONLY_MESSAGE}';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS memory_judgments_no_update ON memory_judgments;
+CREATE TRIGGER memory_judgments_no_update
+BEFORE UPDATE ON memory_judgments
+FOR EACH ROW EXECUTE FUNCTION memory_judgments_reject_update();
 """
 
 _INSERT = (
@@ -237,6 +264,72 @@ class PostgresMemoryStore:
                 (entry_id, space, str(op), reason, decided_by, at.isoformat()),
             )
 
+    def record_judgments(
+        self,
+        space: str,
+        question_ref: str,
+        judgments: Sequence[tuple[str, str, float]],
+        *,
+        at: datetime,
+    ) -> None:
+        """판정 묶음을 한 트랜잭션으로 쌓는다 — 실패하면 묶음 전체가 남지 않는다."""
+        if not judgments:
+            return
+        stamp = at.isoformat()
+        # autocommit 연결이라 명시 트랜잭션으로 묶는다 — 아니면 행마다 따로 확정된다
+        with self._conn.transaction(), self._conn.cursor() as cursor:
+            cursor.executemany(
+                "INSERT INTO memory_judgments "
+                "(entry_id, space, question_ref, band, probability, at) "
+                "VALUES (%s, %s, %s, %s, %s, %s)",
+                [
+                    (entry_id, space, question_ref, band, probability, stamp)
+                    for entry_id, band, probability in judgments
+                ],
+            )
+
+    def judged(self, space: str, question_ref: str, entry_ids: Sequence[str]) -> set[str]:
+        """같은 space 안에서 그 질문 ref 로 판정된 id — 쿼리 한 번."""
+        if not entry_ids:
+            return set()
+        with self._conn.cursor() as cursor:
+            cursor.execute(
+                "SELECT DISTINCT entry_id FROM memory_judgments "
+                "WHERE space = %s AND question_ref = %s AND entry_id = ANY(%s)",
+                (space, question_ref, list(entry_ids)),
+            )
+            rows = cursor.fetchall()
+        return {str(row["entry_id"]) for row in rows}
+
+    def curation_candidates(
+        self,
+        space: str,
+        question_ref: str,
+        *,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[MemoryEntry, ...]:
+        """정리 질문에 물을 항목을 오래된 순으로 — 쿼리 한 번."""
+        # 빈 배열의 <> ALL 은 참이라 exclude_kinds=[] 가 그대로 "제외 없음" 이다
+        query = (
+            "SELECT * FROM memory_entries WHERE space = %s"  # noqa: S608 — 상수 조각만 잇는다
+            + ACTIVE_ONLY_SQL
+            + UNJUDGED_SQL.format(param="%s")
+            + " AND kind <> ALL(%s) ORDER BY created_at, entry_id LIMIT %s"
+        )
+        params = (space, question_ref, [str(k) for k in exclude_kinds], limit)
+        with self._conn.cursor() as cursor:
+            cursor.execute(query, params)
+            rows = cursor.fetchall()
+        return tuple(MemoryEntry.from_row(r) for r in rows)
+
+    def pending_rejects(self, space: str, question_ref: str, *, limit: int) -> tuple[str, ...]:
+        """적용되지 않은 reject 판정의 id — 판정 순, 쿼리 한 번."""
+        with self._conn.cursor() as cursor:
+            cursor.execute(PENDING_REJECTS_SQL.format(param="%s"), (space, question_ref, limit))
+            rows = cursor.fetchall()
+        return tuple(str(row["entry_id"]) for row in rows)
+
     def list_space(
         self,
         space: str,
@@ -323,7 +416,7 @@ class PostgresMemoryStore:
     def purge(self, entry_ids: Sequence[str]) -> int:
         """Delete entries under the retention policy.
 
-        항목과 그 비활성화 기록을 삭제합니다 — retention 정리와 운영자 delete (#1031) 전용
+        항목과 그 비활성화 · 판정 기록을 삭제합니다 — retention 정리와 운영자 delete (#1031) 전용
         경로이며 일반 코드에서 호출하지 않습니다.
 
         Args:
@@ -338,9 +431,10 @@ class PostgresMemoryStore:
         # 한 문장이라 autocommit 에서도 함께 지워지거나 함께 남는다 — 기록만 고아로 남지 않는다
         with self._conn.cursor() as cursor:
             cursor.execute(
-                "WITH gone AS (DELETE FROM memory_tombstones WHERE entry_id = ANY(%s)) "
+                "WITH gone AS (DELETE FROM memory_tombstones WHERE entry_id = ANY(%s)), "
+                "unjudged AS (DELETE FROM memory_judgments WHERE entry_id = ANY(%s)) "
                 "DELETE FROM memory_entries WHERE entry_id = ANY(%s)",
-                (ids, ids),
+                (ids, ids, ids),
             )
             return cursor.rowcount
 
@@ -349,4 +443,9 @@ class PostgresMemoryStore:
         self._conn.close()
 
 
-__all__ = ["APPEND_ONLY_MESSAGE", "TOMBSTONES_APPEND_ONLY_MESSAGE", "PostgresMemoryStore"]
+__all__ = [
+    "APPEND_ONLY_MESSAGE",
+    "JUDGMENTS_APPEND_ONLY_MESSAGE",
+    "TOMBSTONES_APPEND_ONLY_MESSAGE",
+    "PostgresMemoryStore",
+]
