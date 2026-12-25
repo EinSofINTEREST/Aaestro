@@ -145,9 +145,9 @@ def _module_loader_failure(tmp_path: Path, kind: str) -> AaestroError:
             "promptsets/researcher@0.1.0",
         ),
         "memoryset": (
-            "memorysets/agent-longterm/0.1.0/memoryset.yaml",
+            "memorysets/agent-longterm/0.2.0/memoryset.yaml",
             MemorysetLoader,
-            "memorysets/agent-longterm@0.1.0",
+            "memorysets/agent-longterm@0.2.0",
         ),
     }[kind]
     shutil.copytree(REPO_ROOT / "tests" / "fixtures" / "modules" / "modules", tmp_path / "modules")

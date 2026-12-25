@@ -848,13 +848,14 @@ class DeployValidator:
         return findings
 
     def _check_memory_attachments(self, topologies: Sequence[GraphTopology]) -> list[Finding]:
-        """memory 부착 선언이 memoryset 정책과 맞는지 (#467, 09 Attachment 4 · Compaction 4).
+        """memory 부착 선언이 memoryset 정책과 맞는지 (#467, 09 Attachment 4 · Curation 4).
 
         - 그룹 · 그래프가 부착한 ref 가 해석되는지 (manifest 의 ref 는 module_refs 가 본다)
         - 부착 위치 (local · group · global · run) 가 memoryset 의 `spec.scope` 와 같은지
-        - service 그래프가 부착한 run scope memoryset 이 compaction 을 선언하는지
+        - service 그래프가 부착한 run scope memoryset 이 curation 을 선언하는지
+        - curation 질문이 해석되고 (``MOD_001``) predicate 인지 (``MOD_003``)
 
-        해석되지 않은 ref 는 scope · compaction 검사를 건너뛴다 — 같은 결함을 두 번 보고하지 않는다.
+        해석되지 않은 ref 는 scope · curation 검사를 건너뛴다 — 같은 결함을 두 번 보고하지 않는다.
         """
         findings: list[Finding] = []
         for name, manifest in self.manifests.items():
@@ -879,7 +880,7 @@ class DeployValidator:
                 self._check_attachments(MemoryScope.RUN, spaces, owner, report_unresolved=True)
             )
             if topology.spec.mode is GraphMode.SERVICE:
-                findings.extend(self._check_service_compaction(spaces, owner))
+                findings.extend(self._check_service_curation(spaces, owner))
         return findings
 
     def _check_attachments(
@@ -919,26 +920,49 @@ class DeployValidator:
                         details=details,
                     )
                 )
+            problem = self._curation_problem(memoryset)
+            if problem is not None:
+                code, message = problem
+                findings.append(
+                    Finding(check="memory_attachments", code=code, message=message, details=details)
+                )
         return findings
 
-    def _check_service_compaction(
+    def _curation_problem(self, memoryset: LoadedMemoryset) -> tuple[ErrorCode, str] | None:
+        """curation 질문이 decisionset 으로 해석되고 predicate 인지 — (코드, 메시지) 또는 None."""
+        curation = memoryset.manifest.spec.curation
+        if curation is None:
+            return None
+        if curation.decisionset_ref not in self.resolvable_refs:
+            return ErrorCode.MOD_001, "curation question decisionset cannot be resolved"
+        loaded = self.decisionsets.get(curation.decisionset_ref)
+        if loaded is None:
+            return None  # 게시됐는데 읽지 못한 것은 호출자가 finding 으로 보고한다
+        declared = loaded.questions.get(curation.question_name)
+        if declared is None:
+            return ErrorCode.MOD_001, "curation question is not declared in the decisionset"
+        if declared.kind is not QuestionKind.PREDICATE:
+            return ErrorCode.MOD_003, "curation needs a predicate question"
+        return None
+
+    def _check_service_curation(
         self, spaces: Sequence[MemorySpaceRef], owner: dict[str, str]
     ) -> list[Finding]:
-        """상주 그래프의 run scope 는 compaction 없이는 무한 성장한다 (09 Compaction 4)."""
+        """상주 그래프의 run scope 는 curation 없이는 무한 성장한다 (09 Curation 3)."""
         findings = []
         for space in spaces:
             memoryset = self.memorysets.get(space.ref)
             # scope 가 다른 memoryset 은 부착 위치 검사가 이미 보고했다
             if memoryset is None or memoryset.scope is not MemoryScope.RUN:
                 continue
-            if memoryset.declares_compaction:
+            if memoryset.declares_curation:
                 continue
             findings.append(
                 Finding(
                     check="memory_attachments",
                     code=ErrorCode.MOD_003,
                     message=(
-                        "service graph attaches a run scope memoryset without compaction: "
+                        "service graph attaches a run scope memoryset without curation: "
                         f"{space.ref}"
                     ),
                     details={**owner, "module_ref": space.ref},

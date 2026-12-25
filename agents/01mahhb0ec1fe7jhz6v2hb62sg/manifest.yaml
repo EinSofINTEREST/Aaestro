@@ -3,7 +3,7 @@ kind: Agent
 metadata:
   name: 01mahhb0ec1fe7jhz6v2hb62sg
   display_name: writer
-  version: 0.4.1
+  version: 0.4.2
   group: research
   description: 수집된 근거를 보고서로 정리하는 에이전트
 
@@ -19,7 +19,7 @@ spec:
 
   memory:
     spaces:
-      - ref: memorysets/agent-longterm@0.1.0
+      - ref: memorysets/agent-longterm@0.2.0
         as: longterm
 
 

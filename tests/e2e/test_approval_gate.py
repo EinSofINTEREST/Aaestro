@@ -56,20 +56,20 @@ def gated_topology() -> GraphTopology:
                 "nodes": [
                     {
                         "id": "planner",
-                        "agent": f"agents/{PLANNER}@0.4.0",
+                        "agent": f"agents/{PLANNER}@0.4.1",
                         "input_map": {"query": "state.query"},
                         "output_map": {"plan": "output.plan"},
                     },
                     {
                         "id": "researcher",
-                        "agent": f"agents/{RESEARCHER}@0.4.0",
+                        "agent": f"agents/{RESEARCHER}@0.4.1",
                         "approval": "before",
                         "input_map": {"plan": "state.plan"},
                         "output_map": {"findings": "output.findings"},
                     },
                     {
                         "id": "writer",
-                        "agent": f"agents/{WRITER}@0.4.1",
+                        "agent": f"agents/{WRITER}@0.4.2",
                         "input_map": {"findings": "state.findings"},
                         "output_map": {"report": "output.report"},
                     },

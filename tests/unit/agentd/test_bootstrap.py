@@ -363,7 +363,7 @@ async def test_startup_registers_memory_search_for_agents_with_memory():
     from aaestro.memory.tool import MEMORY_SEARCH_TOOL
 
     manifest = manifest_with(
-        memory={"spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm"}]}
+        memory={"spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm"}]}
     )
 
     result = await bootstrap(manifest).run()

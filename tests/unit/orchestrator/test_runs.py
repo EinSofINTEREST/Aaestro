@@ -621,7 +621,7 @@ async def test_close_keeps_logging_when_the_store_lookup_fails(parts, monkeypatc
 async def test_a_submitted_mission_records_the_participation_snapshot_first(parts):
     """제출의 첫 기록이 스냅샷을 남긴다 — 빠지면 빈 스냅샷이 고정되고 뒤의 기록은 채우지 못한다."""
     store, _, submitter, _, _ = parts
-    spaces = {"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}
+    spaces = {"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}
     mission = make_mission(memory={"spaces": [spaces]})
     runs = RunService(
         catalog=FakeCatalog({mission.metadata.name: mission}),
@@ -636,7 +636,7 @@ async def test_a_submitted_mission_records_the_participation_snapshot_first(part
 
     found = store.get(record.run_id)
     assert found.status == "completed", "드라이버의 뒤 기록까지 지난 뒤에도"
-    assert dict(found.memory_spaces) == {"scratch": "memorysets/run-scratch@0.1.0"}
+    assert dict(found.memory_spaces) == {"scratch": "memorysets/run-scratch@0.2.0"}
     assert found.agents == (PLANNER, RESEARCHER)
     assert found.graph_version == mission.metadata.version
 

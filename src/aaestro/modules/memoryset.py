@@ -1,6 +1,6 @@
 """Memoryset schema and loader.
 
-메모리 space 정책(scope, 인덱스, 보존, recall) 선언 모듈. 정책만 담고
+메모리 space 정책(scope, 인덱스, 정리, recall) 선언 모듈. 정책만 담고
 권한(누가 접근하는가)은 부착 위치가 결정한다.
 """
 
@@ -90,31 +90,34 @@ class IndexSpec(BaseModel):
     hybrid: HybridSpec = Field(default_factory=HybridSpec)
 
 
-class CompactionSpec(BaseModel):
-    """Compaction policy — raw entries collapse into summaries."""
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    trigger_entries: int = Field(gt=0)
-    strategy: Literal["summarize"] = "summarize"
-    keep_kinds: tuple[MemoryKind, ...] = (MemoryKind.FACT, MemoryKind.SUMMARY)
+# 정리 판정 질문 ``decisionsets/{name}@{semver}#{question}`` — 에이전트 밖의 모듈이라 전체 ref
+CURATION_QUESTION_PATTERN = r"^decisionsets/[a-z0-9]+(?:-[a-z0-9]+)*@\d+\.\d+\.\d+#[a-z][a-z0-9_]*$"
 
 
-class RetentionSpec(BaseModel):
-    """Retention policy.
+class CurationSpec(BaseModel):
+    """Curation policy — the decision model decides which entries are kept.
 
-    보존 정책 — 영구 스코프는 ttl 또는 compaction 중 하나 이상을 선언해야 한다.
+    정리 정책 — 기억에 TTL 은 없고, 지울 기억은 결정 모델의 판정 (predicate) 이 정한다.
+    provider · 모드는 Memory Service 설정이 정한다.
     """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    ttl_days: int | None = Field(default=None, gt=0)
-    compaction: CompactionSpec | None = None
+    trigger_entries: int = Field(gt=0, strict=True)
+    keep_kinds: tuple[MemoryKind, ...]
+    question: str = Field(pattern=CURATION_QUESTION_PATTERN)
+    grace_days: int = Field(default=7, gt=0, strict=True)
+    max_tombstones_per_pass: int = Field(default=50, gt=0, strict=True)
 
     @property
-    def is_declared(self) -> bool:
-        """보존 정책이 실제로 선언되었는지."""
-        return self.ttl_days is not None or self.compaction is not None
+    def decisionset_ref(self) -> str:
+        """질문이 든 decisionset ref."""
+        return self.question.partition("#")[0]
+
+    @property
+    def question_name(self) -> str:
+        """decisionset 안의 질문 이름."""
+        return self.question.partition("#")[2]
 
 
 # Memory Service 검색 요청의 k 상한 — 융합은 space 당 vector k + lexical k 개 후보를 만든다.
@@ -140,17 +143,15 @@ class MemorysetSpec(BaseModel):
 
     scope: MemoryScope
     index: IndexSpec
-    retention: RetentionSpec = Field(default_factory=RetentionSpec)
+    curation: CurationSpec | None = None
     recall: RecallSpec = Field(default_factory=RecallSpec)
 
     @model_validator(mode="after")
-    def _persistent_scopes_declare_retention(self) -> MemorysetSpec:
-        """영구 스코프는 보존 정책 필수 — 무한 성장 방지 (09 Compaction 5)."""
+    def _persistent_scopes_declare_curation(self) -> MemorysetSpec:
+        """영구 스코프는 정리 정책 필수 — 무한 성장 방지."""
         persistent = {MemoryScope.LOCAL, MemoryScope.GROUP, MemoryScope.GLOBAL}
-        if self.scope in persistent and not self.retention.is_declared:
-            raise ValueError(
-                f"scope '{self.scope}' requires a retention policy (ttl_days or compaction)"
-            )
+        if self.scope in persistent and self.curation is None:
+            raise ValueError(f"scope '{self.scope}' requires a curation policy")
         return self
 
 
@@ -189,9 +190,9 @@ class LoadedMemoryset(BaseModel):
         return self.manifest.spec.scope
 
     @property
-    def declares_compaction(self) -> bool:
-        """compaction 선언 여부 — service 그래프의 run scope 에서 필수."""
-        return self.manifest.spec.retention.compaction is not None
+    def declares_curation(self) -> bool:
+        """curation 선언 여부 — service 그래프의 run scope 에서 필수."""
+        return self.manifest.spec.curation is not None
 
 
 class MemorysetLoader:

@@ -2,7 +2,7 @@ apiVersion: aaestro/v1
 kind: Group
 metadata:
   name: research
-  version: 0.1.0
+  version: 0.1.1
   description: 리서치 도메인 에이전트 그룹
 
 spec:
@@ -17,7 +17,7 @@ spec:
 
   memory:
     spaces:
-      - ref: memorysets/domain-knowledge@0.1.0
+      - ref: memorysets/domain-knowledge@0.2.0
         as: knowledge
         mode: rw
 

@@ -197,7 +197,7 @@ spec:
     schema: aaestro.graphs.schemas:ResearchState
   memory:
     spaces:
-      - {ref: "memorysets/run-scratch@0.1.0", as: scratch}
+      - {ref: "memorysets/run-scratch@0.2.0", as: scratch}
   nodes:
     - {id: a, agent: "agents/{echo}@0.1.0"}
   edges:
@@ -211,7 +211,7 @@ def _graph_text(name: str, *, with_space: bool) -> str:
     if with_space:
         return text
     return text.replace(
-        '  memory:\n    spaces:\n      - {ref: "memorysets/run-scratch@0.1.0", as: scratch}\n', ""
+        '  memory:\n    spaces:\n      - {ref: "memorysets/run-scratch@0.2.0", as: scratch}\n', ""
     )
 
 

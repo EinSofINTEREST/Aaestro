@@ -42,8 +42,8 @@ def group(name: str, spaces: list[dict[str, object]]) -> GroupManifest:
     )
 
 
-LOCAL = {"spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm"}]}
-GROUP_SPACES = [{"ref": "memorysets/domain-knowledge@0.1.0", "as": "knowledge", "mode": "rw"}]
+LOCAL = {"spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm"}]}
+GROUP_SPACES = [{"ref": "memorysets/domain-knowledge@0.2.0", "as": "knowledge", "mode": "rw"}]
 
 
 # --- 토큰 조립 ----------------------------------------------------------------

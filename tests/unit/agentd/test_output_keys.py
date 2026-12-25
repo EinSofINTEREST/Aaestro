@@ -149,7 +149,7 @@ def test_no_declaration_means_no_keys():
 async def test_the_same_agent_yields_different_keys_per_node():
     """#150 의 핵심 — 에이전트 단위 선언으로는 불가능했다.
 
-    planner 는 세 그래프에서 각각 plan/seen_ids/pending_spaces 를 낸다.
+    planner 는 그래프마다 노드별로 plan 또는 seen_ids 를 낸다.
     """
     per_node = {
         "planner": ("plan", "needs_research"),
@@ -245,7 +245,6 @@ def planner_manifest():
     [
         ("planner", ("plan", "needs_research")),
         ("classifier", ("seen_ids",)),
-        ("scanner", ("pending_spaces",)),
         (None, ()),
     ],
 )

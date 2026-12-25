@@ -652,7 +652,7 @@ async def test_an_iteration_hint_on_a_mission_fork_is_400(served_runs):
     assert runs.store.get("fork-1") is None
 
 
-SCRATCH = {"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}
+SCRATCH = {"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}
 
 
 def mission_with_spaces(*aliases: str):
