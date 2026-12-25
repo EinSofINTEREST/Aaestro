@@ -242,7 +242,7 @@ MEM_004: 조회 · 검색 실패 / 인덱스 손상 — 저장소의 읽기 쿼�
 
 VAL_001: 필수 필드 누락
 VAL_002: 필드 형식 오류 / 노드 `approval` 선언 위반 (`after` 노드의 게이트 이름 `<id>.approval` 과 겹치는 노드 id, `approval_timeout_s` 가
-         양수 · 유한이 아니거나 `approval` 없이 선언, 서브그래프 · decision 노드의 `approval`, 04 Node
+         양수 · 유한이 아니거나 `approval` 없이 선언, `on_reject` 를 `approval` 없이 · mission 그래프에 선언 (#998), 서브그래프 · decision 노드의 `approval`, 04 Node
          Approval) / 승인 결정 본문 위반 (`by` 규칙 위반, `reason` 1000자 초과 · 제어 문자, 게이트 id 형식, edit 의
          `state_patch` 가 fork 와 같은 검증을 어김) / 렌더할 수 없는 태스크 입력 — 너무 깊은 중첩, 출력할 수 없는 수,
          결과가 상한을 넘을 연산 (`details.kind: operation`), 템플릿의 글이 반복문으로 부풀어 렌더
@@ -540,6 +540,7 @@ Prometheus (`prometheus-client`) 사용. 표준 메트릭:
 | `canceled` | 취소 — 호출자 · 운영자 cancel 또는 drain 으로 실행되지 않거나 끊김 (실패 아님). 칸 대기 중 drain 거절 (`RT_005`) 은 어느 status 로도 세지 않는다 — 운영자 조작이라 `AgentHighFailureRate` 의 오탐이 된다 |
 | `halted` | service run 이 연속 실패 임계로 정지 (`GRAPH_005`) |
 | `stopped` | service run 이 drain 요청으로 정상 정지 |
+| `skipped` | service iteration 을 승인 게이트의 반려 · 만료로 건너뜀 (`on_reject: skip_iteration`, #998) — 실패가 아니다. `failure_streak` 을 올리지도 초기화하지도 않는다 |
 
 
 **`graph` 라벨의 출처** — 에이전트는 자신의 배선을 **가정하지 않지만**
@@ -588,12 +589,15 @@ aaestro_agent_health{agent, replica, deployment}        # Gauge: 1 healthy / 0 u
 # Orchestrator metrics
 aaestro_runs_active{graph, mode}                         # Gauge — mode: mission|service
 aaestro_runs_total{graph, mode, status}
-aaestro_approval_decisions_total{graph, verdict}         # verdict: approve|reject|edit|drained|timeout — 승인 게이트 결정 (#362, 만료 timeout 은 #1004). 기동 때 0 으로 노출하지 않는다
+aaestro_approval_decisions_total{graph, verdict}         # verdict: approve|reject|edit|drained|timeout — 승인 게이트 결정 (#362, 만료 timeout 은 #1004). 기동 때 0 으로 노출하지 않는다. 회차를 건너뛰는 게이트 (#998) 의 반려 · 만료도 reject · timeout 이다
 aaestro_node_duration_seconds{graph, node_id}
 aaestro_checkpoint_operations_total{operation, status}   # save = aput · aput_writes, load = aget_tuple (orchestrator/checkpoint.py instrument_checkpointer). operation × failed 는 기동 때 0 으로 먼저 노출 — CheckpointFailures 의 rate() 가 첫 실패를 놓치지 않게 (#858)
 
 # Service run metrics
 aaestro_service_iterations_total{graph, status}          # Counter — iteration 단위. halted 는 그래프의 첫 iteration 결과를 기록할 때 0 으로 먼저 노출 (#858 — 재시작 뒤 정지를 increase() 가 보게. 시작 직후 노출은 ServiceRunStalled 오탐)
+                                                         #   skipped 는 on_reject: skip_iteration 게이트의 반려 · 만료로 건너뛴 회차 — 결정이 이긴 쪽만 한 번 센다 (#998).
+                                                         #   ServiceRunStalled 는 status 를 합산하므로 건너뛴 회차도 진행으로 본다 — 계속 건너뛰는 게이트는
+                                                         #   increase(aaestro_service_iterations_total{status="skipped"}[1h]) 와 approval_decisions 의 reject · timeout 으로 본다
 aaestro_service_idle_delay_seconds{graph}                # Gauge — 현재 idle backoff
 
 # Graph state compaction ([04-module-system.md](04-module-system.md) State Compaction)

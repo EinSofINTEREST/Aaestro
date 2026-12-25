@@ -138,7 +138,9 @@ class NodeSpec(BaseModel):
     approval: Literal["before", "after"] | None = None
     """있으면 실행 전 (``before``) 또는 출력 병합 전 (``after``) 사람의 결정을 기다린다 (#362)."""
     approval_timeout_s: float | None = Field(default=None, gt=0, allow_inf_nan=False)
-    """결정 대기 만료 — 스키마만 받는다. 만료 처리는 아직 없다."""
+    """결정 대기 만료 (#1004) — 지나면 게이트를 ``timeout`` 으로 닫는다."""
+    on_reject: Literal["stop", "skip_iteration"] | None = None
+    """반려 · 만료된 게이트의 처리 (#998) — 생략하면 ``stop``. ``skip_iteration`` 은 service 만."""
 
     @field_validator("retry")
     @classmethod
@@ -178,6 +180,8 @@ class NodeSpec(BaseModel):
             raise ValueError("subgraph or decision node must not declare 'input_budget'")
         if self.approval_timeout_s is not None and self.approval is None:
             raise ValueError("'approval_timeout_s' requires 'approval'")
+        if self.on_reject is not None and self.approval is None:
+            raise ValueError("'on_reject' requires 'approval'")
         if self.approval is not None and (self.graph is not None or self.decision is not None):
             raise ValueError("subgraph or decision node must not declare 'approval'")
         if self.decision is not None:
@@ -189,6 +193,11 @@ class NodeSpec(BaseModel):
             if self.model is not None:
                 raise ValueError("decision node must not declare 'model'")
         return self
+
+    @property
+    def skips_iteration(self) -> bool:
+        """반려 · 만료가 run 을 멈추지 않고 그 service 회차만 건너뛰는가 (#998)."""
+        return self.on_reject == "skip_iteration"
 
     @property
     def is_subgraph(self) -> bool:
@@ -469,6 +478,12 @@ class GraphSpec(BaseModel):
         if self.mode is GraphMode.SERVICE and self.feedback is not None:
             # 첫 단계는 mission 전용 — service iteration 경계의 신호 자리는 정하지 않았다
             raise ValueError("'feedback' is only valid in mission mode")
+        skipping = [i for i, node in enumerate(self.nodes) if node.skips_iteration]
+        if self.mode is GraphMode.MISSION and skipping:
+            # mission 에는 건너뛸 회차가 없다 — 반려는 run 을 멈춘다
+            raise ValueError(
+                f"'on_reject: skip_iteration' is only valid in service mode (node index {skipping})"
+            )
         ids = {node.id for node in self.nodes}
         taken = [
             index

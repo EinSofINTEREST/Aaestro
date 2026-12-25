@@ -27,7 +27,7 @@ from aaestro.core.manifest import MEMORY_ALIAS_CHARS
 from aaestro.core.topology import GraphMode
 from aaestro.orchestrator.checkpoint import durable_checkpointer
 from aaestro.orchestrator.models import with_recorded_overrides
-from aaestro.orchestrator.run import RunStatus, run_refused
+from aaestro.orchestrator.run import RunStatus, SlotReservation, run_refused
 from aaestro.orchestrator.runstore import (
     RESUMING_VERDICTS,
     WAITING_HUMAN,
@@ -37,7 +37,7 @@ from aaestro.orchestrator.runstore import (
     participation,
     refuse_version_drift,
 )
-from aaestro.orchestrator.telemetry import OrchestratorTelemetry
+from aaestro.orchestrator.telemetry import STATUS_SKIPPED, OrchestratorTelemetry
 from aaestro.resilience import cancel_all_and_wait, outlast_thread
 from aaestro.runtime.deployments import DeploymentStatus
 
@@ -180,6 +180,13 @@ def _decision_refused(message: str, *, field: str) -> AaestroError:
         code=ErrorCode.VAL_002,
         message=message,
         details={"field": field},
+    )
+
+
+def skips_iteration(topology: GraphTopology, node_id: str) -> bool:
+    """반려 · 만료된 이 게이트가 run 을 멈추지 않고 그 service 회차만 건너뛰는가 (#998)."""
+    return topology.spec.mode is GraphMode.SERVICE and any(
+        node.id == node_id and node.skips_iteration for node in topology.spec.nodes
     )
 
 
@@ -421,8 +428,9 @@ class RunService:
 
         결정 대기 (``waiting_human``) 중인 run 의 게이트에 결정을 내립니다. ``approve`` ·
         ``edit`` 는 같은 checkpoint thread 를 이어 그 노드부터 돌리고 (앞 노드는 다시 돌지
-        않는다), ``reject`` 는 run 을 ``stopped`` 로 끝냅니다. ``edit`` 의 patch 는 결정을
-        기록하기 **전에** 검증합니다.
+        않는다), ``reject`` 는 run 을 ``stopped`` 로 끝냅니다 — 게이트 노드가 ``on_reject:
+        skip_iteration`` 인 service 는 그 회차만 건너뛰고 다음 회차로 갑니다 (#998). ``edit`` 의
+        patch 는 결정을 기록하기 **전에** 검증합니다.
         결정은 저장소의 조건부 갱신이라 같은 게이트의 동시 결정은 하나만 이깁니다.
 
         Raises:
@@ -446,7 +454,8 @@ class RunService:
         current = self.catalog.graph(record.graph)
         refuse_version_drift(record, current)
         topology = with_recorded_overrides(current, record.model_overrides)
-        resumed = verdict in RESUMING_VERDICTS
+        skipped = verdict == "reject" and skips_iteration(topology, node_id)
+        resumed = verdict in RESUMING_VERDICTS or skipped
         if resumed:
             deployment_id = record.deployment_id or self._sole_ready_deployment(record)
             if patch:
@@ -459,6 +468,7 @@ class RunService:
             decided_at=lease.clock(),
             reason=reason,
             patched_fields=tuple(sorted(patch)),
+            skipped=skipped,
         )
         # 결정을 쓰기 전에 슬롯을 잡는다 — 확인만 하면 결정 뒤 재개가 잡기 전에 다른 결정 · 제출이
         # 가져가 기록된 결정이 실패로 끝난다. 재개의 핸들이 이어받고, 그 전에 끝나면 (결정 패배 ·
@@ -484,36 +494,18 @@ class RunService:
                 raise _not_waiting(record)
             # 기록된 결정은 되돌릴 수 없다 — 배포 채우기가 실패해도 감사 로그 · 메트릭은 먼저 남긴다
             self._decided(record, node_id, gate_id, decision, attempt, requested_by=requested_by)
-            if reservation is not None and not record.deployment_id:
-                _, late = await outlast_thread(
-                    self._pin, run_id, topology, {}, deployment_id, attempt=attempt
+            if reservation is not None:
+                answer = {"verdict": verdict, "patch": patch}
+                late = await self._carry_on(
+                    record,
+                    topology,
+                    until=until,
+                    attempt=attempt,
+                    deployment_id=deployment_id,
+                    reservation=reservation,
+                    command=None if skipped else Command(resume=answer),
                 )
                 canceled = canceled or late
-            if reservation is not None:
-                self.results.pop(run_id, None)
-                answer = {"verdict": verdict, "patch": patch}
-                if topology.spec.mode is GraphMode.SERVICE:
-                    # service 는 대기한 iteration 을 잇고 루프로 돌아간다 — 슬롯은 핸들이 이어받는다
-                    await self.submitter.continue_service(
-                        topology,
-                        run_id,
-                        lease_until=until,
-                        command=Command(resume=answer),
-                        reservation=reservation,
-                    )
-                else:
-                    self._drive(
-                        run_id,
-                        lambda: self.submitter.resume(
-                            topology,
-                            run_id,
-                            lease_until=until,
-                            command=Command(resume=answer),
-                            reservation=reservation,
-                        ),
-                        attempt,
-                    )
-                    self.drivers[run_id].add_done_callback(lambda _: reservation.release())
         except BaseException:
             if reservation is not None:
                 reservation.release()
@@ -522,6 +514,53 @@ class RunService:
         if canceled:
             raise asyncio.CancelledError
         return decision
+
+    async def _carry_on(
+        self,
+        record: RunRecord,
+        topology: GraphTopology,
+        *,
+        until: float,
+        attempt: int,
+        deployment_id: str,
+        reservation: SlotReservation,
+        command: Command[Any] | None,
+    ) -> bool:
+        """이긴 결정 뒤의 구동 — 사람의 결정과 만료의 건너뛰기가 같이 쓴다.
+
+        ``command`` 가 없으면 대기한 service 회차를 건너뛰고 다음 회차를 띄운다 (#998). 슬롯은
+        핸들이 이어받는다. 배포를 채우는 사이 온 취소는 True 로 돌려준다 — 부른 쪽이 올린다.
+        """
+        run_id = record.run_id
+        canceled = False
+        if not record.deployment_id:
+            _, canceled = await outlast_thread(
+                self._pin, run_id, topology, {}, deployment_id, attempt=attempt
+            )
+        self.results.pop(run_id, None)
+        if topology.spec.mode is GraphMode.SERVICE:
+            # service 는 대기한 iteration 을 잇거나 건너뛰고 루프로 돌아간다
+            await self.submitter.continue_service(
+                topology,
+                run_id,
+                lease_until=until,
+                command=command,
+                reservation=reservation,
+            )
+        else:
+            self._drive(
+                run_id,
+                lambda: self.submitter.resume(
+                    topology,
+                    run_id,
+                    lease_until=until,
+                    command=command,
+                    reservation=reservation,
+                ),
+                attempt,
+            )
+            self.drivers[run_id].add_done_callback(lambda _: reservation.release())
+        return canceled
 
     async def drain(self, run_id: str) -> RunRecord:
         """Ask a run to stop — a run parked on an approval gate stops right away (#362).
@@ -576,9 +615,12 @@ class RunService:
         """Close every approval gate whose ``approval_timeout_s`` has passed (#1004).
 
         마감 (``Gate.deadline``) 이 지난 대기 게이트를 ``timeout`` 결정 (``decided_by:
-        system:timeout``) 으로 닫고 run 을 ``stopped`` 로 끝냅니다. 닫기는 저장소의 조건부 갱신
-        (``decide``) 이라 사람의 결정 · 다른 control plane 의 훑기와 겹쳐도 하나만 이기고, 진 쪽은
-        조용히 넘어갑니다. 한 run 의 기록 실패는 WARN 으로 남기고 나머지 run 을 계속 훑습니다.
+        system:timeout``) 으로 닫고 run 을 ``stopped`` 로 끝냅니다. 게이트 노드가 ``on_reject:
+        skip_iteration`` 인 service 는 슬롯을 먼저 잡고 닫은 뒤 사람의 반려와 같은 길로 다음
+        회차를 띄웁니다 — 슬롯이 없으면 닫지 않고 다음 주기에 다시 훑습니다 (#998). 닫기는 저장소의
+        조건부 갱신 (``decide``) 이라 사람의 결정 · 다른 control plane 의 훑기와 겹쳐도 하나만
+        이기고, 진 쪽은 조용히 넘어갑니다. 한 run 의 기록 실패는 WARN 으로 남기고 나머지 run 을
+        계속 훑습니다.
 
         Returns:
             이번 훑기가 닫은 게이트 수.
@@ -595,9 +637,21 @@ class RunService:
                 continue
             if gate.deadline > now:
                 continue
-            decision = GateDecision(verdict="timeout", decided_by=TIMEOUT_DECIDER, decided_at=now)
             attempt = self._attempts.get(record.run_id, 0)  # 닫기 전에 잰다 (`_close_local`)
+            reservation = None
             try:
+                skipping = self._skipping(record, gate.node_id)
+                until = 0.0
+                if skipping is not None:
+                    # 사람의 반려와 같은 순서 — 닫기 전에 슬롯을 잡는다 (없으면 GRAPH_001)
+                    reservation = self.submitter.manager.reserve(skipping[0])
+                    until = lease.until()
+                decision = GateDecision(
+                    verdict="timeout",
+                    decided_by=TIMEOUT_DECIDER,
+                    decided_at=now,
+                    skipped=skipping is not None,
+                )
                 # 닫힌 뒤 끊기면 다음 훑기는 그 run 을 고르지 않는다 — 세고 나서 취소를 올린다
                 won, canceled = await outlast_thread(
                     self.store.decide,
@@ -605,8 +659,24 @@ class RunService:
                     gate.gate_id,
                     decision,
                     owner=lease.owner,
-                    lease_until=0.0,
+                    lease_until=until,
                 )
+                if won:
+                    self._decided(
+                        record, gate.node_id, gate.gate_id, decision, attempt, requested_by="system"
+                    )
+                    closed += 1
+                    if skipping is not None and reservation is not None:
+                        late = await self._carry_on(
+                            record,
+                            skipping[0],
+                            until=until,
+                            attempt=attempt,
+                            deployment_id=skipping[1],
+                            reservation=reservation,
+                            command=None,
+                        )
+                        canceled = canceled or late
             except AaestroError as err:
                 log.warning(
                     "approval gate expiry not recorded",
@@ -617,14 +687,28 @@ class RunService:
                     error_code=err.code,
                 )
                 continue
-            if won:
-                self._decided(
-                    record, gate.node_id, gate.gate_id, decision, attempt, requested_by="system"
-                )
-                closed += 1
+            finally:
+                # 진 닫기 · 실패한 구동의 예약 — 핸들로 넘어갔으면 아무것도 하지 않는다
+                if reservation is not None:
+                    reservation.release()
             if canceled:
                 raise asyncio.CancelledError
         return closed
+
+    def _skipping(self, record: RunRecord, node_id: str) -> tuple[GraphTopology, str] | None:
+        """만료로 그 회차를 건너뛸 게이트면 이어갈 토폴로지와 배포 — 아니면 None (#998).
+
+        선언은 카탈로그의 그래프에 있다 — 읽지 못하거나 버전이 바뀌었으면 (``GRAPH_006``) 올려서
+        닫지 않는다. 선언을 모른 채 닫으면 건너뛸 run 을 멈출 수 있다.
+        """
+        if record.mode != str(GraphMode.SERVICE):
+            return None  # mission 의 반려는 늘 run 을 멈춘다 — 카탈로그를 읽지 않는다
+        current = self.catalog.graph(record.graph)
+        if not skips_iteration(current, node_id):
+            return None
+        refuse_version_drift(record, current)
+        topology = with_recorded_overrides(current, record.model_overrides)
+        return topology, record.deployment_id or self._sole_ready_deployment(record)
 
     async def _sweep_gates(self) -> None:
         """`expire_gates` 를 주기마다 돌린다 — 한 번의 실패가 태스크를 끝내지 않는다."""
@@ -670,14 +754,18 @@ class RunService:
             submitted_by=record.submitted_by,
             requested_by=requested_by,
         )
-        if decision.verdict not in RESUMING_VERDICTS:
+        if not decision.resumes:
             self._close_local(record.run_id, attempt)
         metrics = self.submitter.metrics
         if metrics is None:
             return
         telemetry = OrchestratorTelemetry(metrics, graph=record.graph, mode=GraphMode(record.mode))
         telemetry.approval_decided(verdict=decision.verdict)
-        if decision.verdict not in RESUMING_VERDICTS:
+        if decision.skipped:
+            # 건너뛴 회차는 결정한 쪽이 한 번 센다 — 결정이 원자적이라 이긴 쪽 하나뿐이다
+            telemetry.expose_halted()
+            telemetry.iteration_finished(status=STATUS_SKIPPED)
+        elif not decision.resumes:
             telemetry.run_closed(status=str(RunStatus.STOPPED))
 
     def _close_local(self, run_id: str, attempt: int) -> None:

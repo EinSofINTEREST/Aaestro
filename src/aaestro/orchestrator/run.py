@@ -1023,6 +1023,7 @@ class ServiceRunner:
         pending_boundary: int | None = None,
         from_checkpoint: bool = False,
         command: Any = None,
+        skipped: bool = False,
     ) -> RunHandle:
         """Run the service loop until drained, halted, parked, or bounded.
 
@@ -1043,6 +1044,8 @@ class ServiceRunner:
             command: 첫 iteration 에 넘길 승인 결정 (``Command(resume=...)``) — 대기한 iteration 의
                 thread 를 게이트 노드부터 잇는다 (#1003). ``initial_state`` 는 그 iteration 이
                 실패하면 재시도할 입력이다.
+            skipped: 앞 회차를 승인 게이트의 반려 · 만료로 건너뛰었다 (#998) — 첫 회차 전에 idle
+                backoff 를 한 단계 올린다. 그 뒤 작업을 찾은 회차는 평소처럼 backoff 를 되돌린다.
 
         Returns:
             The same handle, with terminal status recorded — 승인 게이트에서 멈췄으면
@@ -1058,6 +1061,7 @@ class ServiceRunner:
                 pending_boundary,
                 from_checkpoint,
                 command,
+                skipped,
             )
 
         if self._lease is None or self._store is None:
@@ -1160,6 +1164,7 @@ class ServiceRunner:
         pending_boundary: int | None,
         from_checkpoint: bool = False,
         command: Any = None,
+        skipped: bool = False,
     ) -> RunHandle:
         """`run` 의 iteration 루프 — 임대 갱신과 분리해 그 취소를 한 곳에서 가른다."""
         # 첫 입력도 회차 출력 · 재개와 같은 함수로 거른다 — 카운트가 실린 입력이 첫 회차와
@@ -1174,6 +1179,10 @@ class ServiceRunner:
         # 다음 iteration 입력의 (출처, 시도) — 노드 task_id 의 범위다 (#743). 첫 값은 핸들의 것:
         # 임대 만료로 가져간 재개면 죽은 소유자가 쓰던 값이라 같은 task_id 로 그 실행에 합류한다
         origin = (handle.origin_iteration, handle.origin_attempt)
+        if skipped:
+            # 건너뛴 회차 뒤 — 같은 입력으로 같은 게이트를 곧바로 다시 묻지 않게 쉰다 (#998).
+            # drain 은 쉰 뒤 첫 경계가 본다: 건너뛰기에는 마저 돌릴 승인된 회차가 없다
+            idle_streak = await self._back_off(idle_streak)
 
         # 결정 뒤 이어가기 (command) 는 승인된 회차를 drain 과 무관하게 끝낸다 — 시작 전에
         # drain 을 보고 빠지면 stopped service run 은 재개할 수 없어 그 결정이 사라진다
@@ -1332,7 +1341,10 @@ class ServiceRunner:
         """작업이 없으면 backoff 하고, 작업을 찾으면 backoff 를 리셋한다."""
         if is_idle is None or not is_idle(state):
             return 0
+        return await self._back_off(idle_streak)
 
+    async def _back_off(self, idle_streak: int) -> int:
+        """backoff 를 한 단계 쉬고 다음 단계를 돌려준다."""
         delay = self._service.idle.delay_for(idle_streak)
         self.delays.append(delay)
         if self._telemetry is not None:

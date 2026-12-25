@@ -216,6 +216,39 @@ def test_a_decision_on_a_gate_that_is_not_pending_fails(store, case):
     assert store.decisions("run-1") == ()
 
 
+@pytest.mark.parametrize("kind", ["reject", "timeout"])
+def test_a_skipping_decision_keeps_the_run_and_moves_it_to_the_next_try(store, kind):
+    """#998 — 건너뛰기는 run 을 잇고 기록을 다음 회차 · 같은 입력의 다음 시도로 옮긴다."""
+    running(store, mode="service", iteration=4, origin_iteration=3, origin_attempt=1)
+    store.park("run-1", OWNER, gate())
+    decision = verdict(kind, skipped=True)
+
+    assert store.decide("run-1", "g1", decision, owner="proc-b", lease_until=LATER)
+
+    record = store.get("run-1")
+    assert (record.status, record.owner, record.lease_until) == ("running", "proc-b", LATER)
+    assert (record.iteration, record.origin_iteration, record.origin_attempt) == (5, 3, 2)
+    [entry] = store.decisions("run-1")
+    assert entry.decision == decision and entry.decision.skipped
+
+
+def test_a_reject_that_does_not_skip_stops_the_run_where_it_waited(store):
+    running(store, mode="service", iteration=4)
+    store.park("run-1", OWNER, gate())
+
+    assert store.decide("run-1", "g1", verdict("reject"), owner="proc-b", lease_until=LATER)
+
+    record = store.get("run-1")
+    assert (record.status, record.iteration, record.lease_until) == ("stopped", 4, 0.0)
+    assert not store.decisions("run-1")[0].decision.skipped
+
+
+@pytest.mark.parametrize("kind", ["approve", "edit", "drained"])
+def test_only_reject_or_timeout_can_skip(kind):
+    with pytest.raises(ValueError, match="only reject or timeout"):
+        verdict(kind, skipped=True)
+
+
 def test_only_one_decision_wins_a_gate(store):
     running(store)
     store.park("run-1", OWNER, gate())
@@ -475,6 +508,35 @@ def test_a_writable_store_migrates_an_old_database(tmp_path):
         assert store.park("run-1", OWNER, gate())
         assert store.decide("run-1", "g1", verdict(), owner=OWNER, lease_until=LATER)
         assert len(store.decisions("run-1")) == 1
+    finally:
+        store.close()
+
+
+def test_an_old_history_without_the_skip_column_reads_and_migrates(tmp_path):
+    """#998 — 건너뛰기 열이 없던 결정 표: 읽기 전용은 옛 행을 건너뛰지 않은 결정으로 읽고,
+    쓰는 저장소는 열을 더한다."""
+    path = tmp_path / "runs.db"
+    seeded = SqliteRunStore(path=path)
+    running(seeded, mode="service")
+    seeded.park("run-1", OWNER, gate())
+    seeded.decide("run-1", "g1", verdict("reject"), owner=OWNER, lease_until=LATER)
+    seeded.close()
+    with sqlite3.connect(path) as old:
+        old.execute("ALTER TABLE run_decisions DROP COLUMN skipped")
+
+    read_only = SqliteRunStore(path=path, read_only=True)
+    try:
+        assert not read_only.decisions("run-1")[0].decision.skipped
+    finally:
+        read_only.close()
+    store = SqliteRunStore(path=path)
+    try:
+        running(store, "run-2", mode="service")
+        assert store.park("run-2", OWNER, gate("g2"))
+        skipped = verdict("reject", skipped=True)
+        assert store.decide("run-2", "g2", skipped, owner=OWNER, lease_until=LATER)
+        assert store.decisions("run-2")[0].decision.skipped
+        assert not store.decisions("run-1")[0].decision.skipped
     finally:
         store.close()
 

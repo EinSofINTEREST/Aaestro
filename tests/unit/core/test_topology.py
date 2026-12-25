@@ -1117,6 +1117,47 @@ def test_service_graph_approval_is_accepted():
     assert topology.spec.nodes[0].approval == "before"
 
 
+# --- 반려 · 만료의 처리 (#998) ---------------------------------------------------
+
+
+def test_node_on_reject_defaults_to_stop():
+    node = NodeSpec.model_validate(_approval_node(approval="before"))
+
+    assert node.on_reject is None and not node.skips_iteration
+
+
+@pytest.mark.parametrize("kind", ["before", "after"])
+def test_service_on_reject_skip_iteration_is_accepted_on_both_gate_kinds(kind):
+    raw = service_dict(nodes=[_approval_node(approval=kind, on_reject="skip_iteration")])
+
+    topology = GraphTopology.model_validate(raw)
+
+    assert topology.spec.nodes[0].skips_iteration
+
+
+def test_node_on_reject_without_approval_is_rejected():
+    with pytest.raises(ValidationError, match="'on_reject' requires 'approval'"):
+        NodeSpec.model_validate(_approval_node(on_reject="stop"))
+
+
+def test_node_on_reject_unknown_value_is_rejected():
+    with pytest.raises(ValidationError):
+        NodeSpec.model_validate(_approval_node(approval="before", on_reject="retry"))
+
+
+def test_mission_on_reject_skip_iteration_is_rejected():
+    raw = mission_dict(nodes=[_approval_node(approval="before", on_reject="skip_iteration")])
+
+    with pytest.raises(ValidationError, match="only valid in service mode"):
+        GraphTopology.model_validate(raw)
+
+
+def test_mission_on_reject_stop_is_accepted():
+    raw = mission_dict(nodes=[_approval_node(approval="before", on_reject="stop")])
+
+    assert GraphTopology.model_validate(raw).spec.nodes[0].on_reject == "stop"
+
+
 # --- 피드백 수집 선언 (#1088) ---------------------------------------------------
 
 

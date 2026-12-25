@@ -82,7 +82,8 @@ CREATE TABLE IF NOT EXISTS run_decisions (
     decided_by     TEXT NOT NULL,
     reason         TEXT NOT NULL,
     patched_fields TEXT NOT NULL,
-    decided_at     REAL NOT NULL
+    decided_at     REAL NOT NULL,
+    skipped        INTEGER NOT NULL DEFAULT 0
 )
 """
 """승인 게이트의 결정 이력 (#1000) — 행은 ``decide`` 가 run 갱신과 한 트랜잭션에서만 남기고
@@ -90,6 +91,12 @@ CREATE TABLE IF NOT EXISTS run_decisions (
 것은 ``park`` 의 조건이 지킨다 — 그래서 이 표에는 유일 제약을 두지 않는다 (decide 의 삽입이 충돌로
 실패해 run 이 대기에 갇히지 않게). 순서는 삽입 순서 (``seq``) 다."""
 _DECISIONS_INDEX = "CREATE INDEX IF NOT EXISTS run_decisions_run ON run_decisions (run_id)"
+
+_ADDED_DECISION_COLUMNS: dict[str, tuple[str, Any]] = {
+    # 회차 건너뛰기가 없던 시절의 결정은 run 을 이었거나 끝냈다 (#998)
+    "skipped": ("INTEGER NOT NULL DEFAULT 0", 0),
+}
+"""결정 이력 표에 더해진 컬럼 — `_ADDED_COLUMNS` 와 같은 규칙."""
 
 _INHERITED_INDEX = (
     "CREATE INDEX IF NOT EXISTS inherited_spaces_by_space ON inherited_spaces (space_id)"
@@ -153,7 +160,9 @@ WAITING_HUMAN = "waiting_human"
 GATE_KINDS = frozenset({"before", "after"})
 VERDICTS = frozenset({"approve", "reject", "edit", "timeout", "drained"})
 RESUMING_VERDICTS = frozenset({"approve", "edit"})
-"""run 을 다시 ``running`` 으로 잇는 결정 — 나머지는 ``stopped`` 로 끝낸다."""
+"""대기한 회차를 그대로 잇는 결정 — ``GateDecision.resumes`` 가 건너뛰기와 함께 본다."""
+SKIPPING_VERDICTS = frozenset({"reject", "timeout"})
+"""``on_reject: skip_iteration`` 게이트에서 회차를 건너뛸 수 있는 결정 (#998)."""
 
 
 @dataclass(frozen=True)
@@ -204,11 +213,21 @@ class GateDecision:
     reason: str = ""
     patched_fields: tuple[str, ...] = ()
     """``edit`` 가 고친 state 필드 이름 — 값은 싣지 않는다."""
+    skipped: bool = False
+    """반려 · 만료가 run 을 끝내지 않고 그 service 회차만 건너뛰었다 (#998) — 게이트 노드의
+    ``on_reject`` 선언을 보고 결정을 내리는 쪽이 정한다."""
 
     def __post_init__(self) -> None:
         if self.verdict not in VERDICTS:
             raise ValueError("unknown gate verdict")
+        if self.skipped and self.verdict not in SKIPPING_VERDICTS:
+            raise ValueError("only reject or timeout can skip an iteration")
         object.__setattr__(self, "patched_fields", tuple(self.patched_fields))
+
+    @property
+    def resumes(self) -> bool:
+        """run 을 ``running`` 으로 두고 이긴 쪽이 임대를 쥐는가 — 아니면 ``stopped`` 로 끝낸다."""
+        return self.verdict in RESUMING_VERDICTS or self.skipped
 
 
 def drained_at(gate: Gate) -> GateDecision:
@@ -764,11 +783,15 @@ class InMemoryRunStore:
                 or existing.gate.gate_id != gate_id
             ):
                 return False
-            resumed = decision.verdict in RESUMING_VERDICTS
+            resumed = decision.resumes
+            step = 1 if decision.skipped else 0
             self._records[run_id] = RunRecord(
                 **{
                     **existing.__dict__,
                     "status": "running" if resumed else "stopped",
+                    # 건너뛴 회차의 다음 회차 · 같은 입력의 다음 시도 — 결정과 한 연산이다
+                    "iteration": existing.iteration + step,
+                    "origin_attempt": existing.origin_attempt + step,
                     # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 되살리지 않게
                     "owner": owner,
                     "lease_until": lease_until if resumed else 0.0,
@@ -861,6 +884,7 @@ class SqliteRunStore:
             self._conn.execute(_INHERITED_SCHEMA)
             self._conn.execute(_INHERITED_INDEX)
             self._conn.execute(_DECISIONS_SCHEMA)
+            _migrate(self._conn, "run_decisions", _ADDED_DECISION_COLUMNS)
             self._conn.execute(_DECISIONS_INDEX)
             self._has_inherited = self._has_decisions = True
         except sqlite3.Error as err:
@@ -1204,7 +1228,10 @@ class SqliteRunStore:
         lease_until: float,
     ) -> bool:
         """`decide` 의 본문 — 열린 트랜잭션 안에서 부른다 (`park` 의 drain 닫기도 쓴다)."""
-        resumed = decision.verdict in RESUMING_VERDICTS
+        resumed = decision.resumes
+        # 건너뛰기는 기록을 다음 회차 · 같은 입력의 다음 시도로 옮긴다 — 결정과 한 트랜잭션이라
+        # 구동이 뜨기 전에 끊겨도 재개가 건너뛴 회차를 다시 묻지 않는다 (#998)
+        step = 1 if decision.skipped else 0
         row = self._conn.execute(
             "SELECT pending_gate, pending FROM runs WHERE run_id = ?", (run_id,)
         ).fetchone()
@@ -1212,6 +1239,7 @@ class SqliteRunStore:
             """
             UPDATE runs SET status = ?, owner = ?, lease_until = ?,
                             pending_gate = '', pending = '{}',
+                            iteration = iteration + ?, origin_attempt = origin_attempt + ?,
                             transitions = transitions + 1, updated_at = ?
             WHERE run_id = ? AND status = ? AND pending_gate = ?
             """,
@@ -1220,6 +1248,8 @@ class SqliteRunStore:
                 # 거절 쪽도 소유자를 바꾼다 — 옛 소유자의 갱신이 끝난 run 을 못 살리게
                 owner,
                 lease_until if resumed else 0.0,
+                step,
+                step,
                 _now(),
                 run_id,
                 WAITING_HUMAN,
@@ -1233,8 +1263,8 @@ class SqliteRunStore:
             """
             INSERT INTO run_decisions (run_id, gate_id, node_id, gate, iteration,
                                        requested_at, verdict, decided_by, reason,
-                                       patched_fields, decided_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                       patched_fields, decided_at, skipped)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run_id,
@@ -1248,6 +1278,7 @@ class SqliteRunStore:
                 decision.reason,
                 json.dumps(list(decision.patched_fields)),
                 decision.decided_at,
+                int(decision.skipped),
             ),
         )
         return True
@@ -1468,6 +1499,9 @@ def _gate(gate_id: str, pending: Any) -> Gate:
 def _decision(row: sqlite3.Row) -> DecisionEntry:
     """이력 행을 항목으로 — 모양이 틀리면 ValueError."""
     patched = _expect(json.loads(_expect(row["patched_fields"], str)), list)
+    # 읽기 전용 저장소는 마이그레이션하지 않는다 — 옛 표는 기본값으로 읽는다 (`_record` 와 같다)
+    present = set(row.keys())
+    skipped = row["skipped"] if "skipped" in present else _ADDED_DECISION_COLUMNS["skipped"][1]
     return DecisionEntry(
         run_id=_expect(row["run_id"], str),
         gate=Gate(
@@ -1483,25 +1517,30 @@ def _decision(row: sqlite3.Row) -> DecisionEntry:
             decided_at=_expect(row["decided_at"], (int, float)),
             reason=_expect(row["reason"], str),
             patched_fields=tuple(_expect(name, str) for name in patched),
+            skipped=bool(_expect(skipped, int)),
         ),
     )
 
 
-def _migrate(conn: sqlite3.Connection) -> None:
+def _migrate(
+    conn: sqlite3.Connection,
+    table: str = "runs",
+    added: dict[str, tuple[str, Any]] = _ADDED_COLUMNS,
+) -> None:
     """있는 DB 에 빠진 컬럼을 더한다 — `CREATE TABLE IF NOT EXISTS` 는 그러지 않는다 (#254)."""
-    for name, (declaration, _default) in _ADDED_COLUMNS.items():
-        if name in _columns(conn):
+    for name, (declaration, _default) in added.items():
+        if name in _columns(conn, table):
             continue
         try:
-            conn.execute(f"ALTER TABLE runs ADD COLUMN {name} {declaration}")  # noqa: S608 — 상수
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {declaration}")  # noqa: S608 — 상수
         except sqlite3.OperationalError:
             # 같은 옛 DB 를 연 다른 프로세스가 먼저 더했으면 성공이다 — 아니면 진짜 실패
-            if name not in _columns(conn):
+            if name not in _columns(conn, table):
                 raise
 
 
-def _columns(conn: sqlite3.Connection) -> set[str]:
-    return {row["name"] for row in conn.execute("PRAGMA table_info(runs)")}
+def _columns(conn: sqlite3.Connection, table: str = "runs") -> set[str]:
+    return {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}  # noqa: S608 — 상수
 
 
 def _now() -> str:
