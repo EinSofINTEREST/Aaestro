@@ -488,6 +488,11 @@ def create_app(
         """무인증 — 살아 있는지만 답한다. 운영 정보는 싣지 않는다."""
         return {"status": "ok"}
 
+    @channel_api.get("/v1/auth", status_code=status.HTTP_204_NO_CONTENT)
+    async def check_auth() -> Response:
+        """자격만 확인한다 — 다른 트래픽이 없어도 채널 게이트웨이가 401 이 토큰 탓인지 가르게."""
+        return Response(status_code=status.HTTP_204_NO_CONTENT)
+
     @app.exception_handler(RequestValidationError)
     async def _on_bad_body(request: Request, err: RequestValidationError) -> JSONResponse:
         """본문이 JSON 도 아니거나 라우트 시그니처에 못 미치면 FastAPI 가 여기 오기 전에
@@ -2172,6 +2177,7 @@ def _mount_sessions(
     from aaestro.orchestrator.session_runs import (
         SessionCreation,
         SessionMessage,
+        carry_id,
         session_view,
         turns_view,
     )
@@ -2203,7 +2209,13 @@ def _mount_sessions(
     async def get_session(session_id: str) -> dict[str, Any]:
         record = await sessions.get(checked(session_id))
         turns = await asyncio.to_thread(sessions.store.turns, session_id)
-        return {**session_view(record), "turns": turns_view(turns)}
+        # 이어받는 세션은 created_by 를 물려받는다 — 채널 토큰이 이미 읽는 세션의 id 만 드러난다
+        carried = await asyncio.to_thread(sessions.store.get, carry_id(session_id))
+        return {
+            **session_view(record),
+            "turns": turns_view(turns),
+            "carried_to": None if carried is None else carried.session_id,
+        }
 
     @channel_sessions.post(
         "/v1/sessions/{session_id}/messages", status_code=status.HTTP_202_ACCEPTED

@@ -529,7 +529,24 @@ class GraphBuilder:
                     error_code=result.error.code if result.error else None,
                 )
 
-            update = merge_output(node, result.output, schema=self._schema)
+            try:
+                update = merge_output(node, result.output, schema=self._schema)
+            except AaestroError as err:
+                if err.details.get("kind") == "size":
+                    # run 실패 로그는 코드만 싣는다 — 어느 필드가 얼마나 컸는지는 여기서 남긴다
+                    log.error(
+                        "node output exceeds state size limit",
+                        graph=self._topology.name,
+                        run_id=task.run_id,
+                        node_id=node.id,
+                        agent=node.agent,
+                        task_id=task.task_id,
+                        error_code=err.code,
+                        field=err.details["field"],
+                        size_bytes=err.details["size_bytes"],
+                        limit=err.details["limit"],
+                    )
+                raise
             if node.approval == "after":
                 # 결정 전에는 병합하지 않는다 — 게이트 노드가 승인 뒤 꺼내 병합한다
                 update = {APPROVAL_PENDING_KEY: update}
