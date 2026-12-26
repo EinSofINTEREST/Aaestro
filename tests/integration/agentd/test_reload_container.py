@@ -94,7 +94,7 @@ def agent(base_image: str, app_dir: Path) -> Iterator[tuple[str, int]]:
     manager = DeploymentManager(
         catalog=catalog,
         author=Author(catalog=catalog),
-        launcher=SimpleNamespace(groups=None),  # type: ignore[arg-type] — 마운트 계산만 쓴다
+        launcher=SimpleNamespace(groups=None, deployer_of=None, user_limits=None),  # type: ignore[arg-type]
         store=InMemoryDeploymentStore(),
     )
     flags: list[str] = []
