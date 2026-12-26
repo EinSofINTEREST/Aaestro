@@ -1456,6 +1456,12 @@ same conditional update as a human decision, so when a person decides at the sam
 share the run store, only one decision is recorded; a person who loses gets `409` `GRAPH_006`. A gate can close about
 one sweep period (15 seconds) after its deadline, and later than that when a sweep fails. A gate without `approval_timeout_s` never expires.
 
+A service gate declared with `on_reject: skip_iteration` does not stop the run on `reject` or expiry: the decision is
+recorded the same way (marked `skipped` in the history), the run stays `running` and goes on to the next iteration
+from the skipped iteration's start input, counted once as `aaestro_service_iterations_total{status="skipped"}`. A
+reject on such a gate takes a run slot first and is `GRAPH_001` with nothing recorded when none is free; an expiry
+that finds no slot leaves the gate open and is retried on the next sweep ([modules](modules.md#node-approval)).
+
 ### `POST /v1/runs/{run_id}/steer`
 
 Redirects the task a run is executing **without discarding the work done so far**. Cancelling
@@ -1851,7 +1857,12 @@ contract, `details.cause` names only the exception kind — never the agent's te
 stopped without a terminal event, `details` is empty. `TaskResult` (and the `done` / `error` stream events) may carry an optional `signals` summary
 (`tool_failures`: error code → count, `model_switches`: provider and name only; #1093) — absent or null is accepted, one
 over its shape or caps is `RT_002` without the received value. An `invoke` answer outside the `TaskResult`
-contract is the same `RT_002` with `details.cause`, as an HTTP error. A failure while closing the
+contract is the same `RT_002` with `details.cause`, as an HTTP error. The runtime reads an agent's `invoke`
+`2xx` body only up to `CONTROL_RESPONSE_BODY_MAX_BYTES` (4 MiB, the same value as the agentd request body cap): a
+declared `Content-Length` over it is not read, otherwise reading stops at the chunk that crosses it (`kind: body`).
+A `stream` ignores the declared length and checks each frame (one SSE line) against the same cap, stopping at the
+chunk that crosses it (`kind: frame`); the stream's total length is bounded by the task timeout. Either way the answer
+is a non-retryable `RT_002` (`details`: `kind`, `size_bytes`, `limit` — no received value; #1221). A failure while closing the
 connection to the agent does not change a result already received — it is logged as a `WARN`
 (`direct task upstream close failed`). A client that disconnects ends the relay and closes the
 connection to the agent.
@@ -2208,7 +2219,7 @@ control plane (the registry) first**, then the proxy, and do not create or redep
 ```
 
 ```json
-{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
+{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
  "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
 ```
 

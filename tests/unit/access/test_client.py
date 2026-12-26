@@ -413,7 +413,7 @@ async def test_run_participation_returns_the_inherited_spaces(monkeypatch):
         monkeypatch,
         {
             "node": True,
-            "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
+            "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
             "inherited": {"origin.scratch": {"run_id": "src", "alias": "scratch"}},
             "version": 1,
         },
@@ -422,7 +422,7 @@ async def test_run_participation_returns_the_inherited_spaces(monkeypatch):
     node, spaces, inherited, source = await client.run_participation("cred", "fork-1")
 
     assert (node, source) == (True, DecisionSource.FRESH)
-    assert spaces == {"scratch": "memorysets/run-scratch@0.1.0"}
+    assert spaces == {"scratch": "memorysets/run-scratch@0.2.0"}
     assert inherited == {"origin.scratch": ("src", "scratch")}
     # 캐시 적중도 같은 모양이다
     assert (await client.run_participation("cred", "fork-1"))[2] == inherited

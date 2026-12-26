@@ -31,7 +31,7 @@ QUIET, PLAIN, SNEAKY, DIRECT, TRIAGER = KEY_6, KEY_7, KEY_8, KEY_1, KEY_2
 
 def with_spaces(document: dict, *aliases: str) -> dict:
     document["spec"]["memory"] = {
-        "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": a} for a in aliases]
+        "spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": a} for a in aliases]
     }
     return document
 
@@ -55,11 +55,11 @@ def baseline(tmp_path: Path) -> MemoryBaseline:
                 "memory": {
                     "spaces": [
                         {
-                            "ref": "memorysets/domain-knowledge@0.1.0",
+                            "ref": "memorysets/domain-knowledge@0.2.0",
                             "as": "knowledge",
                             "mode": "rw",
                         },
-                        {"ref": "memorysets/domain-knowledge@0.1.0", "as": "archive", "mode": "ro"},
+                        {"ref": "memorysets/domain-knowledge@0.2.0", "as": "archive", "mode": "ro"},
                     ]
                 }
             },
@@ -72,7 +72,7 @@ def baseline(tmp_path: Path) -> MemoryBaseline:
             {
                 "memory": {
                     "spaces": [
-                        {"ref": "memorysets/org-facts@0.1.0", "as": "org", "writers": [LIBRARIAN]}
+                        {"ref": "memorysets/org-facts@0.2.0", "as": "org", "writers": [LIBRARIAN]}
                     ]
                 }
             },
@@ -132,7 +132,7 @@ def test_a_declaration_change_is_read_on_the_next_decision(baseline, tmp_path):
                 "memory": {
                     "spaces": [
                         {
-                            "ref": "memorysets/domain-knowledge@0.1.0",
+                            "ref": "memorysets/domain-knowledge@0.2.0",
                             "as": "knowledge",
                             "mode": "ro",
                         }

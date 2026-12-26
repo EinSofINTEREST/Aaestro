@@ -586,7 +586,7 @@ def test_group_definition_must_not_declare_membership():
     [
         ("skillsets/web-search@0.2.0", ("skillsets", "web-search", "0.2.0")),
         ("agents/planner@1.0.0", ("agents", "planner", "1.0.0")),
-        ("memorysets/agent-longterm@0.1.0", ("memorysets", "agent-longterm", "0.1.0")),
+        ("memorysets/agent-longterm@0.2.0", ("memorysets", "agent-longterm", "0.2.0")),
     ],
 )
 def test_parse_module_ref_valid(ref, expected):

@@ -129,7 +129,7 @@ async def test_memory_search_is_advertised_once_access_exists(monkeypatch):
     monkeypatch.setenv(MEMORY_TOKEN_ENV, "opaque")
     doc = yaml.safe_load(RESEARCHER_MANIFEST.read_text("utf-8"))
     doc["spec"]["memory"] = {
-        "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm"}]
+        "spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm"}]
     }
 
     executor = await build_executor(AgentManifest.model_validate(doc))

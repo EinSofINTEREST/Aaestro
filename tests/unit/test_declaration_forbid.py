@@ -161,7 +161,7 @@ def _mcp_manifest() -> dict[str, Any]:
                     }
                 ]
             },
-            "memory": {"spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm"}]},
+            "memory": {"spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm"}]},
             "runtime": {"egress": ["api.example.com"]},
         }
     )
@@ -301,8 +301,8 @@ def test_declaration_dump_round_trips_through_validation(path: Path):
             PromptsetLoader,
         ),
         (
-            "memorysets/agent-longterm@0.1.0",
-            "memorysets/agent-longterm/0.1.0/memoryset.yaml",
+            "memorysets/agent-longterm@0.2.0",
+            "memorysets/agent-longterm/0.2.0/memoryset.yaml",
             MemorysetLoader,
         ),
     ],
@@ -356,12 +356,9 @@ def test_deploy_validation_of_the_unmodified_repository_copy_has_no_catalog_find
     ("rel", "mutate", "field"),
     [
         pytest.param(
-            "modules/memorysets/agent-longterm/0.1.0/memoryset.yaml",
-            lambda d: (
-                d["spec"]["retention"].pop("ttl_days"),
-                d["spec"]["retention"].update({"ttl_day": MARKER}),
-            ),
-            "spec.retention.ttl_day",
+            "modules/memorysets/agent-longterm/0.2.0/memoryset.yaml",
+            lambda d: d["spec"]["curation"].update({"grace_day": MARKER}),
+            "spec.curation.grace_day",
             id="memoryset",
         ),
         pytest.param(

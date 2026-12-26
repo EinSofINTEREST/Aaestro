@@ -35,7 +35,7 @@ Aaestro 에서 배포 가능한 모든 것은 모듈입니다: 솔루션은 버�
 plane · Memory Service)은 파일과 문제의 키를 한 줄로 출력하고 비정상 종료합니다. 그래서 좁히는 선언의
 오타(`allowed_tool`, `egres`, `mod`)가 더 넓은 기본값으로 바뀌지 않습니다. 규약에는 있으나
 v0.1 스키마가 아직 받지 않는 선언(memoryset
-`compaction.importance` 등)도 같은 방식으로 거절됩니다.
+`retention` 등 옛 memoryset 보존 키)도 같은 방식으로 거절됩니다.
 
 컨테이너 안의 에이전트 데몬도 control plane 과 같은 엄격도로 manifest 를 검증하므로 "검증을
 통과한 선언"의 뜻이 프로세스마다 같습니다. 감수하는 점: 스키마에 나중에 추가된 필드를 쓰는
@@ -47,7 +47,7 @@ v0.1 스키마가 아직 받지 않는 선언(memoryset
 |---|---|---|
 | **Skillset** | Python tool (능력) | `modules/skillsets/{name}/{version}/` |
 | **Promptset** | Jinja2 템플릿 + 변수 스키마 | `modules/promptsets/{name}/{version}/` |
-| **Memoryset** | 메모리 정책 — scope, 인덱스, 보존, recall | `modules/memorysets/{name}/{version}/` |
+| **Memoryset** | 메모리 정책 — scope, 인덱스, 정리 (curation), recall | `modules/memorysets/{name}/{version}/` |
 | **Decisionset** | 타입이 정해진 판정 질문 — 문구, 보기, 확률 구간 | `modules/decisionsets/{name}/{version}/` |
 | **Skillpack** | Agent Skills 디렉토리 (`SKILL.md` + 파일), 수정 없이 | `modules/skillpacks/{name}/{version}/` |
 | **Agent** | 계약 — 모델, 모듈, 프로토콜, 리소스 | `agents/{name}/manifest.yaml` |
@@ -397,11 +397,16 @@ Answer it.
 ## 메모리셋
 
 Memoryset 은 memory space 의 정책을 고정합니다: scope (`run | local | group | global`),
-임베딩 모델(버전 고정), 청킹, 하이브리드 검색 가중치, 보존/compaction, recall 기본값
+임베딩 모델(버전 고정), 청킹, 하이브리드 검색 가중치, 정리 (`curation` — 결정 모델 판정으로만 정리하며 TTL 은 없다), recall 기본값
 (k, 최소 점수, 토큰 예산). `recall.k` 는 Memory Service 검색 상한인 200 까지다 (넘으면 `MOD_003`). 부착 위치는 scope 와 일치해야 합니다: manifest(local),
 그래프(run), `groups/<name>.yaml`(group), `groups/global.yaml`(global).
 배포 검증이 이를 강제합니다 (불일치는 `MOD_003`, 해석되지 않는 그룹 · 그래프 space 는 `MOD_001`).
-또한 `service` 그래프가 `retention.compaction` 없는 run scope memoryset 을 부착하면 거절합니다 (`MOD_003`).
+또한 `service` 그래프가 `curation` 없는 run scope memoryset 을 부착하면 거절하고, 영구 스코프 (local · group · global) 도 `curation` 이 필수입니다.
+`curation.question` (전체 ref `decisionsets/{name}@{version}#question`) 은 모든 부착 위치에서 해석합니다: decisionset · 질문이 없으면 `MOD_001`,
+`predicate` 가 아니면 `MOD_003`. 옛 `retention` 키 (`ttl_days` · `compaction`) 는 로드에서 `MOD_003` 으로 거절합니다.
+`reject` 만 항목을 비활성화하고 `act` · `uncertain` · provider 불가는 남깁니다. 현황: 선언은 받지만 (스키마 · 배포 검증)
+정리 루프는 아직 Memory Service 에 연결되지 않았습니다 (회차 엔진은 #1220, 루프 등록 · provider · 모드 (record | enforce) 설정은 다음 단계).
+게시된 모듈은 `memorysets/{agent-longterm,domain-knowledge,org-facts,run-scratch}@0.2.0` 입니다.
 
 ## 스킬팩
 
@@ -631,7 +636,7 @@ spec:
         strategy: summarize
         over_tokens: 4000
         keep_last: 3
-        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+        compactor: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
         template: summarize_state
 ```
 
@@ -792,14 +797,17 @@ connections:
 ```yaml
 nodes:
   - id: publisher
-    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.0
+    agent: agents/01mahhb0ec1fe7jhz6v2hb62sg@0.4.2
     approval: before
     approval_timeout_s: 3600    # 선택 — 게이트에 닿고 이만큼 지나면 만료된다
+    on_reject: stop             # 선택 — stop (기본) | skip_iteration (service 만)
 ```
 
 - **스키마.** `approval` 은 `before` · `after` 를 받는다. `approval_timeout_s` 는
   양수이고 유한한 수여야 하며 `approval` 이 있어야 한다. 서브그래프 노드 · decision 노드의 `approval`
   은 `VAL_002` 다. service 그래프는 선언할 수 있다 (아래 **service 그래프**). timeout 은 게이트의 `deadline` 이 된다 — 아래 **만료**.
+  `on_reject` (`stop` 기본 · `skip_iteration`) 는 `approval` 이 있어야 하고 `before` · `after` 모두에 적용된다. 모르는 값과
+  mission 그래프의 `skip_iteration` 은 `VAL_002` 다 (아래 **iteration 건너뛰기**).
 - **영속 checkpointer 가 필요하다.** 대기는 checkpoint 에서 이어 가므로 `approval` 노드가 있는 그래프는
   `orchestrator.checkpointer` 가 `memory` 면 `GRAPH_001` 이다 — 배포 검증에서, 그리고 run 제출 · 재개 · fork 에서 다시
   (run 저장소가 없을 때도). 로컬 `aaestro run` · `deploy` · `validate` 도 설정의 같은 값을 읽고, 설정 디렉토리가 없으면
@@ -824,10 +832,29 @@ nodes:
   다시 멈춰도 그 게이트가 닫힌다. 결정이 기록된 뒤에 들어온 drain 은 승인된 iteration 을 취소하지 않는다 — 그 iteration 은 끝까지 돌고 drain 은 다음 iteration 경계에서 따른다. 대기를 기록하지 못하면 (run 저장소 오류) run 은 `failed` 가 되지 않는다 — 기록은 임대를 놓은 `running` 으로 남고, 재개하면 같은 게이트를 다시 묻는다. 결정이 기록된 뒤 iteration 이 다시 시작하기 전에 끊긴 run 을 재개하면 다음 iteration 으로
   넘어가지 않고 같은 iteration 의 같은 게이트를 다시 묻는다 (`edit` patch 는 다시 낸다) — 실패 연속은 이어진다. 게이트의 `iteration` 은 노드
   통과 수이지 service 회차가 아니다.
+- **iteration 건너뛰기** (`on_reject: skip_iteration`, service 그래프만). `reject` 나 만료는 그 iteration 만 버리고 run 은
+  계속된다. 결정 API · 판정 (`reject` · `timeout`) · 감사 로그 · `aaestro_approval_decisions_total` 은 그대로이고 이력 행에
+  `skipped` 표시가 붙는다. 사람의 반려도 기록하기 전에 슬롯을 잡는다 (없으면 `GRAPH_001`, 기록 없음). 기록은 `running` 으로
+  남고 회차는 N+1, 입력 시도는 하나 오른다 — 다음 iteration 은 회차 N 의 시작 입력에서 시작하고 (노드 출력과 보류된 `after`
+  출력은 버린다) 건너뛴 iteration 의 완료된 태스크에 합류하지 않는다. 같은 갱신이 run 의 연속 건너뛰기 수를 하나 올리고,
+  그 iteration 전에 `idle.delay_for(skip_streak - 1)` 만큼 쉰다 — 연속해 건너뛸수록 한 단계씩 길어지고 (min, 그 2배, …)
+  idle 최대값에서 멈춘다. 건너뛴 뒤 구동이 끊겨 재개로 잇는 run 도 같은 만큼 쉰다. iteration 이 끝까지 가면 연속 수는 0 으로
+  돌아가고 (그 뒤 idle backoff 는 평소처럼), 실패한 iteration 은 연속 수를 그대로 둔다 — 실패 연속과 따로 센다. `aaestro_service_iterations_total{status="skipped"}` 가 한 번 세고, 실패 연속은
+  오르지도 초기화되지도 않으며 run 은 끝난 것으로 세지 않는다. 결정 뒤 구동 시작이 실패하면 기록은 임대를 놓은 `running`
+  으로 남고, 재개는 같은 게이트를 다시 묻지 않고 다음 iteration 으로 간다 (`approve` · `edit` 와 다르다). 건너뛰기가 이긴 뒤
+  다음 iteration 전에 drain 을 보면 run 은 멈춘다 — 마저 돌릴 승인된 iteration 이 없다. 기다리는 중의 drain 은 그대로
+  게이트를 `drained` 로 닫는다.
 - **만료.** 게이트의 `deadline` 이 지나면 control plane 이 `timeout` 결정 (`decided_by: system:timeout`) 으로 닫고 run 은
   멈춘다 (`stopped`) — mission · service 모두. 15초마다 훑으므로 마감보다 그만큼, 훑기가 실패하면 그 이상 늦게 닫힐 수 있다. 닫기는 결정과 같은
   조건부 갱신이라 사람이 같은 때 결정하거나 control plane 여럿이 run 저장소를 함께 써도 결정은 하나다.
-  `approval_timeout_s` 가 없는 게이트는 만료되지 않는다.
+  `approval_timeout_s` 가 없는 게이트는 만료되지 않는다. 만료된 `skip_iteration` 게이트는 run 을 멈추지 않고 iteration 을
+  건너뛴다: 훑기가 `timeout` 을 기록하기 전에 슬롯을 잡고 (빈 슬롯이 없으면 게이트를 열어 둔 채 WARN `approval gate expiry
+  not recorded` (`GRAPH_001`) 를 남기고 다음 훑기에 다시 — 그만큼 더 늦게 닫힐 수 있다), 이긴 훑기만 다음 iteration 을 구동한다. 건너뛸지는 run 이 게이트에
+  멈출 때 run 이 시작한 그래프 버전의 선언으로 정해 게이트에 남긴다 — 결정과 만료는 지금 카탈로그가 아니라 그 표시를 본다.
+  건너뛰지 않는 게이트는 카탈로그를 읽지 않고 닫는다. 건너뛸 게이트는 run 을 잇기 위해 카탈로그를 읽고, 그래프를 읽지 못하거나
+  버전이 달라졌으면 같은 WARN 으로 게이트를 열어 두고 다음 훑기에 다시 본다. `timeout` 을 기록한 뒤 다음 iteration 의 구동이
+  실패하면 WARN 은 `approval gate expired, next iteration not started` 다 — 게이트는 닫혔고 run 은 임대를 놓은 `running` 으로
+  남아 재개하면 다음 iteration 으로 간다.
 - `aaestro state-artifacts-prune` 은 끝나지 않은 run (`waiting_human` 포함) 의 원문 (state 압축 · 전달) 을 남긴다.
 
 ### 피드백 수집

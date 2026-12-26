@@ -184,7 +184,7 @@ spec:
 
   memory:                       # 컨텍스트 메모리 space — 09 참조
     spaces:
-      - ref: memorysets/agent-longterm@0.1.0
+      - ref: memorysets/agent-longterm@0.2.0
         as: longterm
 
   decision:                     # 결정 모델 — 01 Decision Models. 선택: 없으면 모든 쓰임이 원래 경로다
@@ -568,7 +568,7 @@ POST /v1/drain           # graceful drain 개시
    (`RENDER_INPUT_MAX_BYTES`, 약 4 MB, 직렬화 크기) 과 단위가 다르다 (JSON 이스케이프로 최대 6배) —
    노드 입력은 크기 상한이 없는 graph state 에서 오므로 control plane 의 1 MiB (`DEFAULT_BODY_LIMIT`) 보다
    클 수 있다. `body_limit.read_capped` 가 control plane 의 `guard_body` 와 같은 구현이다
-8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽고, 그 밖의 경로는 비2xx 본문을 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`, 16 KiB) 까지만 읽는다 — 넘으면 복원 없이 `RT_002` 다. 해석할 수 없는 2xx 본문 · 스트림 프레임 (JSON · UTF-8 · 검증 · 깊은 중첩, 모양 · 상한을 어긴 `signals` 포함 — 필드가 없거나 null 인 응답은 그대로 받는다, #1093) 도 받은 값을 싣지 않는 비재시도 `RT_002` 이고, 결과를 쓰지 않는 `cancel` · `reload` · `drain` 은 2xx 본문을 해석하지 않는다 (#762). Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
+8. runtime 은 agentd 의 typed 4xx 를 닫힌 집합 (`VAL_001` · `VAL_002` × 400 · 405 · 413) 만 그 코드로 복원하고 (비재시도, 문구는 runtime 고정 — 에이전트의 message · details 는 올리지 않는다), 그 밖의 코드 · 형식은 `RT_002` 다 (#791). `/stream` 은 그 상태일 때만 상한까지 본문을 읽고, 그 밖의 경로는 비2xx 본문을 상한 (`CONTROL_REFUSAL_BODY_MAX_BYTES`, 16 KiB) 까지만 읽는다 — 넘으면 복원 없이 `RT_002` 다. 해석할 수 없는 2xx 본문 · 스트림 프레임 (JSON · UTF-8 · 검증 · 깊은 중첩, 모양 · 상한을 어긴 `signals` 포함 — 필드가 없거나 null 인 응답은 그대로 받는다, #1093) 도 받은 값을 싣지 않는 비재시도 `RT_002` 이고, 결과를 쓰지 않는 `cancel` · `reload` · `drain` 은 2xx 본문을 해석하지 않는다 (#762). 스트림이 아닌 2xx 본문 (모든 경로 — `cancel` · `reload` · `drain` 포함) 은 상한 (`CONTROL_RESPONSE_BODY_MAX_BYTES`, 4 MiB — `agentd.server.MAX_BODY_BYTES` 와 같은 값, runtime 은 agentd 를 import 하지 않아 따로 둔다) 까지만 읽는다: 선언한 `Content-Length` 가 넘으면 읽지 않고, 선언이 없거나 ASCII 숫자가 아니면 누적이 넘는 청크에서 멈춘다 (`kind: body`). `/stream` 의 2xx 는 길이 선언을 보지 않고 프레임 (SSE 한 줄 — CR · LF · CRLF 사이의 바이트) 하나의 길이만 같은 상한으로 본다 — 줄 끝 없이 넘으면 그 청크에서 멈춘다 (`kind: frame`). 스트림 전체 길이는 태스크 timeout 이 묶는다. 넘으면 연결을 닫고 받은 값을 싣지 않는 비재시도 `RT_002` (`details`: `kind` · `size_bytes` · `limit`) 다 (#1221). Control API 응답의 identity 가 아닌 `content-encoding` 은 상태와 무관하게 풀지 않고 `RT_002` 다 (요청은 `accept-encoding: identity`)
 
 ## Execution Loop (agentd internals)
 

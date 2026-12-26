@@ -266,7 +266,9 @@ class Author:
             manifests.values(), saved_groups.items.values(), topologies, published
         )
         unloadable.extend(unreadable)
-        decisionsets, unreadable = self._decisionsets(manifests.values(), published)
+        decisionsets, unreadable = self._decisionsets(
+            manifests.values(), memorysets.values(), published
+        )
         unloadable.extend(unreadable)
         skillpacks, unreadable = self._skillpacks(manifests.values(), published)
         unloadable.extend(unreadable)
@@ -460,30 +462,43 @@ class Author:
         return found, problems
 
     def _decisionsets(
-        self, manifests: Iterable[AgentManifest], published: frozenset[str]
+        self,
+        manifests: Iterable[AgentManifest],
+        memorysets: Iterable[LoadedMemoryset],
+        published: frozenset[str],
     ) -> tuple[dict[str, LoadedDecisionset], list[Finding]]:
-        """에이전트가 붙인 decisionset 을 ref 로 모은다 (#593) — `_memorysets` 와 같은 규칙."""
+        """에이전트가 붙인 decisionset 과 memoryset curation 질문의 decisionset 을 ref 로 모은다.
+
+        (#593 · #1223) — `_memorysets` 와 같은 규칙.
+        """
+        owned: list[tuple[str, str, dict[str, str]]] = [
+            (item.ref, "decision", {"agent": manifest.name})
+            for manifest in manifests
+            if manifest.spec.decision is not None
+            for item in manifest.spec.decision.sets
+        ]
+        owned.extend(
+            (m.manifest.spec.curation.decisionset_ref, "memory_attachments", {"memoryset": m.ref})
+            for m in memorysets
+            if m.manifest.spec.curation is not None
+        )
         loader = DecisionsetLoader(ModuleRegistry(self.catalog.roots))
         found: dict[str, LoadedDecisionset] = {}
         problems: list[Finding] = []
-        for manifest in manifests:
-            if manifest.spec.decision is None:
+        for ref, check, owner in owned:
+            if ref in found or ref not in published:
                 continue
-            for item in manifest.spec.decision.sets:
-                ref = item.ref
-                if ref in found or ref not in published:
-                    continue
-                try:
-                    found[ref] = loader.load(ref)
-                except AaestroError as err:
-                    problems.append(
-                        Finding(
-                            check="decision",
-                            code=ErrorCode(err.code),
-                            message=f"decisionset could not be loaded: {err.message}",
-                            details={"agent": manifest.name, "module_ref": ref},
-                        )
+            try:
+                found[ref] = loader.load(ref)
+            except AaestroError as err:
+                problems.append(
+                    Finding(
+                        check=check,
+                        code=ErrorCode(err.code),
+                        message=f"decisionset could not be loaded: {err.message}",
+                        details={**owner, "module_ref": ref},
                     )
+                )
         return found, problems
 
     def _skillpacks(

@@ -170,7 +170,7 @@ def test_a_failed_build_and_a_mismatched_image_are_refused_before_anything_start
         assert refused["error"]["code"] == "VAL_002"
         assert refused["error"]["details"] == {
             "declared": "aaestro/agent-base:0.1.0",
-            "built": image_tag(PLANNER, "0.4.0"),
+            "built": image_tag(PLANNER, "0.4.1"),
         }
         assert not agent_containers(PLANNER)
     finally:

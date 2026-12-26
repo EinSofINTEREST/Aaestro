@@ -3,7 +3,7 @@ kind: Agent
 metadata:
   name: 01mahhb0eaer0t736vv14ktctf
   display_name: researcher
-  version: 0.4.0
+  version: 0.4.1
   group: research
   description: 계획을 근거 수집으로 옮기는 에이전트
 
@@ -24,7 +24,7 @@ spec:
 
   memory:
     spaces:
-      - ref: memorysets/agent-longterm@0.1.0
+      - ref: memorysets/agent-longterm@0.2.0
         as: longterm
 
   a2a:

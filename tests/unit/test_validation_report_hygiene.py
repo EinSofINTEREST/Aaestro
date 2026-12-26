@@ -32,7 +32,7 @@ def repo_copy(tmp_path: Path) -> Path:
 
 
 def break_promptset(root: Path) -> None:
-    path = root / "modules" / "promptsets" / "planner" / "0.3.0" / "promptset.yaml"
+    path = root / "modules" / "promptsets" / "planner" / "0.4.0" / "promptset.yaml"
     doc = yaml.safe_load(path.read_text(encoding="utf-8"))
     doc["spec"]["zz_unknown"] = 1
     path.write_text(yaml.safe_dump(doc), encoding="utf-8")

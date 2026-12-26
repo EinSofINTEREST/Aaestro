@@ -2,15 +2,16 @@ apiVersion: aaestro/v1
 kind: Memoryset
 metadata:
   name: agent-longterm
-  version: 0.1.0
+  version: 0.2.0
   description: 에이전트 장기 기억 표준 정책
 
 spec:
   scope: local
+
   index:
     embedding:
       provider: openai-compatible
-      model: text-embedding-3-small
+      model: text-embedding-3-small   # 버전 고정 — 변경 시 재인덱싱 + version bump
       dimensions: 1536
     chunk:
       max_tokens: 400
@@ -18,12 +19,12 @@ spec:
     hybrid:
       vector_weight: 0.6
       lexical_weight: 0.4
-  retention:
-    ttl_days: 365
-    compaction:
-      trigger_entries: 5000
-      strategy: summarize
-      keep_kinds: [fact, summary]
+
+  curation:
+    trigger_entries: 5000
+    keep_kinds: [fact, summary]
+    question: decisionsets/memory-curation@0.1.0#worth_keeping
+
   recall:
     auto: true
     k: 6

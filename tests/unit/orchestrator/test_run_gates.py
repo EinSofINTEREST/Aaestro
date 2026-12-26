@@ -7,6 +7,7 @@ run 저장소의 ``park`` · ``decide`` · ``decisions`` 계약. 대기 상태�
 
 from __future__ import annotations
 
+import json
 import sqlite3
 import threading
 
@@ -82,6 +83,33 @@ def test_a_parked_run_waits_without_a_lease_and_keeps_the_gate(store):
     assert record.gate == gate()
     assert record.transitions == before + 1
     assert not record.live and record.unfinished
+
+
+@pytest.mark.parametrize("skips", [True, False])
+def test_a_parked_gate_keeps_whether_it_skips(store, skips):
+    """#998 — 결정 · 만료는 카탈로그가 아니라 park 할 때 남긴 값으로 건너뛰기를 정한다."""
+    running(store, mode="service")
+    assert store.park("run-1", OWNER, gate(skips=skips))
+
+    assert store.get("run-1").gate.skips is skips
+
+
+def test_a_gate_parked_before_the_skip_mark_does_not_skip(tmp_path):
+    path = tmp_path / "runs.db"
+    seeded = SqliteRunStore(path=path)
+    running(seeded, mode="service")
+    seeded.park("run-1", OWNER, gate(skips=True))
+    seeded.close()
+    with sqlite3.connect(path) as old:
+        (pending,) = old.execute("SELECT pending FROM runs").fetchone()
+        stripped = {k: v for k, v in json.loads(pending).items() if k != "skips"}
+        old.execute("UPDATE runs SET pending = ?", (json.dumps(stripped),))
+
+    store = SqliteRunStore(path=path)
+    try:
+        assert store.get("run-1").gate.skips is False
+    finally:
+        store.close()
 
 
 def test_a_park_after_a_drain_request_closes_the_gate_as_drained(store):
@@ -214,6 +242,53 @@ def test_a_decision_on_a_gate_that_is_not_pending_fails(store, case):
 
     assert store.get("run-1") == before
     assert store.decisions("run-1") == ()
+
+
+@pytest.mark.parametrize("kind", ["reject", "timeout"])
+def test_a_skipping_decision_keeps_the_run_and_moves_it_to_the_next_try(store, kind):
+    """#998 — 건너뛰기는 run 을 잇고 기록을 다음 회차 · 같은 입력의 다음 시도로 옮긴다."""
+    running(store, mode="service", iteration=4, origin_iteration=3, origin_attempt=1, skip_streak=2)
+    store.park("run-1", OWNER, gate())
+    decision = verdict(kind, skipped=True)
+
+    assert store.decide("run-1", "g1", decision, owner="proc-b", lease_until=LATER)
+
+    record = store.get("run-1")
+    assert (record.status, record.owner, record.lease_until) == ("running", "proc-b", LATER)
+    assert (record.iteration, record.origin_iteration, record.origin_attempt) == (5, 3, 2)
+    # 연속 건너뛰기도 같은 연산에서 오른다 — 다음 대기 단계다
+    assert record.skip_streak == 3
+    [entry] = store.decisions("run-1")
+    assert entry.decision == decision and entry.decision.skipped
+
+
+def test_the_skip_streak_is_kept_by_the_owner_updates(store):
+    """#998 — 구동의 갱신 (upsert) 이 연속 건너뛰기를 남기고, 0 으로 되돌린 값도 남긴다."""
+    running(store, mode="service", skip_streak=2)
+    assert store.get("run-1").skip_streak == 2
+
+    reset = RunRecord(
+        run_id="run-1", graph="g", mode="service", status="running", owner=OWNER, iteration=1
+    )
+    assert store.upsert(reset)
+    assert store.get("run-1").skip_streak == 0
+
+
+def test_a_reject_that_does_not_skip_stops_the_run_where_it_waited(store):
+    running(store, mode="service", iteration=4)
+    store.park("run-1", OWNER, gate())
+
+    assert store.decide("run-1", "g1", verdict("reject"), owner="proc-b", lease_until=LATER)
+
+    record = store.get("run-1")
+    assert (record.status, record.iteration, record.lease_until) == ("stopped", 4, 0.0)
+    assert not store.decisions("run-1")[0].decision.skipped
+
+
+@pytest.mark.parametrize("kind", ["approve", "edit", "drained"])
+def test_only_reject_or_timeout_can_skip(kind):
+    with pytest.raises(ValueError, match="only reject or timeout"):
+        verdict(kind, skipped=True)
 
 
 def test_only_one_decision_wins_a_gate(store):
@@ -475,6 +550,35 @@ def test_a_writable_store_migrates_an_old_database(tmp_path):
         assert store.park("run-1", OWNER, gate())
         assert store.decide("run-1", "g1", verdict(), owner=OWNER, lease_until=LATER)
         assert len(store.decisions("run-1")) == 1
+    finally:
+        store.close()
+
+
+def test_an_old_history_without_the_skip_column_reads_and_migrates(tmp_path):
+    """#998 — 건너뛰기 열이 없던 결정 표: 읽기 전용은 옛 행을 건너뛰지 않은 결정으로 읽고,
+    쓰는 저장소는 열을 더한다."""
+    path = tmp_path / "runs.db"
+    seeded = SqliteRunStore(path=path)
+    running(seeded, mode="service")
+    seeded.park("run-1", OWNER, gate())
+    seeded.decide("run-1", "g1", verdict("reject"), owner=OWNER, lease_until=LATER)
+    seeded.close()
+    with sqlite3.connect(path) as old:
+        old.execute("ALTER TABLE run_decisions DROP COLUMN skipped")
+
+    read_only = SqliteRunStore(path=path, read_only=True)
+    try:
+        assert not read_only.decisions("run-1")[0].decision.skipped
+    finally:
+        read_only.close()
+    store = SqliteRunStore(path=path)
+    try:
+        running(store, "run-2", mode="service")
+        assert store.park("run-2", OWNER, gate("g2"))
+        skipped = verdict("reject", skipped=True)
+        assert store.decide("run-2", "g2", skipped, owner=OWNER, lease_until=LATER)
+        assert store.decisions("run-2")[0].decision.skipped
+        assert not store.decisions("run-1")[0].decision.skipped
     finally:
         store.close()
 

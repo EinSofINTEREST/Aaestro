@@ -1305,6 +1305,12 @@ thread 가 게이트 노드부터 이어진다 — 앞 노드는 다시 돌지 �
 결정하거나 control plane 여럿이 run 저장소를 함께 써도 결정은 하나만 기록되고, 진 사람은 `409` `GRAPH_006` 을 받는다.
 게이트는 마감보다 훑기 주기 (15초) 만큼, 훑기가 실패하면 그 이상 늦게 닫힐 수 있다. `approval_timeout_s` 가 없는 게이트는 만료되지 않는다.
 
+`on_reject: skip_iteration` 으로 선언한 service 게이트는 `reject` · 만료에도 run 을 멈추지 않는다: 결정은 같은 방식으로
+기록되고 (이력에 `skipped` 표시), run 은 `running` 으로 남아 건너뛴 iteration 의 시작 입력에서 다음 iteration 으로 가며
+`aaestro_service_iterations_total{status="skipped"}` 로 한 번 센다. 이런 게이트의 반려는 run 슬롯을 먼저 잡고, 빈 슬롯이
+없으면 아무것도 기록하지 않고 `GRAPH_001` 이다. 슬롯이 없는 만료는 게이트를 열어 두고 다음 훑기에 다시 한다
+([modules](modules.md#노드-승인)).
+
 ### `POST /v1/runs/{run_id}/steer`
 
 run 이 실행 중인 태스크의 방향을 **지금까지의 작업을 버리지 않고** 바꾼다. 취소 후 재제출은
@@ -1658,7 +1664,11 @@ curl -X POST -H "Authorization: Bearer $TOKEN" -H 'content-type: application/jso
 `details` 가 비어 있다. `TaskResult` (와 스트림의 `done` / `error` 이벤트) 는 선택 필드 `signals` 요약
 (`tool_failures`: 에러 코드 → 횟수, `model_switches`: provider · name 만, #1093) 을 실을 수 있다 — 없거나 null 이면 그대로
 받고, 모양 · 상한을 어기면 받은 값 없이 `RT_002` 다. `TaskResult` 계약 밖의 `invoke` 응답도 같은 `RT_002` (`details.cause`) 이고, HTTP
-에러로 나간다. 에이전트로의 연결을 닫다가 난 실패는 이미 받은 결과를 바꾸지 않는다 — `WARN`
+에러로 나간다. runtime 은 에이전트의 `invoke` `2xx` 본문을 `CONTROL_RESPONSE_BODY_MAX_BYTES` (4 MiB, agentd 요청 본문
+상한과 같은 값) 까지만 읽는다 — 선언한 `Content-Length` 가 넘으면 읽지 않고, 아니면 넘는 청크에서 멈춘다 (`kind: body`).
+`stream` 은 길이 선언을 보지 않고 프레임 (SSE 한 줄) 하나를 같은 상한으로 보며 넘는 청크에서 멈춘다 (`kind: frame`) — 스트림
+전체 길이는 태스크 timeout 이 묶는다. 어느 쪽이든 비재시도 `RT_002` 다 (`details`: `kind`, `size_bytes`, `limit` — 받은 값은
+싣지 않는다, #1221). 에이전트로의 연결을 닫다가 난 실패는 이미 받은 결과를 바꾸지 않는다 — `WARN`
 (`direct task upstream close failed`) 으로 남는다.
 클라이언트가 연결을 끊으면 중계가 끝나고 에이전트로의 연결도 닫는다.
 
@@ -1983,7 +1993,7 @@ plane (레지스트리) 을 먼저 업그레이드하고** 프록시를 그 뒤�
 ```
 
 ```json
-{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
+{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
  "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
 ```
 

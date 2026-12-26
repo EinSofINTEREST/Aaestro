@@ -216,11 +216,11 @@ def test_a_template_without_the_summary_contract_is_rejected():
     """요약 호출은 항목을 `items` 로 주고 `summary` 를 읽는다 — 다르면 run 에서 죽는다."""
     for broken in (
         {"file": "c.j2", "output_keys": ["summary"]},  # 입력 변수 없음
-        {**COMPACTOR_TEMPLATE, "output_keys": ["compacted"]},  # 출력 키 다름
+        {**COMPACTOR_TEMPLATE, "output_keys": ["folded"]},  # 출력 키 다름
         {
             "file": "c.j2",
             "output_keys": ["summary"],
-            "variables": {"pending_spaces": {"type": "array", "required": True}},  # 변수 이름 다름
+            "variables": {"entries": {"type": "array", "required": True}},  # 변수 이름 다름
         },
         {
             **COMPACTOR_TEMPLATE,
@@ -260,8 +260,8 @@ def test_the_fixture_promptset_satisfies_the_summary_contract():
     assert [f for f in report.findings if f.check == "state_compaction"] == []
 
 
-def test_the_memory_compaction_contract_is_not_accepted():
-    """memory space 용 `pending_spaces` → `compacted` 템플릿은 state 요약에 쓰지 못한다."""
+def test_a_template_with_another_contract_is_not_accepted():
+    """요약 계약 (`items` → `summary`) 과 다른 템플릿은 state 요약에 쓰지 못한다."""
     report = validate_deployment(
         [service({"notes": {**SUMMARIZE, "template": "wrong_contract"}})],
         manifests={"writer": agent("writer")},

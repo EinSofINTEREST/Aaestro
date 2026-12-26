@@ -52,7 +52,7 @@ def runs() -> InMemoryRunStore:
                 graph=GRAPH,
                 mode="mission",
                 status="running",
-                memory_spaces={"scratch": "memorysets/run-scratch@0.1.0"},
+                memory_spaces={"scratch": "memorysets/run-scratch@0.2.0"},
                 agents=(WORKER, PEER),
             )
         )

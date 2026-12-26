@@ -26,7 +26,7 @@ from tests.fixtures.access import LONER, WORKER, access_workspace
 from tests.fixtures.keys import FEED_MONITOR, PLANNER, RESEARCH_PIPELINE, WRITER
 from tests.fixtures.topologies import make_mission
 
-SCRATCH = {"ref": "memorysets/run-scratch@0.1.0", "as": "scratch"}
+SCRATCH = {"ref": "memorysets/run-scratch@0.2.0", "as": "scratch"}
 NODE = PLANNER
 OUTSIDER = LONER
 POLL_S = 2.0
