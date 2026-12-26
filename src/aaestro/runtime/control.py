@@ -10,6 +10,7 @@ agentd 가 컨테이너 내부에서 서빙하는 표준 API 의 클라이언트
 from __future__ import annotations
 
 import json
+import re
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
 
@@ -77,6 +78,16 @@ runtime 이 정한다. 이 밖의 코드 · 형식은 ``RT_002`` 로 간다 (02 
 
 CONTROL_REFUSAL_BODY_MAX_BYTES = 16 * 1024
 """거절 본문을 읽는 상한 — 신뢰하지 않는 컨테이너가 끝없는 본문으로 붙들지 못하게 한다."""
+
+CONTROL_RESPONSE_BODY_MAX_BYTES = 4 * 1024 * 1024
+"""2xx 본문 · SSE 프레임 (한 줄) 하나를 읽는 상한 — 넘으면 다 읽지 않고 비재시도 ``RT_002``.
+
+agentd 가 받는 요청 본문 상한 (``agentd.server.MAX_BODY_BYTES``) 과 같은 값이다 — runtime 은
+agentd 를 import 하지 않으므로 숫자로 둔다. 응답 ``output`` 은 ``output_map`` 투영 전이라 노드
+출력 상한 (1 MiB) 보다 클 수 있다 (#1221)."""
+
+_SSE_LINE_BREAK = re.compile(rb"\r\n?|\n")
+"""SSE 줄 끝 — CRLF · CR · LF (청크 경계의 CR + LF 는 빈 줄 하나를 더 내지만 파서가 건너뛴다)."""
 
 _REFUSAL_STATUSES = frozenset().union(*(statuses for statuses, _ in CONTROL_REFUSALS.values()))
 
@@ -251,7 +262,7 @@ class ControlClient:
                 self._raise_for_status(response, task_id=task.task_id, body=body)
                 if opened is not None:
                     await opened()
-                async for line in response.aiter_lines():
+                async for line in self._sse_lines(response, task_id=task.task_id):
                     try:
                         event = self._parse_sse_line(line, adapter)
                     except _MALFORMED as err:
@@ -264,6 +275,32 @@ class ControlClient:
             raise self._timeout_error(err, task_id=task.task_id) from err
         except httpx.TransportError as err:
             raise self._transport_error(err, task_id=task.task_id) from err
+
+    async def _sse_lines(
+        self, response: httpx.Response, *, task_id: str | None
+    ) -> AsyncIterator[str]:
+        """원시 바이트를 줄로 나눈다 — 줄 하나가 상한을 넘으면 버퍼링을 멈추고 RT_002.
+
+        ``aiter_lines`` 는 줄 끝이 올 때까지 끝없이 버퍼링한다. ``_require_identity`` 를 지난
+        응답이라 원시 바이트가 곧 본문이다.
+        """
+        limit = CONTROL_RESPONSE_BODY_MAX_BYTES
+        encoding = response.encoding or "utf-8"
+        pending = bytearray()
+        # aiter_bytes 는 identity 에서 원시 청크 그대로이고, 미리 읽힌 응답도 흘린다
+        async for chunk in response.aiter_bytes():
+            pending += chunk
+            if b"\n" in chunk or b"\r" in chunk:
+                *lines, rest = _SSE_LINE_BREAK.split(pending)
+                pending = bytearray(rest)
+                for line in lines:
+                    if len(line) > limit:
+                        raise self._too_large("frame", len(line), task_id=task_id)
+                    yield line.decode(encoding, errors="replace")
+            if len(pending) > limit:
+                raise self._too_large("frame", len(pending), task_id=task_id)
+        if pending:
+            yield pending.decode(encoding, errors="replace")
 
     @staticmethod
     def _parse_sse_line(line: str, adapter: TypeAdapter[TaskEvent]) -> TaskEvent | None:
@@ -576,7 +613,6 @@ class ControlClient:
             self._require_encodable(body, task_id=task_id)
         try:
             # 스트림으로 받아 헤더를 먼저 본다 — 압축 응답을 풀면 작은 본문이 부풀어 오른다.
-            # shortcut: 2xx identity 본문 크기 상한은 없다 (#1221), 압축 해제와 거절 본문만 막는다
             async with self._client.stream(
                 method,
                 f"{self._base_url}{path}",
@@ -586,8 +622,16 @@ class ControlClient:
             ) as response:
                 self._require_identity(response, task_id=task_id)
                 if response.is_success:
-                    await response.aread()
-                    return response
+                    try:
+                        content = await _read_up_to(response, CONTROL_RESPONSE_BODY_MAX_BYTES)
+                    except _OverLimit as over:
+                        raise self._too_large("body", over.size, task_id=task_id) from None
+                    return httpx.Response(
+                        response.status_code,
+                        headers=response.headers,
+                        content=content,
+                        request=response.request,
+                    )
                 # 거절 본문은 복원 · steer 판정에만 쓴다 — 상한까지만 읽은 본문으로 바꿔 넘긴다
                 capped = await _read_capped(response)
             return httpx.Response(response.status_code, content=capped, request=response.request)
@@ -698,6 +742,17 @@ class ControlClient:
             | ({} if field is None else {"field": field}),
         )
 
+    def _too_large(self, kind: str, size: int, *, task_id: str | None) -> AaestroError:
+        """상한을 넘는 2xx 본문 · 스트림 프레임 — 크기 하한과 상한만 싣고 값은 싣지 않는다."""
+        return AaestroError(
+            category=ErrorCategory.RUNTIME,
+            code=ErrorCode.RT_002,
+            message="control api response is over the size limit",
+            agent=self._agent,
+            task_id=task_id,
+            details={"kind": kind, "size_bytes": size, "limit": CONTROL_RESPONSE_BODY_MAX_BYTES},
+        )
+
     def _require_identifiers(
         self, values: dict[str, str | None], *, path_fields: tuple[str, ...]
     ) -> None:
@@ -784,23 +839,53 @@ def _steer_refusal(
     )
 
 
-async def _read_capped(response: httpx.Response) -> bytes:
-    """응답 본문을 상한까지만 읽는다 — 넘으면 빈 바이트 (복원하지 않는다).
+class _OverLimit(Exception):  # noqa: N818 — 읽기를 끊는 내부 신호
+    """본문이 상한을 넘었다 — ``size`` 는 선언 길이 또는 멈춘 시점까지 받은 바이트 (하한)."""
+
+    def __init__(self, size: int) -> None:
+        super().__init__()
+        self.size = size
+
+
+async def _read_up_to(response: httpx.Response, limit: int) -> bytes:
+    """응답 본문을 상한까지만 읽는다 — 선언 길이가 넘으면 읽지 않고, 누적이 넘는 청크에서 멈춘다.
 
     호출 전에 ``_require_identity`` 를 지난 응답이라 원시 바이트가 곧 본문이다.
+
+    Raises:
+        _OverLimit: 본문이 ``limit`` 를 넘었다.
     """
+    declared = response.headers.get("content-length", "")
+    digits = declared.lstrip("0")
+    # body_limit.declared_over 와 같은 판정 — 그 모듈은 fastapi 를 끌어와 CLI import 에 넣지 않는다.
+    # ASCII 숫자만 선언으로 믿고 (그 밖은 읽으며 센다), 긴 숫자는 int() 하지 않는다
+    if declared.isascii() and declared.isdigit():
+        if len(digits) > len(str(limit)):
+            raise _OverLimit(limit + 1)
+        if int(digits or "0") > limit:
+            raise _OverLimit(int(digits))
     if response.is_stream_consumed:
         # 메모리에 담긴 응답 (ByteStream) 은 이미 읽혀 다시 흘릴 수 없다 — 같은 상한으로 본다
         raw = response.content
-        return raw if len(raw) <= CONTROL_REFUSAL_BODY_MAX_BYTES else b""
+        if len(raw) > limit:
+            raise _OverLimit(len(raw))
+        return raw
     chunks: list[bytes] = []
     size = 0
     async for chunk in response.aiter_raw():
         size += len(chunk)
-        if size > CONTROL_REFUSAL_BODY_MAX_BYTES:
-            return b""
+        if size > limit:
+            raise _OverLimit(size)
         chunks.append(chunk)
     return b"".join(chunks)
+
+
+async def _read_capped(response: httpx.Response) -> bytes:
+    """거절 본문을 상한까지만 읽는다 — 넘으면 빈 바이트 (복원하지 않는다)."""
+    try:
+        return await _read_up_to(response, CONTROL_REFUSAL_BODY_MAX_BYTES)
+    except _OverLimit:
+        return b""
 
 
 def _control_refusal(response: httpx.Response, body: bytes | None = None) -> tuple[str, str] | None:

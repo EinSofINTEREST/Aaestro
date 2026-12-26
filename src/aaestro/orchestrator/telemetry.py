@@ -16,6 +16,8 @@ if TYPE_CHECKING:
 
 STATUS_COMPLETED: Final = "completed"
 STATUS_FAILED: Final = "failed"
+STATUS_SKIPPED: Final = "skipped"
+"""``on_reject: skip_iteration`` 게이트가 반려 · 만료로 건너뛴 service 회차 (#998)."""
 
 OPERATION_SAVE: Final = "save"
 OPERATION_LOAD: Final = "load"
