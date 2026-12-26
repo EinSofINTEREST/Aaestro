@@ -93,12 +93,14 @@ PENDING_MAX_AGE_S = 3600.0
 되지 않게. 큐에 넣은 뒤 (작업자 · 대화 잠금 대기, 재시도 중) 상한을 넘긴 재처리 메시지도 보내기
 직전에 다시 보고 보내지 않는다. 닫기 전에 그 메시지를 처음 보낸 세션 (inbox ``session_id``) 에
 그 ``message_id`` 의 턴이 있는지 확인해 있으면 감시를 걸고 done, 없으면 실패로 닫는다
-(`_settle_stale`). 재시작해도 다시 세지 않는다. 확인은 처음 보낸 세션만 본다 — 이어받은 세션은
-따라가지 않는다 (뒤 세션 id 는 control plane 내부의 carry_id 라 게이트웨이가 쓰지 않는다). 그래서
-그 메시지 자신의 보내기가 조용한 세션을 넘겨 이어받은 세션에 턴이 생기고 응답을 모두 잃었으면
-실패로 닫힌다. 기록한 세션이 401 이면 같은 주기 (재처리 · 이어지는 poll_runs 회차) 에 토큰을
-증명한 조회가 있을 때만 세션 없음으로 보고 실패로 닫는다 — 다른 조회가 없으면 닫지 않고 주기마다
-다시 본다."""
+(`_settle_stale`). 재시작해도 다시 세지 않는다. 처음 보낸 세션에 턴이 없으면 세션 조회의
+``carried_to`` 로 이어받은 세션을 ``CARRY_CHAIN_MAX`` 까지 따라가 찾는다 — 그 메시지 자신의 보내기가
+조용한 세션을 넘겨 뒤 세션에 턴이 생기고 응답을 모두 잃었어도 감시가 걸린다. 기록한 세션이 401 이면
+같은 주기 (재처리 · 이어지는 poll_runs 회차) 에 토큰을 증명한 조회가 있거나, 없으면 인증 확인
+(``GET /v1/auth``) 이 성공할 때만 세션 없음으로 보고 실패로 닫는다."""
+CARRY_CHAIN_MAX = 8
+"""상한 확인이 따라가는 이어받은 세션의 수 — 세션은 조용해질 때마다 하나씩 이어받으므로 상한
+(1시간) 안의 사슬은 짧다. 순환 · 끝없는 사슬이 한 메시지의 확인을 끝없이 늘리지 않게 묶는다."""
 TRUNCATED_MARK = "\n(truncated)"
 """run 결과 · direct 회신이 ``MAX_REPLY_CHARS`` · 플랫폼 한도 (``fits``) 를 넘어 잘렸다는 표시."""
 RESULT_MISSING_NOTICE = "The run completed, but its result is not available."
@@ -176,6 +178,12 @@ def _authenticated(err: AaestroError) -> bool:
         and status not in ("401", "403")
         and err.code != ErrorCode.GRAPH_001
     )
+
+
+def _turn_of(view: dict[str, Any], message_id: str) -> dict[str, Any] | None:
+    """The turn of ``message_id`` in a session view, if any."""
+    turns = (t for t in view.get("turns") or () if isinstance(t, dict))
+    return next((t for t in turns if t.get("message_id") == message_id), None)
 
 
 def _failed_submission(turn: dict[str, Any]) -> bool:
@@ -363,9 +371,23 @@ class Gateway:
             else:
                 self._requeued.add(key)
                 self._enqueue(message)
-        if answered:
+        if self._stale_refusals and await self._token_works(answered):
             await self._close_refused(self._stale_refusals)
             self._stale_refusals = []
+
+    async def _token_works(self, answered: bool) -> bool:
+        """Whether this cycle proved the channel token — an authenticated answer, else one check.
+
+        401 하나로는 닫지 않는다 (지워진 세션 · run 과 토큰 오설정이 같은 답). 인증된 답이 없으면
+        ``GET /v1/auth`` 를 한 번 부른다 — 204 일 때만 증명이고, 401 · timeout · 모양 오류는 아니다.
+        """
+        if answered:
+            return True
+        try:
+            await self._control.check_auth()
+        except AaestroError:
+            return False
+        return True
 
     async def _settle_stale(self, message: InboundMessage) -> bool:
         """Close a message pending past the cap — watched if its turn exists, failed if not.
@@ -375,8 +397,8 @@ class Gateway:
         (`_converse`) 와 같이 감시를 걸고 done 으로 닫는다 (실패 계수 · 안내 없음). 턴이 run 없이
         ignored 로 끝난 영구 제출 실패면 (`_failed_submission`) 실패로 닫는다. 조회의 실패 (저장소 ·
         control plane) 는 확인 실패다 — 닫지도 보내지도 않고 다음 주기에 다시 본다. 조회가 401 이면
-        닫기를 미뤄 둔다 — 같은 주기에 인증된 조회가 있으면 세션 없음으로 보고 실패로 닫는다
-        (`retry_pending` · `poll_runs` 끝). 돌려주는 값은 이 조회가 채널 토큰을 증명했는가다.
+        닫기를 미뤄 둔다 — 같은 주기에 토큰이 증명되면 (`_token_works`) 세션 없음으로 보고 실패로
+        닫는다 (`retry_pending` · `poll_runs` 끝). 돌려주는 값은 이 조회가 채널 토큰을 증명했는가다.
         """
         log = self._log.bind(chat=message.chat, platform_user=message.user)
         try:
@@ -407,11 +429,27 @@ class Gateway:
     async def _settle_seen(
         self, message: InboundMessage, session_id: str, view: dict[str, Any], log: Any
     ) -> None:
-        """Settle a stale message from the session it was first sent to (`_settle_stale`)."""
+        """Settle a stale message from the session it was first sent to (`_settle_stale`).
+
+        그 세션에 턴이 없으면 ``carried_to`` 사슬을 따라간다. 뒤 세션의 401 은 앞 조회가 토큰을
+        증명했으므로 세션 없음이다 (사슬 끝). 그 밖의 조회 실패는 확인 실패 — 다음 주기에 다시 본다.
+        """
         name, key = self._channel.name, message.delivery_key
         message_id = channel_message_id(name, key)
-        turns = [t for t in view.get("turns") or () if isinstance(t, dict)]
-        turn = next((t for t in turns if t.get("message_id") == message_id), None)
+        seen = {session_id}
+        while (turn := _turn_of(view, message_id)) is None:
+            successor = view.get("carried_to")
+            if not isinstance(successor, str) or successor in seen or len(seen) > CARRY_CHAIN_MAX:
+                break
+            try:
+                view = await self._control.get_session(successor)
+            except AaestroError as err:
+                if _refused(err):
+                    break
+                log.warning("channel pending message not checked", error_code=err.code)
+                return
+            seen.add(successor)
+            session_id = successor
         if turn is None:
             await self._expire(message)
             return
@@ -956,9 +994,8 @@ class Gateway:
         now = self._clock()
         for key in self._polls.keys() - {key for key, _, _ in checks}:
             del self._polls[key]
-        # 401 로 사라진 감시는 주기 끝에 닫는다 — 이 주기의 답이 전부 401 이면 토큰 문제로 보고
-        # 닫지 않는다. shortcut: 감시가 하나뿐이면 사라진 run · 세션도 닫히지 않고 backoff 로 계속
-        # 묻는다, 토큰 검사 라우트가 생기면 그것으로 가른다
+        # 401 로 사라진 감시는 주기 끝에 닫는다 — 이 주기의 답이 전부 401 이면 인증 확인이 성공할
+        # 때만 닫는다 (`_token_works`)
         self._refusals = []
         answered = False
         for key, log, check in checks:
@@ -983,7 +1020,7 @@ class Gateway:
         # 앞선 재처리가 근거 없이 남긴 상한 메시지의 401 도 이 회차의 근거로 판정하고 버린다
         closes = self._refusals + self._stale_refusals
         self._stale_refusals = []
-        if closes and not answered:
+        if closes and not await self._token_works(answered):
             if self._refusals:  # 상한 메시지의 401 은 확인 때 이미 WARN 을 남겼다
                 self._log.error(
                     "channel token refused for every watch, nothing closed",

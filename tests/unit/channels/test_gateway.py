@@ -101,7 +101,8 @@ def problem(status: int, code: ErrorCode, category: ErrorCategory) -> httpx.Resp
 
 
 class ControlPlane:
-    """Mock control plane — the three session routes, recorded requests, scripted answers.
+    """Mock control plane — the session routes and the auth check, recorded requests, scripted
+    answers.
 
     세션마다 같은 ``message_id`` 는 같은 턴으로 답한다 (멱등). graph 세션의 run id 는 그 메시지의
     ``message_id`` 다 — run 감시 테스트가 run id 를 미리 안다. agent 세션의 턴은 곧바로 done 이고
@@ -118,6 +119,8 @@ class ControlPlane:
         self.post_gate: asyncio.Event | None = None
         self.lose_replies = 0
         self.session_down = False
+        # 인증 확인 (#1215) — 기본은 토큰 거절이라 401 하나로는 아무것도 닫히지 않는다
+        self.auth = httpx.Response(401, json={"detail": "unauthorized"})
 
     def paths(self, method: str, path: str) -> list[httpx.Request]:
         return [r for r in self.requests if r.method == method and r.url.path == path]
@@ -153,6 +156,8 @@ class ControlPlane:
                 return httpx.Response(503, text="down")
             sid = found.group(1)
             return httpx.Response(200, json={"session_id": sid, **self.sessions[sid]})
+        if request.method == "GET" and path == "/v1/auth":
+            return self.auth
         return httpx.Response(404, json={"detail": "Not Found"})
 
     def _post(self, sid: str, body: dict[str, Any]) -> httpx.Response:
