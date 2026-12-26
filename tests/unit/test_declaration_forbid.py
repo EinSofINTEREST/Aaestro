@@ -98,7 +98,6 @@ NOT_FORBIDDEN = {
     "ModulePath": "레지스트리가 만든 내부 값",
     "DraftReviewState": _STATE_RESUME,
     "FeedMonitorState": _STATE_RESUME,
-    "MaintenanceState": _STATE_RESUME,
     "PermissionsState": _STATE_RESUME,
     "ResearchState": _STATE_RESUME,
 }

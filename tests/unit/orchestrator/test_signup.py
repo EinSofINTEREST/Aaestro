@@ -523,3 +523,23 @@ async def test_user_session_cannot_approve_a_pending_grant(tmp_path, logins, acc
     assert response.status_code == 401
     assert registry.store.rule(pending.rule_id).lifted_at is None
     assert not registry.decide(WORKER, ResourceKind.MEMORY, KNOWLEDGE, Mode.RO).allowed
+
+
+async def test_user_session_and_channel_token_cannot_list_pending_grants(
+    tmp_path, logins, accounts
+):
+    """승인 대기 부여 목록은 운영자만 본다 (#1207)."""
+    app = full_app(tmp_path, logins)
+    async with client(app) as api:
+        await signed_up(api, accounts, "alice")
+        by_session = await api.get("/v1/access/pending-grants")
+        by_channel = await api.get(
+            "/v1/access/pending-grants", headers={"Authorization": "Bearer channel-token"}
+        )
+        by_operator = await api.get(
+            "/v1/access/pending-grants", headers={"Authorization": f"Bearer {TOKEN}"}
+        )
+
+    assert by_session.status_code == 401
+    assert by_channel.status_code in (401, 403)
+    assert by_operator.status_code == 200

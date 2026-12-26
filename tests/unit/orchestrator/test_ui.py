@@ -93,6 +93,8 @@ def test_the_client_covers_every_ui_facing_route():
         "/v1/invites",
         "/v1/accounts",
         "/v1/access/pending",
+        "/v1/access/pending-grants",
+        "/approve",
     ):
         assert path in source, path
 

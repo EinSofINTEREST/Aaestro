@@ -80,7 +80,7 @@ def container(workspace: Path, tmp_path: Path, image: str) -> Iterator[tuple[str
     )
     previous = os.umask(0o077)
     try:
-        mounts = manager._mounts(CLAUDE_CODE, DEPLOYMENT)  # noqa: SLF001 — 실제 마운트 계산
+        mounts = manager._mounts(catalog.agent(CLAUDE_CODE), DEPLOYMENT)  # noqa: SLF001
     finally:
         os.umask(previous)
     flags: list[str] = []

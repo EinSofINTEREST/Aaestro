@@ -77,8 +77,16 @@ class BindingMatch(BaseModel):
         return self
 
 
+MAX_HISTORY_TURNS = 1000
+"""``history_turns`` 의 상한 — 창이 이보다 크면 접기가 사실상 돌지 않는다."""
+
+
 class BindingTarget(BaseModel):
-    """What a matched message starts: a graph run or a direct agent call."""
+    """What a matched message talks to — a session's graph or agent target (#1166).
+
+    채널 바인딩 대상이자 control plane 세션 대상 (`orchestrator.session_runs.SessionTarget`) 이다 —
+    규칙은 이 모델 한 곳에만 있다.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -86,8 +94,13 @@ class BindingTarget(BaseModel):
     agent: AgentName | None = None
     deployment: Identifier | None = None
     input_key: Identifier
+    history_key: Identifier | None = None
     reply_key: Identifier | None = None
     result_key: Identifier | None = None
+    idle_close_s: float | None = Field(default=None, gt=0, strict=True, allow_inf_nan=False)
+    history_turns: int | None = Field(default=None, ge=1, le=MAX_HISTORY_TURNS, strict=True)
+    compactor: AgentName | None = None
+    compactor_template: Identifier | None = None
 
     @model_validator(mode="after")
     def _consistent(self) -> BindingTarget:
@@ -97,7 +110,20 @@ class BindingTarget(BaseModel):
             raise ValueError("reply_key is only valid with an agent target")
         if self.result_key is not None and self.graph is None:
             raise ValueError("result_key is only valid with a graph target")
+        if self.history_key is not None and self.history_key == self.input_key:
+            # 같은 키면 이력이 이번 메시지를 덮어 본문이 run 에 닿지 않는다
+            raise ValueError("history_key must differ from input_key")
+        if (self.compactor is None) != (self.compactor_template is None):
+            raise ValueError("compactor and compactor_template go together")
+        if self.history_key is None and (
+            self.history_turns is not None or self.compactor is not None
+        ):
+            raise ValueError("history_turns and compactor need a history_key")
         return self
+
+
+Followup = Literal["steer", "new_run", "ignore"]
+"""진행 중 run 이 있는 세션에 온 메시지를 어떻게 할지 — control plane 세션의 ``followup``."""
 
 
 DeliverKind = Literal["run_result", "run_failed", "approval_request"]
@@ -110,6 +136,7 @@ class Binding(BaseModel):
     match: BindingMatch
     target: BindingTarget
     deliver: tuple[DeliverKind, ...] = ()
+    followup: Followup = "new_run"
 
     @model_validator(mode="after")
     def _deliverable(self) -> Binding:
@@ -119,6 +146,9 @@ class Binding(BaseModel):
             raise ValueError("deliver is only valid with a graph target")
         if "run_result" in self.deliver and self.target.result_key is None:
             raise ValueError("deliver run_result needs target.result_key")
+        if self.target.agent is not None and self.followup != "new_run":
+            # 에이전트 세션의 steer · ignore 는 정하지 않았다 (#1084) — 기본값만 받는다
+            raise ValueError("followup is only new_run with an agent target")
         return self
 
 

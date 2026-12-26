@@ -88,10 +88,12 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 위의 `401` 을 받는다: 있는 라우트, 없는 라우트, 틀린 메서드, 끝에 붙은 `/` 가 모두 같은 답이라 라우트
 표를 열거할 수 없다. 거절 문구는 청중과 무관하게 하나다. 그 뒤 라우트마다 자기 호출자로 더 좁힌다.
 
-채널 토큰 ([channels.md](channels.md#채널-토큰)) 은 run 제출 · 배포 목록 · direct invoke 에 닿고, **채널이
-제출한 run** (run 기록의 `submitted_by`) 에 한해 run 조회 · 게이트 조회 · 게이트 결정 · steer 에 닿는다.
-운영자가 제출한 run · 모르는 run · 기록 없는 `direct-` run 에 이 넷을 부르면 토큰이 닿지 못하는 다른
-라우트와 같은 `401` 이라 run 이 있는지 드러나지 않는다.
+채널 토큰 ([channels.md](channels.md#채널-토큰)) 은 세션 만들기 (`POST /v1/sessions`) 에 닿고, **채널이 만든
+세션** (`created_by`) 에 한해 세션 조회 · 메시지 보내기 (`GET /v1/sessions/{id}`, `POST /v1/sessions/{id}/messages`) 에,
+**채널이 제출한 run** (run 기록의 `submitted_by` — 채널 세션의 run 이 이것을 단다) 에 한해 run 조회 · 게이트 조회 ·
+게이트 결정 · steer 에 닿는다. 운영자의 세션 · run, 모르는 것, 형식이 틀린 id, 기록 없는 `direct-` run 에 이 라우트들을 부르면
+토큰이 닿지 못하는 다른 라우트와 같은 `401` 이라 있는지 드러나지 않는다. run 제출 · direct invoke · 배포 목록 ·
+세션 목록과 닫기는 운영자 전용이다.
 
 ### 로그인 세션 (웹 UI)
 
@@ -591,13 +593,15 @@ curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'content-type: application/json
 ```
 Dockerfile        # 사용자의 것, 저장하지 않았으면 스켈레톤
 manifest.yaml     # 에이전트의 선언
-modules/          # 모듈 루트
+modules/          # 선언한 모듈 버전만: modules/<종류>/<이름>/<버전>/
 src/              # 재료
 ```
 
-모듈 루트 복사는 레지스트리와 같은 containment 검사를 지난다. `modules/<종류>/` 아래의 링크가 절대 경로이거나
-그 루트를 벗어나거나 대상이 없거나 순환하거나 특수 파일을 가리키면, 모듈을 복사하기 전에, Docker 를 부르기 전에
-`MOD_003` 으로 굽기가 실패한다 (#994).
+에이전트가 선언한 모듈 ref (`spec.promptset`, `spec.skillsets`, `spec.skillpacks`, `spec.memory.spaces`,
+`spec.decision.sets`) 만 ref 마다 버전 디렉토리 하나씩 복사한다. 다른 모듈 · 같은 모듈의 다른 버전 · 선언하지 않은
+종류는 이미지에 없다 (#435). 복사는 레지스트리와 같은 containment 검사를 지난다. 선언한 버전 디렉토리 안의 링크가
+절대 경로이거나 그 버전 디렉토리를 벗어나거나 (형제 버전으로 가도) 대상이 없거나 순환하거나 특수 파일을 가리키면,
+모듈을 복사하기 전에, Docker 를 부르기 전에 `MOD_003` 으로 굽기가 실패한다 (#994).
 
 스켈레톤은 이 셋을 `/app` 에 복사하고 `/app/src` 를 `PYTHONPATH` 에 올린다. 그래서
 매니페스트의 `spec.entrypoint: agent:MyAgent` 는 `src/agent.py` 로 해석된다. 직접 쓴
@@ -685,8 +689,20 @@ control plane 재시작을 넘는다.
 ## 배포
 
 배포는 그래프 하나를 실행 중인 컨테이너 집합으로 만든다. base 이미지는 선언을 갖고 있지
-않으므로, runtime 이 매니페스트와 모듈 루트를 읽기 전용으로 마운트하고 그래프가 선언한
+않으므로, runtime 이 매니페스트와 선언한 모듈을 읽기 전용으로 마운트하고 그래프가 선언한
 A2A 배선을 주입한다.
+
+매니페스트가 선언한 모듈 ref 마다 그 버전 디렉토리를 `/app/modules/<종류>/<이름>/<버전>` 에 따로 건다 (#435).
+에이전트가 선언하지 않은 모듈은 컨테이너에 없다. 마운트 전에 레지스트리의 링크 규칙으로 검사한다 (`MOD_003`).
+
+- **리로드와 모듈 수정.** `POST /v1/reload` 는 버전 디렉토리 안에서 그 자리 수정한 파일과 원자적으로 교체한
+  파일을 반영한다. 버전 디렉토리를 통째로 갈아 끼우면 (새 디렉토리를 rename 으로 덮는 등) 보이지 **않는다**:
+  바인드가 옛 디렉토리를 붙들어 떠 있는 컨테이너는 옛 내용을 조용히 계속 읽는다. 그때는 재배포한다. 다른 ref 를
+  쓰는 것은 매니페스트 변경이라 어차피 재배포다.
+- **모듈 루트 통째 마운트에서 올리기.** 이전 버전은 모듈 루트를 통째로 (`/app/modules/<종류>`) 마운트했다.
+  업그레이드 전에 띄운 `ready` 배포는 업그레이드 뒤 첫 재부착에서 `lost` 가 되고 (`Mounts` 의 "container hardening
+  mismatch"), 신원은 회수되며 컨테이너는 떠 있는 채로 남는다. `DELETE /v1/deployments/{id}` 로 해체하고 다시
+  배포한다.
 
 ### `POST /v1/deployments`
 
@@ -2027,7 +2043,8 @@ run · 별칭이고, Memory Service 가 이것을 `run:<원본 run>:<별칭>` �
 
 - `rules` — 기록 전부, 살아 있는 것·만료된 것·종료된 것. 기록은 지워지지 않으므로 누가 무엇을 왜
   결정했는지의 이력이다. `requested_by` 는 운영자 회수에서는 비어 있고, 부여에는 요청한 에이전트가
-  실린다.
+  실린다. `effect: "pending"` 인 기록에는 `approve_until` (epoch 초, `GET /v1/access/pending-grants` 와 같은
+  값) 도 실린다 — 그 뒤에는 승인할 수 없다.
 - `declared` — 강제 지점이 갖춰진 종류마다, 선언이 오늘 이 에이전트에게 주는 것. 판정이 읽는 그
   선언에서 만들므로 목록과 2단계 허용이 어긋나지 않는다. 사용자 에이전트에서는 판정이 늘 거부하는 `global:`
   메모리 space 를 싣지 않는다 (#1183). `ceilings` 도 사용자 에이전트의 상한에서 `global:` 메모리 space 를 뺀다 —
@@ -2102,6 +2119,13 @@ base64url 이다 (태스크 id 는 출력 가능한 유니코드면 된다). 프
 호출은 목록을 읽기 전에 `expired` 가 되어 빠지고, 결정된 호출도 싣지 않는다 — 주기 태스크는 없고, 목록 ·
 결정 · 대기가 게으르게 만료시킨다.
 
+### `GET /v1/access/pending-grants` — 운영자
+
+운영자의 결정을 기다리는 부여 (#1207) 를 `{"pending_grants": [...]}` 로 돌려준다: rule 모양에 `approve_until`
+(epoch 초 — 요청의 `expires_at` 과 `created_at + access.ask_timeout_s` 중 이른 쪽, 그 뒤 승인은 `409` `ACC_004`) 을
+더했다. 살아 있는 대기만, 에이전트를 넘어 오래된 순이다. 승인은 `POST /v1/access/rules/{rule_id}/approve`,
+거절은 `DELETE /v1/access/rules/{rule_id}`.
+
 ### `POST /v1/access/pending/{pending_id}/decisions` — 운영자
 
 ```json
@@ -2131,7 +2155,8 @@ id 는 `404` (`NF_001`). 결말마다 `aaestro_access_asks_total{resource, outco
 새 허용 기록을 돌려준다 (rule 모양, `decided_by: "operator"`, 요청자 · 사유는 유지, `expires_at` 은 승인
 시각 + 요청 TTL). 승인 시점에 상한 · TTL · 운영자 회수를 다시 검사하며, 실패하면 `ACC_003` 이고 아무것도
 부여하지 않는다 — `aaestro_access_grants_total{op="refuse"}` 에는 세지 않고 WARN `access grant refused`
-(`decided_by: operator`) 만 남긴다. 없는 id 는 `404` (`NF_001`). 살아 있는 대기가 아니면 (닫힘 · 만료 · 대기 기록이 아님 · 경쟁에서
+(`decided_by: operator`) 만 남긴다. 없는 id 는 `404` (`NF_001`, `details.missing: "rule"`), 대기 뒤 대상 에이전트가 삭제됐으면 역시 `404` (`NF_001`,
+`details.missing: "agent"` 와 `agent`). 살아 있는 대기가 아니면 (닫힘 · 만료 · 대기 기록이 아님 · 경쟁에서
 짐) `409` (`ACC_004`) 다. 대기를 닫는 것과 허용 기록을 남기는 것은 같은 쓰기이고, 승인과 거절
 (`DELETE /v1/access/rules/{rule_id}`) 이 겹치면 하나만 이긴다. `aaestro_access_grants_total` 은 대기를 만들 때가
 아니라 여기서 `op="grant"` 로 센다.

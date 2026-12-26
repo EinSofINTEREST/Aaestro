@@ -513,6 +513,50 @@ def test_an_approval_whose_write_lands_after_the_deadline_is_refused(
     assert store.rule(pending.rule_id).lifted_at is None
 
 
+def test_pending_grants_leave_out_expired_and_closed_records(registry, steward, clock):
+    closed = grant(registry, steward)
+    kept = grant(registry, steward, kind=ResourceKind.MCP_TOOL, target=TOOL)
+    registry.lift(closed.rule_id)
+
+    assert [r.rule_id for r, _ in registry.pending_grants()] == [kept.rule_id]
+
+    clock.now += registry.ask_timeout_s + 1
+    assert registry.pending_grants() == []
+
+
+def test_pending_grants_judge_liveness_after_the_read(registry, steward, clock, monkeypatch):
+    """읽기가 마감을 넘겨 기다리면 그 사이 만료된 대기를 내지 않는다 — 시계는 읽은 뒤에 잰다."""
+    grant(registry, steward)
+    assert len(registry.pending_grants()) == 1  # 시계가 멈춰 있으면 살아 있는 대기다
+    read = registry.store.pending_rules
+
+    def slow_read():  # 읽는 동안 마감이 지난다
+        rules = read()
+        clock.now += registry.ask_timeout_s + 1
+        return rules
+
+    monkeypatch.setattr(registry.store, "pending_rules", slow_read)
+
+    assert registry.pending_grants() == []
+
+
+def test_sqlite_pending_rules_are_open_pending_ones_oldest_first(tmp_path):
+    store = SqliteAccessStore(tmp_path / "a.db")
+    later = _pending_rule().__class__(
+        **{**_pending_rule().__dict__, "rule_id": "rule-q", "created_at": 5.0}
+    )
+    for rule in (later, _pending_rule(), _allow_rule()):
+        store.put_rule(rule)
+    store.put_rule(
+        _pending_rule().__class__(
+            **{**_pending_rule().__dict__, "rule_id": "rule-z", "created_at": 3.0}
+        )
+    )
+    store.lift_rule("rule-z", 4.0)
+
+    assert [r.rule_id for r in store.pending_rules()] == ["rule-p", "rule-q"]
+
+
 @pytest.mark.parametrize("backend", ["memory", "sqlite"])
 def test_a_pending_record_that_ages_out_during_the_lock_wait_is_not_reused(
     workspace, clock, tmp_path, backend

@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from structlog.testing import capture_logs
 
 from aaestro.channels.control_client import ControlClient
-from aaestro.channels.gateway import Gateway, channel_run_id
+from aaestro.channels.gateway import Gateway, channel_message_id
 from aaestro.channels.platforms.base import Button, InboundMessage
 from aaestro.channels.platforms.fake import FakeAdapter
 from aaestro.channels.settings import channel_settings
@@ -23,7 +23,7 @@ from tests.fixtures.waiting import until
 from tests.unit.channels.test_delivery import RunPlane, next_poll, submitted
 from tests.unit.channels.test_gateway import TOKEN, count, no_sleep, problem, running
 
-RUN = channel_run_id("ops", "c1:1")
+RUN = channel_message_id("ops", "c1:1")
 GATE = "a" * 32
 DEADLINE = 1_800_000_000.0
 STATE_SECRET = "secret-state-value"  # noqa: S105 — 테스트 값
@@ -124,7 +124,7 @@ async def submit_run(store, plane, control, metrics, channel=None) -> None:
 
 def press(value: str, *, user: str = "u1", chat: str = "c1", key: str = "c1:cb1") -> InboundMessage:
     return InboundMessage(
-        platform="telegram", delivery_key=key, conversation_key=key, chat=chat, user=user,
+        platform="telegram", delivery_key=key, session_key=chat, chat=chat, user=user,
         is_direct=False, text="", reply_to="7", button=value,
     )  # fmt: skip
 
@@ -423,3 +423,33 @@ async def test_poll_runs_backed_off_run_notifies_a_gate_that_opens_late(
     assert sent.buttons[0].value == f"approve:{GATE}"
     await tick(gw, ticks, 400)
     assert len(adapter.sent) == 1
+
+
+async def test_decide_confirmation_is_sent_once_when_closing_fails_first(
+    store, plane, control, metrics, monkeypatch
+):
+    """확인은 메시지를 닫은 뒤에 보낸다 — 닫기가 실패해 다시 처리되면 확인이 두 번 가지 않는다."""
+    await notify(store, plane, control, metrics)
+    real = store.mark_done
+    failed: list[str] = []
+
+    async def flaky(channel: str, delivery_key: str) -> bool:
+        if not failed:
+            failed.append(delivery_key)
+            raise AaestroError(category=ErrorCategory.STORAGE, code=ErrorCode.STOR_003,
+                               message="x", retryable=True)  # fmt: skip
+        return await real(channel, delivery_key)
+
+    monkeypatch.setattr(store, "mark_done", flaky)
+    adapter = FakeAdapter()
+    gate = gateway(adapter, store, control, metrics)
+    assert await store.record("ops", press(f"approve:{GATE}"))
+
+    await gate.handle(press(f"approve:{GATE}"))
+    assert adapter.sent == []
+    # control plane 은 이미 결정된 게이트의 두 번째 결정에 GRAPH_006 을 낸다 (`RunService.decide`)
+    plane.decision_answer = problem(409, ErrorCode.GRAPH_006, ErrorCategory.GRAPH)
+    await gate.handle(press(f"approve:{GATE}"))
+
+    assert [m.text for m in adapter.sent] == [ALREADY]
+    assert len(decisions(plane)) == 2

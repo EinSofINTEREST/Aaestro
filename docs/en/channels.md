@@ -2,9 +2,10 @@
 
 **[한국어](../ko/channels.md)** | English
 
-The channel gateway connects chat platforms (Slack, Telegram) to Aaestro. A message in an
-allowed conversation starts a graph run or a direct agent call, and an agent's answer goes back to
-the conversation. Rule-level wording lives in
+The channel gateway connects chat platforms (Slack, Telegram) to Aaestro. A conversation (a
+thread, a topic or a whole chat) is mapped to a control plane **session** (not a login session or an
+MCP session); a message in an allowed conversation is posted to that session, which starts a graph
+run or a direct agent call, and the run result or the agent's answer goes back to the conversation. Rule-level wording lives in
 [`.claude/rules/03-protocol-integration.md`](../../.claude/rules/03-protocol-integration.md);
 this page is the operator guide.
 
@@ -18,14 +19,14 @@ boundary**, like the egress proxy:
   the control plane and the declaration files never contain a value — the declaration names an
   environment key, the process reads it.
 - It reaches the control plane with a **channel-scoped token** for a short, fixed list of routes (section 5).
-  It never talks to an agent container directly; direct calls go through the control plane's
-  direct-invoke route.
+  It never talks to an agent container directly; every message goes through the control plane's
+  session routes, which keep the history, the queue and the runs.
 - The text of a message is untrusted input (section 8).
 
 ```
-Slack / Telegram ──▶ gateway ──▶ control plane ──▶ graph run   (POST /v1/runs)
-                       ▲                      └──▶ agent       (POST /v1/agents/{name}/invoke)
-                       └──────── reply (direct invoke only) ◀──┘
+Slack / Telegram ──▶ gateway ──▶ control plane ──▶ graph run   (POST /v1/sessions/{id}/messages)
+                       ▲                      └──▶ agent       (the same route, direct task)
+                       └── run result / agent answer (polled from the session and the run) ◀──┘
 ```
 
 ## 2. Declaring a channel
@@ -54,8 +55,11 @@ spec:
       target:
         graph: research-pipeline
         input_key: query
+        history_key: history      # optional — the conversation so far is sent under this key
+        history_turns: 20         # optional — keep this many recent turns, fold the rest
         result_key: report        # state field sent back when the run completes
       deliver: [run_result, run_failed]
+      followup: steer             # what a message does while a run is in progress
     - match: {direct: true}       # direct messages to the bot
       target:
         agent: researcher
@@ -106,11 +110,16 @@ ChannelManifest.model_validate(yaml.safe_load(open('channels/ops-slack.yaml')))"
 | `spec.bindings[]` | At least one. `match` picks conversations, `target` says what a message starts |
 | `match.chat` | A platform chat id (Slack channel id, Telegram chat id) |
 | `match.direct` | `true` — direct conversations. Exactly one of `chat` / `direct` per binding |
-| `target.graph` / `target.agent` | Exactly one. A graph starts a run; an agent is called directly |
+| `target.graph` / `target.agent` | Exactly one. A graph starts a run per turn; an agent is called directly per turn |
 | `target.deployment` | Optional deployment id to submit to or invoke on |
 | `target.input_key` | Required. The message text is sent as the value of this input key |
+| `target.history_key` | Optional. The earlier turns of the session (and, after a takeover, the carried-over part) are sent as a list under this key. Must differ from `input_key` |
+| `target.history_turns` | Optional, 1..1000, needs `history_key`. Only this many recent turns are sent. With a `compactor` the older ones are folded into a summary that is sent too; without one they are left out |
+| `target.compactor` / `target.compactor_template` | Optional, together, need `history_key`. The agent and its promptset template that write the summary |
+| `target.idle_close_s` | Optional, > 0 (seconds). A session quiet for this long is closed by the control plane and taken over by a new one (section 3, step 5) |
 | `target.reply_key` | Optional, agent targets only. The output key whose value is sent back |
 | `target.result_key` | Optional, graph targets only. The final state field sent back by `deliver: [run_result]` |
+| `followup` | Optional, `new_run` (default) · `steer` · `ignore`. What a message does when the session already has a run in progress (below). An agent target accepts `new_run` only |
 | `deliver` | Optional, graph targets only, default `[]`. What the gateway sends back when a run it submitted ends: `run_result` (needs `target.result_key`) and/or `run_failed` (section 3, step 9) and/or `approval_request` — an approval gate notice (step 10) |
 | `spec.users.allow` | Platform user ids allowed to use the channel. An empty list allows nobody |
 | `spec.users.approvers` | Optional, default `[]`. Users who may press approve / reject on a gate notice. Must be a subset of `allow` (no repeats). Empty means notices carry no buttons |
@@ -138,37 +147,112 @@ connection permission. A binding may target a graph or agent of any group.
 2. The sender must be in `users.allow`. Otherwise nothing is sent back; the message is only logged
    (`CHAN_001`, with `text_chars`, never the text) and counted as `denied`.
 3. The first matching binding decides the target.
-4. **Graph target** — every message starts a **new run**. The run id is deterministic:
-   `ch-` plus the first 32 hex characters of `sha256(<channel name> NUL <delivery key>)`, so
-   submitting the same message twice is refused by the control plane with `GRAPH_006` and
-   counted as already submitted. The input is `{<input_key>: <message text>}`.
-   - With `target.deployment` the run goes to that deployment.
-   - Without it the gateway lists deployments and needs **exactly one** deployment of the graph
+4. **Session.** The gateway maps the conversation to a control plane session. The key is the
+   `session_key` the adapter derives from the message:
+   - a Slack thread or a Telegram forum topic is its own session (`<channel>:<thread_ts>`,
+     `<chat>:<message_thread_id>`);
+   - a conversation without threads uses the whole chat — a Telegram chat or DM, a top-level Slack DM;
+   - a top-level message in a Slack channel roots a thread, so it opens a session of its own
+     (`<channel>:<ts>`) and replies in that thread continue it.
+
+   The gateway keeps only this `(channel, session_key) → session id` map. The history, the queue,
+   the summary and the runs belong to the control plane (`GET /v1/sessions/{id}` shows them). A first
+   message creates the session (`POST /v1/sessions`, with the binding's `target`) and **the map is written before the message is
+   sent**; a crash in between leaves one empty session and the replay sends once to a new one. The message goes to
+   `POST /v1/sessions/{id}/messages` with a `message_id` derived from the platform message
+   (`ch-` plus the first 32 hex characters of `sha256(<channel name> NUL <delivery key>)`), so a
+   redelivery or a restart gets the turn that already exists and **no second run starts**. `by` is
+   `channel:<channel name>:<platform user id>`. The input of a run is `{<input_key>: <message text>}`,
+   plus `<history_key>` (earlier turns) when declared. The target deployment is picked as follows:
+   - With `target.deployment` the session goes to that deployment.
+   - Without it the control plane needs **exactly one** deployment of the graph (or of the agent)
      that is `ready` or `degraded`. Zero or several, or a `target.deployment` that does not exist,
-     is a missing target (see step 6).
-5. **Agent target** — the gateway calls the agent through the control plane's direct invoke
-   (`?deployment=` when `target.deployment` is set); `NF_001` or `RT_010` from it is a missing target
-   (step 6). When the task completes and `reply_key` is set,
-   the output value under that key is sent back to the same conversation (Slack: in the original
-   thread; Telegram: as a reply to the message). A non-string value is sent as JSON; text is cut to
-   fit 3500 characters and the platform's message limit, and ends with `(truncated)`. No
-   `reply_key`, or a missing key in the output, means no reply (a missing key is logged as a
-   warning).
-6. **Missing target.** The existence of the target deployment is checked when a message is handed
-   over, not at startup (a deployment may come up later). When there is none — for a graph target
-   the control plane answers `NF_001` or `RT_010` to the submission, or the deployment list has zero or several matches; for an
-   agent target direct invoke answers `NF_001` or `RT_010` — the gateway sends the conversation the
+     is a missing target (step 7). A session of a binding that does not name a deployment stays bound to the
+     deployment it was created on; when that deployment is gone (`NF_001` / `RT_010`) a **graph** binding opens a new session
+     once, on the deployment that is ready now. An agent binding keeps its session while the agent is not deployed and only sends the
+     not-deployed notice (step 7).
+
+   Messages of the **same conversation** are handled in the order they were taken off the queue; different
+   conversations run in parallel. The order is kept inside one gateway process only. **One gateway per channel
+   store** — running two gateways on the same store is not supported (pending recovery would queue the same
+   message in both, so notices and counts would double).
+5. **Messages during a run, and takeover.** A session has one run in progress; a message that arrives meanwhile follows the
+   binding's `followup`:
+   - `new_run` (default) — the message is queued and becomes the next run when the current one ends. The
+     gateway then watches the queued turn and moves to watching the run only once the run is visible to the
+     channel token (the control plane writes the run id on the turn before the run record exists).
+   - `steer` — the message is passed to the run in progress (accepted at the next turn boundary — it is not a
+     guarantee that it lands). The gateway answers `Your message was passed to the task in progress.`. When
+     the run cannot take it (an approval wait, between nodes, a node that does not support it) the message is
+     **not** started as a new run; the gateway answers `The task in progress cannot take your message right now; it was not started as a new request.`.
+   - `ignore` — the message is recorded and dropped, with no notice.
+
+   A session whose `idle_close_s` has passed without activity is closed by the control plane and the
+   message goes into the session that takes over (the response's `session_id`). When that differs from
+   the mapped one, the gateway moves the map. The closed session is summarized when a `compactor` is
+   declared; the new session carries that summary (or the last turns of the old one) in `history_key`.
+   A message to a session that is closed with no successor (or unknown to the channel token) makes the
+   gateway open one new session, once, and send there — on its first send only. The gateway writes the session a
+   message is sent to on its inbox row (`session_id`) **before** the post, and a resend goes to that session, not to
+   the conversation's current map (the control plane's `message_id` check covers the given session and the
+   sessions that took over from it, not a session another message opened). A resend whose session is closed with no
+   successor (`GRAPH_006`) also opens one new session and sends there: the control plane answers that only after it
+   looked for the `message_id` in the whole chain, so the earlier send was never accepted. The new session is written
+   on the inbox row before the post. The switch happens once per handling — if the new session is closed too, that
+   error is the result. A later cycle may switch again from the session now recorded, which is safe for the same
+   reason (each such `GRAPH_006` proves the message is in no session of that chain). Only the closed answer counts:
+   the control plane marks it `details.reason: closed` and not retryable. A `GRAPH_006` that is retryable
+   (`reason: contended` — carry-overs kept racing until the control plane's retry cap, so it never saw the end of the
+   chain) or that has no such reason (a run's conflict raised by the submission on an open session) opens no new
+   session, first send or resend: a retryable one is retried and then leaves the message `pending` (ERROR `channel
+   message not confirmed, message left pending`); the other is a permanent failure (step 8). A resend whose session answers `401`
+   opens no new session (a deleted session and a refused token look the same): the message stays `pending` (WARN
+   `channel session of an earlier send is gone, message left pending`) and the cap below settles it. A vanished
+   deployment still switches a resend to a new session — that answer means the message's turn ended `ignored` without
+   a run.
+6. **Answers.** A graph target's run result is delivered as in step 9. An agent target is a direct
+   task per turn; when the turn is done the gateway reads the answer from the session — the assistant turn of
+   that run, made from the output value under `reply_key`. The check is a poll (every 5 seconds at first, then
+   slower as in step 9), so the answer can lag by up to the poll interval. Text is cut to fit 3500
+   characters and the platform's message limit and ends with `(truncated)` (a non-string output value was
+   already turned into JSON text by the control plane; Slack: sent in the original thread, except for a direct message outside a thread, which is answered at the top level because the whole chat is one session; Telegram: as a reply to the message). An empty answer cannot be told from a
+   failed task — both send the failure notice of step 8. No `reply_key` means no reply.
+7. **Missing target.** The existence of the target deployment is checked when a message is handed
+   over, not at startup (a deployment may come up later). When there is none — the control plane
+   answers `NF_001` or `RT_010` to the session creation or to the message — the gateway sends the conversation the
    fixed text `The target of this channel is not deployed right now.` (nothing from the control
    plane, no retry), logs the warning `channel target is not deployed` (`target_kind`:
    `graph` | `agent`, `error_code`) once, and counts the message as
    `aaestro_channel_messages_total{direction="inbound", status="failed"}`. Graph targets get this
    notice too.
-7. If an agent task fails (or the call itself fails) the gateway replies to the chat the message came from (the group, for a group binding) with a short notice
+8. **Failures.** A failure after which the control plane may have accepted the message (any retryable error,
+   a response timeout included) is retried with the same `message_id`. If the retries run out, the message is
+   **not** closed as failed: it stays `pending` with no notice (ERROR `channel message not confirmed, message left pending`),
+   and the gateway handles it again while it runs (Pending recovery, below). Only a permanent error is a failure. For an agent target, or a graph
+   binding that declares `deliver: [run_failed]`, the gateway replies to the chat the message came from (the group, for a group binding) with a short notice
    `The request could not be completed (<error code>).`. The code appears only when it is a known
-   Aaestro code. Nothing else — no message, details or text — is sent. Any other graph failure sends no notice.
-8. The message is marked done whatever the result, so a restart does not replay failures.
-9. **Run results** (#1081). When the binding declares `deliver`, a submitted run (also one the control
-   plane already had, `GRAPH_006`) is recorded as watched. A separate task asks the control plane
+   Aaestro code. Nothing else — no message, details or text — is sent (a missing target has its own notice, step 7).
+   Another graph binding sends no failure notice. Whatever the permanent result, the message is marked done, so a restart does not replay failures.
+   Every reply of a handling (this notice, the not-deployed notice of step 7, the steer notices of step 5, a
+   decision's confirmation) is sent only **after** the message is marked done, and only by the handling that
+   closed it: if closing fails the message stays `pending` with nothing sent, and the next handling sends its own
+   reply once (a resend that the control plane answers from the turn may send a different one — for example a
+   failure notice instead of the not-deployed notice). A reply whose send fails after the close is not resent.
+   Replies go out after the conversation's order lock is released, so in one conversation a later message's reply
+   can arrive before an earlier one's (each reply still answers its own message through `reply_to`).
+   A resend (Pending recovery) that is answered `ignored` because the queued submission of the message failed
+   permanently while its answer was lost is a failure too. The control plane records why a turn ended `ignored`
+   on the turn (`ignored_by` in `GET /v1/sessions/{id}`, present on ignored turns only): `submission` — it never
+   became a run (a permanent submission failure, or the queue of a session that was closed) — or `followup` — an
+   intended drop (`followup: ignore` while a run is busy, a steer that could not be passed). On `submission` the
+   gateway logs ERROR `channel message failed` (`result` `ignored`, no code), counts `inbound`/`failed` and sends
+   the notice without a code under the same rule, whatever the binding's `followup`. The notice comes from the
+   turn's watch, which records the delivery before it sends: the gateway uses the watch the turn already has (the
+   first handling was answered `queued`) or writes one now — if it cannot, the message stays `pending` and nothing
+   is sent — so the conversation gets it once even if the message is handled again. `followup`, a missing value (a turn stored before the field existed) or an unknown one is not a failure:
+   the message is closed as handled, and a watched turn that ends that way is closed without a notice.
+9. **Run results** (#1081). When the binding declares `deliver`, the run of a message (also one the
+   control plane already had, a replay) is recorded as watched. A separate task asks the control plane
    `GET /v1/runs/{run_id}` for every watched run — every 5 seconds for the first minute of a run's
    watch, then at a doubling interval (10, 20, 40, up to 60 seconds) so a run that never ends (a service
    run, a long approval wait) is not polled every tick; inbound messages are received,
@@ -207,24 +291,64 @@ connection permission. A binding may target a graph or agent of any group.
       `This approval has already been decided.`; any other failure is logged (code only) and counted
       `failed` with no reply. `edit` is not offered by buttons.
 
-> **Not implemented yet (#367):** a follow-up message in the same thread starts another run instead
-> of steering the running one.
-
 ## 4. Delivery guarantees
 
 - **At-least-once receive, deduplicated.** The inbox key is (channel, platform message id). The
   adapter acknowledges a message to the platform only on the *next* receive call, after the gateway
   recorded it; if recording fails the gateway stops instead of receiving again.
-- **Restart recovery.** Messages still `pending` in the store are processed again after a restart. A
-  graph submit is idempotent (same run id). A direct invoke is **at-most-once**: the gateway marks
-  the message `invoking` before the call, and a restart that finds such a message does not call the
-  agent again — it closes the message and then sends a failure notice to the conversation (at most once). The cost: a
-  crash after the mark but before the call also loses that message (the user gets the notice). If
-  the message cannot be closed the notice is not sent (the next restart tries again); a crash
-  after closing but before the notice, or a failed notice send, loses the notice. If the mark
-  cannot be written, nothing is called and the message stays `pending` for the next restart.
-- **Retries.** Listing deployments and submitting a run retry transient network failures (three
-  attempts). A direct invoke and reply sends are not retried. A reply failure is logged and counted
+- **Pending recovery.** Messages still `pending` in the store are processed again at start and then
+  every 60 seconds while the gateway runs (`PENDING_RETRY_INTERVAL_S` — one handling makes at most twelve
+  calls: creating a session and posting, plus the create and post of the redeploy switch, three attempts each —
+  so a message knocks on the control plane at most twelve times a minute; an `ignored` answer adds one session read). A message already queued
+  or being handled is not queued again, and requeued messages go in the order they were received and pass
+  the same per-conversation order lock. Limit: while an earlier message of a conversation is `pending`, a
+  later one of the same conversation can be handled first. A message still `pending` an hour after it
+  was received (`PENDING_MAX_AGE_S` — counted from the inbox `received_at`, written with the store clock, so
+  a restart does not start the count again and an old message never becomes a late run after a restart) is
+  not sent again — at start and while running alike (messages queued or being handled are left out). A requeued
+  message that passes the hour while it waits for a worker or its conversation's lock, or between post
+  retries, is checked again right before every post attempt and is not posted either; it goes to the same check
+  (a newly received message is not re-checked). Before closing it the gateway checks whether the control plane
+  already took it: with no session recorded on its inbox row it was never sent and is closed without a lookup —
+  after the same gates as a new message (step 3: a sender outside `users.allow`, or no matching binding, closes it
+  as `inbound`/`denied` with no notice; a message that may have missed them because closing failed or the gateway
+  was down sends nothing to such a chat);
+  otherwise it reads the session it was first sent to (`GET /v1/sessions/{id}`, one call per such message per
+  cycle) and looks for the turn with the message's `message_id`. If the turn exists the message is **not** a
+  failure: the gateway puts the same watch as the normal path on it (the result goes back to the original
+  conversation), marks it done and counts it `inbound`/`completed` like a handled message (INFO `channel message
+  pending too long was accepted, closed`). A turn that ended `ignored` with `ignored_by: submission` (step 8) is a
+  failed submission: it is closed as failed (ERROR `channel message failed`, `result`
+  `ignored`) with the notice without a code (left to the turn's watch when it has one, so it is sent once). If there is no turn it is closed as failed (ERROR
+  `channel message pending too long, closed`, `error_code` `TO_001`, counted
+  `inbound`/`failed`), with the failure notice of step 8 under the same rule (agent targets, graph
+  bindings that declare `deliver: [run_failed]`). Any failure of the check (the map cannot be read, or the session
+  lookup fails — unreachable control plane, any error) is a failed check: nothing is closed or sent: WARN
+  `channel pending message not checked` and the next cycle checks again, with no cap of its own. A recorded session
+  that answers `401` is decided at the end of the cycle, like a watch's `401` (Limitations): if another lookup of the
+  same cycle proved the token — another message's stale check, or a watch check of the `poll_runs` round that follows
+  — the session is taken as gone and the message is closed as failed like a message without a turn (`TO_001`, one
+  notice). Otherwise nothing is closed and the next cycle checks again: a lone stale message with no other lookup and
+  no watch stays `pending` and is checked every cycle (no extra lookup is made to prove the token). The `401` itself
+  is not counted as proof, so a wrong token closes nothing. Limit: the check reads the
+  session the message was first sent to and does not follow a carry chain forward (the id of the session that
+  took over is the control plane's internal carry id, which the gateway does not use). It misses a message whose
+  own post carried a quiet session over, so its turn is in the session that took over, and whose answers were all
+  lost — such a message is closed as failed although the later session holds its turn. A resend before the hour
+  does find that turn (the control plane follows the chain). If closing cannot be recorded,
+  nothing is sent and the next cycle checks again; a message that another handling finished in the meantime
+  is left as it is (the close only changes a row that is still `pending`). A failed requeue cycle (the store cannot be read) is a WARN
+  (`channel pending messages not retried`) and the watch loop goes on. The
+  message is **idempotent in the control plane**: the `message_id` is derived from the platform message, so posting
+  it again answers with the turn that exists and no second run (or direct task) starts. The map from
+  the conversation to the session, and the session on the message's inbox row, are written before the message is
+  sent. If either cannot be written, or the delivery watch (below) cannot be recorded after the message went in,
+  the message is left `pending` (ERROR `channel session not recorded, message left pending` / `channel delivery not
+  recorded, message left pending`) and the next requeue cycle posts it again to the same session.
+- **Retries.** Creating a session and posting a message retry any retryable failure, whatever its category (three
+  attempts — the `message_id` makes the repeat safe; a session created by a lost response stays empty). When they
+  are used up the message stays `pending` (step 8). Reply
+  and notice sends are not retried. A reply failure is logged and counted
   (`outbound`/`failed`) and does not undo the handled message.
 - **Gate notices are at-most-once too.** The notice row (`gate_notices`) is written before the send;
   only a send the platform certainly did not receive is sent again on the next poll, and only while
@@ -236,11 +360,10 @@ connection permission. A binding may target a graph or agent of any group.
   on the next poll cycle (up to 60 seconds late for a run watched for over a minute). Any other failure (a timeout, an error after the request left) is logged
   (WARN `channel run delivery failed`, `kind`, `error_code`, `cause`, `retried`), counted
   `outbound`/`failed` and not resent.
-- If recording a submitted run (the conversation → run map or the watch) fails, the message is left
-  `pending` instead of done (ERROR `channel run not recorded, message left pending`, `run_id`,
-  `error_code`); the next restart submits it again, gets `GRAPH_006` and records the watch then.
-- The store keeps the delivery keys (to deduplicate), the conversation → run map and the run
-  delivery rows forever; message bodies are deleted when the message is done.
+- **Agent answers are at-most-once too.** The `turn_watches` row is marked `sending` before the send,
+  with the same rules for resending as run results.
+- The store keeps the delivery keys (to deduplicate) and the conversation → session map; see section 9 for
+  what is pruned. Message bodies are deleted when the message is done.
 
 ## 5. Running it
 
@@ -303,6 +426,18 @@ All settings come from the environment; the process reads no config file. An unk
 | `AAESTRO_LOG_LEVEL` / `AAESTRO_LOG_FORMAT` | no | Log level (default `INFO`) and format (`json` is the default; any other value gives pretty console output) |
 | each declared `secrets.app` / `secrets.bot` key | yes | The platform credentials. A missing one stops startup with `CFG_002` (key names only) |
 
+**Upgrading from a gateway before sessions (#1166).** Prerequisite: set `orchestrator.session_store` on the
+control plane to a persistent file path **before** starting the upgraded control plane. Without it the control
+plane opens no session routes (WARN `conversation sessions disabled — orchestrator.session_store is not set` at its
+start), the channel token gets `401` on `POST /v1/sessions`, and every message fails permanently: ERROR `channel
+message failed` (`error_code` `ACC_001`, `http_status` `401`), counted `inbound`/`failed`, with the failure notice of
+step 8 where that rule applies — the same signs as a wrong channel token. Nothing piles up as `pending`.
+The store schema changed (inbox `conversation_key` → `session_key` and a new `session_id` column; the
+`conversations` table became `sessions` and `turn_watches`) and there is no migration:
+stop the gateway and **delete the store file** (the path in `AAESTRO_CHANNEL_STORE`, `/var/lib/aaestro/channels.db` in the image)
+before starting the new one. Messages still `pending` in the old file are lost, and the de-duplication of
+the old delivery keys starts over. Upgrade the control plane first — the gateway needs its session routes and the narrower channel scope.
+
 ### The channel token
 
 Set `orchestrator.channel_token` on the control plane (environment override
@@ -310,11 +445,19 @@ Set `orchestrator.channel_token` on the control plane (environment override
 `AAESTRO_CHANNEL_TOKEN`. It reaches exactly these routes and nothing else (any other route answers
 `401`):
 
-- `GET /v1/deployments`
-- `POST /v1/runs`
-- `POST /v1/agents/{name}/invoke`
+- `POST /v1/sessions` — the session is recorded as created by the channel (`created_by`)
 
-and, **only for a run the channel itself submitted** (`submitted_by=channel` in the run record):
+and, **only for a session the channel itself created**:
+
+- `GET /v1/sessions/{session_id}`
+- `POST /v1/sessions/{session_id}/messages`
+
+For an operator's session, an unknown id and a malformed id these answer the same `401` as any
+other route the token does not reach — whether the session exists is not revealed (the control plane logs WARN
+`channel session access refused`). Session listing and closing are operator-only.
+
+and, **only for a run the channel itself submitted** (`submitted_by=channel` in the run record — the
+runs of a channel session carry it):
 
 - `GET /v1/runs/{run_id}`
 - `GET /v1/runs/{run_id}/gate`
@@ -324,19 +467,24 @@ and, **only for a run the channel itself submitted** (`submitted_by=channel` in 
 For a run an operator submitted, an unknown run or a `direct-` run with no record, these four answer
 the same `401` the channel token gets on any other operator route — whether the run exists is not
 revealed, so a leaked channel token cannot read or decide an operator's run. Run listing, drain,
-cancel, resume, fork and checkpoints stay closed to the channel token. The gateway uses the first two for run results (#1081) and gate
-notices (#1083) and the decisions route for approver buttons; steer is still unused (#1084).
+cancel, resume, fork and checkpoints stay closed to the channel token. **Run submission
+(`POST /v1/runs`), direct invoke (`POST /v1/agents/{name}/invoke`) and the deployment list
+(`GET /v1/deployments`) are operator-only now** — a channel reaches the graph or the agent only through its own sessions. The gateway uses the session routes for every message
+and for agent answers, the first two run routes for run results (#1081) and gate notices (#1083)
+and the decisions route for approver buttons; steer is still unused (#1084).
 
-What that scope still allows: it can submit a run to **any** deployment, choose the run id, call
-**any** agent directly, and read the deployment list, which includes container ids, images and
-ports. Treat it as a credential of the gateway process.
+What that scope still allows: it can create a session on **any** graph or agent (and deployment) the
+control plane accepts for a session target, post messages that start runs of its own sessions, and read
+the turns of the sessions it created. It cannot read the deployment list or an operator's run. Treat it as a credential of the gateway process.
 
 Rules:
 
 - It must differ from `orchestrator.control_token` and `orchestrator.access_enforcer_token`; equal
   values fail config loading.
-- Runs and direct calls it makes are logged by the control plane with `submitted_by=channel`
-  (`operator` for the operator token). The run record keeps the submitter (`submitted_by`:
+- Sessions it creates are recorded with `created_by=channel`, and the graph runs
+  of those sessions carry `submitted_by=channel` in the run record and the control plane log
+  (`operator` for the operator token). A direct task of an agent session is not kept in the run store and its log has no
+  `submitted_by`; the session's `created_by=channel` tells who it belongs to. The run record keeps the submitter (`submitted_by`:
   `operator` | `channel`) from its first write; resume does not overwrite it. A fork run is the
   operator's (fork is operator-only), and a record without the field is the operator's.
 - Decision and steer audit lines carry `submitted_by` (who submitted the run) and `requested_by`
@@ -363,7 +511,9 @@ Rules:
    (`secrets.bot`). Grant the `chat:write` scope.
 3. Subscribe to the bot events `message.channels`, `message.groups`, `message.im` and
    `message.mpim`, and invite the bot to the channels it should listen in.
-4. Replies are plain text (markup disabled, `&`, `<`, `>` escaped) in the original thread.
+4. Replies are plain text (markup disabled, `&`, `<`, `>` escaped) in the original thread. A direct message
+   outside a thread (and a button press in one) is answered at the top level, not in a thread: the whole chat is one session,
+   and a thread under the message would be another session.
 5. To receive button presses, turn on **Interactivity & Shortcuts** in the app settings (with Socket
    Mode no Request URL is needed). Presses arrive as `interactive` envelopes, are acknowledged like
    messages, and the sender must be on the allow list (`CHAN_001` otherwise). Button labels are at most
@@ -391,7 +541,7 @@ is disabled for the app, startup fails with `CFG_002`.
   `outbound`, `status` is `completed`, `denied` or `failed` (`denied` = user outside the allow list,
   or no matching binding). Series are exposed at startup.
 - Log fields: `channel`, `platform` on every line; message lines add `chat` and `platform_user`;
-  run submissions add `run_id`, agent calls add `agent`. Failures carry `error_code`. Message text
+  messages handed to a session add `session_id`, run delivery lines add `run_id`. Failures carry `error_code`. Message text
   is never logged — only its length (`text_chars`). Run result sends are counted as
   `outbound`/`completed` or `outbound`/`failed`; their lines are `channel run delivered`,
   `channel run delivery failed`, `channel run ended, nothing to deliver` and
@@ -400,7 +550,7 @@ is disabled for the app, startup fails with `CFG_002`.
   rate limit, HTTP 429, retryable; a reply send is not retried). Startup refusals: `CFG_001` (unknown
   setting, unreadable or missing declarations, unsupported platform, Telegram polling conflict),
   `CFG_002` (credential not set or refused by the platform). Store failures are `STOR_003`.
-- Audit: the control plane logs `submitted_by=channel` for runs and direct invokes made by the gateway.
+- Audit: the graph runs of the sessions the gateway created carry `submitted_by=channel`; the sessions themselves carry `created_by=channel` (also for agent sessions, whose direct tasks leave no run record).
 
 ## 8. Security notes
 
@@ -414,16 +564,31 @@ is disabled for the app, startup fails with `CFG_002`.
 
 ## 9. Known limits and follow-ups
 
-- Thread follow-ups do not steer a running run (#367).
+- The `steer` follow-up is passed to the control plane's session; whether it lands is up to the run (accepted at the
+  next turn boundary, not guaranteed). An agent target accepts the `new_run` follow-up only.
+- A watched session, turn or run that answers `401` (or `NF_001`) is treated as gone and its watch is closed — at the end of
+  the poll cycle. The control plane answers the same `401` when the channel token itself is refused (a wrong or rotated token), so the
+  gateway cannot tell a vanished session from a refused token. If **every** answer of a cycle is `401`, it takes it for a token problem and closes
+  nothing (ERROR `channel token refused for every watch, nothing closed`); only a cycle with at least one answer that
+  proves the token closes its `401` watches — a check that succeeded, or a typed control plane `4xx` other than
+  `401` / `403` (`NF_001`, `GRAPH_006`, … come only after the token passed; a formless `4xx`, such as a proxy page,
+  does not count). A timeout, a connection failure, a `5xx`, a
+  response of an unexpected shape or a defect in the check proves nothing.
+  Limit: with a single watch, a vanished run or session is not closed either and keeps being asked at the backoff interval.
+- An agent's answer is read from the session by polling, so it can arrive up to the poll interval (5 seconds at
+  first, up to 60) after the task ends.
 - A watched service run never ends, so it stays watched, at a 60-second poll interval. The interval is
   kept in memory, so after a gateway restart every run is polled every 5 seconds again for a minute. An
   approval notice, a run end or a resend can be up to 60 seconds late for a run watched that long.
 - Approval buttons only approve or reject; editing state from a conversation is not offered.
 - Finished rows are pruned: right after start and then hourly, rows older than 7 days are deleted — `done`
   inbox rows, `sent` / `failed` / `closed` run deliveries, and `sent` / `failed` gate notices (a notice of a
-  run still watched is kept). The run delivery rows of a message that is still `pending` or `invoking` are
-  kept until that message is closed, because a restart resubmits it under the same run id. `pending`, `invoking`, `watching`, `retry` and `sending` rows are never
-  deleted, and neither are the `conversations` rows. The 7 days exceed the platform redelivery window (Slack envelope retries last minutes;
+  run still watched is kept), `sent` / `failed` / `closed` turn watches, and `sessions` map rows that were not used for 7 days and whose
+  conversation has no `pending` message (the next message of that conversation opens a new session). The run delivery and turn watch rows are
+  kept while a message older than that is still `pending`, because the check before closing it (Pending
+  recovery) can put its watch on again. A running gateway settles a message an hour after receiving it, so
+  such a message is left only by a gateway that was down longer than that or that cannot check or record the close. `pending`, `watching`, `retry` and `sending` rows are never
+  deleted. The 7 days exceed the platform redelivery window (Slack envelope retries last minutes;
   Telegram does not resend acknowledged updates and keeps unacknowledged ones for at most 24 hours), so a
   pruned key's message does not arrive again. A redelivery beyond that window is handled as a new message
   (not guaranteed against).
