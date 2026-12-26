@@ -84,7 +84,7 @@ def container(workspace: Path, base_image: str) -> Iterator[str]:
     manager = DeploymentManager(
         catalog=catalog,
         author=Author(catalog=catalog),
-        launcher=SimpleNamespace(groups=None),  # type: ignore[arg-type] — 마운트 계산만 쓴다
+        launcher=SimpleNamespace(groups=None, deployer_of=None, user_limits=None),  # type: ignore[arg-type]
         store=InMemoryDeploymentStore(),
     )
     flags: list[str] = []

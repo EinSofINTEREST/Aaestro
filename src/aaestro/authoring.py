@@ -527,12 +527,20 @@ class Author:
         return found, problems
 
     @_serialized
-    def save_graph(self, name: str, topology: GraphTopology, *, revive: bool = False) -> Path:
+    def save_graph(
+        self,
+        name: str,
+        topology: GraphTopology,
+        *,
+        revive: bool = False,
+        admit: Callable[[], None] | None = None,
+    ) -> Path:
         """Validate and write one graph.
 
         검증을 통과한 그래프만 씁니다. 경로의 이름과 선언의 이름이 같아야 합니다 —
         카탈로그에서 **위치가 정체성**이기 때문입니다. ``revive`` 는 지운 키를 다시 써도 된다는
         허가입니다 — 판정 (소유자) 은 라우트가 하고, 그 사이 파일이 생겼으면 일반 갱신입니다.
+        ``admit`` 은 되살려 선언이 하나 늘 때만 잠금 안에서 부른다 — 상한 검사 (#1109).
         """
         if topology.metadata.name != name:
             raise _rejected(
@@ -542,6 +550,8 @@ class Author:
             )
         if not revive:
             self._require_saved("graph", name, self._graph_path(name))
+        elif admit is not None and not self._graph_path(name).is_file():
+            admit()
         existing = self._existing(name, self.catalog.graph)
         if existing == topology:
             return self._graph_path(name)  # 멱등 — 같은 것을 다시 쓰지 않는다
@@ -651,13 +661,19 @@ class Author:
         path.unlink()
 
     @_serialized
-    def create_graph(self, topology: GraphTopology) -> Path:
+    def create_graph(
+        self, topology: GraphTopology, *, admit: Callable[[], None] | None = None
+    ) -> Path:
         """Validate and write a graph under a fresh server-issued key (#1133).
 
         키는 만들기 라우트가 발급해 ``metadata.name`` 에 넣어 온다. 이미 있는 키면 덮지 않는다.
+        ``admit`` 은 잠금 안에서 쓰기 전에 부른다 — 선언 수 상한 (#1109) 을 세고 쓰는 사이에
+        다른 저장이 끼지 않게.
         """
         path = self._graph_path(topology.metadata.name)
         self._refuse_if_saved(path)
+        if admit is not None:
+            admit()
         self._require_ok(self.validate(graphs=[topology]))
         _round_trips(topology, GraphTopology)
         return self._write(path, topology, exclusive=True)
@@ -665,21 +681,35 @@ class Author:
     # --- 에이전트 -----------------------------------------------------------
 
     @_serialized
-    def create_agent(self, manifest: AgentManifest) -> Path:
-        """Validate and write an agent manifest under a fresh server-issued key (#1133)."""
+    def create_agent(
+        self, manifest: AgentManifest, *, admit: Callable[[], None] | None = None
+    ) -> Path:
+        """Validate and write an agent manifest under a fresh server-issued key (#1133).
+
+        ``admit`` 은 ``create_graph`` 와 같다.
+        """
         path = self._agent_path(manifest.name)
         self._refuse_if_saved(path)
+        if admit is not None:
+            admit()
         self._require_ok(self.validate(agents=[manifest]))
         _round_trips(manifest, AgentManifest)
         return self._write(path, manifest, exclusive=True)
 
     @_serialized
-    def save_agent(self, name: str, manifest: AgentManifest, *, revive: bool = False) -> Path:
+    def save_agent(
+        self,
+        name: str,
+        manifest: AgentManifest,
+        *,
+        revive: bool = False,
+        admit: Callable[[], None] | None = None,
+    ) -> Path:
         """Validate and write one agent manifest.
 
         에이전트 자체의 계약(모듈 ref / 그룹 / env_allowlist / quota)과, 이 에이전트를
         참조하는 **모든 저장된 그래프**가 여전히 통과하는지를 함께 봅니다.
-        ``revive`` 는 ``save_graph`` 와 같습니다.
+        ``revive`` · ``admit`` 은 ``save_graph`` 와 같습니다.
         """
         if manifest.name != name:
             raise _rejected(
@@ -689,6 +719,8 @@ class Author:
             )
         if not revive:
             self._require_saved("agent", name, self._agent_path(name))
+        elif admit is not None and not self._agent_path(name).is_file():
+            admit()
         existing = self._existing(name, self.catalog.agent)
         if existing == manifest:
             return self._agent_path(name)

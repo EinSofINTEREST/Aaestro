@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     from aaestro.access.registry import AccessRegistry
     from aaestro.authoring import Author
     from aaestro.catalog import Catalog
+    from aaestro.config import UserLimits
     from aaestro.core.manifest import AgentManifest, GroupManifest, ModelOverride
     from aaestro.core.topology import GraphTopology
     from aaestro.runtime.launcher import AgentLauncher
@@ -98,6 +99,9 @@ UNWIND_WRITE_RETRY = RetryPolicy(
 )
 """되감기가 적는 FAILED · LOST 기록의 쓰기 재시도 — 일시 저장소 오류 (`STOR_003` retryable) 만."""
 
+OPERATOR_DEPLOYER: Final = "@operator"
+"""운영자 주체 — `aaestro.orchestrator.owners.OPERATOR` 와 같은 값 (runtime 은 orchestrator 를
+import 하지 않는다). 배포 기록의 deployer 기본값이다 (#1109)."""
 DEFAULT_READY_TIMEOUT_S = 60.0
 DEFAULT_READY_POLL_S = 0.5
 DECLARATION_LOCK_POLL_S = 0.05
@@ -211,6 +215,10 @@ class DeploymentRecord:
     model_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
     """배포 요청의 노드별 모델 override — ``exclude_unset`` 으로 덤프한 JSON 형태.
     run 이 토폴로지에 다시 입힐 때 "명시한 키만 덮는다" 가 유지되어야 한다."""
+    deployer: str = OPERATOR_DEPLOYER
+    """배포를 요청한 주체 (#1109) — 그래프의 주인과 별개다.
+
+    사용자 상한 · 배포 소유가 이것을 본다."""
 
 
 @dataclass(frozen=True)
@@ -328,7 +336,8 @@ CREATE TABLE IF NOT EXISTS deployments (
     updated_at    TEXT NOT NULL,
     a2a_secret    TEXT NOT NULL DEFAULT '',
     declared      TEXT NOT NULL DEFAULT '[]',
-    model_overrides TEXT NOT NULL DEFAULT '{}'
+    model_overrides TEXT NOT NULL DEFAULT '{}',
+    deployer      TEXT NOT NULL DEFAULT '@operator'
 );
 """
 
@@ -347,6 +356,8 @@ _ADDED_COLUMNS = {
     "a2a_secret": "TEXT NOT NULL DEFAULT ''",
     "declared": "TEXT NOT NULL DEFAULT '[]'",
     "model_overrides": "TEXT NOT NULL DEFAULT '{}'",
+    # 옛 기록은 운영자 것으로 읽힌다 (#1109) — OPERATOR_DEPLOYER 와 같은 값
+    "deployer": "TEXT NOT NULL DEFAULT '@operator'",
 }
 """첫 스키마 이후 더해진 컬럼 — `_migrate` 가 옛 DB 에 채운다. 새로 더할 때 여기에도 적는다."""
 
@@ -410,7 +421,7 @@ class SqliteDeploymentStore:
             with self._lock:
                 cursor = self._connect().execute(
                     "UPDATE deployments SET graph=?, version=?, status=?, agents=?, error=?, "
-                    "updated_at=?, a2a_secret=?, declared=?, model_overrides=? "
+                    "updated_at=?, a2a_secret=?, declared=?, model_overrides=?, deployer=? "
                     "WHERE deployment_id=? AND status=? AND updated_at=?",
                     (*_columns(record)[1:], record.deployment_id, seen.status, seen.updated_at),
                 )
@@ -524,13 +535,13 @@ def _write(conn: sqlite3.Connection, record: DeploymentRecord) -> None:
         "graph=excluded.graph, version=excluded.version, status=excluded.status, "
         "agents=excluded.agents, error=excluded.error, updated_at=excluded.updated_at, "
         "a2a_secret=excluded.a2a_secret, declared=excluded.declared, "
-        "model_overrides=excluded.model_overrides",
+        "model_overrides=excluded.model_overrides, deployer=excluded.deployer",
     )
 
 
 def _insert(conn: sqlite3.Connection, record: DeploymentRecord, on_conflict: str) -> sqlite3.Cursor:
     return conn.execute(
-        f"INSERT INTO deployments VALUES (?,?,?,?,?,?,?,?,?,?) {on_conflict}",  # noqa: S608 — 고정 절만
+        f"INSERT INTO deployments VALUES (?,?,?,?,?,?,?,?,?,?,?) {on_conflict}",  # noqa: S608 — 고정 절만
         _columns(record),
     )
 
@@ -548,6 +559,7 @@ def _columns(record: DeploymentRecord) -> tuple[Any, ...]:
         record.a2a_secret,
         json.dumps(list(record.declared)),
         json.dumps(record.model_overrides),
+        record.deployer,
     )
 
 
@@ -649,6 +661,7 @@ def _row(row: sqlite3.Row) -> DeploymentRecord:
         a2a_secret=_expect(row["a2a_secret"], str),
         declared=tuple(declared),
         model_overrides=overrides,
+        deployer=_expect(row["deployer"], str),
     )
 
 
@@ -780,6 +793,12 @@ class DeploymentManager:
     user_owned: Callable[[str], bool] | None = None
     """에이전트 이름 → 일반 사용자 소유인가 (#1108). 참이면 secrets 를 global 스코프에서 해석하지
     않는다 — 배포 검증 (`Author.user_owned`) 과 같은 판정이다. None 이면 모두 운영자 것."""
+    user_limits: Callable[[str], UserLimits | None] | None = None
+    """배포한 주체 → 사용자 상한 (#1109). None 을 돌려주면 (운영자) 검사하지 않는다 — 배포 수는
+    기록을 만들기 전에, CPU · 메모리는 launcher 의 기동 검사 (`AgentLauncher.admit`) 가 센다."""
+    operator_key_allowed: Callable[[str], bool] | None = None
+    """배포한 주체 → 운영자 키 (프록시 종단 모델 · 결정 provider) 를 써도 되는가 (#1109).
+    None 이면 모두 허용 (계정 저장소 없는 구성)."""
     egress: EgressEndpoints | None = None
     """이그레스 프록시 (#293) — 있으면 외부 HTTPS·모델 API 를 프록시로 보내고 모델 키를 넣지
     않는다."""
@@ -810,6 +829,14 @@ class DeploymentManager:
     (#1015). shortcut: 그 기동의 컨테이너는 health 대기가 끝날 때까지 (최대 ``ready_timeout_s``) 떠
     있고, 해체의 라벨 정리가 지운 뒤 그 기동이 다시 세우는 것은 막지 못한다 — 기동 소유를 기록하게
     되면 해체가 그 기록으로 기동을 끊는다."""
+    _deployers: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+    """배포 id → 배포한 주체 (#1109) — 이 프로세스가 만들었거나 재부착한 끝나지 않은 기록.
+    launcher 의 사용자 합계가 루프에서 저장소를 읽지 않게 메모리에 둔다.
+    모르는 id 는 운영자로 본다."""
+    _limits: dict[str, UserLimits | None] = field(default_factory=dict, init=False, repr=False)
+    """주체 → 상한 (#1109) — 배포 · 재부착 때 스레드에서 읽어 둔 값. 기동 검사는 이것만 본다
+    (저장소는 루프 밖에서 읽는다, #825 · #996). 바뀐 상한은 그 주체의 다음 배포 · 재부착부터
+    반영된다."""
     _rolling_back: set[str] = field(default_factory=set, init=False, repr=False)
     """되감기에 들어간 기동의 배포 id — 해체는 이것을 끊지 않고 끝나기만 기다린다."""
     _reattach_reserved: dict[str, list[tuple[str, int, int]]] = field(
@@ -829,6 +856,11 @@ class DeploymentManager:
         if self.launcher.groups is None:
             # 기동 · 재시작 · 재부착이 모두 카탈로그의 **지금** 그룹 선언으로 quota 를 본다 (#474)
             self.launcher.groups = self._current_group
+        if self.launcher.deployer_of is None:
+            self.launcher.deployer_of = self._deployer_of
+        if self.launcher.user_limits is None:
+            # 조립이 `user_limits` 를 나중에 잇는다 (진입점) — 부를 때 읽는다
+            self.launcher.user_limits = self._user_limits_of
         wiring = [k for k in self.agent_env if k.upper().startswith(WIRING_ENV_PREFIX)]
         if wiring:
             # 배선 키는 프레임워크가 넣는다 — env_allowlist 도 거절하므로 지우라고만 안내한다
@@ -846,6 +878,46 @@ class DeploymentManager:
                 message="agent_env must not carry secrets — secrets go through env_allowlist",
                 details={"keys": secretish},
             )
+
+    def _deployer_of(self, deployment_id: str) -> str:
+        return self._deployers.get(deployment_id, OPERATOR_DEPLOYER)
+
+    def _user_limits_of(self, deployer: str) -> UserLimits | None:
+        return self._limits.get(deployer)
+
+    def _forget(self, deployment_id: str) -> None:
+        """끝난 (STOPPED · FAILED) 배포의 주체 · 상한 기억을 놓는다 (#1109).
+
+        launcher 가 아직 그 배포의 몫 (지우지 못한 레플리카 · 사이드카 · 정리 중인 기동) 을 세면
+        놓지 않는다 — 놓으면 남은 몫이 운영자 몫으로 읽혀 그 사용자 합계에서 빠진다. 그런 배포는
+        다음 해체 (끝난 기록에 대한 해체 호출 포함) 가 다시 판정한다.
+        """
+        if self.launcher.holds(deployment_id):
+            return
+        deployer = self._deployers.pop(deployment_id, None)
+        if deployer is not None and deployer not in self._deployers.values():
+            self._limits.pop(deployer, None)
+
+    async def _forget_if_ended(self, deployment_id: str) -> None:
+        """재부착이 선예약을 놓은 뒤 — 그 사이 끝난 배포의 주체 기억을 놓는다 (#1109 리뷰).
+
+        `_undo_reattach` 의 `_forget` 은 선예약이 아직 남아 늘 건너뛴다. 몫이 남은 배포는 저장소를
+        읽지 않고 넘긴다 (붙인 레플리카가 있는 살아 있는 배포 — 대부분).
+        """
+        if deployment_id not in self._deployers or self.launcher.holds(deployment_id):
+            return
+        try:
+            ended = await self._ended(deployment_id)
+        except Exception as err:  # noqa: BLE001 — 다른 배포의 재부착은 계속한다; 다음 해체가 다시 놓는다
+            log.warning(
+                "deployer of an ended deployment not forgotten",
+                deployment_id=deployment_id,
+                error_code=_code(err),
+                error=type(err).__name__,
+            )
+            return
+        if ended:
+            self._forget(deployment_id)
 
     def _current_group(self, name: str) -> GroupManifest | None:
         """카탈로그의 지금 그룹 선언 — 없으면 None (그 그룹의 quota 는 보지 않는다)."""
@@ -951,7 +1023,12 @@ class DeploymentManager:
     # --- 배포 --------------------------------------------------------------
 
     async def deploy(
-        self, graph_name: str, *, model_overrides: Mapping[str, ModelOverride] | None = None
+        self,
+        graph_name: str,
+        *,
+        model_overrides: Mapping[str, ModelOverride] | None = None,
+        deployer: str = OPERATOR_DEPLOYER,
+        visible: Callable[[str, str], bool] | None = None,
     ) -> DeploymentRecord:
         """Validate, launch every agent, wait for health, record.
 
@@ -961,15 +1038,22 @@ class DeploymentManager:
         ``model_overrides`` (노드 id → 부분 모델 선언) 는 **검증 전에** 토폴로지에 입힌다 —
         override 가 manifest 밖 provider 로 바꾸는 것을 검증이 보고 거절해야 한다.
 
+        ``visible`` 은 사용자 deployer 가 보는 선언 (#1109) — 배포 검증을 저장 · 초안 검증과 같은
+        범위로 좁힌다 (#1108). 남의 깨진 선언이 이 배포를 막거나 finding 으로 새지 않는다.
+        None 이면 전부 (운영자).
+
         Raises:
             AaestroError: VALIDATION/``VAL_002`` if an override names an unknown node,
                 ``VAL_001`` if the graph fails deployment validation,
                 CONFIG/``CFG_001`` if the graph declares connections, the access registry is off
                 and token mode is not explicitly allowed (#415),
                 RUNTIME/``RT_010`` if a teardown cancelled this start — 되감기가 끝났고 기록은
-                해체의 것이다 (#907).
+                해체의 것이다 (#907),
+                RUNTIME/``RT_006`` if the deployer is at their deployment limit,
+                FORBIDDEN/``ACC_001`` if the deployer may not use operator keys (#1109).
         """
         relayed = await self._relayed_providers()
+        author = self.author if visible is None else replace(self.author, visible=visible)
         # 선언 읽기부터 기록까지 선언 저장과 같은 잠금 안에서 — 검증한 선언과 마운트되는 선언이
         # 같고, 기록이 생긴 뒤의 저장은 `in_use` 가 막는다 (#849). 이 구간의 await 는 저장소 ·
         # 빌드 조회를 루프 밖으로 넘긴 것뿐이다 (#825). 기본 executor 가 아니라 이 배포만의
@@ -980,7 +1064,7 @@ class DeploymentManager:
         )
         try:
             record, topology, manifests = await self._record_held(
-                graph_name, model_overrides, relayed, held
+                graph_name, model_overrides, relayed, held, deployer, author
             )
         finally:
             held.shutdown(wait=False)  # 남은 호출은 끝까지 돌고 스레드가 그 뒤에 끝난다
@@ -1007,6 +1091,8 @@ class DeploymentManager:
         model_overrides: Mapping[str, ModelOverride] | None,
         relayed: tuple[frozenset[str], frozenset[str] | None] | None,
         held: concurrent.futures.Executor,
+        deployer: str,
+        author: Author,
     ) -> tuple[DeploymentRecord, GraphTopology, list[AgentManifest]]:
         """선언 잠금 안에서 검증하고 STARTING 기록을 만든다 — 저장소 호출은 ``held`` 스레드로."""
         async with self._declarations_held(graph_name):
@@ -1017,7 +1103,7 @@ class DeploymentManager:
             # 모듈 로드가 파일을 훑는다 — 취소돼도 끝까지 기다려 선언 잠금이 먼저 풀리지 않게 한다
             report = await _settle_on(
                 held,
-                self.author.validate,
+                author.validate,
                 graphs=[topology],
                 with_saved_graphs=False,
                 deploying=True,
@@ -1039,6 +1125,12 @@ class DeploymentManager:
             # 기록 · 점유 전에 — 프록시에 upstream 이 없는 provider 는 기동해도 호출마다 404 다
             # (#644)
             _check_proxy_upstreams(topology, manifests, relayed)
+            if self.operator_key_allowed is not None:
+                allowed = await _settle_on(held, self.operator_key_allowed, deployer)
+                _refuse_operator_keys(topology, manifests, allowed=allowed)
+            # 선언 잠금 (flock — 프로세스 사이에도 하나) 안에서 세고 기록한다 — 동시 배포가 함께
+            # 통과하지 않는다 (#1109)
+            limits = await _settle_on(held, self._check_deployment_count, deployer)
             # 사이드카 · 포트 · 신원 · 기록 어느 것보다 먼저 — 겹치는 배포의 되감기는 떠 있는 배포의
             # 사이드카와 포트 기록을 치운다 (#473). 첫 await 전에 잡아야 동시에 온 배포도 막힌다
             # 배포 id 를 점유 전에 정한다 — 기동 중에 막힌 배포가 무엇을 기다리는지 알 수 있게
@@ -1055,6 +1147,7 @@ class DeploymentManager:
                     node_id: o.model_dump(mode="json", exclude_unset=True)
                     for node_id, o in overrides.items()
                 },
+                deployer=deployer,
             )
             # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
             # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794).
@@ -1078,7 +1171,37 @@ class DeploymentManager:
                     retryable=True,  # 다시 보내면 새 id 를 받는다
                     details={"deployment_id": record.deployment_id},
                 )
+            # 기록이 생긴 뒤에 기억한다 — 생성이 실패 · 취소된 id 가 남지 않게. 기동 검사
+            # (`AgentLauncher.admit`) 가 이 배포의 몫을 그 주체에게 센다 (#1109)
+            self._deployers[record.deployment_id] = deployer
+            self._limits[deployer] = limits
         return record, topology, manifests
+
+    def _check_deployment_count(self, deployer: str) -> UserLimits | None:
+        """끝나지 않은 그 주체의 배포 + 이번 것이 사용자 상한을 넘으면 ``RT_006`` (#1109).
+
+        저장소를 읽으므로 배포 스레드에서 부른다. 읽은 상한을 돌려준다 — 기동 검사가 쓸 값이다.
+        """
+        limits = None if self.user_limits is None else self.user_limits(deployer)
+        if limits is None:
+            return None
+        held = sum(
+            1
+            for r in self.store.list()
+            if r.deployer == deployer and r.status in _HOLDS_DECLARATIONS
+        )
+        if held + 1 > limits.deployments:
+            # 수치만 — 남의 배포 id · 이름은 싣지 않는다
+            raise AaestroError(
+                category=ErrorCategory.RUNTIME,
+                code=ErrorCode.RT_006,
+                message="user deployment quota exceeded",
+                details={
+                    "requested_deployments": held + 1,
+                    "quota_deployments": limits.deployments,
+                },
+            )
+        return limits
 
     async def _tracked[T](self, deployment_id: str, work: Coroutine[Any, Any, T]) -> T:
         """기동 단계를 안쪽 태스크로 돌리고 추적표에 올린다 — 해체가 요청이 아니라 그 단계만 끊는다.
@@ -1320,6 +1443,7 @@ class DeploymentManager:
                 # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
                 try:
                     if written or await self._ended(deployment_id):
+                        self._forget(deployment_id)
                         await _settle(self.store.drop_names, deployment_id)
                 except AaestroError as drop_err:
                     bound.warning("container names not dropped", error_code=drop_err.code)
@@ -1365,6 +1489,7 @@ class DeploymentManager:
                 DeploymentStatus.FAILED,
             ):
                 # 종결을 적은 뒤 이름 표 정리가 실패했을 수 있다 — 해체를 다시 부르면 다시 지운다
+                self._forget(deployment_id)
                 await _settle(self.store.drop_names, deployment_id)
                 return record
         if running is None:
@@ -1403,6 +1528,7 @@ class DeploymentManager:
             DeploymentStatus.FAILED,
         ):
             # 조회를 기다린 사이 앞선 해체가 끝났다 — 끝난 배포는 다시 정지하지 않는다
+            self._forget(deployment_id)
             await _settle(self.store.drop_names, deployment_id)
             return record
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
@@ -1460,6 +1586,7 @@ class DeploymentManager:
             **{**record.__dict__, "status": DeploymentStatus.STOPPED, "updated_at": _now()}
         )
         await _settle(self._put, stopped)
+        self._forget(record.deployment_id)
         await _settle(self.store.drop_names, record.deployment_id)
         self._bind_log(stopped).info("deployment stopped", agents=len(record.agents))
         return stopped
@@ -1528,6 +1655,13 @@ class DeploymentManager:
         """
         touched: list[DeploymentRecord] = []
         records = await asyncio.to_thread(self.store.list)
+        # 기동 검사가 재부착한 몫을 그 배포의 주체에게 센다 (#1109)
+        live = [r for r in records if r.status in _HOLDS_DECLARATIONS]
+        self._deployers.update({r.deployment_id: r.deployer for r in live})
+        if self.user_limits is not None:
+            deployers = {r.deployer for r in live}
+            read = self.user_limits
+            self._limits.update(await asyncio.to_thread(lambda: {d: read(d) for d in deployers}))
         # 넘겨받기 전에 살아 있는 배포의 선언 몫을 먼저 센다 — 재부착이 한 배포를 기다리는
         # 동안 들어온 기동이 아직 넘겨받지 않은 몫을 빼고 세지 않게 (#1050)
         readable = await asyncio.to_thread(self._prereservable, records)
@@ -1540,6 +1674,7 @@ class DeploymentManager:
                 finally:
                     prereserved = held.pop(record.deployment_id, None)
                     self._release_prereserved(record.deployment_id, prereserved)
+                await self._forget_if_ended(record.deployment_id)
                 # 선예약을 놓은 뒤에 — 어느 경로로 LOST 가 됐든 남은 사이드카를 센다 (#910)
                 await self._restore_if_lost(record)
         finally:
@@ -2375,6 +2510,7 @@ class DeploymentManager:
         if not await self._ended(deployment_id):
             return
         try:
+            self._forget(deployment_id)
             await _settle(self.store.drop_names, deployment_id)
         except Exception as err:  # noqa: BLE001 — 다음 해체 · 재배포가 다시 지운다
             bound.warning(
@@ -3412,6 +3548,44 @@ def _check_proxy_upstreams(
                 message=f"model provider has no upstream on the egress proxy: {provider}",
                 details={"agent": agent, "provider": provider},
             )
+
+
+def _refuse_operator_keys(
+    topology: GraphTopology, manifests: Sequence[AgentManifest], *, allowed: bool
+) -> None:
+    """운영자 키 자격이 없는 주체의 배포를 거절한다 — 판정은 이 한 곳이다 (#1109).
+
+    프록시가 종단하는 모델 (``credential: subscription`` 이 아닌 것 — 노드 · 배포 override 를 입힌
+    최종 모델) 과 결정 provider 는 운영자 키를 쓴다.
+    """
+    # 후속 #1114: 사용자 자신의 키가 있으면 여기서 통과시킨다
+    if allowed:
+        return
+    by_name = {m.name: m for m in manifests}
+    for node in topology.spec.nodes:
+        manifest = None if node.agent is None else by_name.get(agent_name(node.agent))
+        if manifest is None:
+            continue
+        if manifest.spec.model.overridden(node.model).credential != "subscription":
+            raise _operator_key_refused(
+                manifest.name,
+                "spec.model.credential" if node.model is None else f"nodes.{node.id}.model",
+                "operator_key_not_allowed",
+            )
+    for manifest in sorted(manifests, key=lambda m: m.name):
+        if manifest.spec.decision is not None:
+            raise _operator_key_refused(
+                manifest.name, "spec.decision", "decision_operator_key_not_allowed"
+            )
+
+
+def _operator_key_refused(agent: str, field_name: str, reason: str) -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.FORBIDDEN,
+        code=ErrorCode.ACC_001,
+        message="this account may not deploy agents that use operator keys",
+        details={"field": field_name, "reason": reason, "agent": agent},
+    )
 
 
 def _proxy_error(

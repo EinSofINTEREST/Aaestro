@@ -1156,6 +1156,7 @@ def test_the_account_store_tells_the_registry_which_agents_users_own(
 ):
     """사용자 에이전트의 global memory space 는 이 조회로 닫힌다 (#1108) — 없으면 지금과 같다."""
     from aaestro.orchestrator.accounts import SqliteAccountStore
+    from aaestro.orchestrator.owners import OPERATOR
 
     accounts: dict = {}
     if with_accounts:
@@ -1181,6 +1182,12 @@ def test_the_account_store_tells_the_registry_which_agents_users_own(
 
     if not with_accounts:
         assert deployments.access.user_owned is None
+        assert getattr(deployments, "user_limits", None) is None
         return
     assert deployments.access.user_owned("u-agent") is True
     assert deployments.access.user_owned("operator-agent") is False
+    # 사용자 상한 · 운영자 키 자격은 배포한 주체로 (#1109) — 운영자는 보지 않는다
+    assert deployments.user_limits(OPERATOR) is None
+    assert deployments.user_limits("alice").deployments == 2
+    assert deployments.operator_key_allowed(OPERATOR) is True
+    assert deployments.operator_key_allowed("alice") is False

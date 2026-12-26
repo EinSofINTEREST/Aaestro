@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from aaestro.core.manifest import AgentManifest
     from aaestro.core.topology import GraphTopology
     from aaestro.orchestrator.accounts import SqliteAccountStore
+    from aaestro.runtime.deployments import DeploymentRecord
 
 # 사용자 이름 규칙 (`login.USERNAME_PATTERN`) 이 받지 않는 `@` 로 시작해 어떤 이름과도 겹치지 않는다
 OPERATOR = "@operator"
@@ -47,14 +48,27 @@ def require_run_owner(store: SqliteAccountStore, principal: str, run_id: str, gr
         raise unknown_run(run_id)
 
 
-def require_deployment_owner(
-    store: SqliteAccountStore, principal: str, deployment_id: str, graph: str
-) -> None:
-    """A deployment belongs to its graph's owner — refuse like an unknown deployment."""
+def owns_deployment(principal: str, record: DeploymentRecord) -> bool:
+    """A deployment belongs to whoever deployed it (#1109) — not to its graph's owner.
+
+    운영자는 모든 배포를 본다. 운영자가 사용자 그래프를 배포하면 그 배포는 운영자 것이다.
+    """
+    return principal == OPERATOR or record.deployer == principal
+
+
+def owned_deployments(
+    principal: str, records: Iterable[DeploymentRecord]
+) -> list[DeploymentRecord]:
+    """The deployments ``principal`` sees — every one for the operator (#1109)."""
+    return [r for r in records if owns_deployment(principal, r)]
+
+
+def require_deployment_owner(principal: str, record: DeploymentRecord) -> None:
+    """Refuse someone else's deployment like an unknown one (``NF_001``, #1109)."""
     from aaestro.runtime.deployments import not_deployed
 
-    if not _owns(store, principal, "graph", graph):
-        raise not_deployed(deployment_id)
+    if not owns_deployment(principal, record):
+        raise not_deployed(record.deployment_id)
 
 
 def external_access(store: SqliteAccountStore | None, manifest: AgentManifest) -> dict[str, Any]:

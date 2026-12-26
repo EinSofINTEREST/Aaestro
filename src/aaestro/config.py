@@ -300,6 +300,21 @@ class ServiceDefaults(BaseModel):
         return self
 
 
+class UserLimits(ResourceSpec):
+    """Per-user ceilings for signed-up accounts (#1109) — the operator has none.
+
+    가입한 사용자 (역할 user) 의 상한. ``cpu`` · ``memory`` 는 manifest ``runtime.resources`` 와
+    같은 표기이고 그 주체가 배포한 것의 실제 합계와 대조한다. ``deployments`` 는 끝나지 않은
+    배포 수, ``agents`` · ``graphs`` 는 소유한 선언 수다. 계정별 조정은 계정 저장소에 있다.
+    """
+
+    cpu: str = "2.0"
+    memory: str = "4Gi"
+    deployments: int = Field(default=2, ge=0)
+    agents: int = Field(default=20, ge=0)
+    graphs: int = Field(default=20, ge=0)
+
+
 class OrchestratorConfig(BaseModel):
     """Graph orchestration settings."""
 
@@ -372,6 +387,9 @@ class OrchestratorConfig(BaseModel):
     `login_users_file` 이 있어야 한다."""
     signup_max_accounts: int = Field(default=100, gt=0)
     """가입 계정 수의 상한 — 넘는 가입은 거절된다."""
+    user_limits: UserLimits = Field(default_factory=UserLimits)
+    """가입한 사용자의 기본 상한 (#1109) — 배포 2 · CPU 2.0 · 메모리 4Gi · 에이전트 20 · 그래프 20.
+    계정별 조정 (`PUT /v1/accounts/{name}/limits`) 이 없으면 이 값이다."""
     session_store: str | None = Field(default=None, min_length=1)
     """대화 세션과 턴의 sqlite 저장소 (#1163). `run_store` 와 같은 파일 경로 규칙이다.
     없으면 세션을 열지 않는다."""

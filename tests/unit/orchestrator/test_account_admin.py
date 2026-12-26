@@ -42,6 +42,8 @@ ADMIN_ROUTES = {
     ("GET", "/v1/accounts"),
     ("POST", "/v1/accounts/{name}/deactivate"),
     ("POST", "/v1/accounts/{name}/activate"),
+    ("GET", "/v1/accounts/{name}/limits"),
+    ("PUT", "/v1/accounts/{name}/limits"),
 }
 
 

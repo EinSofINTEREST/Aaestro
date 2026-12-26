@@ -24,6 +24,7 @@ from typing import Any
 
 import structlog
 
+from aaestro.config import UserLimits
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.sqlite import sqlite_transient
 from aaestro.orchestrator.owners import OPERATOR
@@ -75,6 +76,12 @@ CREATE TABLE IF NOT EXISTS external_approvals (
     decided_by TEXT NOT NULL,
     decided_at REAL NOT NULL
 );
+CREATE TABLE IF NOT EXISTS account_limits (
+    name TEXT PRIMARY KEY,
+    limits TEXT NOT NULL,
+    operator_key INTEGER NOT NULL,
+    updated_at REAL NOT NULL
+);
 """
 OWNER_KINDS = frozenset({"agent", "graph"})
 """소유자를 기록하는 선언 종류 (#1107) — run · 배포는 그래프의 주인을 따른다."""
@@ -121,6 +128,8 @@ class SqliteAccountStore:
 
     path: str | Path
     clock: Callable[[], float] = time.time
+    default_limits: UserLimits = field(default_factory=UserLimits)
+    """설정 ``orchestrator.user_limits`` — 계정별 조정이 없는 키의 값 (#1109)."""
     _conn: sqlite3.Connection | None = field(default=None, init=False, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
@@ -361,6 +370,67 @@ class SqliteAccountStore:
                 "SELECT fingerprint FROM external_approvals WHERE agent = ?", (agent,)
             ).fetchone()
         return None if row is None else str(row[0])
+
+    def set_limits(self, name: str, overrides: dict[str, Any], *, operator_key: bool) -> bool:
+        """Replace one account's limit overrides and operator-key grant (#1109).
+
+        ``overrides`` 는 기본값을 덮는 키만 (검증은 호출자 몫). 계정이 없으면 False — 계정 파일의
+        운영자 이름도 저장소에 없으므로 False 다.
+        """
+        with self._transaction() as conn:
+            if conn.execute("SELECT 1 FROM accounts WHERE name = ?", (name,)).fetchone() is None:
+                return False
+            conn.execute(
+                "INSERT OR REPLACE INTO account_limits (name, limits, operator_key, updated_at)"
+                " VALUES (?,?,?,?)",
+                (name, json.dumps(overrides), int(operator_key), self.clock()),
+            )
+        return True
+
+    def limit_overrides(self, name: str) -> tuple[dict[str, Any], bool]:
+        """One account's limit overrides and operator-key grant — ``({}, False)`` without a row."""
+        with self._reading() as conn:
+            row = conn.execute(
+                "SELECT limits, operator_key FROM account_limits WHERE name = ?", (name,)
+            ).fetchone()
+        if row is None:
+            return {}, False
+        try:
+            overrides = json.loads(row[0])
+            if not isinstance(overrides, dict):
+                raise ValueError("limits row is not an object")
+        except ValueError as err:
+            # 손상된 행도 저장소 읽기 실패다 — 값은 싣지 않는다
+            raise AaestroError(
+                category=ErrorCategory.STORAGE,
+                code=ErrorCode.STOR_003,
+                message="account limits could not be decoded",
+                details={"path": str(self.path)},
+            ) from err
+        return overrides, bool(row[1])
+
+    def user_limits(self, name: str) -> UserLimits:
+        """The effective limits of one account — its overrides over ``default_limits`` (#1109)."""
+        return self.effective_limits(self.limit_overrides(name)[0])
+
+    def effective_limits(self, overrides: dict[str, Any]) -> UserLimits:
+        """Apply limit overrides over ``default_limits`` — no store read.
+
+        한 번 읽은 조정 값에서 실제 상한을 낸다 — 두 번 읽으면 그 사이의 PUT 이 섞인다.
+        """
+        try:
+            return UserLimits.model_validate({**self.default_limits.model_dump(), **overrides})
+        except ValueError as err:
+            raise AaestroError(
+                category=ErrorCategory.STORAGE,
+                code=ErrorCode.STOR_003,
+                message="account limits could not be decoded",
+                details={"path": str(self.path)},
+            ) from err
+
+    def operator_key_allowed(self, name: str) -> bool:
+        """Whether one account may deploy agents that use operator keys (#1109) — 기본 False."""
+        return self.limit_overrides(name)[1]
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:

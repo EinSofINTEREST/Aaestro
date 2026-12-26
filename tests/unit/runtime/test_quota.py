@@ -5,11 +5,13 @@ from __future__ import annotations
 import pytest
 
 from aaestro.core.errors import AaestroError, ErrorCategory
-from aaestro.core.manifest import GroupManifest
+from aaestro.core.manifest import GroupManifest, ResourceSpec
 from aaestro.runtime.quota import (
     ResourceTotals,
     check_group_quota,
     check_host_capacity,
+    check_host_totals,
+    check_user_totals,
     demand_of,
     total_demand,
 )
@@ -230,3 +232,49 @@ def test_non_positive_replicas_is_a_config_error(replicas):
 
 def test_single_replica_is_the_normal_case():
     assert demand_of(agent(replicas=1)).agents == 1
+
+
+# --- CPU 합계는 나노코어로 비교한다 (#1109 리뷰) ----------------------------------
+
+
+def test_a_float_sum_exactly_at_each_cpu_ceiling_passes():
+    """0.1 × 3 = 0.30000000000000004 — 상한 0.3 과 같은 합이 거절되지 않는다."""
+    parts = [agent(f"a{i}", cpu="0.1", memory="1Mi") for i in range(3)]
+    totals = total_demand(parts)
+    assert totals.cpu_cores > 0.3  # 부동소수 합 그대로면 넘는다
+
+    check_group_quota(group(cpu="0.3", memory=None, max_agents=None), parts)
+    check_host_totals(totals, cpu_cores=0.3)
+    check_user_totals(ResourceSpec(cpu="0.3", memory="3Mi"), totals)
+
+
+def test_one_nanocore_past_each_cpu_ceiling_is_rt_006():
+    over = ResourceTotals(cpu_cores=0.300000001, memory_bytes=1, agents=1)
+
+    for check in (
+        lambda: check_group_quota(
+            group(cpu="0.3", memory=None, max_agents=None), [agent("a", cpu="0.300000001")]
+        ),
+        lambda: check_host_totals(over, cpu_cores=0.3),
+        lambda: check_user_totals(ResourceSpec(cpu="0.3", memory="1Gi"), over),
+    ):
+        with pytest.raises(AaestroError) as exc_info:
+            check()
+        assert_rt_006(exc_info)
+
+
+def test_one_byte_past_the_user_memory_ceiling_is_rt_006():
+    limits = ResourceSpec(cpu="1.0", memory="1Mi")
+    check_user_totals(limits, ResourceTotals(memory_bytes=1024**2))
+
+    with pytest.raises(AaestroError) as exc_info:
+        check_user_totals(limits, ResourceTotals(memory_bytes=1024**2 + 1))
+    assert_rt_006(exc_info)
+
+
+def test_cpu_figure_too_large_to_scale_is_still_compared():
+    # 유한하지만 나노코어로 곱하면 무한대가 되는 선언 — 반올림 예외 대신 초과로 판정한다
+    from aaestro.runtime.quota import _cpu_exceeds
+
+    assert _cpu_exceeds(float("1" + "0" * 300), 2.0) is True
+    assert _cpu_exceeds(2.0, float("1" + "0" * 300)) is False
