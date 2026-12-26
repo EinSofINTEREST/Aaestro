@@ -15,6 +15,7 @@
       <button data-tab="agent">에이전트 편집기</button>
       <button data-tab="deployments" data-operator>배포</button>
       <button data-tab="runs" data-operator>Run</button>
+      <button data-tab="sessions" data-operator>세션</button>
       <button data-tab="access" data-operator>권한</button>
       <button data-tab="accounts" hidden>계정</button>
     </nav>
@@ -212,6 +213,52 @@
         <span id="steer-reason" class="muted"></span>
       </form>
       <table id="steers"><thead><tr><th>steer_id</th><th>에이전트</th><th>task_id</th><th>상태</th></tr></thead><tbody></tbody></table>
+    </section>
+
+    <section id="tab-sessions" class="tab">
+      <form id="session-create">
+        <fieldset>
+          <legend>새 세션</legend>
+          <label>대상 종류
+            <select id="session-kind"><option value="graph">graph</option><option value="agent">agent</option></select>
+          </label>
+          <label>이름 <select id="session-name" required></select></label>
+          <label>배포 <select id="session-deployment"></select></label>
+          <label>input_key <input id="session-input-key" required /></label>
+          <label>history_key <input id="session-history-key" /></label>
+          <label id="session-result-label">result_key <input id="session-result-key" /></label>
+          <label id="session-reply-label" hidden>reply_key <input id="session-reply-key" disabled /></label>
+          <button type="submit" id="session-create-button">만들기</button>
+          <p id="session-targets-note" class="muted" role="status"></p>
+        </fieldset>
+      </form>
+      <p id="session-action-error" role="alert" hidden><span id="session-action-error-text"></span> <button type="button" id="session-action-dismiss">닫기</button></p>
+      <p id="sessions-note" class="muted" role="status"></p>
+      <p id="sessions-error" role="alert"></p>
+      <table id="sessions"><thead><tr><th>session_id</th><th>대상</th><th>상태</th><th>진행 중 run</th><th>마지막 활동</th><th></th></tr></thead><tbody></tbody></table>
+      <section id="session-detail" hidden aria-labelledby="session-detail-title">
+        <h2 id="session-detail-title">세션</h2>
+        <p id="session-detail-note" class="muted" role="status"></p>
+        <p id="session-detail-error" role="alert"></p>
+        <p id="session-summary"></p>
+        <ol id="session-turns"></ol>
+        <form id="session-message">
+          <label for="session-text">메시지</label>
+          <textarea id="session-text" rows="3" maxlength="16000" required></textarea>
+          <label>followup
+            <select id="session-followup">
+              <option value="new_run" selected>new_run — 새 run 으로</option>
+              <option value="steer">steer — 진행 중 run 에 개입</option>
+              <option value="ignore">ignore — 무시</option>
+            </select>
+          </label>
+          <span id="session-followup-hint" class="hint"></span>
+          <div class="actions">
+            <button type="submit" id="session-send">보내기</button>
+            <button type="button" id="session-close" class="danger">세션 닫기</button>
+          </div>
+        </form>
+      </section>
     </section>
 
     <section id="tab-access" class="tab">

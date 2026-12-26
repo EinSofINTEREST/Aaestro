@@ -53,6 +53,8 @@ class TurnRole(StrEnum):
 class TurnState(StrEnum):
     QUEUED = "queued"
     SUBMITTED = "submitted"
+    DELIVERING = "delivering"
+    """전달 중인 steer — 접수 · 실패가 확정되기 전이라 이력에 싣지 않는다 (#1197)."""
     STEERED = "steered"
     IGNORED = "ignored"
     DONE = "done"
@@ -143,6 +145,7 @@ class SessionStore(Protocol):
         ignored_by: IgnoreCause | None = None,
     ) -> bool: ...
     def sessions_with_queued(self) -> Sequence[str]: ...
+    def turns_in_state(self, state: TurnState) -> Sequence[SessionTurn]: ...
     def claim_active(self, session_id: str, run_id: str, *, now: float) -> bool: ...
     def release_active(self, session_id: str, run_id: str) -> bool: ...
     def close_session(self, session_id: str, *, now: float) -> bool: ...
@@ -324,6 +327,16 @@ class InMemorySessionStore:
                 for sid, turns in self._turns.items()
                 if any(t.state == TurnState.QUEUED for t in turns)
             )
+
+    def turns_in_state(self, state: TurnState) -> Sequence[SessionTurn]:
+        """모든 세션에서 ``state`` 인 턴 — 세션 · seq 순."""
+        with self._lock:
+            return [
+                t
+                for sid in sorted(self._turns)
+                for t in self._turns[sid]
+                if t.state == TurnState(state)
+            ]
 
     def claim_active(self, session_id: str, run_id: str, *, now: float) -> bool:
         """열린 세션에 도는 run 이 없을 때만 ``run_id`` 를 잡는다."""
@@ -650,6 +663,16 @@ class SqliteSessionStore:
                 (TurnState.QUEUED,),
             ).fetchall()
             return [_expect(row[0], str) for row in rows]
+
+    def turns_in_state(self, state: TurnState) -> Sequence[SessionTurn]:
+        """모든 세션에서 ``state`` 인 턴 — 세션 · seq 순."""
+        with self._reading("session turns could not be read") as conn:
+            rows = conn.execute(
+                f"SELECT {_TURN_COLUMNS} FROM session_turns "  # noqa: S608 — 상수
+                "WHERE state = ? ORDER BY session_id, seq",
+                (TurnState(state),),
+            ).fetchall()
+            return [_turn(row) for row in rows]
 
     def claim_active(self, session_id: str, run_id: str, *, now: float) -> bool:
         """열린 세션에 도는 run 이 없을 때만 ``run_id`` 를 잡는다 — 한 문장이라 원자적."""

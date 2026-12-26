@@ -179,6 +179,25 @@ def test_append_turn_invalid_message_id_raises_value_error(store):
         store.append_turn("sess-1", TurnRole.USER, "hi", message_id="bad\nid")
 
 
+def test_turns_in_state_delivering_spans_sessions_and_follows_the_conditional_update(store):
+    """#1197 — 전달 중 steer 를 세션을 넘어 찾고, 확정은 delivering 일 때만 한 번 된다."""
+    store.create(session("s-1"))
+    store.create(session("s-2"))
+    store.append_turn("s-2", TurnRole.STEER, "a", state=TurnState.DELIVERING)
+    store.append_turn("s-1", TurnRole.STEER, "b", state=TurnState.DELIVERING)
+    store.append_turn("s-1", TurnRole.STEER, "c", state=TurnState.STEERED)
+
+    found = store.turns_in_state(TurnState.DELIVERING)
+    assert [(t.session_id, t.seq, t.text) for t in found] == [("s-1", 1, "b"), ("s-2", 1, "a")]
+
+    assert store.set_turn_state("s-1", 1, TurnState.STEERED, expect=TurnState.DELIVERING)
+    assert not store.set_turn_state(
+        "s-1", 1, TurnState.IGNORED, expect=TurnState.DELIVERING, ignored_by=IgnoreCause.FOLLOWUP
+    )
+    assert store.turns("s-1")[0].state == TurnState.STEERED
+    assert [t.session_id for t in store.turns_in_state(TurnState.DELIVERING)] == ["s-2"]
+
+
 def test_queued_turns_and_sessions_with_queued_follow_turn_state(store):
     store.create(session("s-1"))
     store.create(session("s-2"))
@@ -474,6 +493,7 @@ def _calls(store: SqliteSessionStore) -> dict:
         "queued_turns": lambda s: s.queued_turns("sess-1"),
         "set_turn_state": lambda s: s.set_turn_state("sess-1", 1, TurnState.DONE),
         "sessions_with_queued": lambda s: s.sessions_with_queued(),
+        "turns_in_state": lambda s: s.turns_in_state(TurnState.DELIVERING),
         "claim_active": lambda s: s.claim_active("sess-1", "run-1", now=1.0),
         "release_active": lambda s: s.release_active("sess-1", "run-1"),
         "close_session": lambda s: s.close_session("sess-1", now=1.0),

@@ -72,6 +72,7 @@ const showSession = (user, role = null) => {
   // 계정 탭은 운영자 권한이 확인된 연결 (connect 성공) 에서만 보인다
   if (!user || role === "user") showAccountsTab(false);
   if (!user) clearMaterials(); // 세션이 끝나면 앞 사용자의 재료 · 빌드 상태를 남기지 않는다
+  if (!user || isUser) clearSessions(); // 운영자 탭이라 가입 계정 · 로그아웃 화면에 남기지 않는다
 };
 // 가입 계정은 자기 카탈로그와 저작 화면만 읽는다.
 const userSession = async () => {
@@ -224,6 +225,7 @@ async function connect() {
   // 기다리는 사이 클라이언트가 바뀌면 (토큰 교체 · 로그인) 이 연결의 결과는 새 연결의 표시를 덮지 않는다
   const client = api;
   clearAccess(); // 앞 연결의 규칙 표 · 승인 버튼을 새 연결 아래 남기지 않는다
+  clearSessions();
   try {
     await client.health();
     await client.graphs(); // 인증이 걸린 첫 호출 — 토큰이 틀리면 여기서 401
@@ -233,6 +235,8 @@ async function connect() {
     showAccountsTab(true);
     // 표시 이름이 카탈로그에서 오므로 표보다 먼저 — 카탈로그가 실패해도 배포 · run 표는 뜬다
     const catalogFailure = await loadCatalog().then(() => null, (err) => err);
+    // clearSessions 로 비운 세션 탭을 보고 있었다면 새 연결로 다시 그린다
+    if (document.querySelector("#tabs button[data-tab=sessions]").classList.contains("active")) refreshSessionsTab();
     await Promise.all([loadDeployments(), loadRuns()]);
     if (catalogFailure) throw catalogFailure;
   } catch (err) {
@@ -1843,6 +1847,283 @@ async function loadExternalAccess(message = "") {
   }
 }
 accountsTabButton.addEventListener("click", () => { hideIssuedCode(); loadExternalAccess(); loadAccounts(); });
+
+// --- 대화 세션 (#1168) ------------------------------------------------------------
+// 늦은 응답은 버린다: 연결 (api) · 세대 (clearSessions 가 올린다) · 요청 순번 · 고른 세션이 모두 같을 때만 그린다
+
+let sessionGeneration = 0;
+let sessionListSequence = 0;
+let sessionDetailSequence = 0;
+let sessionTargetsSequence = 0;
+let selectedSessionId = null;
+let shownSession = null; // 상세가 지금 그린 세션 — followup · 닫기를 이것으로 판단한다
+let sessionDeployments = []; // 새 세션 폼의 이름 · 배포 후보
+let sessionBusy = false;
+const DEFAULT_FOLLOWUP = "new_run";
+const IGNORED_BY = {
+  followup: "진행 중 run 이 있어 followup (ignore) 대로 무시됨",
+  submission: "run 으로 제출하지 못함",
+};
+// steer 턴의 followup 무시는 진행 중 run 에 지시를 넣지 못한 것이다 (ignore 를 고른 것과 다르다)
+const ignoredReason = (turn) => (turn.role === "steer" && turn.ignored_by === "followup"
+  ? "진행 중 run 에 지시를 전달하지 못함" : IGNORED_BY[turn.ignored_by] || turn.ignored_by);
+const sessionStale = (client, generation) => client !== api || generation !== sessionGeneration;
+// 행동 (만들기 · 보내기 · 닫기) 의 실패는 다음 행동이나 닫기까지 남는다 — 목록 · 상세 새로고침이 지우지 않는다
+const showSessionActionError = (text) => {
+  $("#session-action-error-text").textContent = text;
+  $("#session-action-error").hidden = !text;
+};
+$("#session-action-dismiss").addEventListener("click", () => showSessionActionError(""));
+
+function clearSessionDetail() {
+  shownSession = null;
+  $("#session-detail-title").textContent = "세션";
+  for (const id of ["#session-detail-note", "#session-detail-error", "#session-summary"]) $(id).textContent = "";
+  $("#session-turns").replaceChildren();
+  $("#session-text").value = "";
+  $("#session-followup").value = DEFAULT_FOLLOWUP;
+}
+
+// 앞 연결 · 앞 계정의 세션 화면을 지운다
+function clearSessions() {
+  sessionGeneration++;
+  selectedSessionId = null;
+  sessionDeployments = [];
+  sessionBusy = false;
+  clearSessionDetail();
+  $("#session-detail").hidden = true;
+  $("#sessions tbody").replaceChildren();
+  for (const id of ["#sessions-note", "#sessions-error", "#session-targets-note"]) $(id).textContent = "";
+  showSessionActionError("");
+  fillSessionTargets();
+}
+
+const sessionTarget = (target) => {
+  const name = target.graph ? `graph ${graphShown(target.graph)}` : `agent ${agentShown(target.agent)}`;
+  return target.deployment ? `${name} · ${target.deployment}` : name;
+};
+
+function fillSessionTargets() {
+  const kind = $("#session-kind").value;
+  // 그래프 대상은 서버가 ready 배포만 받는다 (degraded 는 NF_001) — 에이전트 대상은 degraded 도 받는다
+  const live = sessionDeployments.filter((d) => (kind === "graph" ? d.status === "ready" : RUNNABLE_DEPLOYMENT.has(d.status)));
+  const names = kind === "graph" ? live.map((d) => d.graph) : live.flatMap((d) => d.agents.map((a) => a.name));
+  fillSelect("#session-name", [...new Set(names)].map((n) => [n, kind === "graph" ? graphShown(n) : agentShown(n)]));
+  const name = $("#session-name").value;
+  const owners = live.filter((d) => (kind === "graph" ? d.graph === name : d.agents.some((a) => a.name === name)));
+  fillSelect("#session-deployment", [["", "(지정 안 함)"], ...owners.map((d) => [d.deployment_id, d.deployment_id])]);
+  // 그래프 대상은 result_key, 에이전트 대상은 reply_key — 다른 쪽은 서버가 거절한다
+  $("#session-result-label").hidden = kind !== "graph";
+  $("#session-result-key").disabled = kind !== "graph";
+  $("#session-reply-label").hidden = kind !== "agent";
+  $("#session-reply-key").disabled = kind !== "agent";
+  $("#session-create-button").disabled = !name;
+}
+$("#session-kind").addEventListener("change", fillSessionTargets);
+$("#session-name").addEventListener("change", fillSessionTargets);
+
+async function loadSessionTargets() {
+  const client = api;
+  const generation = sessionGeneration;
+  const sequence = ++sessionTargetsSequence;
+  const current = () => !sessionStale(client, generation) && sequence === sessionTargetsSequence;
+  try {
+    const { items } = await client.deployments();
+    if (!current()) return;
+    sessionDeployments = items;
+    fillSessionTargets();
+    $("#session-targets-note").textContent = $("#session-name").value ? "" : "준비된 배포가 없습니다 — 배포 탭에서 먼저 배포하세요.";
+  } catch (err) {
+    if (current()) $("#session-targets-note").textContent = `배포 목록을 읽지 못했습니다: ${err.message}`;
+  }
+}
+
+async function loadSessions() {
+  const client = api;
+  const generation = sessionGeneration;
+  const sequence = ++sessionListSequence;
+  const current = () => !sessionStale(client, generation) && sequence === sessionListSequence;
+  $("#sessions-note").textContent = "세션 목록을 불러오는 중…";
+  try {
+    const { sessions } = await client.sessions();
+    if (!current()) return;
+    $("#sessions tbody").replaceChildren(...(sessions.length ? sessions.map((s) => el("tr", { ariaCurrent: s.session_id === selectedSessionId ? "true" : null }, [
+      el("td", { textContent: s.session_id }),
+      el("td", { textContent: sessionTarget(s.target) }),
+      el("td", { textContent: s.status }),
+      el("td", { textContent: s.active_run || "—" }),
+      el("td", { textContent: when(s.last_activity) }),
+      el("td", {}, [el("button", { type: "button", textContent: "보기", onclick: () => showSessionDetail(s.session_id) })]),
+    ])) : [el("tr", {}, [el("td", { colSpan: 6, className: "muted", textContent: "세션이 없습니다 — 위에서 새 세션을 만드세요." })])]));
+    $("#sessions-error").textContent = "";
+  } catch (err) {
+    if (current()) $("#sessions-error").textContent = `세션 목록을 읽지 못했습니다: ${err.message}`;
+  } finally {
+    if (current()) $("#sessions-note").textContent = "";
+  }
+}
+
+function syncSessionForm() {
+  const open = shownSession?.status === "open";
+  const active = Boolean(shownSession?.active_run);
+  const followup = $("#session-followup");
+  // followup 은 진행 중 run 이 있을 때만 뜻이 있다 — 없으면 서버 기본 (new_run) 으로 보낸다
+  followup.disabled = !open || !active;
+  if (followup.disabled) followup.value = DEFAULT_FOLLOWUP;
+  $("#session-followup-hint").textContent = !shownSession ? "" : !open ? "닫힌 세션에는 보낼 수 없습니다."
+    : active ? `진행 중 run ${shownSession.active_run} — 다음 메시지를 어떻게 할지 고르세요.` : "진행 중 run 이 없어 새 run 으로 제출합니다.";
+  // 상세를 읽지 못한 동안에도 쓰던 글은 고칠 수 있게 둔다 — 닫힌 것을 아는 세션만 끈다 (보내기는 위에서 막는다)
+  $("#session-text").disabled = Boolean(shownSession) && !open;
+  $("#session-send").disabled = !open || sessionBusy;
+  $("#session-close").disabled = !open || sessionBusy;
+}
+
+function renderSession(view) {
+  shownSession = view;
+  $("#session-detail-title").textContent = `세션 ${view.session_id}`;
+  $("#session-summary").textContent = `상태: ${view.status} · 대상: ${sessionTarget(view.target)} · 진행 중 run: ${view.active_run || "없음"}`
+    + ` · input_key: ${view.target.input_key} · 만든 곳: ${view.created_by} · 마지막 활동: ${when(view.last_activity)}`;
+  $("#session-turns").replaceChildren(...(view.turns.length ? view.turns.map((turn) => el("li", { className: "session-turn" }, [
+    el("div", { className: "session-turn-meta", textContent: `#${turn.seq} ${turn.role} · ${turn.state} · ${when(turn.at)}${turn.run_id ? ` · run ${turn.run_id}` : ""}` }),
+    el("pre", { className: "session-turn-text", textContent: turn.text }),
+    ...(turn.ignored_by ? [el("p", { className: "session-turn-ignored", textContent: `무시됨 — ${ignoredReason(turn)} (${turn.ignored_by})` })] : []),
+  ])) : [el("li", { className: "muted", textContent: "아직 턴이 없습니다 — 첫 메시지를 보내세요." })]));
+  syncSessionForm();
+}
+
+async function showSessionDetail(id) {
+  const client = api;
+  const generation = sessionGeneration;
+  const sequence = ++sessionDetailSequence;
+  const current = () => !sessionStale(client, generation) && sequence === sessionDetailSequence && selectedSessionId === id;
+  // 다른 세션을 고르면 앞 세션의 내용을 바로 지운다 — 같은 세션의 새로고침은 그대로 두고 덮는다
+  if (selectedSessionId !== id) clearSessionDetail();
+  selectedSessionId = id;
+  $("#session-detail").hidden = false;
+  if (!shownSession) $("#session-detail-title").textContent = `세션 ${id}`;
+  $("#session-detail-note").textContent = "불러오는 중…";
+  syncSessionForm();
+  for (const row of document.querySelectorAll("#sessions tbody tr")) {
+    row.ariaCurrent = row.firstChild?.textContent === id ? "true" : null;
+  }
+  try {
+    const view = await client.session(id);
+    if (!current()) return;
+    renderSession(view);
+    $("#session-detail-error").textContent = "";
+  } catch (err) {
+    if (current()) $("#session-detail-error").textContent = `세션을 읽지 못했습니다: ${err.message}`;
+  } finally {
+    if (current()) $("#session-detail-note").textContent = "";
+  }
+}
+
+const sessionRefusal = (id, err) => {
+  const reason = err instanceof ApiError && err.code === "GRAPH_006" ? err.details.reason : null;
+  if (reason === "closed") return `세션이 닫혔습니다 (${id}) — 새 세션을 만드세요.`;
+  if (reason === "contended") return `다른 요청과 겹쳤습니다 (${id}) — 잠시 뒤 다시 시도하세요.`;
+  return `${id}: ${err instanceof ApiError ? err.message : String(err)}`;
+};
+
+// 보내기 · 닫기 뒤에는 목록과 (그 세션을 아직 보고 있으면) 상세를 다시 읽는다
+async function afterSessionAction(client, generation, id) {
+  if (sessionStale(client, generation)) return;
+  await Promise.all([loadSessions(), selectedSessionId === id ? showSessionDetail(id) : null]);
+}
+
+async function sessionAction(run) {
+  const id = selectedSessionId;
+  if (!id || !shownSession || sessionBusy) return;
+  const client = api;
+  const generation = sessionGeneration;
+  sessionBusy = true;
+  syncSessionForm();
+  showSessionActionError("");
+  try {
+    await run(client, id, generation);
+  } catch (err) {
+    if (!sessionStale(client, generation)) showSessionActionError(sessionRefusal(id, err));
+  } finally {
+    if (!sessionStale(client, generation)) { sessionBusy = false; syncSessionForm(); }
+  }
+  await afterSessionAction(client, generation, id);
+}
+
+$("#session-message").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = $("#session-text").value;
+  const followup = $("#session-followup");
+  const chosen = followup.value;
+  const body = { text };
+  if (!followup.disabled) body.followup = chosen;
+  sessionAction(async (client, id, generation) => {
+    const outcome = await client.sendSessionMessage(id, body);
+    if (sessionStale(client, generation)) return;
+    const sent = `메시지 #${outcome.seq}: ${outcome.result}${outcome.run_id ? ` (run ${outcome.run_id})` : ""}`;
+    if (outcome.session_id !== id) {
+      // 조용히 닫힌 세션의 메시지는 서버가 이어받은 새 세션에 넣는다 — 그 세션으로 옮겨 간다
+      status(`새 세션 ${outcome.session_id} 로 이어졌습니다 — ${sent}`);
+      if (selectedSessionId !== id) return;
+      // 보내는 사이 새로 쓴 글은 옮겨 간 세션에 남긴다 — 상세를 바꾸면 (clearSessionDetail) 비워지므로
+      const typed = $("#session-text").value;
+      const picked = followup.value;
+      const opening = showSessionDetail(outcome.session_id);
+      if (typed !== text) $("#session-text").value = typed;
+      await opening;
+      // 보내는 사이 바꾼 followup 도 옮겨 간 세션에서 고를 수 있으면 되살린다
+      if (picked !== chosen && selectedSessionId === outcome.session_id && !followup.disabled) followup.value = picked;
+      return;
+    }
+    status(sent);
+    if (selectedSessionId !== id) return;
+    // 보내는 사이 고친 입력은 덮지 않는다 — 보낸 그대로일 때만 비운다
+    if ($("#session-text").value === text) $("#session-text").value = "";
+    if (followup.value === chosen) followup.value = DEFAULT_FOLLOWUP;
+  });
+});
+$("#session-close").addEventListener("click", () => sessionAction(async (client, id, generation) => {
+  await client.closeSession(id);
+  if (!sessionStale(client, generation)) status(`세션 닫음: ${id}`);
+}));
+
+$("#session-create").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const kind = $("#session-kind").value;
+  const target = { [kind]: $("#session-name").value, input_key: $("#session-input-key").value.trim() };
+  // 비운 선택 필드는 보내지 않는다
+  const optional = { deployment: "#session-deployment", history_key: "#session-history-key",
+    [kind === "agent" ? "reply_key" : "result_key"]: kind === "agent" ? "#session-reply-key" : "#session-result-key" };
+  for (const [key, selector] of Object.entries(optional)) {
+    const value = $(selector).value.trim();
+    if (value) target[key] = value;
+  }
+  const client = api;
+  const generation = sessionGeneration;
+  const button = $("#session-create-button");
+  button.disabled = true;
+  showSessionActionError("");
+  let created;
+  try {
+    created = await client.createSession(target);
+  } catch (err) {
+    if (!sessionStale(client, generation)) showSessionActionError(`세션을 만들지 못했습니다: ${err instanceof ApiError ? err.message : String(err)}`);
+    return;
+  } finally {
+    if (!sessionStale(client, generation)) button.disabled = !$("#session-name").value;
+  }
+  if (sessionStale(client, generation)) return;
+  status(`세션 만듦: ${created.session_id}`);
+  await loadSessions();
+  if (!sessionStale(client, generation)) await showSessionDetail(created.session_id);
+});
+
+function refreshSessionsTab() {
+  if (!hasSession() || sessionRole === "user") return;
+  loadSessionTargets();
+  loadSessions();
+  if (selectedSessionId) showSessionDetail(selectedSessionId);
+}
+document.querySelector("#tabs button[data-tab=sessions]").addEventListener("click", refreshSessionsTab);
 
 // --- 시작 ---------------------------------------------------------------------
 

@@ -101,6 +101,12 @@ export function createClient({ baseUrl = "", token = null, fetchImpl = globalThi
       call("POST", "/v1/runs", { deployment_id: deploymentId, input, run_id: runId || null }),
     drain: (id) => call("POST", `/v1/runs/${encodeURIComponent(id)}/drain`),
     resume: (id) => call("POST", `/v1/runs/${encodeURIComponent(id)}/resume`),
+    // 대화 세션 (#1164, #1168) — 목록 · 닫기는 운영자만
+    sessions: () => call("GET", "/v1/sessions"),
+    session: (id) => call("GET", `/v1/sessions/${encodeURIComponent(id)}`),
+    createSession: (target) => call("POST", "/v1/sessions", { target }),
+    sendSessionMessage: (id, body) => call("POST", `/v1/sessions/${encodeURIComponent(id)}/messages`, body),
+    closeSession: (id) => call("POST", `/v1/sessions/${encodeURIComponent(id)}/close`),
     // 권한 (#283) — 운영자 경로. 레지스트리가 꺼져 있으면 라우트가 없다 (404)
     accessAgent: (name) => call("GET", `/v1/access/agents/${encodeURIComponent(name)}`),
     pendingAsks: () => call("GET", "/v1/access/pending"),

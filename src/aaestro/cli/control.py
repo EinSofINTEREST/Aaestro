@@ -527,6 +527,63 @@ class ControlClient:
         )
         return result
 
+    def create_session(self, target: dict[str, Any]) -> dict[str, Any]:
+        """대화 세션 하나를 연다 (#1168) — 대상 검증은 서버가 한다."""
+        result: dict[str, Any] = self._request(
+            "POST", "/v1/sessions", run_scoped=False, body={"target": target}, server_details=True
+        )
+        return result
+
+    def list_sessions(self, *, status: str | None = None) -> dict[str, Any]:
+        query = "" if status is None else f"?{urlencode({'status': status})}"
+        result: dict[str, Any] = self._request(
+            "GET", f"/v1/sessions{query}", run_scoped=False, server_details=True
+        )
+        return result
+
+    def get_session(self, session_id: str) -> dict[str, Any]:
+        result: dict[str, Any] = self._request(
+            "GET",
+            f"/v1/sessions/{_segment(session_id, field='session_id')}",
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
+    def send_session_message(
+        self,
+        session_id: str,
+        text: str,
+        *,
+        followup: str = "new_run",
+        message_id: str | None = None,
+        by: str | None = None,
+    ) -> dict[str, Any]:
+        """세션에 메시지 하나를 보낸다 — 접수 (202) 이고 결과는 run 이 정한다."""
+        body: dict[str, Any] = {"text": text, "followup": followup}
+        # 생략한 값은 싣지 않는다 — null 을 보내면 서버 기본값(`by`)을 덮는다
+        if message_id is not None:
+            body["message_id"] = message_id
+        if by is not None:
+            body["by"] = by
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/sessions/{_segment(session_id, field='session_id')}/messages",
+            run_scoped=False,
+            body=body,
+            server_details=True,
+        )
+        return result
+
+    def close_session(self, session_id: str) -> dict[str, Any]:
+        result: dict[str, Any] = self._request(
+            "POST",
+            f"/v1/sessions/{_segment(session_id, field='session_id')}/close",
+            run_scoped=False,
+            server_details=True,
+        )
+        return result
+
 
 def _segment(value: str, *, field: str) -> str:
     """경로 segment 하나로 인코딩한다 — `.` · `..` 는 httpx 가 접으므로 보내지 않는다."""
