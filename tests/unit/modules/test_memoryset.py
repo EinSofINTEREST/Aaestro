@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from aaestro.core.errors import AaestroError
@@ -21,32 +23,34 @@ def loader() -> MemorysetLoader:
 
 
 def test_load_local_scope_policy(loader):
-    memoryset = loader.load("memorysets/agent-longterm@0.1.0")
+    memoryset = loader.load("memorysets/agent-longterm@0.2.0")
     spec = memoryset.manifest.spec
 
     assert memoryset.scope is MemoryScope.LOCAL
     assert spec.index.embedding.dimensions == 1536
     assert spec.recall.budget_tokens == 2000
-    assert spec.retention.compaction is not None
-    assert spec.retention.compaction.keep_kinds == (MemoryKind.FACT, MemoryKind.SUMMARY)
+    assert spec.curation is not None
+    assert spec.curation.keep_kinds == (MemoryKind.FACT, MemoryKind.SUMMARY)
+    assert spec.curation.decisionset_ref == "decisionsets/memory-curation@0.1.0"
+    assert spec.curation.question_name == "worth_keeping"
 
 
-def test_run_scope_with_compaction(loader):
-    memoryset = loader.load("memorysets/run-scratch@0.1.0")
+def test_run_scope_with_curation(loader):
+    memoryset = loader.load("memorysets/run-scratch@0.2.0")
 
     assert memoryset.scope is MemoryScope.RUN
-    assert memoryset.declares_compaction is True
+    assert memoryset.declares_curation is True
 
 
 def test_attachment_scope_match_passes(loader):
-    memoryset = loader.load("memorysets/agent-longterm@0.1.0")
+    memoryset = loader.load("memorysets/agent-longterm@0.2.0")
 
     check_attachment_scope(memoryset, MemoryScope.LOCAL)
 
 
 def test_attachment_scope_mismatch_raises_mod_003(loader):
     """부착 위치와 선언 스코프 불일치 — 04 Attachment 규칙 4."""
-    memoryset = loader.load("memorysets/agent-longterm@0.1.0")
+    memoryset = loader.load("memorysets/agent-longterm@0.2.0")
 
     with pytest.raises(AaestroError) as exc_info:
         check_attachment_scope(memoryset, MemoryScope.GROUP)
@@ -74,8 +78,8 @@ INDEX = """  index:
 
 
 @pytest.mark.parametrize("scope", ["local", "group", "global"])
-def test_persistent_scope_without_retention_raises_mod_003(tmp_path, scope):
-    """영구 스코프는 보존 정책 필수 — 09 Compaction & Retention 5."""
+def test_persistent_scope_without_curation_raises_mod_003(tmp_path, scope):
+    """영구 스코프는 정리 정책 필수."""
     loader = _write_memoryset(tmp_path, f"  scope: {scope}\n" + INDEX)
 
     with pytest.raises(AaestroError) as exc_info:
@@ -84,7 +88,7 @@ def test_persistent_scope_without_retention_raises_mod_003(tmp_path, scope):
     assert exc_info.value.code == "MOD_003"
 
 
-def test_run_scope_without_retention_is_allowed(tmp_path):
+def test_run_scope_without_curation_is_allowed(tmp_path):
     loader = _write_memoryset(tmp_path, "  scope: run\n" + INDEX)
 
     assert loader.load("memorysets/custom@0.1.0").scope is MemoryScope.RUN
@@ -153,3 +157,99 @@ def test_non_finite_hybrid_weight_is_rejected(tmp_path, field, value):
         loader.load("memorysets/custom@0.1.0")
 
     assert exc_info.value.code == "MOD_003"
+
+
+QUESTION = "decisionsets/memory-curation@0.1.0#worth_keeping"
+
+
+def _curation(**fields: object) -> str:
+    body = {"trigger_entries": 10, "keep_kinds": ["fact"], "question": QUESTION, **fields}
+    return "  curation:\n" + "".join(f"    {k}: {json.dumps(v)}\n" for k, v in body.items())
+
+
+def _load_error(tmp_path, spec_body: str) -> AaestroError:
+    loader = _write_memoryset(tmp_path, spec_body)
+    with pytest.raises(AaestroError) as exc_info:
+        loader.load("memorysets/custom@0.1.0")
+    return exc_info.value
+
+
+@pytest.mark.parametrize("scope", ["local", "group", "global", "run"])
+def test_curation_defaults_apply_when_omitted(tmp_path, scope):
+    loader = _write_memoryset(tmp_path, f"  scope: {scope}\n" + INDEX + _curation())
+
+    curation = loader.load("memorysets/custom@0.1.0").manifest.spec.curation
+
+    assert curation is not None
+    assert (curation.grace_days, curation.max_tombstones_per_pass) == (7, 50)
+    assert curation.keep_kinds == (MemoryKind.FACT,)
+
+
+def test_curation_accepts_an_empty_keep_kinds(tmp_path):
+    loader = _write_memoryset(tmp_path, "  scope: local\n" + INDEX + _curation(keep_kinds=[]))
+
+    assert loader.load("memorysets/custom@0.1.0").manifest.spec.curation.keep_kinds == ()
+
+
+@pytest.mark.parametrize("field", ["trigger_entries", "grace_days", "max_tombstones_per_pass"])
+@pytest.mark.parametrize("value", [0, -1, True, "5"])
+def test_curation_integer_field_not_a_positive_integer_raises_mod_003(tmp_path, field, value):
+    err = _load_error(tmp_path, "  scope: local\n" + INDEX + _curation(**{field: value}))
+
+    assert err.code == "MOD_003"
+    assert any(e["field"] == f"spec.curation.{field}" for e in err.details["errors"])
+
+
+@pytest.mark.parametrize("field", ["trigger_entries", "keep_kinds", "question"])
+def test_curation_missing_required_field_raises_mod_003(tmp_path, field):
+    body = _curation().replace(f"    {field}:", "    dropped_" + field + ":")
+    err = _load_error(tmp_path, "  scope: local\n" + INDEX + body)
+
+    assert err.code == "MOD_003"
+
+
+def test_curation_unknown_keep_kind_raises_mod_003(tmp_path):
+    err = _load_error(tmp_path, "  scope: local\n" + INDEX + _curation(keep_kinds=["memo"]))
+
+    assert err.code == "MOD_003"
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "decisionsets/memory-curation@0.1.0",  # 질문 없음
+        "decisionsets/memory-curation@0.1.0#Worth",  # 질문 이름 규칙 밖
+        "promptsets/memory-curation@0.1.0#worth_keeping",  # 다른 모듈 종류
+        "decisionsets/memory-curation@latest#worth_keeping",  # 고정되지 않은 버전
+        "memory-curation.worth_keeping",  # 에이전트 쓰임의 alias 형식
+    ],
+)
+def test_curation_question_format_violation_raises_mod_003_without_the_value(tmp_path, question):
+    err = _load_error(tmp_path, "  scope: local\n" + INDEX + _curation(question=question))
+
+    assert err.code == "MOD_003"
+    assert any(e["field"] == "spec.curation.question" for e in err.details["errors"])
+    assert question not in json.dumps({"m": err.message, "d": err.details}, default=str)
+
+
+@pytest.mark.parametrize(
+    "retention",
+    [
+        "  retention:\n    ttl_days: 30\n",
+        "  retention:\n    compaction:\n      trigger_entries: 10\n",
+    ],
+)
+def test_legacy_retention_key_raises_mod_003(tmp_path, retention):
+    """TTL · compaction 정책은 없어졌다 — 옛 키는 모르는 키로 거절한다 (호환 분기 없음)."""
+    err = _load_error(tmp_path, "  scope: run\n" + INDEX + retention)
+
+    assert err.code == "MOD_003"
+    assert any(e["field"] == "spec.retention" for e in err.details["errors"])
+
+
+@pytest.mark.parametrize("key", ["provider", "mode"])
+def test_curation_provider_and_mode_are_not_memoryset_keys(tmp_path, key):
+    """provider · 모드는 Memory Service 설정이 정한다."""
+    err = _load_error(tmp_path, "  scope: local\n" + INDEX + _curation(**{key: "x"}))
+
+    assert err.code == "MOD_003"

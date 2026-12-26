@@ -2213,7 +2213,7 @@ control plane (the registry) first**, then the proxy, and do not create or redep
 ```
 
 ```json
-{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.1.0"},
+{"agent": "planner", "node": true, "spaces": {"scratch": "memorysets/run-scratch@0.2.0"},
  "inherited": {"origin.scratch": {"run_id": "run-0", "alias": "scratch"}}, "version": 42}
 ```
 

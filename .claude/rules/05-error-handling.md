@@ -480,7 +480,7 @@ log.info(f"task {task_id} done in {elapsed}ms")
 | `decision_source` | str  | 판정 출처 (`fresh`/`cache`/`unreachable`, 레지스트리에 묻지 않는 토큰 모드의 메모리 접근은 `token`) |
 | `grant_id`      | str    | 부여 기록 id |
 | `decided_by`    | str    | 결정 주체 (`declaration`/`operator`/권한 에이전트 이름) |
-| `decision_use`  | str    | 결정 모델 쓰임 (`recall_filter`/`input_screen`/`memory_screen`/`tool_gate`/`node`/`compaction`) |
+| `decision_use`  | str    | 결정 모델 쓰임 (`recall_filter`/`input_screen`/`memory_screen`/`tool_gate`/`node`/`curation`) |
 | `question`      | str    | decisionset 질문 참조 (`alias.question`) |
 | `band`          | str    | 판정 구간 (`act`/`uncertain`/`reject`) |
 | `probability`   | float  | 판정 확률 (0.0~1.0) |
@@ -565,7 +565,7 @@ aaestro_model_requests_total{agent, provider, model, status, fallback_index}
 aaestro_model_tokens_total{agent, model, direction}      # direction: input|output
 
 # Decision metrics (01 Decision Models)
-aaestro_decision_calls_total{agent, provider, model, use, status}   # use: recall_filter|input_screen|memory_screen|tool_gate|node|compaction
+aaestro_decision_calls_total{agent, provider, model, use, status}   # use: recall_filter|input_screen|memory_screen|tool_gate|node|curation
 aaestro_decision_bands_total{agent, use, question, band}            # band: act|uncertain|reject — uncertain 비율이 구간 건강도
 aaestro_decision_duration_seconds{agent, provider}
 aaestro_decision_unavailable_total{agent, provider, reason}         # reason: timeout|error|circuit_open — 원래 경로로 간 횟수

@@ -111,3 +111,9 @@ def publish_global_memorysets(root: Path) -> None:
     shutil.copytree(
         REPO_ROOT / "modules" / "memorysets" / name, root / "modules" / "memorysets" / name
     )
+    # curation question 의 decisionset 도 해석돼야 한다
+    curation = "memory-curation"
+    shutil.copytree(
+        REPO_ROOT / "modules" / "decisionsets" / curation,
+        root / "modules" / "decisionsets" / curation,
+    )

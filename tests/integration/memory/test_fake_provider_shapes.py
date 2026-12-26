@@ -33,7 +33,7 @@ def asking(*keys: str) -> str:
     return f"Respond with a JSON object containing exactly these keys: {', '.join(keys)}"
 
 
-@pytest.mark.parametrize("key", ["findings", "new_items", "seen_ids", "spaces", "pending_spaces"])
+@pytest.mark.parametrize("key", ["findings", "new_items", "seen_ids"])
 def test_a_list_key_comes_back_as_a_list(key: str):
     """state schema 가 리스트로 선언한 키 — 대역도 그 계약을 지켜야 한다."""
     assert isinstance(answered(asking(key))[key], list)
@@ -45,7 +45,7 @@ def test_a_text_key_stays_text(key: str):
     assert isinstance(answered(asking(key))[key], str)
 
 
-@pytest.mark.parametrize("key", ["notified", "compacted"])
+@pytest.mark.parametrize("key", ["notified"])
 def test_an_int_key_comes_back_as_an_int(key: str):
     """state schema 가 정수로 선언한 키 — 문자열이면 `GRAPH_003` 로 거부된다."""
     value = answered(asking(key))[key]

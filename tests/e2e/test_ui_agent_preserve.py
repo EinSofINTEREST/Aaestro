@@ -43,7 +43,7 @@ DECLARATION = {
             {"ref": "skillsets/summarize@0.1.0"},
         ],
         "memory": {
-            "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm", "mode": "ro"}]
+            "spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm", "mode": "ro"}]
         },
         "mcp": {
             "servers": [{"name": "fs", "transport": "stdio", "command": ["mcp-server-filesystem"]}]
@@ -69,7 +69,7 @@ UNTOUCHED_FORM = {
     "model": "claude-sonnet-5",
     "promptset": "promptsets/researcher@0.1.0",
     "skillsets": ["skillsets/web-search@0.2.0", "skillsets/summarize@0.1.0"],
-    "memorysets": ["memorysets/agent-longterm@0.1.0"],
+    "memorysets": ["memorysets/agent-longterm@0.2.0"],
     "image": "aaestro/agent-base:0.1.0",
     "envAllowlist": ["ANTHROPIC_API_KEY"],
     "entrypoint": "",
@@ -220,7 +220,7 @@ def test_hidden_declarations_are_what_patch_agent_keeps_but_the_form_lacks(page)
     # patchAgent 가 보존하는 space 의 별칭 · mode 도 숨은 선언이다 (ref 로 식별)
     space = shown["spec"]["memory"]["spaces"][0]
     assert (space["ref"], space["as"], space["mode"]) == (
-        "memorysets/agent-longterm@0.1.0",
+        "memorysets/agent-longterm@0.2.0",
         "longterm",
         "ro",
     )
@@ -253,7 +253,7 @@ def test_model_notices_warn_about_kept_fallbacks_and_a_colliding_primary(page):
 
 
 def test_a_deselected_memory_space_is_not_listed_as_kept(page):
-    kept = hidden(page, ORIGINAL, memorysets=["memorysets/agent-longterm@0.1.0"])["hidden"]
+    kept = hidden(page, ORIGINAL, memorysets=["memorysets/agent-longterm@0.2.0"])["hidden"]
     assert kept["spec"]["memory"]["spaces"][0]["mode"] == "ro"
 
     dropped = hidden(page, ORIGINAL, memorysets=[])["hidden"]

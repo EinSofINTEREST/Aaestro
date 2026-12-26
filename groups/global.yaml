@@ -2,7 +2,7 @@ apiVersion: aaestro/v1
 kind: Group
 metadata:
   name: global
-  version: 0.1.0
+  version: 0.1.1
   description: 예약 그룹 — 전역 스코프 리소스 선언 전용
 
 spec:
@@ -13,6 +13,6 @@ spec:
 
   memory:
     spaces:
-      - ref: memorysets/org-facts@0.1.0
+      - ref: memorysets/org-facts@0.2.0
         as: org
         # writers 미지정 = 전 에이전트 read-only. 전사 지식은 아무나 쓰면 오염된다

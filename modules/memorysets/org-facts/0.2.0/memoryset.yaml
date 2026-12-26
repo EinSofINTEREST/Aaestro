@@ -2,7 +2,7 @@ apiVersion: aaestro/v1
 kind: Memoryset
 metadata:
   name: org-facts
-  version: 0.1.0
+  version: 0.2.0
   description: 전사 공통 지식 — 전 에이전트 read, 지정된 writer 만 write
 
 spec:
@@ -20,12 +20,10 @@ spec:
       vector_weight: 0.5
       lexical_weight: 0.5
 
-  retention:
-    ttl_days: 1095
-    compaction:
-      trigger_entries: 20000
-      strategy: summarize
-      keep_kinds: [fact, summary]
+  curation:
+    trigger_entries: 20000
+    keep_kinds: [fact, summary]
+    question: decisionsets/memory-curation@0.1.0#worth_keeping
 
   recall:
     # 전역 지식은 문턱을 가장 높게 — 노이즈가 전 에이전트에게 퍼진다

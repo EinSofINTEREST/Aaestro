@@ -18,6 +18,6 @@ spec:
     # 계약을 어긴 템플릿 — 배포 검증이 거절하는지 보는 용도
     wrong_contract:
       file: templates/summarize_state.j2
-      output_keys: [compacted]
+      output_keys: [folded]
       variables:
-        pending_spaces: {type: array, required: true}
+        entries: {type: array, required: true}

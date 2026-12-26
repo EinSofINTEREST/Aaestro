@@ -79,7 +79,7 @@ def seed():
             hidden=True,
             skillsets=["skillsets/web-search@0.2.0", "skillsets/summarize@0.1.0"],
             memory=[
-                {"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm", "mode": "ro"},
+                {"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm", "mode": "ro"},
                 {"ref": "memorysets/notes@0.1.0", "as": "mynotes"},
             ],
             a2a={"enabled": True, "capabilities": {"streaming": True}},
@@ -694,7 +694,7 @@ def test_duplicate_aliases_and_order_survive(ui):
     d = ui.fake.agents["rich"]
     d["spec"]["memory"]["spaces"] = [
         {"ref": "memorysets/notes@0.1.0", "as": "second-first"},
-        {"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm", "mode": "ro"},
+        {"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm", "mode": "ro"},
         {"ref": "memorysets/notes@0.1.0", "as": "dup-of-notes"},
     ]
     d["spec"]["skillsets"] = [

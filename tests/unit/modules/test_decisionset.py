@@ -109,10 +109,11 @@ def test_bad_calibration_rejected_without_echoing_values(repo: Path, file: str, 
 
 
 def test_catalog_publishes_only_valid(repo: Path):
-    assert Catalog.under(repo).modules("decisionsets").items == {"research-triage": ("0.1.0",)}
+    published = {"memory-curation": ("0.1.0",), "research-triage": ("0.1.0",)}
+    assert Catalog.under(repo).modules("decisionsets").items == published
     append_row(repo, "draft_meets_goal.jsonl", json.dumps({"state": {}, "label": "x"}))
     listing = Catalog.under(repo).modules("decisionsets")
-    assert listing.items == {}
+    assert listing.items == {"memory-curation": ("0.1.0",)}
     assert len(listing.problems) == 1
     with pytest.raises(AaestroError):
         Catalog.under(repo).module("decisionsets", "research-triage", "0.1.0")

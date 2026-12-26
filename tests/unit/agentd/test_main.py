@@ -315,7 +315,7 @@ async def researcher_with_memory(monkeypatch):
     monkeypatch.setenv("AAESTRO_ROOT", str(REPO_ROOT))
     doc = yaml.safe_load((REPO_ROOT / "agents" / RESEARCHER / "manifest.yaml").read_text("utf-8"))
     doc["spec"]["memory"] = {
-        "spaces": [{"ref": "memorysets/agent-longterm@0.1.0", "as": "longterm"}]
+        "spaces": [{"ref": "memorysets/agent-longterm@0.2.0", "as": "longterm"}]
     }
     return await build_executor(AgentManifest.model_validate(doc))
 
