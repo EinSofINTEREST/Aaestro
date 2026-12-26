@@ -1873,12 +1873,15 @@ def _mount_deployments(
     async def create_deployment(http: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         request = _parsed(body, DeployRequest)
         await _require_own(owners, http, "graph", request.graph)
+        # 사용자 배포의 검증은 자기 선언만 본다 (#1108 와 같은 범위) — 운영자는 None (전부)
+        scope = await _user_scope(owners, http)
         return _deployment_view(
             deployments,
             await deployments.deploy(
                 request.graph,
                 model_overrides=request.model_overrides,
                 deployer=http.state.principal,
+                visible=None if scope is None else scope.sees,
             ),
         )
 

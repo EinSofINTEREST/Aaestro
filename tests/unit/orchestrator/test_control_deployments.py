@@ -33,6 +33,7 @@ class FakeManager:
         *,
         model_overrides: dict[str, ModelOverride] | None = None,
         deployer: str = OPERATOR,
+        visible: object = None,
     ) -> DeploymentRecord:
         self.overrides.append(model_overrides)
         if model_overrides and "ghost" in model_overrides:

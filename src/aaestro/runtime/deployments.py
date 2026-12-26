@@ -830,8 +830,13 @@ class DeploymentManager:
     있고, 해체의 라벨 정리가 지운 뒤 그 기동이 다시 세우는 것은 막지 못한다 — 기동 소유를 기록하게
     되면 해체가 그 기록으로 기동을 끊는다."""
     _deployers: dict[str, str] = field(default_factory=dict, init=False, repr=False)
-    """배포 id → 배포한 주체 (#1109) — 이 프로세스가 만들었거나 재부착한 기록. launcher 의 사용자
-    합계가 루프에서 저장소를 읽지 않게 메모리에 둔다. 모르는 id 는 운영자로 본다."""
+    """배포 id → 배포한 주체 (#1109) — 이 프로세스가 만들었거나 재부착한 끝나지 않은 기록.
+    launcher 의 사용자 합계가 루프에서 저장소를 읽지 않게 메모리에 둔다.
+    모르는 id 는 운영자로 본다."""
+    _limits: dict[str, UserLimits | None] = field(default_factory=dict, init=False, repr=False)
+    """주체 → 상한 (#1109) — 배포 · 재부착 때 스레드에서 읽어 둔 값. 기동 검사는 이것만 본다
+    (저장소는 루프 밖에서 읽는다, #825 · #996). 바뀐 상한은 그 주체의 다음 배포 · 재부착부터
+    반영된다."""
     _rolling_back: set[str] = field(default_factory=set, init=False, repr=False)
     """되감기에 들어간 기동의 배포 id — 해체는 이것을 끊지 않고 끝나기만 기다린다."""
     _reattach_reserved: dict[str, list[tuple[str, int, int]]] = field(
@@ -878,7 +883,13 @@ class DeploymentManager:
         return self._deployers.get(deployment_id, OPERATOR_DEPLOYER)
 
     def _user_limits_of(self, deployer: str) -> UserLimits | None:
-        return None if self.user_limits is None else self.user_limits(deployer)
+        return self._limits.get(deployer)
+
+    def _forget(self, deployment_id: str) -> None:
+        """끝난 (STOPPED · FAILED) 배포의 주체 · 상한 기억을 놓는다 (#1109)."""
+        deployer = self._deployers.pop(deployment_id, None)
+        if deployer is not None and deployer not in self._deployers.values():
+            self._limits.pop(deployer, None)
 
     def _current_group(self, name: str) -> GroupManifest | None:
         """카탈로그의 지금 그룹 선언 — 없으면 None (그 그룹의 quota 는 보지 않는다)."""
@@ -989,6 +1000,7 @@ class DeploymentManager:
         *,
         model_overrides: Mapping[str, ModelOverride] | None = None,
         deployer: str = OPERATOR_DEPLOYER,
+        visible: Callable[[str, str], bool] | None = None,
     ) -> DeploymentRecord:
         """Validate, launch every agent, wait for health, record.
 
@@ -997,6 +1009,10 @@ class DeploymentManager:
 
         ``model_overrides`` (노드 id → 부분 모델 선언) 는 **검증 전에** 토폴로지에 입힌다 —
         override 가 manifest 밖 provider 로 바꾸는 것을 검증이 보고 거절해야 한다.
+
+        ``visible`` 은 사용자 deployer 가 보는 선언 (#1109) — 배포 검증을 저장 · 초안 검증과 같은
+        범위로 좁힌다 (#1108). 남의 깨진 선언이 이 배포를 막거나 finding 으로 새지 않는다.
+        None 이면 전부 (운영자).
 
         Raises:
             AaestroError: VALIDATION/``VAL_002`` if an override names an unknown node,
@@ -1009,6 +1025,7 @@ class DeploymentManager:
                 FORBIDDEN/``ACC_001`` if the deployer may not use operator keys (#1109).
         """
         relayed = await self._relayed_providers()
+        author = self.author if visible is None else replace(self.author, visible=visible)
         # 선언 읽기부터 기록까지 선언 저장과 같은 잠금 안에서 — 검증한 선언과 마운트되는 선언이
         # 같고, 기록이 생긴 뒤의 저장은 `in_use` 가 막는다 (#849). 이 구간의 await 는 저장소 ·
         # 빌드 조회를 루프 밖으로 넘긴 것뿐이다 (#825). 기본 executor 가 아니라 이 배포만의
@@ -1019,7 +1036,7 @@ class DeploymentManager:
         )
         try:
             record, topology, manifests = await self._record_held(
-                graph_name, model_overrides, relayed, held, deployer
+                graph_name, model_overrides, relayed, held, deployer, author
             )
         finally:
             held.shutdown(wait=False)  # 남은 호출은 끝까지 돌고 스레드가 그 뒤에 끝난다
@@ -1047,6 +1064,7 @@ class DeploymentManager:
         relayed: tuple[frozenset[str], frozenset[str] | None] | None,
         held: concurrent.futures.Executor,
         deployer: str,
+        author: Author,
     ) -> tuple[DeploymentRecord, GraphTopology, list[AgentManifest]]:
         """선언 잠금 안에서 검증하고 STARTING 기록을 만든다 — 저장소 호출은 ``held`` 스레드로."""
         async with self._declarations_held(graph_name):
@@ -1057,7 +1075,7 @@ class DeploymentManager:
             # 모듈 로드가 파일을 훑는다 — 취소돼도 끝까지 기다려 선언 잠금이 먼저 풀리지 않게 한다
             report = await _settle_on(
                 held,
-                self.author.validate,
+                author.validate,
                 graphs=[topology],
                 with_saved_graphs=False,
                 deploying=True,
@@ -1084,7 +1102,7 @@ class DeploymentManager:
                 _refuse_operator_keys(topology, manifests, allowed=allowed)
             # 선언 잠금 (flock — 프로세스 사이에도 하나) 안에서 세고 기록한다 — 동시 배포가 함께
             # 통과하지 않는다 (#1109)
-            await _settle_on(held, self._check_deployment_count, deployer)
+            limits = await _settle_on(held, self._check_deployment_count, deployer)
             # 사이드카 · 포트 · 신원 · 기록 어느 것보다 먼저 — 겹치는 배포의 되감기는 떠 있는 배포의
             # 사이드카와 포트 기록을 치운다 (#473). 첫 await 전에 잡아야 동시에 온 배포도 막힌다
             # 배포 id 를 점유 전에 정한다 — 기동 중에 막힌 배포가 무엇을 기다리는지 알 수 있게
@@ -1105,6 +1123,7 @@ class DeploymentManager:
             )
             # 기동 검사 (`AgentLauncher.admit`) 가 이 배포의 몫을 그 주체에게 센다
             self._deployers[record.deployment_id] = deployer
+            self._limits[deployer] = limits
             # 이름 점유는 없다 — 컨테이너 · 사이드카 · 포트 · 토큰이 배포마다 따로다 (#476).
             # 배포 id 는 없을 때만 만든다 — 충돌한 기존 기록을 덮지 않는다 (#794).
             # 생성도 기동처럼 추적한다 — 생성을 기다리는 사이 온 해체가 끊고 기다리게 (#825).
@@ -1129,11 +1148,14 @@ class DeploymentManager:
                 )
         return record, topology, manifests
 
-    def _check_deployment_count(self, deployer: str) -> None:
-        """끝나지 않은 그 주체의 배포 + 이번 것이 사용자 상한을 넘으면 ``RT_006`` (#1109)."""
-        limits = self._user_limits_of(deployer)
+    def _check_deployment_count(self, deployer: str) -> UserLimits | None:
+        """끝나지 않은 그 주체의 배포 + 이번 것이 사용자 상한을 넘으면 ``RT_006`` (#1109).
+
+        저장소를 읽으므로 배포 스레드에서 부른다. 읽은 상한을 돌려준다 — 기동 검사가 쓸 값이다.
+        """
+        limits = None if self.user_limits is None else self.user_limits(deployer)
         if limits is None:
-            return
+            return None
         held = sum(
             1
             for r in self.store.list()
@@ -1150,6 +1172,7 @@ class DeploymentManager:
                     "quota_deployments": limits.deployments,
                 },
             )
+        return limits
 
     async def _tracked[T](self, deployment_id: str, work: Coroutine[Any, Any, T]) -> T:
         """기동 단계를 안쪽 태스크로 돌리고 추적표에 올린다 — 해체가 요청이 아니라 그 단계만 끊는다.
@@ -1391,6 +1414,7 @@ class DeploymentManager:
                 # 지우지 못하면 기동 실패의 원인을 가리지 않고 남긴다 — 그 배포의 해체가 다시 지운다
                 try:
                     if written or await self._ended(deployment_id):
+                        self._forget(deployment_id)
                         await _settle(self.store.drop_names, deployment_id)
                 except AaestroError as drop_err:
                     bound.warning("container names not dropped", error_code=drop_err.code)
@@ -1436,6 +1460,7 @@ class DeploymentManager:
                 DeploymentStatus.FAILED,
             ):
                 # 종결을 적은 뒤 이름 표 정리가 실패했을 수 있다 — 해체를 다시 부르면 다시 지운다
+                self._forget(deployment_id)
                 await _settle(self.store.drop_names, deployment_id)
                 return record
         if running is None:
@@ -1474,6 +1499,7 @@ class DeploymentManager:
             DeploymentStatus.FAILED,
         ):
             # 조회를 기다린 사이 앞선 해체가 끝났다 — 끝난 배포는 다시 정지하지 않는다
+            self._forget(deployment_id)
             await _settle(self.store.drop_names, deployment_id)
             return record
         # 기동 도중 끊긴 배포는 agents 가 비어 있다 — 선언된 이름이 컨테이너를 찾는 유일한 단서다
@@ -1531,6 +1557,7 @@ class DeploymentManager:
             **{**record.__dict__, "status": DeploymentStatus.STOPPED, "updated_at": _now()}
         )
         await _settle(self._put, stopped)
+        self._forget(record.deployment_id)
         await _settle(self.store.drop_names, record.deployment_id)
         self._bind_log(stopped).info("deployment stopped", agents=len(record.agents))
         return stopped
@@ -1600,7 +1627,12 @@ class DeploymentManager:
         touched: list[DeploymentRecord] = []
         records = await asyncio.to_thread(self.store.list)
         # 기동 검사가 재부착한 몫을 그 배포의 주체에게 센다 (#1109)
-        self._deployers.update({r.deployment_id: r.deployer for r in records})
+        live = [r for r in records if r.status in _HOLDS_DECLARATIONS]
+        self._deployers.update({r.deployment_id: r.deployer for r in live})
+        if self.user_limits is not None:
+            deployers = {r.deployer for r in live}
+            read = self.user_limits
+            self._limits.update(await asyncio.to_thread(lambda: {d: read(d) for d in deployers}))
         # 넘겨받기 전에 살아 있는 배포의 선언 몫을 먼저 센다 — 재부착이 한 배포를 기다리는
         # 동안 들어온 기동이 아직 넘겨받지 않은 몫을 빼고 세지 않게 (#1050)
         readable = await asyncio.to_thread(self._prereservable, records)
@@ -2448,6 +2480,7 @@ class DeploymentManager:
         if not await self._ended(deployment_id):
             return
         try:
+            self._forget(deployment_id)
             await _settle(self.store.drop_names, deployment_id)
         except Exception as err:  # noqa: BLE001 — 다음 해체 · 재배포가 다시 지운다
             bound.warning(

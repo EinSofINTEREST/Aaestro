@@ -16,7 +16,7 @@ from aaestro.authoring import Author
 from aaestro.catalog import Catalog
 from aaestro.config import UserLimits
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
-from aaestro.core.manifest import AgentManifest
+from aaestro.core.manifest import AgentManifest, ModelOverride
 from aaestro.core.topology import GraphTopology
 from aaestro.runtime.deployments import (
     OPERATOR_DEPLOYER,
@@ -29,6 +29,7 @@ from aaestro.runtime.deployments import (
 )
 from aaestro.runtime.docker.engine import DockerEngine
 from aaestro.runtime.launcher import AgentLauncher
+from aaestro.runtime.lifecycle import AgentState
 from aaestro.runtime.secret_source import EnvSecretSource
 from tests.unit.runtime.test_deployments import (
     ALPHA,
@@ -81,7 +82,10 @@ def limited(
         catalog=catalog,
         author=Author(catalog=catalog),
         launcher=AgentLauncher(
-            engine=DockerEngine(client=docker), health_interval_s=10.0, health_sleep=Tick()
+            engine=DockerEngine(client=docker),
+            health_interval_s=10.0,
+            health_sleep=Tick(),
+            restart_sleep=NoSleep(),
         ),
         store=store or InMemoryDeploymentStore(),
         secrets=EnvSecretSource({"ANTHROPIC_API_KEY": "k"}),
@@ -191,14 +195,94 @@ async def test_a_reattached_user_deployment_still_counts_against_the_user(
     two_graphs(workspace)
     store = InMemoryDeploymentStore()
     limits = UserLimits(cpu="1.5", memory="8Gi")
-    await limited(workspace, docker, limits, store).deploy(FIRST, deployer=ALICE)
+    record = await limited(workspace, docker, limits, store).deploy(FIRST, deployer=ALICE)
 
     second = limited(workspace, docker, limits, store)
     await second.reattach()
     err = await refused(second, SECOND, deployer=ALICE)
-
     assert err.code == ErrorCode.RT_006
+
+    # 재부착이 읽어 둔 상한만으로 — 저장소를 다시 읽지 않고 — 넘겨받은 배포의 기동 검사가 걸린다
+    second._limits.clear()  # noqa: SLF001 — 위 배포 시도가 다시 읽은 값을 지운다
+    await second.reattach()
+    second.user_limits = None
+    launched = second.launcher.launched[record.deployment_id, ALPHA, 0]
+    with pytest.raises(AaestroError) as caught:
+        second.launcher.reserve_launch(
+            launched.restart_args["manifest"], deployment=record.deployment_id, replica=1
+        )
+    assert caught.value.message == "user cpu quota exceeded"
     await second.launcher.stop_all()
+
+
+async def test_a_user_replica_restart_reads_limits_from_memory_not_the_store(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """재시작의 기동 검사는 배포 때 읽어 둔 상한을 본다 — 루프에서 저장소를 읽지 않는다."""
+    two_graphs(workspace)
+    manager = limited(workspace, docker, UserLimits(cpu="1.5", memory="8Gi"))
+    record = await manager.deploy(FIRST, deployer=ALICE)
+
+    def unreadable(_deployer: str) -> UserLimits:
+        raise AssertionError("the account store was read on the event loop")
+
+    manager.user_limits = unreadable
+    launched = manager.launcher.launched[record.deployment_id, ALPHA, 0]
+    launched.lifecycle.record_health(healthy=False, threshold=1)
+    await manager.launcher._restart(launched)  # noqa: SLF001
+
+    revived = manager.launcher.launched[record.deployment_id, ALPHA, 0]
+    assert revived.lifecycle.state is AgentState.STARTING
+    # 기동 검사가 보는 것은 메모리의 상한이다 — 줄이면 같은 검사가 그 값으로 거절한다
+    manager._limits[ALICE] = UserLimits(cpu="0.5", memory="8Gi")  # noqa: SLF001
+    with pytest.raises(AaestroError) as caught:
+        manager.launcher.reserve_launch(
+            revived.restart_args["manifest"], deployment=record.deployment_id, replica=1
+        )
+    assert caught.value.message == "user cpu quota exceeded"
+    await manager.launcher.stop_all()
+
+
+async def test_a_torn_down_deployment_is_forgotten(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    two_graphs(workspace)
+    manager = limited(workspace, docker, UserLimits(cpu="8.0", memory="8Gi"))
+    first = await manager.deploy(FIRST, deployer=ALICE)
+    second = await manager.deploy(SECOND, deployer=ALICE)
+    await manager.teardown(first.deployment_id)
+    assert first.deployment_id not in manager._deployers  # noqa: SLF001
+    assert ALICE in manager._limits  # noqa: SLF001 — 아직 떠 있는 배포가 있다
+    await manager.teardown(second.deployment_id)
+    assert manager._deployers == {}  # noqa: SLF001
+    assert manager._limits == {}  # noqa: SLF001
+    await manager.launcher.stop_all()
+
+
+async def test_a_deployment_override_still_needs_the_operator_key_grant(
+    workspace,  # noqa: F811
+    docker,  # noqa: F811
+    healthy,  # noqa: F811
+):
+    """배포 요청의 override 를 입힌 노드 모델로 판정한다 — 거절 위치가 그 노드다."""
+    two_graphs(workspace)
+    manager = limited(workspace, docker, UserLimits(), operator_key=False)
+    override = ModelOverride(provider="anthropic", name="claude-haiku-4-5")
+
+    err = await refused(manager, FIRST, deployer=ALICE, model_overrides={"n0": override})
+
+    assert err.code == ErrorCode.ACC_001
+    assert err.details == {
+        "field": "nodes.n0.model",
+        "reason": "operator_key_not_allowed",
+        "agent": ALPHA,
+    }
+    assert docker.created == []
+    await manager.launcher.stop_all()
 
 
 def test_launcher_sums_only_the_deployers_own_replicas():

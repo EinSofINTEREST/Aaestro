@@ -311,3 +311,33 @@ async def test_account_limits_api_reads_replaces_and_refuses_unknown(wired, acco
             unknown = await ops.request(method, "/v1/accounts/ghost/limits", json={})
             assert unknown.status_code == 404
             assert unknown.json()["error"]["code"] == "NF_001"
+
+
+# --- 사용자 배포의 검증 범위 (#1108 과 같다) ------------------------------------------
+
+
+async def test_another_users_broken_declaration_neither_blocks_nor_leaks_into_a_user_deploy(
+    wired, accounts, workspace
+):
+    manager, app = wired
+    await signed_up(app, accounts, "alice")
+    await signed_up(app, accounts, "bob")
+    graph = await own_graph(app, accounts, "alice")
+    bob_agent, _bob_graph = await own_pair(app, accounts, "bob")
+    broken = f"apiVersion: aaestro/v1\nkind: Agent\nmetadata: {{name: {bob_agent}}}\nspec: 3\n"
+    manager.catalog.agent_path(bob_agent).write_text(broken, encoding="utf-8")
+
+    async with session(app, accounts, "alice") as alice:
+        mine = await deploy(alice, graph)
+    assert mine.status_code == 201, mine.text
+    assert bob_agent not in mine.text
+
+    # 운영자 배포는 여전히 저장소 전체를 본다
+    write(workspace / "graphs" / f"{OPS_GRAPH}.yaml", graph_doc(OPS_GRAPH))
+    async with session(app, accounts, None) as ops:
+        operators = await deploy(ops, OPS_GRAPH)
+    assert operators.status_code == 400, operators.text
+    assert operators.json()["error"]["code"] == "VAL_001"
+    assert operators.json()["error"]["details"]["findings"] == [
+        "declaration failed schema validation"
+    ]

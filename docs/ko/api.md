@@ -289,6 +289,11 @@ authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (
   | `PUT /v1/accounts/{name}/limits` | `{deployments?, agents?, graphs?, cpu?, memory?, operator_key?}` → 같은 모양. 본문이 이전 덮어쓰기를 통째로 바꾼다 (생략 · null 인 키는 `orchestrator.user_limits`). `operator_key` 기본은 `false`. 모르는 키 · 음수 · 잘못된 `cpu` / `memory` 는 `VAL_002` |
 
   계정 저장소에 없는 이름은 `NF_001` 이다. 로그 `account limits changed` 는 `username` · 덮어쓴 키 이름 · `operator_key` 를 싣는다.
+  바꾼 상한은 그 계정의 다음 배포 또는 다음 control plane 재시작 (재부착) 부터 반영된다 — 컨테이너 기동 검사는 그때 읽어 둔 상한을
+  보고 저장소를 직접 읽지 않는다.
+- **검증 범위.** 사용자 배포는 저장 · 초안 검증 (#1108) 과 같은 범위로 검증한다 — 자기 에이전트 · 그래프와 게시된 모듈만 finding 을
+  내므로 다른 계정의 깨진 선언이 그 배포를 막지도, 그 답에 보이지도 않는다. 합계 검사는 숨긴 선언의 이름 없이 전체를 센다.
+  운영자 배포는 전처럼 전부 검증한다.
 - 계정 저장소가 없으면 여기 적은 것은 없다 — 배포는 모두 운영자 것이고 아무것도 세지 않는다.
 
 유효한 자격이 있으면 어떤 라우트에도 맞지 않는 경로는 FastAPI 기본 `404`

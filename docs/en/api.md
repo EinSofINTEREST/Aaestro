@@ -328,6 +328,11 @@ direct requests, tasks, steer and `?deployment=` selectors stay operator-only.
 
   A name not in the account store is `NF_001`. The log `account limits changed` carries `username`, the overridden key names
   and `operator_key`.
+  A changed limit takes effect from that account's next deployment or the next control plane restart (reattach): the container
+  start check uses the limits read then, never the store itself.
+- **Validation scope.** A user's deployment is validated like their saves and drafts (#1108): only their own agents and graphs
+  and the published modules raise findings, so another account's broken declaration neither blocks it nor shows up in its
+  answer. The sum checks still count everything without naming hidden declarations. An operator deployment validates everything as before.
 - Without an account store, nothing here applies: every deployment is the operator's and nothing is counted.
 
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
