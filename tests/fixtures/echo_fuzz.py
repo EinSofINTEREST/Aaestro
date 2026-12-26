@@ -339,6 +339,13 @@ RICH_CONFIG: dict[str, Any] = {
         "account_store": "/var/lib/aaestro/accounts.db",
         "signup_enabled": True,
         "signup_max_accounts": 50,
+        "user_limits": {
+            "cpu": "2.0",
+            "memory": "4Gi",
+            "deployments": 2,
+            "agents": 20,
+            "graphs": 20,
+        },
         "session_store": "/var/lib/aaestro/sessions.db",
         "access_agent_url": "http://control-plane:8090",
         "access_stewards": ["steward"],
