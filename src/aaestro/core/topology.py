@@ -298,7 +298,11 @@ class IdlePolicy(BaseModel):
         """
         if streak < 0:
             raise ValueError("idle streak must be >= 0")
-        delay = self.min_delay_s * (self.multiplier**streak)
+        try:
+            delay = self.min_delay_s * (self.multiplier**streak)
+        except OverflowError:
+            # 긴 idle · 연속 건너뛰기의 큰 지수 — 상한에 머문다 (예외가 service run 을 끝내지 않게)
+            return self.max_delay_s
         return min(delay, self.max_delay_s)
 
 

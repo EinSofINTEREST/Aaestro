@@ -129,6 +129,8 @@ def test_idle_backoff_progresses_and_clamps():
     policy = IdlePolicy(min_delay_s=30, max_delay_s=240, multiplier=2.0)
 
     assert [policy.delay_for(s) for s in range(5)] == [30, 60, 120, 240, 240]
+    # 큰 지수 (오래 idle · 연속 건너뛰기) 도 예외 없이 상한이다
+    assert policy.delay_for(5000) == 240
 
 
 def test_idle_delay_rejects_negative_streak():
