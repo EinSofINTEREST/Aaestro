@@ -215,7 +215,7 @@ async def test_reject_ratio_above_half_halts_without_recording(store):
 async def test_restored_entry_is_not_deactivated_again(store):
     ids = seed(store, 2)
     await run(store, client_of(FakeDecisionModel({QUESTION.name: (REJECT, ACT)})), mode="record")
-    assert store.pending_rejects(SPACE_LOCAL, REF, limit=10) == (ids[0],)
+    assert store.pending_rejects(SPACE_LOCAL, REF, exclude_kinds=[], limit=10) == (ids[0],)
     mark(store, ids[0], TombstoneOp.RESTORE)
 
     result = await run(store, None)
@@ -504,3 +504,60 @@ async def test_run_space_metrics_label_drops_run_id(store):
         for s in m.samples
     ]
     assert curation and all("run-7f3a" not in s.labels.get("space", "") for s in curation)
+
+
+async def test_stored_reject_of_a_now_protected_kind_is_not_applied(store):
+    # record 때는 보호 kind 가 아니었던 fact 의 reject — 지금 보호되면 적용하지 않는다
+    fact = make_entry(kind=MemoryKind.FACT, content="fact", created_at=NOW - timedelta(days=2))
+    store.append(fact)
+    observation = seed(store, 1)
+    await run_curation_pass(
+        store,
+        client_of(FakeDecisionModel({QUESTION.name: (REJECT, REJECT)})),
+        space=SPACE_LOCAL,
+        description="d",
+        question=QUESTION,
+        question_ref=REF,
+        keep_kinds=[],
+        max_deactivations=5,
+        mode=CurationMode.RECORD,
+        clock=clock,
+    )
+    assert judgment_rows(store) == 2
+
+    result = await run(store, None)  # keep_kinds=[FACT], 결정 모델 없이 저장된 reject 만 적용
+
+    assert deactivated(store, [fact.entry_id, *observation]) == set(observation)
+    assert result.deactivated == 1
+
+
+async def test_overlapping_passes_apply_only_the_first_recorded_band(store, monkeypatch):
+    # 두 회차가 같은 후보를 읽은 뒤 판정이 갈렸다 — 늦은 reject 는 기록되지 않는다
+    ids = seed(store, 3)
+    stale = store.curation_candidates(SPACE_LOCAL, REF, exclude_kinds=[], limit=10)
+    await run(store, client_of(FakeDecisionModel({QUESTION.name: ACT})), mode=CurationMode.RECORD)
+    monkeypatch.setattr(store, "curation_candidates", lambda *a, **k: stale)
+
+    result = await run(store, client_of(FakeDecisionModel({QUESTION.name: REJECT})))
+
+    assert result.status == "completed"
+    assert result.deactivated == 0
+    assert deactivated(store, ids) == set()
+    assert judgment_rows(store) == 3
+
+
+async def test_reject_of_an_entry_superseded_since_is_applied(store):
+    # 대체된 항목은 이미 검색에서 가려져 있다 — 비활성화해도 정정은 그대로 최신이다
+    original = make_entry(kind=MemoryKind.OBSERVATION, content="old")
+    store.append(original)
+    await run(store, client_of(FakeDecisionModel({QUESTION.name: REJECT})), mode="record")
+    correction = make_entry(
+        kind=MemoryKind.OBSERVATION, content="new", supersedes=original.entry_id
+    )
+    store.append(correction)
+
+    result = await run(store, None)
+
+    assert result.deactivated == 1
+    assert deactivated(store, [original.entry_id, correction.entry_id]) == {original.entry_id}
+    assert store.latest_of_chain(SPACE_LOCAL, original.entry_id).entry_id == correction.entry_id

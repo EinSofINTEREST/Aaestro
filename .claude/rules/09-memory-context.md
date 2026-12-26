@@ -130,7 +130,7 @@ class MemoryEntry(BaseModel):
    [03](03-protocol-integration.md) A2A Client Rules 8, `core/identifiers.py`) 을 지나야 한다 — 어기면 `VAL_002`
 5. **id 와 시각은 서비스가 발급한다** (#456): append 요청은 내용 (`kind` · `content` · `tags` ·
    `importance` · `supersedes` · `source` 의 문맥) 만 싣는다. `entry_id` (UUID4) 와 `created_at`
-   (서비스 시계 — UTC 로 정규화하고 직전 발급보다 뒤로 가지 않는다) 은 서비스가 정하고, 저장된 항목을 응답으로 돌려준다 — 정정은 그 id 로 한다.
+   (서비스 시계 — UTC 로 정규화하고 직전 발급보다 뒤로 가지 않는다) 은 서비스가 정하고 (저장소는 저장된 시각 문자열 순으로 정렬한다 — 저장소를 직접 부르는 쪽도 UTC 로 쓴다, `MemoryStore.append`), 저장된 항목을 응답으로 돌려준다 — 정정은 그 id 로 한다.
    `entry_id` 는 space 를 넘는 전역 키라, 호출자가 고르면 다른 space 의 id 존재가 응답으로 드러나고
    남이 쓸 id 를 선점할 수 있다. 요청에 `entry_id` · `created_at` · `space` · `source.agent` 를 실으면
    조용히 버리지 않고 모르는 키로 `VAL_002` 다 (받은 값은 싣지 않는다)
@@ -520,7 +520,12 @@ aaestro_memory_curation_deactivations_total{space}     # 정리 회차가 비활
 > 비율 검사가 꺼지는 경우 (알려진 한계): `max_candidates` 가 10 미만이면 `ValueError`, provider `max_questions` 가 10 미만이면 회차마다 WARN 만 남기고,
 > 큰 태그 · 본문 탓에 `max_state_chars` 에 맞추느라 후보가 10건 미만으로 준 회차도 비율을 보지 않는다 — 셋 다 회차 상한만 지킨다. 정지하지 않으면 act · uncertain · reject 를 한
 > 트랜잭션으로 기록하고, `enforce` 만 저장된 reject 를 회차 상한까지 비활성화한다 (`decided_by: curation:<question ref>`,
-> 고정 사유) — 기본 `record` 는 tombstone 을 쓰지 않는다. 결정 모델이 없거나 답하지 못하면 판정을 기록하지 않는다.
+> 고정 사유) — 기본 `record` 는 tombstone 을 쓰지 않는다. 적용 때 다시 보는 조건: 지금의 `keep_kinds` (기록 때 보호되지 않았어도 빼고,
+> 상한을 세기 전에 거른다), 비활성화 · 복원 기록이 하나라도 있는 항목은 빼고, 지워진 항목은 판정도 함께 지워진다. 그 사이 정정으로 대체된
+> 항목은 적용한다 (이미 검색에서 가려져 있고 정정은 그대로다). 판정은 (space, 질문 ref, 항목) 마다 하나다 — 유일 제약이라 겹친 회차
+> (프로세스 사이 포함) 의 늦은 판정은 기록 때 버리고 먼저 온 판정만 적용된다. 유일 제약이 보장하는 것은 판정이 먼저 온 하나라는 것뿐이다 —
+> 겹치면 버려진 판정도 그 회차의 band 수 · 로그 · 비율에 들어 보고가 부풀고 (stale 후보가 10건 이상이면 `halted` 가 날 수 있다), 같은 reject 를
+> 둘이 함께 적용하면 비활성화 기록과 `deactivated` · 메트릭이 두 번 센다 (상태는 맞다). 루프 등록 단계는 space 마다 회차를 직렬로 부른다. 결정 모델이 없거나 답하지 못하면 판정을 기록하지 않는다.
 > 운영자가 복원한 항목은 다시 비활성화하지 않는다. 회차 시작에 `aaestro_memory_curation_passes_total` 의 세 상태와
 > `aaestro_memory_curation_deactivations_total` 을 0 으로 노출한다. **아직 아무도 이 함수를 부르지 않는다** — Memory Service 루프 등록 ·
 > 설정 키 · memoryset 정책 연결은 후속 단계다

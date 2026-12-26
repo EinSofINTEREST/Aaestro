@@ -48,7 +48,7 @@ QUERY_CALLS = {
         "local:researcher:longterm", QUESTION, exclude_kinds=[], limit=10
     ),
     "pending_rejects": lambda store: store.pending_rejects(
-        "local:researcher:longterm", QUESTION, limit=10
+        "local:researcher:longterm", QUESTION, exclude_kinds=[], limit=10
     ),
 }
 """계약의 쿼리 메서드마다 드라이버에 닿는 호출 하나 — 빈 입력은 쿼리 없이 돌아오므로 쓰지 않는다."""
@@ -510,6 +510,33 @@ def test_a_judgment_batch_is_all_or_nothing(store):
     assert store.judged(first.space, QUESTION, [first.entry_id, second.entry_id]) == set()
 
 
+def test_the_first_judgment_of_an_entry_is_the_one_kept(store):
+    """겹친 회차가 같은 항목을 다시 판정하면 늦은 판정은 버린다 — 묶음의 나머지는 기록된다."""
+    first, second = store.append(make_entry(content="앞")), store.append(make_entry(content="뒤"))
+    judge(store, [(first.entry_id, "act")])
+
+    judge(store, [(first.entry_id, "reject"), (second.entry_id, "reject")])
+
+    assert store.judged(first.space, QUESTION, [first.entry_id, second.entry_id]) == {
+        first.entry_id,
+        second.entry_id,
+    }
+    assert store.pending_rejects(first.space, QUESTION, exclude_kinds=[], limit=10) == (
+        second.entry_id,
+    )
+
+
+def test_a_duplicate_does_not_hide_a_bad_band_in_the_batch(store):
+    """충돌 무시는 유일 키에만 걸린다 — 같은 묶음의 모르는 band 는 여전히 묶음 전체를 거절한다."""
+    first, second = store.append(make_entry(content="앞")), store.append(make_entry(content="뒤"))
+    judge(store, [(first.entry_id, "act")])
+
+    with pytest.raises(AaestroError):
+        judge(store, [(first.entry_id, "reject"), (second.entry_id, "maybe")])
+
+    assert store.judged(first.space, QUESTION, [second.entry_id]) == set()
+
+
 def _three_in_order(store):
     base = datetime(2026, 1, 1, tzinfo=UTC)
     return [
@@ -582,11 +609,13 @@ def test_pending_rejects_are_the_unapplied_rejects_in_judgment_order(store):
     judge(store, [(second.entry_id, "reject"), (third.entry_id, "act")])
     judge(store, [(first.entry_id, "reject")])
 
-    assert store.pending_rejects(first.space, QUESTION, limit=10) == (
+    assert store.pending_rejects(first.space, QUESTION, exclude_kinds=[], limit=10) == (
         second.entry_id,
         first.entry_id,
     )
-    assert store.pending_rejects(first.space, QUESTION, limit=1) == (second.entry_id,)
+    assert store.pending_rejects(first.space, QUESTION, exclude_kinds=[], limit=1) == (
+        second.entry_id,
+    )
 
 
 def test_pending_rejects_leave_out_other_bands_and_questions(store):
@@ -596,7 +625,7 @@ def test_pending_rejects_leave_out_other_bands_and_questions(store):
         store, [(other.entry_id, "reject")], question_ref="decisionsets/memory-curation@0.1.0#keep"
     )
 
-    assert store.pending_rejects(act.space, QUESTION, limit=10) == ()
+    assert store.pending_rejects(act.space, QUESTION, exclude_kinds=[], limit=10) == ()
 
 
 def test_pending_rejects_leave_out_entries_with_any_tombstone(store):
@@ -607,7 +636,9 @@ def test_pending_rejects_leave_out_entries_with_any_tombstone(store):
     mark(store, restored.entry_id, TombstoneOp.DEACTIVATE)
     mark(store, restored.entry_id, TombstoneOp.RESTORE)
 
-    assert store.pending_rejects(hidden.space, QUESTION, limit=10) == (pending.entry_id,)
+    assert store.pending_rejects(hidden.space, QUESTION, exclude_kinds=[], limit=10) == (
+        pending.entry_id,
+    )
 
 
 def test_pending_rejects_leave_out_entries_that_are_gone_or_elsewhere(store):
@@ -619,7 +650,36 @@ def test_pending_rejects_leave_out_entries_that_are_gone_or_elsewhere(store):
     # 이 space 의 항목에 다른 space 로 적힌 판정도 아니다
     judge(store, [(mine.entry_id, "reject")], space="local:writer:longterm")
 
-    assert store.pending_rejects(mine.space, QUESTION, limit=10) == ()
+    assert store.pending_rejects(mine.space, QUESTION, exclude_kinds=[], limit=10) == ()
+
+
+def test_pending_rejects_leave_out_protected_kinds_before_the_limit(store):
+    """지금 보호되는 kind 는 기록 때 보호되지 않았어도 뺀다 — 상한 자리도 차지하지 않는다."""
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    fact = store.append(make_entry(kind=MemoryKind.FACT, created_at=base))
+    observation = store.append(
+        make_entry(kind=MemoryKind.OBSERVATION, created_at=base + timedelta(seconds=1))
+    )
+    judge(store, [(fact.entry_id, "reject")])
+    judge(store, [(observation.entry_id, "reject")])
+
+    assert store.pending_rejects(
+        fact.space, QUESTION, exclude_kinds=[MemoryKind.FACT], limit=1
+    ) == (observation.entry_id,)
+    assert store.pending_rejects(fact.space, QUESTION, exclude_kinds=[], limit=1) == (
+        fact.entry_id,
+    )
+
+
+def test_pending_rejects_keep_an_entry_superseded_since(store):
+    """정정으로 대체된 항목의 reject 도 적용 대상이다."""
+    original = store.append(make_entry(content="옛 내용"))
+    judge(store, [(original.entry_id, "reject")])
+    store.append(make_entry(content="정정", supersedes=original.entry_id))
+
+    assert store.pending_rejects(original.space, QUESTION, exclude_kinds=[], limit=10) == (
+        original.entry_id,
+    )
 
 
 def test_purge_drops_the_judgments_with_the_entry(store):
@@ -629,7 +689,7 @@ def test_purge_drops_the_judgments_with_the_entry(store):
 
     assert store.purge([entry.entry_id]) == 1
 
-    assert store.pending_rejects(entry.space, QUESTION, limit=10) == ()
+    assert store.pending_rejects(entry.space, QUESTION, exclude_kinds=[], limit=10) == ()
     store.append(entry)
     assert store.judged(entry.space, QUESTION, [entry.entry_id]) == set()
-    assert store.pending_rejects(entry.space, QUESTION, limit=10) == ()
+    assert store.pending_rejects(entry.space, QUESTION, exclude_kinds=[], limit=10) == ()

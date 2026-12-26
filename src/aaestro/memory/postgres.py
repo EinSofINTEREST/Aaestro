@@ -100,7 +100,8 @@ CREATE TABLE IF NOT EXISTS memory_judgments (
     probability  DOUBLE PRECISION NOT NULL,
     at           TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS memory_judgments_entry
+-- 항목은 질문 ref 마다 한 번만 판정된다 — 겹친 회차의 늦은 판정은 버리고 먼저 온 것이 남는다
+CREATE UNIQUE INDEX IF NOT EXISTS memory_judgments_once
     ON memory_judgments(space, question_ref, entry_id);
 
 CREATE OR REPLACE FUNCTION memory_judgments_reject_update() RETURNS trigger AS $$
@@ -281,7 +282,8 @@ class PostgresMemoryStore:
             cursor.executemany(
                 "INSERT INTO memory_judgments "
                 "(entry_id, space, question_ref, band, probability, at) "
-                "VALUES (%s, %s, %s, %s, %s, %s)",
+                "VALUES (%s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT (space, question_ref, entry_id) DO NOTHING",
                 [
                     (entry_id, space, question_ref, band, probability, stamp)
                     for entry_id, band, probability in judgments
@@ -323,10 +325,20 @@ class PostgresMemoryStore:
             rows = cursor.fetchall()
         return tuple(MemoryEntry.from_row(r) for r in rows)
 
-    def pending_rejects(self, space: str, question_ref: str, *, limit: int) -> tuple[str, ...]:
+    def pending_rejects(
+        self,
+        space: str,
+        question_ref: str,
+        *,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[str, ...]:
         """적용되지 않은 reject 판정의 id — 판정 순, 쿼리 한 번."""
+        # 빈 배열의 <> ALL 은 참이라 exclude_kinds=[] 가 그대로 "제외 없음" 이다
+        query = PENDING_REJECTS_SQL.format(param="%s", kinds=" AND e.kind <> ALL(%s)")
+        params = (space, question_ref, [str(k) for k in exclude_kinds], limit)
         with self._conn.cursor() as cursor:
-            cursor.execute(PENDING_REJECTS_SQL.format(param="%s"), (space, question_ref, limit))
+            cursor.execute(query, params)
             rows = cursor.fetchall()
         return tuple(str(row["entry_id"]) for row in rows)
 

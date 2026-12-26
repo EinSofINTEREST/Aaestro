@@ -83,7 +83,8 @@ CREATE TABLE IF NOT EXISTS memory_judgments (
     probability  REAL NOT NULL,
     at           TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS memory_judgments_entry
+-- 항목은 질문 ref 마다 한 번만 판정된다 — 겹친 회차의 늦은 판정은 버리고 먼저 온 것이 남는다
+CREATE UNIQUE INDEX IF NOT EXISTS memory_judgments_once
     ON memory_judgments(space, question_ref, entry_id);
 
 CREATE TRIGGER IF NOT EXISTS memory_judgments_no_update
@@ -121,13 +122,14 @@ PENDING_REJECTS_SQL: Final = (
     "SELECT j.entry_id FROM memory_judgments j "
     "WHERE j.space = {param} AND j.question_ref = {param} AND j.band = 'reject' "
     "AND EXISTS (SELECT 1 FROM memory_entries e WHERE e.space = j.space "
-    "AND e.entry_id = j.entry_id) "
+    "AND e.entry_id = j.entry_id{kinds}) "
     "AND NOT EXISTS (SELECT 1 FROM memory_tombstones t WHERE t.space = j.space "
     "AND t.entry_id = j.entry_id) "
     "GROUP BY j.entry_id ORDER BY MIN(j.seq) LIMIT {param}"
 )
 """``pending_rejects`` 의 쿼리 — 기록이 하나라도 있는 항목 (이미 비활성화 · 운영자가 복원) 은 뺀다.
-``{param}`` 은 백엔드의 바인드 표기다."""
+``{param}`` 은 백엔드의 바인드 표기, ``{kinds}`` 는 보호 kind 를 빼는 조각 (``e.kind`` 조건) 이다 —
+``LIMIT`` 앞에서 걸러 보호된 항목이 상한 자리를 차지하지 않는다."""
 
 
 def storage_error(message: str, *, space: str, agent: str, **details: Any) -> AaestroError:
@@ -149,7 +151,12 @@ class MemoryStore(Protocol):
     """
 
     def append(self, entry: MemoryEntry) -> MemoryEntry:
-        """항목을 추가한다 — 기존 항목은 절대 수정하지 않는다."""
+        """항목을 추가한다 — 기존 항목은 절대 수정하지 않는다.
+
+        ``created_at`` 은 UTC 여야 한다 — 저장소는 그 ISO 문자열 순으로 정렬한다 (``list_space`` ·
+        ``latest_of_chain`` · ``curation_candidates``). 서비스 경로는 UTC 로 정규화해 쓰고, 저장소를
+        직접 부르는 쪽이 다른 offset 을 섞으면 그 순서가 틀린다.
+        """
         ...
 
     def get(self, entry_id: str) -> MemoryEntry | None:
@@ -210,7 +217,10 @@ class MemoryStore(Protocol):
     ) -> None:
         """정리 질문의 판정 ``(entry_id, band, probability)`` 묶음을 한 트랜잭션으로 쌓는다.
 
-        빈 입력은 아무것도 하지 않는다. 행을 고치지 않는다 — 판정은 기록이다.
+        빈 입력은 아무것도 하지 않는다. 행을 고치지 않는다 — 판정은 기록이다. 항목은 질문 ref
+        마다 한 번만 판정된다: 이미 판정이 있는 ``(space, question_ref, entry_id)`` 의 판정은 조용히
+        버리고 먼저 온 것을 남긴다 (겹친 회차 — 프로세스 사이에서도 유일 제약이 가른다). 그 밖의
+        거절 (모르는 band) 은 묶음 전체가 남지 않는다.
         """
         ...
 
@@ -233,11 +243,19 @@ class MemoryStore(Protocol):
         """
         ...
 
-    def pending_rejects(self, space: str, question_ref: str, *, limit: int) -> tuple[str, ...]:
+    def pending_rejects(
+        self,
+        space: str,
+        question_ref: str,
+        *,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[str, ...]:
         """``question_ref`` 로 reject 가 기록됐지만 아직 적용되지 않은 id — 판정 순, 쿼리 한 번.
 
         항목이 이 space 에 남아 있고 비활성화 · 복원 기록이 **하나도 없는** 것만이다 — 운영자가
-        복원한 항목을 다시 비활성화하지 않는다.
+        복원한 항목을 다시 비활성화하지 않는다. 지금의 보호 kind (``exclude_kinds``) 항목은 기록 때
+        보호되지 않았어도 뺀다 — ``limit`` 을 세기 전에 거른다.
         """
         ...
 
@@ -628,7 +646,9 @@ class SqliteMemoryStore:
         stamp = at.isoformat()
         self._conn.executemany(
             "INSERT INTO memory_judgments (entry_id, space, question_ref, band, probability, at) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            # OR IGNORE 는 band CHECK 위반까지 삼킨다 — 충돌 대상을 유일 키로 좁힌다
+            "ON CONFLICT (space, question_ref, entry_id) DO NOTHING",
             [
                 (entry_id, space, question_ref, band, probability, stamp)
                 for entry_id, band, probability in judgments
@@ -674,10 +694,20 @@ class SqliteMemoryStore:
         rows = self._conn.execute(query, params).fetchall()
         return tuple(MemoryEntry.from_row(dict(r)) for r in rows)
 
-    def pending_rejects(self, space: str, question_ref: str, *, limit: int) -> tuple[str, ...]:
+    def pending_rejects(
+        self,
+        space: str,
+        question_ref: str,
+        *,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[str, ...]:
         """적용되지 않은 reject 판정의 id — 판정 순, 쿼리 한 번."""
+        kinds = [str(k) for k in exclude_kinds]
+        fragment = f" AND e.kind NOT IN ({', '.join('?' for _ in kinds)})" if kinds else ""
         rows = self._conn.execute(
-            PENDING_REJECTS_SQL.format(param="?"), (space, question_ref, limit)
+            PENDING_REJECTS_SQL.format(param="?", kinds=fragment),
+            (space, question_ref, *kinds, limit),
         ).fetchall()
         return tuple(str(row["entry_id"]) for row in rows)
 

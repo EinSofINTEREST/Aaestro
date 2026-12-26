@@ -105,7 +105,14 @@ async def run_curation_pass(
     포함) 를 ``max_deactivations`` 개까지 비활성화한다 — 넘는 것은 다음 회차.
 
     결정 모델이 없거나 답하지 못하면 (unavailable) 판정을 기록하지 않는다 — 다음 회차에 다시
-    후보다. 저장된 reject 의 적용은 결정 모델 없이 한다 (이미 내린 판정이다).
+    후보다. 저장된 reject 의 적용은 결정 모델 없이 한다 (이미 내린 판정이다) — 지금의
+    ``keep_kinds`` 는 다시 보고 (기록 때 보호되지 않았어도 뺀다), 비활성화 · 복원 기록이 있는
+    항목은 건드리지 않는다. 같은 (space, question ref) 의 회차가 겹치면 항목마다 먼저 기록된
+    판정만 남는다 (저장소의 유일 제약 — 프로세스 안 잠금이 아니다). 유일 제약이 보장하는 것은
+    "판정은 먼저 온 하나" 뿐이다 — 겹치면 충돌로 버려진 판정도 그 회차의 ``bands`` · 로그 · 비율
+    계산에 들어 (그런 후보가 10건 이상이면 ``halted`` 가 날 수 있다) 보고 수가 부풀고, 같은 pending
+    reject 를 둘이 함께 적용하면 비활성화 기록 · ``deactivated`` · 메트릭이 두 번 센다 (상태는
+    맞다). 그래서 루프 등록 단계는 space 마다 회차를 직렬로 부른다.
 
     정지는 그 회차 하나에만 걸린다 — 다음 회차는 후보 구성이 달라 비율이 내려가거나 새 판정이
     ``MIN_RATIO_SAMPLE`` 건 미만이면 다시 기록 · 적용하고, 이미 저장된 reject 는 결정 모델 ·
@@ -193,7 +200,9 @@ async def run_curation_pass(
         )
         deactivated = 0
         if mode is CurationMode.ENFORCE:
-            for entry_id in store.pending_rejects(space, question_ref, limit=max_deactivations):
+            for entry_id in store.pending_rejects(
+                space, question_ref, exclude_kinds=keep_kinds, limit=max_deactivations
+            ):
                 store.tombstone(
                     space,
                     entry_id,
