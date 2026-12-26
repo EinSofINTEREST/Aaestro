@@ -38,7 +38,7 @@ CONTROL = "control-token"
 ENFORCER = "enforcer-token"
 CHANNEL = "channel-token"
 
-ALLOWED = {("POST", "/v1/sessions")}
+ALLOWED = {("POST", "/v1/sessions"), ("GET", "/v1/auth")}
 
 AGENT_TARGET = {"target": {"agent": ECHO, "input_key": "q", "reply_key": "answer"}}
 
@@ -776,6 +776,47 @@ async def test_the_channel_reaches_a_session_carried_over_from_its_own():
         carried = posted.json()["session_id"]
         shown = await c.get(f"/v1/sessions/{carried}", headers=bearer(CHANNEL))
 
+        old = await c.get(f"/v1/sessions/{created['session_id']}", headers=bearer(CHANNEL))
+
     assert posted.status_code == 202, posted.text
     assert carried != created["session_id"]
     assert shown.status_code == 200 and shown.json()["created_by"] == "channel"
+    # 이어받은 세션 id 는 옛 세션 조회에만 실린다 — 상한 확인이 사슬을 따라간다 (#1215)
+    assert old.json()["carried_to"] == carried
+    assert shown.json()["carried_to"] is None
+
+
+async def test_a_session_view_without_a_successor_carries_none(sessioned):
+    api, _, mine, _ = sessioned
+    response = await api.get(f"/v1/sessions/{mine['session_id']}", headers=bearer(CHANNEL))
+
+    assert response.json()["carried_to"] is None
+
+
+# --- 인증 확인 (#1215) -----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("sessions", [True, False], ids=["with-sessions", "without-sessions"])
+async def test_auth_check_answers_204_to_the_operator_and_channel_tokens(sessions):
+    """세션 서비스가 없어도 열린다 — 게이트웨이가 다른 트래픽 없이 토큰을 확인한다."""
+    service = (
+        SessionService(store=InMemorySessionStore(), direct=FakeDirect())  # type: ignore[arg-type]
+        if sessions
+        else None
+    )
+    app = create_app(InMemoryRunStore(), token=CONTROL, channel_token=CHANNEL, sessions=service)
+    async with client(app) as c:
+        operator = await c.get("/v1/auth", headers=bearer(CONTROL))
+        channel = await c.get("/v1/auth", headers=bearer(CHANNEL))
+
+    assert (operator.status_code, operator.content) == (204, b"")
+    assert (channel.status_code, channel.content) == (204, b"")
+
+
+@pytest.mark.parametrize("headers", [{}, bearer("wrong-token")], ids=["none", "wrong"])
+async def test_auth_check_refuses_a_missing_or_wrong_token_like_a_closed_route(api, headers):
+    closed = await api.get("/v1/sessions", headers=headers)
+    response = await api.get("/v1/auth", headers=headers)
+
+    assert closed.status_code == 401
+    assert raw(response) == raw(closed)

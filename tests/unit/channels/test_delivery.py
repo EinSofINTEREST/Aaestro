@@ -881,6 +881,43 @@ async def test_turn_watch_of_a_session_answered_401_is_closed(
     assert adapter.sent == []
 
 
+@pytest.mark.parametrize(
+    ("auth", "closed"),
+    [
+        (httpx.Response(204), True),
+        (httpx.Response(401, json={"detail": "unauthorized"}), False),
+        (httpx.Response(503, text="down"), False),
+        # 앞단 프록시 페이지는 근거가 아니다
+        (httpx.Response(200, text="<html>proxy</html>"), False),
+    ],
+    ids=["204", "401", "503", "proxy-200"],
+)
+async def test_lone_watch_answered_401_is_closed_only_when_the_auth_check_succeeds(
+    store, plane, control, metrics, auth, closed
+):
+    """감시가 하나뿐이어도 인증 확인이 204 면 사라진 run 으로 닫는다 — 그 밖의 답이면 닫지
+    않는다."""
+    await submitted(store, plane, control, metrics)
+    plane.answers[RUN] = UNAUTHORIZED
+    plane.auth = auth
+
+    await gateway(FakeAdapter(), store, control, metrics).poll_runs()
+
+    assert (await store.watched("ops") == []) is closed
+    assert len(plane.paths("GET", "/v1/auth")) == 1
+
+
+async def test_auth_check_is_not_called_when_a_watch_answered(store, plane, control, metrics):
+    await submitted(store, plane, control, metrics)
+    await store.watch("ops", "ch-ok", "c1", False, "9")
+    plane.answers[RUN] = UNAUTHORIZED
+
+    await gateway(FakeAdapter(), store, control, metrics).poll_runs()
+
+    assert [w.run_id for w in await store.watched("ops")] == ["ch-ok"]
+    assert plane.paths("GET", "/v1/auth") == []
+
+
 def _timed_out() -> AaestroError:
     return AaestroError(category=ErrorCategory.TIMEOUT, code=ErrorCode.NET_002, message="slow",
                         retryable=True)  # fmt: skip

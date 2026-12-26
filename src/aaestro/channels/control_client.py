@@ -1,9 +1,9 @@
-"""The channel gateway's control plane client — six routes only.
+"""The channel gateway's control plane client — seven routes only.
 
-채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 여섯 (세션 만들기 · 세션 조회 ·
-세션 메시지 · run 조회 · 승인 게이트 조회 · 결정, #1166) 만 부른다. CLI 클라이언트
-(``aaestro.cli.control``) 와 같은 결로 실패를 옮기지만 cli 는 이 프로세스가 import 하지
-않는 패키지라 필요한 최소만 둔다.
+채널 게이트웨이의 control plane 클라이언트. 채널 범위 토큰이 닿는 일곱 (세션 만들기 · 세션
+조회 · 세션 메시지 · run 조회 · 승인 게이트 조회 · 결정 (#1166) · 인증 확인 (#1215)) 만 부른다.
+CLI 클라이언트 (``aaestro.cli.control``) 와 같은 결로 실패를 옮기지만 cli 는 이 프로세스가
+import 하지 않는 패키지라 필요한 최소만 둔다.
 """
 
 from __future__ import annotations
@@ -106,6 +106,15 @@ class ControlClient:
         path = f"/v1/runs/{quote(run_id, safe='')}/decisions"
         return _mapping(await self._request("POST", path, body=body))
 
+    async def check_auth(self) -> None:
+        """``GET /v1/auth`` — succeeds only on 204, so a proxy's 200 page proves nothing.
+
+        다른 트래픽 없이 채널 토큰이 통하는지 확인한다 (401 이 세션 없음인지 토큰 탓인지 가르기).
+        """
+        response = await self._send("GET", "/v1/auth")
+        if response.status_code != httpx.codes.NO_CONTENT:
+            raise _malformed()
+
     async def aclose(self) -> None:
         await self._client.aclose()
 
@@ -116,6 +125,19 @@ class ControlClient:
         *,
         body: dict[str, Any] | None = None,
     ) -> Any:
+        response = await self._send(method, path, body=body)
+        try:
+            return response.json()
+        except ValueError as err:
+            raise _malformed() from err
+
+    async def _send(
+        self,
+        method: str,
+        path: str,
+        *,
+        body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
         extra: dict[str, Any] = {}
         if body is not None:
             # 짝 없는 surrogate 등 — 전송 계층에서 터져 control plane 장애로 읽히지 않게 (VAL_002)
@@ -141,10 +163,7 @@ class ControlClient:
             ) from err
         if response.status_code >= httpx.codes.BAD_REQUEST:
             raise _failed(response)
-        try:
-            return response.json()
-        except ValueError as err:
-            raise _malformed() from err
+        return response
 
 
 def _failed(response: httpx.Response) -> AaestroError:
