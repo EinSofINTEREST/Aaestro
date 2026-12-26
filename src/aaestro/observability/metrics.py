@@ -223,6 +223,18 @@ METRIC_SPECS: Final[tuple[MetricSpec, ...]] = (
         ("agent", "band"),
         "Recalled entries seen by the decision-model filter, by band",
     ),
+    MetricSpec(
+        "aaestro_memory_curation_passes_total",
+        "counter",
+        ("space", "status"),
+        "Memory curation passes by outcome (completed, halted, failed)",
+    ),
+    MetricSpec(
+        "aaestro_memory_curation_deactivations_total",
+        "counter",
+        ("space",),
+        "Entries deactivated by memory curation (enforce mode)",
+    ),
     # Circuit breaker
     MetricSpec(
         "aaestro_circuit_state",

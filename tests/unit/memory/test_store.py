@@ -44,6 +44,16 @@ def test_update_is_rejected_by_the_store(store):
         )
 
 
+def test_judgments_reject_update(store):
+    from tests.fixtures.store_contract import judge
+
+    entry = store.append(make_entry())
+    judge(store, [(entry.entry_id, "reject")])
+
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        store._conn.execute("UPDATE memory_judgments SET band = 'act'")  # noqa: SLF001
+
+
 def test_get_many_issues_one_select_for_many_ids(store):
     """get 를 반복하면 hit 수만큼 왕복한다 — id N 개에 쿼리 1회여야 한다."""
     ids = [store.append(make_entry(content=f"항목 {i}")).entry_id for i in range(8)]
@@ -111,6 +121,7 @@ def dropped(tmp_path):
     outside = sqlite3.connect(path)
     outside.execute("DROP TABLE memory_entries")
     outside.execute("DROP TABLE memory_tombstones")
+    outside.execute("DROP TABLE memory_judgments")
     outside.commit()
     outside.close()
     try:
@@ -131,6 +142,10 @@ CODE_BY_METHOD = {
     "latest_of_chain": "MEM_004",
     "deactivated": "MEM_004",
     "tombstone": "MEM_002",
+    "record_judgments": "MEM_002",
+    "judged": "MEM_004",
+    "curation_candidates": "MEM_004",
+    "pending_rejects": "MEM_004",
 }
 """메서드 → 실패 코드. 구현의 분류 상수에서 뽑지 않고 **여기 적는다**.
 
@@ -376,3 +391,13 @@ def test_purge_splits_ids_beyond_the_batch_size(store):
 
     assert store.purge(ids) == len(ids)
     assert store.get_many(ids) == {}
+
+
+def test_judged_splits_ids_beyond_the_batch_size(store):
+    from aaestro.memory.store import SQLITE_BATCH_SIZE
+    from tests.fixtures.store_contract import QUESTION, judge
+
+    ids = [f"id-{i}" for i in range(SQLITE_BATCH_SIZE + 7)]
+    judge(store, [(entry_id, "act") for entry_id in ids])
+
+    assert store.judged("local:researcher:longterm", QUESTION, ids) == set(ids)

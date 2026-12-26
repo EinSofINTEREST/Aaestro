@@ -45,7 +45,7 @@ def store(postgres_dsn):
     """빈 테이블로 시작하는 저장소 — 테스트 간 상태가 새지 않게 한다."""
     store = PostgresMemoryStore(dsn=postgres_dsn)
     with store._conn.cursor() as cursor:
-        cursor.execute("TRUNCATE memory_entries, memory_tombstones")
+        cursor.execute("TRUNCATE memory_entries, memory_tombstones, memory_judgments")
     try:
         yield store
     finally:
@@ -104,12 +104,14 @@ def dropped(postgres_dsn):
     with store._conn.cursor() as cursor:
         cursor.execute("ALTER TABLE memory_entries RENAME TO memory_entries_away")
         cursor.execute("ALTER TABLE memory_tombstones RENAME TO memory_tombstones_away")
+        cursor.execute("ALTER TABLE memory_judgments RENAME TO memory_judgments_away")
     try:
         yield store
     finally:
         with store._conn.cursor() as cursor:
             cursor.execute("ALTER TABLE memory_entries_away RENAME TO memory_entries")
             cursor.execute("ALTER TABLE memory_tombstones_away RENAME TO memory_tombstones")
+            cursor.execute("ALTER TABLE memory_judgments_away RENAME TO memory_judgments")
         store.close()
 
 
@@ -125,6 +127,10 @@ CODE_BY_METHOD = {
     "latest_of_chain": "MEM_004",
     "deactivated": "MEM_004",
     "tombstone": "MEM_002",
+    "record_judgments": "MEM_002",
+    "judged": "MEM_004",
+    "curation_candidates": "MEM_004",
+    "pending_rejects": "MEM_004",
 }
 """메서드 → 실패 코드 — 구현의 분류 상수에서 뽑지 않고 여기 적는다."""
 

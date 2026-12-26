@@ -71,6 +71,27 @@ BEFORE UPDATE ON memory_tombstones
 BEGIN
     SELECT RAISE(ABORT, 'memory tombstones are append-only');
 END;
+
+-- 정리 질문의 판정 기록 (#1220). 질문 ref 마다 한 번 판정된 항목은 다시 묻지 않고, 저장된 reject 는
+-- 나중에 적용된다 — 행을 고치지 않고 쌓는다. 항목과 함께 지우는 길은 purge 뿐이다
+CREATE TABLE IF NOT EXISTS memory_judgments (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id     TEXT NOT NULL,
+    space        TEXT NOT NULL,
+    question_ref TEXT NOT NULL,
+    band         TEXT NOT NULL CHECK (band IN ('act', 'uncertain', 'reject')),
+    probability  REAL NOT NULL,
+    at           TEXT NOT NULL
+);
+-- 항목은 질문 ref 마다 한 번만 판정된다 — 겹친 회차의 늦은 판정은 버리고 먼저 온 것이 남는다
+CREATE UNIQUE INDEX IF NOT EXISTS memory_judgments_once
+    ON memory_judgments(space, question_ref, entry_id);
+
+CREATE TRIGGER IF NOT EXISTS memory_judgments_no_update
+BEFORE UPDATE ON memory_judgments
+BEGIN
+    SELECT RAISE(ABORT, 'memory judgments are append-only');
+END;
 """
 
 
@@ -89,6 +110,26 @@ LAST_TOMBSTONE_OP: Final = (
 
 ACTIVE_ONLY_SQL: Final = f" AND COALESCE({LAST_TOMBSTONE_OP}, 'restore') <> 'deactivate'"
 """``list_space(active_only=True)`` 가 붙이는 조건 — 마지막 기록이 비활성화인 항목을 뺀다."""
+
+UNJUDGED_SQL: Final = (
+    " AND NOT EXISTS (SELECT 1 FROM memory_judgments j WHERE j.space = memory_entries.space "
+    "AND j.entry_id = memory_entries.entry_id AND j.question_ref = {param})"
+)
+"""``curation_candidates`` 의 조건 — 그 질문 ref 로 판정된 항목을 뺀다. ``{param}`` 은 백엔드의
+바인드 표기다."""
+
+PENDING_REJECTS_SQL: Final = (
+    "SELECT j.entry_id FROM memory_judgments j "
+    "WHERE j.space = {param} AND j.question_ref = {param} AND j.band = 'reject' "
+    "AND EXISTS (SELECT 1 FROM memory_entries e WHERE e.space = j.space "
+    "AND e.entry_id = j.entry_id{kinds}) "
+    "AND NOT EXISTS (SELECT 1 FROM memory_tombstones t WHERE t.space = j.space "
+    "AND t.entry_id = j.entry_id) "
+    "GROUP BY j.entry_id ORDER BY MIN(j.seq) LIMIT {param}"
+)
+"""``pending_rejects`` 의 쿼리 — 기록이 하나라도 있는 항목 (이미 비활성화 · 운영자가 복원) 은 뺀다.
+``{param}`` 은 백엔드의 바인드 표기, ``{kinds}`` 는 보호 kind 를 빼는 조각 (``e.kind`` 조건) 이다 —
+``LIMIT`` 앞에서 걸러 보호된 항목이 상한 자리를 차지하지 않는다."""
 
 
 def storage_error(message: str, *, space: str, agent: str, **details: Any) -> AaestroError:
@@ -110,7 +151,12 @@ class MemoryStore(Protocol):
     """
 
     def append(self, entry: MemoryEntry) -> MemoryEntry:
-        """항목을 추가한다 — 기존 항목은 절대 수정하지 않는다."""
+        """항목을 추가한다 — 기존 항목은 절대 수정하지 않는다.
+
+        ``created_at`` 은 UTC 여야 한다 — 저장소는 그 ISO 문자열 순으로 정렬한다 (``list_space`` ·
+        ``latest_of_chain`` · ``curation_candidates``). 서비스 경로는 UTC 로 정규화해 쓰고, 저장소를
+        직접 부르는 쪽이 다른 offset 을 섞으면 그 순서가 틀린다.
+        """
         ...
 
     def get(self, entry_id: str) -> MemoryEntry | None:
@@ -161,6 +207,58 @@ class MemoryStore(Protocol):
         """운영자의 비활성화 · 복원을 기록한다 — 행을 고치지 않고 쌓는다 (마지막 행이 상태다)."""
         ...
 
+    def record_judgments(
+        self,
+        space: str,
+        question_ref: str,
+        judgments: Sequence[tuple[str, str, float]],
+        *,
+        at: datetime,
+    ) -> None:
+        """정리 질문의 판정 ``(entry_id, band, probability)`` 묶음을 한 트랜잭션으로 쌓는다.
+
+        빈 입력은 아무것도 하지 않는다. 행을 고치지 않는다 — 판정은 기록이다. 항목은 질문 ref
+        마다 한 번만 판정된다: 이미 판정이 있는 ``(space, question_ref, entry_id)`` 의 판정은 조용히
+        버리고 먼저 온 것을 남긴다 (겹친 회차 — 프로세스 사이에서도 유일 제약이 가른다). 그 밖의
+        거절 (모르는 band) 은 묶음 전체가 남지 않는다.
+        """
+        ...
+
+    def judged(self, space: str, question_ref: str, entry_ids: Sequence[str]) -> set[str]:
+        """``space`` 안에서 ``question_ref`` 로 판정이 기록된 id — 쿼리 한 번, 빈 입력은 빈 set."""
+        ...
+
+    def curation_candidates(
+        self,
+        space: str,
+        question_ref: str,
+        *,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[MemoryEntry, ...]:
+        """정리 질문에 물을 항목 — 오래된 순 (``created_at``, 동률은 ``entry_id``), ``limit`` 개.
+
+        비활성화된 항목 · 그 질문 ref 로 이미 판정된 항목 · ``exclude_kinds`` 의 항목은 뺀다.
+        쿼리 한 번이다.
+        """
+        ...
+
+    def pending_rejects(
+        self,
+        space: str,
+        question_ref: str,
+        *,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[str, ...]:
+        """``question_ref`` 로 reject 가 기록됐지만 아직 적용되지 않은 id — 판정 순, 쿼리 한 번.
+
+        항목이 이 space 에 남아 있고 비활성화 · 복원 기록이 **하나도 없는** 것만이다 — 운영자가
+        복원한 항목을 다시 비활성화하지 않는다. 지금의 보호 kind (``exclude_kinds``) 항목은 기록 때
+        보호되지 않았어도 뺀다 — ``limit`` 을 세기 전에 거른다.
+        """
+        ...
+
     def list_space(
         self,
         space: str,
@@ -189,7 +287,7 @@ class MemoryStore(Protocol):
         ...
 
     def purge(self, entry_ids: Sequence[str]) -> int:
-        """항목과 그 비활성화 기록을 지운다 — retention 정리와 운영자 delete 전용이다."""
+        """항목과 그 비활성화 · 판정 기록을 지운다 — retention 정리와 운영자 delete 전용이다."""
         ...
 
     def close(self) -> None:
@@ -227,11 +325,21 @@ def validate_entry(entry: MemoryEntry) -> None:
 UNCONVERTED_METHODS: Final = frozenset({"close"})
 """변환하지 않는 계약 메서드 — 연결 정리는 쿼리가 아니고, 실패해도 호출자가 할 일이 없다."""
 
-WRITE_METHODS: Final = frozenset({"append", "purge", "tombstone"})
+WRITE_METHODS: Final = frozenset({"append", "purge", "tombstone", "record_judgments"})
 """저장소를 바꾸는 메서드 — 실패는 ``MEM_002``. 나머지 쿼리 메서드의 실패는 ``MEM_004``."""
 
 SPACE_SCOPED_METHODS: Final = frozenset(
-    {"superseded", "deactivated", "tombstone", "list_space", "latest_of_chain"}
+    {
+        "superseded",
+        "deactivated",
+        "tombstone",
+        "list_space",
+        "latest_of_chain",
+        "record_judgments",
+        "judged",
+        "curation_candidates",
+        "pending_rejects",
+    }
 )
 """첫 인자가 space id 인 메서드 — 실패 사유에 어느 space 였는지 싣는다."""
 
@@ -524,6 +632,85 @@ class SqliteMemoryStore:
         )
         self._conn.commit()
 
+    def record_judgments(
+        self,
+        space: str,
+        question_ref: str,
+        judgments: Sequence[tuple[str, str, float]],
+        *,
+        at: datetime,
+    ) -> None:
+        """판정 묶음을 한 트랜잭션으로 쌓는다 — 실패하면 묶음 전체가 남지 않는다."""
+        if not judgments:
+            return
+        stamp = at.isoformat()
+        self._conn.executemany(
+            "INSERT INTO memory_judgments (entry_id, space, question_ref, band, probability, at) "
+            "VALUES (?, ?, ?, ?, ?, ?) "
+            # OR IGNORE 는 band CHECK 위반까지 삼킨다 — 충돌 대상을 유일 키로 좁힌다
+            "ON CONFLICT (space, question_ref, entry_id) DO NOTHING",
+            [
+                (entry_id, space, question_ref, band, probability, stamp)
+                for entry_id, band, probability in judgments
+            ],
+        )
+        self._conn.commit()
+
+    def judged(self, space: str, question_ref: str, entry_ids: Sequence[str]) -> set[str]:
+        """같은 space 안에서 그 질문 ref 로 판정된 id — 묶음마다 쿼리 한 번."""
+        if not entry_ids:
+            return set()
+        result: set[str] = set()
+        for batch in batched(entry_ids, SQLITE_BATCH_SIZE):
+            placeholders = ", ".join("?" for _ in batch)
+            rows = self._conn.execute(
+                "SELECT DISTINCT entry_id FROM memory_judgments "  # noqa: S608
+                f"WHERE space = ? AND question_ref = ? AND entry_id IN ({placeholders})",
+                [space, question_ref, *batch],
+            ).fetchall()
+            result.update(str(row["entry_id"]) for row in rows)
+        return result
+
+    def curation_candidates(
+        self,
+        space: str,
+        question_ref: str,
+        *,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[MemoryEntry, ...]:
+        """정리 질문에 물을 항목을 오래된 순으로 — 쿼리 한 번."""
+        query = (
+            "SELECT * FROM memory_entries WHERE space = ?"  # noqa: S608 — 상수 조각만 잇는다
+            + ACTIVE_ONLY_SQL
+            + UNJUDGED_SQL.format(param="?")
+        )
+        params: list[Any] = [space, question_ref]
+        if exclude_kinds:
+            query += f" AND kind NOT IN ({', '.join('?' for _ in exclude_kinds)})"
+            params.extend(str(k) for k in exclude_kinds)
+        query += " ORDER BY created_at, entry_id LIMIT ?"
+        params.append(limit)
+        rows = self._conn.execute(query, params).fetchall()
+        return tuple(MemoryEntry.from_row(dict(r)) for r in rows)
+
+    def pending_rejects(
+        self,
+        space: str,
+        question_ref: str,
+        *,
+        exclude_kinds: Sequence[MemoryKind],
+        limit: int,
+    ) -> tuple[str, ...]:
+        """적용되지 않은 reject 판정의 id — 판정 순, 쿼리 한 번."""
+        kinds = [str(k) for k in exclude_kinds]
+        fragment = f" AND e.kind NOT IN ({', '.join('?' for _ in kinds)})" if kinds else ""
+        rows = self._conn.execute(
+            PENDING_REJECTS_SQL.format(param="?", kinds=fragment),
+            (space, question_ref, *kinds, limit),
+        ).fetchall()
+        return tuple(str(row["entry_id"]) for row in rows)
+
     def list_space(
         self,
         space: str,
@@ -601,7 +788,7 @@ class SqliteMemoryStore:
     def purge(self, entry_ids: Sequence[str]) -> int:
         """Delete entries under the retention policy.
 
-        항목과 그 비활성화 기록을 삭제합니다 — retention 정리와 운영자 delete (#1031) 전용
+        항목과 그 비활성화 · 판정 기록을 삭제합니다 — retention 정리와 운영자 delete (#1031) 전용
         경로이며 일반 코드에서 호출하지 않습니다.
 
         Args:
@@ -618,6 +805,10 @@ class SqliteMemoryStore:
             # 기록을 남기면 같은 id 의 옛 상태가 고아로 남는다 — 항목과 한 트랜잭션에서 지운다
             self._conn.execute(
                 f"DELETE FROM memory_tombstones WHERE entry_id IN ({placeholders})",  # noqa: S608
+                list(batch),
+            )
+            self._conn.execute(
+                f"DELETE FROM memory_judgments WHERE entry_id IN ({placeholders})",  # noqa: S608
                 list(batch),
             )
             cursor = self._conn.execute(
@@ -637,6 +828,8 @@ class SqliteMemoryStore:
 __all__ = [
     "ACTIVE_ONLY_SQL",
     "LAST_TOMBSTONE_OP",
+    "PENDING_REJECTS_SQL",
+    "UNJUDGED_SQL",
     "DriverErrors",
     "MemoryStore",
     "SqliteMemoryStore",

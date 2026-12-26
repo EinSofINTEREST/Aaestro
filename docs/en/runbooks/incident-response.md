@@ -230,6 +230,25 @@ permission agent granting to itself, or a worker agent calling the grant API dir
 3. Refusals are the ceiling doing its job. Raise a ceiling only by changing the group
    declaration, never to silence this alert.
 
+### MemoryCurationHalted
+
+A memory curation pass judged ten or more new candidates, more than half of them `reject`,
+and stopped without recording or deactivating anything (passes with fewer than ten new
+judgments never halt). A healthy question rejects a minority; this means the curation
+question or its bands are wrong for that space.
+
+1. Find the pass in the logs: ERROR `memory curation pass halted, reject ratio above limit`
+   (`memory_space`, `question`, `act`, `uncertain`, `reject`). No memory text is logged.
+2. The halt covers that one pass only. The halted pass stored and deactivated nothing, but the
+   next pass judges and applies again: a different mix of candidates can bring the ratio under
+   the limit, a pass with fewer than ten new judgments never checks it, and rejects stored by
+   earlier passes are deactivated without asking the decision model or checking the ratio.
+   To keep the space as it is while you investigate, run curation in `record` mode — the mode
+   is set where the curation loop is registered (nothing calls the pass yet; the loop and its
+   settings are the next stage), and `record` stores judgments without deactivating anything.
+3. Recalibrate or rewrite the question (06 Calibration) and bump the decisionset version.
+   A new version re-asks every entry. Do not raise the ratio limit to silence the alert.
+
 ## Escalation
 
 Page for P0/P1. For P2/P3, file an issue with the `run_id` and the error-code
