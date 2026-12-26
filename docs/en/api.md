@@ -165,8 +165,8 @@ routes below do not exist — they answer like any other unknown path — and no
 `operator` — the rights described above. With `orchestrator.account_store` set (an sqlite file,
 same file-path rule as `run_store`), accounts created there with an invite code can log in too and
 get `user`. A `user` session reaches no operator route (every route that needs a credential) other
-than `GET /v1/login`, `POST /v1/logout` and the catalog and authoring routes listed under
-"User declarations" below (#1108): every other route answers it exactly like a request with no
+than `GET /v1/login`, `POST /v1/logout`, the catalog and authoring routes listed under
+"User declarations" below (#1108) and the deployment routes under "User deployments and limits" (#1109): every other route answers it exactly like a request with no
 credential (`401`) — even on a control plane without a token — so the answer does not reveal the role. Open routes (`GET /v1/health`, the UI
 paths, `POST /v1/signup` when it is on) stay open to everyone, as before. Login looks at the account file first, then the store.
 
@@ -236,8 +236,9 @@ other absent route.
 file, before the declaration is written. The first creator is the owner and a later record never
 changes it. Requests made with the control plane token, an `operator` session or the channel token
 are recorded as the operator (`@operator`, which no username can match). Deleting the declaration
-keeps the row. Runs and deployments have no row of their own; they belong to the owner of their
-graph. Without an account store nothing is recorded and creation works as before.
+keeps the row. Runs have no row of their own; they belong to the owner of their graph. A deployment
+belongs to whoever deployed it (its `deployer`, #1109), not to the graph owner. Without an account
+store nothing is recorded and creation works as before.
 
 - **Before enabling signup**, know that every declaration, run and deployment without a row — all of
   those created before this change, and all of those created while no account store was set — is
@@ -293,6 +294,41 @@ fingerprint changes, so the approval is gone until it is given again. An operato
 `external_access`) refuses a deployment that includes a user agent without the current approval with `ACC_001`
 (`details.kind: external_access_pending`); saving and draft validation are not blocked. Logs are `external access approved`
 (`agent`, `decided_by`, `target_count`) and `external access revoked` — never the target values.
+
+**User deployments and limits (#1109).** With `orchestrator.account_store` set, a `user` session also reaches
+`POST /v1/deployments`, `GET /v1/deployments`, `GET /v1/deployments/{id}` and `DELETE /v1/deployments/{id}`. Runs,
+direct requests, tasks, steer and `?deployment=` selectors stay operator-only.
+
+- **Ownership.** Each deployment record carries `deployer` — the account that deployed it, or `@operator` for the control
+  plane token, an `operator` session, the channel token and every record made before this change. A user may deploy only
+  their own graph (anyone else's or a missing one is `NF_001`), lists only their own deployments, and gets `NF_001` — the
+  same answer as for a missing id — when fetching or tearing down anyone else's. The operator sees and tears down all.
+- **An operator deploying a user's graph.** That deployment is the operator's: it is not in the user's list and the user
+  cannot tear it down. While it runs the graph and its agents are `in_use` — the user cannot edit them until it is torn down.
+- **Limits.** Checked for user deployers only; the operator is never counted or checked. Defaults come from
+  `orchestrator.user_limits` (unknown keys are refused at load, `CFG_001`):
+
+  | Key | Default | Checked where | Refusal |
+  |---|---|---|---|
+  | `deployments` | 2 | before the deployment record is written, under the declaration lock — `starting` · `ready` · `lost` records of that deployer count, so two concurrent deploys cannot both pass | `RT_006` `{requested_deployments, quota_deployments}` |
+  | `cpu` · `memory` | `"2.0"` · `"4Gi"` | at every container start, summed over that deployer's replicas and sidecars next to the group and host quotas (re-counted after a control plane restart) | `RT_006` `user cpu quota exceeded` / `user memory quota exceeded` with numbers only |
+  | `agents` · `graphs` | 20 · 20 | creating a key (`POST /v1/agents` · `/v1/graphs`) or reviving a deleted one; edits of an existing key are not counted | `VAL_002` `{kind, count, limit}` |
+
+  Declarations are counted by the user's owner rows whose file still exists, so a deleted key frees its place. The count is
+  not taken under a lock: two creates by the same user at the same instant can each pass at the limit.
+- **Operator keys.** A user deployer without the grant cannot deploy an agent whose final model (after node and deployment
+  overrides) is not `credential: subscription` — `ACC_001` `{field, reason: operator_key_not_allowed, agent}` — nor an agent
+  with `spec.decision` — `reason: decision_operator_key_not_allowed`. The grant is per account and off by default.
+- **Per-account limits** (operator only):
+
+  | Route | Body → answer |
+  |---|---|
+  | `GET /v1/accounts/{name}/limits` | → `{name, overrides, operator_key, limits}` — `limits` is the effective set |
+  | `PUT /v1/accounts/{name}/limits` | `{deployments?, agents?, graphs?, cpu?, memory?, operator_key?}` → same shape. The body replaces the previous overrides (an omitted or null key falls back to `orchestrator.user_limits`); `operator_key` defaults to `false`. Unknown keys, negative counts and a bad `cpu` / `memory` are `VAL_002` |
+
+  A name not in the account store is `NF_001`. The log `account limits changed` carries `username`, the overridden key names
+  and `operator_key`.
+- Without an account store, nothing here applies: every deployment is the operator's and nothing is counted.
 
 With a valid credential, a path that matches no route stays FastAPI's plain `404`
 `{"detail": "Not Found"}` with **no** code — unchanged, and on purpose: a codeless `404` means

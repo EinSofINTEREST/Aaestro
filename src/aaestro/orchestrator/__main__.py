@@ -160,10 +160,11 @@ def _start(metrics: Metrics) -> None:
     )
     user_owned: Callable[[str], bool] | None = None
     external_approved: Callable[[str, str], bool] | None = None
+    owners: SqliteAccountStore | None = None
     if orchestrator.account_store is not None:
         # 사용자 에이전트 (#1108) — 행 없는 키는 운영자 것. global memory · global secrets 를 닫고
         # 외부 접속은 운영자 승인 뒤에만 배포한다
-        owners = SqliteAccountStore(orchestrator.account_store.strip())
+        owners = _account_store(orchestrator.account_store, orchestrator)
         user_owned = lambda agent: owners.owner("agent", agent) != OPERATOR  # noqa: E731
         external_approved = lambda agent, fp: owners.external_approval(agent) == fp  # noqa: E731
 
@@ -175,6 +176,12 @@ def _start(metrics: Metrics) -> None:
         deployments.access_url = orchestrator.access_agent_url
         deployments.allow_token_mode = allow_token_mode
         deployments.user_owned = user_owned
+        if owners is not None:
+            # 사용자 상한 · 운영자 키 자격은 배포한 주체로 본다 (#1109) — 운영자는 보지 않는다
+            limits_of = owners.user_limits
+            deployments.user_limits = lambda p: None if p == OPERATOR else limits_of(p)
+            key_allowed = owners.operator_key_allowed
+            deployments.operator_key_allowed = lambda p: p == OPERATOR or key_allowed(p)
         if config.runtime.egress_proxy is not None:
             from aaestro.runtime.deployments import EgressEndpoints
 
@@ -257,7 +264,7 @@ def _logins(orchestrator: OrchestratorConfig) -> Logins | None:
     accounts = (
         None
         if orchestrator.account_store is None
-        else SqliteAccountStore(orchestrator.account_store.strip())
+        else _account_store(orchestrator.account_store, orchestrator)
     )
     return Logins(
         load_users(orchestrator.login_users_file),
@@ -267,6 +274,11 @@ def _logins(orchestrator: OrchestratorConfig) -> Logins | None:
         if orchestrator.signup_enabled
         else None,
     )
+
+
+def _account_store(path: str, orchestrator: OrchestratorConfig) -> SqliteAccountStore:
+    """가입 계정 저장소 — 사용자 기본 상한 (``orchestrator.user_limits``, #1109) 을 함께 싣는다."""
+    return SqliteAccountStore(path.strip(), default_limits=orchestrator.user_limits)
 
 
 def server_options(host: str, port: int) -> dict[str, Any]:

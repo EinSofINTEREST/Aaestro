@@ -325,7 +325,7 @@ def full_app(tmp_path: Path, logins: Logins, *, token: str | None = TOKEN) -> Fa
     )
 
 
-# user 세션도 닿는 라우트 (#1108) — 자기 선언과 게시된 모듈. 그 밖은 전부 401 이다
+# user 세션도 닿는 라우트 (#1108 · #1109) — 자기 선언 · 게시된 모듈 · 자기 배포. 나머지는 401
 USER_ROUTES = frozenset(
     {
         ("GET", "/v1/agents"),
@@ -345,6 +345,10 @@ USER_ROUTES = frozenset(
         ("DELETE", "/v1/graphs/{name}"),
         ("PUT", "/v1/agents/{name}"),
         ("DELETE", "/v1/agents/{name}"),
+        ("POST", "/v1/deployments"),
+        ("GET", "/v1/deployments"),
+        ("GET", "/v1/deployments/{deployment_id}"),
+        ("DELETE", "/v1/deployments/{deployment_id}"),
     }
 )
 

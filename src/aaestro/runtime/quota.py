@@ -178,6 +178,29 @@ def check_group_totals(
     return totals
 
 
+def check_user_totals(limits: ResourceSpec, totals: ResourceTotals) -> ResourceTotals:
+    """Verify one user's deployed totals against their CPU and memory ceiling (#1109).
+
+    한 사용자가 배포한 것의 실제 합계가 그 상한 안인지 — 수치만 싣는다 (이름 · 배포 id 없음).
+
+    Raises:
+        AaestroError: RUNTIME/``RT_006`` if the user ceiling is exceeded.
+    """
+    if totals.cpu_cores > limits.cpu_cores:
+        raise _quota_error(
+            "user cpu quota exceeded",
+            requested_cpu=totals.cpu_cores,
+            quota_cpu=limits.cpu_cores,
+        )
+    if totals.memory_bytes > limits.memory_bytes:
+        raise _quota_error(
+            "user memory quota exceeded",
+            requested_memory_bytes=totals.memory_bytes,
+            quota_memory_bytes=limits.memory_bytes,
+        )
+    return totals
+
+
 def check_host_capacity(
     manifests: Iterable[AgentManifest],
     *,

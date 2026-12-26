@@ -18,12 +18,13 @@ from aaestro.orchestrator.control import create_app, unknown_run
 from aaestro.orchestrator.login import SESSION_COOKIE, USERNAME_PATTERN, Logins, hash_password
 from aaestro.orchestrator.owners import (
     OPERATOR,
+    owned_deployments,
     require_deployment_owner,
     require_owner,
     require_run_owner,
 )
 from aaestro.orchestrator.runstore import InMemoryRunStore
-from aaestro.runtime.deployments import not_deployed
+from aaestro.runtime.deployments import OPERATOR_DEPLOYER, DeploymentRecord, not_deployed
 from tests.unit.orchestrator.test_control_authoring import agent_doc, graph_doc, unnamed
 from tests.unit.orchestrator.test_control_authoring import workspace as workspace  # noqa: F401
 
@@ -247,14 +248,24 @@ def test_require_run_owner_follows_the_graph_owner(owned):
         assert caught.value.payload() == unknown_run("run-1").payload()
 
 
-def test_require_deployment_owner_follows_the_graph_owner(owned):
-    require_deployment_owner(owned, "alice", "dep-1", MINE)
-    require_deployment_owner(owned, OPERATOR, "dep-1", THEIRS)
+def test_require_deployment_owner_follows_the_deployer_not_the_graph_owner(owned):
+    # 그래프 주인이 alice 여도 운영자가 배포한 것은 운영자 것이다 (#1109)
+    mine = DeploymentRecord("dep-1", THEIRS, "1.0.0", "ready", deployer="alice")
+    operators = DeploymentRecord("dep-2", MINE, "1.0.0", "ready")
+    require_deployment_owner("alice", mine)
+    require_deployment_owner(OPERATOR, mine)
+    require_deployment_owner(OPERATOR, operators)
 
-    for graph in (THEIRS, NOBODY):
+    for principal, record in (("alice", operators), ("bob", mine)):
         with pytest.raises(AaestroError) as caught:
-            require_deployment_owner(owned, "alice", "dep-1", graph)
-        assert caught.value.payload() == not_deployed("dep-1").payload()
+            require_deployment_owner(principal, record)
+        assert caught.value.payload() == not_deployed(record.deployment_id).payload()
+    assert owned_deployments("alice", [mine, operators]) == [mine]
+    assert owned_deployments(OPERATOR, [mine, operators]) == [mine, operators]
+
+
+def test_operator_deployer_matches_the_operator_principal():
+    assert OPERATOR_DEPLOYER == OPERATOR
 
 
 # --- 지운 키의 되살리기 (#1107) ---

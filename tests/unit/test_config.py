@@ -839,3 +839,15 @@ def test_agent_env_refuses_the_access_ask_timeout_wiring_key():
 
     with pytest.raises(ValueError, match="AAESTRO_"):
         RuntimeConfig(agent_env={"AAESTRO_ACCESS_ASK_TIMEOUT_S": "1"})
+
+
+def test_user_limits_default_and_refuse_unknown_keys(tmp_path):
+    """사용자 상한 (#1109) — 기본값이 있고 모르는 키 · 음수는 로드에서 거절한다."""
+    limits = load_config("dev", config_dir=write(tmp_path, ""), environ={}).orchestrator.user_limits
+    assert (limits.deployments, limits.agents, limits.graphs) == (2, 20, 20)
+    assert (limits.cpu, limits.memory) == ("2.0", "4Gi")
+    for body in ("{nope: 1}", "{deployments: -1}"):
+        directory = write(tmp_path, f"orchestrator:\n  user_limits: {body}\n")
+        with pytest.raises(AaestroError) as exc_info:
+            load_config("dev", config_dir=directory, environ={})
+        assert exc_info.value.code == "CFG_001"

@@ -196,7 +196,7 @@ RT_002:  컨테이너 unhealthy / agentd Control API 의 형식 없는 4xx · 5x
 RT_003:  OOM killed
 RT_004:  이미지 빌드/풀 실패
 RT_005:  Drain timeout
-RT_006:  그룹 리소스 quota 초과 — 기동 거부
+RT_006:  그룹 리소스 quota 초과 — 기동 거부 / 사용자 deployer 의 상한 초과 (#1109 — 배포 수는 기록 전, cpu · memory 는 기동 때. 운영자는 보지 않는다)
 RT_007:  불법 lifecycle 상태 전이 (프로그래밍 오류)
 RT_008:  재시작 상한 초과 — Failed 전환
 RT_009:  라우팅 가능한 레플리카 없음
@@ -267,6 +267,7 @@ VAL_002: 필드 형식 오류 / 노드 `approval` 선언 위반 (`after` 노드�
          싣지 않고 원인 체인을 끊는다). 전송 전 거절이라 대상의 circuit breaker (peer · MCP 서버 · 결정
          provider) 가 세지 않고 재시도하지 않는다. MCP 는 tool 실패로 모델에 돌아가고 (02 Loop Rules 8),
          결정 쓰임은 unavailable (`reason="error"`) 로 원래 경로로 간다
+         사용자의 새 선언 (키 만들기 · 되살리기) 이 선언 수 상한을 넘는 것도 이 코드다 (`details`: `kind` · `count` · `limit`, #1109)
 
 NF_001: 대상 리소스 미존재 (run, 에이전트 등). 어떤 라우트에도 맞지 않는 경로의 404 는 NF_001 이
         아니다 — 코드 없는 기본 응답 그대로다 ("그 표면이 없다", UI · CLI · runtime 이 이것으로 가른다).
@@ -290,6 +291,8 @@ ACC_001: 권한 판정 거부 — 이그레스 목적지·원격 MCP 도구·모
          메모리와 A2A 거부는 각 도메인 코드(MEM_001, A2A_004)를 쓴다
          배포 검증의 외부 접속 미승인 (`details.kind: external_access_pending` — 사용자 에이전트의 egress 호스트 ·
          원격 MCP · sidecar 대상을 운영자가 지금 지문으로 승인하지 않음, #1108) 도 이 코드다
+         운영자 키 자격 없는 사용자 deployer 의 배포 (`details.reason: operator_key_not_allowed` — 최종 모델이
+         구독 직결이 아님 · `decision_operator_key_not_allowed` — `spec.decision`, #1109) 도 이 코드다
 ACC_002: 권한 판정 불가 — 레지스트리 도달 불가 + 캐시 없음 → 거부 (category: network, retryable, HTTP 503)
 ACC_003: 부여 거절 — 확장 상한 초과, 권한 에이전트의 자기 부여·자기 상한 변경, 작업 에이전트의
          부여 API 호출 (category: forbidden, HTTP 403)

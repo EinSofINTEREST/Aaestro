@@ -388,7 +388,6 @@ async def test_user_agent_image_is_unset_base_or_its_own_build_tag(app, accounts
 @pytest.mark.parametrize(
     ("method", "path"),
     [
-        ("GET", "/v1/deployments"),
         ("GET", "/v1/runs"),
         ("GET", "/v1/agents/{key}/materials"),
         ("PUT", "/v1/agents/{key}/materials"),

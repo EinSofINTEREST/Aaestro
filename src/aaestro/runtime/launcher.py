@@ -39,6 +39,7 @@ from aaestro.runtime.quota import (
     ResourceTotals,
     check_group_totals,
     check_host_totals,
+    check_user_totals,
     sidecar_demand,
 )
 from aaestro.runtime.sidecars import ROLE_LABEL, SIDECAR_ROLE
@@ -189,6 +190,11 @@ class AgentLauncher:
     """그룹 이름 → **지금의** 그룹 선언. 기동 · 재시작마다 이것으로 quota 를 본다 — 기동 때의
     스냅샷을 쥐면 그 뒤 늘린 quota 가 재시작에 닿지 않아 정상 레플리카가 Failed 로 끝난다.
     None 이거나 그룹을 찾지 못하면 그룹 quota 는 보지 않는다 (호스트 한도는 본다)."""
+    deployer_of: Callable[[str], str] | None = None
+    """배포 id → 배포한 주체 (#1109). `user_limits` 와 함께 있어야 사용자 합계를 센다."""
+    user_limits: Callable[[str], ResourceSpec | None] | None = None
+    """배포한 주체 → CPU · 메모리 상한 (#1109). None 을 돌려주면 (운영자) 보지 않는다 — 그룹 ·
+    호스트와 같은 지점에서, 같은 실제 몫으로 그 주체의 배포를 합산한다."""
     host_cpu_cores: float | None = None
     """기동 시 재검증의 호스트 CPU 한도 — None 이면 보지 않는다 (배포 검증과 같은 기본값)."""
     host_memory_bytes: int | None = None
@@ -794,11 +800,16 @@ class AgentLauncher:
         넘어 센다 (`sidecars_held`, #649). 떠 있는 것만 있으면 배포 검증의 `demand_of` 와 같은
         값이다.
         그룹 quota 는 부를 때마다 `groups` 로 지금의 선언을 찾는다 (01 Group Rules 4).
+        사용자가 배포한 것이면 그 주체의 배포 합계도 그 상한 (`user_limits`) 과 대조한다 (#1109).
 
         Raises:
-            AaestroError: RUNTIME/``RT_006`` if the group or host quota would be exceeded.
+            AaestroError: RUNTIME/``RT_006`` if the group, user or host quota would be exceeded.
         """
         group = None if self.groups is None else self.groups(manifest.group)
+        deployer = None if self.deployer_of is None else self.deployer_of(deployment)
+        limits = (
+            None if deployer is None or self.user_limits is None else self.user_limits(deployer)
+        )
         live: dict[tuple[str, str, int], AgentManifest] = {**self._reserved, **self._admitted}
         excess: dict[tuple[str, str], ResourceTotals] = {}
         for key, launched in self.launched.items():
@@ -831,6 +842,15 @@ class AgentLauncher:
 
         host = ResourceTotals()
         members = ResourceTotals()
+        users = ResourceTotals()
+
+        def mine(dep: str) -> bool:
+            return (
+                limits is not None
+                and self.deployer_of is not None
+                and (self.deployer_of(dep) == deployer)
+            )
+
         for owner, owned in slots.items():
             # 자리마다 선언이 다를 수 있다 (취소된 재기동) — 에이전트 몫과 사이드카 몫을 따로,
             # 성분별 최댓값으로 세어 과소 계산하지 않는다. 사이드카는 에이전트당 한 번이다 (#648)
@@ -852,15 +872,21 @@ class AgentLauncher:
             host = host.plus(demand)
             if group is not None and any(held.group == group.name for held in helds):
                 members = members.plus(demand)
+            if mine(owner[0]):
+                users = users.plus(demand)
         for owner, (reserved, member_of) in self.sidecars_reserved.items():
             if owner in slots:
                 continue  # 위에서 그 자리의 사이드카 몫과 함께 셌다
             host = host.plus(reserved)
             if group is not None and member_of == group.name:
                 members = members.plus(reserved)
+            if mine(owner[0]):
+                users = users.plus(reserved)
         try:
             if group is not None:
                 check_group_totals(group, members, agent=manifest.name)
+            if limits is not None:
+                check_user_totals(limits, users)
             check_host_totals(
                 host, cpu_cores=self.host_cpu_cores, memory_bytes=self.host_memory_bytes
             )

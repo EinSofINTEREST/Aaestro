@@ -32,6 +32,7 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from aaestro.body_limit import read_capped
 from aaestro.catalog import not_found
+from aaestro.config import UserLimits
 from aaestro.core.agent import (
     DIRECT_RUN_PREFIX,
     MAX_STEER_BY_CHARS,
@@ -84,7 +85,14 @@ from aaestro.orchestrator.login import (
     Logins,
     Role,
 )
-from aaestro.orchestrator.owners import OPERATOR, UserScope, external_access, require_owner
+from aaestro.orchestrator.owners import (
+    OPERATOR,
+    UserScope,
+    external_access,
+    owned_deployments,
+    require_deployment_owner,
+    require_owner,
+)
 from aaestro.orchestrator.runstore import (
     RESUMING_VERDICTS,
     UNFINISHED_STATUSES,
@@ -714,7 +722,7 @@ def create_app(
     if builder is not None:
         _mount_images(api, builder)
     if deployments is not None:
-        _mount_deployments(api, deployments)
+        _mount_deployments(user_api, deployments, owners)
     if runs is not None:
         _mount_runs(api, runs, channel_runs)
     if direct is not None:
@@ -969,6 +977,12 @@ class InviteBody(BaseModel):
     ttl_s: int = Field(default=DEFAULT_INVITE_TTL_S, gt=0, le=MAX_INVITE_TTL_S, strict=True)
 
 
+def _unknown_account() -> AaestroError:
+    return AaestroError(
+        category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown account"
+    )
+
+
 def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccountStore) -> None:
     """초대 코드 · 가입 계정 관리 (#1105) — 운영자 라우터에만 있다. 코드 원문은 발급 응답에만.
 
@@ -1020,12 +1034,47 @@ def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccount
     async def set_active(name: str, *, active: bool) -> dict[str, Any]:
         # 계정 파일의 운영자 이름도 저장소에 없으므로 NF_001 이다
         if not await logins.set_active(name, active=active):
-            raise AaestroError(
-                category=ErrorCategory.NOT_FOUND, code=ErrorCode.NF_001, message="unknown account"
-            )
+            raise _unknown_account()
         state = ACTIVE if active else INACTIVE
         log.info("account status changed", username=name, status=state)
         return {"name": name, "status": state}
+
+    async def limits_view(name: str) -> dict[str, Any]:
+        overrides, operator_key = await asyncio.to_thread(accounts.limit_overrides, name)
+        effective = await asyncio.to_thread(accounts.user_limits, name)
+        return {
+            "name": name,
+            "overrides": overrides,
+            "operator_key": operator_key,
+            "limits": effective.model_dump(),
+        }
+
+    @api.get("/v1/accounts/{name}/limits")
+    async def get_account_limits(name: str) -> dict[str, Any]:
+        """가입 계정 하나의 상한 (#1109) — 조정 값, 운영자 키 허용, 기본값을 입힌 실제 상한."""
+        listed = await asyncio.to_thread(accounts.list_accounts)
+        if not any(account["name"] == name for account in listed):
+            raise _unknown_account()
+        return await limits_view(name)
+
+    @api.put("/v1/accounts/{name}/limits")
+    async def put_account_limits(name: str, body: Annotated[Any, Body()]) -> dict[str, Any]:
+        """가입 계정 하나의 상한 조정과 운영자 키 허용을 바꾼다 (#1109)."""
+        form = _parsed(body, AccountLimitsBody)
+        overrides = form.model_dump(exclude_none=True, exclude={"operator_key"})
+        # cpu · memory 표기를 manifest 와 같은 규칙으로 — 상한 모델이 받는지 본다
+        _parsed(overrides, UserLimits)
+        if not await asyncio.to_thread(
+            accounts.set_limits, name, overrides, operator_key=form.operator_key
+        ):
+            raise _unknown_account()
+        log.info(
+            "account limits changed",
+            username=name,
+            overridden=sorted(overrides),
+            operator_key=form.operator_key,
+        )
+        return await limits_view(name)
 
     @api.post("/v1/accounts/{name}/deactivate")
     async def deactivate_account(name: str) -> dict[str, Any]:
@@ -1034,6 +1083,23 @@ def _mount_account_admin(api: APIRouter, logins: Logins, accounts: SqliteAccount
     @api.post("/v1/accounts/{name}/activate")
     async def activate_account(name: str) -> dict[str, Any]:
         return await set_active(name, active=True)
+
+
+class AccountLimitsBody(BaseModel):
+    """``PUT /v1/accounts/{name}/limits`` 본문 (#1109) — 생략 · null 인 키는 기본값을 쓴다.
+
+    본문 전체가 그 계정의 조정을 바꾼다 (부분 갱신이 아니다). 불리언 · 문자열 수는 받지 않는다.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    deployments: int | None = Field(default=None, ge=0, strict=True)
+    cpu: str | None = None
+    memory: str | None = None
+    agents: int | None = Field(default=None, ge=0, strict=True)
+    graphs: int | None = Field(default=None, ge=0, strict=True)
+    operator_key: bool = Field(default=False, strict=True)
+    """운영자 키 (프록시 종단 모델 · 결정 provider) 를 쓰는 배포를 허용한다."""
 
 
 class ExternalApproval(BaseModel):
@@ -1522,12 +1588,44 @@ async def _record_owner(
         await asyncio.to_thread(owners.record_owner, kind, key, request.state.principal)
 
 
+async def _within_declaration_limit(
+    owners: SqliteAccountStore | None, catalog: Catalog, kind: str, request: Request
+) -> None:
+    """사용자가 새 선언을 하나 더 가져도 상한 안인지 (#1109) — 넘으면 ``VAL_002``.
+
+    지금 저장돼 있는 자기 선언만 센다 (지운 키의 소유 행은 남지만 세지 않는다). 운영자 · 계정 저장소
+    없는 구성은 보지 않는다. 종류 · 수 · 상한만 싣고 이름은 싣지 않는다.
+    shortcut: 확인과 쓰기 사이에 잠금이 없어 같은 사용자의 동시 생성은 상한을 하나씩 넘길 수 있다,
+    문제가 되면 선언 잠금 안에서 센다.
+    """
+    principal = request.state.principal
+    if owners is None or principal == OPERATOR:
+        return
+    path_of = catalog.agent_path if kind == "agent" else catalog.graph_path
+
+    def counted() -> tuple[int, int]:
+        limits = owners.user_limits(principal)
+        held = sum(1 for key in owners.owned_keys(kind, principal) if path_of(key).is_file())
+        return held, limits.agents if kind == "agent" else limits.graphs
+
+    held, limit = await asyncio.to_thread(counted)
+    if held + 1 > limit:
+        raise AaestroError(
+            category=ErrorCategory.VALIDATION,
+            code=ErrorCode.VAL_002,
+            message=f"{kind} declaration limit reached",
+            details={"kind": kind, "count": held, "limit": limit},
+        )
+
+
 async def _saved_or_revived(
     owners: SqliteAccountStore | None,
     kind: str,
     key: str,
     request: Request,
     save: Callable[[bool], Path],
+    *,
+    catalog: Catalog,
 ) -> Path:
     """선언을 갱신하고, 지운 키면 그 키의 주인일 때만 되살린다 (#1107).
 
@@ -1544,6 +1642,8 @@ async def _saved_or_revived(
         recorded = await asyncio.to_thread(owners.recorded_owner, kind, key)
         if recorded is None or recorded != request.state.principal:
             raise
+    # 되살리기도 선언을 하나 늘린다 (#1109)
+    await _within_declaration_limit(owners, catalog, kind, request)
     return await asyncio.to_thread(save, True)
 
 
@@ -1622,6 +1722,7 @@ def _mount_authoring(
         topology = _parsed(_with_issued_key(body), GraphTopology)
         writer, scope = await scoped(request)
         checked(scope, [topology], [])
+        await _within_declaration_limit(owners, author.catalog, "graph", request)
         await _record_owner(owners, "graph", topology.metadata.name, request)
         path = await asyncio.to_thread(writer.create_graph, topology)
         return {"name": topology.metadata.name, "path": str(path)}
@@ -1631,6 +1732,7 @@ def _mount_authoring(
         manifest = _parsed(_with_issued_key(body), AgentManifest)
         writer, scope = await scoped(request)
         checked(scope, [], [manifest])
+        await _within_declaration_limit(owners, author.catalog, "agent", request)
         await _record_owner(owners, "agent", manifest.name, request)
         path = await asyncio.to_thread(writer.create_agent, manifest)
         return {"name": manifest.name, "path": str(path)}
@@ -1649,6 +1751,7 @@ def _mount_authoring(
             name,
             request,
             lambda revive: writer.save_graph(name, topology, revive=revive),
+            catalog=author.catalog,
         )
         return {"name": name, "path": str(path)}
 
@@ -1672,6 +1775,7 @@ def _mount_authoring(
             name,
             request,
             lambda revive: writer.save_agent(name, manifest, revive=revive),
+            catalog=author.catalog,
         )
         return {"name": name, "path": str(path)}
 
@@ -1755,31 +1859,44 @@ class DeployRequest(BaseModel):
     """노드 id → 부분 모델 선언. 모르는 노드 id 는 배포가 ``VAL_002`` 로 거절한다."""
 
 
-def _mount_deployments(api: APIRouter, deployments: DeploymentManager) -> None:
+def _mount_deployments(
+    user_api: APIRouter, deployments: DeploymentManager, owners: SqliteAccountStore | None
+) -> None:
     """배포 lifecycle — 검증 → 실제 컨테이너 기동 → health → 기록 → 해체 (#243).
 
     토큰은 응답에 싣지 않는다 — 기록에는 있지만 API 로 내보낼 이유가 없다.
+    user 세션도 닿는다 (#1109): 사용자는 자기 그래프만 배포하고 자기가 배포한 것만 보고 해체한다 —
+    남의 배포는 없는 배포와 같은 ``NF_001`` 이다. 운영자는 전부 본다.
     """
 
-    @api.post("/v1/deployments", status_code=status.HTTP_201_CREATED)
-    async def create_deployment(body: Annotated[Any, Body()]) -> dict[str, Any]:
+    @user_api.post("/v1/deployments", status_code=status.HTTP_201_CREATED)
+    async def create_deployment(http: Request, body: Annotated[Any, Body()]) -> dict[str, Any]:
         request = _parsed(body, DeployRequest)
+        await _require_own(owners, http, "graph", request.graph)
         return _deployment_view(
             deployments,
-            await deployments.deploy(request.graph, model_overrides=request.model_overrides),
+            await deployments.deploy(
+                request.graph,
+                model_overrides=request.model_overrides,
+                deployer=http.state.principal,
+            ),
         )
 
-    @api.get("/v1/deployments")
-    async def list_deployments() -> dict[str, Any]:
+    @user_api.get("/v1/deployments")
+    async def list_deployments(http: Request) -> dict[str, Any]:
         records = await deployments.fetch_all()  # 저장소는 루프 밖에서 읽는다 (#825)
-        return {"items": [_deployment_view(deployments, r) for r in records]}
+        mine = owned_deployments(http.state.principal, records)
+        return {"items": [_deployment_view(deployments, r) for r in mine]}
 
-    @api.get("/v1/deployments/{deployment_id}")
-    async def get_deployment(deployment_id: str) -> dict[str, Any]:
-        return _deployment_view(deployments, await deployments.fetch(deployment_id))
+    @user_api.get("/v1/deployments/{deployment_id}")
+    async def get_deployment(http: Request, deployment_id: str) -> dict[str, Any]:
+        record = await deployments.fetch(deployment_id)
+        require_deployment_owner(http.state.principal, record)
+        return _deployment_view(deployments, record)
 
-    @api.delete("/v1/deployments/{deployment_id}")
-    async def delete_deployment(deployment_id: str) -> dict[str, Any]:
+    @user_api.delete("/v1/deployments/{deployment_id}")
+    async def delete_deployment(http: Request, deployment_id: str) -> dict[str, Any]:
+        require_deployment_owner(http.state.principal, await deployments.fetch(deployment_id))
         return _deployment_view(deployments, await deployments.teardown(deployment_id))
 
 

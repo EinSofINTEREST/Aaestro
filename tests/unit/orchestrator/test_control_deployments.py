@@ -8,6 +8,7 @@ import pytest
 from aaestro.core.errors import AaestroError, ErrorCategory, ErrorCode
 from aaestro.core.manifest import ModelOverride
 from aaestro.orchestrator.control import create_app
+from aaestro.orchestrator.owners import OPERATOR
 from aaestro.orchestrator.runstore import InMemoryRunStore
 from aaestro.runtime.deployments import (
     DeployedAgent,
@@ -27,7 +28,11 @@ class FakeManager:
         self.overrides: list[dict[str, ModelOverride] | None] = []
 
     async def deploy(
-        self, graph: str, *, model_overrides: dict[str, ModelOverride] | None = None
+        self,
+        graph: str,
+        *,
+        model_overrides: dict[str, ModelOverride] | None = None,
+        deployer: str = OPERATOR,
     ) -> DeploymentRecord:
         self.overrides.append(model_overrides)
         if model_overrides and "ghost" in model_overrides:
@@ -78,6 +83,7 @@ class FakeManager:
                 node_id: o.model_dump(mode="json", exclude_unset=True)
                 for node_id, o in (model_overrides or {}).items()
             },
+            deployer=deployer,
         )
         self.records[record.deployment_id] = record
         return record

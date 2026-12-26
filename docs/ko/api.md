@@ -145,7 +145,7 @@ enforcer 토큰은 강제 지점 라우트 (판정 · 신원 · 변경 알림) �
 **가입 계정 (#1104).** 세션에는 역할이 실린다. 계정 파일의 계정은 `operator` — 위에 적은 권한이다.
 `orchestrator.account_store` (sqlite 파일, `run_store` 와 같은 파일 경로 규칙) 를 설정하면 거기에 초대
 코드로 만든 계정도 로그인하고 `user` 를 받는다. `user` 세션은 `GET /v1/login` · `POST /v1/logout` 과 아래 "사용자 선언" 에 적은 카탈로그 ·
-authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 모든 라우트) 에 닿지 않는다 — 그 밖의 라우트는 자격 없는 요청과 똑같이 (`401`)
+authoring 라우트 (#1108), "사용자 배포와 상한" 의 배포 라우트 (#1109) 말고는 운영자 라우트 (자격이 필요한 모든 라우트) 에 닿지 않는다 — 그 밖의 라우트는 자격 없는 요청과 똑같이 (`401`)
 답하므로 (토큰 없는 control plane 에서도) 답이 역할을 드러내지 않는다. 자격 없이 열린 경로 (`GET /v1/health`, UI 경로, 켜진
 `POST /v1/signup`) 는 전처럼 누구에게나 열려 있다.
 로그인은 계정 파일을 먼저, 저장소를 다음에 본다.
@@ -203,8 +203,8 @@ authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 �
 **소유자 기록 (#1107).** `orchestrator.account_store` 가 있으면 `POST /v1/agents` · `POST /v1/graphs` 가 발급한
 키를 누가 만들었는지 같은 계정 저장소 파일의 `owners` 표에 선언을 쓰기 전에 기록한다. 처음 만든 주체가 주인이고
 뒤의 기록은 주인을 바꾸지 않는다. control plane 토큰 · `operator` 세션 · 채널 토큰으로 만든 것은 운영자
-(`@operator` — 어떤 사용자 이름과도 겹치지 않는다) 로 기록된다. 선언을 지워도 행은 남는다. run · 배포에는 따로 행이
-없고 그 그래프의 주인을 따른다. 계정 저장소가 없으면 아무것도 기록하지 않고 만들기는 이전과 같다.
+(`@operator` — 어떤 사용자 이름과도 겹치지 않는다) 로 기록된다. 선언을 지워도 행은 남는다. run 에는 따로 행이
+없고 그 그래프의 주인을 따른다. 배포는 그래프 주인이 아니라 배포한 주체 (`deployer`, #1109) 의 것이다. 계정 저장소가 없으면 아무것도 기록하지 않고 만들기는 이전과 같다.
 
 - **가입을 켜기 전에** 알아 둔다: 행이 없는 선언 · run · 배포 — 이 변경 전에 만든 것과 계정 저장소 없이 만든 것
   전부 — 는 모두 운영자의 것으로 본다.
@@ -257,6 +257,39 @@ authoring 라우트 (#1108) 말고는 운영자 라우트 (자격이 필요한 �
 (검사 `external_access`) 은 지금 지문의 승인이 없는 사용자 에이전트가 든 배포를 `ACC_001`
 (`details.kind: external_access_pending`) 로 거절한다 — 저장 · 초안 검증은 막지 않는다. 로그는
 `external access approved` (`agent`, `decided_by`, `target_count`) 와 `external access revoked` 이고 대상 값은 싣지 않는다.
+
+**사용자 배포와 상한 (#1109).** `orchestrator.account_store` 가 있으면 `user` 세션은 `POST /v1/deployments` ·
+`GET /v1/deployments` · `GET /v1/deployments/{id}` · `DELETE /v1/deployments/{id}` 에도 닿는다. run · direct 요청 ·
+태스크 · steer · `?deployment=` 선택자는 운영자 전용 그대로다.
+
+- **소유.** 배포 기록마다 `deployer` 가 실린다 — 배포한 계정, 또는 control plane 토큰 · `operator` 세션 · 채널 토큰과
+  이 변경 전의 모든 기록은 `@operator`. 사용자는 자기 그래프만 배포하고 (남의 것 · 없는 것은 `NF_001`), 목록에는 자기
+  배포만 보이며, 남의 배포의 조회 · 해체는 없는 id 와 같은 `NF_001` 이다. 운영자는 전부 보고 해체한다.
+- **운영자가 사용자 그래프를 배포하면 그 배포는 운영자 것이고 그래프는 `in_use` 로 잠긴다.** 사용자 목록에 나오지 않고
+  사용자가 해체하지 못하며, 해체될 때까지 사용자는 그 그래프 · 에이전트를 고치지 못한다.
+- **상한.** 사용자 deployer 만 본다 — 운영자는 세지도 막지도 않는다. 기본값은 `orchestrator.user_limits` 다
+  (모르는 키는 로드에서 `CFG_001`):
+
+  | 키 | 기본 | 보는 곳 | 거절 |
+  |---|---|---|---|
+  | `deployments` | 2 | 배포 기록을 쓰기 전, 선언 잠금 안 — 그 deployer 의 `starting` · `ready` · `lost` 기록을 세므로 동시 배포 둘이 함께 통과하지 못한다 | `RT_006` `{requested_deployments, quota_deployments}` |
+  | `cpu` · `memory` | `"2.0"` · `"4Gi"` | 컨테이너를 띄울 때마다, 그룹 · 호스트 quota 와 함께 그 deployer 의 레플리카 · 사이드카 합계로 (control plane 재시작 뒤 다시 센다) | `RT_006` `user cpu quota exceeded` / `user memory quota exceeded`, 수만 싣는다 |
+  | `agents` · `graphs` | 20 · 20 | 키를 만들 때 (`POST /v1/agents` · `/v1/graphs`) 와 지운 키를 되살릴 때 — 있는 키의 수정은 세지 않는다 | `VAL_002` `{kind, count, limit}` |
+
+  선언은 파일이 아직 있는 자기 소유자 행으로 센다 — 지운 키는 자리를 비운다. 잠금 없이 세므로 같은 사용자가 같은 순간에
+  둘을 만들면 상한에서 둘 다 통과할 수 있다.
+- **운영자 키.** 자격이 없는 사용자 deployer 는 최종 모델 (노드 · 배포 override 반영 뒤) 이 `credential: subscription` 이
+  아닌 에이전트를 배포하지 못하고 (`ACC_001` `{field, reason: operator_key_not_allowed, agent}`), `spec.decision` 이 있는
+  에이전트도 못 한다 (`reason: decision_operator_key_not_allowed`). 자격은 계정마다이고 기본은 꺼져 있다.
+- **계정별 상한** (운영자 전용):
+
+  | 라우트 | 본문 → 답 |
+  |---|---|
+  | `GET /v1/accounts/{name}/limits` | → `{name, overrides, operator_key, limits}` — `limits` 는 실효 값 |
+  | `PUT /v1/accounts/{name}/limits` | `{deployments?, agents?, graphs?, cpu?, memory?, operator_key?}` → 같은 모양. 본문이 이전 덮어쓰기를 통째로 바꾼다 (생략 · null 인 키는 `orchestrator.user_limits`). `operator_key` 기본은 `false`. 모르는 키 · 음수 · 잘못된 `cpu` / `memory` 는 `VAL_002` |
+
+  계정 저장소에 없는 이름은 `NF_001` 이다. 로그 `account limits changed` 는 `username` · 덮어쓴 키 이름 · `operator_key` 를 싣는다.
+- 계정 저장소가 없으면 여기 적은 것은 없다 — 배포는 모두 운영자 것이고 아무것도 세지 않는다.
 
 유효한 자격이 있으면 어떤 라우트에도 맞지 않는 경로는 FastAPI 기본 `404`
 `{"detail": "Not Found"}` 이고 코드가 **없다** — 기존 동작이며 의도다: 코드 없는 `404` 는 "그
