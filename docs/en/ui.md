@@ -64,7 +64,7 @@ The token is kept in `sessionStorage`, so it survives a reload and disappears wh
 closes. It is never written to disk. The session cookie is `HttpOnly`, so the page's scripts
 cannot read it.
 
-## The seven tabs
+## The eight tabs
 
 ### 카탈로그 — what you can build with
 
@@ -278,6 +278,43 @@ before the panel opened (it expired, or another operator decided it), there is n
 status line says the gate is no longer open and the run is re-read. A waiting run has no **재개** button: only a decision continues it. See
 [`GET /v1/runs/{run_id}/gate`](api.md#get-v1runsrun_idgate) and
 [`POST /v1/runs/{run_id}/decisions`](api.md#post-v1runsrun_iddecisions) for the contract.
+
+### 세션 — conversations that keep their history
+
+A session is a conversation with one graph or agent: the control plane keeps its turns, queues
+the messages, and submits each one as a run. The tab is for operators; a user-role login does
+not see it.
+
+**새 세션** at the top creates one. Pick the target kind (`graph` or `agent`) and a name from
+the ready deployments (a graph target needs a `ready` deployment; an agent target also takes a
+`degraded` one), optionally a deployment (needed only when the same name runs in more
+than one), the required `input_key`, and optionally `history_key` and `result_key` (graph) or
+`reply_key` (agent). Empty optional fields are not sent. After **만들기** the list refreshes
+and the new session opens. When no deployment is ready the form says so and cannot be sent.
+
+The list shows each session's id, target, status, active run and last activity. **보기** opens
+the detail: a summary line and the turns in order — sequence, role, state, time, run id, and
+the text, shown as plain text. A turn the session ignored carries the reason: `followup` — either
+a run was active and the message's followup was `ignore`, or (on a `steer` turn) the instruction
+could not be delivered to the active run — or `submission` (the run could not be submitted).
+
+Below the turns, write a message and press **보내기**. The **followup** choice — what to do
+with the message when a run is still active — can be chosen only while the session has an
+active run: `new_run` (the default; a new run after the current one), `steer` (an instruction
+for the active run) or `ignore`. Without an active run it is disabled and not sent; the message
+becomes a new run. **세션 닫기** closes the session. After sending or closing, the detail and
+the list refresh. Sending to a session the server already closed shows
+"세션이 닫혔습니다" and the screen switches to the closed state. When the server closed the
+session for being idle and put the message into the session that carries it on, the status line
+says "새 세션 <id> 로 이어졌습니다" and the screen opens that new session.
+Creating a new session or picking another one clears the message draft you were writing — this is
+intended; drafts are not kept per session.
+
+A failed action stays as a line above the list until the next action or **닫기**; a failed list
+or detail load is cleared by the next successful one. Switching sessions, reconnecting with a
+token, or logging in as another account clears what was on screen (after a token reconnect the
+open tab is drawn again from the new connection), and a slow answer for a session or list that
+is no longer current is dropped.
 
 ### 권한 — who may do what
 
